@@ -125,6 +125,14 @@ func sendUpdateWithRetry(ctx context.Context, maxRetries int, initialDelay time.
 					// is the other bootstrap direction entirely.
 					return true, fmt.Errorf("parent REFUSED the delegation UPDATE: the parent does not accept unvalidated SIG(0) key uploads (EDE %d: %s); publish the KEY at the zone apex or the RFC 9615 signal name and let the parent fetch it",
 						ur.EDECode, ur.EDEMessage)
+				case edns0.EDESig0ReBootstrapTooSoon:
+					// Terminal for this loop: the parent's cooldown
+					// (childKeyReBootstrapCooldown, five minutes) outlasts
+					// every retry here (five attempts from five seconds), so
+					// they would all be refused. The text says when to try
+					// again, and the caller's own schedule starts above it.
+					return true, fmt.Errorf("parent REFUSED the delegation UPDATE: the parent's last verification of our SIG(0) key ended too recently (EDE %d: %s); try again after its cooldown",
+						ur.EDECode, ur.EDEMessage)
 				}
 			}
 			lgDns.Warn("sendUpdateWithRetry: parent REFUSED, bounded retry", "attempt", attempt, "ede", ur.EDECode, "edeMsg", ur.EDEMessage)
