@@ -35,7 +35,7 @@ type childKeyVerificationTrigger func(child string, keyid uint16, keyRR string) 
 //
 // The recorded failure is cleared first, so that while the verification runs
 // the key reads as being verified, not as failed. It is recorded again if this
-// verification fails too.
+// verification fails too, and put back as it was if no verification starts.
 //
 // It takes the API's open transaction and always ends it: the row has to be
 // committed before the verifier, which writes it in a transaction of its own,
@@ -55,9 +55,10 @@ func (kdb *KeyDB) revalidateChildKey(tx *Tx, child string, keyid uint16, trigger
 		return fail(fmt.Errorf("a verification of SIG(0) key %d for %s is already running; it will decide", keyid, child))
 	}
 
-	var trusted bool
-	var keyRR string
-	err := tx.QueryRow(`SELECT trusted, keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=?`, child, keyid).Scan(&trusted, &keyRR)
+	var trusted, wasFailed bool
+	var keyRR, failedWhy, failedAt string
+	err := tx.QueryRow(`SELECT trusted, keyrr, validation_failed, validation_error, validation_failed_at FROM Sig0TrustStore WHERE zonename=? AND keyid=?`,
+		child, keyid).Scan(&trusted, &keyRR, &wasFailed, &failedWhy, &failedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fail(fmt.Errorf("no SIG(0) key %d for %s in the truststore", keyid, child))
 	}
@@ -84,6 +85,17 @@ func (kdb *KeyDB) revalidateChildKey(tx *Tx, child string, keyid uint16, trigger
 	if done == nil {
 		resp.Error = true
 		resp.ErrorMsg = fmt.Sprintf("verification of SIG(0) key %d for %s not started: one started meanwhile, or the delegation policy lists no verification mechanisms", keyid, child)
+		// Nothing verifies the key now, unless one started in the gap, and
+		// that one owns the row and decides it. So the failure cleared above
+		// goes back: otherwise the key reads as known and untrusted with no
+		// failure, and nothing is verifying it.
+		if wasFailed && !childKeyVerificationRunning(child, keyid) {
+			if rerr := kdb.restoreChildKeyFailure(child, keyid, failedWhy, failedAt); rerr != nil {
+				resp.ErrorMsg += fmt.Sprintf("; the recorded failure could not be put back: %v", rerr)
+			} else {
+				resp.ErrorMsg += "; the recorded failure is kept"
+			}
+		}
 		return resp, nil
 	}
 
@@ -105,6 +117,25 @@ func (kdb *KeyDB) revalidateChildKey(tx *Tx, child string, keyid uint16, trigger
 		resp.Msg = fmt.Sprintf("verification of SIG(0) key %d for %s ended without a verdict; see the log", keyid, child)
 	}
 	return resp, nil
+}
+
+// restoreChildKeyFailure records again, with its original time, the failure
+// revalidateChildKey cleared. It only writes a row that is still untrusted and
+// still has no failure: a verification that started in the meantime and has
+// since decided the row (trusted, or failed with its own reason) is left as it
+// decided.
+func (kdb *KeyDB) restoreChildKeyFailure(child string, keyid uint16, why, failedAt string) error {
+	tx, err := kdb.Begin("revalidate restore failure")
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE Sig0TrustStore SET validation_failed=1, validation_error=?, validation_failed_at=? WHERE zonename=? AND keyid=? AND trusted=0 AND validation_failed=0`,
+		why, failedAt, child, keyid); err != nil {
+		tx.Rollback()
+		return err
+	}
+	kdb.dropSig0CacheEntry(tx, fmt.Sprintf("%s::%d", child, keyid))
+	return tx.Commit()
 }
 
 // triggerFor binds TriggerChildKeyVerification to ctx, the context the

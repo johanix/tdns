@@ -128,6 +128,72 @@ func TestRevalidateRefusals(t *testing.T) {
 	}
 }
 
+// A revalidate that starts no verification must not leave the key without its
+// recorded failure: the key would read as known and untrusted, and nothing
+// would be verifying it (#1173 review F1).
+func TestRevalidateThatStartsNothingKeepsTheFailure(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	keyid, _ := addVfChildKey(t, kdb, false)
+	recordFailure(t, kdb, keyid, "at-ns: no KEY at the signal name")
+	clearChildKeyCooldown(t, vfChild, keyid)
+	before := lookupChildKey(t, kdb, keyid)
+	if !before.ValidationFailed {
+		t.Fatal("setup: the failure was not recorded")
+	}
+	readFailedAt := func() string {
+		var failedAt string
+		tx, err := kdb.Begin("read failed_at")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := tx.QueryRow(`SELECT validation_failed_at FROM Sig0TrustStore WHERE zonename=? AND keyid=?`, vfChild, keyid).Scan(&failedAt); err != nil {
+			t.Fatal(err)
+		}
+		return failedAt
+	}
+	at := readFailedAt()
+
+	// The delegation policy lists no mechanisms: the trigger starts nothing.
+	resp, err := revalidateNow(t, kdb, keyid, func(string, uint16, string) <-chan struct{} { return nil }, time.Second)
+	if err != nil || !resp.Error || !strings.Contains(resp.ErrorMsg, "not started") {
+		t.Fatalf("nothing started: %v / %+v", err, resp)
+	}
+	if !strings.Contains(resp.ErrorMsg, "failure is kept") {
+		t.Errorf("ErrorMsg %q does not say the failure is kept", resp.ErrorMsg)
+	}
+	sk := lookupChildKey(t, kdb, keyid)
+	if !sk.ValidationFailed || sk.ValidationError != before.ValidationError || sk.Trusted {
+		t.Errorf("the recorded failure was not put back: %+v (was %+v)", sk, before)
+	}
+	if got := readFailedAt(); got != at {
+		t.Errorf("failure time changed from %q to %q", at, got)
+	}
+}
+
+// A nil trigger because a verification started in the gap leaves the row to
+// that verification: it owns the row, and its verdict must not be overwritten
+// by the failure that was cleared.
+func TestRevalidateLeavesTheRowToAVerificationStartedMeanwhile(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	keyid, _ := addVfChildKey(t, kdb, false)
+	recordFailure(t, kdb, keyid, "at-apex: unsigned")
+	clearChildKeyCooldown(t, vfChild, keyid)
+
+	id := childKeyVerificationID(vfChild, keyid)
+	resp, err := revalidateNow(t, kdb, keyid, func(string, uint16, string) <-chan struct{} {
+		childKeyVerifications.Store(id, struct{}{}) // started by someone else just now
+		return nil
+	}, time.Second)
+	childKeyVerifications.Delete(id)
+	if err != nil || !resp.Error || strings.Contains(resp.ErrorMsg, "failure is kept") {
+		t.Fatalf("started meanwhile: %v / %+v", err, resp)
+	}
+	if sk := lookupChildKey(t, kdb, keyid); sk.ValidationFailed {
+		t.Errorf("the old failure was written over a running verification's row: %+v", sk)
+	}
+}
+
 // The text a refused re-bootstrap carries says how long to wait, never less
 // than a second.
 func TestReBootstrapTooSoonText(t *testing.T) {
