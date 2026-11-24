@@ -457,6 +457,46 @@ func (zd *ZoneData) HasPublishedData() bool {
 	return zd.publishedSnapshot() != nil
 }
 
+// snapshotContentIsServable is the test a snapshot must pass before anything is
+// answered from it or handed on: a zone that signs its own content must not
+// offer a snapshot whose apex SOA carries no RRSIG, and a snapshot that does not
+// exist is not servable. It is the content half of snapshotIsServableLocked,
+// which is what the publish applies before it marks the zone Ready, notifies a
+// downstream and ZoneTransferOut hands the zone over, and it reads no lock, so
+// the query path can ask it of the snapshot it has pinned. A zone that does not
+// sign its own content is servable as it is. Whether the zone is withheld is a
+// different question, asked on its own (Withheld).
+//
+// A zone is published before it can be signed -- a first load before its policy
+// binds, a refresh it cannot sign yet, a zone switched to signing -- and until
+// the signing pass publishes, this is false: the zone answers nothing, with or
+// without DO, rather than unsigned data from a zone that signs (#1108).
+func (zd *ZoneData) snapshotContentIsServable(snap *zoneSnapshot) bool {
+	if snap == nil {
+		return false
+	}
+	return !zd.signsItsOwnContent() || snapshotApexIsSigned(snap)
+}
+
+// servableSnapshot is the published snapshot, if this zone may answer a query
+// from it, and nil if there is none or it is not servable
+// (snapshotContentIsServable). The query path pins what it returns once and
+// answers from that, so the check is on the snapshot the answer comes from.
+func (zd *ZoneData) servableSnapshot() *zoneSnapshot {
+	snap := zd.publishedSnapshot()
+	if !zd.snapshotContentIsServable(snap) {
+		return nil
+	}
+	return snap
+}
+
+// hasServableData is HasPublishedData for the query path: the zone holds a
+// snapshot, and it is one a query may be answered from. UPDATE and the other
+// users of HasPublishedData still ask only whether there is a snapshot.
+func (zd *ZoneData) hasServableData() bool {
+	return zd.servableSnapshot() != nil
+}
+
 // soaForResponse returns a response-only SOA RRset from the published snapshot.
 func (zd *ZoneData) soaForResponse(apex *OwnerData) core.RRset {
 	return zd.soaForResponseFrom(zd.publishedSnapshot(), apex)

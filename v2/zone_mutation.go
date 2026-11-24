@@ -1012,14 +1012,14 @@ func (zd *ZoneData) snapshotIsServableLocked(snap *zoneSnapshot) bool {
 // Separate from the test above because this one decides whether to SET Ready,
 // and a predicate that reads Ready cannot do that -- it would answer false for
 // every zone forever. Same content rule, no Ready in it.
+//
+// The content rule itself is snapshotContentIsServable, which the query path
+// asks too: what is published, notified and transferred is what is answered.
 func (zd *ZoneData) snapshotContentIsServableLocked(snap *zoneSnapshot) bool {
 	if snap == nil || zd.withheld {
 		return false
 	}
-	if !zd.signsItsOwnContent() {
-		return true
-	}
-	return snapshotApexIsSigned(snap)
+	return zd.snapshotContentIsServable(snap)
 }
 
 // snapshotApexIsSigned reports whether the snapshot's apex SOA carries an RRSIG:

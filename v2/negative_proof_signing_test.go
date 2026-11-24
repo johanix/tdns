@@ -49,13 +49,20 @@ func respondWith(t *testing.T, zd *ZoneData, qname string, qtype uint16, do bool
 	return cw.got
 }
 
+// A stored signature over the apex SOA, so that a zone that signs here holds a
+// snapshot it may answer from (snapshotContentIsServable). What these tests are
+// about is a signed zone that cannot sign the denial it synthesizes, not a zone
+// that was never signed, which answers nothing at all (#1108).
+const negProofSOASig = "neg.example.\t3600\tIN\tRRSIG\tSOA 13 2 3600 20260801000000 20260701000000 12345 neg.example. AwEAAcBadDummySignatureBytesForTestingSOARRSIGPresence00000000000000000000000000000AA==\n"
+const negProofChildSOASig = "kid.example.\t3600\tIN\tRRSIG\tSOA 13 2 3600 20260801000000 20260701000000 12345 kid.example. AwEAAcBadDummySignatureBytesForTestingSOARRSIGPresence00000000000000000000000000000AA==\n"
+
 // Every path that synthesizes a denial, in a zone that must be signed and
 // cannot be.
 func TestUnsignableDenialIsServfail(t *testing.T) {
-	zd := testSnapshotZone(t, "neg.example.", negProofZone)
-	zd.Options = map[ZoneOption]bool{OptOnlineSigning: true}
-	kid := testSnapshotZone(t, "kid.example.", negProofChildZone)
-	kid.Options = map[ZoneOption]bool{OptOnlineSigning: true}
+	zd := testSnapshotZone(t, "neg.example.", negProofZone+negProofSOASig)
+	zd.Options = map[ZoneOption]bool{OptOnlineSigning: true, OptBlackLies: true}
+	kid := testSnapshotZone(t, "kid.example.", negProofChildZone+negProofChildSOASig)
+	kid.Options = map[ZoneOption]bool{OptOnlineSigning: true, OptBlackLies: true}
 
 	cases := []struct {
 		name  string
