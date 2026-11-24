@@ -385,7 +385,7 @@ func (zd *ZoneData) DoTransfer(ctx context.Context, conf *Config) (bool, uint32,
 
 	// The source to bind on the probes, resolved once for the zone. Read here
 	// rather than in phase 1: it consults the zone and the KeyDB, not conf, so
-	// it does not belong under confMu, and it is the same call ZoneTransferIn
+	// it does not belong with the config reads, and it is the same call ZoneTransferIn
 	// makes for the transfer that follows.
 	//
 	// The probe has to bind it too. Binding on the AXFR alone means a primary
@@ -394,17 +394,28 @@ func (zd *ZoneData) DoTransfer(ctx context.Context, conf *Config) (bool, uint32,
 	// the zone then never transfers at all. See #409.
 	probeSrcs, probeSrcTier := zd.EffectiveTransferSrcWithSource()
 
-	// Phase 1 -- resolve everything that reads config, under a single read
-	// lock, with NO network I/O. conf is the mutable global and a reload
-	// replaces its contents wholesale; resolving per-upstream inside the probe
-	// loop below would let a reload landing midway hand later primaries
-	// TLS/TSIG material from a different config generation than earlier ones.
-	// Snapshot once, then probe. (Same shape as ProbeUpstreamSerials; this is
-	// the live path that motivated it.)
+	// Phase 1 -- resolve everything that reads config, in one pass, with NO
+	// network I/O. Each upstream's TLS and TSIG material is resolved together,
+	// here, and the probes below use what this pass resolved: resolving it
+	// inside the probe loop would hand an upstream material from whatever the
+	// daemon holds when its turn comes, a probe or two of blocking later.
+	// (Same shape as ProbeUpstreamSerials; this is the live path that
+	// motivated it.)
 	//
-	// The lock is NOT held across the exchanges: a probe blocks until the peer
-	// answers or times out, and holding confMu for that would stall every
-	// config reload behind an unreachable primary.
+	// NOT under confMu. This runs on the refresh engine's goroutine at a zone's
+	// first load, and that goroutine is the only one that drains RefreshZoneCh,
+	// which a reload fills while it holds confMu (ParseZones sends one refresher
+	// per zone and waits for room). An engine waiting here for the read lock
+	// leaves the reload waiting for the engine with the lock held: neither
+	// moves, and every other confMu user is stuck behind them (#1149).
+	//
+	// Nothing here is something a reload replaces. The upstreams are this
+	// zone's own copy, passed in. The client certificate is this daemon's own,
+	// read once at startup (DnsEngine). The TSIG store is one object for the
+	// life of the process, its contents under its own lock
+	// (ensureTsigKeyStore). What is given up is that all the upstreams' keys
+	// come from one config generation; each probe and transfer is signed with
+	// its own upstream's key, so nothing depends on it.
 	type probePlan struct {
 		up       PeerConf
 		upstream string
@@ -415,7 +426,6 @@ func (zd *ZoneData) DoTransfer(ctx context.Context, conf *Config) (bool, uint32,
 	}
 	plans := make([]probePlan, 0, len(upstreams))
 
-	confMu.RLock()
 	for _, up := range upstreams {
 		p := probePlan{up: up, upstream: up.Addr}
 		if _, _, err := net.SplitHostPort(p.upstream); err != nil {
@@ -453,7 +463,6 @@ func (zd *ZoneData) DoTransfer(ctx context.Context, conf *Config) (bool, uint32,
 		}
 		plans = append(plans, p)
 	}
-	confMu.RUnlock()
 
 	// Phase 2 -- network only. Nothing here reads shared config.
 	sawResponse := false
@@ -505,8 +514,8 @@ func (zd *ZoneData) DoTransfer(ctx context.Context, conf *Config) (bool, uint32,
 			c := p.client
 			// Bind the source here, in phase 2, and not in the snapshot above: for
 			// a hostname upstream the pick has to resolve it, and phase 1 does no
-			// network I/O by design -- it holds confMu, and a resolver timeout
-			// there would stall every config reload behind it.
+			// network I/O by design -- it runs on the engine's goroutine, and a
+			// resolver timeout there would stall the engine's whole queue.
 			if src := bindClientSrc(ctx, c, upstream, probeSrcs); src != nil {
 				lg.Debug("DoTransfer: SOA probe binding source address",
 					"zone", zd.ZoneName, "upstream", upstream, "src", src.String(),
