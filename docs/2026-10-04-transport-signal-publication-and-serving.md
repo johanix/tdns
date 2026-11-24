@@ -163,7 +163,7 @@ start-ups.
 | `dak == nil` is read as "the zone is unsigned", so a non-signing secondary stores an unsigned owner into a signed zone | a server stores into a zone only if it may originate content there and either signs it or the zone is unsigned; otherwise at most the fallback |
 | `add-transport-signal` is an origination option, stripped from every non-inline-signing secondary on tdns-auth, so such a secondary never runs the pass and injects nothing | the option stays on a secondary and means "serve"; the storing is gated in the pass; the three readers of the option go through one helper (`addsTransportSignal`), where a server-wide default can be resolved later |
 | the chaser prepends `_dns.` to an alias target | the target is chased literally (RFC 9460 section 3) |
-| a mixed AliasMode/ServiceMode RRset is accepted | refused at load and by an update (RFC 9460 section 2.4.1) |
+| a mixed AliasMode/ServiceMode RRset is accepted | refused at the load of a primary's zone file and by an update (RFC 9460 section 2.4.1); a secondary serves what it received and loads its own saved copy, with a warning naming the owner |
 | an operator alias is injected unconditionally | injected only when it is about this server (section 4, two ways) |
 | no fallback for an alias target that is this server's identity | the same fallback as for an out-of-bailiwick NS name |
 | no warning for the option on a zone that does not name this server | one warning at start-up |

@@ -956,12 +956,23 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 	}
 
 	// An SVCB RRset that mixes an AliasMode record with ServiceMode ones is
-	// refused with the load: a client ignores the ServiceMode records beside
-	// the alias (RFC 9460 section 2.4.1), so the zone would serve records
-	// nobody uses, and the operator would not know.
+	// refused with the load of a zone this server authors: a client ignores
+	// the ServiceMode records beside the alias (RFC 9460 section 2.4.1), so the
+	// zone would serve records nobody uses, and the operator would not know.
+	//
+	// Not a secondary's. The RFC discourages the mix for the owner of a zone
+	// and tells a recipient to cope with it, and a secondary serves what its
+	// primary sent: the transfer in has no such check. Refusing the saved copy
+	// here would lose the zone at a restart with the primary down, so it loads,
+	// with a warning (#1110, as #1042 for the doubled suffix).
 	for name, od := range zd.Data.Items() {
 		if rs, ok := od.RRtypes.Get(dns.TypeSVCB); ok && svcbMixesModes(rs) {
-			return false, 0, fmt.Errorf("zone %s: %s: an SVCB RRset mixing AliasMode and ServiceMode records; a client ignores the ServiceMode ones (RFC 9460 section 2.4.1)", zd.ZoneName, name)
+			if zd.ZoneType != Secondary {
+				return false, 0, fmt.Errorf("zone %s: %s: an SVCB RRset mixing AliasMode and ServiceMode records; a client ignores the ServiceMode ones (RFC 9460 section 2.4.1)", zd.ZoneName, name)
+			}
+			lgDns.Warn("zone load: an SVCB RRset mixing AliasMode and ServiceMode records, "+
+				"as the primary sent it; a client ignores the ServiceMode ones (RFC 9460 section 2.4.1)",
+				"zone", zd.ZoneName, "owner", name)
 		}
 	}
 	// A transport signal the operator wrote is served as written; what a
