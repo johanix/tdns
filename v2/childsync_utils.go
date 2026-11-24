@@ -24,7 +24,24 @@ type UpdateResult struct {
 	EDESender    string
 	Rcode        int
 	TargetStatus map[string]TargetUpdateStatus
+
+	// readBack: the parent's answer to the UPDATE was lost, late or NXRRSET to
+	// a resend, and Rcode is NOERROR because what the parent serves is what the
+	// UPDATE asked for (confirmedByReadBack).
+	readBack bool
 }
+
+// updateReadTimeout is how long an UPDATE's sender waits for the answer.
+//
+// The library default, 2 s, is shorter than a responder is allowed to take: a
+// tdns responder answers NOERROR only once the update is applied, persisted and
+// published, and waits up to UpdateApplyTimeout for that (a parent first
+// validates the child's glue). With 2 s the sender gave up on an UPDATE the
+// parent went on to apply (#1158). The margin is for a responder that uses its
+// whole bound and then answers, with SERVFAIL.
+//
+// A variable so that a test can make it fire; nothing else sets it.
+var updateReadTimeout = UpdateApplyTimeout + 5*time.Second
 
 type TargetUpdateStatus struct {
 	Sender     string
@@ -147,7 +164,7 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 	// UPDATE would just time out — and the draft prefers TCP for all of these
 	// UPDATEs regardless of size, not only the large ones.
 	useTCP := true
-	client := &dns.Client{Net: "tcp"}
+	client := &dns.Client{Net: "tcp", ReadTimeout: updateReadTimeout}
 	if provider != nil {
 		client.TsigProvider = provider
 	}

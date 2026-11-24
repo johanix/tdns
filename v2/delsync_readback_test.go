@@ -1,0 +1,367 @@
+package tdns
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+// #1158: an UPDATE the parent applies, and answers after the sender's read
+// timeout, is applied. The sender resent it, the parent answered the resend's
+// delete NXRRSET (the record was gone), and the sender took that for a refusal.
+
+// parentMode is what a fake parent does with UPDATEs.
+type parentMode int
+
+const (
+	// parentLate applies the first UPDATE at once and answers it after
+	// firstAnswerAfter. Every later UPDATE is applied and answered at once.
+	parentLate parentMode = iota
+	// parentFirstHangs receives the first UPDATE, applies nothing and never
+	// answers. Every later UPDATE is applied and answered at once.
+	parentFirstHangs
+	// parentHangs receives every UPDATE, applies none and answers none.
+	parentHangs
+)
+
+type lateParent struct {
+	addr             string
+	mode             parentMode
+	firstAnswerAfter time.Duration
+
+	mu      sync.Mutex
+	ns      []dns.RR // the NS RRset it holds for child.example.
+	updates int
+	queries int
+	done    chan struct{}
+}
+
+// startLateParent serves UPDATE over TCP and queries over UDP on one address,
+// the way a parent does: the child sends the UPDATE and reads back with AuthQuery.
+func startLateParent(t *testing.T, mode parentMode, firstAnswerAfter time.Duration, ns ...string) *lateParent {
+	t.Helper()
+	p := &lateParent{mode: mode, firstAnswerAfter: firstAnswerAfter, done: make(chan struct{})}
+	for _, s := range ns {
+		p.ns = append(p.ns, readbackNS(t, s))
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	pc, err := net.ListenPacket("udp", ln.Addr().String())
+	if err != nil {
+		ln.Close()
+		t.Fatalf("listen udp: %v", err)
+	}
+	p.addr = ln.Addr().String()
+
+	var started sync.WaitGroup
+	for _, srv := range []*dns.Server{
+		{Listener: ln, Net: "tcp", MsgAcceptFunc: MsgAcceptFunc, Handler: dns.HandlerFunc(p.serve)},
+		{PacketConn: pc, Net: "udp", MsgAcceptFunc: MsgAcceptFunc, Handler: dns.HandlerFunc(p.serve)},
+	} {
+		started.Add(1)
+		srv.NotifyStartedFunc = started.Done
+		go func() { _ = srv.ActivateAndServe() }()
+		t.Cleanup(func() { _ = srv.Shutdown() })
+	}
+	started.Wait()
+	// Closed before the servers shut down (cleanups run last-in first), so a
+	// handler waiting to answer does not hold the shutdown.
+	t.Cleanup(func() { close(p.done) })
+	return p
+}
+
+func readbackNS(t *testing.T, s string) dns.RR {
+	t.Helper()
+	rr, err := dns.NewRR("child.example. 3600 IN NS " + s)
+	if err != nil {
+		t.Fatalf("NewRR(%s): %v", s, err)
+	}
+	return rr
+}
+
+func (p *lateParent) held() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []string
+	for _, rr := range p.ns {
+		out = append(out, rr.(*dns.NS).Ns)
+	}
+	return out
+}
+
+func (p *lateParent) serve(w dns.ResponseWriter, r *dns.Msg) {
+	m := new(dns.Msg)
+	m.SetReply(r)
+	if r.Opcode != dns.OpcodeUpdate {
+		p.mu.Lock()
+		p.queries++
+		if len(r.Question) == 1 && r.Question[0].Qtype == dns.TypeNS {
+			m.Ns = append(m.Ns, p.ns...) // a referral, as a parent answers for a delegation
+		}
+		p.mu.Unlock()
+		_ = w.WriteMsg(m)
+		return
+	}
+
+	p.mu.Lock()
+	p.updates++
+	n := p.updates
+	hang := p.mode == parentHangs || (p.mode == parentFirstHangs && n == 1)
+	if !hang {
+		m.Rcode = p.applyLocked(r.Ns)
+	}
+	p.mu.Unlock()
+
+	if hang {
+		<-p.done
+		return
+	}
+	if n == 1 && p.mode == parentLate {
+		select {
+		case <-time.After(p.firstAnswerAfter):
+		case <-p.done:
+			return
+		}
+	}
+	_ = w.WriteMsg(m)
+}
+
+// applyLocked applies an UPDATE's NS records the way a tdns parent does: a
+// delete of a record it does not hold refuses the whole UPDATE with NXRRSET
+// (#843), and nothing in it is applied.
+func (p *lateParent) applyLocked(update []dns.RR) int {
+	held := func(rr dns.RR) bool { return recordIn(p.ns, rr) }
+	for _, rr := range update {
+		if rr.Header().Class == dns.ClassNONE && !held(rr) {
+			return dns.RcodeNXRrset
+		}
+	}
+	for _, rr := range update {
+		switch rr.Header().Class {
+		case dns.ClassNONE:
+			var keep []dns.RR
+			for _, have := range p.ns {
+				if !sameRecord(have, rr) {
+					keep = append(keep, have)
+				}
+			}
+			p.ns = keep
+		case dns.ClassINET:
+			if !held(rr) {
+				p.ns = append(p.ns, inClassIN(rr))
+			}
+		}
+	}
+	return dns.RcodeSuccess
+}
+
+func readBackChild(p *lateParent) *ZoneData {
+	zd := &ZoneData{ZoneName: "child.example.", Logger: log.New(io.Discard, "", 0)}
+	zd.SetParent("example.")
+	zd.ParentServers = []string{p.addr}
+	return zd
+}
+
+// deleteNS is the child's UPDATE deleting the given nameservers.
+func deleteNS(t *testing.T, ns ...string) *dns.Msg {
+	t.Helper()
+	var removes []dns.RR
+	for _, s := range ns {
+		removes = append(removes, readbackNS(t, s))
+	}
+	m, err := CreateChildUpdate("example.", "child.example.", nil, removes)
+	if err != nil {
+		t.Fatalf("CreateChildUpdate: %v", err)
+	}
+	return m
+}
+
+func withReadTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := updateReadTimeout
+	updateReadTimeout = d
+	t.Cleanup(func() { updateReadTimeout = prev })
+}
+
+// The case of the issue, through the sender the parent-first delete uses: the
+// parent applies the delete and answers 3 s later, past the library's 2 s
+// default read timeout. The delete is confirmed, and the parent was sent it
+// once.
+func TestDeleteTheParentAnswersLateIsConfirmed(t *testing.T) {
+	p := startLateParent(t, parentLate, 3*time.Second, "ns1.child.example.", "tmp.example.")
+
+	const zone = "child.example."
+	kdb := newTestKeyDB(t)
+	generateSig0Key(t, kdb, zone, Sig0StateActive)
+	zd := &ZoneData{ZoneName: zone, KeyDB: kdb, Logger: log.New(io.Discard, "", 0)}
+	zd.SetParent("example.")
+	zd.ParentServers = []string{p.addr}
+
+	status := DelegationSyncStatus{NsRemoves: []dns.RR{readbackNS(t, "tmp.example.")}}
+	msg, rcode, ur, err := zd.sendDelegationUpdate(context.Background(), kdb, status,
+		&DsyncTarget{Name: "update.example.", Addresses: []string{p.addr}}, UpdateModeDelta,
+		parentFirstUpdateAttempts, parentFirstUpdateDelay)
+	if err != nil {
+		t.Fatalf("a delete the parent applied was reported as not confirmed: %v", err)
+	}
+	if rcode != dns.RcodeSuccess || ur.Rcode != dns.RcodeSuccess {
+		t.Errorf("rcode = %s, ur.Rcode = %s, want NOERROR", dns.RcodeToString[int(rcode)], dns.RcodeToString[ur.Rcode])
+	}
+	if got := p.held(); len(got) != 1 || got[0] != "ns1.child.example." {
+		t.Errorf("the parent holds %v, want only ns1.child.example.", got)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.updates != 1 {
+		t.Errorf("the parent was sent %d UPDATEs, want 1 (%s)", p.updates, msg)
+	}
+}
+
+// With the read timeout short enough to fire, the parent's NXRRSET to the
+// resend is the delete's own result: the parent serves the delegation the UPDATE
+// asked for, so it is confirmed -- without taking the NXRRSET for a refusal.
+func TestNXRRSETToAResendAfterATimeoutIsReadBack(t *testing.T) {
+	withReadTimeout(t, 300*time.Millisecond)
+	p := startLateParent(t, parentLate, 2*time.Second, "ns1.child.example.", "tmp.example.")
+	zd := readBackChild(p)
+
+	rcode, ur, err := zd.sendUpdateAttempts(context.Background(), deleteNS(t, "tmp.example."),
+		"example.", []string{p.addr}, 2, time.Millisecond)
+	if err != nil {
+		t.Fatalf("a delete the parent applied was reported as failed: %v", err)
+	}
+	if rcode != dns.RcodeSuccess || ur.Rcode != dns.RcodeSuccess || ur.EDEFound {
+		t.Errorf("rcode = %s, ur = %+v, want NOERROR with the NXRRSET dropped", dns.RcodeToString[rcode], ur)
+	}
+	if !ur.readBack {
+		t.Error("the result does not say it was confirmed by reading the parent")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.updates != 2 || p.queries == 0 {
+		t.Errorf("updates = %d, queries = %d, want the resend and a read of the parent", p.updates, p.queries)
+	}
+}
+
+// When every attempt goes unanswered, the UPDATE is not reported as failed
+// before what the parent serves has been read.
+func TestUnansweredAttemptsReadTheParentBeforeFailing(t *testing.T) {
+	withReadTimeout(t, 300*time.Millisecond)
+
+	t.Run("the parent applied it", func(t *testing.T) {
+		p := startLateParent(t, parentLate, 2*time.Second, "ns1.child.example.", "tmp.example.")
+		_, ur, err := readBackChild(p).sendUpdateAttempts(context.Background(), deleteNS(t, "tmp.example."),
+			"example.", []string{p.addr}, 1, time.Millisecond)
+		if err != nil || !ur.readBack {
+			t.Fatalf("err = %v, readBack = %v, want the late apply confirmed", err, ur.readBack)
+		}
+	})
+
+	t.Run("the parent did not apply it", func(t *testing.T) {
+		p := startLateParent(t, parentHangs, 0, "ns1.child.example.", "tmp.example.")
+		_, ur, err := readBackChild(p).sendUpdateAttempts(context.Background(), deleteNS(t, "tmp.example."),
+			"example.", []string{p.addr}, 2, time.Millisecond)
+		if !errors.Is(err, ErrUpdateUnreachable) || ur.readBack {
+			t.Fatalf("err = %v, readBack = %v, want the unanswered UPDATE reported as failed", err, ur.readBack)
+		}
+	})
+}
+
+// An NXRRSET after an unanswered attempt is still a refusal when the parent does
+// not serve what the UPDATE asked for. Two deletes, one of a record the parent
+// never held: it refuses the whole UPDATE, the first attempt never arrived, and
+// the other record is still there. "NXRRSET means the records are gone" would
+// have called this applied.
+func TestNXRRSETAfterATimeoutIsARefusalWhenTheParentStillHoldsTheRecord(t *testing.T) {
+	withReadTimeout(t, 300*time.Millisecond)
+	p := startLateParent(t, parentFirstHangs, 0, "ns1.child.example.", "tmp.example.")
+
+	_, ur, err := readBackChild(p).sendUpdateAttempts(context.Background(), deleteNS(t, "tmp.example.", "never.example."),
+		"example.", []string{p.addr}, 2, time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "NXRRSET") || ur.readBack {
+		t.Fatalf("err = %v, readBack = %v, want the NXRRSET refusal", err, ur.readBack)
+	}
+	if got := p.held(); len(got) != 2 {
+		t.Errorf("the parent holds %v, want both nameservers", got)
+	}
+}
+
+// An NXRRSET with no attempt before it unanswered is the parent's answer and
+// nothing else: no read of the parent, and the refusal stands.
+func TestNXRRSETWithoutATimeoutIsARefusal(t *testing.T) {
+	p := startLateParent(t, parentLate, 0, "ns1.child.example.")
+
+	_, ur, err := readBackChild(p).sendUpdateAttempts(context.Background(), deleteNS(t, "tmp.example."),
+		"example.", []string{p.addr}, 2, time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "NXRRSET") || ur.readBack {
+		t.Fatalf("err = %v, readBack = %v, want the NXRRSET refusal", err, ur.readBack)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.queries != 0 {
+		t.Errorf("the parent was read %d times for an answer that settled the matter", p.queries)
+	}
+}
+
+// A parent that cannot be read leaves the outcome unknown, and says so; it does
+// not turn the unanswered attempt into a refusal, nor into a success.
+func TestUnreadableParentLeavesTheOutcomeUnknown(t *testing.T) {
+	withReadTimeout(t, 300*time.Millisecond)
+	p := startLateParent(t, parentLate, 2*time.Second, "ns1.child.example.", "tmp.example.")
+	zd := readBackChild(p)
+	dead, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zd.ParentServers = []string{dead.LocalAddr().String()}
+	dead.Close()
+
+	_, ur, err := zd.sendUpdateAttempts(context.Background(), deleteNS(t, "tmp.example."),
+		"example.", []string{p.addr}, 2, time.Millisecond)
+	if !errors.Is(err, errUpdateOutcomeUnknown) || ur.readBack {
+		t.Fatalf("err = %v, readBack = %v, want an unknown outcome", err, ur.readBack)
+	}
+}
+
+func TestParentServesUpdate(t *testing.T) {
+	p := startLateParent(t, parentLate, 0, "ns1.child.example.", "ns2.child.example.")
+	zd := readBackChild(p)
+
+	replace := func(ns ...string) []dns.RR {
+		var set []dns.RR
+		for _, s := range ns {
+			set = append(set, readbackNS(t, s))
+		}
+		m, err := CreateChildReplaceUpdate("example.", "child.example.", set, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.Ns
+	}
+	for _, c := range []struct {
+		name    string
+		update  []dns.RR
+		applied bool
+	}{
+		{"replace with what it holds", replace("ns1.child.example.", "ns2.child.example."), true},
+		{"replace with a nameserver it lacks", replace("ns1.child.example.", "ns3.child.example."), false},
+		{"replace with fewer", replace("ns1.child.example."), false},
+		{"delete one it lacks", deleteNS(t, "ns3.child.example.").Ns, true},
+		{"delete one it holds", deleteNS(t, "ns2.child.example.").Ns, false},
+	} {
+		applied, detail, err := zd.parentServesUpdate(c.update)
+		if err != nil || applied != c.applied {
+			t.Errorf("%s: applied = %v (%s), err = %v, want %v", c.name, applied, detail, err, c.applied)
+		}
+	}
+}

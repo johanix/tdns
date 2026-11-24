@@ -53,6 +53,10 @@ func (zd *ZoneData) sendDelegationUpdate(ctx context.Context, kdb *KeyDB,
 		return "", 0, ur, err
 	}
 	msg := fmt.Sprintf("SendUpdate(%s) returned rcode %s", parent, dns.RcodeToString[rcode])
+	if ur.readBack {
+		msg = fmt.Sprintf("SendUpdate(%s) got no usable answer, but the parent serves the delegation the update asked for",
+			parent)
+	}
 	lgDns.Info("SendDelegationUpdate: update sent",
 		"zone", zd.ZoneName, "parent", parent, "mode", mode, "rcode", dns.RcodeToString[rcode])
 	return msg, uint8(rcode), ur, nil

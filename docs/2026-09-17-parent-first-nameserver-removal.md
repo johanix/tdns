@@ -69,6 +69,25 @@ The parent's answer is bounded at 60 seconds. UPDATE is tried twice, one
 second apart: enough for one BADKEY re-bootstrap. Someone is waiting on the
 answer, so a REFUSED is not retried with the background sync's backoff.
 
+Each UPDATE waits up to `updateReadTimeout` (15 s) for its answer, not the DNS
+library's 2 s: a parent answers once the change is applied and published, and
+may first validate the child's glue (`UpdateApplyTimeout` is 10 s).
+
+An attempt that gets no answer is not one the parent did not apply (#1158). The
+parent may have applied it and answered after the child stopped listening, and
+a resend then deletes a record that is gone, which a tdns parent answers
+NXRRSET (#843). So after an unanswered attempt, the answers are not taken at
+their word (`sendUpdateAttempts`, `parentServesUpdate`):
+
+- an NXRRSET to a resend, and running out of attempts with the last one
+  unanswered, are settled by reading what the parent's nameservers serve. If
+  the parent serves what the UPDATE asked for (every record it adds, none it
+  deletes), the change is confirmed;
+- if it does not, the NXRRSET stands as a refusal, and an UPDATE that never got
+  an answer is reported as failed;
+- if the parent cannot be read, the outcome is unknown and is reported as such,
+  not as a refusal.
+
 The three steps run detached from the caller's cancellation. A client that
 hangs up after step 1 must not leave the zone half-changed with nobody to undo
 it.
@@ -109,6 +128,9 @@ moment it is asked, so the order itself is under test. Covered:
 - zones without `parentsync` unchanged;
 - a DNS UPDATE refusal and its EDE;
 - the plan filter;
+- a delete the parent applies and answers late, past the old 2 s timeout, and
+  the read-back of an unanswered attempt (`v2/delsync_readback_test.go`, against
+  a stand-in parent that serves UPDATE over TCP and queries over UDP);
 - the kept-nameserver glue split.
 
 Also covered: an API update and a DNS UPDATE that arrive during the parent wait

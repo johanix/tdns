@@ -193,17 +193,72 @@ func (zd *ZoneData) SendUpdateWithRetry(ctx context.Context, msg *dns.Msg, paren
 
 // sendUpdateAttempts is SendUpdateWithRetry with the budget chosen by the
 // caller.
+//
+// An attempt that got no answer is not an attempt the parent did not apply: it
+// may have applied it and answered after the read timeout (#1158). So once an
+// attempt has gone unanswered, the parent's answers no longer settle the
+// outcome by themselves:
+//   - An NXRRSET to a later attempt is a delete of a record that is gone, and
+//     the first attempt may be why. What the parent serves decides
+//     (parentServesUpdate): the UPDATE's result there is NOERROR, anything else
+//     is the NXRRSET it was, and a parent that cannot be read leaves the outcome
+//     unknown, which is retried like an attempt with no answer.
+//   - When the attempts run out with the last of them unanswered, what the
+//     parent serves is read once more before the UPDATE is reported as failed.
 func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, msg *dns.Msg, parent string, addrs []string,
 	attempts int, initialDelay time.Duration) (int, UpdateResult, error) {
-	return sendUpdateWithRetry(ctx, attempts, initialDelay,
+
+	var everUnanswered, lastUnanswered bool
+	rcode, ur, err := sendUpdateWithRetry(ctx, attempts, initialDelay,
 		func() (int, UpdateResult, error) {
-			return SendUpdate(ctx, msg, parent, addrs)
+			rcode, ur, err := SendUpdate(ctx, msg, parent, addrs)
+			lastUnanswered = err != nil
+			if err != nil {
+				everUnanswered = true
+				return rcode, ur, err
+			}
+			if rcode != dns.RcodeNXRrset || !everUnanswered {
+				return rcode, ur, nil
+			}
+			applied, detail, rerr := zd.parentServesUpdate(msg.Ns)
+			switch {
+			case rerr != nil:
+				lastUnanswered = true
+				return 0, ur, fmt.Errorf("%w: the parent answered NXRRSET to a resend of an UPDATE it had not answered,"+
+					" and what it serves could not be read to tell whether the first was applied: %w",
+					errUpdateOutcomeUnknown, rerr)
+			case applied:
+				lgDns.Info("the parent answered NXRRSET to a resend, but serves what the first UPDATE asked for: it was applied, and its answer did not arrive",
+					"zone", zd.ZoneName, "parent", parent)
+				return dns.RcodeSuccess, confirmedByReadBack(ur), nil
+			}
+			lgDns.Warn("the parent answered NXRRSET to a resend, and does not serve what the UPDATE asked for",
+				"zone", zd.ZoneName, "parent", parent, "difference", detail)
+			return rcode, ur, nil
 		},
 		func() error {
 			// The caller's context, not a fresh Background one: a re-bootstrap
 			// is part of the operation being cancelled, not separate from it.
 			return zd.reBootstrapSig0KeyAfterBADKEY(ctx)
 		})
+	if err == nil || !lastUnanswered || ctx.Err() != nil {
+		return rcode, ur, err
+	}
+
+	applied, detail, rerr := zd.parentServesUpdate(msg.Ns)
+	switch {
+	case rerr != nil:
+		lgDns.Warn("the UPDATE got no answer, and what the parent serves could not be read to tell whether it was applied",
+			"zone", zd.ZoneName, "parent", parent, "err", rerr)
+	case applied:
+		lgDns.Info("the UPDATE got no answer, but the parent serves what it asked for: it was applied",
+			"zone", zd.ZoneName, "parent", parent)
+		return dns.RcodeSuccess, confirmedByReadBack(ur), nil
+	default:
+		lgDns.Info("the UPDATE got no answer, and the parent does not serve what it asked for",
+			"zone", zd.ZoneName, "parent", parent, "difference", detail)
+	}
+	return rcode, ur, err
 }
 
 // errBootstrapDeferredToPoll: a BADKEY re-bootstrap found a key-state poll for
