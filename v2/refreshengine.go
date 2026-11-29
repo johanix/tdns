@@ -70,7 +70,9 @@ func runTransportSignalPass(zd *ZoneData, conf *Config) {
 	if zd == nil || !zd.addsTransportSignal() {
 		return
 	}
-	if err := zd.CreateTransportSignalRRs(conf); err != nil {
+	// The configuration as last accepted, not conf, which a reload decodes
+	// in place (transportSignalConfig).
+	if err := zd.CreateTransportSignalRRs(conf.transportSignalConfig()); err != nil {
 		lgEngine.Error("transport signal pass failed", "zone", zd.ZoneName, "error", err)
 	}
 }
@@ -204,6 +206,14 @@ func initialLoadZone(ctx context.Context, zd *ZoneData, zone string, zr ZoneRefr
 
 	// Check if this is a catalog zone and parse it
 	if zd.Options[OptCatalogZone] {
+		// A catalog this server originates: its member list is rebuilt from
+		// what it was loaded with (rebuildCatalogMembership), and again once
+		// the journal has been replayed (completeFirstZonePolicyAndLoad).
+		// This first one keeps the list from being empty if the load stops
+		// before the replay.
+		if _, err := rebuildCatalogMembership(zd); err != nil {
+			lgEngine.Error("failed to rebuild the catalog's member list", "zone", zone, "error", err)
+		}
 		lgEngine.Info("parsing catalog zone member zones", "zone", zone)
 		catalogUpdate, err := ParseCatalogZone(zd)
 		if err != nil {
@@ -490,6 +500,16 @@ func completeFirstZonePolicyAndLoad(ctx context.Context, zd *ZoneData, conf *Con
 	// deltas hold everything that has happened since. Serving the file alone
 	// would silently roll the zone back to that point.
 	replayZoneDeltasOnLoad(zd)
+
+	// A catalog this server originates: its member list again, now from the
+	// replayed content. The rebuild at the start of the load read the file
+	// alone, and a member added since the last write of the file is only in
+	// the journal; left out of the list, the next catalog edit would drop it.
+	if zd.Options[OptCatalogZone] {
+		if _, err := rebuildCatalogMembership(zd); err != nil {
+			lgEngine.Error("failed to rebuild the catalog's member list after the journal replay", "zone", zd.ZoneName, "error", err)
+		}
+	}
 
 	// The transport signal. After the bind, so that it is signed with the
 	// policy's keys and lifetime; after the replay, so that it is derived from
@@ -917,6 +937,12 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 						// notify addresses, upstream, zonefile, zone store, options, update policy, DNSSEC policy, etc.
 						// Only update fields that are actually set in ZoneRefresher (non-zero/non-empty values)
 						zd.mu.Lock()
+						// Before the options and the type change: a tdns-agent zone
+						// whose origination this update ends must not keep serving
+						// what it wrote itself (markRelayCopyIfOriginationEnded). A
+						// config reload has swapped the options already, in
+						// ParseZones, and marked the copy there.
+						wasOriginating := zoneMayOriginateContent(zd)
 						// Notify + ACLs. For a config-bearing refresher (reload),
 						// assign even when nil/empty so a config that REMOVES a notify
 						// list or an ACL actually clears it (empty downstreams => deny,
@@ -1015,6 +1041,7 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 								lgEngine.Warn("MultiSigner config not found, keeping existing", "multisigner", zr.MultiSigner, "zone", zone)
 							}
 						}
+						zd.markRelayCopyIfOriginationEnded(wasOriginating)
 						zd.mu.Unlock()
 
 						// Policy sync only on config-bearing refreshers (same gate
@@ -1135,6 +1162,7 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 						DownstreamAuth:    zr.DownstreamAuth,
 						Zonefile:          zr.Zonefile,
 						Template:          zr.Template,
+						InlineTsigKey:     zr.InlineTsigKey,
 						ZoneType:          zr.ZoneType,
 						Options:           zr.Options,
 						OutboundSoaSerial: zr.OutboundSoaSerial,
@@ -1188,28 +1216,13 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 					} else if len(zd.OnFirstLoad) == 0 {
 						zd.OnFirstLoad = append(zd.OnFirstLoad, func(*ZoneData) {})
 					}
-					// Template-driven dynamic zones (dynamic primaries): wire
-					// delegation sync on first load, as ParseZones does for
-					// static zones. Scoped to zr.Template != "" so no
-					// pre-existing dynamic-zone class changes behavior.
-					// SetupZoneSync's parentsync path does an
-					// unbounded send to DelegationSyncQ, and OnFirstLoad
-					// callbacks run inside this engine loop — dispatch async so
-					// a full/stopped consumer cannot stall refresh processing.
-					if zr.Template != "" && (zd.Options[OptChildSync] || zd.Options[OptParentSync]) {
-						delegationSyncQ := conf.Internal.DelegationSyncQ
-						zd.OnFirstLoad = append(zd.OnFirstLoad, func(z *ZoneData) {
-							if delegationSyncQ == nil {
-								lgEngine.Error("DelegationSyncQ not available", "zone", z.ZoneName)
-								return
-							}
-							go func() {
-								if err := z.SetupZoneSync(delegationSyncQ); err != nil {
-									lgEngine.Error("SetupZoneSync failed", "zone", z.ZoneName, "error", err)
-								}
-							}()
-						})
-					}
+					// Delegation sync on first load, as ParseZones does for a
+					// static zone: for every zone whose options ask for it.
+					// This used to require a template and childsync or
+					// parentsync, so a zone added through the API without a
+					// template, or with parentsync-proxy, lost its setup at
+					// every restart (#1151).
+					zd.registerZoneSyncSetup(conf.Internal.DelegationSyncQ)
 					zd.mu.Unlock()
 
 					// Same entitlement as a config-defined zone: this branch
@@ -1221,6 +1234,14 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 					zd.registerStandardRefreshHooks(conf.Internal.DelegationSyncQ)
 
 					Zones.Set(zone, zd)
+
+					// A persisted template-driven zone whose template did not
+					// expand at boot: loaded without the template's outbound
+					// settings, and says why. After Zones.Set, because
+					// SetError republishes the zone.
+					if zr.TemplateWarning != "" {
+						zd.SetError(TemplateWarning, "%s", zr.TemplateWarning)
+					}
 
 					if _, err := initialLoadZone(ctx, zd, zone, zr, conf, refreshCounters); err != nil {
 						noteRefreshFailure(zd, zone, err, "zone refresh failed")
@@ -1400,7 +1421,7 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 			var err error
 			if zone != "" {
 				if zd, exist := Zones.Get(zone); exist {
-					if zd.Error {
+					if zd.blocksSerialBump() {
 						lgEngine.Warn("zone in error state, not bumping serial", "zone", zone, "error", zd.ErrorMsg)
 						resp.Error = true
 						resp.ErrorMsg = fmt.Sprintf("Zone %s is in error state: %s. Not bumping serial.", zone, zd.ErrorMsg)
