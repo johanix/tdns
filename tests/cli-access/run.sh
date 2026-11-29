@@ -6,7 +6,8 @@
 #   ship              copy the rig, the client binaries, the public certs and
 #                     the CLI host's configs to the CLI host ($CLI_SSH)
 #   start | stop | status
-#   verify SUITE...   socket | roles | pins | all; one PASS/FAIL/SKIP line
+#   verify SUITE...   socket | roles | pins | all, or simple (#1210, on its
+#                     own); one PASS/FAIL/SKIP line
 #                     per assertion, exit 0 only if all passed and none skipped
 #   clean             stop the daemons, remove the rig's sockets and state
 #
@@ -41,7 +42,8 @@ ship() {
 	tmp=$(mktemp -d /tmp/cli-access-ship.XXXXXX)
 	mkdir -p "$tmp/cli-access/bin" "$tmp/cli-access/certs" "$tmp/cli-access/ncli" "$tmp/cli-access/home"
 	cp -R "$SRC" "$tmp/cli-access/src"
-	cp "$BIN/tdns-ncli" "$BIN/tdns-cli" "$BIN/dog" "$BIN/BUILD" "$tmp/cli-access/bin/"
+	# tdns-auth too: the simple suite runs one on the CLI host (B19).
+	cp "$BIN/tdns-auth" "$BIN/tdns-ncli" "$BIN/tdns-cli" "$BIN/dog" "$BIN/BUILD" "$tmp/cli-access/bin/"
 	cp "$CERTS"/*.crt "$CERTS/pins.txt" "$tmp/cli-access/certs/"
 	# Client keys only (raw.sh presents them); never the daemon's key.
 	cp "$CERTS/ro.key" "$CERTS/rw.key" "$CERTS/off.key" "$CERTS/unknown.key" "$tmp/cli-access/certs/"
