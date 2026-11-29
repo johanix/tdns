@@ -374,6 +374,13 @@ func jwkFromDNSKEYPublicKey(alg uint8, pk []byte) (*JSONWebKey, error) {
 				return nil, fmt.Errorf("%w: short RSA key", ErrDNSKEYPublicKey)
 			}
 			el, off = int(pk[1])<<8|int(pk[2]), 3
+			// RFC 3110 section 2: the three-octet form is for exponents
+			// longer than 255 octets. A short one written this way would be
+			// rewritten in the short form on import: other RDATA, other DS
+			// digest input, and the same key tag.
+			if el < 256 {
+				return nil, fmt.Errorf("%w: RSA exponent of %d octets in the extended length form (RFC 3110 wants the one-octet form)", ErrDNSKEYPublicKey, el)
+			}
 		}
 		if el == 0 || len(pk) <= off+el {
 			return nil, fmt.Errorf("%w: RSA exponent length %d does not fit a %d-octet key", ErrDNSKEYPublicKey, el, len(pk))
@@ -473,8 +480,10 @@ type DNSSECJWK struct {
 }
 
 // MarshalJSON writes the key with "dnskey" as its last member, as in the
-// draft's examples.
-func (d *DNSSECJWK) MarshalJSON() ([]byte, error) {
+// draft's examples. It has a value receiver, like JSONWebKey.MarshalJSON:
+// json.Marshal(*d) and a map value cannot be addressed, so a pointer
+// receiver would be skipped and the Go field names written instead.
+func (d DNSSECJWK) MarshalJSON() ([]byte, error) {
 	if d.Key == nil || d.DNSKEY == nil {
 		return nil, fmt.Errorf("%w: DNSSEC JWK needs key material and \"dnskey\"", ErrDNSKEYParamMissing)
 	}
