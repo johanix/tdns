@@ -313,9 +313,8 @@ func (imr *Imr) dispatchClientQuery(ctx context.Context, qname string, qtype uin
 					"collectnsaddressesfromadditional", err)
 				return replyDone(nil, rcode, cache.ContextFailure, wire, err)
 			}
-			if len(serverMap) == 0 {
-				return replyDone(nil, rcode, cache.ContextReferral, wire, nil)
-			}
+			// With no server addresses yet, the walk looks them up
+			// (walkGluelessZone).
 			rrset, rcode, cacheCtx, transport, err := imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, zonename, force, visitedZones, privacy)
 			return replyDone(rrset, rcode, cacheCtx, transport, err)
 		}

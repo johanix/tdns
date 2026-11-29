@@ -28,6 +28,7 @@ import (
 //	other.test.  a stub zone holding ns1.other.test. A <loopback>
 const (
 	oobZone     = "oob.test."
+	oobZone2    = "oob2.test." // a second zone on the same nameserver
 	oobNSName   = "ns1.other.test."
 	oobNSZone   = "other.test."
 	oobStubZone = "stub.test."
@@ -66,20 +67,22 @@ func startOOBAuthDouble(t *testing.T, nsADelay time.Duration) *oobAuthDouble {
 		}
 	}
 	mux := dns.NewServeMux()
-	mux.HandleFunc(oobZone, func(w dns.ResponseWriter, r *dns.Msg) {
-		m := new(dns.Msg)
-		m.SetReply(r)
-		m.Authoritative = true
-		if q := r.Question[0]; q.Qtype == dns.TypeA {
-			m.Answer = append(m.Answer, &dns.A{
-				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-				A:   net.IPv4(192, 0, 2, 1),
-			})
-		} else {
-			m.Ns = append(m.Ns, soa(oobZone))
-		}
-		_ = w.WriteMsg(m)
-	})
+	for _, zone := range []string{oobZone, oobZone2} {
+		mux.HandleFunc(zone, func(w dns.ResponseWriter, r *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Authoritative = true
+			if q := r.Question[0]; q.Qtype == dns.TypeA {
+				m.Answer = append(m.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.IPv4(192, 0, 2, 1),
+				})
+			} else {
+				m.Ns = append(m.Ns, soa(zone))
+			}
+			_ = w.WriteMsg(m)
+		})
+	}
 	mux.HandleFunc(oobNSZone, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
@@ -230,23 +233,19 @@ func TestReferralStoresKnownOutOfBailiwickServers(t *testing.T) {
 
 // A referral whose out-of-bailiwick servers have no known addresses resolves
 // them in the background, and the result reaches the zone's server map after
-// the query that triggered it has returned and its context is gone. Referrals
-// that arrive while the lookup runs do not start another one.
+// the query that triggered it has stopped waiting and its context is gone.
+// Referrals that arrive while the lookup runs do not start another one.
 func TestReferralResolvesOutOfBailiwickServersInBackground(t *testing.T) {
 	d := startOOBAuthDouble(t, 300*time.Millisecond)
 	imr := newOOBTestImr(t, d)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	qname := "a." + oobZone
 	for i := 0; i < 3; i++ {
-		// No server has an address yet, so the referral returns at once.
-		_, _, cctx, _, err := imr.handleReferral(ctx, qname, dns.TypeA,
-			oobReferral(qname), false, map[string]bool{}, "", core.TransportDo53, edns0.PrivacyNone, nil)
-		if err != nil || cctx != cache.ContextReferral {
-			t.Fatalf("referral %d: context=%s err=%v", i, cache.CacheContextToString[cctx], err)
-		}
+		// The walk that follows the referral stops waiting for the address
+		// long before the lookup ends.
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		_, _ = followNoAddress(ctx, imr, oobZone)
+		cancel()
 	}
-	cancel() // the queries that saw the referrals are over
 
 	deadline := time.Now().Add(5 * time.Second)
 	for len(storedServerAddrs(imr.Cache, oobZone)) == 0 {
@@ -276,12 +275,8 @@ func TestNSAddressFallbacksStoreServers(t *testing.T) {
 		{"expandServerMapWithMissingNS", func(zone string) {
 			imr.expandServerMapWithMissingNS(ctx, "host."+zone, dns.TypeA, map[string]*cache.AuthServer{})
 		}},
-		{"resolveNSAddresses", func(zone string) {
-			_, err := imr.resolveNSAddresses(ctx, zone, "host."+zone, dns.TypeA, map[string]*cache.AuthServer{},
-				func(map[string]*cache.AuthServer) (bool, error) { return true, nil })
-			if err != nil {
-				t.Errorf("resolveNSAddresses: %v", err)
-			}
+		{"walkGluelessZone", func(zone string) {
+			imr.walkGluelessZone(ctx, "host."+zone, dns.TypeA, zone, false, map[string]bool{}, edns0.PrivacyNone)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -976,17 +976,16 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 	}
 	// One set of minimisation counters for the whole request (design
 	// section 6). The lookups below each start a walk of their own: the
-	// referral loop, an NS address continuation, the validation of the
-	// answer. Created here, they all count against the same name and
-	// request. withQmin keeps a set already on ctx.
+	// question's, the walks of the zones it meets without glue
+	// (walkGluelessZone), the validation of the answer. Created here, they
+	// all count against the same name and request. withQmin keeps a set
+	// already on ctx.
 	if imr.qminOn() {
 		ctx = imr.withQmin(ctx)
 	}
 	// What the lookups below run as: the resolver's own lookup, or a DNS
 	// client's when the caller asked for that (AsClientQuery).
 	lookupCtx := imrQueryContext(ctx)
-
-	maxiter := 12
 
 	resp := Response{
 		Validated: false,
@@ -1105,208 +1104,43 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 		}
 	}
 
-	for {
-		if maxiter <= 0 {
-			imr.lgImr().Warn("ImrQuery: max iterations reached, giving up")
-			resp.Error = true
-			resp.ErrorMsg = "max iterations reached, giving up"
-			return &resp, fmt.Errorf("max iterations reached, giving up")
-		} else {
-			maxiter--
-		}
-		bestmatch, authservers, serverless, err := imr.serversForQuestion(qname, qtype)
-		if err != nil {
-			resp.Error = true
-			resp.ErrorMsg = fmt.Sprintf("Error finding the zone cut: %v", err)
-			return &resp, err
-		}
-		imr.lgImr().Debug("ImrQuery: best zone match", "qname", qname, "bestmatch", bestmatch, "serverless", serverless)
-		// ss := servers
-
-		switch {
-		case len(authservers) == 0 && !serverless:
-			// Use helper function to resolve NS addresses
-			done, err := imr.resolveNSAddresses(ctx, bestmatch, qname, qtype, authservers, func(authservers map[string]*cache.AuthServer) (bool, error) {
-				rrset, rcode, context, _, err := imr.IterativeDNSQueryInZone(lookupCtx, qname, qtype, authservers, bestmatch, fresh, edns0.PrivacyNone) // privacy is a client signal, and ImrQuery has none to pass on
-				if err != nil {
-					imr.lgImr().Error("IterativeDNSQuery failed", "err", err)
-					// return false, nil // Continue trying
-					return false, err
-				}
-				if rrset != nil {
-					imr.lgImr().Debug("ImrQuery: received response from IterativeDNSQuery", "count", len(rrset.RRs))
-					resp.RRset = rrset
-					return true, nil // Success, stop trying
-				}
-				if rcode == dns.RcodeNameError {
-					imr.lgImr().Debug("ImrQuery: received NXDOMAIN, no point in continuing", "qname", qname)
-					freshDenial(cache.ContextNXDOMAIN)
-					return true, nil // Success (negative response), stop trying
-				}
-				switch context {
-				case cache.ContextReferral:
-					return false, nil // Continue trying
-				case cache.ContextNoErrNoAns:
-					freshDenial(cache.ContextNoErrNoAns)
-					return true, nil // Success (negative response), stop trying
-				}
-				return false, nil // Continue trying
-			})
-			if err != nil {
-				resp.Error = true
-				resp.ErrorMsg = err.Error()
-				return &resp, err
-			}
-			if done {
-				validateResponse()
-				return &resp, nil
-			}
-			// If we get here, we tried all responses without finding a usable address
-			imr.lgImr().Warn("ImrQuery: failed to resolve query using any nameserver address", "qname", qname, "qtype", dns.TypeToString[qtype])
-			resp.Error = true
-			resp.ErrorMsg = fmt.Sprintf("Failed to resolve query %q, %s, using any nameserver address", qname, dns.TypeToString[qtype])
-			return &resp, nil
-
-		case len(authservers) < 4:
-			// ss = servers
-		default:
-			// ss = servers[:3]
-			// ss = append(servers, "...")
-		}
-
-		imr.lgImr().Debug("ImrQuery: sending query to auth servers", "qname", qname, "qtype", dns.TypeToString[qtype], "count", len(authservers))
-
-		rrset, rcode, context, _, err := imr.IterativeDNSQueryInZone(lookupCtx, qname, qtype, authservers, bestmatch, fresh, edns0.PrivacyNone) // privacy is a client signal, and ImrQuery has none to pass on
-		// log.Printf("Recursor: response from AuthDNSQuery: rcode: %d, err: %v", rrset, rcode, err)
-		if err != nil {
-			resp.Error = true
-			resp.ErrorMsg = fmt.Sprintf("Error from IterativeDNSQuery: %v", err)
-			return &resp, err
-		}
-
-		if rrset != nil {
-			imr.lgImr().Debug("ImrQuery: received response from IterativeDNSQuery", "count", len(rrset.RRs))
-			resp.RRset = rrset
-			validateResponse()
-			return &resp, nil
-		}
-		if rcode == dns.RcodeNameError {
-			imr.lgImr().Debug("ImrQuery: received NXDOMAIN, no point in continuing", "qname", qname)
-			freshDenial(cache.ContextNXDOMAIN)
-			return &resp, nil
-		}
-		switch context {
-		case cache.ContextReferral:
-			continue // if all is good we will now hit the new referral and get further
-		case cache.ContextNoErrNoAns:
-			freshDenial(cache.ContextNoErrNoAns)
-			return &resp, nil
-		}
+	// One walk answers the question. It starts from the closest cached zone
+	// cut that holds it (for a DS, the parent's), or from the zone this server
+	// answers from itself (#842), or forwards it (#722), and follows every
+	// referral, those to a zone whose servers have no address yet included
+	// (walkGluelessZone).
+	rrset, rcode, context, _, err := imr.IterativeDNSQuery(lookupCtx, qname, qtype, nil, fresh, edns0.PrivacyNone) // privacy is a client signal, and ImrQuery has none to pass on
+	if errors.Is(err, errNoServerAddress) {
+		// No nameserver of a zone on the way got an address: an error
+		// response, not an error. A caller that skips a name it cannot
+		// resolve and goes on, as FetchParentData does, relies on that.
+		imr.lgImr().Warn("ImrQuery: failed to resolve query using any nameserver address", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
+		resp.Error = true
+		resp.ErrorMsg = fmt.Sprintf("Failed to resolve query %q, %s, using any nameserver address", qname, dns.TypeToString[qtype])
+		return &resp, nil
 	}
-}
-
-// resolveNSAddresses resolves the addresses of bestmatch's nameservers when
-// the zone's server map has none. It calls onResponse each time a nameserver
-// gets an address, with authservers holding every server that has one so far,
-// and stops when onResponse is done. Returns true if a response was handled,
-// false if no usable address was found, and an error if something went wrong.
-//
-// The lookups run at once, one per nameserver name (nsLookup): a name whose
-// lookup is already running, typically started by the referral that brought
-// the query here, is joined rather than looked up a second time, and a name
-// whose shared server already has addresses needs no lookup at all. A lookup
-// goes on after this returns, and stores what it finds in the zone's map.
-func (imr *Imr) resolveNSAddresses(ctx context.Context, bestmatch string, qname string, qtype uint16,
-	authservers map[string]*cache.AuthServer,
-	onResponse func(authservers map[string]*cache.AuthServer) (bool, error)) (bool, error) {
-
-	imr.lgImr().Debug("resolveNSAddresses: no server addresses", "zone", bestmatch, "qname", qname)
-	cnsrrset := imr.Cache.Get(bestmatch, dns.TypeNS)
-	if cnsrrset == nil || cnsrrset.RRset == nil {
-		imr.lgImr().Warn("resolveNSAddresses: no nameservers either, giving up", "zone", bestmatch)
-		return false, fmt.Errorf("no nameservers for zone %q", bestmatch)
+	if err != nil {
+		resp.Error = true
+		resp.ErrorMsg = fmt.Sprintf("Error from IterativeDNSQuery: %v", err)
+		return &resp, err
 	}
-
-	imr.lgImr().Debug("resolveNSAddresses: have nameserver names", "zone", bestmatch, "count", len(cnsrrset.RRset.RRs))
-
-	// Each nameserver's shared server is sent here once its lookup has ended
-	// (or at once, if it needs none). Buffered for all of them, so a sender
-	// never blocks on a receiver that has returned.
-	resolved := make(chan *cache.AuthServer, len(cnsrrset.RRset.RRs))
-	want := 0
-	for _, rr := range cnsrrset.RRset.RRs {
-		ns, ok := rr.(*dns.NS)
-		if !ok {
-			continue
-		}
-		want++
-		srv := imr.Cache.GetOrCreateAuthServer(ns.Ns)
-		if len(srv.GetAddrs()) > 0 {
-			resolved <- srv
-			continue
-		}
-		go func(ctx context.Context, srv *cache.AuthServer, done <-chan struct{}) {
-			select {
-			case <-done:
-				resolved <- srv
-			case <-ctx.Done():
-			}
-		}(ctx, srv, imr.nsLookup(ctx, ns.Ns, bestmatch))
+	switch {
+	case rrset != nil:
+		imr.lgImr().Debug("ImrQuery: received response from IterativeDNSQuery", "count", len(rrset.RRs))
+		resp.RRset = rrset
+		validateResponse()
+	case rcode == dns.RcodeNameError:
+		imr.lgImr().Debug("ImrQuery: received NXDOMAIN, no point in continuing", "qname", qname)
+		freshDenial(cache.ContextNXDOMAIN)
+	case context == cache.ContextNoErrNoAns:
+		freshDenial(cache.ContextNoErrNoAns)
+	default:
+		resp.Error = true
+		resp.ErrorMsg = fmt.Sprintf("no answer to %q %s (rcode %s, context %s)", qname, dns.TypeToString[qtype],
+			dns.RcodeToString[rcode], cache.CacheContextToString[context])
+		return &resp, errors.New(resp.ErrorMsg)
 	}
-
-	for i := 0; i < want; i++ {
-		var srv *cache.AuthServer
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case srv = <-resolved:
-		}
-		if len(srv.GetAddrs()) == 0 {
-			continue
-		}
-
-		// Add it to authservers, and to the zone's cached server map:
-		// authservers is the caller's copy (#682).
-		authservers[cache.ServerKey(srv.Name)] = srv
-		imr.storeZoneServers(bestmatch, authservers)
-
-		// Call the callback to handle the response
-		done, err := onResponse(authservers)
-		if err != nil {
-			return false, err
-		}
-		if done {
-			return true, nil
-		}
-	}
-
-	// If we get here, we tried all responses without finding a usable address
-	imr.lgImr().Warn("resolveNSAddresses: failed to resolve query using any nameserver address", "qname", qname, "qtype", dns.TypeToString[qtype])
-	return false, nil
-}
-
-// serversForQuestion is where imrQuery and Responder send <qname, qtype>.
-// A question about a zone this server is authoritative for goes to that zone,
-// with no servers: IterativeDNSQuery answers it from the zone (#842). A
-// forwarded question goes to its forward zone, named in zone, with no servers
-// either: IterativeDNSQuery forwards it. serverless reports both, and for
-// neither is a zone cut looked for. Any other question goes to the closest
-// cached zone cut that holds it, with that zone's servers, which may be none
-// yet (resolveNSAddresses).
-//
-// The cut came first once. With no servers there, resolveNSAddresses needs the
-// cut's NS RRset, and for a forwarded root whose root NS had expired that was
-// `no nameservers for zone ""` before the forward was consulted (#722).
-func (imr *Imr) serversForQuestion(qname string, qtype uint16) (zone string, servers map[string]*cache.AuthServer, serverless bool, err error) {
-	if z := imr.ownZoneFor(qname, qtype); z != nil {
-		return z.Apex(), nil, true, nil
-	}
-	if fz := imr.forwardZoneForQuestion(qname, qtype); fz != nil {
-		return fz.Zone, nil, true, nil
-	}
-	// For, not the bare name: a DS is asked of the parent's servers.
-	zone, servers, err = imr.Cache.FindClosestKnownZoneFor(qname, qtype)
-	return zone, servers, false, err
+	return &resp, nil
 }
 
 // setPrivacyStatus tells a client that asked for privacy what it actually got:
@@ -1359,10 +1193,8 @@ func privacyUnavailableZone(err error, fallback string) string {
 // EDEPrivacyRequestedUnavailable, naming the zone whose servers offered no
 // encrypted transport.
 //
-// Shared by both paths that can hit that dead end -- the direct query and the
-// one that first has to resolve NS addresses. Without it the second path
-// answered a bare SERVFAIL, indistinguishable from any other failure, for a
-// client that had explicitly asked to be told why.
+// Without it the client got a bare SERVFAIL, indistinguishable from any other
+// failure, although it had explicitly asked to be told why.
 func attachPrivacyUnavailableEDE(m, r *dns.Msg, zone string, msgoptions *edns0.MsgOptions) {
 	m.SetRcode(r, dns.RcodeServerFailure)
 	// An EDE has nowhere to live in a response to a query that carried no OPT.
@@ -1544,111 +1376,7 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 	}
 
 	m.SetRcode(r, dns.RcodeServerFailure)
-	if msgoptions.RD {
-		imr.lgImr().Debug("ImrResponder: not in cache, querying", "qname", qname, "qtype", dns.TypeToString[qtype])
-		maxiter := 12
-
-		for {
-			if maxiter <= 0 {
-				imr.lgImr().Warn("ImrResponder: max iterations reached, giving up")
-				return
-			} else {
-				maxiter--
-			}
-			// For, not the bare name: a DS is PARENT-side data, and asking the
-			// qname's own servers for it got REFUSED from a child that is not
-			// also the parent, and a SERVFAIL for the client (#150). A
-			// forwarded question has no servers here, and needs none; nor
-			// does one this server answers from its own zone.
-			bestmatch, authservers, serverless, err := imr.serversForQuestion(qname, qtype)
-			if err != nil {
-				// resp.Error = true
-				// resp.ErrorMsg = fmt.Sprintf("Error from FindClosestKnownZone: %v", err)
-				// m.SetRcode(r, dns.RcodeServerFailure)
-				w.WriteMsg(m)
-				return
-			}
-			imr.lgImr().Debug("ImrResponder: best zone match", "qname", qname, "bestmatch", bestmatch, "serverless", serverless)
-
-			switch {
-			case len(authservers) == 0 && !serverless:
-				// Use helper function to resolve NS addresses
-				// Note: The callback is called after processing each A/AAAA response.
-				// We try the query for each address we discover, similar to the original code.
-				// A strict-privacy dead end hit inside the callback is
-				// remembered rather than returned: a later address may still
-				// produce an answer, and only if none does is this the reason
-				// the query failed. Losing it made the responder answer a bare
-				// SERVFAIL here while the direct path below answered with the
-				// EDE, for the same failure.
-				var privacyErr error
-				done, err := imr.resolveNSAddresses(ctx, bestmatch, qname, qtype, authservers, func(authservers map[string]*cache.AuthServer) (bool, error) {
-					// Try querying with the current set of authservers
-					rrset, rcode, context, transport, err := imr.IterativeDNSQueryInZone(ctx, qname, qtype, authservers, bestmatch, false, msgoptions.Privacy)
-					if err != nil {
-						if errors.Is(err, ErrPrivacyUnavailable) {
-							privacyErr = err
-						}
-						imr.lgImr().Error("IterativeDNSQuery failed", "err", err)
-						return false, nil // Continue trying with next address
-					}
-					done, err := imr.ProcessAuthDNSResponse(ctx, qname, qtype, rrset, rcode, context, msgoptions, m, w, r, transport)
-					if err != nil {
-						return true, err // Error occurred, stop trying
-					}
-					if done {
-						return true, nil // Success, stop trying
-					}
-					return false, nil // Continue trying with next address
-				})
-				if err != nil {
-					if errors.Is(err, ErrPrivacyUnavailable) {
-						attachPrivacyUnavailableEDE(m, r, privacyUnavailableZone(err, bestmatch), msgoptions)
-					} else {
-						m.SetRcode(r, dns.RcodeServerFailure)
-					}
-					w.WriteMsg(m)
-					return
-				}
-				if done {
-					return
-				}
-				// If we get here, we tried all responses without finding a usable address
-				imr.lgImr().Warn("ImrResponder: failed to resolve query using any nameserver address", "qname", qname, "qtype", dns.TypeToString[qtype])
-				if privacyErr != nil {
-					attachPrivacyUnavailableEDE(m, r, privacyUnavailableZone(privacyErr, bestmatch), msgoptions)
-				} else {
-					m.SetRcode(r, dns.RcodeServerFailure)
-				}
-				w.WriteMsg(m)
-				return
-			}
-
-			imr.lgImr().Debug("ImrResponder: sending query to authservers", "qname", qname, "qtype", dns.TypeToString[qtype], "count", len(authservers), "zone", bestmatch)
-			rrset, rcode, context, transport, err := imr.IterativeDNSQueryInZone(ctx, qname, qtype, authservers, bestmatch, false, msgoptions.Privacy)
-			// log.Printf("Recursor: response from AuthDNSQuery: rcode: %d, err: %v", rrset, rcode, err)
-			if err != nil {
-				// Strict privacy was requested and no encrypted transport was
-				// available: SERVFAIL + EDE, rather than quietly leaking the
-				// query in cleartext.
-				if errors.Is(err, ErrPrivacyUnavailable) {
-					attachPrivacyUnavailableEDE(m, r, privacyUnavailableZone(err, bestmatch), msgoptions)
-					w.WriteMsg(m)
-					return
-				}
-				w.WriteMsg(m)
-				return
-			}
-			done, err := imr.ProcessAuthDNSResponse(ctx, qname, qtype, rrset, rcode, context, msgoptions, m, w, r, transport)
-			if err != nil {
-				return
-			}
-			if done {
-				return
-			}
-			continue
-		}
-	} else {
+	if !msgoptions.RD {
 		imr.lgImr().Debug("not in cache and RD bit is not set, refusing", "qname", qname, "qtype", dns.TypeToString[qtype])
 		m.SetRcode(r, dns.RcodeRefused)
 		m.Ns = append(m.Ns, &dns.TXT{
@@ -1658,11 +1386,32 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 		w.WriteMsg(m)
 		return
 	}
+	imr.lgImr().Debug("ImrResponder: not in cache, querying", "qname", qname, "qtype", dns.TypeToString[qtype])
+	// One walk, as in imrQuery. It starts from the closest cached zone cut
+	// that holds the question: for a DS that is the parent's, as asking the
+	// qname's own servers got REFUSED from a child that is not also the
+	// parent, and a SERVFAIL for the client (#150).
+	rrset, rcode, context, transport, err := imr.IterativeDNSQuery(ctx, qname, qtype, nil, false, msgoptions.Privacy)
+	if err != nil {
+		// Strict privacy was requested and no encrypted transport was
+		// available: SERVFAIL + EDE, rather than quietly leaking the query in
+		// cleartext. The EDE names the zone the walk failed in, which the
+		// error carries; an error that names none falls back to the closest
+		// zone cut.
+		if errors.Is(err, ErrPrivacyUnavailable) {
+			fallback, _, _ := imr.Cache.FindClosestKnownZoneFor(qname, qtype)
+			attachPrivacyUnavailableEDE(m, r, privacyUnavailableZone(err, fallback), msgoptions)
+		}
+		w.WriteMsg(m)
+		return
+	}
+	imr.ProcessAuthDNSResponse(ctx, qname, qtype, rrset, rcode, context, msgoptions, m, w, r, transport)
 }
 
-// returns true if we have a response (i.e. we're done), false if we have an error
-// all errors are treated as "done"
-func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype uint16, rrset *core.RRset, rcode int, context cache.CacheContext, msgoptions *edns0.MsgOptions, m *dns.Msg, w dns.ResponseWriter, r *dns.Msg, transport core.Transport) (bool, error) {
+// ProcessAuthDNSResponse answers the client with what the walk returned: the
+// data, a denial, or a SERVFAIL when it holds neither. It writes exactly one
+// response on every path.
+func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype uint16, rrset *core.RRset, rcode int, context cache.CacheContext, msgoptions *edns0.MsgOptions, m *dns.Msg, w dns.ResponseWriter, r *dns.Msg, transport core.Transport) {
 	imr.lgImr().Debug("ProcessAuthDNSResponse", "qname", qname, "rcode", rcode, "context", context, "DO", msgoptions.DO, "CD", msgoptions.CD)
 	// qname is a CNAME, and what came back is the data or the denial at the
 	// chain's last name: the answer is the chain, built from its cached links
@@ -1677,7 +1426,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 	if followsCNAME(ctx, qtype) && (rrset == nil || len(rrset.RRs) == 0 || !core.EqualNames(rrset.Name, qname)) {
 		outcome := imr.serveChain(ctx, w, r, m, qname, qtype, msgoptions, privacyStatusFor(transport), imr.freshChainGrace())
 		if outcome == chainServed {
-			return true, nil
+			return
 		}
 		if outcome == chainIncomplete || (rrset != nil && len(rrset.RRs) > 0) {
 			imr.lgImr().Debug("ProcessAuthDNSResponse: a CNAME chain was followed but cannot be answered from its links",
@@ -1685,7 +1434,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 			m.Answer, m.Ns = nil, nil
 			m.SetRcode(r, dns.RcodeServerFailure)
 			w.WriteMsg(m)
-			return true, nil
+			return
 		}
 	}
 	m.SetRcode(r, rcode)
@@ -1774,7 +1523,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 						edns0.AttachEDEToResponse(m, edns0.EDEDNSSECBogus)
 					}
 					w.WriteMsg(m)
-					return false, err
+					return
 				}
 			}
 		}
@@ -1800,13 +1549,13 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 				}
 			}
 			w.WriteMsg(m)
-			return true, nil
+			return
 		}
 		appendWildcardProof(m, entry, msgoptions)
 		attachAnswerEDE(m, r, vstate, edeCode, edeText, msgoptions)
 		imr.setPrivacyStatus(m, msgoptions, privacyStatusFor(transport))
 		w.WriteMsg(m)
-		return true, nil
+		return
 	}
 	// A negative answer was fetched over a transport just as a positive one
 	// was, so it carries the same status. Omitting it here was a hole a client
@@ -1828,7 +1577,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		cached := imr.Cache.Get(qname, qtype)
 		if servfail, ede := imr.denialServfail(cached, msgoptions); servfail {
 			writeDenialServfail(w, r, m, ede)
-			return true, nil
+			return
 		}
 		rc := dns.RcodeNameError
 		if cached != nil {
@@ -1838,23 +1587,23 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
 		imr.setPrivacyStatus(m, msgoptions, privacyStatusFor(transport))
 		w.WriteMsg(m)
-		return true, nil
-	case cache.ContextReferral:
-		// continue // if all is good we will now hit the new referral and get further
-		return false, nil
+		return
 	case cache.ContextNoErrNoAns:
 		cached := imr.Cache.Get(qname, qtype)
 		if servfail, ede := imr.denialServfail(cached, msgoptions); servfail {
 			writeDenialServfail(w, r, m, ede)
-			return true, nil
+			return
 		}
 		m.SetRcode(r, dns.RcodeSuccess)
 		imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
 		imr.setPrivacyStatus(m, msgoptions, privacyStatusFor(transport))
 		w.WriteMsg(m)
-		return true, nil
+		return
 	}
-	return false, nil
+	// No data and no denial: the walk ends in one or the other, or in an
+	// error, which Responder has answered.
+	m.SetRcode(r, dns.RcodeServerFailure)
+	w.WriteMsg(m)
 }
 
 // freshEntry reads the cache entry for <name, t> that the query being answered

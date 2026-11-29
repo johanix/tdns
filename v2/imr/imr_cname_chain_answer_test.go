@@ -456,7 +456,7 @@ func freshAnswer(t *testing.T, imr *Imr, qname string, qtype uint16, rrset *core
 	t.Helper()
 	r, opts := verdictQuery{do: true}.msgFor(qname, qtype)
 	w := &fakeResponseWriter{}
-	_, _ = imr.ProcessAuthDNSResponse(context.Background(), qname, qtype, rrset, rcode, cctx, opts, new(dns.Msg), w, r, core.TransportDo53)
+	imr.ProcessAuthDNSResponse(context.Background(), qname, qtype, rrset, rcode, cctx, opts, new(dns.Msg), w, r, core.TransportDo53)
 	if w.msg == nil {
 		t.Fatalf("%s %s: nothing written", qname, dns.TypeToString[qtype])
 	}

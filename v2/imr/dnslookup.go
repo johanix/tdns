@@ -1326,6 +1326,7 @@ func (imr *Imr) IterativeDNSQuery(ctx context.Context, qname string, qtype uint1
 // zone (referralLeavesZone). With serversZone "", as from IterativeDNSQuery,
 // it is found from the servers when the lookup starts (zoneOfServers).
 func (imr *Imr) IterativeDNSQueryInZone(ctx context.Context, qname string, qtype uint16, serverMap map[string]*cache.AuthServer, serversZone string, force bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
+	ctx = context.WithValue(ctx, walkCallerKey{}, ctx) // walkLeg
 	return imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, serversZone, force, make(map[string]bool), privacy)
 }
 
@@ -1530,10 +1531,13 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 	if fz := imr.forwardZoneForQuestion(qname, qtype); fz != nil {
 		return imr.forwardQuery(ctx, qname, qtype, fz, force, privacy)
 	}
-	// A caller that found the question forwarded sent it with no servers. A
-	// reload that has removed the forward since leaves it to be iterated after
-	// all, from the closest cached zone cut, as it would be if asked now: with
-	// no servers, the walk below would have nothing to try.
+	// No servers: the question starts from the closest cached zone cut that
+	// holds it, with that zone's servers, which may have no address yet
+	// (walkGluelessZone). imrQuery and Responder send every question so, and a
+	// referral to a zone whose servers have no address yet arrives so. A
+	// question a caller found forwarded comes with none too, and a reload
+	// that has removed the forward since leaves it to be iterated after all,
+	// as it would be if asked now.
 	if len(serverMap) == 0 {
 		serversZone, serverMap, _ = imr.Cache.FindClosestKnownZoneFor(qname, qtype)
 	}
@@ -1549,7 +1553,140 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 	// probes, the original question and the referrals they follow each walk
 	// a set of servers (askServers), and all of them wait within it.
 	ctx, _ = signalWaitBudgetFor(ctx)
+	if len(serverMap) == 0 {
+		return imr.walkGluelessZone(ctx, qname, qtype, serversZone, force, visitedZones, privacy)
+	}
 	return imr.resolveMinimised(ctx, qname, qtype, serverMap, serversZone, force, visitedZones, privacy)
+}
+
+// errNoServerAddress is a walk that met a zone none of whose nameservers got
+// an address (walkGluelessZone).
+var errNoServerAddress = errors.New("no nameserver address")
+
+// walkGluelessZone walks zone, which has no server with an address yet: a
+// zone met through a glueless delegation, or the closest cached cut of a
+// question. It looks the nameservers up at once, one lookup per name
+// (nsLookup): a name whose lookup is already running, typically started by the
+// referral that brought the walk here, is joined rather than looked up a
+// second time, and a name whose shared server already has addresses needs no
+// lookup at all. A lookup goes on when the walk stops waiting, and stores what
+// it finds in the zone's map.
+//
+// Each time a nameserver gets an address, the zone is walked with every server
+// that has one so far, until a walk ends in data or a denial. Each such walk
+// is one the walk's caller would start then (walkLeg): it has a query budget
+// of its own and its own record of the referrals it follows. The wait for the
+// addresses counts against no query budget, only against the caller's
+// deadline. imrQuery and Responder did this in loops of their own, for the
+// first glueless cut only, when the walk returned its referral to them.
+func (imr *Imr) walkGluelessZone(ctx context.Context, qname string, qtype uint16, zone string, force bool, visitedZones map[string]bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
+	nsrrset := imr.Cache.Get(zone, dns.TypeNS)
+	if nsrrset == nil || nsrrset.RRset == nil {
+		return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, fmt.Errorf("no nameservers for zone %q", zone)
+	}
+	wait := walkCaller(ctx)
+	// Each nameserver's shared server is sent here once its lookup has ended
+	// (or at once, if it needs none). Buffered for all of them, so a sender
+	// never blocks on a walk that has stopped waiting.
+	resolved := make(chan *cache.AuthServer, len(nsrrset.RRset.RRs))
+	want := 0
+	for _, rr := range nsrrset.RRset.RRs {
+		ns, ok := rr.(*dns.NS)
+		if !ok {
+			continue
+		}
+		want++
+		srv := imr.Cache.GetOrCreateAuthServer(ns.Ns)
+		if len(srv.GetAddrs()) > 0 {
+			resolved <- srv
+			continue
+		}
+		go func(done <-chan struct{}) {
+			select {
+			case <-done:
+				resolved <- srv
+			case <-wait.Done():
+			}
+		}(imr.nsLookup(ctx, ns.Ns, zone))
+	}
+
+	servers := map[string]*cache.AuthServer{}
+	var firstErr, privacyErr error
+	for ; want > 0; want-- {
+		var srv *cache.AuthServer
+		select {
+		case srv = <-resolved:
+		case <-wait.Done():
+			return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, wait.Err()
+		}
+		if len(srv.GetAddrs()) == 0 {
+			continue
+		}
+		servers[cache.ServerKey(srv.Name)] = srv
+		// The zone's cached map gets it too: the walk's is a copy (#682).
+		imr.storeZoneServers(zone, servers)
+		leg, cancel := imr.walkLeg(ctx)
+		rrset, rcode, cctx, transport, err := imr.resolveMinimised(leg, qname, qtype, maps.Clone(servers), zone, force, maps.Clone(visitedZones), privacy)
+		cancel()
+		if err == nil && (rrset != nil || rcode == dns.RcodeNameError || cctx == cache.ContextNXDOMAIN || cctx == cache.ContextNoErrNoAns) {
+			return rrset, rcode, cctx, transport, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		// A strict-privacy dead end is the reason the walk failed if no
+		// later server answers: Responder answers it with its EDE.
+		if errors.Is(err, ErrPrivacyUnavailable) {
+			privacyErr = err
+		}
+	}
+	switch {
+	case privacyErr != nil:
+		firstErr = privacyErr
+	case firstErr == nil:
+		firstErr = fmt.Errorf("zone %q: %w that answers %s %s", zone, errNoServerAddress, qname, dns.TypeToString[qtype])
+	}
+	return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, firstErr
+}
+
+// walkCallerKey carries, on a walk's context, the context the walk was started
+// with (IterativeDNSQueryInZone).
+type walkCallerKey struct{}
+
+// callerBound has the values of one context and the deadline and cancellation
+// of another.
+type callerBound struct {
+	context.Context
+	values context.Context
+}
+
+func (c callerBound) Value(key any) any { return c.values.Value(key) }
+
+// walkCaller is ctx with the deadline and cancellation of the context its walk
+// was started with, rather than the walk's query budget.
+func walkCaller(ctx context.Context) context.Context {
+	if caller, ok := ctx.Value(walkCallerKey{}).(context.Context); ok {
+		return callerBound{caller, ctx}
+	}
+	return ctx
+}
+
+// walkLeg is the context of one walk of a glueless zone (walkGluelessZone):
+// ctx's values, with the query budget and the signal-wait budget a walk the
+// caller started now would get. A Responder walk's caller has no deadline, so
+// the leg's budget is its own, as each step of Responder's loop had; imrQuery's
+// legs stay within the budget of the request.
+func (imr *Imr) walkLeg(ctx context.Context) (context.Context, context.CancelFunc) {
+	caller, ok := ctx.Value(walkCallerKey{}).(context.Context)
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	b, _ := caller.Value(signalWaitBudgetKey{}).(*signalWaitBudget)
+	leg, _ := signalWaitBudgetFor(context.WithValue(callerBound{caller, ctx}, signalWaitBudgetKey{}, b))
+	if budget := imr.Tuning.QueryBudget; budget > 0 {
+		return context.WithTimeout(leg, budget)
+	}
+	return context.WithCancel(leg)
 }
 
 // walkErr wraps the underlying error with the diagnostic state of the
@@ -3458,7 +3595,8 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 			//      address. The current foreground query may not see the
 			//      result, but the next one will, and
 			//      expandServerMapWithMissingNS handles the "we need this
-			//      address right now" case as a fallback.
+			//      address right now" case as a fallback (walkGluelessZone
+			//      when no server has an address).
 			//
 			// Case 1 servers are stored in the zone's cached map too:
 			// ParseAdditionalForNSAddrs stored it before they were added here,
@@ -3544,25 +3682,21 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		}
 	}
 
-	if len(serverMap) == 0 {
-		if adopt != nil {
-			adopt.zone = zonename
-		}
-		return nil, r.MsgHdr.Rcode, cache.ContextReferral, transport, nil
-	}
-	// rrcache.Logger.Printf("*** handleReferral: calling revalidateReferralNS for zone %s, serverMap: %+v", zonename, serverMap)
 	imr.scheduleReferralNSRevalidation(zonename, serverMap)
 	// A probe caches the delegation and keeps walking from the referred zone.
 	// Following the name that was sent would reveal labels the plan had not
-	// yet meant to send.
+	// yet meant to send. With no server addresses yet it gets no servers, and
+	// stops (adoptReferral).
 	if adopt != nil {
 		adopt.zone = zonename
 		adopt.servers = serverMap
 		return nil, dns.RcodeSuccess, cache.ContextReferral, transport, nil
 	}
-	//rrcache.Logger.Printf("*** handleReferral: revalidateReferralNS returned, calling IterativeDNSQuery for zone %s, serverMap: %+v", zonename, serverMap)
-	rrset, rcode, cacheCtx, transport, err := imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, zonename, force, visitedZones, privacy)
-	return rrset, rcode, cacheCtx, transport, err
+	// The referral is followed even when no server has an address yet (a
+	// glueless delegation): the walk below finds the zone's empty map, looks
+	// the servers up and walks the zone with the first that has an address
+	// (walkGluelessZone).
+	return imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, zonename, force, visitedZones, privacy)
 }
 
 const maxNSRevalidateServers = 3
@@ -4266,53 +4400,31 @@ func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint
 		return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, err
 	}
 	ctx = context.WithValue(ctx, cnameChainKey{}, chain)
-	// A referral IterativeDNSQuery could not follow yet is retried; nothing
-	// else is.
-	const maxAttempts = 10
-	var combinedTransport core.Transport = core.TransportDoQ // Start with encrypted, will downgrade if needed
-	hasUnencryptedHop := false
-	for i := 0; i < maxAttempts; i++ {
-		select {
-		case <-ctx.Done():
-			return nil, 0, cache.ContextFailure, core.TransportDo53, ctx.Err()
-		default:
-		}
-		imr.lgDns().Debug("IterativeDNSQuery: found CNAME target, chasing", "target", target)
-		bestmatch, tmpservers, err := imr.Cache.FindClosestKnownZoneFor(target, qtype)
-		if err != nil {
-			imr.Cache.Logger.Printf("*** IterativeDNSQuery: Error from FindClosestKnownZoneFor: %v", err)
-			return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, err
-		}
-		imr.lgDns().Debug("IterativeDNSQuery: best match for CNAME target", "target", target, "zone", bestmatch)
-		tmprrset, rcode, context, hopTransport, err := imr.IterativeDNSQueryInZone(ctx, target, qtype, tmpservers, bestmatch, force, privacy)
-		if err != nil {
-			imr.Cache.Logger.Printf("*** IterativeDNSQuery: Error from IterativeDNSQuery: %v", err)
-			return nil, rcode, context, core.TransportDo53, err
-		}
-		// Track if any hop used unencrypted transport
-		if !core.IsEncryptedTransport(hopTransport) {
-			hasUnencryptedHop = true
-			combinedTransport = core.TransportDo53
-		} else if !hasUnencryptedHop {
-			// Only update if we haven't seen an unencrypted hop yet
-			combinedTransport = hopTransport
-		}
-		if tmprrset != nil && len(tmprrset.RRs) != 0 {
-			// The data at the chain's last name. When target is itself a
-			// CNAME, IterativeDNSQuery has already followed the rest of the
-			// chain; chasing it again repeated every later link.
-			return tmprrset, rcode, context, combinedTransport, nil
-		}
-		// A chain that ends in a name that does not exist, or in a name
-		// without data of this type. Only NXDOMAIN ended the chase before:
-		// NODATA sent it back to the same name until the attempts ran out,
-		// and the client got a SERVFAIL.
-		if rcode == dns.RcodeNameError || context == cache.ContextNXDOMAIN || context == cache.ContextNoErrNoAns {
-			return nil, rcode, context, combinedTransport, nil
-		}
+	imr.lgDns().Debug("IterativeDNSQuery: found CNAME target, chasing", "target", target)
+	// From the closest cached zone cut that holds the target, following every
+	// referral, glueless ones included (walkGluelessZone).
+	rrset, rcode, cctx, transport, err := imr.IterativeDNSQuery(ctx, target, qtype, nil, force, privacy)
+	if err != nil {
+		imr.Cache.Logger.Printf("*** IterativeDNSQuery: Error from IterativeDNSQuery: %v", err)
+		return nil, rcode, cctx, core.TransportDo53, err
+	}
+	// The chain's privacy is that of its cleartext hop, if it had one.
+	if !core.IsEncryptedTransport(transport) {
+		transport = core.TransportDo53
+	}
+	// The data at the chain's last name. When target is itself a CNAME,
+	// IterativeDNSQuery has already followed the rest of the chain; chasing
+	// it again repeated every later link.
+	if rrset != nil && len(rrset.RRs) != 0 {
+		return rrset, rcode, cctx, transport, nil
+	}
+	// A chain that ends in a name that does not exist, or in a name without
+	// data of this type.
+	if rcode == dns.RcodeNameError || cctx == cache.ContextNXDOMAIN || cctx == cache.ContextNoErrNoAns {
+		return nil, rcode, cctx, transport, nil
 	}
 	return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53,
-		fmt.Errorf("CNAME target %s: no answer after %d attempts", target, maxAttempts)
+		fmt.Errorf("CNAME target %s: no answer", target)
 }
 
 func (imr *Imr) DefaultDNSKEYFetcher(ctx context.Context, name string) (*core.RRset, error) {

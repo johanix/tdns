@@ -20,8 +20,8 @@ import (
 // root. The root NS has nothing above it: fetching ". NS" requires already
 // knowing a root server's address, and the cache drops the root ServerMap
 // entry along with the NS RRset when it expires (RRsetCacheT.Get). So once it
-// goes, iteration has no starting point, resolveNSAddresses reports an empty
-// bestmatch, and EVERY lookup that is not already cached returns SERVFAIL --
+// goes, iteration has no starting point, the walk finds no zone cut to start
+// from, and EVERY lookup that is not already cached returns SERVFAIL --
 // permanently, while the cache keeps answering for the names it still holds.
 //
 // Priming ran exactly once, at startup, behind `if !rrcache.IsPrimed()`, and

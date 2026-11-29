@@ -78,7 +78,8 @@ func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
 // captureWriter is a dns.ResponseWriter that records the message the responder
 // wrote instead of putting it on a wire.
 type captureWriter struct {
-	got *dns.Msg
+	got    *dns.Msg
+	writes int
 }
 
 func (c *captureWriter) LocalAddr() net.Addr {
@@ -91,6 +92,7 @@ func (c *captureWriter) RemoteAddr() net.Addr {
 
 func (c *captureWriter) WriteMsg(m *dns.Msg) error {
 	c.got = m
+	c.writes++
 	return nil
 }
 
@@ -103,10 +105,11 @@ func (c *captureWriter) Hijack()                     {}
 // fakeResponseWriter captures the written message.
 type fakeResponseWriter struct {
 	dns.ResponseWriter
-	msg *dns.Msg
+	msg    *dns.Msg
+	writes int
 }
 
-func (f *fakeResponseWriter) WriteMsg(m *dns.Msg) error { f.msg = m; return nil }
+func (f *fakeResponseWriter) WriteMsg(m *dns.Msg) error { f.msg = m; f.writes++; return nil }
 
 // signingKey is a DNSKEY or a KEY (which embeds one).
 type signingKey interface {

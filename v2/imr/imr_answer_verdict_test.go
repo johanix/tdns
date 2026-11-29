@@ -78,7 +78,7 @@ func fresh(t *testing.T, imr *Imr, rrset *core.RRset, q verdictQuery) *dns.Msg {
 	t.Helper()
 	r, opts := q.msg()
 	w := &fakeResponseWriter{}
-	_, _ = imr.ProcessAuthDNSResponse(context.Background(), verdictName, dns.TypeA,
+	imr.ProcessAuthDNSResponse(context.Background(), verdictName, dns.TypeA,
 		rrset, dns.RcodeSuccess, cache.ContextAnswer, opts, new(dns.Msg), w, r, core.TransportDo53)
 	if w.msg == nil {
 		t.Fatal("fresh path wrote nothing")
@@ -351,7 +351,7 @@ func TestFreshAndCachedDenialsAgree(t *testing.T) {
 
 				r, opts := v.q.msgFor(denied, dns.TypeA)
 				fw := &fakeResponseWriter{}
-				_, _ = imr.ProcessAuthDNSResponse(context.Background(), denied, dns.TypeA, nil, k.rcode, k.context,
+				imr.ProcessAuthDNSResponse(context.Background(), denied, dns.TypeA, nil, k.rcode, k.context,
 					opts, new(dns.Msg), fw, r, core.TransportDo53)
 				if fw.msg == nil {
 					t.Fatal("fresh path wrote nothing")

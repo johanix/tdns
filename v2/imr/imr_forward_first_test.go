@@ -323,8 +323,8 @@ func TestCacheForwardedHookFollowsTheZoneTable(t *testing.T) {
 	if _, ok := sub.Cache.ServersFor("www.example.", dns.TypeA); ok {
 		t.Error("ServersFor(www.example.) has something to ask, with nothing cached")
 	}
-	if _, _, forwarded, _ := sub.serversForQuestion("www.example.", dns.TypeA); forwarded {
-		t.Error("serversForQuestion forwards a name outside the forward zone")
+	if sub.forwardZoneForQuestion("www.example.", dns.TypeA) != nil {
+		t.Error("forwardZoneForQuestion forwards a name outside the forward zone")
 	}
 
 	none := newForwardTestImr(t, nil)
@@ -348,9 +348,8 @@ func TestAQuestionWhoseForwardWasRemovedIsIterated(t *testing.T) {
 		{"the fetchers (ServersFor)", func(imr *Imr) (map[string]*cache.AuthServer, bool) {
 			return imr.Cache.ServersFor(qname, dns.TypeA)
 		}},
-		{"imrQuery and Responder (serversForQuestion)", func(imr *Imr) (map[string]*cache.AuthServer, bool) {
-			_, servers, forwarded, _ := imr.serversForQuestion(qname, dns.TypeA)
-			return servers, forwarded
+		{"imrQuery and Responder (no servers)", func(imr *Imr) (map[string]*cache.AuthServer, bool) {
+			return nil, imr.forwardZoneForQuestion(qname, dns.TypeA) != nil
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {

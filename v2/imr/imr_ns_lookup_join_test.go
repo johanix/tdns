@@ -5,7 +5,9 @@ package imr
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,10 +19,10 @@ import (
 
 // One address lookup per nameserver name, on every path (nsLookup). The first
 // query into a zone whose nameservers are all out-of-bailiwick meets the
-// referral, which starts the lookups in the background, and then falls
-// straight into a fallback that needs the same addresses. The fallback used to
-// send its own queries next to the background ones. Uses the auth double and
-// helpers of imr_oob_servers_stored_test.go.
+// referral, which starts the lookups in the background, and the walk that
+// follows the referral needs the same addresses. It used to send its own
+// queries next to the background ones. Uses the auth double and helpers of
+// imr_oob_servers_stored_test.go.
 
 // referralTo is the parent's referral to zone: NS oobNSName only, no glue.
 func referralTo(zone, qname string) *dns.Msg {
@@ -34,53 +36,35 @@ func referralTo(zone, qname string) *dns.Msg {
 	return ref
 }
 
-// referNoAddress feeds a referral to zone through handleReferral. The server
-// has no known address, so it starts the background lookup and returns.
+// followNoAddress feeds a referral to zone through handleReferral. The server
+// has no known address: the referral starts its lookup in the background, and
+// the walk that follows it waits for the address and asks the server.
+func followNoAddress(ctx context.Context, imr *Imr, zone string) (*core.RRset, error) {
+	qname := "a." + zone
+	rrset, _, _, _, err := imr.handleReferral(ctx, qname, dns.TypeA,
+		referralTo(zone, qname), false, map[string]bool{}, "", core.TransportDo53, edns0.PrivacyNone, nil)
+	if err == nil && (rrset == nil || len(rrset.RRs) != 1) {
+		err = fmt.Errorf("answer %v, want the double's A", rrset)
+	}
+	return rrset, err
+}
+
+// referNoAddress is followNoAddress, which must end in the answer.
 func referNoAddress(t *testing.T, imr *Imr, zone string) {
 	t.Helper()
-	qname := "a." + zone
-	_, _, cctx, _, err := imr.handleReferral(context.Background(), qname, dns.TypeA,
-		referralTo(zone, qname), false, map[string]bool{}, "", core.TransportDo53, edns0.PrivacyNone, nil)
-	if err != nil || cctx != cache.ContextReferral {
-		t.Fatalf("referral to %s: context=%s err=%v", zone, cache.CacheContextToString[cctx], err)
+	if _, err := followNoAddress(context.Background(), imr, zone); err != nil {
+		t.Fatalf("referral to %s: %v", zone, err)
 	}
 }
 
-// The synchronous fallback joins the lookup the referral started.
+// The walk that follows a glueless referral joins the lookup the referral
+// started, and answers.
 func TestFallbackJoinsReferralLookup(t *testing.T) {
 	d := startOOBAuthDouble(t, 300*time.Millisecond)
 	imr := newOOBTestImr(t, d)
 	referNoAddress(t, imr, oobZone)
-
-	qname := "b." + oobZone
-	_, servers, _ := imr.Cache.FindClosestKnownZone(qname)
-	if got := imr.expandServerMapWithMissingNS(context.Background(), qname, dns.TypeA, servers); got != 1 {
-		t.Errorf("expandServerMapWithMissingNS = %d, want 1", got)
-	}
 	if n := d.nsAQueries(); n != 1 {
-		t.Errorf("%s A was queried %d times, want 1: the fallback did not join the referral's lookup", oobNSName, n)
-	}
-}
-
-// resolveNSAddresses joins it too.
-func TestResolveNSAddressesJoinsReferralLookup(t *testing.T) {
-	d := startOOBAuthDouble(t, 300*time.Millisecond)
-	imr := newOOBTestImr(t, d)
-	referNoAddress(t, imr, oobZone)
-
-	var addrs []string
-	done, err := imr.resolveNSAddresses(context.Background(), oobZone, "b."+oobZone, dns.TypeA,
-		map[string]*cache.AuthServer{}, func(servers map[string]*cache.AuthServer) (bool, error) {
-			if srv := servers[cache.ServerKey(oobNSName)]; srv != nil {
-				addrs = srv.GetAddrs()
-			}
-			return true, nil
-		})
-	if err != nil || !done || len(addrs) == 0 {
-		t.Fatalf("resolveNSAddresses: done=%v err=%v addresses=%v", done, err, addrs)
-	}
-	if n := d.nsAQueries(); n != 1 {
-		t.Errorf("%s A was queried %d times, want 1: resolveNSAddresses did not join the referral's lookup", oobNSName, n)
+		t.Errorf("%s A was queried %d times, want 1: the walk did not join the referral's lookup", oobNSName, n)
 	}
 }
 
@@ -182,24 +166,28 @@ func TestLookupNeedingItsOwnNameEndsAtOnce(t *testing.T) {
 func TestTwoZonesShareOneLookup(t *testing.T) {
 	d := startOOBAuthDouble(t, 300*time.Millisecond)
 	imr := newOOBTestImr(t, d)
-	const otherZone = "oob2.test."
-	referNoAddress(t, imr, oobZone)
-	referNoAddress(t, imr, otherZone)
-
-	deadline := time.Now().Add(5 * time.Second)
-	for _, zone := range []string{oobZone, otherZone} {
-		for len(storedServerAddrs(imr.Cache, zone)) == 0 {
-			if time.Now().After(deadline) {
-				t.Fatalf("%s never reached the cached server map for %s", oobNSName, zone)
+	var wg sync.WaitGroup
+	for _, zone := range []string{oobZone, oobZone2} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := followNoAddress(context.Background(), imr, zone); err != nil {
+				t.Errorf("referral to %s: %v", zone, err)
 			}
-			time.Sleep(20 * time.Millisecond)
+		}()
+	}
+	wg.Wait()
+
+	for _, zone := range []string{oobZone, oobZone2} {
+		if len(storedServerAddrs(imr.Cache, zone)) == 0 {
+			t.Errorf("%s never reached the cached server map for %s", oobNSName, zone)
 		}
 	}
 	if n := d.nsAQueries(); n != 1 {
 		t.Errorf("%s A was queried %d times for two zones, want 1", oobNSName, n)
 	}
-	if got := storedServerAddrs(imr.Cache, otherZone); len(got) == 0 || !net.ParseIP(got[0]).Equal(net.ParseIP(d.host)) {
-		t.Errorf("%s holds %s with addresses %v, want %s", otherZone, oobNSName, got, d.host)
+	if got := storedServerAddrs(imr.Cache, oobZone2); len(got) == 0 || !net.ParseIP(got[0]).Equal(net.ParseIP(d.host)) {
+		t.Errorf("%s holds %s with addresses %v, want %s", oobZone2, oobNSName, got, d.host)
 	}
 }
 
@@ -210,7 +198,7 @@ func TestTwoZonesShareOneLookup(t *testing.T) {
 func TestNestedCallForTheSameNameRegistersItsZone(t *testing.T) {
 	d := startOOBAuthDouble(t, 300*time.Millisecond)
 	imr := newOOBTestImr(t, d)
-	const otherZone = "oob2.test."
+	const otherZone = oobZone2
 	cacheDelegation(imr.Cache, oobZone)
 	cacheDelegation(imr.Cache, otherZone)
 
