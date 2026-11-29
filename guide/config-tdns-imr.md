@@ -56,8 +56,10 @@ root (a stub for `.` that names `b.root-servers.net`) or to a private one, and
 the config cannot tell which. So with any of them and no anchor configured, the
 resolver asks the root: it fetches the root's DNSKEY RRset and uses the
 compiled-in anchor if a key in it matches one of the compiled-in DS records and
-signs the set. The choice is logged. Until it is made, answers are indeterminate,
-and while the root cannot be reached the fetch is repeated. A private root does
+signs the set with a signature valid now. The choice is logged. Until it is
+made, answers are indeterminate, and while the root cannot be reached, or its
+signature is not valid by this host's clock, the fetch is repeated. A private
+root does
 not match, and the resolver then uses no anchor at all, validates nothing (every
 signed answer is indeterminate), and logs a warning saying so: the IANA anchor
 would make every signed answer bogus. Configure the anchor for a private root.

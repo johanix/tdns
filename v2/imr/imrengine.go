@@ -2144,12 +2144,13 @@ func (imr *Imr) parseTrustAnchorsFromConfig(ic Config) (map[string][]*dns.DS, ma
 			// Not decided here: whether the root is the IANA root is a fact
 			// about the keys it serves, not about how the config reaches it.
 			// initializeImrTrustAnchors fetches them and uses the compiled-in
-			// anchor if a key among them matches it and signs the set
-			// (rootAnchorByProbe).
+			// anchor if a key among them matches it and signs the set with a
+			// signature valid now (rootAnchorByProbe).
 			imr.anchorNotice.Do(func() {
 				imr.lgImr().Info("no trust anchor configured, and the root may not be the IANA root:"+
 					" the compiled-in IANA root anchor is used if the root serves a key that matches it"+
-					" and signs its DNSKEY RRset, which is checked once the root has been fetched", "reason", why)
+					" and signs its DNSKEY RRset with a signature valid now, which is checked once the root"+
+					" has been fetched", "reason", why)
 			})
 			return dsByName, dnskeysByName, nil
 		}
@@ -2646,7 +2647,7 @@ func (imr *Imr) processTrustAnchorZone(ctx context.Context, anchorName string, d
 //   - with none of those, the compiled-in IANA root anchor, if the root is the
 //     IANA root (RootAnchorFallback), or, where the config may lead to another
 //     root, if the root serves a key that matches it and signs the DNSKEY
-//     RRset (rootAnchorByProbe)
+//     RRset with a signature valid now (rootAnchorByProbe)
 //
 // For each anchored name, it loads direct DNSKEY TAs (trusted), matches DS→DNSKEY(s),
 // validates the anchored DNSKEY RRset and then validates the NS RRset for that name.
@@ -2658,9 +2659,10 @@ func (imr *Imr) initializeImrTrustAnchors(ctx context.Context, ic Config) error 
 	}
 	// No anchor configured and a root that may not be the IANA root: the
 	// compiled-in anchor is used if that root serves a key that matches it and
-	// signs its DNSKEY RRset. A stub or a forward for "." that leads to a real
-	// root is still the real root, and its keys are validated by the anchor
-	// like any other.
+	// signs its DNSKEY RRset with a signature valid now. Until then, lookups run
+	// without it (rootAnchorByProbe keeps trying). A stub or a forward for "."
+	// that leads to a real root is still the real root, and its keys are
+	// validated by the anchor like any other.
 	if len(dsByName) == 0 && len(dnskeysByName) == 0 {
 		if probe, why := ic.RootAnchorProbe(); probe {
 			for _, ds := range imr.rootAnchorByProbe(ctx, why) {

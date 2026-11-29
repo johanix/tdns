@@ -81,9 +81,9 @@ imrengine:
    # does so at once. With a root-hints file, a "zone: ." forward or a stub for
    # "." the root may be a private one, so at start the daemon asks the root for
    # its DNSKEY RRset and uses the compiled-in anchor only if the root serves a
-   # key that matches it and signs the set. A private root does not match: the
-   # daemon then uses no anchor at all, validates nothing, and warns. Set the
-   # anchor for the root you use.
+   # key that matches it and signs the set with a signature valid now. A private
+   # root does not match: the daemon then uses no anchor at all, validates
+   # nothing, and warns. Set the anchor for the root you use.
    # Validation is on by default — require-dnssec-validation defaults to true.
    #
    # trust-anchor-ds and trust-anchor-dnskey take one record, or several, one
