@@ -194,7 +194,8 @@ func TestSignalStateIsReadTogether(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 20000; i++ {
-		_, weights, received := s.GetSignalState()
+		sig := s.Signal()
+		weights, received := sig.Weights, sig.Received
 		if received == nil {
 			continue
 		}

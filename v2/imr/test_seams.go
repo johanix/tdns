@@ -22,14 +22,16 @@ import (
 // as a received oots signal is applied. It reports whether the signal named a
 // transport the resolver uses.
 func ApplyTransportSignal(server *cache.AuthServer, kvMap map[string]uint8) bool {
-	return applyTransportMapToServer(server, kvMap)
+	return InstallTransportSignal(server, kvMap, nil, nil, "", nil)
 }
 
 // InstallTransportSignal is ApplyTransportSignal with the ports and targets a
 // signal assigned, where it arrived and the validation state of its path.
 func InstallTransportSignal(server *cache.AuthServer, kvMap map[string]uint8, ports map[core.Transport]uint16,
 	targets map[core.Transport]string, via string, path []cache.SignalHop) bool {
-	return installTransportMap(server, kvMap, ports, targets, via, path, notConfigured)
+	spec, ok := ootsSignal(kvMap)
+	spec.Ports, spec.Targets, spec.Via, spec.Path = ports, targets, via, path
+	return ok && server.InstallSignal(notConfigured, cache.BuildSignal(spec))
 }
 
 // TransportSignalFromAdditional reads server's transport signal from the
@@ -46,8 +48,7 @@ func (imr *Imr) InstallSVCBSignal(server *cache.AuthServer, svcbs []*dns.SVCB) b
 	for _, svcb := range svcbs {
 		imr.collectSVCBSignal(pending, server.Name, svcb)
 	}
-	installed, _ := imr.installSVCBSignal(server, pending[cache.ServerKey(server.Name)], notConfigured)
-	return installed
+	return imr.installSVCBSignal(server, pending[cache.ServerKey(server.Name)], notConfigured).installed
 }
 
 // SetUpTrustAnchors runs the trust-anchor set-up New and Start run, for the
@@ -59,5 +60,5 @@ func (imr *Imr) SetUpTrustAnchors(ctx context.Context, ic Config) error {
 // TransportSignalFromAnswer applies the transport signal in rrset, the answer
 // to a signal lookup at owner validated as vstate, to the servers it is for.
 func (imr *Imr) TransportSignalFromAnswer(owner string, rrset *core.RRset, vstate cache.ValidationState) {
-	imr.applyTransportRRsetFromAnswer(owner, rrset, vstate)
+	imr.installTransportRRset(aliasWalk{}, owner, rrset, vstate, notConfigured)
 }

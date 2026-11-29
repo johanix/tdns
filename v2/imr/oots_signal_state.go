@@ -6,7 +6,6 @@ package imr
 
 import (
 	"context"
-	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -474,7 +473,7 @@ var testHookAliasRefollowRead func(owner string)
 
 // refollowAliasOwner follows owner's alias again from the cache, with walk,
 // and installs what it leads to on each server of that name
-// (applyTransportRRsetWalk). It is for an owner whose alias waited for a hop's
+// (installTransportRRset). It is for an owner whose alias waited for a hop's
 // lookup that has found the hop, and for one whose cached alias the verify
 // lookup stops at (launchTransportSignalQuery).
 //
@@ -510,14 +509,14 @@ func (imr *Imr) refollowAliasOwner(walk aliasWalk, owner string) {
 	if testHookAliasRefollowRead != nil {
 		testHookAliasRefollowRead(owner)
 	}
-	imr.applyTransportRRsetWalk(walk, owner, c.RRset, c.State)
+	imr.installTransportRRset(walk, owner, c.RRset, c.State, notConfigured)
 	for range maxSignalRefollows {
 		now := imr.Cache.Get(owner, dns.TypeSVCB)
 		if now == nil || now.Context != cache.ContextAnswer || now.RRset == nil || (now.RRset == c.RRset && now.State == c.State) {
 			return
 		}
 		c = now
-		imr.applyTransportRRsetWalk(walk, owner, c.RRset, c.State)
+		imr.installTransportRRset(walk, owner, c.RRset, c.State, notConfigured)
 	}
 }
 
@@ -529,13 +528,4 @@ func (imr *Imr) refollowAliasOwner(walk aliasWalk, owner string) {
 // whose alias the cache holds (launchTransportSignalQuery).
 func signalAliasHopFound(resp *Response, err error) bool {
 	return err == nil && resp != nil && resp.RRset != nil && resp.RRset.RRtype == dns.TypeSVCB && len(resp.RRset.RRs) > 0
-}
-
-// pathCopy is set's path for one ReceivedSignal: the answer path installs one
-// set on every server of that name.
-func (set *svcbSignalSet) pathCopy() []cache.SignalHop {
-	if set == nil || set.path == nil {
-		return nil
-	}
-	return slices.Clone(set.path)
 }

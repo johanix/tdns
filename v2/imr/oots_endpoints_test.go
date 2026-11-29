@@ -157,9 +157,9 @@ func TestOOTSUndecidedRedirectAwaitsLookup(t *testing.T) {
 		}
 		set.via = cache.SignalViaResponse
 		set.path = []cache.SignalHop{{Owner: pathOwner, State: tc.state}}
-		imr.installSVCBSignal(cache.NewAuthServer(pathNS), set, notConfigured)
-		if set.awaitsLookup != tc.want {
-			t.Errorf("state %s: awaits lookup %v, want %v", cache.SignalStateString(tc.state), set.awaitsLookup, tc.want)
+		res := imr.installSVCBSignal(cache.NewAuthServer(pathNS), set, notConfigured)
+		if res.needsVerify != tc.want {
+			t.Errorf("state %s: awaits lookup %v, want %v", cache.SignalStateString(tc.state), res.needsVerify, tc.want)
 		}
 	}
 }

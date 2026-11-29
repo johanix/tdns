@@ -179,7 +179,7 @@ func TestDnskeyTransportBypassSuppressedByStrictPrivacy(t *testing.T) {
 func TestPreferredDNSKEYTransport(t *testing.T) {
 	mkServer := func(ts ...core.Transport) *cache.AuthServer {
 		s := cache.NewAuthServer("ns.example.")
-		s.Transports = ts
+		s.SetTransports(ts)
 		return s
 	}
 

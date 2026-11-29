@@ -39,14 +39,14 @@ import (
 // honouredRecords is recs without the records whose target the set's path does
 // not allow: all of them unless the path validated Secure (R1, R5). Their
 // records with TargetName "." stay, whatever the state (R2, R4). Each record
-// ignored is logged and counted on server. One ignored while the path was
-// undecided marks the set as waiting for the verifying lookup. A record left
-// whose port is on the bad-port list goes to the nameserver itself on the
-// default port (withoutBadPorts).
-func (imr *Imr) honouredRecords(server *cache.AuthServer, set *svcbSignalSet, recs []ootsRecord) []ootsRecord {
+// ignored is logged and counted on server. undecided reports that one was
+// ignored while the path was undecided: the verifying lookup may give it. A
+// record left whose port is on the bad-port list goes to the nameserver
+// itself on the default port (withoutBadPorts).
+func (imr *Imr) honouredRecords(server *cache.AuthServer, set *svcbSignalSet, recs []ootsRecord) (honoured []ootsRecord, undecided bool) {
 	state := cache.SignalPathState(set.path)
 	if state == cache.ValidationStateSecure {
-		return imr.withoutBadPorts(server, recs)
+		return imr.withoutBadPorts(server, recs), false
 	}
 	out := make([]ootsRecord, 0, len(recs))
 	ignored := 0
@@ -60,13 +60,8 @@ func (imr *Imr) honouredRecords(server *cache.AuthServer, set *svcbSignalSet, re
 			"servername", server.Name, "target", rec.target, "port", rec.port, "transports", MarshalTransport(rec.raw),
 			"state", cache.SignalStateString(state), "via", set.via, "path", cache.FormatSignalPath(set.path))
 	}
-	if ignored > 0 {
-		server.AddIgnoredRedirects(ignored)
-		if state == cache.SignalStateUnknown {
-			set.awaitsLookup = true
-		}
-	}
-	return imr.withoutBadPorts(server, out)
+	server.AddIgnoredRedirects(ignored)
+	return imr.withoutBadPorts(server, out), ignored > 0 && state == cache.SignalStateUnknown
 }
 
 // defaultEndpointsKey marks a context whose queries go to every server's

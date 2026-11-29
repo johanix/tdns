@@ -253,7 +253,7 @@ type cachedSignal struct {
 // transport signals turned off it applies nothing and reports nothing.
 //
 // A signal reaches a server through the zone server maps it is listed in
-// (applyTransportRRsetFromAnswer). A server that was in none when the answer
+// (installTransportRRset). A server that was in none when the answer
 // came in, because the zone was met afterwards or its address lookup had not
 // ended, missed it. It is applied to those servers, and to servers, the ones
 // a caller holds, whether or not they are in a zone map yet: to each that
@@ -352,7 +352,7 @@ func (imr *Imr) awaitTransportSignalsUntil(ctx context.Context, serverMap map[st
 		if owner == "" {
 			continue
 		}
-		if held := server.GetHeldSignal(); len(held.Weights) > 0 {
+		if held := server.Signal(); len(held.Weights) > 0 {
 			// A server that holds weights is not looked up again. A lookup
 			// of its signal that is already running is waited for: the
 			// signal may have come with a redirect whose path the Additional

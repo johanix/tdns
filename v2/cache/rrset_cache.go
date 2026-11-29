@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -543,7 +542,7 @@ func (rrcache *RRsetCacheT) AddStub(zone string, servers []AuthServer) error {
 	for i := range servers {
 		server := &servers[i]
 		// A stub gets a PRIVATE AuthServer instance (ServerMap only), never the
-		// shared AuthServerMap one: the setters below (SetAddrs/SetTransports/
+		// shared AuthServerMap one: the setters below (SetAddrs/InstallSignal/
 		// ForceSetSrc) would otherwise clobber the address/transport state that
 		// IMR discovery maintains for the same nameserver name, skewing ordinary
 		// recursion. TLSA visibility does NOT require sharing — it is cached at
@@ -563,94 +562,9 @@ func (rrcache *RRsetCacheT) AddStub(zone string, servers []AuthServer) error {
 		// Override defaults with config values
 		tmpauthserver.SetAddrs(server.Addrs)
 		tmpauthserver.SetConfiguredAddrs(server.Addrs)
-		tmpauthserver.SetAlpn(server.Alpn)
 		tmpauthserver.ForceSetSrc("stub")
 		tmpauthserver.PromoteConnMode(server.ConnMode)
-		// New: prefer explicit transport signal string when provided
-		if server.TransportSignal != "" {
-			kvMap, err := core.ParseTransportString(server.TransportSignal)
-			if err != nil {
-				rrcache.Logger.Printf("AddStub: invalid transport string for %s: %q: %v", server.Name, server.TransportSignal, err)
-			} else {
-				// build weights and order by weight desc (stable)
-				type pair struct {
-					k string
-					w uint8
-				}
-				var pairs []pair
-				for k, v := range kvMap {
-					pairs = append(pairs, pair{k: k, w: v})
-				}
-				slices.SortFunc(pairs, func(a, b pair) int {
-					if a.w == b.w {
-						if a.k < b.k {
-							return -1
-						}
-						if a.k > b.k {
-							return 1
-						}
-						return 0
-					}
-					if a.w > b.w {
-						return -1
-					}
-					return 1
-				})
-				var transports []core.Transport
-				var alpnOrder []string
-				weights := map[core.Transport]uint8{}
-				for _, p := range pairs {
-					t, err := core.StringToTransport(p.k)
-					if err != nil {
-						rrcache.Logger.Printf("AddStub: unknown transport %q for %s", p.k, server.Name)
-						continue
-					}
-					weights[t] = p.w
-					// tcp keeps its weight, a cap on optional TCP, but
-					// is not a transport selection chooses.
-					if !core.SelectableTransport(t) {
-						continue
-					}
-					transports = append(transports, t)
-					alpnOrder = append(alpnOrder, core.TransportToString[t])
-				}
-				tmpauthserver.SetAlpn(alpnOrder)
-				tmpauthserver.SetTransports(transports)
-				tmpauthserver.MergeTransportWeights(weights)
-				// The configured signal as written, for the transport
-				// stats, with the do53 shorthand read as udp and tcp.
-				if raw, err := core.ParseTransportStringRaw(server.TransportSignal); err == nil {
-					core.ExpandDo53Shorthand(raw)
-					received := &ReceivedSignal{Source: SignalSourceConfig, Weights: map[core.Transport]uint8{}}
-					for k, v := range raw {
-						if t, err := core.StringToTransport(k); err == nil {
-							received.Weights[t] = v
-						}
-					}
-					tmpauthserver.SetReceivedSignal(received)
-				}
-			}
-		} else {
-			// Back-compat: use ALPN order to set transports (no weights)
-			if len(server.Alpn) == 0 {
-				tmpauthserver.SetAlpn([]string{"do53"})
-				tmpauthserver.SetTransports([]core.Transport{core.TransportDo53})
-				tmpauthserver.MergeTransportWeights(map[core.Transport]uint8{core.TransportDo53: 100})
-			} else {
-				tmpauthserver.SetAlpn(server.Alpn)
-				var transports []core.Transport
-				weights := map[core.Transport]uint8{}
-				for _, alpn := range server.Alpn {
-					if t, err := core.StringToTransport(alpn); err == nil {
-						transports = append(transports, t)
-						weights[t] = 100
-					}
-				}
-				tmpauthserver.SetTransports(transports)
-				tmpauthserver.MergeTransportWeights(weights)
-				tmpauthserver.SetReceivedSignal(&ReceivedSignal{Source: SignalSourceConfig, Weights: copyMap(weights)})
-			}
-		}
+		tmpauthserver.InstallSignal(nil, BuildSignal(rrcache.stubSignal(server)))
 		authservers[ServerKey(server.Name)] = tmpauthserver
 	}
 	if rrcache.Debug {
@@ -661,6 +575,35 @@ func (rrcache *RRsetCacheT) AddStub(zone string, servers []AuthServer) error {
 	rrcache.stubZones.Set(zone, struct{}{})
 	rrcache.serverMapMu.Unlock()
 	return nil
+}
+
+// stubSignal is the signal a stub's configuration gives its server: its
+// transport string, read as an operator's (ParseSignalString), or else its
+// ALPN list, each transport at 100. A stub configured with neither holds do53
+// at 100 and no configured signal, which a received one may replace; one
+// whose transport string does not parse holds the default signal.
+func (rrcache *RRsetCacheT) stubSignal(server *AuthServer) SignalSpec {
+	if server.TransportSignal != "" {
+		spec, unknown, err := ParseSignalString(SignalSourceConfig, server.TransportSignal)
+		if err != nil {
+			rrcache.Logger.Printf("AddStub: invalid transport string for %s: %q: %v", server.Name, server.TransportSignal, err)
+			return SignalSpec{}
+		}
+		for _, k := range unknown {
+			rrcache.Logger.Printf("AddStub: unknown transport %q for %s", k, server.Name)
+		}
+		return spec
+	}
+	if len(server.Alpn) == 0 {
+		return SignalSpec{List: []core.Transport{core.TransportDo53}}
+	}
+	spec := SignalSpec{Source: SignalSourceConfig, List: []core.Transport{}}
+	for _, alpn := range server.Alpn {
+		if t, err := core.StringToTransport(alpn); err == nil {
+			spec.List = append(spec.List, t)
+		}
+	}
+	return spec
 }
 
 // RemoveStub drops a stub zone's server map and the record that it is a stub,
@@ -698,24 +641,12 @@ func (rrcache *RRsetCacheT) AddServers(zone string, sm map[string]*AuthServer) e
 		sharedServer := rrcache.GetOrCreateAuthServer(name)
 
 		// Merge data from the input server into the shared instance using
-		// thread-safe accessors on both sides. Most callers pass the shared
-		// instance itself, which has nothing to merge.
+		// thread-safe accessors on both sides. The resolver passes the shared
+		// instance itself, which has nothing to merge. A transport signal is
+		// never merged: a server takes one whole (InstallSignal).
 		if server != sharedServer {
 			for _, addr := range server.GetAddrs() {
 				sharedServer.AddAddr(addr)
-			}
-			for _, alpn := range server.GetAlpn() {
-				t, err := core.StringToTransport(alpn)
-				if err != nil {
-					rrcache.Logger.Printf("rrcache.AddServers: error from StringToTransport: %v", err)
-					continue
-				}
-				sharedServer.AddAlpn(alpn)
-				sharedServer.AddTransport(t)
-			}
-			// Merge/overwrite transport weights if provided
-			if weights := server.GetTransportWeights(); len(weights) > 0 {
-				sharedServer.MergeTransportWeights(weights)
 			}
 			// Update other fields if they're more specific
 			if src := server.GetSrc(); src != "" {

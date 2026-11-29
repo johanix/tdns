@@ -1000,10 +1000,10 @@ func candidateTransports(server *cache.AuthServer, qname string, privacy edns0.P
 		return []core.Transport{core.TransportDo53}
 	}
 
-	// Read under the server's lock: the transport-signal lookups write these
-	// in the background while queries read them.
-	transports, weights := server.GetTransportSignal()
-	pool := transportPool(transports, weights, privacy)
+	// One snapshot: the transport-signal lookups replace the signal in the
+	// background while queries read it.
+	sig := server.Signal()
+	pool := transportPool(sig.Transports, sig.Weights, privacy)
 
 	if len(pool) == 0 {
 		if privacy == edns0.PrivacyStrict {
@@ -1705,10 +1705,10 @@ type svcbSignalSet struct {
 	rrs   []dns.RR
 	via   string
 	path  []cache.SignalHop
-	// awaitsLookup records that installing the set ignored a record with a
-	// target whose path was not decided, or that its alias path ran into a
-	// target the Additional section did not hold: the verifying lookup may
-	// give either.
+	// awaitsLookup records that the set's alias path ran into a target the
+	// Additional section did not hold (decideAdditionalPath): the verifying
+	// lookup follows the alias. installSVCBSignal reports it, with the
+	// redirects it ignored on an undecided path (signalInstall.needsVerify).
 	awaitsLookup bool
 	// final is the set an AliasMode record leads to, at the end of path,
 	// when it was read (decideAdditionalPath, followLookupAlias). It is what
@@ -1964,13 +1964,6 @@ func portsFromOOTSRecord(raw map[string]uint8, port uint16) map[core.Transport]u
 	return out
 }
 
-// combineOOTSRecords is combineOOTSEndpoints without the targets: the raw
-// weights and the ports.
-func combineOOTSRecords(recs []ootsRecord) (map[string]uint8, map[core.Transport]uint16) {
-	raw, ports, _ := combineOOTSEndpoints(recs)
-	return raw, ports
-}
-
 // combineOOTSEndpoints merges one server's records into one signal: the raw
 // weights they name, and the ports and targets of the endpoints their port
 // keys and TargetNames assign. A transport named in several records takes its
@@ -2062,17 +2055,27 @@ func (imr *Imr) collectSVCBSignal(pending map[string]*svcbSignalSet, serverName 
 	set.add(rr)
 }
 
+// signalInstall is what installing one server's SVCB signal came to.
+type signalInstall struct {
+	installed bool // a signal was installed
+	oots      bool // the set had oots records
+	// needsVerify says the set waits for the verifying lookup: its alias
+	// path ran into a hop the Additional section did not hold
+	// (decideAdditionalPath), or a record with a target was ignored while its
+	// path was undecided (honouredRecords). The lookup may give either.
+	needsVerify bool
+}
+
 // installSVCBSignal installs one server's collected SVCB signal, which
 // replaces the whole previous signal, ports included: the combined oots
 // records, or the combined ALPN-only records when no record carried oots. A
-// set that held an AliasMode record installs nothing. It reports whether a
-// signal was installed and whether the set had oots records. guard says,
-// under the server's lock, whether the signal may replace the one the server
-// holds (cache.AuthServer.SetTransportSignalIf). Promotion and the follow-up
-// lookups are the caller's.
-func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, guard signalGuard) (installed, oots bool) {
+// set that held an AliasMode record installs the signal the alias leads to,
+// or nothing. guard says, under the server's lock, whether the signal may
+// replace the one the server holds (cache.AuthServer.InstallSignal).
+// Promotion and the follow-up lookups are the caller's.
+func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, guard signalGuard) signalInstall {
 	if server == nil || set == nil {
-		return false, false
+		return signalInstall{}
 	}
 	pathState := cache.SignalStateString(cache.SignalPathState(set.path))
 	pathText := cache.FormatSignalPath(set.path)
@@ -2083,48 +2086,56 @@ func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, 
 		if set.final != nil && !set.final.alias {
 			imr.lgDns().Debug("SVCB signal through an AliasMode record", "servername", server.Name,
 				"via", set.via, "state", pathState, "path", pathText)
-			installed, oots = imr.installSVCBSignal(server, set.final, guard)
-			if set.final.awaitsLookup {
-				set.awaitsLookup = true
-			}
-			return installed, oots
+			res := imr.installSVCBSignal(server, set.final, guard)
+			res.needsVerify = res.needsVerify || set.awaitsLookup
+			return res
 		}
 		imr.lgDns().Debug("SVCB signal ignored: the RRset holds an AliasMode record that leads to no signal", "servername", server.Name,
 			"via", set.via, "state", pathState, "path", pathText)
-		return false, false
+		return signalInstall{needsVerify: set.awaitsLookup}
 	}
-	recs := imr.honouredRecords(server, set, set.recs)
-	alpnRecs := imr.honouredRecords(server, set, set.alpn)
-	if len(recs) > 0 {
+	recs, undecided := imr.honouredRecords(server, set, set.recs)
+	alpnRecs, alpnUndecided := imr.honouredRecords(server, set, set.alpn)
+	res := signalInstall{needsVerify: set.awaitsLookup || undecided || alpnUndecided}
+	var spec cache.SignalSpec
+	var ok bool
+	switch {
+	case len(recs) > 0:
 		raw, ports, targets := combineOOTSEndpoints(recs)
 		imr.lgDns().Debug("SVCB oots for", "servername", server.Name, "value", MarshalTransport(raw), "ports", ports,
 			"targets", targets, "via", set.via, "state", pathState, "path", pathText)
-		return installTransportMap(server, raw, ports, targets, set.via, set.pathCopy(), guard), true
-	}
-	if len(alpnRecs) > 0 {
+		spec, ok = ootsSignal(raw)
+		spec.Ports, spec.Targets = ports, targets
+		res.oots = true
+	case len(alpnRecs) > 0:
 		_, ports, targets := combineOOTSEndpoints(alpnRecs)
 		order := alpnOrder(alpnRecs)
 		imr.lgDns().Debug("SVCB ALPN for", "servername", server.Name, "alpn", strings.Join(order, ","), "ports", ports,
 			"targets", targets, "via", set.via, "state", pathState, "path", pathText)
-		return installAlpnSignal(server, order, ports, targets, set.via, set.pathCopy(), guard), false
+		spec, ok = alpnSignal(order)
+		spec.Ports, spec.Targets = ports, targets
+	default:
+		return res
 	}
-	return false, false
+	spec.Via, spec.Path = set.via, set.path
+	res.installed = ok && server.InstallSignal(guard, cache.BuildSignal(spec))
+	return res
 }
 
 // applySVCBSignalSet installs one server's SVCB signal from an Additional
 // section. After an oots signal it promotes the server to opportunistic and
 // repeats the observation lookups.
 func (imr *Imr) applySVCBSignalSet(ctx context.Context, server *cache.AuthServer, set *svcbSignalSet) {
-	installed, oots := imr.installSVCBSignal(server, set, notConfigured)
-	if set != nil && set.awaitsLookup && server != nil {
+	res := imr.installSVCBSignal(server, set, notConfigured)
+	if res.needsVerify {
 		if owner := transportOwnerForNS(server.Name); owner != "" {
 			imr.maybeQueryTransportSignal(ctx, owner, transportQueryReasonVerify)
 		}
 	}
-	if !oots {
+	if !res.oots {
 		return
 	}
-	if installed {
+	if res.installed {
 		server.PromoteConnMode(cache.ConnModeOpportunistic)
 	}
 	if owner := transportOwnerForNS(server.Name); owner != "" {
@@ -2150,7 +2161,7 @@ func (imr *Imr) parseTSYNCTransportSignal(rr *dns.PrivateRR, serverName string, 
 
 	val := strings.TrimPrefix(ts.Transports, "transport=")
 	imr.lgDns().Debug("TSYNC transport value for", "servername", serverName, "value", val)
-	if imr.applyTransportSignalToServer(server, val) {
+	if imr.installTransportString(server, val, notConfigured) {
 		server.PromoteConnMode(cache.ConnModeOpportunistic)
 	}
 	if owner := transportOwnerForNS(serverName); owner != "" {
@@ -2738,118 +2749,75 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	return r, rtt, eff, ep, nil
 }
 
-// applyTransportSignalToServer parses a received transport string (the
-// transport= value of a TSYNC) and applies it to the given server. Only signal
-// tokens count (core.ParseReceivedTransportString); a string naming none of
-// them is not applied. Returns true if at least one transport entry was
-// applied.
-func (imr *Imr) applyTransportSignalToServer(server *cache.AuthServer, s string) bool {
-	return imr.installTransportString(server, s, notConfigured)
-}
-
-// installTransportString is applyTransportSignalToServer under guard
-// (installTransportMap).
+// installTransportString installs a received transport string, the
+// transport= value of a TSYNC, on server under guard, as an oots signal
+// (ootsSignal). A string that does not parse, or names no signal token, is
+// not installed. It reports whether the signal was installed.
 func (imr *Imr) installTransportString(server *cache.AuthServer, s string, guard signalGuard) bool {
 	if server == nil || s == "" {
 		return false
 	}
 	kvMap, err := core.ParseReceivedTransportString(s)
 	if err != nil {
-		imr.lgDns().Debug("applyTransportSignalToServer: invalid transport string for :", "name", server.Name, "s", s, "q", err)
+		imr.lgDns().Debug("installTransportString: invalid transport string for :", "name", server.Name, "s", s, "q", err)
 		return false
 	}
-	return installTransportMap(server, kvMap, nil, nil, "", nil, guard)
+	spec, ok := ootsSignal(kvMap)
+	return ok && server.InstallSignal(guard, cache.BuildSignal(spec))
 }
 
-// applyTransportMapToServer installs a decoded weight map on server, keeping
-// all weights (including do53). The do53 share and the per-query transport
-// pick are computed later, at selection time, by candidateTransports — this
-// just records the decoded weights and the set of transports (any order).
+// ootsSignal decodes received oots weights, token to weight, as the signal
+// cache.BuildSignal builds: the weights it names, which selection reads with
+// the absence defaults (do53 100, the others 0), and the signal as received
+// beside them, so that the stats show what the server said rather than what
+// the defaults made of it.
 //
-// kvMap is the signal as received: only the transports it names. The absence
-// defaults (do53 100, the others 0) are applied here, to a copy, for
-// selection; the signal itself is kept beside the weights, so that the stats
-// can show what the server said rather than what the defaults made of it.
+// Every oots and TSYNC path decodes through here, so the signal-token filter
+// is applied here too, whatever the caller did: a key that is not a signal
+// token (core.IsSignalToken) is dropped before it can be mapped by
+// core.StringToTransport, whose operator aliases (do53-tcp, DoT, ...) are not
+// tokens a server sends. ok is false when no signal token is left: that is no
+// signal, not one that gets the absence defaults.
 //
-// Every oots and TSYNC path reaches selection through here, so the
-// signal-token filter is applied here too, whatever the caller did: a key that
-// is not a signal token (core.IsSignalToken) is dropped before it can be mapped
-// by core.StringToTransport, whose operator aliases (do53-tcp, DoT, ...) are
-// not tokens a server sends. A map with no signal token left is not applied:
-// it is no signal, not one that gets the absence defaults. The ALPN fallback
-// does not come through here; applyAlpnSignalToServer applies the same filter
-// itself.
-//
-// The do53 shorthand is expanded into udp and tcp (core.ExpandDo53Shorthand)
-// before the signal is recorded, so the stats show what it means. udp maps to
-// TransportDo53 and tcp to TransportDo53TCP. The tcp weight is kept, but
-// TransportDo53TCP is not entered among the transports selection draws from
+// The do53 shorthand is expanded into udp and tcp (core.ExpandDo53Shorthand),
+// so the stats show what it means. udp maps to TransportDo53 and tcp to
+// TransportDo53TCP. The tcp weight is kept, but TransportDo53TCP is not
+// entered among the transports selection draws from
 // (core.SelectableTransport): the weight caps optional TCP, and tdns chooses
 // none.
-func applyTransportMapToServer(server *cache.AuthServer, kvMap map[string]uint8) bool {
-	return applyTransportMapWithPorts(server, kvMap, nil)
-}
-
-// applyTransportMapWithPorts is applyTransportMapToServer with the ports the
-// oots rule assigned. A nil or empty ports map clears any port the previous
-// signal had stored: the new signal replaces the whole set.
-func applyTransportMapWithPorts(server *cache.AuthServer, kvMap map[string]uint8, ports map[core.Transport]uint16) bool {
-	return installTransportMap(server, kvMap, ports, nil, "", nil, notConfigured)
-}
-
-// installTransportMap is applyTransportMapWithPorts for a signal read from an
-// SVCB RRset, with the targets its validated records assigned, where it
-// arrived and the validation state of its path, which are stored with it
-// (ReceivedSignal.Targets, ReceivedSignal.Via, ReceivedSignal.Path). It
-// installs only where guard, called under the server's lock with the signal
-// the server holds, allows it, and reports whether it did.
-func installTransportMap(server *cache.AuthServer, kvMap map[string]uint8, ports map[core.Transport]uint16, targets map[core.Transport]string,
-	via string, path []cache.SignalHop, guard signalGuard) bool {
-	if server == nil || kvMap == nil {
-		return false
-	}
-	named := core.FilterSignalTokens(kvMap)
-	if len(named) == 0 {
-		return false
-	}
+func ootsSignal(raw map[string]uint8) (spec cache.SignalSpec, ok bool) {
+	named := core.FilterSignalTokens(raw)
 	core.ExpandDo53Shorthand(named)
-	received := &cache.ReceivedSignal{Source: "oots", Weights: map[core.Transport]uint8{}, Ports: cache.DialPorts(ports), Targets: targets,
-		Via: via, Path: path}
+	spec = cache.SignalSpec{Source: "oots", Weights: map[core.Transport]uint8{}}
 	for k, v := range named {
 		if t, err := core.StringToTransport(k); err == nil {
-			received.Weights[t] = v
+			spec.Weights[t] = v
 		}
 	}
-	full := maps.Clone(named)
-	core.ApplyTransportDefaults(full)
-	weights, transports, alpnOrder := signalSelection(full)
-	if len(weights) == 0 {
-		return false
-	}
-	return server.SetTransportSignalIf(guard, transports, alpnOrder, weights, received)
+	return spec, len(spec.Weights) > 0
 }
 
-// signalSelection maps a signal's weights, the do53 shorthand expanded, to
-// what a server holds for selection: the weight of each transport, and the
-// transports selection may choose with their names, in transport order. A
-// transport selection does not choose on its own (core.SelectableTransport)
-// keeps its weight but is not entered among the transports.
-func signalSelection(m map[string]uint8) (map[core.Transport]uint8, []core.Transport, []string) {
-	weights := make(map[core.Transport]uint8, len(m))
-	for k, v := range m {
-		t, err := core.StringToTransport(k)
-		if err != nil {
-			continue
+// alpnSignal decodes a received ALPN list, the tokens in the order the
+// server gave them, as the signal cache.BuildSignal builds. A received ALPN
+// list is a received signal too, so only signal tokens count
+// (core.IsSignalToken, after lower-casing): an `alpn=do53-tcp` or `alpn=h2`
+// gives nothing through core.StringToTransport's operator aliases. Each token
+// listed weighs 100, and do53 is the shorthand for udp and tcp, as in oots.
+// ok is false when no token is left.
+func alpnSignal(tokens []string) (spec cache.SignalSpec, ok bool) {
+	spec = cache.SignalSpec{Source: "alpn"}
+	for _, tok := range tokens {
+		k := strings.ToLower(strings.TrimSpace(tok))
+		switch {
+		case !core.IsSignalToken(k):
+		case k == "do53":
+			spec.List = append(spec.List, core.TransportDo53, core.TransportDo53TCP)
+		default:
+			t, _ := core.StringToTransport(k)
+			spec.List = append(spec.List, t)
 		}
-		weights[t] = v
 	}
-	transports := slices.Sorted(maps.Keys(weights))
-	transports = slices.DeleteFunc(transports, func(t core.Transport) bool { return !core.SelectableTransport(t) })
-	names := make([]string, 0, len(transports))
-	for _, t := range transports {
-		names = append(names, core.TransportToString[t])
-	}
-	return weights, transports, names
+	return spec, len(spec.List) > 0
 }
 
 func transportOwnerForNS(nsname string) string {
@@ -2859,65 +2827,6 @@ func transportOwnerForNS(nsname string) string {
 	}
 	base = strings.TrimSuffix(base, ".")
 	return dns.Fqdn("_dns." + base)
-}
-
-// applyAlpnSignalToServer applies 100-weight transports from a comma-separated
-// ALPN list to a specific server pointer.
-func applyAlpnSignalToServer(server *cache.AuthServer, alpnCSV string) bool {
-	return applyAlpnSignalWithPorts(server, strings.Split(alpnCSV, ","), nil)
-}
-
-// applyAlpnSignalWithPorts is applyAlpnSignalToServer for a list already
-// split, with the ports the ALPN records assigned. A received ALPN list is a
-// received signal too, so only signal tokens count (core.IsSignalToken, after
-// lower-casing): an `alpn=do53-tcp` or `alpn=h2` installs nothing through
-// core.StringToTransport's operator aliases. Each token listed weighs 100, and
-// do53 is the shorthand for udp and tcp, as in oots. It reports whether a
-// signal was applied.
-func applyAlpnSignalWithPorts(server *cache.AuthServer, tokens []string, ports map[core.Transport]uint16) bool {
-	return installAlpnSignal(server, tokens, ports, nil, "", nil, notConfigured)
-}
-
-// installAlpnSignal is applyAlpnSignalWithPorts with the targets, where the
-// signal arrived and the validation state of its path, as installTransportMap
-// stores them, under guard as installTransportMap installs.
-func installAlpnSignal(server *cache.AuthServer, tokens []string, ports map[core.Transport]uint16, targets map[core.Transport]string,
-	via string, path []cache.SignalHop, guard signalGuard) bool {
-	if server == nil {
-		return false
-	}
-	// The list's order is kept: it is the order the server gave.
-	weights := map[core.Transport]uint8{}
-	var transports []core.Transport
-	var order []string
-	add := func(tok string) {
-		t, err := core.StringToTransport(tok)
-		if _, dup := weights[t]; err != nil || dup {
-			return
-		}
-		weights[t] = 100
-		if core.SelectableTransport(t) {
-			transports = append(transports, t)
-			order = append(order, core.TransportToString[t])
-		}
-	}
-	for _, tok := range tokens {
-		k := strings.ToLower(strings.TrimSpace(tok))
-		switch {
-		case !core.IsSignalToken(k):
-		case k == "do53":
-			add("udp")
-			add("tcp")
-		default:
-			add(k)
-		}
-	}
-	if len(weights) == 0 {
-		return false
-	}
-	received := &cache.ReceivedSignal{Source: "alpn", Weights: maps.Clone(weights), Ports: cache.DialPorts(ports),
-		Targets: targets, Via: via, Path: path}
-	return server.SetTransportSignalIf(guard, transports, order, weights, received)
 }
 
 // parseTransportForServerFromAdditional looks for a transport signal for the specific server in the Additional section.
@@ -2968,7 +2877,7 @@ func (imr *Imr) parseTransportForServerFromAdditional(ctx context.Context, serve
 				if ts.Transports != "" {
 					val := strings.TrimPrefix(ts.Transports, "transport=")
 					imr.lgDns().Debug("parseTransportForServerFromAdditional: parsing TSYNC transport value", "value", val)
-					if imr.applyTransportSignalToServer(server, val) {
+					if imr.installTransportString(server, val, notConfigured) {
 						server.PromoteConnMode(cache.ConnModeOpportunistic)
 					}
 					if owner := transportOwnerForNS(server.Name); owner != "" {
@@ -2981,23 +2890,6 @@ func (imr *Imr) parseTransportForServerFromAdditional(ctx context.Context, serve
 	}
 	imr.decideAdditionalPath(set, r.Extra, cache.SignalViaResponse)
 	imr.applySVCBSignalSet(ctx, server, set)
-}
-
-// applyTransportRRsetFromAnswer applies the transport signal rrset, an answer
-// for qname (_dns.<nameserver>), to that nameserver's servers in the cache's
-// zone server maps. also names servers to apply it to besides those: a
-// server a query holds that is in none of them yet
-// (applyCachedTransportSignal).
-func (imr *Imr) applyTransportRRsetFromAnswer(qname string, rrset *core.RRset, vstate cache.ValidationState, also ...*cache.AuthServer) {
-	imr.applyTransportRRsetWalk(aliasWalk{}, qname, rrset, vstate, also...)
-}
-
-// applyTransportRRsetWalk is applyTransportRRsetFromAnswer, with walk for how
-// an AliasMode record in rrset is followed (followLookupAlias). The signal
-// replaces whatever each server holds, except a stub's configured transports
-// (notConfigured).
-func (imr *Imr) applyTransportRRsetWalk(walk aliasWalk, qname string, rrset *core.RRset, vstate cache.ValidationState, also ...*cache.AuthServer) {
-	imr.installTransportRRset(walk, qname, rrset, vstate, notConfigured, also...)
 }
 
 // rrsetInstall is what installTransportRRset found the signal RRset to lead
@@ -3014,7 +2906,11 @@ type rrsetInstall struct {
 
 // installTransportRRset installs the transport signal rrset, an answer for
 // qname (_dns.<nameserver>), on that nameserver's servers in the cache's zone
-// server maps and on those of also, under guard (installSVCBSignal). With
+// server maps and on those of also: a server a query holds that is in none of
+// them yet (applyCachedTransportSignal). It installs under guard
+// (installSVCBSignal): a fresh answer under notConfigured, which replaces
+// whatever each server holds except a stub's configured transports. walk is
+// how an AliasMode record in rrset is followed (followLookupAlias). With
 // transport signals turned off it installs nothing: the RRset is an answer
 // like any other, cached and returned, but no signal.
 func (imr *Imr) installTransportRRset(walk aliasWalk, qname string, rrset *core.RRset, vstate cache.ValidationState, guard signalGuard, also ...*cache.AuthServer) rrsetInstall {
@@ -3084,7 +2980,7 @@ func (imr *Imr) installTransportRRset(walk aliasWalk, qname string, rrset *core.
 					}
 				}
 			}
-			applied, _ = imr.installSVCBSignal(server, set, guard)
+			applied = imr.installSVCBSignal(server, set, guard).installed
 		case core.TypeTSYNC:
 			for _, rr := range rrset.RRs {
 				if priv, ok := rr.(*dns.PrivateRR); ok {
@@ -3108,14 +3004,14 @@ func (imr *Imr) installTransportRRset(walk aliasWalk, qname string, rrset *core.
 }
 
 // signalGuard says, under a server's lock, whether a signal may replace the
-// one the server holds (cache.AuthServer.SetTransportSignalIf).
-type signalGuard func(cache.HeldSignal) bool
+// one the server holds (cache.AuthServer.InstallSignal).
+type signalGuard func(held *cache.ServerSignal) bool
 
 // notConfigured is the rule every received signal is installed under: it
 // never replaces a stub's configured transports. A stub's private instance
 // of a nameserver is listed in the zone server maps like any other, and a
 // signal for that name reaches every instance listed.
-func notConfigured(held cache.HeldSignal) bool {
+func notConfigured(held *cache.ServerSignal) bool {
 	return !held.Configured()
 }
 
@@ -3127,7 +3023,7 @@ func notConfigured(held cache.HeldSignal) bool {
 // that waits for the verifying lookup, whose answer is what the cache holds.
 // A signal installed after the replay read the cache stays, and so does a
 // stub's configured one.
-func stillNeedsSignal(held cache.HeldSignal) bool {
+func stillNeedsSignal(held *cache.ServerSignal) bool {
 	switch {
 	case held.Configured():
 		return false
@@ -3149,7 +3045,7 @@ func (imr *Imr) storeTLSAFromSVCB(base string, owners []string, svcb *dns.SVCB, 
 		}
 		tlsaRR, err := ParseTLSAString(string(local.Data))
 		if err != nil {
-			imr.lgDns().Error("applyTransportRRsetFromAnswer: failed to parse TLSA from SVCB", "svcb", err)
+			imr.lgDns().Error("storeTLSAFromSVCB: failed to parse TLSA from SVCB", "svcb", err)
 			continue
 		}
 		for _, ownerName := range owners {
@@ -3259,7 +3155,7 @@ func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r 
 		}
 		imr.Cache.Set(qname, qtype, cr)
 		if qtype == dns.TypeSVCB || qtype == core.TypeTSYNC {
-			imr.applyTransportRRsetWalk(aliasWalkFor(ctx), qname, &rrset, vstate)
+			imr.installTransportRRset(aliasWalkFor(ctx), qname, &rrset, vstate, notConfigured)
 		} else if qtype == dns.TypeTLSA {
 			base := baseFromTLSAOwner(qname)
 			if base != "" {

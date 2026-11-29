@@ -75,7 +75,8 @@ func stateOnEachPath(t *testing.T, section []dns.RR, lookupState cache.Validatio
 // received signal (signalSnapshot), the weights with their absence defaults,
 // and the transports.
 func selectionSnapshot(server *cache.AuthServer) string {
-	transports, weights := server.GetTransportSignal()
+	sig := server.Signal()
+	transports, weights := sig.Transports, sig.Weights
 	var w, tr []string
 	for t, v := range weights {
 		w = append(w, fmt.Sprintf("%s:%d", core.TransportToString[t], v))
@@ -332,7 +333,7 @@ func TestOOTSSignalStateAliasHops(t *testing.T) {
 			wantInstall := !map[string]bool{
 				"target not in the section": true, "a loop ends the path": true, "the depth cap ends the path": true,
 			}[tc.name]
-			if installed, _ := imr.installSVCBSignal(cache.NewAuthServer(pathNS), set, notConfigured); installed != wantInstall {
+			if installed := imr.installSVCBSignal(cache.NewAuthServer(pathNS), set, notConfigured).installed; installed != wantInstall {
 				t.Errorf("installed %v, want %v", installed, wantInstall)
 			}
 		})

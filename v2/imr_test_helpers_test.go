@@ -1035,8 +1035,8 @@ type signalState struct {
 }
 
 func stateOf(s *cache.AuthServer) signalState {
-	ts, ws := s.GetTransportSignal()
-	ts = append([]core.Transport(nil), ts...)
+	sig := s.Signal()
+	ts, ws := append([]core.Transport(nil), sig.Transports...), sig.Weights
 	sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
 	st := signalState{Transports: ts, Weights: ws}
 	if r := s.GetReceivedSignal(); r != nil {

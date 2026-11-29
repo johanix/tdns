@@ -59,7 +59,8 @@ func TestOOTSAliasAdditionalR5(t *testing.T) {
 			}
 			imr.decideAdditionalPath(set, tc.section, cache.SignalViaResponse)
 			server := cache.NewAuthServer(pathNS)
-			if installed, _ := imr.installSVCBSignal(server, set, notConfigured); !installed {
+			res := imr.installSVCBSignal(server, set, notConfigured)
+			if !res.installed {
 				t.Fatal("nothing installed through the alias")
 			}
 			rec := server.GetReceivedSignal()
@@ -73,8 +74,8 @@ func TestOOTSAliasAdditionalR5(t *testing.T) {
 			if tc.redirect != (ep.Target == providerDoT) {
 				t.Errorf("DoT endpoint %v, redirect wanted: %v", ep, tc.redirect)
 			}
-			if set.awaitsLookup != tc.awaits {
-				t.Errorf("awaits lookup %v, want %v", set.awaitsLookup, tc.awaits)
+			if res.needsVerify != tc.awaits {
+				t.Errorf("awaits lookup %v, want %v", res.needsVerify, tc.awaits)
 			}
 		})
 	}
@@ -94,7 +95,7 @@ func TestOOTSAliasToNothing(t *testing.T) {
 			set.add(rr.(*dns.SVCB))
 		}
 		imr.decideAdditionalPath(set, section, cache.SignalViaResponse)
-		if installed, _ := imr.installSVCBSignal(cache.NewAuthServer(pathNS), set, notConfigured); installed {
+		if imr.installSVCBSignal(cache.NewAuthServer(pathNS), set, notConfigured).installed {
 			t.Errorf("%v: installed", section)
 		}
 	}

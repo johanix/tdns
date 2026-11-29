@@ -152,7 +152,7 @@ var dumpAuthServersCmd = &cobra.Command{
 					fmt.Printf("  Server: %s\n", name)
 					fmt.Printf("    Source: %s\n", src)
 					fmt.Printf("    Addresses: %s\n", addrs)
-					fmt.Printf("    ALPN: %s\n", formatList(server.Alpn))
+					fmt.Printf("    ALPN: %s\n", formatList(server.GetAlpn()))
 					fmt.Printf("    Transports: %s\n", transports)
 					if ports := formatAuthServerPorts(server); ports != "" {
 						fmt.Printf("    Signal ports: %s\n", ports)
@@ -767,10 +767,11 @@ func formatList(items []string) string {
 var signalWeightOrder = []core.Transport{core.TransportDoQ, core.TransportDoT, core.TransportDoH, core.TransportDo53, core.TransportDo53TCP}
 
 func formatTransportWeights(server *cache.AuthServer) string {
-	if len(server.TransportWeights) > 0 {
+	sig := server.Signal()
+	if len(sig.Weights) > 0 {
 		var parts []string
 		for _, t := range signalWeightOrder {
-			if w, ok := server.TransportWeights[t]; ok && w > 0 {
+			if w, ok := sig.Weights[t]; ok && w > 0 {
 				parts = append(parts, fmt.Sprintf("%s:%d", core.TransportToSignalToken[t], w))
 			}
 		}
@@ -778,9 +779,9 @@ func formatTransportWeights(server *cache.AuthServer) string {
 			return fmt.Sprintf("[%s]", strings.Join(parts, " "))
 		}
 	}
-	if len(server.Transports) > 0 {
+	if len(sig.Transports) > 0 {
 		var parts []string
-		for _, t := range server.Transports {
+		for _, t := range sig.Transports {
 			name := core.TransportToString[t]
 			if name == "" {
 				continue
@@ -951,7 +952,7 @@ func printAuthServerVerbose(name string, server *cache.AuthServer) {
 	fmt.Printf("  Server: %s\n", name)
 	fmt.Printf("    Source: %s\n", server.Src)
 	fmt.Printf("    Addresses: %s\n", formatList(server.Addrs))
-	fmt.Printf("    ALPN: %s\n", formatList(server.Alpn))
+	fmt.Printf("    ALPN: %s\n", formatList(server.GetAlpn()))
 	fmt.Printf("    Transports: %s\n", formatTransportWeights(server))
 	if ports := formatAuthServerPorts(server); ports != "" {
 		fmt.Printf("    Signal ports: %s\n", ports)
