@@ -595,9 +595,12 @@ func (k *JSONWebKey) PublicKey() (crypto.PublicKey, error) {
 		if !e.IsInt64() || e.Int64() > 1<<31-1 || e.Int64() < 2 {
 			return nil, fmt.Errorf("%w: RSA exponent out of range", ErrJWKInvalidPublicKey)
 		}
+		// The stdlib refuses an even exponent or an even modulus when the
+		// key is used; say so here, not at the first signature.
+		if e.Bit(0) == 0 {
+			return nil, fmt.Errorf("%w: RSA exponent is even", ErrJWKInvalidPublicKey)
+		}
 		n := new(big.Int).SetBytes(k.N)
-		// The stdlib refuses an even modulus when the key is used; say so
-		// here, not at the first signature.
 		if n.Bit(0) == 0 {
 			return nil, fmt.Errorf("%w: RSA modulus is even", ErrJWKInvalidPublicKey)
 		}
@@ -725,8 +728,14 @@ func NewJSONWebKeyFromPublic(pub crypto.PublicKey) (*JSONWebKey, error) {
 	var k JSONWebKey
 	switch p := pub.(type) {
 	case *rsa.PublicKey:
+		if p == nil || p.N == nil {
+			return nil, fmt.Errorf("%w: RSA key has no modulus", ErrJWKInvalidPublicKey)
+		}
 		k = JSONWebKey{Kty: JWKKtyRSA, N: p.N.Bytes(), E: big.NewInt(int64(p.E)).Bytes()}
 	case *ecdsa.PublicKey:
+		if p == nil || p.Curve == nil {
+			return nil, fmt.Errorf("%w: ECDSA key has no curve", ErrJWKInvalidPublicKey)
+		}
 		crv, ok := ecCrvName(p.Curve)
 		if !ok {
 			return nil, fmt.Errorf("%w: ECDSA curve %s", ErrJWKUnsupportedCurve, p.Curve.Params().Name)
@@ -740,6 +749,9 @@ func NewJSONWebKeyFromPublic(pub crypto.PublicKey) (*JSONWebKey, error) {
 	case ed25519.PublicKey:
 		k = JSONWebKey{Kty: JWKKtyOKP, Crv: JWKCrvEd25519, X: append([]byte(nil), p...)}
 	case *ecdh.PublicKey:
+		if p == nil {
+			return nil, fmt.Errorf("%w: ECDH key is nil", ErrJWKInvalidPublicKey)
+		}
 		if p.Curve() != ecdh.X25519() {
 			return nil, fmt.Errorf("%w: ECDH curve %v", ErrJWKUnsupportedCurve, p.Curve())
 		}
@@ -755,9 +767,29 @@ func NewJSONWebKeyFromPublic(pub crypto.PublicKey) (*JSONWebKey, error) {
 
 // NewJSONWebKeyFromPrivate builds a private JWK from a standard library
 // key. RSA keys must have exactly two primes: the draft forbids "oth".
+//
+// The JWK is returned only if PrivateKey accepts it again. A Go key whose
+// parts do not fit together (an RSA D edited after the CRT cache was made,
+// an Ed25519 key whose public half is not the seed's, an ECDSA scalar that
+// does not give X and Y) would otherwise export and marshal without a word
+// and fail when it is imported.
 func NewJSONWebKeyFromPrivate(priv crypto.PrivateKey) (*JSONWebKey, error) {
+	k, err := jwkFromPrivate(priv)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := k.PrivateKey(); err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+func jwkFromPrivate(priv crypto.PrivateKey) (*JSONWebKey, error) {
 	switch p := priv.(type) {
 	case *rsa.PrivateKey:
+		if p == nil {
+			return nil, fmt.Errorf("%w: RSA key is nil", ErrJWKInvalidPrivateKey)
+		}
 		if len(p.Primes) != 2 {
 			return nil, fmt.Errorf("%w: key has %d primes", ErrJWKRSAOth, len(p.Primes))
 		}
@@ -783,6 +815,9 @@ func NewJSONWebKeyFromPrivate(priv crypto.PrivateKey) (*JSONWebKey, error) {
 		k.DP, k.DQ, k.QI = pc.Dp.Bytes(), pc.Dq.Bytes(), pc.Qinv.Bytes()
 		return k, nil
 	case *ecdsa.PrivateKey:
+		if p == nil {
+			return nil, fmt.Errorf("%w: ECDSA key is nil", ErrJWKInvalidPrivateKey)
+		}
 		k, err := NewJSONWebKeyFromPublic(&p.PublicKey)
 		if err != nil {
 			return nil, err
@@ -802,6 +837,9 @@ func NewJSONWebKeyFromPrivate(priv crypto.PrivateKey) (*JSONWebKey, error) {
 		k.D = append([]byte(nil), p.Seed()...)
 		return k, nil
 	case *ecdh.PrivateKey:
+		if p == nil {
+			return nil, fmt.Errorf("%w: ECDH key is nil", ErrJWKInvalidPrivateKey)
+		}
 		k, err := NewJSONWebKeyFromPublic(p.PublicKey())
 		if err != nil {
 			return nil, err
