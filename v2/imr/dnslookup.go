@@ -1435,7 +1435,7 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 					// that SOA does not even own: every caller tests the
 					// RRset first (ProcessAuthDNSResponse: `if rrset != nil {
 					// m.Answer = rrset.RRs }`) and never reaches the context
-					// switch that would have called serveNegativeResponse and
+					// switch that would have written the denial (writeDenial) and
 					// put the SOA in AUTHORITY where it belongs.
 					//
 					// The cold resolution was correct and every cache hit
@@ -1444,7 +1444,7 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 					//
 					// The context is what carries the meaning of a negative
 					// entry; the caller re-reads the proof from the cache
-					// through serveNegativeResponse, which also restores the
+					// through writeDenial, which also restores the
 					// AD bit from the entry's validation state.
 					if crrset.Context == cache.ContextNoErrNoAns || crrset.Context == cache.ContextNXDOMAIN {
 						return nil, int(crrset.Rcode), crrset.Context, crrset.Transport, nil

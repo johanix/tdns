@@ -457,7 +457,7 @@ func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, 
 //   - a synthesized CNAME by the verdict of its DNAME, which is served ahead of
 //     it;
 //   - a denial at the end by denialServfail, validated again when it is held
-//     Indeterminate (revalidateDenial), and served with serveNegativeResponse.
+//     Indeterminate (revalidateDenial), and served by addDenial.
 //
 // Any part that fails fails the answer, with that part's EDE. AD is set only
 // when every part is Secure. The rcode is that of the chain's last name (RFC
@@ -528,7 +528,6 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 
 	now := cache.Now()
 	var answer []dns.RR
-	lastName := qname
 	for _, link := range links {
 		verdict := link
 		if link.SynthesizedFrom != "" {
@@ -543,24 +542,17 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 			return chainServed
 		}
 		answer = append(answer, link.ServeAnswer(now, msgoptions.DO)...)
-		lastName, _ = cnameTarget(link.RRset)
 	}
 
 	switch final.Context {
 	case cache.ContextNXDOMAIN, cache.ContextNoErrNoAns:
 		final = imr.revalidateDenial(ctx, final, msgoptions)
-		if servfail, ede := imr.denialServfail(final, msgoptions); servfail {
-			writeDenialServfail(w, r, m, ede)
+		if imr.servfailDenial(w, r, m, final, msgoptions) {
 			return chainServed
 		}
-		rcode := dns.RcodeSuccess
-		if final.Context == cache.ContextNXDOMAIN {
-			rcode = negativeRcode(final, msgoptions)
-		}
-		m.SetRcode(r, rcode)
+		addDenial(m, r, final, msgoptions)
 		m.Answer = answer
-		imr.serveNegativeResponse(ctx, lastName, qtype, msgoptions, m, r, final)
-		m.AuthenticatedData = m.AuthenticatedData && secure && adWanted(r, msgoptions)
+		m.AuthenticatedData = m.AuthenticatedData && secure
 	default:
 		if !judge(final) {
 			return chainServed

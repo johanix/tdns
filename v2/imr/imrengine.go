@@ -1314,66 +1314,22 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 	}
 	if crrset != nil {
 		switch {
-		case crrset.Rcode == uint8(dns.RcodeNameError) && crrset.Context == cache.ContextNXDOMAIN:
-			crrset = imr.revalidateDenial(ctx, crrset, msgoptions)
-			if servfail, ede := imr.denialServfail(crrset, msgoptions); servfail {
-				writeDenialServfail(w, r, m, ede)
-				return
-			}
-			m.SetRcode(r, negativeRcode(crrset, msgoptions))
-			negStart := len(m.Ns)
-			if !appendNegAuthorityToMessage(m, crrset.NegAuthority, msgoptions) && crrset.RRset != nil {
-				AppendSOAToMessage(crrset.RRset, msgoptions, m)
-			}
-			// Served straight from the entry, so the proof carries the
-			// entry's remaining lifetime like any other cached record.
-			applyRemainingTTL(m.Ns, negStart, crrset.RemainingTTL(cache.Now()))
-			// if dnssec_ok && len(crrset.NegAuthority) > 0 && imr.Cache.ValidateNegativeResponse(ctx, qname, qtype, crrset.NegAuthority, imr.IterativeDNSQueryFetcher()) {
-			//	m.AuthenticatedData = true
-			// } else if crrset.Validated {
-			//	m.AuthenticatedData = true
-			// }
-			m.AuthenticatedData = negativeAD(crrset, r, msgoptions)
-			attachNegativeEDE(m, msgoptions, crrset, r)
-			imr.setPrivacyStatus(m, msgoptions, edns0.PrivacyCached)
-			w.WriteMsg(m)
-			return
-		// No qtype exclusion. This case once read `&& qtype != dns.TypeSOA`,
-		// which sent exactly the SOA queries down the fall-through path below:
-		// out of this switch, into a fresh iterative resolution, and back into
-		// the cache from there -- where the negative entry's proof SOA was
-		// handed back as though it were an answer. SOA is also the qtype a
-		// validator uses to locate a zone apex, so the one qtype excluded here
-		// was the one whose wrong answer made a client conclude that an
-		// ordinary name was a zone cut.
+		// A denial, NXDOMAIN or NODATA, whatever the qtype. The NODATA case once
+		// read `&& qtype != dns.TypeSOA`, which sent exactly the SOA queries down
+		// the fall-through path below: out of this switch, into a fresh iterative
+		// resolution, and back into the cache from there -- where the negative
+		// entry's proof SOA was handed back as though it were an answer. SOA is
+		// also the qtype a validator uses to locate a zone apex, so the one qtype
+		// excluded here was the one whose wrong answer made a client conclude
+		// that an ordinary name was a zone cut.
 		//
 		// Whether an entry is negative is carried by its Context, which is
 		// tested here. The qtype says nothing about it: a SOA query for a name
 		// that HAS one is cached as ContextAnswer and handled by the case
 		// below.
-		case crrset.Rcode == uint8(dns.RcodeSuccess) && crrset.Context == cache.ContextNoErrNoAns:
-			crrset = imr.revalidateDenial(ctx, crrset, msgoptions)
-			if servfail, ede := imr.denialServfail(crrset, msgoptions); servfail {
-				writeDenialServfail(w, r, m, ede)
-				return
-			}
-			m.SetRcode(r, dns.RcodeSuccess)
-			negStart := len(m.Ns)
-			if !appendNegAuthorityToMessage(m, crrset.NegAuthority, msgoptions) && crrset.RRset != nil {
-				AppendSOAToMessage(crrset.RRset, msgoptions, m)
-			}
-			// Served straight from the entry, so the proof carries the
-			// entry's remaining lifetime like any other cached record.
-			applyRemainingTTL(m.Ns, negStart, crrset.RemainingTTL(cache.Now()))
-			// if dnssec_ok && len(crrset.NegAuthority) > 0 && imr.Cache.ValidateNegativeResponse(ctx, qname, qtype, crrset.NegAuthority, imr.IterativeDNSQueryFetcher()) {
-			//	m.AuthenticatedData = true
-			// } else if crrset.Validated {
-			//	m.AuthenticatedData = true
-			// }
-			m.AuthenticatedData = negativeAD(crrset, r, msgoptions)
-			attachNegativeEDE(m, msgoptions, crrset, r)
-			imr.setPrivacyStatus(m, msgoptions, edns0.PrivacyCached)
-			w.WriteMsg(m)
+		case crrset.Rcode == uint8(dns.RcodeNameError) && crrset.Context == cache.ContextNXDOMAIN,
+			crrset.Rcode == uint8(dns.RcodeSuccess) && crrset.Context == cache.ContextNoErrNoAns:
+			imr.writeDenial(w, r, m, imr.revalidateDenial(ctx, crrset, msgoptions), msgoptions, edns0.PrivacyCached)
 			return
 		case crrset.Rcode == uint8(dns.RcodeSuccess) && crrset.Context == cache.ContextAnswer &&
 			crrset.RRset != nil && crrset.RRset.RRtype == qtype:
@@ -1575,38 +1531,8 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 	//
 	// The SERVFAIL paths above stay status-less on purpose -- there the EDE is
 	// the signal, and there is no transport whose privacy could be reported.
-	switch context {
-	case cache.ContextNXDOMAIN:
-		// handleNegative has just cached this denial, and the entry is what
-		// says whether it is a compact one. Read ONCE and handed to
-		// serveNegativeResponse: two independent Gets could disagree if the
-		// entry were evicted between them, and the rcode and the proof would
-		// then come from different answers. A miss serves the NXDOMAIN the
-		// context stands for, with no proof beside it to contradict.
-		cached := imr.Cache.Get(qname, qtype)
-		if servfail, ede := imr.denialServfail(cached, msgoptions); servfail {
-			writeDenialServfail(w, r, m, ede)
-			return
-		}
-		rc := dns.RcodeNameError
-		if cached != nil {
-			rc = negativeRcode(cached, msgoptions)
-		}
-		m.SetRcode(r, rc)
-		imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
-		imr.setPrivacyStatus(m, msgoptions, privacyStatusFor(transport))
-		w.WriteMsg(m)
-		return
-	case cache.ContextNoErrNoAns:
-		cached := imr.Cache.Get(qname, qtype)
-		if servfail, ede := imr.denialServfail(cached, msgoptions); servfail {
-			writeDenialServfail(w, r, m, ede)
-			return
-		}
-		m.SetRcode(r, dns.RcodeSuccess)
-		imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
-		imr.setPrivacyStatus(m, msgoptions, privacyStatusFor(transport))
-		w.WriteMsg(m)
+	if context == cache.ContextNXDOMAIN || context == cache.ContextNoErrNoAns {
+		imr.writeDenial(w, r, m, imr.freshDenial(qname, qtype, context), msgoptions, privacyStatusFor(transport))
 		return
 	}
 	// No data and no denial: the walk ends in one or the other, or in an
@@ -1627,6 +1553,24 @@ func (imr *Imr) freshEntry(name string, t uint16) *cache.CachedRRset {
 	return c
 }
 
+// freshDenial is the entry for the denial of <qname, qtype> of kind that the
+// query being answered has just stored (handleNegative) or read, through
+// freshEntry: a denial whose SOA has TTL 0 is stored already expired, and is
+// still the answer to the query that fetched it. An entry gone since, or one
+// that is no denial, stands in as the bare rcode of kind, with no proof and no
+// verdict beside it. Nothing of the client's own query is served in its place.
+func (imr *Imr) freshDenial(qname string, qtype uint16, kind cache.CacheContext) *cache.CachedRRset {
+	if c := imr.freshEntry(qname, qtype); c != nil &&
+		(c.Context == cache.ContextNXDOMAIN || c.Context == cache.ContextNoErrNoAns) {
+		return c
+	}
+	rcode := uint8(dns.RcodeSuccess)
+	if kind == cache.ContextNXDOMAIN {
+		rcode = dns.RcodeNameError
+	}
+	return &cache.CachedRRset{Name: qname, RRtype: qtype, Rcode: rcode, Context: kind}
+}
+
 // negativeRcode is the rcode a cached negative entry is served with to THIS
 // client.
 //
@@ -1641,240 +1585,80 @@ func (imr *Imr) freshEntry(name string, t uint16) *cache.CachedRRset {
 //	DO and CO   NXDOMAIN  the client said it reads NXNAME
 //
 // That is the rule the authoritative side applies in addCDEResponse, for the
-// same reason. Every other entry is served with the rcode it was cached with.
+// same reason. A NODATA is NOERROR. Every other entry is served with the rcode
+// it was cached with.
 func negativeRcode(c *cache.CachedRRset, msgoptions *edns0.MsgOptions) int {
-	if c.CompactDenial && msgoptions.DO && !msgoptions.CO {
+	if c.Context == cache.ContextNoErrNoAns || (c.CompactDenial && msgoptions.DO && !msgoptions.CO) {
 		return dns.RcodeSuccess
 	}
 	return int(c.Rcode)
 }
 
-func AppendSOAToMessage(soa *core.RRset, msgoptions *edns0.MsgOptions, m *dns.Msg) {
-	if soa == nil || m == nil {
+// writeDenial answers r with the denial c: one rule for a denial just fetched
+// and one served from the cache, which addDenial also applies to a denial at
+// the end of a CNAME chain (serveChain).
+//
+//   - A denial denialServfail refuses is a SERVFAIL with its EDE.
+//   - Otherwise it is served (addDenial), with the PRIVACY status, which is
+//     PrivacyCached on a cache hit and the transport on a fresh answer.
+//
+// The caller revalidates a cached denial held Indeterminate first
+// (revalidateDenial).
+func (imr *Imr) writeDenial(w dns.ResponseWriter, r, m *dns.Msg, c *cache.CachedRRset, msgoptions *edns0.MsgOptions, status edns0.PrivacyStatus) {
+	if imr.servfailDenial(w, r, m, c, msgoptions) {
 		return
 	}
-	for _, rr := range soa.RRs {
-		if rr == nil {
-			continue
-		}
-		m.Ns = append(m.Ns, dns.Copy(rr))
-	}
-	if msgoptions.DO {
-		for _, sig := range soa.RRSIGs {
-			if sig == nil {
-				continue
-			}
-			m.Ns = append(m.Ns, dns.Copy(sig))
-		}
+	addDenial(m, r, c, msgoptions)
+	imr.setPrivacyStatus(m, msgoptions, status)
+	w.WriteMsg(m)
+}
+
+// addDenial puts the denial c into m:
+//
+//   - the rcode negativeRcode gives this client (RFC 9824 follows DO and CO);
+//   - its proof (denialProof), never a NSEC, NSEC3 or RRSIG to a client
+//     without DO. CD with DO gets the proof: CD means "do not validate on my
+//     behalf" (RFC 4035 section 3.2.2), not "do not send me the records", and
+//     a compact denial's NOERROR is right only beside its NSEC;
+//   - AD only for a Secure proof, and only when the client can take it
+//     (negativeAD). CD changes nothing here, as for a positive answer: the
+//     cached path always did this, and a fresh denial gave a CD client
+//     without DO neither AD nor the EDE;
+//   - the EDE that goes beside a denial (27, or 9 on a DNSKEY denial).
+func addDenial(m, r *dns.Msg, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) {
+	m.SetRcode(r, negativeRcode(c, msgoptions))
+	m.Ns = append(m.Ns, denialProof(c, msgoptions.DO, cache.Now())...)
+	m.AuthenticatedData = negativeAD(c, r, msgoptions)
+	if c.EDECode != 0 && r.IsEdns0() != nil {
+		edns0.AttachEDEToResponseWithText(m, c.EDECode, c.EDEText, msgoptions.DO)
 	}
 }
 
-func appendNegAuthorityToMessage(m *dns.Msg, neg []*core.RRset, msgoptions *edns0.MsgOptions) bool {
-	if m == nil || len(neg) == 0 {
-		return false
-	}
-	var appended bool
-	for _, set := range neg {
-		if set == nil {
+// denialProof is the proof served beside the denial c, copied, with the
+// entry's remaining lifetime as its TTL like any other cached record: served
+// with its original TTL on every hit, it re-armed a downstream cache's negative
+// entry forever.
+//
+// With DO it is the authority section the denial came with, signatures and
+// all. Without DO it is the SOA and nothing else: the NSEC and NSEC3 are DNSSEC
+// records like the RRSIGs beside them, and a client that did not set DO is not
+// to be sent any of them (RFC 3225 section 3). An entry without that section
+// serves its SOA.
+func denialProof(c *cache.CachedRRset, do bool, now time.Time) []dns.RR {
+	var out []dns.RR
+	for _, set := range c.NegAuthority {
+		if set == nil || (!do && set.RRtype != dns.TypeSOA) {
 			continue
 		}
-		// Without DO the client gets the SOA and nothing else. The NSEC and
-		// NSEC3 in a cached proof are DNSSEC records like the RRSIGs beside
-		// them, and a client that did not set DO is not to be sent any of
-		// them (RFC 3225 §3). Gating the signatures alone, as this did, sent
-		// the NSEC to every client on every cache hit.
-		if !msgoptions.DO && set.RRtype != dns.TypeSOA {
-			continue
-		}
-		for _, rr := range set.RRs {
-			if rr == nil {
-				continue
-			}
-			m.Ns = append(m.Ns, dns.Copy(rr))
-			appended = true
-		}
-		if msgoptions.DO {
-			for _, sig := range set.RRSIGs {
-				if sig == nil {
-					continue
-				}
-				m.Ns = append(m.Ns, dns.Copy(sig))
-				appended = true
-			}
+		out = append(out, c.ServeRRs(set.RRs, now)...)
+		if do {
+			out = append(out, c.ServeRRs(set.RRSIGs, now)...)
 		}
 	}
-	return appended
-}
-
-func buildNegAuthorityFromMsg(src *dns.Msg) []*core.RRset {
-	if src == nil || len(src.Ns) == 0 {
-		return nil
-	}
-	type key struct {
-		name   string
-		rrtype uint16
-	}
-	var order []key
-	sets := make(map[key]*core.RRset)
-	get := func(name string, rrtype uint16) *core.RRset {
-		k := key{dns.CanonicalName(name), rrtype}
-		if rs, ok := sets[k]; ok {
-			return rs
-		}
-		rs := &core.RRset{Name: k.name, Class: dns.ClassINET, RRtype: rrtype}
-		sets[k] = rs
-		order = append(order, k)
-		return rs
-	}
-	for _, raw := range src.Ns {
-		if raw == nil {
-			continue
-		}
-		switch rr := raw.(type) {
-		case *dns.RRSIG:
-			set := get(rr.Header().Name, rr.TypeCovered)
-			set.RRSIGs = append(set.RRSIGs, dns.Copy(rr))
-		default:
-			set := get(raw.Header().Name, raw.Header().Rrtype)
-			set.RRs = append(set.RRs, dns.Copy(raw))
-		}
-	}
-	var out []*core.RRset
-	for _, k := range order {
-		if rs := sets[k]; rs != nil && (len(rs.RRs) > 0 || len(rs.RRSIGs) > 0) {
-			out = append(out, rs)
-		}
+	if len(out) == 0 {
+		out = c.ServeAnswer(now, do)
 	}
 	return out
-}
-
-// applyRemainingTTL rewrites the TTL of the records a serve helper just
-// appended to a message section, from index start onward.
-//
-// AppendSOAToMessage and appendNegAuthorityToMessage both dns.Copy what they
-// append, so this edits the message and never the cache. A negative proof is
-// cached data like any other: served with its original TTL on every hit, it
-// re-arms a downstream cache's negative entry forever.
-func applyRemainingTTL(sect []dns.RR, start int, ttl uint32) {
-	for i := start; i < len(sect); i++ {
-		if sect[i] != nil {
-			sect[i].Header().Ttl = ttl
-		}
-	}
-}
-
-func (imr *Imr) serveNegativeResponse(ctx context.Context, qname string, qtype uint16, msgoptions *edns0.MsgOptions, resp *dns.Msg, src *dns.Msg, cached *cache.CachedRRset) bool {
-	if resp == nil {
-		return false
-	}
-
-	// CD without DO: the SOA and nothing else, as before. CD WITH DO still
-	// gets the proof -- CD means "do not validate on my behalf" (RFC 4035
-	// section 3.2.2), not "do not send me the records", and stripping them
-	// here made this path disagree with the cached-answer path in
-	// Responder, which never consulted CD. On a compact denial the
-	// disagreement was not cosmetic: negativeRcode downgrades to NOERROR
-	// precisely BECAUSE the client is about to see the owner=qname NSEC, so
-	// dropping that NSEC left a +cd +dnssec client with NOERROR and no proof
-	// at all for a name that does not exist.
-	if msgoptions.CD && !msgoptions.DO {
-		if cached != nil && cached.RRset != nil {
-			start := len(resp.Ns)
-			AppendSOAToMessage(cached.RRset, msgoptions, resp)
-			applyRemainingTTL(resp.Ns, start, cached.RemainingTTL(cache.Now()))
-			return true
-		}
-		appendSOAFromMsg(src, msgoptions, resp)
-		return true
-	}
-
-	if !msgoptions.DO {
-		if cached != nil && cached.RRset != nil {
-			start := len(resp.Ns)
-			AppendSOAToMessage(cached.RRset, msgoptions, resp)
-			applyRemainingTTL(resp.Ns, start, cached.RemainingTTL(cache.Now()))
-			resp.AuthenticatedData = negativeAD(cached, src, msgoptions)
-			attachNegativeEDE(resp, msgoptions, cached, src)
-			return true
-		}
-		attachNegativeEDE(resp, msgoptions, cached, src)
-		appendSOAFromMsg(src, msgoptions, resp)
-		return true
-	}
-
-	var neg []*core.RRset
-	if cached != nil && len(cached.NegAuthority) > 0 {
-		neg = cached.NegAuthority
-		start := len(resp.Ns)
-		if appendNegAuthorityToMessage(resp, neg, msgoptions) {
-			applyRemainingTTL(resp.Ns, start, cached.RemainingTTL(cache.Now()))
-			if cached.State == cache.ValidationStateSecure && msgoptions.DO {
-				resp.AuthenticatedData = true
-			}
-			attachNegativeEDE(resp, msgoptions, cached, src)
-			return true
-		}
-	}
-	if cached != nil && cached.RRset != nil {
-		start := len(resp.Ns)
-		AppendSOAToMessage(cached.RRset, msgoptions, resp)
-		applyRemainingTTL(resp.Ns, start, cached.RemainingTTL(cache.Now()))
-		if cached.State == cache.ValidationStateSecure {
-			resp.AuthenticatedData = true
-		}
-		attachNegativeEDE(resp, msgoptions, cached, src)
-		return true
-	}
-	neg = buildNegAuthorityFromMsg(src)
-	if len(neg) > 0 && appendNegAuthorityToMessage(resp, neg, msgoptions) {
-		// if msgoptions.DO && imr.Cache.ValidateNegativeResponse(ctx, qname, qtype, neg, imr.IterativeDNSQueryFetcher()) {
-		//	resp.AuthenticatedData = true
-		//}
-		if cached != nil {
-			resp.AuthenticatedData = cached.State == cache.ValidationStateSecure
-		}
-		attachNegativeEDE(resp, msgoptions, cached, src)
-		return true
-	}
-	attachNegativeEDE(resp, msgoptions, cached, src)
-	appendSOAFromMsg(src, msgoptions, resp)
-	return true
-}
-
-func attachNegativeEDE(resp *dns.Msg, msgoptions *edns0.MsgOptions, cached *cache.CachedRRset, req *dns.Msg) {
-	if resp == nil || cached == nil || cached.EDECode == 0 {
-		return
-	}
-	// Only attach EDE if the original request had EDNS0
-	if req != nil && req.IsEdns0() != nil {
-		edns0.AttachEDEToResponseWithText(resp, cached.EDECode, cached.EDEText, msgoptions.DO)
-	}
-}
-
-func appendSOAFromMsg(r *dns.Msg, msgoptions *edns0.MsgOptions, m *dns.Msg) {
-	if r == nil || len(r.Ns) == 0 {
-		return
-	}
-	var soaRRset *core.RRset
-	for _, rr := range r.Ns {
-		switch rr.Header().Rrtype {
-		case dns.TypeSOA:
-			if soaRRset == nil {
-				soaRRset = &core.RRset{Name: rr.Header().Name, RRtype: dns.TypeSOA}
-			}
-			soaRRset.RRs = append(soaRRset.RRs, rr)
-		case dns.TypeRRSIG:
-			if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == dns.TypeSOA {
-				if soaRRset == nil {
-					soaRRset = &core.RRset{Name: rr.Header().Name, RRtype: dns.TypeSOA}
-				}
-				soaRRset.RRSIGs = append(soaRRset.RRSIGs, rr)
-			}
-		}
-	}
-	if soaRRset != nil {
-		AppendSOAToMessage(soaRRset, msgoptions, m)
-	}
 }
 
 // trustAnchors is a set of trust anchors grouped by zone: the DS and DNSKEY

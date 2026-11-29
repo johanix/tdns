@@ -67,7 +67,7 @@ func (imr *Imr) dispositionFor(state cache.ValidationState, edeCode uint16, sign
 // answer rather than instead of it: 27, Unsupported NSEC3 Iterations Value, on
 // an answer that is Insecure because the proof that came with it, for an
 // answer synthesized from a wildcard, needs NSEC3 records over the iteration
-// limit (RFC 9276). A denial carries it the same way (attachNegativeEDE).
+// limit (RFC 9276). A denial carries it the same way (addDenial).
 func edeBeside(state cache.ValidationState, ede uint16) bool {
 	return state == cache.ValidationStateInsecure && ede == edns0.EDEUnsupportedNSEC3Iterations
 }
@@ -190,15 +190,21 @@ func denialSigned(c *cache.CachedRRset) bool {
 	return false
 }
 
-// writeDenialServfail answers r with a SERVFAIL carrying ede, as a failing
-// answer is answered (dispositionFor).
-func writeDenialServfail(w dns.ResponseWriter, r, m *dns.Msg, ede uint16) {
+// servfailDenial answers r with a SERVFAIL carrying its EDE, as a failing
+// answer is answered (dispositionFor), when denialServfail refuses the denial
+// c, and reports whether it did.
+func (imr *Imr) servfailDenial(w dns.ResponseWriter, r, m *dns.Msg, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) bool {
+	servfail, ede := imr.denialServfail(c, msgoptions)
+	if !servfail {
+		return false
+	}
 	m.Answer, m.Ns = nil, nil
 	m.SetRcode(r, dns.RcodeServerFailure)
 	if r.IsEdns0() != nil {
 		edns0.AttachEDEToResponse(m, ede)
 	}
 	w.WriteMsg(m)
+	return true
 }
 
 // revalidateDenial validates a cached denial held Indeterminate again as it is
