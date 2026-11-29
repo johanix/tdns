@@ -307,6 +307,12 @@ func xfrErrorRcode(errstr string) (string, bool) {
 	return fmt.Sprintf("rcode %d", rcode), true
 }
 
+// xfrDialTimeout bounds the connect of a zone transfer dialled by
+// ZoneTransferPrint itself (a restricted address family). It is miekg's own
+// default for Transfer.In, so choosing -4 or -6 does not change how long a
+// transfer waits to connect.
+const xfrDialTimeout = 2 * time.Second
+
 // ZoneTransferPrint fetches and prints an AXFR/IXFR. When tsigName is non-empty
 // the request is TSIG-signed with that key (algorithm tsigAlgo, base64 secret
 // tsigSecret) and the response envelope MACs are verified -- so a transfer gated
@@ -344,8 +350,41 @@ func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, opti
 		msg.SetTsig(dns.Fqdn(tsigName), tsigAlgo, 300, time.Now().Unix())
 		transfer.TsigSecret = map[string]string{dns.Fqdn(tsigName): tsigSecret}
 	}
+	// -4/-6 (options[core.OptionAddrFamily]). Transfer.In dials for itself, as
+	// "tcp" or "tcp-tls", and takes no network name, so a restricted transfer
+	// dials first, on the family, and hands the connection over. It is the one
+	// place dog's zone-transfer path would otherwise ignore the flag: a -6
+	// AXFR that went out over IPv4 would look exactly like one that did not.
+	fam, ferr := core.ParseAddrFamily(options[core.OptionAddrFamily])
+	if ferr != nil {
+		fmt.Printf("Error: %v\n", ferr)
+		return ferr
+	}
+	if fam != core.FamilyAny {
+		var conn *dns.Conn
+		if tlsConfig != nil {
+			conn, err = dns.DialTimeoutWithTLS(fam.Network("tcp"), upstream, tlsConfig, xfrDialTimeout)
+		} else {
+			conn, err = dns.DialTimeout(fam.Network("tcp"), upstream, xfrDialTimeout)
+		}
+		if err != nil {
+			// Not "from transfer.In": In has not been called, and the same
+			// sentence below must keep meaning that In failed.
+			fmt.Printf("Error: cannot connect to %s (%s): %v\n", upstream, fam.Network("tcp"), err)
+			return err
+		}
+		transfer.Conn = conn
+	}
 	answerChan, err := transfer.In(msg, upstream)
 	if err != nil {
+		// In closes the connection only from the goroutine it starts after the
+		// request is written, so a failure before that (the write itself)
+		// leaves open the connection dialled above, or In's own. A closed
+		// peer is the usual cause; dog exits next, but a library caller would
+		// keep the descriptor.
+		if transfer.Conn != nil {
+			_ = transfer.Conn.Close()
+		}
 		fmt.Printf("Error from transfer.In: %v\n", err)
 		return err
 	}
@@ -536,6 +575,21 @@ func digStyleServer(host, port string) string {
 	return fmt.Sprintf("%s#%s(%s)", host, port, host)
 }
 
+// paddingOptionString formats an EDNS(0) Padding option (RFC 7830) as its
+// name and length. The generic dns.EDNS0_PADDING.String() is a bare hex dump
+// of the payload, which for the all-zero padding the RFC asks for is a long
+// run of zeros with no hint of what option it is or how big. RFC 7830 says
+// the payload SHOULD be zero, so a payload that is not is flagged.
+func paddingOptionString(p *dns.EDNS0_PADDING) string {
+	s := fmt.Sprintf("PADDING: %d octets", len(p.Padding))
+	for _, b := range p.Padding {
+		if b != 0 {
+			return s + " (not all zero)"
+		}
+	}
+	return s
+}
+
 func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, options map[string]string) {
 	if short {
 		// dig-compatible +short: print only the RDATA of each Answer RR,
@@ -634,6 +688,8 @@ func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, opti
 						}
 					}
 					fmt.Printf(";; EDNS: option: %d (%s)\n", ede.InfoCode, edeText)
+				} else if pad, ok := option.(*dns.EDNS0_PADDING); ok {
+					fmt.Printf(";; EDNS: option: %s\n", paddingOptionString(pad))
 				} else {
 					fmt.Printf(";; EDNS: option: %s\n", option.String())
 				}
@@ -743,25 +799,4 @@ func PrintRR(rr dns.RR, leftpad int, options map[string]string) error {
 		PrintGenericRR(rr, leftpad, rightmargin)
 	}
 	return nil
-}
-
-func PrintMsgSection(header string, section []dns.RR, width int) string {
-	out := fmt.Sprintf("%s:\n", header)
-	for _, rr := range section {
-		line := fmt.Sprintf("%s\n", rr.String())
-		if len(line) > width {
-			line = line[:width-4] + "...\n"
-		}
-		out += line
-	}
-	return out
-}
-
-func PrintMsgFull(m *dns.Msg, width int) string {
-	out := fmt.Sprintf(";; MSG ID: %d\n", m.MsgHdr.Id)
-	// out += fmt.Sprintf("Question:\n%s", m.Question.String())
-	out += PrintMsgSection("Answer", m.Answer, width)
-	out += PrintMsgSection("Authority", m.Ns, width)
-	out += PrintMsgSection("Additional", m.Extra, width)
-	return out
 }
