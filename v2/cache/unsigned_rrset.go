@@ -109,7 +109,7 @@ func (rrcache *RRsetCacheT) belowSecureZone(ctx context.Context, zoneName, name,
 		case evidenceSecureCut, evidenceNoCut:
 			continue
 		case evidenceInsecureCut:
-			rrcache.markZoneInsecure(n)
+			rrcache.setZoneState(n, ValidationStateInsecure)
 			if rrcache.Verbose {
 				rrcache.Logger.Printf("ValidateRRset: %q is an insecure delegation; %s is insecure", n, what)
 			}
@@ -242,15 +242,6 @@ func (rrcache *RRsetCacheT) UnderTrustAnchor(zone string) bool {
 		if n == "." {
 			return false
 		}
-	}
-}
-
-func (rrcache *RRsetCacheT) markZoneInsecure(name string) {
-	if rrcache.ZoneMap.SetIfAbsent(name, &Zone{ZoneName: name, State: ValidationStateInsecure}) {
-		return
-	}
-	if zone, ok := rrcache.ZoneMap.Get(name); ok {
-		zone.SetState(ValidationStateInsecure)
 	}
 }
 

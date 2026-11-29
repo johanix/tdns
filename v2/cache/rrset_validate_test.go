@@ -464,3 +464,44 @@ func TestValidateRRsetOnANilCache(t *testing.T) {
 		t.Errorf("ValidateRRsetWithParentZone on a nil cache = %v, %v; want None and an error", state, err)
 	}
 }
+
+// A key learned from a DNSKEY RRset expires no later than the signature over
+// that RRset. Validating the RRset caps its TTL to what is left of the
+// signature, and its keys are stored for that. The signer-key fetch stored them
+// a second time, with a lifetime taken from the TTL before the cap, which
+// replaced the first: kid's key below would have stayed usable for two hours,
+// one hour and fifty minutes after its signature expired.
+func TestALearnedKeyExpiresNoLaterThanTheSignatureOverItsRRset(t *testing.T) {
+	rrcache, k := secCache(t)
+	ksk := &dns.DNSKEY{Hdr: dns.RR_Header{Name: secKid, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 7200},
+		Flags: 257, Protocol: 3, Algorithm: dns.ED25519}
+	priv, err := generateSigningKey(ksk, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := &zoneKey{zone: secKid, key: ksk, priv: priv.(crypto.Signer)}
+	sigExpires := time.Now().Add(10 * time.Minute)
+	dnskeys := kid.signAt(t, time.Now().Add(-time.Hour), sigExpires, ksk)
+	ds := ksk.ToDS(dns.SHA256)
+	ds.Hdr.Ttl = 300
+	rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, RRset: k.sign(t, ds),
+		Context: ContextAnswer, State: ValidationStateSecure, Expiration: time.Now().Add(5 * time.Minute)})
+	fetcher := func(_ context.Context, qname string, qtype uint16, _ map[string]*AuthServer) (*core.RRset, error) {
+		if core.EqualNames(qname, secKid) && qtype == dns.TypeDNSKEY {
+			return dnskeys, nil
+		}
+		return nil, errors.New("no answer")
+	}
+
+	got, err := rrcache.ValidateRRset(context.Background(), kid.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.7")), fetcher)
+	if err != nil || got != ValidationStateSecure {
+		t.Fatalf("ValidateRRset = %s, %v; want secure", ValidationStateToString[got], err)
+	}
+	key := rrcache.DnskeyCache.Get(secKid, ksk.KeyTag())
+	if key == nil || key.State != ValidationStateSecure {
+		t.Fatalf("%s key %d is not cached as secure: %+v", secKid, ksk.KeyTag(), key)
+	}
+	if key.Expiration.After(sigExpires.Add(time.Second)) {
+		t.Errorf("key expires %v, %v after the signature over its RRset", key.Expiration, key.Expiration.Sub(sigExpires).Round(time.Second))
+	}
+}

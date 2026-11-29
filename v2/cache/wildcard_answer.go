@@ -93,7 +93,7 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 		rrcache.Logger.Printf("ValidateAnswer: %s %s carries %d expansion signature(s); %d proof RRset(s) in the authority section",
 			owner, dns.TypeToString[rrset.RRtype], len(exp), len(v.Proof))
 	}
-	state, sig, err := rrcache.validateSignatures(ctx, rrset, append(own, exp...), rrcache.DnskeyCache, fetcher)
+	state, sig, err := rrcache.validateSignatures(ctx, rrset, append(own, exp...), fetcher)
 	v.State = state
 	if err != nil || state != ValidationStateSecure || sig == nil {
 		return v, err
@@ -139,10 +139,7 @@ func (rrcache *RRsetCacheT) WildcardAnswerProof(ctx context.Context, zone, qname
 	var nsecs []*dns.NSEC
 	var nsec3s []*dns.NSEC3
 	for _, set := range proof {
-		if set == nil || !proofOwnedIn(set, zone) {
-			continue
-		}
-		zs := signedBy(set, zone)
+		zs := zoneProofSet(set, zone)
 		if zs == nil {
 			continue
 		}
@@ -152,14 +149,7 @@ func (rrcache *RRsetCacheT) WildcardAnswerProof(ctx context.Context, zone, qname
 			}
 			return state, 0
 		}
-		for _, rr := range zs.RRs {
-			switch r := rr.(type) {
-			case *dns.NSEC:
-				nsecs = append(nsecs, r)
-			case *dns.NSEC3:
-				nsec3s = append(nsec3s, r)
-			}
-		}
+		nsecs, nsec3s = appendProofRecords(zs.RRs, nsecs, nsec3s)
 	}
 	return ProveWildcardAnswer(zone, qname, labels, nsecs, nsec3s)
 }
@@ -246,6 +236,30 @@ func proofOwnedIn(set *core.RRset, zone string) bool {
 	return false
 }
 
+// zoneProofSet returns set, an NSEC or NSEC3 RRset that can be zone's
+// (proofOwnedIn), with zone's signatures alone; nil for any other set, or one
+// zone did not sign.
+func zoneProofSet(set *core.RRset, zone string) *core.RRset {
+	if set == nil || !proofOwnedIn(set, zone) {
+		return nil
+	}
+	return signedBy(set, zone)
+}
+
+// appendProofRecords appends the NSEC and NSEC3 records in rrs to nsecs and
+// nsec3s.
+func appendProofRecords(rrs []dns.RR, nsecs []*dns.NSEC, nsec3s []*dns.NSEC3) ([]*dns.NSEC, []*dns.NSEC3) {
+	for _, rr := range rrs {
+		switch r := rr.(type) {
+		case *dns.NSEC:
+			nsecs = append(nsecs, r)
+		case *dns.NSEC3:
+			nsec3s = append(nsec3s, r)
+		}
+	}
+	return nsecs, nsec3s
+}
+
 // wildcardProofSets returns the NSEC and NSEC3 RRsets of authority that may be
 // one of zones' proof (proofOwnedIn), each with that zone's RRSIGs only.
 func wildcardProofSets(authority []*core.RRset, zones []string) []*core.RRset {
@@ -255,10 +269,7 @@ func wildcardProofSets(authority []*core.RRset, zones []string) []*core.RRset {
 			continue
 		}
 		for _, zone := range zones {
-			if !proofOwnedIn(set, zone) {
-				continue
-			}
-			if zs := signedBy(set, zone); zs != nil {
+			if zs := zoneProofSet(set, zone); zs != nil {
 				out = append(out, zs)
 				break
 			}

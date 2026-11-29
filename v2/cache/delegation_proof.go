@@ -105,7 +105,7 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 			continue
 		case evidenceInsecureCut:
 			if !core.EqualNames(n, child) {
-				rrcache.markZoneInsecure(n)
+				rrcache.setZoneState(n, ValidationStateInsecure)
 			}
 			return ValidationStateInsecure, true
 		case evidenceUnjudged:

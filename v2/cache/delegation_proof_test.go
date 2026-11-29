@@ -121,6 +121,29 @@ func TestNSEC3ProofOfAZoneCut(t *testing.T) {
 			return []*core.RRset{k.sign(t, nsec3In(secZone, secKid, false, 0, 0, dns.TypeNS)),
 				k.sign(t, nsec3In(secZone, "sub."+secKid, true, optOut, 0, dns.TypeA, dns.TypeRRSIG))}
 		}, evidenceNone},
+		{"closest encloser that is a DNAME", "sub." + secKid, func(t *testing.T, _ *RRsetCacheT, k *zoneKey) []*core.RRset {
+			return []*core.RRset{k.sign(t, nsec3In(secZone, secKid, false, 0, 0, dns.TypeDNAME, dns.TypeRRSIG)),
+				k.sign(t, nsec3In(secZone, "sub."+secKid, true, optOut, 0, dns.TypeA, dns.TypeRRSIG))}
+		}, evidenceNone},
+		// A DNAME closest encloser is no proof, whatever was set aside.
+		{"closest encloser that is a DNAME, records over the limit set aside", "sub." + secKid, func(t *testing.T, _ *RRsetCacheT, k *zoneKey) []*core.RRset {
+			return []*core.RRset{k.sign(t, nsec3In(secZone, secKid, false, 0, 0, dns.TypeDNAME, dns.TypeRRSIG)),
+				k.sign(t, nsec3In(secZone, "sub."+secKid, true, optOut, 0, dns.TypeA, dns.TypeRRSIG)),
+				k.sign(t, nsec3In(secZone, "x."+secZone, false, 0, DefaultNSEC3MaxIterations+1, dns.TypeA))}
+		}, evidenceNone},
+		// The proof is read from the first zone above the name with a record
+		// that counts: validated records of a zone further up that do not
+		// count, or are over the limit, do not hide the parent's proof.
+		{"a zone above whose records do not count, before the zone that proves the cut", secKid, func(t *testing.T, rrcache *RRsetCacheT, k *zoneKey) []*core.RRset {
+			above := newZoneKey(t, rrcache, "example.", true)
+			return []*core.RRset{above.sign(t, withRec(nsec3In("example.", secZone, false, 0, 0, dns.TypeNS), func(r *dns.NSEC3) { r.Hash = 2 })),
+				k.sign(t, nsec3In(secZone, secKid, false, 0, 0, dns.TypeNS))}
+		}, evidenceInsecureCut},
+		{"a zone above whose only record is over the limit, before the zone that proves the cut", secKid, func(t *testing.T, rrcache *RRsetCacheT, k *zoneKey) []*core.RRset {
+			above := newZoneKey(t, rrcache, "example.", true)
+			return []*core.RRset{above.sign(t, nsec3In("example.", secZone, false, 0, DefaultNSEC3MaxIterations+1, dns.TypeNS, dns.TypeDS, dns.TypeRRSIG)),
+				k.sign(t, nsec3In(secZone, secKid, false, 0, 0, dns.TypeNS))}
+		}, evidenceInsecureCut},
 		{"unknown hash algorithm", secKid, func(t *testing.T, _ *RRsetCacheT, k *zoneKey) []*core.RRset {
 			return []*core.RRset{k.sign(t, withRec(nsec3In(secZone, secKid, false, 0, 0, dns.TypeNS), func(r *dns.NSEC3) { r.Hash = 2 }))}
 		}, evidenceNone},

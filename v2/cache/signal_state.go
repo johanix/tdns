@@ -133,7 +133,7 @@ func (rrcache *RRsetCacheT) signalRRsetVerdict(rrset *core.RRset) ValidationStat
 	// an insecure zone nor fetches a missing DNSKEY. A missing key is a chain
 	// gap, Indeterminate, which is unknown here.
 	//lint:ignore SA1012 a nil context is what keeps validateRRsetWithRRSIG from fetching
-	state, _, err := rrcache.validateSignatures(nil, rrset, rrset.RRSIGs, rrcache.DnskeyCache, nil)
+	state, _, err := rrcache.validateSignatures(nil, rrset, rrset.RRSIGs, nil)
 	if err != nil {
 		return SignalStateUnknown
 	}
