@@ -367,11 +367,11 @@ func lookupTLSAValidatedIMR(ctx context.Context, imr *Imr, name, port string) (r
 
 	ctx, cancel := context.WithTimeout(ctx, daneLookupTimeout)
 	defer cancel()
-	rrset, err = imr.DefaultRRsetFetcher(ctx, owner, dns.TypeTLSA)
+	rrset, err = imr.Fetch(ctx, owner, dns.TypeTLSA)
 	if err != nil {
 		return nil, false, fmt.Errorf("xot: TLSA lookup for %s failed: %v", owner, err)
 	}
-	vstate, err := imr.Cache.ValidateRRsetWithParentZone(ctx, rrset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+	vstate, err := imr.Cache.ValidateRRset(ctx, rrset)
 	if err != nil {
 		return nil, false, fmt.Errorf("xot: TLSA validation for %s failed: %v", owner, err)
 	}

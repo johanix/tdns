@@ -401,8 +401,8 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 		imr.DebugLog = imrDebugLogger(lg, ic.Logging.File)
 	}
 
-	// Build the forward table before anything sends a query: PrimeWithHints
-	// resolves the root NS through the iterative path, and with a "zone: ."
+	// Build the forward table before anything sends a query: priming
+	// (primeFromHints) resolves the root NS through the iterative path, and with a "zone: ."
 	// forward those priming queries must reach the upstream resolver rather
 	// than the root servers.
 	// Diags are reported, not fatal (#475): one misconfigured forward zone
@@ -418,7 +418,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 		lg.Error("forward config quarantined", "problem", d.String())
 	}
 	stubZones, stubFP, _ := canonicalStubs(lg, ic.Stubs)
-	// Published before priming: PrimeWithHints resolves through the
+	// Published before priming: primeFromHints resolves through the
 	// iterative path, and forwardZoneFor below has to see the table.
 	// stubFP is filled in as the stubs are actually applied, further down.
 	imr.setZoneTable(forwards, stubZones, map[string]string{})
@@ -652,9 +652,19 @@ func (imr *Imr) forgetRootServerFailures() {
 // that case.
 func (imr *Imr) primeFromHints(ctx context.Context) error {
 	imr.forgetRootServerFailures()
-	if err := imr.Cache.PrimeWithHints(ctx, imr.bootConf.RootHints, imr.IterativeDNSQueryFetcher()); err != nil {
+	servers, err := imr.Cache.SeedFromHints(imr.bootConf.RootHints)
+	if err == nil {
+		// The query failing fails priming: an iterative resolver that cannot
+		// reach any root server has nothing to iterate from.
+		var rrset *core.RRset
+		if rrset, err = imr.rootNSQuery(ctx, servers); err == nil && rrset == nil {
+			err = errors.New("priming '. NS' query returned no data")
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("failed to initialize RecursorCache w/ root hints: %v", err)
 	}
+	imr.Cache.SetPrimed(true)
 	imr.PrimedVia = "hints+fetch"
 	imr.PrimedAt = time.Now()
 	return nil
@@ -997,8 +1007,7 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 		if resp.RRset == nil || len(resp.RRset.RRs) == 0 {
 			return
 		}
-		vstate, err := imr.Cache.ValidateRRsetWithParentZone(ctx, resp.RRset,
-			imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+		vstate, err := imr.Cache.ValidateRRset(ctx, resp.RRset)
 		if err != nil {
 			imr.lgImr().Debug("ImrQuery: DNSSEC validation failed", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
 			return
@@ -1512,7 +1521,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 				if entry != nil {
 					proof = entry.WildcardProof
 				}
-				v, err := imr.Cache.ValidateAnswer(ctx, rrset, proof, imr.IterativeDNSQueryFetcher())
+				v, err := imr.Cache.ValidateAnswer(ctx, rrset, proof)
 				vstate, edeCode, edeText = v.State, v.EDECode, v.EDEText
 				if err != nil && !msgoptions.CD {
 					imr.lgImr().Error("failed to validate RRset", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
@@ -2138,7 +2147,7 @@ func (imr *Imr) validateNSRRsetForAnchor(ctx context.Context, anchorName string,
 		// nsVstate not needed here as we're using cached state
 	} else {
 		// Not validated yet, validate it now
-		nsVstate, err = imr.Cache.ValidateRRsetWithParentZone(ctx, nsRRset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+		nsVstate, err = imr.Cache.ValidateRRset(ctx, nsRRset)
 		if err != nil {
 			imr.lgImr().Warn("failed to validate NS RRset for trust anchor zone", "zone", anchorName, "err", err)
 			return

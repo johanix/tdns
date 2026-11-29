@@ -301,11 +301,45 @@ func TestFetchThroughTheRootFallbackFollowsTheRootsReferral(t *testing.T) {
 	if closest, _, _ := imr.Cache.FindClosestKnownZoneFor(rfWWW, dns.TypeA); closest != rfCut {
 		t.Fatalf("precondition: the closest known zone for %s is %q, want %s", rfWWW, closest, rfCut)
 	}
-	rrset, err := imr.DefaultRRsetFetcher(context.Background(), rfWWW, dns.TypeA)
+	rrset, err := imr.Fetch(context.Background(), rfWWW, dns.TypeA)
 	if err != nil || rrset == nil || len(rrset.RRs) != 1 {
 		t.Fatalf("fetch: rrset %v, err %v; want the answer through the root's referral", rrset, err)
 	}
 	if a, ok := rrset.RRs[0].(*dns.A); !ok || a.A.String() != "192.0.2.83" {
 		t.Fatalf("answer %v, want 192.0.2.83", rrset.RRs[0])
+	}
+}
+
+// ServersFor is Fetch's choice of servers, for a caller that needs what Fetch
+// does not give back: the rcode, or a NODATA as a known empty answer. A
+// parent's NODATA for a DS (it knows the child, which has no DS) is one; Fetch
+// makes it an error. Asked of the servers ServersFor picks, IterativeDNSQuery
+// gives it back as NOERROR with no records and no error, as it did with
+// Cache.ServersFor's.
+func TestServersForKeepsTheDSNoDataThatFetchMakesAnError(t *testing.T) {
+	imr := rootFallbackImr(t)
+	rootServers, _ := imr.Cache.ServerMapCopy(".")
+	servers, ok := imr.ServersFor(rfWWW, dns.TypeDS)
+	if !ok || len(servers) != len(rootServers) {
+		t.Fatalf("ServersFor(%s DS) = %d servers, %v; want the root's %d, as the parent's cut %s has none", rfWWW, len(servers), ok, len(rootServers), rfCut)
+	}
+	for k, srv := range rootServers {
+		if servers[k] != srv {
+			t.Fatalf("ServersFor(%s DS) lacks the root's server %s", rfWWW, k)
+		}
+	}
+	// A copy: the walk writes into the map it is handed.
+	servers["extra."] = cache.NewAuthServer("extra.")
+	if held, _ := imr.Cache.ServerMapCopy("."); len(held) != len(rootServers) {
+		t.Fatalf("ServersFor handed out the root's stored map: it now holds %d servers", len(held))
+	}
+	delete(servers, "extra.")
+
+	rrset, rcode, _, _, err := imr.IterativeDNSQuery(context.Background(), rfWWW, dns.TypeDS, servers, false, edns0.PrivacyNone)
+	if err != nil || rcode != dns.RcodeSuccess || (rrset != nil && len(rrset.RRs) != 0) {
+		t.Fatalf("IterativeDNSQuery(%s DS) = rrset %v, rcode %s, err %v; want NOERROR, no records, no error", rfWWW, rrset, dns.RcodeToString[rcode], err)
+	}
+	if rrset, err := rootFallbackImr(t).Fetch(context.Background(), rfWWW, dns.TypeDS); err == nil {
+		t.Fatalf("Fetch(%s DS) = %v with no error; want the NODATA as an error", rfWWW, rrset)
 	}
 }

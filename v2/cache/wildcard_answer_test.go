@@ -136,7 +136,7 @@ func TestValidateAnswerWildcardNSEC(t *testing.T) {
 				qname = wcQname
 			}
 			answer := wcAnswer(t, k, wcWild+" 300 IN A 192.0.2.7", qname)
-			v, err := rrcache.ValidateAnswer(context.Background(), answer, c.authority(t, rrcache, k), nil)
+			v, err := rrcache.ValidateAnswer(context.Background(), answer, c.authority(t, rrcache, k))
 			if err != nil {
 				t.Fatalf("ValidateAnswer: %v", err)
 			}
@@ -180,7 +180,7 @@ func TestValidateAnswerWildcardNSEC3(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rrcache, k := secCache(t)
-			v, err := rrcache.ValidateAnswer(context.Background(), wcA(t, k), c.authority(t, rrcache, k), nil)
+			v, err := rrcache.ValidateAnswer(context.Background(), wcA(t, k), c.authority(t, rrcache, k))
 			if err != nil {
 				t.Fatalf("ValidateAnswer: %v", err)
 			}
@@ -206,18 +206,18 @@ func TestValidateAnswerTheValidatingSignatureDecides(t *testing.T) {
 	}
 	t.Run("the owner's own signature validates", func(t *testing.T) {
 		rrcache, k := secCache(t)
-		v, _ := rrcache.ValidateAnswer(context.Background(), both(t, k, false), nil, nil)
+		v, _ := rrcache.ValidateAnswer(context.Background(), both(t, k, false), nil)
 		if v.State != ValidationStateSecure || len(v.Proof) != 0 {
 			t.Errorf("%s with %d proof RRsets; want Secure, no proof", ValidationStateToString[v.State], len(v.Proof))
 		}
 	})
 	t.Run("only the expansion signature validates", func(t *testing.T) {
 		rrcache, k := secCache(t)
-		if v, _ := rrcache.ValidateAnswer(context.Background(), both(t, k, true), nil, nil); v.State != ValidationStateBogus {
+		if v, _ := rrcache.ValidateAnswer(context.Background(), both(t, k, true), nil); v.State != ValidationStateBogus {
 			t.Errorf("without a proof: %s, want Bogus", ValidationStateToString[v.State])
 		}
 		auth := []*core.RRset{signedNSEC(t, k, wcCover)}
-		if v, _ := rrcache.ValidateAnswer(context.Background(), both(t, k, true), auth, nil); v.State != ValidationStateSecure {
+		if v, _ := rrcache.ValidateAnswer(context.Background(), both(t, k, true), auth); v.State != ValidationStateSecure {
 			t.Errorf("with the proof: %s, want Secure", ValidationStateToString[v.State])
 		}
 	})
@@ -227,7 +227,7 @@ func TestValidateAnswerTheValidatingSignatureDecides(t *testing.T) {
 func TestValidateAnswerTheWildcardItself(t *testing.T) {
 	rrcache, k := secCache(t)
 	set := k.sign(t, rrFrom(t, wcWild+" 300 IN A 192.0.2.7"))
-	v, err := rrcache.ValidateAnswer(context.Background(), set, nil, nil)
+	v, err := rrcache.ValidateAnswer(context.Background(), set, nil)
 	if err != nil || v.State != ValidationStateSecure {
 		t.Errorf("%s (%v), want Secure", ValidationStateToString[v.State], err)
 	}
@@ -240,7 +240,7 @@ func TestValidateAnswerDoesNotReuseAVerdictForAWildcard(t *testing.T) {
 	answer := wcA(t, k)
 	rrcache.Set(wcQname, dns.TypeA, &CachedRRset{Name: wcQname, RRtype: dns.TypeA, RRset: answer,
 		Context: ContextAnswer, State: ValidationStateSecure})
-	if v, _ := rrcache.ValidateAnswer(context.Background(), answer, nil, nil); v.State != ValidationStateBogus {
+	if v, _ := rrcache.ValidateAnswer(context.Background(), answer, nil); v.State != ValidationStateBogus {
 		t.Errorf("%s, want Bogus: no proof came with it", ValidationStateToString[v.State])
 	}
 }
@@ -274,7 +274,7 @@ func TestValidateRRsetUsesTheKeptProof(t *testing.T) {
 			rrcache, k := secCache(t)
 			answer := wcA(t, k)
 			c.seed(rrcache, answer, []*core.RRset{signedNSEC(t, k, wcCover)})
-			if got, _ := rrcache.ValidateRRset(context.Background(), answer, nil); got != c.want {
+			if got, _ := rrcache.ValidateRRset(context.Background(), answer); got != c.want {
 				t.Errorf("%s, want %s", ValidationStateToString[got], ValidationStateToString[c.want])
 			}
 		})
@@ -295,7 +295,7 @@ func TestValidateAnswerKeepsOnlyTheZonesProofRecords(t *testing.T) {
 		k.sign(t, synthNSEC3("sub."+secZone, "x.sub."+secZone, true, 0, 0, "")), // not directly below the zone
 		unsigned(synthNSEC3(secZone, "q.w."+secZone, true, 0, 0, "")),
 	}
-	v, err := rrcache.ValidateAnswer(context.Background(), wcA(t, k), auth, nil)
+	v, err := rrcache.ValidateAnswer(context.Background(), wcA(t, k), auth)
 	if err != nil || v.State != ValidationStateSecure {
 		t.Fatalf("%s (%v), want Secure", ValidationStateToString[v.State], err)
 	}
@@ -310,11 +310,11 @@ func TestValidateAnswerKeepsOnlyTheZonesProofRecords(t *testing.T) {
 func TestValidateAnswerZoneHeldInsecure(t *testing.T) {
 	rrcache, k := secCache(t)
 	rrcache.ZoneMap.Set(secZone, &Zone{ZoneName: secZone, State: ValidationStateInsecure})
-	v, _ := rrcache.ValidateAnswer(context.Background(), wcA(t, k), nil, nil)
+	v, _ := rrcache.ValidateAnswer(context.Background(), wcA(t, k), nil)
 	if v.State != ValidationStateInsecure {
 		t.Errorf("no proof: %s, want Insecure", ValidationStateToString[v.State])
 	}
-	v, _ = rrcache.ValidateAnswer(context.Background(), wcA(t, k), []*core.RRset{signedNSEC(t, k, wcCover)}, nil)
+	v, _ = rrcache.ValidateAnswer(context.Background(), wcA(t, k), []*core.RRset{signedNSEC(t, k, wcCover)})
 	if v.State != ValidationStateInsecure || len(v.Proof) != 1 {
 		t.Errorf("%s with %d proof RRsets; want Insecure, the proof kept", ValidationStateToString[v.State], len(v.Proof))
 	}
@@ -326,7 +326,7 @@ func TestValidateAnswerIndeterminateKeepsTheProof(t *testing.T) {
 	rrcache, k := secCache(t)
 	stray := strayKey(t, secZone)
 	v, _ := rrcache.ValidateAnswer(context.Background(), wcAnswer(t, stray, wcWild+" 300 IN A 192.0.2.7", wcQname),
-		[]*core.RRset{signedNSEC(t, k, wcCover)}, nil)
+		[]*core.RRset{signedNSEC(t, k, wcCover)})
 	if v.State != ValidationStateIndeterminate || len(v.Proof) != 1 {
 		t.Errorf("%s with %d proof RRsets; want Indeterminate, the proof kept", ValidationStateToString[v.State], len(v.Proof))
 	}
@@ -361,7 +361,7 @@ func TestValidateAnswerDNSKEYIsNotAWildcard(t *testing.T) {
 	stray.KeyTag = ksk.KeyTag() + 1 // another key's
 	set := &core.RRset{Name: zone, Class: dns.ClassINET, RRtype: dns.TypeDNSKEY, RRs: rrs, RRSIGs: []dns.RR{stray, sig}}
 
-	v, err := rrcache.ValidateAnswer(context.Background(), set, nil, nil)
+	v, err := rrcache.ValidateAnswer(context.Background(), set, nil)
 	if err != nil || v.State != ValidationStateSecure {
 		t.Fatalf("%s (%v), want Secure", ValidationStateToString[v.State], err)
 	}

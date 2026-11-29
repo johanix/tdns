@@ -63,7 +63,7 @@ func TestValidator_ZeroStateNotReusedAsCachedVerdict(t *testing.T) {
 	// We can't fully drive validation here (no DNSKEYs, no fetcher), so we
 	// rely on the indirect signal: the function must NOT return (0, nil)
 	// from the cache-reuse fast path.
-	got, err := rrcache.ValidateRRsetWithParentZone(context.Background(), rrset, nil, nil)
+	got, err := rrcache.ValidateRRset(context.Background(), rrset)
 	if err == nil && got == 0 {
 		t.Fatalf("validator returned (0, nil) from cache-reuse fast path on a State=0 entry — this is the bug")
 	}
@@ -117,7 +117,7 @@ func TestValidator_ChainUnavailableReturnsIndeterminate(t *testing.T) {
 		RRSIGs: []dns.RR{sig},
 	}
 
-	got, err := rrcache.ValidateRRsetWithParentZone(context.TODO(), rrset, nil, nil)
+	got, err := rrcache.ValidateRRset(context.TODO(), rrset)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -177,7 +177,7 @@ func TestValidator_VerifyFailedReturnsBogus(t *testing.T) {
 		RRSIGs: []dns.RR{sig},
 	}
 
-	got, err := rrcache.ValidateRRsetWithParentZone(context.TODO(), rrset, nil, nil)
+	got, err := rrcache.ValidateRRset(context.TODO(), rrset)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -215,7 +215,7 @@ func TestValidator_ExplicitValidVerdictIsReused(t *testing.T) {
 		Expiration: time.Now().Add(time.Hour),
 	})
 
-	got, err := rrcache.ValidateRRsetWithParentZone(context.Background(), rrset, nil, nil)
+	got, err := rrcache.ValidateRRset(context.Background(), rrset)
 	if err != nil {
 		t.Fatalf("expected reuse with nil error, got err=%v", err)
 	}
@@ -272,14 +272,14 @@ func TestValidateDNSKEYs_BackfillsMissingDS(t *testing.T) {
 	}
 
 	var askedDS bool
-	fetcher := func(ctx context.Context, qname string, qtype uint16, servers map[string]*AuthServer) (*core.RRset, error) {
+	withFetch(rrcache, func(ctx context.Context, qname string, qtype uint16) (*core.RRset, error) {
 		if dns.Fqdn(qname) == child && qtype == dns.TypeDS {
 			askedDS = true
 		}
 		return nil, nil // no DS returned; verdict stays Indeterminate
-	}
+	})
 
-	if _, err := rrcache.ValidateDNSKEYs(context.Background(), dnskeyRRset, fetcher); err != nil {
+	if _, err := rrcache.ValidateDNSKEYs(context.Background(), dnskeyRRset); err != nil {
 		t.Fatalf("ValidateDNSKEYs error: %v", err)
 	}
 	if !askedDS {
@@ -316,8 +316,8 @@ func kidInsecureNSEC(t *testing.T, k *zoneKey) *core.RRset {
 // (#702): forwardQuery hands the denial to handleNegative, which caches it with
 // its verdict, and returns no RRset. The DNSKEY question gets kid's keys,
 // unvalidated. It counts the DS questions.
-func forwardedDSFetcher(t *testing.T, rrcache *RRsetCacheT, kid kidZone, denial []*core.RRset, dsQuestions *int) RRsetFetcher {
-	return func(_ context.Context, qname string, qtype uint16, _ map[string]*AuthServer) (*core.RRset, error) {
+func forwardedDSFetcher(t *testing.T, rrcache *RRsetCacheT, kid kidZone, denial []*core.RRset, dsQuestions *int) fetchFunc {
+	return func(_ context.Context, qname string, qtype uint16) (*core.RRset, error) {
 		switch {
 		case core.EqualNames(qname, secKid) && qtype == dns.TypeDS:
 			*dsQuestions++
@@ -340,7 +340,7 @@ func TestValidateDNSKEYs_SecureDSDenialIsInsecureCut(t *testing.T) {
 	rrcache, k := secCache(t)
 	seedDSDenial(t, rrcache, secKid, k.sign(t, soaFor(t, secZone)), kidInsecureNSEC(t, k))
 
-	got, err := rrcache.ValidateDNSKEYs(context.Background(), newKidZone(t).dnskey, nil)
+	got, err := rrcache.ValidateDNSKEYs(context.Background(), newKidZone(t).dnskey)
 	if err != nil {
 		t.Fatalf("ValidateDNSKEYs: %v", err)
 	}
@@ -360,9 +360,9 @@ func TestValidateDNSKEYs_FetchedDSDenialIsInsecureCut(t *testing.T) {
 	rrcache, k := secCache(t)
 	kid := newKidZone(t)
 	var n int
-	fetch := forwardedDSFetcher(t, rrcache, kid, []*core.RRset{k.sign(t, soaFor(t, secZone)), kidInsecureNSEC(t, k)}, &n)
+	withFetch(rrcache, forwardedDSFetcher(t, rrcache, kid, []*core.RRset{k.sign(t, soaFor(t, secZone)), kidInsecureNSEC(t, k)}, &n))
 
-	got, err := rrcache.ValidateDNSKEYs(context.Background(), kid.dnskey, fetch)
+	got, err := rrcache.ValidateDNSKEYs(context.Background(), kid.dnskey)
 	if err != nil {
 		t.Fatalf("ValidateDNSKEYs: %v", err)
 	}
@@ -383,9 +383,9 @@ func TestValidateRRset_SignedDataBelowAFetchedDSDenialIsInsecure(t *testing.T) {
 	rrcache, k := secCache(t)
 	kid := newKidZone(t)
 	var n int
-	fetch := forwardedDSFetcher(t, rrcache, kid, []*core.RRset{k.sign(t, soaFor(t, secZone)), kidInsecureNSEC(t, k)}, &n)
+	withFetch(rrcache, forwardedDSFetcher(t, rrcache, kid, []*core.RRset{k.sign(t, soaFor(t, secZone)), kidInsecureNSEC(t, k)}, &n))
 
-	got, err := rrcache.ValidateRRset(context.Background(), kid.www, fetch)
+	got, err := rrcache.ValidateRRset(context.Background(), kid.www)
 	if err != nil {
 		t.Fatalf("ValidateRRset: %v", err)
 	}
@@ -436,7 +436,7 @@ func TestValidateDNSKEYs_DSDenialProofs(t *testing.T) {
 			rrcache, k := secCache(t)
 			seedDSDenial(t, rrcache, secKid, append([]*core.RRset{k.sign(t, soaFor(t, secZone))}, c.denial(t, rrcache, k)...)...)
 
-			got, err := rrcache.ValidateDNSKEYs(context.Background(), newKidZone(t).dnskey, nil)
+			got, err := rrcache.ValidateDNSKEYs(context.Background(), newKidZone(t).dnskey)
 			if err != nil {
 				t.Fatalf("ValidateDNSKEYs: %v", err)
 			}
@@ -459,9 +459,9 @@ func TestValidateDNSKEYs_DSDenialProofs(t *testing.T) {
 func TestValidateRRsetOnANilCache(t *testing.T) {
 	var rrcache *RRsetCacheT
 	rrset := &core.RRset{Name: "example.", Class: dns.ClassINET, RRtype: dns.TypeA}
-	state, err := rrcache.ValidateRRsetWithParentZone(context.Background(), rrset, nil, nil)
+	state, err := rrcache.ValidateRRset(context.Background(), rrset)
 	if err == nil || state != ValidationStateNone {
-		t.Errorf("ValidateRRsetWithParentZone on a nil cache = %v, %v; want None and an error", state, err)
+		t.Errorf("ValidateRRset on a nil cache = %v, %v; want None and an error", state, err)
 	}
 }
 
@@ -486,14 +486,14 @@ func TestALearnedKeyExpiresNoLaterThanTheSignatureOverItsRRset(t *testing.T) {
 	ds.Hdr.Ttl = 300
 	rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, RRset: k.sign(t, ds),
 		Context: ContextAnswer, State: ValidationStateSecure, Expiration: time.Now().Add(5 * time.Minute)})
-	fetcher := func(_ context.Context, qname string, qtype uint16, _ map[string]*AuthServer) (*core.RRset, error) {
+	withFetch(rrcache, func(_ context.Context, qname string, qtype uint16) (*core.RRset, error) {
 		if core.EqualNames(qname, secKid) && qtype == dns.TypeDNSKEY {
 			return dnskeys, nil
 		}
 		return nil, errors.New("no answer")
-	}
+	})
 
-	got, err := rrcache.ValidateRRset(context.Background(), kid.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.7")), fetcher)
+	got, err := rrcache.ValidateRRset(context.Background(), kid.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.7")))
 	if err != nil || got != ValidationStateSecure {
 		t.Fatalf("ValidateRRset = %s, %v; want secure", ValidationStateToString[got], err)
 	}

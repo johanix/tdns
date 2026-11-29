@@ -31,7 +31,7 @@ import (
 // The forward decision is taken inside IterativeDNSQueryWithLoopDetection,
 // after the cache check, so every internal consumer of the iterative path —
 // the responder, Query, the CNAME chase, NS-address resolution and the
-// validator's RRsetFetcher — is forwarded consistently, and cached answers
+// validator's fetches (Fetch) — is forwarded consistently, and cached answers
 // still short-circuit.
 //
 // Forwarding is forward-only: when every upstream of the matching zone fails,
@@ -695,8 +695,8 @@ func (imr *Imr) stubServersCached(zone string) bool {
 // it looks for a cached zone cut. A forwarded question needs no servers from a
 // cut, and "no cut, no servers" is normal for it. The paths that looked for the
 // cut first gave up without one, which for a forwarded root is whenever the
-// root NS it holds has expired (#722). The cache's validator asks through
-// RRsetCacheT.Forwarded.
+// root NS it holds has expired (#722). The validator's fetches come through
+// IterativeDNSQuery with no servers, and are decided there.
 //
 // The question is decided by its name. The qtype is for the rule that sends a
 // DS along its parent's path (docs/2026-09-22-forwarding-and-priming.md,
@@ -705,9 +705,9 @@ func (imr *Imr) forwardZoneForQuestion(qname string, qtype uint16) *ForwardZone 
 	return imr.forwardZoneFor(qname)
 }
 
-// forwarded reports whether the question <qname, qtype> is forwarded. The
-// cache's validator asks, through RRsetCacheT.Forwarded.
-func (imr *Imr) forwarded(qname string, qtype uint16) bool {
+// Forwarded reports whether the question <qname, qtype> is forwarded
+// (forwardZoneForQuestion).
+func (imr *Imr) Forwarded(qname string, qtype uint16) bool {
 	return imr.forwardZoneForQuestion(qname, qtype) != nil
 }
 

@@ -71,7 +71,7 @@ func TestAZoneMarkedIndeterminateValidatesOnceTheStateLapses(t *testing.T) {
 
 	// While the state stands, the validator does not look (that is the point
 	// of recording it).
-	if got, _ := rrcache.ValidateRRsetWithParentZone(context.Background(), rrset, nil, nil); got != ValidationStateIndeterminate {
+	if got, _ := rrcache.ValidateRRset(context.Background(), rrset); got != ValidationStateIndeterminate {
 		t.Fatalf("within the retry interval: got %s, want indeterminate", ValidationStateToString[got])
 	}
 
@@ -79,9 +79,9 @@ func TestAZoneMarkedIndeterminateValidatesOnceTheStateLapses(t *testing.T) {
 	z.mu.Lock()
 	z.stateSince = time.Now().Add(-ZoneStateRecheck() - time.Second)
 	z.mu.Unlock()
-	got, err := rrcache.ValidateRRsetWithParentZone(context.Background(), rrset, nil, nil)
+	got, err := rrcache.ValidateRRset(context.Background(), rrset)
 	if err != nil {
-		t.Fatalf("ValidateRRsetWithParentZone: %v", err)
+		t.Fatalf("ValidateRRset: %v", err)
 	}
 	if got != ValidationStateSecure {
 		t.Fatalf("after the retry interval: got %s, want secure -- the zone stayed Indeterminate for good",
@@ -113,12 +113,12 @@ func TestAnUnjudgedIndeterminateLapsesFromWhenItWasSet(t *testing.T) {
 		t.Fatalf("precondition: %s already has a ZoneMap entry", secKid)
 	}
 	kid := newKidZone(t)
-	if got, _ := rrcache.ValidateDNSKEYs(context.Background(), kid.dnskey.Clone(), nil); got != ValidationStateIndeterminate {
+	if got, _ := rrcache.ValidateDNSKEYs(context.Background(), kid.dnskey.Clone()); got != ValidationStateIndeterminate {
 		t.Fatalf("ValidateDNSKEYs = %s, want indeterminate", ValidationStateToString[got])
 	}
 	time.Sleep(200 * time.Millisecond)
 	cacheKidDS(t, rrcache, k, kid)
-	if got, _ := rrcache.ValidateDNSKEYs(context.Background(), kid.dnskey.Clone(), nil); got != ValidationStateSecure {
+	if got, _ := rrcache.ValidateDNSKEYs(context.Background(), kid.dnskey.Clone()); got != ValidationStateSecure {
 		t.Errorf("ValidateDNSKEYs 200ms after the Indeterminate verdict was set (recheck 50ms) = %s, want secure",
 			ValidationStateToString[got])
 	}
@@ -134,15 +134,15 @@ func TestAFetchedSignerMarkStartsItsClockWhenFirstRead(t *testing.T) {
 	t.Cleanup(func() { SetZoneStateRecheck(0) })
 	rrcache, k := secCache(t)
 	kid := newKidZone(t)
-	fetcher := func(_ context.Context, qname string, qtype uint16, _ map[string]*AuthServer) (*core.RRset, error) {
+	withFetch(rrcache, func(_ context.Context, qname string, qtype uint16) (*core.RRset, error) {
 		if core.EqualNames(qname, secKid) && qtype == dns.TypeDNSKEY {
 			return kid.dnskey.Clone(), nil
 		}
 		return nil, errors.New("no answer")
-	}
+	})
 	validate := func(when string, want ValidationState) {
 		t.Helper()
-		got, err := rrcache.ValidateRRset(context.Background(), kid.www.Clone(), fetcher)
+		got, err := rrcache.ValidateRRset(context.Background(), kid.www.Clone())
 		if err != nil || got != want {
 			t.Fatalf("%s: got %s (err %v), want %s", when, ValidationStateToString[got], err, ValidationStateToString[want])
 		}

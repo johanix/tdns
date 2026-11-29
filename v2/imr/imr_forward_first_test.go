@@ -6,7 +6,9 @@ package imr
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
@@ -146,17 +148,18 @@ func TestResponderForwardsWithoutARootServerMap(t *testing.T) {
 	requireAsked(t, logr, "www.fwd.example.", dns.TypeA)
 }
 
-// Gate: DefaultRRsetFetcher, which answered "no servers for" a forwarded name.
-func TestDefaultRRsetFetcherForwardsWithoutARootServerMap(t *testing.T) {
+// Gate: Fetch (DefaultRRsetFetcher before it), which answered "no servers for"
+// a forwarded name.
+func TestFetchForwardsWithoutARootServerMap(t *testing.T) {
 	addr, port, logr, stop := startTestUpstream(t)
 	defer stop()
 
 	imr := newForwardTestImr(t, rootForward(addr, port))
 	requireNoRootServerMap(t, imr)
 
-	rrset, err := imr.DefaultRRsetFetcher(context.Background(), "www.fwd.example.", dns.TypeA)
+	rrset, err := imr.Fetch(context.Background(), "www.fwd.example.", dns.TypeA)
 	if err != nil {
-		t.Fatalf("DefaultRRsetFetcher: %v", err)
+		t.Fatalf("Fetch: %v", err)
 	}
 	if rrset == nil || len(rrset.RRs) != 1 {
 		t.Fatalf("no answer: %v", rrset)
@@ -164,8 +167,8 @@ func TestDefaultRRsetFetcherForwardsWithoutARootServerMap(t *testing.T) {
 	requireAsked(t, logr, "www.fwd.example.", dns.TypeA)
 }
 
-// Gate: DefaultDNSKEYFetcher, the same.
-func TestDefaultDNSKEYFetcherForwardsWithoutARootServerMap(t *testing.T) {
+// Gate: Fetch of a DNSKEY RRset (DefaultDNSKEYFetcher before it), the same.
+func TestFetchOfADNSKEYForwardsWithoutARootServerMap(t *testing.T) {
 	s := newSignedRootForward(t, func(parent, _ *fwdSecKey) map[string]*dns.Msg {
 		return map[string]*dns.Msg{
 			fwdSecParent + " DNSKEY": {Answer: parent.sign(t, dns.Copy(parent.dnskey))},
@@ -173,9 +176,9 @@ func TestDefaultDNSKEYFetcherForwardsWithoutARootServerMap(t *testing.T) {
 	})
 	s.anchorParentDNSKEY(t)
 
-	rrset, err := s.imr.DefaultDNSKEYFetcher(context.Background(), fwdSecParent)
+	rrset, err := s.imr.Fetch(context.Background(), fwdSecParent, dns.TypeDNSKEY)
 	if err != nil {
-		t.Fatalf("DefaultDNSKEYFetcher: %v", err)
+		t.Fatalf("Fetch: %v", err)
 	}
 	if rrset == nil || len(rrset.RRs) != 1 {
 		t.Fatalf("no DNSKEY RRset: %v", rrset)
@@ -196,7 +199,7 @@ func TestValidatorFetchesASignersDNSKEYThroughTheForward(t *testing.T) {
 	s.anchor(t, func(ic *Config) { ic.TrustAnchorDS = s.parent.dnskey.ToDS(dns.SHA256).String() })
 
 	www := signedRRset(s.parent.sign(t, fwdSecRR(t, "www."+fwdSecParent+" 300 IN A 192.0.2.8")))
-	vstate, err := s.imr.Cache.ValidateRRset(context.Background(), www, s.imr.IterativeDNSQueryFetcher())
+	vstate, err := s.imr.Cache.ValidateRRset(context.Background(), www)
 	if err != nil {
 		t.Fatalf("ValidateRRset: %v", err)
 	}
@@ -218,7 +221,7 @@ func TestValidatorFetchesADSThroughTheForward(t *testing.T) {
 	s.anchorParentDNSKEY(t)
 
 	keys := signedRRset(s.kid.sign(t, dns.Copy(s.kid.dnskey)))
-	vstate, err := s.imr.Cache.ValidateDNSKEYs(context.Background(), keys, s.imr.IterativeDNSQueryFetcher())
+	vstate, err := s.imr.Cache.ValidateDNSKEYs(context.Background(), keys)
 	if err != nil {
 		t.Fatalf("ValidateDNSKEYs: %v", err)
 	}
@@ -243,7 +246,7 @@ func TestUnsignedDataAsksForItsDelegationThroughTheForward(t *testing.T) {
 
 	www := &core.RRset{Name: fwdSecWWW, Class: dns.ClassINET, RRtype: dns.TypeA,
 		RRs: []dns.RR{fwdSecRR(t, fwdSecWWW+" 300 IN A 192.0.2.9")}}
-	vstate, err := s.imr.Cache.ValidateRRset(context.Background(), www, s.imr.IterativeDNSQueryFetcher())
+	vstate, err := s.imr.Cache.ValidateRRset(context.Background(), www)
 	if err != nil {
 		t.Fatalf("ValidateRRset: %v", err)
 	}
@@ -279,11 +282,10 @@ func TestTrustAnchorDNSKEYIsFetchedThroughTheForward(t *testing.T) {
 	requireAsked(t, logr, ".", dns.TypeDNSKEY)
 }
 
-// The cache's Forwarded hook answers as the resolver decides: a name under a
-// forward zone is forwarded, a name under a more specific stub zone is not, a
-// name outside a forward zone below the root is not, and with no forward zones
-// nothing is.
-func TestCacheForwardedHookFollowsTheZoneTable(t *testing.T) {
+// Forwarded answers as the resolver decides: a name under a forward zone is
+// forwarded, a name under a more specific stub zone is not, a name outside a
+// forward zone below the root is not, and with no forward zones nothing is.
+func TestForwardedFollowsTheZoneTable(t *testing.T) {
 	imr := newForwardTestImr(t, rootForward("192.0.2.53", 53))
 	// A stub takes its names from the forward only with its servers in the
 	// cache (stubServersCached), as start-up and a reload put them there.
@@ -301,34 +303,40 @@ func TestCacheForwardedHookFollowsTheZoneTable(t *testing.T) {
 		{"www.stub.example.", dns.TypeA, false},
 		{"stub.example.", dns.TypeDNSKEY, false},
 	} {
-		if got := imr.Cache.Forwarded(c.qname, c.qtype); got != c.want {
+		if got := imr.Forwarded(c.qname, c.qtype); got != c.want {
 			t.Errorf("Forwarded(%s, %s) = %v, want %v", c.qname, dns.TypeToString[c.qtype], got, c.want)
 		}
 	}
 
 	// Only fwd.example. forwarded, and nothing cached: its names go out with
-	// no servers, and every other name is iterated, with no servers to ask.
+	// no servers; every other name is iterated, with no servers to ask, so a
+	// fetch of one gives up without asking.
 	sub := newForwardTestImr(t, []ForwardConf{
 		{Zone: "fwd.example.", Upstreams: []UpstreamConf{{Addr: "192.0.2.53", Port: 53}}},
 	})
-	if !sub.Cache.Forwarded("www.fwd.example.", dns.TypeA) {
+	if !sub.Forwarded("www.fwd.example.", dns.TypeA) {
 		t.Error("a name under the forward zone is not forwarded")
 	}
-	if servers, ok := sub.Cache.ServersFor("www.fwd.example.", dns.TypeA); !ok || len(servers) != 0 {
+	if servers, ok := sub.ServersFor("www.fwd.example.", dns.TypeA); !ok || len(servers) != 0 {
 		t.Errorf("ServersFor(www.fwd.example.) = %d servers, %v; want none, and forwarded", len(servers), ok)
 	}
-	if sub.Cache.Forwarded("www.example.", dns.TypeA) {
+	if sub.Forwarded("www.example.", dns.TypeA) {
 		t.Error("a name outside the forward zone is forwarded")
 	}
-	if _, ok := sub.Cache.ServersFor("www.example.", dns.TypeA); ok {
+	if _, ok := sub.ServersFor("www.example.", dns.TypeA); ok {
 		t.Error("ServersFor(www.example.) has something to ask, with nothing cached")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if rrset, err := sub.Fetch(ctx, "www.example.", dns.TypeA); err == nil || !strings.Contains(err.Error(), "no servers") {
+		t.Errorf("Fetch(www.example.) = %v, %v; want no servers, with nothing cached to ask", rrset, err)
 	}
 	if sub.forwardZoneForQuestion("www.example.", dns.TypeA) != nil {
 		t.Error("forwardZoneForQuestion forwards a name outside the forward zone")
 	}
 
 	none := newForwardTestImr(t, nil)
-	if none.Cache.Forwarded("www.example.", dns.TypeA) {
+	if none.Forwarded("www.example.", dns.TypeA) {
 		t.Error("forwarded with no forward zones")
 	}
 }
@@ -346,7 +354,7 @@ func TestAQuestionWhoseForwardWasRemovedIsIterated(t *testing.T) {
 		pick func(imr *Imr) (map[string]*cache.AuthServer, bool)
 	}{
 		{"the fetchers (ServersFor)", func(imr *Imr) (map[string]*cache.AuthServer, bool) {
-			return imr.Cache.ServersFor(qname, dns.TypeA)
+			return imr.ServersFor(qname, dns.TypeA)
 		}},
 		{"imrQuery and Responder (no servers)", func(imr *Imr) (map[string]*cache.AuthServer, bool) {
 			return nil, imr.forwardZoneForQuestion(qname, dns.TypeA) != nil

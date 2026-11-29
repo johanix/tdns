@@ -1333,7 +1333,7 @@ func (imr *Imr) IterativeDNSQueryInZone(ctx context.Context, qname string, qtype
 // zoneOfServers returns the zone serverMap serves, for a caller that did not
 // say: the closest zone at or above the closest known zone for the question
 // whose cached server map holds every server in serverMap. The closest known
-// zone alone is not enough. ServersFor hands out the root's servers for a zone
+// zone alone is not enough. Fetch hands the walk the root's servers for a zone
 // cut whose map is empty, and judged against that cut the root's referral
 // towards it would look lame. With no such zone the result is "", and
 // referralLeavesZone then follows every referral, as before #829.
@@ -3302,7 +3302,7 @@ func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r 
 		}
 		// With the authority section: an answer synthesized from a wildcard
 		// is validated with the proof that came with it, which is kept.
-		verdict, err := imr.Cache.ValidateAnswer(ctx, &rrset, AuthorityRRsets(r.Ns), imr.IterativeDNSQueryFetcher())
+		verdict, err := imr.Cache.ValidateAnswer(ctx, &rrset, AuthorityRRsets(r.Ns))
 		vstate = verdict.State
 		if err != nil {
 			imr.lgDns().Error("handleAnswer: failed to validate RRset", "rrset", err)
@@ -3454,7 +3454,7 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		vstate := cache.ValidationStateNone
 		var err error
 		if len(nsRRset.RRSIGs) > 0 {
-			vstate, err = imr.Cache.ValidateRRsetWithParentZone(ctx, nsRRset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+			vstate, err = imr.Cache.ValidateRRset(ctx, nsRRset)
 			if err != nil {
 				imr.lgDns().Error("handleReferral: failed to validate NS RRset", "rrset", err)
 				return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err
@@ -3488,7 +3488,7 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		vstate := cache.ValidationStateNone
 		var err error
 		if len(dsSigs) > 0 {
-			vstate, err = imr.Cache.ValidateRRsetWithParentZone(ctx, dsRRset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+			vstate, err = imr.Cache.ValidateRRset(ctx, dsRRset)
 			if err != nil {
 				imr.lgDns().Error("handleReferral: failed to validate DS RRset", "rrset", err)
 				return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err
@@ -3528,7 +3528,7 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 	// held Insecure as its signer.
 	if nsRRset != nil && zonename != "" && len(nsRRset.RRs) > 0 {
 		if z, exists := imr.Cache.ZoneMap.Get(zonename); !exists || !zoneHasVerdict(z) {
-			if state, ok := imr.Cache.ReferralChildState(ctx, zonename, r.Ns, imr.IterativeDNSQueryFetcher()); ok {
+			if state, ok := imr.Cache.ReferralChildState(ctx, zonename, r.Ns); ok {
 				if exists {
 					z.SetState(state)
 				} else {
@@ -3795,7 +3795,7 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 	rrset.RRtype = dns.TypeNS
 	vstate := cache.ValidationStateNone
 	if len(rrset.RRSIGs) > 0 {
-		vstate, err = imr.Cache.ValidateRRsetWithParentZone(ctx, rrset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+		vstate, err = imr.Cache.ValidateRRset(ctx, rrset)
 		if err != nil {
 			imr.Cache.Logger.Printf("*** revalidateReferralNS: Error from ValidateRRset: %v", err)
 		}
@@ -3909,7 +3909,7 @@ func (imr *Imr) revalidateGlueRR(ctx context.Context, zonename, host string, rrt
 	}
 	// Always call ValidateRRset - it will check zone state even when there are no RRSIGs
 	var vstate cache.ValidationState
-	vstate, err = imr.Cache.ValidateRRsetWithParentZone(ctx, rrset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+	vstate, err = imr.Cache.ValidateRRset(ctx, rrset)
 	if err != nil {
 		imr.Cache.Logger.Printf("*** revalidateGlueRR: Error from ValidateRRset: %v", err)
 	}
@@ -4156,7 +4156,7 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 			"rcode", dns.RcodeToString[r.MsgHdr.Rcode])
 		return cache.ContextFailure, r.MsgHdr.Rcode, false
 	}
-	if soaAboveServersZone(soaOwner, zone) && !imr.configuredZone(zone) {
+	if soaAboveServersZone(soaOwner, zone) && !imr.ConfiguredZone(zone) {
 		imr.lgDns().Debug("handleNegative: the denial's SOA is from a zone above the one the servers serve; not used",
 			"qname", qname, "qtype", dns.TypeToString[qtype], "soa", soaOwner, "zone", zone,
 			"rcode", dns.RcodeToString[r.MsgHdr.Rcode])
@@ -4174,7 +4174,7 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 	soaVstate := cache.ValidationStateNone
 	var err error
 	if !skipDNSKEYValidation && len(soarrset.RRSIGs) > 0 {
-		soaVstate, err = imr.Cache.ValidateRRset(context.WithoutCancel(ctx), soarrset, imr.IterativeDNSQueryFetcher())
+		soaVstate, err = imr.Cache.ValidateRRset(context.WithoutCancel(ctx), soarrset)
 		if err != nil {
 			imr.lgDns().Error("handleNegative: failed to validate SOA RRset", "rrset", err)
 			return cache.ContextFailure, r.MsgHdr.Rcode, false
@@ -4213,7 +4213,7 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 	negRcode := uint8(r.MsgHdr.Rcode)
 	if !skipDNSKEYValidation && len(negAuthority) > 0 {
 		var verdict cache.DenialVerdict
-		verdict, err = imr.Cache.ValidateDenial(context.WithoutCancel(ctx), qname, qtype, negRcode, negAuthority, imr.IterativeDNSQueryFetcher())
+		verdict, err = imr.Cache.ValidateDenial(context.WithoutCancel(ctx), qname, qtype, negRcode, negAuthority)
 		vstate, negRcode = verdict.State, verdict.Rcode
 		// An NSEC3 proof over the iteration limit is served, Insecure, with
 		// EDE 27 beside it (RFC 9276).
@@ -4332,7 +4332,7 @@ func soaAboveServersZone(soaOwner, zone string) bool {
 // delegation is proven on the way down. A Bogus one is not used, and the caller
 // tries the next server.
 func (imr *Imr) negativeWithoutSOA(ctx context.Context, qname string, qtype uint16, r *dns.Msg, negContext cache.CacheContext, zone string, transport core.Transport) (cache.CacheContext, int, bool) {
-	vstate := imr.Cache.UnsignedDenialState(context.WithoutCancel(ctx), zone, qname, qtype, imr.IterativeDNSQueryFetcher())
+	vstate := imr.Cache.UnsignedDenialState(context.WithoutCancel(ctx), zone, qname, qtype)
 	if vstate == cache.ValidationStateBogus {
 		imr.lgDns().Debug("handleNegative: denial without an SOA from a zone that must sign its denials; not used",
 			"qname", qname, "qtype", dns.TypeToString[qtype], "zone", zone,
@@ -4427,39 +4427,55 @@ func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint
 		fmt.Errorf("CNAME target %s: no answer", target)
 }
 
-func (imr *Imr) DefaultDNSKEYFetcher(ctx context.Context, name string) (*core.RRset, error) {
-	// A forwarded name is fetched without servers (ServersFor).
-	servers, ok := imr.Cache.ServersFor(name, dns.TypeDNSKEY)
+// Fetch resolves <qname, qtype> as the resolver's own traffic: with no
+// client's privacy level, routed as any question is (own zone, forward zone,
+// closest cached zone cut, the parent's for a DS), and cached with its
+// verdict. It is the validator's fetcher (cache.Resolver), and how the rest of
+// the server looks a name up through the resolver. It asks the servers
+// ServersFor picks, and when there is nothing to ask it asks nothing. No data
+// is an error.
+func (imr *Imr) Fetch(ctx context.Context, qname string, qtype uint16) (*core.RRset, error) {
+	servers, ok := imr.ServersFor(qname, qtype)
 	if !ok {
-		return nil, fmt.Errorf("no servers for %s", name)
+		return nil, fmt.Errorf("fetch of %s %s: no servers", qname, dns.TypeToString[qtype])
 	}
-	rr, _, _, _, err := imr.IterativeDNSQuery(withOwnTraffic(ctx), name, dns.TypeDNSKEY, servers, false, edns0.PrivacyNone) // privacy is a client signal; DNSKEY fetches are our own traffic
-	if err != nil || rr == nil || len(rr.RRs) == 0 {
-		return nil, fmt.Errorf("dnskey fetch failed for %s: %v", name, err)
-	}
-	return rr, nil
-}
-
-func (imr *Imr) DefaultRRsetFetcher(ctx context.Context, qname string, qtype uint16) (*core.RRset, error) {
-	// A forwarded question is fetched without servers (ServersFor).
-	servers, ok := imr.Cache.ServersFor(qname, qtype)
-	if !ok {
-		return nil, fmt.Errorf("no servers for %s", qname)
-	}
-	rr, _, _, _, err := imr.IterativeDNSQuery(withOwnTraffic(ctx), qname, qtype, servers, false, edns0.PrivacyNone) // privacy is a client signal; the fetcher is our own traffic
+	rr, _, _, _, err := imr.IterativeDNSQuery(withOwnTraffic(ctx), qname, qtype, servers, false, edns0.PrivacyNone) // privacy is a client signal; a fetch is our own traffic
 	if err != nil || rr == nil || len(rr.RRs) == 0 {
 		return nil, fmt.Errorf("fetch failed for %s %s: %v", qname, dns.TypeToString[qtype], err)
 	}
 	return rr, nil
 }
 
-// IterativeDNSQueryFetcher adapts IterativeDNSQuery to the RRsetFetcher interface.
-// It discards the rcode and CacheContext return values, only returning the RRset and error.
-func (imr *Imr) IterativeDNSQueryFetcher() cache.RRsetFetcher {
-	return func(ctx context.Context, qname string, qtype uint16, servers map[string]*cache.AuthServer) (*core.RRset, error) {
-		rrset, _, _, _, err := imr.IterativeDNSQuery(withOwnTraffic(ctx), qname, qtype, servers, false, edns0.PrivacyNone) // privacy is a client signal; RRsetFetcher is our own traffic
-		return rrset, err
+// ServersFor returns the servers that the resolver's own fetch of <qname,
+// qtype> is sent to (Fetch), and whether there is anything to send it to. A
+// question the resolver answers from an own zone is sent without servers, and
+// so is a forwarded one, and for neither is a zone cut looked for: the walk
+// answers the first from the zone and forwards the second. Any other goes to
+// the closest cached zone cut that holds it (FindClosestKnownZoneFor, the
+// parent's for a DS), or to the root's servers when that cut has none: they
+// refer onwards. Only a fetch starts at the root; any other question met at an
+// empty cut asks the cut's own nameservers (walkGluelessZone), which for a
+// private zone the root does not know.
+//
+// The fetches used to look for the cut first and give up without servers,
+// which for a forwarded root is whenever the root NS it holds has expired: the
+// root server map goes with it (#722). A parent's own DS for a child, which it
+// needs to validate the child's keys, was given up on the same way (#842).
+//
+// A caller that needs what Fetch does not return, the rcode or a NODATA, picks
+// its servers here and asks IterativeDNSQuery itself.
+func (imr *Imr) ServersFor(qname string, qtype uint16) (map[string]*cache.AuthServer, bool) {
+	if imr.AnsweredLocally(qname, qtype) || imr.Forwarded(qname, qtype) {
+		return nil, true
 	}
+	_, servers, err := imr.Cache.FindClosestKnownZoneFor(qname, qtype)
+	if err != nil {
+		return nil, false
+	}
+	if len(servers) == 0 {
+		servers, _ = imr.Cache.ServerMapCopy(".")
+	}
+	return servers, len(servers) > 0
 }
 
 // isConnRefused reports whether err is a refused connection: TCP RST, or ICMP

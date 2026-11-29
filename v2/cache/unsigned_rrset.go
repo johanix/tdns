@@ -27,7 +27,7 @@ import (
 // parent side is asked for the DS at each name from the secure zone down to the
 // owner (delegationEvidence), and a proven insecure delegation on the way makes
 // the data Insecure.
-func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.RRset, fetcher RRsetFetcher) ValidationState {
+func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.RRset) ValidationState {
 	// A DS is the parent's data: its zone is the one holding the owner's parent.
 	name := dns.Fqdn(rrset.Name)
 	if rrset.RRtype == dns.TypeDS {
@@ -48,7 +48,7 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 	if state := zone.GetState(); state != ValidationStateSecure {
 		return state
 	}
-	return rrcache.belowSecureZone(ctx, zoneName, name, rrset.Name+" "+dns.TypeToString[rrset.RRtype], fetcher)
+	return rrcache.belowSecureZone(ctx, zoneName, name, rrset.Name+" "+dns.TypeToString[rrset.RRtype])
 }
 
 // unsignedDenialState is the verdict for a denial from zone, its SOA owner, whose
@@ -74,11 +74,11 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 // denial from zone that carries nothing to validate. The resolver uses it for a
 // negative answer without an SOA, whose zone is known only from the servers
 // that sent it.
-func (rrcache *RRsetCacheT) UnsignedDenialState(ctx context.Context, zone, qname string, qtype uint16, fetcher RRsetFetcher) ValidationState {
-	return rrcache.unsignedDenialState(ctx, zone, dns.CanonicalName(qname), qtype, fetcher)
+func (rrcache *RRsetCacheT) UnsignedDenialState(ctx context.Context, zone, qname string, qtype uint16) ValidationState {
+	return rrcache.unsignedDenialState(ctx, zone, dns.CanonicalName(qname), qtype)
 }
 
-func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname string, qtype uint16, fetcher RRsetFetcher) ValidationState {
+func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname string, qtype uint16) ValidationState {
 	name := dns.Fqdn(zone)
 	if qtype == dns.TypeDS && core.EqualNames(name, qname) {
 		name = parentOf(name)
@@ -87,7 +87,7 @@ func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname
 	if z == nil || z.GetState() != ValidationStateSecure {
 		return ValidationStateInsecure
 	}
-	return rrcache.belowSecureZone(ctx, zoneName, name, "the denial of "+qname+" "+dns.TypeToString[qtype], fetcher)
+	return rrcache.belowSecureZone(ctx, zoneName, name, "the denial of "+qname+" "+dns.TypeToString[qtype])
 }
 
 // belowSecureZone is the verdict for unsigned data at name, in or below the zone
@@ -95,15 +95,15 @@ func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname
 // insecure delegation or a stub or forward zone, Indeterminate if it passes a
 // proof that cannot be judged, and Bogus otherwise. what names the data in the
 // log.
-func (rrcache *RRsetCacheT) belowSecureZone(ctx context.Context, zoneName, name, what string, fetcher RRsetFetcher) ValidationState {
+func (rrcache *RRsetCacheT) belowSecureZone(ctx context.Context, zoneName, name, what string) ValidationState {
 	for _, n := range rrcache.proofNames(zoneName, name) {
 		// A stub or forward zone is reached through servers the operator named,
 		// and the public tree does not speak for it: its unsigned data is served
 		// as it always was.
-		if !core.EqualNames(n, zoneName) && rrcache.ConfiguredZone != nil && rrcache.ConfiguredZone(n) {
+		if !core.EqualNames(n, zoneName) && rrcache.configuredZone(n) {
 			return ValidationStateInsecure
 		}
-		ev := rrcache.delegationEvidence(ctx, n, fetcher)
+		ev := rrcache.delegationEvidence(ctx, n)
 		switch ev {
 		case evidenceSecureCut, evidenceNoCut:
 			continue
@@ -244,25 +244,22 @@ var evidenceToString = map[cutEvidence]string{
 // caches it as the link it is, at <name, CNAME>, and nothing under <name, DS>
 // (#875); so with no DS entry, a cached link decides, before a question is
 // asked and after one.
-func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string, fetcher RRsetFetcher) cutEvidence {
+func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string) cutEvidence {
 	crr := rrcache.Get(name, dns.TypeDS)
 	if crr == nil {
 		if link := rrcache.cnameLinkAt(name); link != nil {
 			return rrcache.cnameCutEvidence(name, link)
 		}
 	}
-	if crr == nil && ctx != nil && fetcher != nil {
+	if crr == nil && rrcache.canFetch(ctx) {
 		// The fetch caches what it gets, answer or denial, with its verdict.
-		// A forwarded DS is fetched without servers (ServersFor).
-		if servers, ok := rrcache.ServersFor(name, dns.TypeDS); ok {
-			if _, err := fetcher(ctx, name, dns.TypeDS, servers); err != nil && rrcache.Verbose {
-				rrcache.Logger.Printf("ValidateRRset: DS query for %q failed: %v", name, err)
-			}
-			crr = rrcache.Get(name, dns.TypeDS)
-			if crr == nil {
-				if link := rrcache.cnameLinkAt(name); link != nil {
-					return rrcache.cnameCutEvidence(name, link)
-				}
+		if _, err := rrcache.Resolver.Fetch(ctx, name, dns.TypeDS); err != nil && rrcache.Verbose {
+			rrcache.Logger.Printf("ValidateRRset: DS query for %q failed: %v", name, err)
+		}
+		crr = rrcache.Get(name, dns.TypeDS)
+		if crr == nil {
+			if link := rrcache.cnameLinkAt(name); link != nil {
+				return rrcache.cnameCutEvidence(name, link)
 			}
 		}
 	}
@@ -271,7 +268,7 @@ func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string,
 	}
 	switch crr.Context {
 	case ContextNoErrNoAns, ContextNXDOMAIN:
-		return rrcache.denialEvidence(ctx, name, crr, fetcher)
+		return rrcache.denialEvidence(ctx, name, crr)
 	case ContextAnswer, ContextReferral, ContextPriming:
 	default:
 		return evidenceNone
@@ -281,7 +278,7 @@ func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string,
 	}
 	state := crr.State
 	if state != ValidationStateSecure && state != ValidationStateBogus {
-		state, _ = rrcache.ValidateRRset(ctx, crr.RRset, fetcher)
+		state, _ = rrcache.ValidateRRset(ctx, crr.RRset)
 	}
 	switch state {
 	case ValidationStateSecure:
@@ -385,11 +382,11 @@ func signedOnlyFromAbove(set *core.RRset, name string) bool {
 // other Insecure denial -- unsigned, or from a zone held Insecure -- has no
 // records that validate Secure, and is bogus evidence as it always was. The
 // NSEC reading of an Insecure denial is not consulted.
-func (rrcache *RRsetCacheT) denialEvidence(ctx context.Context, name string, crr *CachedRRset, fetcher RRsetFetcher) cutEvidence {
+func (rrcache *RRsetCacheT) denialEvidence(ctx context.Context, name string, crr *CachedRRset) cutEvidence {
 	switch crr.State {
 	case ValidationStateSecure, ValidationStateIndeterminate:
 	case ValidationStateInsecure:
-		if ev := rrcache.nsec3CutProof(ctx, name, crr.NegAuthority, fetcher); ev != evidenceNone {
+		if ev := rrcache.nsec3CutProof(ctx, name, crr.NegAuthority); ev != evidenceNone {
 			return ev
 		}
 		return evidenceBogus
@@ -398,7 +395,7 @@ func (rrcache *RRsetCacheT) denialEvidence(ctx context.Context, name string, crr
 	default:
 		return evidenceNone
 	}
-	if ev := rrcache.cutProof(ctx, name, crr.NegAuthority, fetcher); ev != evidenceNone {
+	if ev := rrcache.cutProof(ctx, name, crr.NegAuthority); ev != evidenceNone {
 		return ev
 	}
 	switch {

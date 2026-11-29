@@ -41,7 +41,7 @@ func TestDSTrustAnchorCountsBeforeItsKeys(t *testing.T) {
 	if c.HasTrustAnchors() {
 		t.Fatal("a new cache holds a trust anchor")
 	}
-	if got, entered := c.ReferralChildState(context.Background(), "kid.unanchored.", nil, nil); got != ValidationStateIndeterminate || !entered {
+	if got, entered := c.ReferralChildState(context.Background(), "kid.unanchored.", nil); got != ValidationStateIndeterminate || !entered {
 		t.Errorf("no anchor: ReferralChildState %s (entered %v), want indeterminate", ValidationStateToString[got], entered)
 	}
 	k := anchorTestKey(t, "island.example.", 257)
@@ -56,7 +56,7 @@ func TestDSTrustAnchorCountsBeforeItsKeys(t *testing.T) {
 	if !c.UnderTrustAnchor("www.island.example.") || c.UnderTrustAnchor("www.other.example.") {
 		t.Error("UnderTrustAnchor: wrong for names below and beside the DS anchor")
 	}
-	if got, entered := c.ReferralChildState(context.Background(), "kid.unanchored.", nil, nil); got != ValidationStateInsecure || !entered {
+	if got, entered := c.ReferralChildState(context.Background(), "kid.unanchored.", nil); got != ValidationStateInsecure || !entered {
 		t.Errorf("a DS anchor elsewhere: ReferralChildState %s (entered %v), want insecure", ValidationStateToString[got], entered)
 	}
 	if len(c.trustAnchorKeys("island.example.")) != 0 {

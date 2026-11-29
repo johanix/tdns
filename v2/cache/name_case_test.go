@@ -216,7 +216,7 @@ func TestNegativeResponseNeedsAnSOAInBailiwick(t *testing.T) {
 	// The trap: "ample.com." is not an ancestor of "www.example.com.", however
 	// well the bytes line up.
 	state, _, err := rrcache.ValidateNegativeResponse(context.Background(),
-		"www.example.com.", dns.TypeA, dns.RcodeNameError, soaFor("ample.com."), nil)
+		"www.example.com.", dns.TypeA, dns.RcodeNameError, soaFor("ample.com."))
 	if err != nil {
 		t.Fatalf("ValidateNegativeResponse: %v", err)
 	}
@@ -228,7 +228,7 @@ func TestNegativeResponseNeedsAnSOAInBailiwick(t *testing.T) {
 	// And the same name spelled differently must still be in bailiwick, or the
 	// gate would simply reject everything.
 	state, _, err = rrcache.ValidateNegativeResponse(context.Background(),
-		"WWW.EXAMPLE.COM.", dns.TypeA, dns.RcodeNameError, soaFor("Example.COM."), nil)
+		"WWW.EXAMPLE.COM.", dns.TypeA, dns.RcodeNameError, soaFor("Example.COM."))
 	if err != nil {
 		t.Fatalf("ValidateNegativeResponse: %v", err)
 	}

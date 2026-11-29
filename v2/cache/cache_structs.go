@@ -115,24 +115,10 @@ type RRsetCacheT struct {
 	ServerTLSA    *core.NameMap[*ServerTLSARecords] // nsname -> validated TLSA cache, decoupled from AuthServer instances
 	DnskeyCache   *DnskeyCacheT
 	DNSClient     map[core.Transport]core.DNSClienter
-	// ConfiguredZone reports whether a name is the apex of a stub or forward
-	// zone, whose servers the operator named. Unsigned data from such a zone is
-	// not held to a delegation proof from the public tree, which does not speak
-	// for it (unsignedRRsetState). Nil only in a cache that no resolver is
-	// attached to.
-	ConfiguredZone func(name string) bool
-	// Forwarded reports whether the question <name, qtype> is sent to a
-	// forward zone's upstream rather than resolved by iteration. A forwarded
-	// question needs no servers from a zone cut: the validator hands it to its
-	// fetcher without any, and the fetcher forwards it (ServersFor). Nil only
-	// in a cache that no resolver is attached to, which forwards nothing.
-	Forwarded func(name string, qtype uint16) bool
-	// AnsweredLocally reports whether the question <name, qtype> is answered
-	// in process, from a zone the server this resolver runs in is
-	// authoritative for. Like a forwarded question it needs no servers from a
-	// zone cut (ServersFor). Nil only in a cache that no resolver is attached
-	// to, which answers nothing locally.
-	AnsweredLocally func(name string, qtype uint16) bool
+	// Resolver is the resolver the cache is attached to: the validator asks
+	// it for the records it lacks, and what it needs to know of its zones.
+	// Nil in a cache that no resolver is attached to.
+	Resolver Resolver
 	//Options                map[ImrOption]string
 	Primed bool
 	Logger *log.Logger

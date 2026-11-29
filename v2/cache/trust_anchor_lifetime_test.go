@@ -115,7 +115,7 @@ func TestValidateDNSKEYs_TrustAnchorSurvivesDNSKEYRefresh(t *testing.T) {
 	}
 
 	for i := 1; i <= 3; i++ {
-		got, err := rrcache.ValidateDNSKEYs(context.Background(), fetch(), nil)
+		got, err := rrcache.ValidateDNSKEYs(context.Background(), fetch())
 		if err != nil {
 			t.Fatalf("fetch %d: %v", i, err)
 		}
@@ -175,7 +175,7 @@ func TestValidateDNSKEYs_RootDSAnchorAfterAnchorKeysValidateNothing(t *testing.T
 				t.Fatal(err)
 			}
 			rrset := &core.RRset{Name: ".", Class: dns.ClassINET, RRtype: dns.TypeDNSKEY, RRs: rrs, RRSIGs: []dns.RR{sig}}
-			got, err := rrcache.ValidateDNSKEYs(context.Background(), rrset, nil)
+			got, err := rrcache.ValidateDNSKEYs(context.Background(), rrset)
 			if err != nil || got != tc.want {
 				t.Errorf("ValidateDNSKEYs = %s, %v; want %s", ValidationStateToString[got], err, ValidationStateToString[tc.want])
 			}
@@ -203,13 +203,13 @@ func TestValidateRRset_UsesTheTTL0KeyItFetched(t *testing.T) {
 	rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, RRset: sec.sign(t, ds),
 		Context: ContextAnswer, State: ValidationStateSecure, Expiration: time.Now().Add(time.Hour)})
 	dnskey := kid.sign(t, kidKey)
-	fetcher := func(_ context.Context, qname string, qtype uint16, _ map[string]*AuthServer) (*core.RRset, error) {
+	withFetch(rrcache, func(_ context.Context, qname string, qtype uint16) (*core.RRset, error) {
 		if core.EqualNames(qname, secKid) && qtype == dns.TypeDNSKEY {
 			return dnskey, nil
 		}
 		return nil, errors.New("no answer")
-	}
-	got, err := rrcache.ValidateRRset(context.Background(), kid.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.7")), fetcher)
+	})
+	got, err := rrcache.ValidateRRset(context.Background(), kid.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.7")))
 	if err != nil || got != ValidationStateSecure {
 		t.Errorf("ValidateRRset = %s, %v; want secure", ValidationStateToString[got], err)
 	}

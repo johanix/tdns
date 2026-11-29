@@ -67,7 +67,7 @@ func TestTheCachesPerRRsetLinesAreAtDebug(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		_, _ = imr.Cache.ValidateRRset(context.Background(), rrset, nil)
+		_, _ = imr.Cache.ValidateRRset(context.Background(), rrset)
 		logged := strings.Contains(own.String(), "ValidateRRset: start: owner=")
 		if logged != (level == slog.LevelDebug) {
 			t.Errorf("logger at %v: the per-RRset line logged = %v:\n%s", level, logged, own.String())

@@ -73,10 +73,10 @@ func (imr *Imr) ownZoneFor(qname string, qtype uint16) OwnZone {
 // encryption, the safe side of the privacy status a client is given.
 const ownZoneTransport = core.TransportDo53
 
-// answeredLocally reports whether the question <qname, qtype> is answered from
-// a zone this server is authoritative for. The cache's validator asks, through
-// RRsetCacheT.AnsweredLocally.
-func (imr *Imr) answeredLocally(qname string, qtype uint16) bool {
+// AnsweredLocally reports whether the question <qname, qtype> is answered from
+// a zone this server is authoritative for. The cache's validator asks
+// (cache.Resolver).
+func (imr *Imr) AnsweredLocally(qname string, qtype uint16) bool {
 	return imr.ownZoneFor(qname, qtype) != nil
 }
 

@@ -84,9 +84,9 @@ func (imr *Imr) ForwardZones() []*ForwardZone { return imr.zoneTable().forwards 
 // learned from referrals — those must not override a configured forward.
 func (imr *Imr) StubZones() []string { return imr.zoneTable().stubs }
 
-// configuredZone reports whether name is the apex of a configured stub or
-// forward zone. The cache's validator asks, through RRsetCacheT.ConfiguredZone.
-func (imr *Imr) configuredZone(name string) bool {
+// ConfiguredZone reports whether name is the apex of a configured stub or
+// forward zone. The cache's validator asks (cache.Resolver).
+func (imr *Imr) ConfiguredZone(name string) bool {
 	table := imr.zoneTable()
 	for _, fz := range table.forwards {
 		if core.EqualNames(fz.Zone, name) {
@@ -96,15 +96,13 @@ func (imr *Imr) configuredZone(name string) bool {
 	return slices.ContainsFunc(table.stubs, func(z string) bool { return core.EqualNames(z, name) })
 }
 
-// attachCacheHooks gives the cache what it needs to know of the zone table:
-// which names are the apex of a configured zone, and which questions are
-// forwarded. Both hooks read the live table on each call, so a reload needs no
-// new ones. And which questions the server answers from its own zones, which
-// reads the live Zones map the same way.
+// attachCacheHooks attaches the resolver to its cache (cache.Resolver): the
+// validator fetches what it lacks through it, and asks it which names are the
+// apex of a configured zone and which questions the server answers from its
+// own zones. Each reads the live zone table, or the live Zones map, on each
+// call, so a reload needs nothing new.
 func (imr *Imr) attachCacheHooks() {
-	imr.Cache.ConfiguredZone = imr.configuredZone
-	imr.Cache.Forwarded = imr.forwarded
-	imr.Cache.AnsweredLocally = imr.answeredLocally
+	imr.Cache.Resolver = imr
 }
 
 // setZoneTable publishes a table directly. Init and tests only; a reload goes

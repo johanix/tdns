@@ -42,7 +42,7 @@ type dsProofKey struct{}
 // A stub or forward zone at or above the child, below the zone that decides,
 // keeps the old verdict: its servers are the operator's, and the public tree
 // does not speak for it.
-func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string, authority []dns.RR, fetcher RRsetFetcher) (ValidationState, bool) {
+func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string, authority []dns.RR) (ValidationState, bool) {
 	child = dns.Fqdn(child)
 	if child == "." {
 		return ValidationStateNone, false
@@ -60,7 +60,7 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 				break
 			}
 		}
-		if n == "." || (rrcache.ConfiguredZone != nil && rrcache.ConfiguredZone(n)) {
+		if n == "." || rrcache.configuredZone(n) {
 			return legacy, true
 		}
 	}
@@ -79,12 +79,12 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 		// A DS question asked for another referral was itself answered with a
 		// referral. What the cache holds is all there is to go on: asking again
 		// from here is how two lying servers would keep the resolver asking.
-		fetcher = nil
+		ctx = context.WithValue(ctx, noFetchKey{}, true)
 	} else {
 		ctx = context.WithValue(ctx, dsProofKey{}, true)
 	}
 
-	switch rrcache.cutProof(ctx, child, rrsetsOf(authority), fetcher) {
+	switch rrcache.cutProof(ctx, child, rrsetsOf(authority)) {
 	case evidenceInsecureCut:
 		return ValidationStateInsecure, true
 	case evidenceUnjudged:
@@ -94,7 +94,7 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 		if n == "." {
 			continue // the root has no parent side to ask
 		}
-		switch ev := rrcache.delegationEvidence(ctx, n, fetcher); ev {
+		switch ev := rrcache.delegationEvidence(ctx, n); ev {
 		case evidenceSecureCut, evidenceNoCut:
 			if core.EqualNames(n, child) {
 				if ev == evidenceSecureCut {
@@ -154,7 +154,7 @@ func (rrcache *RRsetCacheT) judgedZone(name string, zone *Zone) bool {
 //   - evidenceUnjudged: NSEC3 records over the iteration limit and nothing
 //     else, or an NSEC3 proof that ran out of hashes (nsec3HashBudget).
 //   - evidenceNone: nothing in sets proves anything about name.
-func (rrcache *RRsetCacheT) cutProof(ctx context.Context, name string, sets []*core.RRset, fetcher RRsetFetcher) cutEvidence {
+func (rrcache *RRsetCacheT) cutProof(ctx context.Context, name string, sets []*core.RRset) cutEvidence {
 	for _, set := range sets {
 		if set == nil || set.RRtype != dns.TypeNSEC || !core.EqualNames(set.Name, name) {
 			continue
@@ -163,12 +163,12 @@ func (rrcache *RRsetCacheT) cutProof(ctx context.Context, name string, sets []*c
 		if proof == nil {
 			continue
 		}
-		if state, err := rrcache.ValidateRRset(ctx, proof, fetcher); err != nil || state != ValidationStateSecure {
+		if state, err := rrcache.ValidateRRset(ctx, proof); err != nil || state != ValidationStateSecure {
 			continue
 		}
 		return nsecCutEvidence(proof.RRs)
 	}
-	return rrcache.nsec3CutProof(ctx, name, sets, fetcher)
+	return rrcache.nsec3CutProof(ctx, name, sets)
 }
 
 // nsecCutEvidence reads the NSEC records at a name, from the zone above it,
@@ -198,7 +198,7 @@ func nsecCutEvidence(rrs []dns.RR) cutEvidence {
 // algorithm or unknown flags are ignored (sections 8.1 and 8.2), cover is
 // strict, and hashes compare as octets. Records over the iteration limit are
 // set aside, and a proof that needs them, or runs out of hashes, is unjudged.
-func (rrcache *RRsetCacheT) nsec3CutProof(ctx context.Context, name string, sets []*core.RRset, fetcher RRsetFetcher) cutEvidence {
+func (rrcache *RRsetCacheT) nsec3CutProof(ctx context.Context, name string, sets []*core.RRset) cutEvidence {
 	var zone string
 	var proven []*dns.NSEC3
 	overLimit := false
@@ -218,7 +218,7 @@ func (rrcache *RRsetCacheT) nsec3CutProof(ctx context.Context, name string, sets
 		if proof == nil {
 			continue
 		}
-		if state, err := rrcache.ValidateRRset(ctx, proof, fetcher); err != nil || state != ValidationStateSecure {
+		if state, err := rrcache.ValidateRRset(ctx, proof); err != nil || state != ValidationStateSecure {
 			continue
 		}
 		for _, rr := range proof.RRs {

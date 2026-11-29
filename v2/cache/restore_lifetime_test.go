@@ -60,7 +60,7 @@ func TestTheEDEStampOnABogusDNSKEYRRsetKeepsItsExpiry(t *testing.T) {
 
 	validate := func() {
 		t.Helper()
-		if got, _ := rrcache.ValidateDNSKEYs(context.Background(), keys, nil); got != ValidationStateBogus {
+		if got, _ := rrcache.ValidateDNSKEYs(context.Background(), keys); got != ValidationStateBogus {
 			t.Fatalf("ValidateDNSKEYs: %s, want bogus", ValidationStateToString[got])
 		}
 	}

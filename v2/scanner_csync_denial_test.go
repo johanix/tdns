@@ -374,7 +374,7 @@ func TestProveAbsentRefusesTheParentsCutNSEC(t *testing.T) {
 	// the denial is Bogus. It used to call it Secure, and childNodataProof was
 	// the only guard; it stays, as a second one.
 	state, _, verr := imr.Cache.ValidateNegativeResponse(ctx, ns1, dns.TypeA, dns.RcodeSuccess,
-		imrcore.AuthorityRRsets(parentProof), imr.IterativeDNSQueryFetcher())
+		imrcore.AuthorityRRsets(parentProof))
 	if state != cache.ValidationStateBogus {
 		t.Errorf("the validator reads the parent's cut NSEC as a %s denial of %s A (err %v), want bogus: the names below the cut are the child's",
 			cache.ValidationStateToString[state], ns1, verr)

@@ -91,7 +91,7 @@ func TestValidateDenialNSEC3(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rrcache, k := secCache(t)
-			v, _ := rrcache.ValidateDenial(context.Background(), c.qname, c.qtype, c.rcode, c.sets(t, rrcache, k), nil)
+			v, _ := rrcache.ValidateDenial(context.Background(), c.qname, c.qtype, c.rcode, c.sets(t, rrcache, k))
 			if v.State != c.want {
 				t.Errorf("state %s, want %s", ValidationStateToString[v.State], ValidationStateToString[c.want])
 			}
@@ -136,7 +136,7 @@ func TestValidateDenialNSEC3ThatDoesNotCount(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			rrcache := negCache(t)
-			v, err := rrcache.ValidateDenial(context.Background(), n3NX, dns.TypeA, dns.RcodeNameError, sets(t, rrcache), nil)
+			v, err := rrcache.ValidateDenial(context.Background(), n3NX, dns.TypeA, dns.RcodeNameError, sets(t, rrcache))
 			if v.State == ValidationStateSecure || err == nil {
 				t.Errorf("state %s, err %v: want an answer that is not used", ValidationStateToString[v.State], err)
 			}
@@ -151,11 +151,11 @@ func TestValidateDenialNSEC3DefaultLimit(t *testing.T) {
 		t.Fatalf("the limit is %d, not the default %d", got, DefaultNSEC3MaxIterations)
 	}
 	rrcache, k := secCache(t)
-	v, _ := rrcache.ValidateDenial(context.Background(), n3NX, dns.TypeA, dns.RcodeNameError, n3Denial(t, k, n3NameError(0, 12)...), nil)
+	v, _ := rrcache.ValidateDenial(context.Background(), n3NX, dns.TypeA, dns.RcodeNameError, n3Denial(t, k, n3NameError(0, 12)...))
 	if v.State != ValidationStateInsecure || v.EDECode != edeUnsupportedNSEC3Iterations {
 		t.Errorf("12 iterations: %s EDE %d, want insecure EDE %d", ValidationStateToString[v.State], v.EDECode, edeUnsupportedNSEC3Iterations)
 	}
-	v, _ = rrcache.ValidateDenial(context.Background(), n3NX, dns.TypeA, dns.RcodeNameError, n3Denial(t, k, n3NameError(0, 5)...), nil)
+	v, _ = rrcache.ValidateDenial(context.Background(), n3NX, dns.TypeA, dns.RcodeNameError, n3Denial(t, k, n3NameError(0, 5)...))
 	if v.State != ValidationStateSecure {
 		t.Errorf("5 iterations: %s, want secure", ValidationStateToString[v.State])
 	}
@@ -170,7 +170,7 @@ func TestValidateDenialNSEC3ConfiguredLimit(t *testing.T) {
 	}{{10, ValidationStateSecure}, {9, ValidationStateInsecure}, {0, ValidationStateInsecure}} {
 		SetNSEC3MaxIterations(c.limit)
 		rrcache, k := secCache(t)
-		v, _ := rrcache.ValidateDenial(context.Background(), n3NX, dns.TypeA, dns.RcodeNameError, n3Denial(t, k, n3NameError(0, 10)...), nil)
+		v, _ := rrcache.ValidateDenial(context.Background(), n3NX, dns.TypeA, dns.RcodeNameError, n3Denial(t, k, n3NameError(0, 10)...))
 		if v.State != c.want {
 			t.Errorf("limit %d, 10 iterations: %s, want %s", c.limit, ValidationStateToString[v.State], ValidationStateToString[c.want])
 		}
@@ -211,10 +211,10 @@ func TestInsecureNSEC3DSDenials(t *testing.T) {
 			if crr.State != c.state {
 				t.Fatalf("the denial is %s, want %s", ValidationStateToString[crr.State], ValidationStateToString[c.state])
 			}
-			if ev := rrcache.denialEvidence(context.Background(), secKid, crr, nil); ev != c.evidence {
+			if ev := rrcache.denialEvidence(context.Background(), secKid, crr); ev != c.evidence {
 				t.Errorf("evidence %s, want %s", evidenceToString[ev], evidenceToString[c.evidence])
 			}
-			if got, _ := rrcache.ValidateDNSKEYs(context.Background(), newKidZone(t).dnskey, nil); got != c.zone {
+			if got, _ := rrcache.ValidateDNSKEYs(context.Background(), newKidZone(t).dnskey); got != c.zone {
 				t.Errorf("ValidateDNSKEYs: %s, want %s", ValidationStateToString[got], ValidationStateToString[c.zone])
 			}
 		})
@@ -230,7 +230,7 @@ func TestAnInsecureDSDenialWithoutValidRecordsIsBogusEvidence(t *testing.T) {
 		unsigned(nsec3In(secZone, secKid, true, 1, 0, dns.TypeA, dns.TypeRRSIG))}
 	rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, Rcode: dns.RcodeSuccess, RRset: auth[0],
 		NegAuthority: auth, Context: ContextNoErrNoAns, State: ValidationStateInsecure, Expiration: time.Now().Add(5 * time.Minute)})
-	if ev := rrcache.denialEvidence(context.Background(), secKid, rrcache.Get(secKid, dns.TypeDS), nil); ev != evidenceBogus {
+	if ev := rrcache.denialEvidence(context.Background(), secKid, rrcache.Get(secKid, dns.TypeDS)); ev != evidenceBogus {
 		t.Errorf("evidence %s, want %s", evidenceToString[ev], evidenceToString[evidenceBogus])
 	}
 }
@@ -271,7 +271,7 @@ func TestNSEC3WildcardProof(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rrcache, k := secCache(t)
-			state, ede := rrcache.NSEC3WildcardProof(context.Background(), secZone, qname, 3, c.sets(t, k), nil)
+			state, ede := rrcache.NSEC3WildcardProof(context.Background(), secZone, qname, 3, c.sets(t, k))
 			if state != c.want || ede != c.ede {
 				t.Errorf("%s EDE %d, want %s EDE %d", ValidationStateToString[state], ede, ValidationStateToString[c.want], c.ede)
 			}
@@ -287,7 +287,7 @@ func TestNSEC3WildcardProofCountsOnlyTheZonesOwnRecords(t *testing.T) {
 	above := newZoneKey(t, rrcache, "example.", true)
 	rrcache.ZoneMap.Set("example.", &Zone{ZoneName: "example.", State: ValidationStateSecure})
 	rec := synthNSEC3(secZone, "z.w."+secZone, true, 0, 0, "")
-	if state, _ := rrcache.NSEC3WildcardProof(context.Background(), secZone, "a.z.w."+secZone, 3, []*core.RRset{above.sign(t, rec)}, nil); state == ValidationStateSecure {
+	if state, _ := rrcache.NSEC3WildcardProof(context.Background(), secZone, "a.z.w."+secZone, 3, []*core.RRset{above.sign(t, rec)}); state == ValidationStateSecure {
 		t.Errorf("a cover signed by the zone above: %s, want not secure", ValidationStateToString[state])
 	}
 }

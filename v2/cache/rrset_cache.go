@@ -4,7 +4,6 @@
 package cache
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"os"
@@ -970,7 +969,7 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 
 	// If no hints file is configured, use compiled-in hints
 	if hintsfile == "" || strings.TrimSpace(hintsfile) == "" {
-		rrcache.Logger.Printf("PrimeWithHints: no root-hints config provided, using compiled-in root hints")
+		rrcache.Logger.Printf("seedFromHints: no root-hints config provided, using compiled-in root hints")
 		data = []byte(CompiledInRootHints)
 		source = "compiled-in"
 	} else {
@@ -979,7 +978,7 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 			return nil, fmt.Errorf("Root hints file %s not found: %v", hintsfile, err)
 		}
 
-		rrcache.Logger.Printf("PrimeWithHints: reading root hints from file %s", hintsfile)
+		rrcache.Logger.Printf("seedFromHints: reading root hints from file %s", hintsfile)
 		// Read and parse root hints file
 		data, err = os.ReadFile(hintsfile)
 		if err != nil {
@@ -1020,7 +1019,7 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 			authMap[nsname] = server
 			rootns = append(rootns, nsname)
 			if rrcache.Debug {
-				rrcache.Logger.Printf("PrimeWithHints: adding server for root: name %q: src %s, transports %v",
+				rrcache.Logger.Printf("seedFromHints: adding server for root: name %q: src %s, transports %v",
 					nsname, server.GetSrc(), server.GetTransports())
 			}
 
@@ -1080,7 +1079,7 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 		}
 		authMap[name] = tmpsrv
 		if rrcache.Debug {
-			rrcache.Logger.Printf("PrimeWithHints: adding addrs to server for root: name %q: addrs %v", name, tmpsrv.GetAddrs())
+			rrcache.Logger.Printf("seedFromHints: adding addrs to server for root: name %q: addrs %v", name, tmpsrv.GetAddrs())
 		}
 
 		// Create RRset for each type
@@ -1119,38 +1118,25 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 	return authMap, nil
 }
 
-// PrimeWithHints seeds the cache from the root hints and then upgrades the
-// hint data with a live ". NS" query through the supplied fetcher. The fetch
-// failing fails priming: an iterative resolver that cannot reach any root
-// server has nothing to iterate from. A resolver whose root is forwarded
-// should use PrimeFromHintsOnly instead.
-func (rrcache *RRsetCacheT) PrimeWithHints(ctx context.Context, hintsfile string, fetcher RRsetFetcher) error {
+// SeedFromHints seeds the cache from the root hints, and returns a COPY of the
+// root server map it publishes under ".", for the live ". NS" query that
+// priming sends next. The query writes into the server map it is given
+// (resolved NS addresses in, expired entries out); handed the stored map, it
+// would edit the published root delegation in place -- the one thing the
+// ServerMap invariant forbids, at the one moment every later lookup depends
+// on. What the query legitimately learns still reaches the cache, through
+// AddServers, which copies before it stores. The cache is not marked primed:
+// the resolver does that once the query has succeeded (SetPrimed).
+func (rrcache *RRsetCacheT) SeedFromHints(hintsfile string) (map[string]*AuthServer, error) {
 	authMap, err := rrcache.seedFromHints(hintsfile)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	// A COPY, not the map seedFromHints just published under ".": the fetcher
-	// is IterativeDNSQuery, which writes into the server map it is given
-	// (resolved NS addresses in, expired entries out). Handing it the stored
-	// map would edit the published root delegation in place -- the one thing
-	// the ServerMap invariant forbids, at the one moment every later lookup
-	// depends on. What the fetch legitimately learns still reaches the cache,
-	// through AddServers, which copies before it stores.
-	fetchMap := make(map[string]*AuthServer, len(authMap))
+	servers := make(map[string]*AuthServer, len(authMap))
 	for name, server := range authMap {
-		fetchMap[name] = server
+		servers[name] = server
 	}
-	rrset, err := fetcher(ctx, ".", dns.TypeNS, fetchMap) // force re-query bypassing cache (cancellable via ctx)
-	if err != nil {
-		return fmt.Errorf("Error priming RRsetCache with root hints: %v", err)
-	}
-	if rrset == nil {
-		return fmt.Errorf("priming '. NS' query returned no data")
-	}
-
-	rrcache.Primed = true
-
-	return nil
+	return servers, nil
 }
 
 // PrimeFromHintsOnly seeds the cache from the root hints and marks it primed
@@ -1246,35 +1232,6 @@ func (rrcache *RRsetCacheT) FindClosestKnownZoneFor(qname string, qtype uint16) 
 		qname = parentOf(qname)
 	}
 	return rrcache.FindClosestKnownZone(qname)
-}
-
-// ServersFor returns the servers that the resolver's own fetch of <qname,
-// qtype> is sent to, and whether there is anything to send it to. A question
-// the server answers from its own zone is sent without servers, and so is a
-// forwarded one, and for neither is a zone cut looked for: the fetcher answers
-// the first from the zone (AnsweredLocally) and forwards the second
-// (Forwarded). Any other goes to the closest cached zone that holds it
-// (FindClosestKnownZoneFor), or to the root's servers when that zone has none.
-//
-// The fetches used to look for the cut first and give up without servers,
-// which for a forwarded root is whenever the root NS it holds has expired: the
-// root server map goes with it (#722). A parent's own DS for a child, which it
-// needs to validate the child's keys, was given up on the same way (#842).
-func (rrcache *RRsetCacheT) ServersFor(qname string, qtype uint16) (map[string]*AuthServer, bool) {
-	if rrcache.AnsweredLocally != nil && rrcache.AnsweredLocally(qname, qtype) {
-		return nil, true
-	}
-	if rrcache.Forwarded != nil && rrcache.Forwarded(qname, qtype) {
-		return nil, true
-	}
-	_, servers, err := rrcache.FindClosestKnownZoneFor(qname, qtype)
-	if err != nil {
-		return nil, false
-	}
-	if len(servers) == 0 {
-		servers, _ = rrcache.ServerMapCopy(".")
-	}
-	return servers, len(servers) > 0
 }
 
 func GetMinTTL(rrs []dns.RR) time.Duration {

@@ -33,7 +33,7 @@ func strayKey(t *testing.T, zone string) *zoneKey {
 // one.
 type dsQuestionCounter struct{ n int }
 
-func (f *dsQuestionCounter) fetch(_ context.Context, _ string, qtype uint16, _ map[string]*AuthServer) (*core.RRset, error) {
+func (f *dsQuestionCounter) fetch(_ context.Context, _ string, qtype uint16) (*core.RRset, error) {
 	if qtype == dns.TypeDS {
 		f.n++
 	}
@@ -181,7 +181,7 @@ func TestNSEC3ProofOfAZoneCut(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rrcache, k := secCache(t)
-			if got := rrcache.cutProof(context.Background(), c.qname, c.sets(t, rrcache, k), nil); got != c.want {
+			if got := rrcache.cutProof(context.Background(), c.qname, c.sets(t, rrcache, k)); got != c.want {
 				t.Errorf("got %s, want %s", evidenceToString[got], evidenceToString[c.want])
 			}
 		})
@@ -320,7 +320,8 @@ func TestReferralChildStateTakesTheParentsState(t *testing.T) {
 			rrcache := negCache(t)
 			c.setup(t, rrcache)
 			f := &dsQuestionCounter{}
-			state, entered := rrcache.ReferralChildState(context.Background(), secKid, nil, f.fetch)
+			withFetch(rrcache, f.fetch)
+			state, entered := rrcache.ReferralChildState(context.Background(), secKid, nil)
 			if entered != c.entered || (entered && state != c.want) {
 				t.Errorf("got %s (entered %v), want %s (entered %v)",
 					ValidationStateToString[state], entered, ValidationStateToString[c.want], c.entered)
@@ -375,7 +376,7 @@ func TestReferralChildStateBelowASecureParent(t *testing.T) {
 			return nil
 		}},
 		{name: "a stub or forward zone in between", child: "sub." + secKid, setup: func(t *testing.T, rrcache *RRsetCacheT, _ *zoneKey) []dns.RR {
-			rrcache.ConfiguredZone = func(name string) bool { return core.EqualNames(name, secKid) }
+			withConfiguredZone(rrcache, secKid)
 			return nil
 		}, want: ValidationStateInsecure, entered: true},
 		{name: "asked from inside another referral's questions", ctx: context.WithValue(context.Background(), dsProofKey{}, true),
@@ -393,7 +394,8 @@ func TestReferralChildStateBelowASecureParent(t *testing.T) {
 				ctx = context.Background()
 			}
 			f := &dsQuestionCounter{}
-			state, entered := rrcache.ReferralChildState(ctx, child, authority, f.fetch)
+			withFetch(rrcache, f.fetch)
+			state, entered := rrcache.ReferralChildState(ctx, child, authority)
 			if entered != c.entered || (entered && state != c.want) {
 				t.Errorf("got %s (entered %v), want %s (entered %v)",
 					ValidationStateToString[state], entered, ValidationStateToString[c.want], c.entered)

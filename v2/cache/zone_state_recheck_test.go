@@ -102,8 +102,9 @@ func newChain636(t *testing.T) *chain636 {
 	return c
 }
 
-func (c *chain636) fetcher() RRsetFetcher {
-	return func(ctx context.Context, qname string, qtype uint16, servers map[string]*AuthServer) (*core.RRset, error) {
+// attachFetcher gives the cache a resolver that answers from the chain.
+func (c *chain636) attachFetcher() {
+	withFetch(c.rrcache, func(ctx context.Context, qname string, qtype uint16) (*core.RRset, error) {
 		if !core.EqualNames(qname, c.child) {
 			return nil, nil
 		}
@@ -117,7 +118,7 @@ func (c *chain636) fetcher() RRsetFetcher {
 			return c.dnskeyRRset, nil
 		}
 		return nil, nil
-	}
+	})
 }
 
 // holdChildInsecure records the child as Insecure, a state that has stood for age.
@@ -136,7 +137,7 @@ func TestADSForAnInsecureChildValidatesAgainstItsParent(t *testing.T) {
 	c := newChain636(t)
 	z := c.holdChildInsecure(0)
 
-	got, err := c.rrcache.ValidateRRset(context.Background(), c.dsRRset, nil)
+	got, err := c.rrcache.ValidateRRset(context.Background(), c.dsRRset)
 	if err != nil {
 		t.Fatalf("ValidateRRset: %v", err)
 	}
@@ -161,7 +162,7 @@ func TestTheParentsDenialOfADSIsSecureWhateverTheChildIsHeldAs(t *testing.T) {
 			c.holdChildInsecure(0)
 		}
 		got, _, err := c.rrcache.ValidateNegativeResponse(context.Background(), c.child, dns.TypeDS,
-			uint8(dns.RcodeSuccess), c.dsDenial, nil)
+			uint8(dns.RcodeSuccess), c.dsDenial)
 		if err != nil {
 			t.Fatalf("child held insecure=%v: ValidateNegativeResponse: %v", held, err)
 		}
@@ -178,7 +179,7 @@ func TestAChildHeldInsecureStillMakesItsOwnDataInsecure(t *testing.T) {
 	c := newChain636(t)
 	c.holdChildInsecure(0)
 
-	got, err := c.rrcache.ValidateRRset(context.Background(), c.soa, nil)
+	got, err := c.rrcache.ValidateRRset(context.Background(), c.soa)
 	if err != nil {
 		t.Fatalf("ValidateRRset: %v", err)
 	}
@@ -195,8 +196,9 @@ func TestAnInsecureZoneBecomesSecureOnceItsParentPublishesADS(t *testing.T) {
 	c := newChain636(t)
 	z := c.holdChildInsecure(0)
 	c.publishDS = true
+	c.attachFetcher()
 
-	got, err := c.rrcache.ValidateRRset(context.Background(), c.www, c.fetcher())
+	got, err := c.rrcache.ValidateRRset(context.Background(), c.www)
 	if err != nil {
 		t.Fatalf("ValidateRRset: %v", err)
 	}
@@ -206,7 +208,7 @@ func TestAnInsecureZoneBecomesSecureOnceItsParentPublishesADS(t *testing.T) {
 	}
 
 	z.stateSince = time.Now().Add(-ZoneStateRecheck() - time.Second)
-	got, err = c.rrcache.ValidateRRset(context.Background(), c.www, c.fetcher())
+	got, err = c.rrcache.ValidateRRset(context.Background(), c.www)
 	if err != nil {
 		t.Fatalf("ValidateRRset: %v", err)
 	}
@@ -228,9 +230,10 @@ func TestAnInsecureZoneBecomesSecureOnceItsParentPublishesADS(t *testing.T) {
 func TestAnInsecureZoneWithoutADSStaysInsecureAcrossARecheck(t *testing.T) {
 	c := newChain636(t)
 	z := c.holdChildInsecure(ZoneStateRecheck() + time.Second)
+	c.attachFetcher()
 
 	for i := range 2 {
-		got, err := c.rrcache.ValidateRRset(context.Background(), c.www, c.fetcher())
+		got, err := c.rrcache.ValidateRRset(context.Background(), c.www)
 		if err != nil {
 			t.Fatalf("validation %d: %v", i+1, err)
 		}

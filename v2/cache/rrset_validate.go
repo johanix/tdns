@@ -15,16 +15,6 @@ import (
 	"github.com/miekg/dns"
 )
 
-// RRsetFetcher is a function type for fetching RRsets by querying authoritative servers.
-// It takes a context, query name, query type, and a map of authoritative servers,
-// and returns the fetched RRset or an error.
-type RRsetFetcher func(ctx context.Context, qname string, qtype uint16, servers map[string]*AuthServer) (*core.RRset, error)
-
-// ParentZoneFinder finds the authoritative zone for a given domain name.
-// It should check the cache first and only query if necessary.
-// Returns the zone name and an error if not found.
-type ParentZoneFinder func(name string) (string, error)
-
 // secureHolderBelow reports whether a zone held Secure lies below signer and
 // holds rrset, in which case signer did not sign it. The walk starts at the
 // RRset's name, or at its parent for a DS and for an NSEC not owned by signer:
@@ -84,7 +74,7 @@ func SignerHoldsRRset(rrset *core.RRset, sig *dns.RRSIG) bool {
 // verdict that is not final is Bogus (the signature failed, or its window is
 // invalid) or Indeterminate (no usable key: the chain is unavailable), and the
 // caller goes on to the next signature.
-func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *core.RRset, sig *dns.RRSIG, fetcher RRsetFetcher) (ValidationState, bool, error) {
+func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *core.RRset, sig *dns.RRSIG) (ValidationState, bool, error) {
 	signer := dns.Fqdn(sig.SignerName)
 	keyid := sig.KeyTag
 	what := rrset.Name + " " + dns.TypeToString[rrset.RRtype]
@@ -113,17 +103,17 @@ func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *c
 	}
 	// A signer held Insecure has its parent asked for a DS again once the state
 	// has stood for ZoneStateRecheck.
-	rrcache.recheckInsecureZone(ctx, signer, fetcher)
+	rrcache.recheckInsecureZone(ctx, signer)
 	if state, stop := rrcache.signerZoneStops(signer, what); stop {
 		return state, true, nil
 	}
 	dkc := rrcache.DnskeyCache
 	dkrr := dkc.Get(signer, keyid)
-	if dkrr == nil && ctx != nil {
+	if dkrr == nil && rrcache.canFetch(ctx) {
 		rrcache.verbosef("ValidateRRset: signer DNSKEY %q::%d not in cache; attempting to obtain keys", signer, keyid)
 		// Keys that validate Indeterminate are final at once: reading the mark
 		// fetchSignerKeys leaves would start a new entry's recheck clock now.
-		state, fetched, err := rrcache.fetchSignerKeys(ctx, signer, keyid, fetcher)
+		state, fetched, err := rrcache.fetchSignerKeys(ctx, signer, keyid)
 		if err != nil || state == ValidationStateIndeterminate {
 			return state, true, err
 		}
@@ -187,25 +177,21 @@ func (rrcache *RRsetCacheT) signerZoneStops(signer, what string) (ValidationStat
 
 // fetchSignerKeys fetches the DNSKEY RRset of signer and validates it
 // (ValidateDNSKEYs), which puts its keys in the DnskeyCache when it is Secure.
-// A forwarded signer zone is fetched without servers (ServersFor); with nothing
-// to ask, nothing is fetched and the chain is unavailable. Keys that validate
+// The resolver routes the fetch (Resolver.Fetch); with nothing to ask, it
+// fails and the chain is unavailable. Keys that validate
 // Indeterminate mark the zone Indeterminate, so that it is not asked again
 // until ZoneStateRecheck. Keys that validate Secure come with the key keyid
 // among them, if there is one, for the validation that needed it.
-func (rrcache *RRsetCacheT) fetchSignerKeys(ctx context.Context, signer string, keyid uint16, fetcher RRsetFetcher) (ValidationState, *CachedDnskeyRRset, error) {
-	servers, canFetch := rrcache.ServersFor(signer, dns.TypeDNSKEY)
-	if !canFetch || fetcher == nil {
-		return ValidationStateNone, nil, nil
-	}
+func (rrcache *RRsetCacheT) fetchSignerKeys(ctx context.Context, signer string, keyid uint16) (ValidationState, *CachedDnskeyRRset, error) {
 	rrcache.DebugLog().Printf("ValidateRRset: issuing a DNS query for DNSKEY RRset from the signer zone %q", signer)
-	dkeys, err := fetcher(ctx, signer, dns.TypeDNSKEY, servers)
+	dkeys, err := rrcache.Resolver.Fetch(ctx, signer, dns.TypeDNSKEY)
 	if err != nil || dkeys == nil || len(dkeys.RRs) == 0 {
 		if err != nil {
 			rrcache.verbosef("ValidateRRset: failed fetching DNSKEY for %q: %v", signer, err)
 		}
 		return ValidationStateNone, nil, nil
 	}
-	vstate, err := rrcache.ValidateDNSKEYs(ctx, dkeys, fetcher)
+	vstate, err := rrcache.ValidateDNSKEYs(ctx, dkeys)
 	if err != nil {
 		rrcache.Logger.Printf("ValidateRRset: failed validating DNSKEYs for %q: %v", signer, err)
 		return vstate, nil, err
@@ -244,21 +230,16 @@ func capTTLToSignature(rrs []dns.RR, expiration uint32, now time.Time) {
 }
 
 // ValidateRRset attempts to validate the provided RRset using DNSKEYs present in the DnskeyCache.
-// If a required signer key is missing, it will query for the signer's DNSKEY via the recursive
-// engine and retry using keys from the cache. Only keys marked as ValidateionStateSecure are accepted for
-// successful validation. Returns ValidationStateSecure if at least one signature validates and is time-valid.
-func (rrcache *RRsetCacheT) ValidateRRset(ctx context.Context, rrset *core.RRset, fetcher RRsetFetcher) (ValidationState, error) {
-	return rrcache.ValidateRRsetWithParentZone(ctx, rrset, fetcher, nil)
-}
-
-// ValidateRRsetWithParentZone validates an RRset.
-// If the RRset is already cached with a validation state, that state is returned without re-validating.
+// If a required signer key is missing, it asks the resolver for the signer's DNSKEY
+// (Resolver.Fetch) and retries using keys from the cache. Only keys marked as
+// ValidationStateSecure are accepted for successful validation. Returns
+// ValidationStateSecure if at least one signature validates and is time-valid.
+// If the RRset is already cached with a validation state, that state is returned
+// without re-validating (reusableVerdict).
 //
-// parentZoneFinder is ignored. It named the zone of an RRset with no RRSIGs, and
-// for data at a zone apex it named the zone above, its SOA lookup starting one
-// label up; the ZoneMap entry closest to the owner names that zone now
-// (unsignedRRsetState).
-func (rrcache *RRsetCacheT) ValidateRRsetWithParentZone(ctx context.Context, rrset *core.RRset, fetcher RRsetFetcher, parentZoneFinder ParentZoneFinder) (ValidationState, error) {
+// An RRset with no RRSIGs is judged by its zone: the ZoneMap entry closest to
+// the owner names it (unsignedRRsetState).
+func (rrcache *RRsetCacheT) ValidateRRset(ctx context.Context, rrset *core.RRset) (ValidationState, error) {
 	if rrcache == nil {
 		return ValidationStateNone, fmt.Errorf("rrcache is nil; nothing to validate")
 	}
@@ -270,7 +251,7 @@ func (rrcache *RRsetCacheT) ValidateRRsetWithParentZone(ctx context.Context, rrs
 	// An RRset synthesized from a wildcard is judged with the proof kept on
 	// its cache entry (wildcard_answer.go).
 	if rrset.RRtype != dns.TypeDNSKEY && hasExpansionSignature(rrset) {
-		return rrcache.validateWithKeptProof(ctx, rrset, fetcher)
+		return rrcache.validateWithKeptProof(ctx, rrset)
 	}
 
 	if state, ok := rrcache.reusableVerdict(rrset); ok {
@@ -292,16 +273,16 @@ func (rrcache *RRsetCacheT) ValidateRRsetWithParentZone(ctx context.Context, rrs
 			rrcache.Logger.Printf("ValidateRRset: validating %s DNSKEY RRset; handing over to ValidateDNSKEYs", rrset.Name)
 		}
 		// ValidateDNSKEYs will add keys to DnskeyCache upon successful validation
-		return rrcache.ValidateDNSKEYs(ctx, rrset, fetcher)
+		return rrcache.ValidateDNSKEYs(ctx, rrset)
 	}
 	if len(rrset.RRSIGs) == 0 {
 		if rrcache.Debug {
 			rrcache.Logger.Printf("ValidateRRset: no RRSIGs present for %s %s", rrset.Name, dns.TypeToString[rrset.RRtype])
 		}
-		return rrcache.unsignedRRsetState(ctx, rrset, fetcher), nil
+		return rrcache.unsignedRRsetState(ctx, rrset), nil
 	}
 
-	state, _, err := rrcache.validateSignatures(ctx, rrset, rrset.RRSIGs, fetcher)
+	state, _, err := rrcache.validateSignatures(ctx, rrset, rrset.RRSIGs)
 	return state, err
 }
 
@@ -343,7 +324,7 @@ func (rrcache *RRsetCacheT) sameRRsetAndSigs(c *CachedRRset, rrset *core.RRset) 
 // validateSignatures tries sigs, in order, on rrset. It returns Secure, and
 // the signature, at the first that validates and is time-valid; otherwise the
 // verdict the failures add up to.
-func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.RRset, sigs []dns.RR, fetcher RRsetFetcher) (ValidationState, *dns.RRSIG, error) {
+func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.RRset, sigs []dns.RR) (ValidationState, *dns.RRSIG, error) {
 	// A signature that is not final is Bogus when it actually failed
 	// verification or its validity window is invalid, and Indeterminate when
 	// the chain to the signer's DNSKEY is unavailable (no real verify
@@ -356,7 +337,7 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 		if !ok {
 			continue
 		}
-		state, final, err := rrcache.validateRRsetWithRRSIG(ctx, rrset, sig, fetcher)
+		state, final, err := rrcache.validateRRsetWithRRSIG(ctx, rrset, sig)
 		switch {
 		case err != nil:
 			return state, nil, err
@@ -503,7 +484,7 @@ func ValidateDNSKEYRRsetSignatureWithLogger(lg *log.Logger, rrset *core.RRset, k
 // the zone: a DNSKEY trust anchor, the anchor's DS, or the DS from the parent
 // (fetched when not cached). Every key of an RRset that validates goes in the
 // DnskeyCache as Secure.
-func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRset, fetcher RRsetFetcher) (ValidationState, error) {
+func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRset) (ValidationState, error) {
 	if rrcache == nil {
 		return ValidationStateNone, fmt.Errorf("rrcache is nil")
 	}
@@ -519,7 +500,7 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 	rrcache.verbosef("ValidateDNSKEYs: start: owner=%q rrs=%d sigs=%d", name, len(rrset.RRs), len(rrset.RRSIGs))
 
 	if len(rrset.RRSIGs) > 0 {
-		rrcache.recheckInsecureZone(ctx, name, fetcher)
+		rrcache.recheckInsecureZone(ctx, name)
 	}
 	if zone, ok := rrcache.ZoneMap.Get(name); ok {
 		switch zstate := zone.GetState(); zstate {
@@ -552,7 +533,7 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 	dsRRs := rrcache.trustAnchorDSRRset(name)
 	if dsRRs == nil && name != "." {
 		if dsRRs = rrcache.Get(name, dns.TypeDS); dsRRs == nil {
-			dsRRs = rrcache.backfillDS(ctx, name, fetcher)
+			dsRRs = rrcache.backfillDS(ctx, name)
 		}
 	}
 
@@ -562,7 +543,7 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 	// zone below: a proof in a denial that validated Indeterminate or,
 	// through an NSEC3 Opt-Out span, Insecure, still counts once its
 	// records validate (denialEvidence).
-	switch rrcache.dsCacheEvidence(ctx, name, dsRRs, fetcher) {
+	switch rrcache.dsCacheEvidence(ctx, name, dsRRs) {
 	case evidenceInsecureCut:
 		rrcache.markZoneState(name, ValidationStateInsecure)
 		rrcache.verbosef("ValidateDNSKEYs: the parent proves %q an insecure delegation; returning insecure", name)
@@ -653,13 +634,13 @@ func actualDSRecords(crr *CachedRRset) []*dns.DS {
 // DS RRset in which no DS is usable, an insecure cut, as a denial of the DS
 // would be (RFC 4035 section 5.2; ds_usable.go); otherwise nothing. A denial
 // is cached with its SOA as its RRset, and its proof beside it.
-func (rrcache *RRsetCacheT) dsCacheEvidence(ctx context.Context, name string, dsRRs *CachedRRset, fetcher RRsetFetcher) cutEvidence {
+func (rrcache *RRsetCacheT) dsCacheEvidence(ctx context.Context, name string, dsRRs *CachedRRset) cutEvidence {
 	if dsRRs == nil {
 		return evidenceNone
 	}
 	switch dsRRs.Context {
 	case ContextNoErrNoAns, ContextNXDOMAIN:
-		return rrcache.denialEvidence(ctx, name, dsRRs, fetcher)
+		return rrcache.denialEvidence(ctx, name, dsRRs)
 	}
 	if parentDSWithNoUsableDS(dsRRs) {
 		return evidenceInsecureCut
@@ -696,27 +677,15 @@ func parentOf(name string) string {
 // recurse into ValidateDNSKEYs(parent) → backfillDS(parent) → … strictly
 // UP the tree, ending at the root / a configured trust anchor. It never
 // re-enters for `name` itself, so there is no unbounded recursion.
-func (rrcache *RRsetCacheT) backfillDS(ctx context.Context, name string, fetcher RRsetFetcher) *CachedRRset {
-	if fetcher == nil || name == "." {
+func (rrcache *RRsetCacheT) backfillDS(ctx context.Context, name string) *CachedRRset {
+	if !rrcache.canFetch(ctx) || name == "." {
 		return nil
 	}
-	// A DS lives in the PARENT zone, so it must be fetched from the parent's
-	// servers. Asking FindClosestKnownZone(name) returns the servers for `name`
-	// itself, which are authoritative for the child and not for the DS -- they
-	// answer REFUSED, entirely correctly. That refusal was then booked as a
-	// lame delegation, putting the (addr, transport) into a zone backoff, after
-	// which prioritizeServers had nothing left to offer and every subsequent
-	// query for the zone failed without a single auth-server attempt.
-	// ServersFor asks for the parent's servers (FindClosestKnownZoneFor), or
-	// none for a forwarded DS.
-	servers, ok := rrcache.ServersFor(name, dns.TypeDS)
-	if !ok {
-		if rrcache.Verbose {
-			rrcache.Logger.Printf("backfillDS: no servers to ask for the DS of %q", name)
-		}
-		return nil
-	}
-	fetched, err := fetcher(ctx, name, dns.TypeDS, servers)
+	// A DS lives in the PARENT zone. The resolver asks the parent's servers
+	// for it (FindClosestKnownZoneFor), not the child's, which are not
+	// authoritative for it and answer REFUSED: booked as a lame delegation,
+	// that refusal left the zone with no server to ask.
+	fetched, err := rrcache.Resolver.Fetch(ctx, name, dns.TypeDS)
 	if err != nil || fetched == nil || len(fetched.RRs) == 0 {
 		// No DS: a denial, which the fetch has cached, or no answer at all.
 		if rrcache.Verbose {
@@ -727,7 +696,7 @@ func (rrcache *RRsetCacheT) backfillDS(ctx context.Context, name string, fetcher
 	// Validate the fetched DS against the parent's DNSKEY (recurses up-tree).
 	// This also marks the zone Secure in ZoneMap on success (see ValidateRRset's
 	// DS special-case).
-	vstate, err := rrcache.ValidateRRset(ctx, fetched, fetcher)
+	vstate, err := rrcache.ValidateRRset(ctx, fetched)
 	if err != nil {
 		if rrcache.Verbose {
 			rrcache.Logger.Printf("backfillDS: ValidateRRset for DS %q failed: %v", name, err)
@@ -760,8 +729,8 @@ type DenialVerdict struct {
 
 // ValidateNegativeResponse is ValidateDenial without the EDE.
 func (rrcache *RRsetCacheT) ValidateNegativeResponse(ctx context.Context, qname string, qtype uint16, rcode uint8,
-	negAuthority []*core.RRset, fetcher RRsetFetcher) (ValidationState, uint8, error) {
-	v, err := rrcache.ValidateDenial(ctx, qname, qtype, rcode, negAuthority, fetcher)
+	negAuthority []*core.RRset) (ValidationState, uint8, error) {
+	v, err := rrcache.ValidateDenial(ctx, qname, qtype, rcode, negAuthority)
 	return v.State, v.Rcode, err
 }
 
@@ -777,7 +746,7 @@ func (rrcache *RRsetCacheT) ValidateNegativeResponse(ctx context.Context, qname 
 // denial with no signatures, or with records from a zone held Insecure, is
 // judged by what the resolver knows of its zone (unsignedDenialState).
 func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qtype uint16, rcode uint8,
-	negAuthority []*core.RRset, fetcher RRsetFetcher) (DenialVerdict, error) {
+	negAuthority []*core.RRset) (DenialVerdict, error) {
 	if len(negAuthority) == 0 {
 		return DenialVerdict{State: ValidationStateNone, Rcode: rcode}, fmt.Errorf("no negative authority RRsets to validate")
 	}
@@ -819,7 +788,7 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 	// zone below one that nothing proves insecure, is not an insecure answer, it
 	// is a stripped one (unsignedDenialState).
 	if !hasSignatures {
-		return DenialVerdict{State: rrcache.unsignedDenialState(ctx, zoneName, qnameCanon, qtype, fetcher), Rcode: rcode}, nil
+		return DenialVerdict{State: rrcache.unsignedDenialState(ctx, zoneName, qnameCanon, qtype), Rcode: rcode}, nil
 	}
 
 	// Only records that validated can prove anything. The NSEC and NSEC3 records
@@ -857,7 +826,7 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 		if zs := zoneProofSet(set, zoneName); zs != nil {
 			set, counts = zs, true
 		}
-		vstate, err := rrcache.ValidateRRset(ctx, set, fetcher)
+		vstate, err := rrcache.ValidateRRset(ctx, set)
 		if err != nil {
 			return DenialVerdict{State: vstate, Rcode: rcode}, err
 		}
@@ -875,7 +844,7 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 		}
 	}
 	if sawInsecure {
-		return DenialVerdict{State: rrcache.unsignedDenialState(ctx, zoneName, qnameCanon, qtype, fetcher), Rcode: rcode}, nil
+		return DenialVerdict{State: rrcache.unsignedDenialState(ctx, zoneName, qnameCanon, qtype), Rcode: rcode}, nil
 	}
 	// The reading of the records that validated Secure (ProveDenial). Its
 	// debug lines are this cache's, as they always were.
@@ -1066,14 +1035,14 @@ func proveDenial(qname string, qtype uint16, rcode uint8, zoneName string, nsecs
 //
 // It is WildcardAnswerProof over the NSEC3 RRsets alone.
 func (rrcache *RRsetCacheT) NSEC3WildcardProof(ctx context.Context, zone, qname string, labels uint8,
-	authority []*core.RRset, fetcher RRsetFetcher) (ValidationState, uint16) {
+	authority []*core.RRset) (ValidationState, uint16) {
 	var nsec3 []*core.RRset
 	for _, set := range authority {
 		if set != nil && set.RRtype == dns.TypeNSEC3 {
 			nsec3 = append(nsec3, set)
 		}
 	}
-	return rrcache.WildcardAnswerProof(ctx, zone, qname, labels, nsec3, fetcher)
+	return rrcache.WildcardAnswerProof(ctx, zone, qname, labels, nsec3)
 }
 
 // From Mieks DNS lib:

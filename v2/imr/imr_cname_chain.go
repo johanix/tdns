@@ -269,7 +269,7 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 	var synthesizedFrom string
 	if dname := dnameAbove(r, qname); dname != nil {
 		d := dname.RRs[0].(*dns.DNAME)
-		v, err := imr.Cache.ValidateAnswer(ctx, dname, authority, imr.IterativeDNSQueryFetcher())
+		v, err := imr.Cache.ValidateAnswer(ctx, dname, authority)
 		if err != nil {
 			return "", time.Time{}, fmt.Errorf("DNAME %s: %w", dname.Name, err)
 		}
@@ -292,7 +292,7 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 	} else {
 		link.RRs = []dns.RR{cn}
 		link.RRSIGs = sigsFor(r.Answer, qname, dns.TypeCNAME)
-		v, err := imr.Cache.ValidateAnswer(ctx, link, authority, imr.IterativeDNSQueryFetcher())
+		v, err := imr.Cache.ValidateAnswer(ctx, link, authority)
 		if err != nil {
 			return "", time.Time{}, fmt.Errorf("CNAME %s: %w", qname, err)
 		}
@@ -495,7 +495,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		signed := e.RRset != nil && len(e.RRset.RRSIGs) > 0
 		if !verdictReusable(state) && signed && !msgoptions.CD {
 			// With the proof kept for a part synthesized from a wildcard.
-			if v, err := imr.Cache.ValidateAnswer(ctx, e.RRset, e.WildcardProof, imr.IterativeDNSQueryFetcher()); err == nil {
+			if v, err := imr.Cache.ValidateAnswer(ctx, e.RRset, e.WildcardProof); err == nil {
 				state, edeCode, edeText = v.State, v.EDECode, v.EDEText
 			}
 		}

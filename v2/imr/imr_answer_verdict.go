@@ -217,7 +217,7 @@ func (imr *Imr) revalidateDenial(ctx context.Context, c *cache.CachedRRset, msgo
 		(msgoptions != nil && msgoptions.CD) || imr.Cache == nil || len(c.NegAuthority) == 0 {
 		return c
 	}
-	v, err := imr.Cache.ValidateDenial(ctx, c.Name, c.RRtype, c.Rcode, c.NegAuthority, imr.IterativeDNSQueryFetcher())
+	v, err := imr.Cache.ValidateDenial(ctx, c.Name, c.RRtype, c.Rcode, c.NegAuthority)
 	if err != nil && v.State != cache.ValidationStateIndeterminate {
 		// handleNegative does not take a denial that fails to validate this
 		// way; one already cached is Bogus.
@@ -260,7 +260,7 @@ func (imr *Imr) serveCachedPositive(ctx context.Context, w dns.ResponseWriter, r
 	signed := crrset.RRset != nil && len(crrset.RRset.RRSIGs) > 0
 	if !verdictReusable(state) && signed && !msgoptions.CD && imr.Cache != nil {
 		// With the proof kept for an answer synthesized from a wildcard.
-		if v, err := imr.Cache.ValidateAnswer(ctx, crrset.RRset, crrset.WildcardProof, imr.IterativeDNSQueryFetcher()); err == nil {
+		if v, err := imr.Cache.ValidateAnswer(ctx, crrset.RRset, crrset.WildcardProof); err == nil {
 			state, edeCode, edeText = v.State, v.EDECode, v.EDEText
 		}
 	}
