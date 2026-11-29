@@ -114,8 +114,13 @@ func withCleanRoleRegistry(t *testing.T) {
 	for k, v := range roleToClientKey {
 		saved[k] = v
 	}
+	// What the wiring recorded is part of the same state: InitApiClients
+	// reads it.
+	savedWired := wiredInstances
+	wiredInstances = map[string]ApiDetails{}
 	t.Cleanup(func() {
 		roleToClientKey = saved
+		wiredInstances = savedWired
 	})
 }
 
@@ -391,5 +396,17 @@ func TestDuplicateInstanceNameIsReportedAsADuplicate(t *testing.T) {
 	}
 	if got := GetClientKeyFromParent("sectdns"); got != "sectdns" {
 		t.Errorf("sectdns role maps to %q after the duplicate was refused, want \"sectdns\"", got)
+	}
+}
+
+// The client: pair is read as the CLI's full load decodes it: an
+// environment leaf override (CLIENT.CERT) wins over the file, as there.
+func TestReadCliClientConfTakesTheEnvironment(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "tdns-ncli.yaml")
+	writeFile(t, cfg, "client:\n   cert: /a/me.crt\n   key: /a/me.key\n")
+	t.Setenv("CLIENT.CERT", "/b/me.crt")
+	t.Setenv("CLIENT.KEY", "") // the file's key, whatever the caller's environment says
+	if cc := ReadCliClientConf(cfg); cc.Cert != "/b/me.crt" || cc.Key != "/a/me.key" {
+		t.Errorf("%+v; want the environment's cert and the file's key", cc)
 	}
 }

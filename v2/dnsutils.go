@@ -27,8 +27,7 @@ import (
 
 const (
 	year68            = 1 << 31 // For RFC1982 (Serial Arithmetic) calculations in 32 bits
-	TimeLayout        = "2006-01-02 15:04:05"
-	safeMessageSize   = 64000 // ~1.5 KB headroom for per-envelope question + TSIG
+	safeMessageSize   = 64000   // ~1.5 KB headroom for per-envelope question + TSIG
 	dnsMaxMessageSize = 65535
 )
 
@@ -497,6 +496,19 @@ func (zd *ZoneData) ZoneTransferOut(ctx context.Context, w dns.ResponseWriter, r
 		zd.Logger.Printf("ZoneTransferOut: %s: refusing transfer, zone is in a service-impacting error", zone)
 		return zd.refuseTransfer(w, r)
 	}
+	// A secondary past SOA EXPIRE is no longer entitled to answer from the copy
+	// it holds (RFC 1034 section 4.3.5), and its queries are SERVFAILed on that
+	// ground. A transfer is the same answer in bulk, so it is refused on the
+	// same ground. Asked here, and not folded into inError above, because
+	// expire is deliberately NOT a service-impacting error: the refresh ticker
+	// skips those zones, and an expired zone would then have no way back. It
+	// keeps being refreshed, and the next usable SOA un-expires it. HasExpired
+	// takes zd.mu itself, so it is asked outside the lock above.
+	if zd.HasExpired() {
+		zd.Logger.Printf("ZoneTransferOut: %s: refusing transfer, the zone has passed SOA EXPIRE since its last confirmed refresh (%s)",
+			zone, zd.lastRefresh().Format(time.RFC3339))
+		return zd.refuseTransfer(w, r)
+	}
 
 	if store != MapZone {
 		zd.Logger.Printf("ZoneTransferOut: %s: refusing transfer, zone store %s not supported",
@@ -951,6 +963,15 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 			return false, 0, fmt.Errorf("zone %s: %s: an SVCB RRset mixing AliasMode and ServiceMode records; a client ignores the ServiceMode ones (RFC 9460 section 2.4.1)", zd.ZoneName, name)
 		}
 	}
+	// A transport signal the operator wrote is served as written; what a
+	// resolver will read differently from what it says is warned about.
+	for name, od := range zd.Data.Items() {
+		if rs, ok := od.RRtypes.Get(dns.TypeSVCB); ok {
+			for _, w := range svcbSignalWarnings(rs) {
+				lgDns.Warn("zone load: transport signal: "+w, "zone", zd.ZoneName, "owner", name)
+			}
+		}
+	}
 
 	// Return true only if serial changed (indicates actual update)
 	// If force=true but serial unchanged, return false (validated but no update)
@@ -1107,9 +1128,16 @@ func (zd *ZoneData) WriteFileWithSerial(filename string) (string, uint32, error)
 		}
 	}()
 
-	wrote, err := zd.WriteZoneToFile(tmp)
+	// The signals of the pass's this write puts in the file stay in the
+	// record until noteZoneFileWritten has followed it (holdSignalsWritten).
+	snap, release := zd.holdSignalsWritten()
+	defer release()
+	wrote, err := zd.writeSnapshotToFile(tmp, snap)
 	if err != nil {
 		return fname, 0, err
+	}
+	if testHookZoneFileWriting != nil {
+		testHookZoneFileWriting()
 	}
 	if err := tmp.Sync(); err != nil {
 		return fname, 0, fmt.Errorf("syncing %s: %v", tmpname, err)
@@ -1128,10 +1156,25 @@ func (zd *ZoneData) WriteFileWithSerial(filename string) (string, uint32, error)
 		return fname, 0, fmt.Errorf("setting mode on %s: %v", tmpname, err)
 	}
 
+	// The file holds what was written from here on, whether or not the sync
+	// below succeeds: the record of what the transport signal pass stored
+	// keeps the signal now in it, and until the rename is on disk the one
+	// the file it replaced held too (noteZoneFileWritten). zoneFileMu keeps
+	// that in the order of the renames.
+	zd.zoneFileMu.Lock()
 	if err := os.Rename(tmpname, fname); err != nil {
+		zd.zoneFileMu.Unlock()
 		return fname, 0, fmt.Errorf("renaming %s to %s: %v", tmpname, fname, err)
 	}
 	committed = true
+	durable := false
+	defer func() {
+		zd.noteZoneFileWritten(snap, durable)
+		zd.zoneFileMu.Unlock()
+	}()
+	if testHookZoneFileRenamed != nil {
+		testHookZoneFileRenamed()
+	}
 
 	// Persist the rename itself, and FAIL if that cannot be done.
 	//
@@ -1153,6 +1196,7 @@ func (zd *ZoneData) WriteFileWithSerial(filename string) (string, uint32, error)
 		return fname, 0, fmt.Errorf("closing %s after syncing: %v", dir, cerr)
 	}
 
+	durable = true
 	return fname, wrote, nil
 }
 
@@ -1161,13 +1205,30 @@ func (zd *ZoneData) WriteFileWithSerial(filename string) (string, uint32, error)
 // journalled change whose ToSerial is not newer than it is, by definition,
 // already in this file.
 func (zd *ZoneData) WriteZoneToFile(f *os.File) (uint32, error) {
+	return zd.writeSnapshotToFile(f, zd.publishedSnapshot())
+}
+
+// testHookZoneFileWriting, when set, runs in a write of the zone's own file
+// after the snapshot is written to the temporary file and before it is
+// renamed into place. Tests only.
+var testHookZoneFileWriting func()
+
+// testHookZoneFileRenamed, when set, runs in a write of the zone's own file
+// after the file is renamed into place and before noteZoneFileWritten
+// follows it. Tests only.
+var testHookZoneFileRenamed func()
+
+// writeSnapshotToFile is WriteZoneToFile for snap, a published snapshot. A
+// caller that writes the zone's own file takes it from holdSignalsWritten,
+// to tell the transport signal pass what the file now holds
+// (noteZoneFileWritten) once the file is in place.
+func (zd *ZoneData) writeSnapshotToFile(f *os.File, snap *zoneSnapshot) (uint32, error) {
 	var err error
 	var bytes, totalbytes int
 	zonedata := ""
 
 	writer := bufio.NewWriter(f)
 
-	snap := zd.publishedSnapshot()
 	apex := getOwnerFrom(snap, zd.ZoneName)
 	if apex == nil {
 		lgDns.Error("WriteZoneToFile: failed to get zone apex", "zone", zd.ZoneName)
@@ -1251,7 +1312,7 @@ func (zd *ZoneData) WriteZoneToFile(f *os.File) (uint32, error) {
 	// 		if rrcount%1000 == 0 {
 	// 			bytes, err = writer.WriteString(zonedata)
 	// 			if err != nil {
-	// 				return 0, err
+	// 				return 0, nil, err
 	// 			}
 	// 			totalbytes += bytes
 	// 			bytes = 0

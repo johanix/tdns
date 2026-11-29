@@ -177,7 +177,37 @@ type ZoneData struct {
 	// from (zone add --template). Persisted in the dynamic config entry so a
 	// restart re-expands it; the update policy is deliberately NOT persisted —
 	// it re-derives from the template at boot (one source of truth).
-	Template        string
+	//
+	// For an API zone the template owns the zone's outbound settings
+	// (Notify, AllowNotify, Downstreams, DownstreamAuth and the NOTIFY resend
+	// settings): they are not persisted, and are re-expanded from the
+	// template at boot and on every config reload, so a template change
+	// reaches every zone stamped from it (dynamic_template.go).
+	Template string
+	// InlineTsigKey is the inline TSIG key a template-driven dynamic PRIMARY
+	// was added with. Keyless (""/NOKEY) downstreams entries of the template
+	// are bound to it after every expansion. Persisted, because the
+	// downstreams themselves are not. Empty for secondaries, whose inline key
+	// lives in their (persisted) primaries.
+	InlineTsigKey string
+	// keepPersistedOutbound marks the error-state shell of a template-driven
+	// dynamic primary whose persisted entry still carries materialized
+	// outbound settings (written before the template owned them) that could
+	// not be replaced by an expansion. The shell holds them as persisted, and
+	// the next rewrite of the dynamic config writes them back unchanged
+	// instead of dropping them: they are the only record of which TSIG key
+	// the zone's downstreams were bound to.
+	keepPersistedOutbound bool
+	// fromStaticConfig marks a zone the configuration file defines (set where
+	// ParseZones creates it). Such a zone is never written into the dynamic
+	// config file, and a catalog among them writes its changes back to its
+	// own zone file (regenerateCatalogZone). Atomic: ParseZones sets it on a
+	// live zone when the config takes one over, and readers hold no lock.
+	fromStaticConfig atomic.Bool
+	// catalogWriteMu serializes a configured catalog's write-backs to its own
+	// zone file (writeBackCatalogZone). Never taken with zd.mu held: WriteZone
+	// takes zd.mu itself.
+	catalogWriteMu  sync.Mutex
 	DelegationSyncQ chan DelegationSyncRequest
 	// parent is the zone's parent name, resolved lazily on first use and
 	// cached. UNEXPORTED ON PURPOSE: parentMu owns it, and going through
@@ -213,9 +243,28 @@ type ZoneData struct {
 	proxySig0ParentBootstrapped bool
 	// delegationLastSyncOK is when a delegation sync of this zone last
 	// succeeded: a parentsync-proxy sync, or a parentsync child's refresh sync
-	// (a zone is one or the other). A retry of a sync that failed before it is
-	// dropped (delegationSyncRetrySuperseded). Guarded by mu.
+	// or explicit sync, both compares with the parent (a zone is a proxy's or a
+	// child's). A retry of a sync that failed before it is dropped
+	// (delegationSyncRetrySuperseded). Guarded by mu.
 	delegationLastSyncOK time.Time
+	// delegationOutOfStep is set when a change of the zone may not have reached
+	// the parent -- its sync failed, the parent offered no usable scheme, or it
+	// went by NOTIFY, which the parent has yet to act on -- and
+	// no compare has found the parent in step since: the parent may lack
+	// changes the zone has made. A stored change is then queued as a compare
+	// instead of being sent as a difference (delegationSyncLanes.startsAtOnce).
+	// Cleared only by what covers all a stored difference assumes
+	// (noteDelegationSyncInStep): a compare that found the parent in step, or a
+	// send of the whole delegation that the parent said it applied (UPDATE or
+	// API). That is an explicit sync's compare of NS, glue and DS, complete,
+	// in step or followed by such a send of its difference; a proxy compare
+	// the same way; or a proxy sync by UPDATE or API, which sends the whole
+	// delegation (replace form) or the difference from a complete compare
+	// (delta form). Not by a stored change's or a refresh sync's send, which
+	// carry a part, nor by a refresh's compare, which reads no DS, nor by a
+	// compare while a rollover owns the DS, nor by a NOTIFY, which the parent
+	// has yet to act on.
+	delegationOutOfStep atomic.Bool
 	// childRefreshNSGlueChanged is what the child-mode pre-refresh hook saw:
 	// the incoming zone's NS or glue differs from the served zone's. Consumed
 	// and cleared by the post-refresh hook (delsync_refresh.go). Guarded by mu.
@@ -325,10 +374,65 @@ type ZoneData struct {
 	// wsSignalSynth stages the synthesized-transport-signal fallback map for the
 	// next publish (see zoneSnapshot.signalSynth). Seeded from the published
 	// snapshot in ensureWorkingSet so unrelated publishes preserve it.
-	wsSignalSynth  map[string]*core.RRset
-	publishCadence time.Duration
-	publishQueued  bool
-	publishUrgent  bool
+	wsSignalSynth map[string]*core.RRset
+	// signalStored is what the transport-signal pass itself stored as zone
+	// content: canonical "_dns.<ns>" owner -> signalDigest of the SVCB
+	// records it staged, the last first, then those it staged there before
+	// (transport_signal_stored.go). A stored signal is zone content like any other, so
+	// this is how a later run of the pass tells its own output from an
+	// operator's RRset, which it leaves alone. Written through to the KeyDB
+	// (TransportSignalStored), so a stored signal that comes back as content
+	// after a restart is still known as the pass's own. Guarded by
+	// signalStoredMu, not mu: a refresh reads it without mu
+	// (CollectDynamicRRs).
+	signalStoredMu sync.Mutex
+	signalStored   map[string][]string
+	// signalUnrecorded holds, per owner, the digests of signals the pass
+	// stored that the KeyDB did not take: the record could not be read, and
+	// the prepend that stands in for the write failed too. They are the
+	// pass's own in this process (signalStoredByPass), and the next store
+	// that reads the KeyDB's record puts them ahead of it. Guarded by
+	// signalStoredMu.
+	signalUnrecorded map[string][]string
+	// signalOnDisk holds, per owner the pass stored at in this process or
+	// the record held when the zone file was last adopted, the digest of the
+	// pass's signal the zone file holds there, "" for none
+	// (signalOnDiskDigest, noteZoneFileAdopted, noteZoneFileWritten). Every
+	// store keeps it in the record. Guarded by signalStoredMu.
+	signalOnDisk map[string]string
+	// signalOnDiskPrev holds, per owner, the digests of the pass's signals
+	// that zone files held which writes replaced with a rename not yet on
+	// disk: a crash can bring one back. Every store keeps them in the
+	// record until a write whose rename is on disk (noteZoneFileWritten).
+	// Guarded by signalStoredMu.
+	signalOnDiskPrev map[string][]string
+	// zoneFileMu is held across each rename of the zone's file into place
+	// and noteZoneFileWritten for it, so that what the record keeps for the
+	// zone file follows the renames in their order.
+	zoneFileMu sync.Mutex
+	// signalWriting holds, per write of the zone's own file in progress,
+	// the digest of the pass's signal at each owner of signalOnDisk in the
+	// snapshot being written (holdSignalsWritten). Every store keeps them
+	// in the record until the write ends, so that the record still knows
+	// the signal the file comes to hold when noteZoneFileWritten looks.
+	// Guarded by signalStoredMu.
+	signalWriting    map[uint64]map[string]string
+	signalWritingSeq uint64
+	// signalJournaled holds, per owner, the pass's signals a replay of the
+	// zone's journal can yield there, each with the serial of the newest
+	// journal delta that set it (noteSignalsJournaled). Every store keeps
+	// them in the record until a zone write drops those deltas
+	// (noteJournalDropped). Guarded by signalStoredMu.
+	signalJournaled map[string][]signalJournalPin
+	// signalPassRetired is set when the zone is being removed
+	// (RemoveDynamicZone): the transport-signal pass then stores nothing and
+	// records nothing, so that no record of a removed zone outlives the
+	// delete of its records, and a release is refused (releaseSignal).
+	// Guarded by mu, which the pass and a release hold for their whole run.
+	signalPassRetired bool
+	publishCadence    time.Duration
+	publishQueued     bool
+	publishUrgent     bool
 	// tx is the zone's transactions: the publish hold, and what a zone created
 	// held remembers about its first content. See zone_tx.go. Guarded by mu.
 	tx zoneTxState
@@ -534,6 +638,11 @@ type ZoneData struct {
 	// after executing them. Protected by zd.mu.
 	OnFirstLoad []func(*ZoneData)
 
+	// zoneSyncSetup is the delegation sync setup that a zone created at run
+	// time owes after its first load (registerZoneSyncSetup), or nil. Set once,
+	// while the ZoneData is still private; its done flag is atomic.
+	zoneSyncSetup *owedZoneSyncSetup
+
 	// OnZonePreRefresh callbacks run BEFORE the hard flip in FetchFromFile/FetchFromUpstream.
 	// They receive both old (zd, current, still served) and new (new_zd, incoming, not yet served)
 	// zone data. Used for: analysis (compare old vs new for HSYNC/DNSKEY/delegation changes),
@@ -560,6 +669,18 @@ type ZoneData struct {
 	// childSyncProxy is the last advertisement reconcile's outcome
 	// (childsync_proxy.go); protected by zd.mu.
 	childSyncProxy *ChildSyncProxyStatus
+	// relayCopyUnconfirmed: a tdns-agent relay serves a copy no installed
+	// transfer has replaced yet (relayCopyNeedsTransfer): the one it adopted
+	// at first bind, or the one it wrote itself before an options change ended
+	// its origination. Atomic: the refresh engine sets it on that change
+	// while a refresh of the zone may be reading it.
+	relayCopyUnconfirmed atomic.Bool
+	// relayCopyMarks counts the marks markRelayCopyUnconfirmedLocked made. A
+	// refresh clears relayCopyUnconfirmed only if the count has not moved
+	// since it began: one that began before a mark can still carry what the
+	// zone wrote itself (an IXFR applied to its own copy, dynamic records
+	// collected under the old options).
+	relayCopyMarks atomic.Uint64
 }
 
 // Lock and Unlock expose the mutex for code that moves to
@@ -689,6 +810,12 @@ type ZoneConf struct {
 	// options, so this is how a listing shows it.
 	AddTransportSignalSource string `yaml:"-"`
 	Template                 string `yaml:"template" mapstructure:"template"`
+	// InlineTsigKey is written by the daemon in the dynamic config file only:
+	// the inline TSIG key a template-driven dynamic primary was added with,
+	// re-applied to the template's keyless downstreams at every expansion
+	// (see ZoneData.InlineTsigKey). Never copied from a template, and
+	// meaningless in the static config.
+	InlineTsigKey string `yaml:"inline-tsig-key,omitempty" mapstructure:"inline-tsig-key"`
 	// DynamicZones marks a TEMPLATE as instantiable via the dynamic-zones API
 	// (zone add --type primary --template <name>). It is the per-template
 	// opt-in gate: an API client can only pick among operator-blessed
@@ -1169,14 +1296,25 @@ type DelegationSyncStatus struct {
 	// slice, so the flag travels with the field and must be read first.
 	NewDSKnown bool `json:"-"`
 	// Unread names what the analysis asked the parent (or the keystore) and
-	// got no answer to: "<ns> A", "<ns> AAAA", "DS", "DS intent". InSync says
+	// got no answer to: "<ns> A", "<ns> AAAA", "DS", "DS intent"; or the
+	// zone's own glue that could not be read: "<ns> A (child)". InSync says
 	// nothing about those, so an analysis with Unread set must not be taken as
 	// the parent in step. Deliberate absences of opinion -- a rollover owning
 	// the DS, keys tdns does not manage -- are not reads and are not listed.
-	Unread       []string `json:",omitempty"`
-	Error        bool
-	ErrorMsg     string
-	UpdateResult UpdateResult // Experimental
+	Unread []string `json:",omitempty"`
+	// dsCompared says the analysis compared the parent's DS with the zone's
+	// (AnalyseZoneDelegation), where it was asked to: not while a rollover
+	// owns the DS. Only such a compare may say the parent holds all a stored
+	// difference assumes (noteDelegationSyncInStep). Unread says whether the
+	// DS read itself succeeded.
+	dsCompared bool
+	// noUsableScheme says the explicit sync found a difference and sent
+	// nothing, because the parent offers no usable scheme: there is nothing
+	// to retry it through (runExplicitSyncWith).
+	noUsableScheme bool
+	Error          bool
+	ErrorMsg       string
+	UpdateResult   UpdateResult // Experimental
 	// Complete new delegation data for replace mode
 	NewNS   []dns.RR `json:"-"`
 	NewA    []dns.RR `json:"-"`
@@ -1231,6 +1369,9 @@ type UpstreamSerial struct {
 	Addr   string
 	Serial uint32
 	Err    string
+	// Warning is set when the probe took this primary's TLSA record without
+	// DNSSEC validation (tls-auth: dane in lab mode): TLSANotValidatedWarning.
+	Warning string `json:",omitempty"`
 }
 
 type ZoneRefresher struct {
@@ -1260,6 +1401,14 @@ type ZoneRefresher struct {
 	// ZoneData built by the RefreshEngine (copied to zd.Template), so a later
 	// persist re-serializes it. Empty for template-less zones.
 	Template string
+	// InlineTsigKey propagates a template-driven dynamic primary's inline
+	// TSIG key name to the ZoneData built by the RefreshEngine.
+	InlineTsigKey string
+	// TemplateWarning, when set, is recorded on the zone the RefreshEngine
+	// builds as a TemplateWarning: a persisted template-driven zone whose
+	// template could not be expanded at boot still loads (without the
+	// template's outbound settings), and this is how that reaches its status.
+	TemplateWarning string
 	// PublishCadence, when non-zero, sets the zone's minimum snapshot publish
 	// interval (zd.publishCadence). Carried parsed so the RefreshEngine does
 	// not re-parse; zero means "leave the zone's default".
@@ -1371,19 +1520,20 @@ type DelegationSyncRequest struct {
 	Response     chan DelegationSyncStatus // used for API-based requests
 	// Attempt counts re-enqueues of a DELEGATION-SYNC-SETUP whose SIG(0)
 	// bootstrap was deferred because the parent's SVCB advertisement could not
-	// be looked up (errBootstrapAdvertisementLookup), and re-runs of a
-	// PROXY-SYNC or REFRESH-SYNC-DELEGATION that failed
-	// (nextDelegationSyncRetry). Zero on the first try.
+	// be looked up (errBootstrapAdvertisementLookup), and re-runs of a compare
+	// with the parent that failed (EXPLICIT-SYNC-DELEGATION,
+	// REFRESH-SYNC-DELEGATION, PROXY-UPDATE-SETUP; nextDelegationSyncRetry).
+	// Zero on the first try.
 	Attempt int
-	// FailedAt is when the PROXY-SYNC or REFRESH-SYNC-DELEGATION this request
-	// retries failed. Zero on the first try.
+	// FailedAt is when the sync this request retries failed. Zero on the first
+	// try.
 	FailedAt time.Time
 	// ReBootstrapRound counts re-enqueues of a DELEGATION-SYNC-SETUP after the
 	// parent reported the key's validation failed (errBootstrapValidationFailed),
 	// up to childReBootstrapRounds. Zero on the first try.
 	ReBootstrapRound int
-	// ProxyAnalysis is set for the PROXY-NOTIFY command: the changed-dimension
-	// set the proxy NOTIFY action keys on (parentsync-proxy).
+	// ProxyAnalysis is set for PROXY-SYNC: the changed-dimension set the proxy
+	// NOTIFY action keys on (parentsync-proxy).
 	ProxyAnalysis *ProxyDelegationAnalysis
 	// SignalTypes is set for SIGNALS-EDITED: the apex RR types (CDS, CDNSKEY,
 	// CSYNC) an operator's update changed.
