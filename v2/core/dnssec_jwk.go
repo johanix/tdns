@@ -731,10 +731,15 @@ func NewJSONWebKeyFromPublic(pub crypto.PublicKey) (*JSONWebKey, error) {
 		if p == nil || p.N == nil {
 			return nil, fmt.Errorf("%w: RSA key has no modulus", ErrJWKInvalidPublicKey)
 		}
+		// big.Int.Bytes drops the sign, so a negative modulus or exponent
+		// would export as its magnitude: a different key, without a word.
+		if p.N.Sign() <= 0 || p.E <= 0 {
+			return nil, fmt.Errorf("%w: RSA modulus and exponent must be positive", ErrJWKInvalidPublicKey)
+		}
 		k = JSONWebKey{Kty: JWKKtyRSA, N: p.N.Bytes(), E: big.NewInt(int64(p.E)).Bytes()}
 	case *ecdsa.PublicKey:
-		if p == nil || p.Curve == nil {
-			return nil, fmt.Errorf("%w: ECDSA key has no curve", ErrJWKInvalidPublicKey)
+		if p == nil || p.Curve == nil || p.X == nil || p.Y == nil {
+			return nil, fmt.Errorf("%w: ECDSA key has no curve or no coordinates", ErrJWKInvalidPublicKey)
 		}
 		crv, ok := ecCrvName(p.Curve)
 		if !ok {
@@ -815,8 +820,8 @@ func jwkFromPrivate(priv crypto.PrivateKey) (*JSONWebKey, error) {
 		k.DP, k.DQ, k.QI = pc.Dp.Bytes(), pc.Dq.Bytes(), pc.Qinv.Bytes()
 		return k, nil
 	case *ecdsa.PrivateKey:
-		if p == nil {
-			return nil, fmt.Errorf("%w: ECDSA key is nil", ErrJWKInvalidPrivateKey)
+		if p == nil || p.D == nil {
+			return nil, fmt.Errorf("%w: ECDSA key is nil or has no private scalar", ErrJWKInvalidPrivateKey)
 		}
 		k, err := NewJSONWebKeyFromPublic(&p.PublicKey)
 		if err != nil {
