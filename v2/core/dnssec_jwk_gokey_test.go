@@ -31,6 +31,16 @@ func gkRSA(t *testing.T) *rsa.PrivateKey {
 	return gkRSAKey
 }
 
+// gkECDSA is one P-256 key for the tests that need a valid public point.
+func gkECDSA(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
 // An RSA public exponent that is even is not a public key: the standard
 // library refuses to use it, so PublicKey must say so instead of handing it
 // out.
@@ -105,6 +115,44 @@ func TestNewJSONWebKeyFromIncompleteGoKeys(t *testing.T) {
 			_, err := NewJSONWebKeyFromPrivate(&rsa.PrivateKey{})
 			return err
 		}, ErrJWKRSAOth},
+		// A sign is lost in big.Int.Bytes, so a negative or zero value would
+		// export as its magnitude: e = -65537 as "AQAB", a different key.
+		{"rsa public with a negative exponent", func() error {
+			_, err := NewJSONWebKeyFromPublic(&rsa.PublicKey{N: gkRSA(t).N, E: -65537})
+			return err
+		}, ErrJWKInvalidPublicKey},
+		{"rsa public with a zero exponent", func() error {
+			_, err := NewJSONWebKeyFromPublic(&rsa.PublicKey{N: gkRSA(t).N, E: 0})
+			return err
+		}, ErrJWKInvalidPublicKey},
+		{"rsa public with a negative modulus", func() error {
+			_, err := NewJSONWebKeyFromPublic(&rsa.PublicKey{N: new(big.Int).Neg(gkRSA(t).N), E: 65537})
+			return err
+		}, ErrJWKInvalidPublicKey},
+		{"rsa public with a zero modulus", func() error {
+			_, err := NewJSONWebKeyFromPublic(&rsa.PublicKey{N: new(big.Int), E: 65537})
+			return err
+		}, ErrJWKInvalidPublicKey},
+		{"ecdsa public with a curve and no coordinates", func() error {
+			_, err := NewJSONWebKeyFromPublic(&ecdsa.PublicKey{Curve: elliptic.P256()})
+			return err
+		}, ErrJWKInvalidPublicKey},
+		{"ecdsa public without X", func() error {
+			k := gkECDSA(t)
+			_, err := NewJSONWebKeyFromPublic(&ecdsa.PublicKey{Curve: k.Curve, Y: k.Y})
+			return err
+		}, ErrJWKInvalidPublicKey},
+		{"ecdsa public without Y", func() error {
+			k := gkECDSA(t)
+			_, err := NewJSONWebKeyFromPublic(&ecdsa.PublicKey{Curve: k.Curve, X: k.X})
+			return err
+		}, ErrJWKInvalidPublicKey},
+		{"ecdsa private with a valid public point and no scalar", func() error {
+			k := *gkECDSA(t)
+			k.D = nil
+			_, err := NewJSONWebKeyFromPrivate(&k)
+			return err
+		}, ErrJWKInvalidPrivateKey},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
