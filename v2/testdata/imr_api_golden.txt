@@ -1,0 +1,1003 @@
+### bad json
+400 text/plain; charset=utf-8
+Invalid request format: invalid character 'n' looking for beginning of object key string
+
+### unknown command
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "Unknown IMR command: imr-nonesuch"
+}
+
+
+### query hit
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "Cache entry for www.example. A",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "context": "1",
+    "expiration": "<time>",
+    "expires_in": "<duration>",
+    "name": "www.example.",
+    "rcode": "NOERROR",
+    "records": [
+      "www.example.\t60\tIN\tA\t192.0.2.80"
+    ],
+    "rrtype": "A",
+    "state": "3",
+    "ttl": 60
+  }
+}
+
+
+### query negative
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "Cache entry for nx.example. A",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "context": "5",
+    "expiration": "<time>",
+    "expires_in": "<duration>",
+    "name": "nx.example.",
+    "rcode": "NXDOMAIN",
+    "rrtype": "A",
+    "state": "2",
+    "ttl": 30
+  }
+}
+
+
+### query miss
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "No cache entry for none.example. AAAA",
+  "Error": false,
+  "ErrorMsg": ""
+}
+
+
+### query miss lowercase qtype
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "No cache entry for none.example. txt",
+  "Error": false,
+  "ErrorMsg": ""
+}
+
+
+### query no qtype
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "qname and qtype are required"
+}
+
+
+### query bad qtype
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "unknown RR type: NOPE"
+}
+
+
+### query no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "IMR engine not available"
+}
+
+
+### flush
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "Flushed 2 cache entries at and below example.",
+  "Error": false,
+  "ErrorMsg": ""
+}
+
+
+### flush keep structural
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "Flushed 2 non-structural cache entries at and below example.",
+  "Error": false,
+  "ErrorMsg": ""
+}
+
+
+### flush no qname
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "qname is required"
+}
+
+
+### flush no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "IMR engine not available"
+}
+
+
+### reset
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "IMR cache reset: flushed 3 entries (root NS and glue preserved)",
+  "Error": false,
+  "ErrorMsg": ""
+}
+
+
+### reset no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "IMR engine not available"
+}
+
+
+### forward list
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "2 forward zone(s) configured",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": [
+    {
+      "zone": "fwd.example.",
+      "upstreams": [
+        {
+          "upstream": "192.0.2.1:853/dot",
+          "tls_server_name": "dns.example.net"
+        }
+      ]
+    },
+    {
+      "zone": "lab.example.",
+      "upstreams": [
+        {
+          "upstream": "192.0.2.2:853/dot",
+          "insecure": true
+        }
+      ]
+    }
+  ]
+}
+
+
+### forward status
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "2 forward zone(s) configured",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": [
+    {
+      "zone": "fwd.example.",
+      "upstreams": [
+        {
+          "upstream": "192.0.2.1:853/dot",
+          "transport": "dot",
+          "queries": 0,
+          "failures": 0
+        }
+      ]
+    },
+    {
+      "zone": "lab.example.",
+      "upstreams": [
+        {
+          "upstream": "192.0.2.2:853/dot",
+          "transport": "dot",
+          "queries": 0,
+          "failures": 0
+        }
+      ]
+    }
+  ]
+}
+
+
+### forward probe unknown zone
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "no forward zone \"nonesuch.example.\" is configured"
+}
+
+
+### forward list no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "IMR engine not available"
+}
+
+
+### stub list
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "1 stub zone(s) configured",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": [
+    {
+      "zone": "stub.example.",
+      "servers": [
+        {
+          "name": "ns.stub.example.",
+          "addrs": [
+            "192.0.2.98"
+          ],
+          "alpn": [
+            "do53"
+          ]
+        }
+      ]
+    }
+  ]
+}
+
+
+### stub status
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "1 stub zone(s) configured",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": [
+    {
+      "zone": "stub.example.",
+      "servers": [
+        {
+          "name": "ns.stub.example.",
+          "addrs": [
+            "192.0.2.98"
+          ],
+          "transports": [
+            "do53"
+          ]
+        }
+      ]
+    }
+  ]
+}
+
+
+### stub probe unknown zone
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "no stub zone \"nonesuch.example.\" is configured"
+}
+
+
+### stub status no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "IMR engine not available"
+}
+
+
+### show
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "Found 1 cache entries for identity www.example.",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": [
+    {
+      "expiration": "<time>",
+      "expires_in": "<duration>",
+      "name": "www.example.",
+      "rcode": "NOERROR",
+      "records": [
+        "www.example.\t60\tIN\tA\t192.0.2.80"
+      ],
+      "rrtype": "A",
+      "ttl": 60
+    }
+  ]
+}
+
+
+### show negative
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "Found 1 cache entries for identity nx.example.",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": [
+    {
+      "expiration": "<time>",
+      "expires_in": "<duration>",
+      "name": "nx.example.",
+      "rcode": "NXDOMAIN",
+      "rrtype": "A",
+      "ttl": 30
+    }
+  ]
+}
+
+
+### show nothing
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "Found 0 cache entries for identity none.example.",
+  "Error": false,
+  "ErrorMsg": ""
+}
+
+
+### show no id
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "id (--id) is required"
+}
+
+
+### show no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "IMR engine not available"
+}
+
+
+### dump tuning
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "IMR tuning snapshot",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "address_family": {
+      "failure_threshold": 5,
+      "probe_interval": "30s",
+      "suspect_duration": "10m0s",
+      "window_duration": "10m0s"
+    },
+    "backoff": {
+      "first_failure": "15s",
+      "jitter_fraction": 0,
+      "lame_delegation": "5m0s",
+      "max_failure": "1h0m0s",
+      "multiplier": 3,
+      "routing_failure": "1h0m0s"
+    },
+    "cache_max_ttl": 86400,
+    "cache_min_ttl": 0,
+    "discovery": {
+      "max_failures": 3,
+      "retry_after_failure": "30s",
+      "strict_wait": "2s"
+    },
+    "nsec3_max_iterations": 10,
+    "query_budget": "8s",
+    "upgrade_indirect_cache_hits": "true (legacy default)",
+    "zone_state_recheck": "30s"
+  }
+}
+
+
+### dump tuning explicit, no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "IMR tuning snapshot",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "address_family": {
+      "failure_threshold": 5,
+      "probe_interval": "30s",
+      "suspect_duration": "10m0s",
+      "window_duration": "10m0s"
+    },
+    "backoff": {
+      "first_failure": "15s",
+      "jitter_fraction": 0,
+      "lame_delegation": "5m0s",
+      "max_failure": "1h0m0s",
+      "multiplier": 3,
+      "routing_failure": "1h0m0s"
+    },
+    "cache_max_ttl": 86400,
+    "cache_min_ttl": 0,
+    "discovery": {
+      "max_failures": 3,
+      "retry_after_failure": "30s",
+      "strict_wait": "2s"
+    },
+    "nsec3_max_iterations": 10,
+    "query_budget": "8s",
+    "upgrade_indirect_cache_hits": "false (explicit)",
+    "zone_state_recheck": "30s"
+  }
+}
+
+
+### zone backoffs
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "1 zone-scoped backoffs",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": [
+    {
+      "zone": "example.",
+      "address": "192.0.2.53",
+      "transport": "do53",
+      "next_try": "<time>",
+      "remaining": "<duration>",
+      "failure_count": 1
+    }
+  ]
+}
+
+
+### zone backoffs mixed-case filter
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "1 zone-scoped backoffs",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": [
+    {
+      "zone": "example.",
+      "address": "192.0.2.53",
+      "transport": "do53",
+      "next_try": "<time>",
+      "remaining": "<duration>",
+      "failure_count": 1
+    }
+  ]
+}
+
+
+### zone backoffs no match
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "No zone-scoped backoffs for other.example.",
+  "Error": false,
+  "ErrorMsg": ""
+}
+
+
+### zone backoffs no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "IMR engine not available"
+}
+
+
+### resolve cached
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "www.example. A",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "qname": "www.example.",
+    "qtype": "A",
+    "records": [
+      "www.example.\t60\tIN\tA\t192.0.2.80"
+    ],
+    "state": "secure",
+    "validated": true
+  }
+}
+
+
+### resolve negative
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "nx.example. A",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "negative": "NXDOMAIN (negative response type 3)",
+    "qname": "nx.example.",
+    "qtype": "A",
+    "state": "insecure",
+    "validated": false
+  }
+}
+
+
+### resolve no qname
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "qname and qtype are required"
+}
+
+
+### resolve bad qtype
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "unknown RR type: NOPE"
+}
+
+
+### resolve no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "IMR engine not available"
+}
+
+
+### client stats
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "since": "<time>",
+    "clients": 2,
+    "rows": [
+      {
+        "client": "192.0.2.1",
+        "counts": {
+          "do53/udp": 1
+        },
+        "by_privacy": {
+          "none": {
+            "do53/udp": 1
+          }
+        },
+        "last_seen": {
+          "do53/udp": "<time>"
+        },
+        "last_any": "<time>",
+        "total": 1
+      },
+      {
+        "client": "198.51.100.1",
+        "counts": {
+          "do53/udp": 1
+        },
+        "by_privacy": {
+          "none": {
+            "do53/udp": 1
+          }
+        },
+        "last_seen": {
+          "do53/udp": "<time>"
+        },
+        "last_any": "<time>",
+        "total": 1
+      }
+    ],
+    "evicted_clients": 0
+  }
+}
+
+
+### client stats filtered
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "since": "<time>",
+    "clients": 2,
+    "rows": [
+      {
+        "client": "192.0.2.1",
+        "counts": {
+          "do53/udp": 1
+        },
+        "by_privacy": {
+          "none": {
+            "do53/udp": 1
+          }
+        },
+        "last_seen": {
+          "do53/udp": "<time>"
+        },
+        "last_any": "<time>",
+        "total": 1
+      }
+    ],
+    "evicted_clients": 0
+  }
+}
+
+
+### client stats bad filter
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "\"not-an-address\" is neither an address nor a prefix"
+}
+
+
+### client stats reset
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "since": "<time>",
+    "clients": 2,
+    "rows": [
+      {
+        "client": "192.0.2.1",
+        "counts": {
+          "do53/udp": 1
+        },
+        "by_privacy": {
+          "none": {
+            "do53/udp": 1
+          }
+        },
+        "last_seen": {
+          "do53/udp": "<time>"
+        },
+        "last_any": "<time>",
+        "total": 1
+      }
+    ],
+    "evicted_clients": 0,
+    "reset": true
+  }
+}
+
+
+### client stats off
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "per-client transport counters are off (imrengine.client-stats.enabled; it takes effect at restart)"
+}
+
+
+### client stats no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "per-client transport counters are off (imrengine.client-stats.enabled; it takes effect at restart)"
+}
+
+
+### auth transports by server
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "since": "<time>",
+    "servers": 15,
+    "rows": [
+      {
+        "server": "ns1.example.net.",
+        "src": "unknown",
+        "shared": true,
+        "zones": [
+          "example.net."
+        ],
+        "signal": {
+          "dot": 50,
+          "tcp": 100,
+          "udp": 100
+        },
+        "signal_source": "oots",
+        "counts": {
+          "do53/udp": 1,
+          "dot": 1
+        },
+        "by_privacy": {
+          "none": {
+            "do53/udp": 1
+          },
+          "strict": {
+            "dot": 1
+          }
+        },
+        "expected": {
+          "none": {
+            "do53": 50,
+            "dot": 50
+          },
+          "opportunistic": {
+            "dot": 100
+          },
+          "strict": {
+            "dot": 100
+          }
+        },
+        "last_used": {
+          "do53/udp": "<time>",
+          "dot": "<time>"
+        },
+        "last_any": "<time>",
+        "total": 2,
+        "failed": {
+          "doq": 1
+        },
+        "failed_total": 1,
+        "truncated": 1
+      }
+    ]
+  }
+}
+
+
+### auth transports by zone
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": {
+    "since": "<time>",
+    "zone": "stub.example.",
+    "servers": 15,
+    "rows": [
+      {
+        "server": "ns.stub.example.",
+        "src": "stub",
+        "shared": false,
+        "zones": [
+          "stub.example."
+        ],
+        "signal": {
+          "udp": 100
+        },
+        "signal_source": "config",
+        "counts": {},
+        "expected": {
+          "none": {
+            "do53": 100
+          },
+          "opportunistic": {
+            "do53": 100
+          }
+        },
+        "last_used": {},
+        "total": 0,
+        "failed_total": 0,
+        "truncated": 0
+      }
+    ]
+  }
+}
+
+
+### auth transports bad filter
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "\"bad..name\" is not a domain name"
+}
+
+
+### auth transports no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "IMR engine not available"
+}
+
+
+### transport stats zone
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "Transport stats for 1 server(s)",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": [
+    {
+      "zone": "example.net.",
+      "server": "ns1.example.net.",
+      "weights": {
+        "do53": 100,
+        "do53-tcp": 100,
+        "doh": 0,
+        "doq": 0,
+        "dot": 50
+      },
+      "used": {
+        "do53": 1,
+        "dot": 1
+      },
+      "failed": {
+        "doq": 1
+      },
+      "truncated": 1
+    }
+  ]
+}
+
+
+### transport stats suffix
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "Transport stats for 1 server(s)",
+  "Error": false,
+  "ErrorMsg": "",
+  "data": [
+    {
+      "zone": "stub.example.",
+      "server": "ns.stub.example.",
+      "weights": {
+        "do53": 100
+      },
+      "truncated": 0
+    }
+  ]
+}
+
+
+### transport stats zone no match
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "No auth servers recorded for nonesuch.",
+  "Error": false,
+  "ErrorMsg": ""
+}
+
+
+### transport stats suffix no match
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "No auth servers recorded with suffix nonesuch.",
+  "Error": false,
+  "ErrorMsg": ""
+}
+
+
+### transport stats no imr
+200 application/json
+{
+  "Status": "",
+  "Time": "<time>",
+  "Msg": "",
+  "Error": true,
+  "ErrorMsg": "IMR engine not available"
+}
+
+
