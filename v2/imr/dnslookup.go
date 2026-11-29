@@ -570,14 +570,8 @@ type passTuple struct {
 }
 
 // anotherPassSelectedHook, when set, runs in anotherPassAfter after the pass's
-// first selection, before the target lookups are looked at again: tests end
-// or allow a lookup there.
+// first selection, before it waits: tests end or allow a lookup there.
 var anotherPassSelectedHook func()
-
-// anotherPassWaitHook, when set, runs in anotherPassAfter when its wait
-// begins, once the running target lookups are collected and no tuple is
-// usable: tests end a lookup there, so that the wait is what sees it.
-var anotherPassWaitHook func()
 
 // anotherPassAfter decides whether a pass of the query loop that ran out of
 // tuples without an answer is worth another, given the tuples it tried, and
@@ -591,18 +585,23 @@ var anotherPassWaitHook func()
 // running, whose addresses are tuples the pass never had. No tuple left at
 // all: every one it tried went into backoff, and a server without a signal
 // may have nothing else yet. It then waits, within the query's budget, until
-// an untried tuple appears: for the running lookups of the redirect targets
-// the servers' signals send a transport the query may use to
-// (targetLookupWatch), and, unless tried tuples are left, for the signals of
-// the servers that have an address and none, the two side by side
-// (awaitTargetsAndSignals). A query held to the default
+// an untried tuple appears (awaitLookups): for the running lookups of the
+// redirect targets the servers' signals send a transport the query may use
+// to (targetLookupsRunning), and, unless tried tuples are left, for the
+// signals of the servers that have an address and none, the two in one wait,
+// so that neither spends the other's time. A query held to the default
 // endpoints (withDefaultEndpoints), as a target's own address lookup is,
-// never dials a target, and waits for none. A transport
-// redirected to a target whose addresses are still being looked up goes to
-// its default endpoint, the nameserver's own address, which may not serve
-// it; once that attempt has failed, the target is the one thing left, and the
-// first strict query to a cold target used to fail although its addresses
-// came in a moment later.
+// never dials a target, and waits for none. A transport redirected to a
+// target whose addresses are still being looked up goes to its default
+// endpoint, the nameserver's own address, which may not serve it; once that
+// attempt has failed, the target is the one thing left, and the first strict
+// query to a cold target used to fail although its addresses came in a
+// moment later.
+//
+// The wait selects again each time a lookup ends, and before it first
+// waits: a target's retry mark may have run out since the first selection,
+// and a selection starts the lookup of such a target itself, which the wait
+// then takes on.
 //
 // The next pass uses the selection made here rather than selecting again:
 // selecting reserves a suspect family's probe tuple (ShouldProbe), and a
@@ -625,37 +624,11 @@ func (imr *Imr) anotherPassAfter(ctx context.Context, budget *signalWaitBudget, 
 		sel.zoneName, sel.zone, sel.tuples = imr.selectServerTuples(ctx, qname, qtype, serverMap, privacy, false, skip)
 		return len(sel.tuples) > 0
 	}
-	// Where the target lookups stand is read before the first selection,
-	// so that one ending after it shows (targetLookupWatch).
-	var watch func() (map[string]<-chan struct{}, bool)
-	if !defaultEndpointsOnly(ctx) {
-		watch = imr.targetLookupWatch(serverMap, qname, privacy)
-		watch()
-	}
 	if untried() {
 		return &sel
 	}
 	if anotherPassSelectedHook != nil {
 		anotherPassSelectedHook()
-	}
-	// The running target lookups are collected, to be waited for, and the
-	// selection made again: a target's retry mark may have run out since the
-	// last one, and a selection starts the lookup of such a target itself.
-	// It is made again for as long as a lookup has ended since the selection
-	// before, whose tuples that selection may not have seen.
-	targets := map[string]<-chan struct{}{}
-	for reselected := false; watch != nil; reselected = true {
-		running, ended := watch()
-		maps.Copy(targets, running)
-		if reselected && !ended {
-			break
-		}
-		if untried() {
-			return &sel
-		}
-	}
-	if triedLeft && len(targets) == 0 {
-		return nil
 	}
 	unsignalled := map[string]*cache.AuthServer{}
 	if !triedLeft {
@@ -665,66 +638,17 @@ func (imr *Imr) anotherPassAfter(ctx context.Context, budget *signalWaitBudget, 
 			}
 		}
 	}
-	if len(unsignalled) == 0 && len(targets) == 0 {
-		return nil
-	}
+	targets := !defaultEndpointsOnly(ctx)
 	if budget.run(ctx, imr.strictWait(), func(wctx context.Context) bool {
-		if anotherPassWaitHook != nil {
-			anotherPassWaitHook()
-		}
-		switch {
-		case len(targets) > 0 && len(unsignalled) > 0:
-			return imr.awaitTargetsAndSignals(wctx, targets, watch, unsignalled, untried)
-		case len(targets) > 0:
-			return awaitTargetLookups(wctx, targets, watch, untried)
-		default:
-			return imr.awaitTransportSignalsUntil(wctx, unsignalled, transportQueryReasonNoUsableTransport, untried)
-		}
+		signals := imr.startSignalWaits(wctx, unsignalled, transportQueryReasonNoUsableTransport)
+		return imr.awaitLookups(wctx, func() bool {
+			busy := signals.running()
+			return (targets && imr.targetLookupsRunning(serverMap, qname, privacy)) || busy
+		}, untried)
 	}) {
 		return &sel
 	}
 	return nil
-}
-
-// awaitTargetsAndSignals waits for the target lookups in targets
-// (awaitTargetLookups) and the signals of the servers in unsignalled
-// (awaitTransportSignalsUntil) side by side, both within ctx, so that neither
-// spends the other's time: a target lookup that runs to its own deadline
-// would otherwise leave a signal wait made after it no time at all, and a
-// signal lookup it starts would never be waited for. The first wait that
-// ready says yes to ends the other. ready is asked by one wait at a time, and
-// once it has said yes it is not asked again: the selection it made stands.
-func (imr *Imr) awaitTargetsAndSignals(ctx context.Context, targets map[string]<-chan struct{}, watch func() (map[string]<-chan struct{}, bool), unsignalled map[string]*cache.AuthServer, ready func() bool) bool {
-	var mu sync.Mutex
-	found := false
-	readyOnce := func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		if !found {
-			found = ready()
-		}
-		return found
-	}
-	wctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		if awaitTargetLookups(wctx, targets, watch, readyOnce) {
-			cancel()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		if imr.awaitTransportSignalsUntil(wctx, unsignalled, transportQueryReasonNoUsableTransport, readyOnce) {
-			cancel()
-		}
-	}()
-	wg.Wait()
-	mu.Lock()
-	defer mu.Unlock()
-	return found
 }
 
 // attemptSelection is what selection decided for an attempt, which tryServer
@@ -1714,9 +1638,9 @@ type svcbSignalSet struct {
 	// when it was read (decideAdditionalPath, followLookupAlias). It is what
 	// the alias delegates the signal to.
 	final *svcbSignalSet
-	// hop is the lookup of the hop followLookupAlias stopped at, the cache
-	// not holding it, when that lookup is in flight.
-	hop *hopWait
+	// hop is the hop followLookupAlias stopped at, the cache not holding
+	// it, when its lookup is in flight.
+	hop string
 }
 
 // add collects one SVCB of the set's RRset. All three paths a signal arrives
@@ -2899,9 +2823,9 @@ type rrsetInstall struct {
 	// RRset its alias path ends at. Each server took it, or kept what it held
 	// where the guard said so.
 	signal bool
-	// hop is the lookup of the alias hop the RRset's path stopped at, when
-	// one is in flight: once it ends, the alias may lead to a signal.
-	hop *hopWait
+	// hop is the alias hop the RRset's path stopped at, when its lookup is
+	// in flight: once it ends, the alias may lead to a signal.
+	hop string
 }
 
 // installTransportRRset installs the transport signal rrset, an answer for

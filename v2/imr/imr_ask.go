@@ -77,9 +77,7 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 	// probes and the original question share it.
 	ctx, budget := signalWaitBudgetFor(ctx)
 	if privacy == edns0.PrivacyStrict && !hasStrictCandidate(serverMap, qname) &&
-		!budget.run(ctx, imr.strictWait(), func(wctx context.Context) bool {
-			return imr.awaitTransportSignals(wctx, qname, serverMap)
-		}) {
+		!imr.awaitTransportSignals(ctx, qname, serverMap) {
 		zoneName, _, _ := imr.Cache.FindClosestKnownZoneFor(qname, qtype)
 		return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53,
 			privacyUnavailable(zoneName, "no servers have encrypted transports available (zone=%s)", zoneName)

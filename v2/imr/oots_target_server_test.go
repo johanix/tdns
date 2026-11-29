@@ -433,12 +433,8 @@ func TestAFamilyThatRunsOutIsLookedUpAgain(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the target was not looked up again after its A records ran out")
 	}
-	if ch := imr.endpointAddrs.inflight(dotTarget); ch != nil {
-		select {
-		case <-ch:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the lookup did not end")
-		}
+	if !waitTargetLookupEnded(&imr.endpointAddrs, dotTarget, 2*time.Second) {
+		t.Fatal("the lookup did not end")
 	}
 	if _, addrs, ok, stale := imr.endpointAddrs.get(dotTarget, time.Now()); !ok || len(addrs) != 2 || stale {
 		t.Errorf("after the lookup: %v known %v stale %v, want both families live", addrs, ok, stale)
@@ -698,13 +694,13 @@ func TestADefaultEndpointsQueryDoesNotWaitForTargets(t *testing.T) {
 }
 
 // watchForWait reports whether anotherPassAfter's wait began
-// (anotherPassWaitHook).
+// (testHookLookupWaitBegins).
 func watchForWait(t *testing.T) *atomic.Bool {
 	t.Helper()
 	var waited atomic.Bool
-	saved := anotherPassWaitHook
-	anotherPassWaitHook = func() { waited.Store(true) }
-	t.Cleanup(func() { anotherPassWaitHook = saved })
+	saved := testHookLookupWaitBegins
+	testHookLookupWaitBegins = func() { waited.Store(true) }
+	t.Cleanup(func() { testHookLookupWaitBegins = saved })
 	return &waited
 }
 
@@ -730,7 +726,7 @@ func TestAStrictPassDoesNotWaitForAUdpTarget(t *testing.T) {
 	}
 	t.Cleanup(func() { endpointAddrLookupHook = saved })
 	imr.startEndpointLookup(udpTarget)
-	if imr.endpointAddrs.inflight(udpTarget) == nil {
+	if !imr.endpointAddrs.running(udpTarget) {
 		t.Fatal("setup: the udp target's lookup is not running")
 	}
 	serverMap := map[string]*cache.AuthServer{pathNS: server}
@@ -770,8 +766,8 @@ func TestTheWaitTakesOnALookupItsReadinessCheckStarted(t *testing.T) {
 	imr.endpointAddrs.finish(targetB, nil, time.Now(), nil) // B failed a moment ago
 	imr.startEndpointLookup(targetA)
 	var once sync.Once
-	savedWait := anotherPassWaitHook
-	anotherPassWaitHook = func() {
+	savedWait := testHookLookupWaitBegins
+	testHookLookupWaitBegins = func() {
 		once.Do(func() {
 			// B's retry mark runs out, and A's lookup ends.
 			imr.endpointAddrs.mu.Lock()
@@ -781,7 +777,7 @@ func TestTheWaitTakesOnALookupItsReadinessCheckStarted(t *testing.T) {
 		})
 	}
 	t.Cleanup(func() {
-		anotherPassWaitHook = savedWait
+		testHookLookupWaitBegins = savedWait
 		once.Do(func() { close(releaseA) })
 	})
 	serverMap := map[string]*cache.AuthServer{"ns1.example.": ns1, "ns2.example.": ns2}
@@ -850,8 +846,7 @@ func TestARefreshOfOneFamilyLeavesAFailedOneToItsRetry(t *testing.T) {
 
 	imr.endpointAddrs.finishLookup(dotTarget, first, failedAt, nil)
 
-	// The lookup is held until the test has its completion channel: one
-	// that ended first would leave no channel to take.
+	// The lookup is held until the test has seen it running.
 	looked := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -864,8 +859,7 @@ func TestARefreshOfOneFamilyLeavesAFailedOneToItsRetry(t *testing.T) {
 	}
 	t.Cleanup(func() { endpointAddrLookupHook = saved })
 	imr.startEndpointLookup(dotTarget)
-	running := imr.endpointAddrs.inflight(dotTarget)
-	if running == nil {
+	if !imr.endpointAddrs.running(dotTarget) {
 		t.Fatal("the refresh was not started")
 	}
 	releaseOnce.Do(func() { close(release) })
@@ -874,9 +868,7 @@ func TestARefreshOfOneFamilyLeavesAFailedOneToItsRetry(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the refresh never queried")
 	}
-	select {
-	case <-running:
-	case <-time.After(5 * time.Second):
+	if !waitTargetLookupEnded(&imr.endpointAddrs, dotTarget, 5*time.Second) {
 		t.Fatal("the refresh never ended")
 	}
 	imr.endpointAddrs.mu.Lock()
@@ -941,17 +933,34 @@ func TestAnAttemptWhoseFamilyTurnedSuspectIsNotMade(t *testing.T) {
 	}
 }
 
+// waitTargetLookupEnded waits until no lookup of target is running in tr,
+// and reports whether that happened within d.
+func waitTargetLookupEnded(tr *endpointAddrTracker, target string, d time.Duration) bool {
+	deadline := time.After(d)
+	for {
+		ends := tr.ends.Next()
+		if !tr.running(target) {
+			return true
+		}
+		select {
+		case <-ends:
+		case <-deadline:
+			return false
+		}
+	}
+}
+
 // releaseOnWait has anotherPassAfter close release when its wait begins
-// (anotherPassWaitHook), so that a lookup held on release ends only once the
+// (testHookLookupWaitBegins), so that a lookup held on release ends only once the
 // pass has collected it and found no tuple usable. release is closed at the
 // end of the test if the wait never began.
 func releaseOnWait(t *testing.T, release chan struct{}) {
 	t.Helper()
 	var once sync.Once
-	saved := anotherPassWaitHook
-	anotherPassWaitHook = func() { once.Do(func() { close(release) }) }
+	saved := testHookLookupWaitBegins
+	testHookLookupWaitBegins = func() { once.Do(func() { close(release) }) }
 	t.Cleanup(func() {
-		anotherPassWaitHook = saved
+		testHookLookupWaitBegins = saved
 		once.Do(func() { close(release) })
 	})
 }

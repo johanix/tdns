@@ -369,17 +369,17 @@ func TestEndpointAddrTracker(t *testing.T) {
 	if !began(tr.begin(dotTarget, now)) || began(tr.begin(dotTarget, now)) {
 		t.Fatal("begin: want one lookup in flight")
 	}
-	running := tr.inflight(dotTarget)
-	if running == nil {
+	ends := tr.ends.Next()
+	if !tr.running(dotTarget) {
 		t.Fatal("no running lookup to wait for")
 	}
 	tr.finish(dotTarget, nil, now, nil)
 	select {
-	case <-running:
+	case <-ends:
 	default:
-		t.Error("finish did not end the running lookup")
+		t.Error("finish did not tell its waiters the lookup ended")
 	}
-	if tr.inflight(dotTarget) != nil {
+	if tr.running(dotTarget) {
 		t.Error("a lookup still running after finish")
 	}
 	if began(tr.begin(dotTarget, now.Add(endpointAddrRetry/2))) {
