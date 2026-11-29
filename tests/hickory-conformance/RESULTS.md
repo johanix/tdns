@@ -27,8 +27,8 @@ sandbox, passes all 16 that tdns-imr fails.
 |---|---|---|
 | `rfc8906::extended::test_8_2_2`, `_8_2_5`, `_8_2_6`, `_8_2_9` (4) | A query with EDNS version 1 is answered normally (NOERROR). RFC 6891 §6.1.3: a responder that does not implement the version MUST answer BADVERS, with an OPT of the version it does implement. tdns has no BADVERS handling anywhere. | **tdns-imr bug** |
 | `regression::unresolvable_ns_returns_servfail`, `rfc1035::truncation::*` (2), `scenarios::no_soa::no_soa`, `scenarios::packet_loss::packet_loss_udp`, `dnssec::scenarios::no_soa::no_soa_insecure` (6) | These tests start the resolver *before* the root server. tdns-imr opens its listeners only after priming succeeds; priming retries at 5 s and 10 s, and dns-test gives up waiting after 10 s. With `imrengine.testing.priming: false` (an experiment, not in the template) 2 of the 6 pass, and the other 4 return SERVFAIL: the root trust-anchor probe at start-up got "connection refused" from the not-yet-running root, which puts the only root server into backoff (15 s), and then `prioritizeServers` finds "no usable (server, addr, transport) tuples" and sends nothing. | **tdns-imr behaviour**: listeners wait for priming (as under Deckard, S4); a zone whose servers are all backed off gets no query at all |
-| `dnssec::scenarios::ede::dnskey_missing` | SERVFAIL as expected, but EDE 5 (DNSSEC Indeterminate); the test expects 6 (DNSSEC Bogus). The parent has a DS and the child serves no DNSKEY that matches it: RFC 4035 §4.3 calls that Bogus, Indeterminate is for when no trust anchor covers the name. | **tdns-imr: EDE code** |
-| `dnssec::scenarios::ede::rrsigs_missing`, `ede::unsupported_dnskey_algorithm` (2) | SERVFAIL as expected, with EDE 6 (Bogus) where the test expects the more specific 10 (RRSIGs Missing) and 1 (Unsupported DNSKEY Algorithm). | **tdns-imr: EDE precision** |
+| `dnssec::scenarios::ede::dnskey_missing` | The zone's ZSK is removed from its DNSKEY RRset, so the answer's RRSIG names a key that is not there. SERVFAIL as expected, but EDE 5 (DNSSEC Indeterminate); the test expects 6 (DNSSEC Bogus). There is a trust anchor and an intact chain down to the zone: RFC 4035 §4.3 calls a failure there Bogus, Indeterminate is for a name no trust anchor covers. | **tdns-imr: EDE code** |
+| `dnssec::scenarios::ede::rrsigs_missing`, `ede::unsupported_dnskey_algorithm` (2) | The RRSIG over the answer is removed, or claims algorithm 1. SERVFAIL as expected, with EDE 6 (Bogus) where the test expects the more specific 10 (RRSIGs Missing) and 1 (Unsupported DNSKEY Algorithm). | **tdns-imr: EDE precision** |
 | `rfc4035::section_3::section_3_1::section_3_1_4::on_clients_ds_query_it_queries_the_parent_zone` | With an empty cache and QNAME minimisation off, tdns-imr sends `DS hickory-dns.testing.` to the root, which refers it to `testing.`; the test fails on the first DS query it sees not going to `testing.`'s server. RFC 4035 §3.1.4.1 asks that DS queries go to the parent, not the child, and the root is an ancestor doing ordinary referral. **Passes with `qname-minimisation` on.** | Test stricter than the RFC |
 | `rfc8906::basic::test_8_1_4_unknown_opcodes`, `test_unknown_opcode_with_query` (2) | NOTIMP to an unknown opcode with RD copied from the query (miekg/dns's default accept function). RFC 1035 §4.1.1 says RD is copied into the response. Unbound does the same and the test exempts Unbound; Hickory does too and the test is `#[ignore]`d for it. | Expected difference |
 
@@ -36,8 +36,11 @@ The same EDE 5 shows in eight more tests that pass, because they check only
 for SERVFAIL: `bogus::ds_bad_tag`, `ds_bad_key_algo`, `ds_wrong_name`,
 `no_rrsig_ksk`, `no_rrsig_dnskey::query_other_record`,
 `bogus_zone_plus_ds_covered_dnskey`, `bogus_zone_plus_trust_anchor_dnskey`,
-and the forwarder's `bogus::wrong_key`. In each the delegation is signed and
-the child's keys do not match it, so the code should be 6 (or 9/10), not 5.
+and the forwarder's `bogus::wrong_key`. In each the zone's DNSKEY RRset
+cannot be authenticated from the DS or trust anchor above it (a DS whose tag,
+algorithm or owner does not match, a DNSKEY RRset not signed by the key the
+DS names, another party's keys), which RFC 4035 §4.3 calls Bogus: the code
+should be 6 (or 9/10), not 5.
 
 ### What the run showed besides failures
 
