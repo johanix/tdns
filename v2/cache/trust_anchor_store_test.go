@@ -128,6 +128,11 @@ func TestKeyMatchesDS(t *testing.T) {
 	if KeyMatchesDS(k, &otherTag) {
 		t.Error("a DS with another key tag matches")
 	}
+	otherDigest := *ds
+	otherDigest.Digest = strings.Repeat("0", len(ds.Digest))
+	if KeyMatchesDS(k, &otherDigest) {
+		t.Error("a DS with another digest matches")
+	}
 	notZone := *k
 	notZone.Flags = 0
 	if KeyMatchesDS(&notZone, notZone.ToDS(dns.SHA256)) {

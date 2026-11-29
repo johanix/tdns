@@ -50,8 +50,8 @@ func (imr *Imr) InstallSVCBSignal(server *cache.AuthServer, svcbs []*dns.SVCB) b
 	return installed
 }
 
-// SetUpTrustAnchors runs the trust-anchor set-up Start runs in the
-// background, for the anchors in ic, and returns its error.
+// SetUpTrustAnchors runs the trust-anchor set-up New and Start run, for the
+// anchors in ic, and returns its error.
 func (imr *Imr) SetUpTrustAnchors(ctx context.Context, ic Config) error {
 	return imr.initializeImrTrustAnchors(ctx, ic)
 }

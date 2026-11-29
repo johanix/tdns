@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -83,9 +85,11 @@ type Imr struct {
 	// and several collapse into one wake-up. Made on first use (rootWakeCh).
 	rootWake     chan struct{}
 	rootWakeOnce sync.Once
-	// anchorNotice says once which root anchor an anchorless config gets
-	// (parseTrustAnchorsFromConfig): New and Start both read the anchors.
-	anchorNotice sync.Once
+	// anchors are the trust anchors New read from the config, and anchorsErr
+	// why it could not (loadConfiguredTrustAnchors); Start activates them
+	// (activateTrustAnchors).
+	anchors    trustAnchors
+	anchorsErr error
 	// anchorKeysFetch replaces the network fetch of an anchor zone's DNSKEY
 	// RRset (fetchAnchorKeys). Tests only: nil in every real resolver.
 	anchorKeysFetch func(ctx context.Context, anchorName string) (*core.RRset, map[string]*cache.AuthServer, string, error)
@@ -442,7 +446,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	// logged "NS RRset failed to validate for trust anchor zone" -- until that
 	// cached verdict expired. Only the offline half here; fetching and
 	// validating the anchored zones' DNSKEYs still needs the primed cache and
-	// stays in initializeImrTrustAnchors.
+	// is Start's (activateTrustAnchors).
 	imr.loadConfiguredTrustAnchors(ic)
 
 	// Priming is the network's, and Start's (primeRetrying). Here only what
@@ -543,7 +547,7 @@ func (imr *Imr) Start(ctx context.Context) {
 		// New): a query that arrives first has its DNSKEY RRset fetched and
 		// validated against them on demand.
 		go func(ctx context.Context) {
-			if err := imr.initializeImrTrustAnchors(ctx, imr.bootConf); err != nil {
+			if err := imr.activateTrustAnchors(ctx, imr.bootConf); err != nil {
 				imr.lgImr().Warn("trust anchor initialization failed", "err", err)
 			}
 		}(ctx)
@@ -2115,110 +2119,125 @@ func appendSOAFromMsg(r *dns.Msg, msgoptions *edns0.MsgOptions, m *dns.Msg) {
 	}
 }
 
-// parseTrustAnchorsFromConfig parses trust anchors from config and file into maps keyed by zone name.
-// Returns maps of DS and DNSKEY trust anchors.
+// trustAnchors is a set of trust anchors grouped by zone: the DS and DNSKEY
+// records that anchor each zone, under its canonical name (anchorZone). The
+// caches fold case, so one zone spelled in two ways is one group.
+type trustAnchors struct {
+	ds   map[string][]*dns.DS
+	keys map[string][]*dns.DNSKEY
+}
+
+func newTrustAnchors() trustAnchors {
+	return trustAnchors{ds: map[string][]*dns.DS{}, keys: map[string][]*dns.DNSKEY{}}
+}
+
+// add files each record under the zone it anchors.
+func (ta trustAnchors) add(dss []*dns.DS, keys []*dns.DNSKEY) {
+	for _, ds := range dss {
+		name := anchorZone(ds.Hdr.Name)
+		ta.ds[name] = append(ta.ds[name], ds)
+	}
+	for _, k := range keys {
+		name := anchorZone(k.Hdr.Name)
+		ta.keys[name] = append(ta.keys[name], k)
+	}
+}
+
+func (ta trustAnchors) empty() bool { return len(ta.ds) == 0 && len(ta.keys) == 0 }
+
+// zones lists the anchored zones, the root first and the others sorted.
+func (ta trustAnchors) zones() []string {
+	names := slices.Collect(maps.Keys(ta.ds))
+	for name := range ta.keys {
+		if _, dup := ta.ds[name]; !dup {
+			names = append(names, name)
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		return names[j] != "." && (names[i] == "." || names[i] < names[j])
+	})
+	return names
+}
+
+// parseTrustAnchorsFromConfig reads the trust anchors ic configures.
 //
 // trust-anchor-ds and trust-anchor-dnskey may each hold several records, one
 // per line (a YAML block scalar), and trust-anchor-file any number. When the
 // config names no anchor at all, the compiled-in IANA root anchor is used if
 // the root is the IANA root as far as the config can tell (RootAnchorFallback).
 // Where the config may lead to another root (a root-hints file, a forward or a
-// stub for "."), nothing is returned: initializeImrTrustAnchors decides, from
-// the keys that root serves (rootAnchorByProbe).
+// stub for "."), nothing is returned: activateTrustAnchors decides, from the
+// keys that root serves (rootAnchorByProbe).
 //
-// New (loadConfiguredTrustAnchors) and Start (initializeImrTrustAnchors)
-// both read the anchors through here, so they cannot disagree about them.
-func (imr *Imr) parseTrustAnchorsFromConfig(ic Config) (map[string][]*dns.DS, map[string][]*dns.DNSKEY, error) {
-	dsByName := map[string][]*dns.DS{}
-	dnskeysByName := map[string][]*dns.DNSKEY{}
-
-	taDS := strings.TrimSpace(ic.TrustAnchorDS)
-	taDNSKEY := strings.TrimSpace(ic.TrustAnchorDNSKEY)
-	taFile := strings.TrimSpace(ic.TrustAnchorFile)
-
+// A resolver reads its anchors once, in New (loadConfiguredTrustAnchors), and
+// Start activates what New read.
+func (imr *Imr) parseTrustAnchorsFromConfig(ic Config) (trustAnchors, error) {
+	ta := newTrustAnchors()
 	if !ic.AnchorConfigured() {
 		use, why := ic.RootAnchorFallback()
 		if !use {
 			// Not decided here: whether the root is the IANA root is a fact
 			// about the keys it serves, not about how the config reaches it.
-			// initializeImrTrustAnchors fetches them and uses the compiled-in
+			// activateTrustAnchors fetches them and uses the compiled-in
 			// anchor if they match it (rootAnchorByProbe).
-			imr.anchorNotice.Do(func() {
-				imr.lgImr().Info("no trust anchor configured, and the root may not be the IANA root:"+
-					" the compiled-in IANA root anchor is used if the keys the root serves match it,"+
-					" which is checked once the root has been fetched", "reason", why)
-			})
-			return dsByName, dnskeysByName, nil
+			imr.lgImr().Info("no trust anchor configured, and the root may not be the IANA root:"+
+				" the compiled-in IANA root anchor is used if the keys the root serves match it,"+
+				" which is checked once the root has been fetched", "reason", why)
+			return ta, nil
 		}
 		dss, keys, err := rootAnchorSource()
 		if err != nil {
-			return nil, nil, err
+			return trustAnchors{}, err
 		}
+		ta.add(dss, keys)
+		tags := make([]string, 0, len(dss))
 		for _, ds := range dss {
-			name := anchorZone(ds.Hdr.Name)
-			dsByName[name] = append(dsByName[name], ds)
+			tags = append(tags, fmt.Sprint(ds.KeyTag))
 		}
-		for _, k := range keys {
-			name := anchorZone(k.Hdr.Name)
-			dnskeysByName[name] = append(dnskeysByName[name], k)
-		}
-		imr.anchorNotice.Do(func() {
-			tags := make([]string, 0, len(dss))
-			for _, ds := range dss {
-				tags = append(tags, fmt.Sprint(ds.KeyTag))
-			}
-			imr.lgImr().Info("no trust anchor configured: using the compiled-in IANA root trust anchor",
-				"zone", ".", "keytags", strings.Join(tags, ","))
-		})
-		return dsByName, dnskeysByName, nil
+		imr.lgImr().Info("no trust anchor configured: using the compiled-in IANA root trust anchor",
+			"zone", ".", "keytags", strings.Join(tags, ","))
+		return ta, nil
 	}
 
-	// If DNSKEY TAs are provided, add them directly
-	if taDNSKEY != "" {
-		keys, err := ParseInlineDNSKEYAnchors(taDNSKEY)
+	if s := strings.TrimSpace(ic.TrustAnchorDNSKEY); s != "" {
+		keys, err := ParseInlineDNSKEYAnchors(s)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to parse trust-anchor-dnskey: %v", err)
+			return trustAnchors{}, fmt.Errorf("failed to parse trust-anchor-dnskey: %v", err)
 		}
-		for _, dk := range keys {
-			name := anchorZone(dk.Hdr.Name)
-			dnskeysByName[name] = append(dnskeysByName[name], dk)
-		}
+		ta.add(nil, keys)
 	}
-
-	// If DS TAs are provided, remember them for matching after fetching the DNSKEY RRset
-	if taDS != "" {
-		dss, err := ParseInlineDSAnchors(taDS)
+	if s := strings.TrimSpace(ic.TrustAnchorDS); s != "" {
+		dss, err := ParseInlineDSAnchors(s)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to parse trust-anchor-ds: %v", err)
+			return trustAnchors{}, fmt.Errorf("failed to parse trust-anchor-ds: %v", err)
 		}
+		ta.add(dss, nil)
 		for _, ds := range dss {
-			name := anchorZone(ds.Hdr.Name)
-			dsByName[name] = append(dsByName[name], ds)
-			imr.lgImr().Info("configured DS trust anchor", "zone", name, "keytag", ds.KeyTag, "digesttype", ds.DigestType)
+			imr.lgImr().Info("configured DS trust anchor", "zone", anchorZone(ds.Hdr.Name), "keytag", ds.KeyTag, "digesttype", ds.DigestType)
 		}
 	}
-
-	// If trust-anchor-file is provided, read and parse all RRs via
-	// the shared parser in cache/trustanchor.go. dog +sigchase uses
-	// the same parser, so any format quirks are handled in one place.
-	if taFile != "" {
-		fileDS, fileKeys, err := cache.LoadTrustAnchorsFromFile(taFile, func(format string, args ...any) {
-			imr.lgImr().Warn(fmt.Sprintf("trust-anchor-file %s: "+format, append([]any{taFile}, args...)...))
+	// The parser dog +sigchase uses too (cache/trustanchor.go), so any format
+	// quirks are handled in one place.
+	if file := strings.TrimSpace(ic.TrustAnchorFile); file != "" {
+		dss, keys, err := cache.LoadTrustAnchorsFromFile(file, func(format string, args ...any) {
+			imr.lgImr().Warn(fmt.Sprintf("trust-anchor-file %s: "+format, append([]any{file}, args...)...))
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to read trust-anchor-file %q: %v", taFile, err)
+			return trustAnchors{}, fmt.Errorf("failed to read trust-anchor-file %q: %v", file, err)
 		}
-		for _, ds := range fileDS {
-			name := anchorZone(ds.Hdr.Name)
-			dsByName[name] = append(dsByName[name], ds)
-		}
-		for _, k := range fileKeys {
-			name := anchorZone(k.Hdr.Name)
-			dnskeysByName[name] = append(dnskeysByName[name], k)
-		}
+		ta.add(dss, keys)
 	}
+	return ta, nil
+}
 
-	return dsByName, dnskeysByName, nil
+// installTrustAnchors puts the anchors in ta in force without touching the
+// network: DNSKEY anchors into the DNSKEY cache, DS anchors as a seeded DS
+// RRset, and each anchored zone Secure.
+func (imr *Imr) installTrustAnchors(ta trustAnchors) {
+	imr.addDirectDNSKEYTrustAnchors(ta.keys)
+	for name, dslist := range ta.ds {
+		imr.seedDSRRsetFromTrustAnchors(name, dslist)
+	}
 }
 
 // addDirectDNSKEYTrustAnchors adds direct DNSKEY trust anchors to the cache.
@@ -2500,85 +2519,60 @@ func (imr *Imr) processTrustAnchorZone(ctx context.Context, anchorName string, d
 	return nil
 }
 
-// initializeImrTrustAnchors loads trust anchors from config:
-//   - DS/DNSKEY strings (one RR or several, one per line)
-//   - trust-anchor-file (multiple lines)
-//   - with none of those, the compiled-in IANA root anchor, if the root is the
-//     IANA root (RootAnchorFallback), or, where the config may lead to another
-//     root, if the keys the root serves match it (rootAnchorByProbe)
-//
-// For each anchored name, it loads direct DNSKEY TAs (trusted), matches DS→DNSKEY(s),
-// validates the anchored DNSKEY RRset and then validates the NS RRset for that name.
+// initializeImrTrustAnchors is New's and Start's halves of the trust anchor
+// set-up in one, for the anchors in ic: loadConfiguredTrustAnchors, then
+// activateTrustAnchors. For SetUpTrustAnchors and tests.
 func (imr *Imr) initializeImrTrustAnchors(ctx context.Context, ic Config) error {
-	// Parse trust anchors from config and file, or the compiled-in default
-	dsByName, dnskeysByName, err := imr.parseTrustAnchorsFromConfig(ic)
-	if err != nil {
-		return err
+	imr.loadConfiguredTrustAnchors(ic)
+	return imr.activateTrustAnchors(ctx, ic)
+}
+
+// activateTrustAnchors fetches and validates the DNSKEY RRset of each zone
+// with an anchor New loaded (processTrustAnchorZone), the root first. With no
+// anchor configured and a root that may not be the IANA root, the compiled-in
+// anchor is used, and installed here, if that root serves the IANA root's
+// keys (rootAnchorByProbe). A stub or a forward for "." that leads to a real
+// root is still the real root, and its keys are validated by the anchor like
+// any other.
+//
+// One zone that fails does not stop the others: every anchor zone is Secure
+// from the moment it was loaded, and one whose DNSKEY RRset was not fetched
+// here has it fetched on demand.
+func (imr *Imr) activateTrustAnchors(ctx context.Context, ic Config) error {
+	if imr.anchorsErr != nil {
+		return imr.anchorsErr
 	}
-	// No anchor configured and a root that may not be the IANA root: the
-	// compiled-in anchor is used if that root serves the IANA root's keys. A
-	// stub or a forward for "." that leads to a real root is still the real
-	// root, and its keys are validated by the anchor like any other.
-	if len(dsByName) == 0 && len(dnskeysByName) == 0 {
-		if probe, why := ic.RootAnchorProbe(); probe {
-			for _, ds := range imr.rootAnchorByProbe(ctx, why) {
-				name := anchorZone(ds.Hdr.Name)
-				dsByName[name] = append(dsByName[name], ds)
-			}
+	ta := imr.anchors
+	if ta.empty() {
+		probe, why := ic.RootAnchorProbe()
+		if !probe {
+			return nil
 		}
-	}
-	// No anchor configured, and the compiled-in one not used: nothing to do.
-	if len(dsByName) == 0 && len(dnskeysByName) == 0 {
-		return nil
-	}
-
-	// Add direct DNSKEY trust anchors to cache first
-	imr.addDirectDNSKEYTrustAnchors(dnskeysByName)
-
-	// Collect all anchor names (from both DS and DNSKEY trust anchors)
-	seenNames := map[string]bool{}
-	for name := range dnskeysByName {
-		seenNames[name] = true
-	}
-	for name := range dsByName {
-		seenNames[name] = true
-	}
-
-	// Process zones in deterministic order: root first, then others sorted
-	anchorNames := make([]string, 0, len(seenNames))
-	hasRoot := false
-	for name := range seenNames {
-		if name == "." {
-			hasRoot = true
-		} else {
-			anchorNames = append(anchorNames, name)
+		ta = newTrustAnchors()
+		ta.add(imr.rootAnchorByProbe(ctx, why), nil)
+		if ta.empty() {
+			return nil
 		}
+		imr.installTrustAnchors(ta)
 	}
-	sort.Strings(anchorNames)
-	if hasRoot {
-		anchorNames = append([]string{"."}, anchorNames...)
-	}
-	imr.lgImr().Info("processing trust anchor zones", "count", len(anchorNames), "names", anchorNames)
-
-	// Process each trust anchor zone. One that fails does not stop the others:
-	// every anchor zone is Secure from the moment it was loaded, and one whose
-	// DNSKEY RRset was not fetched here has it fetched on demand.
+	names := ta.zones()
+	imr.lgImr().Info("processing trust anchor zones", "count", len(names), "names", names)
 	var errs []error
-	for _, anchorName := range anchorNames {
+	for _, name := range names {
 		// An anchor zone this server hosts is its own trust point once it
 		// answers (holdOwnZoneKeys). The resolver starts before the zones
 		// load, and fetching the keys of one that has not loaded yet asked
 		// the forward about the server's own zone (#842). The anchor itself
 		// is in place already, for any question that comes first.
-		if imr.pendingOwnZone != nil && imr.pendingOwnZone(anchorName) {
-			imr.lgImr().Info("trust anchor zone is hosted here and not loaded yet: its keys will come from the zone", "zone", anchorName)
-			if dslist := dsByName[anchorName]; len(dslist) > 0 {
-				imr.seedDSRRsetFromTrustAnchors(anchorName, dslist)
+		if imr.pendingOwnZone != nil && imr.pendingOwnZone(name) {
+			imr.lgImr().Info("trust anchor zone is hosted here and not loaded yet: its keys will come from the zone", "zone", name)
+			if dslist := ta.ds[name]; len(dslist) > 0 {
+				imr.seedDSRRsetFromTrustAnchors(name, dslist)
 			}
 			continue
 		}
-		if err := imr.processTrustAnchorZone(ctx, anchorName, dsByName); err != nil {
-			errs = append(errs, fmt.Errorf("trust anchor %s: %w", anchorName, err))
+		if err := imr.processTrustAnchorZone(ctx, name, ta.ds); err != nil {
+			errs = append(errs, fmt.Errorf("trust anchor %s: %w", name, err))
 		}
 	}
 	return errors.Join(errs...)

@@ -6,6 +6,7 @@ package cache
 import (
 	"context"
 	"crypto"
+	"errors"
 	"log"
 	"os"
 	"testing"
@@ -126,5 +127,90 @@ func TestValidateDNSKEYs_TrustAnchorSurvivesDNSKEYRefresh(t *testing.T) {
 	}
 	if k := rrcache.DnskeyCache.Get(".", ksk.KeyTag()); k == nil || !k.TrustAnchor {
 		t.Errorf("root KSK after three fetches: %+v, want it still a trust anchor", k)
+	}
+}
+
+// The root with a DNSKEY anchor that signs nothing (a standby or retired KSK)
+// and a DS anchor whose key signs the DNSKEY RRset validates through the DS.
+// The root has no DS block, so its anchor DS is tried after the anchor keys;
+// it used to be skipped once there were anchor keys at all. With no DS anchor,
+// or one that names no signing key, the RRset is Bogus, as before.
+func TestValidateDNSKEYs_RootDSAnchorAfterAnchorKeysValidateNothing(t *testing.T) {
+	withTTLLimits(t, TTLLimits{})
+	newKey := func() (*dns.DNSKEY, crypto.Signer) {
+		k := &dns.DNSKEY{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
+			Flags: 257, Protocol: 3, Algorithm: dns.ED25519}
+		priv, err := generateSigningKey(k, 256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k, priv.(crypto.Signer)
+	}
+	ksk, kskPriv := newKey()
+	standby, _ := newKey()
+	unrelated, _ := newKey()
+	for _, tc := range []struct {
+		name     string
+		anchorDS *dns.DNSKEY
+		want     ValidationState
+	}{
+		{"DS anchor names the signing key", ksk, ValidationStateSecure},
+		{"no DS anchor", nil, ValidationStateBogus},
+		{"DS anchor names no signing key", unrelated, ValidationStateBogus},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rrcache := NewRRsetCache(log.New(os.Stderr, "test ", 0), false, false)
+			rrcache.DnskeyCache = NewDnskeyCache()
+			rrcache.ZoneMap.Set(".", &Zone{ZoneName: ".", State: ValidationStateSecure})
+			rrcache.AddTrustAnchorKey(".", standby)
+			if tc.anchorDS != nil {
+				rrcache.AddTrustAnchorDS(".", []*dns.DS{tc.anchorDS.ToDS(dns.SHA256)})
+			}
+			k, s := *ksk, *standby
+			rrs := []dns.RR{&k, &s}
+			sig := &dns.RRSIG{Algorithm: dns.ED25519, KeyTag: ksk.KeyTag(), SignerName: ".",
+				Inception:  uint32(time.Now().Add(-time.Hour).Unix()),
+				Expiration: uint32(time.Now().Add(time.Hour).Unix())}
+			if err := sig.Sign(kskPriv, rrs); err != nil {
+				t.Fatal(err)
+			}
+			rrset := &core.RRset{Name: ".", Class: dns.ClassINET, RRtype: dns.TypeDNSKEY, RRs: rrs, RRSIGs: []dns.RR{sig}}
+			got, err := rrcache.ValidateDNSKEYs(context.Background(), rrset, nil)
+			if err != nil || got != tc.want {
+				t.Errorf("ValidateDNSKEYs = %s, %v; want %s", ValidationStateToString[got], err, ValidationStateToString[tc.want])
+			}
+		})
+	}
+}
+
+// A DNSKEY RRset with TTL 0, fetched to validate an RRset its key signed,
+// validates that RRset. Its keys are stored already expired, so they are not
+// read back from the DnskeyCache: the one that validated is used as it is.
+// The anchor zone's DS-matched key used to be promoted to an anchor key that
+// never expired, which covered this case for that zone alone.
+func TestValidateRRset_UsesTheTTL0KeyItFetched(t *testing.T) {
+	withTTLLimits(t, TTLLimits{})
+	rrcache, sec := secCache(t)
+	kidKey := &dns.DNSKEY{Hdr: dns.RR_Header{Name: secKid, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 0},
+		Flags: 257, Protocol: 3, Algorithm: dns.ED25519}
+	p, err := generateSigningKey(kidKey, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := &zoneKey{zone: secKid, key: kidKey, priv: p.(crypto.Signer)}
+	ds := kidKey.ToDS(dns.SHA256)
+	ds.Hdr.Ttl = 300
+	rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, RRset: sec.sign(t, ds),
+		Context: ContextAnswer, State: ValidationStateSecure, Expiration: time.Now().Add(time.Hour)})
+	dnskey := kid.sign(t, kidKey)
+	fetcher := func(_ context.Context, qname string, qtype uint16, _ map[string]*AuthServer) (*core.RRset, error) {
+		if core.EqualNames(qname, secKid) && qtype == dns.TypeDNSKEY {
+			return dnskey, nil
+		}
+		return nil, errors.New("no answer")
+	}
+	got, err := rrcache.ValidateRRset(context.Background(), kid.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.7")), fetcher)
+	if err != nil || got != ValidationStateSecure {
+		t.Errorf("ValidateRRset = %s, %v; want secure", ValidationStateToString[got], err)
 	}
 }

@@ -299,6 +299,11 @@ func TestReferralChildStateTakesTheParentsState(t *testing.T) {
 		{"no zone above, a trust anchor elsewhere", func(t *testing.T, rrcache *RRsetCacheT) {
 			newZoneKey(t, rrcache, "other.", true)
 		}, ValidationStateInsecure, true, false},
+		// A DS anchor has no key in the DNSKEY cache: it counts from the
+		// moment it is loaded, as a DNSKEY anchor does.
+		{"no zone above, a DS trust anchor elsewhere", func(t *testing.T, rrcache *RRsetCacheT) {
+			rrcache.AddTrustAnchorDS("other.", []*dns.DS{anchorTestKey(t, "other.", 257).ToDS(dns.SHA256)})
+		}, ValidationStateInsecure, true, false},
 		{"insecure parent", withZone(secZone, ValidationStateInsecure), ValidationStateInsecure, true, false},
 		{"indeterminate parent", withZone(secZone, ValidationStateIndeterminate), ValidationStateIndeterminate, true, false},
 		{"bogus parent", withZone(secZone, ValidationStateBogus), ValidationStateNone, false, false},

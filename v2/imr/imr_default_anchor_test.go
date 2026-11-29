@@ -5,6 +5,8 @@ package imr
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/johanix/tdns/v2/cache"
+	"github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
 
@@ -43,42 +46,46 @@ func dsKeyTags(dss []*dns.DS) []uint16 {
 }
 
 // No anchor configured and the compiled-in root hints: the resolver gets the
-// compiled-in IANA root anchor, both KSK DS records, and says so once -- both
-// New and Start read the anchors.
+// compiled-in IANA root anchor, both KSK DS records, and says so once, though
+// New and Start both use the anchors.
 func TestNoAnchorCompiledInHintsUsesCompiledInRootAnchor(t *testing.T) {
 	logbuf := captureImrLog(t)
 	imr := newForwardTestImr(t, nil)
 	ic := Config{}
 
-	for range 2 {
-		dsByName, keysByName, err := imr.parseTrustAnchorsFromConfig(ic)
-		if err != nil {
-			t.Fatalf("parseTrustAnchorsFromConfig: %v", err)
-		}
-		if got, want := dsKeyTags(dsByName["."]), []uint16{20326, 38696}; !slices.Equal(got, want) {
-			t.Fatalf("root DS key tags = %v, want %v", got, want)
-		}
-		if len(dsByName) != 1 || len(keysByName) != 0 {
-			t.Errorf("want DS anchors for the root only, got DS %v, DNSKEY %v", dsByName, keysByName)
-		}
-	}
-	logged := logbuf.String()
-	if n := strings.Count(logged, "compiled-in IANA root trust anchor"); n != 1 {
-		t.Errorf("the compiled-in anchor was announced %d times, want once:\n%s", n, logged)
-	}
-	if !strings.Contains(logged, "level=INFO") || !strings.Contains(logged, "20326,38696") {
-		t.Errorf("want an INFO line naming both key tags, got:\n%s", logged)
-	}
-
-	// The preload before priming reads the same anchors: the root's DS RRset
-	// is seeded, Secure, with both records.
+	// New reads the anchors, and loads them before priming.
 	imr.loadConfiguredTrustAnchors(ic)
+	if imr.anchorsErr != nil {
+		t.Fatalf("loadConfiguredTrustAnchors: %v", imr.anchorsErr)
+	}
+	dsByName, keysByName := imr.anchors.ds, imr.anchors.keys
+	if got, want := dsKeyTags(dsByName["."]), []uint16{20326, 38696}; !slices.Equal(got, want) {
+		t.Fatalf("root DS key tags = %v, want %v", got, want)
+	}
+	if len(dsByName) != 1 || len(keysByName) != 0 {
+		t.Errorf("want DS anchors for the root only, got DS %v, DNSKEY %v", dsByName, keysByName)
+	}
+	// The root's DS RRset is seeded, Secure, with both records.
 	crr := imr.Cache.Peek(".", dns.TypeDS)
 	if crr == nil || crr.RRset == nil || len(crr.RRset.RRs) != 2 {
 		t.Fatalf("root DS RRset not seeded from the compiled-in anchor: %+v", crr)
 	}
 	if crr.State != cache.ValidationStateSecure {
 		t.Errorf("seeded root DS RRset is %s, want secure", cache.ValidationStateToString[crr.State])
+	}
+
+	// Start activates them (the root does not answer here).
+	imr.anchorKeysFetch = func(context.Context, string) (*core.RRset, map[string]*cache.AuthServer, string, error) {
+		return nil, nil, "", errors.New("no root in this test")
+	}
+	_ = imr.activateTrustAnchors(t.Context(), ic)
+
+	logged := logbuf.String()
+	if n := strings.Count(logged, "compiled-in IANA root trust anchor"); n != 1 {
+		t.Errorf("the compiled-in anchor was announced %d times, want once:\n%s", n, logged)
+	}
+	if !strings.Contains(logged, "level=INFO") || !strings.Contains(logged, "20326,38696") {
+		t.Errorf("want an INFO line naming both key tags, got:\n%s", logged)
 	}
 }
 
@@ -93,7 +100,8 @@ func TestNoAnchorNonDefaultRootLeavesTheChoiceToTheRoot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logbuf := captureImrLog(t)
 			imr := newForwardTestImr(t, nil)
-			dsByName, keysByName, err := imr.parseTrustAnchorsFromConfig(tc.ic)
+			ta, err := imr.parseTrustAnchorsFromConfig(tc.ic)
+			dsByName, keysByName := ta.ds, ta.keys
 			if err != nil {
 				t.Fatalf("parseTrustAnchorsFromConfig: %v", err)
 			}
@@ -148,7 +156,8 @@ func TestTrustAnchorDSRecords(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			imr := newForwardTestImr(t, nil)
-			dsByName, _, err := imr.parseTrustAnchorsFromConfig(Config{TrustAnchorDS: tc.value})
+			ta, err := imr.parseTrustAnchorsFromConfig(Config{TrustAnchorDS: tc.value})
+			dsByName := ta.ds
 			if err != nil {
 				t.Fatalf("parseTrustAnchorsFromConfig: %v", err)
 			}
@@ -182,7 +191,8 @@ func TestTrustAnchorDSRejectsBadEntries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			imr := newForwardTestImr(t, nil)
-			dsByName, keysByName, err := imr.parseTrustAnchorsFromConfig(Config{TrustAnchorDS: tc.value})
+			ta, err := imr.parseTrustAnchorsFromConfig(Config{TrustAnchorDS: tc.value})
+			dsByName, keysByName := ta.ds, ta.keys
 			if err == nil {
 				t.Fatalf("no error; got DS %v, DNSKEY %v", dsByName, keysByName)
 			}
@@ -198,14 +208,15 @@ func TestTrustAnchorDNSKEYRecords(t *testing.T) {
 	const k1 = ". IN DNSKEY 257 3 15 dem0H2M22a8CDAe0PDZoGBBCBB2fHJ1fe39FkhNToAA="
 	const k2 = ". IN DNSKEY 257 3 15 l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4="
 	imr := newForwardTestImr(t, nil)
-	_, keysByName, err := imr.parseTrustAnchorsFromConfig(Config{TrustAnchorDNSKEY: k1 + "\n" + k2})
+	ta, err := imr.parseTrustAnchorsFromConfig(Config{TrustAnchorDNSKEY: k1 + "\n" + k2})
+	keysByName := ta.keys
 	if err != nil {
 		t.Fatalf("parseTrustAnchorsFromConfig: %v", err)
 	}
 	if len(keysByName["."]) != 2 {
 		t.Errorf("want 2 root DNSKEY anchors, got %v", keysByName)
 	}
-	if _, _, err := imr.parseTrustAnchorsFromConfig(Config{TrustAnchorDNSKEY: rootDS20326}); err == nil {
+	if _, err := imr.parseTrustAnchorsFromConfig(Config{TrustAnchorDNSKEY: rootDS20326}); err == nil {
 		t.Error("a DS in trust-anchor-dnskey was accepted")
 	}
 }
@@ -226,7 +237,7 @@ func TestTrustAnchorsGroupedByCanonicalOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	imr := newForwardTestImr(t, nil)
-	dsByName, keysByName, err := imr.parseTrustAnchorsFromConfig(Config{
+	ta, err := imr.parseTrustAnchorsFromConfig(Config{
 		TrustAnchorDS:     dsUpper + "\n" + dsLower,
 		TrustAnchorDNSKEY: dkMixed,
 		TrustAnchorFile:   file,
@@ -234,6 +245,7 @@ func TestTrustAnchorsGroupedByCanonicalOwner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseTrustAnchorsFromConfig: %v", err)
 	}
+	dsByName, keysByName := ta.ds, ta.keys
 	if len(dsByName) != 1 {
 		t.Errorf("DS anchors in %d groups, want 1: %v", len(dsByName), dsByName)
 	}

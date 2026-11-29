@@ -461,7 +461,7 @@ func (imr *Imr) RestartRequiredKeys(current Config) []string {
 //
 // Everything the resolver snapshots at init belongs here: the tuning knobs
 // are copied into Imr.Tuning and into the process-wide backoff policy, the
-// trust anchors are consumed once by initializeImrTrustAnchors, root-hints
+// trust anchors are read once by New (loadConfiguredTrustAnchors), root-hints
 // priming has already happened, and the debug log file handle is open. Stubs
 // and forwards are absent on purpose — those are what the reload DOES apply —
 // except that a "." among them decides whether an anchorless config gets the

@@ -5,15 +5,53 @@
 package imr
 
 import (
+	"context"
 	"net"
 	"strconv"
-	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/johanix/tdns/v2/cache"
 	"github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
+
+// rootDoubleImr: a resolver with no anchor yet whose root is a double on
+// 127.0.0.1 serving what serve holds at the time of each question.
+func rootDoubleImr(t *testing.T, serve *atomic.Pointer[taRoot]) *Imr {
+	t.Helper()
+	soa := mustRR(t, ". 300 IN SOA "+taRootNS+" hostmaster.root-ta.test. 1 7200 1800 604800 300")
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+		s := serve.Load()
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Authoritative = true
+		switch q := r.Question[0]; {
+		case q.Name == "." && q.Qtype == dns.TypeDNSKEY:
+			m.Answer = append(m.Answer, s.dnskey...)
+		case q.Name == "." && q.Qtype == dns.TypeNS:
+			m.Answer = append(m.Answer, s.ns...)
+		default:
+			m.Ns = append(m.Ns, soa)
+		}
+		_ = w.WriteMsg(m)
+	})
+	imr := verdictImr(t, false)
+	p := strconv.Itoa(port)
+	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
+	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
+	resetRootServers(imr)
+	return imr
+}
+
+// resetRootServers points the root's server map at the double, as priming
+// (RefreshRoot) does.
+func resetRootServers(imr *Imr) {
+	srv := imr.Cache.GetOrCreateAuthServer(taRootNS)
+	srv.SetAddrs([]string{"127.0.0.1"})
+	imr.Cache.ServerMap.Set(".", map[string]*cache.AuthServer{cache.ServerKey(taRootNS): srv})
+}
 
 // A DS trust anchor for the root names the old and the new KSK, and at
 // start-up only the old key is in the root's DNSKEY RRset. Activation
@@ -28,35 +66,11 @@ import (
 func TestTheRootStaysSecureAcrossAKSKRollItsDSAnchorNames(t *testing.T) {
 	for _, startup := range []bool{true, false} {
 		t.Run("startup="+strconv.FormatBool(startup), func(t *testing.T) {
-			oldK := newRefKey(t, ".")
-			newK := newRefKey(t, ".")
-			var mu sync.Mutex
-			serve := rootServing(t, oldK, true, true)
-			soa := mustRR(t, ". 300 IN SOA "+taRootNS+" hostmaster.root-ta.test. 1 7200 1800 604800 300")
-			port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
-				mu.Lock()
-				s := serve
-				mu.Unlock()
-				m := new(dns.Msg)
-				m.SetReply(r)
-				m.Authoritative = true
-				switch q := r.Question[0]; {
-				case q.Name == "." && q.Qtype == dns.TypeDNSKEY:
-					m.Answer = append(m.Answer, s.dnskey...)
-				case q.Name == "." && q.Qtype == dns.TypeNS:
-					m.Answer = append(m.Answer, s.ns...)
-				default:
-					m.Ns = append(m.Ns, soa)
-				}
-				_ = w.WriteMsg(m)
-			})
-			imr := verdictImr(t, false)
-			p := strconv.Itoa(port)
-			imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
-			imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
-			srv := imr.Cache.GetOrCreateAuthServer(taRootNS)
-			srv.SetAddrs([]string{"127.0.0.1"})
-			imr.Cache.ServerMap.Set(".", map[string]*cache.AuthServer{cache.ServerKey(taRootNS): srv})
+			oldK, newK := newRefKey(t, "."), newRefKey(t, ".")
+			var serve atomic.Pointer[taRoot]
+			before := rootServing(t, oldK, true, true)
+			serve.Store(&before)
+			imr := rootDoubleImr(t, &serve)
 
 			dsOld := oldK.key.ToDS(dns.SHA256)
 			dsNew := newK.key.ToDS(dns.SHA256)
@@ -73,16 +87,68 @@ func TestTheRootStaysSecureAcrossAKSKRollItsDSAnchorNames(t *testing.T) {
 			}
 			wantSecure(t, askType(t, imr, ".", dns.TypeNS))
 
-			mu.Lock()
-			serve = rootServing(t, newK, true, true)
-			mu.Unlock()
+			// The roll: only the new key, signing both RRsets, and the old
+			// RRsets expire from the cache.
+			after := rootServing(t, newK, true, true)
+			serve.Store(&after)
 			expireCached(t, imr, ".", dns.TypeNS)
 			expireCached(t, imr, ".", dns.TypeDNSKEY)
-			imr.Cache.ServerMap.Set(".", map[string]*cache.AuthServer{cache.ServerKey(taRootNS): srv})
+			// The root's servers went with its NS RRset; a resolver re-primes
+			// them (RefreshRoot).
+			resetRootServers(imr)
 			wantSecure(t, askType(t, imr, ".", dns.TypeNS))
 			if c := imr.Cache.Get(".", dns.TypeDNSKEY); c == nil || c.State != cache.ValidationStateSecure {
 				t.Errorf("the root's DNSKEY RRset after the roll is not cached Secure: %+v", c)
 			}
 		})
 	}
+}
+
+// A root with both a DNSKEY anchor and a DS anchor, where only the DS
+// anchor's key signs the root's DNSKEY RRset: the DNSKEY anchor is a standby
+// KSK, published but not signing yet, or a retired KSK no longer published.
+// Activation succeeds, and the root validates through the DS anchor.
+func TestRootWithADNSKEYAnchorThatDoesNotSignValidatesThroughItsDSAnchor(t *testing.T) {
+	for name, published := range map[string]bool{"standby key anchored": true, "retired key anchored": false} {
+		t.Run(name, func(t *testing.T) {
+			ksk, other := newRefKey(t, "."), newRefKey(t, ".")
+			keys := []dns.RR{ksk.key}
+			if published {
+				keys = append(keys, other.key)
+			}
+			now := time.Now()
+			serve := rootServing(t, ksk, true, true)
+			serve.dnskey = ksk.signWithin(t, now.Add(-time.Hour), now.Add(time.Hour), keys...)
+			var p atomic.Pointer[taRoot]
+			p.Store(&serve)
+			imr := rootDoubleImr(t, &p)
+			ds := ksk.key.ToDS(dns.SHA256)
+			ds.Hdr.Ttl = 3600
+			ic := Config{TrustAnchorDNSKEY: other.key.String(), TrustAnchorDS: ds.String()}
+			if err := imr.initializeImrTrustAnchors(context.Background(), ic); err != nil {
+				t.Errorf("activation: %v", err)
+			}
+			wantSecure(t, askType(t, imr, ".", dns.TypeNS))
+		})
+	}
+}
+
+// A root signed by one key (a CSK) whose DNSKEY RRset has TTL 0, anchored by
+// that key's DS and activated at start-up: the root's NS RRset validates.
+func TestRootWithTTL0KeysValidatesAfterActivation(t *testing.T) {
+	csk := newRefKey(t, ".")
+	k0 := dns.Copy(csk.key).(*dns.DNSKEY)
+	k0.Hdr.Ttl = 0
+	now := time.Now()
+	serve := rootServing(t, csk, true, true)
+	serve.dnskey = csk.signWithin(t, now.Add(-time.Hour), now.Add(time.Hour), k0)
+	var p atomic.Pointer[taRoot]
+	p.Store(&serve)
+	imr := rootDoubleImr(t, &p)
+	ds := csk.key.ToDS(dns.SHA256)
+	ds.Hdr.Ttl = 3600
+	if err := imr.initializeImrTrustAnchors(context.Background(), Config{TrustAnchorDS: ds.String()}); err != nil {
+		t.Errorf("activation: %v", err)
+	}
+	wantSecure(t, askType(t, imr, ".", dns.TypeNS))
 }

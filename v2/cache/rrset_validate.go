@@ -123,14 +123,19 @@ func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *c
 		rrcache.verbosef("ValidateRRset: signer DNSKEY %q::%d not in cache; attempting to obtain keys", signer, keyid)
 		// Keys that validate Indeterminate are final at once: reading the mark
 		// fetchSignerKeys leaves would start a new entry's recheck clock now.
-		if state, err := rrcache.fetchSignerKeys(ctx, signer, fetcher); err != nil || state == ValidationStateIndeterminate {
+		state, fetched, err := rrcache.fetchSignerKeys(ctx, signer, keyid, fetcher)
+		if err != nil || state == ValidationStateIndeterminate {
 			return state, true, err
 		}
 		// Validating the keys may have judged the signer's zone.
 		if state, stop := rrcache.signerZoneStops(signer, what); stop {
 			return state, true, nil
 		}
-		dkrr = dkc.Get(signer, keyid)
+		// A key whose RRset has TTL 0 is stored already expired, and Get
+		// drops it; it validated just now, and validates this RRset.
+		if dkrr = dkc.Get(signer, keyid); dkrr == nil {
+			dkrr = fetched
+		}
 	}
 	if dkrr == nil || dkrr.State != ValidationStateSecure {
 		// No usable DNSKEY for this signer -- chain unavailable. NOT a sig
@@ -185,11 +190,12 @@ func (rrcache *RRsetCacheT) signerZoneStops(signer, what string) (ValidationStat
 // A forwarded signer zone is fetched without servers (ServersFor); with nothing
 // to ask, nothing is fetched and the chain is unavailable. Keys that validate
 // Indeterminate mark the zone Indeterminate, so that it is not asked again
-// until ZoneStateRecheck.
-func (rrcache *RRsetCacheT) fetchSignerKeys(ctx context.Context, signer string, fetcher RRsetFetcher) (ValidationState, error) {
+// until ZoneStateRecheck. Keys that validate Secure come with the key keyid
+// among them, if there is one, for the validation that needed it.
+func (rrcache *RRsetCacheT) fetchSignerKeys(ctx context.Context, signer string, keyid uint16, fetcher RRsetFetcher) (ValidationState, *CachedDnskeyRRset, error) {
 	servers, canFetch := rrcache.ServersFor(signer, dns.TypeDNSKEY)
 	if !canFetch || fetcher == nil {
-		return ValidationStateNone, nil
+		return ValidationStateNone, nil, nil
 	}
 	rrcache.DebugLog().Printf("ValidateRRset: issuing a DNS query for DNSKEY RRset from the signer zone %q", signer)
 	dkeys, err := fetcher(ctx, signer, dns.TypeDNSKEY, servers)
@@ -197,17 +203,25 @@ func (rrcache *RRsetCacheT) fetchSignerKeys(ctx context.Context, signer string, 
 		if err != nil {
 			rrcache.verbosef("ValidateRRset: failed fetching DNSKEY for %q: %v", signer, err)
 		}
-		return ValidationStateNone, nil
+		return ValidationStateNone, nil, nil
 	}
 	vstate, err := rrcache.ValidateDNSKEYs(ctx, dkeys, fetcher)
 	if err != nil {
 		rrcache.Logger.Printf("ValidateRRset: failed validating DNSKEYs for %q: %v", signer, err)
-		return vstate, err
+		return vstate, nil, err
 	}
-	if vstate == ValidationStateIndeterminate {
+	var key *CachedDnskeyRRset
+	switch vstate {
+	case ValidationStateIndeterminate:
 		rrcache.markZoneState(signer, ValidationStateIndeterminate)
+	case ValidationStateSecure:
+		for _, rr := range dkeys.RRs {
+			if dk, ok := rr.(*dns.DNSKEY); ok && dk.KeyTag() == keyid && core.EqualNames(dk.Hdr.Name, signer) {
+				key = &CachedDnskeyRRset{Name: signer, Keyid: keyid, State: ValidationStateSecure, Dnskey: *dk}
+			}
+		}
 	}
-	return vstate, nil
+	return vstate, key, nil
 }
 
 // verbosef logs to the cache's logger when it is verbose.

@@ -291,11 +291,10 @@ func (imr *Imr) serveCachedPositive(ctx context.Context, w dns.ResponseWriter, r
 	w.WriteMsg(m)
 }
 
-// hasTrustAnchors reports whether this resolver holds any trust anchor, i.e.
-// whether a signed answer could ever be Secure here. A configured anchor counts
-// from the moment it is loaded: a DS anchor has no key in the DNSKEY cache
-// until its zone's DNSKEY RRset has been fetched and matched it, and until then
-// the resolver used to serve what it could not validate as if it had no anchor.
+// hasTrustAnchors reports whether this resolver holds any trust anchor
+// (RRsetCacheT.HasTrustAnchors). A configured anchor counts from the moment it
+// is loaded: until then the resolver used to serve what it could not validate
+// as if it had no anchor.
 func (imr *Imr) hasTrustAnchors() bool {
 	return imr != nil && imr.Cache != nil && imr.Cache.HasTrustAnchors()
 }
