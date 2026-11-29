@@ -275,9 +275,15 @@ func lookupEntry(entry, hit *cache.CachedRRset, answer *core.RRset, started time
 func (resp *Response) denied(kind cache.CacheContext, state cache.ValidationState) {
 	resp.RRset = nil
 	resp.Denial = kind
+	resp.setVerdict(state)
+	resp.Msg = cache.CacheContextToString[kind]
+}
+
+// setVerdict makes state resp's verdict. Validated follows it, so the two
+// cannot disagree.
+func (resp *Response) setVerdict(state cache.ValidationState) {
 	resp.ValidationState = state
 	resp.Validated = state == cache.ValidationStateSecure
-	resp.Msg = cache.CacheContextToString[kind]
 }
 
 // The ImrEngine is a simple caching DNS recursor. It is not a fully fledged, all singing,
@@ -761,8 +767,7 @@ func (imr *Imr) Serve(ctx context.Context, requests <-chan Request) {
 }
 
 // handleRecursorRequest answers a single request for Serve, on its own
-// goroutine, once the resolver is Ready. Cache hits are answered directly;
-// everything else falls through to Query.
+// goroutine, with Query.
 //
 // Defensive: a top-level recover ensures that any panic in this
 // goroutine logs and reports an error to the caller rather than
@@ -792,101 +797,24 @@ func (imr *Imr) handleRecursorRequest(ctx context.Context, rrq Request) {
 	if imr.DebugLog != nil {
 		imr.DebugLog.Printf("QUERY qname=%s qtype=%s", rrq.Qname, dns.TypeToString[rrq.Qtype])
 	}
-
-	// Bounded, ctx-aware send. We're a per-request goroutine now, so
-	// a slow or abandoned consumer must not pin us forever. 2s is the
-	// same ceiling the original engine-loop send used.
-	sendResp := func(r Response) {
-		select {
-		case rrq.ResponseCh <- r:
-		case <-ctx.Done():
-			imr.lgImr().Warn("HandleRecursorRequest: ctx cancelled before response delivered", "qname", rrq.Qname, "qtype", dns.TypeToString[rrq.Qtype])
-		case <-time.After(2 * time.Second):
-			imr.lgImr().Warn("HandleRecursorRequest: timed out sending response", "qname", rrq.Qname, "qtype", dns.TypeToString[rrq.Qtype])
-		}
-	}
-
-	// A request waits for the resolver to be Ready, within the query
-	// budget, and fails as Query does when it stopped before it was ready
-	// (Serve): the cache is not answered from before then either. The
-	// lookup below inherits the deadline, so the wait and the lookup share
-	// one budget, as in Query.
-	qctx := ctx
-	select {
-	case <-imr.Ready():
-	default:
-		if budget := imr.Tuning.QueryBudget; budget > 0 {
-			var cancel context.CancelFunc
-			qctx, cancel = context.WithTimeout(ctx, budget)
-			defer cancel()
-		}
-		if err := imr.WaitReady(qctx); err != nil {
-			sendResp(buildImrResponse(nil, err))
-			return
-		}
-	}
-
-	var resp *Response
-
-	crrset := imr.Cache.Get(rrq.Qname, rrq.Qtype)
-	if crrset != nil {
-		switch crrset.Context {
-		case cache.ContextAnswer, cache.ContextNoErrNoAns, cache.ContextNXDOMAIN:
-			imr.lgImr().Debug("cache hit", "qname", rrq.Qname, "qclass", dns.ClassToString[rrq.Qclass], "qtype", dns.TypeToString[rrq.Qtype], "context", cache.CacheContextToString[crrset.Context])
-			if imr.DebugLog != nil {
-				var rrs []string
-				if crrset.RRset != nil {
-					for _, rr := range crrset.RRset.RRs {
-						rrs = append(rrs, rr.String())
-					}
-				}
-				imr.DebugLog.Printf("CACHE-HIT qname=%s qtype=%s context=%s answer=%v",
-					rrq.Qname, dns.TypeToString[rrq.Qtype],
-					cache.CacheContextToString[crrset.Context], rrs)
-			}
-			resp = &Response{
-				RRset:     crrset.RRset,
-				Validated: crrset.State == cache.ValidationStateSecure,
-			}
-			if crrset.Context != cache.ContextAnswer {
-				// The SOA that proves a denial is not the answer (#698).
-				resp.denied(crrset.Context, crrset.State)
-			}
-			resp.expiresWith(crrset)
-			sendResp(*resp)
-			return
-		case cache.ContextReferral, cache.ContextGlue, cache.ContextHint:
-			if !imr.upgradeIndirectCacheHits() && crrset.RRset != nil && crrset.RRset.RRtype == rrq.Qtype {
-				imr.lgImr().Debug("returning cached indirect data (UpgradeIndirectCacheHits=false)", "qname", rrq.Qname, "qtype", dns.TypeToString[rrq.Qtype], "context", cache.CacheContextToString[crrset.Context])
-				resp = &Response{
-					RRset:     crrset.RRset,
-					Validated: crrset.State == cache.ValidationStateSecure,
-				}
-				resp.expiresWith(crrset)
-				sendResp(*resp)
-				return
-			}
-			imr.lgImr().Debug("cache hit but indirect context, issuing direct query", "qname", rrq.Qname, "qtype", dns.TypeToString[rrq.Qtype], "context", cache.CacheContextToString[crrset.Context])
-			if imr.DebugLog != nil {
-				imr.DebugLog.Printf("CACHE-INDIRECT qname=%s qtype=%s context=%s, issuing fresh query",
-					rrq.Qname, dns.TypeToString[rrq.Qtype], cache.CacheContextToString[crrset.Context])
-			}
-		case cache.ContextPriming, cache.ContextFailure:
-			imr.lgImr().Debug("cache hit but priming/failure, issuing direct query", "qname", rrq.Qname, "qtype", dns.TypeToString[rrq.Qtype], "context", cache.CacheContextToString[crrset.Context])
-		default:
-			imr.lgImr().Debug("cache hit with unknown context, issuing query", "qname", rrq.Qname, "qtype", dns.TypeToString[rrq.Qtype], "context", cache.CacheContextToString[crrset.Context])
-		}
-	} else if imr.DebugLog != nil {
-		imr.DebugLog.Printf("CACHE-MISS qname=%s qtype=%s, issuing fresh query", rrq.Qname, dns.TypeToString[rrq.Qtype])
-	}
-
-	imr.lgImr().Debug("not in cache, querying", "qname", rrq.Qname, "qtype", dns.TypeToString[rrq.Qtype])
-	resp, err := imr.Query(qctx, rrq.Qname, rrq.Qtype, rrq.Qclass)
+	// Query waits for the resolver to be Ready, within the query budget, and
+	// fails when it stopped before it was ready: the cache is not answered
+	// from before then either.
+	resp, err := imr.Query(ctx, rrq.Qname, rrq.Qtype, rrq.Qclass)
 	if err != nil {
 		imr.lgImr().Error("ImrQuery failed",
 			"qname", rrq.Qname, "qtype", dns.TypeToString[rrq.Qtype], "err", err)
 	}
-	sendResp(buildImrResponse(resp, err))
+	// Bounded, ctx-aware send. We're a per-request goroutine now, so
+	// a slow or abandoned consumer must not pin us forever. 2s is the
+	// same ceiling the original engine-loop send used.
+	select {
+	case rrq.ResponseCh <- buildImrResponse(resp, err):
+	case <-ctx.Done():
+		imr.lgImr().Warn("HandleRecursorRequest: ctx cancelled before response delivered", "qname", rrq.Qname, "qtype", dns.TypeToString[rrq.Qtype])
+	case <-time.After(2 * time.Second):
+		imr.lgImr().Warn("HandleRecursorRequest: timed out sending response", "qname", rrq.Qname, "qtype", dns.TypeToString[rrq.Qtype])
+	}
 }
 
 // buildImrResponse normalises an Query result tuple into a non-nil
@@ -920,6 +848,13 @@ func (imr *Imr) upgradeIndirectCacheHits() bool {
 		return true
 	}
 	return *imr.Tuning.UpgradeIndirectCacheHits
+}
+
+// parentSideDS reports whether c, cached for a DS question, is the DS the
+// parent's referral carried (handleReferral).
+func parentSideDS(c *cache.CachedRRset, qtype uint16) bool {
+	return qtype == dns.TypeDS && c.Context == cache.ContextReferral &&
+		c.RRset != nil && c.RRset.RRtype == dns.TypeDS && len(c.RRset.RRs) > 0
 }
 
 // Query looks up <qname, qtype>, from the cache or by iteration, and validates
@@ -1012,11 +947,7 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 			imr.lgImr().Debug("ImrQuery: DNSSEC validation failed", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
 			return
 		}
-		resp.ValidationState = vstate
-		if vstate == cache.ValidationStateSecure {
-			resp.Validated = true
-			imr.lgImr().Debug("ImrQuery: DNSSEC validated", "qname", qname, "qtype", dns.TypeToString[qtype])
-		}
+		resp.setVerdict(vstate)
 	}
 
 	// freshDenial answers a denial IterativeDNSQuery has just returned. It
@@ -1059,58 +990,29 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 
 	//	dump.P(imr)
 
+	// The cache, unless fresh (classifyHit). A denial's RRset is the SOA that
+	// proves it, and its state the verdict on the whole proof: validating the
+	// SOA alone made a Bogus denial in a signed zone Secure (#518). Indirect
+	// data is served with whatever verdict the cache holds for it.
 	var crrset *cache.CachedRRset
 	if !fresh {
 		crrset = imr.Cache.Get(qname, qtype)
 	}
-	if crrset != nil {
-		// Only use cached answer if it's a direct answer or negative response.
-		// Don't use referrals, glue, hints, priming, or failures - issue a direct query instead
-		// to get DNSSEC signatures and upgrade the quality of the data.
-		switch crrset.Context {
-		case cache.ContextNoErrNoAns, cache.ContextNXDOMAIN:
-			// A negative entry's RRset is the SOA that proves the denial, not
-			// an answer to the question (#518 fixed the same thing in
-			// IterativeDNSQuery). The entry's state is the verdict on the
-			// whole proof. Validating the SOA alone replaced it with the
-			// SOA's own verdict: a Bogus denial in a signed zone came back
-			// Secure.
-			imr.lgImr().Debug("ImrQuery: cache hit", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
-			hit = crrset
-			resp.denied(crrset.Context, crrset.State)
-			return &resp, nil
-		case cache.ContextAnswer:
-			imr.lgImr().Debug("ImrQuery: cache hit", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
-			hit = crrset
-			resp.RRset = crrset.RRset
-			resp.ValidationState = crrset.State
-			if crrset.State == cache.ValidationStateSecure {
-				resp.Validated = true
-			} else {
-				validateResponse()
-			}
-			return &resp, nil
-		case cache.ContextReferral, cache.ContextGlue, cache.ContextHint:
-			// Indirect contexts. By default we re-query to get DNSSEC
-			// signatures; with UpgradeIndirectCacheHits=false we return
-			// the cached data instead -- saves query volume when the
-			// cached glue/referral already answers the question.
-			if !imr.upgradeIndirectCacheHits() && crrset.RRset != nil && crrset.RRset.RRtype == qtype {
-				imr.lgImr().Debug("ImrQuery: returning cached indirect data (UpgradeIndirectCacheHits=false)", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
-				hit = crrset
-				resp.RRset = crrset.RRset
-				// Every path that yields an RRset reports its verdict; here it is
-				// whatever the cache holds for the indirect data (usually none).
-				resp.ValidationState = crrset.State
-				resp.Validated = crrset.State == cache.ValidationStateSecure
-				return &resp, nil
-			}
-			imr.lgImr().Debug("ImrQuery: cache hit but indirect context, issuing direct query", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
-		case cache.ContextPriming, cache.ContextFailure:
-			imr.lgImr().Debug("ImrQuery: cache hit but priming/failure, issuing direct query", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
-		default:
-			imr.lgImr().Debug("ImrQuery: cache hit with unknown context, issuing query", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
+	switch kind := imr.classifyHit(crrset, qtype, edns0.PrivacyNone); kind {
+	case hitDenial:
+		hit = crrset
+		resp.denied(crrset.Context, crrset.State)
+		return &resp, nil
+	case hitAnswer, hitIndirect:
+		hit = crrset
+		resp.RRset = crrset.RRset
+		resp.setVerdict(crrset.State)
+		if kind == hitAnswer && crrset.State != cache.ValidationStateSecure {
+			validateResponse()
 		}
+		return &resp, nil
+	case hitRequery:
+		imr.lgImr().Debug("ImrQuery: cache hit that does not answer, querying", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
 	}
 
 	// One walk answers the question. It starts from the closest cached zone
@@ -1270,74 +1172,36 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 	}
 
 	crrset := imr.Cache.Get(qname, qtype)
+	kind := imr.classifyHit(crrset, qtype, msgoptions.Privacy)
 	if crrset != nil {
-		// Strict privacy: cached data that arrived over an unencrypted
-		// transport cannot be served, so drop the hit and re-query. An
-		// opportunistic client accepted cleartext and keeps the cache hit.
-		if msgoptions.Privacy == edns0.PrivacyStrict && !core.IsEncryptedTransport(crrset.Transport) {
-			imr.lgImr().Debug("ImrResponder: strict privacy requested but cached data came over unencrypted transport, skipping cache", "qname", qname, "qtype", dns.TypeToString[qtype], "transport", core.TransportToString[crrset.Transport])
-			crrset = nil // Force query over encrypted transport
-		}
+		imr.lgImr().Debug("ImrResponder: cache", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context],
+			"transport", core.TransportToString[crrset.Transport], "privacy", msgoptions.Privacy, "hit", hitKindToString[kind])
 	}
+	switch {
 	// qname is a CNAME and the whole chain is in the cache: answer from its
 	// links (serveChain). A chain that is not complete in the cache falls
 	// through to be resolved.
-	if crrset == nil && followsCNAME(ctx, qtype) && imr.serveChain(ctx, w, r, m, qname, qtype, msgoptions, edns0.PrivacyCached, 0) == chainServed {
+	case kind == hitNone && followsCNAME(ctx, qtype) && imr.serveChain(ctx, w, r, m, qname, qtype, msgoptions, edns0.PrivacyCached, 0) == chainServed:
 		return
-	}
-	// Optional fast return for indirect cache hits. By default
-	// Responder falls through to a full iterative query for
-	// Referral/Glue/Hint entries (to get DNSSEC signatures). With
-	// UpgradeIndirectCacheHits=false, return the cached data if it
-	// answers the question — same trade-off as Query's branch.
-	if crrset != nil && !imr.upgradeIndirectCacheHits() &&
-		(crrset.Context == cache.ContextReferral ||
-			crrset.Context == cache.ContextGlue ||
-			crrset.Context == cache.ContextHint) &&
-		crrset.RRset != nil && crrset.RRset.RRtype == qtype {
-		imr.lgImr().Debug("ImrResponder: returning cached indirect data (UpgradeIndirectCacheHits=false)", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
+	// Same verdict-to-response rule as a fresh answer (judgeAnswer). A DS is
+	// published only at the parent, so a DS learned from the parent's referral
+	// (handleReferral) IS the answer: asking the parent again is not needed,
+	// and asking the qname's own servers, as this once did, got their NODATA
+	// for a DS cached as secure. Responder alone serves it.
+	//
+	// It serves NOERROR, so an answer cached with another rcode (a CNAME to a
+	// name that does not exist, NXDOMAIN under RFC 6604) is left to the walk
+	// below, which returns the entry with its rcode.
+	case (kind == hitAnswer && crrset.Rcode == uint8(dns.RcodeSuccess)) || kind == hitIndirect ||
+		(kind == hitRequery && parentSideDS(crrset, qtype)):
 		imr.serveCachedPositive(ctx, w, r, m, qname, qtype, crrset, msgoptions)
 		return
-	}
-	// DS records are exclusively published at the parent zone, so a
-	// cached DS entry with ContextReferral (the canonical path: we
-	// learned it from the parent's referral in handleReferral) IS the
-	// authoritative answer. Serve it directly rather than asking the
-	// parent again for what it already told us. (This branch predates
-	// the iterative loop below asking the parent at all: it used to
-	// take the qname's OWN servers, e.g. net.'s for `net DS`, and hand
-	// the client their NODATA for a DS sitting in cache as secure.)
-	if crrset != nil && qtype == dns.TypeDS && crrset.Context == cache.ContextReferral &&
-		crrset.RRset != nil && crrset.RRset.RRtype == dns.TypeDS && len(crrset.RRset.RRs) > 0 {
-		imr.serveCachedPositive(ctx, w, r, m, qname, qtype, crrset, msgoptions)
+	// A denial, of any qtype. SOA once went to a fresh resolution instead,
+	// which handed the denial's proof SOA back as an answer; and SOA is the
+	// qtype a validator uses to find a zone apex.
+	case kind == hitDenial:
+		imr.writeDenial(w, r, m, imr.revalidateDenial(ctx, crrset, msgoptions), msgoptions, edns0.PrivacyCached)
 		return
-	}
-	if crrset != nil {
-		switch {
-		// A denial, NXDOMAIN or NODATA, whatever the qtype. The NODATA case once
-		// read `&& qtype != dns.TypeSOA`, which sent exactly the SOA queries down
-		// the fall-through path below: out of this switch, into a fresh iterative
-		// resolution, and back into the cache from there -- where the negative
-		// entry's proof SOA was handed back as though it were an answer. SOA is
-		// also the qtype a validator uses to locate a zone apex, so the one qtype
-		// excluded here was the one whose wrong answer made a client conclude
-		// that an ordinary name was a zone cut.
-		//
-		// Whether an entry is negative is carried by its Context, which is
-		// tested here. The qtype says nothing about it: a SOA query for a name
-		// that HAS one is cached as ContextAnswer and handled by the case
-		// below.
-		case crrset.Rcode == uint8(dns.RcodeNameError) && crrset.Context == cache.ContextNXDOMAIN,
-			crrset.Rcode == uint8(dns.RcodeSuccess) && crrset.Context == cache.ContextNoErrNoAns:
-			imr.writeDenial(w, r, m, imr.revalidateDenial(ctx, crrset, msgoptions), msgoptions, edns0.PrivacyCached)
-			return
-		case crrset.Rcode == uint8(dns.RcodeSuccess) && crrset.Context == cache.ContextAnswer &&
-			crrset.RRset != nil && crrset.RRset.RRtype == qtype:
-			// Same verdict-to-response rule as a fresh answer
-			// (ProcessAuthDNSResponse, dispositionFor).
-			imr.serveCachedPositive(ctx, w, r, m, qname, qtype, crrset, msgoptions)
-			return
-		}
 	}
 
 	m.SetRcode(r, dns.RcodeServerFailure)
@@ -1396,9 +1260,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		if outcome == chainIncomplete || (rrset != nil && len(rrset.RRs) > 0) {
 			imr.lgImr().Debug("ProcessAuthDNSResponse: a CNAME chain was followed but cannot be answered from its links",
 				"qname", qname, "qtype", dns.TypeToString[qtype])
-			m.Answer, m.Ns = nil, nil
-			m.SetRcode(r, dns.RcodeServerFailure)
-			w.WriteMsg(m)
+			writeServfail(w, r, m, 0, "", false)
 			return
 		}
 	}
@@ -1462,64 +1324,14 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		//
 		// The verdict is the validation's, whatever the client asked for: DO
 		// decides what the answer carries, not whether it is judged. handleAnswer
-		// has normally just validated this RRset and cached the verdict; reuse
-		// it unless it is one that says "could not tell yet".
-		vstate := cache.ValidationStateNone
-		var edeCode uint16
-		var edeText string
-		if imr.Cache != nil {
-			if c := entry; c != nil && verdictReusable(c.State) {
-				vstate, edeCode, edeText = c.State, c.EDECode, c.EDEText
-			} else {
-				// With the proof kept for an answer synthesized from a
-				// wildcard.
-				var proof []*core.RRset
-				if entry != nil {
-					proof = entry.WildcardProof
-				}
-				v, err := imr.Cache.ValidateAnswer(ctx, rrset, proof)
-				vstate, edeCode, edeText = v.State, v.EDECode, v.EDEText
-				if err != nil && !msgoptions.CD {
-					imr.lgImr().Error("failed to validate RRset", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
-					m.Answer = nil
-					m.Ns = nil
-					m.SetRcode(r, dns.RcodeServerFailure)
-					if r.IsEdns0() != nil {
-						edns0.AttachEDEToResponse(m, edns0.EDEDNSSECBogus)
-					}
-					w.WriteMsg(m)
-					return
-				}
-			}
-		}
-		disp, ede := imr.dispositionFor(vstate, edeCode, len(rrset.RRSIGs) > 0, msgoptions)
-		switch disp {
-		case answerServeSecure:
-			m.AuthenticatedData = adWanted(r, msgoptions)
-		case answerServfail:
-			m.Answer = nil
-			m.Ns = nil
-			m.SetRcode(r, dns.RcodeServerFailure)
-			if vstate == cache.ValidationStateBogus && edeCode == 0 {
-				// Record the verdict on the entry, and take its more specific EDE.
-				if code, text := imr.Cache.MarkRRsetBogus(qname, qtype, rrset, msgoptions.DO); code != 0 {
-					ede, edeText = code, text
-				}
-			}
-			if r.IsEdns0() != nil {
-				if edeText != "" {
-					edns0.AttachEDEToResponseWithText(m, ede, edeText, msgoptions.DO)
-				} else {
-					edns0.AttachEDEToResponse(m, ede)
-				}
-			}
-			w.WriteMsg(m)
+		// has normally just validated this RRset and cached the verdict
+		// (judgeAnswer).
+		v, _ := imr.judgeAnswer(ctx, qname, qtype, rrset, entry, msgoptions, true)
+		if v.disp == answerServfail {
+			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
 			return
 		}
-		appendWildcardProof(m, entry, msgoptions)
-		attachAnswerEDE(m, r, vstate, edeCode, edeText, msgoptions)
-		imr.setPrivacyStatus(m, msgoptions, privacyStatusFor(transport))
-		w.WriteMsg(m)
+		imr.writeAnswer(w, r, m, entry, v, msgoptions, privacyStatusFor(transport))
 		return
 	}
 	// A negative answer was fetched over a transport just as a positive one

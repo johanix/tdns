@@ -289,20 +289,17 @@ func (rrcache *RRsetCacheT) ValidateRRset(ctx context.Context, rrset *core.RRset
 // reusableVerdict returns the verdict cached for rrset, when the entry holds
 // the same RRs and RRSIGs, has not expired, and its verdict can be reused.
 func (rrcache *RRsetCacheT) reusableVerdict(rrset *core.RRset) (ValidationState, bool) {
-	// The ValidationState enum starts at iota+1, so the zero value
-	// (Go-default-initialised) is 0, NOT ValidationStateNone (=1). A cached
-	// entry written without an explicit State field has State==0 and must be
-	// treated as "not validated yet", not as a usable cached verdict.
-	//
-	// Indeterminate is not reused either. It records that the chain could not be
-	// followed when the entry was made -- a DNSKEY fetch that timed out, an
-	// anchor not loaded yet -- and reusing it turned a moment's gap into the
-	// verdict for the rest of the entry's lifetime.
+	// Only a verdict that can be served as it stands is reused
+	// (ValidationState.Reusable). Not the zero value: a cached entry written
+	// without an explicit State field is "not validated yet". Nor
+	// Indeterminate: it records that the chain could not be followed when the
+	// entry was made -- a DNSKEY fetch that timed out, an anchor not loaded yet
+	// -- and reusing it turned a moment's gap into the verdict for the rest of
+	// the entry's lifetime.
 	//
 	// Get returns nothing for an entry that has expired.
 	cached := rrcache.Get(rrset.Name, rrset.RRtype)
-	if cached == nil || cached.State <= ValidationStateNone || cached.State == ValidationStateIndeterminate ||
-		!rrcache.sameRRsetAndSigs(cached, rrset) {
+	if cached == nil || !cached.State.Reusable() || !rrcache.sameRRsetAndSigs(cached, rrset) {
 		return ValidationStateNone, false
 	}
 	if rrcache.Debug {

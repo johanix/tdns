@@ -230,6 +230,20 @@ const (
 	ValidationStateIndeterminate
 )
 
+// Reusable reports whether a cached verdict can be served as it stands:
+// Secure, Insecure or Bogus. Indeterminate and no verdict (None, or the zero
+// value of an entry written without one) cannot: they mean the chain was not
+// available when the entry was made, a DNSKEY fetch that timed out or an
+// anchor not loaded yet, and only validating again finds out whether it is
+// now.
+func (s ValidationState) Reusable() bool {
+	switch s {
+	case ValidationStateSecure, ValidationStateInsecure, ValidationStateBogus:
+		return true
+	}
+	return false
+}
+
 var ValidationStateToString = map[ValidationState]string{
 	ValidationStateNone:          "none",
 	ValidationStateInsecure:      "insecure",

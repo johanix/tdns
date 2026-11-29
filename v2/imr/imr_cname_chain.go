@@ -102,8 +102,7 @@ func validatingCNAME(ctx context.Context, name string) bool {
 // cleartext does not count.
 func (imr *Imr) cachedLink(qname string, privacy edns0.PrivacyLevel) (*cache.CachedRRset, string, bool) {
 	link := imr.Cache.Get(qname, dns.TypeCNAME)
-	if link == nil || link.Context != cache.ContextAnswer ||
-		(privacy == edns0.PrivacyStrict && !core.IsEncryptedTransport(link.Transport)) {
+	if link == nil || link.Context != cache.ContextAnswer || !usableUnder(link, privacy) {
 		return nil, "", false
 	}
 	target, ok := cnameTarget(link.RRset)
@@ -396,7 +395,7 @@ func (imr *Imr) chainEntry(name string, t uint16, privacy edns0.PrivacyLevel, gr
 	} else if e = imr.Cache.Peek(name, t); e != nil && e.Expiration.Before(cache.Now().Add(-grace)) {
 		e = nil
 	}
-	if e == nil || (privacy == edns0.PrivacyStrict && !core.IsEncryptedTransport(e.Transport)) {
+	if e == nil || !usableUnder(e, privacy) {
 		return nil
 	}
 	return e
@@ -451,9 +450,8 @@ func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, 
 // (chainIncomplete).
 //
 // Each part is judged by the rule for a single answer:
-//   - a positive part (a link, or the data at the end) by dispositionFor, with
-//     a verdict that says "could not tell yet" asked again, as
-//     serveCachedPositive does;
+//   - a positive part (a link, or the data at the end) by judgeAnswer, as a
+//     cached answer is;
 //   - a synthesized CNAME by the verdict of its DNAME, which is served ahead of
 //     it;
 //   - a denial at the end by denialServfail, validated again when it is held
@@ -466,9 +464,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 	links, final, started, err := imr.chainAt(qname, qtype, msgoptions.Privacy, grace)
 	if err != nil {
 		imr.lgImr().Debug("ImrResponder: refusing a CNAME chain", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
-		m.Answer, m.Ns = nil, nil
-		m.SetRcode(r, dns.RcodeServerFailure)
-		w.WriteMsg(m)
+		writeServfail(w, r, m, 0, "", false)
 		return chainServed
 	}
 	if !started {
@@ -491,37 +487,17 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 	// judge applies the positive-answer rule to one part. False means the
 	// part fails the answer, which has been written as a SERVFAIL.
 	judge := func(e *cache.CachedRRset) bool {
-		state, edeCode, edeText := e.State, e.EDECode, e.EDEText
-		signed := e.RRset != nil && len(e.RRset.RRSIGs) > 0
-		if !verdictReusable(state) && signed && !msgoptions.CD {
-			// With the proof kept for a part synthesized from a wildcard.
-			if v, err := imr.Cache.ValidateAnswer(ctx, e.RRset, e.WildcardProof); err == nil {
-				state, edeCode, edeText = v.State, v.EDECode, v.EDEText
-			}
-		}
-		disp, ede := imr.dispositionFor(state, edeCode, signed, msgoptions)
-		switch disp {
+		v, _ := imr.judgeAnswer(ctx, qname, qtype, e.RRset, e, msgoptions, false)
+		switch v.disp {
 		case answerServfail:
-			imr.lgImr().Debug("ImrResponder: returning SERVFAIL for a CNAME chain with a part that did not validate",
-				"qname", qname, "qtype", dns.TypeToString[qtype], "part", e.Name, "type", dns.TypeToString[e.RRtype],
-				"state", cache.ValidationStateToString[state], "edeCode", ede)
-			m.Answer, m.Ns = nil, nil
-			m.SetRcode(r, dns.RcodeServerFailure)
-			if r.IsEdns0() != nil {
-				if edeCode != 0 && edeText != "" {
-					edns0.AttachEDEToResponseWithText(m, edeCode, edeText, msgoptions.DO)
-				} else {
-					edns0.AttachEDEToResponse(m, ede)
-				}
-			}
-			w.WriteMsg(m)
+			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
 			return false
 		case answerServe:
 			secure = false
 		}
 		proven = append(proven, e)
-		if edeBeside(state, edeCode) {
-			beside.state, beside.code, beside.text = state, edeCode, edeText
+		if edeBeside(v.state, v.edeCode) {
+			beside.state, beside.code, beside.text = v.state, v.edeCode, v.edeText
 		}
 		return true
 	}

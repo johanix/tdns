@@ -1405,92 +1405,25 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 		lg.Printf("IterativeDNSQuery: servers for %q: %+v", qname, servernames)
 	}
 
+	// The cache, unless forced past it (classifyHit). A denial returns no
+	// RRset: its RRset is the SOA that proves it, and every caller tests the
+	// RRset first, so a cached NODATA once came back with the zone's SOA in
+	// the answer section (#518). The caller reads the proof from the cache.
 	if !force {
 		crrset := imr.Cache.Get(qname, qtype)
-		if crrset != nil {
-			// Only use cached answer if it's a direct answer or negative response.
-			// Don't use referrals, glue, hints, priming, or failures - issue a direct query instead
-			// to get DNSSEC signatures and upgrade the quality of the data.
-			switch crrset.Context {
-			case cache.ContextAnswer, cache.ContextNoErrNoAns, cache.ContextNXDOMAIN:
-				// These are direct answers or negative responses - safe to use
-				// Strict privacy: cached data that arrived over an
-				// unencrypted transport is not usable, so re-query. An
-				// opportunistic client accepted cleartext, so it keeps the
-				// cache hit rather than paying for a re-query it did not ask
-				// for.
-				if privacy == edns0.PrivacyStrict && !core.IsEncryptedTransport(crrset.Transport) {
-					if imr.Debug {
-						lg.Printf("IterativeDNSQuery: strict privacy requested but cached data for %s %s came over unencrypted transport (%s), skipping cache", qname, dns.TypeToString[qtype], core.TransportToString[crrset.Transport])
-					}
-					crrset = nil // Force query over encrypted transport
-				} else {
-					if imr.Debug {
-						lg.Printf("IterativeDNSQuery: found answer to <%s, %s> in cache (result=%s)", qname, dns.TypeToString[qtype], cache.CacheContextToString[crrset.Context])
-					}
-					// A NEGATIVE entry's RRset is the SOA that PROVES the
-					// denial, not an answer to the question. Returning it as
-					// the answer RRset is how a cached NODATA came back with
-					// the zone apex SOA in the ANSWER section, under a qname
-					// that SOA does not even own: every caller tests the
-					// RRset first (ProcessAuthDNSResponse: `if rrset != nil {
-					// m.Answer = rrset.RRs }`) and never reaches the context
-					// switch that would have written the denial (writeDenial) and
-					// put the SOA in AUTHORITY where it belongs.
-					//
-					// The cold resolution was correct and every cache hit
-					// afterwards was wrong, which is the signature of a defect
-					// on this path rather than in the negative proof itself.
-					//
-					// The context is what carries the meaning of a negative
-					// entry; the caller re-reads the proof from the cache
-					// through writeDenial, which also restores the
-					// AD bit from the entry's validation state.
-					if crrset.Context == cache.ContextNoErrNoAns || crrset.Context == cache.ContextNXDOMAIN {
-						return nil, int(crrset.Rcode), crrset.Context, crrset.Transport, nil
-					}
-					return crrset.RRset, int(crrset.Rcode), crrset.Context, crrset.Transport, nil
-				}
-			case cache.ContextReferral, cache.ContextGlue, cache.ContextHint:
-				// Indirect contexts. By default re-query to upgrade
-				// quality (get DNSSEC signatures). With the
-				// UpgradeIndirectCacheHits=false toggle, return the
-				// cached data if it matches qtype.
-				if !imr.upgradeIndirectCacheHits() && crrset.RRset != nil && crrset.RRset.RRtype == qtype {
-					if privacy == edns0.PrivacyStrict && !core.IsEncryptedTransport(crrset.Transport) {
-						// Strict privacy still wins -- need encrypted transport
-						crrset = nil
-					} else {
-						if imr.Debug {
-							lg.Printf("IterativeDNSQuery: returning cached indirect data for <%s, %s> (UpgradeIndirectCacheHits=false, context=%s)", qname, dns.TypeToString[qtype], cache.CacheContextToString[crrset.Context])
-						}
-						return crrset.RRset, int(crrset.Rcode), crrset.Context, crrset.Transport, nil
-					}
-				} else if imr.Debug {
-					lg.Printf("IterativeDNSQuery: found <%s, %s> in cache with context=%s, but issuing direct query to upgrade quality and get DNSSEC signatures", qname, dns.TypeToString[qtype], cache.CacheContextToString[crrset.Context])
-				}
-				// Fall through to issue query
-			case cache.ContextPriming, cache.ContextFailure:
-				if imr.Debug {
-					lg.Printf("IterativeDNSQuery: found <%s, %s> in cache with context=%s, issuing direct query", qname, dns.TypeToString[qtype], cache.CacheContextToString[crrset.Context])
-				}
-				// Fall through to issue query
-			default:
-				// Unknown context - be safe and issue query
-				if imr.Debug {
-					lg.Printf("IterativeDNSQuery: found <%s, %s> in cache with unknown context=%s, issuing query", qname, dns.TypeToString[qtype], cache.CacheContextToString[crrset.Context])
-				}
-				// Fall through to issue query
-			}
-		} else {
-			if imr.Debug {
-				lg.Printf("IterativeDNSQuery: answer to <%s, %s> not present in cache", qname, dns.TypeToString[qtype])
-			}
+		kind := imr.classifyHit(crrset, qtype, privacy)
+		if imr.Debug && crrset != nil {
+			lg.Printf("IterativeDNSQuery: <%s, %s> in cache: context=%s transport=%s: %s", qname, dns.TypeToString[qtype],
+				cache.CacheContextToString[crrset.Context], core.TransportToString[crrset.Transport], hitKindToString[kind])
 		}
-	} else {
-		if imr.Debug {
-			lg.Printf("IterativeDNSQuery: forcing re-query of <%s, %s>, bypassing cache", qname, dns.TypeToString[qtype])
+		switch kind {
+		case hitDenial:
+			return nil, int(crrset.Rcode), crrset.Context, crrset.Transport, nil
+		case hitAnswer, hitIndirect:
+			return crrset.RRset, int(crrset.Rcode), crrset.Context, crrset.Transport, nil
 		}
+	} else if imr.Debug {
+		lg.Printf("IterativeDNSQuery: forcing re-query of <%s, %s>, bypassing cache", qname, dns.TypeToString[qtype])
 	}
 
 	// qname is a CNAME we hold: follow it from the cache rather than asking
