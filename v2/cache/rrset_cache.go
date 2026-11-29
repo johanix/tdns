@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"slices"
 	"sort"
@@ -112,14 +111,13 @@ func NewDNSClients(lg *log.Logger) map[core.Transport]core.DNSClienter {
 
 // NewRRsetCache creates and initializes an RRsetCacheT with per-transport DNS clients and empty concurrent maps.
 //
-// The returned cache has ready-to-use concurrent maps for RRsets, Servers, ServerMap, AuthServerMap, ZoneMap and a reference to the global DnskeyCache, along with per-transport DNS clients (Do53, DoT, DoH, DoQ) using standard ports. The provided logger is used for cache logging (nil is the log package's); the verbose and debug flags enable their respective logging modes.
+// The returned cache has ready-to-use concurrent maps for RRsets, ServerMap, AuthServerMap, ZoneMap and a reference to the global DnskeyCache, along with per-transport DNS clients (Do53, DoT, DoH, DoQ) using standard ports. The provided logger is used for cache logging (nil is the log package's); the verbose and debug flags enable their respective logging modes.
 func NewRRsetCache(lg *log.Logger, verbose, debug bool) *RRsetCacheT {
 	if lg == nil {
 		lg = log.Default()
 	}
 	return &RRsetCacheT{
 		RRsets:               core.NewCmap[CachedRRset](),
-		Servers:              core.NewNameMap[[]string](),               // servers stored as []string{ "1.2.3.4:53", "9.8.7.6:53"}
 		ServerMap:            core.NewNameMap[map[string]*AuthServer](), // servers stored as map[nsname]*AuthServer{}
 		stubZones:            core.NewNameMap[struct{}](),               // the zones AddStub stored a server map for
 		families:             &familyPolicy{},                           // both address families until SetAddressFamilies says otherwise
@@ -364,15 +362,6 @@ func (rrcache *RRsetCacheT) FlushDomain(domain string, keepStructural bool) (int
 
 	if !keepStructural && removed > 0 {
 		var auxKeys []string
-		for item := range rrcache.Servers.IterBuffered() {
-			if isSubdomainOf(item.Key, domain) {
-				auxKeys = append(auxKeys, item.Key)
-			}
-		}
-		for _, key := range auxKeys {
-			rrcache.Servers.Remove(key)
-		}
-		auxKeys = auxKeys[:0]
 		rrcache.serverMapMu.Lock()
 		for item := range rrcache.ServerMap.IterBuffered() {
 			if isSubdomainOf(item.Key, domain) && !rrcache.keepsServerMap(item.Key) {
@@ -439,17 +428,8 @@ func (rrcache *RRsetCacheT) FlushAll() int {
 		rrcache.RRsets.Remove(key)
 	}
 
-	// Clear non-root Servers and ServerMap entries
+	// Clear non-root ServerMap entries
 	var auxKeys []string
-	for item := range rrcache.Servers.IterBuffered() {
-		if dns.CanonicalName(item.Key) != "." {
-			auxKeys = append(auxKeys, item.Key)
-		}
-	}
-	for _, key := range auxKeys {
-		rrcache.Servers.Remove(key)
-	}
-	auxKeys = auxKeys[:0]
 	rrcache.serverMapMu.Lock()
 	for item := range rrcache.ServerMap.IterBuffered() {
 		if dns.CanonicalName(item.Key) != "." && !rrcache.keepsServerMap(item.Key) {
@@ -1075,10 +1055,6 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 		return nil, fmt.Errorf("No NS records found in root hints from %s", source)
 	}
 
-	// Store root zone data
-	// cache.Data["."] = rootData
-	var servers []string
-
 	// Store glue records for root nameservers
 	rrcache.DebugLog().Printf("Found %d glue records", len(glueRecords))
 	for name, rrs := range glueRecords {
@@ -1097,10 +1073,8 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 			typeGroups[rrtype] = append(typeGroups[rrtype], rr)
 			switch rr.Header().Rrtype {
 			case dns.TypeA:
-				servers = append(servers, net.JoinHostPort(rr.(*dns.A).A.String(), "53"))
 				tmpsrv.AddAddr(rr.(*dns.A).A.String())
 			case dns.TypeAAAA:
-				servers = append(servers, net.JoinHostPort(rr.(*dns.AAAA).AAAA.String(), "53"))
 				tmpsrv.AddAddr(rr.(*dns.AAAA).AAAA.String())
 			}
 		}
@@ -1138,7 +1112,6 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 		rrcache.ServerMap.Set(".", authMap)
 	}
 	rrcache.serverMapMu.Unlock()
-	rrcache.Servers.Set(".", servers)
 
 	if rrcache.Debug {
 		rrcache.Logger.Printf("*** RRsetCache: seeded root hints from %s: %v", source, rootns)
@@ -1227,7 +1200,7 @@ func (rrcache *RRsetCacheT) FindClosestKnownZone(qname string) (string, map[stri
 	// var servers []string
 	var servers map[string]*AuthServer
 	if rrcache.Debug {
-		rrcache.Logger.Printf("FindClosestKnownZone: checking qname %q against %d zones with data in cache", qname, rrcache.Servers.Count())
+		rrcache.Logger.Printf("FindClosestKnownZone: checking qname %q against %d zones with data in cache", qname, rrcache.ServerMap.Count())
 	}
 
 	for item := range rrcache.ServerMap.IterBuffered() {

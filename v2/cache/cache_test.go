@@ -128,9 +128,6 @@ func TestNewRRsetCache(t *testing.T) {
 	if rrcache.RRsets == nil {
 		t.Fatal("RRsetCache.RRsets is nil")
 	}
-	if rrcache.Servers == nil {
-		t.Fatal("RRsetCache.Servers is nil")
-	}
 	if rrcache.ServerMap == nil {
 		t.Fatal("RRsetCache.ServerMap is nil")
 	}

@@ -4,6 +4,7 @@
 package imr
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -13,14 +14,13 @@ import (
 	"testing"
 	"time"
 
-	cache "github.com/johanix/tdns/v2/cache"
 	"github.com/miekg/dns"
 )
 
-// AuthDNSQuery, both the function and the Imr's, asks over UDP with a 4096-byte
-// buffer. A reply with TC set is not an answer: what it carries is some of
-// what the server would say, or none of it, and an empty one read as "no data"
-// (#998). Post-quantum DNSKEY RRsets are what take a reply past the buffer.
+// AuthDNSQuery asks over UDP with a 4096-byte buffer. A reply with TC set is
+// not an answer: what it carries is some of what the server would say, or
+// none of it, and an empty one read as "no data" (#998). Post-quantum DNSKEY
+// RRsets are what take a reply past the buffer.
 //
 // The double below is an authoritative server on loopback, one port for UDP and
 // TCP. What it answers is chosen by the first label of the name asked, and
@@ -34,6 +34,7 @@ import (
 //	cutplain   UDP: the packet ends inside the third record, TC not set
 //	tcpcut     UDP: TC set and nothing else.   TCP: the packet ends inside the third record
 //	tcboth     TC set over UDP and over TCP
+//	any other  NXDOMAIN
 const tcZone = "tc.test."
 
 const tcWhole = 3 // the A records of a whole answer
@@ -215,50 +216,22 @@ func (w tcWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// tcResult is what an AuthDNSQuery says of an A query. cached is the Imr's
-// cache entry for it afterwards, nil for the function, which has no cache.
+// tcResult is what AuthDNSQuery says of an A query.
 type tcResult struct {
-	rrs    int
-	rcode  int
-	err    error
-	cached *cache.CachedRRset
+	rrs   int
+	rcode int
+	err   error
 }
 
 // tcAsk asks addrs for name's A RRset.
-type tcAsk func(t *testing.T, name string, addrs []string, verbose bool) tcResult
-
-// tcAskers are the two AuthDNSQuery, by name.
-var tcAskers = []struct {
-	name string
-	ask  tcAsk
-}{
-	{"AuthDNSQuery", func(t *testing.T, name string, addrs []string, verbose bool) tcResult {
-		lg := log.New(tcWriter{t}, "", 0)
-		rrset, rcode, err := AuthDNSQuery(name, lg, addrs, dns.TypeA, verbose)
-		res := tcResult{rcode: rcode, err: err}
-		if rrset != nil {
-			res.rrs = len(rrset.RRs)
-		}
-		return res
-	}},
-	{"Imr.AuthDNSQuery", func(t *testing.T, name string, addrs []string, verbose bool) tcResult {
-		lg := log.New(tcWriter{t}, "", 0)
-		imr := newTestImr(t)
-		rrset, rcode, _, err := imr.AuthDNSQuery(context.Background(), name, dns.TypeA, addrs, lg, verbose)
-		res := tcResult{rcode: rcode, err: err, cached: imr.Cache.Peek(name, dns.TypeA)}
-		if rrset != nil {
-			res.rrs = len(rrset.RRs)
-		}
-		return res
-	}},
-}
-
-// cachedRRs is how many records the cache holds for the answer, 0 for none.
-func (r tcResult) cachedRRs() int {
-	if r.cached == nil || r.cached.RRset == nil {
-		return 0
+func tcAsk(t *testing.T, name string, addrs []string, verbose bool) tcResult {
+	lg := log.New(tcWriter{t}, "", 0)
+	rrset, rcode, err := AuthDNSQuery(name, lg, addrs, dns.TypeA, verbose)
+	res := tcResult{rcode: rcode, err: err}
+	if rrset != nil {
+		res.rrs = len(rrset.RRs)
 	}
-	return len(r.cached.RRset.RRs)
+	return res
 }
 
 // A reply with TC set is asked again over TCP, and the TCP reply is the answer:
@@ -270,74 +243,80 @@ func TestAuthDNSQueryTruncated(t *testing.T) {
 		rrs     int  // records the answer holds
 		wantErr bool // no server has answered
 		tcp     int  // queries over TCP the double saw
+		rcode   int  // the rcode returned: the last reply's, 0 for none
 	}{
-		{"plain", tcWhole, false, 0},
-		{"nodata", 0, false, 0},
-		{"emptytc", tcWhole, false, 1},
-		{"partialtc", tcWhole, false, 1},
-		{"cuttc", tcWhole, false, 1},
-		{"cutplain", 0, true, 0},
-		{"tcpcut", 0, true, 1},
-		{"tcboth", 0, true, 1},
+		{"plain", tcWhole, false, 0, dns.RcodeSuccess},
+		{"nodata", 0, false, 0, dns.RcodeSuccess},
+		{"emptytc", tcWhole, false, 1, dns.RcodeSuccess},
+		{"partialtc", tcWhole, false, 1, dns.RcodeSuccess},
+		{"cuttc", tcWhole, false, 1, dns.RcodeSuccess},
+		{"cutplain", 0, true, 0, 0},
+		{"tcpcut", 0, true, 1, 0},
+		{"tcboth", 0, true, 1, 0},
+		{"nxdomain", 0, true, 0, dns.RcodeNameError},
 	}
-	for _, f := range tcAskers {
-		for _, verbose := range []bool{false, true} {
-			for _, c := range cases {
-				t.Run(fmt.Sprintf("%s/verbose=%t/%s", f.name, verbose, c.label), func(t *testing.T) {
-					d := startTCDouble(t, true)
-					res := f.ask(t, c.label+"."+tcZone, []string{d.addr}, verbose)
+	for _, verbose := range []bool{false, true} {
+		for _, c := range cases {
+			t.Run(fmt.Sprintf("verbose=%t/%s", verbose, c.label), func(t *testing.T) {
+				d := startTCDouble(t, true)
+				res := tcAsk(t, c.label+"."+tcZone, []string{d.addr}, verbose)
 
-					if res.rrs != c.rrs {
-						t.Errorf("%d records in the answer, want %d", res.rrs, c.rrs)
-					}
-					if (res.err != nil) != c.wantErr {
-						t.Errorf("error %v, want an error: %t", res.err, c.wantErr)
-					}
-					if got := d.queries(false, c.label); got != 1 {
-						t.Errorf("%d queries over UDP, want 1", got)
-					}
-					if got := d.queries(true, c.label); got != c.tcp {
-						t.Errorf("%d queries over TCP, want %d", got, c.tcp)
-					}
-					if f.name == "Imr.AuthDNSQuery" && !c.wantErr && c.rrs > 0 {
-						if got := res.cachedRRs(); got != c.rrs {
-							t.Errorf("the cache holds %d records, want %d", got, c.rrs)
-						}
-					}
-					if f.name == "Imr.AuthDNSQuery" && c.wantErr && res.cached != nil {
-						t.Errorf("an answer nobody gave is in the cache: %+v", res.cached)
-					}
-				})
-			}
+				if res.rrs != c.rrs {
+					t.Errorf("%d records in the answer, want %d", res.rrs, c.rrs)
+				}
+				if (res.err != nil) != c.wantErr {
+					t.Errorf("error %v, want an error: %t", res.err, c.wantErr)
+				}
+				if res.rcode != c.rcode {
+					t.Errorf("rcode %s, want %s", dns.RcodeToString[res.rcode], dns.RcodeToString[c.rcode])
+				}
+				if got := d.queries(false, c.label); got != 1 {
+					t.Errorf("%d queries over UDP, want 1", got)
+				}
+				if got := d.queries(true, c.label); got != c.tcp {
+					t.Errorf("%d queries over TCP, want %d", got, c.tcp)
+				}
+			})
 		}
 	}
 }
 
 // A server that cannot be asked over TCP has not answered: the next is asked.
 func TestAuthDNSQueryTruncatedNoTCP(t *testing.T) {
-	for _, f := range tcAskers {
-		for _, verbose := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/verbose=%t", f.name, verbose), func(t *testing.T) {
-				first := startTCDouble(t, false)
-				name := "emptytc." + tcZone
+	for _, verbose := range []bool{false, true} {
+		t.Run(fmt.Sprintf("verbose=%t", verbose), func(t *testing.T) {
+			first := startTCDouble(t, false)
+			name := "emptytc." + tcZone
 
-				res := f.ask(t, name, []string{first.addr}, verbose)
-				if res.err == nil || res.rrs != 0 {
-					t.Errorf("one server, no TCP: %d records, error %v; want no records and an error", res.rrs, res.err)
-				}
-				if res.cached != nil {
-					t.Errorf("an answer nobody gave is in the cache: %+v", res.cached)
-				}
+			res := tcAsk(t, name, []string{first.addr}, verbose)
+			if res.err == nil || res.rrs != 0 {
+				t.Errorf("one server, no TCP: %d records, error %v; want no records and an error", res.rrs, res.err)
+			}
 
-				second := startTCDouble(t, true)
-				res = f.ask(t, name, []string{first.addr, second.addr}, verbose)
-				if res.err != nil || res.rrs != tcWhole {
-					t.Errorf("then a second server: %d records, error %v; want %d and none", res.rrs, res.err, tcWhole)
-				}
-				if got := second.queries(true, "emptytc"); got != 1 {
-					t.Errorf("%d queries over TCP to the second server, want 1", got)
-				}
-			})
+			second := startTCDouble(t, true)
+			res = tcAsk(t, name, []string{first.addr, second.addr}, verbose)
+			if res.err != nil || res.rrs != tcWhole {
+				t.Errorf("then a second server: %d records, error %v; want %d and none", res.rrs, res.err, tcWhole)
+			}
+			if got := second.queries(true, "emptytc"); got != 1 {
+				t.Errorf("%d queries over TCP to the second server, want 1", got)
+			}
+		})
+	}
+}
+
+// The answer is logged only when verbose: tdns-mp's serving check and NS
+// revalidation ask with verbose off.
+func TestAuthDNSQueryLogsTheAnswerOnlyWhenVerbose(t *testing.T) {
+	d := startTCDouble(t, true)
+	for _, verbose := range []bool{false, true} {
+		var buf bytes.Buffer
+		rrset, _, err := AuthDNSQuery("plain."+tcZone, log.New(&buf, "", 0), []string{d.addr}, dns.TypeA, verbose)
+		if err != nil || len(rrset.RRs) != tcWhole {
+			t.Fatalf("verbose=%t: %v, error %v; want %d records", verbose, rrset, err, tcWhole)
+		}
+		if got := strings.Contains(buf.String(), "stuff in Answer section"); got != verbose {
+			t.Errorf("verbose=%t: the answer logged: %t\n%s", verbose, got, buf.String())
 		}
 	}
 }

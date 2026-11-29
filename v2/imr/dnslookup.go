@@ -136,27 +136,22 @@ func authExchange(m *dns.Msg, ns string) (*dns.Msg, error) {
 	return r, nil
 }
 
-// XXX: Do we still use this anywhere?
+// AuthDNSQuery asks nameservers, in turn, for <qname, rrtype> over Do53 and
+// returns the first answer's records of that type with their RRSIGs. It caches
+// nothing. A NOERROR reply without an answer (NODATA, a referral) ends it with
+// an empty RRset and no error. Any other reply without an answer, or none at
+// all, moves on to the next server; when none is left the error says so, and
+// the rcode is the last reply's, 0 when no server replied. The answer is
+// logged only when verbose. The auth side's child lookups (zone_lookup.go) and
+// NS revalidation (revalidateReferralNS) use it.
 func AuthDNSQuery(qname string, lg *log.Logger, nameservers []string,
 	rrtype uint16, verbose bool) (*core.RRset, int, error) {
-
-	// crrset := RRsetCache.Get(qname, rrtype)
-	// if crrset != nil {
-	//	lg.Printf("AuthDNSQuery: found %s %s in cache", qname, dns.TypeToString[rrtype])
-	//	return crrset.RRset, int(crrset.Rcode), nil
-	// }
 	var rrset core.RRset
 	var rcode int
-
-	// c := dns.Client{Net: "tcp"}
 
 	m := authQueryMsg(qname, rrtype)
 	for _, ns := range nameservers {
 		ns = authServerAddr(ns)
-		if verbose {
-			// lg.Printf("AuthDNSQuery: using nameserver %s for <%s, %s> query\n",
-			// 	ns, qname, dns.TypeToString[rrtype])
-		}
 		r, err := authExchange(m, ns)
 		if err != nil {
 			if verbose {
@@ -164,405 +159,36 @@ func AuthDNSQuery(qname string, lg *log.Logger, nameservers []string,
 			}
 			continue // go to next server
 		}
-
-		if r == nil {
-			continue
-		}
 		if qerr := replyMatchesQuery(r, m); qerr != nil {
 			lg.Printf("AuthDNSQuery: discarding a reply from %s: %v", ns, qerr)
 			continue
 		}
 		rcode = r.MsgHdr.Rcode
-		if len(r.Answer) != 0 {
-			lg.Printf("*** AuthDNSQuery: there is stuff in Answer section:")
-			// for _, rr := range r.Answer {
-			//	lg.Printf("*** AuthDNSQuery: Answer: %s", rr.String())
-			//}
-			lg.Printf("*** AuthDNSQuery:\n%s", PrintMsgSection("Answer", r.Answer, 130))
-			for _, rr := range r.Answer {
-				switch t := rr.Header().Rrtype; t {
-				case rrtype:
-					rrset.RRs = append(rrset.RRs, rr)
-				case dns.TypeRRSIG:
-					rrset.RRSIGs = append(rrset.RRSIGs, rr)
-				default:
-					lg.Printf("Got a %s RR when looking for %s %s",
-						dns.TypeToString[t], qname,
-						dns.TypeToString[rrtype])
-				}
-			}
-
-			// RRsetCache.Set(qname, rrtype, &CachedRRset{
-			//	Name:       qname,
-			//	RRtype:     rrtype,
-			//	Rcode:      uint8(rcode),
-			//	RRset:      &rrset,
-			//	Expiration: time.Now().Add(getMinTTL(rrset.RRs)),
-			// })
-			return &rrset, rcode, nil
-		} else {
+		if len(r.Answer) == 0 {
 			if rcode == dns.RcodeSuccess {
 				return &rrset, rcode, nil // no point in continuing
 			}
 			continue // go to next server
 		}
+		if verbose {
+			lg.Printf("*** AuthDNSQuery: there is stuff in Answer section:")
+			lg.Printf("*** AuthDNSQuery:\n%s", PrintMsgSection("Answer", r.Answer, 130))
+		}
+		for _, rr := range r.Answer {
+			switch t := rr.Header().Rrtype; t {
+			case rrtype:
+				rrset.RRs = append(rrset.RRs, rr)
+			case dns.TypeRRSIG:
+				rrset.RRSIGs = append(rrset.RRSIGs, rr)
+			default:
+				lg.Printf("Got a %s RR when looking for %s %s",
+					dns.TypeToString[t], qname,
+					dns.TypeToString[rrtype])
+			}
+		}
+		return &rrset, rcode, nil
 	}
 	return &rrset, rcode, fmt.Errorf("no Answers found from any auth server looking up '%s %s'", qname, dns.TypeToString[rrtype])
-}
-
-func (imr *Imr) AuthDNSQuery(ctx context.Context, qname string, qtype uint16, nameservers []string,
-	lg *log.Logger, verbose bool) (*core.RRset, int, cache.CacheContext, error) {
-	var rrset core.RRset
-	var rcode int
-
-	// c := dns.Client{Net: "tcp"}
-
-	m := authQueryMsg(qname, qtype)
-	for _, ns := range nameservers {
-		ns = authServerAddr(ns)
-		if verbose {
-			lg.Printf("AuthDNSQuery: using nameserver %s for <%s, %s> query\n",
-				ns, qname, dns.TypeToString[qtype])
-		}
-		r, err := authExchange(m, ns)
-		if err != nil {
-			if verbose {
-				lg.Printf("AuthDNSQuery: no reply from %s: %v", ns, err)
-			}
-			continue // go to next server
-		}
-
-		if r == nil {
-			continue
-		}
-		if qerr := replyMatchesQuery(r, m); qerr != nil {
-			lg.Printf("AuthDNSQuery: discarding a reply from %s: %v", ns, qerr)
-			continue
-		}
-		rcode = r.MsgHdr.Rcode
-		if len(r.Answer) != 0 {
-			if imr.Debug {
-				lg.Printf("*** AuthDNSQuery: there is stuff in Answer section")
-			}
-			for _, rr := range r.Answer {
-				switch t := rr.Header().Rrtype; t {
-				case qtype:
-					rrset.RRs = append(rrset.RRs, rr)
-				case dns.TypeRRSIG:
-					rrset.RRSIGs = append(rrset.RRSIGs, rr)
-				case dns.TypeCNAME:
-					rrset.RRs = append(rrset.RRs, rr)
-					// This is a CNAME RR, we need to look up the target of the CNAME
-					target := rr.(*dns.CNAME).Target
-					maxchase := 10
-					for i := 0; i < maxchase; i++ {
-						select {
-						case <-ctx.Done():
-							return nil, 0, cache.ContextFailure, ctx.Err()
-						default:
-						}
-						lg.Printf("*** AuthDNSQuery: found CNAME for %s: %s. Chasing it.", qname, target)
-						// We need to look up the target of the CNAME
-						tmprrset, rcode, context, err := imr.AuthDNSQuery(ctx, target, qtype, nameservers, lg, verbose)
-						if err != nil {
-							lg.Printf("*** AuthDNSQuery: Error from AuthDNSQuery: %v", err)
-							return nil, rcode, context, err
-						}
-						switch {
-						case tmprrset != nil && len(tmprrset.RRs) != 0:
-							rrset.RRs = append(rrset.RRs, tmprrset.RRs...)
-							if tmprrset.RRs[0].Header().Rrtype == dns.TypeCNAME {
-								// Another CNAME; continue chasing
-								target = tmprrset.RRs[0].(*dns.CNAME).Target
-								continue
-							} else {
-								// seems that we have found the answer; cache it and return.
-								// State explicitly None here (we have raw answer
-								// data but have not validated it). Callers that
-								// care about validation are expected to invoke
-								// the validator and update the cache entry's
-								// State on completion.
-								imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-									Name:       qname,
-									RRtype:     qtype,
-									Rcode:      uint8(rcode),
-									RRset:      &rrset,
-									Context:    cache.ContextAnswer,
-									State:      cache.ValidationStateNone,
-									Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
-									Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-								})
-								return &rrset, rcode, cache.ContextAnswer, nil
-							}
-
-						case rcode == dns.RcodeNameError:
-							// This is a negative response, and <target, qtype> has already been cached
-							// now we only need to cache <qname, qtype>
-							imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-								Name:      qname,
-								RRtype:    qtype,
-								Rcode:     uint8(dns.RcodeNameError),
-								RRset:     nil,
-								Context:   cache.ContextNXDOMAIN,
-								State:     cache.ValidationStateNone,
-								Transport: core.TransportDo53, // AuthDNSQuery path - default to Do53
-							})
-							return nil, rcode, context, nil
-
-						default:
-							// XXX: Here we should also deal with ContextReferral and ContextNoErrNoAns
-							continue
-						}
-					}
-				default:
-					lg.Printf("Got a %s RR when looking for %s %s",
-						dns.TypeToString[t], qname,
-						dns.TypeToString[qtype])
-				}
-			}
-
-			// If rrset is empty (no matching records) and rcode is NOERROR, this is NODATA, not an answer
-			if len(rrset.RRs) == 0 && rcode == dns.RcodeSuccess {
-				// This is a negative response (NODATA), not a positive answer
-				// Don't cache it here - let it fall through to be handled as negative response
-				return nil, rcode, cache.ContextNoErrNoAns, nil
-			}
-			imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-				Name:       qname,
-				RRtype:     qtype,
-				Rcode:      uint8(rcode),
-				RRset:      &rrset,
-				Context:    cache.ContextAnswer,
-				State:      cache.ValidationStateNone,
-				Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
-				Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-			})
-			return &rrset, rcode, cache.ContextAnswer, nil
-		} else if len(r.Ns) != 0 {
-			// This is likely either a negative response or a referral
-			if imr.Debug {
-				lg.Printf("*** AuthDNSQuery: there is stuff in Authority section")
-			}
-			switch rcode {
-			case dns.RcodeSuccess:
-				// this is either a referral or a negative response
-				var rrset core.RRset
-				var zonename string
-
-				// 1. Collect the NS RRset from the Authority section
-				lg.Printf("*** AuthDNSQ: rcode=NOERROR, this is a referral or neg resp")
-				nsMap := map[string]bool{}
-				for _, rr := range r.Ns {
-					switch rr := rr.(type) {
-					case *dns.NS:
-						// this is a referral
-						rrset.RRs = append(rrset.RRs, rr)
-						nsMap[rr.Ns] = true
-					case *dns.SOA:
-						// this is a negative response, but is the SOA right?
-						// Inside the SOA's zone, as a DNS name. A byte suffix
-						// accepted an SOA for "ample." as authorising a denial
-						// for "example." and missed the mis-cased owner an
-						// upstream returns under 0x20 randomisation.
-						if dns.IsSubDomain(rr.Header().Name, qname) {
-							// Yes, this SOA may auth a negative response for qname
-							imr.lgDns().Debug("*** AuthDNSQ: found SOA in Auth, it was a neg resp")
-							imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-								Name:   qname,
-								RRtype: qtype,
-								Rcode:  uint8(rcode),
-								RRset: &core.RRset{
-									Name:   rr.Header().Name,
-									Class:  dns.ClassINET,
-									RRtype: dns.TypeSOA,
-									RRs:    []dns.RR{dns.Copy(rr)},
-								},
-								Context:    cache.ContextNoErrNoAns,
-								State:      cache.ValidationStateNone,
-								Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-								Expiration: cache.Now().Add(time.Duration(rr.Header().Ttl) * time.Second),
-							})
-							return nil, rcode, cache.ContextNoErrNoAns, nil
-						} else {
-							imr.lgDns().Debug("*** The SOA is not correct to speak for qname", "soa", rr.Header().Name, "qname", qname)
-							imr.lgDns().Debug("should never get here")
-						}
-					default:
-					}
-				}
-				if len(rrset.RRs) != 0 {
-					zonename = rrset.RRs[0].Header().Name
-					rrset.Name = zonename
-					rrset.Class = dns.ClassINET
-					rrset.RRtype = dns.TypeNS
-					imr.Cache.Set(zonename, dns.TypeNS, &cache.CachedRRset{
-						Name:       zonename,
-						RRtype:     dns.TypeNS,
-						Rcode:      uint8(rcode),
-						RRset:      &rrset,
-						Context:    cache.ContextReferral,
-						State:      cache.ValidationStateIndeterminate,
-						Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
-						Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-					})
-				}
-
-				// 2. Collect any glue from Additional
-				glue4Map := map[string]core.RRset{}
-				glue6Map := map[string]core.RRset{}
-				var servers []string
-				serverMap := map[string]*cache.AuthServer{}
-				for _, rr := range r.Extra {
-					name := rr.Header().Name
-					if _, exist := nsMap[name]; !exist {
-						imr.lgDns().Debug("*** AuthDNSQuery: non-glue record in Additional", "additional", rr.String())
-						continue
-					}
-					// The zone of the servers asked is not known here, so
-					// only in-domain glue is used (imr_referral_glue.go).
-					if !withinGlueZone(name, referralGlueZone("", zonename)) {
-						imr.lgDns().Debug("AuthDNSQuery: record outside the delegated zone not used", "additional", rr.String(), "zone", zonename)
-						continue
-					}
-					switch rr := rr.(type) {
-					case *dns.A:
-						addr := rr.A.String()
-						servers = append(servers, net.JoinHostPort(addr, "53"))
-						// Use shared AuthServer instance across all zones
-						server := imr.Cache.GetOrCreateAuthServer(name)
-						server.AddAddr(addr)
-						server.SetSrc("answer")
-						if imr.Debug {
-							server.PromoteDebug()
-						}
-						serverMap[cache.ServerKey(name)] = server
-						tmp := glue4Map[name]
-						tmp.RRs = append(tmp.RRs, rr)
-						glue4Map[name] = tmp
-
-					case *dns.AAAA:
-						addr := rr.AAAA.String()
-						servers = append(servers, net.JoinHostPort(addr, "53"))
-						// Use shared AuthServer instance across all zones
-						server := imr.Cache.GetOrCreateAuthServer(name)
-						server.AddAddr(addr)
-						server.SetSrc("answer")
-						if imr.Debug {
-							server.PromoteDebug()
-						}
-						serverMap[cache.ServerKey(name)] = server
-						tmp := glue6Map[name]
-						tmp.RRs = append(tmp.RRs, rr)
-						glue6Map[name] = tmp
-
-					case *dns.SVCB:
-						imr.lgDns().Debug("Additional contains an SVCB, here we should collect the ALPN")
-						svcb := rr
-						// Ensure we have a shared AuthServer instance for this NS
-						server := imr.Cache.GetOrCreateAuthServer(name)
-						serverMap[cache.ServerKey(name)] = server
-						for _, kv := range svcb.Value {
-							if kv.Key() == dns.SVCB_ALPN {
-								if alpn, ok := kv.(*dns.SVCBAlpn); ok {
-									var transports []core.Transport
-									for _, t := range alpn.Alpn {
-										switch t {
-										case "dot":
-											transports = append(transports, core.TransportDoT)
-										case "doh":
-											transports = append(transports, core.TransportDoH)
-										case "doq":
-											transports = append(transports, core.TransportDoQ)
-										}
-									}
-									if alpn, ok := kv.(*dns.SVCBAlpn); ok {
-										server.SetAlpn(alpn.Alpn)
-										server.SetTransports(transports)
-										imr.lgDns().Debug("Found ALPN values for", "name", name, "s", alpn.Alpn)
-									}
-								}
-							}
-						}
-					default:
-					}
-				}
-
-				imr.lgDns().Debug("AuthDNSQuery: adding servers for zone to cache", "count", len(servers), "zone", zonename)
-				imr.Cache.Servers.Set(zonename, servers)
-
-				for nsname, rrset := range glue4Map {
-					if len(rrset.RRs) == 0 {
-						continue
-					}
-					rr := rrset.RRs[0]
-					imr.Cache.SetUnless(nsname, dns.TypeA, &cache.CachedRRset{
-						Name:       nsname,
-						RRtype:     dns.TypeA,
-						RRset:      &rrset,
-						Context:    cache.ContextGlue,
-						State:      cache.ValidationStateIndeterminate,
-						Expiration: cache.Now().Add(time.Duration(rr.Header().Ttl) * time.Second),
-						Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-					}, glueKeeps) // not over a live answer (glueMayReplace)
-				}
-
-				for nsname, rrset := range glue6Map {
-					if len(rrset.RRs) == 0 {
-						continue
-					}
-					rr := rrset.RRs[0]
-					imr.Cache.SetUnless(nsname, dns.TypeAAAA, &cache.CachedRRset{
-						Name:       nsname,
-						RRtype:     dns.TypeAAAA,
-						RRset:      &rrset,
-						Context:    cache.ContextGlue,
-						State:      cache.ValidationStateIndeterminate,
-						Expiration: cache.Now().Add(time.Duration(rr.Header().Ttl) * time.Second),
-						Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-					}, glueKeeps) // not over a live answer (glueMayReplace)
-				}
-
-				return nil, rcode, cache.ContextReferral, nil
-
-			case dns.RcodeNameError:
-				// this is a negative response
-				// For NXDOMAIN, verify SOA exists in authority section
-				var foundSOA bool
-				var ttl uint32
-				for _, rr := range r.Ns {
-					if rr.Header().Rrtype == dns.TypeSOA {
-						foundSOA = true
-						ttl = rr.Header().Ttl
-						break
-					}
-				}
-				if !foundSOA {
-					// Invalid NXDOMAIN response without SOA
-					continue // try next server
-				}
-				// Now we know this is an NXDOMAIN
-				imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-					Name:       qname,
-					RRtype:     qtype,
-					Rcode:      uint8(dns.RcodeNameError),
-					RRset:      nil,
-					Context:    cache.ContextNXDOMAIN,
-					Expiration: cache.Now().Add(time.Duration(ttl) * time.Second),
-					Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-				})
-
-				return nil, rcode, cache.ContextNXDOMAIN, nil
-			default:
-				imr.lgDns().Debug("*** AuthDNSQuery: surprising rcode", "rcode", dns.RcodeToString[rcode])
-			}
-		} else {
-			if rcode == dns.RcodeSuccess {
-				return &rrset, rcode, cache.ContextFailure, nil // no point in continuing
-			}
-			continue // go to next server
-		}
-	}
-	return &rrset, rcode, cache.ContextNoErrNoAns, fmt.Errorf("no Answers found from any auth server looking up '%s %s'", qname, dns.TypeToString[qtype])
 }
 
 // ServerAddrXportTuple represents one prioritized query candidate: a server,
@@ -2697,7 +2323,6 @@ func (imr *Imr) ParseAdditionalForNSAddrs(ctx context.Context, src string, nsrrs
 			"adding", len(serverMap),
 			"zone", zonename)
 	}
-	// rrcache.Servers.Set(zonename, servers)
 	imr.Cache.AddServers(zonename, serverMap)
 
 	if imr.Debug {
@@ -3996,16 +3621,20 @@ func cloneServerMap(src map[string]*cache.AuthServer) map[string]*cache.AuthServ
 	return dst
 }
 
+// revalidateReferralNS asks the zone's own servers for its NS RRset (the
+// static AuthDNSQuery: Do53, RD=0, TC to TCP, the reply's question checked),
+// validates the answer and caches it as an answer with its verdict, then
+// revalidates the in-bailiwick glue. Nothing is cached before the verdict, and
+// a reply that is not an answer (a lame server's NODATA or referral) leaves
+// the cache as it was.
 func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serverMap map[string]*cache.AuthServer) {
-	imr.Cache.Logger.Printf("*** revalidateReferralNS: revalidating NS for zone %s", zonename)
 	if imr.Cache == nil || imr.Options[OptRevalidateNS] != "true" || zonename == "" || len(serverMap) == 0 {
 		return
 	}
-	var existing *cache.CachedRRset
-	if existing = imr.Cache.Get(zonename, dns.TypeNS); existing != nil && existing.Context == cache.ContextAnswer {
+	imr.Cache.Logger.Printf("*** revalidateReferralNS: revalidating NS for zone %s", zonename)
+	if existing := imr.Cache.Get(zonename, dns.TypeNS); existing != nil && existing.Context == cache.ContextAnswer {
 		return
 	}
-	// rrcache.Logger.Printf("*** revalidateReferralNS: existing context is %s, collecting server addresses for revalidation", CacheContextToString[existing.Context])
 	addrs := collectServerAddressesForRevalidation(serverMap, imr.allowHostLocalServers())
 	if len(addrs) == 0 {
 		return
@@ -4020,7 +3649,7 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 	default:
 	}
 
-	rrset, rcode, _, err := imr.AuthDNSQuery(ctx, zonename, dns.TypeNS, addrs, imr.Cache.Logger, imr.Cache.Verbose)
+	rrset, rcode, err := AuthDNSQuery(zonename, imr.Cache.Logger, addrs, dns.TypeNS, imr.Cache.Verbose)
 	if err != nil || rrset == nil || len(rrset.RRs) == 0 {
 		if imr.Cache.Debug && err != nil {
 			imr.lgDns().Error("NS revalidation for failed", "zonename", zonename, "failed", err)
@@ -4063,7 +3692,7 @@ func collectServerAddressesForRevalidation(serverMap map[string]*cache.AuthServe
 	seen := make(map[string]struct{})
 	var out []string
 	for _, server := range serverMap {
-		for _, raw := range server.Addrs {
+		for _, raw := range server.GetAddrs() {
 			if raw == "" {
 				continue
 			}
@@ -4125,7 +3754,7 @@ func (imr *Imr) revalidateGlueRR(ctx context.Context, zonename, host string, rrt
 		return
 	default:
 	}
-	if server == nil || len(server.Addrs) == 0 {
+	if server == nil || len(server.GetAddrs()) == 0 {
 		return
 	}
 	hostServerMap := map[string]*cache.AuthServer{

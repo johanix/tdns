@@ -70,8 +70,7 @@ type RRsetCacheT struct {
 	// The rest are keyed by a bare DNS name and so are NameMaps, which fold for
 	// themselves -- a resolver takes these names off the wire, where 0x20
 	// randomisation means the same name arrives spelled differently every time.
-	RRsets  *core.ConcurrentMap[string, CachedRRset]
-	Servers *core.NameMap[[]string]
+	RRsets *core.ConcurrentMap[string, CachedRRset]
 	// ServerMap is map[zone]map[nsname]*AuthServer.
 	//
 	// INVARIANT: the inner map stored under a zone is IMMUTABLE once

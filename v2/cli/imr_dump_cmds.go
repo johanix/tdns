@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,9 +91,25 @@ func runDumpServers(cmd *cobra.Command, args []string) {
 		return
 	}
 
-	for item := range Conf.Internal.RRsetCache.Servers.IterBuffered() {
+	// The addresses of each zone's servers, as host:port; "auth-servers"
+	// shows the servers themselves.
+	for item := range Conf.Internal.RRsetCache.ServerMap.IterBuffered() {
+		serverMap, ok := Conf.Internal.RRsetCache.ServerMapCopy(item.Key)
+		if !ok {
+			continue // removed between the iteration and the copy
+		}
+		var servers []string
+		for _, server := range serverMap {
+			for _, addr := range server.GetAddrs() {
+				if _, _, err := net.SplitHostPort(addr); err != nil {
+					addr = net.JoinHostPort(addr, "53")
+				}
+				servers = append(servers, addr)
+			}
+		}
+		sort.Strings(servers)
 		fmt.Printf("\nZone: %s\n", item.Key)
-		fmt.Printf("Servers: %v\n", item.Val)
+		fmt.Printf("Servers: %v\n", servers)
 	}
 }
 

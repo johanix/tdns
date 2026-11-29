@@ -98,22 +98,18 @@ func TestDnskeyCacheIsCaseInsensitive(t *testing.T) {
 	}
 }
 
-// The name-keyed indexes: zone state, per-zone server sets, the global server
+// The name-keyed indexes: zone state, per-zone server maps, the global server
 // map, and the TLSA cache. Each is reached with a name that came off the wire.
 func TestCacheNameIndexesAreCaseInsensitive(t *testing.T) {
 	rrcache := testCache(t)
 
 	rrcache.ZoneMap.Set("Example.COM.", &Zone{ZoneName: "Example.COM."})
-	rrcache.Servers.Set("Example.COM.", []string{"192.0.2.1:53"})
 	rrcache.ServerMap.Set("Example.COM.", map[string]*AuthServer{"ns1.example.com.": {Name: "ns1.example.com."}})
 	rrcache.AuthServerMap.Set("NS1.Example.COM.", &AuthServer{Name: "NS1.Example.COM."})
 
 	for _, spelling := range []string{"example.com.", "EXAMPLE.COM.", "Example.COM."} {
 		if _, ok := rrcache.ZoneMap.Get(spelling); !ok {
 			t.Errorf("ZoneMap.Get(%q) missed", spelling)
-		}
-		if _, ok := rrcache.Servers.Get(spelling); !ok {
-			t.Errorf("Servers.Get(%q) missed", spelling)
 		}
 		if _, ok := rrcache.ServerMap.Get(spelling); !ok {
 			t.Errorf("ServerMap.Get(%q) missed", spelling)
