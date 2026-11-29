@@ -2660,7 +2660,9 @@ func (imr *Imr) initializeImrTrustAnchors(ctx context.Context, ic Config) error 
 	// No anchor configured and a root that may not be the IANA root: the
 	// compiled-in anchor is used if that root serves a key that matches it and
 	// signs its DNSKEY RRset with a signature valid now. Until then, lookups run
-	// without it (rootAnchorByProbe keeps trying). A stub or a forward for "."
+	// without it. rootAnchorByProbe tries again while the root cannot be reached
+	// or its signature is outside its validity period, and stops for good when
+	// no key matches or the signature does not verify. A stub or a forward for "."
 	// that leads to a real root is still the real root, and its keys are
 	// validated by the anchor like any other.
 	if len(dsByName) == 0 && len(dnskeysByName) == 0 {
