@@ -51,7 +51,6 @@ func TestTheRootStaysSecureAcrossAKSKRollItsDSAnchorNames(t *testing.T) {
 				_ = w.WriteMsg(m)
 			})
 			imr := verdictImr(t, false)
-			imr.DnskeyCache = imr.Cache.DnskeyCache
 			p := strconv.Itoa(port)
 			imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 			imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
@@ -65,10 +64,10 @@ func TestTheRootStaysSecureAcrossAKSKRollItsDSAnchorNames(t *testing.T) {
 			dsByName := map[string][]*dns.DS{".": {dsOld, dsNew}}
 			imr.seedDSRRsetFromTrustAnchors(".", dsByName["."])
 			if startup {
-				if err := imr.processTrustAnchorZone(t.Context(), ".", dsByName, nil); err != nil {
+				if err := imr.processTrustAnchorZone(t.Context(), ".", dsByName); err != nil {
 					t.Fatalf("processTrustAnchorZone: %v", err)
 				}
-				if k := imr.DnskeyCache.Get(".", oldK.key.KeyTag()); k == nil || !k.TrustAnchor {
+				if k := imr.Cache.DnskeyCache.Get(".", oldK.key.KeyTag()); k == nil || !k.TrustAnchor {
 					t.Fatalf("activation did not make the old KSK a trust anchor: %+v", k)
 				}
 			}

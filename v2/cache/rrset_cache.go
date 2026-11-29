@@ -122,8 +122,6 @@ func NewRRsetCache(lg *log.Logger, verbose, debug bool) *RRsetCacheT {
 		Servers:              core.NewNameMap[[]string](),               // servers stored as []string{ "1.2.3.4:53", "9.8.7.6:53"}
 		ServerMap:            core.NewNameMap[map[string]*AuthServer](), // servers stored as map[nsname]*AuthServer{}
 		stubZones:            core.NewNameMap[struct{}](),               // the zones AddStub stored a server map for
-		anchorZones:          core.NewNameMap[struct{}](),               // the zones a configured trust anchor vouches for
-		anchorDS:             core.NewNameMap[[]*dns.DS](),              // the DS records of the DS trust anchors
 		families:             &familyPolicy{},                           // both address families until SetAddressFamilies says otherwise
 		AuthServerMap:        core.NewNameMap[*AuthServer](),            // Global map: nsname -> *AuthServer (ensures single instance per nameserver)
 		ZoneMap:              core.NewNameMap[*Zone](),                  // zone -> *Zone
@@ -479,42 +477,15 @@ func (rrcache *RRsetCacheT) FlushAll() int {
 // past it, the resolver goes on acting on a verdict about data it no longer
 // holds, and flushing changes nothing (#636).
 func (rrcache *RRsetCacheT) forgetZoneStates(domain string) {
-	anchored := rrcache.trustAnchorZones()
 	var keys []string
 	for item := range rrcache.ZoneMap.IterBuffered() {
-		if !isSubdomainOf(item.Key, domain) {
-			continue
+		if isSubdomainOf(item.Key, domain) && !rrcache.hasTrustAnchor(item.Key) {
+			keys = append(keys, item.Key)
 		}
-		if _, ok := anchored[core.CanonicalizeName(item.Key)]; ok {
-			continue
-		}
-		keys = append(keys, item.Key)
 	}
 	for _, key := range keys {
 		rrcache.ZoneMap.Remove(key)
 	}
-}
-
-// trustAnchorZones returns the canonical names of the zones a configured trust
-// anchor vouches for: those recorded by AddTrustAnchorZone, and those with a
-// trust anchor key in the DNSKEY cache. A DS anchor has no such key until its
-// zone's DNSKEY RRset has matched it, and a flush dropped its zone's state.
-func (rrcache *RRsetCacheT) trustAnchorZones() map[string]struct{} {
-	zones := map[string]struct{}{}
-	if rrcache.anchorZones != nil {
-		for _, zone := range rrcache.anchorZones.Keys() {
-			zones[core.CanonicalizeName(zone)] = struct{}{}
-		}
-	}
-	if rrcache.DnskeyCache == nil {
-		return zones
-	}
-	for item := range rrcache.DnskeyCache.Map.IterBuffered() {
-		if item.Val.TrustAnchor {
-			zones[core.CanonicalizeName(item.Val.Name)] = struct{}{}
-		}
-	}
-	return zones
 }
 
 func isStructuralRRset(cr *CachedRRset, nsHosts map[string]struct{}) bool {
@@ -1487,25 +1458,8 @@ func (rrcache *RRsetCacheT) lookupDnskeyEDE(rrset *core.RRset) (uint16, string, 
 		if signer == "" {
 			continue
 		}
-		// First, try the standard path: check if DS is secure, then look up DNSKEY
-		ds := rrcache.Get(signer, dns.TypeDS)
-		if ds != nil && ds.RRset != nil && len(ds.RRset.RRs) > 0 && ds.State == ValidationStateSecure {
-			dnskey := rrcache.Get(signer, dns.TypeDNSKEY)
-			if dnskey != nil && dnskey.EDECode != 0 {
-				text := dnskey.EDEText
-				if text == "" && dnskey.EDECode == 9 {
-					zone := strings.TrimSuffix(signer, ".")
-					if zone == "" {
-						zone = "."
-					}
-					text = fmt.Sprintf("no DNSKEY matches DS for zone %s", zone)
-				}
-				return dnskey.EDECode, text, true
-			}
-		}
-		// Fallback: even if DS check failed, check if the signer's DNSKEY has EDE info.
-		// This propagates EDE codes (like "No DNSKEY matches DS") to dependent RRsets
-		// even when the DS validation state prevents the standard lookup path.
+		// The signer's DNSKEY RRset carries the EDE its validation failed
+		// with (like "No DNSKEY matches DS"), whatever state its DS is in.
 		dnskey := rrcache.Get(signer, dns.TypeDNSKEY)
 		if dnskey != nil && dnskey.EDECode != 0 {
 			text := dnskey.EDEText

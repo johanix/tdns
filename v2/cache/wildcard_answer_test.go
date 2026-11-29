@@ -349,8 +349,7 @@ func TestValidateAnswerDNSKEYIsNotAWildcard(t *testing.T) {
 	if _, err := generateSigningKey(zsk, 256); err != nil {
 		t.Fatal(err)
 	}
-	rrcache.DnskeyCache.Set(zone, ksk.KeyTag(), &CachedDnskeyRRset{Name: zone, Keyid: ksk.KeyTag(),
-		State: ValidationStateSecure, TrustAnchor: true, Dnskey: *ksk, Expiration: time.Now().Add(time.Hour)})
+	rrcache.AddTrustAnchorKey(zone, ksk)
 	rrs := []dns.RR{dns.Copy(ksk), dns.Copy(zsk)}
 	sig := &dns.RRSIG{Hdr: dns.RR_Header{Ttl: rrs[0].Header().Ttl}, Algorithm: dns.ED25519, KeyTag: ksk.KeyTag(), SignerName: zone,
 		Inception: uint32(time.Now().Add(-time.Hour).Unix()), Expiration: uint32(time.Now().Add(time.Hour).Unix())}

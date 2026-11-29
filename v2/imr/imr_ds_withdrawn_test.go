@@ -109,9 +109,7 @@ func TestAWithdrawnDSMakesTheChildInsecure(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(parent, pk.dnskey.KeyTag(), &cache.CachedDnskeyRRset{
-		Name: parent, Keyid: pk.dnskey.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure,
-		Dnskey: *pk.dnskey, Expiration: cache.Now().Add(30 * 24 * time.Hour)})
+	imr.Cache.AddTrustAnchorKey(parent, pk.dnskey)
 	imr.Cache.ZoneMap.Set(parent, &cache.Zone{ZoneName: parent, State: cache.ValidationStateSecure})
 
 	childState := func() string {

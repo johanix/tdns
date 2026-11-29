@@ -24,13 +24,12 @@ import (
 )
 
 type Imr struct {
-	Cache       *cache.RRsetCacheT
-	DnskeyCache *cache.DnskeyCacheT
-	Options     map[Option]string
-	LineWidth   int // used to truncate long lines in logging and output (eg. DNSKEYs and RRSIGs)
-	Verbose     bool
-	Debug       bool
-	DebugLog    *log.Logger // non-nil when imr debug logging is enabled
+	Cache     *cache.RRsetCacheT
+	Options   map[Option]string
+	LineWidth int // used to truncate long lines in logging and output (eg. DNSKEYs and RRSIGs)
+	Verbose   bool
+	Debug     bool
+	DebugLog  *log.Logger // non-nil when imr debug logging is enabled
 	// RequireDnssecValidation: when true, security-sensitive lookups (TLSA, etc.) require
 	// a secure DNSSEC validation state. Default true; set false in lab environments where
 	// the full DNSSEC chain is not yet established.
@@ -364,7 +363,6 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	}
 	imr := &Imr{
 		Cache:                   rrcache,
-		DnskeyCache:             rrcache.DnskeyCache,
 		Options:                 ic.Options,
 		LineWidth:               130,
 		Verbose:                 ic.Verbose,
@@ -2227,37 +2225,22 @@ func (imr *Imr) parseTrustAnchorsFromConfig(ic Config) (map[string][]*dns.DS, ma
 func (imr *Imr) addDirectDNSKEYTrustAnchors(dnskeysByName map[string][]*dns.DNSKEY) {
 	for name, list := range dnskeysByName {
 		imr.lgImr().Info("zone has DNSKEY trust anchors", "zone", name)
-		exp := cache.Now().Add(365 * 24 * time.Hour)
 		for _, dk := range list {
-			imr.lgImr().Info("adding DNSKEY trust anchor", "zone", name, "keyid", dk.KeyTag())
-			imr.DnskeyCache.Set(name, dk.KeyTag(), &cache.CachedDnskeyRRset{
-				Name:        name,
-				Keyid:       dk.KeyTag(),
-				State:       cache.ValidationStateSecure,
-				TrustAnchor: true,
-				Dnskey:      *dk,
-				Expiration:  exp,
-			})
-			imr.lgImr().Info("added DNSKEY trust anchor", "zone", name, "keyid", dk.KeyTag(), "expires", exp)
+			imr.Cache.AddTrustAnchorKey(name, dk)
+			imr.lgImr().Info("added DNSKEY trust anchor", "zone", name, "keyid", dk.KeyTag())
 		}
 		imr.markAnchorZoneSecure(name, "DNSKEY")
 	}
 }
 
-// markAnchorZoneSecure records a trust anchor's zone as vouched for
-// (RRsetCacheT.AddTrustAnchorZone) and enters it in the ZoneMap as Secure.
+// markAnchorZoneSecure enters a trust anchor's zone, its anchor already
+// recorded (AddTrustAnchorKey, AddTrustAnchorDS), in the ZoneMap as Secure.
 // The anchor says the zone is signed: data in it that does not validate is
 // Bogus, whether or not the zone's DNSKEY RRset has been fetched yet. Without
 // the entry, data the validator found no Secure key for was served as
 // unvalidated.
 func (imr *Imr) markAnchorZoneSecure(name, kind string) {
-	imr.Cache.AddTrustAnchorZone(name)
-	z, exists := imr.Cache.ZoneMap.Get(name)
-	if !exists {
-		z = &cache.Zone{ZoneName: name}
-	}
-	z.SetState(cache.ValidationStateSecure)
-	imr.Cache.ZoneMap.Set(name, z)
+	imr.Cache.SetZoneState(name, cache.ValidationStateSecure)
 	imr.lgImr().Debug("zone added to ZoneMap as secure via trust anchor", "zone", name, "anchor", kind)
 }
 
@@ -2295,80 +2278,23 @@ func (imr *Imr) seedDSRRsetFromTrustAnchors(anchorName string, dslist []*dns.DS)
 	imr.markAnchorZoneSecure(anchorName, "DS")
 }
 
-// matchDSTrustAnchorsToDNSKEYs matches DS trust anchors to DNSKEYs in the fetched RRset.
-func (imr *Imr) matchDSTrustAnchorsToDNSKEYs(anchorName string, dslist []*dns.DS, rrset *core.RRset, exp time.Time) {
+// matchDSTrustAnchorsToDNSKEYs records each DNSKEY in the fetched RRset that
+// one of the zone's DS trust anchors refers to as a trust anchor key, so it
+// can validate the RRset's signatures.
+func (imr *Imr) matchDSTrustAnchorsToDNSKEYs(anchorName string, dslist []*dns.DS, rrset *core.RRset) {
 	for _, rr := range rrset.RRs {
 		dk, ok := rr.(*dns.DNSKEY)
 		if !ok {
 			continue
 		}
-		keyid := dk.KeyTag()
 		for _, ds := range dslist {
-			// RFC 4035 section 5.2: key tag and algorithm, then the digest.
-			// The digest covers the key's algorithm field but not the DS's,
-			// so a DS naming another algorithm would otherwise still match.
-			if ds.KeyTag != keyid || ds.Algorithm != dk.Algorithm {
-				continue
-			}
-			computed := dk.ToDS(ds.DigestType)
-			if computed == nil {
-				continue
-			}
-			if strings.EqualFold(computed.Digest, ds.Digest) {
-				// This DNSKEY matches the DS trust anchor, so it's validated
-				// Add it to DnskeyCache immediately so it can be used to validate the DNSKEY RRset's signatures
-				cdr := cache.CachedDnskeyRRset{
-					Name:        dns.Fqdn(dk.Hdr.Name),
-					Keyid:       keyid,
-					TrustAnchor: true,
-					State:       cache.ValidationStateSecure,
-					Dnskey:      *dk,
-					Expiration:  exp,
-				}
-				imr.DnskeyCache.Set(cdr.Name, cdr.Keyid, &cdr)
-				imr.lgImr().Info("DS matched DNSKEY", "zone", cdr.Name, "keyid", cdr.Keyid, "expires", exp)
+			if cache.KeyMatchesDS(dk, ds) {
+				imr.Cache.AddTrustAnchorKey(anchorName, dk)
+				imr.lgImr().Info("DS matched DNSKEY", "zone", anchorName, "keyid", dk.KeyTag())
+				break
 			}
 		}
 	}
-}
-
-// validateDNSKEYRRsetUsingSeededDS attempts to validate a DNSKEY RRset using seeded DS trust anchors.
-// Returns true if validation succeeded, false otherwise.
-func (imr *Imr) validateDNSKEYRRsetUsingSeededDS(anchorName string, rrset *core.RRset, verbose bool) bool {
-	name := dns.Fqdn(anchorName)
-	seededDS := imr.Cache.Get(anchorName, dns.TypeDS)
-	if seededDS == nil || seededDS.State != cache.ValidationStateSecure || seededDS.RRset == nil {
-		return false
-	}
-	for _, rr := range seededDS.RRset.RRs {
-		ds, ok := rr.(*dns.DS)
-		if !ok {
-			continue
-		}
-		valid, _ := cache.ValidateDNSKEYRRsetUsingDSWithLogger(imr.Cache.Logger, rrset, ds, name, verbose)
-		if valid {
-			imr.lgImr().Debug("DNSKEY RRset validated using DS trust anchor", "zone", anchorName, "keytag", ds.KeyTag)
-			return true
-		}
-	}
-	return false
-}
-
-// validateDNSKEYRRsetUsingDirectTA attempts to validate a DNSKEY RRset using direct DNSKEY trust anchors.
-// Returns true if validation succeeded, false otherwise.
-func (imr *Imr) validateDNSKEYRRsetUsingDirectTA(anchorName string, rrset *core.RRset, verbose bool) bool {
-	name := dns.Fqdn(anchorName)
-	dkc := imr.DnskeyCache
-	for item := range dkc.Map.IterBuffered() {
-		if core.EqualNames(item.Val.Name, name) && item.Val.TrustAnchor && item.Val.State == cache.ValidationStateSecure {
-			valid, _ := cache.ValidateDNSKEYRRsetSignatureWithLogger(imr.Cache.Logger, rrset, item.Val.Keyid, name, &item.Val.Dnskey, verbose)
-			if valid {
-				imr.lgImr().Debug("DNSKEY RRset validated using direct DNSKEY trust anchor", "zone", anchorName, "keytag", item.Val.Keyid)
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // createOrUpdateCachedDNSKEYRRset creates a new CachedRRset or updates an existing one with validated state.
@@ -2408,25 +2334,11 @@ func (imr *Imr) validateAndCacheDNSKEYRRset(ctx context.Context, anchorName stri
 	} else {
 		// Not validated yet, validate using trust anchors directly
 		// This bypasses the normal validation chain which may fail for indeterminate zones
-		verbose := imr.Debug
-		validated := false
-
-		// First, try validation using seeded DS trust anchors
-		if imr.validateDNSKEYRRsetUsingSeededDS(anchorName, rrset, verbose) {
-			validated = true
-		}
-
-		// If DS validation didn't work, try direct DNSKEY trust anchors
-		if !validated {
-			if imr.validateDNSKEYRRsetUsingDirectTA(anchorName, rrset, verbose) {
-				validated = true
-			}
-		}
-
-		if !validated {
+		if !imr.Cache.TrustAnchorValidates(anchorName, rrset) {
 			imr.lgImr().Error("DNSKEY RRset failed to validate using trust anchors", "zone", anchorName)
 			return fmt.Errorf("failed to validate %q DNSKEY RRset using trust anchors", anchorName)
 		}
+		imr.lgImr().Debug("DNSKEY RRset validated using trust anchor", "zone", anchorName)
 
 		vstate = cache.ValidationStateSecure
 		// Update cached RRset with validated state
@@ -2434,56 +2346,6 @@ func (imr *Imr) validateAndCacheDNSKEYRRset(ctx context.Context, anchorName stri
 		imr.Cache.Set(anchorName, dns.TypeDNSKEY, crr)
 	}
 	return nil
-}
-
-// updateDNSKEYCacheFromRRset updates the DNSKEY cache from a validated RRset, preserving trust anchor flags.
-func (imr *Imr) updateDNSKEYCacheFromRRset(anchorName string, rrset *core.RRset, exp time.Time, dnskeysByName map[string][]*dns.DNSKEY) {
-	// Since the DNSKEY RRset validated, mark all contained DNSKEYs as validated in DnskeyCache.
-	// IMPORTANT: Preserve TrustAnchor flag if a DNSKEY was already marked as a trust anchor.
-	// Check both the cache and the dnskeysByName map to determine if a DNSKEY is a trust anchor.
-	trustAnchorKeys := map[uint16]bool{}
-	if dnskeyList, exists := dnskeysByName[anchorName]; exists {
-		for _, dk := range dnskeyList {
-			trustAnchorKeys[dk.KeyTag()] = true
-		}
-	}
-
-	for _, rr := range rrset.RRs {
-		if dk, ok := rr.(*dns.DNSKEY); ok {
-			keyid := dk.KeyTag()
-			// Check if this DNSKEY was already in the cache as a trust anchor
-			existing := imr.DnskeyCache.Get(anchorName, keyid)
-			trustAnchor := false
-			if existing != nil {
-				trustAnchor = existing.TrustAnchor
-			}
-			// Also check if this DNSKEY was in the original trust anchor list
-			if !trustAnchor && trustAnchorKeys[keyid] {
-				trustAnchor = true
-			}
-			cdr := cache.CachedDnskeyRRset{
-				Name:        anchorName,
-				Keyid:       keyid,
-				State:       cache.ValidationStateSecure,
-				TrustAnchor: trustAnchor, // Preserve trust anchor flag
-				Dnskey:      *dk,
-				Expiration:  exp,
-			}
-			imr.DnskeyCache.Set(anchorName, keyid, &cdr)
-			// Log what the store kept, not what was asked for: for a trust
-			// anchor the two differ, and logging the request is how a
-			// 15-minute anchor went unnoticed.
-			stored := cdr.Expiration
-			if k := imr.DnskeyCache.Get(anchorName, keyid); k != nil {
-				stored = k.Expiration
-			}
-			if trustAnchor {
-				imr.lgImr().Info("cached DNSKEY", "zone", cdr.Name, "keyid", cdr.Keyid, "trustAnchor", true, "expires", stored)
-			} else {
-				imr.lgImr().Info("cached DNSKEY", "zone", cdr.Name, "keyid", cdr.Keyid, "expires", stored)
-			}
-		}
-	}
 }
 
 // validateNSRRsetForAnchor validates the NS RRset for a trust anchor zone.
@@ -2580,7 +2442,7 @@ func (imr *Imr) fetchAnchorKeys(ctx context.Context, anchorName string) (*core.R
 }
 
 // processTrustAnchorZone processes a single trust anchor zone: fetches, validates, and caches DNSKEY and NS RRsets.
-func (imr *Imr) processTrustAnchorZone(ctx context.Context, anchorName string, dsByName map[string][]*dns.DS, dnskeysByName map[string][]*dns.DNSKEY) error {
+func (imr *Imr) processTrustAnchorZone(ctx context.Context, anchorName string, dsByName map[string][]*dns.DS) error {
 	imr.lgImr().Info("processing trust anchor zone", "zone", anchorName)
 
 	// Seed DS RRset from trust anchors (if provided) into cache as validated,
@@ -2600,12 +2462,9 @@ func (imr *Imr) processTrustAnchorZone(ctx context.Context, anchorName string, d
 		return err
 	}
 
-	minTTL := cache.GetMinTTL(rrset.RRs)
-	exp := cache.Now().Add(minTTL)
-
 	// If DS present, match and add corresponding DNSKEY(s) to the TA store (trusted)
 	if dslist := dsByName[anchorName]; len(dslist) > 0 {
-		imr.matchDSTrustAnchorsToDNSKEYs(anchorName, dslist, rrset, exp)
+		imr.matchDSTrustAnchorsToDNSKEYs(anchorName, dslist, rrset)
 	}
 
 	// Validate and cache the DNSKEY RRset
@@ -2613,19 +2472,21 @@ func (imr *Imr) processTrustAnchorZone(ctx context.Context, anchorName string, d
 		return err
 	}
 
-	// Update DNSKEY cache from validated RRset, preserving trust anchor flags
-	imr.updateDNSKEYCacheFromRRset(anchorName, rrset, exp, dnskeysByName)
-
-	// Add zone to ZoneMap as secure when DNSKEY RRset validates (DS trust anchor validated)
-	z, exists := imr.Cache.ZoneMap.Get(anchorName)
-	if !exists {
-		z = &cache.Zone{
-			ZoneName: anchorName,
-			State:    cache.ValidationStateIndeterminate,
+	// Every key in the validated RRset is Secure; a trust anchor key keeps its
+	// flag and lifetime. Log what the store kept, not what was asked for: for
+	// a trust anchor the two differ, and logging the request is how a
+	// 15-minute anchor went unnoticed.
+	imr.Cache.AddValidatedKeys(rrset)
+	for _, rr := range rrset.RRs {
+		if dk, ok := rr.(*dns.DNSKEY); ok {
+			if k := imr.Cache.DnskeyCache.Get(anchorName, dk.KeyTag()); k != nil {
+				imr.lgImr().Info("cached DNSKEY", "zone", anchorName, "keyid", k.Keyid, "trustAnchor", k.TrustAnchor, "expires", k.Expiration)
+			}
 		}
 	}
-	z.SetState(cache.ValidationStateSecure)
-	imr.Cache.ZoneMap.Set(anchorName, z)
+
+	// Add zone to ZoneMap as secure when DNSKEY RRset validates (DS trust anchor validated)
+	imr.Cache.SetZoneState(anchorName, cache.ValidationStateSecure)
 	imr.lgImr().Debug("zone added to ZoneMap as secure via DS trust anchor", "zone", anchorName)
 
 	// Validate NS RRset (non-fatal). Not for a forwarded anchor zone: that
@@ -2716,7 +2577,7 @@ func (imr *Imr) initializeImrTrustAnchors(ctx context.Context, ic Config) error 
 			}
 			continue
 		}
-		if err := imr.processTrustAnchorZone(ctx, anchorName, dsByName, dnskeysByName); err != nil {
+		if err := imr.processTrustAnchorZone(ctx, anchorName, dsByName); err != nil {
 			errs = append(errs, fmt.Errorf("trust anchor %s: %w", anchorName, err))
 		}
 	}

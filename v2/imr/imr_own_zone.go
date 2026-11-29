@@ -138,33 +138,12 @@ func (imr *Imr) holdOwnZoneKeys(ctx context.Context, zone OwnZone) *dns.Msg {
 			Transport:  ownZoneTransport,
 		})
 		if state == cache.ValidationStateSecure {
-			dkc := imr.Cache.DnskeyCache
-			for _, rr := range keys.RRs {
-				dk := rr.(*dns.DNSKEY)
-				keyid := dk.KeyTag()
-				// A configured trust anchor for the zone stays one.
-				trustAnchor := false
-				if existing := dkc.Get(apex, keyid); existing != nil {
-					trustAnchor = existing.TrustAnchor
-				}
-				dkc.Set(apex, keyid, &cache.CachedDnskeyRRset{
-					Name:        apex,
-					Keyid:       keyid,
-					State:       cache.ValidationStateSecure,
-					TrustAnchor: trustAnchor,
-					Dnskey:      *dk,
-					Expiration:  exp,
-				})
-			}
+			// A configured trust anchor for the zone stays one.
+			imr.Cache.AddValidatedKeys(keys)
 		}
 	}
 
-	z, exists := imr.Cache.ZoneMap.Get(apex)
-	if !exists {
-		z = &cache.Zone{ZoneName: apex}
-	}
-	z.SetState(state)
-	imr.Cache.ZoneMap.Set(apex, z)
+	imr.Cache.SetZoneState(apex, state)
 	return r
 }
 

@@ -101,15 +101,13 @@ type RRsetCacheT struct {
 	// both, holding serverMapMu. The flushes check and delete under it too, so
 	// none of them can delete a stub stored after its check.
 	stubZones *core.NameMap[struct{}]
-	// anchorZones names the zones a configured trust anchor vouches for, DNSKEY
-	// or DS (AddTrustAnchorZone). A DS anchor puts no key in the DnskeyCache
-	// until its zone's DNSKEY RRset has been fetched and has matched it, so the
-	// cache alone did not show it.
-	anchorZones *core.NameMap[struct{}]
-	// anchorDS holds the DS records of each DS trust anchor (AddTrustAnchorDS).
-	// The DS RRset seeded in the cache from them expires and is flushed like
-	// any other; the anchor does neither (trustAnchorDSRRset).
-	anchorDS *core.NameMap[[]*dns.DS]
+	// anchors holds the configured trust anchors by canonical zone name, DS
+	// and DNSKEY (AddTrustAnchorDS, AddTrustAnchorKey). Every question about
+	// anchors is answered from here: a DS anchor puts no key in the DnskeyCache
+	// until its zone's DNSKEY RRset has matched it, and the DS RRset seeded in
+	// the cache from it expires and is flushed like any other.
+	anchorMu sync.RWMutex
+	anchors  map[string]trustAnchor
 	// families is which address families the resolver uses (SetAddressFamilies).
 	// Every AuthServer the cache creates shares it.
 	families      *familyPolicy

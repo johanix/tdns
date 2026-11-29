@@ -157,7 +157,6 @@ func newAnchorTestImr(t *testing.T) *Imr {
 	t.Helper()
 	imr := newForwardTestImr(t, nil)
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	return imr
 }
 

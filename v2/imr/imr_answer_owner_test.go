@@ -118,8 +118,7 @@ func answerOwnerImr(t *testing.T) *Imr {
 			t.Fatalf("AddStub(%s): %v", zone, err)
 		}
 	}
-	imr.Cache.DnskeyCache.Set(aoZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: aoZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(aoZone, s.key)
 	imr.Cache.ZoneMap.Set(aoZone, &cache.Zone{ZoneName: aoZone, State: cache.ValidationStateSecure})
 	return imr
 }

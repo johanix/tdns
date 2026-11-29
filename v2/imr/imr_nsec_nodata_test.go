@@ -101,8 +101,7 @@ func noDataImr(t *testing.T) *Imr {
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(ndZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: ndZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(ndZone, s.key)
 	imr.Cache.ZoneMap.Set(ndZone, &cache.Zone{ZoneName: ndZone, State: cache.ValidationStateSecure})
 	return imr
 }

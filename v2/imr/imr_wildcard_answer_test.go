@@ -131,7 +131,6 @@ func TestAnIndeterminateWildcardAnswerIsValidatedAgainWithItsProof(t *testing.T)
 	})
 	imr := newForwardTestImr(t, []ForwardConf{{Zone: ".", Upstreams: []UpstreamConf{{Addr: addr, Port: port}}}})
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	if err := imr.Cache.PrimeFromHintsOnly(""); err != nil {
 		t.Fatalf("PrimeFromHintsOnly: %v", err)
 	}
@@ -241,8 +240,7 @@ func wildcardImr(t *testing.T) *Imr {
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(wcnZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: wcnZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(wcnZone, s.key)
 	imr.Cache.ZoneMap.Set(wcnZone, &cache.Zone{ZoneName: wcnZone, State: cache.ValidationStateSecure})
 	return imr
 }

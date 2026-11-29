@@ -141,8 +141,7 @@ func strippingImr(t *testing.T) *Imr {
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(strippedZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: strippedZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(strippedZone, s.key)
 	imr.Cache.ZoneMap.Set(strippedZone, &cache.Zone{ZoneName: strippedZone, State: cache.ValidationStateSecure})
 	return imr
 }

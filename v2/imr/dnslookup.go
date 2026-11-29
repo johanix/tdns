@@ -3753,12 +3753,7 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		// stripped of its RRSIG, left a signed child whose unsigned answers were
 		// served.
 		if vstate == cache.ValidationStateSecure {
-			z, ok := imr.Cache.ZoneMap.Get(zonename)
-			if !ok {
-				z = &cache.Zone{ZoneName: zonename}
-			}
-			z.SetState(vstate)
-			imr.Cache.ZoneMap.Set(zonename, z)
+			imr.Cache.SetZoneState(zonename, vstate)
 		}
 	}
 	// A child the referral has not made Secure is entered as its parent proves
@@ -4408,7 +4403,7 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 	skipDNSKEYValidation := qtype == dns.TypeDNSKEY
 	hasValidatedDS := false
 	if skipDNSKEYValidation {
-		if ds := imr.Cache.Get(qname, dns.TypeDS); ds != nil && ds.RRset != nil && len(ds.RRset.RRs) > 0 && ds.State == cache.ValidationStateSecure {
+		if ds := imr.Cache.ZoneDS(qname); ds != nil && ds.RRset != nil && len(ds.RRset.RRs) > 0 && ds.State == cache.ValidationStateSecure {
 			hasValidatedDS = true
 		}
 	}

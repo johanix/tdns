@@ -48,8 +48,7 @@ func verdictImr(t *testing.T, anchored bool) *Imr {
 	imr := newTestImr(t)
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache()
 	if anchored {
-		imr.Cache.DnskeyCache.Set(".", 1, &cache.CachedDnskeyRRset{Name: ".", Keyid: 1, TrustAnchor: true,
-			State: cache.ValidationStateSecure, Expiration: time.Now().Add(time.Hour)})
+		imr.Cache.AddTrustAnchorKey(".", &dns.DNSKEY{Hdr: dns.RR_Header{Name: "."}, Flags: 257, Protocol: 3})
 	}
 	return imr
 }
@@ -334,8 +333,7 @@ func TestFreshAndCachedDenialsAgree(t *testing.T) {
 			t.Run(k.name+"/"+v.name, func(t *testing.T) {
 				imr := verdictImr(t, v.anchor == "")
 				if a := v.anchor; a != "" && a != "-" {
-					imr.Cache.DnskeyCache.Set(a, 1, &cache.CachedDnskeyRRset{Name: a, Keyid: 1, TrustAnchor: true,
-						State: cache.ValidationStateSecure, Expiration: time.Now().Add(time.Hour)})
+					imr.Cache.AddTrustAnchorKey(a, &dns.DNSKEY{Hdr: dns.RR_Header{Name: a}, Flags: 257, Protocol: 3})
 				}
 				entry := &cache.CachedRRset{
 					Name: denied, RRtype: dns.TypeA, Rcode: uint8(k.rcode),

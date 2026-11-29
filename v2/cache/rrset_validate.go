@@ -158,7 +158,7 @@ func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *c
 	}
 	// If this is a DS RRset we now know that the zone is a secure zone.
 	if rrset.RRtype == dns.TypeDS {
-		rrcache.setZoneState(rrset.Name, ValidationStateSecure)
+		rrcache.SetZoneState(rrset.Name, ValidationStateSecure)
 	}
 	capTTLToSignature(rrset.RRs, sig.Expiration, now)
 	return ValidationStateSecure, true, nil
@@ -205,7 +205,7 @@ func (rrcache *RRsetCacheT) fetchSignerKeys(ctx context.Context, signer string, 
 		return vstate, err
 	}
 	if vstate == ValidationStateIndeterminate {
-		rrcache.setZoneState(signer, ValidationStateIndeterminate)
+		rrcache.markZoneState(signer, ValidationStateIndeterminate)
 	}
 	return vstate, nil
 }
@@ -214,18 +214,6 @@ func (rrcache *RRsetCacheT) fetchSignerKeys(ctx context.Context, signer string, 
 func (rrcache *RRsetCacheT) verbosef(format string, args ...any) {
 	if rrcache.Verbose {
 		rrcache.Logger.Printf(format, args...)
-	}
-}
-
-// setZoneState enters name in the ZoneMap held in state, creating its entry if
-// there is none. An entry that exists is updated in place: it holds the zone's
-// address backoffs too.
-func (rrcache *RRsetCacheT) setZoneState(name string, state ValidationState) {
-	if rrcache.ZoneMap.SetIfAbsent(name, &Zone{ZoneName: name, State: state}) {
-		return
-	}
-	if zone, ok := rrcache.ZoneMap.Get(name); ok {
-		zone.SetState(state)
 	}
 }
 
@@ -377,6 +365,21 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 	return ValidationStateBogus, nil, nil
 }
 
+// KeyMatchesDS reports whether the DS record ds refers to the DNSKEY dk (RFC
+// 4035 section 5.2): key tag and algorithm, then the digest. The digest covers
+// the key's algorithm field but not the DS's, so a DS naming another algorithm
+// would otherwise still match the key. A DS refers to a zone key (RFC 4034
+// section 5.2): the Zone Key flag, 256. The SEP flag (1) is only a hint, and
+// is not checked.
+func KeyMatchesDS(dk *dns.DNSKEY, ds *dns.DS) bool {
+	if dk == nil || ds == nil || dk.KeyTag() != ds.KeyTag || dk.Algorithm != ds.Algorithm || dk.Flags&dns.ZONE == 0 {
+		return false
+	}
+	comp := dk.ToDS(ds.DigestType)
+	// Use constant-time comparison to prevent timing side-channel attacks
+	return comp != nil && subtle.ConstantTimeCompare([]byte(strings.ToLower(comp.Digest)), []byte(strings.ToLower(ds.Digest))) == 1
+}
+
 // ValidateDNSKEYRRsetUsingDS validates a DNSKEY RRset using a DS record.
 // It finds the DNSKEY in the RRset that matches the DS (by keytag, SEP bit, and digest),
 // then validates the RRset signature using that DNSKEY.
@@ -398,29 +401,10 @@ func ValidateDNSKEYRRsetUsingDSWithLogger(lg *log.Logger, rrset *core.RRset, ds 
 	// Find the DNSKEY that matches this DS record
 	var candidateKey *dns.DNSKEY
 	for _, krr := range rrset.RRs {
-		dk, ok := krr.(*dns.DNSKEY)
-		if !ok {
-			continue
+		if dk, ok := krr.(*dns.DNSKEY); ok && KeyMatchesDS(dk, ds) {
+			candidateKey = dk
+			break
 		}
-		// RFC 4035 section 5.2: key tag and algorithm, then the digest. The
-		// digest covers the key's algorithm field but not the DS's, so a DS
-		// naming another algorithm would otherwise still match the key.
-		if dk.KeyTag() != keyid || dk.Algorithm != ds.Algorithm {
-			continue
-		}
-		// A DS refers to a zone key (RFC 4034 section 5.2): the Zone Key flag,
-		// 256. The SEP flag (1) is only a hint, and is not checked.
-		if dk.Flags&dns.ZONE == 0 {
-			continue
-		}
-		// Check that DS digest matches this DNSKEY
-		comp := dk.ToDS(ds.DigestType)
-		// Use constant-time comparison to prevent timing side-channel attacks
-		if comp == nil || subtle.ConstantTimeCompare([]byte(strings.ToLower(comp.Digest)), []byte(strings.ToLower(ds.Digest))) != 1 {
-			continue
-		}
-		candidateKey = dk
-		break
 	}
 	if candidateKey == nil {
 		if verbose {
@@ -566,7 +550,7 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 	// records validate (denialEvidence).
 	switch rrcache.dsCacheEvidence(ctx, name, dsRRs, fetcher) {
 	case evidenceInsecureCut:
-		rrcache.setZoneState(name, ValidationStateInsecure)
+		rrcache.markZoneState(name, ValidationStateInsecure)
 		rrcache.verbosef("ValidateDNSKEYs: the parent proves %q an insecure delegation; returning insecure", name)
 		return ValidationStateInsecure, nil
 	case evidenceUnjudged:
@@ -574,18 +558,14 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 		// leaves the zone Indeterminate, as belowSecureZone and
 		// ReferralChildState have it. The denial itself validates Insecure
 		// (RFC 9276), which the zone must not take from it below. A new
-		// entry starts its recheck clock now (SetState), not when first read.
-		z := &Zone{ZoneName: name}
-		z.SetState(ValidationStateIndeterminate)
-		if !rrcache.ZoneMap.SetIfAbsent(name, z) {
-			rrcache.setZoneState(name, ValidationStateIndeterminate)
-		}
+		// entry starts its recheck clock now, not when first read.
+		rrcache.SetZoneState(name, ValidationStateIndeterminate)
 		rrcache.verbosef("ValidateDNSKEYs: the parent's proof about %q cannot be judged; returning indeterminate", name)
 		return ValidationStateIndeterminate, nil
 	}
 	// A DS that is not secure cannot validate DNSKEYs: the zone takes its state.
 	if dsRRs != nil && dsRRs.State != ValidationStateSecure {
-		rrcache.setZoneState(name, dsRRs.State)
+		rrcache.markZoneState(name, dsRRs.State)
 		rrcache.verbosef("ValidateDNSKEYs: DS for %q is %s; cannot validate DNSKEYs", name, ValidationStateToString[dsRRs.State])
 		return dsRRs.State, nil
 	}
@@ -595,7 +575,8 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 	if dsRecs := actualDSRecords(dsRRs); len(dsRecs) > 0 {
 		for _, ds := range dsRecs {
 			if valid, _ := ValidateDNSKEYRRsetUsingDSWithLogger(rrcache.Logger, rrset, ds, name, rrcache.Verbose); valid {
-				rrcache.storeValidatedKeys(name, rrset)
+				rrcache.AddValidatedKeys(rrset)
+				rrcache.verbosef("ValidateDNSKEYs: added %d DNSKEYs to DnskeyCache for %q", len(rrset.RRs), name)
 				return ValidationStateSecure, nil
 			}
 		}
@@ -608,27 +589,6 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 	}
 	rrcache.verbosef("ValidateDNSKEYs: no DS RRset for %q and no trust anchors found", name)
 	return ValidationStateIndeterminate, nil
-}
-
-// storeValidatedKeys puts every key of zone's DNSKEY RRset, which has
-// validated, in the DnskeyCache as Secure, for the RRset's TTL (which the
-// validation capped to its signature). A trust anchor's key keeps its flag and
-// its lifetime (DnskeyCacheT.Set).
-func (rrcache *RRsetCacheT) storeValidatedKeys(zone string, rrset *core.RRset) {
-	exp := Now().Add(GetMinTTL(rrset.RRs))
-	for _, rr := range rrset.RRs {
-		if dk, ok := rr.(*dns.DNSKEY); ok {
-			owner := dns.Fqdn(dk.Hdr.Name)
-			rrcache.DnskeyCache.Set(owner, dk.KeyTag(), &CachedDnskeyRRset{
-				Name:       owner,
-				Keyid:      dk.KeyTag(),
-				State:      ValidationStateSecure,
-				Dnskey:     *dk,
-				Expiration: exp,
-			})
-		}
-	}
-	rrcache.verbosef("ValidateDNSKEYs: added %d DNSKEYs to DnskeyCache for %q", len(rrset.RRs), zone)
 }
 
 // noKeyMatchesDS stores zone's DNSKEY RRset as Bogus with EDE 9 (RFC 8914:
@@ -644,27 +604,15 @@ func (rrcache *RRsetCacheT) noKeyMatchesDS(zone string, rrset *core.RRset) Valid
 	return ValidationStateBogus
 }
 
-// trustAnchorKeys returns the DNSKEY trust anchors held for zone.
-func (rrcache *RRsetCacheT) trustAnchorKeys(zone string) []*CachedDnskeyRRset {
-	if rrcache.DnskeyCache == nil {
-		return nil
-	}
-	var keys []*CachedDnskeyRRset
-	for item := range rrcache.DnskeyCache.Map.IterBuffered() {
-		if core.EqualNames(item.Val.Name, zone) && item.Val.TrustAnchor && item.Val.State == ValidationStateSecure {
-			keys = append(keys, &item.Val)
-		}
-	}
-	return keys
-}
-
 // validateWithTrustAnchorKeys validates the DNSKEY RRset of zone with one of
 // its trust anchor keys, and on success adds every key in it to the
-// DnskeyCache as Secure (storeValidatedKeys).
-func (rrcache *RRsetCacheT) validateWithTrustAnchorKeys(rrset *core.RRset, zone string, taKeys []*CachedDnskeyRRset) bool {
-	for _, taKey := range taKeys {
-		if valid, _ := ValidateDNSKEYRRsetSignatureWithLogger(rrcache.Logger, rrset, taKey.Keyid, zone, &taKey.Dnskey, rrcache.Verbose); valid {
-			rrcache.storeValidatedKeys(zone, rrset)
+// DnskeyCache as Secure (AddValidatedKeys).
+func (rrcache *RRsetCacheT) validateWithTrustAnchorKeys(rrset *core.RRset, zone string, taKeys []dns.DNSKEY) bool {
+	for i := range taKeys {
+		k := &taKeys[i]
+		if valid, _ := ValidateDNSKEYRRsetSignatureWithLogger(rrcache.Logger, rrset, k.KeyTag(), zone, k, rrcache.Verbose); valid {
+			rrcache.AddValidatedKeys(rrset)
+			rrcache.verbosef("ValidateDNSKEYs: added %d DNSKEYs to DnskeyCache for %q", len(rrset.RRs), zone)
 			return true
 		}
 	}

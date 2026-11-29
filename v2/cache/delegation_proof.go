@@ -48,7 +48,7 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 		return ValidationStateNone, false
 	}
 	legacy := ValidationStateIndeterminate
-	if rrcache.anyTrustAnchor() {
+	if rrcache.HasTrustAnchors() {
 		legacy = ValidationStateInsecure
 	}
 	var parentName string
@@ -105,7 +105,7 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 			continue
 		case evidenceInsecureCut:
 			if !core.EqualNames(n, child) {
-				rrcache.setZoneState(n, ValidationStateInsecure)
+				rrcache.markZoneState(n, ValidationStateInsecure)
 			}
 			return ValidationStateInsecure, true
 		case evidenceUnjudged:
@@ -412,17 +412,4 @@ func rrsetsOf(rrs []dns.RR) []*core.RRset {
 		s.RRs = append(s.RRs, dns.Copy(rr))
 	}
 	return sets
-}
-
-// anyTrustAnchor reports whether the resolver holds a trust anchor for any zone.
-func (rrcache *RRsetCacheT) anyTrustAnchor() bool {
-	if rrcache.DnskeyCache == nil {
-		return false
-	}
-	for item := range rrcache.DnskeyCache.Map.IterBuffered() {
-		if item.Val.TrustAnchor {
-			return true
-		}
-	}
-	return false
 }

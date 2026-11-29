@@ -74,8 +74,7 @@ func verdictImr(t *testing.T, anchored bool) *Imr {
 	imr := newTestImr(t)
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache()
 	if anchored {
-		imr.Cache.DnskeyCache.Set(".", 1, &cache.CachedDnskeyRRset{Name: ".", Keyid: 1, TrustAnchor: true,
-			State: cache.ValidationStateSecure, Expiration: time.Now().Add(time.Hour)})
+		imr.Cache.AddTrustAnchorKey(".", &dns.DNSKEY{Hdr: dns.RR_Header{Name: "."}, Flags: 257, Protocol: 3})
 	}
 	return imr
 }
@@ -323,8 +322,7 @@ func sigChainImr(t *testing.T) (*Imr, *chainDouble) {
 			t.Fatalf("AddStub(%s): %v", zone, err)
 		}
 	}
-	imr.Cache.DnskeyCache.Set(sigChainZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: sigChainZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(sigChainZone, s.key)
 	imr.Cache.ZoneMap.Set(sigChainZone, &cache.Zone{ZoneName: sigChainZone, State: cache.ValidationStateSecure})
 	return imr, d
 }

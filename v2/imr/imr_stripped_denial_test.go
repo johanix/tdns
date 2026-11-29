@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"testing"
-	"time"
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
@@ -112,9 +111,7 @@ func newDenialImr(t *testing.T, s denialSetup) *Imr {
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(denParent, parent.key.KeyTag(), &cache.CachedDnskeyRRset{Name: denParent,
-		Keyid: parent.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *parent.key,
-		Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(denParent, parent.key)
 	imr.Cache.ZoneMap.Set(denParent, &cache.Zone{ZoneName: denParent, State: cache.ValidationStateSecure})
 	return imr
 }

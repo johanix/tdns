@@ -262,9 +262,7 @@ func newReferralImr(t *testing.T, s referralSetup) (*Imr, *atomic.Int32) {
 	state := s.parent
 	if state == 0 {
 		state = cache.ValidationStateSecure
-		imr.Cache.DnskeyCache.Set(refParent, parent.key.KeyTag(), &cache.CachedDnskeyRRset{Name: refParent,
-			Keyid: parent.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *parent.key,
-			Expiration: time.Now().Add(time.Hour)})
+		imr.Cache.AddTrustAnchorKey(refParent, parent.key)
 	}
 	imr.Cache.ZoneMap.Set(refParent, &cache.Zone{ZoneName: refParent, State: state})
 	if s.unanchored {

@@ -79,9 +79,7 @@ func newImr2010(t *testing.T) *Imr {
 	if err := imr.Cache.PrimeFromHintsOnly(""); err != nil {
 		t.Fatalf("PrimeFromHintsOnly: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(fwdSecParent, parent.dnskey.KeyTag(), &cache.CachedDnskeyRRset{
-		Name: fwdSecParent, Keyid: parent.dnskey.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure,
-		Dnskey: *parent.dnskey, Expiration: cache.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(fwdSecParent, parent.dnskey)
 	imr.Cache.ZoneMap.Set(fwdSecParent, &cache.Zone{ZoneName: fwdSecParent, State: cache.ValidationStateSecure})
 	return imr
 }

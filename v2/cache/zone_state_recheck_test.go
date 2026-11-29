@@ -320,8 +320,7 @@ func TestFlushForgetsZoneStates(t *testing.T) {
 			c.ZoneMap.Set(zone, z)
 		}
 		for _, zone := range []string{".", "anchored.example."} {
-			c.DnskeyCache.Set(zone, 1, &CachedDnskeyRRset{Name: zone, Keyid: 1, State: ValidationStateSecure,
-				TrustAnchor: true, Expiration: time.Now().Add(time.Hour)})
+			c.AddTrustAnchorKey(zone, &dns.DNSKEY{Hdr: dns.RR_Header{Name: zone}, Flags: 257, Protocol: 3})
 		}
 		return c
 	}

@@ -39,8 +39,12 @@ func newZoneKey(t *testing.T, rrcache *RRsetCacheT, zone string, trustAnchor boo
 	if err != nil {
 		t.Fatal(err)
 	}
-	rrcache.DnskeyCache.Set(zone, k.KeyTag(), &CachedDnskeyRRset{Name: zone, Keyid: k.KeyTag(), TrustAnchor: trustAnchor,
-		State: ValidationStateSecure, Dnskey: *k, Expiration: time.Now().Add(time.Hour)})
+	if trustAnchor {
+		rrcache.AddTrustAnchorKey(zone, k)
+	} else {
+		rrcache.DnskeyCache.Set(zone, k.KeyTag(), &CachedDnskeyRRset{Name: zone, Keyid: k.KeyTag(),
+			State: ValidationStateSecure, Dnskey: *k, Expiration: time.Now().Add(time.Hour)})
+	}
 	return &zoneKey{zone: zone, key: k, priv: p.(crypto.Signer)}
 }
 

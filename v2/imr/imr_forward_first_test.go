@@ -66,7 +66,6 @@ func newSignedRootForward(t *testing.T, answers func(parent, kid *fwdSecKey) map
 	addr, port := startLoggedSignedForwardUpstream(t, answers(parent, kid), logr)
 	imr := newForwardTestImr(t, rootForward(addr, port))
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	requireNoRootServerMap(t, imr)
 	return &signedRootForward{imr: imr, logr: logr, parent: parent, kid: kid}
 }
@@ -266,7 +265,6 @@ func TestTrustAnchorDNSKEYIsFetchedThroughTheForward(t *testing.T) {
 	}, logr)
 	imr := newForwardTestImr(t, rootForward(addr, port))
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	requireNoRootServerMap(t, imr)
 
 	ic := Config{}

@@ -6,7 +6,6 @@ package cache
 import (
 	"context"
 	"slices"
-	"time"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -109,7 +108,7 @@ func (rrcache *RRsetCacheT) belowSecureZone(ctx context.Context, zoneName, name,
 		case evidenceSecureCut, evidenceNoCut:
 			continue
 		case evidenceInsecureCut:
-			rrcache.setZoneState(n, ValidationStateInsecure)
+			rrcache.markZoneState(n, ValidationStateInsecure)
 			if rrcache.Verbose {
 				rrcache.Logger.Printf("ValidateRRset: %q is an insecure delegation; %s is insecure", n, what)
 			}
@@ -164,84 +163,36 @@ func (rrcache *RRsetCacheT) proofNames(zoneName, name string) []string {
 	return names
 }
 
-// AddTrustAnchorZone records that a configured trust anchor, DNSKEY or DS,
-// vouches for zone.
-func (rrcache *RRsetCacheT) AddTrustAnchorZone(zone string) {
-	if rrcache.anchorZones != nil {
-		rrcache.anchorZones.Set(zone, struct{}{})
-	}
-}
-
-// AddTrustAnchorDS records the DS records of a DS trust anchor for zone,
-// replacing any recorded before.
-func (rrcache *RRsetCacheT) AddTrustAnchorDS(zone string, ds []*dns.DS) {
-	if rrcache.anchorDS != nil && len(ds) > 0 {
-		rrcache.anchorDS.Set(zone, slices.Clone(ds))
-	}
-}
-
-// trustAnchorDSRRset is the DS RRset of the DS trust anchor for zone, Secure,
-// or nil when zone has none. The copy seeded in the cache expires and is
-// flushed like any other RRset; the anchor is configuration and does neither.
-// Without it, a zone whose keys had not been matched yet, or had expired from
-// the DnskeyCache, could not be validated again, and a zone below the root
-// asked its parent for a DS the anchor is there to stand in for.
-func (rrcache *RRsetCacheT) trustAnchorDSRRset(zone string) *CachedRRset {
-	if rrcache.anchorDS == nil {
-		return nil
-	}
-	list, ok := rrcache.anchorDS.Get(zone)
-	if !ok || len(list) == 0 {
-		return nil
-	}
-	rrs := make([]dns.RR, 0, len(list))
-	for _, ds := range list {
-		rrs = append(rrs, ds)
-	}
-	return &CachedRRset{
-		Name:       dns.Fqdn(zone),
-		RRtype:     dns.TypeDS,
-		RRset:      &core.RRset{Name: dns.Fqdn(zone), Class: dns.ClassINET, RRtype: dns.TypeDS, RRs: rrs},
-		Context:    ContextPriming,
-		State:      ValidationStateSecure,
-		Expiration: Now().Add(time.Hour),
-	}
-}
-
-// HasTrustAnchors reports whether a configured trust anchor has been loaded
-// (AddTrustAnchorZone).
-func (rrcache *RRsetCacheT) HasTrustAnchors() bool {
-	return rrcache.anchorZones != nil && !rrcache.anchorZones.IsEmpty()
-}
-
-// hasTrustAnchor reports whether a configured trust anchor vouches for zone:
-// one recorded by AddTrustAnchorZone, or a trust anchor key in the DnskeyCache.
-func (rrcache *RRsetCacheT) hasTrustAnchor(zone string) bool {
-	if rrcache.anchorZones != nil && rrcache.anchorZones.Has(zone) {
-		return true
-	}
-	if rrcache.DnskeyCache == nil {
-		return false
-	}
-	for item := range rrcache.DnskeyCache.Map.IterBuffered() {
-		if item.Val.TrustAnchor && core.EqualNames(item.Val.Name, zone) {
-			return true
+// SetZoneState gives zone name the validation state state, creating its
+// ZoneMap entry when it has none. An existing entry is updated in place, so
+// its address backoffs survive: replacing the entry, as a Get that missed
+// followed by a Set did, lost what a writer that created it at the same
+// moment had booked on it. A new entry's state clock starts now (SetState).
+func (rrcache *RRsetCacheT) SetZoneState(name string, state ValidationState) {
+	for {
+		if zone, ok := rrcache.ZoneMap.Get(name); ok {
+			zone.SetState(state)
+			return
+		}
+		zone := &Zone{ZoneName: name}
+		zone.SetState(state)
+		if rrcache.ZoneMap.SetIfAbsent(name, zone) {
+			return
 		}
 	}
-	return false
 }
 
-// UnderTrustAnchor reports whether a configured trust anchor vouches for zone
-// or for a zone above it: whether the chain of trust for data signed in zone
-// has an anchor to lead to at all.
-func (rrcache *RRsetCacheT) UnderTrustAnchor(zone string) bool {
-	for n := dns.Fqdn(zone); ; n = parentOf(n) {
-		if rrcache.hasTrustAnchor(n) {
-			return true
-		}
-		if n == "." {
-			return false
-		}
+// markZoneState is SetZoneState for the writers that enter a new zone as a
+// struct literal, whose state clock starts when it is first read
+// (Zone.GetState), not now: after a quiet spell an Indeterminate or Insecure
+// verdict then stands for one more ZoneStateRecheck. Those writers did so
+// before SetZoneState, and keep their timing.
+func (rrcache *RRsetCacheT) markZoneState(name string, state ValidationState) {
+	if rrcache.ZoneMap.SetIfAbsent(name, &Zone{ZoneName: name, State: state}) {
+		return
+	}
+	if zone, ok := rrcache.ZoneMap.Get(name); ok {
+		zone.SetState(state)
 	}
 }
 

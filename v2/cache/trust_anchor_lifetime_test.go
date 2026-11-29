@@ -94,10 +94,7 @@ func TestValidateDNSKEYs_TrustAnchorSurvivesDNSKEYRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rrcache.DnskeyCache.Set(".", ksk.KeyTag(), &CachedDnskeyRRset{
-		Name: ".", Keyid: ksk.KeyTag(), State: ValidationStateSecure, TrustAnchor: true,
-		Dnskey: *ksk, Expiration: time.Now().Add(365 * 24 * time.Hour),
-	})
+	rrcache.AddTrustAnchorKey(".", ksk)
 
 	// A fresh RRset per fetch, as off the wire: validation caps TTLs in place.
 	fetch := func() *core.RRset {

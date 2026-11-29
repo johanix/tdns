@@ -297,19 +297,5 @@ func (imr *Imr) serveCachedPositive(ctx context.Context, w dns.ResponseWriter, r
 // until its zone's DNSKEY RRset has been fetched and matched it, and until then
 // the resolver used to serve what it could not validate as if it had no anchor.
 func (imr *Imr) hasTrustAnchors() bool {
-	if imr == nil || imr.Cache == nil {
-		return false
-	}
-	if imr.Cache.HasTrustAnchors() {
-		return true
-	}
-	if imr.Cache.DnskeyCache == nil {
-		return false
-	}
-	for _, v := range imr.Cache.DnskeyCache.Map.Items() {
-		if v.TrustAnchor {
-			return true
-		}
-	}
-	return false
+	return imr != nil && imr.Cache != nil && imr.Cache.HasTrustAnchors()
 }

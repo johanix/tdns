@@ -159,13 +159,14 @@ func (imr *Imr) dnskeyTransportBypass(qname string, qtype uint16, privacy edns0.
 	return false
 }
 
-// dnskeyDSSignalsLarge reports whether a cached parent DS RRset for qname uses
-// a large child KSK algorithm.
+// dnskeyDSSignalsLarge reports whether the DS RRset for qname, its trust
+// anchor's or the cached parent one (ZoneDS), uses a large child KSK
+// algorithm.
 func (imr *Imr) dnskeyDSSignalsLarge(qname string) bool {
 	if imr == nil || imr.Cache == nil {
 		return false
 	}
-	ds := imr.Cache.Get(qname, dns.TypeDS)
+	ds := imr.Cache.ZoneDS(qname)
 	if ds == nil || ds.RRset == nil {
 		return false
 	}

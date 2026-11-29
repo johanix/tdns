@@ -207,10 +207,7 @@ func validatorImr(t *testing.T, zones ...string) (*Imr, func(zone string, set []
 		if err != nil {
 			t.Fatal(err)
 		}
-		imr.Cache.DnskeyCache.Set(zone, key.KeyTag(), &cache.CachedDnskeyRRset{
-			Name: zone, Keyid: key.KeyTag(), State: cache.ValidationStateSecure, TrustAnchor: true,
-			Dnskey: *key, Expiration: time.Now().Add(time.Hour),
-		})
+		imr.Cache.AddTrustAnchorKey(zone, key)
 		keys[zone] = zoneKey{key, priv.(crypto.Signer)}
 	}
 	sign := func(zone string, set []dns.RR) dns.RR {

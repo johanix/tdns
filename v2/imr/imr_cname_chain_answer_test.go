@@ -273,8 +273,7 @@ func sigChainImr(t *testing.T) (*Imr, *chainDouble) {
 			t.Fatalf("AddStub(%s): %v", zone, err)
 		}
 	}
-	imr.Cache.DnskeyCache.Set(sigChainZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: sigChainZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(sigChainZone, s.key)
 	imr.Cache.ZoneMap.Set(sigChainZone, &cache.Zone{ZoneName: sigChainZone, State: cache.ValidationStateSecure})
 	return imr, d
 }
