@@ -1,24 +1,24 @@
 /*
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  *
- * A received transport signal is acted on for the signal tokens only (do53,
- * dot, doh, doq until the token split). Other tokens -- udp and tcp from the
- * split, or tokens not yet defined -- are kept on the wire by the dns codec, so
- * a record re-packs to the bytes it was signed as, and selection never sees
- * them. Design: the alternative-endpoint note, tdns #1043, section 8.
+ * A received transport signal is acted on for the signal tokens only: udp
+ * and tcp, dot, doh and doq, and do53, the shorthand for udp and tcp. Tokens
+ * not yet defined are kept on the wire by the dns codec, so a record re-packs
+ * to the bytes it was signed as, and selection never sees them. udp and tcp
+ * are read, but neither makes the resolver choose TCP: a tcp weight caps only
+ * the TCP chosen on its own, and tdns chooses none. Design: the
+ * alternative-endpoint note, tdns #1043, sections 2, 3 and 8.
  */
 package tdns
 
 import (
 	"bytes"
 	"context"
-	"fmt"
-	"log"
-	"os"
 	"reflect"
-	"sort"
 	"strings"
 	"testing"
+
+	imrcore "github.com/johanix/tdns/v2/imr"
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
@@ -26,229 +26,8 @@ import (
 	"github.com/miekg/dns"
 )
 
-// signalState is what selection holds for a server after a signal: the set of
-// transports, their weights, and the signal as received. Transports are
-// sorted: applyTransportMapToServer builds them from a map.
-type signalState struct {
-	Transports []core.Transport
-	Weights    map[core.Transport]uint8
-	Received   map[core.Transport]uint8
-	Source     string
-}
-
-func stateOf(s *cache.AuthServer) signalState {
-	ts, ws := s.GetTransportSignal()
-	ts = append([]core.Transport(nil), ts...)
-	sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
-	st := signalState{Transports: ts, Weights: ws}
-	if r := s.GetReceivedSignal(); r != nil {
-		st.Received, st.Source = r.Weights, r.Source
-	}
-	return st
-}
-
-func assertNoDo53TCP(t *testing.T, label string, st signalState) {
-	t.Helper()
-	for _, tr := range st.Transports {
-		if tr == core.TransportDo53TCP {
-			t.Errorf("%s: transports %v hold Do53TCP", label, st.Transports)
-		}
-	}
-	if _, ok := st.Weights[core.TransportDo53TCP]; ok {
-		t.Errorf("%s: weights %v hold a Do53TCP weight", label, st.Weights)
-	}
-	if _, ok := st.Received[core.TransportDo53TCP]; ok {
-		t.Errorf("%s: received signal %v holds a Do53TCP weight", label, st.Received)
-	}
-}
-
-const ootsTestNS = "ns.example."
-
-func ootsSVCB(t *testing.T, target, oots string) *dns.SVCB {
-	t.Helper()
-	rr := mustSVCB(t, fmt.Sprintf(`_dns.%s 10800 IN SVCB 1 %s oots=%q`, ootsTestNS, target, oots))
-	return rr.(*dns.SVCB)
-}
-
-func tsyncRR(t *testing.T, transports string) *dns.PrivateRR {
-	t.Helper()
-	rr, err := dns.NewRR(fmt.Sprintf(`_dns.%s 10800 IN TSYNC . "transport=%s" "v4=" "v6="`, ootsTestNS, transports))
-	if err != nil {
-		t.Fatalf("TSYNC: %v", err)
-	}
-	return rr.(*dns.PrivateRR)
-}
-
-// The signal without the other tokens, and the same signal with them in every
-// mix: udp, tcp (both at 0 and above), and an undefined token.
-var (
-	ootsPlain     = "do53:100,dot:50,doq:20"
-	ootsWithOther = []string{
-		"do53:100,dot:50,doq:20,tcp:30",
-		"udp:100,do53:100,dot:50,doq:20",
-		"do53:100,tcp:0,udp:0,dot:50,doq:20,xyz:9",
-		"tcp:100,dot:50,udp:30,do53:100,doq:20,future-thing:42",
-	}
-)
-
-// A signal carrying udp, tcp or unknown tokens yields the same selection as one
-// without them, on the SVCB path: a direct answer, and Additional.
-func TestReceivedSVCBSignalIgnoresOtherTokens(t *testing.T) {
-	imr := &Imr{}
-	ctx := context.Background()
-
-	want := func(apply func(*cache.AuthServer)) signalState {
-		s := cache.NewAuthServer(ootsTestNS)
-		apply(s)
-		return stateOf(s)
-	}
-	direct := func(oots string) func(*cache.AuthServer) {
-		return func(s *cache.AuthServer) {
-			imr.parseSVCBTransportSignal(ootsSVCB(t, ".", oots), ootsTestNS,
-				map[string]*cache.AuthServer{cache.ServerKey(ootsTestNS): s}, ctx)
-		}
-	}
-	additional := func(oots string) func(*cache.AuthServer) {
-		return func(s *cache.AuthServer) {
-			r := new(dns.Msg)
-			r.SetQuestion("www.example.", dns.TypeA)
-			r.Extra = []dns.RR{ootsSVCB(t, ".", oots)}
-			imr.parseTransportForServerFromAdditional(ctx, s, r)
-		}
-	}
-
-	for _, path := range []struct {
-		name  string
-		apply func(string) func(*cache.AuthServer)
-	}{{"answer", direct}, {"additional", additional}} {
-		base := want(path.apply(ootsPlain))
-		if base.Source != "oots" || base.Weights[core.TransportDoT] != 50 {
-			t.Fatalf("%s: the plain signal was not applied: %+v", path.name, base)
-		}
-		for _, oots := range ootsWithOther {
-			got := want(path.apply(oots))
-			label := path.name + " " + oots
-			assertNoDo53TCP(t, label, got)
-			if !reflect.DeepEqual(got, base) {
-				t.Errorf("%s: selection %+v, want the same as without the other tokens: %+v", label, got, base)
-			}
-		}
-	}
-}
-
-// The same on the TSYNC path: the transport= string of a TSYNC record, direct
-// and in Additional, and the string alone.
-func TestReceivedTSYNCSignalIgnoresOtherTokens(t *testing.T) {
-	imr := &Imr{}
-	ctx := context.Background()
-
-	run := func(apply func(*cache.AuthServer)) signalState {
-		s := cache.NewAuthServer(ootsTestNS)
-		apply(s)
-		return stateOf(s)
-	}
-	paths := []struct {
-		name  string
-		apply func(string) func(*cache.AuthServer)
-	}{
-		{"tsync-answer", func(tr string) func(*cache.AuthServer) {
-			return func(s *cache.AuthServer) {
-				imr.parseTSYNCTransportSignal(tsyncRR(t, tr), ootsTestNS,
-					map[string]*cache.AuthServer{cache.ServerKey(ootsTestNS): s}, ctx)
-			}
-		}},
-		{"tsync-additional", func(tr string) func(*cache.AuthServer) {
-			return func(s *cache.AuthServer) {
-				r := new(dns.Msg)
-				r.SetQuestion("www.example.", dns.TypeA)
-				r.Extra = []dns.RR{tsyncRR(t, tr)}
-				imr.parseTransportForServerFromAdditional(ctx, s, r)
-			}
-		}},
-		{"string", func(tr string) func(*cache.AuthServer) {
-			return func(s *cache.AuthServer) { imr.applyTransportSignalToServer(s, tr) }
-		}},
-	}
-	for _, path := range paths {
-		base := run(path.apply(ootsPlain))
-		if base.Source != "oots" || base.Weights[core.TransportDoT] != 50 {
-			t.Fatalf("%s: the plain signal was not applied: %+v", path.name, base)
-		}
-		for _, tr := range ootsWithOther {
-			got := run(path.apply(tr))
-			label := path.name + " " + tr
-			assertNoDo53TCP(t, label, got)
-			if !reflect.DeepEqual(got, base) {
-				t.Errorf("%s: selection %+v, want the same as without the other tokens: %+v", label, got, base)
-			}
-		}
-	}
-}
-
-// A signal that names only other tokens is no signal: it is not applied, so it
-// neither installs the absence defaults nor replaces what another record said.
-func TestReceivedSignalWithOnlyOtherTokensIsNotApplied(t *testing.T) {
-	imr := &Imr{}
-	ctx := context.Background()
-	s := cache.NewAuthServer(ootsTestNS)
-	sm := map[string]*cache.AuthServer{cache.ServerKey(ootsTestNS): s}
-	imr.parseSVCBTransportSignal(ootsSVCB(t, ".", ootsPlain), ootsTestNS, sm, ctx)
-	before := stateOf(s)
-
-	only := ootsSVCB(t, "tcp-ns.example.", "tcp:30")
-	if m, ok, err := GetTransportParamRaw(only); ok || err != nil || m != nil {
-		t.Errorf("GetTransportParamRaw(only tcp) = %v, %v, %v; want no oots to act on", m, ok, err)
-	}
-	if imr.parseSVCBTransportSignal(only, ootsTestNS, sm, ctx) {
-		t.Error("parseSVCBTransportSignal applied a record naming only tcp")
-	}
-	r := new(dns.Msg)
-	r.Extra = []dns.RR{only, ootsSVCB(t, ".", "udp:100,xyz:1")}
-	imr.parseTransportForServerFromAdditional(ctx, s, r)
-	if imr.applyTransportSignalToServer(s, "tcp:30,udp:100") {
-		t.Error("applyTransportSignalToServer applied a string naming only tcp and udp")
-	}
-	// The TSYNC parser reports that it looked, not that it applied; what
-	// matters is the state, checked below.
-	_ = imr.parseTSYNCTransportSignal(tsyncRR(t, "tcp:30"), ootsTestNS, sm, ctx)
-	if applyTransportMapToServer(s, map[string]uint8{"tcp": 30, "udp": 100}) {
-		t.Error("applyTransportMapToServer applied a map naming only tcp and udp")
-	}
-	if got := stateOf(s); !reflect.DeepEqual(got, before) {
-		t.Errorf("state changed by signals naming only other tokens:\n got %+v\nwant %+v", got, before)
-	}
-}
-
-// The filter accepts exactly the four signal tokens; StringToTransport's
-// operator aliases (tcp, do53-tcp, DoT, ...) are not signal tokens.
-func TestSignalTokenFilter(t *testing.T) {
-	for _, tok := range []string{"do53", "dot", "doh", "doq"} {
-		if !core.IsSignalToken(tok) {
-			t.Errorf("IsSignalToken(%q) = false", tok)
-		}
-	}
-	for _, tok := range []string{"tcp", "udp", "do53-tcp", "DoT", "TCP", "h2", "xyz", ""} {
-		if core.IsSignalToken(tok) {
-			t.Errorf("IsSignalToken(%q) = true", tok)
-		}
-	}
-	m, err := core.ParseReceivedTransportString("do53:100, TCP:30 ,dot:150,udp:0")
-	if err != nil {
-		t.Fatalf("ParseReceivedTransportString: %v", err)
-	}
-	if want := map[string]uint8{"do53": 100, "dot": 100}; !reflect.DeepEqual(m, want) {
-		t.Errorf("ParseReceivedTransportString = %v, want %v", m, want)
-	}
-	if _, err := core.ParseReceivedTransportString("dot:5,dot:6"); err == nil {
-		t.Error("ParseReceivedTransportString accepted a duplicate")
-	}
-	// The codec keeps a raw weight octet above 100; the reader clamps.
-	if m := svcbOotsToRawMap(&dns.SVCBOots{Oots: []dns.SVCBOotsEntry{{Proto: "dot", Weight: 150}, {Proto: "tcp", Weight: 200}}}); !reflect.DeepEqual(m, map[string]uint8{"dot": 100}) {
-		t.Errorf("svcbOotsToRawMap = %v, want dot:100 alone", m)
-	}
-}
-
-// tdns-auth refuses, at config load, a published signal naming another token.
+// tdns-auth refuses, at config load, a published signal naming a token that is
+// not defined.
 func TestPublishedTransportSignalRefusesOtherTokens(t *testing.T) {
 	for _, tc := range []struct {
 		typ, signal string
@@ -258,14 +37,16 @@ func TestPublishedTransportSignalRefusesOtherTokens(t *testing.T) {
 		{"tsync", "do53:0,doh:5", true},
 		{"SVCB", "dot:10", true},
 		{"svcb", "", true},
-		{"svcb", "dot:10,tcp:30", false},
-		{"tsync", "udp:100", false},
+		// From S5 on the publisher emits udp and tcp.
+		{"svcb", "dot:10,tcp:30", true},
+		{"tsync", "udp:100", true},
+		{"svcb", "dot:10,xyz:30", false},
 		{"svcb", "xyz:1", false},
 		{"svcb", "dot:10,", false},
 		{"svcb", "dot", false},
 		// Not published: not checked.
-		{"none", "tcp:30", true},
-		{"", "tcp:30", true},
+		{"none", "xyz:30", true},
+		{"", "xyz:30", true},
 	} {
 		err := TransportConf{Type: tc.typ, Signal: tc.signal}.Validate()
 		if (err == nil) != tc.ok {
@@ -276,8 +57,8 @@ func TestPublishedTransportSignalRefusesOtherTokens(t *testing.T) {
 
 // ootsZone carries _dns SVCBs that a tdns node of this version must keep as
 // written: one mixing signal tokens with others, one whose only entry is tcp
-// (which the old codec re-packed as an empty value), and one naming only tcp
-// at an alternative host. A node that loads, signs and serves the zone must
+// (which the old codec re-packed as an empty value), one naming only undefined
+// tokens, and one naming only tcp at an alternative host. A node that loads, signs and serves the zone must
 // serve the RDATA as written, and the RRSIG must still verify over what a
 // receiver unpacks off the wire and packs again.
 //
@@ -288,17 +69,21 @@ func TestPublishedTransportSignalRefusesOtherTokens(t *testing.T) {
 const ootsZone = `oots.example.	3600	IN	SOA	ns.oots.example. hostmaster.oots.example. 1 7200 1800 604800 7200
 oots.example.	3600	IN	NS	ns.oots.example.
 oots.example.	3600	IN	NS	ns2.oots.example.
+oots.example.	3600	IN	NS	ns3.oots.example.
 ns.oots.example.	3600	IN	A	127.0.0.1
 ns2.oots.example.	3600	IN	A	127.0.0.2
+ns3.oots.example.	3600	IN	A	127.0.0.3
 www.oots.example.	3600	IN	A	192.0.2.1
 _dns.ns.oots.example.	3600	IN	SVCB	1 . oots="do53:100,tcp:30,dot:50,udp:100,xyz:9"
 _dns.ns2.oots.example.	3600	IN	SVCB	1 . oots="tcp:30"
+_dns.ns3.oots.example.	3600	IN	SVCB	1 . oots="xyz:9,future-thing:42"
 _dns.alt.oots.example.	3600	IN	SVCB	1 tcp-alt.oots.example. oots="tcp:30"
 `
 
 var ootsZoneSignals = map[string]string{
 	"_dns.ns.oots.example.":  `1 . oots="do53:100,tcp:30,dot:50,udp:100,xyz:9"`,
 	"_dns.ns2.oots.example.": `1 . oots="tcp:30"`,
+	"_dns.ns3.oots.example.": `1 . oots="xyz:9,future-thing:42"`,
 	"_dns.alt.oots.example.": `1 tcp-alt.oots.example. oots="tcp:30"`,
 }
 
@@ -409,10 +194,11 @@ func TestOOTSOtherTokensServedLosslessAndSigned(t *testing.T) {
 	}
 }
 
-// The record whose only entry is tcp, served in Additional beside a mixed one,
-// does not break the response: it packs, unpacks, keeps its RRSIG valid, and
-// the resolver reading it applies nothing, while the mixed record's signal
-// tokens are applied as without the others.
+// The records whose only entry is tcp, or only undefined tokens, served in
+// Additional beside a mixed one, do not break the response: they pack, unpack
+// and keep their RRSIGs valid. The resolver reading them applies tcp:30, with
+// udp at its default, and nothing from the undefined tokens, while the mixed
+// record's signal tokens are applied as without the undefined one.
 func TestOOTSOnlyOtherTokensInAdditional(t *testing.T) {
 	zd, kdb := ootsSignedZone(t)
 	keys := zoneDNSKEYs(t, zd, kdb)
@@ -438,17 +224,22 @@ func TestOOTSOnlyOtherTokensInAdditional(t *testing.T) {
 	if len(served.Answer) == 0 {
 		t.Fatalf("no answer: %v", served)
 	}
-	var onlyTCP *dns.SVCB
-	for _, rr := range served.Extra {
-		if s, ok := rr.(*dns.SVCB); ok && strings.EqualFold(s.Hdr.Name, "_dns.ns2.oots.example.") {
-			onlyTCP = s
+	for owner, want := range map[string]string{
+		"_dns.ns2.oots.example.": "_dns.ns2.oots.example.\t3600\tIN\tSVCB\t1 . oots=\"tcp:30\"",
+		"_dns.ns3.oots.example.": "_dns.ns3.oots.example.\t3600\tIN\tSVCB\t1 . oots=\"xyz:9,future-thing:42\"",
+	} {
+		var found *dns.SVCB
+		for _, rr := range served.Extra {
+			if s, ok := rr.(*dns.SVCB); ok && strings.EqualFold(s.Hdr.Name, owner) {
+				found = s
+			}
 		}
-	}
-	if onlyTCP == nil {
-		t.Fatalf("the only-tcp signal is not in Additional: %v", served.Extra)
-	}
-	if got, want := onlyTCP.String(), "_dns.ns2.oots.example.\t3600\tIN\tSVCB\t1 . oots=\"tcp:30\""; got != want {
-		t.Errorf("Additional holds %q, want %q", got, want)
+		if found == nil {
+			t.Fatalf("the signal at %s is not in Additional: %v", owner, served.Extra)
+		}
+		if got := found.String(); got != want {
+			t.Errorf("Additional holds %q, want %q", got, want)
+		}
 	}
 	var extra []dns.RR
 	signed := map[string]bool{}
@@ -469,113 +260,41 @@ func TestOOTSOnlyOtherTokensInAdditional(t *testing.T) {
 	}
 	verifySection(t, extra, keys)
 
-	imr := &Imr{}
-	s2 := cache.NewAuthServer("ns2.oots.example.")
-	imr.parseTransportForServerFromAdditional(context.Background(), s2, served)
-	if st := stateOf(s2); st.Source != "" || len(st.Weights) != 0 {
-		t.Errorf("a resolver applied the only-tcp signal: %+v", st)
-	}
-	s1 := cache.NewAuthServer("ns.oots.example.")
-	imr.parseTransportForServerFromAdditional(context.Background(), s1, served)
-	want := cache.NewAuthServer("ns.oots.example.")
-	applyTransportMapToServer(want, map[string]uint8{"do53": 100, "dot": 50})
-	got := stateOf(s1)
-	assertNoDo53TCP(t, "ns from Additional", got)
-	if !reflect.DeepEqual(got, stateOf(want)) {
-		t.Errorf("ns from Additional: selection %+v, want do53:100,dot:50 alone: %+v", got, stateOf(want))
-	}
-}
-
-// The ALPN fallback is a received path too: alpn tokens that are not signal
-// tokens (tcp, do53-tcp, h2) are skipped, so they install no Do53TCP weight,
-// and an ALPN list naming none is not applied. Case does not matter.
-func TestReceivedALPNSignalIgnoresOtherTokens(t *testing.T) {
-	run := func(alpn string) signalState {
-		s := cache.NewAuthServer(ootsTestNS)
-		applyAlpnSignalToServer(s, alpn)
+	imr := &Imr{Imr: &imrcore.Imr{}}
+	fromAdditional := func(name string) signalState {
+		s := cache.NewAuthServer(name)
+		imr.TransportSignalFromAdditional(context.Background(), s, served)
 		return stateOf(s)
 	}
-	base := run("dot,doq")
-	if base.Source != "alpn" || base.Weights[core.TransportDoT] != 100 {
-		t.Fatalf("the plain ALPN signal was not applied: %+v", base)
+	applied := func(name string, m map[string]uint8) signalState {
+		s := cache.NewAuthServer(name)
+		imrcore.ApplyTransportSignal(s, m)
+		return stateOf(s)
 	}
-	for _, alpn := range []string{"dot,tcp,doq", "do53-tcp,dot,doq,h2", "DoT,DoQ", "dot, TCP ,doq"} {
-		got := run(alpn)
-		assertNoDo53TCP(t, "alpn "+alpn, got)
-		if !reflect.DeepEqual(got, base) {
-			t.Errorf("alpn %q: selection %+v, want the same as dot,doq: %+v", alpn, got, base)
-		}
+	if st := fromAdditional("ns3.oots.example."); st.Source != "" || len(st.Weights) != 0 {
+		t.Errorf("a resolver applied the signal of undefined tokens only: %+v", st)
 	}
-	if got := run("tcp,do53-tcp,h2"); got.Source != "" || len(got.Weights) != 0 {
-		t.Errorf("an ALPN list naming no signal token was applied: %+v", got)
+	got2 := fromAdditional("ns2.oots.example.")
+	assertTCPNotChosen(t, "ns2 from Additional", got2)
+	if want := applied("ns2.oots.example.", map[string]uint8{"tcp": 30}); !reflect.DeepEqual(got2, want) || got2.Weights[core.TransportDo53TCP] != 30 || got2.Weights[core.TransportDo53] != 100 {
+		t.Errorf("ns2 from Additional: %+v, want tcp:30 with udp at its default 100: %+v", got2, want)
+	}
+	got := fromAdditional("ns.oots.example.")
+	assertTCPNotChosen(t, "ns from Additional", got)
+	if want := applied("ns.oots.example.", map[string]uint8{"do53": 100, "tcp": 30, "dot": 50, "udp": 100}); !reflect.DeepEqual(got, want) {
+		t.Errorf("ns from Additional: %+v, want its signal tokens alone: %+v", got, want)
 	}
 }
 
 // config check refuses the signal too (ValidateConfig), and the message names
-// the signal tokens from the filter's own set.
+// the publishable tokens from the check's own set.
 func TestValidateConfigRefusesOtherTokensInSignal(t *testing.T) {
-	cfg := writeCfg(t, "service:\n   transport:\n      type: svcb\n      signal: \"dot:10,tcp:30\"\n")
+	cfg := writeCfg(t, "service:\n   transport:\n      type: svcb\n      signal: \"dot:10,xyz:30\"\n")
 	err := ValidateConfig(nil, cfg)
-	if err == nil || !strings.Contains(err.Error(), "service.transport.signal") || !strings.Contains(err.Error(), "tcp") {
-		t.Fatalf("ValidateConfig = %v, want a service.transport.signal error naming tcp", err)
+	if err == nil || !strings.Contains(err.Error(), "service.transport.signal") || !strings.Contains(err.Error(), "xyz") {
+		t.Fatalf("ValidateConfig = %v, want a service.transport.signal error naming xyz", err)
 	}
-	if !strings.Contains(err.Error(), "do53, doh, doq, dot") {
-		t.Errorf("ValidateConfig = %v, want the signal tokens named from the filter's set", err)
-	}
-}
-
-// An SVCB whose oots names no signal token is ignored whole: its alpn is not
-// read in place of the oots, on any of the three paths an SVCB arrives by
-// (direct answer, Additional, an answer RRset). An oots has always taken
-// precedence over alpn in the same record. A record without oots still gets
-// the alpn fallback.
-func TestOOTSWithoutSignalTokenIgnoresALPN(t *testing.T) {
-	ctx := context.Background()
-	newImr := func() *Imr {
-		return &Imr{Cache: cache.NewRRsetCache(log.New(os.Stderr, "test ", 0), false, false), Quiet: true}
-	}
-	paths := []struct {
-		name  string
-		apply func(*Imr, *cache.AuthServer, *dns.SVCB)
-	}{
-		{"answer", func(imr *Imr, s *cache.AuthServer, rr *dns.SVCB) {
-			imr.parseSVCBTransportSignal(rr, ootsTestNS, map[string]*cache.AuthServer{cache.ServerKey(ootsTestNS): s}, ctx)
-		}},
-		{"additional", func(imr *Imr, s *cache.AuthServer, rr *dns.SVCB) {
-			r := new(dns.Msg)
-			r.SetQuestion("www.example.", dns.TypeA)
-			r.Extra = []dns.RR{rr}
-			imr.parseTransportForServerFromAdditional(ctx, s, r)
-		}},
-		{"rrset", func(imr *Imr, s *cache.AuthServer, rr *dns.SVCB) {
-			imr.Cache.ServerMap.Set("example.", map[string]*cache.AuthServer{cache.ServerKey(ootsTestNS): s})
-			imr.applyTransportRRsetFromAnswer("_dns."+ootsTestNS,
-				&core.RRset{Name: "_dns." + ootsTestNS, RRtype: dns.TypeSVCB, RRs: []dns.RR{rr}},
-				cache.ValidationStateInsecure)
-		}},
-	}
-	svcb := func(params string) *dns.SVCB {
-		return mustSVCB(t, fmt.Sprintf("_dns.%s 10800 IN SVCB 1 . %s", ootsTestNS, params)).(*dns.SVCB)
-	}
-	for _, path := range paths {
-		for _, params := range []string{`alpn="dot" oots="tcp:30"`, `alpn="tcp" oots="tcp:30,udp:100"`} {
-			imr := newImr()
-			s := cache.NewAuthServer(ootsTestNS)
-			applyTransportMapToServer(s, map[string]uint8{"do53": 100, "doq": 40})
-			before := stateOf(s)
-			path.apply(imr, s, svcb(params))
-			got := stateOf(s)
-			assertNoDo53TCP(t, path.name+" "+params, got)
-			if !reflect.DeepEqual(got, before) {
-				t.Errorf("%s %s: the server's signal changed to %+v, want it kept: %+v", path.name, params, got, before)
-			}
-		}
-		// Without oots the alpn fallback still applies.
-		imr := newImr()
-		s := cache.NewAuthServer(ootsTestNS)
-		path.apply(imr, s, svcb(`alpn="dot"`))
-		if got := stateOf(s); got.Source != "alpn" || got.Weights[core.TransportDoT] != 100 {
-			t.Errorf("%s: an alpn-only record was not applied: %+v", path.name, got)
-		}
+	if !strings.Contains(err.Error(), "do53, doh, doq, dot, tcp, udp") {
+		t.Errorf("ValidateConfig = %v, want the publishable tokens named from the check's set", err)
 	}
 }
