@@ -227,12 +227,6 @@ func (as *AuthServer) GetAlpn() []string {
 	return cloneSlice(as.Signal().Alpn)
 }
 
-// SetAlpn replaces the names the server's signal holds, and nothing else.
-// Thread-safe.
-func (as *AuthServer) SetAlpn(alpn []string) {
-	as.updateSignal(func(sig *ServerSignal) { sig.Alpn = cloneSlice(alpn) })
-}
-
 // GetTransports returns the transports the server's signal holds.
 // Thread-safe.
 func (as *AuthServer) GetTransports() []core.Transport {
