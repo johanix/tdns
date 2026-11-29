@@ -104,13 +104,16 @@ type jwkVectorState struct {
 	vec     jwkVector
 	members map[string]json.RawMessage
 	str     map[string]string // the string-valued members, as written
-	dnskey  struct {
-		name                       string
-		flags, protocol, algorithm int
-		keytag                     int
-		hasKeytag                  bool
-	}
+	dnskey  jwkVectorDNSKEY   // set by checkDNSKEYParameter, only once it accepts
 	draftRR *dns.DNSKEY
+}
+
+// jwkVectorDNSKEY is the "dnskey" parameter as the later steps read it.
+type jwkVectorDNSKEY struct {
+	name                       string
+	flags, protocol, algorithm int
+	keytag                     int
+	hasKeytag                  bool
 }
 
 func loadJWKVector(vec jwkVector, jwkJSON []byte, dnskeyText string) (*jwkVectorState, error) {
@@ -136,9 +139,31 @@ func loadJWKVector(vec jwkVector, jwkJSON []byte, dnskeyText string) (*jwkVector
 	return s, nil
 }
 
+// newJWKVectorRun loads a vector and parses its "dnskey" parameter, the state
+// every step after "dnskey-parameter" reads. Both the full run and a focused
+// one (-run '.../keytag') start from it, so a step gives the same answer in
+// either. A parameter that is rejected leaves the metadata empty and the
+// "dnskey-parameter" step reports why.
+func newJWKVectorRun(t *testing.T, vec jwkVector) *jwkVectorState {
+	t.Helper()
+	s, err := loadJWKVector(vec, readJWKVectorFile(t, vec.name+".json"),
+		string(readJWKVectorFile(t, vec.dnskeyFile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.checkDNSKEYParameter()
+	return s
+}
+
 // checkDNSKEYParameter is rule 1: "dnskey" is present and every required
 // member has the right JSON type. Integers must be written as integers.
 func (s *jwkVectorState) checkDNSKEYParameter() error {
+	// The later steps read s.dnskey. It is cleared here and set again only
+	// once every check below has passed, so metadata this step rejects never
+	// reaches a step that could then pass on it (flags 65792 would narrow to
+	// 256 in rebuild-dnskey and match the RR).
+	s.dnskey = jwkVectorDNSKEY{}
+	var d jwkVectorDNSKEY
 	raw, ok := s.members["dnskey"]
 	if !ok {
 		return fmt.Errorf(`no "dnskey" parameter`)
@@ -165,43 +190,44 @@ func (s *jwkVectorState) checkDNSKEYParameter() error {
 	if !ok {
 		return fmt.Errorf("dnskey.name missing")
 	}
-	if err := json.Unmarshal(nameRaw, &s.dnskey.name); err != nil {
+	if err := json.Unmarshal(nameRaw, &d.name); err != nil {
 		return fmt.Errorf("dnskey.name is not a string: %w", err)
 	}
 	var err error
-	if s.dnskey.flags, _, err = integer("flags", true); err != nil {
+	if d.flags, _, err = integer("flags", true); err != nil {
 		return err
 	}
-	if s.dnskey.protocol, _, err = integer("protocol", true); err != nil {
+	if d.protocol, _, err = integer("protocol", true); err != nil {
 		return err
 	}
-	if s.dnskey.algorithm, _, err = integer("algorithm", true); err != nil {
+	if d.algorithm, _, err = integer("algorithm", true); err != nil {
 		return err
 	}
-	if s.dnskey.keytag, s.dnskey.hasKeytag, err = integer("keytag", false); err != nil {
+	if d.keytag, d.hasKeytag, err = integer("keytag", false); err != nil {
 		return err
 	}
-	if s.dnskey.flags < 0 || s.dnskey.flags > 65535 {
-		return fmt.Errorf("dnskey.flags %d outside 0..65535", s.dnskey.flags)
+	if d.flags < 0 || d.flags > 65535 {
+		return fmt.Errorf("dnskey.flags %d outside 0..65535", d.flags)
 	}
-	if s.dnskey.protocol != 3 {
-		return fmt.Errorf("dnskey.protocol %d, must be 3", s.dnskey.protocol)
+	if d.protocol != 3 {
+		return fmt.Errorf("dnskey.protocol %d, must be 3", d.protocol)
 	}
-	if s.dnskey.algorithm < 0 || s.dnskey.algorithm > 255 {
-		return fmt.Errorf("dnskey.algorithm %d outside 0..255", s.dnskey.algorithm)
+	if d.algorithm < 0 || d.algorithm > 255 {
+		return fmt.Errorf("dnskey.algorithm %d outside 0..255", d.algorithm)
 	}
-	if s.dnskey.hasKeytag && (s.dnskey.keytag < 0 || s.dnskey.keytag > 65535) {
-		return fmt.Errorf("dnskey.keytag %d outside 0..65535", s.dnskey.keytag)
+	if d.hasKeytag && (d.keytag < 0 || d.keytag > 65535) {
+		return fmt.Errorf("dnskey.keytag %d outside 0..65535", d.keytag)
 	}
-	if !dns.IsFqdn(s.dnskey.name) {
-		return fmt.Errorf("dnskey.name %q is not fully qualified", s.dnskey.name)
+	if !dns.IsFqdn(d.name) {
+		return fmt.Errorf("dnskey.name %q is not fully qualified", d.name)
 	}
-	if s.dnskey.name != s.vec.owner {
-		return fmt.Errorf("dnskey.name %q, want %q", s.dnskey.name, s.vec.owner)
+	if d.name != s.vec.owner {
+		return fmt.Errorf("dnskey.name %q, want %q", d.name, s.vec.owner)
 	}
-	if int(s.vec.algorithm) != s.dnskey.algorithm {
-		return fmt.Errorf("dnskey.algorithm %d, the draft's text says %d", s.dnskey.algorithm, s.vec.algorithm)
+	if int(s.vec.algorithm) != d.algorithm {
+		return fmt.Errorf("dnskey.algorithm %d, the draft's text says %d", d.algorithm, s.vec.algorithm)
 	}
+	s.dnskey = d
 	return nil
 }
 
@@ -251,6 +277,11 @@ func (s *jwkVectorState) bytesOf(member string) ([]byte, error) {
 	v, ok := s.str[member]
 	if !ok {
 		return nil, fmt.Errorf("member %q missing or not a string", member)
+	}
+	// Go's decoder skips CR and LF even in strict mode; the vector check
+	// must not be more lenient than the codec, which refuses them.
+	if strings.ContainsAny(v, "\r\n") {
+		return nil, fmt.Errorf("member %q holds a CR or LF", member)
 	}
 	b, err := base64.RawURLEncoding.Strict().DecodeString(v)
 	if err != nil {
@@ -519,6 +550,10 @@ var jwkVectorThumbprintMembers = map[string][]string{
 	"AKP": {"alg", "kty", "pub"},
 }
 
+// jwkVectorMaxThumbprintSearch caps the members findThumbprintSet tries every
+// subset of.
+const jwkVectorMaxThumbprintSearch = 16
+
 // findThumbprintSet is for the failure message: it tries every subset of the
 // string members (kid aside) and returns the smallest that gives want.
 func (s *jwkVectorState) findThumbprintSet(want string) string {
@@ -529,6 +564,12 @@ func (s *jwkVectorState) findThumbprintSet(want string) string {
 		}
 	}
 	sort.Strings(names)
+	// 2^n subsets: the draft's vectors have at most a dozen members; more
+	// than that is not one of them, and the search is only a diagnostic.
+	if len(names) > jwkVectorMaxThumbprintSearch {
+		return fmt.Sprintf("too many string members (%d, limit %d) to search for a matching set",
+			len(names), jwkVectorMaxThumbprintSearch)
+	}
 	best := ""
 	for mask := 1; mask < 1<<len(names); mask++ {
 		var set []string
@@ -778,11 +819,7 @@ func readJWKVectorFile(t *testing.T, name string) []byte {
 func TestDNSSECJWKDraftVectors(t *testing.T) {
 	for _, vec := range jwkVectors {
 		t.Run(vec.name, func(t *testing.T) {
-			s, err := loadJWKVector(vec, readJWKVectorFile(t, vec.name+".json"),
-				string(readJWKVectorFile(t, vec.dnskeyFile)))
-			if err != nil {
-				t.Fatal(err)
-			}
+			s := newJWKVectorRun(t, vec)
 			steps := jwkVectorSteps
 			if vec.publicOf != "" {
 				priv := readJWKVectorFile(t, vec.publicOf+".json")

@@ -147,6 +147,12 @@ func (p *DNSKEYParam) check() error {
 	if err := checkOwnerOctets(p.Name); err != nil {
 		return fmt.Errorf("%w: %q: %v", ErrDNSKEYName, p.Name, err)
 	}
+	// IsDomainName does not count the root octet: labels of 63, 63, 63 and
+	// 62 pass it and need 256 octets. An owner has 255 on the wire at most,
+	// which is what the DS and keytag code assume.
+	if _, err := dns.PackDomainName(p.Name, make([]byte, 255), 0, nil, false); err != nil {
+		return fmt.Errorf("%w: %q does not fit in 255 octets on the wire: %v", ErrDNSKEYName, p.Name, err)
+	}
 	if p.Protocol != 3 {
 		return fmt.Errorf("%w: got %d", ErrDNSKEYProtocol, p.Protocol)
 	}
