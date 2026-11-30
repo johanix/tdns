@@ -560,19 +560,42 @@ func rdataOnly(rr dns.RR) string {
 	return parts[4]
 }
 
-// digStyleServer formats the ;; SERVER footer like dig: host#port(host). For
-// DoH the server argument is already a URL and is returned unchanged.
-func digStyleServer(host, port string) string {
-	if strings.Contains(host, "://") {
-		return host
-	}
+// OptionRemoteAddr is the options key under which a caller of MsgPrint
+// passes the "ip:port" its query actually went to (core.ExchangeResult's
+// RemoteAddr). MsgPrint only sees the server as the user wrote it, which for
+// a name says nothing about which address was used.
+const OptionRemoteAddr = "remoteaddr"
+
+// digStyleServer formats the ;; SERVER footer like dig: address#port(name).
+// host is the server as asked for, a name or an address; remote is the
+// "ip:port" the query actually went to, or "" if that is not known.
+//
+// With remote, the address and port are the connection's and the parenthesis
+// keeps what was asked for, so a query to a name shows which of its addresses
+// answered: 192.36.148.17#53(i.root-servers.net). Without it host stands in
+// for the address, which for a name shows the name twice and tells the
+// operator nothing. For DoH host is a URL: unchanged without remote, and
+// the parenthesised name with it.
+func digStyleServer(host, port, remote string) string {
 	if port == "" {
 		port = "53"
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-		return fmt.Sprintf("[%s]#%s([%s])", host, port, host)
+	addr := host
+	if ra, rp, err := net.SplitHostPort(remote); err == nil && ra != "" {
+		addr, port = ra, rp
+	} else if strings.Contains(host, "://") {
+		return host
 	}
-	return fmt.Sprintf("%s#%s(%s)", host, port, host)
+	return fmt.Sprintf("%s#%s(%s)", bracketIPv6(addr), port, bracketIPv6(host))
+}
+
+// bracketIPv6 puts [] around an IPv6 literal (a zone suffix included) and
+// leaves names, IPv4 addresses and URLs alone.
+func bracketIPv6(h string) string {
+	if strings.Contains(h, ":") && !strings.Contains(h, "://") {
+		return "[" + h + "]"
+	}
+	return h
 }
 
 // paddingOptionString formats an EDNS(0) Padding option (RFC 7830) as its
@@ -739,7 +762,7 @@ func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, opti
 	}
 
 	fmt.Printf("\n;; Query time: %d msec\n", elapsed.Milliseconds())
-	fmt.Printf(";; SERVER: %s (%s)\n", digStyleServer(server, options["port"]), transport)
+	fmt.Printf(";; SERVER: %s (%s)\n", digStyleServer(server, options["port"], options[OptionRemoteAddr]), transport)
 	fmt.Printf(";; WHEN: %s\n", time.Now().Format(TimeLayout))
 
 	buf, err := m.Pack()
