@@ -145,22 +145,17 @@ var dumpAuthServersCmd = &cobra.Command{
 				if src == "" {
 					src = "-"
 				}
-				transports := formatTransportWeights(server)
+				// One snapshot of the signal for the whole entry
+				// (printServerSignal).
+				sig := server.Signal()
+				transports := formatTransportWeights(sig)
 				conn := server.ConnectionMode().String()
 				lines = append(lines, fmt.Sprintf("%s | %s | %s | %s | %s", name, src, addrs, transports, conn))
 				if tdns.Globals.Verbose {
 					fmt.Printf("  Server: %s\n", name)
 					fmt.Printf("    Source: %s\n", src)
 					fmt.Printf("    Addresses: %s\n", addrs)
-					fmt.Printf("    ALPN: %s\n", formatList(server.GetAlpn()))
-					fmt.Printf("    Transports: %s\n", transports)
-					if ports := formatAuthServerPorts(server); ports != "" {
-						fmt.Printf("    Signal ports: %s\n", ports)
-					}
-					if state := formatSignalValidation(server); state != "" {
-						fmt.Printf("    Signal validation: %s\n", state)
-					}
-					printSignalEndpoints(server)
+					printServerSignal(server, sig)
 					fmt.Printf("    Connection mode: %s\n", conn)
 					if len(server.TransportSignal) > 0 {
 						fmt.Printf("    Transport signal (raw): %s\n", server.TransportSignal)
@@ -766,8 +761,9 @@ func formatList(items []string) string {
 // (TransportDo53) and tcp (TransportDo53TCP), apart.
 var signalWeightOrder = []core.Transport{core.TransportDoQ, core.TransportDoT, core.TransportDoH, core.TransportDo53, core.TransportDo53TCP}
 
-func formatTransportWeights(server *cache.AuthServer) string {
-	sig := server.Signal()
+// formatTransportWeights renders the weights of sig, one snapshot of a
+// server's signal (AuthServer.Signal).
+func formatTransportWeights(sig *cache.ServerSignal) string {
 	if len(sig.Weights) > 0 {
 		var parts []string
 		for _, t := range signalWeightOrder {
@@ -868,11 +864,29 @@ func validationStateString(state cache.ValidationState) string {
 	return "[unset]"
 }
 
-// printSignalEndpoints prints the transports a validated signal sent to
-// another host (formatSignalTargets), and the signal records with a target
-// that were ignored for want of a Secure path, when there are any.
-func printSignalEndpoints(server *cache.AuthServer) {
-	if targets := formatSignalTargets(server); targets != "" {
+// printServerSignal prints what sig, one snapshot of server's signal
+// (AuthServer.Signal), says in a verbose server entry: its transports'
+// names and weights, the ports and targets it assigned, and the state of the
+// RRsets it was read from. Every line is read from the one snapshot, so a
+// signal installed while the entry is printed cannot pair the weights of one
+// signal with the transports of another.
+func printServerSignal(server *cache.AuthServer, sig *cache.ServerSignal) {
+	fmt.Printf("    ALPN: %s\n", formatList(sig.Alpn))
+	fmt.Printf("    Transports: %s\n", formatTransportWeights(sig))
+	if ports := formatAuthServerPorts(sig); ports != "" {
+		fmt.Printf("    Signal ports: %s\n", ports)
+	}
+	if state := formatSignalValidation(sig); state != "" {
+		fmt.Printf("    Signal validation: %s\n", state)
+	}
+	printSignalEndpoints(server, sig)
+}
+
+// printSignalEndpoints prints the transports sig, a validated signal, sent
+// to another host (formatSignalTargets), and the signal records with a
+// target that server ignored for want of a Secure path, when there are any.
+func printSignalEndpoints(server *cache.AuthServer, sig *cache.ServerSignal) {
+	if targets := formatSignalTargets(sig); targets != "" {
 		fmt.Printf("    Signal targets: %s\n", targets)
 	}
 	if st := server.SnapshotTransportStats(); st.IgnoredRedirects > 0 {
@@ -880,10 +894,10 @@ func printSignalEndpoints(server *cache.AuthServer) {
 	}
 }
 
-// formatSignalTargets renders each transport sent to another host as
+// formatSignalTargets renders each transport sig sent to another host as
 // "dot=dot-ns.example.:1234", in transport order. Empty when none is.
-func formatSignalTargets(server *cache.AuthServer) string {
-	eps := server.GetTransportEndpoints()
+func formatSignalTargets(sig *cache.ServerSignal) string {
+	eps := sig.Endpoints
 	var parts []string
 	for _, t := range []core.Transport{core.TransportDo53, core.TransportDo53TCP, core.TransportDoT, core.TransportDoQ, core.TransportDoH} {
 		if ep, ok := eps[t]; ok && ep.Target != "" {
@@ -893,29 +907,26 @@ func formatSignalTargets(server *cache.AuthServer) string {
 	return strings.Join(parts, " ")
 }
 
-// formatSignalValidation renders where the server's signal arrived and the
-// validation state of the RRsets it was read from: the whole path's state,
-// then each RRset's, as in "secure (via referral: _dns.ns.example. secure)".
-// Empty when the signal did not come from an SVCB RRset (none, a TSYNC, a
-// stub's configuration, an operator's override).
-func formatSignalValidation(server *cache.AuthServer) string {
-	rec := server.GetReceivedSignal()
+// formatSignalValidation renders where sig, a server's signal, arrived and
+// the validation state of the RRsets it was read from: the whole path's
+// state, then each RRset's, as in "secure (via referral: _dns.ns.example.
+// secure)". Empty when the signal did not come from an SVCB RRset (none, a
+// TSYNC, a stub's configuration, an operator's override).
+func formatSignalValidation(sig *cache.ServerSignal) string {
+	rec := sig.Received
 	if rec == nil || rec.Via == "" {
 		return ""
 	}
 	return fmt.Sprintf("%s (via %s: %s)", cache.SignalStateString(rec.PathState()), rec.Via, cache.FormatSignalPath(rec.Path))
 }
 
-// formatAuthServerPorts renders the non-default ports the latest signal
-// assigned at the server's own name, in transport order. Empty when every
-// transport keeps its usual port there. A port at another host is shown with
-// that host (formatSignalTargets).
-func formatAuthServerPorts(server *cache.AuthServer) string {
-	if server == nil {
-		return ""
-	}
+// formatAuthServerPorts renders the non-default ports sig, a server's
+// signal, assigned at the server's own name, in transport order. Empty when
+// every transport keeps its usual port there. A port at another host is
+// shown with that host (formatSignalTargets).
+func formatAuthServerPorts(sig *cache.ServerSignal) string {
 	ports := map[core.Transport]uint16{}
-	for t, ep := range server.GetTransportEndpoints() {
+	for t, ep := range sig.Endpoints {
 		if ep.Target == "" && ep.Port != 0 {
 			ports[t] = ep.Port
 		}
@@ -952,15 +963,7 @@ func printAuthServerVerbose(name string, server *cache.AuthServer) {
 	fmt.Printf("  Server: %s\n", name)
 	fmt.Printf("    Source: %s\n", server.Src)
 	fmt.Printf("    Addresses: %s\n", formatList(server.Addrs))
-	fmt.Printf("    ALPN: %s\n", formatList(server.GetAlpn()))
-	fmt.Printf("    Transports: %s\n", formatTransportWeights(server))
-	if ports := formatAuthServerPorts(server); ports != "" {
-		fmt.Printf("    Signal ports: %s\n", ports)
-	}
-	if state := formatSignalValidation(server); state != "" {
-		fmt.Printf("    Signal validation: %s\n", state)
-	}
-	printSignalEndpoints(server)
+	printServerSignal(server, server.Signal())
 	fmt.Printf("    Connection mode: %s\n", server.ConnectionMode().String())
 	if len(server.TransportSignal) > 0 {
 		fmt.Printf("    Transport signal (raw): %s\n", server.TransportSignal)

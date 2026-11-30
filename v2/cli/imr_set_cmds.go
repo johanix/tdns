@@ -98,7 +98,7 @@ Examples:
 		// Display result
 		fmt.Printf("Transport signal set for server %s\n", setServerName)
 		fmt.Printf("  Signal: %s\n", setTransportSig)
-		fmt.Printf("  Transports: %s\n", formatTransportWeights(server))
+		fmt.Printf("  Transports: %s\n", formatTransportWeights(server.Signal()))
 		fmt.Printf("  Connection mode: %s\n", server.ConnectionMode().String())
 		fmt.Printf("\nNote: This is a runtime override. It will be lost on IMR restart.\n")
 	},
