@@ -4073,7 +4073,7 @@ func collectServerAddressesForRevalidation(serverMap map[string]*cache.AuthServe
 	seen := make(map[string]struct{})
 	var out []string
 	for _, server := range serverMap {
-		for _, raw := range server.Addrs {
+		for _, raw := range server.GetAddrs() {
 			if raw == "" {
 				continue
 			}
@@ -4135,7 +4135,7 @@ func (imr *Imr) revalidateGlueRR(ctx context.Context, zonename, host string, rrt
 		return
 	default:
 	}
-	if server == nil || len(server.Addrs) == 0 {
+	if server == nil || len(server.GetAddrs()) == 0 {
 		return
 	}
 	hostServerMap := map[string]*cache.AuthServer{

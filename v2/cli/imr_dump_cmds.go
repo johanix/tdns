@@ -123,8 +123,8 @@ var dumpAuthServersCmd = &cobra.Command{
 			sort.Strings(names)
 			for _, name := range names {
 				server := serverMap[name]
-				addrs := formatList(server.Addrs)
-				src := server.Src
+				addrs := formatList(server.GetAddrs())
+				src := server.GetSrc()
 				if src == "" {
 					src = "-"
 				}
@@ -932,8 +932,8 @@ func formatAuthServerPorts(server *cache.AuthServer) string {
 // otherwise it prints that no TLSA records are present.
 func printAuthServerVerbose(name string, server *cache.AuthServer) {
 	fmt.Printf("  Server: %s\n", name)
-	fmt.Printf("    Source: %s\n", server.Src)
-	fmt.Printf("    Addresses: %s\n", formatList(server.Addrs))
+	fmt.Printf("    Source: %s\n", server.GetSrc())
+	fmt.Printf("    Addresses: %s\n", formatList(server.GetAddrs()))
 	fmt.Printf("    ALPN: %s\n", formatList(server.Alpn))
 	fmt.Printf("    Transports: %s\n", formatTransportWeights(server))
 	if ports := formatAuthServerPorts(server); ports != "" {
