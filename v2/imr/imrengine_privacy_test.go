@@ -104,6 +104,7 @@ func TestLiveNegativesCarryPrivacyStatus(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			imr := newTestImr(t)
+			cacheDenial(t, imr, "nx.example.", dns.TypeA, tc.cacheCtx, cache.ValidationStateInsecure)
 
 			r := new(dns.Msg)
 			r.SetQuestion("nx.example.", dns.TypeA)
@@ -148,6 +149,7 @@ func TestLiveNegativesCarryPrivacyStatus(t *testing.T) {
 // And a client that never asked still gets an untouched negative response.
 func TestLiveNegativesStaySilentWhenNotAsked(t *testing.T) {
 	imr := newTestImr(t)
+	cacheDenial(t, imr, "nx.example.", dns.TypeA, cache.ContextNXDOMAIN, cache.ValidationStateInsecure)
 
 	r := new(dns.Msg)
 	r.SetQuestion("nx.example.", dns.TypeA)
@@ -164,6 +166,9 @@ func TestLiveNegativesStaySilentWhenNotAsked(t *testing.T) {
 	}
 	if w.msg == nil {
 		t.Fatal("nothing was written")
+	}
+	if w.msg.Rcode != dns.RcodeNameError {
+		t.Errorf("got rcode %s, want NXDOMAIN", dns.RcodeToString[w.msg.Rcode])
 	}
 	if _, found := edns0.ExtractPrivacyStatus(w.msg.IsEdns0()); found {
 		t.Error("a client that never asked got a PRIVACY status")

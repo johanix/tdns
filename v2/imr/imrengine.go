@@ -1864,12 +1864,15 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// says whether it is a compact one. Read ONCE and handed to
 		// serveNegativeResponse: two independent Gets could disagree if the
 		// entry were evicted between them, and the rcode and the proof would
-		// then come from different answers. A miss serves the NXDOMAIN the
-		// context stands for, with no proof beside it to contradict.
-		// Read with freshEntry, not Get: a denial with TTL 0 is stored
-		// already expired, and is still the answer to this query.
-		cached := imr.freshEntry(qname, qtype)
-		if servfail, ede := imr.denialServfail(cached, msgoptions); servfail {
+		// then come from different answers. Read with freshDenial, not Get:
+		// a denial with TTL 0 is stored already expired, and is still the
+		// answer to this query. A miss has no verdict, and below a trust
+		// anchor it is SERVFAIL (freshDenialServfail). Elsewhere, and with
+		// CD, it is the NXDOMAIN the context stands for and nothing else:
+		// with no entry, serveNegativeResponse would build the authority
+		// section from the client's own query.
+		cached := imr.freshDenial(qname, qtype, context)
+		if servfail, ede := imr.freshDenialServfail(qname, cached, msgoptions); servfail {
 			writeDenialServfail(w, r, m, ede)
 			return true, nil
 		}
@@ -1878,7 +1881,9 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 			rc = negativeRcode(cached, msgoptions)
 		}
 		m.SetRcode(r, rc)
-		imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
+		if cached != nil {
+			imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
+		}
 		imr.setPrivacyStatus(m, msgoptions, privacyStatusFor(transport))
 		w.WriteMsg(m)
 		return true, nil
@@ -1886,13 +1891,15 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// continue // if all is good we will now hit the new referral and get further
 		return false, nil
 	case cache.ContextNoErrNoAns:
-		cached := imr.freshEntry(qname, qtype)
-		if servfail, ede := imr.denialServfail(cached, msgoptions); servfail {
+		cached := imr.freshDenial(qname, qtype, context)
+		if servfail, ede := imr.freshDenialServfail(qname, cached, msgoptions); servfail {
 			writeDenialServfail(w, r, m, ede)
 			return true, nil
 		}
 		m.SetRcode(r, dns.RcodeSuccess)
-		imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
+		if cached != nil {
+			imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
+		}
 		imr.setPrivacyStatus(m, msgoptions, privacyStatusFor(transport))
 		w.WriteMsg(m)
 		return true, nil
@@ -1911,6 +1918,31 @@ func (imr *Imr) freshEntry(name string, t uint16) *cache.CachedRRset {
 	}
 	return c
 }
+
+// freshDenial reads back, through freshEntry, the denial of kind for <qname,
+// qtype> that the query being answered has just stored (handleNegative) or
+// read. It is nil when the entry is gone, or is not a denial of that kind:
+// another query has stored something else there since, which says nothing
+// about the denial this one fetched.
+//
+// The read can miss. A denial with TTL 0 is stored already expired, and a
+// concurrent query's Get for the same name drops it. In a full cache a
+// concurrent query's new entry evicts the entry that expires first, which can
+// be this one, whatever its TTL.
+func (imr *Imr) freshDenial(qname string, qtype uint16, kind cache.CacheContext) *cache.CachedRRset {
+	if testHookFreshDenial != nil {
+		testHookFreshDenial(qname, qtype)
+	}
+	if c := imr.freshEntry(qname, qtype); c != nil && c.Context == kind {
+		return c
+	}
+	return nil
+}
+
+// testHookFreshDenial, when set, runs in freshDenial before the denial is
+// read back. A test removes or replaces the entry there, in the window in
+// which another query's Get or store can.
+var testHookFreshDenial func(qname string, qtype uint16)
 
 // negativeRcode is the rcode a cached negative entry is served with to THIS
 // client.

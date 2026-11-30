@@ -521,6 +521,7 @@ func TestAStaleCNAMEDoesNotFailADenial(t *testing.T) {
 			RRs: []dns.RR{mustRR(t, "q.example. 0 IN CNAME t.example.")}},
 	})
 	time.Sleep(30 * time.Millisecond)
+	cacheDenial(t, imr, "q.example.", dns.TypeA, cache.ContextNXDOMAIN, cache.ValidationStateInsecure)
 
 	m := freshAnswer(t, imr, "q.example.", dns.TypeA, nil, dns.RcodeNameError, cache.ContextNXDOMAIN)
 	if m.Rcode != dns.RcodeNameError {
