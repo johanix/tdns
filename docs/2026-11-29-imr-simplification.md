@@ -408,3 +408,53 @@ debug and verbose flags, about 145.
 The two parts held back in §5 follow their rulings. One question stays
 open: each zone's Indeterminate recheck clock starts at the write at
 some sites and at the first read at others. Should they be unified?
+
+## Amendment 2026-11-30
+
+The sections above stand as written on 2026-11-29. This section adds
+what changed on the branch since.
+
+**The stub `alpn:` key is gone** (`4977f4e1`). A stub server's
+transports come from `transport:` alone, with weights in the OOTS
+syntax (`transport: "dot:100"`); a stub server without it is asked over
+Do53. A configuration that still sets `alpn:` on a stub server is
+refused, at the daemon's start, on a reload and in a config check, with
+an error that names the zone, the server and `transport:` as the
+replacement. This supersedes what §3.10 and §6 say about canonicalising
+a stub's `alpn:` list: there is no such list left, so the declared
+change that `tcp` in it is no longer probed over TCP has nothing to
+apply to, and the §6 item for it falls away.
+
+**Fixes made after review**, one commit each; the messages give the
+scenario and the test.
+
+- `0af23413` imr: AuthDNSQuery takes only the RRset at the name, class
+  and type asked, with the RRSIGs over it. A reply that holds only
+  another name's NS RRset is no answer, so NS revalidation no longer
+  caches it under the zone.
+- `c7cfdcf2` imr: a referral beside an answer section that does not
+  answer is cached and followed by `handleReferral`, as any referral is;
+  the same change #1223 makes on main. This supersedes the §8 item on
+  the embedded-referral path: its NS RRset is now cached.
+- `df8c300f` imr: a fresh denial is read back only from an entry of the
+  kind fetched, NXDOMAIN or NODATA; an entry of the other kind stands in
+  as the bare rcode fetched.
+- `e2230db0` imr: a fresh answer takes its lifetime, verdict and
+  wildcard proof only from an entry that holds the RRs and RRSIGs served
+  (`RRsetCacheT.HoldsRRset`); otherwise it is judged on its own.
+- `dc455d20` cache: `backfillDS` reads a fetched DS denial with TTL 0 as
+  it is stored (`fetchedEntry`), so the zone is Insecure, not
+  Indeterminate.
+- `a3cce4b6` cache: `delegationEvidence` reads such a denial the same
+  way, so a TTL-0 proof of an insecure delegation counts.
+- `667af14a` cache: a DS trust anchor stores copies of its records and
+  hands out copies.
+- `da210cf4` cli: a verbose auth server entry prints every signal line
+  from one snapshot of the signal.
+- `5c0402cf` imr: `awaitLookups` asks ready again before it blocks.
+
+**Unchanged:** the RFC 9461 fallback, where an SVCB with `alpn=` and no
+`oots=` reads as weight 100 per ALPN identifier (source "alpn"), and
+the signal's ALPN list (`ServerSignal.Alpn`, the ALPN lines of the
+dumps and the alpn column of "imr stub list"), which names the
+transports of the signal a server holds.
