@@ -531,6 +531,7 @@ func imrRestartRequiredKeys(boot, current Config) []string {
 	check("debug", boot.Debug == current.Debug)
 	check("logging", boot.Logging == current.Logging)
 	check("tuning", imrTuningEqual(effective(boot.Tuning), effective(current.Tuning)))
+	check("client-stats", boot.ClientStats == current.ClientStats)
 	check("testing", imrTestingEqual(boot.Testing, current.Testing))
 	return keys
 }

@@ -363,8 +363,9 @@ func TestImrRestartRequiredKeys(t *testing.T) {
 	changed := boot
 	changed.TrustAnchorFile = "/etc/tdns/anchors.new"
 	changed.Tuning.QueryBudget = 30 * time.Second
+	changed.ClientStats.Enabled = true
 	keys := imrRestartRequiredKeys(boot, changed)
-	want := map[string]bool{"imrengine.trust-anchor-file": true, "imrengine.tuning": true}
+	want := map[string]bool{"imrengine.trust-anchor-file": true, "imrengine.tuning": true, "imrengine.client-stats": true}
 	if len(keys) != len(want) {
 		t.Fatalf("RestartRequired = %v, want %v", keys, want)
 	}
