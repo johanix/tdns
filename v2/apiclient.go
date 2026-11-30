@@ -194,9 +194,9 @@ func (api *ApiClient) requestURLs(endpoint string) ([]string, error) {
 // status, is the answer (requestHelper). A request that may have reached a
 // daemon and got no reply is not sent again unless it changes nothing (GET,
 // HEAD): two addresses can reach the same daemon, and a POST it carried out
-// before the connection broke (zone bump) would be carried out twice. When
-// no address answers, the error is the last one's, naming every address
-// tried when there were several.
+// before the connection broke or the client timed out (zone bump) would be
+// carried out twice. When no address answers, the error is the last one's,
+// naming every address tried when there were several.
 func (api *ApiClient) send(method, endpoint string, body []byte) (int, []byte, error) {
 	if api == nil {
 		return 501, nil, fmt.Errorf("api client is nil")
@@ -232,7 +232,7 @@ func (api *ApiClient) send(method, endpoint string, body []byte) (int, []byte, e
 
 // requestHelper sends req and reads the reply. unreached is set when the
 // request got no reply (Client.Do failed) and may go to the next address:
-// it failed before its headers were written, so no daemon has it, or it
+// the transport never had a connection for it, so no daemon has it, or it
 // changes nothing (GET, HEAD). send then tries the next address. An error
 // with unreached false is the daemon's answer, a setting of this client
 // that no address would change, or a request that may have been carried
@@ -241,17 +241,35 @@ func (api *ApiClient) requestHelper(req *http.Request) (status int, body []byte,
 
 	req.Header.Add("Content-Type", "application/json")
 
-	// The headers are written before anything is sent (and before the
-	// body): a request that fails before then reached no daemon.
-	var wrote atomic.Bool
+	// A request is written only on a connection the transport has obtained
+	// for it. The httptrace hooks say when: GetConn before the transport
+	// dials or takes an idle connection, GotConn once it has one. net/http
+	// calls GotConn in the request's own goroutine before the request goes
+	// to the connection, for HTTP/1.1 and for HTTP/2 alike, so it has run
+	// by the time Do returns. GetConn without GotConn is a request that was
+	// never written: the connection was refused, the address unreachable,
+	// the TLS handshake failed (the pin check included), or a timeout came
+	// while it dialled.
+	//
+	// After GotConn, any failure may follow a request the daemon has, so a
+	// mutation does not go to the next address. Nothing that runs later
+	// tells: HTTP/2 flushes the headers before its WroteHeaders hook runs,
+	// in another goroutine, and a timeout can return first. Nor does the
+	// error alone: a dial error can come from the transport's own retry on
+	// a new connection, after an attempt on a reused one that may have
+	// gone out. A transport that calls neither hook proves nothing, and a
+	// mutation through it is never sent twice.
+	var getConn, gotConn atomic.Bool
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
-		WroteHeaders: func() { wrote.Store(true) },
+		GetConn: func(string) { getConn.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
 	}))
 	resp, err := api.Client.Do(req)
 
 	if err != nil {
 		safe := req.Method == http.MethodGet || req.Method == http.MethodHead
-		return 501, nil, !wrote.Load() || safe, err
+		unsent := getConn.Load() && !gotConn.Load()
+		return 501, nil, unsent || safe, err
 	}
 
 	defer resp.Body.Close()

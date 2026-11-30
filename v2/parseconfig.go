@@ -1337,7 +1337,10 @@ func (conf *Config) ParseZones(ctx context.Context, reload bool) ([]string, []st
 		// Stored on every parse, before anything below can quarantine the
 		// zone: a reload that removes a grant, or breaks it, must not leave
 		// the previous grant in force. An unusable value is the config's
-		// owner, and the zone is quarantined over it further down.
+		// owner, and the zone is quarantined over it further down. A reload
+		// runs under templateApplyMu (reloadZoneConfig), so an owner, or the
+		// takeover above, never changes between an application client's
+		// check and its command.
 		apiOwner, apiOwnerErr := StaticApiOwner(zconf.ApiOwner)
 		if apiOwnerErr != nil {
 			apiOwner = ApiOwnerConfig

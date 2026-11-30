@@ -2,6 +2,8 @@ package tdns
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -10,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const adminOnly = "/api/v1/command stop needs admin, which is available only on the daemon's local admin socket"
@@ -250,4 +254,183 @@ func TestSendDoesNotReplayAMutationThatGotNoReply(t *testing.T) {
 	if err != nil || status != http.StatusOK || json.Unmarshal(buf, &cr) != nil || cr.Msg != "GET /api/zone" || hits.Load() != 1 {
 		t.Errorf("GET with no reply from the first address: status %d, err %v, body %q; want the next address's answer", status, err, buf)
 	}
+}
+
+// A client whose timeout runs out once it has a connection gets no reply,
+// but the daemon may have the request: the POST does not go to the next
+// address, over HTTP/1.1 or HTTP/2. In the third case the client's write
+// of the request's HEADERS frame is held once the frame is on the wire,
+// so the timeout returns before the HTTP/2 transport runs its WroteHeaders
+// hook: a hook that runs that late cannot tell this request from one that
+// was never sent. A first address that refuses the connection is still
+// skipped, by the same clients.
+func TestSendDoesNotReplayAMutationAfterATimeout(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+
+	// The daemon: it takes each request, and does not answer /api/hang
+	// until the test ends.
+	stop := make(chan struct{})
+	var got, proto atomic.Int32
+	daemon := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Add(1)
+		proto.Store(int32(r.ProtoMajor))
+		if r.URL.Path == "/api/hang" {
+			<-stop
+			return
+		}
+		json.NewEncoder(w).Encode(CommandResponse{Status: "ok", Msg: r.Method + " " + r.URL.Path})
+	})
+
+	h1 := httptest.NewServer(daemon)
+	t.Cleanup(h1.Close)
+	h1Client := &http.Client{Timeout: timeout}
+
+	h2 := httptest.NewUnstartedServer(daemon)
+	h2.EnableHTTP2 = true
+	h2.StartTLS()
+	t.Cleanup(h2.Close)
+	h2Client := h2.Client()
+	h2Client.Timeout = timeout
+
+	h2c := httptest.NewUnstartedServer(daemon)
+	h2c.Config.Protocols = new(http.Protocols)
+	h2c.Config.Protocols.SetHTTP1(true)
+	h2c.Config.Protocols.SetUnencryptedHTTP2(true)
+	h2c.Start()
+	t.Cleanup(h2c.Close)
+	h2cAddr := h2c.Listener.Addr().String()
+	held, release := make(chan struct{}), make(chan struct{})
+	var holdOnce sync.Once
+	h2cTransport := &http.Transport{
+		Protocols: new(http.Protocols),
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			c, err := d.DialContext(ctx, network, addr)
+			if err != nil || addr != h2cAddr {
+				return c, err
+			}
+			return &holdH2Headers{Conn: c, held: func() { holdOnce.Do(func() { close(held) }) }, release: release}, nil
+		},
+	}
+	h2cTransport.Protocols.SetUnencryptedHTTP2(true)
+	t.Cleanup(h2cTransport.CloseIdleConnections)
+	h2cClient := &http.Client{Transport: h2cTransport, Timeout: timeout}
+
+	// Before the servers close (cleanups run last added first): the
+	// handlers that hang, and the held write, go on.
+	t.Cleanup(func() {
+		close(stop)
+		close(release)
+	})
+
+	// The next address counts the connections made to it: any is a replay.
+	next, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { next.Close() })
+	var replays atomic.Int32
+	go func() {
+		for {
+			c, err := next.Accept()
+			if err != nil {
+				return
+			}
+			replays.Add(1)
+			c.Close()
+		}
+	}()
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := gone.Addr().String()
+	gone.Close()
+
+	for _, tc := range []struct {
+		name   string
+		srv    *httptest.Server
+		client *http.Client
+		proto  int32
+	}{
+		{"HTTP/1.1", h1, h1Client, 1},
+		{"HTTP/2 over TLS", h2, h2Client, 2},
+		{"HTTP/2 with the headers on the wire and the write held", h2c, h2cClient, 2},
+	} {
+		addr := tc.srv.Listener.Addr().String()
+		scheme, _, _ := strings.Cut(tc.srv.URL, "://")
+		got.Store(0)
+		proto.Store(0)
+		replays.Store(0)
+		api := &ApiClient{BaseUrl: scheme + "://" + addr + "/api", Addresses: []string{addr, next.Addr().String()}, Client: tc.client}
+		_, _, err := api.Post("/hang", []byte("{}"))
+		if err == nil || got.Load() != 1 || proto.Load() != tc.proto {
+			t.Errorf("%s: err %v, the daemon got %d request(s) over HTTP/%d; want a timeout after it got one over HTTP/%d", tc.name, err, got.Load(), proto.Load(), tc.proto)
+		}
+		if n := replays.Load(); n != 0 {
+			t.Errorf("%s: the POST went to the next address (%d connection(s)) after the daemon got it", tc.name, n)
+		}
+	}
+	select {
+	case <-held:
+	default:
+		t.Error("the HEADERS write was never held: the HTTP/2 case did not test the window before WroteHeaders")
+	}
+
+	// A refused connection: nothing was sent, and the next address answers.
+	for _, tc := range []struct {
+		name   string
+		srv    *httptest.Server
+		client *http.Client
+		proto  int32
+	}{
+		{"HTTP/1.1", h1, h1Client, 1},
+		{"HTTP/2 over TLS", h2, h2Client, 2},
+	} {
+		scheme, _, _ := strings.Cut(tc.srv.URL, "://")
+		proto.Store(0)
+		api := &ApiClient{BaseUrl: scheme + "://" + dead + "/api", Addresses: []string{dead, tc.srv.Listener.Addr().String()}, Client: tc.client}
+		status, buf, err := api.Post("/zone", []byte("{}"))
+		var cr CommandResponse
+		if err != nil || status != http.StatusOK || json.Unmarshal(buf, &cr) != nil || cr.Msg != "POST /api/zone" || proto.Load() != tc.proto {
+			t.Errorf("%s with a refused first address: status %d, err %v, body %q, HTTP/%d; want the next address's answer", tc.name, status, err, buf, proto.Load())
+		}
+	}
+}
+
+// holdH2Headers passes each write of an HTTP/2 client connection on, and
+// then holds a write that carried a HEADERS frame until release is closed.
+// The frame is on the wire, and the transport, inside its write, has not
+// yet run its WroteHeaders hook.
+type holdH2Headers struct {
+	net.Conn
+	held    func()
+	release <-chan struct{}
+}
+
+func (c *holdH2Headers) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if err == nil && h2HeadersFrame(b) {
+		c.held()
+		<-c.release
+	}
+	return n, err
+}
+
+// h2HeadersFrame says whether b, written by an HTTP/2 client, holds a
+// HEADERS frame (type 1). A connection's first write starts with the
+// client preface.
+func h2HeadersFrame(b []byte) bool {
+	b = bytes.TrimPrefix(b, []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
+	for len(b) >= 9 {
+		if b[3] == 0x1 {
+			return true
+		}
+		n := 9 + (int(b[0])<<16 | int(b[1])<<8 | int(b[2]))
+		if n > len(b) {
+			break
+		}
+		b = b[n:]
+	}
+	return false
 }
