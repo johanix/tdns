@@ -672,3 +672,11 @@ Part C (keystore for application clients):
   from <client>:", then the daemon's words within 72 characters.
   `bulk-export` without a selector says it exports every key "this client
   may export".
+- JWK keys (main #1090, #1091) follow the same rules. An add of a JWK is
+  checked on the owner name of the key the JWK rebuilds, which is the
+  name it is stored under; a Zone that names another zone is refused. A
+  bulk import refuses a key of another's zone before its JWK is read, as
+  for a PEM key. An export in jwk format is an export: another's key
+  reads as "not found", each key handed out is logged, and a failed
+  request hands out none. A bulk export's list of keys with no JWK form
+  (`--skip-unsupported`) names the client's own keys only.

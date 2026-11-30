@@ -246,8 +246,17 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 		// JWK keys are rebuilt here rather than inside BulkImportSig0, so the
 		// TrustStore mirroring below sees their KEY RR: a jwk_file entry need
 		// not come with a public_file.
+		//
+		// A key the application client may not add is left as it came:
+		// bulkImportSig0 refuses it before it looks at anything about it,
+		// its JWK included, and imports the rest (design 4.6). Both checks
+		// give the same answer: APIkeystore holds templateApplyMu for an
+		// application client's whole request.
 		for i := range kp.BulkSig0Keys {
 			k := &kp.BulkSig0Keys[i]
+			if appBulkKeyRefusal(app, k.Zone) != "" {
+				continue
+			}
 			if err := resolveBulkJWK(dns.TypeKEY, k.JWK, &k.PrivateKey, &k.KeyRR); err != nil {
 				resp.Error = true
 				resp.ErrorMsg = fmt.Sprintf("%s keyid %d: %v", dns.Fqdn(k.Zone), k.Keyid, err)
