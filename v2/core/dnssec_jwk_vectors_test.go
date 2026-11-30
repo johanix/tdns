@@ -851,7 +851,10 @@ func TestDNSSECJWKVectorChecksHaveTeeth(t *testing.T) {
 		// Go's base64 decoder skips CR and LF even in strict mode. The kid
 		// leaves out the private members, so a line feed hidden in "d" would
 		// decode to the same seed and pass every other step; only the
-		// encoding check can see it. The same for a public member.
+		// encoding check can see it. The same for a public member. The edits
+		// are raw strings, so \n and \r are the two-character JSON escapes:
+		// the text stays valid JSON and loads, and only the decoded member
+		// holds the CR or LF.
 		{ed, func(j string) string { return strings.Replace(j, `"d": "Dz9K`, `"d": "Dz9K\n`, 1) },
 			"encoding", "line feed inside the private seed"},
 		{ed, func(j string) string { return strings.Replace(j, `"x": "xX2g`, `"x": "xX2g\r`, 1) },
