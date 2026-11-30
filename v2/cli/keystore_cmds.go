@@ -543,7 +543,9 @@ The private half is written as PKCS#8 PEM, or as bind's Private-key-format
 v1.3 with --format bind. The resulting pair is directly consumable by commands
 accepting --key <basename.private>. With --format jwk the private half is a
 SIG(0) JWK ("sig0key" parameter) in K<zone>+<alg-num>+<keyid>.jwk instead of
-the .private file.
+the .private file. The "sig0key" parameter is tdns's own proposal and is not
+in the DNSSEC JWK draft; if the draft names it differently, files written now
+will need converting.
 An algorithm with no JWK form, and an ML-DSA key stored without its seed (by a
 tdns release before the seed form), are refused with --format jwk; export them
 with --format pem or --format bind, or replace the key through a rollover. A
