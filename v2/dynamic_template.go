@@ -42,13 +42,15 @@ import (
 //
 // A zone delete and `zone setowner` hold it too, so it also keeps a zone's
 // API owner, and the zone in Zones, as they are: an application client's
-// rollover write (resolveRolloverWriteRequest) and every catalog command
-// (APICatalog) hold it from the ownership check to the change. A zone
-// reload (reloadZoneConfig) holds it, with confMu inside it, while it
-// parses the zones, which sets the API owner of every config-file zone and
-// adds, takes over and drops config-file zones. Taken inside it besides:
-// the rollover lock, dynamicConfigMutex and the catalog locks
-// (catalogMembershipMutex, a membership's mu).
+// rollover write (resolveRolloverWriteRequest) and keystore command
+// (APIkeystore, until its transaction has ended), and every catalog
+// command (APICatalog), hold it from the ownership check to the change.
+// A zone reload (reloadZoneConfig) holds it, with confMu inside it, while
+// it parses the zones, which sets the API owner of every config-file zone
+// and adds, takes over and drops config-file zones. Taken inside it
+// besides: the rollover lock, dynamicConfigMutex, the catalog locks
+// (catalogMembershipMutex, a membership's mu) and a KeyDB transaction (a
+// keystore command's, a zone delete's key removal).
 var templateApplyMu sync.Mutex
 
 // templateOutbound is the outbound half of a zone's configuration, the part

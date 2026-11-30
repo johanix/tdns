@@ -12,9 +12,12 @@ import (
 	"go/ast"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // The keystore's application table covers the handler: every command
@@ -1434,5 +1437,161 @@ func TestKeystoreBulkImportReportsAFailedRepublish(t *testing.T) {
 	}
 	if !resigned {
 		t.Error("the bulk import did not ask for the zone's re-sign")
+	}
+}
+
+// An application client's keystore command holds templateApplyMu from its
+// check to its commit, as its catalog commands and rollover writes do. A
+// zone setowner that comes while the client's SIG(0) generate in its own
+// zone is held past its check waits until the key is committed, and the
+// next generate is refused.
+func TestAppKeystoreWriteHeldPastItsCheckHoldsOffASetOwner(t *testing.T) {
+	z := keystoreScope(t)
+	own := z["own"]
+	before := keyCount(t, "Sig0KeyStore", own)
+
+	checked := make(chan struct{})
+	proceed := make(chan struct{})
+	var checkedOnce, proceedOnce sync.Once
+	release := func() { proceedOnce.Do(func() { close(proceed) }) }
+	testHookKeystoreAppChecked = func() {
+		checkedOnce.Do(func() { close(checked) })
+		<-proceed
+	}
+	generated := make(chan *httptest.ResponseRecorder, 1)
+	t.Cleanup(func() {
+		release()
+		select {
+		case <-generated:
+		case <-time.After(5 * time.Second):
+		}
+		testHookKeystoreAppChecked = nil
+	})
+
+	gen := KeystorePost{Command: "sig0-mgmt", SubCommand: "generate", Zone: own, Algorithm: 15, State: "created"}
+	go func() {
+		generated <- postAs(t, Conf.Internal.KeyDB.APIkeystore(&Conf), http.MethodPost, "/api/v1/keystore", gen, &appCaller)
+	}()
+	select {
+	case <-checked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the generate did not get past its check")
+	}
+
+	handed := make(chan error, 1)
+	go func() {
+		_, _, err := Conf.SetZoneApiOwner(own, "cert:other")
+		handed <- err
+	}()
+	awaitBlocked(t, "the setowner waiting for the generate", handed, func() bool {
+		return goroutineWaitsIn(".SetZoneApiOwner(")
+	})
+	if owner, _ := ZoneApiOwner(own); owner != "cert:provisioner" {
+		t.Errorf("API owner %q while the application's generate was held past its check", owner)
+	}
+
+	release()
+	select {
+	case rec := <-generated:
+		var resp KeystoreResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Error {
+			t.Errorf("the generate, checked before the setowner: %v %q", err, resp.ErrorMsg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the generate did not complete")
+	}
+	select {
+	case err := <-handed:
+		if err != nil {
+			t.Fatalf("setowner: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the setowner did not complete after the generate")
+	}
+	if n := keyCount(t, "Sig0KeyStore", own); n != before+1 {
+		t.Errorf("the zone has %d SIG(0) keys after the generate, want %d", n, before+1)
+	}
+	resp, _ := postKeystore(t, gen, &appCaller)
+	if !resp.Error || !refusedForApp(resp.ErrorMsg) {
+		t.Errorf("a generate after the setowner: %q, want an API owner refusal", resp.ErrorMsg)
+	}
+	if n := keyCount(t, "Sig0KeyStore", own); n != before+1 {
+		t.Errorf("the zone has %d SIG(0) keys after the refused generate, want %d", n, before+1)
+	}
+}
+
+// The other order: an application client's DNSSEC key add that comes while
+// a zone setowner is handing the zone away waits for it, before its check,
+// and is then refused.
+func TestAppKeystoreWriteWaitsForASetOwnerAndIsRefused(t *testing.T) {
+	z := keystoreScope(t)
+	own := z["own"]
+	before := keyCount(t, "DnssecKeyStore", own)
+	dk := testDnssecKey(t, own, 256)
+	pkc, err := PrepareKeyCache(dk.PrivateKey, dk.KeyRR)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writing := make(chan struct{})
+	proceed := make(chan struct{})
+	var writingOnce, proceedOnce sync.Once
+	release := func() { proceedOnce.Do(func() { close(proceed) }) }
+	testHookApiOwnerWriting = func(*ZoneData, []ZoneConf) {
+		writingOnce.Do(func() { close(writing) })
+		<-proceed
+	}
+	handed := make(chan error, 1)
+	t.Cleanup(func() {
+		release()
+		select {
+		case <-handed:
+		case <-time.After(5 * time.Second):
+		}
+		testHookApiOwnerWriting = nil
+	})
+
+	go func() {
+		_, _, err := Conf.SetZoneApiOwner(own, "cert:other")
+		handed <- err
+	}()
+	select {
+	case <-writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the setowner did not reach its write")
+	}
+
+	added := make(chan *httptest.ResponseRecorder, 1)
+	add := KeystorePost{Command: "dnssec-mgmt", SubCommand: "add", Zone: own, PrivateKeyCache: pkc, State: "created"}
+	go func() {
+		added <- postAs(t, Conf.Internal.KeyDB.APIkeystore(&Conf), http.MethodPost, "/api/v1/keystore", add, &appCaller)
+	}()
+	awaitBlocked(t, "the add waiting for the setowner", added, func() bool {
+		return goroutineWaitsIn(".APIkeystore.")
+	})
+
+	release()
+	select {
+	case err := <-handed:
+		if err != nil {
+			t.Fatalf("setowner: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the setowner did not complete")
+	}
+	select {
+	case rec := <-added:
+		var resp KeystoreResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decoding the add's answer: %v\n%s", err, rec.Body.String())
+		}
+		if !resp.Error || !refusedForApp(resp.ErrorMsg) {
+			t.Errorf("an add that waited for the setowner: %q, want an API owner refusal", resp.ErrorMsg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the add did not complete after the setowner")
+	}
+	if n := keyCount(t, "DnssecKeyStore", own); n != before {
+		t.Errorf("the zone has %d DNSSEC keys after the refused add, had %d", n, before)
 	}
 }

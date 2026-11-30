@@ -22,6 +22,11 @@ import (
 // keystore handler's commit fail.
 var commitKeystoreTx = (*Tx).Commit
 
+// testHookKeystoreAppChecked, when set, runs in an application client's
+// keystore request once its check (appKeystoreGate) has let it through,
+// with templateApplyMu held, before its transaction begins. Tests only.
+var testHookKeystoreAppChecked func()
+
 func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -56,10 +61,48 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 		// kp.appClient.
 		kp.appClient = AppClientOf(r.Context())
 		kp.appID, _ = ApiIdentityFrom(r.Context())
+
+		// An application client's check and command under one hold of
+		// templateApplyMu, which zone setowner, add, modify and delete and
+		// a zone reload hold too: the zones it was checked for (the gate's
+		// and each *KeyMgmt function's checks) stay its own, and served,
+		// until its transaction has committed or rolled back, as for its
+		// catalog commands and rollover writes. Taken before the gate, and
+		// before confMu (tsig-mgmt): templateApplyMu's holders take confMu
+		// inside it, never the other way round. Under it this path takes
+		// confMu, the KeyDB transaction, and leaf locks only (the SIG(0)
+		// caches, Zones' shards); never the rollover lock, the zone keys
+		// lock, zd.mu, dynamicConfigMutex or templateApplyMu again. It is
+		// let go once the transaction has ended (releaseApp in the defer
+		// below), before the republish, the re-signs, the SIG(0) cache drops
+		// and the TSIG cache refresh: they act on what was committed,
+		// whoever owns the zone by then, and a zone add, delete or setowner
+		// need not wait while they read the keystore again.
+		//
+		// An operator's command does not take it: it has no API owner
+		// check to keep, and no keystore command changes a zone's API owner
+		// or the zones served, so it cannot come between an application's
+		// check and its change either.
+		releaseApp := func() {}
+		if kp.appClient != "" {
+			templateApplyMu.Lock()
+			held := true
+			releaseApp = func() {
+				if held {
+					held = false
+					templateApplyMu.Unlock()
+				}
+			}
+			defer releaseApp() // on a panic too; a no-op once let go
+		}
 		if err := appKeystoreGate(kp.appClient, kp); err != nil {
+			releaseApp()
 			lgApi.Info("keystore request refused: not available to application clients", "client", kp.appClient, "cmd", kp.Command, "subcmd", kp.SubCommand)
 			writeKeystoreRefusal(w, err)
 			return
+		}
+		if kp.appClient != "" && testHookKeystoreAppChecked != nil {
+			testHookKeystoreAppChecked()
 		}
 
 		var resp *KeystoreResponse
@@ -83,9 +126,14 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 			if tx != nil {
 				if err != nil {
 					tx.Rollback()
+					releaseApp()
 					dnssecStrip.finish(false)
 				} else {
-					if commitErr := commitKeystoreTx(tx); commitErr != nil {
+					// The change is in, or not made: an application
+					// client's check has kept its zones its own until now.
+					commitErr := commitKeystoreTx(tx)
+					releaseApp()
+					if commitErr != nil {
 						err = commitErr
 						if resp != nil {
 							resp.Error = true
@@ -201,6 +249,7 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 					}
 				}
 			}
+			releaseApp() // no transaction: Begin failed
 			if tsigMgmt {
 				confMu.Unlock()
 			}

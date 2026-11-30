@@ -118,6 +118,11 @@ func appTsigKeyIsOwn(app string, row TsigKeystoreRow) bool {
 // owner name. A Zone that names another zone than the one written is
 // refused for everyone (keyWriteZone), and the handler republishes and
 // re-signs the zone written.
+//
+// APIkeystore calls it, for an application client, under templateApplyMu,
+// which it holds until the command's transaction has ended: a zone
+// setowner, add, modify or delete, or a zone reload, cannot change what it
+// checked before the write it checked for is done.
 func appKeystoreGate(app string, kp KeystorePost) error {
 	if app == "" {
 		return nil
