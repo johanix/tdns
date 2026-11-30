@@ -113,6 +113,10 @@ func TestCNAMEChainAnswerNegativeEnds(t *testing.T) {
 //	s1 -> s2 -> s3 A                 every RRset signed
 //	bad -> s3                        the CNAME's RRSIG stripped on the way
 //	out -> www.plain.test. A         into an unsigned zone
+//	in.plain.test. -> s3             out of the unsigned zone into this one
+//	s4 -> nod                        nod is NODATA, its SOA's RRSIG stripped
+//	_853._tcp.badtls -> _853._tcp.good TLSA
+//	                                 the CNAME's RRSIG stripped, as for bad
 //	sub  DNAME tgt; www.tgt A        the server synthesizes www.sub -> www.tgt
 //	lie  DNAME tgt                   the server's CNAME for www.lie says evil
 //	s3 also has a DS, as though it were a delegation, for the DS test;
@@ -120,7 +124,7 @@ func TestCNAMEChainAnswerNegativeEnds(t *testing.T) {
 //
 // and, for the DS and DNSKEY questions at a CNAME owner (#875):
 //
-//	top -> the zone's apex, which has its DNSKEY
+//	top -> the zone's apex, which has its DNSKEY and its NS
 //	self -> s3                       signed by a key named self, its own owner
 //	kid                              a signed child: its DS signed by the
 //	                                 parent, its DNSKEY by itself
@@ -128,7 +132,8 @@ func TestCNAMEChainAnswerNegativeEnds(t *testing.T) {
 //	                                 own NODATA for kid DS in AUTHORITY, as the
 //	                                 servers of a zone answering for its www do
 //
-// The double counts the questions it is asked.
+// The double counts the questions it is asked, and calls its onQuery, when
+// set, before it answers one.
 const (
 	sigChainZone = "sigchain.example."
 	plainZone    = "plain.test."
@@ -147,6 +152,9 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 		"bad." + z: "s3." + z,
 		"out." + z: "www." + plainZone,
 		"top." + z: z,
+		"s4." + z:  "nod." + z,
+		// badtls's transport TLSA: this link is stripped, like bad's.
+		"_853._tcp.badtls." + z: "_853._tcp.good." + z,
 	}
 	kid := "kid." + z
 	kidSigner := newZoneSigner(t, kid)
@@ -170,7 +178,11 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 		name := core.CanonicalizeName(q.Name)
 		d.mu.Lock()
 		d.queries[name+"/"+dns.TypeToString[q.Qtype]]++
+		onQuery := d.onQuery
 		d.mu.Unlock()
+		if onQuery != nil {
+			onQuery(name, q.Qtype)
+		}
 		var dnameOwner string
 		for owner := range dnames {
 			if dns.IsSubDomain(owner, name) && name != owner {
@@ -181,6 +193,8 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 		case dns.IsSubDomain(plainZone, name):
 			if name == "www."+plainZone && q.Qtype == dns.TypeA {
 				m.Answer = append(m.Answer, mustRR(t, q.Name+" 300 IN A 192.0.2.80"))
+			} else if name == "in."+plainZone {
+				m.Answer = append(m.Answer, mustRR(t, q.Name+" 300 IN CNAME s3."+z))
 			} else {
 				m.Ns = append(m.Ns, plainSOA)
 			}
@@ -204,9 +218,15 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 			m.Answer = kidSigner.sign(t, kidSigner.key)
 		case name == z && q.Qtype == dns.TypeDNSKEY:
 			m.Answer = s.sign(t, s.key)
+		case name == z && q.Qtype == dns.TypeNS:
+			m.Answer = s.sign(t, mustRR(t, z+" 300 IN NS ns."+z))
+		case name == "nod."+z:
+			m.Ns = append(m.Ns, soa)
+		case name == "_853._tcp.good."+z && q.Qtype == dns.TypeTLSA:
+			m.Answer = s.sign(t, mustRR(t, q.Name+" 300 IN TLSA 3 1 1 "+strings.Repeat("AB", 32)))
 		case cnames[name] != "":
 			cn := mustRR(t, q.Name+" 300 IN CNAME "+cnames[name])
-			if name == "bad."+z {
+			if name == "bad."+z || name == "_853._tcp.badtls."+z {
 				m.Answer = append(m.Answer, cn)
 			} else {
 				m.Answer = s.sign(t, cn)

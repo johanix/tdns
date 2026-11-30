@@ -4137,7 +4137,9 @@ func (imr *Imr) revalidateGlueRR(ctx context.Context, zonename, host string, rrt
 		server.Name: server,
 	}
 	rrset, _, _, _, err := imr.IterativeDNSQueryInZone(withOwnTraffic(ctx), host, rrtype, hostServerMap, zonename, force, edns0.PrivacyNone) // privacy is a client signal; glue revalidation is our own traffic
-	if err != nil || rrset == nil || len(rrset.RRs) == 0 {
+	// A host that is a CNAME is answered with the data at the end of its
+	// chain, owned by another name: that is not host's address.
+	if err != nil || rrset == nil || len(rrset.RRs) == 0 || !core.EqualNames(rrset.Name, host) {
 		return
 	}
 

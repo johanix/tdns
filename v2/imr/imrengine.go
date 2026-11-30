@@ -1002,6 +1002,11 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 			imr.lgImr().Debug("ImrQuery: DNSSEC validation failed", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
 			return
 		}
+		// An answer owned by another name was reached through a CNAME chain
+		// from qname, and is no better than its weakest link (chainVerdict).
+		if !core.EqualNames(resp.RRset.Name, qname) {
+			vstate = imr.chainVerdict(ctx, qname, qtype, cache.ContextAnswer, resp.RRset.Name, vstate)
+		}
 		resp.ValidationState = vstate
 		if vstate == cache.ValidationStateSecure {
 			resp.Validated = true
@@ -1026,6 +1031,11 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 			if l := imr.Cache.Peek(qname, dns.TypeCNAME); l != nil && l.Context == cache.ContextAnswer {
 				state = l.State
 			}
+		} else {
+			// Nothing under <qname, qtype>: a denial at the end of a CNAME
+			// chain from qname. Its verdict and the links' make the
+			// answer's (chainVerdict).
+			state = imr.chainVerdict(ctx, qname, qtype, kind, "", state)
 		}
 		resp.denied(kind, state)
 	}
@@ -2497,6 +2507,12 @@ func (imr *Imr) validateNSRRsetForAnchor(ctx context.Context, anchorName string,
 	}
 	if nsRRset == nil || len(nsRRset.RRs) == 0 {
 		imr.lgImr().Warn("no NS RRset found for trust anchor zone", "zone", anchorName)
+		return
+	}
+	// An anchor name that is a CNAME is answered with the NS RRset at the end
+	// of its chain, owned by another name: that is not the zone's.
+	if !core.EqualNames(nsRRset.Name, anchorName) {
+		imr.lgImr().Warn("trust anchor zone name is a CNAME, its NS RRset not validated", "zone", anchorName, "owner", nsRRset.Name)
 		return
 	}
 	// Check if the NS RRset is already validated in cache (from IterativeDNSQuery)
