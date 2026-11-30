@@ -1237,3 +1237,108 @@ func TestAnOldOwnedZoneDataGetsNoneOfANewZonesKeys(t *testing.T) {
 		t.Errorf("test premise: an owned zone's keys: %+v, %v", dak, err)
 	}
 }
+
+// An old ZoneData that made a zone's first keys reads them again by name
+// once it has released the zone keys lock. Removed in between -- a delete
+// took those keys, and a re-add of the name made its own -- it neither
+// publishes nor returns what it reads: the check after the last read sees
+// the mark the delete made first.
+func TestAnOldZoneDataGetsNoKeysReadAfterItMadeThem(t *testing.T) {
+	const name = "samename3.example."
+	old, kdb := sameNameZones(t, name, &DnssecPolicy{Mode: DnssecPolicyModeKSKZSK, KSKAlgorithm: dns.ED25519, ZSKAlgorithm: dns.ED25519})
+	testHookEnsureKeys = func(stage string) {
+		if stage == "made" {
+			old.removed.Store(true)
+		}
+	}
+	t.Cleanup(func() { testHookEnsureKeys = nil })
+	if dak, err := old.EnsureActiveDnssecKeys(kdb, false); !errors.Is(err, errNoKeysForRemovedZone) {
+		t.Errorf("an old ZoneData removed after it made the keys got %+v, %v; want %v", dak, err, errNoKeysForRemovedZone)
+	}
+	if n := dnssecKeyCount(t, kdb, name); n != 2 {
+		t.Errorf("test premise: %d DNSSEC keys made, want a KSK and a ZSK", n)
+	}
+}
+
+// The record of a zone's DNSSEC policy goes with its keys
+// (zoneKeyStateTables), and is made under the zone keys lock, which a zone
+// delete holds while it deletes the record: a policy apply or backfill
+// that signed or checked the zone before the delete marked the ZoneData,
+// and records after it, records nothing. A zone added later under the
+// name would start from the old zone's policy.
+func TestNoPolicyIsRecordedForADeletedZone(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	zd := readySignedApexZone(t, algZone, dns.ED25519)
+	zd.Options = map[ZoneOption]bool{OptOnlineSigning: true}
+	zd.KeyDB = kdb
+	if _, _, err := kdb.GenerateKeypair(algZone, "test", DnskeyStateActive, dns.TypeDNSKEY, dns.ED25519, "KSK", nil); err != nil {
+		t.Fatalf("KSK: %v", err)
+	}
+	genZSK(t, kdb, DnskeyStateActive, dns.ED25519)
+	intent := kskzsk(dns.ED25519, dns.ED25519)
+
+	zd.removed.Store(true)
+	if backfilled, err := backfillAppliedIfEligible(kdb, zd, "intentpol", &intent); backfilled || !errors.Is(err, errNoKeysForRemovedZone) {
+		t.Errorf("a backfill for a deleted zone returned %v, %v; want %v", backfilled, err, errNoKeysForRemovedZone)
+	}
+	if n := countRows(t, kdb, "ZonePolicyOverride", "zone", algZone); n != 0 {
+		t.Errorf("%d policy records for a deleted zone", n)
+	}
+
+	// The premise: for a ZoneData still in Zones the backfill records.
+	zd.removed.Store(false)
+	if backfilled, err := backfillAppliedIfEligible(kdb, zd, "intentpol", &intent); !backfilled || err != nil {
+		t.Fatalf("test premise: a backfill for a live zone returned %v, %v", backfilled, err)
+	}
+	if n := countRows(t, kdb, "ZonePolicyOverride", "zone", algZone); n != 1 {
+		t.Errorf("test premise: %d policy records for a live zone, want 1", n)
+	}
+}
+
+// The standby pass reads the zone's policy binding once, under zd.mu,
+// before it waits for the zone keys lock, and runs on that read. A policy
+// apply that fails puts the binding back as it was, nil for a zone's
+// first, and it may do so while the pass waits: a pass that read the
+// binding again then took the nil one.
+func TestTheStandbyPassRunsOnOneReadOfThePolicy(t *testing.T) {
+	resetZonesForTest()
+	t.Cleanup(resetZonesForTest)
+	const name = "standby.example."
+	kdb := newTestKeyDB(t)
+	zd := &ZoneData{ZoneName: name, KeyDB: kdb, Options: map[ZoneOption]bool{OptOnlineSigning: true},
+		DnssecPolicy: &DnssecPolicy{Mode: DnssecPolicyModeKSKZSK, KSKAlgorithm: dns.ED25519, ZSKAlgorithm: dns.ED25519}}
+	Zones.Set(name, zd)
+	testHookStandbyKeysLocking = func(z *ZoneData) {
+		z.mu.Lock()
+		z.DnssecPolicy = nil
+		z.mu.Unlock()
+	}
+	t.Cleanup(func() { testHookStandbyKeysLocking = nil })
+
+	maintainStandbyKeys(context.Background(), kdb, time.Hour, 1, 0)
+	if n := dnssecKeyCount(t, kdb, name); n != 1 {
+		t.Errorf("%d keys made, want the standby ZSK of the policy read before the wait", n)
+	}
+}
+
+// A bootstrap that cannot read the zone's active SIG(0) keys under the
+// zone keys lock makes no key: a failed read is no proof that there is
+// none, and the zone would end up with two active keys. Here the active
+// key's row cannot be parsed.
+func TestASig0BootstrapThatCannotReadTheActiveKeyMakesNone(t *testing.T) {
+	const name = "unreadable.example."
+	kdb := newTestKeyDB(t)
+	zd := testZone(t, name, name+"\t3600\tIN\tSOA\tns."+name+" hostmaster."+name+" 1 7200 1800 604800 7200\n"+
+		name+"\t3600\tIN\tNS\tns."+name+"\n")
+	zd.KeyDB = kdb
+	if _, err := kdb.DB.Exec(`INSERT INTO Sig0KeyStore (zonename, state, keyid, algorithm, creator, privatekey, keyrr) VALUES (?, ?, 4711, 'ED25519', 'test', 'not a key', 'not a key either')`,
+		name, Sig0StateActive); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := zd.generateBootstrapSig0Key(dns.ED25519); err == nil || resp != nil {
+		t.Errorf("a bootstrap key with the active key unreadable: %+v, %v; want the read's error", resp, err)
+	}
+	if n := countRows(t, kdb, "Sig0KeyStore", "zonename", name); n != 1 {
+		t.Errorf("%d SIG(0) keys, want only the unreadable one", n)
+	}
+}
