@@ -307,6 +307,12 @@ func xfrErrorRcode(errstr string) (string, bool) {
 	return fmt.Sprintf("rcode %d", rcode), true
 }
 
+// xfrDialTimeout bounds the connect of a zone transfer dialled by
+// ZoneTransferPrint itself (a restricted address family). It is miekg's own
+// default for Transfer.In, so choosing -4 or -6 does not change how long a
+// transfer waits to connect.
+const xfrDialTimeout = 2 * time.Second
+
 // ZoneTransferPrint fetches and prints an AXFR/IXFR. When tsigName is non-empty
 // the request is TSIG-signed with that key (algorithm tsigAlgo, base64 secret
 // tsigSecret) and the response envelope MACs are verified -- so a transfer gated
@@ -344,8 +350,41 @@ func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, opti
 		msg.SetTsig(dns.Fqdn(tsigName), tsigAlgo, 300, time.Now().Unix())
 		transfer.TsigSecret = map[string]string{dns.Fqdn(tsigName): tsigSecret}
 	}
+	// -4/-6 (options[core.OptionAddrFamily]). Transfer.In dials for itself, as
+	// "tcp" or "tcp-tls", and takes no network name, so a restricted transfer
+	// dials first, on the family, and hands the connection over. It is the one
+	// place dog's zone-transfer path would otherwise ignore the flag: a -6
+	// AXFR that went out over IPv4 would look exactly like one that did not.
+	fam, ferr := core.ParseAddrFamily(options[core.OptionAddrFamily])
+	if ferr != nil {
+		fmt.Printf("Error: %v\n", ferr)
+		return ferr
+	}
+	if fam != core.FamilyAny {
+		var conn *dns.Conn
+		if tlsConfig != nil {
+			conn, err = dns.DialTimeoutWithTLS(fam.Network("tcp"), upstream, tlsConfig, xfrDialTimeout)
+		} else {
+			conn, err = dns.DialTimeout(fam.Network("tcp"), upstream, xfrDialTimeout)
+		}
+		if err != nil {
+			// Not "from transfer.In": In has not been called, and the same
+			// sentence below must keep meaning that In failed.
+			fmt.Printf("Error: cannot connect to %s (%s): %v\n", upstream, fam.Network("tcp"), err)
+			return err
+		}
+		transfer.Conn = conn
+	}
 	answerChan, err := transfer.In(msg, upstream)
 	if err != nil {
+		// In closes the connection only from the goroutine it starts after the
+		// request is written, so a failure before that (the write itself)
+		// leaves open the connection dialled above, or In's own. A closed
+		// peer is the usual cause; dog exits next, but a library caller would
+		// keep the descriptor.
+		if transfer.Conn != nil {
+			_ = transfer.Conn.Close()
+		}
 		fmt.Printf("Error from transfer.In: %v\n", err)
 		return err
 	}
@@ -521,19 +560,42 @@ func rdataOnly(rr dns.RR) string {
 	return parts[4]
 }
 
-// digStyleServer formats the ;; SERVER footer like dig: host#port(host). For
-// DoH the server argument is already a URL and is returned unchanged.
-func digStyleServer(host, port string) string {
-	if strings.Contains(host, "://") {
-		return host
-	}
+// OptionRemoteAddr is the options key under which a caller of MsgPrint
+// passes the "ip:port" its query actually went to (core.ExchangeResult's
+// RemoteAddr). MsgPrint only sees the server as the user wrote it, which for
+// a name says nothing about which address was used.
+const OptionRemoteAddr = "remoteaddr"
+
+// digStyleServer formats the ;; SERVER footer like dig: address#port(name).
+// host is the server as asked for, a name or an address; remote is the
+// "ip:port" the query actually went to, or "" if that is not known.
+//
+// With remote, the address and port are the connection's and the parenthesis
+// keeps what was asked for, so a query to a name shows which of its addresses
+// answered: 192.36.148.17#53(i.root-servers.net). Without it host stands in
+// for the address, which for a name shows the name twice and tells the
+// operator nothing. For DoH host is a URL: unchanged without remote, and
+// the parenthesised name with it.
+func digStyleServer(host, port, remote string) string {
 	if port == "" {
 		port = "53"
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-		return fmt.Sprintf("[%s]#%s([%s])", host, port, host)
+	addr := host
+	if ra, rp, err := net.SplitHostPort(remote); err == nil && ra != "" {
+		addr, port = ra, rp
+	} else if strings.Contains(host, "://") {
+		return host
 	}
-	return fmt.Sprintf("%s#%s(%s)", host, port, host)
+	return fmt.Sprintf("%s#%s(%s)", bracketIPv6(addr), port, bracketIPv6(host))
+}
+
+// bracketIPv6 puts [] around an IPv6 literal (a zone suffix included) and
+// leaves names, IPv4 addresses and URLs alone.
+func bracketIPv6(h string) string {
+	if strings.Contains(h, ":") && !strings.Contains(h, "://") {
+		return "[" + h + "]"
+	}
+	return h
 }
 
 // paddingOptionString formats an EDNS(0) Padding option (RFC 7830) as its
@@ -700,7 +762,7 @@ func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, opti
 	}
 
 	fmt.Printf("\n;; Query time: %d msec\n", elapsed.Milliseconds())
-	fmt.Printf(";; SERVER: %s (%s)\n", digStyleServer(server, options["port"]), transport)
+	fmt.Printf(";; SERVER: %s (%s)\n", digStyleServer(server, options["port"], options[OptionRemoteAddr]), transport)
 	fmt.Printf(";; WHEN: %s\n", time.Now().Format(TimeLayout))
 
 	buf, err := m.Pack()
@@ -760,25 +822,4 @@ func PrintRR(rr dns.RR, leftpad int, options map[string]string) error {
 		PrintGenericRR(rr, leftpad, rightmargin)
 	}
 	return nil
-}
-
-func PrintMsgSection(header string, section []dns.RR, width int) string {
-	out := fmt.Sprintf("%s:\n", header)
-	for _, rr := range section {
-		line := fmt.Sprintf("%s\n", rr.String())
-		if len(line) > width {
-			line = line[:width-4] + "...\n"
-		}
-		out += line
-	}
-	return out
-}
-
-func PrintMsgFull(m *dns.Msg, width int) string {
-	out := fmt.Sprintf(";; MSG ID: %d\n", m.MsgHdr.Id)
-	// out += fmt.Sprintf("Question:\n%s", m.Question.String())
-	out += PrintMsgSection("Answer", m.Answer, width)
-	out += PrintMsgSection("Authority", m.Ns, width)
-	out += PrintMsgSection("Additional", m.Extra, width)
-	return out
 }
