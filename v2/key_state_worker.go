@@ -334,13 +334,25 @@ func maintainStandbyKeys(ctx context.Context, kdb *KeyDB, propagationDelay time.
 			continue // the owner keeps its own standby keys
 		}
 
-		if zd.DnssecPolicy == nil {
+		// One read of the binding, under zd.mu, for the whole pass: a
+		// policy apply or reset replaces it under zd.mu, and a failed one
+		// can put back a nil binding, while this pass waits for the zone
+		// keys lock below. Read before that lock, never under it: the
+		// publish path holds zd.mu when it takes the zone keys lock
+		// (EnsureActiveDnssecKeys with zdLocked).
+		zd.mu.Lock()
+		pol := zd.DnssecPolicy
+		zd.mu.Unlock()
+		if pol == nil {
 			continue
 		}
 
 		// Under the zone keys lock, which a zone delete takes to delete the
 		// zone's keys after marking the ZoneData (acquireZoneKeysLock): no
 		// standby key is made for a zone deleted meanwhile.
+		if testHookStandbyKeysLocking != nil {
+			testHookStandbyKeysLocking(zd)
+		}
 		func() {
 			lock := acquireZoneKeysLock(zoneName)
 			lock.Lock()
@@ -349,8 +361,8 @@ func maintainStandbyKeys(ctx context.Context, kdb *KeyDB, propagationDelay time.
 				return
 			}
 
-			zskCount := standbyKeyCount(zd.DnssecPolicy, false, standbyZskCount)
-			kskCount := standbyKeyCount(zd.DnssecPolicy, true, standbyKskCount)
+			zskCount := standbyKeyCount(pol, false, standbyZskCount)
+			kskCount := standbyKeyCount(pol, true, standbyKskCount)
 
 			// RELAXED completeness counts standby ZSKs by ROLE only (algorithm-
 			// agnostic): N old-alg standbys satisfy the count, so an algorithm
@@ -366,10 +378,10 @@ func maintainStandbyKeys(ctx context.Context, kdb *KeyDB, propagationDelay time.
 			// a kept standby would be; the roll promotes it and the count is
 			// zero again. A manual request has no lead: the key is minted at
 			// the request, and the roll waits out the window.
-			if zskCount == 0 && zskReplacementDue(kdb, zoneName, zd.DnssecPolicy, time.Now(), propagationDelay) {
+			if zskCount == 0 && zskReplacementDue(kdb, zoneName, pol, time.Now(), propagationDelay) {
 				zskCount = 1
 			}
-			maintainStandbyKeysForType(ctx, kdb, zoneName, zd.DnssecPolicy.ZSKAlgorithm, "ZSK", 256, zskCount, relaxed)
+			maintainStandbyKeysForType(ctx, kdb, zoneName, pol.ZSKAlgorithm, "ZSK", 256, zskCount, relaxed)
 
 			// In relaxed mode, cap the standby-ZSK TOTAL (any algorithm) at
 			// zskCount: with the algorithm-based deletion skipped, an
@@ -381,15 +393,20 @@ func maintainStandbyKeys(ctx context.Context, kdb *KeyDB, propagationDelay time.
 				capStandbyZsksByCount(kdb, zoneName, zskCount)
 			}
 
-			if kskCount > 0 && (zd.DnssecPolicy == nil || zd.DnssecPolicy.Rollover.Method == RolloverMethodNone) {
+			if kskCount > 0 && pol.Rollover.Method == RolloverMethodNone {
 				// KSK is always per-(role,algorithm): relaxed mode's role-only
 				// discipline is a ZSK-roll property (the ZSK signs the whole zone);
 				// a KSK algorithm change is refused, not gradually rolled, here.
-				maintainStandbyKeysForType(ctx, kdb, zoneName, zd.DnssecPolicy.KSKAlgorithm, "KSK", 257, kskCount, false)
+				maintainStandbyKeysForType(ctx, kdb, zoneName, pol.KSKAlgorithm, "KSK", 257, kskCount, false)
 			}
 		}()
 	}
 }
+
+// testHookStandbyKeysLocking, when set, runs in maintainStandbyKeys for
+// each zone once it has read the zone's policy binding, before it takes
+// the zone keys lock. Tests only.
+var testHookStandbyKeysLocking func(zd *ZoneData)
 
 // maintainStandbyKeysForType checks and maintains standby key count for a
 // specific key type (ZSK or KSK) in a zone. When roleOnly is true (relaxed-mode
