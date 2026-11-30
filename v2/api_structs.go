@@ -383,7 +383,8 @@ type ZonePost struct {
 	// keystore, for a re-add of the zone to take back. By default they are
 	// deleted with the zone, but not when the removal could not be synced
 	// to disk: the keys are then kept whatever KeepKeys says, and the
-	// response says so (ZoneRemoval.NotSynced).
+	// response says so (ZoneRemoval.NotSynced). An application client may
+	// not set it: its delete with KeepKeys is refused, and the zone stays.
 	KeepKeys bool `json:"keepkeys,omitempty"`
 }
 
