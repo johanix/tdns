@@ -352,11 +352,14 @@ func TestADynamicConfigWriteNeverPutsBackAnOlderSnapshot(t *testing.T) {
 	Zones.Remove(name)
 	err := conf.writeDynamicConfigFileLocked(conf.getDynamicZonesFromZonesMap())
 	dynamicConfigMutex.Unlock()
+	// Joined before either is reported: a writer still running would use
+	// the fixture while the cleanup takes it apart.
+	werr := <-done
 	if err != nil {
 		t.Fatalf("the delete's write: %v", err)
 	}
-	if err := <-done; err != nil {
-		t.Fatalf("the waiting writer: %v", err)
+	if werr != nil {
+		t.Fatalf("the waiting writer: %v", werr)
 	}
 
 	cf, err := conf.loadDynamicConfigFile()

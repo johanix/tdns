@@ -640,9 +640,15 @@ func TestAnErrorChangeOnAReplacedZoneDoesNotOutliveTheDelete(t *testing.T) {
 	if live() != second {
 		t.Fatal("the failed modify did not put the previous ZoneData back")
 	}
+	if second.removed.Load() {
+		t.Error("the failed modify put the previous ZoneData back still marked as gone")
+	}
+	// Taken out of Zones by hand, so that only a republish puts it back:
+	// one still marked as gone is not republished (republishLocked).
+	Zones.Remove(name)
 	second.SetError(RefreshError, "an error on the zone put back")
 	if live() != second || !second.HasError(RefreshError) {
-		t.Error("an error change on the ZoneData put back did not republish it")
+		t.Fatal("an error change on the ZoneData put back did not republish it")
 	}
 	second.ClearError(RefreshError)
 	conf.DynamicZones.ConfigFile = ""
@@ -1164,15 +1170,31 @@ func TestASig0BootstrapSendsNothingForAZoneDeletedBeforeTheCeremony(t *testing.T
 // key the ceremony carries stays. Once the bootstrap is done the delete
 // goes through. And a bootstrap that starts during a delete is refused.
 func TestAZoneDeleteIsRefusedDuringASig0Bootstrap(t *testing.T) {
+	// The responder runs the delete in its own goroutine. What it reads
+	// is set before start is closed, and what it finds comes back on
+	// during: a receive and a close, not the TCP exchange, order them.
 	var conf *Config
 	var zd *ZoneData
 	var kdb *KeyDB
-	var delErr error
-	var keysDuring int
+	type found struct {
+		delErr error
+		keys   int
+	}
+	start := make(chan struct{})
+	during := make(chan found, 4)
 	conf, zd, kdb, updates := bootstrapFixture(t, func() {
-		_, delErr = conf.RemoveDynamicZone(zd.ZoneName, false)
-		keysDuring = countRows(t, kdb, "Sig0KeyStore", "zonename", zd.ZoneName)
+		<-start
+		_, delErr := conf.RemoveDynamicZone(zd.ZoneName, false)
+		keys := -1
+		if err := kdb.DB.QueryRow(`SELECT COUNT(*) FROM Sig0KeyStore WHERE zonename=?`, zd.ZoneName).Scan(&keys); err != nil {
+			keys = -1
+		}
+		select {
+		case during <- found{delErr: delErr, keys: keys}:
+		default:
+		}
 	})
+	close(start)
 
 	if _, _, err := zd.bootstrapSig0KeyWithParent(context.Background(), dns.ED25519, []string{"at-apex"}, false); err == nil {
 		t.Error("test premise: the parent refuses the ceremony")
@@ -1180,11 +1202,17 @@ func TestAZoneDeleteIsRefusedDuringASig0Bootstrap(t *testing.T) {
 	if n := updates.Load(); n != 1 {
 		t.Fatalf("test premise: %d UPDATEs reached the parent, want the ceremony", n)
 	}
-	if delErr == nil || !strings.Contains(delErr.Error(), "a SIG(0) key bootstrap is in progress; try again when it finishes") {
-		t.Errorf("a delete during the ceremony returned %v", delErr)
+	var got found
+	select {
+	case got = <-during:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the delete during the ceremony never reported")
 	}
-	if keysDuring != 1 {
-		t.Errorf("%d SIG(0) keys while the ceremony was with the parent, want its 1", keysDuring)
+	if got.delErr == nil || !strings.Contains(got.delErr.Error(), "a SIG(0) key bootstrap is in progress; try again when it finishes") {
+		t.Errorf("a delete during the ceremony returned %v", got.delErr)
+	}
+	if got.keys != 1 {
+		t.Errorf("%d SIG(0) keys while the ceremony was with the parent, want its 1", got.keys)
 	}
 	if cur, live := Zones.Get(zd.ZoneName); !live || cur != zd {
 		t.Error("a refused delete took the zone out of Zones")
