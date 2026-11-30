@@ -379,7 +379,9 @@ type ZonePost struct {
 	TransferSrc []string
 	// KeepKeys (delete only) leaves the zone's DNSSEC and SIG(0) keys in the
 	// keystore, for a re-add of the zone to take back. By default they are
-	// deleted with the zone.
+	// deleted with the zone, but not when the removal could not be synced
+	// to disk: the keys are then kept whatever KeepKeys says, and the
+	// response says so (ZoneRemoval.NotSynced).
 	KeepKeys bool `json:"keepkeys,omitempty"`
 }
 

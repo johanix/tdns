@@ -330,8 +330,12 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 		}
 	}
 	// The later rewrite does not delete the keys, so the report gives the
-	// commands, after the step they must wait for.
-	after := strings.Index(msg, "after that, delete them;")
+	// commands, after the steps they must wait for: a synced rewrite, which
+	// the log tells, and the zone still gone.
+	if !strings.Contains(msg, `logs "wrote dynamic config file"`) {
+		t.Errorf("the report does not say how to tell that the removal is on disk:\n%s", msg)
+	}
+	after := strings.Index(msg, "unless zone "+z+" has been added again")
 	if cmd := strings.Index(msg, "  keystore dnssec clear --zone "+z+" --force"); after < 0 || cmd < after {
 		t.Errorf("the report lacks the commands to delete the keys once the removal is on disk, or offers them before that:\n%s", msg)
 	}
