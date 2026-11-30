@@ -221,23 +221,27 @@ func tsigKeyMgmt(role, subcmd, name, algo, secret, owner string, force bool) {
 
 	switch subcmd {
 	case "list":
-		var out, rows []string
-		if tdns.Globals.ShowHeaders {
-			out = append(out, "Name|Algorithm|Origin|API owner|Refs|Created")
-		}
-		for _, k := range tr.TsigKeys {
-			rows = append(rows, fmt.Sprintf("%s|%s|%s|%s|%d|%s",
-				k.Name, k.Algorithm, k.Origin, k.Owner, k.RefCount, k.Created))
-		}
-		sort.Strings(rows)
-		out = append(out, rows...)
-		fmt.Println(columnize.SimpleFormat(out))
+		fmt.Println(formatTsigKeyList(tr.TsigKeys, tdns.Globals.ShowHeaders))
 
 	default:
 		if tr.Msg != "" {
 			fmt.Println(tr.Msg)
 		}
 	}
+}
+
+// formatTsigKeyList renders "keystore tsig list": a row per key, sorted,
+// with the key's API owner as it is.
+func formatTsigKeyList(keys []tdns.TsigKeyInfo, showHeaders bool) string {
+	var out, rows [][]string
+	if showHeaders {
+		out = append(out, []string{"Name", "Algorithm", "Origin", "API owner", "Refs", "Created"})
+	}
+	for _, k := range keys {
+		rows = append(rows, []string{k.Name, k.Algorithm, k.Origin, k.Owner, strconv.Itoa(k.RefCount), k.Created})
+	}
+	sortCellRows(rows)
+	return formatCells(append(out, rows...))
 }
 
 // tsigKeyExport prints a TSIG key to stdout for use inline in other commands.
@@ -437,16 +441,16 @@ func tsigKeyPurge(role string, force, interactive, yes bool) {
 		os.Exit(1)
 	}
 	if len(tr.TsigKeys) > 0 && !force && len(post.TsigOverwrite) == 0 {
-		var out, rows []string
+		var out, rows [][]string
 		if tdns.Globals.ShowHeaders {
-			out = append(out, "Name|Algorithm|Origin|API owner|Created")
+			out = append(out, []string{"Name", "Algorithm", "Origin", "API owner", "Created"})
 		}
 		for _, k := range tr.TsigKeys {
-			rows = append(rows, fmt.Sprintf("%s|%s|%s|%s|%s", k.Name, k.Algorithm, k.Origin, k.Owner, k.Created))
+			rows = append(rows, []string{k.Name, k.Algorithm, k.Origin, k.Owner, k.Created})
 		}
-		sort.Strings(rows)
+		sortCellRows(rows)
 		out = append(out, rows...)
-		fmt.Println(columnize.SimpleFormat(out))
+		fmt.Println(formatCells(out))
 	}
 	if tr.Msg != "" {
 		fmt.Println(tr.Msg)
@@ -947,22 +951,7 @@ func sig0KeyMgmt(role, cmd string) {
 
 	switch cmd {
 	case "list":
-		var out, tmplist []string
-		if tdns.Globals.ShowHeaders {
-			out = append(out, "Signer|API owner|State|KeyID|Algorithm|KEY Record")
-		}
-		if len(tr.Sig0keys) > 0 {
-			for k, v := range tr.Sig0keys {
-				tmp := strings.Split(k, "::")
-				tmplist = append(tmplist, fmt.Sprintf("%s|%s|%s|%s|%v|%.50s...\n",
-					tmp[0], dashIfEmpty(v.ApiOwner), v.State, tmp[1], v.Algorithm, v.Keystr))
-			}
-			sort.Strings(tmplist)
-			out = append(out, tmplist...)
-			fmt.Printf("%s\n", columnize.SimpleFormat(out))
-		} else {
-			fmt.Printf("No SIG(0) key pairs found\n")
-		}
+		fmt.Print(formatSig0KeyList(tr.Sig0keys, tdns.Globals.ShowHeaders))
 
 	case "add", "import", "delete", "setstate", "generate":
 		if tr.Msg != "" {
@@ -1544,15 +1533,34 @@ func formatDnssecKeyList(keys map[string]tdns.DnssecKey, showHeaders bool) strin
 		}
 		return ki < kj
 	})
-	var out []string
-	for _, e := range entries {
-		out = append(out, fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%d|%s|%.50s...\n",
-			e.zone, e.owner, e.state, e.pub, e.sign, e.ds, e.keyid, e.flags, e.alg, e.keystr))
-	}
+	var out [][]string
 	if showHeaders {
-		out = append([]string{"Signer|API owner|State|Pub|Sign|DS|KeyID|Flags|Algorithm|DNSKEY Record"}, out...)
+		out = append(out, []string{"Signer", "API owner", "State", "Pub", "Sign", "DS", "KeyID", "Flags", "Algorithm", "DNSKEY Record"})
 	}
-	return "Known DNSSEC key pairs:\n" + columnize.SimpleFormat(out) + "\n"
+	for _, e := range entries {
+		out = append(out, []string{e.zone, e.owner, e.state, e.pub, e.sign, e.ds, e.keyid,
+			strconv.Itoa(int(e.flags)), e.alg, fmt.Sprintf("%.50s...", e.keystr)})
+	}
+	return "Known DNSSEC key pairs:\n" + formatCells(out) + "\n"
+}
+
+// formatSig0KeyList renders "keystore sig0 list": a row per key, sorted,
+// with the API owner of the key's zone ("-" when it has none).
+func formatSig0KeyList(keys map[string]tdns.Sig0Key, showHeaders bool) string {
+	if len(keys) == 0 {
+		return "No SIG(0) key pairs found\n"
+	}
+	var out, rows [][]string
+	if showHeaders {
+		out = append(out, []string{"Signer", "API owner", "State", "KeyID", "Algorithm", "KEY Record"})
+	}
+	for k, v := range keys {
+		tmp := strings.Split(k, "::")
+		rows = append(rows, []string{tmp[0], dashIfEmpty(v.ApiOwner), v.State, tmp[1], v.Algorithm,
+			fmt.Sprintf("%.50s...", v.Keystr)})
+	}
+	sortCellRows(rows)
+	return formatCells(append(out, rows...)) + "\n"
 }
 
 func flagColumn(b bool) string {

@@ -838,13 +838,13 @@ func formatZoneListDynamic(zones map[string]tdns.ZoneConf) string {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	rows := []string{"Zone|Type|State|API owner|Primary"}
+	rows := [][]string{{"Zone", "Type", "State", "API owner", "Primary"}}
 	details := make([][]string, len(names))
 	catalogZone := tdns.ZoneOptionToString[tdns.OptCatalogZone]
 	for i, name := range names {
 		zc := zones[name]
-		rows = append(rows, fmt.Sprintf("%s|%s|%s|%s|%s", name, zc.Type, zoneStateOrUnknown(zc),
-			dashIfEmpty(zc.ApiOwner), dashIfEmpty(peerConfAddrsString(zc.Primaries))))
+		rows = append(rows, []string{name, zc.Type, zoneStateOrUnknown(zc),
+			dashIfEmpty(zc.ApiOwner), dashIfEmpty(peerConfAddrsString(zc.Primaries))})
 		var notes []string
 		switch {
 		case zc.SourceCatalog != "":
@@ -862,7 +862,7 @@ func formatZoneListDynamic(zones map[string]tdns.ZoneConf) string {
 			details[i] = append(details[i], fmt.Sprintf("%s: %s", tdns.ErrorTypeToString[zc.ErrorType], zc.ErrorMsg))
 		}
 	}
-	table := strings.Split(strings.TrimRight(columnize.SimpleFormat(rows), "\n"), "\n")
+	table := strings.Split(strings.TrimRight(formatCells(rows), "\n"), "\n")
 	var b strings.Builder
 	b.WriteString(table[0] + "\n")
 	for i := range names {
@@ -1049,7 +1049,13 @@ func VerboseListZone(cr tdns.ZoneResponse) {
 	sort.Slice(zoneLines, func(i, j int) bool {
 		return zoneLines[i] < zoneLines[j]
 	})
-	fmt.Printf("%s\n", columnize.SimpleFormat(zoneLines))
+	// A block is one cell: a "|" in it (an API owner may hold one) must not
+	// split it.
+	blocks := make([][]string, len(zoneLines))
+	for i, l := range zoneLines {
+		blocks[i] = []string{l}
+	}
+	fmt.Printf("%s\n", formatCells(blocks))
 }
 
 // zoneBaseDetail renders the per-zone detail block shared by VerboseListZone
