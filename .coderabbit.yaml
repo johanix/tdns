@@ -13,6 +13,9 @@ reviews:
     - "!**/vendor/**"
     - "!knot-dns-v3.5.2/**"
     - "!labconfig/**"
+    # Temporary, for #1222 only: its 130 Go files exceed the review limit
+    # of 100. Removed again before the merge.
+    - "!**/*_test.go"
 
   tools:
     # golangci-lint is disabled: CodeRabbit invokes it as `golangci-lint ./...`
