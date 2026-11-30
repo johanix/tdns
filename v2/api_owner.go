@@ -25,7 +25,7 @@ const (
 	// ApiOwnerConfig: from the static config, managed by editing it.
 	ApiOwnerConfig = "config"
 	// ApiOwnerApi: created over the API by a caller with no name (the local
-	// socket, the API key, a path inside the daemon); managed by operators.
+	// socket, a path inside the daemon); managed by operators.
 	ApiOwnerApi = "api"
 	// ApiOwnerCertPrefix, followed by an access-file client name: created
 	// by, or handed to, that certificate client.
@@ -36,7 +36,7 @@ const (
 )
 
 // ApiOwner is the API owner this caller records on what it creates. Only a
-// certificate names its caller; the socket and the API key are "api".
+// certificate names its caller; the socket is "api".
 func (id ApiIdentity) ApiOwner() string {
 	if id.Via == ApiViaCertificate && id.Name != "" {
 		return ApiOwnerCertPrefix + id.Name
@@ -256,7 +256,7 @@ func (conf *Config) apiOwnerClientWarnings(owner string) []string {
 		return nil
 	}
 	st := conf.Internal.ApiAccess.load()
-	if st == nil || !st.Enabled || st.Err != nil {
+	if st == nil || st.Missing || st.Err != nil {
 		return nil
 	}
 	for _, c := range st.Clients {

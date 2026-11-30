@@ -36,16 +36,7 @@ func NewConfigCmdFor(role, flavour string) *cobra.Command {
 		Short: "Commands to reload config, reload zones, etc",
 	}
 
-	var reloadConfirm bool
-	reload := &cobra.Command{
-		Use:   "reload",
-		Short: "Send config reload command to tdns-" + role,
-		Run: func(cmd *cobra.Command, args []string) {
-			runConfigCmd(role, "reload", false, reloadConfirm)
-		},
-	}
-	reload.Flags().BoolVar(&reloadConfirm, "confirm", false,
-		"apply even if the reload would strand a signed zone by a same-name DNSSEC policy algorithm change")
+	reload := newConfigReloadCmd(role)
 
 	var reloadZonesConfirm bool
 	reloadZones := &cobra.Command{
@@ -89,6 +80,26 @@ overwrite all conflicts, or --interactive to prompt per conflict.`,
 	c.AddCommand(newConfigCheckCmd(role))
 	c.AddCommand(newConfigMweCmd(role))
 	return c
+}
+
+// newConfigReloadCmd is `config reload`, the same in every daemon's tree
+// (design 2026-11-26, change 4): what a daemon's /config serves for
+// operators has a command in its tree.
+func newConfigReloadCmd(role string) *cobra.Command {
+	var reloadConfirm bool
+	var reloadDaemonCfg string
+	reload := &cobra.Command{
+		Use:   "reload",
+		Short: "Send config reload command to tdns-" + role,
+		Run: func(cmd *cobra.Command, args []string) {
+			runConfigCmdAt(role, reloadDaemonCfg, "reload", false, reloadConfirm)
+		},
+	}
+	reload.Flags().BoolVar(&reloadConfirm, "confirm", false,
+		"apply even if the reload would strand a signed zone by a same-name DNSSEC policy algorithm change")
+	reload.Flags().StringVar(&reloadDaemonCfg, "daemon-config", "",
+		"reload the daemon of this config file, over its local admin socket (default: the role's entry's daemon)")
+	return reload
 }
 
 // renderProcStatus prints the process-resource block of a config-status
@@ -298,13 +309,26 @@ func reloadTsigWithheld(resp tdns.ConfigResponse) bool {
 // response. showVerboseStatus expands the verbose dump used by the
 // "status" subcommand.
 func runConfigCmd(role, command string, showVerboseStatus, confirm bool) {
-	api, err := GetApiClient(role, true)
-	if err != nil {
-		fmt.Printf("Error creating API client: %v\n", err)
-		os.Exit(1)
-	}
+	runConfigCmdAt(role, "", command, showVerboseStatus, confirm)
+}
 
-	resp, err := SendConfigCommand(api, tdns.ConfigPost{Command: command, Confirm: confirm})
+// runConfigCmdAt is runConfigCmd for the daemon of daemonCfg when it is set
+// (--daemon-config), reached over its local admin socket (configAtDaemon):
+// a daemon the CLI config has no entry for yet, or one under another name.
+func runConfigCmdAt(role, daemonCfg, command string, showVerboseStatus, confirm bool) {
+	post := tdns.ConfigPost{Command: command, Confirm: confirm}
+	var resp tdns.ConfigResponse
+	var err error
+	if daemonCfg != "" {
+		resp, err = configAtDaemon(role, daemonCfg, post)
+	} else {
+		api, aerr := GetApiClient(role, true)
+		if aerr != nil {
+			fmt.Printf("Error creating API client: %v\n", aerr)
+			os.Exit(1)
+		}
+		resp, err = SendConfigCommand(api, post)
+	}
 	// A daemon-side error is carried structurally on resp (resp.Error, and for a
 	// guardrail refusal resp.GuardrailBlocked) *and* returned as a non-nil err by
 	// SendConfigCommand. Let the resp.Error block below handle those so the guardrail
@@ -374,27 +398,33 @@ func runConfigCmd(role, command string, showVerboseStatus, confirm bool) {
 			fmt.Printf("Identities: not set\n")
 		}
 
-		if len(resp.ApiServer.Addresses) > 0 {
-			fmt.Printf("ApiServer: listening on %v\n", resp.ApiServer.Addresses)
-		} else {
-			fmt.Printf("ApiServer: not listening on any addresses\n")
-		}
+		fmt.Println(apiListeningLine(resp))
 		if line := apiSocketStatusLine(resp); line != "" {
 			fmt.Println(line)
 		}
-		// The daemon sends the key redacted (SensitiveString.MarshalJSON), so
-		// all there is to say is whether one is set.
-		if resp.ApiServer.ApiKey.Value() != "" {
-			fmt.Printf("ApiServer: api key is set (not shown)\n")
-		} else {
-			fmt.Printf("ApiServer: api key is not set\n")
-		}
 		printAccessStatus(resp.Access)
-		printApiTCPStopped(resp.ApiTCPStopped, resp.ApiTCPStoppedBy, resp.Access != nil)
+		printApiTCPNotStarted(resp.ApiTCPNotStarted, resp.ApiTCPNoCert)
+		printApiTCPFailed(resp.ApiTCPFailed)
 	}
 
 	if resp.Msg != "" {
 		fmt.Printf("%s\n", resp.Msg)
+	}
+}
+
+// apiListeningLine is the `config status` line for the TCP API: the
+// addresses the daemon says listen now, not the configured ones (a reload
+// re-reads those, and an address may have failed to bind). Those that do
+// not listen are reported by printApiTCPNotStarted and printApiTCPFailed;
+// with nothing listening and nothing reported, the daemon has no TCP API.
+func apiListeningLine(resp tdns.ConfigResponse) string {
+	switch {
+	case len(resp.ApiTCPListening) > 0:
+		return fmt.Sprintf("ApiServer: listening on %v", resp.ApiTCPListening)
+	case len(resp.ApiTCPNotStarted) > 0 || len(resp.ApiTCPFailed) > 0:
+		return "ApiServer: NOT listening on any TCP address (see TCP API below)"
+	default:
+		return "ApiServer: not listening on any addresses"
 	}
 }
 
@@ -474,51 +504,64 @@ func SendConfigCommand(api *tdns.ApiClient, data tdns.ConfigPost) (tdns.ConfigRe
 	return cr, nil
 }
 
-// printApiTCPStopped prints the plaintext TCP listeners an access file
-// closed. They stay closed until a restart, also once the access file is
-// removed, so this is printed whether the daemon runs a policy or not. by is
-// the access file that stopped them, on a line of its own (a path can be
-// long); a daemon that does not say gets the text without it.
-func printApiTCPStopped(stopped []string, by string, policy bool) {
-	if len(stopped) == 0 {
+// printApiTCPNotStarted prints the TCP listeners the daemon did not start
+// because it had no API certificate (it could not write its default pair).
+// cert is that certificate, on a line of its own (a path can be long); a
+// daemon that does not say gets the text without it. They stay off until a
+// restart, also once the pair is there.
+func printApiTCPNotStarted(addrs []string, cert string) {
+	if len(addrs) == 0 {
 		return
 	}
-	fmt.Printf("TCP API STOPPED on %s:\n", strings.Join(stopped, ", "))
-	switch {
-	case policy && by != "":
-		fmt.Println("  it was plaintext, and the access file requires TLS:")
-		fmt.Printf("    %s\n", by)
-		fmt.Println("  restart the daemon with usetls: true (the local socket works)")
-	case policy:
-		fmt.Println("  it was plaintext, and the access file requires TLS;")
-		fmt.Println("  restart the daemon with usetls: true (the local socket works)")
-	case by != "":
-		fmt.Println("  it was plaintext when the access file came into force:")
-		fmt.Printf("    %s\n", by)
-		fmt.Println("  no access file is set now, but it stays closed until the daemon")
-		fmt.Println("  restarts (the local socket works)")
-	default:
-		fmt.Println("  it was plaintext when an access file came into force; no access")
-		fmt.Println("  file is set now, but it stays closed until the daemon restarts")
-		fmt.Println("  (the local socket works)")
+	fmt.Printf("TCP API NOT STARTED on %s:\n", strings.Join(addrs, ", "))
+	if cert != "" {
+		fmt.Println("  no API certificate; the daemon could not write its default pair:")
+		fmt.Printf("    %s\n", cert)
+	} else {
+		fmt.Println("  no API certificate; the daemon could not write its default pair")
 	}
+	fmt.Println("  the daemon's log says why; fix that and restart the daemon")
+	fmt.Println("  (the local socket works)")
+}
+
+// printApiTCPFailed prints the TCP listeners the daemon could not bind, or
+// whose server stopped with an error, each with that error; with one, the
+// error alone, as the address is in the line above. They stay off until a
+// restart.
+func printApiTCPFailed(failed []tdns.ApiTCPFailure) {
+	if len(failed) == 0 {
+		return
+	}
+	addrs := make([]string, 0, len(failed))
+	for _, f := range failed {
+		addrs = append(addrs, f.Address)
+	}
+	fmt.Printf("TCP API FAILED on %s:\n", strings.Join(addrs, ", "))
+	for _, f := range failed {
+		if len(failed) > 1 {
+			fmt.Printf("  %s: %s\n", f.Address, f.Error)
+		} else {
+			fmt.Printf("  %s\n", f.Error)
+		}
+	}
+	fmt.Println("  fix that and restart the daemon (the local socket works)")
 }
 
 // printAccessStatus prints the network API's access policy as the daemon is
-// running it, if it has one.
+// running it: no access file (with how to create it), one that cannot be
+// used, or its clients.
 func printAccessStatus(a *tdns.ApiAccessStatus) {
-	if a == nil {
+	switch {
+	case a == nil:
 		return
-	}
-	if a.Error != "" {
+	case a.Missing:
+		fmt.Printf("Access file: none, so no TLS clients. To take them:\n   touch %s\n", shellQuote(a.File))
+		return
+	case a.Error != "":
 		fmt.Printf("Access file: %s CANNOT BE USED, so the TCP API answers 503 (the local socket works): %s\n", a.File, a.Error)
 		return
 	}
-	keyauth := "the API key is accepted (read-write)"
-	if !a.KeyAuth {
-		keyauth = "the API key is off"
-	}
-	fmt.Printf("Access file: %s; %s; %d client(s)\n", a.File, keyauth, len(a.Clients))
+	fmt.Printf("Access file: %s; %d client(s)\n", a.File, len(a.Clients))
 	for _, c := range a.Clients {
 		state := ""
 		if c.Disabled {
