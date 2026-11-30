@@ -304,19 +304,13 @@ func (imr *Imr) dispatchClientQuery(ctx context.Context, qname string, qtype uin
 		if err != nil || done {
 			return replyDone(tmprrset, rcode2, ctx2, transport2, err)
 		}
-		// If not done, fall through to process referral glue embedded with answers.
-		nsRRs, zonename, nsMap := extractReferral(r, qname, qtype)
-		if len(nsRRs.RRs) > 0 && referralLeavesZone(zonename, serversZone) {
-			serverMap, err := imr.ParseAdditionalForNSAddrs(ctx, "authority", nsRRs, zonename, serversZone, nsMap, r)
-			if err != nil {
-				imr.lgDns().Error("*** IterativeDNSQuery: Error from CollectNSAddressesFromAdditional",
-					"collectnsaddressesfromadditional", err)
-				return replyDone(nil, rcode, cache.ContextFailure, wire, err)
-			}
-			if len(serverMap) == 0 {
-				return replyDone(nil, rcode, cache.ContextReferral, wire, nil)
-			}
-			rrset, rcode, cacheCtx, transport, err := imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, zonename, force, visitedZones, privacy)
+		// If not done, a referral embedded with the answers is followed, and
+		// cached, as the same reply without them would be (handleReferral).
+		noAnswer := *r
+		noAnswer.Answer = nil
+		_, zonename, _ := extractReferral(r, qname, qtype)
+		if classifyResponse(qname, qtype, &noAnswer) == responseKindReferral && referralLeavesZone(zonename, serversZone) {
+			rrset, rcode, cacheCtx, transport, err := imr.handleReferral(ctx, qname, qtype, r, force, visitedZones, serversZone, wire, privacy, nil)
 			return replyDone(rrset, rcode, cacheCtx, transport, err)
 		}
 		return replyNext()
