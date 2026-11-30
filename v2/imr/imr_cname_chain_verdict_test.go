@@ -282,28 +282,68 @@ func TestTransportTLSAThroughAStrippedCNAMELinkIsNotSecure(t *testing.T) {
 		{"badtls." + sigChainZone, false},
 	} {
 		owner := "_853._tcp." + c.base
-		imr.maybeQueryTLSA(context.Background(), c.base)
-		// It looks up the TLSA for UDP too, which the double denies. A
-		// lookup that has already ended has no Pending.
-		for _, o := range []string{"_853._udp." + c.base, owner} {
-			if done := imr.TLSADiscovery.Pending(o); done != nil {
-				select {
-				case <-done:
-				case <-time.After(10 * time.Second):
-					t.Fatalf("%s: the TLSA lookup did not end", o)
-				}
-			}
-			if st, ok := imr.TLSADiscovery.Snapshot()[o]; !ok || st.Status == cache.DiscoveryInProgress {
-				t.Fatalf("%s: no TLSA lookup ran", o)
-			}
-		}
-		e := imr.Cache.LookupTLSAForServer(c.base, owner)
-		if e == nil {
-			t.Fatalf("%s: no TLSA kept for %s", owner, c.base)
-		}
+		e := discoverTransportTLSA(t, imr, c.base)
 		if (e.State == cache.ValidationStateSecure) != c.secure {
 			t.Errorf("%s: TLSA kept as %s; want Secure: %v", owner, cache.ValidationStateToString[e.State], c.secure)
 		}
+	}
+}
+
+// discoverTransportTLSA runs a server's transport TLSA discovery for base and
+// returns the TLSA it kept for _853._tcp.base.
+func discoverTransportTLSA(t *testing.T, imr *Imr, base string) *cache.CachedRRset {
+	t.Helper()
+	owner := "_853._tcp." + base
+	imr.maybeQueryTLSA(context.Background(), base)
+	// It looks up the TLSA for UDP too, which the double denies. A lookup
+	// that has already ended has no Pending.
+	for _, o := range []string{"_853._udp." + base, owner} {
+		if done := imr.TLSADiscovery.Pending(o); done != nil {
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s: the TLSA lookup did not end", o)
+			}
+		}
+		if st, ok := imr.TLSADiscovery.Snapshot()[o]; !ok || st.Status == cache.DiscoveryInProgress {
+			t.Fatalf("%s: no TLSA lookup ran", o)
+		}
+	}
+	e := imr.Cache.LookupTLSAForServer(base, owner)
+	if e == nil {
+		t.Fatalf("%s: no TLSA kept for %s", owner, base)
+	}
+	return e
+}
+
+// The TLSA a server's transport discovery finds through a CNAME chain is kept
+// no longer than the chain's first link to run out. It was kept for the TTL
+// of the TLSA RRset at the end, so once a shorter-lived link ran out, XoT
+// DANE still pinned a Secure TLSA that the chain no longer led to.
+func TestTransportTLSAThroughACNAMEChainExpiresWithItsFirstLink(t *testing.T) {
+	imr := chainVerdictImr(t)
+	imr.TLSADiscovery = cache.NewDiscoveryTracker(time.Minute, 3)
+	imr.Options[OptQueryForTransportTLSA] = "true"
+	base := "brief." + sigChainZone
+	owner := "_853._tcp." + base
+	e := discoverTransportTLSA(t, imr, base)
+	if e.State != cache.ValidationStateSecure {
+		t.Fatalf("%s: TLSA kept as %s; want Secure", owner, cache.ValidationStateToString[e.State])
+	}
+	link := imr.Cache.Peek(owner, dns.TypeCNAME)
+	if link == nil {
+		t.Fatalf("%s: the CNAME is not cached", owner)
+	}
+	if e.Expiration.After(link.Expiration) {
+		t.Errorf("%s: TLSA kept until %v, after its CNAME runs out at %v", owner, e.Expiration, link.Expiration)
+	}
+	if left := time.Until(e.Expiration); left <= 0 || left > 60*time.Second {
+		t.Errorf("%s: TLSA kept for %v; want at most the CNAME's TTL, 60s", owner, left)
+	}
+	// A TLSA asked for at its own name is kept for its own TTL.
+	direct := discoverTransportTLSA(t, imr, "good."+sigChainZone)
+	if left := time.Until(direct.Expiration); left <= 250*time.Second || left > 300*time.Second {
+		t.Errorf("%s: TLSA kept for %v; want its TTL, 300s", "_853._tcp.good."+sigChainZone, left)
 	}
 }
 

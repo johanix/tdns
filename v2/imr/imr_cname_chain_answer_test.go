@@ -118,6 +118,8 @@ func TestCNAMEChainAnswerNegativeEnds(t *testing.T) {
 //	s5 -> zero A                     every RRset signed; zero's A has TTL 0
 //	_853._tcp.badtls -> _853._tcp.good TLSA
 //	                                 the CNAME's RRSIG stripped, as for bad
+//	_853._tcp.brief -> _853._tcp.good TLSA
+//	                                 signed; the CNAME's TTL is 60, the TLSA's 300
 //	sub  DNAME tgt; www.tgt A        the server synthesizes www.sub -> www.tgt
 //	lie  DNAME tgt                   the server's CNAME for www.lie says evil
 //	s3 also has a DS, as though it were a delegation, for the DS test;
@@ -228,6 +230,8 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 			m.Answer = s.sign(t, mustRR(t, q.Name+" 0 IN A 192.0.2.5"))
 		case name == "_853._tcp.good."+z && q.Qtype == dns.TypeTLSA:
 			m.Answer = s.sign(t, mustRR(t, q.Name+" 300 IN TLSA 3 1 1 "+strings.Repeat("AB", 32)))
+		case name == "_853._tcp.brief."+z:
+			m.Answer = s.sign(t, mustRR(t, q.Name+" 60 IN CNAME _853._tcp.good."+z))
 		case cnames[name] != "":
 			cn := mustRR(t, q.Name+" 300 IN CNAME "+cnames[name])
 			if name == "bad."+z || name == "_853._tcp.badtls."+z {

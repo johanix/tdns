@@ -501,8 +501,11 @@ func (imr *Imr) maybeQueryTLSA(ctx context.Context, base string) {
 				}
 				vstate = cache.ValidationStateNone
 			}
+			// Kept no longer than the first link of that chain to run out
+			// (Response.ChainExpiration; zero when there is no chain): the
+			// verdict holds only while the chain does.
 			baseHint := baseFromTLSAOwner(owner)
-			imr.Cache.StoreTLSAForServer(baseHint, owner, rr, vstate)
+			imr.Cache.StoreTLSAForServerUntil(baseHint, owner, rr, vstate, resp.ChainExpiration)
 			imr.TLSADiscovery.Succeed(owner)
 		}(owner)
 	}
