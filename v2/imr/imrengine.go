@@ -1292,7 +1292,15 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// proof gives a lifetime of 0, is stored already expired, and is
 		// still the answer to the query that fetched it. Its verdict and the
 		// proof kept with it are read from the same entry, below.
+		//
+		// Only an entry that holds these RRs and RRSIGs is used. Another
+		// query may have stored other records under the key since, and
+		// their lifetime, verdict and proof are not this RRset's: it is
+		// served with its own TTLs and judged on its own (judgeAnswer).
 		entry := imr.freshEntry(rrset.Name, rrset.RRtype)
+		if entry != nil && !imr.Cache.HoldsRRset(entry, rrset) {
+			entry = nil
+		}
 		if c := entry; c != nil {
 			m.Answer = c.ServeRRs(rrset.RRs, cache.Now())
 			if msgoptions.DO {

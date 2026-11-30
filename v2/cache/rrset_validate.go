@@ -299,7 +299,7 @@ func (rrcache *RRsetCacheT) reusableVerdict(rrset *core.RRset) (ValidationState,
 	//
 	// Get returns nothing for an entry that has expired.
 	cached := rrcache.Get(rrset.Name, rrset.RRtype)
-	if cached == nil || !cached.State.Reusable() || !rrcache.sameRRsetAndSigs(cached, rrset) {
+	if cached == nil || !cached.State.Reusable() || !rrcache.HoldsRRset(cached, rrset) {
 		return ValidationStateNone, false
 	}
 	if rrcache.Debug {
@@ -308,9 +308,10 @@ func (rrcache *RRsetCacheT) reusableVerdict(rrset *core.RRset) (ValidationState,
 	return cached.State, true
 }
 
-// sameRRsetAndSigs reports whether the cache entry c holds the RRs and RRSIGs
-// of rrset.
-func (rrcache *RRsetCacheT) sameRRsetAndSigs(c *CachedRRset, rrset *core.RRset) bool {
+// HoldsRRset reports whether the cache entry c holds the RRs and RRSIGs of
+// rrset, whatever their TTLs: whether the verdict on c, and the proof kept
+// with it, are rrset's.
+func (rrcache *RRsetCacheT) HoldsRRset(c *CachedRRset, rrset *core.RRset) bool {
 	if c == nil || c.RRset == nil {
 		return false
 	}
