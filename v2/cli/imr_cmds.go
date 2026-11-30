@@ -315,7 +315,7 @@ var imrShowConfigCmd = &cobra.Command{
 
 		primed := false
 		if Conf.Internal.RRsetCache != nil {
-			primed = Conf.Internal.RRsetCache.Primed
+			primed = Conf.Internal.RRsetCache.IsPrimed()
 		}
 		fmt.Printf("  Cache primed: %t\n", primed)
 

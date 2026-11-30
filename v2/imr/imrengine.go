@@ -77,6 +77,8 @@ type Imr struct {
 	// PrimedVia and PrimedAt record how and when the cache was primed
 	// ("hints+fetch" at start-up, or how RefreshRoot re-primed it), for the
 	// config-status report. A resolver whose root is forwarded is not primed.
+	// Written through notePrimed and read under primingMu: RefreshRoot
+	// re-primes while the status is read.
 	PrimedVia string
 	PrimedAt  time.Time
 	// rootWake wakes RefreshRoot when a reload changes whether "." is
@@ -132,7 +134,8 @@ type Imr struct {
 	// resolver is Ready (WaitReady). Nil in an Imr built by hand.
 	stopped chan struct{}
 	// primingErr is the error of the last failed priming attempt while the
-	// resolver is not ready (PrimingError), under primingMu.
+	// resolver is not ready (PrimingError), under primingMu, which guards
+	// PrimedVia and PrimedAt too.
 	primingMu  sync.Mutex
 	primingErr error
 	// logger and lookupLogger are Options.Logger and Options.LookupLogger;
@@ -471,8 +474,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 		}
 		lg.Warn("imrengine.testing.priming is false: seeded from the root hints without priming;" +
 			" a test-harness switch, not for production")
-		imr.PrimedVia = "hints only (testing.priming: false)"
-		imr.PrimedAt = time.Now()
+		imr.notePrimed("hints only (testing.priming: false)", time.Now())
 		imr.markReady()
 	}
 
@@ -653,9 +655,15 @@ func (imr *Imr) primeFromHints(ctx context.Context) error {
 	if err := imr.Cache.PrimeWithHints(ctx, imr.bootConf.RootHints, imr.IterativeDNSQueryFetcher()); err != nil {
 		return fmt.Errorf("failed to initialize RecursorCache w/ root hints: %v", err)
 	}
-	imr.PrimedVia = "hints+fetch"
-	imr.PrimedAt = time.Now()
+	imr.notePrimed("hints+fetch", time.Now())
 	return nil
+}
+
+// notePrimed records how and when the cache was primed, under primingMu.
+func (imr *Imr) notePrimed(via string, at time.Time) {
+	imr.primingMu.Lock()
+	defer imr.primingMu.Unlock()
+	imr.PrimedVia, imr.PrimedAt = via, at
 }
 
 // closedReady is what Ready returns for an Imr built by hand, not by New:

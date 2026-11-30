@@ -1001,10 +1001,14 @@ func (rrcache *RRsetCacheT) SnapshotTLSAForServer(base string) map[string]*Cache
 }
 
 func (rrcache *RRsetCacheT) SetPrimed(primed bool) {
+	rrcache.primedMu.Lock()
+	defer rrcache.primedMu.Unlock()
 	rrcache.Primed = primed
 }
 
 func (rrcache *RRsetCacheT) IsPrimed() bool {
+	rrcache.primedMu.Lock()
+	defer rrcache.primedMu.Unlock()
 	return rrcache.Primed
 }
 
@@ -1204,7 +1208,7 @@ func (rrcache *RRsetCacheT) PrimeWithHints(ctx context.Context, hintsfile string
 		return fmt.Errorf("priming '. NS' query returned no data")
 	}
 
-	rrcache.Primed = true
+	rrcache.SetPrimed(true)
 
 	return nil
 }
@@ -1217,7 +1221,7 @@ func (rrcache *RRsetCacheT) PrimeFromHintsOnly(hintsfile string) error {
 	if _, err := rrcache.seedFromHints(hintsfile); err != nil {
 		return err
 	}
-	rrcache.Primed = true
+	rrcache.SetPrimed(true)
 	return nil
 }
 

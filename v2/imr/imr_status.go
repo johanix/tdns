@@ -90,10 +90,13 @@ func (imr *Imr) StatusReport() *Status {
 		DataClock:     dataClockStatus(),
 	}
 	// Until the resolver is Ready, Start's priming writes these: it is not
-	// primed, and they are not read.
+	// primed, and they are not read. After it, RefreshRoot can re-prime at
+	// any time, so they are read under primingMu.
 	select {
 	case <-imr.Ready():
+		imr.primingMu.Lock()
 		st.PrimedVia, st.PrimedAt = imr.PrimedVia, imr.PrimedAt
+		imr.primingMu.Unlock()
 		if imr.Cache != nil {
 			st.Primed = imr.Cache.IsPrimed()
 		}
