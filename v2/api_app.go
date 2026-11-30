@@ -9,6 +9,7 @@ package tdns
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -391,9 +392,17 @@ func (conf *Config) appTsigKeyRefusal(app, zone string, primaries []PeerConf, st
 	// when identical (Johan, 2026-11-24): the add would be a no-op that
 	// keeps the other owner, attach the key to the application's zone,
 	// and then block the owner's own delete of the key ("in use").
+	// Only "no such key" lets it through: a lookup that fails says nothing
+	// about who has the key, and the commit would take an identical one in
+	// the key store as it is.
 	if staged != nil {
 		if kdb := conf.Internal.KeyDB; kdb != nil {
-			if row, err := getTsigKeystoreByName(kdb, staged.Name); err == nil && tsigKeystoreEffectiveOwner(row) != me {
+			row, err := getTsigKeystoreByName(kdb, staged.Name)
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+			case err != nil:
+				return fmt.Errorf("zone %s: TSIG key %s: the keystore could not be checked for a key of that name: %v", zone, staged.Name, err)
+			case tsigKeystoreEffectiveOwner(row) != me:
 				return appRefusal(fmt.Sprintf("zone %s: TSIG key %s exists and is not a key of API owner %s", zone, staged.Name, me),
 					"give the key another name")
 			}

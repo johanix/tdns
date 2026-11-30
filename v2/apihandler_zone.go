@@ -468,33 +468,36 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			// per ShouldPersistZone — not all zones. Catalog members are listed
 			// (read-only here) but only OptApiManagedZone zones are mutable via
 			// delete/modify.
+			//
+			// Each row is made from the one ZoneData it was chosen and, for an
+			// application client, checked on: a zone that replaces it under
+			// the same name meanwhile adds nothing to the row.
 			zones := map[string]ZoneConf{}
-			for _, zc := range Conf.getDynamicZonesFromZonesMap() {
-				zd, ok := Zones.Get(zc.Name)
-				if !appOwnsZone(app, zd) {
+			for item := range Zones.IterBuffered() {
+				zd := item.Val
+				if zd == nil || !Conf.ShouldPersistZone(zd) || !appOwnsZone(app, zd) {
 					continue
 				}
-				if ok {
-					zc.Provisioning = zoneProvisioning(zd)
-					zc.ApiManaged = zd.Options[OptApiManagedZone]
-					// The effective owner, where the persisted form has the
-					// recorded one (none for a catalog member).
-					zc.ApiOwner = zd.EffectiveApiOwner()
-					// Surface the zone's error/warning state (e.g. ConfigWarning
-					// for a partially-resolved primary set) — zoneDataToZoneConf
-					// deliberately omits runtime error fields.
-					zc.Error = zd.Error
-					zc.ErrorType = zd.ErrorType
-					zc.ErrorMsg = zd.ErrorMsg
-					// The live outbound settings: for a template-driven zone
-					// they are not in the persisted form, being the template's.
-					zd.mu.Lock()
-					zc.Notify = append([]PeerConf(nil), zd.Notify...)
-					zc.AllowNotify = append([]AclEntry(nil), zd.AllowNotify...)
-					zc.Downstreams = append([]AclEntry(nil), zd.Downstreams...)
-					zc.DownstreamAuth = append([]string(nil), zd.DownstreamAuth...)
-					zd.mu.Unlock()
-				}
+				zc := zoneDataToZoneConf(zd, Conf.DynamicZones.ZoneDirectory)
+				zc.Provisioning = zoneProvisioning(zd)
+				zc.ApiManaged = zd.Options[OptApiManagedZone]
+				// The effective owner, where the persisted form has the
+				// recorded one (none for a catalog member).
+				zc.ApiOwner = zd.EffectiveApiOwner()
+				// Surface the zone's error/warning state (e.g. ConfigWarning
+				// for a partially-resolved primary set) — zoneDataToZoneConf
+				// deliberately omits runtime error fields.
+				zc.Error = zd.Error
+				zc.ErrorType = zd.ErrorType
+				zc.ErrorMsg = zd.ErrorMsg
+				// The live outbound settings: for a template-driven zone
+				// they are not in the persisted form, being the template's.
+				zd.mu.Lock()
+				zc.Notify = append([]PeerConf(nil), zd.Notify...)
+				zc.AllowNotify = append([]AclEntry(nil), zd.AllowNotify...)
+				zc.Downstreams = append([]AclEntry(nil), zd.Downstreams...)
+				zc.DownstreamAuth = append([]string(nil), zd.DownstreamAuth...)
+				zd.mu.Unlock()
 				zones[zc.Name] = zc
 			}
 			resp.Zones = zones

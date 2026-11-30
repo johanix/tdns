@@ -1242,3 +1242,217 @@ ns1.race.example.	3600	IN	A	192.0.2.1
 		t.Errorf("an operator's update: %v, want it applied to the zone served under the name", err)
 	}
 }
+
+// goroutineWaitsIn says whether a goroutine waits for a mutex in a call of
+// fn and in none of the calls in not. The names are matched as parts of
+// the stack trace's, which an inlined closure changes ("APICatalog.1").
+func goroutineWaitsIn(fn string, not ...string) bool {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	for n == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
+	}
+next:
+	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		if !strings.Contains(g, fn) || !strings.Contains(g, "Mutex).Lock(") {
+			continue
+		}
+		for _, o := range not {
+			if strings.Contains(g, o) {
+				continue next
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// awaitBlocked polls cond until it holds, and fails the test after five
+// seconds, or as soon as done (a call that should still be waiting) has
+// returned.
+func awaitBlocked[T any](t *testing.T, what string, done <-chan T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		select {
+		case v := <-done:
+			t.Fatalf("%s: returned instead (%v)", what, v)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: not after five seconds", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// An application's inline TSIG key is refused when the keystore cannot say
+// whether a key of that name exists: only "no such key" lets the add go on,
+// since an identical key in the key store is taken as it is, whoever has
+// it.
+func TestAppInlineKeyRefusedWhenTheKeystoreCannotBeChecked(t *testing.T) {
+	ownerTestConf(t)
+	staged := &TsigDetails{Name: "k1.", Algorithm: "hmac-sha256.", Secret: b64Secret16}
+	if err := Conf.appTsigKeyRefusal("provisioner", "dyn.example.", nil, staged); err != nil {
+		t.Fatalf("a key that does not exist: %v", err)
+	}
+	if _, err := Conf.Internal.KeyDB.DB.Exec("DROP TABLE TsigKeystore"); err != nil {
+		t.Fatal(err)
+	}
+	err := Conf.appTsigKeyRefusal("provisioner", "dyn.example.", nil, staged)
+	if err == nil || !strings.Contains(err.Error(), "the keystore could not be checked") {
+		t.Errorf("a keystore that cannot be read: %v, want the inline key refused", err)
+	}
+	if err := Conf.appTsigKeyRefusal("", "dyn.example.", nil, staged); err != nil {
+		t.Errorf("an operator: %v", err)
+	}
+}
+
+// An application client's rollover write holds templateApplyMu from its
+// ownership check to its write under the rollover lock. A zone setowner
+// that comes while the write waits for the rollover lock waits for the
+// write, so the write is never made after the zone was handed over.
+func TestAppRolloverWriteIsOrderedWithSetOwner(t *testing.T) {
+	z := scopeZones(t)
+	lock := AcquireRolloverLock(z["own"])
+	lock.Lock()
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			lock.Unlock()
+		}
+	})
+
+	cancelled := make(chan int, 1)
+	go func() {
+		rec := postAs(t, APIRolloverCancel(&Conf), "POST", "/api/v1/rollover/cancel",
+			RolloverCancelRequest{Zone: z["own"], KeyType: "ZSK"}, &appCaller)
+		cancelled <- rec.Code
+	}()
+	awaitBlocked(t, "the cancel waiting for the rollover lock", cancelled, func() bool {
+		return goroutineWaitsIn(".APIRolloverCancel.", "resolveRolloverWriteRequest")
+	})
+
+	handed := make(chan error, 1)
+	go func() {
+		_, _, err := Conf.SetZoneApiOwner(z["own"], "cert:other")
+		handed <- err
+	}()
+	awaitBlocked(t, "the setowner waiting for the cancel", handed, func() bool {
+		return goroutineWaitsIn(".SetZoneApiOwner(")
+	})
+	if owner, _ := ZoneApiOwner(z["own"]); owner != "cert:provisioner" {
+		t.Errorf("API owner %q while the application's cancel waited", owner)
+	}
+
+	lock.Unlock()
+	locked = false
+	select {
+	case code := <-cancelled:
+		if code != http.StatusOK {
+			t.Errorf("the cancel, checked before the setowner: HTTP %d, want 200", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancel did not complete")
+	}
+	select {
+	case err := <-handed:
+		if err != nil {
+			t.Fatalf("setowner: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the setowner did not complete after the cancel")
+	}
+	rec := postAs(t, APIRolloverCancel(&Conf), "POST", "/api/v1/rollover/cancel",
+		RolloverCancelRequest{Zone: z["own"], KeyType: "ZSK"}, &appCaller)
+	if rec.Code != http.StatusForbidden || !refusedForApp(rec.Body.String()) {
+		t.Errorf("a cancel after the setowner: HTTP %d %q, want a refusal", rec.Code, rec.Body.String())
+	}
+}
+
+// A catalog command is checked and run under templateApplyMu, which zone
+// setowner holds: one that comes while a setowner runs waits for it, and
+// is checked against the owner it leaves.
+func TestAppCatalogCommandIsCheckedUnderTheLock(t *testing.T) {
+	z := scopeZones(t)
+	catalog := func(id *ApiIdentity, cp CatalogPost) string {
+		t.Helper()
+		rec := postAs(t, APICatalog(&AppDetails{Name: "tdns-auth"}), "POST", "/api/v1/catalog", cp, id)
+		var resp CatalogResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			return fmt.Sprintf("%v %s", err, rec.Body.String())
+		}
+		return resp.ErrorMsg
+	}
+	if msg := catalog(&appCaller, CatalogPost{Command: "create", CatalogZone: "cat.example."}); msg != "" {
+		t.Fatalf("create: %s", msg)
+	}
+	cat, _ := Zones.Get("cat.example.")
+
+	// A setowner of the catalog zone holds the lock.
+	templateApplyMu.Lock()
+	held := true
+	t.Cleanup(func() {
+		if held {
+			templateApplyMu.Unlock()
+		}
+	})
+	added := make(chan string, 1)
+	go func() {
+		added <- catalog(&appCaller, CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["own"]})
+	}()
+	awaitBlocked(t, "the zone-add waiting for templateApplyMu", added, func() bool {
+		return goroutineWaitsIn(".APICatalog.")
+	})
+	cat.setApiOwner(ApiOwnerApi)
+	templateApplyMu.Unlock()
+	held = false
+
+	select {
+	case msg := <-added:
+		if !strings.Contains(msg, "API owner is api") {
+			t.Errorf("a zone-add to a catalog zone handed over while it waited: %q, want a refusal", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the zone-add did not complete")
+	}
+	if got := GetOrCreateCatalogMembership("cat.example.").GetMemberZones(); len(got) != 0 {
+		t.Errorf("the refused zone-add left members %v", got)
+	}
+}
+
+// An application's update that removes a nameserver from a zone that syncs
+// its own delegation asks the parent only if, once it holds the delegation
+// lock, the zone is still its own: a zone handed over while the update
+// waited (after the zone handler's check) is refused before anything is
+// sent to the parent.
+func TestAppNSRemovalAsksTheParentOnlyForItsOwnZone(t *testing.T) {
+	zd := pfZoneWithUpdater(t, pfOptions())
+	parent := newPfParent(t, zd)
+	withParentConfirmer(t, parent.confirm)
+	asApp := context.WithValue(context.Background(), apiIdentityKey{}, appCaller)
+
+	zd.setApiOwner("cert:other")
+	_, err := zd.ApiZoneUpdate(asApp, pfDelrrNS3())
+	if err == nil || !refusedForApp(err.Error()) || !strings.Contains(err.Error(), "nothing was sent to the parent") {
+		t.Fatalf("a removal from a zone handed over: %v, want it refused before the parent is asked", err)
+	}
+	if parent.calls != 0 {
+		t.Errorf("the parent was asked %d time(s) for a zone that is no longer the client's", parent.calls)
+	}
+	if got := pfNS(t, zd); !pfSameNames(got, "ns1.child.test.", "ns3.child.test.") {
+		t.Errorf("the zone's NS = %v, want both kept", got)
+	}
+
+	zd.setApiOwner("cert:provisioner")
+	if _, err := zd.ApiZoneUpdate(asApp, pfDelrrNS3()); err != nil {
+		t.Fatalf("a removal from the client's own zone: %v", err)
+	}
+	if parent.calls != 1 {
+		t.Errorf("the parent was asked %d time(s) for the own zone, want 1", parent.calls)
+	}
+	if got := pfNS(t, zd); !pfSameNames(got, "ns1.child.test.") {
+		t.Errorf("the zone's NS = %v, want [ns1]", got)
+	}
+}

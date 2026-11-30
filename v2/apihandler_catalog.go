@@ -48,59 +48,75 @@ func APICatalog(app *AppDetails) func(w http.ResponseWriter, r *http.Request) {
 
 		lgApi.Debug("received /catalog request", "cmd", data.Command, "catalog", data.CatalogZone, "zone", data.Zone, "group", data.Group)
 
-		if err := catalogAppRefusal(AppClientOf(r.Context()), data); err != nil {
+		// The check and the command under one hold of templateApplyMu,
+		// which zone setowner, add, modify and delete hold too: the zones an
+		// application client was checked for stay its own, and served,
+		// until its command is done, and no other catalog command, a catalog
+		// create or delete included, runs in between. Every caller takes it,
+		// so that an operator's catalog delete or create cannot come between
+		// an application's check and its change either. The reply is
+		// written once it is released.
+		forbidden, err := func() (forbidden bool, err error) {
+			templateApplyMu.Lock()
+			defer templateApplyMu.Unlock()
+			if refusal := catalogAppRefusal(AppClientOf(r.Context()), data); refusal != nil {
+				return true, refusal
+			}
+
+			switch data.Command {
+			case "create":
+				err = handleCatalogCreate(data.CatalogZone, CallerApiOwner(r.Context()), &resp)
+
+			case "delete":
+				err = handleCatalogDelete(data.CatalogZone, &resp)
+
+			case "zone-add":
+				err = handleCatalogZoneAdd(data.CatalogZone, data.Zone, data.Groups, &resp)
+
+			case "zone-delete":
+				err = handleCatalogZoneDelete(data.CatalogZone, data.Zone, &resp)
+
+			case "zone-list":
+				err = handleCatalogZoneList(data.CatalogZone, &resp)
+
+			case "group-add":
+				err = handleCatalogGroupAdd(data.CatalogZone, data.Group, &resp)
+
+			case "group-delete":
+				err = handleCatalogGroupDelete(data.CatalogZone, data.Group, &resp)
+
+			case "group-list":
+				err = handleCatalogGroupList(data.CatalogZone, &resp)
+
+			case "zone-group-add":
+				err = handleCatalogZoneGroupAdd(data.CatalogZone, data.Zone, data.Group, &resp)
+
+			case "zone-group-delete":
+				err = handleCatalogZoneGroupDelete(data.CatalogZone, data.Zone, data.Group, &resp)
+
+			case "notify-add":
+				err = handleCatalogNotifyAdd(data.CatalogZone, data.Address, &resp)
+
+			case "notify-remove":
+				err = handleCatalogNotifyRemove(data.CatalogZone, data.Address, &resp)
+
+			case "notify-list":
+				err = handleCatalogNotifyList(data.CatalogZone, &resp)
+
+			default:
+				resp.Error = true
+				resp.ErrorMsg = fmt.Sprintf("Unknown command: %s", data.Command)
+				lgApi.Warn("unknown catalog command", "cmd", data.Command)
+			}
+			return false, err
+		}()
+		if forbidden {
 			resp.Error = true
 			resp.ErrorMsg = err.Error()
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			json.NewEncoder(w).Encode(resp)
 			return
-		}
-
-		switch data.Command {
-		case "create":
-			err = handleCatalogCreate(data.CatalogZone, CallerApiOwner(r.Context()), &resp)
-
-		case "delete":
-			err = handleCatalogDelete(data.CatalogZone, &resp)
-
-		case "zone-add":
-			err = handleCatalogZoneAdd(data.CatalogZone, data.Zone, data.Groups, &resp)
-
-		case "zone-delete":
-			err = handleCatalogZoneDelete(data.CatalogZone, data.Zone, &resp)
-
-		case "zone-list":
-			err = handleCatalogZoneList(data.CatalogZone, &resp)
-
-		case "group-add":
-			err = handleCatalogGroupAdd(data.CatalogZone, data.Group, &resp)
-
-		case "group-delete":
-			err = handleCatalogGroupDelete(data.CatalogZone, data.Group, &resp)
-
-		case "group-list":
-			err = handleCatalogGroupList(data.CatalogZone, &resp)
-
-		case "zone-group-add":
-			err = handleCatalogZoneGroupAdd(data.CatalogZone, data.Zone, data.Group, &resp)
-
-		case "zone-group-delete":
-			err = handleCatalogZoneGroupDelete(data.CatalogZone, data.Zone, data.Group, &resp)
-
-		case "notify-add":
-			err = handleCatalogNotifyAdd(data.CatalogZone, data.Address, &resp)
-
-		case "notify-remove":
-			err = handleCatalogNotifyRemove(data.CatalogZone, data.Address, &resp)
-
-		case "notify-list":
-			err = handleCatalogNotifyList(data.CatalogZone, &resp)
-
-		default:
-			resp.Error = true
-			resp.ErrorMsg = fmt.Sprintf("Unknown command: %s", data.Command)
-			lgApi.Warn("unknown catalog command", "cmd", data.Command)
 		}
 
 		if err != nil && !resp.Error {

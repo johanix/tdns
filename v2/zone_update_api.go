@@ -171,6 +171,17 @@ func (zd *ZoneData) appUpdateTargetRefusalLocked(ur UpdateRequest) error {
 	return appZoneRefusal(ur.AppClient, zd.ZoneName, zd)
 }
 
+// appUpdateTargetRefusal is appUpdateTargetRefusalLocked for a caller that
+// does not hold zd.mu: applyParentFirst, before it asks the parent.
+func (zd *ZoneData) appUpdateTargetRefusal(ur UpdateRequest) error {
+	if ur.AppZone == nil {
+		return nil
+	}
+	zd.mu.Lock()
+	defer zd.mu.Unlock()
+	return zd.appUpdateTargetRefusalLocked(ur)
+}
+
 // queueApiZoneUpdate hands one update to the ZoneUpdater and waits until it has
 // been applied, persisted and published, or refused.
 //
