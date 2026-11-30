@@ -1456,3 +1456,60 @@ func TestAppNSRemovalAsksTheParentOnlyForItsOwnZone(t *testing.T) {
 		t.Errorf("the zone's NS = %v, want [ns1]", got)
 	}
 }
+
+// Removing a member from a catalog zone that deletes the members it
+// created (catalog-member-auto-delete) deletes the member zone only when
+// the catalog created it. A member the config file has since taken over is
+// the config file's (design 4.3): it stays served, and only its entry goes,
+// whoever removes it. A member the catalog created still goes with it.
+func TestCatalogZoneDeleteKeepsAConfigFileMember(t *testing.T) {
+	scopeZones(t)
+	catalog := func(id *ApiIdentity, cp CatalogPost) string {
+		t.Helper()
+		rec := postAs(t, APICatalog(&AppDetails{Name: "tdns-auth"}), "POST", "/api/v1/catalog", cp, id)
+		var resp CatalogResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s: %v %s", cp.Command, err, rec.Body.String())
+		}
+		return resp.ErrorMsg
+	}
+	if msg := catalog(&appCaller, CatalogPost{Command: "create", CatalogZone: "cat.example."}); msg != "" {
+		t.Fatalf("create: %s", msg)
+	}
+	cat, _ := Zones.Get("cat.example.")
+	cat.mu.Lock()
+	cat.Options[OptCatalogMemberAutoDelete] = true
+	cat.mu.Unlock()
+	member := func(name string, fromConfig bool) {
+		t.Helper()
+		zd := &ZoneData{ZoneName: name, ZoneType: Secondary, SourceCatalog: "cat.example.",
+			Options: map[ZoneOption]bool{OptAutomaticZone: true}}
+		if fromConfig {
+			zd.fromStaticConfig.Store(true)
+			zd.setApiOwner(ApiOwnerConfig)
+		}
+		Zones.Set(name, zd)
+		if msg := catalog(&certCaller, CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: name}); msg != "" {
+			t.Fatalf("zone-add %s: %s", name, msg)
+		}
+	}
+	member("taken.example.", true)
+	member("auto.example.", false)
+
+	if msg := catalog(&appCaller, CatalogPost{Command: "zone-delete", CatalogZone: "cat.example.", Zone: "taken.example."}); msg != "" {
+		t.Fatalf("zone-delete of the config-file member: %s", msg)
+	}
+	if _, ok := Zones.Get("taken.example."); !ok {
+		t.Error("removing its catalog entry deleted a zone the config file defines")
+	}
+	if _, ok := GetOrCreateCatalogMembership("cat.example.").GetMemberZones()["taken.example."]; ok {
+		t.Error("the config-file member's entry is still in the catalog")
+	}
+
+	if msg := catalog(&appCaller, CatalogPost{Command: "zone-delete", CatalogZone: "cat.example.", Zone: "auto.example."}); msg != "" {
+		t.Fatalf("zone-delete of the member the catalog created: %s", msg)
+	}
+	if _, ok := Zones.Get("auto.example."); ok {
+		t.Error("the member the catalog created was not deleted with its entry")
+	}
+}

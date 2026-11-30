@@ -407,9 +407,14 @@ func handleCatalogZoneDelete(catalogZoneName, zoneName string, resp *CatalogResp
 		return fmt.Errorf("failed to regenerate catalog zone: %v", err)
 	}
 
-	// Check if the member zone should be removed (if it's a catalog member and catalog has auto-delete enabled)
+	// Check if the member zone should be removed (if it's a catalog member and catalog has auto-delete enabled).
+	// A member the config file has since taken over keeps OptAutomaticZone
+	// and SourceCatalog, but is the config file's: it stays served, as no
+	// config-file zone is deleted over the API (design 4.3), and only its
+	// entry goes. Else the catalog zone's owner, an application included,
+	// would delete a zone of API owner config.
 	zd, exists := Zones.Get(zoneName)
-	if exists && zd.Options[OptAutomaticZone] && zd.SourceCatalog == catalogZoneName {
+	if exists && zd.Options[OptAutomaticZone] && zd.SourceCatalog == catalogZoneName && !zd.fromStaticConfig.Load() {
 		// Check if catalog zone has auto-delete enabled
 		catalogZd, catalogExists := Zones.Get(catalogZoneName)
 		if catalogExists && catalogZd.Options[OptCatalogMemberAutoDelete] {
