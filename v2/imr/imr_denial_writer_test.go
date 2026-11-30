@@ -251,3 +251,56 @@ func TestFreshAndCachedDenialsAgreeOnCDWithoutDO(t *testing.T) {
 		})
 	}
 }
+
+// A fresh denial is read back from the cache only as the kind the query
+// fetched. Another query can store the other kind for the same name and type
+// between the store and the read; that entry says nothing about this denial,
+// and it was served in its place: an NXDOMAIN went out as a NODATA, with that
+// NODATA's proof and AD, and the other way round. A denial of the other kind
+// stands in as the bare rcode the query fetched, with no proof and no AD.
+func TestAFreshDenialIsNotReadBackAsTheOtherKind(t *testing.T) {
+	const qname = "kind.example."
+	for _, tc := range []struct {
+		name    string
+		fetched cache.CacheContext
+		rcode   int
+		cached  cache.CacheContext
+		crcode  int
+	}{
+		{"NXDOMAIN fetched, NODATA cached", cache.ContextNXDOMAIN, dns.RcodeNameError, cache.ContextNoErrNoAns, dns.RcodeSuccess},
+		{"NODATA fetched, NXDOMAIN cached", cache.ContextNoErrNoAns, dns.RcodeSuccess, cache.ContextNXDOMAIN, dns.RcodeNameError},
+	} {
+		for flags, q := range map[string]verdictQuery{"DO": {do: true}, "no DO": {}} {
+			t.Run(tc.name+"/"+flags, func(t *testing.T) {
+				imr := newTestImr(t)
+				soa, nsec := signedProof(t, qname, "example.", []uint16{dns.TypeNSEC, dns.TypeRRSIG})
+				imr.Cache.Set(qname, dns.TypeMX, &cache.CachedRRset{
+					Name:         qname,
+					RRtype:       dns.TypeMX,
+					Rcode:        uint8(tc.crcode),
+					RRset:        soa,
+					NegAuthority: []*core.RRset{soa, nsec},
+					Context:      tc.cached,
+					State:        cache.ValidationStateSecure,
+					Transport:    core.TransportDo53,
+				})
+				r, opts := q.msgFor(qname, dns.TypeMX)
+				w := &fakeResponseWriter{}
+				imr.ProcessAuthDNSResponse(context.Background(), qname, dns.TypeMX,
+					nil, tc.rcode, tc.fetched, opts, new(dns.Msg), w, r, core.TransportDo53)
+				if w.msg == nil {
+					t.Fatal("nothing was written")
+				}
+				if w.msg.Rcode != tc.rcode {
+					t.Errorf("rcode %s, want %s", dns.RcodeToString[w.msg.Rcode], dns.RcodeToString[tc.rcode])
+				}
+				if w.msg.AuthenticatedData {
+					t.Error("AD set")
+				}
+				if len(w.msg.Ns) != 0 {
+					t.Errorf("AUTHORITY %v, want empty", w.msg.Ns)
+				}
+			})
+		}
+	}
+}

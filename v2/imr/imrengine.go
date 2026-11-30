@@ -1369,11 +1369,12 @@ func (imr *Imr) freshEntry(name string, t uint16) *cache.CachedRRset {
 // query being answered has just stored (handleNegative) or read, through
 // freshEntry: a denial whose SOA has TTL 0 is stored already expired, and is
 // still the answer to the query that fetched it. An entry gone since, or one
-// that is no denial, stands in as the bare rcode of kind, with no proof and no
-// verdict beside it. Nothing of the client's own query is served in its place.
+// that is not a denial of kind -- an answer or the other denial, stored by
+// another query since, which says nothing about the denial this one fetched --
+// stands in as the bare rcode of kind, with no proof and no verdict beside it.
+// Nothing of the client's own query is served in its place.
 func (imr *Imr) freshDenial(qname string, qtype uint16, kind cache.CacheContext) *cache.CachedRRset {
-	if c := imr.freshEntry(qname, qtype); c != nil &&
-		(c.Context == cache.ContextNXDOMAIN || c.Context == cache.ContextNoErrNoAns) {
+	if c := imr.freshEntry(qname, qtype); c != nil && c.Context == kind {
 		return c
 	}
 	rcode := uint8(dns.RcodeSuccess)
