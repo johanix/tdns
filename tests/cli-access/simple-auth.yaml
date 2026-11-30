@@ -1,0 +1,43 @@
+# tdns-auth for the simple suite (#1210, the simple setup). suites/simple.sh
+# writes it to /var/tmp/cli-access/simple/auth/tdns-auth.yaml, @DAEMON@
+# filled in.
+#
+# No apikey:, usetls:, socket: or access-file: line. The socket is the
+# default one, named after this file's path, and the access file is the
+# default one next to it (tdns-auth-access.yaml), which the suite creates and
+# removes as an operator would. The suite's variants set socket: or
+# access-file: on the commented lines.
+#
+# On the CLI host, simple-cli.sh writes the same path from this file for a
+# tdns-auth of that host's own: loopback only, its own certificate.
+service:
+   name:       TDNS-AUTH
+   verbose:    true
+   debug:      false
+
+log:
+   file:       /var/tmp/cli-access/log/tdns-auth.log
+   level:      debug      # read-only API requests are logged at debug
+
+db:
+   file:       /var/tmp/cli-access/simple/auth/auth.db
+
+listeners:
+   addresses:  [ 127.0.0.1:5391 ]
+   transports: [ do53 ]
+
+apiserver:
+   addresses:  [ 127.0.0.1:8991, "@DAEMON@:8991" ]
+   certfile:   /var/tmp/cli-access/certs/daemon.crt
+   keyfile:    /var/tmp/cli-access/certs/daemon.key
+#  socket:     (a variant sets it here)
+#  access-file: (a variant sets it here)
+
+imrengine:
+   active:     false
+
+zones:
+   - name:      cli-access.test.
+     type:      primary
+     zonefile:  /var/tmp/cli-access/simple/auth/cli-access.test.zone
+     store:     map
