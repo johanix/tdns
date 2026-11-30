@@ -999,10 +999,28 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 		Msg:       "ImrEngine: request to look up a RRset",
 	}
 
+	// hit is the entry the response was read from: a cache hit, or the one
+	// the walk stored for a fresh answer (validateResponse).
+	var hit *cache.CachedRRset
+
 	// validateResponse attempts DNSSEC validation of the response RRset.
 	validateResponse := func() {
 		if resp.RRset == nil || len(resp.RRset.RRs) == 0 {
 			return
+		}
+		// The entry under the question that holds this answer, whether the
+		// walk just stored it (handleAnswer) or it is the cache hit, carries
+		// its verdict: it stands unless it says "could not tell yet".
+		// freshEntry, not Get: an answer with TTL 0 is stored already
+		// expired, and the validator's Get dropped it and validated the
+		// answer again.
+		if c := imr.freshEntry(qname, qtype); c != nil && c.RRset == resp.RRset && core.EqualNames(c.RRset.Name, qname) {
+			hit = c
+			if verdictReusable(c.State) {
+				resp.ValidationState = c.State
+				resp.Validated = c.State == cache.ValidationStateSecure
+				return
+			}
 		}
 		vstate, err := imr.Cache.ValidateRRsetWithParentZone(ctx, resp.RRset,
 			imr.IterativeDNSQueryFetcher(), imr.ParentZone)
@@ -1053,7 +1071,6 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 	// shorten its life to its signatures' (lookupEntry). Peek, not Get: an
 	// entry with TTL 0 is stored already expired and still says when.
 	started := cache.Now()
-	var hit *cache.CachedRRset
 	// The CNAME links followed from qname are recorded as the lookup follows
 	// them (recordChainLink), and the response carries the first to expire.
 	ctx, chain := withChainRecorder(ctx, qname)
