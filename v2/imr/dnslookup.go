@@ -2981,8 +2981,13 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// cancel now interrupts a query already on the wire, recording one would
 	// let a shutdown — or an expired query budget — book a backoff against
 	// every server that happened to be mid-exchange, and the address-family
-	// tracker would read the same event as a network-level failure.
-	if cerr := ctx.Err(); cerr != nil && err != nil {
+	// tracker would read the same event as a network-level failure. The
+	// deadline is read from the clock too (ctxEnded): an exchange can end at
+	// it before the context's timer has fired. A failure the server gave
+	// before ctx ended is still booked: the client's own timeout ending the
+	// whole exchange, or a UDP leg that failed before the deadline cut short
+	// the TCP fallback after it (FailedBeforeCtxEnded).
+	if err != nil && ctxEnded(ctx, time.Now()) && !xres.FailedBeforeCtxEnded {
 		return nil, rtt, eff, ep, err
 	}
 	// A refused connection is an answer from the host: the path to it works,
