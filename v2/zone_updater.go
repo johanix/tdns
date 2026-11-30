@@ -1679,7 +1679,7 @@ func (zd *ZoneData) stageAndPublishLocked(ur UpdateRequest, stage func() bool, a
 // (it would otherwise re-cache the old one in the window before the publish),
 // then the caller's own follow-up. Run by the publisher, outside zd.mu.
 func (zd *ZoneData) followsPublish(ur UpdateRequest, after func()) func() {
-	imr := Globals.ImrEngine // read here, on the staging goroutine, not on the publisher's
+	imr := Globals.Imr() // read here, on the staging goroutine, not on the publisher's
 	return func() {
 		invalidateDelegationsIn(imr, zd.ZoneName, ur.Actions)
 		if after != nil {
@@ -2526,7 +2526,7 @@ func rrPresentIn(list []dns.RR, rr dns.RR) bool {
 // just made Secure that meant every CDS and CSYNC refused as "indeterminate" for
 // up to half an hour, and a child that had re-keyed could not roll (#694).
 func invalidateImrDelegations(zone string, actions []dns.RR) {
-	invalidateDelegationsIn(Globals.ImrEngine, zone, actions)
+	invalidateDelegationsIn(Globals.Imr(), zone, actions)
 }
 
 // invalidateDelegationsIn is invalidateImrDelegations on a resolver read by

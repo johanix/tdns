@@ -238,7 +238,7 @@ var dumpAuthServersErrorsCmd = &cobra.Command{
 		}
 		// The redirect targets' own instances, where the backoff of an
 		// attempt a transport signal sent to a target is kept.
-		if imr := tdns.Globals.ImrEngine; imr != nil {
+		if imr := tdns.Globals.Imr(); imr != nil {
 			for _, server := range imr.RedirectTargetServers() {
 				list(server.Name+" (target)", server)
 			}
@@ -436,7 +436,7 @@ TLSA pin records. Discovery is opportunistic; this shows what's
 been tried, what succeeded, and which owners are in cooldown after
 repeated failures.`,
 	Run: func(cmd *cobra.Command, args []string) {
-		imr := tdns.Globals.ImrEngine
+		imr := tdns.Globals.Imr()
 		if imr == nil {
 			fmt.Println("IMR engine not initialised")
 			return

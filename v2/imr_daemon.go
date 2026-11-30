@@ -96,7 +96,7 @@ func (conf *Config) InitImrEngine(ctx context.Context) error {
 	// Stored now, for the apps that take it before ImrEngine runs (tdns-mp).
 	// ImrEngine announces it once it is primed (startImr, publishImr).
 	conf.Internal.ImrEngine = imr
-	Globals.ImrEngine = imr
+	Globals.setImr(imr)
 	lgResolver.Info("InitImrEngine: IMR initialized")
 	return nil
 }
@@ -112,7 +112,7 @@ func (conf *Config) InitImrEngine(ctx context.Context) error {
 // and neither mistake shows up in a test that builds an ImrReadiness directly.
 func (conf *Config) publishImr(imr *Imr) {
 	conf.Internal.ImrEngine = imr
-	Globals.ImrEngine = imr
+	Globals.setImr(imr)
 	conf.Internal.ImrReady.Publish()
 }
 

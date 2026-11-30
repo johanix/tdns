@@ -122,7 +122,7 @@ func (zd *ZoneData) modifiedDownstream() bool {
 // now. The next question goes to the new source, as a changed delegation's does
 // (invalidateImrDelegations).
 func forgetResolverSource(zone string) {
-	imr := Globals.ImrEngine
+	imr := Globals.Imr()
 	if imr == nil || imr.Cache == nil {
 		return
 	}
