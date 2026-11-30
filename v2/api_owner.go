@@ -235,24 +235,50 @@ func (conf *Config) SetZoneApiOwner(name, owner string) (msg string, warnings []
 	}
 	warnings = conf.apiOwnerClientWarnings(owner)
 	old := zd.EffectiveApiOwner()
-	if old == owner {
+	// The owner the zone has is a no-op, unless a setowner left it in a
+	// file that may not survive a crash: then it is written again, and the
+	// operator learns whether it is on disk now.
+	again := old == owner && apiOwnerNotSynced[name] == owner
+	if old == owner && !again {
 		return fmt.Sprintf("zone %s: API owner already %s", name, owner), warnings, nil
 	}
 	err = conf.persistApiOwner(zd, owner)
-	if errors.Is(err, errDynamicConfigNotSynced) {
+	notSynced := errors.Is(err, errDynamicConfigNotSynced)
+	switch {
+	case notSynced:
 		// In place, only not synced: the file names the new owner, so it
 		// stands, as an add's or a modify's zone does.
+		apiOwnerNotSynced[name] = owner
 		lgApi.Error("zone setowner: the dynamic config names the new API owner, but may not survive a crash",
 			"zone", name, "owner", owner, "error", err)
 		warnings = append(warnings, "not synced to disk: a crash could bring back the old owner")
 		err = nil
+	case err == nil:
+		delete(apiOwnerNotSynced, name)
 	}
-	if err != nil {
+	switch {
+	case err != nil && again:
+		return "", nil, fmt.Errorf("zone %s: API owner %s, but not synced to disk: the dynamic config could not be written again: %w", name, owner, err)
+	case err != nil:
 		return "", nil, fmt.Errorf("zone %s: API owner unchanged: the dynamic config could not be written: %w", name, err)
+	case again && notSynced:
+		return fmt.Sprintf("zone %s: API owner already %s", name, owner), warnings, nil
+	case again:
+		lgApi.Info("zone API owner now synced to disk", "zone", name, "owner", owner)
+		return fmt.Sprintf("zone %s: API owner already %s (now synced)", name, owner), warnings, nil
 	}
 	lgApi.Info("zone API owner changed", "zone", name, "from", old, "to", owner)
 	return fmt.Sprintf("zone %s: API owner %s (was %s)", name, owner, old), warnings, nil
 }
+
+// apiOwnerNotSynced holds, by zone name, an API owner that zone setowner
+// put in a dynamic config file it could not sync to disk
+// (errDynamicConfigNotSynced). The same setowner again writes the file
+// again instead of answering "already", until a write of its own is
+// synced. A later write by anything else may have synced it already; the
+// setowner then writes once more, which does no harm. Guarded by
+// templateApplyMu, which setowner holds.
+var apiOwnerNotSynced = map[string]string{}
 
 // persistApiOwner writes the dynamic config with owner as zd's API owner,
 // and gives zd that owner only once the new file is in place. The readers
