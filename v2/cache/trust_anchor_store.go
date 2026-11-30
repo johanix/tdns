@@ -54,7 +54,18 @@ func (rrcache *RRsetCacheT) AddTrustAnchorDS(zone string, ds []*dns.DS) {
 	if len(ds) == 0 {
 		return
 	}
-	rrcache.updateAnchor(zone, func(ta *trustAnchor) { ta.ds = slices.Clone(ds) })
+	rrcache.updateAnchor(zone, func(ta *trustAnchor) { ta.ds = copyDS(ds) })
+}
+
+// copyDS is a copy of each record in ds. The anchor keeps its own records
+// and hands out copies, so that editing a record from the configuration or
+// from ZoneDS leaves the anchor as configured.
+func copyDS(ds []*dns.DS) []*dns.DS {
+	out := make([]*dns.DS, 0, len(ds))
+	for _, d := range ds {
+		out = append(out, dns.Copy(d).(*dns.DS))
+	}
+	return out
 }
 
 // AddTrustAnchorKey records dk as a trust anchor key for zone: a configured
@@ -126,7 +137,7 @@ func (rrcache *RRsetCacheT) trustAnchorDSRRset(zone string) *CachedRRset {
 		return nil
 	}
 	rrs := make([]dns.RR, 0, len(ta.ds))
-	for _, ds := range ta.ds {
+	for _, ds := range copyDS(ta.ds) {
 		rrs = append(rrs, ds)
 	}
 	return &CachedRRset{

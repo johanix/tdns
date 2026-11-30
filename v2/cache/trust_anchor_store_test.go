@@ -88,6 +88,49 @@ func TestZoneDSIsTheAnchorsWithoutTheSeededCopy(t *testing.T) {
 	}
 }
 
+// A DS anchor's records are its own: editing the records it was loaded from,
+// or the ones ZoneDS hands out, changes neither what ZoneDS gives next nor
+// what the anchor validates. Both used to be the anchor's own records.
+func TestDSTrustAnchorRecordsAreItsOwn(t *testing.T) {
+	c := anchorTestCache()
+	k := &dns.DNSKEY{Hdr: dns.RR_Header{Name: "island.example.", Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 300},
+		Flags: 257, Protocol: 3, Algorithm: dns.ED25519}
+	priv, err := generateSigningKey(k, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnskeys := sign636(t, k, priv, k)
+	loaded := k.ToDS(dns.SHA256)
+	digest := loaded.Digest
+	c.AddTrustAnchorDS("island.example.", []*dns.DS{loaded})
+
+	anchorDigest := func() string {
+		t.Helper()
+		got := actualDSRecords(c.ZoneDS("island.example."))
+		if len(got) != 1 {
+			t.Fatalf("ZoneDS holds %d DS records, want the anchor's one", len(got))
+		}
+		return got[0].Digest
+	}
+	edit := strings.Repeat("0", len(digest))
+
+	loaded.Digest = edit
+	if got := anchorDigest(); got != digest {
+		t.Errorf("after editing the loaded record: ZoneDS digest %s, want %s", got, digest)
+	}
+	if !c.TrustAnchorValidates("island.example.", dnskeys) {
+		t.Error("after editing the loaded record: the anchor no longer validates its zone's DNSKEY RRset")
+	}
+
+	actualDSRecords(c.ZoneDS("island.example."))[0].Digest = edit
+	if got := anchorDigest(); got != digest {
+		t.Errorf("after editing a record from ZoneDS: ZoneDS digest %s, want %s", got, digest)
+	}
+	if !c.TrustAnchorValidates("island.example.", dnskeys) {
+		t.Error("after editing a record from ZoneDS: the anchor no longer validates its zone's DNSKEY RRset")
+	}
+}
+
 // A flush keeps the state of a zone with a DS anchor whose keys have not been
 // matched, as it keeps one with a DNSKEY anchor.
 func TestFlushKeepsDSAnchorZoneState(t *testing.T) {
