@@ -1667,3 +1667,81 @@ func TestCtxEndedReadsTheDeadlineNotOnlyErr(t *testing.T) {
 		}
 	}
 }
+
+// A UDP leg that the client's own timeout ended while the attempt was live is
+// the upstream's failure, though the attempt's slice then cut short the TCP
+// fallback after it. Read as a slice timeout, it counted toward a run of them
+// instead of marking the upstream failing, and the UDP error was lost.
+func TestForwardUDPTimeoutBeforeTheSliceEndedIsAFailure(t *testing.T) {
+	// Over TCP the first upstream accepts and holds the connection unanswered
+	// until the test ends, so its slice is what ends the TCP fallback.
+	hold := make(chan struct{})
+	defer close(hold)
+	bad, badPort := startUDPBlackholeTCPUpstream(t, func() { <-hold })
+	answering, answeringPort, _, stopAnswering := startTestUpstream(t)
+	defer stopAnswering()
+
+	imr := newForwardTestImr(t, []ForwardConf{
+		{Zone: "fwd.example.", Upstreams: []UpstreamConf{
+			{Addr: bad, Port: badPort},
+			{Addr: answering, Port: answeringPort},
+		}},
+	})
+	up := imr.ForwardZones()[0].Upstreams[0]
+	if up.Port != fmt.Sprint(badPort) {
+		t.Fatalf("test rig: first upstream has port %s, want %d", up.Port, badPort)
+	}
+	// The UDP leg times out well inside the first upstream's 1s slice. The
+	// TCP leg keeps the client's default timeout, longer than the slice.
+	up.Client.(*core.DNSClient).DNSClientUDP.Timeout = 100 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _, _, _, err := imr.IterativeDNSQuery(ctx, "www.fwd.example.", dns.TypeA,
+		map[string]*cache.AuthServer{}, false, edns0.PrivacyNone)
+	if ctx.Err() != nil {
+		t.Fatalf("the caller's deadline ended the query (%v); the first upstream's slice should have "+
+			"ended its TCP fallback while the caller still waited", err)
+	}
+
+	up.mu.Lock()
+	failing, failures, timeouts, lastErr := up.failing, up.failures, up.sliceTimeouts, up.lastErrMsg
+	up.mu.Unlock()
+	if !failing || failures != 1 || timeouts != 0 {
+		t.Errorf("upstream whose UDP leg timed out before its slice ended: failing=%v failures=%d "+
+			"sliceTimeouts=%d, want true/1/0", failing, failures, timeouts)
+	}
+	if !strings.Contains(lastErr, "udp") {
+		t.Errorf("upstream's last error is %q, want the UDP leg's error", lastErr)
+	}
+}
+
+// A UDP leg that the client's own timeout ended while the caller still waited
+// is the upstream's failure, though the caller's deadline then cut short the
+// TCP fallback after it. Read as abandoned, it was not recorded at all.
+func TestForwardUDPTimeoutBeforeTheDeadlineIsAFailure(t *testing.T) {
+	ctx := newExpiringCtx()
+	addr, port := startUDPBlackholeTCPUpstream(t, ctx.expire)
+	imr := newForwardTestImr(t, []ForwardConf{
+		{Zone: "fwd.example.", Upstreams: []UpstreamConf{{Addr: addr, Port: port}}},
+	})
+	fz := imr.ForwardZones()[0]
+	up := fz.Upstreams[0]
+	up.Client = core.NewDNSClient(core.TransportDo53, up.Port, nil, core.WithTimeout(100*time.Millisecond))
+
+	_, _, _, _, err := imr.forwardQuery(ctx, "www.fwd.example.", dns.TypeA, fz, false, edns0.PrivacyNone)
+	if ctx.Err() == nil {
+		t.Fatalf("the TCP fallback never reached the upstream: %v", err)
+	}
+
+	up.mu.Lock()
+	failing, failures, lastErr := up.failing, up.failures, up.lastErrMsg
+	up.mu.Unlock()
+	if !failing || failures != 1 {
+		t.Errorf("upstream whose UDP leg timed out before the deadline: failing=%v failures=%d, want true/1",
+			failing, failures)
+	}
+	if !strings.Contains(lastErr, "udp") {
+		t.Errorf("upstream's last error is %q, want the UDP leg's error", lastErr)
+	}
+}
