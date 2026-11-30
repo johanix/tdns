@@ -50,6 +50,22 @@ validation_failed_at TEXT NOT NULL DEFAULT '',
 UNIQUE (zonename, keyid)
 )`,
 
+	// Child SIG(0) keys the child itself retired: a trusted UPDATE deleted
+	// them from Sig0TrustStore, and no later add of the same key (matched on
+	// algorithm and public key, not the tag) is accepted for that child. See
+	// truststore_tombstone.go. zonename is the canonical (lower-case) name.
+	"Sig0TrustStoreTombstone": `CREATE TABLE IF NOT EXISTS 'Sig0TrustStoreTombstone' (
+id		  INTEGER PRIMARY KEY,
+zonename	  TEXT NOT NULL,
+keyid		  INTEGER NOT NULL,
+algorithm	  INTEGER NOT NULL,
+publickey	  TEXT NOT NULL,
+keyrr		  TEXT NOT NULL,
+deleted_at	  TEXT NOT NULL,
+source		  TEXT NOT NULL DEFAULT '',
+UNIQUE (zonename, algorithm, publickey)
+)`,
+
 	// The Sig0KeyStore should contain both the private and public SIG(0) keys for
 	// each zone that we're managing parent sync for.
 	"Sig0KeyStore": `CREATE TABLE IF NOT EXISTS 'Sig0KeyStore' (
@@ -403,6 +419,21 @@ UNIQUE (keyname)
 		source       VARCHAR(16)  NOT NULL,
 		published_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		UNIQUE (target, owner)
+	)`,
+
+	// One row per transport-signal owner the start-up pass stored into a
+	// zone: a digest of the SVCB records it stored there (signalDigest). A
+	// stored signal is zone content and can come back after a restart, by a
+	// journal replay or a persisted copy; this is how the pass still knows
+	// it as its own and replaces it with what the configuration gives now,
+	// where an operator's RRset is left alone. See transport_signal_stored.go.
+	"TransportSignalStored": `CREATE TABLE IF NOT EXISTS 'TransportSignalStored' (
+		zone       VARCHAR(255) NOT NULL,
+		owner      VARCHAR(255) NOT NULL,
+		digest     VARCHAR(64)  NOT NULL,
+		earlier    TEXT         NOT NULL DEFAULT '',
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE (zone, owner)
 	)`,
 
 	"DsyncApiCertCredential": `CREATE TABLE IF NOT EXISTS 'DsyncApiCertCredential' (

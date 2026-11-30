@@ -68,9 +68,12 @@ const (
 	OptAllowApiUpdates
 	// OptOnConflictDBWins / OptOnConflictZonefileWins select who wins when the
 	// zone file has been replaced behind the server and its content contests a
-	// record the delta journal changed. Exactly one is always set: the parser
-	// materialises db-wins when neither is given (see zoneConflictPolicyFromOptions),
-	// so no code downstream has to carry a default of its own.
+	// record the delta journal changed. On a zone that can change itself
+	// exactly one is always set: the parser materialises db-wins when neither is
+	// given (see activateUpdatePolicy), so no code downstream has to carry a
+	// default of its own. A secondary that makes no changes of its own has
+	// neither (a tdns-auth one that may not originate content, a tdns-agent one
+	// with no origination option): it has nothing to contest a file with.
 	//
 	// Appended at the end for the same reason allow-api-updates was: ZoneOption
 	// values are positional, so inserting mid-list renumbers everything after.
@@ -258,18 +261,6 @@ var deprecatedZoneOptionNames = map[string]string{
 	"delegation-sync-proxy":  "parentsync-proxy",
 }
 
-type ImrOption uint8
-
-const (
-	ImrOptRevalidateNS ImrOption = iota + 1
-	ImrOptQueryForTransport
-	ImrOptAlwaysQueryForTransport
-	ImrOptTransportSignalType
-	ImrOptQueryForTransportTLSA
-	ImrOptUseTransportSignals
-	ImrOptAllowLoopbackNameservers
-)
-
 var ImrOptionToString = map[ImrOption]string{
 	ImrOptRevalidateNS:             "revalidate-ns",
 	ImrOptQueryForTransport:        "query-for-transport",
@@ -278,6 +269,7 @@ var ImrOptionToString = map[ImrOption]string{
 	ImrOptQueryForTransportTLSA:    "query-for-transport-tlsa",
 	ImrOptUseTransportSignals:      "use-transport-signals",
 	ImrOptAllowLoopbackNameservers: "allow-loopback-nameservers",
+	ImrOptQnameMinimisation:        "qname-minimisation",
 }
 
 var StringToImrOption = map[string]ImrOption{
@@ -288,6 +280,7 @@ var StringToImrOption = map[string]ImrOption{
 	"query-for-transport-tlsa":   ImrOptQueryForTransportTLSA,
 	"use-transport-signals":      ImrOptUseTransportSignals,
 	"allow-loopback-nameservers": ImrOptAllowLoopbackNameservers,
+	"qname-minimisation":         ImrOptQnameMinimisation,
 }
 
 type AuthOption uint8
@@ -299,20 +292,28 @@ const (
 	// AuthOptAddTransportSignal turns the zone option add-transport-signal on
 	// for every zone the server serves. tdns-auth only: tdns-agent refuses it.
 	AuthOptAddTransportSignal
+	// AuthOptDebugDo53QueriesRefused refuses queries over Do53, all but the
+	// ones a resolver needs to find and trust the server's encrypted
+	// transports; NOTIFY and UPDATE are handled as usual (#1066). For
+	// testing: it breaks RFC requirements on purpose. tdns-auth only:
+	// tdns-agent refuses it.
+	AuthOptDebugDo53QueriesRefused
 )
 
 var AuthOptionToString = map[AuthOption]string{
-	AuthOptParentUpdate:       "parent-update",
-	AuthOptMinimalResponses:   "minimal-responses",
-	AuthOptAllowAnyQueries:    "allow-any-queries",
-	AuthOptAddTransportSignal: "add-transport-signal",
+	AuthOptParentUpdate:            "parent-update",
+	AuthOptMinimalResponses:        "minimal-responses",
+	AuthOptAllowAnyQueries:         "allow-any-queries",
+	AuthOptAddTransportSignal:      "add-transport-signal",
+	AuthOptDebugDo53QueriesRefused: "debug-do53-queries-refused",
 }
 
 var StringToAuthOption = map[string]AuthOption{
-	"parent-update":        AuthOptParentUpdate,
-	"minimal-responses":    AuthOptMinimalResponses,
-	"allow-any-queries":    AuthOptAllowAnyQueries,
-	"add-transport-signal": AuthOptAddTransportSignal,
+	"parent-update":              AuthOptParentUpdate,
+	"minimal-responses":          AuthOptMinimalResponses,
+	"allow-any-queries":          AuthOptAllowAnyQueries,
+	"add-transport-signal":       AuthOptAddTransportSignal,
+	"debug-do53-queries-refused": AuthOptDebugDo53QueriesRefused,
 }
 
 // outbound-soa-serial mode values for DnsEngine.OutboundSoaSerial.
@@ -389,6 +390,11 @@ var StringToAppType = map[string]AppType{
 // ZoneStatus is the positive-lifecycle state of a zone, orthogonal to the
 // error registry (a zone can be ZoneStatusReady and still carry a RefreshError).
 // Minimal by design: a single value with a setter/getter, no registry.
+//
+// It reports progress, not whether the zone can be served: every refresh of a
+// loaded zone reads `loading` while the published snapshot is still being
+// served. Whether there is something to serve is Ready and the published
+// snapshot, which is what ZoneTransferOut admits on.
 type ZoneStatus uint8
 
 const (
@@ -468,6 +474,14 @@ const (
 	// the zone file with the journal (reconcileZoneFileWithJournal), and not
 	// when that reconcile fails to bring the journal's changes in.
 	PublishError
+	// TemplateWarning: a template-driven dynamic zone's template could not be
+	// expanded (missing, no longer blessed, wrong type, or its outbound lists
+	// do not validate). The zone keeps serving with the outbound settings it
+	// had (on a reload) or with none (at boot: no downstreams means no
+	// transfers out). Visibility-only. Cleared by the next expansion that
+	// succeeds. Its own category, not ConfigWarning, so that clearing it
+	// cannot wipe an unrelated config warning, nor the other way round.
+	TemplateWarning
 )
 
 var ErrorTypeToString = map[ErrorType]string{
@@ -483,6 +497,7 @@ var ErrorTypeToString = map[ErrorType]string{
 	ConfigWarning:           "config-warning",
 	FirstPublishError:       "first-publish",
 	PublishError:            "publish",
+	TemplateWarning:         "template-warning",
 }
 
 // errorTypeReportOrder defines the deterministic order in which the
@@ -502,6 +517,7 @@ var errorTypeReportOrder = []ErrorType{
 	DnssecPolicyWarning,
 	RolloverPolicyWarning,
 	DelegationSyncWarning,
+	TemplateWarning,
 	ConfigWarning,
 }
 
@@ -702,6 +718,21 @@ outer:
 			}
 		}
 		return true
+	}
+	return false
+}
+
+// blocksSerialBump reports whether the zone's errors refuse a serial bump.
+// Any error does, as before, except a TemplateWarning: that one says only
+// that the template did not expand on a reload, the zone keeping its outbound
+// settings and serving as before.
+func (zd *ZoneData) blocksSerialBump() bool {
+	zd.mu.Lock()
+	defer zd.mu.Unlock()
+	for t := range zd.Errors {
+		if t != TemplateWarning {
+			return true
+		}
 	}
 	return false
 }

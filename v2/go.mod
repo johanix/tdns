@@ -7,17 +7,19 @@ replace (
 	github.com/johanix/tdns/v2/cache => ./cache
 	github.com/johanix/tdns/v2/core => ./core
 	github.com/johanix/tdns/v2/edns0 => ./edns0
+	github.com/johanix/tdns/v2/imr => ./imr
 )
 
 require (
 	github.com/go-playground/validator/v10 v10.22.1
 	github.com/gookit/goutil v0.6.15
 	github.com/gorilla/mux v1.8.1
-	github.com/johanix/dnssec-algorithms v0.0.0-20260916121050-4d74f086374b
+	github.com/johanix/dnssec-algorithms v0.0.0-20261111143226-7198849ded4b
 	github.com/johanix/tdns/v2/algorithms v0.0.0-00010101000000-000000000000
 	github.com/johanix/tdns/v2/cache v0.0.0-00010101000000-000000000000
 	github.com/johanix/tdns/v2/core v0.0.0-00010101000000-000000000000
 	github.com/johanix/tdns/v2/edns0 v0.0.0-00010101000000-000000000000
+	github.com/johanix/tdns/v2/imr v0.0.0-00010101000000-000000000000
 	github.com/mattn/go-sqlite3 v1.14.52
 	github.com/miekg/dns v1.1.70
 	github.com/mitchellh/mapstructure v1.5.0

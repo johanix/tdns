@@ -262,9 +262,9 @@ func newFlushRunner(keepStructural bool) func(cmd *cobra.Command, args []string)
 		// not holding a cache we could flush directly. Anything else falls
 		// through to the in-process path, which is the behaviour that works
 		// today. The daemon must never be sent down the API branch -- it would
-		// be a TLS loopback call to itself, needing client config and an
-		// apikey a daemon has no reason to carry, to reach a cache it already
-		// holds a pointer to.
+		// be a TLS loopback call to itself, needing client config and a
+		// client certificate a daemon has no reason to carry, to reach a
+		// cache it already holds a pointer to.
 		if flushViaApiWanted() {
 			flushViaApi(cmd, args, keepStructural)
 			return
@@ -419,30 +419,38 @@ var imrShowOptionsCmd = &cobra.Command{
 	},
 }
 
-// renderSignal formats the received transport percentage signal. If none, returns "do53=100".
+// noSignalRendered is how a server without a signal is shown: the absence
+// defaults, cleartext at 100 over UDP and TCP.
+const noSignalRendered = "udp=100,tcp=100"
+
+// renderSignal formats the received transport percentage signal. If none,
+// returns noSignalRendered.
 func renderSignal(server *cache.AuthServer) string {
 	return renderSignalFromWeights(server.GetTransportWeights())
 }
 
-// renderSignalFromWeights formats advertised OOTS weights as "doq=20,dot=10,..."
-// (order-stable, non-zero only), falling back to "do53=100" when absent. Shared
-// by the in-process REPL and the remote transport-stats renderer so the signal
-// looks identical either way (fixes the REPL-vs-remote drift).
+// renderSignalFromWeights formats advertised OOTS weights as
+// "doq=20,dot=10,udp=100,tcp=30" (order-stable, cleartext by its oots
+// tokens), falling back to noSignalRendered when there are no weights.
+// An encrypted transport at 0 is left out, since absent it weighs 0. A
+// recorded udp or tcp 0 is shown, since absent it weighs 100: "udp=0,tcp=0"
+// is a signal, not the absence of one. Shared by the in-process REPL and the
+// remote transport-stats renderer so the signal looks identical either way
+// (fixes the REPL-vs-remote drift).
 func renderSignalFromWeights(weights map[core.Transport]uint8) string {
-	// Prefer showing only the received signal (SVCB pct). If absent, fallback to do53=100.
-	// Order by known transports for stable output.
-	order := []core.Transport{core.TransportDoQ, core.TransportDoT, core.TransportDoH, core.TransportDo53}
 	if len(weights) == 0 {
-		return "do53=100"
+		return noSignalRendered
 	}
 	var parts []string
-	for _, t := range order {
-		if w, ok := weights[t]; ok && w > 0 {
-			parts = append(parts, fmt.Sprintf("%s=%d", core.TransportToString[t], int(w)))
+	for _, t := range signalWeightOrder {
+		w, ok := weights[t]
+		if !ok || (w == 0 && t != core.TransportDo53 && t != core.TransportDo53TCP) {
+			continue
 		}
+		parts = append(parts, fmt.Sprintf("%s=%d", core.TransportToSignalToken[t], int(w)))
 	}
 	if len(parts) == 0 {
-		return "do53=100"
+		return noSignalRendered
 	}
 	return strings.Join(parts, ",")
 }
@@ -450,8 +458,10 @@ func renderSignalFromWeights(weights map[core.Transport]uint8) string {
 // flushViaApi flushes the cache of a SEPARATE tdns-imr daemon, for the case
 // where this process has no cache of its own to flush.
 //
-// The role is "imr", the same one the forward and stub trees already use
-// against the standalone daemon.
+// The daemon is the one the command's tree targets (imrRoleFor(cmd)): "imr"
+// on the canonical tree and in the tdns-imr shell, the instance's own name on
+// an instance tree. Forward and stub reach the same daemon through the role
+// they were built with.
 
 // flushViaApiWanted reports whether this process has to ask a DAEMON to flush
 // rather than flushing a cache of its own.
@@ -481,7 +491,7 @@ func flushViaApi(cmd *cobra.Command, args []string, keepStructural bool) {
 		return
 	}
 
-	if err := SendImrFlush(cmd.Context(), "imr", domain, keepStructural); err != nil {
+	if err := SendImrFlush(cmd.Context(), imrRoleFor(cmd), domain, keepStructural); err != nil {
 		fmt.Printf("%v\n", err)
 	}
 }

@@ -27,8 +27,7 @@ import (
 
 const (
 	year68            = 1 << 31 // For RFC1982 (Serial Arithmetic) calculations in 32 bits
-	TimeLayout        = "2006-01-02 15:04:05"
-	safeMessageSize   = 64000 // ~1.5 KB headroom for per-envelope question + TSIG
+	safeMessageSize   = 64000   // ~1.5 KB headroom for per-envelope question + TSIG
 	dnsMaxMessageSize = 65535
 )
 
@@ -467,14 +466,53 @@ func (zd *ZoneData) ZoneTransferOut(ctx context.Context, w dns.ResponseWriter, r
 		return zd.refuseTransfer(w, r)
 	}
 
-	if zd.GetStatus() != ZoneStatusReady {
-		zd.Logger.Printf("ZoneTransferOut: %s: refusing transfer, zone status %s", zone, ZoneStatusToString[zd.GetStatus()])
+	// Admission is decided on Ready, the zone's "holds a servable published
+	// snapshot" flag, and not on Status. Status is the refresh engine's
+	// progress marker and reads `loading` for the whole of EVERY refresh --
+	// including a refresh of a zone that is already loaded and still answering
+	// queries from the snapshot it published. Refusing on it turned each
+	// refresh into a window in which a downstream that asked was refused
+	// although we could hand it the very zone we serve (#1016).
+	//
+	// What stays refused is a zone with nothing to offer yet (first load, a
+	// withheld zone: Ready is false) and one in a service-impacting error, the
+	// state whose queries are answered SERVFAIL. RefreshError is not one: the
+	// published copy is still the zone's.
+	//
+	// Read together under one lock acquisition: Ready, Status, the store and the
+	// error registry are all written under zd.mu, the store by the refresh's own
+	// publish, so separate reads could mix two moments of the zone.
+	zd.mu.Lock()
+	ready, status, store := zd.Ready, zd.Status, zd.ZoneStore
+	inError := zd.hasServiceImpactingErrorLocked()
+	zd.mu.Unlock()
+
+	if !ready {
+		zd.Logger.Printf("ZoneTransferOut: %s: refusing transfer, zone status %s (not ready: nothing servable published yet)",
+			zone, ZoneStatusToString[status])
+		return zd.refuseTransfer(w, r)
+	}
+	if inError {
+		zd.Logger.Printf("ZoneTransferOut: %s: refusing transfer, zone is in a service-impacting error", zone)
+		return zd.refuseTransfer(w, r)
+	}
+	// A secondary past SOA EXPIRE is no longer entitled to answer from the copy
+	// it holds (RFC 1034 section 4.3.5), and its queries are SERVFAILed on that
+	// ground. A transfer is the same answer in bulk, so it is refused on the
+	// same ground. Asked here, and not folded into inError above, because
+	// expire is deliberately NOT a service-impacting error: the refresh ticker
+	// skips those zones, and an expired zone would then have no way back. It
+	// keeps being refreshed, and the next usable SOA un-expires it. HasExpired
+	// takes zd.mu itself, so it is asked outside the lock above.
+	if zd.HasExpired() {
+		zd.Logger.Printf("ZoneTransferOut: %s: refusing transfer, the zone has passed SOA EXPIRE since its last confirmed refresh (%s)",
+			zone, zd.lastRefresh().Format(time.RFC3339))
 		return zd.refuseTransfer(w, r)
 	}
 
-	if zd.ZoneStore != MapZone {
+	if store != MapZone {
 		zd.Logger.Printf("ZoneTransferOut: %s: refusing transfer, zone store %s not supported",
-			zone, ZoneStoreToString[zd.ZoneStore])
+			zone, ZoneStoreToString[store])
 		return zd.refuseTransfer(w, r)
 	}
 
@@ -520,6 +558,11 @@ func (zd *ZoneData) ZoneTransferOut(ctx context.Context, w dns.ResponseWriter, r
 		RRSIGs: soaRRset.RRSIGs,
 	}
 
+	// Said at the default level, because it is the one line that shows a
+	// downstream was served in the middle of a refresh rather than refused.
+	if status == ZoneStatusLoading {
+		zd.Logger.Printf("ZoneTransferOut: %s: a refresh is in progress; serving the published copy, serial %d", zone, snap.Serial)
+	}
 	if zd.Verbose {
 		zd.Logger.Printf("ZoneTransferOut: Will try to serve zone %s", zone)
 	}
@@ -788,10 +831,14 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 	zp := dns.NewZoneParser(r, dns.Fqdn(zd.ZoneName), filename)
 	zp.SetIncludeAllowed(true)
 
-	// nil when the zone means its doubled names (allow-doubled-suffix), and a
-	// nil report checks nothing.
+	// A primary's zone file is operator-authored input, so catch likely missing
+	// trailing dots there. A secondary's saved file is a copy of data accepted
+	// from its primary; rejecting a name here would make the copy unusable on
+	// restart even though the secondary did not author it. The zone option also
+	// opts a primary out when it intentionally uses doubled names.
+	// A nil report checks nothing.
 	var doubled *DoubledSuffixReport
-	if !zd.Options[OptAllowDoubledSuffix] {
+	if zd.ZoneType != Secondary && !zd.Options[OptAllowDoubledSuffix] {
 		doubled = NewDoubledSuffixReport(zd.ZoneName)
 	}
 
@@ -914,6 +961,15 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 	for name, od := range zd.Data.Items() {
 		if rs, ok := od.RRtypes.Get(dns.TypeSVCB); ok && svcbMixesModes(rs) {
 			return false, 0, fmt.Errorf("zone %s: %s: an SVCB RRset mixing AliasMode and ServiceMode records; a client ignores the ServiceMode ones (RFC 9460 section 2.4.1)", zd.ZoneName, name)
+		}
+	}
+	// A transport signal the operator wrote is served as written; what a
+	// resolver will read differently from what it says is warned about.
+	for name, od := range zd.Data.Items() {
+		if rs, ok := od.RRtypes.Get(dns.TypeSVCB); ok {
+			for _, w := range svcbSignalWarnings(rs) {
+				lgDns.Warn("zone load: transport signal: "+w, "zone", zd.ZoneName, "owner", name)
+			}
 		}
 	}
 
@@ -1072,9 +1128,16 @@ func (zd *ZoneData) WriteFileWithSerial(filename string) (string, uint32, error)
 		}
 	}()
 
-	wrote, err := zd.WriteZoneToFile(tmp)
+	// The signals of the pass's this write puts in the file stay in the
+	// record until noteZoneFileWritten has followed it (holdSignalsWritten).
+	snap, release := zd.holdSignalsWritten()
+	defer release()
+	wrote, err := zd.writeSnapshotToFile(tmp, snap)
 	if err != nil {
 		return fname, 0, err
+	}
+	if testHookZoneFileWriting != nil {
+		testHookZoneFileWriting()
 	}
 	if err := tmp.Sync(); err != nil {
 		return fname, 0, fmt.Errorf("syncing %s: %v", tmpname, err)
@@ -1093,10 +1156,25 @@ func (zd *ZoneData) WriteFileWithSerial(filename string) (string, uint32, error)
 		return fname, 0, fmt.Errorf("setting mode on %s: %v", tmpname, err)
 	}
 
+	// The file holds what was written from here on, whether or not the sync
+	// below succeeds: the record of what the transport signal pass stored
+	// keeps the signal now in it, and until the rename is on disk the one
+	// the file it replaced held too (noteZoneFileWritten). zoneFileMu keeps
+	// that in the order of the renames.
+	zd.zoneFileMu.Lock()
 	if err := os.Rename(tmpname, fname); err != nil {
+		zd.zoneFileMu.Unlock()
 		return fname, 0, fmt.Errorf("renaming %s to %s: %v", tmpname, fname, err)
 	}
 	committed = true
+	durable := false
+	defer func() {
+		zd.noteZoneFileWritten(snap, durable)
+		zd.zoneFileMu.Unlock()
+	}()
+	if testHookZoneFileRenamed != nil {
+		testHookZoneFileRenamed()
+	}
 
 	// Persist the rename itself, and FAIL if that cannot be done.
 	//
@@ -1118,6 +1196,7 @@ func (zd *ZoneData) WriteFileWithSerial(filename string) (string, uint32, error)
 		return fname, 0, fmt.Errorf("closing %s after syncing: %v", dir, cerr)
 	}
 
+	durable = true
 	return fname, wrote, nil
 }
 
@@ -1126,13 +1205,30 @@ func (zd *ZoneData) WriteFileWithSerial(filename string) (string, uint32, error)
 // journalled change whose ToSerial is not newer than it is, by definition,
 // already in this file.
 func (zd *ZoneData) WriteZoneToFile(f *os.File) (uint32, error) {
+	return zd.writeSnapshotToFile(f, zd.publishedSnapshot())
+}
+
+// testHookZoneFileWriting, when set, runs in a write of the zone's own file
+// after the snapshot is written to the temporary file and before it is
+// renamed into place. Tests only.
+var testHookZoneFileWriting func()
+
+// testHookZoneFileRenamed, when set, runs in a write of the zone's own file
+// after the file is renamed into place and before noteZoneFileWritten
+// follows it. Tests only.
+var testHookZoneFileRenamed func()
+
+// writeSnapshotToFile is WriteZoneToFile for snap, a published snapshot. A
+// caller that writes the zone's own file takes it from holdSignalsWritten,
+// to tell the transport signal pass what the file now holds
+// (noteZoneFileWritten) once the file is in place.
+func (zd *ZoneData) writeSnapshotToFile(f *os.File, snap *zoneSnapshot) (uint32, error) {
 	var err error
 	var bytes, totalbytes int
 	zonedata := ""
 
 	writer := bufio.NewWriter(f)
 
-	snap := zd.publishedSnapshot()
 	apex := getOwnerFrom(snap, zd.ZoneName)
 	if apex == nil {
 		lgDns.Error("WriteZoneToFile: failed to get zone apex", "zone", zd.ZoneName)
@@ -1216,7 +1312,7 @@ func (zd *ZoneData) WriteZoneToFile(f *os.File) (uint32, error) {
 	// 		if rrcount%1000 == 0 {
 	// 			bytes, err = writer.WriteString(zonedata)
 	// 			if err != nil {
-	// 				return 0, err
+	// 				return 0, nil, err
 	// 			}
 	// 			totalbytes += bytes
 	// 			bytes = 0

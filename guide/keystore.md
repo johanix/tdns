@@ -48,15 +48,15 @@ tdns-cli agent keystore <class> <command>         # tdns-agent's keystore
 ```
 
 The secrets are stored in cleartext. The SQLite file is a convenience store,
-not an HSM: the API key and the file's permissions are the trust boundary, not
-encryption at rest. Treat `db.file` exactly as you would treat a directory of
-private keys.
+not an HSM: admin access to the management API and the file's permissions are
+the trust boundary, not encryption at rest. Treat `db.file` exactly as you
+would treat a directory of private keys.
 
-The same goes for the API key itself. It has always been able to read private
+The same goes for admin access itself, which is the local admin socket's
+alone (root on the daemon's host). It has always been able to read private
 keys one at a time (`keystore <class> export`), but `bulk-export` reads the
 whole keystore in a single call that needs no prior knowledge of what is in
-there. That is not new authority, but it is a much shorter path — worth
-weighing before exposing the management API beyond localhost.
+there. That is not new authority, but it is a much shorter path.
 
 ### Not the keystore: the truststore
 
@@ -350,9 +350,11 @@ the PKCS#8 encoding of RSA, ECDSA and Ed25519 only; every other algorithm
 package registers a codec of its own with the `dnssec-algorithms/pkcs8`
 registry, keyed by algorithm OID, and tdns falls through to it. The codec
 ships with the algorithm, so a binary that can sign with an algorithm can also
-store its keys. What goes inside the PEM is the codec's choice — for ML-DSA-44
-an interim layout, until the IETF's own is final — so do not expect another
-tool's PKCS#8 reader to accept a PQ key. See
+store its keys. What goes inside the PEM is the codec's choice. For ML-DSA it
+is RFC 9881's seed form, which OpenSSL 3.5 and later read; tdns reads all
+three RFC 9881 forms, and the older layout its earlier releases wrote. For the
+other PQ algorithms the layout is the codec's own, so do not expect another
+tool's PKCS#8 reader to accept those keys. See
 [Post-Quantum DNSSEC](pq-dnssec.md) for which binary links which algorithm.
 
 The public half is *not* PEM. A `.key` file holds the record in zone-file

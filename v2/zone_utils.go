@@ -14,6 +14,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -124,11 +125,36 @@ func (zd *ZoneData) adoptPersistedCopyAtFirstBind(ctx context.Context, verbose, 
 	}
 	lg.Info("adopted persisted zone copy at first bind",
 		"zone", zd.ZoneName, "file", fname, "serial", zd.IncomingSerial)
+	zd.relayCopyUnconfirmed.Store(Globals.App.Type == AppTypeAgent && !zoneMayOriginateContent(zd))
 
 	// The copy is in memory, so its serial is known and the recorded
 	// confirmation can be matched against it. Only on this path: a copy that
 	// arrives by transfer is stamped fresh by DoTransfer instead.
 	zd.restoreRefreshStateAtFirstBind()
+}
+
+// relayCopyNeedsTransfer reports whether a tdns-agent relay still serves a
+// copy no installed transfer has replaced: the one it adopted from disk at
+// first bind, or the one it wrote itself before a change ended its origination
+// (markRelayCopyIfOriginationEnded). Such a copy is replaced by a forced
+// transfer at the first usable SOA, whatever the serials say, and only a
+// transfer whose publish installed it confirms the copy.
+//
+// A relay serves what it received at the serial it received it with (#1157),
+// but a copy written by an agent from before #1157 carries a serial the agent
+// counted itself, which names none of the upstream's versions. Compared with
+// the upstream's serial it misleads every way. Ahead, DoTransfer never asks
+// for a transfer, and the relay misses every upstream change until the
+// upstream's serial passes it. Behind, an IXFR from it applies a delta to the
+// wrong base. Equal, the copy looks current, and a transfer at that serial is
+// discarded as unchanged. A forced transfer is a full one, never discarded.
+//
+// The cost is one full transfer per relayed zone after each start, also for a
+// copy that did carry the upstream's serial: nothing in a copy says which
+// agent wrote it. The caller asks only after a usable SOA: the placeholder 0
+// that comes without one is no serial, and forces nothing.
+func (zd *ZoneData) relayCopyNeedsTransfer() bool {
+	return zd.relayCopyUnconfirmed.Load()
 }
 
 func (zd *ZoneData) Refresh(ctx context.Context, verbose, debug, force bool, conf *Config) (bool, error) {
@@ -140,6 +166,10 @@ func (zd *ZoneData) Refresh(ctx context.Context, verbose, debug, force bool, con
 // than around this call.
 func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, conf *Config, gate *transferGate) (bool, error) {
 	var updated bool
+
+	// Before anything this refresh reads: a relay-copy mark made after this
+	// point must outlive the refresh (relayCopyMarks).
+	marks := zd.relayCopyMarks.Load()
 
 	// Collect dynamic RRs before refresh (they will be lost during refresh)
 	dynamicRRs := zd.CollectDynamicRRs(conf)
@@ -185,9 +215,14 @@ func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, con
 				lg.Warn("zone refresh: no primary resolved this cycle, will retry next refresh", "zone", zd.ZoneName, "unresolved", res.Unresolved)
 			}
 		}
-		do_transfer, upstream_serial, err := zd.DoTransfer(ctx, conf)
+		do_transfer, upstream_serial, usableSOA, err := zd.doTransfer(ctx, conf)
 		if err != nil {
 			return false, err
+		}
+		if usableSOA && !force && zd.relayCopyNeedsTransfer() {
+			lg.Info("relayed zone: replacing an unconfirmed copy with a full transfer",
+				"zone", zd.ZoneName, "incoming_serial", zd.IncomingSerial, "upstream_serial", upstream_serial)
+			force = true
 		}
 
 		if do_transfer || force {
@@ -196,7 +231,7 @@ func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, con
 			} else if force {
 				lg.Debug("forced retransfer regardless of SOA serial", "zone", zd.ZoneName)
 			}
-			updated, err = zd.fetchFromUpstream(ctx, verbose, debug, force, dynamicRRs, conf, gate)
+			updated, err = zd.fetchFromUpstream(ctx, verbose, debug, force, dynamicRRs, conf, gate, marks)
 			if err != nil {
 				// DEBUG: the caller's noteRefreshFailure logs the one ERROR
 				// for this refresh, with every upstream and its error.
@@ -265,6 +300,92 @@ func transferTimeout() time.Duration {
 	return defaultTransferTimeout
 }
 
+// A lost SOA probe is tried once more before the refresh gives up on it (#1010).
+//
+// Several zones refreshing at once from one listener -- a restart, a NOTIFY
+// burst, a key roll -- can send it more datagrams in a moment than its UDP
+// receive buffer holds, and the ones that do not fit are dropped without a word.
+// The prober sees a probe that is never answered; until now that failed the
+// refresh and the zone was served stale until the next one, minutes away. The
+// buffer has drained long before a second probe a few seconds later, so the
+// second probe is the cheap cure.
+//
+// The wait before the retry is short and jittered, and not the zone's SOA RETRY:
+// that is how long a failed REFRESH waits for its next try, and it still
+// applies to a probe that stays lost. The jitter keeps the probes that were lost
+// together from being sent together again.
+//
+// The price is paid only by a refresh that was going to fail anyway: a UDP
+// upstream that stays silent now takes two probe budgets and the wait to fail,
+// where it took one. That is the same worker (or, at first load, the engine
+// goroutine) for longer, by one probe budget plus the wait, per such zone.
+//
+// The policy is held behind an atomic pointer so that a test can change it while
+// refresh workers of an earlier test are still winding down.
+type probeRetryPolicy struct {
+	retries int           // extra passes over the upstreams that did not answer
+	delay   time.Duration // minimum wait before each; up to twice that is used
+}
+
+var probeRetry atomic.Pointer[probeRetryPolicy]
+
+func currentProbeRetry() probeRetryPolicy {
+	if p := probeRetry.Load(); p != nil {
+		return *p
+	}
+	return probeRetryPolicy{retries: 1, delay: time.Second}
+}
+
+// wait is the delay before a retry pass: base plus up to the same again, drawn
+// from the engine's jitter source.
+func (p probeRetryPolicy) wait() time.Duration {
+	if p.delay <= 0 {
+		return 0
+	}
+	refreshJitterMu.Lock()
+	defer refreshJitterMu.Unlock()
+	return p.delay + time.Duration(refreshJitter.Int63n(int64(p.delay)))
+}
+
+// soaProbeUnanswered reports whether a failed SOA probe is one that a second
+// try can cure: a UDP datagram that got no answer inside the probe's budget.
+//
+// Nothing else qualifies. A refused connection, a TSIG failure or a TLS failure
+// gives the same answer again, and a stream that timed out is not a lost
+// datagram: TCP retransmits for itself, so a second attempt would only make a
+// dead peer cost the refresh a second budget for nothing.
+//
+// budgetSpent is whether the probe's own deadline had passed when the exchange
+// returned. It is needed because exchangeCancellable closes the connection when
+// that deadline fires, so the read usually fails with "use of closed network
+// connection" rather than "i/o timeout" -- which says nothing by itself about
+// whether the budget ran out or the socket was shut for another reason.
+func soaProbeUnanswered(network string, err error, budgetSpent bool) bool {
+	if network != "" && !strings.HasPrefix(network, "udp") {
+		return false
+	}
+	switch refreshErrorKind(err) {
+	case "timeout":
+		return true
+	case "closed":
+		return budgetSpent
+	}
+	return false
+}
+
+// setUpstreamFailure records f, replacing an earlier entry for the same
+// upstream: a probe that was retried is ONE failure of that upstream, the later
+// attempt's, and not a line per attempt.
+func setUpstreamFailure(failures []upstreamFailure, f upstreamFailure) []upstreamFailure {
+	for i := range failures {
+		if failures[i].addr == f.addr {
+			failures[i] = f
+			return failures
+		}
+	}
+	return append(failures, f)
+}
+
 // Return shouldTransfer, new upstream serial, error
 //
 // The SOA probe iterates zd.Upstreams, advancing to the next address whenever
@@ -275,13 +396,27 @@ func transferTimeout() time.Duration {
 // A usable NOERROR+SOA from any primary is honoured (transfer decided on
 // serial). If every primary answered but none gave a usable SOA, we back off
 // quietly (no transfer, no error); only all-unreachable is a hard error.
+//
+// A pass that ends with no usable SOA, and with some upstream whose probe got no
+// answer over UDP, is followed by a second pass over just those upstreams (see
+// probeRetryPolicy). It comes after the whole first pass, so a quiet upstream
+// never holds up a healthy sibling.
 func (zd *ZoneData) DoTransfer(ctx context.Context, conf *Config) (bool, uint32, error) {
+	transfer, serial, _, err := zd.doTransfer(ctx, conf)
+	return transfer, serial, err
+}
+
+// doTransfer is DoTransfer that also reports whether a primary gave a usable
+// SOA. Without one the serial is a placeholder 0, not a serial: every primary
+// answering with an unusable rcode returns (false, 0, false, nil), and a
+// genuine SOA can carry serial 0.
+func (zd *ZoneData) doTransfer(ctx context.Context, conf *Config) (bool, uint32, bool, error) {
 	if zd == nil {
 		panic("DoTransfer: zd == nil")
 	}
 
 	if len(zd.Upstreams) == 0 {
-		return false, 0, fmt.Errorf("DoTransfer: zone %s has no upstreams configured", zd.ZoneName)
+		return false, 0, false, fmt.Errorf("DoTransfer: zone %s has no upstreams configured", zd.ZoneName)
 	}
 
 	// zd.Upstreams is mutated in place under zd.mu by the refresh engine, so
@@ -373,131 +508,169 @@ func (zd *ZoneData) DoTransfer(ctx context.Context, conf *Config) (bool, uint32,
 	// Each upstream's own error, for the one ERROR the refresh logs. lastErr
 	// keeps only the last one.
 	var failures []upstreamFailure
+	// The upstreams to probe in the pass that is running: all of them in the
+	// first, and in a retry pass only those whose probe got no answer.
+	pending := make([]int, len(plans))
 	for i := range plans {
-		p := &plans[i]
-		up, upstream := p.up, p.upstream
+		pending[i] = i
+	}
+	retry := currentProbeRetry()
+	for pass := 0; ; pass++ {
+		// Upstreams whose probe in this pass got no answer, in a way a second try
+		// can cure (soaProbeUnanswered).
+		var unanswered []int
+		for _, i := range pending {
+			p := &plans[i]
+			up, upstream := p.up, p.upstream
 
-		if p.err != nil {
-			lg.Error("DoTransfer: peer config setup failed, trying next upstream", "zone", zd.ZoneName, "upstream", upstream, "key", up.Key, "err", p.err)
-			lastErr = fmt.Errorf("%s: %w", upstream, p.err)
-			failures = append(failures, newUpstreamFailure(upstream, p.err))
-			continue
-		}
-		// Nobody is waiting for this result any more; stop walking upstreams.
-		if cerr := ctx.Err(); cerr != nil {
-			return false, 0, fmt.Errorf("DoTransfer %s: %w", zd.ZoneName, cerr)
-		}
-
-		// Fresh message per attempt: TSIG signing adds an RR with a per-attempt
-		// timestamp and this upstream's key. Stamped here, not during the
-		// snapshot above: the probes are sequential and each can block until it
-		// times out, so a timestamp taken in phase 1 could be outside the fudge
-		// window by the time a later message is sent, and the peer would answer
-		// BADTIME.
-		m := new(dns.Msg)
-		m.SetQuestion(zd.ZoneName, dns.TypeSOA)
-		if p.keyName != "" {
-			StampTsigForPeer(m, p.keyName, p.tsigAlgo)
-		}
-		c := p.client
-		// Bind the source here, in phase 2, and not in the snapshot above: for
-		// a hostname upstream the pick has to resolve it, and phase 1 does no
-		// network I/O by design -- it holds confMu, and a resolver timeout
-		// there would stall every config reload behind it.
-		if src := bindClientSrc(ctx, c, upstream, probeSrcs); src != nil {
-			lg.Debug("DoTransfer: SOA probe binding source address",
-				"zone", zd.ZoneName, "upstream", upstream, "src", src.String(),
-				"net", c.Net, "from", probeSrcTier)
-		} else if len(probeSrcs) > 0 {
-			// Not an error -- an operator naming only one family must not
-			// thereby break every upstream in the other -- but the probe then
-			// leaves from whatever the route picks, which is exactly what
-			// transfer-src is configured to prevent. Say so rather than
-			// letting it be invisible until an ACL refuses.
-			lg.Warn("DoTransfer: no configured transfer-src matches this upstream's family; probing unbound",
-				"zone", zd.ZoneName, "upstream", upstream, "configured", probeSrcs, "from", probeSrcTier)
-		}
-		// Bound THIS attempt, not the walk. miekg's default is 2s per exchange,
-		// which is tight for a slow-but-alive primary; this makes the budget
-		// explicit and configurable without letting it grow into the transfer
-		// budget. See the note on defaultProbeTimeout.
-		probeCtx, cancelProbe := context.WithTimeout(ctx, probeTimeout())
-		// exchangeCancellable, not ExchangeContext: the latter hands the context
-		// to the dial and then only tightens the socket deadlines with it -- it
-		// never watches ctx.Done() -- so a read already in flight runs to the
-		// probe budget no matter what the caller does. That was tolerable while
-		// the budget was miekg's 2s default; making it configurable (and 5s by
-		// default, so a slow-but-alive primary is not cut off) would otherwise
-		// have made every shutdown wait out an in-flight probe. This closes the
-		// connection on cancellation instead, and it honours c.Dialer, so the
-		// transfer-src binding below and the XoT client survive it (#409).
-		r, _, err := exchangeCancellable(probeCtx, c, m, upstream)
-		cancelProbe()
-		tried = append(tried, upstream)
-		if err != nil {
-			// A cancelled exchange is not a sick primary: every sibling would
-			// fail the same way. Ask the PARENT context rather than the error --
-			// the per-attempt deadline above also surfaces as DeadlineExceeded,
-			// and THAT one means "this upstream did not answer in time, try the
-			// next", which is the whole point of bounding the attempt instead of
-			// the walk. Testing errors.Is(err, DeadlineExceeded) here would
-			// abandon every remaining sibling the moment one primary went quiet.
-			if cerr := ctx.Err(); cerr != nil {
-				return false, 0, fmt.Errorf("DoTransfer %s: %w", zd.ZoneName, cerr)
-			}
-			// Transport failure (or a TSIG response-verify failure) — try the next sibling.
-			lg.Warn("DoTransfer: SOA probe failed, trying next upstream", "zone", zd.ZoneName, "upstream", upstream, "err", err)
-			// Wrapped with the address: this error becomes the zone's
-			// RefreshError, and "i/o timeout" on its own tells an operator
-			// nothing about WHICH primary is unreachable (#502).
-			lastErr = fmt.Errorf("%s: %w", upstream, err)
-			failures = append(failures, newUpstreamFailure(upstream, err))
-			continue
-		}
-		sawResponse = true
-		switch r.MsgHdr.Rcode {
-		case dns.RcodeSuccess:
-			if len(r.Answer) == 0 {
-				lg.Debug("DoTransfer: NOERROR but empty answer section, trying next upstream", "zone", zd.ZoneName, "upstream", upstream)
+			if p.err != nil {
+				lg.Error("DoTransfer: peer config setup failed, trying next upstream", "zone", zd.ZoneName, "upstream", upstream, "key", up.Key, "err", p.err)
+				lastErr = fmt.Errorf("%s: %w", upstream, p.err)
+				failures = append(failures, newUpstreamFailure(upstream, p.err))
 				continue
 			}
-			if soa, ok := r.Answer[0].(*dns.SOA); ok {
-				lg.Info("DoTransfer: serial check", "zone", zd.ZoneName, "upstream", upstream, "notify_serial", soa.Serial, "incoming_serial", zd.IncomingSerial, "current_serial", zd.CurrentSerial)
-				// A usable SOA, from either arm: this is the RFC's
-				// proof the primary is alive, and the only thing that
-				// advances the expire clock. The serial-unchanged arm
-				// matters most -- it is the case that confirms without
-				// transferring anything, and the one a nil-error test
-				// cannot tell apart from all-primaries-REFUSED.
-				//
-				// serialNewer, not `>`: SOA serials are mod-2^32 and
-				// wrap (RFC 1982). A plain comparison reads the first
-				// serial after a wrap as OLDER than the one we hold, so
-				// the secondary stops transferring and serves stale data
-				// until someone forces a retransfer. Every other serial
-				// comparison in the tree already goes through this
-				// helper; this one did not.
-				if !serialNewer(soa.Serial, zd.IncomingSerial) {
-					zd.noteSuccessfulRefresh(zd.IncomingSerial)
-					return false, soa.Serial, nil
-				}
-				zd.noteSuccessfulRefresh(zd.IncomingSerial)
-				return true, soa.Serial, nil
+			// Nobody is waiting for this result any more; stop walking upstreams.
+			if cerr := ctx.Err(); cerr != nil {
+				return false, 0, false, fmt.Errorf("DoTransfer %s: %w", zd.ZoneName, cerr)
 			}
-			// NOERROR but the first answer is not a SOA — try the next sibling.
-			continue
-		default:
-			// REFUSED / SERVFAIL / NXDOMAIN / etc. This primary will not give a
-			// usable SOA, but a sibling may (e.g. differing per-primary ACLs).
-			lg.Debug("DoTransfer: non-usable SOA rcode, trying next upstream", "zone", zd.ZoneName, "upstream", upstream, "rcode", dns.RcodeToString[r.MsgHdr.Rcode])
-			continue
+
+			// Fresh message per attempt: TSIG signing adds an RR with a per-attempt
+			// timestamp and this upstream's key. Stamped here, not during the
+			// snapshot above: the probes are sequential and each can block until it
+			// times out, so a timestamp taken in phase 1 could be outside the fudge
+			// window by the time a later message is sent, and the peer would answer
+			// BADTIME.
+			m := new(dns.Msg)
+			m.SetQuestion(zd.ZoneName, dns.TypeSOA)
+			if p.keyName != "" {
+				StampTsigForPeer(m, p.keyName, p.tsigAlgo)
+			}
+			c := p.client
+			// Bind the source here, in phase 2, and not in the snapshot above: for
+			// a hostname upstream the pick has to resolve it, and phase 1 does no
+			// network I/O by design -- it holds confMu, and a resolver timeout
+			// there would stall every config reload behind it.
+			if src := bindClientSrc(ctx, c, upstream, probeSrcs); src != nil {
+				lg.Debug("DoTransfer: SOA probe binding source address",
+					"zone", zd.ZoneName, "upstream", upstream, "src", src.String(),
+					"net", c.Net, "from", probeSrcTier)
+			} else if len(probeSrcs) > 0 {
+				// Not an error -- an operator naming only one family must not
+				// thereby break every upstream in the other -- but the probe then
+				// leaves from whatever the route picks, which is exactly what
+				// transfer-src is configured to prevent. Say so rather than
+				// letting it be invisible until an ACL refuses.
+				lg.Warn("DoTransfer: no configured transfer-src matches this upstream's family; probing unbound",
+					"zone", zd.ZoneName, "upstream", upstream, "configured", probeSrcs, "from", probeSrcTier)
+			}
+			// Bound THIS attempt, not the walk. miekg's default is 2s per exchange,
+			// which is tight for a slow-but-alive primary; this makes the budget
+			// explicit and configurable without letting it grow into the transfer
+			// budget. See the note on defaultProbeTimeout.
+			probeCtx, cancelProbe := context.WithTimeout(ctx, probeTimeout())
+			// exchangeCancellable, not ExchangeContext: the latter hands the context
+			// to the dial and then only tightens the socket deadlines with it -- it
+			// never watches ctx.Done() -- so a read already in flight runs to the
+			// probe budget no matter what the caller does. That was tolerable while
+			// the budget was miekg's 2s default; making it configurable (and 5s by
+			// default, so a slow-but-alive primary is not cut off) would otherwise
+			// have made every shutdown wait out an in-flight probe. This closes the
+			// connection on cancellation instead, and it honours c.Dialer, so the
+			// transfer-src binding below and the XoT client survive it (#409).
+			r, _, err := exchangeCancellable(probeCtx, c, m, upstream)
+			// Read before cancelProbe, which ends the context whatever happened.
+			budgetSpent := errors.Is(probeCtx.Err(), context.DeadlineExceeded)
+			cancelProbe()
+			// Once per upstream, not once per attempt: it is the list of who was
+			// asked, in the error an operator reads.
+			if pass == 0 {
+				tried = append(tried, upstream)
+			}
+			if err != nil {
+				// A cancelled exchange is not a sick primary: every sibling would
+				// fail the same way. Ask the PARENT context rather than the error --
+				// the per-attempt deadline above also surfaces as DeadlineExceeded,
+				// and THAT one means "this upstream did not answer in time, try the
+				// next", which is the whole point of bounding the attempt instead of
+				// the walk. Testing errors.Is(err, DeadlineExceeded) here would
+				// abandon every remaining sibling the moment one primary went quiet.
+				if cerr := ctx.Err(); cerr != nil {
+					return false, 0, false, fmt.Errorf("DoTransfer %s: %w", zd.ZoneName, cerr)
+				}
+				// Transport failure (or a TSIG response-verify failure) — try the next sibling.
+				lg.Warn("DoTransfer: SOA probe failed, trying next upstream", "zone", zd.ZoneName, "upstream", upstream, "err", err)
+				// Wrapped with the address: this error becomes the zone's
+				// RefreshError, and "i/o timeout" on its own tells an operator
+				// nothing about WHICH primary is unreachable (#502).
+				lastErr = fmt.Errorf("%s: %w", upstream, err)
+				failures = setUpstreamFailure(failures, newUpstreamFailure(upstream, err))
+				if soaProbeUnanswered(c.Net, err, budgetSpent) {
+					unanswered = append(unanswered, i)
+				}
+				continue
+			}
+			sawResponse = true
+			switch r.MsgHdr.Rcode {
+			case dns.RcodeSuccess:
+				if len(r.Answer) == 0 {
+					lg.Debug("DoTransfer: NOERROR but empty answer section, trying next upstream", "zone", zd.ZoneName, "upstream", upstream)
+					continue
+				}
+				if soa, ok := r.Answer[0].(*dns.SOA); ok {
+					lg.Info("DoTransfer: serial check", "zone", zd.ZoneName, "upstream", upstream, "notify_serial", soa.Serial, "incoming_serial", zd.IncomingSerial, "current_serial", zd.CurrentSerial)
+					// A usable SOA, from either arm: this is the RFC's
+					// proof the primary is alive, and the only thing that
+					// advances the expire clock. The serial-unchanged arm
+					// matters most -- it is the case that confirms without
+					// transferring anything, and the one a nil-error test
+					// cannot tell apart from all-primaries-REFUSED.
+					//
+					// serialNewer, not `>`: SOA serials are mod-2^32 and
+					// wrap (RFC 1982). A plain comparison reads the first
+					// serial after a wrap as OLDER than the one we hold, so
+					// the secondary stops transferring and serves stale data
+					// until someone forces a retransfer. Every other serial
+					// comparison in the tree already goes through this
+					// helper; this one did not.
+					if !serialNewer(soa.Serial, zd.IncomingSerial) {
+						zd.noteSuccessfulRefresh(zd.IncomingSerial)
+						return false, soa.Serial, true, nil
+					}
+					zd.noteSuccessfulRefresh(zd.IncomingSerial)
+					return true, soa.Serial, true, nil
+				}
+				// NOERROR but the first answer is not a SOA — try the next sibling.
+				continue
+			default:
+				// REFUSED / SERVFAIL / NXDOMAIN / etc. This primary will not give a
+				// usable SOA, but a sibling may (e.g. differing per-primary ACLs).
+				lg.Debug("DoTransfer: non-usable SOA rcode, trying next upstream", "zone", zd.ZoneName, "upstream", upstream, "rcode", dns.RcodeToString[r.MsgHdr.Rcode])
+				continue
+			}
 		}
+
+		// Only a pass that found no usable SOA gets here (one that did returned),
+		// so this is the point to ask whether a lost probe is worth another try.
+		if len(unanswered) == 0 || pass >= retry.retries {
+			break
+		}
+		delay := retry.wait()
+		lg.Info("DoTransfer: SOA probe got no answer, retrying", "zone", zd.ZoneName,
+			"upstreams", len(unanswered), "attempt", pass+2, "delay", delay.Round(time.Millisecond))
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return false, 0, false, fmt.Errorf("DoTransfer %s: %w", zd.ZoneName, ctx.Err())
+		}
+		pending = unanswered
 	}
 
 	if sawResponse {
 		// At least one primary answered, but none gave a usable SOA (e.g. all
 		// REFUSED). Back off quietly — no transfer this cycle, not an error.
-		return false, 0, nil
+		return false, 0, false, nil
 	}
 	// No primary was even reachable.
 	//
@@ -510,7 +683,7 @@ func (zd *ZoneData) DoTransfer(ctx context.Context, conf *Config) (bool, uint32,
 	// refresh, and it names every upstream with its own error.
 	lg.Debug("DoTransfer: SOA probe failed on all upstreams (unreachable)", "zone", zd.ZoneName,
 		"count", len(upstreams), "upstreams", strings.Join(tried, ", "), "err", lastErr)
-	return false, 0, &upstreamsFailedError{stage: refreshStageProbe, failures: failures,
+	return false, 0, false, &upstreamsFailedError{stage: refreshStageProbe, failures: failures,
 		err: fmt.Errorf("SOA probe of %s failed: no response from any of %d upstream(s) [%s]: %w",
 			zd.ZoneName, len(upstreams), strings.Join(tried, ", "), lastErr)}
 }
@@ -817,6 +990,11 @@ func (zd *ZoneData) FetchFromFile(ctx context.Context, verbose, debug, force boo
 		lg.Error("could not apply the refreshed zone; nothing was published", "zone", zd.ZoneName, "err", err)
 		return false, err
 	}
+	// What the file holds at the transport signal's owners, for the record
+	// of what the pass stored there: from the zone data parsed from the
+	// file, before the refresh added anything to it, and only while the file
+	// read (st) is still the one in place.
+	zd.noteZoneFileAdopted(new_zd.Data, st)
 	if firstLoad {
 		zd.postRefreshOwed = true
 	}
@@ -962,10 +1140,15 @@ func shouldDiscardUnchangedTransfer(incomingSerial, currentSerial uint32, force 
 // deployment this is for. The delta's signatures are not adopted because the
 // apply never succeeds when they appear, not because a later pass discards
 // them.
+//
+// Nor from a relay copy that is still unconfirmed (relayCopyNeedsTransfer):
+// its serial need not name its content, and a delta from that serial would be
+// applied to the wrong base. A full transfer replaces it instead.
 func (zd *ZoneData) shouldRequestIxfr(force bool) bool {
 	return zd.requestIxfr() &&
 		zd.IncomingSerial != 0 &&
 		zd.publishedSnapshot() != nil &&
+		!zd.relayCopyUnconfirmed.Load() &&
 		!force
 }
 
@@ -1076,11 +1259,12 @@ func (zd *ZoneData) gateZonemdUnlessAlreadyGated(ctx context.Context, newZd *Zon
 // from our own serial would answer with a single SOA rather than the zone the
 // operator asked for.
 func (zd *ZoneData) FetchFromUpstream(ctx context.Context, verbose, debug, force bool, dynamicRRs []*core.RRset, conf *Config) (bool, error) {
-	return zd.fetchFromUpstream(ctx, verbose, debug, force, dynamicRRs, conf, nil)
+	return zd.fetchFromUpstream(ctx, verbose, debug, force, dynamicRRs, conf, nil, zd.relayCopyMarks.Load())
 }
 
-// fetchFromUpstream is FetchFromUpstream with the pool's transfer gate.
-func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force bool, dynamicRRs []*core.RRset, conf *Config, gate *transferGate) (bool, error) {
+// fetchFromUpstream is FetchFromUpstream with the pool's transfer gate. marks
+// is relayCopyMarks when the caller's refresh began.
+func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force bool, dynamicRRs []*core.RRset, conf *Config, gate *transferGate, marks uint64) (bool, error) {
 
 	if len(zd.Upstreams) == 0 {
 		return false, fmt.Errorf("FetchFromUpstream: zone %s has no upstreams configured", zd.ZoneName)
@@ -1251,6 +1435,7 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 	// Publish replacement: working set from transferred data + dynamic RRs.
 	zd.mu.Lock()
 	firstLoad := zd.FirstZoneLoad
+	before := zd.snapshot.Load()
 	if err := zd.applyRefreshReplacementLocked(&new_zd, dynamicRRs, firstLoad, false); err != nil {
 		zd.mu.Unlock()
 		// Nothing was published: the zone serves what it did before, so its
@@ -1263,6 +1448,16 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 			lg.Error("could not apply the refreshed zone; nothing was published", "zone", zd.ZoneName, "err", err)
 		}
 		return false, err
+	}
+	// A nil return does not mean the transfer is served: the publish can drop
+	// the replacement (the zone is no longer live) or refuse it, and the zone
+	// then serves its previous copy. Only an installed snapshot confirms a
+	// relay copy (relayCopyNeedsTransfer); until then every refresh forces a
+	// full transfer again. Nor does a refresh that began before the last mark:
+	// it may have applied an IXFR to the zone's own copy, or restored dynamic
+	// records collected under the options that ended (relayCopyMarks).
+	if zd.snapshot.Load() != before && zd.relayCopyMarks.Load() == marks {
+		zd.relayCopyUnconfirmed.Store(false)
 	}
 	if firstLoad {
 		zd.postRefreshOwed = true
@@ -1432,9 +1627,14 @@ func (zd *ZoneData) WriteZone(tosource bool, force bool) (string, error) {
 				lg.Error("zone written to file but its persisted deltas could not be dropped;"+
 					" a restart will replay changes the file already contains",
 					"zone", zd.ZoneName, "file", fname, "error", derr)
-			} else if n > 0 {
-				lg.Info("zone written to file; persisted deltas dropped",
-					"zone", zd.ZoneName, "file", fname, "rows", n)
+			} else {
+				// The signals of the pass's those deltas carried are in the
+				// file now, which the record keeps (noteZoneFileWritten).
+				zd.noteJournalDropped(wroteSerial)
+				if n > 0 {
+					lg.Info("zone written to file; persisted deltas dropped",
+						"zone", zd.ZoneName, "file", fname, "rows", n)
+				}
 			}
 		}
 	}
@@ -1917,8 +2117,7 @@ func RegisterMultiProviderAgentAppType(t AppType) { multiProviderAgentAppTypes[t
 func multiProviderAgentApp(t AppType) bool { return multiProviderAgentAppTypes[t] }
 
 func (zd *ZoneData) SetupZoneSync(delsyncq chan<- DelegationSyncRequest) error {
-	wantsSync := zd.Options[OptChildSync] || zd.Options[OptParentSync] || zd.Options[OptParentSyncProxy] ||
-		zd.Options[OptChildSyncProxy]
+	wantsSync := wantsZoneSyncSetup(zd.Options)
 
 	// Dynamic parentsync=agent detection removed — handled by tdns-mp
 	// MPPostRefresh (hsync_utils.go) and OnFirstLoad (start_agent.go).
@@ -1970,11 +2169,11 @@ func (zd *ZoneData) SetupZoneSync(delsyncq chan<- DelegationSyncRequest) error {
 		zd.seedDelegationStore()
 
 		// A childsync-proxy publishes nothing into its OWN copy of the zone.
-		// That copy is replaced by the next transfer, and
-		// zoneMayOriginateContent is true for tdns-agent by design, so no
-		// gate below would stop the update: it would be applied and silently
-		// lost (design §3.1). The advertisement, receiver key included,
-		// reaches the parent primary through the proxy reconciler (§5.3).
+		// That copy is replaced by the next transfer, so an update applied
+		// here would be silently lost (design §3.1); and such a zone does not
+		// originate content (childUpdatesLeaveTheZone), so the updater would
+		// refuse it. The advertisement, receiver key included, reaches the
+		// parent primary through the proxy reconciler (§5.3).
 		if zd.Options[OptChildSyncProxy] {
 			lg.Debug("SetupZoneSync: childsync-proxy zone; the advertisement is reconciled towards the parent primary, not published here",
 				"zone", zd.ZoneName)
@@ -2204,30 +2403,18 @@ func (zd *ZoneData) CollectDynamicRRs(conf *Config) []*core.RRset {
 	// which does not include server-synthesized _dns.<ns> signals; carry them
 	// over so they survive until the transport signal pass regenerates them. (The
 	// synthesized-fallback map is carried separately in applyRefreshReplacementLocked.)
+	// Only an SVCB RRset the pass itself stored is carried: an operator's RRset
+	// at _dns.<ns> is in the fresh data, and carrying the old copy would merge
+	// it back over the operator's edit (design 2026-11-14 section 5).
 	if zd.addsTransportSignal() {
 		snap := zd.publishedSnapshot()
 		if snap == nil {
 			return dynamicRRs
 		}
+		dynamicRRs = append(dynamicRRs, zd.carriedSignalSVCBs(snap, zd.refreshCarriesSignal)...)
 		for owner, od := range snap.Data {
 			if od == nil || !strings.HasPrefix(owner, "_dns.") {
 				continue
-			}
-			if svcbRRset, exists := od.RRtypes.Get(dns.TypeSVCB); exists && len(svcbRRset.RRs) > 0 {
-				svcbClone := &core.RRset{
-					Name:   owner,
-					Class:  dns.ClassINET,
-					RRtype: dns.TypeSVCB,
-					RRs:    make([]dns.RR, len(svcbRRset.RRs)),
-					RRSIGs: make([]dns.RR, len(svcbRRset.RRSIGs)),
-				}
-				for i, rr := range svcbRRset.RRs {
-					svcbClone.RRs[i] = dns.Copy(rr)
-				}
-				for i, rr := range svcbRRset.RRSIGs {
-					svcbClone.RRSIGs[i] = dns.Copy(rr)
-				}
-				dynamicRRs = append(dynamicRRs, svcbClone)
 			}
 			if tsyncRRset, exists := od.RRtypes.Get(core.TypeTSYNC); exists && len(tsyncRRset.RRs) > 0 {
 				tsyncClone := &core.RRset{
@@ -2251,9 +2438,98 @@ func (zd *ZoneData) CollectDynamicRRs(conf *Config) []*core.RRset {
 	return dynamicRRs
 }
 
+// carriedSignalSVCBs is the transport signal a refresh carries over from
+// snap: a copy of each SVCB RRset at a _dns. owner that carries carries
+// (refreshCarriesSignal when CollectDynamicRRs collects, signalCarryNowLocked's
+// rule when it takes them again).
+func (zd *ZoneData) carriedSignalSVCBs(snap *zoneSnapshot, carries func(owner string, rrs []dns.RR) bool) []*core.RRset {
+	if snap == nil {
+		return nil
+	}
+	var out []*core.RRset
+	for owner, od := range snap.Data {
+		if od == nil || !strings.HasPrefix(owner, "_dns.") {
+			continue
+		}
+		svcbRRset, exists := od.RRtypes.Get(dns.TypeSVCB)
+		if !exists || len(svcbRRset.RRs) == 0 || !carries(owner, svcbRRset.RRs) {
+			continue
+		}
+		svcbClone := &core.RRset{
+			Name:   owner,
+			Class:  dns.ClassINET,
+			RRtype: dns.TypeSVCB,
+			RRs:    make([]dns.RR, len(svcbRRset.RRs)),
+			RRSIGs: make([]dns.RR, len(svcbRRset.RRSIGs)),
+		}
+		for i, rr := range svcbRRset.RRs {
+			svcbClone.RRs[i] = dns.Copy(rr)
+		}
+		for i, rr := range svcbRRset.RRSIGs {
+			svcbClone.RRSIGs[i] = dns.Copy(rr)
+		}
+		out = append(out, svcbClone)
+	}
+	return out
+}
+
+// signalCarryNowLocked replaces the transport signal CollectDynamicRRs
+// collected with what the published zone holds now. CollectDynamicRRs runs
+// before the refresh fetches, outside zd.mu, and the signal pass may run in
+// between: a signal it withdrew would be put back, and one it stored or
+// replaced would be lost or replaced by the old one (CodeRabbit on #1118).
+// Here, under zd.mu and before the replacement is published, the published
+// snapshot is the zone the pass last published. The SVCB RRsets collected
+// are all the signal's (CollectDynamicRRs, section 3), and they are taken
+// again only where CollectDynamicRRs would take them: an RRset the record
+// knows for the pass's. When the record cannot be read now, an RRset is
+// taken again only if collection took the same one, on what it knew then.
+// Carrying it on the failed read alone, as collection does, would carry an
+// RRset collection had found to be the operator's, and one the fresh data
+// no longer holds would come back (CodeRabbit on #1145). When the zone no
+// longer carries the signal, as an option change since collection can
+// make it, none of the SVCB RRsets collected is carried: one the pass has
+// withdrawn since would come back (CodeRabbit on #1145). The carried SVCB
+// RRsets go ahead of the other dynamic RRsets, in the order
+// CollectDynamicRRs collects them, so that only the fresh data at an owner
+// keeps one out (repopulateWorkingSetLocked), not another RRset carried
+// there (CodeRabbit on #1145). Caller holds zd.mu.
+func (zd *ZoneData) signalCarryNowLocked(dynamicRRs []*core.RRset) []*core.RRset {
+	carries := zd.KeyDB != nil && zd.addsTransportSignal() &&
+		(zd.Options[OptAllowUpdates] || zd.Options[OptOnlineSigning] || zd.Options[OptInlineSigning])
+	out := make([]*core.RRset, 0, len(dynamicRRs))
+	collected := map[string]string{}
+	for _, rs := range dynamicRRs {
+		if rs == nil || rs.RRtype != dns.TypeSVCB {
+			out = append(out, rs)
+		} else if len(rs.RRs) > 0 {
+			collected[core.CanonicalizeName(rs.Name)] = signalDigest(rs.RRs)
+		}
+	}
+	if !carries {
+		return out
+	}
+	again := func(owner string, rrs []dns.RR) bool {
+		own, err := zd.signalStoredByPass(owner, rrs)
+		if err == nil {
+			return own
+		}
+		if d, ok := collected[core.CanonicalizeName(owner)]; ok && d == signalDigest(rrs) {
+			lgDns.Warn("refresh: could not read the record of what the pass stored at the owner; its SVCB RRset is carried, as it was when the refresh collected it",
+				"zone", zd.ZoneName, "owner", owner, "error", err)
+			return true
+		}
+		lgDns.Warn("refresh: could not read the record of what the pass stored at the owner; its SVCB RRset, which the refresh did not collect, is not carried",
+			"zone", zd.ZoneName, "owner", owner, "error", err)
+		return false
+	}
+	return append(zd.carriedSignalSVCBs(zd.publishedSnapshot(), again), out...)
+}
+
 // repopulateWorkingSetLocked merges dynamic RRsets into the working set.
 // Caller must hold zd.mu and have initialized zd.workingSet.
 func (zd *ZoneData) repopulateWorkingSetLocked(dynamicRRs []*core.RRset) {
+	dynamicRRs = zd.signalCarryNowLocked(dynamicRRs)
 	if len(dynamicRRs) == 0 {
 		return
 	}
@@ -2273,6 +2549,18 @@ func (zd *ZoneData) repopulateWorkingSetLocked(dynamicRRs []*core.RRset) {
 		}
 
 		existing, exists := owner.RRtypes.Get(rrset.RRtype)
+		if rrset.RRtype == dns.TypeSVCB && ownerRRsetCount(owner) > 0 {
+			// The only SVCB RRsets carried are the transport signal's
+			// (CollectDynamicRRs, section 3). Records already in the fresh
+			// data at that owner, of any type, are the operator's: the
+			// carried copy is dropped, not merged into an SVCB RRset there
+			// (design 2026-11-14 section 5) nor set beside a CNAME (RFC 1034
+			// section 3.6.2), and the start-up pass leaves the operator's
+			// records alone.
+			lg.Debug("RepopulateDynamicRRs: the fresh data holds records at the signal owner; not carrying the old signal over them",
+				"owner", rrset.Name, "zone", zd.ZoneName)
+			continue
+		}
 		if exists {
 			// Get returns an RRset whose RRs slice shares the published
 			// snapshot's backing array; copy it before appending so a
@@ -2399,8 +2687,8 @@ func reloadWouldLoseChanges(zd *ZoneData) bool {
 	if !dirty {
 		return false
 	}
-	// After the unlock: JournalActive takes the config lock, and there is no
-	// reason to hold two.
+	// After the unlock: the switch is a lock-free read, and nothing below
+	// needs zd.mu.
 	return zd.KeyDB == nil || !JournalActive()
 }
 

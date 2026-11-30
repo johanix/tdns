@@ -761,6 +761,10 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 	// runs a few INSERTs in one transaction and calls nothing back. So the cost
 	// here is latency, not deadlock, and latency is the cheaper thing to pay
 	// for durability.
+	// The _dns. owners whose SVCB RRset the delta journalled below changes,
+	// for the record of what the transport signal pass stored: a restart
+	// replays what the journal holds there (noteSignalsJournaled).
+	var journaledSignalOwners []string
 	if zd.wsPersistDelta {
 		zd.wsPersistDelta = false
 		// The kill-switch (journal: active: false). Checked HERE, at the single
@@ -861,6 +865,7 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 						"to_serial", serial, "error", err)
 					return
 				}
+				journaledSignalOwners = signalOwnersInDelta(removed, added)
 			}
 		}
 	}
@@ -881,6 +886,9 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 	snap := zd.buildSnapshotLocked(serial, data, zd.wsSignalSynth)
 	snap.prepareDenialIndex()
 	zd.snapshot.Store(snap)
+	if len(journaledSignalOwners) > 0 {
+		zd.noteSignalsJournaled(journaledSignalOwners, snap, serial)
+	}
 
 	zd.workingSet = nil
 	zd.wsFromReplacement = false
@@ -920,7 +928,7 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 // about a version we would then REFUSE to transfer only burns the downstream's
 // retry budget, and first load publishes exactly such a version: the load path
 // publishes before InstallInitialSnapshot marks the zone Ready, and a downstream
-// acting on that notification is refused on status.
+// acting on that notification is refused because the zone is not Ready.
 //
 // The hand-off is a NON-BLOCKING send to the Notifier, replacing the inline
 // NotifyDownstreams loop that used to run here (deleted with the refresh
@@ -982,8 +990,15 @@ func (zd *ZoneData) notifyIfServableLocked(snap *zoneSnapshot) {
 // snapshotIsServableLocked reports whether a downstream could take this
 // snapshot. The two gates are ZoneTransferOut's, for its reasons: the zone must
 // be Ready, and a zone configured to be signed must not be offering an unsigned
-// apex SOA. Keeping the predicates identical is the point -- what we notify
-// about and what we will hand over have to be the same set of versions.
+// apex SOA. What we notify about and what we will hand over should be the same
+// set of versions.
+//
+// They are not quite: ZoneTransferOut also refuses a zone in a service-impacting
+// error and a secondary past SOA EXPIRE, states of the zone at the moment of
+// asking that are not asked here (HasExpired takes its own locks and cannot be
+// called with zd.mu held). A publish in either state can therefore notify a
+// version the transfer then refuses, which costs the downstream one retry and
+// never a wrong answer.
 func (zd *ZoneData) snapshotIsServableLocked(snap *zoneSnapshot) bool {
 	return zd.Ready && zd.snapshotContentIsServableLocked(snap)
 }

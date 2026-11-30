@@ -142,16 +142,15 @@ func TestReloadImrEngineFromFile_NoBlock(t *testing.T) {
 	}
 }
 
-// runningImr returns a resolver with one forward zone, as if it had booted
-// from bootConf.
+// runningImr returns a resolver with one forward zone, ".", booted from boot
+// with that forward in it. The forward goes into the boot config too: whether
+// the root is forwarded decides the default trust anchor, and a boot config
+// without it would differ from a reloaded file that has it. With the root
+// forwarded, NewImr does not prime.
 func runningImr(t *testing.T, boot ImrEngineConf) *Imr {
 	t.Helper()
-	imr := newReloadTestImr(t)
-	imr.bootConf = boot
-	if _, err := imr.ReloadZones(nil, []ImrForwardConf{fwdConf(".", "192.0.2.1", 0)}); err != nil {
-		t.Fatalf("seeding the running forward table: %v", err)
-	}
-	return imr
+	boot.Forward = []ImrForwardConf{fwdConf(".", "192.0.2.1", 0)}
+	return newForwardTestImrWith(t, boot, ImrOptions{})
 }
 
 // TestApplyImrEngineReload_RejectsUnknownKey twins the SIGHUP test through the
@@ -254,7 +253,7 @@ func bootImrFromFile(t *testing.T, body string) *Config {
 		t.Fatalf("decodeConfigMap: %v", err)
 	}
 	conf.Internal.ServerErrors = NewServerErrorRegistry()
-	if err := conf.InitImrEngine(context.Background(), true); err != nil {
+	if err := conf.InitImrEngine(context.Background()); err != nil {
 		t.Fatalf("InitImrEngine: %v", err)
 	}
 	return conf

@@ -8,6 +8,7 @@ replace (
 	github.com/johanix/tdns/v2/cache => ../cache
 	github.com/johanix/tdns/v2/core => ../core
 	github.com/johanix/tdns/v2/edns0 => ../edns0
+	github.com/johanix/tdns/v2/imr => ../imr
 )
 
 replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6
@@ -30,11 +31,12 @@ require (
 	github.com/gookit/goutil v0.6.15 // indirect
 	github.com/gorilla/mux v1.8.1 // indirect
 	github.com/hashicorp/hcl v1.0.0 // indirect
-	github.com/johanix/dnssec-algorithms v0.0.0-20260916121050-4d74f086374b // indirect
+	github.com/johanix/dnssec-algorithms v0.0.0-20261111143226-7198849ded4b // indirect
 	github.com/johanix/tdns/v2/algorithms v0.0.0-00010101000000-000000000000 // indirect
 	github.com/johanix/tdns/v2/cache v0.0.0-00010101000000-000000000000 // indirect
 	github.com/johanix/tdns/v2/core v0.0.0-00010101000000-000000000000 // indirect
 	github.com/johanix/tdns/v2/edns0 v0.0.0-00010101000000-000000000000 // indirect
+	github.com/johanix/tdns/v2/imr v0.0.0-00010101000000-000000000000 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/mattn/go-sqlite3 v1.14.52 // indirect

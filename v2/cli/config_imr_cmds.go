@@ -25,17 +25,26 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 )
 
-// NewImrConfigCmd builds the `imr config` command group. tdns-imr has no
-// zone/tsig/keystore state, so this group carries check, mwe and status
-// (unlike auth's config group, which also has reload*).
+// NewImrConfigCmd builds the `imr config` command group: check, mwe, reload
+// and status. tdns-imr has no zone or TSIG state, so it has no reload-zones
+// or reload-tsig.
 func NewImrConfigCmd() *cobra.Command {
+	return NewImrConfigCmdFor("imr")
+}
+
+// NewImrConfigCmdFor is NewImrConfigCmd for a given instance: role is the key
+// GetApiClient resolves, "imr" for the canonical tdns-imr and the instance's
+// own name for an extra one. check and status talk to THAT daemon, and check
+// reads that instance's config-file by default.
+func NewImrConfigCmdFor(role string) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "config",
 		Short: "Validate or generate a tdns-imr configuration",
 	}
-	c.AddCommand(newImrConfigCheckCmd())
-	c.AddCommand(newImrConfigMweCmd())
-	c.AddCommand(newImrConfigStatusCmd())
+	c.AddCommand(newImrConfigCheckCmd(role))
+	c.AddCommand(newImrConfigMweCmd(role))
+	c.AddCommand(newConfigReloadCmd(role))
+	c.AddCommand(newImrConfigStatusCmd(role))
 	return c
 }
 
@@ -43,7 +52,7 @@ func NewImrConfigCmd() *cobra.Command {
 // imr config status
 // ---------------------------------------------------------------------------
 
-func newImrConfigStatusCmd() *cobra.Command {
+func newImrConfigStatusCmd(role string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Report the running tdns-imr daemon's status, including priming and forward upstreams",
@@ -53,7 +62,7 @@ and how, and the configured stub and forward zones with per-upstream
 reachability (fed by the startup probe and live queries), plus the
 process's descriptor and goroutine counts (tdns#443).`,
 		Run: func(cmd *cobra.Command, args []string) {
-			resp, err := fetchImrStatus()
+			resp, err := fetchImrStatus(role)
 			if err != nil {
 				fmt.Printf("Error: %v\n", err)
 				os.Exit(1)
@@ -62,24 +71,38 @@ process's descriptor and goroutine counts (tdns#443).`,
 				fmt.Printf("Error from %s: %s\n", resp.AppName, resp.ErrorMsg)
 				os.Exit(1)
 			}
-			fmt.Println(resp.Msg)
-			if len(resp.ServerErrors) > 0 {
-				fmt.Printf("Active errors:\n")
-				for _, e := range resp.ServerErrors {
-					fmt.Printf("  [%s/%s] %s\n", e.Category, e.Subtype, e.Message)
-				}
-			}
-			// Proc renders BEFORE the nil-Imr return: a daemon whose IMR
-			// init failed (the Upstream/ImrPriming husk) is precisely a
-			// moment to look at process resources, not to hide them.
-			renderProcStatus(resp.Proc)
-			if resp.Imr == nil {
-				fmt.Println("IMR: no resolver state reported (engine not running)")
-				return
-			}
-			renderImrStatus(resp.Imr)
+			printImrConfigStatus(resp)
 		},
 	}
+}
+
+// printImrConfigStatus prints a tdns-imr daemon's `config status` reply.
+func printImrConfigStatus(resp tdns.ConfigResponse) {
+	fmt.Println(resp.Msg)
+	if len(resp.ServerErrors) > 0 {
+		fmt.Printf("Active errors:\n")
+		for _, e := range resp.ServerErrors {
+			fmt.Printf("  [%s/%s] %s\n", e.Category, e.Subtype, e.Message)
+		}
+	}
+	if line := apiSocketStatusLine(resp); line != "" {
+		fmt.Println(line)
+	}
+	// As in the auth printer: listeners not started for want of a
+	// certificate, and those that failed (not bound, or the server
+	// stopped).
+	printApiTCPNotStarted(resp.ApiTCPNotStarted, resp.ApiTCPNoCert)
+	printApiTCPFailed(resp.ApiTCPFailed)
+	// Proc renders BEFORE the nil-Imr return: a daemon whose IMR
+	// init failed (the Upstream/ImrPriming husk) is precisely a
+	// moment to look at process resources, not to hide them.
+	renderProcStatus(resp.Proc)
+	printAccessStatus(resp.Access)
+	if resp.Imr == nil {
+		fmt.Println("IMR: no resolver state reported (engine not running)")
+		return
+	}
+	renderImrStatus(resp.Imr)
 }
 
 func init() {
@@ -90,7 +113,7 @@ func init() {
 // imr config check
 // ---------------------------------------------------------------------------
 
-func newImrConfigCheckCmd() *cobra.Command {
+func newImrConfigCheckCmd(role string) *cobra.Command {
 	var (
 		serverConfig string
 		offline      bool
@@ -103,8 +126,8 @@ consistency, and (unless --offline) check that the daemon is reachable and its
 apiserver matches the file.
 
 tdns-imr exposes no GET /config/paths endpoint, so the target file is the
-positional arg / --serverconfig, else the compiled-in default
-(/etc/tdns/tdns-imr.yaml).
+positional arg / --serverconfig, else the config-file: recorded for this daemon
+in the CLI config, else the compiled-in default (/etc/tdns/tdns-imr.yaml).
 
 Exit status is non-zero if any check FAILs (WARNs do not fail the run).`,
 		Args: cobra.MaximumNArgs(1),
@@ -112,15 +135,15 @@ Exit status is non-zero if any check FAILs (WARNs do not fail the run).`,
 			if len(args) == 1 && serverConfig == "" {
 				serverConfig = args[0]
 			}
-			runImrConfigCheck(serverConfig, offline)
+			runImrConfigCheck(role, serverConfig, offline)
 		},
 	}
-	c.Flags().StringVar(&serverConfig, "serverconfig", "", "path to the tdns-imr config file to check (default: /etc/tdns/tdns-imr.yaml)")
+	c.Flags().StringVar(&serverConfig, "serverconfig", "", "path to the tdns-imr config file to check (default: this daemon's config-file:, else /etc/tdns/tdns-imr.yaml)")
 	c.Flags().BoolVar(&offline, "offline", false, "do not contact the daemon; run static checks only")
 	return c
 }
 
-func runImrConfigCheck(explicitPath string, offline bool) {
+func runImrConfigCheck(role, explicitPath string, offline bool) {
 	tdns.SetSubsystemLevel("config", slog.LevelError)
 	rep := newCCReport()
 
@@ -129,7 +152,7 @@ func runImrConfigCheck(explicitPath string, offline bool) {
 	online := !offline
 	var status tdns.ConfigResponse
 	if online {
-		if s, err := fetchImrStatus(); err == nil {
+		if s, err := fetchImrStatus(role); err == nil {
 			status = s
 		} else {
 			online = false
@@ -141,7 +164,8 @@ func runImrConfigCheck(explicitPath string, offline bool) {
 
 	cfgPath := explicitPath
 	if cfgPath == "" {
-		cfgPath = tdns.DefaultImrCfgFile
+		// The entry's config-file: if it has one, else tdns-imr's default.
+		cfgPath = defaultCfgFileForRole(role)
 	}
 	cfgPath = absClean(cfgPath)
 
@@ -168,11 +192,14 @@ func runImrConfigCheck(explicitPath string, offline bool) {
 		rep.warn("Config file", "decode",
 			fmt.Sprintf("could not fully decode config into structs: %v", err), "")
 	}
+	// The access file, the socket the daemon serves and its API certificate
+	// (looked for, not written), as ParseConfig fills them in.
+	applyDaemonDefaults(v, &cfg, cfgPath)
 
 	checkImrEngine(&cfg, rep)
 	checkImrTrustAnchors(&cfg, rep)
 	checkImrApiServer(&cfg, v, rep)
-	checkApiServerCorrelation("imr", &cfg, rep)
+	checkApiServerCorrelation(role, &cfg, rep)
 
 	if online {
 		correlateImrApiServer(&cfg, status, rep)
@@ -258,60 +285,74 @@ func checkImrEngine(cfg *tdns.Config, rep *ccReport) {
 	}
 }
 
-// checkImrTrustAnchors flags the classic imr footgun: DNSSEC validation is on
-// by default, but if no trust anchor is configured the resolver validates
-// against an empty anchor set and returns SERVFAIL/bogus for everything.
+// checkImrTrustAnchors says which trust anchor the resolver will use. With
+// none configured it uses the compiled-in IANA root anchor: at once with the
+// compiled-in root hints and the root neither forwarded nor stubbed, and with
+// anything else (a hints file, a forward or a stub for ".") if the keys the
+// root serves match it, which the resolver finds out at start. A private root
+// does not match, and the resolver then has no anchor and validates nothing
+// (every answer Indeterminate). A check cannot tell which root it is, so it
+// warns: validation is on by default.
 func checkImrTrustAnchors(cfg *tdns.Config, rep *ccReport) {
 	const g = "Trust anchors"
-	hasAnchor := cfg.Imr.TrustAnchorDS != "" || cfg.Imr.TrustAnchorDNSKEY != "" || cfg.Imr.TrustAnchorFile != ""
 	requireValidation := cfg.Imr.RequireDnssecValidation == nil || *cfg.Imr.RequireDnssecValidation
 
 	if cfg.Imr.TrustAnchorFile != "" {
 		checkFileExists(rep, g, "trust-anchor-file", cfg.Imr.TrustAnchorFile)
 	}
 
+	useDefault, why := cfg.Imr.RootAnchorFallback()
 	switch {
-	case hasAnchor:
+	case cfg.Imr.AnchorConfigured():
 		rep.pass(g, "anchor", "a DNSSEC trust anchor is configured")
+	case useDefault:
+		rep.pass(g, "anchor", "no trust anchor configured: the compiled-in IANA root anchor is used,"+
+			" as the root hints are the compiled-in ones and the root is neither forwarded nor stubbed")
 	case !requireValidation:
-		rep.info(g, "anchor", "no trust anchor, but require-dnssec-validation is false (lab mode) — validation disabled")
+		rep.info(g, "anchor", fmt.Sprintf("no trust anchor, and the root may not be the IANA root (%s): the compiled-in"+
+			" root anchor is used if the keys the root serves match it, which is checked at start;"+
+			" require-dnssec-validation is false (lab mode), so lookups that require validation do without it"+
+			" if they do not", why))
 	default:
-		rep.fail(g, "anchor",
-			"no trust anchor configured and DNSSEC validation is on (the default) — the resolver validates against an empty anchor set and everything is BOGUS",
-			"set imrengine.trust-anchor-file (or trust-anchor-ds), or set imrengine.require-dnssec-validation: false for lab use")
+		rep.warn(g, "anchor",
+			fmt.Sprintf("no trust anchor configured, and the root may not be the IANA root (%s): at start the"+
+				" resolver fetches the root's DNSKEY RRset and uses the compiled-in IANA root anchor if the keys match it."+
+				" If it is a private root, nothing validates, every answer is Indeterminate,"+
+				" and lookups that require validation fail", why),
+			"if the root is a private one, set imrengine.trust-anchor-file or trust-anchor-ds for it, or set"+
+				" imrengine.require-dnssec-validation: false for lab use; the log at start says which anchor was chosen")
 	}
 }
 
 func checkImrApiServer(cfg *tdns.Config, v *viper.Viper, rep *ccReport) {
 	const g = "API server"
+	checkObsoleteApiKeys(v, rep)
+	checkApiAccessFile(cfg, rep)
+	sock := cfg.ApiServer.Socket
+	var sockErr error
+	if sock != "" {
+		if sockErr = tdns.CheckApiSocketPath(sock); sockErr != nil {
+			rep.warn(g, "socket", fmt.Sprintf("%v: the daemon does not serve the local admin socket", sockErr), socketPathHint)
+		}
+	}
 	if len(cfg.ApiServer.Addresses) == 0 {
-		rep.info(g, "addresses", "apiserver.addresses is empty — the management API will not listen (the resolver still runs)")
+		if sock != "" && sockErr == nil {
+			rep.info(g, "addresses", fmt.Sprintf("apiserver.addresses is empty: the management API is served only on the local admin socket %s", sock))
+		} else {
+			rep.info(g, "addresses", "apiserver.addresses is empty — the management API will not listen (the resolver still runs)")
+		}
 		return
 	}
 	rep.pass(g, "addresses", fmt.Sprintf("listening on %v", cfg.ApiServer.Addresses))
 
-	if cfg.ApiServer.ApiKey.Value() == "" {
-		rep.fail(g, "apikey", "apiserver.apikey is empty — the imr API router refuses to start without it",
-			"set a long random apiserver.apikey")
+	if cfg.ApiServer.CertPending {
+		rep.info(g, "cert", "no apiserver.certfile/keyfile: the daemon writes a self-signed pair (certs/<config name>-api.crt and .key, next to its config) when it first starts")
+	} else if cfg.ApiServer.CertFile == "" || cfg.ApiServer.KeyFile == "" {
+		rep.fail(g, "cert", "apiserver.certfile and keyfile go together: set both, or neither for the default pair",
+			"set both apiserver.certfile and keyfile, or remove both")
 	} else {
-		rep.pass(g, "apikey", "apiserver.apikey is set")
-	}
-
-	// usetls defaults TRUE for imr unless explicitly set false.
-	usetls := true
-	if v.IsSet("apiserver.usetls") {
-		usetls = v.GetBool("apiserver.usetls")
-	}
-	if usetls {
-		if cfg.ApiServer.CertFile == "" || cfg.ApiServer.KeyFile == "" {
-			rep.fail(g, "cert", "apiserver.usetls is true (the imr default) but certfile/keyfile are not set — the API listener fails to start",
-				"set apiserver.certfile/keyfile (see `tdns-cli imr config mwe`) or set usetls: false")
-		} else {
-			checkFileExists(rep, g, "certfile", cfg.ApiServer.CertFile)
-			checkFileExists(rep, g, "keyfile", cfg.ApiServer.KeyFile)
-		}
-	} else {
-		rep.info(g, "usetls", "apiserver.usetls is false — plaintext management API")
+		checkFileExists(rep, g, "certfile", cfg.ApiServer.CertFile)
+		checkFileExists(rep, g, "keyfile", cfg.ApiServer.KeyFile)
 	}
 }
 
@@ -319,8 +360,8 @@ func checkImrApiServer(cfg *tdns.Config, v *viper.Viper, rep *ccReport) {
 // imr online correlation (thin: apiserver only)
 // ---------------------------------------------------------------------------
 
-func fetchImrStatus() (tdns.ConfigResponse, error) {
-	api, err := GetApiClient("imr", false)
+func fetchImrStatus(role string) (tdns.ConfigResponse, error) {
+	api, err := GetApiClient(role, false)
 	if err != nil {
 		return tdns.ConfigResponse{}, err
 	}
@@ -331,14 +372,10 @@ func fetchImrStatus() (tdns.ConfigResponse, error) {
 	return resp, nil
 }
 
+// correlateImrApiServer compares the file's apiserver block with the running
+// resolver's.
 func correlateImrApiServer(cfg *tdns.Config, status tdns.ConfigResponse, rep *ccReport) {
 	const g = "Running-config drift"
-	if status.ApiServer.ApiKey.Value() != "" && cfg.ApiServer.ApiKey.Value() != "" &&
-		status.ApiServer.ApiKey.Value() != cfg.ApiServer.ApiKey.Value() {
-		rep.warn(g, "apikey",
-			"apiserver.apikey in the file differs from the running server's apikey",
-			"the running apikey changes only on restart")
-	}
 	if len(status.ApiServer.Addresses) > 0 && len(cfg.ApiServer.Addresses) > 0 &&
 		!sameStringSet(cfg.ApiServer.Addresses, status.ApiServer.Addresses) {
 		rep.warn(g, "apiserver-addresses",
@@ -352,34 +389,69 @@ func correlateImrApiServer(cfg *tdns.Config, status tdns.ConfigResponse, rep *cc
 // imr config mwe
 // ---------------------------------------------------------------------------
 
-func newImrConfigMweCmd() *cobra.Command {
+func newImrConfigMweCmd(role string) *cobra.Command {
 	var dir string
 	c := &cobra.Command{
 		Use:   "mwe",
 		Short: "Generate a minimal working example config (+ cert) for tdns-imr",
 		Long: `Generate a Minimal Working Example configuration for tdns-imr.
 
-Writes a single self-contained YAML to <dir>/tdns-imr.yaml (or <dir>/tdns-imr.yaml.mwe
-if that file already exists), and generates a self-signed cert/key pair under
-<dir>/certs unless one is already there. The resolver listens on IPv4 and IPv6
-localhost; DNSSEC validation is disabled so it resolves out of the box (the
-config shows, commented, how to turn it into a validating resolver). The
-generated tree passes ` + "`tdns-cli imr config check`" + `.`,
+Writes a single self-contained YAML to <dir>/tdns-imr.yaml, or, for an extra
+instance, to the config-file: of its apiservers entry. If that file already
+exists the MWE goes to <file>.mwe instead. A self-signed
+cert/key pair is generated under <dir>/certs unless one is already there. The
+resolver listens on IPv4 and IPv6 localhost; DNSSEC validation is disabled so it
+resolves out of the box (the config shows, commented, how to turn it into a
+validating resolver). The generated tree passes ` + "`tdns-cli imr config check`" + `.
+
+An extra instance (tdns-ncli imr2 config mwe) needs a config-file: on its entry,
+or --dir: without either the only name there is to write is the canonical
+resolver's tdns-imr.yaml.`,
 		Run: func(cmd *cobra.Command, args []string) {
-			runImrConfigMwe(dir)
+			cfgPath, err := imrMwePath(role, dir, cmd.Flags().Changed("dir"))
+			if err != nil {
+				cliFatalf("%v", err)
+			}
+			runImrConfigMwe(role, cfgPath)
 		},
 	}
-	c.Flags().StringVar(&dir, "dir", "/etc/tdns", "base directory for the generated config and cert")
+	c.Flags().StringVar(&dir, "dir", "/etc/tdns", "base directory for the generated config and cert (for an extra instance the default is the directory of its config-file:)")
 	return c
 }
 
-func runImrConfigMwe(dir string) {
-	dir = filepath.Clean(dir)
-	cfgPath := filepath.Join(dir, "tdns-imr.yaml")
+// imrMwePath is the file `config mwe` writes for role. For an extra instance
+// it is the entry's config-file: when there is one (with --dir moving it to
+// another directory), else tdns-imr.yaml in dir. The canonical resolver keeps
+// what `imr config mwe` has always written, tdns-imr.yaml in dir, whatever its
+// entry's config-file: says: tdns-cli runs this same command.
+//
+// An extra instance with neither a config-file: nor --dir is refused: the
+// fallback name is the canonical resolver's file, so writing it would create
+// the wrong daemon's config (in /etc/tdns, next to the real one).
+func imrMwePath(role, dir string, dirGiven bool) (string, error) {
+	cf := ""
+	if ad := apiDetailsForRole(role); ad != nil && role != "imr" {
+		cf = ad.ConfigFile
+	}
+	switch {
+	case cf != "":
+		if !dirGiven {
+			return filepath.Clean(cf), nil
+		}
+		return filepath.Join(filepath.Clean(dir), filepath.Base(cf)), nil
+	case role != "imr" && !dirGiven:
+		return "", fmt.Errorf("%s has no config-file: in the CLI config, so config mwe does not know where its config goes; set config-file: on its apiservers entry, or give --dir", role)
+	}
+	return filepath.Join(filepath.Clean(dir), "tdns-imr.yaml"), nil
+}
+
+func runImrConfigMwe(role, cfgPath string) {
+	dir := filepath.Dir(cfgPath)
+	existing := ""
 	if _, err := os.Stat(cfgPath); err == nil {
+		existing = cfgPath
 		cfgPath += ".mwe"
-		fmt.Printf("Config %s already exists; writing MWE to %s instead.\n",
-			filepath.Join(dir, "tdns-imr.yaml"), cfgPath)
+		fmt.Printf("Config %s already exists; writing MWE to %s instead.\n", existing, cfgPath)
 	}
 
 	certsDir := filepath.Join(dir, "certs")
@@ -396,14 +468,9 @@ func runImrConfigMwe(dir string) {
 		cliFatalf("could not generate certificate: %v", err)
 	}
 
-	apiKey, err := randomAPIKey()
-	if err != nil {
-		cliFatalf("could not generate api key: %v", err)
-	}
-
 	apiPort := "8080"
 	dnsPort := "5353"
-	content := renderImrMweConfig(dir, certFile, keyFile, apiKey, apiPort, dnsPort)
+	content := renderImrMweConfig(dir, certFile, keyFile, apiPort, dnsPort)
 	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
 		cliFatalf("could not write config %s: %v", cfgPath, err)
 	}
@@ -416,23 +483,23 @@ func runImrConfigMwe(dir string) {
 		fmt.Printf("Reused cert/key:   %s , %s\n", certFile, keyFile)
 	}
 
-	fmt.Printf("\nTo let `tdns-cli imr ...` reach this server, add to your tdns-cli.yaml:\n\n")
-	fmt.Printf("  apiservers:\n")
-	fmt.Printf("     - name:       tdns-imr\n")
-	fmt.Printf("       baseurl:    https://127.0.0.1:%s/api/v1\n", apiPort)
-	fmt.Printf("       apikey:     %s\n", apiKey)
-	fmt.Printf("       authmethod: X-API-Key\n")
-	fmt.Printf("\nNext steps:\n")
-	fmt.Printf("  tdns-imr --config %s        # start the resolver\n", cfgPath)
-	fmt.Printf("  tdns-cli imr config check --serverconfig %s   # validate\n", cfgPath)
+	if role != "imr" {
+		fmt.Printf("\nThe MWE uses API port %s and DNS port %s. A second resolver on the same\nhost needs ports of its own: change them before starting it.\n", apiPort, dnsPort)
+	}
+	if existing != "" {
+		fmt.Printf("\n%s is left as it was. If you move the MWE over it, use that path instead.\n", existing)
+	}
+	// An instance is checked through its own entry: `imr config check` would
+	// compare the file with the first resolver's port.
+	printMweNextSteps("imr", role, cfgPath)
+	fmt.Println(commandLines("tdns-ncli "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
-func renderImrMweConfig(dir, certFile, keyFile, apiKey, apiPort, dnsPort string) string {
+func renderImrMweConfig(dir, certFile, keyFile, apiPort, dnsPort string) string {
 	r := strings.NewReplacer(
 		"{{DIR}}", dir,
 		"{{CERT}}", certFile,
 		"{{KEY}}", keyFile,
-		"{{APIKEY}}", apiKey,
 		"{{APIPORT}}", apiPort,
 		"{{DNSPORT}}", dnsPort,
 	)
@@ -462,21 +529,25 @@ listeners:
    # keyfile:   {{KEY}}
 
 imrengine:
-   # DNSSEC validation is DISABLED in this MWE so the resolver answers out of
-   # the box without a root trust anchor. To make it a validating resolver,
-   # supply a root anchor and flip this to true:
+   # No trust anchor is set and the root hints are the compiled-in ones, so
+   # the resolver validates against the compiled-in IANA root anchor. To name
+   # the anchor yourself (needed only for a private root; with a root-hints
+   # file, a forward or a stub for ".", the compiled-in anchor is used if the
+   # root serves the IANA root keys):
    #   trust-anchor-file:          /etc/tdns/root.key
-   #   require-dnssec-validation:  true
-   # or paste the current root DS inline:
-   #   trust-anchor-ds: ". IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"
+   # or paste the root DS records inline, one per line:
+   #   trust-anchor-ds: |
+   #      . IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D
+   #      . IN DS 38696 8 2 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16
+   # Validation is not ENFORCED in this MWE: the lookups that need a secure
+   # answer (TLSA and the like) take one that is not. Flip this to true to
+   # enforce it.
    require-dnssec-validation:  false
 
 apiserver:
    addresses:  [ 127.0.0.1:{{APIPORT}} ]
-   apikey:     {{APIKEY}}
    certfile:   {{CERT}}
    keyfile:    {{KEY}}
-   usetls:     true
 
 log:
    file:   {{DIR}}/tdns-imr.log
