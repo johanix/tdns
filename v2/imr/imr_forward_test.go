@@ -262,7 +262,9 @@ func (l *upstreamLog) find(qname string, qtype uint16) []upstreamQuery {
 // without RD, answers www.fwd.example. A with AD=1 and
 // unsigned.fwd.example. A with AD=0, NXDOMAINs nx.fwd.example. (AD=1),
 // answers ". NS" (so root priming works through a forward), and answers
-// everything else NODATA+SOA (AD=1 under fwd.example.).
+// everything else NODATA+SOA (AD=1 under fwd.example.). nx0.fwd.example. and
+// nodata0.fwd.example. are the same NXDOMAIN and NODATA with an SOA whose TTL
+// and MINIMUM are 0.
 func upstreamAnswer(logr *upstreamLog, r *dns.Msg) *dns.Msg {
 	q := r.Question[0]
 	logr.add(upstreamQuery{Qname: q.Name, Qtype: q.Qtype, RD: r.RecursionDesired, CD: r.CheckingDisabled})
@@ -287,6 +289,8 @@ func upstreamAnswer(logr *upstreamLog, r *dns.Msg) *dns.Msg {
 		Ns:  "ns.fake-root.", Mbox: "hostmaster.fake-root.",
 		Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minttl: 60,
 	}
+	zeroSOA := dns.Copy(fwdSOA).(*dns.SOA)
+	zeroSOA.Hdr.Ttl, zeroSOA.Minttl = 0, 0
 
 	switch {
 	case q.Name == "www.fwd.example." && q.Qtype == dns.TypeA:
@@ -304,6 +308,13 @@ func upstreamAnswer(logr *upstreamLog, r *dns.Msg) *dns.Msg {
 		m.AuthenticatedData = true
 		m.Rcode = dns.RcodeNameError
 		m.Ns = append(m.Ns, fwdSOA)
+	case q.Name == "nx0.fwd.example.":
+		m.AuthenticatedData = true
+		m.Rcode = dns.RcodeNameError
+		m.Ns = append(m.Ns, zeroSOA)
+	case q.Name == "nodata0.fwd.example.":
+		m.AuthenticatedData = true
+		m.Ns = append(m.Ns, zeroSOA)
 	case q.Name == "." && q.Qtype == dns.TypeNS:
 		m.Answer = append(m.Answer, &dns.NS{
 			Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 300},
@@ -653,6 +664,55 @@ func TestForwardQueryTrustAD(t *testing.T) {
 	}
 	if crrset := imr.Cache.Get("www.fwd.example.", dns.TypeMX); crrset == nil || crrset.State != cache.ValidationStateSecure {
 		t.Errorf("trust-ad NODATA with upstream AD=1: cached = %+v, want state secure", crrset)
+	}
+}
+
+// A forwarded denial with TTL 0 is cached already expired, and the upstream's
+// AD bit was applied to it through Get, which drops an expired entry. The
+// verdict went with it, and the denial was served with no SOA and AD clear.
+// It is served as one with TTL 60 is: its SOA, with TTL 0, and AD.
+func TestForwardTrustADDenialWithTTLZeroIsServedSecure(t *testing.T) {
+	cert, pool := newUpstreamTestCert(t)
+	addr, port, _, stop := startTestUpstreamDoT(t, cert)
+	defer stop()
+
+	for _, d := range []struct {
+		name  string
+		qname string
+		qtype uint16
+		rcode int
+		ttl   uint32
+	}{
+		{"NXDOMAIN/TTL 60", "nx.fwd.example.", dns.TypeA, dns.RcodeNameError, 60},
+		{"NODATA/TTL 60", "www.fwd.example.", dns.TypeMX, dns.RcodeSuccess, 60},
+		{"NXDOMAIN/TTL 0", "nx0.fwd.example.", dns.TypeA, dns.RcodeNameError, 0},
+		{"NODATA/TTL 0", "nodata0.fwd.example.", dns.TypeA, dns.RcodeSuccess, 0},
+	} {
+		for flags, q := range map[string]verdictQuery{"DO": {do: true}, "AD bit": {ad: true}} {
+			t.Run(d.name+"/"+flags, func(t *testing.T) {
+				imr := newForwardTestImr(t, []ForwardConf{
+					{Zone: "fwd.example.", TrustAD: true, Upstreams: []UpstreamConf{
+						{Addr: addr, Port: port, Transport: "dot", TLSServerName: "dns.test.example"},
+					}},
+				})
+				trustUpstreamCert(t, imr.ForwardZones()[0], pool)
+				imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
+
+				m := askDenialImr(t, imr, d.qname, d.qtype, q)
+				if m.Rcode != d.rcode {
+					t.Errorf("rcode %s, want %s", dns.RcodeToString[m.Rcode], dns.RcodeToString[d.rcode])
+				}
+				if !m.AuthenticatedData {
+					t.Error("AD clear; the upstream authenticated the denial")
+				}
+				if len(m.Ns) != 1 || m.Ns[0].Header().Rrtype != dns.TypeSOA {
+					t.Fatalf("AUTHORITY %v, want the SOA", m.Ns)
+				}
+				if got := m.Ns[0].Header().Ttl; got > d.ttl {
+					t.Errorf("SOA served with TTL %d, want at most %d", got, d.ttl)
+				}
+			})
+		}
 	}
 }
 

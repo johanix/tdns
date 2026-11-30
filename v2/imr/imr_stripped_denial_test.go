@@ -41,6 +41,7 @@ const (
 type denialSetup struct {
 	delegation denialDelegation
 	stripped   bool // a signed child's denials reach the resolver as their SOA alone
+	zeroTTL    bool // the child's SOA and NSEC records have TTL 0, and so does its SOA MINIMUM
 }
 
 // newDenialImr is a resolver holding denParent as Secure under a trust anchor,
@@ -51,7 +52,11 @@ func newDenialImr(t *testing.T, s denialSetup) *Imr {
 	t.Helper()
 	parent, kid := newRefKey(t, denParent), newRefKey(t, denKid)
 	parentSOA := mustRR(t, denParent+" 300 IN SOA ns."+denParent+" hostmaster."+denParent+" 1 7200 1800 604800 300")
-	kidSOA := mustRR(t, denKid+" 300 IN SOA ns."+denKid+" hostmaster."+denKid+" 1 7200 1800 604800 300")
+	kidTTL := "300"
+	if s.zeroTTL {
+		kidTTL = "0"
+	}
+	kidSOA := mustRR(t, denKid+" "+kidTTL+" IN SOA ns."+denKid+" hostmaster."+denKid+" 1 7200 1800 604800 "+kidTTL)
 	signedParentSOA := parent.sign(t, parentSOA)
 
 	// The parent side's answer to the DS question at the cut.
@@ -73,8 +78,8 @@ func newDenialImr(t *testing.T, s denialSetup) *Imr {
 	if s.delegation == delegatedWithDS {
 		kidDNSKEY = kid.sign(t, kid.key)
 		if !s.stripped {
-			kidNX = slices.Concat(kid.sign(t, kidSOA), kid.sign(t, mustRR(t, denKid+" 300 IN NSEC "+denKidWWW+" SOA NS RRSIG NSEC DNSKEY")))
-			kidNoData = slices.Concat(kid.sign(t, kidSOA), kid.sign(t, mustRR(t, denKidWWW+" 300 IN NSEC "+denKid+" A RRSIG NSEC")))
+			kidNX = slices.Concat(kid.sign(t, kidSOA), kid.sign(t, mustRR(t, denKid+" "+kidTTL+" IN NSEC "+denKidWWW+" SOA NS RRSIG NSEC DNSKEY")))
+			kidNoData = slices.Concat(kid.sign(t, kidSOA), kid.sign(t, mustRR(t, denKidWWW+" "+kidTTL+" IN NSEC "+denKid+" A RRSIG NSEC")))
 		}
 	}
 
@@ -270,5 +275,72 @@ func TestAnUnsignedChildsDenialIsServed(t *testing.T) {
 				t.Errorf("child zone is %s, want %s", state, c.want)
 			}
 		})
+	}
+}
+
+// kidDenials are the two denials denKid gives: a name it does not have, and a
+// type its www name does not have.
+var kidDenials = []struct {
+	name  string
+	qname string
+	qtype uint16
+	rcode int
+}{
+	{"NXDOMAIN", denKidNope, dns.TypeA, dns.RcodeNameError},
+	{"NODATA", denKidWWW, dns.TypeTXT, dns.RcodeSuccess},
+}
+
+// A denial whose SOA has TTL and MINIMUM 0 is cached already expired, and the
+// fresh path read it back with Get, which drops an expired entry. With no
+// entry there was no verdict to refuse, and a stripped denial was served as
+// the name gone. It is SERVFAIL with EDE 6, as it is with TTL 300; with TTL 0
+// the second ask is fetched and judged again.
+func TestAStrippedDenialWithTTLZeroIsNotServed(t *testing.T) {
+	for _, d := range kidDenials {
+		for flags, q := range map[string]verdictQuery{"DO": {do: true}, "no DO": {}} {
+			for ttl, zero := range map[string]bool{"TTL 300": false, "TTL 0": true} {
+				t.Run(d.name+"/"+flags+"/"+ttl, func(t *testing.T) {
+					imr := newDenialImr(t, denialSetup{stripped: true, zeroTTL: zero})
+					for _, via := range []string{"first ask", "second ask"} {
+						wantBogusDenial(t, via, askDenialImr(t, imr, d.qname, d.qtype, q))
+					}
+				})
+			}
+		}
+	}
+}
+
+// A genuine denial with TTL 0 went out the same way: the rcode alone, with no
+// SOA, no proof and no AD. It is served as with TTL 300: its SOA, the NSEC
+// proof with its RRSIGs when the client set DO, and AD when it set DO or AD.
+// Every record in it has TTL 0.
+func TestASecureDenialWithTTLZeroIsServedWithItsProof(t *testing.T) {
+	for _, d := range kidDenials {
+		for flags, q := range map[string]verdictQuery{"DO": {do: true}, "AD bit": {ad: true}, "plain": {}} {
+			for ttl, zero := range map[string]bool{"TTL 300": false, "TTL 0": true} {
+				t.Run(d.name+"/"+flags+"/"+ttl, func(t *testing.T) {
+					m := askDenialImr(t, newDenialImr(t, denialSetup{zeroTTL: zero}), d.qname, d.qtype, q)
+					if m.Rcode != d.rcode {
+						t.Errorf("rcode %s, want %s", dns.RcodeToString[m.Rcode], dns.RcodeToString[d.rcode])
+					}
+					has := map[uint16]bool{}
+					for _, rr := range m.Ns {
+						has[rr.Header().Rrtype] = true
+						if zero && rr.Header().Ttl != 0 {
+							t.Errorf("%s served with TTL %d, want 0", dns.TypeToString[rr.Header().Rrtype], rr.Header().Ttl)
+						}
+					}
+					if !has[dns.TypeSOA] {
+						t.Errorf("no SOA in AUTHORITY: %v", m.Ns)
+					}
+					if has[dns.TypeNSEC] != q.do || has[dns.TypeRRSIG] != q.do {
+						t.Errorf("NSEC %v, RRSIG %v in AUTHORITY; want %v for DO %v", has[dns.TypeNSEC], has[dns.TypeRRSIG], q.do, q.do)
+					}
+					if want := q.do || q.ad; m.AuthenticatedData != want {
+						t.Errorf("AD %v, want %v", m.AuthenticatedData, want)
+					}
+				})
+			}
+		}
 	}
 }

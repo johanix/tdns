@@ -1099,9 +1099,11 @@ func (imr *Imr) ProbeForwardUpstreams(ctx context.Context) {
 // handleNegative just cached, the same way acceptForwardedAnswer does for
 // positives: AD=1 -> Secure, else Insecure. handleNegative's own local
 // validation of the denial is overridden — under trust-ad the upstream's
-// verdict IS the product, for negatives no less than for positives.
+// verdict IS the product, for negatives no less than for positives. The entry
+// is read with freshEntry, not Get: a denial with TTL 0 is stored already
+// expired, and Get would drop it with the verdict.
 func (imr *Imr) applyTrustADToNegative(qname string, qtype uint16, ad bool) {
-	crrset := imr.Cache.Get(qname, qtype)
+	crrset := imr.freshEntry(qname, qtype)
 	if crrset == nil {
 		return
 	}

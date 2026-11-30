@@ -1833,7 +1833,9 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// entry were evicted between them, and the rcode and the proof would
 		// then come from different answers. A miss serves the NXDOMAIN the
 		// context stands for, with no proof beside it to contradict.
-		cached := imr.Cache.Get(qname, qtype)
+		// Read with freshEntry, not Get: a denial with TTL 0 is stored
+		// already expired, and is still the answer to this query.
+		cached := imr.freshEntry(qname, qtype)
 		if servfail, ede := imr.denialServfail(cached, msgoptions); servfail {
 			writeDenialServfail(w, r, m, ede)
 			return true, nil
@@ -1851,7 +1853,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// continue // if all is good we will now hit the new referral and get further
 		return false, nil
 	case cache.ContextNoErrNoAns:
-		cached := imr.Cache.Get(qname, qtype)
+		cached := imr.freshEntry(qname, qtype)
 		if servfail, ede := imr.denialServfail(cached, msgoptions); servfail {
 			writeDenialServfail(w, r, m, ede)
 			return true, nil
