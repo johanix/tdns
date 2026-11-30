@@ -12,7 +12,8 @@ companion changes (see "What breaks"); those are not made yet. The choices
 the implementation had to make that this design left open are in "As
 built" at the end. CodeRabbit's first round (on a7b7825e, 22 findings) is
 answered: 3 were fixed already, 2 declined, and the other 17 fixed in the
-commit after 15aadff3.
+commit after 15aadff3. Its second round (on aa327d0a, 7 findings) is fixed
+in the commit after aa327d0a.
 It follows the cert-setup stack (#1198, #1200, #1202) and is meant to come
 right after that stack merges.
 
@@ -282,7 +283,10 @@ changed in the PR.
 - **Every TCP request checks the access file** (a `stat`): one created,
   edited, chmodded or removed since the last load is loaded again, so it is
   in force at the next request, and removing it takes remote access away
-  then. A missing file is logged at INFO once, not on every load.
+  then. A missing file is logged at INFO once, not on every load. The
+  stamp a request compares with is of the file the policy came from, taken
+  from the same open file, and is published after the policy: a request
+  that sees it finds that policy.
 - **`config add` and `config update --cert` reuse a certificate the access
   file has already**, under any name: they enrol it only when it is not
   there. A disabled one is refused with the `client enable` command.
@@ -312,8 +316,11 @@ changed in the PR.
   certificate (403) has still shown them, and the step says `--cert` would
   enrol it.
 - **`--cert` and `--repin` take the daemon's own address** when the entry
-  has none, or one its daemon config does not list (a stale port or host).
-  An address the daemon lists stays.
+  has none, or one its daemon does not listen on (a stale port or host).
+  An address the daemon listens on stays: one it lists, or, on the port of
+  a wildcard listener (`0.0.0.0`, `::`), any address, such as a name that
+  remote clients use. `--repin --dry-run` refused for want of https
+  gives a retry with `--dry-run` too.
 - **An entry with an old name is never used.** A command that needs it
   refuses with the rename; `config add` refuses to add the role's entry while
   one is there.
@@ -321,7 +328,8 @@ changed in the PR.
   needs only the command, so an entry with no client (no baseurl and its
   daemon not running yet, or no client certificate) uses its daemon's local
   admin socket to see whether it runs. Not when the entry's TCP address is
-  one its daemon config does not list: that may be another host's daemon.
+  on another host and its daemon config does not list it: that may be
+  another host's daemon. Never with `--tcp`.
 - **An entry whose TCP address its daemon config does not list:** when
   the address is on this host (loopback, or one of its own addresses), it
   is a stale address of this host's daemon. The entry then uses the local
@@ -331,7 +339,8 @@ changed in the PR.
   socket, as before. When the socket cannot be used either and the TCP
   path refuses (no pins, no client certificate), or `ping` finds nothing
   at the address, the error says the address is not the daemon's, with the
-  same fix.
+  same fix, with `--tcp` too. On a wildcard listener's port, an address of
+  this host is the daemon's and gets no warning.
 - **An entry without `config-file:`** gets a fix command with the daemon
   config it most likely is: the role's default for a role's entry
   (`/etc/tdns/tdns-auth.yaml`), else `/etc/tdns/tdns-<name>.yaml`.

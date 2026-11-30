@@ -13,7 +13,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -355,9 +354,10 @@ func socketCandidate(e ApiDetails) bool {
 }
 
 // tcpRefusal is r, unless e's TCP address is on this host but not one its
-// daemon config lists (a stale address) and the socket could not be used:
-// then that is why, and config update --repin is the fix. It takes the
-// daemon's own address and pins, and enrols nothing.
+// daemon listens on (a stale address), and the socket was not used (not
+// root, the daemon not running, or --tcp): then that is why, and config
+// update --repin is the fix. It takes the daemon's own address and pins,
+// and enrols nothing.
 func tcpRefusal(e ApiDetails, r clientRefusal) clientRefusal {
 	hp, addrs := addressNotListed(e)
 	if hp == "" {
@@ -370,19 +370,20 @@ func tcpRefusal(e ApiDetails, r clientRefusal) clientRefusal {
 }
 
 // addressNotListed is e's TCP address and the addresses its daemon config
-// lists, when e's is on this host but not one that config lists: a stale
-// address of this host's daemon. "" and nil otherwise, an address on
-// another host among them (that config may not be the daemon's there).
+// lists, when e's is on this host but not one that daemon listens on
+// (servesAddress): a stale address of this host's daemon. "" and nil
+// otherwise, an address on another host among them (that config may not be
+// the daemon's there). With --tcp too: the address is as stale then.
 func addressNotListed(e ApiDetails) (string, []string) {
-	if !socketCandidate(e) || e.BaseURL == "" {
+	if e.ConfigFile == "" || e.BaseURL == "" || isUnixURL(e.BaseURL) {
 		return "", nil
 	}
-	sock, addrs := daemonSocket(e.ConfigFile)
+	sock, listen := daemonSocket(e.ConfigFile)
 	hp := hostPort(e.BaseURL)
-	if sock == "" || len(addrs) == 0 || hp == "" || slices.Contains(addrs, hp) || !onThisHost(hp) {
+	if sock == "" || len(listen) == 0 || hp == "" || servesAddress(listen, hp) || !onThisHost(hp) {
 		return "", nil
 	}
-	return hp, addrs
+	return hp, listen
 }
 
 // clientRefusal is an entry tdns-ncli will not connect through: why, and the
@@ -479,22 +480,26 @@ func usableDaemonSocket(e ApiDetails) (sock, note string) {
 	if !socketCandidate(e) {
 		return "", ""
 	}
-	sock, addrs := daemonSocket(e.ConfigFile)
+	sock, listen := daemonSocket(e.ConfigFile)
 	if sock == "" {
 		return "", ""
 	}
 	stale := ""
-	if hp := hostPort(e.BaseURL); e.BaseURL != "" && !slices.Contains(addrs, hp) {
+	if hp := hostPort(e.BaseURL); e.BaseURL != "" && !listedAddress(listen, hp) {
 		// An address on another host: the same config path is on every
 		// host, so this host's daemon may not be the one meant. One on this
-		// host (loopback, or an address of its own) is a stale address of
-		// this host's daemon: the socket is the way to it, with a warning.
+		// host (loopback, or an address of its own) is this host's daemon:
+		// the socket is the way to it, with a warning when the daemon does
+		// not listen there (a stale address). A wildcard listener on its
+		// port does.
 		if !onThisHost(hp) {
 			return "", ""
 		}
-		lead := fmt.Sprintf("%s: its address %s is not one %s lists (%s), so the local admin socket is used. This fixes the entry:",
-			e.Name, hp, e.ConfigFile, strings.Join(addrs, ", "))
-		stale = strings.Join(wrapText(lead, 63), "\n") + "\n" + commandLines(updateFix(e, "--repin"), 3)
+		if !servesAddress(listen, hp) {
+			lead := fmt.Sprintf("%s: its address %s is not one %s lists (%s), so the local admin socket is used. This fixes the entry:",
+				e.Name, hp, e.ConfigFile, strings.Join(listen, ", "))
+			stale = strings.Join(wrapText(lead, 63), "\n") + "\n" + commandLines(updateFix(e, "--repin"), 3)
+		}
 	}
 	c, err := net.DialTimeout("unix", sock, time.Second)
 	if err != nil {

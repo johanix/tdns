@@ -241,7 +241,7 @@ func applyAccessChange(af *AccessFile, ap AccessPost) (msg string, changed bool,
 // its bytes too. The file must be there (the daemon never creates it), and
 // it must pass CheckAccessFileMode: a write keeps the file's mode.
 func readAccessFileForEdit(path string) (*AccessFile, []byte, error) {
-	old, err := readCheckedAccessFile(path)
+	old, _, err := readCheckedAccessFile(path)
 	if err != nil {
 		return nil, nil, err
 	}

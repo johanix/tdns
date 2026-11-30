@@ -190,7 +190,7 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	case o.Repin && !https:
 		return nil, fmt.Errorf("entry %q has no https address, so no pins to take.\nThis gives it the daemon's address and your certificate:\n%s",
 			e.Name, commandLines(retryUpdate(UpdateOptions{CliConfig: o.CliConfig, Entry: o.Entry, Cert: true, Rename: o.Rename,
-				DaemonConfig: o.DaemonConfig, TargetFile: o.TargetFile}, ""), 3))
+				DaemonConfig: o.DaemonConfig, TargetFile: o.TargetFile, DryRun: o.DryRun}, ""), 3))
 	case daemonCfg == "" && o.DaemonConfig == "":
 		with := o
 		with.DaemonConfig = defaultDaemonConfig(entryRole(e))
@@ -231,9 +231,11 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 		up.ConfigFile = info.ConfigFile
 	}
 	// The daemon's own address when the entry has none, or one its daemon
-	// config does not list (a stale port or host): --cert and --repin both
-	// take it. An address the daemon lists (it may list several) stays.
-	if !https || !listsAddress(info, e.BaseURL) {
+	// does not listen on (a stale port or host): --cert and --repin both
+	// take it. An address the daemon listens on stays: one it lists (it may
+	// list several), or, on a wildcard listener's port, any address, such
+	// as an interface's or a name that remote clients use.
+	if !https || !servesAddress(info.Addresses, hostPort(e.BaseURL)) {
 		up.BaseURL = tcpURL
 	}
 	if o.Repin && samePins(e.Pins, up.Pins) && up.Name == e.Name {
@@ -537,18 +539,6 @@ func printUpdateResult(w io.Writer, r *UpdateResult, o UpdateOptions) {
 		}
 	}
 	printStepsNotes(w, steps, r.Notes, o.DryRun)
-}
-
-// listsAddress says whether the daemon config of info lists the TCP address
-// of baseurl among its apiserver.addresses.
-func listsAddress(info *DaemonApi, baseurl string) bool {
-	hp := hostPort(baseurl)
-	for _, a := range info.Addresses {
-		if u, err := apiBaseURL(a); err == nil && hostPort(u) == hp {
-			return true
-		}
-	}
-	return false
 }
 
 // pinCheck is --repin's request over TCP to e with its new pins. What it

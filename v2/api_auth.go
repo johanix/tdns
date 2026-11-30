@@ -328,14 +328,21 @@ func (conf *Config) reloadApiAccess() string {
 // the TCP API answers 503 until a load succeeds.
 func (conf *Config) loadAccessPolicy(path string) (*AccessFile, error) {
 	h := conf.Internal.ApiAccess
-	// The stamp first: a change after it, even during the read, makes the
-	// next request load again (refreshApiAccess).
-	fi, serr := os.Stat(path)
-	if serr != nil {
-		fi = nil
+	af, fi, err := loadAccessFileInfo(path)
+	if fi == nil && err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// There, but not opened: no policy came from it. Its stat, so that
+		// requests do not try it again until it changes.
+		if sfi, serr := os.Stat(path); serr == nil {
+			fi = sfi
+		}
 	}
-	h.stamp.Store(&accessStamp{path: path, fi: fi})
-	af, err := LoadAccessFile(path)
+	// The stamp is of the file read, from the open file that gave the
+	// policy, so the two describe one file; a change after the open, even
+	// during the read, makes the next request load again
+	// (refreshApiAccess). It is published after the policy, in every case
+	// below: a request that sees the new stamp skips the reload, so it must
+	// find the policy that goes with it.
+	defer h.stamp.Store(&accessStamp{path: path, fi: fi})
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		if st := h.load(); st == nil || !st.Missing || st.File != path {

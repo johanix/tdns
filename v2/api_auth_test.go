@@ -550,3 +550,37 @@ func TestApiAuthSeesTheFileChange(t *testing.T) {
 		t.Errorf("anna, whom the new file does not name: %d, want 403", st)
 	}
 }
+
+// A load's stamp is the file it read, taken from the open file that gave
+// the policy. A file that opened but did not load is stamped too, so
+// requests do not load it again until it changes; a missing file has none.
+func TestAccessStampIsTheFileRead(t *testing.T) {
+	certs, pins := clientCerts(t, "anna")
+	e := newAuthEnv(t, "clients:\n  - {name: anna, pin: "+pins["anna"]+", role: read-only}\n", certs)
+	path := e.conf.ApiServer.AccessFile
+	h := e.conf.Internal.ApiAccess
+	same := func(what string) {
+		t.Helper()
+		fi, err := os.Stat(path)
+		s := h.stamp.Load()
+		if err != nil || s == nil || s.fi == nil || !os.SameFile(s.fi, fi) || s.fi.Size() != fi.Size() {
+			t.Errorf("%s: stamp %+v is not the file (%v)", what, s, err)
+		}
+	}
+	same("at start")
+	if err := os.WriteFile(path, []byte("clients: [\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.conf.loadAccessPolicy(path); err == nil {
+		t.Fatal("a broken file loaded")
+	}
+	same("a broken file")
+	if st, _ := e.call(t, "/api/v1/t-ro", "anna", ""); st != 200 {
+		t.Errorf("anna under the policy in force: %d, want 200", st)
+	}
+	os.Remove(path)
+	e.conf.loadAccessPolicy(path)
+	if s := h.stamp.Load(); s == nil || s.fi != nil {
+		t.Errorf("a missing file: stamp %+v, want no file info", s)
+	}
+}

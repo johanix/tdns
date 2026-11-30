@@ -426,6 +426,19 @@ func TestLifecycleFallsBackToTheSocket(t *testing.T) {
 	if _, err := lifecycleSocketClient("auth", other, noClient); err != noClient {
 		t.Errorf("entry with another address: %v", err)
 	}
+	// An address of this host that the config does not list is a stale
+	// address of this host's daemon, as in usableDaemonSocket.
+	stale := &ApiDetails{Name: "auth2", Role: "auth", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"}
+	if c, err := lifecycleSocketClient("auth", stale, noClient); err != nil || c == nil {
+		t.Errorf("entry with a stale local address: %v", err)
+	}
+	// --tcp means no socket.
+	saved := ForceTCP
+	t.Cleanup(func() { ForceTCP = saved })
+	ForceTCP = true
+	if _, err := lifecycleSocketClient("auth", &ApiDetails{Name: "auth2", Role: "auth", ConfigFile: cfg}, noClient); err != noClient {
+		t.Errorf("--tcp used the socket: %v", err)
+	}
 }
 
 // An entry kept off this host's socket by its address says so, with the
@@ -459,6 +472,22 @@ func TestTCPRefusalNamesTheAddress(t *testing.T) {
 	if hp, _ := addressNotListed(ApiDetails{Name: "auth", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8989/api/v1"}); hp != "" {
 		t.Errorf("its own address reported as not listed: %q", hp)
 	}
+	// With --tcp the address is as stale, and ping says so.
+	saved := ForceTCP
+	t.Cleanup(func() { ForceTCP = saved })
+	ForceTCP = true
+	if hp, _ := addressNotListed(ApiDetails{Name: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"}); hp != "127.0.0.1:8075" {
+		t.Errorf("--tcp: addressNotListed = %q", hp)
+	}
+	ForceTCP = saved
+	// A wildcard listener takes any address of this host on its port.
+	writeFile(t, cfg, daemonYAML("TDNS-AUTH", "0.0.0.0:8989", "   socket: "+filepath.Join(dir, "a.sock")+"\n"))
+	if hp, _ := addressNotListed(ApiDetails{Name: "auth", ConfigFile: cfg, BaseURL: "https://127.0.0.2:8989/api/v1"}); hp != "" {
+		t.Errorf("wildcard listener: %q reported as not listed", hp)
+	}
+	if hp, _ := addressNotListed(ApiDetails{Name: "auth", ConfigFile: cfg, BaseURL: "https://127.0.0.2:8075/api/v1"}); hp != "127.0.0.2:8075" {
+		t.Errorf("wildcard listener, another port: %q", hp)
+	}
 }
 
 // An entry whose address is on this host but not one its daemon config
@@ -491,6 +520,44 @@ func TestStaleLocalAddressUsesTheSocket(t *testing.T) {
 	}
 	if got, _ := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://192.0.2.1:8084/api/v1"}); got != "" {
 		t.Errorf("another host's address used this host's socket %q", got)
+	}
+	// A wildcard listener: an address of this host on its port is not
+	// stale; another port is. Another host's address is never this host's
+	// daemon, on the wildcard's port too.
+	writeFile(t, cfg, daemonYAML("", "0.0.0.0:8084", "   socket: "+sock+"\n"))
+	if got, note := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.2:8084/api/v1"}); got != sock || note != "" {
+		t.Errorf("wildcard listener: %q, note %q", got, note)
+	}
+	if got, note := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.2:8075/api/v1"}); got != sock || !strings.Contains(note, "is not one") {
+		t.Errorf("wildcard listener, another port: %q, note %q", got, note)
+	}
+	if got, _ := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://192.0.2.1:8084/api/v1"}); got != "" {
+		t.Errorf("wildcard listener: another host's address used this host's socket %q", got)
+	}
+}
+
+func TestServesAddress(t *testing.T) {
+	for _, c := range []struct {
+		listen     []string
+		hp         string
+		listed, ok bool
+	}{
+		{[]string{"127.0.0.1:8989"}, "127.0.0.1:8989", true, true},
+		{[]string{"127.0.0.1:8989"}, "10.0.0.5:8989", false, false},
+		{[]string{"0.0.0.0:8989"}, "127.0.0.1:8989", true, true},
+		{[]string{"0.0.0.0:8989"}, "10.0.0.5:8989", false, true},
+		{[]string{"0.0.0.0:8989"}, "ns1.example.net:8989", false, true},
+		{[]string{"0.0.0.0:8989"}, "10.0.0.5:8075", false, false},
+		{[]string{"[::]:8989"}, "[2001:db8::5]:8989", false, true},
+		{[]string{":8989"}, "10.0.0.5:8989", false, true},
+		{[]string{"127.0.0.1:8075", "0.0.0.0:8989"}, "10.0.0.5:8989", false, true},
+	} {
+		if got := listedAddress(c.listen, c.hp); got != c.listed {
+			t.Errorf("listedAddress(%q, %q) = %v", c.listen, c.hp, got)
+		}
+		if got := servesAddress(c.listen, c.hp); got != c.ok {
+			t.Errorf("servesAddress(%q, %q) = %v", c.listen, c.hp, got)
+		}
 	}
 }
 

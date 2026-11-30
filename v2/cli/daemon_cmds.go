@@ -267,20 +267,26 @@ func lifecycleClient(role string, ad *ApiDetails) *tdns.ApiClient {
 }
 
 // lifecycleSocketClient is lifecycleClient's fallback when the entry ad has
-// no client (err says why): its daemon's local admin socket, or err.
+// no client (err says why): its daemon's local admin socket, or err. Never
+// with --tcp, which means no socket.
 func lifecycleSocketClient(role string, ad *ApiDetails, err error) (*tdns.ApiClient, error) {
+	if ForceTCP {
+		return nil, err
+	}
 	cfg := ""
 	if ad != nil {
 		cfg = ad.ConfigFile
 	}
-	// Only this host's daemon: an entry with a TCP address its daemon config
-	// does not list may be another host's (as in usableDaemonSocket).
+	// Only this host's daemon: an entry with a TCP address on another host
+	// that its daemon config does not list may be that host's daemon (as in
+	// usableDaemonSocket).
 	if ad != nil && ad.BaseURL != "" && !isUnixURL(ad.BaseURL) {
 		path := cfg
 		if path == "" {
 			path = defaultCfgFileForRole(role)
 		}
-		if _, addrs := daemonSocket(path); !slices.Contains(addrs, hostPort(ad.BaseURL)) {
+		_, listen := daemonSocket(path)
+		if hp := hostPort(ad.BaseURL); !listedAddress(listen, hp) && !onThisHost(hp) {
 			return nil, err
 		}
 	}

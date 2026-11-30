@@ -173,18 +173,27 @@ func ApiAccessFilePath(configured, cfgfile string) string {
 // missing file is an error that errors.Is(err, fs.ErrNotExist) recognizes:
 // the caller decides that it means no TLS clients.
 func LoadAccessFile(path string) (*AccessFile, error) {
-	data, err := readCheckedAccessFile(path)
+	af, _, err := loadAccessFileInfo(path)
+	return af, err
+}
+
+// loadAccessFileInfo is LoadAccessFile, with the file info of the file it
+// read, taken from the same open file: what the daemon's stamp of the
+// policy is (loadAccessPolicy). fi is nil when the file could not be
+// opened, and is there for a file that opened but did not load.
+func loadAccessFileInfo(path string) (*AccessFile, os.FileInfo, error) {
+	data, fi, err := readCheckedAccessFile(path)
 	if err != nil {
-		return nil, err
+		return nil, fi, err
 	}
 	af, err := ParseAccessFile(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, fi, fmt.Errorf("%s: %w", path, err)
 	}
 	if err := ValidateAccessFile(af); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, fi, fmt.Errorf("%s: %w", path, err)
 	}
-	return af, nil
+	return af, fi, nil
 }
 
 // CheckAccessFileMode refuses an access file that someone other than the
@@ -205,21 +214,22 @@ func CheckAccessFileMode(path string) error {
 // readCheckedAccessFile reads the access file at path through one open
 // file: the mode check (checkAccessFileInfo) is of the file read, so a file
 // swapped in between a check by name and the read cannot pass as the
-// daemon's.
-func readCheckedAccessFile(path string) ([]byte, error) {
+// daemon's. fi is that file's info, nil when it could not be opened.
+func readCheckedAccessFile(path string) ([]byte, os.FileInfo, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := checkAccessFileInfo(path, fi); err != nil {
-		return nil, err
+		return nil, fi, err
 	}
-	return io.ReadAll(f)
+	data, err := io.ReadAll(f)
+	return data, fi, err
 }
 
 // checkAccessFileInfo is CheckAccessFileMode of the file fi describes.

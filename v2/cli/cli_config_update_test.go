@@ -318,6 +318,24 @@ func TestUpdateRepin(t *testing.T) {
 		t.Errorf("stale address: %+v, %v", res.Entry, err)
 	}
 
+	// A wildcard listener takes connections on any address on its port:
+	// the entry's address stays, though it is not the one apiBaseURL makes
+	// of the listen address. A stale port is still replaced.
+	hostport := strings.TrimSuffix(strings.TrimPrefix(d.url, "https://"), "/api/v1")
+	_, port, _ := strings.Cut(hostport, ":")
+	daemonCfg, _ := os.ReadFile(d.cfg)
+	writeFile(t, d.cfg, strings.Replace(string(daemonCfg), hostport, "0.0.0.0:"+port, 1))
+	viaName := "https://localhost:" + port + "/api/v1"
+	d.writeCli(t, strings.Replace(old, "baseurl: @U@", "baseurl: "+viaName, 1))
+	if res, err := d.update(t, withRepin); err != nil || !res.Wrote || res.Entry.BaseURL != viaName {
+		t.Errorf("wildcard listener: %+v, %v", res, err)
+	}
+	d.writeCli(t, strings.Replace(old, "baseurl: @U@", "baseurl: https://localhost:1/api/v1", 1))
+	if res, err := d.update(t, withRepin); err != nil || !res.Wrote || res.Entry.BaseURL != d.url {
+		t.Errorf("wildcard listener, stale port: %+v, %v", res, err)
+	}
+	writeFile(t, d.cfg, string(daemonCfg))
+
 	// --repin enrols nothing: a daemon that does not know the client
 	// certificate has still shown its pins, and the entry is written.
 	d.writeCli(t, old)
@@ -371,6 +389,10 @@ func TestUpdateRefusalsAndDryRun(t *testing.T) {
 	body2 := d.writeCli(t, strings.Replace(keyEntries, "https://127", "http://127", 1))
 	if _, err := d.update(t, func(o *UpdateOptions) { o.Repin, o.Entry = true, "other" }); err == nil || !strings.Contains(err.Error(), "no https address") {
 		t.Errorf("--repin, http: %v", err)
+	}
+	// Its retry with --cert is a dry run when this was one.
+	if _, err := d.update(t, func(o *UpdateOptions) { o.Repin, o.Entry, o.DryRun = true, "other", true }); err == nil || !strings.Contains(unwrapCommands(err.Error()), "--cert --dry-run") {
+		t.Errorf("--repin --dry-run, http: %v", err)
 	}
 	d.unchanged(t, body2)
 	d.writeCli(t, keyEntries)

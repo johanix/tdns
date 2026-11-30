@@ -130,9 +130,10 @@ func readDaemonViper(abs string) (*viper.Viper, error) {
 // daemonSocket is the local admin socket the daemon on config file cfg
 // serves (tdns.ApiSocketPath, as the daemon works it out), or "" when it
 // serves none or the file cannot be read -- by anyone but root, typically,
-// who could not open the socket anyway. hostPorts are its TCP addresses as an
-// entry names them (apiBaseURL, then hostPort).
-func daemonSocket(cfg string) (sock string, hostPorts []string) {
+// who could not open the socket anyway. listen is its apiserver.addresses,
+// verbatim: listedAddress and servesAddress match an entry's address
+// against them.
+func daemonSocket(cfg string) (sock string, listen []string) {
 	abs, err := filepath.Abs(cfg)
 	if err != nil {
 		return "", nil
@@ -147,12 +148,41 @@ func daemonSocket(cfg string) (sock string, hostPorts []string) {
 	if sock == "" || tdns.CheckApiSocketPath(sock) != nil {
 		return "", nil
 	}
-	for _, a := range v.GetStringSlice("apiserver.addresses") {
-		if u, err := apiBaseURL(a); err == nil {
-			hostPorts = append(hostPorts, hostPort(u))
+	return sock, v.GetStringSlice("apiserver.addresses")
+}
+
+// listedAddress says whether hp, an entry's host:port, is one of the
+// daemon's listen addresses as an entry names it (apiBaseURL): a wildcard
+// listener's as loopback.
+func listedAddress(listen []string, hp string) bool {
+	for _, a := range listen {
+		if u, err := apiBaseURL(a); err == nil && hostPort(u) == hp {
+			return true
 		}
 	}
-	return sock, hostPorts
+	return false
+}
+
+// servesAddress says whether a daemon that listens on listen takes
+// connections at hp: an address it lists (listedAddress), or any address on
+// the port of a wildcard listener (0.0.0.0, ::, or no host), which takes
+// them on every address of its host, or behind a name or a NAT. Whether hp
+// is this host is the caller's to ask: a wildcard listener on another host
+// has the same port.
+func servesAddress(listen []string, hp string) bool {
+	if listedAddress(listen, hp) {
+		return true
+	}
+	_, port, err := net.SplitHostPort(hp)
+	if err != nil {
+		return false
+	}
+	for _, a := range listen {
+		if h, p, err := net.SplitHostPort(a); err == nil && p == port && (h == "" || h == "0.0.0.0" || h == "::") {
+			return true
+		}
+	}
+	return false
 }
 
 // readDaemonConfig loads a daemon config the way the daemon does: the main
