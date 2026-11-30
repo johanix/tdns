@@ -101,10 +101,11 @@ const refusedPathEnv = "TDNS_CLI_TEST_REFUSED_PATH"
 // (finding 3), and daemon status, which goes through RequestNG's own exit.
 func TestRefusedCommandsPrintThroughThePrinter(t *testing.T) {
 	if path := os.Getenv(refusedPathEnv); path != "" {
-		runRefusedPath(path, os.Getenv(refusedPathEnv+"_URL"))
+		runRefusedPath(path, os.Getenv(refusedPathEnv+"_URL"), os.Getenv(refusedPathEnv+"_PIN"))
 		return
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// TLS with a pin: the TCP API is https only.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var post struct{ Command string }
 		_ = json.NewDecoder(r.Body).Decode(&post)
 		route := strings.TrimPrefix(r.URL.Path, "/api/v1/")
@@ -115,7 +116,8 @@ func TestRefusedCommandsPrintThroughThePrinter(t *testing.T) {
 	for _, path := range []string{"config reload", "config reload-zones", "config status", "debug show-ta", "command status"} {
 		t.Run(path, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestRefusedCommandsPrintThroughThePrinter$")
-			cmd.Env = append(os.Environ(), refusedPathEnv+"="+path, refusedPathEnv+"_URL="+srv.URL)
+			cmd.Env = append(os.Environ(), refusedPathEnv+"="+path, refusedPathEnv+"_URL="+srv.URL,
+				refusedPathEnv+"_PIN="+tdns.SPKISHA256(srv.Certificate()))
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			err := cmd.Run()
@@ -123,7 +125,7 @@ func TestRefusedCommandsPrintThroughThePrinter(t *testing.T) {
 			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
 				t.Fatalf("exit: %v, want status 1; stdout %q, stderr %q", err, stdout.String(), stderr.String())
 			}
-			want := "Refused by tdns-auth (HTTP 403):\n  " + path + ": not available to application clients\n"
+			want := "Refused by auth (HTTP 403):\n  " + path + ": not available to application clients\n"
 			if stdout.String() != want {
 				t.Errorf("stdout\n%s\nwant\n%s", stdout.String(), want)
 			}
@@ -134,10 +136,11 @@ func TestRefusedCommandsPrintThroughThePrinter(t *testing.T) {
 	}
 }
 
-// runRefusedPath runs one command the way tdns-cli runs it, against url.
-func runRefusedPath(path, url string) {
+// runRefusedPath runs one command the way tdns-cli runs it, against url,
+// whose certificate has pin.
+func runRefusedPath(path, url, pin string) {
 	tdns.Globals.ApiClients = map[string]*tdns.ApiClient{
-		"tdns-auth": tdns.NewClient("tdns-auth", url+"/api/v1", "k", "X-API-Key", "insecure"),
+		"auth": tdns.NewClientWithOptions("auth", url+"/api/v1", tdns.ClientOptions{Pins: []string{pin}}),
 	}
 	switch path {
 	case "config reload":
