@@ -7,6 +7,7 @@ package imr
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log"
 	"log/slog"
@@ -56,6 +57,9 @@ type ForwardUpstream struct {
 	TLSServerName string
 	Label         string // "addr:port/transport", for logs and hooks
 	Client        core.DNSClienter
+	// caPool is the client's ca-file pool (nil: no ca-file), kept as
+	// TLSServerName is. LoadCAPool gives a new or rewritten file a new pool.
+	caPool *x509.CertPool
 
 	// Reachability state, fed by the startup probe and by live queries.
 	// "Reachable" means a DNS response arrived, whatever its rcode; only
@@ -439,6 +443,7 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 	}
 
 	var tlsConfig *tls.Config
+	var caPool *x509.CertPool
 	if core.IsEncryptedTransport(transport) {
 		tlsConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -464,6 +469,7 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 				return nil, fmt.Errorf("forward zone %s: upstream %s: %v", zone, u.Addr, err)
 			}
 			tlsConfig.RootCAs = pool
+			caPool = pool
 		}
 		if transport == core.TransportDoQ {
 			// NewDNSClient only fills these when handed a nil config.
@@ -482,6 +488,7 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 		TLSServerName: u.TLSServerName,
 		Label:         fmt.Sprintf("%s/%s", net.JoinHostPort(u.Addr, port), core.TransportToString[transport]),
 		Client:        core.NewDNSClient(transport, port, tlsConfig, core.WithLogger(lg)),
+		caPool:        caPool,
 	}, nil
 }
 

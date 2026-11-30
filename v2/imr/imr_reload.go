@@ -28,6 +28,7 @@ package imr
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -365,6 +366,7 @@ type upstreamKey struct {
 	TLSServerName string
 	Transport     core.Transport
 	Insecure      bool
+	CAPool        *x509.CertPool // the ca-file's pool: a new or rewritten file gives a new one
 }
 
 func (up *ForwardUpstream) key() upstreamKey {
@@ -374,6 +376,7 @@ func (up *ForwardUpstream) key() upstreamKey {
 		TLSServerName: up.TLSServerName,
 		Transport:     up.Transport,
 		Insecure:      up.Insecure,
+		CAPool:        up.caPool,
 	}
 }
 

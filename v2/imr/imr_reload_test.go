@@ -10,8 +10,13 @@
 package imr
 
 import (
+	"context"
+	"crypto/tls"
+	"encoding/pem"
+	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -19,6 +24,7 @@ import (
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -136,6 +142,118 @@ func TestReloadZonesRejectedConfigChangesNothing(t *testing.T) {
 	if len(imr.ForwardZones()) != 1 || imr.ForwardZones()[0] != before[0] {
 		t.Errorf("a refused reload changed the running forward table")
 	}
+}
+
+// TestReloadZonesAppliesCAFileEdits: a reload applies an edit to an
+// upstream's ca-file as it does one to its address or tls-server-name: the
+// zone is reported changed, and the upstream is rebuilt on the new anchor.
+// The upstream was carried across the edit instead, with the client built
+// for the old anchor, so the reload reported nothing and the resolver went
+// on trusting the certificate the operator had just withdrawn. Rewriting the
+// file in place is an edit too; reloading an untouched file is none.
+//
+// The upstream presents certificate B over DoT, verified: a query reaches it
+// only while the ca-file holds B. A holds an unrelated certificate, and no
+// ca-file means the system store, which trusts neither.
+func TestReloadZonesAppliesCAFileEdits(t *testing.T) {
+	certA, _ := newUpstreamTestCert(t)
+	certB, _ := newUpstreamTestCert(t)
+	addr, port, logr, stop := startTestUpstreamDoT(t, certB)
+	defer stop()
+
+	dir := t.TempDir()
+	writeCA := func(t *testing.T, path string, cert tls.Certificate) {
+		t.Helper()
+		data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := filepath.Join(dir, "a.pem"), filepath.Join(dir, "b.pem")
+	writeCA(t, a, certA)
+	writeCA(t, b, certB)
+
+	fwd := func(ca string) []ForwardConf {
+		return []ForwardConf{{Zone: "fwd.example.", Upstreams: []UpstreamConf{
+			{Addr: addr, Port: port, Transport: "dot", TLSServerName: "dns.test.example", CAFile: ca}}}}
+	}
+	newImr := func(t *testing.T, ca string) *Imr {
+		t.Helper()
+		imr := newReloadTestImr(t)
+		imr.attachCacheHooks()
+		if _, err := imr.ReloadZones(nil, fwd(ca)); err != nil {
+			t.Fatalf("first reload: %v", err)
+		}
+		return imr
+	}
+	queries := 0
+	verifies := func(imr *Imr) bool {
+		queries++
+		qname := fmt.Sprintf("q%d.fwd.example.", queries)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _, _, _, _ = imr.IterativeDNSQuery(ctx, qname, dns.TypeA, map[string]*cache.AuthServer{}, false, edns0.PrivacyNone)
+		return len(logr.find(qname, dns.TypeA)) > 0
+	}
+	reload := func(t *testing.T, imr *Imr, ca string, wantChanged bool) {
+		t.Helper()
+		res, err := imr.ReloadZones(nil, fwd(ca))
+		if err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		if got := slices.Equal(res.ForwardsChanged, []string{"fwd.example."}); got != wantChanged {
+			t.Errorf("forwards changed = %v, want fwd.example. reported: %v", res.ForwardsChanged, wantChanged)
+		}
+	}
+
+	for _, c := range []struct{ name, from, to string }{
+		{"a.pem to b.pem", a, b},
+		{"b.pem to a.pem", b, a},
+		{"none to b.pem", "", b},
+		{"b.pem to none", b, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			imr := newImr(t, c.from)
+			if got := verifies(imr); got != (c.from == b) {
+				t.Fatalf("before the reload: upstream verified = %v, want %v", got, c.from == b)
+			}
+			reload(t, imr, c.to, true)
+			if got := verifies(imr); got != (c.to == b) {
+				t.Errorf("after the reload: upstream verified = %v, want %v", got, c.to == b)
+			}
+		})
+	}
+
+	t.Run("the same file rewritten", func(t *testing.T) {
+		rot := filepath.Join(dir, "rotated.pem")
+		writeCA(t, rot, certA)
+		imr := newImr(t, rot)
+		// LoadCAPool sees a rewrite by its modification time; set one the
+		// first write cannot have, however coarse the file system's clock.
+		for i, cert := range []tls.Certificate{certB, certA} {
+			writeCA(t, rot, cert)
+			mtime := time.Now().Add(time.Duration(i+1) * time.Hour)
+			if err := os.Chtimes(rot, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+			reload(t, imr, rot, true)
+			if got, want := verifies(imr), i == 0; got != want {
+				t.Errorf("after rewrite %d: upstream verified = %v, want %v", i+1, got, want)
+			}
+		}
+	})
+
+	t.Run("an untouched file", func(t *testing.T) {
+		imr := newImr(t, b)
+		before := findZone(imr, "fwd.example.").Upstreams[0]
+		reload(t, imr, b, false)
+		if findZone(imr, "fwd.example.").Upstreams[0] != before {
+			t.Error("the upstream was rebuilt although its ca-file did not change")
+		}
+		if !verifies(imr) {
+			t.Error("upstream no longer verified")
+		}
+	})
 }
 
 // TestReloadZonesStubs: added, edited, untouched and removed stubs, and what
