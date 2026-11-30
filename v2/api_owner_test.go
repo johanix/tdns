@@ -8,10 +8,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -420,6 +422,183 @@ func TestZoneSetOwner(t *testing.T) {
 	}
 	if got := static.EffectiveApiOwner(); got != ApiOwnerConfig {
 		t.Errorf("a refused setowner changed the static zone's owner to %q", got)
+	}
+}
+
+// setOwnerAtTheDynamicConfigLock starts a zone setowner of zone to owner
+// while the caller holds dynamicConfigMutex, and returns once it waits for
+// that lock: it holds templateApplyMu, so the lock it waits for is the
+// other one. done gets what it returns.
+func setOwnerAtTheDynamicConfigLock(t *testing.T, zone, owner string) (done <-chan error) {
+	t.Helper()
+	ch := make(chan error, 1)
+	go func() {
+		_, _, err := Conf.SetZoneApiOwner(zone, owner)
+		ch <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	buf := make([]byte, 1<<20)
+	for {
+		select {
+		case err := <-ch:
+			t.Fatalf("setowner returned while the test held dynamicConfigMutex: %v", err)
+		default:
+		}
+		if templateApplyMu.TryLock() {
+			templateApplyMu.Unlock()
+		} else {
+			n := runtime.Stack(buf, true)
+			for n == len(buf) {
+				buf = make([]byte, 2*len(buf))
+				n = runtime.Stack(buf, true)
+			}
+			for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+				if strings.Contains(g, ".SetZoneApiOwner(") && strings.Contains(g, "Mutex).Lock(") {
+					return ch
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("setowner never waited for dynamicConfigMutex")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// holdDynamicConfigLock takes dynamicConfigMutex for the test; the
+// function it returns lets go of it, and runs at the end if the test has
+// not called it.
+func holdDynamicConfigLock(t *testing.T) (unlock func()) {
+	t.Helper()
+	dynamicConfigMutex.Lock()
+	held := true
+	unlock = func() {
+		if held {
+			held = false
+			dynamicConfigMutex.Unlock()
+		}
+	}
+	t.Cleanup(unlock)
+	return unlock
+}
+
+// zone setowner gives the zone its new owner only under dynamicConfigMutex,
+// the lock under which every writer of the dynamic config takes its
+// snapshot of the zones: while another writer holds it, the zone keeps the
+// owner it has. Once the lock is free the setowner completes.
+func TestZoneSetOwnerWaitsForTheDynamicConfigLockBeforeStaging(t *testing.T) {
+	ownerTestConf(t)
+	if resp := postZone(t, secondaryAdd("dyn.example."), &socketCaller); resp.Error {
+		t.Fatalf("add: %s", resp.ErrorMsg)
+	}
+	zd, _ := Zones.Get("dyn.example.")
+
+	unlock := holdDynamicConfigLock(t)
+	done := setOwnerAtTheDynamicConfigLock(t, "dyn.example.", "cert:provisioner")
+	during := zd.EffectiveApiOwner()
+	unlock()
+	if during != ApiOwnerApi {
+		t.Errorf("API owner %q while setowner waited for dynamicConfigMutex, want %q: staged before the lock", during, ApiOwnerApi)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("setowner, once the lock was free: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("setowner did not complete once the lock was free")
+	}
+	if got := zd.EffectiveApiOwner(); got != "cert:provisioner" {
+		t.Errorf("in memory: %q", got)
+	}
+	if got := persistedOwners(t)["dyn.example."]; got != "cert:provisioner" {
+		t.Errorf("in the dynamic config: %q", got)
+	}
+}
+
+// A setowner whose write fails leaves the zone's owner as it was, in
+// memory and in the dynamic config, also when another writer of the
+// dynamic config (a catalog update, a refresh, an API add or delete) went
+// first while the setowner waited for the lock. Had the new owner been
+// staged before the lock, that writer would have put it on disk, and the
+// setowner's rollback would have taken it back in memory only: reported
+// as unchanged, and back at the next restart.
+func TestAFailedSetOwnerLeavesTheZoneAndTheFileAsTheyWere(t *testing.T) {
+	ownerTestConf(t)
+	if resp := postZone(t, secondaryAdd("dyn.example."), &socketCaller); resp.Error {
+		t.Fatalf("add: %s", resp.ErrorMsg)
+	}
+	zd, _ := Zones.Get("dyn.example.")
+	if got := persistedOwners(t)["dyn.example."]; got != ApiOwnerApi {
+		t.Fatalf("setup: the dynamic config has API owner %q, want %q", got, ApiOwnerApi)
+	}
+	t.Cleanup(func() {
+		dynamicConfigMutex.Lock()
+		dynamicConfigBroken = false
+		dynamicConfigMutex.Unlock()
+	})
+
+	unlock := holdDynamicConfigLock(t)
+	done := setOwnerAtTheDynamicConfigLock(t, "dyn.example.", "cert:provisioner")
+	// The other writer, with the lock: it writes the zones as they are.
+	// Then the setowner's own write fails.
+	err := Conf.writeDynamicConfigFileLocked(Conf.getDynamicZonesFromZonesMap())
+	dynamicConfigBroken = true
+	unlock()
+	if err != nil {
+		t.Fatalf("the other writer: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "API owner unchanged") {
+			t.Fatalf("setowner with a failed write: %v, want API owner unchanged", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("setowner did not return once the lock was free")
+	}
+	if got := zd.EffectiveApiOwner(); got != ApiOwnerApi {
+		t.Errorf("in memory: %q after a failed setowner, want %q", got, ApiOwnerApi)
+	}
+	if got := persistedOwners(t)["dyn.example."]; got != ApiOwnerApi {
+		t.Errorf("the dynamic config has API owner %q after a failed setowner, want %q: a restart would bring it back", got, ApiOwnerApi)
+	}
+}
+
+// A setowner whose write is in place but could not be synced to disk
+// (errDynamicConfigNotSynced) stands, as an add or a modify does: the file
+// names the new owner, and rolling it back in memory would leave the two
+// apart. It is reported as done, with a warning that a crash could undo
+// it, each line within 72 characters as the CLI prints it.
+func TestASetOwnerNotSyncedToDiskStandsWithAWarning(t *testing.T) {
+	ownerTestConf(t)
+	if resp := postZone(t, secondaryAdd("dyn.example."), &socketCaller); resp.Error {
+		t.Fatalf("add: %s", resp.ErrorMsg)
+	}
+	prev := syncDynamicConfigDir
+	syncDynamicConfigDir = func(string) error { return errors.New("sync refused by the test") }
+	t.Cleanup(func() { syncDynamicConfigDir = prev })
+
+	resp := postZone(t, ZonePost{Command: "setowner", Zone: "dyn.example.", ApiOwner: "cert:provisioner"}, &socketCaller)
+	if resp.Error {
+		t.Fatalf("a setowner in place but not synced returned an error: %s", resp.ErrorMsg)
+	}
+	if resp.Msg != "zone dyn.example.: API owner cert:provisioner (was api)" {
+		t.Errorf("setowner said %q", resp.Msg)
+	}
+	if len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], "a crash could bring back the old owner") {
+		t.Errorf("warnings %q, want one that a crash could undo it", resp.Warnings)
+	}
+	for _, line := range append([]string{resp.Msg}, resp.Warnings...) {
+		if len("warning: "+line) > 72 {
+			t.Errorf("longer than 72 characters as printed: %q", line)
+		}
+	}
+	zd, _ := Zones.Get("dyn.example.")
+	if got := zd.EffectiveApiOwner(); got != "cert:provisioner" {
+		t.Errorf("in memory: %q, want the new owner kept", got)
+	}
+	if got := persistedOwners(t)["dyn.example."]; got != "cert:provisioner" {
+		t.Errorf("in the dynamic config: %q", got)
 	}
 }
 

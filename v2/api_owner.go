@@ -214,7 +214,8 @@ func (zd *ZoneData) apiOwnerFixedBy() string {
 // created over the API to a certificate client, or back to the operators
 // ("api"). The new owner is in the dynamic config before it is reported; a
 // failed write leaves the zone as it was. The warnings are for the operator:
-// an owner that no client of the running access file has.
+// an owner that no client of the running access file has, and a new owner
+// the file in place has but that may not survive a crash (not synced).
 func (conf *Config) SetZoneApiOwner(name, owner string) (msg string, warnings []string, err error) {
 	name = core.CanonicalizeName(dns.Fqdn(name))
 	if err := CheckSettableApiOwner(owner); err != nil {
@@ -236,14 +237,42 @@ func (conf *Config) SetZoneApiOwner(name, owner string) (msg string, warnings []
 	if old == owner {
 		return fmt.Sprintf("zone %s: API owner already %s", name, owner), warnings, nil
 	}
-	prev := zd.apiOwner.Load()
-	zd.setApiOwner(owner)
-	if err := conf.AddDynamicZoneToConfig(zd); err != nil {
-		zd.apiOwner.Store(prev)
+	err = conf.persistApiOwner(zd, owner)
+	if errors.Is(err, errDynamicConfigNotSynced) {
+		// In place, only not synced: the file names the new owner, so it
+		// stands, as an add's or a modify's zone does.
+		lgApi.Error("zone setowner: the dynamic config names the new API owner, but may not survive a crash",
+			"zone", name, "owner", owner, "error", err)
+		warnings = append(warnings, "not synced to disk: a crash could bring back the old owner")
+		err = nil
+	}
+	if err != nil {
 		return "", nil, fmt.Errorf("zone %s: API owner unchanged: the dynamic config could not be written: %w", name, err)
 	}
 	lgApi.Info("zone API owner changed", "zone", name, "from", old, "to", owner)
 	return fmt.Sprintf("zone %s: API owner %s (was %s)", name, owner, old), warnings, nil
+}
+
+// persistApiOwner sets zd's API owner and writes the dynamic config, or
+// puts back the owner zd had when the write fails. All of it
+// under dynamicConfigMutex, under which every writer of the dynamic config
+// takes its snapshot of the zones: staged before the lock, the new owner
+// could go to disk with another write while this one waits, and a failed
+// write here would then take it back in memory only, to come back at the
+// next restart. A write that is in place but not synced
+// (errDynamicConfigNotSynced) names the new owner, which is kept. The
+// caller holds templateApplyMu, which is taken before dynamicConfigMutex;
+// nothing done under dynamicConfigMutex takes it.
+func (conf *Config) persistApiOwner(zd *ZoneData, owner string) error {
+	dynamicConfigMutex.Lock()
+	defer dynamicConfigMutex.Unlock()
+	prev := zd.apiOwner.Load()
+	zd.setApiOwner(owner)
+	err := conf.addDynamicZoneToConfigLocked(zd)
+	if err != nil && !errors.Is(err, errDynamicConfigNotSynced) {
+		zd.apiOwner.Store(prev)
+	}
+	return err
 }
 
 // apiOwnerClientWarnings warns when owner names a certificate client the

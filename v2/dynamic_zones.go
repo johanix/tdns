@@ -920,6 +920,18 @@ func (conf *Config) AddDynamicZoneToConfig(zd *ZoneData) error {
 	return conf.WriteDynamicConfigFile()
 }
 
+// addDynamicZoneToConfigLocked is AddDynamicZoneToConfig for a caller that
+// holds dynamicConfigMutex (zone setowner, persistApiOwner).
+func (conf *Config) addDynamicZoneToConfigLocked(zd *ZoneData) error {
+	if conf.DynamicZones.ConfigFile == "" {
+		return nil // No config file configured, nothing to do
+	}
+	if !conf.ShouldPersistZone(zd) {
+		return nil // Zone should not be persisted
+	}
+	return conf.writeDynamicConfigFileLocked(conf.getDynamicZonesFromZonesMap())
+}
+
 // RemoveDynamicZoneFromConfig removes a zone from the dynamic config file
 func (conf *Config) RemoveDynamicZoneFromConfig(zoneName string) error {
 	if conf.DynamicZones.ConfigFile == "" {
