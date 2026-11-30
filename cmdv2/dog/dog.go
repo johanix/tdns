@@ -581,7 +581,8 @@ See guide/app-dog.md for the long form.
 
 				tries := triesFrom(options)
 				var res *dns.Msg
-				res, err = exchangeWithTries(client, m, server, tries) // FIXME: duration is always zero
+				var xres core.ExchangeResult
+				res, xres, err = exchangeWithTries(client, m, server, tries) // FIXME: duration is always zero
 				if err == nil && res != nil && res.Truncated && t == core.TransportDo53 && !forceTCP {
 					// Warn if strict privacy was requested and we are falling
 					// back to unencrypted TCP.
@@ -608,7 +609,7 @@ See guide/app-dog.md for the long form.
 					// queries"; the fallback is a second client on a path that
 					// is already slower than the one that truncated, so it gets
 					// the same budget rather than a single shot.
-					res, err = exchangeWithTries(tcpClient, m, server, tries)
+					res, xres, err = exchangeWithTries(tcpClient, m, server, tries)
 					options["transport"] = "Do53-TCP"
 				}
 
@@ -628,6 +629,11 @@ See guide/app-dog.md for the long form.
 				if showDNSMessageTrace() {
 					fmt.Println()
 					fmt.Println("*** Incoming DNS response:")
+				}
+				// The footer shows the address the query went to, which for a
+				// server given as a name only the connection knows.
+				if xres.RemoteAddr != "" {
+					options[tdns.OptionRemoteAddr] = xres.RemoteAddr
 				}
 				tdns.MsgPrint(res, server, elapsed, short, options)
 				if tsigSigned && res != nil {
@@ -861,13 +867,17 @@ func triesFrom(options map[string]string) int {
 // returns the message alongside that error, which is why the caller prints it)
 // -- and asking the same server the same question again cannot change it,
 // only make the failure slower and noisier.
-func exchangeWithTries(client *core.DNSClient, m *dns.Msg, server string, tries int) (*dns.Msg, error) {
+//
+// The ExchangeResult is the last attempt's; its RemoteAddr is the address
+// that attempt actually connected to.
+func exchangeWithTries(client *core.DNSClient, m *dns.Msg, server string, tries int) (*dns.Msg, core.ExchangeResult, error) {
 	var res *dns.Msg
+	var xres core.ExchangeResult
 	var err error
 	for attempt := 1; ; attempt++ {
-		res, _, err = client.Exchange(m, server, false)
+		res, _, xres, err = client.ExchangeWithResult(m, server, false)
 		if err == nil || res != nil || attempt >= tries {
-			return res, err
+			return res, xres, err
 		}
 		if tdns.Globals.Verbose {
 			fmt.Fprintf(os.Stderr, ";; attempt %d/%d failed: %v\n", attempt, tries, err)
