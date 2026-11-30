@@ -253,10 +253,13 @@ func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string)
 	}
 	if crr == nil && rrcache.canFetch(ctx) {
 		// The fetch caches what it gets, answer or denial, with its verdict.
+		// What it got with TTL 0 is cached already expired, and is read as
+		// it is stored (fetchedEntry).
+		since := Now()
 		if _, err := rrcache.Resolver.Fetch(ctx, name, dns.TypeDS); err != nil && rrcache.Verbose {
 			rrcache.Logger.Printf("ValidateRRset: DS query for %q failed: %v", name, err)
 		}
-		crr = rrcache.Get(name, dns.TypeDS)
+		crr = rrcache.fetchedEntry(name, dns.TypeDS, since)
 		if crr == nil {
 			if link := rrcache.cnameLinkAt(name); link != nil {
 				return rrcache.cnameCutEvidence(name, link)

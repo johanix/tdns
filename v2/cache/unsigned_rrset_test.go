@@ -164,6 +164,27 @@ func TestUnsignedDataBelowAProvenInsecureDelegationIsInsecure(t *testing.T) {
 	}
 }
 
+// The same proof, fetched for the question, with an SOA of TTL 0.
+// delegationEvidence read the denial the fetch had cached with Get, which
+// drops an entry stored already expired, and found no answer: the data was
+// Bogus.
+func TestUnsignedDataBelowAFetchedInsecureDelegationWithTTL0IsInsecure(t *testing.T) {
+	rrcache, k := secCache(t)
+	var n int
+	fetch := aMomentLater(forwardedDSFetcher(t, rrcache, newKidZone(t),
+		[]*core.RRset{k.sign(t, soaTTL0For(t, secZone)), kidInsecureNSEC(t, k)}, &n))
+
+	if state := validateUnsigned(t, rrcache, kidWWW+" 300 IN A 192.0.2.2", fetch); state != ValidationStateInsecure {
+		t.Fatalf("state %s, want insecure", ValidationStateToString[state])
+	}
+	if n != 1 {
+		t.Errorf("%d DS question(s), want 1", n)
+	}
+	if z, ok := rrcache.ZoneMap.Get(secKid); !ok || z.GetState() != ValidationStateInsecure {
+		t.Fatalf("the proven insecure delegation %s is not in ZoneMap as insecure", secKid)
+	}
+}
+
 // The proofs that must not pass for an insecure delegation.
 func TestWhatDoesNotProveAnInsecureDelegation(t *testing.T) {
 	cases := []struct {
