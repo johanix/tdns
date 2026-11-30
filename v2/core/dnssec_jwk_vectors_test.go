@@ -252,6 +252,11 @@ func (s *jwkVectorState) bytesOf(member string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("member %q missing or not a string", member)
 	}
+	// Go's decoder skips CR and LF even in strict mode; the vector check
+	// must not be more lenient than the codec, which refuses them.
+	if strings.ContainsAny(v, "\r\n") {
+		return nil, fmt.Errorf("member %q holds a CR or LF", member)
+	}
 	b, err := base64.RawURLEncoding.Strict().DecodeString(v)
 	if err != nil {
 		return nil, fmt.Errorf("member %q is not canonical unpadded base64url: %w", member, err)
@@ -843,6 +848,14 @@ func TestDNSSECJWKVectorChecksHaveTeeth(t *testing.T) {
 			"kid-thumbprint", "kid that is not the thumbprint"},
 		{ed, func(j string) string { return strings.Replace(j, `"d": "Dz9K`, `"d": "Dz9L`, 1) },
 			"private-matches-public", "seed that does not give x"},
+		// Go's base64 decoder skips CR and LF even in strict mode. The kid
+		// leaves out the private members, so a line feed hidden in "d" would
+		// decode to the same seed and pass every other step; only the
+		// encoding check can see it. The same for a public member.
+		{ed, func(j string) string { return strings.Replace(j, `"d": "Dz9K`, `"d": "Dz9K\n`, 1) },
+			"encoding", "line feed inside the private seed"},
+		{ed, func(j string) string { return strings.Replace(j, `"x": "xX2g`, `"x": "xX2g\r`, 1) },
+			"encoding", "carriage return inside a public member"},
 		{ed, func(j string) string { return strings.Replace(j, `"dnskey"`, `"dnskeyx"`, 1) },
 			"dnskey-parameter", "no dnskey parameter"},
 		{rsaVec, func(j string) string { return strings.Replace(j, `"dq": "HGtz`, `"dq": "HGt0`, 1) },
