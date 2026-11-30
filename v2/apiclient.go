@@ -18,7 +18,9 @@ import (
 
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
+	"sync/atomic"
 )
 
 // ClientOptions is how a management API client verifies the daemon and
@@ -188,9 +190,13 @@ func (api *ApiClient) requestURLs(endpoint string) ([]string, error) {
 
 // send is the request method endpoint with body (nil for none), sent to each
 // of requestURLs in turn until one answers, as RequestNG does: an address
-// that cannot be reached is skipped, and the first reply, whatever its
-// status, is the answer (requestHelper). When no address answers, the error
-// is the last one's, naming every address tried when there were several.
+// the request did not reach is skipped, and the first reply, whatever its
+// status, is the answer (requestHelper). A request that may have reached a
+// daemon and got no reply is not sent again unless it changes nothing (GET,
+// HEAD): two addresses can reach the same daemon, and a POST it carried out
+// before the connection broke (zone bump) would be carried out twice. When
+// no address answers, the error is the last one's, naming every address
+// tried when there were several.
 func (api *ApiClient) send(method, endpoint string, body []byte) (int, []byte, error) {
 	if api == nil {
 		return 501, nil, fmt.Errorf("api client is nil")
@@ -225,17 +231,27 @@ func (api *ApiClient) send(method, endpoint string, body []byte) (int, []byte, e
 }
 
 // requestHelper sends req and reads the reply. unreached is set when the
-// request got no reply (Client.Do failed), so that send tries the next
-// address; an error with unreached false is the daemon's answer, or a
-// setting of this client that no address would change.
+// request got no reply (Client.Do failed) and may go to the next address:
+// it failed before its headers were written, so no daemon has it, or it
+// changes nothing (GET, HEAD). send then tries the next address. An error
+// with unreached false is the daemon's answer, a setting of this client
+// that no address would change, or a request that may have been carried
+// out.
 func (api *ApiClient) requestHelper(req *http.Request) (status int, body []byte, unreached bool, err error) {
 
 	req.Header.Add("Content-Type", "application/json")
 
+	// The headers are written before anything is sent (and before the
+	// body): a request that fails before then reached no daemon.
+	var wrote atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteHeaders: func() { wrote.Store(true) },
+	}))
 	resp, err := api.Client.Do(req)
 
 	if err != nil {
-		return 501, nil, true, err
+		safe := req.Method == http.MethodGet || req.Method == http.MethodHead
+		return 501, nil, !wrote.Load() || safe, err
 	}
 
 	defer resp.Body.Close()

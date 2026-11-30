@@ -63,10 +63,11 @@ func AcquireRolloverLock(zone string) *sync.Mutex {
 // outside the rollover machinery -- EnsureActiveDnssecKeys reconciling,
 // promoting and making a zone's first keys, the key state worker's standby
 // keys, a policy reset's regenerated ones, a SIG(0) bootstrap's and its
-// setup's new key -- against a zone delete taking the zone's keys
-// (removeZoneKeys). Each checks zd.removed under it (lockZoneKeys), so its
-// writes are either made before the delete takes the lock, and go with the
-// zone, or not made at all.
+// setup's new key, and the record of the zone's DNSSEC policy
+// (writePolicyRecord) -- against a zone delete taking the zone's keys and
+// that record (removeZoneKeys). Each checks zd.removed under it
+// (lockZoneKeys), so its writes are either made before the delete takes
+// the lock, and go with the zone, or not made at all.
 //
 // Not the rollover lock, which a caller of those paths can hold: a policy
 // change holds it across its re-sign, which makes a keyless zone's first
@@ -74,7 +75,7 @@ func AcquireRolloverLock(zone string) *sync.Mutex {
 // makes keys with zd.mu held and a policy apply with policyApplyMu held.
 // Taking the rollover lock there would deadlock against the policy change,
 // or against itself. This one is a leaf: held only around the zd.removed
-// check and the KeyDB work that makes or counts keys, which takes no
+// check and the KeyDB work that makes, counts or records, which takes no
 // ZoneData lock, so a caller may hold zd.mu, policyApplyMu, templateApplyMu
 // or the rollover lock when it takes it. It must not be taken with a KeyDB
 // transaction open: the KeyDB work under it begins its own. removeZoneKeys

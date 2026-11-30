@@ -305,8 +305,13 @@ func (zd *ZoneData) replaceSignaturesNow(ctx context.Context) {
 	lgSigner.Debug("resigner: replacing signatures after a key-state change", "zone", zd.ZoneName)
 	newrrsigs, err := zd.ResignZone(ctx, zd.KeyDB)
 	if isNoKeysForRemovedZone(err) {
-		// The zone was deleted or replaced since the request was queued:
-		// nothing is owed, and noKeysForRemovedZone has said so.
+		// The ZoneData was deleted or replaced since the request was
+		// queued, and noKeysForRemovedZone has said so. The replace stays
+		// owed all the same: a modify whose config rewrite fails puts this
+		// ZoneData back, still serving signatures by the retired keys. One
+		// that is gone for good is in no sweep (resignCandidates reads
+		// Zones), so the mark costs nothing there.
+		zd.markResignPending()
 		return
 	}
 	if err != nil {

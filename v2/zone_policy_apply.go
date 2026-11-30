@@ -247,17 +247,40 @@ func applyZonePolicyTransactionalLocked(
 	// Zone is now signed under newPol. Persist the last-applied record. A
 	// persistence failure does NOT revert the binding (the zone IS correctly
 	// signed); it is surfaced so the caller logs it. On restart the zone
-	// re-derives intent and re-converges.
-	if perr := SetZoneAppliedPolicy(kdb, zd.ZoneName, newName, string(source)); perr != nil {
+	// re-derives intent and re-converges. Neither record is made for a
+	// zone deleted since it was signed (writePolicyRecord).
+	if perr := zd.writePolicyRecord(func() error {
+		return SetZoneAppliedPolicy(kdb, zd.ZoneName, newName, string(source))
+	}); perr != nil {
 		return newRRSIGs, fmt.Errorf("zone %s re-signed under %q but persisting applied policy failed: %w", zd.ZoneName, newName, perr)
 	}
 
 	if source == PolicyApplySourceCommand {
-		if perr := SetZonePolicyOverride(kdb, zd.ZoneName, newName); perr != nil {
+		if perr := zd.writePolicyRecord(func() error {
+			return SetZonePolicyOverride(kdb, zd.ZoneName, newName)
+		}); perr != nil {
 			return newRRSIGs, fmt.Errorf("zone %s re-signed under %q but persisting the CLI override failed (the change will not survive restart): %w", zd.ZoneName, newName, perr)
 		}
 	}
 	return newRRSIGs, nil
+}
+
+// writePolicyRecord makes write, a write to the zone's ZonePolicyOverride
+// row (its CLI override or its last-applied policy), under the zone keys
+// lock, and only while zd is still the zone's (lockZoneKeys). A zone
+// delete deletes that row with the zone's keys, under the same lock, after
+// it has marked zd (removeZoneKeys): a record written before goes with the
+// zone, and one that comes after is not written, so a zone added later
+// under the same name never starts from the old zone's policy. For a
+// ZoneData that has left Zones it returns errNoKeysForRemovedZone. Only
+// KeyDB work may run in write, with no transaction open.
+func (zd *ZoneData) writePolicyRecord(write func() error) error {
+	unlock, err := zd.lockZoneKeys("record the DNSSEC policy")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return write()
 }
 
 // backfillAppliedIfEligible records applied = intent WITHOUT a forced re-sign
@@ -291,7 +314,9 @@ func backfillAppliedIfEligible(kdb *KeyDB, zd *ZoneData, intentName string, inte
 	if !zoneServesIntentSOASig(zd, intentPol) {
 		return false, nil
 	}
-	if err := SetZoneAppliedPolicy(kdb, zd.ZoneName, intentName, string(PolicyApplySourceConfig)); err != nil {
+	if err := zd.writePolicyRecord(func() error {
+		return SetZoneAppliedPolicy(kdb, zd.ZoneName, intentName, string(PolicyApplySourceConfig))
+	}); err != nil {
 		return false, err
 	}
 	return true, nil

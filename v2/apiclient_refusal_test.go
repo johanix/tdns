@@ -1,6 +1,7 @@
 package tdns
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"net"
@@ -185,5 +186,68 @@ func TestPostTriesEachAddress(t *testing.T) {
 	plain := &ApiClient{BaseUrl: live.URL + "/api", Client: &http.Client{}}
 	if status, _, err := plain.Post("/catalog", []byte("{}")); err != nil || status != http.StatusOK {
 		t.Errorf("no Addresses: status %d, err %v", status, err)
+	}
+}
+
+// A request that may have reached the daemon, and got no reply, is not sent
+// to the next address unless it changes nothing: two addresses can reach
+// the same daemon, and a POST carried out before the connection broke
+// would be carried out twice. A GET is sent again, and an address that
+// refuses the connection is skipped for every method.
+func TestSendDoesNotReplayAMutationThatGotNoReply(t *testing.T) {
+	var hits atomic.Int32
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		json.NewEncoder(w).Encode(CommandResponse{Status: "ok", Msg: r.Method + " " + r.URL.Path})
+	}))
+	defer live.Close()
+	liveAddr := strings.TrimPrefix(live.URL, "http://")
+
+	// Reads each request and hangs up without a reply.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var dropped atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				if _, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
+					dropped.Add(1)
+				}
+			}(c)
+		}
+	}()
+	dropAddr := ln.Addr().String()
+
+	api := &ApiClient{BaseUrl: "http://" + dropAddr + "/api", Addresses: []string{dropAddr, liveAddr}, Client: &http.Client{}}
+	for _, tc := range []struct {
+		method string
+		call   func() (int, []byte, error)
+	}{
+		{"POST", func() (int, []byte, error) { return api.Post("/zone", []byte("{}")) }},
+		{"PUT", func() (int, []byte, error) { return api.Put("/zone", []byte("{}")) }},
+		{"DELETE", func() (int, []byte, error) { return api.Delete("/zone") }},
+	} {
+		hits.Store(0)
+		if _, _, err := tc.call(); err == nil || hits.Load() != 0 {
+			t.Errorf("%s with no reply from the first address: err %v, %d request(s) to the next; want the error and none", tc.method, err, hits.Load())
+		}
+	}
+	if dropped.Load() != 3 {
+		t.Errorf("the first address read %d request(s), want 3", dropped.Load())
+	}
+
+	hits.Store(0)
+	status, buf, err := api.Get("/zone")
+	var cr CommandResponse
+	if err != nil || status != http.StatusOK || json.Unmarshal(buf, &cr) != nil || cr.Msg != "GET /api/zone" || hits.Load() != 1 {
+		t.Errorf("GET with no reply from the first address: status %d, err %v, body %q; want the next address's answer", status, err, buf)
 	}
 }

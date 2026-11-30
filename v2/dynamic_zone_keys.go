@@ -215,15 +215,21 @@ func (r *ZoneRemoval) Msg() string {
 		// it needs its keys. Nothing here can tell when it is; the next
 		// rewrite of the dynamic config that is synced puts it there, as that
 		// file does not name the zone either. That rewrite does not delete
-		// the keys, so the commands come with the step they must wait for.
+		// the keys, so the commands come with the two things they must wait
+		// for. That a rewrite was synced only the log tells: an add or a
+		// modify whose rewrite was not synced stands, and reports success
+		// (dynamicConfigRewriteFailed). And that the zone is still gone: a
+		// re-add takes the keys back, and the commands would delete a live
+		// zone's keys.
 		lines = append(lines, fmt.Sprintf("zone %s deleted, but a crash could bring it back: %s", r.Zone, r.NotSynced))
 		if r.KeepKeys {
 			lines = append(lines, "its keys were kept, as asked; a re-add takes them back")
 			break
 		}
 		lines = append(lines,
-			"its keys were kept, and must stay until the removal is on disk: the next zone add, modify or delete that succeeds puts it there, but does not delete them",
-			"after that, delete them; \"keystore sig0 list\" shows the SIG(0) key IDs:")
+			"its keys were kept, and must stay until the removal is on disk",
+			"it is on disk once the daemon logs \"wrote dynamic config file\" for a later zone add, modify or delete; a rewrite it could not sync logs an error instead, even when the command succeeds",
+			fmt.Sprintf("then, unless zone %s has been added again (a re-add takes the keys back), delete them; \"keystore sig0 list\" shows the SIG(0) key IDs:", r.Zone))
 		lines = append(lines, r.keyDeleteCommands()...)
 
 	case r.KeepKeys:

@@ -685,6 +685,9 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 	if err != nil {
 		return nil, err
 	}
+	if testHookEnsureKeys != nil {
+		testHookEnsureKeys("made")
+	}
 	if madeZSK {
 		WarnLargeAlgZoneSigningRole(zd, "ZSK", zd.DnssecPolicy.ZSKAlgorithm, Conf.IsLargeAlgorithm, zdLocked)
 	}
@@ -703,6 +706,12 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 	dak, err = zd.refreshActiveDnssecKeys(kdb, "before publishing")
 	if err != nil {
 		return nil, err
+	}
+	// The keys were read by name again, after the zone keys lock was
+	// released: a ZoneData removed meanwhile neither publishes nor signs
+	// with them, as after the lookup above.
+	if zd.removed.Load() {
+		return nil, zd.noKeysForRemovedZone("EnsureActiveDnssecKeys")
 	}
 
 	// Publish DNSKEYs to the zone so they're available in queries and AXFR.
@@ -743,7 +752,8 @@ func (zd *ZoneData) noKeysForRemovedZone(op string) error {
 // testHookEnsureKeys, when set, runs in EnsureActiveDnssecKeys at each
 // stage: "lookup" before it looks up the active keys, "reconcile" before
 // it takes the zone keys lock for the algorithm reconcile, "make" once it
-// has found keys missing, before it takes the lock to promote or make them.
+// has found keys missing, before it takes the lock to promote or make them,
+// "made" once it has released that lock, before it reads the keys again.
 var testHookEnsureKeys func(stage string)
 
 // makeMissingDnssecKeys generates the zone's active KSK and real ZSK

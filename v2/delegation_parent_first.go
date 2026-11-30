@@ -299,6 +299,21 @@ func (zd *ZoneData) applyParentFirst(ctx context.Context, ur UpdateRequest, forc
 		}
 	}
 
+	// An application client's update asks the parent only while the zone
+	// is the one it was authorized on, and still its own: checked here,
+	// under the delegation lock, after the additions (whose apply checked
+	// it as well) and right before the parent is asked. What the parent has
+	// confirmed cannot be taken back: a zone handed over while the parent
+	// is being asked still has the removal at the parent, and its apply
+	// here is refused (the parent is ahead, logged below).
+	if err := zd.appUpdateTargetRefusal(ur); err != nil {
+		note := "nothing was sent to the parent"
+		if len(change.early) > 0 {
+			note += "; the additions applied before asking stay"
+		}
+		return true, "", fmt.Errorf("%w\n  %s", err, note)
+	}
+
 	// 2.
 	cctx, cancel := context.WithTimeout(ctx, parentFirstTimeout)
 	cmsg, cerr := confirm(cctx, change.status)

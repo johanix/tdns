@@ -180,7 +180,13 @@ func (zd *ZoneData) generateBootstrapSig0Key(alg uint8) (*KeystoreResponse, erro
 		return nil, err
 	}
 	defer unlock()
-	if sak, err := zd.KeyDB.GetSig0Keys(zd.ZoneName, Sig0StateActive); err == nil && len(sak.Keys) > 0 {
+	// A failed lookup is no proof that there is no active key: making one
+	// then could leave the zone two.
+	sak, err := zd.KeyDB.GetSig0Keys(zd.ZoneName, Sig0StateActive)
+	if err != nil {
+		return nil, err
+	}
+	if len(sak.Keys) > 0 {
 		return nil, nil
 	}
 	return zd.KeyDB.Sig0KeyMgmt(nil, KeystorePost{

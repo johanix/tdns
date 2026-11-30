@@ -404,7 +404,10 @@ type ZonePost struct {
 	ApiOwner string `json:"apiowner,omitempty"`
 	// KeepKeys (delete only) leaves the zone's DNSSEC and SIG(0) keys in the
 	// keystore, for a re-add of the zone to take back. By default they are
-	// deleted with the zone.
+	// deleted with the zone, but not when the removal could not be synced
+	// to disk: the keys are then kept whatever KeepKeys says, and the
+	// response says so (ZoneRemoval.NotSynced). An application client may
+	// not set it: its delete with KeepKeys is refused, and the zone stays.
 	KeepKeys bool `json:"keepkeys,omitempty"`
 }
 

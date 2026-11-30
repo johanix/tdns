@@ -602,6 +602,127 @@ func TestASetOwnerNotSyncedToDiskStandsWithAWarning(t *testing.T) {
 	}
 }
 
+// The same setowner again, after one whose write was not synced to disk,
+// writes the dynamic config again instead of answering "already": it
+// repeats the warning while the sync fails, and says so once it is synced.
+// After that it is the no-op it always was, and writes nothing.
+func TestASetOwnerAgainAfterANotSyncedOneWritesAgain(t *testing.T) {
+	ownerTestConf(t)
+	if resp := postZone(t, secondaryAdd("dyn.example."), &socketCaller); resp.Error {
+		t.Fatalf("add: %s", resp.ErrorMsg)
+	}
+	failSync := true
+	prev := syncDynamicConfigDir
+	syncDynamicConfigDir = func(dir string) error {
+		if failSync {
+			return errors.New("sync refused by the test")
+		}
+		return prev(dir)
+	}
+	t.Cleanup(func() { syncDynamicConfigDir = prev })
+	writes := func() uint64 {
+		dynamicConfigMutex.Lock()
+		defer dynamicConfigMutex.Unlock()
+		return dynamicConfigWrites
+	}
+	setowner := func() ZoneResponse {
+		t.Helper()
+		resp := postZone(t, ZonePost{Command: "setowner", Zone: "dyn.example.", ApiOwner: "cert:provisioner"}, &socketCaller)
+		if resp.Error {
+			t.Fatalf("setowner: %s", resp.ErrorMsg)
+		}
+		return resp
+	}
+	notSynced := func(resp ZoneResponse) bool {
+		return len(resp.Warnings) == 1 && strings.Contains(resp.Warnings[0], "a crash could bring back the old owner")
+	}
+
+	if resp := setowner(); !notSynced(resp) {
+		t.Fatalf("the first setowner: %q %q, want a not-synced warning", resp.Msg, resp.Warnings)
+	}
+	before := writes()
+	if resp := setowner(); !notSynced(resp) || resp.Msg != "zone dyn.example.: API owner already cert:provisioner" {
+		t.Errorf("again, still not synced: %q %q, want the warning repeated", resp.Msg, resp.Warnings)
+	}
+	if writes() == before {
+		t.Error("again, still not synced: the dynamic config was not written again")
+	}
+
+	failSync = false
+	if resp := setowner(); len(resp.Warnings) != 0 || resp.Msg != "zone dyn.example.: API owner already cert:provisioner (now synced)" {
+		t.Errorf("again, synced: %q %q", resp.Msg, resp.Warnings)
+	}
+	before = writes()
+	if resp := setowner(); len(resp.Warnings) != 0 || resp.Msg != "zone dyn.example.: API owner already cert:provisioner" {
+		t.Errorf("again, on disk: %q %q", resp.Msg, resp.Warnings)
+	}
+	if writes() != before {
+		t.Error("again, on disk: the dynamic config was written")
+	}
+	if got := persistedOwners(t)["dyn.example."]; got != "cert:provisioner" {
+		t.Errorf("in the dynamic config: %q", got)
+	}
+}
+
+// zone setowner puts the new owner in force only once the dynamic config
+// that names it is written. While it is written, the zone has the owner it
+// had, for every reader of it (the application scope checks read it with
+// no lock), so a write that fails takes back nothing anyone could have
+// acted on.
+func TestZoneSetOwnerIsInForceOnlyOnceWritten(t *testing.T) {
+	ownerTestConf(t)
+	if resp := postZone(t, secondaryAdd("dyn.example."), &socketCaller); resp.Error {
+		t.Fatalf("add: %s", resp.ErrorMsg)
+	}
+	zd, _ := Zones.Get("dyn.example.")
+	var during, written string
+	failWrite := false
+	testHookApiOwnerWriting = func(z *ZoneData, zones []ZoneConf) {
+		during = z.EffectiveApiOwner()
+		for _, zc := range zones {
+			if zc.Name == "dyn.example." {
+				written = zc.ApiOwner
+			}
+		}
+		// Under dynamicConfigMutex, which guards it.
+		dynamicConfigBroken = failWrite
+	}
+	t.Cleanup(func() {
+		testHookApiOwnerWriting = nil
+		dynamicConfigMutex.Lock()
+		dynamicConfigBroken = false
+		dynamicConfigMutex.Unlock()
+	})
+
+	if _, _, err := Conf.SetZoneApiOwner("dyn.example.", "cert:provisioner"); err != nil {
+		t.Fatalf("setowner: %v", err)
+	}
+	if written != "cert:provisioner" {
+		t.Errorf("the write named API owner %q, want cert:provisioner", written)
+	}
+	if during != ApiOwnerApi {
+		t.Errorf("API owner %q while the dynamic config was written, want %q: in force before it is on disk", during, ApiOwnerApi)
+	}
+	if got := zd.EffectiveApiOwner(); got != "cert:provisioner" {
+		t.Errorf("after the write: %q", got)
+	}
+
+	// A write that fails: the zone never had the owner it would have named.
+	failWrite = true
+	if _, _, err := Conf.SetZoneApiOwner("dyn.example.", "cert:other"); err == nil || !strings.Contains(err.Error(), "API owner unchanged") {
+		t.Fatalf("setowner with a failed write: %v, want API owner unchanged", err)
+	}
+	if during != "cert:provisioner" {
+		t.Errorf("API owner %q during a write that failed, want cert:provisioner", during)
+	}
+	if got := zd.EffectiveApiOwner(); got != "cert:provisioner" {
+		t.Errorf("after a failed write: %q", got)
+	}
+	if got := persistedOwners(t)["dyn.example."]; got != "cert:provisioner" {
+		t.Errorf("the dynamic config has API owner %q after a failed setowner", got)
+	}
+}
+
 // A catalog member has its catalog zone's API owner, looked up when asked:
 // a new owner of the catalog zone is the member's at once. It records none
 // of its own in the dynamic config.
