@@ -212,9 +212,9 @@ func (zd *ZoneData) apiOwnerFixedBy() string {
 
 // SetZoneApiOwner is the `zone setowner` core (design 4.8): it hands a zone
 // created over the API to a certificate client, or back to the operators
-// ("api"). The new owner is in the dynamic config before it is reported; a
-// failed write leaves the zone as it was. The warnings are for the operator:
-// an owner that no client of the running access file has.
+// ("api"). The new owner is in the dynamic config before it is in force or
+// reported; a failed write leaves the zone as it was. The warnings are for
+// the operator: an owner that no client of the running access file has.
 func (conf *Config) SetZoneApiOwner(name, owner string) (msg string, warnings []string, err error) {
 	name = core.CanonicalizeName(dns.Fqdn(name))
 	if err := CheckSettableApiOwner(owner); err != nil {
@@ -243,23 +243,25 @@ func (conf *Config) SetZoneApiOwner(name, owner string) (msg string, warnings []
 	return fmt.Sprintf("zone %s: API owner %s (was %s)", name, owner, old), warnings, nil
 }
 
-// persistApiOwner sets zd's API owner and writes the dynamic config, or
-// puts back the owner zd had when the write fails. All of it
-// under dynamicConfigMutex, under which every writer of the dynamic config
-// takes its snapshot of the zones: staged before the lock, the new owner
-// could go to disk with another write while this one waits, and a failed
-// write here would then take it back in memory only, to come back at the
-// next restart. The caller holds templateApplyMu, which is taken before
+// persistApiOwner writes the dynamic config with owner as zd's API owner,
+// and gives zd that owner only once the new file is in place. The readers
+// of a zone's owner hold no lock: an owner set before the write would be
+// in force for them while it was written, and putting the old one back
+// after a failed write could not take back what was done under it.
+//
+// All of it under dynamicConfigMutex, under which every writer of the
+// dynamic config takes its snapshot of the zones: the new owner is
+// nowhere another writer could see it until this write has put it on
+// disk, and set before the lock is let go, so every later snapshot has it.
+// The caller holds templateApplyMu, which is taken before
 // dynamicConfigMutex; nothing done under dynamicConfigMutex takes it.
 func (conf *Config) persistApiOwner(zd *ZoneData, owner string) error {
 	dynamicConfigMutex.Lock()
 	defer dynamicConfigMutex.Unlock()
-	prev := zd.apiOwner.Load()
-	zd.setApiOwner(owner)
-	if err := conf.addDynamicZoneToConfigLocked(zd); err != nil {
-		zd.apiOwner.Store(prev)
+	if err := conf.addDynamicZoneToConfigLocked(zd, owner); err != nil {
 		return err
 	}
+	zd.setApiOwner(owner)
 	return nil
 }
 

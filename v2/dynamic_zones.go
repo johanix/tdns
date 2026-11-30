@@ -859,16 +859,31 @@ func (conf *Config) AddDynamicZoneToConfig(zd *ZoneData) error {
 }
 
 // addDynamicZoneToConfigLocked is AddDynamicZoneToConfig for a caller that
-// holds dynamicConfigMutex (zone setowner, persistApiOwner).
-func (conf *Config) addDynamicZoneToConfigLocked(zd *ZoneData) error {
+// holds dynamicConfigMutex: zone setowner (persistApiOwner), which writes zd
+// with the API owner owner before zd has it. The snapshot is the zones as
+// they are, with owner as zd's.
+func (conf *Config) addDynamicZoneToConfigLocked(zd *ZoneData, owner string) error {
 	if conf.DynamicZones.ConfigFile == "" {
 		return nil // No config file configured, nothing to do
 	}
 	if !conf.ShouldPersistZone(zd) {
 		return nil // Zone should not be persisted
 	}
-	return conf.writeDynamicConfigFileLocked(conf.getDynamicZonesFromZonesMap())
+	zones := conf.getDynamicZonesFromZonesMap()
+	for i := range zones {
+		if zones[i].Name == zd.ZoneName {
+			zones[i].ApiOwner = owner
+		}
+	}
+	if testHookApiOwnerWriting != nil {
+		testHookApiOwnerWriting(zd, zones)
+	}
+	return conf.writeDynamicConfigFileLocked(zones)
 }
+
+// testHookApiOwnerWriting, when set, runs in a zone setowner's write of the
+// dynamic config, under dynamicConfigMutex, with the zones it writes.
+var testHookApiOwnerWriting func(zd *ZoneData, zones []ZoneConf)
 
 // RemoveDynamicZoneFromConfig removes a zone from the dynamic config file
 func (conf *Config) RemoveDynamicZoneFromConfig(zoneName string) error {
