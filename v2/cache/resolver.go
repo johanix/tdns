@@ -5,6 +5,7 @@ package cache
 
 import (
 	"context"
+	"time"
 
 	core "github.com/johanix/tdns/v2/core"
 )
@@ -41,6 +42,20 @@ type noFetchKey struct{}
 // the validator from asking.
 func (rrcache *RRsetCacheT) canFetch(ctx context.Context) bool {
 	return rrcache.Resolver != nil && ctx != nil && ctx.Value(noFetchKey{}) == nil
+}
+
+// fetchedEntry reads the entry for <qname, qtype> that a Fetch begun at since
+// has cached, as it is stored (Peek). What a fetch gets is cached for the TTL of
+// its records, and an entry with TTL 0 is stored already expired: Get drops it,
+// and the caller that asked would lose the answer or denial its own question
+// has just drawn and validated. An entry that had expired before the fetch began
+// is no result of it, and is not returned.
+func (rrcache *RRsetCacheT) fetchedEntry(qname string, qtype uint16, since time.Time) *CachedRRset {
+	c := rrcache.Peek(qname, qtype)
+	if c == nil || c.Expiration.Before(since) {
+		return nil
+	}
+	return c
 }
 
 // configuredZone is Resolver.ConfiguredZone, false with no resolver.

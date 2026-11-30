@@ -377,6 +377,48 @@ func TestValidateDNSKEYs_FetchedDSDenialIsInsecureCut(t *testing.T) {
 	}
 }
 
+// soaTTL0For is zone's SOA with TTL 0: a denial under it is cached for 0
+// seconds (entryLifetime), that is, already expired.
+func soaTTL0For(t *testing.T, zone string) dns.RR {
+	return rrFrom(t, zone+" 0 IN SOA ns."+zone+" hostmaster."+zone+" 1 7200 1800 604800 300")
+}
+
+// aMomentLater returns what fetch gets a moment after fetch has cached it, as a
+// fetch through the resolver does: an entry stored with TTL 0 has expired by
+// the time the caller reads it.
+func aMomentLater(fetch fetchFunc) fetchFunc {
+	return func(ctx context.Context, qname string, qtype uint16) (*core.RRset, error) {
+		rrset, err := fetch(ctx, qname, qtype)
+		time.Sleep(time.Millisecond)
+		return rrset, err
+	}
+}
+
+// The same with a denial whose SOA has TTL 0. backfillDS read the denial the
+// fetch had cached with Get, which drops an entry stored already expired: the
+// proof was lost, and the zone was Indeterminate.
+func TestValidateDNSKEYs_FetchedDSDenialWithTTL0IsInsecureCut(t *testing.T) {
+	rrcache, k := secCache(t)
+	kid := newKidZone(t)
+	var n int
+	withFetch(rrcache, aMomentLater(forwardedDSFetcher(t, rrcache, kid,
+		[]*core.RRset{k.sign(t, soaTTL0For(t, secZone)), kidInsecureNSEC(t, k)}, &n)))
+
+	got, err := rrcache.ValidateDNSKEYs(context.Background(), kid.dnskey)
+	if err != nil {
+		t.Fatalf("ValidateDNSKEYs: %v", err)
+	}
+	if got != ValidationStateInsecure {
+		t.Fatalf("got %s, want insecure", ValidationStateToString[got])
+	}
+	if n != 1 {
+		t.Errorf("%d DS question(s), want 1", n)
+	}
+	if z, ok := rrcache.ZoneMap.Get(secKid); !ok || z.GetState() != ValidationStateInsecure {
+		t.Fatalf("zone %s is not in ZoneMap as insecure", secKid)
+	}
+}
+
 // And from the data, validated once: the keys are fetched and judged in
 // validateRRsetWithRRSIG with nothing validated before them.
 func TestValidateRRset_SignedDataBelowAFetchedDSDenialIsInsecure(t *testing.T) {

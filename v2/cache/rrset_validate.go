@@ -683,13 +683,16 @@ func (rrcache *RRsetCacheT) backfillDS(ctx context.Context, name string) *Cached
 	// for it (FindClosestKnownZoneFor), not the child's, which are not
 	// authoritative for it and answer REFUSED: booked as a lame delegation,
 	// that refusal left the zone with no server to ask.
+	since := Now()
 	fetched, err := rrcache.Resolver.Fetch(ctx, name, dns.TypeDS)
 	if err != nil || fetched == nil || len(fetched.RRs) == 0 {
 		// No DS: a denial, which the fetch has cached, or no answer at all.
+		// A denial with TTL 0 is cached already expired, and is read as it
+		// is stored (fetchedEntry).
 		if rrcache.Verbose {
 			rrcache.Logger.Printf("backfillDS: no DS obtained for %q (err=%v)", name, err)
 		}
-		return rrcache.Get(name, dns.TypeDS)
+		return rrcache.fetchedEntry(name, dns.TypeDS, since)
 	}
 	// Validate the fetched DS against the parent's DNSKEY (recurses up-tree).
 	// This also marks the zone Secure in ZoneMap on success (see ValidateRRset's
