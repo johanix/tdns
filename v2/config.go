@@ -1212,7 +1212,23 @@ func (conf *Config) ReloadZoneConfigConfirm(ctx context.Context, confirm bool) (
 }
 
 func (conf *Config) reloadZoneConfig(ctx context.Context, confirm bool) (string, error) {
+	// templateApplyMu, then confMu, both until the zones are parsed.
+	// ParseZones changes live zones' API owners: it sets every config-file
+	// zone's from its api-owner:, takes over a dynamic zone the config now
+	// defines, and the loop below drops a zone the config no longer has.
+	// An application client's check and command hold templateApplyMu
+	// (catalog commands, rollover writes, zone add, delete and modify), as
+	// zone setowner does, so the owner it was checked against stays until
+	// it is done. templateApplyMu comes first, as everywhere: its holders take
+	// confMu inside it (the template lookup), so taking it under confMu
+	// could deadlock with them. Both go before the hook and the template
+	// re-expansion, which takes templateApplyMu again.
+	templateApplyMu.Lock()
 	confMu.Lock()
+	unlock := func() {
+		confMu.Unlock()
+		templateApplyMu.Unlock()
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1221,9 +1237,9 @@ func (conf *Config) reloadZoneConfig(ctx context.Context, confirm bool) (string,
 	// running zones' active keys BEFORE any live state is mutated (before
 	// templates/dnssec/zones are re-read), and refuse a would-strand same-name
 	// algorithm change unless confirmed. Atomic — a refusal leaves every zone
-	// exactly as it is. confMu is held manually on this path, so unlock on refuse.
+	// exactly as it is. The locks are held manually on this path, so unlock on refuse.
 	if gerr := conf.checkReloadPolicyGuardrail(confirm); gerr != nil {
-		confMu.Unlock()
+		unlock()
 		return "", gerr
 	}
 
@@ -1279,7 +1295,7 @@ func (conf *Config) reloadZoneConfig(ctx context.Context, confirm bool) (string,
 	// XXX: This is wrong. We must get the zones config file from outside (to enamble things like MUSIC to use a different config file)
 	zonelist, brokenlist, err := conf.ParseZones(ctx, true) // true: reload, not initial parsing
 	if err != nil {
-		confMu.Unlock()
+		unlock()
 		lgConfig.Error("ReloadZoneConfig: error parsing zones", "err", err)
 		return "", fmt.Errorf("ReloadZoneConfig: %w", err)
 	}
@@ -1341,7 +1357,7 @@ func (conf *Config) reloadZoneConfig(ctx context.Context, confirm bool) (string,
 	// Capture hook reference before releasing lock to avoid deadlock
 	// if the hook re-enters config paths.
 	hook := conf.Internal.PostParseZonesHook
-	confMu.Unlock()
+	unlock()
 
 	if hook != nil {
 		hook()
@@ -1365,7 +1381,8 @@ func (conf *Config) reloadZoneConfig(ctx context.Context, confirm bool) (string,
 
 	// The templates were rebuilt above: re-expand every template-driven
 	// dynamic zone against them, so an edited template reaches its zones on
-	// this reload. Off confMu: the template lookup takes it.
+	// this reload. Off confMu: the template lookup takes it. It takes
+	// templateApplyMu itself.
 	templateMsg := conf.ReapplyDynamicZoneTemplates().summary()
 
 	return fmt.Sprintf("Zones reloaded. Before: %v, After: %v.%s%s%s", prezones, zonelist, imrReloadMsg, templateMsg, accessMsg), err

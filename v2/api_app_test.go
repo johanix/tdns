@@ -1442,6 +1442,127 @@ func TestAppCatalogCommandIsCheckedUnderTheLock(t *testing.T) {
 	}
 }
 
+// A zone reload that takes a config-file zone's grant away (api-owner:)
+// waits for an application's catalog command that was checked against the
+// grant: the reload parses the zones under templateApplyMu, which the
+// command holds from its check to its change. The command, a zone-add of
+// the granted zone, is held after its check by the catalog membership's
+// lock; the reload must not change the owner meanwhile, and the next
+// command is checked against the owner the reload left.
+func TestZoneReloadOwnerChangeWaitsForAnAppCatalogCommand(t *testing.T) {
+	z := scopeZones(t)
+	catalog := func(cp CatalogPost) string {
+		rec := postAs(t, APICatalog(&AppDetails{Name: "tdns-auth"}), "POST", "/api/v1/catalog", cp, &appCaller)
+		var resp CatalogResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			return fmt.Sprintf("%v %s", err, rec.Body.String())
+		}
+		return resp.ErrorMsg
+	}
+	if msg := catalog(CatalogPost{Command: "create", CatalogZone: "cat.example."}); msg != "" {
+		t.Fatalf("create: %s", msg)
+	}
+	// The member this test adds would stay in the next test's catalog.
+	t.Cleanup(func() { forgetCatalogMembership("cat.example.") })
+
+	// The reload publishes a runtime-config snapshot, re-installs the
+	// delegation-sync config and the configured zone names; leave them as
+	// found. Its config has both config-file zones, the granted one no
+	// longer granted.
+	prevLive, prevSync, prevNames := liveConfig.Load(), delegationSyncConf.Load(), signalConfiguredZones.Load()
+	t.Cleanup(func() {
+		liveConfig.Store(prevLive)
+		delegationSyncConf.Store(prevSync)
+		signalConfiguredZones.Store(prevNames)
+	})
+	conf := &Config{}
+	conf.Internal.KeyDB = Conf.Internal.KeyDB
+	conf.Internal.RefreshZoneCh = make(chan ZoneRefresher, 16)
+	conf.Internal.BumpZoneCh = make(chan BumperData, 1)
+	for _, name := range []string{z["config"], z["granted"]} {
+		conf.Zones = append(conf.Zones, ZoneConf{Name: name, Type: "primary", Store: "map", Zonefile: "/nonexistent"})
+	}
+
+	cm := GetOrCreateCatalogMembership("cat.example.")
+	cm.mu.Lock()
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			cm.mu.Unlock()
+		}
+	})
+	added := make(chan string, 1)
+	go func() {
+		added <- catalog(CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["granted"]})
+	}()
+	awaitBlocked(t, "the zone-add, checked, waiting for the membership", added, func() bool {
+		return goroutineWaitsIn(".AddMemberZone(")
+	})
+
+	reloaded := make(chan error, 1)
+	go func() {
+		_, err := conf.ReloadZoneConfig(context.Background())
+		reloaded <- err
+	}()
+	awaitBlocked(t, "the reload waiting for templateApplyMu", reloaded, func() bool {
+		return goroutineParkedOnMutexIn(".reloadZoneConfig(", "ReapplyDynamicZoneTemplates")
+	})
+	if owner, _ := ZoneApiOwner(z["granted"]); owner != "cert:provisioner" {
+		t.Errorf("API owner %q while the application's zone-add, checked before the reload, waited", owner)
+	}
+
+	cm.mu.Unlock()
+	locked = false
+	select {
+	case msg := <-added:
+		if msg != "" {
+			t.Errorf("the zone-add, checked before the reload: %q", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the zone-add did not complete")
+	}
+	select {
+	case err := <-reloaded:
+		if err != nil {
+			t.Fatalf("the reload: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reload did not complete after the zone-add")
+	}
+	if owner, _ := ZoneApiOwner(z["granted"]); owner != ApiOwnerConfig {
+		t.Errorf("API owner %q after the reload, want config", owner)
+	}
+	if msg := catalog(CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["granted"]}); !refusedForApp(msg) {
+		t.Errorf("a zone-add after the reload took the grant away: %q, want a refusal", msg)
+	}
+}
+
+// goroutineParkedOnMutexIn says whether a goroutine is parked on a
+// sync.Mutex (not an RWMutex such as confMu) in a call of fn, and in none
+// of the calls in not.
+func goroutineParkedOnMutexIn(fn string, not ...string) bool {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	for n == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
+	}
+next:
+	for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		header, _, _ := strings.Cut(g, "\n")
+		if !strings.Contains(header, "[sync.Mutex.Lock") || !strings.Contains(g, fn) {
+			continue
+		}
+		for _, o := range not {
+			if strings.Contains(g, o) {
+				continue next
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // An application's update that removes a nameserver from a zone that syncs
 // its own delegation asks the parent only if, once it holds the delegation
 // lock, the zone is still its own: a zone handed over while the update
