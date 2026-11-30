@@ -115,6 +115,7 @@ func TestCNAMEChainAnswerNegativeEnds(t *testing.T) {
 //	out -> www.plain.test. A         into an unsigned zone
 //	in.plain.test. -> s3             out of the unsigned zone into this one
 //	s4 -> nod                        nod is NODATA, its SOA's RRSIG stripped
+//	s5 -> zero A                     every RRset signed; zero's A has TTL 0
 //	_853._tcp.badtls -> _853._tcp.good TLSA
 //	                                 the CNAME's RRSIG stripped, as for bad
 //	sub  DNAME tgt; www.tgt A        the server synthesizes www.sub -> www.tgt
@@ -153,6 +154,7 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 		"out." + z: "www." + plainZone,
 		"top." + z: z,
 		"s4." + z:  "nod." + z,
+		"s5." + z:  "zero." + z,
 		// badtls's transport TLSA: this link is stripped, like bad's.
 		"_853._tcp.badtls." + z: "_853._tcp.good." + z,
 	}
@@ -222,6 +224,8 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 			m.Answer = s.sign(t, mustRR(t, z+" 300 IN NS ns."+z))
 		case name == "nod."+z:
 			m.Ns = append(m.Ns, soa)
+		case name == "zero."+z && q.Qtype == dns.TypeA:
+			m.Answer = s.sign(t, mustRR(t, q.Name+" 0 IN A 192.0.2.5"))
 		case name == "_853._tcp.good."+z && q.Qtype == dns.TypeTLSA:
 			m.Answer = s.sign(t, mustRR(t, q.Name+" 300 IN TLSA 3 1 1 "+strings.Repeat("AB", 32)))
 		case cnames[name] != "":

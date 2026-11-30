@@ -1022,16 +1022,24 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 				return
 			}
 		}
+		// An answer owned by another name was reached through a CNAME chain
+		// from qname, and is no better than its weakest link (chainVerdict).
+		// The chain is read before the answer is validated: the validator's
+		// Get drops data with TTL 0, stored already expired, from the end of
+		// the chain.
+		chained := !core.EqualNames(resp.RRset.Name, qname)
+		linkState := cache.ValidationStateSecure
+		if chained {
+			linkState = imr.chainVerdict(ctx, qname, qtype, cache.ContextAnswer, resp.RRset.Name, linkState)
+		}
 		vstate, err := imr.Cache.ValidateRRsetWithParentZone(ctx, resp.RRset,
 			imr.IterativeDNSQueryFetcher(), imr.ParentZone)
 		if err != nil {
 			imr.lgImr().Debug("ImrQuery: DNSSEC validation failed", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
 			return
 		}
-		// An answer owned by another name was reached through a CNAME chain
-		// from qname, and is no better than its weakest link (chainVerdict).
-		if !core.EqualNames(resp.RRset.Name, qname) {
-			vstate = imr.chainVerdict(ctx, qname, qtype, cache.ContextAnswer, resp.RRset.Name, vstate)
+		if chained {
+			vstate = weakerVerdict(vstate, linkState)
 		}
 		resp.ValidationState = vstate
 		if vstate == cache.ValidationStateSecure {

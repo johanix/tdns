@@ -71,6 +71,7 @@ func TestQueryVerdictOnACNAMEChainIsItsWeakestPart(t *testing.T) {
 	}{
 		{"every part signed", "s1." + sigChainZone, cache.ValidationStateSecure},
 		{"through a signed DNAME", "www.sub." + sigChainZone, cache.ValidationStateSecure},
+		{"every part signed, the data with TTL 0", "s5." + sigChainZone, cache.ValidationStateSecure},
 		{"a link with its RRSIG stripped", "bad." + sigChainZone, cache.ValidationStateBogus},
 		{"an Insecure link to Secure data", "in." + plainZone, cache.ValidationStateInsecure},
 		{"a Secure link to Insecure data", "out." + sigChainZone, cache.ValidationStateInsecure},
