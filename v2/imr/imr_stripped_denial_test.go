@@ -9,6 +9,7 @@ package imr
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"slices"
 	"strconv"
@@ -306,6 +307,44 @@ func TestAStrippedDenialWithTTLZeroIsNotServed(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// fillRRsetCache stores A RRsets that live for a day until the RRset cache is
+// full, that is until a new entry no longer adds to the count: from then on
+// each new entry evicts the one that expires first.
+func fillRRsetCache(t *testing.T, imr *Imr) {
+	t.Helper()
+	for i := 0; i < 1<<20; i++ {
+		before := imr.Cache.RRsets.Count()
+		name := fmt.Sprintf("f%d.filler.test.", i)
+		imr.Cache.Set(name, dns.TypeA, &cache.CachedRRset{Name: name, RRtype: dns.TypeA,
+			Context: cache.ContextAnswer, State: cache.ValidationStateInsecure,
+			RRset: &core.RRset{Name: name, Class: dns.ClassINET, RRtype: dns.TypeA,
+				RRs: []dns.RR{mustRR(t, name+" 86400 IN A 192.0.2.1")}}})
+		if imr.Cache.RRsets.Count() == before {
+			return
+		}
+	}
+	t.Fatal("the RRset cache never filled")
+}
+
+// In a full cache each new entry evicts the one that expires first. The
+// denial was stored before its SOA, and storing the SOA evicted the denial,
+// which expires no later than it, whatever its TTL. The read back then
+// missed, and a stripped denial was served from the rcode alone. It is
+// SERVFAIL with EDE 6, as it is with room in the cache.
+func TestAStrippedDenialIsNotServedFromAFullCache(t *testing.T) {
+	for _, d := range kidDenials {
+		for ttl, zero := range map[string]bool{"TTL 300": false, "TTL 0": true} {
+			t.Run(d.name+"/"+ttl, func(t *testing.T) {
+				imr := newDenialImr(t, denialSetup{stripped: true, zeroTTL: zero})
+				fillRRsetCache(t, imr)
+				for _, via := range []string{"first ask", "second ask"} {
+					wantBogusDenial(t, via, askDenialImr(t, imr, d.qname, d.qtype, verdictQuery{do: true}))
+				}
+			})
 		}
 	}
 }

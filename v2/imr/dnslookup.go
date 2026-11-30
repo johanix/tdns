@@ -4521,6 +4521,21 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 		return cache.ContextFailure, r.MsgHdr.Rcode, false
 	}
 
+	// Also cache the SOA RRset itself for future direct lookups, for its own
+	// TTL: the negative TTL is the denial's. The SOA goes first: in a full
+	// cache each new entry evicts the one that expires first, and stored
+	// after the denial the SOA would evict it before the caller reads it
+	// back.
+	imr.Cache.Set(soaOwner, dns.TypeSOA, &cache.CachedRRset{
+		Name:      soaOwner,
+		RRtype:    dns.TypeSOA,
+		Rcode:     uint8(dns.RcodeSuccess),
+		RRset:     soarrset,
+		Context:   cache.ContextAnswer,
+		State:     soaVstate,
+		Transport: transport,
+	})
+
 	imr.Cache.Set(qname, qtype, &cache.CachedRRset{
 		Name:          qname,
 		RRtype:        qtype,
@@ -4533,18 +4548,6 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 		EDECode:       edeCode,
 		EDEText:       edeText,
 		Transport:     transport,
-	})
-
-	// Also cache the SOA RRset itself for future direct lookups, for its own
-	// TTL: the negative TTL is the denial's.
-	imr.Cache.Set(soaOwner, dns.TypeSOA, &cache.CachedRRset{
-		Name:      soaOwner,
-		RRtype:    dns.TypeSOA,
-		Rcode:     uint8(dns.RcodeSuccess),
-		RRset:     soarrset,
-		Context:   cache.ContextAnswer,
-		State:     soaVstate,
-		Transport: transport,
 	})
 
 	return negContext, int(cachedRcode), true
