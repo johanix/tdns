@@ -30,6 +30,7 @@ import (
 //
 //	signed    the NS RRset, signed with the zone's key (held Secure)
 //	unsigned  the NS RRset, no RRSIG
+//	foreign   revalVictim's NS RRset, no RRSIG: an answer for another name
 //	bogus     the NS RRset, its signature broken
 //	lame      NOERROR, no answer, the parent's SOA: a lame server's NODATA
 //	referral  NOERROR, no answer, a referral for revalVictim with glue
@@ -89,6 +90,7 @@ func startRevalDouble(t *testing.T, imr *Imr) *revalDouble {
 	}
 	add(broken)
 	answers[revalZone("unsigned")] = revalNSRRs(t, revalZone("unsigned"))
+	answers[revalZone("foreign")] = revalNSRRs(t, revalVictim)
 
 	d := &revalDouble{}
 	d.port = startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
@@ -208,6 +210,31 @@ func TestRevalidateNSLameNoDataLeavesTheReferral(t *testing.T) {
 	e := imr.Cache.Peek(zone, dns.TypeNS)
 	if e == nil || e.Context != cache.ContextReferral || e.RRset == nil || len(e.RRset.RRs) != 2 {
 		t.Errorf("<%s, NS> after a lame NODATA: %+v; want the referral's NS RRset", zone, e)
+	}
+}
+
+// An answer that holds another name's NS RRset is no answer for the zone:
+// the referral's NS RRset stays, and the other name's records are not cached
+// under the zone, nor under their own name.
+func TestRevalidateNSAnotherNamesAnswerLeavesTheReferral(t *testing.T) {
+	imr := revalImr(t)
+	d := startRevalDouble(t, imr)
+	zone := revalZone("foreign")
+	seedRevalReferral(t, imr, zone)
+
+	imr.revalidateReferralNS(context.Background(), zone, revalServerMap(d.port))
+
+	e := imr.Cache.Peek(zone, dns.TypeNS)
+	if e == nil || e.Context != cache.ContextReferral || e.RRset == nil || len(e.RRset.RRs) != 2 {
+		t.Fatalf("<%s, NS> after an answer for %s: %+v; want the referral's NS RRset", zone, revalVictim, e)
+	}
+	for _, rr := range e.RRset.RRs {
+		if !strings.EqualFold(rr.Header().Name, zone) {
+			t.Errorf("<%s, NS> holds %s", zone, rr)
+		}
+	}
+	if e := imr.Cache.Peek(revalVictim, dns.TypeNS); e != nil {
+		t.Errorf("<%s, NS> cached from an answer about %s: %+v", revalVictim, zone, e)
 	}
 }
 

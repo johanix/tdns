@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -318,5 +320,84 @@ func TestAuthDNSQueryLogsTheAnswerOnlyWhenVerbose(t *testing.T) {
 		if got := strings.Contains(buf.String(), "stuff in Answer section"); got != verbose {
 			t.Errorf("verbose=%t: the answer logged: %t\n%s", verbose, got, buf.String())
 		}
+	}
+}
+
+// AuthDNSQuery returns the RRset at the name, class and type asked, and the
+// RRSIGs over it. A reply that repeats the question is not for that reason an
+// answer to it: one whose answer holds only another name's NS RRset is no
+// answer, and the next server is asked. Each double answers an NS query for
+// ownerZone:
+//
+//	foreign  ownerOther's NS RRset, unsigned
+//	mixed    ownerZone's NS RRset, one record's owner in upper case, with
+//	         ownerOther's NS RRset, an NS record of ownerZone in class CH, an
+//	         RRSIG over ownerOther's NS, one over ownerZone's A, and one over
+//	         ownerZone's NS
+const (
+	ownerZone  = "owner.test."
+	ownerOther = "victim.test."
+)
+
+func ownerSig(t *testing.T, owner string, covered uint16) dns.RR {
+	return mustRR(t, fmt.Sprintf("%s 300 IN RRSIG %s 13 2 300 20300101000000 20200101000000 12345 %s AAAA",
+		owner, dns.TypeToString[covered], owner))
+}
+
+func startOwnerDouble(t *testing.T, answer []dns.RR) (string, *atomic.Int32) {
+	t.Helper()
+	asked := new(atomic.Int32)
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+		asked.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Authoritative = true
+		m.Answer = answer
+		_ = w.WriteMsg(m)
+	})
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), asked
+}
+
+func TestAuthDNSQueryTakesOnlyTheRRsetAsked(t *testing.T) {
+	foreign, foreignAsked := startOwnerDouble(t, []dns.RR{
+		mustRR(t, ownerOther+" 300 IN NS ns1.out.test."),
+		mustRR(t, ownerOther+" 300 IN NS ns2.out.test."),
+	})
+	mixed, _ := startOwnerDouble(t, []dns.RR{
+		mustRR(t, ownerOther+" 300 IN NS ns3.out.test."),
+		mustRR(t, ownerZone+" 300 IN NS ns1.out.test."),
+		mustRR(t, strings.ToUpper(ownerZone)+" 300 IN NS ns2.out.test."),
+		mustRR(t, ownerZone+" 300 CH NS ns4.out.test."),
+		ownerSig(t, ownerOther, dns.TypeNS),
+		ownerSig(t, ownerZone, dns.TypeA),
+		ownerSig(t, ownerZone, dns.TypeNS),
+	})
+	lg := log.New(tcWriter{t}, "", 0)
+
+	rrset, _, err := AuthDNSQuery(ownerZone, lg, []string{foreign}, dns.TypeNS, false)
+	if err == nil || len(rrset.RRs) != 0 || len(rrset.RRSIGs) != 0 {
+		t.Errorf("another name's NS RRset alone: %v, error %v; want no records and an error", rrset.RRs, err)
+	}
+
+	rrset, _, err = AuthDNSQuery(ownerZone, lg, []string{foreign, mixed}, dns.TypeNS, false)
+	if err != nil {
+		t.Fatalf("then a server with the RRset asked: error %v", err)
+	}
+	if got := foreignAsked.Load(); got != 2 {
+		t.Errorf("the first server was asked %d times, want 2", got)
+	}
+	if len(rrset.RRs) != 2 {
+		t.Errorf("%d records, want ownerZone's 2 NS: %v", len(rrset.RRs), rrset.RRs)
+	}
+	for _, rr := range rrset.RRs {
+		if h := rr.Header(); !strings.EqualFold(h.Name, ownerZone) || h.Class != dns.ClassINET || h.Rrtype != dns.TypeNS {
+			t.Errorf("record not of %s IN NS: %s", ownerZone, rr)
+		}
+	}
+	if len(rrset.RRSIGs) != 1 {
+		t.Fatalf("%d RRSIGs, want the one over ownerZone's NS: %v", len(rrset.RRSIGs), rrset.RRSIGs)
+	}
+	if sig := rrset.RRSIGs[0].(*dns.RRSIG); sig.Hdr.Name != ownerZone || sig.TypeCovered != dns.TypeNS {
+		t.Errorf("RRSIG kept: %s; want the one over %s NS", sig, ownerZone)
 	}
 }

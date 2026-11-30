@@ -137,11 +137,13 @@ func authExchange(m *dns.Msg, ns string) (*dns.Msg, error) {
 }
 
 // AuthDNSQuery asks nameservers, in turn, for <qname, rrtype> over Do53 and
-// returns the first answer's records of that type with their RRSIGs. It caches
-// nothing. A NOERROR reply without an answer (NODATA, a referral) ends it with
-// an empty RRset and no error. Any other reply without an answer, or none at
-// all, moves on to the next server; when none is left the error says so, and
-// the rcode is the last reply's, 0 when no server replied. The answer is
+// returns the first answer's RRset at the name, class and type asked, with the
+// RRSIGs at that name and class that cover that type. It caches nothing. A
+// NOERROR reply without an answer (NODATA, a referral) ends it with an empty
+// RRset and no error. Any other reply without an answer, one whose answer
+// holds no such RRset (only records of another name, class or type), or none
+// at all, moves on to the next server; when none is left the error says so,
+// and the rcode is the last reply's, 0 when no server replied. The answer is
 // logged only when verbose. The auth side's child lookups (zone_lookup.go) and
 // NS revalidation (revalidateReferralNS) use it.
 func AuthDNSQuery(qname string, lg *log.Logger, nameservers []string,
@@ -174,19 +176,39 @@ func AuthDNSQuery(qname string, lg *log.Logger, nameservers []string,
 			lg.Printf("*** AuthDNSQuery: there is stuff in Answer section:")
 			lg.Printf("*** AuthDNSQuery:\n%s", PrintMsgSection("Answer", r.Answer, 130))
 		}
+		// Only the RRset asked for is taken, and only the signatures over it:
+		// a record at another name, or in another class, is not part of it
+		// even when its type is right, and the question checked above does
+		// not make it so.
+		q := m.Question[0]
+		var found core.RRset
 		for _, rr := range r.Answer {
-			switch t := rr.Header().Rrtype; t {
+			h := rr.Header()
+			if !strings.EqualFold(h.Name, q.Name) || h.Class != q.Qclass {
+				lg.Printf("Got a %s RR for %s when looking for %s %s",
+					dns.TypeToString[h.Rrtype], h.Name, qname,
+					dns.TypeToString[rrtype])
+				continue
+			}
+			switch t := h.Rrtype; t {
 			case rrtype:
-				rrset.RRs = append(rrset.RRs, rr)
+				found.RRs = append(found.RRs, rr)
 			case dns.TypeRRSIG:
-				rrset.RRSIGs = append(rrset.RRSIGs, rr)
+				if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == rrtype {
+					found.RRSIGs = append(found.RRSIGs, rr)
+				}
 			default:
 				lg.Printf("Got a %s RR when looking for %s %s",
 					dns.TypeToString[t], qname,
 					dns.TypeToString[rrtype])
 			}
 		}
-		return &rrset, rcode, nil
+		if len(found.RRs) == 0 {
+			lg.Printf("AuthDNSQuery: discarding a reply from %s: its answer holds no %s %s RRset",
+				ns, qname, dns.TypeToString[rrtype])
+			continue
+		}
+		return &found, rcode, nil
 	}
 	return &rrset, rcode, fmt.Errorf("no Answers found from any auth server looking up '%s %s'", qname, dns.TypeToString[rrtype])
 }
