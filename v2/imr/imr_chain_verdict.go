@@ -30,6 +30,12 @@ import (
 // with the chain, read as freshDenial reads one held for qname. A chain that
 // does not end in a denial of that kind is no better than Indeterminate
 // either. A qname that holds no CNAME leaves a denial's state as it is.
+//
+// A link synthesized from a DNAME takes the verdict of the DNAME held at its
+// owner only while that DNAME synthesizes the link's target
+// (dnameSynthesizes). One changed or gone since the link was cached does not
+// vouch for it, and the verdict is no better than Indeterminate, as for a
+// link whose DNAME is missing.
 func (imr *Imr) chainVerdict(ctx context.Context, qname string, qtype uint16, kind cache.CacheContext, end string, state cache.ValidationState) cache.ValidationState {
 	grace := imr.freshChainGrace()
 	links, final, started, err := imr.chainAt(qname, qtype, edns0.PrivacyNone, grace)
@@ -45,7 +51,7 @@ func (imr *Imr) chainVerdict(ctx context.Context, qname string, qtype uint16, ki
 	for _, link := range links {
 		part := link
 		if link.SynthesizedFrom != "" {
-			if part = imr.chainEntry(link.SynthesizedFrom, dns.TypeDNAME, edns0.PrivacyNone, grace); part == nil {
+			if part = imr.chainEntry(link.SynthesizedFrom, dns.TypeDNAME, edns0.PrivacyNone, grace); !dnameSynthesizes(part, link) {
 				return weakerVerdict(state, cache.ValidationStateIndeterminate)
 			}
 		}
@@ -62,6 +68,21 @@ func (imr *Imr) chainVerdict(ctx context.Context, qname string, qtype uint16, ki
 		state = weakerVerdict(state, s)
 	}
 	return state
+}
+
+// dnameSynthesizes reports whether dname, the entry held for the DNAME that
+// link was synthesized from, synthesizes link's target (RFC 6672 §2.2). An
+// entry that holds no DNAME, or a DNAME with another target, does not.
+func dnameSynthesizes(dname, link *cache.CachedRRset) bool {
+	if dname == nil || dname.Context != cache.ContextAnswer || dname.RRset == nil || len(dname.RRset.RRs) == 0 {
+		return false
+	}
+	d, ok := dname.RRset.RRs[0].(*dns.DNAME)
+	if !ok || core.EqualNames(d.Hdr.Name, link.Name) || !dns.IsSubDomain(d.Hdr.Name, link.Name) {
+		return false
+	}
+	target, ok := cnameTarget(link.RRset)
+	return ok && core.EqualNames(target, synthesizeFromDNAME(link.Name, d.Hdr.Name, d.Target))
 }
 
 // weakerVerdict is the weaker of two verdicts on parts of one answer: Bogus,

@@ -165,6 +165,48 @@ func TestQueryVerdictIsNotTakenFromAnotherChain(t *testing.T) {
 	}
 }
 
+// A link synthesized from a DNAME takes the verdict of the DNAME held at its
+// owner only while that DNAME synthesizes it. Here the DNAME at sub changes
+// after the link at www.sub was cached, as another lookup below sub that
+// finds the zone's new DNAME would cache it, Secure. The link still leads to
+// www.tgt, where the new DNAME does not, and that DNAME must not vouch for it.
+func TestQueryVerdictIsNotTakenFromADNAMEThatNoLongerSynthesizesTheLink(t *testing.T) {
+	imr := chainVerdictImr(t)
+	qname, owner, end := "www.sub."+sigChainZone, "sub."+sigChainZone, "www.tgt."+sigChainZone
+	if r := askQuery(t, imr, "Query", qname, dns.TypeA); r.ValidationState != cache.ValidationStateSecure {
+		t.Fatalf("test setup: %s A is %s, want Secure", qname, cache.ValidationStateToString[r.ValidationState])
+	}
+	held := imr.Cache.Peek(owner, dns.TypeDNAME)
+	if held == nil || held.State != cache.ValidationStateSecure {
+		t.Fatalf("test setup: the DNAME at %s is %+v, want it cached Secure", owner, held)
+	}
+	moved := *held
+	moved.Expiration = time.Now().Add(time.Minute)
+	moved.RRset = &core.RRset{Name: owner, Class: dns.ClassINET, RRtype: dns.TypeDNAME,
+		RRs: []dns.RR{mustRR(t, owner+" 300 IN DNAME moved."+sigChainZone)}}
+	imr.Cache.Set(owner, dns.TypeDNAME, &moved)
+
+	r := askQuery(t, imr, "Query", qname, dns.TypeA)
+	var target, dname string
+	if link := imr.Cache.Peek(qname, dns.TypeCNAME); link != nil {
+		target, _ = cnameTarget(link.RRset)
+	}
+	if d := imr.Cache.Peek(owner, dns.TypeDNAME); d != nil && d.RRset != nil && len(d.RRset.RRs) == 1 {
+		if rr, ok := d.RRset.RRs[0].(*dns.DNAME); ok {
+			dname = rr.Target
+		}
+	}
+	if r.RRset == nil || !core.EqualNames(r.RRset.Name, end) || !core.EqualNames(target, end) ||
+		!core.EqualNames(dname, "moved."+sigChainZone) {
+		t.Fatalf("answer %v, link to %q, DNAME to %q: the test did not follow the cached link past the changed DNAME",
+			r.RRset, target, dname)
+	}
+	if r.ValidationState == cache.ValidationStateSecure || r.Validated {
+		t.Errorf("%s A (owner %s) came back %s, Validated=%v; a DNAME to moved.%s vouched for the link to %s",
+			qname, r.RRset.Name, cache.ValidationStateToString[r.ValidationState], r.Validated, sigChainZone, end)
+	}
+}
+
 // Revalidating the glue of a nameserver whose name is a CNAME caches nothing
 // under that name: the lookup ends at another name, and the address is that
 // name's. Cached as the host's, with the verdict on that RRset alone, it was
