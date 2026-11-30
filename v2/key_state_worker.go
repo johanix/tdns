@@ -572,6 +572,11 @@ func triggerResign(conf *Config, zoneName string) {
 // what a published key takes to reach standby), so that a zone keeping no
 // standby ZSK has its replacement standing by when the roll fires. A
 // manual request is due from its own earliest time, with no lead.
+//
+// The served DNSKEY TTL comes from pol, the caller's one read of the
+// binding, never from the binding again: the standby pass calls this under
+// the zone keys lock, where it may not take zd.mu, and the binding can
+// change or go nil after its read.
 func zskReplacementDue(kdb *KeyDB, zone string, pol *DnssecPolicy, now time.Time, propagationDelay time.Duration) bool {
 	if kdb == nil || pol == nil {
 		return false
@@ -592,7 +597,7 @@ func zskReplacementDue(kdb *KeyDB, zone string, pol *DnssecPolicy, now time.Time
 		return false
 	}
 	lead := propagationDelay
-	if ttl, known := servedDnskeyTTLForZone(kdb, zone); known {
+	if ttl, known := effectiveServedDnskeyTTL(kdb, zone, pol); known {
 		lead += ttl
 	}
 	if due, _ := zskRollDue(now.Add(lead), activeAt, pol.ZSK.Lifetime, ""); due {
