@@ -78,7 +78,7 @@ func TestLoopbackGlueOnAStubServerIsNotQueried(t *testing.T) {
 	delete(imr.Options, OptAllowLoopbackNameservers)
 	const zone = "stub831.test."
 	if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-		{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
@@ -180,7 +180,7 @@ func loopbackImr(t *testing.T, allow bool) (imr *Imr, parentQueries, kidQueries 
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	if err := imr.Cache.AddStub(lbParent, []cache.AuthServer{
-		{Name: "ns." + lbParent, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + lbParent, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub %s: %v", lbParent, err)
 	}

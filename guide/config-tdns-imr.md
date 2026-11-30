@@ -127,19 +127,23 @@ iterating from the root. The resolver still iterates (RD=0) and follows
 referrals below the stub.
 
 `servers:` is a list of objects, not a list of addresses; `addrs:` holds bare
-IP literals (no port), and `alpn:` is optional (defaults to `do53`).
+IP literals (no port). `transport:` is optional: the transports to ask the
+server over, with their weights written as in an OOTS signal, e.g.
+`"dot:100"` or `"doq:30,dot:70"`. Without it the server is asked over `do53`.
 
 ```yaml
 imrengine:
    stubs:
       - zone:  internal.example.
         servers:
-           - name:   ns1.internal.example.
-             addrs:  [ 192.0.2.53, 2001:db8::53 ]
-             alpn:   [ do53 ]
+           - name:      ns1.internal.example.
+             addrs:     [ 192.0.2.53, 2001:db8::53 ]
+             transport: "dot:100"
 ```
 
-Both `zone` and `servers` are required in each entry.
+Both `zone` and `servers` are required in each entry. The old `alpn:` list on
+a stub server is refused: the daemon does not start on such a config, and a
+reload of one fails. Give its transports in `transport:` instead.
 
 ## Forward zones
 

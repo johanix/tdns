@@ -578,30 +578,21 @@ func (rrcache *RRsetCacheT) AddStub(zone string, servers []AuthServer) error {
 }
 
 // stubSignal is the signal a stub's configuration gives its server: its
-// transport string, read as an operator's (ParseSignalString), or else its
-// ALPN list, each transport at 100. A stub configured with neither holds do53
-// at 100 and no configured signal, which a received one may replace; one
-// whose transport string does not parse holds the default signal.
+// transport string, read as an operator's (ParseSignalString). A stub
+// configured without one holds do53 at 100 and no configured signal, which a
+// received one may replace; one whose transport string does not parse holds
+// the default signal.
 func (rrcache *RRsetCacheT) stubSignal(server *AuthServer) SignalSpec {
-	if server.TransportSignal != "" {
-		spec, unknown, err := ParseSignalString(SignalSourceConfig, server.TransportSignal)
-		if err != nil {
-			rrcache.Logger.Printf("AddStub: invalid transport string for %s: %q: %v", server.Name, server.TransportSignal, err)
-			return SignalSpec{}
-		}
-		for _, k := range unknown {
-			rrcache.Logger.Printf("AddStub: unknown transport %q for %s", k, server.Name)
-		}
-		return spec
-	}
-	if len(server.Alpn) == 0 {
+	if server.TransportSignal == "" {
 		return SignalSpec{List: []core.Transport{core.TransportDo53}}
 	}
-	spec := SignalSpec{Source: SignalSourceConfig, List: []core.Transport{}}
-	for _, alpn := range server.Alpn {
-		if t, err := core.StringToTransport(alpn); err == nil {
-			spec.List = append(spec.List, t)
-		}
+	spec, unknown, err := ParseSignalString(SignalSourceConfig, server.TransportSignal)
+	if err != nil {
+		rrcache.Logger.Printf("AddStub: invalid transport string for %s: %q: %v", server.Name, server.TransportSignal, err)
+		return SignalSpec{}
+	}
+	for _, k := range unknown {
+		rrcache.Logger.Printf("AddStub: unknown transport %q for %s", k, server.Name)
 	}
 	return spec
 }

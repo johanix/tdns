@@ -98,7 +98,7 @@ func lameImr(t *testing.T, good bool) *Imr {
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	if err := imr.Cache.AddStub(lameParent, []cache.AuthServer{
-		{Name: "ns." + lameParent, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + lameParent, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub %s: %v", lameParent, err)
 	}
@@ -109,7 +109,7 @@ func lameImr(t *testing.T, good bool) *Imr {
 		otherAddr = "127.0.0.1"
 	}
 	if err := imr.Cache.AddStub(lameOther, []cache.AuthServer{
-		{Name: "ns." + lameOther, Addrs: []string{otherAddr}, Alpn: []string{"do53"}},
+		{Name: "ns." + lameOther, Addrs: []string{otherAddr}},
 	}); err != nil {
 		t.Fatalf("AddStub %s: %v", lameOther, err)
 	}
@@ -204,7 +204,7 @@ func referralJudgedAgainstServersZone(t *testing.T, aa bool) {
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	if err := imr.Cache.AddStub(zsParent, []cache.AuthServer{
-		{Name: "ns." + zsParent, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + zsParent, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub %s: %v", zsParent, err)
 	}

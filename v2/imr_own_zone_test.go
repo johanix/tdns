@@ -79,7 +79,7 @@ func newOwnZoneRig(t *testing.T) *ownZoneRig {
 	imr := newForwardTestImrWith(t, ImrEngineConf{
 		Forward: rootForward(upAddr, upPort),
 		Stubs: []ImrStubConf{{Zone: ownChild, Servers: []cache.AuthServer{
-			{Name: "ns." + ownChild, Addrs: []string{childAddr}, Alpn: []string{"do53"}},
+			{Name: "ns." + ownChild, Addrs: []string{childAddr}},
 		}}},
 	}, ImrOptions{
 		OwnZones:       hostedZones{},

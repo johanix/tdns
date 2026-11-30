@@ -139,7 +139,7 @@ func newOOBTestImr(t *testing.T, d *oobAuthDouble) *Imr {
 	c.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, d.port, nil)
 	c.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, d.port, nil)
 	if err := c.AddStub(oobNSZone, []cache.AuthServer{
-		{Name: "ns." + oobNSZone, Addrs: []string{d.host}, Alpn: []string{"do53"}},
+		{Name: "ns." + oobNSZone, Addrs: []string{d.host}},
 	}); err != nil {
 		t.Fatalf("AddStub(%s): %v", oobNSZone, err)
 	}
@@ -323,7 +323,7 @@ func TestFallbackLeavesConfiguredStubServers(t *testing.T) {
 	cacheNSAddress(imr.Cache, d.host)
 	cacheDelegation(imr.Cache, oobStubZone)
 	if err := imr.Cache.AddStub(oobStubZone, []cache.AuthServer{
-		{Name: "ns." + oobStubZone, Addrs: []string{"192.0.2.53"}, Alpn: []string{"do53"}},
+		{Name: "ns." + oobStubZone, Addrs: []string{"192.0.2.53"}},
 	}); err != nil {
 		t.Fatalf("AddStub(%s): %v", oobStubZone, err)
 	}

@@ -114,12 +114,12 @@ func TestClientDSQueryGoesToTheParent(t *testing.T) {
 		imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 		imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 		if err := imr.Cache.AddStub(parent, []cache.AuthServer{
-			{Name: "ns." + parent, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+			{Name: "ns." + parent, Addrs: []string{"127.0.0.1"}},
 		}); err != nil {
 			t.Fatalf("AddStub(%s): %v", parent, err)
 		}
 		if err := imr.Cache.AddStub(child, []cache.AuthServer{
-			{Name: "ns." + child, Addrs: []string{"::1"}, Alpn: []string{"do53"}},
+			{Name: "ns." + child, Addrs: []string{"::1"}},
 		}); err != nil {
 			t.Fatalf("AddStub(%s): %v", child, err)
 		}
@@ -252,7 +252,7 @@ func TestFindClosestKnownZoneForDS(t *testing.T) {
 	imr := newTestImr(t)
 	for _, z := range []string{".", "example.", "kid.example."} {
 		if err := imr.Cache.AddStub(z, []cache.AuthServer{
-			{Name: "ns." + z, Addrs: []string{"192.0.2.1"}, Alpn: []string{"do53"}},
+			{Name: "ns." + z, Addrs: []string{"192.0.2.1"}},
 		}); err != nil {
 			t.Fatalf("AddStub(%s): %v", z, err)
 		}

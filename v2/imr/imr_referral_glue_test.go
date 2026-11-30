@@ -314,7 +314,7 @@ func referralGlueInALookup(t *testing.T, ns, glue string, glueUsed bool) {
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	for zone, addr := range map[string]string{rgParent: "127.0.0.1", rgOther: "::1"} {
 		if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-			{Name: "ns0." + zone, Addrs: []string{addr}, Alpn: []string{"do53"}},
+			{Name: "ns0." + zone, Addrs: []string{addr}},
 		}); err != nil {
 			t.Fatalf("AddStub %s: %v", zone, err)
 		}
@@ -374,7 +374,7 @@ func TestNameserversInEachOthersZonesEndInServfail(t *testing.T) {
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	for zone, addr := range map[string]string{one: "127.0.0.1", two: "::1"} {
 		if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-			{Name: "ns0." + zone, Addrs: []string{addr}, Alpn: []string{"do53"}},
+			{Name: "ns0." + zone, Addrs: []string{addr}},
 		}); err != nil {
 			t.Fatalf("AddStub %s: %v", zone, err)
 		}

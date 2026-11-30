@@ -71,7 +71,7 @@ func TestAuthServerStatsOneRowPerInstance(t *testing.T) {
 		}
 	}
 	if err := rc.AddStub("stub.test.", []AuthServer{
-		{Name: "ns1.example.", Addrs: []string{"192.0.2.1"}, Alpn: []string{"do53"}},
+		{Name: "ns1.example.", Addrs: []string{"192.0.2.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}

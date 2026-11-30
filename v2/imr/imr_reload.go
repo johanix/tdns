@@ -344,11 +344,9 @@ func stubFingerprint(sc StubConf) string {
 		s := &sc.Servers[i]
 		addrs := append([]string(nil), s.Addrs...)
 		sort.Strings(addrs)
-		alpn := append([]string(nil), s.Alpn...)
-		sort.Strings(alpn)
-		parts = append(parts, fmt.Sprintf("%s|%s|%s|%s|%v",
+		parts = append(parts, fmt.Sprintf("%s|%s|%s|%v",
 			core.CanonicalizeName(s.Name), strings.Join(addrs, ","),
-			strings.Join(alpn, ","), s.TransportSignal, s.ConnMode))
+			s.TransportSignal, s.ConnMode))
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ";")

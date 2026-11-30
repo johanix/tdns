@@ -71,7 +71,7 @@ func rqImr(t *testing.T, servers map[string]dns.HandlerFunc) *Imr {
 			continue
 		}
 		port = startRefDouble(t, net.ParseIP(ip), port, h)
-		stub = append(stub, cache.AuthServer{Name: "ns" + strconv.Itoa(len(stub)) + "." + rqZone, Addrs: []string{ip}, Alpn: []string{"do53"}})
+		stub = append(stub, cache.AuthServer{Name: "ns" + strconv.Itoa(len(stub)) + "." + rqZone, Addrs: []string{ip}})
 	}
 	imr := verdictImr(t, false)
 	if imr.Options[OptUseTransportSignals] == "false" {

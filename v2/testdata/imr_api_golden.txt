@@ -870,10 +870,6 @@ Invalid request format: invalid character 'n' looking for beginning of object ke
         "zones": [
           "stub.example."
         ],
-        "signal": {
-          "udp": 100
-        },
-        "signal_source": "config",
         "counts": {},
         "expected": {
           "none": {

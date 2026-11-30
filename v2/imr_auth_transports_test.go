@@ -202,8 +202,8 @@ func TestImrAuthTransportsCountsARealQuery(t *testing.T) {
 	if len(r.ByPrivacy) != 1 || r.ByPrivacy["internal"]["do53/udp"] != r.Total {
 		t.Errorf("row by privacy %v, want all %d answers internal", r.ByPrivacy, r.Total)
 	}
-	// The stub's configured ALPN, as the signal: Do53 is shown by its
-	// token, udp.
+	// The stub's configured transports (transport: "do53:100"), as the
+	// signal: Do53 is shown by its token, udp.
 	if r.SignalSource != "config" || r.Signal["udp"] != 100 {
 		t.Errorf("stub signal %v (%s), want its configured do53, as udp", r.Signal, r.SignalSource)
 	}

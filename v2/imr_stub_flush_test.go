@@ -46,7 +46,7 @@ func newStubFlushResolver(t *testing.T) *stubFlushResolver {
 	imr := newForwardTestImrWith(t, ImrEngineConf{
 		Forward: rootForward(upAddr, upPort),
 		Stubs: []ImrStubConf{{Zone: stubFlushChild, Servers: []cache.AuthServer{
-			{Name: "ns." + stubFlushChild, Addrs: []string{stubAddr}, Alpn: []string{"do53"}},
+			{Name: "ns." + stubFlushChild, Addrs: []string{stubAddr}},
 		}}},
 	}, ImrOptions{})
 	imr.FamilyTracker = cache.NewFamilyTracker(10*time.Minute, 10*time.Minute, 30*time.Second, 5)

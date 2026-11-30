@@ -113,7 +113,7 @@ func answerOwnerImr(t *testing.T) *Imr {
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	for _, zone := range []string{aoZone, aoPlain} {
 		if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-			{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+			{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}},
 		}); err != nil {
 			t.Fatalf("AddStub(%s): %v", zone, err)
 		}

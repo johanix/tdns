@@ -268,7 +268,7 @@ func sigChainImr(t *testing.T) (*Imr, *chainDouble) {
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	for _, zone := range []string{sigChainZone, plainZone} {
 		if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-			{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+			{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}},
 		}); err != nil {
 			t.Fatalf("AddStub(%s): %v", zone, err)
 		}

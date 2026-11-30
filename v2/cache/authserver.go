@@ -68,11 +68,9 @@ type AuthServer struct {
 	// embedded colon, after which Dial tries to resolve "1.2.3.4:53" as a
 	// hostname and fails with "no such host". Always pass bare IPs.
 	Addrs []string
-	// Alpn and TransportSignal are configuration only, a stub's (AddStub):
-	// its ALPN list, and its transport weights as a string, e.g.
-	// "doq:30,dot:70", which wins over the list. What the server holds is
-	// its signal.
-	Alpn            []string
+	// TransportSignal is configuration only, a stub's (AddStub): its
+	// transports and their weights as a string, e.g. "doq:30,dot:70". What
+	// the server holds is its signal.
 	TransportSignal string   `yaml:"transport" mapstructure:"transport"`
 	ConnMode        ConnMode `yaml:"connmode" mapstructure:"connmode"`
 	// signal is the transport signal the server holds (ServerSignal):

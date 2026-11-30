@@ -37,7 +37,7 @@ func remoteImr(t *testing.T) *tdns.Imr {
 			{Addr: "192.0.2.1", Port: 853, Transport: "dot", TLSServerName: "dns.example.net"},
 		}}},
 		Stubs: []tdns.ImrStubConf{{Zone: "stub.example.", Servers: []cache.AuthServer{
-			{Name: "ns.stub.example.", Addrs: []string{"192.0.2.98"}, Alpn: []string{"do53"}},
+			{Name: "ns.stub.example.", Addrs: []string{"192.0.2.98"}},
 		}}},
 	}
 	off := false

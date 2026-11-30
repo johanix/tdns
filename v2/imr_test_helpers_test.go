@@ -317,7 +317,7 @@ func sigChainImr(t *testing.T) (*Imr, *chainDouble) {
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	for _, zone := range []string{sigChainZone, plainZone} {
 		if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-			{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+			{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}},
 		}); err != nil {
 			t.Fatalf("AddStub(%s): %v", zone, err)
 		}
@@ -423,8 +423,10 @@ func denialTestImr(t *testing.T, zone string, port int) *Imr {
 	p := strconv.Itoa(port)
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
+	// The stub's server has Do53 configured, so that the report shows a
+	// configured signal.
 	if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-		{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, TransportSignal: "do53:100"},
 	}); err != nil {
 		t.Fatalf("AddStub(%s): %v", zone, err)
 	}
@@ -801,7 +803,7 @@ func fwdConf(zone, addr string, port uint16) ImrForwardConf {
 func stubConf(zone, ns, addr string) ImrStubConf {
 	return ImrStubConf{
 		Zone:    zone,
-		Servers: []cache.AuthServer{{Name: ns, Addrs: []string{addr}, Alpn: []string{"do53"}}},
+		Servers: []cache.AuthServer{{Name: ns, Addrs: []string{addr}}},
 	}
 }
 

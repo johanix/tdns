@@ -108,7 +108,7 @@ func TestTransportSignalWhileStubStatusIsRead(t *testing.T) {
 	)
 	c := cache.NewRRsetCache(log.New(os.Stderr, "test", log.LstdFlags), false, false)
 	if err := c.AddStub(zone, []cache.AuthServer{
-		{Name: nsname, Addrs: []string{"192.0.2.1"}, Alpn: []string{"do53"}},
+		{Name: nsname, Addrs: []string{"192.0.2.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}

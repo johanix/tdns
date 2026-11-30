@@ -169,8 +169,8 @@ func (as *AuthServer) Signal() *ServerSignal {
 }
 
 // Configured reports whether the signal came from configuration: the
-// transports or ALPN list a stub's configuration gave its server. A stub
-// configured with neither holds no configured signal.
+// transports a stub's configuration gave its server (its transport: key). A
+// stub configured without one holds no configured signal.
 func (s *ServerSignal) Configured() bool {
 	return s.Received != nil && s.Received.Source == SignalSourceConfig
 }

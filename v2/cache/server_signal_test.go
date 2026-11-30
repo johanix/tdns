@@ -163,13 +163,14 @@ func TestParseSignalStringReadsAsBefore(t *testing.T) {
 }
 
 // A stub's configuration gives its server one signal: the transport string by
-// weight, else the ALPN list, else do53 alone with nothing configured, which
-// a received signal may replace.
+// weight, else do53 alone with nothing configured, which a received signal
+// may replace. "dot:100" is what the refusal of an old alpn: list names in its
+// place: DoT at 100, first among the transports.
 func TestAddStubSignal(t *testing.T) {
 	c := NewRRsetCache(log.New(io.Discard, "", 0), false, false)
 	if err := c.AddStub("stub.example.", []AuthServer{
 		{Name: "weighted.stub.example.", Addrs: []string{"192.0.2.1"}, TransportSignal: "doq:30,dot:70"},
-		{Name: "listed.stub.example.", Addrs: []string{"192.0.2.2"}, Alpn: []string{"dot", "do53"}},
+		{Name: "dot.stub.example.", Addrs: []string{"192.0.2.2"}, TransportSignal: "dot:100"},
 		{Name: "bare.stub.example.", Addrs: []string{"192.0.2.3"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
@@ -186,8 +187,10 @@ func TestAddStubSignal(t *testing.T) {
 			[]string{"do53", "dot", "doq", "doh"},
 			map[core.Transport]uint8{core.TransportDo53: 100, core.TransportDo53TCP: 100, core.TransportDoT: 70, core.TransportDoQ: 30, core.TransportDoH: 0},
 			true},
-		{"listed.stub.example.", []core.Transport{core.TransportDoT, core.TransportDo53}, []string{"dot", "do53"},
-			map[core.Transport]uint8{core.TransportDoT: 100, core.TransportDo53: 100}, true},
+		{"dot.stub.example.", []core.Transport{core.TransportDoT, core.TransportDo53, core.TransportDoH, core.TransportDoQ},
+			[]string{"dot", "do53", "doh", "doq"},
+			map[core.Transport]uint8{core.TransportDo53: 100, core.TransportDo53TCP: 100, core.TransportDoT: 100, core.TransportDoQ: 0, core.TransportDoH: 0},
+			true},
 		{"bare.stub.example.", []core.Transport{core.TransportDo53}, []string{"do53"},
 			map[core.Transport]uint8{core.TransportDo53: 100}, false},
 	} {

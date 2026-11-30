@@ -370,7 +370,7 @@ func TestAQuestionWhoseForwardWasRemovedIsIterated(t *testing.T) {
 			// The cut the question falls back to, which it passes over while
 			// "." is forwarded.
 			if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-				{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+				{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}},
 			}); err != nil {
 				t.Fatalf("AddStub: %v", err)
 			}
