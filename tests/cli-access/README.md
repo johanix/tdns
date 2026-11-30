@@ -72,6 +72,42 @@ against one build; #1165 is verdicted on the socket suite alone.
 An `INFO` line is an observation, not an assertion (for example the socket
 file that outlives a stop, which the design notes as cosmetic).
 
+### #1210, the simple setup: `run.sh verify simple`
+
+#1210 always reads the access file (a missing one means no TLS clients) and
+has no API keys. Its TCP API is TLS 1.3 with pins only, and an entry is
+named after its command word. The other three suites are built around the
+key, so this suite runs on configs of its own (`simple-auth.yaml`,
+`simple-imr.yaml`, under `$RIG/simple`), with the default socket and the
+default access file. The cases kept from the other suites keep their names
+and use certificates instead of the key. A1–A3, A5 and B18–B21 are items of
+the gap list for #1210 (2026-11-27). On the CLI host, `simple-cli.sh` writes
+the CLI configs and runs a tdns-auth of that host's own for B19, so `ship`
+copies tdns-auth there too.
+
+| Scenario | Cases |
+|---|---|
+| With no access file, both daemons start; the daemon logs INFO (not ERROR), and TCP gets 403 with the `touch` line | S0 A0a A0b |
+| `config add` with no access file is refused with `touch <file>` and the command to run again. After the `touch`, it writes the entry `auth` (https, the daemon's pin, `config-file:`) and enrols root read-write. Root gets the socket, and TLS with `--tcp`. The same holds for tdns-imr (entry `imr`, TLS) | C1a–C1d I1a I1b |
+| Root gets admin over the socket (`config reload-tsig`, `stop`), and `client add`/`disable` work over it | S1c S12 C2 |
+| The socket is 0600 root's in a 0700 directory, and its file is gone after a stop or SIGTERM | S2 S12b S12c |
+| A non-root user cannot open the socket: an error naming it, no fall-back to TCP, no request at the daemon | S3a S3b |
+| TLS 1.2 fails the handshake (loopback and from the CLI host); TLS 1.3 completes it | A5a A5b A5c |
+| Nothing sent over TCP passes as the socket: a read-write certificate with spoofing headers asking for an admin command gets 403 (B21) | S5a S5b S5c |
+| A remote operator over TCP: read-only reads and is refused writes, read-write writes and is refused admin; `client` commands and `config update --cert` from the CLI host are refused, so is the daemon's `/access` route sent straight over TCP, and the access file is unchanged (B20) | R1a–R1c B20a–B20e |
+| A certificate is the identity: an unknown, a disabled or no certificate gets 403, and tdns-ncli's refusal names the pin | R4a R4b |
+| A read-write certificate over loopback TCP is not admin; a body over 64 MiB gets 413 | R3c R5 |
+| The CLI verifies the daemon: the right pin works, and a wrong pin is refused before any request is sent | P1a P1b P1c |
+| A non-root operator on the daemon host: `client init` writes `~/.config/tdns/certs`, root runs the printed `client add` (read-only). `config add` as that user is refused (it needs the socket, as on main). With the entry written by hand (`config-file:` included), reads work over TLS, writes are refused, and the socket is never used (B18) | B18a–B18e |
+| On the CLI host, root runs a tdns-auth with the daemon host's config path. An entry naming the daemon host's address goes there over TLS, admin included (403). It never uses this host's socket, and that daemon sees no request (its log does record socket requests: B19c). A stale address on this host (loopback, an unlisted port) uses this host's socket, with a warning giving `--repin`. The daemon host's address with nothing listening gives a TCP error (B19) | B19a–B19d |
+| A stale socket is replaced at start. One that cannot be served (a regular file, an open directory, a relative or too-long path) leaves the daemon serving and shows as a server error; `config add` is refused without a socket | S8 S9a S9b S10a–S10c |
+| With no `apiserver.addresses`, the socket is still served (tdns-auth, tdns-imr), and non-root `config add` is refused | S11a–S11d |
+| A socket-only config needs no certificate; with addresses and none, the daemon writes its default pair | S13a–S13c |
+| A broken access file at start: DNS and the socket run, `config status` says it cannot be used, and TCP gets 503 (loopback, CLI host). Once fixed, the next request is answered, with no reload | R8a–R8e |
+| A1: a group-writable file, while a policy is in force: the policy stays, and the log and `config status` give `chmod go-w`. After `chmod go-w` it loads at the next request. Group-writable at start gives 503, cured the same way | A1a–A1d |
+| A3, the open question: a broken file with a policy in force. The next request keeps that policy (no 503), and the log says NOT loaded. A reload says "NOT reloaded" (R7), and the repaired file loads at the next request. With no policy before, a broken file gives 503 | A3a A3c A3d R7a R7b |
+| A2: with the file removed, the next request gets 403 with the `touch` line; an empty file gives 403 for an unknown pin; `config update auth --cert` enrols root again | A2a–A2c |
+
 ## Shape
 
 Two hosts on one network, both with root:
