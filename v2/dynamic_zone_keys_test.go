@@ -1349,6 +1349,44 @@ func TestTheStandbyPassRunsOnOneReadOfThePolicy(t *testing.T) {
 	}
 }
 
+// So does the replacement that a policy keeping no standby ZSK mints ahead
+// of the roll: its window, propagation-delay plus the served DNSKEY TTL,
+// takes the TTL from the same one read. A pass that read the binding again
+// for the TTL took the nil one, and with it no TTL, the zone not yet
+// signed; had the binding gone nil between that read's check and its use,
+// the pass panicked. Lifetime 1 h, roll due in 20 min, window 5 + 30 min.
+func TestTheStandbyPassTakesTheServedDnskeyTTLFromItsOneRead(t *testing.T) {
+	resetZonesForTest()
+	t.Cleanup(resetZonesForTest)
+	const name = "standbyttl.example."
+	const propagation = 5 * time.Minute
+	kdb := newTestKeyDB(t)
+	pol := &DnssecPolicy{Mode: DnssecPolicyModeKSKZSK, KSKAlgorithm: dns.ED25519, ZSKAlgorithm: dns.ED25519}
+	pol.StandbyZSKs = intp(0)
+	pol.ZSK.Lifetime = 3600
+	pol.TTLS.DNSKEY = 1800
+	zd := &ZoneData{ZoneName: name, KeyDB: kdb, Options: map[ZoneOption]bool{OptOnlineSigning: true}, DnssecPolicy: pol}
+	Zones.Set(name, zd)
+	if _, _, err := kdb.GenerateKeypair(name, "test", DnskeyStateActive, dns.TypeDNSKEY, dns.ED25519, "ZSK", nil); err != nil {
+		t.Fatalf("ZSK: %v", err)
+	}
+	activeAt := time.Now().UTC().Add(-40 * time.Minute).Format(time.RFC3339)
+	if _, err := kdb.DB.Exec(`UPDATE DnssecKeyStore SET active_at=? WHERE zonename=? AND flags=256`, activeAt, name); err != nil {
+		t.Fatalf("set active_at: %v", err)
+	}
+	testHookStandbyKeysLocking = func(z *ZoneData) {
+		z.mu.Lock()
+		z.DnssecPolicy = nil
+		z.mu.Unlock()
+	}
+	t.Cleanup(func() { testHookStandbyKeysLocking = nil })
+
+	maintainStandbyKeys(context.Background(), kdb, propagation, 1, 0)
+	if n := publishedOfRole(t, kdb, name, false); n != 1 {
+		t.Errorf("%d ZSKs minted, want the replacement: the roll is inside the window of the policy read before the wait", n)
+	}
+}
+
 // A bootstrap that cannot read the zone's active SIG(0) keys under the
 // zone keys lock makes no key: a failed read is no proof that there is
 // none, and the zone would end up with two active keys. Here the active
