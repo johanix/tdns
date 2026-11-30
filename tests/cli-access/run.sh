@@ -123,7 +123,7 @@ remote_or_skip() { [ "$CLIOK" = 1 ] && return 0; skip "$1" "$2 (no CLI host: CLI
 
 verify() {
 	preflight
-	[ $# -gt 0 ] || die "usage: run.sh verify socket|roles|pins|all ..."
+	[ $# -gt 0 ] || die "usage: run.sh verify socket|roles|pins|all ..., or simple"
 	[ "$1" = all ] && set -- socket roles pins
 	tag=$(build_id | awk '{print $1}')
 	RUNDIR="$RIG/runs/$(date -u +%Y%m%d-%H%M%S)-$(echo "$*" | tr ' ' '+')-$tag"
