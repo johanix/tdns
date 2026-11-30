@@ -72,6 +72,9 @@ type BulkDnssecKey struct {
 	ActiveSeq   *int64 `json:"active_seq,omitempty"`
 	PrivateKey  string `json:"privatekey"` // PKCS#8 PEM, exactly as stored
 	KeyRR       string `json:"keyrr"`      // zone-file DNSKEY RR text
+	// JWK is the key as a DNSSEC JWK ("dnskey" parameter). An export with
+	// --format jwk fills it instead of PrivateKey.
+	JWK string `json:"jwk,omitempty"`
 }
 
 // BulkSig0Key is one SIG(0) key on the wire, key material included.
@@ -85,6 +88,18 @@ type BulkSig0Key struct {
 	ParentState uint8  `json:"parent_state,omitempty"`
 	PrivateKey  string `json:"privatekey"` // PKCS#8 PEM, exactly as stored
 	KeyRR       string `json:"keyrr"`      // zone-file KEY RR text
+	// JWK is the key as a SIG(0) JWK ("sig0key" parameter), filled instead
+	// of PrivateKey by an export with --format jwk.
+	JWK string `json:"jwk,omitempty"`
+}
+
+// BulkSkippedKey is a key a bulk export with --skip-unsupported left out,
+// and why.
+type BulkSkippedKey struct {
+	Zone      string `json:"zone"`
+	Keyid     uint16 `json:"keyid"`
+	Algorithm string `json:"algorithm"`
+	Reason    string `json:"reason"`
 }
 
 // BulkTsigKey is one TSIG key on the wire. The secret is the whole key.
@@ -414,7 +429,7 @@ UPDATE TsigKeystore SET algorithm=?, secret=?, origin=?, owner=?, creator=?, cre
 // and skips differing ones unless force is set. It returns one disposition per
 // offered key, in the order offered.
 //
-// Note what this does NOT do: it never parses the private key. The PEM column
+// Note what this does NOT do: it never parses a PEM private key. The PEM column
 // is stored verbatim, so a key whose algorithm this binary does not link still
 // restores correctly (it will fail later, loudly, if the zone actually tries to
 // sign with it) — which is what makes pre-load safe to run before any zone is
@@ -422,6 +437,11 @@ UPDATE TsigKeystore SET algorithm=?, secret=?, origin=?, owner=?, creator=?, cre
 // the PEM column would otherwise surface only at signing time. The public half
 // IS parsed, because that is a cheap, crypto-free way to catch a manifest that
 // disagrees with its own files.
+//
+// A key that arrives as a JWK (a manifest jwk_file) is the exception: it is
+// parsed with the draft's import rules and rebuilt as PEM (resolveBulkJWK),
+// so its algorithm must be linked, and a JWK that fails any rule rejects the
+// whole batch.
 func (kdb *KeyDB) BulkImportDnssec(tx *Tx, keys []BulkDnssecKey, force bool) (dispositions []BulkKeyDisposition, err error) {
 	return kdb.bulkImportDnssec(tx, keys, force, "")
 }
@@ -453,6 +473,11 @@ func (kdb *KeyDB) bulkImportDnssec(tx *Tx, keys []BulkDnssecKey, force bool, app
 		if why := appBulkKeyRefusal(app, k.Zone); why != "" {
 			out = append(out, BulkKeyDisposition{Name: zone, Keyid: k.Keyid, Status: BulkStatusRefused, Detail: why})
 			continue
+		}
+		// A JWK is looked at only once the key may be added. Its RR is the
+		// one checked against k.Zone below.
+		if err := resolveBulkJWK(dns.TypeDNSKEY, k.JWK, &k.PrivateKey, &k.KeyRR); err != nil {
+			return nil, fmt.Errorf("%s keyid %d: %w", zone, k.Keyid, err)
 		}
 		canonRR, err := validateDnssecKeyRR(k)
 		if err != nil {
@@ -588,6 +613,11 @@ func (kdb *KeyDB) bulkImportSig0(tx *Tx, keys []BulkSig0Key, force bool, app str
 		if why := appBulkKeyRefusal(app, k.Zone); why != "" {
 			out = append(out, BulkKeyDisposition{Name: zone, Keyid: k.Keyid, Status: BulkStatusRefused, Detail: why})
 			continue
+		}
+		// A JWK is looked at only once the key may be added. Its RR is the
+		// one checked against k.Zone below.
+		if err := resolveBulkJWK(dns.TypeKEY, k.JWK, &k.PrivateKey, &k.KeyRR); err != nil {
+			return nil, fmt.Errorf("%s keyid %d: %w", zone, k.Keyid, err)
 		}
 		canonRR, err := validateSig0KeyRR(k)
 		if err != nil {
