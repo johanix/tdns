@@ -209,6 +209,8 @@ var apiAppScopes = map[string]map[string]AppScope{
 	"/api/v1/truststore":                {"*": AppRefused, "": AppRefused},
 	"/api/v1/dsync-api/credential":      {"*": AppRefused, "": AppRefused},
 	"/api/v1/dsync-api/cert-credential": {"*": AppRefused, "": AppRefused},
+	// The access file: credentials, admin on the local socket alone.
+	"/api/v1/access": {"*": AppRefused, "": AppRefused},
 }
 
 // ApiAppScopeOf is how the command cmd (any case) on route is scoped for an
@@ -249,7 +251,7 @@ func apiCommandName(route, cmd string) string {
 
 // AppClientOf is the name of the application client the request in ctx
 // runs for, or "" for every other caller: an operator's certificate, the
-// API key, the socket, or a path inside the daemon.
+// socket, or a path inside the daemon.
 func AppClientOf(ctx context.Context) string {
 	if id, ok := ApiIdentityFrom(ctx); ok && id.App && id.Via == ApiViaCertificate {
 		return id.Name
