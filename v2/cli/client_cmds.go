@@ -126,12 +126,14 @@ address and pins. It enrols this host's pair, so not from another host.`,
 			fmt.Printf("\nPin: %s\n\n", pin)
 			fmt.Printf("To let a daemon know you, run on its host (as root):\n\n")
 			fmt.Printf("   tdns-ncli <daemon> client add %s --pin %s --role read-write\n\n", name, pin)
-			fmt.Printf("If this is the daemon's host, this does that and gives the\nentry the daemon's address and pins:\n\n   tdns-ncli config update <entry> --cert\n")
-			// The client loads the default pair unless client: names
-			// another, so a pair made elsewhere needs saying where.
+			// The client, and config update --cert, use the default pair
+			// unless client: names another. So a pair made elsewhere is
+			// named first: config update would enrol the default pair (and
+			// make one if there is none), not the pin above.
 			if certPath != defCert || keyPath != defKey {
-				fmt.Printf("\nand, at the top level of the CLI config (the pair is not in the default place):\n\n   client:\n      cert: %s\n      key:  %s\n", yamlScalar(certPath), yamlScalar(keyPath))
+				fmt.Printf("The pair is not in the default place, so name it first, at\nthe top level of the CLI config:\n\n   client:\n      cert: %s\n      key:  %s\n\n", yamlScalar(certPath), yamlScalar(keyPath))
 			}
+			fmt.Printf("If this is the daemon's host, this does that and gives the\nentry the daemon's address and pins:\n\n   tdns-ncli config update <entry> --cert\n")
 		},
 	}
 	c.Flags().StringVar(&certPath, "cert", "", "certificate file (default: see above)")

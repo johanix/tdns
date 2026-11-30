@@ -180,7 +180,7 @@ func LoadAccessFile(path string) (*AccessFile, error) {
 // loadAccessFileInfo is LoadAccessFile, with the file info of the file it
 // read, taken from the same open file: what the daemon's stamp of the
 // policy is (loadAccessPolicy). fi is nil when the file could not be
-// opened, and is there for a file that opened but did not load.
+// opened or read, and is there for a file read that did not load.
 func loadAccessFileInfo(path string) (*AccessFile, os.FileInfo, error) {
 	data, fi, err := readCheckedAccessFile(path)
 	if err != nil {
@@ -214,7 +214,8 @@ func CheckAccessFileMode(path string) error {
 // readCheckedAccessFile reads the access file at path through one open
 // file: the mode check (checkAccessFileInfo) is of the file read, so a file
 // swapped in between a check by name and the read cannot pass as the
-// daemon's. fi is that file's info, nil when it could not be opened.
+// daemon's. fi is that file's info, nil when it could not be opened or
+// read; there for a file the mode check refused.
 func readCheckedAccessFile(path string) ([]byte, os.FileInfo, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -229,7 +230,10 @@ func readCheckedAccessFile(path string) ([]byte, os.FileInfo, error) {
 		return nil, fi, err
 	}
 	data, err := io.ReadAll(f)
-	return data, fi, err
+	if err != nil {
+		return nil, nil, err // not read: no file info, so not stamped
+	}
+	return data, fi, nil
 }
 
 // checkAccessFileInfo is CheckAccessFileMode of the file fi describes.

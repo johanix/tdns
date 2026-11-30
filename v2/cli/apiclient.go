@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -521,7 +523,9 @@ func usableDaemonSocket(e ApiDetails) (sock, note string) {
 }
 
 // onThisHost says whether the host of hp (host:port) is this host: localhost,
-// a loopback address, or an address of one of its interfaces.
+// a loopback address, or an address of one of its interfaces. A scoped
+// address (fe80::1%en0) is this host's when the interface its zone names
+// has it: another address on that link is a neighbour's.
 func onThisHost(hp string) bool {
 	host, _, err := net.SplitHostPort(hp)
 	if err != nil {
@@ -530,23 +534,62 @@ func onThisHost(hp string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	addr, err := netip.ParseAddr(host) // net.ParseIP takes no zone
+	if err != nil {
 		return false
 	}
-	if ip.IsLoopback() {
+	zone := addr.Zone()
+	addr = addr.WithZone("").Unmap()
+	if addr.IsLoopback() {
 		return true
 	}
-	addrs, err := net.InterfaceAddrs()
+	var addrs []net.Addr
+	if zone != "" {
+		ifi := zoneInterface(zone)
+		if ifi == nil {
+			return false
+		}
+		addrs, err = ifi.Addrs()
+	} else {
+		addrs, err = net.InterfaceAddrs()
+	}
 	if err != nil {
 		return false
 	}
 	for _, a := range addrs {
-		if n, ok := a.(*net.IPNet); ok && n.IP.Equal(ip) {
-			return true
+		if n, ok := a.(*net.IPNet); ok {
+			if ia, ok := netip.AddrFromSlice(n.IP); ok && ia.Unmap() == addr {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// zoneInterface is the interface an IPv6 zone names: by its name, by its
+// index, or by its name in another case (hostPort lowercases) when only one
+// interface has it so; nil if none.
+func zoneInterface(zone string) *net.Interface {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	idx, ierr := strconv.Atoi(zone)
+	var folded *net.Interface
+	nfolded := 0
+	for i := range ifs {
+		switch {
+		case ifs[i].Name == zone, ierr == nil && ifs[i].Index == idx:
+			return &ifs[i]
+		case strings.EqualFold(ifs[i].Name, zone):
+			folded = &ifs[i]
+			nfolded++
+		}
+	}
+	if nfolded == 1 {
+		return folded
+	}
+	return nil
 }
 
 // askIdentity asks the daemon on probe which config it runs. Quietly: it is

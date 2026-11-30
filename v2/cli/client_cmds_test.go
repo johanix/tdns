@@ -448,6 +448,11 @@ func TestClientInitNamesACustomPair(t *testing.T) {
 			t.Errorf("output does not say %q:\n%s", want, out)
 		}
 	}
+	// Named before config update --cert, which enrols the pair client:
+	// names (the default one without it), not the pin printed above.
+	if c, u := strings.Index(out, "client:"), strings.Index(out, "config update <entry> --cert"); c < 0 || u < 0 || c > u {
+		t.Errorf("client: comes after config update --cert:\n%s", out)
+	}
 }
 
 // A socket URL spelled with another case is still the socket: the client

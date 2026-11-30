@@ -584,3 +584,37 @@ func TestAccessStampIsTheFileRead(t *testing.T) {
 		t.Errorf("a missing file: stamp %+v, want no file info", s)
 	}
 }
+
+// A file that is there but cannot be opened is not stamped: a stat after the
+// failed open could be of a file put there since, never read, which would
+// then go unread until it changed. The next request loads again, and a file
+// removed meanwhile still takes TLS access away.
+func TestAccessFileNotOpenedIsRetried(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a mode 000 file")
+	}
+	certs, pins := clientCerts(t, "anna")
+	e := newAuthEnv(t, "clients:\n  - {name: anna, pin: "+pins["anna"]+", role: read-only}\n", certs)
+	path := e.conf.ApiServer.AccessFile
+	h := e.conf.Internal.ApiAccess
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.conf.loadAccessPolicy(path); err == nil {
+		t.Fatal("a mode 000 file loaded")
+	}
+	s := h.stamp.Load()
+	if s == nil || s.fi != nil {
+		t.Fatalf("a file not opened: stamp %+v, want no file info", s)
+	}
+	if fi, err := os.Stat(path); s.unchanged(fi, err) {
+		t.Error("a file not opened reads as unchanged: requests would not load it again")
+	}
+	if st, _ := e.call(t, "/api/v1/t-ro", "anna", ""); st != 200 {
+		t.Errorf("anna under the policy in force: %d, want 200", st)
+	}
+	os.Remove(path)
+	if st, _ := e.call(t, "/api/v1/t-ro", "anna", ""); st != 403 {
+		t.Errorf("anna after the file was removed: %d, want 403", st)
+	}
+}

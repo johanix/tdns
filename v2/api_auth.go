@@ -73,16 +73,21 @@ type apiAccessHolder struct {
 }
 
 // accessStamp is the access file as the last load found it: its path, and
-// its file info, nil when it was not there.
+// its file info, nil when it was not there. retry is the error when it was
+// there but not read: no stamp of it, so the next request loads again.
 type accessStamp struct {
-	path string
-	fi   os.FileInfo
+	path  string
+	fi    os.FileInfo
+	retry string
 }
 
 // unchanged says whether fi (err from the stat) is still the file of s: not
 // there then and now, or the same file with the same size, time and mode.
+// A file that was not read is never unchanged.
 func (s *accessStamp) unchanged(fi os.FileInfo, err error) bool {
 	switch {
+	case s.retry != "":
+		return false
 	case s.fi == nil:
 		return err != nil
 	case err != nil:
@@ -328,21 +333,23 @@ func (conf *Config) reloadApiAccess() string {
 // the TCP API answers 503 until a load succeeds.
 func (conf *Config) loadAccessPolicy(path string) (*AccessFile, error) {
 	h := conf.Internal.ApiAccess
+	prev := h.stamp.Load()
 	af, fi, err := loadAccessFileInfo(path)
-	if fi == nil && err != nil && !errors.Is(err, fs.ErrNotExist) {
-		// There, but not opened: no policy came from it. Its stat, so that
-		// requests do not try it again until it changes.
-		if sfi, serr := os.Stat(path); serr == nil {
-			fi = sfi
-		}
-	}
 	// The stamp is of the file read, from the open file that gave the
 	// policy, so the two describe one file; a change after the open, even
 	// during the read, makes the next request load again
 	// (refreshApiAccess). It is published after the policy, in every case
 	// below: a request that sees the new stamp skips the reload, so it must
 	// find the policy that goes with it.
-	defer h.stamp.Store(&accessStamp{path: path, fi: fi})
+	stamp := &accessStamp{path: path, fi: fi}
+	if fi == nil && err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// There, but not read (not opened, or the read failed): no policy
+		// came from it, so no stamp of it either. A stat now could be of a
+		// file put there since, which would then go unread until it
+		// changed. The next request loads again.
+		stamp.retry = err.Error()
+	}
+	defer h.stamp.Store(stamp)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		if st := h.load(); st == nil || !st.Missing || st.File != path {
@@ -353,13 +360,19 @@ func (conf *Config) loadAccessPolicy(path string) (*AccessFile, error) {
 		h.p.Store(&accessState{File: path, Missing: true})
 		return nil, err
 	case err != nil:
+		// A file that is not read is tried at every request: logged once
+		// as an error, and again only when the error changes.
+		logErr := lgApi.Error
+		if stamp.retry != "" && prev != nil && prev.path == path && prev.retry == stamp.retry {
+			logErr = lgApi.Debug
+		}
 		st := h.load()
 		if st == nil || st.Missing || st.Err != nil {
-			lgApi.Error("management API: the access file cannot be used; the TCP API answers 503 until it loads (the local socket still works)",
+			logErr("management API: the access file cannot be used; the TCP API answers 503 until it loads (the local socket still works)",
 				"file", path, "err", err)
 			h.p.Store(&accessState{File: path, Err: err})
 		} else {
-			lgApi.Error("management API: access file NOT loaded; the running policy is unchanged", "file", path, "err", err)
+			logErr("management API: access file NOT loaded; the running policy is unchanged", "file", path, "err", err)
 		}
 		conf.Internal.ServerErrors.set(ErrCatConfig, ErrSubApiAccess, fmt.Sprintf("access file %s: %v", path, err))
 		return nil, err

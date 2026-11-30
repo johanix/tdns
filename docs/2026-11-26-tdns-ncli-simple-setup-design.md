@@ -13,7 +13,8 @@ the implementation had to make that this design left open are in "As
 built" at the end. CodeRabbit's first round (on a7b7825e, 22 findings) is
 answered: 3 were fixed already, 2 declined, and the other 17 fixed in the
 commit after 15aadff3. Its second round (on aa327d0a, 7 findings) is fixed
-in the commit after aa327d0a.
+in the commit after aa327d0a, and its third (on e819f7a5, 3 findings) in the
+commit after e819f7a5.
 It follows the cert-setup stack (#1198, #1200, #1202) and is meant to come
 right after that stack merges.
 
@@ -286,7 +287,9 @@ changed in the PR.
   then. A missing file is logged at INFO once, not on every load. The
   stamp a request compares with is of the file the policy came from, taken
   from the same open file, and is published after the policy: a request
-  that sees it finds that policy.
+  that sees it finds that policy. A file that is there but cannot be
+  opened or read gets no stamp: the next request tries it again. Its error
+  is logged once, and again only when it changes.
 - **`config add` and `config update --cert` reuse a certificate the access
   file has already**, under any name: they enrol it only when it is not
   there. A disabled one is refused with the `client enable` command.
@@ -332,15 +335,16 @@ changed in the PR.
   another host's daemon. Never with `--tcp`.
 - **An entry whose TCP address its daemon config does not list:** when
   the address is on this host (loopback, or one of its own addresses), it
-  is a stale address of this host's daemon. The entry then uses the local
-  admin socket (the daemon there must still say it runs the entry's
-  `config-file:`), with a warning that gives `config update <entry>
-  --repin`. An address on another host keeps the entry off this host's
-  socket, as before. When the socket cannot be used either and the TCP
-  path refuses (no pins, no client certificate), or `ping` finds nothing
-  at the address, the error says the address is not the daemon's, with the
-  same fix, with `--tcp` too. On a wildcard listener's port, an address of
-  this host is the daemon's and gets no warning.
+  is a stale address of this host's daemon. A scoped address
+  (`fe80::1%en0`) is this host's when the interface it names has it. The
+  entry then uses the local admin socket (the daemon there must still say
+  it runs the entry's `config-file:`), with a warning that gives `config
+  update <entry> --repin`. An address on another host keeps the entry off
+  this host's socket, as before. When the socket cannot be used either
+  and the TCP path refuses (no pins, no client certificate), or `ping`
+  finds nothing at the address, the error says the address is not the
+  daemon's, with the same fix, with `--tcp` too. On a wildcard listener's
+  port, an address of this host is the daemon's and gets no warning.
 - **An entry without `config-file:`** gets a fix command with the daemon
   config it most likely is: the role's default for a role's entry
   (`/etc/tdns/tdns-auth.yaml`), else `/etc/tdns/tdns-<name>.yaml`.

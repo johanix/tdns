@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -570,6 +571,45 @@ func TestOnThisHost(t *testing.T) {
 			t.Errorf("onThisHost(%q) = %v", hp, got)
 		}
 	}
+}
+
+// A scoped address (fe80::1%en0) is this host's when the interface its zone
+// names has it, the zone spelled by name, index or in lower case (hostPort
+// lowercases). net.ParseIP takes no zone, so it was never this host's.
+func TestOnThisHostScoped(t *testing.T) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ifi := range ifs {
+		addrs, _ := ifi.Addrs()
+		for _, a := range addrs {
+			n, ok := a.(*net.IPNet)
+			if !ok || n.IP.To4() != nil || !n.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			ip := n.IP.String()
+			for _, hp := range []string{
+				net.JoinHostPort(ip+"%"+ifi.Name, "8075"),
+				net.JoinHostPort(ip+"%"+strconv.Itoa(ifi.Index), "8075"),
+				hostPort("https://[" + ip + "%25" + ifi.Name + "]:8075/api/v1"),
+			} {
+				if !onThisHost(hp) {
+					t.Errorf("onThisHost(%q) = false, want true (on %s)", hp, ifi.Name)
+				}
+			}
+			for _, hp := range []string{
+				net.JoinHostPort("fe80::dead:beef:1:2%"+ifi.Name, "8075"), // a neighbour on the link
+				net.JoinHostPort(ip+"%nosuchif0", "8075"),
+			} {
+				if onThisHost(hp) {
+					t.Errorf("onThisHost(%q) = true, want false", hp)
+				}
+			}
+			return
+		}
+	}
+	t.Skip("no interface has an IPv6 link-local address")
 }
 
 // shortSockDir is a temporary directory with a short path: a socket path
