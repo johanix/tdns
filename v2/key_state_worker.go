@@ -209,9 +209,17 @@ func transitionPublishedToStandby(kdb *KeyDB, now time.Time, propagationDelay ti
 // servedDnskeyTTLForZone is how long a resolver may keep the zone's DNSKEY
 // RRset: effectiveServedDnskeyTTL for a zone with a policy, else the largest
 // TTL the last signing pass observed. (0, false) when neither is known.
+// The binding is read once, under zd.mu: a policy apply or reset replaces
+// it under zd.mu, and a failed one can put back a nil binding. The caller
+// holds neither zd.mu nor the zone keys lock.
 func servedDnskeyTTLForZone(kdb *KeyDB, zone string) (time.Duration, bool) {
-	if zd, ok := Zones.Get(zone); ok && zd.DnssecPolicy != nil {
-		return effectiveServedDnskeyTTL(kdb, zone, zd.DnssecPolicy)
+	if zd, ok := Zones.Get(zone); ok {
+		zd.mu.Lock()
+		pol := zd.DnssecPolicy
+		zd.mu.Unlock()
+		if pol != nil {
+			return effectiveServedDnskeyTTL(kdb, zone, pol)
+		}
 	}
 	obs, err := LoadZoneSigningMaxTTL(kdb, zone)
 	if err != nil || obs == 0 {
