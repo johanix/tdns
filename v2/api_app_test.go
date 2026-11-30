@@ -693,8 +693,8 @@ func writeAccess(t *testing.T, path string, pins map[string]string, keyauth bool
 // End to end over TLS: a certificate client named in app-clients is an
 // application client (ping says so); the middleware refuses it what the
 // application table does not open, after the role check; the zone handler
-// scopes what is open. An operator's certificate and the key are as before,
-// and taking a name out of app-clients makes it an operator again.
+// scopes what is open. An operator's certificate is as before, and taking
+// a name out of app-clients makes it an operator again.
 func TestAppClientsOverTheNetwork(t *testing.T) {
 	z := scopeZones(t)
 	certs, pins := clientCerts(t, "provisioner", "reader", "ops")
@@ -877,6 +877,67 @@ func TestAppClientsSwapWithTheAccessFile(t *testing.T) {
 	}
 	stop.Store(true)
 	wg.Wait()
+}
+
+// A config reload decodes the new apiserver: block into the running config
+// under confMu, and puts the running one back when it refuses the new
+// config (reloadConfig). A request that finds the access file changed
+// meanwhile loads it, with apiserver.app-clients: it waits for the reload
+// (confMu), so it never puts in force the list of a refused config.
+func TestARequestDuringARefusedReloadKeepsTheRunningAppClients(t *testing.T) {
+	certs, pins := clientCerts(t, "anna", "bob")
+	e := newAuthEnv(t, "-", certs)
+	path := filepath.Join(t.TempDir(), "access.yaml")
+	e.conf.ApiServer.AccessFile = path
+	writeAccess(t, path, pins, false, [2]string{"anna", "read-write"})
+	e.conf.reloadApiAccess()
+	leaf, _ := x509.ParseCertificate(certs["anna"].Certificate[0])
+	req := func() ApiIdentity {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/ping", nil)
+		r.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, PeerCertificates: []*x509.Certificate{leaf}}
+		id, status, msg := e.conf.authenticateApiRequest(r)
+		if status != 0 {
+			t.Errorf("refused (%d %q): the access file has anna", status, msg)
+		}
+		return id
+	}
+	if req().App {
+		t.Fatal("anna is an application client before the reload")
+	}
+
+	// As reloadConfig: the new block decoded into the running config under
+	// confMu, then refused and the running block put back. Meanwhile the
+	// access file changes (a client command, or an edit), so the next
+	// request loads it.
+	confMu.Lock()
+	running := e.conf.ApiServer
+	e.conf.ApiServer.AppClients = []string{"anna"}
+	tmp := path + ".new"
+	writeAccess(t, tmp, pins, false, [2]string{"anna", "read-write"}, [2]string{"bob", "read-only"})
+	if err := os.Rename(tmp, path); err != nil {
+		confMu.Unlock()
+		t.Fatal(err)
+	}
+	got := make(chan ApiIdentity, 1)
+	go func() { got <- req() }()
+	var id ApiIdentity
+	answered := false
+	select {
+	case id = <-got: // it did not wait for the reload
+		answered = true
+	case <-time.After(200 * time.Millisecond):
+	}
+	e.conf.ApiServer = running
+	confMu.Unlock()
+	if !answered {
+		id = <-got
+	}
+	if id.App {
+		t.Error("a request during a refused reload made anna an application client: the refused config's app-clients went into force")
+	}
+	if st := e.conf.Internal.ApiAccess.load(); st == nil || len(st.Clients) != 2 || len(st.AppClients) != 0 {
+		t.Errorf("the running policy: %+v, want the new file and no application clients", st)
+	}
 }
 
 // A daemon with no access file in force has no application clients. When a

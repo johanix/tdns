@@ -131,6 +131,13 @@ func (conf *Config) refreshApiAccess() {
 	if fi, err := os.Stat(s.path); s.unchanged(fi, err) {
 		return
 	}
+	// confMu before accessMu, as /access and the reloads take them: the
+	// load reads apiserver.app-clients, which a config reload replaces
+	// under confMu, and puts back when it refuses the new config. So a
+	// request waits for a reload to finish, and loads the file with the
+	// list that reload leaves in the running config.
+	confMu.RLock()
+	defer confMu.RUnlock()
 	accessMu.Lock()
 	defer accessMu.Unlock()
 	if h.stamp.Load() != s {
@@ -381,7 +388,9 @@ func (conf *Config) reloadApiAccess() string {
 // TLS clients, which is put in force too: removing the file takes TLS
 // access away. A file that is there but does not load leaves a policy
 // loaded from a file as it was; with none (start-up, or no file before),
-// the TCP API answers 503 until a load succeeds.
+// the TCP API answers 503 until a load succeeds. It reads
+// apiserver.app-clients, so the caller holds confMu (read or write), or
+// runs at start-up, before a reload can.
 func (conf *Config) loadAccessPolicy(path string) (*AccessFile, error) {
 	h := conf.Internal.ApiAccess
 	prev := h.stamp.Load()
