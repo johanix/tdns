@@ -677,6 +677,14 @@ func TestAppClientCatalogScope(t *testing.T) {
 // from pins.
 func writeAccess(t *testing.T, path string, pins map[string]string, keyauth bool, clients ...[2]string) {
 	t.Helper()
+	if err := writeAccessClients(path, pins, keyauth, clients...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeAccessClients is writeAccess for a goroutine other than the test's,
+// which may not call t.Fatal: it returns the error.
+func writeAccessClients(path string, pins map[string]string, keyauth bool, clients ...[2]string) error {
 	s := "keyauth: false\n"
 	if keyauth {
 		s = "keyauth: true\n"
@@ -685,9 +693,7 @@ func writeAccess(t *testing.T, path string, pins map[string]string, keyauth bool
 	for _, c := range clients {
 		s += "  - {name: " + c[0] + ", pin: " + pins[c[0]] + ", role: " + c[1] + "}\n"
 	}
-	if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	return os.WriteFile(path, []byte(s), 0o600)
 }
 
 // End to end over TLS: a certificate client named in app-clients is an
@@ -817,12 +823,17 @@ func TestAppClientsSwapWithTheAccessFile(t *testing.T) {
 		r.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, PeerCertificates: []*x509.Certificate{leaf}}
 		return e.conf.authenticateApiRequest(r)
 	}
-	var stop atomic.Bool
+	var stop, writerFailed atomic.Bool
 	var published atomic.Int64
+	var writerErr error // set before writerFailed, read after wg.Wait
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		fail := func(err error) {
+			writerErr = err
+			writerFailed.Store(true)
+		}
 		for i := 0; !stop.Load(); i++ {
 			// The list first, then the file, put in place whole (a
 			// rename): a request checks the file and may load it before
@@ -836,13 +847,16 @@ func TestAppClientsSwapWithTheAccessFile(t *testing.T) {
 			}
 			accessMu.Unlock()
 			tmp := path + ".new"
+			role := "read-write"
 			if i%2 == 0 {
-				writeAccess(t, tmp, pins, false, [2]string{"anna", "read-only"})
-			} else {
-				writeAccess(t, tmp, pins, false, [2]string{"anna", "read-write"})
+				role = "read-only"
+			}
+			if err := writeAccessClients(tmp, pins, false, [2]string{"anna", role}); err != nil {
+				fail(err)
+				return
 			}
 			if err := os.Rename(tmp, path); err != nil {
-				t.Error(err)
+				fail(err)
 				return
 			}
 			e.conf.reloadApiAccess()
@@ -853,6 +867,9 @@ func TestAppClientsSwapWithTheAccessFile(t *testing.T) {
 	deadline := time.Now().Add(20 * time.Second)
 	seen, lastApp := 0, false
 	for i := 0; i < 2000 || seen < wantSeen; i++ {
+		if writerFailed.Load() {
+			break
+		}
 		id, status, msg := req()
 		if status != 0 {
 			t.Errorf("request %d refused (%d %q): every policy authenticates anna", i, status, msg)
@@ -877,6 +894,9 @@ func TestAppClientsSwapWithTheAccessFile(t *testing.T) {
 	}
 	stop.Store(true)
 	wg.Wait()
+	if writerErr != nil {
+		t.Fatalf("the writer stopped: %v", writerErr)
+	}
 }
 
 // A config reload decodes the new apiserver: block into the running config
