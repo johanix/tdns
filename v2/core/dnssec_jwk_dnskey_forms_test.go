@@ -102,7 +102,7 @@ func TestDNSSECJWKMarshalValue(t *testing.T) {
 	}
 
 	// An incomplete value is refused the same way, not written as fields.
-	if _, err := json.Marshal(DNSSECJWK{}); !errors.Is(err, ErrDNSKEYParamMissing) {
-		t.Errorf("empty value: err = %v, want ErrDNSKEYParamMissing", err)
+	if _, err := json.Marshal(DNSSECJWK{}); !errors.Is(err, ErrNoKeyParam) {
+		t.Errorf("empty value: err = %v, want ErrNoKeyParam", err)
 	}
 }
