@@ -490,7 +490,10 @@ var testHookLookupWaitBegins func()
 // starts the lookup of a target whose retry mark has run out. When that
 // second look finds nothing running, but a lookup was running at the first
 // or one has ended since the ends were read, ready is asked again before the
-// wait gives up: what busy took in may have made the query a tuple. An alias
+// wait gives up: what busy took in may have made the query a tuple. When it
+// finds a lookup still running, ready is asked again before the wait blocks,
+// for the same reason: the end of the lookup busy took in may be told only
+// later, and the lookup still running may take the whole budget. An alias
 // hop's lookup is no longer running once its hop is cached, but tells its
 // end only after its owners have been followed again, so a held server in no
 // zone map gets the hop's signal from busy itself (#1130 F41). Once ready has
@@ -513,6 +516,9 @@ func (imr *Imr) awaitLookups(ctx context.Context, busy func() bool, ready func()
 				return ready()
 			}
 			continue
+		}
+		if ready() {
+			return true
 		}
 		if !blocked && testHookLookupWaitBegins != nil {
 			testHookLookupWaitBegins()

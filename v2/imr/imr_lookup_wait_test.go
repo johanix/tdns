@@ -163,6 +163,61 @@ func TestAwaitLookupsAsksAgainOnceAHopEndsDuringReady(t *testing.T) {
 	}
 }
 
+// The same, while the signal lookup of another server is still running: the
+// look after ready gives the held server the signal the hop's lookup found,
+// and finds the other lookup running. The wait asks ready again before it
+// blocks. It used to block with the held server usable, until the other
+// lookup ended, the hop's lookup told its end, or the budget ran out.
+func TestAwaitLookupsAsksAgainBeforeItBlocksOnceAHopEndsDuringReady(t *testing.T) {
+	imr, _, _ := aliasHopImr(t)
+	held := cache.NewAuthServer(pathNS)
+	const otherNS = "ns.other.p.test."
+	other := cache.NewAuthServer(otherNS)
+	otherOwner := transportOwnerForNS(otherNS)
+	if !imr.TransportSignalDiscovery.Begin(otherOwner) {
+		t.Fatal("setup: could not mark the other server's lookup as running")
+	}
+	serverMap := map[string]*cache.AuthServer{cache.ServerKey(pathNS): held, cache.ServerKey(otherNS): other}
+	release, refollowing := holdHopRefollow(t, imr)
+	var watched atomic.Bool
+	testHookSignalWaitWatching = func(_, hop string) {
+		if hop != "" {
+			watched.Store(true)
+			release()
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var blocked atomic.Bool
+	saved := testHookLookupWaitBegins
+	testHookLookupWaitBegins = func() {
+		blocked.Store(true)
+		cancel()
+	}
+	t.Cleanup(func() { testHookLookupWaitBegins = saved })
+
+	ready := func() bool {
+		if watched.Load() {
+			// The hop's lookup ends while this selection runs.
+			awaitRefollow(t, refollowing)
+		}
+		return held.GetTransportWeights()[core.TransportDoQ] > 0
+	}
+	ok := imr.awaitTransportSignalsUntil(ctx, serverMap, transportQueryReasonStrictPrivacy, ready)
+	if !watched.Load() {
+		t.Fatal("the wait never watched the hop's lookup")
+	}
+	if !imr.TransportSignalDiscovery.InProgress(otherOwner) {
+		t.Fatal("the other server's lookup is no longer running")
+	}
+	if !ok {
+		t.Errorf("the wait returned false with the held server usable: weights %v", held.GetTransportWeights())
+	}
+	if blocked.Load() {
+		t.Error("the wait blocked with the held server usable, for the other server's lookup")
+	}
+}
+
 // The same, through the strict-privacy wait (awaitTransportSignals, ready =
 // hasStrictCandidate): the hop's lookup ends just as the wait starts watching
 // it. askServers fails a strict query with "no servers have encrypted
