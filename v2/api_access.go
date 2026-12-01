@@ -300,5 +300,18 @@ func (a ApiServerConf) validateAccessSettings() error {
 	if a.AccessFile != "" && !filepath.IsAbs(a.AccessFile) {
 		return fmt.Errorf("apiserver.access-file %q is not an absolute path", a.AccessFile)
 	}
+	// A name no access-file client can have (empty) names no client whose
+	// zones could be checked; refused rather than silently granting
+	// nothing. Any other name is one: ValidateAccessFile asks only for a
+	// name, and a config-file zone's api-owner: cert:<name> takes the same
+	// (readCertApiOwner), so a hand-written client such as "batch client"
+	// can be scoped without a new name. A name the access file lacks is
+	// only a config check warning: the client may be enrolled after the
+	// list is written.
+	for _, name := range a.AppClients {
+		if name == "" {
+			return errors.New("apiserver.app-clients: a client name is empty")
+		}
+	}
 	return nil
 }

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -28,6 +29,9 @@ type ApiIdentity struct {
 	Name string  // the access-file client, or "local"
 	Role ApiRole // what it may do
 	Via  string  // ApiViaSocket or ApiViaCertificate
+	// App: a certificate client that apiserver.app-clients names. On top
+	// of its role it sees and manages only what it owns (api_app.go).
+	App bool
 }
 
 // How a caller was authenticated (ApiIdentity.Via). Only a certificate
@@ -41,6 +45,9 @@ const (
 func (id ApiIdentity) Describe() string {
 	if id.Via == ApiViaSocket {
 		return fmt.Sprintf("on the local socket (%s)", id.Role)
+	}
+	if id.App {
+		return fmt.Sprintf("authenticated as %s (%s, application client) by %s", id.Name, id.Role, id.Via)
 	}
 	return fmt.Sprintf("authenticated as %s (%s) by %s", id.Name, id.Role, id.Via)
 }
@@ -69,6 +76,11 @@ type accessState struct {
 	Err     error
 	byPin   map[string]AccessClient
 	Clients []AccessClient
+	// AppClients is apiserver.app-clients as it went into force with this
+	// file; appClients the same as a set. Kept here, in the one pointer,
+	// so that a request sees the list and the file of the same reload.
+	AppClients []string
+	appClients map[string]bool
 }
 
 // apiAccessHolder holds the running policy. A pointer in InternalConf, so a
@@ -119,6 +131,13 @@ func (conf *Config) refreshApiAccess() {
 	if fi, err := os.Stat(s.path); s.unchanged(fi, err) {
 		return
 	}
+	// confMu before accessMu, as /access and the reloads take them: the
+	// load reads apiserver.app-clients, which a config reload replaces
+	// under confMu, and puts back when it refuses the new config. So a
+	// request waits for a reload to finish, and loads the file with the
+	// list that reload leaves in the running config.
+	confMu.RLock()
+	defer confMu.RUnlock()
 	accessMu.Lock()
 	defer accessMu.Unlock()
 	if h.stamp.Load() != s {
@@ -134,11 +153,16 @@ func (h *apiAccessHolder) load() *accessState {
 	return h.p.Load()
 }
 
-// newAccessState builds the running policy from a validated file.
-func newAccessState(path string, af *AccessFile) *accessState {
-	st := &accessState{File: path, byPin: map[string]AccessClient{}, Clients: append([]AccessClient(nil), af.Clients...)}
+// newAccessState builds the running policy from a validated file and the
+// application clients (apiserver.app-clients) that go into force with it.
+func newAccessState(path string, af *AccessFile, appClients []string) *accessState {
+	st := &accessState{File: path, byPin: map[string]AccessClient{}, Clients: append([]AccessClient(nil), af.Clients...),
+		AppClients: append([]string(nil), appClients...), appClients: map[string]bool{}}
 	for _, c := range af.Clients {
 		st.byPin[c.Pin] = c
+	}
+	for _, name := range appClients {
+		st.appClients[name] = true
 	}
 	return st
 }
@@ -153,14 +177,16 @@ var maxPeekBody = 64 << 20
 // unknownCommand matches no entry in the role table, so it needs admin.
 const unknownCommand = "\x00unknown"
 
-// peekCommand returns the request body's Command field and puts the body back
-// for the handler. It decodes with encoding/json into a field named Command,
-// as every handler does, so both read the same value (the same case-insensitive
-// key match, the same last-one-wins on a repeated key). tooLarge says the body
-// is over maxPeekBody; the command is then unknownCommand.
-func peekCommand(r *http.Request) (cmd string, tooLarge bool) {
+// peekCommand returns the request body's Command and SubCommand fields and
+// puts the body back for the handler. It decodes with encoding/json into
+// fields of those names, as every handler does, so both read the same value
+// (the same case-insensitive key match, the same last-one-wins on a repeated
+// key). tooLarge says the body is over maxPeekBody; the command is then
+// unknownCommand. A SubCommand that is not a string is unknownCommand, which
+// no subcommand role table lists (apiSubcommandRoles).
+func peekCommand(r *http.Request) (cmd, sub string, tooLarge bool) {
 	if r.Body == nil || r.Body == http.NoBody {
-		return "", false
+		return "", "", false
 	}
 	buf, err := io.ReadAll(io.LimitReader(r.Body, int64(maxPeekBody)+1))
 	r.Body = struct {
@@ -169,22 +195,30 @@ func peekCommand(r *http.Request) (cmd string, tooLarge bool) {
 	}{io.MultiReader(bytes.NewReader(buf), r.Body), r.Body}
 	switch {
 	case len(buf) > maxPeekBody:
-		return unknownCommand, true
+		return unknownCommand, "", true
 	case err != nil:
-		return unknownCommand, false
+		return unknownCommand, "", false
 	}
 	if len(bytes.TrimSpace(buf)) == 0 {
-		return "", false
+		return "", "", false
 	}
 	// A body that does not decode as one JSON value is not a commandless
 	// request: a handler's Decoder reads the first value and ignores the
 	// rest, so `{"command":"off"}{}` would run "off" with only the role a
 	// commandless request needs. It needs admin instead.
-	var c struct{ Command string }
-	if json.Unmarshal(buf, &c) != nil {
-		return unknownCommand, false
+	var c struct {
+		Command string
+		// Raw, so that a body whose handler has no SubCommand is not
+		// refused for one that is not a string.
+		SubCommand json.RawMessage
 	}
-	return c.Command, false
+	if json.Unmarshal(buf, &c) != nil {
+		return unknownCommand, "", false
+	}
+	if len(c.SubCommand) > 0 && json.Unmarshal(c.SubCommand, &sub) != nil {
+		sub = unknownCommand
+	}
+	return c.Command, sub, false
 }
 
 // authenticateApiRequest decides who r is. A non-zero status means refuse
@@ -218,7 +252,9 @@ func (conf *Config) authenticateApiRequest(r *http.Request) (ApiIdentity, int, s
 	pin := SPKISHA256(r.TLS.PeerCertificates[0])
 	if c, ok := st.byPin[pin]; ok && !c.Disabled {
 		role, _ := parseNetworkRole(c.Role) // validated when loaded
-		return ApiIdentity{Name: c.Name, Role: role, Via: ApiViaCertificate}, 0, ""
+		// The name makes an application client only here, on its
+		// certificate: on the socket it means nothing.
+		return ApiIdentity{Name: c.Name, Role: role, Via: ApiViaCertificate, App: st.appClients[c.Name]}, 0, ""
 	}
 	return ApiIdentity{}, http.StatusForbidden,
 		fmt.Sprintf("Forbidden: the client certificate's pin %s is not an\nenabled client in the daemon's access file", pin)
@@ -265,8 +301,18 @@ func (conf *Config) apiAuthMiddleware() mux.MiddlewareFunc {
 					route = tpl
 				}
 			}
-			cmd, tooLarge := peekCommand(r)
-			need := RequiredApiRole(route, cmd)
+			cmd, sub, tooLarge := peekCommand(r)
+			need := requiredApiRoleFor(route, cmd, sub)
+			// The command as the role refusal names it: with its
+			// subcommand where that decides the role.
+			what := cmd
+			switch {
+			case !hasSubcommandRoles(route, cmd):
+			case sub == unknownCommand:
+				what = cmd + " (a subcommand that cannot be read)"
+			default:
+				what = strings.TrimSpace(cmd + " " + sub)
+			}
 			if tooLarge && id.Role < RoleAdmin {
 				lgApi.Info("api request refused: body too large", "client", id.Name, "role", id.Role, "route", route, "limit", maxPeekBody)
 				http.Error(w, fmt.Sprintf("%s: request body is over %d bytes, the most the management API reads to check a request; the daemon's local admin socket has no such limit",
@@ -274,18 +320,27 @@ func (conf *Config) apiAuthMiddleware() mux.MiddlewareFunc {
 				return
 			}
 			if id.Role < need {
-				lgApi.Info("api request denied", "client", id.Name, "role", id.Role, "route", route, "command", cmd, "needs", need)
+				lgApi.Info("api request denied", "client", id.Name, "role", id.Role, "route", route, "command", what, "needs", need)
 				if need == RoleAdmin {
-					http.Error(w, fmt.Sprintf("%s %s needs admin, which is available only on the daemon's local admin socket", route, cmd), http.StatusForbidden)
+					http.Error(w, fmt.Sprintf("%s %s needs admin, which is available only on the daemon's local admin socket", route, what), http.StatusForbidden)
 				} else {
-					http.Error(w, fmt.Sprintf("%s %s needs %s; %s is %s", route, cmd, need, id.Name, id.Role), http.StatusForbidden)
+					http.Error(w, fmt.Sprintf("%s %s needs %s; %s is %s", route, what, need, id.Name, id.Role), http.StatusForbidden)
 				}
 				return
 			}
+			// After the role, which still applies: a read-only application
+			// client stays read-only. The table only says whether the
+			// command is open to application clients at all; which zone it
+			// may act on, the handler checks once it has resolved it.
+			if id.App && ApiAppScopeOf(route, cmd) == AppRefused {
+				lgApi.Info("api request denied: not available to application clients", "client", id.Name, "route", route, "command", cmd)
+				http.Error(w, fmt.Sprintf("%s: not available to application clients", apiCommandName(route, cmd)), http.StatusForbidden)
+				return
+			}
 			if need >= RoleReadWrite {
-				lgApi.Info("api request", "client", id.Name, "role", id.Role, "via", id.Via, "route", route, "command", strings.TrimSpace(cmd))
+				lgApi.Info("api request", "client", id.Name, "role", id.Role, "via", id.Via, "app", id.App, "route", route, "command", strings.TrimSpace(cmd))
 			} else {
-				lgApi.Debug("api request", "client", id.Name, "role", id.Role, "via", id.Via, "route", route, "command", strings.TrimSpace(cmd))
+				lgApi.Debug("api request", "client", id.Name, "role", id.Role, "via", id.Via, "app", id.App, "route", route, "command", strings.TrimSpace(cmd))
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), apiIdentityKey{}, id)))
 		})
@@ -322,14 +377,36 @@ func (conf *Config) reloadApiAccess() string {
 		return "" // this daemon built no management API router
 	}
 	path := conf.ApiServer.AccessFile
+	before := conf.Internal.ApiAccess.load()
 	af, err := conf.loadAccessPolicy(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return fmt.Sprintf("\nNo access file, so no TLS clients. To take them:\n   touch %s", shellWord(path))
 	case err != nil:
-		return fmt.Sprintf("\n%s (the running policy is unchanged):\n   %v", AccessFileNotReloaded, err)
+		// The application clients go into force with the file, never
+		// without it: a new list against the old file could make a
+		// client an application client that the new file does not have.
+		appNote := ""
+		var running []string
+		if before != nil {
+			running = before.AppClients
+		}
+		if !slices.Equal(running, conf.ApiServer.AppClients) {
+			appNote = "\napiserver.app-clients is NOT applied either: it goes into force\nwith the access file."
+		}
+		return fmt.Sprintf("\n%s (the running policy is unchanged):\n   %v%s", AccessFileNotReloaded, err, appNote)
 	}
-	return fmt.Sprintf(" Access file reloaded: %d client(s).", len(af.Clients))
+	apps := ""
+	if st := conf.Internal.ApiAccess.load(); st != nil && len(st.AppClients) > 0 {
+		// Each name a shell word: a name may have a space in it ("batch
+		// client"), and must read apart from two names.
+		names := make([]string, len(st.AppClients))
+		for i, name := range st.AppClients {
+			names[i] = shellWord(name)
+		}
+		apps = fmt.Sprintf(", app-clients %s", strings.Join(names, " "))
+	}
+	return fmt.Sprintf(" Access file reloaded: %d client(s)%s.", len(af.Clients), apps)
 }
 
 // loadAccessPolicy loads the access file at path and puts it in force: at
@@ -337,7 +414,9 @@ func (conf *Config) reloadApiAccess() string {
 // TLS clients, which is put in force too: removing the file takes TLS
 // access away. A file that is there but does not load leaves a policy
 // loaded from a file as it was; with none (start-up, or no file before),
-// the TCP API answers 503 until a load succeeds.
+// the TCP API answers 503 until a load succeeds. It reads
+// apiserver.app-clients, so the caller holds confMu (read or write), or
+// runs at start-up, before a reload can.
 func (conf *Config) loadAccessPolicy(path string) (*AccessFile, error) {
 	h := conf.Internal.ApiAccess
 	prev := h.stamp.Load()
@@ -385,9 +464,11 @@ func (conf *Config) loadAccessPolicy(path string) (*AccessFile, error) {
 		return nil, err
 	}
 	conf.Internal.ServerErrors.clear(ErrCatConfig, ErrSubApiAccess)
-	h.p.Store(newAccessState(path, af))
+	// The application clients go into force with the file (reloadApiAccess).
+	appClients := slices.Clone(conf.ApiServer.AppClients)
+	h.p.Store(newAccessState(path, af, appClients))
 	// Logged as well as returned: after a SIGHUP nobody reads the message.
-	lgApi.Info("management API: access file loaded", "file", path, "clients", len(af.Clients))
+	lgApi.Info("management API: access file loaded", "file", path, "clients", len(af.Clients), "app-clients", appClients)
 	if af.KeyAuth != nil {
 		lgApi.Warn("management API: keyauth: in the access file is obsolete (there is no API key); it is ignored, and the daemon's next write of the file drops it",
 			"file", path)
@@ -403,6 +484,9 @@ type ApiAccessStatus struct {
 	Missing bool   `json:",omitempty"`
 	Error   string `json:",omitempty"` // the file does not load, and no policy from one runs: the TCP API answers 503
 	Clients []ApiAccessStatusClient
+	// AppClients is apiserver.app-clients as in force with this file; a
+	// name the file has no client for grants nothing.
+	AppClients []string `json:",omitempty"`
 }
 
 // ApiAccessStatusClient is one client of the running policy.
@@ -421,7 +505,7 @@ func (conf *Config) apiAccessStatus() *ApiAccessStatus {
 	if st == nil {
 		return nil
 	}
-	out := &ApiAccessStatus{File: st.File, Missing: st.Missing}
+	out := &ApiAccessStatus{File: st.File, Missing: st.Missing, AppClients: slices.Clone(st.AppClients)}
 	if st.Err != nil {
 		out.Error = st.Err.Error()
 	}

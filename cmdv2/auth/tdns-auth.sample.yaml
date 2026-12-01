@@ -189,6 +189,9 @@ apiserver:
    # or tdns-ncli config add. The daemon writes what is in it and never
    # creates it. access-file: only moves it; see guide/config-tdns-auth.md.
    # access-file: /etc/tdns/tdns-auth-access.yaml
+   # Access-file clients that are applications: they see and manage only
+   # the zones whose API owner they are (guide/config-tdns-auth.md).
+   # app-clients: [ provisioner ]
 
 # Statically declared TSIG keys.
 #

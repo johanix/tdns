@@ -27,6 +27,16 @@ type UpdateRequest struct {
 	Validated      bool     // Signature over update msg is validated
 	Trusted        bool     // Content of update is trusted (via validation or policy)
 	InternalUpdate bool     // Internal update, not a DNS UPDATE from the outside
+	// Instance, when set, is the zone instance an internal update was made
+	// for: a publication of a key that instance holds (PublishKeyRRs), or
+	// of the DSYNC records computed from it (PublishDsyncRRs,
+	// UnpublishDsyncRRs). The updater applies it to that instance only. It
+	// refuses it when another zone is served under the name by then, after
+	// a delete and an add of the name or a modify, and when the instance
+	// has left Zones (zd.removed), which it checks again under zd.mu
+	// before anything is staged (applyZoneUpdate). Any other update leaves
+	// it unset and goes to the zone of its name.
+	Instance *ZoneData
 	// PreAuthorized marks a request whose authorization was already settled by
 	// the management API handler (the X-API-Key is the credential) and which
 	// therefore bypasses update-policy, exactly as InternalUpdate does. It is
@@ -40,6 +50,17 @@ type UpdateRequest struct {
 	// touches every InternalUpdate site in the tree and that is a separate
 	// change from adding a channel.
 	PreAuthorized bool
+	// AppClient and AppZone are set by the API zone-update handler for an
+	// application client's update (api_app.go): the client, and the zone
+	// instance its ownership was checked on. The updater applies such an
+	// update to that instance only, never to another zone that has its name
+	// by then, and refuses it when the instance is no longer the one served
+	// under its name, its removal has started, or it is no longer the
+	// client's (appUpdateTargetRefusalLocked, under zd.mu, in the hold that
+	// stages and publishes the actions). Any other update leaves them unset
+	// and goes to the zone of its name, as before.
+	AppClient string
+	AppZone   *ZoneData
 	// Authz, when non-nil, is how a DNS UPDATE that did not come through the
 	// SIG(0) path was authorized: today a TSIG key and the zone's grants
 	// (tsig_update_policy.go). The applier's per-type checks ask it, through
@@ -104,6 +125,11 @@ func (ur *UpdateRequest) respond(applied bool, err error) {
 	default:
 	}
 }
+
+// errUpdateInstanceGone: an update made for a zone instance
+// (UpdateRequest.Instance) that was deleted or replaced before it was
+// applied. It is applied to no zone.
+var errUpdateInstanceGone = errors.New("the zone instance it was made for was deleted or replaced while it waited")
 
 // apexRetainedOnDelname reports whether an rrtype survives a DELNAME aimed at
 // the zone apex.
@@ -262,10 +288,28 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 		return false
 	}
 	zd, ok := Zones.Get(ur.ZoneName)
+	if ur.AppZone != nil && (!ok || zd != ur.AppZone) {
+		// An application client's update goes to the zone it was
+		// authorized against, never to another one that has its name
+		// now (applyZoneUpdate checks again, under zd.mu).
+		lg.Info("ZoneUpdater: refusing an application client's update: its zone was removed or replaced while it waited",
+			"cmd", ur.Cmd, "zone", ur.ZoneName, "client", ur.AppClient)
+		ur.respond(false, appZoneGone(ur.ZoneName))
+		return false
+	}
 	if !ok {
 		lg.Warn("ZoneUpdater: unknown zone in update request, ignoring", "cmd", ur.Cmd, "zone", ur.ZoneName)
 		lg.Debug("ZoneUpdater: known zones", "zones", Zones.Keys())
 		ur.respond(false, fmt.Errorf("unknown zone %s", ur.ZoneName))
+		return false
+	}
+	if ur.Instance != nil && zd != ur.Instance {
+		// Made for an instance replaced while it waited: what it
+		// publishes is a key that instance held, or records computed
+		// from it, which are not the zone's served under the name now.
+		lg.Info("ZoneUpdater: refusing an internal update: the zone it was made for was replaced while it waited",
+			"cmd", ur.Cmd, "zone", ur.ZoneName, "description", ur.Description)
+		ur.respond(false, fmt.Errorf("zone %s: %w", ur.ZoneName, errUpdateInstanceGone))
 		return false
 	}
 
@@ -1211,11 +1255,22 @@ func (zd *ZoneData) applyZoneUpdate(ur UpdateRequest, kdb *KeyDB, after func()) 
 	// A defer of its own, so that the lock is released however this ends, a
 	// publish that panics included (#808).
 	defer zd.mu.Unlock()
+	// An application client's update, in the hold that stages and
+	// publishes it: a removal that starts later waits for the publish.
+	if err := zd.appUpdateTargetRefusalLocked(ur); err != nil {
+		return false, false, err
+	}
 	// Refused whole, before anything is staged, and the sender is told: an
 	// update that would leave an SVCB RRset mixing AliasMode and ServiceMode
 	// records (RFC 9460 section 2.4.1), as the zone load refuses such a file.
 	if err := zd.refuseMixedSvcbUpdateLocked(ur.Actions); err != nil {
 		return false, false, err
+	}
+	// An update made for an instance (ur.Instance) that has left Zones
+	// since the updater looked it up. A delete or a modify marks it under
+	// zd.mu, so one that starts later waits for the stage.
+	if ur.Instance != nil && (ur.Instance != zd || zd.removed.Load()) {
+		return false, false, fmt.Errorf("zone %s: %w", zd.ZoneName, errUpdateInstanceGone)
 	}
 	var persistErr error
 	updated, deferred, persistErr, err = zd.stageAndPublishLocked(ur, func() bool { return zd.stageZoneUpdateLocked(ur, dak, clamp) },

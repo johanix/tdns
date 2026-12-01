@@ -48,50 +48,75 @@ func APICatalog(app *AppDetails) func(w http.ResponseWriter, r *http.Request) {
 
 		lgApi.Debug("received /catalog request", "cmd", data.Command, "catalog", data.CatalogZone, "zone", data.Zone, "group", data.Group)
 
-		switch data.Command {
-		case "create":
-			err = handleCatalogCreate(data.CatalogZone, CallerApiOwner(r.Context()), &resp)
+		// The check and the command under one hold of templateApplyMu,
+		// which zone setowner, add, modify and delete hold too: the zones an
+		// application client was checked for stay its own, and served,
+		// until its command is done, and no other catalog command, a catalog
+		// create or delete included, runs in between. Every caller takes it,
+		// so that an operator's catalog delete or create cannot come between
+		// an application's check and its change either. The reply is
+		// written once it is released.
+		forbidden, err := func() (forbidden bool, err error) {
+			templateApplyMu.Lock()
+			defer templateApplyMu.Unlock()
+			if refusal := catalogAppRefusal(AppClientOf(r.Context()), data); refusal != nil {
+				return true, refusal
+			}
 
-		case "delete":
-			err = handleCatalogDelete(data.CatalogZone, &resp)
+			switch data.Command {
+			case "create":
+				err = handleCatalogCreate(data.CatalogZone, CallerApiOwner(r.Context()), &resp)
 
-		case "zone-add":
-			err = handleCatalogZoneAdd(data.CatalogZone, data.Zone, data.Groups, &resp)
+			case "delete":
+				err = handleCatalogDelete(data.CatalogZone, &resp)
 
-		case "zone-delete":
-			err = handleCatalogZoneDelete(data.CatalogZone, data.Zone, &resp)
+			case "zone-add":
+				err = handleCatalogZoneAdd(data.CatalogZone, data.Zone, data.Groups, &resp)
 
-		case "zone-list":
-			err = handleCatalogZoneList(data.CatalogZone, &resp)
+			case "zone-delete":
+				err = handleCatalogZoneDelete(data.CatalogZone, data.Zone, &resp)
 
-		case "group-add":
-			err = handleCatalogGroupAdd(data.CatalogZone, data.Group, &resp)
+			case "zone-list":
+				err = handleCatalogZoneList(data.CatalogZone, &resp)
 
-		case "group-delete":
-			err = handleCatalogGroupDelete(data.CatalogZone, data.Group, &resp)
+			case "group-add":
+				err = handleCatalogGroupAdd(data.CatalogZone, data.Group, &resp)
 
-		case "group-list":
-			err = handleCatalogGroupList(data.CatalogZone, &resp)
+			case "group-delete":
+				err = handleCatalogGroupDelete(data.CatalogZone, data.Group, &resp)
 
-		case "zone-group-add":
-			err = handleCatalogZoneGroupAdd(data.CatalogZone, data.Zone, data.Group, &resp)
+			case "group-list":
+				err = handleCatalogGroupList(data.CatalogZone, &resp)
 
-		case "zone-group-delete":
-			err = handleCatalogZoneGroupDelete(data.CatalogZone, data.Zone, data.Group, &resp)
+			case "zone-group-add":
+				err = handleCatalogZoneGroupAdd(data.CatalogZone, data.Zone, data.Group, &resp)
 
-		case "notify-add":
-			err = handleCatalogNotifyAdd(data.CatalogZone, data.Address, &resp)
+			case "zone-group-delete":
+				err = handleCatalogZoneGroupDelete(data.CatalogZone, data.Zone, data.Group, &resp)
 
-		case "notify-remove":
-			err = handleCatalogNotifyRemove(data.CatalogZone, data.Address, &resp)
+			case "notify-add":
+				err = handleCatalogNotifyAdd(data.CatalogZone, data.Address, &resp)
 
-		case "notify-list":
-			err = handleCatalogNotifyList(data.CatalogZone, &resp)
+			case "notify-remove":
+				err = handleCatalogNotifyRemove(data.CatalogZone, data.Address, &resp)
 
-		default:
+			case "notify-list":
+				err = handleCatalogNotifyList(data.CatalogZone, &resp)
+
+			default:
+				resp.Error = true
+				resp.ErrorMsg = fmt.Sprintf("Unknown command: %s", data.Command)
+				lgApi.Warn("unknown catalog command", "cmd", data.Command)
+			}
+			return false, err
+		}()
+		if forbidden {
 			resp.Error = true
-			resp.ErrorMsg = fmt.Sprintf("Unknown command: %s", data.Command)
-			lgApi.Warn("unknown catalog command", "cmd", data.Command)
+			resp.ErrorMsg = err.Error()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			json.NewEncoder(w).Encode(resp)
+			return
 		}
 
 		if err != nil && !resp.Error {
@@ -107,6 +132,76 @@ func APICatalog(app *AppDetails) func(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(resp)
 	}
+}
+
+// catalogAppRefusal is why the application client app may not run the
+// catalog command in data, or nil when it may (app "" is no application
+// client). The zones are named as the catalog handlers name them
+// (dns.Fqdn) and looked up as they look them up. An empty name is left to
+// the handler, which refuses it before it does anything.
+func catalogAppRefusal(app string, data CatalogPost) error {
+	if app == "" {
+		return nil
+	}
+	own := func(name string) error {
+		if name == "" {
+			return nil
+		}
+		return appZoneRefusalByName(app, dns.Fqdn(name))
+	}
+	switch ApiAppScopeOf("/api/v1/catalog", data.Command) {
+	case AppNewZone:
+		// catalog create: the new catalog zone records the caller as its
+		// owner. Checked as an application's zone add is, under
+		// templateApplyMu, where a delete removes a zone's keys: a name
+		// whose earlier zone left keys (zone delete --keep-keys) is
+		// refused, as the new zone would inherit them by its name, and so
+		// is one whose earlier catalog zone left members, which would
+		// follow the new zone's owner (catalogMembersLeft). So is one
+		// whose zone file is there already (appZoneFileRefusal): the
+		// create writes the new zone's over it, and the file may be an
+		// earlier zone's whose delete could not remove it. An
+		// empty name, and one that exists, are left to the handler, which
+		// refuses them as before.
+		if data.CatalogZone == "" {
+			return nil
+		}
+		name := dns.Fqdn(data.CatalogZone)
+		if _, exists := Zones.Get(name); exists {
+			return nil
+		}
+		if err := Conf.appAddRefusal(app, name); err != nil {
+			return err
+		}
+		return appZoneFileRefusal(app, name, catalogZoneFilePath(&Conf, name))
+	case AppOwnCatalog:
+		if err := own(data.CatalogZone); err != nil {
+			return err
+		}
+		// A config-file catalog zone handed to the application is still
+		// not deleted over the API, as zone delete deletes no
+		// config-file zone (design 4.3).
+		if strings.EqualFold(strings.TrimSpace(data.Command), "delete") {
+			if zd, ok := Zones.Get(dns.Fqdn(data.CatalogZone)); ok && zd.fromStaticConfig.Load() {
+				return fmt.Errorf("catalog zone %s is a config-file zone and cannot be deleted over the API", dns.Fqdn(data.CatalogZone))
+			}
+		}
+		return nil
+	case AppMemberAndCatalog:
+		if err := own(data.Zone); err != nil {
+			return err
+		}
+		return own(data.CatalogZone)
+	}
+	return appRefusal(fmt.Sprintf("catalog %s: not available to application clients", data.Command), "")
+}
+
+// catalogZoneFilePath is the zone file that handleCatalogCreate writes for
+// a new catalog zone name, or "" when it writes none: the path
+// persistedZoneFilePath gives the zone it creates, which has no Zonefile.
+func catalogZoneFilePath(conf *Config, name string) string {
+	zd := &ZoneData{ZoneName: core.CanonicalizeName(name), Options: map[ZoneOption]bool{OptCatalogZone: true}}
+	return zd.persistedZoneFilePath(conf)
 }
 
 // handleCatalogCreate creates a catalog zone over the API, recording apiOwner,
@@ -340,9 +435,14 @@ func handleCatalogZoneDelete(catalogZoneName, zoneName string, resp *CatalogResp
 		return fmt.Errorf("failed to regenerate catalog zone: %v", err)
 	}
 
-	// Check if the member zone should be removed (if it's a catalog member and catalog has auto-delete enabled)
+	// Check if the member zone should be removed (if it's a catalog member and catalog has auto-delete enabled).
+	// A member the config file has since taken over keeps OptAutomaticZone
+	// and SourceCatalog, but is the config file's: it stays served, as no
+	// config-file zone is deleted over the API (design 4.3), and only its
+	// entry goes. Else the catalog zone's owner, an application included,
+	// would delete a zone of API owner config.
 	zd, exists := Zones.Get(zoneName)
-	if exists && zd.Options[OptAutomaticZone] && zd.SourceCatalog == catalogZoneName {
+	if exists && zd.Options[OptAutomaticZone] && zd.SourceCatalog == catalogZoneName && !zd.fromStaticConfig.Load() {
 		// Check if catalog zone has auto-delete enabled
 		catalogZd, catalogExists := Zones.Get(catalogZoneName)
 		if catalogExists && catalogZd.Options[OptCatalogMemberAutoDelete] {

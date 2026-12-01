@@ -1162,6 +1162,11 @@ func (zd *ZoneData) WriteFileWithSerial(filename string) (string, uint32, error)
 	// the file it replaced held too (noteZoneFileWritten). zoneFileMu keeps
 	// that in the order of the renames.
 	zd.zoneFileMu.Lock()
+	// Nor a file for a zone that has left Zones (errZoneFileOfRemovedZone).
+	if zd.removed.Load() {
+		zd.zoneFileMu.Unlock()
+		return fname, 0, fmt.Errorf("writing %s: zone %s: %w", fname, zd.ZoneName, errZoneFileOfRemovedZone)
+	}
 	if err := os.Rename(tmpname, fname); err != nil {
 		zd.zoneFileMu.Unlock()
 		return fname, 0, fmt.Errorf("renaming %s to %s: %v", tmpname, fname, err)

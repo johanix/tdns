@@ -97,7 +97,7 @@ func (kdb *KeyDB) handleDelegationSyncRequest(ctx context.Context, delsyncq chan
 
 	case "EXPLICIT-SYNC-DELEGATION":
 		_ = handleExplicitSyncWith(ctx, conf.Internal.ImrReady, delsyncq, ds,
-			func() DelegationSyncStatus { return zd.runExplicitSync(ctx, kdb, notifyq, imr()) })
+			func() DelegationSyncStatus { return zd.runExplicitSync(ctx, kdb, notifyq, imr(), appSyncRecheck(ds)) })
 		return
 
 	case "SYNC-DS":
@@ -278,6 +278,10 @@ func (zd *ZoneData) MusicSig0KeyPrep(name string, kdb *KeyDB) error {
 	return zd.Sig0KeyPreparation(name, alg, kdb)
 }
 
+// testHookSig0KeyPrepRecheck, when set, runs in Sig0KeyPreparation under
+// the zone keys lock, before it reads the active SIG(0) keys again.
+var testHookSig0KeyPrepRecheck func()
+
 func (zd *ZoneData) Sig0KeyPreparation(name string, alg uint8, kdb *KeyDB) error {
 	lgDns.Debug("Sig0KeyPreparation: setting up SIG(0) key pair", "zone", zd.ZoneName, "name", name)
 
@@ -385,20 +389,44 @@ func (zd *ZoneData) Sig0KeyPreparation(name string, alg uint8, kdb *KeyDB) error
 		if len(sak.Keys) == 0 {
 			lgDns.Info("Sig0KeyPreparation: no active SIG(0) key found, will generate new key", "name", name)
 
-			kp := KeystorePost{
-				Command:    "sig0-mgmt",
-				SubCommand: "generate",
-				Zone:       zd.ZoneName,
-				Keyname:    name,
-				Algorithm:  alg,
-				State:      Sig0StateActive,
-				Creator:    "del-sync-setup",
-			}
-			resp, err := zd.KeyDB.Sig0KeyMgmt(nil, kp)
+			// Under the zone keys lock, and only for a ZoneData still in Zones
+			// (lockZoneKeys): a setup queued before a zone delete makes no key
+			// for a zone that is gone. Read again under the lock: a key
+			// another caller made meanwhile is the one to publish. A read
+			// that fails makes none: it cannot tell there is no such key,
+			// and the generation does not look.
+			resp, err := func() (*KeystoreResponse, error) {
+				unlock, err := zd.lockZoneKeys("Sig0KeyPreparation")
+				if err != nil {
+					return nil, err
+				}
+				defer unlock()
+				if testHookSig0KeyPrepRecheck != nil {
+					testHookSig0KeyPrepRecheck()
+				}
+				again, err := kdb.GetSig0Keys(name, Sig0StateActive)
+				if err != nil {
+					return nil, fmt.Errorf("read the active SIG(0) keys again: %w", err)
+				}
+				if len(again.Keys) > 0 {
+					return nil, nil
+				}
+				return zd.KeyDB.Sig0KeyMgmt(nil, KeystorePost{
+					Command:    "sig0-mgmt",
+					SubCommand: "generate",
+					Zone:       zd.ZoneName,
+					Keyname:    name,
+					Algorithm:  alg,
+					State:      Sig0StateActive,
+					Creator:    "del-sync-setup",
+				})
+			}()
 			if err != nil {
 				return fmt.Errorf("Sig0KeyPreparation(%s) failed to generate keypair: %w", name, err)
 			}
-			lgDns.Info("Sig0KeyPreparation: key generated", "msg", resp.Msg)
+			if resp != nil {
+				lgDns.Info("Sig0KeyPreparation: key generated", "msg", resp.Msg)
+			}
 
 			sak, err = zd.KeyDB.GetSig0Keys(name, Sig0StateActive)
 			if err != nil {
@@ -1347,6 +1375,22 @@ func handleDelegationSyncSetupWith(ctx context.Context, conf *Config, delsyncq c
 			"delay", delay, "err", err)
 		return requeueSetupAfter(ctx, delsyncq, next, delay)
 
+	case errors.Is(err, errSig0ZoneBusy):
+		// A rollover, another bootstrap or a delete of the zone held its
+		// SIG(0) claim. Not a verdict on the zone: the same bounded backoff.
+		// After a delete the retry finds the zone gone and ends quietly.
+		if ds.Attempt+1 >= delegationSyncMaxRetries {
+			lgDns.Error("DelegationSyncher: SIG(0) bootstrap setup gave up; the zone's SIG(0) key stayed busy",
+				"zone", ds.ZoneName, "attempts", ds.Attempt+1, "err", err)
+			return nil
+		}
+		return deferSetupRetry(ctx, delsyncq, ds, "the zone's SIG(0) key was busy")
+
+	case isNoKeysForRemovedZone(err):
+		// The zone was deleted or replaced while the setup was queued: no
+		// key is made or sent for it, and noKeysForRemovedZone has said so.
+		return nil
+
 	default:
 		lgDns.Error("DelegationSyncher: error from DelegationSyncSetup, ignoring sync request",
 			"zone", ds.ZoneName, "err", err)
@@ -1449,6 +1493,16 @@ func (zd *ZoneData) finishDelegationSyncSetup(msg string, ur UpdateResult, err e
 			"zone", zd.ZoneName, "msg", msg)
 		return nil
 	}
+	if isNoKeysForRemovedZone(err) {
+		// The zone was deleted or replaced: noKeysForRemovedZone has said so.
+		return err
+	}
+	if errors.Is(err, errSig0ZoneBusy) {
+		// A rollover, another bootstrap or a delete of the zone holds its
+		// SIG(0) claim; the syncher tries again.
+		lgDns.Info("DelegationSyncSetup: the zone's SIG(0) key is busy; the bootstrap waits", "zone", zd.ZoneName, "err", err)
+		return err
+	}
 	if err != nil {
 		lgDns.Error("DelegationSyncSetup: error from BootstrapSig0KeyWithParent", "zone", zd.ZoneName, "err", err)
 		for _, tes := range ur.TargetStatus {
@@ -1464,11 +1518,14 @@ func (zd *ZoneData) finishDelegationSyncSetup(msg string, ur UpdateResult, err e
 // runExplicitSync compares the zone's delegation with the parent's and, when
 // they differ, sends the difference through the parent's scheme: the body of
 // EXPLICIT-SYNC-DELEGATION. It compares first, so a parent already in step
-// costs a lookup and is sent nothing.
-func (zd *ZoneData) runExplicitSync(ctx context.Context, kdb *KeyDB, notifyq chan NotifyRequest, imr *Imr) DelegationSyncStatus {
+// costs a lookup and is sent nothing. mayAct, when not nil, is asked right
+// before a difference is sent, and a refusal sends nothing (appSyncRecheck).
+func (zd *ZoneData) runExplicitSync(ctx context.Context, kdb *KeyDB, notifyq chan NotifyRequest, imr *Imr,
+	mayAct func() error) DelegationSyncStatus {
 	lgDns.Info("DelegationSyncher: request for explicit delegation sync", "zone", zd.ZoneName)
 	return zd.runExplicitSyncWith(
 		func() (DelegationSyncStatus, error) { return zd.AnalyseZoneDelegation(imr) },
+		mayAct,
 		func(syncstate DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
 			return zd.syncZoneDelegationVia(ctx, kdb, notifyq, syncstate, imr)
 		})
@@ -1479,7 +1536,9 @@ func (zd *ZoneData) runExplicitSync(ctx context.Context, kdb *KeyDB, notifyq cha
 // carried the difference. It decides what the outcome means for the zone's
 // mark that the parent may lack a change (delegationOutOfStep): it clears it
 // only when the parent is known to hold the whole delegation (inStepAfter).
-func (zd *ZoneData) runExplicitSyncWith(analyse func() (DelegationSyncStatus, error),
+// A difference that mayAct refuses is not sent, and the answer is the
+// refusal.
+func (zd *ZoneData) runExplicitSyncWith(analyse func() (DelegationSyncStatus, error), mayAct func() error,
 	send func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error)) DelegationSyncStatus {
 
 	syncstate, err := analyse()
@@ -1499,7 +1558,17 @@ func (zd *ZoneData) runExplicitSyncWith(analyse func() (DelegationSyncStatus, er
 		return syncstate
 	}
 
-	// Not in sync, let's fix that.
+	// Not in sync, let's fix that, if the request may.
+	if mayAct != nil {
+		if err := mayAct(); err != nil {
+			lgDns.Info("DelegationSyncher: difference not sent; the request may no longer change the zone",
+				"zone", zd.ZoneName, "reason", err)
+			zd.noteDelegationSyncNotSent()
+			syncstate.Error = true
+			syncstate.ErrorMsg = err.Error()
+			return syncstate
+		}
+	}
 	msg, rcode, ur, scheme, err := send(syncstate)
 	if errors.Is(err, ErrNoUsableDsync) {
 		// Not a failure: the answer says why nothing was sent, with no

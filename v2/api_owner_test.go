@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -386,7 +387,7 @@ func TestZoneSetOwner(t *testing.T) {
 	Zones.Set("dyn2.example.", dyn)
 	Conf.Internal.ApiAccess = &apiAccessHolder{}
 	Conf.Internal.ApiAccess.p.Store(newAccessState("/access.yaml", &AccessFile{Clients: []AccessClient{
-		{Name: "provisioner", Pin: "pin1", Role: "read-write"}}}))
+		{Name: "provisioner", Pin: "pin1", Role: "read-write"}}}, nil))
 	if resp := setowner("dyn2.example.", "cert:provisioner"); resp.Error || len(resp.Warnings) != 0 {
 		t.Errorf("an enrolled client: %q %q %q", resp.Msg, resp.ErrorMsg, resp.Warnings)
 	}
@@ -560,6 +561,106 @@ func TestAFailedSetOwnerLeavesTheZoneAndTheFileAsTheyWere(t *testing.T) {
 	}
 	if got := persistedOwners(t)["dyn.example."]; got != ApiOwnerApi {
 		t.Errorf("the dynamic config has API owner %q after a failed setowner, want %q: a restart would bring it back", got, ApiOwnerApi)
+	}
+}
+
+// A setowner whose write is in place but could not be synced to disk
+// (errDynamicConfigNotSynced) stands, as an add or a modify does: the file
+// names the new owner, and rolling it back in memory would leave the two
+// apart. It is reported as done, with a warning that a crash could undo
+// it, each line within 72 characters as the CLI prints it.
+func TestASetOwnerNotSyncedToDiskStandsWithAWarning(t *testing.T) {
+	ownerTestConf(t)
+	if resp := postZone(t, secondaryAdd("dyn.example."), &socketCaller); resp.Error {
+		t.Fatalf("add: %s", resp.ErrorMsg)
+	}
+	prev := syncDynamicConfigDir
+	syncDynamicConfigDir = func(string) error { return errors.New("sync refused by the test") }
+	t.Cleanup(func() { syncDynamicConfigDir = prev })
+
+	resp := postZone(t, ZonePost{Command: "setowner", Zone: "dyn.example.", ApiOwner: "cert:provisioner"}, &socketCaller)
+	if resp.Error {
+		t.Fatalf("a setowner in place but not synced returned an error: %s", resp.ErrorMsg)
+	}
+	if resp.Msg != "zone dyn.example.: API owner cert:provisioner (was api)" {
+		t.Errorf("setowner said %q", resp.Msg)
+	}
+	if len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], "a crash could bring back the old owner") {
+		t.Errorf("warnings %q, want one that a crash could undo it", resp.Warnings)
+	}
+	for _, line := range append([]string{resp.Msg}, resp.Warnings...) {
+		if len("warning: "+line) > 72 {
+			t.Errorf("longer than 72 characters as printed: %q", line)
+		}
+	}
+	zd, _ := Zones.Get("dyn.example.")
+	if got := zd.EffectiveApiOwner(); got != "cert:provisioner" {
+		t.Errorf("in memory: %q, want the new owner kept", got)
+	}
+	if got := persistedOwners(t)["dyn.example."]; got != "cert:provisioner" {
+		t.Errorf("in the dynamic config: %q", got)
+	}
+}
+
+// The same setowner again, after one whose write was not synced to disk,
+// writes the dynamic config again instead of answering "already": it
+// repeats the warning while the sync fails, and says so once it is synced.
+// After that it is the no-op it always was, and writes nothing.
+func TestASetOwnerAgainAfterANotSyncedOneWritesAgain(t *testing.T) {
+	ownerTestConf(t)
+	if resp := postZone(t, secondaryAdd("dyn.example."), &socketCaller); resp.Error {
+		t.Fatalf("add: %s", resp.ErrorMsg)
+	}
+	failSync := true
+	prev := syncDynamicConfigDir
+	syncDynamicConfigDir = func(dir string) error {
+		if failSync {
+			return errors.New("sync refused by the test")
+		}
+		return prev(dir)
+	}
+	t.Cleanup(func() { syncDynamicConfigDir = prev })
+	writes := func() uint64 {
+		dynamicConfigMutex.Lock()
+		defer dynamicConfigMutex.Unlock()
+		return dynamicConfigWrites
+	}
+	setowner := func() ZoneResponse {
+		t.Helper()
+		resp := postZone(t, ZonePost{Command: "setowner", Zone: "dyn.example.", ApiOwner: "cert:provisioner"}, &socketCaller)
+		if resp.Error {
+			t.Fatalf("setowner: %s", resp.ErrorMsg)
+		}
+		return resp
+	}
+	notSynced := func(resp ZoneResponse) bool {
+		return len(resp.Warnings) == 1 && strings.Contains(resp.Warnings[0], "a crash could bring back the old owner")
+	}
+
+	if resp := setowner(); !notSynced(resp) {
+		t.Fatalf("the first setowner: %q %q, want a not-synced warning", resp.Msg, resp.Warnings)
+	}
+	before := writes()
+	if resp := setowner(); !notSynced(resp) || resp.Msg != "zone dyn.example.: API owner already cert:provisioner" {
+		t.Errorf("again, still not synced: %q %q, want the warning repeated", resp.Msg, resp.Warnings)
+	}
+	if writes() == before {
+		t.Error("again, still not synced: the dynamic config was not written again")
+	}
+
+	failSync = false
+	if resp := setowner(); len(resp.Warnings) != 0 || resp.Msg != "zone dyn.example.: API owner already cert:provisioner (now synced)" {
+		t.Errorf("again, synced: %q %q", resp.Msg, resp.Warnings)
+	}
+	before = writes()
+	if resp := setowner(); len(resp.Warnings) != 0 || resp.Msg != "zone dyn.example.: API owner already cert:provisioner" {
+		t.Errorf("again, on disk: %q %q", resp.Msg, resp.Warnings)
+	}
+	if writes() != before {
+		t.Error("again, on disk: the dynamic config was written")
+	}
+	if got := persistedOwners(t)["dyn.example."]; got != "cert:provisioner" {
+		t.Errorf("in the dynamic config: %q", got)
 	}
 }
 

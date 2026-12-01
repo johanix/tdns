@@ -36,14 +36,6 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			AppName: app.Name,
 		}
 
-		defer func() {
-			w.Header().Set("Content-Type", "application/json")
-			err := json.NewEncoder(w).Encode(resp)
-			if err != nil {
-				lgApi.Error("json encode failed", "handler", "zone", "err", err)
-			}
-		}()
-
 		// The dynamic-zones management commands handle zone existence
 		// themselves in their cores (add requires absence; delete/modify/
 		// list-dynamic resolve internally), so they bypass this pre-check.
@@ -56,6 +48,33 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			"setowner":     true,
 		}
 		zd, exist := Zones.Get(zp.Zone)
+		app := AppClientOf(r.Context())
+
+		defer func() {
+			// An application client's answer, checked again once the
+			// command has read what it reads (appAnswerRefusal).
+			selfChecked := zoneLookupExempt[zp.Command] || appHeldZoneCommand(zp) || zp.Command == "update"
+			if err := appAnswerRefusal(app, zp.Zone, zd, selfChecked); err != nil {
+				resp = ZoneResponse{Time: resp.Time, AppName: resp.AppName, Error: true, ErrorMsg: err.Error()}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			err := json.NewEncoder(w).Encode(resp)
+			if err != nil {
+				lgApi.Error("json encode failed", "handler", "zone", "err", err)
+			}
+		}()
+
+		// An application client acts only on its own zones (api_app.go),
+		// checked on the zone just resolved, the one the command acts on.
+		// Before the existence check: a zone that is not there and one
+		// that is not the caller's get the same answer.
+		if !zoneLookupExempt[zp.Command] {
+			if err := appZoneRefusal(app, zp.Zone, zd); err != nil {
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return
+			}
+		}
 		if !exist && !zoneLookupExempt[zp.Command] {
 			resp.Error = true
 			resp.ErrorMsg = fmt.Sprintf("Zone %s is unknown", zp.Zone)
@@ -77,6 +96,21 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				resp.ErrorMsg = msg
 				return
 			}
+		}
+
+		// An application client's ownership of a zone that the command
+		// changes, checked again under templateApplyMu and held until the
+		// command is done (appHeldZoneCommand): a zone setowner, or a modify
+		// that replaces the zone, cannot come between the check and the
+		// change. Operators take nothing here.
+		if appHeldZoneCommand(zp) {
+			unlock, err := appZoneHold(app, zp.Zone, zd)
+			if err != nil {
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return
+			}
+			defer unlock()
 		}
 
 		switch zp.Command {
@@ -316,7 +350,15 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			// XXX: Note: if the zone allows updates and is dirty, then reloading should be denied
 			lgApi.Info("reloading zone, will check for delegation data changes")
 			// resp.Msg, err = ReloadZone(cp.Zone, cp.Force)
-			resp.Msg, err = zd.ReloadZone(refreshq, zp.Force, zp.Wait, zp.Timeout)
+			// An application client's reload is queued under appZoneHold,
+			// and its answer awaited with the hold released: the refresh
+			// engine does the reload, by the zone's name, and must not be
+			// waited for under templateApplyMu (reloadZone).
+			var hold func() (func(), error)
+			if app != "" {
+				hold = func() (func(), error) { return appZoneHold(app, zp.Zone, zd) }
+			}
+			resp.Msg, err = zd.reloadZone(refreshq, zp.Force, zp.Wait, zp.Timeout, hold)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
@@ -331,6 +373,11 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			if zp.Zone != "" {
 				zname := dns.Fqdn(zp.Zone)
 				zd, ok := Zones.Get(zname)
+				if err := appZoneRefusal(app, zname, zd); err != nil {
+					resp.Error = true
+					resp.ErrorMsg = err.Error()
+					return
+				}
 				if !ok || zd == nil {
 					resp.Error = true
 					resp.ErrorMsg = fmt.Sprintf("Zone %s is unknown", zname)
@@ -338,13 +385,38 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				}
 				zconf := buildListZoneConf(zd, zname, kdb)
 				populateZoneDescDetail(r.Context(), &zconf, zd, zname, kdb)
+				if testHookZoneDescRead != nil {
+					testHookZoneDescRead()
+				}
+				// The policy records and the NOTIFY state are read by
+				// the zone's name, after an upstream probe that may take
+				// a while: for an application client the zone must still
+				// be the one it was checked on, and still its own.
+				if err := appZoneRecheck(app, zname, zd, "it was described"); err != nil {
+					resp.Error = true
+					resp.ErrorMsg = err.Error()
+					return
+				}
 				zones[zname] = zconf
 				resp.Zones = zones
 				return
 			}
 			lgApi.Debug("listing zones", "count", len(Zones.Keys()))
 			for item := range Zones.IterBuffered() {
-				zones[item.Key] = buildListZoneConf(item.Val, item.Key, kdb)
+				// An application client sees its own zones only. A catalog
+				// zone of its own is listed, and so are its members, whose
+				// API owner is that zone's.
+				if !appOwnsZone(app, item.Val) {
+					continue
+				}
+				zc := buildListZoneConf(item.Val, item.Key, kdb)
+				// The row reads policy records by the zone's name: for an
+				// application client, the zone must still be the one it
+				// was chosen as, and its own, as in zone desc.
+				if !appRowKept(app, item.Key, item.Val) {
+					continue
+				}
+				zones[item.Key] = zc
 			}
 			resp.Zones = zones
 
@@ -371,6 +443,7 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				TsigAlgo:    zp.TsigAlgo,
 				TransferSrc: zp.TransferSrc,
 				ApiOwner:    CallerApiOwner(r.Context()),
+				AppClient:   app,
 			}, true)
 			if err != nil {
 				resp.Error = true
@@ -383,13 +456,24 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			resp.Warnings = Conf.zoneDaneWarnings(lgApi, zp.Zone)
 
 		case "delete":
-			msg, err := Conf.RemoveDynamicZone(zp.Zone)
+			removal, err := Conf.RemoveDynamicZoneFor(app, zp.Zone, zp.KeepKeys)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
 				return
 			}
-			resp.Msg = msg
+			resp.Zone = removal.Zone
+			resp.Removal = removal.forClient()
+			resp.Msg = removal.Msg()
+			resp.Warnings = removal.Warnings()
+			// The zone is gone, but keys left behind are a delete that did
+			// not finish: a client that reads only Error must not take it
+			// for a success.
+			// So is a removal a crash could still undo.
+			if (removal.KeysError != "" && !removal.KeepKeys) || removal.NotSynced != "" {
+				resp.Error = true
+				resp.ErrorMsg = resp.Msg
+			}
 
 		case "modify":
 			msg, err := Conf.ModifyDynamicZone(r.Context(), DynamicZoneInput{
@@ -404,6 +488,7 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				TsigAlgo:      zp.TsigAlgo,
 				TransferSrc:   zp.TransferSrc,
 				ApiOwner:      CallerApiOwner(r.Context()),
+				AppClient:     app,
 			})
 			if err != nil {
 				resp.Error = true
@@ -432,28 +517,41 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			// per ShouldPersistZone — not all zones. Catalog members are listed
 			// (read-only here) but only OptApiManagedZone zones are mutable via
 			// delete/modify.
+			//
+			// Each row is made from the one ZoneData it was chosen and, for an
+			// application client, checked on: a zone that replaces it under
+			// the same name meanwhile adds nothing to the row, which is
+			// left out then (appRowKept, below).
 			zones := map[string]ZoneConf{}
-			for _, zc := range Conf.getDynamicZonesFromZonesMap() {
-				if zd, ok := Zones.Get(zc.Name); ok {
-					zc.Provisioning = zoneProvisioning(zd)
-					zc.ApiManaged = zd.Options[OptApiManagedZone]
-					// The effective owner, where the persisted form has the
-					// recorded one (none for a catalog member).
-					zc.ApiOwner = zd.EffectiveApiOwner()
-					// Surface the zone's error/warning state (e.g. ConfigWarning
-					// for a partially-resolved primary set) — zoneDataToZoneConf
-					// deliberately omits runtime error fields.
-					zc.Error = zd.Error
-					zc.ErrorType = zd.ErrorType
-					zc.ErrorMsg = zd.ErrorMsg
-					// The live outbound settings: for a template-driven zone
-					// they are not in the persisted form, being the template's.
-					zd.mu.Lock()
-					zc.Notify = append([]PeerConf(nil), zd.Notify...)
-					zc.AllowNotify = append([]AclEntry(nil), zd.AllowNotify...)
-					zc.Downstreams = append([]AclEntry(nil), zd.Downstreams...)
-					zc.DownstreamAuth = append([]string(nil), zd.DownstreamAuth...)
-					zd.mu.Unlock()
+			for item := range Zones.IterBuffered() {
+				zd := item.Val
+				if zd == nil || !Conf.ShouldPersistZone(zd) || !appOwnsZone(app, zd) {
+					continue
+				}
+				zc := zoneDataToZoneConf(zd, Conf.DynamicZones.ZoneDirectory)
+				zc.Provisioning = zoneProvisioning(zd)
+				zc.ApiManaged = zd.Options[OptApiManagedZone]
+				// The effective owner, where the persisted form has the
+				// recorded one (none for a catalog member).
+				zc.ApiOwner = zd.EffectiveApiOwner()
+				// Surface the zone's error/warning state (e.g. ConfigWarning
+				// for a partially-resolved primary set) — zoneDataToZoneConf
+				// deliberately omits runtime error fields.
+				zc.Error = zd.Error
+				zc.ErrorType = zd.ErrorType
+				zc.ErrorMsg = zd.ErrorMsg
+				// The live outbound settings: for a template-driven zone
+				// they are not in the persisted form, being the template's.
+				zd.mu.Lock()
+				zc.Notify = append([]PeerConf(nil), zd.Notify...)
+				zc.AllowNotify = append([]AclEntry(nil), zd.AllowNotify...)
+				zc.Downstreams = append([]AclEntry(nil), zd.Downstreams...)
+				zc.DownstreamAuth = append([]string(nil), zd.DownstreamAuth...)
+				zd.mu.Unlock()
+				// A setowner keeps the ZoneData: for an application
+				// client, the row is its own still, owner field included.
+				if !appRowKept(app, item.Key, zd) {
+					continue
 				}
 				zones[zc.Name] = zc
 			}
@@ -597,6 +695,10 @@ func buildListZoneConf(zd *ZoneData, zname string, kdb *KeyDB) ZoneConf {
 		AddTransportSignalSource:   zd.transportSignalSource(),
 	}
 }
+
+// testHookZoneDescRead, when set, runs in `zone desc` once the description
+// is read, before it is sent. Tests only.
+var testHookZoneDescRead func()
 
 // populateZoneDescDetail fills the `zone desc`-only detail fields on zconf: the
 // zone's last-applied DNSSEC-policy record (from the keystore) and a display
@@ -1230,14 +1332,28 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 			Functions: map[string]string{},
 		}
 
+		zd, exist := Zones.Get(req.Zone)
 		defer func() {
+			// inquire and status read the zone's keys and key states by
+			// its name (appAnswerRefusal); bootstrap and roll-key are
+			// checked under appZoneHold and again right before each send
+			// to the parent (parentExchangeGate).
+			selfChecked := req.Command == "bootstrap" || req.Command == "roll-key"
+			if err := appAnswerRefusal(AppClientOf(r.Context()), req.Zone, zd, selfChecked); err != nil {
+				resp = ZoneParentSyncResponse{AppName: resp.AppName, Time: resp.Time, Zone: resp.Zone,
+					Functions: map[string]string{}, Error: true, ErrorMsg: err.Error()}
+			}
 			w.Header().Set("Content-Type", "application/json")
 			if err := json.NewEncoder(w).Encode(resp); err != nil {
 				lgApi.Error("json encode failed", "handler", "zoneParentSync", "err", err)
 			}
 		}()
 
-		zd, exist := Zones.Get(req.Zone)
+		if err := appZoneRefusal(AppClientOf(r.Context()), req.Zone, zd); err != nil {
+			resp.Error = true
+			resp.ErrorMsg = err.Error()
+			return
+		}
 		if !exist {
 			resp.Error = true
 			resp.ErrorMsg = fmt.Sprintf("Zone %q is unknown", req.Zone)
@@ -1271,6 +1387,23 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 			}
 		}
 
+		// bootstrap and roll-key change the zone's SIG(0) keys, here and
+		// at the parent: for an application client, its ownership is
+		// checked again under templateApplyMu (appZoneHold), held through
+		// the SIG(0) claim and the key, given back before the parent is
+		// looked up, and checked again right before each send to the
+		// parent (parentExchangeGate). Operators get a nil gate.
+		var gate *parentExchangeGate
+		if req.Command == "bootstrap" || req.Command == "roll-key" {
+			gate, err = appParentExchangeGate(AppClientOf(r.Context()), req.Zone, zd)
+			if err != nil {
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return
+			}
+			defer gate.release()
+		}
+
 		switch req.Command {
 		case "status":
 			// The whole answer is in Report (#790). Functions stays empty: a
@@ -1284,7 +1417,8 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 		case "bootstrap":
 			switch req.Scheme {
 			case "update":
-				resp.Msg, resp.UpdateResult, err = zd.BootstrapSig0KeyWithParent(ctx, req.Algorithm)
+				resp.Msg, resp.UpdateResult, err = zd.bootstrapSig0KeyWithParentGated(ctx, req.Algorithm,
+					zd.zoneChildBootstrapMethods(), true, gate)
 				if err != nil {
 					resp.Error = true
 					resp.ErrorMsg = err.Error()
@@ -1313,7 +1447,7 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 				resp.ErrorMsg = fmt.Sprintf("unknown roll-key action %q (valid: complete, add, remove, update-local)", req.Action)
 				return
 			}
-			resp.Msg, resp.OldKeyID, resp.NewKeyID, resp.UpdateResult, err = zd.RolloverSig0KeyWithParent(ctx, req.Algorithm, req.Action)
+			resp.Msg, resp.OldKeyID, resp.NewKeyID, resp.UpdateResult, err = zd.rolloverSig0KeyWithParent(ctx, req.Algorithm, req.Action, gate)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
@@ -1366,14 +1500,25 @@ func APIzoneChildSync(ctx context.Context, app *AppDetails) func(w http.Response
 			Time:    time.Now(),
 		}
 
+		zd, exist := Zones.Get(req.Zone)
 		defer func() {
+			// proxy-status and advert report (appAnswerRefusal); publish,
+			// unpublish and reconcile are checked under appZoneHold.
+			selfChecked := req.Command == "publish" || req.Command == "unpublish" || req.Command == "reconcile"
+			if err := appAnswerRefusal(AppClientOf(r.Context()), req.Zone, zd, selfChecked); err != nil {
+				resp = ZoneChildSyncResponse{AppName: resp.AppName, Time: resp.Time, Error: true, ErrorMsg: err.Error()}
+			}
 			w.Header().Set("Content-Type", "application/json")
 			if err := json.NewEncoder(w).Encode(resp); err != nil {
 				lgApi.Error("json encode failed", "handler", "zoneChildSync", "err", err)
 			}
 		}()
 
-		zd, exist := Zones.Get(req.Zone)
+		if err := appZoneRefusal(AppClientOf(r.Context()), req.Zone, zd); err != nil {
+			resp.Error = true
+			resp.ErrorMsg = err.Error()
+			return
+		}
 		if !exist {
 			resp.Error = true
 			resp.ErrorMsg = fmt.Sprintf("Zone %q is unknown", req.Zone)
@@ -1407,6 +1552,21 @@ func APIzoneChildSync(ctx context.Context, app *AppDetails) func(w http.Response
 				resp.ErrorMsg = msg
 				return
 			}
+		}
+
+		// publish, unpublish and reconcile change the zone or what it
+		// pushes to its parent: for an application client, its ownership
+		// is checked again under templateApplyMu and held until the update
+		// or the push is queued (appZoneHold). The zone updater and the
+		// push engine, which take it from there, take no templateApplyMu.
+		if req.Command == "publish" || req.Command == "unpublish" || req.Command == "reconcile" {
+			unlock, err := appZoneHold(AppClientOf(r.Context()), req.Zone, zd)
+			if err != nil {
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return
+			}
+			defer unlock()
 		}
 
 		var err error

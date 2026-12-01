@@ -603,14 +603,23 @@ func APIdelegation(delsyncq chan DelegationSyncRequest) func(w http.ResponseWrit
 			Zone: dp.Zone,
 		}
 
+		zd, exist := Zones.Get(dp.Zone)
 		defer func() {
+			// status and sync answer with what the delegation syncher
+			// found, after the hold (appAnswerRefusal).
+			if err := appAnswerRefusal(AppClientOf(r.Context()), dp.Zone, zd, false); err != nil {
+				resp = DelegationResponse{Time: resp.Time, Zone: resp.Zone, Error: true, ErrorMsg: err.Error()}
+			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(resp)
 		}()
 
-		var zd *ZoneData
-		var exist bool
-		if zd, exist = Zones.Get(dp.Zone); !exist {
+		if err := appZoneRefusal(AppClientOf(r.Context()), dp.Zone, zd); err != nil {
+			resp.Error = true
+			resp.ErrorMsg = err.Error()
+			return
+		}
+		if !exist {
 			msg := fmt.Sprintf("Zone \"%s\" is unknown.", dp.Zone)
 			lgApi.Warn("unknown zone", "zone", dp.Zone)
 			resp.Error = true
@@ -658,7 +667,33 @@ func APIdelegation(delsyncq chan DelegationSyncRequest) func(w http.ResponseWrit
 			lgApi.Info("checking and syncing delegation data", "zone", dp.Zone)
 			syncreq.Command = "EXPLICIT-SYNC-DELEGATION"
 
-			delsyncq <- syncreq
+			// An application client's sync is queued under appZoneHold,
+			// without blocking, and its answer awaited with the hold
+			// released: the delegation syncher does the sync on zd, and is
+			// never waited for under templateApplyMu. A full queue is
+			// refused rather than waited for there. The request carries
+			// the client, so that the syncher checks the zone again
+			// right before it sends to the parent (appSyncRecheck).
+			if app := AppClientOf(r.Context()); app == "" {
+				delsyncq <- syncreq
+			} else {
+				syncreq.AppClient = app
+				unlock, err := appZoneHold(app, dp.Zone, zd)
+				if err != nil {
+					resp.Error = true
+					resp.ErrorMsg = err.Error()
+					return
+				}
+				select {
+				case delsyncq <- syncreq:
+					unlock()
+				default:
+					unlock()
+					resp.Error = true
+					resp.ErrorMsg = fmt.Sprintf("zone %s: the delegation sync queue is full; nothing queued, ask again", dp.Zone)
+					return
+				}
+			}
 
 			select {
 			case syncstate = <-respch:

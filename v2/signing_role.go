@@ -219,7 +219,10 @@ func (zd *ZoneData) startSigning(ctx context.Context, minSerial uint32) error {
 	reconcileDsAfterBind(zd.KeyDB, zd, oldPol)
 	// As in the policy apply: the zone is signed, a failure to record that does
 	// not undo it, and a restart works it out again.
-	if perr := SetZoneAppliedPolicy(zd.KeyDB, zd.ZoneName, name, string(PolicyApplySourceConfig)); perr != nil {
+	// Not for a zone deleted meanwhile (writePolicyRecord).
+	if perr := zd.writePolicyRecord(func() error {
+		return SetZoneAppliedPolicy(zd.KeyDB, zd.ZoneName, name, string(PolicyApplySourceConfig))
+	}); perr != nil && !isNoKeysForRemovedZone(perr) {
 		lgSigner.Error("the zone is signed but persisting its applied DNSSEC policy failed", "zone", zd.ZoneName, "policy", name, "err", perr)
 	}
 	// Only a first load registers a zone for renewal, and this zone's first load

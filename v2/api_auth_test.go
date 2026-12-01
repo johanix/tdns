@@ -401,8 +401,47 @@ func TestPeekCommandMalformedBody(t *testing.T) {
 		{`{}`, ""},
 	} {
 		r := httptest.NewRequest(http.MethodPost, "/api/v1/scanner/poll", strings.NewReader(tc.body))
-		if got, _ := peekCommand(r); got != tc.want {
+		if got, _, _ := peekCommand(r); got != tc.want {
 			t.Errorf("peekCommand(%q) = %q, want %q", tc.body, got, tc.want)
+		}
+	}
+}
+
+// zone journal truncate and purge discard stored journal state, so they
+// need read-write; status and list report, and stay read-only. The role
+// is the subcommand's, read as the handler reads it (a repeated key: the
+// last); a subcommand that no table lists needs admin, as a command does.
+func TestJournalWritesNeedReadWrite(t *testing.T) {
+	certs, pins := clientCerts(t, "anna", "bob")
+	access := "clients:\n" +
+		"  - {name: anna, pin: " + pins["anna"] + ", role: read-only}\n" +
+		"  - {name: bob, pin: " + pins["bob"] + ", role: read-write}\n"
+	e := newAuthEnv(t, access, certs)
+	e.rtr.HandleFunc("/api/v1/zone", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "reached the handler")
+	}).Methods("POST")
+	for _, tc := range []struct {
+		cert, body string
+		want       int
+		wantBody   string
+	}{
+		{"anna", `{"Command":"journal"}`, 200, "reached"},
+		{"anna", `{"Command":"journal","SubCommand":"status"}`, 200, "reached"},
+		{"anna", `{"Command":"journal","SubCommand":"list"}`, 200, "reached"},
+		{"anna", `{"Command":"journal","SubCommand":"truncate"}`, 403, "journal truncate needs read-write; anna is read-only"},
+		{"anna", `{"Command":"journal","subcommand":"purge"}`, 403, "journal purge needs read-write"},
+		{"anna", `{"Command":"journal","SubCommand":"status","SubCommand":"purge"}`, 403, "journal purge needs read-write"},
+		{"anna", `{"Command":"journal","SubCommand":5}`, 403, "journal (a subcommand that cannot be read) needs admin"},
+		{"bob", `{"Command":"journal","SubCommand":"truncate"}`, 200, "reached"},
+		{"bob", `{"Command":"journal","SubCommand":"purge"}`, 200, "reached"},
+		{"bob", `{"Command":"journal","SubCommand":"no-such"}`, 403, "journal no-such needs admin"},
+		// A command without subcommand roles takes no notice of one.
+		{"anna", `{"Command":"zonemd","SubCommand":"verify"}`, 200, "reached"},
+		{"anna", `{"Command":"get-name","SubCommand":{}}`, 200, "reached"},
+	} {
+		st, got := e.call(t, "/api/v1/zone", tc.cert, tc.body)
+		if st != tc.want || !strings.Contains(got, tc.wantBody) {
+			t.Errorf("%s %s: %d %q, want %d containing %q", tc.cert, tc.body, st, got, tc.want, tc.wantBody)
 		}
 	}
 }

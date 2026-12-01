@@ -80,6 +80,11 @@ func TestPublishDsyncRRsSendsExactlyTheDelta(t *testing.T) {
 	if ur.Cmd != "ZONE-UPDATE" || !ur.InternalUpdate || ur.ZoneName != "example." {
 		t.Fatalf("unexpected request shape: %+v", ur)
 	}
+	// Bound to the instance it was computed from: a zone that replaced it
+	// under the name gets none of it (UpdateRequest.Instance).
+	if ur.Instance != zd {
+		t.Errorf("the update is bound to instance %p, want the zone's %p", ur.Instance, zd)
+	}
 
 	got := actionStrings(ur.Actions)
 	// The already-published UPDATE record is re-sent with the RRset: the

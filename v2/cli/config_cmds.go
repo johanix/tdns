@@ -243,7 +243,7 @@ func runReloadTsigCmd(role string, force, interactive bool) {
 		requireInteractiveTTY()
 		probe, err := SendConfigCommand(api, tdns.ConfigPost{Command: "reload-tsig"})
 		if err != nil && len(probe.TsigConflicts) == 0 {
-			fmt.Printf("Error: %s\n", err.Error())
+			printDaemonError(api.Name, err)
 			os.Exit(1)
 		}
 		if len(probe.TsigConflicts) == 0 {
@@ -280,11 +280,11 @@ func runReloadTsigCmd(role string, force, interactive bool) {
 		if reloadTsigWithheld(resp) {
 			os.Exit(1)
 		}
-		fmt.Printf("Error: %s\n", err.Error())
+		printDaemonError(api.Name, err)
 		os.Exit(1)
 	}
 	if resp.Error {
-		fmt.Printf("Error from %s: %s\n", resp.AppName, resp.ErrorMsg)
+		printDaemonErrorMsg(api.Name, resp.ErrorMsg)
 		os.Exit(1)
 	}
 	if resp.Msg != "" {
@@ -319,6 +319,9 @@ func runConfigCmdAt(role, daemonCfg, command string, showVerboseStatus, confirm 
 	post := tdns.ConfigPost{Command: command, Confirm: confirm}
 	var resp tdns.ConfigResponse
 	var err error
+	// The daemon's name in error output: configAtDaemon's client is named
+	// after the role; an entry's client after the entry.
+	name := role
 	if daemonCfg != "" {
 		resp, err = configAtDaemon(role, daemonCfg, post)
 	} else {
@@ -327,6 +330,7 @@ func runConfigCmdAt(role, daemonCfg, command string, showVerboseStatus, confirm 
 			fmt.Printf("Error creating API client: %v\n", aerr)
 			os.Exit(1)
 		}
+		name = api.Name
 		resp, err = SendConfigCommand(api, post)
 	}
 	// A daemon-side error is carried structurally on resp (resp.Error, and for a
@@ -335,7 +339,7 @@ func runConfigCmdAt(role, daemonCfg, command string, showVerboseStatus, confirm 
 	// refusal renders; only bail here on a transport-level error (err set, resp not
 	// populated by the daemon).
 	if err != nil && !resp.Error {
-		fmt.Printf("Error: %s\n", err.Error())
+		printDaemonError(name, err)
 		os.Exit(1)
 	}
 	if resp.Error {
@@ -343,7 +347,7 @@ func runConfigCmdAt(role, daemonCfg, command string, showVerboseStatus, confirm 
 			renderReloadGuardrail(resp)
 			os.Exit(1)
 		}
-		fmt.Printf("Error from %s: %s\n", resp.AppName, resp.ErrorMsg)
+		printDaemonErrorMsg(name, resp.ErrorMsg)
 		os.Exit(1)
 	}
 
@@ -498,7 +502,7 @@ func SendConfigCommand(api *tdns.ApiClient, data tdns.ConfigPost) (tdns.ConfigRe
 	if cr.Error {
 		// Generic: this helper is shared by every role (auth/agent/imr), so it
 		// must not name a specific daemon.
-		return cr, fmt.Errorf("error from the daemon: %s", cr.ErrorMsg)
+		return cr, &daemonError{lead: "error from the daemon: ", msg: cr.ErrorMsg}
 	}
 
 	return cr, nil
@@ -562,11 +566,28 @@ func printAccessStatus(a *tdns.ApiAccessStatus) {
 		return
 	}
 	fmt.Printf("Access file: %s; %d client(s)\n", a.File, len(a.Clients))
+	app := map[string]bool{}
+	for _, name := range a.AppClients {
+		app[name] = true
+	}
+	enrolled := map[string]bool{}
 	for _, c := range a.Clients {
+		enrolled[c.Name] = true
 		state := ""
+		if app[c.Name] {
+			state = ", application client"
+		}
 		if c.Disabled {
-			state = ", disabled"
+			state += ", disabled"
 		}
 		fmt.Printf("   %s (%s%s)\n", c.Name, c.Role, state)
+	}
+	// apiserver.app-clients as running: the names above marked application
+	// client, and any the access file has no client for (they grant
+	// nothing), on lines of their own.
+	for _, name := range a.AppClients {
+		if !enrolled[name] {
+			fmt.Printf("   %s (in app-clients; not in the access file)\n", name)
+		}
 	}
 }

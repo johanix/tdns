@@ -4,6 +4,7 @@
 package tdns
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -29,6 +30,14 @@ func APIRolloverStatus(conf *Config) func(w http.ResponseWriter, r *http.Request
 			return
 		}
 		zone = dns.Fqdn(zone)
+		// One lookup: an application client's ownership check and the
+		// policy below are the same zone's.
+		app := AppClientOf(r.Context())
+		zd, _ := Zones.Get(zone)
+		if err := appZoneRefusal(app, zone, zd); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 
 		kdb := conf.Internal.KeyDB
 		if kdb == nil {
@@ -40,7 +49,7 @@ func APIRolloverStatus(conf *Config) func(w http.ResponseWriter, r *http.Request
 		// The policy may be nil for zones that don't have one
 		// configured; ComputeRolloverStatus tolerates that.
 		var pol *DnssecPolicy
-		if zd, ok := Zones.Get(zone); ok && zd != nil {
+		if zd != nil {
 			pol = zd.DnssecPolicy
 		}
 
@@ -74,6 +83,14 @@ func APIRolloverStatus(conf *Config) func(w http.ResponseWriter, r *http.Request
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		// The key state is read by the zone's name. For an application
+		// client the zone must still be the one it was checked on, and
+		// still its own: a zone of that name added meanwhile is not, and
+		// may be another's, and a zone handed over may hold its new
+		// owner's rollover state.
+		if appRolloverZoneChanged(w, app, zone, zd, "its rollover status") {
+			return
+		}
 		_ = json.NewEncoder(w).Encode(out)
 	}
 }
@@ -90,10 +107,15 @@ func APIRolloverAsap(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, fmt.Sprintf("bad request: %v", err), http.StatusBadRequest)
 			return
 		}
-		zone, kdb, pol, ok := resolveRolloverWriteRequest(conf, w, req.Zone, true)
+		zone, kdb, pol, unlock, ok := resolveRolloverWriteRequest(conf, w, r, req.Zone, true)
 		if !ok {
 			return
 		}
+		// The reply is written once the locks below are released.
+		reply := replyAfterRelease(w)
+		defer reply.flush()
+		w = reply
+		defer unlock()
 
 		lock := AcquireRolloverLock(zone)
 		lock.Lock()
@@ -238,10 +260,15 @@ func APIRolloverCancel(conf *Config) func(w http.ResponseWriter, r *http.Request
 			http.Error(w, fmt.Sprintf("bad request: %v", err), http.StatusBadRequest)
 			return
 		}
-		zone, kdb, _, ok := resolveRolloverWriteRequest(conf, w, req.Zone, false)
+		zone, kdb, _, unlock, ok := resolveRolloverWriteRequest(conf, w, r, req.Zone, false)
 		if !ok {
 			return
 		}
+		// The reply is written once the locks below are released.
+		reply := replyAfterRelease(w)
+		defer reply.flush()
+		w = reply
+		defer unlock()
 
 		lock := AcquireRolloverLock(zone)
 		lock.Lock()
@@ -299,10 +326,15 @@ func APIRolloverReset(conf *Config) func(w http.ResponseWriter, r *http.Request)
 			http.Error(w, "keyid must be 1..65535", http.StatusBadRequest)
 			return
 		}
-		zone, kdb, _, ok := resolveRolloverWriteRequest(conf, w, req.Zone, false)
+		zone, kdb, _, unlock, ok := resolveRolloverWriteRequest(conf, w, r, req.Zone, false)
 		if !ok {
 			return
 		}
+		// The reply is written once the locks below are released.
+		reply := replyAfterRelease(w)
+		defer reply.flush()
+		w = reply
+		defer unlock()
 
 		lock := AcquireRolloverLock(zone)
 		lock.Lock()
@@ -328,10 +360,15 @@ func APIRolloverUnstick(conf *Config) func(w http.ResponseWriter, r *http.Reques
 			http.Error(w, fmt.Sprintf("bad request: %v", err), http.StatusBadRequest)
 			return
 		}
-		zone, kdb, _, ok := resolveRolloverWriteRequest(conf, w, req.Zone, false)
+		zone, kdb, _, unlock, ok := resolveRolloverWriteRequest(conf, w, r, req.Zone, false)
 		if !ok {
 			return
 		}
+		// The reply is written once the locks below are released.
+		reply := replyAfterRelease(w)
+		defer reply.flush()
+		w = reply
+		defer unlock()
 
 		lock := AcquireRolloverLock(zone)
 		lock.Lock()
@@ -346,32 +383,103 @@ func APIRolloverUnstick(conf *Config) func(w http.ResponseWriter, r *http.Reques
 	}
 }
 
+// deferredReply holds a rollover write's reply while the handler holds its
+// locks, and writes it to the client once they are released (flush), as
+// APICatalog writes its reply after templateApplyMu: a client slow to read
+// its reply then holds up no rollover tick, and no command that waits for
+// templateApplyMu.
+type deferredReply struct {
+	out    http.ResponseWriter
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+// replyAfterRelease is a deferredReply for out. The handler writes its
+// reply to it, and defers its flush before it defers the release of its
+// locks, so that the flush runs after them.
+func replyAfterRelease(out http.ResponseWriter) *deferredReply {
+	return &deferredReply{out: out, header: out.Header().Clone()}
+}
+
+func (d *deferredReply) Header() http.Header { return d.header }
+
+func (d *deferredReply) WriteHeader(status int) {
+	if d.status == 0 {
+		d.status = status
+	}
+}
+
+func (d *deferredReply) Write(b []byte) (int, error) {
+	d.WriteHeader(http.StatusOK)
+	return d.body.Write(b)
+}
+
+// flush writes the reply held to the client.
+func (d *deferredReply) flush() {
+	h := d.out.Header()
+	for k := range h {
+		delete(h, k)
+	}
+	for k, v := range d.header {
+		h[k] = v
+	}
+	if d.status == 0 {
+		d.status = http.StatusOK
+	}
+	d.out.WriteHeader(d.status)
+	_, _ = d.out.Write(d.body.Bytes())
+}
+
 // resolveRolloverWriteRequest validates the zone and looks up the
 // kdb / DnssecPolicy from the loaded ZoneData. requirePolicy=true
 // for handlers like asap that compute against the policy; cancel,
 // reset, and unstick do not need a policy. Returns false (and
-// writes the HTTP error) if validation fails.
-func resolveRolloverWriteRequest(conf *Config, w http.ResponseWriter, rawZone string, requirePolicy bool) (string, *KeyDB, *DnssecPolicy, bool) {
+// writes the HTTP error) if validation fails, or if an application client
+// does not own the zone.
+//
+// For an application client it takes templateApplyMu before it looks the
+// zone up, and returns its release as unlock, which the caller defers
+// before it takes the rollover lock: zone setowner, delete, add and
+// modify hold it, so the zone checked here stays the client's, and
+// served, until the write under the rollover lock is done. The order is
+// that of a zone delete: templateApplyMu, then the rollover lock. For any
+// other caller unlock does nothing.
+func resolveRolloverWriteRequest(conf *Config, w http.ResponseWriter, r *http.Request, rawZone string, requirePolicy bool) (string, *KeyDB, *DnssecPolicy, func(), bool) {
 	zone := strings.TrimSpace(rawZone)
 	if zone == "" {
 		http.Error(w, "missing zone", http.StatusBadRequest)
-		return "", nil, nil, false
+		return "", nil, nil, nil, false
 	}
 	zone = dns.Fqdn(zone)
+	app := AppClientOf(r.Context())
+	unlock := func() {}
+	if app != "" {
+		templateApplyMu.Lock()
+		unlock = templateApplyMu.Unlock
+	}
+	fail := func(msg string, status int) (string, *KeyDB, *DnssecPolicy, func(), bool) {
+		unlock()
+		http.Error(w, msg, status)
+		return "", nil, nil, nil, false
+	}
+	// One lookup: the ownership check and the policy are the same zone's.
+	zd, _ := Zones.Get(zone)
+	if err := appZoneRefusal(app, zone, zd); err != nil {
+		return fail(err.Error(), http.StatusForbidden)
+	}
 	kdb := conf.Internal.KeyDB
 	if kdb == nil {
-		http.Error(w, "keystore not initialized", http.StatusServiceUnavailable)
-		return "", nil, nil, false
+		return fail("keystore not initialized", http.StatusServiceUnavailable)
 	}
 	var pol *DnssecPolicy
-	if zd, ok := Zones.Get(zone); ok && zd != nil {
+	if zd != nil {
 		pol = zd.DnssecPolicy
 	}
 	if requirePolicy && pol == nil {
-		http.Error(w, fmt.Sprintf("zone %s has no DNSSEC policy", zone), http.StatusBadRequest)
-		return "", nil, nil, false
+		return fail(fmt.Sprintf("zone %s has no DNSSEC policy", zone), http.StatusBadRequest)
 	}
-	return zone, kdb, pol, true
+	return zone, kdb, pol, unlock, true
 }
 
 // APIRolloverWhen handles GET /api/v1/rollover/when?zone=<fqdn>.
@@ -396,6 +504,16 @@ func APIRolloverWhen(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		zone = dns.Fqdn(zone)
+		// A refusal is not one of the states "when" answers with a note: the
+		// caller may not ask about this zone at all. One lookup, as for
+		// status: an application client's ownership check and the policy
+		// below are the same zone's.
+		app := AppClientOf(r.Context())
+		zd, _ := Zones.Get(zone)
+		if err := appZoneRefusal(app, zone, zd); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 
 		kdb := conf.Internal.KeyDB
 		if kdb == nil {
@@ -407,7 +525,7 @@ func APIRolloverWhen(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 		}
 
 		var pol *DnssecPolicy
-		if zd, ok := Zones.Get(zone); ok && zd != nil {
+		if zd != nil {
 			pol = zd.DnssecPolicy
 		}
 
@@ -424,6 +542,15 @@ func APIRolloverWhen(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 		} else {
 			out, err = ComputeRolloverWhen(kdb, zone, pol, time.Now())
 		}
+		if testHookRolloverWhenComputed != nil {
+			testHookRolloverWhenComputed()
+		}
+		// The key state is read by the zone's name: as for status, an
+		// application client's zone must still be the one it was checked
+		// on, and still its own.
+		if appRolloverZoneChanged(w, app, zone, zd, "its rollover schedule") {
+			return
+		}
 		if err != nil {
 			// The compute functions only return top-level errors for an empty
 			// zone (already handled above). Defensive: surface any remaining
@@ -435,4 +562,25 @@ func APIRolloverWhen(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	}
+}
+
+// testHookRolloverWhenComputed, when set, runs in rollover/when once the
+// answer is computed, before it is sent. Tests only.
+var testHookRolloverWhenComputed func()
+
+// appRolloverZoneChanged refuses (403, plain text) an application client
+// a rollover read whose zone, zd when the client's ownership was checked,
+// is no longer the zone served under its name, or no longer the client's,
+// and says whether it did. The rollover reads go by the zone's name, so
+// they may have read a zone of that name added meanwhile, which may be
+// another's; and a zone handed over meanwhile (zone setowner, on the same
+// ZoneData) may have had its rollover state changed by its new owner. For
+// any other caller it refuses nothing.
+func appRolloverZoneChanged(w http.ResponseWriter, app, zone string, zd *ZoneData, what string) bool {
+	err := appZoneRecheck(app, zone, zd, what+" was read")
+	if err == nil {
+		return false
+	}
+	http.Error(w, err.Error(), http.StatusForbidden)
+	return true
 }

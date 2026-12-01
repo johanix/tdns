@@ -8,6 +8,7 @@ package tdns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -83,6 +84,12 @@ func (zd *ZoneData) WriteDynamicZoneFile(zoneDirectory string) (string, error) {
 	// replaced, whose signal the record keeps too (noteZoneFileWritten), and
 	// the write reports the failed sync (CodeRabbit on #1145).
 	zd.zoneFileMu.Lock()
+	// Nor a file for a zone that has left Zones (errZoneFileOfRemovedZone).
+	if zd.removed.Load() {
+		zd.zoneFileMu.Unlock()
+		os.Remove(tempFilePath)
+		return "", fmt.Errorf("writing %s: zone %s: %w", zoneFilePath, zd.ZoneName, errZoneFileOfRemovedZone)
+	}
 	if err := os.Rename(tempFilePath, zoneFilePath); err != nil {
 		zd.zoneFileMu.Unlock()
 		os.Remove(tempFilePath) // Clean up temp file on error
@@ -577,6 +584,11 @@ func (conf *Config) repersistDynamicConfig(cf *DynamicConfigFile) (bool, error) 
 		return false, nil
 	}
 	if err := conf.writeDynamicConfigFileLocked(cf.Zones); err != nil {
+		if errors.Is(err, errDynamicConfigNotSynced) {
+			// In place, only not synced: the load's own write, which
+			// its later normalization may follow.
+			cf.readAfterWrites = dynamicConfigWrites
+		}
 		return true, err
 	}
 	cf.readAfterWrites = dynamicConfigWrites
@@ -783,6 +795,15 @@ func (conf *Config) writeDynamicConfigFileLocked(zones []ZoneConf) error {
 		return fmt.Errorf("failed to write temp file: %v", err)
 	}
 
+	// Durable before the rename, and the rename durable before this returns:
+	// a zone delete deletes the zone's keys once this succeeds, and a crash
+	// that brought the old entry back would bring the zone back without them.
+	if err := tempFile.Sync(); err != nil {
+		tempFile.Close()
+		os.Remove(tempFilePath)
+		return fmt.Errorf("failed to sync temp file: %v", err)
+	}
+
 	// Close temp file before rename
 	if err := tempFile.Close(); err != nil {
 		os.Remove(tempFilePath)
@@ -794,10 +815,48 @@ func (conf *Config) writeDynamicConfigFileLocked(zones []ZoneConf) error {
 		os.Remove(tempFilePath)
 		return fmt.Errorf("failed to rename temp file to final file: %v", err)
 	}
-
+	// From here on the new file is in place: a failure is not one of the
+	// rewrite, only of its durability (errDynamicConfigNotSynced). The
+	// rewrite counts as a write either way, so that the load's rewrite
+	// never puts an older snapshot over it (repersistDynamicConfig).
 	dynamicConfigWrites++
+	if err := syncDynamicConfigDir(configDir); err != nil {
+		return fmt.Errorf("%w: syncing %s after renaming %s into place: %v", errDynamicConfigNotSynced, configDir, conf.DynamicZones.ConfigFile, err)
+	}
+
 	lg.Info("wrote dynamic config file", "path", conf.DynamicZones.ConfigFile, "zones", len(zones))
 	return nil
+}
+
+// errDynamicConfigNotSynced marks a failure of writeDynamicConfigFile that
+// came after the new file was renamed into place: the rewrite has taken
+// effect, and only whether it survives a crash is in doubt.
+var errDynamicConfigNotSynced = errors.New("the new dynamic config file is in place, but could not be synced to disk")
+
+// syncDynamicConfigDir syncs the dynamic config file's directory after the
+// rename; a test replaces it to make the sync fail.
+var syncDynamicConfigDir = syncZoneDirectory
+
+// dynamicConfigRewriteFailed is what an add or a modify makes of err from
+// its rewrite of the dynamic config: err when the rewrite did not take
+// effect, and the add or modify is rolled back as before; nil when it did,
+// and the add or modify stands. A rewrite that failed only to sync the
+// directory after the rename (errDynamicConfigNotSynced) took effect: the
+// file in place names the new zone and its TSIG key, and rolling them back
+// would leave it naming a zone and a key that are gone. That failure is
+// logged instead. Should a crash lose the rewrite, the zone is gone after
+// the restart, as if the add or modify had failed, and an inline TSIG key
+// it added stays in the keystore, unused.
+//
+// A delete does not use this: a crash before the sync could bring the old
+// entry back, and the delete deletes the zone's keys only once the rewrite
+// is durable (RemoveDynamicZone).
+func dynamicConfigRewriteFailed(op, zone string, err error) error {
+	if errors.Is(err, errDynamicConfigNotSynced) {
+		lg.Error(op+": the dynamic config names the zone, but may not survive a crash", "zone", zone, "error", err)
+		return nil
+	}
+	return err
 }
 
 // getDynamicZonesFromZonesMap collects all dynamic zones from the Zones map
@@ -837,12 +896,21 @@ func (conf *Config) WriteDynamicConfigFile() error {
 
 	// The snapshot is taken under the lock the write holds, so a write can
 	// never put back a snapshot older than one already written (a zone
-	// setowner that persisted in between would be lost on disk). Collecting
+	// setowner that persisted in between would be lost on disk, and a zone
+	// delete that persisted in between, and then deleted the zone's keys,
+	// would see the zone come back on restart without them). Collecting
 	// it takes no zone lock.
+	if testHookDynamicConfigWriteLocking != nil {
+		testHookDynamicConfigWriteLocking()
+	}
 	dynamicConfigMutex.Lock()
 	defer dynamicConfigMutex.Unlock()
 	return conf.writeDynamicConfigFileLocked(conf.getDynamicZonesFromZonesMap())
 }
+
+// testHookDynamicConfigWriteLocking, when set, runs in WriteDynamicConfigFile
+// just before it takes dynamicConfigMutex.
+var testHookDynamicConfigWriteLocking func()
 
 // AddDynamicZoneToConfig adds or updates a zone in the dynamic config file
 func (conf *Config) AddDynamicZoneToConfig(zd *ZoneData) error {
@@ -968,6 +1036,12 @@ type DynamicZoneInput struct {
 	// or a modify puts into the keystore. A modify never changes the zone's
 	// owner; `zone setowner` does. Empty is "api".
 	ApiOwner string
+	// AppClient is the application client the request runs for
+	// (AppClientOf), "" for every other caller. A modify then acts only on
+	// the client's own zone, an add is refused while keys of an earlier
+	// zone of the name remain, and a primary's TSIG key must be the
+	// client's own or the inline one (api_app.go).
+	AppClient string
 }
 
 // stageInlineTsigKey validates an inline TSIG key supplied with an add/modify
@@ -1116,6 +1190,14 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 		return conf.provisionDynamicPrimary(ctx, in, fromAPI)
 	}
 
+	// Before the check that the keys exist, so that an application client
+	// gets one answer for a key it does not own and for one that is not
+	// there at all; and before staging compares an inline key's secret
+	// with an existing key's (inlineTsigKeyOf).
+	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, inlineTsigKeyOf(&in)); err != nil {
+		return "", err
+	}
+
 	// Stage an inline TSIG key (tsig_name/secret/algo) and apply it to keyless
 	// primaries. Staging only validates + rewrites; the key is committed to the
 	// live store later (after persistence), so a rejected add installs nothing.
@@ -1183,8 +1265,19 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 	// it, so the primaries, key and options above stay the caller's. From
 	// the expansion until the zone is in Zones, templateApplyMu keeps a
 	// reload's re-expansion from landing in between.
+	if testHookAddLocking != nil {
+		testHookAddLocking()
+	}
 	templateApplyMu.Lock()
 	defer templateApplyMu.Unlock()
+	if err := conf.appAddRefusal(in.AppClient, name); err != nil {
+		return "", err
+	}
+	// Again under the lock: another application's add may have
+	// registered the inline key since the check above (appTsigKeyRefusal).
+	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, staged); err != nil {
+		return "", err
+	}
 	var outbound templateOutbound
 	if in.Template != "" {
 		stagedName := ""
@@ -1225,9 +1318,12 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 	// Before Zones.Set and the persist below, which writes it.
 	zd.setApiOwner(inputApiOwner(in.ApiOwner))
 	zd.setOutboundLocked(outbound) // zd is still private to this goroutine
-	if normMsg != "" {
-		lg.Warn("zone option normalization", "zone", name, "detail", normMsg)
-		zd.SetError(ConfigWarning, "%s", normMsg)
+
+	// A persisted copy is adopted at the first bind
+	// (adoptPersistedCopyAtFirstBind): one that this add did not write is
+	// refused to an application client (appZoneFileRefusal).
+	if err := appZoneFileRefusal(in.AppClient, name, zd.persistedZoneFilePath(conf)); err != nil {
+		return "", err
 	}
 
 	// Commit the staged inline key just before registration/persistence (so the
@@ -1247,11 +1343,21 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 	zd.registerZoneSyncSetup(conf.Internal.DelegationSyncQ)
 
 	Zones.Set(name, zd)
-	if err := conf.AddDynamicZoneToConfig(zd); err != nil {
+	if err := dynamicConfigRewriteFailed("zone add", name, conf.AddDynamicZoneToConfig(zd)); err != nil {
 		zd.stopPublisher()
-		Zones.Remove(name)
+		zd.leaveZones(name)
 		rollbackKey()
 		return "", fmt.Errorf("failed to persist dynamic zone %s: %w", name, err)
+	}
+
+	// The normalization warning only now that the zone is registered and
+	// persisted: SetError registers a zone that is not in Zones yet
+	// (republishLocked), and one set before a refusal above, or before a
+	// failed key commit, left a zone that was never persisted or served,
+	// and whose name a retry found taken.
+	if normMsg != "" {
+		lg.Warn("zone option normalization", "zone", name, "detail", normMsg)
+		zd.SetError(ConfigWarning, "%s", normMsg)
 	}
 
 	// Partial resolution: the zone is served from the addresses that resolved,
@@ -1309,6 +1415,77 @@ var testHookSignalRecordTaken func()
 // takes templateApplyMu. Tests only.
 var testHookRemovalLocking func()
 
+// testHookAddLocking, when set, runs in a zone add (ProvisionDynamicZone,
+// provisionDynamicPrimary) after its first check of an application's TSIG
+// keys and right before it takes templateApplyMu. Tests only.
+var testHookAddLocking func()
+
+// testHookLeaveZonesLocking, when set, runs in leaveZones under zd.mu, right
+// before it takes zoneFileMu. Tests only.
+var testHookLeaveZonesLocking func()
+
+// leaveZones takes zd out of Zones for good (zd.removed): a refresh or
+// anything else that still holds zd and changes its errors later must not
+// put it back (republishLocked). Under zd.mu, which republishLocked holds
+// from reading the flag to its Zones.Set: an error change made before this
+// is undone by the removal, and one made after sees the flag. The caller
+// must not hold zd.mu; Zones takes no ZoneData's lock.
+//
+// And under zoneFileMu, which a write of the zone's file holds from reading
+// the flag to its rename (errZoneFileOfRemovedZone): a write that renames
+// after this sees the flag, so a delete that removes the file after this
+// does not see it come back. Lock order: zd.mu, then zoneFileMu, as
+// noteZoneFileAdopted takes them; nothing under zoneFileMu takes zd.mu.
+func (zd *ZoneData) leaveZones(name string) {
+	zd.mu.Lock()
+	defer zd.mu.Unlock()
+	if testHookLeaveZonesLocking != nil {
+		testHookLeaveZonesLocking()
+	}
+	zd.zoneFileMu.Lock()
+	defer zd.zoneFileMu.Unlock()
+	Zones.Remove(name)
+	zd.removed.Store(true)
+}
+
+// errZoneFileOfRemovedZone: a ZoneData that has left Zones for good
+// (zd.removed), deleted or replaced, writes no zone file. Its path is the
+// file of the zone served under its name now, or of none: a write that
+// renamed after a delete would put back the file the delete removed, which
+// a later add of the name then loads, and one after a re-add or a modify
+// would put the old zone's content over the new zone's file. Checked under
+// zoneFileMu, under which the mark is made (leaveZones, swapZoneData), so a
+// write that passed the check has renamed before the mark.
+var errZoneFileOfRemovedZone = errors.New("the zone was deleted or replaced; its zone file is left alone")
+
+// swapZoneData puts in in Zones under name in place of out, and marks out
+// as gone (zd.removed) and in as not. ModifyDynamicZone swaps its
+// replacement in, and the old ZoneData back in when the rewrite of the
+// dynamic config fails. A refresh that captured out sets or clears an
+// error when it ends, and must not put out back over in: it would then
+// outlive a delete of in (republishLocked).
+//
+// Each mark is made under that ZoneData's zd.mu, which republishLocked
+// holds from reading the mark to its Zones.Set. out's is made with in
+// already in Zones, so a republish of out made before is overwritten here
+// and one made after sees the mark. The two locks are never held together.
+// The caller must hold neither. out's mark is made under its zoneFileMu
+// too, as leaveZones makes it: in's file is the one out would write.
+func swapZoneData(name string, out, in *ZoneData) {
+	in.mu.Lock()
+	in.removed.Store(false)
+	in.mu.Unlock()
+
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	out.zoneFileMu.Lock()
+	defer out.zoneFileMu.Unlock()
+	// no-refresh-hooks: in carries its hooks already, registered on a
+	// replacement before the swap, or on the ZoneData put back.
+	Zones.Set(name, in)
+	out.removed.Store(true)
+}
+
 // RemoveDynamicZone is the shared *delete* core. It refuses to delete a static
 // or catalog-managed zone (guard on OptApiManagedZone), bumps the zone's
 // generation counter so any in-flight refresh self-aborts at its pre-persist
@@ -1331,19 +1508,64 @@ var testHookRemovalLocking func()
 // rewritten afterwards, the zone comes back on restart, from a zone file
 // that can hold the signal the pass stored, so the record is put back: the
 // pass would take that signal for the operator's without it.
-func (conf *Config) RemoveDynamicZone(name string) (string, error) {
+//
+// The zone's DNSSEC and SIG(0) keys go last, unless keepKeys is set
+// (removeZoneKeys): only once the zone is out of the dynamic config, since a
+// zone that comes back on restart needs them, and still under
+// templateApplyMu, so an add of the same name cannot mint keys that this
+// delete then takes. A failure there leaves the zone deleted and is
+// reported in the returned ZoneRemoval, not as an error. So is a rewrite
+// that took effect but could not be synced to disk (NotSynced): the keys
+// are then kept, since a crash could still bring the zone back.
+func (conf *Config) RemoveDynamicZone(name string, keepKeys bool) (*ZoneRemoval, error) {
+	return conf.RemoveDynamicZoneFor("", name, keepKeys)
+}
+
+// RemoveDynamicZoneFor is RemoveDynamicZone for the application client app
+// ("" for any other caller): the zone it resolves, under the same lock as
+// the removal, must be the client's own (appZoneRefusal), and the keys go
+// with it.
+func (conf *Config) RemoveDynamicZoneFor(app, name string, keepKeys bool) (*ZoneRemoval, error) {
 	name = core.CanonicalizeName(dns.Fqdn(name))
+	if app != "" && keepKeys {
+		return nil, errKeepKeysForApp
+	}
 	if testHookRemovalLocking != nil {
 		testHookRemovalLocking()
 	}
 	templateApplyMu.Lock()
 	defer templateApplyMu.Unlock()
 	zd, exists := Zones.Get(name)
+	if err := appZoneRefusal(app, name, zd); err != nil {
+		return nil, err
+	}
 	if !exists {
-		return "", fmt.Errorf("zone %s not found", name)
+		return nil, fmt.Errorf("zone %s not found", name)
 	}
 	if !zd.Options[OptApiManagedZone] {
-		return "", fmt.Errorf("zone %s is not API-managed and cannot be deleted here", name)
+		return nil, fmt.Errorf("zone %s is not API-managed and cannot be deleted here", name)
+	}
+
+	// No SIG(0) rollover of the zone runs during the delete, and none starts
+	// (beginZoneDelete). A rollover running now refuses the delete before
+	// anything is touched, with --keep-keys too: once it has a new key it
+	// cannot be undone until the parent has answered, and taking the keys
+	// meanwhile could leave the parent trusting a key whose private half is
+	// gone. It is not waited for, as its UPDATEs can take network timeouts.
+	// The claim is never waited for, so it has no place in the lock order:
+	// it is taken under templateApplyMu, before zd.mu and the rollover lock,
+	// and held until the delete returns. Claimed in the keystore a rollover
+	// of the zone claims it in, the ZoneData's (conf's for a dynamic zone).
+	claimKDB := zd.KeyDB
+	if claimKDB == nil {
+		claimKDB = conf.Internal.KeyDB
+	}
+	if claimKDB != nil {
+		release, err := claimKDB.beginZoneDelete(name)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 
 	// The zone's pass, if one is running, finishes before this (it holds
@@ -1358,7 +1580,7 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 			zd.mu.Lock()
 			zd.signalPassRetired = false
 			zd.mu.Unlock()
-			return "", fmt.Errorf("zone %s not deleted: the KeyDB could not drop the record of what the transport signal pass stored, which a zone added later under this name would inherit; nothing was removed, run the delete again: %w", name, err)
+			return nil, fmt.Errorf("zone %s not deleted: the KeyDB could not drop the record of what the transport signal pass stored, which a zone added later under this name would inherit; nothing was removed, run the delete again: %w", name, err)
 		}
 	}
 	if testHookSignalRecordTaken != nil {
@@ -1375,7 +1597,7 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 	WithdrawSignalPublicationsForZone(conf.Internal.KeyDB, name)
 
 	stopZonePublisher(name)
-	Zones.Remove(name)
+	zd.leaveZones(name)
 	// Bump generation AFTER removing from the map so any refresh goroutine that
 	// snapshotted the old generation fails the pre-persist guard (B5b) and does
 	// not resurrect the files we are about to remove.
@@ -1387,10 +1609,54 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 	// zone is gone from memory but the stale config entry would resurrect it on
 	// restart — that's a failed delete, not a success.
 	if err := conf.RemoveDynamicZoneFromConfig(name); err != nil {
-		if rerr := conf.Internal.KeyDB.RestoreTransportSignalStored(name, signalRecord); rerr != nil {
-			return "", fmt.Errorf("zone %s removed from memory but failed to update dynamic config (will reappear on restart): %w; the record of what the transport signal pass stored could not be put back either, so after the restart the pass takes a signal it stored in the zone file for the operator's: %v", name, err, rerr)
+		rerr := conf.Internal.KeyDB.RestoreTransportSignalStored(name, signalRecord)
+		// The rewrite took effect, and only a crash before its sync could
+		// bring the old file back (errDynamicConfigNotSynced). The zone is
+		// out of Zones and out of the file, so a retry finds no zone to
+		// delete: it is reported as a removal, with how to finish once the
+		// disk is fine. Kept until the removal is on disk, as for a failed
+		// rewrite, is what the zone a crash brings back needs: its keys, its
+		// zone file, and the record of what the transport signal pass stored
+		// in that file. The record describes that file and nothing else, so
+		// it stays with it: a later add of the name that loads the file as
+		// it is needs it as much, and one that writes a new file finds only
+		// the signals the pass would store there itself.
+		//
+		// The refresh confirmation is not kept: it goes as on the synced
+		// path (dropZoneRefreshState). A zone a crash brings back then has
+		// no stamp, which is the ordinary no-record case: its expire budget
+		// restarts from the load (restoreRefreshStateAtFirstBind), as after
+		// an upgrade. Kept, the stamp would pass to a later add of the name
+		// that loads the kept zone file: the serial matches, and a stamp
+		// past expire takes that zone dark from its first bind.
+		if errors.Is(err, errDynamicConfigNotSynced) {
+			conf.dropZoneRefreshState(name)
+			// The file in place no longer names the zone, so the signal-name
+			// orphan sweep must stop counting it as configured, as below.
+			confMu.RLock()
+			staticZoneNames := conf.staticZoneNames()
+			confMu.RUnlock()
+			conf.refreshConfiguredZoneNames(staticZoneNames)
+			lg.Error("zone delete: the zone is out of the dynamic config, but the removal is not on disk; its keys were kept",
+				"zone", name, "error", err)
+			r := &ZoneRemoval{Zone: name, KeepKeys: keepKeys, NotSynced: err.Error(), forApp: app != ""}
+			// The zone files kept, which the report says to remove with
+			// the keys: one left behind is loaded by a later add of the
+			// name.
+			for _, f := range conf.dynamicZoneFiles(name, zd) {
+				if _, serr := os.Lstat(f); !os.IsNotExist(serr) {
+					r.ZoneFiles = append(r.ZoneFiles, f)
+				}
+			}
+			if rerr != nil {
+				r.NotSynced += "; the record of the transport signals its zone file holds could not be put back either: " + rerr.Error()
+			}
+			return r, nil
 		}
-		return "", fmt.Errorf("zone %s removed from memory but failed to update dynamic config (will reappear on restart): %w", name, err)
+		if rerr != nil {
+			return nil, fmt.Errorf("zone %s removed from memory but failed to update dynamic config (will reappear on restart): %w; the record of what the transport signal pass stored could not be put back either, so after the restart the pass takes a signal it stored in the zone file for the operator's: %v", name, err, rerr)
+		}
+		return nil, fmt.Errorf("zone %s removed from memory but failed to update dynamic config (will reappear on restart): %w", name, err)
 	}
 	// The zone has now left the dynamic config file, so the signal-name orphan
 	// sweep must stop counting it as configured -- otherwise a withdrawal that
@@ -1402,38 +1668,94 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 	confMu.RUnlock()
 	conf.refreshConfiguredZoneNames(staticZoneNames)
 
-	// Best-effort remove the persisted zone file.
+	// Best-effort remove the persisted zone files. One that stays is
+	// reported (ZoneFiles): a later add of the name loads it, and an
+	// application's add of the name is refused for it. An unlink is on
+	// disk once the file's directory is synced: until then a crash can
+	// bring the file back, which the dynamic config synced above no longer
+	// names, and a later add of the name loads it. A file whose directory
+	// could not be synced is reported (ZoneFilesNotSynced).
+	var kept, removed []string
+	for _, zoneFilePath := range conf.dynamicZoneFiles(name, zd) {
+		if err := os.Remove(zoneFilePath); err != nil {
+			if !os.IsNotExist(err) {
+				lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zoneFilePath, "error", err)
+				kept = append(kept, zoneFilePath)
+			}
+			continue
+		}
+		removed = append(removed, zoneFilePath)
+	}
+	notSynced := syncRemovedZoneFiles(name, removed)
+	conf.dropZoneRefreshState(name)
+
+	r := conf.removeZoneKeys(name, keepKeys)
+	r.ZoneFiles = kept
+	r.ZoneFilesNotSynced = notSynced
+	r.forApp = app != ""
+	return r, nil
+}
+
+// syncRemovedZoneFiles syncs the directory of each zone file a delete of
+// zone removed, once per directory, so that the unlink is on disk, and
+// returns the files whose directory could not be synced.
+func syncRemovedZoneFiles(zone string, files []string) []string {
+	errs := map[string]error{}
+	var notSynced []string
+	for _, f := range files {
+		dir := filepath.Dir(f)
+		err, done := errs[dir]
+		if !done {
+			err = syncRemovedZoneFileDir(dir)
+			errs[dir] = err
+			if err != nil {
+				lg.Error("zone delete: a zone file is removed, but the removal is not on disk",
+					"zone", zone, "dir", dir, "error", err)
+			}
+		}
+		if err != nil {
+			notSynced = append(notSynced, f)
+		}
+	}
+	return notSynced
+}
+
+// syncRemovedZoneFileDir syncs a removed zone file's directory; a test
+// replaces it to make the sync fail.
+var syncRemovedZoneFileDir = syncZoneDirectory
+
+// dropZoneRefreshState drops a deleted zone's refresh confirmation. Not
+// housekeeping: a stamp that outlives its zone is inherited by the next zone
+// created under the same name, and an already-past-expire one would take
+// that zone dark from its first bind -- worse than the no-stamp case, which
+// starts a fresh budget.
+//
+// Scoped to this table on purpose. ZoneFileState and ZoneDelta rows also
+// outlive their zones today; that is pre-existing, harmless (the digest
+// verdict rejects a stale row rather than replaying its journal onto an
+// unrelated base), and sweeping them is its own change.
+func (conf *Config) dropZoneRefreshState(name string) {
+	if conf.Internal.KeyDB == nil {
+		return
+	}
+	if err := conf.Internal.KeyDB.DeleteZoneRefreshState(name); err != nil {
+		lg.Warn("RemoveDynamicZone: failed to remove refresh state", "zone", name, "error", err)
+	}
+}
+
+// dynamicZoneFiles are the zone files a delete of zd removes: the persisted
+// one under zonedirectory:, and the zone's actual file when it differs (a
+// template-expanded primary's file lives at the template's pattern path).
+// An API-managed zone is disposable by construction.
+func (conf *Config) dynamicZoneFiles(name string, zd *ZoneData) []string {
+	var files []string
 	if conf.DynamicZones.ZoneDirectory != "" {
-		zoneFilePath := filepath.Join(conf.DynamicZones.ZoneDirectory, name+"zone")
-		if err := os.Remove(zoneFilePath); err != nil && !os.IsNotExist(err) {
-			lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zoneFilePath, "error", err)
-		}
+		files = append(files, filepath.Join(conf.DynamicZones.ZoneDirectory, name+"zone"))
 	}
-	// Drop the zone's refresh confirmation. Not housekeeping: a stamp that
-	// outlives its zone is inherited by the next zone created under the same
-	// name, and an already-past-expire one would take that zone dark from its
-	// first bind -- worse than the no-stamp case, which starts a fresh budget.
-	//
-	// Scoped to this table on purpose. ZoneFileState and ZoneDelta rows also
-	// outlive their zones today; that is pre-existing, harmless (the digest
-	// verdict rejects a stale row rather than replaying its journal onto an
-	// unrelated base), and sweeping them is its own change.
-	if conf.Internal.KeyDB != nil {
-		if err := conf.Internal.KeyDB.DeleteZoneRefreshState(name); err != nil {
-			lg.Warn("RemoveDynamicZone: failed to remove refresh state", "zone", name, "error", err)
-		}
+	if zd.Zonefile != "" && (len(files) == 0 || files[0] != zd.Zonefile) {
+		files = append(files, zd.Zonefile)
 	}
-
-	// Also the zone's actual file when it differs (a template-expanded
-	// primary's file lives at the template's pattern path, not under
-	// zonedirectory:). An API-managed zone is disposable by construction.
-	if zd.Zonefile != "" {
-		if err := os.Remove(zd.Zonefile); err != nil && !os.IsNotExist(err) {
-			lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zd.Zonefile, "error", err)
-		}
-	}
-
-	return fmt.Sprintf("zone %s deleted", name), nil
+	return files
 }
 
 // ModifyDynamicZone is the shared *modify* core. Implemented as
@@ -1468,6 +1790,9 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 	templateApplyMu.Lock()
 	defer templateApplyMu.Unlock()
 	oldZd, exists := Zones.Get(name)
+	if err := appZoneRefusal(in.AppClient, name, oldZd); err != nil {
+		return "", err
+	}
 	if !exists {
 		return "", fmt.Errorf("zone %s not found", name)
 	}
@@ -1483,6 +1808,10 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 	// Validated before anything is staged, so a bad value cannot leave the zone
 	// half-modified.
 	if err := ValidateTransferSrc(fmt.Sprintf("zone %s: transfer-src", name), in.TransferSrc); err != nil {
+		return "", err
+	}
+	// Before staging compares an inline key's secret (inlineTsigKeyOf).
+	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, inlineTsigKeyOf(&in)); err != nil {
 		return "", err
 	}
 	// Stage an inline TSIG key (validate + rewrite keyless primaries) without
@@ -1688,21 +2017,24 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 	// reload does for a static zone (#1151).
 	newZd.registerZoneSyncSetup(conf.Internal.DelegationSyncQ)
 
-	Zones.Set(name, newZd)
+	// The replacement in, and oldZd marked as replaced: the refresh that
+	// still holds it must not put it back when it ends (swapZoneData).
+	swapZoneData(name, oldZd, newZd)
 
 	// (4) Overwrite the persisted entry. AddDynamicZoneToConfig rewrites the
-	// whole file from the live Zones map, so it MUST run after Zones.Set (so the
+	// whole file from the live Zones map, so it MUST run after the swap (so the
 	// rewrite includes the new params). On failure, fully revert the in-memory
 	// modification: roll back the staged key AND restore the old zone, so the live
 	// zone can't be left referencing a rolled-back key (a partially-applied modify).
-	if err := conf.AddDynamicZoneToConfig(newZd); err != nil {
+	// A rewrite that took effect but was not synced stands, as the file in
+	// place names newZd (dynamicConfigRewriteFailed).
+	if err := dynamicConfigRewriteFailed("zone modify", name, conf.AddDynamicZoneToConfig(newZd)); err != nil {
 		// Restore the old zone BEFORE rolling back the staged key: rollbackKey
 		// deletes via the keystore, which refuses a referenced key, and newZd
-		// (live until this Set) may reference the newly-staged key — otherwise
-		// the key is left orphaned. Mirrors the add path's ordering.
-		// no-refresh-hooks: rollback republishes the PREVIOUS ZoneData, which
-		// already carries its hooks.
-		Zones.Set(name, oldZd)
+		// (live until this swap) may reference the newly-staged key — otherwise
+		// the key is left orphaned. Mirrors the add path's ordering. newZd is
+		// marked as gone, as oldZd was.
+		swapZoneData(name, newZd, oldZd)
 		// Its delegation sync setup may have been passed over while newZd was
 		// in Zones (#1151).
 		oldZd.resumeOwedZoneSyncSetup()

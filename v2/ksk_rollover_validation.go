@@ -332,10 +332,19 @@ func ObserveParentDSTTL(ctx context.Context, zd *ZoneData, pol *DnssecPolicy) {
 // Zones map (defensive — observe poll callers always have a registered
 // zone). Safe to call from any rollover-engine code path that has
 // already issued QueryParentAgentDS.
+//
+// The field is set on the ZoneData found, which is the one in Zones: no
+// Zones.Set follows. One did, unlocked, and put back a ZoneData that a
+// delete or a modify had taken out of Zones after the lookup (zd.removed):
+// the deleted zone was served again, unsigned, as its keys are refused to
+// a removed ZoneData, and a replaced one took its replacement's place.
 func recordParentDSTTLObservation(zone string, pol *DnssecPolicy, rrs []dns.RR) {
 	zd, ok := Zones.Get(zone)
 	if !ok || zd == nil {
 		return
+	}
+	if testHookParentDSTTLLookedUp != nil {
+		testHookParentDSTTLLookedUp()
 	}
 	ttl := minDSTTL(rrs)
 	if ttl == 0 {
@@ -345,11 +354,14 @@ func recordParentDSTTLObservation(zone string, pol *DnssecPolicy, rrs []dns.RR) 
 		lgRollover.Info("rollover: parent DS TTL observed",
 			"zone", zone, "ttl", ttl)
 		zd.ParentDSTTLObserved = ttl
-		// no-refresh-hooks: republishes an existing ZoneData after a field update.
-		Zones.Set(zone, zd)
 	}
 	EvaluateRolloverPolicyInvariants(zd, pol)
 }
+
+// testHookParentDSTTLLookedUp, when set, runs in
+// recordParentDSTTLObservation right after it looks the zone up in Zones.
+// Tests only.
+var testHookParentDSTTLLookedUp func()
 
 // minDSTTL returns the smallest TTL among DS RRs in rrs (seconds).
 // Zero if no DS records found.

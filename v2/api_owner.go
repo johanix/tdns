@@ -214,7 +214,9 @@ func (zd *ZoneData) apiOwnerFixedBy() string {
 // created over the API to a certificate client, or back to the operators
 // ("api"). The new owner is in the dynamic config before it is in force or
 // reported; a failed write leaves the zone as it was. The warnings are for
-// the operator: an owner that no client of the running access file has.
+// the operator: an owner that no client of the running access file has,
+// and a new owner the file in place has but that may not survive a crash
+// (not synced).
 func (conf *Config) SetZoneApiOwner(name, owner string) (msg string, warnings []string, err error) {
 	name = core.CanonicalizeName(dns.Fqdn(name))
 	if err := CheckSettableApiOwner(owner); err != nil {
@@ -233,21 +235,63 @@ func (conf *Config) SetZoneApiOwner(name, owner string) (msg string, warnings []
 	}
 	warnings = conf.apiOwnerClientWarnings(owner)
 	old := zd.EffectiveApiOwner()
-	if old == owner {
+	// The owner the zone has is a no-op, unless a setowner left it in a
+	// file that may not survive a crash: then it is written again, and the
+	// operator learns whether it is on disk now.
+	again := old == owner && apiOwnerNotSynced[name] == owner
+	if old == owner && !again {
 		return fmt.Sprintf("zone %s: API owner already %s", name, owner), warnings, nil
 	}
-	if err := conf.persistApiOwner(zd, owner); err != nil {
+	err = conf.persistApiOwner(zd, owner)
+	notSynced := errors.Is(err, errDynamicConfigNotSynced)
+	if err == nil || notSynced {
+		// The new owner is in force, and a catalog zone's members have
+		// it too: their updates checked for the old one go first.
+		drainCatalogMemberUpdates(name)
+	}
+	switch {
+	case notSynced:
+		// In place, only not synced: the file names the new owner, so it
+		// stands, as an add's or a modify's zone does.
+		apiOwnerNotSynced[name] = owner
+		lgApi.Error("zone setowner: the dynamic config names the new API owner, but may not survive a crash",
+			"zone", name, "owner", owner, "error", err)
+		warnings = append(warnings, "not synced to disk: a crash could bring back the old owner")
+		err = nil
+	case err == nil:
+		delete(apiOwnerNotSynced, name)
+	}
+	switch {
+	case err != nil && again:
+		return "", nil, fmt.Errorf("zone %s: API owner %s, but not synced to disk: the dynamic config could not be written again: %w", name, owner, err)
+	case err != nil:
 		return "", nil, fmt.Errorf("zone %s: API owner unchanged: the dynamic config could not be written: %w", name, err)
+	case again && notSynced:
+		return fmt.Sprintf("zone %s: API owner already %s", name, owner), warnings, nil
+	case again:
+		lgApi.Info("zone API owner now synced to disk", "zone", name, "owner", owner)
+		return fmt.Sprintf("zone %s: API owner already %s (now synced)", name, owner), warnings, nil
 	}
 	lgApi.Info("zone API owner changed", "zone", name, "from", old, "to", owner)
 	return fmt.Sprintf("zone %s: API owner %s (was %s)", name, owner, old), warnings, nil
 }
 
+// apiOwnerNotSynced holds, by zone name, an API owner that zone setowner
+// put in a dynamic config file it could not sync to disk
+// (errDynamicConfigNotSynced). The same setowner again writes the file
+// again instead of answering "already", until a write of its own is
+// synced. A later write by anything else may have synced it already; the
+// setowner then writes once more, which does no harm. Guarded by
+// templateApplyMu, which setowner holds.
+var apiOwnerNotSynced = map[string]string{}
+
 // persistApiOwner writes the dynamic config with owner as zd's API owner,
 // and gives zd that owner only once the new file is in place. The readers
 // of a zone's owner hold no lock: an owner set before the write would be
 // in force for them while it was written, and putting the old one back
-// after a failed write could not take back what was done under it.
+// after a failed write could not take back what was done under it. A
+// write that is in place but not synced (errDynamicConfigNotSynced) names
+// the new owner, so zd gets it then too.
 //
 // All of it under dynamicConfigMutex, under which every writer of the
 // dynamic config takes its snapshot of the zones: the new owner is
@@ -255,14 +299,54 @@ func (conf *Config) SetZoneApiOwner(name, owner string) (msg string, warnings []
 // disk, and set before the lock is let go, so every later snapshot has it.
 // The caller holds templateApplyMu, which is taken before
 // dynamicConfigMutex; nothing done under dynamicConfigMutex takes it.
+//
+// And under zd.mu, which an application client's zone update holds from
+// its last ownership check (appUpdateTargetRefusalLocked) until it is
+// staged and published: an update the old owner was checked for is done
+// before the new owner is in force, and one checked later is refused.
+// A catalog zone's members hold their own zd.mu for theirs: setowner
+// waits for those once this returns (drainCatalogMemberUpdates).
+// zd.mu is taken before dynamicConfigMutex, as a catalog command's
+// regenerateCatalogZone and its publisher's persist take them; nothing
+// done under dynamicConfigMutex takes a zone's lock (the snapshot of the
+// zones takes none).
 func (conf *Config) persistApiOwner(zd *ZoneData, owner string) error {
+	zd.mu.Lock()
+	defer zd.mu.Unlock()
 	dynamicConfigMutex.Lock()
 	defer dynamicConfigMutex.Unlock()
-	if err := conf.addDynamicZoneToConfigLocked(zd, owner); err != nil {
-		return err
+	err := conf.addDynamicZoneToConfigLocked(zd, owner)
+	if err == nil || errors.Is(err, errDynamicConfigNotSynced) {
+		zd.setApiOwner(owner)
 	}
-	zd.setApiOwner(owner)
-	return nil
+	return err
+}
+
+// drainCatalogMemberUpdates waits for the members of the catalog zone
+// name, which has just been given a new API owner, to finish what they
+// hold zd.mu for: each served member's zd.mu is taken and given back in
+// turn. A member takes its owner from its catalog zone, and an
+// application's update of a member checks that owner under the member's
+// zd.mu and publishes in the same hold (appUpdateTargetRefusalLocked):
+// persistApiOwner takes only the catalog zone's zd.mu. So an update
+// checked for the old owner has published once this returns, and one
+// checked later is refused, as for a zone's own updates.
+//
+// The caller holds templateApplyMu, and no zone's zd.mu: one member's
+// lock at a time, never two, and never with the catalog zone's.
+func drainCatalogMemberUpdates(name string) {
+	var members []*ZoneData
+	for item := range Zones.IterBuffered() {
+		zd := item.Val
+		if zd != nil && zd.SourceCatalog != "" && !zd.fromStaticConfig.Load() && core.EqualNames(zd.SourceCatalog, name) {
+			members = append(members, zd)
+		}
+	}
+	for _, m := range members {
+		// Empty on purpose: what it waits for is the update that holds it.
+		m.mu.Lock()
+		m.mu.Unlock()
+	}
 }
 
 // apiOwnerClientWarnings warns when owner names a certificate client the

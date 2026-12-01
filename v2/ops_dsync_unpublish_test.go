@@ -74,6 +74,11 @@ func TestUnpublishDsyncRemovesBootstrapSVCBAndReceiverKEY(t *testing.T) {
 		t.Fatal(err)
 	}
 	ur := <-q
+	// Bound to the zone it withdraws from, as the publish is: a zone that
+	// replaced it under the name keeps its records (UpdateRequest.Instance).
+	if ur.Instance != zd {
+		t.Errorf("the update is bound to instance %p, want the zone's %p", ur.Instance, zd)
+	}
 	target := DsyncUpdateTargetName("example.")
 	if target != "updates.example." {
 		t.Fatalf("DsyncUpdateTargetName = %q", target)

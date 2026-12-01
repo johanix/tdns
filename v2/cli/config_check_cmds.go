@@ -2022,12 +2022,33 @@ func checkApiOwners(cfg *tdns.Config, rep *ccReport) {
 	}
 }
 
+// checkAppClients warns about apiserver.app-clients against the access file
+// it goes into force with (design 4.2, 4.9): a name the file has no client
+// for grants nothing.
+func checkAppClients(apps []string, af *tdns.AccessFile, rep *ccReport) {
+	const g = "API access file"
+	if len(apps) == 0 {
+		return
+	}
+	enrolled := map[string]bool{}
+	for _, c := range af.Clients {
+		enrolled[c.Name] = true
+	}
+	for _, name := range apps {
+		if !enrolled[name] {
+			rep.warn(g, "app-clients", fmt.Sprintf("apiserver.app-clients names %q, which the access file has no client for: it grants nothing", name),
+				"enrol the client (tdns-ncli <daemon> client add), or fix the name")
+		}
+	}
+}
+
 // checkApiAccessFile runs the daemon's own loader over the access file, so a
 // file the daemon would not use is found before the reload rather than by
 // it. A missing file is no TLS clients: said, with how to create it.
 func checkApiAccessFile(cfg *tdns.Config, rep *ccReport) {
 	const g = "API access file"
 	path := cfg.ApiServer.AccessFile
+	apps := cfg.ApiServer.AppClients
 	if path == "" {
 		return
 	}
@@ -2035,12 +2056,17 @@ func checkApiAccessFile(cfg *tdns.Config, rep *ccReport) {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		rep.info(g, "access-file", fmt.Sprintf("%s is missing, so the daemon takes no TLS clients (the local socket works). To take them: touch %s", path, shellQuote(path)))
+		if len(apps) > 0 {
+			rep.warn(g, "app-clients", "apiserver.app-clients is set, but there is no access file: no client has a certificate, so none is an application client",
+				"touch "+shellQuote(path)+", then enrol the clients (tdns-ncli <daemon> client add), or drop app-clients")
+		}
 		return
 	case err != nil:
 		rep.fail(g, "access-file", err.Error(),
 			"fix the file as it says (tdns-ncli <daemon> client ... writes only files that pass this check); the daemon loads it at the next client command or reload")
 		return
 	}
+	checkAppClients(apps, af, rep)
 	rep.pass(g, "access-file", fmt.Sprintf("%s: %d client(s)", path, len(af.Clients)))
 	if af.KeyAuth != nil {
 		rep.warn(g, "keyauth", "keyauth: in the access file is obsolete (there is no API key) and ignored",

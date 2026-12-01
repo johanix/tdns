@@ -228,7 +228,7 @@ func signalsEditedStepsFor(ctx context.Context, kdb *KeyDB, notifyq chan NotifyR
 			intent, err := DSIntentForZone(kdb, zd.ZoneName, dns.SHA256)
 			return intent.Known, err
 		},
-		explicitSync: func() { _ = zd.runExplicitSync(ctx, kdb, notifyq, imr) },
+		explicitSync: func() { _ = zd.runExplicitSync(ctx, kdb, notifyq, imr, nil) },
 		markKeys:     func() { kdb.KeysChanged(zd) },
 		served: func(rrtype uint16) []dns.RR {
 			return zd.servedApexSignals()[rrtype]

@@ -2693,6 +2693,22 @@ func reloadWouldLoseChanges(zd *ZoneData) bool {
 }
 
 func (zd *ZoneData) ReloadZone(refreshCh chan<- ZoneRefresher, force bool, wait bool, timeoutStr string) (string, error) {
+	return zd.reloadZone(refreshCh, force, wait, timeoutStr, nil)
+}
+
+// reloadZone is ReloadZone with hold, for an application client's reload
+// (nil for any other caller): hold takes templateApplyMu and checks the
+// client's ownership of zd again (appZoneHold), and the refresh request is
+// queued under it, without blocking. The hold is released before the
+// answer is awaited: the refresh engine does the reload after the hold, by
+// the zone's name, and is never waited for under templateApplyMu. A full
+// refresh queue is refused rather than waited for there. An application
+// client's reload does not re-read the dnssec: block: the policies it
+// publishes are every zone's, outside the client's scope, and a refused
+// reload would have published them all the same. Its zone is re-applied
+// against the policies in force; an operator's reload, or config reload,
+// picks up an edit of the block.
+func (zd *ZoneData) reloadZone(refreshCh chan<- ZoneRefresher, force bool, wait bool, timeoutStr string, hold func() (func(), error)) (string, error) {
 	if reloadWouldLoseChanges(zd) {
 		return "", fmt.Errorf("zone %s: the zone has changes that only memory holds, because the"+
 			" delta journal is not recording them; a reload would discard them. Write them out"+
@@ -2703,24 +2719,42 @@ func (zd *ZoneData) ReloadZone(refreshCh chan<- ZoneRefresher, force bool, wait 
 	// is re-applied against the CURRENT policy definitions — an edited policy is
 	// picked up without a separate `config reload`. Cheap; a parse error keeps
 	// the previous policies. Updates the server-wide policy structs, but only
-	// this zone is re-applied here — other zones converge when reloaded.
-	confMu.Lock()
-	if err := Conf.reloadDnssecFromFile(); err != nil {
-		lg.Error("ReloadZone: failed to re-parse dnssec config, keeping previous policies", "zone", zd.ZoneName, "err", err)
-	} else {
-		// Publish only on success — on a parse error the old policies are kept,
-		// so a republish would just re-snapshot the same state (matches
-		// ReloadConfig).
-		Conf.publishRuntimeConfig()
+	// this zone is re-applied here — other zones converge when reloaded. Not
+	// for an application client (hold set), whose scope is its own zones.
+	if hold == nil {
+		confMu.Lock()
+		if err := Conf.reloadDnssecFromFile(); err != nil {
+			lg.Error("ReloadZone: failed to re-parse dnssec config, keeping previous policies", "zone", zd.ZoneName, "err", err)
+		} else {
+			// Publish only on success — on a parse error the old policies are kept,
+			// so a republish would just re-snapshot the same state (matches
+			// ReloadConfig).
+			Conf.publishRuntimeConfig()
+		}
+		confMu.Unlock()
 	}
-	confMu.Unlock()
 
 	var respch = make(chan RefresherResponse, 1)
-	refreshCh <- ZoneRefresher{
+	req := ZoneRefresher{
 		Name:     zd.ZoneName,
 		Response: respch,
 		Force:    force,
 		Wait:     wait,
+	}
+	if hold == nil {
+		refreshCh <- req
+	} else {
+		unlock, err := hold()
+		if err != nil {
+			return "", err
+		}
+		select {
+		case refreshCh <- req:
+			unlock()
+		default:
+			unlock()
+			return "", fmt.Errorf("zone %s: the refresh queue is full; nothing queued, ask again", zd.ZoneName)
+		}
 	}
 
 	var resp RefresherResponse

@@ -360,6 +360,12 @@ func (conf *Config) provisionDynamicPrimary(ctx context.Context, in DynamicZoneI
 		return "", fmt.Errorf("zone %s: a primary zone has no upstream primaries; the primaries list is not accepted", name)
 	}
 
+	// An application client's inline key must not be another owner's
+	// (appTsigKeyRefusal; a primary has no primaries, so only that),
+	// checked before staging compares its secret (inlineTsigKeyOf).
+	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, inlineTsigKeyOf(&in)); err != nil {
+		return "", err
+	}
 	// Stage the inline TSIG key (validate + collision-check only; in.Primaries
 	// is empty so no rewiring happens here — prepareDynamicPrimary rewires the
 	// expanded downstreams instead). Committed only after persistence.
@@ -369,8 +375,18 @@ func (conf *Config) provisionDynamicPrimary(ctx context.Context, in DynamicZoneI
 	}
 
 	// From the expansion until the zone is in Zones: see templateApplyMu.
+	if testHookAddLocking != nil {
+		testHookAddLocking()
+	}
 	templateApplyMu.Lock()
 	defer templateApplyMu.Unlock()
+	if err := conf.appAddRefusal(in.AppClient, name); err != nil {
+		return "", err
+	}
+	// Again under the lock (appTsigKeyRefusal).
+	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, staged); err != nil {
+		return "", err
+	}
 	spec, perr := conf.prepareDynamicPrimary(ZoneConf{Name: name, Template: in.Template}, staged, fromAPI)
 	if perr != nil {
 		return "", fmt.Errorf("zone %s: %w", name, perr)
@@ -383,7 +399,11 @@ func (conf *Config) provisionDynamicPrimary(ctx context.Context, in DynamicZoneI
 
 	// Bootstrap the zone file if absent; an existing file (e.g. re-add after
 	// a delete that failed to remove it, or operator-provided content) is
-	// used as-is.
+	// used as-is, by an operator's add. An application client's add is
+	// refused it (appZoneFileRefusal).
+	if err := appZoneFileRefusal(in.AppClient, name, spec.Zconf.Zonefile); err != nil {
+		return "", err
+	}
 	createdFile := false
 	if _, err := os.Stat(spec.Zconf.Zonefile); err != nil {
 		if !os.IsNotExist(err) {
@@ -467,9 +487,9 @@ func (conf *Config) provisionDynamicPrimary(ctx context.Context, in DynamicZoneI
 	zd.registerStandardRefreshHooks(conf.Internal.DelegationSyncQ)
 
 	Zones.Set(name, zd)
-	if err := conf.AddDynamicZoneToConfig(zd); err != nil {
+	if err := dynamicConfigRewriteFailed("zone add", name, conf.AddDynamicZoneToConfig(zd)); err != nil {
 		zd.stopPublisher()
-		Zones.Remove(name)
+		zd.leaveZones(name)
 		rollbackKey()
 		cleanupFile()
 		return "", fmt.Errorf("failed to persist dynamic zone %s: %w", name, err)

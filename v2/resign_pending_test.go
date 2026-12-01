@@ -104,6 +104,31 @@ func TestAFailedReplaceStaysOwed(t *testing.T) {
 	}
 }
 
+// A replace that finds its ZoneData replaced by a modify stays owed: a
+// modify whose config rewrite fails puts that ZoneData back, and it still
+// serves signatures by the retired key. Without the mark nothing would
+// replace them until they aged.
+func TestAReplaceForAReplacedZoneDataStaysOwed(t *testing.T) {
+	zd, _, oldTag := rolledZone(t)
+	zd.markResignPending()
+
+	zd.removed.Store(true) // swapped out by a modify
+	zd.replaceSignaturesNow(context.Background())
+	if !zd.resignPendingSet() {
+		t.Fatal("a replace for a replaced ZoneData cleared the flag; put back by a" +
+			" failed modify, it would serve signatures by a retired key")
+	}
+
+	zd.removed.Store(false) // put back by the failed modify
+	resignSweepZone(context.Background(), zd)
+	if hasKeytag(zd.mustRRSIGKeytags(t, signedName, dns.TypeA), oldTag) {
+		t.Errorf("a signature by the retired key %d survived the sweep of the ZoneData put back", oldTag)
+	}
+	if zd.resignPendingSet() {
+		t.Error("the replace succeeded but the zone is still marked as owing one")
+	}
+}
+
 // A zone that does not sign its own content can never satisfy the flag, so
 // holding it would make every sweep for the rest of the process retry it.
 func TestAZoneThatDoesNotSignDropsTheClaim(t *testing.T) {
