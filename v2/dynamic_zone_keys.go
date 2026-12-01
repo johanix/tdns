@@ -220,17 +220,40 @@ func (r *ZoneRemoval) Msg() string {
 		// modify whose rewrite was not synced stands, and reports success
 		// (dynamicConfigRewriteFailed). And that the zone is still gone: a
 		// re-add takes the keys back, and the commands would delete a live
-		// zone's keys.
+		// zone's keys. The zone files kept (ZoneFiles) go the same way, on
+		// the same two conditions, with --keep-keys too: a synced delete
+		// removes them whatever it does with the keys.
 		lines = append(lines, fmt.Sprintf("zone %s deleted, but a crash could bring it back: %s", r.Zone, r.NotSynced))
+		const onDisk = "it is on disk once the daemon logs \"wrote dynamic config file\" for a later zone add, modify or delete; a rewrite it could not sync logs an error instead, even when the command succeeds"
+		files, filesStay, it := "its zone file", "its zone file stays", "it"
+		if len(r.ZoneFiles) > 1 {
+			files, filesStay, it = "its zone files", "its zone files stay", "them"
+		}
 		if r.KeepKeys {
 			lines = append(lines, "its keys were kept, as asked; a re-add takes them back")
+			if len(r.ZoneFiles) == 0 {
+				break
+			}
+			lines = append(lines,
+				filesStay+" until the removal is on disk",
+				onDisk,
+				fmt.Sprintf("then, unless zone %s has been added again (a re-add takes %s back), remove %s on the server:", r.Zone, it, it))
+			lines = append(lines, r.zoneFileRemoveCommands()...)
 			break
 		}
-		lines = append(lines,
-			"its keys were kept, and must stay until the removal is on disk",
-			"it is on disk once the daemon logs \"wrote dynamic config file\" for a later zone add, modify or delete; a rewrite it could not sync logs an error instead, even when the command succeeds",
-			fmt.Sprintf("then, unless zone %s has been added again (a re-add takes the keys back), delete them; \"keystore sig0 list\" shows the SIG(0) key IDs:", r.Zone))
+		if len(r.ZoneFiles) == 0 {
+			lines = append(lines,
+				"its keys were kept, and must stay until the removal is on disk",
+				onDisk,
+				fmt.Sprintf("then, unless zone %s has been added again (a re-add takes the keys back), delete them; \"keystore sig0 list\" shows the SIG(0) key IDs:", r.Zone))
+		} else {
+			lines = append(lines,
+				"its keys and "+files+" were kept, and must stay until the removal is on disk",
+				onDisk,
+				fmt.Sprintf("then, unless zone %s has been added again (a re-add takes them back), delete the keys, and remove %s on the server; \"keystore sig0 list\" shows the SIG(0) key IDs:", r.Zone, files))
+		}
 		lines = append(lines, r.keyDeleteCommands()...)
+		lines = append(lines, r.zoneFileRemoveCommands()...)
 
 	case r.KeepKeys:
 		switch {
@@ -272,6 +295,17 @@ func (r *ZoneRemoval) keyDeleteCommands() []string {
 		fmt.Sprintf("  keystore dnssec clear --zone %s --force", zone),
 		fmt.Sprintf("  keystore sig0 delete --zone %s --keyid <keyid>", zone),
 	}
+}
+
+// zoneFileRemoveCommands are the commands that remove the zone files an
+// unsynced delete kept (ZoneFiles), on the server, indented and quoted as
+// keyDeleteCommands are.
+func (r *ZoneRemoval) zoneFileRemoveCommands() []string {
+	var cmds []string
+	for _, f := range r.ZoneFiles {
+		cmds = append(cmds, "  rm -- "+shellWord(f))
+	}
+	return cmds
 }
 
 // Warnings says what the operator must not overlook. A DS at the parent

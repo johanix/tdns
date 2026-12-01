@@ -1485,6 +1485,14 @@ func (conf *Config) RemoveDynamicZone(name string, keepKeys bool) (*ZoneRemoval,
 			lg.Error("zone delete: the zone is out of the dynamic config, but the removal is not on disk; its keys were kept",
 				"zone", name, "error", err)
 			r := &ZoneRemoval{Zone: name, KeepKeys: keepKeys, NotSynced: err.Error()}
+			// The zone files kept, which the report says to remove with
+			// the keys: one left behind is loaded by a later add of the
+			// name.
+			for _, f := range conf.dynamicZoneFiles(name, zd) {
+				if _, serr := os.Lstat(f); !os.IsNotExist(serr) {
+					r.ZoneFiles = append(r.ZoneFiles, f)
+				}
+			}
 			if rerr != nil {
 				r.NotSynced += "; the record of the transport signals its zone file holds could not be put back either: " + rerr.Error()
 			}
@@ -1505,9 +1513,8 @@ func (conf *Config) RemoveDynamicZone(name string, keepKeys bool) (*ZoneRemoval,
 	confMu.RUnlock()
 	conf.refreshConfiguredZoneNames(staticZoneNames)
 
-	// Best-effort remove the persisted zone file.
-	if conf.DynamicZones.ZoneDirectory != "" {
-		zoneFilePath := filepath.Join(conf.DynamicZones.ZoneDirectory, name+"zone")
+	// Best-effort remove the persisted zone files.
+	for _, zoneFilePath := range conf.dynamicZoneFiles(name, zd) {
 		if err := os.Remove(zoneFilePath); err != nil && !os.IsNotExist(err) {
 			lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zoneFilePath, "error", err)
 		}
@@ -1527,16 +1534,22 @@ func (conf *Config) RemoveDynamicZone(name string, keepKeys bool) (*ZoneRemoval,
 		}
 	}
 
-	// Also the zone's actual file when it differs (a template-expanded
-	// primary's file lives at the template's pattern path, not under
-	// zonedirectory:). An API-managed zone is disposable by construction.
-	if zd.Zonefile != "" {
-		if err := os.Remove(zd.Zonefile); err != nil && !os.IsNotExist(err) {
-			lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zd.Zonefile, "error", err)
-		}
-	}
-
 	return conf.removeZoneKeys(name, keepKeys), nil
+}
+
+// dynamicZoneFiles are the zone files a delete of zd removes: the persisted
+// one under zonedirectory:, and the zone's actual file when it differs (a
+// template-expanded primary's file lives at the template's pattern path).
+// An API-managed zone is disposable by construction.
+func (conf *Config) dynamicZoneFiles(name string, zd *ZoneData) []string {
+	var files []string
+	if conf.DynamicZones.ZoneDirectory != "" {
+		files = append(files, filepath.Join(conf.DynamicZones.ZoneDirectory, name+"zone"))
+	}
+	if zd.Zonefile != "" && (len(files) == 0 || files[0] != zd.Zonefile) {
+		files = append(files, zd.Zonefile)
+	}
+	return files
 }
 
 // ModifyDynamicZone is the shared *modify* core. Implemented as

@@ -142,6 +142,47 @@ func TestZoneDeleteLines(t *testing.T) {
 				"its keys were kept, as asked; a re-add takes them back",
 			},
 		},
+		{
+			name: "removal not on disk, zone file kept",
+			r: tdns.ZoneRemoval{Zone: "example.com.", ZoneFiles: []string{"/var/tdns/zones/example.com.zone"},
+				NotSynced: "the new dynamic config file is in place, but could not be synced to disk: input/output error"},
+			want: []string{
+				"zone example.com. deleted, but a crash could bring it back: the new",
+				"  dynamic config file is in place, but could not be synced to disk:",
+				"  input/output error",
+				"its keys and its zone file were kept, and must stay until the removal is",
+				"  on disk",
+				"it is on disk once the daemon logs \"wrote dynamic config file\" for a",
+				"  later zone add, modify or delete; a rewrite it could not sync logs an",
+				"  error instead, even when the command succeeds",
+				"then, unless zone example.com. has been added again (a re-add takes them",
+				"  back), delete the keys, and remove its zone file on the server;",
+				"  \"keystore sig0 list\" shows the SIG(0) key IDs:",
+				"  keystore dnssec clear --zone example.com. --force",
+				"  keystore sig0 delete --zone example.com. --keyid <keyid>",
+				"  rm -- /var/tdns/zones/example.com.zone",
+			},
+		},
+		{
+			name: "removal not on disk, keys and zone files kept",
+			r: tdns.ZoneRemoval{Zone: "example.com.", KeepKeys: true,
+				ZoneFiles: []string{"/var/tdns/zones/example.com.zone", "/etc/tdns/primaries/example.com"},
+				NotSynced: "the new dynamic config file is in place, but could not be synced to disk: input/output error"},
+			want: []string{
+				"zone example.com. deleted, but a crash could bring it back: the new",
+				"  dynamic config file is in place, but could not be synced to disk:",
+				"  input/output error",
+				"its keys were kept, as asked; a re-add takes them back",
+				"its zone files stay until the removal is on disk",
+				"it is on disk once the daemon logs \"wrote dynamic config file\" for a",
+				"  later zone add, modify or delete; a rewrite it could not sync logs an",
+				"  error instead, even when the command succeeds",
+				"then, unless zone example.com. has been added again (a re-add takes them",
+				"  back), remove them on the server:",
+				"  rm -- /var/tdns/zones/example.com.zone",
+				"  rm -- /etc/tdns/primaries/example.com",
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := zoneDeleteOutput(tc.r)
@@ -164,6 +205,8 @@ func TestZoneDeleteLinesWidth(t *testing.T) {
 		{Zone: zone, KeysError: "KeyDB.Begin timed out waiting"},
 		{Zone: zone, KeepKeys: true, KeysError: "count DNSSEC keys: disk I/O error"},
 		{Zone: zone, DnssecKeys: 3, NotSynced: "the new dynamic config file is in place, but could not be synced to disk: input/output error"},
+		{Zone: zone, ZoneFiles: []string{"/var/tdns/zones/" + zone + "zone"}, NotSynced: "the new dynamic config file is in place, but could not be synced to disk: input/output error"},
+		{Zone: zone, KeepKeys: true, ZoneFiles: []string{"/var/tdns/zones/" + zone + "zone"}, NotSynced: "the new dynamic config file is in place, but could not be synced to disk: input/output error"},
 		{Zone: zone},
 	} {
 		lines := zoneDeleteOutput(r)
@@ -173,7 +216,7 @@ func TestZoneDeleteLinesWidth(t *testing.T) {
 		}
 		for _, l := range lines {
 			// A command to copy stays whole (TestZoneDeleteCommandsStayWhole).
-			if len(l) > zoneDeleteLineWidth && !strings.HasPrefix(l, "  keystore ") {
+			if len(l) > zoneDeleteLineWidth && !strings.HasPrefix(l, "  keystore ") && !strings.HasPrefix(l, "  rm -- ") {
 				t.Errorf("%+v: line of %d characters: %q", r, len(l), l)
 			}
 		}

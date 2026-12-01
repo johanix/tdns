@@ -251,6 +251,16 @@ func TestAnUnsyncedConfigRewriteKeepsTheAddAndTheModify(t *testing.T) {
 		}
 		return nil
 	}
+	// An accepted operation has enqueued its zone's refresh; one that has
+	// not fails the test here, naming it, instead of stalling the package.
+	enqueued := func(what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s was accepted but enqueued no refresh", what)
+		}
+	}
 
 	const sec, key = "unsynced.example.", "unsynced-key."
 	if _, err := conf.ProvisionDynamicZone(context.Background(), DynamicZoneInput{
@@ -259,7 +269,7 @@ func TestAnUnsyncedConfigRewriteKeepsTheAddAndTheModify(t *testing.T) {
 	}, true); err != nil {
 		t.Fatalf("add with an unsynced rewrite: %v", err)
 	}
-	<-ch
+	enqueued("the add")
 	added, ok := Zones.Get(sec)
 	if !ok {
 		t.Fatal("the add was rolled back")
@@ -277,7 +287,7 @@ func TestAnUnsyncedConfigRewriteKeepsTheAddAndTheModify(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("modify with an unsynced rewrite: %v", err)
 	}
-	<-ch
+	enqueued("the modify")
 	modified, _ := Zones.Get(sec)
 	if modified == added || firstUpstreamAddr(modified.Upstreams) != "192.0.2.9:53" {
 		t.Errorf("the modify was rolled back: upstream %q", firstUpstreamAddr(modified.Upstreams))
@@ -293,7 +303,7 @@ func TestAnUnsyncedConfigRewriteKeepsTheAddAndTheModify(t *testing.T) {
 	}, true); err != nil {
 		t.Fatalf("primary add with an unsynced rewrite: %v", err)
 	}
-	<-ch
+	enqueued("the primary add")
 	if _, ok := Zones.Get(prim); !ok {
 		t.Error("the primary add was rolled back")
 	}
@@ -553,8 +563,8 @@ func TestAnUnsyncedWriteCountsForTheLoadsRewrite(t *testing.T) {
 	if err := conf.writeDynamicConfigFile(withPrimary(read.Zones, "198.51.100.9:53")); !errors.Is(err, errDynamicConfigNotSynced) {
 		t.Fatalf("the later write: %v, want it in place but not synced", err)
 	}
-	if wrote, _ := conf.repersistDynamicConfig(read); wrote {
-		t.Error("the load's rewrite went over a later write that was in place but not synced")
+	if wrote, err := conf.repersistDynamicConfig(read); wrote || err != nil {
+		t.Errorf("the load's rewrite after a later write that was in place but not synced: wrote=%v err=%v, want skipped", wrote, err)
 	}
 	if got := primaryOnDisk(); got != "198.51.100.9:53" {
 		t.Errorf("primary on disk %q, want the later write's", got)

@@ -2,6 +2,7 @@ package tdns
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -300,6 +301,10 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	if err := conf.writeDynamicConfigFile([]ZoneConf{zoneDataToZoneConf(zd, dir)}); err != nil {
 		t.Fatal(err)
 	}
+	zoneFile := filepath.Join(dir, z+"zone")
+	if err := os.WriteFile(zoneFile, []byte(z+" 3600 IN SOA . . 1 2 3 4 5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	prev := syncDynamicConfigDir
 	syncDynamicConfigDir = func(string) error { return errors.New("sync refused by the test") }
 	t.Cleanup(func() { syncDynamicConfigDir = prev })
@@ -352,6 +357,17 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	after := strings.Index(msg, "unless zone "+z+" has been added again")
 	if cmd := strings.Index(msg, "  keystore dnssec clear --zone "+z+" --force"); after < 0 || cmd < after {
 		t.Errorf("the report lacks the commands to delete the keys once the removal is on disk, or offers them before that:\n%s", msg)
+	}
+	// The zone file is kept with the keys, for the zone a crash brings
+	// back, and goes with them: a later add of the name would load it.
+	if _, err := os.Stat(zoneFile); err != nil {
+		t.Errorf("the zone file was not kept: %v", err)
+	}
+	if !slices.Equal(r.ZoneFiles, []string{zoneFile}) {
+		t.Errorf("the report names the zone files %q, want %q", r.ZoneFiles, zoneFile)
+	}
+	if cmd := strings.Index(msg, "  rm -- "+zoneFile); after < 0 || cmd < after {
+		t.Errorf("the report lacks the command to remove the zone file once the removal is on disk, or offers it before that:\n%s", msg)
 	}
 	if strings.Contains(msg, "reappear") || len(r.Warnings()) != 0 {
 		t.Errorf("the report overstates it: %s %q", msg, r.Warnings())
