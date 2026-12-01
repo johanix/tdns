@@ -1318,10 +1318,6 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 	// Before Zones.Set and the persist below, which writes it.
 	zd.setApiOwner(inputApiOwner(in.ApiOwner))
 	zd.setOutboundLocked(outbound) // zd is still private to this goroutine
-	if normMsg != "" {
-		lg.Warn("zone option normalization", "zone", name, "detail", normMsg)
-		zd.SetError(ConfigWarning, "%s", normMsg)
-	}
 
 	// A persisted copy is adopted at the first bind
 	// (adoptPersistedCopyAtFirstBind): one that this add did not write is
@@ -1352,6 +1348,16 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 		zd.leaveZones(name)
 		rollbackKey()
 		return "", fmt.Errorf("failed to persist dynamic zone %s: %w", name, err)
+	}
+
+	// The normalization warning only now that the zone is registered and
+	// persisted: SetError registers a zone that is not in Zones yet
+	// (republishLocked), and one set before a refusal above, or before a
+	// failed key commit, left a zone that was never persisted or served,
+	// and whose name a retry found taken.
+	if normMsg != "" {
+		lg.Warn("zone option normalization", "zone", name, "detail", normMsg)
+		zd.SetError(ConfigWarning, "%s", normMsg)
 	}
 
 	// Partial resolution: the zone is served from the addresses that resolved,

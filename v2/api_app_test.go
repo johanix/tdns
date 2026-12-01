@@ -1183,6 +1183,40 @@ func TestAppAddRefusesAZoneFileItDidNotMake(t *testing.T) {
 		t.Errorf("an operator's secondary add over a leftover copy: %q", resp.ErrorMsg)
 	}
 
+	// An option a secondary may not have gets the add a warning
+	// (normalizeOptionsForRole), which registers a zone that is not in
+	// Zones yet (SetError). Set before the refusal, it left the zone
+	// registered, and a retry once the file was gone got "already exists".
+	prevApp := Globals.App.Type
+	Globals.App.Type = AppTypeAuth
+	t.Cleanup(func() { Globals.App.Type = prevApp })
+	warnPath := GetDynamicZoneFilePath("warn.example.", dir)
+	leftover(t, warnPath)
+	warnAdd := secondaryAdd("warn.example.")
+	warnAdd.Options = []string{"allow-updates"}
+	if resp := postZone(t, warnAdd, &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, want) {
+		t.Errorf("an application's add with a warning, over a leftover copy: %q, want %q", resp.ErrorMsg, want)
+	}
+	if _, ok := Zones.Get("warn.example."); ok {
+		t.Error("the refused secondary add with a warning registered the zone")
+	}
+	if err := os.Remove(warnPath); err != nil {
+		t.Fatal(err)
+	}
+	if resp := postZone(t, warnAdd, &appCaller); resp.Error {
+		t.Errorf("the application's add again, the file removed: %q", resp.ErrorMsg)
+	}
+	if wz, ok := Zones.Get("warn.example."); !ok {
+		t.Error("the accepted add with a warning is not in Zones")
+	} else {
+		wz.mu.Lock()
+		_, warned := wz.Errors[ConfigWarning]
+		wz.mu.Unlock()
+		if !warned {
+			t.Error("the accepted add lost its normalization warning")
+		}
+	}
+
 	resetZonesForTest()
 	conf, _ := newTestConfigForCores(t)
 	conf.Internal.KeyDB = newTestKeyDB(t)
