@@ -111,7 +111,41 @@ func formatClientStats(rep tdns.ImrClientStatsReport, sortBy string, pct, privac
 	fmt.Fprintf(&b, "Client transport counters since %s: %d clients held, %d shown, %d evicted\n\n",
 		rep.Since.Format("2006-01-02 15:04:05"), rep.Clients, len(rep.Rows), rep.EvictedClients)
 
-	rows := append([]tdns.ImrClientStatsRow(nil), rep.Rows...)
+	var tail *clientTableTail
+	if rep.EvictedClients > 0 {
+		tail = &clientTableTail{
+			label:     fmt.Sprintf("(%d evicted)", rep.EvictedClients),
+			counts:    rep.EvictedCounts,
+			byPrivacy: rep.EvictedByPrivacy,
+		}
+	}
+	table, unsplit := clientTable(rep.Rows, tail, sortBy, pct, privacy)
+	b.WriteString(table)
+
+	if unsplit {
+		b.WriteString("\nThe resolver does not count queries by privacy level (it predates --privacy): its rows are not split.\n")
+	}
+	if rep.Reset {
+		b.WriteString("\nThe counters were reset after this snapshot: a new period starts now.\n")
+	}
+	return b.String()
+}
+
+// clientTableTail is a group under the clients' rows: the counts of the
+// clients evicted (tdns-imr), or of the clients without a row (tdns-auth).
+type clientTableTail struct {
+	label     string
+	counts    map[string]uint64
+	byPrivacy map[string]map[string]uint64
+	last      string
+}
+
+// clientTable is the table of a client-transports report: the clients' rows,
+// sorted by address, total or last seen, then tail when it is not nil, then
+// the TOTAL rows. unsplit says that under privacy a group with counts had no
+// split by privacy level.
+func clientTable(in []tdns.ImrClientStatsRow, tail *clientTableTail, sortBy string, pct, privacy bool) (table string, unsplit bool) {
+	rows := append([]tdns.ImrClientStatsRow(nil), in...)
 	switch sortBy {
 	case "total":
 		sort.SliceStable(rows, func(i, j int) bool { return rows[i].Total > rows[j].Total })
@@ -119,6 +153,7 @@ func formatClientStats(rep tdns.ImrClientStatsReport, sortBy string, pct, privac
 		sort.SliceStable(rows, func(i, j int) bool { return rows[i].LastAny.After(rows[j].LastAny) })
 	}
 
+	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
 	header := []string{"CLIENT"}
 	if privacy {
@@ -131,7 +166,6 @@ func formatClientStats(rep tdns.ImrClientStatsReport, sortBy string, pct, privac
 	fmt.Fprintln(tw, strings.Join(header, "\t"))
 
 	totals := newLevelTotals()
-	unsplit := false
 	group := func(label string, counts map[string]uint64, total uint64, byPrivacy map[string]map[string]uint64, last string) {
 		if privacy && total > 0 && byPrivacy == nil {
 			unsplit = true
@@ -156,12 +190,12 @@ func formatClientStats(rep tdns.ImrClientStatsReport, sortBy string, pct, privac
 	for _, r := range rows {
 		group(r.Client, r.Counts, r.Total, r.ByPrivacy, lastSeen(r))
 	}
-	if rep.EvictedClients > 0 {
+	if tail != nil {
 		var n uint64
-		for _, c := range rep.EvictedCounts {
+		for _, c := range tail.counts {
 			n += c
 		}
-		group(fmt.Sprintf("(%d evicted)", rep.EvictedClients), rep.EvictedCounts, n, rep.EvictedByPrivacy, "")
+		group(tail.label, tail.counts, n, tail.byPrivacy, tail.last)
 	}
 	for i, cr := range totals.rows() {
 		cols := []string{""}
@@ -176,17 +210,7 @@ func formatClientStats(rep tdns.ImrClientStatsReport, sortBy string, pct, privac
 		fmt.Fprintln(tw, joinCells(cols, len(header)))
 	}
 	tw.Flush()
-	table := trimLineEnds(b.String())
-	b.Reset()
-	b.WriteString(table)
-
-	if unsplit {
-		b.WriteString("\nThe resolver does not count queries by privacy level (it predates --privacy): its rows are not split.\n")
-	}
-	if rep.Reset {
-		b.WriteString("\nThe counters were reset after this snapshot: a new period starts now.\n")
-	}
-	return b.String()
+	return trimLineEnds(b.String()), unsplit
 }
 
 // lastSeen is when the client was last seen, and over which transport.

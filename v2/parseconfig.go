@@ -370,6 +370,9 @@ type deprecatedConfigKey struct {
 // Keep advice concrete: name the new location and, ideally, the change date
 // or doc so an operator can find the migration.
 var deprecatedConfigKeys = append([]deprecatedConfigKey{
+	// The client counters' cap is one tuning knob in both engines (tdns#1228).
+	{match: "imrengine.client-stats.max-clients", exact: true,
+		advice: "imrengine.client-stats.max-clients moved to imrengine.tuning.client-stats-slots (default 128), the same knob as authengine.tuning.client-stats-slots"},
 	// API keys and the plaintext TCP API are gone (2026-11-27): the TCP API
 	// is TLS 1.3, and clients authenticate with a certificate pinned in the
 	// access file.
@@ -655,7 +658,10 @@ func (conf *Config) ParseConfig(reload bool) error {
 		return err
 	}
 
-	if err := conf.Imr.ClientStats.Validate(); err != nil {
+	if err := conf.Imr.Tuning.ValidateClientStatsSlots(); err != nil {
+		return err
+	}
+	if err := conf.AuthEngine.Tuning.Validate(); err != nil {
 		return err
 	}
 
@@ -799,6 +805,7 @@ func (conf *Config) ParseConfig(reload bool) error {
 				lg.Warn("authengine option debug-do53-queries-refused changed; it takes effect at the next restart",
 					"configured", want, "running", conf.Internal.do53QueriesRefused.Load())
 			}
+			warnAuthClientStatsChanged(conf)
 		}
 	}
 

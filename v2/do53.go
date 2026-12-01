@@ -39,6 +39,16 @@ func DnsEngine(ctx context.Context, conf *Config) error {
 
 	authDNSHandler := createAuthDnsHandler(ctx, conf)
 
+	// The query counters (tdns#1228): tdns-auth wraps each transport's
+	// handler with one that knows its transport, as DoT and Do53/TCP look the
+	// same from the response writer. Elsewhere cs is nil and every
+	// countAuthQueries below returns the handler it was given.
+	cs := authQueryStatsFor(conf)
+	conf.Internal.authQueryStats.Store(cs)
+	if cs != nil && cs.rows > 0 {
+		lgDns.Info("DnsEngine: per-client query counters are on, for the first clients seen", "client-stats-slots", cs.rows)
+	}
+
 	// Create a local ServeMux for DnsEngine to avoid conflicts with other engines
 	dnsMux := dns.NewServeMux()
 	// TsigSigningHandler is installed here, on the Do53 mux, because the Do53
@@ -57,7 +67,15 @@ func DnsEngine(ctx context.Context, conf *Config) error {
 		lgDns.Warn("DnsEngine: debug-do53-queries-refused is set: queries over Do53 are REFUSED (EDE 18), except _dns SVCB and DNSKEY; NOTIFY and UPDATE are handled as usual. This breaks RFC requirements on purpose, for testing only",
 			"addresses", conf.Listeners.Addresses)
 	}
-	dnsMux.HandleFunc(".", do53Handler(refuseQueries, authDNSHandler))
+	do53 := do53Handler(refuseQueries, authDNSHandler)
+	dnsMux.HandleFunc(".", countAuthQueries(cs, ctDo53UDP, do53))
+	// TCP gets a mux of its own only when there are counters: its handler
+	// then counts into another column.
+	dnsMuxTCP := dnsMux
+	if cs != nil {
+		dnsMuxTCP = dns.NewServeMux()
+		dnsMuxTCP.HandleFunc(".", countAuthQueries(cs, ctDo53TCP, do53))
+	}
 
 	addresses := conf.Listeners.Addresses
 	if !CaseFoldContains(conf.Listeners.Transports, "do53") {
@@ -101,7 +119,7 @@ func DnsEngine(ctx context.Context, conf *Config) error {
 		tcpSrv := &dns.Server{
 			Addr:          addr,
 			Net:           "tcp",
-			Handler:       dnsMux,
+			Handler:       dnsMuxTCP,
 			MsgAcceptFunc: MsgAcceptFunc,
 			TsigProvider:  conf.tsigProvider(),
 		}
@@ -295,7 +313,7 @@ func DnsEngine(ctx context.Context, conf *Config) error {
 		addresses = tmp
 
 		if CaseFoldContains(conf.Listeners.Transports, "dot") {
-			err := DnsDoTEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoT), &cert, authDNSHandler, true)
+			err := DnsDoTEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoT), &cert, countAuthQueries(cs, ctDoT, authDNSHandler), true)
 			if err != nil {
 				lgDns.Error("Failed to setup the DoT server", "err", err)
 			} else {
@@ -304,7 +322,7 @@ func DnsEngine(ctx context.Context, conf *Config) error {
 		}
 
 		if CaseFoldContains(conf.Listeners.Transports, "doh") {
-			err := DnsDoHEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoH), conf.Listeners.DoHPath, certFile, keyFile, authDNSHandler)
+			err := DnsDoHEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoH), conf.Listeners.DoHPath, certFile, keyFile, countAuthQueries(cs, ctDoH, authDNSHandler))
 			if err != nil {
 				lgDns.Error("Failed to setup the DoH server", "err", err)
 			} else {
@@ -313,7 +331,7 @@ func DnsEngine(ctx context.Context, conf *Config) error {
 		}
 
 		if CaseFoldContains(conf.Listeners.Transports, "doq") {
-			err := DnsDoQEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoQ), &cert, authDNSHandler)
+			err := DnsDoQEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoQ), &cert, countAuthQueries(cs, ctDoQ, authDNSHandler))
 			if err != nil {
 				lgDns.Error("Failed to setup the DoQ server", "err", err)
 			} else {

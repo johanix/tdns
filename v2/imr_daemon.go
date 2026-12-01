@@ -97,7 +97,7 @@ func (conf *Config) InitImrEngine(ctx context.Context) error {
 	// (StartImrEngineListeners). Set before the resolver is stored below,
 	// as the API and the shell read them through Globals.Imr().
 	if conf.Imr.ClientStats.Enabled && Globals.App.Type == AppTypeImr && len(conf.Listeners.Addresses) > 0 {
-		imr.ClientStats = newImrClientStats(conf.Imr.ClientStats.MaxClients)
+		imr.ClientStats = newImrClientStats(conf.Imr.Tuning.ClientStatsSlots)
 	}
 	// Stored now, for the apps that take it before ImrEngine runs (tdns-mp).
 	// ImrEngine announces it once it is primed (startImr, publishImr).
@@ -259,7 +259,7 @@ func (imr *Imr) StartImrEngineListeners(ctx context.Context, conf *Config) error
 	// with one that knows its transport. When off, every listener gets
 	// ImrHandler itself, exactly as before.
 	if imr.ClientStats != nil {
-		lgResolver.Info("per-client transport counters are on", "max-clients", imr.ClientStats.max)
+		lgResolver.Info("per-client transport counters are on", "client-stats-slots", imr.ClientStats.max)
 	}
 	handlers := listenerHandlers(ImrHandler, imr.ClientStats)
 

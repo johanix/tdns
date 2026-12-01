@@ -275,7 +275,7 @@ func TestApplyImrEngineReload_UnchangedFileReportsNothing(t *testing.T) {
       backoff:
          first-failure: 30s
 `},
-		{"client-stats block", imrRootForward + "   client-stats:\n      enabled: true\n      max-clients: 100\n"},
+		{"client-stats block", imrRootForward + "   client-stats:\n      enabled: true\n   tuning:\n      client-stats-slots: 100\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := bootImrFromFile(t, tc.body)
@@ -301,6 +301,8 @@ func TestApplyImrEngineReload_TuningEditAfterRealBoot(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"query-budget changed", imrRootForward + "   tuning:\n      query-budget: 30s\n"},
 		{"query-budget removed", imrRootForward},
+		// The client counters' cap is a tuning knob too (tdns#1228).
+		{"client-stats-slots changed", imrRootForward + "   tuning:\n      query-budget: 12s\n      client-stats-slots: 64\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := bootImrFromFile(t, booted)
@@ -328,7 +330,6 @@ func TestApplyImrEngineReload_ClientStatsEditNeedsRestart(t *testing.T) {
 	for _, tc := range []struct{ name, boot, edited string }{
 		{"turned on", imrRootForward, on},
 		{"turned off", on, imrRootForward},
-		{"max-clients changed", on + "      max-clients: 100\n", on + "      max-clients: 10\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := bootImrFromFile(t, tc.boot)

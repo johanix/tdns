@@ -176,7 +176,7 @@ const (
 	DNSKEYTransportTryEncrypted    = imrcore.DNSKEYTransportTryEncrypted
 	DNSKEYTransportUseDSSignal     = imrcore.DNSKEYTransportUseDSSignal
 	DefaultCacheMaxTTL             = imrcore.DefaultCacheMaxTTL
-	DefaultImrClientStatsMax       = imrcore.DefaultClientStatsMax
+	DefaultImrClientStatsSlots     = imrcore.DefaultClientStatsSlots
 	ErrCatConfig                   = imrcore.ErrCatConfig
 	ErrCatOther                    = imrcore.ErrCatOther
 	ErrCatTransport                = imrcore.ErrCatTransport

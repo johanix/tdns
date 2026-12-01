@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -130,15 +131,30 @@ func TestParseClientFilter(t *testing.T) {
 	}
 }
 
-// A negative max-clients is a config error, not the default.
-func TestClientStatsConfRefusesANegativeMax(t *testing.T) {
+// A negative client-stats-slots is a config error, not the default; unset is
+// the default, 128.
+func TestClientStatsSlotsRefusesANegative(t *testing.T) {
 	for _, tc := range []struct {
-		max int
-		ok  bool
+		slots int
+		ok    bool
 	}{{0, true}, {10, true}, {-1, false}} {
-		if err := (ImrClientStatsConf{Enabled: true, MaxClients: tc.max}).Validate(); (err == nil) != tc.ok {
-			t.Errorf("max-clients %d: error %v, want ok=%v", tc.max, err, tc.ok)
+		if err := (ImrTuningConf{ClientStatsSlots: tc.slots}).ValidateClientStatsSlots(); (err == nil) != tc.ok {
+			t.Errorf("client-stats-slots %d: error %v, want ok=%v", tc.slots, err, tc.ok)
 		}
+	}
+	var tuning ImrTuningConf
+	LoadImrTuningDefaults(&tuning)
+	if tuning.ClientStatsSlots != 128 {
+		t.Errorf("default client-stats-slots %d, want 128", tuning.ClientStatsSlots)
+	}
+}
+
+// The old cap's key gets a migration message naming the new one, not the
+// generic unknown-key warning.
+func TestClientStatsMaxClientsIsDeprecated(t *testing.T) {
+	deprecated, unknown := classifyUnusedConfigKeys([]string{"imrengine.client-stats.max-clients"})
+	if len(unknown) != 0 || len(deprecated) != 1 || !strings.Contains(deprecated[0].advice, "imrengine.tuning.client-stats-slots") {
+		t.Errorf("deprecated %+v, unknown %v: want a migration message naming imrengine.tuning.client-stats-slots", deprecated, unknown)
 	}
 }
 
