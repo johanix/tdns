@@ -59,8 +59,9 @@ imrengine:
    # Discovery of designated resolvers (RFC 9462): the answer to
    # _dns.resolver.arpa SVCB lists the DoT, DoQ and DoH listeners that run,
    # with this TargetName, the name in the listeners' certificate. Unset, or
-   # with no encrypted listener, the answer is NODATA. Not ".", nor
-   # resolver.arpa or a name below it. Takes a restart.
+   # with no encrypted listener, the answer is NODATA. A host name: not ".",
+   # nor resolver.arpa or a name below it, nor an address, and no port or
+   # URL. Takes a restart.
    # ddr:
    #    target-name: imr.example.net
 

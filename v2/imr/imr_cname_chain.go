@@ -406,10 +406,17 @@ func (imr *Imr) chainEntry(name string, t uint16, privacy edns0.PrivacyLevel, gr
 // Entries are read with chainEntry and grace. started reports that qname holds
 // a CNAME; final is nil when some part of the chain is missing. err reports a
 // loop, or a chain longer than MaxCNAMEChain.
+//
+// A chain that leads into resolver.arpa ends at the first name there, in
+// NODATA (resolverArpaEnd): the resolver serves that zone itself, and nothing
+// the cache holds for a name in it counts.
 func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, grace time.Duration) (links []*cache.CachedRRset, final *cache.CachedRRset, started bool, err error) {
 	name := qname
 	seen := map[string]bool{core.CanonicalizeName(qname): true}
 	for {
+		if len(links) > 0 && InResolverArpa(name) {
+			return links, resolverArpaEnd(name, qtype), true, nil
+		}
 		if len(links) > 0 {
 			if e := imr.chainEntry(name, qtype, privacy, grace); e != nil {
 				switch {
@@ -442,6 +449,26 @@ func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, 
 		seen[t] = true
 		name = target
 	}
+}
+
+// resolverArpaEnd is the end of a CNAME chain that leads into resolver.arpa
+// (chainAt), at name: NODATA, as a question for name gets (RFC 9462 section
+// 6.4). The CNAME is zone data, so any zone can point into resolver.arpa, but
+// the resolver answers every name there itself and never asks for one. The
+// entry is held nowhere: no SOA, no proof, no verdict.
+func resolverArpaEnd(name string, qtype uint16) *cache.CachedRRset {
+	return &cache.CachedRRset{
+		Name:    name,
+		RRtype:  qtype,
+		Rcode:   uint8(dns.RcodeSuccess),
+		Context: cache.ContextNoErrNoAns,
+	}
+}
+
+// isResolverArpaEnd reports whether final, the end of a chain (chainAt), is
+// the NODATA of a name in resolver.arpa (resolverArpaEnd).
+func isResolverArpaEnd(final *cache.CachedRRset) bool {
+	return final.Context == cache.ContextNoErrNoAns && InResolverArpa(final.Name)
 }
 
 // serveChain answers r for <qname, qtype> when qname is a CNAME, from the
@@ -520,8 +547,16 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		answer = append(answer, link.ServeAnswer(now, msgoptions.DO)...)
 	}
 
-	switch final.Context {
-	case cache.ContextNXDOMAIN, cache.ContextNoErrNoAns:
+	switch {
+	case isResolverArpaEnd(final):
+		// The chain leads into resolver.arpa: NODATA at its last name, as
+		// the resolver answers a question for it (answerResolverArpa). No
+		// SOA, and no AD: that end is the resolver's own and signed by no
+		// one, so nothing validates it.
+		m.SetRcode(r, dns.RcodeSuccess)
+		m.Answer = answer
+		m.AuthenticatedData = false
+	case final.Context == cache.ContextNXDOMAIN || final.Context == cache.ContextNoErrNoAns:
 		final = imr.revalidateDenial(ctx, final, msgoptions)
 		if imr.servfailDenial(w, r, m, final, msgoptions) {
 			return chainServed

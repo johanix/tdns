@@ -294,8 +294,8 @@ func (imr *Imr) ReloadZones(stubconf []StubConf, fwdconf []ForwardConf) (ZoneRel
 
 // canonicalStubs canonicalises the configured stub zones and fingerprints
 // each one's server list. Lenient by design — the same config that booted
-// must keep booting — so a duplicate zone (last wins) or an empty server list
-// is a WARN, not an error.
+// must keep booting — so a duplicate zone (last wins), an empty server list
+// or a zone in resolver.arpa (left out) is a WARN, not an error.
 func canonicalStubs(lg *slog.Logger, stubs []StubConf) ([]string, map[string]string, map[string][]cache.AuthServer) {
 	zones := make([]string, 0, len(stubs))
 	fps := make(map[string]string, len(stubs))
@@ -308,6 +308,13 @@ func canonicalStubs(lg *slog.Logger, stubs []StubConf) ([]string, map[string]str
 		zone := dns.Fqdn(core.CanonicalizeName(sc.Zone))
 		if _, ok := dns.IsDomainName(zone); !ok {
 			lg.Warn("stub zone is not a valid domain name, ignored", "zone", sc.Zone)
+			continue
+		}
+		// resolver.arpa is answered by the resolver itself, and no question
+		// in it is sent anywhere (RFC 9462, imr_ddr.go): a stub zone there
+		// would never be used, and its servers are not probed.
+		if InResolverArpa(zone) {
+			lg.Warn("stub zone in resolver.arpa, ignored: the resolver answers resolver.arpa itself and never asks another server (RFC 9462)", "zone", zone)
 			continue
 		}
 		if len(sc.Servers) == 0 {

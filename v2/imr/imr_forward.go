@@ -570,6 +570,17 @@ func buildImrForwards(conf []ForwardConf, lg *log.Logger) ([]*ForwardZone, []For
 			})
 			continue
 		}
+		if InResolverArpa(zone) {
+			// The resolver answers resolver.arpa itself and never sends a
+			// question in it anywhere (RFC 9462, imr_ddr.go). In the table
+			// the zone would never be used, and the liveness probe would
+			// still send its SOA question to the upstream.
+			diags = append(diags, ForwardDiag{
+				Zone: zone, Msg: "resolver.arpa is answered by the resolver itself and never forwarded (RFC 9462); this forward zone is dropped",
+				Dropped: true,
+			})
+			continue
+		}
 		if seen[zone] {
 			diags = append(diags, ForwardDiag{
 				Zone: zone, Msg: "configured twice; this definition is dropped and the first one stands",

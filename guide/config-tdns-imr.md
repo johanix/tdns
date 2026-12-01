@@ -129,9 +129,9 @@ endpoints from the answer (RFC 9462). tdns-imr answers from the DoT, DoQ
 and DoH listeners it actually runs, once they are up:
 
 ```
-_dns.resolver.arpa. 300 IN SVCB 1 imr.example.net. alpn="doq" port="853" ipv4hint="192.0.2.53"
-_dns.resolver.arpa. 300 IN SVCB 2 imr.example.net. alpn="dot" port="853" ipv4hint="192.0.2.53"
-_dns.resolver.arpa. 300 IN SVCB 3 imr.example.net. alpn="h2" port="443" ipv4hint="192.0.2.53" dohpath="/dns-query{?dns}"
+_dns.resolver.arpa. 300 IN SVCB 1 imr.example.net. alpn="doq" ipv4hint="192.0.2.53"
+_dns.resolver.arpa. 300 IN SVCB 2 imr.example.net. alpn="dot" ipv4hint="192.0.2.53"
+_dns.resolver.arpa. 300 IN SVCB 3 imr.example.net. alpn="h2" ipv4hint="192.0.2.53" dohpath="/dns-query{?dns}"
 ```
 
 | Key | Default | Meaning |
@@ -145,7 +145,10 @@ imrengine:
 ```
 
 - One record per transport and port, DoQ first (priority 1), then DoT (2),
-  then DoH (3), each with its port. The hints are the addresses each
+  then DoH (3). The port is stated only when it is not the transport's
+  default (853 for DoT and DoQ, 443 for DoH): a client that does not
+  support the port key ignores every record that has one (RFC 9461
+  section 4.2). The hints are the addresses each
   listener is bound on; a wildcard listener (`0.0.0.0`, `[::]`) gives none,
   and loopback and link-local addresses are left out beside others. A DoH
   record has `alpn=h2` and `listeners.doh-path` as its `dohpath`.
@@ -155,13 +158,17 @@ imrengine:
   (none configured, or the certificate did not load); the log says which.
   The resolver embedded in tdns-auth and tdns-agent runs no listeners, so
   it answers NODATA too.
-- `target-name` may not be `.`, nor `resolver.arpa` or a name below it, nor
-  an address (RFC 9462 section 4). The daemon and `config check` refuse such
-  a config. A change takes a restart.
+- `target-name` is a host name: not `.`, nor `resolver.arpa` or a name below
+  it (RFC 9462 section 4), nor an address, and no port, scheme or path
+  (`imr.example.net`, not `imr.example.net:853`). The daemon and `config
+  check` refuse anything else. A change takes a restart.
 - `resolver.arpa` is a locally served zone: no question in it is ever
   forwarded or iterated, whatever forward or stub zone covers it, and every
   question there other than `_dns.resolver.arpa. SVCB` is answered NODATA
-  (RFC 9462 section 6.4).
+  (RFC 9462 section 6.4). A CNAME chain that leads into it ends there, in
+  that NODATA. A forward zone at or below `resolver.arpa` is dropped at
+  start (a reload refuses the config) and a stub zone there is left out;
+  `config check` warns about either.
 - The answer is for clients: DNS queries and the management API's
   resolve (`imr-resolve`). The resolver's own lookups, and the interactive
   shell's `query`, which runs as one, get NODATA.

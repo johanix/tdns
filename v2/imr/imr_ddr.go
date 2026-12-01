@@ -77,8 +77,12 @@ var ddrAlpn = map[core.Transport]string{
 var ddrOrder = []core.Transport{core.TransportDoQ, core.TransportDoT, core.TransportDoH}
 
 // ddrRecords lays out the SVCB records for target from the listeners. One
-// record per transport and port, each record's port stated: its hints are the
-// addresses that transport is bound on at that port. A wildcard listener gives
+// record per transport and port: its hints are the addresses that transport
+// is bound on at that port. The port is stated only when it is not the
+// transport's default, 853 for DoT and DoQ and 443 for DoH (standardPorts):
+// port is automatically mandatory in SVCB for DNS, and a client that does not
+// support it, as RFC 9461 section 4.2 says a client should not unless it is
+// safe, ignores every record that carries one. A wildcard listener gives
 // no hint. Loopback and link-local addresses are left out when there are other
 // addresses beside them, as a client elsewhere cannot reach them; a resolver
 // that listens only on such addresses hints them. A DoH record carries the
@@ -129,8 +133,10 @@ func ddrRecords(target string, listeners []DDRListener) []SVCBRecord {
 			Priority: uint16(prio(k.transport) + 1),
 			Target:   target,
 			Alpn:     []string{ddrAlpn[k.transport]},
-			Port:     k.port,
 			Hints:    ddrHints(addrs[k]),
+		}
+		if k.port != standardPorts[k.transport] {
+			rec.Port = k.port
 		}
 		if k.transport == core.TransportDoH {
 			path := k.path

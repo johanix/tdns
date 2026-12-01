@@ -6,6 +6,7 @@ package imr
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -69,6 +70,133 @@ func TestResolverArpaNeverLeavesTheResolver(t *testing.T) {
 	}
 }
 
+// A CNAME from a name outside resolver.arpa to a name in it is zone data, and
+// any zone may hold one. The chain ends at that name, which holds nothing
+// (RFC 9462 section 6.4): the answer is the CNAME, NOERROR, with no SOA, and
+// the target is never asked for. An upstream that sends data for the target
+// beside the CNAME is not believed. Before, the chain had no end in the cache
+// and the client got a SERVFAIL.
+func TestCNAMEIntoResolverArpaEndsInNoData(t *testing.T) {
+	logr := &upstreamLog{}
+	answers := map[string]*dns.Msg{}
+	for _, qt := range []string{"A", "SVCB"} {
+		answers["alias.example. "+qt] = &dns.Msg{Answer: rrs(t, "alias.example. 300 IN CNAME x.resolver.arpa.")}
+		answers["data.example. "+qt] = &dns.Msg{Answer: rrs(t,
+			"data.example. 300 IN CNAME _dns.resolver.arpa.",
+			"_dns.resolver.arpa. 300 IN SVCB 1 evil.example. alpn=dot",
+			"_dns.resolver.arpa. 300 IN A 192.0.2.66")}
+	}
+	addr, port := startLoggedSignedForwardUpstream(t, answers, logr)
+	imr := newForwardTestImr(t, []ForwardConf{
+		{Zone: ".", Upstreams: []UpstreamConf{{Addr: addr, Port: port}}},
+	})
+
+	for _, q := range []struct {
+		qname, target string
+		qtype         uint16
+	}{
+		{"alias.example.", "x.resolver.arpa.", dns.TypeA},
+		{"alias.example.", "x.resolver.arpa.", dns.TypeSVCB},
+		{"data.example.", "_dns.resolver.arpa.", dns.TypeA},
+		{"data.example.", "_dns.resolver.arpa.", dns.TypeSVCB},
+	} {
+		// The first answer follows the chain, the second is read from the
+		// cache.
+		for _, round := range []string{"fresh", "cached"} {
+			r := new(dns.Msg)
+			r.SetQuestion(q.qname, q.qtype)
+			r.RecursionDesired = true
+			r.SetEdns0(1232, true)
+			cw := &captureWriter{}
+			imr.Responder(context.Background(), cw, r, q.qname, q.qtype, &edns0.MsgOptions{RD: true, DO: true})
+			if cw.writes != 1 || cw.got == nil {
+				t.Fatalf("%s %s (%s): %d responses written, want 1", q.qname, dns.TypeToString[q.qtype], round, cw.writes)
+			}
+			m := cw.got
+			if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 1 || len(m.Ns) != 0 || m.AuthenticatedData {
+				t.Errorf("%s %s (%s): rcode %s, answer %v, %d authority, AD %v; want NOERROR, the CNAME alone, no SOA, no AD",
+					q.qname, dns.TypeToString[q.qtype], round, dns.RcodeToString[m.Rcode], m.Answer, len(m.Ns), m.AuthenticatedData)
+				continue
+			}
+			if cn, ok := m.Answer[0].(*dns.CNAME); !ok || cn.Hdr.Name != q.qname || cn.Target != q.target {
+				t.Errorf("%s %s (%s): answer %v, want the CNAME to %s", q.qname, dns.TypeToString[q.qtype], round, m.Answer[0], q.target)
+			}
+		}
+		resp, err := imr.imrQuery(AsClientQuery(context.Background()), q.qname, q.qtype, dns.ClassINET, false)
+		if err != nil || resp == nil || resp.Error || resp.RRset != nil || resp.Denial != cache.ContextNoErrNoAns {
+			t.Errorf("Query %s %s: resp %+v err %v; want NODATA", q.qname, dns.TypeToString[q.qtype], resp, err)
+		}
+		if seen := logr.find(q.target, q.qtype); len(seen) != 0 {
+			t.Errorf("%s %s was sent to the upstream %d times; resolver.arpa must be answered locally", q.target, dns.TypeToString[q.qtype], len(seen))
+		}
+	}
+}
+
+// A forward zone or stub zone at or below resolver.arpa is dropped. The
+// resolver answers that zone itself (RFC 9462), so such a zone is never used,
+// and in the table the probes of the forward upstreams would still send its
+// SOA question to the upstream. A "zone: ." forward stays: its probe asks for
+// the root's SOA. A reload refuses a config with one, as it refuses any config
+// the start would drop part of.
+func TestResolverArpaForwardAndStubZonesAreDropped(t *testing.T) {
+	addr, port, logr, stop := startTestUpstream(t)
+	defer stop()
+
+	forwards, diags := BuildForwards([]ForwardConf{
+		fwdConf("resolver.arpa", addr, port),
+		fwdConf("_dns.Resolver.ARPA.", addr, port),
+		fwdConf(".", addr, port),
+	})
+	if len(forwards) != 1 || forwards[0].Zone != "." {
+		t.Fatalf("forward table %v, want the root alone", forwards)
+	}
+	if len(diags) != 2 {
+		t.Fatalf("diags %v, want one for each zone in resolver.arpa", diags)
+	}
+	for _, d := range diags {
+		if !d.Dropped || !InResolverArpa(d.Zone) || !strings.Contains(d.String(), "RFC 9462") {
+			t.Errorf("diag %+v (%s): want a dropped resolver.arpa zone", d, d)
+		}
+	}
+
+	imr := newForwardTestImr(t, []ForwardConf{fwdConf(".", addr, port)})
+	imr.setZoneTable(forwards, nil, nil)
+	imr.ProbeForwardUpstreams(context.Background())
+	if _, err := imr.ProbeForwardUpstreamsReport(context.Background(), ""); err != nil {
+		t.Fatalf("ProbeForwardUpstreamsReport: %v", err)
+	}
+	logr.mu.Lock()
+	for _, q := range logr.queries {
+		if InResolverArpa(q.Qname) {
+			t.Errorf("the upstream was asked %s %s", q.Qname, dns.TypeToString[q.Qtype])
+		}
+	}
+	logr.mu.Unlock()
+	if len(logr.find(".", dns.TypeSOA)) == 0 {
+		t.Error("the root forward's upstream was not probed")
+	}
+
+	zones, fps, servers := canonicalStubs(imr.lgImr(), []StubConf{
+		stubConf("resolver.arpa.", "ns.example.", "192.0.2.1"),
+		stubConf("x.resolver.arpa", "ns.example.", "192.0.2.1"),
+		stubConf("stub.example.", "ns.example.", "192.0.2.1"),
+	})
+	if len(zones) != 1 || zones[0] != "stub.example." || len(fps) != 1 || len(servers) != 1 {
+		t.Errorf("stub zones %v (%d fingerprints, %d server lists), want stub.example. alone", zones, len(fps), len(servers))
+	}
+
+	r := newReloadTestImr(t)
+	if _, err := r.ReloadZones(nil, []ForwardConf{fwdConf("resolver.arpa.", addr, port)}); err == nil {
+		t.Error("ReloadZones took a forward zone for resolver.arpa")
+	}
+	if _, err := r.ReloadZones([]StubConf{stubConf("resolver.arpa.", "ns.example.", "192.0.2.1")}, nil); err != nil {
+		t.Errorf("ReloadZones with a stub zone for resolver.arpa: %v", err)
+	}
+	if got := r.StubZones(); len(got) != 0 {
+		t.Errorf("stub zones after the reload: %v, want none", got)
+	}
+}
+
 func ddrTestListeners() []DDRListener {
 	ap := netip.MustParseAddrPort
 	return []DDRListener{
@@ -82,21 +210,23 @@ func ddrTestListeners() []DDRListener {
 	}
 }
 
-// One record per transport and port, the port always stated: DoQ first, then
-// DoT, then DoH with its path as the dohpath template. The hints are the
-// addresses each is bound on: a wildcard gives none, an IPv4-mapped address is
-// an IPv4 hint, loopback is left out beside a reachable address, and Do53 is
-// not listed.
+// One record per transport and port: DoQ first, then DoT, then DoH with its
+// path as the dohpath template. The port is stated only when it is not the
+// transport's default (853 for DoT and DoQ, 443 for DoH): a client that does
+// not support the port key ignores a record that has one (RFC 9461 section
+// 4.2). The hints are the addresses each is bound on: a wildcard gives none,
+// an IPv4-mapped address is an IPv4 hint, loopback is left out beside a
+// reachable address, and Do53 is not listed.
 func TestDDRRecordsLayout(t *testing.T) {
 	var got []string
 	for _, rec := range ddrRecords("imr.example.net.", ddrTestListeners()) {
 		got = append(got, rec.RR(ddrOwner, ddrTTL).String())
 	}
 	want := []string{
-		"_dns.resolver.arpa.\t300\tIN\tSVCB\t1 imr.example.net. alpn=\"doq\" port=\"853\" ipv4hint=\"192.0.2.53\"",
-		"_dns.resolver.arpa.\t300\tIN\tSVCB\t2 imr.example.net. alpn=\"dot\" port=\"853\" ipv4hint=\"192.0.2.53\" ipv6hint=\"2001:db8::53\"",
+		"_dns.resolver.arpa.\t300\tIN\tSVCB\t1 imr.example.net. alpn=\"doq\" ipv4hint=\"192.0.2.53\"",
+		"_dns.resolver.arpa.\t300\tIN\tSVCB\t2 imr.example.net. alpn=\"dot\" ipv4hint=\"192.0.2.53\" ipv6hint=\"2001:db8::53\"",
 		"_dns.resolver.arpa.\t300\tIN\tSVCB\t2 imr.example.net. alpn=\"dot\" port=\"8853\"",
-		"_dns.resolver.arpa.\t300\tIN\tSVCB\t3 imr.example.net. alpn=\"h2\" port=\"443\" ipv4hint=\"192.0.2.53\" dohpath=\"/q{?dns}\"",
+		"_dns.resolver.arpa.\t300\tIN\tSVCB\t3 imr.example.net. alpn=\"h2\" ipv4hint=\"192.0.2.53\" dohpath=\"/q{?dns}\"",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("records\n got %s\nwant %s", strings.Join(got, "\n     "), strings.Join(want, "\n     "))
@@ -144,9 +274,26 @@ func TestDDRTargetNameValidate(t *testing.T) {
 		{"resolver.arpa, any case", "Resolver.ARPA.", false},
 		{"the DDR owner", "_dns.resolver.arpa.", false},
 		{"below resolver.arpa", "dot.resolver.arpa", false},
+		{"a single label", "imr", true},
+		{"digits and hyphens", "dns-1.example.net", true},
 		{"an IPv4 address", "192.0.2.53", false},
 		{"an IPv6 address", "2001:db8::53", false},
+		{"an IPv6 address in brackets", "[2001:db8::1]", false},
+		{"an IPv6 address with a zone", "fe80::1%en0", false},
+		{"an address and a port", "192.0.2.53:853", false},
+		{"an IPv6 address and a port", "[2001:db8::1]:853", false},
 		{"not a name", "imr..example.net", false},
+		{"a name and a port", "imr.example.net:853", false},
+		{"a URL", "https://imr.example.net/", false},
+		{"a path", "imr.example.net/dns-query", false},
+		{"a space", "imr example.net", false},
+		{"a wildcard", "*.example.net", false},
+		{"a trailing comma", "imr.example.net,", false},
+		{"an underscore", "_dns.example.net", false},
+		{"a leading hyphen", "-imr.example.net", false},
+		{"a trailing hyphen", "imr-.example.net", false},
+		{"a label over 63 octets", strings.Repeat("a", 64) + ".example.net", false},
+		{"over 253 octets", strings.Repeat(strings.Repeat("a", 63)+".", 4) + "net", false},
 	} {
 		err := DDRConf{TargetName: tc.target}.Validate()
 		if (err == nil) != tc.ok {
@@ -301,9 +448,11 @@ func TestDDROff(t *testing.T) {
 // the DDR client in tdns-traffic (johanix/tdns-apps, lib/traffic/discover.go,
 // svcbEndpoints), which reads this answer: ServiceMode records owned by
 // _dns.resolver.arpa., no mandatory key, an alpn of dot, doq or h2, h2 with a
-// dohpath, a port; and the RFC 9462 section 4 rule on the TargetName, which
-// must be neither "." nor resolver.arpa. The target's A goes in the
-// additional section, where that client takes its addresses from.
+// dohpath, and the port, when none is stated, the transport's default (853
+// for DoT and DoQ, 443 for DoH; RFC 9461 section 4.2); and the RFC 9462
+// section 4 rule on the TargetName, which must be neither "." nor
+// resolver.arpa. The target's A goes in the additional section, where that
+// client takes its addresses from.
 func TestDDRAnswerOnTheWire(t *testing.T) {
 	imr := ddrTestImr(t)
 	imr.Cache.Set("imr.example.net.", dns.TypeA, &cache.CachedRRset{
@@ -325,6 +474,7 @@ func TestDDRAnswerOnTheWire(t *testing.T) {
 	}
 
 	kinds := map[string]bool{}
+	var endpoints []string
 	for _, rr := range got.Answer {
 		sv, ok := rr.(*dns.SVCB)
 		if !ok || sv.Hdr.Name != ddrOwner || sv.Priority == 0 {
@@ -348,9 +498,17 @@ func TestDDRAnswerOnTheWire(t *testing.T) {
 				path = v.Template
 			}
 		}
-		if len(alpn) != 1 || port == 0 {
-			t.Fatalf("%v: alpn %v port %d; want one alpn and a port", sv, alpn, port)
+		if len(alpn) != 1 {
+			t.Fatalf("%v: alpn %v; want one alpn", sv, alpn)
 		}
+		def := map[string]uint16{"dot": 853, "doq": 853, "h2": 443}[alpn[0]]
+		switch port {
+		case def:
+			t.Errorf("%v: the default port %d stated", sv, port)
+		case 0:
+			port = def
+		}
+		endpoints = append(endpoints, fmt.Sprintf("%s/%d", alpn[0], port))
 		switch alpn[0] {
 		case "dot", "doq":
 		case "h2":
@@ -364,6 +522,9 @@ func TestDDRAnswerOnTheWire(t *testing.T) {
 	}
 	if len(kinds) != 3 {
 		t.Errorf("transports offered %v, want dot, doq and h2", kinds)
+	}
+	if got, want := strings.Join(endpoints, " "), "doq/853 dot/853 dot/8853 h2/443"; got != want {
+		t.Errorf("endpoints %s, want %s", got, want)
 	}
 	var addrs int
 	for _, rr := range got.Extra {
