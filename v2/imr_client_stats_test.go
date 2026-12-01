@@ -6,6 +6,7 @@ package tdns
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/johanix/tdns/v2/edns0"
@@ -229,6 +230,80 @@ func TestImrClientStatsAPI(t *testing.T) {
 	}
 	if len(rep.Rows) != 1 || rep.Rows[0].Client != "192.0.2.1" || rep.Clients != 2 {
 		t.Errorf("report %+v, want only 192.0.2.1 of the two held", rep)
+	}
+}
+
+// tdns-imr's API serves while the resolver primes, and reads the counters
+// through Globals.ImrEngine, which InitImrEngine sets before the priming. So
+// the counters exist from then on: an imr-client-stats call during the
+// priming gets them, not "counters are off", and the listeners count into
+// those same counters. A reader that nothing orders against the start, as the
+// API's and the shell's are not, lets -race report a later write to them.
+func TestImrClientStatsExistWhileTheResolverPrimes(t *testing.T) {
+	restoreProcessWideTuning(t)
+	prevGlobal, prevType := Globals.ImrEngine, Globals.App.Type
+	t.Cleanup(func() { Globals.ImrEngine, Globals.App.Type = prevGlobal, prevType })
+	Globals.App.Type = AppTypeImr
+
+	addr, port, _, stopUp := startTestUpstream(t)
+	defer stopUp()
+	conf := &Config{}
+	conf.Internal.ServerErrors = NewServerErrorRegistry()
+	conf.Internal.ImrReady = NewImrReadiness()
+	conf.Listeners.Addresses = []string{"127.0.0.1:0"}
+	conf.Listeners.Transports = []string{"do53"}
+	conf.Imr.ClientStats.Enabled = true
+	conf.Imr.Forward = rootForward(addr, port)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := conf.InitImrEngine(ctx); err != nil {
+		t.Fatalf("InitImrEngine: %v", err)
+	}
+	imr := conf.Internal.ImrEngine
+
+	body, _ := json.Marshal(ImrMgmtPost{Command: "imr-client-stats"})
+	rec := httptest.NewRecorder()
+	conf.APIimr()(rec, httptest.NewRequest(http.MethodPost, "/imr", bytes.NewReader(body)))
+	var resp ImrMgmtResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v (%s)", err, rec.Body.String())
+	}
+	if resp.Error {
+		t.Errorf("imr-client-stats while the resolver primes: %q; want the counters", resp.ErrorMsg)
+	}
+	counters := imr.ClientStats
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			if cs := imr.ClientStats; cs != nil {
+				cs.Snapshot(nil, false)
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Microsecond):
+			}
+		}
+	}()
+
+	listening := make(chan struct{})
+	go conf.startImr(ctx, imr, func(ctx context.Context) {
+		imr.StartImrEngineListeners(ctx, conf)
+		close(listening)
+	})
+	select {
+	case <-listening:
+	case <-time.After(10 * time.Second):
+		close(stop)
+		t.Fatal("the resolver was not primed and listening")
+	}
+	close(stop)
+	<-stopped
+	if imr.ClientStats == nil || imr.ClientStats != counters {
+		t.Error("the listeners count into other counters than the ones the API reported")
 	}
 }
 

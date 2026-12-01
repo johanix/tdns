@@ -78,6 +78,8 @@ type Imr struct {
 	// PrimedVia and PrimedAt record how and when the cache was primed
 	// ("hints+fetch" at start-up, or how RefreshRoot re-primed it), for the
 	// config-status report. A resolver whose root is forwarded is not primed.
+	// Written through notePrimed and read under primingMu: RefreshRoot
+	// re-primes while the status is read.
 	PrimedVia string
 	PrimedAt  time.Time
 	// rootWake wakes RefreshRoot when a reload changes whether "." is
@@ -135,7 +137,8 @@ type Imr struct {
 	// resolver is Ready (WaitReady). Nil in an Imr built by hand.
 	stopped chan struct{}
 	// primingErr is the error of the last failed priming attempt while the
-	// resolver is not ready (PrimingError), under primingMu.
+	// resolver is not ready (PrimingError), under primingMu, which guards
+	// PrimedVia and PrimedAt too.
 	primingMu  sync.Mutex
 	primingErr error
 	// logger and lookupLogger are Options.Logger and Options.LookupLogger;
@@ -479,8 +482,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 		}
 		lg.Warn("imrengine.testing.priming is false: seeded from the root hints without priming;" +
 			" a test-harness switch, not for production")
-		imr.PrimedVia = "hints only (testing.priming: false)"
-		imr.PrimedAt = time.Now()
+		imr.notePrimed("hints only (testing.priming: false)", time.Now())
 		imr.markReady()
 	}
 
@@ -671,9 +673,15 @@ func (imr *Imr) primeFromHints(ctx context.Context) error {
 		return fmt.Errorf("failed to initialize RecursorCache w/ root hints: %v", err)
 	}
 	imr.Cache.SetPrimed(true)
-	imr.PrimedVia = "hints+fetch"
-	imr.PrimedAt = time.Now()
+	imr.notePrimed("hints+fetch", time.Now())
 	return nil
+}
+
+// notePrimed records how and when the cache was primed, under primingMu.
+func (imr *Imr) notePrimed(via string, at time.Time) {
+	imr.primingMu.Lock()
+	defer imr.primingMu.Unlock()
+	imr.PrimedVia, imr.PrimedAt = via, at
 }
 
 // closedReady is what Ready returns for an Imr built by hand, not by New:
@@ -937,15 +945,45 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 		Msg:       "ImrEngine: request to look up a RRset",
 	}
 
+	// hit is the entry the response was read from: a cache hit, or the one
+	// the walk stored for a fresh answer (validateResponse).
+	var hit *cache.CachedRRset
+
 	// validateResponse attempts DNSSEC validation of the response RRset.
 	validateResponse := func() {
 		if resp.RRset == nil || len(resp.RRset.RRs) == 0 {
 			return
 		}
+		// The entry under the question that holds this answer, whether the
+		// walk just stored it (handleAnswer) or it is the cache hit, carries
+		// its verdict: it stands unless it says "could not tell yet"
+		// (ValidationState.Reusable). freshEntry, not Get: an answer with
+		// TTL 0 is stored already expired, and the validator's Get dropped it
+		// and validated the answer again.
+		if c := imr.freshEntry(qname, qtype); c != nil && c.RRset == resp.RRset && core.EqualNames(c.RRset.Name, qname) {
+			hit = c
+			if c.State.Reusable() {
+				resp.setVerdict(c.State)
+				return
+			}
+		}
+		// An answer owned by another name was reached through a CNAME chain
+		// from qname, and is no better than its weakest link (chainVerdict).
+		// The chain is read before the answer is validated: the validator's
+		// Get drops data with TTL 0, stored already expired, from the end of
+		// the chain.
+		chained := !core.EqualNames(resp.RRset.Name, qname)
+		linkState := cache.ValidationStateSecure
+		if chained {
+			linkState = imr.chainVerdict(ctx, qname, qtype, cache.ContextAnswer, resp.RRset.Name, linkState)
+		}
 		vstate, err := imr.Cache.ValidateRRset(ctx, resp.RRset)
 		if err != nil {
 			imr.lgImr().Debug("ImrQuery: DNSSEC validation failed", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
 			return
+		}
+		if chained {
+			vstate = weakerVerdict(vstate, linkState)
 		}
 		resp.setVerdict(vstate)
 	}
@@ -967,6 +1005,11 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 			if l := imr.Cache.Peek(qname, dns.TypeCNAME); l != nil && l.Context == cache.ContextAnswer {
 				state = l.State
 			}
+		} else {
+			// Nothing under <qname, qtype>: a denial at the end of a CNAME
+			// chain from qname. Its verdict and the links' make the
+			// answer's (chainVerdict).
+			state = imr.chainVerdict(ctx, qname, qtype, kind, "", state)
 		}
 		resp.denied(kind, state)
 	}
@@ -976,7 +1019,6 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 	// shorten its life to its signatures' (lookupEntry). Peek, not Get: an
 	// entry with TTL 0 is stored already expired and still says when.
 	started := cache.Now()
-	var hit *cache.CachedRRset
 	// The CNAME links followed from qname are recorded as the lookup follows
 	// them (recordChainLink), and the response carries the first to expire.
 	ctx, chain := withChainRecorder(ctx, qname)
@@ -1352,7 +1394,22 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 	// The SERVFAIL paths above stay status-less on purpose -- there the EDE is
 	// the signal, and there is no transport whose privacy could be reported.
 	if context == cache.ContextNXDOMAIN || context == cache.ContextNoErrNoAns {
-		imr.writeDenial(w, r, m, imr.freshDenial(qname, qtype, context), msgoptions, privacyStatusFor(transport))
+		// handleNegative has just cached this denial, and the entry is read
+		// back once (freshDenial) and handed to the one denial writer. A read
+		// back that misses has no verdict: below a trust anchor it is SERVFAIL
+		// with EDE 5 (freshDenialServfail), since nothing says the zone is
+		// unsigned. Elsewhere, and with CD, it is the bare rcode of the kind
+		// fetched, with no proof and no verdict beside it (bareDenial), and
+		// nothing of the client's own query.
+		c := imr.freshDenial(qname, qtype, context)
+		if c == nil {
+			if servfail, ede := imr.freshDenialServfail(qname, nil, msgoptions); servfail {
+				writeServfail(w, r, m, ede, "", false)
+				return
+			}
+			c = bareDenial(qname, qtype, context)
+		}
+		imr.writeDenial(w, r, m, c, msgoptions, privacyStatusFor(transport))
 		return
 	}
 	// No data and no denial: the walk ends in one or the other, or in an
@@ -1373,18 +1430,37 @@ func (imr *Imr) freshEntry(name string, t uint16) *cache.CachedRRset {
 	return c
 }
 
-// freshDenial is the entry for the denial of <qname, qtype> of kind that the
-// query being answered has just stored (handleNegative) or read, through
-// freshEntry: a denial whose SOA has TTL 0 is stored already expired, and is
-// still the answer to the query that fetched it. An entry gone since, or one
-// that is not a denial of kind -- an answer or the other denial, stored by
-// another query since, which says nothing about the denial this one fetched --
-// stands in as the bare rcode of kind, with no proof and no verdict beside it.
-// Nothing of the client's own query is served in its place.
+// freshDenial reads back, through freshEntry, the denial of kind for <qname,
+// qtype> that the query being answered has just stored (handleNegative) or
+// read: a denial whose SOA has TTL 0 is stored already expired, and is still
+// the answer to the query that fetched it. It is nil when the entry is gone,
+// or is not a denial of that kind -- an answer or the other denial, stored by
+// another query since, which says nothing about the denial this one fetched.
+//
+// The read can miss. A denial with TTL 0 is stored already expired, and a
+// concurrent query's Get for the same name drops it. In a full cache a
+// concurrent query's new entry evicts the entry that expires first, which can
+// be this one, whatever its TTL. The caller decides what a miss is served as
+// (freshDenialServfail, bareDenial).
 func (imr *Imr) freshDenial(qname string, qtype uint16, kind cache.CacheContext) *cache.CachedRRset {
+	if testHookFreshDenial != nil {
+		testHookFreshDenial(qname, qtype)
+	}
 	if c := imr.freshEntry(qname, qtype); c != nil && c.Context == kind {
 		return c
 	}
+	return nil
+}
+
+// testHookFreshDenial, when set, runs in freshDenial before the denial is
+// read back. A test removes or replaces the entry there, in the window in
+// which another query's Get or store can.
+var testHookFreshDenial func(qname string, qtype uint16)
+
+// bareDenial stands in for a fresh denial of kind that could not be read back
+// where freshDenialServfail lets it be served: the bare rcode of kind, with no
+// proof and no verdict beside it.
+func bareDenial(qname string, qtype uint16, kind cache.CacheContext) *cache.CachedRRset {
 	rcode := uint8(dns.RcodeSuccess)
 	if kind == cache.ContextNXDOMAIN {
 		rcode = dns.RcodeNameError
@@ -1542,10 +1618,12 @@ func (imr *Imr) parseTrustAnchorsFromConfig(ic Config) (trustAnchors, error) {
 			// Not decided here: whether the root is the IANA root is a fact
 			// about the keys it serves, not about how the config reaches it.
 			// activateTrustAnchors fetches them and uses the compiled-in
-			// anchor if they match it (rootAnchorByProbe).
+			// anchor if a key among them matches it and signs the set with a
+			// signature valid now (rootAnchorByProbe).
 			imr.lgImr().Info("no trust anchor configured, and the root may not be the IANA root:"+
-				" the compiled-in IANA root anchor is used if the keys the root serves match it,"+
-				" which is checked once the root has been fetched", "reason", why)
+				" the compiled-in IANA root anchor is used if the root serves a key that matches it"+
+				" and signs its DNSKEY RRset with a signature valid now, which is checked once the root"+
+				" has been fetched", "reason", why)
 			return ta, nil
 		}
 		dss, keys, err := rootAnchorSource()
@@ -1743,6 +1821,12 @@ func (imr *Imr) validateNSRRsetForAnchor(ctx context.Context, anchorName string,
 		imr.lgImr().Warn("no NS RRset found for trust anchor zone", "zone", anchorName)
 		return
 	}
+	// An anchor name that is a CNAME is answered with the NS RRset at the end
+	// of its chain, owned by another name: that is not the zone's.
+	if !core.EqualNames(nsRRset.Name, anchorName) {
+		imr.lgImr().Warn("trust anchor zone name is a CNAME, its NS RRset not validated", "zone", anchorName, "owner", nsRRset.Name)
+		return
+	}
 	// Check if the NS RRset is already validated in cache (from IterativeDNSQuery)
 	nsCrr := imr.Cache.Get(anchorName, dns.TypeNS)
 	var nsVstate cache.ValidationState
@@ -1893,10 +1977,13 @@ func (imr *Imr) initializeImrTrustAnchors(ctx context.Context, ic Config) error 
 // activateTrustAnchors fetches and validates the DNSKEY RRset of each zone
 // with an anchor New loaded (processTrustAnchorZone), the root first. With no
 // anchor configured and a root that may not be the IANA root, the compiled-in
-// anchor is used, and installed here, if that root serves the IANA root's
-// keys (rootAnchorByProbe). A stub or a forward for "." that leads to a real
-// root is still the real root, and its keys are validated by the anchor like
-// any other.
+// anchor is used, and installed here, if that root serves a key that matches
+// it and signs its DNSKEY RRset with a signature valid now. Until then, lookups
+// run without it. rootAnchorByProbe tries again while the root cannot be
+// reached or its signature is outside its validity period, and stops for good
+// when no key matches or the signature does not verify. A stub or a forward
+// for "." that leads to a real root is still the real root, and its keys are
+// validated by the anchor like any other.
 //
 // One zone that fails does not stop the others: every anchor zone is Secure
 // from the moment it was loaded, and one whose DNSKEY RRset was not fetched

@@ -5,6 +5,7 @@ package imr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -174,6 +175,80 @@ func TestProbeCancellation(t *testing.T) {
 	}
 	if errs := imr.errorRegistry.List(); len(errs) != 0 {
 		t.Errorf("cancellation raised a server error: %+v", errs)
+	}
+}
+
+// probeUpstreamAt probes, under ctx, a forward upstream at addr and port,
+// through a Do53 client built with opts, and returns the upstream's
+// reachability state afterwards and the probe's error.
+func probeUpstreamAt(t *testing.T, ctx context.Context, addr string, port uint16, opts ...core.DNSClientOption) (bool, uint64, error) {
+	t.Helper()
+	imr := newForwardTestImr(t, []ForwardConf{
+		{Zone: "fwd.example.", Upstreams: []UpstreamConf{{Addr: addr, Port: port}}},
+	})
+	up := imr.ForwardZones()[0].Upstreams[0]
+	up.Client = core.NewDNSClient(core.TransportDo53, up.Port, nil, opts...)
+	_, err := imr.probeForwardUpstream(ctx, "fwd.example.", up)
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	return up.failing, up.failures, err
+}
+
+// probeBlackholedUpstream is probeUpstreamAt against an upstream that takes
+// queries and never answers.
+func probeBlackholedUpstream(t *testing.T, ctx context.Context, opts ...core.DNSClientOption) (bool, uint64, error) {
+	t.Helper()
+	bh, bhPort, stopBH := startBlackholeUpstream(t)
+	defer stopBH()
+	return probeUpstreamAt(t, ctx, bh, bhPort, opts...)
+}
+
+// A probe the caller's deadline ended is abandoned, not failed, though the
+// context's timer may not have fired when the exchange returns: a read given
+// the same deadline can time out first. Recorded, it marked a healthy upstream
+// failing. pastDeadlineCtx holds that moment still: its deadline passes
+// during the exchange and its Err() stays nil.
+func TestProbeEndedByTheDeadlineIsNotAFailure(t *testing.T) {
+	ctx := pastDeadlineCtx{context.Background(), time.Now().Add(100 * time.Millisecond)}
+	failing, failures, err := probeBlackholedUpstream(t, ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("probe ended by the deadline returned %v, want the deadline", err)
+	}
+	if failing || failures != 0 {
+		t.Errorf("probe ended by the deadline recorded as upstream failure: failing=%v failures=%d", failing, failures)
+	}
+}
+
+// The client's own timeout, well inside the caller's deadline, is an upstream
+// that did not answer in time, and the probe records it as a failure.
+func TestProbeClientTimeoutIsAFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	failing, failures, err := probeBlackholedUpstream(t, ctx, core.WithTimeout(100*time.Millisecond), core.WithDisableFallback())
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("probe the client's timeout ended returned %v, want a transport error", err)
+	}
+	if !failing || failures != 1 {
+		t.Errorf("probe the client's timeout ended: failing=%v failures=%d, want true/1", failing, failures)
+	}
+}
+
+// A UDP leg that the client's own timeout ended while the caller still waited
+// is the upstream's failure, though the caller's deadline then cut short the
+// TCP fallback after it. Read as abandoned, an upstream that never answers
+// was not recorded when the deadline fell in its TCP leg.
+func TestProbeUDPTimeoutBeforeTheDeadlineIsAFailure(t *testing.T) {
+	ctx := newExpiringCtx()
+	addr, port := startUDPBlackholeTCPUpstream(t, ctx.expire)
+	failing, failures, err := probeUpstreamAt(t, ctx, addr, port, core.WithTimeout(100*time.Millisecond))
+	if ctx.Err() == nil {
+		t.Fatalf("the TCP fallback never reached the upstream: %v", err)
+	}
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Errorf("probe whose UDP leg timed out before the deadline returned %v, want the UDP error", err)
+	}
+	if !failing || failures != 1 {
+		t.Errorf("probe whose UDP leg timed out before the deadline: failing=%v failures=%d, want true/1", failing, failures)
 	}
 }
 

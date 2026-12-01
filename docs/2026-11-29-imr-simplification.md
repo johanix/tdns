@@ -483,3 +483,18 @@ anchor key only through that promotion. If the §5 item that drops it is
 ever accepted, the fallback needs another way to see that an activation
 has completed. Otherwise every child of a stub or forward stays
 Indeterminate.
+
+**Main merged in, with #1223** (the merge of main 5204f0c8). #1223's
+fixes now hold on this branch too, written with this branch's names, as
+#1223's PR body describes. They settle the first five items in §8: the
+`Query`/`QueryFresh` chain verdict, backoff for a deadline-ended
+exchange, the races, the reload drops, and the TTL-0 answer through
+`Query`. The empty non-authoritative NOERROR and the discovery trackers
+still wait for rulings. The embedded-referral item was already
+superseded on 2026-11-30 (`c7cfdcf2`).
+
+One entry above changes with it. The 2026-11-30 note on `df8c300f` says
+that an entry of the other kind stands in as the bare rcode fetched.
+That now holds only when no trust anchor is at or above the name. Below
+a trust anchor, a read-back that misses or finds an entry of the other
+kind is SERVFAIL with EDE 5, unless CD is set (#1223, `1ec0cebc`).

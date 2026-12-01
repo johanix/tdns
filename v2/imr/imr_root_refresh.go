@@ -126,15 +126,15 @@ func (imr *Imr) primeRoot(ctx context.Context, hintsfile string,
 		imr.lgImr().Error("RefreshRoot: priming from hints failed", "err", err)
 		return
 	}
-	imr.PrimedVia = "hints (the root forward was removed)"
-	imr.PrimedAt = time.Now()
+	primedAt := time.Now()
+	imr.notePrimed("hints (the root forward was removed)", primedAt)
 	servers, _ := imr.Cache.ServerMapCopy(".")
 	if _, err := query(ctx, servers); err != nil {
 		imr.lgImr().Warn("RefreshRoot: the live . NS fetch failed; the root NS is the hints' until its first refresh",
 			"err", err)
 		return
 	}
-	imr.PrimedVia = "hints+fetch (the root forward was removed)"
+	imr.notePrimed("hints+fetch (the root forward was removed)", primedAt)
 }
 
 // rootWakeCh is the channel that wakes RefreshRoot, made on first use.
@@ -169,8 +169,7 @@ func (imr *Imr) rootRefreshPass(ctx context.Context, hintsfile string,
 			imr.lgImr().Error("RefreshRoot: re-priming from hints failed", "err", err)
 			return rootRefreshRetry
 		}
-		imr.PrimedVia = "hints (re-primed after expiry)"
-		imr.PrimedAt = time.Now()
+		imr.notePrimed("hints (re-primed after expiry)", time.Now())
 		imr.lgImr().Info("RefreshRoot: re-primed from hints; the next refresh" +
 			" will upgrade to the live roots")
 		return 0

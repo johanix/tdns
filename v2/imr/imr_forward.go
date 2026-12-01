@@ -7,6 +7,7 @@ package imr
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log"
 	"log/slog"
@@ -56,6 +57,9 @@ type ForwardUpstream struct {
 	TLSServerName string
 	Label         string // "addr:port/transport", for logs and hooks
 	Client        core.DNSClienter
+	// caPool is the client's ca-file pool (nil: no ca-file), kept as
+	// TLSServerName is. LoadCAPool gives a new or rewritten file a new pool.
+	caPool *x509.CertPool
 
 	// Reachability state, fed by the startup probe and by live queries.
 	// "Reachable" means a DNS response arrived, whatever its rcode; only
@@ -439,6 +443,7 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 	}
 
 	var tlsConfig *tls.Config
+	var caPool *x509.CertPool
 	if core.IsEncryptedTransport(transport) {
 		tlsConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -464,6 +469,7 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 				return nil, fmt.Errorf("forward zone %s: upstream %s: %v", zone, u.Addr, err)
 			}
 			tlsConfig.RootCAs = pool
+			caPool = pool
 		}
 		if transport == core.TransportDoQ {
 			// NewDNSClient only fills these when handed a nil config.
@@ -482,6 +488,7 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 		TLSServerName: u.TLSServerName,
 		Label:         fmt.Sprintf("%s/%s", net.JoinHostPort(u.Addr, port), core.TransportToString[transport]),
 		Client:        core.NewDNSClient(transport, port, tlsConfig, core.WithLogger(lg)),
+		caPool:        caPool,
 	}, nil
 }
 
@@ -842,7 +849,7 @@ func (imr *Imr) forwardQuery(ctx context.Context, qname string, qtype uint16, fz
 		// full client timeout before the second was even tried. The bounded
 		// attemptCtx is what makes that cancellation happen on schedule
 		// rather than only when the caller gives up (#470).
-		r, _, err := core.ExchangeCtx(attemptCtx, up.Client, m, up.Addr, imr.Debug)
+		r, _, xres, err := core.ExchangeCtxWithResult(attemptCtx, up.Client, m, up.Addr, imr.Debug)
 		// Truncated by its own slice, with the caller still waiting: the
 		// upstream ran out of TIME, it did not fail. Told from the clock as
 		// well as from Err(): the exchange's read deadline is the slice's end,
@@ -858,11 +865,16 @@ func (imr *Imr) forwardQuery(ctx context.Context, qname string, qtype uint16, fz
 		attemptDone := ctxEnded(attemptCtx, now)
 		callerDone := ctxEnded(ctx, now)
 		truncated := attemptDone && !callerDone
+		// A UDP leg that failed while the attempt was live is the upstream's
+		// failure, though the slice or the caller's deadline then cut short
+		// the TCP fallback after it: neither a slice timeout nor an abandoned
+		// attempt, as in probeForwardUpstream and tryServer.
+		failedLive := xres.FailedBeforeCtxEnded
 		cancelAttempt()
 		if err == nil && r == nil {
 			err = fmt.Errorf("nil response from upstream %s", up.Label)
 		}
-		if err != nil && truncated {
+		if err != nil && truncated && !failedLive {
 			starved++
 			lastErr = fmt.Errorf("upstream %s did not answer within its %v of the budget",
 				up.Label, slice.Round(time.Millisecond))
@@ -879,7 +891,7 @@ func (imr *Imr) forwardQuery(ctx context.Context, qname string, qtype uint16, fz
 			}
 			continue
 		}
-		if cerr := ctx.Err(); err != nil && (cerr != nil || callerDone) {
+		if cerr := ctx.Err(); err != nil && !failedLive && (cerr != nil || callerDone) {
 			// Abandoned, not failed. The ctx.Done() check at the top of the
 			// loop stops us between upstreams; this one is needed because a
 			// cancel now reaches the exchange itself, and recording it would
@@ -1099,9 +1111,11 @@ func (imr *Imr) ProbeForwardUpstreams(ctx context.Context) {
 // handleNegative just cached, the same way acceptForwardedAnswer does for
 // positives: AD=1 -> Secure, else Insecure. handleNegative's own local
 // validation of the denial is overridden — under trust-ad the upstream's
-// verdict IS the product, for negatives no less than for positives.
+// verdict IS the product, for negatives no less than for positives. The entry
+// is read with freshEntry, not Get: a denial with TTL 0 is stored already
+// expired, and Get would drop it with the verdict.
 func (imr *Imr) applyTrustADToNegative(qname string, qtype uint16, ad bool) {
-	crrset := imr.Cache.Get(qname, qtype)
+	crrset := imr.freshEntry(qname, qtype)
 	if crrset == nil {
 		return
 	}

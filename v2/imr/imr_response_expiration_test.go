@@ -5,6 +5,10 @@ package imr
 
 import (
 	"context"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -86,6 +90,100 @@ func TestImrResponseExpirationOfADenial(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// validationCounter counts the RRsets of one owner and type that a cache's
+// validator starts on, from what it writes to its debug logger.
+type validationCounter struct {
+	mu     sync.Mutex
+	marker string
+	n      int
+}
+
+func (c *validationCounter) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.n += strings.Count(string(p), c.marker)
+	return len(p), nil
+}
+
+func (c *validationCounter) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+
+// An answer with TTL 0 is stored already expired, and is still the answer to
+// the query that fetched it: the response says when its entry expired, the
+// moment it was stored, so a caller that keeps it knows to ask again. Query
+// read the verdict back through the validator, whose Get dropped that entry:
+// the answer was validated a second time and came back with no Expiration. A
+// verdict the walk reached stands; one that says "could not tell yet" (no
+// trust anchor) is asked again, and the response still says when.
+func TestImrResponseExpirationOfATTL0Answer(t *testing.T) {
+	const zone = "zeroans.example."
+	const qname = "www." + zone
+	key := newRefKey(t, zone)
+	txt := &dns.TXT{Hdr: dns.RR_Header{Name: qname, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 0}, Txt: []string{"x"}}
+	signed := key.sign(t, txt)
+	for _, tc := range []struct {
+		name   string
+		zone   cache.ValidationState // the zone's state; Secure under its own key as a trust anchor
+		want   cache.ValidationState
+		once   bool // the walk's verdict stands: the answer is validated once
+		answer []dns.RR
+	}{
+		{"signed zone", cache.ValidationStateSecure, cache.ValidationStateSecure, true, signed},
+		{"unsigned zone", cache.ValidationStateInsecure, cache.ValidationStateInsecure, true, []dns.RR{txt}},
+		{"no trust anchor", 0, cache.ValidationStateIndeterminate, false, []dns.RR{txt}},
+	} {
+		for _, fresh := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fresh=%v", tc.name, fresh), func(t *testing.T) {
+				port, stop := startAnswerDouble(t, zone, dns.TypeTXT, tc.answer)
+				t.Cleanup(stop)
+				imr := denialTestImr(t, zone, port)
+				imr.Cache.DnskeyCache = cache.NewDnskeyCache()
+				if tc.zone == cache.ValidationStateSecure {
+					imr.Cache.DnskeyCache.Set(zone, key.key.KeyTag(), &cache.CachedDnskeyRRset{Name: zone,
+						Keyid: key.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure,
+						Dnskey: *key.key, Expiration: time.Now().Add(time.Hour)})
+				}
+				if tc.zone != 0 {
+					imr.Cache.ZoneMap.Set(zone, &cache.Zone{ZoneName: zone, State: tc.zone})
+				}
+				validations := &validationCounter{marker: fmt.Sprintf("ValidateRRset: start: owner=%q type=TXT", qname)}
+				imr.Cache.DebugLogger = log.New(validations, "", 0)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				before := time.Now()
+				var resp *Response
+				var err error
+				if fresh {
+					resp, err = imr.QueryFresh(ctx, qname, dns.TypeTXT, dns.ClassINET)
+				} else {
+					resp, err = imr.Query(ctx, qname, dns.TypeTXT, dns.ClassINET)
+				}
+				after := time.Now()
+				if err != nil || resp == nil || resp.Error || resp.RRset == nil {
+					t.Fatalf("err=%v resp=%+v", err, resp)
+				}
+				if resp.Expiration.IsZero() {
+					t.Errorf("a TTL-0 answer came back with no Expiration")
+				} else if resp.Expiration.Before(before) || resp.Expiration.After(after) {
+					t.Errorf("Expiration %v, want when the answer was stored (TTL 0), between %v and %v",
+						resp.Expiration, before, after)
+				}
+				if resp.ValidationState != tc.want || resp.Validated != (tc.want == cache.ValidationStateSecure) {
+					t.Errorf("verdict %s (Validated %v), want %s", cache.ValidationStateToString[resp.ValidationState],
+						resp.Validated, cache.ValidationStateToString[tc.want])
+				}
+				if n := validations.count(); tc.once && n != 1 {
+					t.Errorf("validated %d times, want once: the walk's verdict stands", n)
+				}
+			})
+		}
 	}
 }
 

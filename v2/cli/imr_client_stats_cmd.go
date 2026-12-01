@@ -65,7 +65,7 @@ client addresses, never query names.`,
 // role names the daemon the API call goes to.
 func runClientStats(ctx context.Context, role string) {
 	var rep tdns.ImrClientStatsReport
-	if imr := tdns.Globals.ImrEngine; imr != nil && imr.ClientStats != nil {
+	if imr := tdns.Globals.Imr(); imr != nil && imr.ClientStats != nil {
 		// In-process: the REPL has no reason to call its own API.
 		filter, err := tdns.ParseClientFilter(clientStatsClients)
 		if err != nil {

@@ -84,7 +84,7 @@ func remoteImr(t *testing.T) *tdns.Imr {
 	})
 	tdns.Globals.ApiClients = map[string]*tdns.ApiClient{}
 	for _, key := range []string{getClientKeyFromParent("imr"), getClientKeyFromParent("auth")} {
-		tdns.Globals.ApiClients[key] = tdns.NewClient(key, srv.URL+"/api/v1", "k", "X-API-Key", "insecure")
+		tdns.Globals.ApiClients[key] = tdns.NewClientWithOptions(key, srv.URL+"/api/v1", tdns.ClientOptions{Pins: []string{tdns.SPKISHA256(srv.Certificate())}})
 	}
 	tdns.Globals.App.Type = tdns.AppTypeCli
 	tdns.Globals.ImrEngine = imr

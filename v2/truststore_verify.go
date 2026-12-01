@@ -578,7 +578,7 @@ func childKeyAcceptable(verified, dnssecValidated bool, pol DelegationPolicy) bo
 
 func imrChildKeyVerifier(childZone, parentZone, keyRR string, pol DelegationPolicy) childKeyVerifier {
 	return func(ctx context.Context) (bool, bool, error) {
-		imr := Globals.ImrEngine
+		imr := Globals.Imr()
 		if imr == nil {
 			return false, false, errors.New("IMR engine not yet available")
 		}

@@ -559,17 +559,24 @@ func (imr *Imr) maybeQueryTLSA(ctx context.Context, base string) {
 				return
 			}
 			rr := resp.RRset
-			vstate := cache.ValidationStateNone
-			if len(rr.RRSIGs) > 0 {
-				vstate, err = imr.Cache.ValidateRRset(queryCtx, rr)
-				if err != nil {
+			// The verdict imrQuery gives, not one on rr alone: rr may be the
+			// end of a CNAME chain from owner, whose links count too. No
+			// verdict means the validation failed.
+			vstate := resp.ValidationState
+			if vstate == 0 {
+				if len(rr.RRSIGs) > 0 {
+					err = fmt.Errorf("TLSA RRset for %s did not validate", owner)
 					imr.lgImr().Warn("maybeQueryTLSA: failed to validate TLSA RRset", "err", err)
 					imr.TLSADiscovery.Fail(owner, err)
 					return
 				}
+				vstate = cache.ValidationStateNone
 			}
+			// Kept no longer than the first link of that chain to run out
+			// (Response.ChainExpiration; zero when there is no chain): the
+			// verdict holds only while the chain does.
 			baseHint := baseFromTLSAOwner(owner)
-			imr.Cache.StoreTLSAForServer(baseHint, owner, rr, vstate)
+			imr.Cache.StoreTLSAForServerUntil(baseHint, owner, rr, vstate, resp.ChainExpiration)
 			imr.TLSADiscovery.Succeed(owner)
 		}(owner)
 	}

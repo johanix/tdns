@@ -51,15 +51,22 @@ type KeystorePost struct {
 	// narrows an export; the Bulk*Keys carry the payload of an import. Force
 	// (above) turns import's create-if-absent into overwrite.
 	// KeyFormat selects how exported private keys are rendered: "pem"
-	// (default, PKCS#8 exactly as stored) or "bind". Rendering happens here,
-	// daemon-side, because only the daemon links the algorithm
-	// implementations -- see bind_export.go.
+	// (default, PKCS#8 exactly as stored), "bind" or "jwk". Rendering
+	// happens here, daemon-side, because only the daemon links the
+	// algorithm implementations -- see bind_export.go and jwk_export.go.
 	KeyFormat      string          `json:"keyformat,omitempty"`
 	SelectExact    []string        `json:"selectexact,omitempty"`
 	SelectSubtree  []string        `json:"selectsubtree,omitempty"`
 	BulkDnssecKeys []BulkDnssecKey `json:"bulkdnsseckeys,omitempty"`
 	BulkSig0Keys   []BulkSig0Key   `json:"bulksig0keys,omitempty"`
 	BulkTsigKeys   []BulkTsigKey   `json:"bulktsigkeys,omitempty"`
+	// SkipUnsupported: a bulk export in jwk format leaves out the keys that
+	// have no JWK form and lists them in BulkSkipped, instead of failing.
+	SkipUnsupported bool `json:"skipunsupported,omitempty"`
+	// JWK is a private DNSSEC or SIG(0) JWK for "add": the daemon parses
+	// it (jwk_import.go), checks it and stores it as PEM. KeyRR above may
+	// carry the key's RR from the .key file beside it.
+	JWK string `json:"jwk,omitempty"`
 }
 
 type TsigKeyInfo struct {
@@ -101,6 +108,9 @@ type KeystoreResponse struct {
 	BulkSig0Keys     []BulkSig0Key        `json:"bulksig0keys,omitempty"`
 	BulkTsigKeys     []BulkTsigKey        `json:"bulktsigkeys,omitempty"`
 	BulkDispositions []BulkKeyDisposition `json:"bulkdispositions,omitempty"`
+	// BulkSkipped lists the keys a jwk bulk export with SkipUnsupported
+	// left out.
+	BulkSkipped []BulkSkippedKey `json:"bulkskipped,omitempty"`
 	// BulkRepublishZones names the zones a DNSSEC bulk import actually changed.
 	// Like NeedsSigningKeysRepublish it is an instruction to the external-tx
 	// caller, not wire data — but plural, because one bulk import spans zones.
@@ -703,15 +713,8 @@ type ConfigResponse struct {
 	GuardrailZones       []ReloadGuardrailZone `json:"guardrailzones,omitempty"`     // per-zone would-strand findings (with GuardrailBlocked)
 	Imr                  *ImrStatus            `json:"imr,omitempty"`                // IMR priming + stub/forward state, when this daemon carries one
 	Proc                 *ProcStatus           `json:"proc,omitempty"`               // process resources (open fds, goroutines), for leak visibility (#443)
-	Access               *ApiAccessStatus      `json:"access,omitempty"`             // the network API's access policy as running, when apiserver.access-file is set
+	Access               *ApiAccessStatus      `json:"access,omitempty"`             // the network API's access policy as running: the access file, and its clients or why there are none
 	ConfigFile           string                `json:"configfile,omitempty"`         // the config file this daemon runs, absolute (every /config reply)
-	// ApiTCPStopped are the plaintext TCP API listeners an access file
-	// closed (it requires TLS). They stay closed until a restart, also once
-	// the access file is removed, so they are reported whether Access is
-	// set or not.
-	ApiTCPStopped []string `json:"apitcpstopped,omitempty"`
-	// ApiTCPStoppedBy is the access file that stopped them.
-	ApiTCPStoppedBy string `json:"apitcpstoppedby,omitempty"`
 	// ApiTCPNotStarted are the TCP API listeners the daemon did not start
 	// because it had no API certificate (it could not write the default
 	// pair), as its dispatcher decided at start; ApiTCPNoCert is that
@@ -719,8 +722,8 @@ type ConfigResponse struct {
 	ApiTCPNotStarted []string `json:"apitcpnotstarted,omitempty"`
 	ApiTCPNoCert     string   `json:"apitcpnocert,omitempty"`
 	// ApiTCPListening are the TCP API addresses that listen now: those the
-	// dispatcher bound and serves, less any an access file stopped or that
-	// stopped serving with an error since. The ApiServer line prints these.
+	// dispatcher bound and serves, less any that stopped serving with an
+	// error since. The ApiServer line prints these.
 	ApiTCPListening []string `json:"apitcplistening,omitempty"`
 	// ApiTCPFailed are the TCP API addresses the daemon could not listen on,
 	// each with why: the bind failed at start, or the server stopped with an
@@ -808,15 +811,12 @@ type DebugResponse struct {
 }
 
 type ApiClient struct {
-	Name       string
-	Client     *http.Client
-	BaseUrl    string
-	Addresses  []string // if non-empty, replace the host part of the BaseUrl with each of these
-	apiKey     string
-	AuthMethod string
-	UseTLS     bool
-	Verbose    bool
-	Debug      bool
+	Name      string
+	Client    *http.Client
+	BaseUrl   string
+	Addresses []string // if non-empty, replace the host part of the BaseUrl with each of these
+	Verbose   bool
+	Debug     bool
 
 	// deSEC stuff (from MUSIC)
 	Email    string

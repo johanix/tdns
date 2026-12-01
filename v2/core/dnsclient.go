@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"time"
 
 	"github.com/miekg/dns"
@@ -140,12 +141,14 @@ func ExchangeCtx(ctx context.Context, c DNSClienter, msg *dns.Msg, server string
 // A context with no Done channel (context.Background, i.e. every caller of
 // the plain Exchange) skips the watcher goroutine entirely, so the
 // non-cancellable path costs exactly what it did before.
-func exchangeCancellable(ctx context.Context, client *dns.Client, msg *dns.Msg, addr string) (*dns.Msg, time.Duration, error) {
+func exchangeCancellable(ctx context.Context, client *dns.Client, msg *dns.Msg, addr string) (*dns.Msg, time.Duration, string, error) {
 	conn, err := client.DialContext(ctx, addr)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	defer conn.Close()
+	// Taken from the connection, not from addr: addr may be a name.
+	remote := conn.RemoteAddr().String()
 
 	if done := ctx.Done(); done != nil {
 		finished := make(chan struct{})
@@ -162,7 +165,8 @@ func exchangeCancellable(ctx context.Context, client *dns.Client, msg *dns.Msg, 
 		}()
 	}
 
-	return client.ExchangeWithConnContext(ctx, msg, conn)
+	r, rtt, err := client.ExchangeWithConnContext(ctx, msg, conn)
+	return r, rtt, remote, err
 }
 
 // DNSClient represents a DNS client that supports multiple transport protocols
@@ -347,6 +351,18 @@ func (c *DNSClient) TransportKind() Transport { return c.Transport }
 type ExchangeResult struct {
 	WireTransport Transport // transport that carried the returned response
 	Truncated     bool      // a Do53/UDP response had TC=1 and was retried over TCP
+	// RemoteAddr is the "ip:port" the exchange actually connected to, i.e.
+	// the server AFTER name resolution. A name can have several addresses
+	// and -4/-6 picks among them, so the name alone does not say which
+	// server answered. Empty when no connection was made (a failed dial)
+	// or the transport cannot report it.
+	RemoteAddr string
+	// FailedBeforeCtxEnded marks an error the server gave while ctx was
+	// still live: a UDP leg that failed on its own, kept when the TCP
+	// fallback after it failed too, even if ctx had ended by then. A caller
+	// that tells an abandoned exchange from a failed one by ctx counts this
+	// one as failed.
+	FailedBeforeCtxEnded bool
 }
 
 // Exchange sends a DNS message and returns the response. Thin wrapper over
@@ -385,12 +401,28 @@ func (c *DNSClient) ExchangeContextWithResult(ctx context.Context, msg *dns.Msg,
 // and book a backoff against — punishing a server for our own shutdown.
 func (c *DNSClient) exchange(ctx context.Context, msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, ExchangeResult, error) {
 	r, rtt, res, err := c.exchangeInner(ctx, msg, server, debug)
-	if err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			err = fmt.Errorf("%w: exchange with %s abandoned: %v", cerr, server, err)
+	// A read the caller's deadline cut short can return before the context's
+	// timer marks it done: it is the deadline all the same (ctxEnded). An
+	// error the server gave before that is not (FailedBeforeCtxEnded).
+	if err != nil && !res.FailedBeforeCtxEnded && ctxEnded(ctx, time.Now()) {
+		cerr := ctx.Err()
+		if cerr == nil {
+			cerr = context.DeadlineExceeded
 		}
+		err = fmt.Errorf("%w: exchange with %s abandoned: %v", cerr, server, err)
 	}
 	return r, rtt, res, err
+}
+
+// ctxEnded reports whether ctx was done at now: cancelled, or past its
+// deadline. A context is marked done by a timer of its own, which can fire
+// after a socket deadline set from the same instant.
+func ctxEnded(ctx context.Context, now time.Time) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	dl, ok := ctx.Deadline()
+	return ok && !now.Before(dl)
 }
 
 // dialAddr is the host:port an exchange dials. server may already be
@@ -431,14 +463,14 @@ func (c *DNSClient) exchangeInner(ctx context.Context, msg *dns.Msg, server stri
 				msg.Question[0].Name, dns.TypeToString[msg.Question[0].Qtype])
 		}
 		if c.ForceTCP {
-			r, rtt, err := exchangeCancellable(ctx, c.DNSClientTCP, msg, addr)
-			return r, rtt, ExchangeResult{WireTransport: TransportDo53TCP}, err
+			r, rtt, remote, err := exchangeCancellable(ctx, c.DNSClientTCP, msg, addr)
+			return r, rtt, ExchangeResult{WireTransport: TransportDo53TCP, RemoteAddr: remote}, err
 		}
-		r, rtt, err := exchangeCancellable(ctx, c.DNSClientUDP, msg, addr)
+		r, rtt, remote, err := exchangeCancellable(ctx, c.DNSClientUDP, msg, addr)
 		if err == nil && r != nil && r.Truncated && !c.DisableFallback && c.DNSClientTCP != nil {
 			c.log().Printf("Do53: UDP response from %s truncated (TC=1); retrying over TCP", addr)
-			tr, trtt, terr := exchangeCancellable(ctx, c.DNSClientTCP, msg, addr)
-			return tr, trtt, ExchangeResult{WireTransport: TransportDo53TCP, Truncated: true}, terr
+			tr, trtt, tremote, terr := exchangeCancellable(ctx, c.DNSClientTCP, msg, addr)
+			return tr, trtt, ExchangeResult{WireTransport: TransportDo53TCP, Truncated: true, RemoteAddr: tremote}, terr
 		}
 		// Timeout / transient-error fallback: a single dropped UDP packet
 		// (or a network blocking UDP) makes the UDP exchange return a transient
@@ -446,27 +478,30 @@ func (c *DNSClient) exchangeInner(ctx context.Context, msg *dns.Msg, server stri
 		// up. This consolidates what used to live in the IMR tryServer path.
 		// (This is NOT a truncation — Truncated stays false.)
 		if err != nil && !c.DisableFallback && c.DNSClientTCP != nil && IsTransientNetErr(err) {
+			// A UDP failure while ctx is live is the server's, and stays so
+			// if ctx ends during the TCP leg below.
+			udpFailedLive := !ctxEnded(ctx, time.Now())
 			if debug {
 				c.log().Printf("Do53: UDP transient error from %s (%v); retrying over TCP", addr, err)
 			}
-			tr, trtt, terr := exchangeCancellable(ctx, c.DNSClientTCP, msg, addr)
+			tr, trtt, tremote, terr := exchangeCancellable(ctx, c.DNSClientTCP, msg, addr)
 			if terr == nil {
-				return tr, trtt, ExchangeResult{WireTransport: TransportDo53TCP}, nil
+				return tr, trtt, ExchangeResult{WireTransport: TransportDo53TCP, RemoteAddr: tremote}, nil
 			}
 			// Prefer the original UDP error if TCP also fails (operators usually
 			// want to know the primary-path symptom).
-			return r, rtt, ExchangeResult{WireTransport: TransportDo53}, err
+			return r, rtt, ExchangeResult{WireTransport: TransportDo53, RemoteAddr: remote, FailedBeforeCtxEnded: udpFailedLive}, err
 		}
-		return r, rtt, ExchangeResult{WireTransport: TransportDo53}, err
+		return r, rtt, ExchangeResult{WireTransport: TransportDo53, RemoteAddr: remote}, err
 	case TransportDoT:
-		r, rtt, err := exchangeCancellable(ctx, c.DNSClientTLS, msg, addr)
-		return r, rtt, ExchangeResult{WireTransport: TransportDoT}, err
+		r, rtt, remote, err := exchangeCancellable(ctx, c.DNSClientTLS, msg, addr)
+		return r, rtt, ExchangeResult{WireTransport: TransportDoT, RemoteAddr: remote}, err
 	case TransportDoH:
-		r, rtt, err := c.exchangeDoH(ctx, msg, addr, debug)
-		return r, rtt, ExchangeResult{WireTransport: TransportDoH}, err
+		r, rtt, remote, err := c.exchangeDoH(ctx, msg, addr, debug)
+		return r, rtt, ExchangeResult{WireTransport: TransportDoH, RemoteAddr: remote}, err
 	case TransportDoQ:
-		r, rtt, err := c.exchangeDoQ(ctx, msg, addr, debug)
-		return r, rtt, ExchangeResult{WireTransport: TransportDoQ}, err
+		r, rtt, remote, err := c.exchangeDoQ(ctx, msg, addr, debug)
+		return r, rtt, ExchangeResult{WireTransport: TransportDoQ, RemoteAddr: remote}, err
 	default:
 		return nil, 0, ExchangeResult{WireTransport: c.Transport}, fmt.Errorf("unsupported transport protocol: %d", c.Transport)
 	}
@@ -484,10 +519,13 @@ func (c *DNSClient) exchangeInner(ctx context.Context, msg *dns.Msg, server stri
 // including reading the body: net/http cancels an in-flight request when the
 // request context is done, so this transport needs no connection-closing
 // watcher of its own.
-func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, error) {
+//
+// The returned string is the "ip:port" of the connection that carried the
+// request (see ExchangeResult.RemoteAddr), empty if none was made.
+func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, string, error) {
 	packed, err := msg.Pack()
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to pack DNS message: %v", err)
+		return nil, 0, "", fmt.Errorf("failed to pack DNS message: %v", err)
 	}
 
 	// server is already host:port: exchangeInner ran it through dialAddr,
@@ -500,9 +538,20 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 		c.log().Printf("*** DoH sending HTTPS POST to %s opcode: %s qname: %s rrtype: %s", url, dns.OpcodeToString[msg.Opcode], msg.Question[0].Name, dns.TypeToString[msg.Question[0].Qtype])
 	}
 
+	// Ask net/http which connection it ended up using; the URL names a host,
+	// not the address behind it.
+	var remote string
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Conn != nil {
+				remote = info.Conn.RemoteAddr().String()
+			}
+		},
+	})
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(packed))
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to create HTTP request: %v", err)
+		return nil, 0, "", fmt.Errorf("failed to create HTTP request: %v", err)
 	}
 
 	req.Header.Set("Content-Type", "application/dns-message")
@@ -511,27 +560,27 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 	// Send request
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("HTTP request failed: %v", err)
+		return nil, 0, remote, fmt.Errorf("HTTP request failed: %v", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0, fmt.Errorf("HTTP request failed with status: %s", resp.Status)
+		return nil, 0, remote, fmt.Errorf("HTTP request failed with status: %s", resp.Status)
 	}
 
 	// Read response (DNS messages cannot exceed 65535 bytes)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 65535))
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to read HTTP response: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to read HTTP response: %v", err)
 	}
 
 	// Unpack DNS message
 	response := new(dns.Msg)
 	if err := response.Unpack(body); err != nil {
-		return nil, 0, fmt.Errorf("failed to unpack DNS response: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to unpack DNS response: %v", err)
 	}
 
-	return response, 0, nil
+	return response, 0, remote, nil
 }
 
 // dialQUIC connects to server (host:port) over QUIC. The returned func releases
@@ -585,7 +634,7 @@ func (c *DNSClient) dialQUIC(ctx context.Context, server string) (*quic.Conn, fu
 // closes the QUIC connection out from under them, the same trick
 // exchangeCancellable plays on a TCP socket and the only thing that
 // interrupts a read already in progress.
-func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, error) {
+func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string, debug bool) (resp *dns.Msg, rtt time.Duration, remote string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 
@@ -610,8 +659,10 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	conn, closeTransport, err := c.dialQUIC(ctx, server)
 	if err != nil {
 		logFailure("*** DoQ failed to connect to QUIC server: %v", err)
-		return nil, 0, fmt.Errorf("failed to connect to QUIC server: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to connect to QUIC server: %v", err)
 	}
+	// The peer as connected, not as named (see ExchangeResult.RemoteAddr).
+	remote = conn.RemoteAddr().String()
 	// Registered first so it runs last: the connection is closed before the
 	// socket under it.
 	defer closeTransport()
@@ -642,7 +693,7 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		logFailure("*** DoQ failed to open QUIC stream: %v", err)
-		return nil, 0, fmt.Errorf("failed to open QUIC stream: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to open QUIC stream: %v", err)
 	}
 	defer stream.Close()
 
@@ -650,7 +701,7 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	packed, err := msg.Pack()
 	if err != nil {
 		c.log().Printf("*** DoQ failed to pack DNS message: %v", err)
-		return nil, 0, fmt.Errorf("failed to pack DNS message: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to pack DNS message: %v", err)
 	}
 
 	// Write the length prefix (2 bytes) and the message
@@ -658,11 +709,11 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	binary.BigEndian.PutUint16(lenBuf, uint16(len(packed)))
 	if _, err := stream.Write(lenBuf); err != nil {
 		logFailure("*** DoQ failed to write message length: %v", err)
-		return nil, 0, fmt.Errorf("failed to write message length: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to write message length: %v", err)
 	}
 	if _, err := stream.Write(packed); err != nil {
 		logFailure("*** DoQ failed to write DNS message: %v", err)
-		return nil, 0, fmt.Errorf("failed to write DNS message: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to write DNS message: %v", err)
 	}
 
 	// RFC 9250 4.2: the client MUST mark the end of the query with a STREAM
@@ -675,17 +726,17 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	// the response. The deferred Close above is then a no-op.
 	if err := stream.Close(); err != nil {
 		logFailure("*** DoQ failed to close the query stream: %v", err)
-		return nil, 0, fmt.Errorf("failed to close the query stream: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to close the query stream: %v", err)
 	}
 
 	// Read the response length
 	if _, err := io.ReadFull(stream, lenBuf); err != nil {
 		logFailure("*** DoQ failed to read response length: %v", err)
-		return nil, 0, fmt.Errorf("failed to read response length: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to read response length: %v", err)
 	}
 	respLen := binary.BigEndian.Uint16(lenBuf)
 	if respLen == 0 {
-		return nil, 0, fmt.Errorf("DoQ response length is zero")
+		return nil, 0, remote, fmt.Errorf("DoQ response length is zero")
 	}
 
 	// Read the response
@@ -693,10 +744,10 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	n, err := io.ReadFull(stream, respBuf)
 	if err != nil {
 		logFailure("*** DoQ failed to read response: %v", err)
-		return nil, 0, fmt.Errorf("failed to read response: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to read response: %v", err)
 	}
 	if n != int(respLen) {
-		return nil, 0, fmt.Errorf("DoQ response length mismatch: expected %d, got %d", respLen, n)
+		return nil, 0, remote, fmt.Errorf("DoQ response length mismatch: expected %d, got %d", respLen, n)
 	}
 
 	if debug {
@@ -708,12 +759,12 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	if err := response.Unpack(respBuf); err != nil {
 		logFailure("*** DoQ failed to unpack response: %v", err)
 		// stream.Close()
-		return nil, 0, fmt.Errorf("failed to unpack response: %v", err)
+		return nil, 0, remote, fmt.Errorf("failed to unpack response: %v", err)
 	}
 
 	// Properly close the stream after we're done with it
 	stream.CancelRead(0)
 	// stream.Close()
 
-	return response, 0, nil
+	return response, 0, remote, nil
 }

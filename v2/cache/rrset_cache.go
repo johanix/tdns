@@ -772,6 +772,15 @@ func cloneRRs(rrs []dns.RR) []dns.RR {
 // the same name observe the same TLSA cache without co-mingling their
 // address/transport state.
 func (rrcache *RRsetCacheT) StoreTLSAForServer(base, owner string, rrset *core.RRset, vstate ValidationState) {
+	rrcache.StoreTLSAForServerUntil(base, owner, rrset, vstate, time.Time{})
+}
+
+// StoreTLSAForServerUntil is StoreTLSAForServer for an RRset that must not
+// be kept past notAfter, even when its TTL is longer: a TLSA reached through
+// a CNAME chain from owner lives no longer than the first link of the chain
+// to run out, since a link that changes may lead elsewhere. The zero
+// notAfter sets no such limit.
+func (rrcache *RRsetCacheT) StoreTLSAForServerUntil(base, owner string, rrset *core.RRset, vstate ValidationState, notAfter time.Time) {
 	if rrcache == nil || rrset == nil || len(rrset.RRs) == 0 {
 		return
 	}
@@ -806,6 +815,9 @@ func (rrcache *RRsetCacheT) StoreTLSAForServer(base, owner string, rrset *core.R
 	// does not outlive the data it was taken from.
 	now := Now()
 	exp, _, _ := GetTTLLimits().bound(now.Add(GetMinTTL(rrset.RRs)), now)
+	if !notAfter.IsZero() && notAfter.Before(exp) {
+		exp = notAfter
+	}
 	st.mu.Lock()
 	st.recs[owner] = &CachedRRset{
 		Name:   owner,
@@ -873,10 +885,14 @@ func (rrcache *RRsetCacheT) SnapshotTLSAForServer(base string) map[string]*Cache
 }
 
 func (rrcache *RRsetCacheT) SetPrimed(primed bool) {
+	rrcache.primedMu.Lock()
+	defer rrcache.primedMu.Unlock()
 	rrcache.Primed = primed
 }
 
 func (rrcache *RRsetCacheT) IsPrimed() bool {
+	rrcache.primedMu.Lock()
+	defer rrcache.primedMu.Unlock()
 	return rrcache.Primed
 }
 
@@ -1069,7 +1085,7 @@ func (rrcache *RRsetCacheT) PrimeFromHintsOnly(hintsfile string) error {
 	if _, err := rrcache.seedFromHints(hintsfile); err != nil {
 		return err
 	}
-	rrcache.Primed = true
+	rrcache.SetPrimed(true)
 	return nil
 }
 

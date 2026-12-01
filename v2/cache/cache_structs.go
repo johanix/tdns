@@ -120,6 +120,8 @@ type RRsetCacheT struct {
 	// Nil in a cache that no resolver is attached to.
 	Resolver Resolver
 	//Options                map[ImrOption]string
+	// Primed is set and read through SetPrimed and IsPrimed, under primedMu:
+	// a resolver re-primes while its status is read.
 	Primed bool
 	Logger *log.Logger
 	// DebugLogger takes the per-RRset lines, which a resolver logs at level
@@ -133,6 +135,7 @@ type RRsetCacheT struct {
 	serverMapMu          sync.Mutex // serializes the ServerMap writers; see ServerMap and stubZones
 	statsMu              sync.Mutex // serializes AuthServerStats, so two resets cannot interleave
 	statsSince           time.Time  // start of the auth-server counting period: creation or the last reset
+	primedMu             sync.Mutex // guards Primed: a resolver re-primes while its status is read
 }
 
 // ServerTLSARecords is the validated TLSA cache for one nameserver, keyed by

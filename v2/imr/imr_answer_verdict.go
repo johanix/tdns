@@ -143,6 +143,10 @@ func negativeAD(c *cache.CachedRRset, r *dns.Msg, msgoptions *edns0.MsgOptions) 
 //   - Indeterminate, signed, from a zone at or below a trust anchor: SERVFAIL,
 //     EDE 5. The chain could not be followed, which is not the same as the
 //     zone being unsigned.
+//   - No entry (c nil): the query fetched a denial and cannot read it back
+//     (freshDenial). There is no verdict, and nothing says the zone is
+//     unsigned: SERVFAIL, EDE 5. freshDenialServfail asks this only below a
+//     trust anchor.
 //   - With CD the client validates for itself, and every denial is served.
 //
 // Everything else is served: Secure, Insecure (an unsigned zone, an insecure
@@ -158,16 +162,32 @@ func negativeAD(c *cache.CachedRRset, r *dns.Msg, msgoptions *edns0.MsgOptions) 
 // itself. And an Indeterminate one was served because every NSEC3 proof
 // validated Indeterminate; they are validated now.
 func (imr *Imr) denialServfail(c *cache.CachedRRset, msgoptions *edns0.MsgOptions) (bool, uint16) {
-	if c == nil || (msgoptions != nil && msgoptions.CD) {
+	if msgoptions != nil && msgoptions.CD {
 		return false, 0
 	}
 	switch {
+	case c == nil:
+		return true, edns0.EDEDNSSECIndeterminate
 	case c.State == cache.ValidationStateBogus:
 		return true, edns0.EDEDNSSECBogus
 	case c.State == cache.ValidationStateIndeterminate && denialSigned(c) && imr.denialUnderTrustAnchor(c):
 		return true, edns0.EDEDNSSECIndeterminate
 	}
 	return false, 0
+}
+
+// freshDenialServfail is denialServfail for a denial the query being answered
+// has just fetched, read back as c (freshDenial). A read back that misses has
+// no verdict, and below a trust anchor it is SERVFAIL: served from the rcode
+// alone, a stripped denial from a signed zone passed as the name gone. With
+// no trust anchor at or above qname nothing there can validate as Secure, a
+// stripped denial is served there when it is read back too, and a miss is
+// served from the rcode as before.
+func (imr *Imr) freshDenialServfail(qname string, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) (bool, uint16) {
+	if c == nil && (imr.Cache == nil || !imr.Cache.UnderTrustAnchor(qname)) {
+		return false, 0
+	}
+	return imr.denialServfail(c, msgoptions)
 }
 
 // denialUnderTrustAnchor reports whether a trust anchor is at or above the

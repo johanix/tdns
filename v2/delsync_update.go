@@ -195,7 +195,7 @@ func (zd *ZoneData) SetParent(p string) {
 // compute the same answer, and the re-check under the lock means the first one
 // to arrive wins and the other adopts it, so all callers observe one value.
 func (zd *ZoneData) ResolveParent() (string, error) {
-	return zd.ResolveParentVia(Globals.ImrEngine)
+	return zd.ResolveParentVia(Globals.Imr())
 }
 
 // ResolveParentVia is ResolveParent against a specific resolver, for the paths

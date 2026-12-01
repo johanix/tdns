@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sync"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -14,7 +15,7 @@ import (
 
 type GlobalStuff struct {
 	// IMR         string  // trying to get rid of this, use Imr instead
-	ImrEngine   *Imr
+	ImrEngine   *Imr // read through Imr() where the resolver may be starting
 	Verbose     bool
 	Debug       bool
 	Zonename    string
@@ -50,6 +51,26 @@ var Globals = GlobalStuff{
 	Verbose:    false,
 	Debug:      false,
 	ApiClients: map[string]*ApiClient{},
+}
+
+// globalImrMu orders the ImrEngine goroutine's stores of Globals.ImrEngine,
+// made while the API and the other engines already run, against their reads.
+var globalImrMu sync.RWMutex
+
+// Imr returns gs.ImrEngine, read under the lock that the daemon's stores of it
+// take: code that may run while the resolver starts reads it here, as a plain
+// read of the field races with the store. It is nil until the resolver is
+// built, and not primed until conf.Internal.ImrReady says so.
+func (gs *GlobalStuff) Imr() *Imr {
+	globalImrMu.RLock()
+	defer globalImrMu.RUnlock()
+	return gs.ImrEngine
+}
+
+func (gs *GlobalStuff) setImr(imr *Imr) {
+	globalImrMu.Lock()
+	defer globalImrMu.Unlock()
+	gs.ImrEngine = imr
 }
 
 var Zones = core.NewNameMap[*ZoneData]()
