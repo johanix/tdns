@@ -439,6 +439,89 @@ func TestRevalidateNSStopsAtTheFirstAnswer(t *testing.T) {
 	}
 }
 
+// revalNotAnswers are replies that hold the zone's NS RRset, with the right
+// name, class and type, but are not an authoritative NOERROR. A server that
+// does not set AA is not speaking for the zone: its NS RRset, unsigned, was
+// cached as the zone's answer with no signature to check it by. An error
+// rcode says the server did not answer, whatever its answer section holds:
+// the RRset was cached as an answer with that rcode.
+var revalNotAnswers = []struct {
+	name  string
+	aa    bool
+	rcode int
+}{
+	{"AA clear", false, dns.RcodeSuccess},
+	{"SERVFAIL", true, dns.RcodeServerFailure},
+	{"NXDOMAIN", true, dns.RcodeNameError},
+}
+
+// startNotAnswerDouble answers every question with zone's NS RRset, one
+// record (revalNSRRs has two), AA set as aa says, and rcode.
+func startNotAnswerDouble(t *testing.T, zone string, aa bool, rcode int) (int, *atomic.Int32) {
+	rrs := []dns.RR{mustRR(t, zone+" 300 IN NS ns9.out.test.")}
+	return startLameDouble(t, func(m *dns.Msg) {
+		m.Authoritative, m.Rcode, m.Answer = aa, rcode, rrs
+	})
+}
+
+// A reply that is not an authoritative NOERROR is no answer, though it holds
+// the zone's NS RRset: the referral's NS RRset stays.
+func TestRevalidateNSNonAuthoritativeAnswerLeavesTheReferral(t *testing.T) {
+	for _, c := range revalNotAnswers {
+		t.Run(c.name, func(t *testing.T) {
+			imr := revalImr(t)
+			zone := revalZone("unsigned")
+			port, asked := startNotAnswerDouble(t, zone, c.aa, c.rcode)
+			seedRevalReferral(t, imr, zone)
+
+			imr.revalidateReferralNS(context.Background(), zone, revalServerMap(port))
+
+			if n := asked.Load(); n != 1 {
+				t.Fatalf("the server was asked %d times, want 1", n)
+			}
+			e := imr.Cache.Peek(zone, dns.TypeNS)
+			if e == nil || e.Context != cache.ContextReferral || e.RRset == nil || len(e.RRset.RRs) != 2 {
+				t.Errorf("<%s, NS> after a reply with AA %t, rcode %s: %+v; want the referral's NS RRset",
+					zone, c.aa, dns.RcodeToString[c.rcode], e)
+			}
+		})
+	}
+}
+
+// A reply that is not an authoritative NOERROR moves on to the next address,
+// and the answer cached is the next server's, not the one before it.
+func TestRevalidateNSTriesTheNextServerAfterANonAuthoritativeAnswer(t *testing.T) {
+	for _, c := range revalNotAnswers {
+		t.Run(c.name, func(t *testing.T) {
+			imr := revalImr(t)
+			good := startRevalDouble(t, imr)
+			zone := revalZone("unsigned")
+			badPort, badAsked := startNotAnswerDouble(t, zone, c.aa, c.rcode)
+			seedRevalReferral(t, imr, zone)
+			srv := cache.NewAuthServer(revalNS1)
+			srv.SetAddrs([]string{
+				net.JoinHostPort("127.0.0.1", strconv.Itoa(badPort)),
+				net.JoinHostPort("127.0.0.1", strconv.Itoa(good.port)),
+			})
+
+			imr.revalidateReferralNS(context.Background(), zone, map[string]*cache.AuthServer{cache.ServerKey(revalNS1): srv})
+
+			e := imr.Cache.Peek(zone, dns.TypeNS)
+			if e == nil || e.RRset == nil || e.Context != cache.ContextAnswer || e.State != cache.ValidationStateNone ||
+				e.Rcode != uint8(dns.RcodeSuccess) || len(e.RRset.RRs) != 2 {
+				t.Errorf("<%s, NS> after a reply with AA %t, rcode %s and a good one: %+v; want the good server's answer, NOERROR, %s",
+					zone, c.aa, dns.RcodeToString[c.rcode], e, cache.ValidationStateToString[cache.ValidationStateNone])
+			}
+			if n := badAsked.Load(); n != 1 {
+				t.Errorf("the first server was asked %d times, want 1", n)
+			}
+			if n := good.asked.Load(); n != 1 {
+				t.Errorf("the good server was asked %d times, want 1", n)
+			}
+		})
+	}
+}
+
 // An answer cached while the NS RRset is fetched, a foreground query's with
 // its own verdict, stays: the revalidation's answer is no fresher, and must
 // not put its verdict in place of the foreground's. An answer that has
