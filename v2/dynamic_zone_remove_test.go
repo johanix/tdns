@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 // Removing a dynamic zone and the KeyDB records it leaves (CodeRabbit on
@@ -339,6 +341,12 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	if n := storedSignalRows(t, kdb, z); n != 1 {
 		t.Errorf("the zone has %d stored-signal rows, want its record put back", n)
 	}
+	// The refresh confirmation goes, as on the synced path: a later add of
+	// the name that loads the kept zone file would take it at the same
+	// serial, and a zone a crash brings back starts a fresh budget.
+	if _, ok, err := kdb.GetZoneRefreshState(z); err != nil || ok {
+		t.Errorf("the refresh confirmation outlived the delete (present %v, error %v)", ok, err)
+	}
 	msg := r.Msg()
 	for _, want := range []string{
 		"zone " + z + " deleted, but a crash could bring it back",
@@ -445,5 +453,31 @@ func TestADeleteWaitsForAZoneFileRenameUnderWay(t *testing.T) {
 	}
 	if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
 		t.Errorf("the zone file outlived the delete: %v", err)
+	}
+}
+
+// A parent DS TTL observation that looked the zone up before its delete
+// and records the TTL after it does not put the deleted ZoneData back in
+// Zones. Its republish did: the zone was served again, out of the dynamic
+// config, and unsigned, as a removed ZoneData gets no keys (found while
+// answering CodeRabbit on #1188, v2/zone_mutation.go:1503).
+func TestADSTTLObservationAfterADeleteDoesNotBringTheZoneBack(t *testing.T) {
+	conf, _, zd := removalFixture(t)
+	z := zd.ZoneName
+	t.Cleanup(func() { testHookParentDSTTLLookedUp = nil })
+	testHookParentDSTTLLookedUp = func() {
+		testHookParentDSTTLLookedUp = nil
+		if _, err := conf.RemoveDynamicZone(z, false); err != nil {
+			t.Errorf("RemoveDynamicZone: %v", err)
+		}
+	}
+	ds := &dns.DS{Hdr: dns.RR_Header{Name: z, Rrtype: dns.TypeDS, Class: dns.ClassINET, Ttl: 7200},
+		KeyTag: 12345, Algorithm: dns.ECDSAP256SHA256, DigestType: dns.SHA256, Digest: strings.Repeat("ab", 32)}
+	recordParentDSTTLObservation(z, nil, []dns.RR{ds})
+	if testHookParentDSTTLLookedUp != nil {
+		t.Fatal("the observation did not look the zone up")
+	}
+	if cur, back := Zones.Get(z); back {
+		t.Errorf("the DS TTL observation put the deleted zone back in Zones (the deleted instance: %v)", cur == zd)
 	}
 }

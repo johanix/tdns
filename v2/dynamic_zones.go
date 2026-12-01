@@ -1502,7 +1502,16 @@ func (conf *Config) RemoveDynamicZone(name string, keepKeys bool) (*ZoneRemoval,
 		// it stays with it: a later add of the name that loads the file as
 		// it is needs it as much, and one that writes a new file finds only
 		// the signals the pass would store there itself.
+		//
+		// The refresh confirmation is not kept: it goes as on the synced
+		// path (dropZoneRefreshState). A zone a crash brings back then has
+		// no stamp, which is the ordinary no-record case: its expire budget
+		// restarts from the load (restoreRefreshStateAtFirstBind), as after
+		// an upgrade. Kept, the stamp would pass to a later add of the name
+		// that loads the kept zone file: the serial matches, and a stamp
+		// past expire takes that zone dark from its first bind.
 		if errors.Is(err, errDynamicConfigNotSynced) {
+			conf.dropZoneRefreshState(name)
 			// The file in place no longer names the zone, so the signal-name
 			// orphan sweep must stop counting it as configured, as below.
 			confMu.RLock()
@@ -1546,22 +1555,28 @@ func (conf *Config) RemoveDynamicZone(name string, keepKeys bool) (*ZoneRemoval,
 			lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zoneFilePath, "error", err)
 		}
 	}
-	// Drop the zone's refresh confirmation. Not housekeeping: a stamp that
-	// outlives its zone is inherited by the next zone created under the same
-	// name, and an already-past-expire one would take that zone dark from its
-	// first bind -- worse than the no-stamp case, which starts a fresh budget.
-	//
-	// Scoped to this table on purpose. ZoneFileState and ZoneDelta rows also
-	// outlive their zones today; that is pre-existing, harmless (the digest
-	// verdict rejects a stale row rather than replaying its journal onto an
-	// unrelated base), and sweeping them is its own change.
-	if conf.Internal.KeyDB != nil {
-		if err := conf.Internal.KeyDB.DeleteZoneRefreshState(name); err != nil {
-			lg.Warn("RemoveDynamicZone: failed to remove refresh state", "zone", name, "error", err)
-		}
-	}
+	conf.dropZoneRefreshState(name)
 
 	return conf.removeZoneKeys(name, keepKeys), nil
+}
+
+// dropZoneRefreshState drops a deleted zone's refresh confirmation. Not
+// housekeeping: a stamp that outlives its zone is inherited by the next zone
+// created under the same name, and an already-past-expire one would take
+// that zone dark from its first bind -- worse than the no-stamp case, which
+// starts a fresh budget.
+//
+// Scoped to this table on purpose. ZoneFileState and ZoneDelta rows also
+// outlive their zones today; that is pre-existing, harmless (the digest
+// verdict rejects a stale row rather than replaying its journal onto an
+// unrelated base), and sweeping them is its own change.
+func (conf *Config) dropZoneRefreshState(name string) {
+	if conf.Internal.KeyDB == nil {
+		return
+	}
+	if err := conf.Internal.KeyDB.DeleteZoneRefreshState(name); err != nil {
+		lg.Warn("RemoveDynamicZone: failed to remove refresh state", "zone", name, "error", err)
+	}
 }
 
 // dynamicZoneFiles are the zone files a delete of zd removes: the persisted
