@@ -939,6 +939,41 @@ func TestFirstKeysAreMadeWhileTheRolloverLockIsHeld(t *testing.T) {
 	}
 }
 
+// EnsureActiveDnssecKeys reads the zone's policy binding once, before it
+// makes the first keys, and uses that read throughout. A policy apply that
+// fails meanwhile puts back the binding it found, here none: that reaches
+// neither the keys made nor the warning after them.
+func TestFirstKeysUseOneReadOfThePolicy(t *testing.T) {
+	const name = "onepolicy.example."
+	_, zd, kdb := signingZoneToDelete(t, name)
+	testHookEnsureKeys = func(stage string) {
+		if stage != "made" {
+			return
+		}
+		testHookEnsureKeys = nil
+		zd.mu.Lock()
+		zd.DnssecPolicy = nil
+		zd.mu.Unlock()
+	}
+	t.Cleanup(func() { testHookEnsureKeys = nil })
+
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("panic: %v", r)
+			}
+		}()
+		_, err = zd.EnsureActiveDnssecKeys(kdb, false)
+	}()
+	if err != nil {
+		t.Fatalf("EnsureActiveDnssecKeys, the policy unbound after the keys were made: %v", err)
+	}
+	if n := dnssecKeyCount(t, kdb, name); n != 2 {
+		t.Errorf("%d DNSSEC keys made, want a KSK and a ZSK", n)
+	}
+}
+
 func dnssecKeyState(t *testing.T, kdb *KeyDB, zone string, keyid uint16) string {
 	t.Helper()
 	var state string
