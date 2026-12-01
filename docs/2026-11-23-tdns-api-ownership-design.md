@@ -694,7 +694,15 @@ Part C (keystore for application clients):
   zone's. An add re-signs whatever state it gives the key: re-importing a
   published key as active changes the signing keys and not the served
   DNSKEYs. `sig0-mgmt delete` looks up and deletes by one name, and is
-  refused when Zone and Keyname name two.
+  refused when Zone and Keyname name two. After CodeRabbit (on #1189):
+  a `sig0-mgmt add` whose Zone names another zone than the KEY's owner
+  is refused, for every caller, as a DNSSEC add is. A `generate`, which
+  makes the key for Keyname (Zone's when Keyname is empty), is refused
+  when the two name two zones: two different names from an application
+  client, whose keys are named by its zones, and a Keyname outside Zone
+  from any caller. A Keyname below Zone from an operator or the daemon
+  names a key in that zone, as the daemon's own keys for a target below
+  the apex do.
 - SIG(0) and DNSSEC key rows that the keystore API writes (add,
   generate, bulk import) are stored under the zone's canonical name, lower
   case and fully qualified, which the signing reads use. A row stored in
@@ -702,16 +710,28 @@ Part C (keystore for application clients):
   commands that name one key (setstate, setparentstate, export, delete)
   and bulk import find it whatever the case, and it stays out of the
   signing keys as before. Zone-wide commands (rollover, clear,
-  policy-cleanup, purge, check) use the canonical name only. SIG(0) keys
-  that the daemon generates for itself keep the name they are given.
-  Only zone names are made canonical: purge's "all" (any case) is every
-  zone, and "all." the zone of that name.
+  policy-cleanup, check) use the canonical name only. Purge, which
+  deletes removed rows only, finds them under the zone's name in any
+  case (after CodeRabbit on #1189): delete marks such a row removed, and
+  only "all" could purge it. Each stored name keeps its own three most
+  recent, as under "all". SIG(0) keys that the daemon generates for
+  itself keep the name they are given. Only zone names are made
+  canonical: purge's "all" (any case) is every zone, and "all." the zone
+  of that name.
 - A DNSSEC key change that commits and whose signing-key republish then
   fails answers with an error that says the change is committed and the
   zone does not serve it yet. The re-sign still goes: the failure leaves
   the zone's signing-keys snapshot unbuilt, so the re-sign reads the keys
   from the keystore, or fails and stays owed, and never signs with the
   keys from before.
+- After CodeRabbit (on #1189): a keystore answer whose transaction did
+  not commit, on an error or a failed commit, carries no import
+  dispositions and no summary: no key reads as imported. One that
+  commits keeps them, also when a republish or the TSIG cache refresh
+  after it fails. A `sig0-mgmt` subcommand that `Sig0KeyMgmt` does not
+  have is an error, as for tsig-mgmt and dnssec-mgmt: the application
+  table reads one in another case or with spaces as the subcommand it
+  spells, which must not answer as done.
 - A SIG(0) bulk import mirrors into the TrustStore, for each key it
   imports or replaces, the record the keystore stored, so an offer of the
   same key later in the batch that was refused or a conflict is never

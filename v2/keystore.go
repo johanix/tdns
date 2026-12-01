@@ -151,6 +151,13 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 		if pkc == nil || pkc.KeyRR.Header().Name == "" {
 			return &resp, fmt.Errorf("add: no key in the request")
 		}
+		// A Zone that names another zone than the key's owner is refused,
+		// for every caller, as for a DNSSEC add: the key would go to the
+		// owner's zone whatever Zone says.
+		owner, err := keyWriteZone("add", "the KEY's owner name is", pkc.KeyRR.Header().Name, kp.Zone)
+		if err != nil {
+			return &resp, err
+		}
 		lgSigner.Info("importing private key", "type", fmt.Sprintf("%T", pkc.K))
 
 		privkey, err := reconstructSigningKey(pkc, pkc.KeyRR.String(), dns.TypeKEY)
@@ -160,7 +167,7 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 		// Stored, and mirrored to the TrustStore, under the canonical name
 		// (lower case), which the readers of a zone's keys use.
 		keyRR := pkc.KeyRR
-		keyRR.Hdr.Name = canonicalKeyName(keyRR.Hdr.Name)
+		keyRR.Hdr.Name = owner
 
 		privkeyPEM, err := PrivateKeyToPEM(privkey)
 		if err != nil {
@@ -339,6 +346,9 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 			kp.Keyname = kp.Zone
 		}
 		if err := appKeyZoneRefusal(app, kp.Keyname); err != nil {
+			return &resp, err
+		}
+		if err := sig0GenerateNameRefusal(app, kp.Keyname, kp.Zone); err != nil {
 			return &resp, err
 		}
 		pkc, msg, err := kdb.GenerateKeypair(kp.Keyname, kp.Creator, kp.State, dns.TypeKEY, kp.Algorithm, "", tx)
@@ -530,7 +540,10 @@ SELECT zonename, keyid, algorithm, privatekey, keyrr FROM Sig0KeyStore WHERE zon
 		sig0InvalidateZones = appendSig0InvalidateZone(sig0InvalidateZones, canon)
 
 	default:
+		// An error, as tsig-mgmt and dnssec-mgmt answer: a request that
+		// does nothing must not read as done.
 		lgSigner.Warn("unknown Sig0KeyMgmt subcommand", "subcommand", kp.SubCommand)
+		return &resp, fmt.Errorf("unknown sig0-mgmt subcommand: %q", kp.SubCommand)
 	}
 
 	txSuccess = true
@@ -557,6 +570,25 @@ func keyWriteZone(sub, what, written, zone string) (string, error) {
 			sub, what, written, zone)
 	}
 	return canonicalKeyName(written), nil
+}
+
+// sig0GenerateNameRefusal refuses a SIG(0) generate whose Keyname, the
+// name the key is made for, and Zone name two zones: the key would go to
+// Keyname whatever Zone says. A Keyname below Zone names a key in that
+// zone, as the daemon's own keys for a target below the apex do
+// (childsync proxy, delegation sync), and is no conflict, except for an
+// application client: its keys are named by its zones
+// (appKeyZoneRefusal), so for it any other name is a second zone, and two
+// different names are refused as for delete (keyWriteZone).
+func sig0GenerateNameRefusal(app, keyname, zone string) error {
+	if keyname == "" || zone == "" {
+		return nil
+	}
+	if app == "" && dns.IsSubDomain(dns.Fqdn(zone), dns.Fqdn(keyname)) {
+		return nil
+	}
+	_, err := keyWriteZone("generate", "Keyname is", keyname, zone)
+	return err
 }
 
 // purgeAllZones says whether zone is dnssec purge's selector "all" (any
@@ -1439,32 +1471,36 @@ func (kdb *KeyDB) dnssecKeyPurge(tx *Tx, kp KeystorePost) (*KeystoreResponse, er
 
 	resp := &KeystoreResponse{Time: time.Now()}
 
-	// Resolve target zone list.
-	var zones []string
-	if purgeAllZones(kp.Zone) {
-		rows, err := tx.Query(
-			`SELECT DISTINCT zonename FROM DnssecKeyStore WHERE state=? ORDER BY zonename`,
-			DnskeyStateRemoved)
-		if err != nil {
-			return resp, fmt.Errorf("dnssecKeyPurge: list zones: %w", err)
-		}
-		for rows.Next() {
-			var z string
-			if err := rows.Scan(&z); err != nil {
-				rows.Close()
-				return resp, fmt.Errorf("dnssecKeyPurge: scan zone: %w", err)
-			}
-			zones = append(zones, z)
-		}
-		rows.Close()
-	} else {
+	// Resolve target zone list: every name with removed keys, or the one
+	// zone's. A zone's removed keys are found under its name in any case,
+	// so that a row written in another case before writes were canonical
+	// (storedKeyName) can still be purged; each stored name keeps its own
+	// most recent, as under "all".
+	q := `SELECT DISTINCT zonename FROM DnssecKeyStore WHERE state=?`
+	qargs := []any{DnskeyStateRemoved}
+	if !purgeAllZones(kp.Zone) {
 		if kp.Zone == "" {
 			resp.Error = true
 			resp.ErrorMsg = "zone is required for purge (use 'all' to purge every zone)"
 			return resp, fmt.Errorf("%s", resp.ErrorMsg)
 		}
-		zones = []string{kp.Zone}
+		q += ` AND zonename = ? COLLATE NOCASE`
+		qargs = append(qargs, kp.Zone)
 	}
+	var zones []string
+	rows, err := tx.Query(q+` ORDER BY zonename`, qargs...)
+	if err != nil {
+		return resp, fmt.Errorf("dnssecKeyPurge: list zones: %w", err)
+	}
+	for rows.Next() {
+		var z string
+		if err := rows.Scan(&z); err != nil {
+			rows.Close()
+			return resp, fmt.Errorf("dnssecKeyPurge: scan zone: %w", err)
+		}
+		zones = append(zones, z)
+	}
+	rows.Close()
 
 	purged := map[string]DnssecKey{}
 	deletedCount := 0

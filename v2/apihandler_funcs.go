@@ -22,6 +22,21 @@ import (
 // keystore handler's commit fail.
 var commitKeystoreTx = (*Tx).Commit
 
+// dropUncommittedResults takes out of a keystore answer what its
+// transaction would have written, when the transaction did not commit:
+// the import dispositions and the summary. Nothing was written, so no key
+// may read as imported, as the Sig0KeyMgmt commit failure answers. A
+// commit that succeeds keeps them, a failed republish or cache refresh
+// after it included: those keys did land.
+func dropUncommittedResults(resp *KeystoreResponse) {
+	if resp == nil {
+		return
+	}
+	resp.BulkDispositions = nil
+	resp.TsigImport = nil
+	resp.Msg = ""
+}
+
 // testHookKeystoreAppChecked, when set, runs in an application client's
 // keystore request once its check (appKeystoreGate) has let it through,
 // with templateApplyMu held, before its transaction begins. Tests only.
@@ -127,6 +142,7 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 				if err != nil {
 					tx.Rollback()
 					releaseApp()
+					dropUncommittedResults(resp)
 					dnssecStrip.finish(false)
 				} else {
 					// The change is in, or not made: an application
@@ -136,6 +152,7 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 					if commitErr != nil {
 						err = commitErr
 						if resp != nil {
+							dropUncommittedResults(resp)
 							resp.Error = true
 							resp.ErrorMsg = commitErr.Error()
 						}

@@ -396,8 +396,13 @@ func TestAppKeystoreExportsOwnKeysOnly(t *testing.T) {
 		}
 		// The operator's record: one Info line per refused export.
 		const refusedLine = `msg="keystore: private key export refused, answered not found"`
+		// A key ID the own zone's key does not have.
+		missing := uint16(4711)
+		if missing == zoneKeyID(t, kind, z["own"]) {
+			missing++
+		}
 		logbuf.Reset()
-		want := answer(z["own"], 4711) // no such key in its own zone
+		want := answer(z["own"], missing) // no such key in its own zone
 		if !strings.Contains(want, "not found") {
 			t.Errorf("%s export of a missing key of its own zone: %s", kind, want)
 		}
@@ -405,7 +410,7 @@ func TestAppKeystoreExportsOwnKeysOnly(t *testing.T) {
 			t.Errorf("%s export of a missing key of its own zone is logged as refused:\n%s", kind, logbuf.String())
 		}
 		for _, zk := range []string{"other", "api", "config", "gone", "missing"} {
-			id := uint16(4711)
+			id := missing
 			if zk != "missing" {
 				id = zoneKeyID(t, kind, z[zk])
 			}
@@ -586,6 +591,16 @@ func TestAppKeystoreKeyCommandsOnOwnKeysOnly(t *testing.T) {
 	// setstate checks the key by Keyname and add by its DNSKEY, and the
 	// gate checks Zone: an own key with someone else's Zone is refused, and
 	// nothing changes.
+	ownDnssecState := func() string {
+		t.Helper()
+		var s string
+		if err := Conf.Internal.KeyDB.QueryRow(`SELECT state FROM DnssecKeyStore WHERE zonename=? AND keyid=?`,
+			z["own"], zoneKeyID(t, "dnssec", z["own"])).Scan(&s); err != nil {
+			t.Fatalf("the own zone's DNSSEC key: %v", err)
+		}
+		return s
+	}
+	ownStateBefore := ownDnssecState()
 	for _, kind := range []string{"other", "api", "config", "gone"} {
 		mixed := dnssec("setstate", "own")
 		mixed.Zone = z[kind]
@@ -602,10 +617,8 @@ func TestAppKeystoreKeyCommandsOnOwnKeysOnly(t *testing.T) {
 			t.Errorf("dnssec add of an own-zone key naming the %s zone: %q, want refused", kind, resp.ErrorMsg)
 		}
 	}
-	var ownState string
-	Conf.Internal.KeyDB.QueryRow(`SELECT state FROM DnssecKeyStore WHERE zonename=? AND keyid=?`, z["own"], zoneKeyID(t, "dnssec", z["own"])).Scan(&ownState)
-	if ownState == DnskeyStateRetired {
-		t.Error("a refused setstate with another's Zone changed the own key's state")
+	if s := ownDnssecState(); s != ownStateBefore {
+		t.Errorf("a refused setstate with another's Zone changed the own key's state from %q to %q", ownStateBefore, s)
 	}
 
 	for _, kp := range []KeystorePost{sig0("setstate", "own"), sig0("setparentstate", "own"), sig0("delete", "granted"), dnssec("setstate", "own")} {
@@ -945,6 +958,64 @@ func TestKeystoreExportWhoseCommitFailsHandsOutNothing(t *testing.T) {
 	}
 }
 
+// An import whose commit fails reports no key as imported: the answer is
+// the commit's error, without the dispositions and the summary of rows
+// that were rolled back, and the keys are not in the keystore.
+func TestKeystoreImportWhoseCommitFailsReportsNothingImported(t *testing.T) {
+	z := keystoreScope(t)
+	own := z["own"]
+	dk := testDnssecKey(t, own, 256)
+	for dk.Keyid == zoneKeyID(t, "dnssec", own) {
+		dk = testDnssecKey(t, own, 256)
+	}
+	sk := testBulkSig0Key(t, own)
+	for sk.Keyid == zoneKeyID(t, "sig0", own) {
+		sk = testBulkSig0Key(t, own)
+	}
+	imports := []KeystorePost{
+		{Command: "dnssec-mgmt", SubCommand: "bulk-import", BulkDnssecKeys: []BulkDnssecKey{dk}},
+		{Command: "sig0-mgmt", SubCommand: "bulk-import", BulkSig0Keys: []BulkSig0Key{sk}},
+		{Command: "tsig-mgmt", SubCommand: "bulk-import", BulkTsigKeys: []BulkTsigKey{{Keyname: "fresh-bulk.", Algorithm: "hmac-sha256", Secret: b64Secret16}}},
+		{Command: "tsig-mgmt", SubCommand: "import", TsigImportFormat: "bind",
+			TsigImportData: `key "fresh-import." { algorithm hmac-sha256; secret "` + b64Secret16 + `"; };`},
+	}
+	dnssecKeys, sig0Keys := keyCount(t, "DnssecKeyStore", own), keyCount(t, "Sig0KeyStore", own)
+
+	prev := commitKeystoreTx
+	t.Cleanup(func() { commitKeystoreTx = prev })
+	commitKeystoreTx = func(tx *Tx) error {
+		tx.Rollback()
+		return errors.New("injected commit failure")
+	}
+	for _, id := range []*ApiIdentity{&appCaller, &socketCaller} {
+		for _, kp := range imports {
+			resp, _ := postKeystore(t, kp, id)
+			if !resp.Error || !strings.Contains(resp.ErrorMsg, "injected commit failure") {
+				t.Errorf("%s %s as %s, commit failing: %q, want the commit's error", kp.Command, kp.SubCommand, id.Name, resp.ErrorMsg)
+			}
+			if len(resp.BulkDispositions) != 0 || len(resp.TsigImport) != 0 || resp.Msg != "" {
+				t.Errorf("%s %s as %s, commit failing, reports %+v %+v %q; want nothing imported",
+					kp.Command, kp.SubCommand, id.Name, resp.BulkDispositions, resp.TsigImport, resp.Msg)
+			}
+		}
+	}
+	commitKeystoreTx = prev
+	if keyCount(t, "DnssecKeyStore", own) != dnssecKeys || keyCount(t, "Sig0KeyStore", own) != sig0Keys {
+		t.Error("an import whose commit failed left keys in the keystore")
+	}
+	for _, name := range []string{"fresh-bulk.", "fresh-import."} {
+		if _, err := getTsigKeystoreByName(Conf.Internal.KeyDB, name); err == nil {
+			t.Errorf("TSIG key %s is in the keystore after a failed commit", name)
+		}
+	}
+
+	// The same import that commits reports its key.
+	if resp, _ := postKeystore(t, imports[1], &socketCaller); resp.Error || len(resp.BulkDispositions) != 1 ||
+		resp.BulkDispositions[0].Status != BulkStatusImported || resp.Msg == "" {
+		t.Errorf("sig0 bulk-import that commits: %q %+v %q, want the key imported", resp.ErrorMsg, resp.BulkDispositions, resp.Msg)
+	}
+}
+
 // A DNSSEC add or setstate changes the zone its key is written under (the
 // DNSKEY's owner name; Keyname), and that zone is republished and re-signed
 // after the commit, an add whatever state it gives the key. A request whose Zone names another zone is refused
@@ -988,8 +1059,12 @@ func TestKeystoreWriteZoneDecidesTheRepublish(t *testing.T) {
 		return out
 	}
 	state := func(zone string) string {
+		t.Helper()
 		var s string
-		Conf.Internal.KeyDB.QueryRow(`SELECT state FROM DnssecKeyStore WHERE zonename=? AND keyid=?`, zone, zoneKeyID(t, "dnssec", zone)).Scan(&s)
+		if err := Conf.Internal.KeyDB.QueryRow(`SELECT state FROM DnssecKeyStore WHERE zonename=? AND keyid=?`,
+			zone, zoneKeyID(t, "dnssec", zone)).Scan(&s); err != nil {
+			t.Fatalf("the DNSSEC key of %s: %v", zone, err)
+		}
 		return s
 	}
 	count := func(table, zone string) int { return keyCount(t, table, zone) }
@@ -1001,12 +1076,13 @@ func TestKeystoreWriteZoneDecidesTheRepublish(t *testing.T) {
 
 	// setstate: the key in one zone, Zone naming another.
 	before := gens()
+	stateBefore := state(z["own"])
 	resp, _ := postKeystore(t, setstate(z["own"], z["api"], DnskeyStateRetired), &socketCaller)
 	if !resp.Error || !strings.Contains(resp.ErrorMsg, "the key is in zone "+z["own"]+", but the request names zone "+z["api"]) {
 		t.Errorf("setstate of an own-zone key naming another zone: %q, want refused", resp.ErrorMsg)
 	}
-	if s := state(z["own"]); s == DnskeyStateRetired {
-		t.Error("the refused setstate changed the key's state")
+	if s := state(z["own"]); s != stateBefore {
+		t.Errorf("the refused setstate changed the key's state from %q to %q", stateBefore, s)
 	}
 	if r, p := resigned(), republished(before); len(r)+len(p) != 0 {
 		t.Errorf("the refused setstate re-signed %v and republished %v", r, p)
@@ -1110,6 +1186,121 @@ func TestKeystoreWriteZoneDecidesTheRepublish(t *testing.T) {
 	byZone := KeystorePost{Command: "sig0-mgmt", SubCommand: "delete", Zone: z["own"], Keyid: zoneKeyID(t, "sig0", z["own"])}
 	if resp, _ := postKeystore(t, byZone, &socketCaller); resp.Error || count("Sig0KeyStore", z["own"]) != 0 {
 		t.Errorf("sig0 delete by Zone alone: %q, %d key(s) left", resp.ErrorMsg, count("Sig0KeyStore", z["own"]))
+	}
+}
+
+// A SIG(0) add whose Zone names another zone than the KEY's owner, and a
+// generate whose Zone and Keyname name two zones, are refused before
+// anything is written, for an operator too, also when an application owns
+// both zones. One name, or two spellings of one, is no conflict. An
+// operator's generate may name a key below Zone (the daemon's own keys
+// for a target below the apex are made so).
+func TestKeystoreSig0AddAndGenerateNameOneZone(t *testing.T) {
+	z := keystoreScope(t)
+	own, granted, other := z["own"], z["granted"], z["other"]
+	below := "updates." + other
+	keys := func() int {
+		n := 0
+		for _, zone := range []string{own, granted, other, below} {
+			n += keyCount(t, "Sig0KeyStore", zone)
+		}
+		return n
+	}
+	// An add's key, made when the request is sent, with a key tag the
+	// zone does not have yet: one it has would be replaced, not added.
+	addOf := func(owner, zone string) func() KeystorePost {
+		return func() KeystorePost {
+			sk := testBulkSig0Key(t, owner)
+			for {
+				var n int
+				if err := Conf.Internal.KeyDB.QueryRow(`SELECT COUNT(*) FROM Sig0KeyStore WHERE zonename=? AND keyid=?`,
+					owner, int(sk.Keyid)).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				if n == 0 {
+					break
+				}
+				sk = testBulkSig0Key(t, owner)
+			}
+			pkc, err := PrepareKeyCache(sk.PrivateKey, sk.KeyRR)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return KeystorePost{Command: "sig0-mgmt", SubCommand: "add", Zone: zone, PrivateKeyCache: pkc, State: Sig0StateCreated}
+		}
+	}
+	genOf := func(keyname, zone string) func() KeystorePost {
+		return func() KeystorePost {
+			return KeystorePost{Command: "sig0-mgmt", SubCommand: "generate", Zone: zone, Keyname: keyname,
+				Algorithm: 15, State: Sig0StateCreated}
+		}
+	}
+
+	for _, tc := range []struct {
+		what string
+		kp   func() KeystorePost
+		id   *ApiIdentity
+		want string
+	}{
+		{"an application's add of a granted-zone KEY naming its own zone", addOf(granted, own), &appCaller,
+			"add: the KEY's owner name is " + granted + ", but the request names zone " + own},
+		{"an operator's add of an own-zone KEY naming another zone", addOf(own, other), &socketCaller,
+			"add: the KEY's owner name is " + own + ", but the request names zone " + other},
+		{"an application's generate for its granted zone naming its own", genOf(granted, own), &appCaller,
+			"generate: Keyname is " + granted + ", but the request names zone " + own},
+		{"an operator's generate for a name outside Zone", genOf(own, other), &socketCaller,
+			"generate: Keyname is " + own + ", but the request names zone " + other},
+	} {
+		before := keys()
+		if resp, _ := postKeystore(t, tc.kp(), tc.id); !resp.Error || !strings.Contains(resp.ErrorMsg, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.what, resp.ErrorMsg, tc.want)
+		}
+		if after := keys(); after != before {
+			t.Errorf("%s: %d SIG(0) key(s) after the refusal, had %d", tc.what, after, before)
+		}
+	}
+
+	for _, tc := range []struct {
+		what string
+		kp   func() KeystorePost
+		id   *ApiIdentity
+		zone string
+	}{
+		{"an application's add with no Zone", addOf(granted, ""), &appCaller, granted},
+		{"an application's add with Zone in upper case", addOf(granted, strings.ToUpper(strings.TrimSuffix(granted, "."))), &appCaller, granted},
+		{"an application's generate by Zone alone", genOf("", own), &appCaller, own},
+		{"an application's generate by Keyname alone", genOf(own, ""), &appCaller, own},
+		{"an application's generate with both, one in upper case", genOf(strings.ToUpper(own), own), &appCaller, own},
+		{"an operator's generate for a name below Zone", genOf(below, other), &socketCaller, below},
+	} {
+		before := keyCount(t, "Sig0KeyStore", tc.zone)
+		if resp, _ := postKeystore(t, tc.kp(), tc.id); resp.Error {
+			t.Errorf("%s: %s", tc.what, resp.ErrorMsg)
+		}
+		if n := keyCount(t, "Sig0KeyStore", tc.zone); n != before+1 {
+			t.Errorf("%s: %s has %d SIG(0) key(s), want %d", tc.what, tc.zone, n, before+1)
+		}
+	}
+}
+
+// A sig0-mgmt subcommand that Sig0KeyMgmt does not have is an error, as
+// for tsig-mgmt and dnssec-mgmt: one in another spelling, which the
+// application table reads as the subcommand it spells, does nothing and
+// must not answer as done.
+func TestKeystoreSig0UnknownSubcommandIsAnError(t *testing.T) {
+	z := keystoreScope(t)
+	own := z["own"]
+	id := zoneKeyID(t, "sig0", own)
+	for _, caller := range []*ApiIdentity{&appCaller, &socketCaller} {
+		for _, sub := range []string{" delete ", "Delete"} {
+			kp := KeystorePost{Command: "sig0-mgmt", SubCommand: sub, Zone: own, Keyname: own, Keyid: id}
+			if resp, _ := postKeystore(t, kp, caller); !resp.Error || !strings.Contains(resp.ErrorMsg, "unknown sig0-mgmt subcommand") {
+				t.Errorf("sig0-mgmt %q as %s: %q, want an unknown subcommand error", sub, caller.Name, resp.ErrorMsg)
+			}
+		}
+	}
+	if zoneKeyID(t, "sig0", own) != id {
+		t.Error("an unknown subcommand changed the zone's SIG(0) key")
 	}
 }
 
@@ -1333,6 +1524,57 @@ func TestKeystorePurgeAllIsASelector(t *testing.T) {
 	}
 }
 
+// A zone's purge finds its removed keys under its name in any case: a row
+// written in another case before writes were canonical, which delete
+// marks removed by finding it so, can be purged without purging every
+// zone. Each stored name keeps its own three most recent, as under "all".
+func TestKeystorePurgeFindsRemovedKeysInAnyCase(t *testing.T) {
+	z := keystoreScope(t)
+	own := z["own"]
+	legacyName := "Own.Example."
+	if !strings.EqualFold(legacyName, own) {
+		t.Fatalf("%s is not %s in another case", legacyName, own)
+	}
+	used := map[uint16]bool{zoneKeyID(t, "dnssec", own): true}
+	tx, err := Conf.Internal.KeyDB.Begin("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n < 4; {
+		k := testDnssecKey(t, legacyName, 256)
+		if used[k.Keyid] {
+			continue
+		}
+		used[k.Keyid] = true
+		if err := insertKeyRowTx(tx, KeyRow{Zone: legacyName, State: DnskeyStateRemoved, Keyid: k.Keyid, Flags: 256,
+			Algorithm: "ED25519", Creator: "test", PrivateKey: k.PrivateKey, KeyRR: k.KeyRR}); err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	dry, _ := postKeystore(t, KeystorePost{Command: "dnssec-mgmt", SubCommand: "purge", Zone: own}, &socketCaller)
+	var names []string
+	for _, k := range dry.Dnskeys {
+		names = append(names, k.Name)
+	}
+	if dry.Error || strings.Join(names, " ") != legacyName {
+		t.Errorf("dry-run purge of %s: %q, would purge in %v; want one key of %s", own, dry.ErrorMsg, names, legacyName)
+	}
+	if resp, _ := postKeystore(t, KeystorePost{Command: "dnssec-mgmt", SubCommand: "purge", Zone: own, Force: true}, &socketCaller); resp.Error {
+		t.Errorf("purge of %s: %s", own, resp.ErrorMsg)
+	}
+	if n := keyCount(t, "DnssecKeyStore", legacyName); n != 3 {
+		t.Errorf("%d key(s) stored as %s after the purge, want the 3 most recent", n, legacyName)
+	}
+	if n := keyCount(t, "DnssecKeyStore", own); n != 1 {
+		t.Errorf("%d key(s) stored as %s after the purge, want its active key", n, own)
+	}
+}
+
 // An add whose commit succeeds and whose signing-key republish then fails
 // says so: the row is committed and the answer is an error that says the
 // zone does not serve the change yet. The re-sign still goes, and cannot
@@ -1464,10 +1706,13 @@ func TestAppKeystoreWriteHeldPastItsCheckHoldsOffASetOwner(t *testing.T) {
 		<-proceed
 	}
 	generated := make(chan *httptest.ResponseRecorder, 1)
+	// Closed when the generate's goroutine has returned, whether or not
+	// the test has read its answer from generated.
+	genDone := make(chan struct{})
 	t.Cleanup(func() {
 		release()
 		select {
-		case <-generated:
+		case <-genDone:
 		case <-time.After(5 * time.Second):
 		}
 		testHookKeystoreAppChecked = nil
@@ -1475,6 +1720,7 @@ func TestAppKeystoreWriteHeldPastItsCheckHoldsOffASetOwner(t *testing.T) {
 
 	gen := KeystorePost{Command: "sig0-mgmt", SubCommand: "generate", Zone: own, Algorithm: 15, State: "created"}
 	go func() {
+		defer close(genDone)
 		generated <- postAs(t, Conf.Internal.KeyDB.APIkeystore(&Conf), http.MethodPost, "/api/v1/keystore", gen, &appCaller)
 	}()
 	select {
@@ -1547,16 +1793,20 @@ func TestAppKeystoreWriteWaitsForASetOwnerAndIsRefused(t *testing.T) {
 		<-proceed
 	}
 	handed := make(chan error, 1)
+	// Closed when the setowner's goroutine has returned, whether or not
+	// the test has read its result from handed.
+	handDone := make(chan struct{})
 	t.Cleanup(func() {
 		release()
 		select {
-		case <-handed:
+		case <-handDone:
 		case <-time.After(5 * time.Second):
 		}
 		testHookApiOwnerWriting = nil
 	})
 
 	go func() {
+		defer close(handDone)
 		_, _, err := Conf.SetZoneApiOwner(own, "cert:other")
 		handed <- err
 	}()
