@@ -128,7 +128,9 @@ iterating from the root. The resolver still iterates (RD=0) and follows
 referrals below the stub.
 
 `servers:` is a list of objects, not a list of addresses; `addrs:` holds bare
-IP literals (no port). `transport:` is optional: the transports to ask the
+IP literals (no port). An IPv6 address in brackets is read as the bare one;
+an address with a port is left out, with a warning in the log.
+`transport:` is optional: the transports to ask the
 server over, with their weights written as in an OOTS signal, e.g.
 `"dot:100"` (DoT first, every query) or `"doq:30,dot:70"`. Without it the
 server is asked over `do53`. Do53 stays the last resort when the transports
