@@ -191,3 +191,82 @@ func TestSig0ReimportRefusesADifferentTrustStoreKey(t *testing.T) {
 		t.Errorf("--force left the other key in the TrustStore: %s", trustKeyRR())
 	}
 }
+
+// The same conflict on the path that writes a NEW keystore row: the
+// TrustStore holds a different KEY under the same owner and keyid, and an
+// unforced add must not replace it (the mirror add would, and verification
+// would move to the new key). Nothing is written. --force replaces it. A row
+// of the same key stays as it is, whatever its trust flags hold.
+func TestSig0AddOfANewKeyDoesNotReplaceATrustStoreRow(t *testing.T) {
+	a := storedJWKTestKey(t, dns.TypeKEY, dns.ED25519, 256)
+	b := storedJWKTestKey(t, dns.TypeKEY, dns.ED25519, 256)
+	zone, keyid := a.rr.Hdr.Name, a.rr.KeyTag()
+	jwk, err := JWKForExport(dns.TypeKEY, a.keyRR, a.privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kdb := newTestKeyDB(t)
+	add := func(force bool) (*KeystoreResponse, error) {
+		return kdb.Sig0KeyMgmt(nil, KeystorePost{SubCommand: "add", Zone: zone, JWK: jwk, State: Sig0StateCreated, Force: force})
+	}
+	putTrustRow := func(keyRR string, trusted int) {
+		if _, err := kdb.DB.Exec(`INSERT OR REPLACE INTO Sig0TrustStore (zonename, keyid, validated, dnssecvalidated, trusted, source, keyrr)
+VALUES (?, ?, 1, 0, ?, 'file', ?)`, zone, int(keyid), trusted, keyRR); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trustRow := func() (keyRR string, trusted int) {
+		if err := kdb.DB.QueryRow(`SELECT keyrr, trusted FROM Sig0TrustStore WHERE zonename=? AND keyid=?`,
+			zone, int(keyid)).Scan(&keyRR, &trusted); err != nil {
+			t.Fatal(err)
+		}
+		return keyRR, trusted
+	}
+	keystoreRows := func() (n int) {
+		if err := kdb.DB.QueryRow(`SELECT COUNT(*) FROM Sig0KeyStore WHERE zonename=? AND keyid=?`,
+			zone, int(keyid)).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// A different key in the TrustStore: refused, nothing written.
+	putTrustRow(b.keyRR, 1)
+	if _, err := add(false); err == nil || !strings.Contains(err.Error(), "different KEY") {
+		t.Fatalf("new key over a different TrustStore key: err = %v, want a conflict", err)
+	}
+	if n := keystoreRows(); n != 0 {
+		t.Errorf("a refused add wrote %d keystore rows", n)
+	}
+	if got, _ := trustRow(); !sameKeyRRText(got, b.keyRR) {
+		t.Errorf("a refused add rewrote the TrustStore row: %s", got)
+	}
+
+	// --force replaces it.
+	if _, err := add(true); err != nil {
+		t.Fatalf("--force: %v", err)
+	}
+	if n := keystoreRows(); n != 1 {
+		t.Errorf("--force wrote %d keystore rows, want 1", n)
+	}
+	if got, _ := trustRow(); !sameKeyRRText(got, a.keyRR) {
+		t.Errorf("--force left the other key in the TrustStore: %s", got)
+	}
+
+	// The same key, already in the TrustStore with a trust decision of the
+	// operator's: the add writes the keystore row and leaves the row alone.
+	if _, err := kdb.DB.Exec(`DELETE FROM Sig0KeyStore WHERE zonename=? AND keyid=?`, zone, int(keyid)); err != nil {
+		t.Fatal(err)
+	}
+	putTrustRow(a.keyRR, 0)
+	resp, err := add(false)
+	if err != nil || !strings.Contains(resp.Msg, "left as it is") {
+		t.Fatalf("new key over a TrustStore row of the same key: %v %+v", err, resp)
+	}
+	if n := keystoreRows(); n != 1 {
+		t.Errorf("the add wrote %d keystore rows, want 1", n)
+	}
+	if got, trusted := trustRow(); !sameKeyRRText(got, a.keyRR) || trusted != 0 {
+		t.Errorf("a TrustStore row of the same key was rewritten: %s trusted=%d", got, trusted)
+	}
+}

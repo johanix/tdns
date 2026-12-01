@@ -182,6 +182,20 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 		if found {
 			creator = curCreator.String
 		}
+		// A TrustStore row of this owner and keyid is not replaced without
+		// --force. A different KEY is refused, as on the skip path: the
+		// mirror add below would replace it and move verification to this
+		// key. A row of the same key stays as it is, whatever its trust flags
+		// hold. (An unforced add reaches here only for a key the keystore
+		// does not have yet; --force replaces both rows.)
+		trustRowExists := false
+		if !kp.Force {
+			exists, cerr := sig0TrustKeyConflict(tx, zone, keyid, pkc.KeyRR.String())
+			if cerr != nil {
+				return &resp, cerr
+			}
+			trustRowExists = exists
+		}
 		res, err = tx.Exec(addSig0KeySql, zone, kp.State, keyid,
 			dns.AlgorithmToString[pkc.Algorithm], creator, privkeyPEM, pkc.KeyRR.String())
 		if err != nil {
@@ -195,15 +209,20 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 			}
 		}
 
-		// Now also add the public key to the TrustStore.
-		tsresp, err := kdb.Sig0TrustMgmt(tx, sig0KeystoreMirrorPost(pkc.KeyRR.Header().Name, keyid, pkc.KeyRR.String()))
-		if err != nil {
-			return nil, err
+		// Now also add the public key to the TrustStore, unless a row of the
+		// same key is there already (see above).
+		if trustRowExists {
+			resp.Msg += "\nThe TrustStore already holds this key; left as it is."
+		} else {
+			tsresp, err := kdb.Sig0TrustMgmt(tx, sig0KeystoreMirrorPost(pkc.KeyRR.Header().Name, keyid, pkc.KeyRR.String()))
+			if err != nil {
+				return nil, err
+			}
+			resp.Msg += fmt.Sprintf("\nAdded public key to TrustStore: %s", tsresp.Msg)
 		}
 		// After commit only — see sig0InvalidateZones / BulkSig0InvalidateZones.
 		// The row's owner, not kp.Keyname: the CLI's add does not set Keyname.
 		sig0InvalidateZones = appendSig0InvalidateZone(sig0InvalidateZones, pkc.KeyRR.Header().Name)
-		resp.Msg += fmt.Sprintf("\nAdded public key to TrustStore: %s", tsresp.Msg)
 
 	case "bulk-export":
 		sel, err := NewKeySelector(kp.SelectExact, kp.SelectSubtree)
@@ -527,6 +546,29 @@ func sig0KeystoreMirrorPost(zone string, keyid uint16, keyRR string) TruststoreP
 	}
 }
 
+// sig0TrustKeyConflict reads the TrustStore row of a SIG(0) key. exists is
+// whether there is one. A row that holds a different KEY than keyRR is a
+// conflict and comes back as an error: the keystore would sign with one key
+// while the TrustStore verified with another, and a stale public key in the
+// TrustStore is worse than a missing one. Both add paths use it: the one
+// that writes nothing and the one that writes a new keystore row.
+func sig0TrustKeyConflict(tx *Tx, zone string, keyid uint16, keyRR string) (exists bool, err error) {
+	var cur string
+	switch serr := tx.QueryRow(`SELECT keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=?`,
+		zone, int(keyid)).Scan(&cur); {
+	case serr == nil:
+		if !sameKeyRRText(cur, keyRR) {
+			return true, fmt.Errorf("the TrustStore holds a different KEY for SIG(0) key %s keyid %d than the one being added; "+
+				"delete the TrustStore row and add the key again, or use --force to replace the TrustStore row "+
+				"(and the keystore row, if there is one)", zone, keyid)
+		}
+		return true, nil
+	case !errors.Is(serr, sql.ErrNoRows):
+		return false, fmt.Errorf("reading the TrustStore row of SIG(0) key %s keyid %d: %v", zone, keyid, serr)
+	}
+	return false, nil
+}
+
 // ensureSig0TrustRow restores the TrustStore copy of a SIG(0) key that is
 // already in the keystore, in the caller's transaction, when the TrustStore
 // has no row for it. A row of the same key is left alone, whatever its
@@ -538,18 +580,12 @@ func sig0KeystoreMirrorPost(zone string, keyid uint16, keyRR string) TruststoreP
 // (ErrSig0KeyTombstoned) and the error comes back, as it did when every add
 // went through the TrustStore.
 func (kdb *KeyDB) ensureSig0TrustRow(tx *Tx, zone string, keyid uint16, keyRR string) (note string, restored bool, err error) {
-	var cur string
-	switch serr := tx.QueryRow(`SELECT keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=?`,
-		zone, int(keyid)).Scan(&cur); {
-	case serr == nil:
-		if !sameKeyRRText(cur, keyRR) {
-			return "", false, fmt.Errorf("the TrustStore holds a different KEY for SIG(0) key %s keyid %d than the keystore does; "+
-				"delete the TrustStore row and add the key again, or use --force to replace the keystore row and the TrustStore row",
-				zone, keyid)
-		}
+	exists, err := sig0TrustKeyConflict(tx, zone, keyid, keyRR)
+	if err != nil {
+		return "", false, err
+	}
+	if exists {
 		return "", false, nil
-	case !errors.Is(serr, sql.ErrNoRows):
-		return "", false, fmt.Errorf("reading the TrustStore row of SIG(0) key %s keyid %d: %v", zone, keyid, serr)
 	}
 	tsresp, err := kdb.Sig0TrustMgmt(tx, sig0KeystoreMirrorPost(zone, keyid, keyRR))
 	if err != nil {
