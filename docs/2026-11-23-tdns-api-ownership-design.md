@@ -582,6 +582,25 @@ Part B (application clients and zone scope):
   its ownership again under `templateApplyMu`, as a rollover write does,
   and `rollover when`, like `rollover status`, refuses an application
   whose zone was replaced while the answer was computed.
+- After CodeRabbit (on #1188), second round: an application's
+  `policy-set`, `change-policy` and `policy-reset` hold `templateApplyMu`
+  from the ownership check through the change, as freeze does; it is
+  taken before the rollover lock and `policyApplyMu`. Under it the zone
+  must also still be the one served under its name: a freeze, thaw or
+  policy command whose zone a modify replaced while it waited is refused.
+  `rollover status`, `rollover when` and `zone desc` read by the zone's
+  name, so before they answer an application they check again that the
+  zone is the same one and still its own (setowner keeps the ZoneData).
+  `catalog create` by an application is refused for leftover keys, as
+  `zone add` is.
+  The same hold covers the rest of an application's zone changes: `bump`,
+  `write-zone`/`sync`, `sign-zone`, `resign-zone`, `journal truncate` and
+  `purge`, `parentsync bootstrap` and `roll-key` (until the parent has
+  answered), and `childsync publish`, `unpublish` and `reconcile` (until
+  the update or push is queued). `zone reload` and `delegation sync` hand
+  their work to an engine: the request is queued under the hold, without
+  blocking (a full queue is refused), and the answer is awaited with the
+  hold released.
 
 Part C (keystore for application clients):
 

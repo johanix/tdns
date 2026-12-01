@@ -295,6 +295,11 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	dir := t.TempDir()
 	conf.DynamicZones.ConfigFile = filepath.Join(dir, "dynamic.yaml")
 	conf.DynamicZones.ZoneDirectory = dir
+	// The file names the zone, as it does once the zone is added, so that
+	// its not naming it after the delete tells that the rewrite took effect.
+	if err := conf.writeDynamicConfigFile([]ZoneConf{zoneDataToZoneConf(zd, dir)}); err != nil {
+		t.Fatal(err)
+	}
 	prev := syncDynamicConfigDir
 	syncDynamicConfigDir = func(string) error { return errors.New("sync refused by the test") }
 	t.Cleanup(func() { syncDynamicConfigDir = prev })
@@ -310,6 +315,15 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	}
 	if _, back := Zones.Get(z); back {
 		t.Error("the zone is still in Zones")
+	}
+	cf, err := conf.loadDynamicConfigFile()
+	if err != nil {
+		t.Fatalf("reading the dynamic config file: %v", err)
+	}
+	for _, zc := range cf.Zones {
+		if zc.Name == z {
+			t.Error("the dynamic config file still names the zone")
+		}
 	}
 	if n := countRows(t, kdb, "DnssecKeyStore", "zonename", z); n != 2 {
 		t.Errorf("%d DNSSEC keys left, want the 2 kept", n)

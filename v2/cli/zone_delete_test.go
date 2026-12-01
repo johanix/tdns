@@ -6,6 +6,9 @@ package cli
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -204,6 +207,32 @@ func TestZoneDeleteCommandsStayWhole(t *testing.T) {
 	}
 }
 
+// A zone name a shell would change is quoted in those commands, so that a
+// pasted one acts on the zone deleted: "*.example." could expand to a file
+// named for another zone. An ordinary name prints as it stands
+// (TestZoneDeleteCommandsStayWhole).
+func TestZoneDeleteCommandsQuoteTheZone(t *testing.T) {
+	for zone, quoted := range map[string]string{
+		"*.example.":    `'*.example.'`,
+		"it's.example.": `'it'\''s.example.'`,
+	} {
+		for _, r := range []tdns.ZoneRemoval{
+			{Zone: zone, KeysError: "KeyDB.Begin timed out waiting"},
+			{Zone: zone, NotSynced: "the new dynamic config file is in place, but could not be synced to disk: input/output error"},
+		} {
+			lines := zoneDeleteOutput(r)
+			for _, want := range []string{
+				"  keystore dnssec clear --zone " + quoted + " --force",
+				"  keystore sig0 delete --zone " + quoted + " --keyid <keyid>",
+			} {
+				if !slices.Contains(lines, want) {
+					t.Errorf("%+v: no line %q in:\n%s", r, want, strings.Join(lines, "\n"))
+				}
+			}
+		}
+	}
+}
+
 // A delete refused while a SIG(0) key rollover of the zone runs is printed
 // wrapped to 72 characters, saying why and to try again.
 func TestZoneDeleteRefusalWidth(t *testing.T) {
@@ -220,5 +249,27 @@ func TestZoneDeleteRefusalWidth(t *testing.T) {
 	text := strings.Join(strings.Fields(strings.Join(lines, " ")), " ")
 	if want := "zone " + zone + " not deleted: a SIG(0) key rollover is in progress; try again when it finishes"; !strings.Contains(text, want) {
 		t.Errorf("the refusal reads:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
+// A reply whose removal report does not decode in full is no report: the
+// delete prints the decode error, as it did before there were reports,
+// rather than what decoded of the report and an exit with no reason.
+func TestZoneDeleteUndecodedReportIsNoReport(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"AppName":"tdns-auth","Error":true,"ErrorMsg":"keys not deleted",` +
+			`"Removal":{"zone":"example.com.","dnsseckeys":"three"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	api := tdns.NewClientWithOptions("auth", srv.URL+"/api/v1",
+		tdns.ClientOptions{Pins: []string{tdns.SPKISHA256(srv.Certificate())}})
+	cr, err := SendZoneCommand(api, tdns.ZonePost{Command: "delete", Zone: "example.com."})
+	if err == nil || !strings.Contains(err.Error(), "json.Unmarshal") {
+		t.Fatalf("the error is %v, want the decode error", err)
+	}
+	// RunZoneDelete prints the report instead of the error when there is one.
+	if cr.Removal != nil {
+		t.Errorf("a report decoded in part came back: %+v", *cr.Removal)
 	}
 }

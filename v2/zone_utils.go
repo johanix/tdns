@@ -2693,6 +2693,17 @@ func reloadWouldLoseChanges(zd *ZoneData) bool {
 }
 
 func (zd *ZoneData) ReloadZone(refreshCh chan<- ZoneRefresher, force bool, wait bool, timeoutStr string) (string, error) {
+	return zd.reloadZone(refreshCh, force, wait, timeoutStr, nil)
+}
+
+// reloadZone is ReloadZone with hold, for an application client's reload
+// (nil for any other caller): hold takes templateApplyMu and checks the
+// client's ownership of zd again (appZoneHold), and the refresh request is
+// queued under it, without blocking. The hold is released before the
+// answer is awaited: the refresh engine does the reload after the hold, by
+// the zone's name, and is never waited for under templateApplyMu. A full
+// refresh queue is refused rather than waited for there.
+func (zd *ZoneData) reloadZone(refreshCh chan<- ZoneRefresher, force bool, wait bool, timeoutStr string, hold func() (func(), error)) (string, error) {
 	if reloadWouldLoseChanges(zd) {
 		return "", fmt.Errorf("zone %s: the zone has changes that only memory holds, because the"+
 			" delta journal is not recording them; a reload would discard them. Write them out"+
@@ -2716,11 +2727,26 @@ func (zd *ZoneData) ReloadZone(refreshCh chan<- ZoneRefresher, force bool, wait 
 	confMu.Unlock()
 
 	var respch = make(chan RefresherResponse, 1)
-	refreshCh <- ZoneRefresher{
+	req := ZoneRefresher{
 		Name:     zd.ZoneName,
 		Response: respch,
 		Force:    force,
 		Wait:     wait,
+	}
+	if hold == nil {
+		refreshCh <- req
+	} else {
+		unlock, err := hold()
+		if err != nil {
+			return "", err
+		}
+		select {
+		case refreshCh <- req:
+			unlock()
+		default:
+			unlock()
+			return "", fmt.Errorf("zone %s: the refresh queue is full; nothing queued, ask again", zd.ZoneName)
+		}
 	}
 
 	var resp RefresherResponse

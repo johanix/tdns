@@ -151,9 +151,21 @@ func catalogAppRefusal(app string, data CatalogPost) error {
 	}
 	switch ApiAppScopeOf("/api/v1/catalog", data.Command, "") {
 	case AppNewZone:
-		// catalog create: an existing zone is refused by the handler,
-		// and the new catalog zone records the caller as its owner.
-		return nil
+		// catalog create: the new catalog zone records the caller as its
+		// owner. Checked as an application's zone add is, under
+		// templateApplyMu, where a delete removes a zone's keys: a name
+		// whose earlier zone left keys (zone delete --keep-keys) is
+		// refused, as the new zone would inherit them by its name. An
+		// empty name, and one that exists, are left to the handler, which
+		// refuses them as before.
+		if data.CatalogZone == "" {
+			return nil
+		}
+		name := dns.Fqdn(data.CatalogZone)
+		if _, exists := Zones.Get(name); exists {
+			return nil
+		}
+		return Conf.appAddRefusal(app, name)
 	case AppOwnCatalog:
 		if err := own(data.CatalogZone); err != nil {
 			return err

@@ -985,6 +985,10 @@ func SendZoneCommand(api *tdns.ApiClient, data tdns.ZonePost) (tdns.ZoneResponse
 
 	err = json.Unmarshal(buf, &cr)
 	if err != nil {
+		// A field of the wrong type leaves the rest decoded, so a removal
+		// report can be there in part. That is no report: without it
+		// RunZoneDelete prints this error rather than what decoded.
+		cr.Removal = nil
 		return cr, fmt.Errorf("error from json.Unmarshal: %v json: %q", err, string(buf))
 	}
 

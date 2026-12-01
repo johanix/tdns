@@ -777,7 +777,30 @@ func APIdelegation(delsyncq chan DelegationSyncRequest) func(w http.ResponseWrit
 			lgApi.Info("checking and syncing delegation data", "zone", dp.Zone)
 			syncreq.Command = "EXPLICIT-SYNC-DELEGATION"
 
-			delsyncq <- syncreq
+			// An application client's sync is queued under appZoneHold,
+			// without blocking, and its answer awaited with the hold
+			// released: the delegation syncher does the sync on zd, and is
+			// never waited for under templateApplyMu. A full queue is
+			// refused rather than waited for there.
+			if app := AppClientOf(r.Context()); app == "" {
+				delsyncq <- syncreq
+			} else {
+				unlock, err := appZoneHold(app, dp.Zone, zd)
+				if err != nil {
+					resp.Error = true
+					resp.ErrorMsg = err.Error()
+					return
+				}
+				select {
+				case delsyncq <- syncreq:
+					unlock()
+				default:
+					unlock()
+					resp.Error = true
+					resp.ErrorMsg = fmt.Sprintf("zone %s: the delegation sync queue is full; nothing queued, ask again", dp.Zone)
+					return
+				}
+			}
 
 			select {
 			case syncstate = <-respch:

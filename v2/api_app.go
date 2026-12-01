@@ -444,22 +444,74 @@ func appZoneRefusalByName(app, name string) error {
 	return appZoneRefusal(app, name, zd)
 }
 
+// appZoneRecheck is appZoneRefusal again for zd, the zone the handler
+// resolved for name and checked before it did what while says: refused
+// also when zd is no longer the zone served under name (removed, or
+// replaced by a modify or a delete and re-add). A read by the zone's name
+// may then have read another zone, and a change to zd would change a zone
+// that is served no more. zone setowner gives a zone its new owner on the
+// same ZoneData, so the owner is checked again too. For any other caller
+// it refuses nothing.
+func appZoneRecheck(app, name string, zd *ZoneData, while string) error {
+	if app == "" {
+		return nil
+	}
+	if cur, _ := Zones.Get(name); cur != zd {
+		return appRefusal(fmt.Sprintf("zone %s was removed or replaced while %s", name, while),
+			"ask again")
+	}
+	return appZoneRefusal(app, name, zd)
+}
+
 // appZoneHold is, for an application client, templateApplyMu taken and
 // its ownership of zd, the zone the handler resolved for name, checked
 // again under it, as a rollover write does (resolveRolloverWriteRequest):
 // zone setowner, modify and delete and a zone reload hold it, so the zone
-// stays the client's until unlock. For any other caller it takes nothing
-// and refuses nothing. The caller takes zd.mu, if at all, after it.
+// stays the client's, and the one served under name, until unlock. A zone
+// replaced while the command waited for the lock is refused: the command
+// would change the ZoneData that is served no more. For any other caller
+// it takes nothing and refuses nothing. The caller takes zd.mu, the
+// rollover lock and policyApplyMu, if at all, after it.
 func appZoneHold(app, name string, zd *ZoneData) (unlock func(), err error) {
 	if app == "" {
 		return func() {}, nil
 	}
 	templateApplyMu.Lock()
-	if err := appZoneRefusal(app, name, zd); err != nil {
+	if err := appZoneRecheck(app, name, zd, "the command waited"); err != nil {
 		templateApplyMu.Unlock()
 		return nil, err
 	}
 	return templateApplyMu.Unlock, nil
+}
+
+// appHeldZoneCommands are the /zone commands that change a zone, or what is
+// stored about it, and do so in the handler: for an application client
+// APIzone runs them under appZoneHold, from the ownership check until they
+// are done. Not here: update, checked again under zd.mu where it is applied
+// (appUpdateTargetRefusalLocked); reload, which queues its work for the
+// refresh engine (reloadZone); add, modify and delete, checked in their
+// cores under templateApplyMu.
+var appHeldZoneCommands = map[string]bool{
+	"bump":          true,
+	"write-zone":    true,
+	"sync":          true,
+	"sign-zone":     true,
+	"resign-zone":   true,
+	"policy-set":    true,
+	"change-policy": true,
+	"policy-reset":  true,
+	"freeze":        true,
+	"thaw":          true,
+}
+
+// appHeldZoneCommand says whether APIzone runs zp under appZoneHold: one of
+// appHeldZoneCommands, or a journal truncate or purge (its other
+// subcommands only read).
+func appHeldZoneCommand(zp ZonePost) bool {
+	if zp.Command == "journal" {
+		return zp.SubCommand == "truncate" || zp.SubCommand == "purge"
+	}
+	return appHeldZoneCommands[zp.Command]
 }
 
 // appUpdateRefusal checks that every RR of a zone update is at or below the
