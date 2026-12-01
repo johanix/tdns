@@ -130,6 +130,11 @@ pair, the private half as PEM or, with `--format bind`, in bind's own format.
 What each side accepts and writes is under [key formats](#key-formats). For
 moving more than one key at a time, use the bulk commands below.
 
+Until decoded-key comparison lands (#1100): a key that is already in the keystore (same zone and keyid) is
+replaced without any check, even when it is the same key, and its state goes
+back to `created`: re-importing an `active` key resets it. The next PR in the
+stack (#1100) compares the decoded keys and refuses to replace by accident.
+
 ### Lifecycle
 
 | Command | |
@@ -213,9 +218,11 @@ Selection is additive and repeatable:
 For TSIG the flags are `--key` / `--keys`, with the same semantics — TSIG keys
 are named rather than zone-scoped, so calling them zones would be a lie.
 
-DNSSEC and SIG(0) exports also take `--format pem|bind`. `pem` is the default,
-and the only format `bulk-import` and pre-load read back; `bind` is for handing
-keys to bind9 or another tool that reads its key files. See
+DNSSEC and SIG(0) exports also take `--format pem|bind|jwk`. `pem` is the
+default; `bind` is for handing keys to bind9 or another tool that reads its key
+files; `jwk` writes each private key as a DNSSEC JWK
+(draft-schlyter-dnsop-dnssec-jwk). `bulk-import` and pre-load read `pem` and
+`jwk` directories back. See
 [key formats](#key-formats), including why re-exporting into a bind-format
 directory is less forgiving than the merge described next.
 
@@ -243,6 +250,9 @@ noise that hides the real change.
     Kpq.example.+015+52388.key
     Kpq.example.+015+52388.private
 ```
+
+With `--format jwk` each `.private` is replaced by a `.jwk` file holding the
+key as a JWK; the `.key` file is written as before.
 
 The manifest is not decoration, and an export directory without one is not
 usable. A `K<name>+<alg>+<keyid>.{key,private}` pair records nothing about
@@ -293,6 +303,11 @@ Worth knowing about the format:
   binary that does not link its algorithm.
 - Optional fields are omitted rather than written empty, and a manifest from a
   newer format version is refused rather than half-understood.
+- **A JWK export names `jwk_file` instead of `private_file`.** Such a manifest
+  is written as version 2; one with PEM or bind files only stays version 1, so
+  binaries that predate JWK still read it. The version follows the content: a
+  directory re-exported as PEM goes back to version 1. Key state and timing
+  stay in the manifest either way, because a JWK carries none.
 
 ### Importing
 
@@ -325,6 +340,12 @@ one.
 
 An import is all-or-nothing: one invalid key rolls the whole batch back.
 
+Until decoded-key comparison lands (#1100): "identical" compares the private key as PEM text, and
+the `creator` field as well. The same key in another tool's PEM encoding (or
+with another creator) is therefore reported as a `conflict` and skipped, and
+`--force` replaces it. The next PR in the stack (#1100) compares the decoded
+keys.
+
 **What is checked.** The private key is stored verbatim, never parsed — which is
 what lets a key restore into a binary that has no implementation for its
 algorithm (it will fail later, loudly, if the zone tries to sign with it). It is
@@ -333,6 +354,11 @@ holds; see [key formats](#key-formats) below. The public half *is* parsed, as a
 cheap crypto-free consistency check: owner name must match the zone, flags and
 keytag must match what the manifest claims. That catches a manifest that has
 drifted from its own files.
+
+A key that comes as a JWK (`jwk_file`) is the exception: it is parsed, in the
+daemon, and must pass all of the draft's import rules, including the check
+that the private key gives the public one. Its algorithm must therefore be
+linked into the daemon. See [key formats](#key-formats).
 
 ### Key formats
 
@@ -405,8 +431,77 @@ Activate: 20260806085839
 - **TSIG has no `--format`.** A TSIG secret is not a private key and has no
   file to format.
 
+`--format jwk` writes each private key as a JSON Web Key after
+draft-schlyter-dnsop-dnssec-jwk, in `K<name>+<alg>+<keyid>.jwk` in place of
+the `.private` file:
+
+```json
+{
+  "kid": "Gdxx70GZ3hlwc4KUPbGUspKQ303dplPhuU7SslPV1ng",
+  "kty": "OKP",
+  "crv": "Ed25519",
+  "x": "aIufB25wu_A9nLOZOm7ZlAxkdQyeCqAQcH7wMCg8DVo",
+  "d": "LrIfCpsKYav5oA8R9AoMipYE990WHLd6tceF2w-p4pM",
+  "dnskey": {
+    "name": "pq.example.",
+    "flags": 257,
+    "protocol": 3,
+    "algorithm": 15,
+    "keytag": 37134
+  }
+}
+```
+
+- **Key material** uses the JWK key types: `RSA` (all CRT members), `EC`
+  (P-256, P-384), `OKP` (Ed25519, Ed448) and `AKP` (ML-DSA-44, -65, -87).
+  `kid` is the RFC 7638 thumbprint and `keytag` is always written; `alg`
+  appears only on `AKP` keys, which need it. The DNSSEC algorithm comes from
+  `algorithm`, since `RSA` alone cannot tell RSASHA256 from RSASHA512.
+- **DNSSEC keys carry `"dnskey"`, SIG(0) keys `"sig0key"`**, never the other
+  way round. A SIG(0) KEY has flags 256, and in `"dnskey"` it would import
+  into any DNSSEC signer as a ZSK; a consumer that does not know `"sig0key"`
+  finds no `"dnskey"` and rejects the key. `"sig0key"` is tdns's proposal and
+  not (yet) in the draft. Which one is written follows the store the key is
+  in; a row whose RR type does not match its store is refused.
+- **ML-DSA exports the 32-byte seed** as `"priv"`. A key stored by a tdns
+  release before the seed form, or imported in the expanded-only form, has no
+  seed, and the seed cannot be recovered from the expanded key: export
+  refuses it with a message that says so. Such a key still exports as `pem`
+  or `bind`; to get a JWK, replace it with a new key through a rollover
+  (keys generated now keep their seed).
+- **ML-DSA-65 and ML-DSA-87 use algorithms 200 and 201**, the
+  dnssec-algorithms registry's numbers, not IANA's. The JWK is written, but
+  it only interoperates with peers that use the same numbers, so each such
+  key gets a `WARNING` line on stderr; the export still succeeds.
+- **Algorithms with no JWK form** are refused: DSA, the GOST algorithms and
+  SM2SM3 (draft section 2.5), and the post-quantum families tdns registers
+  beyond ML-DSA (SLH-DSA, Falcon, MAYO, SNOVA, SQIsign, QR-UOV, CROSS), for
+  which no JOSE key type is defined. Export those as `pem` or `bind`.
+- **`bulk-export --format jwk` fails the run** on a key it cannot write.
+  `--skip-unsupported` leaves such keys out instead. It is loud about it: one
+  `WARNING` line per key on stderr, naming zone, keyid, algorithm and reason,
+  and a closing `WARNING: N key(s) NOT written by this run` line, also when
+  no key was written at all. Files already in the export directory from an
+  earlier export (a PEM or BIND file of the same key, say) are left as they
+  are: the line speaks for this run, not for the directory. The exit status
+  stays 0, since the skip was asked for. It
+  is refused with any other format. A key whose private and
+  public halves do not match is a broken row, not an unsupported one, and
+  fails the run either way.
+- **Every JWK is checked before it is written**: it is parsed back with the
+  draft's import rules, including the check that the private key matches the
+  public one, and must rebuild the stored DNSKEY or KEY and the stored private
+  key.
+- **Key state and timing are not in the JWK** (the draft carries none); in a
+  bulk export they stay in the manifest, which names the file as `jwk_file`.
+- **A JWK file is a cleartext private key**, mode 0600 like a `.private`
+  file. The draft recommends JWE for private keys in transit; tdns does not
+  encrypt exports (yet).
+
 The manifest is written either way, but a `--format bind` directory is not one
 `bulk-import` or pre-load will take as it is. Run `bulk-convert` on it first.
+A `--format jwk` directory is: `bulk-import` and pre-load read each
+`jwk_file`, as described below.
 
 **On the way in** there are three paths, and they differ, deliberately:
 
@@ -418,7 +513,8 @@ The manifest is written either way, but a `--format bind` directory is not one
   (`EC PRIVATE KEY`) and encrypted PKCS#8 (`ENCRYPTED PRIVATE KEY`) are
   refused with an error naming the PEM block type; `openssl pkey` rewrites any
   of them as plain PKCS#8.
-- **`bulk-import`** and pre-load accept PEM only, and refuse anything else with
+- **`bulk-import`** and pre-load accept PEM (and JWK files, below) only, and
+  refuse anything else with
   a message pointing at `bulk-convert` for a directory of BIND-format keys, or
   the single-key `import` for one key. They store the blob verbatim,
   so accepting a BIND-format key would mean writing a non-PEM value into the
@@ -426,9 +522,34 @@ The manifest is written either way, but a `--format bind` directory is not one
 - **`bulk-convert`** turns a directory of bind9 or Cascade key files into PEM
   plus a manifest, which the other two then read. See
   [converting keys from other signers](#converting-keys-from-other-signers).
+- **JWK files** come in through the first two: `import` (or `add`) takes a
+  `--file` ending in `.jwk`, and `bulk-import` and pre-load read the
+  manifest's `jwk_file` entries. Either way the JWK goes to the daemon
+  unparsed, and the daemon:
+  - refuses a JWK of the other kind, naming the mismatch: `"sig0key"` into
+    the DNSSEC keystore, or `"dnskey"` into the SIG(0) keystore. One with
+    both parameters, or neither, is refused too;
+  - refuses an algorithm it does not link: unlike a PEM key, a JWK has to be
+    rebuilt as PKCS#8, and its private key checked, before it can be stored;
+  - applies the draft's five import rules, the private/public check among
+    them; any failure rejects the key, and in a bulk import the whole batch;
+  - refuses a public-only JWK, since the keystore holds private keys;
+  - stores the key as PKCS#8 PEM (RFC 9881 seed form for ML-DSA, so the seed
+    survives and the key can be exported as JWK again) plus the DNSKEY or KEY
+    rebuilt from the JWK.
 
-`import` and `bulk-convert` parse the private key, and they do it in
-`tdns-cli`, which links only the algorithms every tdns binary has: the
+  The `.key` file beside a `.jwk` (or the manifest's `public_file`), when
+  there is one, must be the key the JWK holds; its text is stored, TTL and
+  all, so an export and re-import leaves the row unchanged. Without one the
+  rebuilt RR gets TTL 3600, as a generated key does. State and owner follow
+  the other formats: a single-key import is stored in state `created` and the
+  key's owner must be `--zone` (the daemon checks it, since only the daemon
+  reads the JWK); a bulk import takes state and timing from the manifest,
+  with the same `imported`/`unchanged`/`conflict`/`replaced` outcomes. A
+  manifest entry naming both `private_file` and `jwk_file` is refused.
+
+`import` of a PEM or bind key and `bulk-convert` parse the private key, and
+they do it in `tdns-cli`, which links only the algorithms every tdns binary has: the
 classical ones, ED448 and ML-DSA-44. A key in any other PQ algorithm cannot go
 through either. It has to arrive as PEM in an export directory, through
 `bulk-import` or pre-load: those never parse the private key, which is what

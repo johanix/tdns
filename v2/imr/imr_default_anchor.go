@@ -31,7 +31,8 @@ import (
 // names b.root-servers.net), and the config cannot tell the two apart. So
 // with any of the three and no anchor configured, the resolver asks the root:
 // it fetches its DNSKEY RRset and uses the compiled-in anchor if a key in it
-// matches the anchor and signs the set (imr_root_anchor_probe.go). A root that
+// matches the anchor and signs the set with a signature valid now
+// (imr_root_anchor_probe.go). A root that
 // does not match gets no anchor, as before, and a warning that nothing will
 // validate.
 

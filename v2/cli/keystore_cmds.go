@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -25,7 +26,7 @@ var keyid int
 var NewState, filename, keytype, outdir string
 var keyExportFormat string
 
-const keyFormatHelp = "Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3)"
+const keyFormatHelp = "Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file)"
 
 // NewKeystoreCmd returns a fresh "keystore" command tree bound to the
 // given role. The subtree (sig0 + dnssec branches with their children
@@ -473,13 +474,17 @@ func newKeystoreSig0Cmd(role string) *cobra.Command {
 		Use:   "add",
 		Short: "Add a new SIG(0) key pair to the keystore",
 		Long: `Add a new SIG(0) key pair to the keystore. Required arguments are the name of the file
-containing either the private or the public SIG(0) key and the name of the zone.`,
+containing either the private or the public SIG(0) key and the name of the zone.
+A file ending in .jwk is read as a SIG(0) JWK ("sig0key" parameter); the daemon
+checks it and refuses a DNSSEC JWK ("dnskey").
+
+` + singleKeyImportCaveat,
 		Run: func(cmd *cobra.Command, args []string) {
 			PrepArgs("filename", "childzone")
 			sig0KeyMgmt(role, "add")
 		},
 	}
-	add.Flags().StringVarP(&filename, "file", "f", "", "Name of file containing either pub or priv SIG(0) data")
+	add.Flags().StringVarP(&filename, "file", "f", "", "Key file: the .key or .private of a pair, or a .jwk JWK")
 	add.Flags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "Zone to add SIG(0) key for")
 	add.MarkFlagRequired("file")
 	add.MarkFlagRequired("zone")
@@ -487,12 +492,13 @@ containing either the private or the public SIG(0) key and the name of the zone.
 	importCmd := &cobra.Command{
 		Use:   "import",
 		Short: "Add a new SIG(0) key pair to the keystore",
+		Long:  "Same as add.\n\n" + singleKeyImportCaveat,
 		Run: func(cmd *cobra.Command, args []string) {
 			PrepArgs("filename", "childzone")
 			sig0KeyMgmt(role, "import")
 		},
 	}
-	importCmd.Flags().StringVarP(&filename, "file", "f", "", "Name of file containing either pub or priv SIG(0) data")
+	importCmd.Flags().StringVarP(&filename, "file", "f", "", "Key file: the .key or .private of a pair, or a .jwk JWK")
 	importCmd.Flags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "Zone to import SIG(0) key for")
 	importCmd.MarkFlagRequired("file")
 	importCmd.MarkFlagRequired("zone")
@@ -536,7 +542,16 @@ containing either the private or the public SIG(0) key and the name of the zone.
 convention: K<zone>+<alg-num>+<keyid>.private and .key (zone-file KEY RR).
 The private half is written as PKCS#8 PEM, or as bind's Private-key-format
 v1.3 with --format bind. The resulting pair is directly consumable by commands
-accepting --key <basename.private>.`,
+accepting --key <basename.private>. With --format jwk the private half is a
+SIG(0) JWK ("sig0key" parameter) in K<zone>+<alg-num>+<keyid>.jwk instead of
+the .private file. The "sig0key" parameter is tdns's own proposal and is not
+in the DNSSEC JWK draft; if the draft names it differently, files written now
+will need converting.
+An algorithm with no JWK form, and an ML-DSA key stored without its seed (by a
+tdns release before the seed form), are refused with --format jwk; export them
+with --format pem or --format bind, or replace the key through a rollover. A
+key with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+registry's numbers, not IANA's) is written with a WARNING on stderr.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			PrepArgs("zonename", "keyid")
 			if err := tdns.ValidateKeyFormat(keyExportFormat); err != nil {
@@ -548,7 +563,7 @@ accepting --key <basename.private>.`,
 	export.Flags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "Zone the key belongs to")
 	export.Flags().IntVarP(&keyid, "keyid", "", 0, "Key ID of key to export")
 	export.Flags().StringVar(&keyExportFormat, "format", tdns.KeyFormatPEM, keyFormatHelp)
-	export.Flags().StringVarP(&outdir, "outdir", "o", ".", "Directory to write .private and .key files to")
+	export.Flags().StringVarP(&outdir, "outdir", "o", ".", "Directory to write .private (or .jwk) and .key files to")
 	export.MarkFlagRequired("zone")
 	export.MarkFlagRequired("keyid")
 
@@ -590,14 +605,18 @@ func newKeystoreDnssecCmd(role string) *cobra.Command {
 	add := &cobra.Command{
 		Use:   "add",
 		Short: "Add a new DNSSEC key pair to the keystore",
-		Long: `Add a new SIG(0) key pair to the keystore. Required arguments are the name of the file
-containing either the private or the public SIG(0) key and the name of the zone.`,
+		Long: `Add a new DNSSEC key pair to the keystore. Required arguments are the name of the file
+containing either the private or the public DNSSEC key and the name of the zone.
+A file ending in .jwk is read as a DNSSEC JWK ("dnskey" parameter); the daemon
+checks it and refuses a SIG(0) JWK ("sig0key").
+
+` + singleKeyImportCaveat,
 		Run: func(cmd *cobra.Command, args []string) {
 			PrepArgs("filename", "zonename")
 			dnssecKeyMgmt(role, "add")
 		},
 	}
-	add.Flags().StringVarP(&filename, "file", "f", "", "Name of file containing either pub or priv SIG(0) data")
+	add.Flags().StringVarP(&filename, "file", "f", "", "Key file: the .key or .private of a pair, or a .jwk JWK")
 	add.Flags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "Zone to add DNSSEC key for")
 	add.MarkFlagRequired("file")
 	add.MarkFlagRequired("zone")
@@ -605,12 +624,13 @@ containing either the private or the public SIG(0) key and the name of the zone.
 	importCmd := &cobra.Command{
 		Use:   "import",
 		Short: "Add a new DNSSEC key pair to the keystore",
+		Long:  "Same as add.\n\n" + singleKeyImportCaveat,
 		Run: func(cmd *cobra.Command, args []string) {
 			PrepArgs("filename", "zonename")
 			dnssecKeyMgmt(role, "import")
 		},
 	}
-	importCmd.Flags().StringVarP(&filename, "file", "f", "", "Name of file containing either pub or priv SIG(0) data")
+	importCmd.Flags().StringVarP(&filename, "file", "f", "", "Key file: the .key or .private of a pair, or a .jwk JWK")
 	importCmd.Flags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "Zone to import DNSSEC key for")
 	importCmd.MarkFlagRequired("file")
 	importCmd.MarkFlagRequired("zone")
@@ -682,7 +702,14 @@ the keystore. Exits non-zero when a violation is found.`,
 convention: K<zone>+<alg-num>+<keyid>.private and .key (zone-file DNSKEY RR).
 The private half is written as PKCS#8 PEM, or as bind's Private-key-format
 v1.3 with --format bind. The resulting pair is directly consumable by
-'keystore dnssec import'.`,
+'keystore dnssec import'. With --format jwk the private half is a DNSSEC JWK
+("dnskey" parameter) in K<zone>+<alg-num>+<keyid>.jwk instead of the .private
+file.
+An algorithm with no JWK form, and an ML-DSA key stored without its seed (by a
+tdns release before the seed form), are refused with --format jwk; export them
+with --format pem or --format bind, or replace the key through a rollover. A
+key with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+registry's numbers, not IANA's) is written with a WARNING on stderr.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			PrepArgs("zonename", "keyid")
 			if err := tdns.ValidateKeyFormat(keyExportFormat); err != nil {
@@ -694,7 +721,7 @@ v1.3 with --format bind. The resulting pair is directly consumable by
 	export.Flags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "Zone the key belongs to")
 	export.Flags().IntVarP(&keyid, "keyid", "", 0, "Key ID of key to export")
 	export.Flags().StringVar(&keyExportFormat, "format", tdns.KeyFormatPEM, keyFormatHelp)
-	export.Flags().StringVarP(&outdir, "outdir", "o", ".", "Directory to write .private and .key files to")
+	export.Flags().StringVarP(&outdir, "outdir", "o", ".", "Directory to write .private (or .jwk) and .key files to")
 	export.MarkFlagRequired("zone")
 	export.MarkFlagRequired("keyid")
 
@@ -849,6 +876,10 @@ func sig0KeyMgmt(role, cmd string) {
 		// no action
 
 	case "add", "import":
+		if isJWKFile(filename) {
+			data = jwkAddPost("sig0-mgmt", filename)
+			break
+		}
 		pkc, err := tdns.ReadPrivateKey(filename)
 		if err != nil {
 			log.Fatalf("Error reading key '%s': %v", filename, err)
@@ -901,9 +932,7 @@ func sig0KeyMgmt(role, cmd string) {
 		data.State = NewState
 	}
 
-	if tdns.Globals.Debug {
-		log.Printf("sig0KeyMgmt: calling SendKeystoreCmd with data=%v", data)
-	}
+	logKeystoreRequest("sig0KeyMgmt", data)
 
 	tr, err := SendKeystoreCmd(api, data)
 	if err != nil {
@@ -993,8 +1022,11 @@ func writeSig0ExportFiles(sk tdns.Sig0Key, outdir string) error {
 		return fmt.Errorf("unknown algorithm %q in exported key", sk.Algorithm)
 	}
 	base := fmt.Sprintf("K%s+%03d+%05d", sk.Name, algNum, sk.Keyid)
-	if err := writeNewFile(filepath.Join(outdir, base+".private"), []byte(sk.PrivateKey), 0600); err != nil {
+	if err := writePrivateHalf(outdir, base, sk.PrivateKey, sk.JWK); err != nil {
 		return err
+	}
+	if sk.JWK != "" {
+		warnRegistryOnlyAlgorithm(os.Stderr, sk.Name, sk.Keyid, sk.Keystr)
 	}
 	keyRR := sk.Keystr
 	if !strings.HasSuffix(keyRR, "\n") {
@@ -1003,14 +1035,89 @@ func writeSig0ExportFiles(sk tdns.Sig0Key, outdir string) error {
 	return writeNewFile(filepath.Join(outdir, base+".key"), []byte(keyRR), 0644)
 }
 
+// singleKeyImportCaveat is the single-key add/import's behaviour for a key
+// already in the keystore, until #1100 compares decoded keys.
+const singleKeyImportCaveat = `Until decoded-key comparison lands (#1100): a key that is already in the
+keystore (same zone and keyid) is replaced without any check, even when it is
+the same key, and its state goes back to created. The next PR in the stack
+(#1100) compares the decoded keys.`
+
+// isJWKFile: the single-key import tells a JWK by its .jwk name, as it
+// tells the halves of a bind pair by .key and .private.
+func isJWKFile(name string) bool { return strings.HasSuffix(name, ".jwk") }
+
+// jwkAddPost builds the "add" for a JWK file. The CLI does not parse the
+// JWK: the daemon applies the draft's import rules, which need the
+// algorithm, and checks the key's owner against --zone. The .key file
+// beside the JWK, when there is one, goes along so the stored RR keeps its
+// TTL; the daemon checks it is the JWK's key.
+func jwkAddPost(command, file string) tdns.KeystorePost {
+	jwk, err := os.ReadFile(file)
+	if err != nil {
+		log.Fatalf("Error reading JWK file '%s': %v", file, err)
+	}
+	var keyRR string
+	if pub, err := os.ReadFile(strings.TrimSuffix(file, ".jwk") + ".key"); err == nil {
+		keyRR = string(pub)
+	} else if !os.IsNotExist(err) {
+		log.Fatalf("Error reading the public key beside '%s': %v", file, err)
+	}
+	return tdns.KeystorePost{
+		Command:    command,
+		SubCommand: "add",
+		Zone:       tdns.Globals.Zonename,
+		JWK:        string(jwk),
+		KeyRR:      keyRR,
+		State:      "created",
+	}
+}
+
+// warnRegistryOnlyAlgorithm prints core.RegistryOnlyAlgorithmNote as a
+// warning for a key just written as a JWK. The export has succeeded; the
+// warning is for whoever hands the file to a peer that may number the
+// algorithm differently. The number is read from the exported key RR, not
+// looked up by name, so the warning does not depend on which algorithms
+// this CLI binary links.
+func warnRegistryOnlyAlgorithm(w io.Writer, zone string, keyid uint16, keyRR string) {
+	rr, err := dns.NewRR(strings.TrimSpace(keyRR))
+	if err != nil || rr == nil {
+		return
+	}
+	var alg uint8
+	switch k := rr.(type) {
+	case *dns.DNSKEY:
+		alg = k.Algorithm
+	case *dns.KEY:
+		alg = k.Algorithm
+	default:
+		return
+	}
+	if note := core.RegistryOnlyAlgorithmNote(alg); note != "" {
+		fmt.Fprintf(w, "WARNING: %s keyid %d: %s\n", zone, keyid, note)
+	}
+}
+
+// writePrivateHalf writes the daemon's rendering of the private key: a JWK
+// to base.jwk when there is one, otherwise base.private. 0600 either way;
+// a JWK export is a private key too.
+func writePrivateHalf(outdir, base, priv, jwk string) error {
+	if jwk != "" {
+		return writeNewFile(filepath.Join(outdir, base+".jwk"), []byte(jwk), 0600)
+	}
+	return writeNewFile(filepath.Join(outdir, base+".private"), []byte(priv), 0600)
+}
+
 func writeDnssecExportFiles(dk tdns.DnssecKey, outdir string) error {
 	algNum, ok := AlgorithmNumber(strings.ToUpper(dk.Algorithm))
 	if !ok {
 		return fmt.Errorf("unknown algorithm %q in exported key", dk.Algorithm)
 	}
 	base := fmt.Sprintf("K%s+%03d+%05d", dk.Name, algNum, dk.Keyid)
-	if err := writeNewFile(filepath.Join(outdir, base+".private"), []byte(dk.PrivateKey), 0600); err != nil {
+	if err := writePrivateHalf(outdir, base, dk.PrivateKey, dk.JWK); err != nil {
 		return err
+	}
+	if dk.JWK != "" {
+		warnRegistryOnlyAlgorithm(os.Stderr, dk.Name, dk.Keyid, dk.Keystr)
 	}
 	keyRR := dk.Keystr
 	if !strings.HasSuffix(keyRR, "\n") {
@@ -1037,6 +1144,10 @@ func dnssecKeyMgmt(role, cmd string) {
 
 	case "add", "import":
 		fmt.Printf("Adding DNSSEC key pair to keystore\n")
+		if isJWKFile(filename) {
+			data = jwkAddPost("dnssec-mgmt", filename)
+			break
+		}
 		pkc, err := tdns.ReadPrivateKey(filename)
 		if err != nil {
 			log.Fatalf("Error reading key '%s': %v", filename, err)
@@ -1455,4 +1566,25 @@ func dsColumn(b *bool) string {
 		return "-"
 	}
 	return flagColumn(*b)
+}
+
+// keystoreRequestSummary describes a keystore request for the debug log
+// without any key material. The request carries private keys in every form
+// (PEM, a cached key, JWK, TSIG secrets, bulk imports), so "%v" of the
+// struct must never reach a log; this says what is being asked and whether
+// key material is attached, not what it is.
+func keystoreRequestSummary(d tdns.KeystorePost) string {
+	material := d.PrivateKey != "" || d.JWK != "" || d.PrivateKeyCache != nil ||
+		d.TsigSecret != "" || d.TsigImportData != "" ||
+		len(d.BulkDnssecKeys) > 0 || len(d.BulkSig0Keys) > 0 || len(d.BulkTsigKeys) > 0
+	return fmt.Sprintf("command=%q subcommand=%q zone=%q keyname=%q keyid=%d algorithm=%d state=%q keyformat=%q force=%t key-material=%t",
+		d.Command, d.SubCommand, d.Zone, d.Keyname, d.Keyid, d.Algorithm, d.State, d.KeyFormat, d.Force, material)
+}
+
+// logKeystoreRequest writes the debug line before a keystore command is
+// sent, when --debug is on.
+func logKeystoreRequest(label string, d tdns.KeystorePost) {
+	if tdns.Globals.Debug {
+		log.Printf("%s: calling SendKeystoreCmd with %s", label, keystoreRequestSummary(d))
+	}
 }
