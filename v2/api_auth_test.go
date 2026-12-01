@@ -383,7 +383,7 @@ func TestRequiredApiRole(t *testing.T) {
 		{"/api/v1/rollover/asap", "", RoleReadWrite},
 		{"/api/v1/no-such-route", "", RoleAdmin},
 	} {
-		if got := RequiredApiRole(tc.route, tc.cmd); got != tc.want {
+		if got := RequiredApiRole(tc.route, tc.cmd, "", false); got != tc.want {
 			t.Errorf("RequiredApiRole(%q, %q) = %s, want %s", tc.route, tc.cmd, got, tc.want)
 		}
 	}

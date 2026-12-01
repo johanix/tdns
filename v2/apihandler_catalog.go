@@ -149,7 +149,7 @@ func catalogAppRefusal(app string, data CatalogPost) error {
 		}
 		return appZoneRefusalByName(app, dns.Fqdn(name))
 	}
-	switch ApiAppScopeOf("/api/v1/catalog", data.Command) {
+	switch ApiAppScopeOf("/api/v1/catalog", data.Command, "") {
 	case AppNewZone:
 		// catalog create: the new catalog zone records the caller as its
 		// owner. Checked as an application's zone add is, under

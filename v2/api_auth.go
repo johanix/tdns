@@ -179,11 +179,14 @@ const unknownCommand = "\x00unknown"
 
 // peekCommand returns the request body's Command and SubCommand fields and
 // puts the body back for the handler. It decodes with encoding/json into
-// fields of those names, as every handler does, so both read the same value
+// fields of those names, as every handler does, so both read the same values
 // (the same case-insensitive key match, the same last-one-wins on a repeated
 // key). tooLarge says the body is over maxPeekBody; the command is then
-// unknownCommand. A SubCommand that is not a string is unknownCommand, which
-// no subcommand role table lists (apiSubcommandRoles).
+// unknownCommand. SubCommand matters only to a command whose role or
+// application scope depends on it (apiSubcommandRoles, apiAppSubScopes); a
+// SubCommand that is not a string is unknownCommand, which neither table
+// lists, so it needs admin there and is left for the handler to refuse
+// elsewhere.
 func peekCommand(r *http.Request) (cmd, sub string, tooLarge bool) {
 	if r.Body == nil || r.Body == http.NoBody {
 		return "", "", false
@@ -195,9 +198,9 @@ func peekCommand(r *http.Request) (cmd, sub string, tooLarge bool) {
 	}{io.MultiReader(bytes.NewReader(buf), r.Body), r.Body}
 	switch {
 	case len(buf) > maxPeekBody:
-		return unknownCommand, "", true
+		return unknownCommand, unknownCommand, true
 	case err != nil:
-		return unknownCommand, "", false
+		return unknownCommand, unknownCommand, false
 	}
 	if len(bytes.TrimSpace(buf)) == 0 {
 		return "", "", false
@@ -213,7 +216,7 @@ func peekCommand(r *http.Request) (cmd, sub string, tooLarge bool) {
 		SubCommand json.RawMessage
 	}
 	if json.Unmarshal(buf, &c) != nil {
-		return unknownCommand, "", false
+		return unknownCommand, unknownCommand, false
 	}
 	if len(c.SubCommand) > 0 && json.Unmarshal(c.SubCommand, &sub) != nil {
 		sub = unknownCommand
@@ -302,29 +305,20 @@ func (conf *Config) apiAuthMiddleware() mux.MiddlewareFunc {
 				}
 			}
 			cmd, sub, tooLarge := peekCommand(r)
-			need := requiredApiRoleFor(route, cmd, sub)
-			// The command as the role refusal names it: with its
-			// subcommand where that decides the role.
-			what := cmd
-			switch {
-			case !hasSubcommandRoles(route, cmd):
-			case sub == unknownCommand:
-				what = cmd + " (a subcommand that cannot be read)"
-			default:
-				what = strings.TrimSpace(cmd + " " + sub)
-			}
+			need := RequiredApiRole(route, cmd, sub, id.App)
 			if tooLarge && id.Role < RoleAdmin {
 				lgApi.Info("api request refused: body too large", "client", id.Name, "role", id.Role, "route", route, "limit", maxPeekBody)
 				http.Error(w, fmt.Sprintf("%s: request body is over %d bytes, the most the management API reads to check a request; the daemon's local admin socket has no such limit",
 					route, maxPeekBody), http.StatusRequestEntityTooLarge)
 				return
 			}
+			named := apiCommandLabel(route, cmd, sub)
 			if id.Role < need {
-				lgApi.Info("api request denied", "client", id.Name, "role", id.Role, "route", route, "command", what, "needs", need)
+				lgApi.Info("api request denied", "client", id.Name, "role", id.Role, "route", route, "command", named, "needs", need)
 				if need == RoleAdmin {
-					http.Error(w, fmt.Sprintf("%s %s needs admin, which is available only on the daemon's local admin socket", route, what), http.StatusForbidden)
+					http.Error(w, fmt.Sprintf("%s %s needs admin, which is available only on the daemon's local admin socket", route, named), http.StatusForbidden)
 				} else {
-					http.Error(w, fmt.Sprintf("%s %s needs %s; %s is %s", route, what, need, id.Name, id.Role), http.StatusForbidden)
+					http.Error(w, fmt.Sprintf("%s %s needs %s; %s is %s", route, named, need, id.Name, id.Role), http.StatusForbidden)
 				}
 				return
 			}
@@ -332,15 +326,15 @@ func (conf *Config) apiAuthMiddleware() mux.MiddlewareFunc {
 			// client stays read-only. The table only says whether the
 			// command is open to application clients at all; which zone it
 			// may act on, the handler checks once it has resolved it.
-			if id.App && ApiAppScopeOf(route, cmd) == AppRefused {
-				lgApi.Info("api request denied: not available to application clients", "client", id.Name, "route", route, "command", cmd)
-				http.Error(w, fmt.Sprintf("%s: not available to application clients", apiCommandName(route, cmd)), http.StatusForbidden)
+			if id.App && ApiAppScopeOf(route, cmd, sub) == AppRefused {
+				lgApi.Info("api request denied: not available to application clients", "client", id.Name, "route", route, "command", named)
+				http.Error(w, fmt.Sprintf("%s: not available to application clients", apiCommandName(route, cmd, sub)), http.StatusForbidden)
 				return
 			}
 			if need >= RoleReadWrite {
-				lgApi.Info("api request", "client", id.Name, "role", id.Role, "via", id.Via, "app", id.App, "route", route, "command", strings.TrimSpace(cmd))
+				lgApi.Info("api request", "client", id.Name, "role", id.Role, "via", id.Via, "app", id.App, "route", route, "command", named)
 			} else {
-				lgApi.Debug("api request", "client", id.Name, "role", id.Role, "via", id.Via, "app", id.App, "route", route, "command", strings.TrimSpace(cmd))
+				lgApi.Debug("api request", "client", id.Name, "role", id.Role, "via", id.Via, "app", id.App, "route", route, "command", named)
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), apiIdentityKey{}, id)))
 		})
