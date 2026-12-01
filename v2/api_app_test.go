@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -786,6 +787,17 @@ func TestNoAppClientsNoChange(t *testing.T) {
 	}
 	if a := e.conf.apiAccessStatus(); a == nil || len(a.AppClients) != 0 {
 		t.Errorf("config status access: %+v", a)
+	}
+}
+
+// The reload's reply names each application client so that a name with a
+// space in it, which the access file takes, reads apart from two names.
+func TestReloadReplyKeepsAppClientNamesApart(t *testing.T) {
+	certs, pins := clientCerts(t, "provisioner")
+	e := newAuthEnv(t, "clients:\n  - {name: provisioner, pin: "+pins["provisioner"]+", role: read-write}\n", certs)
+	e.conf.ApiServer.AppClients = []string{"batch client", "batch", "client"}
+	if msg := e.conf.reloadApiAccess(); !strings.Contains(msg, "app-clients 'batch client' batch client.") {
+		t.Errorf("reload: %q, want the names apart", msg)
 	}
 }
 
@@ -1808,10 +1820,20 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 			return resp.ErrorMsg
 		}
 	}
-	recCall := func(h http.HandlerFunc, route string, body any) func(*ApiIdentity) string {
+	// recCall is zoneCall for a handler that answers with typ's type.
+	recCall := func(h http.HandlerFunc, route string, body, typ any) func(*ApiIdentity) string {
 		return func(id *ApiIdentity) string {
-			var r struct{ ErrorMsg string }
-			_ = json.Unmarshal(postAs(t, h, "POST", route, body, id).Body.Bytes(), &r)
+			raw := postAs(t, h, "POST", route, body, id).Body.Bytes()
+			var r struct {
+				Error    bool
+				ErrorMsg string
+			}
+			_ = json.Unmarshal(raw, &r)
+			if r.Error {
+				if set := refusalPayload(t, raw, typ); len(set) > 0 {
+					t.Errorf("%s: a refusal that still carries %v: %s", route, set, raw)
+				}
+			}
 			return r.ErrorMsg
 		}
 	}
@@ -1831,13 +1853,13 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 		{"zone journal status", zoneCall(ZonePost{Command: "journal", SubCommand: "status"})},
 		{"zone journal list", zoneCall(ZonePost{Command: "journal", SubCommand: "list"})},
 		{"parentsync status", recCall(APIzoneParentSyncWith(context.Background(), app, nil, Conf.Internal.KeyDB, nil),
-			"/api/v1/zone/parentsync", ZoneParentSyncPost{Command: "status", Zone: zd.ZoneName})},
+			"/api/v1/zone/parentsync", ZoneParentSyncPost{Command: "status", Zone: zd.ZoneName}, ZoneParentSyncResponse{})},
 		{"parentsync inquire", recCall(APIzoneParentSyncWith(context.Background(), app, nil, Conf.Internal.KeyDB, nil),
-			"/api/v1/zone/parentsync", ZoneParentSyncPost{Command: "inquire", Zone: zd.ZoneName})},
+			"/api/v1/zone/parentsync", ZoneParentSyncPost{Command: "inquire", Zone: zd.ZoneName}, ZoneParentSyncResponse{})},
 		{"childsync proxy-status", recCall(APIzoneChildSync(context.Background(), app),
-			"/api/v1/zone/childsync", ZoneChildSyncPost{Command: "proxy-status", Zone: zd.ZoneName})},
+			"/api/v1/zone/childsync", ZoneChildSyncPost{Command: "proxy-status", Zone: zd.ZoneName}, ZoneChildSyncResponse{})},
 		{"delegation status", recCall(APIdelegation(delsyncq),
-			"/api/v1/delegation", DelegationPost{Command: "status", Zone: zd.ZoneName})},
+			"/api/v1/delegation", DelegationPost{Command: "status", Zone: zd.ZoneName}, DelegationResponse{})},
 	} {
 		for _, ch := range []struct {
 			what   string
@@ -1863,6 +1885,34 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 			}
 		}
 	}
+}
+
+// refusalPayload decodes raw, the JSON answer to a refused request, as a
+// value of typ's type, and names the fields set beyond the envelope
+// (AppName, Time, Zone, Error, ErrorMsg): what a refusal withholds. An
+// empty map counts as not set.
+func refusalPayload(t *testing.T, raw []byte, typ any) []string {
+	t.Helper()
+	v := reflect.New(reflect.TypeOf(typ))
+	if err := json.Unmarshal(raw, v.Interface()); err != nil {
+		t.Fatalf("answer %s: %v", raw, err)
+	}
+	var set []string
+	e := v.Elem()
+	for i := 0; i < e.NumField(); i++ {
+		switch name := e.Type().Field(i).Name; name {
+		case "AppName", "Time", "Zone", "Error", "ErrorMsg":
+		default:
+			f := e.Field(i)
+			if f.Kind() == reflect.Map && f.Len() == 0 {
+				continue
+			}
+			if !f.IsZero() {
+				set = append(set, name)
+			}
+		}
+	}
+	return set
 }
 
 // A listing checks each application client's row again once it is made,
@@ -2402,13 +2452,26 @@ func TestZoneReloadOwnerChangeWaitsForAnAppCatalogCommand(t *testing.T) {
 	cm := GetOrCreateCatalogMembership("cat.example.")
 	cm.mu.Lock()
 	locked := true
+	// The zone-add and the reload change what the cleanups above put
+	// back. A failure below leaves them running: the membership is
+	// released and they are joined first.
+	var workers sync.WaitGroup
 	t.Cleanup(func() {
 		if locked {
 			cm.mu.Unlock()
 		}
+		joined := make(chan struct{})
+		go func() { workers.Wait(); close(joined) }()
+		select {
+		case <-joined:
+		case <-time.After(10 * time.Second):
+			t.Error("the zone-add or the reload did not finish; the shared state is restored under it")
+		}
 	})
 	added := make(chan string, 1)
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		added <- catalog(CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["granted"]})
 	}()
 	awaitBlocked(t, "the zone-add, checked, waiting for the membership", added, func() bool {
@@ -2416,7 +2479,9 @@ func TestZoneReloadOwnerChangeWaitsForAnAppCatalogCommand(t *testing.T) {
 	})
 
 	reloaded := make(chan error, 1)
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		_, err := conf.ReloadZoneConfig(context.Background())
 		reloaded <- err
 	}()
