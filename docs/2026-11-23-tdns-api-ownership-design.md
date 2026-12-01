@@ -653,3 +653,8 @@ Part B (application clients and zone scope):
   An application's delete report gives the outcome without the internal
   errors, server paths and commands an operator gets, in its message and
   in the report it receives.
+  An application's `zone reload` no longer re-reads the server-wide
+  `dnssec:` block, which a refused reload published all the same; an
+  operator's reload, or `config reload`, picks up an edit of it. The
+  rollover writes send their reply once the rollover lock and
+  `templateApplyMu` are released.
