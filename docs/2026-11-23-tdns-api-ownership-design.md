@@ -650,3 +650,6 @@ Part B (application clients and zone scope):
   publish` and `unpublish` are bound to the zone instance their records
   were computed from, as a key publication is: an update still queued
   when the zone is replaced is applied to no zone.
+  An application's delete report gives the outcome without the internal
+  errors, server paths and commands an operator gets, in its message and
+  in the report it receives.

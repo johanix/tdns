@@ -85,6 +85,68 @@ func TestZoneDeleteReportsAZoneFileItCouldNotRemove(t *testing.T) {
 	}
 }
 
+// An application client's delete report carries none of an operator's
+// diagnostics: no internal error, no path on the server, no command to
+// run there, in its message or in the report (forClient). It says the
+// outcome, and that a re-add is refused until an operator removes what
+// was left; whether the delete finished still shows. Its lines are at
+// most 72 characters. An operator's report keeps them all.
+func TestAppZoneDeleteReportHasNoOperatorDiagnostics(t *testing.T) {
+	const zone = "app.example."
+	const file = "/var/tdns/zones/app.example.zone"
+	const internal = "syncing /var/tdns/zones: input/output error"
+	for _, tc := range []struct {
+		name string
+		r    ZoneRemoval
+		op   []string // what the operator's message says
+	}{
+		{"not on disk", ZoneRemoval{Zone: zone, NotSynced: internal, ZoneFiles: []string{file}},
+			[]string{internal, "keystore dnssec clear", "rm -- "}},
+		{"keys not deleted", ZoneRemoval{Zone: zone, KeysError: internal},
+			[]string{internal, "keystore dnssec clear"}},
+		{"zone file not removed", ZoneRemoval{Zone: zone, DnssecKeys: 1, ZoneFiles: []string{file}},
+			[]string{"rm -- "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op := tc.r
+			msg := op.Msg()
+			for _, w := range tc.op {
+				if !strings.Contains(msg, w) {
+					t.Errorf("the operator's message lacks %q:\n%s", w, msg)
+				}
+			}
+			if op.forClient() != &op {
+				t.Error("the operator's report was changed")
+			}
+
+			app := tc.r
+			app.forApp = true
+			msg = app.Msg()
+			for _, bad := range []string{internal, file, "/var/tdns", "keystore", "rm -- "} {
+				if strings.Contains(msg, bad) {
+					t.Errorf("the application's message has %q:\n%s", bad, msg)
+				}
+			}
+			const refused = "a re-add is refused until an operator removes what was left"
+			if !strings.HasPrefix(msg, "zone "+zone+" deleted") || !strings.Contains(msg, refused) {
+				t.Errorf("the application's message lacks the outcome or %q:\n%s", refused, msg)
+			}
+			for _, l := range strings.Split(msg, "\n") {
+				if len(l) > 72 {
+					t.Errorf("a line over 72 characters: %q", l)
+				}
+			}
+			c := app.forClient()
+			if len(c.ZoneFiles) != 0 || strings.Contains(c.NotSynced+c.KeysError, internal) {
+				t.Errorf("the application's report has the paths or the error: %+v", *c)
+			}
+			if (c.NotSynced != "") != (tc.r.NotSynced != "") || (c.KeysError != "") != (tc.r.KeysError != "") {
+				t.Errorf("the application's report no longer shows the delete unfinished: %+v", *c)
+			}
+		})
+	}
+}
+
 func storedSignalRows(t *testing.T, kdb *KeyDB, zone string) int {
 	t.Helper()
 	var n int

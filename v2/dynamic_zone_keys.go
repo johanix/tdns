@@ -210,7 +210,30 @@ func (r *ZoneRemoval) Msg() string {
 	return strings.Join(append(r.outcomeLines(), r.leftoverLines()...), "\n")
 }
 
-// outcomeLines are Msg's lines for the zone and its keys.
+// forClient is the removal as the client that asked for it gets it. An
+// operator gets it as it is. For an application client (forApp), what its
+// Msg leaves out is taken out here too: the zone files' paths, and the
+// internal errors in NotSynced and KeysError, which are set to a plain
+// reason instead, so that the report still shows an unfinished delete.
+func (r *ZoneRemoval) forClient() *ZoneRemoval {
+	if !r.forApp {
+		return r
+	}
+	c := *r
+	c.ZoneFiles = nil
+	if c.NotSynced != "" {
+		c.NotSynced = "the removal is not on disk yet"
+	}
+	if c.KeysError != "" {
+		c.KeysError = "the keys could not be deleted"
+	}
+	return &c
+}
+
+// outcomeLines are Msg's lines for the zone and its keys. An application
+// client's (forApp) leave out what only an operator can act on: the
+// internal errors, the server's paths and the commands to run there. It
+// gets the outcome, and leftoverLines tells it what blocks its re-add.
 func (r *ZoneRemoval) outcomeLines() []string {
 	var lines []string
 	nokeys := fmt.Sprintf("zone %s deleted; it had no DNSSEC or SIG(0) keys", r.Zone)
@@ -229,7 +252,11 @@ func (r *ZoneRemoval) outcomeLines() []string {
 		// zone's keys. The zone files kept (ZoneFiles) go the same way, on
 		// the same two conditions, with --keep-keys too: a synced delete
 		// removes them whatever it does with the keys.
-		lines = append(lines, fmt.Sprintf("zone %s deleted, but a crash could bring it back: %s", r.Zone, r.NotSynced))
+		lines = append(lines, fmt.Sprintf("zone %s deleted, but a crash could bring it back%s", r.Zone, r.why(r.NotSynced)))
+		if r.forApp {
+			lines = append(lines, "its keys and any zone file were kept, as a crash would need them")
+			break
+		}
 		const onDisk = "it is on disk once the daemon logs \"wrote dynamic config file\" for a later zone add, modify or delete; a rewrite it could not sync logs an error instead, even when the command succeeds"
 		files, filesStay, it := "its zone file", "its zone file stays", "it"
 		if len(r.ZoneFiles) > 1 {
@@ -264,7 +291,7 @@ func (r *ZoneRemoval) outcomeLines() []string {
 	case r.KeepKeys:
 		switch {
 		case r.KeysError != "":
-			lines = append(lines, fmt.Sprintf("zone %s deleted; its keys were kept, but could not be counted: %s", r.Zone, r.KeysError))
+			lines = append(lines, fmt.Sprintf("zone %s deleted; its keys were kept, but could not be counted%s", r.Zone, r.why(r.KeysError)))
 		case r.DnssecKeys+r.Sig0Keys == 0:
 			return []string{nokeys}
 		default:
@@ -274,9 +301,11 @@ func (r *ZoneRemoval) outcomeLines() []string {
 
 	case r.KeysError != "":
 		// The commands on lines of their own, indented, to copy.
-		lines = append(lines,
-			fmt.Sprintf("zone %s deleted, but its keys were not: %s", r.Zone, r.KeysError),
-			"delete them by hand; \"keystore sig0 list\" shows the SIG(0) key IDs:")
+		lines = append(lines, fmt.Sprintf("zone %s deleted, but its keys were not%s", r.Zone, r.why(r.KeysError)))
+		if r.forApp {
+			break
+		}
+		lines = append(lines, "delete them by hand; \"keystore sig0 list\" shows the SIG(0) key IDs:")
 		lines = append(lines, r.keyDeleteCommands()...)
 
 	case r.DnssecKeys+r.Sig0Keys == 0:
@@ -289,6 +318,16 @@ func (r *ZoneRemoval) outcomeLines() []string {
 		}
 	}
 	return lines
+}
+
+// why is ": " and err, the internal error behind an outcome, for an
+// operator, and nothing for an application client, which cannot act on
+// it.
+func (r *ZoneRemoval) why(err string) string {
+	if r.forApp {
+		return ""
+	}
+	return ": " + err
 }
 
 // leftoverLines are Msg's lines for what the delete left that its

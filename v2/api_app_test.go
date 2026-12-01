@@ -1934,19 +1934,11 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 	theirs.setApiOwner("cert:other")
 	t.Cleanup(func() { testHookAppRecheck = nil })
 	app := &AppDetails{Name: "tdns-auth"}
-	zoneCall := func(zp ZonePost) func(*ApiIdentity) string {
-		zp.Zone = zd.ZoneName
-		return func(id *ApiIdentity) string {
-			resp := postZone(t, zp, id)
-			if resp.Error && (resp.Msg != "" || resp.Name != nil || resp.Journal != nil || resp.Zonemd != nil || len(resp.Names) > 0) {
-				t.Errorf("zone %s %s: a refusal that still carries the answer: %+v", zp.Command, zp.SubCommand, resp)
-			}
-			return resp.ErrorMsg
-		}
-	}
-	// recCall is zoneCall for a handler that answers with typ's type.
-	recCall := func(h http.HandlerFunc, route string, body, typ any) func(*ApiIdentity) string {
-		return func(id *ApiIdentity) string {
+	// recCall sends body to the handler h, which answers with typ's type,
+	// and says whether the answer is an error, and its message. An error
+	// carries nothing outside the refusal envelope (refusalPayload).
+	recCall := func(h http.HandlerFunc, route string, body, typ any) func(*ApiIdentity) (bool, string) {
+		return func(id *ApiIdentity) (bool, string) {
 			raw := postAs(t, h, "POST", route, body, id).Body.Bytes()
 			var r struct {
 				Error    bool
@@ -1958,8 +1950,15 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 					t.Errorf("%s: a refusal that still carries %v: %s", route, set, raw)
 				}
 			}
-			return r.ErrorMsg
+			return r.Error, r.ErrorMsg
 		}
+	}
+	// zoneCall is recCall for the /zone handler: every ZoneResponse
+	// field, Artefact and Instructions included, is checked.
+	zoneCall := func(zp ZonePost) func(*ApiIdentity) (bool, string) {
+		zp.Zone = zd.ZoneName
+		return recCall(APIzone(app, Conf.Internal.RefreshZoneCh, Conf.Internal.KeyDB),
+			"/api/v1/zone", zp, ZoneResponse{})
 	}
 	delsyncq := make(chan DelegationSyncRequest, 1)
 	go func() {
@@ -1970,7 +1969,7 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 	t.Cleanup(func() { close(delsyncq) })
 	for _, tc := range []struct {
 		name string
-		call func(*ApiIdentity) string
+		call func(*ApiIdentity) (bool, string)
 	}{
 		{"zone get-name", zoneCall(ZonePost{Command: "get-name", UpdateName: "read.example."})},
 		{"zone show-nsec-chain", zoneCall(ZonePost{Command: "show-nsec-chain"})},
@@ -1997,8 +1996,9 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 			zd.setApiOwner("cert:provisioner")
 			ran := 0
 			testHookAppRecheck = func() { ran++; ch.change() }
-			if msg := tc.call(&appCaller); !strings.Contains(msg, ch.want) {
-				t.Errorf("%s, the zone %s during the reads: %q, want %q", tc.name, ch.what, msg, ch.want)
+			if refused, msg := tc.call(&appCaller); !refused || !strings.Contains(msg, ch.want) {
+				t.Errorf("%s, the zone %s during the reads: error=%v %q, want an error saying %q",
+					tc.name, ch.what, refused, msg, ch.want)
 			}
 			Zones.Set(zd.ZoneName, zd)
 			zd.setApiOwner("cert:provisioner")

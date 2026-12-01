@@ -463,7 +463,7 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				return
 			}
 			resp.Zone = removal.Zone
-			resp.Removal = removal
+			resp.Removal = removal.forClient()
 			resp.Msg = removal.Msg()
 			resp.Warnings = removal.Warnings()
 			// The zone is gone, but keys left behind are a delete that did

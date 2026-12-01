@@ -473,8 +473,10 @@ type ZoneRemoval struct {
 	// refused while one is there (appZoneFileRefusal).
 	ZoneFiles []string `json:"zonefiles,omitempty"`
 	// forApp: an application client's delete. It cannot remove keys or
-	// files on the server, so Msg tells it what blocks its re-add instead
-	// (leftoverLines).
+	// files on the server, so Msg tells it the outcome without the
+	// internal errors, paths and commands an operator gets
+	// (outcomeLines), and what blocks its re-add (leftoverLines); the
+	// report it gets leaves them out too (forClient).
 	forApp bool
 }
 
