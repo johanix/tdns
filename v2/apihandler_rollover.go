@@ -83,9 +83,11 @@ func APIRolloverStatus(conf *Config) func(w http.ResponseWriter, r *http.Request
 			return
 		}
 		// The key state is read by the zone's name. For an application
-		// client the zone must still be the one it was checked on: a zone
-		// of that name added meanwhile is not, and may be another's.
-		if appRolloverZoneReplaced(w, app, zone, zd, "its rollover status") {
+		// client the zone must still be the one it was checked on, and
+		// still its own: a zone of that name added meanwhile is not, and
+		// may be another's, and a zone handed over may hold its new
+		// owner's rollover state.
+		if appRolloverZoneChanged(w, app, zone, zd, "its rollover status") {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(out)
@@ -479,8 +481,9 @@ func APIRolloverWhen(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 			testHookRolloverWhenComputed()
 		}
 		// The key state is read by the zone's name: as for status, an
-		// application client's zone must still be the one it was checked on.
-		if appRolloverZoneReplaced(w, app, zone, zd, "its rollover schedule") {
+		// application client's zone must still be the one it was checked
+		// on, and still its own.
+		if appRolloverZoneChanged(w, app, zone, zd, "its rollover schedule") {
 			return
 		}
 		if err != nil {
@@ -500,20 +503,19 @@ func APIRolloverWhen(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 // answer is computed, before it is sent. Tests only.
 var testHookRolloverWhenComputed func()
 
-// appRolloverZoneReplaced refuses (403, plain text) an application client
+// appRolloverZoneChanged refuses (403, plain text) an application client
 // a rollover read whose zone, zd when the client's ownership was checked,
-// is no longer the zone served under its name, and says whether it did.
-// The rollover reads go by the zone's name, so they may have read a zone
-// of that name added meanwhile, which may be another's. For any other
-// caller it refuses nothing.
-func appRolloverZoneReplaced(w http.ResponseWriter, app, zone string, zd *ZoneData, what string) bool {
-	if app == "" {
+// is no longer the zone served under its name, or no longer the client's,
+// and says whether it did. The rollover reads go by the zone's name, so
+// they may have read a zone of that name added meanwhile, which may be
+// another's; and a zone handed over meanwhile (zone setowner, on the same
+// ZoneData) may have had its rollover state changed by its new owner. For
+// any other caller it refuses nothing.
+func appRolloverZoneChanged(w http.ResponseWriter, app, zone string, zd *ZoneData, what string) bool {
+	err := appZoneRecheck(app, zone, zd, what+" was read")
+	if err == nil {
 		return false
 	}
-	if cur, _ := Zones.Get(zone); cur == zd {
-		return false
-	}
-	http.Error(w, appRefusal(fmt.Sprintf("zone %s was removed or replaced while %s was read", zone, what),
-		"ask again").Error(), http.StatusForbidden)
+	http.Error(w, err.Error(), http.StatusForbidden)
 	return true
 }

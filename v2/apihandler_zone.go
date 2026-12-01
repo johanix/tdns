@@ -215,22 +215,28 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			}
 			resp.Msg = fmt.Sprintf("Zone %s: resigned, %d RRSIGs written by currently-active keys", zd.ZoneName, newrrsigs)
 
-		case "policy-set":
-			resp.Msg, err = setZonePolicy(r.Context(), zd, kdb, zp.Policy)
+		case "policy-set", "change-policy", "policy-reset":
+			// An application client's ownership, checked again under
+			// templateApplyMu until the policy is applied, as for freeze:
+			// a zone setowner cannot come between the check and the
+			// change, which persists the policy as the zone's override.
+			// templateApplyMu goes before the rollover lock and
+			// policyApplyMu that the policy cores take.
+			unlock, err := appZoneHold(app, zp.Zone, zd)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
+				return
 			}
-
-		case "change-policy":
-			resp.Msg, err = changeZonePolicy(r.Context(), zd, kdb, zp.Policy)
-			if err != nil {
-				resp.Error = true
-				resp.ErrorMsg = err.Error()
+			defer unlock()
+			switch zp.Command {
+			case "policy-set":
+				resp.Msg, err = setZonePolicy(r.Context(), zd, kdb, zp.Policy)
+			case "change-policy":
+				resp.Msg, err = changeZonePolicy(r.Context(), zd, kdb, zp.Policy)
+			default:
+				resp.Msg, err = resetZonePolicy(r.Context(), zd, kdb, zp.Force)
 			}
-
-		case "policy-reset":
-			resp.Msg, err = resetZonePolicy(r.Context(), zd, kdb, zp.Force)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
@@ -281,7 +287,9 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			}
 			// An application client's ownership, checked again under
 			// templateApplyMu until the zone is frozen: a zone setowner
-			// cannot come between the check and the freeze.
+			// cannot come between the check and the freeze, and a zone
+			// replaced while it waited (a modify) is refused, not frozen
+			// or written in its detached ZoneData.
 			unlock, err := appZoneHold(app, zp.Zone, zd)
 			if err != nil {
 				resp.Error = true
@@ -373,6 +381,18 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				}
 				zconf := buildListZoneConf(zd, zname, kdb)
 				populateZoneDescDetail(r.Context(), &zconf, zd, zname, kdb)
+				if testHookZoneDescRead != nil {
+					testHookZoneDescRead()
+				}
+				// The policy records and the NOTIFY state are read by
+				// the zone's name, after an upstream probe that may take
+				// a while: for an application client the zone must still
+				// be the one it was checked on, and still its own.
+				if err := appZoneRecheck(app, zname, zd, "it was described"); err != nil {
+					resp.Error = true
+					resp.ErrorMsg = err.Error()
+					return
+				}
 				zones[zname] = zconf
 				resp.Zones = zones
 				return
@@ -658,6 +678,10 @@ func buildListZoneConf(zd *ZoneData, zname string, kdb *KeyDB) ZoneConf {
 		AddTransportSignalSource:   zd.transportSignalSource(),
 	}
 }
+
+// testHookZoneDescRead, when set, runs in `zone desc` once the description
+// is read, before it is sent. Tests only.
+var testHookZoneDescRead func()
 
 // populateZoneDescDetail fills the `zone desc`-only detail fields on zconf: the
 // zone's last-applied DNSSEC-policy record (from the keystore) and a display
