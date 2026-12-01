@@ -279,6 +279,16 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				resp.ErrorMsg = msg
 				return
 			}
+			// An application client's ownership, checked again under
+			// templateApplyMu until the zone is frozen: a zone setowner
+			// cannot come between the check and the freeze.
+			unlock, err := appZoneHold(app, zp.Zone, zd)
+			if err != nil {
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return
+			}
+			defer unlock()
 			// If a zone has modifications, freezing implies that the updated
 			// zone data should be written out to disk.
 			if !zd.Options[OptAllowUpdates] && !zd.Options[OptAllowChildUpdates] {
@@ -311,6 +321,14 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				resp.ErrorMsg = msg
 				return
 			}
+			// As freeze: the ownership check and the thaw in one hold.
+			unlock, err := appZoneHold(app, zp.Zone, zd)
+			if err != nil {
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return
+			}
+			defer unlock()
 			if !zd.Options[OptAllowUpdates] && !zd.Options[OptAllowChildUpdates] {
 				resp.Error = true
 				resp.ErrorMsg = fmt.Sprintf("ThawZone: zone %s does not allow updates. Thaw would be a no-op", zd.ZoneName)

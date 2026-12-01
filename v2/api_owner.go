@@ -294,7 +294,18 @@ var apiOwnerNotSynced = map[string]string{}
 // disk, and set before the lock is let go, so every later snapshot has it.
 // The caller holds templateApplyMu, which is taken before
 // dynamicConfigMutex; nothing done under dynamicConfigMutex takes it.
+//
+// And under zd.mu, which an application client's zone update holds from
+// its last ownership check (appUpdateTargetRefusalLocked) until it is
+// staged and published: an update the old owner was checked for is done
+// before the new owner is in force, and one checked later is refused.
+// zd.mu is taken before dynamicConfigMutex, as a catalog command's
+// regenerateCatalogZone and its publisher's persist take them; nothing
+// done under dynamicConfigMutex takes a zone's lock (the snapshot of the
+// zones takes none).
 func (conf *Config) persistApiOwner(zd *ZoneData, owner string) error {
+	zd.mu.Lock()
+	defer zd.mu.Unlock()
 	dynamicConfigMutex.Lock()
 	defer dynamicConfigMutex.Unlock()
 	err := conf.addDynamicZoneToConfigLocked(zd, owner)

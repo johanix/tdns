@@ -1397,6 +1397,143 @@ func TestAppRolloverWriteIsOrderedWithSetOwner(t *testing.T) {
 	}
 }
 
+// An application client's zone update holds zd.mu from its last ownership
+// check (appUpdateTargetRefusalLocked) until it is staged and published,
+// and zone setowner gives the zone its new owner under zd.mu: a setowner
+// that comes during the apply waits for it, so the update is never
+// applied after the zone was handed over, and one checked after the
+// setowner is refused.
+func TestAppZoneUpdateIsOrderedWithSetOwner(t *testing.T) {
+	z := scopeZones(t)
+	zd, _ := Zones.Get(z["own"])
+	ur := UpdateRequest{Cmd: "ZONE-UPDATE", ZoneName: z["own"], PreAuthorized: true,
+		AppClient: "provisioner", AppZone: zd}
+
+	// As applyZoneUpdate: the check, then the stage and the publish, in
+	// one hold of zd.mu.
+	zd.mu.Lock()
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			zd.mu.Unlock()
+		}
+	})
+	if err := zd.appUpdateTargetRefusalLocked(ur); err != nil {
+		t.Fatalf("the update of the own zone: %v", err)
+	}
+	handed := make(chan error, 1)
+	go func() {
+		_, _, err := Conf.SetZoneApiOwner(z["own"], "cert:other")
+		handed <- err
+	}()
+	awaitBlocked(t, "the setowner waiting for the update", handed, func() bool {
+		return goroutineWaitsIn(".SetZoneApiOwner(")
+	})
+	if owner := zd.EffectiveApiOwner(); owner != "cert:provisioner" {
+		t.Errorf("API owner %q while the application's update was applied", owner)
+	}
+	zd.mu.Unlock()
+	locked = false
+
+	select {
+	case err := <-handed:
+		if err != nil {
+			t.Fatalf("setowner: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the setowner did not complete after the update")
+	}
+	zd.mu.Lock()
+	err := zd.appUpdateTargetRefusalLocked(ur)
+	zd.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "not a zone of API owner cert:provisioner") {
+		t.Errorf("an update checked after the setowner: %v, want it refused", err)
+	}
+}
+
+// rollover/when reads a zone's keys by its name, so for an application
+// client it answers only when the zone its ownership was checked on is
+// still the one served under that name once the answer is computed: a
+// zone of that name added meanwhile may be another's. An operator gets
+// the answer as before.
+func TestAppRolloverWhenRefusedWhenTheZoneIsReplaced(t *testing.T) {
+	z := scopeZones(t)
+	own, _ := Zones.Get(z["own"])
+	theirs := &ZoneData{ZoneName: z["own"], ZoneType: Secondary, Options: map[ZoneOption]bool{}}
+	theirs.setApiOwner("cert:other")
+	t.Cleanup(func() { testHookRolloverWhenComputed = nil })
+	for _, tc := range []struct {
+		name string
+		id   *ApiIdentity
+		want int
+	}{{"application", &appCaller, http.StatusForbidden}, {"operator", &certCaller, http.StatusOK}} {
+		Zones.Set(z["own"], own)
+		testHookRolloverWhenComputed = func() { Zones.Set(z["own"], theirs) }
+		rec := postAs(t, APIRolloverWhen(&Conf), "GET", "/api/v1/rollover/when?zone="+z["own"], nil, tc.id)
+		if rec.Code != tc.want {
+			t.Errorf("%s, the zone replaced while the answer was computed: HTTP %d %q, want %d",
+				tc.name, rec.Code, rec.Body.String(), tc.want)
+		}
+		if tc.want == http.StatusForbidden && !strings.Contains(rec.Body.String(), "was removed or replaced") {
+			t.Errorf("%s: %q, want it to say the zone was replaced", tc.name, rec.Body.String())
+		}
+	}
+}
+
+// An application client's freeze and thaw check its ownership again under
+// templateApplyMu, which zone setowner and a zone reload hold while they
+// change a zone's owner: one that comes meanwhile waits, and is refused
+// when the zone is no longer its own.
+func TestAppFreezeAndThawAreOrderedWithAnOwnerChange(t *testing.T) {
+	z := scopeZones(t)
+	granted, _ := Zones.Get(z["granted"])
+	granted.Options[OptAllowUpdates] = true
+	held := false
+	t.Cleanup(func() {
+		if held {
+			templateApplyMu.Unlock()
+		}
+	})
+	for _, tc := range []struct {
+		cmd    string
+		frozen bool
+	}{{"freeze", false}, {"thaw", true}} {
+		granted.SetOption(OptFrozen, tc.frozen)
+		granted.setApiOwner("cert:provisioner")
+		// As a setowner or a reload that hands the zone over: the new
+		// owner set under templateApplyMu.
+		templateApplyMu.Lock()
+		held = true
+		done := make(chan ZoneResponse, 1)
+		go func() {
+			done <- postZone(t, ZonePost{Command: tc.cmd, Zone: z["granted"]}, &appCaller)
+		}()
+		awaitBlocked(t, tc.cmd+" waiting for the owner change", done, func() bool {
+			return goroutineWaitsIn(".APIzone.")
+		})
+		granted.setApiOwner("cert:other")
+		templateApplyMu.Unlock()
+		held = false
+
+		var resp ZoneResponse
+		select {
+		case resp = <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not complete after the owner change", tc.cmd)
+		}
+		if !resp.Error || !refusedForApp(resp.ErrorMsg) {
+			t.Errorf("%s of a zone handed over meanwhile: error=%v %q %q, want a refusal",
+				tc.cmd, resp.Error, resp.Msg, resp.ErrorMsg)
+		}
+		granted.mu.Lock()
+		frozen := granted.Options[OptFrozen]
+		granted.mu.Unlock()
+		if frozen != tc.frozen {
+			t.Errorf("%s refused, yet frozen is now %v", tc.cmd, frozen)
+		}
+	}
+}
+
 // A catalog command is checked and run under templateApplyMu, which zone
 // setowner holds: one that comes while a setowner runs waits for it, and
 // is checked against the owner it leaves.

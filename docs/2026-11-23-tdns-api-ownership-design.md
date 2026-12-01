@@ -575,3 +575,10 @@ Part B (application clients and zone scope):
   name, that its removal has not started, and that it is still the
   client's. An update whose zone was deleted and re-added while it waited
   is refused; operators' updates go to the zone of their name, as before.
+  `zone setowner` gives a zone its new owner under `zd.mu` (taken before
+  `dynamicConfigMutex`), so an update checked for the old owner is
+  published before the handover is in force.
+- After CodeRabbit (on #1188): an application's `freeze` and `thaw` check
+  its ownership again under `templateApplyMu`, as a rollover write does,
+  and `rollover when`, like `rollover status`, refuses an application
+  whose zone was replaced while the answer was computed.

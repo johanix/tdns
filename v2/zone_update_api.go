@@ -153,7 +153,9 @@ func appZoneGone(zone string) error {
 // after the apply or is seen here, and a zone of the same name can be added
 // only once it is done. A removal that fails clears the mark again; an
 // update refused meanwhile can be sent again. A modify marks the ZoneData it
-// replaces (zd.removed) under zd.mu too (swapZoneData). The other removals
+// replaces (zd.removed) under zd.mu too (swapZoneData), and zone setowner
+// gives the zone its new owner under zd.mu (persistApiOwner), so a
+// handover either waits for the apply or is seen here. The other removals
 // (a config reload, the catalog paths) do not take zd.mu: one that races
 // this check leaves the update applied to the instance it was authorized
 // against, which is then no longer served, never to the zone that replaced
