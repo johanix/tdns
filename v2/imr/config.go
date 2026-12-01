@@ -6,10 +6,14 @@ package imr
 
 import (
 	"fmt"
+	"net"
 	"os"
+	"strings"
 	"time"
 
 	cache "github.com/johanix/tdns/v2/cache"
+	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
 )
 
 // Config is RESOLVER behavior only. The listener keys (addresses,
@@ -62,6 +66,9 @@ type Config struct {
 	Tuning TuningConf `yaml:"tuning" mapstructure:"tuning"`
 	// ClientStats: per-client transport counters (imr_client_stats.go).
 	ClientStats ClientStatsConf `yaml:"client-stats" mapstructure:"client-stats"`
+	// DDR is the resolver's answer to _dns.resolver.arpa SVCB, discovery of
+	// designated resolvers (RFC 9462). See imr_ddr.go.
+	DDR DDRConf `yaml:"ddr" mapstructure:"ddr"`
 	// Testing holds switches for black-box test harnesses, not for production.
 	// `config check` warns about any that is set. See
 	// docs/2026-09-28-imr-deckard-test-clock-and-switches.md.
@@ -130,6 +137,51 @@ func (t TestingConf) Validate() error {
 // authengine.tuning.client-stats-slots; tdns#1228).
 type ClientStatsConf struct {
 	Enabled bool `yaml:"enabled" mapstructure:"enabled"`
+}
+
+// DDRConf configures the resolver's answer to _dns.resolver.arpa SVCB, by
+// which a client that knows only the resolver's address finds its encrypted
+// transports (RFC 9462). The answer lists the DoT, DoQ and DoH listeners the
+// resolver runs. Without TargetName, and while no encrypted listener runs, it
+// is NODATA. Read at startup: a change needs a restart.
+type DDRConf struct {
+	// TargetName is the TargetName of every record: the name a client sends
+	// as SNI and checks the resolver's certificate against, and whose A and
+	// AAAA go in the additional section when the cache holds them. Not "."
+	// and not resolver.arpa or a name below it (RFC 9462 section 4).
+	TargetName string `yaml:"target-name" mapstructure:"target-name"`
+}
+
+// Target is TargetName fully qualified and folded, or "" when unset.
+func (d DDRConf) Target() string {
+	t := strings.TrimSpace(d.TargetName)
+	if t == "" {
+		return ""
+	}
+	return core.CanonicalizeName(dns.Fqdn(t))
+}
+
+// Validate refuses a target-name RFC 9462 section 4 forbids, "." and
+// resolver.arpa, and any name below resolver.arpa too: the resolver answers
+// those itself, NODATA, so no address could be found for one. It refuses an
+// address and what is not a domain name.
+func (d DDRConf) Validate() error {
+	raw := strings.TrimSpace(d.TargetName)
+	t := d.Target()
+	switch {
+	case t == "":
+		return nil
+	case t == ".":
+		return fmt.Errorf("imrengine.ddr.target-name %q: the TargetName must not be \".\" (RFC 9462 section 4); give the name in the resolver's certificate", d.TargetName)
+	case InResolverArpa(t):
+		return fmt.Errorf("imrengine.ddr.target-name %q: the TargetName must not be resolver.arpa or a name below it (RFC 9462 section 4); give the name in the resolver's certificate", d.TargetName)
+	case net.ParseIP(strings.TrimSuffix(raw, ".")) != nil:
+		return fmt.Errorf("imrengine.ddr.target-name %q is an address; it must be a domain name, the name in the resolver's certificate", d.TargetName)
+	}
+	if _, ok := dns.IsDomainName(t); !ok {
+		return fmt.Errorf("imrengine.ddr.target-name %q is not a domain name", d.TargetName)
+	}
+	return nil
 }
 
 // TuningConf holds runtime-tunable behaviour knobs for the IMR.

@@ -97,7 +97,7 @@ interactive shell.
 |-----|---------|---------|
 | `listeners.addresses` | — | **required**. `addr:port` sockets to listen on |
 | `listeners.transports` | — | **required**. Any of `do53`, `dot`, `doh`, `doq` |
-| `listeners.certfile` / `keyfile` | — | required for `dot`/`doh`/`doq` |
+| `listeners.certfile` / `keyfile` | — | required for `dot`/`doh`/`doq`. For clients to verify the endpoints they discover through `_dns.resolver.arpa`, the certificate carries the resolver's addresses as iPAddress subjectAltNames: see [DDR](#discovery-of-designated-resolvers-ddr) |
 | `listeners.ports.{dot,doh,doq}` | 853/443/853 | per-transport listen ports (numbers) |
 | `listeners.doh-path` | `/dns-query` | the one HTTP path the DoH listener answers on, matched exactly; every other path gets 404. Same rules as in the [tdns-auth reference](config-tdns-auth.md#the-listeners-and-authengine-blocks). It sets only what this resolver serves: DoH to forwarding upstreams still goes to `/dns-query` |
 | `imrengine.active` | `true` | set `false` to disable the resolver entirely |
@@ -120,6 +120,63 @@ strict-privacy query goes looking regardless, for the servers it knows nothing
 about, and waits up to `tuning.discovery.strict-wait` for the answers. So does
 any query left with no transport it may use, such as one whose only server
 answers only over encrypted transports and has not signalled them yet.
+
+## Discovery of designated resolvers (DDR)
+
+A client that knows only the resolver's address can ask it for
+`_dns.resolver.arpa. SVCB` over plain DNS, and learn its encrypted
+endpoints from the answer (RFC 9462). tdns-imr answers from the DoT, DoQ
+and DoH listeners it actually runs, once they are up:
+
+```
+_dns.resolver.arpa. 300 IN SVCB 1 imr.example.net. alpn="doq" port="853" ipv4hint="192.0.2.53"
+_dns.resolver.arpa. 300 IN SVCB 2 imr.example.net. alpn="dot" port="853" ipv4hint="192.0.2.53"
+_dns.resolver.arpa. 300 IN SVCB 3 imr.example.net. alpn="h2" port="443" ipv4hint="192.0.2.53" dohpath="/dns-query{?dns}"
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `imrengine.ddr.target-name` | — | the TargetName of the records: the name in the resolver's certificate, which a client sends as SNI. Unset, the answer is NODATA |
+
+```yaml
+imrengine:
+   ddr:
+      target-name:  imr.example.net
+```
+
+- One record per transport and port, DoQ first (priority 1), then DoT (2),
+  then DoH (3), each with its port. The hints are the addresses each
+  listener is bound on; a wildcard listener (`0.0.0.0`, `[::]`) gives none,
+  and loopback and link-local addresses are left out beside others. A DoH
+  record has `alpn=h2` and `listeners.doh-path` as its `dohpath`.
+- The target's A and AAAA go in the additional section when the cache holds
+  them as an answer it would serve. Nothing is looked up for them.
+- NODATA while `target-name` is unset, and while no encrypted listener runs
+  (none configured, or the certificate did not load); the log says which.
+  The resolver embedded in tdns-auth and tdns-agent runs no listeners, so
+  it answers NODATA too.
+- `target-name` may not be `.`, nor `resolver.arpa` or a name below it, nor
+  an address (RFC 9462 section 4). The daemon and `config check` refuse such
+  a config. A change takes a restart.
+- `resolver.arpa` is a locally served zone: no question in it is ever
+  forwarded or iterated, whatever forward or stub zone covers it, and every
+  question there other than `_dns.resolver.arpa. SVCB` is answered NODATA
+  (RFC 9462 section 6.4).
+- The answer is for clients: DNS queries and the management API's
+  resolve (`imr-resolve`). The resolver's own lookups, and the interactive
+  shell's `query`, which runs as one, get NODATA.
+
+**The certificate.** A client that discovers the endpoints this way checks
+the certificate of each (verified discovery, RFC 9462 section 4.2): it must
+chain to a trust anchor the client has, and carry the address the client
+asked, the resolver's plain-DNS address, in an **iPAddress** subjectAltName
+entry. The certificate is `listeners.certfile` (with `listeners.keyfile`),
+the one the DoT, DoH and DoQ listeners serve. So for verified discovery that
+certificate names the target-name as a DNS name **and** every address
+clients reach the resolver on as an IP address; a certificate with DNS names
+only, or a self-signed one, gets the endpoints used only opportunistically
+(a private or local resolver address, the endpoint on that same address,
+section 4.3) or not at all.
 
 ## Stub zones
 

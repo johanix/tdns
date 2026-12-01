@@ -342,6 +342,14 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 - TLS 1.3 with "doq" ALPN
 - Supported in tdns-server, tdns-imr, and dog
 
+### RFC 9462 - Discovery of Designated Resolvers (DDR)
+**Status**: ✅ Supported (resolver side)  
+**Implementation**: `tdns/v2/imr/imr_ddr.go`, `tdns/v2/imr_daemon.go`  
+**Notes**: 
+- tdns-imr answers `_dns.resolver.arpa. SVCB` with the DoT, DoQ and DoH listeners it runs, under `imrengine.ddr.target-name`; NODATA without one
+- `resolver.arpa` is a locally served zone: never forwarded or iterated, NODATA for every other question (§6.4)
+- Verified discovery (§4.2) needs the resolver's addresses as iPAddress subjectAltNames in `listeners.certfile`
+
 ---
 
 ## EDNS(0) Options

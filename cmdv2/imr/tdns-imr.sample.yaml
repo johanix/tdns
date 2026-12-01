@@ -30,6 +30,10 @@ listeners:
    # /dns-query. Nothing advertises the path, so clients need the full URI
    # template, e.g. https://resolver.example/dns-query{?dns}.
    # doh-path:            /dns-query
+   # The certificate of the DoT, DoH and DoQ listeners. For a client to
+   # verify the endpoints it discovers through _dns.resolver.arpa
+   # (imrengine.ddr below, RFC 9462 section 4.2), it carries the resolver's
+   # addresses as iPAddress subjectAltNames, beside imrengine.ddr.target-name.
    # certfile:            /etc/tdns/certs/imr.crt
    # keyfile:             /etc/tdns/certs/imr.key
 
@@ -51,6 +55,14 @@ imrengine:
    # needs a restart, not a reload.
    # client-stats:
    #    enabled:     false
+
+   # Discovery of designated resolvers (RFC 9462): the answer to
+   # _dns.resolver.arpa SVCB lists the DoT, DoQ and DoH listeners that run,
+   # with this TargetName, the name in the listeners' certificate. Unset, or
+   # with no encrypted listener, the answer is NODATA. Not ".", nor
+   # resolver.arpa or a name below it. Takes a restart.
+   # ddr:
+   #    target-name: imr.example.net
 
    # IMR Options (all are boolean flags, no values needed):
    # - query-for-transport: Query for transport signals opportunistically when observed

@@ -528,6 +528,8 @@ func imrRestartRequiredKeys(boot, current Config) []string {
 	check("logging", boot.Logging == current.Logging)
 	check("tuning", imrTuningEqual(effective(boot.Tuning), effective(current.Tuning)))
 	check("client-stats", boot.ClientStats == current.ClientStats)
+	// The DDR answer is built when the listeners start (SetDDRListeners).
+	check("ddr", boot.DDR.Target() == current.DDR.Target())
 	check("testing", imrTestingEqual(boot.Testing, current.Testing))
 	return keys
 }

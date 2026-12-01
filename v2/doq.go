@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -20,6 +21,14 @@ import (
 
 func DnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, cert *tls.Certificate,
 	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) error {
+	_, err := dnsDoQEngine(ctx, conf, doqaddrs, ports, cert, ourDNSHandler)
+	return err
+}
+
+// dnsDoQEngine is DnsDoQEngine, returning the addresses its listeners bound
+// (the IMR's DDR answer lists them).
+func dnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, cert *tls.Certificate,
+	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) ([]netip.AddrPort, error) {
 
 	tlsConfig := &tls.Config{
 		MinVersion: tls.VersionTLS13,
@@ -32,6 +41,7 @@ func DnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, c
 		ports = []string{"853"}
 	}
 	var listeners []*quic.Listener
+	var bound []netip.AddrPort
 	for _, addr := range doqaddrs {
 		for _, port := range ports {
 			hostport := net.JoinHostPort(addr, port) // At the moment, we only support port 853
@@ -46,6 +56,9 @@ func DnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, c
 				continue
 			}
 			listeners = append(listeners, listener)
+			if ap, ok := listenerAddrPort(listener.Addr()); ok {
+				bound = append(bound, ap)
+			}
 
 			go func(l *quic.Listener, hp string) {
 				for {
@@ -65,7 +78,7 @@ func DnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, c
 	// Every listener failed, each with its own error recorded above: say so,
 	// rather than report a DoQ service that is not there.
 	if len(listeners) == 0 {
-		return fmt.Errorf("DnsDoQEngine: no DoQ listener could be set up on %v, ports %v", doqaddrs, ports)
+		return nil, fmt.Errorf("DnsDoQEngine: no DoQ listener could be set up on %v, ports %v", doqaddrs, ports)
 	}
 	go func() {
 		<-ctx.Done()
@@ -76,7 +89,7 @@ func DnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, c
 			}
 		}
 	}()
-	return nil
+	return bound, nil
 }
 
 func handleDoQConnection(ctx context.Context, conn *quic.Conn, dnsHandler func(w dns.ResponseWriter, r *dns.Msg)) {

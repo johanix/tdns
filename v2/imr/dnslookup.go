@@ -1335,6 +1335,16 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 		lg.Printf("IterativeDNSQuery: looking up <%s, %s> using %d servers", qname, dns.TypeToString[qtype], len(serverMap))
 	}
 
+	// resolver.arpa is a locally served zone (RFC 9462 sections 6.1 and 6.4):
+	// no question in it is forwarded or iterated, whatever forward or stub
+	// zone would take it. Here, where every internal consumer comes in, it is
+	// NODATA, the DDR answer included: that one is for clients
+	// (imr_ddr.go). Nothing is cached.
+	if InResolverArpa(qname) {
+		imr.lgDns().Debug("IterativeDNSQuery: resolver.arpa is answered locally; not asking", "qname", qname, "qtype", dns.TypeToString[qtype])
+		return nil, dns.RcodeSuccess, cache.ContextNoErrNoAns, core.TransportDo53, nil
+	}
+
 	// The resolver's own DS or DNSKEY question at the owner of a CNAME link
 	// that is being validated (cnameValidationKey): the name is a CNAME, and
 	// holds neither. Answered without asking, and nothing is cached. Asking
