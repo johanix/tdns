@@ -395,7 +395,9 @@ func (zd *ZoneData) BuildDsyncPublication() (*DsyncPublication, error) {
 // PublishDsyncRRs builds the publication and installs it in this server's own
 // copy of the zone through a ZONE-UPDATE. The build is BuildDsyncPublication;
 // this is the tdns-auth half, where the zone this server serves is the zone
-// to publish into.
+// to publish into. The update is bound to zd (UpdateRequest.Instance), as
+// PublishKeyRRs binds a key's: the records are computed from zd, and do not
+// go into a zone that replaced it under the name before the updater looked.
 func (zd *ZoneData) PublishDsyncRRs(ctx context.Context) error {
 	lg.Debug("PublishDsyncRRs", "zone", zd.ZoneName)
 	pub, err := zd.BuildDsyncPublication()
@@ -423,6 +425,7 @@ func (zd *ZoneData) PublishDsyncRRs(ctx context.Context) error {
 		Description:    fmt.Sprintf("Publish DSYNC RRs for zone %s", zd.ZoneName),
 		Actions:        pub.Actions(),
 		InternalUpdate: true,
+		Instance:       zd,
 	}
 
 	// ctx as well as the timer: UpdateQ is unbuffered, so a stopped updater
@@ -591,6 +594,9 @@ func (zd *ZoneData) bootstrapSVCBActions(ttl uint32) []dns.RR {
 	return bootstrapSVCBReconcile(target, zd.boundDelegationPolicy().bootstrapSVCBData(), existing, ttl)
 }
 
+// UnpublishDsyncRRs withdraws zd's DSYNC publication through a ZONE-UPDATE
+// bound to zd (UpdateRequest.Instance), as PublishDsyncRRs's is: it does
+// not take the records of a zone that replaced zd under the name.
 func (zd *ZoneData) UnpublishDsyncRRs(ctx context.Context) error {
 	// A placeholder DSYNC record, used only to carry the owner name and type
 	// into a delete. The class is set to ClassANY immediately below, which
@@ -639,6 +645,7 @@ func (zd *ZoneData) UnpublishDsyncRRs(ctx context.Context) error {
 		ZoneName:       zd.ZoneName,
 		Actions:        actions,
 		InternalUpdate: true,
+		Instance:       zd,
 	}:
 	case <-ctx.Done():
 		return fmt.Errorf("UnpublishDsyncRRs: %w while sending update for zone %s", ctx.Err(), zd.ZoneName)

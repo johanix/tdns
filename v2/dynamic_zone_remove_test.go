@@ -85,6 +85,77 @@ func TestZoneDeleteReportsAZoneFileItCouldNotRemove(t *testing.T) {
 	}
 }
 
+// An application client's delete report carries none of an operator's
+// diagnostics: no internal error, no path on the server, no command to
+// run there, in its message or in the report (forClient). It says the
+// outcome, and that a re-add is refused until an operator removes what
+// was left (or, for a removal not on disk, should a file come back);
+// whether the delete finished still shows. Its lines are at most 72
+// characters. An operator's report keeps them all.
+func TestAppZoneDeleteReportHasNoOperatorDiagnostics(t *testing.T) {
+	const zone = "app.example."
+	const file = "/var/tdns/zones/app.example.zone"
+	const file2 = "/etc/tdns/primaries/app.example"
+	const internal = "syncing /var/tdns/zones: input/output error"
+	const leftover = "a re-add is refused until an operator removes what was left"
+	for _, tc := range []struct {
+		name    string
+		r       ZoneRemoval
+		op      []string // what the operator's message says
+		refused string   // what the application's says of a re-add
+	}{
+		{"not on disk", ZoneRemoval{Zone: zone, NotSynced: internal, ZoneFiles: []string{file}},
+			[]string{internal, "keystore dnssec clear", "rm -- "}, leftover},
+		{"keys not deleted", ZoneRemoval{Zone: zone, KeysError: internal},
+			[]string{internal, "keystore dnssec clear"}, leftover},
+		{"zone file not removed", ZoneRemoval{Zone: zone, DnssecKeys: 1, ZoneFiles: []string{file}},
+			[]string{"rm -- "}, leftover},
+		{"zone file removal not on disk", ZoneRemoval{Zone: zone, DnssecKeys: 1, ZoneFilesNotSynced: []string{file}},
+			[]string{"zone file removal not on disk", "rm -- "},
+			"if it comes back, a re-add is refused until an operator removes it"},
+		{"zone file removals not on disk", ZoneRemoval{Zone: zone, ZoneFilesNotSynced: []string{file, file2}},
+			[]string{"zone file removals not on disk", "rm -- "},
+			"if they come back, a re-add is refused until an operator removes them"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op := tc.r
+			msg := op.Msg()
+			for _, w := range tc.op {
+				if !strings.Contains(msg, w) {
+					t.Errorf("the operator's message lacks %q:\n%s", w, msg)
+				}
+			}
+			if op.forClient() != &op {
+				t.Error("the operator's report was changed")
+			}
+
+			app := tc.r
+			app.forApp = true
+			msg = app.Msg()
+			for _, bad := range []string{internal, file, file2, "/var/tdns", "/etc/tdns", "keystore", "rm -- "} {
+				if strings.Contains(msg, bad) {
+					t.Errorf("the application's message has %q:\n%s", bad, msg)
+				}
+			}
+			if !strings.HasPrefix(msg, "zone "+zone+" deleted") || !strings.Contains(msg, tc.refused) {
+				t.Errorf("the application's message lacks the outcome or %q:\n%s", tc.refused, msg)
+			}
+			for _, l := range strings.Split(msg, "\n") {
+				if len(l) > 72 {
+					t.Errorf("a line over 72 characters: %q", l)
+				}
+			}
+			c := app.forClient()
+			if len(c.ZoneFiles) != 0 || len(c.ZoneFilesNotSynced) != 0 || strings.Contains(c.NotSynced+c.KeysError, internal) {
+				t.Errorf("the application's report has the paths or the error: %+v", *c)
+			}
+			if (c.NotSynced != "") != (tc.r.NotSynced != "") || (c.KeysError != "") != (tc.r.KeysError != "") {
+				t.Errorf("the application's report no longer shows the delete unfinished: %+v", *c)
+			}
+		})
+	}
+}
+
 func storedSignalRows(t *testing.T, kdb *KeyDB, zone string) int {
 	t.Helper()
 	var n int
@@ -345,9 +416,10 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	z := zd.ZoneName
 	fixtureActivePair(t, kdb, z)
 	generateSig0Key(t, kdb, z, Sig0StateActive)
-	// With a space in the path, which the command to remove the zone file
-	// quotes for the shell.
-	dir := filepath.Join(t.TempDir(), "zone dir")
+	// With a space and an apostrophe in the path, which the command to
+	// remove the zone file quotes for the shell, as it does whatever
+	// TMPDIR holds.
+	dir := filepath.Join(t.TempDir(), "zone's dir")
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +501,7 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	if !slices.Equal(r.ZoneFiles, []string{zoneFile}) {
 		t.Errorf("the report names the zone files %q, want %q", r.ZoneFiles, zoneFile)
 	}
-	if cmd := strings.Index(msg, "  rm -- '"+zoneFile+"'"); after < 0 || cmd < after {
+	if cmd := strings.Index(msg, "  rm -- "+shellWord(zoneFile)); after < 0 || cmd < after {
 		t.Errorf("the report lacks the command to remove the zone file once the removal is on disk, or offers it before that:\n%s", msg)
 	}
 	if strings.Contains(msg, "reappear") || len(r.Warnings()) != 0 {
@@ -494,8 +566,11 @@ func TestADeleteWaitsForAZoneFileRenameUnderWay(t *testing.T) {
 		default:
 		}
 	}
+	// Set by the rename hook, which runs on this goroutine, in WriteZone.
+	started := false
 	testHookZoneFileRenamed = func() {
 		testHookZoneFileRenamed = nil
+		started = true
 		go func() {
 			_, err := conf.RemoveDynamicZone(zd.ZoneName, false)
 			removed <- err
@@ -513,16 +588,23 @@ func TestADeleteWaitsForAZoneFileRenameUnderWay(t *testing.T) {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	if _, err := zd.WriteZone(true, true); err != nil {
-		t.Fatalf("the write: %v", err)
+	_, werr := zd.WriteZone(true, true)
+	if !started {
+		t.Fatalf("the write did not reach the rename hook (error %v)", werr)
 	}
+	// The delete is joined before either is reported: one still running
+	// would use the hooks and the fixture while the cleanup takes them
+	// apart.
 	select {
 	case err := <-removed:
 		if err != nil {
-			t.Fatalf("RemoveDynamicZone: %v", err)
+			t.Errorf("RemoveDynamicZone: %v", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("the delete did not finish; the rename hook may not have run")
+		t.Fatal("the delete did not finish")
+	}
+	if werr != nil {
+		t.Fatalf("the write: %v", werr)
 	}
 	if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
 		t.Errorf("the zone file outlived the delete: %v", err)
@@ -552,5 +634,79 @@ func TestADSTTLObservationAfterADeleteDoesNotBringTheZoneBack(t *testing.T) {
 	}
 	if cur, back := Zones.Get(z); back {
 		t.Errorf("the DS TTL observation put the deleted zone back in Zones (the deleted instance: %v)", cur == zd)
+	}
+}
+
+// A synced delete syncs the directory of each zone file it removes, so
+// that the unlink is on disk: until then a crash can bring the file back,
+// which the dynamic config no longer names, and a later add of the name
+// loads it. A directory that could not be synced is reported with the
+// files it held, and the commands that remove them should they come
+// back, not as a clean removal. The delete still answers success, after
+// its verdict, which comes first. The lines it adds, the commands aside,
+// are at most 72 characters (CodeRabbit on #1188, dynamic_zones.go:1675).
+func TestADeleteSyncsTheDirectoryOfTheZoneFilesItRemoves(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{{"synced", false}, {"not synced", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf, _, zd := removalFixture(t)
+			dir := t.TempDir()
+			zd.Zonefile = filepath.Join(dir, "remove.sig.example.zone")
+			if err := os.WriteFile(zd.Zonefile, []byte(zd.ZoneName+" 3600 IN SOA . . 1 2 3 4 5\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var synced []string
+			prev := syncRemovedZoneFileDir
+			t.Cleanup(func() { syncRemovedZoneFileDir = prev })
+			syncRemovedZoneFileDir = func(d string) error {
+				synced = append(synced, d)
+				if tc.fail {
+					return errors.New("sync refused by the test")
+				}
+				return prev(d)
+			}
+
+			r, err := conf.RemoveDynamicZone(zd.ZoneName, false)
+			if err != nil {
+				t.Fatalf("the delete: %v", err)
+			}
+			if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
+				t.Errorf("the delete did not remove the zone file: %v", err)
+			}
+			if !slices.Equal(synced, []string{dir}) {
+				t.Errorf("the delete synced the directories %q, want %q", synced, dir)
+			}
+			msg := r.Msg()
+			if !strings.HasPrefix(msg, "zone "+zd.ZoneName+" deleted") {
+				t.Errorf("the report does not start with the verdict:\n%s", msg)
+			}
+			if !tc.fail {
+				if len(r.ZoneFilesNotSynced) != 0 || strings.Contains(msg, "not on disk") {
+					t.Errorf("a synced removal is reported as not on disk (%q):\n%s", r.ZoneFilesNotSynced, msg)
+				}
+				return
+			}
+			if !slices.Equal(r.ZoneFilesNotSynced, []string{zd.Zonefile}) {
+				t.Errorf("the report names the zone files %q, want %q", r.ZoneFilesNotSynced, zd.Zonefile)
+			}
+			for _, want := range []string{
+				"zone file removal not on disk; a crash can bring it back",
+				"  rm -- " + shellWord(zd.Zonefile),
+			} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("the report lacks %q:\n%s", want, msg)
+				}
+			}
+			if len(r.Warnings()) != 0 {
+				t.Errorf("the report warns: %q", r.Warnings())
+			}
+			for _, l := range r.notSyncedFileLines() {
+				if len(l) > 72 && !strings.HasPrefix(l, "  rm -- ") {
+					t.Errorf("a line over 72 characters: %q", l)
+				}
+			}
+		})
 	}
 }

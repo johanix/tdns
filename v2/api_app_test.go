@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -1557,6 +1558,78 @@ func TestAppRolloverWriteIsOrderedWithSetOwner(t *testing.T) {
 	}
 }
 
+// lockCheckingWriter records, at each write of a reply, which of the locks
+// a rollover write holds are still held.
+type lockCheckingWriter struct {
+	*httptest.ResponseRecorder
+	zone string
+	held map[string]bool
+}
+
+func (w *lockCheckingWriter) check() {
+	if templateApplyMu.TryLock() {
+		templateApplyMu.Unlock()
+	} else {
+		w.held["templateApplyMu"] = true
+	}
+	if l := AcquireRolloverLock(w.zone); l.TryLock() {
+		l.Unlock()
+	} else {
+		w.held["the rollover lock"] = true
+	}
+}
+
+func (w *lockCheckingWriter) WriteHeader(status int) {
+	w.check()
+	w.ResponseRecorder.WriteHeader(status)
+}
+
+func (w *lockCheckingWriter) Write(b []byte) (int, error) {
+	w.check()
+	return w.ResponseRecorder.Write(b)
+}
+
+// A rollover write's reply, success or error, is written once the
+// rollover lock, and an application client's templateApplyMu, are
+// released: a client slow to read it holds up neither the rollover tick
+// nor any command that waits for templateApplyMu.
+func TestRolloverWriteRepliesAfterItsLocksAreReleased(t *testing.T) {
+	z := scopeZones(t)
+	own, _ := Zones.Get(z["own"])
+	prevPol := own.DnssecPolicy
+	own.DnssecPolicy = &DnssecPolicy{Name: "test"}
+	t.Cleanup(func() { own.DnssecPolicy = prevPol })
+	for _, tc := range []struct {
+		name string
+		h    http.HandlerFunc
+		body any
+	}{
+		{"asap", APIRolloverAsap(&Conf), RolloverAsapRequest{Zone: z["own"], KeyType: "ZSK"}},
+		{"cancel", APIRolloverCancel(&Conf), RolloverCancelRequest{Zone: z["own"], KeyType: "ZSK"}},
+		{"cancel refused", APIRolloverCancel(&Conf), RolloverCancelRequest{Zone: z["own"], KeyType: "ZSK", AlgRoll: true}},
+		{"reset", APIRolloverReset(&Conf), RolloverResetRequest{Zone: z["own"], KeyID: 4711}},
+		{"unstick", APIRolloverUnstick(&Conf), RolloverUnstickRequest{Zone: z["own"]}},
+	} {
+		for _, id := range []*ApiIdentity{&appCaller, &certCaller} {
+			who := map[bool]string{true: "an application", false: "an operator"}[id.App]
+			var buf bytes.Buffer
+			if err := json.NewEncoder(&buf).Encode(tc.body); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest("POST", "/api/v1/rollover", &buf)
+			req = req.WithContext(context.WithValue(req.Context(), apiIdentityKey{}, *id))
+			w := &lockCheckingWriter{ResponseRecorder: httptest.NewRecorder(), zone: z["own"], held: map[string]bool{}}
+			tc.h(w, req)
+			if w.Body.Len() == 0 {
+				t.Errorf("%s by %s: no reply", tc.name, who)
+			}
+			for l := range w.held {
+				t.Errorf("%s by %s: the reply (HTTP %d) was written with %s held", tc.name, who, w.Code, l)
+			}
+		}
+	}
+}
+
 // An application client's zone update holds zd.mu from its last ownership
 // check (appUpdateTargetRefusalLocked) until it is staged and published,
 // and zone setowner gives the zone its new owner under zd.mu: a setowner
@@ -1936,19 +2009,11 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 	theirs.setApiOwner("cert:other")
 	t.Cleanup(func() { testHookAppRecheck = nil })
 	app := &AppDetails{Name: "tdns-auth"}
-	zoneCall := func(zp ZonePost) func(*ApiIdentity) string {
-		zp.Zone = zd.ZoneName
-		return func(id *ApiIdentity) string {
-			resp := postZone(t, zp, id)
-			if resp.Error && (resp.Msg != "" || resp.Name != nil || resp.Journal != nil || resp.Zonemd != nil || len(resp.Names) > 0) {
-				t.Errorf("zone %s %s: a refusal that still carries the answer: %+v", zp.Command, zp.SubCommand, resp)
-			}
-			return resp.ErrorMsg
-		}
-	}
-	// recCall is zoneCall for a handler that answers with typ's type.
-	recCall := func(h http.HandlerFunc, route string, body, typ any) func(*ApiIdentity) string {
-		return func(id *ApiIdentity) string {
+	// recCall sends body to the handler h, which answers with typ's type,
+	// and says whether the answer is an error, and its message. An error
+	// carries nothing outside the refusal envelope (refusalPayload).
+	recCall := func(h http.HandlerFunc, route string, body, typ any) func(*ApiIdentity) (bool, string) {
+		return func(id *ApiIdentity) (bool, string) {
 			raw := postAs(t, h, "POST", route, body, id).Body.Bytes()
 			var r struct {
 				Error    bool
@@ -1960,8 +2025,15 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 					t.Errorf("%s: a refusal that still carries %v: %s", route, set, raw)
 				}
 			}
-			return r.ErrorMsg
+			return r.Error, r.ErrorMsg
 		}
+	}
+	// zoneCall is recCall for the /zone handler: every ZoneResponse
+	// field, Artefact and Instructions included, is checked.
+	zoneCall := func(zp ZonePost) func(*ApiIdentity) (bool, string) {
+		zp.Zone = zd.ZoneName
+		return recCall(APIzone(app, Conf.Internal.RefreshZoneCh, Conf.Internal.KeyDB),
+			"/api/v1/zone", zp, ZoneResponse{})
 	}
 	delsyncq := make(chan DelegationSyncRequest, 1)
 	go func() {
@@ -1972,7 +2044,7 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 	t.Cleanup(func() { close(delsyncq) })
 	for _, tc := range []struct {
 		name string
-		call func(*ApiIdentity) string
+		call func(*ApiIdentity) (bool, string)
 	}{
 		{"zone get-name", zoneCall(ZonePost{Command: "get-name", UpdateName: "read.example."})},
 		{"zone show-nsec-chain", zoneCall(ZonePost{Command: "show-nsec-chain"})},
@@ -1999,8 +2071,9 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 			zd.setApiOwner("cert:provisioner")
 			ran := 0
 			testHookAppRecheck = func() { ran++; ch.change() }
-			if msg := tc.call(&appCaller); !strings.Contains(msg, ch.want) {
-				t.Errorf("%s, the zone %s during the reads: %q, want %q", tc.name, ch.what, msg, ch.want)
+			if refused, msg := tc.call(&appCaller); !refused || !strings.Contains(msg, ch.want) {
+				t.Errorf("%s, the zone %s during the reads: error=%v %q, want an error saying %q",
+					tc.name, ch.what, refused, msg, ch.want)
 			}
 			Zones.Set(zd.ZoneName, zd)
 			zd.setApiOwner("cert:provisioner")
@@ -2090,6 +2163,58 @@ func TestAppCatalogCreateRefusedForLeftoverKeys(t *testing.T) {
 	}
 	if code, msg := create(&certCaller); msg != "" {
 		t.Errorf("an operator's create with leftover keys: HTTP %d %q", code, msg)
+	}
+}
+
+// catalog create by an application client is refused a zone file it did
+// not make, as its zone add is (appZoneFileRefusal): the create writes
+// the new catalog zone's file over it, and it may be an earlier zone's
+// of the name, whose delete could not remove it. The file is left as it
+// is. A create at an unused path goes through, and so does an
+// operator's create over the file, as before.
+func TestAppCatalogCreateRefusesAZoneFileItDidNotMake(t *testing.T) {
+	dir := ownerTestConf(t)
+	Conf.DynamicZones.CatalogZones.Allowed = true
+	Conf.DynamicZones.CatalogZones.Storage = "persistent"
+	create := func(name string, id *ApiIdentity) (int, string) {
+		t.Helper()
+		rec := postAs(t, APICatalog(&AppDetails{Name: "tdns-auth"}), "POST", "/api/v1/catalog",
+			CatalogPost{Command: "create", CatalogZone: name}, id)
+		var resp CatalogResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("create: %v %s", err, rec.Body.String())
+		}
+		return rec.Code, resp.ErrorMsg
+	}
+	const old = "the former owner's records\n"
+	path := GetDynamicZoneFilePath("lcat.example.", dir)
+	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		forgetCatalogMembership("fresh.example.")
+		forgetCatalogMembership("lcat.example.")
+	})
+	// In another case too: the file is named by the canonical name.
+	const want = "not added: a zone file for it exists, which this add did not make"
+	if code, msg := create("LCat.example.", &appCaller); code != http.StatusForbidden || !strings.Contains(msg, want) {
+		t.Errorf("an application's create over a leftover file: HTTP %d %q, want 403 saying %q", code, msg, want)
+	}
+	if _, ok := Zones.Get("lcat.example."); ok {
+		t.Error("the refused create registered the zone")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != old {
+		t.Errorf("the refused create changed the leftover file: %q (%v)", b, err)
+	}
+
+	if code, msg := create("fresh.example.", &appCaller); msg != "" {
+		t.Errorf("an application's create at an unused path: HTTP %d %q", code, msg)
+	}
+	if _, err := os.Stat(GetDynamicZoneFilePath("fresh.example.", dir)); err != nil {
+		t.Errorf("the application's create wrote no zone file: %v", err)
+	}
+	if code, msg := create("lcat.example.", &socketCaller); msg != "" {
+		t.Errorf("an operator's create over the leftover file: HTTP %d %q", code, msg)
 	}
 }
 
@@ -2853,6 +2978,65 @@ func TestAppNSRemovalAsksTheParentOnlyForItsOwnZone(t *testing.T) {
 	}
 	if got := pfNS(t, zd); !pfSameNames(got, "ns1.child.test.") {
 		t.Errorf("the zone's NS = %v, want [ns1]", got)
+	}
+}
+
+// An application client's zone reload leaves the server-wide DNSSEC
+// policies as they are: refused (its hold fails) or accepted, it does not
+// re-read the dnssec: block, which is every zone's. An operator's reload
+// re-reads it, as before.
+func TestAppReloadLeavesTheServerWideDnssecPolicies(t *testing.T) {
+	prevDnssec, prevCfg, prevPolicies := Conf.Dnssec, Conf.Internal.CfgFile, Conf.Internal.DnssecPolicies
+	prevLarge, prevSplit, prevMode := Conf.Internal.LargeAlgorithms, Conf.Internal.SplitAlgorithms, Conf.Internal.Completeness
+	prevLive := liveConfig.Load()
+	t.Cleanup(func() {
+		Conf.Dnssec, Conf.Internal.CfgFile, Conf.Internal.DnssecPolicies = prevDnssec, prevCfg, prevPolicies
+		Conf.Internal.LargeAlgorithms, Conf.Internal.SplitAlgorithms, Conf.Internal.Completeness = prevLarge, prevSplit, prevMode
+		liveConfig.Store(prevLive)
+	})
+	// No config file: the re-read re-parses Conf.Dnssec, which now has a
+	// policy that is not in force.
+	Conf.Internal.CfgFile = ""
+	Conf.Dnssec.Policies = map[string]DnssecPolicyConf{"edited": {}}
+	Conf.Internal.DnssecPolicies = map[string]DnssecPolicy{}
+	reread := func() bool {
+		_, ok := Conf.Internal.DnssecPolicies["edited"]
+		return ok
+	}
+
+	zd := &ZoneData{ZoneName: "reload.example.", Options: map[ZoneOption]bool{}}
+	refreshq := make(chan ZoneRefresher, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	go func() {
+		for {
+			select {
+			case req := <-refreshq:
+				req.Response <- RefresherResponse{Msg: "reloaded"}
+			case <-done:
+				return
+			}
+		}
+	}()
+	refuse := func() (func(), error) { return nil, errors.New("refused by the test") }
+	if _, err := zd.reloadZone(refreshq, false, false, "", refuse); err == nil {
+		t.Fatal("the refused application reload succeeded")
+	}
+	if reread() {
+		t.Error("a refused application reload re-read the server-wide DNSSEC policies")
+	}
+	accept := func() (func(), error) { return func() {}, nil }
+	if _, err := zd.reloadZone(refreshq, false, false, "", accept); err != nil {
+		t.Fatalf("the application reload: %v", err)
+	}
+	if reread() {
+		t.Error("an application reload re-read the server-wide DNSSEC policies")
+	}
+	if _, err := zd.reloadZone(refreshq, false, false, "", nil); err != nil {
+		t.Fatalf("the operator's reload: %v", err)
+	}
+	if !reread() {
+		t.Error("an operator's reload did not re-read the DNSSEC policies")
 	}
 }
 

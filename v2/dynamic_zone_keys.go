@@ -205,12 +205,38 @@ func (kdb *KeyDB) deleteZoneKeys(zone string) (dnssec, sig0 int, err error) {
 }
 
 // Msg is the outcome of the delete, verdict first, one sentence per line,
+// then the zone files whose removal is not on disk (notSyncedFileLines),
 // then what it left that blocks a clean re-add (leftoverLines).
 func (r *ZoneRemoval) Msg() string {
-	return strings.Join(append(r.outcomeLines(), r.leftoverLines()...), "\n")
+	lines := append(r.outcomeLines(), r.notSyncedFileLines()...)
+	return strings.Join(append(lines, r.leftoverLines()...), "\n")
 }
 
-// outcomeLines are Msg's lines for the zone and its keys.
+// forClient is the removal as the client that asked for it gets it. An
+// operator gets it as it is. For an application client (forApp), what its
+// Msg leaves out is taken out here too: the zone files' paths, and the
+// internal errors in NotSynced and KeysError, which are set to a plain
+// reason instead, so that the report still shows an unfinished delete.
+func (r *ZoneRemoval) forClient() *ZoneRemoval {
+	if !r.forApp {
+		return r
+	}
+	c := *r
+	c.ZoneFiles = nil
+	c.ZoneFilesNotSynced = nil
+	if c.NotSynced != "" {
+		c.NotSynced = "the removal is not on disk yet"
+	}
+	if c.KeysError != "" {
+		c.KeysError = "the keys could not be deleted"
+	}
+	return &c
+}
+
+// outcomeLines are Msg's lines for the zone and its keys. An application
+// client's (forApp) leave out what only an operator can act on: the
+// internal errors, the server's paths and the commands to run there. It
+// gets the outcome, and leftoverLines tells it what blocks its re-add.
 func (r *ZoneRemoval) outcomeLines() []string {
 	var lines []string
 	nokeys := fmt.Sprintf("zone %s deleted; it had no DNSSEC or SIG(0) keys", r.Zone)
@@ -229,7 +255,11 @@ func (r *ZoneRemoval) outcomeLines() []string {
 		// zone's keys. The zone files kept (ZoneFiles) go the same way, on
 		// the same two conditions, with --keep-keys too: a synced delete
 		// removes them whatever it does with the keys.
-		lines = append(lines, fmt.Sprintf("zone %s deleted, but a crash could bring it back: %s", r.Zone, r.NotSynced))
+		lines = append(lines, fmt.Sprintf("zone %s deleted, but a crash could bring it back%s", r.Zone, r.why(r.NotSynced)))
+		if r.forApp {
+			lines = append(lines, "its keys and any zone file were kept, as a crash would need them")
+			break
+		}
 		const onDisk = "it is on disk once the daemon logs \"wrote dynamic config file\" for a later zone add, modify or delete; a rewrite it could not sync logs an error instead, even when the command succeeds"
 		files, filesStay, it := "its zone file", "its zone file stays", "it"
 		if len(r.ZoneFiles) > 1 {
@@ -264,7 +294,7 @@ func (r *ZoneRemoval) outcomeLines() []string {
 	case r.KeepKeys:
 		switch {
 		case r.KeysError != "":
-			lines = append(lines, fmt.Sprintf("zone %s deleted; its keys were kept, but could not be counted: %s", r.Zone, r.KeysError))
+			lines = append(lines, fmt.Sprintf("zone %s deleted; its keys were kept, but could not be counted%s", r.Zone, r.why(r.KeysError)))
 		case r.DnssecKeys+r.Sig0Keys == 0:
 			return []string{nokeys}
 		default:
@@ -274,9 +304,11 @@ func (r *ZoneRemoval) outcomeLines() []string {
 
 	case r.KeysError != "":
 		// The commands on lines of their own, indented, to copy.
-		lines = append(lines,
-			fmt.Sprintf("zone %s deleted, but its keys were not: %s", r.Zone, r.KeysError),
-			"delete them by hand; \"keystore sig0 list\" shows the SIG(0) key IDs:")
+		lines = append(lines, fmt.Sprintf("zone %s deleted, but its keys were not%s", r.Zone, r.why(r.KeysError)))
+		if r.forApp {
+			break
+		}
+		lines = append(lines, "delete them by hand; \"keystore sig0 list\" shows the SIG(0) key IDs:")
 		lines = append(lines, r.keyDeleteCommands()...)
 
 	case r.DnssecKeys+r.Sig0Keys == 0:
@@ -287,6 +319,55 @@ func (r *ZoneRemoval) outcomeLines() []string {
 		if r.DnssecKeys > 0 && r.ParentDS == ParentDSNone {
 			lines = append(lines, fmt.Sprintf("the parent had no DS for %s at the last poll (%s)", r.Zone, r.ParentDSAt))
 		}
+	}
+	return lines
+}
+
+// why is ": " and err, the internal error behind an outcome, for an
+// operator, and nothing for an application client, which cannot act on
+// it.
+func (r *ZoneRemoval) why(err string) string {
+	if r.forApp {
+		return ""
+	}
+	return ": " + err
+}
+
+// notSyncedFileLines are Msg's lines for the zone files a synced delete
+// removed but could not sync the removal of (ZoneFilesNotSynced), each at
+// most 72 characters but the commands: a crash can bring one back, and a
+// later add of the name then loads it, so they come with the commands
+// that remove them. An application client, which cannot run them, gets
+// no paths and no commands: it is told that a re-add is refused should
+// one come back (appZoneFileRefusal), until an operator removes it.
+func (r *ZoneRemoval) notSyncedFileLines() []string {
+	n := len(r.ZoneFilesNotSynced)
+	switch {
+	case n == 0:
+		return nil
+	case r.forApp && n == 1:
+		return []string{
+			"zone file removal not on disk; a crash can bring it back",
+			"if it comes back, a re-add is refused until an operator removes it",
+		}
+	case r.forApp:
+		return []string{
+			"zone file removals not on disk; a crash can bring them back",
+			"if they come back, a re-add is refused until an operator removes them",
+		}
+	case n == 1:
+		return []string{
+			"zone file removal not on disk; a crash can bring it back",
+			"a later add then loads it; if it is back, remove it:",
+			"  rm -- " + shellWord(r.ZoneFilesNotSynced[0]),
+		}
+	}
+	lines := []string{
+		"zone file removals not on disk; a crash can bring them back",
+		"a later add then loads them; if they are back, remove them:",
+	}
+	for _, f := range r.ZoneFilesNotSynced {
+		lines = append(lines, "  rm -- "+shellWord(f))
 	}
 	return lines
 }

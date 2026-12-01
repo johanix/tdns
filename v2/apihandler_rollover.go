@@ -4,6 +4,7 @@
 package tdns
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -110,6 +111,10 @@ func APIRolloverAsap(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 		if !ok {
 			return
 		}
+		// The reply is written once the locks below are released.
+		reply := replyAfterRelease(w)
+		defer reply.flush()
+		w = reply
 		defer unlock()
 
 		lock := AcquireRolloverLock(zone)
@@ -259,6 +264,10 @@ func APIRolloverCancel(conf *Config) func(w http.ResponseWriter, r *http.Request
 		if !ok {
 			return
 		}
+		// The reply is written once the locks below are released.
+		reply := replyAfterRelease(w)
+		defer reply.flush()
+		w = reply
 		defer unlock()
 
 		lock := AcquireRolloverLock(zone)
@@ -321,6 +330,10 @@ func APIRolloverReset(conf *Config) func(w http.ResponseWriter, r *http.Request)
 		if !ok {
 			return
 		}
+		// The reply is written once the locks below are released.
+		reply := replyAfterRelease(w)
+		defer reply.flush()
+		w = reply
 		defer unlock()
 
 		lock := AcquireRolloverLock(zone)
@@ -351,6 +364,10 @@ func APIRolloverUnstick(conf *Config) func(w http.ResponseWriter, r *http.Reques
 		if !ok {
 			return
 		}
+		// The reply is written once the locks below are released.
+		reply := replyAfterRelease(w)
+		defer reply.flush()
+		w = reply
 		defer unlock()
 
 		lock := AcquireRolloverLock(zone)
@@ -364,6 +381,54 @@ func APIRolloverUnstick(conf *Config) func(w http.ResponseWriter, r *http.Reques
 		}
 		_ = json.NewEncoder(w).Encode(RolloverUnstickResponse{Zone: zone, Cleared: true})
 	}
+}
+
+// deferredReply holds a rollover write's reply while the handler holds its
+// locks, and writes it to the client once they are released (flush), as
+// APICatalog writes its reply after templateApplyMu: a client slow to read
+// its reply then holds up no rollover tick, and no command that waits for
+// templateApplyMu.
+type deferredReply struct {
+	out    http.ResponseWriter
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+// replyAfterRelease is a deferredReply for out. The handler writes its
+// reply to it, and defers its flush before it defers the release of its
+// locks, so that the flush runs after them.
+func replyAfterRelease(out http.ResponseWriter) *deferredReply {
+	return &deferredReply{out: out, header: out.Header().Clone()}
+}
+
+func (d *deferredReply) Header() http.Header { return d.header }
+
+func (d *deferredReply) WriteHeader(status int) {
+	if d.status == 0 {
+		d.status = status
+	}
+}
+
+func (d *deferredReply) Write(b []byte) (int, error) {
+	d.WriteHeader(http.StatusOK)
+	return d.body.Write(b)
+}
+
+// flush writes the reply held to the client.
+func (d *deferredReply) flush() {
+	h := d.out.Header()
+	for k := range h {
+		delete(h, k)
+	}
+	for k, v := range d.header {
+		h[k] = v
+	}
+	if d.status == 0 {
+		d.status = http.StatusOK
+	}
+	d.out.WriteHeader(d.status)
+	_, _ = d.out.Write(d.body.Bytes())
 }
 
 // resolveRolloverWriteRequest validates the zone and looks up the

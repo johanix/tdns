@@ -157,7 +157,10 @@ func catalogAppRefusal(app string, data CatalogPost) error {
 		// whose earlier zone left keys (zone delete --keep-keys) is
 		// refused, as the new zone would inherit them by its name, and so
 		// is one whose earlier catalog zone left members, which would
-		// follow the new zone's owner (catalogMembersLeft). An
+		// follow the new zone's owner (catalogMembersLeft). So is one
+		// whose zone file is there already (appZoneFileRefusal): the
+		// create writes the new zone's over it, and the file may be an
+		// earlier zone's whose delete could not remove it. An
 		// empty name, and one that exists, are left to the handler, which
 		// refuses them as before.
 		if data.CatalogZone == "" {
@@ -167,7 +170,10 @@ func catalogAppRefusal(app string, data CatalogPost) error {
 		if _, exists := Zones.Get(name); exists {
 			return nil
 		}
-		return Conf.appAddRefusal(app, name)
+		if err := Conf.appAddRefusal(app, name); err != nil {
+			return err
+		}
+		return appZoneFileRefusal(app, name, catalogZoneFilePath(&Conf, name))
 	case AppOwnCatalog:
 		if err := own(data.CatalogZone); err != nil {
 			return err
@@ -188,6 +194,14 @@ func catalogAppRefusal(app string, data CatalogPost) error {
 		return own(data.CatalogZone)
 	}
 	return appRefusal(fmt.Sprintf("catalog %s: not available to application clients", data.Command), "")
+}
+
+// catalogZoneFilePath is the zone file that handleCatalogCreate writes for
+// a new catalog zone name, or "" when it writes none: the path
+// persistedZoneFilePath gives the zone it creates, which has no Zonefile.
+func catalogZoneFilePath(conf *Config, name string) string {
+	zd := &ZoneData{ZoneName: core.CanonicalizeName(name), Options: map[ZoneOption]bool{OptCatalogZone: true}}
+	return zd.persistedZoneFilePath(conf)
 }
 
 // handleCatalogCreate creates a catalog zone over the API, recording apiOwner,

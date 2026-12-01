@@ -28,13 +28,14 @@ type UpdateRequest struct {
 	Trusted        bool     // Content of update is trusted (via validation or policy)
 	InternalUpdate bool     // Internal update, not a DNS UPDATE from the outside
 	// Instance, when set, is the zone instance an internal update was made
-	// for: a publication of a key that instance holds (PublishKeyRRs). The
-	// updater applies it to that instance only. It refuses it when another
-	// zone is served under the name by then, after a delete and an add of
-	// the name or a modify, and when the instance has left Zones
-	// (zd.removed), which it checks again under zd.mu before anything is
-	// staged (applyZoneUpdate). Any other update leaves it unset and goes
-	// to the zone of its name.
+	// for: a publication of a key that instance holds (PublishKeyRRs), or
+	// of the DSYNC records computed from it (PublishDsyncRRs,
+	// UnpublishDsyncRRs). The updater applies it to that instance only. It
+	// refuses it when another zone is served under the name by then, after
+	// a delete and an add of the name or a modify, and when the instance
+	// has left Zones (zd.removed), which it checks again under zd.mu
+	// before anything is staged (applyZoneUpdate). Any other update leaves
+	// it unset and goes to the zone of its name.
 	Instance *ZoneData
 	// PreAuthorized marks a request whose authorization was already settled by
 	// the management API handler (the X-API-Key is the credential) and which
@@ -304,8 +305,8 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 	}
 	if ur.Instance != nil && zd != ur.Instance {
 		// Made for an instance replaced while it waited: what it
-		// publishes is a key that instance held, which the zone served
-		// under the name now may not hold.
+		// publishes is a key that instance held, or records computed
+		// from it, which are not the zone's served under the name now.
 		lg.Info("ZoneUpdater: refusing an internal update: the zone it was made for was replaced while it waited",
 			"cmd", ur.Cmd, "zone", ur.ZoneName, "description", ur.Description)
 		ur.respond(false, fmt.Errorf("zone %s: %w", ur.ZoneName, errUpdateInstanceGone))
