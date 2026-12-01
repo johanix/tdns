@@ -155,7 +155,9 @@ func catalogAppRefusal(app string, data CatalogPost) error {
 		// owner. Checked as an application's zone add is, under
 		// templateApplyMu, where a delete removes a zone's keys: a name
 		// whose earlier zone left keys (zone delete --keep-keys) is
-		// refused, as the new zone would inherit them by its name. An
+		// refused, as the new zone would inherit them by its name, and so
+		// is one whose earlier catalog zone left members, which would
+		// follow the new zone's owner (catalogMembersLeft). An
 		// empty name, and one that exists, are left to the handler, which
 		// refuses them as before.
 		if data.CatalogZone == "" {

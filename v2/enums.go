@@ -658,10 +658,11 @@ func (zd *ZoneData) clearErrorLocked(errtype ErrorType) {
 
 // republishLocked puts zd back in Zones after an error change, as SetError
 // and ClearError always have, except for a ZoneData that has left Zones for
-// good (zd.removed): a deleted zone, or one a modify replaced. A refresh of
-// a zone deleted while it ran clears or sets an error when it ends;
-// republishing then brought the zone back, without its keys, and the next
-// rewrite of the dynamic config persisted it. A refresh of a replaced
+// good (zd.removed): a deleted zone, one a modify replaced, or one a
+// config reload dropped. A refresh of a zone deleted while it ran clears
+// or sets an error when it ends; republishing then brought the zone back,
+// without its keys, and the next rewrite of the dynamic config persisted
+// it. A refresh of a replaced
 // ZoneData put the old one back over its replacement, and a later delete
 // of the replacement left the old one in Zones.
 //

@@ -26,6 +26,9 @@ import (
 // or decides what is trusted, is admin. Whatever runs the key lifecycle
 // through the zone machinery (rollover, roll-key) is an operation, and
 // read-write.
+//
+// A command some of whose subcommands change state (zone journal) has the
+// role of its reads here, and its subcommands' roles in apiSubcommandRoles.
 var apiRouteRoles = map[string]map[string]ApiRole{
 	"/api/v1/ping": {"*": RoleReadOnly, "": RoleReadOnly},
 
@@ -167,6 +170,32 @@ var apiRouteRoles = map[string]map[string]ApiRole{
 	"/api/v1/access": {"*": RoleAdmin, "": RoleAdmin},
 }
 
+// apiSubcommandRoles is, for a command whose subcommands do not all need the
+// role apiRouteRoles gives it, the role each subcommand needs (the body's
+// SubCommand, lower-cased; "" is none). A request needs the higher of its
+// command's role and its subcommand's. DEFAULT DENY here too: a subcommand
+// that is not listed needs admin.
+var apiSubcommandRoles = map[string]map[string]map[string]ApiRole{
+	"/api/v1/zone": {
+		// status and list report; truncate and purge discard stored
+		// journal state.
+		"journal": {
+			"":         RoleReadOnly,
+			"status":   RoleReadOnly,
+			"list":     RoleReadOnly,
+			"truncate": RoleReadWrite,
+			"purge":    RoleReadWrite,
+		},
+	},
+}
+
+// hasSubcommandRoles says whether the command cmd on route has roles per
+// subcommand (apiSubcommandRoles).
+func hasSubcommandRoles(route, cmd string) bool {
+	_, ok := apiSubcommandRoles[route][strings.ToLower(strings.TrimSpace(cmd))]
+	return ok
+}
+
 var (
 	extraRolesMu sync.RWMutex
 	extraRoles   = map[string]map[string]ApiRole{}
@@ -205,13 +234,37 @@ var apiAppSubRoles = map[string]ApiRole{
 
 // RequiredApiRole is the role a request needs: route is the matched mux path
 // template, cmd the body's Command and sub its SubCommand (any case), app
-// whether the caller is an application client. sub matters only to an
-// application client on a route of apiAppSubRoles. Anything not declared
-// needs admin.
+// whether the caller is an application client. It starts from the command's
+// role (apiRouteRoles), and two rules read sub:
+//
+//   - for an application client, what the application table opens on a
+//     route of apiAppSubRoles (the keystore) needs that role in place of
+//     the command's;
+//   - for every caller, a command of apiSubcommandRoles (zone journal)
+//     needs at least its subcommand's role, admin for one not listed.
+//
+// The second is applied last, as a floor: where both apply, the stricter
+// wins. Today they name different routes. Anything not declared needs
+// admin.
 func RequiredApiRole(route, cmd, sub string, app bool) ApiRole {
+	need := apiCommandRole(route, cmd)
 	if r, ok := apiAppSubRoles[route]; ok && app && ApiAppScopeOf(route, cmd, sub) != AppRefused {
-		return r
+		need = r
 	}
+	if subs, ok := apiSubcommandRoles[route][strings.ToLower(strings.TrimSpace(cmd))]; ok {
+		r, ok := subs[strings.ToLower(strings.TrimSpace(sub))]
+		if !ok {
+			r = RoleAdmin
+		}
+		need = max(need, r)
+	}
+	return need
+}
+
+// apiCommandRole is the role apiRouteRoles, or for a route added outside
+// this package RegisterApiRouteRoles, gives the command cmd (any case) on
+// route; admin where neither declares it.
+func apiCommandRole(route, cmd string) ApiRole {
 	cmd = strings.ToLower(strings.TrimSpace(cmd))
 	cmds, ok := apiRouteRoles[route]
 	if !ok {
@@ -233,12 +286,14 @@ func RequiredApiRole(route, cmd, sub string, app bool) ApiRole {
 	return RoleAdmin
 }
 
-// apiCommandLabel is cmd as a refusal or a log line names it: with sub on a
-// route that splits its commands by SubCommand, where cmd alone does not say
-// which command was refused ("keystore tsig-mgmt" is list and purge alike).
+// apiCommandLabel is cmd as a refusal or a log line names it: with sub where
+// it decides the role or the application scope (a route of apiAppSubScopes,
+// a command of apiSubcommandRoles), since cmd alone does not say which
+// command was refused ("keystore tsig-mgmt" is list and purge alike, "zone
+// journal" status and truncate).
 func apiCommandLabel(route, cmd, sub string) string {
 	cmd, sub = strings.TrimSpace(cmd), strings.TrimSpace(sub)
-	if !splitBySubCommand(route) || sub == "" {
+	if sub == "" || !splitBySubCommand(route) && !hasSubcommandRoles(route, cmd) {
 		return cmd
 	}
 	if sub == unknownCommand {

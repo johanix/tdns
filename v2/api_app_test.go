@@ -892,8 +892,11 @@ func TestAppClientsSwapWithTheAccessFile(t *testing.T) {
 			t.Errorf("request %d refused (%d %q): every policy authenticates anna", i, status, msg)
 			break
 		}
-		if id.App != (id.Role == RoleReadOnly) {
-			t.Errorf("a request saw role %s with App=%v: a list and a file of different reloads", id.Role, id.App)
+		// Exactly one of the two policies: read-only and an application
+		// client, or read-write and an operator. Anything else (admin, say)
+		// is neither.
+		if !(id.Role == RoleReadOnly && id.App) && !(id.Role == RoleReadWrite && !id.App) {
+			t.Errorf("a request saw role %s with App=%v: a list and a file of different reloads, or neither policy", id.Role, id.App)
 			break
 		}
 		if id.App != lastApp {
@@ -1099,6 +1102,67 @@ func TestAppPrimaryAddRefusesAnotherOwnersInlineKey(t *testing.T) {
 	}
 	if _, ok := Zones.Get("p2.example."); ok {
 		t.Error("the refused primary add left its zone")
+	}
+}
+
+// A zone file that an application client's add did not make (an earlier
+// zone's of the name, whose delete could not remove it) is not the new
+// zone's: a primary would load it, a persistent secondary adopt it at its
+// first bind. The add is refused and the file left as it is. An
+// operator's add of the name uses it, as before.
+func TestAppAddRefusesAZoneFileItDidNotMake(t *testing.T) {
+	const old = "the former owner's records\n"
+	leftover := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unchanged := func(t *testing.T, what, path string) {
+		t.Helper()
+		if b, err := os.ReadFile(path); err != nil || string(b) != old {
+			t.Errorf("%s: the leftover file is now %q (%v)", what, b, err)
+		}
+	}
+	const want = "not added: a zone file for it exists, which this add did not make"
+
+	dir := ownerTestConf(t)
+	path := GetDynamicZoneFilePath("left.example.", dir)
+	leftover(t, path)
+	if resp := postZone(t, secondaryAdd("left.example."), &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, want) {
+		t.Errorf("an application's secondary add over a leftover copy: %q, want %q", resp.ErrorMsg, want)
+	}
+	if _, ok := Zones.Get("left.example."); ok {
+		t.Error("the refused secondary add registered the zone")
+	}
+	unchanged(t, "secondary", path)
+	if resp := postZone(t, secondaryAdd("left.example."), &socketCaller); resp.Error {
+		t.Errorf("an operator's secondary add over a leftover copy: %q", resp.ErrorMsg)
+	}
+
+	resetZonesForTest()
+	conf, _ := newTestConfigForCores(t)
+	conf.Internal.KeyDB = newTestKeyDB(t)
+	conf.Internal.TsigKeyStore = NewTsigKeyStore()
+	tdir := t.TempDir()
+	withTestTemplates(t, map[string]ZoneConf{"dyn-test": dynPrimaryTestTemplate(tdir)})
+	path = filepath.Join(tdir, "p4.example.zone")
+	leftover(t, path)
+	_, err := conf.ProvisionDynamicZone(context.Background(), DynamicZoneInput{
+		Name: "p4.example", Type: Primary, Template: "dyn-test",
+		AppClient: "provisioner", ApiOwner: "cert:provisioner",
+	}, true)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("an application's primary add over a leftover zone file: %v, want %q", err, want)
+	}
+	if _, ok := Zones.Get("p4.example."); ok {
+		t.Error("the refused primary add registered the zone")
+	}
+	unchanged(t, "primary", path)
+	if _, err := conf.ProvisionDynamicZone(context.Background(), DynamicZoneInput{
+		Name: "p4.example", Type: Primary, Template: "dyn-test", ApiOwner: ApiOwnerApi,
+	}, true); err != nil {
+		t.Errorf("an operator's primary add over a leftover zone file: %v", err)
 	}
 }
 
@@ -1722,6 +1786,107 @@ func TestAppZoneDescRefusedWhenTheZoneChanges(t *testing.T) {
 	}
 }
 
+// Every answer to an application client's single-zone command that reads
+// (some by the zone's name), or that an engine made after the hold, is
+// checked again right before it is written: a zone replaced meanwhile, or
+// handed over, gets a refusal in place of the answer. testHookAppRecheck
+// stands for the change during the reads. An operator's answer is not
+// checked: the hook does not run for it.
+func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
+	scopeZones(t)
+	zd := appTestZone("read.example.", OptParentSync, OptChildSync, OptChildSyncProxy)
+	zd.parent = "example."
+	theirs := &ZoneData{ZoneName: zd.ZoneName, ZoneType: Primary, Options: map[ZoneOption]bool{}}
+	theirs.setApiOwner("cert:other")
+	t.Cleanup(func() { testHookAppRecheck = nil })
+	app := &AppDetails{Name: "tdns-auth"}
+	zoneCall := func(zp ZonePost) func(*ApiIdentity) string {
+		zp.Zone = zd.ZoneName
+		return func(id *ApiIdentity) string {
+			resp := postZone(t, zp, id)
+			if resp.Error && (resp.Msg != "" || resp.Name != nil || resp.Journal != nil || resp.Zonemd != nil || len(resp.Names) > 0) {
+				t.Errorf("zone %s %s: a refusal that still carries the answer: %+v", zp.Command, zp.SubCommand, resp)
+			}
+			return resp.ErrorMsg
+		}
+	}
+	recCall := func(h http.HandlerFunc, route string, body any) func(*ApiIdentity) string {
+		return func(id *ApiIdentity) string {
+			var r struct{ ErrorMsg string }
+			_ = json.Unmarshal(postAs(t, h, "POST", route, body, id).Body.Bytes(), &r)
+			return r.ErrorMsg
+		}
+	}
+	delsyncq := make(chan DelegationSyncRequest, 1)
+	go func() {
+		for req := range delsyncq {
+			req.Response <- DelegationSyncStatus{ZoneName: req.ZoneName, Msg: "what the syncher found"}
+		}
+	}()
+	t.Cleanup(func() { close(delsyncq) })
+	for _, tc := range []struct {
+		name string
+		call func(*ApiIdentity) string
+	}{
+		{"zone get-name", zoneCall(ZonePost{Command: "get-name", UpdateName: "read.example."})},
+		{"zone show-nsec-chain", zoneCall(ZonePost{Command: "show-nsec-chain"})},
+		{"zone journal status", zoneCall(ZonePost{Command: "journal", SubCommand: "status"})},
+		{"zone journal list", zoneCall(ZonePost{Command: "journal", SubCommand: "list"})},
+		{"parentsync status", recCall(APIzoneParentSyncWith(context.Background(), app, nil, Conf.Internal.KeyDB, nil),
+			"/api/v1/zone/parentsync", ZoneParentSyncPost{Command: "status", Zone: zd.ZoneName})},
+		{"parentsync inquire", recCall(APIzoneParentSyncWith(context.Background(), app, nil, Conf.Internal.KeyDB, nil),
+			"/api/v1/zone/parentsync", ZoneParentSyncPost{Command: "inquire", Zone: zd.ZoneName})},
+		{"childsync proxy-status", recCall(APIzoneChildSync(context.Background(), app),
+			"/api/v1/zone/childsync", ZoneChildSyncPost{Command: "proxy-status", Zone: zd.ZoneName})},
+		{"delegation status", recCall(APIdelegation(delsyncq),
+			"/api/v1/delegation", DelegationPost{Command: "status", Zone: zd.ZoneName})},
+	} {
+		for _, ch := range []struct {
+			what   string
+			change func()
+			want   string
+		}{
+			{"handed over", func() { zd.setApiOwner("cert:other") }, "not a zone of API owner cert:provisioner"},
+			{"replaced", func() { Zones.Set(zd.ZoneName, theirs) }, "was removed or replaced while the request ran"},
+		} {
+			Zones.Set(zd.ZoneName, zd)
+			zd.setApiOwner("cert:provisioner")
+			ran := 0
+			testHookAppRecheck = func() { ran++; ch.change() }
+			if msg := tc.call(&appCaller); !strings.Contains(msg, ch.want) {
+				t.Errorf("%s, the zone %s during the reads: %q, want %q", tc.name, ch.what, msg, ch.want)
+			}
+			Zones.Set(zd.ZoneName, zd)
+			zd.setApiOwner("cert:provisioner")
+			ran = 0
+			tc.call(&certCaller)
+			if ran != 0 {
+				t.Errorf("%s: an operator's answer was checked again", tc.name)
+			}
+		}
+	}
+}
+
+// A listing checks each application client's row again once it is made,
+// as zone desc does: a zone handed over or replaced while its row was
+// made is left out. An operator's listing is not checked.
+func TestAppListRowsAreCheckedAgainAfterTheReads(t *testing.T) {
+	z := scopeZones(t)
+	own, _ := Zones.Get(z["own"])
+	t.Cleanup(func() { testHookAppRecheck = nil })
+	for _, cmd := range []string{"list-zones", "list-dynamic"} {
+		own.setApiOwner("cert:provisioner")
+		testHookAppRecheck = func() { own.setApiOwner("cert:other") }
+		if zones := postZone(t, ZonePost{Command: cmd}, &appCaller).Zones; zones[z["own"]].Name != "" {
+			t.Errorf("%s: the row of a zone handed over while it was made went to the application", cmd)
+		}
+		own.setApiOwner("cert:provisioner")
+		if zones := postZone(t, ZonePost{Command: cmd}, &socketCaller).Zones; zones[z["own"]].Name == "" {
+			t.Errorf("%s for an operator: the zone is missing", cmd)
+		}
+	}
+}
+
 // catalog create by an application client is checked as its zone add is:
 // a name whose earlier zone left keys in the keystore (zone delete
 // --keep-keys) is refused, as the new catalog zone would inherit them by
@@ -1751,6 +1916,48 @@ func TestAppCatalogCreateRefusedForLeftoverKeys(t *testing.T) {
 	}
 	if code, msg := create(&certCaller); msg != "" {
 		t.Errorf("an operator's create with leftover keys: HTTP %d %q", code, msg)
+	}
+}
+
+// A catalog zone's members follow its owner by its name. Members that a
+// deleted catalog zone left served (an operator's, as their catalog zone
+// is not served) would follow a new zone of that name: an application's
+// catalog create or zone add of the name is refused while they remain,
+// and they keep their owner. An operator's create goes through.
+func TestAppAddRefusedWhileAnEarlierCatalogsMembersRemain(t *testing.T) {
+	scopeZones(t)
+	const cat = "gone.example."
+	member := &ZoneData{ZoneName: "m1.example.", ZoneType: Secondary, SourceCatalog: "GONE.example.",
+		Options: map[ZoneOption]bool{OptAutomaticZone: true}}
+	Zones.Set(member.ZoneName, member)
+	if got := member.EffectiveApiOwner(); got != ApiOwnerApi {
+		t.Fatalf("the member of a catalog zone not served: API owner %q, want api", got)
+	}
+	create := func(id *ApiIdentity) (int, string) {
+		t.Helper()
+		rec := postAs(t, APICatalog(&AppDetails{Name: "tdns-auth"}), "POST", "/api/v1/catalog",
+			CatalogPost{Command: "create", CatalogZone: cat}, id)
+		var resp CatalogResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("create: %v %s", err, rec.Body.String())
+		}
+		return rec.Code, resp.ErrorMsg
+	}
+	want := "zone gone.example.: not added: 1 zone(s) of an earlier catalog zone of that name remain"
+	if code, msg := create(&appCaller); code != http.StatusForbidden || !strings.Contains(msg, want) {
+		t.Errorf("an application's catalog create of the name: HTTP %d %q, want 403 saying %q", code, msg, want)
+	}
+	if resp := postZone(t, secondaryAdd(cat), &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, want) {
+		t.Errorf("an application's zone add of the name: %q, want %q", resp.ErrorMsg, want)
+	}
+	if _, ok := Zones.Get(cat); ok {
+		t.Error("a refused add registered the zone")
+	}
+	if got := member.EffectiveApiOwner(); got != ApiOwnerApi {
+		t.Errorf("the member after the refused adds: API owner %q, want api", got)
+	}
+	if code, msg := create(&socketCaller); msg != "" {
+		t.Errorf("an operator's create of the name: HTTP %d %q", code, msg)
 	}
 }
 
@@ -1881,21 +2088,45 @@ func TestAppZoneReloadIsQueuedUnderTheHold(t *testing.T) {
 		t.Errorf("the refused reload queued %d refresh request(s)", n)
 	}
 
+	// The engine, for one request: done stops it, so that a request
+	// the handler did not queue leaves no engine waiting.
+	done := make(chan struct{})
+	defer close(done)
+	engine := func(answer func(ZoneRefresher)) {
+		go func() {
+			select {
+			case req := <-refreshq:
+				answer(req)
+			case <-done:
+			}
+		}()
+	}
+
 	zd.setApiOwner("cert:provisioner")
 	unlocked := make(chan bool, 1)
-	go func() {
-		req := <-refreshq
+	engine(func(req ZoneRefresher) {
 		// The handler cannot go on before this answers: templateApplyMu
 		// must come free while it waits.
 		unlocked <- lockComesFree()
 		req.Response <- RefresherResponse{Zone: req.Name, Msg: "reloaded by the test"}
-	}()
+	})
 	if resp := postZone(t, reload, &appCaller); resp.Error || resp.Msg != "reloaded by the test" {
-		t.Errorf("reload of the own zone: error=%v %q %q", resp.Error, resp.Msg, resp.ErrorMsg)
+		t.Fatalf("reload of the own zone: error=%v %q %q", resp.Error, resp.Msg, resp.ErrorMsg)
 	}
 	if !<-unlocked {
 		t.Error("templateApplyMu was held while the reload waited for the refresh engine")
 	}
+
+	// The zone handed over while the engine reloads it: what the engine
+	// says is about the new owner's zone, and the client is refused.
+	engine(func(req ZoneRefresher) {
+		zd.setApiOwner("cert:other")
+		req.Response <- RefresherResponse{Zone: req.Name, Error: true, ErrorMsg: "the new owner's zone is broken"}
+	})
+	if resp := postZone(t, reload, &appCaller); !refusedForApp(resp.ErrorMsg) || strings.Contains(resp.ErrorMsg+resp.Msg, "new owner") {
+		t.Errorf("reload of a zone handed over while it ran: %q %q, want a refusal alone", resp.ErrorMsg, resp.Msg)
+	}
+	zd.setApiOwner("cert:provisioner")
 
 	Conf.Internal.RefreshZoneCh = make(chan ZoneRefresher) // nobody reads it
 	if resp := postZone(t, reload, &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, "refresh queue is full") {
@@ -1975,18 +2206,41 @@ func TestAppDelegationSyncIsQueuedUnderTheHold(t *testing.T) {
 		t.Errorf("the refused sync queued %d request(s)", n)
 	}
 
+	// The syncher, for one request: done stops it, so that a request
+	// the handler did not queue leaves no syncher waiting.
+	done := make(chan struct{})
+	defer close(done)
+	syncher := func(answer func(DelegationSyncRequest)) {
+		go func() {
+			select {
+			case req := <-delsyncq:
+				answer(req)
+			case <-done:
+			}
+		}()
+	}
+
 	zd.setApiOwner("cert:provisioner")
 	unlocked := make(chan bool, 1)
-	go func() {
-		req := <-delsyncq
+	syncher(func(req DelegationSyncRequest) {
 		unlocked <- lockComesFree()
 		req.Response <- DelegationSyncStatus{ZoneName: req.ZoneName, Msg: "synced by the test"}
-	}()
+	})
 	if resp := sync(); resp.Error || resp.SyncStatus.Msg != "synced by the test" {
-		t.Errorf("delegation sync of the own zone: error=%v %q %q", resp.Error, resp.SyncStatus.Msg, resp.ErrorMsg)
+		t.Fatalf("delegation sync of the own zone: error=%v %q %q", resp.Error, resp.SyncStatus.Msg, resp.ErrorMsg)
 	}
 	if !<-unlocked {
 		t.Error("templateApplyMu was held while the sync waited for the syncher")
+	}
+
+	// The zone handed over while the syncher works on it: what it found
+	// is about the new owner's zone, and the client is refused.
+	syncher(func(req DelegationSyncRequest) {
+		zd.setApiOwner("cert:other")
+		req.Response <- DelegationSyncStatus{ZoneName: req.ZoneName, Msg: "the new owner's delegation"}
+	})
+	if resp := sync(); !refusedForApp(resp.ErrorMsg) || resp.SyncStatus.Msg != "" {
+		t.Errorf("delegation sync of a zone handed over while it ran: %q %q, want a refusal alone", resp.ErrorMsg, resp.SyncStatus.Msg)
 	}
 }
 

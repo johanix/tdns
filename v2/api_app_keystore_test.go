@@ -154,6 +154,11 @@ func TestKeystoreRoleBySubCommand(t *testing.T) {
 		{"/api/v1/keystore", "list-algorithms", "", false, RoleAdmin},
 		{"/api/v1/truststore", "list-dnskey", "", true, RoleAdmin},
 		{"/api/v1/zone", "list-zones", "purge", true, RoleReadOnly}, // sub means nothing elsewhere
+		// apiSubcommandRoles binds every caller, application clients too.
+		{"/api/v1/zone", "journal", "status", true, RoleReadOnly},
+		{"/api/v1/zone", "journal", "truncate", true, RoleReadWrite},
+		{"/api/v1/zone", "journal", "Purge", false, RoleReadWrite},
+		{"/api/v1/zone", "journal", unknownCommand, true, RoleAdmin},
 	} {
 		if got := RequiredApiRole(tc.route, tc.cmd, tc.sub, tc.app); got != tc.want {
 			t.Errorf("RequiredApiRole(%s, %q, %q, app=%v) = %s, want %s", tc.route, tc.cmd, tc.sub, tc.app, got, tc.want)

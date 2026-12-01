@@ -716,14 +716,17 @@ func APIdelegation(delsyncq chan DelegationSyncRequest) func(w http.ResponseWrit
 			Zone: dp.Zone,
 		}
 
+		zd, exist := Zones.Get(dp.Zone)
 		defer func() {
+			// status and sync answer with what the delegation syncher
+			// found, after the hold (appAnswerRefusal).
+			if err := appAnswerRefusal(AppClientOf(r.Context()), dp.Zone, zd, false); err != nil {
+				resp = DelegationResponse{Time: resp.Time, Zone: resp.Zone, Error: true, ErrorMsg: err.Error()}
+			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(resp)
 		}()
 
-		var zd *ZoneData
-		var exist bool
-		zd, exist = Zones.Get(dp.Zone)
 		if err := appZoneRefusal(AppClientOf(r.Context()), dp.Zone, zd); err != nil {
 			resp.Error = true
 			resp.ErrorMsg = err.Error()

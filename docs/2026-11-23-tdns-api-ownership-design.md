@@ -601,6 +601,30 @@ Part B (application clients and zone scope):
   their work to an engine: the request is queued under the hold, without
   blocking (a full queue is refused), and the answer is awaited with the
   hold released.
+- After CodeRabbit (on #1188), third round: an application's answer to
+  a single-zone command it may run is checked again right before it is
+  written, unless the command made its change under the hold (or under
+  `zd.mu`, as `zone update` does): the zone must still be the one served
+  under its name, and still its own. That covers what is read by the
+  zone's name (`zone get-name`, `get-delegation`, `journal status` and
+  `list`, `show-nsec-chain`, `zonemd`, `proxy-key`, `parentsync status`
+  and `inquire`, `childsync proxy-status` and `advert`, `delegation
+  status`) and what an engine did after the hold (`zone reload`,
+  `delegation sync`): a refusal replaces the answer. The run itself is
+  not refused: a reload reads the source the zone already has, and a
+  sync sends the zone's own delegation. `zone list` and `list-dynamic`
+  check each row of an application's listing again once it is made, and
+  leave out a row that fails.
+  `zone journal truncate` and `purge` need read-write, for every caller:
+  the role gate reads the subcommand for the commands whose subcommands
+  need different roles (default deny: one not listed needs admin).
+  An application's `zone add` and `catalog create` are refused while
+  zones that an earlier catalog zone of that name created are still
+  served: they would follow the new zone's owner. An application's add
+  is also refused a zone file that it did not make (a primary's, or a
+  persistent secondary's copy, which the first bind adopts): it may be
+  an earlier zone's, whose delete could not remove it. An operator's
+  add is refused neither.
 
 Part C (keystore for application clients):
 

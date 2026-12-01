@@ -175,3 +175,58 @@ func TestReloadDoesNotDeadlockAnUpdateInsideItsZone(t *testing.T) {
 		t.Fatal("a second reload did not finish: a lock was left held")
 	}
 }
+
+// A reload that drops a zone from the config takes its ZoneData out of
+// Zones for good, as a zone delete does (leaveZones). A refresh still
+// running on it sets or clears an error when it ends, which put it back
+// in Zones; and a key write that held it was let through to the zone's
+// keys (lockZoneKeys). The reload takes zd.mu for it under confMu, as for
+// every zone it parses, so it must finish within the bound.
+func TestAReloadThatDropsAZoneTakesItOutForGood(t *testing.T) {
+	authApp(t)
+	kdb := newTestKeyDB(t)
+	zd := testZone(t, "example.", deltaZone)
+	zd.KeyDB = kdb
+	registerZones(t, zd)
+
+	prevLive := liveConfig.Load()
+	prevSync := delegationSyncConf.Load()
+	t.Cleanup(func() {
+		liveConfig.Store(prevLive)
+		delegationSyncConf.Store(prevSync)
+	})
+
+	// No zones in the config: the reload drops example.
+	conf := &Config{}
+	conf.Internal.KeyDB = kdb
+	conf.Internal.RefreshZoneCh = make(chan ZoneRefresher, 10)
+	conf.Internal.BumpZoneCh = make(chan BumperData, 1)
+	reloaded := make(chan error, 1)
+	go func() {
+		_, err := conf.ReloadZoneConfig(context.Background())
+		reloaded <- err
+	}()
+	select {
+	case err := <-reloaded:
+		if err != nil {
+			t.Fatalf("the reload failed: %v", err)
+		}
+	case <-time.After(deadlockBound):
+		t.Fatal("the reload that drops a zone never finished")
+	}
+	if _, ok := Zones.Get(zd.ZoneName); ok {
+		t.Fatal("test premise: the reload left the dropped zone in Zones")
+	}
+
+	if unlock, err := zd.lockZoneKeys("test"); !errors.Is(err, errNoKeysForRemovedZone) {
+		if unlock != nil {
+			unlock()
+		}
+		t.Errorf("a key write on the dropped zone got %v, want %v", err, errNoKeysForRemovedZone)
+	}
+	zd.SetError(RefreshError, "the refresh that ran across the reload failed")
+	zd.ClearError(RefreshError)
+	if _, back := Zones.Get(zd.ZoneName); back {
+		t.Error("an error change on the dropped zone put it back in Zones")
+	}
+}

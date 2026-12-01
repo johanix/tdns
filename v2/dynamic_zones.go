@@ -1316,6 +1316,13 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 		zd.SetError(ConfigWarning, "%s", normMsg)
 	}
 
+	// A persisted copy is adopted at the first bind
+	// (adoptPersistedCopyAtFirstBind): one that this add did not write is
+	// refused to an application client (appZoneFileRefusal).
+	if err := appZoneFileRefusal(in.AppClient, name, zd.persistedZoneFilePath(conf)); err != nil {
+		return "", err
+	}
+
 	// Commit the staged inline key just before registration/persistence (so the
 	// persisted keys: block includes it), then register and persist. On persist
 	// failure, roll back BOTH the registration and the key so a failed add leaves

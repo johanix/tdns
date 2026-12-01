@@ -182,9 +182,11 @@ const unknownCommand = "\x00unknown"
 // fields of those names, as every handler does, so both read the same values
 // (the same case-insensitive key match, the same last-one-wins on a repeated
 // key). tooLarge says the body is over maxPeekBody; the command is then
-// unknownCommand. SubCommand matters only on a route that apiAppSubScopes
-// splits by it (the keystore); a SubCommand that is not a string is
-// unknownCommand there, and is left for the handler to refuse elsewhere.
+// unknownCommand. SubCommand matters only to a command whose role or
+// application scope depends on it (apiSubcommandRoles, apiAppSubScopes); a
+// SubCommand that is not a string is unknownCommand, which neither table
+// lists, so it needs admin there and is left for the handler to refuse
+// elsewhere.
 func peekCommand(r *http.Request) (cmd, sub string, tooLarge bool) {
 	if r.Body == nil || r.Body == http.NoBody {
 		return "", "", false
@@ -208,7 +210,9 @@ func peekCommand(r *http.Request) (cmd, sub string, tooLarge bool) {
 	// rest, so `{"command":"off"}{}` would run "off" with only the role a
 	// commandless request needs. It needs admin instead.
 	var c struct {
-		Command    string
+		Command string
+		// Raw, so that a body whose handler has no SubCommand is not
+		// refused for one that is not a string.
 		SubCommand json.RawMessage
 	}
 	if json.Unmarshal(buf, &c) != nil {
