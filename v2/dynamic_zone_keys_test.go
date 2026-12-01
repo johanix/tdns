@@ -33,8 +33,8 @@ const (
 // keysFixture is an API-managed secondary, keysZone, whose primary uses the
 // TSIG key xfrKey, and a zone that is not deleted, otherZone. Both have two
 // DNSSEC keys, a SIG(0) key with its TrustStore copy, and a row in every
-// table of zoneKeyStateTables. keysZone's name also has a child's key in
-// the truststore, which is not this zone's.
+// table of key state (zoneKeyStateSeed). keysZone's name also has a
+// child's key in the truststore, which is not this zone's.
 func keysFixture(t *testing.T) (*Config, *KeyDB) {
 	t.Helper()
 	resetZonesForTest()
@@ -74,15 +74,20 @@ func keysFixture(t *testing.T) (*Config, *KeyDB) {
 	return conf, kdb
 }
 
+// zoneKeyStateSeed is the row addZoneKeyState puts in each table of key
+// state, by table. The test's own list, not zoneKeyStateTables: a table
+// left out of that list keeps its row, and the delete tests must see it.
+var zoneKeyStateSeed = map[string]string{
+	"RolloverKeyState":       `INSERT INTO RolloverKeyState (zone, keyid, rollover_index, active_at) VALUES (?, 1, 0, '2026-01-01T00:00:00Z')`,
+	"RolloverZoneState":      `INSERT INTO RolloverZoneState (zone, rollover_phase, rollover_in_progress, next_rollover_index) VALUES (?, 'pending-parent-observe', 1, 1)`,
+	"ZskRolloverState":       `INSERT INTO ZskRolloverState (zone, manual_rollover_requested_at) VALUES (?, '2026-01-01T00:00:00Z')`,
+	"RolloverCdsPublication": `INSERT INTO RolloverCdsPublication (zone, keyids, published_at) VALUES (?, '1', '2026-01-01T00:00:00Z')`,
+	"ZonePolicyOverride":     `INSERT INTO ZonePolicyOverride (zone, policy) VALUES (?, 'old-policy')`,
+}
+
 func addZoneKeyState(t *testing.T, kdb *KeyDB, zone string) {
 	t.Helper()
-	for _, q := range []string{
-		`INSERT INTO RolloverKeyState (zone, keyid, rollover_index, active_at) VALUES (?, 1, 0, '2026-01-01T00:00:00Z')`,
-		`INSERT INTO RolloverZoneState (zone, rollover_phase, rollover_in_progress, next_rollover_index) VALUES (?, 'pending-parent-observe', 1, 1)`,
-		`INSERT INTO ZskRolloverState (zone, manual_rollover_requested_at) VALUES (?, '2026-01-01T00:00:00Z')`,
-		`INSERT INTO RolloverCdsPublication (zone, keyids, published_at) VALUES (?, '1', '2026-01-01T00:00:00Z')`,
-		`INSERT INTO ZonePolicyOverride (zone, policy) VALUES (?, 'old-policy')`,
-	} {
+	for _, q := range zoneKeyStateSeed {
 		if _, err := kdb.DB.Exec(q, zone); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
@@ -110,7 +115,7 @@ func zoneKeyRows(t *testing.T, kdb *KeyDB, zone string) map[string]int {
 		t.Fatal(err)
 	}
 	got["Sig0TrustStore (keystore copies)"] = n
-	for _, table := range zoneKeyStateTables {
+	for table := range zoneKeyStateSeed {
 		got[table] = countRows(t, kdb, table, "zone", zone)
 	}
 	return got
@@ -148,6 +153,13 @@ func TestZoneDeleteDeletesItsKeys(t *testing.T) {
 	}
 	if n := conf.tsigKeyZoneRefCount(xfrKey); n != 1 {
 		t.Fatalf("the TSIG key has %d references before the delete, want 1", n)
+	}
+
+	// Every table the delete clears is one the fixture seeded.
+	for _, table := range zoneKeyStateTables {
+		if _, ok := zoneKeyStateSeed[table]; !ok {
+			t.Errorf("the delete clears %s, which the fixture does not seed", table)
+		}
 	}
 
 	removal, err := conf.RemoveDynamicZone(keysZone, false)
@@ -269,9 +281,9 @@ BEGIN SELECT RAISE(ABORT, 'delete refused by the test'); END`); err != nil {
 }
 
 // The output counts the keys deleted, and warns of a DS at the parent only
-// when DNSSEC keys went: as a fact when the rollover engine saw one, not at
-// all when it saw none (and never confirmed one), and conditionally when it
-// does not know.
+// when DNSSEC keys went: as a fact when the rollover engine saw one, and
+// otherwise conditionally, even when its last poll saw none (and it never
+// confirmed one), which the output says: a DS can come after that poll.
 func TestZoneDeleteOutput(t *testing.T) {
 	at := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
 	const atStr = "2026-11-24T10:00:00Z"
@@ -308,6 +320,7 @@ func TestZoneDeleteOutput(t *testing.T) {
 			},
 			msg: "zone keys.example. deleted, with its keys: 2 DNSSEC, 1 SIG(0)\n" +
 				"the parent had no DS for keys.example. at the last poll (" + atStr + ")",
+			warnings: []string{conditional},
 		},
 		{
 			name: "no DS at the parent, but one confirmed before",

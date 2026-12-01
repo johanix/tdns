@@ -274,18 +274,17 @@ func (r *ZoneRemoval) keyDeleteCommands() []string {
 // Warnings says what the operator must not overlook. A DS at the parent
 // matches only a key deleted here, so validators treat the zone as bogus
 // until the DS goes (R12). Worded as a fact only when the rollover engine
-// saw the DS; when it does not know, conditionally.
+// saw the DS; otherwise conditionally. That includes a last poll that
+// found none (ParentDSNone, which Msg reports): a DS can be published after
+// it, by a DS push of the zone's own in flight or a parent that scans CDS.
 func (r *ZoneRemoval) Warnings() []string {
 	if r.KeepKeys || r.KeysError != "" || r.NotSynced != "" || r.DnssecKeys == 0 {
 		return nil
 	}
 	const consequence = "validating resolvers treat the zone as bogus until the DS is removed or replaced"
-	switch r.ParentDS {
-	case ParentDSSeen:
+	if r.ParentDS == ParentDSSeen {
 		return []string{fmt.Sprintf("the parent had a DS for %s at the last poll (%s); it matches no key here now: %s",
 			r.Zone, r.ParentDSAt, consequence)}
-	case ParentDSNone:
-		return nil
 	}
 	return []string{fmt.Sprintf("if the parent has a DS for %s, it matches no key here now: %s", r.Zone, consequence)}
 }
