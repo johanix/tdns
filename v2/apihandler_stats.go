@@ -43,6 +43,10 @@ func APIstats(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 
 		var sp StatsPost
 		if err := json.NewDecoder(r.Body).Decode(&sp); err != nil {
+			// A malformed request, not a refusal: 400. The header goes out
+			// here, so the deferred encoder only writes the body.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
 			resp.Error = true
 			resp.ErrorMsg = "error decoding the request: " + err.Error()
 			return

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -38,8 +39,11 @@ import (
 // compare-and-swap. Two queries from the same new address race for the same
 // first free slot, and the one that loses reads the slot again and finds its
 // own address there, so an address never gets two rows. A reset swaps in a
-// fresh period through one more atomic pointer; a query counted at that very
-// moment may land in the period just ended.
+// fresh period through one more atomic pointer. A query being counted at that
+// moment is not lost: each period counts the queries counting into it, a
+// query that finds its period retired once it has said so counts into the new
+// one instead, and the reset reads the retired period only once that count is
+// zero. Nothing blocks a query; only a reset waits, for counts in progress.
 //
 // What is counted is queries (opcode QUERY): NOTIFY and UPDATE are not. A
 // zone transfer is a query and is counted under its transport. No query names
@@ -101,9 +105,10 @@ type authClientSlot struct {
 
 // authStatsPeriod is the counters since startup or the last reset.
 type authStatsPeriod struct {
-	since  time.Time
-	slots  []authClientSlot
-	others authCounters // the queries of clients without a row
+	since    time.Time
+	inflight atomic.Int64 // queries counting into this period right now
+	slots    []authClientSlot
+	others   authCounters // the queries of clients without a row
 }
 
 // AuthQueryStats is tdns-auth's query counters.
@@ -143,20 +148,46 @@ func (p *authStatsPeriod) countersFor(addr netip.Addr) *authCounters {
 	return &p.others
 }
 
-// record counts one query from ra over t, carrying PRIVACY level.
+// record counts one query from ra over t, carrying PRIVACY level, into the
+// current period. It says so on the period's inflight count first and then
+// checks that the period is still current: a reset that swapped it out before
+// that check is not waiting for this query, which then counts into the new
+// period; one that swaps it out after the check waits until this query is
+// counted (Snapshot).
 func (s *AuthQueryStats) record(ra net.Addr, t clientTransport, level edns0.PrivacyLevel, now time.Time) {
-	p := s.cur.Load()
-	c := &p.others
-	if len(p.slots) > 0 {
-		if addr, ok := clientAddr(ra); ok {
-			c = p.countersFor(addr)
-		}
-	}
 	if int(level) >= numPrivacyLevels {
 		level = edns0.PrivacyNone
 	}
-	c.counts[t][level].Add(1)
-	c.last[t].Store(now.UnixNano())
+	for {
+		p := s.cur.Load()
+		p.inflight.Add(1)
+		if s.cur.Load() != p {
+			p.inflight.Add(-1)
+			continue
+		}
+		c := &p.others
+		if len(p.slots) > 0 {
+			if addr, ok := clientAddr(ra); ok {
+				c = p.countersFor(addr)
+			}
+		}
+		c.counts[t][level].Add(1)
+		storeLatest(&c.last[t], now.UnixNano())
+		p.inflight.Add(-1)
+		return
+	}
+}
+
+// storeLatest sets a to ns unless it already holds a later time: a query
+// that took longer to get here than one after it must not move the last-seen
+// time back.
+func storeLatest(a *atomic.Int64, ns int64) {
+	for {
+		old := a.Load()
+		if ns <= old || a.CompareAndSwap(old, ns) {
+			return
+		}
+	}
 }
 
 // load reads c into the plain form splitCounts takes.
@@ -186,6 +217,8 @@ type AuthQueryStatsReport struct {
 	Rows       []ImrClientStatsRow `json:"rows"`        // the clients that matched, by address
 	// Others counts the queries of the clients without a row: all of them
 	// when the rows are off. Keyed by the names in ImrClientTransports.
+	// Absent when a filter selected rows: a client without a row has no
+	// address to select it by.
 	Others          map[string]uint64            `json:"others,omitempty"`
 	OthersByPrivacy map[string]map[string]uint64 `json:"others_by_privacy,omitempty"`
 	OthersLastSeen  map[string]time.Time         `json:"others_last_seen,omitempty"`
@@ -193,13 +226,17 @@ type AuthQueryStatsReport struct {
 }
 
 // Snapshot returns the counters, with only the rows of the clients filter
-// selects (all when it is empty). With reset a new period starts afterwards,
-// with every row free, whatever the filter: a filter only chooses what is
-// returned.
+// selects and then no others (all rows and the others when it is empty). With
+// reset a new period starts, with every row free, whatever the filter: a
+// filter only chooses what is returned. The period just ended is read once
+// no query is counting into it any more, so its counts are final.
 func (s *AuthQueryStats) Snapshot(filter []netip.Prefix, reset bool) AuthQueryStatsReport {
 	var p *authStatsPeriod
 	if reset {
 		p = s.cur.Swap(s.newPeriod())
+		for p.inflight.Load() != 0 {
+			runtime.Gosched()
+		}
 	} else {
 		p = s.cur.Load()
 	}
@@ -224,6 +261,9 @@ func (s *AuthQueryStats) Snapshot(filter []netip.Prefix, reset bool) AuthQuerySt
 		b, _ := netip.ParseAddr(rep.Rows[j].Client)
 		return a.Less(b)
 	})
+	if len(filter) > 0 {
+		return rep
+	}
 	counts, last, _ := p.others.load()
 	if others, byPrivacy, n := splitCounts(&counts); n > 0 {
 		rep.Others, rep.OthersByPrivacy, rep.OthersLastSeen = others, byPrivacy, last

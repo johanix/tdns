@@ -61,9 +61,12 @@ server, not for production traffic.
 --pct shows each transport's share of the row's queries instead of a count.
 --privacy shows one row per PRIVACY level a client's queries carried.
 
--c selects clients by address or prefix, and may be given more than once; with
-none, all held clients are shown. --reset starts a new period after showing
-the counters -- ALL of them, every row freed, whatever -c selected.
+-c selects held client rows by address or prefix, and may be given more than
+once. With -c only those rows are shown, and TOTAL adds up only them: the
+queries of clients without a row cannot be selected and are left out. Without
+-c, every held row, "(other clients)" and a TOTAL of every query are shown.
+--reset starts a new period after showing the counters -- ALL of them, every
+row freed, whatever -c selected.
 
 No query names are recorded.`,
 		Args: cobra.NoArgs,
@@ -81,7 +84,7 @@ No query names are recorded.`,
 			fmt.Print(formatAuthQueryStats(rep, o.sortBy, o.pct, o.privacy))
 		},
 	}
-	c.Flags().StringSliceVarP(&o.clients, "client", "c", nil, "Client address or prefix; may be repeated")
+	c.Flags().StringSliceVarP(&o.clients, "client", "c", nil, "Show only the held client rows of this address or prefix (TOTAL then adds only those); may be repeated")
 	c.Flags().BoolVar(&o.reset, "reset", false, "Clear ALL counters after showing them")
 	c.Flags().StringVar(&o.sortBy, "sort", "addr", "Sort by addr, total or last")
 	c.Flags().BoolVar(&o.json, "json", false, "Print the report as JSON")

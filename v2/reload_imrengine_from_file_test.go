@@ -350,6 +350,35 @@ func TestApplyImrEngineReload_ClientStatsEditNeedsRestart(t *testing.T) {
 	}
 }
 
+// TestApplyImrEngineReload_ClientStatsSlots (tdns#1228): the zone-reload
+// path refuses a negative client-stats-slots, as the start and a full reload
+// do; and a retained imrengine.client-stats.max-clients, which the start
+// ignored with a migration message, is ignored on a reload too, instead of
+// failing the strict decode.
+func TestApplyImrEngineReload_ClientStatsSlots(t *testing.T) {
+	t.Run("negative refused", func(t *testing.T) {
+		conf := bootImrFromFile(t, imrRootForward)
+		body := imrRootForward + "   tuning:\n      client-stats-slots: -1\n"
+		if err := os.WriteFile(conf.Internal.CfgFile, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conf.applyImrEngineReload(); err == nil || !strings.Contains(err.Error(), "client-stats-slots") {
+			t.Errorf("reload of a negative client-stats-slots: err %v, want a refusal naming it", err)
+		}
+	})
+	t.Run("old max-clients ignored", func(t *testing.T) {
+		body := imrRootForward + "   client-stats:\n      enabled: true\n      max-clients: 100\n"
+		conf := bootImrFromFile(t, body)
+		res, err := conf.applyImrEngineReload()
+		if err != nil {
+			t.Fatalf("reload with the old max-clients line: %v", err)
+		}
+		if len(res.RestartRequired) != 0 {
+			t.Errorf("unchanged file reported as needing a restart: %v", res.RestartRequired)
+		}
+	})
+}
+
 // TestApplyImrEngineReload_RejectedTableLeavesConfigAlone: a block that
 // DECODES cleanly can still be refused by ReloadZones — trust-ad over a
 // plaintext upstream is the standing example — and when it is, conf.Imr must

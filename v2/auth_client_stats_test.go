@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,10 +133,13 @@ func TestAuthQueryStatsReset(t *testing.T) {
 	s.record(udpFrom("192.0.2.2"), ctDo53UDP, edns0.PrivacyNone, time.Now())
 	s.record(udpFrom("192.0.2.3"), ctDo53UDP, edns0.PrivacyNone, time.Now())
 
+	if all := s.Snapshot(nil, false); all.Others["do53/udp"] != 1 {
+		t.Errorf("the third client is not under the others: %+v", all)
+	}
 	filter, _ := ParseClientFilter([]string{"192.0.2.1"})
 	rep := s.Snapshot(filter, true)
-	if !rep.Reset || rep.Clients != 2 || len(rep.Rows) != 1 || rep.Others["do53/udp"] != 1 {
-		t.Errorf("snapshot %+v, want one of the two rows shown, the third client under others, reset", rep)
+	if !rep.Reset || rep.Clients != 2 || len(rep.Rows) != 1 || rep.Others != nil {
+		t.Errorf("snapshot %+v, want one of the two rows shown, no others (a filter cannot select them), reset", rep)
 	}
 	s.record(udpFrom("192.0.2.3"), ctDoT, edns0.PrivacyNone, time.Now())
 	after := s.Snapshot(nil, false)
@@ -196,7 +200,7 @@ func TestAuthQueryStatsConcurrent(t *testing.T) {
 }
 
 // Queries keep being counted while another goroutine resets: each one lands
-// in one period or the next, never twice. Run with -race.
+// in exactly one period, none is lost in a swap. Run with -race.
 func TestAuthQueryStatsResetUnderLoad(t *testing.T) {
 	s := newAuthQueryStats(4)
 	stop := make(chan struct{})
@@ -225,14 +229,23 @@ func TestAuthQueryStatsResetUnderLoad(t *testing.T) {
 	close(stop)
 	wg.Wait()
 	counted += reportTotal(s.Snapshot(nil, false))
-	// A query that read the period pointer just before a swap is added to
-	// the old period after its snapshot was read, so the sum can fall short;
-	// it can never exceed n.
-	if counted > n {
-		t.Errorf("%d queries counted over the periods, but only %d were sent", counted, n)
+	if counted != n {
+		t.Errorf("%d queries counted over the periods, %d were sent", counted, n)
 	}
-	if counted < n*9/10 {
-		t.Errorf("only %d of %d queries counted over the periods", counted, n)
+}
+
+// The last-seen time never goes back: a query that took longer to be counted
+// than a later one leaves the later time in place.
+func TestStoreLatest(t *testing.T) {
+	var a atomic.Int64
+	storeLatest(&a, 200)
+	storeLatest(&a, 100)
+	if a.Load() != 200 {
+		t.Errorf("last seen %d after 200 then 100, want 200", a.Load())
+	}
+	storeLatest(&a, 300)
+	if a.Load() != 300 {
+		t.Errorf("last seen %d after 300, want 300", a.Load())
 	}
 }
 
@@ -316,6 +329,13 @@ func TestAuthStatsAPI(t *testing.T) {
 	}
 	if after := s.Snapshot(nil, false); after.Clients != 0 {
 		t.Errorf("after reset %d rows taken, want 0: the filter must not limit the reset", after.Clients)
+	}
+
+	rec := httptest.NewRecorder()
+	APIstats(conf)(rec, httptest.NewRequest(http.MethodPost, "/stats", strings.NewReader("{not json")))
+	var bad StatsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &bad); rec.Code != http.StatusBadRequest || err != nil || !bad.Error {
+		t.Errorf("a body that does not decode: status %d, %+v (%v), want 400 and an error", rec.Code, bad, err)
 	}
 
 	if resp := call(StatsPost{Command: "no-such"}); !resp.Error {
