@@ -28,7 +28,7 @@ import (
 const coldNoTuples = "no auth-server attempts made"
 
 // coldProbeOnly reports whether err is that of a query whose one attempt was
-// the probe of Do53 in server backoff (selectOrProbe, #1217): the server had
+// the probe of Do53 in server backoff (orBackoffProbe, #1217): the server had
 // no other transport. The attempt fails for want of a DNS client in the test
 // cache.
 func coldProbeOnly(err error) bool {
@@ -85,10 +85,12 @@ func TestColdQueryStartsTheSignalLookup(t *testing.T) {
 	if elapsed >= 5*time.Second {
 		t.Errorf("waited %s, the whole bound, for a lookup that failed at once", elapsed)
 	}
-	// The lookup's own query took the server's backoff probe (selectOrProbe),
-	// which holds for a while: the query itself made no attempt.
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt: the server has no transport left", err)
+	// The lookup's own query took the server's backoff probe
+	// (orBackoffProbe), and gave it back, having sent nothing for want of a
+	// client: the query itself makes the probe, and nothing else, as the
+	// server has no other transport.
+	if !coldProbeOnly(err) {
+		t.Errorf("got %v, want only the backoff probe over Do53: the server has no transport left", err)
 	}
 	st, ok := imr.TransportSignalDiscovery.Snapshot()[strictChildOwner]
 	if !ok {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
 )
 
 // TestAddrXportKeying_PerTransportIsolation verifies that recording a failure
@@ -38,49 +39,107 @@ func TestAddrXportKeying_PerTransportIsolation(t *testing.T) {
 
 // A probe of an address in backoff is claimed once per hold, only while the
 // address is in backoff, and leaves the backoff as it was; an answer clears
-// the backoff and the claim with it.
+// the backoff and the claim with it. A released claim lets the next query
+// probe at once.
 func TestEndpointBackoffProbeClaim(t *testing.T) {
 	as := NewAuthServer("ns-probe.example.")
 	const addr = "192.0.2.9"
+	claim := func(t core.Transport, at time.Time) bool {
+		_, ok := as.ClaimEndpointBackoffProbe(addr, 0, t, at, time.Second)
+		return ok
+	}
 	now := time.Now()
-	if as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second) {
+	if claim(core.TransportDo53, now) {
 		t.Fatal("claimed a probe of an address not in backoff")
 	}
 	as.RecordAddressFailure(addr, core.TransportDo53, fmt.Errorf("i/o timeout"))
 	before := *as.SnapshotAddressBackoffs(now)[AddrXport{Addr: addr, Transport: core.TransportDo53}]
-	ends, backedOff := as.EndpointBackoffEnds(addr, 0, core.TransportDo53, now)
-	if !backedOff || !ends.Equal(before.NextTry) {
-		t.Fatalf("EndpointBackoffEnds = %s, %v; want %s, true", ends, backedOff, before.NextTry)
+	if b := as.EndpointBackoffAt(addr, 0, core.TransportDo53, now); !b.Held || b.Lame || !b.Ends.Equal(before.NextTry) {
+		t.Fatalf("EndpointBackoffAt = %+v; want held until %s, not lame", b, before.NextTry)
 	}
-	if as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDoT, now, time.Second) {
+	if claim(core.TransportDoT, now) {
 		t.Error("claimed a probe over a transport that is not in backoff")
 	}
-	if !as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second) {
+	until, ok := as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second)
+	if !ok {
 		t.Fatal("no probe of an address in backoff")
 	}
 	if !as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
 		t.Error("the claimed probe does not hold")
 	}
-	if as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now.Add(500*time.Millisecond), time.Second) {
+	if claim(core.TransportDo53, now.Add(500*time.Millisecond)) {
 		t.Error("a second probe within the hold")
+	}
+	as.ReleaseEndpointBackoffProbe(addr, 0, core.TransportDo53, until)
+	if as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
+		t.Error("the probe holds after it was released")
+	}
+	if !claim(core.TransportDo53, now) {
+		t.Error("no probe after the claim was released")
 	}
 	later := now.Add(1500 * time.Millisecond)
 	if as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, later) {
 		t.Error("the probe still holds after its hold")
 	}
-	if !as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, later, time.Second) {
+	if !claim(core.TransportDo53, later) {
 		t.Error("no probe after the hold")
+	}
+	// A release by a query whose claim ran out leaves the one made since.
+	as.ReleaseEndpointBackoffProbe(addr, 0, core.TransportDo53, now.Add(time.Second))
+	if !as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, later) {
+		t.Error("an old claim's release ended the claim made since")
 	}
 	after := *as.SnapshotAddressBackoffs(now)[AddrXport{Addr: addr, Transport: core.TransportDo53}]
 	if after.FailureCount != before.FailureCount || !after.NextTry.Equal(before.NextTry) {
 		t.Errorf("claiming changed the backoff: %+v, was %+v", after, before)
 	}
-	if as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, before.NextTry.Add(time.Millisecond), time.Second) {
+	if claim(core.TransportDo53, before.NextTry.Add(time.Millisecond)) {
 		t.Error("claimed a probe after the backoff ended")
 	}
 	as.RecordAddressSuccess(addr, core.TransportDo53)
 	if as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, later) {
 		t.Error("the probe holds after an answer cleared the backoff")
+	}
+}
+
+// A zone's backoff on the ordinary schedule, a SERVFAIL's, is probed as a
+// server backoff is. Lameness is not: REFUSED, NOTAUTH and NOTIMP hold the
+// address back for the zone, and no probe is claimed for it, nor is one
+// claimed earlier held once the address is booked lame.
+func TestZoneEndpointBackoffProbeClaim(t *testing.T) {
+	z := &Zone{ZoneName: "probe.example."}
+	const addr = "192.0.2.10"
+	now := time.Now()
+	z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	if b := z.EndpointBackoffAt(addr, 0, core.TransportDo53, now); !b.Held || b.Lame {
+		t.Fatalf("after SERVFAIL: %+v, want held and not lame", b)
+	}
+	if _, ok := z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second); !ok {
+		t.Fatal("no probe of an address the zone holds back after a SERVFAIL")
+	}
+	if !z.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
+		t.Error("the claimed probe does not hold")
+	}
+	for _, rcode := range []int{dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeNotImplemented} {
+		z := &Zone{ZoneName: "probe.example."}
+		z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+		if _, ok := z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second); !ok {
+			t.Fatalf("%s: setup: no probe after SERVFAIL", dns.RcodeToString[rcode])
+		}
+		z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, uint8(rcode), false)
+		if b := z.EndpointBackoffAt(addr, 0, core.TransportDo53, now); !b.Held || !b.Lame {
+			t.Errorf("%s: %+v, want held as lame", dns.RcodeToString[rcode], b)
+		}
+		if z.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
+			t.Errorf("%s: the probe claimed before still holds", dns.RcodeToString[rcode])
+		}
+		if _, ok := z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now.Add(2*time.Second), time.Second); ok {
+			t.Errorf("%s: claimed a probe of a lame address", dns.RcodeToString[rcode])
+		}
+	}
+	var nilZone *Zone
+	if _, ok := nilZone.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second); ok || nilZone.EndpointBackoffAt(addr, 0, core.TransportDo53, now).Held {
+		t.Error("a nil zone holds something back")
 	}
 }
 

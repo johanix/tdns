@@ -15,7 +15,6 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
-	"github.com/miekg/dns"
 )
 
 // AddressBackoff tracks backoff state for a single (address, transport) tuple.
@@ -24,6 +23,10 @@ type AddressBackoff struct {
 	NextTry      time.Time // When this address can be tried again
 	FailureCount uint8     // Number of consecutive failures (1 = first failure, 2+ = second+ failure)
 	LastError    string    // Last error message (stored when debug mode is enabled)
+	// lame is whether the backoff holds the address back as lame or broken
+	// (RcodeIsLame) rather than on the ordinary failure schedule. A lame
+	// address is not probed while it is in backoff (claimProbe).
+	lame bool
 	// probeUntil is when the last probe of the address while it is in
 	// backoff (ClaimEndpointBackoffProbe) stops holding the next one back.
 	probeUntil time.Time
@@ -692,56 +695,6 @@ func (as *AuthServer) IsEndpointAddrAvailable(addr string, port uint16, t core.T
 	return time.Now().After(backoff.NextTry)
 }
 
-// EndpointBackoffEnds returns when the backoff of addr at port over t ends,
-// and whether the address is in backoff at now, as IsEndpointAddrAvailable
-// reads it. Thread-safe.
-func (as *AuthServer) EndpointBackoffEnds(addr string, port uint16, t core.Transport, now time.Time) (time.Time, bool) {
-	if as == nil {
-		return time.Time{}, false
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	backoff, exists := as.AddressBackoffs[AddrXport{Addr: addr, Port: port, Transport: t}]
-	if !exists || now.After(backoff.NextTry) {
-		return time.Time{}, false
-	}
-	return backoff.NextTry, true
-}
-
-// ClaimEndpointBackoffProbe claims a probe of addr at port over t while it is
-// in backoff: one query sent to it all the same, which the IMR sends when
-// every server of a zone is in backoff. It reports false when the address is
-// not in backoff at now, and when a probe of it was claimed less than hold
-// ago, so that a burst of queries sends one probe, not one each. The backoff
-// itself is left as it is: a probe that fails is not recorded against it, and
-// one that succeeds clears it (RecordEndpointAddrSuccess). Thread-safe.
-func (as *AuthServer) ClaimEndpointBackoffProbe(addr string, port uint16, t core.Transport, now time.Time, hold time.Duration) bool {
-	if as == nil {
-		return false
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	backoff, exists := as.AddressBackoffs[AddrXport{Addr: addr, Port: port, Transport: t}]
-	if !exists || now.After(backoff.NextTry) || now.Before(backoff.probeUntil) {
-		return false
-	}
-	backoff.probeUntil = now.Add(hold)
-	return true
-}
-
-// HoldsEndpointBackoffProbe reports whether a probe of addr at port over t
-// has been claimed (ClaimEndpointBackoffProbe) and still holds at now.
-// Thread-safe.
-func (as *AuthServer) HoldsEndpointBackoffProbe(addr string, port uint16, t core.Transport, now time.Time) bool {
-	if as == nil {
-		return false
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	backoff, exists := as.AddressBackoffs[AddrXport{Addr: addr, Port: port, Transport: t}]
-	return exists && now.Before(backoff.probeUntil)
-}
-
 // isRoutingError reports whether the error string indicates a
 // host- or network-level routing failure ("no route to host" etc.).
 // These are unlikely to recover on a short timescale, so the policy
@@ -808,6 +761,7 @@ func (as *AuthServer) RecordEndpointAddrFailure(addr string, port uint16, t core
 	}
 	backoff.NextTry = time.Now().Add(categorizeError(err, backoff))
 	backoff.LastError = errMsg
+	backoff.lame = false
 	if backoff.FailureCount < 255 {
 		backoff.FailureCount++
 	}
@@ -836,8 +790,9 @@ func (as *AuthServer) RecordEndpointAddrFailureForRcode(addr string, port uint16
 	key := AddrXport{Addr: addr, Port: port, Transport: t}
 	backoff, exists := as.AddressBackoffs[key]
 
+	lame := RcodeIsLame(rcode, false)
 	var backoffDuration time.Duration
-	if rcode == dns.RcodeNotImplemented {
+	if lame {
 		backoffDuration = applyJitter(GetBackoffPolicy().LameDelegation)
 	} else {
 		var count uint8
@@ -856,10 +811,12 @@ func (as *AuthServer) RecordEndpointAddrFailureForRcode(addr string, port uint16
 			NextTry:      time.Now().Add(backoffDuration),
 			FailureCount: 1,
 			LastError:    errMsg,
+			lame:         lame,
 		}
 		return
 	}
 	backoff.NextTry = time.Now().Add(backoffDuration)
+	backoff.lame = lame
 	if as.Debug {
 		backoff.LastError = errMsg
 	}

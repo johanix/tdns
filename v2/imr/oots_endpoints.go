@@ -96,6 +96,10 @@ type endpointDial struct {
 	// under: the port dialed, at the server's own address and at a target's
 	// alike (AddrXport).
 	keyPort uint16
+	// backoffProbe is set on the endpoint tryServer returns when it dialed
+	// it in backoff, as the probe a query claimed (orBackoffProbe): the
+	// caller books no rcode on the ordinary schedule against it (askServers).
+	backoffProbe bool
 }
 
 // dialAddr is d as passed to Exchange: the address, with the port joined on

@@ -13,10 +13,12 @@ import (
 
 // RecordZoneAddressFailureForRcode records a zone-specific failure for the
 // given (address, transport) tuple based on a DNS response code.
-// REFUSED / NOTAUTH / SERVFAIL signal lame delegation and get the policy's
+// REFUSED / NOTAUTH signal lame delegation and get the policy's
 // LameDelegation backoff. NOTIMP is kept at a longer fixed 6h since it
-// indicates the server speaks DNS but lacks features we need. Other rcodes
-// follow the standard exponential schedule. Thread-safe.
+// indicates the server speaks DNS but lacks features we need. These three
+// are lameness (RcodeIsLame), which is never probed while it holds an
+// address back. Other rcodes, SERVFAIL among them, follow the standard
+// exponential schedule. Thread-safe.
 func (z *Zone) RecordZoneAddressFailureForRcode(addr string, t core.Transport, rcode uint8, debug bool) {
 	z.RecordZoneEndpointFailureForRcode(addr, 0, t, rcode, debug)
 }
@@ -65,15 +67,18 @@ func (z *Zone) RecordZoneEndpointFailureForRcode(addr string, port uint16, t cor
 		}
 	}
 
+	lame := RcodeIsLame(rcode, true)
 	if !exists {
 		z.AddressBackoffs[key] = &AddressBackoff{
 			NextTry:      time.Now().Add(backoffDuration),
 			FailureCount: 1,
 			LastError:    errMsg,
+			lame:         lame,
 		}
 		return
 	}
 	backoff.NextTry = time.Now().Add(backoffDuration)
+	backoff.lame = lame
 	if debug {
 		backoff.LastError = errMsg
 	}

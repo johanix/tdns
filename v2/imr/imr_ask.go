@@ -131,6 +131,7 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 		for _, tuple := range prioritized {
 			select {
 			case <-ctx.Done():
+				tuple.backoffProbe.release()
 				return nil, 0, cache.ContextFailure, core.TransportDo53, walkErr(zoneName, lastNS, lastAddr, lastTransport, attempts, lastErr, ctx.Err())
 			default:
 			}
@@ -149,6 +150,7 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// once made (dnskeyTried).
 				a := imr.resolveDNSKEYAttempt(ctx, server, zone, addr)
 				if key, ok := a.key(); ok && dnskeyAttempted[key] {
+					tuple.backoffProbe.release()
 					continue
 				}
 				if a.transport != 0 {
@@ -165,7 +167,7 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 					addr, nsname, core.TransportToString[effTransport], server.GetAlpn(), qname, dns.TypeToString[qtype])
 			}
 
-			r, _, wireTransport, ep, err := imr.tryServer(ctx, server, zone, addr, transport, m, qname, qtype, dnskeyBypass, trafficClass(ctx, privacy), attemptSelection{family: tuple.Family, probe: tuple.Probe, tried: triedBefore, dnskey: dnskey, backoffProbe: tuple.BackoffProbe})
+			r, _, wireTransport, ep, err := imr.tryServer(ctx, server, zone, addr, transport, m, qname, qtype, dnskeyBypass, trafficClass(ctx, privacy), attemptSelection{family: tuple.Family, probe: tuple.Probe, tried: triedBefore, dnskey: dnskey, backoffProbe: tuple.backoffProbe})
 			if dnskeyBypass {
 				// Under the endpoint tryServer dialed. An attempt that
 				// dialed none is not recorded (dnskeyTried).
@@ -230,6 +232,19 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// (design 2026-11-14, section 3). The endpoint is the one
 				// tried, not a fresh reading, which a signal update during
 				// the exchange may have moved.
+				//
+				// The answer to a probe of an endpoint in backoff
+				// (orBackoffProbe) is not booked when it is on the
+				// ordinary schedule, a SERVFAIL: like a probe that fails,
+				// it confirms what the backoff says and must not lengthen
+				// it. Lameness is booked: it takes the endpoint out of
+				// probing.
+				if ep.backoffProbe && !cache.RcodeIsLame(uint8(rcode), zone != nil) {
+					if imr.Debug {
+						lg.Printf("IterativeDNSQuery: %s from %s@%s answered a probe in backoff; not booked", dns.RcodeToString[rcode], addr, nsname)
+					}
+					continue
+				}
 				if zone != nil {
 					zone.RecordZoneEndpointFailureForRcode(ep.addr, ep.keyPort, wireTransport, uint8(rcode), imr.Debug)
 				} else {

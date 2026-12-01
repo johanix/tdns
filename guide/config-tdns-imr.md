@@ -258,10 +258,11 @@ resolver those daemons carry).
 When the root is iterated, the resolver opens its listeners at once and primes
 the root in the background. A failed attempt is retried after 1 s, then after
 twice as long each time, up to 30 s. A query that arrives before priming has
-succeeded makes the next attempt happen at once (at most one a second) and
-waits for it, within `tuning.query-budget`. If the root has still not
-answered by then, the query gets SERVFAIL with EDE 14 (Not Ready). While
-priming fails, `config status` says why and shows DEGRADED.
+succeeded brings the next attempt forward, to no sooner than 5 s after the
+last one ended, and waits for it, within `tuning.query-budget`. If the root
+has still not answered by then, the query gets SERVFAIL with EDE 14 (Not
+Ready). While priming fails, `config status` says why and shows DEGRADED, and
+the log warns once every 30 s, or when the reason changes.
 
 ## Debug logging
 
@@ -341,13 +342,18 @@ imrengine:
       qmin-one-label:            4      # of those rounds, how many add a single label
 ```
 
-The `backoff` group holds a server's address back after a failure. When every
+The `backoff` group holds a server's address back after a failure, and a
+zone holds an address back after it answered SERVFAIL for the zone. When every
 address of every server of a zone is held back, a query is sent all the same
 to the one whose backoff ends first, at most once every 5 seconds per address.
-If that query fails, the backoff stays as it was, neither longer nor counted
-again; if it is answered, the backoff is cleared. An address held back as lame
-for the zone (`lame-delegation`), or on an address family that is suspect, is
-not probed this way.
+If that query fails, or is answered SERVFAIL, the backoff stays as it was,
+neither longer nor counted again; if it is answered otherwise, the backoff is
+cleared. An address held back as lame for the zone (`lame-delegation`:
+REFUSED, NOTAUTH or NOTIMP) is not probed this way. One on an address family
+that is suspect is probed only when the family's own probe is due, and that
+query is the family's probe as well. A DNSKEY query sent over TCP or an
+encrypted transport (`dnssec.dnskey-query-transport`) probes the address over
+that transport.
 
 The `address-family` group is what demotes a broken IPv6 (or IPv4) path: once
 `failure-threshold` distinct failures are seen inside `window-duration`, that

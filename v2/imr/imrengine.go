@@ -592,14 +592,21 @@ func (imr *Imr) Start(ctx context.Context) {
 // The listeners are open meanwhile (#1216), and a client's query waits for the
 // root within its budget (untilReady). The retry is kept short so that the
 // resolver is up soon after the root answers, and a waiting query wakes it, so
-// that the root is asked again at once rather than when the retry is due: a
+// that the root is asked again soon rather than when the retry is due: a
 // test harness that starts its root after the resolver, or a network that
-// comes up late, costs the first query a second or two, not a minute.
+// comes up late, costs the first query a few seconds, not a minute.
 
 const (
 	primingFirstRetry = time.Second
 	primingMaxRetry   = 30 * time.Second
 )
+
+// primingWakeSpacing is the least time from the end of one priming attempt to
+// the start of the next that a waiting query brings forward (primeRetrying).
+// Without it, steady client load during a long outage made an attempt every
+// second, each with its warning and an error from every root server tried. A
+// variable so that a test can shorten it.
+var primingWakeSpacing = 5 * time.Second
 
 // primingRetryDelay is the wait before priming attempt attempt+2: 1s, doubling,
 // capped at 30 seconds. A waiting query cuts it short (primeRetrying).
@@ -619,16 +626,20 @@ func primingRetryDelay(attempt int) time.Duration {
 // to prime, is left as it is. While priming keeps failing, PrimingError has the
 // latest reason, and so has the ErrorSink (`config status` shows DEGRADED);
 // both are cleared once it works. A query waiting for the resolver
-// (untilReady) wakes the wait between attempts: the next one is made at once,
-// though never sooner than primingFirstRetry after the last one began.
+// (untilReady) wakes the wait between attempts: the next one is made then,
+// though never sooner than primingWakeSpacing after the last one ended, nor
+// later than it was due. The warning is given once per primingMaxRetry, and
+// whenever the error changes; a failure that repeats the last one's error
+// within that time is logged at debug level.
 func (imr *Imr) primeRetrying(ctx context.Context, prime func(context.Context) error, delay func(attempt int) time.Duration) bool {
 	select {
 	case <-imr.Ready():
 		return true
 	default:
 	}
+	var warned time.Time
+	var warnedErr string
 	for attempt := 0; ; attempt++ {
-		began := time.Now()
 		err := prime(ctx)
 		if err == nil {
 			if attempt > 0 {
@@ -638,23 +649,34 @@ func (imr *Imr) primeRetrying(ctx context.Context, prime func(context.Context) e
 			imr.markReady()
 			return true
 		}
+		ended := time.Now()
 		wait := delay(attempt)
 		imr.primingMu.Lock()
 		imr.primingErr = err
 		imr.primingMu.Unlock()
 		imr.errorRegistry.SetImrPrimingError(
 			fmt.Sprintf("IMR root priming failed, not resolving yet; retrying in %s: %v", wait, err))
-		imr.lgImr().Warn("root priming failed; will retry", "attempt", attempt+1, "retry-in", wait, "err", err)
+		if text := err.Error(); text != warnedErr || ended.Sub(warned) >= primingMaxRetry {
+			imr.lgImr().Warn("root priming failed; will retry", "attempt", attempt+1, "retry-in", wait, "err", err)
+			warned, warnedErr = ended, text
+		} else {
+			imr.lgImr().Debug("root priming failed again; will retry", "attempt", attempt+1, "retry-in", wait, "err", err)
+		}
+		next := ended.Add(wait)
 		select {
 		case <-ctx.Done():
 			return false
 		case <-time.After(wait):
+			continue
 		case <-imr.primeWake:
-			select {
-			case <-ctx.Done():
-				return false
-			case <-time.After(time.Until(began.Add(primingFirstRetry))):
+			if woken := ended.Add(primingWakeSpacing); woken.Before(next) {
+				next = woken
 			}
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Until(next)):
 		}
 	}
 }

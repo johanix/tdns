@@ -4,8 +4,10 @@
 package imr
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -256,9 +258,18 @@ func verdictQueryMsg(qname string, qtype uint16, edns bool) (*dns.Msg, *edns0.Ms
 	return r, &edns0.MsgOptions{RD: true}
 }
 
+// shortWakeSpacing sets primingWakeSpacing to d for the rest of the test.
+func shortWakeSpacing(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := primingWakeSpacing
+	primingWakeSpacing = d
+	t.Cleanup(func() { primingWakeSpacing = prev })
+}
+
 // A query that waits for the root wakes the priming retry: the root is asked
-// again at once, not when the retry is due, and the query is answered.
+// again soon, not when the retry is due, and the query is answered.
 func TestAWaitingQueryWakesPriming(t *testing.T) {
+	shortWakeSpacing(t, 50*time.Millisecond)
 	imr := notPrimedImr(t)
 	imr.Tuning.QueryBudget = 5 * time.Second
 	const qname = "cached.example."
@@ -295,6 +306,82 @@ func TestAWaitingQueryWakesPriming(t *testing.T) {
 	}
 	if n := calls.Load(); n != 2 {
 		t.Errorf("primed %d times, want 2", n)
+	}
+}
+
+// lockedBuffer is a bytes.Buffer that the priming goroutine and the test may
+// use at once.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// Steady client load while the root stays unreachable: every query wakes the
+// priming retry, but the attempts it brings forward come no sooner than
+// primingWakeSpacing after the last one ended, and the same error is warned
+// about once, not once an attempt. A new error is warned about at once.
+func TestWokenPrimingAttemptsAreSpacedAndWarnedOnce(t *testing.T) {
+	const spacing = 100 * time.Millisecond
+	shortWakeSpacing(t, spacing)
+	imr := notPrimedImr(t)
+	var logged lockedBuffer
+	imr.logger = slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	var mu sync.Mutex
+	var ends []time.Time
+	var errText atomic.Value
+	errText.Store("priming: network is unreachable")
+	prime := func(context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		ends = append(ends, time.Now())
+		return errors.New(errText.Load().(string))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		imr.primeRetrying(ctx, prime, func(int) time.Duration { return time.Hour })
+	}()
+	wakeFor := func(d time.Duration) {
+		for until := time.Now().Add(d); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+			imr.wakePriming()
+		}
+	}
+	wakeFor(spacing*5 + spacing/2)
+	errText.Store("priming: i/o timeout")
+	wakeFor(spacing * 2)
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ends) < 4 || len(ends) > 8 {
+		t.Errorf("%d attempts in %v of steady wake-ups %v apart; want one every %v or so", len(ends), spacing*15/2, 5*time.Millisecond, spacing)
+	}
+	for i := 1; i < len(ends); i++ {
+		if gap := ends[i].Sub(ends[i-1]); gap < spacing {
+			t.Errorf("attempt %d came %v after the one before; want at least %v", i+1, gap, spacing)
+		}
+	}
+	out := logged.String()
+	if n := strings.Count(out, "network is unreachable"); n != 1 {
+		t.Errorf("the first error was warned about %d times, want once:\n%s", n, out)
+	}
+	if n := strings.Count(out, "i/o timeout"); n != 1 {
+		t.Errorf("the changed error was warned about %d times, want once:\n%s", n, out)
 	}
 }
 
