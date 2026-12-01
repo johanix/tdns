@@ -12,6 +12,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"strings"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -338,6 +340,51 @@ func appZoneRecheck(app, name string, zd *ZoneData, while string) error {
 	return appZoneRefusal(app, name, zd)
 }
 
+// appAnswerRefusal is appZoneRecheck for the answer to an application
+// client's request on zd, the zone the handler resolved for name and
+// checked, made right before the handler writes it. An answer may hold
+// what was read by the zone's name (keys, journal, policy records, the
+// parent's view of them), or what an engine did and found under the name
+// after the hold was released (zone reload, delegation sync). By then a
+// modify, or a delete and re-add, may have put another zone under the
+// name, or a setowner given zd another owner: the answer is refused then,
+// whatever it says. Every handler of a single-zone command that an
+// application may run calls it, so a new command is checked too.
+//
+// selfChecked is for a command whose zone is checked through its change
+// (under appZoneHold, or zd.mu for zone update: its answer says what it
+// did, which a handover after it does not undo) or that checks its answer
+// itself (the listings, zone desc, add, modify, delete). zd nil (no zone
+// resolved) refuses nothing: the handler has answered that already.
+func appAnswerRefusal(app, name string, zd *ZoneData, selfChecked bool) error {
+	if app == "" || zd == nil || selfChecked {
+		return nil
+	}
+	if testHookAppRecheck != nil {
+		testHookAppRecheck()
+	}
+	return appZoneRecheck(app, name, zd, "the request ran")
+}
+
+// appRowKept says whether a listing row made from zd, the zone listed under
+// name, goes to the application client app: appZoneRecheck once the row's
+// reads are done, as appAnswerRefusal for an answer. Another caller's rows
+// are all kept.
+func appRowKept(app, name string, zd *ZoneData) bool {
+	if app == "" {
+		return true
+	}
+	if testHookAppRecheck != nil {
+		testHookAppRecheck()
+	}
+	return appZoneRecheck(app, name, zd, "it was listed") == nil
+}
+
+// testHookAppRecheck, when set, runs right before an application client's
+// answer or listing row is checked again (appAnswerRefusal, appRowKept).
+// Tests only.
+var testHookAppRecheck func()
+
 // appZoneHold is, for an application client, templateApplyMu taken and
 // its ownership of zd, the zone the handler resolved for name, checked
 // again under it, as a rollover write does (resolveRolloverWriteRequest):
@@ -417,14 +464,20 @@ var errKeepKeysForApp = appRefusal("zone delete --keep-keys: not available to ap
 // name, checked under templateApplyMu, where a delete removes a zone's keys
 // and an add registers it: the zone appeared since the add looked, or a
 // previous zone of that name left SIG(0) or DNSSEC keys in the keystore
-// (design 4.10, R3), which the new zone would inherit by its name. An
-// operator's add is never refused for kept keys.
+// (design 4.10, R3), which the new zone would inherit by its name, or
+// zones that a previous catalog zone of that name created are still served
+// (catalogMembersLeft), and would follow the new zone's owner. An
+// operator's add is never refused for either.
 func (conf *Config) appAddRefusal(app, name string) error {
 	if app == "" {
 		return nil
 	}
 	if _, exists := Zones.Get(name); exists {
 		return fmt.Errorf("zone %s already exists", name)
+	}
+	if n := catalogMembersLeft(name); n > 0 {
+		return appRefusal(fmt.Sprintf("zone %s: not added: %d zone(s) of an earlier catalog zone of that name remain", name, n),
+			"an operator deletes them, or adds the zone and uses zone setowner")
 	}
 	kdb := conf.Internal.KeyDB
 	if kdb == nil {
@@ -439,6 +492,45 @@ func (conf *Config) appAddRefusal(app, name string) error {
 			"an operator deletes them, or re-adds the zone and uses zone setowner")
 	}
 	return nil
+}
+
+// catalogMembersLeft is how many served zones name the zone name as the
+// catalog zone that created them (SourceCatalog) and take their API owner
+// from it (EffectiveApiOwner): a catalog zone of that name was deleted,
+// and they were not deleted with it. A zone of that name, added again,
+// would be their owner's: another owner's zones, handed over by a name.
+// A member the config file has taken over has its own owner.
+func catalogMembersLeft(name string) int {
+	n := 0
+	for item := range Zones.IterBuffered() {
+		zd := item.Val
+		if zd != nil && zd.SourceCatalog != "" && !zd.fromStaticConfig.Load() && core.EqualNames(zd.SourceCatalog, name) {
+			n++
+		}
+	}
+	return n
+}
+
+// appZoneFileRefusal is why the application client app may not add the
+// zone name whose zone file is path: the file is there before the add has
+// made one. It may be an earlier zone's of that name, whose delete could
+// not remove it, and another owner's: the new zone would load it and serve
+// its records. Checked under templateApplyMu, which a delete holds while
+// it removes the file. An operator's add uses the file as before (design
+// 4.10, as for leftover keys). path "" (no file) refuses nothing.
+func appZoneFileRefusal(app, name, path string) error {
+	if app == "" || path == "" {
+		return nil
+	}
+	_, err := os.Stat(path)
+	switch {
+	case err == nil:
+		return appRefusal(fmt.Sprintf("zone %s: not added: a zone file for it exists, which this add did not make", name),
+			"an operator removes it, or adds the zone and uses zone setowner")
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	}
+	return fmt.Errorf("zone %s: not added: whether a zone file for it exists could not be checked", name)
 }
 
 // appTsigKeyRefusal checks the TSIG keys that an application client's zone

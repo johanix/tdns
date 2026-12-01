@@ -398,7 +398,11 @@ func (conf *Config) provisionDynamicPrimary(ctx context.Context, in DynamicZoneI
 
 	// Bootstrap the zone file if absent; an existing file (e.g. re-add after
 	// a delete that failed to remove it, or operator-provided content) is
-	// used as-is.
+	// used as-is, by an operator's add. An application client's add is
+	// refused it (appZoneFileRefusal).
+	if err := appZoneFileRefusal(in.AppClient, name, spec.Zconf.Zonefile); err != nil {
+		return "", err
+	}
 	createdFile := false
 	if _, err := os.Stat(spec.Zconf.Zonefile); err != nil {
 		if !os.IsNotExist(err) {
