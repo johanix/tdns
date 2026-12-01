@@ -31,7 +31,13 @@ type KeystorePost struct {
 	State           string
 	ParentState     uint8
 	Creator         string
-	Force           bool // commit destructive operation; otherwise dry-run (used by 'purge')
+	// Force commits a destructive operation; what it commits depends on the
+	// subcommand: 'purge' (otherwise a dry run), 'bulk-import' (overwrite
+	// differing rows), 'add' of a DNSSEC or SIG(0) key (replace a key already
+	// stored, which resets its state), and 'add' of a TSIG key (overwrite a
+	// key of the same name that has a different secret or algorithm; a TSIG
+	// key has no state to reset).
+	Force bool
 	// The key columns for a "setstate" that names them (design §3.2): on a
 	// zone whose key lifecycle is owned, setstate without them is refused.
 	Pub  *bool `json:"pub,omitempty"`
