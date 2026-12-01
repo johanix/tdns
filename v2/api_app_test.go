@@ -290,6 +290,9 @@ func insertLeftoverKeys(t *testing.T, kdb *KeyDB, zone string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A failed insert ends the test with the transaction open, which
+	// would hold up every later Begin; after the commit this does nothing.
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`INSERT INTO Sig0KeyStore (zonename, state, keyid, algorithm, creator, privatekey, keyrr) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		zone, "active", 1, "ED25519", "test", "x", zone+" KEY 256 3 15 AAAA"); err != nil {
 		t.Fatal(err)
@@ -607,34 +610,46 @@ func TestAppClientCatalogScope(t *testing.T) {
 	for _, tc := range []struct {
 		cp      CatalogPost
 		refused bool
+		// added: the command must succeed and leave cp.Zone a member of
+		// cp.CatalogZone, not only pass the ownership checks.
+		added bool
 	}{
-		{CatalogPost{Command: "group-add", CatalogZone: "cat.example.", Group: "g1"}, false},
-		{CatalogPost{Command: "group-add", CatalogZone: "ocat.example.", Group: "g1"}, true},
-		{CatalogPost{Command: "group-add", CatalogZone: z["api"], Group: "g1"}, true},
-		{CatalogPost{Command: "group-list", CatalogZone: "cat.example."}, false},
-		{CatalogPost{Command: "group-list", CatalogZone: "ocat.example."}, true},
-		{CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["own"]}, false},
-		{CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["other"]}, true},
-		{CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["missing"]}, true},
-		{CatalogPost{Command: "zone-add", CatalogZone: "ocat.example.", Zone: z["own"]}, true},
-		{CatalogPost{Command: "zone-group-add", CatalogZone: "cat.example.", Zone: z["own"], Group: "g1"}, false},
-		{CatalogPost{Command: "zone-group-add", CatalogZone: "cat.example.", Zone: z["api"], Group: "g1"}, true},
-		{CatalogPost{Command: "zone-list", CatalogZone: "cat.example."}, false},
-		{CatalogPost{Command: "zone-list", CatalogZone: "ocat.example."}, true},
-		{CatalogPost{Command: "notify-list", CatalogZone: z["missing"]}, true},
-		{CatalogPost{Command: "zone-delete", CatalogZone: "cat.example.", Zone: z["own"]}, false},
+		{CatalogPost{Command: "group-add", CatalogZone: "cat.example.", Group: "g1"}, false, false},
+		{CatalogPost{Command: "group-add", CatalogZone: "ocat.example.", Group: "g1"}, true, false},
+		{CatalogPost{Command: "group-add", CatalogZone: z["api"], Group: "g1"}, true, false},
+		{CatalogPost{Command: "group-list", CatalogZone: "cat.example."}, false, false},
+		{CatalogPost{Command: "group-list", CatalogZone: "ocat.example."}, true, false},
+		{CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["own"]}, false, true},
+		{CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["other"]}, true, false},
+		{CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["missing"]}, true, false},
+		{CatalogPost{Command: "zone-add", CatalogZone: "ocat.example.", Zone: z["own"]}, true, false},
+		{CatalogPost{Command: "zone-group-add", CatalogZone: "cat.example.", Zone: z["own"], Group: "g1"}, false, false},
+		{CatalogPost{Command: "zone-group-add", CatalogZone: "cat.example.", Zone: z["api"], Group: "g1"}, true, false},
+		{CatalogPost{Command: "zone-list", CatalogZone: "cat.example."}, false, false},
+		{CatalogPost{Command: "zone-list", CatalogZone: "ocat.example."}, true, false},
+		{CatalogPost{Command: "notify-list", CatalogZone: z["missing"]}, true, false},
+		{CatalogPost{Command: "zone-delete", CatalogZone: "cat.example.", Zone: z["own"]}, false, false},
 		// The catalog zone's owner may remove any member; adding needs both.
-		{CatalogPost{Command: "zone-delete", CatalogZone: "cat.example.", Zone: z["other"]}, false},
-		{CatalogPost{Command: "zone-delete", CatalogZone: "cat.example.", Zone: z["missing"]}, false},
-		{CatalogPost{Command: "zone-group-delete", CatalogZone: "cat.example.", Zone: z["api"], Group: "g1"}, false},
-		{CatalogPost{Command: "zone-delete", CatalogZone: "ocat.example.", Zone: z["own"]}, true},
-		{CatalogPost{Command: "zone-group-delete", CatalogZone: "ocat.example.", Zone: z["own"], Group: "g1"}, true},
-		{CatalogPost{Command: "delete", CatalogZone: "ocat.example."}, true},
-		{CatalogPost{Command: "delete", CatalogZone: "cat.example."}, false},
+		{CatalogPost{Command: "zone-delete", CatalogZone: "cat.example.", Zone: z["other"]}, false, false},
+		{CatalogPost{Command: "zone-delete", CatalogZone: "cat.example.", Zone: z["missing"]}, false, false},
+		{CatalogPost{Command: "zone-group-delete", CatalogZone: "cat.example.", Zone: z["api"], Group: "g1"}, false, false},
+		{CatalogPost{Command: "zone-delete", CatalogZone: "ocat.example.", Zone: z["own"]}, true, false},
+		{CatalogPost{Command: "zone-group-delete", CatalogZone: "ocat.example.", Zone: z["own"], Group: "g1"}, true, false},
+		{CatalogPost{Command: "delete", CatalogZone: "ocat.example."}, true, false},
+		{CatalogPost{Command: "delete", CatalogZone: "cat.example."}, false, false},
 	} {
 		msg := catalog(&appCaller, tc.cp)
 		if got := refusedForApp(msg); got != tc.refused {
 			t.Errorf("%s %s %s: %q, want refused=%v", tc.cp.Command, tc.cp.CatalogZone, tc.cp.Zone, msg, tc.refused)
+		}
+		if !tc.added {
+			continue
+		}
+		if msg != "" {
+			t.Errorf("%s %s %s: %q, want it to succeed", tc.cp.Command, tc.cp.CatalogZone, tc.cp.Zone, msg)
+		}
+		if _, ok := GetOrCreateCatalogMembership(tc.cp.CatalogZone).GetMemberZones()[tc.cp.Zone]; !ok {
+			t.Errorf("%s %s %s: not a member after it", tc.cp.Command, tc.cp.CatalogZone, tc.cp.Zone)
 		}
 	}
 	if _, ok := Zones.Get("ocat.example."); !ok {
