@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1184,6 +1185,40 @@ func TestAppAddRefusesAZoneFileItDidNotMake(t *testing.T) {
 		t.Errorf("an operator's secondary add over a leftover copy: %q", resp.ErrorMsg)
 	}
 
+	// An option a secondary may not have gets the add a warning
+	// (normalizeOptionsForRole), which registers a zone that is not in
+	// Zones yet (SetError). Set before the refusal, it left the zone
+	// registered, and a retry once the file was gone got "already exists".
+	prevApp := Globals.App.Type
+	Globals.App.Type = AppTypeAuth
+	t.Cleanup(func() { Globals.App.Type = prevApp })
+	warnPath := GetDynamicZoneFilePath("warn.example.", dir)
+	leftover(t, warnPath)
+	warnAdd := secondaryAdd("warn.example.")
+	warnAdd.Options = []string{"allow-updates"}
+	if resp := postZone(t, warnAdd, &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, want) {
+		t.Errorf("an application's add with a warning, over a leftover copy: %q, want %q", resp.ErrorMsg, want)
+	}
+	if _, ok := Zones.Get("warn.example."); ok {
+		t.Error("the refused secondary add with a warning registered the zone")
+	}
+	if err := os.Remove(warnPath); err != nil {
+		t.Fatal(err)
+	}
+	if resp := postZone(t, warnAdd, &appCaller); resp.Error {
+		t.Errorf("the application's add again, the file removed: %q", resp.ErrorMsg)
+	}
+	if wz, ok := Zones.Get("warn.example."); !ok {
+		t.Error("the accepted add with a warning is not in Zones")
+	} else {
+		wz.mu.Lock()
+		_, warned := wz.Errors[ConfigWarning]
+		wz.mu.Unlock()
+		if !warned {
+			t.Error("the accepted add lost its normalization warning")
+		}
+	}
+
 	resetZonesForTest()
 	conf, _ := newTestConfigForCores(t)
 	conf.Internal.KeyDB = newTestKeyDB(t)
@@ -1573,6 +1608,63 @@ func TestAppZoneUpdateIsOrderedWithSetOwner(t *testing.T) {
 	zd.mu.Unlock()
 	if err == nil || !strings.Contains(err.Error(), "not a zone of API owner cert:provisioner") {
 		t.Errorf("an update checked after the setowner: %v, want it refused", err)
+	}
+}
+
+// A catalog member takes its owner from its catalog zone, and an
+// application's update of a member is checked and published under the
+// member's zd.mu, which a setowner of the catalog zone does not take to
+// give it its owner. It takes and gives back each member's zd.mu once the
+// owner is in force: an update checked for the old owner has published
+// before the setowner returns, and one checked after it is refused.
+func TestAppCatalogMemberUpdateIsOrderedWithSetOwner(t *testing.T) {
+	scopeZones(t)
+	cat := &ZoneData{ZoneName: "ocat.example.", ZoneType: Primary,
+		Options: map[ZoneOption]bool{OptCatalogZone: true}}
+	cat.setApiOwner("cert:provisioner")
+	Zones.Set(cat.ZoneName, cat)
+	member := &ZoneData{ZoneName: "omember.example.", ZoneType: Secondary, SourceCatalog: cat.ZoneName,
+		Options: map[ZoneOption]bool{OptAutomaticZone: true}}
+	Zones.Set(member.ZoneName, member)
+	ur := UpdateRequest{Cmd: "ZONE-UPDATE", ZoneName: member.ZoneName, PreAuthorized: true,
+		AppClient: "provisioner", AppZone: member}
+
+	// As applyZoneUpdate: the check, then the stage and the publish, in
+	// one hold of the member's zd.mu.
+	member.mu.Lock()
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			member.mu.Unlock()
+		}
+	})
+	if err := member.appUpdateTargetRefusalLocked(ur); err != nil {
+		t.Fatalf("the update of a member of the own catalog zone: %v", err)
+	}
+	handed := make(chan error, 1)
+	go func() {
+		_, _, err := Conf.SetZoneApiOwner(cat.ZoneName, "cert:other")
+		handed <- err
+	}()
+	awaitBlocked(t, "the catalog setowner waiting for the member's update", handed, func() bool {
+		return goroutineWaitsIn(".SetZoneApiOwner(")
+	})
+	member.mu.Unlock()
+	locked = false
+
+	select {
+	case err := <-handed:
+		if err != nil {
+			t.Fatalf("setowner: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the catalog setowner did not complete after the member's update")
+	}
+	member.mu.Lock()
+	err := member.appUpdateTargetRefusalLocked(ur)
+	member.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "not a zone of API owner cert:provisioner") {
+		t.Errorf("a member update checked after the setowner: %v, want it refused", err)
 	}
 }
 
@@ -2216,23 +2308,41 @@ func TestAppZoneReloadIsQueuedUnderTheHold(t *testing.T) {
 	}
 }
 
+// postAppParentSync sends req to h as the application client and returns
+// the answer.
+func postAppParentSync(t *testing.T, h http.HandlerFunc, req ZoneParentSyncPost) ZoneParentSyncResponse {
+	t.Helper()
+	var resp ZoneParentSyncResponse
+	rec := postAs(t, h, "POST", "/api/v1/zone/parentsync", req, &appCaller)
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("parentsync %s: %v %s", req.Command, err, rec.Body.String())
+	}
+	return resp
+}
+
 // parentsync bootstrap and roll-key check an application client's
-// ownership again under templateApplyMu and hold it until the parent has
-// answered: one that comes while a setowner hands the zone over waits for
-// it and is refused. (The scheme and the action are invalid, so that a
-// command that is not refused does nothing.)
+// ownership again under templateApplyMu: one that comes while a setowner
+// hands the zone over waits for it and is refused. (The scheme and the
+// action are invalid there, so that a command that is not refused does
+// nothing.) They give the lock back before they ask the parent: the DSYNC
+// lookup and each UPDATE run with it free, so zone add, modify, delete,
+// setowner and the catalog commands do not wait for the network. And they
+// check the zone again right before each send: a zone handed over before
+// the send gets nothing sent, and a roll-key's new key that was never sent
+// goes. One handed over during a roll-key's ADD gets no REMOVE: the parent
+// trusts both keys, as after "roll-key add".
 func TestAppParentSyncWritesAreOrderedWithAnOwnerChange(t *testing.T) {
 	scopeZones(t)
-	zd := appTestZone("psync.example.", OptParentSync)
-	zd.parent = "example."
-	h := APIzoneParentSyncWith(context.Background(), &AppDetails{Name: "tdns-auth"}, nil, Conf.Internal.KeyDB, nil)
+	pz := appTestZone("psync.example.", OptParentSync)
+	pz.parent = "example."
+	ph := APIzoneParentSyncWith(context.Background(), &AppDetails{Name: "tdns-auth"}, nil, Conf.Internal.KeyDB, nil)
 	for _, req := range []ZoneParentSyncPost{
-		{Command: "bootstrap", Zone: zd.ZoneName, Scheme: "no-such-scheme"},
-		{Command: "roll-key", Zone: zd.ZoneName, Action: "no-such-action"},
+		{Command: "bootstrap", Zone: pz.ZoneName, Scheme: "no-such-scheme"},
+		{Command: "roll-key", Zone: pz.ZoneName, Action: "no-such-action"},
 	} {
-		msg := appCallDuringHandover(t, "parentsync "+req.Command, zd, ".APIzoneParentSyncWith.", func() string {
+		msg := appCallDuringHandover(t, "parentsync "+req.Command, pz, ".APIzoneParentSyncWith.", func() string {
 			var resp ZoneParentSyncResponse
-			rec := postAs(t, h, "POST", "/api/v1/zone/parentsync", req, &appCaller)
+			rec := postAs(t, ph, "POST", "/api/v1/zone/parentsync", req, &appCaller)
 			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
 			return resp.ErrorMsg
 		})
@@ -2240,6 +2350,139 @@ func TestAppParentSyncWritesAreOrderedWithAnOwnerChange(t *testing.T) {
 			t.Errorf("parentsync %s of a zone handed over meanwhile: %q, want a refusal", req.Command, msg)
 		}
 	}
+
+	ok := rolloverAnswer{rcode: dns.RcodeSuccess}
+	rollZone := func(t *testing.T, answers ...rolloverAnswer) (*ZoneData, *KeyDB, *rolloverParent, http.HandlerFunc) {
+		t.Helper()
+		zd, kdb, fp := newRolloverZone(t, answers...)
+		if zd.Options == nil {
+			zd.Options = map[ZoneOption]bool{}
+		}
+		zd.Options[OptParentSync] = true
+		zd.fromStaticConfig.Store(true)
+		zd.setApiOwner("cert:provisioner")
+		Zones.Set(zd.ZoneName, zd)
+		t.Cleanup(func() { Zones.Remove(zd.ZoneName) })
+		return zd, kdb, fp, APIzoneParentSyncWith(context.Background(), &AppDetails{Name: "tdns-auth"}, nil, kdb, nil)
+	}
+	rollReq := ZoneParentSyncPost{Command: "roll-key", Zone: "child.example.", Action: "complete", Algorithm: dns.ED25519}
+
+	t.Run("roll-key, owner unchanged", func(t *testing.T) {
+		_, _, fp, h := rollZone(t, ok, ok)
+		var lookupFree bool
+		rolloverLookupDSYNCTarget = func(ctx context.Context, zone string) (*DsyncTarget, error) {
+			lookupFree = lockComesFree()
+			return &DsyncTarget{Name: "updates.example.", Addresses: []string{"192.0.2.53:53"}}, nil
+		}
+		var updateFree []bool
+		fp.during = func(*dns.Msg) { updateFree = append(updateFree, lockComesFree()) }
+		if resp := postAppParentSync(t, h, rollReq); resp.Error {
+			t.Fatalf("roll-key of the own zone: %s", resp.ErrorMsg)
+		}
+		if !lookupFree {
+			t.Error("templateApplyMu was held while the parent's DSYNC target was looked up")
+		}
+		if len(updateFree) != 2 || !updateFree[0] || !updateFree[1] {
+			t.Errorf("templateApplyMu free during the UPDATEs: %v, want [true true]", updateFree)
+		}
+	})
+
+	t.Run("roll-key, handed over during the lookup", func(t *testing.T) {
+		zd, kdb, fp, h := rollZone(t)
+		before := rolloverKeyStates(t, kdb, zd.ZoneName)
+		rolloverLookupDSYNCTarget = func(ctx context.Context, zone string) (*DsyncTarget, error) {
+			zd.setApiOwner("cert:other")
+			return &DsyncTarget{Name: "updates.example.", Addresses: []string{"192.0.2.53:53"}}, nil
+		}
+		if resp := postAppParentSync(t, h, rollReq); !refusedForApp(resp.ErrorMsg) {
+			t.Errorf("roll-key of a zone handed over during the lookup: %q, want a refusal", resp.ErrorMsg)
+		}
+		if len(fp.sent) != 0 {
+			t.Errorf("%d UPDATEs sent for a zone handed over", len(fp.sent))
+		}
+		if got := rolloverKeyStates(t, kdb, zd.ZoneName); !maps.Equal(got, before) {
+			t.Errorf("keys after the refused roll-key = %v, want %v", got, before)
+		}
+	})
+
+	t.Run("roll-key, handed over once the key is made", func(t *testing.T) {
+		zd, kdb, fp, h := rollZone(t)
+		before := rolloverKeyStates(t, kdb, zd.ZoneName)
+		// As a setowner that gets the lock the moment the key is made.
+		testHookSig0RolloverGenerating = func() { zd.setApiOwner("cert:other") }
+		t.Cleanup(func() { testHookSig0RolloverGenerating = nil })
+		if resp := postAppParentSync(t, h, rollReq); !refusedForApp(resp.ErrorMsg) {
+			t.Errorf("roll-key of a zone handed over before its ADD: %q, want a refusal", resp.ErrorMsg)
+		}
+		if len(fp.sent) != 0 {
+			t.Errorf("%d UPDATEs sent for a zone handed over", len(fp.sent))
+		}
+		if got := rolloverKeyStates(t, kdb, zd.ZoneName); !maps.Equal(got, before) {
+			t.Errorf("keys after the refused roll-key = %v, want %v (the new key discarded)", got, before)
+		}
+	})
+
+	t.Run("roll-key, handed over during the ADD", func(t *testing.T) {
+		zd, kdb, fp, h := rollZone(t, ok)
+		oldKey := activeSig0KeyTag(t, kdb, zd.ZoneName)
+		fp.during = func(*dns.Msg) { zd.setApiOwner("cert:other") }
+		if resp := postAppParentSync(t, h, rollReq); !refusedForApp(resp.ErrorMsg) {
+			t.Errorf("roll-key of a zone handed over during its ADD: %q, want a refusal", resp.ErrorMsg)
+		}
+		if len(fp.sent) != 1 {
+			t.Errorf("%d UPDATEs sent, want the ADD alone", len(fp.sent))
+		}
+		states := rolloverKeyStates(t, kdb, zd.ZoneName)
+		created := 0
+		for _, s := range states {
+			if s == Sig0StateCreated {
+				created++
+			}
+		}
+		if states[oldKey] != Sig0StateActive || created != 1 || len(states) != 2 {
+			t.Errorf("keys after the ADD alone = %v, want %d active and the new key created", states, oldKey)
+		}
+	})
+
+	// bootstrapFixture's zone has its key, and its parent refuses the
+	// ceremony: a bootstrap that is not refused here sends one UPDATE.
+	t.Run("bootstrap", func(t *testing.T) {
+		var updateFree atomic.Bool
+		_, zd, _, updates := bootstrapFixture(t, func() { updateFree.Store(lockComesFree()) })
+		zd.Options[OptParentSync] = true
+		zd.setApiOwner("cert:provisioner")
+		h := APIzoneParentSyncWith(context.Background(), &AppDetails{Name: "tdns-auth"}, nil, zd.KeyDB, nil)
+		req := ZoneParentSyncPost{Command: "bootstrap", Zone: zd.ZoneName, Scheme: "update", Algorithm: dns.ED25519}
+		t.Cleanup(func() { testHookParentExchangeReleased = nil })
+
+		var releasedFree bool
+		testHookParentExchangeReleased = func() {
+			releasedFree = lockComesFree()
+			zd.setApiOwner("cert:other")
+		}
+		if resp := postAppParentSync(t, h, req); !refusedForApp(resp.ErrorMsg) {
+			t.Errorf("bootstrap of a zone handed over before the ceremony: %q, want a refusal", resp.ErrorMsg)
+		}
+		if !releasedFree {
+			t.Error("templateApplyMu was not free once the bootstrap gave its hold back")
+		}
+		if n := updates.Load(); n != 0 {
+			t.Errorf("%d UPDATEs reached the parent for a zone handed over", n)
+		}
+
+		testHookParentExchangeReleased = nil
+		zd.setApiOwner("cert:provisioner")
+		resp := postAppParentSync(t, h, req)
+		if !resp.Error || refusedForApp(resp.ErrorMsg) {
+			t.Errorf("test premise: bootstrap of the own zone: %q, want the parent's refusal", resp.ErrorMsg)
+		}
+		if n := updates.Load(); n != 1 {
+			t.Fatalf("test premise: %d UPDATEs reached the parent, want the ceremony", n)
+		}
+		if !updateFree.Load() {
+			t.Error("templateApplyMu was held while the ceremony was with the parent")
+		}
+	})
 }
 
 // childsync publish, unpublish and reconcile check an application

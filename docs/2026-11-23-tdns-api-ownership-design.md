@@ -577,7 +577,11 @@ Part B (application clients and zone scope):
   is refused; operators' updates go to the zone of their name, as before.
   `zone setowner` gives a zone its new owner under `zd.mu` (taken before
   `dynamicConfigMutex`), so an update checked for the old owner is
-  published before the handover is in force.
+  published before the handover is in force. A catalog member takes its
+  owner from its catalog zone, and its updates hold the member's `zd.mu`:
+  a setowner of a catalog zone then takes and gives back each member's
+  `zd.mu`, one at a time, so a member update checked for the old owner
+  has published before setowner returns (CodeRabbit on #1188).
 - After CodeRabbit (on #1188): an application's `freeze` and `thaw` check
   its ownership again under `templateApplyMu`, as a rollover write does,
   and `rollover when`, like `rollover status`, refuses an application
@@ -595,12 +599,24 @@ Part B (application clients and zone scope):
   `zone add` is.
   The same hold covers the rest of an application's zone changes: `bump`,
   `write-zone`/`sync`, `sign-zone`, `resign-zone`, `journal truncate` and
-  `purge`, `parentsync bootstrap` and `roll-key` (until the parent has
-  answered), and `childsync publish`, `unpublish` and `reconcile` (until
+  `purge`, and `childsync publish`, `unpublish` and `reconcile` (until
   the update or push is queued). `zone reload` and `delegation sync` hand
   their work to an engine: the request is queued under the hold, without
   blocking (a full queue is refused), and the answer is awaited with the
-  hold released.
+  hold released. `parentsync bootstrap` and `roll-key` hold it through
+  the check, the zone's SIG(0) claim and the key (a roll-key takes it
+  again, checked, for its new key) and give it back before the parent's
+  DSYNC target is looked up: the lookups and the UPDATEs can each take a
+  network timeout, and zone add, modify, delete and setowner, the catalog
+  commands and a reload would all wait (CodeRabbit on #1188, fourth
+  round). Right before each send to the parent, and before a bootstrap
+  publishes its KEY at signal names, the zone is checked again: the same
+  instance served under its name, not removed, still the client's. One
+  that fails gets nothing sent, and a roll-key's new key, never sent, is
+  discarded. One that changes hands during a roll-key's ADD gets no
+  REMOVE: the parent then trusts both keys, as after `roll-key add`. A
+  setowner, modify or delete after the last check does not wait for the
+  parent's answer, as for a parent-first NS removal (#1226).
 - After CodeRabbit (on #1188), third round: an application's answer to
   a single-zone command it may run is checked again right before it is
   written, unless the command made its change under the hold (or under
@@ -624,7 +640,10 @@ Part B (application clients and zone scope):
   is also refused a zone file that it did not make (a primary's, or a
   persistent secondary's copy, which the first bind adopts): it may be
   an earlier zone's, whose delete could not remove it. An operator's
-  add is refused neither.
+  add is refused neither. A delete that could not remove a zone file
+  says so (`ZoneFiles`): an operator gets the `rm` command, and an
+  application, which cannot run it, that its re-add is refused until an
+  operator removes what was left (CodeRabbit on #1188).
 
 Part C (keystore for application clients):
 

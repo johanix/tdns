@@ -12,6 +12,11 @@ import (
 	"github.com/miekg/dns"
 )
 
+// PublishKeyRRs posts the KEY records of sak to the zone updater, bound to
+// zd (UpdateRequest.Instance): a publication still queued when the zone is
+// deleted and added again, or modified, does not put a key of zd's into the
+// zone served under the name then, which may not hold it. That zone
+// publishes its own key.
 func (zd *ZoneData) PublishKeyRRs(sak *Sig0ActiveKeys) error {
 	lgHandler.Debug("PublishKeyRRs: received request to publish KEY records", "zone", zd.ZoneName)
 	if zd.Options[OptDontPublishKey] {
@@ -39,6 +44,7 @@ func (zd *ZoneData) PublishKeyRRs(sak *Sig0ActiveKeys) error {
 		ZoneName:       zd.ZoneName,
 		Actions:        rrset.RRs,
 		InternalUpdate: true,
+		Instance:       zd,
 	}
 
 	return nil
@@ -205,6 +211,17 @@ func (zd *ZoneData) BootstrapSig0KeyWithParent(ctx context.Context, alg uint8) (
 }
 
 func (zd *ZoneData) bootstrapSig0KeyWithParent(ctx context.Context, alg uint8, willing []string, allowGenerate bool) (string, UpdateResult, error) {
+	return zd.bootstrapSig0KeyWithParentGated(ctx, alg, willing, allowGenerate, nil)
+}
+
+// bootstrapSig0KeyWithParentGated is bootstrapSig0KeyWithParent for an
+// application client's parentsync bootstrap: gate, the client's hold on
+// the zone, is given back once the key is in hand, before the parent is
+// looked up, and the zone is checked again before the KEY goes to the
+// signal names and right before the ceremony is sent. A nil gate does
+// nothing.
+func (zd *ZoneData) bootstrapSig0KeyWithParentGated(ctx context.Context, alg uint8, willing []string, allowGenerate bool,
+	gate *parentExchangeGate) (string, UpdateResult, error) {
 	// The zone's SIG(0) claim, held until the parent has answered: a zone
 	// delete is refused meanwhile instead of taking the key the ceremony
 	// carries, and a bootstrap is refused while a delete runs. Never waited
@@ -262,6 +279,10 @@ func (zd *ZoneData) bootstrapSig0KeyWithParent(ctx context.Context, alg uint8, w
 	}
 	pkc := sak.Keys[0]
 
+	// The rest asks the parent, and the claim alone holds the key from
+	// here: an application client's hold goes back (gate).
+	gate.release()
+
 	// 2. Get the parent DSYNC RRset
 	dsyncTarget, err := Globals.ImrEngine.LookupDSYNCTarget(ctx, zd.ZoneName, dns.TypeANY, core.SchemeUpdate)
 	if err != nil {
@@ -299,6 +320,11 @@ func (zd *ZoneData) bootstrapSig0KeyWithParent(ctx context.Context, alg uint8, w
 			UpdateResult{}, zd.noKeysForRemovedZone("BootstrapSig0KeyWithParent")
 	}
 	if method == "at-ns" {
+		// An application client's zone, removed, replaced or handed over
+		// while the parent was looked up: its KEY goes to no signal name.
+		if err := gate.check(); err != nil {
+			return fmt.Sprintf("BootstrapSig0KeyWithParent(%q): no KEY published, no KEY UPDATE sent", zd.ZoneName), UpdateResult{}, err
+		}
 		// The parent will look for this KEY at _sig0key.<child>._signal.<ns>
 		// (atNsFindings) the moment the ceremony arrives, so it has
 		// to be APPLIED, not merely queued, before the ceremony is sent; the
@@ -311,6 +337,12 @@ func (zd *ZoneData) bootstrapSig0KeyWithParent(ctx context.Context, alg uint8, w
 		}
 	}
 
+	// Right before the ceremony goes out: nothing is sent for an
+	// application client's zone that was removed, replaced or handed over
+	// while the parent was looked up or the KEY was published.
+	if err := gate.check(); err != nil {
+		return fmt.Sprintf("BootstrapSig0KeyWithParent(%q): no KEY UPDATE sent", zd.ZoneName), UpdateResult{}, err
+	}
 	return zd.sendSig0BootstrapCeremony(ctx, sak, dsyncTarget.Addresses)
 }
 
@@ -505,6 +537,17 @@ func (kdb *KeyDB) beginZoneDelete(zone string) (func(), error) {
 // rollover per zone at a time, and none while the zone is being deleted,
 // nor a delete while it runs (beginSig0Rollover, beginZoneDelete).
 func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, action string) (string, uint16, uint16, UpdateResult, error) {
+	return zd.rolloverSig0KeyWithParent(ctx, alg, action, nil)
+}
+
+// rolloverSig0KeyWithParent is RolloverSig0KeyWithParent with gate, an
+// application client's hold on the zone (parentExchangeGate): given back
+// once the rollover has its claim, before the parent is looked up, taken
+// again for the new key, and the zone checked again right before each
+// UPDATE. A new key that is never sent is discarded, as for any rollover
+// that stops before its ADD. A nil gate does nothing.
+func (zd *ZoneData) rolloverSig0KeyWithParent(ctx context.Context, alg uint8, action string,
+	gate *parentExchangeGate) (string, uint16, uint16, UpdateResult, error) {
 	release, err := zd.KeyDB.beginSig0Rollover(zd.ZoneName)
 	if err != nil {
 		return "", 0, 0, UpdateResult{}, fmt.Errorf("RolloverSig0KeyWithParent(%q): %w", zd.ZoneName, err)
@@ -515,6 +558,10 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 	if err := zd.resolveParentZone(); err != nil {
 		return "", 0, 0, UpdateResult{}, fmt.Errorf("RolloverSig0KeyWithParent(%q): %w", zd.ZoneName, err)
 	}
+
+	// The DSYNC lookup asks the network: an application client's hold
+	// goes back first (gate), and the claim keeps the zone's delete out.
+	gate.release()
 
 	// 2. Get the parent DSYNC RRset
 	dsyncTarget, err := rolloverLookupDSYNCTarget(ctx, zd.ZoneName)
@@ -535,8 +582,15 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 
 	// 3. Generate a new key, unless the zone has gone meanwhile
 	// (generateRolloverSig0Key). The key is taken from the result: a query
-	// for created keys can find an older one.
+	// for created keys can find an older one. For an application client
+	// under its hold again, checked again first: no key for a zone that
+	// was handed over or replaced while the parent was looked up.
+	unhold, err := gate.rehold()
+	if err != nil {
+		return "", 0, 0, UpdateResult{}, err
+	}
 	kpresp, err := zd.generateRolloverSig0Key(alg)
+	unhold()
 	if errors.Is(err, errRolloverZoneGone) {
 		return "", 0, 0, UpdateResult{}, fmt.Errorf("RolloverSig0KeyWithParent(%q): %w; no new key was made", zd.ZoneName, err)
 	}
@@ -578,7 +632,13 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 		return "", 0, 0, UpdateResult{}, fmt.Errorf("RolloverSig0KeyWithParent(%q) failed to sign message: %v", zd.ZoneName, err)
 	}
 
-	// 5. Send the ADD message to the parent
+	// 5. Send the ADD message to the parent, unless an application
+	// client's zone was handed over or replaced since its key was made:
+	// then the key is never sent, and goes.
+	if err := gate.check(); err != nil {
+		zd.discardRolloverKey(pkc)
+		return "", 0, 0, UpdateResult{}, err
+	}
 	rcode, ur, err := rolloverSendUpdate(ctx, m, zd.GetParent(), dsyncTarget.Addresses)
 	if err != nil {
 		// No answer, so the parent may have applied the UPDATE: keep the key.
@@ -618,7 +678,16 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 		return "", oldkeyid, newkeyid, ur, fmt.Errorf("RolloverSig0KeyWithParent(%q) failed to sign message: %v", zd.ZoneName, err)
 	}
 
-	// 7. Send the REMOVE message to the parent
+	// 7. Send the REMOVE message to the parent, unless an application
+	// client's zone was handed over or replaced during the ADD. The
+	// parent then trusts both keys, the old one stays active here, and
+	// the new one stays created, as after "roll-key add": the zone's new
+	// owner finishes or undoes the roll. Only the log names the keys.
+	if err := gate.check(); err != nil {
+		lgHandler.Warn("RolloverSig0KeyWithParent: zone handed over or replaced during the ADD; REMOVE not sent; the parent trusts both keys",
+			"zone", zd.ZoneName, "newKeyid", newkeyid, "oldKeyid", oldkeyid, "err", err)
+		return "", 0, 0, ur, err
+	}
 	rcode, ur, err = rolloverSendUpdate(ctx, m, zd.GetParent(), dsyncTarget.Addresses)
 	if err != nil {
 		// No answer, so the parent may have dropped the old key: then it

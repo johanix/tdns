@@ -1318,10 +1318,6 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 	// Before Zones.Set and the persist below, which writes it.
 	zd.setApiOwner(inputApiOwner(in.ApiOwner))
 	zd.setOutboundLocked(outbound) // zd is still private to this goroutine
-	if normMsg != "" {
-		lg.Warn("zone option normalization", "zone", name, "detail", normMsg)
-		zd.SetError(ConfigWarning, "%s", normMsg)
-	}
 
 	// A persisted copy is adopted at the first bind
 	// (adoptPersistedCopyAtFirstBind): one that this add did not write is
@@ -1352,6 +1348,16 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 		zd.leaveZones(name)
 		rollbackKey()
 		return "", fmt.Errorf("failed to persist dynamic zone %s: %w", name, err)
+	}
+
+	// The normalization warning only now that the zone is registered and
+	// persisted: SetError registers a zone that is not in Zones yet
+	// (republishLocked), and one set before a refusal above, or before a
+	// failed key commit, left a zone that was never persisted or served,
+	// and whose name a retry found taken.
+	if normMsg != "" {
+		lg.Warn("zone option normalization", "zone", name, "detail", normMsg)
+		zd.SetError(ConfigWarning, "%s", normMsg)
 	}
 
 	// Partial resolution: the zone is served from the addresses that resolved,
@@ -1414,6 +1420,10 @@ var testHookRemovalLocking func()
 // keys and right before it takes templateApplyMu. Tests only.
 var testHookAddLocking func()
 
+// testHookLeaveZonesLocking, when set, runs in leaveZones under zd.mu, right
+// before it takes zoneFileMu. Tests only.
+var testHookLeaveZonesLocking func()
+
 // leaveZones takes zd out of Zones for good (zd.removed): a refresh or
 // anything else that still holds zd and changes its errors later must not
 // put it back (republishLocked). Under zd.mu, which republishLocked holds
@@ -1429,6 +1439,9 @@ var testHookAddLocking func()
 func (zd *ZoneData) leaveZones(name string) {
 	zd.mu.Lock()
 	defer zd.mu.Unlock()
+	if testHookLeaveZonesLocking != nil {
+		testHookLeaveZonesLocking()
+	}
 	zd.zoneFileMu.Lock()
 	defer zd.zoneFileMu.Unlock()
 	Zones.Remove(name)
@@ -1626,7 +1639,7 @@ func (conf *Config) RemoveDynamicZoneFor(app, name string, keepKeys bool) (*Zone
 			conf.refreshConfiguredZoneNames(staticZoneNames)
 			lg.Error("zone delete: the zone is out of the dynamic config, but the removal is not on disk; its keys were kept",
 				"zone", name, "error", err)
-			r := &ZoneRemoval{Zone: name, KeepKeys: keepKeys, NotSynced: err.Error()}
+			r := &ZoneRemoval{Zone: name, KeepKeys: keepKeys, NotSynced: err.Error(), forApp: app != ""}
 			// The zone files kept, which the report says to remove with
 			// the keys: one left behind is loaded by a later add of the
 			// name.
@@ -1655,15 +1668,22 @@ func (conf *Config) RemoveDynamicZoneFor(app, name string, keepKeys bool) (*Zone
 	confMu.RUnlock()
 	conf.refreshConfiguredZoneNames(staticZoneNames)
 
-	// Best-effort remove the persisted zone files.
+	// Best-effort remove the persisted zone files. One that stays is
+	// reported (ZoneFiles): a later add of the name loads it, and an
+	// application's add of the name is refused for it.
+	var kept []string
 	for _, zoneFilePath := range conf.dynamicZoneFiles(name, zd) {
 		if err := os.Remove(zoneFilePath); err != nil && !os.IsNotExist(err) {
 			lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zoneFilePath, "error", err)
+			kept = append(kept, zoneFilePath)
 		}
 	}
 	conf.dropZoneRefreshState(name)
 
-	return conf.removeZoneKeys(name, keepKeys), nil
+	r := conf.removeZoneKeys(name, keepKeys)
+	r.ZoneFiles = kept
+	r.forApp = app != ""
+	return r, nil
 }
 
 // dropZoneRefreshState drops a deleted zone's refresh confirmation. Not

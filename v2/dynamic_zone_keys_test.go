@@ -618,18 +618,28 @@ func TestAnErrorChangeOnAReplacedZoneDoesNotOutliveTheDelete(t *testing.T) {
 		zd, _ := Zones.Get(name)
 		return zd
 	}
+	// Each queues its refresh before it returns, and nothing takes it off
+	// the buffered queue but this.
+	refreshQueued := func(op string) {
+		t.Helper()
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("the %s returned without queueing a refresh", op)
+		}
+	}
 
 	if _, err := conf.ProvisionDynamicZone(context.Background(),
 		DynamicZoneInput{Name: name, Type: Secondary, Primaries: upstream("192.0.2.1:53")}, true); err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	<-ch
+	refreshQueued("add")
 	first := live()
 	if _, err := conf.ModifyDynamicZone(context.Background(),
 		DynamicZoneInput{Name: name, Type: Secondary, Primaries: upstream("192.0.2.9:53")}); err != nil {
 		t.Fatalf("modify: %v", err)
 	}
-	<-ch
+	refreshQueued("modify")
 	second := live()
 	if second == first {
 		t.Fatal("the modify did not replace the ZoneData")
@@ -917,7 +927,6 @@ func TestFirstKeysAreMadeWhileTheRolloverLockIsHeld(t *testing.T) {
 	_, zd, kdb := signingZoneToDelete(t, name)
 	lock := AcquireRolloverLock(name)
 	lock.Lock()
-	defer lock.Unlock()
 
 	done := make(chan error, 1)
 	go func() {
@@ -928,11 +937,20 @@ func TestFirstKeysAreMadeWhileTheRolloverLockIsHeld(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
+		lock.Unlock()
 		if err != nil {
 			t.Fatalf("EnsureActiveDnssecKeys: %v", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("EnsureActiveDnssecKeys blocked on the rollover lock")
+		// Released, and the worker waited for, before the test fails: its
+		// cleanup closes the KeyDB the worker would go on with.
+		lock.Unlock()
+		select {
+		case <-done:
+			t.Fatal("EnsureActiveDnssecKeys blocked on the rollover lock")
+		case <-time.After(10 * time.Second):
+			t.Fatal("EnsureActiveDnssecKeys blocked, and still did with the rollover lock released")
+		}
 	}
 	if n := dnssecKeyCount(t, kdb, name); n != 2 {
 		t.Errorf("%d DNSSEC keys made, want a KSK and a ZSK", n)
@@ -1454,5 +1472,97 @@ func TestASig0BootstrapThatCannotReadTheActiveKeyMakesNone(t *testing.T) {
 	}
 	if n := countRows(t, kdb, "Sig0KeyStore", "zonename", name); n != 1 {
 		t.Errorf("%d SIG(0) keys, want only the unreadable one", n)
+	}
+}
+
+// A KEY publication still queued when its zone is deleted and added again
+// does not land in the zone served under the name then, which does not
+// hold the key. It is bound to the instance it was made for: the updater
+// checks that when it looks the zone up, and again under zd.mu before the
+// stage. A publication made for the zone served lands (CodeRabbit on
+// #1188, delegation_sync.go:423).
+func TestAQueuedKeyPublicationGoesToItsOwnZoneInstanceOnly(t *testing.T) {
+	const name = "keypub.example."
+	zonestr := name + "\t3600\tIN\tSOA\tns." + name + " hostmaster." + name + " 1 7200 1800 604800 7200\n" +
+		name + "\t3600\tIN\tNS\tns." + name + "\n"
+	kdb := newTestKeyDB(t)
+	q := make(chan UpdateRequest, 4)
+	kdb.UpdateQ = q
+	instance := func() *ZoneData {
+		zd := testZone(t, name, zonestr)
+		zd.KeyDB = kdb
+		zd.ZoneType = Primary
+		return zd
+	}
+	old, repl := instance(), instance()
+	registerZones(t, old)
+	generateSig0Key(t, kdb, name, Sig0StateActive)
+	sak, err := kdb.GetSig0Keys(name, Sig0StateActive)
+	if err != nil || len(sak.Keys) != 1 {
+		t.Fatalf("the active SIG(0) key: %v, %v", sak, err)
+	}
+	queued := func(zd *ZoneData) UpdateRequest {
+		t.Helper()
+		if err := zd.PublishKeyRRs(sak); err != nil {
+			t.Fatalf("PublishKeyRRs: %v", err)
+		}
+		select {
+		case ur := <-q:
+			ur.Resp = make(chan ZoneUpdateResult, 1)
+			return ur
+		default:
+			t.Fatal("PublishKeyRRs queued no update")
+			return UpdateRequest{}
+		}
+	}
+	answer := func(ur UpdateRequest) ZoneUpdateResult {
+		t.Helper()
+		select {
+		case res := <-ur.Resp:
+			return res
+		case <-time.After(5 * time.Second):
+			t.Fatal("the updater did not answer the publication")
+			return ZoneUpdateResult{}
+		}
+	}
+	hasKey := func(zd *ZoneData) bool {
+		t.Helper()
+		owner, err := zd.GetOwner(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owner == nil {
+			return false
+		}
+		_, ok := owner.RRtypes.Get(dns.TypeKEY)
+		return ok
+	}
+
+	// Made for old, which is deleted, and the name added again, before the
+	// updater takes it.
+	ur := queued(old)
+	old.leaveZones(name)
+	Zones.Set(name, repl)
+	kdb.applyUpdate(context.Background(), ur)
+	if res := answer(ur); res.Applied || !errors.Is(res.Err, errUpdateInstanceGone) {
+		t.Errorf("the publication made for the deleted zone was answered %+v, want it refused", res)
+	}
+	if hasKey(repl) {
+		t.Error("the publication made for the deleted zone put its key in the zone added since")
+	}
+
+	// Looked up before the delete and staged after it: refused under zd.mu.
+	if _, err := old.ApplyZoneUpdateToZoneData(ur, kdb); !errors.Is(err, errUpdateInstanceGone) {
+		t.Errorf("the publication staged after its zone was deleted returned %v, want it refused", err)
+	}
+
+	// The zone served now has its own publication applied.
+	ur = queued(repl)
+	kdb.applyUpdate(context.Background(), ur)
+	if res := answer(ur); !res.Applied || res.Err != nil {
+		t.Errorf("the publication made for the zone served was answered %+v, want it applied", res)
+	}
+	if !hasKey(repl) {
+		t.Error("the publication made for the zone served did not put its key in the zone")
 	}
 }

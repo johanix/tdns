@@ -244,6 +244,11 @@ func (conf *Config) SetZoneApiOwner(name, owner string) (msg string, warnings []
 	}
 	err = conf.persistApiOwner(zd, owner)
 	notSynced := errors.Is(err, errDynamicConfigNotSynced)
+	if err == nil || notSynced {
+		// The new owner is in force, and a catalog zone's members have
+		// it too: their updates checked for the old one go first.
+		drainCatalogMemberUpdates(name)
+	}
 	switch {
 	case notSynced:
 		// In place, only not synced: the file names the new owner, so it
@@ -299,6 +304,8 @@ var apiOwnerNotSynced = map[string]string{}
 // its last ownership check (appUpdateTargetRefusalLocked) until it is
 // staged and published: an update the old owner was checked for is done
 // before the new owner is in force, and one checked later is refused.
+// A catalog zone's members hold their own zd.mu for theirs: setowner
+// waits for those once this returns (drainCatalogMemberUpdates).
 // zd.mu is taken before dynamicConfigMutex, as a catalog command's
 // regenerateCatalogZone and its publisher's persist take them; nothing
 // done under dynamicConfigMutex takes a zone's lock (the snapshot of the
@@ -313,6 +320,33 @@ func (conf *Config) persistApiOwner(zd *ZoneData, owner string) error {
 		zd.setApiOwner(owner)
 	}
 	return err
+}
+
+// drainCatalogMemberUpdates waits for the members of the catalog zone
+// name, which has just been given a new API owner, to finish what they
+// hold zd.mu for: each served member's zd.mu is taken and given back in
+// turn. A member takes its owner from its catalog zone, and an
+// application's update of a member checks that owner under the member's
+// zd.mu and publishes in the same hold (appUpdateTargetRefusalLocked):
+// persistApiOwner takes only the catalog zone's zd.mu. So an update
+// checked for the old owner has published once this returns, and one
+// checked later is refused, as for a zone's own updates.
+//
+// The caller holds templateApplyMu, and no zone's zd.mu: one member's
+// lock at a time, never two, and never with the catalog zone's.
+func drainCatalogMemberUpdates(name string) {
+	var members []*ZoneData
+	for item := range Zones.IterBuffered() {
+		zd := item.Val
+		if zd != nil && zd.SourceCatalog != "" && !zd.fromStaticConfig.Load() && core.EqualNames(zd.SourceCatalog, name) {
+			members = append(members, zd)
+		}
+	}
+	for _, m := range members {
+		// Empty on purpose: what it waits for is the update that holds it.
+		m.mu.Lock()
+		m.mu.Unlock()
+	}
 }
 
 // apiOwnerClientWarnings warns when owner names a certificate client the

@@ -1336,7 +1336,8 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 		defer func() {
 			// inquire and status read the zone's keys and key states by
 			// its name (appAnswerRefusal); bootstrap and roll-key are
-			// checked under appZoneHold.
+			// checked under appZoneHold and again right before each send
+			// to the parent (parentExchangeGate).
 			selfChecked := req.Command == "bootstrap" || req.Command == "roll-key"
 			if err := appAnswerRefusal(AppClientOf(r.Context()), req.Zone, zd, selfChecked); err != nil {
 				resp = ZoneParentSyncResponse{AppName: resp.AppName, Time: resp.Time, Zone: resp.Zone,
@@ -1388,17 +1389,19 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 
 		// bootstrap and roll-key change the zone's SIG(0) keys, here and
 		// at the parent: for an application client, its ownership is
-		// checked again under templateApplyMu and held until the parent
-		// has answered (appZoneHold). They wait for the parent and the
-		// zone updater, neither of which takes templateApplyMu.
+		// checked again under templateApplyMu (appZoneHold), held through
+		// the SIG(0) claim and the key, given back before the parent is
+		// looked up, and checked again right before each send to the
+		// parent (parentExchangeGate). Operators get a nil gate.
+		var gate *parentExchangeGate
 		if req.Command == "bootstrap" || req.Command == "roll-key" {
-			unlock, err := appZoneHold(AppClientOf(r.Context()), req.Zone, zd)
+			gate, err = appParentExchangeGate(AppClientOf(r.Context()), req.Zone, zd)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
 				return
 			}
-			defer unlock()
+			defer gate.release()
 		}
 
 		switch req.Command {
@@ -1414,7 +1417,8 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 		case "bootstrap":
 			switch req.Scheme {
 			case "update":
-				resp.Msg, resp.UpdateResult, err = zd.BootstrapSig0KeyWithParent(ctx, req.Algorithm)
+				resp.Msg, resp.UpdateResult, err = zd.bootstrapSig0KeyWithParentGated(ctx, req.Algorithm,
+					zd.zoneChildBootstrapMethods(), true, gate)
 				if err != nil {
 					resp.Error = true
 					resp.ErrorMsg = err.Error()
@@ -1443,7 +1447,7 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 				resp.ErrorMsg = fmt.Sprintf("unknown roll-key action %q (valid: complete, add, remove, update-local)", req.Action)
 				return
 			}
-			resp.Msg, resp.OldKeyID, resp.NewKeyID, resp.UpdateResult, err = zd.RolloverSig0KeyWithParent(ctx, req.Algorithm, req.Action)
+			resp.Msg, resp.OldKeyID, resp.NewKeyID, resp.UpdateResult, err = zd.rolloverSig0KeyWithParent(ctx, req.Algorithm, req.Action, gate)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()

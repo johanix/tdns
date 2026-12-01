@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"sync"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -551,6 +552,87 @@ func appZoneHold(app, name string, zd *ZoneData) (unlock func(), err error) {
 	}
 	return templateApplyMu.Unlock, nil
 }
+
+// parentExchangeGate is an application client's hold on its zone through
+// a parentsync bootstrap or roll-key (appParentExchangeGate). The handler
+// takes it as appZoneHold; the command gives it back before its first
+// exchange with the parent, takes it again for a local step that needs it
+// (rehold), and checks the zone again right before each send (check).
+// The DSYNC and SVCB lookups and the UPDATEs can each take a network
+// timeout, and zone add, modify, delete and setowner, the catalog
+// commands and a reload all wait for templateApplyMu.
+//
+// A nil gate, for every other caller, holds nothing and checks nothing.
+//
+// The send itself is not ordered with a setowner, modify or delete: one
+// that comes after the last check does not wait for the parent's answer,
+// as for a delegation sync (appSyncRecheck) and a parent-first NS removal
+// (#1226).
+type parentExchangeGate struct {
+	once    sync.Once
+	unhold  func()
+	hold    func() (unlock func(), err error)
+	recheck func() error
+}
+
+// appParentExchangeGate is, for an application client, appZoneHold of zd,
+// the zone the handler resolved for name, as a parentExchangeGate. For any
+// other caller it is nil, and takes and refuses nothing.
+func appParentExchangeGate(app, name string, zd *ZoneData) (*parentExchangeGate, error) {
+	if app == "" {
+		return nil, nil
+	}
+	unlock, err := appZoneHold(app, name, zd)
+	if err != nil {
+		return nil, err
+	}
+	return &parentExchangeGate{
+		unhold: unlock,
+		hold:   func() (func(), error) { return appZoneHold(app, name, zd) },
+		recheck: func() error {
+			return appZoneRecheck(app, name, zd, "the parent was looked up")
+		},
+	}, nil
+}
+
+// release gives the handler's hold back, once; the handler calls it again
+// when it returns, for a command that ended before it got that far.
+func (g *parentExchangeGate) release() {
+	if g == nil {
+		return
+	}
+	g.once.Do(func() {
+		g.unhold()
+		if testHookParentExchangeReleased != nil {
+			testHookParentExchangeReleased()
+		}
+	})
+}
+
+// rehold takes templateApplyMu again, with the zone checked again under
+// it (appZoneHold), for a local step after release: a roll-key's new key.
+// The caller calls unlock when the step is done.
+func (g *parentExchangeGate) rehold() (unlock func(), err error) {
+	if g == nil {
+		return func() {}, nil
+	}
+	return g.hold()
+}
+
+// check is the zone checked again right before a send to the parent
+// (appZoneRecheck): nothing is sent for a zone that was removed, replaced
+// or handed over once the hold was given back.
+func (g *parentExchangeGate) check() error {
+	if g == nil {
+		return nil
+	}
+	return g.recheck()
+}
+
+// testHookParentExchangeReleased, when set, runs right after an
+// application client's parentsync bootstrap or roll-key has given its
+// hold back (parentExchangeGate.release). Tests only.
+var testHookParentExchangeReleased func()
 
 // appHeldZoneCommands are the /zone commands that change a zone, or what is
 // stored about it, and do so in the handler: for an application client
