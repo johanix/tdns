@@ -24,7 +24,8 @@ import (
 
 // revalidate-ns: after a referral, revalidateReferralNS asks the zone's own
 // servers for its NS RRset, validates the answer and caches it as an answer
-// with its verdict. A reply that is not an answer leaves the cache as it was.
+// with its verdict. A reply that is not an answer moves on to the next
+// server; when none answers, the cache is left as it was.
 //
 // The double serves each zone below revalParent by the zone's first label:
 //
@@ -346,6 +347,156 @@ func TestRevalidateNSAsksAtMostMaxServers(t *testing.T) {
 	}
 	if e := imr.Cache.Peek(zone, dns.TypeNS); e == nil || e.Context != cache.ContextReferral {
 		t.Errorf("<%s, NS> after no answer: %+v; want the referral's NS RRset", zone, e)
+	}
+}
+
+// startLameDouble answers every question with what lame makes of the reply,
+// and counts the questions.
+func startLameDouble(t *testing.T, lame func(m *dns.Msg)) (int, *atomic.Int32) {
+	t.Helper()
+	var asked atomic.Int32
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+		asked.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		lame(m)
+		_ = w.WriteMsg(m)
+	})
+	return port, &asked
+}
+
+// A lame server's reply is no answer, and the next address is asked. Handed
+// every address at once, AuthDNSQuery ended at the first NOERROR without an
+// answer, and the good server behind a lame one was never asked: the referral
+// stayed, decided by the order the addresses came in.
+func TestRevalidateNSTriesTheNextServerAfterALameReply(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		aa   bool
+		ns   []dns.RR
+	}{
+		{"upward referral", false, []dns.RR{mustRR(t, ". 518400 IN NS a.root-servers.net.")}},
+		{"empty NOERROR", false, nil},
+		{"parent SOA NODATA", true, []dns.RR{mustRR(t, revalParent+" 60 IN SOA ns."+revalParent+" hostmaster."+revalParent+" 1 3600 600 86400 60")}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			imr := revalImr(t)
+			good := startRevalDouble(t, imr)
+			lamePort, lameAsked := startLameDouble(t, func(m *dns.Msg) { m.Authoritative, m.Ns = c.aa, c.ns })
+			zone := revalZone("unsigned")
+			seedRevalReferral(t, imr, zone)
+			// One server, the lame address first: the order is the one the
+			// addresses are asked in.
+			srv := cache.NewAuthServer(revalNS1)
+			srv.SetAddrs([]string{
+				net.JoinHostPort("127.0.0.1", strconv.Itoa(lamePort)),
+				net.JoinHostPort("127.0.0.1", strconv.Itoa(good.port)),
+			})
+
+			imr.revalidateReferralNS(context.Background(), zone, map[string]*cache.AuthServer{cache.ServerKey(revalNS1): srv})
+
+			e := imr.Cache.Peek(zone, dns.TypeNS)
+			if e == nil || e.Context != cache.ContextAnswer || e.State != cache.ValidationStateNone {
+				t.Errorf("<%s, NS> after a lame reply and a good one: %+v; want the answer, %s", zone, e,
+					cache.ValidationStateToString[cache.ValidationStateNone])
+			}
+			if n := lameAsked.Load(); n != 1 {
+				t.Errorf("the lame server was asked %d times, want 1", n)
+			}
+			if n := good.asked.Load(); n != 1 {
+				t.Errorf("the good server was asked %d times, want 1", n)
+			}
+		})
+	}
+}
+
+// The first address that answers ends the run: a lame address after it is not
+// asked, and cannot take the place of the answer already received.
+func TestRevalidateNSStopsAtTheFirstAnswer(t *testing.T) {
+	imr := revalImr(t)
+	good := startRevalDouble(t, imr)
+	lamePort, lameAsked := startLameDouble(t, func(m *dns.Msg) { m.Authoritative, m.Ns = false, nil })
+	zone := revalZone("unsigned")
+	seedRevalReferral(t, imr, zone)
+	srv := cache.NewAuthServer(revalNS1)
+	srv.SetAddrs([]string{
+		net.JoinHostPort("127.0.0.1", strconv.Itoa(good.port)),
+		net.JoinHostPort("127.0.0.1", strconv.Itoa(lamePort)),
+	})
+
+	imr.revalidateReferralNS(context.Background(), zone, map[string]*cache.AuthServer{cache.ServerKey(revalNS1): srv})
+
+	e := imr.Cache.Peek(zone, dns.TypeNS)
+	if e == nil || e.Context != cache.ContextAnswer || e.State != cache.ValidationStateNone {
+		t.Errorf("<%s, NS> after a good reply: %+v; want the answer, %s", zone, e,
+			cache.ValidationStateToString[cache.ValidationStateNone])
+	}
+	if n := good.asked.Load(); n != 1 {
+		t.Errorf("the good server was asked %d times, want 1", n)
+	}
+	if n := lameAsked.Load(); n != 0 {
+		t.Errorf("the lame server after it was asked %d times, want 0", n)
+	}
+}
+
+// An answer cached while the NS RRset is fetched, a foreground query's with
+// its own verdict, stays: the revalidation's answer is no fresher, and must
+// not put its verdict in place of the foreground's. An answer that has
+// expired by then is replaced. Set overwrote whatever had been stored since
+// the check made before the fetch.
+func TestRevalidateNSKeepsAnAnswerCachedDuringTheFetch(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		expired bool
+	}{
+		{"live answer", false},
+		{"expired answer", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			imr := revalImr(t)
+			zone := revalZone("unsigned")
+			marker := []dns.RR{mustRR(t, zone+" 300 IN NS ns9.out.test.")}
+			answer := revalNSRRs(t, zone)
+			port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+				// The foreground's answer is stored before the reply is
+				// sent: it lands while the revalidation waits for it.
+				imr.Cache.Set(zone, dns.TypeNS, &cache.CachedRRset{
+					Name: zone, RRtype: dns.TypeNS, Rcode: uint8(dns.RcodeSuccess),
+					RRset:   &core.RRset{Name: zone, Class: dns.ClassINET, RRtype: dns.TypeNS, RRs: marker},
+					Context: cache.ContextAnswer, State: cache.ValidationStateSecure,
+				})
+				if c.expired {
+					// Set computes the expiry from the TTLs; the entry is
+					// written again through the raw key to expire it.
+					e := imr.Cache.Peek(zone, dns.TypeNS)
+					e.Expiration = cache.Now().Add(-time.Minute)
+					imr.Cache.RRsets.Set(fmt.Sprintf("%s::%d", core.CanonicalizeName(zone), dns.TypeNS), *e)
+				}
+				m := new(dns.Msg)
+				m.SetReply(r)
+				m.Authoritative = true
+				m.Answer = answer
+				_ = w.WriteMsg(m)
+			})
+			seedRevalReferral(t, imr, zone)
+
+			imr.revalidateReferralNS(context.Background(), zone, revalServerMap(port))
+
+			e := imr.Cache.Peek(zone, dns.TypeNS)
+			if e == nil || e.RRset == nil {
+				t.Fatalf("<%s, NS> not cached", zone)
+			}
+			isMarker := len(e.RRset.RRs) == 1 && e.State == cache.ValidationStateSecure
+			if c.expired {
+				if isMarker || e.Context != cache.ContextAnswer || len(e.RRset.RRs) != 2 {
+					t.Errorf("<%s, NS> after the fetch, the answer stored meanwhile expired: %+v; want the fetched answer", zone, e)
+				}
+				return
+			}
+			if !isMarker || e.Context != cache.ContextAnswer {
+				t.Errorf("<%s, NS> after the fetch: %+v; want the Secure answer stored meanwhile", zone, e)
+			}
+		})
 	}
 }
 

@@ -586,14 +586,10 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 
 // noKeyMatchesDS stores zone's DNSKEY RRset as Bogus with EDE 9 (RFC 8914:
 // DNSKEY Missing), where the RRsets it signs find it (lookupDnskeyEDE), and
-// returns Bogus.
+// returns Bogus. The state and the EDE are stored in one write
+// (markRRsetBogus).
 func (rrcache *RRsetCacheT) noKeyMatchesDS(zone string, rrset *core.RRset) ValidationState {
-	rrcache.MarkRRsetBogus(zone, dns.TypeDNSKEY, rrset, true)
-	if cached := rrcache.Get(zone, dns.TypeDNSKEY); cached != nil {
-		cached.EDECode = 9
-		cached.EDEText = fmt.Sprintf("No DNSKEY matches DS RRs of %s", zone)
-		rrcache.Set(zone, dns.TypeDNSKEY, cached)
-	}
+	rrcache.markRRsetBogus(zone, dns.TypeDNSKEY, rrset, true, 9, fmt.Sprintf("No DNSKEY matches DS RRs of %s", zone))
 	return ValidationStateBogus
 }
 

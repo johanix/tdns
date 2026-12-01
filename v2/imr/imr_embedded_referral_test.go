@@ -167,7 +167,9 @@ func TestAnEmbeddedReferralBackToTheParentEnds(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Errorf("the lookup ran until the deadline: %v", err)
 	}
-	if n := dsQuestions.Load(); n > 2 {
-		t.Errorf("the parent was asked for the DS %d times, want at most 2", n)
+	// At least once: a lookup that fails before it reaches the parent passes
+	// the checks above too, and would show nothing about the referral loop.
+	if n := dsQuestions.Load(); n < 1 || n > 2 {
+		t.Errorf("the parent was asked for the DS %d times, want 1 or 2", n)
 	}
 }

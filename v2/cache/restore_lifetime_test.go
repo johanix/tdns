@@ -66,8 +66,8 @@ func TestTheEDEStampOnABogusDNSKEYRRsetKeepsItsExpiry(t *testing.T) {
 	}
 	validate()
 	first := rrcache.Peek(zone, dns.TypeDNSKEY)
-	if first == nil || first.EDECode != 9 {
-		t.Fatalf("the DNSKEY RRset is not cached with EDE 9: %+v", first)
+	if first == nil || first.State != ValidationStateBogus || first.EDECode != 9 {
+		t.Fatalf("the DNSKEY RRset is not cached Bogus with EDE 9: %+v", first)
 	}
 
 	writeFaketime(t, path, faketime2010.Add(200*time.Second))

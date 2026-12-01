@@ -3538,9 +3538,10 @@ func cloneServerMap(src map[string]*cache.AuthServer) map[string]*cache.AuthServ
 // revalidateReferralNS asks the zone's own servers for its NS RRset (the
 // static AuthDNSQuery: Do53, RD=0, TC to TCP, the reply's question checked),
 // validates the answer and caches it as an answer with its verdict, then
-// revalidates the in-bailiwick glue. Nothing is cached before the verdict, and
-// a reply that is not an answer (a lame server's NODATA or referral) leaves
-// the cache as it was.
+// revalidates the in-bailiwick glue. Nothing is cached before the verdict. A
+// reply that is not an answer (a lame server's NODATA or referral) moves on to
+// the next server, and when none answers the cache is left as it was. An
+// answer cached meanwhile is not overwritten.
 func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serverMap map[string]*cache.AuthServer) {
 	if imr.Cache == nil || imr.Options[OptRevalidateNS] != "true" || zonename == "" || len(serverMap) == 0 {
 		return
@@ -3557,17 +3558,29 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 		addrs = addrs[:maxNSRevalidateServers]
 	}
 
-	select {
-	case <-ctx.Done():
-		return
-	default:
-	}
-
-	rrset, rcode, err := AuthDNSQuery(zonename, imr.Cache.Logger, addrs, dns.TypeNS, imr.Cache.Verbose)
-	if err != nil || rrset == nil || len(rrset.RRs) == 0 {
-		if imr.Cache.Debug && err != nil {
-			imr.lgDns().Error("NS revalidation for failed", "zonename", zonename, "failed", err)
+	// The addresses are asked one at a time. AuthDNSQuery ends at the first
+	// NOERROR reply without an answer, so handed them all, one lame server's
+	// NODATA or referral ended the revalidation with the others never asked.
+	// A zone's apex always has an NS RRset: from a server of the zone, a reply
+	// without one means that server is lame or broken, and the next is asked.
+	var rrset *core.RRset
+	var rcode int
+	var err error
+	for _, addr := range addrs {
+		select {
+		case <-ctx.Done():
+			return
+		default:
 		}
+		rrset, rcode, err = AuthDNSQuery(zonename, imr.Cache.Logger, []string{addr}, dns.TypeNS, imr.Cache.Verbose)
+		if err == nil && rrset != nil && len(rrset.RRs) > 0 {
+			break
+		}
+		if imr.Cache.Debug && err != nil {
+			imr.lgDns().Error("NS revalidation failed", "zonename", zonename, "server", addr, "failed", err)
+		}
+	}
+	if err != nil || rrset == nil || len(rrset.RRs) == 0 {
 		return
 	}
 	rrset.Name = zonename
@@ -3581,8 +3594,13 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 		}
 	}
 
+	// An answer cached while the NS RRset was fetched and validated (a
+	// foreground query's, with its own verdict) stays. The Get at the top was
+	// made before the fetch; SetUnless decides again under the write's lock.
+	// keep sees expired entries too, which Get does not hand out, so an
+	// expired answer is replaced.
 	if err == nil {
-		imr.Cache.Set(zonename, dns.TypeNS, &cache.CachedRRset{
+		imr.Cache.SetUnless(zonename, dns.TypeNS, &cache.CachedRRset{
 			Name:       zonename,
 			RRtype:     dns.TypeNS,
 			Rcode:      uint8(rcode),
@@ -3591,6 +3609,8 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 			State:      vstate,
 			Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
 			Transport:  core.TransportDo53, // revalidateReferralNS - default to Do53
+		}, func(stored cache.CachedRRset) bool {
+			return stored.Context == cache.ContextAnswer && stored.Expiration.After(cache.Now())
 		})
 	}
 

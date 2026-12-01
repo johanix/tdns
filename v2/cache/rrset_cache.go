@@ -1058,7 +1058,10 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 
 // SeedFromHints seeds the cache from the root hints, and returns a COPY of the
 // root server map it publishes under ".", for the live ". NS" query that
-// priming sends next. The query writes into the server map it is given
+// priming sends next. With a configured "." stub nothing is published under
+// ".": the stub keeps its servers (keepsServerMap), and the copy returned is
+// of the hints' servers, which the priming query asks. It is not the root
+// delegation that lookups use. The query writes into the server map it is given
 // (resolved NS addresses in, expired entries out); handed the stored map, it
 // would edit the published root delegation in place -- the one thing the
 // ServerMap invariant forbids, at the one moment every later lookup depends
@@ -1209,12 +1212,20 @@ func (rrcache *RRsetCacheT) ClearNSRevalidation(zone string) {
 }
 
 func (rrcache *RRsetCacheT) MarkRRsetBogus(qname string, qtype uint16, rrset *core.RRset, dnssecOK bool) (uint16, string) {
+	return rrcache.markRRsetBogus(qname, qtype, rrset, dnssecOK, 0, "")
+}
+
+// markRRsetBogus is MarkRRsetBogus with an EDE the caller gives. A caller's
+// EDE wins over the one lookupDnskeyEDE would find, and is stored in the same
+// write as the Bogus state. Stamped on afterwards, with a Get and a Set of its
+// own, it could land on an entry another writer had stored in between, or put
+// the older copy back over one.
+func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *core.RRset, dnssecOK bool,
+	edeCode uint16, edeText string) (uint16, string) {
 	if rrcache == nil || qname == "" {
 		return 0, ""
 	}
-	var edeCode uint16
-	var edeText string
-	if dnssecOK {
+	if edeCode == 0 && dnssecOK {
 		// Skip lookupDnskeyEDE when storing a DNSKEY RRset that signs itself (same zone).
 		// In this case, we're storing the DNSKEY RRset itself with EDE info, so looking up
 		// the signer's DNSKEY would be circular and wouldn't find the EDE info we're about to store.
