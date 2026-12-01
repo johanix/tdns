@@ -397,7 +397,7 @@ func TestAnExplicitSyncClearsTheMarkOnlyWhenTheParentHoldsItAll(t *testing.T) {
 		sent := false
 		run := func() DelegationSyncStatus {
 			return zd.runExplicitSyncWith(
-				func() (DelegationSyncStatus, error) { return c.analysis, nil },
+				func() (DelegationSyncStatus, error) { return c.analysis, nil }, nil,
 				func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
 					sent = true
 					return "sent", dns.RcodeSuccess, UpdateResult{}, c.scheme, c.sendErr
@@ -431,7 +431,7 @@ func TestAnExplicitSyncClearsTheMarkOnlyWhenTheParentHoldsItAll(t *testing.T) {
 		Response: make(chan DelegationSyncStatus, 1)}
 	done := handleExplicitSyncWith(context.Background(), nil, q, asked, func() DelegationSyncStatus {
 		return zd.runExplicitSyncWith(
-			func() (DelegationSyncStatus, error) { return differs, nil },
+			func() (DelegationSyncStatus, error) { return differs, nil }, nil,
 			func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
 				return "", dns.RcodeServerFailure, UpdateResult{}, "", errors.New("refused")
 			})

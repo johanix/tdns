@@ -392,7 +392,13 @@ func (conf *Config) reloadApiAccess() string {
 	}
 	apps := ""
 	if st := conf.Internal.ApiAccess.load(); st != nil && len(st.AppClients) > 0 {
-		apps = fmt.Sprintf(", app-clients %s", strings.Join(st.AppClients, " "))
+		// Each name a shell word: a name may have a space in it ("batch
+		// client"), and must read apart from two names.
+		names := make([]string, len(st.AppClients))
+		for i, name := range st.AppClients {
+			names[i] = shellWord(name)
+		}
+		apps = fmt.Sprintf(", app-clients %s", strings.Join(names, " "))
 	}
 	return fmt.Sprintf(" Access file reloaded: %d client(s)%s.", len(af.Clients), apps)
 }

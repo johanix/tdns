@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -452,6 +453,29 @@ func TestAppClientZoneModify(t *testing.T) {
 	if _, ok := Zones.Get("inline-theirs.example."); ok {
 		t.Error("the refused add left its zone")
 	}
+	// Another secret gets the same refusal: the owner is checked before
+	// the secrets are compared, so the answer does not tell whether a
+	// guess matches. The client's own key, and an operator, still get
+	// the collision.
+	const otherSecret = "YWJjZGVmZ2hpamtsbW5vcA=="
+	guess := theirsInline
+	guess.TsigSecret = otherSecret
+	if resp := postZone(t, guess, &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, "TSIG key theirs. exists and is not a key of API owner cert:provisioner") {
+		t.Errorf("modify with another's key inline, another secret: %q, want the same refusal", resp.ErrorMsg)
+	}
+	guessAdd := inlineAdd
+	guessAdd.TsigSecret = otherSecret
+	if resp := postZone(t, guessAdd, &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, "TSIG key theirs. exists and is not a key of API owner cert:provisioner") {
+		t.Errorf("add with another's key inline, another secret: %q, want the same refusal", resp.ErrorMsg)
+	}
+	ownGuess := inline
+	ownGuess.TsigSecret = otherSecret
+	if resp := postZone(t, ownGuess, &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, "different secret") {
+		t.Errorf("modify with its own inline key, another secret: %q, want the collision", resp.ErrorMsg)
+	}
+	if resp := postZone(t, guess, &certCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, "different secret") {
+		t.Errorf("an operator's modify with another's key, another secret: %q, want the collision", resp.ErrorMsg)
+	}
 	if resp := postZone(t, theirsInline, &certCaller); resp.Error {
 		t.Errorf("an operator's modify with another's key inline: %s", resp.ErrorMsg)
 	}
@@ -791,6 +815,17 @@ func TestNoAppClientsNoChange(t *testing.T) {
 	}
 }
 
+// The reload's reply names each application client so that a name with a
+// space in it, which the access file takes, reads apart from two names.
+func TestReloadReplyKeepsAppClientNamesApart(t *testing.T) {
+	certs, pins := clientCerts(t, "provisioner")
+	e := newAuthEnv(t, "clients:\n  - {name: provisioner, pin: "+pins["provisioner"]+", role: read-write}\n", certs)
+	e.conf.ApiServer.AppClients = []string{"batch client", "batch", "client"}
+	if msg := e.conf.reloadApiAccess(); !strings.Contains(msg, "app-clients 'batch client' batch client.") {
+		t.Errorf("reload: %q, want the names apart", msg)
+	}
+}
+
 // app-clients goes into force with the access file, as one policy: a reload
 // whose file does not load keeps the running list and says so; one that
 // loads applies both; and a request never sees a list of one reload with a
@@ -1088,20 +1123,29 @@ func TestAppPrimaryAddRefusesAnotherOwnersInlineKey(t *testing.T) {
 	conf.Internal.KeyDB = newTestKeyDB(t)
 	conf.Internal.TsigKeyStore = NewTsigKeyStore()
 	withTestTemplates(t, map[string]ZoneConf{"dyn-test": dynPrimaryTestTemplate(t.TempDir())})
-	if _, err := conf.Internal.KeyDB.TsigKeyMgmt(conf, nil, KeystorePost{SubCommand: "add", TsigKeyname: "theirs.",
-		TsigAlgorithm: "hmac-sha256", TsigSecret: b64Secret16, Owner: "cert:other", Creator: "test"}); err != nil {
+	resp, err := conf.Internal.KeyDB.TsigKeyMgmt(conf, nil, KeystorePost{SubCommand: "add", TsigKeyname: "theirs.",
+		TsigAlgorithm: "hmac-sha256", TsigSecret: b64Secret16, Owner: "cert:other", Creator: "test"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err := conf.ProvisionDynamicZone(context.Background(), DynamicZoneInput{
-		Name: "p2.example", Type: Primary, Template: "dyn-test",
-		TsigName: "theirs.", TsigSecret: b64Secret16,
-		AppClient: "provisioner", ApiOwner: "cert:provisioner",
-	}, true)
-	if err == nil || !strings.Contains(err.Error(), "TSIG key theirs. exists and is not a key of API owner cert:provisioner") {
-		t.Errorf("an application's primary add with another's key inline: %v, want it refused", err)
+	// In the key store too, where staging compares the secrets.
+	if err := ApplyTsigCacheDelta(conf.Internal.TsigKeyStore, conf.Internal.KeyDB, resp.TsigCacheDelta); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := Zones.Get("p2.example."); ok {
-		t.Error("the refused primary add left its zone")
+	// Another secret too: the same refusal, so the answer does not tell
+	// whether a guess matches.
+	for _, secret := range []string{b64Secret16, "YWJjZGVmZ2hpamtsbW5vcA=="} {
+		_, err := conf.ProvisionDynamicZone(context.Background(), DynamicZoneInput{
+			Name: "p2.example", Type: Primary, Template: "dyn-test",
+			TsigName: "theirs.", TsigSecret: secret,
+			AppClient: "provisioner", ApiOwner: "cert:provisioner",
+		}, true)
+		if err == nil || !strings.Contains(err.Error(), "TSIG key theirs. exists and is not a key of API owner cert:provisioner") {
+			t.Errorf("an application's primary add with another's key inline, secret %s: %v, want it refused", secret, err)
+		}
+		if _, ok := Zones.Get("p2.example."); ok {
+			t.Error("the refused primary add left its zone")
+		}
 	}
 }
 
@@ -1810,10 +1854,20 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 			return resp.ErrorMsg
 		}
 	}
-	recCall := func(h http.HandlerFunc, route string, body any) func(*ApiIdentity) string {
+	// recCall is zoneCall for a handler that answers with typ's type.
+	recCall := func(h http.HandlerFunc, route string, body, typ any) func(*ApiIdentity) string {
 		return func(id *ApiIdentity) string {
-			var r struct{ ErrorMsg string }
-			_ = json.Unmarshal(postAs(t, h, "POST", route, body, id).Body.Bytes(), &r)
+			raw := postAs(t, h, "POST", route, body, id).Body.Bytes()
+			var r struct {
+				Error    bool
+				ErrorMsg string
+			}
+			_ = json.Unmarshal(raw, &r)
+			if r.Error {
+				if set := refusalPayload(t, raw, typ); len(set) > 0 {
+					t.Errorf("%s: a refusal that still carries %v: %s", route, set, raw)
+				}
+			}
 			return r.ErrorMsg
 		}
 	}
@@ -1833,13 +1887,13 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 		{"zone journal status", zoneCall(ZonePost{Command: "journal", SubCommand: "status"})},
 		{"zone journal list", zoneCall(ZonePost{Command: "journal", SubCommand: "list"})},
 		{"parentsync status", recCall(APIzoneParentSyncWith(context.Background(), app, nil, Conf.Internal.KeyDB, nil),
-			"/api/v1/zone/parentsync", ZoneParentSyncPost{Command: "status", Zone: zd.ZoneName})},
+			"/api/v1/zone/parentsync", ZoneParentSyncPost{Command: "status", Zone: zd.ZoneName}, ZoneParentSyncResponse{})},
 		{"parentsync inquire", recCall(APIzoneParentSyncWith(context.Background(), app, nil, Conf.Internal.KeyDB, nil),
-			"/api/v1/zone/parentsync", ZoneParentSyncPost{Command: "inquire", Zone: zd.ZoneName})},
+			"/api/v1/zone/parentsync", ZoneParentSyncPost{Command: "inquire", Zone: zd.ZoneName}, ZoneParentSyncResponse{})},
 		{"childsync proxy-status", recCall(APIzoneChildSync(context.Background(), app),
-			"/api/v1/zone/childsync", ZoneChildSyncPost{Command: "proxy-status", Zone: zd.ZoneName})},
+			"/api/v1/zone/childsync", ZoneChildSyncPost{Command: "proxy-status", Zone: zd.ZoneName}, ZoneChildSyncResponse{})},
 		{"delegation status", recCall(APIdelegation(delsyncq),
-			"/api/v1/delegation", DelegationPost{Command: "status", Zone: zd.ZoneName})},
+			"/api/v1/delegation", DelegationPost{Command: "status", Zone: zd.ZoneName}, DelegationResponse{})},
 	} {
 		for _, ch := range []struct {
 			what   string
@@ -1865,6 +1919,34 @@ func TestAppAnswersAreCheckedAgainAfterTheReads(t *testing.T) {
 			}
 		}
 	}
+}
+
+// refusalPayload decodes raw, the JSON answer to a refused request, as a
+// value of typ's type, and names the fields set beyond the envelope
+// (AppName, Time, Zone, Error, ErrorMsg): what a refusal withholds. An
+// empty map counts as not set.
+func refusalPayload(t *testing.T, raw []byte, typ any) []string {
+	t.Helper()
+	v := reflect.New(reflect.TypeOf(typ))
+	if err := json.Unmarshal(raw, v.Interface()); err != nil {
+		t.Fatalf("answer %s: %v", raw, err)
+	}
+	var set []string
+	e := v.Elem()
+	for i := 0; i < e.NumField(); i++ {
+		switch name := e.Type().Field(i).Name; name {
+		case "AppName", "Time", "Zone", "Error", "ErrorMsg":
+		default:
+			f := e.Field(i)
+			if f.Kind() == reflect.Map && f.Len() == 0 {
+				continue
+			}
+			if !f.IsZero() {
+				set = append(set, name)
+			}
+		}
+	}
+	return set
 }
 
 // A listing checks each application client's row again once it is made,
@@ -2222,8 +2304,10 @@ func TestAppDelegationSyncIsQueuedUnderTheHold(t *testing.T) {
 
 	zd.setApiOwner("cert:provisioner")
 	unlocked := make(chan bool, 1)
+	client := make(chan string, 1)
 	syncher(func(req DelegationSyncRequest) {
 		unlocked <- lockComesFree()
+		client <- req.AppClient
 		req.Response <- DelegationSyncStatus{ZoneName: req.ZoneName, Msg: "synced by the test"}
 	})
 	if resp := sync(); resp.Error || resp.SyncStatus.Msg != "synced by the test" {
@@ -2231,6 +2315,10 @@ func TestAppDelegationSyncIsQueuedUnderTheHold(t *testing.T) {
 	}
 	if !<-unlocked {
 		t.Error("templateApplyMu was held while the sync waited for the syncher")
+	}
+	// The syncher checks the zone again before it sends (appSyncRecheck).
+	if got := <-client; got != "provisioner" {
+		t.Errorf("the queued sync carries application client %q, want provisioner", got)
 	}
 
 	// The zone handed over while the syncher works on it: what it found
@@ -2242,6 +2330,65 @@ func TestAppDelegationSyncIsQueuedUnderTheHold(t *testing.T) {
 	if resp := sync(); !refusedForApp(resp.ErrorMsg) || resp.SyncStatus.Msg != "" {
 		t.Errorf("delegation sync of a zone handed over while it ran: %q %q, want a refusal alone", resp.ErrorMsg, resp.SyncStatus.Msg)
 	}
+}
+
+// The syncher checks an application client's delegation sync again right
+// before it sends a difference to the parent: the hold was released when
+// the request was queued, and a zone handed over, replaced or removed
+// while the request waited for its turn, or was compared, is sent nothing.
+// The client gets the refusal, and the parent is marked as possibly
+// lacking what the compare found. An operator's sync is sent as before.
+func TestAppDelegationSyncSendsNothingForAZoneNoLongerItsOwn(t *testing.T) {
+	scopeZones(t)
+	zd := appTestZone("dsend.example.")
+	theirs := &ZoneData{ZoneName: zd.ZoneName, ZoneType: Primary, Options: map[ZoneOption]bool{}}
+	theirs.setApiOwner("cert:other")
+	differs := DelegationSyncStatus{ZoneName: zd.ZoneName}
+	q := make(chan DelegationSyncRequest, 1)
+	for _, tc := range []struct {
+		name   string
+		app    string
+		change func()
+		want   string // "" for sent
+	}{
+		{"the own zone", "provisioner", func() {}, ""},
+		{"handed over", "provisioner", func() { zd.setApiOwner("cert:other") }, "not a zone of API owner cert:provisioner"},
+		{"replaced", "provisioner", func() { Zones.Set(zd.ZoneName, theirs) }, "was removed or replaced while the sync waited"},
+		{"removed", "provisioner", func() { Zones.Remove(zd.ZoneName) }, "was removed or replaced while the sync waited"},
+		{"an operator's, handed over", "", func() { zd.setApiOwner("cert:other") }, ""},
+	} {
+		Zones.Set(zd.ZoneName, zd)
+		zd.setApiOwner("cert:provisioner")
+		zd.delegationOutOfStep.Store(false)
+		ds := DelegationSyncRequest{Command: "EXPLICIT-SYNC-DELEGATION", ZoneName: zd.ZoneName, ZoneData: zd,
+			Response: make(chan DelegationSyncStatus, 1), AppClient: tc.app}
+		sent := false
+		done := handleExplicitSyncWith(context.Background(), nil, q, ds, func() DelegationSyncStatus {
+			return zd.runExplicitSyncWith(
+				func() (DelegationSyncStatus, error) { tc.change(); return differs, nil },
+				appSyncRecheck(ds),
+				func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
+					sent = true
+					return "sent", dns.RcodeSuccess, UpdateResult{}, "UPDATE", nil
+				})
+		})
+		if done != nil {
+			t.Errorf("%s: a sync someone waits on was retried", tc.name)
+		}
+		answer := <-ds.Response
+		switch {
+		case tc.want == "" && (!sent || answer.Error):
+			t.Errorf("%s: sent %v, answer %q, want it sent", tc.name, sent, answer.ErrorMsg)
+		case tc.want != "" && sent:
+			t.Errorf("%s: the difference went to the parent", tc.name)
+		case tc.want != "" && (!answer.Error || !strings.Contains(answer.ErrorMsg, tc.want)):
+			t.Errorf("%s: answer error=%v %q, want %q", tc.name, answer.Error, answer.ErrorMsg, tc.want)
+		case tc.want != "" && !zd.delegationOutOfStep.Load():
+			t.Errorf("%s: the difference not sent, yet the parent is not marked out of step", tc.name)
+		}
+	}
+	Zones.Set(zd.ZoneName, zd)
+	zd.setApiOwner("cert:provisioner")
 }
 
 // A catalog command is checked and run under templateApplyMu, which zone
@@ -2339,13 +2486,26 @@ func TestZoneReloadOwnerChangeWaitsForAnAppCatalogCommand(t *testing.T) {
 	cm := GetOrCreateCatalogMembership("cat.example.")
 	cm.mu.Lock()
 	locked := true
+	// The zone-add and the reload change what the cleanups above put
+	// back. A failure below leaves them running: the membership is
+	// released and they are joined first.
+	var workers sync.WaitGroup
 	t.Cleanup(func() {
 		if locked {
 			cm.mu.Unlock()
 		}
+		joined := make(chan struct{})
+		go func() { workers.Wait(); close(joined) }()
+		select {
+		case <-joined:
+		case <-time.After(10 * time.Second):
+			t.Error("the zone-add or the reload did not finish; the shared state is restored under it")
+		}
 	})
 	added := make(chan string, 1)
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		added <- catalog(CatalogPost{Command: "zone-add", CatalogZone: "cat.example.", Zone: z["granted"]})
 	}()
 	awaitBlocked(t, "the zone-add, checked, waiting for the membership", added, func() bool {
@@ -2353,7 +2513,9 @@ func TestZoneReloadOwnerChangeWaitsForAnAppCatalogCommand(t *testing.T) {
 	})
 
 	reloaded := make(chan error, 1)
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		_, err := conf.ReloadZoneConfig(context.Background())
 		reloaded <- err
 	}()

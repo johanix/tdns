@@ -360,17 +360,18 @@ func (conf *Config) provisionDynamicPrimary(ctx context.Context, in DynamicZoneI
 		return "", fmt.Errorf("zone %s: a primary zone has no upstream primaries; the primaries list is not accepted", name)
 	}
 
+	// An application client's inline key must not be another owner's
+	// (appTsigKeyRefusal; a primary has no primaries, so only that),
+	// checked before staging compares its secret (inlineTsigKeyOf).
+	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, inlineTsigKeyOf(&in)); err != nil {
+		return "", err
+	}
 	// Stage the inline TSIG key (validate + collision-check only; in.Primaries
 	// is empty so no rewiring happens here — prepareDynamicPrimary rewires the
 	// expanded downstreams instead). Committed only after persistence.
 	staged, serr := conf.stageInlineTsigKey(&in)
 	if serr != nil {
 		return "", fmt.Errorf("zone %s: %w", name, serr)
-	}
-	// An application client's inline key must not be another owner's
-	// (appTsigKeyRefusal; a primary has no primaries, so only that).
-	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, staged); err != nil {
-		return "", err
 	}
 
 	// From the expansion until the zone is in Zones: see templateApplyMu.

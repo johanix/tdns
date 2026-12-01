@@ -801,10 +801,13 @@ func APIdelegation(delsyncq chan DelegationSyncRequest) func(w http.ResponseWrit
 			// without blocking, and its answer awaited with the hold
 			// released: the delegation syncher does the sync on zd, and is
 			// never waited for under templateApplyMu. A full queue is
-			// refused rather than waited for there.
+			// refused rather than waited for there. The request carries
+			// the client, so that the syncher checks the zone again
+			// right before it sends to the parent (appSyncRecheck).
 			if app := AppClientOf(r.Context()); app == "" {
 				delsyncq <- syncreq
 			} else {
+				syncreq.AppClient = app
 				unlock, err := appZoneHold(app, dp.Zone, zd)
 				if err != nil {
 					resp.Error = true

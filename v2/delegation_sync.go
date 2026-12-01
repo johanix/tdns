@@ -97,7 +97,7 @@ func (kdb *KeyDB) handleDelegationSyncRequest(ctx context.Context, delsyncq chan
 
 	case "EXPLICIT-SYNC-DELEGATION":
 		_ = handleExplicitSyncWith(ctx, conf.Internal.ImrReady, delsyncq, ds,
-			func() DelegationSyncStatus { return zd.runExplicitSync(ctx, kdb, notifyq, imr()) })
+			func() DelegationSyncStatus { return zd.runExplicitSync(ctx, kdb, notifyq, imr(), appSyncRecheck(ds)) })
 		return
 
 	case "SYNC-DS":
@@ -1518,11 +1518,14 @@ func (zd *ZoneData) finishDelegationSyncSetup(msg string, ur UpdateResult, err e
 // runExplicitSync compares the zone's delegation with the parent's and, when
 // they differ, sends the difference through the parent's scheme: the body of
 // EXPLICIT-SYNC-DELEGATION. It compares first, so a parent already in step
-// costs a lookup and is sent nothing.
-func (zd *ZoneData) runExplicitSync(ctx context.Context, kdb *KeyDB, notifyq chan NotifyRequest, imr *Imr) DelegationSyncStatus {
+// costs a lookup and is sent nothing. mayAct, when not nil, is asked right
+// before a difference is sent, and a refusal sends nothing (appSyncRecheck).
+func (zd *ZoneData) runExplicitSync(ctx context.Context, kdb *KeyDB, notifyq chan NotifyRequest, imr *Imr,
+	mayAct func() error) DelegationSyncStatus {
 	lgDns.Info("DelegationSyncher: request for explicit delegation sync", "zone", zd.ZoneName)
 	return zd.runExplicitSyncWith(
 		func() (DelegationSyncStatus, error) { return zd.AnalyseZoneDelegation(imr) },
+		mayAct,
 		func(syncstate DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
 			return zd.syncZoneDelegationVia(ctx, kdb, notifyq, syncstate, imr)
 		})
@@ -1533,7 +1536,9 @@ func (zd *ZoneData) runExplicitSync(ctx context.Context, kdb *KeyDB, notifyq cha
 // carried the difference. It decides what the outcome means for the zone's
 // mark that the parent may lack a change (delegationOutOfStep): it clears it
 // only when the parent is known to hold the whole delegation (inStepAfter).
-func (zd *ZoneData) runExplicitSyncWith(analyse func() (DelegationSyncStatus, error),
+// A difference that mayAct refuses is not sent, and the answer is the
+// refusal.
+func (zd *ZoneData) runExplicitSyncWith(analyse func() (DelegationSyncStatus, error), mayAct func() error,
 	send func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error)) DelegationSyncStatus {
 
 	syncstate, err := analyse()
@@ -1553,7 +1558,17 @@ func (zd *ZoneData) runExplicitSyncWith(analyse func() (DelegationSyncStatus, er
 		return syncstate
 	}
 
-	// Not in sync, let's fix that.
+	// Not in sync, let's fix that, if the request may.
+	if mayAct != nil {
+		if err := mayAct(); err != nil {
+			lgDns.Info("DelegationSyncher: difference not sent; the request may no longer change the zone",
+				"zone", zd.ZoneName, "reason", err)
+			zd.noteDelegationSyncNotSent()
+			syncstate.Error = true
+			syncstate.ErrorMsg = err.Error()
+			return syncstate
+		}
+	}
 	msg, rcode, ur, scheme, err := send(syncstate)
 	if errors.Is(err, ErrNoUsableDsync) {
 		// Not a failure: the answer says why nothing was sent, with no

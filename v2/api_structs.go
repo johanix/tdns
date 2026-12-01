@@ -488,6 +488,10 @@ type ZoneRemoval struct {
 	// tell nothing. A synced removal leaves NotSynced empty, and the fields
 	// mean what they say above.
 	NotSynced string `json:"notsynced,omitempty"`
+	// ZoneFiles, set with NotSynced only, are the zone files the delete
+	// kept for that zone. A later add of the name loads one left behind,
+	// so they go with the keys once the removal is on disk.
+	ZoneFiles []string `json:"zonefiles,omitempty"`
 }
 
 // ZoneNameReport is what a zone publishes at one owner name.
