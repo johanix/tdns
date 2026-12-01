@@ -85,12 +85,8 @@ func APIRolloverStatus(conf *Config) func(w http.ResponseWriter, r *http.Request
 		// The key state is read by the zone's name. For an application
 		// client the zone must still be the one it was checked on: a zone
 		// of that name added meanwhile is not, and may be another's.
-		if app != "" {
-			if cur, _ := Zones.Get(zone); cur != zd {
-				http.Error(w, appRefusal(fmt.Sprintf("zone %s was removed or replaced while its rollover status was read", zone),
-					"ask again").Error(), http.StatusForbidden)
-				return
-			}
+		if appRolloverZoneReplaced(w, app, zone, zd, "its rollover status") {
+			return
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	}
@@ -442,8 +438,13 @@ func APIRolloverWhen(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 		}
 		zone = dns.Fqdn(zone)
 		// A refusal is not one of the states "when" answers with a note: the
-		// caller may not ask about this zone at all.
-		if !rolloverZoneAllowed(w, r, zone) {
+		// caller may not ask about this zone at all. One lookup, as for
+		// status: an application client's ownership check and the policy
+		// below are the same zone's.
+		app := AppClientOf(r.Context())
+		zd, _ := Zones.Get(zone)
+		if err := appZoneRefusal(app, zone, zd); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
 
@@ -457,7 +458,7 @@ func APIRolloverWhen(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 		}
 
 		var pol *DnssecPolicy
-		if zd, ok := Zones.Get(zone); ok && zd != nil {
+		if zd != nil {
 			pol = zd.DnssecPolicy
 		}
 
@@ -474,6 +475,14 @@ func APIRolloverWhen(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 		} else {
 			out, err = ComputeRolloverWhen(kdb, zone, pol, time.Now())
 		}
+		if testHookRolloverWhenComputed != nil {
+			testHookRolloverWhenComputed()
+		}
+		// The key state is read by the zone's name: as for status, an
+		// application client's zone must still be the one it was checked on.
+		if appRolloverZoneReplaced(w, app, zone, zd, "its rollover schedule") {
+			return
+		}
 		if err != nil {
 			// The compute functions only return top-level errors for an empty
 			// zone (already handled above). Defensive: surface any remaining
@@ -487,14 +496,24 @@ func APIRolloverWhen(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-// rolloverZoneAllowed refuses (403, plain text) an application client a
-// rollover command on a zone that is not its own, and says whether the
-// handler may go on. The rollover handlers work on a zone's keys by name,
-// so the zone they will act on is the name, looked up as they look it up.
-func rolloverZoneAllowed(w http.ResponseWriter, r *http.Request, zone string) bool {
-	if err := appZoneRefusalByName(AppClientOf(r.Context()), zone); err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+// testHookRolloverWhenComputed, when set, runs in rollover/when once the
+// answer is computed, before it is sent. Tests only.
+var testHookRolloverWhenComputed func()
+
+// appRolloverZoneReplaced refuses (403, plain text) an application client
+// a rollover read whose zone, zd when the client's ownership was checked,
+// is no longer the zone served under its name, and says whether it did.
+// The rollover reads go by the zone's name, so they may have read a zone
+// of that name added meanwhile, which may be another's. For any other
+// caller it refuses nothing.
+func appRolloverZoneReplaced(w http.ResponseWriter, app, zone string, zd *ZoneData, what string) bool {
+	if app == "" {
 		return false
 	}
+	if cur, _ := Zones.Get(zone); cur == zd {
+		return false
+	}
+	http.Error(w, appRefusal(fmt.Sprintf("zone %s was removed or replaced while %s was read", zone, what),
+		"ask again").Error(), http.StatusForbidden)
 	return true
 }

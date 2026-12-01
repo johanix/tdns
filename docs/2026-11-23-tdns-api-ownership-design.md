@@ -541,8 +541,10 @@ Part B (application clients and zone scope):
   every verb today.
 - A config-file catalog zone granted to an application is not deleted by
   it with `catalog delete` either (operators: unchanged).
-- A name in `app-clients` that a client name cannot be is a config error;
-  one the access file lacks is a `config check` warning, as are
+- A name in `app-clients` that no access-file client can have (an empty
+  one) is a config error; any name the access file takes is accepted, a
+  hand-written `batch client` included. One the access file lacks is a
+  `config check` warning, as are
   `app-clients` without an access file and `app-clients` with `keyauth`
   on. A reload whose access file does not load keeps the running list too,
   and says so, also when no access file was in force (the list is empty).
@@ -573,6 +575,13 @@ Part B (application clients and zone scope):
   name, that its removal has not started, and that it is still the
   client's. An update whose zone was deleted and re-added while it waited
   is refused; operators' updates go to the zone of their name, as before.
+  `zone setowner` gives a zone its new owner under `zd.mu` (taken before
+  `dynamicConfigMutex`), so an update checked for the old owner is
+  published before the handover is in force.
+- After CodeRabbit (on #1188): an application's `freeze` and `thaw` check
+  its ownership again under `templateApplyMu`, as a rollover write does,
+  and `rollover when`, like `rollover status`, refuses an application
+  whose zone was replaced while the answer was computed.
 
 Part C (keystore for application clients):
 

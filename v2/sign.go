@@ -594,6 +594,18 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 	if testHookEnsureKeys != nil {
 		testHookEnsureKeys("make")
 	}
+	// The policy binding, read once for the guard, the keys made and the
+	// warning below: a policy apply or reset writes it under zd.mu, and a
+	// failed one puts the old binding back, which may be none. Read before
+	// the zone keys lock, under which zd.mu is never taken.
+	var pol *DnssecPolicy
+	if zdLocked {
+		pol = zd.DnssecPolicy
+	} else {
+		zd.mu.Lock()
+		pol = zd.DnssecPolicy
+		zd.mu.Unlock()
+	}
 	// The promotion and the generation below write the zone's keys: under
 	// the zone keys lock, held until the keys are made, and only for a
 	// ZoneData still in Zones. A zone delete takes the lock to delete the
@@ -657,7 +669,7 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 
 	// PR-2 defers DNSSEC policy binding to the post-Ready sync, so a brand-new
 	// zone can reach here mid-first-load with zd.DnssecPolicy still nil. Key
-	// generation below reads zd.DnssecPolicy.KSKAlgorithm / .ZSKAlgorithm — guard
+	// generation below reads pol.KSKAlgorithm / .ZSKAlgorithm — guard
 	// the nil deref (was a SIGSEGV) and return ErrDnssecPolicyNotBound instead,
 	// which the publish path reads as "not yet" rather than as a fault: the zone
 	// publishes unsigned and stays not Ready, and the policy apply signs it once
@@ -674,13 +686,13 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 			break
 		}
 	}
-	if (len(dak.KSKs) == 0 || !hasRealZSK) && zd.DnssecPolicy == nil {
+	if (len(dak.KSKs) == 0 || !hasRealZSK) && pol == nil {
 		return nil, fmt.Errorf("EnsureActiveDnssecKeys: zone %s: %w", zd.ZoneName, ErrDnssecPolicyNotBound)
 	}
 
 	// Generate the KSK and the ZSK that are still missing, still under the
 	// zone keys lock; released before anything takes zd.mu.
-	_, madeZSK, err := zd.makeMissingDnssecKeys(kdb)
+	_, madeZSK, err := zd.makeMissingDnssecKeys(kdb, pol)
 	unlockKeys()
 	if err != nil {
 		return nil, err
@@ -689,7 +701,7 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 		testHookEnsureKeys("made")
 	}
 	if madeZSK {
-		WarnLargeAlgZoneSigningRole(zd, "ZSK", zd.DnssecPolicy.ZSKAlgorithm, Conf.IsLargeAlgorithm, zdLocked)
+		WarnLargeAlgZoneSigningRole(zd, "ZSK", pol.ZSKAlgorithm, Conf.IsLargeAlgorithm, zdLocked)
 	}
 	// Invalidate cache and re-fetch active keys after key generation, or
 	// after another caller made them while this one waited for the lock.
@@ -766,7 +778,9 @@ var testHookEnsureKeys func(stage string)
 // make them makes none of its own. Only KeyDB work runs here, with what a
 // keystore commit does after it (the signing-keys republish, the DS
 // engine's mark, a queued re-sign), none of which takes a ZoneData lock.
-func (zd *ZoneData) makeMissingDnssecKeys(kdb *KeyDB) (madeKSK, madeZSK bool, err error) {
+// The keys are made under pol, the caller's one read of the zone's policy
+// binding, so that the KSK and the ZSK are made under the same policy.
+func (zd *ZoneData) makeMissingDnssecKeys(kdb *KeyDB, pol *DnssecPolicy) (madeKSK, madeZSK bool, err error) {
 	dak, err := loadSigningKeysFromDB(kdb, zd.ZoneName)
 	if err != nil {
 		return false, false, fmt.Errorf("EnsureActiveDnssecKeys: read active keys of zone %s: %w", zd.ZoneName, err)
@@ -780,11 +794,16 @@ func (zd *ZoneData) makeMissingDnssecKeys(kdb *KeyDB) (madeKSK, madeZSK bool, er
 			break
 		}
 	}
+	// The keys read again may lack a role the caller found: none is made
+	// without a policy.
+	if (len(dak.KSKs) == 0 || !hasRealZSK) && pol == nil {
+		return false, false, fmt.Errorf("EnsureActiveDnssecKeys: zone %s: %w", zd.ZoneName, ErrDnssecPolicyNotBound)
+	}
 
 	// The KSK is generated ACTIVE, as it always has been: a zone with no
 	// active key cannot sign.
 	if len(dak.KSKs) == 0 {
-		pkc, msg, err := kdb.GenerateKeypair(zd.ZoneName, "ensure-active-keys", DnskeyStateActive, dns.TypeDNSKEY, zd.DnssecPolicy.KSKAlgorithm, "KSK", nil)
+		pkc, msg, err := kdb.GenerateKeypair(zd.ZoneName, "ensure-active-keys", DnskeyStateActive, dns.TypeDNSKEY, pol.KSKAlgorithm, "KSK", nil)
 		if err != nil {
 			return false, false, fmt.Errorf("EnsureActiveDnssecKeys: failed to generate KSK for zone %s: %v", zd.ZoneName, err)
 		}
@@ -793,14 +812,14 @@ func (zd *ZoneData) makeMissingDnssecKeys(kdb *KeyDB) (madeKSK, madeZSK bool, er
 		// Bootstrap KSK landed straight in active. Register in
 		// RolloverKeyState so rolloverDue and the K-step clamp scheduler
 		// can find an active_at timestamp. No-op for non-rollover zones.
-		if err := RegisterBootstrapActiveKSK(kdb, zd.ZoneName, pkc.KeyId, zd.DnssecPolicy.Rollover.Method, zd.DnssecPolicy.KSKAlgorithm); err != nil {
+		if err := RegisterBootstrapActiveKSK(kdb, zd.ZoneName, pkc.KeyId, pol.Rollover.Method, pol.KSKAlgorithm); err != nil {
 			return madeKSK, false, fmt.Errorf("EnsureActiveDnssecKeys: register bootstrap KSK for zone %s keyid %d: %w", zd.ZoneName, pkc.KeyId, err)
 		}
 	}
 
 	// Generate ZSK only if we have zero real ZSKs.
 	if !hasRealZSK {
-		_, msg, err := kdb.GenerateKeypair(zd.ZoneName, "ensure-active-keys", DnskeyStateActive, dns.TypeDNSKEY, zd.DnssecPolicy.ZSKAlgorithm, "ZSK", nil)
+		_, msg, err := kdb.GenerateKeypair(zd.ZoneName, "ensure-active-keys", DnskeyStateActive, dns.TypeDNSKEY, pol.ZSKAlgorithm, "ZSK", nil)
 		if err != nil {
 			return madeKSK, false, fmt.Errorf("EnsureActiveDnssecKeys: failed to generate ZSK for zone %s: %v", zd.ZoneName, err)
 		}

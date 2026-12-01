@@ -278,6 +278,10 @@ func (zd *ZoneData) MusicSig0KeyPrep(name string, kdb *KeyDB) error {
 	return zd.Sig0KeyPreparation(name, alg, kdb)
 }
 
+// testHookSig0KeyPrepRecheck, when set, runs in Sig0KeyPreparation under
+// the zone keys lock, before it reads the active SIG(0) keys again.
+var testHookSig0KeyPrepRecheck func()
+
 func (zd *ZoneData) Sig0KeyPreparation(name string, alg uint8, kdb *KeyDB) error {
 	lgDns.Debug("Sig0KeyPreparation: setting up SIG(0) key pair", "zone", zd.ZoneName, "name", name)
 
@@ -388,14 +392,23 @@ func (zd *ZoneData) Sig0KeyPreparation(name string, alg uint8, kdb *KeyDB) error
 			// Under the zone keys lock, and only for a ZoneData still in Zones
 			// (lockZoneKeys): a setup queued before a zone delete makes no key
 			// for a zone that is gone. Read again under the lock: a key
-			// another caller made meanwhile is the one to publish.
+			// another caller made meanwhile is the one to publish. A read
+			// that fails makes none: it cannot tell there is no such key,
+			// and the generation does not look.
 			resp, err := func() (*KeystoreResponse, error) {
 				unlock, err := zd.lockZoneKeys("Sig0KeyPreparation")
 				if err != nil {
 					return nil, err
 				}
 				defer unlock()
-				if again, err := kdb.GetSig0Keys(name, Sig0StateActive); err == nil && len(again.Keys) > 0 {
+				if testHookSig0KeyPrepRecheck != nil {
+					testHookSig0KeyPrepRecheck()
+				}
+				again, err := kdb.GetSig0Keys(name, Sig0StateActive)
+				if err != nil {
+					return nil, fmt.Errorf("read the active SIG(0) keys again: %w", err)
+				}
+				if len(again.Keys) > 0 {
 					return nil, nil
 				}
 				return zd.KeyDB.Sig0KeyMgmt(nil, KeystorePost{

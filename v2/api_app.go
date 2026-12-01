@@ -444,6 +444,24 @@ func appZoneRefusalByName(app, name string) error {
 	return appZoneRefusal(app, name, zd)
 }
 
+// appZoneHold is, for an application client, templateApplyMu taken and
+// its ownership of zd, the zone the handler resolved for name, checked
+// again under it, as a rollover write does (resolveRolloverWriteRequest):
+// zone setowner, modify and delete and a zone reload hold it, so the zone
+// stays the client's until unlock. For any other caller it takes nothing
+// and refuses nothing. The caller takes zd.mu, if at all, after it.
+func appZoneHold(app, name string, zd *ZoneData) (unlock func(), err error) {
+	if app == "" {
+		return func() {}, nil
+	}
+	templateApplyMu.Lock()
+	if err := appZoneRefusal(app, name, zd); err != nil {
+		templateApplyMu.Unlock()
+		return nil, err
+	}
+	return templateApplyMu.Unlock, nil
+}
+
 // appUpdateRefusal checks that every RR of a zone update is at or below the
 // apex of the zone it goes to. BuildZoneUpdateActions checks the same for
 // every verb it knows; this is the application's own check, on what is

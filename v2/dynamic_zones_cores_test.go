@@ -465,10 +465,11 @@ func TestTheLoadsRewriteRacesALaterWrite(t *testing.T) {
 		done := make(chan error, 2)
 		go func() { done <- conf.writeDynamicConfigFile(later) }()
 		go func() { _, err := conf.repersistDynamicConfig(read); done <- err }()
-		for range 2 {
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
+		// Both writers are done before the test fails: its cleanup resets
+		// Zones and removes the directory they write in.
+		errs := []error{<-done, <-done}
+		if err := errors.Join(errs...); err != nil {
+			t.Fatal(err)
 		}
 		if got := primaryOnDisk(); got != "198.51.100.9:53" {
 			t.Fatalf("round %d: the file ends with primary %q, want the later write's", i, got)

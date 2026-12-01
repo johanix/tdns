@@ -237,3 +237,35 @@ func TestSig0KeyPreparationExistingKeyNotRepublished(t *testing.T) {
 		t.Errorf("%d apex SIG(0) keys generated, want 0", len(apex.Keys))
 	}
 }
+
+// The key preparation reads the active SIG(0) keys again under the zone
+// keys lock, so that a key another caller made meanwhile is the one it
+// publishes. A read that fails there tells nothing of such a key, so no
+// key is made: the generation does not look, and the zone could end with
+// two active keys.
+func TestSig0KeyPreparationMakesNoKeyWhenTheRecheckFails(t *testing.T) {
+	zd, kdb, _ := newSig0KeyPrepZone(t, sig0KeyPrepZone, Primary)
+	zd.Options = map[ZoneOption]bool{OptParentSync: true}
+	testHookSig0KeyPrepRecheck = func() {
+		testHookSig0KeyPrepRecheck = nil
+		// An active row the read cannot parse, put there after the first
+		// read and before the one under the lock, which then fails.
+		if _, err := kdb.DB.Exec(`INSERT INTO Sig0KeyStore (zonename, state, keyid, algorithm, creator, privatekey, keyrr) VALUES (?, ?, 1, 'ED25519', 'test', 'not a key', 'not a key')`,
+			"example.", Sig0StateActive); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { testHookSig0KeyPrepRecheck = nil })
+
+	if err := zd.Sig0KeyPreparation("example.", dns.ED25519, kdb); err == nil {
+		t.Error("Sig0KeyPreparation succeeded with a failed read under the lock")
+	}
+	var n int
+	if err := kdb.DB.QueryRow(`SELECT COUNT(*) FROM Sig0KeyStore WHERE zonename=? AND state=?`,
+		"example.", Sig0StateActive).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("%d active SIG(0) keys for example., want only the test's: a key was made after the read under the lock failed", n)
+	}
+}
