@@ -26,6 +26,9 @@ import (
 // or decides what is trusted, is admin. Whatever runs the key lifecycle
 // through the zone machinery (rollover, roll-key) is an operation, and
 // read-write.
+//
+// A command some of whose subcommands change state (zone journal) has the
+// role of its reads here, and its subcommands' roles in apiSubcommandRoles.
 var apiRouteRoles = map[string]map[string]ApiRole{
 	"/api/v1/ping": {"*": RoleReadOnly, "": RoleReadOnly},
 
@@ -163,6 +166,48 @@ var apiRouteRoles = map[string]map[string]ApiRole{
 	// The access file, which the daemon writes: admin for every command,
 	// list included, so the local socket only (authenticateApiRequest).
 	"/api/v1/access": {"*": RoleAdmin, "": RoleAdmin},
+}
+
+// apiSubcommandRoles is, for a command whose subcommands do not all need the
+// role apiRouteRoles gives it, the role each subcommand needs (the body's
+// SubCommand, lower-cased; "" is none). A request needs the higher of its
+// command's role and its subcommand's. DEFAULT DENY here too: a subcommand
+// that is not listed needs admin.
+var apiSubcommandRoles = map[string]map[string]map[string]ApiRole{
+	"/api/v1/zone": {
+		// status and list report; truncate and purge discard stored
+		// journal state.
+		"journal": {
+			"":         RoleReadOnly,
+			"status":   RoleReadOnly,
+			"list":     RoleReadOnly,
+			"truncate": RoleReadWrite,
+			"purge":    RoleReadWrite,
+		},
+	},
+}
+
+// hasSubcommandRoles says whether the command cmd on route has roles per
+// subcommand (apiSubcommandRoles).
+func hasSubcommandRoles(route, cmd string) bool {
+	_, ok := apiSubcommandRoles[route][strings.ToLower(strings.TrimSpace(cmd))]
+	return ok
+}
+
+// requiredApiRoleFor is RequiredApiRole for a request whose body also has
+// the subcommand sub: the higher of the command's role and, for a command
+// in apiSubcommandRoles, the subcommand's.
+func requiredApiRoleFor(route, cmd, sub string) ApiRole {
+	need := RequiredApiRole(route, cmd)
+	subs, ok := apiSubcommandRoles[route][strings.ToLower(strings.TrimSpace(cmd))]
+	if !ok {
+		return need
+	}
+	r, ok := subs[strings.ToLower(strings.TrimSpace(sub))]
+	if !ok {
+		r = RoleAdmin
+	}
+	return max(need, r)
 }
 
 var (

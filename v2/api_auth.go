@@ -177,14 +177,16 @@ var maxPeekBody = 64 << 20
 // unknownCommand matches no entry in the role table, so it needs admin.
 const unknownCommand = "\x00unknown"
 
-// peekCommand returns the request body's Command field and puts the body back
-// for the handler. It decodes with encoding/json into a field named Command,
-// as every handler does, so both read the same value (the same case-insensitive
-// key match, the same last-one-wins on a repeated key). tooLarge says the body
-// is over maxPeekBody; the command is then unknownCommand.
-func peekCommand(r *http.Request) (cmd string, tooLarge bool) {
+// peekCommand returns the request body's Command and SubCommand fields and
+// puts the body back for the handler. It decodes with encoding/json into
+// fields of those names, as every handler does, so both read the same value
+// (the same case-insensitive key match, the same last-one-wins on a repeated
+// key). tooLarge says the body is over maxPeekBody; the command is then
+// unknownCommand. A SubCommand that is not a string is unknownCommand, which
+// no subcommand role table lists (apiSubcommandRoles).
+func peekCommand(r *http.Request) (cmd, sub string, tooLarge bool) {
 	if r.Body == nil || r.Body == http.NoBody {
-		return "", false
+		return "", "", false
 	}
 	buf, err := io.ReadAll(io.LimitReader(r.Body, int64(maxPeekBody)+1))
 	r.Body = struct {
@@ -193,22 +195,30 @@ func peekCommand(r *http.Request) (cmd string, tooLarge bool) {
 	}{io.MultiReader(bytes.NewReader(buf), r.Body), r.Body}
 	switch {
 	case len(buf) > maxPeekBody:
-		return unknownCommand, true
+		return unknownCommand, "", true
 	case err != nil:
-		return unknownCommand, false
+		return unknownCommand, "", false
 	}
 	if len(bytes.TrimSpace(buf)) == 0 {
-		return "", false
+		return "", "", false
 	}
 	// A body that does not decode as one JSON value is not a commandless
 	// request: a handler's Decoder reads the first value and ignores the
 	// rest, so `{"command":"off"}{}` would run "off" with only the role a
 	// commandless request needs. It needs admin instead.
-	var c struct{ Command string }
-	if json.Unmarshal(buf, &c) != nil {
-		return unknownCommand, false
+	var c struct {
+		Command string
+		// Raw, so that a body whose handler has no SubCommand is not
+		// refused for one that is not a string.
+		SubCommand json.RawMessage
 	}
-	return c.Command, false
+	if json.Unmarshal(buf, &c) != nil {
+		return unknownCommand, "", false
+	}
+	if len(c.SubCommand) > 0 && json.Unmarshal(c.SubCommand, &sub) != nil {
+		sub = unknownCommand
+	}
+	return c.Command, sub, false
 }
 
 // authenticateApiRequest decides who r is. A non-zero status means refuse
@@ -291,8 +301,18 @@ func (conf *Config) apiAuthMiddleware() mux.MiddlewareFunc {
 					route = tpl
 				}
 			}
-			cmd, tooLarge := peekCommand(r)
-			need := RequiredApiRole(route, cmd)
+			cmd, sub, tooLarge := peekCommand(r)
+			need := requiredApiRoleFor(route, cmd, sub)
+			// The command as the role refusal names it: with its
+			// subcommand where that decides the role.
+			what := cmd
+			switch {
+			case !hasSubcommandRoles(route, cmd):
+			case sub == unknownCommand:
+				what = cmd + " (a subcommand that cannot be read)"
+			default:
+				what = strings.TrimSpace(cmd + " " + sub)
+			}
 			if tooLarge && id.Role < RoleAdmin {
 				lgApi.Info("api request refused: body too large", "client", id.Name, "role", id.Role, "route", route, "limit", maxPeekBody)
 				http.Error(w, fmt.Sprintf("%s: request body is over %d bytes, the most the management API reads to check a request; the daemon's local admin socket has no such limit",
@@ -300,11 +320,11 @@ func (conf *Config) apiAuthMiddleware() mux.MiddlewareFunc {
 				return
 			}
 			if id.Role < need {
-				lgApi.Info("api request denied", "client", id.Name, "role", id.Role, "route", route, "command", cmd, "needs", need)
+				lgApi.Info("api request denied", "client", id.Name, "role", id.Role, "route", route, "command", what, "needs", need)
 				if need == RoleAdmin {
-					http.Error(w, fmt.Sprintf("%s %s needs admin, which is available only on the daemon's local admin socket", route, cmd), http.StatusForbidden)
+					http.Error(w, fmt.Sprintf("%s %s needs admin, which is available only on the daemon's local admin socket", route, what), http.StatusForbidden)
 				} else {
-					http.Error(w, fmt.Sprintf("%s %s needs %s; %s is %s", route, cmd, need, id.Name, id.Role), http.StatusForbidden)
+					http.Error(w, fmt.Sprintf("%s %s needs %s; %s is %s", route, what, need, id.Name, id.Role), http.StatusForbidden)
 				}
 				return
 			}
