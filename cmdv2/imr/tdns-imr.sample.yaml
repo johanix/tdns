@@ -46,11 +46,11 @@ imrengine:
    # Per-client transport counters: for each client address, how many queries
    # arrived over Do53 (UDP, TCP), DoT, DoQ and DoH, since startup or the last
    # reset ("tdns-cli imr stats client-transports"). They record client addresses,
-   # never query names, and are off by default. Read at startup: changing
-   # "enabled" needs a restart, not a reload.
+   # never query names, and are off by default. How many clients they hold is
+   # tuning.client-stats-slots (below). Read at startup: changing "enabled"
+   # needs a restart, not a reload.
    # client-stats:
    #    enabled:     false
-   #    max-clients: 4096      # least recently seen evicted into a total
 
    # IMR Options (all are boolean flags, no values needed):
    # - query-for-transport: Query for transport signals opportunistically when observed
@@ -174,6 +174,7 @@ imrengine:
    # default. Inspect the effective values at runtime with `dump tuning`
    # (interactive mode) or `tdns-cli agent imr dump-tuning`.
    # tuning:
+   #    client-stats-slots: 128   # clients the client-stats counters hold; least recently seen evicted into a total
    #    backoff:
    #       first-failure:     15s    # first backoff after a server failure
    #       max-failure:       1h     # ceiling (raised to first-failure if set lower)

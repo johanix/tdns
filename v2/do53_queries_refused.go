@@ -102,12 +102,20 @@ func do53QueryRefusal(r *dns.Msg) *dns.Msg {
 }
 
 // do53Handler is the handler the Do53 servers run: the auth handler, behind
-// the refusal when debug-do53-queries-refused is on, then the UDP truncation
-// and the TSIG signing (DnsEngine says why in that order).
-func do53Handler(refuseQueries bool, authDNSHandler func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg) {
+// the refusal when debug-do53-queries-refused is on, then the query counter
+// when count is not nil, then the UDP truncation and the TSIG signing
+// (DnsEngine says why in that order). The counter sits inside the TSIG check,
+// as it does on DoT (DnsDoTEngine wraps the handler it is given), so that a
+// request whose TSIG fails is counted on neither; and outside the refusal, so
+// that a refused Do53 query, which still says the client tried Do53, is.
+func do53Handler(refuseQueries bool, authDNSHandler func(dns.ResponseWriter, *dns.Msg),
+	count func(func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg) {
 	h := authDNSHandler
 	if refuseQueries {
 		h = refuseDo53Queries(h)
+	}
+	if count != nil {
+		h = count(h)
 	}
 	return TsigSigningHandler(udpTruncate(h))
 }

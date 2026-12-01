@@ -125,18 +125,11 @@ func (t TestingConf) Validate() error {
 // ClientStatsConf switches the per-client transport counters on. They
 // record client addresses, so they are off by default. They are set up with
 // the listeners, at startup: changing Enabled needs a restart, not a reload.
+// How many clients they hold is tuning.client-stats-slots. tdns-auth has the
+// same block and the same knob (authengine.client-stats,
+// authengine.tuning.client-stats-slots; tdns#1228).
 type ClientStatsConf struct {
-	Enabled    bool `yaml:"enabled" mapstructure:"enabled"`
-	MaxClients int  `yaml:"max-clients" mapstructure:"max-clients"` // 0: DefaultClientStatsMax
-}
-
-// Validate refuses a negative max-clients rather than taking it for the
-// default: a sign typo should not quietly become 4096.
-func (c ClientStatsConf) Validate() error {
-	if c.MaxClients < 0 {
-		return fmt.Errorf("imrengine.client-stats.max-clients: %d is negative; use 0 for the default (%d)", c.MaxClients, DefaultClientStatsMax)
-	}
-	return nil
+	Enabled bool `yaml:"enabled" mapstructure:"enabled"`
 }
 
 // TuningConf holds runtime-tunable behaviour knobs for the IMR.
@@ -148,6 +141,11 @@ type TuningConf struct {
 	AddressFamily AddressFamilyConf `yaml:"address-family" mapstructure:"address-family"`
 	Discovery     DiscoveryConf     `yaml:"discovery" mapstructure:"discovery"`
 	QueryBudget   time.Duration     `yaml:"query-budget" mapstructure:"query-budget"`
+	// ClientStatsSlots is how many clients the per-client transport
+	// counters (client-stats) hold; the least recently seen is folded into
+	// an evicted total. Default DefaultClientStatsSlots. The same knob as
+	// authengine.tuning.client-stats-slots. Read at startup.
+	ClientStatsSlots int `yaml:"client-stats-slots" mapstructure:"client-stats-slots"`
 	// UpgradeIndirectCacheHits controls whether cache hits with an
 	// indirect context (Glue, Referral, Hint) trigger a fresh query
 	// to "upgrade" the data quality. nil = legacy behaviour (true).
@@ -234,6 +232,9 @@ type DiscoveryConf struct {
 func LoadTuningDefaults(t *TuningConf) {
 	if t == nil {
 		return
+	}
+	if t.ClientStatsSlots <= 0 {
+		t.ClientStatsSlots = DefaultClientStatsSlots
 	}
 	// Backoff
 	if t.Backoff.FirstFailure <= 0 {
@@ -373,8 +374,17 @@ type UpstreamConf struct {
 	CAFile string `yaml:"ca-file" mapstructure:"ca-file"`
 }
 
-// DefaultClientStatsMax is imrengine.client-stats.max-clients when unset.
-const DefaultClientStatsMax = 4096
+// DefaultClientStatsSlots is imrengine.tuning.client-stats-slots when unset.
+const DefaultClientStatsSlots = 128
+
+// ValidateClientStatsSlots refuses a negative client-stats-slots rather than
+// taking it for the default: a sign typo should not quietly become 128.
+func (t TuningConf) ValidateClientStatsSlots() error {
+	if t.ClientStatsSlots < 0 {
+		return fmt.Errorf("imrengine.tuning.client-stats-slots: %d is negative; use 0 for the default (%d)", t.ClientStatsSlots, DefaultClientStatsSlots)
+	}
+	return nil
+}
 
 // imrTestingEqual reports whether two testing blocks ask for the same thing.
 func imrTestingEqual(a, b TestingConf) bool {

@@ -429,6 +429,11 @@ type deprecatedConfigKey struct {
 // Keep advice concrete: name the new location and, ideally, the change date
 // or doc so an operator can find the migration.
 var deprecatedConfigKeys = append([]deprecatedConfigKey{
+	// The client counters' cap is one tuning knob in both engines (tdns#1228).
+	// Warn, not error: the daemon runs as configured otherwise, with the
+	// default cap, and the line only needs deleting.
+	{match: "imrengine.client-stats.max-clients", exact: true, warn: true,
+		advice: "imrengine.client-stats.max-clients is no longer read: the cap is imrengine.tuning.client-stats-slots, default 128, the same knob as authengine.tuning.client-stats-slots. The old value is not carried over: set the new key if 128 is not what you want, and delete this line"},
 	// API keys and the plaintext TCP API are gone (2026-11-27): the TCP API
 	// is TLS 1.3, and clients authenticate with a certificate pinned in the
 	// access file.
@@ -714,7 +719,10 @@ func (conf *Config) ParseConfig(reload bool) error {
 		return err
 	}
 
-	if err := conf.Imr.ClientStats.Validate(); err != nil {
+	if err := conf.Imr.Tuning.ValidateClientStatsSlots(); err != nil {
+		return err
+	}
+	if err := conf.AuthEngine.Tuning.Validate(); err != nil {
 		return err
 	}
 
@@ -858,6 +866,7 @@ func (conf *Config) ParseConfig(reload bool) error {
 				lg.Warn("authengine option debug-do53-queries-refused changed; it takes effect at the next restart",
 					"configured", want, "running", conf.Internal.do53QueriesRefused.Load())
 			}
+			warnAuthClientStatsChanged(conf)
 		}
 	}
 
@@ -2648,6 +2657,9 @@ func (conf *Config) reloadImrEngineFromFile() (*ImrEngineConf, error) {
 		return nil, err
 	}
 
+	// A key the start ignored with a migration message is ignored here too.
+	dropDeprecatedImrEngineKeys(raw)
+
 	// Decode the block into the REAL ImrEngineConf, with ErrorUnused, rather
 	// than into a two-field partial. A partial ignores every key it does not
 	// name, so a typo -- `forwrd:` for `forward:` -- would decode to an empty
@@ -2675,8 +2687,56 @@ func (conf *Config) reloadImrEngineFromFile() (*ImrEngineConf, error) {
 	if err := decoder.Decode(raw); err != nil {
 		return nil, fmt.Errorf("error decoding imrengine config: %v", err)
 	}
+	// ParseConfig refuses these at start and on a full reload; the
+	// zone-reload path reaches the block only through here.
+	if err := block.Tuning.ValidateClientStatsSlots(); err != nil {
+		return nil, err
+	}
 
 	return &block, nil
+}
+
+// dropDeprecatedImrEngineKeys removes from a raw imrengine: block the keys
+// deprecatedConfigKeys names exactly, logging each as ParseConfig does at
+// start. The start ignores such a key with that message; the strict decode in
+// reloadImrEngineFromFile would instead refuse every reload until the line was
+// removed.
+func dropDeprecatedImrEngineKeys(raw interface{}) {
+	for _, d := range deprecatedConfigKeys {
+		path, ok := strings.CutPrefix(strings.ToLower(d.match), "imrengine.")
+		if !d.exact || !ok || !deleteConfigPath(raw, strings.Split(path, ".")) {
+			continue
+		}
+		if d.warn {
+			lgConfig.Warn("obsolete config key ignored — "+d.advice, "key", d.match)
+		} else {
+			lgConfig.Error("deprecated config key (config lags the code) — "+d.advice, "key", d.match)
+		}
+	}
+}
+
+// deleteConfigPath deletes the key at path from a raw config map, reporting
+// whether it was there. Keys are matched without regard to case, as
+// classifyUnusedConfigKeys matches them at start: the map keeps the file's
+// spelling.
+func deleteConfigPath(node interface{}, path []string) bool {
+	m, ok := node.(map[string]interface{})
+	if !ok || len(path) == 0 {
+		return false
+	}
+	for k, v := range m {
+		if !strings.EqualFold(k, path[0]) {
+			continue
+		}
+		if len(path) == 1 {
+			delete(m, k)
+			return true
+		}
+		if deleteConfigPath(v, path[1:]) {
+			return true
+		}
+	}
+	return false
 }
 
 // reloadTsigKeysFromFile re-reads the config file and decodes just the keys:

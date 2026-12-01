@@ -1065,6 +1065,8 @@ authengine:
 | `authengine.notify-retries` | `5` | how many times an unanswered NOTIFY is sent again (RFC 1996 §3.6). `0` sends once. Any reply ends the tries, REFUSED included. A zone's own `notify-retries` overrides it. Read at startup |
 | `authengine.notify-retry-interval` | `10s` | the wait before the first resend; each later one waits twice as long (10s, 20s, 40s, 80s, 160s). A zone's own `notify-retry-interval` overrides it |
 | `authengine.options` | — | server-wide options, below |
+| `authengine.client-stats.enabled` | `false` | per-client rows in the query counters (`tdns-ncli auth stats client-transports`). The totals per transport (Do53 over UDP and TCP, DoT, DoQ, DoH) are counted either way. Queries only: NOTIFY and UPDATE are not counted; zone transfers are. For demonstrations, not production: the rows record client addresses. Read at startup |
+| `authengine.tuning.client-stats-slots` | `8` | how many rows: one each for the first that many client addresses seen, at most 64, never replaced until a `--reset`. Later clients count under "other clients". The same knob as `imrengine.tuning.client-stats-slots` (default 128 there) |
 
 `ports.do53` does not exist. Do53 always listens on the ports embedded in
 `addresses`.

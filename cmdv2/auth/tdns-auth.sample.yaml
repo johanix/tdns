@@ -126,6 +126,17 @@ authengine:
    # reply ends the tries. A zone's own settings override these.
    # notify-retries:        5
    # notify-retry-interval: 10s
+   # Query counters ("tdns-ncli auth stats client-transports"): the totals
+   # per transport (Do53 UDP/TCP, DoT, DoQ, DoH) are always counted. With
+   # client-stats enabled there is also a row each for the first
+   # tuning.client-stats-slots client addresses seen (default 8, at most 64),
+   # kept until a --reset; later clients count under "other clients". For
+   # showing how different resolvers reach the server. The same keys as in
+   # imrengine:. Read at startup.
+   # client-stats:
+   #    enabled: false
+   # tuning:
+   #    client-stats-slots: 8
    # options is a list of server-wide auth options. Recognized:
    #   minimal-responses        — omit authority NS RRset and apex glue from
    #                              positive answers (BIND-style). Referrals

@@ -274,7 +274,7 @@ func TestApplyImrEngineReload_UnchangedFileReportsNothing(t *testing.T) {
       backoff:
          first-failure: 30s
 `},
-		{"client-stats block", imrRootForward + "   client-stats:\n      enabled: true\n      max-clients: 100\n"},
+		{"client-stats block", imrRootForward + "   client-stats:\n      enabled: true\n   tuning:\n      client-stats-slots: 100\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := bootImrFromFile(t, tc.body)
@@ -300,6 +300,8 @@ func TestApplyImrEngineReload_TuningEditAfterRealBoot(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"query-budget changed", imrRootForward + "   tuning:\n      query-budget: 30s\n"},
 		{"query-budget removed", imrRootForward},
+		// The client counters' cap is a tuning knob too (tdns#1228).
+		{"client-stats-slots changed", imrRootForward + "   tuning:\n      query-budget: 12s\n      client-stats-slots: 64\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := bootImrFromFile(t, booted)
@@ -327,7 +329,6 @@ func TestApplyImrEngineReload_ClientStatsEditNeedsRestart(t *testing.T) {
 	for _, tc := range []struct{ name, boot, edited string }{
 		{"turned on", imrRootForward, on},
 		{"turned off", on, imrRootForward},
-		{"max-clients changed", on + "      max-clients: 100\n", on + "      max-clients: 10\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := bootImrFromFile(t, tc.boot)
@@ -343,6 +344,38 @@ func TestApplyImrEngineReload_ClientStatsEditNeedsRestart(t *testing.T) {
 			}
 			if !strings.Contains(res.Summary(), "restart required for imrengine.client-stats") {
 				t.Errorf("summary does not carry the restart notice: %q", res.Summary())
+			}
+		})
+	}
+}
+
+// TestApplyImrEngineReload_ClientStatsSlots (tdns#1228): the zone-reload
+// path refuses a negative client-stats-slots, as the start and a full reload
+// do; and a retained imrengine.client-stats.max-clients, which the start
+// ignored with a migration message, is ignored on a reload too, instead of
+// failing the strict decode.
+func TestApplyImrEngineReload_ClientStatsSlots(t *testing.T) {
+	t.Run("negative refused", func(t *testing.T) {
+		conf := bootImrFromFile(t, imrRootForward)
+		body := imrRootForward + "   tuning:\n      client-stats-slots: -1\n"
+		if err := os.WriteFile(conf.Internal.CfgFile, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conf.applyImrEngineReload(); err == nil || !strings.Contains(err.Error(), "client-stats-slots") {
+			t.Errorf("reload of a negative client-stats-slots: err %v, want a refusal naming it", err)
+		}
+	})
+	// Spelled as the docs have it, and otherwise: the start matches the key
+	// without regard to case, and so must the reload.
+	for _, line := range []string{"   client-stats:\n      enabled: true\n      max-clients: 100\n", "   Client-Stats:\n      enabled: true\n      Max-Clients: 100\n"} {
+		t.Run("old max-clients ignored: "+strings.Fields(line)[0], func(t *testing.T) {
+			conf := bootImrFromFile(t, imrRootForward+line)
+			res, err := conf.applyImrEngineReload()
+			if err != nil {
+				t.Fatalf("reload with the old max-clients line: %v", err)
+			}
+			if len(res.RestartRequired) != 0 {
+				t.Errorf("unchanged file reported as needing a restart: %v", res.RestartRequired)
 			}
 		})
 	}
