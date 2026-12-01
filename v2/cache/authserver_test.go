@@ -36,6 +36,54 @@ func TestAddrXportKeying_PerTransportIsolation(t *testing.T) {
 	}
 }
 
+// A probe of an address in backoff is claimed once per hold, only while the
+// address is in backoff, and leaves the backoff as it was; an answer clears
+// the backoff and the claim with it.
+func TestEndpointBackoffProbeClaim(t *testing.T) {
+	as := NewAuthServer("ns-probe.example.")
+	const addr = "192.0.2.9"
+	now := time.Now()
+	if as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second) {
+		t.Fatal("claimed a probe of an address not in backoff")
+	}
+	as.RecordAddressFailure(addr, core.TransportDo53, fmt.Errorf("i/o timeout"))
+	before := *as.SnapshotAddressBackoffs(now)[AddrXport{Addr: addr, Transport: core.TransportDo53}]
+	ends, backedOff := as.EndpointBackoffEnds(addr, 0, core.TransportDo53, now)
+	if !backedOff || !ends.Equal(before.NextTry) {
+		t.Fatalf("EndpointBackoffEnds = %s, %v; want %s, true", ends, backedOff, before.NextTry)
+	}
+	if as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDoT, now, time.Second) {
+		t.Error("claimed a probe over a transport that is not in backoff")
+	}
+	if !as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second) {
+		t.Fatal("no probe of an address in backoff")
+	}
+	if !as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
+		t.Error("the claimed probe does not hold")
+	}
+	if as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now.Add(500*time.Millisecond), time.Second) {
+		t.Error("a second probe within the hold")
+	}
+	later := now.Add(1500 * time.Millisecond)
+	if as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, later) {
+		t.Error("the probe still holds after its hold")
+	}
+	if !as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, later, time.Second) {
+		t.Error("no probe after the hold")
+	}
+	after := *as.SnapshotAddressBackoffs(now)[AddrXport{Addr: addr, Transport: core.TransportDo53}]
+	if after.FailureCount != before.FailureCount || !after.NextTry.Equal(before.NextTry) {
+		t.Errorf("claiming changed the backoff: %+v, was %+v", after, before)
+	}
+	if as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, before.NextTry.Add(time.Millisecond), time.Second) {
+		t.Error("claimed a probe after the backoff ended")
+	}
+	as.RecordAddressSuccess(addr, core.TransportDo53)
+	if as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, later) {
+		t.Error("the probe holds after an answer cleared the backoff")
+	}
+}
+
 // TestAddrXportKeying_SuccessClearsOnlyThatTransport verifies that
 // RecordAddressSuccess on one transport leaves backoff on other transports
 // intact.

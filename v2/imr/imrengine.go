@@ -136,6 +136,11 @@ type Imr struct {
 	// stopped is closed when the context given to Start ends before the
 	// resolver is Ready (WaitReady). Nil in an Imr built by hand.
 	stopped chan struct{}
+	// primeWake wakes the priming retry when a query waits for the resolver
+	// to be Ready (untilReady, primeRetrying). Buffered for one, so a send
+	// never blocks and several collapse into one wake-up. Nil in an Imr
+	// built by hand, which has no priming to wake.
+	primeWake chan struct{}
 	// primingErr is the error of the last failed priming attempt while the
 	// resolver is not ready (PrimingError), under primingMu, which guards
 	// PrimedVia and PrimedAt too.
@@ -462,6 +467,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	// needs no priming is settled: a resolver with nothing to prime is ready.
 	imr.ready = make(chan struct{})
 	imr.stopped = make(chan struct{})
+	imr.primeWake = make(chan struct{}, 1)
 	if imr.forwardZoneFor(".") != nil {
 		// The root is covered by a forward zone, so nothing is iterated: the
 		// root NS is never used to send a query, and there is nothing to
@@ -529,11 +535,13 @@ func warnUnreadableRootHints(lg *slog.Logger, hintsfile string) {
 
 // Start brings up an Imr built by New and keeps it going: it primes the
 // root, retrying until that works (primeRetrying), and then fetches and
-// validates the trust anchors' DNSKEY RRsets and keeps the root NS refreshed.
-// It probes the forward upstreams at once. It reads the configuration New
-// was given (bootConf), starts no listeners, and returns at once: the work runs
-// in goroutines that end when ctx does. Ready and WaitReady say when the
-// resolver is up; if ctx ends before that, WaitReady and Query fail at once.
+// validates the trust anchors' DNSKEY RRsets, again until a DS anchor's keys
+// have been matched (activateTrustAnchorsRetrying), and keeps the root NS
+// refreshed. It probes the forward upstreams at once. It reads the
+// configuration New was given (bootConf), starts no listeners, and returns at
+// once: the work runs in goroutines that end when ctx does. Ready and WaitReady
+// say when the resolver is up; if ctx ends before that, WaitReady and Query
+// fail at once.
 func (imr *Imr) Start(ctx context.Context) {
 	// Verify the forward upstreams are reachable, concurrently with normal
 	// operation: failures WARN and mark `config status` DEGRADED, they do
@@ -554,11 +562,7 @@ func (imr *Imr) Start(ctx context.Context) {
 		// themselves are in the cache already (loadConfiguredTrustAnchors, in
 		// New): a query that arrives first has its DNSKEY RRset fetched and
 		// validated against them on demand.
-		go func(ctx context.Context) {
-			if err := imr.activateTrustAnchors(ctx, imr.bootConf); err != nil {
-				imr.lgImr().Warn("trust anchor initialization failed", "err", err)
-			}
-		}(ctx)
+		go imr.activateTrustAnchorsRetrying(ctx, imr.bootConf)
 
 		// Keep an iterated root NS alive: priming fetches it once, and without
 		// this it expires on its TTL and cannot be re-fetched, because fetching
@@ -584,14 +588,21 @@ func (imr *Imr) Start(ctx context.Context) {
 // up with no resolver, the DelegationSyncher waited for it forever, and every DS
 // change a parent had to check was refused as unverifiable -- one root timeout
 // at boot cost a restart. So it is retried, as long as it takes.
+//
+// The listeners are open meanwhile (#1216), and a client's query waits for the
+// root within its budget (untilReady). The retry is kept short so that the
+// resolver is up soon after the root answers, and a waiting query wakes it, so
+// that the root is asked again at once rather than when the retry is due: a
+// test harness that starts its root after the resolver, or a network that
+// comes up late, costs the first query a second or two, not a minute.
 
 const (
-	primingFirstRetry = 5 * time.Second
-	primingMaxRetry   = 2 * time.Minute
+	primingFirstRetry = time.Second
+	primingMaxRetry   = 30 * time.Second
 )
 
-// primingRetryDelay is the wait before priming attempt attempt+2: 5s, doubling,
-// capped at two minutes.
+// primingRetryDelay is the wait before priming attempt attempt+2: 1s, doubling,
+// capped at 30 seconds. A waiting query cuts it short (primeRetrying).
 func primingRetryDelay(attempt int) time.Duration {
 	d := primingFirstRetry
 	for i := 0; i < attempt && d < primingMaxRetry; i++ {
@@ -607,7 +618,9 @@ func primingRetryDelay(attempt int) time.Duration {
 // whether the resolver is Ready. A resolver that is Ready already, with nothing
 // to prime, is left as it is. While priming keeps failing, PrimingError has the
 // latest reason, and so has the ErrorSink (`config status` shows DEGRADED);
-// both are cleared once it works.
+// both are cleared once it works. A query waiting for the resolver
+// (untilReady) wakes the wait between attempts: the next one is made at once,
+// though never sooner than primingFirstRetry after the last one began.
 func (imr *Imr) primeRetrying(ctx context.Context, prime func(context.Context) error, delay func(attempt int) time.Duration) bool {
 	select {
 	case <-imr.Ready():
@@ -615,6 +628,7 @@ func (imr *Imr) primeRetrying(ctx context.Context, prime func(context.Context) e
 	default:
 	}
 	for attempt := 0; ; attempt++ {
+		began := time.Now()
 		err := prime(ctx)
 		if err == nil {
 			if attempt > 0 {
@@ -635,7 +649,22 @@ func (imr *Imr) primeRetrying(ctx context.Context, prime func(context.Context) e
 		case <-ctx.Done():
 			return false
 		case <-time.After(wait):
+		case <-imr.primeWake:
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(time.Until(began.Add(primingFirstRetry))):
+			}
 		}
+	}
+}
+
+// wakePriming wakes the priming retry, if it is waiting (primeRetrying). It
+// never blocks.
+func (imr *Imr) wakePriming() {
+	select {
+	case imr.primeWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -896,18 +925,31 @@ func (imr *Imr) queryWhenReady(ctx context.Context, qname string, qtype uint16, 
 	select {
 	case <-imr.Ready():
 	default:
-		// The budget imrQuery applies is counted from here, as the deadline
-		// it inherits.
-		if budget := imr.Tuning.QueryBudget; budget > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, budget)
-			defer cancel()
-		}
-		if err := imr.WaitReady(ctx); err != nil {
+		var cancel context.CancelFunc
+		var err error
+		ctx, cancel, err = imr.untilReady(ctx)
+		defer cancel()
+		if err != nil {
 			return nil, err
 		}
 	}
 	return imr.imrQuery(ctx, qname, qtype, qclass, fresh)
+}
+
+// untilReady is the wait of a query that comes before the resolver is Ready
+// (queryWhenReady, Responder). It wakes the priming retry (wakePriming), so
+// that the root is asked again now rather than when the retry is due, and
+// waits for it within ctx and the query budget (imrengine.tuning.query-budget).
+// It returns ctx bounded by that budget, for the rest of the query: the budget
+// the query applies is counted from here, as the deadline it inherits. The
+// error is WaitReady's.
+func (imr *Imr) untilReady(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	cancel := context.CancelFunc(func() {})
+	if budget := imr.Tuning.QueryBudget; budget > 0 {
+		ctx, cancel = context.WithTimeout(ctx, budget)
+	}
+	imr.wakePriming()
+	return ctx, cancel, imr.WaitReady(ctx)
 }
 
 func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass uint16, fresh bool) (*Response, error) {
@@ -1211,6 +1253,29 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 	// untranslated compact denial.
 	if msgoptions.CO {
 		edns0.SetCO(m)
+	}
+
+	// The listeners are open before the root is primed (#1216). A query that
+	// comes first waits for it, as a Query does (untilReady), and is answered
+	// SERVFAIL with EDE 14 (Not Ready) if the root has not answered within the
+	// query budget: nothing is answered from before then, the cache included.
+	select {
+	case <-imr.Ready():
+	default:
+		var cancel context.CancelFunc
+		var err error
+		ctx, cancel, err = imr.untilReady(ctx)
+		defer cancel()
+		if err != nil {
+			imr.lgImr().Debug("ImrResponder: not ready", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
+			m.SetRcode(r, dns.RcodeServerFailure)
+			if r.IsEdns0() != nil {
+				edns0.AttachEDEToResponseWithText(m, dns.ExtendedErrorCodeNotReady,
+					"the resolver has not primed the root yet", msgoptions.DO)
+			}
+			w.WriteMsg(m)
+			return
+		}
 	}
 
 	crrset := imr.Cache.Get(qname, qtype)
@@ -1987,27 +2052,84 @@ func (imr *Imr) initializeImrTrustAnchors(ctx context.Context, ic Config) error 
 //
 // One zone that fails does not stop the others: every anchor zone is Secure
 // from the moment it was loaded, and one whose DNSKEY RRset was not fetched
-// here has it fetched on demand.
+// here has it fetched on demand. Start processes a DS anchor that failed again
+// until its keys match (activateTrustAnchorsRetrying).
 func (imr *Imr) activateTrustAnchors(ctx context.Context, ic Config) error {
+	_, err := imr.activateTrustAnchorZones(ctx, ic)
+	return err
+}
+
+// anchorKeysRetry is how long to wait between attempts to match a DS trust
+// anchor to its zone's keys (activateTrustAnchorsRetrying), as the root probe
+// waits for the root (rootProbeRetry). The last wait repeats, for as long as
+// the resolver runs. A variable so that a test can shorten it.
+var anchorKeysRetry = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute}
+
+// activateTrustAnchorsRetrying is activateTrustAnchors for Start. A DS anchor
+// whose zone failed (processTrustAnchorZone: its DNSKEY RRset could not be
+// fetched, or no key in it matches the DS and validates the set) is processed
+// again, after 5s, 15s, 30s and then every minute, until it succeeds or ctx
+// ends (#1229).
+//
+// Until then the zone is Secure and its signed data still validates against
+// the DS, but no trust anchor key is loaded for it. A delegation that nothing
+// above it judges is then Indeterminate rather than Insecure
+// (ReferralChildState, ruling F2), and with a trust anchor configured a signed
+// answer from below it is SERVFAIL. One transient failure at start-up used to
+// leave the resolver so until a restart. A zone with only DNSKEY anchors has
+// its keys from the configuration, and is not retried.
+func (imr *Imr) activateTrustAnchorsRetrying(ctx context.Context, ic Config) {
+	pending, err := imr.activateTrustAnchorZones(ctx, ic)
+	if err != nil {
+		imr.lgImr().Warn("trust anchor initialization failed", "err", err)
+	}
+	for attempt := 0; len(pending) > 0; attempt++ {
+		wait := anchorKeysRetry[min(attempt, len(anchorKeysRetry)-1)]
+		imr.lgImr().Warn("DS trust anchor not matched to its zone's keys yet; until it is, no trust anchor key"+
+			" is loaded for it and delegations nothing else judges stay indeterminate. Will retry",
+			"zones", slices.Sorted(maps.Keys(pending)), "retry-in", wait)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		for name := range pending {
+			if err := imr.processTrustAnchorZone(ctx, name, pending); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				imr.lgImr().Warn("DS trust anchor still not matched", "zone", name, "attempt", attempt+2, "err", err)
+				continue
+			}
+			imr.lgImr().Info("DS trust anchor matched to its zone's keys after failed attempts", "zone", name, "attempts", attempt+2)
+			delete(pending, name)
+		}
+	}
+}
+
+// activateTrustAnchorZones is activateTrustAnchors. It also returns the DS
+// anchors of the zones that failed, by zone, for Start to retry.
+func (imr *Imr) activateTrustAnchorZones(ctx context.Context, ic Config) (map[string][]*dns.DS, error) {
 	if imr.anchorsErr != nil {
-		return imr.anchorsErr
+		return nil, imr.anchorsErr
 	}
 	ta := imr.anchors
 	if ta.empty() {
 		probe, why := ic.RootAnchorProbe()
 		if !probe {
-			return nil
+			return nil, nil
 		}
 		ta = newTrustAnchors()
 		ta.add(imr.rootAnchorByProbe(ctx, why), nil)
 		if ta.empty() {
-			return nil
+			return nil, nil
 		}
 		imr.installTrustAnchors(ta)
 	}
 	names := ta.zones()
 	imr.lgImr().Info("processing trust anchor zones", "count", len(names), "names", names)
 	var errs []error
+	failed := map[string][]*dns.DS{}
 	for _, name := range names {
 		// An anchor zone this server hosts is its own trust point once it
 		// answers (holdOwnZoneKeys). The resolver starts before the zones
@@ -2023,7 +2145,10 @@ func (imr *Imr) activateTrustAnchors(ctx context.Context, ic Config) error {
 		}
 		if err := imr.processTrustAnchorZone(ctx, name, ta.ds); err != nil {
 			errs = append(errs, fmt.Errorf("trust anchor %s: %w", name, err))
+			if dslist := ta.ds[name]; len(dslist) > 0 {
+				failed[name] = dslist
+			}
 		}
 	}
-	return errors.Join(errs...)
+	return failed, errors.Join(errs...)
 }

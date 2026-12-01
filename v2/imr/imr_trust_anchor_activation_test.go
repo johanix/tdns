@@ -6,10 +6,12 @@ package imr
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -347,5 +349,166 @@ func TestAnIslandAnchorOutlivesItsSeededDS(t *testing.T) {
 	wantSecure(t, askType(t, imr, zone, dns.TypeNS))
 	if state := zoneStateOf(imr, zone); state != cache.ValidationStateToString[cache.ValidationStateSecure] {
 		t.Errorf("%s is %s, want secure", zone, state)
+	}
+}
+
+// A DS anchor whose zone's keys could not be fetched at start-up, or did not
+// match it, is processed again until they do (#1229). Until then no trust
+// anchor key is loaded, and unsigned delegations below it are not judged
+// insecure (ruling F2). It used to stay so until a restart.
+
+// fastAnchorRetry makes Start's trust anchor retry wait a millisecond, for the
+// rest of the test.
+func fastAnchorRetry(t *testing.T) {
+	t.Helper()
+	prev := anchorKeysRetry
+	anchorKeysRetry = []time.Duration{time.Millisecond}
+	t.Cleanup(func() { anchorKeysRetry = prev })
+}
+
+// retryTrustAnchors is New's and Start's halves of the trust anchor set-up,
+// as initializeImrTrustAnchors is, with Start's retry.
+func retryTrustAnchors(ctx context.Context, imr *Imr, ic Config) {
+	imr.loadConfiguredTrustAnchors(ic)
+	imr.activateTrustAnchorsRetrying(ctx, ic)
+}
+
+// anchorKeyLoaded reports whether key is a trust anchor key of its zone: a DS
+// anchor has been matched to it (AddTrustAnchorKey).
+func anchorKeyLoaded(imr *Imr, key *dns.DNSKEY) bool {
+	k := imr.Cache.DnskeyCache.Get(key.Hdr.Name, key.KeyTag())
+	return k != nil && k.TrustAnchor
+}
+
+// waitForAnchorKey waits up to five seconds for key to be loaded as a trust
+// anchor key.
+func waitForAnchorKey(t *testing.T, imr *Imr, key *dns.DNSKEY, fetches *atomic.Int32) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if anchorKeyLoaded(imr, key) {
+			return
+		}
+	}
+	t.Fatalf("no trust anchor key %d after %d fetches", key.KeyTag(), fetches.Load())
+}
+
+// The keys of the root's DS anchor cannot be fetched at first, then can, and
+// the anchor is matched to them: through Start, as a daemon runs it.
+func TestADSAnchorWhoseFetchFailedIsRetried(t *testing.T) {
+	restoreProcessWideTuning(t)
+	fastAnchorRetry(t)
+	addr, port, _, stop := startTestUpstream(t)
+	defer stop()
+	root := newTestRoot(t, time.Now())
+	noRefresh := false
+	imr, err := New(context.Background(), Config{Forward: rootForward(addr, port), TrustAnchorDS: root.ds.String(),
+		Testing: TestingConf{RootRefresh: &noRefresh}}, Options{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var fetches atomic.Int32
+	imr.anchorKeysFetch = func(context.Context, string) (*core.RRset, map[string]*cache.AuthServer, string, error) {
+		if fetches.Add(1) <= 2 {
+			return nil, nil, "", errors.New("failed to fetch . DNSKEY: i/o timeout")
+		}
+		return root.rrset, nil, "", nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	imr.Start(ctx)
+	waitForAnchorKey(t, imr, root.ksk, &fetches)
+	if n := fetches.Load(); n != 3 {
+		t.Errorf("fetched the keys %d times, want 3: two failures and the match", n)
+	}
+}
+
+// Keys that do not match the anchor are fetched again too: a key the DS names
+// may not be published yet. The anchor is matched once it is.
+func TestADSAnchorIsRetriedUntilAKeyMatches(t *testing.T) {
+	fastAnchorRetry(t)
+	root, other := newTestRoot(t, time.Now()), newTestRoot(t, time.Now())
+	imr := newAnchorTestImr(t)
+	var fetches atomic.Int32
+	imr.anchorKeysFetch = func(context.Context, string) (*core.RRset, map[string]*cache.AuthServer, string, error) {
+		if fetches.Add(1) <= 2 {
+			return other.rrset, nil, "", nil
+		}
+		return root.rrset, nil, "", nil
+	}
+	retryTrustAnchors(t.Context(), imr, Config{TrustAnchorDS: root.ds.String()})
+	if !anchorKeyLoaded(imr, root.ksk) {
+		t.Fatalf("no trust anchor key after %d fetches", fetches.Load())
+	}
+	if anchorKeyLoaded(imr, other.ksk) {
+		t.Error("a key that does not match the anchor was loaded as a trust anchor key")
+	}
+}
+
+// A compiled-in root anchor chosen by the root's keys (rootAnchorByProbe) is a
+// DS anchor like any other: when the fetch after the probe fails, it is
+// retried, and the anchor is matched.
+func TestARootAnchorChosenByProbeIsRetried(t *testing.T) {
+	fastAnchorRetry(t)
+	root := newTestRoot(t, time.Now())
+	useTestRootAnchor(t, root)
+	imr := newAnchorTestImr(t)
+	var fetches atomic.Int32
+	imr.anchorKeysFetch = func(context.Context, string) (*core.RRset, map[string]*cache.AuthServer, string, error) {
+		if fetches.Add(1) == 2 { // the probe's fetch succeeds, the next fails
+			return nil, nil, "", errors.New("failed to fetch . DNSKEY: i/o timeout")
+		}
+		return root.rrset, nil, "", nil
+	}
+	retryTrustAnchors(t.Context(), imr, Config{Stubs: []StubConf{stubConf(".", "a.root.test.", "192.0.2.1")}})
+	if !anchorKeyLoaded(imr, root.ksk) {
+		t.Fatalf("no trust anchor key after %d fetches", fetches.Load())
+	}
+	if n := fetches.Load(); n != 3 {
+		t.Errorf("fetched the keys %d times, want 3: the probe, the failure and the match", n)
+	}
+}
+
+// The retry ends with the resolver. A zone with only a DNSKEY anchor has its
+// key from the configuration, and is not retried.
+func TestTheTrustAnchorRetryEndsWithTheContext(t *testing.T) {
+	fastAnchorRetry(t)
+	root := newTestRoot(t, time.Now())
+	for _, tc := range []struct {
+		name      string
+		ic        Config
+		wantRetry bool
+	}{
+		{"DS anchor", Config{TrustAnchorDS: root.ds.String()}, true},
+		{"DNSKEY anchor", Config{TrustAnchorDNSKEY: root.ksk.String()}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr := newAnchorTestImr(t)
+			var fetches atomic.Int32
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			imr.anchorKeysFetch = func(context.Context, string) (*core.RRset, map[string]*cache.AuthServer, string, error) {
+				if fetches.Add(1) == 3 {
+					cancel()
+				}
+				return nil, nil, "", errors.New("failed to fetch . DNSKEY: i/o timeout")
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				retryTrustAnchors(ctx, imr, tc.ic)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("still retrying after the context ended")
+			}
+			want := int32(1)
+			if tc.wantRetry {
+				want = 3
+			}
+			if n := fetches.Load(); n != want {
+				t.Errorf("fetched the keys %d times, want %d", n, want)
+			}
+		})
 	}
 }

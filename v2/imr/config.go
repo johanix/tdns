@@ -72,9 +72,11 @@ type Config struct {
 type TestingConf struct {
 	// Priming false seeds the cache from the root hints and marks it primed,
 	// without the live ". NS" query. A harness such as Deckard starts its
-	// scripted servers only once the resolver accepts connections, and the
-	// resolver listens only once priming has succeeded: without this switch it
-	// never becomes ready there.
+	// scripted servers only once the resolver accepts connections. The
+	// resolver used to listen only once priming had succeeded, and without
+	// this switch it never became ready there. It listens at once now
+	// (#1216), and answers SERVFAIL, Not Ready, until it is primed; the switch
+	// still spares a harness the priming query.
 	Priming *bool `yaml:"priming" mapstructure:"priming"`
 
 	// Faketime makes the resolver's data time -- what signatures, cache

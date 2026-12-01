@@ -22,9 +22,10 @@ type dsProofKey struct{}
 //
 //   - None: the verdict referrals always gave, Insecure once a trust anchor key
 //     has been loaded (hasTrustAnchorKey) and Indeterminate before that, as on
-//     main. A DS anchor gets its key only when start-up activation matches it
-//     to its zone's DNSKEY RRset. If that never succeeds, this stays
-//     Indeterminate, failing closed, until a restart.
+//     main. A DS anchor gets its key only when activation matches it to its
+//     zone's DNSKEY RRset. Until that succeeds, this stays Indeterminate,
+//     failing closed; the resolver retries the activation until it does
+//     (#1229).
 //   - Insecure or Indeterminate: nothing below it has a chain of trust either,
 //     and the child takes its state.
 //   - Secure: the parent signs its delegations, so a child without a DS must be

@@ -165,7 +165,7 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 					addr, nsname, core.TransportToString[effTransport], server.GetAlpn(), qname, dns.TypeToString[qtype])
 			}
 
-			r, _, wireTransport, ep, err := imr.tryServer(ctx, server, zone, addr, transport, m, qname, qtype, dnskeyBypass, trafficClass(ctx, privacy), attemptSelection{family: tuple.Family, probe: tuple.Probe, tried: triedBefore, dnskey: dnskey})
+			r, _, wireTransport, ep, err := imr.tryServer(ctx, server, zone, addr, transport, m, qname, qtype, dnskeyBypass, trafficClass(ctx, privacy), attemptSelection{family: tuple.Family, probe: tuple.Probe, tried: triedBefore, dnskey: dnskey, backoffProbe: tuple.BackoffProbe})
 			if dnskeyBypass {
 				// Under the endpoint tryServer dialed. An attempt that
 				// dialed none is not recorded (dnskeyTried).

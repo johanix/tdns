@@ -27,6 +27,14 @@ import (
 
 const coldNoTuples = "no auth-server attempts made"
 
+// coldProbeOnly reports whether err is that of a query whose one attempt was
+// the probe of Do53 in server backoff (selectOrProbe, #1217): the server had
+// no other transport. The attempt fails for want of a DNS client in the test
+// cache.
+func coldProbeOnly(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "attempts=1") && strings.Contains(err.Error(), "/do53")
+}
+
 // newColdTestImr is newStrictTestImr with Do53 to the child's server in
 // backoff.
 func newColdTestImr(t *testing.T, wait time.Duration) (*Imr, *cache.AuthServer, map[string]*cache.AuthServer) {
@@ -77,6 +85,8 @@ func TestColdQueryStartsTheSignalLookup(t *testing.T) {
 	if elapsed >= 5*time.Second {
 		t.Errorf("waited %s, the whole bound, for a lookup that failed at once", elapsed)
 	}
+	// The lookup's own query took the server's backoff probe (selectOrProbe),
+	// which holds for a while: the query itself made no attempt.
 	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
 		t.Errorf("got %v, want no attempt: the server has no transport left", err)
 	}
@@ -106,8 +116,8 @@ func TestColdQueryDoesNotWaitOnADenial(t *testing.T) {
 	if elapsed > time.Second {
 		t.Errorf("waited %s on a denied signal", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 	if snap := imr.TransportSignalDiscovery.Snapshot(); len(snap) != 0 {
 		t.Errorf("a lookup was started although the signal is denied: %v", snap)
@@ -126,8 +136,8 @@ func TestColdQueryDoesNotWaitOnAFailedLookup(t *testing.T) {
 	if elapsed > time.Second {
 		t.Errorf("waited %s on a failed lookup", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 	if st := imr.TransportSignalDiscovery.Snapshot()[strictChildOwner]; st.AttemptCount != 1 {
 		t.Errorf("the lookup was retried during its cooldown: %d attempts", st.AttemptCount)
@@ -145,8 +155,8 @@ func TestColdQueryStopsAtTheBound(t *testing.T) {
 	if elapsed < 300*time.Millisecond || elapsed > 500*time.Millisecond {
 		t.Errorf("waited %s, want about the 300ms bound, once", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 }
 
@@ -288,8 +298,8 @@ func TestColdQueryOffWhenSignalsAreOff(t *testing.T) {
 	imr, _, serverMap := newColdTestImr(t, 5*time.Second)
 	imr.Options[OptUseTransportSignals] = "false"
 
-	if _, err := coldQuery(context.Background(), imr, serverMap); err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if _, err := coldQuery(context.Background(), imr, serverMap); !coldProbeOnly(err) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 	if snap := imr.TransportSignalDiscovery.Snapshot(); len(snap) != 0 {
 		t.Errorf("a lookup was started with transport signals off: %v", snap)
@@ -306,8 +316,8 @@ func TestSignalLookupDoesNotWaitForSignals(t *testing.T) {
 	if elapsed > time.Second {
 		t.Errorf("a signal lookup waited %s for a signal lookup", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 }
 
@@ -642,8 +652,8 @@ func TestColdQueryWaitsWithinTheBudgetItInherits(t *testing.T) {
 	if elapsed > 150*time.Millisecond {
 		t.Errorf("waited %s although the query's budget was spent", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 }
 

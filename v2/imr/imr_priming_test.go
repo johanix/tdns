@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/johanix/tdns/v2/cache"
 	"github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -121,15 +123,178 @@ func TestPrimingIsSkippedWhenReady(t *testing.T) {
 }
 
 func TestPrimingRetryDelay(t *testing.T) {
-	want := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second,
-		80 * time.Second, 2 * time.Minute, 2 * time.Minute}
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
+		16 * time.Second, 30 * time.Second, 30 * time.Second}
 	for attempt, w := range want {
 		if got := primingRetryDelay(attempt); got != w {
 			t.Errorf("attempt %d: %v, want %v", attempt, got, w)
 		}
 	}
-	if got := primingRetryDelay(1000); got != 2*time.Minute {
-		t.Errorf("attempt 1000: %v, want the two-minute cap", got)
+	if got := primingRetryDelay(1000); got != 30*time.Second {
+		t.Errorf("attempt 1000: %v, want the 30-second cap", got)
+	}
+}
+
+// notPrimedImr is a resolver built by hand whose root is still being primed,
+// with what primeRetrying and Responder need.
+func notPrimedImr(t *testing.T) *Imr {
+	t.Helper()
+	imr := newTestImr(t)
+	imr.ready, imr.readyOnce = make(chan struct{}), sync.Once{}
+	imr.primeWake = make(chan struct{}, 1)
+	imr.errorRegistry = newTestErrorSink()
+	return imr
+}
+
+// respondLater runs Responder for r in a goroutine, and returns the channel
+// the response comes on.
+func respondLater(imr *Imr, r *dns.Msg, opts *edns0.MsgOptions) <-chan *dns.Msg {
+	done := make(chan *dns.Msg, 1)
+	go func() {
+		cw := &captureWriter{}
+		imr.Responder(context.Background(), cw, r, r.Question[0].Name, r.Question[0].Qtype, opts)
+		done <- cw.got
+	}()
+	return done
+}
+
+func notReadyEDE(m *dns.Msg) *dns.EDNS0_EDE {
+	if opt := m.IsEdns0(); opt != nil {
+		for _, o := range opt.Option {
+			if e, ok := o.(*dns.EDNS0_EDE); ok && e.InfoCode == dns.ExtendedErrorCodeNotReady {
+				return e
+			}
+		}
+	}
+	return nil
+}
+
+// The listeners are open before the root is primed (#1216). A client's query
+// that comes first waits for it, and is answered once it is primed: here from
+// the cache, which it was not answered from before.
+func TestResponderWaitsForPriming(t *testing.T) {
+	imr := notPrimedImr(t)
+	imr.Tuning.QueryBudget = 5 * time.Second
+	const qname = "cached.example."
+	imr.Cache.Set(qname, dns.TypeA, &cache.CachedRRset{
+		Name: qname, RRtype: dns.TypeA, Context: cache.ContextAnswer,
+		RRset: &core.RRset{Name: qname, Class: dns.ClassINET, RRtype: dns.TypeA,
+			RRs: []dns.RR{mustRR(t, qname+" 3600 IN A 192.0.2.7")}},
+		Expiration: time.Now().Add(time.Hour),
+	})
+
+	r, opts := verdictQueryMsg(qname, dns.TypeA, true)
+	done := respondLater(imr, r, opts)
+	select {
+	case m := <-done:
+		t.Fatalf("answered before the root was primed:\n%v", m)
+	case <-time.After(100 * time.Millisecond):
+	}
+	imr.markReady()
+	select {
+	case m := <-done:
+		if m == nil || m.Rcode != dns.RcodeSuccess || len(m.Answer) != 1 {
+			t.Errorf("once primed: %v; want the cached answer", m)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("not answered once primed")
+	}
+}
+
+// A root that is not primed within the query's budget is answered SERVFAIL
+// with EDE 14, Not Ready, for a client that sent EDNS, and a plain SERVFAIL,
+// with no OPT, for one that did not. A resolver that stopped before it was
+// ready answers so at once.
+func TestResponderAnswersNotReadyUntilPrimed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		edns    bool
+		stopped bool
+	}{
+		{"edns", true, false},
+		{"plain DNS", false, false},
+		{"stopped", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr := notPrimedImr(t)
+			imr.stopped = make(chan struct{})
+			imr.Tuning.QueryBudget = 100 * time.Millisecond
+			if tc.stopped {
+				imr.Tuning.QueryBudget = time.Hour
+				close(imr.stopped)
+			}
+			var m *dns.Msg
+			r, opts := verdictQueryMsg("www.example.", dns.TypeA, tc.edns)
+			select {
+			case m = <-respondLater(imr, r, opts):
+			case <-time.After(5 * time.Second):
+				t.Fatal("not answered")
+			}
+			if m == nil || m.Rcode != dns.RcodeServerFailure || len(m.Answer) != 0 {
+				t.Fatalf("got %v; want SERVFAIL", m)
+			}
+			ede := notReadyEDE(m)
+			switch {
+			case tc.edns && ede == nil:
+				t.Errorf("no EDE 14 (Not Ready) in:\n%v", m)
+			case !tc.edns && m.IsEdns0() != nil:
+				t.Errorf("an OPT in the answer to a query without one:\n%v", m)
+			}
+		})
+	}
+}
+
+// verdictQueryMsg is a recursive query for qname, with EDNS if edns is set,
+// and the options Responder is given for it.
+func verdictQueryMsg(qname string, qtype uint16, edns bool) (*dns.Msg, *edns0.MsgOptions) {
+	r := new(dns.Msg)
+	r.SetQuestion(qname, qtype)
+	r.RecursionDesired = true
+	if edns {
+		r.SetEdns0(1232, false)
+	}
+	return r, &edns0.MsgOptions{RD: true}
+}
+
+// A query that waits for the root wakes the priming retry: the root is asked
+// again at once, not when the retry is due, and the query is answered.
+func TestAWaitingQueryWakesPriming(t *testing.T) {
+	imr := notPrimedImr(t)
+	imr.Tuning.QueryBudget = 5 * time.Second
+	const qname = "cached.example."
+	imr.Cache.Set(qname, dns.TypeA, &cache.CachedRRset{
+		Name: qname, RRtype: dns.TypeA, Context: cache.ContextAnswer,
+		RRset: &core.RRset{Name: qname, Class: dns.ClassINET, RRtype: dns.TypeA,
+			RRs: []dns.RR{mustRR(t, qname+" 3600 IN A 192.0.2.7")}},
+		Expiration: time.Now().Add(time.Hour),
+	})
+	var calls atomic.Int32
+	prime := func(context.Context) error {
+		if calls.Add(1) == 1 {
+			return errors.New("priming: connection refused")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go imr.primeRetrying(ctx, prime, func(int) time.Duration { return time.Hour })
+	for deadline := time.Now().Add(5 * time.Second); imr.PrimingError() == nil; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the first priming attempt did not fail")
+		}
+	}
+
+	r, opts := verdictQueryMsg(qname, dns.TypeA, true)
+	select {
+	case m := <-respondLater(imr, r, opts):
+		if m == nil || m.Rcode != dns.RcodeSuccess || len(m.Answer) != 1 {
+			t.Errorf("got %v; want the cached answer once the woken attempt primed the root", m)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("not answered: the query did not wake the priming retry")
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("primed %d times, want 2", n)
 	}
 }
 

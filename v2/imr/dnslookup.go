@@ -221,15 +221,18 @@ func AuthDNSQuery(qname string, lg *log.Logger, nameservers []string,
 // would dial then (attemptKey), a redirect target's or the server's own.
 // FamilyUnknown for a tuple made elsewhere. Probe is whether selection let
 // the tuple through as that family's recovery probe (ShouldProbe), the
-// family being suspect.
+// family being suspect. BackoffProbe is whether the tuple is sent although
+// its address is in server backoff, every tuple of the zone being so
+// (selectOrProbe).
 type ServerAddrXportTuple struct {
-	Server    *cache.AuthServer
-	Addr      string
-	NSName    string
-	Transport core.Transport
-	Rank      int
-	Family    cache.AddressFamily
-	Probe     bool
+	Server       *cache.AuthServer
+	Addr         string
+	NSName       string
+	Transport    core.Transport
+	Rank         int
+	Family       cache.AddressFamily
+	Probe        bool
+	BackoffProbe bool
 }
 
 // hostLocalAddr reports whether addr, a bare IP literal, reaches this host: a
@@ -393,15 +396,8 @@ func (imr *Imr) selectServerTuples(ctx context.Context, qname string, qtype uint
 		}
 	}
 
-	// A zero-tuple result is always a dead end: the query loop below never
-	// runs, the caller sees attempts==0, and the only trace is a phrase inside
-	// an error string. It is never normal and never recoverable, so say why --
-	// at WARN, and not gated on debug, because this is exactly the state that
-	// is impossible to diagnose after the fact.
 	if warn && len(tuples) == 0 && len(suspectTuples) == 0 {
-		imr.lgDns().Warn("prioritizeServers: no usable (server, addr, transport) tuples; the query cannot be sent",
-			"qname", qname, "zone", zoneName, "servers", len(serverMap),
-			"privacy", privacy.String(), "why", imr.explainNoTuplesFor(ctx, serverMap, zone, qname, privacy, allowHostLocal))
+		imr.warnNoTuples(ctx, qname, zoneName, zone, serverMap, privacy)
 	}
 
 	sortTuplesByRankThenRTT(tuples, func(tup ServerAddrXportTuple) (time.Duration, bool) {
@@ -411,6 +407,118 @@ func (imr *Imr) selectServerTuples(ctx context.Context, qname string, qtype uint
 	// reachable in principle, just deprioritized while the family is suspect.
 	tuples = append(tuples, suspectTuples...)
 	return zoneName, zone, tuples
+}
+
+// warnNoTuples says that no (server, addr, transport) tuple is left for
+// qname, and why (explainNoTuples). A zero-tuple result is always a dead end:
+// the query loop never runs, the caller sees attempts==0, and the only trace
+// is a phrase inside an error string. It is never normal, so it is said at
+// WARN, and not gated on debug, because this is exactly the state that is
+// impossible to diagnose after the fact.
+func (imr *Imr) warnNoTuples(ctx context.Context, qname, zoneName string, zone *cache.Zone, serverMap map[string]*cache.AuthServer, privacy edns0.PrivacyLevel) {
+	imr.lgDns().Warn("prioritizeServers: no usable (server, addr, transport) tuples; the query cannot be sent",
+		"qname", qname, "zone", zoneName, "servers", len(serverMap),
+		"privacy", privacy.String(), "why", imr.explainNoTuplesFor(ctx, serverMap, zone, qname, privacy, imr.allowHostLocalServers()))
+}
+
+// backoffProbeHold is how long a probe of an address in backoff
+// (claimBackoffProbe) holds back the next probe of it: the client's timeout,
+// so that two are not in flight at once and an address that stays down is
+// asked at most once in that time.
+const backoffProbeHold = core.DefaultClientTimeout
+
+// selectOrProbe is the query loop's last selection (awaitUsableTuples). When
+// no tuple is usable, and some are held back only by their server backoff, the
+// query goes to the one whose backoff ends first rather than to none (#1217).
+// One refused or lost query to the only server of a zone (a private root, a
+// stub zone with one server) used to take everything under it down for the
+// whole backoff, and no query was sent that could learn that the server
+// answers again.
+//
+// The probe is claimed per address (ClaimEndpointBackoffProbe), so a burst of
+// queries sends one, not one each: a query that finds the address claimed
+// probes the one whose backoff ends next, and with none left it is not sent,
+// as before. A probe that fails is not recorded against the address, nor
+// against its address family: it leaves the backoff as it was, neither longer
+// nor counted again (#913, #946). One that succeeds clears it, as any answer
+// does.
+//
+// A tuple held back by anything else is not probed: one lame for the zone,
+// one on an address family held suspect (the family tracker probes those
+// itself), one whose endpoint cannot be resolved. With no probe to send,
+// it says why nothing can be sent, as prioritizeServers does.
+func (imr *Imr) selectOrProbe(ctx context.Context, qname string, qtype uint16, serverMap map[string]*cache.AuthServer, privacy edns0.PrivacyLevel) (string, *cache.Zone, []ServerAddrXportTuple) {
+	zoneName, zone, tuples := imr.selectServerTuples(ctx, qname, qtype, serverMap, privacy, false, nil)
+	if len(tuples) > 0 {
+		return zoneName, zone, tuples
+	}
+	if tup, ends, ok := imr.claimBackoffProbe(ctx, qname, serverMap, zone, privacy); ok {
+		imr.lgDns().Info("every usable (server, addr, transport) tuple is in server backoff; sending to the one whose backoff ends first",
+			"qname", qname, "zone", zoneName, "ns", tup.NSName, "addr", tup.Addr,
+			"transport", core.TransportToString[tup.Transport], "backoff-ends", ends.Format(time.RFC3339))
+		return zoneName, zone, []ServerAddrXportTuple{tup}
+	}
+	imr.warnNoTuples(ctx, qname, zoneName, zone, serverMap, privacy)
+	return zoneName, zone, nil
+}
+
+// claimBackoffProbe finds the tuples of serverMap that selection leaves out
+// only for the server backoff of the address an attempt would dial
+// (attemptKey), and claims the probe of the one whose backoff ends first that
+// no other query has claimed. It returns that tuple, marked BackoffProbe, and
+// when its backoff ends.
+func (imr *Imr) claimBackoffProbe(ctx context.Context, qname string, serverMap map[string]*cache.AuthServer, zone *cache.Zone, privacy edns0.PrivacyLevel) (ServerAddrXportTuple, time.Time, bool) {
+	type candidate struct {
+		tup  ServerAddrXportTuple
+		at   endpointDial
+		ends time.Time
+	}
+	now := time.Now()
+	allowHostLocal := imr.allowHostLocalServers()
+	var candidates []candidate
+	for nsname, server := range serverMap {
+		if server == nil {
+			continue
+		}
+		transports := candidateTransports(server, qname, privacy)
+		for _, addr := range server.GetAddrs() {
+			if !mayQueryAddr(server, addr, allowHostLocal) {
+				continue
+			}
+			for rank, t := range transports {
+				d, ok := imr.attemptKey(ctx, server, zone, addr, t, false)
+				if !ok {
+					continue
+				}
+				ends, backedOff := d.server.EndpointBackoffEnds(d.addr, d.keyPort, t, now)
+				if !backedOff || !zone.IsZoneEndpointAvailable(d.addr, d.keyPort, t) {
+					continue
+				}
+				fam := cache.FamilyOf(d.addr)
+				if imr.FamilyTracker.IsSuspect(fam) {
+					continue
+				}
+				candidates = append(candidates, candidate{
+					tup: ServerAddrXportTuple{Server: server, Addr: addr, NSName: nsname, Transport: t,
+						Rank: rank, Family: fam, BackoffProbe: true},
+					at:   d,
+					ends: ends,
+				})
+			}
+		}
+	}
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		if c := a.ends.Compare(b.ends); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.tup.Rank, b.tup.Rank)
+	})
+	for _, c := range candidates {
+		if c.at.server.ClaimEndpointBackoffProbe(c.at.addr, c.at.keyPort, c.tup.Transport, now, backoffProbeHold) {
+			return c.tup, c.ends, true
+		}
+	}
+	return ServerAddrXportTuple{}, time.Time{}, false
 }
 
 // awaitUsableTuples is prioritizeServersFor for the query loop. When no
@@ -428,6 +536,9 @@ func (imr *Imr) selectServerTuples(ctx context.Context, qname string, qtype uint
 // Before it selects, it waits for the signal lookups of the servers that are
 // still looking theirs up (awaitRunningSignalLookups), so that the query goes
 // out over what the signal offers rather than over Do53 first.
+//
+// When the wait leaves no tuple either, the query goes to the address whose
+// server backoff ends first (selectOrProbe).
 func (imr *Imr) awaitUsableTuples(ctx context.Context, budget *signalWaitBudget, qname string, qtype uint16, serverMap map[string]*cache.AuthServer, privacy edns0.PrivacyLevel) (string, *cache.Zone, []ServerAddrXportTuple) {
 	imr.awaitRunningSignalLookups(ctx, budget, qtype, serverMap)
 	zoneName, zone, tuples := imr.selectServerTuples(ctx, qname, qtype, serverMap, privacy, false, nil)
@@ -458,7 +569,7 @@ func (imr *Imr) awaitUsableTuples(ctx context.Context, budget *signalWaitBudget,
 	if len(tuples) > 0 {
 		return zoneName, zone, tuples
 	}
-	return imr.prioritizeServersFor(ctx, qname, qtype, serverMap, privacy)
+	return imr.selectOrProbe(ctx, qname, qtype, serverMap, privacy)
 }
 
 // awaitRunningSignalLookups waits, within the query's budget, for the
@@ -680,13 +791,25 @@ func (imr *Imr) anotherPassAfter(ctx context.Context, budget *signalWaitBudget, 
 // which an extra pass's selection left out (tupleSelection.tried). Under the
 // DNSKEY bypass it also carries the transport and endpoint the query loop
 // resolved for the attempt and deduplicated it by (dnskeyAttempt), which
-// tryServer dials rather than resolve them again. The zero value holds the
+// tryServer dials rather than resolve them again. backoffProbe is
+// ServerAddrXportTuple.BackoffProbe: the attempt may dial an address in server
+// backoff whose probe was claimed (selectOrProbe). The zero value holds the
 // attempt to nothing.
 type attemptSelection struct {
-	family cache.AddressFamily
-	probe  bool
-	tried  map[passTuple]bool
-	dnskey *dnskeyAttempt
+	family       cache.AddressFamily
+	probe        bool
+	tried        map[passTuple]bool
+	dnskey       *dnskeyAttempt
+	backoffProbe bool
+}
+
+// backoffProbeMayDial reports whether an attempt that selection sent as a
+// probe of an address in backoff (attemptSelection.backoffProbe) may dial ep
+// over t although it is not usable: only its server backoff holds it, and its
+// probe has been claimed (ClaimEndpointBackoffProbe).
+func backoffProbeMayDial(sel attemptSelection, ep endpointDial, zone *cache.Zone, t core.Transport) bool {
+	return sel.backoffProbe && zone.IsZoneEndpointAvailable(ep.addr, ep.keyPort, t) &&
+		ep.server.HoldsEndpointBackoffProbe(ep.addr, ep.keyPort, t, time.Now())
 }
 
 // suspectWithoutProbe reports whether addr, the address an attempt is about
@@ -2556,13 +2679,20 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// reserved: such an address is picked only when no other is left
 	// (chooseEndpointAddr). Its endpoint is checked all the same: nothing
 	// else has, and it is not dialed while backed off or lame for the zone,
-	// a udp or tcp fallback to port 53 included.
+	// a udp or tcp fallback to port 53 included. Except as the probe of an
+	// address in server backoff that selection claimed (selectOrProbe): then
+	// probing is set, and a failure is not recorded against the address.
+	probing := false
 	if eerr == nil {
 		target := cache.JoinDialAddr(ep.addr, ep.port)
+		usable := endpointUsable(ep.server, zone, ep.addr, ep.keyPort, eff)
+		if !usable && backoffProbeMayDial(sel, ep, zone, eff) {
+			usable, probing = true, true
+		}
 		switch {
 		case (!dnskeyBypass || ep.redirect) && imr.suspectWithoutProbe(sel, ep.addr):
 			eerr = errEndpointSuspectFamily{server: server.Name, target: target, transport: eff}
-		case !endpointUsable(ep.server, zone, ep.addr, ep.keyPort, eff):
+		case !usable:
 			eerr = errEndpointUnavailable{server: server.Name, target: target, transport: eff}
 		case !dnskeyBypass && sel.tried[passTuple{ep.server, ep.addr, ep.keyPort, eff}]:
 			eerr = errEndpointTried{server: server.Name, target: target, transport: eff}
@@ -2648,7 +2778,13 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// traffic) marked the whole family suspect, and every zone whose servers
 	// were left with only addresses in it answered SERVFAIL until the suspect
 	// window ran out (#703).
-	imr.FamilyTracker.RecordResult(ep.addr, (err == nil && r != nil) || isConnRefused(err))
+	//
+	// A probe of an address in backoff that fails is recorded neither here
+	// nor against the address: it only confirms what the backoff says, and
+	// probing must not lengthen it (selectOrProbe).
+	if reached := (err == nil && r != nil) || isConnRefused(err); reached || !probing {
+		imr.FamilyTracker.RecordResult(ep.addr, reached)
+	}
 	if err != nil {
 		imr.lgDns().Error("*** tryServer: query returned error",
 			"qname", qname,
@@ -2656,8 +2792,11 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			"addr", addr,
 			"dial", dial,
 			"transport", core.TransportToString[eff],
+			"probe-in-backoff", probing,
 			"error", err)
-		ep.server.RecordEndpointAddrFailure(ep.addr, ep.keyPort, eff, err)
+		if !probing {
+			ep.server.RecordEndpointAddrFailure(ep.addr, ep.keyPort, eff, err)
+		}
 		// Stats: key failed on the ACTUAL wire transport (symmetric with used on
 		// success). A TC=1-then-TCP failure is thus attributed to Do53TCP, and
 		// failed[Do53] stays 0 — preserving "failed[Do53]=0 => size upgrade".
@@ -2680,7 +2819,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 				"addr", addr,
 				"transport", core.TransportToString[eff],
 				"error", qerr)
-			ep.server.RecordEndpointAddrFailure(ep.addr, ep.keyPort, eff, qerr)
+			if !probing {
+				ep.server.RecordEndpointAddrFailure(ep.addr, ep.keyPort, eff, qerr)
+			}
 			ep.server.IncrementFailedCounter(xres.WireTransport)
 			return nil, rtt, eff, ep, qerr
 		}
