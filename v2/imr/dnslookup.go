@@ -1392,7 +1392,7 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 			switch {
 			case followsCNAME(ctx, qtype):
 				recordChainLink(ctx, qname, target, link.Expiration)
-				return imr.chaseCNAME(ctx, qname, target, qtype, force, privacy)
+				return imr.chaseCNAME(ctx, qname, target, qtype, link.Transport, force, privacy)
 			case cnameDeniesType(ctx, qtype):
 				return nil, dns.RcodeSuccess, cache.ContextNoErrNoAns, link.Transport, nil
 			}
@@ -4209,7 +4209,12 @@ func extendCNAMEChain(ctx context.Context, owner, target string) ([]string, erro
 // negative end -- no RRset, and the rcode and context of the name that does
 // not exist (NXDOMAIN) or has no qtype (NODATA). Each link is cached on the
 // way (cacheCNAMELink); the client's answer is built from them (serveChain).
-func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint16, force bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
+//
+// linkTransport is the transport the link from owner to target arrived over.
+// It is what is reported for a target in resolver.arpa, which the resolver
+// answers itself without an exchange (IterativeDNSQueryWithLoopDetection):
+// no hop past the link, so nothing to report as cleartext.
+func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint16, linkTransport core.Transport, force bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
 	chain, err := extendCNAMEChain(ctx, owner, target)
 	if err != nil {
 		return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, err
@@ -4223,7 +4228,11 @@ func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint
 		imr.Cache.Logger.Printf("*** IterativeDNSQuery: Error from IterativeDNSQuery: %v", err)
 		return nil, rcode, cctx, core.TransportDo53, err
 	}
-	// The chain's privacy is that of its cleartext hop, if it had one.
+	// The chain's privacy is that of its cleartext hop, if it had one. The
+	// local answer for a name in resolver.arpa was no hop.
+	if InResolverArpa(target) {
+		transport = linkTransport
+	}
 	if !core.IsEncryptedTransport(transport) {
 		transport = core.TransportDo53
 	}

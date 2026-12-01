@@ -328,7 +328,7 @@ func (imr *Imr) answerViaCNAME(ctx context.Context, qname string, qtype uint16, 
 		return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err, false
 	}
 	recordChainLink(ctx, qname, target, expire)
-	final, rcode, context, chaseTransport, err := imr.chaseCNAME(ctx, qname, target, qtype, force, privacy)
+	final, rcode, context, chaseTransport, err := imr.chaseCNAME(ctx, qname, target, qtype, transport, force, privacy)
 	if err != nil {
 		return nil, rcode, context, transport, err, true
 	}

@@ -109,7 +109,7 @@ func TestCNAMEChaseIntoAGluelessZoneWaitsAtTheCut(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	rrset, rcode, _, _, err := imr.chaseCNAME(ctx, "alias.emptycut-owner.test.", target, dns.TypeA, false, edns0.PrivacyNone)
+	rrset, rcode, _, _, err := imr.chaseCNAME(ctx, "alias.emptycut-owner.test.", target, dns.TypeA, core.TransportDo53, false, edns0.PrivacyNone)
 	if err != nil || rrset == nil || len(rrset.RRs) != 1 {
 		t.Fatalf("chase: rcode %s, rrset %v, err %v; want the zone's answer once its nameserver's address is known",
 			dns.RcodeToString[rcode], rrset, err)
@@ -246,7 +246,7 @@ func TestCNAMEChaseIntoAPrivateGluelessChildAsksItsNameserver(t *testing.T) {
 		t.Fatalf("precondition: %s already has %d servers in its map", zone, len(sm))
 	}
 
-	rrset, rcode, cctx, _, err := imr.chaseCNAME(ctx, "alias."+parent, target, dns.TypeA, false, edns0.PrivacyNone)
+	rrset, rcode, cctx, _, err := imr.chaseCNAME(ctx, "alias."+parent, target, dns.TypeA, core.TransportDo53, false, edns0.PrivacyNone)
 	if err != nil || rrset == nil || len(rrset.RRs) != 1 {
 		t.Fatalf("chase: rcode %s, context %s, rrset %v, err %v (root asked for the target %d times); want the child's answer",
 			dns.RcodeToString[rcode], cache.CacheContextToString[cctx], rrset, err, rootAskedForTarget.Load())

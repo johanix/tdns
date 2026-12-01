@@ -1138,11 +1138,12 @@ func (imr *Imr) applyTrustADToNegative(qname string, qtype uint16, ad bool) {
 }
 
 // acceptForwardedAnswer implements trust-ad: the upstream's answer is taken
-// as-is, including any CNAME chain, without local validation. The upstream's
-// AD bit maps onto the cache validation state (AD=1 -> Secure, else
-// Insecure), so the responder treats the data exactly as it treats locally
-// validated data. Returns a nil RRset when the answer section held nothing
-// usable, in which case the caller tries the next upstream.
+// as-is, including any CNAME chain, without local validation; a chain into
+// resolver.arpa ends at the first name there (endChainAtResolverArpa). The
+// upstream's AD bit maps onto the cache validation state (AD=1 -> Secure,
+// else Insecure), so the responder treats the data exactly as it treats
+// locally validated data. Returns a nil RRset when the answer section held
+// nothing usable, in which case the caller tries the next upstream.
 func (imr *Imr) acceptForwardedAnswer(qname string, qtype uint16, r *dns.Msg, transport core.Transport) (*core.RRset, int, cache.CacheContext, core.Transport) {
 	rrset := core.RRset{
 		Name:   qname,
@@ -1163,19 +1164,73 @@ func (imr *Imr) acceptForwardedAnswer(qname string, qtype uint16, r *dns.Msg, tr
 	if len(rrset.RRs) == 0 {
 		return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport
 	}
+	rcode := r.MsgHdr.Rcode
 	state := cache.ValidationStateInsecure
 	if r.MsgHdr.AuthenticatedData {
 		state = cache.ValidationStateSecure
 	}
+	if endChainAtResolverArpa(qname, &rrset) {
+		// The chain leads into resolver.arpa and ends there, in NODATA, as
+		// a chain the resolver follows itself does (serveChain): NOERROR,
+		// and no AD, as that end is signed by no one.
+		rcode = dns.RcodeSuccess
+		state = cache.ValidationStateInsecure
+	}
 	imr.Cache.Set(qname, qtype, &cache.CachedRRset{
 		Name:       qname,
 		RRtype:     qtype,
-		Rcode:      uint8(r.MsgHdr.Rcode),
+		Rcode:      uint8(rcode),
 		RRset:      &rrset,
 		Context:    cache.ContextAnswer,
 		State:      state,
 		Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
 		Transport:  transport,
 	})
-	return &rrset, r.MsgHdr.Rcode, cache.ContextAnswer, transport
+	return &rrset, rcode, cache.ContextAnswer, transport
+}
+
+// endChainAtResolverArpa cuts the CNAME chain in rrset, a trust-ad answer for
+// qname (acceptForwardedAnswer), at the first name in resolver.arpa it leads
+// to. The resolver answers every name there itself (RFC 9462 section 6.4), so
+// an upstream's data for one is not believed, as in a chain the resolver
+// follows itself (chainAt). What is left is the CNAMEs from qname to that
+// name, with their signatures. It reports whether the chain led there; when
+// it did not, rrset is left as it was. For a question no chain is followed
+// for, a CNAME one say, the CNAME is the answer and nothing is cut
+// (followsCNAME).
+func endChainAtResolverArpa(qname string, rrset *core.RRset) bool {
+	switch rrset.RRtype {
+	case dns.TypeCNAME, dns.TypeRRSIG, dns.TypeNSEC:
+		return false
+	}
+	var links []dns.RR
+	var owners []string
+	name := qname
+	// At most one step per record: a loop in the answer ends the walk.
+	for range rrset.RRs {
+		var link *dns.CNAME
+		for _, rr := range rrset.RRs {
+			if cn, ok := rr.(*dns.CNAME); ok && core.EqualNames(cn.Hdr.Name, name) {
+				link = cn
+				break
+			}
+		}
+		if link == nil {
+			return false
+		}
+		links = append(links, link)
+		owners = append(owners, name)
+		if InResolverArpa(link.Target) {
+			var sigs []dns.RR
+			for _, rr := range rrset.RRSIGs {
+				if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == dns.TypeCNAME && core.EqualNamesContains(owners, sig.Hdr.Name) {
+					sigs = append(sigs, sig)
+				}
+			}
+			rrset.RRs, rrset.RRSIGs = links, sigs
+			return true
+		}
+		name = link.Target
+	}
+	return false
 }

@@ -345,8 +345,8 @@ func (imr *Imr) resolveMinimised(ctx context.Context, qname string, qtype uint16
 // have done it ran before any probe.
 func (imr *Imr) finishMinimised(ctx context.Context, qname string, qtype uint16, serverMap map[string]*cache.AuthServer, serversZone string, force bool, visitedZones map[string]bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
 	if !force && followsCNAME(ctx, qtype) {
-		if _, target, ok := imr.cachedLink(qname, privacy); ok {
-			return imr.chaseCNAME(ctx, qname, target, qtype, force, privacy)
+		if link, target, ok := imr.cachedLink(qname, privacy); ok {
+			return imr.chaseCNAME(ctx, qname, target, qtype, link.Transport, force, privacy)
 		}
 	}
 	return imr.askOriginal(ctx, qname, qtype, serverMap, serversZone, force, visitedZones, privacy)

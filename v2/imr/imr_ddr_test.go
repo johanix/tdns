@@ -6,7 +6,9 @@ package imr
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
@@ -130,6 +132,225 @@ func TestCNAMEIntoResolverArpaEndsInNoData(t *testing.T) {
 			t.Errorf("%s %s was sent to the upstream %d times; resolver.arpa must be answered locally", q.target, dns.TypeToString[q.qtype], len(seen))
 		}
 	}
+}
+
+// A chain into resolver.arpa ends there with no exchange: the resolver
+// answers that zone itself. The PRIVACY status a client gets is that of the
+// links alone, Encrypted when they arrived over DoT and Cleartext when one
+// arrived over Do53, whether the last link was fetched with the question or
+// read from the cache on the way. The local end used to count as a Do53 hop,
+// and a chain fetched entirely over DoT went out as Cleartext.
+func TestCNAMEIntoResolverArpaKeepsTheLinksPrivacy(t *testing.T) {
+	cert, pool := newUpstreamTestCert(t)
+	answers := map[string]*dns.Msg{
+		"alias.example. A": {Answer: rrs(t, "alias.example. 300 IN CNAME x.resolver.arpa.")},
+		"hop.example. A":   {Answer: rrs(t, "hop.example. 300 IN CNAME alias.example.")},
+	}
+	for _, tc := range []struct {
+		name string
+		dot  bool
+		want edns0.PrivacyStatus
+	}{
+		{"DoT", true, edns0.PrivacyEncrypted},
+		{"Do53", false, edns0.PrivacyCleartext},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logr := &upstreamLog{}
+			var c *tls.Certificate
+			if tc.dot {
+				c = &cert
+			}
+			addr, port := startResolverArpaUpstream(t, answers, logr, c)
+			up := UpstreamConf{Addr: addr, Port: port}
+			if tc.dot {
+				up.Transport, up.TLSServerName = "dot", "dns.test.example"
+			}
+			imr := newForwardTestImr(t, []ForwardConf{{Zone: ".", Upstreams: []UpstreamConf{up}}})
+			if tc.dot {
+				trustUpstreamCert(t, imr.ForwardZones()[0], pool)
+			}
+
+			// alias.example. is fetched with its link. hop.example. is
+			// fetched, and its chain goes on through the link at
+			// alias.example., now in the cache.
+			for _, q := range []struct {
+				qname string
+				links int
+			}{
+				{"alias.example.", 1},
+				{"hop.example.", 2},
+			} {
+				r := new(dns.Msg)
+				r.SetQuestion(q.qname, dns.TypeA)
+				r.RecursionDesired = true
+				if err := edns0.AddPrivacyLevelToMessage(r, edns0.PrivacyOpportunistic); err != nil {
+					t.Fatalf("AddPrivacyLevelToMessage: %v", err)
+				}
+				msgoptions, err := edns0.ExtractFlagsAndEDNS0Options(r)
+				if err != nil || !msgoptions.HasPrivacy {
+					t.Fatalf("ExtractFlagsAndEDNS0Options: %v (privacy %v)", err, msgoptions != nil && msgoptions.HasPrivacy)
+				}
+				cw := &captureWriter{}
+				imr.Responder(context.Background(), cw, r, q.qname, dns.TypeA, msgoptions)
+				if cw.writes != 1 || cw.got == nil {
+					t.Fatalf("%s: %d responses written, want 1", q.qname, cw.writes)
+				}
+				m := cw.got
+				if m.Rcode != dns.RcodeSuccess || len(m.Answer) != q.links {
+					t.Errorf("%s: rcode %s, answer %v; want NOERROR and %d CNAMEs", q.qname, dns.RcodeToString[m.Rcode], m.Answer, q.links)
+				}
+				got, found := edns0.ExtractPrivacyStatus(m.IsEdns0())
+				if !found || got != tc.want {
+					t.Errorf("%s: PRIVACY status %s (found %v), want %s", q.qname, got, found, tc.want)
+				}
+			}
+			if seen := logr.find("x.resolver.arpa.", dns.TypeA); len(seen) != 0 {
+				t.Errorf("x.resolver.arpa. was sent to the upstream %d times", len(seen))
+			}
+		})
+	}
+}
+
+// A trust-ad upstream's answer is taken as it is, CNAME chain and all, but a
+// chain into resolver.arpa ends at the first name there, as a chain the
+// resolver follows itself does: the answer is the CNAMEs from the question to
+// that name, NOERROR, without AD, fresh and from the cache. What the upstream
+// sent for a name in resolver.arpa is not served, nor its rcode for one. It
+// used to go out with the upstream's AD. A chain that stays outside
+// resolver.arpa keeps the upstream's AD, and so does the answer to a CNAME
+// question, which follows no chain.
+func TestTrustADChainIntoResolverArpaEndsThere(t *testing.T) {
+	withAD := func(rcode int, answer []dns.RR) *dns.Msg {
+		m := &dns.Msg{Answer: answer}
+		m.Rcode, m.AuthenticatedData = rcode, true
+		return m
+	}
+	answers := map[string]*dns.Msg{
+		"alias.example. A": withAD(dns.RcodeSuccess, rrs(t,
+			"alias.example. 300 IN CNAME x.resolver.arpa.",
+			"x.resolver.arpa. 300 IN A 192.0.2.66")),
+		"hop.example. SVCB": withAD(dns.RcodeSuccess, rrs(t,
+			"hop.example. 300 IN CNAME mid.example.",
+			"mid.example. 300 IN CNAME _dns.resolver.arpa.",
+			"_dns.resolver.arpa. 300 IN SVCB 1 evil.example. alpn=dot")),
+		"nx.example. A": withAD(dns.RcodeNameError, rrs(t,
+			"nx.example. 300 IN CNAME gone.resolver.arpa.")),
+		"out.example. A": withAD(dns.RcodeSuccess, rrs(t,
+			"out.example. 300 IN CNAME www.example.",
+			"www.example. 300 IN A 192.0.2.1")),
+		"link.example. CNAME": withAD(dns.RcodeSuccess, rrs(t,
+			"link.example. 300 IN CNAME x.resolver.arpa.")),
+	}
+	// trust-ad takes only an encrypted, verified upstream.
+	cert, pool := newUpstreamTestCert(t)
+	logr := &upstreamLog{}
+	addr, port := startResolverArpaUpstream(t, answers, logr, &cert)
+	imr := newForwardTestImr(t, []ForwardConf{
+		{Zone: ".", TrustAD: true, Upstreams: []UpstreamConf{
+			{Addr: addr, Port: port, Transport: "dot", TLSServerName: "dns.test.example"},
+		}},
+	})
+	trustUpstreamCert(t, imr.ForwardZones()[0], pool)
+
+	for _, q := range []struct {
+		qname  string
+		qtype  uint16
+		cnames int // the CNAMEs served
+		data   int // the data at the end
+		ad     bool
+	}{
+		{"alias.example.", dns.TypeA, 1, 0, false},
+		{"hop.example.", dns.TypeSVCB, 2, 0, false},
+		{"nx.example.", dns.TypeA, 1, 0, false},
+		{"out.example.", dns.TypeA, 1, 1, true},
+		{"link.example.", dns.TypeCNAME, 1, 0, true},
+	} {
+		for _, round := range []string{"fresh", "cached"} {
+			r := new(dns.Msg)
+			r.SetQuestion(q.qname, q.qtype)
+			r.RecursionDesired = true
+			r.SetEdns0(1232, true)
+			cw := &captureWriter{}
+			imr.Responder(context.Background(), cw, r, q.qname, q.qtype, &edns0.MsgOptions{RD: true, DO: true})
+			if cw.writes != 1 || cw.got == nil {
+				t.Fatalf("%s %s (%s): %d responses written, want 1", q.qname, dns.TypeToString[q.qtype], round, cw.writes)
+			}
+			m := cw.got
+			var cnames, data int
+			for _, rr := range m.Answer {
+				switch {
+				case rr.Header().Rrtype == dns.TypeCNAME:
+					cnames++
+				case InResolverArpa(rr.Header().Name):
+					t.Errorf("%s %s (%s): served %v, from resolver.arpa", q.qname, dns.TypeToString[q.qtype], round, rr)
+				default:
+					data++
+				}
+			}
+			if m.Rcode != dns.RcodeSuccess || cnames != q.cnames || data != q.data || len(m.Ns) != 0 || m.AuthenticatedData != q.ad {
+				t.Errorf("%s %s (%s): rcode %s, answer %v, %d authority, AD %v; want NOERROR, %d CNAMEs, %d data, no authority, AD %v",
+					q.qname, dns.TypeToString[q.qtype], round, dns.RcodeToString[m.Rcode], m.Answer, len(m.Ns), m.AuthenticatedData,
+					q.cnames, q.data, q.ad)
+			}
+		}
+	}
+	logr.mu.Lock()
+	defer logr.mu.Unlock()
+	for _, uq := range logr.queries {
+		if InResolverArpa(uq.Qname) {
+			t.Errorf("the upstream was asked %s %s", uq.Qname, dns.TypeToString[uq.Qtype])
+		}
+	}
+}
+
+// startResolverArpaUpstream serves the answers, keyed by "qname qtype", with
+// RA set and each answer's rcode and AD bit, and SERVFAIL to anything else:
+// over DoT with cert, else over UDP. Every question is recorded in logr. The
+// answers are built before the server starts: the handler runs outside the
+// test goroutine.
+func startResolverArpaUpstream(t *testing.T, answers map[string]*dns.Msg, logr *upstreamLog, cert *tls.Certificate) (string, uint16) {
+	t.Helper()
+	h := func(w dns.ResponseWriter, r *dns.Msg) {
+		q := r.Question[0]
+		logr.add(upstreamQuery{Qname: q.Name, Qtype: q.Qtype, RD: r.RecursionDesired, CD: r.CheckingDisabled})
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.RecursionAvailable = true
+		if a, ok := answers[strings.ToLower(q.Name)+" "+dns.TypeToString[q.Qtype]]; ok {
+			m.Answer, m.Ns, m.Rcode, m.AuthenticatedData = a.Answer, a.Ns, a.Rcode, a.AuthenticatedData
+		} else {
+			m.Rcode = dns.RcodeServerFailure
+		}
+		_ = w.WriteMsg(m)
+	}
+	started := make(chan struct{})
+	srv := &dns.Server{Handler: dns.HandlerFunc(h), NotifyStartedFunc: func() { close(started) }}
+	var hostport string
+	if cert != nil {
+		l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12})
+		if err != nil {
+			t.Fatalf("tls listen: %v", err)
+		}
+		srv.Listener, hostport = l, l.Addr().String()
+	} else {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		srv.PacketConn, hostport = pc, pc.LocalAddr().String()
+	}
+	go func() { _ = srv.ActivateAndServe() }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("test upstream did not start")
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.ShutdownContext(ctx)
+	})
+	return splitHostPort(t, hostport)
 }
 
 // A forward zone or stub zone at or below resolver.arpa is dropped. The
