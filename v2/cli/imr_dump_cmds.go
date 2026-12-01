@@ -123,8 +123,8 @@ var dumpAuthServersCmd = &cobra.Command{
 			sort.Strings(names)
 			for _, name := range names {
 				server := serverMap[name]
-				addrs := formatList(server.Addrs)
-				src := server.Src
+				addrs := formatList(server.GetAddrs())
+				src := server.GetSrc()
 				if src == "" {
 					src = "-"
 				}
@@ -238,7 +238,7 @@ var dumpAuthServersErrorsCmd = &cobra.Command{
 		}
 		// The redirect targets' own instances, where the backoff of an
 		// attempt a transport signal sent to a target is kept.
-		if imr := tdns.Globals.ImrEngine; imr != nil {
+		if imr := tdns.Globals.Imr(); imr != nil {
 			for _, server := range imr.RedirectTargetServers() {
 				list(server.Name+" (target)", server)
 			}
@@ -436,7 +436,7 @@ TLSA pin records. Discovery is opportunistic; this shows what's
 been tried, what succeeded, and which owners are in cooldown after
 repeated failures.`,
 	Run: func(cmd *cobra.Command, args []string) {
-		imr := tdns.Globals.ImrEngine
+		imr := tdns.Globals.Imr()
 		if imr == nil {
 			fmt.Println("IMR engine not initialised")
 			return
@@ -932,8 +932,8 @@ func formatAuthServerPorts(server *cache.AuthServer) string {
 // otherwise it prints that no TLSA records are present.
 func printAuthServerVerbose(name string, server *cache.AuthServer) {
 	fmt.Printf("  Server: %s\n", name)
-	fmt.Printf("    Source: %s\n", server.Src)
-	fmt.Printf("    Addresses: %s\n", formatList(server.Addrs))
+	fmt.Printf("    Source: %s\n", server.GetSrc())
+	fmt.Printf("    Addresses: %s\n", formatList(server.GetAddrs()))
 	fmt.Printf("    ALPN: %s\n", formatList(server.Alpn))
 	fmt.Printf("    Transports: %s\n", formatTransportWeights(server))
 	if ports := formatAuthServerPorts(server); ports != "" {

@@ -93,10 +93,16 @@ func (conf *Config) InitImrEngine(ctx context.Context) error {
 	imr.Debug = imr.Debug || Globals.Debug
 	imr.Verbose = imr.Verbose || Globals.Verbose
 	conf.Internal.RRsetCache = imr.Cache
+	// tdns-imr's per-client counters, which its listeners count into
+	// (StartImrEngineListeners). Set before the resolver is stored below,
+	// as the API and the shell read them through Globals.Imr().
+	if conf.Imr.ClientStats.Enabled && Globals.App.Type == AppTypeImr && len(conf.Listeners.Addresses) > 0 {
+		imr.ClientStats = newImrClientStats(conf.Imr.ClientStats.MaxClients)
+	}
 	// Stored now, for the apps that take it before ImrEngine runs (tdns-mp).
 	// ImrEngine announces it once it is primed (startImr, publishImr).
 	conf.Internal.ImrEngine = imr
-	Globals.ImrEngine = imr
+	Globals.setImr(imr)
 	lgResolver.Info("InitImrEngine: IMR initialized")
 	return nil
 }
@@ -112,7 +118,7 @@ func (conf *Config) InitImrEngine(ctx context.Context) error {
 // and neither mistake shows up in a test that builds an ImrReadiness directly.
 func (conf *Config) publishImr(imr *Imr) {
 	conf.Internal.ImrEngine = imr
-	Globals.ImrEngine = imr
+	Globals.setImr(imr)
 	conf.Internal.ImrReady.Publish()
 }
 
@@ -252,8 +258,7 @@ func (imr *Imr) StartImrEngineListeners(ctx context.Context, conf *Config) error
 	// The per-client transport counters, when on, wrap each listener's handler
 	// with one that knows its transport. When off, every listener gets
 	// ImrHandler itself, exactly as before.
-	if conf.Imr.ClientStats.Enabled {
-		imr.ClientStats = newImrClientStats(conf.Imr.ClientStats.MaxClients)
+	if imr.ClientStats != nil {
 		lgResolver.Info("per-client transport counters are on", "max-clients", imr.ClientStats.max)
 	}
 	handlers := listenerHandlers(ImrHandler, imr.ClientStats)

@@ -96,7 +96,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 
 		switch amp.Command {
 		case "imr-query":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -142,7 +142,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			resp.Msg = fmt.Sprintf("Cache entry for %s %s", qname, dns.TypeToString[qtype])
 
 		case "imr-flush":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -182,7 +182,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "imr-reset":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -193,7 +193,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 
 		case "imr-forward-list", "imr-forward-status", "imr-forward-probe",
 			"imr-stub-list", "imr-stub-status", "imr-stub-probe":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -238,7 +238,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "imr-show":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -320,7 +320,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			resp.Msg = "IMR tuning snapshot"
 
 		case "imr-dump-zone-backoffs":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -381,7 +381,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			// A lookup through the resolver, which is what "imr query" does
 			// inside tdns-imr's own shell. imr-query above reads the cache and
 			// nothing else; tdns-cli had no way to ask the daemon a question.
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -443,7 +443,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			// Per-client transport counters. "clients" (addresses or
 			// prefixes) only filters what is returned; "reset" clears the
 			// whole store afterwards, whatever the filter.
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.ClientStats == nil {
 				resp.Error = true
 				resp.ErrorMsg = "per-client transport counters are off (imrengine.client-stats.enabled; it takes effect at restart)"
@@ -473,7 +473,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			// below it) and "zone" (only the servers it lists) only filter
 			// what is returned; "reset" clears every server's counters
 			// afterwards, whatever the filter.
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -501,7 +501,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			resp.Data = imr.AuthTransportsSnapshot(filter, zone, reset)
 
 		case "imr-transport-stats":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"

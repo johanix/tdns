@@ -8,6 +8,7 @@ import (
 	"context"
 	"io"
 	"log"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -344,5 +345,49 @@ func TestAnExpiredRefreshLeavesTheRootServerMapToTheNextTurn(t *testing.T) {
 	}
 	if _, ok := c.ServerMapCopy("."); !ok {
 		t.Error("no root server map after the next turn")
+	}
+}
+
+// config status reads how and when the cache was primed while RefreshRoot
+// re-primes it, which it does after the resolver is Ready: from the hints when
+// the root NS is gone, and from the hints and a live ". NS" when a reload
+// removes the "." forward. Neither the re-primes nor StatusReport took a lock
+// around that record or the cache's primed flag, and -race reported both.
+// Meaningful under -race.
+func TestStatusReportWhileRefreshRootReprimes(t *testing.T) {
+	c := cache.NewRRsetCache(log.New(io.Discard, "", 0), false, false)
+	// Built by hand, so Ready, as after Start primed.
+	imr := &Imr{Cache: c, logger: slog.New(slog.DiscardHandler)}
+	ctx := context.Background()
+
+	// The config-status API, until the re-primes are done.
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stopped(stop) {
+			_ = imr.StatusReport()
+		}
+	}()
+	func() {
+		defer close(stop)
+		for i := 0; i < 100; i++ {
+			// A root NS of TTL 0 is stored expired: the turn finds it gone.
+			if _, err := rootNSAnswer(c, 0)(ctx, nil); err != nil {
+				t.Errorf("re-prime %d: storing the root NS: %v", i, err)
+				return
+			}
+			if w := imr.rootRefreshPass(ctx, "", failingRootNSQuery); w != 0 {
+				t.Errorf("re-prime %d: the turn waits %s; want a re-prime from the hints", i, w)
+				return
+			}
+			imr.primeRoot(ctx, "", rootNSAnswer(c, 900))
+		}
+	}()
+	<-done
+
+	st := imr.StatusReport()
+	if !st.Primed || st.PrimedVia != "hints+fetch (the root forward was removed)" || st.PrimedAt.IsZero() {
+		t.Errorf("after the re-primes: primed %t via %q at %s", st.Primed, st.PrimedVia, st.PrimedAt)
 	}
 }

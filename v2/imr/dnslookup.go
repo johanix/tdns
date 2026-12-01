@@ -2981,8 +2981,13 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// cancel now interrupts a query already on the wire, recording one would
 	// let a shutdown — or an expired query budget — book a backoff against
 	// every server that happened to be mid-exchange, and the address-family
-	// tracker would read the same event as a network-level failure.
-	if cerr := ctx.Err(); cerr != nil && err != nil {
+	// tracker would read the same event as a network-level failure. The
+	// deadline is read from the clock too (ctxEnded): an exchange can end at
+	// it before the context's timer has fired. A failure the server gave
+	// before ctx ended is still booked: the client's own timeout ending the
+	// whole exchange, or a UDP leg that failed before the deadline cut short
+	// the TCP fallback after it (FailedBeforeCtxEnded).
+	if err != nil && ctxEnded(ctx, time.Now()) && !xres.FailedBeforeCtxEnded {
 		return nil, rtt, eff, ep, err
 	}
 	// A refused connection is an answer from the host: the path to it works,
@@ -4068,7 +4073,7 @@ func collectServerAddressesForRevalidation(serverMap map[string]*cache.AuthServe
 	seen := make(map[string]struct{})
 	var out []string
 	for _, server := range serverMap {
-		for _, raw := range server.Addrs {
+		for _, raw := range server.GetAddrs() {
 			if raw == "" {
 				continue
 			}
@@ -4130,14 +4135,16 @@ func (imr *Imr) revalidateGlueRR(ctx context.Context, zonename, host string, rrt
 		return
 	default:
 	}
-	if server == nil || len(server.Addrs) == 0 {
+	if server == nil || len(server.GetAddrs()) == 0 {
 		return
 	}
 	hostServerMap := map[string]*cache.AuthServer{
 		server.Name: server,
 	}
 	rrset, _, _, _, err := imr.IterativeDNSQueryInZone(withOwnTraffic(ctx), host, rrtype, hostServerMap, zonename, force, edns0.PrivacyNone) // privacy is a client signal; glue revalidation is our own traffic
-	if err != nil || rrset == nil || len(rrset.RRs) == 0 {
+	// A host that is a CNAME is answered with the data at the end of its
+	// chain, owned by another name: that is not host's address.
+	if err != nil || rrset == nil || len(rrset.RRs) == 0 || !core.EqualNames(rrset.Name, host) {
 		return
 	}
 
@@ -4514,6 +4521,21 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 		return cache.ContextFailure, r.MsgHdr.Rcode, false
 	}
 
+	// Also cache the SOA RRset itself for future direct lookups, for its own
+	// TTL: the negative TTL is the denial's. The SOA goes first: in a full
+	// cache each new entry evicts the one that expires first, and stored
+	// after the denial the SOA would evict it before the caller reads it
+	// back.
+	imr.Cache.Set(soaOwner, dns.TypeSOA, &cache.CachedRRset{
+		Name:      soaOwner,
+		RRtype:    dns.TypeSOA,
+		Rcode:     uint8(dns.RcodeSuccess),
+		RRset:     soarrset,
+		Context:   cache.ContextAnswer,
+		State:     soaVstate,
+		Transport: transport,
+	})
+
 	imr.Cache.Set(qname, qtype, &cache.CachedRRset{
 		Name:          qname,
 		RRtype:        qtype,
@@ -4526,18 +4548,6 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 		EDECode:       edeCode,
 		EDEText:       edeText,
 		Transport:     transport,
-	})
-
-	// Also cache the SOA RRset itself for future direct lookups, for its own
-	// TTL: the negative TTL is the denial's.
-	imr.Cache.Set(soaOwner, dns.TypeSOA, &cache.CachedRRset{
-		Name:      soaOwner,
-		RRtype:    dns.TypeSOA,
-		Rcode:     uint8(dns.RcodeSuccess),
-		RRset:     soarrset,
-		Context:   cache.ContextAnswer,
-		State:     soaVstate,
-		Transport: transport,
 	})
 
 	return negContext, int(cachedRcode), true

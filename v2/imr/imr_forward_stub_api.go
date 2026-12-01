@@ -107,9 +107,9 @@ func (imr *Imr) forwardZonesMatching(zoneFilter string) ([]*ForwardZone, error) 
 //
 // A cancelled ctx skips the exchange and records NOTHING — shutdown is not
 // evidence about the upstream. A cancel DURING the exchange interrupts it
-// (#435) and is likewise not recorded: the ctx.Err() check below runs before
+// (#435) and is likewise not recorded: the ctx check below runs before
 // recordFailure, so an abandoned probe cannot mark a healthy upstream
-// unreachable.
+// unreachable. A UDP leg that failed before ctx ended is still recorded.
 func (imr *Imr) probeForwardUpstream(ctx context.Context, zone string, up *ForwardUpstream) (time.Duration, error) {
 	// An upstream that failed to build has no client at all. Note the
 	// converse does NOT hold: a trust-ad quarantine is a fully built upstream
@@ -126,15 +126,21 @@ func (imr *Imr) probeForwardUpstream(ctx context.Context, zone string, up *Forwa
 	m.SetQuestion(zone, dns.TypeSOA) // RD=1 via SetQuestion
 	m.SetEdns0(4096, true)
 	start := time.Now()
-	r, _, err := core.ExchangeCtx(ctx, up.Client, m, up.Addr, false)
+	r, _, res, err := core.ExchangeCtxWithResult(ctx, up.Client, m, up.Addr, false)
 	rtt := time.Since(start)
 	if err == nil && r == nil {
 		err = fmt.Errorf("nil response")
 	}
 	if err != nil {
-		if cerr := ctx.Err(); cerr != nil {
+		if ctxEnded(ctx, time.Now()) && !res.FailedBeforeCtxEnded {
 			// Abandoned, not failed: report the cancellation and record
-			// nothing.
+			// nothing. A deadline that has passed counts though its timer
+			// has not fired yet (ctxEnded). A UDP failure before ctx ended
+			// is the upstream's (FailedBeforeCtxEnded).
+			cerr := ctx.Err()
+			if cerr == nil {
+				cerr = context.DeadlineExceeded
+			}
 			return rtt, cerr
 		}
 		up.recordFailure(start, err)

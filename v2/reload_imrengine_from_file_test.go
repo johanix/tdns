@@ -275,6 +275,7 @@ func TestApplyImrEngineReload_UnchangedFileReportsNothing(t *testing.T) {
       backoff:
          first-failure: 30s
 `},
+		{"client-stats block", imrRootForward + "   client-stats:\n      enabled: true\n      max-clients: 100\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := bootImrFromFile(t, tc.body)
@@ -312,6 +313,37 @@ func TestApplyImrEngineReload_TuningEditAfterRealBoot(t *testing.T) {
 			}
 			if len(res.RestartRequired) != 1 || res.RestartRequired[0] != "imrengine.tuning" {
 				t.Fatalf("RestartRequired = %v, want [imrengine.tuning]", res.RestartRequired)
+			}
+		})
+	}
+}
+
+// TestApplyImrEngineReload_ClientStatsEditNeedsRestart: the per-client
+// counters are set up with the listeners, at start, so a reload cannot turn
+// them on or off or resize them. The edit used to be neither applied nor
+// reported: the reload said nothing and the resolver kept the counters it
+// started with.
+func TestApplyImrEngineReload_ClientStatsEditNeedsRestart(t *testing.T) {
+	on := imrRootForward + "   client-stats:\n      enabled: true\n"
+	for _, tc := range []struct{ name, boot, edited string }{
+		{"turned on", imrRootForward, on},
+		{"turned off", on, imrRootForward},
+		{"max-clients changed", on + "      max-clients: 100\n", on + "      max-clients: 10\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := bootImrFromFile(t, tc.boot)
+			if err := os.WriteFile(conf.Internal.CfgFile, []byte(tc.edited), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			res, err := conf.applyImrEngineReload()
+			if err != nil {
+				t.Fatalf("applyImrEngineReload: %v", err)
+			}
+			if len(res.RestartRequired) != 1 || res.RestartRequired[0] != "imrengine.client-stats" {
+				t.Fatalf("RestartRequired = %v, want [imrengine.client-stats]", res.RestartRequired)
+			}
+			if !strings.Contains(res.Summary(), "restart required for imrengine.client-stats") {
+				t.Errorf("summary does not carry the restart notice: %q", res.Summary())
 			}
 		})
 	}

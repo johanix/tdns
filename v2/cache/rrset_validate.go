@@ -872,9 +872,11 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 		}
 	}
 
-	// A DNSKEY trust anchor was tried before the DS. The DS did not validate
-	// the keys either.
-	if len(taKeys) > 0 {
+	// A DNSKEY trust anchor was tried before the DS. Without a seeded DS to
+	// try, the keys are Bogus. With one, it is tried below: after the root
+	// rolls its KSK to a key its DS anchor names, the key that start-up
+	// promoted from that anchor no longer signs.
+	if len(taKeys) > 0 && len(seededDSs) == 0 {
 		// none of the TA keys validated, return bogus
 		// Store the DNSKEY RRset as bogus with EDE code 9 (DNSKEY Missing/No DNSKEY matches DS)
 		// This ensures that dependent RRsets can retrieve the EDE info via lookupDnskeyEDE

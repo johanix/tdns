@@ -77,6 +77,8 @@ type Imr struct {
 	// PrimedVia and PrimedAt record how and when the cache was primed
 	// ("hints+fetch" at start-up, or how RefreshRoot re-primed it), for the
 	// config-status report. A resolver whose root is forwarded is not primed.
+	// Written through notePrimed and read under primingMu: RefreshRoot
+	// re-primes while the status is read.
 	PrimedVia string
 	PrimedAt  time.Time
 	// rootWake wakes RefreshRoot when a reload changes whether "." is
@@ -132,7 +134,8 @@ type Imr struct {
 	// resolver is Ready (WaitReady). Nil in an Imr built by hand.
 	stopped chan struct{}
 	// primingErr is the error of the last failed priming attempt while the
-	// resolver is not ready (PrimingError), under primingMu.
+	// resolver is not ready (PrimingError), under primingMu, which guards
+	// PrimedVia and PrimedAt too.
 	primingMu  sync.Mutex
 	primingErr error
 	// logger and lookupLogger are Options.Logger and Options.LookupLogger;
@@ -471,8 +474,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 		}
 		lg.Warn("imrengine.testing.priming is false: seeded from the root hints without priming;" +
 			" a test-harness switch, not for production")
-		imr.PrimedVia = "hints only (testing.priming: false)"
-		imr.PrimedAt = time.Now()
+		imr.notePrimed("hints only (testing.priming: false)", time.Now())
 		imr.markReady()
 	}
 
@@ -653,9 +655,15 @@ func (imr *Imr) primeFromHints(ctx context.Context) error {
 	if err := imr.Cache.PrimeWithHints(ctx, imr.bootConf.RootHints, imr.IterativeDNSQueryFetcher()); err != nil {
 		return fmt.Errorf("failed to initialize RecursorCache w/ root hints: %v", err)
 	}
-	imr.PrimedVia = "hints+fetch"
-	imr.PrimedAt = time.Now()
+	imr.notePrimed("hints+fetch", time.Now())
 	return nil
+}
+
+// notePrimed records how and when the cache was primed, under primingMu.
+func (imr *Imr) notePrimed(via string, at time.Time) {
+	imr.primingMu.Lock()
+	defer imr.primingMu.Unlock()
+	imr.PrimedVia, imr.PrimedAt = via, at
 }
 
 // closedReady is what Ready returns for an Imr built by hand, not by New:
@@ -991,16 +999,47 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 		Msg:       "ImrEngine: request to look up a RRset",
 	}
 
+	// hit is the entry the response was read from: a cache hit, or the one
+	// the walk stored for a fresh answer (validateResponse).
+	var hit *cache.CachedRRset
+
 	// validateResponse attempts DNSSEC validation of the response RRset.
 	validateResponse := func() {
 		if resp.RRset == nil || len(resp.RRset.RRs) == 0 {
 			return
+		}
+		// The entry under the question that holds this answer, whether the
+		// walk just stored it (handleAnswer) or it is the cache hit, carries
+		// its verdict: it stands unless it says "could not tell yet".
+		// freshEntry, not Get: an answer with TTL 0 is stored already
+		// expired, and the validator's Get dropped it and validated the
+		// answer again.
+		if c := imr.freshEntry(qname, qtype); c != nil && c.RRset == resp.RRset && core.EqualNames(c.RRset.Name, qname) {
+			hit = c
+			if verdictReusable(c.State) {
+				resp.ValidationState = c.State
+				resp.Validated = c.State == cache.ValidationStateSecure
+				return
+			}
+		}
+		// An answer owned by another name was reached through a CNAME chain
+		// from qname, and is no better than its weakest link (chainVerdict).
+		// The chain is read before the answer is validated: the validator's
+		// Get drops data with TTL 0, stored already expired, from the end of
+		// the chain.
+		chained := !core.EqualNames(resp.RRset.Name, qname)
+		linkState := cache.ValidationStateSecure
+		if chained {
+			linkState = imr.chainVerdict(ctx, qname, qtype, cache.ContextAnswer, resp.RRset.Name, linkState)
 		}
 		vstate, err := imr.Cache.ValidateRRsetWithParentZone(ctx, resp.RRset,
 			imr.IterativeDNSQueryFetcher(), imr.ParentZone)
 		if err != nil {
 			imr.lgImr().Debug("ImrQuery: DNSSEC validation failed", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
 			return
+		}
+		if chained {
+			vstate = weakerVerdict(vstate, linkState)
 		}
 		resp.ValidationState = vstate
 		if vstate == cache.ValidationStateSecure {
@@ -1026,6 +1065,11 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 			if l := imr.Cache.Peek(qname, dns.TypeCNAME); l != nil && l.Context == cache.ContextAnswer {
 				state = l.State
 			}
+		} else {
+			// Nothing under <qname, qtype>: a denial at the end of a CNAME
+			// chain from qname. Its verdict and the links' make the
+			// answer's (chainVerdict).
+			state = imr.chainVerdict(ctx, qname, qtype, kind, "", state)
 		}
 		resp.denied(kind, state)
 	}
@@ -1035,7 +1079,6 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 	// shorten its life to its signatures' (lookupEntry). Peek, not Get: an
 	// entry with TTL 0 is stored already expired and still says when.
 	started := cache.Now()
-	var hit *cache.CachedRRset
 	// The CNAME links followed from qname are recorded as the lookup follows
 	// them (recordChainLink), and the response carries the first to expire.
 	ctx, chain := withChainRecorder(ctx, qname)
@@ -1821,10 +1864,15 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// says whether it is a compact one. Read ONCE and handed to
 		// serveNegativeResponse: two independent Gets could disagree if the
 		// entry were evicted between them, and the rcode and the proof would
-		// then come from different answers. A miss serves the NXDOMAIN the
-		// context stands for, with no proof beside it to contradict.
-		cached := imr.Cache.Get(qname, qtype)
-		if servfail, ede := imr.denialServfail(cached, msgoptions); servfail {
+		// then come from different answers. Read with freshDenial, not Get:
+		// a denial with TTL 0 is stored already expired, and is still the
+		// answer to this query. A miss has no verdict, and below a trust
+		// anchor it is SERVFAIL (freshDenialServfail). Elsewhere, and with
+		// CD, it is the NXDOMAIN the context stands for and nothing else:
+		// with no entry, serveNegativeResponse would build the authority
+		// section from the client's own query.
+		cached := imr.freshDenial(qname, qtype, context)
+		if servfail, ede := imr.freshDenialServfail(qname, cached, msgoptions); servfail {
 			writeDenialServfail(w, r, m, ede)
 			return true, nil
 		}
@@ -1833,7 +1881,9 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 			rc = negativeRcode(cached, msgoptions)
 		}
 		m.SetRcode(r, rc)
-		imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
+		if cached != nil {
+			imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
+		}
 		imr.setPrivacyStatus(m, msgoptions, privacyStatusFor(transport))
 		w.WriteMsg(m)
 		return true, nil
@@ -1841,13 +1891,15 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// continue // if all is good we will now hit the new referral and get further
 		return false, nil
 	case cache.ContextNoErrNoAns:
-		cached := imr.Cache.Get(qname, qtype)
-		if servfail, ede := imr.denialServfail(cached, msgoptions); servfail {
+		cached := imr.freshDenial(qname, qtype, context)
+		if servfail, ede := imr.freshDenialServfail(qname, cached, msgoptions); servfail {
 			writeDenialServfail(w, r, m, ede)
 			return true, nil
 		}
 		m.SetRcode(r, dns.RcodeSuccess)
-		imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
+		if cached != nil {
+			imr.serveNegativeResponse(ctx, qname, qtype, msgoptions, m, r, cached)
+		}
 		imr.setPrivacyStatus(m, msgoptions, privacyStatusFor(transport))
 		w.WriteMsg(m)
 		return true, nil
@@ -1866,6 +1918,31 @@ func (imr *Imr) freshEntry(name string, t uint16) *cache.CachedRRset {
 	}
 	return c
 }
+
+// freshDenial reads back, through freshEntry, the denial of kind for <qname,
+// qtype> that the query being answered has just stored (handleNegative) or
+// read. It is nil when the entry is gone, or is not a denial of that kind:
+// another query has stored something else there since, which says nothing
+// about the denial this one fetched.
+//
+// The read can miss. A denial with TTL 0 is stored already expired, and a
+// concurrent query's Get for the same name drops it. In a full cache a
+// concurrent query's new entry evicts the entry that expires first, which can
+// be this one, whatever its TTL.
+func (imr *Imr) freshDenial(qname string, qtype uint16, kind cache.CacheContext) *cache.CachedRRset {
+	if testHookFreshDenial != nil {
+		testHookFreshDenial(qname, qtype)
+	}
+	if c := imr.freshEntry(qname, qtype); c != nil && c.Context == kind {
+		return c
+	}
+	return nil
+}
+
+// testHookFreshDenial, when set, runs in freshDenial before the denial is
+// read back. A test removes or replaces the entry there, in the window in
+// which another query's Get or store can.
+var testHookFreshDenial func(qname string, qtype uint16)
 
 // negativeRcode is the rcode a cached negative entry is served with to THIS
 // client.
@@ -2499,6 +2576,12 @@ func (imr *Imr) validateNSRRsetForAnchor(ctx context.Context, anchorName string,
 	}
 	if nsRRset == nil || len(nsRRset.RRs) == 0 {
 		imr.lgImr().Warn("no NS RRset found for trust anchor zone", "zone", anchorName)
+		return
+	}
+	// An anchor name that is a CNAME is answered with the NS RRset at the end
+	// of its chain, owned by another name: that is not the zone's.
+	if !core.EqualNames(nsRRset.Name, anchorName) {
+		imr.lgImr().Warn("trust anchor zone name is a CNAME, its NS RRset not validated", "zone", anchorName, "owner", nsRRset.Name)
 		return
 	}
 	// Check if the NS RRset is already validated in cache (from IterativeDNSQuery)

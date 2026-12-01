@@ -165,6 +165,10 @@ func synthesizeFromDNAME(qname, owner, target string) string {
 //	out -> www.plain.test. A         into an unsigned zone
 //	sub  DNAME tgt; www.tgt A        the server synthesizes www.sub -> www.tgt
 //	lie  DNAME tgt                   the server's CNAME for www.lie says evil
+//	_853._tcp.badtls -> _853._tcp.good TLSA
+//	                                 the CNAME's RRSIG stripped, as for bad
+//	_853._tcp.oktls -> _853._tcp.good TLSA
+//	                                 every RRset signed
 //	s3 also has a DS, as though it were a delegation, for the DS test;
 //	asked for any other type, s3 is NODATA, proved by a signed NSEC
 //
@@ -197,6 +201,9 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 		"bad." + z: "s3." + z,
 		"out." + z: "www." + plainZone,
 		"top." + z: z,
+		// badtls's transport TLSA: this link is stripped, like bad's.
+		"_853._tcp.badtls." + z: "_853._tcp.good." + z,
+		"_853._tcp.oktls." + z:  "_853._tcp.good." + z,
 	}
 	kid := "kid." + z
 	kidSigner := newZoneSigner(t, kid)
@@ -254,9 +261,11 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 			m.Answer = kidSigner.sign(t, kidSigner.key)
 		case name == z && q.Qtype == dns.TypeDNSKEY:
 			m.Answer = s.sign(t, s.key)
+		case name == "_853._tcp.good."+z && q.Qtype == dns.TypeTLSA:
+			m.Answer = s.sign(t, mustRR(t, q.Name+" 300 IN TLSA 3 1 1 "+strings.Repeat("AB", 32)))
 		case cnames[name] != "":
 			cn := mustRR(t, q.Name+" 300 IN CNAME "+cnames[name])
-			if name == "bad."+z {
+			if name == "bad."+z || name == "_853._tcp.badtls."+z {
 				m.Answer = append(m.Answer, cn)
 			} else {
 				m.Answer = s.sign(t, cn)

@@ -32,6 +32,8 @@ const chainZone = "chain.test."
 type chainDouble struct {
 	mu      sync.Mutex
 	queries map[string]int // "name/TYPE" -> queries received
+	// onQuery, when set, is called before the signed double answers.
+	onQuery func(name string, qtype uint16)
 }
 
 func (d *chainDouble) count(name string, qtype uint16) int {

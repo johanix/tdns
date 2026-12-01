@@ -357,6 +357,12 @@ type ExchangeResult struct {
 	// server answered. Empty when no connection was made (a failed dial)
 	// or the transport cannot report it.
 	RemoteAddr string
+	// FailedBeforeCtxEnded marks an error the server gave while ctx was
+	// still live: a UDP leg that failed on its own, kept when the TCP
+	// fallback after it failed too, even if ctx had ended by then. A caller
+	// that tells an abandoned exchange from a failed one by ctx counts this
+	// one as failed.
+	FailedBeforeCtxEnded bool
 }
 
 // Exchange sends a DNS message and returns the response. Thin wrapper over
@@ -395,12 +401,28 @@ func (c *DNSClient) ExchangeContextWithResult(ctx context.Context, msg *dns.Msg,
 // and book a backoff against — punishing a server for our own shutdown.
 func (c *DNSClient) exchange(ctx context.Context, msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, ExchangeResult, error) {
 	r, rtt, res, err := c.exchangeInner(ctx, msg, server, debug)
-	if err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			err = fmt.Errorf("%w: exchange with %s abandoned: %v", cerr, server, err)
+	// A read the caller's deadline cut short can return before the context's
+	// timer marks it done: it is the deadline all the same (ctxEnded). An
+	// error the server gave before that is not (FailedBeforeCtxEnded).
+	if err != nil && !res.FailedBeforeCtxEnded && ctxEnded(ctx, time.Now()) {
+		cerr := ctx.Err()
+		if cerr == nil {
+			cerr = context.DeadlineExceeded
 		}
+		err = fmt.Errorf("%w: exchange with %s abandoned: %v", cerr, server, err)
 	}
 	return r, rtt, res, err
+}
+
+// ctxEnded reports whether ctx was done at now: cancelled, or past its
+// deadline. A context is marked done by a timer of its own, which can fire
+// after a socket deadline set from the same instant.
+func ctxEnded(ctx context.Context, now time.Time) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	dl, ok := ctx.Deadline()
+	return ok && !now.Before(dl)
 }
 
 // dialAddr is the host:port an exchange dials. server may already be
@@ -456,6 +478,9 @@ func (c *DNSClient) exchangeInner(ctx context.Context, msg *dns.Msg, server stri
 		// up. This consolidates what used to live in the IMR tryServer path.
 		// (This is NOT a truncation — Truncated stays false.)
 		if err != nil && !c.DisableFallback && c.DNSClientTCP != nil && IsTransientNetErr(err) {
+			// A UDP failure while ctx is live is the server's, and stays so
+			// if ctx ends during the TCP leg below.
+			udpFailedLive := !ctxEnded(ctx, time.Now())
 			if debug {
 				c.log().Printf("Do53: UDP transient error from %s (%v); retrying over TCP", addr, err)
 			}
@@ -465,7 +490,7 @@ func (c *DNSClient) exchangeInner(ctx context.Context, msg *dns.Msg, server stri
 			}
 			// Prefer the original UDP error if TCP also fails (operators usually
 			// want to know the primary-path symptom).
-			return r, rtt, ExchangeResult{WireTransport: TransportDo53, RemoteAddr: remote}, err
+			return r, rtt, ExchangeResult{WireTransport: TransportDo53, RemoteAddr: remote, FailedBeforeCtxEnded: udpFailedLive}, err
 		}
 		return r, rtt, ExchangeResult{WireTransport: TransportDo53, RemoteAddr: remote}, err
 	case TransportDoT:
