@@ -85,7 +85,7 @@ func TestDaemonConfigRunsWithoutACliConfig(t *testing.T) {
 		{"auth", "client", "list", "--daemon-config", d},
 		{"auth", "config", "reload", "--daemon-config", d},
 	} {
-		if out, err := run(t, args...); err != nil || strings.Contains(out, "No CLI config") {
+		if out, err := run(t, args...); err != nil || strings.Contains(out, "no CLI config") {
 			t.Errorf("tdns-ncli %s, no CLI config: %v\n%s", strings.Join(args, " "), err, out)
 		}
 	}
@@ -95,7 +95,7 @@ func TestDaemonConfigRunsWithoutACliConfig(t *testing.T) {
 		t.Errorf("the daemon was asked\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 	mu.Unlock()
-	if out, err := run(t, "auth", "client", "list"); err == nil || !strings.Contains(out, "No CLI config") {
+	if out, err := run(t, "auth", "client", "list"); err == nil || !strings.Contains(out, "no CLI config") {
 		t.Errorf("tdns-ncli auth client list, no CLI config, no flag: %v\n%s\nwant it stopped, as before", err, out)
 	}
 }
