@@ -1557,6 +1557,11 @@ type DelegationSyncRequest struct {
 	NewDnskeys   *core.RRset
 	MsignerGroup *core.RRset
 	Response     chan DelegationSyncStatus // used for API-based requests
+	// AppClient is the application client (AppClientOf) whose delegation
+	// sync this is, "" for every other: its sync is checked again right
+	// before it sends to the parent (appSyncRecheck). Set only on a
+	// request someone waits on (Response), which is never merged.
+	AppClient string
 	// Attempt counts re-enqueues of a DELEGATION-SYNC-SETUP whose SIG(0)
 	// bootstrap was deferred because the parent's SVCB advertisement could not
 	// be looked up (errBootstrapAdvertisementLookup), and re-runs of a compare

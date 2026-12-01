@@ -2220,8 +2220,10 @@ func TestAppDelegationSyncIsQueuedUnderTheHold(t *testing.T) {
 
 	zd.setApiOwner("cert:provisioner")
 	unlocked := make(chan bool, 1)
+	client := make(chan string, 1)
 	syncher(func(req DelegationSyncRequest) {
 		unlocked <- lockComesFree()
+		client <- req.AppClient
 		req.Response <- DelegationSyncStatus{ZoneName: req.ZoneName, Msg: "synced by the test"}
 	})
 	if resp := sync(); resp.Error || resp.SyncStatus.Msg != "synced by the test" {
@@ -2229,6 +2231,10 @@ func TestAppDelegationSyncIsQueuedUnderTheHold(t *testing.T) {
 	}
 	if !<-unlocked {
 		t.Error("templateApplyMu was held while the sync waited for the syncher")
+	}
+	// The syncher checks the zone again before it sends (appSyncRecheck).
+	if got := <-client; got != "provisioner" {
+		t.Errorf("the queued sync carries application client %q, want provisioner", got)
 	}
 
 	// The zone handed over while the syncher works on it: what it found
@@ -2240,6 +2246,65 @@ func TestAppDelegationSyncIsQueuedUnderTheHold(t *testing.T) {
 	if resp := sync(); !refusedForApp(resp.ErrorMsg) || resp.SyncStatus.Msg != "" {
 		t.Errorf("delegation sync of a zone handed over while it ran: %q %q, want a refusal alone", resp.ErrorMsg, resp.SyncStatus.Msg)
 	}
+}
+
+// The syncher checks an application client's delegation sync again right
+// before it sends a difference to the parent: the hold was released when
+// the request was queued, and a zone handed over, replaced or removed
+// while the request waited for its turn, or was compared, is sent nothing.
+// The client gets the refusal, and the parent is marked as possibly
+// lacking what the compare found. An operator's sync is sent as before.
+func TestAppDelegationSyncSendsNothingForAZoneNoLongerItsOwn(t *testing.T) {
+	scopeZones(t)
+	zd := appTestZone("dsend.example.")
+	theirs := &ZoneData{ZoneName: zd.ZoneName, ZoneType: Primary, Options: map[ZoneOption]bool{}}
+	theirs.setApiOwner("cert:other")
+	differs := DelegationSyncStatus{ZoneName: zd.ZoneName}
+	q := make(chan DelegationSyncRequest, 1)
+	for _, tc := range []struct {
+		name   string
+		app    string
+		change func()
+		want   string // "" for sent
+	}{
+		{"the own zone", "provisioner", func() {}, ""},
+		{"handed over", "provisioner", func() { zd.setApiOwner("cert:other") }, "not a zone of API owner cert:provisioner"},
+		{"replaced", "provisioner", func() { Zones.Set(zd.ZoneName, theirs) }, "was removed or replaced while the sync waited"},
+		{"removed", "provisioner", func() { Zones.Remove(zd.ZoneName) }, "was removed or replaced while the sync waited"},
+		{"an operator's, handed over", "", func() { zd.setApiOwner("cert:other") }, ""},
+	} {
+		Zones.Set(zd.ZoneName, zd)
+		zd.setApiOwner("cert:provisioner")
+		zd.delegationOutOfStep.Store(false)
+		ds := DelegationSyncRequest{Command: "EXPLICIT-SYNC-DELEGATION", ZoneName: zd.ZoneName, ZoneData: zd,
+			Response: make(chan DelegationSyncStatus, 1), AppClient: tc.app}
+		sent := false
+		done := handleExplicitSyncWith(context.Background(), nil, q, ds, func() DelegationSyncStatus {
+			return zd.runExplicitSyncWith(
+				func() (DelegationSyncStatus, error) { tc.change(); return differs, nil },
+				appSyncRecheck(ds),
+				func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
+					sent = true
+					return "sent", dns.RcodeSuccess, UpdateResult{}, "UPDATE", nil
+				})
+		})
+		if done != nil {
+			t.Errorf("%s: a sync someone waits on was retried", tc.name)
+		}
+		answer := <-ds.Response
+		switch {
+		case tc.want == "" && (!sent || answer.Error):
+			t.Errorf("%s: sent %v, answer %q, want it sent", tc.name, sent, answer.ErrorMsg)
+		case tc.want != "" && sent:
+			t.Errorf("%s: the difference went to the parent", tc.name)
+		case tc.want != "" && (!answer.Error || !strings.Contains(answer.ErrorMsg, tc.want)):
+			t.Errorf("%s: answer error=%v %q, want %q", tc.name, answer.Error, answer.ErrorMsg, tc.want)
+		case tc.want != "" && !zd.delegationOutOfStep.Load():
+			t.Errorf("%s: the difference not sent, yet the parent is not marked out of step", tc.name)
+		}
+	}
+	Zones.Set(zd.ZoneName, zd)
+	zd.setApiOwner("cert:provisioner")
 }
 
 // A catalog command is checked and run under templateApplyMu, which zone

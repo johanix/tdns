@@ -366,6 +366,27 @@ func appAnswerRefusal(app, name string, zd *ZoneData, selfChecked bool) error {
 	return appZoneRecheck(app, name, zd, "the request ran")
 }
 
+// appSyncRecheck is, for a delegation sync that an application client
+// asked for (ds.AppClient), appZoneRecheck of its zone, which the syncher
+// makes right before it sends a difference to the parent
+// (runExplicitSyncWith). The request was checked and queued under
+// appZoneHold, released before the syncher reached it: a zone removed,
+// replaced or handed over meanwhile is not the client's to change at the
+// parent, and nothing is sent. nil for any other request: an operator's
+// sync and the engines' are not checked.
+//
+// The send itself is not ordered with a setowner, modify or delete: one
+// that comes during the parent exchange does not wait for it, as for a
+// parent-first NS removal (#1226).
+func appSyncRecheck(ds DelegationSyncRequest) func() error {
+	if ds.AppClient == "" {
+		return nil
+	}
+	return func() error {
+		return appZoneRecheck(ds.AppClient, ds.ZoneName, ds.ZoneData, "the sync waited for its turn")
+	}
+}
+
 // appRowKept says whether a listing row made from zd, the zone listed under
 // name, goes to the application client app: appZoneRecheck once the row's
 // reads are done, as appAnswerRefusal for an answer. Another caller's rows
