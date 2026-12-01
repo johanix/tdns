@@ -2091,6 +2091,58 @@ func TestAppCatalogCreateRefusedForLeftoverKeys(t *testing.T) {
 	}
 }
 
+// catalog create by an application client is refused a zone file it did
+// not make, as its zone add is (appZoneFileRefusal): the create writes
+// the new catalog zone's file over it, and it may be an earlier zone's
+// of the name, whose delete could not remove it. The file is left as it
+// is. A create at an unused path goes through, and so does an
+// operator's create over the file, as before.
+func TestAppCatalogCreateRefusesAZoneFileItDidNotMake(t *testing.T) {
+	dir := ownerTestConf(t)
+	Conf.DynamicZones.CatalogZones.Allowed = true
+	Conf.DynamicZones.CatalogZones.Storage = "persistent"
+	create := func(name string, id *ApiIdentity) (int, string) {
+		t.Helper()
+		rec := postAs(t, APICatalog(&AppDetails{Name: "tdns-auth"}), "POST", "/api/v1/catalog",
+			CatalogPost{Command: "create", CatalogZone: name}, id)
+		var resp CatalogResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("create: %v %s", err, rec.Body.String())
+		}
+		return rec.Code, resp.ErrorMsg
+	}
+	const old = "the former owner's records\n"
+	path := GetDynamicZoneFilePath("lcat.example.", dir)
+	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		forgetCatalogMembership("fresh.example.")
+		forgetCatalogMembership("lcat.example.")
+	})
+	// In another case too: the file is named by the canonical name.
+	const want = "not added: a zone file for it exists, which this add did not make"
+	if code, msg := create("LCat.example.", &appCaller); code != http.StatusForbidden || !strings.Contains(msg, want) {
+		t.Errorf("an application's create over a leftover file: HTTP %d %q, want 403 saying %q", code, msg, want)
+	}
+	if _, ok := Zones.Get("lcat.example."); ok {
+		t.Error("the refused create registered the zone")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != old {
+		t.Errorf("the refused create changed the leftover file: %q (%v)", b, err)
+	}
+
+	if code, msg := create("fresh.example.", &appCaller); msg != "" {
+		t.Errorf("an application's create at an unused path: HTTP %d %q", code, msg)
+	}
+	if _, err := os.Stat(GetDynamicZoneFilePath("fresh.example.", dir)); err != nil {
+		t.Errorf("the application's create wrote no zone file: %v", err)
+	}
+	if code, msg := create("lcat.example.", &socketCaller); msg != "" {
+		t.Errorf("an operator's create over the leftover file: HTTP %d %q", code, msg)
+	}
+}
+
 // A catalog zone's members follow its owner by its name. Members that a
 // deleted catalog zone left served (an operator's, as their catalog zone
 // is not served) would follow a new zone of that name: an application's

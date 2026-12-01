@@ -644,3 +644,9 @@ Part B (application clients and zone scope):
   says so (`ZoneFiles`): an operator gets the `rm` command, and an
   application, which cannot run it, that its re-add is refused until an
   operator removes what was left (CodeRabbit on #1188).
+- After CodeRabbit (on #1188, its review of 7802323b): an application's
+  `catalog create` is refused a zone file that it did not make, as its
+  add is: the create writes the new zone's file over it. `childsync
+  publish` and `unpublish` are bound to the zone instance their records
+  were computed from, as a key publication is: an update still queued
+  when the zone is replaced is applied to no zone.
