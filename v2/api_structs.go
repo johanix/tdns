@@ -455,11 +455,15 @@ type ZoneRemoval struct {
 	KeysError string `json:"keyserror,omitempty"`
 	// NotSynced is set when the zone left Zones and the dynamic config, but
 	// the rewrite of the config could not be synced to disk: a crash could
-	// still bring the zone back, so its keys were kept, as was everything
-	// else such a zone needs. It says why. It overrides the key fields: the
-	// keys were kept whatever KeepKeys says, and they were not counted, so
-	// DnssecKeys and Sig0Keys are zero and tell nothing. A synced removal
-	// leaves NotSynced empty, and the fields mean what they say above.
+	// still bring the zone back, so its keys were kept, as was the rest of
+	// what such a zone needs, save one part that can fail: the record of
+	// the transport signals its zone file holds, taken at the start of the
+	// delete, is put back. When that fails NotSynced says so too, and a
+	// zone a crash brings back has lost the record. It says why. It
+	// overrides the key fields: the keys were kept whatever KeepKeys says,
+	// and they were not counted, so DnssecKeys and Sig0Keys are zero and
+	// tell nothing. A synced removal leaves NotSynced empty, and the fields
+	// mean what they say above.
 	NotSynced string `json:"notsynced,omitempty"`
 }
 

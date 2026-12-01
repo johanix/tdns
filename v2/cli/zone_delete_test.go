@@ -73,6 +73,19 @@ func TestZoneDeleteLines(t *testing.T) {
 			},
 		},
 		{
+			name: "keys deleted, no DS at the last poll",
+			r: tdns.ZoneRemoval{Zone: "example.com.", DnssecKeys: 2,
+				ParentDS: tdns.ParentDSNone, ParentDSAt: "2026-11-24T10:00:00Z"},
+			want: []string{
+				"zone example.com. deleted, with its keys: 2 DNSSEC, 0 SIG(0)",
+				"the parent had no DS for example.com. at the last poll",
+				"  (2026-11-24T10:00:00Z)",
+				"WARNING: if the parent has a DS for example.com., it matches no key here",
+				"  now: validating resolvers treat the zone as bogus until the DS is",
+				"  removed or replaced",
+			},
+		},
+		{
 			name: "keys kept",
 			r:    tdns.ZoneRemoval{Zone: "example.com.", KeepKeys: true, DnssecKeys: 3, Sig0Keys: 1},
 			want: []string{
