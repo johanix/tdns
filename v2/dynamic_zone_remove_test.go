@@ -295,7 +295,12 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	z := zd.ZoneName
 	fixtureActivePair(t, kdb, z)
 	generateSig0Key(t, kdb, z, Sig0StateActive)
-	dir := t.TempDir()
+	// With a space in the path, which the command to remove the zone file
+	// quotes for the shell.
+	dir := filepath.Join(t.TempDir(), "zone dir")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	conf.DynamicZones.ConfigFile = filepath.Join(dir, "dynamic.yaml")
 	conf.DynamicZones.ZoneDirectory = dir
 	// The file names the zone, as it does once the zone is added, so that
@@ -374,7 +379,7 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	if !slices.Equal(r.ZoneFiles, []string{zoneFile}) {
 		t.Errorf("the report names the zone files %q, want %q", r.ZoneFiles, zoneFile)
 	}
-	if cmd := strings.Index(msg, "  rm -- "+zoneFile); after < 0 || cmd < after {
+	if cmd := strings.Index(msg, "  rm -- '"+zoneFile+"'"); after < 0 || cmd < after {
 		t.Errorf("the report lacks the command to remove the zone file once the removal is on disk, or offers it before that:\n%s", msg)
 	}
 	if strings.Contains(msg, "reappear") || len(r.Warnings()) != 0 {
@@ -426,13 +431,31 @@ func TestADeleteWaitsForAZoneFileRenameUnderWay(t *testing.T) {
 	conf, _, zd := removalFixture(t)
 	zd.Zonefile = filepath.Join(t.TempDir(), "remove.sig.example.zone")
 	removed := make(chan error, 1)
-	t.Cleanup(func() { testHookZoneFileRenamed = nil })
+	// The wait is timed from the delete's arrival at the lock, not from
+	// the start of a goroutine that may not have run yet.
+	atLock := make(chan struct{}, 1)
+	t.Cleanup(func() {
+		testHookZoneFileRenamed = nil
+		testHookLeaveZonesLocking = nil
+	})
+	testHookLeaveZonesLocking = func() {
+		select {
+		case atLock <- struct{}{}:
+		default:
+		}
+	}
 	testHookZoneFileRenamed = func() {
 		testHookZoneFileRenamed = nil
 		go func() {
 			_, err := conf.RemoveDynamicZone(zd.ZoneName, false)
 			removed <- err
 		}()
+		select {
+		case <-atLock:
+		case <-time.After(10 * time.Second):
+			t.Error("the delete did not reach the zone file lock")
+			return
+		}
 		select {
 		case err := <-removed:
 			removed <- err

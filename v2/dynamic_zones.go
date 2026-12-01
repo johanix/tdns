@@ -1322,6 +1322,10 @@ var testHookSignalRecordTaken func()
 // takes templateApplyMu. Tests only.
 var testHookRemovalLocking func()
 
+// testHookLeaveZonesLocking, when set, runs in leaveZones under zd.mu, right
+// before it takes zoneFileMu. Tests only.
+var testHookLeaveZonesLocking func()
+
 // leaveZones takes zd out of Zones for good (zd.removed): a refresh or
 // anything else that still holds zd and changes its errors later must not
 // put it back (republishLocked). Under zd.mu, which republishLocked holds
@@ -1337,6 +1341,9 @@ var testHookRemovalLocking func()
 func (zd *ZoneData) leaveZones(name string) {
 	zd.mu.Lock()
 	defer zd.mu.Unlock()
+	if testHookLeaveZonesLocking != nil {
+		testHookLeaveZonesLocking()
+	}
 	zd.zoneFileMu.Lock()
 	defer zd.zoneFileMu.Unlock()
 	Zones.Remove(name)
