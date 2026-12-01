@@ -20,8 +20,11 @@ type dsProofKey struct{}
 //
 // The closest zone above the child that decides (judgedZone) settles it:
 //
-//   - None: the verdict referrals always gave, Insecure with a trust anchor and
-//     Indeterminate without.
+//   - None: the verdict referrals always gave, Insecure once a trust anchor key
+//     has been loaded (hasTrustAnchorKey) and Indeterminate before that, as on
+//     main. A DS anchor gets its key only when start-up activation matches it
+//     to its zone's DNSKEY RRset. If that never succeeds, this stays
+//     Indeterminate, failing closed, until a restart.
 //   - Insecure or Indeterminate: nothing below it has a chain of trust either,
 //     and the child takes its state.
 //   - Secure: the parent signs its delegations, so a child without a DS must be
@@ -48,7 +51,7 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 		return ValidationStateNone, false
 	}
 	legacy := ValidationStateIndeterminate
-	if rrcache.HasTrustAnchors() {
+	if rrcache.hasTrustAnchorKey() {
 		legacy = ValidationStateInsecure
 	}
 	var parentName string

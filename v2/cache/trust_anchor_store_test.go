@@ -31,11 +31,12 @@ func anchorTestKey(t *testing.T, zone string, flags uint16) *dns.DNSKEY {
 	return k
 }
 
-// A DS trust anchor counts from the moment it is loaded, before its zone's
-// DNSKEY RRset has been fetched and matched: for every question about anchors,
-// the ReferralChildState verdict for a child with no zone above it included.
-// That verdict used to look for anchor keys in the DnskeyCache only, and was
-// Indeterminate until a DS anchor's keys had been matched.
+// A DS trust anchor counts from the moment it is configured, before its zone's
+// DNSKEY RRset has been fetched and matched, for every question about anchors
+// but one: the ReferralChildState verdict for a child with no zone above it
+// that decides. That verdict is Insecure only once an anchor key has been
+// loaded, and Indeterminate before, as on main: a DS anchor whose activation
+// never succeeds must not turn validation off below it.
 func TestDSTrustAnchorCountsBeforeItsKeys(t *testing.T) {
 	c := anchorTestCache()
 	if c.HasTrustAnchors() {
@@ -56,11 +57,30 @@ func TestDSTrustAnchorCountsBeforeItsKeys(t *testing.T) {
 	if !c.UnderTrustAnchor("www.island.example.") || c.UnderTrustAnchor("www.other.example.") {
 		t.Error("UnderTrustAnchor: wrong for names below and beside the DS anchor")
 	}
-	if got, entered := c.ReferralChildState(context.Background(), "kid.unanchored.", nil); got != ValidationStateInsecure || !entered {
-		t.Errorf("a DS anchor elsewhere: ReferralChildState %s (entered %v), want insecure", ValidationStateToString[got], entered)
+	if got, entered := c.ReferralChildState(context.Background(), "kid.unanchored.", nil); got != ValidationStateIndeterminate || !entered {
+		t.Errorf("a DS anchor elsewhere, no key matched: ReferralChildState %s (entered %v), want indeterminate", ValidationStateToString[got], entered)
 	}
 	if len(c.trustAnchorKeys("island.example.")) != 0 {
 		t.Error("a DS anchor put keys in the store before any were matched")
+	}
+
+	// The DS anchor's key is matched: now the fallback is Insecure.
+	c.AddTrustAnchorKey("island.example.", k)
+	if got, entered := c.ReferralChildState(context.Background(), "kid.unanchored.", nil); got != ValidationStateInsecure || !entered {
+		t.Errorf("a DS anchor elsewhere, key matched: ReferralChildState %s (entered %v), want insecure", ValidationStateToString[got], entered)
+	}
+}
+
+// A configured DNSKEY trust anchor is a loaded key from the start, so the
+// ReferralChildState fallback is Insecure at once.
+func TestDNSKEYTrustAnchorMakesTheFallbackInsecure(t *testing.T) {
+	c := anchorTestCache()
+	c.AddTrustAnchorKey("island.example.", anchorTestKey(t, "island.example.", 257))
+	if !c.HasTrustAnchors() {
+		t.Error("HasTrustAnchors: false with a DNSKEY anchor loaded")
+	}
+	if got, entered := c.ReferralChildState(context.Background(), "kid.unanchored.", nil); got != ValidationStateInsecure || !entered {
+		t.Errorf("a DNSKEY anchor elsewhere: ReferralChildState %s (entered %v), want insecure", ValidationStateToString[got], entered)
 	}
 }
 

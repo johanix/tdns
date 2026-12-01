@@ -458,3 +458,28 @@ scenario and the test.
 the signal's ALPN list (`ServerSignal.Alpn`, the ALPN lines of the
 dumps and the alpn column of "imr stub list"), which names the
 transports of the signal a server holds.
+
+## Amendment 2026-12-01
+
+**Ruling on the `ReferralChildState` fallback** (Johan, 2026-12-01):
+main's semantics stay. The fallback is Insecure only once a trust
+anchor key has been loaded, which is a configured DNSKEY anchor or a key
+that a DS anchor has been matched to (`hasTrustAnchorKey`). Before that
+it is Indeterminate. A DS anchor gets its key only from the start-up
+activation. So if that activation fails, the fallback stays
+Indeterminate until a restart, and signed data below a stub or forward
+is SERVFAIL, as on main, rather than served without AD. This
+supersedes the declared fallback in §3.3 and the fallback items in §5
+and §6.
+
+`HasTrustAnchors` still counts a configured anchor before its keys have
+been loaded. It is the fail-closed question, whether a signed answer
+that cannot be judged yet is SERVFAIL, and main's `hasTrustAnchors`
+answers it the same way.
+
+With this ruling, the fallback depends on the start-up key promotion
+that §5 keeps. A DS anchor, such as the compiled-in root anchor, gets an
+anchor key only through that promotion. If the §5 item that drops it is
+ever accepted, the fallback needs another way to see that an activation
+has completed. Otherwise every child of a stub or forward stays
+Indeterminate.

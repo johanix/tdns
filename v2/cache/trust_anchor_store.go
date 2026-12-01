@@ -91,12 +91,31 @@ func (rrcache *RRsetCacheT) AddTrustAnchorKey(zone string, dk *dns.DNSKEY) {
 	}
 }
 
-// HasTrustAnchors reports whether a configured trust anchor has been loaded,
-// i.e. whether a signed answer could ever be Secure here.
+// HasTrustAnchors reports whether a trust anchor is configured, whether or not
+// its keys have been loaded, i.e. whether a signed answer could ever be Secure
+// here. It is the fail-closed question: a signed answer that cannot be judged
+// yet is SERVFAIL when it is true.
 func (rrcache *RRsetCacheT) HasTrustAnchors() bool {
 	rrcache.anchorMu.RLock()
 	defer rrcache.anchorMu.RUnlock()
 	return len(rrcache.anchors) > 0
+}
+
+// hasTrustAnchorKey reports whether a trust anchor key has been loaded: a
+// configured DNSKEY anchor, or a key that start-up activation matched to a DS
+// anchor (matchDSTrustAnchorsToDNSKEYs promotes it). Keys validated later
+// against a DS anchor are not anchor keys and do not count. ReferralChildState's
+// fallback is Insecure only once this is true, as on main, so a DS anchor whose
+// activation never succeeds does not turn validation off below it.
+func (rrcache *RRsetCacheT) hasTrustAnchorKey() bool {
+	rrcache.anchorMu.RLock()
+	defer rrcache.anchorMu.RUnlock()
+	for _, ta := range rrcache.anchors {
+		if len(ta.keys) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // hasTrustAnchor reports whether a configured trust anchor vouches for zone.

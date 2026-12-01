@@ -299,10 +299,17 @@ func TestReferralChildStateTakesTheParentsState(t *testing.T) {
 		{"no zone above, a trust anchor elsewhere", func(t *testing.T, rrcache *RRsetCacheT) {
 			newZoneKey(t, rrcache, "other.", true)
 		}, ValidationStateInsecure, true, false},
-		// A DS anchor has no key in the DNSKEY cache: it counts from the
-		// moment it is loaded, as a DNSKEY anchor does.
-		{"no zone above, a DS trust anchor elsewhere", func(t *testing.T, rrcache *RRsetCacheT) {
+		// A DS anchor has no key until start-up activation matches one to it.
+		// Without one the fallback stays Indeterminate, as on main: an
+		// activation that never succeeds must not turn validation off. With a
+		// matched key it is Insecure, as with a DNSKEY anchor.
+		{"no zone above, a DS trust anchor elsewhere, no key matched", func(t *testing.T, rrcache *RRsetCacheT) {
 			rrcache.AddTrustAnchorDS("other.", []*dns.DS{anchorTestKey(t, "other.", 257).ToDS(dns.SHA256)})
+		}, ValidationStateIndeterminate, true, false},
+		{"no zone above, a DS trust anchor elsewhere, its key matched", func(t *testing.T, rrcache *RRsetCacheT) {
+			k := anchorTestKey(t, "other.", 257)
+			rrcache.AddTrustAnchorDS("other.", []*dns.DS{k.ToDS(dns.SHA256)})
+			rrcache.AddTrustAnchorKey("other.", k)
 		}, ValidationStateInsecure, true, false},
 		{"insecure parent", withZone(secZone, ValidationStateInsecure), ValidationStateInsecure, true, false},
 		{"indeterminate parent", withZone(secZone, ValidationStateIndeterminate), ValidationStateIndeterminate, true, false},
