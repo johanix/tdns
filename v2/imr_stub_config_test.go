@@ -91,7 +91,10 @@ stubs:
 // naming the zone, the server and what replaces it, on every path that reads
 // the imrengine: block: the daemon's load and config check (decodeConfigFile,
 // ValidateConfig) and a reload (reloadImrEngineFromFile). Read as an unknown
-// key, it would leave the server on do53, a DoT-only stub in clear text.
+// key, it would leave the server on do53 alone, a DoT stub in clear text. The
+// error gives the transport: that selects as alpn: [ dot ] did, and says that
+// Do53 stays the last resort, as it was, unless the query asks for strict
+// privacy: TestStubDoTTransportSelectsAsAlpnDot in v2/imr holds it to that.
 func TestImrStubAlpnRefused(t *testing.T) {
 	refused := []struct {
 		name    string
@@ -114,7 +117,9 @@ func TestImrStubAlpnRefused(t *testing.T) {
 				return
 			}
 			msg := err.Error()
-			for _, want := range append([]string{"internal.example.", "alpn:", `transport: "dot:100"`}, tc.servers...) {
+			for _, want := range append([]string{"internal.example.", "alpn: is no longer supported",
+				`give each transport it lists weight 100 in transport:, e.g. transport: "dot:100" for alpn: [ dot ]`,
+				"Do53 stays the last resort", "strict privacy"}, tc.servers...) {
 				if !strings.Contains(msg, want) {
 					t.Errorf("%s: %s: error %q does not name %s", tc.name, path, msg, want)
 				}

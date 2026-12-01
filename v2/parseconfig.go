@@ -131,10 +131,17 @@ func rejectMovedConfigKeys(configMap map[string]interface{}) error {
 // imrengine: block as read. The key listed the transports to ask the server
 // over, before transport: gave them with weights. The field is gone, and the
 // full decode only warns about an unknown key: the server would be asked over
-// do53, a DoT-only stub in clear text, without a word. So it is a hard error,
+// do53 alone, a DoT stub in clear text, without a word. So it is a hard error,
 // on every path that decodes the block (decodeConfigMap and
 // reloadImrEngineFromFile). Keys match as the decoder matches them, case
 // ignored.
+//
+// The error says how to write the list as transport:, each transport at
+// weight 100, as alpn: gave them, and what that does not change: Do53 stays
+// the last resort after the transports given (candidateTransports appends
+// it), as it was with alpn:. No transport: value takes it out, udp:0 and
+// tcp:0 included; only a query that asks for strict privacy goes without
+// it.
 func rejectStubAlpn(imrRaw interface{}) error {
 	var errs []error
 	stubs, _ := foldLookup(imrRaw, "stubs")
@@ -148,7 +155,7 @@ func rejectStubAlpn(imrRaw interface{}) error {
 				continue
 			}
 			name, _ := foldLookup(server, "name")
-			errs = append(errs, fmt.Errorf(`imrengine.stubs: zone %v, server %v: alpn: is no longer supported; give the server's transports with transport:, e.g. transport: "dot:100"`,
+			errs = append(errs, fmt.Errorf(`imrengine.stubs: zone %v, server %v: alpn: is no longer supported; give each transport it lists weight 100 in transport:, e.g. transport: "dot:100" for alpn: [ dot ]; as with alpn:, Do53 stays the last resort when the transports given fail, whatever transport: says, except for a query that asks for strict privacy (the PRIVACY EDNS(0) option)`,
 				zone, name))
 		}
 	}
