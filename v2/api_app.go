@@ -359,6 +359,36 @@ func appZoneHold(app, name string, zd *ZoneData) (unlock func(), err error) {
 	return templateApplyMu.Unlock, nil
 }
 
+// appHeldZoneCommands are the /zone commands that change a zone, or what is
+// stored about it, and do so in the handler: for an application client
+// APIzone runs them under appZoneHold, from the ownership check until they
+// are done. Not here: update, checked again under zd.mu where it is applied
+// (appUpdateTargetRefusalLocked); reload, which queues its work for the
+// refresh engine (reloadZone); add, modify and delete, checked in their
+// cores under templateApplyMu.
+var appHeldZoneCommands = map[string]bool{
+	"bump":          true,
+	"write-zone":    true,
+	"sync":          true,
+	"sign-zone":     true,
+	"resign-zone":   true,
+	"policy-set":    true,
+	"change-policy": true,
+	"policy-reset":  true,
+	"freeze":        true,
+	"thaw":          true,
+}
+
+// appHeldZoneCommand says whether APIzone runs zp under appZoneHold: one of
+// appHeldZoneCommands, or a journal truncate or purge (its other
+// subcommands only read).
+func appHeldZoneCommand(zp ZonePost) bool {
+	if zp.Command == "journal" {
+		return zp.SubCommand == "truncate" || zp.SubCommand == "purge"
+	}
+	return appHeldZoneCommands[zp.Command]
+}
+
 // appUpdateRefusal checks that every RR of a zone update is at or below the
 // apex of the zone it goes to. BuildZoneUpdateActions checks the same for
 // every verb it knows; this is the application's own check, on what is

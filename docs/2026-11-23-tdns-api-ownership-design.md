@@ -593,3 +593,11 @@ Part B (application clients and zone scope):
   zone is the same one and still its own (setowner keeps the ZoneData).
   `catalog create` by an application is refused for leftover keys, as
   `zone add` is.
+  The same hold covers the rest of an application's zone changes: `bump`,
+  `write-zone`/`sync`, `sign-zone`, `resign-zone`, `journal truncate` and
+  `purge`, `parentsync bootstrap` and `roll-key` (until the parent has
+  answered), and `childsync publish`, `unpublish` and `reconcile` (until
+  the update or push is queued). `zone reload` and `delegation sync` hand
+  their work to an engine: the request is queued under the hold, without
+  blocking (a full queue is refused), and the answer is awaited with the
+  hold released.

@@ -91,6 +91,21 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			}
 		}
 
+		// An application client's ownership of a zone that the command
+		// changes, checked again under templateApplyMu and held until the
+		// command is done (appHeldZoneCommand): a zone setowner, or a modify
+		// that replaces the zone, cannot come between the check and the
+		// change. Operators take nothing here.
+		if appHeldZoneCommand(zp) {
+			unlock, err := appZoneHold(app, zp.Zone, zd)
+			if err != nil {
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return
+			}
+			defer unlock()
+		}
+
 		switch zp.Command {
 		case "bump":
 			// resp.Msg, err = BumpSerial(conf, cp.Zone)
@@ -215,28 +230,22 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			}
 			resp.Msg = fmt.Sprintf("Zone %s: resigned, %d RRSIGs written by currently-active keys", zd.ZoneName, newrrsigs)
 
-		case "policy-set", "change-policy", "policy-reset":
-			// An application client's ownership, checked again under
-			// templateApplyMu until the policy is applied, as for freeze:
-			// a zone setowner cannot come between the check and the
-			// change, which persists the policy as the zone's override.
-			// templateApplyMu goes before the rollover lock and
-			// policyApplyMu that the policy cores take.
-			unlock, err := appZoneHold(app, zp.Zone, zd)
+		case "policy-set":
+			resp.Msg, err = setZonePolicy(r.Context(), zd, kdb, zp.Policy)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
-				return
 			}
-			defer unlock()
-			switch zp.Command {
-			case "policy-set":
-				resp.Msg, err = setZonePolicy(r.Context(), zd, kdb, zp.Policy)
-			case "change-policy":
-				resp.Msg, err = changeZonePolicy(r.Context(), zd, kdb, zp.Policy)
-			default:
-				resp.Msg, err = resetZonePolicy(r.Context(), zd, kdb, zp.Force)
+
+		case "change-policy":
+			resp.Msg, err = changeZonePolicy(r.Context(), zd, kdb, zp.Policy)
+			if err != nil {
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
 			}
+
+		case "policy-reset":
+			resp.Msg, err = resetZonePolicy(r.Context(), zd, kdb, zp.Force)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
@@ -285,18 +294,6 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				resp.ErrorMsg = msg
 				return
 			}
-			// An application client's ownership, checked again under
-			// templateApplyMu until the zone is frozen: a zone setowner
-			// cannot come between the check and the freeze, and a zone
-			// replaced while it waited (a modify) is refused, not frozen
-			// or written in its detached ZoneData.
-			unlock, err := appZoneHold(app, zp.Zone, zd)
-			if err != nil {
-				resp.Error = true
-				resp.ErrorMsg = err.Error()
-				return
-			}
-			defer unlock()
 			// If a zone has modifications, freezing implies that the updated
 			// zone data should be written out to disk.
 			if !zd.Options[OptAllowUpdates] && !zd.Options[OptAllowChildUpdates] {
@@ -329,14 +326,6 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				resp.ErrorMsg = msg
 				return
 			}
-			// As freeze: the ownership check and the thaw in one hold.
-			unlock, err := appZoneHold(app, zp.Zone, zd)
-			if err != nil {
-				resp.Error = true
-				resp.ErrorMsg = err.Error()
-				return
-			}
-			defer unlock()
 			if !zd.Options[OptAllowUpdates] && !zd.Options[OptAllowChildUpdates] {
 				resp.Error = true
 				resp.ErrorMsg = fmt.Sprintf("ThawZone: zone %s does not allow updates. Thaw would be a no-op", zd.ZoneName)
@@ -354,7 +343,15 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			// XXX: Note: if the zone allows updates and is dirty, then reloading should be denied
 			lgApi.Info("reloading zone, will check for delegation data changes")
 			// resp.Msg, err = ReloadZone(cp.Zone, cp.Force)
-			resp.Msg, err = zd.ReloadZone(refreshq, zp.Force, zp.Wait, zp.Timeout)
+			// An application client's reload is queued under appZoneHold,
+			// and its answer awaited with the hold released: the refresh
+			// engine does the reload, by the zone's name, and must not be
+			// waited for under templateApplyMu (reloadZone).
+			var hold func() (func(), error)
+			if app != "" {
+				hold = func() (func(), error) { return appZoneHold(app, zp.Zone, zd) }
+			}
+			resp.Msg, err = zd.reloadZone(refreshq, zp.Force, zp.Wait, zp.Timeout, hold)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
@@ -1361,6 +1358,21 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 			}
 		}
 
+		// bootstrap and roll-key change the zone's SIG(0) keys, here and
+		// at the parent: for an application client, its ownership is
+		// checked again under templateApplyMu and held until the parent
+		// has answered (appZoneHold). They wait for the parent and the
+		// zone updater, neither of which takes templateApplyMu.
+		if req.Command == "bootstrap" || req.Command == "roll-key" {
+			unlock, err := appZoneHold(AppClientOf(r.Context()), req.Zone, zd)
+			if err != nil {
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return
+			}
+			defer unlock()
+		}
+
 		switch req.Command {
 		case "status":
 			// The whole answer is in Report (#790). Functions stays empty: a
@@ -1502,6 +1514,21 @@ func APIzoneChildSync(ctx context.Context, app *AppDetails) func(w http.Response
 				resp.ErrorMsg = msg
 				return
 			}
+		}
+
+		// publish, unpublish and reconcile change the zone or what it
+		// pushes to its parent: for an application client, its ownership
+		// is checked again under templateApplyMu and held until the update
+		// or the push is queued (appZoneHold). The zone updater and the
+		// push engine, which take it from there, take no templateApplyMu.
+		if req.Command == "publish" || req.Command == "unpublish" || req.Command == "reconcile" {
+			unlock, err := appZoneHold(AppClientOf(r.Context()), req.Zone, zd)
+			if err != nil {
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return
+			}
+			defer unlock()
 		}
 
 		var err error

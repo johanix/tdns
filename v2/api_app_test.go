@@ -1752,6 +1752,242 @@ func TestAppCatalogCreateRefusedForLeftoverKeys(t *testing.T) {
 	}
 }
 
+// appTestZone serves a config-file zone name granted to the application
+// client, with opts set, as scopeZones's granted zone is.
+func appTestZone(name string, opts ...ZoneOption) *ZoneData {
+	zd := &ZoneData{ZoneName: name, ZoneType: Primary, Options: map[ZoneOption]bool{}}
+	for _, o := range opts {
+		zd.Options[o] = true
+	}
+	zd.fromStaticConfig.Store(true)
+	zd.setApiOwner("cert:provisioner")
+	Zones.Set(name, zd)
+	return zd
+}
+
+// appCallDuringHandover runs call, the application client's request on
+// zd, while the test holds templateApplyMu as a zone setowner does, and
+// hands zd over to another client meanwhile. call must wait for the lock
+// in a function named waitsIn; it returns what call answered.
+func appCallDuringHandover(t *testing.T, what string, zd *ZoneData, waitsIn string, call func() string) string {
+	t.Helper()
+	zd.setApiOwner("cert:provisioner")
+	templateApplyMu.Lock()
+	held := true
+	defer func() {
+		if held {
+			templateApplyMu.Unlock()
+		}
+	}()
+	done := make(chan string, 1)
+	go func() { done <- call() }()
+	awaitBlocked(t, what+" waiting for the owner change", done, func() bool {
+		return goroutineWaitsIn(waitsIn)
+	})
+	zd.setApiOwner("cert:other")
+	templateApplyMu.Unlock()
+	held = false
+	select {
+	case msg := <-done:
+		return msg
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not complete after the owner change", what)
+	}
+	return ""
+}
+
+// lockComesFree says whether templateApplyMu can be taken within five
+// seconds, and gives it back if so. Called while a handler waits for an
+// answer only the caller can give, it says whether the handler waits with
+// the lock released.
+func lockComesFree() bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if templateApplyMu.TryLock() {
+			templateApplyMu.Unlock()
+			return true
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return false
+}
+
+// The /zone commands that change a zone in the handler check an
+// application client's ownership again under templateApplyMu and hold it
+// until they are done: one that comes while a setowner hands the zone over
+// waits for it and is refused. An operator's command takes no lock and
+// does not wait.
+func TestAppZoneCommandsAreOrderedWithAnOwnerChange(t *testing.T) {
+	scopeZones(t)
+	zd := appTestZone("held.example.")
+	for _, zp := range []ZonePost{
+		{Command: "bump"},
+		{Command: "sign-zone"},
+		{Command: "resign-zone"},
+		{Command: "write-zone"},
+		{Command: "sync"},
+		{Command: "journal", SubCommand: "truncate"},
+		{Command: "journal", SubCommand: "purge"},
+	} {
+		zp.Zone = zd.ZoneName
+		what := strings.TrimSpace(zp.Command + " " + zp.SubCommand)
+		msg := appCallDuringHandover(t, what, zd, ".APIzone.", func() string {
+			return postZone(t, zp, &appCaller).ErrorMsg
+		})
+		if !refusedForApp(msg) {
+			t.Errorf("%s of a zone handed over meanwhile: %q, want a refusal", what, msg)
+		}
+
+		// An operator, while a setowner holds the lock: not held up.
+		templateApplyMu.Lock()
+		done := make(chan ZoneResponse, 1)
+		go func() { done <- postZone(t, zp, &certCaller) }()
+		select {
+		case resp := <-done:
+			if refusedForApp(resp.ErrorMsg) {
+				t.Errorf("%s by an operator: %q", what, resp.ErrorMsg)
+			}
+		case <-time.After(5 * time.Second):
+			templateApplyMu.Unlock()
+			t.Fatalf("%s by an operator waited for templateApplyMu", what)
+		}
+		templateApplyMu.Unlock()
+	}
+}
+
+// An application client's zone reload is queued under templateApplyMu: one
+// that comes while a setowner hands the zone over waits for it, is refused,
+// and queues nothing. With the owner unchanged it is queued, and the
+// refresh engine's answer is awaited with the lock released. A full
+// refresh queue is refused rather than waited for under the lock.
+func TestAppZoneReloadIsQueuedUnderTheHold(t *testing.T) {
+	scopeZones(t)
+	zd := appTestZone("reload.example.")
+	// A queue of its own: the adds of scopeZones queued theirs on the
+	// other. ownerTestConf puts the old one back.
+	refreshq := make(chan ZoneRefresher, 8)
+	Conf.Internal.RefreshZoneCh = refreshq
+	reload := ZonePost{Command: "reload", Zone: zd.ZoneName}
+
+	msg := appCallDuringHandover(t, "reload", zd, ".APIzone.", func() string {
+		return postZone(t, reload, &appCaller).ErrorMsg
+	})
+	if !refusedForApp(msg) {
+		t.Errorf("reload of a zone handed over meanwhile: %q, want a refusal", msg)
+	}
+	if n := len(refreshq); n != 0 {
+		t.Errorf("the refused reload queued %d refresh request(s)", n)
+	}
+
+	zd.setApiOwner("cert:provisioner")
+	unlocked := make(chan bool, 1)
+	go func() {
+		req := <-refreshq
+		// The handler cannot go on before this answers: templateApplyMu
+		// must come free while it waits.
+		unlocked <- lockComesFree()
+		req.Response <- RefresherResponse{Zone: req.Name, Msg: "reloaded by the test"}
+	}()
+	if resp := postZone(t, reload, &appCaller); resp.Error || resp.Msg != "reloaded by the test" {
+		t.Errorf("reload of the own zone: error=%v %q %q", resp.Error, resp.Msg, resp.ErrorMsg)
+	}
+	if !<-unlocked {
+		t.Error("templateApplyMu was held while the reload waited for the refresh engine")
+	}
+
+	Conf.Internal.RefreshZoneCh = make(chan ZoneRefresher) // nobody reads it
+	if resp := postZone(t, reload, &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, "refresh queue is full") {
+		t.Errorf("reload with the refresh queue full: error=%v %q, want it refused", resp.Error, resp.ErrorMsg)
+	}
+}
+
+// parentsync bootstrap and roll-key check an application client's
+// ownership again under templateApplyMu and hold it until the parent has
+// answered: one that comes while a setowner hands the zone over waits for
+// it and is refused. (The scheme and the action are invalid, so that a
+// command that is not refused does nothing.)
+func TestAppParentSyncWritesAreOrderedWithAnOwnerChange(t *testing.T) {
+	scopeZones(t)
+	zd := appTestZone("psync.example.", OptParentSync)
+	zd.parent = "example."
+	h := APIzoneParentSyncWith(context.Background(), &AppDetails{Name: "tdns-auth"}, nil, Conf.Internal.KeyDB, nil)
+	for _, req := range []ZoneParentSyncPost{
+		{Command: "bootstrap", Zone: zd.ZoneName, Scheme: "no-such-scheme"},
+		{Command: "roll-key", Zone: zd.ZoneName, Action: "no-such-action"},
+	} {
+		msg := appCallDuringHandover(t, "parentsync "+req.Command, zd, ".APIzoneParentSyncWith.", func() string {
+			var resp ZoneParentSyncResponse
+			rec := postAs(t, h, "POST", "/api/v1/zone/parentsync", req, &appCaller)
+			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+			return resp.ErrorMsg
+		})
+		if !refusedForApp(msg) {
+			t.Errorf("parentsync %s of a zone handed over meanwhile: %q, want a refusal", req.Command, msg)
+		}
+	}
+}
+
+// childsync publish, unpublish and reconcile check an application
+// client's ownership again under templateApplyMu and hold it until the
+// update or the push is queued. reconcile stands for the three here: the
+// zone is no childsync-proxy, so one that is not refused does nothing.
+func TestAppChildSyncWritesAreOrderedWithAnOwnerChange(t *testing.T) {
+	scopeZones(t)
+	zd := appTestZone("csync.example.", OptChildSync)
+	h := APIzoneChildSync(context.Background(), &AppDetails{Name: "tdns-auth"})
+	msg := appCallDuringHandover(t, "childsync reconcile", zd, ".APIzoneChildSync.", func() string {
+		var resp ZoneChildSyncResponse
+		rec := postAs(t, h, "POST", "/api/v1/zone/childsync",
+			ZoneChildSyncPost{Command: "reconcile", Zone: zd.ZoneName}, &appCaller)
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		return resp.ErrorMsg
+	})
+	if !refusedForApp(msg) {
+		t.Errorf("childsync reconcile of a zone handed over meanwhile: %q, want a refusal", msg)
+	}
+}
+
+// An application client's delegation sync is queued under templateApplyMu,
+// as a reload is: refused, with nothing queued, when a setowner hands the
+// zone over while it waits; queued otherwise, with the syncher's answer
+// awaited with the lock released.
+func TestAppDelegationSyncIsQueuedUnderTheHold(t *testing.T) {
+	scopeZones(t)
+	zd := appTestZone("dsync.example.")
+	delsyncq := make(chan DelegationSyncRequest, 1)
+	h := APIdelegation(delsyncq)
+	sync := func() DelegationResponse {
+		var resp DelegationResponse
+		rec := postAs(t, h, "POST", "/api/v1/delegation", DelegationPost{Command: "sync", Zone: zd.ZoneName}, &appCaller)
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		return resp
+	}
+
+	msg := appCallDuringHandover(t, "delegation sync", zd, ".APIdelegation.", func() string {
+		return sync().ErrorMsg
+	})
+	if !refusedForApp(msg) {
+		t.Errorf("delegation sync of a zone handed over meanwhile: %q, want a refusal", msg)
+	}
+	if n := len(delsyncq); n != 0 {
+		t.Errorf("the refused sync queued %d request(s)", n)
+	}
+
+	zd.setApiOwner("cert:provisioner")
+	unlocked := make(chan bool, 1)
+	go func() {
+		req := <-delsyncq
+		unlocked <- lockComesFree()
+		req.Response <- DelegationSyncStatus{ZoneName: req.ZoneName, Msg: "synced by the test"}
+	}()
+	if resp := sync(); resp.Error || resp.SyncStatus.Msg != "synced by the test" {
+		t.Errorf("delegation sync of the own zone: error=%v %q %q", resp.Error, resp.SyncStatus.Msg, resp.ErrorMsg)
+	}
+	if !<-unlocked {
+		t.Error("templateApplyMu was held while the sync waited for the syncher")
+	}
+}
+
 // A catalog command is checked and run under templateApplyMu, which zone
 // setowner holds: one that comes while a setowner runs waits for it, and
 // is checked against the owner it leaves.
