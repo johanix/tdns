@@ -376,3 +376,74 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 		t.Error("the configured zone set still counts the zone the file no longer names")
 	}
 }
+
+// A write of the zone's file that is under way when the zone is deleted
+// does not put the file back. An API-managed primary's update writes its
+// file after the client has its answer and outside zd.mu, so a delete can
+// run in between; a later add of the name would load the file put back,
+// and after a re-add the write would replace the new zone's file
+// (CodeRabbit on #1188, zone_updater.go:489).
+func TestAZoneFileWriteDuringADeleteDoesNotPutTheFileBack(t *testing.T) {
+	conf, _, zd := removalFixture(t)
+	zd.Zonefile = filepath.Join(t.TempDir(), "remove.sig.example.zone")
+	if _, err := zd.WriteZone(true, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(zd.Zonefile); err != nil {
+		t.Fatalf("the zone file was not written: %v", err)
+	}
+	t.Cleanup(func() { testHookZoneFileWriting = nil })
+	testHookZoneFileWriting = func() {
+		testHookZoneFileWriting = nil
+		if _, err := conf.RemoveDynamicZone(zd.ZoneName, false); err != nil {
+			t.Errorf("RemoveDynamicZone: %v", err)
+		}
+		if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
+			t.Errorf("the delete did not remove the zone file: %v", err)
+		}
+	}
+	if _, err := zd.WriteZone(true, true); !errors.Is(err, errZoneFileOfRemovedZone) {
+		t.Errorf("the write under way during the delete returned %v, want it refused", err)
+	}
+	if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
+		t.Errorf("the write put the deleted zone's file back: %v", err)
+	}
+}
+
+// A delete waits for a write of the zone's file that has passed that check
+// and is renaming the file into place: leaveZones marks the zone under the
+// write's zoneFileMu, so the delete removes the file after the rename, and
+// no write renames one after the delete has removed it.
+func TestADeleteWaitsForAZoneFileRenameUnderWay(t *testing.T) {
+	conf, _, zd := removalFixture(t)
+	zd.Zonefile = filepath.Join(t.TempDir(), "remove.sig.example.zone")
+	removed := make(chan error, 1)
+	t.Cleanup(func() { testHookZoneFileRenamed = nil })
+	testHookZoneFileRenamed = func() {
+		testHookZoneFileRenamed = nil
+		go func() {
+			_, err := conf.RemoveDynamicZone(zd.ZoneName, false)
+			removed <- err
+		}()
+		select {
+		case err := <-removed:
+			removed <- err
+			t.Error("the delete finished while a write of the zone's file was renaming it into place")
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	if _, err := zd.WriteZone(true, true); err != nil {
+		t.Fatalf("the write: %v", err)
+	}
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatalf("RemoveDynamicZone: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the delete did not finish; the rename hook may not have run")
+	}
+	if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
+		t.Errorf("the zone file outlived the delete: %v", err)
+	}
+}

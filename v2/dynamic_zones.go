@@ -84,6 +84,12 @@ func (zd *ZoneData) WriteDynamicZoneFile(zoneDirectory string) (string, error) {
 	// replaced, whose signal the record keeps too (noteZoneFileWritten), and
 	// the write reports the failed sync (CodeRabbit on #1145).
 	zd.zoneFileMu.Lock()
+	// Nor a file for a zone that has left Zones (errZoneFileOfRemovedZone).
+	if zd.removed.Load() {
+		zd.zoneFileMu.Unlock()
+		os.Remove(tempFilePath)
+		return "", fmt.Errorf("writing %s: zone %s: %w", zoneFilePath, zd.ZoneName, errZoneFileOfRemovedZone)
+	}
 	if err := os.Rename(tempFilePath, zoneFilePath); err != nil {
 		zd.zoneFileMu.Unlock()
 		os.Remove(tempFilePath) // Clean up temp file on error
@@ -1322,12 +1328,30 @@ var testHookRemovalLocking func()
 // from reading the flag to its Zones.Set: an error change made before this
 // is undone by the removal, and one made after sees the flag. The caller
 // must not hold zd.mu; Zones takes no ZoneData's lock.
+//
+// And under zoneFileMu, which a write of the zone's file holds from reading
+// the flag to its rename (errZoneFileOfRemovedZone): a write that renames
+// after this sees the flag, so a delete that removes the file after this
+// does not see it come back. Lock order: zd.mu, then zoneFileMu, as
+// noteZoneFileAdopted takes them; nothing under zoneFileMu takes zd.mu.
 func (zd *ZoneData) leaveZones(name string) {
 	zd.mu.Lock()
 	defer zd.mu.Unlock()
+	zd.zoneFileMu.Lock()
+	defer zd.zoneFileMu.Unlock()
 	Zones.Remove(name)
 	zd.removed.Store(true)
 }
+
+// errZoneFileOfRemovedZone: a ZoneData that has left Zones for good
+// (zd.removed), deleted or replaced, writes no zone file. Its path is the
+// file of the zone served under its name now, or of none: a write that
+// renamed after a delete would put back the file the delete removed, which
+// a later add of the name then loads, and one after a re-add or a modify
+// would put the old zone's content over the new zone's file. Checked under
+// zoneFileMu, under which the mark is made (leaveZones, swapZoneData), so a
+// write that passed the check has renamed before the mark.
+var errZoneFileOfRemovedZone = errors.New("the zone was deleted or replaced; its zone file is left alone")
 
 // swapZoneData puts in in Zones under name in place of out, and marks out
 // as gone (zd.removed) and in as not. ModifyDynamicZone swaps its
@@ -1340,7 +1364,8 @@ func (zd *ZoneData) leaveZones(name string) {
 // holds from reading the mark to its Zones.Set. out's is made with in
 // already in Zones, so a republish of out made before is overwritten here
 // and one made after sees the mark. The two locks are never held together.
-// The caller must hold neither.
+// The caller must hold neither. out's mark is made under its zoneFileMu
+// too, as leaveZones makes it: in's file is the one out would write.
 func swapZoneData(name string, out, in *ZoneData) {
 	in.mu.Lock()
 	in.removed.Store(false)
@@ -1348,6 +1373,8 @@ func swapZoneData(name string, out, in *ZoneData) {
 
 	out.mu.Lock()
 	defer out.mu.Unlock()
+	out.zoneFileMu.Lock()
+	defer out.zoneFileMu.Unlock()
 	// no-refresh-hooks: in carries its hooks already, registered on a
 	// replacement before the swap, or on the ZoneData put back.
 	Zones.Set(name, in)

@@ -215,7 +215,8 @@ type ZoneData struct {
 	// (republishLocked), a KSK rollover tick that takes the rollover lock
 	// after the delete does not write the deleted state back, and a SIG(0)
 	// rollover neither makes a new key nor sends one to the parent
-	// (generateRolloverSig0Key).
+	// (generateRolloverSig0Key). Nor is the zone's file written: the mark
+	// is made under zoneFileMu too (errZoneFileOfRemovedZone).
 	removed atomic.Bool
 	// catalogWriteMu serializes a configured catalog's write-backs to its own
 	// zone file (writeBackCatalogZone). Never taken with zd.mu held: WriteZone
@@ -421,7 +422,9 @@ type ZoneData struct {
 	signalOnDiskPrev map[string][]string
 	// zoneFileMu is held across each rename of the zone's file into place
 	// and noteZoneFileWritten for it, so that what the record keeps for the
-	// zone file follows the renames in their order.
+	// zone file follows the renames in their order. And from the check of
+	// removed before the rename, as leaveZones and swapZoneData hold it
+	// while they set it (errZoneFileOfRemovedZone). Taken after mu.
 	zoneFileMu sync.Mutex
 	// signalWriting holds, per write of the zone's own file in progress,
 	// the digest of the pass's signal at each owner of signalOnDisk in the
