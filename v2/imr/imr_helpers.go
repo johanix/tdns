@@ -240,9 +240,9 @@ func inTransportSignalLookup(ctx context.Context) bool {
 // cachedSignal is what the cache holds at a server's transport-signal owner
 // (applyCachedTransportSignal).
 type cachedSignal struct {
-	signal bool     // an RRset that gives a signal, installed where it was still needed
-	denied bool     // a denial that there is one
-	hop    *hopWait // the lookup of an alias hop the RRset's path stopped at, in flight
+	signal bool   // an RRset that gives a signal, installed where it was still needed
+	denied bool   // a denial that there is one
+	hop    string // the alias hop the RRset's path stopped at, whose lookup is in flight
 }
 
 // applyCachedTransportSignal applies the transport signal the cache holds at
@@ -253,7 +253,7 @@ type cachedSignal struct {
 // transport signals turned off it applies nothing and reports nothing.
 //
 // A signal reaches a server through the zone server maps it is listed in
-// (applyTransportRRsetFromAnswer). A server that was in none when the answer
+// (installTransportRRset). A server that was in none when the answer
 // came in, because the zone was met afterwards or its address lookup had not
 // ended, missed it. It is applied to those servers, and to servers, the ones
 // a caller holds, whether or not they are in a zone map yet: to each that
@@ -276,22 +276,23 @@ func (imr *Imr) applyCachedTransportSignal(walk aliasWalk, owner string, servers
 	return cachedSignal{denied: denied}
 }
 
-// testHookSignalLookupStarted, when set, runs in awaitTransportSignalsUntil
-// between starting or joining a server's signal lookup and asking whether it
-// is still running. A test ends the lookup there, in the window a real one
-// can end in.
+// testHookSignalLookupStarted, when set, runs in startSignalWaits between
+// starting or joining a server's signal lookup and the wait's first look at
+// whether it is still running. A test ends the lookup there, in the window a
+// real one can end in.
 var testHookSignalLookupStarted func(owner string)
 
-// testHookSignalWaitWatching, when set, runs in awaitTransportSignalsUntil
-// as the wait starts watching a lookup: of the signal at owner, or of its
-// alias hop hop. A test ends the lookup there, once the wait is sure to see
-// it end.
+// testHookSignalWaitWatching, when set, runs in signalWaits.running when the
+// wait first finds a lookup it waits for running: of the signal at owner, or
+// of its alias hop hop. A test ends the lookup there, once the wait is sure
+// to see it end.
 var testHookSignalWaitWatching func(owner, hop string)
 
 // awaitTransportSignals learns the transports of the servers in serverMap
 // that have signalled none, for a strict-privacy query that has no server it
-// may use. It waits as awaitTransportSignalsUntil does, until a server can
-// carry the query under strict privacy.
+// may use. It waits as awaitTransportSignalsUntil does, within the query's
+// signal-wait budget, until a server can carry the query under strict
+// privacy.
 //
 // Without it the first strict query to a zone just met through a referral
 // always failed (#776). With always-query-for-transport the referral started
@@ -299,16 +300,44 @@ var testHookSignalWaitWatching func(owner, hop string)
 // and a strict query, which never goes out in cleartext, could not bring the
 // signal in the Additional section either.
 func (imr *Imr) awaitTransportSignals(ctx context.Context, qname string, serverMap map[string]*cache.AuthServer) bool {
-	return imr.awaitTransportSignalsUntil(ctx, serverMap, transportQueryReasonStrictPrivacy,
-		func() bool { return hasStrictCandidate(serverMap, qname) })
+	ctx, budget := signalWaitBudgetFor(ctx)
+	return budget.run(ctx, imr.strictWait(), func(wctx context.Context) bool {
+		return imr.awaitTransportSignalsUntil(wctx, serverMap, transportQueryReasonStrictPrivacy,
+			func() bool { return hasStrictCandidate(serverMap, qname) })
+	})
 }
 
 // awaitTransportSignalsUntil learns the transports of the servers in
 // serverMap that have signalled none, for a query that has no server it may
-// use. It starts the _dns lookup of each such server, or joins the one
-// already running, and waits until ready says a server can carry the query,
-// every lookup has ended, the tuning's strict-wait has passed, or ctx is
-// done. It reports what ready says then. reason is the lookup's, for
+// use. It starts or joins their lookups (startSignalWaits) and waits until
+// ready says a server can carry the query, every lookup it waits for has
+// ended, or ctx is done (awaitLookups). It reports what ready says then.
+// The caller bounds ctx with the query's signal-wait budget.
+func (imr *Imr) awaitTransportSignalsUntil(ctx context.Context, serverMap map[string]*cache.AuthServer, reason string, ready func() bool) bool {
+	return imr.awaitLookups(ctx, imr.startSignalWaits(ctx, serverMap, reason).running, ready)
+}
+
+// signalWait is a server a wait for transport signals looks at, and the
+// lookup it waits for: of its signal at owner, or, once that has ended, of
+// the alias hop that the signal cached at owner stopped at.
+type signalWait struct {
+	server  *cache.AuthServer
+	owner   string
+	hop     string // "" while it waits for the lookup of the signal itself
+	watched bool   // the wait has found this lookup running
+}
+
+// signalWaits is the servers a wait for transport signals looks at
+// (startSignalWaits), each until what it waits for has ended.
+type signalWaits struct {
+	imr   *Imr
+	walk  aliasWalk
+	waits []signalWait
+}
+
+// startSignalWaits starts the _dns lookup of each server in serverMap that
+// has signalled no transports, or joins the one already running, and returns
+// the servers a wait is to look at. reason is the lookup's, for
 // maybeQueryTransportSignal: strict-privacy and no-usable-transport start a
 // lookup whatever the discovery options say, and only
 // use-transport-signals: false turns them off; new-auth-server starts one
@@ -330,20 +359,11 @@ func (imr *Imr) awaitTransportSignals(ctx context.Context, qname string, serverM
 // A transport-signal lookup, and what it asks on the way, never waits here:
 // it could be waiting for itself, or for a lookup that waits for it. Strict
 // queries could not anyway: Query never asks for privacy.
-func (imr *Imr) awaitTransportSignalsUntil(ctx context.Context, serverMap map[string]*cache.AuthServer, reason string, ready func() bool) bool {
+func (imr *Imr) startSignalWaits(ctx context.Context, serverMap map[string]*cache.AuthServer, reason string) *signalWaits {
+	sw := &signalWaits{imr: imr, walk: aliasWalkFor(ctx)}
 	if imr.Cache == nil || imr.Options[OptUseTransportSignals] == "false" || inTransportSignalLookup(ctx) {
-		return ready()
+		return sw
 	}
-	// lookup is one lookup waited for: of a server's signal at owner, or of
-	// the alias hop hop that the signal cached at owner stopped at.
-	type lookup struct {
-		server *cache.AuthServer
-		owner  string
-		hop    string
-		done   <-chan struct{}
-	}
-	walk := aliasWalkFor(ctx)
-	var pending []lookup
 	for _, server := range serverMap {
 		if server == nil {
 			continue
@@ -352,115 +372,166 @@ func (imr *Imr) awaitTransportSignalsUntil(ctx context.Context, serverMap map[st
 		if owner == "" {
 			continue
 		}
-		if held := server.GetHeldSignal(); len(held.Weights) > 0 {
-			// A server that holds weights is not looked up again. A lookup
-			// of its signal that is already running is waited for: the
-			// signal may have come with a redirect whose path the Additional
-			// section could not validate, which waits for this lookup to
-			// verify it, and until then it may offer the query no transport
-			// it can use. With none running, a server that still needs a
-			// signal takes the one the cache holds: that lookup may have
-			// ended, or the weights may be a stub's defaults, which no
-			// signal set. An alias in the cache whose hop is being looked up
-			// gives no signal yet: that lookup is waited for.
-			if ch := imr.TransportSignalDiscovery.Pending(owner); ch != nil {
-				pending = append(pending, lookup{server: server, owner: owner, done: ch})
-			} else if stillNeedsSignal(held) {
-				if c := imr.applyCachedTransportSignal(walk, owner, server); c.hop != nil {
-					pending = append(pending, lookup{server: server, owner: owner, hop: c.hop.target, done: c.hop.done})
-				}
+		wait := signalWait{server: server, owner: owner}
+		if held := server.Signal(); len(held.Weights) > 0 {
+			// The signal may have come with a redirect whose path the
+			// Additional section could not validate, which waits for the
+			// running lookup to verify it, and until then it may offer the
+			// query no transport it can use. With none running, a server
+			// that still needs a signal takes the one the cache holds
+			// (running): that lookup may have ended, or the weights may be a
+			// stub's defaults, which no signal set.
+			if imr.TransportSignalDiscovery.InProgress(owner) || stillNeedsSignal(held) {
+				sw.waits = append(sw.waits, wait)
 			}
 			continue
 		}
 		// A signal already in the cache that never reached this server, or
-		// a cached denial: the server signals nothing, until it expires. An
-		// alias in the cache whose hop is being looked up gives no signal
-		// yet: that lookup is waited for.
-		c := imr.applyCachedTransportSignal(walk, owner, server)
-		if c.hop != nil {
-			pending = append(pending, lookup{server: server, owner: owner, hop: c.hop.target, done: c.hop.done})
-			continue
-		}
-		if c.signal || c.denied {
-			continue
-		}
-		imr.maybeQueryTransportSignal(ctx, owner, reason)
-		if testHookSignalLookupStarted != nil {
-			testHookSignalLookupStarted(owner)
-		}
-		ch := imr.TransportSignalDiscovery.Pending(owner)
-		if ch == nil {
-			// The lookup may have ended since the check above. Its signal
-			// reached the servers in the zone server maps, which this one
-			// need not be in yet.
-			if len(server.GetTransportWeights()) == 0 {
-				if c := imr.applyCachedTransportSignal(walk, owner, server); c.hop != nil {
-					pending = append(pending, lookup{server: server, owner: owner, hop: c.hop.target, done: c.hop.done})
-				}
+		// a cached denial: the server signals nothing, until it expires.
+		switch c := imr.applyCachedTransportSignal(sw.walk, owner, server); {
+		case c.hop != "":
+			wait.hop = c.hop
+			sw.waits = append(sw.waits, wait)
+		case !c.signal && !c.denied:
+			imr.maybeQueryTransportSignal(ctx, owner, reason)
+			if testHookSignalLookupStarted != nil {
+				testHookSignalLookupStarted(owner)
 			}
-			continue
+			sw.waits = append(sw.waits, wait)
 		}
-		pending = append(pending, lookup{server: server, owner: owner, done: ch})
 	}
-	if ok := ready(); ok || len(pending) == 0 {
-		return ok
-	}
+	return sw
+}
 
-	wait := imr.Tuning.Discovery.StrictWait
-	if wait <= 0 {
-		wait = defaultDiscoveryStrictWait
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	// Whichever lookup ends first is looked at first: one that never ends
-	// must not hold up the one that has already made a server usable.
-	ended := make(chan lookup)
-	stop := make(chan struct{})
-	defer close(stop)
-	watch := func(l lookup) {
-		if testHookSignalWaitWatching != nil {
-			testHookSignalWaitWatching(l.owner, l.hop)
+// running takes in what the lookups the wait is for have found, and reports
+// whether one is still running. A server whose lookup has ended takes the
+// signal the cache holds (applyCachedTransportSignal): the lookup applied it
+// to the servers in the zone server maps, and this one may be in none, or may
+// still hold the signal the lookup was to verify, or the lookup may have
+// ended before it was looked at. An alias in it whose hop is being looked up
+// gives no signal yet, and the server waits for that lookup. Once the hop's
+// lookup has ended, the alias is followed again, the hop read as that lookup
+// left it (aliasWalk.fresh), and it may stop at the next hop.
+func (sw *signalWaits) running() bool {
+	busy := false
+	waits := sw.waits[:0]
+	for _, w := range sw.waits {
+		if sw.inFlight(w) {
+			if !w.watched && testHookSignalWaitWatching != nil {
+				testHookSignalWaitWatching(w.owner, w.hop)
+			}
+			w.watched = true
+			waits = append(waits, w)
+			busy = true
+			continue
 		}
-		go func() {
-			select {
-			case <-l.done:
-				select {
-				case ended <- l:
-				case <-stop:
-				}
-			case <-stop:
-			}
-		}()
+		walk := sw.walk
+		if w.hop != "" {
+			walk.fresh = w.hop
+		}
+		if c := sw.imr.applyCachedTransportSignal(walk, w.owner, w.server); c.hop != "" {
+			waits = append(waits, signalWait{server: w.server, owner: w.owner, hop: c.hop})
+			busy = true
+		}
 	}
-	for _, l := range pending {
-		watch(l)
+	sw.waits = waits
+	return busy
+}
+
+// inFlight reports whether the lookup w waits for is running.
+func (sw *signalWaits) inFlight(w signalWait) bool {
+	if w.hop != "" {
+		return sw.imr.signalAliasHops.inFlight(w.hop)
 	}
-	for left := len(pending); left > 0; left-- {
+	return sw.imr.TransportSignalDiscovery.InProgress(w.owner)
+}
+
+// lookupEnds is a waiter's reading of the background lookups it may wait
+// for: a channel per kind (transport signals, alias hops, redirect targets),
+// each closed when a lookup of that kind next ends.
+type lookupEnds [3]<-chan struct{}
+
+// lookupEnds reads the ends of the background lookups a query may wait for.
+func (imr *Imr) lookupEnds() lookupEnds {
+	return lookupEnds{imr.TransportSignalDiscovery.Ended(), imr.signalAliasHops.ends.Next(), imr.endpointAddrs.ends.Next()}
+}
+
+// ended reports whether a lookup has ended since e was read.
+func (e lookupEnds) ended() bool {
+	for _, ch := range e {
 		select {
-		case l := <-ended:
-			// The lookup applied its signal to the servers in the zone
-			// server maps; this one may have been in none, or may still
-			// hold the signal the lookup was to verify. An alias hop's
-			// lookup leaves the owner's alias to be followed again, from
-			// the hop it has just found, which may stop at the next hop.
-			hopWalk := walk
-			if l.hop != "" {
-				hopWalk.fresh = l.hop
+		case <-ch:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+// testHookLookupWaitBegins, when set, runs in awaitLookups the first time a
+// wait blocks: ready has said no while a lookup it waits for is running. A
+// test ends a lookup there, so that the wait is what sees it end.
+var testHookLookupWaitBegins func()
+
+// awaitLookups waits for the background lookups a query cannot go on
+// without: of servers' transport signals, of the alias hops cached signals
+// stopped at, and of redirect targets' addresses. It asks ready, and while
+// ready says no and busy says a lookup the wait is for is running, waits
+// until a lookup of one of those kinds ends, and asks again. It stops when
+// ready says yes, nothing it waits for is running, or ctx is done, and
+// reports what ready says then. Every caller bounds ctx with the query's
+// signal-wait budget (signalWaitBudget.run).
+//
+// Whichever lookup ends first is looked at first: one that never ends does
+// not hold up one that has made the query a tuple. The ends are read before
+// busy and ready look, so a lookup that ends between two looks always shows.
+// busy is asked before ready, to take in what the lookups that have ended
+// found, and after it, to see a lookup ready itself started: a selection
+// starts the lookup of a target whose retry mark has run out. When that
+// second look finds nothing running, but a lookup was running at the first
+// or one has ended since the ends were read, ready is asked again before the
+// wait gives up: what busy took in may have made the query a tuple. When it
+// finds a lookup still running, ready is asked again before the wait blocks,
+// for the same reason: the end of the lookup busy took in may be told only
+// later, and the lookup still running may take the whole budget. An alias
+// hop's lookup is no longer running once its hop is cached, but tells its
+// end only after its owners have been followed again, so a held server in no
+// zone map gets the hop's signal from busy itself (#1130 F41). Once ready has
+// said yes it is not asked again: the selection it made stands, and selecting
+// again could lose a suspect family's probe. A ready that says no reserves
+// nothing.
+func (imr *Imr) awaitLookups(ctx context.Context, busy func() bool, ready func() bool) bool {
+	blocked := false
+	for {
+		ends := imr.lookupEnds()
+		wasBusy := busy()
+		if ready() {
+			return true
+		}
+		if !busy() {
+			if !wasBusy && !ends.ended() {
+				return false
 			}
-			if c := imr.applyCachedTransportSignal(hopWalk, l.owner, l.server); c.hop != nil {
-				watch(lookup{server: l.server, owner: l.owner, hop: c.hop.target, done: c.hop.done})
-				left++
+			if ctx.Err() != nil {
+				return ready()
 			}
-		case <-timer.C:
-			return ready()
-		case <-ctx.Done():
-			return ready()
+			continue
 		}
 		if ready() {
 			return true
 		}
+		if !blocked && testHookLookupWaitBegins != nil {
+			testHookLookupWaitBegins()
+		}
+		blocked = true
+		select {
+		case <-ends[0]:
+		case <-ends[1]:
+		case <-ends[2]:
+		case <-ctx.Done():
+			return ready()
+		}
 	}
-	return ready()
 }
 
 func (imr *Imr) maybeQueryTLSA(ctx context.Context, base string) {

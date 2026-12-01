@@ -48,8 +48,7 @@ func verdictImr(t *testing.T, anchored bool) *Imr {
 	imr := newTestImr(t)
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache()
 	if anchored {
-		imr.Cache.DnskeyCache.Set(".", 1, &cache.CachedDnskeyRRset{Name: ".", Keyid: 1, TrustAnchor: true,
-			State: cache.ValidationStateSecure, Expiration: time.Now().Add(time.Hour)})
+		imr.Cache.AddTrustAnchorKey(".", &dns.DNSKEY{Hdr: dns.RR_Header{Name: "."}, Flags: 257, Protocol: 3})
 	}
 	return imr
 }
@@ -79,7 +78,7 @@ func fresh(t *testing.T, imr *Imr, rrset *core.RRset, q verdictQuery) *dns.Msg {
 	t.Helper()
 	r, opts := q.msg()
 	w := &fakeResponseWriter{}
-	_, _ = imr.ProcessAuthDNSResponse(context.Background(), verdictName, dns.TypeA,
+	imr.ProcessAuthDNSResponse(context.Background(), verdictName, dns.TypeA,
 		rrset, dns.RcodeSuccess, cache.ContextAnswer, opts, new(dns.Msg), w, r, core.TransportDo53)
 	if w.msg == nil {
 		t.Fatal("fresh path wrote nothing")
@@ -334,8 +333,7 @@ func TestFreshAndCachedDenialsAgree(t *testing.T) {
 			t.Run(k.name+"/"+v.name, func(t *testing.T) {
 				imr := verdictImr(t, v.anchor == "")
 				if a := v.anchor; a != "" && a != "-" {
-					imr.Cache.DnskeyCache.Set(a, 1, &cache.CachedDnskeyRRset{Name: a, Keyid: 1, TrustAnchor: true,
-						State: cache.ValidationStateSecure, Expiration: time.Now().Add(time.Hour)})
+					imr.Cache.AddTrustAnchorKey(a, &dns.DNSKEY{Hdr: dns.RR_Header{Name: a}, Flags: 257, Protocol: 3})
 				}
 				entry := &cache.CachedRRset{
 					Name: denied, RRtype: dns.TypeA, Rcode: uint8(k.rcode),
@@ -353,7 +351,7 @@ func TestFreshAndCachedDenialsAgree(t *testing.T) {
 
 				r, opts := v.q.msgFor(denied, dns.TypeA)
 				fw := &fakeResponseWriter{}
-				_, _ = imr.ProcessAuthDNSResponse(context.Background(), denied, dns.TypeA, nil, k.rcode, k.context,
+				imr.ProcessAuthDNSResponse(context.Background(), denied, dns.TypeA, nil, k.rcode, k.context,
 					opts, new(dns.Msg), fw, r, core.TransportDo53)
 				if fw.msg == nil {
 					t.Fatal("fresh path wrote nothing")
@@ -375,5 +373,67 @@ func TestFreshAndCachedDenialsAgree(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The fresh path takes the verdict on the answer it serves, and the wildcard
+// proof kept with it, from the cache entry for the answer's name and type.
+// Another query can store other records there between the store and the
+// read, and the walk's records went out with that entry's verdict and proof:
+// an RRset no key validates was served with AD. An entry that does not hold
+// the RRs and RRSIGs served is not used, and the RRset is judged on its own.
+// One that holds them, with other TTLs, is.
+func TestAFreshAnswerIsJudgedOnlyByAnEntryThatHoldsIt(t *testing.T) {
+	rrset := verdictRRset(true) // no key validates it: Indeterminate on its own
+	copied := func(rrs []dns.RR, ttl uint32) []dns.RR {
+		var out []dns.RR
+		for _, rr := range rrs {
+			c := dns.Copy(rr)
+			if ttl != 0 {
+				c.Header().Ttl = ttl
+			}
+			out = append(out, c)
+		}
+		return out
+	}
+	otherSig := dns.Copy(rrset.RRSIGs[0]).(*dns.RRSIG)
+	otherSig.KeyTag++
+	proof := []*core.RRset{{Name: "v.verdict.example.", Class: dns.ClassINET, RRtype: dns.TypeNSEC,
+		RRs: []dns.RR{mustRR(t, "v.verdict.example. 60 IN NSEC x.verdict.example. A RRSIG NSEC")}}}
+
+	for _, tc := range []struct {
+		name  string
+		rrs   []dns.RR
+		sigs  []dns.RR
+		holds bool
+	}{
+		{"the same RRset, other TTLs", copied(rrset.RRs, 30), copied(rrset.RRSIGs, 30), true},
+		{"other records", []dns.RR{mustRR(t, verdictName+" 60 IN A 192.0.2.8")}, copied(rrset.RRSIGs, 0), false},
+		{"other signatures", copied(rrset.RRs, 0), []dns.RR{otherSig}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr := verdictImr(t, true)
+			imr.Cache.Set(verdictName, dns.TypeA, &cache.CachedRRset{
+				Name: verdictName, RRtype: dns.TypeA, Rcode: uint8(dns.RcodeSuccess),
+				RRset:   &core.RRset{Name: verdictName, Class: dns.ClassINET, RRtype: dns.TypeA, RRs: tc.rrs, RRSIGs: tc.sigs},
+				Context: cache.ContextAnswer, State: cache.ValidationStateSecure, WildcardProof: proof,
+				Expiration: time.Now().Add(time.Minute),
+			})
+			m := fresh(t, imr, rrset, verdictQuery{do: true})
+			if tc.holds {
+				if m.Rcode != dns.RcodeSuccess || !m.AuthenticatedData || !authorityHas(m, dns.TypeNSEC) {
+					t.Errorf("rcode %s, AD %v, AUTHORITY %v; want NOERROR with AD and the kept proof",
+						dns.RcodeToString[m.Rcode], m.AuthenticatedData, m.Ns)
+				}
+				return
+			}
+			if m.AuthenticatedData || authorityHas(m, dns.TypeNSEC) {
+				t.Errorf("AD %v, AUTHORITY %v; the entry's verdict or proof was used", m.AuthenticatedData, m.Ns)
+			}
+			if m.Rcode != dns.RcodeServerFailure || edeOf(m) != edns0.EDEDNSSECIndeterminate {
+				t.Errorf("rcode %s, EDE %d; want SERVFAIL with EDE %d, the RRset's own verdict",
+					dns.RcodeToString[m.Rcode], edeOf(m), edns0.EDEDNSSECIndeterminate)
+			}
+		})
 	}
 }

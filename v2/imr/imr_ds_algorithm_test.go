@@ -7,7 +7,6 @@ import (
 	"context"
 	"strconv"
 	"testing"
-	"time"
 
 	cache "github.com/johanix/tdns/v2/cache"
 	edns0 "github.com/johanix/tdns/v2/edns0"
@@ -71,7 +70,6 @@ func dsRig(t *testing.T, ds func(kid *fwdSecKey) []dns.RR, anchor func(parent *f
 	})
 	imr := newForwardTestImr(t, []ForwardConf{{Zone: ".", Upstreams: []UpstreamConf{{Addr: addr, Port: port}}}})
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	if err := imr.Cache.PrimeFromHintsOnly(""); err != nil {
 		t.Fatalf("PrimeFromHintsOnly: %v", err)
 	}
@@ -79,9 +77,7 @@ func dsRig(t *testing.T, ds func(kid *fwdSecKey) []dns.RR, anchor func(parent *f
 		imr.seedDSRRsetFromTrustAnchors(fwdSecParent, anchor(parent))
 		return imr
 	}
-	imr.Cache.DnskeyCache.Set(fwdSecParent, parent.dnskey.KeyTag(), &cache.CachedDnskeyRRset{
-		Name: fwdSecParent, Keyid: parent.dnskey.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure,
-		Dnskey: *parent.dnskey, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(fwdSecParent, parent.dnskey)
 	imr.Cache.ZoneMap.Set(fwdSecParent, &cache.Zone{ZoneName: fwdSecParent, State: cache.ValidationStateSecure})
 	return imr
 }

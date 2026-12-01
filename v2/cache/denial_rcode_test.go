@@ -48,7 +48,7 @@ func TestNSECProofMatchesTheRcode(t *testing.T) {
 			s := newNegSigner(t, rrcache)
 			sets := signedDenial(t, s, c.nsec)
 			agreeDenial(t, rrcache, negZone, c.qname, c.qtype, c.rcode, sets, c.want)
-			if v, _ := rrcache.ValidateDenial(context.Background(), c.qname, c.qtype, c.rcode, sets, nil); v.Rcode != c.wantRcode {
+			if v, _ := rrcache.ValidateDenial(context.Background(), c.qname, c.qtype, c.rcode, sets); v.Rcode != c.wantRcode {
 				t.Errorf("rcode %s, want %s", dns.RcodeToString[int(v.Rcode)], dns.RcodeToString[int(c.wantRcode)])
 			}
 		})

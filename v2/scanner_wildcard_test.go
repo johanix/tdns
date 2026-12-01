@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"testing"
-	"time"
 
 	imrcore "github.com/johanix/tdns/v2/imr"
 
@@ -29,8 +28,7 @@ func TestScannerValidatesWildcardGlueWithItsProof(t *testing.T) {
 	const host = "ns1.w." + zone
 	s := newZoneSigner(t, zone)
 	imr := verdictImr(t, false)
-	imr.Cache.DnskeyCache.Set(zone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: zone, Keyid: s.key.KeyTag(),
-		TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(zone, s.key)
 	imr.Cache.ZoneMap.Set(zone, &cache.Zone{ZoneName: zone, State: cache.ValidationStateSecure})
 	conf := &Config{}
 	conf.Internal.ImrReady = NewImrReadiness()

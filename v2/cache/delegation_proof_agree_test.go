@@ -82,7 +82,7 @@ func TestProveDelegationAgreesWithCutProof(t *testing.T) {
 					continue
 				}
 				copied := &core.RRset{Name: zs.Name, Class: zs.Class, RRtype: zs.RRtype, RRs: zs.RRs, RRSIGs: zs.RRSIGs}
-				if state, err := rrcache.ValidateRRset(context.Background(), copied, nil); err != nil || state != ValidationStateSecure {
+				if state, err := rrcache.ValidateRRset(context.Background(), copied); err != nil || state != ValidationStateSecure {
 					continue
 				}
 				for _, rr := range zs.RRs {
@@ -95,7 +95,7 @@ func TestProveDelegationAgreesWithCutProof(t *testing.T) {
 				}
 			}
 			walk := ProveDelegation(c.qname, secZone, nsecs, nsec3s)
-			resolver := delegationProofOf(rrcache.cutProof(context.Background(), c.qname, sets, nil))
+			resolver := delegationProofOf(rrcache.cutProof(context.Background(), c.qname, sets))
 			if walk != c.want {
 				t.Errorf("ProveDelegation: %s, want %s", walk, c.want)
 			}

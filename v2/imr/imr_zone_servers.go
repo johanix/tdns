@@ -35,7 +35,7 @@ func (imr *Imr) storeZoneServers(zone string, servers map[string]*cache.AuthServ
 	if imr == nil || imr.Cache == nil || zone == "" || len(servers) == 0 {
 		return
 	}
-	if imr.configuredZone(zone) {
+	if imr.ConfiguredZone(zone) {
 		return
 	}
 	nsset := imr.Cache.Get(zone, dns.TypeNS)

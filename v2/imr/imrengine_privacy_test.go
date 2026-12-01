@@ -121,16 +121,10 @@ func TestLiveNegativesCarryPrivacyStatus(t *testing.T) {
 
 			w := &fakeResponseWriter{}
 			m := new(dns.Msg)
-			done, err := imr.ProcessAuthDNSResponse(context.Background(), "nx.example.", dns.TypeA,
+			imr.ProcessAuthDNSResponse(context.Background(), "nx.example.", dns.TypeA,
 				nil, tc.wantRcode, tc.cacheCtx, msgoptions, m, w, r, tc.transport)
-			if err != nil {
-				t.Fatalf("ProcessAuthDNSResponse: %v", err)
-			}
-			if !done {
-				t.Fatal("negative response was not treated as final")
-			}
-			if w.msg == nil {
-				t.Fatal("nothing was written")
+			if w.writes != 1 {
+				t.Fatalf("%d responses were written, want 1", w.writes)
 			}
 			if w.msg.Rcode != tc.wantRcode {
 				t.Errorf("got rcode %s, want %s", dns.RcodeToString[w.msg.Rcode], dns.RcodeToString[tc.wantRcode])
@@ -160,10 +154,8 @@ func TestLiveNegativesStaySilentWhenNotAsked(t *testing.T) {
 
 	w := &fakeResponseWriter{}
 	m := new(dns.Msg)
-	if _, err := imr.ProcessAuthDNSResponse(context.Background(), "nx.example.", dns.TypeA,
-		nil, dns.RcodeNameError, cache.ContextNXDOMAIN, msgoptions, m, w, r, core.TransportDoT); err != nil {
-		t.Fatalf("ProcessAuthDNSResponse: %v", err)
-	}
+	imr.ProcessAuthDNSResponse(context.Background(), "nx.example.", dns.TypeA,
+		nil, dns.RcodeNameError, cache.ContextNXDOMAIN, msgoptions, m, w, r, core.TransportDoT)
 	if w.msg == nil {
 		t.Fatal("nothing was written")
 	}
@@ -220,13 +212,12 @@ func TestValidationFailureLeavesNoPrivacyStatus(t *testing.T) {
 
 	w := &fakeResponseWriter{}
 	m := new(dns.Msg)
-	// The error return distinguishes "the fetch blew up" from "the verdict was
-	// not secure"; both end in SERVFAIL, and the assertion below is about the
-	// response either way.
-	_, _ = imr.ProcessAuthDNSResponse(context.Background(), "www.example.", dns.TypeA,
+	// "The fetch blew up" and "the verdict was not secure" both end in one
+	// SERVFAIL, and the assertions below are about the response either way.
+	imr.ProcessAuthDNSResponse(context.Background(), "www.example.", dns.TypeA,
 		rrset, dns.RcodeSuccess, cache.ContextAnswer, msgoptions, m, w, r, core.TransportDoT)
-	if w.msg == nil {
-		t.Fatal("nothing was written")
+	if w.writes != 1 {
+		t.Fatalf("%d responses were written, want 1", w.writes)
 	}
 	if w.msg.Rcode != dns.RcodeServerFailure {
 		t.Fatalf("got rcode %s, want SERVFAIL: this test only means something on a failed-validation response",
@@ -269,10 +260,10 @@ func TestServedAnswerCarriesPrivacyStatus(t *testing.T) {
 
 	w := &fakeResponseWriter{}
 	m := new(dns.Msg)
-	done, err := imr.ProcessAuthDNSResponse(context.Background(), "www.example.", dns.TypeA,
+	imr.ProcessAuthDNSResponse(context.Background(), "www.example.", dns.TypeA,
 		rrset, dns.RcodeSuccess, cache.ContextAnswer, msgoptions, m, w, r, core.TransportDoT)
-	if err != nil || !done {
-		t.Fatalf("ProcessAuthDNSResponse: done=%v err=%v", done, err)
+	if w.writes != 1 {
+		t.Fatalf("%d responses were written, want 1", w.writes)
 	}
 	if w.msg == nil || w.msg.Rcode != dns.RcodeSuccess {
 		t.Fatalf("got %v", w.msg)

@@ -35,7 +35,8 @@ func TestTCPWeightNeverChoosesTCP(t *testing.T) {
 			t.Fatalf("%s: not applied", sig)
 		}
 		assertTCPNotChosen(t, sig, stateOf(s))
-		ts, ws := s.GetTransportSignal()
+		held := s.Signal()
+		ts, ws := held.Transports, held.Weights
 		for _, level := range allPrivacyLevels {
 			for i := 0; i < 200; i++ {
 				if got := candidateTransports(s, fmt.Sprintf("q%d.example.", i), level); slices.Contains(got, core.TransportDo53TCP) {

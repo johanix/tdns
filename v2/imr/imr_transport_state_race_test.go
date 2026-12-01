@@ -17,10 +17,10 @@ import (
 )
 
 // A nameserver's AuthServer is one instance shared by every zone that names
-// it. Its transport state (Transports, Alpn, TransportWeights) is written when
-// a transport signal arrives and when AddServers merges another instance of
-// the same name into it, while every query that selects among its transports
-// reads it. The signal writers and the readers used to touch those fields
+// it. Its transport signal (cache.ServerSignal) is replaced when a signal
+// arrives, and one part of it by a setter, while AddServers lists another
+// instance of the same name and every query that selects among its
+// transports reads it. The signal writers and the readers used to touch those fields
 // without the server's lock: -race reported them, and a weight merge during
 // candidateTransports' range over the map could abort the process with
 // "concurrent map iteration and map write" (#714).
@@ -58,13 +58,14 @@ func TestTransportSignalWhileServersArePrioritized(t *testing.T) {
 		}
 	}()
 	go func() {
-		// Another zone's referral names the same server and brings weights of
-		// its own, which AddServers merges into the shared instance.
+		// Another zone's referral names the same server, which AddServers
+		// lists under the shared instance, and one weight of the signal is
+		// changed in place (a copy of the signal, installed whole).
 		defer wg.Done()
 		for i := 0; !stopped(stop); i++ {
+			server.SetTransportWeight(core.TransportDoT, uint8(20+i%50))
 			other := cache.NewAuthServer(nsname)
-			other.SetAlpn([]string{"dot"})
-			other.SetTransportWeights(map[core.Transport]uint8{core.TransportDoT: uint8(20 + i%50)})
+			other.AddAddr("192.0.2.2")
 			if err := imr.Cache.AddServers(zone, map[string]*cache.AuthServer{nsname: other}); err != nil {
 				t.Errorf("AddServers: %v", err)
 				return
@@ -107,7 +108,7 @@ func TestTransportSignalWhileStubStatusIsRead(t *testing.T) {
 	)
 	c := cache.NewRRsetCache(log.New(os.Stderr, "test", log.LstdFlags), false, false)
 	if err := c.AddStub(zone, []cache.AuthServer{
-		{Name: nsname, Addrs: []string{"192.0.2.1"}, Alpn: []string{"do53"}},
+		{Name: nsname, Addrs: []string{"192.0.2.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}

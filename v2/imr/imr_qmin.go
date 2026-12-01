@@ -258,14 +258,9 @@ func (imr *Imr) qminCacheHit(name string, privacy edns0.PrivacyLevel, force bool
 	if force {
 		return false
 	}
-	if crr := imr.Cache.Get(name, dns.TypeA); crr != nil {
-		switch crr.Context {
-		case cache.ContextAnswer, cache.ContextNoErrNoAns, cache.ContextNXDOMAIN:
-			if privacy == edns0.PrivacyStrict && !core.IsEncryptedTransport(crr.Transport) {
-				return false
-			}
-			return true
-		}
+	switch imr.classifyHit(imr.Cache.Get(name, dns.TypeA), dns.TypeA, privacy) {
+	case hitAnswer, hitDenial:
+		return true
 	}
 	_, _, ok := imr.cachedLink(name, privacy)
 	return ok

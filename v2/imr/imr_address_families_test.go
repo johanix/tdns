@@ -94,8 +94,8 @@ func afImr(t *testing.T, v4, v6 bool) (*Imr, *atomic.Int32, *atomic.Int32) {
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	if err := imr.Cache.AddStub(afZone, []cache.AuthServer{
-		{Name: "ns4." + afZone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
-		{Name: "ns6." + afZone, Addrs: []string{"::1"}, Alpn: []string{"do53"}},
+		{Name: "ns4." + afZone, Addrs: []string{"127.0.0.1"}},
+		{Name: "ns6." + afZone, Addrs: []string{"::1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestNameserverAddressLookupsAskOnlyTheFamiliesInUse(t *testing.T) {
 			imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 			imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 			if err := imr.Cache.AddStub(afNSZ, []cache.AuthServer{
-				{Name: "ns." + afNSZ, Addrs: []string{tc.stubAddr}, Alpn: []string{"do53"}},
+				{Name: "ns." + afNSZ, Addrs: []string{tc.stubAddr}},
 			}); err != nil {
 				t.Fatalf("AddStub: %v", err)
 			}

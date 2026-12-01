@@ -40,7 +40,6 @@ func TestReloadImrEngineFromFile_ReadsWithoutCommitting(t *testing.T) {
         servers:
            - name: ns.internal.example.
              addrs: [ "192.0.2.5" ]
-             alpn: [ "do53" ]
    forward:
       - zone: .
         upstreams:

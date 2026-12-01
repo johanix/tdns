@@ -82,7 +82,8 @@ func TestExpectedSharesMatchSelection(t *testing.T) {
 	} {
 		server := cache.NewAuthServer("ns.example.")
 		applyTransportMapToServer(server, tc.signal)
-		transports, weights := server.GetTransportSignal()
+		sig := server.Signal()
+		transports, weights := sig.Transports, sig.Weights
 		got := ExpectedShares(transports, weights, tc.level)
 		if len(got) != len(tc.want) {
 			t.Errorf("%v %s: expected %v, want %v (a weight of 1 is not used)", tc.signal, tc.level, got, tc.want)

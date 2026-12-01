@@ -296,12 +296,18 @@ func discoverTransportTLSA(t *testing.T, imr *Imr, base string) *cache.CachedRRs
 	owner := "_853._tcp." + base
 	imr.maybeQueryTLSA(context.Background(), base)
 	// It looks up the TLSA for UDP too, which the double denies. A lookup
-	// that has already ended has no Pending.
+	// that has already ended is no longer InProgress; one that has not
+	// closes Ended when it does, taken before InProgress is asked.
 	for _, o := range []string{"_853._udp." + base, owner} {
-		if done := imr.TLSADiscovery.Pending(o); done != nil {
+		deadline := time.After(10 * time.Second)
+		for {
+			ended := imr.TLSADiscovery.Ended()
+			if !imr.TLSADiscovery.InProgress(o) {
+				break
+			}
 			select {
-			case <-done:
-			case <-time.After(10 * time.Second):
+			case <-ended:
+			case <-deadline:
 				t.Fatalf("%s: the TLSA lookup did not end", o)
 			}
 		}

@@ -40,7 +40,7 @@ func sgImr(t *testing.T, handler dns.HandlerFunc) *Imr {
 		imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	}
 	if err := imr.Cache.AddStub(sgZone, []cache.AuthServer{
-		{Name: sgNS, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: sgNS, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}

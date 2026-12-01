@@ -770,10 +770,7 @@ func TestScannerValidatesChildDataWithTheImrValidator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	imr.Cache.DnskeyCache.Set(zone, key.KeyTag(), &cache.CachedDnskeyRRset{
-		Name: zone, Keyid: key.KeyTag(), State: cache.ValidationStateSecure, TrustAnchor: true,
-		Dnskey: *key, Expiration: time.Now().Add(time.Hour),
-	})
+	imr.Cache.AddTrustAnchorKey(zone, key)
 
 	ns := rrs(t, zone+" 3600 IN NS ns1."+zone, zone+" 3600 IN NS ns.provider.net.")
 	sig := &dns.RRSIG{

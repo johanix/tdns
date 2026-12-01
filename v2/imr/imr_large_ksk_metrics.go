@@ -138,8 +138,8 @@ func (imr *Imr) dnskeyPolicy() DNSKEYTransportPolicy {
 //   - try/force_encrypted: always bypass.
 //
 // Strict privacy suppresses the bypass entirely. preferredDNSKEYTransport
-// resolves against server.Transports alone and falls back to Do53TCP, so on a
-// server whose encrypted transport is known only from TransportWeights the
+// resolves against the signal's Transports alone and falls back to Do53TCP, so
+// on a server whose encrypted transport is known only from its Weights the
 // bypass would rewrite an encrypted tuple onto cleartext -- precisely what the
 // client forbade. Nothing is lost by suppressing it: under strict privacy
 // candidateTransports already yields only DoT/DoQ/DoH, every one of them a
@@ -159,13 +159,14 @@ func (imr *Imr) dnskeyTransportBypass(qname string, qtype uint16, privacy edns0.
 	return false
 }
 
-// dnskeyDSSignalsLarge reports whether a cached parent DS RRset for qname uses
-// a large child KSK algorithm.
+// dnskeyDSSignalsLarge reports whether the DS RRset for qname, its trust
+// anchor's or the cached parent one (ZoneDS), uses a large child KSK
+// algorithm.
 func (imr *Imr) dnskeyDSSignalsLarge(qname string) bool {
 	if imr == nil || imr.Cache == nil {
 		return false
 	}
-	ds := imr.Cache.Get(qname, dns.TypeDS)
+	ds := imr.Cache.ZoneDS(qname)
 	if ds == nil || ds.RRset == nil {
 		return false
 	}
@@ -201,14 +202,10 @@ func (imr *Imr) preferredDNSKEYTransport(server *cache.AuthServer) core.Transpor
 	if preferredDNSKEYTransportHook != nil {
 		return preferredDNSKEYTransportHook(imr, server)
 	}
-	var transports []core.Transport
-	var weights map[core.Transport]uint8
-	if server != nil {
-		transports, weights = server.GetTransportSignal()
-	}
+	sig := server.Signal()
 	order := []core.Transport{core.TransportDoQ, core.TransportDoT, core.TransportDoH}
 	for _, pref := range order {
-		if advertisedIn(transports, weights, pref) {
+		if advertisedIn(sig.Transports, sig.Weights, pref) {
 			return pref
 		}
 	}
@@ -227,7 +224,7 @@ func (imr *Imr) preferredDNSKEYTransport(server *cache.AuthServer) core.Transpor
 }
 
 // advertisedIn reports whether a server whose signal, read once
-// (cache.AuthServer.GetTransportSignal), holds transports and weights offers
+// (cache.AuthServer.Signal), holds transports and weights offers
 // transport t: listed in its advertised transports and not signalled at
 // weight 0. Weight 0 means "send none", and the absence defaults put dot, doh
 // and doq at 0 for a signal that leaves them out, so a cleartext-only signal

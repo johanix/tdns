@@ -266,7 +266,7 @@ func TestQminColdMX(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	g.ready(t)
-	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{root}, Alpn: []string{"do53"}}})
+	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{root}}})
 
 	rrset, rcode, _, err := g.query(t, qname, dns.TypeMX)
 	if err != nil || rcode != dns.RcodeSuccess || rrset == nil || len(rrset.RRs) != 1 || rrset.RRs[0].Header().Rrtype != dns.TypeMX {
@@ -297,7 +297,7 @@ func TestQminWarmComNeverSeesMX(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	g.ready(t)
-	g.stub(t, "com.", []cache.AuthServer{{Name: "ns.com.", Addrs: []string{com}, Alpn: []string{"do53"}}})
+	g.stub(t, "com.", []cache.AuthServer{{Name: "ns.com.", Addrs: []string{com}}})
 
 	rrset, rcode, _, err := g.query(t, qname, dns.TypeMX)
 	if err != nil || rcode != dns.RcodeSuccess || rrset == nil || rrset.RRs[0].Header().Rrtype != dns.TypeMX {
@@ -322,7 +322,7 @@ func TestQminTypeASkipsTheExtraQuery(t *testing.T) {
 		_ = w.WriteMsg(nodata(t, r, "example.com."))
 	})
 	g.ready(t)
-	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}, Alpn: []string{"do53"}}})
+	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}}})
 
 	rrset, rcode, _, err := g.query(t, qname, dns.TypeA)
 	if err != nil || rcode != dns.RcodeSuccess || rrset == nil || rrset.RRs[0].(*dns.A).A.String() != "192.0.2.80" {
@@ -356,7 +356,7 @@ func TestQminBatchedReferralDoesNotLeakToTheChild(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	g.ready(t)
-	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{root}, Alpn: []string{"do53"}}})
+	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{root}}})
 
 	if _, _, _, err := g.query(t, qname, dns.TypeMX); err != nil {
 		t.Fatal(err)
@@ -388,7 +388,7 @@ func TestQminNODATAAtAnEmptyNonTerminal(t *testing.T) {
 		_ = w.WriteMsg(nodata(t, r, "example.com."))
 	})
 	g.ready(t)
-	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}, Alpn: []string{"do53"}}})
+	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}}})
 
 	rrset, _, _, err := g.query(t, qname, dns.TypeA)
 	if err != nil || rrset == nil || rrset.RRs[0].(*dns.A).A.String() != "192.0.2.80" {
@@ -454,7 +454,7 @@ func TestQminIntermediateCNAMEIsNotChased(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	g.ready(t)
-	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}, Alpn: []string{"do53"}}})
+	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}}})
 
 	rrset, rcode, _, err := g.query(t, qname, dns.TypeA)
 	if err != nil || rcode != dns.RcodeSuccess || rrset == nil || rrset.RRs[0].Header().Rrtype != dns.TypeA {
@@ -493,8 +493,8 @@ func TestQminDNAMEUsesTheOriginalName(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	g.ready(t)
-	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}, Alpn: []string{"do53"}}})
-	g.stub(t, "example.net.", []cache.AuthServer{{Name: "ns.example.net.", Addrs: []string{netIP}, Alpn: []string{"do53"}}})
+	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}}})
+	g.stub(t, "example.net.", []cache.AuthServer{{Name: "ns.example.net.", Addrs: []string{netIP}}})
 
 	rrset, rcode, _, err := g.query(t, qname, dns.TypeMX)
 	if err != nil || rcode != dns.RcodeSuccess || rrset == nil || rrset.RRs[0].Header().Rrtype != dns.TypeMX {
@@ -536,7 +536,7 @@ func TestQminWildcardProbeIsNotTheClientAnswer(t *testing.T) {
 		_ = w.WriteMsg(answerA(t, r, dns.Fqdn(q.Name), "192.0.2.1"))
 	})
 	g.ready(t)
-	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}, Alpn: []string{"do53"}}})
+	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}}})
 
 	rrset, rcode, _, err := g.query(t, qname, dns.TypeMX)
 	if err != nil || rcode != dns.RcodeSuccess || rrset == nil || rrset.RRs[0].Header().Rrtype != dns.TypeMX {
@@ -560,7 +560,7 @@ func TestQminNXDOMAINDoesNotFailAnIntermediateName(t *testing.T) {
 		_ = w.WriteMsg(answerA(t, r, qname, "192.0.2.80"))
 	})
 	g.ready(t)
-	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}, Alpn: []string{"do53"}}})
+	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{ex}}})
 
 	rrset, rcode, _, err := g.query(t, qname, dns.TypeA)
 	if err != nil || rcode != dns.RcodeSuccess || rrset == nil {
@@ -577,7 +577,7 @@ func TestQminNXDOMAINDoesNotFailAnIntermediateName(t *testing.T) {
 		_ = w.WriteMsg(nxdomain(t, r, "example.com."))
 	})
 	g2.ready(t)
-	g2.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{"127.0.0.5"}, Alpn: []string{"do53"}}})
+	g2.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{"127.0.0.5"}}})
 	_, rcode, cctx, err := g2.query(t, "nosuch.example.com.", dns.TypeA)
 	if err != nil || rcode != dns.RcodeNameError || cctx != cache.ContextNXDOMAIN {
 		t.Fatalf("final NXDOMAIN: rcode %s context %s err %v", dns.RcodeToString[rcode], cache.CacheContextToString[cctx], err)
@@ -622,9 +622,9 @@ func TestQminFailedProbeSendsTheOriginalQuery(t *testing.T) {
 	g.listen(t, net.ParseIP(c), func(w dns.ResponseWriter, r *dns.Msg) { probe(w, r, "timeout") })
 	g.ready(t)
 	g.stub(t, ".", []cache.AuthServer{
-		{Name: "a.root-servers.net.", Addrs: []string{a}, Alpn: []string{"do53"}},
-		{Name: "b.root-servers.net.", Addrs: []string{b}, Alpn: []string{"do53"}},
-		{Name: "c.root-servers.net.", Addrs: []string{c}, Alpn: []string{"do53"}},
+		{Name: "a.root-servers.net.", Addrs: []string{a}},
+		{Name: "b.root-servers.net.", Addrs: []string{b}},
+		{Name: "c.root-servers.net.", Addrs: []string{c}},
 	})
 
 	rrset, rcode, _, err := g.query(t, qname, dns.TypeA)
@@ -649,7 +649,7 @@ func TestQminFailedProbeSendsTheOriginalQuery(t *testing.T) {
 		_ = w.WriteMsg(nodata(t, r, "."))
 	})
 	g2.ready(t)
-	g2.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.8"}, Alpn: []string{"do53"}}})
+	g2.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.8"}}})
 	if _, _, _, err := g2.query(t, qname, dns.TypeA); err == nil {
 		t.Fatal("expected the original query to fail")
 	}
@@ -701,7 +701,7 @@ func TestQminDSGoesToTheParent(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	g.ready(t)
-	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{root}, Alpn: []string{"do53"}}})
+	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{root}}})
 
 	rrset, rcode, _, err := g.query(t, qname, dns.TypeDS)
 	if err != nil || rcode != dns.RcodeSuccess || rrset == nil || rrset.RRs[0].Header().Rrtype != dns.TypeDS {
@@ -746,7 +746,7 @@ func TestQminLongNameStopsAtTheCap(t *testing.T) {
 		_ = w.WriteMsg(answerA(t, r, dns.Fqdn(q.Name), "192.0.2.1"))
 	})
 	g.ready(t)
-	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}}})
+	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}}})
 
 	rrset, rcode, _, err := g.query(t, qname, dns.TypeMX)
 	if err != nil || rcode != dns.RcodeSuccess || rrset == nil || rrset.RRs[0].Header().Rrtype != dns.TypeMX {
@@ -783,7 +783,7 @@ func TestQminManyCutsShareOneCap(t *testing.T) {
 		_ = w.WriteMsg(qminReferral(t, r, name, "ns."+name, "127.0.0.1"))
 	})
 	g.ready(t)
-	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}}})
+	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}}})
 
 	rrset, _, _, err := g.query(t, qname, dns.TypeA)
 	if err != nil || rrset == nil || rrset.RRs[0].(*dns.A).A.String() != "192.0.2.30" {
@@ -811,7 +811,7 @@ func TestQminLabelsCountedFromTheServersAsked(t *testing.T) {
 		_ = w.WriteMsg(nodata(t, r, "."))
 	})
 	g.ready(t)
-	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}}})
+	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}}})
 	servers := g.servers(t, "www.example.com.", dns.TypeA)
 	g.imr.Cache.ZoneMap.Set("example.com.", &cache.Zone{ZoneName: "example.com."})
 	g.imr.Cache.ServerMap.Set("example.com.", map[string]*cache.AuthServer{})
@@ -830,7 +830,7 @@ func TestQminNoZoneSendsTheOriginalQuery(t *testing.T) {
 		_ = w.WriteMsg(answerA(t, r, "www.example.com.", "192.0.2.7"))
 	})
 	g.ready(t)
-	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}}})
+	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}}})
 	zone, servers, err := g.imr.Cache.FindClosestKnownZoneFor("www.example.com.", dns.TypeA)
 	if err != nil {
 		t.Fatal(err)
@@ -881,7 +881,7 @@ func TestQminRequestCapStopsLaterWalks(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	g.ready(t)
-	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}}})
+	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}}})
 
 	rrset, rcode, _, err := g.query(t, names[0], dns.TypeMX)
 	if err != nil || rcode != dns.RcodeSuccess || rrset == nil || rrset.RRs[0].Header().Rrtype != dns.TypeMX {
@@ -916,7 +916,7 @@ func TestQminOffSendsTheOriginalQuery(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	g.ready(t)
-	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}}})
+	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}}})
 	if _, _, _, err := g.query(t, "www.example.com.", dns.TypeMX); err != nil {
 		t.Fatal(err)
 	}
@@ -980,11 +980,11 @@ func TestQminGluelessReferralDoesNotLoop(t *testing.T) {
 	})
 	g.ready(t)
 	g.stub(t, "com.", []cache.AuthServer{
-		{Name: "a.ns.com.", Addrs: []string{com1}, Alpn: []string{"do53"}},
-		{Name: "b.ns.com.", Addrs: []string{com2}, Alpn: []string{"do53"}},
+		{Name: "a.ns.com.", Addrs: []string{com1}},
+		{Name: "b.ns.com.", Addrs: []string{com2}},
 	})
 	g.stub(t, "example.net.", []cache.AuthServer{
-		{Name: "ns.net.", Addrs: []string{netNS}, Alpn: []string{"do53"}},
+		{Name: "ns.net.", Addrs: []string{netNS}},
 	})
 
 	rrset, _, _, err := g.query(t, qname, dns.TypeA)
@@ -1095,7 +1095,7 @@ func newChildSignedRig(t *testing.T, apexAnswer bool) *childSignedRig {
 		}
 	})
 	g.ready(t)
-	g.stub(t, "example.", []cache.AuthServer{{Name: "ns.example.", Addrs: []string{srv}, Alpn: []string{"do53"}}})
+	g.stub(t, "example.", []cache.AuthServer{{Name: "ns.example.", Addrs: []string{srv}}})
 	return &childSignedRig{g: g, log: log}
 }
 
@@ -1251,7 +1251,7 @@ func qminGluelessProbes(t *testing.T, entry string) int {
 		}
 	})
 	g.ready(t)
-	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}}})
+	g.stub(t, ".", []cache.AuthServer{{Name: "ns.", Addrs: []string{"127.0.0.1"}}})
 
 	done := make(chan bool, 1)
 	go func() {

@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	cache "github.com/johanix/tdns/v2/cache"
@@ -87,12 +86,7 @@ func rootKeysMatchAnchor(rrset *core.RRset, dss []*dns.DS, now time.Time) (keyta
 		}
 		nkeys++
 		for _, ds := range dss {
-			// The digest covers the key's algorithm field but not the DS's,
-			// so a DS naming another algorithm would otherwise still match.
-			if ds.KeyTag != dk.KeyTag() || ds.Algorithm != dk.Algorithm {
-				continue
-			}
-			if computed := dk.ToDS(ds.DigestType); computed != nil && strings.EqualFold(computed.Digest, ds.Digest) {
+			if cache.KeyMatchesDS(dk, ds) {
 				anchored = append(anchored, dk)
 				break
 			}

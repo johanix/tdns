@@ -47,7 +47,7 @@ func runDenialCases(t *testing.T, cases []denialCase) {
 			rrcache := negCache(t)
 			s := newNegSigner(t, rrcache)
 			state, _, _ := rrcache.ValidateNegativeResponse(context.Background(), c.qname, c.qtype, c.rcode,
-				signedDenial(t, s, c.nsecs...), nil)
+				signedDenial(t, s, c.nsecs...))
 			if state != c.want {
 				t.Errorf("%s %s rcode %s: %s, want %s", c.qname, dns.TypeToString[c.qtype], dns.RcodeToString[int(c.rcode)],
 					ValidationStateToString[state], ValidationStateToString[c.want])

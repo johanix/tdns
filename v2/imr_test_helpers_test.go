@@ -74,8 +74,7 @@ func verdictImr(t *testing.T, anchored bool) *Imr {
 	imr := newTestImr(t)
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache()
 	if anchored {
-		imr.Cache.DnskeyCache.Set(".", 1, &cache.CachedDnskeyRRset{Name: ".", Keyid: 1, TrustAnchor: true,
-			State: cache.ValidationStateSecure, Expiration: time.Now().Add(time.Hour)})
+		imr.Cache.AddTrustAnchorKey(".", &dns.DNSKEY{Hdr: dns.RR_Header{Name: "."}, Flags: 257, Protocol: 3})
 	}
 	return imr
 }
@@ -327,13 +326,12 @@ func sigChainImr(t *testing.T) (*Imr, *chainDouble) {
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	for _, zone := range []string{sigChainZone, plainZone} {
 		if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-			{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+			{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}},
 		}); err != nil {
 			t.Fatalf("AddStub(%s): %v", zone, err)
 		}
 	}
-	imr.Cache.DnskeyCache.Set(sigChainZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: sigChainZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(sigChainZone, s.key)
 	imr.Cache.ZoneMap.Set(sigChainZone, &cache.Zone{ZoneName: sigChainZone, State: cache.ValidationStateSecure})
 	return imr, d
 }
@@ -434,8 +432,10 @@ func denialTestImr(t *testing.T, zone string, port int) *Imr {
 	p := strconv.Itoa(port)
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
+	// The stub's server has Do53 configured, so that the report shows a
+	// configured signal.
 	if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-		{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, TransportSignal: "do53:100"},
 	}); err != nil {
 		t.Fatalf("AddStub(%s): %v", zone, err)
 	}
@@ -812,7 +812,7 @@ func fwdConf(zone, addr string, port uint16) ImrForwardConf {
 func stubConf(zone, ns, addr string) ImrStubConf {
 	return ImrStubConf{
 		Zone:    zone,
-		Servers: []cache.AuthServer{{Name: ns, Addrs: []string{addr}, Alpn: []string{"do53"}}},
+		Servers: []cache.AuthServer{{Name: ns, Addrs: []string{addr}}},
 	}
 }
 
@@ -1046,8 +1046,8 @@ type signalState struct {
 }
 
 func stateOf(s *cache.AuthServer) signalState {
-	ts, ws := s.GetTransportSignal()
-	ts = append([]core.Transport(nil), ts...)
+	sig := s.Signal()
+	ts, ws := append([]core.Transport(nil), sig.Transports...), sig.Weights
 	sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
 	st := signalState{Transports: ts, Weights: ws}
 	if r := s.GetReceivedSignal(); r != nil {

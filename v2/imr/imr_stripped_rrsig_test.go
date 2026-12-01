@@ -137,12 +137,11 @@ func strippingImr(t *testing.T) *Imr {
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, port, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	if err := imr.Cache.AddStub(strippedZone, []cache.AuthServer{
-		{Name: "ns." + strippedZone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + strippedZone, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(strippedZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: strippedZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(strippedZone, s.key)
 	imr.Cache.ZoneMap.Set(strippedZone, &cache.Zone{ZoneName: strippedZone, State: cache.ValidationStateSecure})
 	return imr
 }

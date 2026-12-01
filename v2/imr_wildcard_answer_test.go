@@ -29,7 +29,6 @@ func TestOwnNSEC3ZoneWildcardAnswerValidates(t *testing.T) {
 	upAddr, upPort := startLoggedSignedForwardUpstream(t, nil, upLog)
 	imr := newForwardTestImrWith(t, ImrEngineConf{Forward: rootForward(upAddr, upPort)}, ImrOptions{OwnZones: hostedZones{}})
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 
 	m := askWith(t, imr, "x.wild.example.", dns.TypeTXT, true)
 	if m.Rcode != dns.RcodeSuccess || !m.AuthenticatedData || countType(m.Answer, dns.TypeTXT) != 1 {

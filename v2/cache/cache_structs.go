@@ -70,8 +70,7 @@ type RRsetCacheT struct {
 	// The rest are keyed by a bare DNS name and so are NameMaps, which fold for
 	// themselves -- a resolver takes these names off the wire, where 0x20
 	// randomisation means the same name arrives spelled differently every time.
-	RRsets  *core.ConcurrentMap[string, CachedRRset]
-	Servers *core.NameMap[[]string]
+	RRsets *core.ConcurrentMap[string, CachedRRset]
 	// ServerMap is map[zone]map[nsname]*AuthServer.
 	//
 	// INVARIANT: the inner map stored under a zone is IMMUTABLE once
@@ -101,15 +100,13 @@ type RRsetCacheT struct {
 	// both, holding serverMapMu. The flushes check and delete under it too, so
 	// none of them can delete a stub stored after its check.
 	stubZones *core.NameMap[struct{}]
-	// anchorZones names the zones a configured trust anchor vouches for, DNSKEY
-	// or DS (AddTrustAnchorZone). A DS anchor puts no key in the DnskeyCache
-	// until its zone's DNSKEY RRset has been fetched and has matched it, so the
-	// cache alone did not show it.
-	anchorZones *core.NameMap[struct{}]
-	// anchorDS holds the DS records of each DS trust anchor (AddTrustAnchorDS).
-	// The DS RRset seeded in the cache from them expires and is flushed like
-	// any other; the anchor does neither (trustAnchorDSRRset).
-	anchorDS *core.NameMap[[]*dns.DS]
+	// anchors holds the configured trust anchors by canonical zone name, DS
+	// and DNSKEY (AddTrustAnchorDS, AddTrustAnchorKey). Every question about
+	// anchors is answered from here: a DS anchor puts no key in the DnskeyCache
+	// until its zone's DNSKEY RRset has matched it, and the DS RRset seeded in
+	// the cache from it expires and is flushed like any other.
+	anchorMu sync.RWMutex
+	anchors  map[string]trustAnchor
 	// families is which address families the resolver uses (SetAddressFamilies).
 	// Every AuthServer the cache creates shares it.
 	families      *familyPolicy
@@ -118,24 +115,10 @@ type RRsetCacheT struct {
 	ServerTLSA    *core.NameMap[*ServerTLSARecords] // nsname -> validated TLSA cache, decoupled from AuthServer instances
 	DnskeyCache   *DnskeyCacheT
 	DNSClient     map[core.Transport]core.DNSClienter
-	// ConfiguredZone reports whether a name is the apex of a stub or forward
-	// zone, whose servers the operator named. Unsigned data from such a zone is
-	// not held to a delegation proof from the public tree, which does not speak
-	// for it (unsignedRRsetState). Nil only in a cache that no resolver is
-	// attached to.
-	ConfiguredZone func(name string) bool
-	// Forwarded reports whether the question <name, qtype> is sent to a
-	// forward zone's upstream rather than resolved by iteration. A forwarded
-	// question needs no servers from a zone cut: the validator hands it to its
-	// fetcher without any, and the fetcher forwards it (ServersFor). Nil only
-	// in a cache that no resolver is attached to, which forwards nothing.
-	Forwarded func(name string, qtype uint16) bool
-	// AnsweredLocally reports whether the question <name, qtype> is answered
-	// in process, from a zone the server this resolver runs in is
-	// authoritative for. Like a forwarded question it needs no servers from a
-	// zone cut (ServersFor). Nil only in a cache that no resolver is attached
-	// to, which answers nothing locally.
-	AnsweredLocally func(name string, qtype uint16) bool
+	// Resolver is the resolver the cache is attached to: the validator asks
+	// it for the records it lacks, and what it needs to know of its zones.
+	// Nil in a cache that no resolver is attached to.
+	Resolver Resolver
 	//Options                map[ImrOption]string
 	// Primed is set and read through SetPrimed and IsPrimed, under primedMu:
 	// a resolver re-primes while its status is read.
@@ -249,6 +232,20 @@ const (
 	ValidationStateBogus
 	ValidationStateIndeterminate
 )
+
+// Reusable reports whether a cached verdict can be served as it stands:
+// Secure, Insecure or Bogus. Indeterminate and no verdict (None, or the zero
+// value of an entry written without one) cannot: they mean the chain was not
+// available when the entry was made, a DNSKEY fetch that timed out or an
+// anchor not loaded yet, and only validating again finds out whether it is
+// now.
+func (s ValidationState) Reusable() bool {
+	switch s {
+	case ValidationStateSecure, ValidationStateInsecure, ValidationStateBogus:
+		return true
+	}
+	return false
+}
 
 var ValidationStateToString = map[ValidationState]string{
 	ValidationStateNone:          "none",

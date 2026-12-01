@@ -6,7 +6,6 @@ package imr
 
 import (
 	"context"
-	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -252,7 +251,7 @@ func (imr *Imr) followLookupAlias(set *svcbSignalSet, walk aliasWalk) {
 			if testHookAliasHopMissed != nil {
 				testHookAliasHopMissed(target)
 			}
-			switch got, wait := imr.lookupSignalAliasHop(set.owner, target); got {
+			switch imr.lookupSignalAliasHop(set.owner, target) {
 			case hopCoolingDown:
 				// The hop's last lookup ended less than signalAliasHopRetry
 				// ago, perhaps between the miss and the join, too late to
@@ -260,7 +259,7 @@ func (imr *Imr) followLookupAlias(set *svcbSignalSet, walk aliasWalk) {
 				// cache by now.
 				rrs, state, held = imr.cachedSignalHop(target, grace)
 			case hopStarted, hopJoined:
-				set.hop = &hopWait{target: target, done: wait}
+				set.hop = target
 			}
 		}
 		if len(rrs) == 0 {
@@ -321,9 +320,11 @@ const signalAliasHopRetry = 30 * time.Second
 type aliasHopTracker struct {
 	mu      sync.Mutex
 	waiting map[string]map[string]string // target -> owners waiting (canonical -> as given); present while a lookup is in flight
-	ended   map[string]chan struct{}     // target -> closed when its lookup in flight ends (done)
 	next    map[string]time.Time         // target -> when it may be looked up again
 	retry   time.Duration                // signalAliasHopRetry when zero; tests set it
+	// ends tells waiters that a lookup has ended, once the owners that
+	// waited for it have been followed again (lookupSignalAliasHop).
+	ends cache.LookupEnds
 	// running counts the lookups in flight, each until the owners that
 	// waited for it have been followed again. A lookup those walks start is
 	// counted before the one that started it ends, so a Wait returns once
@@ -344,20 +345,19 @@ const (
 
 // join enters owner among those waiting for target's lookup, and reports
 // whether the caller is to start that lookup (hopStarted). When a lookup is
-// in flight, owner waits for it (hopJoined). Either way it returns a channel
-// that is closed when the lookup ends. When target was looked up less than
-// signalAliasHopRetry ago, owner is not entered (hopCoolingDown): no lookup
-// is coming, and what the last one found is in the cache.
-func (tr *aliasHopTracker) join(target, owner string, now time.Time) (hopLookup, <-chan struct{}) {
+// in flight, owner waits for it (hopJoined). When target was looked up less
+// than signalAliasHopRetry ago, owner is not entered (hopCoolingDown): no
+// lookup is coming, and what the last one found is in the cache.
+func (tr *aliasHopTracker) join(target, owner string, now time.Time) hopLookup {
 	key := core.CanonicalizeName(target)
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	if w, ok := tr.waiting[key]; ok {
 		w[core.CanonicalizeName(owner)] = owner
-		return hopJoined, tr.ended[key]
+		return hopJoined
 	}
 	if now.Before(tr.next[key]) {
-		return hopCoolingDown, nil
+		return hopCoolingDown
 	}
 	for k, at := range tr.next {
 		if !now.Before(at) {
@@ -367,17 +367,22 @@ func (tr *aliasHopTracker) join(target, owner string, now time.Time) (hopLookup,
 	if tr.waiting == nil {
 		tr.waiting = map[string]map[string]string{}
 	}
-	if tr.ended == nil {
-		tr.ended = map[string]chan struct{}{}
-	}
 	tr.waiting[key] = map[string]string{core.CanonicalizeName(owner): owner}
-	ch := make(chan struct{})
-	tr.ended[key] = ch
-	return hopStarted, ch
+	return hopStarted
+}
+
+// inFlight reports whether a lookup of target is in flight. A caller waiting
+// for it to end reads ends first (cache.LookupEnds).
+func (tr *aliasHopTracker) inFlight(target string) bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	_, ok := tr.waiting[core.CanonicalizeName(target)]
+	return ok
 }
 
 // done ends target's lookup. It returns the owners that waited for it, and
-// target is not looked up again for signalAliasHopRetry.
+// target is not looked up again for signalAliasHopRetry. The waiters are told
+// (ends) once the owners have been followed again.
 func (tr *aliasHopTracker) done(target string, now time.Time) []string {
 	key := core.CanonicalizeName(target)
 	tr.mu.Lock()
@@ -387,10 +392,6 @@ func (tr *aliasHopTracker) done(target string, now time.Time) []string {
 		owners = append(owners, owner)
 	}
 	delete(tr.waiting, key)
-	if ch, ok := tr.ended[key]; ok {
-		close(ch)
-		delete(tr.ended, key)
-	}
 	if tr.next == nil {
 		tr.next = map[string]time.Time{}
 	}
@@ -421,16 +422,18 @@ var signalAliasHopLookupHook func(ctx context.Context, imr *Imr, target string) 
 // (aliasWalkFor): the next hop is for the waiting owners' walks to look up,
 // each within its maxSignalAliasDepth.
 //
-// For hopStarted and hopJoined it also returns a channel that is closed when
-// the lookup ends, once what it found is in the cache: a query waiting for a
-// signal the alias may lead to waits on it (awaitTransportSignalsUntil).
-func (imr *Imr) lookupSignalAliasHop(owner, target string) (hopLookup, <-chan struct{}) {
+// The lookup's end is told to waiters (aliasHopTracker.ends) once the owners
+// that waited for it have been followed again: a query waiting for a signal
+// the alias may lead to then finds the servers in the zone server maps
+// installed, and follows the alias again itself for a server in none
+// (signalWaits.running).
+func (imr *Imr) lookupSignalAliasHop(owner, target string) hopLookup {
 	if imr.TransportSignalDiscovery == nil {
-		return hopNoLookup, nil
+		return hopNoLookup
 	}
-	joined, wait := imr.signalAliasHops.join(target, owner, time.Now())
+	joined := imr.signalAliasHops.join(target, owner, time.Now())
 	if joined != hopStarted {
-		return joined, wait
+		return joined
 	}
 	lookup := func(ctx context.Context, imr *Imr, target string) (*Response, error) {
 		return imr.imrQuery(ctx, target, dns.TypeSVCB, dns.ClassINET, false)
@@ -441,6 +444,7 @@ func (imr *Imr) lookupSignalAliasHop(owner, target string) (hopLookup, <-chan st
 	imr.signalAliasHops.running.Add(1)
 	go func() {
 		defer imr.signalAliasHops.running.Done()
+		defer imr.signalAliasHops.ends.End()
 		ctx, cancel := detachedContext(5 * time.Second)
 		defer cancel()
 		resp, err := lookup(withSignalAliasHopLookup(ctx), imr, target)
@@ -453,14 +457,7 @@ func (imr *Imr) lookupSignalAliasHop(owner, target string) (hopLookup, <-chan st
 			imr.refollowAliasOwner(aliasWalk{fresh: target}, owner)
 		}
 	}()
-	return hopStarted, wait
-}
-
-// hopWait is the lookup of an alias hop that a signal waits for: the hop, and
-// a channel closed when the lookup ends (lookupSignalAliasHop).
-type hopWait struct {
-	target string
-	done   <-chan struct{}
+	return hopStarted
 }
 
 // maxSignalRefollows bounds how often refollowAliasOwner installs again
@@ -474,7 +471,7 @@ var testHookAliasRefollowRead func(owner string)
 
 // refollowAliasOwner follows owner's alias again from the cache, with walk,
 // and installs what it leads to on each server of that name
-// (applyTransportRRsetWalk). It is for an owner whose alias waited for a hop's
+// (installTransportRRset). It is for an owner whose alias waited for a hop's
 // lookup that has found the hop, and for one whose cached alias the verify
 // lookup stops at (launchTransportSignalQuery).
 //
@@ -510,14 +507,14 @@ func (imr *Imr) refollowAliasOwner(walk aliasWalk, owner string) {
 	if testHookAliasRefollowRead != nil {
 		testHookAliasRefollowRead(owner)
 	}
-	imr.applyTransportRRsetWalk(walk, owner, c.RRset, c.State)
+	imr.installTransportRRset(walk, owner, c.RRset, c.State, notConfigured)
 	for range maxSignalRefollows {
 		now := imr.Cache.Get(owner, dns.TypeSVCB)
 		if now == nil || now.Context != cache.ContextAnswer || now.RRset == nil || (now.RRset == c.RRset && now.State == c.State) {
 			return
 		}
 		c = now
-		imr.applyTransportRRsetWalk(walk, owner, c.RRset, c.State)
+		imr.installTransportRRset(walk, owner, c.RRset, c.State, notConfigured)
 	}
 }
 
@@ -529,13 +526,4 @@ func (imr *Imr) refollowAliasOwner(walk aliasWalk, owner string) {
 // whose alias the cache holds (launchTransportSignalQuery).
 func signalAliasHopFound(resp *Response, err error) bool {
 	return err == nil && resp != nil && resp.RRset != nil && resp.RRset.RRtype == dns.TypeSVCB && len(resp.RRset.RRs) > 0
-}
-
-// pathCopy is set's path for one ReceivedSignal: the answer path installs one
-// set on every server of that name.
-func (set *svcbSignalSet) pathCopy() []cache.SignalHop {
-	if set == nil || set.path == nil {
-		return nil
-	}
-	return slices.Clone(set.path)
 }
