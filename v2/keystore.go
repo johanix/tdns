@@ -160,8 +160,9 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 			// public copy in the TrustStore may not be, since the TrustStore
 			// delete command removes only that row, and the unconditional add
 			// this replaced put it back. Restore a missing row; leave an
-			// existing one (it may carry a trust decision) and the private
-			// row and its state alone.
+			// existing row of the same key (it may carry a trust decision)
+			// and the private row and its state alone; refuse a row of a
+			// different key.
 			resp.Msg = add.msg
 			note, restored, err := kdb.ensureSig0TrustRow(tx, pkc.KeyRR.Header().Name, keyid, pkc.KeyRR.String())
 			if err != nil {
@@ -528,17 +529,23 @@ func sig0KeystoreMirrorPost(zone string, keyid uint16, keyRR string) TruststoreP
 
 // ensureSig0TrustRow restores the TrustStore copy of a SIG(0) key that is
 // already in the keystore, in the caller's transaction, when the TrustStore
-// has no row for it. A row that is there is left alone, whatever it holds:
-// it may carry a trust decision the operator made. A key its child retired
-// is refused by the TrustStore add (ErrSig0KeyTombstoned) and the error
-// comes back, as it did when every add went through the TrustStore.
+// has no row for it. A row of the same key is left alone, whatever its
+// trust flags hold: they may carry a decision the operator made. A row of a
+// different KEY under the same owner and keyid is a conflict and is refused:
+// signing would use the keystore's key while verification used the other,
+// and a stale public key in the TrustStore is worse than a missing one. A
+// key its child retired is refused by the TrustStore add
+// (ErrSig0KeyTombstoned) and the error comes back, as it did when every add
+// went through the TrustStore.
 func (kdb *KeyDB) ensureSig0TrustRow(tx *Tx, zone string, keyid uint16, keyRR string) (note string, restored bool, err error) {
 	var cur string
 	switch serr := tx.QueryRow(`SELECT keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=?`,
 		zone, int(keyid)).Scan(&cur); {
 	case serr == nil:
 		if !sameKeyRRText(cur, keyRR) {
-			return fmt.Sprintf("The TrustStore holds a different KEY for %s keyid %d; left as it is.", zone, keyid), false, nil
+			return "", false, fmt.Errorf("the TrustStore holds a different KEY for SIG(0) key %s keyid %d than the keystore does; "+
+				"delete the TrustStore row and add the key again, or use --force to replace the keystore row and the TrustStore row",
+				zone, keyid)
 		}
 		return "", false, nil
 	case !errors.Is(serr, sql.ErrNoRows):

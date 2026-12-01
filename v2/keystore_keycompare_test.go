@@ -175,6 +175,11 @@ func TestComparePrivateKeyPEMVariantsAreTheSameKey(t *testing.T) {
 			if other == k.privPEM {
 				t.Fatal("the variant is tdns's own text; the test proves nothing")
 			}
+			// Every variant is a key tdns itself reads, so the comparison below
+			// is of two keys and not of one key and a decode failure.
+			if _, err := PEMToPrivateKey(other); err != nil {
+				t.Fatalf("PEMToPrivateKey cannot read the %s variant: %v", v.name, err)
+			}
 			if c := comparePrivateKeyPEM(other, k.privPEM); c != keySame {
 				t.Errorf("stored %s against tdns's PEM: %v, want the same key", v.name, c.detail())
 			}

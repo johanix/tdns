@@ -479,12 +479,13 @@ A file ending in .jwk is read as a SIG(0) JWK ("sig0key" parameter); the daemon
 checks it and refuses a DNSSEC JWK ("dnskey").`,
 		Run: func(cmd *cobra.Command, args []string) {
 			PrepArgs("filename", "childzone")
+			singleKeyForce = takeSingleKeyForce(cmd)
 			sig0KeyMgmt(role, "add")
 		},
 	}
 	add.Flags().StringVarP(&filename, "file", "f", "", "Key file: the .key or .private of a pair, or a .jwk JWK")
 	add.Flags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "Zone to add SIG(0) key for")
-	add.Flags().BoolVar(&singleKeyForce, "force", false, singleKeyForceHelp)
+	add.Flags().Bool("force", false, singleKeyForceHelp)
 	add.MarkFlagRequired("file")
 	add.MarkFlagRequired("zone")
 
@@ -493,12 +494,13 @@ checks it and refuses a DNSSEC JWK ("dnskey").`,
 		Short: "Add a new SIG(0) key pair to the keystore",
 		Run: func(cmd *cobra.Command, args []string) {
 			PrepArgs("filename", "childzone")
+			singleKeyForce = takeSingleKeyForce(cmd)
 			sig0KeyMgmt(role, "import")
 		},
 	}
 	importCmd.Flags().StringVarP(&filename, "file", "f", "", "Key file: the .key or .private of a pair, or a .jwk JWK")
 	importCmd.Flags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "Zone to import SIG(0) key for")
-	importCmd.Flags().BoolVar(&singleKeyForce, "force", false, singleKeyForceHelp)
+	importCmd.Flags().Bool("force", false, singleKeyForceHelp)
 	importCmd.MarkFlagRequired("file")
 	importCmd.MarkFlagRequired("zone")
 
@@ -610,12 +612,13 @@ A file ending in .jwk is read as a DNSSEC JWK ("dnskey" parameter); the daemon
 checks it and refuses a SIG(0) JWK ("sig0key").`,
 		Run: func(cmd *cobra.Command, args []string) {
 			PrepArgs("filename", "zonename")
+			singleKeyForce = takeSingleKeyForce(cmd)
 			dnssecKeyMgmt(role, "add")
 		},
 	}
 	add.Flags().StringVarP(&filename, "file", "f", "", "Key file: the .key or .private of a pair, or a .jwk JWK")
 	add.Flags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "Zone to add DNSSEC key for")
-	add.Flags().BoolVar(&singleKeyForce, "force", false, singleKeyForceHelp)
+	add.Flags().Bool("force", false, singleKeyForceHelp)
 	add.MarkFlagRequired("file")
 	add.MarkFlagRequired("zone")
 
@@ -624,12 +627,13 @@ checks it and refuses a SIG(0) JWK ("sig0key").`,
 		Short: "Add a new DNSSEC key pair to the keystore",
 		Run: func(cmd *cobra.Command, args []string) {
 			PrepArgs("filename", "zonename")
+			singleKeyForce = takeSingleKeyForce(cmd)
 			dnssecKeyMgmt(role, "import")
 		},
 	}
 	importCmd.Flags().StringVarP(&filename, "file", "f", "", "Key file: the .key or .private of a pair, or a .jwk JWK")
 	importCmd.Flags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "Zone to import DNSSEC key for")
-	importCmd.Flags().BoolVar(&singleKeyForce, "force", false, singleKeyForceHelp)
+	importCmd.Flags().Bool("force", false, singleKeyForceHelp)
 	importCmd.MarkFlagRequired("file")
 	importCmd.MarkFlagRequired("zone")
 
@@ -1036,9 +1040,22 @@ func writeSig0ExportFiles(sk tdns.Sig0Key, outdir string) error {
 	return writeNewFile(filepath.Join(outdir, base+".key"), []byte(keyRR), 0644)
 }
 
-// singleKeyForce is --force on the single-key add/import: replace a key
-// that is already in the keystore, as bulk-import --force does.
+// singleKeyForce is --force of the single-key add/import that is running:
+// replace a key that is already in the keystore, as bulk-import --force
+// does. It is no flag's storage. Each add and import command owns its own
+// "force" flag, and its Run copies the value here through
+// takeSingleKeyForce, so no other command's --force reaches the request.
 var singleKeyForce bool
+
+// takeSingleKeyForce returns --force of the add or import command that is
+// running, and clears the flag, so a command tree that is run again does
+// not carry the --force of the earlier run into a replacement it did not
+// ask for.
+func takeSingleKeyForce(cmd *cobra.Command) bool {
+	force, _ := cmd.Flags().GetBool("force")
+	_ = cmd.Flags().Set("force", "false")
+	return force
+}
 
 const singleKeyForceHelp = "Replace the key if it is already in the keystore (same zone and keyid); " +
 	"the replacement resets its state to created. Without it an identical key is reported unchanged " +

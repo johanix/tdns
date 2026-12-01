@@ -136,3 +136,58 @@ func TestSig0ReimportRestoresAMissingTrustStoreRow(t *testing.T) {
 		t.Errorf("the private row changed on a refused re-import: before %+v, after %+v", before, after)
 	}
 }
+
+// A TrustStore row of a different KEY under the same owner and keyid is a
+// conflict: the keystore would sign with one key while the TrustStore
+// verifies with another. An identical re-import refuses it and changes
+// nothing; --force replaces the keystore row and the TrustStore row together.
+func TestSig0ReimportRefusesADifferentTrustStoreKey(t *testing.T) {
+	a := storedJWKTestKey(t, dns.TypeKEY, dns.ED25519, 256)
+	b := storedJWKTestKey(t, dns.TypeKEY, dns.ED25519, 256)
+	zone, keyid := a.rr.Hdr.Name, a.rr.KeyTag()
+	jwk, err := JWKForExport(dns.TypeKEY, a.keyRR, a.privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kdb := newTestKeyDB(t)
+	add := func(force bool) (*KeystoreResponse, error) {
+		return kdb.Sig0KeyMgmt(nil, KeystorePost{SubCommand: "add", Zone: zone, JWK: jwk, State: Sig0StateCreated, Force: force})
+	}
+	trustKeyRR := func() string {
+		var s string
+		if err := kdb.DB.QueryRow(`SELECT keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=?`,
+			zone, int(keyid)).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	if _, err := add(false); err != nil {
+		t.Fatalf("new key: %v", err)
+	}
+	setStoredState(t, kdb, "Sig0KeyStore", keyid, Sig0StateActive)
+	before := readKeyStoreRow(t, kdb, "Sig0KeyStore", zone, keyid)
+
+	// The TrustStore holds another key under the same zone and keyid.
+	if _, err := kdb.DB.Exec(`UPDATE Sig0TrustStore SET keyrr=? WHERE zonename=? AND keyid=?`,
+		b.keyRR, zone, int(keyid)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := add(false); err == nil || !strings.Contains(err.Error(), "different KEY") {
+		t.Fatalf("identical re-import over a different TrustStore key: err = %v, want a conflict", err)
+	}
+	if !sameKeyRRText(trustKeyRR(), b.keyRR) {
+		t.Errorf("a refused import rewrote the TrustStore row: %s", trustKeyRR())
+	}
+	if after := readKeyStoreRow(t, kdb, "Sig0KeyStore", zone, keyid); after != before {
+		t.Errorf("the private row changed on a refused import: before %+v, after %+v", before, after)
+	}
+
+	// --force replaces both, and the TrustStore ends up with the keystore's key.
+	if _, err := add(true); err != nil {
+		t.Fatalf("--force: %v", err)
+	}
+	if !sameKeyRRText(trustKeyRR(), a.keyRR) {
+		t.Errorf("--force left the other key in the TrustStore: %s", trustKeyRR())
+	}
+}
