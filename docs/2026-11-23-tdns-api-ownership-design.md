@@ -595,12 +595,24 @@ Part B (application clients and zone scope):
   `zone add` is.
   The same hold covers the rest of an application's zone changes: `bump`,
   `write-zone`/`sync`, `sign-zone`, `resign-zone`, `journal truncate` and
-  `purge`, `parentsync bootstrap` and `roll-key` (until the parent has
-  answered), and `childsync publish`, `unpublish` and `reconcile` (until
+  `purge`, and `childsync publish`, `unpublish` and `reconcile` (until
   the update or push is queued). `zone reload` and `delegation sync` hand
   their work to an engine: the request is queued under the hold, without
   blocking (a full queue is refused), and the answer is awaited with the
-  hold released.
+  hold released. `parentsync bootstrap` and `roll-key` hold it through
+  the check, the zone's SIG(0) claim and the key (a roll-key takes it
+  again, checked, for its new key) and give it back before the parent's
+  DSYNC target is looked up: the lookups and the UPDATEs can each take a
+  network timeout, and zone add, modify, delete and setowner, the catalog
+  commands and a reload would all wait (CodeRabbit on #1188, fourth
+  round). Right before each send to the parent, and before a bootstrap
+  publishes its KEY at signal names, the zone is checked again: the same
+  instance served under its name, not removed, still the client's. One
+  that fails gets nothing sent, and a roll-key's new key, never sent, is
+  discarded. One that changes hands during a roll-key's ADD gets no
+  REMOVE: the parent then trusts both keys, as after `roll-key add`. A
+  setowner, modify or delete after the last check does not wait for the
+  parent's answer, as for a parent-first NS removal (#1226).
 - After CodeRabbit (on #1188), third round: an application's answer to
   a single-zone command it may run is checked again right before it is
   written, unless the command made its change under the hold (or under
