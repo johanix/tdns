@@ -605,8 +605,24 @@ func TestTheLoadsRewriteDoesNotRestoreAZoneDeletedDuringTheLoad(t *testing.T) {
 	}
 	fixtureActivePair(t, kdb, first)
 
+	// A failure below ends the test with the load waiting at an enqueue.
+	// The cleanup, run before the fixtures' (last in, first out), ends
+	// that wait through the load's context and joins the load.
+	ctx, cancel := context.WithCancel(context.Background())
 	loaded := make(chan error, 1)
-	go func() { loaded <- conf.LoadDynamicZoneFiles(context.Background()) }()
+	joined := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-joined:
+		case <-time.After(10 * time.Second):
+			t.Error("the load did not return after its context was cancelled")
+		}
+	})
+	go func() {
+		defer close(joined)
+		loaded <- conf.LoadDynamicZoneFiles(ctx)
+	}()
 	register := func(zr ZoneRefresher) {
 		Zones.Set(zr.Name, &ZoneData{ZoneName: zr.Name, ZoneType: Secondary, ZoneStore: MapZone, KeyDB: kdb,
 			Options: zr.Options, PrimariesConf: zr.PrimariesConf})

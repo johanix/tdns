@@ -92,7 +92,8 @@ var (
 // to delete the keys, and a re-add of the name follows a finished delete,
 // so a write made under the lock is either taken by that delete or never
 // made, and never lands on the keys of a zone added since under the same
-// name. The returned unlock may be called more than once.
+// name. A config reload that drops a zone marks it too, and leaves its
+// keys. The returned unlock may be called more than once.
 func (zd *ZoneData) lockZoneKeys(op string) (unlock func(), err error) {
 	lock := acquireZoneKeysLock(zd.ZoneName)
 	lock.Lock()
