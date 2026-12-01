@@ -319,9 +319,9 @@ func (rrcache *RRsetCacheT) HoldsRRset(c *CachedRRset, rrset *core.RRset) bool {
 	return !differ && !c.RRset.RRSIGsDiffer(rrset)
 }
 
-// validateSignatures tries sigs, in order, on rrset. It returns Secure, and
-// the signature, at the first that validates and is time-valid; otherwise the
-// verdict the failures add up to.
+// validateSignatures tries sigs on rrset, those whose key is held Secure first
+// (heldKeysFirst). It returns Secure, and the signature, at the first that
+// validates and is time-valid; otherwise the verdict the failures add up to.
 func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.RRset, sigs []dns.RR) (ValidationState, *dns.RRSIG, error) {
 	// A signature that is not final is Bogus when it actually failed
 	// verification or its validity window is invalid, and Indeterminate when
@@ -330,11 +330,7 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 	// reported truthfully even if other sigs couldn't be attempted.
 	sawSigFail := false  // at least one sig actually failed verification
 	sawChainGap := false // at least one sig couldn't be attempted at all
-	for _, rr := range sigs {
-		sig, ok := rr.(*dns.RRSIG)
-		if !ok {
-			continue
-		}
+	for _, sig := range rrcache.heldKeysFirst(sigs) {
 		state, final, err := rrcache.validateRRsetWithRRSIG(ctx, rrset, sig)
 		switch {
 		case err != nil:
@@ -356,6 +352,31 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 		return ValidationStateIndeterminate, nil, nil
 	}
 	return ValidationStateBogus, nil, nil
+}
+
+// heldKeysFirst returns the RRSIGs in sigs: first those whose signer's key the
+// DnskeyCache holds Secure, then the rest, each in the order given. A
+// signature whose key is not held has its signer's DNSKEY RRset fetched, and
+// keys that validate Indeterminate end the validation of the RRset
+// (validateRRsetWithRRSIG). Tried in the order they came, such a signature hid
+// a later one that a held key validates: in a key rollover, where the old key
+// and the new both sign, the same RRset was Secure or not by the order of its
+// signatures. The fetch stays for an RRset that no held key validates.
+func (rrcache *RRsetCacheT) heldKeysFirst(sigs []dns.RR) []*dns.RRSIG {
+	held := make([]*dns.RRSIG, 0, len(sigs))
+	var rest []*dns.RRSIG
+	for _, rr := range sigs {
+		sig, ok := rr.(*dns.RRSIG)
+		if !ok {
+			continue
+		}
+		if k := rrcache.DnskeyCache.Get(dns.Fqdn(sig.SignerName), sig.KeyTag); k != nil && k.State == ValidationStateSecure {
+			held = append(held, sig)
+		} else {
+			rest = append(rest, sig)
+		}
+	}
+	return append(held, rest...)
 }
 
 // KeyMatchesDS reports whether the DS record ds refers to the DNSKEY dk (RFC

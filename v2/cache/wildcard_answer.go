@@ -75,7 +75,8 @@ func (rrcache *RRsetCacheT) keptProof(rrset *core.RRset) []*core.RRset {
 }
 
 // validateExpansion validates rrset, which carries an expansion signature,
-// with authority. Signatures over the owner itself are tried first: one that
+// with authority. Signatures over the owner itself are tried first, among
+// those whose key is held Secure and among the rest (heldKeysFirst): one that
 // validates makes the RRset the owner's own, and no proof is needed. An
 // expansion signature that validates needs the proof (WildcardAnswerProof).
 // A verdict other than Secure stands as it is: a zone held Insecure or
