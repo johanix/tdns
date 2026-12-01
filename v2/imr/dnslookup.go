@@ -3555,12 +3555,12 @@ func cloneServerMap(src map[string]*cache.AuthServer) map[string]*cache.AuthServ
 
 // revalidateReferralNS asks the zone's own servers for its NS RRset (the
 // static authDNSQuery: Do53, RD=0, TC to TCP, the reply's question checked, an
-// authoritative NOERROR required), validates the answer and caches it as an
-// answer with its verdict, then revalidates the in-bailiwick glue. Nothing is
-// cached before the verdict. A reply that is not an answer (a lame server's
-// NODATA or referral, an NS RRset without AA, an error rcode) moves on to the
-// next server, and when none answers the cache is left as it was. An answer
-// cached meanwhile is not overwritten.
+// authoritative NOERROR required), validates the answer, signed or not, and
+// caches it as an answer with its verdict, then revalidates the in-bailiwick
+// glue. Nothing is cached before the verdict. A reply that is not an answer
+// (a lame server's NODATA or referral, an NS RRset without AA, an error
+// rcode) moves on to the next server, and when none answers the cache is left
+// as it was. An answer cached meanwhile is not overwritten.
 func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serverMap map[string]*cache.AuthServer) {
 	if imr.Cache == nil || imr.Options[OptRevalidateNS] != "true" || zonename == "" || len(serverMap) == 0 {
 		return
@@ -3582,8 +3582,8 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 	// NODATA or referral ended the revalidation with the others never asked.
 	// A zone's apex always has an NS RRset: from a server of the zone, a reply
 	// without one means that server is lame or broken, and the next is asked.
-	// So is a reply without AA, or with an error rcode, whatever it holds: an
-	// unsigned NS RRset in it would be cached as the zone's answer unchecked.
+	// So is a reply without AA, or with an error rcode, whatever it holds:
+	// that server is not answering for the zone.
 	var rrset *core.RRset
 	var rcode int
 	var err error
@@ -3607,12 +3607,18 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 	rrset.Name = zonename
 	rrset.Class = dns.ClassINET
 	rrset.RRtype = dns.TypeNS
-	vstate := cache.ValidationStateNone
-	if len(rrset.RRSIGs) > 0 {
-		vstate, err = imr.Cache.ValidateRRset(ctx, rrset)
-		if err != nil {
-			imr.Cache.Logger.Printf("*** revalidateReferralNS: Error from ValidateRRset: %v", err)
-		}
+	// Signed or not, the RRset is validated, as a fresh answer and the glue
+	// below are: an unsigned one is judged by its zone (unsignedRRsetState).
+	// Only a signed one used to be, and an unsigned NS RRset was cached with
+	// state None, which the cache path serves as NOERROR without asking
+	// again. AA is one header bit, as easily set by whoever forges the reply
+	// as cleared by a broken server. An unsigned NS RRset from a zone held
+	// Secure, AA set or not, had its signatures stripped on the way, and is
+	// Bogus unless the parent side proves the delegation insecure.
+	var vstate cache.ValidationState
+	vstate, err = imr.Cache.ValidateRRset(ctx, rrset)
+	if err != nil {
+		imr.Cache.Logger.Printf("*** revalidateReferralNS: Error from ValidateRRset: %v", err)
 	}
 
 	// An answer cached while the NS RRset was fetched and validated (a
