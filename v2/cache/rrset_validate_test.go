@@ -663,3 +663,29 @@ func TestASignatureThatNeedsAFetchIsTriedWhenTheHeldKeysFail(t *testing.T) {
 		})
 	}
 }
+
+// heldKeysFirst keeps the groups in the order given, and within each puts the
+// signatures whose key is held Secure first, the rest after, each in the
+// order given.
+func TestHeldKeysFirstSplitsEachGroupAndKeepsTheirOrder(t *testing.T) {
+	oldKey, newKey := rolloverKeys(t)
+	rrcache, _ := secCache(t)
+	holdKey(rrcache, oldKey)
+	sig := func(k *zoneKey, addr string) dns.RR {
+		return k.sign(t, rrFrom(t, kidWWW+" 300 IN A "+addr)).RRSIGs[0]
+	}
+	first := []dns.RR{sig(newKey, "192.0.2.1"), sig(oldKey, "192.0.2.2"), sig(newKey, "192.0.2.3")}
+	second := []dns.RR{sig(newKey, "192.0.2.4"), sig(oldKey, "192.0.2.5")}
+	want := []dns.RR{first[1], first[0], first[2], second[1], second[0]}
+
+	got := rrcache.heldKeysFirst(first, second)
+	if len(got) != len(want) {
+		t.Fatalf("%d signatures, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i].(*dns.RRSIG) {
+			t.Errorf("signature %d is over %s by key %d, want the one over %s by key %d", i,
+				got[i].Hdr.Name, got[i].KeyTag, want[i].Header().Name, want[i].(*dns.RRSIG).KeyTag)
+		}
+	}
+}

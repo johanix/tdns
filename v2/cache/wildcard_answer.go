@@ -75,8 +75,7 @@ func (rrcache *RRsetCacheT) keptProof(rrset *core.RRset) []*core.RRset {
 }
 
 // validateExpansion validates rrset, which carries an expansion signature,
-// with authority. Signatures over the owner itself are tried first, among
-// those whose key is held Secure and among the rest (heldKeysFirst): one that
+// with authority. Signatures over the owner itself are tried first: one that
 // validates makes the RRset the owner's own, and no proof is needed. An
 // expansion signature that validates needs the proof (WildcardAnswerProof).
 // A verdict other than Secure stands as it is: a zone held Insecure or
@@ -92,7 +91,7 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 		rrcache.Logger.Printf("ValidateAnswer: %s %s carries %d expansion signature(s); %d proof RRset(s) in the authority section",
 			owner, dns.TypeToString[rrset.RRtype], len(exp), len(v.Proof))
 	}
-	state, sig, err := rrcache.validateSignatures(ctx, rrset, append(own, exp...))
+	state, sig, err := rrcache.validateSignatures(ctx, rrset, own, exp)
 	v.State = state
 	if err != nil || state != ValidationStateSecure || sig == nil {
 		return v, err
