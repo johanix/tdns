@@ -84,6 +84,12 @@ func (zd *ZoneData) WriteDynamicZoneFile(zoneDirectory string) (string, error) {
 	// replaced, whose signal the record keeps too (noteZoneFileWritten), and
 	// the write reports the failed sync (CodeRabbit on #1145).
 	zd.zoneFileMu.Lock()
+	// Nor a file for a zone that has left Zones (errZoneFileOfRemovedZone).
+	if zd.removed.Load() {
+		zd.zoneFileMu.Unlock()
+		os.Remove(tempFilePath)
+		return "", fmt.Errorf("writing %s: zone %s: %w", zoneFilePath, zd.ZoneName, errZoneFileOfRemovedZone)
+	}
 	if err := os.Rename(tempFilePath, zoneFilePath); err != nil {
 		zd.zoneFileMu.Unlock()
 		os.Remove(tempFilePath) // Clean up temp file on error
@@ -1414,12 +1420,30 @@ var testHookAddLocking func()
 // from reading the flag to its Zones.Set: an error change made before this
 // is undone by the removal, and one made after sees the flag. The caller
 // must not hold zd.mu; Zones takes no ZoneData's lock.
+//
+// And under zoneFileMu, which a write of the zone's file holds from reading
+// the flag to its rename (errZoneFileOfRemovedZone): a write that renames
+// after this sees the flag, so a delete that removes the file after this
+// does not see it come back. Lock order: zd.mu, then zoneFileMu, as
+// noteZoneFileAdopted takes them; nothing under zoneFileMu takes zd.mu.
 func (zd *ZoneData) leaveZones(name string) {
 	zd.mu.Lock()
 	defer zd.mu.Unlock()
+	zd.zoneFileMu.Lock()
+	defer zd.zoneFileMu.Unlock()
 	Zones.Remove(name)
 	zd.removed.Store(true)
 }
+
+// errZoneFileOfRemovedZone: a ZoneData that has left Zones for good
+// (zd.removed), deleted or replaced, writes no zone file. Its path is the
+// file of the zone served under its name now, or of none: a write that
+// renamed after a delete would put back the file the delete removed, which
+// a later add of the name then loads, and one after a re-add or a modify
+// would put the old zone's content over the new zone's file. Checked under
+// zoneFileMu, under which the mark is made (leaveZones, swapZoneData), so a
+// write that passed the check has renamed before the mark.
+var errZoneFileOfRemovedZone = errors.New("the zone was deleted or replaced; its zone file is left alone")
 
 // swapZoneData puts in in Zones under name in place of out, and marks out
 // as gone (zd.removed) and in as not. ModifyDynamicZone swaps its
@@ -1432,7 +1456,8 @@ func (zd *ZoneData) leaveZones(name string) {
 // holds from reading the mark to its Zones.Set. out's is made with in
 // already in Zones, so a republish of out made before is overwritten here
 // and one made after sees the mark. The two locks are never held together.
-// The caller must hold neither.
+// The caller must hold neither. out's mark is made under its zoneFileMu
+// too, as leaveZones makes it: in's file is the one out would write.
 func swapZoneData(name string, out, in *ZoneData) {
 	in.mu.Lock()
 	in.removed.Store(false)
@@ -1440,6 +1465,8 @@ func swapZoneData(name string, out, in *ZoneData) {
 
 	out.mu.Lock()
 	defer out.mu.Unlock()
+	out.zoneFileMu.Lock()
+	defer out.zoneFileMu.Unlock()
 	// no-refresh-hooks: in carries its hooks already, registered on a
 	// replacement before the swap, or on the ZoneData put back.
 	Zones.Set(name, in)
@@ -1581,7 +1608,16 @@ func (conf *Config) RemoveDynamicZoneFor(app, name string, keepKeys bool) (*Zone
 		// it stays with it: a later add of the name that loads the file as
 		// it is needs it as much, and one that writes a new file finds only
 		// the signals the pass would store there itself.
+		//
+		// The refresh confirmation is not kept: it goes as on the synced
+		// path (dropZoneRefreshState). A zone a crash brings back then has
+		// no stamp, which is the ordinary no-record case: its expire budget
+		// restarts from the load (restoreRefreshStateAtFirstBind), as after
+		// an upgrade. Kept, the stamp would pass to a later add of the name
+		// that loads the kept zone file: the serial matches, and a stamp
+		// past expire takes that zone dark from its first bind.
 		if errors.Is(err, errDynamicConfigNotSynced) {
+			conf.dropZoneRefreshState(name)
 			// The file in place no longer names the zone, so the signal-name
 			// orphan sweep must stop counting it as configured, as below.
 			confMu.RLock()
@@ -1591,6 +1627,14 @@ func (conf *Config) RemoveDynamicZoneFor(app, name string, keepKeys bool) (*Zone
 			lg.Error("zone delete: the zone is out of the dynamic config, but the removal is not on disk; its keys were kept",
 				"zone", name, "error", err)
 			r := &ZoneRemoval{Zone: name, KeepKeys: keepKeys, NotSynced: err.Error()}
+			// The zone files kept, which the report says to remove with
+			// the keys: one left behind is loaded by a later add of the
+			// name.
+			for _, f := range conf.dynamicZoneFiles(name, zd) {
+				if _, serr := os.Lstat(f); !os.IsNotExist(serr) {
+					r.ZoneFiles = append(r.ZoneFiles, f)
+				}
+			}
 			if rerr != nil {
 				r.NotSynced += "; the record of the transport signals its zone file holds could not be put back either: " + rerr.Error()
 			}
@@ -1611,38 +1655,49 @@ func (conf *Config) RemoveDynamicZoneFor(app, name string, keepKeys bool) (*Zone
 	confMu.RUnlock()
 	conf.refreshConfiguredZoneNames(staticZoneNames)
 
-	// Best-effort remove the persisted zone file.
-	if conf.DynamicZones.ZoneDirectory != "" {
-		zoneFilePath := filepath.Join(conf.DynamicZones.ZoneDirectory, name+"zone")
+	// Best-effort remove the persisted zone files.
+	for _, zoneFilePath := range conf.dynamicZoneFiles(name, zd) {
 		if err := os.Remove(zoneFilePath); err != nil && !os.IsNotExist(err) {
 			lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zoneFilePath, "error", err)
 		}
 	}
-	// Drop the zone's refresh confirmation. Not housekeeping: a stamp that
-	// outlives its zone is inherited by the next zone created under the same
-	// name, and an already-past-expire one would take that zone dark from its
-	// first bind -- worse than the no-stamp case, which starts a fresh budget.
-	//
-	// Scoped to this table on purpose. ZoneFileState and ZoneDelta rows also
-	// outlive their zones today; that is pre-existing, harmless (the digest
-	// verdict rejects a stale row rather than replaying its journal onto an
-	// unrelated base), and sweeping them is its own change.
-	if conf.Internal.KeyDB != nil {
-		if err := conf.Internal.KeyDB.DeleteZoneRefreshState(name); err != nil {
-			lg.Warn("RemoveDynamicZone: failed to remove refresh state", "zone", name, "error", err)
-		}
-	}
-
-	// Also the zone's actual file when it differs (a template-expanded
-	// primary's file lives at the template's pattern path, not under
-	// zonedirectory:). An API-managed zone is disposable by construction.
-	if zd.Zonefile != "" {
-		if err := os.Remove(zd.Zonefile); err != nil && !os.IsNotExist(err) {
-			lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zd.Zonefile, "error", err)
-		}
-	}
+	conf.dropZoneRefreshState(name)
 
 	return conf.removeZoneKeys(name, keepKeys), nil
+}
+
+// dropZoneRefreshState drops a deleted zone's refresh confirmation. Not
+// housekeeping: a stamp that outlives its zone is inherited by the next zone
+// created under the same name, and an already-past-expire one would take
+// that zone dark from its first bind -- worse than the no-stamp case, which
+// starts a fresh budget.
+//
+// Scoped to this table on purpose. ZoneFileState and ZoneDelta rows also
+// outlive their zones today; that is pre-existing, harmless (the digest
+// verdict rejects a stale row rather than replaying its journal onto an
+// unrelated base), and sweeping them is its own change.
+func (conf *Config) dropZoneRefreshState(name string) {
+	if conf.Internal.KeyDB == nil {
+		return
+	}
+	if err := conf.Internal.KeyDB.DeleteZoneRefreshState(name); err != nil {
+		lg.Warn("RemoveDynamicZone: failed to remove refresh state", "zone", name, "error", err)
+	}
+}
+
+// dynamicZoneFiles are the zone files a delete of zd removes: the persisted
+// one under zonedirectory:, and the zone's actual file when it differs (a
+// template-expanded primary's file lives at the template's pattern path).
+// An API-managed zone is disposable by construction.
+func (conf *Config) dynamicZoneFiles(name string, zd *ZoneData) []string {
+	var files []string
+	if conf.DynamicZones.ZoneDirectory != "" {
+		files = append(files, filepath.Join(conf.DynamicZones.ZoneDirectory, name+"zone"))
+	}
+	if zd.Zonefile != "" && (len(files) == 0 || files[0] != zd.Zonefile) {
+		files = append(files, zd.Zonefile)
+	}
+	return files
 }
 
 // ModifyDynamicZone is the shared *modify* core. Implemented as
