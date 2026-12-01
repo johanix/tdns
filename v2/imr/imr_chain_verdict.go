@@ -60,7 +60,7 @@ func (imr *Imr) chainVerdict(ctx context.Context, qname string, qtype uint16, ki
 		case cache.ValidationStateSecure, cache.ValidationStateInsecure, cache.ValidationStateBogus:
 		default:
 			if part.RRset != nil && len(part.RRset.RRSIGs) > 0 {
-				if v, err := imr.Cache.ValidateAnswer(ctx, part.RRset, part.WildcardProof, imr.IterativeDNSQueryFetcher()); err == nil {
+				if v, err := imr.Cache.ValidateAnswer(ctx, part.RRset, part.WildcardProof); err == nil {
 					s = v.State
 				}
 			}

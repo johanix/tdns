@@ -131,7 +131,6 @@ func TestAnIndeterminateWildcardAnswerIsValidatedAgainWithItsProof(t *testing.T)
 	})
 	imr := newForwardTestImr(t, []ForwardConf{{Zone: ".", Upstreams: []UpstreamConf{{Addr: addr, Port: port}}}})
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	if err := imr.Cache.PrimeFromHintsOnly(""); err != nil {
 		t.Fatalf("PrimeFromHintsOnly: %v", err)
 	}
@@ -237,12 +236,11 @@ func wildcardImr(t *testing.T) *Imr {
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, port, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	if err := imr.Cache.AddStub(wcnZone, []cache.AuthServer{
-		{Name: "ns." + wcnZone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + wcnZone, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(wcnZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: wcnZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(wcnZone, s.key)
 	imr.Cache.ZoneMap.Set(wcnZone, &cache.Zone{ZoneName: wcnZone, State: cache.ValidationStateSecure})
 	return imr
 }

@@ -36,8 +36,8 @@ type signalState struct {
 }
 
 func stateOf(s *cache.AuthServer) signalState {
-	ts, ws := s.GetTransportSignal()
-	ts = append([]core.Transport(nil), ts...)
+	sig := s.Signal()
+	ts, ws := append([]core.Transport(nil), sig.Transports...), sig.Weights
 	sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
 	st := signalState{Transports: ts, Weights: ws}
 	if r := s.GetReceivedSignal(); r != nil {
@@ -86,8 +86,7 @@ func applySVCBForNS(imr *Imr, rr *dns.SVCB, serverName string, sm map[string]*ca
 	pending := map[string]*svcbSignalSet{}
 	imr.collectSVCBSignal(pending, serverName, rr)
 	key := cache.ServerKey(serverName)
-	installed, _ := imr.installSVCBSignal(sm[key], pending[key], notConfigured)
-	return installed
+	return imr.installSVCBSignal(sm[key], pending[key], notConfigured).installed
 }
 
 // ootsTextSVCB is the _dns SVCB of ootsTestNS at target, parsed from its

@@ -72,14 +72,10 @@ func n3Rig(t *testing.T, answers func(zone *fwdSecKey) map[string]*dns.Msg) *Imr
 	addr, port := startSignedForwardUpstream(t, a)
 	imr := newForwardTestImr(t, []ForwardConf{{Zone: ".", Upstreams: []UpstreamConf{{Addr: addr, Port: port}}}})
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	if err := imr.Cache.PrimeFromHintsOnly(""); err != nil {
 		t.Fatalf("PrimeFromHintsOnly: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(fwdSecParent, zone.dnskey.KeyTag(), &cache.CachedDnskeyRRset{
-		Name: fwdSecParent, Keyid: zone.dnskey.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure,
-		Dnskey: *zone.dnskey, Expiration: time.Now().Add(time.Hour)})
-	imr.Cache.AddTrustAnchorZone(fwdSecParent)
+	imr.Cache.AddTrustAnchorKey(fwdSecParent, zone.dnskey)
 	imr.Cache.ZoneMap.Set(fwdSecParent, &cache.Zone{ZoneName: fwdSecParent, State: cache.ValidationStateSecure})
 	return imr
 }
@@ -272,7 +268,6 @@ func TestAnIndeterminateDenialIsValidatedAgainFromTheCache(t *testing.T) {
 	})
 	imr := newForwardTestImr(t, []ForwardConf{{Zone: ".", Upstreams: []UpstreamConf{{Addr: addr, Port: port}}}})
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	if err := imr.Cache.PrimeFromHintsOnly(""); err != nil {
 		t.Fatalf("PrimeFromHintsOnly: %v", err)
 	}
@@ -326,7 +321,6 @@ func TestADenialThatFailsWhenValidatedAgainIsBogus(t *testing.T) {
 	})
 	imr := newForwardTestImr(t, []ForwardConf{{Zone: ".", Upstreams: []UpstreamConf{{Addr: addr, Port: port}}}})
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	if err := imr.Cache.PrimeFromHintsOnly(""); err != nil {
 		t.Fatalf("PrimeFromHintsOnly: %v", err)
 	}

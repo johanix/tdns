@@ -1,6 +1,7 @@
 package imr
 
 import (
+	"io"
 	"log"
 	"os"
 	"slices"
@@ -118,6 +119,26 @@ func TestDnskeyTransportBypass(t *testing.T) {
 	}
 }
 
+// The bypass for a zone with a large-algorithm DS trust anchor -- a PQ root --
+// is driven by the anchor's DS, which neither expires nor is flushed. It used
+// to read only the DS RRset seeded in the cache from the anchor, and stopped
+// once that copy had expired.
+func TestDnskeyTransportBypassFromTheAnchorDS(t *testing.T) {
+	imr := &Imr{largeAlgs: map[uint8]bool{dns.RSASHA512: true}}
+	imr.Cache = cache.NewRRsetCache(log.New(io.Discard, "", 0), false, false)
+	imr.Cache.AddTrustAnchorDS(".", []*dns.DS{{
+		Hdr:       dns.RR_Header{Name: ".", Rrtype: dns.TypeDS, Class: dns.ClassINET, Ttl: 3600},
+		KeyTag:    1,
+		Algorithm: dns.RSASHA512,
+	}})
+	if imr.Cache.Get(".", dns.TypeDS) != nil {
+		t.Fatal("the test needs no seeded DS in the cache")
+	}
+	if !imr.dnskeyTransportBypass(".", dns.TypeDNSKEY, edns0.PrivacyNone) {
+		t.Error("use_ds_signal with a large-algorithm DS anchor, its seeded copy gone, must bypass")
+	}
+}
+
 // Strict privacy suppresses the bypass whatever the policy says.
 //
 // preferredDNSKEYTransport resolves against server.Transports alone and falls
@@ -158,7 +179,7 @@ func TestDnskeyTransportBypassSuppressedByStrictPrivacy(t *testing.T) {
 func TestPreferredDNSKEYTransport(t *testing.T) {
 	mkServer := func(ts ...core.Transport) *cache.AuthServer {
 		s := cache.NewAuthServer("ns.example.")
-		s.Transports = ts
+		s.SetTransports(ts)
 		return s
 	}
 

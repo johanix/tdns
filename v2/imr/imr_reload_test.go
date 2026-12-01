@@ -48,7 +48,7 @@ func fwdConf(zone, addr string, port uint16) ForwardConf {
 func stubConf(zone, ns, addr string) StubConf {
 	return StubConf{
 		Zone:    zone,
-		Servers: []cache.AuthServer{{Name: ns, Addrs: []string{addr}, Alpn: []string{"do53"}}},
+		Servers: []cache.AuthServer{{Name: ns, Addrs: []string{addr}}},
 	}
 }
 
@@ -461,7 +461,7 @@ func TestStubZoneWithoutTrailingDot(t *testing.T) {
 	imr := newReloadTestImr(t)
 	relative := StubConf{
 		Zone:    "internal.example", // no trailing dot, as a config file may well say
-		Servers: []cache.AuthServer{{Name: "ns.internal.example.", Addrs: []string{"192.0.2.5"}, Alpn: []string{"do53"}}},
+		Servers: []cache.AuthServer{{Name: "ns.internal.example.", Addrs: []string{"192.0.2.5"}}},
 	}
 	if _, err := imr.ReloadZones([]StubConf{relative}, nil); err != nil {
 		t.Fatalf("ReloadZones: %v", err)

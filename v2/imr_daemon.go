@@ -12,11 +12,8 @@ import (
 	"strings"
 	"time"
 
-	imrcore "github.com/johanix/tdns/v2/imr"
-
 	"github.com/spf13/viper"
 
-	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
@@ -188,21 +185,6 @@ func (conf *Config) startImr(ctx context.Context, imr *Imr, listen func(context.
 	}
 	conf.publishImr(imr)
 	go listen(ctx)
-	return true
-}
-
-func appendCachedNegativeSOA(rrcache *cache.RRsetCacheT, qname string, qtype uint16, msgoptions *edns0.MsgOptions, m *dns.Msg) bool {
-	if rrcache == nil || m == nil {
-		return false
-	}
-	cached := rrcache.Get(qname, qtype)
-	if cached == nil || cached.RRset == nil {
-		return false
-	}
-	imrcore.AppendSOAToMessage(cached.RRset, msgoptions, m)
-	if cached.State == cache.ValidationStateSecure {
-		m.AuthenticatedData = true
-	}
 	return true
 }
 

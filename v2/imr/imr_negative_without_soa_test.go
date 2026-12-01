@@ -74,7 +74,7 @@ func negImr(t *testing.T, replies map[string]negReply, secure bool) *Imr {
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	for zone, addr := range map[string]string{negZone: "127.0.0.1", negOther: "::1"} {
 		if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-			{Name: "ns." + zone, Addrs: []string{addr}, Alpn: []string{"do53"}},
+			{Name: "ns." + zone, Addrs: []string{addr}},
 		}); err != nil {
 			t.Fatalf("AddStub %s: %v", zone, err)
 		}
@@ -192,7 +192,7 @@ func TestAuthoritativeNSRRsetOutsideTheZoneIsNotNoData(t *testing.T) {
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-		{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}

@@ -78,7 +78,6 @@ func anchorImrDS(t *testing.T, ds *dns.DS, serve taRoot, startup bool) *Imr {
 		_ = w.WriteMsg(m)
 	})
 	imr := verdictImr(t, false)
-	imr.DnskeyCache = imr.Cache.DnskeyCache // as InitImrEngine sets it
 	p := strconv.Itoa(port)
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
@@ -90,7 +89,7 @@ func anchorImrDS(t *testing.T, ds *dns.DS, serve taRoot, startup bool) *Imr {
 	dsByName := map[string][]*dns.DS{".": {ds}}
 	imr.seedDSRRsetFromTrustAnchors(".", dsByName["."])
 	if startup {
-		_ = imr.processTrustAnchorZone(context.Background(), ".", dsByName, nil)
+		_ = imr.processTrustAnchorZone(context.Background(), ".", dsByName)
 	}
 	return imr
 }
@@ -208,7 +207,6 @@ func TestUnsignedRootDataUnderAnActivatedAnchorIsServfail(t *testing.T) {
 // processed.
 func TestEveryTrustAnchorIsProcessedWhenOneFails(t *testing.T) {
 	imr := verdictImr(t, false)
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	rootDS := newRefKey(t, ".").key.ToDS(dns.SHA256)
 	otherDS := newRefKey(t, "anchor2.test.").key.ToDS(dns.SHA256)
 	file := t.TempDir() + "/anchors"
@@ -332,7 +330,6 @@ func TestAnIslandAnchorOutlivesItsSeededDS(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	imr := verdictImr(t, false)
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 	p := strconv.Itoa(port)
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)

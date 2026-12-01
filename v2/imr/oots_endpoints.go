@@ -39,14 +39,14 @@ import (
 // honouredRecords is recs without the records whose target the set's path does
 // not allow: all of them unless the path validated Secure (R1, R5). Their
 // records with TargetName "." stay, whatever the state (R2, R4). Each record
-// ignored is logged and counted on server. One ignored while the path was
-// undecided marks the set as waiting for the verifying lookup. A record left
-// whose port is on the bad-port list goes to the nameserver itself on the
-// default port (withoutBadPorts).
-func (imr *Imr) honouredRecords(server *cache.AuthServer, set *svcbSignalSet, recs []ootsRecord) []ootsRecord {
+// ignored is logged and counted on server. undecided reports that one was
+// ignored while the path was undecided: the verifying lookup may give it. A
+// record left whose port is on the bad-port list goes to the nameserver
+// itself on the default port (withoutBadPorts).
+func (imr *Imr) honouredRecords(server *cache.AuthServer, set *svcbSignalSet, recs []ootsRecord) (honoured []ootsRecord, undecided bool) {
 	state := cache.SignalPathState(set.path)
 	if state == cache.ValidationStateSecure {
-		return imr.withoutBadPorts(server, recs)
+		return imr.withoutBadPorts(server, recs), false
 	}
 	out := make([]ootsRecord, 0, len(recs))
 	ignored := 0
@@ -60,13 +60,8 @@ func (imr *Imr) honouredRecords(server *cache.AuthServer, set *svcbSignalSet, re
 			"servername", server.Name, "target", rec.target, "port", rec.port, "transports", MarshalTransport(rec.raw),
 			"state", cache.SignalStateString(state), "via", set.via, "path", cache.FormatSignalPath(set.path))
 	}
-	if ignored > 0 {
-		server.AddIgnoredRedirects(ignored)
-		if state == cache.SignalStateUnknown {
-			set.awaitsLookup = true
-		}
-	}
-	return imr.withoutBadPorts(server, out)
+	server.AddIgnoredRedirects(ignored)
+	return imr.withoutBadPorts(server, out), ignored > 0 && state == cache.SignalStateUnknown
 }
 
 // defaultEndpointsKey marks a context whose queries go to every server's
@@ -487,10 +482,9 @@ func (e *endpointTarget) due(now time.Time) bool {
 type endpointAddrTracker struct {
 	mu      sync.Mutex
 	entries map[string]*endpointTarget
-	pending map[string]chan struct{}
+	pending map[string]bool
 	retry   map[string]time.Time
-	ended   map[string]uint64 // the stamp of each target's last lookup to end (lookupState)
-	stamps  uint64            // the last stamp given
+	ends    cache.LookupEnds // a lookup has ended, its addresses in place (finishLookup)
 }
 
 // get returns target's instance and its addresses that are live, and whether
@@ -526,7 +520,7 @@ func (tr *endpointAddrTracker) begin(target string, now time.Time) (fams []cache
 	key := core.CanonicalizeName(target)
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	if tr.pending[key] != nil {
+	if tr.pending[key] {
 		return nil, false
 	}
 	e := tr.entries[key]
@@ -549,31 +543,18 @@ func (tr *endpointAddrTracker) begin(target string, now time.Time) (fams []cache
 		return nil, false
 	}
 	if tr.pending == nil {
-		tr.pending = map[string]chan struct{}{}
+		tr.pending = map[string]bool{}
 	}
-	tr.pending[key] = make(chan struct{})
+	tr.pending[key] = true
 	return fams, true
 }
 
-// inflight returns a channel that is closed when the running lookup of
-// target ends, or nil when none is running.
-func (tr *endpointAddrTracker) inflight(target string) <-chan struct{} {
-	_, ch := tr.lookupState(target)
-	return ch
-}
-
-// lookupState returns the stamp of the last lookup of target to end, 0 when
-// the tracker holds none, and a channel that is closed when the running one
-// ends, nil when none is running. Each lookup that ends gets a stamp no other
-// has had, so that one ending between two readings always shows.
-func (tr *endpointAddrTracker) lookupState(target string) (ended uint64, running <-chan struct{}) {
-	key := core.CanonicalizeName(target)
+// running reports whether a lookup of target is in flight. A caller waiting
+// for it to end reads ends first (cache.LookupEnds).
+func (tr *endpointAddrTracker) running(target string) bool {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	if ch := tr.pending[key]; ch != nil {
-		running = ch
-	}
-	return tr.ended[key], running
+	return tr.pending[core.CanonicalizeName(target)]
 }
 
 // finish ends the lookup of target with the addresses found, in the form
@@ -595,16 +576,15 @@ func (tr *endpointAddrTracker) finish(target string, found []endpointAddr, now t
 // carry on. Retry marks that have run out are dropped, and so are the targets
 // whose addresses ran out and that no one has asked for for
 // endpointTargetIdle, so the tracker holds only the targets that are live,
-// waiting, or still have state that counts.
+// waiting, or still have state that counts. The lookup's end is told to its
+// waiters (ends) once the target holds what it found.
 func (tr *endpointAddrTracker) finishLookup(target string, results []familyLookup, now time.Time, newServer func(string) *cache.AuthServer) {
 	key := core.CanonicalizeName(target)
 	idle := endpointTargetIdle()
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	if ch := tr.pending[key]; ch != nil {
-		close(ch)
-		delete(tr.pending, key)
-	}
+	defer tr.ends.End()
+	delete(tr.pending, key)
 	for k, e := range tr.entries {
 		if len(e.live(now)) == 0 && now.Sub(e.used) >= idle {
 			delete(tr.entries, k)
@@ -615,16 +595,6 @@ func (tr *endpointAddrTracker) finishLookup(target string, results []familyLooku
 			delete(tr.retry, k)
 		}
 	}
-	for k := range tr.ended {
-		if tr.entries[k] == nil && tr.pending[k] == nil && tr.retry[k].IsZero() {
-			delete(tr.ended, k)
-		}
-	}
-	if tr.ended == nil {
-		tr.ended = map[string]uint64{}
-	}
-	tr.stamps++
-	tr.ended[key] = tr.stamps
 	e := tr.entries[key]
 	fams := map[cache.AddressFamily]*endpointFamily{}
 	if e != nil {
@@ -857,109 +827,21 @@ func redirectTargetName(d endpointDial) string {
 	return d.server.Name
 }
 
-// targetLookupWatch follows the lookups of the targets that the servers in
-// serverMap with an address selection may query (mayQueryAddr) send a
-// transport to, a transport a query for qname at privacy may use
+// targetLookupsRunning reports whether a lookup is running of a target that
+// a server in serverMap with an address selection may query (mayQueryAddr)
+// sends a transport to, a transport a query for qname at privacy may use
 // (candidateTransports): a strict query never waits for the target of a udp
 // endpoint, which it cannot dial, nor any query for one reached only through
-// a nameserver on this host that it may not query. Each call
-// returns the lookups running then, a channel per target closed when its
-// lookup ends, and whether a lookup of one of the targets has ended since the
-// call before (endpointAddrTracker.lookupState). The first call reads where
-// things stand.
-func (imr *Imr) targetLookupWatch(serverMap map[string]*cache.AuthServer, qname string, privacy edns0.PrivacyLevel) func() (running map[string]<-chan struct{}, ended bool) {
-	last := map[string]uint64{}
+// a nameserver on this host that it may not query.
+func (imr *Imr) targetLookupsRunning(serverMap map[string]*cache.AuthServer, qname string, privacy edns0.PrivacyLevel) bool {
 	allowHostLocal := imr.allowHostLocalServers()
-	return func() (map[string]<-chan struct{}, bool) {
-		running := map[string]<-chan struct{}{}
-		ended := false
-		seen := map[string]bool{}
-		for _, server := range serverMap {
-			if server == nil || !slices.ContainsFunc(server.GetAddrs(), func(a string) bool { return mayQueryAddr(server, a, allowHostLocal) }) {
-				continue
-			}
-			for _, t := range candidateTransports(server, qname, privacy) {
-				ep := server.GetTransportEndpoint(t)
-				if ep.Target == "" {
-					continue
-				}
-				key := core.CanonicalizeName(ep.Target)
-				if seen[key] {
-					continue
-				}
-				seen[key] = true
-				stamp, ch := imr.endpointAddrs.lookupState(key)
-				if stamp != last[key] {
-					ended = true
-					last[key] = stamp
-				}
-				if ch != nil {
-					running[key] = ch
-				}
-			}
+	for _, server := range serverMap {
+		if server == nil || !slices.ContainsFunc(server.GetAddrs(), func(a string) bool { return mayQueryAddr(server, a, allowHostLocal) }) {
+			continue
 		}
-		return running, ended
-	}
-}
-
-// awaitTargetLookups waits for the target lookups in running until ready
-// says a tuple is usable, no lookup it waits for is running, or ctx is done,
-// and reports what ready says then. ready is asked when a lookup ends, and
-// not before: the caller has just asked, and each asking selects, which may
-// reserve a suspect family's probe. Whichever lookup ends first is looked at
-// first. After each asking, watch (targetLookupWatch) gives the lookups
-// running then, which the wait takes on, as one that ready itself started for
-// a target whose retry mark had run out; when a lookup ended meanwhile, ready
-// is asked again. A lookup is bounded by its own deadline
-// (lookupEndpointAddrs), so the wait is too.
-func awaitTargetLookups(ctx context.Context, running map[string]<-chan struct{}, watch func() (map[string]<-chan struct{}, bool), ready func() bool) bool {
-	if len(running) == 0 {
-		return ready()
-	}
-	ended := make(chan struct{})
-	stop := make(chan struct{})
-	defer close(stop)
-	waiting := map[<-chan struct{}]bool{}
-	left := 0
-	add := func(lookups map[string]<-chan struct{}) {
-		for _, ch := range lookups {
-			if waiting[ch] {
-				continue
-			}
-			waiting[ch] = true
-			left++
-			go func() {
-				select {
-				case <-ch:
-					select {
-					case ended <- struct{}{}:
-					case <-stop:
-					}
-				case <-stop:
-				}
-			}()
-		}
-	}
-	take := func() bool {
-		lookups, endedSince := watch()
-		add(lookups)
-		return endedSince
-	}
-	add(running)
-	for left > 0 {
-		select {
-		case <-ended:
-			left--
-		case <-ctx.Done():
-			return ready()
-		}
-		take()
-		for {
-			if ready() {
+		for _, t := range candidateTransports(server, qname, privacy) {
+			if ep := server.GetTransportEndpoint(t); ep.Target != "" && imr.endpointAddrs.running(ep.Target) {
 				return true
-			}
-			if !take() {
-				break
 			}
 		}
 	}

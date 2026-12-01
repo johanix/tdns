@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"testing"
-	"time"
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
@@ -114,13 +113,11 @@ func newDenialImr(t *testing.T, s denialSetup) *Imr {
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	if err := imr.Cache.AddStub(denParent, []cache.AuthServer{
-		{Name: "ns." + denParent, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + denParent, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(denParent, parent.key.KeyTag(), &cache.CachedDnskeyRRset{Name: denParent,
-		Keyid: parent.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *parent.key,
-		Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(denParent, parent.key)
 	imr.Cache.ZoneMap.Set(denParent, &cache.Zone{ZoneName: denParent, State: cache.ValidationStateSecure})
 	return imr
 }

@@ -129,12 +129,71 @@ func rejectMovedConfigKeys(configMap map[string]interface{}) error {
 	return fmt.Errorf("config uses pre-#446 schema keys:\n  - %s", strings.Join(errs, "\n  - "))
 }
 
+// rejectStubAlpn refuses a stub server that still has alpn:, given the
+// imrengine: block as read. The key listed the transports to ask the server
+// over, before transport: gave them with weights. The field is gone, and the
+// full decode only warns about an unknown key: the server would be asked over
+// do53 alone, a DoT stub in clear text, without a word. So it is a hard error,
+// on every path that decodes the block (decodeConfigMap and
+// reloadImrEngineFromFile). Keys match as the decoder matches them, case
+// ignored.
+//
+// The error says how to write the list as transport:, each transport at
+// weight 100, as alpn: gave them, and what that does not change: Do53 stays
+// the last resort after the transports given (candidateTransports appends
+// it), as it was with alpn:. No transport: value takes it out, udp:0 and
+// tcp:0 included; only a query that asks for strict privacy goes without
+// it.
+func rejectStubAlpn(imrRaw interface{}) error {
+	var errs []error
+	stubs, _ := foldLookup(imrRaw, "stubs")
+	stubList, _ := stubs.([]interface{})
+	for _, stub := range stubList {
+		zone, _ := foldLookup(stub, "zone")
+		servers, _ := foldLookup(stub, "servers")
+		serverList, _ := servers.([]interface{})
+		for _, server := range serverList {
+			if _, ok := foldLookup(server, "alpn"); !ok {
+				continue
+			}
+			name, _ := foldLookup(server, "name")
+			errs = append(errs, fmt.Errorf(`imrengine.stubs: zone %v, server %v: alpn: is no longer supported; give each transport it lists weight 100 in transport:, e.g. transport: "dot:100" for alpn: [ dot ]; as with alpn:, Do53 stays the last resort when the transports given fail, whatever transport: says, except for a query that asks for strict privacy (the PRIVACY EDNS(0) option)`,
+				zone, name))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// foldLookup is m's value for key when m is a map read from the config file:
+// the exact key, else one that differs only in case, as mapstructure matches
+// a key to a field.
+func foldLookup(m interface{}, key string) (interface{}, bool) {
+	mm, ok := m.(map[string]interface{})
+	if !ok {
+		return nil, false
+	}
+	if v, ok := mm[key]; ok {
+		return v, true
+	}
+	for k, v := range mm {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
 // decodeConfigMap is the decode half alone, for callers that already hold a
 // settings map. Same strictness, same hooks, same tag: a divergence here is a
 // checker that disagrees with the daemon.
 func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstructure.Metadata) error {
 	if err := rejectMovedConfigKeys(configMap); err != nil {
 		return err
+	}
+	if imrRaw, ok := foldLookup(configMap, "imrengine"); ok {
+		if err := rejectStubAlpn(imrRaw); err != nil {
+			return err
+		}
 	}
 	decoderConfig := &mapstructure.DecoderConfig{
 		TagName: "yaml",
@@ -2582,6 +2641,11 @@ func (conf *Config) reloadImrEngineFromFile() (*ImrEngineConf, error) {
 		// which the strict decode below catches. The empty block clears the
 		// zones when the caller commits it.
 		return &ImrEngineConf{}, nil
+	}
+	// Before the decode, which would refuse a stub's alpn: too, as an unknown
+	// key, without naming what replaces it.
+	if err := rejectStubAlpn(raw); err != nil {
+		return nil, err
 	}
 
 	// Decode the block into the REAL ImrEngineConf, with ErrorUnused, rather

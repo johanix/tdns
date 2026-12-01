@@ -29,8 +29,7 @@ func TestAReferralWithADSMakesAnInsecureZoneSecure(t *testing.T) {
 	const parent, child, ns = "p636r.example.", "c.p636r.example.", "ns.elsewhere.test."
 
 	// A resolver with a trust anchor, and a secure parent whose key it holds.
-	imr.Cache.DnskeyCache.Set(".", 1, &cache.CachedDnskeyRRset{Name: ".", Keyid: 1,
-		State: cache.ValidationStateSecure, TrustAnchor: true, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(".", &dns.DNSKEY{Hdr: dns.RR_Header{Name: "."}, Flags: 257, Protocol: 3})
 	pk := &dns.DNSKEY{Hdr: dns.RR_Header{Name: parent, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 300},
 		Flags: 256, Protocol: 3, Algorithm: dns.ED25519}
 	ppriv, err := generateSigningKey(pk, 256)

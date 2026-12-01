@@ -20,8 +20,8 @@ import (
 // root. The root NS has nothing above it: fetching ". NS" requires already
 // knowing a root server's address, and the cache drops the root ServerMap
 // entry along with the NS RRset when it expires (RRsetCacheT.Get). So once it
-// goes, iteration has no starting point, resolveNSAddresses reports an empty
-// bestmatch, and EVERY lookup that is not already cached returns SERVFAIL --
+// goes, iteration has no starting point, the walk finds no zone cut to start
+// from, and EVERY lookup that is not already cached returns SERVFAIL --
 // permanently, while the cache keeps answering for the names it still holds.
 //
 // Priming ran exactly once, at startup, behind `if !rrcache.IsPrimed()`, and
@@ -205,9 +205,9 @@ func rootRetryWait(expiration time.Time) time.Duration {
 	return max(min(time.Until(expiration), rootRefreshRetry), rootRetryFloor)
 }
 
-// rootNSQuery issues the actual ". NS" query for a refresh.
+// rootNSQuery issues the actual ". NS" query for priming and for a refresh.
 //
-// force=true, and that is the entire point. IterativeDNSQueryFetcher passes
+// force=true, and that is the entire point. The validator's fetch (Fetch) passes
 // force=false, and IterativeDNSQuery with force=false returns a cached
 // ContextAnswer without touching the network:
 //
@@ -222,11 +222,10 @@ func rootRetryWait(expiration time.Time) time.Duration {
 // failure, and retried until the RRset expired. Recover-after-expiry, which is
 // the opposite of what this file exists to do.
 //
-// Priming survives that trap only by accident: seedFromHints stores
-// ContextHint, which is NOT in the short-circuit above and falls through to a
-// real query. PrimeWithHints' own comment says "force re-query bypassing
-// cache" -- the fetcher it calls does not pass force. This is where copying
-// that fetcher went wrong.
+// Priming used to go through that fetcher, and survived the trap only by
+// accident: seedFromHints stores ContextHint, which is NOT in the short-circuit
+// above and falls through to a real query. This is where copying that fetcher
+// went wrong; priming asks through rootNSQuery now too (primeFromHints).
 func (imr *Imr) rootNSQuery(ctx context.Context, servers map[string]*cache.AuthServer) (*core.RRset, error) {
 	rrset, _, _, _, err := imr.IterativeDNSQueryInZone(withOwnTraffic(ctx), ".", dns.TypeNS, servers, ".", true, edns0.PrivacyNone) // privacy is a client signal; root refresh is our own traffic
 	return rrset, err
@@ -251,8 +250,8 @@ func (imr *Imr) refreshRootFromLiveRoots(ctx context.Context,
 
 	// A COPY. The query writes into the server map it is handed -- resolved
 	// addresses in, expired entries out -- and the map stored under "." is the
-	// published root delegation every other lookup depends on. PrimeWithHints
-	// makes the same copy for the same reason.
+	// published root delegation every other lookup depends on. SeedFromHints
+	// makes the same copy for priming, for the same reason.
 	servers, ok := imr.Cache.ServerMapCopy(".")
 	if !ok || len(servers) == 0 {
 		imr.lgImr().Warn("RefreshRoot: no root servers in the cache to refresh against")

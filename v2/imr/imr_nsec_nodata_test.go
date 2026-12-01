@@ -97,12 +97,11 @@ func noDataImr(t *testing.T) *Imr {
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, port, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	if err := imr.Cache.AddStub(ndZone, []cache.AuthServer{
-		{Name: "ns." + ndZone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + ndZone, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
-	imr.Cache.DnskeyCache.Set(ndZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: ndZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(ndZone, s.key)
 	imr.Cache.ZoneMap.Set(ndZone, &cache.Zone{ZoneName: ndZone, State: cache.ValidationStateSecure})
 	return imr
 }

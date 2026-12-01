@@ -47,13 +47,13 @@ func TestInitImrEngineStartsWithABadForwardZone(t *testing.T) {
 		zones[z.Zone] = z
 	}
 	bad, ok := zones["bad.example."]
-	if !ok || !imr.Cache.Forwarded("www.bad.example.", dns.TypeA) {
+	if !ok || !imr.Forwarded("www.bad.example.", dns.TypeA) {
 		t.Fatal("quarantined zone left the table: names under it would fall back to iteration")
 	}
 	if !bad.Quarantined {
 		t.Error("bad.example. is serving; want quarantined")
 	}
-	if good, ok := zones["."]; !ok || good.Quarantined || !imr.Cache.Forwarded("www.other.example.", dns.TypeA) {
+	if good, ok := zones["."]; !ok || good.Quarantined || !imr.Forwarded("www.other.example.", dns.TypeA) {
 		t.Errorf("the healthy root forward did not survive: %+v", good)
 	}
 

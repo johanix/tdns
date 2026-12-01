@@ -239,7 +239,7 @@ func (scanner *Scanner) validateChildData(ctx context.Context, rrset *core.RRset
 	if imr == nil || imr.Cache == nil {
 		return cache.ValidationStateNone, errors.New("no IMR available to validate with")
 	}
-	v, err := imr.Cache.ValidateAnswer(ctx, rrset, authority, imr.IterativeDNSQueryFetcher())
+	v, err := imr.Cache.ValidateAnswer(ctx, rrset, authority)
 	return v.State, err
 }
 
@@ -253,7 +253,7 @@ func (scanner *Scanner) validateChildDenial(ctx context.Context, qname string, q
 	if imr == nil || imr.Cache == nil {
 		return cache.ValidationStateNone, errors.New("no IMR available to validate with")
 	}
-	state, _, err := imr.Cache.ValidateNegativeResponse(ctx, qname, qtype, dns.RcodeSuccess, proof, imr.IterativeDNSQueryFetcher())
+	state, _, err := imr.Cache.ValidateNegativeResponse(ctx, qname, qtype, dns.RcodeSuccess, proof)
 	return state, err
 }
 

@@ -147,7 +147,7 @@ func chainImr(t *testing.T) (*Imr, *chainDouble) {
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, port, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	if err := imr.Cache.AddStub(chainZone, []cache.AuthServer{
-		{Name: "ns." + chainZone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + chainZone, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}

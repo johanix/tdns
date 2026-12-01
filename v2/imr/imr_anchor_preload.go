@@ -4,28 +4,20 @@
 
 package imr
 
-// loadConfiguredTrustAnchors puts the configured trust anchors into the DNSKEY
-// cache without touching the network: DNSKEY anchors directly, DS anchors as a
-// seeded DS RRset. New calls it before priming, so the root that
-// priming fetches is validated against the anchor instead of against nothing.
-//
-// initializeImrTrustAnchors, which runs once the cache is primed, loads the same
-// anchors again (harmless: both writes are idempotent) before fetching and
-// validating the anchored zones' DNSKEY RRsets.
+// loadConfiguredTrustAnchors reads the configured trust anchors, once, and
+// puts them in force without touching the network (installTrustAnchors). New
+// calls it before priming, so the root that priming fetches is validated
+// against the anchor instead of against nothing. Start activates what it read
+// once the cache is primed (activateTrustAnchors).
 func (imr *Imr) loadConfiguredTrustAnchors(ic Config) {
 	if imr == nil || imr.Cache == nil {
 		return
 	}
-	dsByName, dnskeysByName, err := imr.parseTrustAnchorsFromConfig(ic)
-	if err != nil {
-		// initializeImrTrustAnchors fails on the same error and reports it.
-		imr.lgImr().Debug("trust anchors not loaded before priming", "err", err)
+	imr.anchors, imr.anchorsErr = imr.parseTrustAnchorsFromConfig(ic)
+	if imr.anchorsErr != nil {
+		// activateTrustAnchors fails on the same error and reports it.
+		imr.lgImr().Debug("trust anchors not loaded before priming", "err", imr.anchorsErr)
 		return
 	}
-	imr.addDirectDNSKEYTrustAnchors(dnskeysByName)
-	for name, dslist := range dsByName {
-		if len(dslist) > 0 {
-			imr.seedDSRRsetFromTrustAnchors(name, dslist)
-		}
-	}
+	imr.installTrustAnchors(imr.anchors)
 }

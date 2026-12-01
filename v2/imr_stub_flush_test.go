@@ -46,7 +46,7 @@ func newStubFlushResolver(t *testing.T) *stubFlushResolver {
 	imr := newForwardTestImrWith(t, ImrEngineConf{
 		Forward: rootForward(upAddr, upPort),
 		Stubs: []ImrStubConf{{Zone: stubFlushChild, Servers: []cache.AuthServer{
-			{Name: "ns." + stubFlushChild, Addrs: []string{stubAddr}, Alpn: []string{"do53"}},
+			{Name: "ns." + stubFlushChild, Addrs: []string{stubAddr}},
 		}}},
 	}, ImrOptions{})
 	imr.FamilyTracker = cache.NewFamilyTracker(10*time.Minute, 10*time.Minute, 30*time.Second, 5)
@@ -123,15 +123,15 @@ func TestLostStubFallsBackToTheForward(t *testing.T) {
 	if q := s.upLog.find(stubFlushChild, dns.TypeSOA); len(q) == 0 {
 		t.Errorf("with the stub's servers lost, %s SOA was not sent to the forward", stubFlushChild)
 	}
-	// The validator's fetches decide the same way (RRsetCacheT.Forwarded).
-	if servers, ok := s.imr.Cache.ServersFor(stubFlushChild, dns.TypeDNSKEY); !ok || servers != nil {
+	// The validator's fetches decide the same way (ServersFor).
+	if servers, ok := s.imr.ServersFor(stubFlushChild, dns.TypeDNSKEY); !ok || servers != nil {
 		t.Errorf("ServersFor(%s DNSKEY) = %d servers, %v; want the forward (none, true)", stubFlushChild, len(servers), ok)
 	}
 
 	if err := s.imr.Cache.AddStub(stubFlushChild, []cache.AuthServer{{Name: "ns." + stubFlushChild, Addrs: []string{"192.0.2.53"}}}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
-	if s.imr.Cache.Forwarded("www."+stubFlushChild, dns.TypeA) {
+	if s.imr.Forwarded("www."+stubFlushChild, dns.TypeA) {
 		t.Errorf("with the stub's servers back, www.%s is still forwarded", stubFlushChild)
 	}
 }

@@ -28,8 +28,7 @@ func lifetimeSigner(t *testing.T, imr *Imr, zone string) func(set []dns.RR, unti
 	if err != nil {
 		t.Fatal(err)
 	}
-	imr.Cache.DnskeyCache.Set(zone, key.KeyTag(), &cache.CachedDnskeyRRset{Name: zone, Keyid: key.KeyTag(),
-		State: cache.ValidationStateSecure, TrustAnchor: true, Dnskey: *key, Expiration: cache.Now().Add(30 * 24 * time.Hour)})
+	imr.Cache.AddTrustAnchorKey(zone, key)
 	return func(set []dns.RR, until time.Time) []dns.RR {
 		t.Helper()
 		h := set[0].Header()

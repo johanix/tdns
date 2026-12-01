@@ -136,27 +136,24 @@ func authExchange(m *dns.Msg, ns string) (*dns.Msg, error) {
 	return r, nil
 }
 
-// XXX: Do we still use this anywhere?
+// AuthDNSQuery asks nameservers, in turn, for <qname, rrtype> over Do53 and
+// returns the first answer's RRset at the name, class and type asked, with the
+// RRSIGs at that name and class that cover that type. It caches nothing. A
+// NOERROR reply without an answer (NODATA, a referral) ends it with an empty
+// RRset and no error. Any other reply without an answer, one whose answer
+// holds no such RRset (only records of another name, class or type), or none
+// at all, moves on to the next server; when none is left the error says so,
+// and the rcode is the last reply's, 0 when no server replied. The answer is
+// logged only when verbose. The auth side's child lookups (zone_lookup.go) and
+// NS revalidation (revalidateReferralNS) use it.
 func AuthDNSQuery(qname string, lg *log.Logger, nameservers []string,
 	rrtype uint16, verbose bool) (*core.RRset, int, error) {
-
-	// crrset := RRsetCache.Get(qname, rrtype)
-	// if crrset != nil {
-	//	lg.Printf("AuthDNSQuery: found %s %s in cache", qname, dns.TypeToString[rrtype])
-	//	return crrset.RRset, int(crrset.Rcode), nil
-	// }
 	var rrset core.RRset
 	var rcode int
-
-	// c := dns.Client{Net: "tcp"}
 
 	m := authQueryMsg(qname, rrtype)
 	for _, ns := range nameservers {
 		ns = authServerAddr(ns)
-		if verbose {
-			// lg.Printf("AuthDNSQuery: using nameserver %s for <%s, %s> query\n",
-			// 	ns, qname, dns.TypeToString[rrtype])
-		}
 		r, err := authExchange(m, ns)
 		if err != nil {
 			if verbose {
@@ -164,405 +161,56 @@ func AuthDNSQuery(qname string, lg *log.Logger, nameservers []string,
 			}
 			continue // go to next server
 		}
-
-		if r == nil {
-			continue
-		}
 		if qerr := replyMatchesQuery(r, m); qerr != nil {
 			lg.Printf("AuthDNSQuery: discarding a reply from %s: %v", ns, qerr)
 			continue
 		}
 		rcode = r.MsgHdr.Rcode
-		if len(r.Answer) != 0 {
-			lg.Printf("*** AuthDNSQuery: there is stuff in Answer section:")
-			// for _, rr := range r.Answer {
-			//	lg.Printf("*** AuthDNSQuery: Answer: %s", rr.String())
-			//}
-			lg.Printf("*** AuthDNSQuery:\n%s", PrintMsgSection("Answer", r.Answer, 130))
-			for _, rr := range r.Answer {
-				switch t := rr.Header().Rrtype; t {
-				case rrtype:
-					rrset.RRs = append(rrset.RRs, rr)
-				case dns.TypeRRSIG:
-					rrset.RRSIGs = append(rrset.RRSIGs, rr)
-				default:
-					lg.Printf("Got a %s RR when looking for %s %s",
-						dns.TypeToString[t], qname,
-						dns.TypeToString[rrtype])
-				}
-			}
-
-			// RRsetCache.Set(qname, rrtype, &CachedRRset{
-			//	Name:       qname,
-			//	RRtype:     rrtype,
-			//	Rcode:      uint8(rcode),
-			//	RRset:      &rrset,
-			//	Expiration: time.Now().Add(getMinTTL(rrset.RRs)),
-			// })
-			return &rrset, rcode, nil
-		} else {
+		if len(r.Answer) == 0 {
 			if rcode == dns.RcodeSuccess {
 				return &rrset, rcode, nil // no point in continuing
 			}
 			continue // go to next server
 		}
+		if verbose {
+			lg.Printf("*** AuthDNSQuery: there is stuff in Answer section:")
+			lg.Printf("*** AuthDNSQuery:\n%s", PrintMsgSection("Answer", r.Answer, 130))
+		}
+		// Only the RRset asked for is taken, and only the signatures over it:
+		// a record at another name, or in another class, is not part of it
+		// even when its type is right, and the question checked above does
+		// not make it so.
+		q := m.Question[0]
+		var found core.RRset
+		for _, rr := range r.Answer {
+			h := rr.Header()
+			if !strings.EqualFold(h.Name, q.Name) || h.Class != q.Qclass {
+				lg.Printf("Got a %s RR for %s when looking for %s %s",
+					dns.TypeToString[h.Rrtype], h.Name, qname,
+					dns.TypeToString[rrtype])
+				continue
+			}
+			switch t := h.Rrtype; t {
+			case rrtype:
+				found.RRs = append(found.RRs, rr)
+			case dns.TypeRRSIG:
+				if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == rrtype {
+					found.RRSIGs = append(found.RRSIGs, rr)
+				}
+			default:
+				lg.Printf("Got a %s RR when looking for %s %s",
+					dns.TypeToString[t], qname,
+					dns.TypeToString[rrtype])
+			}
+		}
+		if len(found.RRs) == 0 {
+			lg.Printf("AuthDNSQuery: discarding a reply from %s: its answer holds no %s %s RRset",
+				ns, qname, dns.TypeToString[rrtype])
+			continue
+		}
+		return &found, rcode, nil
 	}
 	return &rrset, rcode, fmt.Errorf("no Answers found from any auth server looking up '%s %s'", qname, dns.TypeToString[rrtype])
-}
-
-func (imr *Imr) AuthDNSQuery(ctx context.Context, qname string, qtype uint16, nameservers []string,
-	lg *log.Logger, verbose bool) (*core.RRset, int, cache.CacheContext, error) {
-	var rrset core.RRset
-	var rcode int
-
-	// c := dns.Client{Net: "tcp"}
-
-	m := authQueryMsg(qname, qtype)
-	for _, ns := range nameservers {
-		ns = authServerAddr(ns)
-		if verbose {
-			lg.Printf("AuthDNSQuery: using nameserver %s for <%s, %s> query\n",
-				ns, qname, dns.TypeToString[qtype])
-		}
-		r, err := authExchange(m, ns)
-		if err != nil {
-			if verbose {
-				lg.Printf("AuthDNSQuery: no reply from %s: %v", ns, err)
-			}
-			continue // go to next server
-		}
-
-		if r == nil {
-			continue
-		}
-		if qerr := replyMatchesQuery(r, m); qerr != nil {
-			lg.Printf("AuthDNSQuery: discarding a reply from %s: %v", ns, qerr)
-			continue
-		}
-		rcode = r.MsgHdr.Rcode
-		if len(r.Answer) != 0 {
-			if imr.Debug {
-				lg.Printf("*** AuthDNSQuery: there is stuff in Answer section")
-			}
-			for _, rr := range r.Answer {
-				switch t := rr.Header().Rrtype; t {
-				case qtype:
-					rrset.RRs = append(rrset.RRs, rr)
-				case dns.TypeRRSIG:
-					rrset.RRSIGs = append(rrset.RRSIGs, rr)
-				case dns.TypeCNAME:
-					rrset.RRs = append(rrset.RRs, rr)
-					// This is a CNAME RR, we need to look up the target of the CNAME
-					target := rr.(*dns.CNAME).Target
-					maxchase := 10
-					for i := 0; i < maxchase; i++ {
-						select {
-						case <-ctx.Done():
-							return nil, 0, cache.ContextFailure, ctx.Err()
-						default:
-						}
-						lg.Printf("*** AuthDNSQuery: found CNAME for %s: %s. Chasing it.", qname, target)
-						// We need to look up the target of the CNAME
-						tmprrset, rcode, context, err := imr.AuthDNSQuery(ctx, target, qtype, nameservers, lg, verbose)
-						if err != nil {
-							lg.Printf("*** AuthDNSQuery: Error from AuthDNSQuery: %v", err)
-							return nil, rcode, context, err
-						}
-						switch {
-						case tmprrset != nil && len(tmprrset.RRs) != 0:
-							rrset.RRs = append(rrset.RRs, tmprrset.RRs...)
-							if tmprrset.RRs[0].Header().Rrtype == dns.TypeCNAME {
-								// Another CNAME; continue chasing
-								target = tmprrset.RRs[0].(*dns.CNAME).Target
-								continue
-							} else {
-								// seems that we have found the answer; cache it and return.
-								// State explicitly None here (we have raw answer
-								// data but have not validated it). Callers that
-								// care about validation are expected to invoke
-								// the validator and update the cache entry's
-								// State on completion.
-								imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-									Name:       qname,
-									RRtype:     qtype,
-									Rcode:      uint8(rcode),
-									RRset:      &rrset,
-									Context:    cache.ContextAnswer,
-									State:      cache.ValidationStateNone,
-									Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
-									Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-								})
-								return &rrset, rcode, cache.ContextAnswer, nil
-							}
-
-						case rcode == dns.RcodeNameError:
-							// This is a negative response, and <target, qtype> has already been cached
-							// now we only need to cache <qname, qtype>
-							imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-								Name:      qname,
-								RRtype:    qtype,
-								Rcode:     uint8(dns.RcodeNameError),
-								RRset:     nil,
-								Context:   cache.ContextNXDOMAIN,
-								State:     cache.ValidationStateNone,
-								Transport: core.TransportDo53, // AuthDNSQuery path - default to Do53
-							})
-							return nil, rcode, context, nil
-
-						default:
-							// XXX: Here we should also deal with ContextReferral and ContextNoErrNoAns
-							continue
-						}
-					}
-				default:
-					lg.Printf("Got a %s RR when looking for %s %s",
-						dns.TypeToString[t], qname,
-						dns.TypeToString[qtype])
-				}
-			}
-
-			// If rrset is empty (no matching records) and rcode is NOERROR, this is NODATA, not an answer
-			if len(rrset.RRs) == 0 && rcode == dns.RcodeSuccess {
-				// This is a negative response (NODATA), not a positive answer
-				// Don't cache it here - let it fall through to be handled as negative response
-				return nil, rcode, cache.ContextNoErrNoAns, nil
-			}
-			imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-				Name:       qname,
-				RRtype:     qtype,
-				Rcode:      uint8(rcode),
-				RRset:      &rrset,
-				Context:    cache.ContextAnswer,
-				State:      cache.ValidationStateNone,
-				Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
-				Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-			})
-			return &rrset, rcode, cache.ContextAnswer, nil
-		} else if len(r.Ns) != 0 {
-			// This is likely either a negative response or a referral
-			if imr.Debug {
-				lg.Printf("*** AuthDNSQuery: there is stuff in Authority section")
-			}
-			switch rcode {
-			case dns.RcodeSuccess:
-				// this is either a referral or a negative response
-				var rrset core.RRset
-				var zonename string
-
-				// 1. Collect the NS RRset from the Authority section
-				lg.Printf("*** AuthDNSQ: rcode=NOERROR, this is a referral or neg resp")
-				nsMap := map[string]bool{}
-				for _, rr := range r.Ns {
-					switch rr := rr.(type) {
-					case *dns.NS:
-						// this is a referral
-						rrset.RRs = append(rrset.RRs, rr)
-						nsMap[rr.Ns] = true
-					case *dns.SOA:
-						// this is a negative response, but is the SOA right?
-						// Inside the SOA's zone, as a DNS name. A byte suffix
-						// accepted an SOA for "ample." as authorising a denial
-						// for "example." and missed the mis-cased owner an
-						// upstream returns under 0x20 randomisation.
-						if dns.IsSubDomain(rr.Header().Name, qname) {
-							// Yes, this SOA may auth a negative response for qname
-							imr.lgDns().Debug("*** AuthDNSQ: found SOA in Auth, it was a neg resp")
-							imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-								Name:   qname,
-								RRtype: qtype,
-								Rcode:  uint8(rcode),
-								RRset: &core.RRset{
-									Name:   rr.Header().Name,
-									Class:  dns.ClassINET,
-									RRtype: dns.TypeSOA,
-									RRs:    []dns.RR{dns.Copy(rr)},
-								},
-								Context:    cache.ContextNoErrNoAns,
-								State:      cache.ValidationStateNone,
-								Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-								Expiration: cache.Now().Add(time.Duration(rr.Header().Ttl) * time.Second),
-							})
-							return nil, rcode, cache.ContextNoErrNoAns, nil
-						} else {
-							imr.lgDns().Debug("*** The SOA is not correct to speak for qname", "soa", rr.Header().Name, "qname", qname)
-							imr.lgDns().Debug("should never get here")
-						}
-					default:
-					}
-				}
-				if len(rrset.RRs) != 0 {
-					zonename = rrset.RRs[0].Header().Name
-					rrset.Name = zonename
-					rrset.Class = dns.ClassINET
-					rrset.RRtype = dns.TypeNS
-					imr.Cache.Set(zonename, dns.TypeNS, &cache.CachedRRset{
-						Name:       zonename,
-						RRtype:     dns.TypeNS,
-						Rcode:      uint8(rcode),
-						RRset:      &rrset,
-						Context:    cache.ContextReferral,
-						State:      cache.ValidationStateIndeterminate,
-						Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
-						Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-					})
-				}
-
-				// 2. Collect any glue from Additional
-				glue4Map := map[string]core.RRset{}
-				glue6Map := map[string]core.RRset{}
-				var servers []string
-				serverMap := map[string]*cache.AuthServer{}
-				for _, rr := range r.Extra {
-					name := rr.Header().Name
-					if _, exist := nsMap[name]; !exist {
-						imr.lgDns().Debug("*** AuthDNSQuery: non-glue record in Additional", "additional", rr.String())
-						continue
-					}
-					// The zone of the servers asked is not known here, so
-					// only in-domain glue is used (imr_referral_glue.go).
-					if !withinGlueZone(name, referralGlueZone("", zonename)) {
-						imr.lgDns().Debug("AuthDNSQuery: record outside the delegated zone not used", "additional", rr.String(), "zone", zonename)
-						continue
-					}
-					switch rr := rr.(type) {
-					case *dns.A:
-						addr := rr.A.String()
-						servers = append(servers, net.JoinHostPort(addr, "53"))
-						// Use shared AuthServer instance across all zones
-						server := imr.Cache.GetOrCreateAuthServer(name)
-						server.AddAddr(addr)
-						server.SetSrc("answer")
-						if imr.Debug {
-							server.PromoteDebug()
-						}
-						serverMap[cache.ServerKey(name)] = server
-						tmp := glue4Map[name]
-						tmp.RRs = append(tmp.RRs, rr)
-						glue4Map[name] = tmp
-
-					case *dns.AAAA:
-						addr := rr.AAAA.String()
-						servers = append(servers, net.JoinHostPort(addr, "53"))
-						// Use shared AuthServer instance across all zones
-						server := imr.Cache.GetOrCreateAuthServer(name)
-						server.AddAddr(addr)
-						server.SetSrc("answer")
-						if imr.Debug {
-							server.PromoteDebug()
-						}
-						serverMap[cache.ServerKey(name)] = server
-						tmp := glue6Map[name]
-						tmp.RRs = append(tmp.RRs, rr)
-						glue6Map[name] = tmp
-
-					case *dns.SVCB:
-						imr.lgDns().Debug("Additional contains an SVCB, here we should collect the ALPN")
-						svcb := rr
-						// Ensure we have a shared AuthServer instance for this NS
-						server := imr.Cache.GetOrCreateAuthServer(name)
-						serverMap[cache.ServerKey(name)] = server
-						for _, kv := range svcb.Value {
-							if kv.Key() == dns.SVCB_ALPN {
-								if alpn, ok := kv.(*dns.SVCBAlpn); ok {
-									var transports []core.Transport
-									for _, t := range alpn.Alpn {
-										switch t {
-										case "dot":
-											transports = append(transports, core.TransportDoT)
-										case "doh":
-											transports = append(transports, core.TransportDoH)
-										case "doq":
-											transports = append(transports, core.TransportDoQ)
-										}
-									}
-									if alpn, ok := kv.(*dns.SVCBAlpn); ok {
-										server.SetAlpn(alpn.Alpn)
-										server.SetTransports(transports)
-										imr.lgDns().Debug("Found ALPN values for", "name", name, "s", alpn.Alpn)
-									}
-								}
-							}
-						}
-					default:
-					}
-				}
-
-				imr.lgDns().Debug("AuthDNSQuery: adding servers for zone to cache", "count", len(servers), "zone", zonename)
-				imr.Cache.Servers.Set(zonename, servers)
-
-				for nsname, rrset := range glue4Map {
-					if len(rrset.RRs) == 0 {
-						continue
-					}
-					rr := rrset.RRs[0]
-					imr.Cache.SetUnless(nsname, dns.TypeA, &cache.CachedRRset{
-						Name:       nsname,
-						RRtype:     dns.TypeA,
-						RRset:      &rrset,
-						Context:    cache.ContextGlue,
-						State:      cache.ValidationStateIndeterminate,
-						Expiration: cache.Now().Add(time.Duration(rr.Header().Ttl) * time.Second),
-						Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-					}, glueKeeps) // not over a live answer (glueMayReplace)
-				}
-
-				for nsname, rrset := range glue6Map {
-					if len(rrset.RRs) == 0 {
-						continue
-					}
-					rr := rrset.RRs[0]
-					imr.Cache.SetUnless(nsname, dns.TypeAAAA, &cache.CachedRRset{
-						Name:       nsname,
-						RRtype:     dns.TypeAAAA,
-						RRset:      &rrset,
-						Context:    cache.ContextGlue,
-						State:      cache.ValidationStateIndeterminate,
-						Expiration: cache.Now().Add(time.Duration(rr.Header().Ttl) * time.Second),
-						Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-					}, glueKeeps) // not over a live answer (glueMayReplace)
-				}
-
-				return nil, rcode, cache.ContextReferral, nil
-
-			case dns.RcodeNameError:
-				// this is a negative response
-				// For NXDOMAIN, verify SOA exists in authority section
-				var foundSOA bool
-				var ttl uint32
-				for _, rr := range r.Ns {
-					if rr.Header().Rrtype == dns.TypeSOA {
-						foundSOA = true
-						ttl = rr.Header().Ttl
-						break
-					}
-				}
-				if !foundSOA {
-					// Invalid NXDOMAIN response without SOA
-					continue // try next server
-				}
-				// Now we know this is an NXDOMAIN
-				imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-					Name:       qname,
-					RRtype:     qtype,
-					Rcode:      uint8(dns.RcodeNameError),
-					RRset:      nil,
-					Context:    cache.ContextNXDOMAIN,
-					Expiration: cache.Now().Add(time.Duration(ttl) * time.Second),
-					Transport:  core.TransportDo53, // AuthDNSQuery path - default to Do53
-				})
-
-				return nil, rcode, cache.ContextNXDOMAIN, nil
-			default:
-				imr.lgDns().Debug("*** AuthDNSQuery: surprising rcode", "rcode", dns.RcodeToString[rcode])
-			}
-		} else {
-			if rcode == dns.RcodeSuccess {
-				return &rrset, rcode, cache.ContextFailure, nil // no point in continuing
-			}
-			continue // go to next server
-		}
-	}
-	return &rrset, rcode, cache.ContextNoErrNoAns, fmt.Errorf("no Answers found from any auth server looking up '%s %s'", qname, dns.TypeToString[qtype])
 }
 
 // ServerAddrXportTuple represents one prioritized query candidate: a server,
@@ -944,14 +592,8 @@ type passTuple struct {
 }
 
 // anotherPassSelectedHook, when set, runs in anotherPassAfter after the pass's
-// first selection, before the target lookups are looked at again: tests end
-// or allow a lookup there.
+// first selection, before it waits: tests end or allow a lookup there.
 var anotherPassSelectedHook func()
-
-// anotherPassWaitHook, when set, runs in anotherPassAfter when its wait
-// begins, once the running target lookups are collected and no tuple is
-// usable: tests end a lookup there, so that the wait is what sees it.
-var anotherPassWaitHook func()
 
 // anotherPassAfter decides whether a pass of the query loop that ran out of
 // tuples without an answer is worth another, given the tuples it tried, and
@@ -965,18 +607,23 @@ var anotherPassWaitHook func()
 // running, whose addresses are tuples the pass never had. No tuple left at
 // all: every one it tried went into backoff, and a server without a signal
 // may have nothing else yet. It then waits, within the query's budget, until
-// an untried tuple appears: for the running lookups of the redirect targets
-// the servers' signals send a transport the query may use to
-// (targetLookupWatch), and, unless tried tuples are left, for the signals of
-// the servers that have an address and none, the two side by side
-// (awaitTargetsAndSignals). A query held to the default
+// an untried tuple appears (awaitLookups): for the running lookups of the
+// redirect targets the servers' signals send a transport the query may use
+// to (targetLookupsRunning), and, unless tried tuples are left, for the
+// signals of the servers that have an address and none, the two in one wait,
+// so that neither spends the other's time. A query held to the default
 // endpoints (withDefaultEndpoints), as a target's own address lookup is,
-// never dials a target, and waits for none. A transport
-// redirected to a target whose addresses are still being looked up goes to
-// its default endpoint, the nameserver's own address, which may not serve
-// it; once that attempt has failed, the target is the one thing left, and the
-// first strict query to a cold target used to fail although its addresses
-// came in a moment later.
+// never dials a target, and waits for none. A transport redirected to a
+// target whose addresses are still being looked up goes to its default
+// endpoint, the nameserver's own address, which may not serve it; once that
+// attempt has failed, the target is the one thing left, and the first strict
+// query to a cold target used to fail although its addresses came in a
+// moment later.
+//
+// The wait selects again each time a lookup ends, and before it first
+// waits: a target's retry mark may have run out since the first selection,
+// and a selection starts the lookup of such a target itself, which the wait
+// then takes on.
 //
 // The next pass uses the selection made here rather than selecting again:
 // selecting reserves a suspect family's probe tuple (ShouldProbe), and a
@@ -999,37 +646,11 @@ func (imr *Imr) anotherPassAfter(ctx context.Context, budget *signalWaitBudget, 
 		sel.zoneName, sel.zone, sel.tuples = imr.selectServerTuples(ctx, qname, qtype, serverMap, privacy, false, skip)
 		return len(sel.tuples) > 0
 	}
-	// Where the target lookups stand is read before the first selection,
-	// so that one ending after it shows (targetLookupWatch).
-	var watch func() (map[string]<-chan struct{}, bool)
-	if !defaultEndpointsOnly(ctx) {
-		watch = imr.targetLookupWatch(serverMap, qname, privacy)
-		watch()
-	}
 	if untried() {
 		return &sel
 	}
 	if anotherPassSelectedHook != nil {
 		anotherPassSelectedHook()
-	}
-	// The running target lookups are collected, to be waited for, and the
-	// selection made again: a target's retry mark may have run out since the
-	// last one, and a selection starts the lookup of such a target itself.
-	// It is made again for as long as a lookup has ended since the selection
-	// before, whose tuples that selection may not have seen.
-	targets := map[string]<-chan struct{}{}
-	for reselected := false; watch != nil; reselected = true {
-		running, ended := watch()
-		maps.Copy(targets, running)
-		if reselected && !ended {
-			break
-		}
-		if untried() {
-			return &sel
-		}
-	}
-	if triedLeft && len(targets) == 0 {
-		return nil
 	}
 	unsignalled := map[string]*cache.AuthServer{}
 	if !triedLeft {
@@ -1039,66 +660,17 @@ func (imr *Imr) anotherPassAfter(ctx context.Context, budget *signalWaitBudget, 
 			}
 		}
 	}
-	if len(unsignalled) == 0 && len(targets) == 0 {
-		return nil
-	}
+	targets := !defaultEndpointsOnly(ctx)
 	if budget.run(ctx, imr.strictWait(), func(wctx context.Context) bool {
-		if anotherPassWaitHook != nil {
-			anotherPassWaitHook()
-		}
-		switch {
-		case len(targets) > 0 && len(unsignalled) > 0:
-			return imr.awaitTargetsAndSignals(wctx, targets, watch, unsignalled, untried)
-		case len(targets) > 0:
-			return awaitTargetLookups(wctx, targets, watch, untried)
-		default:
-			return imr.awaitTransportSignalsUntil(wctx, unsignalled, transportQueryReasonNoUsableTransport, untried)
-		}
+		signals := imr.startSignalWaits(wctx, unsignalled, transportQueryReasonNoUsableTransport)
+		return imr.awaitLookups(wctx, func() bool {
+			busy := signals.running()
+			return (targets && imr.targetLookupsRunning(serverMap, qname, privacy)) || busy
+		}, untried)
 	}) {
 		return &sel
 	}
 	return nil
-}
-
-// awaitTargetsAndSignals waits for the target lookups in targets
-// (awaitTargetLookups) and the signals of the servers in unsignalled
-// (awaitTransportSignalsUntil) side by side, both within ctx, so that neither
-// spends the other's time: a target lookup that runs to its own deadline
-// would otherwise leave a signal wait made after it no time at all, and a
-// signal lookup it starts would never be waited for. The first wait that
-// ready says yes to ends the other. ready is asked by one wait at a time, and
-// once it has said yes it is not asked again: the selection it made stands.
-func (imr *Imr) awaitTargetsAndSignals(ctx context.Context, targets map[string]<-chan struct{}, watch func() (map[string]<-chan struct{}, bool), unsignalled map[string]*cache.AuthServer, ready func() bool) bool {
-	var mu sync.Mutex
-	found := false
-	readyOnce := func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		if !found {
-			found = ready()
-		}
-		return found
-	}
-	wctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		if awaitTargetLookups(wctx, targets, watch, readyOnce) {
-			cancel()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		if imr.awaitTransportSignalsUntil(wctx, unsignalled, transportQueryReasonNoUsableTransport, readyOnce) {
-			cancel()
-		}
-	}()
-	wg.Wait()
-	mu.Lock()
-	defer mu.Unlock()
-	return found
 }
 
 // attemptSelection is what selection decided for an attempt, which tryServer
@@ -1374,10 +946,10 @@ func candidateTransports(server *cache.AuthServer, qname string, privacy edns0.P
 		return []core.Transport{core.TransportDo53}
 	}
 
-	// Read under the server's lock: the transport-signal lookups write these
-	// in the background while queries read them.
-	transports, weights := server.GetTransportSignal()
-	pool := transportPool(transports, weights, privacy)
+	// One snapshot: the transport-signal lookups replace the signal in the
+	// background while queries read it.
+	sig := server.Signal()
+	pool := transportPool(sig.Transports, sig.Weights, privacy)
 
 	if len(pool) == 0 {
 		if privacy == edns0.PrivacyStrict {
@@ -1700,13 +1272,14 @@ func (imr *Imr) IterativeDNSQuery(ctx context.Context, qname string, qtype uint1
 // zone (referralLeavesZone). With serversZone "", as from IterativeDNSQuery,
 // it is found from the servers when the lookup starts (zoneOfServers).
 func (imr *Imr) IterativeDNSQueryInZone(ctx context.Context, qname string, qtype uint16, serverMap map[string]*cache.AuthServer, serversZone string, force bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
+	ctx = context.WithValue(ctx, walkCallerKey{}, ctx) // walkLeg
 	return imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, serversZone, force, make(map[string]bool), privacy)
 }
 
 // zoneOfServers returns the zone serverMap serves, for a caller that did not
 // say: the closest zone at or above the closest known zone for the question
 // whose cached server map holds every server in serverMap. The closest known
-// zone alone is not enough. ServersFor hands out the root's servers for a zone
+// zone alone is not enough. Fetch hands the walk the root's servers for a zone
 // cut whose map is empty, and judged against that cut the root's referral
 // towards it would look lame. With no such zone the result is "", and
 // referralLeavesZone then follows every referral, as before #829.
@@ -1778,92 +1351,25 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 		lg.Printf("IterativeDNSQuery: servers for %q: %+v", qname, servernames)
 	}
 
+	// The cache, unless forced past it (classifyHit). A denial returns no
+	// RRset: its RRset is the SOA that proves it, and every caller tests the
+	// RRset first, so a cached NODATA once came back with the zone's SOA in
+	// the answer section (#518). The caller reads the proof from the cache.
 	if !force {
 		crrset := imr.Cache.Get(qname, qtype)
-		if crrset != nil {
-			// Only use cached answer if it's a direct answer or negative response.
-			// Don't use referrals, glue, hints, priming, or failures - issue a direct query instead
-			// to get DNSSEC signatures and upgrade the quality of the data.
-			switch crrset.Context {
-			case cache.ContextAnswer, cache.ContextNoErrNoAns, cache.ContextNXDOMAIN:
-				// These are direct answers or negative responses - safe to use
-				// Strict privacy: cached data that arrived over an
-				// unencrypted transport is not usable, so re-query. An
-				// opportunistic client accepted cleartext, so it keeps the
-				// cache hit rather than paying for a re-query it did not ask
-				// for.
-				if privacy == edns0.PrivacyStrict && !core.IsEncryptedTransport(crrset.Transport) {
-					if imr.Debug {
-						lg.Printf("IterativeDNSQuery: strict privacy requested but cached data for %s %s came over unencrypted transport (%s), skipping cache", qname, dns.TypeToString[qtype], core.TransportToString[crrset.Transport])
-					}
-					crrset = nil // Force query over encrypted transport
-				} else {
-					if imr.Debug {
-						lg.Printf("IterativeDNSQuery: found answer to <%s, %s> in cache (result=%s)", qname, dns.TypeToString[qtype], cache.CacheContextToString[crrset.Context])
-					}
-					// A NEGATIVE entry's RRset is the SOA that PROVES the
-					// denial, not an answer to the question. Returning it as
-					// the answer RRset is how a cached NODATA came back with
-					// the zone apex SOA in the ANSWER section, under a qname
-					// that SOA does not even own: every caller tests the
-					// RRset first (ProcessAuthDNSResponse: `if rrset != nil {
-					// m.Answer = rrset.RRs }`) and never reaches the context
-					// switch that would have called serveNegativeResponse and
-					// put the SOA in AUTHORITY where it belongs.
-					//
-					// The cold resolution was correct and every cache hit
-					// afterwards was wrong, which is the signature of a defect
-					// on this path rather than in the negative proof itself.
-					//
-					// The context is what carries the meaning of a negative
-					// entry; the caller re-reads the proof from the cache
-					// through serveNegativeResponse, which also restores the
-					// AD bit from the entry's validation state.
-					if crrset.Context == cache.ContextNoErrNoAns || crrset.Context == cache.ContextNXDOMAIN {
-						return nil, int(crrset.Rcode), crrset.Context, crrset.Transport, nil
-					}
-					return crrset.RRset, int(crrset.Rcode), crrset.Context, crrset.Transport, nil
-				}
-			case cache.ContextReferral, cache.ContextGlue, cache.ContextHint:
-				// Indirect contexts. By default re-query to upgrade
-				// quality (get DNSSEC signatures). With the
-				// UpgradeIndirectCacheHits=false toggle, return the
-				// cached data if it matches qtype.
-				if !imr.upgradeIndirectCacheHits() && crrset.RRset != nil && crrset.RRset.RRtype == qtype {
-					if privacy == edns0.PrivacyStrict && !core.IsEncryptedTransport(crrset.Transport) {
-						// Strict privacy still wins -- need encrypted transport
-						crrset = nil
-					} else {
-						if imr.Debug {
-							lg.Printf("IterativeDNSQuery: returning cached indirect data for <%s, %s> (UpgradeIndirectCacheHits=false, context=%s)", qname, dns.TypeToString[qtype], cache.CacheContextToString[crrset.Context])
-						}
-						return crrset.RRset, int(crrset.Rcode), crrset.Context, crrset.Transport, nil
-					}
-				} else if imr.Debug {
-					lg.Printf("IterativeDNSQuery: found <%s, %s> in cache with context=%s, but issuing direct query to upgrade quality and get DNSSEC signatures", qname, dns.TypeToString[qtype], cache.CacheContextToString[crrset.Context])
-				}
-				// Fall through to issue query
-			case cache.ContextPriming, cache.ContextFailure:
-				if imr.Debug {
-					lg.Printf("IterativeDNSQuery: found <%s, %s> in cache with context=%s, issuing direct query", qname, dns.TypeToString[qtype], cache.CacheContextToString[crrset.Context])
-				}
-				// Fall through to issue query
-			default:
-				// Unknown context - be safe and issue query
-				if imr.Debug {
-					lg.Printf("IterativeDNSQuery: found <%s, %s> in cache with unknown context=%s, issuing query", qname, dns.TypeToString[qtype], cache.CacheContextToString[crrset.Context])
-				}
-				// Fall through to issue query
-			}
-		} else {
-			if imr.Debug {
-				lg.Printf("IterativeDNSQuery: answer to <%s, %s> not present in cache", qname, dns.TypeToString[qtype])
-			}
+		kind := imr.classifyHit(crrset, qtype, privacy)
+		if imr.Debug && crrset != nil {
+			lg.Printf("IterativeDNSQuery: <%s, %s> in cache: context=%s transport=%s: %s", qname, dns.TypeToString[qtype],
+				cache.CacheContextToString[crrset.Context], core.TransportToString[crrset.Transport], hitKindToString[kind])
 		}
-	} else {
-		if imr.Debug {
-			lg.Printf("IterativeDNSQuery: forcing re-query of <%s, %s>, bypassing cache", qname, dns.TypeToString[qtype])
+		switch kind {
+		case hitDenial:
+			return nil, int(crrset.Rcode), crrset.Context, crrset.Transport, nil
+		case hitAnswer, hitIndirect:
+			return crrset.RRset, int(crrset.Rcode), crrset.Context, crrset.Transport, nil
 		}
+	} else if imr.Debug {
+		lg.Printf("IterativeDNSQuery: forcing re-query of <%s, %s>, bypassing cache", qname, dns.TypeToString[qtype])
 	}
 
 	// qname is a CNAME we hold: follow it from the cache rather than asking
@@ -1904,10 +1410,13 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 	if fz := imr.forwardZoneForQuestion(qname, qtype); fz != nil {
 		return imr.forwardQuery(ctx, qname, qtype, fz, force, privacy)
 	}
-	// A caller that found the question forwarded sent it with no servers. A
-	// reload that has removed the forward since leaves it to be iterated after
-	// all, from the closest cached zone cut, as it would be if asked now: with
-	// no servers, the walk below would have nothing to try.
+	// No servers: the question starts from the closest cached zone cut that
+	// holds it, with that zone's servers, which may have no address yet
+	// (walkGluelessZone). imrQuery and Responder send every question so, and a
+	// referral to a zone whose servers have no address yet arrives so. A
+	// question a caller found forwarded comes with none too, and a reload
+	// that has removed the forward since leaves it to be iterated after all,
+	// as it would be if asked now.
 	if len(serverMap) == 0 {
 		serversZone, serverMap, _ = imr.Cache.FindClosestKnownZoneFor(qname, qtype)
 	}
@@ -1923,7 +1432,140 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 	// probes, the original question and the referrals they follow each walk
 	// a set of servers (askServers), and all of them wait within it.
 	ctx, _ = signalWaitBudgetFor(ctx)
+	if len(serverMap) == 0 {
+		return imr.walkGluelessZone(ctx, qname, qtype, serversZone, force, visitedZones, privacy)
+	}
 	return imr.resolveMinimised(ctx, qname, qtype, serverMap, serversZone, force, visitedZones, privacy)
+}
+
+// errNoServerAddress is a walk that met a zone none of whose nameservers got
+// an address (walkGluelessZone).
+var errNoServerAddress = errors.New("no nameserver address")
+
+// walkGluelessZone walks zone, which has no server with an address yet: a
+// zone met through a glueless delegation, or the closest cached cut of a
+// question. It looks the nameservers up at once, one lookup per name
+// (nsLookup): a name whose lookup is already running, typically started by the
+// referral that brought the walk here, is joined rather than looked up a
+// second time, and a name whose shared server already has addresses needs no
+// lookup at all. A lookup goes on when the walk stops waiting, and stores what
+// it finds in the zone's map.
+//
+// Each time a nameserver gets an address, the zone is walked with every server
+// that has one so far, until a walk ends in data or a denial. Each such walk
+// is one the walk's caller would start then (walkLeg): it has a query budget
+// of its own and its own record of the referrals it follows. The wait for the
+// addresses counts against no query budget, only against the caller's
+// deadline. imrQuery and Responder did this in loops of their own, for the
+// first glueless cut only, when the walk returned its referral to them.
+func (imr *Imr) walkGluelessZone(ctx context.Context, qname string, qtype uint16, zone string, force bool, visitedZones map[string]bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
+	nsrrset := imr.Cache.Get(zone, dns.TypeNS)
+	if nsrrset == nil || nsrrset.RRset == nil {
+		return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, fmt.Errorf("no nameservers for zone %q", zone)
+	}
+	wait := walkCaller(ctx)
+	// Each nameserver's shared server is sent here once its lookup has ended
+	// (or at once, if it needs none). Buffered for all of them, so a sender
+	// never blocks on a walk that has stopped waiting.
+	resolved := make(chan *cache.AuthServer, len(nsrrset.RRset.RRs))
+	want := 0
+	for _, rr := range nsrrset.RRset.RRs {
+		ns, ok := rr.(*dns.NS)
+		if !ok {
+			continue
+		}
+		want++
+		srv := imr.Cache.GetOrCreateAuthServer(ns.Ns)
+		if len(srv.GetAddrs()) > 0 {
+			resolved <- srv
+			continue
+		}
+		go func(done <-chan struct{}) {
+			select {
+			case <-done:
+				resolved <- srv
+			case <-wait.Done():
+			}
+		}(imr.nsLookup(ctx, ns.Ns, zone))
+	}
+
+	servers := map[string]*cache.AuthServer{}
+	var firstErr, privacyErr error
+	for ; want > 0; want-- {
+		var srv *cache.AuthServer
+		select {
+		case srv = <-resolved:
+		case <-wait.Done():
+			return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, wait.Err()
+		}
+		if len(srv.GetAddrs()) == 0 {
+			continue
+		}
+		servers[cache.ServerKey(srv.Name)] = srv
+		// The zone's cached map gets it too: the walk's is a copy (#682).
+		imr.storeZoneServers(zone, servers)
+		leg, cancel := imr.walkLeg(ctx)
+		rrset, rcode, cctx, transport, err := imr.resolveMinimised(leg, qname, qtype, maps.Clone(servers), zone, force, maps.Clone(visitedZones), privacy)
+		cancel()
+		if err == nil && (rrset != nil || rcode == dns.RcodeNameError || cctx == cache.ContextNXDOMAIN || cctx == cache.ContextNoErrNoAns) {
+			return rrset, rcode, cctx, transport, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		// A strict-privacy dead end is the reason the walk failed if no
+		// later server answers: Responder answers it with its EDE.
+		if errors.Is(err, ErrPrivacyUnavailable) {
+			privacyErr = err
+		}
+	}
+	switch {
+	case privacyErr != nil:
+		firstErr = privacyErr
+	case firstErr == nil:
+		firstErr = fmt.Errorf("zone %q: %w that answers %s %s", zone, errNoServerAddress, qname, dns.TypeToString[qtype])
+	}
+	return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, firstErr
+}
+
+// walkCallerKey carries, on a walk's context, the context the walk was started
+// with (IterativeDNSQueryInZone).
+type walkCallerKey struct{}
+
+// callerBound has the values of one context and the deadline and cancellation
+// of another.
+type callerBound struct {
+	context.Context
+	values context.Context
+}
+
+func (c callerBound) Value(key any) any { return c.values.Value(key) }
+
+// walkCaller is ctx with the deadline and cancellation of the context its walk
+// was started with, rather than the walk's query budget.
+func walkCaller(ctx context.Context) context.Context {
+	if caller, ok := ctx.Value(walkCallerKey{}).(context.Context); ok {
+		return callerBound{caller, ctx}
+	}
+	return ctx
+}
+
+// walkLeg is the context of one walk of a glueless zone (walkGluelessZone):
+// ctx's values, with the query budget and the signal-wait budget a walk the
+// caller started now would get. A Responder walk's caller has no deadline, so
+// the leg's budget is its own, as each step of Responder's loop had; imrQuery's
+// legs stay within the budget of the request.
+func (imr *Imr) walkLeg(ctx context.Context) (context.Context, context.CancelFunc) {
+	caller, ok := ctx.Value(walkCallerKey{}).(context.Context)
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	b, _ := caller.Value(signalWaitBudgetKey{}).(*signalWaitBudget)
+	leg, _ := signalWaitBudgetFor(context.WithValue(callerBound{caller, ctx}, signalWaitBudgetKey{}, b))
+	if budget := imr.Tuning.QueryBudget; budget > 0 {
+		return context.WithTimeout(leg, budget)
+	}
+	return context.WithCancel(leg)
 }
 
 // walkErr wraps the underlying error with the diagnostic state of the
@@ -2009,18 +1651,18 @@ type svcbSignalSet struct {
 	rrs   []dns.RR
 	via   string
 	path  []cache.SignalHop
-	// awaitsLookup records that installing the set ignored a record with a
-	// target whose path was not decided, or that its alias path ran into a
-	// target the Additional section did not hold: the verifying lookup may
-	// give either.
+	// awaitsLookup records that the set's alias path ran into a target the
+	// Additional section did not hold (decideAdditionalPath): the verifying
+	// lookup follows the alias. installSVCBSignal reports it, with the
+	// redirects it ignored on an undecided path (signalInstall.needsVerify).
 	awaitsLookup bool
 	// final is the set an AliasMode record leads to, at the end of path,
 	// when it was read (decideAdditionalPath, followLookupAlias). It is what
 	// the alias delegates the signal to.
 	final *svcbSignalSet
-	// hop is the lookup of the hop followLookupAlias stopped at, the cache
-	// not holding it, when that lookup is in flight.
-	hop *hopWait
+	// hop is the hop followLookupAlias stopped at, the cache not holding
+	// it, when its lookup is in flight.
+	hop string
 }
 
 // add collects one SVCB of the set's RRset. All three paths a signal arrives
@@ -2268,13 +1910,6 @@ func portsFromOOTSRecord(raw map[string]uint8, port uint16) map[core.Transport]u
 	return out
 }
 
-// combineOOTSRecords is combineOOTSEndpoints without the targets: the raw
-// weights and the ports.
-func combineOOTSRecords(recs []ootsRecord) (map[string]uint8, map[core.Transport]uint16) {
-	raw, ports, _ := combineOOTSEndpoints(recs)
-	return raw, ports
-}
-
 // combineOOTSEndpoints merges one server's records into one signal: the raw
 // weights they name, and the ports and targets of the endpoints their port
 // keys and TargetNames assign. A transport named in several records takes its
@@ -2366,17 +2001,27 @@ func (imr *Imr) collectSVCBSignal(pending map[string]*svcbSignalSet, serverName 
 	set.add(rr)
 }
 
+// signalInstall is what installing one server's SVCB signal came to.
+type signalInstall struct {
+	installed bool // a signal was installed
+	oots      bool // the set had oots records
+	// needsVerify says the set waits for the verifying lookup: its alias
+	// path ran into a hop the Additional section did not hold
+	// (decideAdditionalPath), or a record with a target was ignored while its
+	// path was undecided (honouredRecords). The lookup may give either.
+	needsVerify bool
+}
+
 // installSVCBSignal installs one server's collected SVCB signal, which
 // replaces the whole previous signal, ports included: the combined oots
 // records, or the combined ALPN-only records when no record carried oots. A
-// set that held an AliasMode record installs nothing. It reports whether a
-// signal was installed and whether the set had oots records. guard says,
-// under the server's lock, whether the signal may replace the one the server
-// holds (cache.AuthServer.SetTransportSignalIf). Promotion and the follow-up
-// lookups are the caller's.
-func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, guard signalGuard) (installed, oots bool) {
+// set that held an AliasMode record installs the signal the alias leads to,
+// or nothing. guard says, under the server's lock, whether the signal may
+// replace the one the server holds (cache.AuthServer.InstallSignal).
+// Promotion and the follow-up lookups are the caller's.
+func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, guard signalGuard) signalInstall {
 	if server == nil || set == nil {
-		return false, false
+		return signalInstall{}
 	}
 	pathState := cache.SignalStateString(cache.SignalPathState(set.path))
 	pathText := cache.FormatSignalPath(set.path)
@@ -2387,48 +2032,56 @@ func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, 
 		if set.final != nil && !set.final.alias {
 			imr.lgDns().Debug("SVCB signal through an AliasMode record", "servername", server.Name,
 				"via", set.via, "state", pathState, "path", pathText)
-			installed, oots = imr.installSVCBSignal(server, set.final, guard)
-			if set.final.awaitsLookup {
-				set.awaitsLookup = true
-			}
-			return installed, oots
+			res := imr.installSVCBSignal(server, set.final, guard)
+			res.needsVerify = res.needsVerify || set.awaitsLookup
+			return res
 		}
 		imr.lgDns().Debug("SVCB signal ignored: the RRset holds an AliasMode record that leads to no signal", "servername", server.Name,
 			"via", set.via, "state", pathState, "path", pathText)
-		return false, false
+		return signalInstall{needsVerify: set.awaitsLookup}
 	}
-	recs := imr.honouredRecords(server, set, set.recs)
-	alpnRecs := imr.honouredRecords(server, set, set.alpn)
-	if len(recs) > 0 {
+	recs, undecided := imr.honouredRecords(server, set, set.recs)
+	alpnRecs, alpnUndecided := imr.honouredRecords(server, set, set.alpn)
+	res := signalInstall{needsVerify: set.awaitsLookup || undecided || alpnUndecided}
+	var spec cache.SignalSpec
+	var ok bool
+	switch {
+	case len(recs) > 0:
 		raw, ports, targets := combineOOTSEndpoints(recs)
 		imr.lgDns().Debug("SVCB oots for", "servername", server.Name, "value", MarshalTransport(raw), "ports", ports,
 			"targets", targets, "via", set.via, "state", pathState, "path", pathText)
-		return installTransportMap(server, raw, ports, targets, set.via, set.pathCopy(), guard), true
-	}
-	if len(alpnRecs) > 0 {
+		spec, ok = ootsSignal(raw)
+		spec.Ports, spec.Targets = ports, targets
+		res.oots = true
+	case len(alpnRecs) > 0:
 		_, ports, targets := combineOOTSEndpoints(alpnRecs)
 		order := alpnOrder(alpnRecs)
 		imr.lgDns().Debug("SVCB ALPN for", "servername", server.Name, "alpn", strings.Join(order, ","), "ports", ports,
 			"targets", targets, "via", set.via, "state", pathState, "path", pathText)
-		return installAlpnSignal(server, order, ports, targets, set.via, set.pathCopy(), guard), false
+		spec, ok = alpnSignal(order)
+		spec.Ports, spec.Targets = ports, targets
+	default:
+		return res
 	}
-	return false, false
+	spec.Via, spec.Path = set.via, set.path
+	res.installed = ok && server.InstallSignal(guard, cache.BuildSignal(spec))
+	return res
 }
 
 // applySVCBSignalSet installs one server's SVCB signal from an Additional
 // section. After an oots signal it promotes the server to opportunistic and
 // repeats the observation lookups.
 func (imr *Imr) applySVCBSignalSet(ctx context.Context, server *cache.AuthServer, set *svcbSignalSet) {
-	installed, oots := imr.installSVCBSignal(server, set, notConfigured)
-	if set != nil && set.awaitsLookup && server != nil {
+	res := imr.installSVCBSignal(server, set, notConfigured)
+	if res.needsVerify {
 		if owner := transportOwnerForNS(server.Name); owner != "" {
 			imr.maybeQueryTransportSignal(ctx, owner, transportQueryReasonVerify)
 		}
 	}
-	if !oots {
+	if !res.oots {
 		return
 	}
-	if installed {
+	if res.installed {
 		server.PromoteConnMode(cache.ConnModeOpportunistic)
 	}
 	if owner := transportOwnerForNS(server.Name); owner != "" {
@@ -2454,7 +2107,7 @@ func (imr *Imr) parseTSYNCTransportSignal(rr *dns.PrivateRR, serverName string, 
 
 	val := strings.TrimPrefix(ts.Transports, "transport=")
 	imr.lgDns().Debug("TSYNC transport value for", "servername", serverName, "value", val)
-	if imr.applyTransportSignalToServer(server, val) {
+	if imr.installTransportString(server, val, notConfigured) {
 		server.PromoteConnMode(cache.ConnModeOpportunistic)
 	}
 	if owner := transportOwnerForNS(serverName); owner != "" {
@@ -2697,7 +2350,6 @@ func (imr *Imr) ParseAdditionalForNSAddrs(ctx context.Context, src string, nsrrs
 			"adding", len(serverMap),
 			"zone", zonename)
 	}
-	// rrcache.Servers.Set(zonename, servers)
 	imr.Cache.AddServers(zonename, serverMap)
 
 	if imr.Debug {
@@ -3048,118 +2700,75 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	return r, rtt, eff, ep, nil
 }
 
-// applyTransportSignalToServer parses a received transport string (the
-// transport= value of a TSYNC) and applies it to the given server. Only signal
-// tokens count (core.ParseReceivedTransportString); a string naming none of
-// them is not applied. Returns true if at least one transport entry was
-// applied.
-func (imr *Imr) applyTransportSignalToServer(server *cache.AuthServer, s string) bool {
-	return imr.installTransportString(server, s, notConfigured)
-}
-
-// installTransportString is applyTransportSignalToServer under guard
-// (installTransportMap).
+// installTransportString installs a received transport string, the
+// transport= value of a TSYNC, on server under guard, as an oots signal
+// (ootsSignal). A string that does not parse, or names no signal token, is
+// not installed. It reports whether the signal was installed.
 func (imr *Imr) installTransportString(server *cache.AuthServer, s string, guard signalGuard) bool {
 	if server == nil || s == "" {
 		return false
 	}
 	kvMap, err := core.ParseReceivedTransportString(s)
 	if err != nil {
-		imr.lgDns().Debug("applyTransportSignalToServer: invalid transport string for :", "name", server.Name, "s", s, "q", err)
+		imr.lgDns().Debug("installTransportString: invalid transport string for :", "name", server.Name, "s", s, "q", err)
 		return false
 	}
-	return installTransportMap(server, kvMap, nil, nil, "", nil, guard)
+	spec, ok := ootsSignal(kvMap)
+	return ok && server.InstallSignal(guard, cache.BuildSignal(spec))
 }
 
-// applyTransportMapToServer installs a decoded weight map on server, keeping
-// all weights (including do53). The do53 share and the per-query transport
-// pick are computed later, at selection time, by candidateTransports — this
-// just records the decoded weights and the set of transports (any order).
+// ootsSignal decodes received oots weights, token to weight, as the signal
+// cache.BuildSignal builds: the weights it names, which selection reads with
+// the absence defaults (do53 100, the others 0), and the signal as received
+// beside them, so that the stats show what the server said rather than what
+// the defaults made of it.
 //
-// kvMap is the signal as received: only the transports it names. The absence
-// defaults (do53 100, the others 0) are applied here, to a copy, for
-// selection; the signal itself is kept beside the weights, so that the stats
-// can show what the server said rather than what the defaults made of it.
+// Every oots and TSYNC path decodes through here, so the signal-token filter
+// is applied here too, whatever the caller did: a key that is not a signal
+// token (core.IsSignalToken) is dropped before it can be mapped by
+// core.StringToTransport, whose operator aliases (do53-tcp, DoT, ...) are not
+// tokens a server sends. ok is false when no signal token is left: that is no
+// signal, not one that gets the absence defaults.
 //
-// Every oots and TSYNC path reaches selection through here, so the
-// signal-token filter is applied here too, whatever the caller did: a key that
-// is not a signal token (core.IsSignalToken) is dropped before it can be mapped
-// by core.StringToTransport, whose operator aliases (do53-tcp, DoT, ...) are
-// not tokens a server sends. A map with no signal token left is not applied:
-// it is no signal, not one that gets the absence defaults. The ALPN fallback
-// does not come through here; applyAlpnSignalToServer applies the same filter
-// itself.
-//
-// The do53 shorthand is expanded into udp and tcp (core.ExpandDo53Shorthand)
-// before the signal is recorded, so the stats show what it means. udp maps to
-// TransportDo53 and tcp to TransportDo53TCP. The tcp weight is kept, but
-// TransportDo53TCP is not entered among the transports selection draws from
+// The do53 shorthand is expanded into udp and tcp (core.ExpandDo53Shorthand),
+// so the stats show what it means. udp maps to TransportDo53 and tcp to
+// TransportDo53TCP. The tcp weight is kept, but TransportDo53TCP is not
+// entered among the transports selection draws from
 // (core.SelectableTransport): the weight caps optional TCP, and tdns chooses
 // none.
-func applyTransportMapToServer(server *cache.AuthServer, kvMap map[string]uint8) bool {
-	return applyTransportMapWithPorts(server, kvMap, nil)
-}
-
-// applyTransportMapWithPorts is applyTransportMapToServer with the ports the
-// oots rule assigned. A nil or empty ports map clears any port the previous
-// signal had stored: the new signal replaces the whole set.
-func applyTransportMapWithPorts(server *cache.AuthServer, kvMap map[string]uint8, ports map[core.Transport]uint16) bool {
-	return installTransportMap(server, kvMap, ports, nil, "", nil, notConfigured)
-}
-
-// installTransportMap is applyTransportMapWithPorts for a signal read from an
-// SVCB RRset, with the targets its validated records assigned, where it
-// arrived and the validation state of its path, which are stored with it
-// (ReceivedSignal.Targets, ReceivedSignal.Via, ReceivedSignal.Path). It
-// installs only where guard, called under the server's lock with the signal
-// the server holds, allows it, and reports whether it did.
-func installTransportMap(server *cache.AuthServer, kvMap map[string]uint8, ports map[core.Transport]uint16, targets map[core.Transport]string,
-	via string, path []cache.SignalHop, guard signalGuard) bool {
-	if server == nil || kvMap == nil {
-		return false
-	}
-	named := core.FilterSignalTokens(kvMap)
-	if len(named) == 0 {
-		return false
-	}
+func ootsSignal(raw map[string]uint8) (spec cache.SignalSpec, ok bool) {
+	named := core.FilterSignalTokens(raw)
 	core.ExpandDo53Shorthand(named)
-	received := &cache.ReceivedSignal{Source: "oots", Weights: map[core.Transport]uint8{}, Ports: cache.DialPorts(ports), Targets: targets,
-		Via: via, Path: path}
+	spec = cache.SignalSpec{Source: "oots", Weights: map[core.Transport]uint8{}}
 	for k, v := range named {
 		if t, err := core.StringToTransport(k); err == nil {
-			received.Weights[t] = v
+			spec.Weights[t] = v
 		}
 	}
-	full := maps.Clone(named)
-	core.ApplyTransportDefaults(full)
-	weights, transports, alpnOrder := signalSelection(full)
-	if len(weights) == 0 {
-		return false
-	}
-	return server.SetTransportSignalIf(guard, transports, alpnOrder, weights, received)
+	return spec, len(spec.Weights) > 0
 }
 
-// signalSelection maps a signal's weights, the do53 shorthand expanded, to
-// what a server holds for selection: the weight of each transport, and the
-// transports selection may choose with their names, in transport order. A
-// transport selection does not choose on its own (core.SelectableTransport)
-// keeps its weight but is not entered among the transports.
-func signalSelection(m map[string]uint8) (map[core.Transport]uint8, []core.Transport, []string) {
-	weights := make(map[core.Transport]uint8, len(m))
-	for k, v := range m {
-		t, err := core.StringToTransport(k)
-		if err != nil {
-			continue
+// alpnSignal decodes a received ALPN list, the tokens in the order the
+// server gave them, as the signal cache.BuildSignal builds. A received ALPN
+// list is a received signal too, so only signal tokens count
+// (core.IsSignalToken, after lower-casing): an `alpn=do53-tcp` or `alpn=h2`
+// gives nothing through core.StringToTransport's operator aliases. Each token
+// listed weighs 100, and do53 is the shorthand for udp and tcp, as in oots.
+// ok is false when no token is left.
+func alpnSignal(tokens []string) (spec cache.SignalSpec, ok bool) {
+	spec = cache.SignalSpec{Source: "alpn"}
+	for _, tok := range tokens {
+		k := strings.ToLower(strings.TrimSpace(tok))
+		switch {
+		case !core.IsSignalToken(k):
+		case k == "do53":
+			spec.List = append(spec.List, core.TransportDo53, core.TransportDo53TCP)
+		default:
+			t, _ := core.StringToTransport(k)
+			spec.List = append(spec.List, t)
 		}
-		weights[t] = v
 	}
-	transports := slices.Sorted(maps.Keys(weights))
-	transports = slices.DeleteFunc(transports, func(t core.Transport) bool { return !core.SelectableTransport(t) })
-	names := make([]string, 0, len(transports))
-	for _, t := range transports {
-		names = append(names, core.TransportToString[t])
-	}
-	return weights, transports, names
+	return spec, len(spec.List) > 0
 }
 
 func transportOwnerForNS(nsname string) string {
@@ -3169,65 +2778,6 @@ func transportOwnerForNS(nsname string) string {
 	}
 	base = strings.TrimSuffix(base, ".")
 	return dns.Fqdn("_dns." + base)
-}
-
-// applyAlpnSignalToServer applies 100-weight transports from a comma-separated
-// ALPN list to a specific server pointer.
-func applyAlpnSignalToServer(server *cache.AuthServer, alpnCSV string) bool {
-	return applyAlpnSignalWithPorts(server, strings.Split(alpnCSV, ","), nil)
-}
-
-// applyAlpnSignalWithPorts is applyAlpnSignalToServer for a list already
-// split, with the ports the ALPN records assigned. A received ALPN list is a
-// received signal too, so only signal tokens count (core.IsSignalToken, after
-// lower-casing): an `alpn=do53-tcp` or `alpn=h2` installs nothing through
-// core.StringToTransport's operator aliases. Each token listed weighs 100, and
-// do53 is the shorthand for udp and tcp, as in oots. It reports whether a
-// signal was applied.
-func applyAlpnSignalWithPorts(server *cache.AuthServer, tokens []string, ports map[core.Transport]uint16) bool {
-	return installAlpnSignal(server, tokens, ports, nil, "", nil, notConfigured)
-}
-
-// installAlpnSignal is applyAlpnSignalWithPorts with the targets, where the
-// signal arrived and the validation state of its path, as installTransportMap
-// stores them, under guard as installTransportMap installs.
-func installAlpnSignal(server *cache.AuthServer, tokens []string, ports map[core.Transport]uint16, targets map[core.Transport]string,
-	via string, path []cache.SignalHop, guard signalGuard) bool {
-	if server == nil {
-		return false
-	}
-	// The list's order is kept: it is the order the server gave.
-	weights := map[core.Transport]uint8{}
-	var transports []core.Transport
-	var order []string
-	add := func(tok string) {
-		t, err := core.StringToTransport(tok)
-		if _, dup := weights[t]; err != nil || dup {
-			return
-		}
-		weights[t] = 100
-		if core.SelectableTransport(t) {
-			transports = append(transports, t)
-			order = append(order, core.TransportToString[t])
-		}
-	}
-	for _, tok := range tokens {
-		k := strings.ToLower(strings.TrimSpace(tok))
-		switch {
-		case !core.IsSignalToken(k):
-		case k == "do53":
-			add("udp")
-			add("tcp")
-		default:
-			add(k)
-		}
-	}
-	if len(weights) == 0 {
-		return false
-	}
-	received := &cache.ReceivedSignal{Source: "alpn", Weights: maps.Clone(weights), Ports: cache.DialPorts(ports),
-		Targets: targets, Via: via, Path: path}
-	return server.SetTransportSignalIf(guard, transports, order, weights, received)
 }
 
 // parseTransportForServerFromAdditional looks for a transport signal for the specific server in the Additional section.
@@ -3278,7 +2828,7 @@ func (imr *Imr) parseTransportForServerFromAdditional(ctx context.Context, serve
 				if ts.Transports != "" {
 					val := strings.TrimPrefix(ts.Transports, "transport=")
 					imr.lgDns().Debug("parseTransportForServerFromAdditional: parsing TSYNC transport value", "value", val)
-					if imr.applyTransportSignalToServer(server, val) {
+					if imr.installTransportString(server, val, notConfigured) {
 						server.PromoteConnMode(cache.ConnModeOpportunistic)
 					}
 					if owner := transportOwnerForNS(server.Name); owner != "" {
@@ -3293,23 +2843,6 @@ func (imr *Imr) parseTransportForServerFromAdditional(ctx context.Context, serve
 	imr.applySVCBSignalSet(ctx, server, set)
 }
 
-// applyTransportRRsetFromAnswer applies the transport signal rrset, an answer
-// for qname (_dns.<nameserver>), to that nameserver's servers in the cache's
-// zone server maps. also names servers to apply it to besides those: a
-// server a query holds that is in none of them yet
-// (applyCachedTransportSignal).
-func (imr *Imr) applyTransportRRsetFromAnswer(qname string, rrset *core.RRset, vstate cache.ValidationState, also ...*cache.AuthServer) {
-	imr.applyTransportRRsetWalk(aliasWalk{}, qname, rrset, vstate, also...)
-}
-
-// applyTransportRRsetWalk is applyTransportRRsetFromAnswer, with walk for how
-// an AliasMode record in rrset is followed (followLookupAlias). The signal
-// replaces whatever each server holds, except a stub's configured transports
-// (notConfigured).
-func (imr *Imr) applyTransportRRsetWalk(walk aliasWalk, qname string, rrset *core.RRset, vstate cache.ValidationState, also ...*cache.AuthServer) {
-	imr.installTransportRRset(walk, qname, rrset, vstate, notConfigured, also...)
-}
-
 // rrsetInstall is what installTransportRRset found the signal RRset to lead
 // to.
 type rrsetInstall struct {
@@ -3317,14 +2850,18 @@ type rrsetInstall struct {
 	// RRset its alias path ends at. Each server took it, or kept what it held
 	// where the guard said so.
 	signal bool
-	// hop is the lookup of the alias hop the RRset's path stopped at, when
-	// one is in flight: once it ends, the alias may lead to a signal.
-	hop *hopWait
+	// hop is the alias hop the RRset's path stopped at, when its lookup is
+	// in flight: once it ends, the alias may lead to a signal.
+	hop string
 }
 
 // installTransportRRset installs the transport signal rrset, an answer for
 // qname (_dns.<nameserver>), on that nameserver's servers in the cache's zone
-// server maps and on those of also, under guard (installSVCBSignal). With
+// server maps and on those of also: a server a query holds that is in none of
+// them yet (applyCachedTransportSignal). It installs under guard
+// (installSVCBSignal): a fresh answer under notConfigured, which replaces
+// whatever each server holds except a stub's configured transports. walk is
+// how an AliasMode record in rrset is followed (followLookupAlias). With
 // transport signals turned off it installs nothing: the RRset is an answer
 // like any other, cached and returned, but no signal.
 func (imr *Imr) installTransportRRset(walk aliasWalk, qname string, rrset *core.RRset, vstate cache.ValidationState, guard signalGuard, also ...*cache.AuthServer) rrsetInstall {
@@ -3394,7 +2931,7 @@ func (imr *Imr) installTransportRRset(walk aliasWalk, qname string, rrset *core.
 					}
 				}
 			}
-			applied, _ = imr.installSVCBSignal(server, set, guard)
+			applied = imr.installSVCBSignal(server, set, guard).installed
 		case core.TypeTSYNC:
 			for _, rr := range rrset.RRs {
 				if priv, ok := rr.(*dns.PrivateRR); ok {
@@ -3418,14 +2955,14 @@ func (imr *Imr) installTransportRRset(walk aliasWalk, qname string, rrset *core.
 }
 
 // signalGuard says, under a server's lock, whether a signal may replace the
-// one the server holds (cache.AuthServer.SetTransportSignalIf).
-type signalGuard func(cache.HeldSignal) bool
+// one the server holds (cache.AuthServer.InstallSignal).
+type signalGuard func(held *cache.ServerSignal) bool
 
 // notConfigured is the rule every received signal is installed under: it
 // never replaces a stub's configured transports. A stub's private instance
 // of a nameserver is listed in the zone server maps like any other, and a
 // signal for that name reaches every instance listed.
-func notConfigured(held cache.HeldSignal) bool {
+func notConfigured(held *cache.ServerSignal) bool {
 	return !held.Configured()
 }
 
@@ -3437,7 +2974,7 @@ func notConfigured(held cache.HeldSignal) bool {
 // that waits for the verifying lookup, whose answer is what the cache holds.
 // A signal installed after the replay read the cache stays, and so does a
 // stub's configured one.
-func stillNeedsSignal(held cache.HeldSignal) bool {
+func stillNeedsSignal(held *cache.ServerSignal) bool {
 	switch {
 	case held.Configured():
 		return false
@@ -3459,7 +2996,7 @@ func (imr *Imr) storeTLSAFromSVCB(base string, owners []string, svcb *dns.SVCB, 
 		}
 		tlsaRR, err := ParseTLSAString(string(local.Data))
 		if err != nil {
-			imr.lgDns().Error("applyTransportRRsetFromAnswer: failed to parse TLSA from SVCB", "svcb", err)
+			imr.lgDns().Error("storeTLSAFromSVCB: failed to parse TLSA from SVCB", "svcb", err)
 			continue
 		}
 		for _, ownerName := range owners {
@@ -3545,7 +3082,7 @@ func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r 
 		}
 		// With the authority section: an answer synthesized from a wildcard
 		// is validated with the proof that came with it, which is kept.
-		verdict, err := imr.Cache.ValidateAnswer(ctx, &rrset, AuthorityRRsets(r.Ns), imr.IterativeDNSQueryFetcher())
+		verdict, err := imr.Cache.ValidateAnswer(ctx, &rrset, AuthorityRRsets(r.Ns))
 		vstate = verdict.State
 		if err != nil {
 			imr.lgDns().Error("handleAnswer: failed to validate RRset", "rrset", err)
@@ -3569,7 +3106,7 @@ func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r 
 		}
 		imr.Cache.Set(qname, qtype, cr)
 		if qtype == dns.TypeSVCB || qtype == core.TypeTSYNC {
-			imr.applyTransportRRsetWalk(aliasWalkFor(ctx), qname, &rrset, vstate)
+			imr.installTransportRRset(aliasWalkFor(ctx), qname, &rrset, vstate, notConfigured)
 		} else if qtype == dns.TypeTLSA {
 			base := baseFromTLSAOwner(qname)
 			if base != "" {
@@ -3697,7 +3234,7 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		vstate := cache.ValidationStateNone
 		var err error
 		if len(nsRRset.RRSIGs) > 0 {
-			vstate, err = imr.Cache.ValidateRRsetWithParentZone(ctx, nsRRset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+			vstate, err = imr.Cache.ValidateRRset(ctx, nsRRset)
 			if err != nil {
 				imr.lgDns().Error("handleReferral: failed to validate NS RRset", "rrset", err)
 				return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err
@@ -3731,7 +3268,7 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		vstate := cache.ValidationStateNone
 		var err error
 		if len(dsSigs) > 0 {
-			vstate, err = imr.Cache.ValidateRRsetWithParentZone(ctx, dsRRset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+			vstate, err = imr.Cache.ValidateRRset(ctx, dsRRset)
 			if err != nil {
 				imr.lgDns().Error("handleReferral: failed to validate DS RRset", "rrset", err)
 				return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err
@@ -3758,12 +3295,7 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		// stripped of its RRSIG, left a signed child whose unsigned answers were
 		// served.
 		if vstate == cache.ValidationStateSecure {
-			z, ok := imr.Cache.ZoneMap.Get(zonename)
-			if !ok {
-				z = &cache.Zone{ZoneName: zonename}
-			}
-			z.SetState(vstate)
-			imr.Cache.ZoneMap.Set(zonename, z)
+			imr.Cache.SetZoneState(zonename, vstate)
 		}
 	}
 	// A child the referral has not made Secure is entered as its parent proves
@@ -3776,7 +3308,7 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 	// held Insecure as its signer.
 	if nsRRset != nil && zonename != "" && len(nsRRset.RRs) > 0 {
 		if z, exists := imr.Cache.ZoneMap.Get(zonename); !exists || !zoneHasVerdict(z) {
-			if state, ok := imr.Cache.ReferralChildState(ctx, zonename, r.Ns, imr.IterativeDNSQueryFetcher()); ok {
+			if state, ok := imr.Cache.ReferralChildState(ctx, zonename, r.Ns); ok {
 				if exists {
 					z.SetState(state)
 				} else {
@@ -3843,7 +3375,8 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 			//      address. The current foreground query may not see the
 			//      result, but the next one will, and
 			//      expandServerMapWithMissingNS handles the "we need this
-			//      address right now" case as a fallback.
+			//      address right now" case as a fallback (walkGluelessZone
+			//      when no server has an address).
 			//
 			// Case 1 servers are stored in the zone's cached map too:
 			// ParseAdditionalForNSAddrs stored it before they were added here,
@@ -3929,25 +3462,21 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		}
 	}
 
-	if len(serverMap) == 0 {
-		if adopt != nil {
-			adopt.zone = zonename
-		}
-		return nil, r.MsgHdr.Rcode, cache.ContextReferral, transport, nil
-	}
-	// rrcache.Logger.Printf("*** handleReferral: calling revalidateReferralNS for zone %s, serverMap: %+v", zonename, serverMap)
 	imr.scheduleReferralNSRevalidation(zonename, serverMap)
 	// A probe caches the delegation and keeps walking from the referred zone.
 	// Following the name that was sent would reveal labels the plan had not
-	// yet meant to send.
+	// yet meant to send. With no server addresses yet it gets no servers, and
+	// stops (adoptReferral).
 	if adopt != nil {
 		adopt.zone = zonename
 		adopt.servers = serverMap
 		return nil, dns.RcodeSuccess, cache.ContextReferral, transport, nil
 	}
-	//rrcache.Logger.Printf("*** handleReferral: revalidateReferralNS returned, calling IterativeDNSQuery for zone %s, serverMap: %+v", zonename, serverMap)
-	rrset, rcode, cacheCtx, transport, err := imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, zonename, force, visitedZones, privacy)
-	return rrset, rcode, cacheCtx, transport, err
+	// The referral is followed even when no server has an address yet (a
+	// glueless delegation): the walk below finds the zone's empty map, looks
+	// the servers up and walks the zone with the first that has an address
+	// (walkGluelessZone).
+	return imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, zonename, force, visitedZones, privacy)
 }
 
 const maxNSRevalidateServers = 3
@@ -4006,16 +3535,21 @@ func cloneServerMap(src map[string]*cache.AuthServer) map[string]*cache.AuthServ
 	return dst
 }
 
+// revalidateReferralNS asks the zone's own servers for its NS RRset (the
+// static AuthDNSQuery: Do53, RD=0, TC to TCP, the reply's question checked),
+// validates the answer and caches it as an answer with its verdict, then
+// revalidates the in-bailiwick glue. Nothing is cached before the verdict. A
+// reply that is not an answer (a lame server's NODATA or referral) moves on to
+// the next server, and when none answers the cache is left as it was. An
+// answer cached meanwhile is not overwritten.
 func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serverMap map[string]*cache.AuthServer) {
-	imr.Cache.Logger.Printf("*** revalidateReferralNS: revalidating NS for zone %s", zonename)
 	if imr.Cache == nil || imr.Options[OptRevalidateNS] != "true" || zonename == "" || len(serverMap) == 0 {
 		return
 	}
-	var existing *cache.CachedRRset
-	if existing = imr.Cache.Get(zonename, dns.TypeNS); existing != nil && existing.Context == cache.ContextAnswer {
+	imr.Cache.Logger.Printf("*** revalidateReferralNS: revalidating NS for zone %s", zonename)
+	if existing := imr.Cache.Get(zonename, dns.TypeNS); existing != nil && existing.Context == cache.ContextAnswer {
 		return
 	}
-	// rrcache.Logger.Printf("*** revalidateReferralNS: existing context is %s, collecting server addresses for revalidation", CacheContextToString[existing.Context])
 	addrs := collectServerAddressesForRevalidation(serverMap, imr.allowHostLocalServers())
 	if len(addrs) == 0 {
 		return
@@ -4024,17 +3558,29 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 		addrs = addrs[:maxNSRevalidateServers]
 	}
 
-	select {
-	case <-ctx.Done():
-		return
-	default:
-	}
-
-	rrset, rcode, _, err := imr.AuthDNSQuery(ctx, zonename, dns.TypeNS, addrs, imr.Cache.Logger, imr.Cache.Verbose)
-	if err != nil || rrset == nil || len(rrset.RRs) == 0 {
-		if imr.Cache.Debug && err != nil {
-			imr.lgDns().Error("NS revalidation for failed", "zonename", zonename, "failed", err)
+	// The addresses are asked one at a time. AuthDNSQuery ends at the first
+	// NOERROR reply without an answer, so handed them all, one lame server's
+	// NODATA or referral ended the revalidation with the others never asked.
+	// A zone's apex always has an NS RRset: from a server of the zone, a reply
+	// without one means that server is lame or broken, and the next is asked.
+	var rrset *core.RRset
+	var rcode int
+	var err error
+	for _, addr := range addrs {
+		select {
+		case <-ctx.Done():
+			return
+		default:
 		}
+		rrset, rcode, err = AuthDNSQuery(zonename, imr.Cache.Logger, []string{addr}, dns.TypeNS, imr.Cache.Verbose)
+		if err == nil && rrset != nil && len(rrset.RRs) > 0 {
+			break
+		}
+		if imr.Cache.Debug && err != nil {
+			imr.lgDns().Error("NS revalidation failed", "zonename", zonename, "server", addr, "failed", err)
+		}
+	}
+	if err != nil || rrset == nil || len(rrset.RRs) == 0 {
 		return
 	}
 	rrset.Name = zonename
@@ -4042,14 +3588,19 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 	rrset.RRtype = dns.TypeNS
 	vstate := cache.ValidationStateNone
 	if len(rrset.RRSIGs) > 0 {
-		vstate, err = imr.Cache.ValidateRRsetWithParentZone(ctx, rrset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+		vstate, err = imr.Cache.ValidateRRset(ctx, rrset)
 		if err != nil {
 			imr.Cache.Logger.Printf("*** revalidateReferralNS: Error from ValidateRRset: %v", err)
 		}
 	}
 
+	// An answer cached while the NS RRset was fetched and validated (a
+	// foreground query's, with its own verdict) stays. The Get at the top was
+	// made before the fetch; SetUnless decides again under the write's lock.
+	// keep sees expired entries too, which Get does not hand out, so an
+	// expired answer is replaced.
 	if err == nil {
-		imr.Cache.Set(zonename, dns.TypeNS, &cache.CachedRRset{
+		imr.Cache.SetUnless(zonename, dns.TypeNS, &cache.CachedRRset{
 			Name:       zonename,
 			RRtype:     dns.TypeNS,
 			Rcode:      uint8(rcode),
@@ -4058,6 +3609,8 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 			State:      vstate,
 			Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
 			Transport:  core.TransportDo53, // revalidateReferralNS - default to Do53
+		}, func(stored cache.CachedRRset) bool {
+			return stored.Context == cache.ContextAnswer && stored.Expiration.After(cache.Now())
 		})
 	}
 
@@ -4158,7 +3711,7 @@ func (imr *Imr) revalidateGlueRR(ctx context.Context, zonename, host string, rrt
 	}
 	// Always call ValidateRRset - it will check zone state even when there are no RRSIGs
 	var vstate cache.ValidationState
-	vstate, err = imr.Cache.ValidateRRsetWithParentZone(ctx, rrset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
+	vstate, err = imr.Cache.ValidateRRset(ctx, rrset)
 	if err != nil {
 		imr.Cache.Logger.Printf("*** revalidateGlueRR: Error from ValidateRRset: %v", err)
 	}
@@ -4405,7 +3958,7 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 			"rcode", dns.RcodeToString[r.MsgHdr.Rcode])
 		return cache.ContextFailure, r.MsgHdr.Rcode, false
 	}
-	if soaAboveServersZone(soaOwner, zone) && !imr.configuredZone(zone) {
+	if soaAboveServersZone(soaOwner, zone) && !imr.ConfiguredZone(zone) {
 		imr.lgDns().Debug("handleNegative: the denial's SOA is from a zone above the one the servers serve; not used",
 			"qname", qname, "qtype", dns.TypeToString[qtype], "soa", soaOwner, "zone", zone,
 			"rcode", dns.RcodeToString[r.MsgHdr.Rcode])
@@ -4415,7 +3968,7 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 	skipDNSKEYValidation := qtype == dns.TypeDNSKEY
 	hasValidatedDS := false
 	if skipDNSKEYValidation {
-		if ds := imr.Cache.Get(qname, dns.TypeDS); ds != nil && ds.RRset != nil && len(ds.RRset.RRs) > 0 && ds.State == cache.ValidationStateSecure {
+		if ds := imr.Cache.ZoneDS(qname); ds != nil && ds.RRset != nil && len(ds.RRset.RRs) > 0 && ds.State == cache.ValidationStateSecure {
 			hasValidatedDS = true
 		}
 	}
@@ -4423,7 +3976,7 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 	soaVstate := cache.ValidationStateNone
 	var err error
 	if !skipDNSKEYValidation && len(soarrset.RRSIGs) > 0 {
-		soaVstate, err = imr.Cache.ValidateRRset(context.WithoutCancel(ctx), soarrset, imr.IterativeDNSQueryFetcher())
+		soaVstate, err = imr.Cache.ValidateRRset(context.WithoutCancel(ctx), soarrset)
 		if err != nil {
 			imr.lgDns().Error("handleNegative: failed to validate SOA RRset", "rrset", err)
 			return cache.ContextFailure, r.MsgHdr.Rcode, false
@@ -4462,7 +4015,7 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 	negRcode := uint8(r.MsgHdr.Rcode)
 	if !skipDNSKEYValidation && len(negAuthority) > 0 {
 		var verdict cache.DenialVerdict
-		verdict, err = imr.Cache.ValidateDenial(context.WithoutCancel(ctx), qname, qtype, negRcode, negAuthority, imr.IterativeDNSQueryFetcher())
+		verdict, err = imr.Cache.ValidateDenial(context.WithoutCancel(ctx), qname, qtype, negRcode, negAuthority)
 		vstate, negRcode = verdict.State, verdict.Rcode
 		// An NSEC3 proof over the iteration limit is served, Insecure, with
 		// EDE 27 beside it (RFC 9276).
@@ -4584,7 +4137,7 @@ func soaAboveServersZone(soaOwner, zone string) bool {
 // delegation is proven on the way down. A Bogus one is not used, and the caller
 // tries the next server.
 func (imr *Imr) negativeWithoutSOA(ctx context.Context, qname string, qtype uint16, r *dns.Msg, negContext cache.CacheContext, zone string, transport core.Transport) (cache.CacheContext, int, bool) {
-	vstate := imr.Cache.UnsignedDenialState(context.WithoutCancel(ctx), zone, qname, qtype, imr.IterativeDNSQueryFetcher())
+	vstate := imr.Cache.UnsignedDenialState(context.WithoutCancel(ctx), zone, qname, qtype)
 	if vstate == cache.ValidationStateBogus {
 		imr.lgDns().Debug("handleNegative: denial without an SOA from a zone that must sign its denials; not used",
 			"qname", qname, "qtype", dns.TypeToString[qtype], "zone", zone,
@@ -4652,88 +4205,82 @@ func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint
 		return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, err
 	}
 	ctx = context.WithValue(ctx, cnameChainKey{}, chain)
-	// A referral IterativeDNSQuery could not follow yet is retried; nothing
-	// else is.
-	const maxAttempts = 10
-	var combinedTransport core.Transport = core.TransportDoQ // Start with encrypted, will downgrade if needed
-	hasUnencryptedHop := false
-	for i := 0; i < maxAttempts; i++ {
-		select {
-		case <-ctx.Done():
-			return nil, 0, cache.ContextFailure, core.TransportDo53, ctx.Err()
-		default:
-		}
-		imr.lgDns().Debug("IterativeDNSQuery: found CNAME target, chasing", "target", target)
-		bestmatch, tmpservers, err := imr.Cache.FindClosestKnownZoneFor(target, qtype)
-		if err != nil {
-			imr.Cache.Logger.Printf("*** IterativeDNSQuery: Error from FindClosestKnownZoneFor: %v", err)
-			return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, err
-		}
-		imr.lgDns().Debug("IterativeDNSQuery: best match for CNAME target", "target", target, "zone", bestmatch)
-		tmprrset, rcode, context, hopTransport, err := imr.IterativeDNSQueryInZone(ctx, target, qtype, tmpservers, bestmatch, force, privacy)
-		if err != nil {
-			imr.Cache.Logger.Printf("*** IterativeDNSQuery: Error from IterativeDNSQuery: %v", err)
-			return nil, rcode, context, core.TransportDo53, err
-		}
-		// Track if any hop used unencrypted transport
-		if !core.IsEncryptedTransport(hopTransport) {
-			hasUnencryptedHop = true
-			combinedTransport = core.TransportDo53
-		} else if !hasUnencryptedHop {
-			// Only update if we haven't seen an unencrypted hop yet
-			combinedTransport = hopTransport
-		}
-		if tmprrset != nil && len(tmprrset.RRs) != 0 {
-			// The data at the chain's last name. When target is itself a
-			// CNAME, IterativeDNSQuery has already followed the rest of the
-			// chain; chasing it again repeated every later link.
-			return tmprrset, rcode, context, combinedTransport, nil
-		}
-		// A chain that ends in a name that does not exist, or in a name
-		// without data of this type. Only NXDOMAIN ended the chase before:
-		// NODATA sent it back to the same name until the attempts ran out,
-		// and the client got a SERVFAIL.
-		if rcode == dns.RcodeNameError || context == cache.ContextNXDOMAIN || context == cache.ContextNoErrNoAns {
-			return nil, rcode, context, combinedTransport, nil
-		}
+	imr.lgDns().Debug("IterativeDNSQuery: found CNAME target, chasing", "target", target)
+	// From the closest cached zone cut that holds the target, following every
+	// referral, glueless ones included (walkGluelessZone).
+	rrset, rcode, cctx, transport, err := imr.IterativeDNSQuery(ctx, target, qtype, nil, force, privacy)
+	if err != nil {
+		imr.Cache.Logger.Printf("*** IterativeDNSQuery: Error from IterativeDNSQuery: %v", err)
+		return nil, rcode, cctx, core.TransportDo53, err
+	}
+	// The chain's privacy is that of its cleartext hop, if it had one.
+	if !core.IsEncryptedTransport(transport) {
+		transport = core.TransportDo53
+	}
+	// The data at the chain's last name. When target is itself a CNAME,
+	// IterativeDNSQuery has already followed the rest of the chain; chasing
+	// it again repeated every later link.
+	if rrset != nil && len(rrset.RRs) != 0 {
+		return rrset, rcode, cctx, transport, nil
+	}
+	// A chain that ends in a name that does not exist, or in a name without
+	// data of this type.
+	if rcode == dns.RcodeNameError || cctx == cache.ContextNXDOMAIN || cctx == cache.ContextNoErrNoAns {
+		return nil, rcode, cctx, transport, nil
 	}
 	return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53,
-		fmt.Errorf("CNAME target %s: no answer after %d attempts", target, maxAttempts)
+		fmt.Errorf("CNAME target %s: no answer", target)
 }
 
-func (imr *Imr) DefaultDNSKEYFetcher(ctx context.Context, name string) (*core.RRset, error) {
-	// A forwarded name is fetched without servers (ServersFor).
-	servers, ok := imr.Cache.ServersFor(name, dns.TypeDNSKEY)
+// Fetch resolves <qname, qtype> as the resolver's own traffic: with no
+// client's privacy level, routed as any question is (own zone, forward zone,
+// closest cached zone cut, the parent's for a DS), and cached with its
+// verdict. It is the validator's fetcher (cache.Resolver), and how the rest of
+// the server looks a name up through the resolver. It asks the servers
+// ServersFor picks, and when there is nothing to ask it asks nothing. No data
+// is an error.
+func (imr *Imr) Fetch(ctx context.Context, qname string, qtype uint16) (*core.RRset, error) {
+	servers, ok := imr.ServersFor(qname, qtype)
 	if !ok {
-		return nil, fmt.Errorf("no servers for %s", name)
+		return nil, fmt.Errorf("fetch of %s %s: no servers", qname, dns.TypeToString[qtype])
 	}
-	rr, _, _, _, err := imr.IterativeDNSQuery(withOwnTraffic(ctx), name, dns.TypeDNSKEY, servers, false, edns0.PrivacyNone) // privacy is a client signal; DNSKEY fetches are our own traffic
-	if err != nil || rr == nil || len(rr.RRs) == 0 {
-		return nil, fmt.Errorf("dnskey fetch failed for %s: %v", name, err)
-	}
-	return rr, nil
-}
-
-func (imr *Imr) DefaultRRsetFetcher(ctx context.Context, qname string, qtype uint16) (*core.RRset, error) {
-	// A forwarded question is fetched without servers (ServersFor).
-	servers, ok := imr.Cache.ServersFor(qname, qtype)
-	if !ok {
-		return nil, fmt.Errorf("no servers for %s", qname)
-	}
-	rr, _, _, _, err := imr.IterativeDNSQuery(withOwnTraffic(ctx), qname, qtype, servers, false, edns0.PrivacyNone) // privacy is a client signal; the fetcher is our own traffic
+	rr, _, _, _, err := imr.IterativeDNSQuery(withOwnTraffic(ctx), qname, qtype, servers, false, edns0.PrivacyNone) // privacy is a client signal; a fetch is our own traffic
 	if err != nil || rr == nil || len(rr.RRs) == 0 {
 		return nil, fmt.Errorf("fetch failed for %s %s: %v", qname, dns.TypeToString[qtype], err)
 	}
 	return rr, nil
 }
 
-// IterativeDNSQueryFetcher adapts IterativeDNSQuery to the RRsetFetcher interface.
-// It discards the rcode and CacheContext return values, only returning the RRset and error.
-func (imr *Imr) IterativeDNSQueryFetcher() cache.RRsetFetcher {
-	return func(ctx context.Context, qname string, qtype uint16, servers map[string]*cache.AuthServer) (*core.RRset, error) {
-		rrset, _, _, _, err := imr.IterativeDNSQuery(withOwnTraffic(ctx), qname, qtype, servers, false, edns0.PrivacyNone) // privacy is a client signal; RRsetFetcher is our own traffic
-		return rrset, err
+// ServersFor returns the servers that the resolver's own fetch of <qname,
+// qtype> is sent to (Fetch), and whether there is anything to send it to. A
+// question the resolver answers from an own zone is sent without servers, and
+// so is a forwarded one, and for neither is a zone cut looked for: the walk
+// answers the first from the zone and forwards the second. Any other goes to
+// the closest cached zone cut that holds it (FindClosestKnownZoneFor, the
+// parent's for a DS), or to the root's servers when that cut has none: they
+// refer onwards. Only a fetch starts at the root; any other question met at an
+// empty cut asks the cut's own nameservers (walkGluelessZone), which for a
+// private zone the root does not know.
+//
+// The fetches used to look for the cut first and give up without servers,
+// which for a forwarded root is whenever the root NS it holds has expired: the
+// root server map goes with it (#722). A parent's own DS for a child, which it
+// needs to validate the child's keys, was given up on the same way (#842).
+//
+// A caller that needs what Fetch does not return, the rcode or a NODATA, picks
+// its servers here and asks IterativeDNSQuery itself.
+func (imr *Imr) ServersFor(qname string, qtype uint16) (map[string]*cache.AuthServer, bool) {
+	if imr.AnsweredLocally(qname, qtype) || imr.Forwarded(qname, qtype) {
+		return nil, true
 	}
+	_, servers, err := imr.Cache.FindClosestKnownZoneFor(qname, qtype)
+	if err != nil {
+		return nil, false
+	}
+	if len(servers) == 0 {
+		servers, _ = imr.Cache.ServerMapCopy(".")
+	}
+	return servers, len(servers) > 0
 }
 
 // isConnRefused reports whether err is a refused connection: TCP RST, or ICMP

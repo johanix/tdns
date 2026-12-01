@@ -255,16 +255,14 @@ func newReferralImr(t *testing.T, s referralSetup) (*Imr, *atomic.Int32) {
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, p, nil)
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	if err := imr.Cache.AddStub(refParent, []cache.AuthServer{
-		{Name: "ns." + refParent, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+		{Name: "ns." + refParent, Addrs: []string{"127.0.0.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
 	state := s.parent
 	if state == 0 {
 		state = cache.ValidationStateSecure
-		imr.Cache.DnskeyCache.Set(refParent, parent.key.KeyTag(), &cache.CachedDnskeyRRset{Name: refParent,
-			Keyid: parent.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *parent.key,
-			Expiration: time.Now().Add(time.Hour)})
+		imr.Cache.AddTrustAnchorKey(refParent, parent.key)
 	}
 	imr.Cache.ZoneMap.Set(refParent, &cache.Zone{ZoneName: refParent, State: state})
 	if s.unanchored {

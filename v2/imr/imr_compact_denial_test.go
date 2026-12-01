@@ -307,10 +307,8 @@ func TestCompactDenialWithCheckingDisabled(t *testing.T) {
 			w := &fakeResponseWriter{}
 			m := new(dns.Msg)
 			edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
-			if _, err := imr.ProcessAuthDNSResponse(context.Background(), qname, dns.TypeMX,
-				nil, dns.RcodeNameError, cache.ContextNXDOMAIN, msgo, m, w, r, core.TransportDo53); err != nil {
-				t.Fatalf("ProcessAuthDNSResponse: %v", err)
-			}
+			imr.ProcessAuthDNSResponse(context.Background(), qname, dns.TypeMX,
+				nil, dns.RcodeNameError, cache.ContextNXDOMAIN, msgo, m, w, r, core.TransportDo53)
 			if w.msg == nil {
 				t.Fatal("nothing was written")
 			}

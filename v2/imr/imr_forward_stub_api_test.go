@@ -126,7 +126,7 @@ func TestProbeCancellation(t *testing.T) {
 	// is exercised against a server that WOULD answer.
 	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, fmt.Sprintf("%d", port), nil)
 	if err := imr.Cache.AddStub("stub.example.", []cache.AuthServer{
-		{Name: "ns.stub.example.", Addrs: []string{addr}, Alpn: []string{"do53"}},
+		{Name: "ns.stub.example.", Addrs: []string{addr}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
@@ -269,7 +269,7 @@ func TestStubListStatusProbe(t *testing.T) {
 	c.DNSClient[core.TransportDo53] = do53
 	c.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	if err := c.AddStub(zone, []cache.AuthServer{
-		{Name: "ns." + zone, Addrs: []string{addr, "192.0.2.9"}, Alpn: []string{"do53"}},
+		{Name: "ns." + zone, Addrs: []string{addr, "192.0.2.9"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}

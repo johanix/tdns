@@ -123,7 +123,7 @@ func TestStubZoneSurvivesRefusedDSQuery(t *testing.T) {
 	c.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, port, nil)
 	c.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	if err := c.AddStub(zone, []cache.AuthServer{
-		{Name: "ns." + zone, Addrs: []string{addr}, Alpn: []string{"do53"}},
+		{Name: "ns." + zone, Addrs: []string{addr}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}

@@ -67,7 +67,7 @@ func (imr *Imr) dispositionFor(state cache.ValidationState, edeCode uint16, sign
 // answer rather than instead of it: 27, Unsupported NSEC3 Iterations Value, on
 // an answer that is Insecure because the proof that came with it, for an
 // answer synthesized from a wildcard, needs NSEC3 records over the iteration
-// limit (RFC 9276). A denial carries it the same way (attachNegativeEDE).
+// limit (RFC 9276). A denial carries it the same way (addDenial).
 func edeBeside(state cache.ValidationState, ede uint16) bool {
 	return state == cache.ValidationStateInsecure && ede == edns0.EDEUnsupportedNSEC3Iterations
 }
@@ -210,13 +210,30 @@ func denialSigned(c *cache.CachedRRset) bool {
 	return false
 }
 
-// writeDenialServfail answers r with a SERVFAIL carrying ede, as a failing
-// answer is answered (dispositionFor).
-func writeDenialServfail(w dns.ResponseWriter, r, m *dns.Msg, ede uint16) {
+// servfailDenial answers r with a SERVFAIL carrying its EDE (writeServfail),
+// as a failing answer is answered (dispositionFor), when denialServfail
+// refuses the denial c, and reports whether it did.
+func (imr *Imr) servfailDenial(w dns.ResponseWriter, r, m *dns.Msg, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) bool {
+	servfail, ede := imr.denialServfail(c, msgoptions)
+	if servfail {
+		writeServfail(w, r, m, ede, "", false)
+	}
+	return servfail
+}
+
+// writeServfail answers r with a SERVFAIL carrying ede, with text when there
+// is one, and no answer or authority records. ede 0 is a SERVFAIL without an
+// EDE. A query without EDNS has nowhere to take an EDE. A SERVFAIL carries no
+// PRIVACY status: there is no served data whose privacy could be reported.
+func writeServfail(w dns.ResponseWriter, r, m *dns.Msg, ede uint16, text string, do bool) {
 	m.Answer, m.Ns = nil, nil
 	m.SetRcode(r, dns.RcodeServerFailure)
-	if r.IsEdns0() != nil {
-		edns0.AttachEDEToResponse(m, ede)
+	if ede != 0 && r.IsEdns0() != nil {
+		if text != "" {
+			edns0.AttachEDEToResponseWithText(m, ede, text, do)
+		} else {
+			edns0.AttachEDEToResponse(m, ede)
+		}
 	}
 	w.WriteMsg(m)
 }
@@ -237,7 +254,7 @@ func (imr *Imr) revalidateDenial(ctx context.Context, c *cache.CachedRRset, msgo
 		(msgoptions != nil && msgoptions.CD) || imr.Cache == nil || len(c.NegAuthority) == 0 {
 		return c
 	}
-	v, err := imr.Cache.ValidateDenial(ctx, c.Name, c.RRtype, c.Rcode, c.NegAuthority, imr.IterativeDNSQueryFetcher())
+	v, err := imr.Cache.ValidateDenial(ctx, c.Name, c.RRtype, c.Rcode, c.NegAuthority)
 	if err != nil && v.State != cache.ValidationStateIndeterminate {
 		// handleNegative does not take a denial that fails to validate this
 		// way; one already cached is Bogus.
@@ -254,82 +271,109 @@ func (imr *Imr) revalidateDenial(ctx context.Context, c *cache.CachedRRset, msgo
 	return &updated
 }
 
-// verdictReusable reports whether a cached verdict can be served as it stands.
-// Indeterminate and "no verdict" cannot: they mean the chain was not available
-// when the entry was made, and the only way to find out whether it is now is to
-// validate again.
-func verdictReusable(state cache.ValidationState) bool {
-	switch state {
-	case cache.ValidationStateSecure, cache.ValidationStateInsecure, cache.ValidationStateBogus:
-		return true
+// answerJudgement is the verdict on a positive answer and what it means for
+// the response (judgeAnswer). For an answer that is served, edeCode and
+// edeText are the verdict's, and attachAnswerEDE decides whether they go out
+// beside it. For a SERVFAIL they are the EDE it carries.
+type answerJudgement struct {
+	disp    answerDisposition
+	state   cache.ValidationState
+	edeCode uint16
+	edeText string
+}
+
+// judgeAnswer judges rrset, a positive answer to <qname, qtype> or one part of
+// a CNAME chain, under one rule for an answer just fetched (fresh) and one
+// served from the cache. entry is the cache entry that holds it, if any. Its
+// verdict is taken when it can be reused (ValidationState.Reusable); one that
+// says "could not tell yet" is asked again, with the proof kept for an answer
+// synthesized from a wildcard. The verdict then goes through dispositionFor.
+//
+// Three rules hold only for a fresh answer, the one handleAnswer has just
+// cached: it is validated even when unsigned; a validation that fails with an
+// error is a SERVFAIL with EDE 6 unless the client set CD, and the error is
+// returned; and a Bogus verdict without an EDE is recorded on the entry
+// (MarkRRsetBogus), whose more specific EDE the SERVFAIL then carries. A
+// cached answer is validated again only when it is signed and the client did
+// not set CD, and keeps its verdict when that fails.
+//
+// A SERVFAIL carries the verdict's EDE text only with the verdict's own EDE.
+func (imr *Imr) judgeAnswer(ctx context.Context, qname string, qtype uint16, rrset *core.RRset, entry *cache.CachedRRset, msgoptions *edns0.MsgOptions, fresh bool) (answerJudgement, error) {
+	var v answerJudgement
+	var proof []*core.RRset
+	if entry != nil {
+		v.state, v.edeCode, v.edeText, proof = entry.State, entry.EDECode, entry.EDEText, entry.WildcardProof
 	}
-	return false
+	signed := rrset != nil && len(rrset.RRSIGs) > 0
+	if !v.state.Reusable() && imr.Cache != nil && (fresh || (signed && !msgoptions.CD)) {
+		got, err := imr.Cache.ValidateAnswer(ctx, rrset, proof)
+		switch {
+		case err == nil || (fresh && msgoptions.CD):
+			v.state, v.edeCode, v.edeText = got.State, got.EDECode, got.EDEText
+		case fresh:
+			imr.lgImr().Error("failed to validate RRset", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
+			return answerJudgement{disp: answerServfail, state: got.State, edeCode: edns0.EDEDNSSECBogus}, err
+		default:
+			// A cached answer keeps the entry's verdict.
+		}
+	}
+	var ede uint16
+	if v.disp, ede = imr.dispositionFor(v.state, v.edeCode, signed, msgoptions); v.disp != answerServfail {
+		return v, nil
+	}
+	text := ""
+	if v.edeCode != 0 {
+		text = v.edeText // dispositionFor returned the verdict's own EDE
+	} else if fresh && v.state == cache.ValidationStateBogus {
+		if code, t := imr.Cache.MarkRRsetBogus(qname, qtype, rrset, msgoptions.DO); code != 0 {
+			ede, text = code, t
+		}
+	}
+	if rrset != nil {
+		imr.lgImr().Debug("an answer that did not validate is a SERVFAIL",
+			"qname", qname, "qtype", dns.TypeToString[qtype], "owner", rrset.Name, "type", dns.TypeToString[rrset.RRtype],
+			"state", cache.ValidationStateToString[v.state], "ede", ede, "fresh", fresh)
+	}
+	v.edeCode, v.edeText = ede, text
+	return v, nil
+}
+
+// writeAnswer finishes and sends a positive answer judged v, whose records
+// are already in m: the wildcard proof kept with entry, the EDE that goes out
+// beside the answer, AD for a Secure one to a client that can take it, and
+// the PRIVACY status.
+func (imr *Imr) writeAnswer(w dns.ResponseWriter, r, m *dns.Msg, entry *cache.CachedRRset, v answerJudgement, msgoptions *edns0.MsgOptions, status edns0.PrivacyStatus) {
+	appendWildcardProof(m, entry, msgoptions)
+	attachAnswerEDE(m, r, v.state, v.edeCode, v.edeText, msgoptions)
+	m.AuthenticatedData = v.disp == answerServeSecure && adWanted(r, msgoptions)
+	imr.setPrivacyStatus(m, msgoptions, status)
+	w.WriteMsg(m)
 }
 
 // serveCachedPositive answers r from a cached positive entry under the same
-// rule as a fresh answer: a verdict that says "could not tell yet" is asked
-// again, a failing one is SERVFAIL with its EDE, and AD goes only to a client
-// that can take it.
+// rule as a fresh answer (judgeAnswer): a verdict that says "could not tell
+// yet" is asked again, a failing one is SERVFAIL with its EDE, and AD goes
+// only to a client that can take it.
 //
 // Every cache branch that serves positive data comes through here: the ordinary
 // answer, a DS served from the parent's referral, and indirect data (referral,
 // glue, hint) served without upgrading. The last two used to set AD from the
 // entry's state for every client, and served a bogus entry as NOERROR.
 func (imr *Imr) serveCachedPositive(ctx context.Context, w dns.ResponseWriter, r, m *dns.Msg, qname string, qtype uint16, crrset *cache.CachedRRset, msgoptions *edns0.MsgOptions) {
-	state, edeCode, edeText := crrset.State, crrset.EDECode, crrset.EDEText
-	signed := crrset.RRset != nil && len(crrset.RRset.RRSIGs) > 0
-	if !verdictReusable(state) && signed && !msgoptions.CD && imr.Cache != nil {
-		// With the proof kept for an answer synthesized from a wildcard.
-		if v, err := imr.Cache.ValidateAnswer(ctx, crrset.RRset, crrset.WildcardProof, imr.IterativeDNSQueryFetcher()); err == nil {
-			state, edeCode, edeText = v.State, v.EDECode, v.EDEText
-		}
-	}
-	disp, ede := imr.dispositionFor(state, edeCode, signed, msgoptions)
-	if disp == answerServfail {
-		imr.lgImr().Debug("ImrResponder: returning SERVFAIL for cached data that did not validate",
-			"qname", qname, "qtype", dns.TypeToString[qtype], "edeCode", ede,
-			"state", cache.ValidationStateToString[state], "context", cache.CacheContextToString[crrset.Context])
-		m.Answer = nil
-		m.Ns = nil
-		m.SetRcode(r, dns.RcodeServerFailure)
-		if r.IsEdns0() != nil {
-			if edeCode != 0 && edeText != "" {
-				edns0.AttachEDEToResponseWithText(m, edeCode, edeText, msgoptions.DO)
-			} else {
-				edns0.AttachEDEToResponse(m, ede)
-			}
-		}
-		w.WriteMsg(m)
+	v, _ := imr.judgeAnswer(ctx, qname, qtype, crrset.RRset, crrset, msgoptions, false)
+	if v.disp == answerServfail {
+		writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
 		return
 	}
 	m.SetRcode(r, dns.RcodeSuccess)
 	m.Answer = crrset.ServeAnswer(cache.Now(), msgoptions.DO)
-	appendWildcardProof(m, crrset, msgoptions)
-	attachAnswerEDE(m, r, state, edeCode, edeText, msgoptions)
-	m.AuthenticatedData = disp == answerServeSecure && adWanted(r, msgoptions)
-	imr.setPrivacyStatus(m, msgoptions, edns0.PrivacyCached)
-	w.WriteMsg(m)
+	imr.writeAnswer(w, r, m, crrset, v, msgoptions, edns0.PrivacyCached)
 }
 
-// hasTrustAnchors reports whether this resolver holds any trust anchor, i.e.
-// whether a signed answer could ever be Secure here. A configured anchor counts
-// from the moment it is loaded: a DS anchor has no key in the DNSKEY cache
-// until its zone's DNSKEY RRset has been fetched and matched it, and until then
-// the resolver used to serve what it could not validate as if it had no anchor.
+// hasTrustAnchors reports whether this resolver holds any trust anchor
+// (RRsetCacheT.HasTrustAnchors). A configured anchor counts from the moment it
+// is loaded: until then the resolver used to serve what it could not validate
+// as if it had no anchor.
 func (imr *Imr) hasTrustAnchors() bool {
-	if imr == nil || imr.Cache == nil {
-		return false
-	}
-	if imr.Cache.HasTrustAnchors() {
-		return true
-	}
-	if imr.Cache.DnskeyCache == nil {
-		return false
-	}
-	for _, v := range imr.Cache.DnskeyCache.Map.Items() {
-		if v.TrustAnchor {
-			return true
-		}
-	}
-	return false
+	return imr != nil && imr.Cache != nil && imr.Cache.HasTrustAnchors()
 }

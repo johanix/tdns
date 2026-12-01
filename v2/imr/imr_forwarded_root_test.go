@@ -180,7 +180,6 @@ func TestForwardedAnchorZoneSkipsTheNSStep(t *testing.T) {
 	}, logr)
 	imr := newForwardTestImr(t, rootForward(addr, port))
 	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
-	imr.DnskeyCache = imr.Cache.DnskeyCache
 
 	ic := Config{}
 	ic.TrustAnchorDNSKEY = root.dnskey.String()

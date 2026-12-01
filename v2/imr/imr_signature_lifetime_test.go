@@ -82,9 +82,7 @@ func newLifetimeImr(t *testing.T) (*Imr, *upstreamLog) {
 	}
 	for _, k := range []*fwdSecKey{nsec, nsec3} {
 		zone := k.dnskey.Hdr.Name
-		imr.Cache.DnskeyCache.Set(zone, k.dnskey.KeyTag(), &cache.CachedDnskeyRRset{
-			Name: zone, Keyid: k.dnskey.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure,
-			Dnskey: *k.dnskey, Expiration: cache.Now().Add(30 * 24 * time.Hour)})
+		imr.Cache.AddTrustAnchorKey(zone, k.dnskey)
 		imr.Cache.ZoneMap.Set(zone, &cache.Zone{ZoneName: zone, State: cache.ValidationStateSecure})
 	}
 	return imr, logr

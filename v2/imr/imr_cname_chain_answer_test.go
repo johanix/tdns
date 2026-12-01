@@ -296,13 +296,12 @@ func sigChainImr(t *testing.T) (*Imr, *chainDouble) {
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
 	for _, zone := range []string{sigChainZone, plainZone} {
 		if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-			{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}, Alpn: []string{"do53"}},
+			{Name: "ns." + zone, Addrs: []string{"127.0.0.1"}},
 		}); err != nil {
 			t.Fatalf("AddStub(%s): %v", zone, err)
 		}
 	}
-	imr.Cache.DnskeyCache.Set(sigChainZone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: sigChainZone,
-		Keyid: s.key.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(sigChainZone, s.key)
 	imr.Cache.ZoneMap.Set(sigChainZone, &cache.Zone{ZoneName: sigChainZone, State: cache.ValidationStateSecure})
 	return imr, d
 }
@@ -485,7 +484,7 @@ func freshAnswer(t *testing.T, imr *Imr, qname string, qtype uint16, rrset *core
 	t.Helper()
 	r, opts := verdictQuery{do: true}.msgFor(qname, qtype)
 	w := &fakeResponseWriter{}
-	_, _ = imr.ProcessAuthDNSResponse(context.Background(), qname, qtype, rrset, rcode, cctx, opts, new(dns.Msg), w, r, core.TransportDo53)
+	imr.ProcessAuthDNSResponse(context.Background(), qname, qtype, rrset, rcode, cctx, opts, new(dns.Msg), w, r, core.TransportDo53)
 	if w.msg == nil {
 		t.Fatalf("%s %s: nothing written", qname, dns.TypeToString[qtype])
 	}

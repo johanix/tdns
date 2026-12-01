@@ -166,9 +166,7 @@ func TestForwardValidatesASignedZoneWithNoDSAsInsecure(t *testing.T) {
 				if err := imr.Cache.PrimeFromHintsOnly(""); err != nil {
 					t.Fatalf("PrimeFromHintsOnly: %v", err)
 				}
-				imr.Cache.DnskeyCache.Set(fwdSecParent, parent.dnskey.KeyTag(), &cache.CachedDnskeyRRset{
-					Name: fwdSecParent, Keyid: parent.dnskey.KeyTag(), TrustAnchor: true, State: cache.ValidationStateSecure,
-					Dnskey: *parent.dnskey, Expiration: time.Now().Add(time.Hour)})
+				imr.Cache.AddTrustAnchorKey(fwdSecParent, parent.dnskey)
 				imr.Cache.ZoneMap.Set(fwdSecParent, &cache.Zone{ZoneName: fwdSecParent, State: cache.ValidationStateSecure})
 
 				for i := 1; i <= 2; i++ {

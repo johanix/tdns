@@ -565,7 +565,9 @@ func newTestImr(t *testing.T) *Imr {
 		30*time.Second, // probe interval
 		5,              // failure threshold
 	)
-	return &Imr{Cache: c, FamilyTracker: ft, Options: loopbackTestOptions()}
+	imr := &Imr{Cache: c, FamilyTracker: ft, Options: loopbackTestOptions()}
+	imr.attachCacheHooks() // as New does: the validator fetches through it
+	return imr
 }
 
 // loopbackTestOptions sets allow-loopback-nameservers: the test doubles listen

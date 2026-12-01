@@ -102,8 +102,7 @@ func validatingCNAME(ctx context.Context, name string) bool {
 // cleartext does not count.
 func (imr *Imr) cachedLink(qname string, privacy edns0.PrivacyLevel) (*cache.CachedRRset, string, bool) {
 	link := imr.Cache.Get(qname, dns.TypeCNAME)
-	if link == nil || link.Context != cache.ContextAnswer ||
-		(privacy == edns0.PrivacyStrict && !core.IsEncryptedTransport(link.Transport)) {
+	if link == nil || link.Context != cache.ContextAnswer || !usableUnder(link, privacy) {
 		return nil, "", false
 	}
 	target, ok := cnameTarget(link.RRset)
@@ -269,7 +268,7 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 	var synthesizedFrom string
 	if dname := dnameAbove(r, qname); dname != nil {
 		d := dname.RRs[0].(*dns.DNAME)
-		v, err := imr.Cache.ValidateAnswer(ctx, dname, authority, imr.IterativeDNSQueryFetcher())
+		v, err := imr.Cache.ValidateAnswer(ctx, dname, authority)
 		if err != nil {
 			return "", time.Time{}, fmt.Errorf("DNAME %s: %w", dname.Name, err)
 		}
@@ -292,7 +291,7 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 	} else {
 		link.RRs = []dns.RR{cn}
 		link.RRSIGs = sigsFor(r.Answer, qname, dns.TypeCNAME)
-		v, err := imr.Cache.ValidateAnswer(ctx, link, authority, imr.IterativeDNSQueryFetcher())
+		v, err := imr.Cache.ValidateAnswer(ctx, link, authority)
 		if err != nil {
 			return "", time.Time{}, fmt.Errorf("CNAME %s: %w", qname, err)
 		}
@@ -396,7 +395,7 @@ func (imr *Imr) chainEntry(name string, t uint16, privacy edns0.PrivacyLevel, gr
 	} else if e = imr.Cache.Peek(name, t); e != nil && e.Expiration.Before(cache.Now().Add(-grace)) {
 		e = nil
 	}
-	if e == nil || (privacy == edns0.PrivacyStrict && !core.IsEncryptedTransport(e.Transport)) {
+	if e == nil || !usableUnder(e, privacy) {
 		return nil
 	}
 	return e
@@ -451,13 +450,12 @@ func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, 
 // (chainIncomplete).
 //
 // Each part is judged by the rule for a single answer:
-//   - a positive part (a link, or the data at the end) by dispositionFor, with
-//     a verdict that says "could not tell yet" asked again, as
-//     serveCachedPositive does;
+//   - a positive part (a link, or the data at the end) by judgeAnswer, as a
+//     cached answer is;
 //   - a synthesized CNAME by the verdict of its DNAME, which is served ahead of
 //     it;
 //   - a denial at the end by denialServfail, validated again when it is held
-//     Indeterminate (revalidateDenial), and served with serveNegativeResponse.
+//     Indeterminate (revalidateDenial), and served by addDenial.
 //
 // Any part that fails fails the answer, with that part's EDE. AD is set only
 // when every part is Secure. The rcode is that of the chain's last name (RFC
@@ -466,9 +464,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 	links, final, started, err := imr.chainAt(qname, qtype, msgoptions.Privacy, grace)
 	if err != nil {
 		imr.lgImr().Debug("ImrResponder: refusing a CNAME chain", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
-		m.Answer, m.Ns = nil, nil
-		m.SetRcode(r, dns.RcodeServerFailure)
-		w.WriteMsg(m)
+		writeServfail(w, r, m, 0, "", false)
 		return chainServed
 	}
 	if !started {
@@ -491,44 +487,23 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 	// judge applies the positive-answer rule to one part. False means the
 	// part fails the answer, which has been written as a SERVFAIL.
 	judge := func(e *cache.CachedRRset) bool {
-		state, edeCode, edeText := e.State, e.EDECode, e.EDEText
-		signed := e.RRset != nil && len(e.RRset.RRSIGs) > 0
-		if !verdictReusable(state) && signed && !msgoptions.CD {
-			// With the proof kept for a part synthesized from a wildcard.
-			if v, err := imr.Cache.ValidateAnswer(ctx, e.RRset, e.WildcardProof, imr.IterativeDNSQueryFetcher()); err == nil {
-				state, edeCode, edeText = v.State, v.EDECode, v.EDEText
-			}
-		}
-		disp, ede := imr.dispositionFor(state, edeCode, signed, msgoptions)
-		switch disp {
+		v, _ := imr.judgeAnswer(ctx, qname, qtype, e.RRset, e, msgoptions, false)
+		switch v.disp {
 		case answerServfail:
-			imr.lgImr().Debug("ImrResponder: returning SERVFAIL for a CNAME chain with a part that did not validate",
-				"qname", qname, "qtype", dns.TypeToString[qtype], "part", e.Name, "type", dns.TypeToString[e.RRtype],
-				"state", cache.ValidationStateToString[state], "edeCode", ede)
-			m.Answer, m.Ns = nil, nil
-			m.SetRcode(r, dns.RcodeServerFailure)
-			if r.IsEdns0() != nil {
-				if edeCode != 0 && edeText != "" {
-					edns0.AttachEDEToResponseWithText(m, edeCode, edeText, msgoptions.DO)
-				} else {
-					edns0.AttachEDEToResponse(m, ede)
-				}
-			}
-			w.WriteMsg(m)
+			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
 			return false
 		case answerServe:
 			secure = false
 		}
 		proven = append(proven, e)
-		if edeBeside(state, edeCode) {
-			beside.state, beside.code, beside.text = state, edeCode, edeText
+		if edeBeside(v.state, v.edeCode) {
+			beside.state, beside.code, beside.text = v.state, v.edeCode, v.edeText
 		}
 		return true
 	}
 
 	now := cache.Now()
 	var answer []dns.RR
-	lastName := qname
 	for _, link := range links {
 		verdict := link
 		if link.SynthesizedFrom != "" {
@@ -543,24 +518,17 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 			return chainServed
 		}
 		answer = append(answer, link.ServeAnswer(now, msgoptions.DO)...)
-		lastName, _ = cnameTarget(link.RRset)
 	}
 
 	switch final.Context {
 	case cache.ContextNXDOMAIN, cache.ContextNoErrNoAns:
 		final = imr.revalidateDenial(ctx, final, msgoptions)
-		if servfail, ede := imr.denialServfail(final, msgoptions); servfail {
-			writeDenialServfail(w, r, m, ede)
+		if imr.servfailDenial(w, r, m, final, msgoptions) {
 			return chainServed
 		}
-		rcode := dns.RcodeSuccess
-		if final.Context == cache.ContextNXDOMAIN {
-			rcode = negativeRcode(final, msgoptions)
-		}
-		m.SetRcode(r, rcode)
+		addDenial(m, r, final, msgoptions)
 		m.Answer = answer
-		imr.serveNegativeResponse(ctx, lastName, qtype, msgoptions, m, r, final)
-		m.AuthenticatedData = m.AuthenticatedData && secure && adWanted(r, msgoptions)
+		m.AuthenticatedData = m.AuthenticatedData && secure
 	default:
 		if !judge(final) {
 			return chainServed

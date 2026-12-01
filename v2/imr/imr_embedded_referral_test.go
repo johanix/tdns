@@ -5,12 +5,16 @@
 package imr
 
 import (
+	"context"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/johanix/tdns/v2/cache"
 	"github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -37,7 +41,8 @@ const (
 // section, embZone's delegation to embNS (in another zone, so without glue)
 // in the authority section, and rcode. With parentSOA the authority section
 // also holds the parent's SOA. embNS's zone and embZone itself are on ::1.
-func embeddedReferralImr(t *testing.T, rcode int, parentSOA bool) *Imr {
+// The counter records the DS questions for embZone the parent received.
+func embeddedReferralImr(t *testing.T, rcode int, parentSOA bool) (*Imr, *atomic.Int32) {
 	t.Helper()
 	unrelated := mustRR(t, "unrelated."+embParent+" 300 IN TXT \"not the answer\"")
 	delegation := mustRR(t, embZone+" 300 IN NS "+embNS)
@@ -46,10 +51,15 @@ func embeddedReferralImr(t *testing.T, rcode int, parentSOA bool) *Imr {
 	}
 	nsAAAA := mustRR(t, embNS+" 300 IN AAAA ::1")
 
+	var dsQuestions atomic.Int32
 	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
-		if dns.IsSubDomain(embZone, dns.CanonicalName(r.Question[0].Name)) {
+		q := r.Question[0]
+		if q.Qtype == dns.TypeDS && dns.CanonicalName(q.Name) == embZone {
+			dsQuestions.Add(1)
+		}
+		if dns.IsSubDomain(embZone, dns.CanonicalName(q.Name)) {
 			m.Rcode = rcode
 			m.Answer = append(m.Answer, unrelated)
 			m.Ns = append(m.Ns, delegation)
@@ -85,13 +95,13 @@ func embeddedReferralImr(t *testing.T, rcode int, parentSOA bool) *Imr {
 	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, p, nil)
 	for zone, addr := range map[string]string{embParent: "127.0.0.1", embOther: "::1"} {
 		if err := imr.Cache.AddStub(zone, []cache.AuthServer{
-			{Name: "ns." + zone, Addrs: []string{addr}, Alpn: []string{"do53"}},
+			{Name: "ns." + zone, Addrs: []string{addr}},
 		}); err != nil {
 			t.Fatalf("AddStub %s: %v", zone, err)
 		}
 	}
 	imr.Cache.ZoneMap.Set(".", &cache.Zone{ZoneName: ".", State: cache.ValidationStateIndeterminate})
-	return imr
+	return imr, &dsQuestions
 }
 
 // The first lookup below the child is answered, the delegation is cached, and
@@ -99,7 +109,7 @@ func embeddedReferralImr(t *testing.T, rcode int, parentSOA bool) *Imr {
 // were SERVFAIL: the child's server map was stored empty and its NS RRset not
 // at all, so its nameservers could not be looked up.
 func TestAnEmbeddedReferralIsCachedAndFollowed(t *testing.T) {
-	imr := embeddedReferralImr(t, dns.RcodeSuccess, false)
+	imr, _ := embeddedReferralImr(t, dns.RcodeSuccess, false)
 	for _, qname := range []string{"www." + embZone, "mail." + embZone} {
 		got := askReferralImr(t, imr, qname)
 		if got.Rcode != dns.RcodeSuccess || len(got.Answer) != 1 {
@@ -128,7 +138,7 @@ func TestAnEmbeddedReferralTheReferralPathRefusesCachesNothing(t *testing.T) {
 		{"SOA of the parent", dns.RcodeSuccess, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			imr := embeddedReferralImr(t, tc.rcode, tc.parentSOA)
+			imr, _ := embeddedReferralImr(t, tc.rcode, tc.parentSOA)
 			askReferralImr(t, imr, "www."+embZone)
 			if ns := imr.Cache.Get(embZone, dns.TypeNS); ns != nil {
 				t.Errorf("%s NS cached: %+v", embZone, ns)
@@ -137,5 +147,29 @@ func TestAnEmbeddedReferralTheReferralPathRefusesCachesNothing(t *testing.T) {
 				t.Errorf("%s has a server map (%d servers), want none", embZone, len(sm))
 			}
 		})
+	}
+}
+
+// The DS for the child is asked of the parent (FindClosestKnownZoneFor), and
+// this parent answers it with the embedded referral to the child. Following
+// that referral asks the parent again, which sends the same reply: the lookup
+// ends there, as a second referral to a zone already followed does
+// (handleReferral). Before, the referral was followed with nothing recorded,
+// and the parent was asked again and again until the caller's deadline.
+func TestAnEmbeddedReferralBackToTheParentEnds(t *testing.T) {
+	imr, dsQuestions := embeddedReferralImr(t, dns.RcodeSuccess, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _, _, _, err := imr.IterativeDNSQuery(ctx, embZone, dns.TypeDS, nil, false, edns0.PrivacyNone)
+	if err == nil {
+		t.Error("no error, but the parent answers the DS question only with a referral to the child")
+	}
+	if ctx.Err() != nil {
+		t.Errorf("the lookup ran until the deadline: %v", err)
+	}
+	// At least once: a lookup that fails before it reaches the parent passes
+	// the checks above too, and would show nothing about the referral loop.
+	if n := dsQuestions.Load(); n < 1 || n > 2 {
+		t.Errorf("the parent was asked for the DS %d times, want 1 or 2", n)
 	}
 }
