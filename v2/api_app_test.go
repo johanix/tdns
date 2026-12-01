@@ -451,6 +451,29 @@ func TestAppClientZoneModify(t *testing.T) {
 	if _, ok := Zones.Get("inline-theirs.example."); ok {
 		t.Error("the refused add left its zone")
 	}
+	// Another secret gets the same refusal: the owner is checked before
+	// the secrets are compared, so the answer does not tell whether a
+	// guess matches. The client's own key, and an operator, still get
+	// the collision.
+	const otherSecret = "YWJjZGVmZ2hpamtsbW5vcA=="
+	guess := theirsInline
+	guess.TsigSecret = otherSecret
+	if resp := postZone(t, guess, &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, "TSIG key theirs. exists and is not a key of API owner cert:provisioner") {
+		t.Errorf("modify with another's key inline, another secret: %q, want the same refusal", resp.ErrorMsg)
+	}
+	guessAdd := inlineAdd
+	guessAdd.TsigSecret = otherSecret
+	if resp := postZone(t, guessAdd, &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, "TSIG key theirs. exists and is not a key of API owner cert:provisioner") {
+		t.Errorf("add with another's key inline, another secret: %q, want the same refusal", resp.ErrorMsg)
+	}
+	ownGuess := inline
+	ownGuess.TsigSecret = otherSecret
+	if resp := postZone(t, ownGuess, &appCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, "different secret") {
+		t.Errorf("modify with its own inline key, another secret: %q, want the collision", resp.ErrorMsg)
+	}
+	if resp := postZone(t, guess, &certCaller); !resp.Error || !strings.Contains(resp.ErrorMsg, "different secret") {
+		t.Errorf("an operator's modify with another's key, another secret: %q, want the collision", resp.ErrorMsg)
+	}
 	if resp := postZone(t, theirsInline, &certCaller); resp.Error {
 		t.Errorf("an operator's modify with another's key inline: %s", resp.ErrorMsg)
 	}
@@ -1098,20 +1121,29 @@ func TestAppPrimaryAddRefusesAnotherOwnersInlineKey(t *testing.T) {
 	conf.Internal.KeyDB = newTestKeyDB(t)
 	conf.Internal.TsigKeyStore = NewTsigKeyStore()
 	withTestTemplates(t, map[string]ZoneConf{"dyn-test": dynPrimaryTestTemplate(t.TempDir())})
-	if _, err := conf.Internal.KeyDB.TsigKeyMgmt(conf, nil, KeystorePost{SubCommand: "add", TsigKeyname: "theirs.",
-		TsigAlgorithm: "hmac-sha256", TsigSecret: b64Secret16, Owner: "cert:other", Creator: "test"}); err != nil {
+	resp, err := conf.Internal.KeyDB.TsigKeyMgmt(conf, nil, KeystorePost{SubCommand: "add", TsigKeyname: "theirs.",
+		TsigAlgorithm: "hmac-sha256", TsigSecret: b64Secret16, Owner: "cert:other", Creator: "test"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err := conf.ProvisionDynamicZone(context.Background(), DynamicZoneInput{
-		Name: "p2.example", Type: Primary, Template: "dyn-test",
-		TsigName: "theirs.", TsigSecret: b64Secret16,
-		AppClient: "provisioner", ApiOwner: "cert:provisioner",
-	}, true)
-	if err == nil || !strings.Contains(err.Error(), "TSIG key theirs. exists and is not a key of API owner cert:provisioner") {
-		t.Errorf("an application's primary add with another's key inline: %v, want it refused", err)
+	// In the key store too, where staging compares the secrets.
+	if err := ApplyTsigCacheDelta(conf.Internal.TsigKeyStore, conf.Internal.KeyDB, resp.TsigCacheDelta); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := Zones.Get("p2.example."); ok {
-		t.Error("the refused primary add left its zone")
+	// Another secret too: the same refusal, so the answer does not tell
+	// whether a guess matches.
+	for _, secret := range []string{b64Secret16, "YWJjZGVmZ2hpamtsbW5vcA=="} {
+		_, err := conf.ProvisionDynamicZone(context.Background(), DynamicZoneInput{
+			Name: "p2.example", Type: Primary, Template: "dyn-test",
+			TsigName: "theirs.", TsigSecret: secret,
+			AppClient: "provisioner", ApiOwner: "cert:provisioner",
+		}, true)
+		if err == nil || !strings.Contains(err.Error(), "TSIG key theirs. exists and is not a key of API owner cert:provisioner") {
+			t.Errorf("an application's primary add with another's key inline, secret %s: %v, want it refused", secret, err)
+		}
+		if _, ok := Zones.Get("p2.example."); ok {
+			t.Error("the refused primary add left its zone")
+		}
 	}
 }
 

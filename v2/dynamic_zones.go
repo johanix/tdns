@@ -1184,19 +1184,20 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 		return conf.provisionDynamicPrimary(ctx, in, fromAPI)
 	}
 
+	// Before the check that the keys exist, so that an application client
+	// gets one answer for a key it does not own and for one that is not
+	// there at all; and before staging compares an inline key's secret
+	// with an existing key's (inlineTsigKeyOf).
+	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, inlineTsigKeyOf(&in)); err != nil {
+		return "", err
+	}
+
 	// Stage an inline TSIG key (tsig_name/secret/algo) and apply it to keyless
 	// primaries. Staging only validates + rewrites; the key is committed to the
 	// live store later (after persistence), so a rejected add installs nothing.
 	staged, serr := conf.stageInlineTsigKey(&in)
 	if serr != nil {
 		return "", fmt.Errorf("zone %s: %w", name, serr)
-	}
-
-	// Before the check that the keys exist, so that an application client
-	// gets one answer for a key it does not own and for one that is not
-	// there at all.
-	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, staged); err != nil {
-		return "", err
 	}
 
 	// Validate every primary's key: NOKEY (no TSIG), a name defined in the keys:
@@ -1696,14 +1697,15 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 	if err := ValidateTransferSrc(fmt.Sprintf("zone %s: transfer-src", name), in.TransferSrc); err != nil {
 		return "", err
 	}
+	// Before staging compares an inline key's secret (inlineTsigKeyOf).
+	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, inlineTsigKeyOf(&in)); err != nil {
+		return "", err
+	}
 	// Stage an inline TSIG key (validate + rewrite keyless primaries) without
 	// mutating the live store. The key is committed only after the modify succeeds.
 	staged, serr := conf.stageInlineTsigKey(&in)
 	if serr != nil {
 		return "", fmt.Errorf("zone %s: %w", name, serr)
-	}
-	if err := conf.appTsigKeyRefusal(in.AppClient, name, in.Primaries, staged); err != nil {
-		return "", err
 	}
 	// When primaries are supplied they REPLACE the set, so every entry must be
 	// complete (empty in.Primaries means "keep the old set" and skips this).
