@@ -288,7 +288,10 @@ func TestAnUnsyncedConfigRewriteKeepsTheAddAndTheModify(t *testing.T) {
 		t.Fatalf("modify with an unsynced rewrite: %v", err)
 	}
 	enqueued("the modify")
-	modified, _ := Zones.Get(sec)
+	modified, ok := Zones.Get(sec)
+	if !ok {
+		t.Fatal("the modify removed the zone")
+	}
 	if modified == added || firstUpstreamAddr(modified.Upstreams) != "192.0.2.9:53" {
 		t.Errorf("the modify was rolled back: upstream %q", firstUpstreamAddr(modified.Upstreams))
 	}
@@ -358,7 +361,22 @@ func TestADynamicConfigWriteNeverPutsBackAnOlderSnapshot(t *testing.T) {
 	dynamicConfigMutex.Lock()
 	done := make(chan error, 1)
 	go func() { done <- conf.WriteDynamicConfigFile() }()
-	<-atLock
+	// A writer that never reaches the hook fails the test here, rather
+	// than stalling the package with the lock held; one still running is
+	// joined first, as below.
+	select {
+	case <-atLock:
+	case werr := <-done:
+		dynamicConfigMutex.Unlock()
+		t.Fatalf("the writer returned without reaching the lock (error %v)", werr)
+	case <-time.After(10 * time.Second):
+		dynamicConfigMutex.Unlock()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+		}
+		t.Fatal("the writer did not reach the lock")
+	}
 	Zones.Remove(name)
 	err := conf.writeDynamicConfigFileLocked(conf.getDynamicZonesFromZonesMap())
 	dynamicConfigMutex.Unlock()

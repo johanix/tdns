@@ -1670,21 +1670,59 @@ func (conf *Config) RemoveDynamicZoneFor(app, name string, keepKeys bool) (*Zone
 
 	// Best-effort remove the persisted zone files. One that stays is
 	// reported (ZoneFiles): a later add of the name loads it, and an
-	// application's add of the name is refused for it.
-	var kept []string
+	// application's add of the name is refused for it. An unlink is on
+	// disk once the file's directory is synced: until then a crash can
+	// bring the file back, which the dynamic config synced above no longer
+	// names, and a later add of the name loads it. A file whose directory
+	// could not be synced is reported (ZoneFilesNotSynced).
+	var kept, removed []string
 	for _, zoneFilePath := range conf.dynamicZoneFiles(name, zd) {
-		if err := os.Remove(zoneFilePath); err != nil && !os.IsNotExist(err) {
-			lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zoneFilePath, "error", err)
-			kept = append(kept, zoneFilePath)
+		if err := os.Remove(zoneFilePath); err != nil {
+			if !os.IsNotExist(err) {
+				lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zoneFilePath, "error", err)
+				kept = append(kept, zoneFilePath)
+			}
+			continue
 		}
+		removed = append(removed, zoneFilePath)
 	}
+	notSynced := syncRemovedZoneFiles(name, removed)
 	conf.dropZoneRefreshState(name)
 
 	r := conf.removeZoneKeys(name, keepKeys)
 	r.ZoneFiles = kept
+	r.ZoneFilesNotSynced = notSynced
 	r.forApp = app != ""
 	return r, nil
 }
+
+// syncRemovedZoneFiles syncs the directory of each zone file a delete of
+// zone removed, once per directory, so that the unlink is on disk, and
+// returns the files whose directory could not be synced.
+func syncRemovedZoneFiles(zone string, files []string) []string {
+	errs := map[string]error{}
+	var notSynced []string
+	for _, f := range files {
+		dir := filepath.Dir(f)
+		err, done := errs[dir]
+		if !done {
+			err = syncRemovedZoneFileDir(dir)
+			errs[dir] = err
+			if err != nil {
+				lg.Error("zone delete: a zone file is removed, but the removal is not on disk",
+					"zone", zone, "dir", dir, "error", err)
+			}
+		}
+		if err != nil {
+			notSynced = append(notSynced, f)
+		}
+	}
+	return notSynced
+}
+
+// syncRemovedZoneFileDir syncs a removed zone file's directory; a test
+// replaces it to make the sync fail.
+var syncRemovedZoneFileDir = syncZoneDirectory
 
 // dropZoneRefreshState drops a deleted zone's refresh confirmation. Not
 // housekeeping: a stamp that outlives its zone is inherited by the next zone

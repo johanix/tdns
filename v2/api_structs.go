@@ -472,11 +472,17 @@ type ZoneRemoval struct {
 	// add loads them too, and an application client's add of the name is
 	// refused while one is there (appZoneFileRefusal).
 	ZoneFiles []string `json:"zonefiles,omitempty"`
+	// ZoneFilesNotSynced, set by a synced delete only, are the zone files
+	// it removed whose directory could not be synced afterwards: the
+	// removal is not on disk, so a crash can bring one back, which a
+	// later add of the name then loads.
+	ZoneFilesNotSynced []string `json:"zonefilesnotsynced,omitempty"`
 	// forApp: an application client's delete. It cannot remove keys or
 	// files on the server, so Msg tells it the outcome without the
 	// internal errors, paths and commands an operator gets
-	// (outcomeLines), and what blocks its re-add (leftoverLines); the
-	// report it gets leaves them out too (forClient).
+	// (outcomeLines, notSyncedFileLines), and what blocks its re-add
+	// (leftoverLines); the report it gets leaves them out too
+	// (forClient).
 	forApp bool
 }
 
