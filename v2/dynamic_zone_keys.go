@@ -263,11 +263,14 @@ func (r *ZoneRemoval) Msg() string {
 }
 
 // keyDeleteCommands are the commands that delete the zone's keys by hand,
-// indented, one per line, to copy whole.
+// indented, one per line, to copy whole. The zone is quoted when a shell
+// would change it: a zone name may hold a glob character, as in
+// "*.example.", which a shell could expand to another zone's name.
 func (r *ZoneRemoval) keyDeleteCommands() []string {
+	zone := shellWord(r.Zone)
 	return []string{
-		fmt.Sprintf("  keystore dnssec clear --zone %s --force", r.Zone),
-		fmt.Sprintf("  keystore sig0 delete --zone %s --keyid <keyid>", r.Zone),
+		fmt.Sprintf("  keystore dnssec clear --zone %s --force", zone),
+		fmt.Sprintf("  keystore sig0 delete --zone %s --keyid <keyid>", zone),
 	}
 }
 
