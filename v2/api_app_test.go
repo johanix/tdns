@@ -1575,6 +1575,63 @@ func TestAppZoneUpdateIsOrderedWithSetOwner(t *testing.T) {
 	}
 }
 
+// A catalog member takes its owner from its catalog zone, and an
+// application's update of a member is checked and published under the
+// member's zd.mu, which a setowner of the catalog zone does not take to
+// give it its owner. It takes and gives back each member's zd.mu once the
+// owner is in force: an update checked for the old owner has published
+// before the setowner returns, and one checked after it is refused.
+func TestAppCatalogMemberUpdateIsOrderedWithSetOwner(t *testing.T) {
+	scopeZones(t)
+	cat := &ZoneData{ZoneName: "ocat.example.", ZoneType: Primary,
+		Options: map[ZoneOption]bool{OptCatalogZone: true}}
+	cat.setApiOwner("cert:provisioner")
+	Zones.Set(cat.ZoneName, cat)
+	member := &ZoneData{ZoneName: "omember.example.", ZoneType: Secondary, SourceCatalog: cat.ZoneName,
+		Options: map[ZoneOption]bool{OptAutomaticZone: true}}
+	Zones.Set(member.ZoneName, member)
+	ur := UpdateRequest{Cmd: "ZONE-UPDATE", ZoneName: member.ZoneName, PreAuthorized: true,
+		AppClient: "provisioner", AppZone: member}
+
+	// As applyZoneUpdate: the check, then the stage and the publish, in
+	// one hold of the member's zd.mu.
+	member.mu.Lock()
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			member.mu.Unlock()
+		}
+	})
+	if err := member.appUpdateTargetRefusalLocked(ur); err != nil {
+		t.Fatalf("the update of a member of the own catalog zone: %v", err)
+	}
+	handed := make(chan error, 1)
+	go func() {
+		_, _, err := Conf.SetZoneApiOwner(cat.ZoneName, "cert:other")
+		handed <- err
+	}()
+	awaitBlocked(t, "the catalog setowner waiting for the member's update", handed, func() bool {
+		return goroutineWaitsIn(".SetZoneApiOwner(")
+	})
+	member.mu.Unlock()
+	locked = false
+
+	select {
+	case err := <-handed:
+		if err != nil {
+			t.Fatalf("setowner: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the catalog setowner did not complete after the member's update")
+	}
+	member.mu.Lock()
+	err := member.appUpdateTargetRefusalLocked(ur)
+	member.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "not a zone of API owner cert:provisioner") {
+		t.Errorf("a member update checked after the setowner: %v, want it refused", err)
+	}
+}
+
 // rollover/when reads a zone's keys by its name, so for an application
 // client it answers only when the zone its ownership was checked on is
 // still the one served under that name once the answer is computed: a

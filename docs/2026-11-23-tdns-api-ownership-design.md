@@ -577,7 +577,11 @@ Part B (application clients and zone scope):
   is refused; operators' updates go to the zone of their name, as before.
   `zone setowner` gives a zone its new owner under `zd.mu` (taken before
   `dynamicConfigMutex`), so an update checked for the old owner is
-  published before the handover is in force.
+  published before the handover is in force. A catalog member takes its
+  owner from its catalog zone, and its updates hold the member's `zd.mu`:
+  a setowner of a catalog zone then takes and gives back each member's
+  `zd.mu`, one at a time, so a member update checked for the old owner
+  has published before setowner returns (CodeRabbit on #1188).
 - After CodeRabbit (on #1188): an application's `freeze` and `thaw` check
   its ownership again under `templateApplyMu`, as a rollover write does,
   and `rollover when`, like `rollover status`, refuses an application
