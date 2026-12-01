@@ -366,17 +366,20 @@ func TestApplyImrEngineReload_ClientStatsSlots(t *testing.T) {
 			t.Errorf("reload of a negative client-stats-slots: err %v, want a refusal naming it", err)
 		}
 	})
-	t.Run("old max-clients ignored", func(t *testing.T) {
-		body := imrRootForward + "   client-stats:\n      enabled: true\n      max-clients: 100\n"
-		conf := bootImrFromFile(t, body)
-		res, err := conf.applyImrEngineReload()
-		if err != nil {
-			t.Fatalf("reload with the old max-clients line: %v", err)
-		}
-		if len(res.RestartRequired) != 0 {
-			t.Errorf("unchanged file reported as needing a restart: %v", res.RestartRequired)
-		}
-	})
+	// Spelled as the docs have it, and otherwise: the start matches the key
+	// without regard to case, and so must the reload.
+	for _, line := range []string{"   client-stats:\n      enabled: true\n      max-clients: 100\n", "   Client-Stats:\n      enabled: true\n      Max-Clients: 100\n"} {
+		t.Run("old max-clients ignored: "+strings.Fields(line)[0], func(t *testing.T) {
+			conf := bootImrFromFile(t, imrRootForward+line)
+			res, err := conf.applyImrEngineReload()
+			if err != nil {
+				t.Fatalf("reload with the old max-clients line: %v", err)
+			}
+			if len(res.RestartRequired) != 0 {
+				t.Errorf("unchanged file reported as needing a restart: %v", res.RestartRequired)
+			}
+		})
+	}
 }
 
 // TestApplyImrEngineReload_RejectedTableLeavesConfigAlone: a block that

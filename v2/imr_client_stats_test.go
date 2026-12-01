@@ -156,6 +156,24 @@ func TestClientStatsMaxClientsIsDeprecated(t *testing.T) {
 	if len(unknown) != 0 || len(deprecated) != 1 || !strings.Contains(deprecated[0].advice, "imrengine.tuning.client-stats-slots") {
 		t.Errorf("deprecated %+v, unknown %v: want a migration message naming imrengine.tuning.client-stats-slots", deprecated, unknown)
 	}
+	if len(deprecated) == 1 && (!deprecated[0].warn || !strings.Contains(deprecated[0].advice, "not carried over")) {
+		t.Errorf("%+v: want a warning that says the old value is not carried over", deprecated[0])
+	}
+}
+
+// deleteConfigPath finds a key in any spelling, and only on its own path.
+func TestDeleteConfigPathIgnoresCase(t *testing.T) {
+	raw := map[string]interface{}{"Client-Stats": map[string]interface{}{"Max-Clients": 100, "enabled": true}}
+	if !deleteConfigPath(raw, []string{"client-stats", "max-clients"}) {
+		t.Fatal("Client-Stats.Max-Clients not found as client-stats.max-clients")
+	}
+	inner := raw["Client-Stats"].(map[string]interface{})
+	if _, ok := inner["Max-Clients"]; ok || inner["enabled"] != true {
+		t.Errorf("after the delete: %v, want only enabled left", inner)
+	}
+	if deleteConfigPath(raw, []string{"client-stats", "max-clients"}) {
+		t.Error("a key already deleted was found again")
+	}
 }
 
 // Off: every listener gets the handler itself, not a wrapper. On: each

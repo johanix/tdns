@@ -45,9 +45,12 @@ import (
 // one instead, and the reset reads the retired period only once that count is
 // zero. Nothing blocks a query; only a reset waits, for counts in progress.
 //
-// What is counted is queries (opcode QUERY): NOTIFY and UPDATE are not. A
-// zone transfer is a query and is counted under its transport. No query names
-// and no answers are recorded.
+// What is counted is queries (opcode QUERY) with a question: NOTIFY and
+// UPDATE are not, nor a message with no question section, which DoT answers
+// FORMERR before its handler runs. Nor is a request whose TSIG fails: on Do53
+// and DoT, the transports that check TSIG, the counter sits inside that
+// check. A zone transfer is a query and is counted under its transport. No
+// query names and no answers are recorded.
 
 const (
 	// DefaultAuthClientStatsSlots is authengine.tuning.client-stats-slots
@@ -287,14 +290,14 @@ func authQueryStatsFor(conf *Config) *AuthQueryStats {
 	return newAuthQueryStats(slots)
 }
 
-// countAuthQueries returns handler, counting each query (opcode QUERY) by its
-// client and t first. With s nil it returns handler itself.
+// countAuthQueries returns handler, counting each query (opcode QUERY, with a
+// question) by its client and t first. With s nil it returns handler itself.
 func countAuthQueries(s *AuthQueryStats, t clientTransport, handler func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg) {
 	if s == nil {
 		return handler
 	}
 	return func(w dns.ResponseWriter, r *dns.Msg) {
-		if r != nil && r.Opcode == dns.OpcodeQuery {
+		if r != nil && r.Opcode == dns.OpcodeQuery && len(r.Question) > 0 {
 			s.record(w.RemoteAddr(), t, queryPrivacy(r), time.Now())
 		}
 		handler(w, r)

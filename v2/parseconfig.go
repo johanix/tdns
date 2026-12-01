@@ -371,8 +371,10 @@ type deprecatedConfigKey struct {
 // or doc so an operator can find the migration.
 var deprecatedConfigKeys = append([]deprecatedConfigKey{
 	// The client counters' cap is one tuning knob in both engines (tdns#1228).
-	{match: "imrengine.client-stats.max-clients", exact: true,
-		advice: "imrengine.client-stats.max-clients moved to imrengine.tuning.client-stats-slots (default 128), the same knob as authengine.tuning.client-stats-slots"},
+	// Warn, not error: the daemon runs as configured otherwise, with the
+	// default cap, and the line only needs deleting.
+	{match: "imrengine.client-stats.max-clients", exact: true, warn: true,
+		advice: "imrengine.client-stats.max-clients is no longer read: the cap is imrengine.tuning.client-stats-slots, default 128, the same knob as authengine.tuning.client-stats-slots. The old value is not carried over: set the new key if 128 is not what you want, and delete this line"},
 	// API keys and the plaintext TCP API are gone (2026-11-27): the TCP API
 	// is TLS 1.3, and clients authenticate with a certificate pinned in the
 	// access file.
@@ -2650,20 +2652,27 @@ func dropDeprecatedImrEngineKeys(raw interface{}) {
 }
 
 // deleteConfigPath deletes the key at path from a raw config map, reporting
-// whether it was there.
+// whether it was there. Keys are matched without regard to case, as
+// classifyUnusedConfigKeys matches them at start: the map keeps the file's
+// spelling.
 func deleteConfigPath(node interface{}, path []string) bool {
 	m, ok := node.(map[string]interface{})
 	if !ok || len(path) == 0 {
 		return false
 	}
-	if len(path) == 1 {
-		if _, ok := m[path[0]]; !ok {
-			return false
+	for k, v := range m {
+		if !strings.EqualFold(k, path[0]) {
+			continue
 		}
-		delete(m, path[0])
-		return true
+		if len(path) == 1 {
+			delete(m, k)
+			return true
+		}
+		if deleteConfigPath(v, path[1:]) {
+			return true
+		}
 	}
-	return deleteConfigPath(m[path[0]], path[1:])
+	return false
 }
 
 // reloadTsigKeysFromFile re-reads the config file and decodes just the keys:

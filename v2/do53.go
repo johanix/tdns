@@ -67,14 +67,18 @@ func DnsEngine(ctx context.Context, conf *Config) error {
 		lgDns.Warn("DnsEngine: debug-do53-queries-refused is set: queries over Do53 are REFUSED (EDE 18), except _dns SVCB and DNSKEY; NOTIFY and UPDATE are handled as usual. This breaks RFC requirements on purpose, for testing only",
 			"addresses", conf.Listeners.Addresses)
 	}
-	do53 := do53Handler(refuseQueries, authDNSHandler)
-	dnsMux.HandleFunc(".", countAuthQueries(cs, ctDo53UDP, do53))
+	do53For := func(t clientTransport) func(dns.ResponseWriter, *dns.Msg) {
+		return do53Handler(refuseQueries, authDNSHandler, func(h func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg) {
+			return countAuthQueries(cs, t, h)
+		})
+	}
+	dnsMux.HandleFunc(".", do53For(ctDo53UDP))
 	// TCP gets a mux of its own only when there are counters: its handler
 	// then counts into another column.
 	dnsMuxTCP := dnsMux
 	if cs != nil {
 		dnsMuxTCP = dns.NewServeMux()
-		dnsMuxTCP.HandleFunc(".", countAuthQueries(cs, ctDo53TCP, do53))
+		dnsMuxTCP.HandleFunc(".", do53For(ctDo53TCP))
 	}
 
 	addresses := conf.Listeners.Addresses

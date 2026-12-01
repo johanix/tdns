@@ -85,6 +85,42 @@ func TestCountAuthQueries(t *testing.T) {
 	}
 }
 
+// On Do53 the counter runs inside the TSIG check, as on DoT: a request whose
+// TSIG fails is not counted. A query refused by debug-do53-queries-refused is
+// (the client did try Do53), and a message with no question is not.
+func TestDo53CountsAsDoT(t *testing.T) {
+	s := newAuthQueryStats(0)
+	served := 0
+	auth := func(w dns.ResponseWriter, r *dns.Msg) {
+		served++
+		m := new(dns.Msg)
+		m.SetReply(r)
+		_ = w.WriteMsg(m)
+	}
+	count := func(h func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg) {
+		return countAuthQueries(s, ctDo53UDP, h)
+	}
+
+	signed := queryMsg()
+	signed.SetTsig("key.example.", dns.HmacSHA256, 300, time.Now().Unix())
+	do53Handler(false, auth, count)(&fakeRW{remote: udpFrom("192.0.2.1"), tsigStatus: dns.ErrSig}, signed)
+	if n := reportTotal(s.Snapshot(nil, false)); n != 0 || served != 0 {
+		t.Errorf("TSIG failed: %d counted, handler ran %d times; want neither", n, served)
+	}
+
+	do53Handler(true, auth, count)(&fakeRW{remote: udpFrom("192.0.2.1")}, queryMsg())
+	if n := reportTotal(s.Snapshot(nil, false)); n != 1 {
+		t.Errorf("refused Do53 query: %d counted, want 1", n)
+	}
+
+	empty := new(dns.Msg)
+	empty.Opcode = dns.OpcodeQuery
+	countAuthQueries(s, ctDoQ, auth)(&fakeRW{remote: udpFrom("192.0.2.1")}, empty)
+	if n := reportTotal(s.Snapshot(nil, false)); n != 1 {
+		t.Errorf("a message with no question was counted: total %d, want 1", n)
+	}
+}
+
 // The first N clients get a row each and keep it; later clients are counted
 // under the others; a client seen as 192.0.2.1 and as ::ffff:192.0.2.1 is one.
 func TestAuthQueryStatsFirstClientsOnly(t *testing.T) {
