@@ -211,6 +211,82 @@ func TestCNAMEIntoResolverArpaKeepsTheLinksPrivacy(t *testing.T) {
 	}
 }
 
+// A chain is as private as its cleartext link, if it has one, whether that
+// link was fetched with the question or read from the cache on the way. A
+// link read from the cache used to count for nothing: a chain that went on
+// over DoT from a link that had come in over Do53 was reported encrypted.
+func TestCachedCleartextLinkMakesTheChainCleartext(t *testing.T) {
+	cert, pool := newUpstreamTestCert(t)
+	// a.example. holds the link; asking for its AAAA leaves the link in the
+	// cache, and end.b.example.'s A, asked for after, is not.
+	linkAnswers := map[string]*dns.Msg{
+		"start.a.example. AAAA": {Answer: rrs(t, "start.a.example. 300 IN CNAME end.b.example.")},
+	}
+	endAnswers := map[string]*dns.Msg{
+		"end.b.example. AAAA": {Ns: rrs(t, "b.example. 300 IN SOA ns.b.example. hostmaster.b.example. 1 3600 600 86400 300")},
+		"end.b.example. A":    {Answer: rrs(t, "end.b.example. 300 IN A 192.0.2.1")},
+	}
+	for _, tc := range []struct {
+		name string
+		dot  bool // the link's upstream; the end's is always DoT
+		want edns0.PrivacyStatus
+	}{
+		{"Do53 link", false, edns0.PrivacyCleartext},
+		{"DoT link", true, edns0.PrivacyEncrypted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c *tls.Certificate
+			if tc.dot {
+				c = &cert
+			}
+			laddr, lport := startResolverArpaUpstream(t, linkAnswers, &upstreamLog{}, c)
+			link := UpstreamConf{Addr: laddr, Port: lport}
+			if tc.dot {
+				link.Transport, link.TLSServerName = "dot", "dns.test.example"
+			}
+			eaddr, eport := startResolverArpaUpstream(t, endAnswers, &upstreamLog{}, &cert)
+			imr := newForwardTestImr(t, []ForwardConf{
+				{Zone: "a.example.", Upstreams: []UpstreamConf{link}},
+				{Zone: "b.example.", Upstreams: []UpstreamConf{
+					{Addr: eaddr, Port: eport, Transport: "dot", TLSServerName: "dns.test.example"},
+				}},
+			})
+			for _, fz := range imr.ForwardZones() {
+				trustUpstreamCert(t, fz, pool)
+			}
+
+			for _, qtype := range []uint16{dns.TypeAAAA, dns.TypeA} {
+				r := new(dns.Msg)
+				r.SetQuestion("start.a.example.", qtype)
+				r.RecursionDesired = true
+				if err := edns0.AddPrivacyLevelToMessage(r, edns0.PrivacyOpportunistic); err != nil {
+					t.Fatalf("AddPrivacyLevelToMessage: %v", err)
+				}
+				msgoptions, err := edns0.ExtractFlagsAndEDNS0Options(r)
+				if err != nil || !msgoptions.HasPrivacy {
+					t.Fatalf("ExtractFlagsAndEDNS0Options: %v", err)
+				}
+				cw := &captureWriter{}
+				imr.Responder(context.Background(), cw, r, "start.a.example.", qtype, msgoptions)
+				if cw.writes != 1 || cw.got == nil {
+					t.Fatalf("%s: %d responses written, want 1", dns.TypeToString[qtype], cw.writes)
+				}
+				if qtype != dns.TypeA {
+					continue
+				}
+				m := cw.got
+				if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 2 {
+					t.Errorf("A: rcode %s, answer %v; want NOERROR, the CNAME and the A", dns.RcodeToString[m.Rcode], m.Answer)
+				}
+				got, found := edns0.ExtractPrivacyStatus(m.IsEdns0())
+				if !found || got != tc.want {
+					t.Errorf("A: PRIVACY status %s (found %v), want %s", got, found, tc.want)
+				}
+			}
+		})
+	}
+}
+
 // A trust-ad upstream's answer is taken as it is, CNAME chain and all, but a
 // chain into resolver.arpa ends at the first name there, as a chain the
 // resolver follows itself does: the answer is the CNAMEs from the question to

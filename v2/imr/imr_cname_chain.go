@@ -332,10 +332,7 @@ func (imr *Imr) answerViaCNAME(ctx context.Context, qname string, qtype uint16, 
 	if err != nil {
 		return nil, rcode, context, transport, err, true
 	}
-	// Downgrade to unencrypted if any hop was unencrypted.
-	if !core.IsEncryptedTransport(transport) {
-		chaseTransport = core.TransportDo53
-	}
+	// chaseTransport is the chain's, this link included (chaseCNAME).
 	return final, rcode, context, chaseTransport, nil, true
 }
 

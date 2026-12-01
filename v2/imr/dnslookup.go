@@ -4210,10 +4210,12 @@ func extendCNAMEChain(ctx context.Context, owner, target string) ([]string, erro
 // not exist (NXDOMAIN) or has no qtype (NODATA). Each link is cached on the
 // way (cacheCNAMELink); the client's answer is built from them (serveChain).
 //
-// linkTransport is the transport the link from owner to target arrived over.
-// It is what is reported for a target in resolver.arpa, which the resolver
-// answers itself without an exchange (IterativeDNSQueryWithLoopDetection):
-// no hop past the link, so nothing to report as cleartext.
+// linkTransport is the transport the link from owner to target arrived over:
+// a link that came in cleartext makes the whole chain cleartext, whatever
+// the rest came over. For a target in resolver.arpa it is the chain's
+// transport, as the resolver answers that name itself without an exchange
+// (IterativeDNSQueryWithLoopDetection): no hop past the link, so nothing
+// more to report as cleartext.
 func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint16, linkTransport core.Transport, force bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
 	chain, err := extendCNAMEChain(ctx, owner, target)
 	if err != nil {
@@ -4228,12 +4230,13 @@ func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint
 		imr.Cache.Logger.Printf("*** IterativeDNSQuery: Error from IterativeDNSQuery: %v", err)
 		return nil, rcode, cctx, core.TransportDo53, err
 	}
-	// The chain's privacy is that of its cleartext hop, if it had one. The
-	// local answer for a name in resolver.arpa was no hop.
+	// The chain's privacy is that of its cleartext hop, if it had one: the
+	// link from owner, or any hop after it. The local answer for a name in
+	// resolver.arpa was no hop.
 	if InResolverArpa(target) {
 		transport = linkTransport
 	}
-	if !core.IsEncryptedTransport(transport) {
+	if !core.IsEncryptedTransport(transport) || !core.IsEncryptedTransport(linkTransport) {
 		transport = core.TransportDo53
 	}
 	// The data at the chain's last name. When target is itself a CNAME,
