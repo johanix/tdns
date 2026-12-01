@@ -35,6 +35,56 @@ func removalFixture(t *testing.T) (*Config, *KeyDB, *ZoneData) {
 	return conf, kdb, zd
 }
 
+// A synced delete that could not remove a zone file reports it: a later
+// add of the name loads it, and an application client's add of the name
+// is refused for it (appZoneFileRefusal). An operator gets the command
+// that removes it. An application client, which cannot run it, gets no
+// path, and is told that a re-add is refused until an operator removes
+// what was left. The delete still answers success. The lines it adds,
+// the command aside, are at most 72 characters.
+func TestZoneDeleteReportsAZoneFileItCouldNotRemove(t *testing.T) {
+	for _, tc := range []struct {
+		name, app string
+	}{{"operator", ""}, {"application", "provisioner"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf, _, zd := removalFixture(t)
+			// A directory that is not empty: os.Remove refuses it.
+			blocked := filepath.Join(t.TempDir(), "remove.sig.example.zone")
+			if err := os.MkdirAll(filepath.Join(blocked, "inside"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			zd.Zonefile = blocked
+			zd.setApiOwner("cert:provisioner")
+
+			r, err := conf.RemoveDynamicZoneFor(tc.app, zd.ZoneName, false)
+			if err != nil {
+				t.Fatalf("the delete: %v", err)
+			}
+			if !slices.Equal(r.ZoneFiles, []string{blocked}) {
+				t.Errorf("the report names the zone files %q, want %q", r.ZoneFiles, blocked)
+			}
+			msg := r.Msg()
+			if !strings.HasPrefix(msg, "zone "+zd.ZoneName+" deleted") || !strings.Contains(msg, "zone file not removed") {
+				t.Errorf("the report does not say the zone file stayed:\n%s", msg)
+			}
+			const refused = "a re-add is refused until an operator removes what was left"
+			cmd := "  rm -- " + shellWord(blocked)
+			if tc.app == "" {
+				if !strings.Contains(msg, cmd) || strings.Contains(msg, refused) {
+					t.Errorf("an operator's report lacks the command, or has the application's line:\n%s", msg)
+				}
+			} else if !strings.Contains(msg, refused) || strings.Contains(msg, blocked) {
+				t.Errorf("an application's report lacks the refusal, or names the path:\n%s", msg)
+			}
+			for _, l := range r.leftoverLines() {
+				if len(l) > 72 && !strings.HasPrefix(l, "  rm -- ") {
+					t.Errorf("a line over 72 characters: %q", l)
+				}
+			}
+		})
+	}
+}
+
 func storedSignalRows(t *testing.T, kdb *KeyDB, zone string) int {
 	t.Helper()
 	var n int

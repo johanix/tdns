@@ -204,8 +204,14 @@ func (kdb *KeyDB) deleteZoneKeys(zone string) (dnssec, sig0 int, err error) {
 	return dnssec, sig0, nil
 }
 
-// Msg is the outcome of the delete, verdict first, one sentence per line.
+// Msg is the outcome of the delete, verdict first, one sentence per line,
+// then what it left that blocks a clean re-add (leftoverLines).
 func (r *ZoneRemoval) Msg() string {
+	return strings.Join(append(r.outcomeLines(), r.leftoverLines()...), "\n")
+}
+
+// outcomeLines are Msg's lines for the zone and its keys.
+func (r *ZoneRemoval) outcomeLines() []string {
 	var lines []string
 	nokeys := fmt.Sprintf("zone %s deleted; it had no DNSSEC or SIG(0) keys", r.Zone)
 	counts := fmt.Sprintf("%d DNSSEC, %d SIG(0)", r.DnssecKeys, r.Sig0Keys)
@@ -260,7 +266,7 @@ func (r *ZoneRemoval) Msg() string {
 		case r.KeysError != "":
 			lines = append(lines, fmt.Sprintf("zone %s deleted; its keys were kept, but could not be counted: %s", r.Zone, r.KeysError))
 		case r.DnssecKeys+r.Sig0Keys == 0:
-			return nokeys
+			return []string{nokeys}
 		default:
 			lines = append(lines, fmt.Sprintf("zone %s deleted; its keys were kept: %s", r.Zone, counts))
 		}
@@ -274,7 +280,7 @@ func (r *ZoneRemoval) Msg() string {
 		lines = append(lines, r.keyDeleteCommands()...)
 
 	case r.DnssecKeys+r.Sig0Keys == 0:
-		return nokeys
+		return []string{nokeys}
 
 	default:
 		lines = append(lines, fmt.Sprintf("zone %s deleted, with its keys: %s", r.Zone, counts))
@@ -282,7 +288,39 @@ func (r *ZoneRemoval) Msg() string {
 			lines = append(lines, fmt.Sprintf("the parent had no DS for %s at the last poll (%s)", r.Zone, r.ParentDSAt))
 		}
 	}
-	return strings.Join(lines, "\n")
+	return lines
+}
+
+// leftoverLines are Msg's lines for what the delete left that its
+// outcome does not cover, each at most 72 characters. A synced delete's
+// zone files that it could not remove (ZoneFiles; an unsynced delete's
+// own lines name the files it kept): an operator's later add of the
+// name loads one, so an operator gets the commands that remove them.
+// An application client cannot run commands on the server, and its add
+// of the name is refused while such a file, or a key of the zone, is
+// left (appZoneFileRefusal, appAddRefusal), after an unsynced delete or
+// keys that could not be deleted too: it is told that, without paths.
+func (r *ZoneRemoval) leftoverLines() []string {
+	var lines []string
+	if r.NotSynced == "" && len(r.ZoneFiles) > 0 {
+		switch {
+		case r.forApp && len(r.ZoneFiles) > 1:
+			lines = append(lines, "zone files not removed")
+		case r.forApp:
+			lines = append(lines, "zone file not removed")
+		case len(r.ZoneFiles) > 1:
+			lines = append(lines, "zone files not removed; a later add loads them; remove them:")
+		default:
+			lines = append(lines, "zone file not removed; a later add loads it; remove it:")
+		}
+		if !r.forApp {
+			lines = append(lines, r.zoneFileRemoveCommands()...)
+		}
+	}
+	if r.forApp && (len(r.ZoneFiles) > 0 || r.NotSynced != "" || r.KeysError != "") {
+		lines = append(lines, "a re-add is refused until an operator removes what was left")
+	}
+	return lines
 }
 
 // keyDeleteCommands are the commands that delete the zone's keys by hand,
@@ -297,8 +335,8 @@ func (r *ZoneRemoval) keyDeleteCommands() []string {
 	}
 }
 
-// zoneFileRemoveCommands are the commands that remove the zone files an
-// unsynced delete kept (ZoneFiles), on the server, indented and quoted as
+// zoneFileRemoveCommands are the commands that remove the zone files a
+// delete left (ZoneFiles), on the server, indented and quoted as
 // keyDeleteCommands are.
 func (r *ZoneRemoval) zoneFileRemoveCommands() []string {
 	var cmds []string

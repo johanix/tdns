@@ -640,4 +640,7 @@ Part B (application clients and zone scope):
   is also refused a zone file that it did not make (a primary's, or a
   persistent secondary's copy, which the first bind adopts): it may be
   an earlier zone's, whose delete could not remove it. An operator's
-  add is refused neither.
+  add is refused neither. A delete that could not remove a zone file
+  says so (`ZoneFiles`): an operator gets the `rm` command, and an
+  application, which cannot run it, that its re-add is refused until an
+  operator removes what was left (CodeRabbit on #1188).

@@ -1632,7 +1632,7 @@ func (conf *Config) RemoveDynamicZoneFor(app, name string, keepKeys bool) (*Zone
 			conf.refreshConfiguredZoneNames(staticZoneNames)
 			lg.Error("zone delete: the zone is out of the dynamic config, but the removal is not on disk; its keys were kept",
 				"zone", name, "error", err)
-			r := &ZoneRemoval{Zone: name, KeepKeys: keepKeys, NotSynced: err.Error()}
+			r := &ZoneRemoval{Zone: name, KeepKeys: keepKeys, NotSynced: err.Error(), forApp: app != ""}
 			// The zone files kept, which the report says to remove with
 			// the keys: one left behind is loaded by a later add of the
 			// name.
@@ -1661,15 +1661,22 @@ func (conf *Config) RemoveDynamicZoneFor(app, name string, keepKeys bool) (*Zone
 	confMu.RUnlock()
 	conf.refreshConfiguredZoneNames(staticZoneNames)
 
-	// Best-effort remove the persisted zone files.
+	// Best-effort remove the persisted zone files. One that stays is
+	// reported (ZoneFiles): a later add of the name loads it, and an
+	// application's add of the name is refused for it.
+	var kept []string
 	for _, zoneFilePath := range conf.dynamicZoneFiles(name, zd) {
 		if err := os.Remove(zoneFilePath); err != nil && !os.IsNotExist(err) {
 			lg.Warn("RemoveDynamicZone: failed to remove zone file", "zone", name, "path", zoneFilePath, "error", err)
+			kept = append(kept, zoneFilePath)
 		}
 	}
 	conf.dropZoneRefreshState(name)
 
-	return conf.removeZoneKeys(name, keepKeys), nil
+	r := conf.removeZoneKeys(name, keepKeys)
+	r.ZoneFiles = kept
+	r.forApp = app != ""
+	return r, nil
 }
 
 // dropZoneRefreshState drops a deleted zone's refresh confirmation. Not

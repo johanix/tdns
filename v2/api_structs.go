@@ -465,10 +465,17 @@ type ZoneRemoval struct {
 	// tell nothing. A synced removal leaves NotSynced empty, and the fields
 	// mean what they say above.
 	NotSynced string `json:"notsynced,omitempty"`
-	// ZoneFiles, set with NotSynced only, are the zone files the delete
-	// kept for that zone. A later add of the name loads one left behind,
-	// so they go with the keys once the removal is on disk.
+	// ZoneFiles, with NotSynced, are the zone files the delete kept for
+	// that zone. A later add of the name loads one left behind, so they
+	// go with the keys once the removal is on disk. Without NotSynced
+	// they are the zone files a synced delete could not remove: a later
+	// add loads them too, and an application client's add of the name is
+	// refused while one is there (appZoneFileRefusal).
 	ZoneFiles []string `json:"zonefiles,omitempty"`
+	// forApp: an application client's delete. It cannot remove keys or
+	// files on the server, so Msg tells it what blocks its re-add instead
+	// (leftoverLines).
+	forApp bool
 }
 
 // ZoneNameReport is what a zone publishes at one owner name.
