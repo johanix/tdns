@@ -27,6 +27,15 @@ type UpdateRequest struct {
 	Validated      bool     // Signature over update msg is validated
 	Trusted        bool     // Content of update is trusted (via validation or policy)
 	InternalUpdate bool     // Internal update, not a DNS UPDATE from the outside
+	// Instance, when set, is the zone instance an internal update was made
+	// for: a publication of a key that instance holds (PublishKeyRRs). The
+	// updater applies it to that instance only. It refuses it when another
+	// zone is served under the name by then, after a delete and an add of
+	// the name or a modify, and when the instance has left Zones
+	// (zd.removed), which it checks again under zd.mu before anything is
+	// staged (applyZoneUpdate). Any other update leaves it unset and goes
+	// to the zone of its name.
+	Instance *ZoneData
 	// PreAuthorized marks a request whose authorization was already settled by
 	// the management API handler (the X-API-Key is the credential) and which
 	// therefore bypasses update-policy, exactly as InternalUpdate does. It is
@@ -115,6 +124,11 @@ func (ur *UpdateRequest) respond(applied bool, err error) {
 	default:
 	}
 }
+
+// errUpdateInstanceGone: an update made for a zone instance
+// (UpdateRequest.Instance) that was deleted or replaced before it was
+// applied. It is applied to no zone.
+var errUpdateInstanceGone = errors.New("the zone instance it was made for was deleted or replaced while it waited")
 
 // apexRetainedOnDelname reports whether an rrtype survives a DELNAME aimed at
 // the zone apex.
@@ -286,6 +300,15 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 		lg.Warn("ZoneUpdater: unknown zone in update request, ignoring", "cmd", ur.Cmd, "zone", ur.ZoneName)
 		lg.Debug("ZoneUpdater: known zones", "zones", Zones.Keys())
 		ur.respond(false, fmt.Errorf("unknown zone %s", ur.ZoneName))
+		return false
+	}
+	if ur.Instance != nil && zd != ur.Instance {
+		// Made for an instance replaced while it waited: what it
+		// publishes is a key that instance held, which the zone served
+		// under the name now may not hold.
+		lg.Info("ZoneUpdater: refusing an internal update: the zone it was made for was replaced while it waited",
+			"cmd", ur.Cmd, "zone", ur.ZoneName, "description", ur.Description)
+		ur.respond(false, fmt.Errorf("zone %s: %w", ur.ZoneName, errUpdateInstanceGone))
 		return false
 	}
 
@@ -1241,6 +1264,12 @@ func (zd *ZoneData) applyZoneUpdate(ur UpdateRequest, kdb *KeyDB, after func()) 
 	// records (RFC 9460 section 2.4.1), as the zone load refuses such a file.
 	if err := zd.refuseMixedSvcbUpdateLocked(ur.Actions); err != nil {
 		return false, false, err
+	}
+	// An update made for an instance (ur.Instance) that has left Zones
+	// since the updater looked it up. A delete or a modify marks it under
+	// zd.mu, so one that starts later waits for the stage.
+	if ur.Instance != nil && (ur.Instance != zd || zd.removed.Load()) {
+		return false, false, fmt.Errorf("zone %s: %w", zd.ZoneName, errUpdateInstanceGone)
 	}
 	var persistErr error
 	updated, deferred, persistErr, err = zd.stageAndPublishLocked(ur, func() bool { return zd.stageZoneUpdateLocked(ur, dak, clamp) },

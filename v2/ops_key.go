@@ -12,6 +12,11 @@ import (
 	"github.com/miekg/dns"
 )
 
+// PublishKeyRRs posts the KEY records of sak to the zone updater, bound to
+// zd (UpdateRequest.Instance): a publication still queued when the zone is
+// deleted and added again, or modified, does not put a key of zd's into the
+// zone served under the name then, which may not hold it. That zone
+// publishes its own key.
 func (zd *ZoneData) PublishKeyRRs(sak *Sig0ActiveKeys) error {
 	lgHandler.Debug("PublishKeyRRs: received request to publish KEY records", "zone", zd.ZoneName)
 	if zd.Options[OptDontPublishKey] {
@@ -39,6 +44,7 @@ func (zd *ZoneData) PublishKeyRRs(sak *Sig0ActiveKeys) error {
 		ZoneName:       zd.ZoneName,
 		Actions:        rrset.RRs,
 		InternalUpdate: true,
+		Instance:       zd,
 	}
 
 	return nil
