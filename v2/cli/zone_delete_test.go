@@ -113,6 +113,32 @@ func TestZoneDeleteLines(t *testing.T) {
 			want: []string{"zone example.com. deleted; it had no DNSSEC or SIG(0) keys"},
 		},
 		{
+			name: "no keys, zone file removal not on disk",
+			r: tdns.ZoneRemoval{Zone: "example.com.",
+				ZoneFilesNotSynced: []string{"/var/tdns/zones/example.com.zone"}},
+			want: []string{
+				"zone example.com. deleted; it had no DNSSEC or SIG(0) keys",
+				"zone file removal not on disk; a crash can bring it back",
+				"a later add then loads it; if it is back, remove it:",
+				"  rm -- /var/tdns/zones/example.com.zone",
+			},
+		},
+		{
+			name: "keys deleted, zone file removals not on disk",
+			r: tdns.ZoneRemoval{Zone: "example.com.", DnssecKeys: 3, Sig0Keys: 1,
+				ZoneFilesNotSynced: []string{"/var/tdns/zones/example.com.zone", "/etc/tdns/primaries/example.com"}},
+			want: []string{
+				"zone example.com. deleted, with its keys: 3 DNSSEC, 1 SIG(0)",
+				"zone file removals not on disk; a crash can bring them back",
+				"a later add then loads them; if they are back, remove them:",
+				"  rm -- /var/tdns/zones/example.com.zone",
+				"  rm -- /etc/tdns/primaries/example.com",
+				"WARNING: if the parent has a DS for example.com., it matches no key here",
+				"  now: validating resolvers treat the zone as bogus until the DS is",
+				"  removed or replaced",
+			},
+		},
+		{
 			name: "removal not on disk",
 			r: tdns.ZoneRemoval{Zone: "example.com.",
 				NotSynced: "the new dynamic config file is in place, but could not be synced to disk: input/output error"},
@@ -208,6 +234,8 @@ func TestZoneDeleteLinesWidth(t *testing.T) {
 		{Zone: zone, ZoneFiles: []string{"/var/tdns/zones/" + zone + "zone"}, NotSynced: "the new dynamic config file is in place, but could not be synced to disk: input/output error"},
 		{Zone: zone, KeepKeys: true, ZoneFiles: []string{"/var/tdns/zones/" + zone + "zone"}, NotSynced: "the new dynamic config file is in place, but could not be synced to disk: input/output error"},
 		{Zone: zone},
+		{Zone: zone, ZoneFilesNotSynced: []string{"/var/tdns/zones/" + zone + "zone"}},
+		{Zone: zone, KeepKeys: true, ZoneFilesNotSynced: []string{"/var/tdns/zones/" + zone + "zone", "/etc/tdns/primaries/" + zone}},
 	} {
 		lines := zoneDeleteOutput(r)
 		// A name this long can push "deleted" onto the continuation line.

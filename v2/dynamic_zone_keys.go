@@ -204,8 +204,14 @@ func (kdb *KeyDB) deleteZoneKeys(zone string) (dnssec, sig0 int, err error) {
 	return dnssec, sig0, nil
 }
 
-// Msg is the outcome of the delete, verdict first, one sentence per line.
+// Msg is the outcome of the delete, verdict first, one sentence per line,
+// then the zone files whose removal is not on disk (notSyncedFileLines).
 func (r *ZoneRemoval) Msg() string {
+	return strings.Join(append(r.outcomeLines(), r.notSyncedFileLines()...), "\n")
+}
+
+// outcomeLines are Msg's lines for the zone and its keys.
+func (r *ZoneRemoval) outcomeLines() []string {
 	var lines []string
 	nokeys := fmt.Sprintf("zone %s deleted; it had no DNSSEC or SIG(0) keys", r.Zone)
 	counts := fmt.Sprintf("%d DNSSEC, %d SIG(0)", r.DnssecKeys, r.Sig0Keys)
@@ -260,7 +266,7 @@ func (r *ZoneRemoval) Msg() string {
 		case r.KeysError != "":
 			lines = append(lines, fmt.Sprintf("zone %s deleted; its keys were kept, but could not be counted: %s", r.Zone, r.KeysError))
 		case r.DnssecKeys+r.Sig0Keys == 0:
-			return nokeys
+			return []string{nokeys}
 		default:
 			lines = append(lines, fmt.Sprintf("zone %s deleted; its keys were kept: %s", r.Zone, counts))
 		}
@@ -274,7 +280,7 @@ func (r *ZoneRemoval) Msg() string {
 		lines = append(lines, r.keyDeleteCommands()...)
 
 	case r.DnssecKeys+r.Sig0Keys == 0:
-		return nokeys
+		return []string{nokeys}
 
 	default:
 		lines = append(lines, fmt.Sprintf("zone %s deleted, with its keys: %s", r.Zone, counts))
@@ -282,7 +288,33 @@ func (r *ZoneRemoval) Msg() string {
 			lines = append(lines, fmt.Sprintf("the parent had no DS for %s at the last poll (%s)", r.Zone, r.ParentDSAt))
 		}
 	}
-	return strings.Join(lines, "\n")
+	return lines
+}
+
+// notSyncedFileLines are Msg's lines for the zone files a synced delete
+// removed but could not sync the removal of (ZoneFilesNotSynced), each at
+// most 72 characters but the commands: a crash can bring one back, and a
+// later add of the name then loads it, so they come with the commands
+// that remove them.
+func (r *ZoneRemoval) notSyncedFileLines() []string {
+	switch len(r.ZoneFilesNotSynced) {
+	case 0:
+		return nil
+	case 1:
+		return []string{
+			"zone file removal not on disk; a crash can bring it back",
+			"a later add then loads it; if it is back, remove it:",
+			"  rm -- " + shellWord(r.ZoneFilesNotSynced[0]),
+		}
+	}
+	lines := []string{
+		"zone file removals not on disk; a crash can bring them back",
+		"a later add then loads them; if they are back, remove them:",
+	}
+	for _, f := range r.ZoneFilesNotSynced {
+		lines = append(lines, "  rm -- "+shellWord(f))
+	}
+	return lines
 }
 
 // keyDeleteCommands are the commands that delete the zone's keys by hand,

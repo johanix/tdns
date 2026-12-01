@@ -456,6 +456,11 @@ type ZoneRemoval struct {
 	// kept for that zone. A later add of the name loads one left behind,
 	// so they go with the keys once the removal is on disk.
 	ZoneFiles []string `json:"zonefiles,omitempty"`
+	// ZoneFilesNotSynced, set by a synced delete only, are the zone files
+	// it removed whose directory could not be synced afterwards: the
+	// removal is not on disk, so a crash can bring one back, which a
+	// later add of the name then loads.
+	ZoneFilesNotSynced []string `json:"zonefilesnotsynced,omitempty"`
 }
 
 // ZoneNameReport is what a zone publishes at one owner name.

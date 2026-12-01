@@ -295,9 +295,10 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	z := zd.ZoneName
 	fixtureActivePair(t, kdb, z)
 	generateSig0Key(t, kdb, z, Sig0StateActive)
-	// With a space in the path, which the command to remove the zone file
-	// quotes for the shell.
-	dir := filepath.Join(t.TempDir(), "zone dir")
+	// With a space and an apostrophe in the path, which the command to
+	// remove the zone file quotes for the shell, as it does whatever
+	// TMPDIR holds.
+	dir := filepath.Join(t.TempDir(), "zone's dir")
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +380,7 @@ func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
 	if !slices.Equal(r.ZoneFiles, []string{zoneFile}) {
 		t.Errorf("the report names the zone files %q, want %q", r.ZoneFiles, zoneFile)
 	}
-	if cmd := strings.Index(msg, "  rm -- '"+zoneFile+"'"); after < 0 || cmd < after {
+	if cmd := strings.Index(msg, "  rm -- "+shellWord(zoneFile)); after < 0 || cmd < after {
 		t.Errorf("the report lacks the command to remove the zone file once the removal is on disk, or offers it before that:\n%s", msg)
 	}
 	if strings.Contains(msg, "reappear") || len(r.Warnings()) != 0 {
@@ -444,8 +445,11 @@ func TestADeleteWaitsForAZoneFileRenameUnderWay(t *testing.T) {
 		default:
 		}
 	}
+	// Set by the rename hook, which runs on this goroutine, in WriteZone.
+	started := false
 	testHookZoneFileRenamed = func() {
 		testHookZoneFileRenamed = nil
+		started = true
 		go func() {
 			_, err := conf.RemoveDynamicZone(zd.ZoneName, false)
 			removed <- err
@@ -463,16 +467,23 @@ func TestADeleteWaitsForAZoneFileRenameUnderWay(t *testing.T) {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	if _, err := zd.WriteZone(true, true); err != nil {
-		t.Fatalf("the write: %v", err)
+	_, werr := zd.WriteZone(true, true)
+	if !started {
+		t.Fatalf("the write did not reach the rename hook (error %v)", werr)
 	}
+	// The delete is joined before either is reported: one still running
+	// would use the hooks and the fixture while the cleanup takes them
+	// apart.
 	select {
 	case err := <-removed:
 		if err != nil {
-			t.Fatalf("RemoveDynamicZone: %v", err)
+			t.Errorf("RemoveDynamicZone: %v", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("the delete did not finish; the rename hook may not have run")
+		t.Fatal("the delete did not finish")
+	}
+	if werr != nil {
+		t.Fatalf("the write: %v", werr)
 	}
 	if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
 		t.Errorf("the zone file outlived the delete: %v", err)
@@ -502,5 +513,79 @@ func TestADSTTLObservationAfterADeleteDoesNotBringTheZoneBack(t *testing.T) {
 	}
 	if cur, back := Zones.Get(z); back {
 		t.Errorf("the DS TTL observation put the deleted zone back in Zones (the deleted instance: %v)", cur == zd)
+	}
+}
+
+// A synced delete syncs the directory of each zone file it removes, so
+// that the unlink is on disk: until then a crash can bring the file back,
+// which the dynamic config no longer names, and a later add of the name
+// loads it. A directory that could not be synced is reported with the
+// files it held, and the commands that remove them should they come
+// back, not as a clean removal. The delete still answers success, after
+// its verdict, which comes first. The lines it adds, the commands aside,
+// are at most 72 characters (CodeRabbit on #1188, dynamic_zones.go:1675).
+func TestADeleteSyncsTheDirectoryOfTheZoneFilesItRemoves(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{{"synced", false}, {"not synced", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf, _, zd := removalFixture(t)
+			dir := t.TempDir()
+			zd.Zonefile = filepath.Join(dir, "remove.sig.example.zone")
+			if err := os.WriteFile(zd.Zonefile, []byte(zd.ZoneName+" 3600 IN SOA . . 1 2 3 4 5\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var synced []string
+			prev := syncRemovedZoneFileDir
+			t.Cleanup(func() { syncRemovedZoneFileDir = prev })
+			syncRemovedZoneFileDir = func(d string) error {
+				synced = append(synced, d)
+				if tc.fail {
+					return errors.New("sync refused by the test")
+				}
+				return prev(d)
+			}
+
+			r, err := conf.RemoveDynamicZone(zd.ZoneName, false)
+			if err != nil {
+				t.Fatalf("the delete: %v", err)
+			}
+			if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
+				t.Errorf("the delete did not remove the zone file: %v", err)
+			}
+			if !slices.Equal(synced, []string{dir}) {
+				t.Errorf("the delete synced the directories %q, want %q", synced, dir)
+			}
+			msg := r.Msg()
+			if !strings.HasPrefix(msg, "zone "+zd.ZoneName+" deleted") {
+				t.Errorf("the report does not start with the verdict:\n%s", msg)
+			}
+			if !tc.fail {
+				if len(r.ZoneFilesNotSynced) != 0 || strings.Contains(msg, "not on disk") {
+					t.Errorf("a synced removal is reported as not on disk (%q):\n%s", r.ZoneFilesNotSynced, msg)
+				}
+				return
+			}
+			if !slices.Equal(r.ZoneFilesNotSynced, []string{zd.Zonefile}) {
+				t.Errorf("the report names the zone files %q, want %q", r.ZoneFilesNotSynced, zd.Zonefile)
+			}
+			for _, want := range []string{
+				"zone file removal not on disk; a crash can bring it back",
+				"  rm -- " + shellWord(zd.Zonefile),
+			} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("the report lacks %q:\n%s", want, msg)
+				}
+			}
+			if len(r.Warnings()) != 0 {
+				t.Errorf("the report warns: %q", r.Warnings())
+			}
+			for _, l := range r.notSyncedFileLines() {
+				if len(l) > 72 && !strings.HasPrefix(l, "  rm -- ") {
+					t.Errorf("a line over 72 characters: %q", l)
+				}
+			}
+		})
 	}
 }
