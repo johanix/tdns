@@ -928,12 +928,13 @@ func TestARequestDuringARefusedReloadKeepsTheRunningAppClients(t *testing.T) {
 	// As reloadConfig: the new block decoded into the running config under
 	// confMu, then refused and the running block put back. Meanwhile the
 	// access file changes (a client command, or an edit), so the next
-	// request loads it.
+	// request loads it. The new file is written before the lock, which a
+	// failed write (t.Fatal) would leave held; it goes in place under it.
+	tmp := path + ".new"
+	writeAccess(t, tmp, pins, false, [2]string{"anna", "read-write"}, [2]string{"bob", "read-only"})
 	confMu.Lock()
 	running := e.conf.ApiServer
 	e.conf.ApiServer.AppClients = []string{"anna"}
-	tmp := path + ".new"
-	writeAccess(t, tmp, pins, false, [2]string{"anna", "read-write"}, [2]string{"bob", "read-only"})
 	if err := os.Rename(tmp, path); err != nil {
 		confMu.Unlock()
 		t.Fatal(err)
@@ -1001,16 +1002,21 @@ func TestAppClientsNoteWhenTheFirstAccessFileDoesNotLoad(t *testing.T) {
 	}
 }
 
-// apiserver.app-clients names access-file clients, so a name an API owner
-// could not spell is a config error.
+// apiserver.app-clients names access-file clients: a name no client can
+// have (empty) is a config error, and any name the access file takes is
+// accepted, one that `client add` would refuse ("two words") included.
 func TestAppClientsNamesAreChecked(t *testing.T) {
-	a := ApiServerConf{AppClients: []string{"provisioner", "two words"}}
+	a := ApiServerConf{AppClients: []string{"provisioner", ""}}
 	if err := a.validateAccessSettings(); err == nil || !strings.Contains(err.Error(), "app-clients") {
-		t.Errorf("a name with a space: %v", err)
+		t.Errorf("an empty name: %v", err)
 	}
-	a.AppClients = []string{"provisioner"}
+	a.AppClients = []string{"provisioner", "two words"}
 	if err := a.validateAccessSettings(); err != nil {
-		t.Errorf("a good name: %v", err)
+		t.Errorf("names the access file takes: %v", err)
+	}
+	if err := ValidateAccessFile(&AccessFile{Clients: []AccessClient{{Name: "two words",
+		Pin: "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", Role: "read-write"}}}); err != nil {
+		t.Errorf("the access file refuses a name app-clients takes: %v", err)
 	}
 }
 

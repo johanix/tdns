@@ -541,8 +541,10 @@ Part B (application clients and zone scope):
   every verb today.
 - A config-file catalog zone granted to an application is not deleted by
   it with `catalog delete` either (operators: unchanged).
-- A name in `app-clients` that a client name cannot be is a config error;
-  one the access file lacks is a `config check` warning, as are
+- A name in `app-clients` that no access-file client can have (an empty
+  one) is a config error; any name the access file takes is accepted, a
+  hand-written `batch client` included. One the access file lacks is a
+  `config check` warning, as are
   `app-clients` without an access file and `app-clients` with `keyauth`
   on. A reload whose access file does not load keeps the running list too,
   and says so, also when no access file was in force (the list is empty).
