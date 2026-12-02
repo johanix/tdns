@@ -237,3 +237,81 @@ func TestValidateAnswerSaysWhyEverySignatureFailed(t *testing.T) {
 		})
 	}
 }
+
+// An answer synthesized from a wildcard, whose own signature validates, is
+// Bogus when an NSEC of its proof does not validate, for the reason the NSEC
+// does not: an expired signature over it is EDE 7. That reason was dropped,
+// and the answer was Bogus with no code, served as EDE 6. A proof over the
+// NSEC3 iteration limit still makes the answer Insecure with EDE 27.
+func TestAWildcardAnswerWhoseProofFailsSaysWhy(t *testing.T) {
+	expired := [2]time.Time{time.Now().Add(-2 * time.Hour), time.Now().Add(-time.Hour)}
+	notYet := [2]time.Time{time.Now().Add(time.Hour), time.Now().Add(2 * time.Hour)}
+	cases := []struct {
+		name      string
+		authority func(t *testing.T, k *zoneKey) []*core.RRset
+		state     ValidationState
+		ede       uint16
+	}{
+		{"the signature over the NSEC has expired", func(t *testing.T, k *zoneKey) []*core.RRset {
+			return []*core.RRset{k.sign(t, soaFor(t, secZone)), k.signAt(t, expired[0], expired[1], rrFrom(t, wcCover))}
+		}, ValidationStateBogus, 7},
+		{"the signature over the NSEC is not valid yet", func(t *testing.T, k *zoneKey) []*core.RRset {
+			return []*core.RRset{k.sign(t, soaFor(t, secZone)), k.signAt(t, notYet[0], notYet[1], rrFrom(t, wcCover))}
+		}, ValidationStateBogus, 8},
+		{"the NSEC3 is over the iteration limit", func(t *testing.T, k *zoneKey) []*core.RRset {
+			return []*core.RRset{k.sign(t, synthNSEC3(secZone, wcNC, true, 0, DefaultNSEC3MaxIterations+1, ""))}
+		}, ValidationStateInsecure, edeUnsupportedNSEC3Iterations},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rrcache, k := secCache(t)
+			v, err := rrcache.ValidateAnswer(context.Background(), wcA(t, k), c.authority(t, k))
+			if err != nil {
+				t.Fatalf("ValidateAnswer: %v", err)
+			}
+			if v.State != c.state || v.EDECode != c.ede {
+				t.Errorf("%s, EDE %d (%q); want %s, EDE %d", ValidationStateToString[v.State], v.EDECode, v.EDEText,
+					ValidationStateToString[c.state], c.ede)
+			}
+		})
+	}
+}
+
+// A denial whose SOA is signed and whose NSEC came without an RRSIG is Bogus
+// with EDE 10, RRSIGs Missing: the NSEC is an RRset a signature was expected
+// over (RFC 8914 section 4.11). The signed SOA made the denial count as
+// signed, the unsigned NSEC was skipped, and the denial was Bogus with no
+// code. A proof that its signed records make stands beside an unsigned NSEC.
+func TestADenialWithAnUnsignedNSECSaysRRSIGsMissing(t *testing.T) {
+	const qname = "b." + secZone
+	apex := secZone + " 300 IN NSEC a." + secZone + " SOA NS RRSIG NSEC DNSKEY" // covers *.sec.example.
+	cover := "a." + secZone + " 300 IN NSEC c." + secZone + " A RRSIG NSEC"     // covers b.sec.example.
+	stray := "x." + secZone + " 300 IN NSEC z." + secZone + " A RRSIG NSEC"
+	cases := []struct {
+		name      string
+		authority func(t *testing.T, k *zoneKey) []*core.RRset
+		state     ValidationState
+		ede       uint16
+	}{
+		{"the only NSEC has no RRSIG", func(t *testing.T, k *zoneKey) []*core.RRset {
+			return []*core.RRset{k.sign(t, soaFor(t, secZone)), unsigned(rrFrom(t, cover))}
+		}, ValidationStateBogus, 10},
+		{"the NSEC that covers the name has no RRSIG", func(t *testing.T, k *zoneKey) []*core.RRset {
+			return []*core.RRset{k.sign(t, soaFor(t, secZone)), k.sign(t, rrFrom(t, apex)), unsigned(rrFrom(t, cover))}
+		}, ValidationStateBogus, 10},
+		{"a proof that validates, beside an unsigned NSEC", func(t *testing.T, k *zoneKey) []*core.RRset {
+			return []*core.RRset{k.sign(t, soaFor(t, secZone)), k.sign(t, rrFrom(t, apex)), k.sign(t, rrFrom(t, cover)),
+				unsigned(rrFrom(t, stray))}
+		}, ValidationStateSecure, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rrcache, k := secCache(t)
+			v, _ := rrcache.ValidateDenial(context.Background(), qname, dns.TypeA, dns.RcodeNameError, c.authority(t, k))
+			if v.State != c.state || v.EDECode != c.ede {
+				t.Errorf("%s, EDE %d (%q); want %s, EDE %d", ValidationStateToString[v.State], v.EDECode, v.EDEText,
+					ValidationStateToString[c.state], c.ede)
+			}
+		})
+	}
+}

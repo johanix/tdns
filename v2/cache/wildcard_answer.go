@@ -121,10 +121,7 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 	if rrcache.answeredLocally(owner, rrset.RRtype) {
 		return v, nil
 	}
-	v.State, v.EDECode = rrcache.WildcardAnswerProof(ctx, sig.SignerName, owner, sig.Labels, v.Proof)
-	if v.EDECode == edeUnsupportedNSEC3Iterations {
-		v.EDEText = fmt.Sprintf("NSEC3 iterations above the limit of %d", NSEC3MaxIterations())
-	}
+	v.State, v.EDECode, v.EDEText = rrcache.wildcardAnswerProof(ctx, sig.SignerName, owner, sig.Labels, v.Proof)
 	if rrcache.Verbose {
 		rrcache.Logger.Printf("ValidateAnswer: %s %s synthesized from *.%s in %s: %s",
 			owner, dns.TypeToString[rrset.RRtype], lastLabels(dns.SplitDomainName(owner), int(sig.Labels)),
@@ -141,12 +138,24 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 //
 // Only NSEC RRsets owned at or below zone, and NSEC3 RRsets owned directly
 // below it, count, validated with zone's signatures alone; one that does not
-// validate Secure decides the verdict. An NSEC that proves it: Secure.
-// Otherwise the NSEC3 verdict: Secure, Insecure through an Opt-Out span
-// (section 9.2), Insecure with EDE 27 over the iteration limit (RFC 9276).
-// No proof: Bogus. The EDE code is 0 unless 27.
+// validate Secure decides the verdict, and when it is Bogus the EDE code is
+// why (an expired signature over an NSEC is 7). An NSEC that proves it:
+// Secure. Otherwise the NSEC3 verdict: Secure, Insecure through an Opt-Out
+// span (section 9.2), Insecure with EDE 27 over the iteration limit (RFC
+// 9276). No proof: Bogus, with EDE code 0.
 func (rrcache *RRsetCacheT) WildcardAnswerProof(ctx context.Context, zone, qname string, labels uint8,
 	proof []*core.RRset) (ValidationState, uint16) {
+	state, code, _ := rrcache.wildcardAnswerProof(ctx, zone, qname, labels, proof)
+	return state, code
+}
+
+// wildcardAnswerProof is WildcardAnswerProof, and gives the EDE's text too.
+// A proof RRset that is Bogus makes the answer Bogus for the reason the RRset
+// is (validateRRset). That reason was dropped: an answer whose own
+// signature validated, with an NSEC whose signature had expired, was served
+// as DNSSEC Bogus (6), not Signature Expired (7).
+func (rrcache *RRsetCacheT) wildcardAnswerProof(ctx context.Context, zone, qname string, labels uint8,
+	proof []*core.RRset) (ValidationState, uint16, string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -159,15 +168,22 @@ func (rrcache *RRsetCacheT) WildcardAnswerProof(ctx context.Context, zone, qname
 		if zs == nil {
 			continue
 		}
-		if state, err := rrcache.ValidateRRset(ctx, zs); err != nil || state != ValidationStateSecure {
-			if err != nil {
-				return ValidationStateIndeterminate, 0
-			}
-			return state, 0
+		state, why, err := rrcache.validateRRset(ctx, zs)
+		switch {
+		case err != nil:
+			return ValidationStateIndeterminate, 0, ""
+		case state == ValidationStateBogus:
+			return state, why.code, why.text
+		case state != ValidationStateSecure:
+			return state, 0, ""
 		}
 		nsecs, nsec3s = appendProofRecords(zs.RRs, nsecs, nsec3s)
 	}
-	return ProveWildcardAnswer(zone, qname, labels, nsecs, nsec3s)
+	state, code := ProveWildcardAnswer(zone, qname, labels, nsecs, nsec3s)
+	if code == edeUnsupportedNSEC3Iterations {
+		return state, code, fmt.Sprintf("NSEC3 iterations above the limit of %d", NSEC3MaxIterations())
+	}
+	return state, code, ""
 }
 
 // ProveWildcardAnswer reads what nsecs and nsec3s, records of zone whose

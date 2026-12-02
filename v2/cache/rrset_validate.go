@@ -1082,11 +1082,15 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 	var nsecs []*dns.NSEC
 	var nsec3s []*dns.NSEC3
 	sawInsecure := false
+	var unsignedProof *core.RRset // the first NSEC or NSEC3 RRset of the zone that has no RRSIG
 	for _, set := range negAuthority {
 		if set == nil {
 			continue
 		}
 		if len(set.RRSIGs) == 0 {
+			if unsignedProof == nil && proofOwnedIn(set, zoneName) {
+				unsignedProof = set
+			}
 			continue
 		}
 		counts := false
@@ -1124,13 +1128,36 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 		if rrcache.Debug {
 			logf = rrcache.DebugLog().Printf
 		}
-		return proveDenial(qname, qtype, rcode, zoneName, nsecs, nsec3s, logf), nil
+		v := proveDenial(qname, qtype, rcode, zoneName, nsecs, nsec3s, logf)
+		if v.State == ValidationStateBogus && v.EDECode == 0 {
+			v.setMissingRRSIG(unsignedProof, qname, qtype, zoneName)
+		}
+		return v, nil
 	}
 
 	// Every signed RRset validated Secure, and none of them is an NSEC or NSEC3
 	// record of the zone that denies: a signed denial without its proof. The
 	// error keeps handleNegative from caching it, so the next server is asked.
-	return DenialVerdict{State: ValidationStateBogus, Rcode: rcode}, fmt.Errorf("no NSEC or NSEC3 record of %s proves the denial for %s", zoneName, qname)
+	v := DenialVerdict{State: ValidationStateBogus, Rcode: rcode}
+	v.setMissingRRSIG(unsignedProof, qname, qtype, zoneName)
+	return v, fmt.Errorf("no NSEC or NSEC3 record of %s proves the denial for %s", zoneName, qname)
+}
+
+// setMissingRRSIG gives v RRSIGs Missing (EDE 10) when unsigned is set: an
+// NSEC or NSEC3 RRset of zone that came without an RRSIG, in a denial of
+// qname and qtype that is Bogus because its signed records prove nothing
+// (RFC 8914 section 4.11: an RRset a signature was expected over). A signed
+// SOA beside it made the denial count as signed, the unsigned NSEC was
+// skipped, and the Bogus verdict carried no code. A denial that its
+// validated records prove is not asked about: an unsigned NSEC beside it
+// changes nothing.
+func (v *DenialVerdict) setMissingRRSIG(unsigned *core.RRset, qname string, qtype uint16, zone string) {
+	if unsigned == nil {
+		return
+	}
+	v.EDECode = dns.ExtendedErrorCodeRRSIGsMissing
+	v.EDEText = fmt.Sprintf("no RRSIG over the %s at %s in the denial of %s %s from %s",
+		dns.TypeToString[unsigned.RRtype], dns.Fqdn(unsigned.Name), qname, dns.TypeToString[qtype], zone)
 }
 
 // ProveDenial reads what nsecs and nsec3s, records of zone whose signatures by
@@ -1299,10 +1326,11 @@ func proveDenial(qname string, qtype uint16, rcode uint8, zoneName string, nsecs
 // next closer name, one label longer.
 //
 // Only NSEC3 RRsets owned directly below zone count, validated with zone's
-// signatures alone; one that does not validate Secure decides the verdict. A
-// cover through an Opt-Out span is Insecure (section 9.2), and so is a proof
-// that needs records over the iteration limit, with EDE 27 (RFC 9276). No
-// cover is Bogus. The EDE code is 0 otherwise.
+// signatures alone; one that does not validate Secure decides the verdict,
+// with the EDE code that says why when it is Bogus. A cover through an
+// Opt-Out span is Insecure (section 9.2), and so is a proof that needs
+// records over the iteration limit, with EDE 27 (RFC 9276). No cover is
+// Bogus. The EDE code is 0 otherwise.
 //
 // It is WildcardAnswerProof over the NSEC3 RRsets alone.
 func (rrcache *RRsetCacheT) NSEC3WildcardProof(ctx context.Context, zone, qname string, labels uint8,
