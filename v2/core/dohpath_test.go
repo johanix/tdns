@@ -53,7 +53,7 @@ func TestDoHPathAndHost(t *testing.T) {
 	defer ts.Close()
 	addr := strings.TrimPrefix(ts.URL, "https://")
 	for _, c := range []struct {
-		opts             []DNSClientOption
+		opts               []DNSClientOption
 		wantPath, wantHost string
 	}{
 		{nil, "/dns-query", addr},
