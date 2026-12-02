@@ -575,38 +575,79 @@ func TestAnOwnZonesDisprovedDenialIsNotAskedElsewhereWhenTheCacheKeepsAnEntry(t 
 }
 
 // A walk that ends with only a denial its own records disprove, when the
-// cache keeps an entry stored before it, live and not Bogus, as for a forced
-// walk (cacheRefusedDenial), fails, and the entry stays: the outcome an own
-// zone's denial so disproved now has.
+// cache keeps an entry stored before it, live, not Bogus and an answer to
+// the question, as for a forced walk (cacheRefusedDenial), fails, and the
+// entry stays: the outcome an own zone's denial so disproved now has. So
+// for a walk that forwards and one that iterates. The walk's error is what
+// its callers read; the rcode is SERVFAIL when it forwards, and the last
+// server's when it iterates.
 func TestAForcedWalkThatFindsOnlyADisprovedDenialKeepsTheEntryCached(t *testing.T) {
 	const name = "a." + fwdSecKid
-	parent, ksk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecKid)
-	soa := fwdSecRR(t, fwdSecKid+" 300 IN SOA ns."+fwdSecKid+" h."+fwdSecKid+" 1 7200 1800 604800 300")
-	nsec := fwdSecRR(t, name+" 300 IN NSEC zzz."+fwdSecKid+" A RRSIG NSEC")
-	logr := &upstreamLog{}
-	imr := kidImrLogged(t, false, parent, map[string]*dns.Msg{
-		name + " A":              {Ns: append(ksk.sign(t, soa), ksk.sign(t, nsec)...)},
-		fwdSecKid + " DNSKEY":    {Answer: ksk.sign(t, dns.Copy(ksk.dnskey))},
-		fwdSecKid + " DS":        {Answer: parent.sign(t, ksk.dnskey.ToDS(dns.SHA256))},
-		fwdSecParent + " DNSKEY": {Answer: parent.sign(t, dns.Copy(parent.dnskey))},
-	}, logr)
-	a := ksk.sign(t, fwdSecRR(t, name+" 300 IN A 192.0.2.2"))
+	for _, iterative := range []bool{false, true} {
+		t.Run(map[bool]string{false: "forwarded", true: "iterative"}[iterative], func(t *testing.T) {
+			imr, logr, ksk := disprovingKidImr(t, iterative, name)
+			a := ksk.sign(t, fwdSecRR(t, name+" 300 IN A 192.0.2.2"))
+			held := &core.RRset{Name: name, Class: dns.ClassINET, RRtype: dns.TypeA, RRs: a[:1], RRSIGs: a[1:]}
+			imr.Cache.Set(name, dns.TypeA, &cache.CachedRRset{
+				Name: name, RRtype: dns.TypeA, Rcode: dns.RcodeSuccess, RRset: held,
+				Context: cache.ContextAnswer, State: cache.ValidationStateSecure, Transport: core.TransportDo53,
+			})
+
+			rrset, rcode, _, _, err := imr.IterativeDNSQuery(context.Background(), name, dns.TypeA, nil, true, edns0.PrivacyNone)
+			if n := len(logr.find(name, dns.TypeA)); n != 1 {
+				t.Errorf("%s A asked %d times; want once", name, n)
+			}
+			if err == nil || (rrset != nil && len(rrset.RRs) > 0) {
+				t.Errorf("forced walk: rcode %s, RRset %v, error %v; want an error, no RRset",
+					dns.RcodeToString[rcode], rrset, err)
+			}
+			if !iterative && rcode != dns.RcodeServerFailure {
+				t.Errorf("forced walk: rcode %s; want SERVFAIL", dns.RcodeToString[rcode])
+			}
+			if c := imr.Cache.Get(name, dns.TypeA); c == nil || c.State != cache.ValidationStateSecure || c.RRset != held {
+				t.Errorf("cached %+v; want the entry cached before the walk, secure", c)
+			}
+		})
+	}
+}
+
+// A client question that reaches an own zone's denial its own signed NSEC
+// disproves, past an entry the cache keeps (cacheRefusedDenial), stays in
+// the zone: an answer cached Secure from a cleartext server, which a client
+// that asks for strict privacy does not take (usableUnder). Such a client
+// gets SERVFAIL with EDE 6, with CD or without, AD clear; the forwarder is
+// not asked, and the entry stays.
+func TestAClientPastAnEntryTheCacheKeepsGetsTheOwnZonesFailure(t *testing.T) {
+	const name = "a." + disprovingOwnZone
+	imr, logr, k := disprovingOwnZoneImr(t, name)
+	a := k.sign(t, fwdSecRR(t, name+" 300 IN A 192.0.2.2"))
 	held := &core.RRset{Name: name, Class: dns.ClassINET, RRtype: dns.TypeA, RRs: a[:1], RRSIGs: a[1:]}
 	imr.Cache.Set(name, dns.TypeA, &cache.CachedRRset{
 		Name: name, RRtype: dns.TypeA, Rcode: dns.RcodeSuccess, RRset: held,
 		Context: cache.ContextAnswer, State: cache.ValidationStateSecure, Transport: core.TransportDo53,
 	})
-
-	rrset, rcode, _, _, err := imr.IterativeDNSQuery(context.Background(), name, dns.TypeA, nil, true, edns0.PrivacyNone)
-	if n := len(logr.find(name, dns.TypeA)); n != 1 {
-		t.Errorf("%s A asked %d times; want once", name, n)
+	for _, cd := range []bool{false, true} {
+		r := new(dns.Msg)
+		r.SetQuestion(name, dns.TypeA)
+		r.SetEdns0(4096, true)
+		r.CheckingDisabled = cd
+		cw := &captureWriter{}
+		imr.Responder(context.Background(), cw, r, name, dns.TypeA,
+			&edns0.MsgOptions{RD: true, DO: true, CD: cd, Privacy: edns0.PrivacyStrict, HasPrivacy: true})
+		m := cw.got
+		if m == nil {
+			t.Fatalf("CD %v: nothing written", cd)
+		}
+		if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus || m.AuthenticatedData || len(m.Answer) != 0 {
+			t.Errorf("CD %v: rcode %s, EDE %d, AD %v, %d answer RRs; want SERVFAIL, EDE 6, AD clear, no answer",
+				cd, dns.RcodeToString[m.Rcode], edeOf(m), m.AuthenticatedData, len(m.Answer))
+		}
 	}
-	if err == nil || rcode != dns.RcodeServerFailure || (rrset != nil && len(rrset.RRs) > 0) {
-		t.Errorf("forced walk: rcode %s, RRset %v, error %v; want SERVFAIL, no RRset, an error",
-			dns.RcodeToString[rcode], rrset, err)
+	if n := len(logr.find(name, dns.TypeA)); n != 0 {
+		t.Errorf("%s A asked of the forwarder %d times; want never", name, n)
 	}
 	if c := imr.Cache.Get(name, dns.TypeA); c == nil || c.State != cache.ValidationStateSecure || c.RRset != held {
-		t.Errorf("cached %+v; want the entry cached before the walk, secure", c)
+		t.Errorf("cached %+v; want the entry cached before, secure", c)
 	}
 }
 
