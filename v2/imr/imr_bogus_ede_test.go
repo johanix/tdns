@@ -248,6 +248,30 @@ func kidDenialAnswers(t *testing.T, parent, ksk *fwdSecKey, ds *dns.DS, ownFails
 	}
 }
 
+// missingDenialRecords names what of kid's signed denial -- its SOA and NSEC,
+// each with the RRSIG over it -- m's authority section lacks: what a client
+// that set CD needs to validate the denial for itself. Empty when nothing is
+// missing.
+func missingDenialRecords(m *dns.Msg) []string {
+	have := map[string]bool{}
+	for _, rr := range m.Ns {
+		owner := dns.CanonicalName(rr.Header().Name)
+		switch rr := rr.(type) {
+		case *dns.SOA, *dns.NSEC:
+			have[owner+" "+dns.TypeToString[rr.Header().Rrtype]] = true
+		case *dns.RRSIG:
+			have[owner+" RRSIG "+dns.TypeToString[rr.TypeCovered]] = true
+		}
+	}
+	var missing []string
+	for _, want := range []string{fwdSecKid + " SOA", fwdSecKid + " RRSIG SOA", fwdSecKid + " NSEC", fwdSecKid + " RRSIG NSEC"} {
+		if !have[want] {
+			missing = append(missing, want)
+		}
+	}
+	return missing
+}
+
 // A denial whose signer's keys do not validate is cached Bogus, with the EDE
 // that says why: a client that leaves validation to the resolver is answered
 // SERVFAIL with it, and one that set CD gets the denial (RFC 4035 section
@@ -267,6 +291,8 @@ func TestADenialThroughKeysThatFailIsServedToACDClient(t *testing.T) {
 				case cd && (m.Rcode != dns.RcodeNameError || m.AuthenticatedData || edeOf(m) != 0):
 					t.Errorf("ask %d, CD: rcode %s, AD %v, EDE %d; want NXDOMAIN, no AD, no EDE",
 						i+1, dns.RcodeToString[m.Rcode], m.AuthenticatedData, edeOf(m))
+				case cd && len(missingDenialRecords(m)) > 0:
+					t.Errorf("ask %d, CD: the authority section lacks %v; want the signed denial", i+1, missingDenialRecords(m))
 				case !cd && (m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSKEYMissing):
 					t.Errorf("ask %d: rcode %s, EDE %d; want SERVFAIL, EDE 9", i+1, dns.RcodeToString[m.Rcode], edeOf(m))
 				}
@@ -297,6 +323,8 @@ func TestADenialThroughKeysThatFailIsServedToACDClientAfterItsSOA(t *testing.T) 
 			if m := askKidCD(t, imr, nx, dns.TypeA, true); m.Rcode != dns.RcodeNameError || m.AuthenticatedData || edeOf(m) != 0 {
 				t.Errorf("CD: rcode %s, AD %v, EDE %d; want NXDOMAIN, no AD, no EDE",
 					dns.RcodeToString[m.Rcode], m.AuthenticatedData, edeOf(m))
+			} else if missing := missingDenialRecords(m); len(missing) > 0 {
+				t.Errorf("CD: the authority section lacks %v; want the signed denial", missing)
 			}
 			if m := askKidCD(t, imr, nx, dns.TypeA, false); m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSKEYMissing {
 				t.Errorf("rcode %s, EDE %d; want SERVFAIL, EDE 9", dns.RcodeToString[m.Rcode], edeOf(m))
@@ -339,9 +367,12 @@ func TestACNAMEChainEndingInADenialThatFailsSaysWhy(t *testing.T) {
 					return
 				}
 				m := askKidCD(t, imr, alias, dns.TypeA, true)
-				if m.Rcode != dns.RcodeNameError || len(m.Answer) == 0 || edeOf(m) != 0 {
-					t.Errorf("CD: rcode %s, %d answer RRs, EDE %d; want NXDOMAIN after the CNAME, no EDE",
-						dns.RcodeToString[m.Rcode], len(m.Answer), edeOf(m))
+				if m.Rcode != dns.RcodeNameError || len(m.Answer) == 0 || m.AuthenticatedData || edeOf(m) != 0 {
+					t.Errorf("CD: rcode %s, %d answer RRs, AD %v, EDE %d; want NXDOMAIN after the CNAME, no AD, no EDE",
+						dns.RcodeToString[m.Rcode], len(m.Answer), m.AuthenticatedData, edeOf(m))
+				}
+				if missing := missingDenialRecords(m); len(missing) > 0 {
+					t.Errorf("CD: the authority section lacks %v; want the signed denial at the end of the chain", missing)
 				}
 			})
 		}
@@ -436,9 +467,12 @@ func TestAnAnswerThatFailedValidatesOnceItsZoneIsFixed(t *testing.T) {
 // A DS that arrives in a referral and is Bogus is stored with the EDE that
 // says why, and the zone below it is served that EDE: here 7, the parent's
 // RRSIG over the DS has expired. It was stored without one, and the zone
-// below was served EDE 6, where a DS fetched on its own gave the code.
+// below was served EDE 6, where a DS fetched on its own gave the code. The
+// parent would answer the DS question with the same DS, and that answer
+// would give EDE 7 too: the DS cached is the referral's, and the question is
+// never asked.
 func TestABogusDSFromAReferralPassesItsEDEOn(t *testing.T) {
-	imr, _ := newReferralImr(t, referralSetup{answer: kidGenuine, path: func(z *referralZones) referralPath {
+	imr, asked := newReferralImr(t, referralSetup{answer: kidGenuine, path: func(z *referralZones) referralPath {
 		return referralPath{referral: z.dsExpired, dsAnswer: z.dsExpired}
 	}})
 	for _, via := range []string{"fresh", "cached"} {
@@ -446,6 +480,17 @@ func TestABogusDSFromAReferralPassesItsEDEOn(t *testing.T) {
 		if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeSignatureExpired {
 			t.Errorf("%s: rcode %s, EDE %d; want SERVFAIL, EDE 7", via, dns.RcodeToString[m.Rcode], edeOf(m))
 		}
+	}
+	ds := imr.Cache.Get(refKid, dns.TypeDS)
+	switch {
+	case ds == nil:
+		t.Errorf("no DS cached for %s", refKid)
+	case ds.Context != cache.ContextReferral || ds.State != cache.ValidationStateBogus || ds.EDECode != dns.ExtendedErrorCodeSignatureExpired:
+		t.Errorf("the DS cached for %s: %s, %s, EDE %d; want the referral's, bogus, EDE 7", refKid,
+			cache.CacheContextToString[ds.Context], cache.ValidationStateToString[ds.State], ds.EDECode)
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("%d DS question(s) asked of the parent, want none: the referral's DS answers it", n)
 	}
 }
 
