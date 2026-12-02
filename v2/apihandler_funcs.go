@@ -53,9 +53,16 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 		// caller's). Both stay admin. No identity is not admin either.
 		if kp.Command == "tsig-mgmt" && kp.SubCommand == "add" && (kp.Force || kp.Owner != "") {
 			if id, ok := ApiIdentityFrom(r.Context()); !ok || id.Role < RoleAdmin {
-				what := "--force (overwrite a key)"
-				if !kp.Force {
-					what = "--owner (name a key's owner)"
+				var what []string
+				if kp.Force {
+					what = append(what, "--force (overwrite a key)")
+				}
+				if kp.Owner != "" {
+					what = append(what, "--owner (name a key's owner)")
+				}
+				verb := "needs"
+				if len(what) > 1 {
+					verb = "need"
 				}
 				lgApi.Info("keystore tsig-mgmt add refused", "client", id.Name, "role", id.Role, "key", kp.TsigKeyname, "force", kp.Force, "owner", kp.Owner)
 				w.Header().Set("Content-Type", "application/json")
@@ -63,7 +70,7 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 				json.NewEncoder(w).Encode(&KeystoreResponse{
 					Time:     time.Now(),
 					Error:    true,
-					ErrorMsg: "keystore tsig-mgmt add " + what + " needs admin, which is available only on the daemon's local admin socket",
+					ErrorMsg: "keystore tsig-mgmt add " + strings.Join(what, " and ") + " " + verb + " admin, which is available only on the daemon's local admin socket",
 				})
 				return
 			}

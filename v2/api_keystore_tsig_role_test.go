@@ -191,10 +191,10 @@ func TestKeystoreTsigAddForceNeedsAdmin(t *testing.T) {
 func TestKeystoreTsigAddOwnerNeedsAdmin(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	handler := kdb.APIkeystore(&Config{})
-	post := func(id ApiIdentity, name, owner string) (int, KeystoreResponse) {
+	post := func(id ApiIdentity, name, owner string, force bool) (int, KeystoreResponse) {
 		t.Helper()
 		b, err := json.Marshal(KeystorePost{
-			Command: "tsig-mgmt", SubCommand: "add", Owner: owner,
+			Command: "tsig-mgmt", SubCommand: "add", Owner: owner, Force: force,
 			TsigKeyname: name, TsigAlgorithm: "hmac-sha256", TsigSecret: "c2VjcmV0LW8tMDEyMzQ1Njc4OQ==",
 		})
 		if err != nil {
@@ -213,16 +213,22 @@ func TestKeystoreTsigAddOwnerNeedsAdmin(t *testing.T) {
 	bob := ApiIdentity{Name: "bob", Role: RoleReadWrite, Via: "certificate"}
 	admin := ApiIdentity{Name: "local", Role: RoleAdmin, Via: "local socket"}
 
-	if st, kr := post(bob, "o1.example.", "someone-else"); st != 403 || !strings.Contains(kr.ErrorMsg, "--owner") {
+	if st, kr := post(bob, "o1.example.", "someone-else", false); st != 403 || !strings.Contains(kr.ErrorMsg, "--owner") {
 		t.Errorf("read-write add naming an owner: %d %q, want 403 naming --owner", st, kr.ErrorMsg)
 	}
 	if _, err := getTsigKeystoreByName(kdb, "o1.example."); err == nil {
 		t.Error("a refused add stored the key")
 	}
-	if st, kr := post(bob, "o2.example.", ""); st != 200 || kr.Error {
+	// Both at once: the refusal names both.
+	if st, kr := post(bob, "o4.example.", "someone-else", true); st != 403 ||
+		!strings.Contains(kr.ErrorMsg, "--force") || !strings.Contains(kr.ErrorMsg, "--owner") ||
+		!strings.Contains(kr.ErrorMsg, "need admin") {
+		t.Errorf("read-write add with --force and --owner: %d %q, want 403 naming both", st, kr.ErrorMsg)
+	}
+	if st, kr := post(bob, "o2.example.", "", false); st != 200 || kr.Error {
 		t.Fatalf("read-write add with no owner: %d %q", st, kr.ErrorMsg)
 	}
-	if st, kr := post(admin, "o3.example.", "someone-else"); st != 200 || kr.Error {
+	if st, kr := post(admin, "o3.example.", "someone-else", false); st != 200 || kr.Error {
 		t.Fatalf("admin add naming an owner: %d %q", st, kr.ErrorMsg)
 	}
 	if row, err := getTsigKeystoreByName(kdb, "o3.example."); err != nil || row.Owner != "someone-else" {
