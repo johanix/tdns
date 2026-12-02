@@ -570,7 +570,9 @@ func onceOnRcode(t *testing.T, qname string, want int, fn func()) {
 func TestAProbeAnsweredAfterItsHoldIsBookedBeforeItsClaimIsGivenBack(t *testing.T) {
 	probeBackoffPolicy(t)
 	prev := backoffProbeHold
-	backoffProbeHold = 250 * time.Millisecond
+	// Long enough that a stall in a loaded or -race run does not let the
+	// booked claim run out before the next query (CodeRabbit on #1261).
+	backoffProbeHold = time.Second
 	t.Cleanup(func() { backoffProbeHold = prev })
 	const nsname = "ns.probe.test."
 	var asked atomic.Int32
@@ -627,7 +629,11 @@ func TestAProbeAnsweredAfterItsHoldIsBookedBeforeItsClaimIsGivenBack(t *testing.
 func TestAZoneBackoffThatRunsOutDuringALongProbeIsBookedWithItsProbeClaimed(t *testing.T) {
 	restoreProcessWideTuning(t)
 	prev := backoffProbeHold
-	backoffProbeHold = 250 * time.Millisecond
+	// The zone's first step and the hold are a second each, and the
+	// exchange two: a stall in a loaded or -race run shorter than a second
+	// does not end the zone's backoff before the probe is sent, nor the
+	// booked claim before the next query (CodeRabbit on #1261).
+	backoffProbeHold = time.Second
 	t.Cleanup(func() { backoffProbeHold = prev })
 	var asked atomic.Int32
 	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
@@ -643,7 +649,7 @@ func TestAZoneBackoffThatRunsOutDuringALongProbeIsBookedWithItsProbeClaimed(t *t
 	zone := probeZoneOf(t, imr)
 	// A short first step, so that the zone's backoff runs out during the
 	// probe's exchange; then a long schedule, so that the next step holds.
-	cache.SetBackoffPolicy(cache.BackoffPolicy{FirstFailure: 100 * time.Millisecond, MaxFailure: time.Hour, Multiplier: 3,
+	cache.SetBackoffPolicy(cache.BackoffPolicy{FirstFailure: backoffProbeHold, MaxFailure: time.Hour, Multiplier: 3,
 		RoutingFailure: time.Hour, LameDelegation: 5 * time.Minute})
 	zone.RecordZoneEndpointFailureForRcode("127.0.0.1", 0, core.TransportDo53, dns.RcodeServerFailure, false)
 	cache.SetBackoffPolicy(cache.BackoffPolicy{FirstFailure: time.Minute, MaxFailure: time.Hour, Multiplier: 3,
