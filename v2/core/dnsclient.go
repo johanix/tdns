@@ -185,6 +185,12 @@ type DNSClient struct {
 	// AddrFamily restricts the IP family used to reach the server
 	// (WithAddrFamily); FamilyAny, the zero value, is dual-stack.
 	AddrFamily AddrFamily
+	// DoHPath is the path DoH posts to (WithDoHPath); "" is
+	// DefaultDoHPath.
+	DoHPath string
+	// DoHHost is the Host DoH sends (WithDoHHost); "" is the server as
+	// dialled.
+	DoHHost string
 	// logger is where the client logs (WithLogger); nil is the log package's.
 	logger *log.Logger
 }
@@ -533,7 +539,11 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 	hostPort := server
 
 	// Create HTTP request
-	url := fmt.Sprintf("https://%s/dns-query", hostPort)
+	path := c.DoHPath
+	if path == "" {
+		path = DefaultDoHPath
+	}
+	url := "https://" + hostPort + path
 	if debug {
 		c.log().Printf("*** DoH sending HTTPS POST to %s opcode: %s qname: %s rrtype: %s", url, dns.OpcodeToString[msg.Opcode], msg.Question[0].Name, dns.TypeToString[msg.Question[0].Qtype])
 	}
@@ -554,6 +564,9 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 		return nil, 0, "", fmt.Errorf("failed to create HTTP request: %v", err)
 	}
 
+	if c.DoHHost != "" {
+		req.Host = c.DoHHost
+	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 
