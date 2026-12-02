@@ -582,9 +582,11 @@ func ValidateDNSKEYRRsetSignatureWithLogger(lg *log.Logger, rrset *core.RRset, k
 // dnskeyRRsetSignature is ValidateDNSKEYRRsetSignatureWithLogger, and says
 // why the RRset does not validate when it does not, from the checks it made:
 // the RRset has no RRSIGs (RRSIGs Missing); none is by the key, or the first
-// that is does not verify (DNSSEC Bogus); or it verifies, but is outside its
-// validity period (Signature Expired, Signature Not Yet Valid). Nothing is
-// verified again to tell why.
+// that is does not verify (DNSSEC Bogus, or Unsupported DNSKEY Algorithm when
+// it is made with an algorithm the resolver cannot verify, as for a signature
+// over data: signatureFailure); or it verifies, but is outside its validity
+// period (Signature Expired, Signature Not Yet Valid). Nothing is verified
+// again to tell why.
 func dnskeyRRsetSignature(lg *log.Logger, rrset *core.RRset, keyid uint16, signerName string, dnskey *dns.DNSKEY, verbose bool) (bool, *dns.RRSIG, bogusReason) {
 	if rrset == nil || dnskey == nil {
 		return false, nil, bogusReason{}
@@ -618,7 +620,8 @@ func dnskeyRRsetSignature(lg *log.Logger, rrset *core.RRset, keyid uint16, signe
 		if verbose {
 			lg.Printf("validateDNSKEYRRsetSignature: signature verify FAILED for %s with keytag=%d: %v", name, keyid, err)
 		}
-		return false, sigForKey, bogusf(dns.ExtendedErrorCodeDNSBogus, "the signature over the DNSKEY RRset of %s by %s::%d does not verify", name, name, keyid)
+		return false, sigForKey, signatureFailure(sigForKey, name+" DNSKEY",
+			"the signature over the DNSKEY RRset of %s by %s::%d does not verify", name, name, keyid)
 	}
 
 	// Check time validity, and cap the TTL below, from one reading of the
@@ -794,19 +797,23 @@ type dnskeyFailures struct {
 }
 
 // add records the check of the key that one DS or trust anchor key names:
-// named when the RRset holds that key, and why its signature failed.
+// named when the RRset holds that key, and why its signature failed. A
+// signature made with an algorithm the resolver cannot verify gives way to
+// another reason, as it does among the signatures over data
+// (bogusReason.and).
 func (f *dnskeyFailures) add(named bool, why bogusReason) {
 	if !named {
 		return
 	}
 	f.named = true
+	const unsupported = dns.ExtendedErrorCodeUnsupportedDNSKEYAlgorithm
 	switch why.code {
 	case dns.ExtendedErrorCodeSignatureExpired, dns.ExtendedErrorCodeSignatureNotYetValid:
 		if f.window.code == 0 {
 			f.window = why
 		}
 	default:
-		if f.other.code == 0 {
+		if f.other.code == 0 || (f.other.code == unsupported && why.code != unsupported) {
 			f.other = why
 		}
 	}
@@ -820,6 +827,9 @@ func (f *dnskeyFailures) add(named bool, why bogusReason) {
 //   - Signature Expired (7), Signature Not Yet Valid (8): a signature by a key
 //     that matches verifies, but is not valid now;
 //   - RRSIGs Missing (10): the RRset has no RRSIGs;
+//   - Unsupported DNSKEY Algorithm (1): every signature by a key that
+//     matches that was checked is made with an algorithm the resolver
+//     cannot verify;
 //   - DNSSEC Bogus (6): no key that matches signed the RRset, or its
 //     signature does not verify.
 func (f *dnskeyFailures) reason(zone string, byDS bool) bogusReason {

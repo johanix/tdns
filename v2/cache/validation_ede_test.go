@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,10 +39,19 @@ func kidKey(t *testing.T, flags uint16) *zoneKey {
 // that is nil gets no answer.
 func kidWithDS(t *testing.T, ds *dns.DS, dnskey *core.RRset) *RRsetCacheT {
 	t.Helper()
+	return kidWithDSRRs(t, []dns.RR{ds}, dnskey)
+}
+
+// kidWithDSRRs is kidWithDS with ds as kid's DS RRset. With none, the cache
+// holds no DS for kid, and a fetch of it gets no answer.
+func kidWithDSRRs(t *testing.T, ds []dns.RR, dnskey *core.RRset) *RRsetCacheT {
+	t.Helper()
 	rrcache, _ := secCache(t)
-	rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, Context: ContextAnswer,
-		State: ValidationStateSecure, Expiration: time.Now().Add(5 * time.Minute),
-		RRset: &core.RRset{Name: secKid, Class: dns.ClassINET, RRtype: dns.TypeDS, RRs: []dns.RR{ds}}})
+	if len(ds) > 0 {
+		rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, Context: ContextAnswer,
+			State: ValidationStateSecure, Expiration: time.Now().Add(5 * time.Minute),
+			RRset: &core.RRset{Name: secKid, Class: dns.ClassINET, RRtype: dns.TypeDS, RRs: ds}})
+	}
 	withFetch(rrcache, func(_ context.Context, qname string, qtype uint16) (*core.RRset, error) {
 		if dnskey != nil && core.EqualNames(qname, secKid) && qtype == dns.TypeDNSKEY {
 			return dnskey, nil
@@ -158,6 +168,75 @@ func TestValidateAnswerUnsupportedAlgorithmIsEDE1(t *testing.T) {
 	}
 	if v.State != ValidationStateBogus || v.EDECode != 1 {
 		t.Errorf("%s, EDE %d (%q); want bogus, EDE 1", ValidationStateToString[v.State], v.EDECode, v.EDEText)
+	}
+}
+
+// withAlgorithm is a copy of key that claims algorithm alg: the key as a zone
+// that signs with alg publishes it. Its key tag is its own.
+func withAlgorithm(key *dns.DNSKEY, alg uint8) *dns.DNSKEY {
+	c := dns.Copy(key).(*dns.DNSKEY)
+	c.Algorithm = alg
+	return c
+}
+
+// signedAs is rrset with each of its RRSIGs claiming key's algorithm and key
+// tag. They were made with another key, and do not verify by key.
+func signedAs(rrset *core.RRset, key *dns.DNSKEY) *core.RRset {
+	out := &core.RRset{Name: rrset.Name, Class: rrset.Class, RRtype: rrset.RRtype, RRs: rrset.RRs}
+	for _, rr := range rrset.RRSIGs {
+		sig := dns.Copy(rr).(*dns.RRSIG)
+		sig.Algorithm, sig.KeyTag = key.Algorithm, key.KeyTag()
+		out.RRSIGs = append(out.RRSIGs, sig)
+	}
+	return out
+}
+
+// A DNSKEY RRset whose signature by the key its DS or trust anchor names is
+// made with an algorithm the resolver cannot verify is Bogus with EDE 1,
+// Unsupported DNSKEY Algorithm, as a signature over data is. It was EDE 6,
+// and a failure of the keys is served for every name in the zone. kid's DS
+// RRset also holds a DS the resolver can use, for a key the RRset does not
+// hold, so kid is no insecure delegation (RFC 4035 section 5.2). When a DS
+// the resolver can use names a key in the RRset whose signature does not
+// verify, that failure says more than one the resolver cannot check: EDE 6.
+func TestADNSKEYRRsetSignedWithAnUnsupportedAlgorithmIsEDE1(t *testing.T) {
+	SetAlgorithmSupported(func(alg uint8) bool { return alg != dns.ED448 })
+	t.Cleanup(func() { SetAlgorithmSupported(nil) })
+	ksk, zsk, other := kidKey(t, 257), kidKey(t, 256), kidKey(t, 257)
+	kskX, zskX := withAlgorithm(ksk.key, dns.ED448), withAlgorithm(zsk.key, dns.ED448)
+	keys := signedAs(ksk.sign(t, kskX, zskX), kskX)
+	withOther := &core.RRset{Name: secKid, Class: dns.ClassINET, RRtype: dns.TypeDNSKEY,
+		RRs:    []dns.RR{kskX, zskX, other.key},
+		RRSIGs: append(slices.Clone(keys.RRSIGs), other.sign(t, kskX, zskX).RRSIGs...)}
+	answer := signedAs(zsk.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.7")), zskX)
+	usable := kidKey(t, 257).key.ToDS(dns.SHA256)
+
+	cases := []struct {
+		name   string
+		ds     []dns.RR
+		anchor bool
+		dnskey *core.RRset
+		ede    uint16
+	}{
+		{"a DS names the key", []dns.RR{kskX.ToDS(dns.SHA256), usable}, false, keys, dns.ExtendedErrorCodeUnsupportedDNSKEYAlgorithm},
+		{"a trust anchor key", nil, true, keys, dns.ExtendedErrorCodeUnsupportedDNSKEYAlgorithm},
+		{"and a usable DS names a key whose signature does not verify",
+			[]dns.RR{kskX.ToDS(dns.SHA256), other.key.ToDS(dns.SHA256)}, false, withOther, dns.ExtendedErrorCodeDNSBogus},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rrcache := kidWithDSRRs(t, c.ds, c.dnskey)
+			if c.anchor {
+				rrcache.AddTrustAnchorKey(secKid, kskX)
+			}
+			v, err := rrcache.ValidateAnswer(context.Background(), answer, nil)
+			if err != nil {
+				t.Fatalf("ValidateAnswer: %v", err)
+			}
+			if v.State != ValidationStateBogus || v.EDECode != c.ede {
+				t.Errorf("%s, EDE %d (%q); want bogus, EDE %d", ValidationStateToString[v.State], v.EDECode, v.EDEText, c.ede)
+			}
+		})
 	}
 }
 
