@@ -370,10 +370,31 @@ func TestAnAnswerThatFailedValidatesOnceItsZoneIsFixed(t *testing.T) {
 		t.Fatalf("with the wrong DS: rcode %s, EDE %d; want SERVFAIL, EDE 9", dns.RcodeToString[m.Rcode], edeOf(m))
 	}
 	srv.set(child+" DS", answer(pk.signAt(t, from, until, right)...))
-	// Within bogus-ttl the cached failure stands, the fixed DS unseen.
+	// Within bogus-ttl the cached failure stands, the fixed DS unseen, and
+	// the TXT is not fetched again. The wrong DS is still cached Secure, so
+	// a TXT fetched and validated again would fail with EDE 9 too: only the
+	// count of questions shows that the Bogus verdict was served from the
+	// cache.
+	txtAsked := func() int {
+		n := 0
+		for _, q := range srv.questions() {
+			if q == owner+" TXT" {
+				n++
+			}
+		}
+		return n
+	}
+	before := txtAsked()
 	if m := askKid(t, imr, owner, dns.TypeTXT); m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSKEYMissing {
 		t.Fatalf("DS fixed, before bogus-ttl has run out: rcode %s, EDE %d; want SERVFAIL, EDE 9 from the cache",
 			dns.RcodeToString[m.Rcode], edeOf(m))
+	}
+	if before == 0 {
+		t.Fatalf("with the wrong DS: %s TXT was never asked upstream. Asked: %v", owner, srv.questions())
+	}
+	if after := txtAsked(); after != before {
+		t.Fatalf("DS fixed, before bogus-ttl has run out: %s TXT asked upstream %d times, %d before: not served from the cache",
+			owner, after, before)
 	}
 	writeFaketimeFile(t, path, start.Add(120*time.Second))
 	if m := askKid(t, imr, owner, dns.TypeTXT); m.Rcode != dns.RcodeSuccess || len(m.Answer) == 0 || !m.AuthenticatedData {

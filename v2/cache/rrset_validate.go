@@ -1150,7 +1150,9 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 // SOA beside it made the denial count as signed, the unsigned NSEC was
 // skipped, and the Bogus verdict carried no code. A denial that its
 // validated records prove is not asked about: an unsigned NSEC beside it
-// changes nothing.
+// changes nothing. Any unsigned NSEC or NSEC3 RRset of zone counts, whether
+// it covers qname or not: section 4.11 asks for at least one RRset that
+// came without the RRSIGs expected over it.
 func (v *DenialVerdict) setMissingRRSIG(unsigned *core.RRset, qname string, qtype uint16, zone string) {
 	if unsigned == nil {
 		return
