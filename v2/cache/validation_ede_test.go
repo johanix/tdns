@@ -333,6 +333,35 @@ func TestASignerHeldIndeterminateDoesNotEndTheValidation(t *testing.T) {
 	}
 }
 
+// A signer found to be a gap in the chain has its other signatures passed
+// over, and the Indeterminate mark fetchSignerKeys leaves on its new zone
+// entry is not read: read, it starts the entry's recheck clock then, not at
+// its first real read (markZoneState). kid's keys validate Indeterminate
+// here, with no DS for kid cached and none to be fetched, and two RRSIGs by
+// kid are over the answer.
+func TestASignerFoundToBeAGapIsNotTriedAgain(t *testing.T) {
+	ksk, zsk := kidKey(t, 257), kidKey(t, 256)
+	answer := zsk.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.7"))
+	answer.RRSIGs = append(answer.RRSIGs, copiesOf(answer.RRSIGs[0], 1)...)
+	rrcache := kidWithDSRRs(t, nil, ksk.sign(t, ksk.key, zsk.key))
+
+	v, err := rrcache.ValidateAnswer(context.Background(), answer, nil)
+	if err != nil || v.State != ValidationStateIndeterminate {
+		t.Fatalf("ValidateAnswer: %s, error %v; want indeterminate", ValidationStateToString[v.State], err)
+	}
+	z, ok := rrcache.ZoneMap.Get(secKid)
+	if !ok {
+		t.Fatalf("%s has no zone entry after its keys validated indeterminate", secKid)
+	}
+	z.mu.Lock()
+	state, since := z.State, z.stateSince
+	z.mu.Unlock()
+	if state != ValidationStateIndeterminate || !since.IsZero() {
+		t.Errorf("%s is %s, its recheck clock started %v; want indeterminate, the clock not started: kid's second RRSIG was tried",
+			secKid, ValidationStateToString[state], !since.IsZero())
+	}
+}
+
 // When every signature over an RRset fails, a code they all give stands, a
 // signature the resolver cannot check (EDE 1) gives way to one it could, and
 // different codes make DNSSEC Bogus.
