@@ -163,6 +163,88 @@ func TestEndpointBackoffProbeClaimIsTheCallers(t *testing.T) {
 	}
 }
 
+// A claim that holds can be made to hold longer, as a probe's exchange
+// keeps it, and back again; one that no longer holds, or that another query
+// has made since, is left as it is. A time already past ends the claim. On a
+// server's backoff and a zone's alike.
+func TestEndpointBackoffProbeClaimMoves(t *testing.T) {
+	const addr = "192.0.2.12"
+	now := time.Now()
+	as := NewAuthServer("ns-move.example.")
+	as.RecordAddressFailure(addr, core.TransportDo53, fmt.Errorf("i/o timeout"))
+	z := &Zone{ZoneName: "move.example."}
+	z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	type owner struct {
+		name  string
+		claim func(at time.Time) (time.Time, bool)
+		holds func(until, at time.Time) bool
+		move  func(until, at, to time.Time) bool
+	}
+	for _, o := range []owner{
+		{"server",
+			func(at time.Time) (time.Time, bool) {
+				return as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, at, time.Second)
+			},
+			func(until, at time.Time) bool {
+				return as.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, until, at)
+			},
+			func(until, at, to time.Time) bool {
+				return as.MoveEndpointBackoffProbe(addr, 0, core.TransportDo53, until, at, to)
+			}},
+		{"zone",
+			func(at time.Time) (time.Time, bool) {
+				return z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, at, time.Second)
+			},
+			func(until, at time.Time) bool {
+				return z.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, until, at)
+			},
+			func(until, at, to time.Time) bool {
+				return z.MoveEndpointBackoffProbe(addr, 0, core.TransportDo53, until, at, to)
+			}},
+	} {
+		held, ok := o.claim(now)
+		if !ok {
+			t.Fatalf("%s: setup: no probe of an address in backoff", o.name)
+		}
+		longer := now.Add(10 * time.Second)
+		if !o.move(held, now, longer) {
+			t.Fatalf("%s: the claim that holds was not moved", o.name)
+		}
+		if o.holds(held, now) || !o.holds(longer, now.Add(5*time.Second)) {
+			t.Errorf("%s: the moved claim does not hold until its new time alone", o.name)
+		}
+		if _, ok := o.claim(now.Add(5 * time.Second)); ok {
+			t.Errorf("%s: another probe was claimed while the moved claim held", o.name)
+		}
+		if o.move(held, now, longer) {
+			t.Errorf("%s: the claim was moved by the time it no longer holds until", o.name)
+		}
+		// Back to its own hold, which has passed: the claim has ended.
+		later := now.Add(2 * time.Second)
+		if !o.move(longer, later, held) {
+			t.Fatalf("%s: the claim was not moved back", o.name)
+		}
+		if o.holds(held, later) {
+			t.Errorf("%s: a claim moved back to a time past still holds", o.name)
+		}
+		since, ok := o.claim(later)
+		if !ok {
+			t.Fatalf("%s: no probe once the claim was moved back past its hold", o.name)
+		}
+		if o.move(held, later, longer) || o.move(longer, later, held) {
+			t.Errorf("%s: a claim that ended was moved, over the one made since", o.name)
+		}
+		if !o.holds(since, later) {
+			t.Errorf("%s: the claim made since does not hold", o.name)
+		}
+	}
+	var nilZone *Zone
+	var nilServer *AuthServer
+	if nilZone.MoveEndpointBackoffProbe(addr, 0, core.TransportDo53, now, now, now) || nilServer.MoveEndpointBackoffProbe(addr, 0, core.TransportDo53, now, now, now) {
+		t.Error("a nil zone or server moved a claim")
+	}
+}
+
 // A zone's backoff on the ordinary schedule, a SERVFAIL's, is probed as a
 // server backoff is. Lameness is not: REFUSED, NOTAUTH and NOTIMP hold the
 // address back for the zone, and no probe is claimed for it, nor is one

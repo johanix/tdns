@@ -527,6 +527,23 @@ func TestTheBackoffProbeOnASuspectFamilyIsTheFamilysProbe(t *testing.T) {
 // that answers every query empty, and counts the queries over each.
 func startProbeDouble(t *testing.T) (port int, udp, tcp *atomic.Int32) {
 	t.Helper()
+	udp, tcp = new(atomic.Int32), new(atomic.Int32)
+	answer := func(n *atomic.Int32) dns.HandlerFunc {
+		return func(w dns.ResponseWriter, r *dns.Msg) {
+			n.Add(1)
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Authoritative = true
+			_ = w.WriteMsg(m)
+		}
+	}
+	return startUDPTCPDouble(t, answer(udp), answer(tcp)), udp, tcp
+}
+
+// startUDPTCPDouble is a double on one 127.0.0.1 port that answers over UDP
+// with onUDP and over TCP with onTCP.
+func startUDPTCPDouble(t *testing.T, onUDP, onTCP dns.HandlerFunc) int {
+	t.Helper()
 	var pc net.PacketConn
 	var l net.Listener
 	for i := 0; i < 10 && l == nil; i++ {
@@ -542,17 +559,7 @@ func startProbeDouble(t *testing.T) (port int, udp, tcp *atomic.Int32) {
 	if l == nil {
 		t.Skip("no port free over both UDP and TCP")
 	}
-	udp, tcp = new(atomic.Int32), new(atomic.Int32)
-	answer := func(n *atomic.Int32) dns.HandlerFunc {
-		return func(w dns.ResponseWriter, r *dns.Msg) {
-			n.Add(1)
-			m := new(dns.Msg)
-			m.SetReply(r)
-			m.Authoritative = true
-			_ = w.WriteMsg(m)
-		}
-	}
-	for _, srv := range []*dns.Server{{PacketConn: pc, Handler: answer(udp)}, {Listener: l, Handler: answer(tcp)}} {
+	for _, srv := range []*dns.Server{{PacketConn: pc, Handler: onUDP}, {Listener: l, Handler: onTCP}} {
 		started := make(chan struct{})
 		srv.NotifyStartedFunc = func() { close(started) }
 		go func() { _ = srv.ActivateAndServe() }()
@@ -563,7 +570,7 @@ func startProbeDouble(t *testing.T) (port int, udp, tcp *atomic.Int32) {
 		}
 		t.Cleanup(func() { _ = srv.Shutdown() })
 	}
-	return pc.LocalAddr().(*net.UDPAddr).Port, udp, tcp
+	return pc.LocalAddr().(*net.UDPAddr).Port
 }
 
 // A DNSKEY query under the transport bypass dials the transport it is
@@ -699,4 +706,148 @@ func TestABypassAttemptRefusedForItsFamilyIsNotUsable(t *testing.T) {
 		t.Fatalf("tuples %+v; want the backoff probe of the other nameserver over TCP", tuples)
 	}
 	tuples[0].backoffProbe.release()
+}
+
+// A probe whose exchange outlasts the hold it was claimed with keeps its
+// claim until the exchange ends, so that no other query probes the endpoint
+// while it is in flight. The hold is one client timeout, and a Do53 exchange
+// that falls back to TCP after its UDP leg, or a DoT one slow to connect,
+// takes longer: the claim ran out mid-exchange and the next query sent a
+// second probe beside the first. Once the exchange has ended, past the hold,
+// the next query probes at once.
+func TestAProbeHoldsItsClaimWhileItsExchangeRuns(t *testing.T) {
+	probeBackoffPolicy(t)
+	prev := backoffProbeHold
+	backoffProbeHold = 50 * time.Millisecond
+	t.Cleanup(func() { backoffProbeHold = prev })
+	const nsname = "ns.probe.test."
+	asked := make(chan struct{}, 4)
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+		asked <- struct{}{} // and no answer
+	})
+	imr, servers := probeImr(t, port, nsname)
+	// The exchange lasts well past the hold: the client waits a second for
+	// the answer that does not come.
+	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, strconv.Itoa(port), nil, core.WithTimeout(time.Second), core.WithDisableFallback())
+	srv := servers[cache.ServerKey(nsname)]
+	srv.RecordAddressFailure("127.0.0.1", core.TransportDo53, errors.New("read udp: i/o timeout"))
+
+	_, zone, tuples := imr.selectOrProbe(context.Background(), probeQname, dns.TypeA, servers, edns0.PrivacyNone)
+	if len(tuples) != 1 || tuples[0].backoffProbe == nil {
+		t.Fatalf("tuples %+v; want the one backoff probe", tuples)
+	}
+	tup := tuples[0]
+	m := new(dns.Msg)
+	m.SetQuestion(probeQname, dns.TypeA)
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, _, err := imr.tryServer(context.Background(), srv, zone, tup.Addr, tup.Transport, m, probeQname, dns.TypeA, false, cache.ClassNone,
+			attemptSelection{family: tup.Family, backoffProbe: tup.backoffProbe})
+		done <- err
+	}()
+	select {
+	case <-asked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the probe was not sent")
+	}
+	time.Sleep(4 * backoffProbeHold) // past the hold, within the exchange
+	if _, _, during := imr.selectOrProbe(context.Background(), probeQname, dns.TypeA, servers, edns0.PrivacyNone); len(during) != 0 {
+		t.Errorf("tuples %+v while the probe's exchange ran; want none, the probe still claimed", during)
+		for _, d := range during {
+			d.backoffProbe.release()
+		}
+	}
+	if err := <-done; err == nil {
+		t.Fatal("tryServer: no error from a server that does not answer")
+	}
+	_, _, after := imr.selectOrProbe(context.Background(), probeQname, dns.TypeA, servers, edns0.PrivacyNone)
+	if len(after) != 1 || after[0].backoffProbe == nil {
+		t.Fatalf("tuples %+v once the exchange had ended, past the hold; want the probe again", after)
+	}
+	after[0].backoffProbe.release()
+}
+
+// A backoff probe that is also a suspect address family's probe, and is not
+// sent after all, gives the family's probe back with its claim: the next
+// query probes at once. Kept, the family's probe held every endpoint of the
+// family back from probing for the whole probe interval.
+func TestAProbeThatIsNotSentGivesTheFamilysProbeBack(t *testing.T) {
+	probeBackoffPolicy(t)
+	const nsname = "ns.probe.test."
+	imr, servers := probeImr(t, 53, nsname)
+	srv := servers[cache.ServerKey(nsname)]
+	srv.SetAddrs([]string{"192.0.2.1"})
+	srv.RecordAddressFailure("192.0.2.1", core.TransportDo53, errors.New("i/o timeout"))
+	for range 5 {
+		imr.FamilyTracker.RecordResult("192.0.2.1", false)
+	}
+	if !imr.FamilyTracker.IsSuspect(cache.FamilyV4) {
+		t.Fatal("setup: IPv4 is not suspect")
+	}
+
+	_, zone, tuples := imr.selectOrProbe(context.Background(), probeQname, dns.TypeA, servers, edns0.PrivacyNone)
+	if len(tuples) != 1 || tuples[0].backoffProbe == nil || !tuples[0].Probe {
+		t.Fatalf("tuples %+v; want the backoff probe as the IPv4 probe", tuples)
+	}
+	tup := tuples[0]
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m := new(dns.Msg)
+	m.SetQuestion(probeQname, dns.TypeA)
+	if _, _, _, _, err := imr.tryServer(ctx, srv, zone, tup.Addr, tup.Transport, m, probeQname, dns.TypeA, false, cache.ClassNone,
+		attemptSelection{family: tup.Family, probe: tup.Probe, backoffProbe: tup.backoffProbe}); err == nil {
+		t.Fatal("tryServer under an ended context sent the query")
+	}
+	_, _, again := imr.selectOrProbe(context.Background(), probeQname, dns.TypeA, servers, edns0.PrivacyNone)
+	if len(again) != 1 || again[0].backoffProbe == nil || !again[0].Probe {
+		t.Fatalf("tuples %+v after the probe was not sent; want the backoff probe again, as the IPv4 probe", again)
+	}
+	again[0].backoffProbe.release()
+}
+
+// The probe of an endpoint the zone holds back over Do53 is answered over TCP
+// after a truncated UDP answer. The answer clears the zone's backoff over
+// Do53, the transport the probe was claimed and booked on, not over TCP: the
+// transport askServers books an answer on is the one tryServer attempted,
+// whatever the exchange fell back to on the wire.
+func TestAProbeAnsweredAfterTruncationClearsTheZoneBackoff(t *testing.T) {
+	probeBackoffPolicy(t)
+	const nsname = "ns.probe.test."
+	var udp, tcp atomic.Int32
+	answer := func(n *atomic.Int32, truncated bool) dns.HandlerFunc {
+		return func(w dns.ResponseWriter, r *dns.Msg) {
+			n.Add(1)
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Authoritative = true
+			if truncated {
+				m.Truncated = true
+			} else {
+				m.Answer = append(m.Answer, mustRR(t, probeQname+" 300 IN A 192.0.2.80"))
+			}
+			_ = w.WriteMsg(m)
+		}
+	}
+	port := startUDPTCPDouble(t, answer(&udp, true), answer(&tcp, false))
+	imr, _ := probeImr(t, port, nsname)
+	// Do53 falls back to TCP after a truncated answer.
+	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, strconv.Itoa(port), nil, core.WithTimeout(time.Second))
+	zone := probeZoneOf(t, imr)
+	zone.RecordZoneEndpointFailureForRcode("127.0.0.1", 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	var probes atomic.Int32
+	prevHook := testHookBackoffProbeClaimed
+	testHookBackoffProbeClaimed = func(string, ServerAddrXportTuple) { probes.Add(1) }
+	t.Cleanup(func() { testHookBackoffProbeClaimed = prevHook })
+
+	rrset, _, _, _, err := imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+	if err != nil || rrset == nil || len(rrset.RRs) != 1 {
+		t.Fatalf("IterativeDNSQuery: %v, %v; want the answer", rrset, err)
+	}
+	if probes.Load() != 1 || udp.Load() != 1 || tcp.Load() != 1 {
+		t.Fatalf("%d probes, asked %d times over UDP and %d over TCP; want one probe, truncated over UDP and answered over TCP",
+			probes.Load(), udp.Load(), tcp.Load())
+	}
+	if b := zone.EndpointBackoffAt("127.0.0.1", 0, core.TransportDo53, time.Now()); b.Held {
+		t.Errorf("the probe was answered, and the zone still holds Do53 back until %s", b.Ends)
+	}
 }

@@ -422,10 +422,22 @@ func (imr *Imr) warnNoTuples(ctx context.Context, qname, zoneName string, zone *
 }
 
 // backoffProbeHold is how long a probe of an endpoint in backoff
-// (claimBackoffProbe) holds back the next probe of it: the client's timeout,
-// so that two are not in flight at once and an endpoint that stays down is
-// asked at most once in that time.
-const backoffProbeHold = core.DefaultClientTimeout
+// (claimBackoffProbe) holds back the next probe of it, counted from the
+// claim: an endpoint that stays down is asked at most once in that time.
+// While the probe's exchange runs, the claim holds whatever the time
+// (backoffClaim.holdForExchange), so that two are never in flight at once.
+// A variable so that a test can shorten it.
+var backoffProbeHold = core.DefaultClientTimeout
+
+// backoffProbeExchangeHold is how long the claim of a probe holds once its
+// exchange has begun (backoffClaim.holdForExchange): longer than an exchange
+// can take, which may be more than backoffProbeHold. A Do53 exchange is a
+// UDP leg and, after a truncated answer or a transient error, a TCP leg,
+// whose dial and read each take up to the client's timeout: three timeouts
+// in all. A DoT exchange is a dial and a read. The claim is given back its
+// own hold when the exchange ends (backoffClaim.exchangeEnded); this bound
+// only matters should that never come.
+const backoffProbeExchangeHold = 3 * core.DefaultClientTimeout
 
 // selectOrProbe is the query loop's last selection (awaitUsableTuples):
 // selectServerTuples, and the probe of an endpoint in backoff when it leaves
@@ -460,7 +472,9 @@ func (imr *Imr) selectOrProbe(ctx context.Context, qname string, qtype uint16, s
 // SERVFAIL against the server, whose backoff that answer leaves as it was
 // (probeAnswerKeepsBackoff). Any other answer clears the backoff, as it
 // always does. A query that stalled past its claim's hold sends nothing: the
-// probe may be another query's by then (backoffClaim.mayDial).
+// probe may be another query's by then (backoffClaim.mayDial). Once sent, the
+// probe holds its claim until its exchange ends, however long that takes
+// (backoffClaim.holdForExchange).
 //
 // An endpoint held back as lame or broken (cache.RcodeIsLame: REFUSED,
 // NOTAUTH, NOTIMP) is not probed, nor one whose endpoint cannot be resolved.
@@ -526,10 +540,18 @@ type backoffClaim struct {
 	inst *cache.AuthServer // the instance the endpoint belongs to (endpointDial.server)
 	key  cache.AddrXport   // the endpoint, at its key port, and the transport dialed
 	// serverUntil and zoneUntil are when the claim on the server's and the
-	// zone's backoff stops holding; zero where it holds none.
-	serverUntil time.Time
-	zone        *cache.Zone
-	zoneUntil   time.Time
+	// zone's backoff stops holding; zero where it holds none. serverHold
+	// and zoneHold are when it stopped holding as claimed, before the
+	// exchange held it longer (holdForExchange).
+	serverUntil, serverHold time.Time
+	zone                    *cache.Zone
+	zoneUntil, zoneHold     time.Time
+	// tracker, family and familyAt are the probe of a suspect address
+	// family that the claim is too (FamilyTracker.ClaimProbe): familyAt is
+	// when it was claimed, zero when the claim is no family's probe.
+	tracker  *cache.FamilyTracker
+	family   cache.AddressFamily
+	familyAt time.Time
 }
 
 // claimEndpointProbe claims the probe of what an attempt over t would dial,
@@ -543,7 +565,7 @@ func claimEndpointProbe(d endpointDial, zone *cache.Zone, t core.Transport, srvH
 		if !ok {
 			return nil, false
 		}
-		c.serverUntil = until
+		c.serverUntil, c.serverHold = until, until
 	}
 	if zoneHeld {
 		until, ok := zone.ClaimEndpointBackoffProbe(d.addr, d.keyPort, t, now, backoffProbeHold)
@@ -551,9 +573,60 @@ func claimEndpointProbe(d endpointDial, zone *cache.Zone, t core.Transport, srvH
 			c.release()
 			return nil, false
 		}
-		c.zone, c.zoneUntil = zone, until
+		c.zone, c.zoneUntil, c.zoneHold = zone, until, until
 	}
 	return c, true
+}
+
+// holdForExchange is mayDial, asked as the last thing before the exchange,
+// that also keeps the claim holding while the exchange runs
+// (backoffProbeExchangeHold). The hold the claim was made with,
+// backoffProbeHold, is one client timeout, and a Do53 exchange that falls
+// back to TCP after its UDP leg, or a DoT one that is slow to connect, takes
+// longer: the claim ran out while the probe was still in flight, and the
+// next query sent a second probe beside it. Where mayDial reports false, so
+// does it, and the probe is not sent: its claim is given back (release), as
+// that of any probe that is not sent.
+func (c *backoffClaim) holdForExchange(ep endpointDial, zone *cache.Zone, t core.Transport, now time.Time) bool {
+	if c == nil || ep.server != c.inst || c.key != (cache.AddrXport{Addr: ep.addr, Port: ep.keyPort, Transport: t}) {
+		return false
+	}
+	srv := ep.server.EndpointBackoffAt(ep.addr, ep.keyPort, t, now)
+	zb := zone.EndpointBackoffAt(ep.addr, ep.keyPort, t, now)
+	if srv.Lame || zb.Lame {
+		return false
+	}
+	to := now.Add(backoffProbeExchangeHold)
+	if srv.Held {
+		if !ep.server.MoveEndpointBackoffProbe(ep.addr, ep.keyPort, t, c.serverUntil, now, to) {
+			return false
+		}
+		c.serverUntil = to
+	}
+	if zb.Held {
+		if c.zone != zone || !zone.MoveEndpointBackoffProbe(ep.addr, ep.keyPort, t, c.zoneUntil, now, to) {
+			return false
+		}
+		c.zoneUntil = to
+	}
+	return true
+}
+
+// exchangeEnded gives the claim back the hold it was made with, now that
+// the probe's exchange has ended: the next probe of the endpoint waits until
+// backoffProbeHold after this one was claimed, or goes at once when the
+// exchange took longer than that. A claim that no longer holds is left as
+// it is. Nil-safe.
+func (c *backoffClaim) exchangeEnded(now time.Time) {
+	if c == nil {
+		return
+	}
+	if !c.serverUntil.IsZero() && c.inst.MoveEndpointBackoffProbe(c.key.Addr, c.key.Port, c.key.Transport, c.serverUntil, now, c.serverHold) {
+		c.serverUntil = c.serverHold
+	}
+	if c.zone != nil && c.zone.MoveEndpointBackoffProbe(c.key.Addr, c.key.Port, c.key.Transport, c.zoneUntil, now, c.zoneHold) {
+		c.zoneUntil = c.zoneHold
+	}
 }
 
 // mayDial reports whether an attempt holding claim c may dial ep over t for
@@ -582,7 +655,10 @@ func (c *backoffClaim) mayDial(ep endpointDial, zone *cache.Zone, t core.Transpo
 
 // release ends the claim, for a query that sends no probe after all: the
 // next query may probe the endpoint at once, rather than when the claim
-// would have stopped holding. Nil-safe.
+// would have stopped holding. So may the next query on a suspect address
+// family, when the claim was that family's probe too: held, it kept every
+// endpoint of the family from being probed until the family's probe
+// interval had passed. Nil-safe.
 func (c *backoffClaim) release() {
 	if c == nil {
 		return
@@ -592,6 +668,10 @@ func (c *backoffClaim) release() {
 	}
 	if c.zone != nil {
 		c.zone.ReleaseEndpointBackoffProbe(c.key.Addr, c.key.Port, c.key.Transport, c.zoneUntil)
+	}
+	if !c.familyAt.IsZero() {
+		c.tracker.ReleaseProbe(c.family, c.familyAt)
+		c.familyAt = time.Time{}
 	}
 }
 
@@ -669,11 +749,15 @@ func (imr *Imr) claimBackoffProbe(ctx context.Context, qname string, serverMap m
 		}
 		if imr.FamilyTracker.IsSuspect(c.tup.Family) {
 			// The family's probe is reserved only once the backoff's is
-			// claimed: ShouldProbe uses it up.
-			if !imr.FamilyTracker.ShouldProbe(c.tup.Family) {
+			// claimed: ClaimProbe uses it up. The claim holds it from
+			// then on, and gives it back with the backoff's when the
+			// probe is not sent (release).
+			at, ok := imr.FamilyTracker.ClaimProbe(c.tup.Family)
+			if !ok {
 				claim.release()
 				continue
 			}
+			claim.tracker, claim.family, claim.familyAt = imr.FamilyTracker, c.tup.Family, at
 			c.tup.Probe = true
 		}
 		c.tup.backoffProbe = claim
@@ -2902,8 +2986,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// checked again as the last thing before the exchange: a hook may take
 	// long enough for the claim to run out and another query to claim the
 	// probe since, and the two would then be in flight at once
-	// (backoffClaim.mayDial).
-	if probing && !sel.backoffProbe.mayDial(ep, zone, eff, time.Now()) {
+	// (backoffClaim.mayDial). From then on the claim holds until the
+	// exchange ends, however long it takes (backoffClaim.holdForExchange).
+	if probing && !sel.backoffProbe.holdForExchange(ep, zone, eff, time.Now()) {
 		eerr := errEndpointUnavailable{server: server.Name, target: cache.JoinDialAddr(ep.addr, ep.port), transport: eff}
 		if imr.Debug {
 			imr.lgDns().Debug("tryServer: no attempt", "server", server.Name, "addr", addr, "transport", core.TransportToString[eff], "error", eerr)
@@ -2933,6 +3018,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	start := time.Now()
 	r, _, xres, err := core.ExchangeCtxWithResult(ctx, c, m, dial, imr.Debug)
 	rtt := time.Since(start)
+	if probing {
+		sel.backoffProbe.exchangeEnded(time.Now())
+	}
 	// A TC=1 truncation upgrade is a size-driven fact about this exchange (not a
 	// failure); record it regardless of the subsequent TCP outcome.
 	if xres.Truncated {

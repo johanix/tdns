@@ -345,7 +345,8 @@ imrengine:
 The `backoff` group holds a server's address back after a failure, and a
 zone holds an address back after it answered SERVFAIL for the zone. When every
 address of every server of a zone is held back, a query is sent all the same
-to the one whose backoff ends first, at most once every 5 seconds per address.
+to the one whose backoff ends first, at most once every 5 seconds per address,
+and never while the last such query to it still waits for its answer.
 If that query fails, or is answered SERVFAIL, the backoff stays as it was,
 neither longer nor counted again; if it is answered otherwise, the backoff is
 cleared. An address held back as lame for the zone (`lame-delegation`:

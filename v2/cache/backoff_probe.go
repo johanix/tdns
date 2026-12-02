@@ -79,6 +79,18 @@ func holdsClaim(m map[AddrXport]*AddressBackoff, key AddrXport, until, now time.
 	return exists && !b.lame && now.Before(b.probeUntil) && b.probeUntil.Equal(until)
 }
 
+// moveProbe makes the claim of key that holds until at now (holdsClaim) hold
+// until to instead, and reports whether it did. A claim that ran out, or was
+// released, or one made since by another query, is left as it is. A time to
+// at or before now ends the claim.
+func moveProbe(m map[AddrXport]*AddressBackoff, key AddrXport, until, now, to time.Time) bool {
+	if !holdsClaim(m, key, until, now) {
+		return false
+	}
+	m[key].probeUntil = to
+	return true
+}
+
 // releaseProbe ends the claim that holds until: a claim made since, by
 // another query, is left as it is.
 func releaseProbe(m map[AddrXport]*AddressBackoff, key AddrXport, until time.Time) {
@@ -143,6 +155,21 @@ func (as *AuthServer) HoldsEndpointBackoffProbeClaim(addr string, port uint16, t
 	return holdsClaim(as.AddressBackoffs, AddrXport{Addr: addr, Port: port, Transport: t}, until, now)
 }
 
+// MoveEndpointBackoffProbe makes the probe of addr at port over t that holds
+// until until at now (HoldsEndpointBackoffProbeClaim) hold until to instead,
+// and reports whether it did: later, for the query that holds it while its
+// exchange runs, which may outlast the hold it was claimed with, and back
+// once the exchange has ended. A claim that no longer holds is left as it
+// is. A time to at or before now ends the claim. Thread-safe.
+func (as *AuthServer) MoveEndpointBackoffProbe(addr string, port uint16, t core.Transport, until, now, to time.Time) bool {
+	if as == nil {
+		return false
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	return moveProbe(as.AddressBackoffs, AddrXport{Addr: addr, Port: port, Transport: t}, until, now, to)
+}
+
 // ReleaseEndpointBackoffProbe ends the probe of addr at port over t that
 // ClaimEndpointBackoffProbe claimed until until, for a query that sends none
 // after all, so that the next one may probe at once. A claim made since is
@@ -200,6 +227,17 @@ func (z *Zone) HoldsEndpointBackoffProbeClaim(addr string, port uint16, t core.T
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	return holdsClaim(z.AddressBackoffs, AddrXport{Addr: addr, Port: port, Transport: t}, until, now)
+}
+
+// MoveEndpointBackoffProbe is AuthServer.MoveEndpointBackoffProbe for the
+// zone's backoff. Thread-safe.
+func (z *Zone) MoveEndpointBackoffProbe(addr string, port uint16, t core.Transport, until, now, to time.Time) bool {
+	if z == nil {
+		return false
+	}
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	return moveProbe(z.AddressBackoffs, AddrXport{Addr: addr, Port: port, Transport: t}, until, now, to)
 }
 
 // ReleaseEndpointBackoffProbe is AuthServer.ReleaseEndpointBackoffProbe for
