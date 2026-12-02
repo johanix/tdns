@@ -358,9 +358,10 @@ func TestAZoneHeldBogusForAFetchedDSIsHeldForBogusTTL(t *testing.T) {
 	}
 }
 
-// holdBogus holds a zone Bogus for what it is given, bogus-ttl at most. A
-// hold still running that ends later is kept; one that has run out, or a
-// state that is not Bogus, gives way to the new hold.
+// holdBogus holds a zone Bogus until the DS deadline it is given, bogus-ttl
+// at most, and for bogus-ttl without one. A hold still running that ends
+// later is kept; one that has run out, or a state that is not Bogus, gives
+// way to the new hold.
 func TestHoldBogusKeepsALaterHold(t *testing.T) {
 	held := func(z *Zone) time.Duration {
 		z.mu.Lock()
@@ -369,13 +370,13 @@ func TestHoldBogusKeepsALaterHold(t *testing.T) {
 	}
 	z := &Zone{ZoneName: secKid}
 	z.SetState(ValidationStateSecure)
-	z.holdBogus(time.Hour)
+	z.holdBogus(Now().Add(time.Hour))
 	if d := held(z); z.GetState() != ValidationStateBogus || d > bogusLifetime() || d < bogusLifetime()-10*time.Second {
-		t.Fatalf("held for an hour: %s for %v; want bogus for bogus-ttl, %v", ValidationStateToString[z.GetState()], d, bogusLifetime())
+		t.Fatalf("held until an hour from now: %s for %v; want bogus for bogus-ttl, %v", ValidationStateToString[z.GetState()], d, bogusLifetime())
 	}
-	z.holdBogus(time.Second)
+	z.holdBogus(Now().Add(time.Second))
 	if d := held(z); d < bogusLifetime()-10*time.Second {
-		t.Errorf("held for 1s during a hold of bogus-ttl: held for %v; want the later hold kept", d)
+		t.Errorf("held until 1s from now during a hold of bogus-ttl: held for %v; want the later hold kept", d)
 	}
 	z.mu.Lock()
 	z.bogusUntil = time.Now().Add(-time.Millisecond)
@@ -383,9 +384,57 @@ func TestHoldBogusKeepsALaterHold(t *testing.T) {
 	if st := z.GetState(); st != ValidationStateNone {
 		t.Fatalf("its hold run out: %s, want none", ValidationStateToString[st])
 	}
-	z.holdBogus(time.Minute / 2)
+	z.holdBogus(Now().Add(time.Minute / 2))
 	if d := held(z); z.GetState() != ValidationStateBogus || d > time.Minute/2 || d < time.Minute/2-10*time.Second {
-		t.Errorf("held for 30s once the last hold had run out: %s for %v; want bogus for 30s", ValidationStateToString[z.GetState()], d)
+		t.Errorf("held until 30s from now once the last hold had run out: %s for %v; want bogus for 30s", ValidationStateToString[z.GetState()], d)
+	}
+	z.SetState(ValidationStateSecure)
+	z.holdBogus(time.Time{})
+	if d := held(z); z.GetState() != ValidationStateBogus || d > bogusLifetime() || d < bogusLifetime()-10*time.Second {
+		t.Errorf("held with no DS deadline: %s for %v; want bogus for bogus-ttl, %v", ValidationStateToString[z.GetState()], d, bogusLifetime())
+	}
+}
+
+// THE DEFECT. A zone held Bogus for a cached DS was held for what the entry
+// had left when the validation read it, and the hold started when holdBogus
+// had the zone's lock: a delay between the two, here the data clock moved
+// on 31 s, was added to the hold, and the zone was held Bogus past the
+// entry's expiry. What the entry has left is read under the lock now, with
+// the clock the hold starts from: 30 s left at the read and 31 s gone by,
+// the entry has expired, and the zone is not held at all. With 10 s gone by
+// it is held for the 20 s left.
+func TestAZoneHeldForADSIsHeldNoLongerThanTheEntryHasLeftWhenHeld(t *testing.T) {
+	start := time.Now().Truncate(time.Second)
+	_, path := useFaketime(t, start)
+	dsExpires := start.Add(30 * time.Second) // the entry's expiry, in data time
+	for _, c := range []struct {
+		gone time.Duration // between the read of the entry and the hold
+		want time.Duration // the hold; 0 for none
+	}{
+		{31 * time.Second, 0},
+		{10 * time.Second, 20 * time.Second},
+	} {
+		t.Run(fmt.Sprintf("%v gone by", c.gone), func(t *testing.T) {
+			writeFaketime(t, path, start)
+			z := &Zone{ZoneName: secKid}
+			z.SetState(ValidationStateSecure)
+			writeFaketime(t, path, start.Add(c.gone))
+			z.holdBogus(dsExpires)
+			z.mu.Lock()
+			since, until := z.stateSince, z.bogusUntil
+			z.mu.Unlock()
+			st := z.GetState()
+			if c.want == 0 {
+				if st != ValidationStateSecure {
+					t.Errorf("the DS entry expired before the hold: %s, held %v; want the zone as it was, secure",
+						ValidationStateToString[st], until.Sub(since))
+				}
+				return
+			}
+			if hold := until.Sub(since); st != ValidationStateBogus || hold > c.want || hold < c.want-2*time.Second {
+				t.Errorf("%s, held %v; want bogus, held about %v", ValidationStateToString[st], hold, c.want)
+			}
+		})
 	}
 }
 

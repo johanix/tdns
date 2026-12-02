@@ -267,20 +267,38 @@ func (z *Zone) SetState(state ValidationState) {
 	z.bogusUntil = time.Time{}
 }
 
-// holdBogus sets the zone's state to Bogus, held for hold, or for BogusTTL
-// when that is shorter (GetState). Its clock starts now. A Bogus hold still
-// running that ends later is kept as it is: a DS entry read from the cache
-// holds the zone only as long as the entry has left (dsBogusHold), and that
-// cut short the full hold a DS fetched a moment before had started.
+// holdBogus sets the zone's state to Bogus, held for BogusTTL (GetState), or
+// until dsExpires when that is sooner: the expiry, in data time, of the DS
+// entry the zone takes the state from (dsBogusDeadline). The zero dsExpires
+// holds the zone for BogusTTL. Its clock starts now. A deadline that has
+// passed holds nothing, and the zone keeps the state it had. A Bogus hold
+// still running that ends later is kept as it is: a DS entry read from the
+// cache holds the zone only as long as the entry has left, and that cut
+// short the full hold a DS fetched a moment before had started.
+//
+// The time the entry has left is read here, under mu, with the clock the
+// hold starts from: read by the caller and handed over, any delay before
+// mu was taken was added to the hold, past the entry's expiry. It is data
+// time, and the hold runs on elapsed time (clock.go): the zone lapses with
+// the entry while the two run at the same pace, which they do unless a test
+// clock is moved.
 // Thread-safe: acquires mu lock.
-func (z *Zone) holdBogus(hold time.Duration) {
+func (z *Zone) holdBogus(dsExpires time.Time) {
 	if z == nil {
 		return
 	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	now := time.Now()
-	until := now.Add(min(hold, bogusLifetime()))
+	hold := bogusLifetime()
+	if !dsExpires.IsZero() {
+		left := Until(dsExpires)
+		if left <= 0 {
+			return
+		}
+		hold = min(hold, left)
+	}
+	until := now.Add(hold)
 	if z.State == ValidationStateBogus && !z.stateSince.IsZero() {
 		end := z.stateSince.Add(bogusLifetime())
 		if !z.bogusUntil.IsZero() && z.bogusUntil.Before(end) {

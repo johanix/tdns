@@ -36,7 +36,7 @@ func SetBogusTTL(seconds uint32) {
 // did. Its records' TTLs, and cache-min-ttl, do not make it live longer. A
 // zone held Bogus, for a DS that is, is held so for as long at most, and for
 // a DS entry read from the cache no longer than that entry lives
-// (Zone.GetState, dsBogusHold).
+// (Zone.GetState, dsBogusDeadline).
 //
 // A Bogus verdict is reused while the entry lives (ValidationState.Reusable),
 // and the name it is for is answered SERVFAIL until then. Held for the

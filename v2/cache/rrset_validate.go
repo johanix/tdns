@@ -801,11 +801,11 @@ func (rrcache *RRsetCacheT) validateDNSKEYs(ctx context.Context, rrset *core.RRs
 	}
 	// A DS that is not secure cannot validate DNSKEYs: the zone takes its
 	// state, and a Bogus one the EDE stored with it. A Bogus state is held
-	// for as long as dsBogusHold says, from now, not from when a new entry
-	// is first read.
+	// for as long as dsBogusDeadline says, from now, not from when a new
+	// entry is first read.
 	if dsRRs != nil && dsRRs.State != ValidationStateSecure {
 		if dsRRs.State == ValidationStateBogus {
-			rrcache.holdZoneBogus(name, dsBogusHold(dsRRs, fetchedDS))
+			rrcache.holdZoneBogus(name, dsBogusDeadline(dsRRs, fetchedDS))
 		} else {
 			rrcache.markZoneState(name, dsRRs.State)
 		}
@@ -843,29 +843,26 @@ func (rrcache *RRsetCacheT) validateDNSKEYs(ctx context.Context, rrset *core.RRs
 	return ValidationStateIndeterminate, bogusReason{}, nil
 }
 
-// dsBogusHold is how long a zone is held Bogus for ds, its DS entry held
-// Bogus. A DS fetched and validated Bogus by the validation that asks
-// (fetched, backfillDS) holds it for BogusTTL, whatever the DS's TTL: a TTL
-// of 0 stores the entry already expired, and bounded by it, the zone was not
-// held at all. Its unsigned data was then judged from the zone above, with
-// a DS question to the parent for each answer, and served EDE 10, not 6.
+// dsBogusDeadline is when, in data time, a zone held Bogus for ds, its DS
+// entry held Bogus, is let go at the latest: the zero time for a hold of
+// BogusTTL (Zone.holdBogus). A DS fetched and validated Bogus by the
+// validation that asks (fetched, backfillDS) holds it for BogusTTL, whatever
+// the DS's TTL: a TTL of 0 stores the entry already expired, and bounded by
+// it, the zone was not held at all. Its unsigned data was then judged from
+// the zone above, with a DS question to the parent for each answer, and
+// served EDE 10, not 6.
 //
 // A DS entry read from the cache holds the zone no longer than the entry
-// has left to live. A zone held for BogusTTL from each reading of it outlived
-// the entry: with bogus-ttl 60, the DS read 59 s after it was cached held the
-// zone until 119 s, and unsigned data from it was Bogus that long without the
-// zone above asked about the DS (unsignedRRsetState). A hold still running
-// that ends later is kept (Zone.holdBogus).
-//
-// The time left is data time, and the hold runs on elapsed time (clock.go):
-// the zone lapses with the entry while the two run at the same pace, which
-// they do unless a test clock is moved.
-func dsBogusHold(ds *CachedRRset, fetched bool) time.Duration {
-	hold := bogusLifetime()
-	if !fetched && !ds.Expiration.IsZero() {
-		hold = min(hold, max(Until(ds.Expiration), 0))
+// lives: its expiry. A zone held for BogusTTL from each reading of it
+// outlived the entry: with bogus-ttl 60, the DS read 59 s after it was
+// cached held the zone until 119 s, and unsigned data from it was Bogus that
+// long without the zone above asked about the DS (unsignedRRsetState). A
+// hold still running that ends later is kept (Zone.holdBogus).
+func dsBogusDeadline(ds *CachedRRset, fetched bool) time.Time {
+	if fetched {
+		return time.Time{}
 	}
-	return hold
+	return ds.Expiration
 }
 
 // noKeyValidates stores zone's DNSKEY RRset as Bogus, with why, the EDE that

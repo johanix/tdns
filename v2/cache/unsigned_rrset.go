@@ -34,9 +34,9 @@ import (
 // signatures below a zone held Secure (#1219), DNSSEC Bogus for data in a
 // zone held Bogus. A zone is held Bogus for BogusTTL at most, and for a DS
 // entry read from the cache no longer than that entry lives (Zone.GetState,
-// dsBogusHold); then closestKnownZone passes over it, and its data is judged
-// from the zone above, the DS asked for again -- a DS removed since makes it
-// Insecure.
+// dsBogusDeadline); then closestKnownZone passes over it, and its data is
+// judged from the zone above, the DS asked for again -- a DS removed since
+// makes it Insecure.
 func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.RRset) (ValidationState, bogusReason) {
 	// A DS is the parent's data: its zone is the one holding the owner's parent.
 	name := dns.Fqdn(rrset.Name)
@@ -245,16 +245,16 @@ func (rrcache *RRsetCacheT) SetZoneState(name string, state ValidationState) {
 	}
 }
 
-// holdZoneBogus is SetZoneState for a Bogus state held for hold, or for
-// BogusTTL when that is shorter (Zone.holdBogus).
-func (rrcache *RRsetCacheT) holdZoneBogus(name string, hold time.Duration) {
+// holdZoneBogus is SetZoneState for a Bogus state held for BogusTTL, or
+// until dsExpires, in data time, when that is sooner (Zone.holdBogus).
+func (rrcache *RRsetCacheT) holdZoneBogus(name string, dsExpires time.Time) {
 	for {
 		if zone, ok := rrcache.ZoneMap.Get(name); ok {
-			zone.holdBogus(hold)
+			zone.holdBogus(dsExpires)
 			return
 		}
 		zone := &Zone{ZoneName: name}
-		zone.holdBogus(hold)
+		zone.holdBogus(dsExpires)
 		if rrcache.ZoneMap.SetIfAbsent(name, zone) {
 			return
 		}
