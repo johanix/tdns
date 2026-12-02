@@ -737,9 +737,10 @@ func (c *backoffClaim) releaseUnused(fam cache.AddressFamily) {
 // under the DNSKEY bypass resolveDNSKEYAttempt): the server backoff of the
 // instance dialed, the zone's backoff on the ordinary schedule, or both, and
 // neither as lame. An attempt sent to a target every address of which is
-// held back would dial nothing: its endpoints are then the target's
-// addresses (probeEndpoints), and the probe dials the one it claimed
-// (claimedTargetEndpoint). It claims the probe of the one whose backoff ends
+// held back would dial nothing, and one sent to a target's address of a
+// suspect family is no probe of a backoff: their endpoints are then the
+// target's addresses (probeEndpoints), and the probe dials the one it
+// claimed (claimedTargetEndpoint). It claims the probe of the one whose backoff ends
 // first, the later of the two, that no other query has claimed, and returns
 // that tuple, holding the claim (backoffProbe), and when its backoff ends. A
 // tuple on a suspect address family is returned only when the family's probe
@@ -849,28 +850,53 @@ func (imr *Imr) claimBackoffProbe(ctx context.Context, qname string, serverMap m
 // or, when the attempt would dial nothing because every address of the
 // target the signal sends t to is held back (errEndpointUnavailable), each of
 // those addresses (targetProbeEndpoints). Nothing for any other failure.
+// When d is an address of a target that is of an address family held
+// suspect, the target's other addresses are taken as well: such an address
+// is picked only when no other is usable (chooseEndpointAddr), selection
+// lets it through only as its family's probe, and d itself, in no backoff,
+// is no probe of one. Without them, a target with one address in backoff
+// and one of a suspect family whose probe was not due sent nothing, under
+// strict privacy, until the backoff ran out.
 func (imr *Imr) probeEndpoints(server *cache.AuthServer, t core.Transport, d endpointDial, err error) []endpointDial {
-	if err == nil {
-		return []endpointDial{d}
-	}
 	var unavailable errEndpointUnavailable
-	if errors.As(err, &unavailable) {
+	switch {
+	case err == nil && imr.suspectTargetAddr(d):
+		return append([]endpointDial{d}, imr.targetProbeEndpoints(server, t)...)
+	case err == nil:
+		return []endpointDial{d}
+	case errors.As(err, &unavailable):
 		return imr.targetProbeEndpoints(server, t)
 	}
 	return nil
 }
 
-// claimedTargetEndpoint is the endpoint a probe that holds claim c dials for
-// an attempt over t at server that resolved to nothing, failing with err: the
-// target's address c claimed (targetProbeEndpoints), while the signal still
-// sends t to that target, the address is still one of the target's, and
-// nothing but its backoff holds the attempt back (errEndpointUnavailable).
-// Resolved afresh, the attempt is refused for that very backoff, and the
-// probe selection claimed was never sent. ok is false otherwise: the attempt
-// fails as it would without the claim.
-func (imr *Imr) claimedTargetEndpoint(server *cache.AuthServer, t core.Transport, err error, c *backoffClaim) (endpointDial, bool) {
+// suspectTargetAddr reports whether d is an address of a redirect target
+// that is of an address family held suspect.
+func (imr *Imr) suspectTargetAddr(d endpointDial) bool {
+	return d.redirect && imr.FamilyTracker.IsSuspect(cache.FamilyOf(d.addr))
+}
+
+// claimedTargetEndpoint is the endpoint a probe dials, under sel, for an
+// attempt over t at server that resolved to ep, or to nothing, failing with
+// err: the target's address the probe claimed (sel.backoffProbe,
+// targetProbeEndpoints), while the signal still sends t to that target and
+// the address is still one of the target's. Only for an attempt that would
+// send nothing otherwise: one that nothing but the backoff of the target's
+// addresses holds back (errEndpointUnavailable), or one resolved to a
+// target's address of a suspect family that selection reserved no probe for
+// (suspectWithoutProbe), which tryServer refuses. Resolved afresh, the
+// attempt is refused, and the probe selection claimed was never sent. ok is
+// false otherwise: the attempt goes where it resolved, or fails as it would
+// without the claim.
+func (imr *Imr) claimedTargetEndpoint(server *cache.AuthServer, t core.Transport, ep endpointDial, err error, sel attemptSelection) (endpointDial, bool) {
+	c := sel.backoffProbe
 	var unavailable errEndpointUnavailable
-	if c == nil || !errors.As(err, &unavailable) {
+	switch {
+	case c == nil:
+		return endpointDial{}, false
+	case errors.As(err, &unavailable):
+	case err == nil && ep.redirect && imr.suspectWithoutProbe(sel, ep.addr):
+	default:
 		return endpointDial{}, false
 	}
 	for _, d := range imr.targetProbeEndpoints(server, t) {
@@ -3038,14 +3064,15 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// Under the DNSKEY bypass the endpoint is the one the attempt was
 	// resolved with. The probe of a target's address in backoff dials the
 	// address it claimed, when every address of the target is held back
-	// still (claimedTargetEndpoint).
+	// still, or the one the attempt resolved to is of a suspect family with
+	// no probe reserved (claimedTargetEndpoint).
 	var eerr error
 	if dnskeyBypass {
 		ep, eerr = dnskey.ep, dnskey.err
 	} else {
 		ep, eerr = imr.endpointFor(ctx, server, zone, addr, eff)
 	}
-	if d, ok := imr.claimedTargetEndpoint(server, eff, eerr, sel.backoffProbe); ok {
+	if d, ok := imr.claimedTargetEndpoint(server, eff, ep, eerr, sel); ok {
 		ep, eerr = d, nil
 	}
 	// The endpoint chosen now is checked again: selection checked the one

@@ -1080,6 +1080,52 @@ func TestTheBackoffProbeReachesARedirectTargetInBackoff(t *testing.T) {
 	}
 }
 
+// Strict privacy leaves DoT, which the signal sends to a target with an IPv4
+// and an IPv6 address. The IPv4 address is in backoff, and the IPv6 one, in
+// none, is of a family held suspect whose probe is not due: the attempt
+// resolves to the IPv6 address, and selection leaves the tuple out for its
+// family. The probe looked only at that address, which no backoff holds, so
+// nothing was sent until the IPv4 backoff ran out (CodeRabbit on #1239).
+// The probe now takes the target's other addresses as well, and tryServer
+// dials the IPv4 address it claimed in place of the IPv6 one its family
+// refuses. The answer clears the IPv4 backoff.
+func TestTheBackoffProbeReachesATargetAddressBesideASuspectOne(t *testing.T) {
+	probeBackoffPolicy(t)
+	imr, server, _, serverMap := epLameZoneImr(t)
+	qname := "www." + epLameZone
+	const v4, v6, port = "192.0.2.53", "2001:db8::53", 1234
+	dot := core.NewFakeDNSClient(core.TransportDoT)
+	dot.Set(qname, "192.0.2.53:1234", core.FakeResponse{Msg: targetAnswer(t, qname)})
+	imr.Cache.DNSClient = map[core.Transport]core.DNSClienter{core.TransportDoT: dot}
+	redirectTo(server, map[string]uint8{"dot": 100}, core.TransportDoT, port)
+	imr.endpointAddrs.set(epLameTarget, []string{v4, v6}, time.Now().Add(time.Hour))
+	target, _, known, _ := imr.endpointAddrs.get(epLameTarget, time.Now())
+	if !known {
+		t.Fatal("setup: the target's addresses are not known")
+	}
+	target.RecordEndpointAddrFailure(v4, port, core.TransportDoT, errors.New("i/o timeout"))
+	imr.FamilyTracker = cache.NewFamilyTracker(10*time.Minute, 10*time.Minute, time.Hour, 1)
+	imr.FamilyTracker.RecordResult("2001:db8::99", false)
+	if _, ok := imr.FamilyTracker.ClaimProbe(cache.FamilyV6); !ok || !imr.FamilyTracker.IsSuspect(cache.FamilyV6) {
+		t.Fatal("setup: IPv6 is not suspect, or its probe was not there to use up")
+	}
+	ctx := context.Background()
+	if ep, err := imr.endpointFor(ctx, server, nil, epLameNSAddr, core.TransportDoT); err != nil || ep.addr != v6 {
+		t.Fatalf("setup: the DoT attempt resolves to %+v, %v; want the IPv6 address", ep, err)
+	}
+
+	rrset, _, _, _, err := imr.IterativeDNSQuery(ctx, qname, dns.TypeA, serverMap, true, edns0.PrivacyStrict)
+	if err != nil || rrset == nil || len(rrset.RRs) != 1 {
+		t.Fatalf("IterativeDNSQuery: %v, %v; want the target's answer", rrset, err)
+	}
+	if calls := dot.Calls(); len(calls) != 1 || calls[0].Addr != "192.0.2.53:1234" {
+		t.Errorf("dialed %+v, want the target's IPv4 address once", calls)
+	}
+	if !target.IsEndpointAddrAvailable(v4, port, core.TransportDoT) {
+		t.Error("the target answered the probe at its IPv4 address, which is still in backoff")
+	}
+}
+
 // A DNSKEY query under the transport bypass, whose bypass transport goes to a
 // target every address of which is in backoff, probes the target's address
 // as the plain query does, and tryServer dials the address claimed.

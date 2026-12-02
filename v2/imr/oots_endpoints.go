@@ -223,8 +223,9 @@ func (imr *Imr) signalledEndpoint(server *cache.AuthServer, t core.Transport) ca
 
 // targetProbeEndpoints is what the probe of an endpoint in backoff
 // (claimBackoffProbe) may dial for an attempt over t at server when the
-// attempt itself would dial nothing (errEndpointUnavailable): each address of
-// the target the signal sends t to, at the endpoint's port, that
+// attempt itself would dial nothing (errEndpointUnavailable), or a target's
+// address of a suspect family (probeEndpoints): each address of the target
+// the signal sends t to, at the endpoint's port, that
 // chooseEndpointAddr leaves out only for being held back. None on this host
 // unless allow-loopback-nameservers is set, and none of an address family not
 // in use (targetAddrAllowed). Whether one is held back as lame, and whether
