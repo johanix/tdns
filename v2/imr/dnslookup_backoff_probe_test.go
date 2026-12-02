@@ -407,6 +407,88 @@ func TestAStaleBackoffClaimDoesNotDial(t *testing.T) {
 	}
 }
 
+// A probe whose claim runs out while the outbound query hooks run, and which
+// another query claims meanwhile, is not sent: the claim is checked again
+// after the hooks, as the last thing before the exchange, and the probe
+// claimed since is left to its own query (CodeRabbit on #1239). A probe
+// whose claim still holds after the hooks is sent.
+func TestABackoffClaimThatRunsOutInTheHooksDoesNotDial(t *testing.T) {
+	probeBackoffPolicy(t)
+	const nsname = "ns.probe.test."
+	var asked atomic.Int32
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+		asked.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Authoritative = true
+		m.Answer = append(m.Answer, mustRR(t, probeQname+" 300 IN A 192.0.2.80"))
+		_ = w.WriteMsg(m)
+	})
+	imr, servers := probeImr(t, port, nsname)
+	srv := servers[cache.ServerKey(nsname)]
+
+	// The hook registry is a package global with no unregister.
+	globalImrOutboundQueryHooksMutex.Lock()
+	saved := globalImrOutboundQueryHooks
+	globalImrOutboundQueryHooksMutex.Unlock()
+	t.Cleanup(func() {
+		globalImrOutboundQueryHooksMutex.Lock()
+		globalImrOutboundQueryHooks = saved
+		globalImrOutboundQueryHooksMutex.Unlock()
+	})
+	// While steal is set, the hook does what a hook that stalls past the
+	// claim's hold lets happen: another query claims the probe once the
+	// claim has run out.
+	var steal atomic.Bool
+	var since time.Time
+	if err := RegisterOutboundQueryHook(func(_ context.Context, qname string, _ uint16, _, addr string, tr core.Transport) error {
+		if steal.Load() && qname == probeQname {
+			until, ok := srv.ClaimEndpointBackoffProbe(addr, 0, tr, time.Now().Add(backoffProbeHold+time.Second), backoffProbeHold)
+			if !ok {
+				t.Error("the hook could not claim the probe once the claim had run out")
+			}
+			since = until
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("registering the hook: %v", err)
+	}
+
+	m := new(dns.Msg)
+	m.SetQuestion(probeQname, dns.TypeA)
+	for _, tc := range []struct {
+		name  string
+		steal bool
+	}{{"claim runs out", true}, {"claim holds", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked.Store(0)
+			steal.Store(tc.steal)
+			srv.RecordAddressFailure("127.0.0.1", core.TransportDo53, errors.New("read udp: i/o timeout"))
+			_, zone, tuples := imr.selectOrProbe(context.Background(), probeQname, dns.TypeA, servers, edns0.PrivacyNone)
+			if len(tuples) != 1 || tuples[0].backoffProbe == nil {
+				t.Fatalf("tuples %+v; want the one backoff probe", tuples)
+			}
+			tup := tuples[0]
+			r, _, _, _, err := imr.tryServer(context.Background(), srv, zone, tup.Addr, tup.Transport, m, probeQname, dns.TypeA, false, cache.ClassNone,
+				attemptSelection{family: tup.Family, backoffProbe: tup.backoffProbe})
+			if !tc.steal {
+				if err != nil || r == nil || asked.Load() != 1 {
+					t.Fatalf("tryServer: %v, %v (the server was asked %d times); want the probe sent once and answered", r, err, asked.Load())
+				}
+				return
+			}
+			var unavailable errEndpointUnavailable
+			if !errors.As(err, &unavailable) || asked.Load() != 0 {
+				t.Fatalf("tryServer: %v (the server was asked %d times); want the probe not sent, its endpoint unavailable", err, asked.Load())
+			}
+			if !srv.HoldsEndpointBackoffProbeClaim("127.0.0.1", 0, core.TransportDo53, since, time.Now()) {
+				t.Error("the probe claimed since no longer holds: the query whose claim ran out gave it back")
+			}
+			srv.ReleaseEndpointBackoffProbe("127.0.0.1", 0, core.TransportDo53, since)
+		})
+	}
+}
+
 // Every address of the zone is in server backoff, on an address family held
 // suspect. The family's own probe never picks an address in backoff, so the
 // backoff probe goes as the family's probe too: once per probe interval, and

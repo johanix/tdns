@@ -2898,6 +2898,18 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			return nil, 0, eff, ep, err
 		}
 	}
+	// A probe of an endpoint in backoff is sent only while its claim holds,
+	// checked again as the last thing before the exchange: a hook may take
+	// long enough for the claim to run out and another query to claim the
+	// probe since, and the two would then be in flight at once
+	// (backoffClaim.mayDial).
+	if probing && !sel.backoffProbe.mayDial(ep, zone, eff, time.Now()) {
+		eerr := errEndpointUnavailable{server: server.Name, target: cache.JoinDialAddr(ep.addr, ep.port), transport: eff}
+		if imr.Debug {
+			imr.lgDns().Debug("tryServer: no attempt", "server", server.Name, "addr", addr, "transport", core.TransportToString[eff], "error", eerr)
+		}
+		return nil, 0, eff, endpointDial{}, eerr
+	}
 
 	// Single Exchange call: ExchangeCtxWithResult handles TC=1 and
 	// UDP-transient-error TCP fallback internally for Do53 (DoT/DoH/DoQ have no
