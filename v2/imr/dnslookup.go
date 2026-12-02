@@ -650,10 +650,11 @@ func (c *backoffClaim) holdForExchange(ep endpointDial, zone *cache.Zone, t core
 }
 
 // exchangeEnded gives the claim back the hold it was made with, now that
-// the probe's exchange has ended: the next probe of the endpoint waits until
-// backoffProbeHold after this one was claimed, or goes at once when the
-// exchange took longer than that. A claim that no longer holds is left as
-// it is. Nil-safe.
+// the probe's exchange has ended and tryServer has booked its answer: the
+// next probe of the endpoint waits until backoffProbeHold after this one was
+// claimed, or goes at once when the exchange took longer than that. A claim
+// that no longer holds is left as it is: one on a backoff the answer cleared
+// is gone with it. Nil-safe.
 func (c *backoffClaim) exchangeEnded(now time.Time) {
 	if c == nil {
 		return
@@ -1203,14 +1204,17 @@ func (imr *Imr) anotherPassAfter(ctx context.Context, budget *signalWaitBudget, 
 // ServerAddrXportTuple's: the claim under which the attempt may dial an
 // endpoint in backoff (orBackoffProbe), which tryServer releases if it dials
 // nothing, and gives back the part it did not use if it dials an endpoint
-// usable after all instead (backoffClaim.releaseUnused). The zero value
-// holds the attempt to nothing.
+// usable after all instead (backoffClaim.releaseUnused). qminStep is a
+// minimisation step's attempt (askServers with bookLameness false), whose
+// answer to such a probe tryServer books nothing for. The zero value holds
+// the attempt to nothing.
 type attemptSelection struct {
 	family       cache.AddressFamily
 	probe        bool
 	tried        map[passTuple]bool
 	dnskey       *dnskeyAttempt
 	backoffProbe *backoffClaim
+	qminStep     bool
 }
 
 // suspectWithoutProbe reports whether addr, the address an attempt is about
@@ -3023,7 +3027,9 @@ func buildQuery(qname string, qtype uint16, withOOTS bool) (*dns.Msg, error) {
 // outcome by the same endpoint, not a fresh reading: a signal update during
 // the exchange may have moved the port, and the answer came from the
 // endpoint tried. zone is the zone the query is for (nil when none is
-// known): an endpoint lame for it is not chosen (endpointFor).
+// known): an endpoint lame for it is not chosen (endpointFor). Only the
+// SERVFAIL that answers a probe of an endpoint in backoff for zone is booked
+// here, before tryServer returns (probeAnswerKeepsBackoff).
 //
 // class is whose query it is, for the per-class answer counters. sel is
 // what selection decided for the attempt (attemptSelection).
@@ -3033,7 +3039,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// time, it kept the next query from probing the endpoint (orBackoffProbe).
 	// So does one whose attempt went to an endpoint usable after all, which
 	// it dialed in place of the probe, except for the probe of the address
-	// family that exchange was of (backoffClaim.releaseUnused).
+	// family that exchange was of (backoffClaim.releaseUnused). A probe that
+	// was sent gets back the hold it was claimed with once its answer is
+	// booked, as tryServer returns (backoffClaim.exchangeEnded).
 	var ep endpointDial
 	exchanged, probing := false, false
 	if sel.backoffProbe != nil {
@@ -3043,6 +3051,8 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 				sel.backoffProbe.release()
 			case !probing:
 				sel.backoffProbe.releaseUnused(cache.FamilyOf(ep.addr))
+			default:
+				sel.backoffProbe.exchangeEnded(time.Now())
 			}
 		}()
 	}
@@ -3203,9 +3213,6 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	start := time.Now()
 	r, _, xres, err := core.ExchangeCtxWithResult(ctx, c, m, dial, imr.Debug)
 	rtt := time.Since(start)
-	if probing {
-		sel.backoffProbe.exchangeEnded(time.Now())
-	}
 	// A TC=1 truncation upgrade is a size-driven fact about this exchange (not a
 	// failure); record it regardless of the subsequent TCP outcome.
 	if xres.Truncated {
@@ -3279,8 +3286,38 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			ep.server.IncrementFailedCounter(xres.WireTransport)
 			return nil, rtt, eff, ep, qerr
 		}
-		if !probing || !probeAnswerKeepsBackoff(r.MsgHdr.Rcode, zone) {
+		switch rcode := r.MsgHdr.Rcode; {
+		case !probing || !probeAnswerKeepsBackoff(rcode, zone):
 			ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, eff)
+		case zone != nil:
+			// A SERVFAIL that answers a probe for a zone. The server
+			// answered, so its backoff, which is for not answering, is
+			// cleared, but only once the SERVFAIL is booked on the zone,
+			// when the zone's backoff did not hold the endpoint: cleared
+			// first, a query in between found the endpoint held back by
+			// neither backoff and sent it ordinary traffic. The booking
+			// claims the zone's next probe of the endpoint with it
+			// (Zone.BookEndpointProbeAnswer), so the zone's next query
+			// waits as after any probe. Over a zone backoff that holds the
+			// endpoint the SERVFAIL is not booked: like a probe that
+			// fails, it confirms that backoff and must not lengthen it. A
+			// minimisation step books nothing, as it books no refusal: the
+			// original question does (askServers).
+			//
+			// Both are done here, before the claim is given back its hold
+			// (exchangeEnded, deferred) and before askServers runs the
+			// response hooks. Done after them, the server backoff held,
+			// with its probe claimed, while the hooks ran, and a query for
+			// another zone the server answers for sent nothing; and an
+			// exchange that took longer than backoffProbeHold got its
+			// claim back already run out, and a query in between sent a
+			// second probe.
+			booked := !sel.qminStep && zone.BookEndpointProbeAnswer(ep.addr, ep.keyPort, eff, uint8(rcode), time.Now(), backoffProbeHold, imr.Debug)
+			ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, eff)
+			if imr.Debug {
+				imr.lgDns().Debug("tryServer: answer to a probe in backoff", "rcode", dns.RcodeToString[rcode],
+					"server", server.Name, "addr", addr, "zone", zone.ZoneName, "booked", booked)
+			}
 		}
 		ep.server.IncrementUsedCounter(xres.WireTransport, class)
 		if ep.redirect {
@@ -3308,10 +3345,10 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 // answered, so that the next such answer booked the first step of the
 // schedule again. With a zone the schedule is the zone's, and the server
 // backoff, the endpoint's for not answering, is cleared, since the server
-// answered, but by askServers, once it has booked the SERVFAIL on the zone
-// where it must be (Zone.BookEndpointProbeAnswer): cleared here first, a
-// query in between found the endpoint held back by neither and sent it
-// ordinary traffic.
+// answered, but only once tryServer has booked the SERVFAIL on the zone
+// where it must be (Zone.BookEndpointProbeAnswer): cleared first, as any
+// other answer clears it, a query in between found the endpoint held back
+// by neither and sent it ordinary traffic.
 func probeAnswerKeepsBackoff(rcode int, zone *cache.Zone) bool {
 	switch rcode {
 	case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeServerFailure:

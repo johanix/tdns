@@ -316,7 +316,7 @@ func TestAProbeAnsweredServfailWithNoZoneLeavesTheServerBackoffAsItWas(t *testin
 
 // tryServer keeps the server backoff for an rcode on the ordinary schedule
 // (probeAnswerKeepsBackoff): with no zone SERVFAIL, REFUSED and NOTAUTH, and
-// with a zone SERVFAIL, whose server backoff askServers clears once it has
+// with a zone SERVFAIL, whose server backoff it clears only once it has
 // booked it on the zone. REFUSED and NOTAUTH are lame with a zone, and NOTIMP
 // always is: booked, and any other answer clears the server backoff.
 func TestProbeAnswerKeepsBackoff(t *testing.T) {
@@ -408,12 +408,12 @@ func TestAProbeAnsweredServfailIsBookedOnTheZoneWhenOnlyTheServerHeldIt(t *testi
 }
 
 // The probe's SERVFAIL is booked on the zone, with the zone's next probe
-// claimed, before the server backoff is cleared. A query that comes in
-// between, here one sent from a response hook, which runs after tryServer
-// returns and before askServers books, finds the endpoint held back and its
-// probe claimed, and sends nothing. Cleared first, by tryServer, the server
-// backoff left the endpoint held back by neither backoff until the booking,
-// and such a query was sent as ordinary traffic (CodeRabbit on #1239).
+// claimed, before the server backoff is cleared. A query that comes in after
+// the answer, here one sent from a response hook, finds the endpoint held
+// back and its probe claimed, and sends nothing. Cleared first, by tryServer,
+// the server backoff left the endpoint held back by neither backoff until
+// the booking, which askServers made after the hooks, and such a query was
+// sent as ordinary traffic (CodeRabbit on #1239).
 func TestAProbeAnsweredServfailHandsTheEndpointToTheZoneWithNoGap(t *testing.T) {
 	probeBackoffPolicy(t)
 	const nsname = "ns.probe.test."
@@ -525,6 +525,141 @@ func TestAProbeAnsweredServfailForOneZoneLeavesTheServerToAnother(t *testing.T) 
 	}
 	if b := other.SnapshotAddressBackoffs(time.Now())[key]; b != nil {
 		t.Errorf("%s holds the server back, %+v; want nothing", otherZone, b)
+	}
+}
+
+// onceOnServfail registers a response hook that runs fn once, for the first
+// SERVFAIL for qname, and restores the hook registry, a package global with
+// no unregister, when the test ends. fn runs after tryServer has returned,
+// before askServers handles the response.
+func onceOnServfail(t *testing.T, qname string, fn func()) {
+	t.Helper()
+	globalImrResponseHooksMutex.Lock()
+	saved := globalImrResponseHooks
+	globalImrResponseHooksMutex.Unlock()
+	t.Cleanup(func() {
+		globalImrResponseHooksMutex.Lock()
+		globalImrResponseHooks = saved
+		globalImrResponseHooksMutex.Unlock()
+	})
+	var hooked atomic.Bool
+	if err := RegisterResponseHook(func(_ context.Context, q string, _ uint16, _, _ string, _ core.Transport, _ *dns.Msg, rcode int) {
+		if q == qname && rcode == dns.RcodeServerFailure && hooked.CompareAndSwap(false, true) {
+			fn()
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A probe's exchange may take longer than backoffProbeHold: a UDP leg that
+// times out and a TCP leg after it. The probe's claim holds while the
+// exchange runs, and a SERVFAIL that answers it is booked on the zone, with
+// the zone's next probe claimed, and the server backoff cleared, before the
+// claim is given back its hold. A query right after the answer finds the
+// endpoint held back and its probe claimed, and sends nothing. Booked after
+// the claim was given back, already run out, the server backoff held the
+// endpoint with its probe unclaimed until the booking, and such a query sent
+// a second probe.
+func TestAProbeAnsweredAfterItsHoldIsBookedBeforeItsClaimIsGivenBack(t *testing.T) {
+	probeBackoffPolicy(t)
+	prev := backoffProbeHold
+	backoffProbeHold = 250 * time.Millisecond
+	t.Cleanup(func() { backoffProbeHold = prev })
+	const nsname = "ns.probe.test."
+	var asked atomic.Int32
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+		asked.Add(1)
+		time.Sleep(2 * backoffProbeHold)
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeServerFailure)
+		_ = w.WriteMsg(m)
+	})
+	imr, servers := probeImr(t, port, nsname)
+	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, strconv.Itoa(port), nil,
+		core.WithTimeout(5*time.Second), core.WithDisableFallback())
+	zone := probeZoneOf(t, imr)
+	srv := servers[cache.ServerKey(nsname)]
+	srv.RecordAddressFailure("127.0.0.1", core.TransportDo53, errors.New("read udp: i/o timeout"))
+
+	betweenRan := false
+	var betweenErr error
+	onceOnServfail(t, probeQname, func() {
+		_, _, _, _, betweenErr = imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+		betweenRan = true
+	})
+	if _, _, _, _, err := imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone); err == nil {
+		t.Fatal("no error from a server that answers SERVFAIL")
+	}
+	if !betweenRan {
+		t.Fatal("setup: the response hook sent no query")
+	}
+	if got := asked.Load(); got != 1 {
+		t.Errorf("the server was asked %d times, want once: the query right after the probe's answer sent a second probe", got)
+	}
+	if betweenErr == nil {
+		t.Error("the query right after the probe's answer got an answer")
+	}
+	key := cache.AddrXport{Addr: "127.0.0.1", Transport: core.TransportDo53}
+	if b := zone.SnapshotAddressBackoffs(time.Now())[key]; b == nil || b.FailureCount != 1 {
+		t.Errorf("the zone's backoff is %+v; want the probe's SERVFAIL booked, once", b)
+	}
+	if !srv.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
+		t.Error("the server answered the probe, and is still in server backoff")
+	}
+}
+
+// A server that serves two zones is in server backoff, for a query that got
+// no answer. A probe for one zone is answered SERVFAIL, and the server
+// backoff is cleared as soon as the SERVFAIL is booked on that zone: a query
+// for the other zone right after the answer, here from a response hook, is
+// sent and answered. Cleared after the hooks, the server backoff held the
+// endpoint, with its probe claimed, while they ran, and that query sent
+// nothing.
+func TestAProbeAnsweredServfailLeavesTheServerToAnotherZoneAtOnce(t *testing.T) {
+	probeBackoffPolicy(t)
+	const (
+		nsname     = "ns.probe.test."
+		otherZone  = "other.test."
+		otherQname = "www.other.test."
+	)
+	var askedOther atomic.Int32
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		if !dns.IsSubDomain(otherZone, dns.CanonicalName(r.Question[0].Name)) {
+			m.SetRcode(r, dns.RcodeServerFailure)
+			_ = w.WriteMsg(m)
+			return
+		}
+		askedOther.Add(1)
+		m.SetReply(r)
+		m.Authoritative = true
+		m.Answer = append(m.Answer, mustRR(t, otherQname+" 300 IN A 192.0.2.81"))
+		_ = w.WriteMsg(m)
+	})
+	imr, servers := probeImr(t, port, nsname)
+	_ = probeZoneOf(t, imr)
+	imr.Cache.ServerMap.Set(otherZone, servers)
+	imr.Cache.ZoneMap.Set(otherZone, &cache.Zone{ZoneName: otherZone})
+	srv := servers[cache.ServerKey(nsname)]
+	srv.RecordAddressFailure("127.0.0.1", core.TransportDo53, errors.New("read udp: i/o timeout"))
+
+	betweenRan := false
+	var otherRRset *core.RRset
+	var otherErr error
+	onceOnServfail(t, probeQname, func() {
+		otherRRset, _, _, _, otherErr = imr.IterativeDNSQuery(context.Background(), otherQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+		betweenRan = true
+	})
+	if _, _, _, _, err := imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone); err == nil {
+		t.Fatal("no error from a server that answers SERVFAIL")
+	}
+	if !betweenRan {
+		t.Fatal("setup: the response hook sent no query")
+	}
+	if otherErr != nil || otherRRset == nil || len(otherRRset.RRs) != 1 || askedOther.Load() != 1 {
+		t.Errorf("the query for %s right after the probe's answer: %v, %v (the server asked %d times); want it sent once, and answered",
+			otherQname, otherRRset, otherErr, askedOther.Load())
 	}
 }
 
