@@ -39,6 +39,10 @@ type PingResponse struct {
 	Role     string `json:",omitempty"`
 	Via      string `json:",omitempty"`
 	Identity string `json:",omitempty"`
+	// ServiceName is the daemon's service.name, the identity the operator
+	// gave this instance. Unlike ServerHost it tells apart several daemons on
+	// one host. Empty when the config has none.
+	ServiceName string `json:",omitempty"`
 }
 
 var pongs int = 0
@@ -67,16 +71,21 @@ func APIping(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 		if client == "" || client == "@" {
 			client = "admin socket"
 		}
+		var serviceName string
+		if conf != nil {
+			serviceName = conf.Service.Name
+		}
 		response := PingResponse{
-			Time:       time.Now(),
-			BootTime:   Globals.App.ServerBootTime,
-			Version:    Globals.App.Version,
-			Daemon:     Globals.App.Name,
-			ServerHost: hostname,
-			Client:     client,
-			Msg:        fmt.Sprintf("%spong from %s @ %s", tls, Globals.App.Name, hostname),
-			Pings:      pp.Pings + 1,
-			Pongs:      pongs,
+			ServiceName: serviceName,
+			Time:        time.Now(),
+			BootTime:    Globals.App.ServerBootTime,
+			Version:     Globals.App.Version,
+			Daemon:      Globals.App.Name,
+			ServerHost:  hostname,
+			Client:      client,
+			Msg:         fmt.Sprintf("%spong from %s @ %s", tls, Globals.App.Name, hostname),
+			Pings:       pp.Pings + 1,
+			Pongs:       pongs,
 		}
 		if id, ok := ApiIdentityFrom(r.Context()); ok {
 			response.Auth = id.Describe()
