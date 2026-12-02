@@ -156,7 +156,8 @@ imrengine:
   target's A and AAAA are neither looked up nor taken from the cache. The
   question is about the resolver itself, which may have no name in the DNS,
   and its addresses are the hints above. A client that needs more resolves
-  the target name itself.
+  the target name itself. This departs on purpose from RFC 9462 section 4,
+  which says the resolver SHOULD include those records.
 - NODATA while `target-name` is unset, and while no encrypted listener runs
   (none configured, or the certificate did not load); the log says which.
   The resolver embedded in tdns-auth and tdns-agent runs no listeners, so

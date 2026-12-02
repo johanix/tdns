@@ -347,6 +347,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 **Implementation**: `tdns/v2/imr/imr_ddr.go`, `tdns/v2/imr_daemon.go`  
 **Notes**: 
 - tdns-imr answers `_dns.resolver.arpa. SVCB` with the DoT, DoQ and DoH listeners it runs, under `imrengine.ddr.target-name`; NODATA without one
+- The answer has no A or AAAA for the target in the additional section, a deliberate departure from the SHOULD in §4: the resolver's addresses are the records' ipv4hint and ipv6hint
 - `resolver.arpa` is a locally served zone: never forwarded or iterated, NODATA for every other question (§6.4)
 - Verified discovery (§4.2) needs the resolver's addresses as iPAddress subjectAltNames in `listeners.certfile`
 

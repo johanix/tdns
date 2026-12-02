@@ -1147,8 +1147,9 @@ func TestDDROff(t *testing.T) {
 // resolver.arpa. No address records go in the additional section, though the
 // target's A is cached: that client takes a record's addresses from the
 // additional section when there are any, else from its hints, else it looks
-// up the target's addresses itself. Here every record but the one of the
-// wildcard listener has hints.
+// up the target's addresses itself. So the hints are the only addresses the
+// answer gives: every record has them but the one of the wildcard listener
+// (dot/8853), which has none.
 func TestDDRAnswerOnTheWire(t *testing.T) {
 	imr := ddrTestImr(t)
 	imr.Cache.Set("imr.example.net.", dns.TypeA, &cache.CachedRRset{
@@ -1182,6 +1183,7 @@ func TestDDRAnswerOnTheWire(t *testing.T) {
 		var alpn []string
 		var port uint16
 		var path string
+		var hints int
 		for _, kv := range sv.Value {
 			switch v := kv.(type) {
 			case *dns.SVCBMandatory:
@@ -1192,6 +1194,10 @@ func TestDDRAnswerOnTheWire(t *testing.T) {
 				port = v.Port
 			case *dns.SVCBDoHPath:
 				path = v.Template
+			case *dns.SVCBIPv4Hint:
+				hints += len(v.Hint)
+			case *dns.SVCBIPv6Hint:
+				hints += len(v.Hint)
 			}
 		}
 		if len(alpn) != 1 {
@@ -1204,7 +1210,11 @@ func TestDDRAnswerOnTheWire(t *testing.T) {
 		case 0:
 			port = def
 		}
-		endpoints = append(endpoints, fmt.Sprintf("%s/%d", alpn[0], port))
+		ep := fmt.Sprintf("%s/%d", alpn[0], port)
+		endpoints = append(endpoints, ep)
+		if wildcard := ep == "dot/8853"; wildcard != (hints == 0) {
+			t.Errorf("%v: %d hints; want hints on every record but the wildcard listener's (dot/8853), and none there", sv, hints)
+		}
 		switch alpn[0] {
 		case "dot", "doq":
 		case "h2":

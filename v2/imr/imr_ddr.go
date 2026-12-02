@@ -32,7 +32,8 @@ import (
 // resolver rarely has its own name's addresses cached. Its addresses are the
 // ipv4hint and ipv6hint of each record, the addresses its listeners are bound
 // on (a wildcard listener gives none); a client that needs more resolves the
-// TargetName itself.
+// TargetName itself. This departs on purpose from RFC 9462 section 4, which
+// says the resolver SHOULD include the TargetName's A and AAAA.
 //
 // resolver.arpa is a locally served zone (RFC 9462 sections 6.1 and 6.4, and
 // its special-use registration): no question in it is ever forwarded or
