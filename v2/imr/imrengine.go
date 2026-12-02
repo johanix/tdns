@@ -378,6 +378,15 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	cache.SetZoneStateRecheck(ic.Tuning.ZoneStateRecheck)
 	cache.SetBogusTTL(ic.Tuning.BogusTTL)
 	cache.SetNSEC3MaxIterations(*ic.Tuning.NSEC3MaxIterations)
+	rrcache.SetAuthServerSlots(ic.Tuning.AuthServerSlots)
+	// An auth server taken from the cache is held, unlisted, until it is
+	// stored in a zone's map; an address lookup holds one longest, twice
+	// the query budget (nsLookup). The cache keeps it that long.
+	if budget := ic.Tuning.QueryBudget; budget > 0 {
+		rrcache.SetAuthServerHold(2 * budget)
+	} else {
+		rrcache.SetAuthServerHold(2 * nsAddrLookupFallbackBudget)
+	}
 	var errs ErrorSink = noErrorSink{}
 	if opts.Errors != nil {
 		errs = opts.Errors

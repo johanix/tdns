@@ -82,11 +82,18 @@ the servers of that zone. The per-zone listing of the same counters, attempted
 and failed per transport included, is "transport-stats". A stub zone's server
 is counted apart from the same name found by resolution, and is marked (stub).
 
+Once the resolver holds more servers that no cached zone lists than
+imrengine.tuning.auth-server-slots (default 512), it evicts the least recently
+used of them, and keeps what they counted in one row, "(N evicted)", which
+TOTAL includes. A server a cached zone lists takes no slot and is not
+evicted, nor is one used within twice the query budget, so the servers held
+may exceed the slots. [zone] and -s leave that row out.
+
 -s selects servers by name, and may be given more than once: a name selects
 that server and every server below it. With none, all servers are shown.
---reset clears the counters after showing them -- ALL of them, every server,
-whatever [zone] and -s selected, including those transport-stats shows -- so
-the next run covers a new period.
+--reset clears the counters after showing them -- ALL of them, every server
+and the evicted row, whatever [zone] and -s selected, including those
+transport-stats shows -- so the next run covers a new period.
 
 --sort orders the rows (the TOTAL row is always last):
   label   by the server's DNS labels from the right, TLD first, so that all
@@ -235,12 +242,15 @@ func sortAuthTransportRows(rows []tdns.ImrAuthTransportsRow, sortBy string) {
 // with privacy each server has a row per class of query.
 func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, privacy bool) string {
 	var b strings.Builder
+	fmt.Fprintf(&b, "%d auth servers held, %d shown, %d evicted", rep.Servers, len(rep.Rows), rep.EvictedServers)
+	if rep.Slots > 0 {
+		fmt.Fprintf(&b, " (%d slots)", rep.Slots)
+	}
 	var of string
 	if rep.Zone != "" {
 		of = " for zone " + rep.Zone
 	}
-	fmt.Fprintf(&b, "Auth server transport counters%s since %s: %d servers held, %d shown\n\n",
-		of, rep.Since.Format("2006-01-02 15:04:05"), rep.Servers, len(rep.Rows))
+	fmt.Fprintf(&b, "\ncounters%s since %s\n\n", of, rep.Since.Format("2006-01-02 15:04:05"))
 
 	rows := append([]tdns.ImrAuthTransportsRow(nil), rep.Rows...)
 	sortAuthTransportRows(rows, sortBy)
@@ -263,7 +273,9 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 	totals := newLevelTotals()
 	var failed, truncated uint64
 	unsplit := false
-	for _, r := range rows {
+	// group writes the rows of one server, or of the evicted servers, under
+	// label: one, or with privacy one per class of query.
+	group := func(r tdns.ImrAuthTransportsRow, label, zones, oots string) {
 		if privacy && r.Total > 0 && r.ByPrivacy == nil {
 			unsplit = true
 		}
@@ -274,7 +286,7 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 			first := i == 0
 			cols := []string{"", ""}
 			if first {
-				cols = []string{authServerLabel(r), fmt.Sprint(len(r.Zones))}
+				cols = []string{label, zones}
 			}
 			if privacy {
 				cols = append(cols, privacyLabel(cr.level))
@@ -290,10 +302,22 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 				cols = append(cols, formatExpected(r.Expected, cr.level))
 			}
 			if first {
-				cols = append(cols, formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource))
+				cols = append(cols, oots)
 			}
 			fmt.Fprintln(tw, joinCells(cols, len(header)))
 		}
+	}
+	for _, r := range rows {
+		group(r, authServerLabel(r), fmt.Sprint(len(r.Zones)), formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource))
+	}
+	// The evicted servers' counts, folded together, under the servers' rows
+	// and in the TOTAL, as client-transports shows its evicted clients'.
+	if ev := rep.Evicted; ev != nil {
+		label := "(evicted)"
+		if rep.EvictedServers > 0 {
+			label = fmt.Sprintf("(%d evicted)", rep.EvictedServers)
+		}
+		group(*ev, label, "", "")
 	}
 	for i, cr := range totals.rows() {
 		cols := []string{"", ""}

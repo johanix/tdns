@@ -6,6 +6,7 @@ package cache
 import (
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -80,7 +81,11 @@ type RRsetCacheT struct {
 	// hints are the writers, and all do exactly that, holding serverMapMu:
 	// AddServers copies, adds and stores, and two writers for one zone
 	// interleaving those steps would each store a map without the other's
-	// servers (#682).
+	// servers (#682). They store, and the expiry, eviction, flushes and
+	// RemoveStub remove, through storeServerMapLocked and
+	// removeServerMapLocked, which count the servers a zone's map lets go
+	// toward the auth-server slots' next sweep; each then runs that sweep
+	// once it has let go of serverMapMu (authserver_slots.go).
 	//
 	// The invariant exists because IterativeDNSQuery writes into the server
 	// map it is given (adding servers resolved from glue, pruning expired
@@ -109,8 +114,13 @@ type RRsetCacheT struct {
 	anchors  map[string]trustAnchor
 	// families is which address families the resolver uses (SetAddressFamilies).
 	// Every AuthServer the cache creates shares it.
-	families      *familyPolicy
-	AuthServerMap *core.NameMap[*AuthServer]        // Global map: nsname -> *AuthServer (ensures single instance per nameserver)
+	families *familyPolicy
+	// AuthServerMap is nsname -> *AuthServer: one instance per nameserver
+	// name, shared by every zone it serves (GetOrCreateAuthServer). The
+	// instances no zone's ServerMap lists are held to the auth-server slots
+	// (authserver_slots.go): once there are more of them than that, the
+	// least recently used are evicted.
+	AuthServerMap *core.NameMap[*AuthServer]
 	ZoneMap       *core.NameMap[*Zone]              // map[zone]*Zone
 	ServerTLSA    *core.NameMap[*ServerTLSARecords] // nsname -> validated TLSA cache, decoupled from AuthServer instances
 	DnskeyCache   *DnskeyCacheT
@@ -133,9 +143,31 @@ type RRsetCacheT struct {
 	nsRevalidateMu       sync.Mutex
 	nsRevalidateInFlight map[string]struct{}
 	serverMapMu          sync.Mutex // serializes the ServerMap writers; see ServerMap and stubZones
-	statsMu              sync.Mutex // serializes AuthServerStats, so two resets cannot interleave
+	statsMu              sync.Mutex // serializes AuthServerStats, so two resets cannot interleave, and folding an evicted instance in with them
 	statsSince           time.Time  // start of the auth-server counting period: creation or the last reset
 	primedMu             sync.Mutex // guards Primed: a resolver re-primes while its status is read
+
+	// The auth-server slots (authserver_slots.go). authServerSlots is the
+	// configured number, 0 for DefaultAuthServerSlots. authServerHold is
+	// how long after it was last handed out an instance is kept whatever
+	// the slots say, in nanoseconds (SetAuthServerHold). authServerUse is
+	// the clock an instance's last use is read on. authServerSweepAt is
+	// what the map's size and authServerReleased together must exceed
+	// before the next sweep, 0 before the first (sweepDue).
+	// authServerReleased counts the servers that zones' maps let go since
+	// the last sweep (releaseListingsLocked). Both are written under
+	// serverMapMu. authServerSweeps counts the sweeps that read the zones'
+	// maps. evicted holds what the evicted instances counted and
+	// evictedServers how many there were, both since statsSince; guarded by
+	// statsMu (evicted's counters by its own lock as well).
+	authServerSlots    atomic.Int64
+	authServerHold     atomic.Int64
+	authServerUse      atomic.Uint64
+	authServerSweepAt  atomic.Int64
+	authServerReleased atomic.Int64
+	authServerSweeps   atomic.Uint64
+	evicted            *AuthServer
+	evictedServers     uint64
 }
 
 // ServerTLSARecords is the validated TLSA cache for one nameserver, keyed by

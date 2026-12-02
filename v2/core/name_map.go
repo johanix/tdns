@@ -63,6 +63,15 @@ func (nm *NameMap[V]) Remove(name string) {
 	nm.m.Remove(CanonicalizeName(name))
 }
 
+// RemoveIf deletes name if it is present and cond says so of the value stored
+// there, deciding and deleting in one step, and reports whether it deleted.
+// cond runs under the map's lock and must not call the map.
+func (nm *NameMap[V]) RemoveIf(name string, cond func(stored V) bool) bool {
+	return nm.m.RemoveCb(CanonicalizeName(name), func(_ string, v V, exists bool) bool {
+		return exists && cond(v)
+	})
+}
+
 // Count returns the number of entries.
 func (nm *NameMap[V]) Count() int { return nm.m.Count() }
 
