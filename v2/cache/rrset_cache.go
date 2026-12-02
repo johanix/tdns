@@ -1354,7 +1354,12 @@ func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *co
 	// verdict was reached on: the caller read it after rrset was fetched,
 	// and another query had cached newer records in between (#1235). They
 	// are left alone. Nor is such an entry taken for none: judged nil lets
-	// the mark be stored once nothing is cached.
+	// the mark be stored once nothing is cached. The check is made on
+	// judged, outside the lock, and that is enough because markJudged
+	// writes only while the stored entry has judged's RRset (stillJudged
+	// compares the pointer), so the entry written then holds rrset too.
+	// Were stillJudged to compare records by value instead, this would
+	// have to move under the lock.
 	if judged != nil && rrset != nil && !rrcache.HoldsRRset(judged, rrset) {
 		if rrcache.Debug {
 			rrcache.DebugLog().Printf("RRsetCache: %s %s held other records than the ones judged; not marked bogus",

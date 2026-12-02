@@ -300,9 +300,9 @@ type answerJudgement struct {
 //
 // judged is the entry for rrset's name and type as the caller read it before
 // judging, whether it holds rrset or not, or nil when nothing was cached
-// then. It is not entry: an entry that holds other records is no entry, nil,
-// and nil lets the mark be stored once nothing is cached. For a cached
-// answer it is entry.
+// then. It is kept apart from entry, which is nil when the entry read holds
+// other records: passed as judged, that nil would let the mark be stored
+// once nothing is cached. For a cached answer it is entry.
 //
 // A SERVFAIL carries the verdict's EDE text only with the verdict's own EDE.
 func (imr *Imr) judgeAnswer(ctx context.Context, qname string, qtype uint16, rrset *core.RRset, entry, judged *cache.CachedRRset, msgoptions *edns0.MsgOptions, fresh bool) (answerJudgement, error) {
