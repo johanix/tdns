@@ -216,12 +216,12 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// A minimisation step (bookLameness false) books nothing, as
 				// it books no refusal: the original question does. Nor does
 				// its probe of an endpoint in backoff (orBackoffProbe) keep
-				// its claim once answered with any of these rcodes, which
-				// leave the backoff as it was (backoffClaim.releaseAnswered):
-				// the step's question is not the client's, and the original
-				// question, sent next, is the probe to send. Kept, the step's
-				// claim held the endpoint, and the original question was not
-				// sent at all, though the server would have answered it.
+				// its claim once answered with any of these rcodes
+				// (backoffClaim.releaseAnswered): the step's question is not
+				// the client's, and the original question, sent next, is the
+				// probe to send. Kept, the step's claim held the endpoint, and
+				// the original question was not sent at all, though the
+				// server would have answered it.
 				if !bookLameness {
 					if ep.backoffProbe {
 						tuple.backoffProbe.releaseAnswered()

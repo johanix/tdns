@@ -739,11 +739,12 @@ func (c *backoffClaim) releaseUnused(fam cache.AddressFamily) {
 }
 
 // releaseAnswered ends the claim of a probe that was sent and answered, for
-// a query whose answer is not the one the probe is for and leaves the
-// backoffs the claim holds as they were: a minimisation step's (askServers).
-// The question sent next, the original one, is then the probe of the
-// endpoint. Held, the claim kept it from being sent at all. The probe of the
-// claim's address family is not given back: the exchange was that probe, and
+// a query whose answer is not the one the probe is for and books nothing: a
+// minimisation step's (askServers). A backoff the answer cleared took its
+// claim with it; the claim on one it left as it was is ended here. The
+// question sent next, the original one, is then the probe of the endpoint.
+// Held, the claim kept it from being sent at all. The probe of the claim's
+// address family is not given back: the exchange was that probe, and
 // tryServer recorded its result as one. Nil-safe.
 func (c *backoffClaim) releaseAnswered() {
 	if c == nil {
