@@ -537,6 +537,11 @@ func (imr *Imr) orBackoffProbe(ctx context.Context, qname string, qtype uint16, 
 // sends nothing.
 var testHookBackoffProbeClaimed func(qname string, tup ServerAddrXportTuple)
 
+// testHookBackoffProbeScanned, when set, is called by claimBackoffProbe once
+// it has found the endpoints to probe and before it claims one: where a test
+// lets time pass between the two.
+var testHookBackoffProbeScanned func()
+
 // someDNSKEYAttemptUsable reports whether the DNSKEY bypass attempt of one of
 // tuples (resolveDNSKEYAttempt) dials an endpoint that tryServer would dial:
 // one usable for zone (endpointUsable), and, at a target's address, not of a
@@ -583,7 +588,8 @@ type backoffClaim struct {
 // claimEndpointProbe claims the probe of what an attempt over t would dial,
 // d, on each backoff that holds it at now: srvHeld says the server's does,
 // zoneHeld the zone's. It fails if either claim does, and then leaves
-// neither.
+// neither. With neither held it claims nothing, and the claim it returns
+// lets an attempt dial d only while d is usable (mayDial).
 func claimEndpointProbe(d endpointDial, zone *cache.Zone, t core.Transport, srvHeld, zoneHeld bool, now time.Time) (*backoffClaim, bool) {
 	c := &backoffClaim{inst: d.server, key: cache.AddrXport{Addr: d.addr, Port: d.keyPort, Transport: t}}
 	if srvHeld {
@@ -740,10 +746,9 @@ func (c *backoffClaim) releaseUnused(fam cache.AddressFamily) {
 // is due as well (FamilyTracker.ShouldProbe), and is then that probe too.
 func (imr *Imr) claimBackoffProbe(ctx context.Context, qname string, serverMap map[string]*cache.AuthServer, zone *cache.Zone, privacy edns0.PrivacyLevel, bypass bool) (ServerAddrXportTuple, time.Time, bool) {
 	type candidate struct {
-		tup               ServerAddrXportTuple
-		at                endpointDial
-		srvHeld, zoneHeld bool
-		ends              time.Time
+		tup  ServerAddrXportTuple
+		at   endpointDial
+		ends time.Time
 	}
 	now := time.Now()
 	allowHostLocal := imr.allowHostLocalServers()
@@ -759,7 +764,7 @@ func (imr *Imr) claimBackoffProbe(ctx context.Context, qname string, serverMap m
 			ends = zb.Ends
 		}
 		tup.Family = cache.FamilyOf(d.addr)
-		candidates = append(candidates, candidate{tup: tup, at: d, srvHeld: srv.Held, zoneHeld: zb.Held, ends: ends})
+		candidates = append(candidates, candidate{tup: tup, at: d, ends: ends})
 	}
 	for nsname, server := range serverMap {
 		if server == nil {
@@ -800,8 +805,23 @@ func (imr *Imr) claimBackoffProbe(ctx context.Context, qname string, serverMap m
 		}
 		return cmp.Compare(a.tup.Rank, b.tup.Rank)
 	})
+	if testHookBackoffProbeScanned != nil {
+		testHookBackoffProbeScanned()
+	}
 	for _, c := range candidates {
-		claim, ok := claimEndpointProbe(c.at, zone, c.tup.Transport, c.srvHeld, c.zoneHeld, now)
+		// Each claim is judged when it is made, not when the scan began: a
+		// probe another query claimed may have run out since, and taken as
+		// still holding it kept the endpoint from being probed. So may a
+		// backoff that held the endpoint, or one begin. An endpoint that no
+		// backoff holds any longer is returned with nothing claimed, and
+		// tryServer dials it as usable.
+		at := time.Now()
+		srv := c.at.server.EndpointBackoffAt(c.at.addr, c.at.keyPort, c.tup.Transport, at)
+		zb := zone.EndpointBackoffAt(c.at.addr, c.at.keyPort, c.tup.Transport, at)
+		if srv.Lame || zb.Lame {
+			continue
+		}
+		claim, ok := claimEndpointProbe(c.at, zone, c.tup.Transport, srv.Held, zb.Held, at)
 		if !ok {
 			continue
 		}

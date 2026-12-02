@@ -479,6 +479,52 @@ func TestAStaleBackoffClaimDoesNotDial(t *testing.T) {
 	}
 }
 
+// claimBackoffProbe finds the endpoints to probe, then claims the probe of
+// the first it may. A probe another query claimed that ran out between the
+// two was taken as still holding, the claim being judged at the time the
+// search began: the endpoint was passed over, and with no other the query
+// sent nothing (CodeRabbit on #1239). Each claim is now judged when it is
+// made. A backoff that ends between the two still lets the endpoint
+// through, as usable, and nothing is claimed on the backoff that ended.
+func TestABackoffProbeIsJudgedWhenItIsClaimed(t *testing.T) {
+	for _, backoffEnds := range []bool{false, true} {
+		t.Run(map[bool]string{false: "an earlier claim runs out", true: "the backoff ends"}[backoffEnds], func(t *testing.T) {
+			probeBackoffPolicy(t)
+			imr, servers := probeImr(t, 53, "ns.probe.test.")
+			srv := servers["ns.probe.test."]
+			const addr = "192.0.2.1"
+			srv.SetAddrs([]string{addr})
+			timeout := errors.New("i/o timeout")
+			var ends time.Time
+			if backoffEnds {
+				cache.SetBackoffPolicy(cache.BackoffPolicy{FirstFailure: 50 * time.Millisecond, MaxFailure: time.Hour, Multiplier: 3,
+					RoutingFailure: time.Hour, LameDelegation: 5 * time.Minute})
+				srv.RecordAddressFailure(addr, core.TransportDo53, timeout)
+				ends = backoffOf(t, srv, addr).NextTry
+			} else {
+				srv.RecordAddressFailure(addr, core.TransportDo53, timeout)
+				until, ok := srv.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, time.Now(), 50*time.Millisecond)
+				if !ok {
+					t.Fatal("setup: no earlier claim")
+				}
+				ends = until
+			}
+			prevHook := testHookBackoffProbeScanned
+			testHookBackoffProbeScanned = func() { time.Sleep(time.Until(ends) + 20*time.Millisecond) }
+			t.Cleanup(func() { testHookBackoffProbeScanned = prevHook })
+
+			_, _, tuples := imr.selectOrProbe(context.Background(), probeQname, dns.TypeA, servers, edns0.PrivacyNone)
+			if len(tuples) != 1 || tuples[0].Addr != addr || tuples[0].backoffProbe == nil {
+				t.Fatalf("tuples %+v; want the probe of %s", tuples, addr)
+			}
+			defer tuples[0].backoffProbe.release()
+			if held := srv.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, time.Now()); held == backoffEnds {
+				t.Errorf("the probe is claimed on the server's backoff: %v, want %v", held, !backoffEnds)
+			}
+		})
+	}
+}
+
 // A probe whose claim runs out while the outbound query hooks run, and which
 // another query claims meanwhile, is not sent: the claim is checked again
 // after the hooks, as the last thing before the exchange, and the probe
