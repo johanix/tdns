@@ -166,3 +166,33 @@ func EnsureResponseOPT(m, r *dns.Msg, udpsize uint16) {
 	}
 	m.SetEdns0(udpsize, reqOpt.Do())
 }
+
+// EDNSVersion is the highest EDNS version tdns implements. Version 0 is the
+// only one RFC 6891 defines.
+const EDNSVersion = 0
+
+// BadVersResponse returns the response RFC 6891 §6.1.3 requires to a request
+// whose OPT carries an EDNS version above EDNSVersion: "If a responder does
+// not implement the VERSION level of the request, then it MUST respond with
+// RCODE=BADVERS". It returns nil for any other request (no OPT, or version
+// 0), which the caller answers as usual.
+//
+// The response is the question and an OPT, nothing else. BADVERS is the
+// extended RCODE 16: its upper eight bits travel in the OPT, which is why
+// the OPT is always there. The OPT is version 0, the version tdns speaks,
+// advertises udpsize, and copies the DO bit from the request (RFC 3225 §3),
+// as EnsureResponseOPT does. No other EDNS flag and no option of the request
+// is copied: they belong to a version this responder does not implement.
+func BadVersResponse(r *dns.Msg, udpsize uint16) *dns.Msg {
+	if r == nil {
+		return nil
+	}
+	reqOpt := r.IsEdns0()
+	if reqOpt == nil || reqOpt.Version() <= EDNSVersion {
+		return nil
+	}
+	m := new(dns.Msg)
+	m.SetRcode(r, dns.RcodeBadVers)
+	m.SetEdns0(udpsize, reqOpt.Do())
+	return m
+}
