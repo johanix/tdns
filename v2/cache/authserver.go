@@ -103,6 +103,14 @@ type AuthServer struct {
 	// RTT estimates (guarded by mu). Used by prioritizeServers to prefer
 	// faster (address, transport) tuples.
 	RTTEstimates map[AddrXport]*RTTEstimate
+	// lastUse is when GetOrCreateAuthServer last handed the instance out,
+	// on the cache's use clock: what the auth-server slots evict by.
+	lastUse atomic.Uint64
+	// foldedInto is set, under mu, when the instance is evicted from
+	// AuthServerMap: its counters were folded into that holder of the
+	// evicted instances' counts, and whatever a query still holding the
+	// instance counts afterwards goes there too (retire).
+	foldedInto *AuthServer
 }
 
 // NewAuthServer creates a new AuthServer instance with default values.
@@ -486,6 +494,10 @@ func (as *AuthServer) IncrementTransportCounter(t core.Transport) {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementTransportCounter(t)
+		return
+	}
 	if as.TransportCounters == nil {
 		as.TransportCounters = make(map[core.Transport]uint64)
 	}
@@ -507,6 +519,10 @@ func (as *AuthServer) IncrementUsedCounter(t core.Transport, class TrafficClass)
 	now := time.Now()
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementUsedCounter(t, class)
+		return
+	}
 	if as.UsedCounters == nil {
 		as.UsedCounters = make(map[core.Transport]uint64)
 		as.LastUsed = make(map[core.Transport]time.Time)
@@ -528,6 +544,10 @@ func (as *AuthServer) IncrementFailedCounter(t core.Transport) {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementFailedCounter(t)
+		return
+	}
 	if as.FailedCounters == nil {
 		as.FailedCounters = make(map[core.Transport]uint64)
 	}
@@ -542,6 +562,10 @@ func (as *AuthServer) IncrementTruncated() {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementTruncated()
+		return
+	}
 	as.TruncatedCount++
 }
 
@@ -593,14 +617,18 @@ func (as *AuthServer) SnapshotTransportStats() TransportStats {
 // clears the counters in the same step, so that no query counted between the
 // two is lost: it lands either in this snapshot or in the next period.
 func (as *AuthServer) TakeTransportStats() TransportStats {
-	var ts TransportStats
 	if as == nil {
-		return ts
+		return TransportStats{}
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	return as.takeTransportStatsLocked()
+}
+
+// takeTransportStatsLocked is TakeTransportStats for a caller holding mu.
+func (as *AuthServer) takeTransportStatsLocked() TransportStats {
 	// The maps are handed over, not copied: the counters start again from nil.
-	ts = TransportStats{
+	ts := TransportStats{
 		Attempted:   as.TransportCounters,
 		Used:        as.UsedCounters,
 		UsedByClass: as.UsedByClass,

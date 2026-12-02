@@ -115,6 +115,58 @@ func TestImrAuthTransportsFilter(t *testing.T) {
 	}
 }
 
+// The evicted servers (#1233): the report carries the slots, how many were
+// evicted and their counts folded into one row, which a zone or a server name
+// leaves out and a reset clears.
+func TestImrAuthTransportsEvicted(t *testing.T) {
+	rc := authTransportsTestCache(t)
+	rc.SetAuthServerSlots(3)
+	rc.GetOrCreateAuthServer("x.test.") // used again: ns2 is now the least recently used
+	rc.GetOrCreateAuthServer("ns3.example.net.").IncrementUsedCounter(core.TransportDoT, cache.ClassStrict)
+	rep := ImrAuthTransportsSnapshot(rc, nil, "", false)
+	if rep.Slots != 3 || rep.EvictedServers != 1 || rep.Servers != 3 {
+		t.Fatalf("report slots %d evicted %d held %d, want 3, 1, 3", rep.Slots, rep.EvictedServers, rep.Servers)
+	}
+	for _, r := range rep.Rows {
+		if r.Server == "ns2.example.net." {
+			t.Errorf("ns2, evicted, still has a row: %+v", r)
+		}
+	}
+	ev := rep.Evicted
+	if ev == nil || ev.Server != "" || ev.Total != 1 || ev.Counts["do53/udp"] != 1 || ev.ByPrivacy["none"]["do53/udp"] != 1 || ev.Expected != nil {
+		t.Fatalf("evicted row %+v, want ns2's one do53/udp answer, no name, nothing expected", ev)
+	}
+	filter, _ := ParseServerFilter([]string{"example.net."})
+	if rep := ImrAuthTransportsSnapshot(rc, filter, "", false); rep.Evicted != nil || rep.EvictedServers != 1 {
+		t.Errorf("selected by name: evicted row %+v, %d evicted; want no row, the count", rep.Evicted, rep.EvictedServers)
+	}
+	if rep := ImrAuthTransportsSnapshot(rc, nil, "example.net.", false); rep.Evicted != nil {
+		t.Errorf("selected by zone: evicted row %+v, want none", rep.Evicted)
+	}
+	ImrAuthTransportsSnapshot(rc, filter, "", true)
+	if rep := ImrAuthTransportsSnapshot(rc, nil, "", false); rep.Evicted != nil || rep.EvictedServers != 0 {
+		t.Errorf("after a reset: evicted row %+v, %d evicted; want none", rep.Evicted, rep.EvictedServers)
+	}
+}
+
+// A negative auth-server-slots is a config error, not the default; unset is
+// the default, 512.
+func TestAuthServerSlotsRefusesANegative(t *testing.T) {
+	for _, tc := range []struct {
+		slots int
+		ok    bool
+	}{{0, true}, {10, true}, {-1, false}} {
+		if err := (ImrTuningConf{AuthServerSlots: tc.slots}).ValidateAuthServerSlots(); (err == nil) != tc.ok {
+			t.Errorf("auth-server-slots %d: error %v, want ok=%v", tc.slots, err, tc.ok)
+		}
+	}
+	var tuning ImrTuningConf
+	LoadImrTuningDefaults(&tuning)
+	if tuning.AuthServerSlots != cache.DefaultAuthServerSlots || cache.DefaultAuthServerSlots != 512 {
+		t.Errorf("default auth-server-slots %d, want 512", tuning.AuthServerSlots)
+	}
+}
+
 // A reset through a filter still clears every server.
 func TestImrAuthTransportsResetIgnoresFilter(t *testing.T) {
 	rc := authTransportsTestCache(t)

@@ -6,6 +6,7 @@ package cache
 import (
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -109,8 +110,13 @@ type RRsetCacheT struct {
 	anchors  map[string]trustAnchor
 	// families is which address families the resolver uses (SetAddressFamilies).
 	// Every AuthServer the cache creates shares it.
-	families      *familyPolicy
-	AuthServerMap *core.NameMap[*AuthServer]        // Global map: nsname -> *AuthServer (ensures single instance per nameserver)
+	families *familyPolicy
+	// AuthServerMap is nsname -> *AuthServer: one instance per nameserver
+	// name, shared by every zone it serves (GetOrCreateAuthServer). It is
+	// held to the auth-server slots (authserver_slots.go): an instance no
+	// zone's ServerMap lists is evicted once it is among the least recently
+	// used and the map holds more than that.
+	AuthServerMap *core.NameMap[*AuthServer]
 	ZoneMap       *core.NameMap[*Zone]              // map[zone]*Zone
 	ServerTLSA    *core.NameMap[*ServerTLSARecords] // nsname -> validated TLSA cache, decoupled from AuthServer instances
 	DnskeyCache   *DnskeyCacheT
@@ -133,9 +139,23 @@ type RRsetCacheT struct {
 	nsRevalidateMu       sync.Mutex
 	nsRevalidateInFlight map[string]struct{}
 	serverMapMu          sync.Mutex // serializes the ServerMap writers; see ServerMap and stubZones
-	statsMu              sync.Mutex // serializes AuthServerStats, so two resets cannot interleave
+	statsMu              sync.Mutex // serializes AuthServerStats, so two resets cannot interleave, and folding an evicted instance in with them
 	statsSince           time.Time  // start of the auth-server counting period: creation or the last reset
 	primedMu             sync.Mutex // guards Primed: a resolver re-primes while its status is read
+
+	// The auth-server slots (authserver_slots.go). authServerSlots is the
+	// configured number, 0 for DefaultAuthServerSlots. authServerUse is the
+	// clock an instance's last use is read on. authServerSweepAt is the
+	// size the map must exceed before the next sweep when the last one had
+	// to leave it over the slots, else 0; written under serverMapMu.
+	// evicted holds what the evicted instances counted and evictedServers
+	// how many there were, both since statsSince; guarded by statsMu
+	// (evicted's counters by its own lock as well).
+	authServerSlots   atomic.Int64
+	authServerUse     atomic.Uint64
+	authServerSweepAt atomic.Int64
+	evicted           *AuthServer
+	evictedServers    uint64
 }
 
 // ServerTLSARecords is the validated TLSA cache for one nameserver, keyed by

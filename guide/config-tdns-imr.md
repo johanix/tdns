@@ -325,6 +325,7 @@ imrengine:
       nsec3-max-iterations:      10     # NSEC3 proofs above this are not judged (RFC 9276)
       qmin-max-iterations:       10     # probe rounds for one name (RFC 9156); at least 1
       qmin-one-label:            4      # of those rounds, how many add a single label
+      auth-server-slots:         512    # auth servers held before unlisted ones are evicted
 ```
 
 The `address-family` group is what demotes a broken IPv6 (or IPv4) path: once
@@ -368,6 +369,17 @@ than a few. A denial whose proof needs NSEC3 records above the limit is served
 without AD, with EDE 27 (Unsupported NSEC3 Iterations Value), once the records'
 signatures have validated; a zone cut such records would prove is not judged,
 and the zone below it is treated as indeterminate. 0 is allowed.
+
+`auth-server-slots` bounds what the resolver keeps per nameserver name: its
+addresses, transport signal, backoffs, round-trip times and the counters that
+`stats auth-transports` shows. Once it holds more servers than this, it evicts
+the least recently used of those that no cached zone lists, and adds what they
+counted to one row of that report, "(N evicted)". A server that a cached zone
+lists is never evicted, since the zone's queries use it, so the resolver holds
+more than the slots while its cached zones list more servers; those go with
+their zones' NS RRsets. A server evicted and met again starts over, and learns
+its addresses and transport signal again, from the cache where it holds them.
+A negative value is refused; 0 is the default. Changing it takes a restart.
 
 ## Test-harness switches
 

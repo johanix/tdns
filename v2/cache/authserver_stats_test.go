@@ -79,7 +79,7 @@ func TestAuthServerStatsOneRowPerInstance(t *testing.T) {
 	shared.IncrementUsedCounter(core.TransportDo53, ClassNone)
 	shared.IncrementUsedCounter(core.TransportDo53, ClassNone)
 
-	_, stats := rc.AuthServerStats(false)
+	_, stats, _ := rc.AuthServerStats(false)
 	if len(stats) != 3 {
 		t.Fatalf("got %d entries, want 3 (shared ns1, stub ns1, orphan): %+v", len(stats), stats)
 	}
@@ -114,11 +114,11 @@ func TestAuthServerStatsReset(t *testing.T) {
 	s.IncrementFailedCounter(core.TransportDoT)
 	s.IncrementTruncated()
 
-	since1, stats := rc.AuthServerStats(true)
+	since1, stats, _ := rc.AuthServerStats(true)
 	if got := stats[0]; got.Used[core.TransportDoQ] != 1 || got.Failed[core.TransportDoT] != 1 || got.Truncated != 1 || got.LastUsed[core.TransportDoQ].IsZero() {
 		t.Fatalf("reset snapshot %+v lacks the counts it cleared", got)
 	}
-	since2, stats := rc.AuthServerStats(false)
+	since2, stats, _ := rc.AuthServerStats(false)
 	if got := stats[0].TransportStats; len(got.Attempted)+len(got.Used)+len(got.LastUsed)+len(got.Failed) != 0 || got.Truncated != 0 {
 		t.Errorf("after reset: %+v, want nothing", got)
 	}
@@ -126,7 +126,7 @@ func TestAuthServerStatsReset(t *testing.T) {
 		t.Errorf("since %v after the reset, want later than %v", since2, since1)
 	}
 	s.IncrementUsedCounter(core.TransportDo53, ClassNone)
-	if _, stats := rc.AuthServerStats(false); stats[0].Used[core.TransportDo53] != 1 {
+	if _, stats, _ := rc.AuthServerStats(false); stats[0].Used[core.TransportDo53] != 1 {
 		t.Errorf("counting after a reset: used do53 = %d, want 1", stats[0].Used[core.TransportDo53])
 	}
 }
@@ -157,7 +157,7 @@ func TestAuthServerStatsResetLosesNothing(t *testing.T) {
 		default:
 			time.Sleep(50 * time.Microsecond)
 		}
-		_, stats := rc.AuthServerStats(true)
+		_, stats, _ := rc.AuthServerStats(true)
 		seen += stats[0].Used[core.TransportDo53]
 	}
 	if seen != writers*per {

@@ -370,6 +370,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	})
 	cache.SetZoneStateRecheck(ic.Tuning.ZoneStateRecheck)
 	cache.SetNSEC3MaxIterations(*ic.Tuning.NSEC3MaxIterations)
+	rrcache.SetAuthServerSlots(ic.Tuning.AuthServerSlots)
 	var errs ErrorSink = noErrorSink{}
 	if opts.Errors != nil {
 		errs = opts.Errors

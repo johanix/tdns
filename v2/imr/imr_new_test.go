@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	cache "github.com/johanix/tdns/v2/cache"
 	"github.com/miekg/dns"
 )
 
@@ -147,5 +148,31 @@ func TestNewRefusesOptionStringsWithoutOptions(t *testing.T) {
 	_, err := New(context.Background(), Config{OptionsStrs: []string{"qname-minimisation"}}, Options{})
 	if err == nil || !strings.Contains(err.Error(), "OptionsStrs") {
 		t.Fatalf("New = %v, want the option strings refused", err)
+	}
+}
+
+// imrengine.tuning.auth-server-slots reaches the resolver's cache (#1233),
+// unset as the default; a changed value is a restart, as every tuning knob.
+func TestNewSetsTheAuthServerSlots(t *testing.T) {
+	restoreProcessWideTuning(t)
+	addr, port, _, stop := startTestUpstream(t)
+	defer stop()
+	for _, tc := range []struct{ slots, want int }{{0, cache.DefaultAuthServerSlots}, {64, 64}} {
+		ic := Config{Forward: rootForward(addr, port), Tuning: TuningConf{AuthServerSlots: tc.slots}}
+		imr, err := New(context.Background(), ic, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if got := imr.Cache.AuthServerSlots(); got != tc.want {
+			t.Errorf("auth-server-slots %d: the cache has %d slots, want %d", tc.slots, got, tc.want)
+		}
+	}
+	boot, cur := Config{}, Config{Tuning: TuningConf{AuthServerSlots: 64}}
+	if !slices.Contains(imrRestartRequiredKeys(boot, cur), "imrengine.tuning") {
+		t.Errorf("a changed auth-server-slots: restart-required keys %v, want imrengine.tuning", imrRestartRequiredKeys(boot, cur))
+	}
+	cur.Tuning.AuthServerSlots = cache.DefaultAuthServerSlots
+	if keys := imrRestartRequiredKeys(boot, cur); slices.Contains(keys, "imrengine.tuning") {
+		t.Errorf("the default written out: restart-required keys %v, want no imrengine.tuning", keys)
 	}
 }

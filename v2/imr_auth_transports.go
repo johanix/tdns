@@ -69,11 +69,23 @@ type ImrAuthTransportsRow struct {
 
 // ImrAuthTransportsReport is a snapshot of the per-server counters.
 type ImrAuthTransportsReport struct {
-	Since   time.Time              `json:"since"`          // resolver start or the last reset
-	Zone    string                 `json:"zone,omitempty"` // only the servers of this zone were selected
-	Servers int                    `json:"servers"`        // servers held, before any filter
-	Rows    []ImrAuthTransportsRow `json:"rows"`           // the servers that matched, by name
-	Reset   bool                   `json:"reset,omitempty"`
+	Since   time.Time `json:"since"`          // resolver start or the last reset
+	Zone    string    `json:"zone,omitempty"` // only the servers of this zone were selected
+	Servers int       `json:"servers"`        // servers held, before any filter
+	// Slots is imrengine.tuning.auth-server-slots: how many servers the
+	// resolver holds before it evicts the least recently used of those no
+	// cached zone lists. Servers may exceed it: none that a cached zone
+	// lists is evicted, and Servers counts the stubs' and the redirect
+	// targets' own instances too. 0 from a resolver that predates the slots.
+	Slots int `json:"slots,omitempty"`
+	// EvictedServers counts the servers evicted in the period, and Evicted
+	// is what they counted, folded into one row without a name. Evicted is
+	// absent when a zone or a server name selected the rows: an evicted
+	// server has neither to select it by.
+	EvictedServers uint64                 `json:"evicted_servers,omitempty"`
+	Evicted        *ImrAuthTransportsRow  `json:"evicted,omitempty"`
+	Rows           []ImrAuthTransportsRow `json:"rows"` // the servers that matched, by name
+	Reset          bool                   `json:"reset,omitempty"`
 }
 
 // ParseServerFilter reads server names for ImrAuthTransportsSnapshot. A name
@@ -114,8 +126,14 @@ func (imr *Imr) AuthTransportsSnapshot(filter []string, zone string, reset bool)
 }
 
 func authTransportsSnapshot(rc *cache.RRsetCacheT, targets []*cache.AuthServer, filter []string, zone string, reset bool) ImrAuthTransportsReport {
-	since, stats := rc.AuthServerStats(reset)
-	rep := ImrAuthTransportsReport{Since: since, Zone: zone, Servers: len(stats) + len(targets), Reset: reset}
+	since, stats, evicted := rc.AuthServerStats(reset)
+	rep := ImrAuthTransportsReport{Since: since, Zone: zone, Servers: len(stats) + len(targets), Reset: reset,
+		Slots: rc.AuthServerSlots(), EvictedServers: evicted.Servers}
+	if zone == "" && len(filter) == 0 && (evicted.Servers > 0 || hasTransportCounts(evicted.TransportStats)) {
+		row := authTransportsRow(cache.AuthServerStats{TransportStats: evicted.TransportStats})
+		row.Expected = nil
+		rep.Evicted = &row
+	}
 	for _, s := range stats {
 		if len(filter) > 0 && !namesCover(filter, s.Name) {
 			continue
@@ -140,6 +158,11 @@ func authTransportsSnapshot(rc *cache.RRsetCacheT, targets []*cache.AuthServer, 
 		rep.Rows = append(rep.Rows, row)
 	}
 	return rep
+}
+
+// hasTransportCounts reports whether ts counted anything.
+func hasTransportCounts(ts cache.TransportStats) bool {
+	return len(ts.Attempted)+len(ts.Used)+len(ts.Failed)+len(ts.Redirected) > 0 || ts.Truncated+ts.IgnoredRedirects > 0
 }
 
 // authTransportsRow is the report's row for one instance's counters.

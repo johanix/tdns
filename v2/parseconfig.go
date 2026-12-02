@@ -722,6 +722,9 @@ func (conf *Config) ParseConfig(reload bool) error {
 	if err := conf.Imr.Tuning.ValidateClientStatsSlots(); err != nil {
 		return err
 	}
+	if err := conf.Imr.Tuning.ValidateAuthServerSlots(); err != nil {
+		return err
+	}
 	if err := conf.AuthEngine.Tuning.Validate(); err != nil {
 		return err
 	}
@@ -2690,6 +2693,9 @@ func (conf *Config) reloadImrEngineFromFile() (*ImrEngineConf, error) {
 	// ParseConfig refuses these at start and on a full reload; the
 	// zone-reload path reaches the block only through here.
 	if err := block.Tuning.ValidateClientStatsSlots(); err != nil {
+		return nil, err
+	}
+	if err := block.Tuning.ValidateAuthServerSlots(); err != nil {
 		return nil, err
 	}
 
