@@ -979,7 +979,7 @@ func (imr *Imr) forwardQuery(ctx context.Context, qname string, qtype uint16, fz
 				}
 				return nil, rcode, cctx, up.Transport, nil
 			}
-			lastErr = fmt.Errorf("negative response from upstream %s lacked a usable SOA", up.Label)
+			lastErr = fmt.Errorf("negative response from upstream %s not used: no usable SOA, or it failed validation", up.Label)
 			continue
 		default:
 			// Referral-shaped or malformed: a recursive upstream has no

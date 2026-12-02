@@ -1295,9 +1295,32 @@ func (imr *Imr) IterativeDNSQuery(ctx context.Context, qname string, qtype uint1
 // serverMap serves (serversZone). A referral in a reply is judged against that
 // zone (referralLeavesZone). With serversZone "", as from IterativeDNSQuery,
 // it is found from the servers when the lookup starts (zoneOfServers).
+//
+// A denial of the question that its own records disprove is not taken, and
+// the next server is asked (handleNegative). When the walk ends with neither
+// data nor a denial, the last such denial is cached Bogus and is the answer
+// (refusedDenial).
 func (imr *Imr) IterativeDNSQueryInZone(ctx context.Context, qname string, qtype uint16, serverMap map[string]*cache.AuthServer, serversZone string, force bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
 	ctx = context.WithValue(ctx, walkCallerKey{}, ctx) // walkLeg
-	return imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, serversZone, force, make(map[string]bool), privacy)
+	ctx, refused := withRefusedDenial(ctx, qname, qtype)
+	rrset, rcode, cctx, transport, err := imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, serversZone, force, make(map[string]bool), privacy)
+	if walkFoundNothing(rrset, cctx, err) {
+		if c := refused.take(); c != nil && imr.cacheRefusedDenial(c) {
+			imr.lgDns().Debug("IterativeDNSQuery: no server sent better than a denial its own records disprove; caching it bogus",
+				"qname", qname, "qtype", dns.TypeToString[qtype], "ede", c.EDECode, "err", err)
+			return nil, int(c.Rcode), c.Context, c.Transport, nil
+		}
+	}
+	return rrset, rcode, cctx, transport, err
+}
+
+// walkFoundNothing reports whether a walk that returned rrset, cctx and err
+// ended with neither data nor a denial.
+func walkFoundNothing(rrset *core.RRset, cctx cache.CacheContext, err error) bool {
+	if err != nil {
+		return true
+	}
+	return (rrset == nil || len(rrset.RRs) == 0) && cctx != cache.ContextNXDOMAIN && cctx != cache.ContextNoErrNoAns
 }
 
 // zoneOfServers returns the zone serverMap serves, for a caller that did not
@@ -4084,6 +4107,7 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 	vstate := cache.ValidationStateNone
 	negRcode := uint8(r.MsgHdr.Rcode)
 	signerKeysBogus := false
+	disproved := false
 	if !skipDNSKEYValidation && len(negAuthority) > 0 {
 		var verdict cache.DenialVerdict
 		verdict, err = imr.Cache.ValidateDenial(context.WithoutCancel(ctx), qname, qtype, negRcode, negAuthority)
@@ -4115,12 +4139,17 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 			default:
 				// A denial whose own records fail, or disprove it, is not
 				// taken, and the next server is asked. When none is left, the
-				// SERVFAIL says why (noteBogusDenial).
+				// SERVFAIL says why (noteBogusDenial). One that its own
+				// records disprove is kept, as it would be cached, for when
+				// none sends better (refusedDenial).
 				imr.lgDns().Error("handleNegative: failed to validate negative response", "response", err)
 				if vstate == cache.ValidationStateBogus {
 					noteBogusDenial(ctx, qname, qtype, verdict)
 				}
-				return cache.ContextFailure, r.MsgHdr.Rcode, false
+				if !verdict.Disproved {
+					return cache.ContextFailure, r.MsgHdr.Rcode, false
+				}
+				disproved = true
 			}
 		}
 	}
@@ -4164,6 +4193,25 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 		return cache.ContextFailure, r.MsgHdr.Rcode, false
 	}
 
+	entry := &cache.CachedRRset{
+		Name:            qname,
+		RRtype:          qtype,
+		Rcode:           cachedRcode,
+		RRset:           soarrset,
+		NegAuthority:    negAuthority,
+		CompactDenial:   compactDenial,
+		Context:         negContext,
+		State:           vstate,
+		EDECode:         edeCode,
+		EDEText:         edeText,
+		SignerKeysBogus: vstate == cache.ValidationStateBogus && signerKeysBogus,
+		Transport:       transport,
+	}
+	if disproved {
+		keepRefusedDenial(ctx, entry)
+		return cache.ContextFailure, r.MsgHdr.Rcode, false
+	}
+
 	// Also cache the SOA RRset itself for future direct lookups, for its own
 	// TTL: the negative TTL is the denial's. The SOA goes first: in a full
 	// cache each new entry evicts the one that expires first, and stored
@@ -4194,20 +4242,7 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 		})
 	}
 
-	imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-		Name:            qname,
-		RRtype:          qtype,
-		Rcode:           cachedRcode,
-		RRset:           soarrset,
-		NegAuthority:    negAuthority,
-		CompactDenial:   compactDenial,
-		Context:         negContext,
-		State:           vstate,
-		EDECode:         edeCode,
-		EDEText:         edeText,
-		SignerKeysBogus: vstate == cache.ValidationStateBogus && signerKeysBogus,
-		Transport:       transport,
-	})
+	imr.Cache.Set(qname, qtype, entry)
 
 	return negContext, int(cachedRcode), true
 }

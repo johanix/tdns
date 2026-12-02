@@ -12,7 +12,9 @@ import (
 	"context"
 	"crypto"
 	"net"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -339,8 +341,9 @@ func TestADenialThroughKeysThatFailIsServedToACDClientAfterItsSOA(t *testing.T) 
 // as long as the entry lived, whatever the other servers sent. It is not
 // taken now, as a denial whose signatures fail is not: the next server is
 // asked, and its denial, which validates, is the answer. When every server
-// sends a denial that is disproved, nothing is cached, and the SERVFAIL
-// says why.
+// sends a denial that is disproved, the last is cached Bogus, for no longer
+// than bogus-ttl (refusedDenial): the SERVFAIL says why, the next question
+// asks no server, and a client that sets CD gets the denial.
 func TestADenialItsOwnSignedNSECDisprovesIsNotTaken(t *testing.T) {
 	const name = "a." + fwdSecKid
 	parent, ksk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecKid)
@@ -397,10 +400,132 @@ func TestADenialItsOwnSignedNSECDisprovesIsNotTaken(t *testing.T) {
 			if asked[0] == 0 || asked[1] == 0 {
 				t.Errorf("%s A asked of the servers %v times; want each asked", name, asked)
 			}
-			if cached != nil {
-				t.Errorf("the denial each server disproves is cached %+v; want it not taken", cached)
+			if cached == nil || cached.State != cache.ValidationStateBogus || cached.EDECode != dns.ExtendedErrorCodeDNSBogus {
+				t.Fatalf("the denial each server disproves is cached %+v; want it bogus, EDE 6", cached)
+			}
+			if left := cache.Until(cached.Expiration); left > time.Duration(cache.BogusTTL())*time.Second {
+				t.Errorf("the bogus denial is cached for %v; want no longer than bogus-ttl, %ds", left, cache.BogusTTL())
+			}
+			// The failure is cached: the next question, and one with CD,
+			// is answered from the cache, and asks no server.
+			again := askKid(t, imr, name, dns.TypeA)
+			cd := askKidCD(t, imr, name, dns.TypeA, true)
+			after := []int{len(logs[0].find(name, dns.TypeA)), len(logs[1].find(name, dns.TypeA))}
+			if again.Rcode != dns.RcodeServerFailure || edeOf(again) != dns.ExtendedErrorCodeDNSBogus {
+				t.Errorf("asked again: rcode %s, EDE %d; want SERVFAIL, EDE 6", dns.RcodeToString[again.Rcode], edeOf(again))
+			}
+			if cd.Rcode != dns.RcodeSuccess || len(cd.Answer) != 0 || cd.AuthenticatedData {
+				t.Errorf("asked with CD: rcode %s, %d answer RRs, AD %v; want the NODATA, AD clear",
+					dns.RcodeToString[cd.Rcode], len(cd.Answer), cd.AuthenticatedData)
+			}
+			if !slices.Equal(after, asked) {
+				t.Errorf("%s A asked of the servers %v times after two more questions, %v before; want no more",
+					name, after, asked)
 			}
 		})
+	}
+}
+
+// A parent's denial of a child's DS that the parent's own signed NSEC at the
+// cut disproves, as it lists DS, holds the child Bogus, with the reason: the
+// child's data is SERVFAIL with EDE 6, and the DS is asked about once. Not
+// taken, the denial left nothing to read once no server sent better, and the
+// child was Indeterminate, with EDE 5: why it failed was lost, and the DS
+// was asked about again (refusedDenial).
+func TestADSDenialItsOwnSignedNSECDisprovesHoldsTheZoneBogus(t *testing.T) {
+	const www = "www." + fwdSecKid
+	parent, ksk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecKid)
+	soa := fwdSecRR(t, fwdSecParent+" 300 IN SOA ns."+fwdSecParent+" h."+fwdSecParent+" 1 7200 1800 604800 300")
+	cut := fwdSecRR(t, fwdSecKid+" 300 IN NSEC zzz."+fwdSecParent+" NS DS RRSIG NSEC")
+	logr := &upstreamLog{}
+	imr := kidImrLogged(t, false, parent, map[string]*dns.Msg{
+		www + " A":               {Answer: ksk.sign(t, fwdSecRR(t, www+" 300 IN A 192.0.2.1"))},
+		fwdSecKid + " DNSKEY":    {Answer: ksk.sign(t, dns.Copy(ksk.dnskey))},
+		fwdSecKid + " DS":        {Ns: append(parent.sign(t, soa), parent.sign(t, cut)...)},
+		fwdSecParent + " DNSKEY": {Answer: parent.sign(t, dns.Copy(parent.dnskey))},
+	}, logr)
+	m := askKid(t, imr, www, dns.TypeA)
+	if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus {
+		t.Errorf("rcode %s, EDE %d; want SERVFAIL, EDE 6", dns.RcodeToString[m.Rcode], edeOf(m))
+	}
+	if z, ok := imr.Cache.ZoneMap.Get(fwdSecKid); !ok || z.GetState() != cache.ValidationStateBogus {
+		t.Errorf("zone %s held %v (known %v); want bogus", fwdSecKid, z, ok)
+	}
+	if ds := imr.Cache.Get(fwdSecKid, dns.TypeDS); ds == nil || ds.State != cache.ValidationStateBogus || ds.EDECode != dns.ExtendedErrorCodeDNSBogus {
+		t.Errorf("the DS denial is cached %+v; want it bogus, EDE 6", ds)
+	}
+	if n := len(logr.find(fwdSecKid, dns.TypeDS)); n != 1 {
+		t.Errorf("%s DS asked %d times; want once", fwdSecKid, n)
+	}
+}
+
+// denialOwnZone is a server's own zone (OwnZones) for tests: apex, and the
+// responses in answers, keyed by "qname qtype", each sent authoritative. A
+// copy each time: the resolver caps TTLs in place.
+type denialOwnZone struct {
+	apex    string
+	answers map[string]*dns.Msg
+}
+
+func (z *denialOwnZone) ZoneFor(qname string, _ uint16) OwnZone {
+	if dns.IsSubDomain(z.apex, qname) {
+		return z
+	}
+	return nil
+}
+
+func (z *denialOwnZone) Apex() string { return z.apex }
+
+func (z *denialOwnZone) Response(_ context.Context, qname string, qtype uint16) *dns.Msg {
+	a, ok := z.answers[strings.ToLower(qname)+" "+dns.TypeToString[qtype]]
+	if !ok {
+		return nil
+	}
+	m := new(dns.Msg)
+	m.SetQuestion(qname, qtype)
+	m.Response, m.Authoritative, m.Rcode = true, true, a.Rcode
+	for _, rr := range a.Answer {
+		m.Answer = append(m.Answer, dns.Copy(rr))
+	}
+	for _, rr := range a.Ns {
+		m.Ns = append(m.Ns, dns.Copy(rr))
+	}
+	return m
+}
+
+// An own zone is the one server for its names (#842): a denial from it that
+// its own signed NSEC disproves is cached Bogus and answered from the zone,
+// SERVFAIL with EDE 6, and the question is not asked of the world outside.
+// It was, once such a denial was not taken: the forwarder's answer, signed
+// with the zone's key, a stale secondary's, was served with AD.
+func TestAnOwnZonesDenialItsOwnSignedNSECDisprovesIsNotAskedElsewhere(t *testing.T) {
+	const apex, name = "own.example.", "a.own.example."
+	k := newFwdSecKey(t, apex)
+	soa := fwdSecRR(t, apex+" 300 IN SOA ns."+apex+" h."+apex+" 1 7200 1800 604800 300")
+	nsec := fwdSecRR(t, name+" 300 IN NSEC zzz."+apex+" A RRSIG NSEC")
+	logr := &upstreamLog{}
+	addr, port := startLoggedSignedForwardUpstream(t, map[string]*dns.Msg{
+		name + " A": {Answer: k.sign(t, fwdSecRR(t, name+" 300 IN A 192.0.2.1"))},
+	}, logr)
+	imr := newForwardTestImr(t, []ForwardConf{{Zone: ".", Upstreams: []UpstreamConf{{Addr: addr, Port: port}}}})
+	if err := imr.Cache.PrimeFromHintsOnly(""); err != nil {
+		t.Fatalf("PrimeFromHintsOnly: %v", err)
+	}
+	imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
+	imr.ownZones = &denialOwnZone{apex: apex, answers: map[string]*dns.Msg{
+		apex + " DNSKEY": {Answer: k.sign(t, dns.Copy(k.dnskey))},
+		name + " A":      {Ns: append(k.sign(t, soa), k.sign(t, nsec)...)},
+	}}
+
+	m := askKid(t, imr, name, dns.TypeA)
+	if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus {
+		t.Errorf("rcode %s, EDE %d, AD %v; want SERVFAIL, EDE 6", dns.RcodeToString[m.Rcode], edeOf(m), m.AuthenticatedData)
+	}
+	if n := len(logr.find(name, dns.TypeA)); n != 0 {
+		t.Errorf("%s A asked of the forwarder %d times; want never", name, n)
+	}
+	if c := imr.Cache.Get(name, dns.TypeA); c == nil || c.State != cache.ValidationStateBogus || c.EDECode != dns.ExtendedErrorCodeDNSBogus {
+		t.Errorf("cached %+v; want the own zone's denial, bogus, EDE 6", c)
 	}
 }
 

@@ -1098,10 +1098,11 @@ type DenialVerdict struct {
 	// keys, where it asks the next server after a denial whose own records
 	// fail.
 	SignerKeysBogus bool
-	// disproved is set on a Bogus denial that a record which validated
+	// Disproved is set on a Bogus denial that a record which validated
 	// disproves (disproved): the server's answer fails, and ValidateDenial
-	// returns it with an error.
-	disproved bool
+	// returns it with an error. The resolver asks the next server, and
+	// takes the denial, Bogus, only when none sends better.
+	Disproved bool
 }
 
 // ValidateNegativeResponse is ValidateDenial without the EDE.
@@ -1245,13 +1246,15 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 		}
 		v := proveDenial(qname, qtype, rcode, zoneName, nsecs, nsec3s, logf)
 		switch {
-		case v.disproved:
+		case v.Disproved:
 			// A record that validated Secure disproves the denial: the
 			// server's answer fails, as one whose signatures fail does, and
 			// another server may send what is there. The error keeps
-			// handleNegative from caching it, so the next server is asked.
-			// A proof that only falls short is taken, Bogus, and served to
-			// a client that sets CD to validate for itself.
+			// handleNegative from caching it, so the next server is asked;
+			// when none sends better, the denial is cached Bogus after all
+			// (refusedDenial). A proof that only falls short is taken,
+			// Bogus, and served to a client that sets CD to validate for
+			// itself.
 			return v, fmt.Errorf("the denial of %s %s from %s is disproved: %s",
 				qname, dns.TypeToString[qtype], zoneName, v.EDEText)
 		case v.State == ValidationStateBogus && v.EDECode == 0:
@@ -1448,13 +1451,13 @@ func proveDenial(qname string, qtype uint16, rcode uint8, zoneName string, nsecs
 // disproved is the verdict on a denial that a record which validated
 // disproves: an NSEC at qname that shows qname exists, or holds qtype or a
 // CNAME. Bogus, DNSSEC Bogus with the text format makes, logged with logf,
-// and marked so (DenialVerdict.disproved). The reason is that record: a
+// and marked so (DenialVerdict.Disproved). The reason is that record: a
 // signature missing from another NSEC of the zone would change nothing, and
 // is not given as why (setMissingRRSIG).
 func disproved(logf func(format string, args ...any), rcode uint8, format string, args ...any) DenialVerdict {
 	text := fmt.Sprintf(format, args...)
 	logf("ValidateDenial: %s", text)
-	return DenialVerdict{State: ValidationStateBogus, Rcode: rcode, EDECode: dns.ExtendedErrorCodeDNSBogus, EDEText: text, disproved: true}
+	return DenialVerdict{State: ValidationStateBogus, Rcode: rcode, EDECode: dns.ExtendedErrorCodeDNSBogus, EDEText: text, Disproved: true}
 }
 
 // NSEC3WildcardProof reports what the NSEC3 RRsets in authority prove about an

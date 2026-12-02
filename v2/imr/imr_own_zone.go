@@ -180,6 +180,14 @@ func (imr *Imr) answerFromOwnZone(ctx context.Context, qname string, qtype uint1
 		if cctx, rcode, handled := imr.handleNegative(ctx, qname, qtype, r, ownZoneTransport, z.Apex()); handled {
 			return nil, rcode, cctx, ownZoneTransport, nil, true
 		}
+		// The zone is the one server for the name: a denial that its own
+		// records disprove is not asked about elsewhere, but cached Bogus
+		// and answered here (refusedDenial). Asked of the world outside, an
+		// answer signed with the zone's key, a stale secondary's, was
+		// served with AD, and an unsigned one SERVFAIL with EDE 10.
+		if c := takeRefusedDenial(ctx, qname, qtype); c != nil && imr.cacheRefusedDenial(c) {
+			return nil, int(c.Rcode), c.Context, ownZoneTransport, nil, true
+		}
 	}
 	return nil, 0, cache.ContextFailure, ownZoneTransport, nil, false
 }

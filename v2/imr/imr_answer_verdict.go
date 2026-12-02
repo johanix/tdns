@@ -278,6 +278,80 @@ func inClientChain(ctx context.Context, qname, name string) bool {
 	return len(chain) > 0 && core.EqualNames(chain[0], qname) && slices.Contains(chain, core.CanonicalizeName(name))
 }
 
+// refusedDenialKey is the context key for a walk's refusedDenial.
+type refusedDenialKey struct{}
+
+// refusedDenial keeps, for the question <qname, qtype> a walk is for
+// (IterativeDNSQueryInZone), the last denial of it that a record of its own
+// which validated disproves (cache.DenialVerdict.Disproved), as
+// handleNegative would have cached it: Bogus, with the EDE that says why.
+// Such a denial is not taken, and the next server is asked. When the walk
+// ends with neither data nor a denial, the denial kept is cached and is the
+// answer (cacheRefusedDenial): SERVFAIL with its EDE for a client that
+// leaves validation to the resolver, the denial for one that set CD, for no
+// longer than bogus-ttl, and a zone whose DS it denies is held Bogus.
+//
+// Before the next server was asked, such a denial was cached at once, and
+// the name failed for bogus-ttl whatever the other servers sent. Not cached
+// at all, the failure was not cached either (RFC 9520 section 3.2): each
+// question asked every server again, a client that set CD got SERVFAIL, a
+// zone whose DS was so denied was Indeterminate, and an own zone's denial
+// was asked of the world outside (answerFromOwnZone).
+type refusedDenial struct {
+	qname string
+	qtype uint16
+	mu    sync.Mutex
+	entry *cache.CachedRRset
+}
+
+// withRefusedDenial is ctx with a place to keep the denial of <qname, qtype>
+// a server's own records disprove, and that place.
+func withRefusedDenial(ctx context.Context, qname string, qtype uint16) (context.Context, *refusedDenial) {
+	d := &refusedDenial{qname: qname, qtype: qtype}
+	return context.WithValue(ctx, refusedDenialKey{}, d), d
+}
+
+// keepRefusedDenial keeps c, a denial that its own records disprove, on ctx
+// when the walk ctx is for asks c's question; one kept before is replaced.
+func keepRefusedDenial(ctx context.Context, c *cache.CachedRRset) {
+	d, ok := ctx.Value(refusedDenialKey{}).(*refusedDenial)
+	if !ok || d.qtype != c.RRtype || !core.EqualNames(d.qname, c.Name) {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.entry = c
+}
+
+// takeRefusedDenial returns, and forgets, the denial of <qname, qtype> kept
+// on ctx (keepRefusedDenial), or nil.
+func takeRefusedDenial(ctx context.Context, qname string, qtype uint16) *cache.CachedRRset {
+	d, ok := ctx.Value(refusedDenialKey{}).(*refusedDenial)
+	if !ok || d.qtype != qtype || !core.EqualNames(d.qname, qname) {
+		return nil
+	}
+	return d.take()
+}
+
+// take returns, and forgets, the denial kept, or nil.
+func (d *refusedDenial) take() *cache.CachedRRset {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	c := d.entry
+	d.entry = nil
+	return c
+}
+
+// cacheRefusedDenial caches c, a denial kept by refusedDenial, and reports
+// whether it did. An entry stored since that is still live and not Bogus is
+// kept: a walk that found nothing better does not overwrite what another
+// found, and a forced walk not what was cached before it.
+func (imr *Imr) cacheRefusedDenial(c *cache.CachedRRset) bool {
+	return imr.Cache.SetUnless(c.Name, c.RRtype, c, func(stored cache.CachedRRset) bool {
+		return stored.State != cache.ValidationStateBogus && cache.Now().Before(stored.Expiration)
+	})
+}
+
 // attachBogusDenialEDE attaches to m, a SERVFAIL for the client's question
 // r, the EDE of the denial of it that last failed validation, if one did
 // (noteBogusDenial), when the query has EDNS. The OPT echoes the query's DO
