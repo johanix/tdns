@@ -749,6 +749,62 @@ func TestQueryDDRAtTheEndTheLookupReached(t *testing.T) {
 	}
 }
 
+// With qname minimisation, the probe for alias.example.com. A learns its
+// CNAME into _dns.resolver.arpa, and the lookup follows that link from the
+// cache rather than send the original question. The client's first Query
+// gets the DDR records and the link's expiration, as Responder gives them:
+// the link is recorded as the lookup's chain (recordChainLink). It used to
+// be followed unrecorded, so the Query took the question as the chain's end
+// and answered NODATA.
+func TestQminProbeLinkIntoResolverArpaGetsTheLocalAnswer(t *testing.T) {
+	const (
+		qname = "alias.example.com."
+		auth  = "127.0.0.1"
+	)
+	g := newQminRig(t)
+	lg := g.listen(t, net.ParseIP(auth), func(w dns.ResponseWriter, r *dns.Msg) {
+		m := nodata(t, r, "example.com.")
+		if dns.CanonicalName(r.Question[0].Name) == qname {
+			m = new(dns.Msg)
+			m.SetReply(r)
+			m.Authoritative = true
+			m.Answer = []dns.RR{mustRR(t, qname+" 300 IN CNAME _dns.resolver.arpa.")}
+		}
+		_ = w.WriteMsg(m)
+	})
+	g.ready(t)
+	g.stub(t, "example.com.", []cache.AuthServer{{Name: "ns.example.com.", Addrs: []string{auth}}})
+	turnOnTestDDR(t, g.imr)
+
+	resp, err := g.imr.imrQuery(AsClientQuery(context.Background()), qname, dns.TypeSVCB, dns.ClassINET, false)
+	if err != nil || resp == nil || resp.Error {
+		t.Fatalf("client Query %s SVCB: resp %+v err %v", qname, resp, err)
+	}
+	seen := lg.list()
+	probed, asked := false, false
+	for _, q := range seen {
+		probed = probed || q == qname+" A"
+		asked = asked || q == qname+" SVCB"
+	}
+	if !probed || asked {
+		t.Fatalf("the server saw %v; want the probe %s A and not the original question: the link must be followed from the cache", seen, qname)
+	}
+	var n int
+	if resp.RRset != nil {
+		_, n, _ = countChainAnswer(t, "client Query", resp.RRset.RRs)
+	}
+	if n != 4 {
+		t.Errorf("client Query %s SVCB: RRset %v, denial %s; want the 4 DDR records", qname, resp.RRset, cache.CacheContextToString[resp.Denial])
+	}
+	if left := time.Until(resp.ChainExpiration); left <= 0 || left > 300*time.Second {
+		t.Errorf("client Query %s SVCB: chain expiration in %v; want the link's, within 300s", qname, left)
+	}
+	m := ddrAsk(t, g.imr, qname, dns.TypeSVCB, &edns0.MsgOptions{RD: true})
+	if _, n, _ := countChainAnswer(t, "Responder", m.Answer); n != 4 {
+		t.Errorf("Responder %s SVCB: answer %v; want the 4 DDR records", qname, m.Answer)
+	}
+}
+
 // startResolverArpaUpstream serves the answers, keyed by "qname qtype", with
 // RA set and each answer's rcode and AD bit, and SERVFAIL to anything else:
 // over DoT with cert, else over UDP. Every question is recorded in logr. The
