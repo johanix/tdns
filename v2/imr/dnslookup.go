@@ -4164,9 +4164,9 @@ func soaAboveServersZone(soaOwner, zone string) bool {
 // kept: there is no proof in it to serve.
 //
 // With nothing to validate, it gets the verdict unsigned data from zone gets:
-// Insecure outside a zone held Secure, Bogus below one unless an insecure
-// delegation is proven on the way down. A Bogus one is not used, and the caller
-// tries the next server.
+// Bogus in a zone held Bogus, Insecure outside a zone held Secure, Bogus below
+// one unless an insecure delegation is proven on the way down. A Bogus one is
+// not used, and the caller tries the next server.
 func (imr *Imr) negativeWithoutSOA(ctx context.Context, qname string, qtype uint16, r *dns.Msg, negContext cache.CacheContext, zone string, transport core.Transport) (cache.CacheContext, int, bool) {
 	vstate := imr.Cache.UnsignedDenialState(context.WithoutCancel(ctx), zone, qname, qtype)
 	if vstate == cache.ValidationStateBogus {

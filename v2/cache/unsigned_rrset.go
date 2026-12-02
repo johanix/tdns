@@ -78,8 +78,12 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 //
 // A denial is data from zone, and is judged as unsigned data is: below the
 // closest zone held Secure it is Bogus unless the parent side proves an insecure
-// delegation on the way down to zone (belowSecureZone). Outside a zone held
-// Secure it is Insecure, as it always was.
+// delegation on the way down to zone (belowSecureZone). In a zone held Bogus it
+// is Bogus, DNSSEC Bogus, as unsigned data there is (unsignedRRsetState). Only
+// that verdict comes with its reason; the caller says why a denial below a zone
+// held Secure is Bogus. It was Insecure, and a stripped NXDOMAIN or NODATA from
+// a zone whose DS had failed was served while its data was SERVFAIL. Outside a
+// zone held Secure or Bogus it is Insecure, as it always was.
 //
 // A denial of the DS at zone's own apex is the child speaking for its parent's
 // data, and is judged from the zone above, as an unsigned DS is. That also keeps
@@ -90,19 +94,28 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 // negative answer without an SOA, whose zone is known only from the servers
 // that sent it.
 func (rrcache *RRsetCacheT) UnsignedDenialState(ctx context.Context, zone, qname string, qtype uint16) ValidationState {
-	return rrcache.unsignedDenialState(ctx, zone, dns.CanonicalName(qname), qtype)
+	state, _ := rrcache.unsignedDenialState(ctx, zone, dns.CanonicalName(qname), qtype)
+	return state
 }
 
-func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname string, qtype uint16) ValidationState {
+func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname string, qtype uint16) (ValidationState, bogusReason) {
 	name := dns.Fqdn(zone)
 	if qtype == dns.TypeDS && core.EqualNames(name, qname) {
 		name = parentOf(name)
 	}
+	what := "the denial of " + qname + " " + dns.TypeToString[qtype]
 	zoneName, z := rrcache.closestKnownZone(name)
-	if z == nil || z.GetState() != ValidationStateSecure {
-		return ValidationStateInsecure
+	if z == nil {
+		return ValidationStateInsecure, bogusReason{}
 	}
-	return rrcache.belowSecureZone(ctx, zoneName, name, "the denial of "+qname+" "+dns.TypeToString[qtype])
+	switch z.GetState() {
+	case ValidationStateSecure:
+	case ValidationStateBogus:
+		return ValidationStateBogus, bogusf(dns.ExtendedErrorCodeDNSBogus, "%s is in %s, which is bogus", what, zoneName)
+	default:
+		return ValidationStateInsecure, bogusReason{}
+	}
+	return rrcache.belowSecureZone(ctx, zoneName, name, what), bogusReason{}
 }
 
 // belowSecureZone is the verdict for unsigned data at name, in or below the zone

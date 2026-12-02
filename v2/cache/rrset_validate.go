@@ -1054,10 +1054,12 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 	// What the resolver already knows decides what a missing signature means. A
 	// denial with no signatures at all, from a zone known to be signed or from a
 	// zone below one that nothing proves insecure, is not an insecure answer, it
-	// is a stripped one (unsignedDenialState).
+	// is a stripped one (unsignedDenialState): RRSIGs Missing. One from a zone
+	// held Bogus is Bogus for the zone's sake, DNSSEC Bogus.
 	if !hasSignatures {
-		v := DenialVerdict{State: rrcache.unsignedDenialState(ctx, zoneName, qnameCanon, qtype), Rcode: rcode}
-		if v.State == ValidationStateBogus {
+		state, why := rrcache.unsignedDenialState(ctx, zoneName, qnameCanon, qtype)
+		v := DenialVerdict{State: state, Rcode: rcode, EDECode: why.code, EDEText: why.text}
+		if v.State == ValidationStateBogus && v.EDECode == 0 {
 			v.EDECode = dns.ExtendedErrorCodeRRSIGsMissing
 			v.EDEText = fmt.Sprintf("no RRSIG over the denial of %s %s from %s, at or below a signed zone", qname, dns.TypeToString[qtype], zoneName)
 		}
@@ -1125,7 +1127,8 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 		}
 	}
 	if sawInsecure {
-		return DenialVerdict{State: rrcache.unsignedDenialState(ctx, zoneName, qnameCanon, qtype), Rcode: rcode}, nil
+		state, why := rrcache.unsignedDenialState(ctx, zoneName, qnameCanon, qtype)
+		return DenialVerdict{State: state, Rcode: rcode, EDECode: why.code, EDEText: why.text}, nil
 	}
 	// The reading of the records that validated Secure (ProveDenial). Its
 	// debug lines are this cache's, as they always were.

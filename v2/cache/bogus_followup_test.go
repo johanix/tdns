@@ -223,6 +223,48 @@ func TestAZoneHeldBogusIsJudgedOnItsOwnProofOnceTheStateLapses(t *testing.T) {
 	}
 }
 
+// THE DEFECT. A denial that proves nothing -- it has no RRSIGs, or its
+// records validate Insecure -- was Insecure outside a zone held Secure, a
+// zone held Bogus included, where unsigned data is Bogus. kid is held Bogus,
+// for a DS that failed validation, and a stripped NXDOMAIN or NODATA from it
+// was served while its data was SERVFAIL. It is Bogus now, DNSSEC Bogus, as
+// unsigned data from kid is. The last case has a signed NSEC that names
+// ins.kid, a zone held Insecure, as its signer: it validates Insecure with no
+// key looked at (signerZoneStops).
+func TestADenialFromAZoneHeldBogusIsBogus(t *testing.T) {
+	const nx = "nx." + secKid
+	const insKid = "ins." + secKid
+	nsec := rrFrom(t, "a."+insKid+" 300 IN NSEC zzz."+insKid+" A RRSIG NSEC")
+	insSigned := unsigned(nsec)
+	insSigned.RRSIGs = []dns.RR{&dns.RRSIG{
+		Hdr:         dns.RR_Header{Name: nsec.Header().Name, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: 300},
+		TypeCovered: dns.TypeNSEC, Algorithm: dns.ED25519, Labels: uint8(dns.CountLabel(nsec.Header().Name)),
+		OrigTtl: 300, KeyTag: 1, SignerName: insKid, Signature: "AAAA",
+		Inception:  uint32(time.Now().Add(-time.Hour).Unix()),
+		Expiration: uint32(time.Now().Add(time.Hour).Unix())}}
+
+	cases := []struct {
+		name  string
+		rcode uint8
+		auth  []*core.RRset
+	}{
+		{"a stripped NXDOMAIN", dns.RcodeNameError, []*core.RRset{unsigned(soaFor(t, secKid))}},
+		{"a stripped NODATA", dns.RcodeSuccess, []*core.RRset{unsigned(soaFor(t, secKid))}},
+		{"a denial whose records validate insecure", dns.RcodeNameError, []*core.RRset{unsigned(soaFor(t, secKid)), insSigned}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rrcache, _ := secCache(t)
+			rrcache.SetZoneState(secKid, ValidationStateBogus)
+			rrcache.SetZoneState(insKid, ValidationStateInsecure)
+			v, err := rrcache.ValidateDenial(context.Background(), nx, dns.TypeA, c.rcode, c.auth)
+			if err != nil || v.State != ValidationStateBogus || v.EDECode != dns.ExtendedErrorCodeDNSBogus {
+				t.Errorf("%s, EDE %d (%q), error %v; want bogus, EDE 6", ValidationStateToString[v.State], v.EDECode, v.EDEText, err)
+			}
+		})
+	}
+}
+
 // A denial whose records fail because their signer's keys do not validate
 // says so (DenialVerdict.SignerKeysBogus), and the resolver caches it; one
 // whose own records fail does not, and the resolver asks the next server.

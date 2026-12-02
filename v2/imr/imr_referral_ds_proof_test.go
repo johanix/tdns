@@ -472,3 +472,41 @@ func TestAChildHeldBogusIsServedOnceItsDSIsRemoved(t *testing.T) {
 		t.Errorf("after bogus-ttl: %d DS question(s) asked of the parent, want 1", n)
 	}
 }
+
+// A denial from a child held Bogus is SERVFAIL, as its data is. A NODATA from
+// the child, with no RRSIG over its SOA, was served without AD while the
+// child's data was SERVFAIL: a stripped denial passed where a stripped answer
+// did not. Once the child's state has stood for bogus-ttl, the denial is
+// judged on the parent's proof, as the data is, and the parent proves the
+// child an insecure delegation.
+func TestADenialFromAChildHeldBogusIsSERVFAIL(t *testing.T) {
+	cache.SetBogusTTL(1)
+	t.Cleanup(func() { cache.SetBogusTTL(0) })
+	imr, asked := newReferralImr(t, referralSetup{unsignedKid: true, path: func(z *referralZones) referralPath {
+		return referralPath{dsDenial: slices.Concat(z.soa, z.nsec)}
+	}})
+	imr.Cache.SetZoneState(refKid, cache.ValidationStateBogus)
+	nodata := "nodata." + refKid
+
+	m := askReferralImr(t, imr, nodata)
+	if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus {
+		t.Fatalf("child held bogus: rcode %s, AD %v, EDE %d; want SERVFAIL, EDE 6 -- the stripped denial was served",
+			dns.RcodeToString[m.Rcode], m.AuthenticatedData, edeOf(m))
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("child held bogus: %d DS question(s) asked of the parent, want none", n)
+	}
+
+	time.Sleep(time.Duration(cache.BogusTTL())*time.Second + 200*time.Millisecond)
+	m = askReferralImr(t, imr, nodata)
+	if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 || m.AuthenticatedData {
+		t.Errorf("after bogus-ttl: rcode %s, AD %v, answer %v, EDE %d; want NOERROR, no answer, no AD",
+			dns.RcodeToString[m.Rcode], m.AuthenticatedData, m.Answer, edeOf(m))
+	}
+	if state := zoneStateOf(imr, refKid); state != "insecure" {
+		t.Errorf("after bogus-ttl: child zone is %s, want insecure", state)
+	}
+	if n := asked.Load(); n != 1 {
+		t.Errorf("after bogus-ttl: %d DS question(s) asked of the parent, want 1", n)
+	}
+}
