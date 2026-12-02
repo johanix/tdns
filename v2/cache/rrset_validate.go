@@ -1440,6 +1440,11 @@ func proveDenial(qname string, qtype uint16, rcode uint8, zoneName string, nsecs
 	}
 	logf("ValidateDenial: NSEC3 proof for %s %s (rcode %s) in %s: %s, %d hashes",
 		qname, dns.TypeToString[qtype], dns.RcodeToString[int(rcode)], zoneName, nsec3VerdictToString[v], proof.hashes)
+	if v == nsec3Unproven {
+		if d, ok := nsec3Disproof(proof, qnameCanon, qtype, rcode, logf); ok {
+			return d
+		}
+	}
 	verdict := DenialVerdict{State: v.state(), Rcode: rcode}
 	if v == nsec3OverLimit {
 		verdict.EDECode = edeUnsupportedNSEC3Iterations
@@ -1449,15 +1454,46 @@ func proveDenial(qname string, qtype uint16, rcode uint8, zoneName string, nsecs
 }
 
 // disproved is the verdict on a denial that a record which validated
-// disproves: an NSEC at qname that shows qname exists, or holds qtype or a
-// CNAME. Bogus, DNSSEC Bogus with the text format makes, logged with logf,
-// and marked so (DenialVerdict.Disproved). The reason is that record: a
-// signature missing from another NSEC of the zone would change nothing, and
-// is not given as why (setMissingRRSIG).
+// disproves: an NSEC at qname, or an NSEC3 that matches it (nsec3Disproof),
+// that shows qname exists, or holds qtype or a CNAME. Bogus, DNSSEC Bogus
+// with the text format makes, logged with logf, and marked so
+// (DenialVerdict.Disproved). The reason is that record: a signature missing
+// from another NSEC or NSEC3 of the zone would change nothing, and is not
+// given as why (setMissingRRSIG).
 func disproved(logf func(format string, args ...any), rcode uint8, format string, args ...any) DenialVerdict {
 	text := fmt.Sprintf(format, args...)
 	logf("ValidateDenial: %s", text)
 	return DenialVerdict{State: ValidationStateBogus, Rcode: rcode, EDECode: dns.ExtendedErrorCodeDNSBogus, EDEText: text, Disproved: true}
+}
+
+// nsec3Disproof reads, from proof, which did not hold, a denial of qname
+// that the NSEC3 record matching qname disproves, as the NSEC at qname does
+// (proveDenial): under a name error it shows that qname exists, and under
+// no data it lists qtype or a CNAME, which answers every type. ok is false
+// when no record matches qname, or the match disproves nothing: the zone
+// cut seen from the zone above, for any type but DS, as the NSEC there is
+// not read either, or an RFC 9824 compact denial, NXNAME, which says that
+// qname does not exist. Such a match was Bogus with no code, and beside an
+// unrelated unsigned NSEC3 of the zone was given EDE 10 (setMissingRRSIG),
+// and the server's answer was taken.
+func nsec3Disproof(proof *nsec3Proof, qname string, qtype uint16, rcode uint8, logf func(format string, args ...any)) (DenialVerdict, bool) {
+	if !proof.inZone(qname) {
+		return DenialVerdict{}, false
+	}
+	rec := proof.matching(qname)
+	if rec == nil || rec.has(dns.TypeNXNAME) || (qtype != dns.TypeDS && rec.delegation()) {
+		return DenialVerdict{}, false
+	}
+	owner := rec.rr.Hdr.Name
+	switch {
+	case rcode == dns.RcodeNameError:
+		return disproved(logf, rcode, "the NSEC3 at %s matches %s, which so exists, and the rcode is %s", owner, qname, dns.RcodeToString[int(rcode)]), true
+	case rec.has(qtype):
+		return disproved(logf, rcode, "the NSEC3 at %s, which matches %s, lists %s", owner, qname, dns.TypeToString[qtype]), true
+	case rec.has(dns.TypeCNAME):
+		return disproved(logf, rcode, "the NSEC3 at %s, which matches %s, lists a CNAME, which answers %s", owner, qname, dns.TypeToString[qtype]), true
+	}
+	return DenialVerdict{}, false
 }
 
 // NSEC3WildcardProof reports what the NSEC3 RRsets in authority prove about an

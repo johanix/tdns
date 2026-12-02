@@ -483,37 +483,48 @@ func TestADenialWithAnUnsignedNSECSaysRRSIGsMissing(t *testing.T) {
 	}
 }
 
-// A signed NSEC at the name that shows it exists, or that lists the type
-// asked for or a CNAME, disproves the denial, and that is why the denial is
-// Bogus: DNSSEC Bogus, with that NSEC named. It was Bogus with no code, and
-// beside an unrelated unsigned NSEC of the zone with EDE 10, RRSIGs
-// Missing, for a record whose signature would change nothing. The server's
-// answer fails, and the error says so.
+// A signed NSEC at the name, or an NSEC3 that matches it, that shows it
+// exists, or that lists the type asked for or a CNAME, disproves the
+// denial, and that is why the denial is Bogus: DNSSEC Bogus, with that
+// record named. It was Bogus with no code, and beside an unrelated unsigned
+// NSEC or NSEC3 of the zone with EDE 10, RRSIGs Missing, for a record whose
+// signature would change nothing. The server's answer fails, and the error
+// says so (Disproved).
 func TestADenialThatASignedNSECDisprovesSaysSo(t *testing.T) {
 	const qname = "a." + secZone
-	lists := func(types string) string { return qname + " 300 IN NSEC c." + secZone + " " + types + " RRSIG NSEC" }
-	stray := "x." + secZone + " 300 IN NSEC z." + secZone + " A RRSIG NSEC"
+	lists := func(types string) dns.RR {
+		return rrFrom(t, qname+" 300 IN NSEC c."+secZone+" "+types+" RRSIG NSEC")
+	}
+	matches := func(types ...uint16) dns.RR { return synthNSEC3(secZone, qname, false, 0, 0, "", types...) }
+	n3 := synthNSEC3(secZone, qname, false, 0, 0, "").Hdr.Name
+	stray := rrFrom(t, "x."+secZone+" 300 IN NSEC z."+secZone+" A RRSIG NSEC")
+	stray3 := synthNSEC3(secZone, "x."+secZone, false, 0, 0, "", dns.TypeA, dns.TypeRRSIG)
 	cases := []struct {
-		name  string
-		rcode uint8
-		nsec  string
+		name   string
+		rcode  uint8
+		rr     dns.RR
+		stray  dns.RR
+		naming string
 	}{
-		{"the NSEC at the name lists the type", dns.RcodeSuccess, lists("A")},
-		{"the NSEC at the name lists a CNAME", dns.RcodeSuccess, lists("CNAME")},
-		{"the NSEC at the name shows that it exists", dns.RcodeNameError, lists("TXT")},
+		{"the NSEC at the name lists the type", dns.RcodeSuccess, lists("A"), stray, "the NSEC at " + qname},
+		{"the NSEC at the name lists a CNAME", dns.RcodeSuccess, lists("CNAME"), stray, "the NSEC at " + qname},
+		{"the NSEC at the name shows that it exists", dns.RcodeNameError, lists("TXT"), stray, "the NSEC at " + qname},
+		{"the NSEC3 matching the name lists the type", dns.RcodeSuccess, matches(dns.TypeA, dns.TypeRRSIG), stray3, "the NSEC3 at " + n3},
+		{"the NSEC3 matching the name lists a CNAME", dns.RcodeSuccess, matches(dns.TypeCNAME, dns.TypeRRSIG), stray3, "the NSEC3 at " + n3},
+		{"the NSEC3 matching the name shows that it exists", dns.RcodeNameError, matches(dns.TypeTXT, dns.TypeRRSIG), stray3, "the NSEC3 at " + n3},
 	}
 	for _, c := range cases {
 		for _, withStray := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/unsigned NSEC beside it %v", c.name, withStray), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/unsigned record beside it %v", c.name, withStray), func(t *testing.T) {
 				rrcache, k := secCache(t)
-				auth := []*core.RRset{k.sign(t, soaFor(t, secZone)), k.sign(t, rrFrom(t, c.nsec))}
+				auth := []*core.RRset{k.sign(t, soaFor(t, secZone)), k.sign(t, c.rr)}
 				if withStray {
-					auth = append(auth, unsigned(rrFrom(t, stray)))
+					auth = append(auth, unsigned(c.stray))
 				}
 				v, err := rrcache.ValidateDenial(context.Background(), qname, dns.TypeA, c.rcode, auth)
-				if v.State != ValidationStateBogus || v.EDECode != dns.ExtendedErrorCodeDNSBogus || !strings.Contains(v.EDEText, "the NSEC at "+qname) {
-					t.Errorf("%s, EDE %d (%q); want bogus, EDE 6, naming the NSEC at %s",
-						ValidationStateToString[v.State], v.EDECode, v.EDEText, qname)
+				if v.State != ValidationStateBogus || v.EDECode != dns.ExtendedErrorCodeDNSBogus || !strings.Contains(v.EDEText, c.naming) || !v.Disproved {
+					t.Errorf("%s, EDE %d (%q), disproved %v; want bogus, EDE 6, naming %s, disproved",
+						ValidationStateToString[v.State], v.EDECode, v.EDEText, v.Disproved, c.naming)
 				}
 				// The server's answer fails: the error has the next server
 				// asked (handleNegative).
@@ -522,5 +533,32 @@ func TestADenialThatASignedNSECDisprovesSaysSo(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An NSEC3 that matches the name and disproves nothing leaves the denial as
+// it was: the zone cut seen from the zone above, for a type other than DS,
+// and an RFC 9824 compact denial, NXNAME, which says that the name does not
+// exist (nsec3Disproof).
+func TestAnNSEC3MatchThatDisprovesNothingIsNotDisproved(t *testing.T) {
+	const qname = "a." + secZone
+	cases := []struct {
+		name  string
+		types []uint16
+	}{
+		{"the zone cut, without DS", []uint16{dns.TypeNS, dns.TypeRRSIG}},
+		{"the zone cut, with DS", []uint16{dns.TypeNS, dns.TypeDS, dns.TypeRRSIG}},
+		{"a compact denial", []uint16{dns.TypeRRSIG, dns.TypeNSEC3, dns.TypeNXNAME}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rrcache, k := secCache(t)
+			auth := []*core.RRset{k.sign(t, soaFor(t, secZone)), k.sign(t, synthNSEC3(secZone, qname, false, 0, 0, "", c.types...))}
+			v, _ := rrcache.ValidateDenial(context.Background(), qname, dns.TypeA, dns.RcodeNameError, auth)
+			if v.Disproved || v.EDECode == dns.ExtendedErrorCodeDNSBogus {
+				t.Errorf("%s, EDE %d (%q), disproved %v; want it not disproved",
+					ValidationStateToString[v.State], v.EDECode, v.EDEText, v.Disproved)
+			}
+		})
 	}
 }
