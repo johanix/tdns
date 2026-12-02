@@ -985,15 +985,19 @@ func TestTheBackoffProbeOfABypassedDNSKEYQueryReachesARedirectTarget(t *testing.
 // the backoff is given back, and so is the probe of IPv6 when the target's
 // address is IPv4, which the exchange did not use. Kept, it held every IPv6
 // endpoint back from probing until the family's probe interval had passed.
-// A target address of IPv6 is that family's probe, which stays used
-// (CodeRabbit on #1239).
+// An exchange with a target address of IPv6 is that family's probe, which
+// stays used. That exchange fails here, so IPv6 stays suspect: an answer
+// would clear the suspect mark and make the probe not due either way, and
+// the check would then pass whether or not the probe was kept (CodeRabbit
+// on #1239).
 func TestAProbeRedirectedToAUsableEndpointGivesBackWhatItDidNotUse(t *testing.T) {
 	for _, tc := range []struct {
 		name, targetAddr string
+		answered         bool
 		familyProbeBack  bool
 	}{
-		{"to IPv4", "192.0.2.53", true},
-		{"to IPv6", "2001:db8::53", false},
+		{"to IPv4", "192.0.2.53", true, true},
+		{"to IPv6", "2001:db8::53", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			probeBackoffPolicy(t)
@@ -1019,20 +1023,27 @@ func TestAProbeRedirectedToAUsableEndpointGivesBackWhatItDidNotUse(t *testing.T)
 			imr.endpointAddrs.set(epLameTarget, []string{tc.targetAddr}, time.Now().Add(time.Hour))
 			dial := cache.JoinDialAddr(tc.targetAddr, 5353)
 			udp := core.NewFakeDNSClient(core.TransportDo53)
-			udp.Set(qname, dial, core.FakeResponse{Msg: targetAnswer(t, qname)})
+			resp := core.FakeResponse{Msg: targetAnswer(t, qname)}
+			if !tc.answered {
+				resp = core.FakeResponse{Err: errors.New("i/o timeout")}
+			}
+			udp.Set(qname, dial, resp)
 			imr.Cache.DNSClient[core.TransportDo53] = udp
 			m := new(dns.Msg)
 			m.SetQuestion(qname, dns.TypeA)
 			r, _, _, ep, err := imr.tryServer(ctx, server, zone, tup.Addr, tup.Transport, m, qname, dns.TypeA, false, cache.ClassNone,
 				attemptSelection{family: tup.Family, probe: tup.Probe, backoffProbe: tup.backoffProbe})
-			if err != nil || r == nil || ep.addr != tc.targetAddr || ep.backoffProbe {
-				t.Fatalf("tryServer: %v, %v to %+v; want an ordinary exchange with the target at %s", r, err, ep, tc.targetAddr)
+			if (err == nil) != tc.answered || (r != nil) != tc.answered || ep.addr != tc.targetAddr || ep.backoffProbe {
+				t.Fatalf("tryServer: %v, %v to %+v; want an ordinary exchange with the target at %s, answered: %v", r, err, ep, tc.targetAddr, tc.answered)
 			}
 			if calls := udp.Calls(); len(calls) != 1 || calls[0].Addr != dial {
 				t.Fatalf("dialed %+v, want %s once", calls, dial)
 			}
 			if server.HoldsEndpointBackoffProbe(ownAddr, 0, core.TransportDo53, time.Now()) {
 				t.Error("the probe of the nameserver's own address, not sent, still holds its claim")
+			}
+			if !imr.FamilyTracker.IsSuspect(cache.FamilyV6) {
+				t.Fatal("IPv6 is no longer suspect; the check of its probe below would prove nothing")
 			}
 			if back := imr.FamilyTracker.ShouldProbe(cache.FamilyV6); back != tc.familyProbeBack {
 				t.Errorf("the IPv6 probe is due again: %v, want %v", back, tc.familyProbeBack)
