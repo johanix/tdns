@@ -29,6 +29,7 @@ type svcbEP struct {
 	kind   string
 	port   int    // 0: the port discovery asked on (udp at ".")
 	target string // the TargetName, "." replaced by the owner
+	dot    bool   // the TargetName is "."
 	prio   uint16
 	path   string // dohpath, for doh
 	hints  []net.IP
@@ -135,14 +136,40 @@ type svcbSignal struct {
 	offered int
 }
 
-// readSignal reads the SVCB records for owner in an answer. Records that
-// carry oots make an auth-style signal, read as tdns-imr reads it
-// (ootsEndpoints); records with alpn and no oots make a resolver-style one,
-// read by alpn (alpnEndpoints). An AliasMode record is returned for the
-// caller to follow; the ServiceMode records beside it do not count (RFC 9460
-// section 2.4.1). dohPath is where an oots doh with no dohpath goes.
+// maxCNAME bounds the CNAME chain readSignal follows in one answer.
+const maxCNAME = 8
+
+// canonical is the name owner's CNAME chain in answer ends at: owner itself
+// when the answer holds no CNAME for it.
+func canonical(answer []dns.RR, owner string) string {
+	for range maxCNAME {
+		next := ""
+		for _, rr := range answer {
+			if c, ok := rr.(*dns.CNAME); ok && core.EqualNames(c.Hdr.Name, owner) {
+				next = dns.Fqdn(c.Target)
+				break
+			}
+		}
+		if next == "" {
+			break
+		}
+		owner = next
+	}
+	return owner
+}
+
+// readSignal reads the SVCB records for owner in an answer, at the end of
+// owner's CNAME chain in it (canonical): SVCB has ordinary CNAME processing.
+// Usable records that carry oots with a token discovery acts on make an
+// auth-style signal, read as tdns-imr reads it (ootsEndpoints); usable
+// records with alpn make a resolver-style one, read by alpn (alpnEndpoints).
+// A record that is not usable counts for neither, and why is kept. An
+// AliasMode record is returned for the caller to follow; the ServiceMode
+// records beside it do not count (RFC 9460 section 2.4.1). dohPath is where
+// an oots doh with no dohpath goes.
 func readSignal(answer, extra []dns.RR, owner, dohPath string) svcbSignal {
 	s := svcbSignal{udp: -1}
+	owner = canonical(answer, owner)
 	var recs []svcbRecord
 	for _, rr := range answer {
 		sv, ok := rr.(*dns.SVCB)
@@ -159,13 +186,13 @@ func readSignal(answer, extra []dns.RR, owner, dohPath string) svcbSignal {
 		r, ign := readRecord(sv, extra, owner)
 		s.ignored = append(s.ignored, ign...)
 		recs = append(recs, r)
-		if r.oots != nil {
+		if r.usable && r.oots != nil && ootsKnown(r.oots) {
 			s.style = styleAuth
 		}
 	}
 	if s.style == "" {
 		for _, r := range recs {
-			if len(r.alpns) > 0 {
+			if r.usable && len(r.alpns) > 0 {
 				s.style = styleResolver
 			}
 		}
@@ -174,11 +201,19 @@ func readSignal(answer, extra []dns.RR, owner, dohPath string) svcbSignal {
 	switch s.style {
 	case styleAuth:
 		s.eps, s.udp, s.offered, ign = ootsEndpoints(recs, dohPath)
+		if s.eps == nil {
+			s.style = "" // no record survived: no signal, as for tdns-imr
+		}
 	case styleResolver:
 		s.eps, ign = alpnEndpoints(recs)
 	default:
 		for _, r := range recs {
-			if r.usable {
+			switch {
+			case !r.usable:
+			case r.oots != nil:
+				_, skipped := ootsWeights(r.oots)
+				ign = append(ign, skipped...)
+			default:
 				ign = append(ign, "no alpn")
 			}
 		}
@@ -223,7 +258,7 @@ func alpnEndpoints(recs []svcbRecord) (eps []svcbEP, ignored []string) {
 				p = defaultPort(kind)
 			}
 			eps = append(eps, svcbEP{kind: kind, port: p, target: r.target,
-				prio: r.sv.Priority, path: r.path, hints: r.hints,
+				dot: r.dot, prio: r.sv.Priority, path: r.path, hints: r.hints,
 				extra: r.extra, weight: -1})
 		}
 	}
@@ -237,7 +272,8 @@ func alpnEndpoints(recs []svcbRecord) (eps []svcbEP, ignored []string) {
 // combines them (ootsCombine). do53 is dropped from a record with a target or
 // a port, which it never carries. udp with no weight in the signal is at the
 // server's own address, on the port discovery asked on; its weight is then
-// the default, 100. tcp is never drawn (TransportPool).
+// the default, 100. tcp is never drawn (TransportPool). With no record left
+// to read, eps is nil: no signal.
 func ootsEndpoints(recs []svcbRecord, dohPath string) (eps []svcbEP, udp, offered int, ignored []string) {
 	var in []ootsRecord
 	for i, r := range recs {
@@ -260,8 +296,11 @@ func ootsEndpoints(recs []svcbRecord, dohPath string) (eps []svcbEP, udp, offere
 		in = append(in, ootsRecord{rec: i, raw: raw,
 			priority: r.sv.Priority, rdata: svcbRdata(r.sv)})
 	}
-	weights, from := ootsCombine(in)
 	udp = -1
+	if len(in) == 0 {
+		return nil, udp, 0, ignored
+	}
+	weights, from := ootsCombine(in)
 	if w, ok := weights[KindUDP]; ok {
 		udp = int(w)
 	}
@@ -273,7 +312,7 @@ func ootsEndpoints(recs []svcbRecord, dohPath string) (eps []svcbEP, udp, offere
 		if p == 0 && (!r.dot || isEncrypted(kind)) {
 			p = defaultPort(kind)
 		}
-		e := svcbEP{kind: kind, port: p, target: r.target,
+		e := svcbEP{kind: kind, port: p, target: r.target, dot: r.dot,
 			prio: r.sv.Priority, hints: r.hints, extra: r.extra, weight: w}
 		if kind == KindDoH {
 			e.path = r.path

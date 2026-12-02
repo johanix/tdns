@@ -18,6 +18,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -60,19 +61,28 @@ func isEncrypted(kind string) bool {
 // for udp and tcp (core.IsSignalToken). Others are skipped.
 func ootsToken(tok string) bool { return core.IsSignalToken(tok) }
 
-// ootsWeights reads an oots value: its tokens and their weights, a weight
-// above 100 read as 100, and the tokens it skipped. The codec keeps every
+// ootsWeights reads an oots value: its tokens, lowercased as tdns-imr
+// lowercases them (DoT is dot), and their weights, a weight above 100 read as
+// 100, and the tokens it skipped, as they were spelled. The codec keeps every
 // entry; leaving out the ones it does not act on is the consumer's job.
 func ootsWeights(v *dns.SVCBOots) (raw map[string]uint8, skipped []string) {
 	raw = map[string]uint8{}
 	for _, e := range v.Oots {
-		if !ootsToken(e.Proto) {
+		tok := strings.ToLower(e.Proto)
+		if !ootsToken(tok) {
 			skipped = append(skipped, "oots token "+strconv.Quote(e.Proto))
 			continue
 		}
-		raw[e.Proto] = min(e.Weight, 100)
+		raw[tok] = min(e.Weight, 100)
 	}
 	return raw, skipped
+}
+
+// ootsKnown says whether an oots value names a token discovery acts on: one
+// that names none is no signal, as tdns-imr has it.
+func ootsKnown(v *dns.SVCBOots) bool {
+	raw, _ := ootsWeights(v)
+	return len(raw) > 0
 }
 
 // ootsRecord is one ServiceMode record of an auth-style signal.

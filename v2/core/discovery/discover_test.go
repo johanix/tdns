@@ -24,12 +24,13 @@ import (
 // or clear, an rcode per name, and records per name. It counts the questions
 // it was asked.
 type fakeServer struct {
-	ra      bool
-	silent  bool
-	rcodes  map[string]int
-	answers map[string][]string
-	extra   map[string][]string
-	raw     map[string][]dns.RR // records built in code
+	ra        bool
+	silent    bool
+	truncated bool // sets TC on every answer; there is no TCP to retry on
+	rcodes    map[string]int
+	answers   map[string][]string
+	extra     map[string][]string
+	raw       map[string][]dns.RR // records built in code
 
 	mu    sync.Mutex
 	asked []string
@@ -71,6 +72,7 @@ func (f *fakeServer) start(t *testing.T, addr string) string {
 			}
 			r := new(dns.Msg).SetReply(m)
 			r.RecursionAvailable = f.ra
+			r.Truncated = f.truncated
 			if rc, ok := f.rcodes[q]; ok {
 				r.Rcode = rc
 			}
@@ -93,7 +95,18 @@ func (f *fakeServer) start(t *testing.T, addr string) string {
 			}
 			w.WriteMsg(r)
 		})}
-	go srv.ActivateAndServe()
+	// Wait for the server to start, so that cleanup never shuts down a
+	// server that has not started yet, which would leave it running.
+	started := make(chan struct{})
+	srv.NotifyStartedFunc = func() { close(started) }
+	failed := make(chan error, 1)
+	go func() { failed <- srv.ActivateAndServe() }()
+	select {
+	case <-started:
+	case err := <-failed:
+		pc.Close()
+		t.Fatalf("fake server on %s: %v", addr, err)
+	}
 	t.Cleanup(func() { srv.Shutdown() })
 	return pc.LocalAddr().String()
 }
@@ -652,5 +665,111 @@ func TestReportBreaksAfterTheType(t *testing.T) {
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
 		t.Errorf("report:\n%s\nwant:\n%s", strings.Join(lines, "\n"),
 			strings.Join(want, "\n"))
+	}
+}
+
+// A truncated UDP answer whose TCP retry fails is not used: its header still
+// gives the type, its records do not count (RFC 2181 section 9).
+func TestTruncatedAnswerIsNotUsed(t *testing.T) {
+	f := &fakeServer{ra: true, truncated: true, answers: map[string][]string{
+		"_dns.resolver.arpa.": {"_dns.resolver.arpa. 60 IN SVCB 1 . " +
+			"alpn=dot port=1"},
+	}}
+	d := mustDiscover(t, "127.0.0.1", f.target(t))
+	if d.Type != Resolver || d.Outcome != "no transport signal" ||
+		!strings.Contains(d.Asked[0], "truncated, and TCP failed") {
+		t.Errorf("discovery %+v", d)
+	}
+}
+
+// The family filter applies to each source of addresses before the next is
+// tried: an AAAA in the additional section does not hide an ipv4hint from
+// -4, and an ipv6hint does not stop the lookup.
+func TestFamilyFilterBeforeSource(t *testing.T) {
+	f := &fakeServer{ra: true, answers: map[string][]string{
+		"_dns.resolver.arpa.": {
+			"_dns.resolver.arpa. 60 IN SVCB 1 a.example.test. alpn=dot " +
+				"port=1 ipv4hint=127.0.0.1",
+			"_dns.resolver.arpa. 60 IN SVCB 2 b.example.test. alpn=dot " +
+				"port=2 ipv6hint=::1"},
+	}, extra: map[string][]string{
+		"_dns.resolver.arpa.": {"a.example.test. 60 IN AAAA ::1"},
+	}}
+	cfg := f.target(t)
+	cfg.Family = core.FamilyIPv4
+	cfg.DialTimeout = 300 * time.Millisecond
+	cfg.LookupIP = func(_ context.Context, name string) ([]net.IP, error) {
+		if name == "b.example.test." {
+			return []net.IP{net.ParseIP("::1"), net.ParseIP("127.0.0.2")}, nil
+		}
+		return nil, fmt.Errorf("no such name %s", name)
+	}
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if epsString(d) != "dot@127.0.0.1:1 dot@127.0.0.2:2" {
+		t.Errorf("endpoints %s, want dot at 127.0.0.1:1 and 127.0.0.2:2",
+			epsString(d))
+	}
+}
+
+// A resolver found by name is authenticated by that name, whatever the
+// TargetName, and that name is its DoH host (RFC 9461 sections 3 and 5, RFC
+// 9462 section 5); the TargetName only gives the addresses.
+func TestResolverByNameUsesItsNameForTLSAndDoH(t *testing.T) {
+	o := "_dns.dns.example.test."
+	f := &fakeServer{ra: true, answers: map[string][]string{
+		o: {o + " 60 IN SVCB 1 edge.example.test. alpn=h2 port=1 " +
+			"dohpath=/q{?dns} ipv4hint=127.0.0.1"},
+	}}
+	cfg := f.target(t)
+	cfg.ServerName = "dns.example.test"
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if d.JudgedBy != ByName || len(d.Endpoints) != 1 {
+		t.Fatalf("discovery %+v", d)
+	}
+	if e := d.Endpoints[0]; e.SNI != "dns.example.test" ||
+		e.HTTPHost != "dns.example.test" || e.Addr() != "127.0.0.1:1" {
+		t.Errorf("endpoint %+v", e)
+	}
+}
+
+// In a resolver's signal reached through an alias, a "." target is the name
+// the record was read at (RFC 9460 section 2.5.2), and its addresses are
+// looked up; the TLS name stays the resolver's. An auth server's "." target
+// stays the server itself, as tdns-imr reads it
+// (TestDiscoverServerNameWithAlias).
+func TestResolverAliasDotTargetIsLookedUp(t *testing.T) {
+	o := "_dns.dns.example.test."
+	f := &fakeServer{ra: true, answers: map[string][]string{
+		o:                   {o + " 60 IN SVCB 0 svc.example.test."},
+		"svc.example.test.": {"svc.example.test. 60 IN SVCB 1 . alpn=dot port=3"},
+	}}
+	cfg := f.target(t)
+	cfg.ServerName = "dns.example.test"
+	cfg.DialTimeout = 300 * time.Millisecond
+	cfg.LookupIP = func(_ context.Context, name string) ([]net.IP, error) {
+		if name == "svc.example.test." {
+			return []net.IP{net.ParseIP("127.0.0.3")}, nil
+		}
+		return nil, fmt.Errorf("no such name %s", name)
+	}
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if epsString(d) != "dot@127.0.0.3:3" || d.Endpoints[0].SNI != "dns.example.test" {
+		t.Errorf("discovery %s %+v", epsString(d), d.Endpoints)
+	}
+}
+
+// An oots record that names no token discovery acts on is no signal, as for
+// tdns-imr: the target stays with udp, and the report says what was skipped.
+func TestUnknownOnlyOOTSIsNoSignal(t *testing.T) {
+	o := "_dns.ns1.example.test."
+	f := &fakeServer{answers: map[string][]string{
+		o: {o + ` 60 IN SVCB 1 . oots="future:50"`}}}
+	cfg := f.target(t)
+	cfg.ServerName = "ns1.example.test"
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if d.UDPOnly || d.Outcome != "no transport signal" ||
+		d.Asked[0] != "asked "+o+" SVCB: no usable SVCB" ||
+		strings.Join(d.Ignored, ",") != `oots token "future"` {
+		t.Errorf("discovery %+v", d)
 	}
 }

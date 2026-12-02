@@ -272,3 +272,71 @@ func TestOOTSDoHWithoutDohpath(t *testing.T) {
 		t.Errorf("alpn h2 without dohpath used: %+v", s.eps)
 	}
 }
+
+// SVCB has ordinary CNAME processing: the records at the end of the chain
+// are the signal.
+func TestReadSignalFollowsCNAME(t *testing.T) {
+	answer := rrs(t,
+		"_dns.r.example. 60 IN CNAME _dns.mid.example.",
+		"_dns.mid.example. 60 IN CNAME _dns.edge.example.",
+		"_dns.edge.example. 60 IN SVCB 1 dot.example. alpn=dot",
+	)
+	s := readSignal(answer, nil, "_dns.r.example.", "")
+	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].target != "dot.example." {
+		t.Errorf("signal %+v", s)
+	}
+}
+
+// A record that is not usable does not decide the style: an oots record with
+// a mandatory key it cannot honour leaves the resolver-style record beside it
+// to be used, and why it was skipped is kept.
+func TestUnusableRecordDoesNotDecideStyle(t *testing.T) {
+	o := "_dns.resolver.arpa."
+	answer := rrs(t,
+		o+` 60 IN SVCB 1 a.example. oots="dot:50" mandatory=key65000 key65000=x`,
+		o+" 60 IN SVCB 2 b.example. alpn=dot",
+	)
+	s := readSignal(answer, nil, o, "")
+	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].target != "b.example." ||
+		!strings.Contains(strings.Join(s.ignored, ","), "mandatory key65000") {
+		t.Errorf("signal %+v", s)
+	}
+}
+
+// oots tokens are read lowercased, as tdns-imr reads them; a skipped one is
+// named as it was spelled.
+func TestOOTSTokensLowercased(t *testing.T) {
+	raw, skipped := ootsWeights(&dns.SVCBOots{Oots: []dns.SVCBOotsEntry{
+		{Proto: "DoT", Weight: 30}, {Proto: "UDP", Weight: 70},
+		{Proto: "Future", Weight: 5},
+	}})
+	if fmt.Sprint(raw) != "map[dot:30 udp:70]" ||
+		strings.Join(skipped, ",") != `oots token "Future"` {
+		t.Errorf("raw %v, skipped %v", raw, skipped)
+	}
+}
+
+// A transport at several addresses keeps its part of the whole: with
+// udp:1,dot:2 udp may have 1% at most, at three addresses as at one.
+func TestShareKeepsTransportTotals(t *testing.T) {
+	ip := func(s string) net.IP { return net.ParseIP(s) }
+	d := &run{res: &Result{Addrs: []net.IP{ip("192.0.2.1")}, Endpoints: []Endpoint{
+		{Transport: KindUDP, IP: ip("192.0.2.1"), Weight: 1},
+		{Transport: KindUDP, IP: ip("192.0.2.2"), Weight: 1},
+		{Transport: KindUDP, IP: ip("192.0.2.3"), Weight: 1},
+		{Transport: KindDoT, IP: ip("192.0.2.4"), Weight: 2},
+	}}}
+	d.shareOOTS(svcbSignal{udp: 1, offered: 1})
+	pool := ootsShares(map[string]uint8{KindDoT: 2}, 1)
+	sum := map[string]int{}
+	for _, e := range d.res.Endpoints {
+		sum[e.Transport] += e.Share
+	}
+	if len(d.res.Endpoints) != 4 ||
+		sum[KindUDP]*pool[KindDoT] != sum[KindDoT]*pool[KindUDP] {
+		t.Errorf("shares %v, want them in the ratio of %v", sum, pool)
+	}
+	if pct := d.res.Percent(); pct[0]+pct[1]+pct[2] > 1 {
+		t.Errorf("udp has %v%%, above its 1%%", pct[:3])
+	}
+}

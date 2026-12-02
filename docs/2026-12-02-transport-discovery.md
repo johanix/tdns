@@ -54,7 +54,9 @@ for _, e := range res.Usable() { ... }  // the endpoints, with shares
 
 1. The first question is a guess: `_dns.<name> SVCB` for a target with a
    name (a hostname, or `Config.ServerName`), else `_dns.resolver.arpa.
-   SVCB`. RD set, UDP, then TCP if truncated or unanswered.
+   SVCB`. RD set, UDP, then TCP if truncated or unanswered. A truncated
+   answer that TCP does not replace gives its header only: its records
+   are not used.
 2. The RA bit of the response, whatever its rcode, gives the type: set, a
    resolver; clear, an auth server. A resolver-style answer to
    `_dns.resolver.arpa.` proves a resolver whatever RA says (Quad9 answers
@@ -75,13 +77,30 @@ for _, e := range res.Usable() { ... }  // the endpoints, with shares
 
 **SVCB to endpoints.** Resolver-style: alpn `dot`, `doq`, and `h2` only
 with a `dohpath`; `port`, hints, `dohpath`; h3 and unknown alpns left
-out. Auth-style: the oots tokens udp, tcp, dot, doq, doh (do53 as udp and
-tcp, dropped from a record with a target or port), records combined by
-imr's tie-break, a doh without `dohpath` posted to `/dns-query` as imr
-does. Both: a mandatory key not understood, or not present, skips the
-record; AliasMode is followed once. Addresses come from the additional
-section, then the hints, then a lookup, never for resolver.arpa; the
-target's own address wins when offered.
+out. Auth-style: the oots tokens udp, tcp, dot, doq, doh, read
+lowercased as imr reads them (do53 as udp and tcp, dropped from a record
+with a target or port), records combined by imr's tie-break, a doh
+without `dohpath` posted to `/dns-query` as imr does. An oots value that
+names none of those tokens is no signal, as for imr. Both: a mandatory
+key not understood, or not present, makes the record unusable, and an
+unusable record does not decide the style; a CNAME chain in the answer
+is followed; AliasMode is followed once.
+
+Addresses come from the additional section, then the hints, then a
+lookup, each filtered by family before the next is tried; never a lookup
+for resolver.arpa; the target's own address wins when offered. A "."
+target is the server itself in an auth-style signal, alias or not, as imr
+reads it, and in a resolver-style signal read at the name asked about. In
+a resolver-style signal reached through an alias or a CNAME it is the
+name the record was read at (RFC 9460 section 2.5.2), and that name's
+addresses are looked up.
+
+TLS name and DoH host: a resolver found by name is authenticated by that
+name whatever the TargetName (RFC 9462 section 5), and that name is its
+SNI and its DoH host (RFC 9461 sections 3 and 5). A resolver found
+through resolver.arpa gets the TargetName as SNI and its own address as
+the DoH host (RFC 9462 section 6.3). An auth server's endpoint gets the
+TargetName, or the server's name for ".".
 
 **The verdict** (RFC 9462), from a handshake that is not a query:
 verified (chain verifies, and the certificate names the resolver's
@@ -94,7 +113,10 @@ unverified. `Endpoint.Leaf` keeps the certificate the verdict was made on.
 each encrypted transport with a weight above 1 is in the pool with its
 weight; udp has what is left of 100, capped so that its share is no more
 than its own weight; tcp is never drawn; with `encryptedOnly` (imr's
-privacy) only the encrypted transports are in it.
+privacy) only the encrypted transports are in it. A transport at several
+addresses splits its part evenly among them without changing its part of
+the whole: the weights are scaled by the least common multiple of the
+address counts, so nothing is rounded.
 
 | Signal | udp | Encrypted |
 |--------|-----|-----------|
@@ -155,7 +177,12 @@ zone transfers. The long form is in `guide/app-dog.md`.
   merges: it keeps its weighted round-robin and its endpoints, and
   replaces `discover.go`, `oots.go` and the share half of `targets.go`
   with calls to `Discover`, passing `--privacy` as `Prepare` and
-  `--max-qps` as `Pace`.
+  `--max-qps` as `Pace`. After review the package reads some answers
+  differently from tdns-traffic #15: a truncated answer TCP does not
+  replace, CNAMEs, unusable records, unknown-only oots values, oots token
+  case, the family filter, "." after an alias in a resolver's signal, a
+  resolver's TLS name and DoH host when found by name, and shares split
+  over addresses (section 3). The switch picks these up with the package.
 - **The record combining has two copies.** imr's
   `combineOOTSEndpoints` and the package's `ootsCombine` apply the same
   tie-break; imr's also handles TLSA, validated targets and ALPN-only
@@ -174,7 +201,11 @@ right one, a contradicting style, NOTAUTH/REFUSED to the system
 resolver, PTR naming, no answer, a malformed answer, udp only, no usable
 transport, AliasMode, a target without an address, the report's line
 breaks). New: the pool table above, the verdict against `Config.RootCAs`
-with a real handshake, the hooks, and core's DoH path and Host.
+with a real handshake, the hooks, and core's DoH path and Host. After
+review, a test per finding: truncation, the family filter, the TLS name
+and DoH host of a resolver found by name, "." after an alias, an
+unknown-only oots value, CNAMEs, an unusable record, token case, and the
+shares split over addresses. Each fails on the code before the fix.
 
 Live, against a tdns-imr running #1238 on a non-standard port, with its
 test-CA certificates: see the PR.

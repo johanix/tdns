@@ -88,8 +88,10 @@ func runDiscover(ctx context.Context, options map[string]string, sendQuery bool)
 		StrictFlag: "+ddrstrict",
 		NoNameHint: "give @server by name",
 	}
+	// +time= bounds each answer and each verdict handshake alike.
 	if n, err := strconv.Atoi(options["timeout"]); err == nil && n > 0 {
 		cfg.Timeout = time.Duration(n) * time.Second
+		cfg.DialTimeout = cfg.Timeout
 	}
 	// +cafile= gives the roots a resolver's endpoints are verified against
 	// for the verdict. The query's own connection is then pinned to what

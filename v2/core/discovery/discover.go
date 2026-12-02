@@ -7,6 +7,7 @@ package discovery
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -122,12 +123,14 @@ type Endpoint struct {
 	Transport string
 	IP        net.IP
 	Port      int
-	// SNI is the TLS name to send and check, "" for the address. Never
+	// SNI is the TLS name to send and check, "" for the address. For a
+	// resolver found by name it is that name, whatever the TargetName (RFC
+	// 9461 section 3, RFC 9462 section 5); otherwise the TargetName. Never
 	// resolver.arpa, nor a _dns owner name (RFC 9462 section 6.3).
 	SNI string
 	// HTTPHost is the host of the DoH URI: the resolver's own address for
 	// an endpoint found through resolver.arpa (RFC 9462 section 6.3), else
-	// SNI.
+	// SNI (RFC 9461 section 5).
 	HTTPHost string
 	// DoHPath is the dohpath URI template, for doh.
 	DoHPath string
@@ -361,12 +364,18 @@ func (c Config) lookupPTR(ctx context.Context, d *run, ip net.IP) string {
 	return ""
 }
 
+// errTruncated is the error of a truncated UDP response whose TCP retry
+// failed: its header can be read, its records are not used (RFC 2181 section
+// 9).
+var errTruncated = errors.New("truncated, and TCP failed")
+
 // query asks server for qname of qtype with RD set, over UDP, and over TCP
 // when the answer is truncated or none comes. Each try is paced
 // (Config.Pace). Any rcode is an answer. A response that does not unpack in
 // full (a malformed SvcParam fails the whole message) still has its header,
 // and is returned with the error: the RA bit and the rcode can be read off
-// it. Only no response at all leaves r nil.
+// it. So is a truncated one whose TCP retry failed, with errTruncated. Only
+// no response at all leaves r nil.
 func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*dns.Msg, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(qname, qtype) // sets RD
@@ -397,7 +406,7 @@ func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*d
 	case r2 != nil && r2.Response && r2.Id == m.Id:
 		return r2, err2
 	case err == nil:
-		return r, nil // truncated, and TCP failed: what UDP gave
+		return r, fmt.Errorf("%w: %v", errTruncated, err2)
 	}
 	return nil, err
 }
@@ -408,8 +417,9 @@ func (d *run) svcbQuery(ctx context.Context, server, qname string) (*dns.Msg, er
 }
 
 // reply is what came of one question: the rcode of the last response (-1 for
-// none, -2 for one that did not unpack), an AliasMode record followed, and
-// the signal read from it.
+// none, -2 for one that did not unpack, -3 for one truncated over UDP that
+// TCP did not replace), an AliasMode record followed, and the signal read
+// from it.
 type reply struct {
 	qname string // as asked
 	owner string // whose records were read: qname, or the alias target
@@ -421,6 +431,7 @@ type reply struct {
 const (
 	rcodeNoAnswer  = -1
 	rcodeMalformed = -2
+	rcodeTruncated = -3
 )
 
 // matches says whether the reply is a signal whose style agrees with the
@@ -456,6 +467,8 @@ func (d *run) describe(r reply) string {
 		return "no answer"
 	case r.rcode == rcodeMalformed:
 		return "malformed answer: " + r.err.Error()
+	case r.rcode == rcodeTruncated:
+		return r.err.Error()
 	case r.rcode != dns.RcodeSuccess:
 		if s, ok := dns.RcodeToString[r.rcode]; ok {
 			return s
@@ -468,6 +481,8 @@ func (d *run) describe(r reply) string {
 			"; not followed"
 	case r.sig.records == 0:
 		return "no SVCB"
+	case r.sig.style == "" && len(r.sig.ignored) > 0:
+		return "no usable SVCB"
 	case r.sig.style == "":
 		return "SVCB without alpn or oots"
 	case r.matches(d.res.Type):
@@ -525,6 +540,8 @@ func (rep *reply) take(r *dns.Msg, err error, dohPath string) {
 	switch {
 	case r == nil:
 		rep.rcode, rep.err = rcodeNoAnswer, err
+	case errors.Is(err, errTruncated):
+		rep.rcode, rep.err = rcodeTruncated, err
 	case err != nil:
 		rep.rcode, rep.err = rcodeMalformed, err
 	default:
@@ -538,12 +555,13 @@ func (rep *reply) take(r *dns.Msg, err error, dohPath string) {
 // settle takes the answer to the right question: a signal that matches the
 // type is used. Otherwise an auth server that said NOTAUTH or REFUSED has the
 // system resolver asked the same question, and failing that, the target stays
-// with udp.
+// with udp, with what the answer held that was not used.
 func (d *run) settle(ctx context.Context, got reply) {
 	if got.matches(d.res.Type) {
 		d.use(ctx, got)
 		return
 	}
+	d.res.Ignored = dedup(append(d.res.Ignored, got.sig.ignored...))
 	if d.res.Type == Auth && (got.rcode == dns.RcodeNotAuth ||
 		got.rcode == dns.RcodeRefused) {
 		res := d.cfg.systemResolver()
@@ -583,7 +601,15 @@ func (d *run) use(ctx context.Context, got reply) {
 		}
 	}
 	res.Ignored = append(res.Ignored, got.sig.ignored...)
-	owner := got.owner
+	family := func(ips []net.IP) []net.IP {
+		var ok []net.IP
+		for _, ip := range ips {
+			if d.cfg.familyOK(ip) {
+				ok = append(ok, ip)
+			}
+		}
+		return ok
+	}
 	for _, ep := range got.sig.eps {
 		if ep.target == "" {
 			// udp the signal does not name: the server itself.
@@ -591,23 +617,26 @@ func (d *run) use(ctx context.Context, got reply) {
 				IP: res.Addrs[0], Port: d.cfg.port(), Weight: -1})
 			continue
 		}
-		cands := ep.extra
-		if len(cands) == 0 {
-			cands = ep.hints
+		// A "." target stands for the target itself in an auth server's
+		// signal, as tdns-imr reads it, an AliasMode record followed or not;
+		// and in a resolver's signal read at the name asked about. In a
+		// resolver's signal reached through an alias or a CNAME it is the
+		// name the record was read at (RFC 9460 section 2.5.2), which has
+		// addresses of its own. Never ask A or AAAA for resolver.arpa (RFC
+		// 9462 section 4), nor for what stands for the target itself.
+		self := ep.dot && (got.sig.style == styleAuth ||
+			core.EqualNames(ep.target, got.qname))
+		named := !self && !dns.IsSubDomain(resolverArpa, ep.target)
+		// The addresses of the family asked for: from the additional
+		// section, else from the hints, else, for a named target, looked
+		// up.
+		ok := family(ep.extra)
+		if len(ok) == 0 {
+			ok = family(ep.hints)
 		}
-		// Never ask A or AAAA for resolver.arpa (RFC 9462 section 4), nor
-		// for the _dns owner a "." target stands for: those stand for the
-		// target itself.
-		named := !core.EqualNames(ep.target, owner) &&
-			!dns.IsSubDomain(resolverArpa, ep.target)
-		if len(cands) == 0 && named {
-			cands, _ = d.cfg.lookupIP(ctx, ep.target)
-		}
-		var ok []net.IP
-		for _, ip := range cands {
-			if d.cfg.familyOK(ip) {
-				ok = append(ok, ip)
-			}
+		if len(ok) == 0 && named {
+			ips, _ := d.cfg.lookupIP(ctx, ep.target)
+			ok = family(ips)
 		}
 		if len(ok) == 0 && named {
 			// The service is at its target's addresses: with none, of the
@@ -618,9 +647,12 @@ func (d *run) use(ctx context.Context, got reply) {
 			continue
 		}
 		// TLS sends and checks the target name, never resolver.arpa (RFC
-		// 9462 section 6.3), nor a _dns owner name.
+		// 9462 section 6.3), nor a _dns owner name. A resolver found by
+		// name is authenticated by that name whatever the TargetName (RFC
+		// 9462 section 5), and that name is its DoH host too (RFC 9461
+		// sections 3 and 5).
 		sni := strings.TrimSuffix(ep.target, ".")
-		if !named {
+		if !named || (res.Type == Resolver && !ddr) {
 			sni = res.Name
 		}
 		httpHost := sni
@@ -684,8 +716,10 @@ func chooseAddrs(candidates, own []net.IP) []net.IP {
 // shareOOTS gives the endpoints of an auth-style signal their shares,
 // TransportPool's over the transports that have an endpoint here: one with
 // no address of the family asked for is left out, as if the signal did not
-// name it. A transport at several addresses shares its part among them.
-// Endpoints with no share are dropped. With no encrypted transport in the
+// name it. A transport at several addresses shares its part among them
+// evenly, and keeps its part of the whole: each transport's weight is scaled
+// by the least common multiple of the address counts, so no share is
+// rounded. Endpoints with no share are dropped. With no encrypted transport in the
 // pool, udp has it all; if the signal offered some and none is usable, the
 // target stays with udp.
 func (d *run) shareOOTS(sig svcbSignal) {
@@ -714,14 +748,28 @@ func (d *run) shareOOTS(sig svcbSignal) {
 			n[KindUDP] = 1
 		}
 	}
+	scale := 1
+	for t, w := range pool {
+		if w > 0 && n[t] > 0 {
+			scale = lcm(scale, n[t])
+		}
+	}
 	var kept []Endpoint
 	for _, e := range res.Endpoints {
 		if w := pool[e.Transport]; w > 0 {
-			e.Share = max(w/n[e.Transport], 1)
+			e.Share = w * (scale / n[e.Transport])
 			kept = append(kept, e)
 		}
 	}
 	res.Endpoints = kept
+}
+
+func lcm(a, b int) int {
+	x, y := a, b
+	for y != 0 {
+		x, y = y, x%y
+	}
+	return a / x * b
 }
 
 // Usable returns the endpoints queries may go to: all of them, or with
