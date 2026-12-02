@@ -196,23 +196,9 @@ func (rrcache *RRsetCacheT) SetUnless(qname string, qtype uint16, crrset *Cached
 	return rrcache.set(qname, qtype, crrset, keep)
 }
 
-// set is Set, and SetUnless when keep is not nil.
-func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset, keep func(stored CachedRRset) bool) bool {
-	lookupKey := rrsetKey(qname, qtype)
-	if rrcache.Debug {
-		rrcache.DebugLog().Printf("rrcache: Adding key %s (%s) to cache", lookupKey, dns.TypeToString[qtype])
-	}
-
-	if crrset == nil {
-		rrcache.Logger.Printf("RRsetCache:Set: nil crrset for key %s - ignored", lookupKey)
-		return false
-	}
-
-	// Evict oldest entry if cache exceeds max size (and this is a new key)
-	if !rrcache.RRsets.Has(lookupKey) && rrcache.RRsets.Count() >= rrsetCacheMaxEntries {
-		rrcache.evictOldestRRset()
-	}
-
+// setLifetime gives crrset, about to be stored for <qname, qtype>, the
+// lifetime it is stored with: its Ttl and its Expiration.
+func (rrcache *RRsetCacheT) setLifetime(qname string, qtype uint16, crrset *CachedRRset) {
 	// cache-min-ttl / cache-max-ttl, for data learned from the network. The
 	// lifetime decided here is also the TTL every client is served, so this is
 	// the one place the limits need to be applied.
@@ -240,6 +226,26 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 			}
 		}
 	}
+}
+
+// set is Set, and SetUnless when keep is not nil.
+func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset, keep func(stored CachedRRset) bool) bool {
+	lookupKey := rrsetKey(qname, qtype)
+	if rrcache.Debug {
+		rrcache.DebugLog().Printf("rrcache: Adding key %s (%s) to cache", lookupKey, dns.TypeToString[qtype])
+	}
+
+	if crrset == nil {
+		rrcache.Logger.Printf("RRsetCache:Set: nil crrset for key %s - ignored", lookupKey)
+		return false
+	}
+
+	// Evict oldest entry if cache exceeds max size (and this is a new key)
+	if !rrcache.RRsets.Has(lookupKey) && rrcache.RRsets.Count() >= rrsetCacheMaxEntries {
+		rrcache.evictOldestRRset()
+	}
+
+	rrcache.setLifetime(qname, qtype, crrset)
 
 	// keep (SetUnless) decides first: an entry it says must stay is left as it
 	// is. Otherwise, storing the entry that is cached again -- the same RRset,
@@ -262,6 +268,40 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 	})
 	if stored {
 		crrset.Ttl, crrset.Expiration = result.Ttl, result.Expiration
+	}
+	return stored
+}
+
+// replace stores crrset for <qname, qtype> in place of read, the entry a Get
+// returned there (nil if none), and only while that entry is still the one
+// cached: the same records, the same expiry and the same state, as SetVerdict
+// checks; or, when there was none, while there is none. Deciding and writing
+// are one step, under the lock the write takes. An entry another writer
+// stored, changed or removed since the Get is newer than whatever crrset was
+// decided from, and is left as it is. In that same write, crrset keeps the
+// expiry of the entry it replaces when that is earlier: a re-store never
+// extends an entry's life (see set), whatever RRset crrset now holds. It
+// reports whether crrset was stored.
+func (rrcache *RRsetCacheT) replace(qname string, qtype uint16, crrset *CachedRRset, read *CachedRRset) bool {
+	if read == nil {
+		return rrcache.SetUnless(qname, qtype, crrset, func(CachedRRset) bool { return true })
+	}
+	if crrset == nil {
+		return false
+	}
+	rrcache.setLifetime(qname, qtype, crrset)
+	entry := *crrset
+	stored := rrcache.RRsets.UpdateIf(rrsetKey(qname, qtype), func(stored CachedRRset) (CachedRRset, bool) {
+		if stored.RRset != read.RRset || !stored.Expiration.Equal(read.Expiration) || stored.State != read.State {
+			return stored, false
+		}
+		if stored.Expiration.Before(entry.Expiration) {
+			entry.Ttl, entry.Expiration = stored.Ttl, stored.Expiration
+		}
+		return entry, true
+	})
+	if stored {
+		crrset.Ttl, crrset.Expiration = entry.Ttl, entry.Expiration
 	}
 	return stored
 }
@@ -1211,6 +1251,10 @@ func (rrcache *RRsetCacheT) ClearNSRevalidation(zone string) {
 	delete(rrcache.nsRevalidateInFlight, core.CanonicalizeName(zone))
 }
 
+// markRRsetBogusReadHook, when set, runs in markRRsetBogus after it has read
+// the cached entry and before it writes: tests store another entry there.
+var markRRsetBogusReadHook func()
+
 func (rrcache *RRsetCacheT) MarkRRsetBogus(qname string, qtype uint16, rrset *core.RRset, dnssecOK bool) (uint16, string) {
 	return rrcache.markRRsetBogus(qname, qtype, rrset, dnssecOK, 0, "")
 }
@@ -1252,17 +1296,19 @@ func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *co
 			}
 		}
 	}
-	var cached *CachedRRset
-	var keepExpiry time.Time
-	if cached = rrcache.Get(qname, qtype); cached == nil {
-		cached = &CachedRRset{
-			Name:    qname,
-			RRtype:  qtype,
-			Rcode:   uint8(dns.RcodeSuccess),
-			Context: ContextAnswer,
-		}
-	} else {
-		keepExpiry = cached.Expiration
+	read := rrcache.Get(qname, qtype)
+	cached := &CachedRRset{
+		Name:    qname,
+		RRtype:  qtype,
+		Rcode:   uint8(dns.RcodeSuccess),
+		Context: ContextAnswer,
+	}
+	if read != nil {
+		c := *read
+		cached = &c
+	}
+	if markRRsetBogusReadHook != nil {
+		markRRsetBogusReadHook()
 	}
 	cached.State = ValidationStateBogus
 	if edeCode != 0 {
@@ -1272,17 +1318,18 @@ func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *co
 	if rrset != nil {
 		cached.RRset = rrset.Clone()
 	}
-	rrcache.Set(qname, qtype, cached)
-	// Marking an entry bogus must not extend its life. Set recomputes the
-	// expiry from the TTLs, so a stale DNSKEY RRset re-marked on every failed
-	// validation was never let go: a child that had re-keyed kept being
-	// checked against its old keys for as long as anything kept asking (#694).
-	if !keepExpiry.IsZero() {
-		key := rrsetKey(qname, qtype)
-		if stored, ok := rrcache.RRsets.Get(key); ok && stored.Expiration.After(keepExpiry) {
-			stored.Expiration = keepExpiry
-			rrcache.RRsets.Set(key, stored)
-		}
+	// One conditional write (replace, #1235): the entry is marked only while
+	// it is still the one read, so an entry another writer stored in between
+	// is never put back to the older copy marked Bogus. In the same write it
+	// keeps the expiry it had, when that is earlier than the one its TTLs
+	// would give it now. Marking an entry bogus must not extend its
+	// life: Set recomputes the expiry from the TTLs, so a stale DNSKEY RRset
+	// re-marked on every failed validation was never let go, and a child that
+	// had re-keyed kept being checked against its old keys for as long as
+	// anything kept asking (#694).
+	if !rrcache.replace(qname, qtype, cached, read) && rrcache.Debug {
+		rrcache.DebugLog().Printf("RRsetCache: %s %s changed since it was read; not marked bogus",
+			qname, dns.TypeToString[qtype])
 	}
 	return edeCode, edeText
 }
