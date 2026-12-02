@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"net"
 	"sort"
-	"strings"
 
+	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
 
@@ -108,7 +108,7 @@ func readRecord(sv *dns.SVCB, extra []dns.RR, owner string) (svcbRecord, []strin
 		r.dot, r.target = true, dns.Fqdn(owner)
 	}
 	for _, x := range extra {
-		if !strings.EqualFold(x.Header().Name, r.target) {
+		if !core.EqualNames(x.Header().Name, r.target) {
 			continue
 		}
 		switch a := x.(type) {
@@ -146,7 +146,7 @@ func readSignal(answer, extra []dns.RR, owner, dohPath string) svcbSignal {
 	var recs []svcbRecord
 	for _, rr := range answer {
 		sv, ok := rr.(*dns.SVCB)
-		if !ok || !strings.EqualFold(sv.Hdr.Name, owner) {
+		if !ok || !core.EqualNames(sv.Hdr.Name, owner) {
 			continue
 		}
 		if sv.Priority == 0 {

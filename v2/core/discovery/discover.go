@@ -262,7 +262,7 @@ func Discover(ctx context.Context, target string, cfg Config) (*Result, error) {
 			right = "_dns." + dns.Fqdn(res.Name)
 		}
 	}
-	if strings.EqualFold(right, first) {
+	if core.EqualNames(right, first) {
 		d.settle(ctx, got)
 		return res, nil
 	}
@@ -513,7 +513,7 @@ func (d *run) read(ctx context.Context, server, qname, via string, r *dns.Msg, e
 // question or second.
 func (d *run) proveResolver(server string, rep reply) {
 	if server != d.res.Server || d.res.Type == Resolver ||
-		!strings.EqualFold(rep.qname, "_dns."+resolverArpa) ||
+		!core.EqualNames(rep.qname, "_dns."+resolverArpa) ||
 		!rep.matches(Resolver) {
 		return
 	}
@@ -598,7 +598,7 @@ func (d *run) use(ctx context.Context, got reply) {
 		// Never ask A or AAAA for resolver.arpa (RFC 9462 section 4), nor
 		// for the _dns owner a "." target stands for: those stand for the
 		// target itself.
-		named := !strings.EqualFold(ep.target, owner) &&
+		named := !core.EqualNames(ep.target, owner) &&
 			!dns.IsSubDomain(resolverArpa, ep.target)
 		if len(cands) == 0 && named {
 			cands, _ = d.cfg.lookupIP(ctx, ep.target)
