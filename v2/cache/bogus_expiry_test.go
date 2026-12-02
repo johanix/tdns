@@ -176,7 +176,7 @@ func TestMarkRRsetBogusWritesOnlyOverTheEntryJudged(t *testing.T) {
 		{
 			name: "judged secure",
 			meanwhile: func(rrcache *RRsetCacheT) {
-				if !rrcache.SetVerdict(rrcache.Peek(zone, dns.TypeDNSKEY), ValidationStateSecure, 0, "") {
+				if !rrcache.SetVerdict(rrcache.Peek(zone, dns.TypeDNSKEY), ValidationStateSecure, 0, "", false) {
 					t.Fatal("SetVerdict did not store the verdict")
 				}
 			},
@@ -375,7 +375,7 @@ func TestAVerdictOnAnEntryWithoutRecordsLandsOnlyWhileItIsUnchanged(t *testing.T
 			rrcache.MarkRRsetBogus(qname, dns.TypeA, nil, judged, true)
 		}, ValidationStateBogus},
 		{"SetVerdict", func(rrcache *RRsetCacheT, judged *CachedRRset) {
-			rrcache.SetVerdict(judged, ValidationStateIndeterminate, 0, "")
+			rrcache.SetVerdict(judged, ValidationStateIndeterminate, 0, "", false)
 		}, ValidationStateIndeterminate},
 	}
 	type change struct {

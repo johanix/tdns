@@ -133,7 +133,7 @@ func TestABogusEntryLivesForBogusTTL(t *testing.T) {
 	SetBogusTTL(0)
 	SetTTLLimits(TTLLimits{})
 	judged := store(ValidationStateIndeterminate)
-	if !rrcache.SetVerdict(judged, ValidationStateBogus, dns.ExtendedErrorCodeDNSKEYMissing, "") {
+	if !rrcache.SetVerdict(judged, ValidationStateBogus, dns.ExtendedErrorCodeDNSKEYMissing, "", false) {
 		t.Fatal("SetVerdict: not stored")
 	}
 	if got := rrcache.Peek(secWWW, dns.TypeA); !near(got.Expiration, at(DefaultBogusTTL), 2*time.Second) {

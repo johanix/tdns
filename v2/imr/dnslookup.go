@@ -4083,10 +4083,11 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 
 	vstate := cache.ValidationStateNone
 	negRcode := uint8(r.MsgHdr.Rcode)
+	signerKeysBogus := false
 	if !skipDNSKEYValidation && len(negAuthority) > 0 {
 		var verdict cache.DenialVerdict
 		verdict, err = imr.Cache.ValidateDenial(context.WithoutCancel(ctx), qname, qtype, negRcode, negAuthority)
-		vstate, negRcode = verdict.State, verdict.Rcode
+		vstate, negRcode, signerKeysBogus = verdict.State, verdict.Rcode, verdict.SignerKeysBogus
 		// An NSEC3 proof over the iteration limit is served, Insecure, with
 		// EDE 27 beside it (RFC 9276).
 		if verdict.EDECode != 0 {
@@ -4194,17 +4195,18 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 	}
 
 	imr.Cache.Set(qname, qtype, &cache.CachedRRset{
-		Name:          qname,
-		RRtype:        qtype,
-		Rcode:         cachedRcode,
-		RRset:         soarrset,
-		NegAuthority:  negAuthority,
-		CompactDenial: compactDenial,
-		Context:       negContext,
-		State:         vstate,
-		EDECode:       edeCode,
-		EDEText:       edeText,
-		Transport:     transport,
+		Name:            qname,
+		RRtype:          qtype,
+		Rcode:           cachedRcode,
+		RRset:           soarrset,
+		NegAuthority:    negAuthority,
+		CompactDenial:   compactDenial,
+		Context:         negContext,
+		State:           vstate,
+		EDECode:         edeCode,
+		EDEText:         edeText,
+		SignerKeysBogus: vstate == cache.ValidationStateBogus && signerKeysBogus,
+		Transport:       transport,
 	})
 
 	return negContext, int(cachedRcode), true

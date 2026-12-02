@@ -333,6 +333,42 @@ func TestADenialThroughKeysThatFailIsServedToACDClientAfterItsSOA(t *testing.T) 
 	}
 }
 
+// A denial cached Bogus because its signer's keys fail is stored saying so
+// (CachedRRset.SignerKeysBogus): when it is taken, and when a denial held
+// Indeterminate is validated again as it is served (revalidateDenial), on
+// the entry and on the copy that is served. Neither said so: handleNegative
+// stored the denial without it, and the new verdict of a revalidation was
+// stored with it cleared.
+func TestADenialThroughKeysThatFailIsCachedSayingWhoseKeysFailed(t *testing.T) {
+	const nx, alias = "nx." + fwdSecKid, "alias." + fwdSecParent
+	parent, ksk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecKid)
+	ds := newFwdSecKey(t, fwdSecKid).dnskey.ToDS(dns.SHA256) // matches no key of kid
+	imr := kidImr(t, false, parent, kidDenialAnswers(t, parent, ksk, ds, false, nx, alias))
+	if m := askKidCD(t, imr, nx, dns.TypeA, false); m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSKEYMissing {
+		t.Fatalf("rcode %s, EDE %d; want SERVFAIL, EDE 9", dns.RcodeToString[m.Rcode], edeOf(m))
+	}
+	bogusThroughKeys := func(c *cache.CachedRRset) bool {
+		return c != nil && c.State == cache.ValidationStateBogus && c.EDECode == dns.ExtendedErrorCodeDNSKEYMissing && c.SignerKeysBogus
+	}
+	c := imr.Cache.Get(nx, dns.TypeA)
+	if !bogusThroughKeys(c) {
+		t.Fatalf("the denial taken is cached %+v; want bogus, EDE 9, its signer's keys failed", c)
+	}
+
+	// Held Indeterminate, as a denial is when its chain could not be
+	// followed, it is validated again when it is served.
+	if !imr.Cache.SetVerdict(c, cache.ValidationStateIndeterminate, 0, "", false) {
+		t.Fatalf("the denial's verdict was not stored as indeterminate")
+	}
+	served := imr.revalidateDenial(context.Background(), imr.Cache.Get(nx, dns.TypeA), &edns0.MsgOptions{RD: true, DO: true})
+	if !bogusThroughKeys(served) {
+		t.Errorf("the denial validated again is served as %+v; want bogus, EDE 9, its signer's keys failed", served)
+	}
+	if c := imr.Cache.Get(nx, dns.TypeA); !bogusThroughKeys(c) {
+		t.Errorf("the denial validated again is cached %+v; want bogus, EDE 9, its signer's keys failed", c)
+	}
+}
+
 // A CNAME chain that ends in a denial that fails validation is SERVFAIL with
 // the denial's EDE. Where the denial's signer's keys fail it is cached Bogus,
 // and the chain is served from the cache, to a client that set CD as well;

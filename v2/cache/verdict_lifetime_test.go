@@ -31,7 +31,7 @@ func TestAVerdictReachedLaterShortensAnEntryNeverExtendsIt(t *testing.T) {
 	storedAt := judged.Expiration.Add(-time.Hour)
 
 	writeFaketime(t, path, faketime2010.Add(10*time.Second))
-	if !rrcache.SetVerdict(judged, ValidationStateSecure, 0, "") {
+	if !rrcache.SetVerdict(judged, ValidationStateSecure, 0, "", false) {
 		t.Fatal("the verdict was not stored")
 	}
 	c := rrcache.Get(nx, dns.TypeA)
@@ -47,7 +47,7 @@ func TestAVerdictReachedLaterShortensAnEntryNeverExtendsIt(t *testing.T) {
 
 	// Indeterminate again: the life the signatures left it is not given back.
 	capped := c.Expiration
-	if !rrcache.SetVerdict(c, ValidationStateIndeterminate, 0, "") {
+	if !rrcache.SetVerdict(c, ValidationStateIndeterminate, 0, "", false) {
 		t.Fatal("the second verdict was not stored")
 	}
 	if c := rrcache.Get(nx, dns.TypeA); c == nil || !c.Expiration.Equal(capped) {

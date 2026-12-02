@@ -344,10 +344,13 @@ func (imr *Imr) revalidateDenial(ctx context.Context, c *cache.CachedRRset, msgo
 		return c
 	}
 	// Stored only if c is still the entry cached; the answer being built is
-	// made from c either way.
-	imr.Cache.SetVerdict(c, v.State, v.EDECode, v.EDEText)
+	// made from c either way. A Bogus verdict keeps whether the signer's
+	// keys are what failed, on the entry and on the copy returned, as
+	// handleNegative stores it (CachedRRset.SignerKeysBogus).
+	keys := v.State == cache.ValidationStateBogus && v.SignerKeysBogus
+	imr.Cache.SetVerdict(c, v.State, v.EDECode, v.EDEText, keys)
 	updated := *c
-	updated.State, updated.EDECode, updated.EDEText = v.State, v.EDECode, v.EDEText
+	updated.State, updated.EDECode, updated.EDEText, updated.SignerKeysBogus = v.State, v.EDECode, v.EDEText, keys
 	return &updated
 }
 

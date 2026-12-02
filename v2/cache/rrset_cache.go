@@ -1513,8 +1513,11 @@ func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *co
 	return edeCode, edeText
 }
 
-// SetVerdict changes the validation state, and the EDE, of the cached entry
-// judged was read from. A verdict changed on every serve must not extend the
+// SetVerdict changes the validation state, the EDE, and whether the signer's
+// keys are what failed (CachedRRset.SignerKeysBogus, set only on a Bogus
+// state), of the cached entry judged was read from. A revalidated denial
+// whose signer's keys fail is stored with it, as handleNegative stores one it
+// takes so. A verdict changed on every serve must not extend the
 // entry's life (see MarkRRsetBogus). It may shorten it: an entry the verdict
 // makes Secure lives no longer than its signatures allow, as it would had it
 // been Secure when it was stored (entryLifetime, signature_lifetime.go). The
@@ -1527,7 +1530,7 @@ func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *co
 // Validation can take a while, and another query may have replaced the entry
 // meanwhile; a verdict reached for one entry is never written onto another.
 // It reports whether the verdict was stored.
-func (rrcache *RRsetCacheT) SetVerdict(judged *CachedRRset, state ValidationState, edeCode uint16, edeText string) bool {
+func (rrcache *RRsetCacheT) SetVerdict(judged *CachedRRset, state ValidationState, edeCode uint16, edeText string, signerKeysBogus bool) bool {
 	if judged == nil {
 		return false
 	}
@@ -1535,8 +1538,8 @@ func (rrcache *RRsetCacheT) SetVerdict(judged *CachedRRset, state ValidationStat
 		if !stillJudged(&stored, judged) {
 			return stored, false
 		}
-		// The verdict is new, and says nothing about whose keys failed.
-		stored.State, stored.EDECode, stored.EDEText, stored.SignerKeysBogus = state, edeCode, edeText, false
+		stored.State, stored.EDECode, stored.EDEText = state, edeCode, edeText
+		stored.SignerKeysBogus = state == ValidationStateBogus && signerKeysBogus
 		if stored.RRset != nil && len(stored.RRset.RRs) > 0 {
 			storedAt := stored.Expiration.Add(-time.Duration(stored.Ttl) * time.Second)
 			ttl, exp := entryLifetime(&stored, judged.RRtype, storedAt, GetTTLLimits(), ttlBounded(stored.Context))
