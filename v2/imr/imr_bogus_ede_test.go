@@ -255,6 +255,12 @@ func kidDenialAnswers(t *testing.T, parent, ksk *fwdSecKey, ds *dns.DS, ownFails
 // that set CD needs to validate the denial for itself. Empty when nothing is
 // missing.
 func missingDenialRecords(m *dns.Msg) []string {
+	return missingDenialRecordsAt(m, fwdSecKid, fwdSecKid)
+}
+
+// missingDenialRecordsAt is missingDenialRecords for a denial whose SOA is
+// owned by soa and whose NSEC by nsec.
+func missingDenialRecordsAt(m *dns.Msg, soa, nsec string) []string {
 	have := map[string]bool{}
 	for _, rr := range m.Ns {
 		owner := dns.CanonicalName(rr.Header().Name)
@@ -266,7 +272,8 @@ func missingDenialRecords(m *dns.Msg) []string {
 		}
 	}
 	var missing []string
-	for _, want := range []string{fwdSecKid + " SOA", fwdSecKid + " RRSIG SOA", fwdSecKid + " NSEC", fwdSecKid + " RRSIG NSEC"} {
+	soa, nsec = dns.CanonicalName(soa), dns.CanonicalName(nsec)
+	for _, want := range []string{soa + " SOA", soa + " RRSIG SOA", nsec + " NSEC", nsec + " RRSIG NSEC"} {
 		if !have[want] {
 			missing = append(missing, want)
 		}
@@ -682,10 +689,11 @@ func storeGlue(t *testing.T, imr *Imr, name string) {
 }
 
 // checkDisprovedDenialServed checks the answers to a question, a question
-// with CD and the question again, for name A, whose denial its own records
-// disprove: SERVFAIL with EDE 6 for the first and the last, the NODATA for
-// the CD client, AD clear on each, and the denial cached Bogus, EDE 6.
-func checkDisprovedDenialServed(t *testing.T, imr *Imr, name string, first, cd, again *dns.Msg) {
+// with CD and the question again, for name A in zone, whose denial its own
+// records disprove: SERVFAIL with EDE 6 for the first and the last, the
+// NODATA for the CD client with its proof, signed, AD clear on each, and the
+// denial cached Bogus, EDE 6.
+func checkDisprovedDenialServed(t *testing.T, imr *Imr, zone, name string, first, cd, again *dns.Msg) {
 	t.Helper()
 	for _, m := range []*dns.Msg{first, again} {
 		if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus || m.AuthenticatedData {
@@ -696,6 +704,9 @@ func checkDisprovedDenialServed(t *testing.T, imr *Imr, name string, first, cd, 
 	if cd.Rcode != dns.RcodeSuccess || len(cd.Answer) != 0 || cd.AuthenticatedData {
 		t.Errorf("asked with CD: rcode %s, %d answer RRs, AD %v; want the NODATA, AD clear",
 			dns.RcodeToString[cd.Rcode], len(cd.Answer), cd.AuthenticatedData)
+	}
+	if missing := missingDenialRecordsAt(cd, zone, name); len(missing) > 0 {
+		t.Errorf("asked with CD: the authority section lacks %v; want the signed denial", missing)
 	}
 	if c := imr.Cache.Get(name, dns.TypeA); c == nil || c.Context != cache.ContextNoErrNoAns ||
 		c.State != cache.ValidationStateBogus || c.EDECode != dns.ExtendedErrorCodeDNSBogus {
@@ -720,7 +731,7 @@ func TestADisprovedDenialReplacesGlueCachedForTheQuestion(t *testing.T) {
 			first := askKid(t, imr, name, dns.TypeA)
 			cd := askKidCD(t, imr, name, dns.TypeA, true)
 			again := askKid(t, imr, name, dns.TypeA)
-			checkDisprovedDenialServed(t, imr, name, first, cd, again)
+			checkDisprovedDenialServed(t, imr, fwdSecKid, name, first, cd, again)
 			if n := len(logr.find(name, dns.TypeA)); n != 1 {
 				t.Errorf("%s A asked %d times for three questions; want once", name, n)
 			}
@@ -740,7 +751,7 @@ func TestAnOwnZonesDisprovedDenialReplacesGlueCachedForTheQuestion(t *testing.T)
 	first := askKid(t, imr, name, dns.TypeA)
 	cd := askKidCD(t, imr, name, dns.TypeA, true)
 	again := askKid(t, imr, name, dns.TypeA)
-	checkDisprovedDenialServed(t, imr, name, first, cd, again)
+	checkDisprovedDenialServed(t, imr, disprovingOwnZone, name, first, cd, again)
 	if n := len(logr.find(name, dns.TypeA)); n != 0 {
 		t.Errorf("%s A asked of the forwarder %d times; want never", name, n)
 	}
