@@ -4238,13 +4238,17 @@ func soaAboveServersZone(soaOwner, zone string) bool {
 // With nothing to validate, it gets the verdict unsigned data from zone gets:
 // Bogus in a zone held Bogus, Insecure outside a zone held Secure, Bogus below
 // one unless an insecure delegation is proven on the way down. A Bogus one is
-// not used, and the caller tries the next server.
+// not used, and the caller tries the next server; when none is left, the
+// SERVFAIL says why (noteBogusDenial): DNSSEC Bogus from a zone held Bogus,
+// RRSIGs Missing below one held Secure. It said nothing.
 func (imr *Imr) negativeWithoutSOA(ctx context.Context, qname string, qtype uint16, r *dns.Msg, negContext cache.CacheContext, zone string, transport core.Transport) (cache.CacheContext, int, bool) {
-	vstate := imr.Cache.UnsignedDenialState(context.WithoutCancel(ctx), zone, qname, qtype)
+	verdict := imr.Cache.UnsignedDenialVerdict(context.WithoutCancel(ctx), zone, qname, qtype, uint8(r.MsgHdr.Rcode))
+	vstate := verdict.State
 	if vstate == cache.ValidationStateBogus {
 		imr.lgDns().Debug("handleNegative: denial without an SOA from a zone that must sign its denials; not used",
 			"qname", qname, "qtype", dns.TypeToString[qtype], "zone", zone,
-			"rcode", dns.RcodeToString[r.MsgHdr.Rcode])
+			"rcode", dns.RcodeToString[r.MsgHdr.Rcode], "ede", verdict.EDECode)
+		noteBogusDenial(ctx, qname, qtype, verdict)
 		return cache.ContextFailure, r.MsgHdr.Rcode, false
 	}
 	imr.Cache.Set(qname, qtype, &cache.CachedRRset{

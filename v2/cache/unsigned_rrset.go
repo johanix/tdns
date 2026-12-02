@@ -5,6 +5,7 @@ package cache
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -92,13 +93,28 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 // data, and is judged from the zone above, as an unsigned DS is. That also keeps
 // the DS questions asked for a DS denial strictly above the name denied, so the
 // denials those questions draw cannot lead back to it.
-// UnsignedDenialState is unsignedDenialState for the resolver: the verdict for a
-// denial from zone that carries nothing to validate. The resolver uses it for a
-// negative answer without an SOA, whose zone is known only from the servers
-// that sent it.
-func (rrcache *RRsetCacheT) UnsignedDenialState(ctx context.Context, zone, qname string, qtype uint16) ValidationState {
-	state, _ := rrcache.unsignedDenialState(ctx, zone, dns.CanonicalName(qname), qtype)
-	return state
+// UnsignedDenialVerdict is unsignedDenialVerdict for the resolver: the verdict
+// for a denial from zone, with rcode, that carries nothing to validate. The
+// resolver uses it for a negative answer without an SOA, whose zone is known
+// only from the servers that sent it. A Bogus one says why, for the SERVFAIL
+// the resolver answers when no server sends a denial it can take. It came
+// without, and that SERVFAIL carried no EDE.
+func (rrcache *RRsetCacheT) UnsignedDenialVerdict(ctx context.Context, zone, qname string, qtype uint16, rcode uint8) DenialVerdict {
+	return rrcache.unsignedDenialVerdict(ctx, dns.CanonicalName(zone), dns.CanonicalName(qname), qtype, rcode)
+}
+
+// unsignedDenialVerdict is the verdict for a denial of qname and qtype, with
+// rcode, from zone that has no signatures (unsignedDenialState), as
+// ValidateDenial gives it: a Bogus one says why, DNSSEC Bogus from a zone held
+// Bogus, and RRSIGs Missing from one at or below a zone held Secure.
+func (rrcache *RRsetCacheT) unsignedDenialVerdict(ctx context.Context, zone, qname string, qtype uint16, rcode uint8) DenialVerdict {
+	state, why := rrcache.unsignedDenialState(ctx, zone, qname, qtype)
+	v := DenialVerdict{State: state, Rcode: rcode, EDECode: why.code, EDEText: why.text}
+	if v.State == ValidationStateBogus && v.EDECode == 0 {
+		v.EDECode = dns.ExtendedErrorCodeRRSIGsMissing
+		v.EDEText = fmt.Sprintf("no RRSIG over the denial of %s %s from %s, at or below a signed zone", qname, dns.TypeToString[qtype], zone)
+	}
+	return v
 }
 
 func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname string, qtype uint16) (ValidationState, bogusReason) {

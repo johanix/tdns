@@ -1153,13 +1153,7 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 	// is a stripped one (unsignedDenialState): RRSIGs Missing. One from a zone
 	// held Bogus is Bogus for the zone's sake, DNSSEC Bogus.
 	if !hasSignatures {
-		state, why := rrcache.unsignedDenialState(ctx, zoneName, qnameCanon, qtype)
-		v := DenialVerdict{State: state, Rcode: rcode, EDECode: why.code, EDEText: why.text}
-		if v.State == ValidationStateBogus && v.EDECode == 0 {
-			v.EDECode = dns.ExtendedErrorCodeRRSIGsMissing
-			v.EDEText = fmt.Sprintf("no RRSIG over the denial of %s %s from %s, at or below a signed zone", qname, dns.TypeToString[qtype], zoneName)
-		}
-		return v, nil
+		return rrcache.unsignedDenialVerdict(ctx, zoneName, qnameCanon, qtype, rcode), nil
 	}
 
 	// Only records that validated can prove anything. The NSEC and NSEC3 records
