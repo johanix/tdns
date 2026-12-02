@@ -473,6 +473,31 @@ func TestAChildHeldBogusIsServedOnceItsDSIsRemoved(t *testing.T) {
 	}
 }
 
+// THE DEFECT. A denial's SOA is cached as an answer of its own, for a later
+// question for it. An unsigned one was cached with no verdict, and an answer
+// with no verdict served from the cache is not validated again: the NODATA
+// from the child held Bogus was SERVFAIL, and its SOA, asked for next, was
+// served from the cache as NOERROR. Only an SOA that was validated is cached
+// as an answer now.
+func TestTheUnsignedSOAOfADenialIsNotCachedAsAnAnswer(t *testing.T) {
+	imr, _ := newReferralImr(t, referralSetup{unsignedKid: true, path: func(z *referralZones) referralPath {
+		return referralPath{dsDenial: slices.Concat(z.soa, z.nsec)}
+	}})
+	imr.Cache.SetZoneState(refKid, cache.ValidationStateBogus)
+	if m := askReferralImr(t, imr, "nodata."+refKid); m.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("the NODATA from the child held bogus: rcode %s, want SERVFAIL", dns.RcodeToString[m.Rcode])
+	}
+	if c := imr.Cache.Get(refKid, dns.TypeSOA); c != nil {
+		t.Errorf("the denial's unsigned SOA was cached as an answer, %s", cache.ValidationStateToString[c.State])
+	}
+	r, opts := verdictQuery{do: true}.msgFor(refKid, dns.TypeSOA)
+	cw := &captureWriter{}
+	imr.Responder(context.Background(), cw, r, refKid, dns.TypeSOA, opts)
+	if m := cw.got; m == nil || m.Rcode != dns.RcodeServerFailure {
+		t.Errorf("the SOA of the child held bogus: %v; want SERVFAIL", m)
+	}
+}
+
 // A denial from a child held Bogus is SERVFAIL, as its data is. A NODATA from
 // the child, with no RRSIG over its SOA, was served without AD while the
 // child's data was SERVFAIL: a stripped denial passed where a stripped answer

@@ -4168,11 +4168,19 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 	// after the denial the SOA would evict it before the caller reads it
 	// back.
 	//
-	// Not an SOA that validated Bogus, as one does in a denial cached
-	// because its signer's keys fail. Its verdict would be reused, without
-	// what made it Bogus, and the next denial from the zone, for another
-	// name, would read as one whose own records fail: not taken.
-	if soaVstate != cache.ValidationStateBogus {
+	// Only an SOA that was validated, as an answer is, and did not come out
+	// Bogus. One with no verdict -- unsigned, or in a DNSKEY denial, which
+	// is not validated -- was cached as an answer with none, and an answer
+	// with no verdict is served from the cache without being validated again
+	// (judgeAnswer): the unsigned SOA of a denial that was SERVFAIL, from a
+	// zone held Bogus or stripped below one held Secure, was then served as
+	// NOERROR to the next question for it. That question now fetches the SOA
+	// and judges it. A Bogus SOA, as one in a denial cached because its
+	// signer's keys fail, is stored without what made it Bogus
+	// (CachedRRset.SignerKeysBogus), and the next denial from the zone, for
+	// another name, would reuse the verdict and read as one whose own
+	// records fail: not taken.
+	if soaVstate != cache.ValidationStateNone && soaVstate != cache.ValidationStateBogus {
 		imr.Cache.Set(soaOwner, dns.TypeSOA, &cache.CachedRRset{
 			Name:      soaOwner,
 			RRtype:    dns.TypeSOA,
