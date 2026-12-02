@@ -86,7 +86,7 @@ func TestNegativeProofFromValidatedRecordsIsSecure(t *testing.T) {
 	s := newNegSigner(t, rrcache)
 	auth := []*core.RRset{s.sign(t, negSOA(t)), s.sign(t, negNSEC(t))}
 
-	state, _, err := rrcache.ValidateNegativeResponse(context.Background(), "www."+negZone, dns.TypeA, dns.RcodeNameError, auth, nil)
+	state, _, err := rrcache.ValidateNegativeResponse(context.Background(), "www."+negZone, dns.TypeA, dns.RcodeNameError, auth)
 	if err != nil {
 		t.Fatalf("ValidateNegativeResponse: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestNegativeProofFromAnInsecureZoneIsInsecure(t *testing.T) {
 	s := newNegSigner(t, rrcache)
 	auth := []*core.RRset{s.sign(t, negSOA(t)), s.sign(t, negNSEC(t))}
 
-	state, _, err := rrcache.ValidateNegativeResponse(context.Background(), "www."+negZone, dns.TypeA, dns.RcodeNameError, auth, nil)
+	state, _, err := rrcache.ValidateNegativeResponse(context.Background(), "www."+negZone, dns.TypeA, dns.RcodeNameError, auth)
 	if err != nil {
 		t.Fatalf("ValidateNegativeResponse: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestAnUnsignedNSECBesideASignedSOAProvesNothing(t *testing.T) {
 	s := newNegSigner(t, rrcache)
 	auth := []*core.RRset{s.sign(t, negSOA(t)), unsigned(negNSEC(t))}
 
-	state, _, _ := rrcache.ValidateNegativeResponse(context.Background(), "www."+negZone, dns.TypeA, dns.RcodeNameError, auth, nil)
+	state, _, _ := rrcache.ValidateNegativeResponse(context.Background(), "www."+negZone, dns.TypeA, dns.RcodeNameError, auth)
 	if state == ValidationStateSecure {
 		t.Fatal("an unsigned NSEC was accepted as a secure proof of non-existence")
 	}
@@ -136,7 +136,7 @@ func TestAStrippedDenialFromASecureZoneIsBogus(t *testing.T) {
 	rrcache.ZoneMap.Set(negZone, &Zone{ZoneName: negZone, State: ValidationStateSecure})
 	auth := []*core.RRset{unsigned(negSOA(t)), unsigned(negNSEC(t))}
 
-	state, _, err := rrcache.ValidateNegativeResponse(context.Background(), "www."+negZone, dns.TypeA, dns.RcodeNameError, auth, nil)
+	state, _, err := rrcache.ValidateNegativeResponse(context.Background(), "www."+negZone, dns.TypeA, dns.RcodeNameError, auth)
 	if err != nil {
 		t.Fatalf("ValidateNegativeResponse: %v", err)
 	}

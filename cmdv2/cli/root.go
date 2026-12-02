@@ -107,6 +107,9 @@ func isRootKeysCommand(cmd *cobra.Command) bool {
 }
 
 func init() {
+	// One "Error:" per error: cobra would print a command's error itself,
+	// and cobra.CheckErr in Execute prints it again.
+	rootCmd.SilenceErrors = true
 	// Config/API init moved to rootCmd.PersistentPreRun (skipped for root-level "keys")
 
 	// Catalog zone management lives under 'auth' — catalog zones are an
@@ -188,6 +191,9 @@ func initConfig() {
 	if err := viper.Unmarshal(&cconf); err != nil {
 		log.Fatalf("FATAL: viper.Unmarshal failed to parse config: %v", err)
 	}
+	// The file read (before cli.localconfig was merged): the advice the
+	// shared client prints names it, for tdns-ncli --config (#1205).
+	cconf.File = cfgFileUsed
 }
 
 var cconf cli.CliConf

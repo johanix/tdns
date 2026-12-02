@@ -60,14 +60,14 @@ func TestTheEDEStampOnABogusDNSKEYRRsetKeepsItsExpiry(t *testing.T) {
 
 	validate := func() {
 		t.Helper()
-		if got, _ := rrcache.ValidateDNSKEYs(context.Background(), keys, nil); got != ValidationStateBogus {
+		if got, _ := rrcache.ValidateDNSKEYs(context.Background(), keys); got != ValidationStateBogus {
 			t.Fatalf("ValidateDNSKEYs: %s, want bogus", ValidationStateToString[got])
 		}
 	}
 	validate()
 	first := rrcache.Peek(zone, dns.TypeDNSKEY)
-	if first == nil || first.EDECode != 9 {
-		t.Fatalf("the DNSKEY RRset is not cached with EDE 9: %+v", first)
+	if first == nil || first.State != ValidationStateBogus || first.EDECode != 9 {
+		t.Fatalf("the DNSKEY RRset is not cached Bogus with EDE 9: %+v", first)
 	}
 
 	writeFaketime(t, path, faketime2010.Add(200*time.Second))

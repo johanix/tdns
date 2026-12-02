@@ -55,6 +55,7 @@ target is the apiservers entry named %q in the tdns-cli config.`, role, role),
 		NewDelCmd(role),
 		NewImrSubtree(role),
 		NewAuthScannerCmd(),
+		NewAuthStatsCmd(role),
 	)
 
 	// Keystore and truststore last, and by the same rule they follow in

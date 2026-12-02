@@ -118,7 +118,7 @@ func runAuthTransports(ctx context.Context, role, zone string) {
 		return
 	}
 	var rep tdns.ImrAuthTransportsReport
-	if imr := tdns.Globals.ImrEngine; imr != nil && imr.Cache != nil {
+	if imr := tdns.Globals.Imr(); imr != nil && imr.Cache != nil {
 		// In-process: the REPL has no reason to call its own API.
 		filter, err := tdns.ParseServerFilter(authTransportsServers)
 		if err != nil {

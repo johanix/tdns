@@ -6,6 +6,7 @@ package tdns
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/johanix/tdns/v2/edns0"
@@ -14,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -129,15 +131,48 @@ func TestParseClientFilter(t *testing.T) {
 	}
 }
 
-// A negative max-clients is a config error, not the default.
-func TestClientStatsConfRefusesANegativeMax(t *testing.T) {
+// A negative client-stats-slots is a config error, not the default; unset is
+// the default, 128.
+func TestClientStatsSlotsRefusesANegative(t *testing.T) {
 	for _, tc := range []struct {
-		max int
-		ok  bool
+		slots int
+		ok    bool
 	}{{0, true}, {10, true}, {-1, false}} {
-		if err := (ImrClientStatsConf{Enabled: true, MaxClients: tc.max}).Validate(); (err == nil) != tc.ok {
-			t.Errorf("max-clients %d: error %v, want ok=%v", tc.max, err, tc.ok)
+		if err := (ImrTuningConf{ClientStatsSlots: tc.slots}).ValidateClientStatsSlots(); (err == nil) != tc.ok {
+			t.Errorf("client-stats-slots %d: error %v, want ok=%v", tc.slots, err, tc.ok)
 		}
+	}
+	var tuning ImrTuningConf
+	LoadImrTuningDefaults(&tuning)
+	if tuning.ClientStatsSlots != 128 {
+		t.Errorf("default client-stats-slots %d, want 128", tuning.ClientStatsSlots)
+	}
+}
+
+// The old cap's key gets a migration message naming the new one, not the
+// generic unknown-key warning.
+func TestClientStatsMaxClientsIsDeprecated(t *testing.T) {
+	deprecated, unknown := classifyUnusedConfigKeys([]string{"imrengine.client-stats.max-clients"})
+	if len(unknown) != 0 || len(deprecated) != 1 || !strings.Contains(deprecated[0].advice, "imrengine.tuning.client-stats-slots") {
+		t.Errorf("deprecated %+v, unknown %v: want a migration message naming imrengine.tuning.client-stats-slots", deprecated, unknown)
+	}
+	if len(deprecated) == 1 && (!deprecated[0].warn || !strings.Contains(deprecated[0].advice, "not carried over")) {
+		t.Errorf("%+v: want a warning that says the old value is not carried over", deprecated[0])
+	}
+}
+
+// deleteConfigPath finds a key in any spelling, and only on its own path.
+func TestDeleteConfigPathIgnoresCase(t *testing.T) {
+	raw := map[string]interface{}{"Client-Stats": map[string]interface{}{"Max-Clients": 100, "enabled": true}}
+	if !deleteConfigPath(raw, []string{"client-stats", "max-clients"}) {
+		t.Fatal("Client-Stats.Max-Clients not found as client-stats.max-clients")
+	}
+	inner := raw["Client-Stats"].(map[string]interface{})
+	if _, ok := inner["Max-Clients"]; ok || inner["enabled"] != true {
+		t.Errorf("after the delete: %v, want only enabled left", inner)
+	}
+	if deleteConfigPath(raw, []string{"client-stats", "max-clients"}) {
+		t.Error("a key already deleted was found again")
 	}
 }
 
@@ -229,6 +264,80 @@ func TestImrClientStatsAPI(t *testing.T) {
 	}
 	if len(rep.Rows) != 1 || rep.Rows[0].Client != "192.0.2.1" || rep.Clients != 2 {
 		t.Errorf("report %+v, want only 192.0.2.1 of the two held", rep)
+	}
+}
+
+// tdns-imr's API serves while the resolver primes, and reads the counters
+// through Globals.ImrEngine, which InitImrEngine sets before the priming. So
+// the counters exist from then on: an imr-client-stats call during the
+// priming gets them, not "counters are off", and the listeners count into
+// those same counters. A reader that nothing orders against the start, as the
+// API's and the shell's are not, lets -race report a later write to them.
+func TestImrClientStatsExistWhileTheResolverPrimes(t *testing.T) {
+	restoreProcessWideTuning(t)
+	prevGlobal, prevType := Globals.ImrEngine, Globals.App.Type
+	t.Cleanup(func() { Globals.ImrEngine, Globals.App.Type = prevGlobal, prevType })
+	Globals.App.Type = AppTypeImr
+
+	addr, port, _, stopUp := startTestUpstream(t)
+	defer stopUp()
+	conf := &Config{}
+	conf.Internal.ServerErrors = NewServerErrorRegistry()
+	conf.Internal.ImrReady = NewImrReadiness()
+	conf.Listeners.Addresses = []string{"127.0.0.1:0"}
+	conf.Listeners.Transports = []string{"do53"}
+	conf.Imr.ClientStats.Enabled = true
+	conf.Imr.Forward = rootForward(addr, port)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := conf.InitImrEngine(ctx); err != nil {
+		t.Fatalf("InitImrEngine: %v", err)
+	}
+	imr := conf.Internal.ImrEngine
+
+	body, _ := json.Marshal(ImrMgmtPost{Command: "imr-client-stats"})
+	rec := httptest.NewRecorder()
+	conf.APIimr()(rec, httptest.NewRequest(http.MethodPost, "/imr", bytes.NewReader(body)))
+	var resp ImrMgmtResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v (%s)", err, rec.Body.String())
+	}
+	if resp.Error {
+		t.Errorf("imr-client-stats while the resolver primes: %q; want the counters", resp.ErrorMsg)
+	}
+	counters := imr.ClientStats
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			if cs := imr.ClientStats; cs != nil {
+				cs.Snapshot(nil, false)
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Microsecond):
+			}
+		}
+	}()
+
+	listening := make(chan struct{})
+	go conf.startImr(ctx, imr, func(ctx context.Context) {
+		imr.StartImrEngineListeners(ctx, conf)
+		close(listening)
+	})
+	select {
+	case <-listening:
+	case <-time.After(10 * time.Second):
+		close(stop)
+		t.Fatal("the resolver was not primed and listening")
+	}
+	close(stop)
+	<-stopped
+	if imr.ClientStats == nil || imr.ClientStats != counters {
+		t.Error("the listeners count into other counters than the ones the API reported")
 	}
 }
 

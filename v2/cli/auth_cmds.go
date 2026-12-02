@@ -25,6 +25,8 @@ func init() {
 	AuthCmd.AddCommand(NewDsyncApiCmd("auth"))
 	// The controls of tdns-auth's built-in scanner: polling on and off.
 	AuthCmd.AddCommand(NewAuthScannerCmd())
+	// The query counters (tdns#1228).
+	AuthCmd.AddCommand(NewAuthStatsCmd("auth"))
 
 	// Keystore and truststore are wired by the binary's own init()
 	// after the binary has registered its DNSSEC algorithms — the
