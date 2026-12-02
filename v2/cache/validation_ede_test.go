@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -479,5 +480,41 @@ func TestADenialWithAnUnsignedNSECSaysRRSIGsMissing(t *testing.T) {
 					ValidationStateToString[c.state], c.ede)
 			}
 		})
+	}
+}
+
+// A signed NSEC at the name that shows it exists, or that lists the type
+// asked for or a CNAME, disproves the denial, and that is why the denial is
+// Bogus: DNSSEC Bogus, with that NSEC named. It was Bogus with no code, and
+// beside an unrelated unsigned NSEC of the zone with EDE 10, RRSIGs
+// Missing, for a record whose signature would change nothing.
+func TestADenialThatASignedNSECDisprovesSaysSo(t *testing.T) {
+	const qname = "a." + secZone
+	lists := func(types string) string { return qname + " 300 IN NSEC c." + secZone + " " + types + " RRSIG NSEC" }
+	stray := "x." + secZone + " 300 IN NSEC z." + secZone + " A RRSIG NSEC"
+	cases := []struct {
+		name  string
+		rcode uint8
+		nsec  string
+	}{
+		{"the NSEC at the name lists the type", dns.RcodeSuccess, lists("A")},
+		{"the NSEC at the name lists a CNAME", dns.RcodeSuccess, lists("CNAME")},
+		{"the NSEC at the name shows that it exists", dns.RcodeNameError, lists("TXT")},
+	}
+	for _, c := range cases {
+		for _, withStray := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/unsigned NSEC beside it %v", c.name, withStray), func(t *testing.T) {
+				rrcache, k := secCache(t)
+				auth := []*core.RRset{k.sign(t, soaFor(t, secZone)), k.sign(t, rrFrom(t, c.nsec))}
+				if withStray {
+					auth = append(auth, unsigned(rrFrom(t, stray)))
+				}
+				v, _ := rrcache.ValidateDenial(context.Background(), qname, dns.TypeA, c.rcode, auth)
+				if v.State != ValidationStateBogus || v.EDECode != dns.ExtendedErrorCodeDNSBogus || !strings.Contains(v.EDEText, "the NSEC at "+qname) {
+					t.Errorf("%s, EDE %d (%q); want bogus, EDE 6, naming the NSEC at %s",
+						ValidationStateToString[v.State], v.EDECode, v.EDEText, qname)
+				}
+			})
+		}
 	}
 }

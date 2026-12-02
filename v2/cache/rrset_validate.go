@@ -1260,10 +1260,10 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 // (RFC 8914 section 4.11: an RRset a signature was expected over). A signed
 // SOA beside it made the denial count as signed, the unsigned NSEC was
 // skipped, and the Bogus verdict carried no code. A denial that its
-// validated records prove is not asked about: an unsigned NSEC beside it
-// changes nothing. Any unsigned NSEC or NSEC3 RRset of zone counts, whether
-// it covers qname or not: section 4.11 asks for at least one RRset that
-// came without the RRSIGs expected over it.
+// validated records prove, or disprove (disproved), is not asked about: an
+// unsigned NSEC beside it changes nothing. Any unsigned NSEC or NSEC3 RRset
+// of zone counts, whether it covers qname or not: section 4.11 asks for at
+// least one RRset that came without the RRSIGs expected over it.
 func (v *DenialVerdict) setMissingRRSIG(unsigned *core.RRset, qname string, qtype uint16, zone string) {
 	if unsigned == nil {
 		return
@@ -1343,16 +1343,15 @@ func proveDenial(qname string, qtype uint16, rcode uint8, zoneName string, nsecs
 			// data of qtype, and so an answer of NOERROR, when neither qtype
 			// nor CNAME is in its bitmap: a CNAME at qname answers every type
 			// (RFC 6840 section 4.3). It is no proof of a name error.
+			//
+			// Otherwise it disproves the denial, and says why (disproved).
 			switch {
 			case rcode != dns.RcodeSuccess:
-				logf("ValidateDenial: the NSEC at %s shows that it exists, and the rcode is %s", qname, dns.RcodeToString[int(rcode)])
-				return DenialVerdict{State: ValidationStateBogus, Rcode: rcode}
+				return disproved(logf, rcode, "the NSEC at %s shows that it exists, and the rcode is %s", qname, dns.RcodeToString[int(rcode)])
 			case typeInList(qtype, bm):
-				logf("ValidateDenial: the NSEC at %s lists %s", qname, dns.TypeToString[qtype])
-				return DenialVerdict{State: ValidationStateBogus, Rcode: rcode}
+				return disproved(logf, rcode, "the NSEC at %s lists %s", qname, dns.TypeToString[qtype])
 			case typeInList(dns.TypeCNAME, bm):
-				logf("ValidateDenial: the NSEC at %s lists a CNAME, which answers %s", qname, dns.TypeToString[qtype])
-				return DenialVerdict{State: ValidationStateBogus, Rcode: rcode}
+				return disproved(logf, rcode, "the NSEC at %s lists a CNAME, which answers %s", qname, dns.TypeToString[qtype])
 			}
 			logf("ValidateDenial: the NSEC at %s proves no %s there", qname, dns.TypeToString[qtype])
 			return DenialVerdict{State: ValidationStateSecure, Rcode: rcode}
@@ -1430,6 +1429,17 @@ func proveDenial(qname string, qtype uint16, rcode uint8, zoneName string, nsecs
 		verdict.EDEText = fmt.Sprintf("NSEC3 iterations above the limit of %d", NSEC3MaxIterations())
 	}
 	return verdict
+}
+
+// disproved is the verdict on a denial that a record which validated
+// disproves: an NSEC at qname that shows qname exists, or holds qtype or a
+// CNAME. Bogus, DNSSEC Bogus with the text format makes, logged with logf.
+// The reason is that record: a signature missing from another NSEC of the
+// zone would change nothing, and is not given as why (setMissingRRSIG).
+func disproved(logf func(format string, args ...any), rcode uint8, format string, args ...any) DenialVerdict {
+	text := fmt.Sprintf(format, args...)
+	logf("ValidateDenial: %s", text)
+	return DenialVerdict{State: ValidationStateBogus, Rcode: rcode, EDECode: dns.ExtendedErrorCodeDNSBogus, EDEText: text}
 }
 
 // NSEC3WildcardProof reports what the NSEC3 RRsets in authority prove about an
