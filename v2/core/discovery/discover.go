@@ -1,0 +1,740 @@
+/*
+ * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
+ */
+
+package discovery
+
+import (
+	"context"
+	"crypto/x509"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
+)
+
+// ServerType is the kind of server discovery found, decided by the RA bit of
+// its answer to the first question.
+type ServerType string
+
+const (
+	Resolver ServerType = "resolver"
+	Auth     ServerType = "auth server"
+)
+
+// resolverArpa is the name a resolver is asked about itself under (RFC 9462
+// section 4).
+const resolverArpa = "resolver.arpa."
+
+// Defaults for the Config fields left zero.
+const (
+	DefaultTimeout     = 2 * time.Second // per answer
+	DefaultDialTimeout = 5 * time.Second // per verdict handshake
+)
+
+// ednsUDPSize is the EDNS(0) buffer size of discovery's queries.
+const ednsUDPSize = 1232
+
+// Config is what a discovery run takes from its caller. The zero value asks
+// on port 53, over either family, with the system's resolver and roots.
+type Config struct {
+	// Port is the port the plain-DNS questions go to, and udp's port when
+	// the signal names none. 0 is 53.
+	Port int
+	// ServerName is the name of a target given as an address, asked about
+	// as _dns.<name> and sent as the TLS name. A target given as a name is
+	// its own.
+	ServerName string
+	// Family restricts the addresses used, of the target and of every
+	// endpoint: -4 and -6.
+	Family core.AddrFamily
+	// Timeout bounds each answer; 0 is DefaultTimeout.
+	Timeout time.Duration
+	// DialTimeout bounds each verdict handshake; 0 is DefaultDialTimeout.
+	DialTimeout time.Duration
+	// DoHPath is where doh goes when an oots signal gives no dohpath; ""
+	// is DefaultDoHPath, as tdns-imr has it.
+	DoHPath string
+	// RootCAs verify a resolver's endpoints for the verdict; nil is the
+	// system roots.
+	RootCAs *x509.CertPool
+	// Strict refuses a resolver's endpoints that are neither verified nor
+	// opportunistic: Usable leaves them out, and the report says so.
+	Strict bool
+	// StrictFlag names the caller's option for Strict in the report, such
+	// as "--ddr-strict"; "" says "strict".
+	StrictFlag string
+	// NoNameHint ends the report of an auth server given as an address that
+	// has no PTR, such as "give --server-name"; "" adds nothing.
+	NoNameHint string
+
+	// Prepare, when set, is called on each query discovery builds, before
+	// it is sent: to add an EDNS(0) option, say.
+	Prepare func(m *dns.Msg)
+	// Pace, when set, is called before each query is sent, a retry over
+	// TCP included: a rate limit. The verdict handshakes are not queries.
+	Pace func()
+	// LookupIP resolves a name to its addresses; nil is the system's. An
+	// address is never looked up.
+	LookupIP func(ctx context.Context, name string) ([]net.IP, error)
+	// SystemResolver is the resolver asked when an auth server does not
+	// serve its own _dns name, as host:port, "" for none; nil is the first
+	// nameserver in /etc/resolv.conf of the family.
+	SystemResolver func() string
+	// LookupPTR names an auth server given as an address, "" for none; nil
+	// asks the system resolver.
+	LookupPTR func(ctx context.Context, ip net.IP) string
+}
+
+func (c Config) port() int {
+	if c.Port > 0 {
+		return c.Port
+	}
+	return 53
+}
+
+func (c Config) timeout() time.Duration {
+	if c.Timeout > 0 {
+		return c.Timeout
+	}
+	return DefaultTimeout
+}
+
+func (c Config) dialTimeout() time.Duration {
+	if c.DialTimeout > 0 {
+		return c.DialTimeout
+	}
+	return DefaultDialTimeout
+}
+
+func (c Config) familyOK(ip net.IP) bool {
+	ok, _ := c.Family.Allows(ip.String())
+	return ok
+}
+
+// Endpoint is one endpoint discovery found, at one address.
+type Endpoint struct {
+	// Transport is the oots token: udp, tcp, dot, doq or doh.
+	Transport string
+	IP        net.IP
+	Port      int
+	// SNI is the TLS name to send and check, "" for the address. Never
+	// resolver.arpa, nor a _dns owner name (RFC 9462 section 6.3).
+	SNI string
+	// HTTPHost is the host of the DoH URI: the resolver's own address for
+	// an endpoint found through resolver.arpa (RFC 9462 section 6.3), else
+	// SNI.
+	HTTPHost string
+	// DoHPath is the dohpath URI template, for doh.
+	DoHPath string
+	// Weight is the oots weight, -1 for none.
+	Weight int
+	// Share is the endpoint's weight in the draw over the target's
+	// endpoints.
+	Share int
+	// Verdict is set for a resolver's endpoint, "" otherwise.
+	Verdict Verdict
+	// Leaf is the certificate the endpoint showed when it was judged, nil
+	// when the handshake failed or the endpoint was not judged. A caller
+	// that sends queries over a verified endpoint can pin its connection to
+	// it, so that the verdict holds for that connection too.
+	Leaf *x509.Certificate
+	// Note says what went wrong in the handshake, or why a verified chain
+	// did not make the endpoint verified.
+	Note string
+}
+
+// Addr is the endpoint's address and port, as host:port.
+func (e Endpoint) Addr() string {
+	return net.JoinHostPort(e.IP.String(), strconv.Itoa(e.Port))
+}
+
+// CoreTransport is the endpoint's transport as core names it: udp is
+// TransportDo53, tcp TransportDo53TCP.
+func (e Endpoint) CoreTransport() (core.Transport, error) {
+	return core.StringToTransport(e.Transport)
+}
+
+// Result is what discovery found for one target, and how.
+type Result struct {
+	Target string   // as given
+	Addrs  []net.IP // the target's addresses, of the family asked for
+	Server string   // Addrs[0] at the port discovery asked on
+	Name   string   // the name asked about, "" for none
+	Type   ServerType
+	Why    string   // what told the type
+	Asked  []string // a line per question asked, and its outcome
+	// JudgedBy is how a resolver's endpoints were judged, "" when they
+	// were not.
+	JudgedBy  Judgement
+	Endpoints []Endpoint
+	Ignored   []string // what the signal held that is not used
+	// UDPOnly marks an auth-style signal that leaves udp alone: not a
+	// failure.
+	UDPOnly bool
+	// Outcome says why the target stays with udp, "" if it does not.
+	Outcome string
+
+	cfg Config
+}
+
+// run is one discovery: the caller's config and what it found so far.
+type run struct {
+	cfg Config
+	res *Result
+}
+
+// Discover finds the transports target offers, and decides from the server's
+// answer what kind of server it is:
+//
+//  1. The first question is a guess: _dns.<name> SVCB for a target with a
+//     name (a hostname, or Config.ServerName), else _dns.resolver.arpa SVCB
+//     (RFC 9462 section 4).
+//  2. The RA bit of the response, whatever its rcode, gives the type: set, a
+//     resolver; clear, an auth server. But a resolver-style answer to
+//     _dns.resolver.arpa proves a resolver, whatever RA says
+//     (proveResolver).
+//  3. The right question for a resolver is _dns.resolver.arpa, for an auth
+//     server _dns.<name>.
+//  4. A positive answer whose style agrees with the type is used, whichever
+//     question it answered. ServiceMode records with the oots SvcParam are an
+//     auth-style signal, records with alpn and no oots a resolver-style one.
+//     A resolver given by name that recursed for _dns.<name> answers with the
+//     public record (RFC 9462 section 5), and its endpoints are judged by
+//     that name.
+//  5. A negative answer to the right question leaves the target with udp,
+//     but first an auth server that said NOTAUTH or REFUSED, which it says
+//     for a zone it does not serve, has the system resolver asked the same
+//     question.
+//  6. A negative or contradicting answer to the wrong question has the right
+//     question asked once. An auth server given as an address is named by
+//     its PTR (nameByAddress).
+//  7. No response at all leaves the target with udp.
+//
+// The error is for a target that cannot be asked at all: no address, or none
+// of the family. Everything else is in the Result.
+func Discover(ctx context.Context, target string, cfg Config) (*Result, error) {
+	own, err := cfg.lookupIP(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	var fam []net.IP
+	for _, ip := range own {
+		if cfg.familyOK(ip) {
+			fam = append(fam, ip)
+		}
+	}
+	if len(fam) == 0 {
+		return nil, fmt.Errorf("no address of the family asked for")
+	}
+	d := &run{cfg: cfg, res: &Result{Target: target, Addrs: fam,
+		Server: net.JoinHostPort(fam[0].String(), strconv.Itoa(cfg.port())),
+		Name:   strings.TrimSuffix(cfg.ServerName, "."), cfg: cfg}}
+	res := d.res
+	if net.ParseIP(target) == nil {
+		res.Name = strings.TrimSuffix(target, ".")
+	}
+	first := "_dns." + resolverArpa
+	if res.Name != "" {
+		first = "_dns." + dns.Fqdn(res.Name)
+	}
+
+	r, err := d.svcbQuery(ctx, res.Server, first)
+	if r == nil {
+		d.note(first, "", "no answer")
+		d.stayUDP("no answer to discovery")
+		return res, nil
+	}
+	res.Type, res.Why = Auth, "RA clear"
+	if r.RecursionAvailable {
+		res.Type, res.Why = Resolver, "RA set"
+	}
+	got := d.read(ctx, res.Server, first, "", r, err)
+
+	right := "_dns." + resolverArpa
+	if res.Type == Auth {
+		right = ""
+		if res.Name != "" {
+			right = "_dns." + dns.Fqdn(res.Name)
+		}
+	}
+	if strings.EqualFold(right, first) {
+		d.settle(ctx, got)
+		return res, nil
+	}
+	if got.matches(res.Type) {
+		d.use(ctx, got)
+		return res, nil
+	}
+	if right == "" {
+		name, why := d.nameByAddress(ctx)
+		if name == "" {
+			d.stayUDP(why)
+			return res, nil
+		}
+		res.Name, right = name, "_dns."+dns.Fqdn(name)
+	}
+	d.settle(ctx, d.ask(ctx, res.Server, right, ""))
+	return res, nil
+}
+
+// nameByAddress names an auth server that was given as an address and has no
+// name to ask _dns.<name> with: by its PTR, through the system resolver. The
+// name comes back without the final dot, "" for none, and why then says what
+// was missing.
+//
+// This is the place for a _dns.authoritative.arpa step: asking the server
+// itself, before its PTR is asked for. That client waits for its design; see
+// the design note, docs/2026-12-02-transport-discovery.md, section 6.
+func (d *run) nameByAddress(ctx context.Context) (name, why string) {
+	ip := d.res.Addrs[0]
+	name = strings.TrimSuffix(d.cfg.lookupPTR(ctx, d, ip), ".")
+	found := name
+	if found == "" {
+		found = "none"
+	}
+	d.res.Asked = append(d.res.Asked, fmt.Sprintf(
+		"asked PTR of %s (system resolver): %s", ip, found))
+	if name == "" {
+		why = "no name (no PTR)"
+		if d.cfg.NoNameHint != "" {
+			why += "; " + d.cfg.NoNameHint
+		}
+	}
+	return name, why
+}
+
+// lookupIP is cfg.LookupIP, or the system's lookup; an address is never
+// looked up.
+func (c Config) lookupIP(ctx context.Context, name string) ([]net.IP, error) {
+	if ip := net.ParseIP(name); ip != nil {
+		return []net.IP{ip}, nil
+	}
+	if c.LookupIP != nil {
+		return c.LookupIP(ctx, name)
+	}
+	return net.DefaultResolver.LookupIP(ctx, "ip", name)
+}
+
+// systemResolver is cfg.SystemResolver, or the first nameserver in
+// /etc/resolv.conf of the family, as host:port; "" for none.
+func (c Config) systemResolver() string {
+	if c.SystemResolver != nil {
+		return c.SystemResolver()
+	}
+	cc, err := dns.ClientConfigFromFile("/etc/resolv.conf")
+	if err != nil {
+		return ""
+	}
+	for _, s := range cc.Servers {
+		if ok, literal := c.Family.Allows(s); ok && literal {
+			return net.JoinHostPort(s, cc.Port)
+		}
+	}
+	return ""
+}
+
+// lookupPTR is cfg.LookupPTR, or the first PTR the system resolver has for
+// ip, asked as discovery asks everything; "" for none.
+func (c Config) lookupPTR(ctx context.Context, d *run, ip net.IP) string {
+	if c.LookupPTR != nil {
+		return c.LookupPTR(ctx, ip)
+	}
+	res := c.systemResolver()
+	rev, err := dns.ReverseAddr(ip.String())
+	if res == "" || err != nil {
+		return ""
+	}
+	r, err := d.query(ctx, res, rev, dns.TypePTR)
+	if err != nil || r.Rcode != dns.RcodeSuccess {
+		return ""
+	}
+	for _, rr := range r.Answer {
+		if p, ok := rr.(*dns.PTR); ok {
+			return p.Ptr
+		}
+	}
+	return ""
+}
+
+// query asks server for qname of qtype with RD set, over UDP, and over TCP
+// when the answer is truncated or none comes. Each try is paced
+// (Config.Pace). Any rcode is an answer. A response that does not unpack in
+// full (a malformed SvcParam fails the whole message) still has its header,
+// and is returned with the error: the RA bit and the rcode can be read off
+// it. Only no response at all leaves r nil.
+func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*dns.Msg, error) {
+	m := new(dns.Msg)
+	m.SetQuestion(qname, qtype) // sets RD
+	m.SetEdns0(ednsUDPSize, false)
+	if d.cfg.Prepare != nil {
+		d.cfg.Prepare(m)
+	}
+	pace := func() {
+		if d.cfg.Pace != nil {
+			d.cfg.Pace()
+		}
+	}
+	c := &dns.Client{Net: "udp", Timeout: d.cfg.timeout()}
+	pace()
+	r, _, err := c.ExchangeContext(ctx, m, server)
+	if r != nil && err != nil && r.Response && r.Id == m.Id {
+		return r, err // malformed; over TCP it would be the same
+	}
+	if err == nil && !r.Truncated {
+		return r, nil
+	}
+	c.Net = "tcp"
+	pace()
+	r2, _, err2 := c.ExchangeContext(ctx, m, server)
+	switch {
+	case err2 == nil:
+		return r2, nil
+	case r2 != nil && r2.Response && r2.Id == m.Id:
+		return r2, err2
+	case err == nil:
+		return r, nil // truncated, and TCP failed: what UDP gave
+	}
+	return nil, err
+}
+
+// svcbQuery asks server for qname SVCB (query).
+func (d *run) svcbQuery(ctx context.Context, server, qname string) (*dns.Msg, error) {
+	return d.query(ctx, server, qname, dns.TypeSVCB)
+}
+
+// reply is what came of one question: the rcode of the last response (-1 for
+// none, -2 for one that did not unpack), an AliasMode record followed, and
+// the signal read from it.
+type reply struct {
+	qname string // as asked
+	owner string // whose records were read: qname, or the alias target
+	rcode int
+	err   error
+	sig   svcbSignal
+}
+
+const (
+	rcodeNoAnswer  = -1
+	rcodeMalformed = -2
+)
+
+// matches says whether the reply is a signal whose style agrees with the
+// server type. A reply that still holds an AliasMode record, the second one,
+// or one to ".", is none: the ServiceMode records beside it do not count (RFC
+// 9460 section 2.4.1).
+func (r reply) matches(stype ServerType) bool {
+	if r.rcode != dns.RcodeSuccess || r.sig.alias != "" {
+		return false
+	}
+	switch r.sig.style {
+	case styleAuth:
+		return stype == Auth
+	case styleResolver:
+		return stype == Resolver
+	}
+	return false
+}
+
+// note adds a line on a question and its outcome.
+func (d *run) note(qname, via, outcome string) {
+	q := "asked " + qname + " SVCB"
+	if via != "" {
+		q += " (" + via + ")"
+	}
+	d.res.Asked = append(d.res.Asked, q+": "+outcome)
+}
+
+// describe says what a reply is, for its line.
+func (d *run) describe(r reply) string {
+	switch {
+	case r.rcode == rcodeNoAnswer:
+		return "no answer"
+	case r.rcode == rcodeMalformed:
+		return "malformed answer: " + r.err.Error()
+	case r.rcode != dns.RcodeSuccess:
+		if s, ok := dns.RcodeToString[r.rcode]; ok {
+			return s
+		}
+		return "rcode " + strconv.Itoa(r.rcode)
+	case r.sig.alias == ".":
+		return "alias to ., no service"
+	case r.sig.alias != "":
+		return "alias again, to " + strings.TrimSuffix(r.sig.alias, ".") +
+			"; not followed"
+	case r.sig.records == 0:
+		return "no SVCB"
+	case r.sig.style == "":
+		return "SVCB without alpn or oots"
+	case r.matches(d.res.Type):
+		return r.sig.style + " signal"
+	}
+	return r.sig.style + " signal, contradicts the type"
+}
+
+// ask asks server for qname SVCB and reads the reply (read). via names a
+// server other than the target.
+func (d *run) ask(ctx context.Context, server, qname, via string) reply {
+	r, err := d.svcbQuery(ctx, server, qname)
+	return d.read(ctx, server, qname, via, r, err)
+}
+
+// read reads the response r to qname, follows an AliasMode record in it once,
+// from the same server, and notes each question asked and what came of it.
+func (d *run) read(ctx context.Context, server, qname, via string, r *dns.Msg, err error) reply {
+	rep := reply{qname: qname, owner: qname}
+	rep.take(r, err, d.cfg.DoHPath)
+	if a := rep.sig.alias; a != "" && a != "." {
+		d.note(qname, via, "alias to "+strings.TrimSuffix(a, "."))
+		alias := "alias"
+		if via != "" {
+			alias = via + ", alias"
+		}
+		r, err = d.svcbQuery(ctx, server, a)
+		rep = reply{qname: qname, owner: a}
+		rep.take(r, err, d.cfg.DoHPath)
+		d.proveResolver(server, rep)
+		d.note(a, alias, d.describe(rep))
+		return rep
+	}
+	d.proveResolver(server, rep)
+	d.note(qname, via, d.describe(rep))
+	return rep
+}
+
+// proveResolver makes the target a resolver when it gave a resolver-style
+// answer to _dns.resolver.arpa, whatever its RA bit said: only a resolver
+// answers that special-use name (RFC 9462 section 4). Quad9 answers it with
+// RA clear. It counts only for an answer from the target itself, first
+// question or second.
+func (d *run) proveResolver(server string, rep reply) {
+	if server != d.res.Server || d.res.Type == Resolver ||
+		!strings.EqualFold(rep.qname, "_dns."+resolverArpa) ||
+		!rep.matches(Resolver) {
+		return
+	}
+	d.res.Type, d.res.Why = Resolver, "answers resolver.arpa"
+}
+
+// take fills in the reply from response r and error err.
+func (rep *reply) take(r *dns.Msg, err error, dohPath string) {
+	switch {
+	case r == nil:
+		rep.rcode, rep.err = rcodeNoAnswer, err
+	case err != nil:
+		rep.rcode, rep.err = rcodeMalformed, err
+	default:
+		rep.rcode = r.Rcode
+		if r.Rcode == dns.RcodeSuccess {
+			rep.sig = readSignal(r.Answer, r.Extra, rep.owner, dohPath)
+		}
+	}
+}
+
+// settle takes the answer to the right question: a signal that matches the
+// type is used. Otherwise an auth server that said NOTAUTH or REFUSED has the
+// system resolver asked the same question, and failing that, the target stays
+// with udp.
+func (d *run) settle(ctx context.Context, got reply) {
+	if got.matches(d.res.Type) {
+		d.use(ctx, got)
+		return
+	}
+	if d.res.Type == Auth && (got.rcode == dns.RcodeNotAuth ||
+		got.rcode == dns.RcodeRefused) {
+		res := d.cfg.systemResolver()
+		switch {
+		case res == "":
+			d.res.Asked = append(d.res.Asked, "no system resolver to ask")
+		case res != d.res.Server:
+			if alt := d.ask(ctx, res, got.qname, "system resolver"); alt.matches(d.res.Type) {
+				d.use(ctx, alt)
+				return
+			}
+		}
+	}
+	d.stayUDP("no transport signal")
+}
+
+// stayUDP gives the target the one endpoint it has without a signal: udp at
+// its own address, on the port discovery asked on. why says what was
+// missing.
+func (d *run) stayUDP(why string) {
+	d.res.Outcome, d.res.JudgedBy = why, ""
+	d.res.Endpoints = []Endpoint{{Transport: KindUDP, IP: d.res.Addrs[0],
+		Port: d.cfg.port(), Weight: -1, Share: 1}}
+}
+
+// use turns a signal into the target's endpoints: the addresses of each one's
+// target name, its TLS name, and its share of the load. A resolver's
+// endpoints are judged: by address when they came through resolver.arpa,
+// else by the name asked about.
+func (d *run) use(ctx context.Context, got reply) {
+	res := d.res
+	ddr := dns.IsSubDomain(resolverArpa, got.qname)
+	if res.Type == Resolver {
+		res.JudgedBy = ByName
+		if ddr {
+			res.JudgedBy = ByAddress
+		}
+	}
+	res.Ignored = append(res.Ignored, got.sig.ignored...)
+	owner := got.owner
+	for _, ep := range got.sig.eps {
+		if ep.target == "" {
+			// udp the signal does not name: the server itself.
+			res.Endpoints = append(res.Endpoints, Endpoint{Transport: KindUDP,
+				IP: res.Addrs[0], Port: d.cfg.port(), Weight: -1})
+			continue
+		}
+		cands := ep.extra
+		if len(cands) == 0 {
+			cands = ep.hints
+		}
+		// Never ask A or AAAA for resolver.arpa (RFC 9462 section 4), nor
+		// for the _dns owner a "." target stands for: those stand for the
+		// target itself.
+		named := !strings.EqualFold(ep.target, owner) &&
+			!dns.IsSubDomain(resolverArpa, ep.target)
+		if len(cands) == 0 && named {
+			cands, _ = d.cfg.lookupIP(ctx, ep.target)
+		}
+		var ok []net.IP
+		for _, ip := range cands {
+			if d.cfg.familyOK(ip) {
+				ok = append(ok, ip)
+			}
+		}
+		if len(ok) == 0 && named {
+			// The service is at its target's addresses: with none, of the
+			// family asked for, it is not used, not sent to the address
+			// discovery asked.
+			res.Ignored = append(res.Ignored, ep.kind+": no address for "+
+				strings.TrimSuffix(ep.target, "."))
+			continue
+		}
+		// TLS sends and checks the target name, never resolver.arpa (RFC
+		// 9462 section 6.3), nor a _dns owner name.
+		sni := strings.TrimSuffix(ep.target, ".")
+		if !named {
+			sni = res.Name
+		}
+		httpHost := sni
+		if ddr {
+			// The URI host is the resolver's own address (RFC 9462
+			// section 6.3).
+			httpHost = res.Addrs[0].String()
+		}
+		port := ep.port
+		if port == 0 {
+			port = d.cfg.port()
+		}
+		for _, ip := range chooseAddrs(ok, res.Addrs) {
+			res.Endpoints = append(res.Endpoints, Endpoint{Transport: ep.kind,
+				IP: ip, Port: port, SNI: sni, HTTPHost: httpHost,
+				DoHPath: ep.path, Weight: ep.weight})
+		}
+	}
+	res.Ignored = dedup(res.Ignored)
+	if got.sig.style == styleAuth {
+		d.shareOOTS(got.sig)
+	} else {
+		for i := range res.Endpoints {
+			res.Endpoints[i].Share = 1
+		}
+	}
+	if len(res.Endpoints) == 0 {
+		d.stayUDP("no usable transport in signal")
+		return
+	}
+	if res.JudgedBy != "" {
+		for i := range res.Endpoints {
+			d.judge(ctx, &res.Endpoints[i])
+		}
+	}
+}
+
+// chooseAddrs picks where an endpoint's queries go: the target's own
+// addresses among the candidates, if any, so the load stays where it was
+// aimed; else the candidates; else the target's own, which only a "." or
+// resolver.arpa target, standing for the target, reaches.
+func chooseAddrs(candidates, own []net.IP) []net.IP {
+	var both []net.IP
+	for _, c := range candidates {
+		for _, o := range own {
+			if c.Equal(o) {
+				both = append(both, c)
+			}
+		}
+	}
+	switch {
+	case len(both) > 0:
+		return both
+	case len(candidates) > 0:
+		return candidates
+	default:
+		return own
+	}
+}
+
+// shareOOTS gives the endpoints of an auth-style signal their shares,
+// TransportPool's over the transports that have an endpoint here: one with
+// no address of the family asked for is left out, as if the signal did not
+// name it. A transport at several addresses shares its part among them.
+// Endpoints with no share are dropped. With no encrypted transport in the
+// pool, udp has it all; if the signal offered some and none is usable, the
+// target stays with udp.
+func (d *run) shareOOTS(sig svcbSignal) {
+	res := d.res
+	enc := map[string]uint8{}
+	n := map[string]int{}
+	for _, e := range res.Endpoints {
+		n[e.Transport]++
+		if isEncrypted(e.Transport) {
+			enc[e.Transport] = uint8(e.Weight)
+		}
+	}
+	pool := ootsShares(enc, sig.udp)
+	if len(pool) == 0 || (len(pool) == 1 && pool[KindUDP] > 0) {
+		if sig.offered > 0 {
+			res.Endpoints = nil // stayUDP says why
+			return
+		}
+		res.UDPOnly = true
+		pool = map[string]int{KindUDP: PoolScale}
+		if n[KindUDP] == 0 {
+			// udp:0 and nothing else: udp stays the last resort, at the
+			// server itself.
+			res.Endpoints = append(res.Endpoints, Endpoint{Transport: KindUDP,
+				IP: res.Addrs[0], Port: d.cfg.port(), Weight: sig.udp})
+			n[KindUDP] = 1
+		}
+	}
+	var kept []Endpoint
+	for _, e := range res.Endpoints {
+		if w := pool[e.Transport]; w > 0 {
+			e.Share = max(w/n[e.Transport], 1)
+			kept = append(kept, e)
+		}
+	}
+	res.Endpoints = kept
+}
+
+// Usable returns the endpoints queries may go to: all of them, or with
+// Config.Strict a resolver's that are verified or opportunistic.
+func (r *Result) Usable() []Endpoint {
+	if r.JudgedBy == "" || !r.cfg.Strict {
+		return r.Endpoints
+	}
+	var ok []Endpoint
+	for _, e := range r.Endpoints {
+		if e.Verdict != Unverified {
+			ok = append(ok, e)
+		}
+	}
+	return ok
+}
