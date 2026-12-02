@@ -767,6 +767,41 @@ func TestAProbeHoldsItsClaimWhileItsExchangeRuns(t *testing.T) {
 	after[0].backoffProbe.release()
 }
 
+// Once its exchange has begun, a probe's claim holds past the longest
+// exchange the client runs: a Do53 UDP read, then a TCP dial and a TCP read
+// whose deadline is set only once the dial is done, each up to the client's
+// timeout, and the time between holdForExchange and the exchange's start.
+// Held for three timeouts exactly, the claim ran out just before such an
+// exchange ended, and another query could claim a second probe beside it.
+// On the server's backoff and on the zone's.
+func TestAnExchangeClaimOutlastsTheLongestExchange(t *testing.T) {
+	probeBackoffPolicy(t)
+	imr, servers := probeImr(t, 53, "ns.probe.test.")
+	srv := servers["ns.probe.test."]
+	zone := probeZoneOf(t, imr)
+	const addr = "192.0.2.1"
+	srv.RecordAddressFailure(addr, core.TransportDo53, errors.New("i/o timeout"))
+	zone.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	ep := endpointDial{server: srv, addr: addr}
+	now := time.Now()
+	c, ok := claimEndpointProbe(ep, zone, core.TransportDo53, true, true, now)
+	if !ok {
+		t.Fatal("setup: no claim")
+	}
+	defer c.release()
+	if !c.holdForExchange(ep, zone, core.TransportDo53, now) {
+		t.Fatal("holdForExchange refused the claim's own endpoint")
+	}
+	end := now.Add(3*core.DefaultClientTimeout + 500*time.Millisecond)
+	if !c.mayDial(ep, zone, core.TransportDo53, end) {
+		t.Errorf("the claim no longer holds %v after the exchange began; want it held past three client timeouts", end.Sub(now))
+	}
+	if other, ok := claimEndpointProbe(ep, zone, core.TransportDo53, true, true, end); ok {
+		other.release()
+		t.Errorf("another query claimed the probe %v after the exchange began, while it could still run", end.Sub(now))
+	}
+}
+
 // A backoff probe that is also a suspect address family's probe, and is not
 // sent after all, gives the family's probe back with its claim: the next
 // query probes at once. Kept, the family's probe held every endpoint of the

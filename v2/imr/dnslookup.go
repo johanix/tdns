@@ -424,7 +424,7 @@ func (imr *Imr) warnNoTuples(ctx context.Context, qname, zoneName string, zone *
 // backoffProbeHold is how long a probe of an endpoint in backoff
 // (claimBackoffProbe) holds back the next probe of it, counted from the
 // claim: an endpoint that stays down is asked at most once in that time.
-// While the probe's exchange runs, the claim holds whatever the time
+// While the probe's exchange runs, the claim holds until it ends
 // (backoffClaim.holdForExchange), so that two are never in flight at once.
 // A variable so that a test can shorten it.
 var backoffProbeHold = core.DefaultClientTimeout
@@ -433,11 +433,15 @@ var backoffProbeHold = core.DefaultClientTimeout
 // exchange has begun (backoffClaim.holdForExchange): longer than an exchange
 // can take, which may be more than backoffProbeHold. A Do53 exchange is a
 // UDP leg and, after a truncated answer or a transient error, a TCP leg,
-// whose dial and read each take up to the client's timeout: three timeouts
-// in all. A DoT exchange is a dial and a read. The claim is given back its
-// own hold when the exchange ends (backoffClaim.exchangeEnded); this bound
-// only matters should that never come.
-const backoffProbeExchangeHold = 3 * core.DefaultClientTimeout
+// whose dial and read each take up to the client's timeout: three timeouts.
+// A DoT exchange is a dial and a read. On top of those comes one timeout of
+// margin: each leg's deadline is set only when that leg starts, and some
+// time passes between holdForExchange and the start of the exchange, so
+// three timeouts exactly could run out just before the exchange ended. The
+// claim is given back its own hold when the exchange ends
+// (backoffClaim.exchangeEnded); this bound only matters should that never
+// come.
+const backoffProbeExchangeHold = 4 * core.DefaultClientTimeout
 
 // selectOrProbe is the query loop's last selection (awaitUsableTuples):
 // selectServerTuples, and the probe of an endpoint in backoff when it leaves

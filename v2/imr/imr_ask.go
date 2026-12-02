@@ -167,6 +167,9 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 					addr, nsname, core.TransportToString[effTransport], server.GetAlpn(), qname, dns.TypeToString[qtype])
 			}
 
+			// wireTransport is the transport tryServer attempted, the one
+			// the endpoint's backoff is kept under, not xres.WireTransport:
+			// a Do53 answer that came over TCP after TC=1 is still Do53 here.
 			r, _, wireTransport, ep, err := imr.tryServer(ctx, server, zone, addr, transport, m, qname, qtype, dnskeyBypass, trafficClass(ctx, privacy), attemptSelection{family: tuple.Family, probe: tuple.Probe, tried: triedBefore, dnskey: dnskey, backoffProbe: tuple.backoffProbe})
 			if dnskeyBypass {
 				// Under the endpoint tryServer dialed. An attempt that
