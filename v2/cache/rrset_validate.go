@@ -533,9 +533,9 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 // RRset (validateSignatures no longer lets them): in a key rollover, where the
 // old key and the new both sign, the same RRset was Secure or not by the order
 // of its signatures. The fetch stays for an RRset that no held key validates.
-// A group stays ahead of the
-// next whatever keys are held: the signatures over a wildcard answer's owner
-// come before its expansion signatures (validateExpansion).
+// A group stays ahead of the next whatever keys are held: the signatures over
+// a wildcard answer's owner come before its expansion signatures
+// (validateExpansion).
 func (rrcache *RRsetCacheT) heldKeysFirst(groups ...[]dns.RR) []*dns.RRSIG {
 	var sigs []*dns.RRSIG
 	for _, group := range groups {
