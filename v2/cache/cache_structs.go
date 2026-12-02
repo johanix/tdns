@@ -81,7 +81,10 @@ type RRsetCacheT struct {
 	// hints are the writers, and all do exactly that, holding serverMapMu:
 	// AddServers copies, adds and stores, and two writers for one zone
 	// interleaving those steps would each store a map without the other's
-	// servers (#682).
+	// servers (#682). They store, and the expiry, eviction and flushes
+	// remove, through storeServerMapLocked and removeServerMapLocked, which
+	// count the servers a zone's map lets go toward the auth-server slots'
+	// next sweep (authserver_slots.go).
 	//
 	// The invariant exists because IterativeDNSQuery writes into the server
 	// map it is given (adding servers resolved from glue, pruning expired
@@ -147,20 +150,23 @@ type RRsetCacheT struct {
 	// configured number, 0 for DefaultAuthServerSlots. authServerHold is
 	// how long after it was last handed out an instance is kept whatever
 	// the slots say, in nanoseconds (SetAuthServerHold). authServerUse is
-	// the clock an instance's last use is read on. authServerSweepAt is the
-	// size the map must exceed before the next sweep, 0 before the first;
-	// written under serverMapMu. authServerSweeps counts the sweeps that
-	// read the zones' maps. evicted holds what the evicted instances
-	// counted and evictedServers how many there were, both since
-	// statsSince; guarded by statsMu (evicted's counters by its own lock as
-	// well).
-	authServerSlots   atomic.Int64
-	authServerHold    atomic.Int64
-	authServerUse     atomic.Uint64
-	authServerSweepAt atomic.Int64
-	authServerSweeps  atomic.Uint64
-	evicted           *AuthServer
-	evictedServers    uint64
+	// the clock an instance's last use is read on. authServerSweepAt is
+	// what the map's size and authServerReleased together must exceed
+	// before the next sweep, 0 before the first (sweepDue).
+	// authServerReleased counts the servers that zones' maps let go since
+	// the last sweep (releaseListingsLocked). Both are written under
+	// serverMapMu. authServerSweeps counts the sweeps that read the zones'
+	// maps. evicted holds what the evicted instances counted and
+	// evictedServers how many there were, both since statsSince; guarded by
+	// statsMu (evicted's counters by its own lock as well).
+	authServerSlots    atomic.Int64
+	authServerHold     atomic.Int64
+	authServerUse      atomic.Uint64
+	authServerSweepAt  atomic.Int64
+	authServerReleased atomic.Int64
+	authServerSweeps   atomic.Uint64
+	evicted            *AuthServer
+	evictedServers     uint64
 }
 
 // ServerTLSARecords is the validated TLSA cache for one nameserver, keyed by

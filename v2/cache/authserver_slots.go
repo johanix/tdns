@@ -19,8 +19,15 @@ import (
 // The slots count the instances that no zone's ServerMap lists. Once there
 // are more of those than the slots, the least recently used of them are
 // evicted, down to seven eighths of the slots. A sweep reads every zone's map,
-// so it runs only once the map has grown by an eighth of the slots since the
-// last one, whatever that one could evict: not once per new name.
+// so it does not run on every change that can add an unlisted instance: a
+// new name, and a server that a zone's map stops listing, as when the map
+// goes with the zone's NS RRset (releaseListingsLocked). It runs once the
+// changes since the last sweep may have taken the unlisted instances over
+// the slots, and no sooner than an eighth of the slots' worth of them,
+// whatever the last sweep could evict (sweepDue). Counting new names alone
+// did not bound them: the listed instances take no slot, so once their
+// zones' maps went, nothing evicted them until as many new names again had
+// come, and a resolver that had met all its nameservers kept every one.
 //
 // An instance that a zone's ServerMap lists is never evicted, and takes no
 // slot. Queries into the zone reach it through that map (FindClosestKnownZone,
@@ -32,7 +39,9 @@ import (
 // handed out a listed instance says nothing about its use: zone maps hand it
 // out without asking, and the busiest servers, the root's and the TLDs', are
 // listed ones. A listed instance lives as long as the zone's map does, and
-// that goes with the zone's NS RRset, so the RRset cache bounds them.
+// that goes with the zone's NS RRset, so the RRset cache bounds them. When a
+// zone's map lets an instance go, that is its last use: one a zone listed
+// until then is not the first to be evicted.
 //
 // An unlisted instance is reached only through GetOrCreateAuthServer, so when
 // it last handed one out is when it was last used. A caller that takes one
@@ -44,7 +53,7 @@ import (
 // within the auth-server hold is never evicted (SetAuthServerHold): the
 // resolver sets the hold to twice its query budget, the limit on an address
 // lookup. Names first met within the hold may take the map over the slots
-// for that long.
+// for that long, and until the next sweep.
 //
 // A query can still hold an instance when it is evicted: one it took from a
 // copy of a zone's map, when the zone's map has gone since. That is not
@@ -119,7 +128,7 @@ func (rrcache *RRsetCacheT) touch(as *AuthServer) {
 // caller must hold neither serverMapMu nor statsMu.
 func (rrcache *RRsetCacheT) boundAuthServers() {
 	slots := rrcache.AuthServerSlots()
-	if rrcache.AuthServerMap.Count() <= max(slots, int(rrcache.authServerSweepAt.Load())) {
+	if !rrcache.sweepDue(slots) {
 		return
 	}
 	// Folded once serverMapMu is let go. AuthServerStats holds statsMu
@@ -145,7 +154,7 @@ func (rrcache *RRsetCacheT) boundAuthServers() {
 func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 	rrcache.serverMapMu.Lock()
 	defer rrcache.serverMapMu.Unlock()
-	if rrcache.AuthServerMap.Count() <= max(slots, int(rrcache.authServerSweepAt.Load())) {
+	if !rrcache.sweepDue(slots) {
 		return nil
 	}
 	rrcache.authServerSweeps.Add(1)
@@ -201,15 +210,70 @@ func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 		}
 	}
 	// The next sweep once the unlisted instances may have gone over the
-	// slots again, and not before the map has grown by another eighth of
-	// them: a sweep that could not get down to seven eighths, the rest being
-	// listed or within the hold, is not repeated for every new name.
+	// slots again, and not before another eighth of them in new names and
+	// released listings (sweepDue): a sweep that could not get down to seven
+	// eighths, the rest being listed or within the hold, is not repeated for
+	// every new name.
 	rrcache.authServerSweepAt.Store(int64(held + max(slots-unlisted, step)))
+	rrcache.authServerReleased.Store(0)
 	if rrcache.Debug {
 		rrcache.DebugLog().Printf("boundAuthServers: %d auth servers held, %d of them listed by a zone; %d unlisted (%d slots), %d evicted",
 			held, held-unlisted, unlisted, slots, len(evicted))
 	}
 	return evicted
+}
+
+// sweepDue reports whether a sweep is due: whether the instances made and the
+// listings released (releaseListingsLocked) since the last sweep may have
+// taken the instances that no zone lists over the slots, and are at least an
+// eighth of the slots. Each adds at most one unlisted instance, and the last
+// sweep set authServerSweepAt to the instances it left plus the room the
+// unlisted ones had then, or an eighth of the slots if more.
+func (rrcache *RRsetCacheT) sweepDue(slots int) bool {
+	grown := rrcache.AuthServerMap.Count() + int(rrcache.authServerReleased.Load())
+	return grown > max(slots, int(rrcache.authServerSweepAt.Load()))
+}
+
+// releaseListingsLocked counts toward the next sweep (sweepDue) each server
+// that old, a zone's map, lists and next, the map that replaces it (nil when
+// it goes), does not list under the same name: each may now be listed by no
+// zone. It counts each as used now, too: a zone's map hands its servers out
+// without GetOrCreateAuthServer, so one a zone listed until now would
+// otherwise look idle since the referral that brought it, and be evicted
+// first. The caller holds serverMapMu, as every writer of ServerMap does
+// (removeServerMapLocked, storeServerMapLocked), and calls boundAuthServers
+// once it has let go of it.
+func (rrcache *RRsetCacheT) releaseListingsLocked(old, next map[string]*AuthServer) {
+	released := 0
+	for key, as := range old {
+		if as == nil || next[key] == as {
+			continue
+		}
+		as.lastUse.Store(rrcache.authServerUse.Add(1))
+		released++
+	}
+	if released > 0 {
+		rrcache.authServerReleased.Add(int64(released))
+	}
+}
+
+// removeServerMapLocked removes zone's server map, for a caller holding
+// serverMapMu, and counts the servers it listed toward the next sweep
+// (releaseListingsLocked).
+func (rrcache *RRsetCacheT) removeServerMapLocked(zone string) {
+	if old, ok := rrcache.ServerMap.Get(zone); ok {
+		rrcache.ServerMap.Remove(zone)
+		rrcache.releaseListingsLocked(old, nil)
+	}
+}
+
+// storeServerMapLocked stores sm as zone's server map, for a caller holding
+// serverMapMu, and counts the servers the map it replaces listed and sm does
+// not toward the next sweep (releaseListingsLocked).
+func (rrcache *RRsetCacheT) storeServerMapLocked(zone string, sm map[string]*AuthServer) {
+	old, _ := rrcache.ServerMap.Get(zone)
+	rrcache.ServerMap.Set(zone, sm)
+	rrcache.releaseListingsLocked(old, sm)
 }
 
 // foldEvicted folds the counters of as, just evicted, into the evicted

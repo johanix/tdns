@@ -159,12 +159,13 @@ func (rrcache *RRsetCacheT) Get(qname string, qtype uint16) *CachedRRset {
 		if qtype == dns.TypeNS {
 			rrcache.serverMapMu.Lock()
 			if !rrcache.keepsServerMap(qname) {
-				rrcache.ServerMap.Remove(qname)
+				rrcache.removeServerMapLocked(qname)
 				if rrcache.Debug {
 					rrcache.Logger.Printf("RRsetCache: Removed ServerMap entry for zone %s due to NS expiry", qname)
 				}
 			}
 			rrcache.serverMapMu.Unlock()
+			rrcache.boundAuthServers()
 		}
 		return nil
 	}
@@ -304,12 +305,14 @@ func (rrcache *RRsetCacheT) forgetServerMapWithoutNS(zone string) {
 	if core.CanonicalizeName(zone) == "." {
 		return
 	}
+	// Deferred first, so it runs after the unlock: it takes serverMapMu.
+	defer rrcache.boundAuthServers()
 	rrcache.serverMapMu.Lock()
 	defer rrcache.serverMapMu.Unlock()
 	if rrcache.keepsServerMap(zone) || rrcache.RRsets.Has(rrsetKey(zone, dns.TypeNS)) {
 		return
 	}
-	rrcache.ServerMap.Remove(zone)
+	rrcache.removeServerMapLocked(zone)
 	if rrcache.Debug {
 		rrcache.Logger.Printf("RRsetCache: removed ServerMap entry for zone %s with its evicted NS RRset", zone)
 	}
@@ -396,9 +399,10 @@ func (rrcache *RRsetCacheT) FlushDomain(domain string, keepStructural bool) (int
 			}
 		}
 		for _, key := range auxKeys {
-			rrcache.ServerMap.Remove(key)
+			rrcache.removeServerMapLocked(key)
 		}
 		rrcache.serverMapMu.Unlock()
+		rrcache.boundAuthServers()
 	}
 
 	return removed, nil
@@ -464,9 +468,10 @@ func (rrcache *RRsetCacheT) FlushAll() int {
 		}
 	}
 	for _, key := range auxKeys {
-		rrcache.ServerMap.Remove(key)
+		rrcache.removeServerMapLocked(key)
 	}
 	rrcache.serverMapMu.Unlock()
+	rrcache.boundAuthServers()
 
 	rrcache.forgetZoneStates(".")
 
@@ -600,9 +605,10 @@ func (rrcache *RRsetCacheT) AddStub(zone string, servers []AuthServer) error {
 		rrcache.DebugLog().Printf("rrcache: Adding stubs for zone %s to cache", zone)
 	}
 	rrcache.serverMapMu.Lock()
-	rrcache.ServerMap.Set(zone, authservers)
+	rrcache.storeServerMapLocked(zone, authservers)
 	rrcache.stubZones.Set(zone, struct{}{})
 	rrcache.serverMapMu.Unlock()
+	rrcache.boundAuthServers() // the servers a learned map listed may go
 	return nil
 }
 
@@ -631,7 +637,7 @@ func (rrcache *RRsetCacheT) stubSignal(server *AuthServer) SignalSpec {
 // zone's servers from a referral on the next query into it.
 func (rrcache *RRsetCacheT) RemoveStub(zone string) {
 	rrcache.serverMapMu.Lock()
-	rrcache.ServerMap.Remove(zone)
+	rrcache.removeServerMapLocked(zone)
 	rrcache.stubZones.Remove(zone)
 	rrcache.serverMapMu.Unlock()
 }
@@ -665,7 +671,7 @@ func (rrcache *RRsetCacheT) AddServers(zone string, sm map[string]*AuthServer) e
 	if rrcache.Debug {
 		rrcache.DebugLog().Printf("rrcache: Adding servers for zone %s to cache", zone)
 	}
-	rrcache.ServerMap.Set(zone, serverMap)
+	rrcache.storeServerMapLocked(zone, serverMap)
 	return nil
 }
 
@@ -1122,7 +1128,7 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 		for name, server := range authMap {
 			authMap[name] = rrcache.sharedServerLocked(name, server)
 		}
-		rrcache.ServerMap.Set(".", authMap)
+		rrcache.storeServerMapLocked(".", authMap)
 	}
 	rrcache.serverMapMu.Unlock()
 	rrcache.boundAuthServers()
