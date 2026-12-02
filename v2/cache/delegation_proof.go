@@ -5,7 +5,6 @@ package cache
 
 import (
 	"context"
-	"log"
 	"slices"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -21,8 +20,11 @@ type dsProofKey struct{}
 //
 // The closest zone above the child that decides (judgedZone) settles it:
 //
-//   - None: the verdict referrals always gave, Insecure with a trust anchor and
-//     Indeterminate without.
+//   - None: the verdict referrals always gave, Insecure once a trust anchor key
+//     has been loaded (hasTrustAnchorKey) and Indeterminate before that, as on
+//     main. A DS anchor gets its key only when start-up activation matches it
+//     to its zone's DNSKEY RRset. If that never succeeds, this stays
+//     Indeterminate, failing closed, until a restart.
 //   - Insecure or Indeterminate: nothing below it has a chain of trust either,
 //     and the child takes its state.
 //   - Secure: the parent signs its delegations, so a child without a DS must be
@@ -43,13 +45,13 @@ type dsProofKey struct{}
 // A stub or forward zone at or above the child, below the zone that decides,
 // keeps the old verdict: its servers are the operator's, and the public tree
 // does not speak for it.
-func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string, authority []dns.RR, fetcher RRsetFetcher) (ValidationState, bool) {
+func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string, authority []dns.RR) (ValidationState, bool) {
 	child = dns.Fqdn(child)
 	if child == "." {
 		return ValidationStateNone, false
 	}
 	legacy := ValidationStateIndeterminate
-	if rrcache.anyTrustAnchor() {
+	if rrcache.hasTrustAnchorKey() {
 		legacy = ValidationStateInsecure
 	}
 	var parentName string
@@ -61,7 +63,7 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 				break
 			}
 		}
-		if n == "." || (rrcache.ConfiguredZone != nil && rrcache.ConfiguredZone(n)) {
+		if n == "." || rrcache.configuredZone(n) {
 			return legacy, true
 		}
 	}
@@ -80,12 +82,12 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 		// A DS question asked for another referral was itself answered with a
 		// referral. What the cache holds is all there is to go on: asking again
 		// from here is how two lying servers would keep the resolver asking.
-		fetcher = nil
+		ctx = context.WithValue(ctx, noFetchKey{}, true)
 	} else {
 		ctx = context.WithValue(ctx, dsProofKey{}, true)
 	}
 
-	switch rrcache.cutProof(ctx, child, rrsetsOf(authority), fetcher) {
+	switch rrcache.cutProof(ctx, child, rrsetsOf(authority)) {
 	case evidenceInsecureCut:
 		return ValidationStateInsecure, true
 	case evidenceUnjudged:
@@ -95,7 +97,7 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 		if n == "." {
 			continue // the root has no parent side to ask
 		}
-		switch ev := rrcache.delegationEvidence(ctx, n, fetcher); ev {
+		switch ev := rrcache.delegationEvidence(ctx, n); ev {
 		case evidenceSecureCut, evidenceNoCut:
 			if core.EqualNames(n, child) {
 				if ev == evidenceSecureCut {
@@ -106,14 +108,14 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 			continue
 		case evidenceInsecureCut:
 			if !core.EqualNames(n, child) {
-				rrcache.markZoneInsecure(n)
+				rrcache.markZoneState(n, ValidationStateInsecure)
 			}
 			return ValidationStateInsecure, true
 		case evidenceUnjudged:
 			return ValidationStateIndeterminate, true
 		default:
 			if rrcache.Verbose {
-				log.Printf("ReferralChildState: the DS question at %q below secure zone %q got %s; %q not entered",
+				rrcache.Logger.Printf("ReferralChildState: the DS question at %q below secure zone %q got %s; %q not entered",
 					n, parentName, evidenceToString[ev], child)
 			}
 		}
@@ -155,7 +157,7 @@ func (rrcache *RRsetCacheT) judgedZone(name string, zone *Zone) bool {
 //   - evidenceUnjudged: NSEC3 records over the iteration limit and nothing
 //     else, or an NSEC3 proof that ran out of hashes (nsec3HashBudget).
 //   - evidenceNone: nothing in sets proves anything about name.
-func (rrcache *RRsetCacheT) cutProof(ctx context.Context, name string, sets []*core.RRset, fetcher RRsetFetcher) cutEvidence {
+func (rrcache *RRsetCacheT) cutProof(ctx context.Context, name string, sets []*core.RRset) cutEvidence {
 	for _, set := range sets {
 		if set == nil || set.RRtype != dns.TypeNSEC || !core.EqualNames(set.Name, name) {
 			continue
@@ -164,12 +166,12 @@ func (rrcache *RRsetCacheT) cutProof(ctx context.Context, name string, sets []*c
 		if proof == nil {
 			continue
 		}
-		if state, err := rrcache.ValidateRRset(ctx, proof, fetcher); err != nil || state != ValidationStateSecure {
+		if state, err := rrcache.ValidateRRset(ctx, proof); err != nil || state != ValidationStateSecure {
 			continue
 		}
 		return nsecCutEvidence(proof.RRs)
 	}
-	return rrcache.nsec3CutProof(ctx, name, sets, fetcher)
+	return rrcache.nsec3CutProof(ctx, name, sets)
 }
 
 // nsecCutEvidence reads the NSEC records at a name, from the zone above it,
@@ -199,7 +201,7 @@ func nsecCutEvidence(rrs []dns.RR) cutEvidence {
 // algorithm or unknown flags are ignored (sections 8.1 and 8.2), cover is
 // strict, and hashes compare as octets. Records over the iteration limit are
 // set aside, and a proof that needs them, or runs out of hashes, is unjudged.
-func (rrcache *RRsetCacheT) nsec3CutProof(ctx context.Context, name string, sets []*core.RRset, fetcher RRsetFetcher) cutEvidence {
+func (rrcache *RRsetCacheT) nsec3CutProof(ctx context.Context, name string, sets []*core.RRset) cutEvidence {
 	var zone string
 	var proven []*dns.NSEC3
 	overLimit := false
@@ -219,7 +221,7 @@ func (rrcache *RRsetCacheT) nsec3CutProof(ctx context.Context, name string, sets
 		if proof == nil {
 			continue
 		}
-		if state, err := rrcache.ValidateRRset(ctx, proof, fetcher); err != nil || state != ValidationStateSecure {
+		if state, err := rrcache.ValidateRRset(ctx, proof); err != nil || state != ValidationStateSecure {
 			continue
 		}
 		for _, rr := range proof.RRs {
@@ -413,17 +415,4 @@ func rrsetsOf(rrs []dns.RR) []*core.RRset {
 		s.RRs = append(s.RRs, dns.Copy(rr))
 	}
 	return sets
-}
-
-// anyTrustAnchor reports whether the resolver holds a trust anchor for any zone.
-func (rrcache *RRsetCacheT) anyTrustAnchor() bool {
-	if rrcache.DnskeyCache == nil {
-		return false
-	}
-	for item := range rrcache.DnskeyCache.Map.IterBuffered() {
-		if item.Val.TrustAnchor {
-			return true
-		}
-	}
-	return false
 }

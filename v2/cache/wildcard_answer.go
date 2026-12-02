@@ -6,7 +6,6 @@ package cache
 import (
 	"context"
 	"fmt"
-	"log"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -36,30 +35,29 @@ type AnswerVerdict struct {
 
 // ValidateAnswer validates a positive RRset together with the authority
 // section it arrived with. An RRset without an expansion signature, and a
-// DNSKEY RRset, is validated as ValidateRRsetWithParentZone validates it.
+// DNSKEY RRset, is validated as ValidateRRset validates it.
 // One with an expansion signature is validated afresh: a verdict cached for
 // the same RRset is not reused, as the authority section is new.
-func (rrcache *RRsetCacheT) ValidateAnswer(ctx context.Context, rrset *core.RRset, authority []*core.RRset,
-	fetcher RRsetFetcher) (AnswerVerdict, error) {
+func (rrcache *RRsetCacheT) ValidateAnswer(ctx context.Context, rrset *core.RRset, authority []*core.RRset) (AnswerVerdict, error) {
 	if rrcache == nil || rrset == nil || rrset.RRtype == dns.TypeDNSKEY || !hasExpansionSignature(rrset) {
-		state, err := rrcache.ValidateRRsetWithParentZone(ctx, rrset, fetcher, nil)
+		state, err := rrcache.ValidateRRset(ctx, rrset)
 		return AnswerVerdict{State: state}, err
 	}
-	return rrcache.validateExpansion(ctx, rrset, authority, fetcher)
+	return rrcache.validateExpansion(ctx, rrset, authority)
 }
 
-// validateWithKeptProof is ValidateRRsetWithParentZone for an RRset with an
+// validateWithKeptProof is ValidateRRset for an RRset with an
 // expansion signature: its authority section is the proof kept on the cache
 // entry that holds the same RRs and RRSIGs. A verdict cached for that RRset is
 // reused, as for any other: it was reached with the proof.
-func (rrcache *RRsetCacheT) validateWithKeptProof(ctx context.Context, rrset *core.RRset, fetcher RRsetFetcher) (ValidationState, error) {
+func (rrcache *RRsetCacheT) validateWithKeptProof(ctx context.Context, rrset *core.RRset) (ValidationState, error) {
 	// Read before reusableVerdict, whose Get drops an expired entry: one
 	// stored with TTL 0 holds the proof of the answer its query just fetched.
 	kept := rrcache.keptProof(rrset)
 	if state, ok := rrcache.reusableVerdict(rrset); ok {
 		return state, nil
 	}
-	v, err := rrcache.validateExpansion(ctx, rrset, kept, fetcher)
+	v, err := rrcache.validateExpansion(ctx, rrset, kept)
 	return v.State, err
 }
 
@@ -70,7 +68,7 @@ func (rrcache *RRsetCacheT) keptProof(rrset *core.RRset) []*core.RRset {
 	if c == nil || c.RRset == nil || len(c.WildcardProof) == 0 {
 		return nil
 	}
-	if differ, _, _ := c.RRset.RRsetDiffer(rrset, log.Default(), false, false); differ || c.RRset.RRSIGsDiffer(rrset) {
+	if differ, _, _ := c.RRset.RRsetDiffer(rrset, rrcache.DebugLog(), false, false); differ || c.RRset.RRSIGsDiffer(rrset) {
 		return nil
 	}
 	return c.WildcardProof
@@ -85,16 +83,15 @@ func (rrcache *RRsetCacheT) keptProof(rrset *core.RRset) []*core.RRset {
 //
 // Data from a zone the server this resolver runs in is authoritative for
 // (AnsweredLocally) is the server's own, and is not held to the proof.
-func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.RRset, authority []*core.RRset,
-	fetcher RRsetFetcher) (AnswerVerdict, error) {
+func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.RRset, authority []*core.RRset) (AnswerVerdict, error) {
 	owner := answerOwner(rrset)
 	own, exp := splitExpansionSignatures(rrset)
 	v := AnswerVerdict{Proof: wildcardProofSets(authority, signersOf(exp))}
 	if rrcache.Verbose {
-		log.Printf("ValidateAnswer: %s %s carries %d expansion signature(s); %d proof RRset(s) in the authority section",
+		rrcache.Logger.Printf("ValidateAnswer: %s %s carries %d expansion signature(s); %d proof RRset(s) in the authority section",
 			owner, dns.TypeToString[rrset.RRtype], len(exp), len(v.Proof))
 	}
-	state, sig, err := rrcache.validateSignatures(ctx, rrset, append(own, exp...), rrcache.DnskeyCache, fetcher)
+	state, sig, err := rrcache.validateSignatures(ctx, rrset, own, exp)
 	v.State = state
 	if err != nil || state != ValidationStateSecure || sig == nil {
 		return v, err
@@ -103,15 +100,15 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 		v.Proof = nil
 		return v, nil
 	}
-	if rrcache.AnsweredLocally != nil && rrcache.AnsweredLocally(owner, rrset.RRtype) {
+	if rrcache.answeredLocally(owner, rrset.RRtype) {
 		return v, nil
 	}
-	v.State, v.EDECode = rrcache.WildcardAnswerProof(ctx, sig.SignerName, owner, sig.Labels, v.Proof, fetcher)
+	v.State, v.EDECode = rrcache.WildcardAnswerProof(ctx, sig.SignerName, owner, sig.Labels, v.Proof)
 	if v.EDECode == edeUnsupportedNSEC3Iterations {
 		v.EDEText = fmt.Sprintf("NSEC3 iterations above the limit of %d", NSEC3MaxIterations())
 	}
 	if rrcache.Verbose {
-		log.Printf("ValidateAnswer: %s %s synthesized from *.%s in %s: %s",
+		rrcache.Logger.Printf("ValidateAnswer: %s %s synthesized from *.%s in %s: %s",
 			owner, dns.TypeToString[rrset.RRtype], lastLabels(dns.SplitDomainName(owner), int(sig.Labels)),
 			sig.SignerName, ValidationStateToString[v.State])
 	}
@@ -131,7 +128,7 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 // (section 9.2), Insecure with EDE 27 over the iteration limit (RFC 9276).
 // No proof: Bogus. The EDE code is 0 unless 27.
 func (rrcache *RRsetCacheT) WildcardAnswerProof(ctx context.Context, zone, qname string, labels uint8,
-	proof []*core.RRset, fetcher RRsetFetcher) (ValidationState, uint16) {
+	proof []*core.RRset) (ValidationState, uint16) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -140,27 +137,17 @@ func (rrcache *RRsetCacheT) WildcardAnswerProof(ctx context.Context, zone, qname
 	var nsecs []*dns.NSEC
 	var nsec3s []*dns.NSEC3
 	for _, set := range proof {
-		if set == nil || !proofOwnedIn(set, zone) {
-			continue
-		}
-		zs := signedBy(set, zone)
+		zs := zoneProofSet(set, zone)
 		if zs == nil {
 			continue
 		}
-		if state, err := rrcache.ValidateRRset(ctx, zs, fetcher); err != nil || state != ValidationStateSecure {
+		if state, err := rrcache.ValidateRRset(ctx, zs); err != nil || state != ValidationStateSecure {
 			if err != nil {
 				return ValidationStateIndeterminate, 0
 			}
 			return state, 0
 		}
-		for _, rr := range zs.RRs {
-			switch r := rr.(type) {
-			case *dns.NSEC:
-				nsecs = append(nsecs, r)
-			case *dns.NSEC3:
-				nsec3s = append(nsec3s, r)
-			}
-		}
+		nsecs, nsec3s = appendProofRecords(zs.RRs, nsecs, nsec3s)
 	}
 	return ProveWildcardAnswer(zone, qname, labels, nsecs, nsec3s)
 }
@@ -247,6 +234,30 @@ func proofOwnedIn(set *core.RRset, zone string) bool {
 	return false
 }
 
+// zoneProofSet returns set, an NSEC or NSEC3 RRset that can be zone's
+// (proofOwnedIn), with zone's signatures alone; nil for any other set, or one
+// zone did not sign.
+func zoneProofSet(set *core.RRset, zone string) *core.RRset {
+	if set == nil || !proofOwnedIn(set, zone) {
+		return nil
+	}
+	return signedBy(set, zone)
+}
+
+// appendProofRecords appends the NSEC and NSEC3 records in rrs to nsecs and
+// nsec3s.
+func appendProofRecords(rrs []dns.RR, nsecs []*dns.NSEC, nsec3s []*dns.NSEC3) ([]*dns.NSEC, []*dns.NSEC3) {
+	for _, rr := range rrs {
+		switch r := rr.(type) {
+		case *dns.NSEC:
+			nsecs = append(nsecs, r)
+		case *dns.NSEC3:
+			nsec3s = append(nsec3s, r)
+		}
+	}
+	return nsecs, nsec3s
+}
+
 // wildcardProofSets returns the NSEC and NSEC3 RRsets of authority that may be
 // one of zones' proof (proofOwnedIn), each with that zone's RRSIGs only.
 func wildcardProofSets(authority []*core.RRset, zones []string) []*core.RRset {
@@ -256,10 +267,7 @@ func wildcardProofSets(authority []*core.RRset, zones []string) []*core.RRset {
 			continue
 		}
 		for _, zone := range zones {
-			if !proofOwnedIn(set, zone) {
-				continue
-			}
-			if zs := signedBy(set, zone); zs != nil {
+			if zs := zoneProofSet(set, zone); zs != nil {
 				out = append(out, zs)
 				break
 			}

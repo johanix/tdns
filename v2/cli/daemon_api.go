@@ -7,11 +7,9 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,21 +27,15 @@ type DaemonApi struct {
 	Role string
 	// Addresses are apiserver.addresses, verbatim.
 	Addresses []string
-	// ApiKey is apiserver.apikey.
-	ApiKey string
 	// Socket is apiserver.socket, the daemon's local admin socket, or "".
 	Socket string
-	// CertFile is apiserver.certfile: the certificate the daemon presents,
-	// whose pin a TCP entry records. With neither certfile nor keyfile set,
-	// the config file's default (tdns.ApiCertPaths), which the daemon
-	// writes at its first start; CertDefault says so.
-	CertFile    string
-	CertDefault bool
-	// AccessFile is apiserver.access-file, or "".
+	// SocketError says why Socket is "" although apiserver.socket names a
+	// path: one the daemon refuses to serve.
+	SocketError string
+	// AccessFile is the daemon's access file: apiserver.access-file, or
+	// the default next to its config (tdns.ApiAccessFilePath), as the
+	// daemon reads it.
 	AccessFile string
-	// UseTLS is apiserver.usetls, which the daemon defaults to true when the
-	// key is absent (v2/parseconfig.go), so absent must read as true here too.
-	UseTLS bool
 	// Warnings are things worth telling the operator that did not stop the
 	// read.
 	Warnings []string
@@ -96,32 +88,18 @@ func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 	// The socket the daemon serves: apiserver.socket, or by default one named
 	// after its config file (tdns.ApiSocketPath, which the daemon uses too).
 	out.Socket = tdns.ApiSocketPath(v.GetString("apiserver.socket"), abs)
-	out.CertFile = v.GetString("apiserver.certfile")
-	if out.CertFile == "" && v.GetString("apiserver.keyfile") == "" {
-		out.CertFile, _ = tdns.ApiCertPaths(abs)
-		out.CertDefault = true
-	}
-	out.AccessFile = v.GetString("apiserver.access-file")
+	out.AccessFile = tdns.ApiAccessFilePath(v.GetString("apiserver.access-file"), abs)
 	if out.Socket != "" {
 		// The daemon serves no socket on a path it refuses, so there is
 		// nothing there to address.
 		if err := tdns.CheckApiSocketPath(out.Socket); err != nil {
 			out.Warnings = append(out.Warnings, fmt.Sprintf(
 				"%v: the daemon does not serve it, so it is not used here", err))
-			out.Socket = ""
+			out.Socket, out.SocketError = "", err.Error()
 		}
 	}
 	if len(out.Addresses) == 0 && out.Socket == "" {
 		return fail(fmt.Errorf("%s: neither apiserver.addresses nor apiserver.socket is set, so this daemon has no management API to address", abs))
-	}
-	// The key is what a TCP entry sends; a socket entry sends none.
-	out.ApiKey = v.GetString("apiserver.apikey")
-	if out.ApiKey == "" && out.Socket == "" {
-		return fail(fmt.Errorf("%s: apiserver.apikey is not set", abs))
-	}
-	out.UseTLS = true
-	if v.IsSet("apiserver.usetls") {
-		out.UseTLS = v.GetBool("apiserver.usetls")
 	}
 
 	if roleOverride != "" {
@@ -152,9 +130,10 @@ func readDaemonViper(abs string) (*viper.Viper, error) {
 // daemonSocket is the local admin socket the daemon on config file cfg
 // serves (tdns.ApiSocketPath, as the daemon works it out), or "" when it
 // serves none or the file cannot be read -- by anyone but root, typically,
-// who could not open the socket anyway. hostPorts are its TCP addresses as an
-// entry names them (apiBaseURL, then hostPort).
-func daemonSocket(cfg string) (sock string, hostPorts []string) {
+// who could not open the socket anyway. listen is its apiserver.addresses,
+// verbatim: listedAddress and servesAddress match an entry's address
+// against them.
+func daemonSocket(cfg string) (sock string, listen []string) {
 	abs, err := filepath.Abs(cfg)
 	if err != nil {
 		return "", nil
@@ -169,12 +148,41 @@ func daemonSocket(cfg string) (sock string, hostPorts []string) {
 	if sock == "" || tdns.CheckApiSocketPath(sock) != nil {
 		return "", nil
 	}
-	for _, a := range v.GetStringSlice("apiserver.addresses") {
-		if u, err := apiBaseURL(a, true); err == nil {
-			hostPorts = append(hostPorts, hostPort(u))
+	return sock, v.GetStringSlice("apiserver.addresses")
+}
+
+// listedAddress says whether hp, an entry's host:port, is one of the
+// daemon's listen addresses as an entry names it (apiBaseURL): a wildcard
+// listener's as loopback.
+func listedAddress(listen []string, hp string) bool {
+	for _, a := range listen {
+		if u, err := apiBaseURL(a); err == nil && hostPort(u) == hp {
+			return true
 		}
 	}
-	return sock, hostPorts
+	return false
+}
+
+// servesAddress says whether a daemon that listens on listen takes
+// connections at hp: an address it lists (listedAddress), or any address on
+// the port of a wildcard listener (0.0.0.0, ::, or no host), which takes
+// them on every address of its host, or behind a name or a NAT. Whether hp
+// is this host is the caller's to ask: a wildcard listener on another host
+// has the same port.
+func servesAddress(listen []string, hp string) bool {
+	if listedAddress(listen, hp) {
+		return true
+	}
+	_, port, err := net.SplitHostPort(hp)
+	if err != nil {
+		return false
+	}
+	for _, a := range listen {
+		if h, p, err := net.SplitHostPort(a); err == nil && p == port && (h == "" || h == "0.0.0.0" || h == "::") {
+			return true
+		}
+	}
+	return false
 }
 
 // readDaemonConfig loads a daemon config the way the daemon does: the main
@@ -298,12 +306,12 @@ func rolesFromWords(s string) []string {
 }
 
 // apiBaseURL turns one apiserver.addresses entry into the base URL the CLI
-// uses.
+// uses: https, as the TCP API is TLS only.
 //
 // A wildcard listen address (0.0.0.0, ::, or no host) is where the daemon
 // listens, not where a client connects, so it becomes loopback: the CLI and
 // the daemon run on the same host. Anything else is used as written.
-func apiBaseURL(addr string, useTLS bool) (string, error) {
+func apiBaseURL(addr string) (string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return "", fmt.Errorf("apiserver.addresses entry %q is not host:port: %w", addr, err)
@@ -318,9 +326,6 @@ func apiBaseURL(addr string, useTLS bool) (string, error) {
 		host = "::1"
 	}
 	scheme := "https"
-	if !useTLS {
-		scheme = "http"
-	}
 	// Built as a url.URL, so an IPv6 zone (fe80::1%eth0) comes out as %25eth0,
 	// which is what a URL parser takes back; a raw % does not parse.
 	u := url.URL{Scheme: scheme, Host: net.JoinHostPort(host, port), Path: "/api/v1"}
@@ -379,15 +384,4 @@ func freeName(base string, taken func(string) bool) string {
 			return cand
 		}
 	}
-}
-
-// daemonCertPin is the pin of the certificate the daemon behind info
-// presents (certFilePin), saying so when it is the default one the daemon
-// has not written yet.
-func daemonCertPin(info *DaemonApi) (string, error) {
-	pin, err := certFilePin(info.CertFile)
-	if err != nil && info.CertDefault && errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("%s is not there yet: the daemon writes its API certificate there when it first starts; start it, then run config add again", info.CertFile)
-	}
-	return pin, err
 }

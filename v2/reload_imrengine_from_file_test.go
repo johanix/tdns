@@ -40,7 +40,6 @@ func TestReloadImrEngineFromFile_ReadsWithoutCommitting(t *testing.T) {
         servers:
            - name: ns.internal.example.
              addrs: [ "192.0.2.5" ]
-             alpn: [ "do53" ]
    forward:
       - zone: .
         upstreams:
@@ -142,20 +141,15 @@ func TestReloadImrEngineFromFile_NoBlock(t *testing.T) {
 	}
 }
 
-// runningImr returns a resolver with one forward zone, ".", as if it had
-// booted from bootConf with that forward in it. The forward goes into bootConf
-// too: whether the root is forwarded decides the default trust anchor, and a
-// bootConf without it would differ from a reloaded file that has it.
+// runningImr returns a resolver with one forward zone, ".", booted from boot
+// with that forward in it. The forward goes into the boot config too: whether
+// the root is forwarded decides the default trust anchor, and a boot config
+// without it would differ from a reloaded file that has it. With the root
+// forwarded, NewImr does not prime.
 func runningImr(t *testing.T, boot ImrEngineConf) *Imr {
 	t.Helper()
-	imr := newReloadTestImr(t)
-	root := []ImrForwardConf{fwdConf(".", "192.0.2.1", 0)}
-	boot.Forward = root
-	imr.bootConf = boot
-	if _, err := imr.ReloadZones(nil, root); err != nil {
-		t.Fatalf("seeding the running forward table: %v", err)
-	}
-	return imr
+	boot.Forward = []ImrForwardConf{fwdConf(".", "192.0.2.1", 0)}
+	return newForwardTestImrWith(t, boot, ImrOptions{})
 }
 
 // TestApplyImrEngineReload_RejectsUnknownKey twins the SIGHUP test through the
@@ -258,7 +252,7 @@ func bootImrFromFile(t *testing.T, body string) *Config {
 		t.Fatalf("decodeConfigMap: %v", err)
 	}
 	conf.Internal.ServerErrors = NewServerErrorRegistry()
-	if err := conf.InitImrEngine(context.Background(), true); err != nil {
+	if err := conf.InitImrEngine(context.Background()); err != nil {
 		t.Fatalf("InitImrEngine: %v", err)
 	}
 	return conf
@@ -280,6 +274,7 @@ func TestApplyImrEngineReload_UnchangedFileReportsNothing(t *testing.T) {
       backoff:
          first-failure: 30s
 `},
+		{"client-stats block", imrRootForward + "   client-stats:\n      enabled: true\n   tuning:\n      client-stats-slots: 100\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := bootImrFromFile(t, tc.body)
@@ -305,6 +300,8 @@ func TestApplyImrEngineReload_TuningEditAfterRealBoot(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"query-budget changed", imrRootForward + "   tuning:\n      query-budget: 30s\n"},
 		{"query-budget removed", imrRootForward},
+		// The client counters' cap is a tuning knob too (tdns#1228).
+		{"client-stats-slots changed", imrRootForward + "   tuning:\n      query-budget: 12s\n      client-stats-slots: 64\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := bootImrFromFile(t, booted)
@@ -317,6 +314,68 @@ func TestApplyImrEngineReload_TuningEditAfterRealBoot(t *testing.T) {
 			}
 			if len(res.RestartRequired) != 1 || res.RestartRequired[0] != "imrengine.tuning" {
 				t.Fatalf("RestartRequired = %v, want [imrengine.tuning]", res.RestartRequired)
+			}
+		})
+	}
+}
+
+// TestApplyImrEngineReload_ClientStatsEditNeedsRestart: the per-client
+// counters are set up with the listeners, at start, so a reload cannot turn
+// them on or off or resize them. The edit used to be neither applied nor
+// reported: the reload said nothing and the resolver kept the counters it
+// started with.
+func TestApplyImrEngineReload_ClientStatsEditNeedsRestart(t *testing.T) {
+	on := imrRootForward + "   client-stats:\n      enabled: true\n"
+	for _, tc := range []struct{ name, boot, edited string }{
+		{"turned on", imrRootForward, on},
+		{"turned off", on, imrRootForward},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := bootImrFromFile(t, tc.boot)
+			if err := os.WriteFile(conf.Internal.CfgFile, []byte(tc.edited), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			res, err := conf.applyImrEngineReload()
+			if err != nil {
+				t.Fatalf("applyImrEngineReload: %v", err)
+			}
+			if len(res.RestartRequired) != 1 || res.RestartRequired[0] != "imrengine.client-stats" {
+				t.Fatalf("RestartRequired = %v, want [imrengine.client-stats]", res.RestartRequired)
+			}
+			if !strings.Contains(res.Summary(), "restart required for imrengine.client-stats") {
+				t.Errorf("summary does not carry the restart notice: %q", res.Summary())
+			}
+		})
+	}
+}
+
+// TestApplyImrEngineReload_ClientStatsSlots (tdns#1228): the zone-reload
+// path refuses a negative client-stats-slots, as the start and a full reload
+// do; and a retained imrengine.client-stats.max-clients, which the start
+// ignored with a migration message, is ignored on a reload too, instead of
+// failing the strict decode.
+func TestApplyImrEngineReload_ClientStatsSlots(t *testing.T) {
+	t.Run("negative refused", func(t *testing.T) {
+		conf := bootImrFromFile(t, imrRootForward)
+		body := imrRootForward + "   tuning:\n      client-stats-slots: -1\n"
+		if err := os.WriteFile(conf.Internal.CfgFile, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conf.applyImrEngineReload(); err == nil || !strings.Contains(err.Error(), "client-stats-slots") {
+			t.Errorf("reload of a negative client-stats-slots: err %v, want a refusal naming it", err)
+		}
+	})
+	// Spelled as the docs have it, and otherwise: the start matches the key
+	// without regard to case, and so must the reload.
+	for _, line := range []string{"   client-stats:\n      enabled: true\n      max-clients: 100\n", "   Client-Stats:\n      enabled: true\n      Max-Clients: 100\n"} {
+		t.Run("old max-clients ignored: "+strings.Fields(line)[0], func(t *testing.T) {
+			conf := bootImrFromFile(t, imrRootForward+line)
+			res, err := conf.applyImrEngineReload()
+			if err != nil {
+				t.Fatalf("reload with the old max-clients line: %v", err)
+			}
+			if len(res.RestartRequired) != 0 {
+				t.Errorf("unchanged file reported as needing a restart: %v", res.RestartRequired)
 			}
 		})
 	}

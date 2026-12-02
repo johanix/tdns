@@ -367,13 +367,24 @@ func lookupTLSAValidatedIMR(ctx context.Context, imr *Imr, name, port string) (r
 
 	ctx, cancel := context.WithTimeout(ctx, daneLookupTimeout)
 	defer cancel()
-	rrset, err = imr.DefaultRRsetFetcher(ctx, owner, dns.TypeTLSA)
+	// Query's verdict, not one on the RRset alone: a TLSA reached through a
+	// CNAME chain from owner is no better than the chain's weakest link.
+	resp, err := imr.Query(ctx, owner, dns.TypeTLSA, dns.ClassINET)
+	switch {
+	case err != nil:
+	case resp == nil:
+		err = fmt.Errorf("no response")
+	case resp.Error:
+		err = fmt.Errorf("%s", resp.ErrorMsg)
+	case resp.RRset == nil || len(resp.RRset.RRs) == 0:
+		err = fmt.Errorf("no TLSA RRset")
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("xot: TLSA lookup for %s failed: %v", owner, err)
 	}
-	vstate, err := imr.Cache.ValidateRRsetWithParentZone(ctx, rrset, imr.IterativeDNSQueryFetcher(), imr.ParentZone)
-	if err != nil {
-		return nil, false, fmt.Errorf("xot: TLSA validation for %s failed: %v", owner, err)
+	rrset, vstate := resp.RRset, resp.ValidationState
+	if vstate == 0 {
+		return nil, false, fmt.Errorf("xot: TLSA validation for %s failed", owner)
 	}
 	if !acceptState(vstate) {
 		return nil, false, fmt.Errorf("xot: TLSA RRset for %s is not DNSSEC-secure (state %s); refusing DANE (fail closed)", owner, cache.ValidationStateToString[vstate])

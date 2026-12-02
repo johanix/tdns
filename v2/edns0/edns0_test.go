@@ -112,6 +112,79 @@ func TestRequestUDPSize(t *testing.T) {
 	})
 }
 
+// TestBadVersResponse: a request with an EDNS version above 0 gets BADVERS
+// in an OPT of version 0 (RFC 6891 §6.1.3); any other request gets nil, and
+// is answered as usual.
+func TestBadVersResponse(t *testing.T) {
+	query := func(edns bool, version uint8, do bool) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion("example.com.", dns.TypeSOA)
+		msg.Id = 4711
+		msg.RecursionDesired = true
+		if edns {
+			msg.SetEdns0(1232, do)
+			opt := msg.IsEdns0()
+			opt.SetVersion(version)
+			opt.Hdr.Ttl |= 0x0080 // a flag nothing defines
+			opt.Option = append(opt.Option, &dns.EDNS0_LOCAL{Code: 100})
+		}
+		return msg
+	}
+
+	if m := BadVersResponse(nil, 4096); m != nil {
+		t.Errorf("nil request: got %v, want nil", m)
+	}
+	if m := BadVersResponse(query(false, 0, false), 4096); m != nil {
+		t.Errorf("no OPT: got %v, want nil", m)
+	}
+	if m := BadVersResponse(query(true, 0, true), 4096); m != nil {
+		t.Errorf("version 0: got %v, want nil", m)
+	}
+
+	for _, do := range []bool{false, true} {
+		for _, version := range []uint8{1, 255} {
+			r := query(true, version, do)
+			m := BadVersResponse(r, 4096)
+			if m == nil {
+				t.Fatalf("version %d DO %v: nil, want BADVERS", version, do)
+			}
+			// What a client reads: BADVERS is 16, so its upper bits are in
+			// the OPT, and only a round trip shows they got there.
+			b, err := m.Pack()
+			if err != nil {
+				t.Fatalf("version %d DO %v: does not pack: %v", version, do, err)
+			}
+			got := new(dns.Msg)
+			if err := got.Unpack(b); err != nil {
+				t.Fatalf("version %d DO %v: does not unpack: %v", version, do, err)
+			}
+			if got.Rcode != dns.RcodeBadVers || got.Id != 4711 || !got.Response || !got.RecursionDesired {
+				t.Errorf("version %d DO %v: rcode %d id %d response %v rd %v, want BADVERS (16) to id 4711 with RD",
+					version, do, got.Rcode, got.Id, got.Response, got.RecursionDesired)
+			}
+			if len(got.Question) != 1 || got.Question[0] != r.Question[0] {
+				t.Errorf("version %d DO %v: question %v, want %v", version, do, got.Question, r.Question)
+			}
+			if len(got.Answer) != 0 || len(got.Ns) != 0 || len(got.Extra) != 1 {
+				t.Errorf("version %d DO %v: %d/%d/%d records, want only the OPT",
+					version, do, len(got.Answer), len(got.Ns), len(got.Extra))
+			}
+			opt := got.IsEdns0()
+			if opt == nil {
+				t.Fatalf("version %d DO %v: no OPT", version, do)
+			}
+			var wantFlags uint32
+			if do {
+				wantFlags = 1 << 15
+			}
+			if opt.Version() != 0 || opt.UDPSize() != 4096 || opt.Hdr.Ttl&0xFFFF != wantFlags || len(opt.Option) != 0 {
+				t.Errorf("version %d DO %v: OPT version %d size %d flags %#04x options %v; want version 0, size 4096, flags %#04x, no options",
+					version, do, opt.Version(), opt.UDPSize(), opt.Hdr.Ttl&0xFFFF, opt.Option, wantFlags)
+			}
+		}
+	}
+}
+
 // TestCreateKeyStateOption tests creation of a KeyState EDNS0 option
 func TestCreateKeyStateOption(t *testing.T) {
 	keyID := uint16(12345)

@@ -33,7 +33,7 @@ func strayKey(t *testing.T, zone string) *zoneKey {
 // one.
 type dsQuestionCounter struct{ n int }
 
-func (f *dsQuestionCounter) fetch(_ context.Context, _ string, qtype uint16, _ map[string]*AuthServer) (*core.RRset, error) {
+func (f *dsQuestionCounter) fetch(_ context.Context, _ string, qtype uint16) (*core.RRset, error) {
 	if qtype == dns.TypeDS {
 		f.n++
 	}
@@ -121,6 +121,29 @@ func TestNSEC3ProofOfAZoneCut(t *testing.T) {
 			return []*core.RRset{k.sign(t, nsec3In(secZone, secKid, false, 0, 0, dns.TypeNS)),
 				k.sign(t, nsec3In(secZone, "sub."+secKid, true, optOut, 0, dns.TypeA, dns.TypeRRSIG))}
 		}, evidenceNone},
+		{"closest encloser that is a DNAME", "sub." + secKid, func(t *testing.T, _ *RRsetCacheT, k *zoneKey) []*core.RRset {
+			return []*core.RRset{k.sign(t, nsec3In(secZone, secKid, false, 0, 0, dns.TypeDNAME, dns.TypeRRSIG)),
+				k.sign(t, nsec3In(secZone, "sub."+secKid, true, optOut, 0, dns.TypeA, dns.TypeRRSIG))}
+		}, evidenceNone},
+		// A DNAME closest encloser is no proof, whatever was set aside.
+		{"closest encloser that is a DNAME, records over the limit set aside", "sub." + secKid, func(t *testing.T, _ *RRsetCacheT, k *zoneKey) []*core.RRset {
+			return []*core.RRset{k.sign(t, nsec3In(secZone, secKid, false, 0, 0, dns.TypeDNAME, dns.TypeRRSIG)),
+				k.sign(t, nsec3In(secZone, "sub."+secKid, true, optOut, 0, dns.TypeA, dns.TypeRRSIG)),
+				k.sign(t, nsec3In(secZone, "x."+secZone, false, 0, DefaultNSEC3MaxIterations+1, dns.TypeA))}
+		}, evidenceNone},
+		// The proof is read from the first zone above the name with a record
+		// that counts: validated records of a zone further up that do not
+		// count, or are over the limit, do not hide the parent's proof.
+		{"a zone above whose records do not count, before the zone that proves the cut", secKid, func(t *testing.T, rrcache *RRsetCacheT, k *zoneKey) []*core.RRset {
+			above := newZoneKey(t, rrcache, "example.", true)
+			return []*core.RRset{above.sign(t, withRec(nsec3In("example.", secZone, false, 0, 0, dns.TypeNS), func(r *dns.NSEC3) { r.Hash = 2 })),
+				k.sign(t, nsec3In(secZone, secKid, false, 0, 0, dns.TypeNS))}
+		}, evidenceInsecureCut},
+		{"a zone above whose only record is over the limit, before the zone that proves the cut", secKid, func(t *testing.T, rrcache *RRsetCacheT, k *zoneKey) []*core.RRset {
+			above := newZoneKey(t, rrcache, "example.", true)
+			return []*core.RRset{above.sign(t, nsec3In("example.", secZone, false, 0, DefaultNSEC3MaxIterations+1, dns.TypeNS, dns.TypeDS, dns.TypeRRSIG)),
+				k.sign(t, nsec3In(secZone, secKid, false, 0, 0, dns.TypeNS))}
+		}, evidenceInsecureCut},
 		{"unknown hash algorithm", secKid, func(t *testing.T, _ *RRsetCacheT, k *zoneKey) []*core.RRset {
 			return []*core.RRset{k.sign(t, withRec(nsec3In(secZone, secKid, false, 0, 0, dns.TypeNS), func(r *dns.NSEC3) { r.Hash = 2 }))}
 		}, evidenceNone},
@@ -158,7 +181,7 @@ func TestNSEC3ProofOfAZoneCut(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rrcache, k := secCache(t)
-			if got := rrcache.cutProof(context.Background(), c.qname, c.sets(t, rrcache, k), nil); got != c.want {
+			if got := rrcache.cutProof(context.Background(), c.qname, c.sets(t, rrcache, k)); got != c.want {
 				t.Errorf("got %s, want %s", evidenceToString[got], evidenceToString[c.want])
 			}
 		})
@@ -276,6 +299,18 @@ func TestReferralChildStateTakesTheParentsState(t *testing.T) {
 		{"no zone above, a trust anchor elsewhere", func(t *testing.T, rrcache *RRsetCacheT) {
 			newZoneKey(t, rrcache, "other.", true)
 		}, ValidationStateInsecure, true, false},
+		// A DS anchor has no key until start-up activation matches one to it.
+		// Without one the fallback stays Indeterminate, as on main: an
+		// activation that never succeeds must not turn validation off. With a
+		// matched key it is Insecure, as with a DNSKEY anchor.
+		{"no zone above, a DS trust anchor elsewhere, no key matched", func(t *testing.T, rrcache *RRsetCacheT) {
+			rrcache.AddTrustAnchorDS("other.", []*dns.DS{anchorTestKey(t, "other.", 257).ToDS(dns.SHA256)})
+		}, ValidationStateIndeterminate, true, false},
+		{"no zone above, a DS trust anchor elsewhere, its key matched", func(t *testing.T, rrcache *RRsetCacheT) {
+			k := anchorTestKey(t, "other.", 257)
+			rrcache.AddTrustAnchorDS("other.", []*dns.DS{k.ToDS(dns.SHA256)})
+			rrcache.AddTrustAnchorKey("other.", k)
+		}, ValidationStateInsecure, true, false},
 		{"insecure parent", withZone(secZone, ValidationStateInsecure), ValidationStateInsecure, true, false},
 		{"indeterminate parent", withZone(secZone, ValidationStateIndeterminate), ValidationStateIndeterminate, true, false},
 		{"bogus parent", withZone(secZone, ValidationStateBogus), ValidationStateNone, false, false},
@@ -292,7 +327,8 @@ func TestReferralChildStateTakesTheParentsState(t *testing.T) {
 			rrcache := negCache(t)
 			c.setup(t, rrcache)
 			f := &dsQuestionCounter{}
-			state, entered := rrcache.ReferralChildState(context.Background(), secKid, nil, f.fetch)
+			withFetch(rrcache, f.fetch)
+			state, entered := rrcache.ReferralChildState(context.Background(), secKid, nil)
 			if entered != c.entered || (entered && state != c.want) {
 				t.Errorf("got %s (entered %v), want %s (entered %v)",
 					ValidationStateToString[state], entered, ValidationStateToString[c.want], c.entered)
@@ -347,7 +383,7 @@ func TestReferralChildStateBelowASecureParent(t *testing.T) {
 			return nil
 		}},
 		{name: "a stub or forward zone in between", child: "sub." + secKid, setup: func(t *testing.T, rrcache *RRsetCacheT, _ *zoneKey) []dns.RR {
-			rrcache.ConfiguredZone = func(name string) bool { return core.EqualNames(name, secKid) }
+			withConfiguredZone(rrcache, secKid)
 			return nil
 		}, want: ValidationStateInsecure, entered: true},
 		{name: "asked from inside another referral's questions", ctx: context.WithValue(context.Background(), dsProofKey{}, true),
@@ -365,7 +401,8 @@ func TestReferralChildStateBelowASecureParent(t *testing.T) {
 				ctx = context.Background()
 			}
 			f := &dsQuestionCounter{}
-			state, entered := rrcache.ReferralChildState(ctx, child, authority, f.fetch)
+			withFetch(rrcache, f.fetch)
+			state, entered := rrcache.ReferralChildState(ctx, child, authority)
 			if entered != c.entered || (entered && state != c.want) {
 				t.Errorf("got %s (entered %v), want %s (entered %v)",
 					ValidationStateToString[state], entered, ValidationStateToString[c.want], c.entered)

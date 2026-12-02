@@ -120,6 +120,14 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 	// XXX: FIXME: "add" should also add the public key to the TrustStore.
 	case "add": // AKA "import"
 		pkc := kp.PrivateKeyCache
+		if kp.JWK != "" {
+			if pkc, err = jwkKeyCache(dns.TypeKEY, kp.JWK, kp.KeyRR, kp.Zone); err != nil {
+				return &resp, err
+			}
+		}
+		if pkc == nil {
+			return &resp, fmt.Errorf("add: no key given")
+		}
 		lgSigner.Info("importing private key", "type", fmt.Sprintf("%T", pkc.K))
 
 		privkey, err := reconstructSigningKey(pkc, pkc.KeyRR.String(), dns.TypeKEY)
@@ -133,35 +141,88 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 			return &resp, fmt.Errorf("failed to convert private key to PEM: %v", err)
 		}
 
-		res, err = tx.Exec(addSig0KeySql, pkc.KeyRR.Header().Name, kp.State, pkc.KeyRR.KeyTag(),
-			dns.AlgorithmToString[pkc.Algorithm], "tdns-cli", privkeyPEM, pkc.KeyRR.String())
+		zone, keyid := pkc.KeyRR.Header().Name, pkc.KeyRR.KeyTag()
+		var curState string
+		var curCreator, curPriv, curRR sql.NullString
+		scanErr := tx.QueryRow(`SELECT state, creator, privatekey, keyrr FROM Sig0KeyStore WHERE zonename=? AND keyid=?`,
+			zone, int(keyid)).Scan(&curState, &curCreator, &curPriv, &curRR)
+		if scanErr != nil && scanErr != sql.ErrNoRows {
+			return &resp, fmt.Errorf("reading SIG(0) key %s keyid %d: %v", zone, keyid, scanErr)
+		}
+		found := scanErr == nil
+		add, err := decideSingleKeyAdd("SIG(0)", zone, keyid, found, curState, curPriv.String, curRR.String,
+			kp.State, privkeyPEM, pkc.KeyRR.String(), kp.Force)
+		if err != nil {
+			return &resp, err
+		}
+		if !add.write {
+			// Nothing is written to the keystore: the key is there. Its
+			// public copy in the TrustStore may not be, since the TrustStore
+			// delete command removes only that row, and the unconditional add
+			// this replaced put it back. Restore a missing row; leave an
+			// existing row of the same key (it may carry a trust decision)
+			// and the private row and its state alone; refuse a row of a
+			// different key.
+			resp.Msg = add.msg
+			note, restored, err := kdb.ensureSig0TrustRow(tx, pkc.KeyRR.Header().Name, keyid, pkc.KeyRR.String())
+			if err != nil {
+				return &resp, err
+			}
+			if note != "" {
+				resp.Msg += "\n" + note
+			}
+			if restored {
+				// After commit only, as on the write path below.
+				sig0InvalidateZones = appendSig0InvalidateZone(sig0InvalidateZones, pkc.KeyRR.Header().Name)
+			}
+			break
+		}
+		// The creator already in the keystore wins, as in bulk import.
+		creator := "tdns-cli"
+		if found {
+			creator = curCreator.String
+		}
+		// A TrustStore row of this owner and keyid is not replaced without
+		// --force. A different KEY is refused, as on the skip path: the
+		// mirror add below would replace it and move verification to this
+		// key. A row of the same key stays as it is, whatever its trust flags
+		// hold. (An unforced add reaches here only for a key the keystore
+		// does not have yet; --force replaces both rows.)
+		trustRowExists := false
+		if !kp.Force {
+			exists, cerr := sig0TrustKeyConflict(tx, zone, keyid, pkc.KeyRR.String())
+			if cerr != nil {
+				return &resp, cerr
+			}
+			trustRowExists = exists
+		}
+		res, err = tx.Exec(addSig0KeySql, zone, kp.State, keyid,
+			dns.AlgorithmToString[pkc.Algorithm], creator, privkeyPEM, pkc.KeyRR.String())
 		if err != nil {
 			lgSigner.Error("failed to add SIG(0) key", "err", err)
 			return &resp, err
 		} else {
 			rows, _ := res.RowsAffected()
 			resp.Msg = fmt.Sprintf("Updated %d rows.\nAdded private+public key to KeyStore.", rows)
+			if add.msg != "" {
+				resp.Msg = add.msg + "\n" + resp.Msg
+			}
 		}
 
-		// Now also add the public key to the TrustStore.
-		tspost := TruststorePost{
-			Command:    "truststore",
-			SubCommand: "add",
-			Keyname:    pkc.KeyRR.Header().Name,
-			Keyid:      int(pkc.KeyRR.KeyTag()),
-			Validated:  true,
-			Trusted:    true, // we implicitly trust keys that we have added ourselves
-			Src:        "keystore",
-			KeyRR:      pkc.KeyRR.String(),
-		}
-		tsresp, err := kdb.Sig0TrustMgmt(tx, tspost)
-		if err != nil {
-			return nil, err
+		// Now also add the public key to the TrustStore, unless a row of the
+		// same key is there already (see above).
+		if trustRowExists {
+			resp.Msg += "\nThe TrustStore already holds this key; left as it is."
+		} else {
+			tsresp, err := kdb.Sig0TrustMgmt(tx, sig0KeystoreMirrorPost(pkc.KeyRR.Header().Name, keyid, pkc.KeyRR.String()))
+			if err != nil {
+				return nil, err
+			}
+			resp.Msg += fmt.Sprintf("\nAdded public key to TrustStore: %s", tsresp.Msg)
 		}
 		// After commit only — see sig0InvalidateZones / BulkSig0InvalidateZones.
 		// The row's owner, not kp.Keyname: the CLI's add does not set Keyname.
 		sig0InvalidateZones = appendSig0InvalidateZone(sig0InvalidateZones, pkc.KeyRR.Header().Name)
-		resp.Msg += fmt.Sprintf("\nAdded public key to TrustStore: %s", tsresp.Msg)
 
 	case "bulk-export":
 		sel, err := NewKeySelector(kp.SelectExact, kp.SelectSubtree)
@@ -176,23 +237,50 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 			resp.ErrorMsg = err.Error()
 			return &resp, err
 		}
+		if err := checkSkipUnsupported(kp); err != nil {
+			resp.Error = true
+			resp.ErrorMsg = err.Error()
+			return &resp, nil
+		}
 		// SIG(0) keys carry no timestamps, so a bind rendering of one gets
 		// the key material and no timing tags.
-		for i := range keys {
-			priv, err := PrivateKeyForExport(kp.KeyFormat, keys[i].KeyRR, keys[i].PrivateKey, "", "", "")
+		kept := keys[:0]
+		for _, k := range keys {
+			priv, jwk, err := exportKeyMaterial(kp.KeyFormat, dns.TypeKEY, k.KeyRR, k.PrivateKey, "", "", "")
 			if err != nil {
+				if kp.SkipUnsupported && IsJWKUnsupported(err) {
+					resp.BulkSkipped = append(resp.BulkSkipped, BulkSkippedKey{
+						Zone: k.Zone, Keyid: k.Keyid, Algorithm: k.Algorithm, Reason: err.Error()})
+					continue
+				}
 				resp.Error = true
-				resp.ErrorMsg = fmt.Sprintf("%s keyid %d: %v", keys[i].Zone, keys[i].Keyid, err)
+				resp.ErrorMsg = fmt.Sprintf("%s keyid %d: %v", k.Zone, k.Keyid, err)
 				return &resp, nil
 			}
-			keys[i].PrivateKey = priv
+			k.PrivateKey, k.JWK = priv, jwk
+			kept = append(kept, k)
 		}
-		resp.BulkSig0Keys = keys
-		resp.Msg = fmt.Sprintf("Exported %d SIG(0) key(s)", len(keys))
+		resp.BulkSig0Keys = kept
+		resp.Msg = fmt.Sprintf("Exported %d SIG(0) key(s)", len(kept))
+		if n := len(resp.BulkSkipped); n > 0 {
+			resp.Msg += fmt.Sprintf("; skipped %d with no JWK form", n)
+		}
 		txSuccess = true
 		return &resp, nil
 
 	case "bulk-import":
+		// JWK keys are rebuilt here rather than inside BulkImportSig0, so the
+		// TrustStore mirroring below sees their KEY RR: a jwk_file entry need
+		// not come with a public_file.
+		for i := range kp.BulkSig0Keys {
+			k := &kp.BulkSig0Keys[i]
+			if err := resolveBulkJWK(dns.TypeKEY, k.JWK, &k.PrivateKey, &k.KeyRR); err != nil {
+				resp.Error = true
+				resp.ErrorMsg = fmt.Sprintf("%s keyid %d: %v", dns.Fqdn(k.Zone), k.Keyid, err)
+				return &resp, fmt.Errorf("%s", resp.ErrorMsg)
+			}
+			k.JWK = ""
+		}
 		dispositions, err := kdb.BulkImportSig0(tx, kp.BulkSig0Keys, kp.Force)
 		if err != nil {
 			resp.Error = true
@@ -308,7 +396,7 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 			}
 			return &resp, fmt.Errorf("error from row.Scan(): %v", err)
 		}
-		privkeyOut, err := PrivateKeyForExport(kp.KeyFormat, keyrrstr, privatekey, "", "", "")
+		privkeyOut, jwkOut, err := exportKeyMaterial(kp.KeyFormat, dns.TypeKEY, keyrrstr, privatekey, "", "", "")
 		if err != nil {
 			resp.Error = true
 			resp.ErrorMsg = fmt.Sprintf("%s keyid %d: %v", zonename, keyid, err)
@@ -323,6 +411,7 @@ SELECT zonename, state, keyid, algorithm, creator, privatekey, keyrr FROM Sig0Ke
 				Algorithm:  algorithm,
 				Creator:    creator,
 				PrivateKey: privkeyOut, // unredacted: export intentionally surfaces it
+				JWK:        jwkOut,
 				Keystr:     keyrrstr,
 			},
 		}
@@ -418,6 +507,15 @@ SELECT zonename, keyid, algorithm, privatekey, keyrr FROM Sig0KeyStore WHERE zon
 	return &resp, nil
 }
 
+// checkSkipUnsupported refuses SkipUnsupported outside a jwk export: pem
+// and bind export every key, so the flag would be accepted and mean nothing.
+func checkSkipUnsupported(kp KeystorePost) error {
+	if kp.SkipUnsupported && kp.KeyFormat != KeyFormatJWK {
+		return fmt.Errorf("skip-unsupported applies only to format %q", KeyFormatJWK)
+	}
+	return nil
+}
+
 // appendSig0InvalidateZone adds zone to the post-commit SIG(0) cache drop list
 // once. Zones are compared as stored (callers pass the keystore name/keyname).
 func appendSig0InvalidateZone(zones []string, zone string) []string {
@@ -430,6 +528,73 @@ func appendSig0InvalidateZone(zones []string, zone string) []string {
 		}
 	}
 	return append(zones, zone)
+}
+
+// sig0KeystoreMirrorPost is the TrustStore add that mirrors a key stored in
+// the SIG(0) keystore: validated and trusted, since we implicitly trust the
+// keys we added ourselves.
+func sig0KeystoreMirrorPost(zone string, keyid uint16, keyRR string) TruststorePost {
+	return TruststorePost{
+		Command:    "truststore",
+		SubCommand: "add",
+		Keyname:    zone,
+		Keyid:      int(keyid),
+		Validated:  true,
+		Trusted:    true,
+		Src:        "keystore",
+		KeyRR:      keyRR,
+	}
+}
+
+// sig0TrustKeyConflict reads the TrustStore row of a SIG(0) key. exists is
+// whether there is one. A row that holds a different KEY than keyRR is a
+// conflict and comes back as an error: the keystore would sign with one key
+// while the TrustStore verified with another, and a stale public key in the
+// TrustStore is worse than a missing one. Both add paths use it: the one
+// that writes nothing and the one that writes a new keystore row.
+func sig0TrustKeyConflict(tx *Tx, zone string, keyid uint16, keyRR string) (exists bool, err error) {
+	var cur string
+	switch serr := tx.QueryRow(`SELECT keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=?`,
+		zone, int(keyid)).Scan(&cur); {
+	case serr == nil:
+		if !sameKeyRRText(cur, keyRR) {
+			return true, fmt.Errorf("the TrustStore holds a different KEY for SIG(0) key %s keyid %d than the one being added; "+
+				"delete the TrustStore row and add the key again, or use --force to replace the TrustStore row "+
+				"(and the keystore row, if there is one)", zone, keyid)
+		}
+		return true, nil
+	case !errors.Is(serr, sql.ErrNoRows):
+		return false, fmt.Errorf("reading the TrustStore row of SIG(0) key %s keyid %d: %v", zone, keyid, serr)
+	}
+	return false, nil
+}
+
+// ensureSig0TrustRow restores the TrustStore copy of a SIG(0) key that is
+// already in the keystore, in the caller's transaction, when the TrustStore
+// has no row for it. A row of the same key is left alone, whatever its
+// trust flags hold: they may carry a decision the operator made. A row of a
+// different KEY under the same owner and keyid is a conflict and is refused:
+// signing would use the keystore's key while verification used the other,
+// and a stale public key in the TrustStore is worse than a missing one. A
+// key its child retired is refused by the TrustStore add
+// (ErrSig0KeyTombstoned) and the error comes back, as it did when every add
+// went through the TrustStore.
+func (kdb *KeyDB) ensureSig0TrustRow(tx *Tx, zone string, keyid uint16, keyRR string) (note string, restored bool, err error) {
+	exists, err := sig0TrustKeyConflict(tx, zone, keyid, keyRR)
+	if err != nil {
+		return "", false, err
+	}
+	if exists {
+		return "", false, nil
+	}
+	tsresp, err := kdb.Sig0TrustMgmt(tx, sig0KeystoreMirrorPost(zone, keyid, keyRR))
+	if err != nil {
+		return "", false, fmt.Errorf("restoring the public key of SIG(0) key %s keyid %d in the TrustStore: %w", zone, keyid, err)
+	}
+	if tsresp != nil && tsresp.Error {
+		return "", false, fmt.Errorf("restoring the public key of SIG(0) key %s keyid %d in the TrustStore: %s", zone, keyid, tsresp.ErrorMsg)
+	}
+	return fmt.Sprintf("Restored the public key in the TrustStore: %s", tsresp.Msg), true, nil
 }
 
 func (kdb *KeyDB) DnssecKeyMgmt(ctx context.Context, tx *Tx, kp KeystorePost) (out *KeystoreResponse, err error) {
@@ -556,6 +721,14 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 
 	case "add": // AKA "import"
 		pkc := kp.PrivateKeyCache
+		if kp.JWK != "" {
+			if pkc, err = jwkKeyCache(dns.TypeDNSKEY, kp.JWK, kp.KeyRR, kp.Zone); err != nil {
+				return &resp, err
+			}
+		}
+		if pkc == nil {
+			return &resp, fmt.Errorf("add: no key given")
+		}
 
 		// Convert private key to PEM format for storage
 		// If pkc.K is nil (e.g., when received via JSON API), reconstruct it from pkc.PrivateKey
@@ -570,16 +743,43 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 			return &resp, fmt.Errorf("failed to convert private key to PEM: %v", err)
 		}
 
+		zone, keyid := pkc.DnskeyRR.Header().Name, pkc.DnskeyRR.KeyTag()
+		var curState string
+		var curCreator, curPriv, curRR sql.NullString
+		scanErr := tx.QueryRow(`SELECT state, creator, privatekey, keyrr FROM DnssecKeyStore WHERE zonename=? AND keyid=?`,
+			zone, int(keyid)).Scan(&curState, &curCreator, &curPriv, &curRR)
+		if scanErr != nil && scanErr != sql.ErrNoRows {
+			return &resp, fmt.Errorf("reading DNSSEC key %s keyid %d: %v", zone, keyid, scanErr)
+		}
+		found := scanErr == nil
+		add, err := decideSingleKeyAdd("DNSSEC", zone, keyid, found, curState, curPriv.String, curRR.String,
+			kp.State, privkeyPEM, pkc.DnskeyRR.String(), kp.Force)
+		if err != nil {
+			return &resp, err
+		}
+		if !add.write {
+			resp.Msg = add.msg
+			break
+		}
+		// The creator already in the keystore wins over this import's, as in
+		// bulk import, also under --force.
+		creator := "tdns-cli"
+		if found {
+			creator = curCreator.String
+		}
 		if err := insertKeyRowTx(tx, KeyRow{
-			Zone: pkc.DnskeyRR.Header().Name, State: kp.State, Keyid: pkc.DnskeyRR.KeyTag(), Flags: pkc.DnskeyRR.Flags,
-			Algorithm: dns.AlgorithmToString[pkc.Algorithm], Creator: "tdns-cli", PrivateKey: privkeyPEM,
-			KeyRR: pkc.DnskeyRR.String(), Replace: true,
+			Zone: zone, State: kp.State, Keyid: keyid, Flags: pkc.DnskeyRR.Flags,
+			Algorithm: dns.AlgorithmToString[pkc.Algorithm], Creator: creator, PrivateKey: privkeyPEM,
+			KeyRR: pkc.DnskeyRR.String(), Replace: add.replace,
 		}); err != nil {
 			lgSigner.Error("failed to add DNSKEY", "err", err)
 			return &resp, err
 		}
 		lgSigner.Debug("DNSKEY added successfully")
 		resp.Msg = "Updated 1 rows"
+		if add.msg != "" {
+			resp.Msg = add.msg
+		}
 		needsRepublish = true
 
 	case "bulk-export":
@@ -595,18 +795,33 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 			resp.ErrorMsg = err.Error()
 			return &resp, err
 		}
-		for i := range keys {
-			priv, err := PrivateKeyForExport(kp.KeyFormat, keys[i].KeyRR, keys[i].PrivateKey,
-				keys[i].PublishedAt, keys[i].ActiveAt, keys[i].RetiredAt)
+		if err := checkSkipUnsupported(kp); err != nil {
+			resp.Error = true
+			resp.ErrorMsg = err.Error()
+			return &resp, nil
+		}
+		kept := keys[:0]
+		for _, k := range keys {
+			priv, jwk, err := exportKeyMaterial(kp.KeyFormat, dns.TypeDNSKEY, k.KeyRR, k.PrivateKey,
+				k.PublishedAt, k.ActiveAt, k.RetiredAt)
 			if err != nil {
+				if kp.SkipUnsupported && IsJWKUnsupported(err) {
+					resp.BulkSkipped = append(resp.BulkSkipped, BulkSkippedKey{
+						Zone: k.Zone, Keyid: k.Keyid, Algorithm: k.Algorithm, Reason: err.Error()})
+					continue
+				}
 				resp.Error = true
-				resp.ErrorMsg = fmt.Sprintf("%s keyid %d: %v", keys[i].Zone, keys[i].Keyid, err)
+				resp.ErrorMsg = fmt.Sprintf("%s keyid %d: %v", k.Zone, k.Keyid, err)
 				return &resp, nil
 			}
-			keys[i].PrivateKey = priv
+			k.PrivateKey, k.JWK = priv, jwk
+			kept = append(kept, k)
 		}
-		resp.BulkDnssecKeys = keys
-		resp.Msg = fmt.Sprintf("Exported %d DNSSEC key(s)", len(keys))
+		resp.BulkDnssecKeys = kept
+		resp.Msg = fmt.Sprintf("Exported %d DNSSEC key(s)", len(kept))
+		if n := len(resp.BulkSkipped); n > 0 {
+			resp.Msg += fmt.Sprintf("; skipped %d with no JWK form", n)
+		}
 		txSuccess = true
 		return &resp, nil
 
@@ -751,7 +966,7 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 		}
 		// The single-key row carries no timestamps, so a bind rendering here
 		// gets the key material and no timing tags; bulk-export has them.
-		privkeyOut, err := PrivateKeyForExport(kp.KeyFormat, keyrrstr, privatekey, "", "", "")
+		privkeyOut, jwkOut, err := exportKeyMaterial(kp.KeyFormat, dns.TypeDNSKEY, keyrrstr, privatekey, "", "", "")
 		if err != nil {
 			resp.Error = true
 			resp.ErrorMsg = fmt.Sprintf("%s keyid %d: %v", zonename, keyid, err)
@@ -767,6 +982,7 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 				Algorithm:  algorithm,
 				Creator:    creator,
 				PrivateKey: privkeyOut, // unredacted: export intentionally surfaces it
+				JWK:        jwkOut,
 				Keystr:     keyrrstr,
 			},
 		}

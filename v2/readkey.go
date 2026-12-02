@@ -480,21 +480,28 @@ func PEMToPrivateKey(pemData string) (crypto.PrivateKey, error) {
 		return nil, fmt.Errorf("PEM block type is %q, expected \"PRIVATE KEY\"", block.Type)
 	}
 
-	// Parse PKCS#8 private key. Try Go's standard parser first
-	// (handles RSA, ECDSA, Ed25519); for algorithms it doesn't know
-	// (registered via dns.RegisterAlgorithm and contributing a PKCS#8
-	// codec via dnssec-algorithms/pkcs8) fall through to the
-	// registry's Parse, which iterates registered codecs by OID.
+	// Parse PKCS#8 private key. Ask the registry first: it iterates the
+	// codecs that algorithms registered via dns.RegisterAlgorithm
+	// contribute (dnssec-algorithms/pkcs8), by OID, and answers
+	// ErrUnsupported for every OID it has no codec for. Those go to Go's
+	// standard parser (RSA, ECDSA, Ed25519).
+	//
+	// The order matters since Go 1.27: x509.ParsePKCS8PrivateKey also
+	// reads ML-DSA keys in the seed form, and hands back a
+	// *crypto/mldsa.PrivateKey. The registered algorithm, and everything
+	// that type-switches on its key (export, key comparison, the DNSSEC
+	// signer), works on the CIRCL type. With the stdlib parser first, a
+	// seed-form ML-DSA key would load as the wrong type.
+	privkey, rerr := dnsalgpkcs8.Parse(block.Bytes)
+	if rerr == nil {
+		return privkey, nil
+	}
+	if !errors.Is(rerr, dnsalgpkcs8.ErrUnsupported) {
+		return nil, fmt.Errorf("failed to parse PKCS#8 private key: %v", rerr)
+	}
 	privkey, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
-		var derr error
-		privkey, derr = dnsalgpkcs8.Parse(block.Bytes)
-		if errors.Is(derr, dnsalgpkcs8.ErrUnsupported) {
-			return nil, fmt.Errorf("failed to parse PKCS#8 private key: stdlib: %v; registry: no codec for the algorithm OID", err)
-		}
-		if derr != nil {
-			return nil, fmt.Errorf("failed to parse PKCS#8 private key: %v", derr)
-		}
+		return nil, fmt.Errorf("failed to parse PKCS#8 private key: stdlib: %v; registry: no codec for the algorithm OID", err)
 	}
 
 	return privkey, nil

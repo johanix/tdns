@@ -156,15 +156,15 @@ func (rrcache *RRsetCacheT) AuthServerStats(reset bool) (time.Time, []AuthServer
 	for _, as := range order {
 		e := byInstance[as]
 		sort.Strings(e.zones)
-		transports, weights, received := as.GetSignalState()
+		sig := as.Signal()
 		s := AuthServerStats{
 			Name:       as.Name,
 			Src:        as.GetSrc(),
 			Shared:     e.shared,
 			Zones:      e.zones,
-			Transports: transports,
-			Weights:    weights,
-			Received:   received,
+			Transports: cloneSlice(sig.Transports),
+			Weights:    copyMap(sig.Weights),
+			Received:   sig.Received.clone(),
 		}
 		if reset {
 			s.TransportStats = as.TakeTransportStats()

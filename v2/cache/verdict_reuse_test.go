@@ -46,9 +46,9 @@ func TestValidator_IndeterminateVerdictIsNotReused(t *testing.T) {
 	rrcache.DnskeyCache.Set(zone, k.KeyTag(), &CachedDnskeyRRset{Name: zone, Keyid: k.KeyTag(),
 		State: ValidationStateSecure, Dnskey: *k, Expiration: time.Now().Add(time.Hour)})
 
-	got, err := rrcache.ValidateRRsetWithParentZone(context.Background(), rrset, nil, nil)
+	got, err := rrcache.ValidateRRset(context.Background(), rrset)
 	if err != nil {
-		t.Fatalf("ValidateRRsetWithParentZone: %v", err)
+		t.Fatalf("ValidateRRset: %v", err)
 	}
 	if got != ValidationStateSecure {
 		t.Fatalf("got %s, want secure: the cached Indeterminate verdict was reused instead of validating again",
