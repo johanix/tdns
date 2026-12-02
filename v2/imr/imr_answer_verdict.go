@@ -292,13 +292,20 @@ type answerJudgement struct {
 // Three rules hold only for a fresh answer, the one handleAnswer has just
 // cached: it is validated even when unsigned; a validation that fails with an
 // error is a SERVFAIL with EDE 6 unless the client set CD, and the error is
-// returned; and a Bogus verdict without an EDE is recorded on the entry
-// (MarkRRsetBogus), whose more specific EDE the SERVFAIL then carries. A
+// returned; and a Bogus verdict without an EDE is recorded on judged, if it
+// is still the one cached and holds rrset (MarkRRsetBogus), and the more
+// specific EDE MarkRRsetBogus finds is the one the SERVFAIL then carries. A
 // cached answer is validated again only when it is signed and the client did
 // not set CD, and keeps its verdict when that fails.
 //
+// judged is the entry for rrset's name and type as the caller read it before
+// judging, whether it holds rrset or not, or nil when nothing was cached
+// then. It is kept apart from entry, which is nil when the entry read holds
+// other records: passed as judged, that nil would let the mark be stored
+// once nothing is cached. For a cached answer it is entry.
+//
 // A SERVFAIL carries the verdict's EDE text only with the verdict's own EDE.
-func (imr *Imr) judgeAnswer(ctx context.Context, qname string, qtype uint16, rrset *core.RRset, entry *cache.CachedRRset, msgoptions *edns0.MsgOptions, fresh bool) (answerJudgement, error) {
+func (imr *Imr) judgeAnswer(ctx context.Context, qname string, qtype uint16, rrset *core.RRset, entry, judged *cache.CachedRRset, msgoptions *edns0.MsgOptions, fresh bool) (answerJudgement, error) {
 	var v answerJudgement
 	var proof []*core.RRset
 	if entry != nil {
@@ -325,7 +332,10 @@ func (imr *Imr) judgeAnswer(ctx context.Context, qname string, qtype uint16, rrs
 	if v.edeCode != 0 {
 		text = v.edeText // dispositionFor returned the verdict's own EDE
 	} else if fresh && v.state == cache.ValidationStateBogus {
-		if code, t := imr.Cache.MarkRRsetBogus(qname, qtype, rrset, msgoptions.DO); code != 0 {
+		// Marked on judged, not entry (see above): an entry another query
+		// cached, before or while this one validated, is newer than the
+		// verdict, and stays.
+		if code, t := imr.Cache.MarkRRsetBogus(qname, qtype, rrset, judged, msgoptions.DO); code != 0 {
 			ede, text = code, t
 		}
 	}
@@ -370,7 +380,7 @@ func (imr *Imr) writeAnswer(w dns.ResponseWriter, r, m *dns.Msg, entry *cache.Ca
 // glue, hint) served without upgrading. The last two used to set AD from the
 // entry's state for every client, and served a bogus entry as NOERROR.
 func (imr *Imr) serveCachedPositive(ctx context.Context, w dns.ResponseWriter, r, m *dns.Msg, qname string, qtype uint16, crrset *cache.CachedRRset, msgoptions *edns0.MsgOptions) {
-	v, _ := imr.judgeAnswer(ctx, qname, qtype, crrset.RRset, crrset, msgoptions, false)
+	v, _ := imr.judgeAnswer(ctx, qname, qtype, crrset.RRset, crrset, crrset, msgoptions, false)
 	if v.disp == answerServfail {
 		writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
 		return

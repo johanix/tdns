@@ -528,7 +528,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 	// judge applies the positive-answer rule to one part. False means the
 	// part fails the answer, which has been written as a SERVFAIL.
 	judge := func(e *cache.CachedRRset) bool {
-		v, _ := imr.judgeAnswer(ctx, qname, qtype, e.RRset, e, msgoptions, false)
+		v, _ := imr.judgeAnswer(ctx, qname, qtype, e.RRset, e, e, msgoptions, false)
 		switch v.disp {
 		case answerServfail:
 			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)

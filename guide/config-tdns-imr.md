@@ -199,12 +199,17 @@ iterating from the root. The resolver still iterates (RD=0) and follows
 referrals below the stub.
 
 `servers:` is a list of objects, not a list of addresses; `addrs:` holds bare
-IP literals (no port). `transport:` is optional: the transports to ask the
-server over, with their weights written as in an OOTS signal, e.g.
-`"dot:100"` (DoT first, every query) or `"doq:30,dot:70"`. Without it the
-server is asked over `do53`. Do53 stays the last resort when the transports
-given fail, whatever `transport:` says, `udp:0` included; only a query that
-asks for strict privacy (the PRIVACY EDNS(0) option) goes without it.
+IP literals (no port). An IPv6 address in brackets is read as the bare one.
+An address with a port is left out, with a warning in the log: the
+configuration cannot give a stub server a port of its own. Earlier builds
+dialed an address written as `ip:port` at that port, despite this rule; a stub
+whose addresses all carry a port now gets no answer (SERVFAIL).
+`transport:` is optional: the transports to ask the server over, with their
+weights written as in an OOTS signal, e.g. `"dot:100"` (DoT first, every
+query) or `"doq:30,dot:70"`. Without it the server is asked over `do53`.
+Do53 stays the last resort when the transports given fail, whatever
+`transport:` says, `udp:0` included; only a query that asks for strict privacy
+(the PRIVACY EDNS(0) option) goes without it.
 
 ```yaml
 imrengine:

@@ -361,6 +361,9 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 **Notes**: 
 - Base EDNS(0) support
 - DO (DNSSEC OK) bit
+- Version negotiation (§6.1.3): tdns-imr answers a request with an EDNS
+  version above 0 with BADVERS in a version 0 OPT, on every transport
+  (`edns0.BadVersResponse()`). tdns-auth does not check the version yet.
 - Custom EDNS(0) options:
   - OTS (Option Code 65001) - Transport Signaling
   - KeyState (Option Code 65002) - SIG(0) key state communication
