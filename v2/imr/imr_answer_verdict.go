@@ -237,6 +237,9 @@ type bogusDenialKey struct{}
 // left, the SERVFAIL the walk ends in carries that EDE (attachBogusDenialEDE).
 // It used to carry none. A denial that fails because its signer's keys do
 // not validate is cached Bogus instead, and carries its EDE from the cache.
+//
+// It also keeps the denial of the client's question that a walk cached as
+// its answer when no server sent better (noteKeptDenial).
 type bogusDenial struct {
 	qname string
 	qtype uint16
@@ -244,6 +247,7 @@ type bogusDenial struct {
 	code  uint16
 	text  string
 	seen  bool
+	kept  *cache.CachedRRset
 }
 
 // withBogusDenial is ctx with a place to keep why denials of the client's
@@ -269,6 +273,40 @@ func noteBogusDenial(ctx context.Context, qname string, qtype uint16, v cache.De
 	if b.code == 0 {
 		b.code, b.text = edns0.EDEDNSSECBogus, ""
 	}
+}
+
+// noteKeptDenial keeps c, a denial its own records disprove that a walk has
+// just cached as its answer (cacheRefusedDenial), on ctx when it is the
+// denial of the client's question itself, found by the client's walk and
+// not by a lookup of the resolver's own inside it (isClientQuery):
+// ProcessAuthDNSResponse answers the client from it (keptDenial), not from
+// the cache. Read back from the cache, it could be gone by then: in a full
+// cache another query's new entry evicts the entry that expires first. A
+// client was then answered SERVFAIL with EDE 5, or the bare rcode, not the
+// denial's EDE, and one that set CD got no proof.
+func noteKeptDenial(ctx context.Context, c *cache.CachedRRset) {
+	b, ok := ctx.Value(bogusDenialKey{}).(*bogusDenial)
+	if !ok || !isClientQuery(ctx) || b.qtype != c.RRtype || !core.EqualNames(b.qname, c.Name) {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.kept = c
+}
+
+// keptDenial returns the denial of kind for the client's question <qname,
+// qtype> that a walk cached as its answer (noteKeptDenial), or nil.
+func keptDenial(ctx context.Context, qname string, qtype uint16, kind cache.CacheContext) *cache.CachedRRset {
+	b, ok := ctx.Value(bogusDenialKey{}).(*bogusDenial)
+	if !ok || b.qtype != qtype || !core.EqualNames(b.qname, qname) {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.kept == nil || b.kept.Context != kind {
+		return nil
+	}
+	return b.kept
 }
 
 // inClientChain reports whether name is a name of the CNAME chain on ctx

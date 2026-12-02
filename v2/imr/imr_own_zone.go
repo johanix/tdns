@@ -194,6 +194,7 @@ func (imr *Imr) answerFromOwnZone(ctx context.Context, qname string, qtype uint1
 		// the world outside.
 		if c := takeRefusedDenial(ctx, qname, qtype); c != nil {
 			if imr.cacheRefusedDenial(c) {
+				noteKeptDenial(ctx, c)
 				return nil, int(c.Rcode), c.Context, ownZoneTransport, nil, true
 			}
 			return nil, dns.RcodeServerFailure, cache.ContextFailure, ownZoneTransport,

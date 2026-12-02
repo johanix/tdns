@@ -1446,7 +1446,13 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// unsigned. Elsewhere, and with CD, it is the bare rcode of the kind
 		// fetched, with no proof and no verdict beside it (bareDenial), and
 		// nothing of the client's own query.
-		c := imr.freshDenial(qname, qtype, context)
+		//
+		// A denial its own records disprove that the walk cached as its
+		// answer is in hand, and is not read back (keptDenial).
+		c := keptDenial(ctx, qname, qtype, context)
+		if c == nil {
+			c = imr.freshDenial(qname, qtype, context)
+		}
 		if c == nil {
 			if servfail, ede, text := imr.freshDenialServfail(qname, nil, msgoptions); servfail {
 				writeServfail(w, r, m, ede, text)

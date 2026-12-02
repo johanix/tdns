@@ -11,6 +11,7 @@ package imr
 import (
 	"context"
 	"crypto"
+	"fmt"
 	"net"
 	"slices"
 	"strconv"
@@ -754,6 +755,65 @@ func TestAnOwnZonesDisprovedDenialReplacesGlueCachedForTheQuestion(t *testing.T)
 	checkDisprovedDenialServed(t, imr, disprovingOwnZone, name, first, cd, again)
 	if n := len(logr.find(name, dns.TypeA)); n != 0 {
 		t.Errorf("%s A asked of the forwarder %d times; want never", name, n)
+	}
+}
+
+// THE DEFECT. A denial its own records disprove, which a walk caches as its
+// answer when no server sent better (cacheRefusedDenial), was read back from
+// the cache to answer the client, and could be gone by then: in a full cache
+// another query's new entry evicts the entry that expires first, as the
+// hook here drops it. A client then got SERVFAIL with EDE 5, or the bare
+// rcode, not the EDE the denial carries, and one that set CD got no proof.
+// The client is answered from the entry the walk cached now, and the entry
+// stays cached for the questions after. So for an own zone's denial
+// (answerFromOwnZone) and for a walk that forwards or iterates.
+func TestAKeptDisprovedDenialIsServedAsCachedNotReadBack(t *testing.T) {
+	cases := []struct {
+		name, zone, qname string
+		imr               func(t *testing.T, qname string) *Imr
+	}{
+		{"own zone", disprovingOwnZone, "a." + disprovingOwnZone, func(t *testing.T, qname string) *Imr {
+			imr, _, _ := disprovingOwnZoneImr(t, qname)
+			return imr
+		}},
+		{"forwarded", fwdSecKid, "a." + fwdSecKid, func(t *testing.T, qname string) *Imr {
+			imr, _, _ := disprovingKidImr(t, false, qname)
+			return imr
+		}},
+		{"iterative", fwdSecKid, "a." + fwdSecKid, func(t *testing.T, qname string) *Imr {
+			imr, _, _ := disprovingKidImr(t, true, qname)
+			return imr
+		}},
+	}
+	for _, c := range cases {
+		for _, cd := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/CD %v", c.name, cd), func(t *testing.T) {
+				imr := c.imr(t, c.qname)
+				testHookFreshDenial = func(qname string, qtype uint16) {
+					if qtype == dns.TypeA && core.EqualNames(qname, c.qname) {
+						imr.Cache.FlushDomain(qname, true)
+					}
+				}
+				t.Cleanup(func() { testHookFreshDenial = nil })
+				m := askKidCD(t, imr, c.qname, dns.TypeA, cd)
+				testHookFreshDenial = nil
+				switch {
+				case !cd && (m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus || m.AuthenticatedData):
+					t.Errorf("rcode %s, EDE %d, AD %v; want SERVFAIL, EDE 6, AD clear",
+						dns.RcodeToString[m.Rcode], edeOf(m), m.AuthenticatedData)
+				case cd && (m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 || m.AuthenticatedData):
+					t.Errorf("CD: rcode %s, %d answer RRs, AD %v; want the NODATA, AD clear",
+						dns.RcodeToString[m.Rcode], len(m.Answer), m.AuthenticatedData)
+				case cd && len(missingDenialRecordsAt(m, c.zone, c.qname)) > 0:
+					t.Errorf("CD: the authority section lacks %v; want the signed denial",
+						missingDenialRecordsAt(m, c.zone, c.qname))
+				}
+				if e := imr.Cache.Get(c.qname, dns.TypeA); e == nil || e.Context != cache.ContextNoErrNoAns ||
+					e.State != cache.ValidationStateBogus || e.EDECode != dns.ExtendedErrorCodeDNSBogus {
+					t.Errorf("cached %+v; want the denial, bogus, EDE 6", e)
+				}
+			})
+		}
 	}
 }
 

@@ -1308,6 +1308,7 @@ func (imr *Imr) IterativeDNSQueryInZone(ctx context.Context, qname string, qtype
 		if c := refused.take(); c != nil && imr.cacheRefusedDenial(c) {
 			imr.lgDns().Debug("IterativeDNSQuery: no server sent better than a denial its own records disprove; caching it bogus",
 				"qname", qname, "qtype", dns.TypeToString[qtype], "ede", c.EDECode, "err", err)
+			noteKeptDenial(ctx, c)
 			return nil, int(c.Rcode), c.Context, c.Transport, nil
 		}
 	}
