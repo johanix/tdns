@@ -409,27 +409,6 @@ func TestTrustADChainIntoResolverArpaEndsThere(t *testing.T) {
 	logr := &upstreamLog{}
 	addr, port := startResolverArpaUpstream(t, answers, logr, &cert)
 
-	// count sorts an answer's records: CNAMEs, the resolver's own records in
-	// resolver.arpa (which must be the DDR answer), and other data.
-	count := func(what string, rrs []dns.RR) (cnames, local, data int) {
-		var own []dns.RR
-		for _, rr := range rrs {
-			switch {
-			case rr.Header().Rrtype == dns.TypeCNAME:
-				cnames++
-			case rr.Header().Rrtype == dns.TypeRRSIG:
-			case InResolverArpa(rr.Header().Name):
-				own = append(own, rr)
-			default:
-				data++
-			}
-		}
-		if len(own) > 0 {
-			checkDDRRecords(t, what, own)
-		}
-		return cnames, len(own), data
-	}
-
 	for _, ddr := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ddr=%v", ddr), func(t *testing.T) {
 			imr := newForwardTestImr(t, []ForwardConf{
@@ -472,7 +451,7 @@ func TestTrustADChainIntoResolverArpaEndsThere(t *testing.T) {
 						t.Fatalf("%s (%s): %d responses written, want 1", what, round, cw.writes)
 					}
 					m := cw.got
-					cnames, local, data := count(what+" ("+round+")", m.Answer)
+					cnames, local, data := countChainAnswer(t, what+" ("+round+")", m.Answer)
 					if m.Rcode != dns.RcodeSuccess || cnames != q.cnames || local != wantLocal || data != q.data || len(m.Ns) != 0 || m.AuthenticatedData != q.ad {
 						t.Errorf("%s (%s): rcode %s, answer %v, %d authority, AD %v; want NOERROR, %d CNAMEs, %d DDR records, %d data, no authority, AD %v",
 							what, round, dns.RcodeToString[m.Rcode], m.Answer, len(m.Ns), m.AuthenticatedData,
@@ -489,14 +468,14 @@ func TestTrustADChainIntoResolverArpaEndsThere(t *testing.T) {
 						t.Errorf("client Query %s (fresh %v): resp %+v err %v; want an answer", what, fresh, resp, err)
 						continue
 					}
-					cnames, local, data := count("client Query "+what, resp.RRset.RRs)
+					cnames, local, data := countChainAnswer(t, "client Query "+what, resp.RRset.RRs)
 					if cnames != q.cnames || local != wantLocal || data != q.data {
 						t.Errorf("client Query %s (fresh %v): %v; want %d CNAMEs, %d DDR records, %d data",
 							what, fresh, resp.RRset.RRs, q.cnames, wantLocal, q.data)
 					}
 				}
 				if resp, err := imr.imrQuery(context.Background(), q.qname, q.qtype, dns.ClassINET, false); err == nil && resp != nil && resp.RRset != nil {
-					if _, local, _ := count("the resolver's own Query "+what, resp.RRset.RRs); local != 0 {
+					if _, local, _ := countChainAnswer(t, "the resolver's own Query "+what, resp.RRset.RRs); local != 0 {
 						t.Errorf("the resolver's own Query %s: %v; the DDR records are for clients", what, resp.RRset.RRs)
 					}
 				}
@@ -509,6 +488,141 @@ func TestTrustADChainIntoResolverArpaEndsThere(t *testing.T) {
 		if InResolverArpa(uq.Qname) {
 			t.Errorf("the upstream was asked %s %s", uq.Qname, dns.TypeToString[uq.Qtype])
 		}
+	}
+}
+
+// countChainAnswer sorts an answer's records: CNAMEs, the resolver's own
+// records in resolver.arpa (which must be the DDR answer), and other data.
+func countChainAnswer(t *testing.T, what string, rrs []dns.RR) (cnames, local, data int) {
+	t.Helper()
+	var own []dns.RR
+	for _, rr := range rrs {
+		switch {
+		case rr.Header().Rrtype == dns.TypeCNAME:
+			cnames++
+		case rr.Header().Rrtype == dns.TypeRRSIG:
+		case InResolverArpa(rr.Header().Name):
+			own = append(own, rr)
+		default:
+			data++
+		}
+	}
+	if len(own) > 0 {
+		checkDDRRecords(t, what, own)
+	}
+	return cnames, len(own), data
+}
+
+// A chain from outside a trust-ad forward zone that reaches it, and whose
+// trust-ad link points at _dns.resolver.arpa, ends there as a chain wholly
+// inside either does: the CNAMEs, NOERROR, no AD, and the DDR records after
+// them with the target's A beside them while DDR is on, to a DNS client and
+// to Query as a client's, fresh and from the cache. The resolver's own
+// lookup gets no DDR records. The trust-ad answer is cached cut at
+// resolver.arpa and is the data at the chain's last name, so the DDR records
+// used to go only to a direct question for that name.
+func TestMixedChainIntoResolverArpaGetsTheLocalAnswer(t *testing.T) {
+	plainLog := &upstreamLog{}
+	plainAddr, plainPort := startLoggedSignedForwardUpstream(t, map[string]*dns.Msg{
+		"data.example. SVCB": {Answer: rrs(t, "data.example. 300 IN CNAME hop.fwd.example.")},
+	}, plainLog)
+	withAD := &dns.Msg{Answer: rrs(t,
+		"hop.fwd.example. 300 IN CNAME _dns.resolver.arpa.",
+		"_dns.resolver.arpa. 300 IN SVCB 1 evil.example. alpn=dot")}
+	withAD.Rcode, withAD.AuthenticatedData = dns.RcodeSuccess, true
+	cert, pool := newUpstreamTestCert(t)
+	trustLog := &upstreamLog{}
+	trustAddr, trustPort := startResolverArpaUpstream(t, map[string]*dns.Msg{"hop.fwd.example. SVCB": withAD}, trustLog, &cert)
+
+	for _, ddr := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ddr=%v", ddr), func(t *testing.T) {
+			imr := newForwardTestImr(t, []ForwardConf{
+				{Zone: ".", Upstreams: []UpstreamConf{{Addr: plainAddr, Port: plainPort}}},
+				{Zone: "fwd.example.", TrustAD: true, Upstreams: []UpstreamConf{
+					{Addr: trustAddr, Port: trustPort, Transport: "dot", TLSServerName: "dns.test.example"},
+				}},
+			})
+			for _, fz := range imr.ForwardZones() {
+				if fz.Zone == "fwd.example." {
+					trustUpstreamCert(t, fz, pool)
+				}
+			}
+			if ddr {
+				turnOnTestDDR(t, imr)
+			}
+			wantLocal := 0
+			if ddr {
+				wantLocal = 4
+			}
+
+			// data.example. is asked first, so its chain is followed and
+			// then read from the cache; the direct question for the
+			// trust-ad name is the answer the chain's end must match.
+			for _, q := range []struct {
+				qname, round string
+				cnames       int
+			}{
+				{"data.example.", "fresh", 2},
+				{"data.example.", "cached", 2},
+				{"hop.fwd.example.", "direct", 1},
+			} {
+				what := q.qname + " SVCB (" + q.round + ")"
+				r := new(dns.Msg)
+				r.SetQuestion(q.qname, dns.TypeSVCB)
+				r.RecursionDesired = true
+				r.SetEdns0(1232, true)
+				cw := &captureWriter{}
+				imr.Responder(context.Background(), cw, r, q.qname, dns.TypeSVCB, &edns0.MsgOptions{RD: true, DO: true})
+				if cw.writes != 1 || cw.got == nil {
+					t.Fatalf("%s: %d responses written, want 1", what, cw.writes)
+				}
+				m := cw.got
+				cnames, local, data := countChainAnswer(t, what, m.Answer)
+				if m.Rcode != dns.RcodeSuccess || cnames != q.cnames || local != wantLocal || data != 0 || len(m.Ns) != 0 || m.AuthenticatedData {
+					t.Errorf("%s: rcode %s, answer %v, %d authority, AD %v; want NOERROR, %d CNAMEs, %d DDR records, no other data, no authority, no AD",
+						what, dns.RcodeToString[m.Rcode], m.Answer, len(m.Ns), m.AuthenticatedData, q.cnames, wantLocal)
+				}
+				if len(m.Answer) > 0 {
+					if cn, ok := m.Answer[0].(*dns.CNAME); !ok || cn.Hdr.Name != q.qname {
+						t.Errorf("%s: answer %v, want the CNAME at %s first", what, m.Answer[0], q.qname)
+					}
+				}
+				if extra := extraAddresses(m); (wantLocal > 0) != (len(extra) == 1 && strings.Contains(extra[0], "192.0.2.53")) {
+					t.Errorf("%s: additional %v; want the target's A only beside the DDR records", what, extra)
+				}
+			}
+
+			for _, fresh := range []bool{false, true} {
+				what := fmt.Sprintf("client Query data.example. SVCB (fresh %v)", fresh)
+				resp, err := imr.imrQuery(AsClientQuery(context.Background()), "data.example.", dns.TypeSVCB, dns.ClassINET, fresh)
+				if err != nil || resp == nil || resp.Error || resp.RRset == nil {
+					t.Errorf("%s: resp %+v err %v; want an answer", what, resp, err)
+					continue
+				}
+				cnames, local, data := countChainAnswer(t, what, resp.RRset.RRs)
+				if cnames != 1 || local != wantLocal || data != 0 || resp.Validated {
+					t.Errorf("%s: %v, validated %v; want the trust-ad CNAME, %d DDR records, no other data, not validated",
+						what, resp.RRset.RRs, resp.Validated, wantLocal)
+				}
+			}
+			resp, err := imr.imrQuery(context.Background(), "data.example.", dns.TypeSVCB, dns.ClassINET, false)
+			if err != nil || resp == nil || resp.Error {
+				t.Errorf("the resolver's own Query data.example. SVCB: resp %+v err %v", resp, err)
+			} else if resp.RRset != nil {
+				if _, local, _ := countChainAnswer(t, "the resolver's own Query", resp.RRset.RRs); local != 0 {
+					t.Errorf("the resolver's own Query data.example. SVCB: %v; the DDR records are for clients", resp.RRset.RRs)
+				}
+			}
+		})
+	}
+	for _, logr := range []*upstreamLog{plainLog, trustLog} {
+		logr.mu.Lock()
+		for _, uq := range logr.queries {
+			if InResolverArpa(uq.Qname) {
+				t.Errorf("an upstream was asked %s %s", uq.Qname, dns.TypeToString[uq.Qtype])
+			}
+		}
+		logr.mu.Unlock()
 	}
 }
 

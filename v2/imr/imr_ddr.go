@@ -265,7 +265,8 @@ func (imr *Imr) answerResolverArpa(w dns.ResponseWriter, r, m *dns.Msg, qname st
 // additional section (ddrAddresses), when <end, qtype> in r's class is the
 // DDR question and DDR is on; nothing, which leaves the NODATA, otherwise.
 // The links' privacy status and the rest of m are the caller's: serveChain
-// for a chain the resolver followed itself, writeAnswer for a trust-ad one.
+// for a chain the resolver followed itself, also when its last name holds a
+// trust-ad answer cut there, and writeAnswer for a trust-ad one.
 func (imr *Imr) addDDRAtChainEnd(r, m *dns.Msg, end string, qtype uint16, msgoptions *edns0.MsgOptions) {
 	if a := imr.ddrAnswerFor(end, qtype, questionClass(r)); a != nil {
 		m.Answer = append(m.Answer, a.records()...)
@@ -278,7 +279,8 @@ func (imr *Imr) addDDRAtChainEnd(r, m *dns.Msg, end string, qtype uint16, msgopt
 // qname that ends at the DDR question, as Responder gives it
 // (addDDRAtChainEnd). resp is what the lookup found: the NODATA at the end of
 // a chain the resolver followed itself (chainAt), or a trust-ad answer, its
-// chain cut at the first name in resolver.arpa (endChainAtResolverArpa). Its
+// chain cut at the first name in resolver.arpa (endChainAtResolverArpa),
+// owned by qname or by the last name of a chain that reached it. Its
 // verdict is left as it is, the links' (chainVerdict) or the upstream's: the
 // DDR records add none. Anything else, and the resolver's own lookups, are
 // left alone. A trust-ad answer is copied: the cached entry is never changed.
@@ -299,8 +301,10 @@ func (imr *Imr) ddrChainEndForQuery(ctx context.Context, resp *Response, qname s
 		resp.RRset = &core.RRset{Name: ddrOwner, Class: dns.ClassINET, RRtype: dns.TypeSVCB, RRs: a.records()}
 		resp.Denial = 0
 		resp.Msg = fmt.Sprintf("ImrEngine: a CNAME chain from %s ends at %s, answered locally (RFC 9462)", qname, ddrOwner)
-	case resp.RRset != nil && core.EqualNames(resp.RRset.Name, qname):
-		_, _, end := chainIntoResolverArpa(qname, resp.RRset.RRs)
+	case resp.RRset != nil:
+		// The trust-ad answer is owned by qname, or, when a chain from
+		// outside the trust-ad zone reached it, by the chain's last name.
+		_, _, end := chainIntoResolverArpa(resp.RRset.Name, resp.RRset.RRs)
 		if end == "" {
 			return
 		}

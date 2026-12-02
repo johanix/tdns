@@ -573,6 +573,17 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		m.SetRcode(r, dns.RcodeSuccess)
 		m.Answer = append(answer, final.ServeAnswer(now, msgoptions.DO)...)
 		m.AuthenticatedData = secure && adWanted(r, msgoptions)
+		// The data at the chain's last name may be a trust-ad answer, its
+		// own chain held cut at the first name in resolver.arpa
+		// (endChainAtResolverArpa): a chain from outside the trust-ad zone
+		// that reaches it. That end gets what it gets in a direct answer
+		// for the trust-ad name (writeAnswer), and no AD.
+		if final.RRset != nil {
+			if _, _, end := chainIntoResolverArpa(final.Name, final.RRset.RRs); end != "" {
+				imr.addDDRAtChainEnd(r, m, end, qtype, msgoptions)
+				m.AuthenticatedData = false
+			}
+		}
 	}
 	// Each part's proof once, after the denial's own records when the chain
 	// ends in one.
