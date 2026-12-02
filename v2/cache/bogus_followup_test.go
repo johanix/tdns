@@ -234,6 +234,45 @@ func TestAZoneHeldBogusIsJudgedOnItsOwnProofOnceTheStateLapses(t *testing.T) {
 	}
 }
 
+// THE DEFECT. A zone takes the state of a Bogus DS entry when its keys are
+// validated, and was held Bogus for bogus-ttl from each time that entry was
+// read: the DS cached at 0 s and read at 59 s held kid until 119 s, with
+// bogus-ttl 60, and unsigned data from kid was Bogus all that time without
+// the parent asked about the DS. kid is held Bogus no longer than the DS entry
+// lives now: here a second after the validation.
+func TestAZoneHeldBogusForADSLapsesWithTheDSEntry(t *testing.T) {
+	start := time.Now().Truncate(time.Second)
+	_, path := useFaketime(t, start)
+	rrcache, k := secCache(t)
+	kid := newKidZone(t)
+	ds := kid.dnskey.RRs[0].(*dns.DNSKEY).ToDS(dns.SHA256)
+	ds.Hdr.Ttl = 300
+	expired := [2]time.Time{time.Now().Add(-2 * time.Hour), time.Now().Add(-time.Hour)}
+	rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, Context: ContextAnswer,
+		RRset: k.signAt(t, expired[0], expired[1], ds), State: ValidationStateBogus,
+		EDECode: dns.ExtendedErrorCodeSignatureExpired})
+	var dsQuestions int
+	withFetch(rrcache, forwardedDSFetcher(t, rrcache, kid,
+		[]*core.RRset{k.sign(t, soaFor(t, secZone)), kidInsecureNSEC(t, k)}, &dsQuestions))
+	if c := rrcache.Peek(secKid, dns.TypeDS); c == nil || !near(c.Expiration, start.Add(DefaultBogusTTL*time.Second), 2*time.Second) {
+		t.Fatalf("the Bogus DS entry is %+v; want it to expire bogus-ttl after it was stored", c)
+	}
+
+	writeFaketime(t, path, start.Add((DefaultBogusTTL-1)*time.Second))
+	if got, _ := rrcache.ValidateRRset(context.Background(), kid.www.Clone()); got != ValidationStateBogus {
+		t.Fatalf("kid's signed www: %s, want bogus", ValidationStateToString[got])
+	}
+	z, ok := rrcache.ZoneMap.Get(secKid)
+	if !ok {
+		t.Fatalf("%s has no zone entry after its keys were validated beneath a Bogus DS", secKid)
+	}
+	// Past what was left of the DS entry, and far short of bogus-ttl.
+	time.Sleep(1100 * time.Millisecond)
+	if st := z.GetState(); st != ValidationStateNone {
+		t.Errorf("%s is %s after its Bogus DS entry expired, want none: held bogus-ttl from the read", secKid, ValidationStateToString[st])
+	}
+}
+
 // THE DEFECT. A denial that proves nothing -- it has no RRSIGs, or its
 // records validate Insecure -- was Insecure outside a zone held Secure, a
 // zone held Bogus included, where unsigned data is Bogus. kid is held Bogus,

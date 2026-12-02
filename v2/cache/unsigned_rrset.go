@@ -6,6 +6,7 @@ package cache
 import (
 	"context"
 	"slices"
+	"time"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -220,6 +221,22 @@ func (rrcache *RRsetCacheT) SetZoneState(name string, state ValidationState) {
 		}
 		zone := &Zone{ZoneName: name}
 		zone.SetState(state)
+		if rrcache.ZoneMap.SetIfAbsent(name, zone) {
+			return
+		}
+	}
+}
+
+// holdZoneBogus is SetZoneState for a Bogus state held for hold, or for
+// BogusTTL when that is shorter (Zone.holdBogus).
+func (rrcache *RRsetCacheT) holdZoneBogus(name string, hold time.Duration) {
+	for {
+		if zone, ok := rrcache.ZoneMap.Get(name); ok {
+			zone.holdBogus(hold)
+			return
+		}
+		zone := &Zone{ZoneName: name}
+		zone.holdBogus(hold)
 		if rrcache.ZoneMap.SetIfAbsent(name, zone) {
 			return
 		}

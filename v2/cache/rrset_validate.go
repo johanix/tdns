@@ -795,11 +795,11 @@ func (rrcache *RRsetCacheT) validateDNSKEYs(ctx context.Context, rrset *core.RRs
 	}
 	// A DS that is not secure cannot validate DNSKEYs: the zone takes its
 	// state, and a Bogus one the EDE stored with it. A Bogus state lapses
-	// BogusTTL after it is set, as the DS entry does (Zone.GetState), so a
-	// new entry's clock starts now, not when it is first read.
+	// with the DS entry it was taken from (dsBogusHold), so a new entry's
+	// clock starts now, not when it is first read.
 	if dsRRs != nil && dsRRs.State != ValidationStateSecure {
 		if dsRRs.State == ValidationStateBogus {
-			rrcache.SetZoneState(name, dsRRs.State)
+			rrcache.holdZoneBogus(name, dsBogusHold(dsRRs))
 		} else {
 			rrcache.markZoneState(name, dsRRs.State)
 		}
@@ -835,6 +835,21 @@ func (rrcache *RRsetCacheT) validateDNSKEYs(ctx context.Context, rrset *core.RRs
 	}
 	rrcache.verbosef("ValidateDNSKEYs: no DS RRset for %q and no trust anchors found", name)
 	return ValidationStateIndeterminate, bogusReason{}, nil
+}
+
+// dsBogusHold is how long a zone is held Bogus for ds, its DS entry held
+// Bogus: BogusTTL, and no longer than the entry has left to live. A zone held
+// for BogusTTL from each reading of a DS entry cached earlier outlived it:
+// with bogus-ttl 60, the DS read 59 s after it was cached held the zone until
+// 119 s, and unsigned data from it was Bogus that long without the zone above
+// asked about the DS (unsignedRRsetState). A DS entry just stored, validated
+// Bogus, has its whole life left.
+func dsBogusHold(ds *CachedRRset) time.Duration {
+	hold := bogusLifetime()
+	if !ds.Expiration.IsZero() {
+		hold = min(hold, max(Until(ds.Expiration), 0))
+	}
+	return hold
 }
 
 // noKeyValidates stores zone's DNSKEY RRset as Bogus, with why, the EDE that

@@ -194,6 +194,9 @@ type Zone struct {
 	// struct literal, when it was first read. Indeterminate and Insecure use
 	// it (see ZoneStateRecheck), and Bogus (see BogusTTL).
 	stateSince time.Time
+	// bogusUntil is when a Bogus state set to be held for less than BogusTTL
+	// lapses (holdBogus); zero for one held for BogusTTL.
+	bogusUntil time.Time
 }
 
 // GetState returns the current validation state of the zone. An Indeterminate
@@ -213,6 +216,9 @@ type Zone struct {
 // zone is judged from the zone above (unsignedRRsetState), with a question
 // about the DS where nothing cached answers it.
 //
+// A Bogus state set to be held for less than BogusTTL (holdBogus) reads as
+// ValidationStateNone once that hold has run out.
+//
 // The clocks are elapsed time, not data time (clock.go): they pace how often
 // the resolver looks at a zone again.
 // Thread-safe: acquires mu lock.
@@ -228,10 +234,13 @@ func (z *Zone) GetState() ValidationState {
 			z.stateSince = time.Now()
 			break
 		}
-		switch age := time.Since(z.stateSince); {
+		now := time.Now()
+		switch age := now.Sub(z.stateSince); {
 		case z.State == ValidationStateIndeterminate && age > ZoneStateRecheck():
 			return ValidationStateNone
 		case z.State == ValidationStateBogus && age > bogusLifetime():
+			return ValidationStateNone
+		case z.State == ValidationStateBogus && !z.bogusUntil.IsZero() && now.After(z.bogusUntil):
 			return ValidationStateNone
 		}
 	}
@@ -248,6 +257,25 @@ func (z *Zone) SetState(state ValidationState) {
 	defer z.mu.Unlock()
 	z.State = state
 	z.stateSince = time.Now()
+	z.bogusUntil = time.Time{}
+}
+
+// holdBogus sets the zone's state to Bogus, held for hold, or for BogusTTL
+// when that is shorter (GetState). Its clock starts now.
+// Thread-safe: acquires mu lock.
+func (z *Zone) holdBogus(hold time.Duration) {
+	if z == nil {
+		return
+	}
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	now := time.Now()
+	z.State = ValidationStateBogus
+	z.stateSince = now
+	z.bogusUntil = time.Time{}
+	if hold < bogusLifetime() {
+		z.bogusUntil = now.Add(hold)
+	}
 }
 
 type CacheContext uint8
