@@ -262,13 +262,20 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 				}
 			case "delete":
 				// A read-write client deletes only its own keys; admin any.
-				if rerr := tsigDeleteRefusal(r.Context(), tx, kp); rerr != nil {
+				// A failed lookup is reported as TsigKeyMgmt reports one,
+				// not as a refusal.
+				refusal, lerr := tsigDeleteRefusal(r.Context(), tx, kp)
+				switch {
+				case lerr != nil:
+					lgApi.Error("keystore tsig-mgmt delete: owner lookup failed", "key", kp.TsigKeyname, "err", lerr)
+					err = lerr
+					resp = &KeystoreResponse{Time: time.Now(), Error: true, ErrorMsg: lerr.Error()}
+				case refusal != nil:
 					id, _ := ApiIdentityFrom(r.Context())
-					lgApi.Info("keystore tsig-mgmt delete refused", "client", id.Name, "role", id.Role, "key", kp.TsigKeyname, "err", rerr)
-					err = rerr
+					lgApi.Info("keystore tsig-mgmt delete refused", "client", id.Name, "role", id.Role, "key", kp.TsigKeyname, "err", refusal)
+					err = refusal
 					httpStatus = http.StatusForbidden
-					resp = &KeystoreResponse{Time: time.Now(), Error: true, ErrorMsg: rerr.Error()}
-					break
+					resp = &KeystoreResponse{Time: time.Now(), Error: true, ErrorMsg: refusal.Error()}
 				}
 			}
 			if err != nil {

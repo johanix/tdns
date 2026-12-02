@@ -335,6 +335,25 @@ func TestKeystoreTsigDeleteOwnKeysOnly(t *testing.T) {
 	}
 }
 
+// A failed owner lookup is an error, not a refusal and not a yes.
+func TestTsigDeleteRefusalLookupError(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	tx, err := kdb.Begin("TestTsigDeleteRefusalLookupError")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DROP TABLE TsigKeystore"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), apiIdentityKey{},
+		ApiIdentity{Name: "bob", Role: RoleReadWrite, Via: ApiViaCertificate})
+	refusal, lerr := tsigDeleteRefusal(ctx, tx, KeystorePost{Command: "tsig-mgmt", SubCommand: "delete", TsigKeyname: "k.example."})
+	if refusal != nil || lerr == nil || !strings.Contains(lerr.Error(), "looking up its owner") {
+		t.Errorf("lookup on a missing table: refusal %v, err %v; want no refusal and a lookup error", refusal, lerr)
+	}
+}
+
 // Every subcommand apiSubCommandRoles names must still be a case of the
 // handler it reaches, and its route and command must be in apiRouteRoles.
 func TestApiSubCommandRolesMatchTheHandlers(t *testing.T) {
