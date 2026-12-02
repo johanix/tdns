@@ -610,6 +610,101 @@ func TestAForcedWalkThatFindsOnlyADisprovedDenialKeepsTheEntryCached(t *testing.
 	}
 }
 
+// disprovingKidImr is kidImrLogged, iterative or forwarding, its questions
+// logged in the upstreamLog it returns. Its double denies name A, in
+// kid.sec.example., with an NSEC of kid's own that lists A, signed with
+// kid's key.
+func disprovingKidImr(t *testing.T, iterative bool, name string) (*Imr, *upstreamLog, *fwdSecKey) {
+	t.Helper()
+	parent, ksk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecKid)
+	soa := fwdSecRR(t, fwdSecKid+" 300 IN SOA ns."+fwdSecKid+" h."+fwdSecKid+" 1 7200 1800 604800 300")
+	nsec := fwdSecRR(t, name+" 300 IN NSEC zzz."+fwdSecKid+" A RRSIG NSEC")
+	logr := &upstreamLog{}
+	imr := kidImrLogged(t, iterative, parent, map[string]*dns.Msg{
+		name + " A":              {Ns: append(ksk.sign(t, soa), ksk.sign(t, nsec)...)},
+		fwdSecKid + " DNSKEY":    {Answer: ksk.sign(t, dns.Copy(ksk.dnskey))},
+		fwdSecKid + " DS":        {Answer: parent.sign(t, ksk.dnskey.ToDS(dns.SHA256))},
+		fwdSecParent + " DNSKEY": {Answer: parent.sign(t, dns.Copy(parent.dnskey))},
+	}, logr)
+	return imr, logr, ksk
+}
+
+// storeGlue caches glue for name A, live for an hour, as a referral that
+// names name as a nameserver leaves it.
+func storeGlue(t *testing.T, imr *Imr, name string) {
+	t.Helper()
+	imr.Cache.Set(name, dns.TypeA, &cache.CachedRRset{
+		Name: name, RRtype: dns.TypeA, Rcode: dns.RcodeSuccess,
+		RRset:   &core.RRset{Name: name, Class: dns.ClassINET, RRtype: dns.TypeA, RRs: []dns.RR{fwdSecRR(t, name+" 3600 IN A 192.0.2.3")}},
+		Context: cache.ContextGlue, State: cache.ValidationStateNone, Transport: core.TransportDo53,
+	})
+}
+
+// checkDisprovedDenialServed checks the answers to a question, a question
+// with CD and the question again, for name A, whose denial its own records
+// disprove: SERVFAIL with EDE 6 for the first and the last, the NODATA for
+// the CD client, AD clear on each, and the denial cached Bogus, EDE 6.
+func checkDisprovedDenialServed(t *testing.T, imr *Imr, name string, first, cd, again *dns.Msg) {
+	t.Helper()
+	for _, m := range []*dns.Msg{first, again} {
+		if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus || m.AuthenticatedData {
+			t.Errorf("rcode %s, EDE %d, AD %v; want SERVFAIL, EDE 6, AD clear",
+				dns.RcodeToString[m.Rcode], edeOf(m), m.AuthenticatedData)
+		}
+	}
+	if cd.Rcode != dns.RcodeSuccess || len(cd.Answer) != 0 || cd.AuthenticatedData {
+		t.Errorf("asked with CD: rcode %s, %d answer RRs, AD %v; want the NODATA, AD clear",
+			dns.RcodeToString[cd.Rcode], len(cd.Answer), cd.AuthenticatedData)
+	}
+	if c := imr.Cache.Get(name, dns.TypeA); c == nil || c.Context != cache.ContextNoErrNoAns ||
+		c.State != cache.ValidationStateBogus || c.EDECode != dns.ExtendedErrorCodeDNSBogus {
+		t.Errorf("cached %+v; want the denial, bogus, EDE 6", c)
+	}
+}
+
+// THE DEFECT. A denial its own records disprove was not cached when the
+// cache held glue for the question, live: cacheRefusedDenial kept every
+// entry live and not Bogus, though glue is not served as an answer
+// (classifyHit), and handleNegative replaces it with a denial it takes.
+// The failure was not cached (RFC 9520 section 3.2): each question asked
+// the server again, for as long as the glue lived, and a client that set
+// CD got SERVFAIL. The denial replaces the glue now: it is cached Bogus,
+// the server is asked once, and a CD client gets the denial.
+func TestADisprovedDenialReplacesGlueCachedForTheQuestion(t *testing.T) {
+	const name = "a." + fwdSecKid
+	for _, iterative := range []bool{false, true} {
+		t.Run(map[bool]string{false: "forwarded", true: "iterative"}[iterative], func(t *testing.T) {
+			imr, logr, _ := disprovingKidImr(t, iterative, name)
+			storeGlue(t, imr, name)
+			first := askKid(t, imr, name, dns.TypeA)
+			cd := askKidCD(t, imr, name, dns.TypeA, true)
+			again := askKid(t, imr, name, dns.TypeA)
+			checkDisprovedDenialServed(t, imr, name, first, cd, again)
+			if n := len(logr.find(name, dns.TypeA)); n != 1 {
+				t.Errorf("%s A asked %d times for three questions; want once", name, n)
+			}
+		})
+	}
+}
+
+// THE DEFECT, in an own zone. With glue cached for the question, live, an
+// own zone's denial that its own signed NSEC disproves was not cached: each
+// question failed, a CD client's too. The denial replaces the glue now, and
+// is answered from the cache, as without the glue; the forwarder is never
+// asked.
+func TestAnOwnZonesDisprovedDenialReplacesGlueCachedForTheQuestion(t *testing.T) {
+	const name = "a." + disprovingOwnZone
+	imr, logr, _ := disprovingOwnZoneImr(t, name)
+	storeGlue(t, imr, name)
+	first := askKid(t, imr, name, dns.TypeA)
+	cd := askKidCD(t, imr, name, dns.TypeA, true)
+	again := askKid(t, imr, name, dns.TypeA)
+	checkDisprovedDenialServed(t, imr, name, first, cd, again)
+	if n := len(logr.find(name, dns.TypeA)); n != 0 {
+		t.Errorf("%s A asked of the forwarder %d times; want never", name, n)
+	}
+}
+
 // A denial cached Bogus because its signer's keys fail is stored saying so
 // (CachedRRset.SignerKeysBogus): when it is taken, and when a denial held
 // Indeterminate is validated again as it is served (revalidateDenial), on

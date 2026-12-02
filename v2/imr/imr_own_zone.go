@@ -187,10 +187,11 @@ func (imr *Imr) answerFromOwnZone(ctx context.Context, qname string, qtype uint1
 		// answer signed with the zone's key, a stale secondary's, was
 		// served with AD, and an unsigned one SERVFAIL with EDE 10.
 		//
-		// When the cache keeps an entry stored before it, live and not
-		// Bogus (cacheRefusedDenial), as for a forced walk, the question
-		// stays here too, and fails, as a walk that found nothing better
-		// does; the entry stays. It went on to the world outside.
+		// When the cache keeps an entry stored before it, live, not Bogus
+		// and an answer to the question (cacheRefusedDenial), as for a
+		// forced walk, the question stays here too, and fails, as a walk
+		// that found nothing better does; the entry stays. It went on to
+		// the world outside.
 		if c := takeRefusedDenial(ctx, qname, qtype); c != nil {
 			if imr.cacheRefusedDenial(c) {
 				return nil, int(c.Rcode), c.Context, ownZoneTransport, nil, true

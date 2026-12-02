@@ -343,13 +343,32 @@ func (d *refusedDenial) take() *cache.CachedRRset {
 }
 
 // cacheRefusedDenial caches c, a denial kept by refusedDenial, and reports
-// whether it did. An entry stored since that is still live and not Bogus is
-// kept: a walk that found nothing better does not overwrite what another
-// found, and a forced walk not what was cached before it.
+// whether it did. An entry stored since that is still live, not Bogus, and
+// answers the question is kept: a walk that found nothing better does not
+// overwrite what another found, and a forced walk not what was cached
+// before it. An entry that answers is one the cache serves for it
+// (answersQuestion). Glue, referral, hint, priming and failure data the
+// walk asks past is replaced, as handleNegative replaces it with a denial
+// that is taken. Kept, it left the failure uncached (RFC 9520 section
+// 3.2) for as long as it lived: each question asked the servers again,
+// and a client that set CD got SERVFAIL, not the denial.
 func (imr *Imr) cacheRefusedDenial(c *cache.CachedRRset) bool {
 	return imr.Cache.SetUnless(c.Name, c.RRtype, c, func(stored cache.CachedRRset) bool {
-		return stored.State != cache.ValidationStateBogus && cache.Now().Before(stored.Expiration)
+		return stored.State != cache.ValidationStateBogus && cache.Now().Before(stored.Expiration) &&
+			imr.answersQuestion(&stored, c.RRtype)
 	})
+}
+
+// answersQuestion reports whether c, cached for a qtype question, is served
+// as its answer (classifyHit, with no privacy demand): an answer holding
+// qtype data, a denial, referral, glue or hint data served as it is, or a
+// DS from the parent's referral (parentSideDS).
+func (imr *Imr) answersQuestion(c *cache.CachedRRset, qtype uint16) bool {
+	switch imr.classifyHit(c, qtype, edns0.PrivacyNone) {
+	case hitAnswer, hitDenial, hitIndirect:
+		return true
+	}
+	return parentSideDS(c, qtype)
 }
 
 // attachBogusDenialEDE attaches to m, a SERVFAIL for the client's question
