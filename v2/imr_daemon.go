@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/johanix/tdns/v2/edns0"
+	imrcore "github.com/johanix/tdns/v2/imr"
 	"github.com/miekg/dns"
 )
 
@@ -213,6 +215,12 @@ func loadImrListenerCert(certFile, keyFile string) (tls.Certificate, string, boo
 }
 
 func (imr *Imr) StartImrEngineListeners(ctx context.Context, conf *Config) error {
+	// What the resolver answers to _dns.resolver.arpa SVCB (RFC 9462): the
+	// DoT, DoQ and DoH listeners below that bound, handed over once they are
+	// up. A path that starts none hands over none, and the answer is NODATA.
+	var ddr []imrcore.DDRListener
+	defer func() { imr.SetDDRListeners(ddr) }()
+
 	// An EMBEDDED resolver (tdns-auth, tdns-agent, anything that is not
 	// tdns-imr) is internal by design and binds NO service listeners — the
 	// listeners: block belongs to the app's own DNS service (DnsEngine).
@@ -346,33 +354,49 @@ func (imr *Imr) StartImrEngineListeners(ctx context.Context, conf *Config) error
 		addresses = tmp
 
 		if CaseFoldContains(conf.Listeners.Transports, "dot") {
-			err := DnsDoTEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoT), &cert, handlers.dot, false)
+			bound, err := dnsDoTEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoT), &cert, handlers.dot, false)
 			if err != nil {
 				lgResolver.Error("failed to setup DoT server", "err", err)
 			}
+			ddr = appendDDRListeners(ddr, core.TransportDoT, bound, "")
 		} else {
 			lgResolver.Info("not serving on transport DoT")
 		}
 
 		if CaseFoldContains(conf.Listeners.Transports, "doh") {
-			err := DnsDoHEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoH), conf.Listeners.DoHPath, certFile, keyFile, handlers.doh)
+			bound, err := dnsDoHEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoH), conf.Listeners.DoHPath, certFile, keyFile, handlers.doh)
 			if err != nil {
 				lgResolver.Error("failed to setup DoH server", "err", err)
 			}
+			path := conf.Listeners.DoHPath
+			if path == "" {
+				path = DefaultDoHPath
+			}
+			ddr = appendDDRListeners(ddr, core.TransportDoH, bound, path)
 		} else {
 			lgResolver.Info("not serving on transport DoH")
 		}
 
 		if CaseFoldContains(conf.Listeners.Transports, "doq") {
-			err := DnsDoQEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoQ), &cert, handlers.doq)
+			bound, err := dnsDoQEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoQ), &cert, handlers.doq)
 			if err != nil {
 				lgResolver.Error("failed to setup DoQ server", "err", err)
 			}
+			ddr = appendDDRListeners(ddr, core.TransportDoQ, bound, "")
 		} else {
 			lgResolver.Info("not serving on transport DoQ")
 		}
 	}
 	return nil
+}
+
+// appendDDRListeners appends to ls the listeners of transport t that bound at
+// addrs, path being the DoH path.
+func appendDDRListeners(ls []imrcore.DDRListener, t core.Transport, addrs []netip.AddrPort, path string) []imrcore.DDRListener {
+	for _, a := range addrs {
+		ls = append(ls, imrcore.DDRListener{Transport: t, Addr: a, DoHPath: path})
+	}
+	return ls
 }
 
 func (imr *Imr) createImrHandler(ctx context.Context, conf *Config) func(w dns.ResponseWriter, r *dns.Msg) {
@@ -393,6 +417,17 @@ func (imr *Imr) createImrHandler(ctx context.Context, conf *Config) func(w dns.R
 			return
 		}
 		qname := r.Question[0].Name
+		// An EDNS version this resolver does not implement gets BADVERS
+		// (RFC 6891 §6.1.3), whatever the opcode, class or name, before
+		// anything reads the request's OPT as version 0. Every transport
+		// comes through here: the Do53 mux, and DoT, DoH and DoQ.
+		if m := edns0.BadVersResponse(r, dns.DefaultMsgSize); m != nil {
+			m.RecursionAvailable = true
+			lgResolver.Debug("unsupported EDNS version, answering BADVERS", "qname", qname,
+				"version", r.IsEdns0().Version(), "from", w.RemoteAddr())
+			_ = w.WriteMsg(m)
+			return
+		}
 		// var dnssec_ok bool
 		msgoptions, err := edns0.ExtractFlagsAndEDNS0Options(r)
 		if err != nil {

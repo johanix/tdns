@@ -223,6 +223,50 @@ func TestValidateAnswerTheValidatingSignatureDecides(t *testing.T) {
 	})
 }
 
+// An answer with an expansion signature by a key the resolver holds, and a
+// signature over the owner itself by a new key of secZone's, whose DNSKEY
+// RRset must be fetched; no proof comes with it. The signatures over the owner
+// are tried before the expansion signatures, also one whose key must be
+// fetched: it validates, and no proof is needed. Were the held key's signature
+// tried first across the two, the expansion signature would decide, and
+// without a proof that is Bogus. Secure in either order, with one DNSKEY
+// question.
+func TestValidateAnswerTriesTheOwnersSignaturesFirstAlsoWhenTheirKeyMustBeFetched(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		ownFirst bool
+	}{
+		{"the expansion signature first", false},
+		{"the owner's signature first", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rrcache, k := secCache(t)
+			nk := strayKey(t, secZone)
+			for nk.key.KeyTag() == k.key.KeyTag() {
+				nk = strayKey(t, secZone)
+			}
+			var questions int
+			withFetch(rrcache, dnskeyFetcher(secZone, k.sign(t, k.key, nk.key), &questions))
+			set := wcA(t, k)
+			own := nk.sign(t, rrFrom(t, wcQname+" 300 IN A 192.0.2.7")).RRSIGs[0]
+			if c.ownFirst {
+				set.RRSIGs = append([]dns.RR{own}, set.RRSIGs...)
+			} else {
+				set.RRSIGs = append(set.RRSIGs, own)
+			}
+
+			v, err := rrcache.ValidateAnswer(context.Background(), set, nil)
+			if err != nil || v.State != ValidationStateSecure || len(v.Proof) != 0 {
+				t.Fatalf("%s (%v) with %d proof RRsets; want Secure, no proof: the owner's signature validates",
+					ValidationStateToString[v.State], err, len(v.Proof))
+			}
+			if questions != 1 {
+				t.Errorf("%d DNSKEY question(s) for %s, want 1", questions, secZone)
+			}
+		})
+	}
+}
+
 // The wildcard asked for by name is the owner's own record: no proof needed.
 func TestValidateAnswerTheWildcardItself(t *testing.T) {
 	rrcache, k := secCache(t)

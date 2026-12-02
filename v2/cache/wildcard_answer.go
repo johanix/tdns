@@ -108,7 +108,7 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 		rrcache.Logger.Printf("ValidateAnswer: %s %s carries %d expansion signature(s); %d proof RRset(s) in the authority section",
 			owner, dns.TypeToString[rrset.RRtype], len(exp), len(v.Proof))
 	}
-	state, sig, why, err := rrcache.validateSignatures(ctx, rrset, append(own, exp...))
+	state, sig, why, err := rrcache.validateSignatures(ctx, rrset, own, exp)
 	v.State = state
 	v.setBogusReason(why)
 	if err != nil || state != ValidationStateSecure || sig == nil {

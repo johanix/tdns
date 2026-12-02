@@ -6,6 +6,9 @@ package imr
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +37,69 @@ func MarshalTransport(transports map[string]uint8) string {
 		b.WriteString(strconv.Itoa(int(transports[k])))
 	}
 	return b.String()
+}
+
+// SVCBRecord is one ServiceMode record of a DNS server's SVCB RRset (RFC
+// 9460, RFC 9461), as tdns publishes it: tdns-auth's transport signal at
+// _dns.<ns name> (signalRRsetFor), and tdns-imr's answer at
+// _dns.resolver.arpa (RFC 9462, imr_ddr.go). A zero field is a SvcParam left
+// out.
+type SVCBRecord struct {
+	Priority uint16
+	// Target is the TargetName; "" is ".", the owner's own host.
+	Target string
+	Alpn   []string
+	Port   uint16
+	// Hints go out as ipv4hint and ipv6hint, each family in the order given.
+	// An IPv4-mapped IPv6 address is an IPv4 hint.
+	Hints []netip.Addr
+	// DoHPath is the dohpath URI template (RFC 9461 section 5).
+	DoHPath string
+	// Oots is the oots SvcParam (draft-johani-dnsop-svcb-oots).
+	Oots *dns.SVCBOots
+}
+
+// RR is the record at owner with ttl. Its SvcParams are in key order, which is
+// the order they are packed in, so that it prints as it goes on the wire.
+func (r SVCBRecord) RR(owner string, ttl uint32) *dns.SVCB {
+	target := r.Target
+	if target == "" {
+		target = "."
+	}
+	var v4, v6 []net.IP
+	for _, a := range r.Hints {
+		a = a.Unmap().WithZone("")
+		if a.Is4() {
+			v4 = append(v4, net.IP(a.AsSlice()))
+		} else if a.Is6() {
+			v6 = append(v6, net.IP(a.AsSlice()))
+		}
+	}
+	var values []dns.SVCBKeyValue
+	if len(r.Alpn) > 0 {
+		values = append(values, &dns.SVCBAlpn{Alpn: slices.Clone(r.Alpn)})
+	}
+	if r.Port != 0 {
+		values = append(values, &dns.SVCBPort{Port: r.Port})
+	}
+	if len(v4) > 0 {
+		values = append(values, &dns.SVCBIPv4Hint{Hint: v4})
+	}
+	if len(v6) > 0 {
+		values = append(values, &dns.SVCBIPv6Hint{Hint: v6})
+	}
+	if r.DoHPath != "" {
+		values = append(values, &dns.SVCBDoHPath{Template: r.DoHPath})
+	}
+	if r.Oots != nil {
+		values = append(values, r.Oots)
+	}
+	return &dns.SVCB{
+		Hdr:      dns.RR_Header{Name: owner, Rrtype: dns.TypeSVCB, Class: dns.ClassINET, Ttl: ttl},
+		Priority: r.Priority,
+		Target:   target,
+		Value:    values,
+	}
 }
 
 // GetAlpn extracts the ALPN protocols from an SVCB RR (from SVCBAlpn param).

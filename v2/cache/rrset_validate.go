@@ -440,10 +440,12 @@ func (rrcache *RRsetCacheT) HoldsRRset(c *CachedRRset, rrset *core.RRset) bool {
 	return !differ && !c.RRset.RRSIGsDiffer(rrset)
 }
 
-// validateSignatures tries sigs, in order, on rrset. It returns Secure, and
-// the signature, at the first that validates and is time-valid; otherwise the
-// verdict the failures add up to, and, when it is Bogus, why (bogusReason.and).
-func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.RRset, sigs []dns.RR) (ValidationState, *dns.RRSIG, bogusReason, error) {
+// validateSignatures tries the signatures in groups on rrset: a group at a
+// time, in the order given, and within each group those whose key is held
+// Secure first (heldKeysFirst). It returns Secure, and the signature, at the
+// first that validates and is time-valid; otherwise the verdict the failures
+// add up to, and, when it is Bogus, why (bogusReason.and).
+func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.RRset, groups ...[]dns.RR) (ValidationState, *dns.RRSIG, bogusReason, error) {
 	// A signature that is not final is Bogus when it actually failed
 	// verification or its validity window is invalid, and Indeterminate when
 	// the chain to the signer's DNSKEY is unavailable (no real verify
@@ -457,11 +459,7 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 	// with many signatures by a zone whose keys fail made that work, and the
 	// verifications in it, once per signature (KeyTrap, CVE-2023-50387).
 	var badKeys map[string]bogusReason
-	for _, rr := range sigs {
-		sig, ok := rr.(*dns.RRSIG)
-		if !ok {
-			continue
-		}
+	for _, sig := range rrcache.heldKeysFirst(groups...) {
 		state, reason, final, err := rrcache.validateRRsetWithRRSIG(ctx, rrset, sig, badKeys)
 		switch {
 		case err != nil:
@@ -495,6 +493,37 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 		why = bogusf(dns.ExtendedErrorCodeRRSIGsMissing, "no RRSIG over %s %s", rrset.Name, dns.TypeToString[rrset.RRtype])
 	}
 	return ValidationStateBogus, nil, why, nil
+}
+
+// heldKeysFirst returns the RRSIGs in groups, a group at a time in the order
+// given: within each, first those whose signer's key the DnskeyCache holds
+// Secure, then the rest, each in the order given. A signature whose key is not
+// held has its signer's DNSKEY RRset fetched, and keys that validate
+// Indeterminate end the validation of the RRset (validateRRsetWithRRSIG).
+// Tried in the order they came, such a signature hid a later one that a held
+// key validates: in a key rollover, where the old key and the new both sign,
+// the same RRset was Secure or not by the order of its signatures. The fetch
+// stays for an RRset that no held key validates. A group stays ahead of the
+// next whatever keys are held: the signatures over a wildcard answer's owner
+// come before its expansion signatures (validateExpansion).
+func (rrcache *RRsetCacheT) heldKeysFirst(groups ...[]dns.RR) []*dns.RRSIG {
+	var sigs []*dns.RRSIG
+	for _, group := range groups {
+		var rest []*dns.RRSIG
+		for _, rr := range group {
+			sig, ok := rr.(*dns.RRSIG)
+			if !ok {
+				continue
+			}
+			if k := rrcache.DnskeyCache.Get(dns.Fqdn(sig.SignerName), sig.KeyTag); k != nil && k.State == ValidationStateSecure {
+				sigs = append(sigs, sig)
+			} else {
+				rest = append(rest, sig)
+			}
+		}
+		sigs = append(sigs, rest...)
+	}
+	return sigs
 }
 
 // KeyMatchesDS reports whether the DS record ds refers to the DNSKEY dk (RFC
@@ -669,6 +698,15 @@ func (rrcache *RRsetCacheT) validateDNSKEYs(ctx context.Context, rrset *core.RRs
 	name := dns.Fqdn(rrset.Name)
 	rrcache.verbosef("ValidateDNSKEYs: start: owner=%q rrs=%d sigs=%d", name, len(rrset.RRs), len(rrset.RRSIGs))
 
+	// The DNSKEY entry as it stands before validation begins: a Bogus
+	// verdict below is written only over this (noKeyValidates). Fetching the
+	// DS takes network round trips, and the zone's keys that another query
+	// caches meanwhile are newer than the verdict on these (#1235). It is
+	// read after rrset was fetched (fetchSignerKeys), and may already hold
+	// newer keys another query cached in between: the verdict is written
+	// over it only if it holds rrset (markRRsetBogus).
+	judged := rrcache.Get(name, dns.TypeDNSKEY)
+
 	if len(rrset.RRSIGs) > 0 {
 		rrcache.recheckInsecureZone(ctx, name)
 	}
@@ -763,11 +801,11 @@ func (rrcache *RRsetCacheT) validateDNSKEYs(ctx context.Context, rrset *core.RRs
 			failed.add(key != nil, why)
 		}
 		rrcache.verbosef("ValidateDNSKEYs: no DS-backed DNSKEY/RRSIG combination validated for %s", name)
-		return ValidationStateBogus, rrcache.noKeyValidates(name, rrset, failed.reason(name, true)), nil
+		return ValidationStateBogus, rrcache.noKeyValidates(name, rrset, judged, failed.reason(name, true)), nil
 	}
 	// A DNSKEY trust anchor was tried before the DS, and there is no DS.
 	if len(taKeys) > 0 {
-		return ValidationStateBogus, rrcache.noKeyValidates(name, rrset, failed.reason(name, false)), nil
+		return ValidationStateBogus, rrcache.noKeyValidates(name, rrset, judged, failed.reason(name, false)), nil
 	}
 	rrcache.verbosef("ValidateDNSKEYs: no DS RRset for %q and no trust anchors found", name)
 	return ValidationStateIndeterminate, bogusReason{}, nil
@@ -776,9 +814,11 @@ func (rrcache *RRsetCacheT) validateDNSKEYs(ctx context.Context, rrset *core.RRs
 // noKeyValidates stores zone's DNSKEY RRset as Bogus, with why, the EDE that
 // says why no DS and no trust anchor key validates it (dnskeyFailures), where
 // the RRsets it signs find it (lookupDnskeyEDE), and returns why. The state
-// and the EDE are stored in one write (markRRsetBogus).
-func (rrcache *RRsetCacheT) noKeyValidates(zone string, rrset *core.RRset, why bogusReason) bogusReason {
-	rrcache.markRRsetBogus(zone, dns.TypeDNSKEY, rrset, true, why.code, why.text)
+// and the EDE are stored in one write (markRRsetBogus), and only while judged,
+// the DNSKEY entry read before rrset was validated (nil if none), is still the
+// one cached and holds rrset.
+func (rrcache *RRsetCacheT) noKeyValidates(zone string, rrset *core.RRset, judged *CachedRRset, why bogusReason) bogusReason {
+	rrcache.markRRsetBogus(zone, dns.TypeDNSKEY, rrset, judged, true, why.code, why.text)
 	return why
 }
 

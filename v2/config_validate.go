@@ -189,6 +189,9 @@ func ValidateConfig(v *viper.Viper, cfgfile string) error {
 	if err := config.Imr.Tuning.ValidateClientStatsSlots(); err != nil {
 		return fmt.Errorf("ValidateConfig: %v", err)
 	}
+	if err := config.Imr.DDR.Validate(); err != nil {
+		return fmt.Errorf("ValidateConfig: %v", err)
+	}
 	if err := config.AuthEngine.Tuning.Validate(); err != nil {
 		return fmt.Errorf("ValidateConfig: %v", err)
 	}

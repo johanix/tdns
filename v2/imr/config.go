@@ -6,10 +6,14 @@ package imr
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	cache "github.com/johanix/tdns/v2/cache"
+	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
 )
 
 // Config is RESOLVER behavior only. The listener keys (addresses,
@@ -62,6 +66,9 @@ type Config struct {
 	Tuning TuningConf `yaml:"tuning" mapstructure:"tuning"`
 	// ClientStats: per-client transport counters (imr_client_stats.go).
 	ClientStats ClientStatsConf `yaml:"client-stats" mapstructure:"client-stats"`
+	// DDR is the resolver's answer to _dns.resolver.arpa SVCB, discovery of
+	// designated resolvers (RFC 9462). See imr_ddr.go.
+	DDR DDRConf `yaml:"ddr" mapstructure:"ddr"`
 	// Testing holds switches for black-box test harnesses, not for production.
 	// `config check` warns about any that is set. See
 	// docs/2026-09-28-imr-deckard-test-clock-and-switches.md.
@@ -130,6 +137,102 @@ func (t TestingConf) Validate() error {
 // authengine.tuning.client-stats-slots; tdns#1228).
 type ClientStatsConf struct {
 	Enabled bool `yaml:"enabled" mapstructure:"enabled"`
+}
+
+// DDRConf configures the resolver's answer to _dns.resolver.arpa SVCB, by
+// which a client that knows only the resolver's address finds its encrypted
+// transports (RFC 9462). The answer lists the DoT, DoQ and DoH listeners the
+// resolver runs. Without TargetName, and while no encrypted listener runs, it
+// is NODATA. Read at startup: a change needs a restart.
+type DDRConf struct {
+	// TargetName is the TargetName of every record: the name a client sends
+	// as SNI and checks the resolver's certificate against. Its A and AAAA
+	// are never added to the answer: the resolver's addresses are the hints.
+	// Not "." and not resolver.arpa or a name below it (RFC 9462 section 4).
+	TargetName string `yaml:"target-name" mapstructure:"target-name"`
+}
+
+// Target is TargetName fully qualified and folded, or "" when unset.
+func (d DDRConf) Target() string {
+	t := strings.TrimSpace(d.TargetName)
+	if t == "" {
+		return ""
+	}
+	return core.CanonicalizeName(dns.Fqdn(t))
+}
+
+// Validate refuses a target-name RFC 9462 section 4 forbids, "." and
+// resolver.arpa, and any name below resolver.arpa too: the resolver answers
+// those itself, NODATA, so no address could be found for one. It refuses an
+// address, with or without brackets, a zone or a port, and anything else that
+// is not a host name (hostNameProblem): a client sends the TargetName as SNI,
+// looks up its addresses and matches it against the certificate, and none of
+// that works for a port, a URL, a wildcard or a name with a space in it.
+func (d DDRConf) Validate() error {
+	raw := strings.TrimSpace(d.TargetName)
+	t := d.Target()
+	switch {
+	case t == "":
+		return nil
+	case t == ".":
+		return fmt.Errorf("imrengine.ddr.target-name %q: the TargetName must not be \".\" (RFC 9462 section 4); give the name in the resolver's certificate", d.TargetName)
+	case InResolverArpa(t):
+		return fmt.Errorf("imrengine.ddr.target-name %q: the TargetName must not be resolver.arpa or a name below it (RFC 9462 section 4); give the name in the resolver's certificate", d.TargetName)
+	case isAddressLiteral(raw):
+		return fmt.Errorf("imrengine.ddr.target-name %q is an address; it must be a host name, the name in the resolver's certificate", d.TargetName)
+	case strings.ContainsAny(raw, ":/"):
+		return fmt.Errorf("imrengine.ddr.target-name %q is not a host name; give the name alone, without a scheme, port or path (the ports are the listeners')", d.TargetName)
+	}
+	if why := hostNameProblem(t); why != "" {
+		return fmt.Errorf("imrengine.ddr.target-name %q is not a host name: %s", d.TargetName, why)
+	}
+	return nil
+}
+
+// isAddressLiteral reports whether s is an IP address as an operator might
+// write one: bare, in brackets, with a zone, or with a port.
+func isAddressLiteral(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	if _, err := netip.ParseAddrPort(s); err == nil {
+		return true
+	}
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if i := strings.IndexByte(s, '%'); i >= 0 {
+		s = s[:i]
+	}
+	_, err := netip.ParseAddr(s)
+	return err == nil
+}
+
+// hostNameProblem says why name, fully qualified, is not a host name, or ""
+// when it is one: at least one label, each of 1 to 63 letters, digits and
+// hyphens, none starting or ending with a hyphen (RFC 1123 section 2.1), and
+// at most 253 octets in all.
+func hostNameProblem(name string) string {
+	n := strings.TrimSuffix(name, ".")
+	switch {
+	case n == "":
+		return "no label"
+	case len(n) > 253:
+		return "longer than 253 octets"
+	}
+	for _, label := range strings.Split(n, ".") {
+		switch {
+		case label == "":
+			return "an empty label"
+		case len(label) > 63:
+			return fmt.Sprintf("the label %q is longer than 63 octets", label)
+		case label[0] == '-' || label[len(label)-1] == '-':
+			return fmt.Sprintf("the label %q starts or ends with a hyphen", label)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-') {
+				return fmt.Sprintf("the label %q holds %q; a host name has only letters, digits and hyphens", label, string(c))
+			}
+		}
+	}
+	return ""
 }
 
 // TuningConf holds runtime-tunable behaviour knobs for the IMR.
