@@ -6,6 +6,7 @@ package imr
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/johanix/tdns/v2/cache"
@@ -129,18 +130,21 @@ func adWanted(r *dns.Msg, msgoptions *edns0.MsgOptions) bool {
 // NSEC3 Opt-Out span, or over the NSEC3 iteration limit, is Insecure, and
 // gets none.
 //
-// Denials do not go through dispositionFor: the only EDE a cached denial
-// carries (27, or 9 on a DNSKEY denial) is served beside it rather than
-// instead of it. Which denials are SERVFAIL is denialServfail's.
+// Denials do not go through dispositionFor: an EDE a cached denial that is
+// served carries (27, or 9 on a DNSKEY denial) is served beside it rather
+// than instead of it. A Bogus denial's EDE says why it failed, and goes out
+// with the SERVFAIL. Which denials are SERVFAIL is denialServfail's.
 func negativeAD(c *cache.CachedRRset, r *dns.Msg, msgoptions *edns0.MsgOptions) bool {
 	return c != nil && c.State == cache.ValidationStateSecure && adWanted(r, msgoptions)
 }
 
 // denialServfail reports whether a denial cached as c is answered SERVFAIL
-// rather than served, and with which EDE. Denials follow dispositionFor's
-// rule for positive answers:
+// rather than served, and with which EDE and its text. Denials follow
+// dispositionFor's rule for positive answers:
 //
-//   - Bogus: SERVFAIL, EDE 6.
+//   - Bogus: SERVFAIL, with the EDE stored with it, which says why (RFC
+//     8914: 7 for an expired signature, 9 for keys that match no DS, 10 for
+//     a denial stripped of its RRSIGs, ...), and EDE 6 when none is.
 //   - Indeterminate, signed, from a zone at or below a trust anchor: SERVFAIL,
 //     EDE 5. The chain could not be followed, which is not the same as the
 //     zone being unsigned.
@@ -162,19 +166,21 @@ func negativeAD(c *cache.CachedRRset, r *dns.Msg, msgoptions *edns0.MsgOptions) 
 // Bogus, and the name was gone for every client that does not validate for
 // itself. And an Indeterminate one was served because every NSEC3 proof
 // validated Indeterminate; they are validated now.
-func (imr *Imr) denialServfail(c *cache.CachedRRset, msgoptions *edns0.MsgOptions) (bool, uint16) {
+func (imr *Imr) denialServfail(c *cache.CachedRRset, msgoptions *edns0.MsgOptions) (bool, uint16, string) {
 	if msgoptions != nil && msgoptions.CD {
-		return false, 0
+		return false, 0, ""
 	}
 	switch {
 	case c == nil:
-		return true, edns0.EDEDNSSECIndeterminate
+		return true, edns0.EDEDNSSECIndeterminate, ""
+	case c.State == cache.ValidationStateBogus && c.EDECode != 0:
+		return true, c.EDECode, c.EDEText
 	case c.State == cache.ValidationStateBogus:
-		return true, edns0.EDEDNSSECBogus
+		return true, edns0.EDEDNSSECBogus, ""
 	case c.State == cache.ValidationStateIndeterminate && denialSigned(c) && imr.denialUnderTrustAnchor(c):
-		return true, edns0.EDEDNSSECIndeterminate
+		return true, edns0.EDEDNSSECIndeterminate, ""
 	}
-	return false, 0
+	return false, 0, ""
 }
 
 // freshDenialServfail is denialServfail for a denial the query being answered
@@ -184,9 +190,9 @@ func (imr *Imr) denialServfail(c *cache.CachedRRset, msgoptions *edns0.MsgOption
 // no trust anchor at or above qname nothing there can validate as Secure, a
 // stripped denial is served there when it is read back too, and a miss is
 // served from the rcode as before.
-func (imr *Imr) freshDenialServfail(qname string, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) (bool, uint16) {
+func (imr *Imr) freshDenialServfail(qname string, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) (bool, uint16, string) {
 	if c == nil && (imr.Cache == nil || !imr.Cache.UnderTrustAnchor(qname)) {
-		return false, 0
+		return false, 0, ""
 	}
 	return imr.denialServfail(c, msgoptions)
 }
@@ -215,9 +221,9 @@ func denialSigned(c *cache.CachedRRset) bool {
 // as a failing answer is answered (dispositionFor), when denialServfail
 // refuses the denial c, and reports whether it did.
 func (imr *Imr) servfailDenial(w dns.ResponseWriter, r, m *dns.Msg, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) bool {
-	servfail, ede := imr.denialServfail(c, msgoptions)
+	servfail, ede, text := imr.denialServfail(c, msgoptions)
 	if servfail {
-		writeServfail(w, r, m, ede, "", false)
+		writeServfail(w, r, m, ede, text, false)
 	}
 	return servfail
 }
@@ -226,13 +232,11 @@ func (imr *Imr) servfailDenial(w dns.ResponseWriter, r, m *dns.Msg, c *cache.Cac
 type bogusDenialKey struct{}
 
 // bogusDenial keeps, for a client's question, why the last denial of it that
-// failed validation did: a server's denial whose records validate Bogus is
-// not taken, and the next server is asked (handleNegative). When none is
+// failed validation did: a server's denial whose own records validate Bogus
+// is not taken, and the next server is asked (handleNegative). When none is
 // left, the SERVFAIL the walk ends in carries that EDE (attachBogusDenialEDE).
-// It used to carry none. A denial from a zone whose keys match no DS, or
-// whose signatures have all expired, came out Indeterminate, and was cached
-// and served with EDE 5; it is Bogus (#1232), and is not taken, as any
-// denial that fails validation.
+// It used to carry none. A denial that fails because its signer's keys do
+// not validate is cached Bogus instead, and carries its EDE from the cache.
 type bogusDenial struct {
 	qname string
 	qtype uint16
@@ -249,12 +253,14 @@ func withBogusDenial(ctx context.Context, qname string, qtype uint16) context.Co
 }
 
 // noteBogusDenial keeps v, the verdict on a denial of <qname, qtype> that
-// failed validation Bogus, on ctx when that is the client's question. A code
+// failed validation Bogus, on ctx when it answers the client's question: that
+// question, or the client's qtype at a name of the CNAME chain the client's
+// qname starts (cnameChainKey), where the chain ends in that denial. A code
 // of 0 is DNSSEC Bogus. Denials met on the way, for other questions, say
 // nothing about it.
 func noteBogusDenial(ctx context.Context, qname string, qtype uint16, v cache.DenialVerdict) {
 	b, ok := ctx.Value(bogusDenialKey{}).(*bogusDenial)
-	if !ok || b.qtype != qtype || !core.EqualNames(b.qname, qname) {
+	if !ok || b.qtype != qtype || !(core.EqualNames(b.qname, qname) || inClientChain(ctx, b.qname, qname)) {
 		return
 	}
 	b.mu.Lock()
@@ -263,6 +269,13 @@ func noteBogusDenial(ctx context.Context, qname string, qtype uint16, v cache.De
 	if b.code == 0 {
 		b.code, b.text = edns0.EDEDNSSECBogus, ""
 	}
+}
+
+// inClientChain reports whether name is a name of the CNAME chain on ctx
+// (cnameChainKey), and that chain starts at the client's qname.
+func inClientChain(ctx context.Context, qname, name string) bool {
+	chain, _ := ctx.Value(cnameChainKey{}).([]string)
+	return len(chain) > 0 && core.EqualNames(chain[0], qname) && slices.Contains(chain, core.CanonicalizeName(name))
 }
 
 // attachBogusDenialEDE attaches to m, a SERVFAIL for the client's question
@@ -316,9 +329,10 @@ func (imr *Imr) revalidateDenial(ctx context.Context, c *cache.CachedRRset, msgo
 	}
 	v, err := imr.Cache.ValidateDenial(ctx, c.Name, c.RRtype, c.Rcode, c.NegAuthority)
 	if err != nil && v.State != cache.ValidationStateIndeterminate {
-		// handleNegative does not take a denial that fails to validate this
-		// way; one already cached is Bogus.
-		v = cache.DenialVerdict{State: cache.ValidationStateBogus, Rcode: c.Rcode}
+		// handleNegative does not take a denial whose own records fail to
+		// validate this way; one already cached is Bogus, with the EDE that
+		// says why, if the validation told.
+		v.State, v.Rcode = cache.ValidationStateBogus, c.Rcode
 	}
 	if v.State == cache.ValidationStateNone || v.State == c.State {
 		return c

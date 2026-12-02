@@ -164,6 +164,12 @@ type TuningConf struct {
 	// Indeterminate zone has its chain followed afresh, an Insecure one has its
 	// parent asked for a DS. Default 30s. See cache.ZoneStateRecheck.
 	ZoneStateRecheck time.Duration `yaml:"zone-state-recheck" mapstructure:"zone-state-recheck"`
+	// BogusTTL is how long, in seconds, the resolver keeps an answer or a
+	// denial that failed DNSSEC validation, and the DNSKEY or DS RRset that
+	// made it fail, before it validates them afresh. Unbound's val-bogus-ttl,
+	// with its default, 60. At most 300 (RFC 9520 section 3.2); a larger
+	// value is lowered to it. See cache.BogusTTL.
+	BogusTTL uint32 `yaml:"bogus-ttl" mapstructure:"bogus-ttl"`
 	// NSEC3MaxIterations is the most NSEC3 hash iterations the validator
 	// computes a proof for (RFC 9276 section 3.2). A denial that needs NSEC3
 	// records above it is served without AD, with EDE 27; a zone cut they
@@ -301,6 +307,12 @@ func LoadTuningDefaults(t *TuningConf) {
 	}
 	if t.ZoneStateRecheck <= 0 {
 		t.ZoneStateRecheck = cache.DefaultZoneStateRecheck
+	}
+	if t.BogusTTL == 0 {
+		t.BogusTTL = cache.DefaultBogusTTL
+	}
+	if t.BogusTTL > cache.MaxBogusTTL {
+		t.BogusTTL = cache.MaxBogusTTL
 	}
 	if t.NSEC3MaxIterations == nil {
 		n := uint16(cache.DefaultNSEC3MaxIterations)

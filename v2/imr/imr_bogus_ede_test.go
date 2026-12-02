@@ -11,6 +11,7 @@ package imr
 import (
 	"context"
 	"crypto"
+	"net"
 	"strconv"
 	"testing"
 	"time"
@@ -187,6 +188,200 @@ func TestADenialThatFailsValidationIsServedWithTheEDEThatSaysWhy(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// askKidCD asks imr for <qname, qtype> with DO, and with CD when cd is set:
+// a client that validates for itself.
+func askKidCD(t *testing.T, imr *Imr, qname string, qtype uint16, cd bool) *dns.Msg {
+	t.Helper()
+	r := new(dns.Msg)
+	r.SetQuestion(qname, qtype)
+	r.SetEdns0(4096, true)
+	r.CheckingDisabled = cd
+	cw := &captureWriter{}
+	imr.Responder(context.Background(), cw, r, qname, qtype, &edns0.MsgOptions{RD: true, DO: true, CD: cd})
+	if cw.got == nil {
+		t.Fatalf("%s %s: nothing written", qname, dns.TypeToString[qtype])
+	}
+	return cw.got
+}
+
+// kidDenialAnswers is what the double serves for a denial of nx from kid,
+// signed by ksk, beneath ds; with ownFails the NSEC's signature does not
+// verify. alias, in sec.example., is a CNAME to nx.
+func kidDenialAnswers(t *testing.T, parent, ksk *fwdSecKey, ds *dns.DS, ownFails bool, nx, alias string) map[string]*dns.Msg {
+	t.Helper()
+	soa := fwdSecRR(t, fwdSecKid+" 300 IN SOA ns."+fwdSecKid+" h."+fwdSecKid+" 1 7200 1800 604800 300")
+	nsec := fwdSecRR(t, fwdSecKid+" 300 IN NSEC zzz."+fwdSecKid+" SOA NS RRSIG NSEC DNSKEY")
+	denial := append(ksk.sign(t, soa), ksk.sign(t, nsec)...)
+	if ownFails {
+		other := ksk.sign(t, fwdSecRR(t, fwdSecKid+" 300 IN NSEC yyy."+fwdSecKid+" SOA NS RRSIG NSEC DNSKEY"))
+		denial = append(ksk.sign(t, soa), nsec, other[1])
+	}
+	return map[string]*dns.Msg{
+		nx + " A":                {MsgHdr: dns.MsgHdr{Rcode: dns.RcodeNameError}, Ns: denial},
+		alias + " A":             {Answer: parent.sign(t, fwdSecRR(t, alias+" 300 IN CNAME "+nx))},
+		fwdSecKid + " DNSKEY":    {Answer: ksk.sign(t, dns.Copy(ksk.dnskey))},
+		fwdSecKid + " DS":        {Answer: parent.sign(t, ds)},
+		fwdSecParent + " DNSKEY": {Answer: parent.sign(t, dns.Copy(parent.dnskey))},
+	}
+}
+
+// A denial whose signer's keys do not validate is cached Bogus, with the EDE
+// that says why: a client that leaves validation to the resolver is answered
+// SERVFAIL with it, and one that set CD gets the denial (RFC 4035 section
+// 3.2.2), without AD and without that EDE, fresh and from the cache. Such a
+// denial was not taken once #1232 made it Bogus, and a client that set CD
+// got SERVFAIL where it used to get NXDOMAIN.
+func TestADenialThroughKeysThatFailIsServedToACDClient(t *testing.T) {
+	const nx, alias = "nx." + fwdSecKid, "alias." + fwdSecParent
+	for _, mode := range []string{"forwarded", "iterative"} {
+		t.Run(mode, func(t *testing.T) {
+			parent, ksk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecKid)
+			ds := newFwdSecKey(t, fwdSecKid).dnskey.ToDS(dns.SHA256) // matches no key of kid
+			imr := kidImr(t, mode == "iterative", parent, kidDenialAnswers(t, parent, ksk, ds, false, nx, alias))
+			for i, cd := range []bool{true, false, true} {
+				m := askKidCD(t, imr, nx, dns.TypeA, cd)
+				switch {
+				case cd && (m.Rcode != dns.RcodeNameError || m.AuthenticatedData || edeOf(m) != 0):
+					t.Errorf("ask %d, CD: rcode %s, AD %v, EDE %d; want NXDOMAIN, no AD, no EDE",
+						i+1, dns.RcodeToString[m.Rcode], m.AuthenticatedData, edeOf(m))
+				case !cd && (m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSKEYMissing):
+					t.Errorf("ask %d: rcode %s, EDE %d; want SERVFAIL, EDE 9", i+1, dns.RcodeToString[m.Rcode], edeOf(m))
+				}
+			}
+		})
+	}
+}
+
+// A CNAME chain that ends in a denial that fails validation is SERVFAIL with
+// the denial's EDE. Where the denial's signer's keys fail it is cached Bogus,
+// and the chain is served from the cache, to a client that set CD as well;
+// where its own records fail it is not taken, and the SERVFAIL says why.
+// Both carried no EDE: the chain's last name is not the client's question.
+func TestACNAMEChainEndingInADenialThatFailsSaysWhy(t *testing.T) {
+	const nx, alias = "nx." + fwdSecKid, "alias." + fwdSecParent
+	cases := []struct {
+		name     string
+		ownFails bool
+		ede      uint16
+	}{
+		{"the denial's keys match no DS", false, dns.ExtendedErrorCodeDNSKEYMissing},
+		{"the denial's NSEC signature does not verify", true, dns.ExtendedErrorCodeDNSBogus},
+	}
+	for _, c := range cases {
+		for _, mode := range []string{"forwarded", "iterative"} {
+			t.Run(c.name+"/"+mode, func(t *testing.T) {
+				parent, ksk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecKid)
+				ds := ksk.dnskey.ToDS(dns.SHA256)
+				if !c.ownFails {
+					ds = newFwdSecKey(t, fwdSecKid).dnskey.ToDS(dns.SHA256)
+				}
+				imr := kidImr(t, mode == "iterative", parent, kidDenialAnswers(t, parent, ksk, ds, c.ownFails, nx, alias))
+				for _, path := range []string{"fresh", "asked again"} {
+					m := askKid(t, imr, alias, dns.TypeA)
+					if m.Rcode != dns.RcodeServerFailure || edeOf(m) != c.ede {
+						t.Errorf("%s: rcode %s, EDE %d; want SERVFAIL, EDE %d", path, dns.RcodeToString[m.Rcode], edeOf(m), c.ede)
+					}
+				}
+				if c.ownFails {
+					return
+				}
+				m := askKidCD(t, imr, alias, dns.TypeA, true)
+				if m.Rcode != dns.RcodeNameError || len(m.Answer) == 0 || edeOf(m) != 0 {
+					t.Errorf("CD: rcode %s, %d answer RRs, EDE %d; want NXDOMAIN after the CNAME, no EDE",
+						dns.RcodeToString[m.Rcode], len(m.Answer), edeOf(m))
+				}
+			})
+		}
+	}
+}
+
+// An answer that failed validation is held for bogus-ttl, not for its TTL: a
+// zone that fixes its DS validates again soon after. The DS and DNSKEY RRsets
+// have TTL 60 and the answer 3600. With the DS fixed and the data clock moved
+// on 120 s, the answer validates. It stayed SERVFAIL, from the cache, for the
+// rest of the hour (RFC 9520 section 3.2 caps how long a failure may be
+// cached at five minutes).
+func TestAnAnswerThatFailedValidatesOnceItsZoneIsFixed(t *testing.T) {
+	const parent, child = "rec.example.", "kid.rec.example."
+	const owner = "www." + child
+	start := time.Now().Truncate(time.Second)
+	path := startTestDataClock(t, start)
+	from, until := start.Add(-time.Hour), start.Add(7*24*time.Hour)
+
+	pk, ck := newFwdSecKey(t, parent), newFwdSecKey(t, child)
+	rr := func(s string) dns.RR { return fwdSecRR(t, s) }
+	answer := func(rrs ...dns.RR) *dns.Msg { return &dns.Msg{Answer: rrs} }
+	key := dns.Copy(ck.dnskey).(*dns.DNSKEY)
+	key.Hdr.Ttl = 60
+	wrong, right := newFwdSecKey(t, child).dnskey.ToDS(dns.SHA256), ck.dnskey.ToDS(dns.SHA256)
+	wrong.Hdr.Ttl, right.Hdr.Ttl = 60, 60
+	srv := &dsWithdrawnServer{table: map[string]*dns.Msg{
+		parent + " DNSKEY": answer(pk.signAt(t, from, until, dns.Copy(pk.dnskey))...),
+		child + " DS":      answer(pk.signAt(t, from, until, wrong)...),
+		child + " DNSKEY":  answer(ck.signAt(t, from, until, key)...),
+		owner + " TXT":     answer(ck.signAt(t, from, until, rr(owner+` 3600 IN TXT "hello"`))...),
+	}}
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Skipf("cannot listen: %v", err)
+	}
+	dsrv := &dns.Server{PacketConn: pc, Handler: srv}
+	started := make(chan struct{})
+	dsrv.NotifyStartedFunc = func() { close(started) }
+	go func() { _ = dsrv.ActivateAndServe() }()
+	<-started
+	t.Cleanup(func() { _ = dsrv.Shutdown() })
+	port := strconv.Itoa(pc.LocalAddr().(*net.UDPAddr).Port)
+
+	imr := newTestImr(t)
+	imr.Cache.DnskeyCache = cache.NewDnskeyCache()
+	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, port, nil)
+	imr.Cache.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, port, nil)
+	if err := imr.Cache.AddStub(parent, []cache.AuthServer{{Name: "ns." + parent, Addrs: []string{"127.0.0.1"}}}); err != nil {
+		t.Fatalf("AddStub: %v", err)
+	}
+	imr.Cache.AddTrustAnchorKey(parent, pk.dnskey)
+	imr.Cache.ZoneMap.Set(parent, &cache.Zone{ZoneName: parent, State: cache.ValidationStateSecure})
+
+	if m := askKid(t, imr, owner, dns.TypeTXT); m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSKEYMissing {
+		t.Fatalf("with the wrong DS: rcode %s, EDE %d; want SERVFAIL, EDE 9", dns.RcodeToString[m.Rcode], edeOf(m))
+	}
+	srv.set(child+" DS", answer(pk.signAt(t, from, until, right)...))
+	writeFaketimeFile(t, path, start.Add(120*time.Second))
+	if m := askKid(t, imr, owner, dns.TypeTXT); m.Rcode != dns.RcodeSuccess || len(m.Answer) == 0 || !m.AuthenticatedData {
+		t.Errorf("DS fixed, 120 s on: rcode %s, %d answer RRs, AD %v, EDE %d; want a secure answer. Asked: %v",
+			dns.RcodeToString[m.Rcode], len(m.Answer), m.AuthenticatedData, edeOf(m), srv.questions())
+	}
+}
+
+// A DS that arrives in a referral and is Bogus is stored with the EDE that
+// says why, and the zone below it is served that EDE: here 7, the parent's
+// RRSIG over the DS has expired. It was stored without one, and the zone
+// below was served EDE 6, where a DS fetched on its own gave the code.
+func TestABogusDSFromAReferralPassesItsEDEOn(t *testing.T) {
+	imr, _ := newReferralImr(t, referralSetup{answer: kidGenuine, path: func(z *referralZones) referralPath {
+		return referralPath{referral: z.dsExpired, dsAnswer: z.dsExpired}
+	}})
+	for _, via := range []string{"fresh", "cached"} {
+		m := askReferralImr(t, imr, refKidWWW)
+		if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeSignatureExpired {
+			t.Errorf("%s: rcode %s, EDE %d; want SERVFAIL, EDE 7", via, dns.RcodeToString[m.Rcode], edeOf(m))
+		}
+	}
+}
+
+// bogus-ttl defaults to Unbound's val-bogus-ttl, 60 s, and is at most 300 s
+// (RFC 9520 section 3.2).
+func TestBogusTTLTuning(t *testing.T) {
+	for _, c := range []struct{ set, want uint32 }{{0, 60}, {10, 10}, {300, 300}, {1000, 300}} {
+		tc := TuningConf{BogusTTL: c.set}
+		LoadTuningDefaults(&tc)
+		if tc.BogusTTL != c.want {
+			t.Errorf("bogus-ttl %d: %d, want %d", c.set, tc.BogusTTL, c.want)
 		}
 	}
 }

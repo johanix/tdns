@@ -17,7 +17,6 @@ import (
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
-	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -133,13 +132,15 @@ func askDenialImr(t *testing.T, imr *Imr, qname string, qtype uint16, q verdictQ
 	return cw.got
 }
 
-// wantBogusDenial fails the test unless m is a SERVFAIL carrying EDE 6.
+// wantBogusDenial fails the test unless m is a SERVFAIL carrying EDE 10,
+// RRSIGs Missing: the denial is Bogus because it was stripped of them, as an
+// answer stripped of its RRSIGs is (#1219). It was EDE 6.
 func wantBogusDenial(t *testing.T, via string, m *dns.Msg) {
 	t.Helper()
 	if m.Rcode != dns.RcodeServerFailure {
 		t.Errorf("%s: rcode %s; a stripped denial from a signed zone must be SERVFAIL", via, dns.RcodeToString[m.Rcode])
-	} else if got := edeOf(m); got != edns0.EDEDNSSECBogus {
-		t.Errorf("%s: EDE %d, want %d (DNSSEC Bogus)", via, got, edns0.EDEDNSSECBogus)
+	} else if got := edeOf(m); got != dns.ExtendedErrorCodeRRSIGsMissing {
+		t.Errorf("%s: EDE %d, want %d (RRSIGs Missing)", via, got, dns.ExtendedErrorCodeRRSIGsMissing)
 	}
 }
 

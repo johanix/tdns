@@ -309,9 +309,10 @@ func (resp *Response) setVerdict(state cache.ValidationState) {
 //
 // Some of what ic configures is process-wide, and a second Imr in the process
 // shares it: cache.SetBackoffPolicy, cache.SetTTLLimits,
-// cache.SetZoneStateRecheck and cache.SetNSEC3MaxIterations are set from
-// ic.Tuning, and the last one built wins; the data clock (ic.Testing) and the
-// debug log hooks (ic.Logging) are set up once, by the first.
+// cache.SetZoneStateRecheck, cache.SetBogusTTL and
+// cache.SetNSEC3MaxIterations are set from ic.Tuning, and the last one built
+// wins; the data clock (ic.Testing) and the debug log hooks (ic.Logging) are
+// set up once, by the first.
 func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	// Option strings are the daemon's to translate (Config.OptionsStrs).
 	// Strings with no Options would be dropped without a word.
@@ -369,6 +370,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 		Max: ic.Tuning.CacheMaxTTL,
 	})
 	cache.SetZoneStateRecheck(ic.Tuning.ZoneStateRecheck)
+	cache.SetBogusTTL(ic.Tuning.BogusTTL)
 	cache.SetNSEC3MaxIterations(*ic.Tuning.NSEC3MaxIterations)
 	var errs ErrorSink = noErrorSink{}
 	if opts.Errors != nil {
@@ -1409,8 +1411,8 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// nothing of the client's own query.
 		c := imr.freshDenial(qname, qtype, context)
 		if c == nil {
-			if servfail, ede := imr.freshDenialServfail(qname, nil, msgoptions); servfail {
-				writeServfail(w, r, m, ede, "", false)
+			if servfail, ede, text := imr.freshDenialServfail(qname, nil, msgoptions); servfail {
+				writeServfail(w, r, m, ede, text, false)
 				return
 			}
 			c = bareDenial(qname, qtype, context)
@@ -1529,12 +1531,15 @@ func (imr *Imr) writeDenial(w dns.ResponseWriter, r, m *dns.Msg, c *cache.Cached
 //     (negativeAD). CD changes nothing here, as for a positive answer: the
 //     cached path always did this, and a fresh denial gave a CD client
 //     without DO neither AD nor the EDE;
-//   - the EDE that goes beside a denial (27, or 9 on a DNSKEY denial).
+//   - the EDE that goes beside a denial (27, or 9 on a DNSKEY denial). Not
+//     the EDE of a Bogus denial, served to a client that set CD: it says why
+//     the denial failed, and goes out only with the SERVFAIL, as for a
+//     positive answer (dispositionFor).
 func addDenial(m, r *dns.Msg, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) {
 	m.SetRcode(r, negativeRcode(c, msgoptions))
 	m.Ns = append(m.Ns, denialProof(c, msgoptions.DO, cache.Now())...)
 	m.AuthenticatedData = negativeAD(c, r, msgoptions)
-	if c.EDECode != 0 && r.IsEdns0() != nil {
+	if c.EDECode != 0 && c.State != cache.ValidationStateBogus && r.IsEdns0() != nil {
 		edns0.AttachEDEToResponseWithText(m, c.EDECode, c.EDEText, msgoptions.DO)
 	}
 }

@@ -17,7 +17,8 @@ import (
 // and its MINIMUM field, whichever is smaller, and no longer than any record
 // of the proof served with it. cache-min-ttl and cache-max-ttl bound the
 // result for data learned from the network (ttlBounded). An entry held
-// Secure lives no longer than its signatures allow (signature_lifetime.go).
+// Secure lives no longer than its signatures allow (signature_lifetime.go),
+// and one held Bogus no longer than BogusTTL, whatever cache-min-ttl says.
 //
 // The lifetime is computed from the records each time an entry is stored,
 // whatever its caller computed: a caller's own Expiration is not used for an
@@ -88,6 +89,11 @@ func entryLifetime(c *CachedRRset, qtype uint16, storedAt time.Time, limits TTLL
 	}
 	if bounded {
 		ttl = limits.Clamp(ttl)
+	}
+	// After cache-min-ttl: a validation failure is cached for a short while
+	// only (bogus_ttl.go).
+	if c.State == ValidationStateBogus {
+		ttl = min(ttl, BogusTTL())
 	}
 	expires := storedAt.Add(time.Duration(ttl) * time.Second)
 	// After cache-min-ttl: nothing serves an authenticated entry past its

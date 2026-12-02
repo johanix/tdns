@@ -50,9 +50,15 @@ func newRefKey(t *testing.T, zone string) *refKey {
 // sign returns rrs followed by their RRSIG.
 func (k *refKey) sign(t *testing.T, rrs ...dns.RR) []dns.RR {
 	t.Helper()
+	return k.signAt(t, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), rrs...)
+}
+
+// signAt returns rrs followed by their RRSIG, valid from inception to
+// expiration.
+func (k *refKey) signAt(t *testing.T, inception, expiration time.Time, rrs ...dns.RR) []dns.RR {
+	t.Helper()
 	sig := &dns.RRSIG{Hdr: dns.RR_Header{Ttl: rrs[0].Header().Ttl}, Algorithm: dns.ED25519, KeyTag: k.key.KeyTag(), SignerName: k.key.Hdr.Name,
-		Inception:  uint32(time.Now().Add(-time.Hour).Unix()),
-		Expiration: uint32(time.Now().Add(time.Hour).Unix())}
+		Inception: uint32(inception.Unix()), Expiration: uint32(expiration.Unix())}
 	if err := sig.Sign(k.priv, rrs); err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +103,7 @@ func refNSEC3(zone, name string, cover bool, flags uint8, types ...uint16) *dns.
 type referralZones struct {
 	ds        []dns.RR // refKid's DS and its RRSIG
 	dsAltered []dns.RR // the DS changed on the path, its RRSIG kept
+	dsExpired []dns.RR // refKid's DS, and an RRSIG by the parent that has expired
 	nsec      []dns.RR // the NSEC at the cut: NS, and no DS
 	optOut    []dns.RR // an NSEC3 closest encloser proof for refKid, its covering NSEC3 with Opt-Out
 	apexNSEC3 []dns.RR // the apex NSEC3 alone, which proves nothing about refKid
@@ -182,6 +189,7 @@ func newReferralImr(t *testing.T, s referralSetup) (*Imr, *atomic.Int32) {
 		soa:       parent.sign(t, mustRR(t, refParent+" 300 IN SOA ns."+refParent+" hostmaster."+refParent+" 1 7200 1800 604800 300")),
 	}
 	z.dsAltered = []dns.RR{altered, z.ds[1]}
+	z.dsExpired = parent.signAt(t, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour), dns.Copy(ds))
 	z.optOut = slices.Concat(z.apexNSEC3, parent.sign(t, refNSEC3(refParent, refKid, true, 1, dns.TypeA, dns.TypeRRSIG)))
 	var path referralPath
 	if s.path != nil {

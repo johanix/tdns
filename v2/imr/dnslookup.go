@@ -3265,18 +3265,20 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 			RRs:    dsRRs,
 			RRSIGs: dsSigs,
 		}
-		vstate := cache.ValidationStateNone
-		var err error
+		verdict := cache.AnswerVerdict{State: cache.ValidationStateNone}
 		if len(dsSigs) > 0 {
-			vstate, err = imr.Cache.ValidateRRset(ctx, dsRRset)
+			var err error
+			verdict, err = imr.Cache.ValidateRRsetVerdict(ctx, dsRRset)
 			if err != nil {
 				imr.lgDns().Error("handleReferral: failed to validate DS RRset", "rrset", err)
 				return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err
 			}
 		}
+		vstate := verdict.State
 		// A signed DS validates Secure or Indeterminate, or Insecure when the
 		// parent is insecure: a DS is the parent's data. An unsigned one stays
-		// None.
+		// None. A Bogus one is stored with the EDE that says why, which the
+		// zone below takes (validateDNSKEYs), as for a DS fetched on its own.
 		imr.noteDSEncountered(dsRRs)
 		imr.Cache.Set(zonename, dns.TypeDS, &cache.CachedRRset{
 			Name:       zonename,
@@ -3285,6 +3287,8 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 			RRset:      dsRRset,
 			Context:    cache.ContextReferral,
 			State:      vstate,
+			EDECode:    verdict.EDECode,
+			EDEText:    verdict.EDEText,
 			Expiration: cache.Now().Add(cache.GetMinTTL(dsRRs)),
 			Transport:  transport,
 		})
@@ -4023,12 +4027,28 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 			edeCode, edeText = verdict.EDECode, verdict.EDEText
 		}
 		if err != nil {
-			// If validation returns ValidationStateIndeterminate (e.g., no trust anchors),
-			// we should still cache and return the response, not treat it as a failure.
-			if vstate == cache.ValidationStateIndeterminate {
+			switch {
+			case vstate == cache.ValidationStateIndeterminate:
+				// If validation returns ValidationStateIndeterminate (e.g., no trust anchors),
+				// we should still cache and return the response, not treat it as a failure.
 				imr.lgDns().Debug("handleNegative: validation returned indeterminate state (likely no trust anchors)", "err", err)
 				// Continue to cache with indeterminate state
-			} else {
+			case vstate == cache.ValidationStateBogus && verdict.SignerKeysBogus:
+				// The denial's records failed because the keys of the zone
+				// that signed them do not validate beneath its DS or trust
+				// anchor: every server of the zone sends records that fail so.
+				// Cached Bogus, with the EDE that says why, as an answer that
+				// fails through the same keys is: SERVFAIL for a client that
+				// leaves validation to the resolver, the denial for one that
+				// set CD (RFC 4035 section 3.2.2), for no longer than
+				// bogus-ttl. Such a denial came out Indeterminate, and was
+				// cached so, until #1232 made it Bogus.
+				imr.lgDns().Debug("handleNegative: the denial's signer's keys do not validate; caching it bogus",
+					"qname", qname, "qtype", dns.TypeToString[qtype], "ede", verdict.EDECode, "err", err)
+			default:
+				// A denial whose own records fail is not taken, and the next
+				// server is asked. When none is left, the SERVFAIL says why
+				// (noteBogusDenial).
 				imr.lgDns().Error("handleNegative: failed to validate negative response", "response", err)
 				if vstate == cache.ValidationStateBogus {
 					noteBogusDenial(ctx, qname, qtype, verdict)
@@ -4082,15 +4102,22 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 	// cache each new entry evicts the one that expires first, and stored
 	// after the denial the SOA would evict it before the caller reads it
 	// back.
-	imr.Cache.Set(soaOwner, dns.TypeSOA, &cache.CachedRRset{
-		Name:      soaOwner,
-		RRtype:    dns.TypeSOA,
-		Rcode:     uint8(dns.RcodeSuccess),
-		RRset:     soarrset,
-		Context:   cache.ContextAnswer,
-		State:     soaVstate,
-		Transport: transport,
-	})
+	//
+	// Not an SOA that validated Bogus, as one does in a denial cached
+	// because its signer's keys fail. Its verdict would be reused, without
+	// what made it Bogus, and the next denial from the zone, for another
+	// name, would read as one whose own records fail: not taken.
+	if soaVstate != cache.ValidationStateBogus {
+		imr.Cache.Set(soaOwner, dns.TypeSOA, &cache.CachedRRset{
+			Name:      soaOwner,
+			RRtype:    dns.TypeSOA,
+			Rcode:     uint8(dns.RcodeSuccess),
+			RRset:     soarrset,
+			Context:   cache.ContextAnswer,
+			State:     soaVstate,
+			Transport: transport,
+		})
+	}
 
 	imr.Cache.Set(qname, qtype, &cache.CachedRRset{
 		Name:          qname,

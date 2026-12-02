@@ -239,6 +239,11 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 				crrset.Expiration, crrset.Ttl = exp, ttl
 			}
 		}
+		if crrset.State == ValidationStateBogus {
+			if limit := now.Add(bogusLifetime()); crrset.Expiration.After(limit) {
+				crrset.Expiration, crrset.Ttl = limit, BogusTTL()
+			}
+		}
 	}
 
 	// keep (SetUnless) decides first: an entry it says must stay is left as it

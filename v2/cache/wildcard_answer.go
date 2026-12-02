@@ -61,16 +61,21 @@ func (v *AnswerVerdict) setBogusReason(why bogusReason) {
 // validateWithKeptProof is ValidateRRset for an RRset with an
 // expansion signature: its authority section is the proof kept on the cache
 // entry that holds the same RRs and RRSIGs. A verdict cached for that RRset is
-// reused, as for any other: it was reached with the proof.
-func (rrcache *RRsetCacheT) validateWithKeptProof(ctx context.Context, rrset *core.RRset) (ValidationState, error) {
+// reused, as for any other: it was reached with the proof. A Bogus verdict
+// comes with why.
+func (rrcache *RRsetCacheT) validateWithKeptProof(ctx context.Context, rrset *core.RRset) (ValidationState, bogusReason, error) {
 	// Read before reusableVerdict, whose Get drops an expired entry: one
 	// stored with TTL 0 holds the proof of the answer its query just fetched.
 	kept := rrcache.keptProof(rrset)
-	if state, _, ok := rrcache.reusableVerdict(rrset); ok {
-		return state, nil
+	if state, why, ok := rrcache.reusableVerdict(rrset); ok {
+		return state, why, nil
 	}
 	v, err := rrcache.validateExpansion(ctx, rrset, kept)
-	return v.State, err
+	var why bogusReason
+	if v.State == ValidationStateBogus {
+		why = bogusReason{code: v.EDECode, text: v.EDEText}
+	}
+	return v.State, why, err
 }
 
 // keptProof returns the proof kept on the cache entry for rrset, if that

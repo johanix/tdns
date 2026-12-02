@@ -322,6 +322,7 @@ imrengine:
       cache-max-ttl:             86400  # seconds; ceiling on cached lifetimes
       cache-min-ttl:             0      # seconds; floor on cached lifetimes (0 = none)
       zone-state-recheck:        30s    # how long an insecure or indeterminate zone verdict stands
+      bogus-ttl:                 60     # seconds; how long a validation failure is cached (at most 300)
       nsec3-max-iterations:      10     # NSEC3 proofs above this are not judged (RFC 9276)
       qmin-max-iterations:       10     # probe rounds for one name (RFC 9156); at least 1
       qmin-one-label:            4      # of those rounds, how many add a single label
@@ -361,6 +362,15 @@ recheck, so a zone that stays unsigned costs nothing, while a signed zone still
 delegated without a DS costs one DS query per interval for as long as it is in
 use. Flushing a zone without keeping its structural records, or resetting the
 cache, drops these verdicts at once.
+
+`bogus-ttl` is Unbound's `val-bogus-ttl`, in seconds, with its default: how long
+the resolver keeps an answer or a denial that failed DNSSEC validation, and the
+DNSKEY or DS RRset that made it fail. Until then the name is answered SERVFAIL
+from the cache, to a client that did not set CD, and only then validated
+afresh, so a zone that fixes its DS or signs its records again validates within
+about this time. It holds whatever the records' TTLs and `cache-min-ttl` say.
+RFC 9520 section 3.2 caps how long a resolution failure may be cached at five
+minutes, and a value above 300 is lowered to that.
 
 `nsec3-max-iterations` is the most NSEC3 hash iterations the validator computes
 a proof for. RFC 9276 asks zones to use 0, and deployed zones rarely use more
