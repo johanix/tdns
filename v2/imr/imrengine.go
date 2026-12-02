@@ -1885,6 +1885,10 @@ func (imr *Imr) matchDSTrustAnchorsToDNSKEYs(anchorName string, dslist []*dns.DS
 
 // createOrUpdateCachedDNSKEYRRset returns crr, an entry that holds rrset,
 // with state vstate, or with crr nil a new entry of rrset in that state.
+// The new entry is an answer, as the fetch that got rrset cached it
+// (handleAnswer): the keys come from the network, not the configuration,
+// and cache-max-ttl bounds them as it bounds the entry they replace, which
+// a priming entry escaped.
 func (imr *Imr) createOrUpdateCachedDNSKEYRRset(anchorName string, rrset *core.RRset, crr *cache.CachedRRset, vstate cache.ValidationState) *cache.CachedRRset {
 	if crr == nil {
 		// Nothing cached, or an entry of other keys (validateAndCacheDNSKEYRRset).
@@ -1897,7 +1901,7 @@ func (imr *Imr) createOrUpdateCachedDNSKEYRRset(anchorName string, rrset *core.R
 			RRtype:     dns.TypeDNSKEY,
 			Rcode:      uint8(dns.RcodeSuccess),
 			RRset:      rrset,
-			Context:    cache.ContextPriming,
+			Context:    cache.ContextAnswer,
 			State:      vstate,
 			Expiration: cache.Now().Add(minTTL),
 		}
@@ -1922,7 +1926,12 @@ func (imr *Imr) createOrUpdateCachedDNSKEYRRset(anchorName string, rrset *core.R
 // verdict on those says nothing of rrset: taken for it, as it once was,
 // rrset's keys went into the trust store with no signature checked. An
 // entry that holds other keys is likewise replaced by rrset once rrset
-// validates, not marked Secure itself.
+// validates, not marked Secure itself. So a trust-ad entry that another
+// lookup rewrote beside the fetch, with the same keys and other signatures,
+// no longer holds rrset either, and rrset, which a trust-ad forward may
+// return without its RRSIGs, then fails to validate: the attempt fails,
+// loading nothing, and the retry takes the next fetch
+// (activateTrustAnchorsRetrying).
 func (imr *Imr) validateAndCacheDNSKEYRRset(ctx context.Context, anchorName string, rrset *core.RRset) error {
 	crr := imr.Cache.Get(anchorName, dns.TypeDNSKEY)
 	holds := imr.Cache.HoldsRRset(crr, rrset)

@@ -651,6 +651,12 @@ func TestAnAnchorsKeysComeOnlyFromTheRRsetThatValidates(t *testing.T) {
 			if crr == nil || crr.State != cache.ValidationStateSecure || !imr.Cache.HoldsRRset(crr, tc.wantEntry) {
 				t.Errorf("the cached DNSKEY entry is %+v; want %v, Secure", crr, tc.wantEntry)
 			}
+			// An answer, as the fetch caches it, and within cache-max-ttl:
+			// not a priming entry, which that bound leaves out.
+			if crr != nil && crr.Context != cache.ContextAnswer {
+				t.Errorf("the cached DNSKEY entry's context is %s; want %s",
+					cache.CacheContextToString[crr.Context], cache.CacheContextToString[cache.ContextAnswer])
+			}
 		})
 	}
 }
