@@ -195,7 +195,7 @@ type Zone struct {
 	// Tracks per-zone, per-(address,transport) failures (e.g., REFUSED for
 	// this zone from this address over a specific transport).
 	AddressBackoffs map[AddrXport]*AddressBackoff
-	mu              sync.Mutex // Protects State, stateSince, bogusUntil and AddressBackoffs
+	mu              sync.Mutex // Protects State, stateSince, bogusUntil, dsExpires and AddressBackoffs
 
 	// stateSince is when State was last set, or, for a state written by a
 	// struct literal, when it was first read. Indeterminate and Insecure use
@@ -293,10 +293,14 @@ func (z *Zone) SetState(state ValidationState) {
 // passed holds nothing, and the zone keeps the state it had. A Bogus hold
 // still running that ends later is kept as it is: a DS entry read from the
 // cache holds the zone only as long as the entry has left, and that cut
-// short the full hold a DS fetched a moment before had started. A hold
-// whose DS entry has expired in data time is not running (GetState), and
-// gives way: kept for the elapsed time it had left, it held nothing, and
-// the hold for the live entry was not made.
+// short the full hold a DS fetched a moment before had started. Its end is
+// the sooner of its elapsed-time end and what its DS entry has left in data
+// time, read now, as the new hold's is: a hold whose entry expires first
+// gives way, and one whose entry has expired, which is not running
+// (GetState), has no time left. Judged on elapsed time alone, such a hold
+// was kept, for a test clock moved part way or past the entry's expiry,
+// and the hold for the newer entry was not made: the zone read as none
+// while that entry was live.
 //
 // The time the entry has left is read here, under mu, with the clock the
 // hold starts from: read by the caller and handed over, any delay before
@@ -321,10 +325,15 @@ func (z *Zone) holdBogus(dsExpires time.Time) {
 		hold = min(hold, left)
 	}
 	until := now.Add(hold)
-	if z.State == ValidationStateBogus && !z.stateSince.IsZero() && !z.dsLapsed() {
+	if z.State == ValidationStateBogus && !z.stateSince.IsZero() {
 		end := z.stateSince.Add(bogusLifetime())
 		if !z.bogusUntil.IsZero() && z.bogusUntil.Before(end) {
 			end = z.bogusUntil
+		}
+		if !z.dsExpires.IsZero() {
+			if e := now.Add(Until(z.dsExpires)); e.Before(end) {
+				end = e
+			}
 		}
 		if end.After(until) {
 			return

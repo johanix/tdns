@@ -512,6 +512,42 @@ func TestAHoldWhoseDSEntryExpiredGivesWayToANewHold(t *testing.T) {
 	}
 }
 
+// THE DEFECT. holdBogus kept a Bogus hold still running when its end, in
+// elapsed time, was later than the new hold's, and did not count what its
+// DS entry had left in data time: a test clock moved part way left the old
+// entry the sooner to expire, yet its hold was kept, and the hold for the
+// newer entry was not made. Held for an entry expiring at +30 s, the clock
+// moved to +20 s, and held for one expiring at +45 s, the zone was left
+// with the first hold: at +31 s it read as none, with the second entry
+// still live, and unsigned data from it was judged from the zone above.
+// The second hold is made now, and holds the zone until +45 s.
+func TestAHoldForAnEntryThatExpiresFirstGivesWayToANewHold(t *testing.T) {
+	start := time.Now().Truncate(time.Second)
+	_, path := useFaketime(t, start)
+	z := &Zone{ZoneName: secKid}
+	z.holdBogus(start.Add(30 * time.Second))
+	writeFaketime(t, path, start.Add(20*time.Second))
+	if st := z.GetState(); st != ValidationStateBogus {
+		t.Fatalf("held for a DS entry with 10s left: %s; want bogus", ValidationStateToString[st])
+	}
+	next := start.Add(45 * time.Second)
+	z.holdBogus(next)
+	z.mu.Lock()
+	since, until, dsExpires := z.stateSince, z.bogusUntil, z.dsExpires
+	z.mu.Unlock()
+	if hold := until.Sub(since); !dsExpires.Equal(next) || hold > 25*time.Second || hold < 23*time.Second {
+		t.Errorf("held %v for a DS entry expiring %v; want about 25s, for the entry expiring %v", hold, dsExpires, next)
+	}
+	writeFaketime(t, path, start.Add(31*time.Second))
+	if st := z.GetState(); st != ValidationStateBogus {
+		t.Errorf("the first DS entry expired, the second live: %s; want bogus", ValidationStateToString[st])
+	}
+	writeFaketime(t, path, next)
+	if st := z.GetState(); st != ValidationStateNone {
+		t.Errorf("the second DS entry expired: %s; want none", ValidationStateToString[st])
+	}
+}
+
 // A zone the cache does not know is not entered for a DS entry that has
 // expired: the hold holds nothing (Zone.holdBogus), and the entry was left
 // in the zone map with no state.
