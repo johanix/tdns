@@ -75,7 +75,9 @@ func SignerHoldsRRset(rrset *core.RRset, sig *dns.RRSIG) bool {
 // Indeterminate, or an error. A verdict that is not final is Bogus (the
 // signature failed, its window is invalid, or the signer's keys do not
 // validate beneath a DS or trust anchor) or Indeterminate (no usable key: the
-// chain is unavailable), and the caller goes on to the next signature.
+// chain is unavailable), and the caller goes on to the next signature. A final
+// Indeterminate is final for the signer: the caller goes on to the next
+// signature by another (validateSignatures).
 //
 // badKeys holds the signers whose DNSKEY RRset has come back Bogus in the
 // caller's validation of rrset (validateSignatures), with why: a signature by
@@ -445,6 +447,14 @@ func (rrcache *RRsetCacheT) HoldsRRset(c *CachedRRset, rrset *core.RRset) bool {
 // Secure first (heldKeysFirst). It returns Secure, and the signature, at the
 // first that validates and is time-valid; otherwise the verdict the failures
 // add up to, and, when it is Bogus, why (bogusReason.and).
+//
+// A signer whose zone is held Insecure ends the validation: the RRset is
+// Insecure. A signer whose zone is held Indeterminate, or whose keys validate
+// Indeterminate, is a gap in the chain like a key that is not there, and the
+// signatures after it are still tried. It used to end the validation as
+// Indeterminate: a signature that a later one would have validated was never
+// tried, and a failure already found, keys that match no DS among them, was
+// served as EDE 5.
 func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.RRset, groups ...[]dns.RR) (ValidationState, *dns.RRSIG, bogusReason, error) {
 	// A signature that is not final is Bogus when it actually failed
 	// verification or its validity window is invalid, and Indeterminate when
@@ -459,13 +469,28 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 	// with many signatures by a zone whose keys fail made that work, and the
 	// verifications in it, once per signature (KeyTrap, CVE-2023-50387).
 	var badKeys map[string]bogusReason
+	// The signers found to be a gap in the chain: their other signatures are
+	// a gap as well, and are passed over. Not tried again, they do not read
+	// the mark fetchSignerKeys leaves, whose recheck clock starts when it is
+	// first read (markZoneState).
+	var gaps map[string]bool
 	for _, sig := range rrcache.heldKeysFirst(groups...) {
+		signer := core.CanonicalizeName(sig.SignerName)
+		if gaps[signer] {
+			continue
+		}
 		state, reason, final, err := rrcache.validateRRsetWithRRSIG(ctx, rrset, sig, badKeys)
 		switch {
 		case err != nil:
 			return state, nil, bogusReason{}, err
 		case final && state == ValidationStateSecure:
 			return state, sig, bogusReason{}, nil
+		case final && state == ValidationStateIndeterminate:
+			if gaps == nil {
+				gaps = map[string]bool{}
+			}
+			gaps[signer] = true
+			sawChainGap = true
 		case final:
 			return state, nil, bogusReason{}, nil
 		case state == ValidationStateBogus:
@@ -473,7 +498,7 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 				if badKeys == nil {
 					badKeys = map[string]bogusReason{}
 				}
-				badKeys[core.CanonicalizeName(sig.SignerName)] = reason
+				badKeys[signer] = reason
 			}
 			if sawSigFail {
 				reason = why.and(reason)
@@ -498,12 +523,13 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 // heldKeysFirst returns the RRSIGs in groups, a group at a time in the order
 // given: within each, first those whose signer's key the DnskeyCache holds
 // Secure, then the rest, each in the order given. A signature whose key is not
-// held has its signer's DNSKEY RRset fetched, and keys that validate
-// Indeterminate end the validation of the RRset (validateRRsetWithRRSIG).
-// Tried in the order they came, such a signature hid a later one that a held
-// key validates: in a key rollover, where the old key and the new both sign,
-// the same RRset was Secure or not by the order of its signatures. The fetch
-// stays for an RRset that no held key validates. A group stays ahead of the
+// held has its signer's DNSKEY RRset fetched (validateRRsetWithRRSIG). Tried
+// in the order they came, such a signature hid a later one that a held key
+// validates, as keys that validated Indeterminate ended the validation of the
+// RRset (validateSignatures no longer lets them): in a key rollover, where the
+// old key and the new both sign, the same RRset was Secure or not by the order
+// of its signatures. The fetch stays for an RRset that no held key validates.
+// A group stays ahead of the
 // next whatever keys are held: the signatures over a wildcard answer's owner
 // come before its expansion signatures (validateExpansion).
 func (rrcache *RRsetCacheT) heldKeysFirst(groups ...[]dns.RR) []*dns.RRSIG {

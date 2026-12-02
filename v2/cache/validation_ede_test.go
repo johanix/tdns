@@ -275,6 +275,64 @@ func TestAnotherSignatureValidatesPastADNSKEYThatMatchesNoDS(t *testing.T) {
 	}
 }
 
+// sigsNaming is a copy of the RRSIGs of rrset that name signer as their
+// signer. They do not verify by any key of signer's.
+func sigsNaming(rrset *core.RRset, signer string) []dns.RR {
+	var sigs []dns.RR
+	for _, rr := range rrset.RRSIGs {
+		sig := dns.Copy(rr).(*dns.RRSIG)
+		sig.SignerName = signer
+		sigs = append(sigs, sig)
+	}
+	return sigs
+}
+
+// A signature by a signer whose zone is held Indeterminate is a gap in the
+// chain, and the signatures after it are still tried: one that validates
+// makes the RRset Secure, and a failure stands, here kid's keys that match no
+// DS, EDE 9, whichever came first. The signer held Indeterminate ended the
+// validation as Indeterminate, and the RRset was served EDE 5. The gap's
+// signer is the owner itself, the one name below kid that can sign it.
+func TestASignerHeldIndeterminateDoesNotEndTheValidation(t *testing.T) {
+	ksk, zsk := kidKey(t, 257), kidKey(t, 256)
+	keys := ksk.sign(t, ksk.key, zsk.key)
+	www := rrFrom(t, kidWWW+" 300 IN A 192.0.2.7")
+	byZSK := zsk.sign(t, www)
+	gap := sigsNaming(byZSK, kidWWW)
+
+	cases := []struct {
+		name  string
+		ds    *dns.DS
+		sigs  []dns.RR
+		state ValidationState
+		ede   uint16
+	}{
+		{"keys that match no DS, then the gap", kidKey(t, 257).key.ToDS(dns.SHA256),
+			slices.Concat(byZSK.RRSIGs, gap), ValidationStateBogus, dns.ExtendedErrorCodeDNSKEYMissing},
+		{"the gap, then keys that match no DS", kidKey(t, 257).key.ToDS(dns.SHA256),
+			slices.Concat(gap, byZSK.RRSIGs), ValidationStateBogus, dns.ExtendedErrorCodeDNSKEYMissing},
+		{"the gap, then a signature that validates", ksk.key.ToDS(dns.SHA256),
+			slices.Concat(gap, byZSK.RRSIGs), ValidationStateSecure, 0},
+		{"the gap alone", ksk.key.ToDS(dns.SHA256), gap, ValidationStateIndeterminate, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rrcache := kidWithDS(t, c.ds, keys)
+			rrcache.ZoneMap.Set(kidWWW, &Zone{ZoneName: kidWWW, State: ValidationStateIndeterminate})
+			answer := unsigned(www)
+			answer.RRSIGs = c.sigs
+			v, err := rrcache.ValidateAnswer(context.Background(), answer, nil)
+			if err != nil {
+				t.Fatalf("ValidateAnswer: %v", err)
+			}
+			if v.State != c.state || v.EDECode != c.ede {
+				t.Errorf("%s, EDE %d (%q); want %s, EDE %d",
+					ValidationStateToString[v.State], v.EDECode, v.EDEText, ValidationStateToString[c.state], c.ede)
+			}
+		})
+	}
+}
+
 // When every signature over an RRset fails, a code they all give stands, a
 // signature the resolver cannot check (EDE 1) gives way to one it could, and
 // different codes make DNSSEC Bogus.
