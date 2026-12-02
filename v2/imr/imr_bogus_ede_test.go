@@ -39,7 +39,14 @@ func newFwdSecKeyWithFlags(t *testing.T, zone string, flags uint16) *fwdSecKey {
 // iterative, through a stub for sec.example. that points at it.
 func kidImr(t *testing.T, iterative bool, parent *fwdSecKey, answers map[string]*dns.Msg) *Imr {
 	t.Helper()
-	addr, port := startSignedForwardUpstream(t, answers)
+	return kidImrLogged(t, iterative, parent, answers, nil)
+}
+
+// kidImrLogged is kidImr, its double recording every question it is asked in
+// logr when logr is not nil.
+func kidImrLogged(t *testing.T, iterative bool, parent *fwdSecKey, answers map[string]*dns.Msg, logr *upstreamLog) *Imr {
+	t.Helper()
+	addr, port := startLoggedSignedForwardUpstream(t, answers, logr)
 	var imr *Imr
 	if iterative {
 		imr = newTestImr(t)
@@ -114,12 +121,14 @@ func TestABogusAnswerIsServedWithTheEDEThatSaysWhy(t *testing.T) {
 				parent := newFwdSecKey(t, fwdSecParent)
 				ksk, zsk := newFwdSecKey(t, fwdSecKid), newFwdSecKeyWithFlags(t, fwdSecKid, 256)
 				ds, dnskey, www := c.answers(t, ksk, zsk)
-				imr := kidImr(t, mode == "iterative", parent, map[string]*dns.Msg{
+				logr := &upstreamLog{}
+				imr := kidImrLogged(t, mode == "iterative", parent, map[string]*dns.Msg{
 					fwdSecWWW + " A":         {Answer: www},
 					fwdSecKid + " DNSKEY":    {Answer: dnskey},
 					fwdSecKid + " DS":        {Answer: parent.sign(t, ds)},
 					fwdSecParent + " DNSKEY": {Answer: parent.sign(t, dns.Copy(parent.dnskey))},
-				})
+				}, logr)
+				fetched := 0
 				for _, path := range []string{"fresh", "cached"} {
 					m := askKid(t, imr, fwdSecWWW, dns.TypeA)
 					if m.Rcode != dns.RcodeServerFailure || len(m.Answer) != 0 {
@@ -128,6 +137,16 @@ func TestABogusAnswerIsServedWithTheEDEThatSaysWhy(t *testing.T) {
 					if got := edeOf(m); got != c.ede {
 						t.Errorf("%s: EDE %d, want %d", path, got, c.ede)
 					}
+					// The cached SERVFAIL is the Bogus verdict the cache
+					// holds: the answer is not fetched again.
+					n := len(logr.find(fwdSecWWW, dns.TypeA))
+					switch {
+					case path == "fresh" && n == 0:
+						t.Fatalf("fresh: %s A was never asked upstream", fwdSecWWW)
+					case path == "cached" && n != fetched:
+						t.Errorf("cached: %s A asked upstream %d times, %d before: not served from the cache", fwdSecWWW, n, fetched)
+					}
+					fetched = n
 				}
 			})
 		}
@@ -351,6 +370,11 @@ func TestAnAnswerThatFailedValidatesOnceItsZoneIsFixed(t *testing.T) {
 		t.Fatalf("with the wrong DS: rcode %s, EDE %d; want SERVFAIL, EDE 9", dns.RcodeToString[m.Rcode], edeOf(m))
 	}
 	srv.set(child+" DS", answer(pk.signAt(t, from, until, right)...))
+	// Within bogus-ttl the cached failure stands, the fixed DS unseen.
+	if m := askKid(t, imr, owner, dns.TypeTXT); m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSKEYMissing {
+		t.Fatalf("DS fixed, before bogus-ttl has run out: rcode %s, EDE %d; want SERVFAIL, EDE 9 from the cache",
+			dns.RcodeToString[m.Rcode], edeOf(m))
+	}
 	writeFaketimeFile(t, path, start.Add(120*time.Second))
 	if m := askKid(t, imr, owner, dns.TypeTXT); m.Rcode != dns.RcodeSuccess || len(m.Answer) == 0 || !m.AuthenticatedData {
 		t.Errorf("DS fixed, 120 s on: rcode %s, %d answer RRs, AD %v, EDE %d; want a secure answer. Asked: %v",

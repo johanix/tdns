@@ -19,11 +19,12 @@ func TestBogusTTLReachesTheCache(t *testing.T) {
 
 	savedImr := Globals.ImrEngine
 	savedLimits := cache.GetTTLLimits()
+	savedBogusTTL := cache.BogusTTL()
 	t.Cleanup(func() {
 		Globals.ImrEngine = savedImr
 		cache.SetTTLLimits(savedLimits)
 		cache.SetZoneStateRecheck(0)
-		cache.SetBogusTTL(0)
+		cache.SetBogusTTL(savedBogusTTL)
 	})
 
 	conf := &Config{}

@@ -77,7 +77,11 @@ func TestTheEDEStampOnABogusDNSKEYRRsetKeepsItsExpiry(t *testing.T) {
 
 	writeFaketime(t, path, faketime2010.Add(30*time.Second))
 	validate()
-	if again := rrcache.Peek(zone, dns.TypeDNSKEY); again == nil || again.Expiration.After(first.Expiration) {
+	again := rrcache.Peek(zone, dns.TypeDNSKEY)
+	if again == nil {
+		t.Fatalf("validated again 30 s on: no longer cached, want it cached until %v", first.Expiration)
+	}
+	if again.Expiration.After(first.Expiration) {
 		t.Errorf("validated again 30 s on: expires %v, want no later than %v", again.Expiration, first.Expiration)
 	}
 
