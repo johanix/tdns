@@ -33,7 +33,8 @@ func SetBogusTTL(seconds uint32) {
 
 // BogusTTL is how long, in seconds, an entry held Bogus lives at most: an
 // answer or a denial that failed validation, and a DNSKEY or DS RRset that
-// did. Its records' TTLs, and cache-min-ttl, do not make it live longer.
+// did. Its records' TTLs, and cache-min-ttl, do not make it live longer. A
+// zone held Bogus, for a DS that is, is held so for as long (Zone.GetState).
 //
 // A Bogus verdict is reused while the entry lives (ValidationState.Reusable),
 // and the name it is for is answered SERVFAIL until then. Held for the

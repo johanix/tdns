@@ -30,7 +30,9 @@ import (
 //
 // Bogus comes with why: RRSIGs Missing (RFC 8914) for data stripped of its
 // signatures below a zone held Secure (#1219), DNSSEC Bogus for data in a
-// zone held Bogus.
+// zone held Bogus. A zone is held Bogus for BogusTTL (Zone.GetState); then
+// closestKnownZone passes over it, and its data is judged from the zone
+// above, the DS asked for again -- a DS removed since makes it Insecure.
 func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.RRset) (ValidationState, bogusReason) {
 	// A DS is the parent's data: its zone is the one holding the owner's parent.
 	name := dns.Fqdn(rrset.Name)

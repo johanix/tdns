@@ -435,3 +435,40 @@ func TestAReferralBelowAnUnvalidatedParentAsksNothing(t *testing.T) {
 		})
 	}
 }
+
+// A child held Bogus, for a DS that failed validation, is held so for
+// bogus-ttl, and is then judged on its own proof. Here the parent has since
+// removed the DS, and proves the child an insecure delegation when asked for
+// it; the child serves unsigned data. The child's Bogus state never lapsed,
+// the parent was never asked about the DS again, and the child's data was
+// SERVFAIL for as long as the resolver ran.
+func TestAChildHeldBogusIsServedOnceItsDSIsRemoved(t *testing.T) {
+	cache.SetBogusTTL(1)
+	t.Cleanup(func() { cache.SetBogusTTL(0) })
+	imr, asked := newReferralImr(t, referralSetup{unsignedKid: true, path: func(z *referralZones) referralPath {
+		return referralPath{dsDenial: slices.Concat(z.soa, z.nsec)}
+	}})
+	// The state validateDNSKEYs leaves on the child when its DS is Bogus.
+	imr.Cache.SetZoneState(refKid, cache.ValidationStateBogus)
+
+	m := askReferralImr(t, imr, refKidWWW)
+	if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus {
+		t.Fatalf("child held bogus: rcode %s, EDE %d; want SERVFAIL, EDE 6", dns.RcodeToString[m.Rcode], edeOf(m))
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("child held bogus: %d DS question(s) asked of the parent, want none", n)
+	}
+
+	time.Sleep(time.Duration(cache.BogusTTL())*time.Second + 200*time.Millisecond)
+	m = askReferralImr(t, imr, refKidWWW)
+	if state := zoneStateOf(imr, refKid); state != "insecure" {
+		t.Errorf("after bogus-ttl: child zone is %s, want insecure", state)
+	}
+	if m.Rcode != dns.RcodeSuccess || len(m.Answer) == 0 || m.AuthenticatedData {
+		t.Errorf("after bogus-ttl: rcode %s, AD %v, answer %v, EDE %d; want NOERROR without AD -- the child stayed bogus for good",
+			dns.RcodeToString[m.Rcode], m.AuthenticatedData, m.Answer, edeOf(m))
+	}
+	if n := asked.Load(); n != 1 {
+		t.Errorf("after bogus-ttl: %d DS question(s) asked of the parent, want 1", n)
+	}
+}

@@ -160,7 +160,7 @@ type Zone struct {
 
 	// stateSince is when State was last set, or, for a state written by a
 	// struct literal, when it was first read. Indeterminate and Insecure use
-	// it; see ZoneStateRecheck.
+	// it (see ZoneStateRecheck), and Bogus (see BogusTTL).
 	stateSince time.Time
 }
 
@@ -169,6 +169,20 @@ type Zone struct {
 // which sends every reader back to following the chain. An Insecure state reads
 // as Insecure however old it is; recheckInsecureZone is what revisits it. A
 // state written by a struct literal starts its clock when first read.
+//
+// A Bogus state older than BogusTTL reads as ValidationStateNone too. The
+// validator gives a zone the state of a DS that is not Secure
+// (validateDNSKEYs), and a Bogus DS is cached for BogusTTL; the zone's state
+// outlived it, as nothing else ended it. A signed answer from the zone looks
+// up the DS again once that entry has expired, and validates if the DS has
+// been fixed; unsigned data does not, and was Bogus for as long as the
+// process ran: after the DS had been removed, making the zone an insecure
+// delegation, its data was SERVFAIL. Once the state lapses, data from the
+// zone is judged from the zone above (unsignedRRsetState), with a question
+// about the DS where nothing cached answers it.
+//
+// The clocks are elapsed time, not data time (clock.go): they pace how often
+// the resolver looks at a zone again.
 // Thread-safe: acquires mu lock.
 func (z *Zone) GetState() ValidationState {
 	if z == nil {
@@ -177,10 +191,15 @@ func (z *Zone) GetState() ValidationState {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	switch z.State {
-	case ValidationStateIndeterminate, ValidationStateInsecure:
+	case ValidationStateIndeterminate, ValidationStateInsecure, ValidationStateBogus:
 		if z.stateSince.IsZero() {
 			z.stateSince = time.Now()
-		} else if z.State == ValidationStateIndeterminate && time.Since(z.stateSince) > ZoneStateRecheck() {
+			break
+		}
+		switch age := time.Since(z.stateSince); {
+		case z.State == ValidationStateIndeterminate && age > ZoneStateRecheck():
+			return ValidationStateNone
+		case z.State == ValidationStateBogus && age > bogusLifetime():
 			return ValidationStateNone
 		}
 	}

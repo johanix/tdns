@@ -365,12 +365,13 @@ cache, drops these verdicts at once.
 
 `bogus-ttl` is Unbound's `val-bogus-ttl`, in seconds, with its default: how long
 the resolver keeps an answer or a denial that failed DNSSEC validation, and the
-DNSKEY or DS RRset that made it fail. Until then the name is answered SERVFAIL
-from the cache, to a client that did not set CD, and only then validated
-afresh, so a zone that fixes its DS or signs its records again validates within
-about this time. It holds whatever the records' TTLs and `cache-min-ttl` say.
-RFC 9520 section 3.2 caps how long a resolution failure may be cached at five
-minutes, and a value above 300 is lowered to that.
+DNSKEY or DS RRset that made it fail; a zone whose DS failed is held bogus for
+as long. Until then the name is answered SERVFAIL from the cache, to a client
+that did not set CD, and only then validated afresh, so a zone that fixes its
+DS, removes it, or signs its records again validates within about this time.
+It holds whatever the records' TTLs and `cache-min-ttl` say. RFC 9520 section
+3.2 caps how long a resolution failure may be cached at five minutes, and a
+value above 300 is lowered to that.
 
 `nsec3-max-iterations` is the most NSEC3 hash iterations the validator computes
 a proof for. RFC 9276 asks zones to use 0, and deployed zones rarely use more

@@ -727,9 +727,15 @@ func (rrcache *RRsetCacheT) validateDNSKEYs(ctx context.Context, rrset *core.RRs
 		return ValidationStateIndeterminate, bogusReason{}, nil
 	}
 	// A DS that is not secure cannot validate DNSKEYs: the zone takes its
-	// state, and a Bogus one the EDE stored with it.
+	// state, and a Bogus one the EDE stored with it. A Bogus state lapses
+	// BogusTTL after it is set, as the DS entry does (Zone.GetState), so a
+	// new entry's clock starts now, not when it is first read.
 	if dsRRs != nil && dsRRs.State != ValidationStateSecure {
-		rrcache.markZoneState(name, dsRRs.State)
+		if dsRRs.State == ValidationStateBogus {
+			rrcache.SetZoneState(name, dsRRs.State)
+		} else {
+			rrcache.markZoneState(name, dsRRs.State)
+		}
 		rrcache.verbosef("ValidateDNSKEYs: DS for %q is %s; cannot validate DNSKEYs", name, ValidationStateToString[dsRRs.State])
 		var why bogusReason
 		if dsRRs.State == ValidationStateBogus {

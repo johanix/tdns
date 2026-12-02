@@ -139,6 +139,90 @@ func TestABogusEntryLivesForBogusTTL(t *testing.T) {
 	}
 }
 
+// A zone held Bogus is held so for BogusTTL, and then reads as not known, as
+// an Indeterminate zone does after ZoneStateRecheck. It read Bogus however
+// old the state was. A state written by a struct literal starts its clock
+// when it is first read, as the others do.
+func TestAZoneHeldBogusLapsesAfterBogusTTL(t *testing.T) {
+	t.Cleanup(func() { SetBogusTTL(0) })
+	for _, ttl := range []uint32{0, 10} {
+		SetBogusTTL(ttl)
+		z := &Zone{ZoneName: secKid}
+		z.SetState(ValidationStateBogus)
+		z.stateSince = time.Now().Add(-bogusLifetime() + time.Second)
+		if got := z.GetState(); got != ValidationStateBogus {
+			t.Errorf("bogus-ttl %ds: a Bogus state 1s short of it reads %s, want bogus", BogusTTL(), ValidationStateToString[got])
+		}
+		z.stateSince = time.Now().Add(-bogusLifetime() - time.Second)
+		if got := z.GetState(); got != ValidationStateNone {
+			t.Errorf("bogus-ttl %ds: a Bogus state 1s past it reads %s, want none", BogusTTL(), ValidationStateToString[got])
+		}
+	}
+	z := &Zone{ZoneName: secKid, State: ValidationStateBogus}
+	if got := z.GetState(); got != ValidationStateBogus || z.stateSince.IsZero() {
+		t.Errorf("a Bogus state written by a struct literal reads %s, its clock started %v; want bogus, its clock started",
+			ValidationStateToString[got], !z.stateSince.IsZero())
+	}
+}
+
+// THE DEFECT, through the validator. kid's DS failed validation, and kid took
+// its state when its keys were validated (validateDNSKEYs). That state never
+// lapsed, and unsigned data from kid was Bogus without a question asked, for
+// as long as the process ran: when the parent removed kid's DS, which makes
+// kid an insecure delegation, kid's data stayed Bogus. Once kid's state has
+// stood for bogus-ttl its data is judged from sec.example. again, by what the
+// parent says about kid's DS: Bogus while the Bogus DS is still cached, and
+// Insecure once the DS question gets the parent's proof that there is none.
+func TestAZoneHeldBogusIsJudgedOnItsOwnProofOnceTheStateLapses(t *testing.T) {
+	rrcache, k := secCache(t)
+	kid := newKidZone(t)
+	ds := kid.dnskey.RRs[0].(*dns.DNSKEY).ToDS(dns.SHA256)
+	ds.Hdr.Ttl = 300
+	expired := [2]time.Time{time.Now().Add(-2 * time.Hour), time.Now().Add(-time.Hour)}
+	rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, Context: ContextAnswer,
+		RRset: k.signAt(t, expired[0], expired[1], ds), State: ValidationStateBogus,
+		EDECode: dns.ExtendedErrorCodeSignatureExpired})
+	var dsQuestions int
+	withFetch(rrcache, forwardedDSFetcher(t, rrcache, kid,
+		[]*core.RRset{k.sign(t, soaFor(t, secZone)), kidInsecureNSEC(t, k)}, &dsQuestions))
+	unsignedWWW := kidWWW + " 300 IN A 192.0.2.2"
+
+	// A signed answer from kid has kid's keys fetched, and kid takes the
+	// state of its DS.
+	if got, _ := rrcache.ValidateRRset(context.Background(), kid.www.Clone()); got != ValidationStateBogus {
+		t.Fatalf("kid's signed www: %s, want bogus", ValidationStateToString[got])
+	}
+	z, ok := rrcache.ZoneMap.Get(secKid)
+	if !ok || z.GetState() != ValidationStateBogus {
+		t.Fatalf("%s is not held bogus after its keys were validated beneath a Bogus DS", secKid)
+	}
+	if state := validateUnsigned(t, rrcache, unsignedWWW, nil); state != ValidationStateBogus || dsQuestions != 0 {
+		t.Fatalf("within bogus-ttl: unsigned data from kid is %s after %d DS question(s), want bogus after none",
+			ValidationStateToString[state], dsQuestions)
+	}
+
+	// The state has stood for bogus-ttl, and lapses. A lapse alone proves
+	// nothing: the Bogus DS cached beside it still answers the DS question.
+	z.mu.Lock()
+	z.stateSince = time.Now().Add(-bogusLifetime() - time.Second)
+	z.mu.Unlock()
+	if state := validateUnsigned(t, rrcache, unsignedWWW, nil); state != ValidationStateBogus || dsQuestions != 0 {
+		t.Fatalf("the state lapsed, the Bogus DS still cached: unsigned data from kid is %s after %d DS question(s), want bogus after none",
+			ValidationStateToString[state], dsQuestions)
+	}
+
+	// The Bogus DS expires too, and the parent has removed it since: asked
+	// for kid's DS, it proves kid an insecure delegation.
+	rrcache.RRsets.Remove(rrsetKey(secKid, dns.TypeDS))
+	if state := validateUnsigned(t, rrcache, unsignedWWW, nil); state != ValidationStateInsecure || dsQuestions != 1 {
+		t.Fatalf("the DS removed: unsigned data from kid is %s after %d DS question(s), want insecure after 1 -- kid stayed bogus for good",
+			ValidationStateToString[state], dsQuestions)
+	}
+	if st := z.GetState(); st != ValidationStateInsecure {
+		t.Errorf("%s is %s, want insecure", secKid, ValidationStateToString[st])
+	}
+}
+
 // A denial whose records fail because their signer's keys do not validate
 // says so (DenialVerdict.SignerKeysBogus), and the resolver caches it; one
 // whose own records fail does not, and the resolver asks the next server.

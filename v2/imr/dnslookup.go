@@ -3304,7 +3304,8 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 	}
 	// A child the referral has not made Secure is entered as its parent proves
 	// it (ReferralChildState), and so is one whose entry holds no verdict: an
-	// Indeterminate state reads as none once it has stood for ZoneStateRecheck.
+	// Indeterminate state reads as none once it has stood for ZoneStateRecheck,
+	// and a Bogus one once it has stood for BogusTTL.
 	// This used to be Insecure whenever the resolver held any trust anchor, so a
 	// referral with its DS stripped turned DNSSEC off for the child. A DS that
 	// validated Insecure is decided the same way, by the parent's own state:
