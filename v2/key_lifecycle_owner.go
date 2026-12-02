@@ -204,7 +204,7 @@ func SetZonePolicyForOwner(ctx context.Context, zd *ZoneData, kdb *KeyDB, policy
 	if pol.Error != "" {
 		return "", fmt.Errorf("owner policy-set: DNSSEC policy %q is broken: %s", policyName, pol.Error)
 	}
-	if !zd.Option(OptOnlineSigning) && !zd.Option(OptInlineSigning) {
+	if !zd.signsHere() {
 		return "", fmt.Errorf("owner policy-set: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 	zd.mu.Lock()

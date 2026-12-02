@@ -86,7 +86,8 @@ func dnskeyIdentity(rr dns.RR) string {
 }
 
 func (zd *ZoneData) PublishDnskeyRRs(dak *DnssecKeys) error {
-	if !zd.Option(OptAllowUpdates) && !zd.Option(OptOnlineSigning) && !zd.Option(OptInlineSigning) {
+	opts := zd.optionsMap() // one map: the two questions are asked together
+	if !opts[OptAllowUpdates] && !signsFrom(opts) {
 		return fmt.Errorf("zone %s does not allow updates or signing", zd.ZoneName)
 	}
 

@@ -159,6 +159,49 @@ func (zd *ZoneData) optionsForIncoming() map[ZoneOption]bool {
 	return own
 }
 
+// stateOptions are the options the daemon records about a zone as it runs, as
+// against the ones its configuration gives it: frozen, which the freeze call
+// sets and the thaw call clears, and dirty, which a change not yet written to
+// disk sets and the write clears.
+var stateOptions = []ZoneOption{OptFrozen, OptDirty}
+
+// withStateOptionsLocked is what a request that carries no configuration update
+// is merged into the zone as: opts, with the state options the zone has on laid
+// over the ones opts does not name. Such a request is a dynamic add or modify,
+// which installs its options on the zone itself and repeats them in the request;
+// a freeze made between the two is newer than the request, and is the operator's
+// word, accepted and answered as done. It was kept while the request and the zone
+// shared the options map (a store into it was a store into the request's), and is
+// kept now that they do not (johanix/tdns#981 review). An option the request
+// names, on or off, is the request's. A config update does not come through here:
+// its options are the zone's, and an edit that drops one takes effect.
+//
+// opts is not changed, it may be the caller's; a copy is returned when anything
+// is laid over it. The caller holds zd.mu.
+func (zd *ZoneData) withStateOptionsLocked(opts map[ZoneOption]bool) map[ZoneOption]bool {
+	live := zd.optionsMap()
+	var out map[ZoneOption]bool
+	for _, opt := range stateOptions {
+		if !live[opt] {
+			continue
+		}
+		if _, named := opts[opt]; named {
+			continue
+		}
+		if out == nil {
+			out = make(map[ZoneOption]bool, len(opts)+len(stateOptions))
+			for o, on := range opts {
+				out[o] = on
+			}
+		}
+		out[opt] = true
+	}
+	if out == nil {
+		return opts
+	}
+	return out
+}
+
 // withRuntimeOptionsLocked is opts with the zone's run-time options laid over
 // them: what a config update installs in place of the bare configured set.
 // opts itself is not changed, it may be the caller's; a copy is returned when

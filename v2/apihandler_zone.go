@@ -683,7 +683,7 @@ func setZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName str
 	if pol.Error != "" {
 		return "", fmt.Errorf("policy-set: DNSSEC policy %q is broken: %s", policyName, pol.Error)
 	}
-	if !zd.Option(OptOnlineSigning) && !zd.Option(OptInlineSigning) {
+	if !zd.signsHere() {
 		return "", fmt.Errorf("policy-set: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 	// On an owned zone the algorithms, lifetimes, standby counts and the
@@ -780,7 +780,7 @@ func changeZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName 
 	if pol.Error != "" {
 		return "", fmt.Errorf("change-policy: DNSSEC policy %q is broken: %s", policyName, pol.Error)
 	}
-	if !zd.Option(OptOnlineSigning) && !zd.Option(OptInlineSigning) {
+	if !zd.signsHere() {
 		return "", fmt.Errorf("change-policy: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 
@@ -1061,7 +1061,7 @@ func resetZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, confirm bool
 	if pol.Error != "" {
 		return "", fmt.Errorf("policy-reset: config dnssecpolicy %q for zone %s is broken: %s", configName, zd.ZoneName, pol.Error)
 	}
-	if !zd.Option(OptOnlineSigning) && !zd.Option(OptInlineSigning) {
+	if !zd.signsHere() {
 		return "", fmt.Errorf("policy-reset: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 

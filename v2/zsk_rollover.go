@@ -519,7 +519,7 @@ func rolloverZsksForAllZones(ctx context.Context, conf *Config, kdb *KeyDB, prop
 		if ctx.Err() != nil {
 			return
 		}
-		if !zd.Option(OptOnlineSigning) && !zd.Option(OptInlineSigning) {
+		if !zd.signsHere() {
 			continue
 		}
 		if zd.Option(OptMultiProvider) {

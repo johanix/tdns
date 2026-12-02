@@ -458,3 +458,61 @@ func TestReadOptionsUntilStopsItsReadersWhenTheTestEnds(t *testing.T) {
 		t.Errorf("a reader was still running after its test ended (%d reads, then %d)", before, after)
 	}
 }
+
+// johanix/tdns#981 review: a request that dynamic add and modify queue carries
+// the options map the zone was built with. Before the zone's options were
+// replaced rather than written to, that was the zone's own map, so a freeze
+// made after the request was built was in the request too, and the merge kept
+// it. The zone has a map of its own now, the request keeps the one it had, and
+// the merge laid that over the zone and took the freeze away, with the freeze
+// call having said it succeeded. The frozen and the dirty flag are what the
+// daemon has recorded about the zone, not what its configuration says, so a
+// request that carries no configuration update and does not name them leaves
+// them as the zone has them.
+func TestAFlagTheZoneGotAfterTheRequestWasBuiltSurvivesItsMerge(t *testing.T) {
+	kdb := asDerivedApp(t, derivedSignerApp)
+	registerTestOriginationRuleApp(t, derivedSignerApp)
+	up := startRelayUpstream(t, 40)
+	z := startRelayedZone(t, kdb, up, map[ZoneOption]bool{OptFoldCase: true}, nil)
+
+	zr := z.configRefresher()
+	zr.ConfigUpdate = false // a dynamic add or modify: the zone has its options, the request repeats them
+	z.zd.SetOption(OptFrozen, true)
+	z.zd.SetOption(OptDirty, true)
+	z.run(t, zr)
+
+	if !optionOn(z.zd, OptFrozen) {
+		t.Error("the merge of a request built before the freeze took the freeze away")
+	}
+	if !optionOn(z.zd, OptDirty) {
+		t.Error("the merge of a request built before the change took the dirty flag away")
+	}
+	if !optionOn(z.zd, OptFoldCase) {
+		t.Error("the merge lost an option the request carries")
+	}
+}
+
+// What the zone has recorded yields to a request that says otherwise: one that
+// names the flag, and a config update, which is where the zone's options come
+// from and which replaces them whole, a removed option included.
+func TestARequestThatNamesAFlagOrIsAConfigUpdateStillSetsIt(t *testing.T) {
+	kdb := asDerivedApp(t, derivedSignerApp)
+	registerTestOriginationRuleApp(t, derivedSignerApp)
+	up := startRelayUpstream(t, 40)
+	z := startRelayedZone(t, kdb, up, map[ZoneOption]bool{OptFoldCase: true}, nil)
+
+	z.zd.SetOption(OptFrozen, true)
+	named := z.configRefresher()
+	named.ConfigUpdate = false
+	named.Options[OptFrozen] = false
+	z.run(t, named)
+	if optionOn(z.zd, OptFrozen) {
+		t.Error("a request that names the flag as off did not turn it off")
+	}
+
+	z.zd.SetOption(OptFrozen, true)
+	z.run(t, z.configRefresher()) // a config update: its options are the zone's
+	if optionOn(z.zd, OptFrozen) {
+		t.Error("a config update that does not have the flag left it on")
+	}
+}

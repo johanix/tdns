@@ -2217,7 +2217,7 @@ func rolloverAutomatedForAllZones(ctx context.Context, conf *Config, kdb *KeyDB,
 	imr := conf.Internal.ImrEngine
 	nowFn := func() time.Time { return now }
 	for _, zd := range Zones.Items() {
-		if !zd.Option(OptOnlineSigning) && !zd.Option(OptInlineSigning) {
+		if !zd.signsHere() {
 			continue
 		}
 		if zd.Option(OptMultiProvider) {
@@ -2451,7 +2451,7 @@ func healBootstrapActiveAt(kdb *KeyDB, zone string, pol *DnssecPolicy) {
 
 func promoteStandbyKskBootstrapAll(conf *Config, kdb *KeyDB) {
 	for zoneName, zd := range Zones.Items() {
-		if !zd.Option(OptOnlineSigning) && !zd.Option(OptInlineSigning) {
+		if !zd.signsHere() {
 			continue
 		}
 		if zd.Option(OptMultiProvider) || zd.DnssecPolicy == nil {

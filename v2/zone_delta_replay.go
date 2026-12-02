@@ -97,7 +97,7 @@ func (zd *ZoneData) ReplayPersistedDeltas(kdb *KeyDB) (int, error) {
 	// inline-signing. Such a zone was already producing unsigned RRsets when
 	// the update was first applied, so this is not new damage -- but it is
 	// worth naming rather than leaving to be discovered by a validator.
-	if !zd.Option(OptOnlineSigning) && !zd.Option(OptInlineSigning) && zoneLooksSigned(zd) {
+	if !zd.signsHere() && zoneLooksSigned(zd) {
 		lg.Warn("replaying deltas on a signed zone that cannot re-sign;"+
 			" the replayed RRsets will have no valid RRSIGs",
 			"zone", zd.ZoneName, "deltas", len(deltas))

@@ -538,7 +538,7 @@ func (kdb *KeyDB) followKeysWithCDS(ctx context.Context, zd *ZoneData) {
 func cdsAlwaysPublishedLocked(zd *ZoneData) (always, settingIgnored bool) {
 	// A multi-provider zone's CDS is its owner's DS set (ownedZoneCDS), not
 	// this rule's.
-	if !(zd.Option(OptOnlineSigning) || zd.Option(OptInlineSigning)) || zd.Option(OptMultiProvider) || dsModelForZone(zd) != DSModelNone {
+	if !zd.signsHere() || zd.Option(OptMultiProvider) || dsModelForZone(zd) != DSModelNone {
 		return false, false
 	}
 	if zd.DnssecPolicy != nil && zd.DnssecPolicy.SuppressCDS {

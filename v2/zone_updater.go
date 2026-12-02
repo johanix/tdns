@@ -834,7 +834,7 @@ func (zd *ZoneData) applyChildUpdate(ur UpdateRequest, kdb *KeyDB, after func())
 	// modified delegation RRsets (notably DS, which is authoritative parent
 	// data and MUST carry a fresh RRSIG).
 	var dak *DnssecKeys
-	if zd.Option(OptOnlineSigning) || zd.Option(OptInlineSigning) {
+	if zd.signsHere() {
 		var err error
 		dak, err = kdb.GetDnssecKeys(zd.ZoneName, DnskeyStateActive)
 		if err != nil || dak == nil || len(dak.ZSKs) == 0 {
@@ -1178,7 +1178,7 @@ func (zd *ZoneData) applyZoneUpdate(ur UpdateRequest, kdb *KeyDB, after func()) 
 	// the (nil,nil) "no error, no keys" case. Otherwise SignRRset is later called
 	// under zd.mu with a nil dak, reaches PublishDnskeyRRs, and self-deadlocks
 	// re-locking zd.mu.
-	if (zd.Option(OptOnlineSigning) || zd.Option(OptInlineSigning)) && (err != nil || dak == nil || len(dak.KSKs) == 0) {
+	if zd.signsHere() && (err != nil || dak == nil || len(dak.KSKs) == 0) {
 		lg.Debug("ApplyZoneUpdateToZoneData: GetDnssecKeys failed, attempting to ensure keys exist", "zone", zd.ZoneName)
 		// Try to ensure active keys exist (will generate if needed)
 		dak, err = zd.EnsureActiveDnssecKeys(kdb, false)
