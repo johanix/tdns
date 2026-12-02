@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -708,27 +709,50 @@ func TestABypassAttemptRefusedForItsFamilyIsNotUsable(t *testing.T) {
 	tuples[0].backoffProbe.release()
 }
 
+// heldExchange is a DNS client whose exchange signals entered, then runs
+// until release is closed, and fails as a query that got no answer does: an
+// exchange exactly as long as the test makes it, whatever the scheduler does
+// meanwhile.
+type heldExchange struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *heldExchange) Exchange(m *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, error) {
+	r, rtt, _, err := h.ExchangeWithResult(m, server, debug)
+	return r, rtt, err
+}
+
+func (h *heldExchange) ExchangeWithResult(*dns.Msg, string, bool) (*dns.Msg, time.Duration, core.ExchangeResult, error) {
+	h.entered <- struct{}{}
+	<-h.release
+	return nil, 0, core.ExchangeResult{WireTransport: core.TransportDo53}, errors.New("read udp: i/o timeout")
+}
+
+func (h *heldExchange) TransportKind() core.Transport { return core.TransportDo53 }
+
 // A probe whose exchange outlasts the hold it was claimed with keeps its
 // claim until the exchange ends, so that no other query probes the endpoint
 // while it is in flight. The hold is one client timeout, and a Do53 exchange
 // that falls back to TCP after its UDP leg, or a DoT one slow to connect,
 // takes longer: the claim ran out mid-exchange and the next query sent a
 // second probe beside the first. Once the exchange has ended, past the hold,
-// the next query probes at once.
+// the next query probes at once. The exchange runs until the test ends it:
+// one ended by a client timeout could end before the test looked, on a
+// loaded machine, and the claim would then rightly be free (CodeRabbit on
+// #1239).
 func TestAProbeHoldsItsClaimWhileItsExchangeRuns(t *testing.T) {
 	probeBackoffPolicy(t)
 	prev := backoffProbeHold
 	backoffProbeHold = 50 * time.Millisecond
 	t.Cleanup(func() { backoffProbeHold = prev })
 	const nsname = "ns.probe.test."
-	asked := make(chan struct{}, 4)
-	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
-		asked <- struct{}{} // and no answer
-	})
-	imr, servers := probeImr(t, port, nsname)
-	// The exchange lasts well past the hold: the client waits a second for
-	// the answer that does not come.
-	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, strconv.Itoa(port), nil, core.WithTimeout(time.Second), core.WithDisableFallback())
+	imr, servers := probeImr(t, 53, nsname)
+	held := &heldExchange{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	var once sync.Once
+	endExchange := func() { once.Do(func() { close(held.release) }) }
+	t.Cleanup(endExchange)
+	imr.Cache.DNSClient[core.TransportDo53] = held
 	srv := servers[cache.ServerKey(nsname)]
 	srv.RecordAddressFailure("127.0.0.1", core.TransportDo53, errors.New("read udp: i/o timeout"))
 
@@ -746,19 +770,20 @@ func TestAProbeHoldsItsClaimWhileItsExchangeRuns(t *testing.T) {
 		done <- err
 	}()
 	select {
-	case <-asked:
+	case <-held.entered:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the probe was not sent")
 	}
-	time.Sleep(4 * backoffProbeHold) // past the hold, within the exchange
+	time.Sleep(4 * backoffProbeHold) // past the hold; the exchange runs until endExchange
 	if _, _, during := imr.selectOrProbe(context.Background(), probeQname, dns.TypeA, servers, edns0.PrivacyNone); len(during) != 0 {
 		t.Errorf("tuples %+v while the probe's exchange ran; want none, the probe still claimed", during)
 		for _, d := range during {
 			d.backoffProbe.release()
 		}
 	}
+	endExchange()
 	if err := <-done; err == nil {
-		t.Fatal("tryServer: no error from a server that does not answer")
+		t.Fatal("tryServer: no error from an exchange that got no answer")
 	}
 	_, _, after := imr.selectOrProbe(context.Background(), probeQname, dns.TypeA, servers, edns0.PrivacyNone)
 	if len(after) != 1 || after[0].backoffProbe == nil {
