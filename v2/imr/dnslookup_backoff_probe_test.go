@@ -269,6 +269,144 @@ func TestAProbeAnsweredServfailLeavesTheZoneBackoffAsItWas(t *testing.T) {
 	}
 }
 
+// With no zone known for the query, an rcode on the ordinary schedule is
+// booked on the server's own backoff. A probe answered with one, SERVFAIL,
+// REFUSED or NOTAUTH, leaves that backoff as it was: the answer used to clear
+// it as a successful probe does, and as the probe's rcode is not booked, the
+// next query went out as ordinary traffic and booked the first step of the
+// schedule again (CodeRabbit on #1239).
+func TestAProbeAnsweredServfailWithNoZoneLeavesTheServerBackoffAsItWas(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeNotAuth} {
+		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {
+			probeBackoffPolicy(t)
+			const nsname = "ns.probe.test."
+			var asked atomic.Int32
+			port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+				asked.Add(1)
+				m := new(dns.Msg)
+				m.SetRcode(r, rcode)
+				_ = w.WriteMsg(m)
+			})
+			imr, servers := probeImr(t, port, nsname)
+			if _, ok := imr.Cache.ZoneMap.Get(probeZone); ok {
+				t.Fatal("setup: the zone is known")
+			}
+			srv := servers[cache.ServerKey(nsname)]
+			srv.RecordAddressFailureForRcode("127.0.0.1", core.TransportDo53, uint8(rcode))
+			srv.RecordAddressFailureForRcode("127.0.0.1", core.TransportDo53, uint8(rcode))
+			before := backoffOf(t, srv, "127.0.0.1")
+
+			for i := range 2 {
+				if _, _, _, _, err := imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone); err == nil {
+					t.Fatalf("query %d: no error from a server that answers %s", i+1, dns.RcodeToString[rcode])
+				}
+				if got := asked.Load(); got != 1 {
+					t.Errorf("after query %d the server was asked %d times, want once", i+1, got)
+				}
+				after := backoffOf(t, srv, "127.0.0.1")
+				if after.FailureCount != before.FailureCount || !after.NextTry.Equal(before.NextTry) {
+					t.Errorf("after query %d the server backoff is %d failures until %s; want it as it was, %d until %s",
+						i+1, after.FailureCount, after.NextTry, before.FailureCount, before.NextTry)
+				}
+			}
+		})
+	}
+}
+
+// probeAnswerKeepsBackoff keeps the server backoff only for an rcode on the
+// ordinary schedule with no zone: with a zone that schedule is the zone's,
+// and an answer clears the server backoff; NOTIMP is lame, and booked.
+func TestProbeAnswerKeepsBackoff(t *testing.T) {
+	zone := &cache.Zone{ZoneName: probeZone}
+	for _, tc := range []struct {
+		rcode int
+		zone  *cache.Zone
+		want  bool
+	}{
+		{dns.RcodeServerFailure, nil, true},
+		{dns.RcodeRefused, nil, true},
+		{dns.RcodeNotAuth, nil, true},
+		{dns.RcodeNotImplemented, nil, false},
+		{dns.RcodeSuccess, nil, false},
+		{dns.RcodeNameError, nil, false},
+		{dns.RcodeServerFailure, zone, false},
+		{dns.RcodeRefused, zone, false},
+	} {
+		if got := probeAnswerKeepsBackoff(tc.rcode, tc.zone); got != tc.want {
+			t.Errorf("probeAnswerKeepsBackoff(%s, zone %v) = %v, want %v", dns.RcodeToString[tc.rcode], tc.zone != nil, got, tc.want)
+		}
+	}
+}
+
+// A query that claimed a probe and stalled past the claim's hold before it
+// dialed does not send it once another query has claimed the probe since:
+// the two would be in flight at once (CodeRabbit on #1239). The claim made
+// since is sent. On the server's backoff and on the zone's, and a claim on
+// one zone's backoff allows no dial for another zone.
+func TestAStaleBackoffClaimDoesNotDial(t *testing.T) {
+	probeBackoffPolicy(t)
+	imr, servers := probeImr(t, 53, "ns.probe.test.")
+	srv := servers["ns.probe.test."]
+	zone := probeZoneOf(t, imr)
+	now := time.Now()
+	stale := now.Add(-2 * backoffProbeHold)
+
+	for i, held := range []struct {
+		name          string
+		srv, zoneHeld bool
+	}{{"server", true, false}, {"zone", false, true}, {"both", true, true}} {
+		t.Run(held.name, func(t *testing.T) {
+			addr := "192.0.2." + strconv.Itoa(i+1)
+			if held.srv {
+				srv.RecordAddressFailure(addr, core.TransportDo53, errors.New("i/o timeout"))
+			}
+			if held.zoneHeld {
+				zone.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+			}
+			ep := endpointDial{server: srv, addr: addr}
+			a, ok := claimEndpointProbe(ep, zone, core.TransportDo53, held.srv, held.zoneHeld, stale)
+			if !ok {
+				t.Fatal("setup: no claim")
+			}
+			if !a.mayDial(ep, zone, core.TransportDo53, stale) {
+				t.Fatal("setup: the claim may not dial within its hold")
+			}
+			b, ok := claimEndpointProbe(ep, zone, core.TransportDo53, held.srv, held.zoneHeld, now)
+			if !ok {
+				t.Fatal("no claim after the first ran out")
+			}
+			defer b.release()
+			if a.mayDial(ep, zone, core.TransportDo53, now) {
+				t.Error("the claim that ran out may dial beside the one made since")
+			}
+			if !b.mayDial(ep, zone, core.TransportDo53, now) {
+				t.Error("the claim made since may not dial")
+			}
+		})
+	}
+	// A claim made on this zone's backoff does not allow a dial that another
+	// zone's backoff holds back.
+	const addr = "192.0.2.9"
+	zone.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	other := &cache.Zone{ZoneName: "other.test."}
+	other.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	ep := endpointDial{server: srv, addr: addr}
+	c, ok := claimEndpointProbe(ep, zone, core.TransportDo53, false, true, now)
+	if !ok {
+		t.Fatal("setup: no claim on the zone")
+	}
+	defer c.release()
+	if !c.mayDial(ep, zone, core.TransportDo53, now) {
+		t.Error("setup: the claim may not dial for its own zone")
+	}
+	if _, ok := other.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, backoffProbeHold); !ok {
+		t.Fatal("setup: no claim on the other zone")
+	}
+	if c.mayDial(ep, other, core.TransportDo53, now) {
+		t.Error("a claim on one zone's backoff allows a dial that another zone's holds back")
+	}
+}
+
 // Every address of the zone is in server backoff, on an address family held
 // suspect. The family's own probe never picks an address in backoff, so the
 // backoff probe goes as the family's probe too: once per probe interval, and
@@ -426,4 +564,57 @@ func TestAProbeThatIsNotSentGivesItsClaimBack(t *testing.T) {
 	if _, _, tuples := imr.selectOrProbe(context.Background(), probeQname, dns.TypeA, servers, edns0.PrivacyNone); len(tuples) != 1 {
 		t.Errorf("%d tuples after the claim was given back, want the probe again", len(tuples))
 	}
+}
+
+// A DNSKEY query under the transport bypass whose one usable tuple's bypass
+// attempt goes to a target's address of a suspect family, with no probe of
+// that family reserved for it: tryServer refuses that attempt before it
+// dials, and the selection counted it usable all the same, so the query sent
+// nothing and the other nameserver, in backoff, was not probed. The bypass
+// check now admits the family as tryServer does, and the probe goes to the
+// nameserver in backoff (CodeRabbit on #1239).
+func TestABypassAttemptRefusedForItsFamilyIsNotUsable(t *testing.T) {
+	probeBackoffPolicy(t)
+	imr, server, zone, serverMap := epLameZoneImr(t)
+	imr.dnskeyTransport = DNSKEYTransportTryEncrypted
+	redirectTo(server, map[string]uint8{"dot": 60, "do53": 40}, core.TransportDoT, 1234)
+	imr.endpointAddrs.set(epLameTarget, []string{"2001:db8::53"}, time.Now().Add(time.Hour))
+	dot := core.NewFakeDNSClient(core.TransportDoT)
+	imr.Cache.DNSClient[core.TransportDoT] = dot
+	imr.FamilyTracker = cache.NewFamilyTracker(10*time.Minute, 10*time.Minute, time.Hour, 1)
+	imr.FamilyTracker.RecordResult("2001:db8::99", false)
+	if !imr.FamilyTracker.IsSuspect(cache.FamilyV6) || !imr.FamilyTracker.ShouldProbe(cache.FamilyV6) {
+		t.Fatal("setup: IPv6 is not suspect, or its probe is not due")
+	}
+	// The other nameserver offers nothing encrypted: the bypass dials it
+	// over plain TCP, which is in backoff, as is Do53.
+	other := imr.Cache.GetOrCreateAuthServer("ns2." + epLameZone)
+	other.AddAddr("192.0.2.2")
+	timeout := errors.New("i/o timeout")
+	other.RecordAddressFailure("192.0.2.2", core.TransportDo53, timeout)
+	other.RecordAddressFailure("192.0.2.2", core.TransportDo53TCP, timeout)
+	serverMap[cache.ServerKey(other.Name)] = other
+	ctx := context.Background()
+
+	// What selection leaves: the first nameserver's Do53 tuple, decided for
+	// its own IPv4 address. Its bypass attempt goes to the target's IPv6
+	// address, and tryServer refuses it.
+	_, _, selected := imr.selectServerTuples(ctx, epLameZone, dns.TypeDNSKEY, serverMap, edns0.PrivacyNone, false, nil)
+	if len(selected) != 1 || selected[0].Server != server || selected[0].Transport != core.TransportDo53 || selected[0].Family != cache.FamilyV4 || selected[0].Probe {
+		t.Fatalf("selection %+v; want only the first nameserver's Do53 tuple, for IPv4", selected)
+	}
+	q := new(dns.Msg)
+	q.SetQuestion(epLameZone, dns.TypeDNSKEY)
+	_, _, _, _, err := imr.tryServer(ctx, server, zone, epLameNSAddr, core.TransportDo53, q, epLameZone, dns.TypeDNSKEY, true, cache.ClassNone,
+		attemptSelection{family: selected[0].Family, probe: selected[0].Probe})
+	var suspect errEndpointSuspectFamily
+	if !errors.As(err, &suspect) || len(dot.Calls()) != 0 {
+		t.Fatalf("tryServer: %v, %d dial(s); want the attempt refused for its family, undialed", err, len(dot.Calls()))
+	}
+
+	_, _, tuples := imr.selectOrProbe(ctx, epLameZone, dns.TypeDNSKEY, serverMap, edns0.PrivacyNone)
+	if len(tuples) != 1 || tuples[0].Server != other || tuples[0].Transport != core.TransportDo53TCP || tuples[0].backoffProbe == nil {
+		t.Fatalf("tuples %+v; want the backoff probe of the other nameserver over TCP", tuples)
+	}
+	tuples[0].backoffProbe.release()
 }

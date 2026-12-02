@@ -102,6 +102,67 @@ func TestEndpointBackoffProbeClaim(t *testing.T) {
 	}
 }
 
+// A claim that ran out is not the probe that holds once another query has
+// claimed it since, though a probe of the address holds: only the claim that
+// holds may be sent, so that a query that stalled past its hold does not send
+// a second probe beside the new claim's. On a server's backoff and a zone's
+// alike.
+func TestEndpointBackoffProbeClaimIsTheCallers(t *testing.T) {
+	const addr = "192.0.2.11"
+	now := time.Now()
+	stale := now.Add(-2 * time.Second)
+	as := NewAuthServer("ns-claim.example.")
+	as.RecordAddressFailure(addr, core.TransportDo53, fmt.Errorf("i/o timeout"))
+	z := &Zone{ZoneName: "claim.example."}
+	z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	type owner struct {
+		name  string
+		claim func(at time.Time) (time.Time, bool)
+		holds func(until, at time.Time) bool
+	}
+	for _, o := range []owner{
+		{"server",
+			func(at time.Time) (time.Time, bool) {
+				return as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, at, time.Second)
+			},
+			func(until, at time.Time) bool {
+				return as.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, until, at)
+			}},
+		{"zone",
+			func(at time.Time) (time.Time, bool) {
+				return z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, at, time.Second)
+			},
+			func(until, at time.Time) bool {
+				return z.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, until, at)
+			}},
+	} {
+		a, ok := o.claim(stale)
+		if !ok {
+			t.Fatalf("%s: setup: no probe of an address in backoff", o.name)
+		}
+		if !o.holds(a, stale) {
+			t.Errorf("%s: the claim does not hold within its hold", o.name)
+		}
+		b, ok := o.claim(now)
+		if !ok {
+			t.Fatalf("%s: no probe after the first claim ran out", o.name)
+		}
+		if o.holds(a, now) {
+			t.Errorf("%s: the claim that ran out holds beside the one made since", o.name)
+		}
+		if !o.holds(b, now) {
+			t.Errorf("%s: the claim made since does not hold", o.name)
+		}
+		if o.holds(time.Time{}, now) {
+			t.Errorf("%s: no claim at all holds", o.name)
+		}
+	}
+	var nilZone *Zone
+	if nilZone.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, now, now) {
+		t.Error("a nil zone holds a claim")
+	}
+}
+
 // A zone's backoff on the ordinary schedule, a SERVFAIL's, is probed as a
 // server backoff is. Lameness is not: REFUSED, NOTAUTH and NOTIMP hold the
 // address back for the zone, and no probe is claimed for it, nor is one

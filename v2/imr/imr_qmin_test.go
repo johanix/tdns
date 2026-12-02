@@ -1308,6 +1308,7 @@ func TestQminPublicEntryKeepsOneCountPerRequest(t *testing.T) {
 // Uses newColdTestImr and startSignalLookup of the signal tests.
 func TestQminWaitsForSignalsWithinOneBudget(t *testing.T) {
 	imr, server, serverMap := newColdTestImr(t, 300*time.Millisecond)
+	probes := coldProbes(t, server, "a.www."+strictChildZone)
 	imr.Options[OptQnameMinimisation] = "true"
 	startSignalLookup(t, imr, server)
 
@@ -1322,7 +1323,7 @@ func TestQminWaitsForSignalsWithinOneBudget(t *testing.T) {
 	if elapsed < 300*time.Millisecond || elapsed > 500*time.Millisecond {
 		t.Errorf("waited %s, want about the 300ms bound, once", elapsed)
 	}
-	if !coldProbeOnly(err) {
+	if !coldProbeOnly(err, probes) {
 		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 }

@@ -455,9 +455,12 @@ func (imr *Imr) selectOrProbe(ctx context.Context, qname string, qtype uint16, s
 // none left it is not sent, as before. A probe that fails is not recorded
 // against the endpoint, nor against its address family: it leaves the
 // backoff as it was, neither longer nor counted again (#913, #946), and an
-// rcode on the ordinary schedule, SERVFAIL, is not booked against the zone
-// either (askServers). One that is answered clears the backoff, as any answer
-// does.
+// rcode on the ordinary schedule is not booked either (askServers): SERVFAIL
+// against the zone, nor, for a server with no zone, REFUSED, NOTAUTH or
+// SERVFAIL against the server, whose backoff that answer leaves as it was
+// (probeAnswerKeepsBackoff). Any other answer clears the backoff, as it
+// always does. A query that stalled past its claim's hold sends nothing: the
+// probe may be another query's by then (backoffClaim.mayDial).
 //
 // An endpoint held back as lame or broken (cache.RcodeIsLame: REFUSED,
 // NOTAUTH, NOTIMP) is not probed, nor one whose endpoint cannot be resolved.
@@ -473,6 +476,9 @@ func (imr *Imr) orBackoffProbe(ctx context.Context, qname string, qtype uint16, 
 		return zoneName, zone, tuples
 	}
 	if tup, ends, ok := imr.claimBackoffProbe(ctx, qname, serverMap, zone, privacy, bypass); ok {
+		if testHookBackoffProbeClaimed != nil {
+			testHookBackoffProbeClaimed(qname, tup)
+		}
 		imr.lgDns().Info("every usable (server, addr, transport) tuple is in backoff; sending to the one whose backoff ends first",
 			"qname", qname, "zone", zoneName, "ns", tup.NSName, "addr", tup.Addr,
 			"transport", core.TransportToString[tup.Transport], "backoff-ends", ends.Format(time.RFC3339),
@@ -485,15 +491,30 @@ func (imr *Imr) orBackoffProbe(ctx context.Context, qname string, qtype uint16, 
 	return zoneName, zone, tuples
 }
 
+// testHookBackoffProbeClaimed, when set, is called with the query's qname and
+// the tuple each time orBackoffProbe claims a backoff probe: the selection a
+// test asserts on, which leaves no trace in the query's error when the probe
+// sends nothing.
+var testHookBackoffProbeClaimed func(qname string, tup ServerAddrXportTuple)
+
 // someDNSKEYAttemptUsable reports whether the DNSKEY bypass attempt of one of
-// tuples (resolveDNSKEYAttempt) dials an endpoint that is usable for zone
-// (endpointUsable).
+// tuples (resolveDNSKEYAttempt) dials an endpoint that tryServer would dial:
+// one usable for zone (endpointUsable), and, at a target's address, not of a
+// family held suspect that selection reserved no probe for
+// (suspectWithoutProbe), by the family and probe the tuple was selected with.
+// An attempt tryServer refuses for its family sends nothing, as one to an
+// endpoint in backoff does, and counted usable it kept the endpoint whose
+// backoff ends first from being probed.
 func (imr *Imr) someDNSKEYAttemptUsable(ctx context.Context, zone *cache.Zone, tuples []ServerAddrXportTuple) bool {
 	for _, tup := range tuples {
 		a := imr.resolveDNSKEYAttempt(ctx, tup.Server, zone, tup.Addr)
-		if a.transport != 0 && a.err == nil && endpointUsable(a.ep.server, zone, a.ep.addr, a.ep.keyPort, a.transport) {
-			return true
+		if a.transport == 0 || a.err != nil || !endpointUsable(a.ep.server, zone, a.ep.addr, a.ep.keyPort, a.transport) {
+			continue
 		}
+		if a.ep.redirect && imr.suspectWithoutProbe(attemptSelection{family: tup.Family, probe: tup.Probe}, a.ep.addr) {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -537,8 +558,11 @@ func claimEndpointProbe(d endpointDial, zone *cache.Zone, t core.Transport, srvH
 
 // mayDial reports whether an attempt holding claim c may dial ep over t for
 // zone although ep is not usable: c is the claim of that endpoint, nothing
-// holds it back as lame, and each backoff that holds it is one whose probe
-// is claimed and still holds. A nil claim allows nothing.
+// holds it back as lame, and each backoff that holds it is one on which c
+// itself holds the probe, of that zone for the zone's. A probe of the
+// endpoint that another query claimed once c ran out, the query having
+// stalled past its hold, allows nothing: two would be in flight. A nil claim
+// allows nothing.
 func (c *backoffClaim) mayDial(ep endpointDial, zone *cache.Zone, t core.Transport, now time.Time) bool {
 	if c == nil || ep.server != c.inst || c.key != (cache.AddrXport{Addr: ep.addr, Port: ep.keyPort, Transport: t}) {
 		return false
@@ -548,9 +572,9 @@ func (c *backoffClaim) mayDial(ep endpointDial, zone *cache.Zone, t core.Transpo
 	switch {
 	case srv.Lame || zb.Lame:
 		return false
-	case srv.Held && !ep.server.HoldsEndpointBackoffProbe(ep.addr, ep.keyPort, t, now):
+	case srv.Held && !ep.server.HoldsEndpointBackoffProbeClaim(ep.addr, ep.keyPort, t, c.serverUntil, now):
 		return false
-	case zb.Held && !zone.HoldsEndpointBackoffProbe(ep.addr, ep.keyPort, t, now):
+	case zb.Held && (c.zone != zone || !zone.HoldsEndpointBackoffProbeClaim(ep.addr, ep.keyPort, t, c.zoneUntil, now)):
 		return false
 	}
 	return true
@@ -2970,7 +2994,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			ep.server.IncrementFailedCounter(xres.WireTransport)
 			return nil, rtt, eff, ep, qerr
 		}
-		ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, eff)
+		if !probing || !probeAnswerKeepsBackoff(r.MsgHdr.Rcode, zone) {
+			ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, eff)
+		}
 		ep.server.IncrementUsedCounter(xres.WireTransport, class)
 		if ep.redirect {
 			server.IncrementRedirectedCounter(xres.WireTransport)
@@ -2984,6 +3010,28 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			"transport", core.TransportToString[eff])
 	}
 	return r, rtt, eff, ep, nil
+}
+
+// probeAnswerKeepsBackoff reports whether rcode, the answer to a probe of an
+// endpoint in backoff (orBackoffProbe), leaves the endpoint's server backoff
+// as it is, rather than clear it as any other answer does: an rcode askServers
+// books on the ordinary schedule (REFUSED, NOTAUTH, SERVFAIL; not lame,
+// cache.RcodeIsLame) when that schedule is the server backoff's, there being
+// no zone. askServers does not book it for a probe, which must not lengthen
+// the backoff, and cleared here it sent the endpoint back to ordinary traffic
+// as though the probe had been answered, so that the next such answer booked
+// the first step of the schedule again. With a zone that schedule is the
+// zone's, which the answer leaves as it is, and the server backoff, the
+// endpoint's for not answering, is cleared: it has answered.
+func probeAnswerKeepsBackoff(rcode int, zone *cache.Zone) bool {
+	if zone != nil {
+		return false
+	}
+	switch rcode {
+	case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeServerFailure:
+		return !cache.RcodeIsLame(uint8(rcode), false)
+	}
+	return false
 }
 
 // installTransportString installs a received transport string, the
