@@ -13,6 +13,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	imrcore "github.com/johanix/tdns/v2/imr"
 	"github.com/miekg/dns"
 )
 
@@ -335,12 +336,7 @@ func signalRRsetFor(t TransportConf, nsName string) (*core.RRset, error) {
 	owner := "_dns." + nsName
 	rrs := make([]dns.RR, 0, len(recs))
 	for _, rec := range recs {
-		rrs = append(rrs, &dns.SVCB{
-			Hdr:      dns.RR_Header{Name: owner, Rrtype: dns.TypeSVCB, Class: dns.ClassINET, Ttl: 10800},
-			Priority: 1,
-			Target:   rec.targetName(),
-			Value:    svcbValuesForSignal(rec.weights, rec.port),
-		})
+		rrs = append(rrs, rec.svcb().RR(owner, 10800))
 	}
 	return &core.RRset{Name: owner, RRtype: dns.TypeSVCB, RRs: rrs}, nil
 }
@@ -354,12 +350,12 @@ type signalRecord struct {
 	target  string
 }
 
-// targetName is the record's TargetName on the wire.
-func (r signalRecord) targetName() string {
-	if r.target == "" {
-		return "."
-	}
-	return r.target
+// svcb is the record as the shared SVCB builder takes it, the builder of
+// tdns-imr's DDR answer too (imrcore.SVCBRecord). Its SvcParams are port (3)
+// and oots (12): a zero port is omitted, and so is oots when no weight is left
+// to state. Hints, alpn and tlsa are not added.
+func (r signalRecord) svcb() imrcore.SVCBRecord {
+	return imrcore.SVCBRecord{Priority: 1, Target: r.target, Port: r.port, Oots: svcbOotsFromWeights(r.weights)}
 }
 
 // publishedSignalTarget is the TargetName published for transport t: the
@@ -469,20 +465,6 @@ func transportSignalLayout(t TransportConf) ([]signalRecord, error) {
 		return ported, nil
 	}
 	return append([]signalRecord{{weights: weights}}, ported...), nil
-}
-
-// svcbValuesForSignal is the SvcParams of one published record, in key order:
-// port (3) then oots (12). A zero port is omitted, and so is oots when no
-// weight is left to state. Hints, alpn and tlsa are not added.
-func svcbValuesForSignal(weights map[string]uint8, port uint16) []dns.SVCBKeyValue {
-	var values []dns.SVCBKeyValue
-	if port != 0 {
-		values = append(values, &dns.SVCBPort{Port: port})
-	}
-	if oots := svcbOotsFromWeights(weights); oots != nil {
-		values = append(values, oots)
-	}
-	return values
 }
 
 // transportSignalToSVCBOots builds a dns.SVCBOots from a config signal string,

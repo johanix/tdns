@@ -104,6 +104,9 @@ type Imr struct {
 	pendingOwnZone func(zone string) bool
 	// ownZones is Options.OwnZones. Nil: no own zones.
 	ownZones OwnZones
+	// ddr is the answer to _dns.resolver.arpa SVCB, nil while DDR is off or
+	// no encrypted listener runs (SetDDRListeners, imr_ddr.go).
+	ddr atomic.Pointer[ddrAnswer]
 	// fwdErrMu serializes updateForwardUpstreamError's scan of the
 	// per-upstream failing flags with its registry write: without it, two
 	// concurrent recomputes (a live query racing an on-demand probe) can
@@ -354,6 +357,9 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	}
 	LoadTuningDefaults(&ic.Tuning)
 	if err := validateQminTuning(&ic.Tuning); err != nil {
+		return nil, err
+	}
+	if err := ic.DDR.Validate(); err != nil {
 		return nil, err
 	}
 	cache.SetBackoffPolicy(cache.BackoffPolicy{
@@ -949,6 +955,12 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 	// client's when the caller asked for that (AsClientQuery).
 	lookupCtx := imrQueryContext(ctx)
 
+	// resolver.arpa is answered locally, as Responder answers it, and for the
+	// resolver's own lookups as the walk does (imr_ddr.go).
+	if InResolverArpa(qname) {
+		return imr.queryResolverArpa(lookupCtx, qname, qtype, qclass), nil
+	}
+
 	resp := Response{
 		Validated: false,
 		Msg:       "ImrEngine: request to look up a RRset",
@@ -1061,6 +1073,8 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 		if kind == hitAnswer && crrset.State != cache.ValidationStateSecure {
 			validateResponse()
 		}
+		// A trust-ad chain into resolver.arpa, held cut there.
+		imr.ddrChainEndForQuery(lookupCtx, &resp, qname, qtype, qclass)
 		return &resp, nil
 	case hitRequery:
 		imr.lgImr().Debug("ImrQuery: cache hit that does not answer, querying", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
@@ -1102,6 +1116,9 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 			dns.RcodeToString[rcode], cache.CacheContextToString[context])
 		return &resp, errors.New(resp.ErrorMsg)
 	}
+	// A client's chain that ends at the DDR question gets the DDR answer
+	// there, as Responder gives it.
+	imr.ddrChainEndForQuery(lookupCtx, &resp, qname, qtype, qclass)
 	return &resp, nil
 }
 
@@ -1220,6 +1237,13 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 	// untranslated compact denial.
 	if msgoptions.CO {
 		edns0.SetCO(m)
+	}
+
+	// resolver.arpa is the resolver's own: answered here, never looked up
+	// (RFC 9462, imr_ddr.go).
+	if InResolverArpa(qname) {
+		imr.answerResolverArpa(w, r, m, qname, qtype, msgoptions)
+		return
 	}
 
 	crrset := imr.Cache.Get(qname, qtype)
@@ -1348,7 +1372,11 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// query may have stored other records under the key since, and
 		// their lifetime, verdict and proof are not this RRset's: it is
 		// served with its own TTLs and judged on its own (judgeAnswer).
-		entry := imr.freshEntry(rrset.Name, rrset.RRtype)
+		// The entry as read is kept too, as judged: a Bogus verdict is
+		// written over it only if it holds this RRset, and nowhere when it
+		// holds other records (MarkRRsetBogus).
+		judged := imr.freshEntry(rrset.Name, rrset.RRtype)
+		entry := judged
 		if entry != nil && !imr.Cache.HoldsRRset(entry, rrset) {
 			entry = nil
 		}
@@ -1385,7 +1413,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// decides what the answer carries, not whether it is judged. handleAnswer
 		// has normally just validated this RRset and cached the verdict
 		// (judgeAnswer).
-		v, _ := imr.judgeAnswer(ctx, qname, qtype, rrset, entry, msgoptions, true)
+		v, _ := imr.judgeAnswer(ctx, qname, qtype, rrset, entry, judged, msgoptions, true)
 		if v.disp == answerServfail {
 			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
 			return

@@ -430,10 +430,16 @@ func ctxEnded(ctx context.Context, now time.Time) bool {
 // as-is so the client's default port is not joined on again. A bare host,
 // including a bare IPv6 address, is joined with port. SplitHostPort rejects
 // a bare IPv4 (no port) and a bare IPv6 (too many colons), and accepts
-// "ip:port" and "[ipv6]:port".
+// "ip:port" and "[ipv6]:port". A host in brackets with no port is the bare
+// host: JoinHostPort adds the brackets an IPv6 address needs, and joined as
+// it is, it was wrapped twice, "[[2001:db8::1]]:853", which Dial refuses
+// (#1203).
 func dialAddr(server, port string) string {
 	if _, _, err := net.SplitHostPort(server); err == nil {
 		return server
+	}
+	if n := len(server); n > 2 && server[0] == '[' && server[n-1] == ']' {
+		server = server[1 : n-1]
 	}
 	return net.JoinHostPort(server, port)
 }

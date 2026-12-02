@@ -342,6 +342,15 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 - TLS 1.3 with "doq" ALPN
 - Supported in tdns-server, tdns-imr, and dog
 
+### RFC 9462 - Discovery of Designated Resolvers (DDR)
+**Status**: ✅ Supported (resolver side)  
+**Implementation**: `tdns/v2/imr/imr_ddr.go`, `tdns/v2/imr_daemon.go`  
+**Notes**: 
+- tdns-imr answers `_dns.resolver.arpa. SVCB` with the DoT, DoQ and DoH listeners it runs, under `imrengine.ddr.target-name`; NODATA without one
+- The answer has no A or AAAA for the target in the additional section, a deliberate departure from the SHOULD in §4: the resolver's addresses are the records' ipv4hint and ipv6hint
+- `resolver.arpa` is a locally served zone: never forwarded or iterated, NODATA for every other question (§6.4)
+- Verified discovery (§4.2) needs the resolver's addresses as iPAddress subjectAltNames in `listeners.certfile`
+
 ---
 
 ## EDNS(0) Options
@@ -352,6 +361,9 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 **Notes**: 
 - Base EDNS(0) support
 - DO (DNSSEC OK) bit
+- Version negotiation (§6.1.3): tdns-imr answers a request with an EDNS
+  version above 0 with BADVERS in a version 0 OPT, on every transport
+  (`edns0.BadVersResponse()`). tdns-auth does not check the version yet.
 - Custom EDNS(0) options:
   - OTS (Option Code 65001) - Transport Signaling
   - KeyState (Option Code 65002) - SIG(0) key state communication
