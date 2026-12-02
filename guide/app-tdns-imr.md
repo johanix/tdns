@@ -172,10 +172,12 @@ Details of forwarding behaviour:
   naming it, clearing on the first successful exchange. `tdns-cli imr config
   status` reports priming state, stub zones, and per-upstream reachability —
   and the same IMR block appears in `auth config status` / `agent config
-  status` for the resolver embedded in those daemons. A failed IMR init
-  (priming failure in iterative mode) also registers an `Upstream/ImrPriming`
-  error, so a daemon running without its DNS listeners is visible as DEGRADED
-  rather than silently answering nothing. `config status` also reports the
+  status` for the resolver embedded in those daemons. A priming failure in
+  iterative mode, retried until the root answers, registers an
+  `Upstream/ImrPriming` error, so a resolver that cannot reach the root yet is
+  visible as DEGRADED. Its listeners are open meanwhile, and a query that the
+  root does not answer in time gets SERVFAIL with EDE 14 (Not Ready) rather
+  than no answer at all. `config status` also reports the
   process's open-descriptor count against its limit (and goroutine count),
   with a warning above 80% — the tdns#443 wedge was fd exhaustion starving
   outbound dials, and this makes that class of leak visible while it grows.

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
-	"github.com/miekg/dns"
 )
 
 // AddressBackoff tracks backoff state for a single (address, transport) tuple.
@@ -24,6 +23,13 @@ type AddressBackoff struct {
 	NextTry      time.Time // When this address can be tried again
 	FailureCount uint8     // Number of consecutive failures (1 = first failure, 2+ = second+ failure)
 	LastError    string    // Last error message (stored when debug mode is enabled)
+	// lame is whether the backoff holds the address back as lame or broken
+	// (RcodeIsLame) rather than on the ordinary failure schedule. A lame
+	// address is not probed while it is in backoff (claimProbe).
+	lame bool
+	// probeUntil is when the last probe of the address while it is in
+	// backoff (ClaimEndpointBackoffProbe) stops holding the next one back.
+	probeUntil time.Time
 }
 
 // AddrXport keys backoff state by both address and transport. A timeout on
@@ -838,6 +844,7 @@ func (as *AuthServer) RecordEndpointAddrFailure(addr string, port uint16, t core
 	}
 	backoff.NextTry = time.Now().Add(categorizeError(err, backoff))
 	backoff.LastError = errMsg
+	backoff.lame = false
 	if backoff.FailureCount < 255 {
 		backoff.FailureCount++
 	}
@@ -866,8 +873,9 @@ func (as *AuthServer) RecordEndpointAddrFailureForRcode(addr string, port uint16
 	key := AddrXport{Addr: addr, Port: port, Transport: t}
 	backoff, exists := as.AddressBackoffs[key]
 
+	lame := RcodeIsLame(rcode, false)
 	var backoffDuration time.Duration
-	if rcode == dns.RcodeNotImplemented {
+	if lame {
 		backoffDuration = applyJitter(GetBackoffPolicy().LameDelegation)
 	} else {
 		var count uint8
@@ -886,10 +894,12 @@ func (as *AuthServer) RecordEndpointAddrFailureForRcode(addr string, port uint16
 			NextTry:      time.Now().Add(backoffDuration),
 			FailureCount: 1,
 			LastError:    errMsg,
+			lame:         lame,
 		}
 		return
 	}
 	backoff.NextTry = time.Now().Add(backoffDuration)
+	backoff.lame = lame
 	if as.Debug {
 		backoff.LastError = errMsg
 	}

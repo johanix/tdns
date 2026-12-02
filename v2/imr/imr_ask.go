@@ -7,6 +7,7 @@ package imr
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/johanix/tdns/v2/cache"
 	"github.com/johanix/tdns/v2/core"
@@ -131,6 +132,7 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 		for _, tuple := range prioritized {
 			select {
 			case <-ctx.Done():
+				tuple.backoffProbe.release()
 				return nil, 0, cache.ContextFailure, core.TransportDo53, walkErr(zoneName, lastNS, lastAddr, lastTransport, attempts, lastErr, ctx.Err())
 			default:
 			}
@@ -149,6 +151,7 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// once made (dnskeyTried).
 				a := imr.resolveDNSKEYAttempt(ctx, server, zone, addr)
 				if key, ok := a.key(); ok && dnskeyAttempted[key] {
+					tuple.backoffProbe.release()
 					continue
 				}
 				if a.transport != 0 {
@@ -165,7 +168,10 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 					addr, nsname, core.TransportToString[effTransport], server.GetAlpn(), qname, dns.TypeToString[qtype])
 			}
 
-			r, _, wireTransport, ep, err := imr.tryServer(ctx, server, zone, addr, transport, m, qname, qtype, dnskeyBypass, trafficClass(ctx, privacy), attemptSelection{family: tuple.Family, probe: tuple.Probe, tried: triedBefore, dnskey: dnskey})
+			// wireTransport is the transport tryServer attempted, the one
+			// the endpoint's backoff is kept under, not xres.WireTransport:
+			// a Do53 answer that came over TCP after TC=1 is still Do53 here.
+			r, _, wireTransport, ep, err := imr.tryServer(ctx, server, zone, addr, transport, m, qname, qtype, dnskeyBypass, trafficClass(ctx, privacy), attemptSelection{family: tuple.Family, probe: tuple.Probe, tried: triedBefore, dnskey: dnskey, backoffProbe: tuple.backoffProbe})
 			if dnskeyBypass {
 				// Under the endpoint tryServer dialed. An attempt that
 				// dialed none is not recorded (dnskeyTried).
@@ -208,6 +214,32 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 
 			switch rcode {
 			case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeServerFailure, dns.RcodeNotImplemented:
+				// A SERVFAIL that answers a probe of an endpoint in backoff
+				// (orBackoffProbe) for a zone. The server answered, so its
+				// backoff, which is for not answering, is cleared, here and
+				// not by tryServer (probeAnswerKeepsBackoff): only once the
+				// SERVFAIL is booked on the zone, when the zone's backoff
+				// did not hold the endpoint. Cleared first, a query in
+				// between found the endpoint held back by neither backoff
+				// and sent it ordinary traffic. The booking claims the
+				// zone's next probe of the endpoint with it
+				// (Zone.BookEndpointProbeAnswer), so the zone's next query
+				// waits as after any probe. Over a zone backoff that holds
+				// the endpoint the SERVFAIL is not booked: like a probe
+				// that fails, it confirms that backoff and must not
+				// lengthen it. Kept for the zone's SERVFAIL, the server
+				// backoff held back the other zones the server answers
+				// for. A minimisation step (bookLameness false) books
+				// nothing, as it books no refusal: the original question
+				// does.
+				if ep.backoffProbe && zone != nil && !cache.RcodeIsLame(uint8(rcode), true) {
+					booked := bookLameness && zone.BookEndpointProbeAnswer(ep.addr, ep.keyPort, wireTransport, uint8(rcode), time.Now(), backoffProbeHold, imr.Debug)
+					ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, wireTransport)
+					if imr.Debug {
+						lg.Printf("IterativeDNSQuery: %s from %s@%s answered a probe in backoff; booked on zone %q: %v", dns.RcodeToString[rcode], addr, nsname, zoneName, booked)
+					}
+					continue
+				}
 				if !bookLameness {
 					continue
 				}
@@ -230,6 +262,22 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// (design 2026-11-14, section 3). The endpoint is the one
 				// tried, not a fresh reading, which a signal update during
 				// the exchange may have moved.
+				//
+				// The answer to a probe of an endpoint in backoff
+				// (orBackoffProbe) for a server with no zone is not booked
+				// when it is on the ordinary schedule, a REFUSED, NOTAUTH
+				// or SERVFAIL: like a probe that fails, it confirms what
+				// the server backoff says and must not lengthen it. Nor did
+				// tryServer clear that backoff (probeAnswerKeepsBackoff).
+				// With a zone such an answer, a SERVFAIL, was handled
+				// above. Lameness is booked: it takes the endpoint out of
+				// probing.
+				if ep.backoffProbe && !cache.RcodeIsLame(uint8(rcode), zone != nil) {
+					if imr.Debug {
+						lg.Printf("IterativeDNSQuery: %s from %s@%s answered a probe in backoff; not booked", dns.RcodeToString[rcode], addr, nsname)
+					}
+					continue
+				}
 				if zone != nil {
 					zone.RecordZoneEndpointFailureForRcode(ep.addr, ep.keyPort, wireTransport, uint8(rcode), imr.Debug)
 				} else {

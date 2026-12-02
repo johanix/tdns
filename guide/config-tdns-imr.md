@@ -88,6 +88,12 @@ syntax. Every record in `trust-anchor-ds` must be a DS, and every record in
 `trust-anchor-dnskey` a DNSKEY; anything else is an error, and the resolver
 then loads no anchor at all.
 
+A DS anchor is matched to its zone's DNSKEY RRset at start. If the keys cannot
+be fetched, or none of them matches the DS and signs the set, the fetch is
+repeated after 5 s, 15 s and 30 s, and then every minute, until one does. The
+compiled-in root anchor, when the root's keys choose it, is matched the same
+way.
+
 Inspect what the running resolver actually loaded with `show config` in the
 interactive shell.
 
@@ -325,6 +331,15 @@ per-upstream reachability — with `tdns-cli imr config status` (the same block
 appears in `auth config status` / `agent config status` for the embedded
 resolver those daemons carry).
 
+When the root is iterated, the resolver opens its listeners at once and primes
+the root in the background. A failed attempt is retried after 1 s, then after
+twice as long each time, up to 30 s. A query that arrives before priming has
+succeeded brings the next attempt forward, to no sooner than 5 s after the
+last one ended, and waits for it, within `tuning.query-budget`. If the root
+has still not answered by then, the query gets SERVFAIL with EDE 14 (Not
+Ready). While priming fails, `config status` says why and shows DEGRADED, and
+the log warns once every 30 s, or when the reason changes.
+
 ## Debug logging
 
 Separate from `log.file`, and off by default.
@@ -403,6 +418,22 @@ imrengine:
       qmin-one-label:            4      # of those rounds, how many add a single label
       auth-server-slots:         512    # auth servers no cached zone lists, held before eviction
 ```
+
+The `backoff` group holds a server's address back after a failure, and a
+zone holds an address back after it answered SERVFAIL for the zone. When every
+address of every server of a zone is held back, a query is sent all the same
+to the one whose backoff ends first, at most once every 5 seconds per address,
+and never while the last such query to it still waits for its answer.
+If that query fails, or is answered SERVFAIL, the backoff stays as it was,
+neither longer nor counted again; if it is answered otherwise, the backoff is
+cleared. An address held back as lame for the zone (`lame-delegation`:
+REFUSED, NOTAUTH or NOTIMP) is not probed this way. One on an address family
+that is suspect is probed only when the family's own probe is due, and that
+query is the family's probe as well. A DNSKEY query sent over TCP or an
+encrypted transport (`dnssec.dnskey-query-transport`) probes the address over
+that transport. When a server's transport signal sends DoT, DoQ or DoH to
+another name, and every address of that name is held back, its addresses are
+probed the same way.
 
 The `address-family` group is what demotes a broken IPv6 (or IPv4) path: once
 `failure-threshold` distinct failures are seen inside `window-duration`, that
@@ -485,10 +516,11 @@ A change to any of them takes a restart.
 **`priming: false`**
 - **What it does.** It seeds the cache from `root-hints` as they stand and
   marks it primed, without asking the roots for their NS RRset.
-- **Why a harness needs it.** A harness that starts its scripted servers only
-  once the resolver accepts connections needs this switch. Otherwise the
-  resolver opens its listeners only after priming has succeeded, and never
-  becomes ready.
+- **Why a harness uses it.** A harness that starts its scripted servers only
+  once the resolver accepts connections used to need this switch: the
+  resolver opened its listeners only after priming had succeeded, and never
+  became ready. The listeners open at once now, and the switch still spares
+  the harness the priming query.
 - **What still happens.** The root NS is still refreshed from the live roots
   before the hints' copy expires, unless `root-refresh` is false.
 

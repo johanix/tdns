@@ -13,10 +13,12 @@ import (
 
 // RecordZoneAddressFailureForRcode records a zone-specific failure for the
 // given (address, transport) tuple based on a DNS response code.
-// REFUSED / NOTAUTH / SERVFAIL signal lame delegation and get the policy's
+// REFUSED / NOTAUTH signal lame delegation and get the policy's
 // LameDelegation backoff. NOTIMP is kept at a longer fixed 6h since it
-// indicates the server speaks DNS but lacks features we need. Other rcodes
-// follow the standard exponential schedule. Thread-safe.
+// indicates the server speaks DNS but lacks features we need. These three
+// are lameness (RcodeIsLame), which is never probed while it holds an
+// address back. Other rcodes, SERVFAIL among them, follow the standard
+// exponential schedule. Thread-safe.
 func (z *Zone) RecordZoneAddressFailureForRcode(addr string, t core.Transport, rcode uint8, debug bool) {
 	z.RecordZoneEndpointFailureForRcode(addr, 0, t, rcode, debug)
 }
@@ -29,10 +31,40 @@ func (z *Zone) RecordZoneEndpointFailureForRcode(addr string, port uint16, t cor
 	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
+	z.recordEndpointFailure(AddrXport{Addr: addr, Port: port, Transport: t}, rcode, time.Now(), debug)
+}
+
+// BookEndpointProbeAnswer books rcode, the answer on the ordinary schedule
+// (a SERVFAIL) to a probe of addr at port over t, on the zone's backoff, as
+// RecordZoneEndpointFailureForRcode books any, and claims the zone's next
+// probe of the endpoint for hold, as a probe claims it
+// (ClaimEndpointBackoffProbe). It books nothing, and reports false, when the
+// zone's backoff holds the endpoint at now already: the answer confirms
+// that backoff, which it must not lengthen. The check, the booking and the
+// claim are one step under the zone's lock: a query that came in between
+// found the endpoint held back for the zone with its probe unclaimed, and
+// sent a second probe. Thread-safe.
+func (z *Zone) BookEndpointProbeAnswer(addr string, port uint16, t core.Transport, rcode uint8, now time.Time, hold time.Duration, debug bool) bool {
+	if z == nil {
+		return false
+	}
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	key := AddrXport{Addr: addr, Port: port, Transport: t}
+	if backoffAt(z.AddressBackoffs, key, now).Held {
+		return false
+	}
+	z.recordEndpointFailure(key, rcode, now, debug)
+	claimProbe(z.AddressBackoffs, key, now, hold)
+	return true
+}
+
+// recordEndpointFailure is RecordZoneEndpointFailureForRcode for key at now,
+// with z.mu held.
+func (z *Zone) recordEndpointFailure(key AddrXport, rcode uint8, now time.Time, debug bool) {
 	if z.AddressBackoffs == nil {
 		z.AddressBackoffs = make(map[AddrXport]*AddressBackoff)
 	}
-	key := AddrXport{Addr: addr, Port: port, Transport: t}
 	backoff, exists := z.AddressBackoffs[key]
 
 	var backoffDuration time.Duration
@@ -65,15 +97,18 @@ func (z *Zone) RecordZoneEndpointFailureForRcode(addr string, port uint16, t cor
 		}
 	}
 
+	lame := RcodeIsLame(rcode, true)
 	if !exists {
 		z.AddressBackoffs[key] = &AddressBackoff{
-			NextTry:      time.Now().Add(backoffDuration),
+			NextTry:      now.Add(backoffDuration),
 			FailureCount: 1,
 			LastError:    errMsg,
+			lame:         lame,
 		}
 		return
 	}
-	backoff.NextTry = time.Now().Add(backoffDuration)
+	backoff.NextTry = now.Add(backoffDuration)
+	backoff.lame = lame
 	if debug {
 		backoff.LastError = errMsg
 	}

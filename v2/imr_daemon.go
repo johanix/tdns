@@ -172,21 +172,24 @@ func (conf *Config) ImrEngine(ctx context.Context) error {
 	return nil
 }
 
-// startImr starts the resolver and, once it is Ready (primed, which Start
-// retries until it works), announces it and calls listen in a goroutine of its
-// own. Until then the engines waiting on ImrReady wait, there are no
-// listeners, and `config status` says why. It reports whether the resolver got
-// Ready before ctx ended. listen starts the listeners; it is a parameter so
-// that a test can see when it is called.
+// startImr starts the resolver, calls listen in a goroutine of its own at
+// once, and announces the resolver once it is Ready (primed, which Start
+// retries until it works). Until then the engines waiting on ImrReady wait,
+// `config status` says why, and the listeners answer a client SERVFAIL, Not
+// Ready, if the root has not been primed within the query's budget (#1216).
+// They used to start only once the resolver was Ready, and a resolver started
+// before its root, or before the network, did not answer at all. It reports
+// whether the resolver got Ready before ctx ended. listen starts the
+// listeners; it is a parameter so that a test can see when it is called.
 func (conf *Config) startImr(ctx context.Context, imr *Imr, listen func(context.Context)) bool {
 	imr.Start(ctx)
+	go listen(ctx)
 	select {
 	case <-imr.Ready():
 	case <-ctx.Done():
 		return false
 	}
 	conf.publishImr(imr)
-	go listen(ctx)
 	return true
 }
 

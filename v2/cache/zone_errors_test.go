@@ -53,3 +53,70 @@ func TestZoneRcodeBackoff_ServfailIsNotLame(t *testing.T) {
 		})
 	}
 }
+
+// BookEndpointProbeAnswer books a probe's SERVFAIL on a zone whose backoff
+// does not hold the endpoint, and claims the zone's next probe of it in the
+// same step: the endpoint is never held back for the zone with its probe
+// unclaimed. Over a backoff that has run out it books the next step of the
+// schedule, as any SERVFAIL would. Over one that holds the endpoint it books
+// nothing, claims nothing, and leaves that backoff as it was.
+func TestBookEndpointProbeAnswer(t *testing.T) {
+	prev := GetBackoffPolicy()
+	t.Cleanup(func() { SetBackoffPolicy(prev) })
+	SetBackoffPolicy(BackoffPolicy{FirstFailure: time.Minute, MaxFailure: time.Hour, Multiplier: 3,
+		RoutingFailure: time.Hour, LameDelegation: 5 * time.Minute})
+	const addr, hold = "192.0.2.1", 5 * time.Second
+	key := AddrXport{Addr: addr, Transport: core.TransportDo53}
+	book := func(z *Zone, now time.Time) bool {
+		return z.BookEndpointProbeAnswer(addr, 0, core.TransportDo53, dns.RcodeServerFailure, now, hold, false)
+	}
+
+	t.Run("no backoff", func(t *testing.T) {
+		z := &Zone{ZoneName: "example."}
+		now := time.Now()
+		if !book(z, now) {
+			t.Fatal("not booked")
+		}
+		b := z.AddressBackoffs[key]
+		if b == nil || b.FailureCount != 1 || !b.NextTry.Equal(now.Add(time.Minute)) {
+			t.Fatalf("backoff %+v; want one failure, until a minute from now", b)
+		}
+		if !z.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now.Add(hold-time.Millisecond)) {
+			t.Error("the zone's probe of the endpoint is not claimed")
+		}
+		if z.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now.Add(hold)) {
+			t.Error("the zone's probe of the endpoint is claimed past the hold")
+		}
+	})
+
+	t.Run("a backoff that has run out", func(t *testing.T) {
+		z := &Zone{ZoneName: "example."}
+		z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+		now := time.Now().Add(2 * time.Minute)
+		if !book(z, now) {
+			t.Fatal("not booked")
+		}
+		if b := z.AddressBackoffs[key]; b.FailureCount != 2 || !b.NextTry.Equal(now.Add(3*time.Minute)) {
+			t.Fatalf("backoff %+v; want the second step, until three minutes from now", b)
+		}
+		if !z.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
+			t.Error("the zone's probe of the endpoint is not claimed")
+		}
+	})
+
+	t.Run("a backoff that holds", func(t *testing.T) {
+		z := &Zone{ZoneName: "example."}
+		z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+		before := *z.AddressBackoffs[key]
+		now := time.Now()
+		if book(z, now) {
+			t.Fatal("booked over a backoff that holds the endpoint")
+		}
+		if b := z.AddressBackoffs[key]; b.FailureCount != before.FailureCount || !b.NextTry.Equal(before.NextTry) {
+			t.Errorf("backoff %+v; want it as it was, %+v", b, before)
+		}
+		if z.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
+			t.Error("the zone's probe of the endpoint is claimed")
+		}
+	})
+}
