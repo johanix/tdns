@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -61,31 +63,20 @@ type AuthServer struct {
 	// NOT host:port. DialAddr joins a port the latest oots signal assigned
 	// to the transport being dialed at the server's own name (endpoint.go),
 	// udp and tcp included; otherwise the client adds its default
-	// via net.JoinHostPort(addr, c.Port). Passing a host:port string through
-	// AddAddr makes JoinHostPort produce "[1.2.3.4:53]:53" because of the
-	// embedded colon, after which Dial tries to resolve "1.2.3.4:53" as a
-	// hostname and fails with "no such host". Always pass bare IPs.
-	Addrs            []string
-	Alpn             []string // {"do53", "doq", "dot", "doh"}
-	Transports       []core.Transport
-	TransportWeights map[core.Transport]uint8 // independent oots weights [0,100]; Do53 is ultimate fallback
-	// Optional config-only field for stubs: colon-separated transport weights, e.g. "doq:30,dot:70"
-	// When provided in config, this overrides Alpn for building Transports/TransportWeights.
+	// via net.JoinHostPort(addr, c.Port). A port joined on here would be
+	// joined on again ("[1.2.3.4:53]:853"), and an IPv6 address kept in
+	// brackets was wrapped twice ("[[2001:db8::1]]:853"): AddAddr and
+	// SetAddrs store an address in brackets bare and refuse one that carries
+	// a port (bareAddr). Always pass bare IPs.
+	Addrs []string
+	// TransportSignal is configuration only, a stub's (AddStub): its
+	// transports and their weights as a string, e.g. "doq:30,dot:70". What
+	// the server holds is its signal.
 	TransportSignal string   `yaml:"transport" mapstructure:"transport"`
 	ConnMode        ConnMode `yaml:"connmode" mapstructure:"connmode"`
-	// Received is the transport signal as the server sent it (or the stub's
-	// configuration gave it), before the absence defaults that
-	// TransportWeights carries for selection; nil when there was none.
-	// Guarded by mu, and set in the same step as the weights.
-	Received *ReceivedSignal
-	// TransportEndpoints is where the latest signal put each transport: a
-	// target name other than the server's own, a non-default port, or both
-	// (endpoint.go). TransportDo53 is the udp endpoint (its TCP retry after
-	// truncation goes to the same address and port) and TransportDo53TCP the
-	// tcp one. A missing entry is the default endpoint: the server's own
-	// addresses at the client's usual port (Do53 53, DoT and DoQ 853, DoH
-	// 443). Replaced wholesale with the signal. Guarded by mu.
-	TransportEndpoints map[core.Transport]Endpoint
+	// signal is the transport signal the server holds (ServerSignal):
+	// replaced whole under mu, read without it.
+	signal atomic.Pointer[ServerSignal]
 	// Stats (guarded by mu)
 	mu                 sync.Mutex
 	TransportCounters  map[core.Transport]uint64                    // queries ATTEMPTED per transport (transport chosen)
@@ -118,8 +109,8 @@ type AuthServer struct {
 // NewAuthServer creates a new AuthServer instance with default values.
 // The name parameter is required and identifies the nameserver.
 // All other fields are initialized with safe defaults:
-//   - Alpn: ["do53"]
-//   - Transports: [TransportDo53]
+//   - the signal: BuildSignal's default, transports [TransportDo53] (ALPN
+//     ["do53"]), no weights, nothing received
 //   - Src: "unknown"
 //   - ConnMode: ConnModeLegacy
 //   - Other fields: nil or zero values
@@ -128,21 +119,13 @@ func NewAuthServer(name string) *AuthServer {
 		log.Printf("NewAuthServer: called with empty name, returning nil")
 		return nil
 	}
-	return &AuthServer{
-		Name:       name,
-		Alpn:       []string{"do53"},
-		Transports: []core.Transport{core.TransportDo53},
-		Src:        "unknown",
-		ConnMode:   ConnModeLegacy,
-		// Other fields are zero-initialized:
-		// Addrs: nil
-		// TransportWeights: nil
-		// TransportSignal: ""
-		// TransportCounters: nil (will be initialized on first use)
-		// Expire: zero time
-		// Debug: false
-		// AddressBackoffs: nil (will be initialized on first use)
+	as := &AuthServer{
+		Name:     name,
+		Src:      "unknown",
+		ConnMode: ConnModeLegacy,
 	}
+	as.signal.Store(BuildSignal(SignalSpec{}))
+	return as
 }
 
 func (as *AuthServer) ConnectionMode() ConnMode {
@@ -169,10 +152,50 @@ func (as *AuthServer) GetAddrs() []string {
 	return addrs
 }
 
+// bareAddr is addr as Addrs holds it: a bare IP. An address in brackets,
+// "[2001:db8::1]", is the bare one: the client adds the brackets when it
+// joins the port, and kept in them, the address was wrapped twice,
+// "[[2001:db8::1]]:853", and could not be dialed (#1203). An address that
+// carries a port is refused (ok false): the port is the transport's, or the
+// one the server's signal gives (DialAddr), and one joined on here would be
+// joined on again. So is the empty string.
+func bareAddr(addr string) (string, bool) {
+	addr = unbracket(addr)
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return "", false
+	}
+	return addr, addr != ""
+}
+
+// unbracket is addr without the brackets around it, "[2001:db8::1]" →
+// "2001:db8::1", and anything else unchanged. "[2001:db8::1]:853" is not in
+// brackets as a whole and is left as it is.
+func unbracket(addr string) string {
+	if n := len(addr); n > 2 && addr[0] == '[' && addr[n-1] == ']' {
+		return addr[1 : n-1]
+	}
+	return addr
+}
+
+// bareAddrs returns the addresses in addrs as Addrs holds them (bareAddr),
+// and those it refuses for carrying a port. An empty address is in neither.
+func bareAddrs(addrs []string) (kept, refused []string) {
+	for _, a := range addrs {
+		if b, ok := bareAddr(a); ok {
+			kept = append(kept, b)
+		} else if a != "" {
+			refused = append(refused, a)
+		}
+	}
+	return kept, refused
+}
+
 // AddAddr adds an address if it doesn't already exist, and if the server's
-// address-family policy allows it. Thread-safe.
+// address-family policy allows it. The address is stored bare, and one that
+// carries a port is not added (bareAddr). Thread-safe.
 func (as *AuthServer) AddAddr(addr string) {
-	if as == nil || addr == "" || !as.families.allows(addr) {
+	addr, ok := bareAddr(addr)
+	if as == nil || !ok || !as.families.allows(addr) {
 		return
 	}
 	as.mu.Lock()
@@ -185,12 +208,14 @@ func (as *AuthServer) AddAddr(addr string) {
 	as.Addrs = append(as.Addrs, addr)
 }
 
-// SetAddrs sets the addresses slice, less those the server's address-family
-// policy leaves out. Thread-safe.
+// SetAddrs sets the addresses slice, stored bare, less those that carry a
+// port (bareAddr) and those the server's address-family policy leaves out.
+// Thread-safe.
 func (as *AuthServer) SetAddrs(addrs []string) {
 	if as == nil {
 		return
 	}
+	addrs, _ = bareAddrs(addrs)
 	addrs = as.families.filter(addrs)
 	as.mu.Lock()
 	defer as.mu.Unlock()
@@ -202,9 +227,12 @@ func (as *AuthServer) SetAddrs(addrs []string) {
 	copy(as.Addrs, addrs)
 }
 
-// canonicalAddr returns an IP literal in canonical form ("0:0::1" → "::1"), and
-// anything else unchanged.
+// canonicalAddr returns an IP literal in canonical form ("0:0::1" → "::1"),
+// one in brackets included, and anything else unchanged.
 func canonicalAddr(addr string) string {
+	if b, ok := bareAddr(addr); ok {
+		addr = b
+	}
 	if ip := net.ParseIP(addr); ip != nil {
 		return ip.String()
 	}
@@ -237,110 +265,36 @@ func (as *AuthServer) IsConfiguredAddr(addr string) bool {
 	return ok
 }
 
-// GetAlpn returns a copy of the ALPN slice. Thread-safe.
+// GetAlpn returns the names of the transports the server's signal holds.
+// Thread-safe.
 func (as *AuthServer) GetAlpn() []string {
-	if as == nil {
-		return nil
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if len(as.Alpn) == 0 {
-		return nil
-	}
-	alpn := make([]string, len(as.Alpn))
-	copy(alpn, as.Alpn)
-	return alpn
+	return cloneSlice(as.Signal().Alpn)
 }
 
-// AddAlpn adds an ALPN value if it doesn't already exist. Thread-safe.
-func (as *AuthServer) AddAlpn(alpn string) {
-	if as == nil || alpn == "" {
-		return
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	for _, a := range as.Alpn {
-		if a == alpn {
-			return // Already exists
-		}
-	}
-	as.Alpn = append(as.Alpn, alpn)
-}
-
-// SetAlpn sets the ALPN slice. Thread-safe.
-func (as *AuthServer) SetAlpn(alpn []string) {
-	if as == nil {
-		return
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if len(alpn) == 0 {
-		as.Alpn = nil
-		return
-	}
-	as.Alpn = make([]string, len(alpn))
-	copy(as.Alpn, alpn)
-}
-
-// GetTransports returns a copy of the transports slice. Thread-safe.
+// GetTransports returns the transports the server's signal holds.
+// Thread-safe.
 func (as *AuthServer) GetTransports() []core.Transport {
-	if as == nil {
-		return nil
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if len(as.Transports) == 0 {
-		return nil
-	}
-	transports := make([]core.Transport, len(as.Transports))
-	copy(transports, as.Transports)
-	return transports
+	return cloneSlice(as.Signal().Transports)
 }
 
-// AddTransport adds a transport if it doesn't already exist. Thread-safe.
-func (as *AuthServer) AddTransport(t core.Transport) {
-	if as == nil {
-		return
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	for _, tr := range as.Transports {
-		if tr == t {
-			return // Already exists
-		}
-	}
-	as.Transports = append(as.Transports, t)
-}
-
-// SetTransports sets the transports slice. Thread-safe.
+// SetTransports replaces the transports the server's signal holds, and
+// nothing else. Thread-safe.
 func (as *AuthServer) SetTransports(transports []core.Transport) {
-	if as == nil {
-		return
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if len(transports) == 0 {
-		as.Transports = nil
-		return
-	}
-	as.Transports = make([]core.Transport, len(transports))
-	copy(as.Transports, transports)
+	as.updateSignal(func(sig *ServerSignal) { sig.Transports = cloneSlice(transports) })
 }
 
-// SetTransportsIfNone sets the transports slice only when the server has
-// none, checking and setting under one lock so that a transport signal
-// installed meanwhile is not replaced. Thread-safe.
+// SetTransportsIfNone sets the transports only when the server has none,
+// checking and setting under one lock so that a transport signal installed
+// meanwhile is not replaced. Thread-safe.
 func (as *AuthServer) SetTransportsIfNone(transports []core.Transport) {
-	if as == nil || len(transports) == 0 {
+	if len(transports) == 0 {
 		return
 	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if len(as.Transports) > 0 {
-		return
-	}
-	as.Transports = make([]core.Transport, len(transports))
-	copy(as.Transports, transports)
+	as.updateSignal(func(sig *ServerSignal) {
+		if len(sig.Transports) == 0 {
+			sig.Transports = cloneSlice(transports)
+		}
+	})
 }
 
 // GetSrc returns the source string. Thread-safe.
@@ -427,148 +381,45 @@ func (as *AuthServer) SetExpire(expire time.Time) {
 	as.Expire = expire
 }
 
-// GetTransportWeights returns a copy of the transport weights map. Thread-safe.
+// GetTransportWeights returns a copy of the weights the server's signal
+// holds. Thread-safe.
 func (as *AuthServer) GetTransportWeights() map[core.Transport]uint8 {
-	if as == nil {
-		return nil
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if len(as.TransportWeights) == 0 {
-		return nil
-	}
-	weights := make(map[core.Transport]uint8, len(as.TransportWeights))
-	for k, v := range as.TransportWeights {
-		weights[k] = v
-	}
-	return weights
+	return copyMap(as.Signal().Weights)
 }
 
-// SetTransportWeight sets a single transport weight. Thread-safe.
+// SetTransportWeight sets one weight of the server's signal, and nothing
+// else. Thread-safe.
 func (as *AuthServer) SetTransportWeight(t core.Transport, weight uint8) {
-	if as == nil {
-		return
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if as.TransportWeights == nil {
-		as.TransportWeights = make(map[core.Transport]uint8)
-	}
-	as.TransportWeights[t] = weight
+	as.updateSignal(func(sig *ServerSignal) {
+		w := copyMap(sig.Weights)
+		if w == nil {
+			w = map[core.Transport]uint8{}
+		}
+		w[t] = weight
+		sig.Weights = w
+	})
 }
 
-// MergeTransportWeights merges the provided weights into the existing map. Thread-safe.
-func (as *AuthServer) MergeTransportWeights(weights map[core.Transport]uint8) {
-	if as == nil || len(weights) == 0 {
-		return
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if as.TransportWeights == nil {
-		as.TransportWeights = make(map[core.Transport]uint8)
-	}
-	for k, v := range weights {
-		as.TransportWeights[k] = v
-	}
-}
-
-// SetTransportWeights replaces the entire transport weights map. Thread-safe.
+// SetTransportWeights replaces the weights of the server's signal, and
+// nothing else. Thread-safe.
 func (as *AuthServer) SetTransportWeights(weights map[core.Transport]uint8) {
-	if as == nil {
-		return
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if len(weights) == 0 {
-		as.TransportWeights = nil
-		return
-	}
-	as.TransportWeights = make(map[core.Transport]uint8, len(weights))
-	for k, v := range weights {
-		as.TransportWeights[k] = v
-	}
+	as.updateSignal(func(sig *ServerSignal) { sig.Weights = copyMap(weights) })
 }
 
-// SetTransportSignal installs what a transport signal says about the server:
-// its transports, their ALPN names, their weights, and the signal as received,
-// as one change under the lock. The resolver reads them while background
-// lookups write them, and a reader must never see the weights of one signal
-// with the transports of another. The arguments are the caller's to give away.
-// Thread-safe.
+// SetTransportSignal installs the parts given as the server's signal, as
+// they are: for a state no decoded signal gives (tests, mostly). A signal
+// decoded from where it came is built by BuildSignal and installed with
+// InstallSignal. The arguments are the caller's to give away. Thread-safe.
 func (as *AuthServer) SetTransportSignal(transports []core.Transport, alpn []string, weights map[core.Transport]uint8, received *ReceivedSignal) {
-	as.SetTransportSignalIf(nil, transports, alpn, weights, received)
+	as.InstallSignal(nil, &ServerSignal{Transports: transports, Alpn: alpn, Weights: weights, Received: received,
+		Endpoints: endpointsFromReceived(received)})
 }
 
-// HeldSignal is the signal a server holds when an install asks whether it
-// may replace it (SetTransportSignalIf).
-type HeldSignal struct {
-	Weights  map[core.Transport]uint8 // the weights selection reads; a stub configured with no transports holds default ones
-	Received *ReceivedSignal          // the signal as received or configured; nil when the server has signalled nothing
-}
-
-// Configured reports whether the signal held came from configuration: the
-// transports or ALPN list a stub's configuration gave its server. A stub
-// configured with neither holds no configured signal.
-func (h HeldSignal) Configured() bool {
-	return h.Received != nil && h.Received.Source == SignalSourceConfig
-}
-
-// GetHeldSignal returns a copy of the signal the server holds, read together
-// under the lock, as an install would see it (SetTransportSignalIf). An
-// install decided on from it must still recheck there. Thread-safe.
-func (as *AuthServer) GetHeldSignal() HeldSignal {
-	if as == nil {
-		return HeldSignal{}
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	return HeldSignal{Weights: copyMap(as.TransportWeights), Received: as.Received.clone()}
-}
-
-// SetTransportSignalIf is SetTransportSignal, done only when ok, called under
-// the same lock with the signal the server holds, says so; a nil ok always
-// does. It reports whether the signal was installed. An install decided on
-// from something read earlier rechecks here, so that a signal installed in
-// between is not overwritten. ok must not call the server's methods: the
-// lock is held. Thread-safe.
-func (as *AuthServer) SetTransportSignalIf(ok func(HeldSignal) bool, transports []core.Transport, alpn []string, weights map[core.Transport]uint8, received *ReceivedSignal) bool {
-	if as == nil {
-		return false
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if ok != nil && !ok(HeldSignal{Weights: as.TransportWeights, Received: as.Received}) {
-		return false
-	}
-	as.Transports = transports
-	as.Alpn = alpn
-	as.TransportWeights = weights
-	as.Received = received
-	// Endpoints ride with the signal. A signal that assigns none, including
-	// an ALPN list, a TSYNC string and an operator override, clears whatever
-	// the previous signal had assigned: the new signal replaces the old one.
-	as.TransportEndpoints = endpointsFromReceived(received)
-	return true
-}
-
-// SetReceivedSignal records the signal as received, for the paths that set the
-// weights by other means (a stub's configuration, an operator's override).
-// Thread-safe.
-func (as *AuthServer) SetReceivedSignal(received *ReceivedSignal) {
-	if as == nil {
-		return
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	as.Received = received
-	as.TransportEndpoints = endpointsFromReceived(received)
-}
-
-// DialPorts copies the ports a signal assigns, dropping a zero. udp and tcp
+// dialPorts copies the ports a signal assigns, dropping a zero. udp and tcp
 // take a port like the other transports (the alternative-endpoint design,
 // section 2). Nil when nothing remains, which is what clears the previous
 // ports.
-func DialPorts(ports map[core.Transport]uint16) map[core.Transport]uint16 {
+func dialPorts(ports map[core.Transport]uint16) map[core.Transport]uint16 {
 	if len(ports) == 0 {
 		return nil
 	}
@@ -620,56 +471,23 @@ func (as *AuthServer) DialAddr(addr string, t core.Transport) string {
 }
 
 // JoinDialAddr is addr, a bare IP, with port joined onto it; addr alone for
-// port 0, where the client adds the transport's default.
+// port 0, where the client adds the transport's default. An address in
+// brackets is taken as the bare one: JoinHostPort adds the brackets an IPv6
+// address needs, and joined as it is, it was wrapped twice,
+// "[[2001:db8::1]]:8853", which neither SplitHostPort nor Dial accepts
+// (#1203). Addrs holds bare IPs (bareAddr), but a caller may pass another.
 func JoinDialAddr(addr string, port uint16) string {
+	addr = unbracket(addr)
 	if port == 0 {
 		return addr
 	}
 	return net.JoinHostPort(addr, strconv.Itoa(int(port)))
 }
 
-// GetSignalState returns copies of the transports, their weights and the
-// signal as received, read together under the lock, so that a report never
-// pairs the weights of one signal with the received form of another.
-// Thread-safe.
-func (as *AuthServer) GetSignalState() ([]core.Transport, map[core.Transport]uint8, *ReceivedSignal) {
-	if as == nil {
-		return nil, nil, nil
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	transports := append([]core.Transport(nil), as.Transports...)
-	return transports, copyMap(as.TransportWeights), as.Received.clone()
-}
-
 // GetReceivedSignal returns a copy of the signal as received, or nil.
 // Thread-safe.
 func (as *AuthServer) GetReceivedSignal() *ReceivedSignal {
-	if as == nil {
-		return nil
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	return as.Received.clone()
-}
-
-// GetTransportSignal returns copies of the transports and their weights,
-// read together under the lock. Thread-safe.
-func (as *AuthServer) GetTransportSignal() ([]core.Transport, map[core.Transport]uint8) {
-	if as == nil {
-		return nil, nil
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	transports := append([]core.Transport(nil), as.Transports...)
-	var weights map[core.Transport]uint8
-	if len(as.TransportWeights) > 0 {
-		weights = make(map[core.Transport]uint8, len(as.TransportWeights))
-		for k, v := range as.TransportWeights {
-			weights[k] = v
-		}
-	}
-	return transports, weights
+	return as.Signal().Received.clone()
 }
 
 // SnapshotCounters returns a copy of the per-transport counters.
@@ -849,6 +667,14 @@ func (as *AuthServer) TakeTransportStats() TransportStats {
 	as.TruncatedCount = 0
 	as.RedirectedCounters, as.IgnoredRedirects = nil, 0
 	return ts
+}
+
+// cloneSlice is a copy of s; nil when s is empty.
+func cloneSlice[T any](s []T) []T {
+	if len(s) == 0 {
+		return nil
+	}
+	return slices.Clone(s)
 }
 
 func copyMap[V any](m map[core.Transport]V) map[core.Transport]V {
@@ -1057,6 +883,17 @@ func (as *AuthServer) RecordEndpointAddrSuccess(addr string, port uint16, t core
 	if as.AddressBackoffs != nil {
 		delete(as.AddressBackoffs, AddrXport{Addr: addr, Port: port, Transport: t})
 	}
+}
+
+// ForgetAddressFailures clears the backoff of every address and transport of
+// the server, as if none had failed. Thread-safe.
+func (as *AuthServer) ForgetAddressFailures() {
+	if as == nil {
+		return
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	as.AddressBackoffs = nil
 }
 
 // rttEMAAlpha is the smoothing factor for RTT EMA updates. Lower values

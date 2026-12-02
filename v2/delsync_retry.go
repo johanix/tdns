@@ -290,7 +290,7 @@ type sig0KeyLook func(zone string, keyid uint16) func(context.Context) (keyServe
 func (zd *ZoneData) reBootstrapSig0KeyAfterBADKEY(ctx context.Context) error {
 	return zd.reBootstrapSig0KeyAfterBADKEYWith(ctx,
 		func(zone string, keyid uint16) func(context.Context) (keyServedState, string) {
-			return sig0KeyServed(zd.KeyDB, Globals.ImrEngine, zone, keyid)
+			return sig0KeyServed(zd.KeyDB, Globals.Imr(), zone, keyid)
 		},
 		func(ctx context.Context) error {
 			// allowGenerate=false: never invent a key on BADKEY. Bootstrap never

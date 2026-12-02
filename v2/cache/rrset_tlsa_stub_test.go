@@ -32,7 +32,7 @@ func TestStubServerTLSAVisibleToLookup(t *testing.T) {
 	)
 
 	if err := rrcache.AddStub(zone, []AuthServer{
-		{Name: nsFQ, Addrs: []string{"192.0.2.1"}, Alpn: []string{"dot"}},
+		{Name: nsFQ, Addrs: []string{"192.0.2.1"}, TransportSignal: "dot:100"},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestDiscoverThenStubKeepsGlue(t *testing.T) {
 
 	// A stub for the SAME name with a different address.
 	if err := rrcache.AddStub("stub.example.", []AuthServer{
-		{Name: nsFQ, Addrs: []string{"203.0.113.1"}, Alpn: []string{"do53"}},
+		{Name: nsFQ, Addrs: []string{"203.0.113.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}

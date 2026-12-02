@@ -4,12 +4,9 @@
 package cache
 
 import (
-	"context"
 	"fmt"
 	"log"
-	"net"
 	"os"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -88,25 +85,39 @@ func (dkc *DnskeyCacheT) Set(zonename string, keyid uint16, cdr *CachedDnskeyRRs
 
 // var RRsetCache = NewRRsetCache()
 
+// DebugLog is where the per-RRset lines go: DebugLogger, or Logger.
+func (rrcache *RRsetCacheT) DebugLog() *log.Logger {
+	if rrcache.DebugLogger != nil {
+		return rrcache.DebugLogger
+	}
+	return rrcache.Logger
+}
+
+// NewDNSClients is a DNS client per transport, at its standard port, each
+// logging through lg (nil is the log package's). A client logs a line per
+// exchange that it retries or that fails: a truncated UDP answer retried over
+// TCP, a DoQ connection or stream that failed.
+func NewDNSClients(lg *log.Logger) map[core.Transport]core.DNSClienter {
+	return map[core.Transport]core.DNSClienter{
+		core.TransportDo53:    core.NewDNSClient(core.TransportDo53, "53", nil, core.WithLogger(lg)),
+		core.TransportDo53TCP: core.NewDNSClient(core.TransportDo53TCP, "53", nil, core.WithLogger(lg)),
+		core.TransportDoT:     core.NewDNSClient(core.TransportDoT, "853", nil, core.WithLogger(lg)),
+		core.TransportDoH:     core.NewDNSClient(core.TransportDoH, "443", nil, core.WithLogger(lg)),
+		core.TransportDoQ:     core.NewDNSClient(core.TransportDoQ, "853", nil, core.WithLogger(lg)), // RFC 9250: DoQ uses port 853
+	}
+}
+
 // NewRRsetCache creates and initializes an RRsetCacheT with per-transport DNS clients and empty concurrent maps.
 //
-// The returned cache has ready-to-use concurrent maps for RRsets, Servers, ServerMap, AuthServerMap, ZoneMap and a reference to the global DnskeyCache, along with per-transport DNS clients (Do53, DoT, DoH, DoQ) using standard ports. The provided logger is used for cache logging; the verbose and debug flags enable their respective logging modes.
+// The returned cache has ready-to-use concurrent maps for RRsets, ServerMap, AuthServerMap, ZoneMap and a reference to the global DnskeyCache, along with per-transport DNS clients (Do53, DoT, DoH, DoQ) using standard ports. The provided logger is used for cache logging (nil is the log package's); the verbose and debug flags enable their respective logging modes.
 func NewRRsetCache(lg *log.Logger, verbose, debug bool) *RRsetCacheT {
-	var client = map[core.Transport]core.DNSClienter{}
-
-	client[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, "53", nil)
-	client[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, "53", nil)
-	client[core.TransportDoT] = core.NewDNSClient(core.TransportDoT, "853", nil)
-	client[core.TransportDoH] = core.NewDNSClient(core.TransportDoH, "443", nil)
-	client[core.TransportDoQ] = core.NewDNSClient(core.TransportDoQ, "853", nil) // RFC 9250: DoQ uses port 853
-
+	if lg == nil {
+		lg = log.Default()
+	}
 	return &RRsetCacheT{
 		RRsets:               core.NewCmap[CachedRRset](),
-		Servers:              core.NewNameMap[[]string](),               // servers stored as []string{ "1.2.3.4:53", "9.8.7.6:53"}
 		ServerMap:            core.NewNameMap[map[string]*AuthServer](), // servers stored as map[nsname]*AuthServer{}
 		stubZones:            core.NewNameMap[struct{}](),               // the zones AddStub stored a server map for
-		anchorZones:          core.NewNameMap[struct{}](),               // the zones a configured trust anchor vouches for
-		anchorDS:             core.NewNameMap[[]*dns.DS](),              // the DS records of the DS trust anchors
 		families:             &familyPolicy{},                           // both address families until SetAddressFamilies says otherwise
 		AuthServerMap:        core.NewNameMap[*AuthServer](),            // Global map: nsname -> *AuthServer (ensures single instance per nameserver)
 		ZoneMap:              core.NewNameMap[*Zone](),                  // zone -> *Zone
@@ -116,7 +127,7 @@ func NewRRsetCache(lg *log.Logger, verbose, debug bool) *RRsetCacheT {
 		LineWidth:            130, // default line width for truncating long lines in logging and output
 		Verbose:              verbose,
 		Debug:                debug,
-		DNSClient:            client,
+		DNSClient:            NewDNSClients(lg),
 		nsRevalidateInFlight: make(map[string]struct{}),
 		statsSince:           time.Now(),
 	}
@@ -138,7 +149,7 @@ func (rrcache *RRsetCacheT) Get(qname string, qtype uint16) *CachedRRset {
 	if crrset.Expiration.Before(Now()) {
 		rrcache.RRsets.Remove(lookupKey)
 		if rrcache.Debug {
-			log.Printf("RRsetCache: Removed expired key %s (%s)", lookupKey, dns.TypeToString[qtype])
+			rrcache.Logger.Printf("RRsetCache: Removed expired key %s (%s)", lookupKey, dns.TypeToString[qtype])
 		}
 		// If an NS RRset expired, also remove its server mappings for that
 		// zone, unless the operator configured them (keepsServerMap)
@@ -147,7 +158,7 @@ func (rrcache *RRsetCacheT) Get(qname string, qtype uint16) *CachedRRset {
 			if !rrcache.keepsServerMap(qname) {
 				rrcache.ServerMap.Remove(qname)
 				if rrcache.Debug {
-					log.Printf("RRsetCache: Removed ServerMap entry for zone %s due to NS expiry", qname)
+					rrcache.Logger.Printf("RRsetCache: Removed ServerMap entry for zone %s due to NS expiry", qname)
 				}
 			}
 			rrcache.serverMapMu.Unlock()
@@ -185,23 +196,9 @@ func (rrcache *RRsetCacheT) SetUnless(qname string, qtype uint16, crrset *Cached
 	return rrcache.set(qname, qtype, crrset, keep)
 }
 
-// set is Set, and SetUnless when keep is not nil.
-func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset, keep func(stored CachedRRset) bool) bool {
-	lookupKey := rrsetKey(qname, qtype)
-	if rrcache.Debug {
-		fmt.Printf("rrcache: Adding key %s (%s) to cache\n", lookupKey, dns.TypeToString[qtype])
-	}
-
-	if crrset == nil {
-		log.Printf("RRsetCache:Set: nil crrset for key %s - ignored", lookupKey)
-		return false
-	}
-
-	// Evict oldest entry if cache exceeds max size (and this is a new key)
-	if !rrcache.RRsets.Has(lookupKey) && rrcache.RRsets.Count() >= rrsetCacheMaxEntries {
-		rrcache.evictOldestRRset()
-	}
-
+// setLifetime gives crrset, about to be stored for <qname, qtype>, the
+// lifetime it is stored with: its Ttl and its Expiration.
+func (rrcache *RRsetCacheT) setLifetime(qname string, qtype uint16, crrset *CachedRRset) {
 	// cache-min-ttl / cache-max-ttl, for data learned from the network. The
 	// lifetime decided here is also the TTL every client is served, so this is
 	// the one place the limits need to be applied.
@@ -214,7 +211,7 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 	if crrset.RRset != nil && len(crrset.RRset.RRs) > 0 {
 		crrset.Ttl, crrset.Expiration = entryLifetime(crrset, qtype, now, limits, bounded)
 		if rrcache.Debug && qtype == dns.TypeNS {
-			log.Printf("RRsetCache:Set: NS lifetime %ds for zone %q (Context=%s)", crrset.Ttl, qname, CacheContextToString[crrset.Context])
+			rrcache.Logger.Printf("RRsetCache:Set: NS lifetime %ds for zone %q (Context=%s)", crrset.Ttl, qname, CacheContextToString[crrset.Context])
 		}
 	} else {
 		if crrset.Expiration.IsZero() && crrset.Ttl > 0 {
@@ -229,6 +226,26 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 			}
 		}
 	}
+}
+
+// set is Set, and SetUnless when keep is not nil.
+func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset, keep func(stored CachedRRset) bool) bool {
+	lookupKey := rrsetKey(qname, qtype)
+	if rrcache.Debug {
+		rrcache.DebugLog().Printf("rrcache: Adding key %s (%s) to cache", lookupKey, dns.TypeToString[qtype])
+	}
+
+	if crrset == nil {
+		rrcache.Logger.Printf("RRsetCache:Set: nil crrset for key %s - ignored", lookupKey)
+		return false
+	}
+
+	// Evict oldest entry if cache exceeds max size (and this is a new key)
+	if !rrcache.RRsets.Has(lookupKey) && rrcache.RRsets.Count() >= rrsetCacheMaxEntries {
+		rrcache.evictOldestRRset()
+	}
+
+	rrcache.setLifetime(qname, qtype, crrset)
 
 	// keep (SetUnless) decides first: an entry it says must stay is left as it
 	// is. Otherwise, storing the entry that is cached again -- the same RRset,
@@ -255,6 +272,86 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 	return stored
 }
 
+// markJudged applies mark to the entry for <qname, qtype> that a verdict was
+// reached on: judged, as the caller read it before it began to judge, or nil
+// when nothing was cached then. mark gives the entry its new state, EDE and
+// records, and must not touch the cache. The write is made only while judged
+// is still the entry cached (stillJudged, as SetVerdict checks), or, when
+// judged is nil, while nothing is cached. Deciding and writing are one step,
+// under the lock the write takes. Judging can take network round trips, and
+// an entry another writer stored, changed or removed meanwhile is newer than
+// the verdict: it is left as it is. On judged, mark is applied to the entry
+// as stored, so the fields it does not set stay as they are. In that same
+// write the entry keeps its expiry, with the Ttl that goes with it, when that
+// is earlier than the one its records now give it: a re-store never extends
+// an entry's life (see set), whatever records mark gave it. It reports
+// whether it wrote.
+func (rrcache *RRsetCacheT) markJudged(qname string, qtype uint16, judged *CachedRRset, mark func(e *CachedRRset)) bool {
+	if judged == nil {
+		e := &CachedRRset{
+			Name:    qname,
+			RRtype:  qtype,
+			Rcode:   uint8(dns.RcodeSuccess),
+			Context: ContextAnswer,
+		}
+		mark(e)
+		return rrcache.SetUnless(qname, qtype, e, func(CachedRRset) bool { return true })
+	}
+	return rrcache.RRsets.UpdateIf(rrsetKey(qname, qtype), func(stored CachedRRset) (CachedRRset, bool) {
+		if !stillJudged(&stored, judged) {
+			return stored, false
+		}
+		e := stored
+		mark(&e)
+		rrcache.setLifetime(qname, qtype, &e)
+		if stored.Expiration.Before(e.Expiration) {
+			e.Ttl, e.Expiration = stored.Ttl, stored.Expiration
+		}
+		return e, true
+	})
+}
+
+// stillJudged reports whether stored, the entry cached now, is still judged,
+// the entry a verdict was reached on: the same records, the same expiry and
+// the same state. Records are told apart by their RRset. Fresh data always
+// arrives in an RRset of its own, and an entry stored again keeps the RRset
+// it had, so one stored again with another field changed is still the entry
+// judged (see set). An entry without an RRset has no records to tell it by:
+// nil is nil, and another such entry stored meanwhile with the same expiry
+// and state would pass for it. It is the entry judged only while every field
+// is as judged had it, its RRset slices holding the same RRsets. Another entry
+// that matches it in every field holds what judged held, and a verdict
+// written on it is the one that would have been written had it not been
+// stored.
+func stillJudged(stored, judged *CachedRRset) bool {
+	if stored.RRset != judged.RRset || !stored.Expiration.Equal(judged.Expiration) || stored.State != judged.State {
+		return false
+	}
+	if stored.RRset != nil {
+		return true
+	}
+	return stored.Name == judged.Name && stored.RRtype == judged.RRtype && stored.Rcode == judged.Rcode &&
+		stored.CompactDenial == judged.CompactDenial && stored.Ttl == judged.Ttl && stored.Context == judged.Context &&
+		stored.EDECode == judged.EDECode && stored.EDEText == judged.EDEText && stored.Transport == judged.Transport &&
+		stored.SynthesizedFrom == judged.SynthesizedFrom &&
+		sameRRsets(stored.NegAuthority, judged.NegAuthority) && sameRRsets(stored.WildcardProof, judged.WildcardProof)
+}
+
+// sameRRsets reports whether a and b hold the same RRsets, the same pointers
+// in the same order. The records are not read: a cached RRset is shared, and
+// identity is what tells one store from another.
+func sameRRsets(a, b []*core.RRset) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // evictOldestRRset removes the entry with the earliest expiration time from the RRsets cache.
 func (rrcache *RRsetCacheT) evictOldestRRset() {
 	var oldestKey string
@@ -270,7 +367,7 @@ func (rrcache *RRsetCacheT) evictOldestRRset() {
 	if !first {
 		rrcache.RRsets.Remove(oldestKey)
 		if rrcache.Debug {
-			log.Printf("RRsetCache: evicted oldest entry %s (expired %v) to stay within %d limit", oldestKey, oldestTime, rrsetCacheMaxEntries)
+			rrcache.Logger.Printf("RRsetCache: evicted oldest entry %s (expired %v) to stay within %d limit", oldestKey, oldestTime, rrsetCacheMaxEntries)
 		}
 	}
 }
@@ -349,15 +446,6 @@ func (rrcache *RRsetCacheT) FlushDomain(domain string, keepStructural bool) (int
 
 	if !keepStructural && removed > 0 {
 		var auxKeys []string
-		for item := range rrcache.Servers.IterBuffered() {
-			if isSubdomainOf(item.Key, domain) {
-				auxKeys = append(auxKeys, item.Key)
-			}
-		}
-		for _, key := range auxKeys {
-			rrcache.Servers.Remove(key)
-		}
-		auxKeys = auxKeys[:0]
 		rrcache.serverMapMu.Lock()
 		for item := range rrcache.ServerMap.IterBuffered() {
 			if isSubdomainOf(item.Key, domain) && !rrcache.keepsServerMap(item.Key) {
@@ -424,17 +512,8 @@ func (rrcache *RRsetCacheT) FlushAll() int {
 		rrcache.RRsets.Remove(key)
 	}
 
-	// Clear non-root Servers and ServerMap entries
+	// Clear non-root ServerMap entries
 	var auxKeys []string
-	for item := range rrcache.Servers.IterBuffered() {
-		if dns.CanonicalName(item.Key) != "." {
-			auxKeys = append(auxKeys, item.Key)
-		}
-	}
-	for _, key := range auxKeys {
-		rrcache.Servers.Remove(key)
-	}
-	auxKeys = auxKeys[:0]
 	rrcache.serverMapMu.Lock()
 	for item := range rrcache.ServerMap.IterBuffered() {
 		if dns.CanonicalName(item.Key) != "." && !rrcache.keepsServerMap(item.Key) {
@@ -462,42 +541,15 @@ func (rrcache *RRsetCacheT) FlushAll() int {
 // past it, the resolver goes on acting on a verdict about data it no longer
 // holds, and flushing changes nothing (#636).
 func (rrcache *RRsetCacheT) forgetZoneStates(domain string) {
-	anchored := rrcache.trustAnchorZones()
 	var keys []string
 	for item := range rrcache.ZoneMap.IterBuffered() {
-		if !isSubdomainOf(item.Key, domain) {
-			continue
+		if isSubdomainOf(item.Key, domain) && !rrcache.hasTrustAnchor(item.Key) {
+			keys = append(keys, item.Key)
 		}
-		if _, ok := anchored[core.CanonicalizeName(item.Key)]; ok {
-			continue
-		}
-		keys = append(keys, item.Key)
 	}
 	for _, key := range keys {
 		rrcache.ZoneMap.Remove(key)
 	}
-}
-
-// trustAnchorZones returns the canonical names of the zones a configured trust
-// anchor vouches for: those recorded by AddTrustAnchorZone, and those with a
-// trust anchor key in the DNSKEY cache. A DS anchor has no such key until its
-// zone's DNSKEY RRset has matched it, and a flush dropped its zone's state.
-func (rrcache *RRsetCacheT) trustAnchorZones() map[string]struct{} {
-	zones := map[string]struct{}{}
-	if rrcache.anchorZones != nil {
-		for _, zone := range rrcache.anchorZones.Keys() {
-			zones[core.CanonicalizeName(zone)] = struct{}{}
-		}
-	}
-	if rrcache.DnskeyCache == nil {
-		return zones
-	}
-	for item := range rrcache.DnskeyCache.Map.IterBuffered() {
-		if item.Val.TrustAnchor {
-			zones[core.CanonicalizeName(item.Val.Name)] = struct{}{}
-		}
-	}
-	return zones
 }
 
 func isStructuralRRset(cr *CachedRRset, nsHosts map[string]struct{}) bool {
@@ -576,7 +628,7 @@ func (rrcache *RRsetCacheT) AddStub(zone string, servers []AuthServer) error {
 	for i := range servers {
 		server := &servers[i]
 		// A stub gets a PRIVATE AuthServer instance (ServerMap only), never the
-		// shared AuthServerMap one: the setters below (SetAddrs/SetTransports/
+		// shared AuthServerMap one: the setters below (SetAddrs/InstallSignal/
 		// ForceSetSrc) would otherwise clobber the address/transport state that
 		// IMR discovery maintains for the same nameserver name, skewing ordinary
 		// recursion. TLSA visibility does NOT require sharing — it is cached at
@@ -587,113 +639,61 @@ func (rrcache *RRsetCacheT) AddStub(zone string, servers []AuthServer) error {
 			continue // Skip invalid server names
 		}
 		tmpauthserver.families = rrcache.families
-		switch kept := rrcache.families.filter(server.Addrs); {
-		case len(kept) == 0 && len(server.Addrs) > 0:
-			log.Printf("AddStub: zone %s server %s: WARNING: every configured address is of an address family not in use; the server cannot be queried (imrengine.outbound-address-families)", zone, server.Name)
-		case len(kept) < len(server.Addrs):
-			log.Printf("AddStub: zone %s server %s: addresses of an address family not in use are left out (imrengine.outbound-address-families)", zone, server.Name)
+		// The configured addresses as the server holds them: bare, an
+		// address in brackets without them, and none that carries a port
+		// (bareAddr). They are the one place an address reaches a server
+		// as the operator wrote it rather than as an A or AAAA record
+		// renders it. The configuration cannot give a stub server a port
+		// of its own: an address written as ip:port, which was dialed at
+		// that port before #1203, is left out.
+		addrs, refused := bareAddrs(server.Addrs)
+		for _, a := range refused {
+			rrcache.Logger.Printf("AddStub: zone %s server %s: WARNING: address %q carries a port and is left out: addrs are bare IPs, and the configuration cannot give a stub server a port of its own", zone, server.Name, a)
+		}
+		switch kept := rrcache.families.filter(addrs); {
+		case len(addrs) == 0 && len(refused) > 0:
+			rrcache.Logger.Printf("AddStub: zone %s server %s: WARNING: no configured address is a bare IP; the server cannot be queried", zone, server.Name)
+		case len(kept) == 0 && len(addrs) > 0:
+			rrcache.Logger.Printf("AddStub: zone %s server %s: WARNING: every configured address is of an address family not in use; the server cannot be queried (imrengine.outbound-address-families)", zone, server.Name)
+		case len(kept) < len(addrs):
+			rrcache.Logger.Printf("AddStub: zone %s server %s: addresses of an address family not in use are left out (imrengine.outbound-address-families)", zone, server.Name)
 		}
 		// Override defaults with config values
-		tmpauthserver.SetAddrs(server.Addrs)
-		tmpauthserver.SetConfiguredAddrs(server.Addrs)
-		tmpauthserver.SetAlpn(server.Alpn)
+		tmpauthserver.SetAddrs(addrs)
+		tmpauthserver.SetConfiguredAddrs(addrs)
 		tmpauthserver.ForceSetSrc("stub")
 		tmpauthserver.PromoteConnMode(server.ConnMode)
-		// New: prefer explicit transport signal string when provided
-		if server.TransportSignal != "" {
-			kvMap, err := core.ParseTransportString(server.TransportSignal)
-			if err != nil {
-				log.Printf("AddStub: invalid transport string for %s: %q: %v", server.Name, server.TransportSignal, err)
-			} else {
-				// build weights and order by weight desc (stable)
-				type pair struct {
-					k string
-					w uint8
-				}
-				var pairs []pair
-				for k, v := range kvMap {
-					pairs = append(pairs, pair{k: k, w: v})
-				}
-				slices.SortFunc(pairs, func(a, b pair) int {
-					if a.w == b.w {
-						if a.k < b.k {
-							return -1
-						}
-						if a.k > b.k {
-							return 1
-						}
-						return 0
-					}
-					if a.w > b.w {
-						return -1
-					}
-					return 1
-				})
-				var transports []core.Transport
-				var alpnOrder []string
-				weights := map[core.Transport]uint8{}
-				for _, p := range pairs {
-					t, err := core.StringToTransport(p.k)
-					if err != nil {
-						log.Printf("AddStub: unknown transport %q for %s", p.k, server.Name)
-						continue
-					}
-					weights[t] = p.w
-					// tcp keeps its weight, a cap on optional TCP, but
-					// is not a transport selection chooses.
-					if !core.SelectableTransport(t) {
-						continue
-					}
-					transports = append(transports, t)
-					alpnOrder = append(alpnOrder, core.TransportToString[t])
-				}
-				tmpauthserver.SetAlpn(alpnOrder)
-				tmpauthserver.SetTransports(transports)
-				tmpauthserver.MergeTransportWeights(weights)
-				// The configured signal as written, for the transport
-				// stats, with the do53 shorthand read as udp and tcp.
-				if raw, err := core.ParseTransportStringRaw(server.TransportSignal); err == nil {
-					core.ExpandDo53Shorthand(raw)
-					received := &ReceivedSignal{Source: SignalSourceConfig, Weights: map[core.Transport]uint8{}}
-					for k, v := range raw {
-						if t, err := core.StringToTransport(k); err == nil {
-							received.Weights[t] = v
-						}
-					}
-					tmpauthserver.SetReceivedSignal(received)
-				}
-			}
-		} else {
-			// Back-compat: use ALPN order to set transports (no weights)
-			if len(server.Alpn) == 0 {
-				tmpauthserver.SetAlpn([]string{"do53"})
-				tmpauthserver.SetTransports([]core.Transport{core.TransportDo53})
-				tmpauthserver.MergeTransportWeights(map[core.Transport]uint8{core.TransportDo53: 100})
-			} else {
-				tmpauthserver.SetAlpn(server.Alpn)
-				var transports []core.Transport
-				weights := map[core.Transport]uint8{}
-				for _, alpn := range server.Alpn {
-					if t, err := core.StringToTransport(alpn); err == nil {
-						transports = append(transports, t)
-						weights[t] = 100
-					}
-				}
-				tmpauthserver.SetTransports(transports)
-				tmpauthserver.MergeTransportWeights(weights)
-				tmpauthserver.SetReceivedSignal(&ReceivedSignal{Source: SignalSourceConfig, Weights: copyMap(weights)})
-			}
-		}
+		tmpauthserver.InstallSignal(nil, BuildSignal(rrcache.stubSignal(server)))
 		authservers[ServerKey(server.Name)] = tmpauthserver
 	}
 	if rrcache.Debug {
-		fmt.Printf("rrcache: Adding stubs for zone %s to cache\n", zone)
+		rrcache.DebugLog().Printf("rrcache: Adding stubs for zone %s to cache", zone)
 	}
 	rrcache.serverMapMu.Lock()
 	rrcache.ServerMap.Set(zone, authservers)
 	rrcache.stubZones.Set(zone, struct{}{})
 	rrcache.serverMapMu.Unlock()
 	return nil
+}
+
+// stubSignal is the signal a stub's configuration gives its server: its
+// transport string, read as an operator's (ParseSignalString). A stub
+// configured without one holds do53 at 100 and no configured signal, which a
+// received one may replace; one whose transport string does not parse holds
+// the default signal.
+func (rrcache *RRsetCacheT) stubSignal(server *AuthServer) SignalSpec {
+	if server.TransportSignal == "" {
+		return SignalSpec{List: []core.Transport{core.TransportDo53}}
+	}
+	spec, unknown, err := ParseSignalString(SignalSourceConfig, server.TransportSignal)
+	if err != nil {
+		rrcache.Logger.Printf("AddStub: invalid transport string for %s: %q: %v", server.Name, server.TransportSignal, err)
+		return SignalSpec{}
+	}
+	for _, k := range unknown {
+		rrcache.Logger.Printf("AddStub: unknown transport %q for %s", k, server.Name)
+	}
+	return spec
 }
 
 // RemoveStub drops a stub zone's server map and the record that it is a stub,
@@ -731,24 +731,12 @@ func (rrcache *RRsetCacheT) AddServers(zone string, sm map[string]*AuthServer) e
 		sharedServer := rrcache.GetOrCreateAuthServer(name)
 
 		// Merge data from the input server into the shared instance using
-		// thread-safe accessors on both sides. Most callers pass the shared
-		// instance itself, which has nothing to merge.
+		// thread-safe accessors on both sides. The resolver passes the shared
+		// instance itself, which has nothing to merge. A transport signal is
+		// never merged: a server takes one whole (InstallSignal).
 		if server != sharedServer {
 			for _, addr := range server.GetAddrs() {
 				sharedServer.AddAddr(addr)
-			}
-			for _, alpn := range server.GetAlpn() {
-				t, err := core.StringToTransport(alpn)
-				if err != nil {
-					log.Printf("rrcache.AddServers: error from StringToTransport: %v", err)
-					continue
-				}
-				sharedServer.AddAlpn(alpn)
-				sharedServer.AddTransport(t)
-			}
-			// Merge/overwrite transport weights if provided
-			if weights := server.GetTransportWeights(); len(weights) > 0 {
-				sharedServer.MergeTransportWeights(weights)
 			}
 			// Update other fields if they're more specific
 			if src := server.GetSrc(); src != "" {
@@ -766,7 +754,7 @@ func (rrcache *RRsetCacheT) AddServers(zone string, sm map[string]*AuthServer) e
 		serverMap[ServerKey(name)] = sharedServer
 	}
 	if rrcache.Debug {
-		fmt.Printf("rrcache: Adding servers for zone %s to cache\n", zone)
+		rrcache.DebugLog().Printf("rrcache: Adding servers for zone %s to cache", zone)
 	}
 	rrcache.ServerMap.Set(zone, serverMap)
 	return nil
@@ -883,6 +871,15 @@ func cloneRRs(rrs []dns.RR) []dns.RR {
 // the same name observe the same TLSA cache without co-mingling their
 // address/transport state.
 func (rrcache *RRsetCacheT) StoreTLSAForServer(base, owner string, rrset *core.RRset, vstate ValidationState) {
+	rrcache.StoreTLSAForServerUntil(base, owner, rrset, vstate, time.Time{})
+}
+
+// StoreTLSAForServerUntil is StoreTLSAForServer for an RRset that must not
+// be kept past notAfter, even when its TTL is longer: a TLSA reached through
+// a CNAME chain from owner lives no longer than the first link of the chain
+// to run out, since a link that changes may lead elsewhere. The zero
+// notAfter sets no such limit.
+func (rrcache *RRsetCacheT) StoreTLSAForServerUntil(base, owner string, rrset *core.RRset, vstate ValidationState, notAfter time.Time) {
 	if rrcache == nil || rrset == nil || len(rrset.RRs) == 0 {
 		return
 	}
@@ -917,6 +914,9 @@ func (rrcache *RRsetCacheT) StoreTLSAForServer(base, owner string, rrset *core.R
 	// does not outlive the data it was taken from.
 	now := Now()
 	exp, _, _ := GetTTLLimits().bound(now.Add(GetMinTTL(rrset.RRs)), now)
+	if !notAfter.IsZero() && notAfter.Before(exp) {
+		exp = notAfter
+	}
 	st.mu.Lock()
 	st.recs[owner] = &CachedRRset{
 		Name:   owner,
@@ -984,17 +984,21 @@ func (rrcache *RRsetCacheT) SnapshotTLSAForServer(base string) map[string]*Cache
 }
 
 func (rrcache *RRsetCacheT) SetPrimed(primed bool) {
+	rrcache.primedMu.Lock()
+	defer rrcache.primedMu.Unlock()
 	rrcache.Primed = primed
 }
 
 func (rrcache *RRsetCacheT) IsPrimed() bool {
+	rrcache.primedMu.Lock()
+	defer rrcache.primedMu.Unlock()
 	return rrcache.Primed
 }
 
 // seedFromHints parses the root hints (file or compiled-in) and seeds the
 // cache: the ". NS" hint RRset, per-server glue, and the root ServerMap
-// entry. Offline — no queries are sent. Returns the root server map for the
-// caller's optional priming fetch.
+// entry unless "." is a configured stub. Offline — no queries are sent.
+// Returns the hints' root server map for the caller's optional priming fetch.
 func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthServer, error) {
 	var data []byte
 	var err error
@@ -1002,9 +1006,7 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 
 	// If no hints file is configured, use compiled-in hints
 	if hintsfile == "" || strings.TrimSpace(hintsfile) == "" {
-		if !rrcache.Quiet {
-			log.Printf("PrimeWithHints: no root-hints config provided, using compiled-in root hints")
-		}
+		rrcache.Logger.Printf("seedFromHints: no root-hints config provided, using compiled-in root hints")
 		data = []byte(CompiledInRootHints)
 		source = "compiled-in"
 	} else {
@@ -1013,7 +1015,7 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 			return nil, fmt.Errorf("Root hints file %s not found: %v", hintsfile, err)
 		}
 
-		log.Printf("PrimeWithHints: reading root hints from file %s", hintsfile)
+		rrcache.Logger.Printf("seedFromHints: reading root hints from file %s", hintsfile)
 		// Read and parse root hints file
 		data, err = os.ReadFile(hintsfile)
 		if err != nil {
@@ -1038,7 +1040,7 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 		switch rr.Header().Rrtype {
 		case dns.TypeNS:
 			if rr.Header().Name != "." {
-				log.Printf("Non-root NS record among hints: %v. Ignored.", rr.String())
+				rrcache.Logger.Printf("Non-root NS record among hints: %v. Ignored.", rr.String())
 				continue
 			}
 			nsRecords = append(nsRecords, rr)
@@ -1054,12 +1056,12 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 			authMap[nsname] = server
 			rootns = append(rootns, nsname)
 			if rrcache.Debug {
-				log.Printf("PrimeWithHints: adding server for root: name %q: src %s, transports %v",
+				rrcache.Logger.Printf("seedFromHints: adding server for root: name %q: src %s, transports %v",
 					nsname, server.GetSrc(), server.GetTransports())
 			}
 
 		case dns.TypeA, dns.TypeAAAA:
-			// log.Printf("PWH: read address RR: %s", rr.String())
+			// rrcache.Logger.Printf("PWH: read address RR: %s", rr.String())
 			name := rr.Header().Name
 			glueRecords[name] = append(glueRecords[name], rr)
 		}
@@ -1071,9 +1073,7 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 
 	// Store NS records for root
 	if len(nsRecords) > 0 {
-		if !rrcache.Quiet {
-			log.Printf("Found %d NS RRs quiet: %v", len(nsRecords), rrcache.Quiet)
-		}
+		rrcache.DebugLog().Printf("Found %d NS RRs", len(nsRecords))
 		rrcache.Set(".", dns.TypeNS, &CachedRRset{
 			Name:    ".",
 			RRtype:  dns.TypeNS,
@@ -1091,17 +1091,11 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 		return nil, fmt.Errorf("No NS records found in root hints from %s", source)
 	}
 
-	// Store root zone data
-	// cache.Data["."] = rootData
-	var servers []string
-
 	// Store glue records for root nameservers
-	if !rrcache.Quiet {
-		log.Printf("Found %d glue records", len(glueRecords))
-	}
+	rrcache.DebugLog().Printf("Found %d glue records", len(glueRecords))
 	for name, rrs := range glueRecords {
 		if !nsMap[name] {
-			log.Printf("*** Glue record for a non-root nameserver found: %v. Ignored.", name)
+			rrcache.Logger.Printf("*** Glue record for a non-root nameserver found: %v. Ignored.", name)
 			continue
 		}
 
@@ -1115,16 +1109,14 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 			typeGroups[rrtype] = append(typeGroups[rrtype], rr)
 			switch rr.Header().Rrtype {
 			case dns.TypeA:
-				servers = append(servers, net.JoinHostPort(rr.(*dns.A).A.String(), "53"))
 				tmpsrv.AddAddr(rr.(*dns.A).A.String())
 			case dns.TypeAAAA:
-				servers = append(servers, net.JoinHostPort(rr.(*dns.AAAA).AAAA.String(), "53"))
 				tmpsrv.AddAddr(rr.(*dns.AAAA).AAAA.String())
 			}
 		}
 		authMap[name] = tmpsrv
 		if rrcache.Debug {
-			log.Printf("PrimeWithHints: adding addrs to server for root: name %q: addrs %v", name, tmpsrv.GetAddrs())
+			rrcache.Logger.Printf("seedFromHints: adding addrs to server for root: name %q: addrs %v", name, tmpsrv.GetAddrs())
 		}
 
 		// Create RRset for each type
@@ -1147,47 +1139,44 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 		// cache.Data[name] = ownerData
 	}
 
-	rrcache.ServerMap.Set(".", authMap)
-	rrcache.Servers.Set(".", servers)
+	// A configured "." stub keeps its servers (keepsServerMap): they are the
+	// root's, and the hints are only where priming starts. The hint RRsets
+	// above are seeded all the same, and a priming fetch still asks the
+	// hints' servers (authMap).
+	rrcache.serverMapMu.Lock()
+	if !rrcache.keepsServerMap(".") {
+		rrcache.ServerMap.Set(".", authMap)
+	}
+	rrcache.serverMapMu.Unlock()
 
 	if rrcache.Debug {
-		log.Printf("*** RRsetCache: seeded root hints from %s: %v", source, rootns)
+		rrcache.Logger.Printf("*** RRsetCache: seeded root hints from %s: %v", source, rootns)
 	}
 	return authMap, nil
 }
 
-// PrimeWithHints seeds the cache from the root hints and then upgrades the
-// hint data with a live ". NS" query through the supplied fetcher. The fetch
-// failing fails priming: an iterative resolver that cannot reach any root
-// server has nothing to iterate from. A resolver whose root is forwarded
-// should use PrimeFromHintsOnly instead.
-func (rrcache *RRsetCacheT) PrimeWithHints(ctx context.Context, hintsfile string, fetcher RRsetFetcher) error {
+// SeedFromHints seeds the cache from the root hints, and returns a COPY of the
+// root server map it publishes under ".", for the live ". NS" query that
+// priming sends next. With a configured "." stub nothing is published under
+// ".": the stub keeps its servers (keepsServerMap), and the copy returned is
+// of the hints' servers, which the priming query asks. It is not the root
+// delegation that lookups use. The query writes into the server map it is given
+// (resolved NS addresses in, expired entries out); handed the stored map, it
+// would edit the published root delegation in place -- the one thing the
+// ServerMap invariant forbids, at the one moment every later lookup depends
+// on. What the query legitimately learns still reaches the cache, through
+// AddServers, which copies before it stores. The cache is not marked primed:
+// the resolver does that once the query has succeeded (SetPrimed).
+func (rrcache *RRsetCacheT) SeedFromHints(hintsfile string) (map[string]*AuthServer, error) {
 	authMap, err := rrcache.seedFromHints(hintsfile)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	// A COPY, not the map seedFromHints just published under ".": the fetcher
-	// is IterativeDNSQuery, which writes into the server map it is given
-	// (resolved NS addresses in, expired entries out). Handing it the stored
-	// map would edit the published root delegation in place -- the one thing
-	// the ServerMap invariant forbids, at the one moment every later lookup
-	// depends on. What the fetch legitimately learns still reaches the cache,
-	// through AddServers, which copies before it stores.
-	fetchMap := make(map[string]*AuthServer, len(authMap))
+	servers := make(map[string]*AuthServer, len(authMap))
 	for name, server := range authMap {
-		fetchMap[name] = server
+		servers[name] = server
 	}
-	rrset, err := fetcher(ctx, ".", dns.TypeNS, fetchMap) // force re-query bypassing cache (cancellable via ctx)
-	if err != nil {
-		return fmt.Errorf("Error priming RRsetCache with root hints: %v", err)
-	}
-	if rrset == nil {
-		return fmt.Errorf("priming '. NS' query returned no data")
-	}
-
-	rrcache.Primed = true
-
-	return nil
+	return servers, nil
 }
 
 // PrimeFromHintsOnly seeds the cache from the root hints and marks it primed
@@ -1198,7 +1187,7 @@ func (rrcache *RRsetCacheT) PrimeFromHintsOnly(hintsfile string) error {
 	if _, err := rrcache.seedFromHints(hintsfile); err != nil {
 		return err
 	}
-	rrcache.Primed = true
+	rrcache.SetPrimed(true)
 	return nil
 }
 
@@ -1237,7 +1226,7 @@ func (rrcache *RRsetCacheT) FindClosestKnownZone(qname string) (string, map[stri
 	// var servers []string
 	var servers map[string]*AuthServer
 	if rrcache.Debug {
-		log.Printf("FindClosestKnownZone: checking qname %q against %d zones with data in cache", qname, rrcache.Servers.Count())
+		rrcache.Logger.Printf("FindClosestKnownZone: checking qname %q against %d zones with data in cache", qname, rrcache.ServerMap.Count())
 	}
 
 	for item := range rrcache.ServerMap.IterBuffered() {
@@ -1253,7 +1242,7 @@ func (rrcache *RRsetCacheT) FindClosestKnownZone(qname string) (string, map[stri
 	}
 
 	// Return a shallow copy of the map so concurrent callers don't race
-	// on writes (e.g. resolveNSAddresses adding resolved NS addresses).
+	// on writes (e.g. expandServerMapWithMissingNS adding resolved NS addresses).
 	cp := make(map[string]*AuthServer, len(servers))
 	for k, v := range servers {
 		cp[k] = v
@@ -1264,7 +1253,7 @@ func (rrcache *RRsetCacheT) FindClosestKnownZone(qname string) (string, map[stri
 		for name := range cp {
 			auths = append(auths, name)
 		}
-		log.Printf("FindClosestKnownZone: authservers for zone %q: %s", qname, strings.Join(auths, ", "))
+		rrcache.Logger.Printf("FindClosestKnownZone: authservers for zone %q: %s", qname, strings.Join(auths, ", "))
 	}
 	return bestmatch, cp, nil
 }
@@ -1283,35 +1272,6 @@ func (rrcache *RRsetCacheT) FindClosestKnownZoneFor(qname string, qtype uint16) 
 		qname = parentOf(qname)
 	}
 	return rrcache.FindClosestKnownZone(qname)
-}
-
-// ServersFor returns the servers that the resolver's own fetch of <qname,
-// qtype> is sent to, and whether there is anything to send it to. A question
-// the server answers from its own zone is sent without servers, and so is a
-// forwarded one, and for neither is a zone cut looked for: the fetcher answers
-// the first from the zone (AnsweredLocally) and forwards the second
-// (Forwarded). Any other goes to the closest cached zone that holds it
-// (FindClosestKnownZoneFor), or to the root's servers when that zone has none.
-//
-// The fetches used to look for the cut first and give up without servers,
-// which for a forwarded root is whenever the root NS it holds has expired: the
-// root server map goes with it (#722). A parent's own DS for a child, which it
-// needs to validate the child's keys, was given up on the same way (#842).
-func (rrcache *RRsetCacheT) ServersFor(qname string, qtype uint16) (map[string]*AuthServer, bool) {
-	if rrcache.AnsweredLocally != nil && rrcache.AnsweredLocally(qname, qtype) {
-		return nil, true
-	}
-	if rrcache.Forwarded != nil && rrcache.Forwarded(qname, qtype) {
-		return nil, true
-	}
-	_, servers, err := rrcache.FindClosestKnownZoneFor(qname, qtype)
-	if err != nil {
-		return nil, false
-	}
-	if len(servers) == 0 {
-		servers, _ = rrcache.ServerMapCopy(".")
-	}
-	return servers, len(servers) > 0
 }
 
 func GetMinTTL(rrs []dns.RR) time.Duration {
@@ -1350,13 +1310,31 @@ func (rrcache *RRsetCacheT) ClearNSRevalidation(zone string) {
 	delete(rrcache.nsRevalidateInFlight, core.CanonicalizeName(zone))
 }
 
-func (rrcache *RRsetCacheT) MarkRRsetBogus(qname string, qtype uint16, rrset *core.RRset, dnssecOK bool) (uint16, string) {
+// MarkRRsetBogus records that rrset, the records cached for <qname, qtype>,
+// validated Bogus, and returns the EDE that goes with that: the one the
+// DNSKEY RRset of rrset's signer carries (lookupDnskeyEDE), if any. judged
+// is the cache entry the verdict was reached on, as the caller read it
+// before it began to validate, or nil when it had none. The entry is
+// marked only while judged is still the one cached, or, with judged nil,
+// while nothing is cached (markJudged): an entry another query stored
+// while rrset was being judged is newer than the verdict and is left
+// alone. A judged that does not hold rrset is not the entry the verdict
+// was reached on, and nothing is written.
+func (rrcache *RRsetCacheT) MarkRRsetBogus(qname string, qtype uint16, rrset *core.RRset, judged *CachedRRset, dnssecOK bool) (uint16, string) {
+	return rrcache.markRRsetBogus(qname, qtype, rrset, judged, dnssecOK, 0, "")
+}
+
+// markRRsetBogus is MarkRRsetBogus with an EDE the caller gives. A caller's
+// EDE wins over the one lookupDnskeyEDE would find, and is stored in the same
+// write as the Bogus state. Stamped on afterwards, with a Get and a Set of its
+// own, it could land on an entry another writer had stored in between, or put
+// the older copy back over one.
+func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *core.RRset, judged *CachedRRset, dnssecOK bool,
+	edeCode uint16, edeText string) (uint16, string) {
 	if rrcache == nil || qname == "" {
 		return 0, ""
 	}
-	var edeCode uint16
-	var edeText string
-	if dnssecOK {
+	if edeCode == 0 && dnssecOK {
 		// Skip lookupDnskeyEDE when storing a DNSKEY RRset that signs itself (same zone).
 		// In this case, we're storing the DNSKEY RRset itself with EDE info, so looking up
 		// the signer's DNSKEY would be circular and wouldn't find the EDE info we're about to store.
@@ -1383,37 +1361,51 @@ func (rrcache *RRsetCacheT) MarkRRsetBogus(qname string, qtype uint16, rrset *co
 			}
 		}
 	}
-	var cached *CachedRRset
-	var keepExpiry time.Time
-	if cached = rrcache.Get(qname, qtype); cached == nil {
-		cached = &CachedRRset{
-			Name:    qname,
-			RRtype:  qtype,
-			Rcode:   uint8(dns.RcodeSuccess),
-			Context: ContextAnswer,
+	// The verdict is on rrset, and judged must hold it (HoldsRRset): the
+	// same records and signatures, whatever their TTLs, in rrset itself or
+	// in a copy. An entry that holds other records is not the one the
+	// verdict was reached on: the caller read it after rrset was fetched,
+	// and another query had cached newer records in between (#1235). They
+	// are left alone. Nor is such an entry taken for none: judged nil lets
+	// the mark be stored once nothing is cached. The check is made on
+	// judged, outside the lock, and that is enough because markJudged
+	// writes only while the stored entry has judged's RRset (stillJudged
+	// compares the pointer), so the entry written then holds rrset too.
+	// Were stillJudged to compare records by value instead, this would
+	// have to move under the lock.
+	if judged != nil && rrset != nil && !rrcache.HoldsRRset(judged, rrset) {
+		if rrcache.Debug {
+			rrcache.DebugLog().Printf("RRsetCache: %s %s held other records than the ones judged; not marked bogus",
+				qname, dns.TypeToString[qtype])
 		}
-	} else {
-		keepExpiry = cached.Expiration
+		return edeCode, edeText
 	}
-	cached.State = ValidationStateBogus
-	if edeCode != 0 {
-		cached.EDECode = edeCode
-		cached.EDEText = edeText
-	}
+	var records *core.RRset
 	if rrset != nil {
-		cached.RRset = rrset.Clone()
+		records = rrset.Clone()
 	}
-	rrcache.Set(qname, qtype, cached)
-	// Marking an entry bogus must not extend its life. Set recomputes the
-	// expiry from the TTLs, so a stale DNSKEY RRset re-marked on every failed
-	// validation was never let go: a child that had re-keyed kept being
-	// checked against its old keys for as long as anything kept asking (#694).
-	if !keepExpiry.IsZero() {
-		key := rrsetKey(qname, qtype)
-		if stored, ok := rrcache.RRsets.Get(key); ok && stored.Expiration.After(keepExpiry) {
-			stored.Expiration = keepExpiry
-			rrcache.RRsets.Set(key, stored)
+	// One conditional write (markJudged, #1235): the entry is marked only
+	// while it is still the one the caller judged, so an entry another
+	// writer stored while rrset was being judged is never put back to the
+	// older records marked Bogus. In the same write it keeps the expiry it
+	// had, when that is earlier than the one its TTLs would give it now.
+	// Marking an entry bogus must not extend its life: Set recomputes the
+	// expiry from the TTLs, so a stale DNSKEY RRset re-marked on every
+	// failed validation was never let go, and a child that had re-keyed kept
+	// being checked against its old keys for as long as anything kept asking
+	// (#694).
+	marked := rrcache.markJudged(qname, qtype, judged, func(e *CachedRRset) {
+		e.State = ValidationStateBogus
+		if edeCode != 0 {
+			e.EDECode, e.EDEText = edeCode, edeText
 		}
+		if records != nil {
+			e.RRset = records
+		}
+	})
+	if !marked && rrcache.Debug {
+		rrcache.DebugLog().Printf("RRsetCache: %s %s changed since it was judged; not marked bogus",
+			qname, dns.TypeToString[qtype])
 	}
 	return edeCode, edeText
 }
@@ -1428,16 +1420,16 @@ func (rrcache *RRsetCacheT) MarkRRsetBogus(qname string, qtype uint16, rrset *co
 // with what is left of it.
 //
 // The verdict is stored only while that entry is still the one cached: the
-// same records, the same expiry and the state judged had. Validation can take
-// a while, and another query may have replaced the entry meanwhile; a verdict
-// reached for one entry is never written onto another. It reports whether the
-// verdict was stored.
+// same records, the same expiry and the state judged had (stillJudged).
+// Validation can take a while, and another query may have replaced the entry
+// meanwhile; a verdict reached for one entry is never written onto another.
+// It reports whether the verdict was stored.
 func (rrcache *RRsetCacheT) SetVerdict(judged *CachedRRset, state ValidationState, edeCode uint16, edeText string) bool {
 	if judged == nil {
 		return false
 	}
 	stored := rrcache.RRsets.UpdateIf(rrsetKey(judged.Name, judged.RRtype), func(stored CachedRRset) (CachedRRset, bool) {
-		if stored.RRset != judged.RRset || !stored.Expiration.Equal(judged.Expiration) || stored.State != judged.State {
+		if !stillJudged(&stored, judged) {
 			return stored, false
 		}
 		stored.State, stored.EDECode, stored.EDEText = state, edeCode, edeText
@@ -1468,25 +1460,8 @@ func (rrcache *RRsetCacheT) lookupDnskeyEDE(rrset *core.RRset) (uint16, string, 
 		if signer == "" {
 			continue
 		}
-		// First, try the standard path: check if DS is secure, then look up DNSKEY
-		ds := rrcache.Get(signer, dns.TypeDS)
-		if ds != nil && ds.RRset != nil && len(ds.RRset.RRs) > 0 && ds.State == ValidationStateSecure {
-			dnskey := rrcache.Get(signer, dns.TypeDNSKEY)
-			if dnskey != nil && dnskey.EDECode != 0 {
-				text := dnskey.EDEText
-				if text == "" && dnskey.EDECode == 9 {
-					zone := strings.TrimSuffix(signer, ".")
-					if zone == "" {
-						zone = "."
-					}
-					text = fmt.Sprintf("no DNSKEY matches DS for zone %s", zone)
-				}
-				return dnskey.EDECode, text, true
-			}
-		}
-		// Fallback: even if DS check failed, check if the signer's DNSKEY has EDE info.
-		// This propagates EDE codes (like "No DNSKEY matches DS") to dependent RRsets
-		// even when the DS validation state prevents the standard lookup path.
+		// The signer's DNSKEY RRset carries the EDE its validation failed
+		// with (like "No DNSKEY matches DS"), whatever state its DS is in.
 		dnskey := rrcache.Get(signer, dns.TypeDNSKEY)
 		if dnskey != nil && dnskey.EDECode != 0 {
 			text := dnskey.EDEText

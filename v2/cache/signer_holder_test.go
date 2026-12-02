@@ -49,7 +49,7 @@ func TestASignerAboveASecureHolderDidNotSignIt(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			rrcache, k := secCache(t)
 			set := c.sign(t, rrcache, k)
-			got, err := rrcache.ValidateRRset(context.Background(), set, nil)
+			got, err := rrcache.ValidateRRset(context.Background(), set)
 			if err != nil {
 				t.Fatalf("ValidateRRset: %v", err)
 			}

@@ -78,14 +78,14 @@ func imrLookupAddrs(ctx context.Context, imr *Imr, host string) []string {
 
 	fqdn := dns.Fqdn(host)
 	var addrs []string
-	if rrset, err := imr.DefaultRRsetFetcher(cctx, fqdn, dns.TypeA); err == nil && rrset != nil {
+	if rrset, err := imr.Fetch(cctx, fqdn, dns.TypeA); err == nil && rrset != nil {
 		for _, rr := range rrset.RRs {
 			if a, ok := rr.(*dns.A); ok {
 				addrs = append(addrs, a.A.String())
 			}
 		}
 	}
-	if rrset, err := imr.DefaultRRsetFetcher(cctx, fqdn, dns.TypeAAAA); err == nil && rrset != nil {
+	if rrset, err := imr.Fetch(cctx, fqdn, dns.TypeAAAA); err == nil && rrset != nil {
 		for _, rr := range rrset.RRs {
 			if aaaa, ok := rr.(*dns.AAAA); ok {
 				addrs = append(addrs, aaaa.AAAA.String())

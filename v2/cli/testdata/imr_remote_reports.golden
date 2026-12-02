@@ -1,0 +1,147 @@
+### imr stats transport-stats
+Transport stats for 17 server(s)
+
+Zone: .
+  Server: a.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: b.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: c.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: d.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: e.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: f.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: g.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: h.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: i.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: j.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: k.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: l.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+  Server: m.root-servers.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+
+Zone: example.net.
+  Server: ns1.example.net.
+    signal: dot=50,udp=100,tcp=100
+    attempted=[dot:1 (total: 1)] used=[do53:1 dot:1 (total: 2)] failed=[doq:1 (total: 1)] truncated=1
+  Server: ns2.example.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[do53-tcp:1 (total: 1)] failed=[none] truncated=0
+
+Zone: other.org.
+  Server: ns.other.org.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+
+Zone: stub.example.
+  Server: ns.stub.example.
+    signal: udp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+
+### imr stats transport-stats suffix org
+Transport stats for 1 server(s)
+
+Zone: other.org.
+  Server: ns.other.org.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+
+### imr stats transport-stats nonesuch
+No auth servers recorded for nonesuch.
+
+### imr forward list
+fwd.example.
+  192.0.2.1:853/dot  tls-server-name=dns.example.net
+
+### imr forward status
+forward zone fwd.example. (1 upstream(s)):
+  192.0.2.1:853/dot              untried, queries 0, failures 0
+
+### imr stub list
+stub.example.
+  ns.stub.example.  addrs=192.0.2.98  alpn=do53
+
+### imr stub status
+stub zone stub.example. (1 server(s)):
+  ns.stub.example.  addrs=192.0.2.98  transports=do53
+    attempted=none used=none failed=none truncated=0
+    backoffs: none
+
+### auth imr dump-tuning
+Backoff policy (effective):
+  first_failure       : 15s
+  jitter_fraction     : 0
+  lame_delegation     : 5m0s
+  max_failure         : 1h0m0s
+  multiplier          : 3
+  routing_failure     : 1h0m0s
+Address-family tracker (config; activates with W8):
+  failure_threshold   : 5
+  probe_interval      : 30s
+  suspect_duration    : 10m0s
+  window_duration     : 10m0s
+Discovery state machine (config; activates with W9):
+  max_failures        : 3
+  retry_after_failure : 30s
+  strict_wait         : 2s
+Per-query budget          : 8s
+Upgrade indirect cache hits: true (legacy default)
+Zone state recheck        : 30s
+
+### auth imr dump-zone-backoffs a.example
+1 zone-scoped backoffs
+Zone | Address | Remaining | Failures | Error
+--------------------------------------------------------------------------------
+a.example. | 198.51.100.1 <volatile> 1 | -
+
+### auth imr dump-zone-backoffs nonesuch
+No zone-scoped backoffs for nonesuch.
+
+### auth imr query
+Cache entry for www.example. A
+  www.example.	60	IN	A	192.0.2.80
+  TTL: 60  <volatile>  Rcode: NOERROR  State: 3  Context: 1
+
+### auth imr query miss
+No cache entry for none.example. a
+
+### auth imr query negative
+Cache entry for nx.example. A
+  TTL: 30  <volatile>  Rcode: NXDOMAIN  State: 2  Context: 5
+
+### auth imr show www
+Found 1 cache entries for identity www.example.
+  www.example. A:
+    www.example.	60	IN	A	192.0.2.80
+    TTL: 60  <volatile>
+
+### auth imr show nx
+Found 1 cache entries for identity nx.example.
+  nx.example. A  (rcode: NXDOMAIN)
+    TTL: 30  <volatile>
+
+### auth imr show nothing
+Found 0 cache entries for identity none.example.
+

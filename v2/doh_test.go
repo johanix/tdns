@@ -34,11 +34,12 @@ type dohTestEngine struct {
 
 // dohEngineGoroutines counts the goroutines DnsDoHEngine started and that are
 // still running: one per listener serving, and the one waiting to shut them
-// down. They are found in a full goroutine dump by their creator, so the count
-// covers this engine code only. A process-wide count would not do: an
-// unrelated goroutine exiting could satisfy it while an engine's stayed up.
+// down. They are found in a full goroutine dump by their creator, dnsDoHEngine,
+// which DnsDoHEngine runs, so the count covers this engine code only. A
+// process-wide count would not do: an unrelated goroutine exiting could
+// satisfy it while an engine's stayed up.
 func dohEngineGoroutines() int {
-	creator := "created by " + runtime.FuncForPC(reflect.ValueOf(DnsDoHEngine).Pointer()).Name() + " in goroutine "
+	creator := "created by " + runtime.FuncForPC(reflect.ValueOf(dnsDoHEngine).Pointer()).Name() + " in goroutine "
 	buf := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(buf, true)
