@@ -249,6 +249,14 @@ type TuningConf struct {
 	// an evicted total. Default DefaultClientStatsSlots. The same knob as
 	// authengine.tuning.client-stats-slots. Read at startup.
 	ClientStatsSlots int `yaml:"client-stats-slots" mapstructure:"client-stats-slots"`
+	// AuthServerSlots is how many auth server instances (one per
+	// nameserver name) that no cached zone lists the resolver holds before
+	// it evicts the least recently used of them, folding their transport
+	// counters into an evicted total. An instance a cached zone's server
+	// map lists takes no slot and stays as long as that map does, and one
+	// used within twice the query budget stays too, so the resolver holds
+	// more than this. Default cache.DefaultAuthServerSlots. Read at startup.
+	AuthServerSlots int `yaml:"auth-server-slots" mapstructure:"auth-server-slots"`
 	// UpgradeIndirectCacheHits controls whether cache hits with an
 	// indirect context (Glue, Referral, Hint) trigger a fresh query
 	// to "upgrade" the data quality. nil = legacy behaviour (true).
@@ -338,6 +346,9 @@ func LoadTuningDefaults(t *TuningConf) {
 	}
 	if t.ClientStatsSlots <= 0 {
 		t.ClientStatsSlots = DefaultClientStatsSlots
+	}
+	if t.AuthServerSlots <= 0 {
+		t.AuthServerSlots = cache.DefaultAuthServerSlots
 	}
 	// Backoff
 	if t.Backoff.FirstFailure <= 0 {
@@ -485,6 +496,15 @@ const DefaultClientStatsSlots = 128
 func (t TuningConf) ValidateClientStatsSlots() error {
 	if t.ClientStatsSlots < 0 {
 		return fmt.Errorf("imrengine.tuning.client-stats-slots: %d is negative; use 0 for the default (%d)", t.ClientStatsSlots, DefaultClientStatsSlots)
+	}
+	return nil
+}
+
+// ValidateAuthServerSlots refuses a negative auth-server-slots rather than
+// taking it for the default, as ValidateClientStatsSlots does.
+func (t TuningConf) ValidateAuthServerSlots() error {
+	if t.AuthServerSlots < 0 {
+		return fmt.Errorf("imrengine.tuning.auth-server-slots: %d is negative; use 0 for the default (%d)", t.AuthServerSlots, cache.DefaultAuthServerSlots)
 	}
 	return nil
 }

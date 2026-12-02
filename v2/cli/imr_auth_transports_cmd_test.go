@@ -70,7 +70,8 @@ func linesAfter(out, prefix string, n int) []string {
 func TestFormatAuthTransports(t *testing.T) {
 	out := formatAuthTransports(authTransportsTestReport(), "name", false, false)
 	for _, want := range []string{
-		"4 servers held, 3 shown",
+		"4 auth servers held, 3 shown, 0 evicted",
+		"counters since 2026-09-29 10:23:47",
 		"AUTH SERVER", "ZONES", "DO53/UDP", "DO53/TCP", "DOH", "FAIL", "TC", "LAST USED", "OOTS",
 		"11:23:47 (dot)",
 		"ns1.example.net. (stub)",
@@ -121,6 +122,55 @@ func TestFormatAuthTransportsPct(t *testing.T) {
 	}
 	if got := countOrShare(999, 1000, true); got != ">99%" {
 		t.Errorf("999 of 1000 = %q, want >99%%", got)
+	}
+}
+
+// The evicted servers (#1233): the header says how many and the slots, in
+// lines of at most 72 columns, verdict first; their counts are a row of their
+// own, under the servers' rows and in the TOTAL, split by class with
+// --privacy.
+func TestFormatAuthTransportsEvicted(t *testing.T) {
+	rep := authTransportsTestReport()
+	rep.Zone = "example.net."
+	rep.Slots, rep.EvictedServers = 512, 88
+	rep.Evicted = &tdns.ImrAuthTransportsRow{
+		Counts:    map[string]uint64{"do53/udp": 40, "dot": 2},
+		ByPrivacy: map[string]map[string]uint64{"none": {"do53/udp": 40}, "internal": {"dot": 2}},
+		LastUsed:  map[string]time.Time{"dot": rep.Since},
+		Total:     42, FailedTotal: 3, Truncated: 1,
+	}
+	out := formatAuthTransports(rep, "name", false, false)
+	lines := strings.Split(out, "\n")
+	if lines[0] != "4 auth servers held, 3 shown, 88 evicted (512 slots)" {
+		t.Errorf("first line %q, want the counts first", lines[0])
+	}
+	if lines[1] != "counters for zone example.net. since 2026-09-29 10:23:47" {
+		t.Errorf("second line %q, want the zone and the period", lines[1])
+	}
+	for _, l := range lines[:2] {
+		if len(l) > 72 {
+			t.Errorf("header line of %d columns: %q", len(l), l)
+		}
+	}
+	// (88 evicted)  42 do53/udp ... 42 total, FAIL 3, TC 1, and no OOTS.
+	f := strings.Fields(lineStarting(out, "(88 evicted)"))
+	if len(f) != 12 || f[2] != "40" || f[4] != "2" || f[7] != "42" || f[8] != "3" || f[9] != "1" {
+		t.Errorf("evicted row %v, want 40 do53/udp, 2 dot, 42 total, FAIL 3, TC 1, nothing after LAST USED", f)
+	}
+	// TOTAL adds them: 1245+40 do53/udp, 1258+42, FAIL 7+3, TC 2+1.
+	if f := strings.Fields(lineStarting(out, "TOTAL")); len(f) != 9 || f[1] != "1285" || f[6] != "1300" || f[7] != "10" || f[8] != "3" {
+		t.Errorf("TOTAL fields %v, want do53/udp 1285, total 1300, fail 10, tc 3", f)
+	}
+	out = formatAuthTransports(rep, "name", false, true)
+	rows := linesAfter(out, "(88 evicted)", 1)
+	if f := strings.Fields(lineStarting(out, "(88 evicted)")); len(f) < 3 || f[2] != "none" ||
+		len(rows) != 1 || !strings.HasPrefix(strings.TrimSpace(rows[0]), "internal") {
+		t.Errorf("--privacy evicted rows %v then %v, want none then internal", f, rows)
+	}
+	// From a resolver that predates the slots: no slots said.
+	rep.Slots = 0
+	if first := strings.Split(formatAuthTransports(rep, "name", false, false), "\n")[0]; strings.Contains(first, "slots") {
+		t.Errorf("first line %q names slots the resolver did not report", first)
 	}
 }
 

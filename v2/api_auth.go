@@ -27,12 +27,19 @@ import (
 type ApiIdentity struct {
 	Name string  // the access-file client, or "local"
 	Role ApiRole // what it may do
-	Via  string  // "local socket" or "certificate"
+	Via  string  // ApiViaSocket or ApiViaCertificate
 }
+
+// How a caller was authenticated (ApiIdentity.Via). Only a certificate
+// names its caller: Name is then an access-file client.
+const (
+	ApiViaSocket      = "local socket"
+	ApiViaCertificate = "certificate"
+)
 
 // Describe is the sentence `ping` answers with.
 func (id ApiIdentity) Describe() string {
-	if id.Via == "local socket" {
+	if id.Via == ApiViaSocket {
 		return fmt.Sprintf("on the local socket (%s)", id.Role)
 	}
 	return fmt.Sprintf("authenticated as %s (%s) by %s", id.Name, id.Role, id.Via)
@@ -200,7 +207,7 @@ func peekCommand(r *http.Request) (cmd, sub string, tooLarge bool) {
 // access file there are no TLS clients.
 func (conf *Config) authenticateApiRequest(r *http.Request) (ApiIdentity, int, string) {
 	if FromLocalSocket(r.Context()) {
-		return ApiIdentity{Name: "local", Role: RoleAdmin, Via: "local socket"}, 0, ""
+		return ApiIdentity{Name: "local", Role: RoleAdmin, Via: ApiViaSocket}, 0, ""
 	}
 	conf.refreshApiAccess()
 	st := conf.Internal.ApiAccess.load()
@@ -225,7 +232,7 @@ func (conf *Config) authenticateApiRequest(r *http.Request) (ApiIdentity, int, s
 	pin := SPKISHA256(r.TLS.PeerCertificates[0])
 	if c, ok := st.byPin[pin]; ok && !c.Disabled {
 		role, _ := parseNetworkRole(c.Role) // validated when loaded
-		return ApiIdentity{Name: c.Name, Role: role, Via: "certificate"}, 0, ""
+		return ApiIdentity{Name: c.Name, Role: role, Via: ApiViaCertificate}, 0, ""
 	}
 	return ApiIdentity{}, http.StatusForbidden,
 		fmt.Sprintf("Forbidden: the client certificate's pin %s is not an\nenabled client in the daemon's access file", pin)
