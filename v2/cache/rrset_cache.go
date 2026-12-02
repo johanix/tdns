@@ -553,15 +553,28 @@ func (rrcache *RRsetCacheT) AddStub(zone string, servers []AuthServer) error {
 			continue // Skip invalid server names
 		}
 		tmpauthserver.families = rrcache.families
-		switch kept := rrcache.families.filter(server.Addrs); {
-		case len(kept) == 0 && len(server.Addrs) > 0:
+		// The configured addresses as the server holds them: bare, an
+		// address in brackets without them, and none that carries a port
+		// (bareAddr). They are the one place an address reaches a server
+		// as the operator wrote it rather than as an A or AAAA record
+		// renders it. The configuration cannot give a stub server a port
+		// of its own: an address written as ip:port, which was dialed at
+		// that port before #1203, is left out.
+		addrs, refused := bareAddrs(server.Addrs)
+		for _, a := range refused {
+			rrcache.Logger.Printf("AddStub: zone %s server %s: WARNING: address %q carries a port and is left out: addrs are bare IPs, and the configuration cannot give a stub server a port of its own", zone, server.Name, a)
+		}
+		switch kept := rrcache.families.filter(addrs); {
+		case len(addrs) == 0 && len(refused) > 0:
+			rrcache.Logger.Printf("AddStub: zone %s server %s: WARNING: no configured address is a bare IP; the server cannot be queried", zone, server.Name)
+		case len(kept) == 0 && len(addrs) > 0:
 			rrcache.Logger.Printf("AddStub: zone %s server %s: WARNING: every configured address is of an address family not in use; the server cannot be queried (imrengine.outbound-address-families)", zone, server.Name)
-		case len(kept) < len(server.Addrs):
+		case len(kept) < len(addrs):
 			rrcache.Logger.Printf("AddStub: zone %s server %s: addresses of an address family not in use are left out (imrengine.outbound-address-families)", zone, server.Name)
 		}
 		// Override defaults with config values
-		tmpauthserver.SetAddrs(server.Addrs)
-		tmpauthserver.SetConfiguredAddrs(server.Addrs)
+		tmpauthserver.SetAddrs(addrs)
+		tmpauthserver.SetConfiguredAddrs(addrs)
 		tmpauthserver.ForceSetSrc("stub")
 		tmpauthserver.PromoteConnMode(server.ConnMode)
 		tmpauthserver.InstallSignal(nil, BuildSignal(rrcache.stubSignal(server)))

@@ -139,7 +139,7 @@ func revalImr(t *testing.T) *Imr {
 }
 
 // revalServerMap is a server map with one server per port, its address
-// carrying the port, as the referral would have handed it over.
+// carrying the port (revalAddrs).
 func revalServerMap(ports ...int) map[string]*cache.AuthServer {
 	sm := map[string]*cache.AuthServer{}
 	for i, port := range ports {
@@ -148,10 +148,22 @@ func revalServerMap(ports ...int) map[string]*cache.AuthServer {
 			name = fmt.Sprintf("ns%d.out.test.", i+1)
 		}
 		srv := cache.NewAuthServer(name)
-		srv.SetAddrs([]string{net.JoinHostPort("127.0.0.1", strconv.Itoa(port))})
+		revalAddrs(srv, port)
 		sm[cache.ServerKey(name)] = srv
 	}
 	return sm
+}
+
+// revalAddrs gives srv one address on 127.0.0.1 for each port, the port
+// joined on. Each double listens on a port of its own, and the revalidation
+// asks an address that carries a port at that port
+// (collectServerAddressesForRevalidation). Written to Addrs directly, before
+// srv is shared: AddAddr and SetAddrs refuse an address with a port (#1203).
+func revalAddrs(srv *cache.AuthServer, ports ...int) {
+	srv.Addrs = nil
+	for _, port := range ports {
+		srv.Addrs = append(srv.Addrs, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	}
 }
 
 // seedRevalReferral caches zone's NS RRset as the referral left it.
@@ -458,10 +470,7 @@ func TestRevalidateNSTriesTheNextServerAfterALameReply(t *testing.T) {
 			// One server, the lame address first: the order is the one the
 			// addresses are asked in.
 			srv := cache.NewAuthServer(revalNS1)
-			srv.SetAddrs([]string{
-				net.JoinHostPort("127.0.0.1", strconv.Itoa(lamePort)),
-				net.JoinHostPort("127.0.0.1", strconv.Itoa(good.port)),
-			})
+			revalAddrs(srv, lamePort, good.port)
 
 			imr.revalidateReferralNS(context.Background(), zone, map[string]*cache.AuthServer{cache.ServerKey(revalNS1): srv})
 
@@ -489,10 +498,7 @@ func TestRevalidateNSStopsAtTheFirstAnswer(t *testing.T) {
 	zone := revalZone("unsigned")
 	seedRevalReferral(t, imr, zone)
 	srv := cache.NewAuthServer(revalNS1)
-	srv.SetAddrs([]string{
-		net.JoinHostPort("127.0.0.1", strconv.Itoa(good.port)),
-		net.JoinHostPort("127.0.0.1", strconv.Itoa(lamePort)),
-	})
+	revalAddrs(srv, good.port, lamePort)
 
 	imr.revalidateReferralNS(context.Background(), zone, map[string]*cache.AuthServer{cache.ServerKey(revalNS1): srv})
 
@@ -569,10 +575,7 @@ func TestRevalidateNSTriesTheNextServerAfterANonAuthoritativeAnswer(t *testing.T
 			badPort, badAsked := startNotAnswerDouble(t, zone, c.aa, c.rcode)
 			seedRevalReferral(t, imr, zone)
 			srv := cache.NewAuthServer(revalNS1)
-			srv.SetAddrs([]string{
-				net.JoinHostPort("127.0.0.1", strconv.Itoa(badPort)),
-				net.JoinHostPort("127.0.0.1", strconv.Itoa(good.port)),
-			})
+			revalAddrs(srv, badPort, good.port)
 
 			imr.revalidateReferralNS(context.Background(), zone, map[string]*cache.AuthServer{cache.ServerKey(revalNS1): srv})
 

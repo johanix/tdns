@@ -63,10 +63,11 @@ type AuthServer struct {
 	// NOT host:port. DialAddr joins a port the latest oots signal assigned
 	// to the transport being dialed at the server's own name (endpoint.go),
 	// udp and tcp included; otherwise the client adds its default
-	// via net.JoinHostPort(addr, c.Port). Passing a host:port string through
-	// AddAddr makes JoinHostPort produce "[1.2.3.4:53]:53" because of the
-	// embedded colon, after which Dial tries to resolve "1.2.3.4:53" as a
-	// hostname and fails with "no such host". Always pass bare IPs.
+	// via net.JoinHostPort(addr, c.Port). A port joined on here would be
+	// joined on again ("[1.2.3.4:53]:853"), and an IPv6 address kept in
+	// brackets was wrapped twice ("[[2001:db8::1]]:853"): AddAddr and
+	// SetAddrs store an address in brackets bare and refuse one that carries
+	// a port (bareAddr). Always pass bare IPs.
 	Addrs []string
 	// TransportSignal is configuration only, a stub's (AddStub): its
 	// transports and their weights as a string, e.g. "doq:30,dot:70". What
@@ -151,10 +152,50 @@ func (as *AuthServer) GetAddrs() []string {
 	return addrs
 }
 
+// bareAddr is addr as Addrs holds it: a bare IP. An address in brackets,
+// "[2001:db8::1]", is the bare one: the client adds the brackets when it
+// joins the port, and kept in them, the address was wrapped twice,
+// "[[2001:db8::1]]:853", and could not be dialed (#1203). An address that
+// carries a port is refused (ok false): the port is the transport's, or the
+// one the server's signal gives (DialAddr), and one joined on here would be
+// joined on again. So is the empty string.
+func bareAddr(addr string) (string, bool) {
+	addr = unbracket(addr)
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return "", false
+	}
+	return addr, addr != ""
+}
+
+// unbracket is addr without the brackets around it, "[2001:db8::1]" →
+// "2001:db8::1", and anything else unchanged. "[2001:db8::1]:853" is not in
+// brackets as a whole and is left as it is.
+func unbracket(addr string) string {
+	if n := len(addr); n > 2 && addr[0] == '[' && addr[n-1] == ']' {
+		return addr[1 : n-1]
+	}
+	return addr
+}
+
+// bareAddrs returns the addresses in addrs as Addrs holds them (bareAddr),
+// and those it refuses for carrying a port. An empty address is in neither.
+func bareAddrs(addrs []string) (kept, refused []string) {
+	for _, a := range addrs {
+		if b, ok := bareAddr(a); ok {
+			kept = append(kept, b)
+		} else if a != "" {
+			refused = append(refused, a)
+		}
+	}
+	return kept, refused
+}
+
 // AddAddr adds an address if it doesn't already exist, and if the server's
-// address-family policy allows it. Thread-safe.
+// address-family policy allows it. The address is stored bare, and one that
+// carries a port is not added (bareAddr). Thread-safe.
 func (as *AuthServer) AddAddr(addr string) {
-	if as == nil || addr == "" || !as.families.allows(addr) {
+	addr, ok := bareAddr(addr)
+	if as == nil || !ok || !as.families.allows(addr) {
 		return
 	}
 	as.mu.Lock()
@@ -167,12 +208,14 @@ func (as *AuthServer) AddAddr(addr string) {
 	as.Addrs = append(as.Addrs, addr)
 }
 
-// SetAddrs sets the addresses slice, less those the server's address-family
-// policy leaves out. Thread-safe.
+// SetAddrs sets the addresses slice, stored bare, less those that carry a
+// port (bareAddr) and those the server's address-family policy leaves out.
+// Thread-safe.
 func (as *AuthServer) SetAddrs(addrs []string) {
 	if as == nil {
 		return
 	}
+	addrs, _ = bareAddrs(addrs)
 	addrs = as.families.filter(addrs)
 	as.mu.Lock()
 	defer as.mu.Unlock()
@@ -184,9 +227,12 @@ func (as *AuthServer) SetAddrs(addrs []string) {
 	copy(as.Addrs, addrs)
 }
 
-// canonicalAddr returns an IP literal in canonical form ("0:0::1" → "::1"), and
-// anything else unchanged.
+// canonicalAddr returns an IP literal in canonical form ("0:0::1" → "::1"),
+// one in brackets included, and anything else unchanged.
 func canonicalAddr(addr string) string {
+	if b, ok := bareAddr(addr); ok {
+		addr = b
+	}
 	if ip := net.ParseIP(addr); ip != nil {
 		return ip.String()
 	}
@@ -425,8 +471,13 @@ func (as *AuthServer) DialAddr(addr string, t core.Transport) string {
 }
 
 // JoinDialAddr is addr, a bare IP, with port joined onto it; addr alone for
-// port 0, where the client adds the transport's default.
+// port 0, where the client adds the transport's default. An address in
+// brackets is taken as the bare one: JoinHostPort adds the brackets an IPv6
+// address needs, and joined as it is, it was wrapped twice,
+// "[[2001:db8::1]]:8853", which neither SplitHostPort nor Dial accepts
+// (#1203). Addrs holds bare IPs (bareAddr), but a caller may pass another.
 func JoinDialAddr(addr string, port uint16) string {
+	addr = unbracket(addr)
 	if port == 0 {
 		return addr
 	}
