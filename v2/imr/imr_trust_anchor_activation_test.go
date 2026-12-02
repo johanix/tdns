@@ -569,3 +569,88 @@ func TestTheTrustAnchorRetryEndsWithTheContext(t *testing.T) {
 		})
 	}
 }
+
+// The fetch of a DS anchor's keys caches the RRset it returns, with its
+// verdict, and processTrustAnchorZone took a Secure DNSKEY entry for the
+// zone as that verdict. Another lookup can store other keys there between
+// the fetch and the check: a Secure entry of the zone's genuine keys then
+// let a fetched RRset that does not validate through, and its keys went
+// into the trust store with no signature checked (CodeRabbit on #1239).
+// Keys are now taken only from the RRset the anchor validates, and an entry
+// of other keys is not marked Secure because the fetched RRset validated.
+// A Secure entry that holds the fetched RRset is still its verdict, as a
+// trust-ad forward and a zone hosted here have it.
+func TestAnAnchorsKeysComeOnlyFromTheRRsetThatValidates(t *testing.T) {
+	const zone = "island.test."
+	key := newRefKey(t, zone)
+	rogue := newRefKey(t, zone)
+	for rogue.key.KeyTag() == key.key.KeyTag() {
+		rogue = newRefKey(t, zone)
+	}
+	rrsetOf := func(rrs, sigs []dns.RR) *core.RRset {
+		return &core.RRset{Name: zone, Class: dns.ClassINET, RRtype: dns.TypeDNSKEY, RRs: rrs, RRSIGs: sigs}
+	}
+	signed := key.sign(t, key.key)
+	genuine := rrsetOf(signed[:1], signed[1:])
+	stripped := rrsetOf([]dns.RR{key.key}, nil)
+	// The anchor's key, and a key of the attacker's, signed by the latter:
+	// the anchor validates none of it.
+	forgedSigned := rogue.sign(t, key.key, rogue.key)
+	forged := rrsetOf(forgedSigned[:2], forgedSigned[2:])
+	ds := key.key.ToDS(dns.SHA256)
+	ds.Hdr.Ttl = 3600
+	dsByName := map[string][]*dns.DS{zone: {ds}}
+	cacheAs := func(imr *Imr, rrset *core.RRset, state cache.ValidationState) {
+		imr.Cache.Set(zone, dns.TypeDNSKEY, &cache.CachedRRset{Name: zone, RRtype: dns.TypeDNSKEY, RRset: rrset,
+			Context: cache.ContextAnswer, State: state, Expiration: time.Now().Add(time.Hour)})
+	}
+	secureKey := func(imr *Imr, k *dns.DNSKEY) bool {
+		c := imr.Cache.DnskeyCache.Get(zone, k.KeyTag())
+		return c != nil && c.State == cache.ValidationStateSecure
+	}
+
+	for _, tc := range []struct {
+		name string
+		// fetch caches what the fetch and a lookup beside it leave, and
+		// returns what the fetch got.
+		fetch     func(*Imr) *core.RRset
+		wantErr   bool
+		wantEntry *core.RRset // the DNSKEY entry left Secure, or nil for none of the forged keys
+	}{
+		{"a Secure entry of other keys", func(imr *Imr) *core.RRset {
+			cacheAs(imr, forged, cache.ValidationStateIndeterminate)
+			cacheAs(imr, genuine, cache.ValidationStateSecure)
+			return forged
+		}, true, genuine},
+		{"an entry of other keys, not Secure", func(imr *Imr) *core.RRset {
+			cacheAs(imr, genuine, cache.ValidationStateIndeterminate)
+			cacheAs(imr, forged, cache.ValidationStateIndeterminate)
+			return genuine
+		}, false, genuine},
+		{"the fetched RRset, Secure", func(imr *Imr) *core.RRset {
+			cacheAs(imr, stripped, cache.ValidationStateSecure)
+			return stripped
+		}, false, stripped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr := newAnchorTestImr(t)
+			imr.anchorKeysFetch = func(context.Context, string) (*core.RRset, map[string]*cache.AuthServer, string, error) {
+				return tc.fetch(imr), nil, "", nil
+			}
+			err := imr.processTrustAnchorZone(context.Background(), zone, dsByName)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("processTrustAnchorZone: %v, want an error: %v", err, tc.wantErr)
+			}
+			if secureKey(imr, rogue.key) {
+				t.Error("a key the anchor validates no RRset of is Secure in the DnskeyCache")
+			}
+			if loaded := anchorKeyLoaded(imr, key.key); loaded == tc.wantErr {
+				t.Errorf("the anchor's key loaded as a trust anchor key: %v, want %v", loaded, !tc.wantErr)
+			}
+			crr := imr.Cache.Get(zone, dns.TypeDNSKEY)
+			if crr == nil || crr.State != cache.ValidationStateSecure || !imr.Cache.HoldsRRset(crr, tc.wantEntry) {
+				t.Errorf("the cached DNSKEY entry is %+v; want %v, Secure", crr, tc.wantEntry)
+			}
+		})
+	}
+}

@@ -1883,10 +1883,11 @@ func (imr *Imr) matchDSTrustAnchorsToDNSKEYs(anchorName string, dslist []*dns.DS
 	}
 }
 
-// createOrUpdateCachedDNSKEYRRset creates a new CachedRRset or updates an existing one with validated state.
+// createOrUpdateCachedDNSKEYRRset returns crr, an entry that holds rrset,
+// with state vstate, or with crr nil a new entry of rrset in that state.
 func (imr *Imr) createOrUpdateCachedDNSKEYRRset(anchorName string, rrset *core.RRset, crr *cache.CachedRRset, vstate cache.ValidationState) *cache.CachedRRset {
 	if crr == nil {
-		// Create new cached RRset if it doesn't exist (shouldn't happen, but be safe)
+		// Nothing cached, or an entry of other keys (validateAndCacheDNSKEYRRset).
 		minTTL := cache.GetMinTTL(rrset.RRs)
 		if minTTL <= 0 {
 			minTTL = 86400 * time.Second
@@ -1906,31 +1907,38 @@ func (imr *Imr) createOrUpdateCachedDNSKEYRRset(anchorName string, rrset *core.R
 	return crr
 }
 
-// validateAndCacheDNSKEYRRset validates the DNSKEY RRset using trust anchors directly,
-// bypassing the normal validation chain which may fail for indeterminate zones.
-// It uses helper functions to validate against DS TAs and direct DNSKEY TAs.
+// validateAndCacheDNSKEYRRset validates rrset, the DNSKEY RRset of anchorName
+// just fetched (fetchAnchorKeys), with the zone's trust anchors directly,
+// bypassing the normal validation chain which may fail for indeterminate
+// zones, and caches it Secure. The caller then takes its keys as validated
+// (matchDSTrustAnchorsToDNSKEYs, AddValidatedKeys), so an error means none
+// of them may be.
+//
+// The fetch cached the RRset it returned with its verdict: Secure when it
+// validated on the way, or where the resolver takes the source's word, a
+// trust-ad forward's AD bit or a zone hosted here. That verdict is used only
+// while the entry still holds rrset (HoldsRRset). Another lookup may have
+// cached other keys there between the fetch and this check, and a Secure
+// verdict on those says nothing of rrset: taken for it, as it once was,
+// rrset's keys went into the trust store with no signature checked. An
+// entry that holds other keys is likewise replaced by rrset once rrset
+// validates, not marked Secure itself.
 func (imr *Imr) validateAndCacheDNSKEYRRset(ctx context.Context, anchorName string, rrset *core.RRset) error {
-	// Check if the DNSKEY RRset is already validated in cache (from IterativeDNSQuery)
 	crr := imr.Cache.Get(anchorName, dns.TypeDNSKEY)
-	var vstate cache.ValidationState
-	if crr != nil && crr.State == cache.ValidationStateSecure {
-		// Already validated, use the cached state
+	holds := imr.Cache.HoldsRRset(crr, rrset)
+	if holds && crr.State == cache.ValidationStateSecure {
 		imr.lgImr().Debug("DNSKEY RRset already validated in cache", "zone", anchorName)
-		// vstate not needed here as we're using cached state
-	} else {
-		// Not validated yet, validate using trust anchors directly
-		// This bypasses the normal validation chain which may fail for indeterminate zones
-		if !imr.Cache.TrustAnchorValidates(anchorName, rrset) {
-			imr.lgImr().Error("DNSKEY RRset failed to validate using trust anchors", "zone", anchorName)
-			return fmt.Errorf("failed to validate %q DNSKEY RRset using trust anchors", anchorName)
-		}
-		imr.lgImr().Debug("DNSKEY RRset validated using trust anchor", "zone", anchorName)
-
-		vstate = cache.ValidationStateSecure
-		// Update cached RRset with validated state
-		crr = imr.createOrUpdateCachedDNSKEYRRset(anchorName, rrset, crr, vstate)
-		imr.Cache.Set(anchorName, dns.TypeDNSKEY, crr)
+		return nil
 	}
+	if !imr.Cache.TrustAnchorValidates(anchorName, rrset) {
+		imr.lgImr().Error("DNSKEY RRset failed to validate using trust anchors", "zone", anchorName)
+		return fmt.Errorf("failed to validate %q DNSKEY RRset using trust anchors", anchorName)
+	}
+	imr.lgImr().Debug("DNSKEY RRset validated using trust anchor", "zone", anchorName)
+	if !holds {
+		crr = nil
+	}
+	imr.Cache.Set(anchorName, dns.TypeDNSKEY, imr.createOrUpdateCachedDNSKEYRRset(anchorName, rrset, crr, cache.ValidationStateSecure))
 	return nil
 }
 
