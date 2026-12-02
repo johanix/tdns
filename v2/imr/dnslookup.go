@@ -492,14 +492,14 @@ func (imr *Imr) selectOrProbe(ctx context.Context, qname string, qtype uint16, s
 // an answer with an rcode on the ordinary schedule lengthen the backoff it
 // confirms (askServers): for a server with no zone, a REFUSED, NOTAUTH or
 // SERVFAIL leaves the server backoff as it was (probeAnswerKeepsBackoff).
-// With a zone, a SERVFAIL clears the server backoff, the server having
-// answered, and is not booked while the zone's backoff holds the endpoint;
-// when only the server backoff held it, the SERVFAIL is booked on the zone,
-// as any is. Any other answer clears the backoff, as it always does. A query
-// that stalled past its claim's hold sends nothing: the probe may be another
-// query's by then (backoffClaim.mayDial). Once sent, the probe holds its
-// claim until its exchange ends, however long that takes
-// (backoffClaim.holdForExchange).
+// With a zone, a SERVFAIL is not booked while the zone's backoff holds the
+// endpoint; when only the server backoff held it, the SERVFAIL is booked on
+// the zone, as any is, with the zone's next probe claimed. Either way the
+// server backoff is then cleared, the server having answered. Any other
+// answer clears the backoff, as it always does. A query that stalled past
+// its claim's hold sends nothing: the probe may be another query's by then
+// (backoffClaim.mayDial). Once sent, the probe holds its claim until its
+// exchange ends, however long that takes (backoffClaim.holdForExchange).
 //
 // An endpoint held back as lame or broken (cache.RcodeIsLame: REFUSED,
 // NOTAUTH, NOTIMP) is not probed, nor one whose endpoint cannot be resolved.
@@ -3279,28 +3279,25 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	return r, rtt, eff, ep, nil
 }
 
-// probeAnswerKeepsBackoff reports whether rcode, the answer to a probe of an
-// endpoint in backoff (orBackoffProbe), leaves the endpoint's server backoff
-// as it is, rather than clear it as any other answer does: an rcode askServers
-// books on the ordinary schedule (REFUSED, NOTAUTH, SERVFAIL; not lame,
-// cache.RcodeIsLame) when that schedule is the server backoff's, there being
-// no zone. askServers does not book it for a probe, which must not lengthen
-// the backoff, and cleared here it sent the endpoint back to ordinary traffic
-// as though the probe had been answered, so that the next such answer booked
-// the first step of the schedule again. With a zone that schedule is the
-// zone's, and the server backoff, the endpoint's for not answering, is
-// cleared: it has answered. The server backoff holds back every zone the
-// server serves, and kept for one zone's SERVFAIL it held back the others,
-// which the server answers. askServers books the SERVFAIL on the zone
-// instead, unless the zone's backoff holds the endpoint already, which the
-// answer then leaves as it is.
+// probeAnswerKeepsBackoff reports whether tryServer leaves the server backoff
+// of an endpoint in backoff as it is when rcode answers a probe of it
+// (orBackoffProbe), rather than clear it as any other answer does: an rcode
+// askServers books on the ordinary schedule (SERVFAIL, and with no zone
+// REFUSED and NOTAUTH too; not lame, cache.RcodeIsLame). With no zone that
+// schedule is the server backoff's. askServers does not book such an answer
+// for a probe, which must not lengthen the backoff, and cleared here it sent
+// the endpoint back to ordinary traffic as though the probe had been
+// answered, so that the next such answer booked the first step of the
+// schedule again. With a zone the schedule is the zone's, and the server
+// backoff, the endpoint's for not answering, is cleared, since the server
+// answered, but by askServers, once it has booked the SERVFAIL on the zone
+// where it must be (Zone.BookEndpointProbeAnswer): cleared here first, a
+// query in between found the endpoint held back by neither and sent it
+// ordinary traffic.
 func probeAnswerKeepsBackoff(rcode int, zone *cache.Zone) bool {
-	if zone != nil {
-		return false
-	}
 	switch rcode {
 	case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeServerFailure:
-		return !cache.RcodeIsLame(uint8(rcode), false)
+		return !cache.RcodeIsLame(uint8(rcode), zone != nil)
 	}
 	return false
 }

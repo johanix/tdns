@@ -214,6 +214,32 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 
 			switch rcode {
 			case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeServerFailure, dns.RcodeNotImplemented:
+				// A SERVFAIL that answers a probe of an endpoint in backoff
+				// (orBackoffProbe) for a zone. The server answered, so its
+				// backoff, which is for not answering, is cleared, here and
+				// not by tryServer (probeAnswerKeepsBackoff): only once the
+				// SERVFAIL is booked on the zone, when the zone's backoff
+				// did not hold the endpoint. Cleared first, a query in
+				// between found the endpoint held back by neither backoff
+				// and sent it ordinary traffic. The booking claims the
+				// zone's next probe of the endpoint with it
+				// (Zone.BookEndpointProbeAnswer), so the zone's next query
+				// waits as after any probe. Over a zone backoff that holds
+				// the endpoint the SERVFAIL is not booked: like a probe
+				// that fails, it confirms that backoff and must not
+				// lengthen it. Kept for the zone's SERVFAIL, the server
+				// backoff held back the other zones the server answers
+				// for. A minimisation step (bookLameness false) books
+				// nothing, as it books no refusal: the original question
+				// does.
+				if ep.backoffProbe && zone != nil && !cache.RcodeIsLame(uint8(rcode), true) {
+					booked := bookLameness && zone.BookEndpointProbeAnswer(ep.addr, ep.keyPort, wireTransport, uint8(rcode), time.Now(), backoffProbeHold, imr.Debug)
+					ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, wireTransport)
+					if imr.Debug {
+						lg.Printf("IterativeDNSQuery: %s from %s@%s answered a probe in backoff; booked on zone %q: %v", dns.RcodeToString[rcode], addr, nsname, zoneName, booked)
+					}
+					continue
+				}
 				if !bookLameness {
 					continue
 				}
@@ -238,35 +264,18 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// the exchange may have moved.
 				//
 				// The answer to a probe of an endpoint in backoff
-				// (orBackoffProbe) with an rcode on the ordinary schedule,
-				// a SERVFAIL, or for a server with no zone a REFUSED or
-				// NOTAUTH too, confirms what that schedule's backoff says,
-				// like a probe that fails, and must not lengthen it. With
-				// no zone the schedule is the server backoff's: the answer
-				// is not booked, and tryServer left that backoff as it was
-				// (probeAnswerKeepsBackoff). With a zone it is the zone's:
-				// not booked while the zone's backoff holds the endpoint.
-				// When only the server backoff held it, which tryServer
-				// cleared, the server having answered, the SERVFAIL is
-				// booked on the zone, as any is, and the zone's next probe
-				// of the endpoint waits backoffProbeHold, as after any
-				// probe. Unbooked, nothing held the endpoint back for the
-				// zone, and its next query went out as ordinary traffic.
-				// Kept, the server backoff held back the other zones the
-				// server answers for. Lameness is booked: it takes the
-				// endpoint out of probing.
+				// (orBackoffProbe) for a server with no zone is not booked
+				// when it is on the ordinary schedule, a REFUSED, NOTAUTH
+				// or SERVFAIL: like a probe that fails, it confirms what
+				// the server backoff says and must not lengthen it. Nor did
+				// tryServer clear that backoff (probeAnswerKeepsBackoff).
+				// With a zone such an answer, a SERVFAIL, was handled
+				// above. Lameness is booked: it takes the endpoint out of
+				// probing.
 				if ep.backoffProbe && !cache.RcodeIsLame(uint8(rcode), zone != nil) {
-					if zone == nil || zone.EndpointBackoffAt(ep.addr, ep.keyPort, wireTransport, time.Now()).Held {
-						if imr.Debug {
-							lg.Printf("IterativeDNSQuery: %s from %s@%s answered a probe in backoff; not booked", dns.RcodeToString[rcode], addr, nsname)
-						}
-						continue
-					}
 					if imr.Debug {
-						lg.Printf("IterativeDNSQuery: %s from %s@%s answered a probe of its server backoff; booked on zone %q", dns.RcodeToString[rcode], addr, nsname, zoneName)
+						lg.Printf("IterativeDNSQuery: %s from %s@%s answered a probe in backoff; not booked", dns.RcodeToString[rcode], addr, nsname)
 					}
-					zone.RecordZoneEndpointFailureForRcode(ep.addr, ep.keyPort, wireTransport, uint8(rcode), imr.Debug)
-					zone.ClaimEndpointBackoffProbe(ep.addr, ep.keyPort, wireTransport, time.Now(), backoffProbeHold)
 					continue
 				}
 				if zone != nil {
