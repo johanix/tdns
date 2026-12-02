@@ -534,6 +534,12 @@ func TestAProbeAnsweredServfailForOneZoneLeavesTheServerToAnother(t *testing.T) 
 // before askServers handles the response.
 func onceOnServfail(t *testing.T, qname string, fn func()) {
 	t.Helper()
+	onceOnRcode(t, qname, dns.RcodeServerFailure, fn)
+}
+
+// onceOnRcode is onceOnServfail for the first answer for qname with rcode.
+func onceOnRcode(t *testing.T, qname string, want int, fn func()) {
+	t.Helper()
 	globalImrResponseHooksMutex.Lock()
 	saved := globalImrResponseHooks
 	globalImrResponseHooksMutex.Unlock()
@@ -544,7 +550,7 @@ func onceOnServfail(t *testing.T, qname string, fn func()) {
 	})
 	var hooked atomic.Bool
 	if err := RegisterResponseHook(func(_ context.Context, q string, _ uint16, _, _ string, _ core.Transport, _ *dns.Msg, rcode int) {
-		if q == qname && rcode == dns.RcodeServerFailure && hooked.CompareAndSwap(false, true) {
+		if q == qname && rcode == want && hooked.CompareAndSwap(false, true) {
 			fn()
 		}
 	}); err != nil {
@@ -803,6 +809,89 @@ func TestAMinimisationStepsProbeAnsweredServfailIsNotBookedOnTheZone(t *testing.
 	}
 	if !srv.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
 		t.Error("the server answered, and is still in server backoff")
+	}
+}
+
+// With QNAME minimisation on, the zone's backoff holds its only endpoint.
+// The minimisation step is the probe, and the server answers it SERVFAIL.
+// The step's claim is given back before the response hooks run: a query for
+// the same zone right after the step's answer, here from a response hook,
+// claims the probe, and is sent and answered. Given back after the hooks,
+// the step's claim held the endpoint while they ran, and that query sent
+// nothing.
+func TestAMinimisationStepsProbeAnsweredGivesItsClaimBackBeforeTheHooks(t *testing.T) {
+	probeBackoffPolicy(t)
+	var asked, askedOrig atomic.Int32
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, qminProbeDouble(t, dns.RcodeServerFailure, &asked, &askedOrig))
+	imr, _ := probeImr(t, port, "ns.probe.test.")
+	imr.Options[OptQnameMinimisation] = "true"
+	zone := probeZoneOf(t, imr)
+	zone.RecordZoneEndpointFailureForRcode("127.0.0.1", 0, core.TransportDo53, dns.RcodeServerFailure, false)
+
+	betweenRan := false
+	var betweenRRset *core.RRset
+	var betweenErr error
+	onceOnServfail(t, "b.probe.test.", func() {
+		betweenRRset, _, _, _, betweenErr = imr.IterativeDNSQuery(context.Background(), qminQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+		betweenRan = true
+	})
+	rrset, _, _, _, err := imr.IterativeDNSQuery(context.Background(), qminQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+	if !betweenRan {
+		t.Fatal("setup: the response hook sent no query")
+	}
+	if betweenErr != nil || betweenRRset == nil || len(betweenRRset.RRs) != 1 {
+		t.Errorf("the query right after the step's answer: %v, %v; want it sent and answered", betweenRRset, betweenErr)
+	}
+	if err != nil || rrset == nil || len(rrset.RRs) != 1 {
+		t.Errorf("IterativeDNSQuery: %v, %v; want the original question sent and answered", rrset, err)
+	}
+	if askedOrig.Load() != 2 {
+		t.Errorf("the original question was asked %d times, want twice: once for each query", askedOrig.Load())
+	}
+}
+
+// The zone's backoff holds its only endpoint, for an earlier SERVFAIL, and
+// the probe is answered. The zone's backoff is cleared before the response
+// hooks run: a query for another name in the zone right after the answer,
+// here from a response hook, is sent and answered. Cleared after the hooks,
+// the zone's backoff held the endpoint, with its probe claimed, while they
+// ran, and that query sent nothing, though the server had answered.
+func TestAProbeAnsweredForAZoneLeavesTheZoneToTheNextQueryAtOnce(t *testing.T) {
+	probeBackoffPolicy(t)
+	const otherQname = "other.probe.test."
+	var asked atomic.Int32
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+		asked.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Authoritative = true
+		m.Answer = append(m.Answer, mustRR(t, r.Question[0].Name+" 300 IN A 192.0.2.83"))
+		_ = w.WriteMsg(m)
+	})
+	imr, _ := probeImr(t, port, "ns.probe.test.")
+	zone := probeZoneOf(t, imr)
+	zone.RecordZoneEndpointFailureForRcode("127.0.0.1", 0, core.TransportDo53, dns.RcodeServerFailure, false)
+
+	betweenRan := false
+	var betweenRRset *core.RRset
+	var betweenErr error
+	onceOnRcode(t, probeQname, dns.RcodeSuccess, func() {
+		betweenRRset, _, _, _, betweenErr = imr.IterativeDNSQuery(context.Background(), otherQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+		betweenRan = true
+	})
+	rrset, _, _, _, err := imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+	if err != nil || rrset == nil || len(rrset.RRs) != 1 {
+		t.Fatalf("IterativeDNSQuery: %v, %v; want the probe sent and answered", rrset, err)
+	}
+	if !betweenRan {
+		t.Fatal("setup: the response hook sent no query")
+	}
+	if betweenErr != nil || betweenRRset == nil || len(betweenRRset.RRs) != 1 || asked.Load() != 2 {
+		t.Errorf("the query for %s right after the probe's answer: %v, %v (the server asked %d times); want it sent once, and answered",
+			otherQname, betweenRRset, betweenErr, asked.Load())
+	}
+	if !zone.IsZoneEndpointAvailable("127.0.0.1", 0, core.TransportDo53) {
+		t.Error("the server answered the probe, and the zone still holds it back")
 	}
 }
 

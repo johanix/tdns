@@ -214,18 +214,16 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 			switch rcode {
 			case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeServerFailure, dns.RcodeNotImplemented:
 				// A minimisation step (bookLameness false) books nothing, as
-				// it books no refusal: the original question does. Nor does
+				// it books no refusal: the original question does. Nor did
 				// its probe of an endpoint in backoff (orBackoffProbe) keep
-				// its claim once answered with any of these rcodes
-				// (backoffClaim.releaseAnswered): the step's question is not
-				// the client's, and the original question, sent next, is the
-				// probe to send. Kept, the step's claim held the endpoint, and
-				// the original question was not sent at all, though the
+				// its claim once answered with any of these rcodes: tryServer
+				// gave it back (backoffClaim.releaseAnswered), before the
+				// response hooks ran. The step's question is not the
+				// client's, and the original question, sent next, is the
+				// probe to send. Kept, the step's claim held the endpoint,
+				// and the original question was not sent at all, though the
 				// server would have answered it.
 				if !bookLameness {
-					if ep.backoffProbe {
-						tuple.backoffProbe.releaseAnswered()
-					}
 					continue
 				}
 				// A SERVFAIL that answers a probe for a zone was booked by
@@ -279,11 +277,16 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				}
 				continue
 			case dns.RcodeSuccess:
-				if zone != nil {
+				// An answer to a probe of an endpoint in backoff cleared
+				// the zone's backoff in tryServer, before the response
+				// hooks ran: cleared only here, the zone held the
+				// endpoint, with its probe claimed, while they ran. So
+				// did any other answer to a probe (default).
+				if zone != nil && !ep.backoffProbe {
 					zone.RecordZoneEndpointSuccess(ep.addr, ep.keyPort, wireTransport)
 				}
 			default:
-				if zone != nil {
+				if zone != nil && !ep.backoffProbe {
 					zone.RecordZoneEndpointSuccess(ep.addr, ep.keyPort, wireTransport)
 				}
 			}
