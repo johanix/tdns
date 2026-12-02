@@ -263,7 +263,8 @@ func TestAZoneHeldBogusForADSLapsesWithTheDSEntry(t *testing.T) {
 	}
 
 	writeFaketime(t, path, start.Add(DefaultBogusTTL/2*time.Second))
-	dsExpires := time.Now().Add(Until(c.Expiration)) // in elapsed time
+	left := Until(c.Expiration)       // what the DS entry has left at validation
+	dsExpires := time.Now().Add(left) // in elapsed time
 	if got, _ := rrcache.ValidateRRset(context.Background(), kid.www.Clone()); got != ValidationStateBogus || dsQuestions != 0 {
 		t.Fatalf("kid's signed www: %s after %d DS question(s), want bogus after none", ValidationStateToString[got], dsQuestions)
 	}
@@ -277,6 +278,11 @@ func TestAZoneHeldBogusForADSLapsesWithTheDSEntry(t *testing.T) {
 	if until.IsZero() || until.After(dsExpires.Add(time.Second)) || until.Sub(since) > bogusLifetime()-10*time.Second {
 		t.Fatalf("%s is held bogus for %v (until %v); want no later than its DS entry expires, %v: held bogus-ttl from the read",
 			secKid, until.Sub(since), until, dsExpires)
+	}
+	// Nor much shorter: a hold that ran out at once would read as no state
+	// on the next question, and every assertion above would still hold.
+	if hold := until.Sub(since); hold < left-2*time.Second {
+		t.Fatalf("%s is held bogus for %v; want about what its DS entry had left at validation, %v", secKid, hold, left)
 	}
 	// Its hold run out, kid reads as not known.
 	z.mu.Lock()
