@@ -284,6 +284,32 @@ func (rrcache *RRsetCacheT) evictOldestRRset() {
 		if rrcache.Debug {
 			rrcache.Logger.Printf("RRsetCache: evicted oldest entry %s (expired %v) to stay within %d limit", oldestKey, oldestTime, rrsetCacheMaxEntries)
 		}
+		if zone, ok := strings.CutSuffix(oldestKey, fmt.Sprintf("::%d", dns.TypeNS)); ok {
+			rrcache.forgetServerMapWithoutNS(zone)
+		}
+	}
+}
+
+// forgetServerMapWithoutNS drops zone's server map once the zone's NS RRset
+// has been evicted, as Get drops it once the RRset is found expired. Left
+// behind, the map outlived the RRset for good: nothing looks the zone's NS
+// RRset up again to find it gone. And the servers it lists stayed in
+// AuthServerMap with it, which never evicts a server a zone lists
+// (authserver_slots.go). A stub's map is configuration and stays
+// (keepsServerMap), and so does the root's, as a flush keeps it (FlushAll);
+// so does a map stored for an NS RRset cached since the eviction.
+func (rrcache *RRsetCacheT) forgetServerMapWithoutNS(zone string) {
+	if core.CanonicalizeName(zone) == "." {
+		return
+	}
+	rrcache.serverMapMu.Lock()
+	defer rrcache.serverMapMu.Unlock()
+	if rrcache.keepsServerMap(zone) || rrcache.RRsets.Has(rrsetKey(zone, dns.TypeNS)) {
+		return
+	}
+	rrcache.ServerMap.Remove(zone)
+	if rrcache.Debug {
+		rrcache.Logger.Printf("RRsetCache: removed ServerMap entry for zone %s with its evicted NS RRset", zone)
 	}
 }
 
