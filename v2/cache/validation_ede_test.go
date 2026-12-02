@@ -487,7 +487,8 @@ func TestADenialWithAnUnsignedNSECSaysRRSIGsMissing(t *testing.T) {
 // asked for or a CNAME, disproves the denial, and that is why the denial is
 // Bogus: DNSSEC Bogus, with that NSEC named. It was Bogus with no code, and
 // beside an unrelated unsigned NSEC of the zone with EDE 10, RRSIGs
-// Missing, for a record whose signature would change nothing.
+// Missing, for a record whose signature would change nothing. The server's
+// answer fails, and the error says so.
 func TestADenialThatASignedNSECDisprovesSaysSo(t *testing.T) {
 	const qname = "a." + secZone
 	lists := func(types string) string { return qname + " 300 IN NSEC c." + secZone + " " + types + " RRSIG NSEC" }
@@ -509,10 +510,15 @@ func TestADenialThatASignedNSECDisprovesSaysSo(t *testing.T) {
 				if withStray {
 					auth = append(auth, unsigned(rrFrom(t, stray)))
 				}
-				v, _ := rrcache.ValidateDenial(context.Background(), qname, dns.TypeA, c.rcode, auth)
+				v, err := rrcache.ValidateDenial(context.Background(), qname, dns.TypeA, c.rcode, auth)
 				if v.State != ValidationStateBogus || v.EDECode != dns.ExtendedErrorCodeDNSBogus || !strings.Contains(v.EDEText, "the NSEC at "+qname) {
 					t.Errorf("%s, EDE %d (%q); want bogus, EDE 6, naming the NSEC at %s",
 						ValidationStateToString[v.State], v.EDECode, v.EDEText, qname)
+				}
+				// The server's answer fails: the error has the next server
+				// asked (handleNegative).
+				if err == nil {
+					t.Errorf("no error with the disproved denial; want one")
 				}
 			})
 		}

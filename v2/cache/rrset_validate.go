@@ -1101,6 +1101,10 @@ type DenialVerdict struct {
 	// keys, where it asks the next server after a denial whose own records
 	// fail.
 	SignerKeysBogus bool
+	// disproved is set on a Bogus denial that a record which validated
+	// disproves (disproved): the server's answer fails, and ValidateDenial
+	// returns it with an error.
+	disproved bool
 }
 
 // ValidateNegativeResponse is ValidateDenial without the EDE.
@@ -1116,11 +1120,14 @@ func (rrcache *RRsetCacheT) ValidateNegativeResponse(ctx context.Context, qname 
 // The SOA names the zone that denies. Every signed RRset must validate, and
 // only that zone's own records that validate Secure, with its signatures,
 // prove anything: an NSEC proof (RFC 4035 section 5.4, RFC 9824), or an NSEC3
-// proof (RFC 5155 section 8; nsec3.go). A signed denial with none is Bogus.
-// An NSEC3 proof through an Opt-Out span is Insecure (section 9.2), and so is
-// one that needs records over the iteration limit, with EDE 27 (RFC 9276). A
-// denial with no signatures, or with records from a zone held Insecure, is
-// judged by what the resolver knows of its zone (unsignedDenialState).
+// proof (RFC 5155 section 8; nsec3.go). A signed denial with no proof, or
+// one that its own records disprove, is Bogus with an error: the server's
+// answer fails, and the caller asks another server (handleNegative). One
+// whose proof falls short is Bogus. An NSEC3 proof through an Opt-Out span
+// is Insecure (section 9.2), and so is one that needs records over the
+// iteration limit, with EDE 27 (RFC 9276). A denial with no signatures, or
+// with records from a zone held Insecure, is judged by what the resolver
+// knows of its zone (unsignedDenialState).
 func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qtype uint16, rcode uint8,
 	negAuthority []*core.RRset) (DenialVerdict, error) {
 	if len(negAuthority) == 0 {
@@ -1240,7 +1247,17 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 			logf = rrcache.DebugLog().Printf
 		}
 		v := proveDenial(qname, qtype, rcode, zoneName, nsecs, nsec3s, logf)
-		if v.State == ValidationStateBogus && v.EDECode == 0 {
+		switch {
+		case v.disproved:
+			// A record that validated Secure disproves the denial: the
+			// server's answer fails, as one whose signatures fail does, and
+			// another server may send what is there. The error keeps
+			// handleNegative from caching it, so the next server is asked.
+			// A proof that only falls short is taken, Bogus, and served to
+			// a client that sets CD to validate for itself.
+			return v, fmt.Errorf("the denial of %s %s from %s is disproved: %s",
+				qname, dns.TypeToString[qtype], zoneName, v.EDEText)
+		case v.State == ValidationStateBogus && v.EDECode == 0:
 			v.setMissingRRSIG(unsignedProof, qname, qtype, zoneName)
 		}
 		return v, nil
@@ -1433,13 +1450,14 @@ func proveDenial(qname string, qtype uint16, rcode uint8, zoneName string, nsecs
 
 // disproved is the verdict on a denial that a record which validated
 // disproves: an NSEC at qname that shows qname exists, or holds qtype or a
-// CNAME. Bogus, DNSSEC Bogus with the text format makes, logged with logf.
-// The reason is that record: a signature missing from another NSEC of the
-// zone would change nothing, and is not given as why (setMissingRRSIG).
+// CNAME. Bogus, DNSSEC Bogus with the text format makes, logged with logf,
+// and marked so (DenialVerdict.disproved). The reason is that record: a
+// signature missing from another NSEC of the zone would change nothing, and
+// is not given as why (setMissingRRSIG).
 func disproved(logf func(format string, args ...any), rcode uint8, format string, args ...any) DenialVerdict {
 	text := fmt.Sprintf(format, args...)
 	logf("ValidateDenial: %s", text)
-	return DenialVerdict{State: ValidationStateBogus, Rcode: rcode, EDECode: dns.ExtendedErrorCodeDNSBogus, EDEText: text}
+	return DenialVerdict{State: ValidationStateBogus, Rcode: rcode, EDECode: dns.ExtendedErrorCodeDNSBogus, EDEText: text, disproved: true}
 }
 
 // NSEC3WildcardProof reports what the NSEC3 RRsets in authority prove about an

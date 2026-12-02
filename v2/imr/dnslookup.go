@@ -4113,9 +4113,9 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 				imr.lgDns().Debug("handleNegative: the denial's signer's keys do not validate; caching it bogus",
 					"qname", qname, "qtype", dns.TypeToString[qtype], "ede", verdict.EDECode, "err", err)
 			default:
-				// A denial whose own records fail is not taken, and the next
-				// server is asked. When none is left, the SERVFAIL says why
-				// (noteBogusDenial).
+				// A denial whose own records fail, or disprove it, is not
+				// taken, and the next server is asked. When none is left, the
+				// SERVFAIL says why (noteBogusDenial).
 				imr.lgDns().Error("handleNegative: failed to validate negative response", "response", err)
 				if vstate == cache.ValidationStateBogus {
 					noteBogusDenial(ctx, qname, qtype, verdict)

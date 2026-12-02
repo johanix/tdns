@@ -333,6 +333,77 @@ func TestADenialThroughKeysThatFailIsServedToACDClientAfterItsSOA(t *testing.T) 
 	}
 }
 
+// THE DEFECT. A server's signed NSEC at the name lists the type asked for,
+// and so disproves the NODATA it came with. The denial was Bogus without an
+// error, cached so, and no other server was asked: the name was SERVFAIL for
+// as long as the entry lived, whatever the other servers sent. It is not
+// taken now, as a denial whose signatures fail is not: the next server is
+// asked, and its denial, which validates, is the answer. When every server
+// sends a denial that is disproved, nothing is cached, and the SERVFAIL
+// says why.
+func TestADenialItsOwnSignedNSECDisprovesIsNotTaken(t *testing.T) {
+	const name = "a." + fwdSecKid
+	parent, ksk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecKid)
+	soa := fwdSecRR(t, fwdSecKid+" 300 IN SOA ns."+fwdSecKid+" h."+fwdSecKid+" 1 7200 1800 604800 300")
+	nodata := func(types string) []dns.RR {
+		nsec := fwdSecRR(t, name+" 300 IN NSEC zzz."+fwdSecKid+" "+types+" RRSIG NSEC")
+		return append(ksk.sign(t, dns.Copy(soa)), ksk.sign(t, nsec)...)
+	}
+	answers := func(denial []dns.RR) map[string]*dns.Msg {
+		return map[string]*dns.Msg{
+			name + " A":              {Ns: denial},
+			fwdSecKid + " DNSKEY":    {Answer: ksk.sign(t, dns.Copy(ksk.dnskey))},
+			fwdSecKid + " DS":        {Answer: parent.sign(t, ksk.dnskey.ToDS(dns.SHA256))},
+			fwdSecParent + " DNSKEY": {Answer: parent.sign(t, dns.Copy(parent.dnskey))},
+		}
+	}
+	cases := []struct {
+		name   string
+		second []dns.RR // what the second server sends; the first sends nodata("A")
+		rcode  int
+	}{
+		{"the other server's denial validates", nodata("TXT"), dns.RcodeSuccess},
+		{"every server's denial is disproved", nodata("A"), dns.RcodeServerFailure},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			logs := []*upstreamLog{{}, {}}
+			addr1, port1 := startLoggedSignedForwardUpstream(t, answers(nodata("A")), logs[0])
+			addr2, port2 := startLoggedSignedForwardUpstream(t, answers(c.second), logs[1])
+			imr := newForwardTestImr(t, []ForwardConf{{Zone: ".", Upstreams: []UpstreamConf{{Addr: addr1, Port: port1}, {Addr: addr2, Port: port2}}}})
+			if err := imr.Cache.PrimeFromHintsOnly(""); err != nil {
+				t.Fatalf("PrimeFromHintsOnly: %v", err)
+			}
+			imr.Cache.DnskeyCache = cache.NewDnskeyCache() // not the process-wide one
+			imr.Cache.AddTrustAnchorKey(fwdSecParent, parent.dnskey)
+			imr.Cache.ZoneMap.Set(fwdSecParent, &cache.Zone{ZoneName: fwdSecParent, State: cache.ValidationStateSecure})
+
+			m := askKid(t, imr, name, dns.TypeA)
+			asked := []int{len(logs[0].find(name, dns.TypeA)), len(logs[1].find(name, dns.TypeA))}
+			cached := imr.Cache.Get(name, dns.TypeA)
+			if c.rcode == dns.RcodeSuccess {
+				if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 || !m.AuthenticatedData {
+					t.Errorf("rcode %s, %d answer RRs, AD %v, EDE %d; want the second server's NODATA, AD set. Asked %v",
+						dns.RcodeToString[m.Rcode], len(m.Answer), m.AuthenticatedData, edeOf(m), asked)
+				}
+				if cached == nil || cached.State != cache.ValidationStateSecure {
+					t.Errorf("cached %+v; want the second server's denial, secure", cached)
+				}
+				return
+			}
+			if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus {
+				t.Errorf("rcode %s, EDE %d; want SERVFAIL, EDE 6", dns.RcodeToString[m.Rcode], edeOf(m))
+			}
+			if asked[0] == 0 || asked[1] == 0 {
+				t.Errorf("%s A asked of the servers %v times; want each asked", name, asked)
+			}
+			if cached != nil {
+				t.Errorf("the denial each server disproves is cached %+v; want it not taken", cached)
+			}
+		})
+	}
+}
+
 // A denial cached Bogus because its signer's keys fail is stored saying so
 // (CachedRRset.SignerKeysBogus): when it is taken, and when a denial held
 // Indeterminate is validated again as it is served (revalidateDenial), on
