@@ -23,7 +23,8 @@ import (
 // used, since startup or the last reset. They answer "which transports do my
 // clients use?" -- and, for one client, "is it really talking to me over DoT?".
 //
-// Off by default (imrengine.client-stats.enabled): the counters record client
+// Off by default (imrengine.client-stats.enabled), holding at most
+// imrengine.tuning.client-stats-slots clients (default 128): the counters record client
 // addresses, which a production resolver should not do unasked. When off,
 // nothing on the query path changes at all: the listeners get the handler they
 // always had. When on, each listener's handler is wrapped once, at setup, by a
@@ -33,9 +34,6 @@ import (
 //
 // No query names and no answers are recorded. The embedded resolver's loopback
 // debug window (listeners.imr-debug-address) is not counted.
-
-// DefaultImrClientStatsMax is imrengine.client-stats.max-clients when unset.
-const DefaultImrClientStatsMax = 4096
 
 // clientTransport is one of the five ways a client reaches the resolver.
 type clientTransport int
@@ -80,7 +78,7 @@ type ImrClientStats struct {
 
 func newImrClientStats(max int) *ImrClientStats {
 	if max <= 0 {
-		max = DefaultImrClientStatsMax
+		max = DefaultImrClientStatsSlots
 	}
 	return &ImrClientStats{
 		max:     max,

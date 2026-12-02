@@ -128,9 +128,6 @@ func TestNewRRsetCache(t *testing.T) {
 	if rrcache.RRsets == nil {
 		t.Fatal("RRsetCache.RRsets is nil")
 	}
-	if rrcache.Servers == nil {
-		t.Fatal("RRsetCache.Servers is nil")
-	}
 	if rrcache.ServerMap == nil {
 		t.Fatal("RRsetCache.ServerMap is nil")
 	}
@@ -233,8 +230,8 @@ func TestNewAuthServer(t *testing.T) {
 	if as.Name != "ns.example.com." {
 		t.Errorf("NewAuthServer() returned wrong name: got %s, want ns.example.com.", as.Name)
 	}
-	if len(as.Alpn) == 0 || as.Alpn[0] != "do53" {
-		t.Errorf("NewAuthServer() should default to do53, got %v", as.Alpn)
+	if alpn := as.GetAlpn(); len(alpn) == 0 || alpn[0] != "do53" {
+		t.Errorf("NewAuthServer() should default to do53, got %v", alpn)
 	}
 	if as.Src != "unknown" {
 		t.Errorf("NewAuthServer() should default Src to 'unknown', got %s", as.Src)

@@ -39,8 +39,12 @@ func newZoneKey(t *testing.T, rrcache *RRsetCacheT, zone string, trustAnchor boo
 	if err != nil {
 		t.Fatal(err)
 	}
-	rrcache.DnskeyCache.Set(zone, k.KeyTag(), &CachedDnskeyRRset{Name: zone, Keyid: k.KeyTag(), TrustAnchor: trustAnchor,
-		State: ValidationStateSecure, Dnskey: *k, Expiration: time.Now().Add(time.Hour)})
+	if trustAnchor {
+		rrcache.AddTrustAnchorKey(zone, k)
+	} else {
+		rrcache.DnskeyCache.Set(zone, k.KeyTag(), &CachedDnskeyRRset{Name: zone, Keyid: k.KeyTag(),
+			State: ValidationStateSecure, Dnskey: *k, Expiration: time.Now().Add(time.Hour)})
+	}
 	return &zoneKey{zone: zone, key: k, priv: p.(crypto.Signer)}
 }
 
@@ -83,7 +87,7 @@ func secCache(t *testing.T) (*RRsetCacheT, *zoneKey) {
 // handleNegative does: validated, with its proof beside it.
 func seedDSDenial(t *testing.T, rrcache *RRsetCacheT, name string, auth ...*core.RRset) {
 	t.Helper()
-	state, rcode, _ := rrcache.ValidateNegativeResponse(context.Background(), name, dns.TypeDS, dns.RcodeSuccess, auth, nil)
+	state, rcode, _ := rrcache.ValidateNegativeResponse(context.Background(), name, dns.TypeDS, dns.RcodeSuccess, auth)
 	cctx := ContextNoErrNoAns
 	if rcode == dns.RcodeNameError {
 		cctx = ContextNXDOMAIN
@@ -95,14 +99,17 @@ func seedDSDenial(t *testing.T, rrcache *RRsetCacheT, name string, auth ...*core
 // fetchCounter is a fetcher that gets no answer, and counts the questions.
 type fetchCounter struct{ n int }
 
-func (f *fetchCounter) fetch(context.Context, string, uint16, map[string]*AuthServer) (*core.RRset, error) {
+func (f *fetchCounter) fetch(context.Context, string, uint16) (*core.RRset, error) {
 	f.n++
 	return nil, errors.New("no answer")
 }
 
-func validateUnsigned(t *testing.T, rrcache *RRsetCacheT, rr string, fetcher RRsetFetcher) ValidationState {
+func validateUnsigned(t *testing.T, rrcache *RRsetCacheT, rr string, fetcher fetchFunc) ValidationState {
 	t.Helper()
-	state, err := rrcache.ValidateRRset(context.Background(), unsigned(rrFrom(t, rr)), fetcher)
+	if fetcher != nil {
+		withFetch(rrcache, fetcher)
+	}
+	state, err := rrcache.ValidateRRset(context.Background(), unsigned(rrFrom(t, rr)))
 	if err != nil {
 		t.Fatalf("ValidateRRset(%s): %v", rr, err)
 	}
@@ -154,6 +161,27 @@ func TestUnsignedDataBelowAProvenInsecureDelegationIsInsecure(t *testing.T) {
 	f := &fetchCounter{}
 	if state := validateUnsigned(t, rrcache, "mail."+secKid+" 300 IN A 192.0.2.3", f.fetch); state != ValidationStateInsecure || f.n != 0 {
 		t.Errorf("state %s after %d DS question(s), want insecure after none", ValidationStateToString[state], f.n)
+	}
+}
+
+// The same proof, fetched for the question, with an SOA of TTL 0.
+// delegationEvidence read the denial the fetch had cached with Get, which
+// drops an entry stored already expired, and found no answer: the data was
+// Bogus.
+func TestUnsignedDataBelowAFetchedInsecureDelegationWithTTL0IsInsecure(t *testing.T) {
+	rrcache, k := secCache(t)
+	var n int
+	fetch := aMomentLater(forwardedDSFetcher(t, rrcache, newKidZone(t),
+		[]*core.RRset{k.sign(t, soaTTL0For(t, secZone)), kidInsecureNSEC(t, k)}, &n))
+
+	if state := validateUnsigned(t, rrcache, kidWWW+" 300 IN A 192.0.2.2", fetch); state != ValidationStateInsecure {
+		t.Fatalf("state %s, want insecure", ValidationStateToString[state])
+	}
+	if n != 1 {
+		t.Errorf("%d DS question(s), want 1", n)
+	}
+	if z, ok := rrcache.ZoneMap.Get(secKid); !ok || z.GetState() != ValidationStateInsecure {
+		t.Fatalf("the proven insecure delegation %s is not in ZoneMap as insecure", secKid)
 	}
 }
 
@@ -243,7 +271,7 @@ func TestNoAnswerToTheDSQuestionIsBogus(t *testing.T) {
 // servers are the operator's, and the public tree does not speak for it.
 func TestAConfiguredZoneBelowASecureZoneIsInsecure(t *testing.T) {
 	rrcache, _ := secCache(t)
-	rrcache.ConfiguredZone = func(name string) bool { return core.EqualNames(name, secKid) }
+	withConfiguredZone(rrcache, secKid)
 	f := &fetchCounter{}
 	if state := validateUnsigned(t, rrcache, kidWWW+" 300 IN A 192.0.2.2", f.fetch); state != ValidationStateInsecure {
 		t.Fatalf("state %s, want insecure", ValidationStateToString[state])
@@ -319,9 +347,12 @@ func TestUnsignedDataOutsideASecureZoneIsUnchanged(t *testing.T) {
 
 // validateDenial validates a denial of qname and qtype whose authority section
 // is auth.
-func validateDenial(t *testing.T, rrcache *RRsetCacheT, qname string, qtype uint16, fetcher RRsetFetcher, auth ...*core.RRset) ValidationState {
+func validateDenial(t *testing.T, rrcache *RRsetCacheT, qname string, qtype uint16, fetcher fetchFunc, auth ...*core.RRset) ValidationState {
 	t.Helper()
-	state, _, err := rrcache.ValidateNegativeResponse(context.Background(), qname, qtype, dns.RcodeNameError, auth, fetcher)
+	if fetcher != nil {
+		withFetch(rrcache, fetcher)
+	}
+	state, _, err := rrcache.ValidateNegativeResponse(context.Background(), qname, qtype, dns.RcodeNameError, auth)
 	if err != nil {
 		t.Fatalf("ValidateNegativeResponse(%s %s): %v", qname, dns.TypeToString[qtype], err)
 	}
@@ -369,11 +400,12 @@ func TestAStrippedDenialBelowASecureZoneIsBogus(t *testing.T) {
 				rrcache, k := secCache(t)
 				ds.setup(t, rrcache, k)
 				f := &dsQuestionCounter{}
+				withFetch(rrcache, f.fetch)
 				// A signature the validator refuses outright -- one naming a zone
 				// that does not hold kid (secureHolderBelow) -- comes back Bogus
 				// with an error, and handleNegative caches nothing: the verdict is
 				// what counts here.
-				state, _, _ := rrcache.ValidateNegativeResponse(context.Background(), d.qname, d.qtype, dns.RcodeNameError, d.auth(t, rrcache), f.fetch)
+				state, _, _ := rrcache.ValidateNegativeResponse(context.Background(), d.qname, d.qtype, dns.RcodeNameError, d.auth(t, rrcache))
 				if state != ValidationStateBogus {
 					t.Errorf("state %s, want bogus", ValidationStateToString[state])
 				}
@@ -440,7 +472,7 @@ func TestAnUnsignedDenialOutsideASecureZoneIsInsecure(t *testing.T) {
 		}},
 		{"configured zone below a secure zone", func(t *testing.T) *RRsetCacheT {
 			rrcache, _ := secCache(t)
-			rrcache.ConfiguredZone = func(name string) bool { return core.EqualNames(name, secKid) }
+			withConfiguredZone(rrcache, secKid)
 			return rrcache
 		}},
 	}

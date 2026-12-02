@@ -13,6 +13,7 @@ package core
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -165,5 +166,121 @@ func TestExchangeCtx_FallsBackForPlainClient(t *testing.T) {
 	cancel()
 	if _, _, err := ExchangeCtx(ctx, fake, mustQuery("fake.example."), "127.0.0.1", false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled from the fallback path, got %v", err)
+	}
+}
+
+// deadlineWithoutTimerCtx has a deadline and no timer: Err() stays nil after
+// the deadline has passed. It holds still the moment between a read timing
+// out at a context's deadline and the context's own timer marking it done.
+type deadlineWithoutTimerCtx struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c deadlineWithoutTimerCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+
+// TestExchangeContext_DeadlineEndedReportsTheDeadline: an exchange the
+// caller's deadline cut short says so, even when the read timed out before
+// the context's timer fired. Reported as a plain i/o timeout, it reads as a
+// server that failed, when the server was only given no more time.
+func TestExchangeContext_DeadlineEndedReportsTheDeadline(t *testing.T) {
+	port, cleanup := testServers(t, hangingHandler(500*time.Millisecond), nil)
+	defer cleanup()
+
+	c := NewDNSClient(TransportDo53, port, nil)
+	ctx := deadlineWithoutTimerCtx{context.Background(), time.Now().Add(100 * time.Millisecond)}
+	_, _, err := c.ExchangeContext(ctx, mustQuery("hang.example."), "127.0.0.1", false)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("an exchange the caller's deadline ended returned %v, want the deadline", err)
+	}
+}
+
+// TestExchangeContext_ClientTimeoutIsNotTheDeadline: the client's own
+// timeout, well inside the caller's deadline, is a server that did not answer
+// in time, and is not reported as the caller's context ending.
+func TestExchangeContext_ClientTimeoutIsNotTheDeadline(t *testing.T) {
+	port, cleanup := testServers(t, hangingHandler(500*time.Millisecond), nil)
+	defer cleanup()
+
+	c := NewDNSClient(TransportDo53, port, nil, WithTimeout(100*time.Millisecond), WithDisableFallback())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	_, _, err := c.ExchangeContext(ctx, mustQuery("hang.example."), "127.0.0.1", false)
+	if err == nil {
+		t.Fatal("exchange succeeded against a server that never replies")
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Errorf("the client's own timeout was reported as the caller's context ending: %v", err)
+	}
+}
+
+// expiringCtx is a context whose deadline arrives when expire is called:
+// until then it is an hour away, and from then on the context is done with
+// context.DeadlineExceeded. A test can put the deadline exactly between the
+// two legs of one exchange.
+type expiringCtx struct {
+	context.Context
+	mu       sync.Mutex
+	deadline time.Time
+	done     chan struct{}
+}
+
+func newExpiringCtx() *expiringCtx {
+	return &expiringCtx{Context: context.Background(), deadline: time.Now().Add(time.Hour), done: make(chan struct{})}
+}
+
+func (c *expiringCtx) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline, true
+}
+
+func (c *expiringCtx) Done() <-chan struct{} { return c.done }
+
+func (c *expiringCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *expiringCtx) expire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	select {
+	case <-c.done:
+	default:
+		c.deadline = time.Now()
+		close(c.done)
+	}
+}
+
+// TestExchangeContext_UDPTimeoutBeforeTheDeadlineIsTheServers: with the TCP
+// fallback on, a UDP leg that the client's own timeout ended while the caller
+// still waited is the server's failure, though the caller's deadline then cut
+// short the TCP leg after it. Reported as the deadline, a server that never
+// answers was never booked: with the default 5s client timeout inside an 8s
+// query budget, the deadline always ends that TCP leg.
+func TestExchangeContext_UDPTimeoutBeforeTheDeadlineIsTheServers(t *testing.T) {
+	ctx := newExpiringCtx()
+	tcp := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) { ctx.expire() })
+	port, cleanup := testServers(t, hangingHandler(500*time.Millisecond), tcp)
+	defer cleanup()
+
+	c := NewDNSClient(TransportDo53, port, nil, WithTimeout(100*time.Millisecond))
+	_, _, res, err := c.ExchangeContextWithResult(ctx, mustQuery("hang.example."), "127.0.0.1", false)
+	if err == nil {
+		t.Fatal("exchange succeeded against a server that never replies")
+	}
+	if ctx.Err() == nil {
+		t.Fatalf("the TCP fallback never reached the server: %v", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Errorf("a UDP timeout before the deadline was reported as the deadline: %v", err)
+	}
+	if !res.FailedBeforeCtxEnded {
+		t.Errorf("a UDP timeout before the deadline is not marked as the server's: %v", err)
 	}
 }

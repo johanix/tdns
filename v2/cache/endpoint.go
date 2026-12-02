@@ -65,8 +65,10 @@ func endpointsFromReceived(received *ReceivedSignal) map[core.Transport]Endpoint
 		f(&ep)
 		out[t] = ep
 	}
-	for t, p := range DialPorts(received.Ports) {
-		set(t, func(ep *Endpoint) { ep.Port = p })
+	for t, p := range received.Ports {
+		if p != 0 {
+			set(t, func(ep *Endpoint) { ep.Port = p })
+		}
 	}
 	for t, target := range received.Targets {
 		if target == "" || target == "." {
@@ -80,12 +82,7 @@ func endpointsFromReceived(received *ReceivedSignal) map[core.Transport]Endpoint
 // GetTransportEndpoint returns the endpoint the latest signal assigned to t;
 // the zero Endpoint, the default one, when it assigned none. Thread-safe.
 func (as *AuthServer) GetTransportEndpoint(t core.Transport) Endpoint {
-	if as == nil {
-		return Endpoint{}
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	return as.TransportEndpoints[t]
+	return as.Signal().Endpoints[t]
 }
 
 // SelfPort is the port t is dialed at on the server's own addresses: the
@@ -104,12 +101,7 @@ func (as *AuthServer) SelfPort(t core.Transport) uint16 {
 // GetTransportEndpoints returns a copy of the endpoints the latest signal
 // assigned. Thread-safe.
 func (as *AuthServer) GetTransportEndpoints() map[core.Transport]Endpoint {
-	if as == nil {
-		return nil
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	return copyMap(as.TransportEndpoints)
+	return copyMap(as.Signal().Endpoints)
 }
 
 // AllowsAddrFamily reports whether addr is of an address family the resolver

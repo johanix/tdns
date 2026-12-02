@@ -9,7 +9,9 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -19,6 +21,14 @@ import (
 
 func DnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, cert *tls.Certificate,
 	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) error {
+	_, err := dnsDoQEngine(ctx, conf, doqaddrs, ports, cert, ourDNSHandler)
+	return err
+}
+
+// dnsDoQEngine is DnsDoQEngine, returning the addresses its listeners bound
+// (the IMR's DDR answer lists them).
+func dnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, cert *tls.Certificate,
+	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) ([]netip.AddrPort, error) {
 
 	tlsConfig := &tls.Config{
 		MinVersion: tls.VersionTLS13,
@@ -31,6 +41,7 @@ func DnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, c
 		ports = []string{"853"}
 	}
 	var listeners []*quic.Listener
+	var bound []netip.AddrPort
 	for _, addr := range doqaddrs {
 		for _, port := range ports {
 			hostport := net.JoinHostPort(addr, port) // At the moment, we only support port 853
@@ -45,6 +56,9 @@ func DnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, c
 				continue
 			}
 			listeners = append(listeners, listener)
+			if ap, ok := listenerAddrPort(listener.Addr()); ok {
+				bound = append(bound, ap)
+			}
 
 			go func(l *quic.Listener, hp string) {
 				for {
@@ -64,7 +78,7 @@ func DnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, c
 	// Every listener failed, each with its own error recorded above: say so,
 	// rather than report a DoQ service that is not there.
 	if len(listeners) == 0 {
-		return fmt.Errorf("DnsDoQEngine: no DoQ listener could be set up on %v, ports %v", doqaddrs, ports)
+		return nil, fmt.Errorf("DnsDoQEngine: no DoQ listener could be set up on %v, ports %v", doqaddrs, ports)
 	}
 	go func() {
 		<-ctx.Done()
@@ -75,7 +89,7 @@ func DnsDoQEngine(ctx context.Context, conf *Config, doqaddrs, ports []string, c
 			}
 		}
 	}()
-	return nil
+	return bound, nil
 }
 
 func handleDoQConnection(ctx context.Context, conn *quic.Conn, dnsHandler func(w dns.ResponseWriter, r *dns.Msg)) {
@@ -168,9 +182,16 @@ func handleDoQStream(ctx context.Context, stream *quic.Stream, conn *quic.Conn, 
 	lgDns.Debug("DoQ: finished handling stream", "stream", stream.StreamID(), "remote", conn.RemoteAddr())
 }
 
+// doqReadStream is what readExactWithContext needs of a stream: a *quic.Stream,
+// or a scripted one in a test that has to control what a Read returns.
+type doqReadStream interface {
+	Read(p []byte) (int, error)
+	SetReadDeadline(t time.Time) error
+}
+
 // readExactWithContext reads exactly len(buf) bytes from the stream,
 // periodically setting a short read deadline to allow checking ctx.Done().
-func readExactWithContext(ctx context.Context, s *quic.Stream, buf []byte) error {
+func readExactWithContext(ctx context.Context, s doqReadStream, buf []byte) error {
 	const sliceReadDeadline = 200 * time.Millisecond
 	defer func() {
 		// clear any deadline
@@ -184,6 +205,13 @@ func readExactWithContext(ctx context.Context, s *quic.Stream, buf []byte) error
 		if n > 0 {
 			total += n
 		}
+		// A Read that returns the last bytes of the stream returns them
+		// together with io.EOF: the client's STREAM FIN (RFC 9250 4.2) arrives
+		// with, or before, the end of the query. The buffer is full, so the read
+		// has succeeded; returning the error would drop a complete query.
+		if total == len(buf) {
+			return nil
+		}
 		if err != nil {
 			// handle deadline expiry to check ctx.Done()
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -194,6 +222,11 @@ func readExactWithContext(ctx context.Context, s *quic.Stream, buf []byte) error
 					// continue reading
 					continue
 				}
+			}
+			// As io.ReadFull: a stream that ends after some of the bytes but
+			// before all of them is an unexpected end, not a clean one.
+			if err == io.EOF && total > 0 {
+				return io.ErrUnexpectedEOF
 			}
 			return err
 		}

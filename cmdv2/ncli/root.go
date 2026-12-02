@@ -35,14 +35,21 @@ var rootCmd = &cobra.Command{
 		// show-cmds (pure introspection of the in-memory command tree) and
 		// the cert PKI subtree (offline provisioning; cert init reads the
 		// server config via its own --serverconfig flag) do not need
-		// config or API. Neither does "config add|list": they read and edit
-		// the CLI config themselves, and "config add" is how it gets created.
+		// config or API. Neither does "config add|update|list": they read and
+		// edit the CLI config themselves, and "config add" is how it gets
+		// created.
 		if isRootKeysCommand(cmd) || cmd.Name() == "gen-docs" ||
 			cmd.Name() == cli.ShowCmdsName || isCertCommand(cmd) ||
 			cli.IsCliConfigCmd(cmd) {
 			return
 		}
-		initConfig()
+		// --daemon-config names the daemon (the client commands, config
+		// reload): on a host where root has no CLI config yet, they run
+		// without one.
+		if cli.NoCliConfigNeeded(cmd, cliConfigPath()) {
+			return
+		}
+		initConfig(cmd)
 		initApi()
 	},
 	// tdns-cli has no default action; with no subcommand it prints help.
@@ -78,7 +85,14 @@ func wireInstances() {
 	rootCmd.InitDefaultCompletionCmd()
 
 	cfgPath := cli.ConfigPathFromArgs(os.Args[1:])
-	for _, w := range cli.WireInstanceTrees(rootCmd, cli.EarlyApiServers(cfgPath)) {
+	warnings := cli.WireInstanceTrees(rootCmd, cli.EarlyApiServers(cfgPath))
+	// The CLI config commands (config add|update|list|check) report on the
+	// entries themselves, each problem once: the wiring's warnings would say
+	// it twice.
+	if c, _, err := rootCmd.Find(os.Args[1:]); err == nil && cli.IsCliConfigCmd(c) {
+		return
+	}
+	for _, w := range warnings {
 		fmt.Fprintf(os.Stderr, "tdns-ncli: %s\n", w)
 	}
 }
@@ -147,9 +161,9 @@ func init() {
 	// understands the role: key. Set before anything reads the default (the
 	// flag help below, ConfigPathFromArgs, initConfig).
 	cli.DefaultCliConfigFile = tdns.DefaultNcliCfgFile
-	// An https entry must verify the daemon (pins, a rootca, or rootca:
-	// insecure said out loud); tdns-cli keeps its old default of not checking.
-	cli.RequireServerVerification = true
+	// One "Error:" per error: cobra would print a command's error itself,
+	// and cobra.CheckErr in Execute prints it again.
+	rootCmd.SilenceErrors = true
 
 	// Config/API init moved to rootCmd.PersistentPreRun (skipped for root-level "keys")
 
@@ -157,13 +171,14 @@ func init() {
 	// auth-daemon concern (RFC 9432 catalog zones served by tdns-auth).
 	cli.AuthCmd.AddCommand(cli.CatalogCmd)
 
-	// "config add|list": maintain the CLI config's apiservers: list. Attached
-	// here, before wireInstances runs, so an instance named "config" is
-	// refused as the collision it is.
+	// "config add|update|list|check": maintain the CLI config's apiservers:
+	// list. Attached here, before wireInstances runs, so an instance named
+	// "config" is refused as the collision it is.
 	rootCmd.AddCommand(cli.NewCliConfigCmd())
 
 	// "client init": the operator's own certificate. And each daemon's
-	// "client ..." subtree, which edits that daemon's access file. Added to
+	// "client ..." subtree, which has the daemon change its access file
+	// (over its local socket). Added to
 	// the canonical trees here, not in the shared cli package, so tdns-cli and
 	// tdns-imr's own shell are unchanged; the instance trees get theirs from
 	// their factories.
@@ -188,14 +203,19 @@ func init() {
 		"reach daemons over TCP even where their local admin socket can be used")
 }
 
-// initConfig reads in config file and ENV variables if set.
-func initConfig() {
+// cliConfigPath is the CLI config this run reads: --config, else the
+// default.
+func cliConfigPath() string {
 	if cfgFile != "" {
-		// Use config file from the flag.
-		viper.SetConfigFile(cfgFile)
-	} else {
-		viper.SetConfigFile(cli.DefaultCliConfigFile)
+		return cfgFile
 	}
+	return cli.DefaultCliConfigFile
+}
+
+// initConfig reads in config file and ENV variables if set.
+func initConfig(cmd *cobra.Command) {
+	// The file the pre-run check looked at, so the two cannot differ.
+	viper.SetConfigFile(cliConfigPath())
 
 	viper.AutomaticEnv() // read in environment variables that match
 
@@ -208,13 +228,15 @@ func initConfig() {
 	} else {
 		if os.IsNotExist(err) {
 			// tdns-ncli's config is its own file, so on a host that has only
-			// ever run tdns-cli it does not exist yet. Say how to make it.
-			// With --config if one was given: the advice has to create the
-			// file that is missing, not the default.
-			log.Fatalf("No CLI config %s. Create it from the daemons' own configs with:\n    %s /etc/tdns/tdns-auth.yaml",
-				viper.ConfigFileUsed(), cli.ConfigAddHint(cfgFile))
+			// ever run tdns-cli it does not exist yet. Say how to make it,
+			// for the daemon the command is for, and with --config if one
+			// was given: the advice has to create the file that is missing.
+			// A refusal, not a log line.
+			fmt.Fprintf(os.Stderr, "Error: %s\n", cli.MissingCliConfig(cmd, cliConfigPath()))
+			os.Exit(1)
 		}
-		log.Fatalf("Could not load config %s: Error: %v", viper.ConfigFileUsed(), err)
+		fmt.Fprintf(os.Stderr, "Error: cannot load the CLI config %s: %v\n", viper.ConfigFileUsed(), err)
+		os.Exit(1)
 	}
 
 	// Expand any top-level "include:" directives. viper has no native
@@ -257,6 +279,7 @@ func initConfig() {
 	if err := viper.Unmarshal(&cconf); err != nil {
 		log.Fatalf("FATAL: viper.Unmarshal failed to parse config: %v", err)
 	}
+	cconf.File = cliConfigPath()
 }
 
 var cconf cli.CliConf

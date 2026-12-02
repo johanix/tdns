@@ -62,7 +62,7 @@ func TestProveWildcardAnswerAgrees(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			rrcache, k := secCache(t)
 			sets := c.authority(t, rrcache, k)
-			rState, rEDE := rrcache.WildcardAnswerProof(context.Background(), secZone, c.qname, labels, sets, nil)
+			rState, rEDE := rrcache.WildcardAnswerProof(context.Background(), secZone, c.qname, labels, sets)
 			nsecs, nsec3s := zoneRecords(t, rrcache, secZone, sets)
 			wState, wEDE := ProveWildcardAnswer(secZone, c.qname, labels, nsecs, nsec3s)
 			if wState != c.want || wEDE != c.ede {

@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"net/netip"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -22,16 +23,24 @@ import (
 // end passes false and never requests certificates.
 func DnsDoTEngine(ctx context.Context, conf *Config, dotaddrs, ports []string, cert *tls.Certificate,
 	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg), requestClientCert bool) error {
+	_, err := dnsDoTEngine(ctx, conf, dotaddrs, ports, cert, ourDNSHandler, requestClientCert)
+	return err
+}
+
+// dnsDoTEngine is DnsDoTEngine, returning the addresses its listeners bound
+// (the IMR's DDR answer lists them).
+func dnsDoTEngine(ctx context.Context, conf *Config, dotaddrs, ports []string, cert *tls.Certificate,
+	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg), requestClientCert bool) ([]netip.AddrPort, error) {
 
 	if cert == nil {
-		return fmt.Errorf("DnsDoTEngine:DoT certificate is not set")
+		return nil, fmt.Errorf("DnsDoTEngine:DoT certificate is not set")
 	}
 
 	lgDns.Info("DnsEngine: DoT addresses", "addrs", dotaddrs)
 
 	tlsConfig, err := ServerTLSConfigForDoT(conf, cert, requestClientCert)
 	if err != nil {
-		return fmt.Errorf("DnsDoTEngine: %v", err)
+		return nil, fmt.Errorf("DnsDoTEngine: %v", err)
 	}
 
 	// Wrap the DNS handler to add logging
@@ -57,6 +66,7 @@ func DnsDoTEngine(ctx context.Context, conf *Config, dotaddrs, ports []string, c
 	// after the engine had reported success (debug-do53-queries-refused
 	// stops the server when no encrypted transport came up).
 	var servers []*dns.Server
+	var bound []netip.AddrPort
 	for _, addr := range dotaddrs {
 		for _, port := range ports {
 			hostport := net.JoinHostPort(addr, port)
@@ -67,6 +77,9 @@ func DnsDoTEngine(ctx context.Context, conf *Config, dotaddrs, ports []string, c
 					conf.Internal.ServerErrors.SetTransportPortError("dot "+hostport, err)
 				}
 				continue
+			}
+			if ap, ok := listenerAddrPort(ln.Addr()); ok {
+				bound = append(bound, ap)
 			}
 			server := &dns.Server{
 				Addr:          hostport,
@@ -93,7 +106,7 @@ func DnsDoTEngine(ctx context.Context, conf *Config, dotaddrs, ports []string, c
 	}
 	// Every listener failed, each with its own error recorded above.
 	if len(servers) == 0 {
-		return fmt.Errorf("DnsDoTEngine: no DoT listener could be set up on %v, ports %v", dotaddrs, ports)
+		return nil, fmt.Errorf("DnsDoTEngine: no DoT listener could be set up on %v, ports %v", dotaddrs, ports)
 	}
 	go func() {
 		<-ctx.Done()
@@ -113,5 +126,17 @@ func DnsDoTEngine(ctx context.Context, conf *Config, dotaddrs, ports []string, c
 			}
 		}
 	}()
-	return nil
+	return bound, nil
+}
+
+// listenerAddrPort is the address and port a TCP or UDP listener bound, the
+// port the kernel chose when it was asked for port 0.
+func listenerAddrPort(a net.Addr) (netip.AddrPort, bool) {
+	switch v := a.(type) {
+	case *net.TCPAddr:
+		return v.AddrPort(), true
+	case *net.UDPAddr:
+		return v.AddrPort(), true
+	}
+	return netip.AddrPort{}, false
 }
