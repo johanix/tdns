@@ -254,6 +254,11 @@ func (imr *Imr) nsLookup(ctx context.Context, nsname, zone string) <-chan struct
 		for _, z := range zones {
 			imr.storeZoneServers(z, map[string]*cache.AuthServer{key: srv})
 		}
+		// srv may be an instance the cache evicted while the lookup ran
+		// (serverAfterLookup). The signal reaches the instance the zones'
+		// maps list all the same: installTransportRRset installs it on
+		// every instance a zone's map lists, and the store above merged
+		// any signal srv held into that one.
 		if len(zones) > 0 && len(srv.GetTransportWeights()) == 0 {
 			imr.applyCachedTransportSignal(aliasWalkFor(ctx), owner, srv)
 		}

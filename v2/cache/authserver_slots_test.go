@@ -456,3 +456,70 @@ func TestAuthServerSlotsConcurrent(t *testing.T) {
 		}
 	}
 }
+
+// A sweep reads which unlisted instances are idle before it removes any. An
+// instance handed out in between, as a query can, is kept: the hold runs
+// from the hand-out, whenever the sweep read it.
+func TestAuthServerSlotsKeepAnInstanceHandedOutDuringASweep(t *testing.T) {
+	rc := NewRRsetCache(log.New(io.Discard, "", 0), false, false) // the default hold
+	rc.SetAuthServerSlots(1)
+	victim := rc.GetOrCreateAuthServer("victim.example.")
+	rc.GetOrCreateAuthServer("other.example.")
+	age(rc, time.Hour)
+
+	var got *AuthServer
+	testHookAuthServerSweepScanned = func() {
+		if got == nil {
+			got = rc.GetOrCreateAuthServer("victim.example.")
+		}
+	}
+	t.Cleanup(func() { testHookAuthServerSweepScanned = nil })
+	for i := 0; got == nil && i < 16; i++ {
+		rc.GetOrCreateAuthServer(fmt.Sprintf("new%d.example.", i))
+	}
+	if got == nil {
+		t.Fatal("no sweep ran")
+	}
+	if got != victim {
+		t.Fatal("setup: the hand-out during the sweep gave another instance")
+	}
+	if reg, ok := rc.AuthServerMap.Get("victim.example."); !ok || reg != victim {
+		t.Error("the instance handed out while the sweep ran was evicted")
+	}
+	if rc.AuthServerMap.Has("other.example.") {
+		t.Error("other.example., idle, was kept: the sweep evicted nothing")
+	}
+}
+
+// The other order: a sweep that removes an instance between
+// GetOrCreateAuthServer finding it and marking it handed out. The caller
+// gets the instance the registry holds, never the removed one.
+func TestAuthServerSlotsNeverHandOutAnEvictedInstance(t *testing.T) {
+	rc := NewRRsetCache(log.New(io.Discard, "", 0), false, false) // the default hold
+	rc.SetAuthServerSlots(1)
+	victim := rc.GetOrCreateAuthServer("victim.example.")
+	rc.GetOrCreateAuthServer("other.example.")
+	rc.GetOrCreateAuthServer("third.example.")
+	age(rc, time.Hour)
+
+	swept := false
+	testHookAuthServerFound = func(name string) {
+		if name == "victim.example." && !swept {
+			swept = true
+			for i := 0; rc.AuthServerMap.Has("victim.example.") && i < 16; i++ {
+				rc.GetOrCreateAuthServer(fmt.Sprintf("new%d.example.", i))
+			}
+		}
+	}
+	t.Cleanup(func() { testHookAuthServerFound = nil })
+	got := rc.GetOrCreateAuthServer("victim.example.")
+	if !swept {
+		t.Fatal("setup: the hook did not run")
+	}
+	if got == victim {
+		t.Error("GetOrCreateAuthServer handed out the instance a sweep had just evicted")
+	}
+	if reg, ok := rc.AuthServerMap.Get("victim.example."); !ok || reg != got {
+		t.Error("the instance handed out is not the one the registry holds")
+	}
+}

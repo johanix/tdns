@@ -10,6 +10,7 @@ import (
 	"time"
 
 	cache "github.com/johanix/tdns/v2/cache"
+	core "github.com/johanix/tdns/v2/core"
 	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
@@ -94,5 +95,61 @@ func TestWaiterReadsServerAgainAfterEviction(t *testing.T) {
 				t.Fatal("the waiter did not return")
 			}
 		})
+	}
+}
+
+// The lookup whose instance the cache evicts while it runs stores the
+// addresses on the instance the cache holds now, and then replays the
+// signal the cache holds for the nameserver. The instance the zone's map
+// lists takes it, not only the evicted one the lookup held: the replay
+// reaches every instance a zone's map lists (installTransportRRset).
+func TestEvictedLookupSignalReachesTheListedServer(t *testing.T) {
+	d := startOOBAuthDouble(t, 500*time.Millisecond)
+	imr := newOOBTestImr(t, d)
+	imr.Cache.SetAuthServerSlots(1)
+	imr.Cache.SetAuthServerHold(0)
+	cacheDelegation(imr.Cache, oobZone)
+	owner := transportOwnerForNS(oobNSName)
+	rr, err := dns.NewRR(owner + ` 3600 IN SVCB 1 . oots="do53:100,dot:50"`)
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	imr.Cache.Set(owner, dns.TypeSVCB, &cache.CachedRRset{
+		Name: owner, RRtype: dns.TypeSVCB, Context: cache.ContextAnswer,
+		State: cache.ValidationStateNone, Expiration: time.Now().Add(time.Hour),
+		RRset: &core.RRset{Name: owner, Class: dns.ClassINET, RRtype: dns.TypeSVCB, RRs: []dns.RR{rr}},
+	})
+
+	done := imr.nsLookup(context.Background(), oobNSName, oobZone)
+	deadline := time.Now().Add(2 * time.Second)
+	for !imr.Cache.AuthServerMap.Has(oobNSName) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the lookup never took an instance of %s", oobNSName)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	held, _ := imr.Cache.AuthServerMap.Get(oobNSName)
+	for fill := 0; imr.Cache.AuthServerMap.Has(oobNSName); {
+		if fill++; fill > 1000 {
+			t.Fatalf("the cache kept the lookup's instance of %s", oobNSName)
+		}
+		imr.Cache.GetOrCreateAuthServer(fmt.Sprintf("fill%d.example.", fill))
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the address lookup did not end")
+	}
+
+	stored, _ := imr.Cache.ServerMapCopy(oobZone)
+	listed := stored[cache.ServerKey(oobNSName)]
+	if listed == nil {
+		t.Fatalf("%s lists no %s", oobZone, oobNSName)
+	}
+	if listed == held {
+		t.Fatal("setup: the zone lists the instance the cache evicted")
+	}
+	if w := listed.GetTransportWeights(); w[core.TransportDoT] != 50 {
+		t.Errorf("the listed instance's weights %v, want the cached signal's dot:50", w)
 	}
 }

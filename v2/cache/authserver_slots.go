@@ -53,7 +53,12 @@ import (
 // within the auth-server hold is never evicted (SetAuthServerHold): the
 // resolver sets the hold to twice its query budget, the limit on an address
 // lookup. Names first met within the hold may take the map over the slots
-// for that long, and until the next sweep.
+// for that long, and until the next sweep. A sweep reads which instances are
+// idle before it removes them, and GetOrCreateAuthServer does not take
+// serverMapMu, so an instance can be handed out in between: the sweep checks
+// the hold again as it removes each instance, and GetOrCreateAuthServer hands
+// out an instance it found only if the registry still holds it once it is
+// marked handed out (getOrCreateAuthServer).
 //
 // A query can still hold an instance when it is evicted: one it took from a
 // copy of a zone's map, when the zone's map has gone since. That is not
@@ -184,10 +189,13 @@ func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 			continue
 		}
 		unlisted++
-		if now-as.handedOut.Load() < hold {
+		if withinHold(as, now, hold) {
 			continue // a caller may hold it still, to store it in a zone's map
 		}
 		idle = append(idle, candidate{name: item.Key, as: as, use: as.lastUse.Load()})
+	}
+	if testHookAuthServerSweepScanned != nil {
+		testHookAuthServerSweepScanned()
 	}
 
 	step := max(slots/8, 1)
@@ -200,8 +208,13 @@ func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 				break
 			}
 			// Only a sweep removes an instance, and it holds serverMapMu;
-			// but the name must still hold this very instance.
-			if !rrcache.AuthServerMap.RemoveIf(c.name, func(stored *AuthServer) bool { return stored == c.as }) {
+			// but the name must still hold this very instance, and it must
+			// not have been handed out since the scan: deciding and removing
+			// under the name's lock, which getOrCreateAuthServer reads the
+			// instance under again once it has marked it handed out.
+			if !rrcache.AuthServerMap.RemoveIf(c.name, func(stored *AuthServer) bool {
+				return stored == c.as && !withinHold(stored, int64(time.Since(authServerEpoch)), hold)
+			}) {
 				continue
 			}
 			held--
@@ -232,6 +245,12 @@ func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 func (rrcache *RRsetCacheT) sweepDue(slots int) bool {
 	grown := rrcache.AuthServerMap.Count() + int(rrcache.authServerReleased.Load())
 	return grown > max(slots, int(rrcache.authServerSweepAt.Load()))
+}
+
+// withinHold reports whether as was handed out less than hold before now,
+// both measured from authServerEpoch.
+func withinHold(as *AuthServer, now, hold int64) bool {
+	return now-as.handedOut.Load() < hold
 }
 
 // releaseListingsLocked counts toward the next sweep (sweepDue) each server
@@ -275,6 +294,16 @@ func (rrcache *RRsetCacheT) storeServerMapLocked(zone string, sm map[string]*Aut
 	rrcache.ServerMap.Set(zone, sm)
 	rrcache.releaseListingsLocked(old, sm)
 }
+
+// testHookAuthServerSweepScanned, when set, runs in evictAuthServers once the
+// sweep has read which unlisted instances are idle, before it removes any: a
+// test hands one of them out there, as a query can.
+var testHookAuthServerSweepScanned func()
+
+// testHookAuthServerFound, when set, runs in getOrCreateAuthServer between
+// finding the instance for name and marking it handed out: a test runs a
+// sweep there, as another goroutine can.
+var testHookAuthServerFound func(name string)
 
 // foldEvicted folds the counters of as, just evicted, into the evicted
 // instances' total, and counts it.

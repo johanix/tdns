@@ -752,8 +752,18 @@ func (rrcache *RRsetCacheT) getOrCreateAuthServer(nsname string) (*AuthServer, b
 	for {
 		// Try to get existing instance from global map (O(1) lookup)
 		if existing, ok := rrcache.AuthServerMap.Get(nsname); ok {
+			if testHookAuthServerFound != nil {
+				testHookAuthServerFound(nsname)
+			}
 			rrcache.touch(existing)
-			return existing, false
+			// A sweep that read it as idle before the touch may have
+			// removed it since; one that removes it after reads the touch
+			// under the name's lock (evictAuthServers). So it is handed
+			// out only if the registry still holds it now.
+			if again, ok := rrcache.AuthServerMap.Get(nsname); ok && again == existing {
+				return existing, false
+			}
+			continue
 		}
 
 		// No instance exists - create a new one
