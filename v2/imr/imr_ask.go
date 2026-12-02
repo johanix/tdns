@@ -241,10 +241,10 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// ordinary schedule, a SERVFAIL, or for a server with no
 				// zone a REFUSED or NOTAUTH too: like a probe that fails,
 				// it confirms what the backoff says and must not lengthen
-				// it. Nor did tryServer clear the server backoff that
-				// such an answer is booked on (probeAnswerKeepsBackoff).
-				// Lameness is booked: it takes the endpoint out of
-				// probing.
+				// it. Nor did tryServer clear the server backoff, unless
+				// the zone's backoff holds the endpoint back
+				// (probeAnswerKeepsBackoff). Lameness is booked: it takes
+				// the endpoint out of probing.
 				if ep.backoffProbe && !cache.RcodeIsLame(uint8(rcode), zone != nil) {
 					if imr.Debug {
 						lg.Printf("IterativeDNSQuery: %s from %s@%s answered a probe in backoff; not booked", dns.RcodeToString[rcode], addr, nsname)
