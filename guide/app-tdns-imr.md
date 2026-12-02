@@ -15,6 +15,11 @@ Features:
 
 - supports modern DNS transports (DoT, DoH and DoQ) in addition to Do53 (UDP/TCP).
 
+- answers `_dns.resolver.arpa. SVCB` with the encrypted listeners it runs,
+  so that a client that knows only its address finds them (DDR, RFC 9462);
+  `resolver.arpa` is never forwarded or iterated. See
+  [DDR](config-tdns-imr.md#discovery-of-designated-resolvers-ddr).
+
 - besides full iteration, supports **stub zones** (iterate against named
   authoritative servers) and **forward zones** (hand the query to an upstream
   recursive resolver, per zone or for everything). See

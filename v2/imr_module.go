@@ -219,6 +219,12 @@ func DNSSECAlgorithmLabel(alg uint8) string {
 	return imrcore.DNSSECAlgorithmLabel(alg)
 }
 
+// ImrInResolverArpa reports whether name is resolver.arpa or a name below it,
+// which the resolver answers itself (RFC 9462).
+func ImrInResolverArpa(name string) bool {
+	return imrcore.InResolverArpa(name)
+}
+
 func GetAlpn(svcb *dns.SVCB) []string {
 	return imrcore.GetAlpn(svcb)
 }

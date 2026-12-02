@@ -215,7 +215,7 @@ func TestPrioritizeServers_PerTransportBackoffFiltering(t *testing.T) {
 	imr := newTestImr(t)
 
 	const ns = "ns.example."
-	const addr = "10.0.0.5:53"
+	const addr = "10.0.0.5"
 	s := cache.NewAuthServer(ns)
 	s.SetAddrs([]string{addr})
 	s.SetTransports([]core.Transport{core.TransportDoT})
@@ -245,7 +245,7 @@ func TestPrioritizeServers_RequireEncryptedFilters(t *testing.T) {
 	imr := newTestImr(t)
 
 	const ns = "ns.example."
-	const addr = "10.0.0.6:53"
+	const addr = "10.0.0.6"
 	s := cache.NewAuthServer(ns)
 	s.SetAddrs([]string{addr})
 	s.SetTransports([]core.Transport{core.TransportDoT, core.TransportDo53})
@@ -271,16 +271,16 @@ func TestPrioritizeServers_RTTSortAcrossServers(t *testing.T) {
 	imr := newTestImr(t)
 
 	fast := cache.NewAuthServer("fast.example.")
-	fast.SetAddrs([]string{"10.0.0.10:53"})
+	fast.SetAddrs([]string{"10.0.0.10"})
 	fast.SetTransports([]core.Transport{core.TransportDo53})
 	fast.SetTransportWeight(core.TransportDo53, 100)
-	fast.RecordRTT("10.0.0.10:53", core.TransportDo53, 20*time.Millisecond)
+	fast.RecordRTT("10.0.0.10", core.TransportDo53, 20*time.Millisecond)
 
 	slow := cache.NewAuthServer("slow.example.")
-	slow.SetAddrs([]string{"10.0.0.20:53"})
+	slow.SetAddrs([]string{"10.0.0.20"})
 	slow.SetTransports([]core.Transport{core.TransportDo53})
 	slow.SetTransportWeight(core.TransportDo53, 100)
-	slow.RecordRTT("10.0.0.20:53", core.TransportDo53, 800*time.Millisecond)
+	slow.RecordRTT("10.0.0.20", core.TransportDo53, 800*time.Millisecond)
 
 	serverMap := map[string]*cache.AuthServer{
 		"fast.example.": fast,
@@ -301,7 +301,7 @@ func TestPrioritizeServers_OotsRankBeatsRTT(t *testing.T) {
 	imr := newTestImr(t)
 
 	const ns = "ns.example."
-	const addr = "10.0.0.7:53"
+	const addr = "10.0.0.7"
 	s := cache.NewAuthServer(ns)
 	s.SetAddrs([]string{addr})
 	m, err := core.ParseTransportString("do53:100,dot:10")
@@ -359,9 +359,9 @@ func TestPrioritizeServers_UnprobedSentinelOrdering(t *testing.T) {
 		}
 		return s
 	}
-	fast := makeServer("fast.example.", "10.0.0.30:53", 20*time.Millisecond, true)
-	slow := makeServer("slow.example.", "10.0.0.40:53", 800*time.Millisecond, true)
-	unprobed := makeServer("new.example.", "10.0.0.50:53", 0, false)
+	fast := makeServer("fast.example.", "10.0.0.30", 20*time.Millisecond, true)
+	slow := makeServer("slow.example.", "10.0.0.40", 800*time.Millisecond, true)
+	unprobed := makeServer("new.example.", "10.0.0.50", 0, false)
 
 	serverMap := map[string]*cache.AuthServer{
 		"fast.example.": fast,
@@ -389,7 +389,7 @@ func TestPrioritizeServers_SuspectFamilyDeprioritized(t *testing.T) {
 	imr := newTestImr(t)
 	// Mark v6 suspect right now.
 	for i := 0; i < 5; i++ {
-		imr.FamilyTracker.RecordResult("[2001:db8::1]:53", false)
+		imr.FamilyTracker.RecordResult("2001:db8::1", false)
 	}
 	if !imr.FamilyTracker.IsSuspect(cache.FamilyV6) {
 		t.Fatal("setup: v6 should be suspect")
@@ -397,7 +397,7 @@ func TestPrioritizeServers_SuspectFamilyDeprioritized(t *testing.T) {
 
 	ns := "ns.example."
 	s := cache.NewAuthServer(ns)
-	s.SetAddrs([]string{"10.0.0.1:53", "[2001:db8::1]:53"})
+	s.SetAddrs([]string{"10.0.0.1", "2001:db8::1"})
 	s.SetTransports([]core.Transport{core.TransportDo53})
 	s.SetTransportWeight(core.TransportDo53, 100)
 	serverMap := map[string]*cache.AuthServer{ns: s}
@@ -406,7 +406,7 @@ func TestPrioritizeServers_SuspectFamilyDeprioritized(t *testing.T) {
 	if len(tuples) < 1 {
 		t.Fatal("expected at least the v4 tuple")
 	}
-	if tuples[0].Addr != "10.0.0.1:53" {
+	if tuples[0].Addr != "10.0.0.1" {
 		t.Errorf("expected v4 first, got %q", tuples[0].Addr)
 	}
 	// First prioritizeServers call may have included one v6 probe at back.
@@ -458,7 +458,7 @@ func TestExpandServerMapWithMissingNS_EarlyExits(t *testing.T) {
 		Expiration: time.Now().Add(time.Hour),
 	})
 	srv := cache.NewAuthServer("ns1.example.")
-	srv.SetAddrs([]string{"10.0.0.1:53"})
+	srv.SetAddrs([]string{"10.0.0.1"})
 	sm := map[string]*cache.AuthServer{"ns1.example.": srv}
 	got = imr.expandServerMapWithMissingNS(context.Background(), "thing.example.", dns.TypeA, sm)
 	if got != 0 {

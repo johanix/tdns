@@ -156,6 +156,20 @@ func recordChainLink(ctx context.Context, owner, target string, expire time.Time
 	}
 }
 
+// chainReached is the name the CNAME chain followed from the question of the
+// lookup ctx belongs to has reached, as its recorder holds it
+// (withChainRecorder): the question itself when no link was followed, and ""
+// when ctx carries no recorder.
+func chainReached(ctx context.Context) string {
+	rec, _ := ctx.Value(chainRecorderKey{}).(*chainRecorder)
+	if rec == nil {
+		return ""
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return rec.last
+}
+
 // expiryTo is the earliest expiration among the links recorded, when the
 // chain reached name; the zero time when it did not, or no link was recorded:
 // an answer owned by name was not reached through this chain.
@@ -328,14 +342,11 @@ func (imr *Imr) answerViaCNAME(ctx context.Context, qname string, qtype uint16, 
 		return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err, false
 	}
 	recordChainLink(ctx, qname, target, expire)
-	final, rcode, context, chaseTransport, err := imr.chaseCNAME(ctx, qname, target, qtype, force, privacy)
+	final, rcode, context, chaseTransport, err := imr.chaseCNAME(ctx, qname, target, qtype, transport, force, privacy)
 	if err != nil {
 		return nil, rcode, context, transport, err, true
 	}
-	// Downgrade to unencrypted if any hop was unencrypted.
-	if !core.IsEncryptedTransport(transport) {
-		chaseTransport = core.TransportDo53
-	}
+	// chaseTransport is the chain's, this link included (chaseCNAME).
 	return final, rcode, context, chaseTransport, nil, true
 }
 
@@ -406,10 +417,17 @@ func (imr *Imr) chainEntry(name string, t uint16, privacy edns0.PrivacyLevel, gr
 // Entries are read with chainEntry and grace. started reports that qname holds
 // a CNAME; final is nil when some part of the chain is missing. err reports a
 // loop, or a chain longer than MaxCNAMEChain.
+//
+// A chain that leads into resolver.arpa ends at the first name there
+// (resolverArpaEnd): the resolver serves that zone itself, and nothing the
+// cache holds for a name in it counts.
 func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, grace time.Duration) (links []*cache.CachedRRset, final *cache.CachedRRset, started bool, err error) {
 	name := qname
 	seen := map[string]bool{core.CanonicalizeName(qname): true}
 	for {
+		if len(links) > 0 && InResolverArpa(name) {
+			return links, resolverArpaEnd(name, qtype), true, nil
+		}
 		if len(links) > 0 {
 			if e := imr.chainEntry(name, qtype, privacy, grace); e != nil {
 				switch {
@@ -442,6 +460,29 @@ func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, 
 		seen[t] = true
 		name = target
 	}
+}
+
+// resolverArpaEnd is the end of a CNAME chain that leads into resolver.arpa
+// (chainAt), at name. The CNAME is zone data, so any zone can point into
+// resolver.arpa, but the resolver answers every name there itself and never
+// asks for one. The entry is the NODATA every name there holds for the
+// resolver's own lookups (RFC 9462 section 6.4). A client's answer gets what
+// a client's question for name gets: the DDR records are added to it at the
+// DDR question (addDDRAtChainEnd, ddrChainEndForQuery). The entry is held
+// nowhere: no SOA, no proof, no verdict.
+func resolverArpaEnd(name string, qtype uint16) *cache.CachedRRset {
+	return &cache.CachedRRset{
+		Name:    name,
+		RRtype:  qtype,
+		Rcode:   uint8(dns.RcodeSuccess),
+		Context: cache.ContextNoErrNoAns,
+	}
+}
+
+// isResolverArpaEnd reports whether final, the end of a chain (chainAt), is
+// the NODATA of a name in resolver.arpa (resolverArpaEnd).
+func isResolverArpaEnd(final *cache.CachedRRset) bool {
+	return final.Context == cache.ContextNoErrNoAns && InResolverArpa(final.Name)
 }
 
 // serveChain answers r for <qname, qtype> when qname is a CNAME, from the
@@ -487,7 +528,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 	// judge applies the positive-answer rule to one part. False means the
 	// part fails the answer, which has been written as a SERVFAIL.
 	judge := func(e *cache.CachedRRset) bool {
-		v, _ := imr.judgeAnswer(ctx, qname, qtype, e.RRset, e, msgoptions, false)
+		v, _ := imr.judgeAnswer(ctx, qname, qtype, e.RRset, e, e, msgoptions, false)
 		switch v.disp {
 		case answerServfail:
 			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
@@ -520,8 +561,18 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		answer = append(answer, link.ServeAnswer(now, msgoptions.DO)...)
 	}
 
-	switch final.Context {
-	case cache.ContextNXDOMAIN, cache.ContextNoErrNoAns:
+	switch {
+	case isResolverArpaEnd(final):
+		// The chain leads into resolver.arpa, and ends at its last name with
+		// what the resolver answers a question for that name
+		// (answerResolverArpa): the DDR answer at the DDR question, NODATA
+		// otherwise (addDDRAtChainEnd). No SOA, and no AD: that end is the
+		// resolver's own and signed by no one, so nothing validates it.
+		m.SetRcode(r, dns.RcodeSuccess)
+		m.Answer = answer
+		imr.addDDRAtChainEnd(r, m, final.Name, qtype)
+		m.AuthenticatedData = false
+	case final.Context == cache.ContextNXDOMAIN || final.Context == cache.ContextNoErrNoAns:
 		final = imr.revalidateDenial(ctx, final, msgoptions)
 		if imr.servfailDenial(w, r, m, final, msgoptions) {
 			return chainServed
@@ -536,6 +587,17 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		m.SetRcode(r, dns.RcodeSuccess)
 		m.Answer = append(answer, final.ServeAnswer(now, msgoptions.DO)...)
 		m.AuthenticatedData = secure && adWanted(r, msgoptions)
+		// The data at the chain's last name may be a trust-ad answer, its
+		// own chain held cut at the first name in resolver.arpa
+		// (endChainAtResolverArpa): a chain from outside the trust-ad zone
+		// that reaches it. That end gets what it gets in a direct answer
+		// for the trust-ad name (writeAnswer), and no AD.
+		if final.RRset != nil {
+			if _, _, end := chainIntoResolverArpa(final.Name, final.RRset.RRs); end != "" {
+				imr.addDDRAtChainEnd(r, m, end, qtype)
+				m.AuthenticatedData = false
+			}
+		}
 	}
 	// Each part's proof once, after the denial's own records when the chain
 	// ends in one.

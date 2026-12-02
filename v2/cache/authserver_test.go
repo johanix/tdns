@@ -18,21 +18,21 @@ import (
 // a different transport.
 func TestAddrXportKeying_PerTransportIsolation(t *testing.T) {
 	as := NewAuthServer("ns1.example.")
-	as.SetAddrs([]string{"127.0.0.1:53"})
+	as.SetAddrs([]string{"127.0.0.1"})
 
-	if !as.IsAddrXportAvailable("127.0.0.1:53", core.TransportDo53) {
+	if !as.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
 		t.Fatal("fresh tuple should be available")
 	}
 
-	as.RecordAddressFailure("127.0.0.1:53", core.TransportDoT, fmt.Errorf("tls handshake failed"))
+	as.RecordAddressFailure("127.0.0.1", core.TransportDoT, fmt.Errorf("tls handshake failed"))
 
-	if as.IsAddrXportAvailable("127.0.0.1:53", core.TransportDoT) {
+	if as.IsAddrXportAvailable("127.0.0.1", core.TransportDoT) {
 		t.Error("(addr, DoT) should be in backoff after a failure")
 	}
-	if !as.IsAddrXportAvailable("127.0.0.1:53", core.TransportDo53) {
+	if !as.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
 		t.Error("(addr, Do53) should still be available — DoT failure must not poison Do53")
 	}
-	if !as.IsAddrXportAvailable("127.0.0.1:53", core.TransportDoH) {
+	if !as.IsAddrXportAvailable("127.0.0.1", core.TransportDoH) {
 		t.Error("(addr, DoH) should still be available — DoT failure must not poison DoH")
 	}
 }
