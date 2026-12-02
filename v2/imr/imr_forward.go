@@ -1170,9 +1170,10 @@ func (imr *Imr) acceptForwardedAnswer(qname string, qtype uint16, r *dns.Msg, tr
 		state = cache.ValidationStateSecure
 	}
 	if endChainAtResolverArpa(qname, &rrset) {
-		// The chain leads into resolver.arpa and ends there, in NODATA, as
-		// a chain the resolver follows itself does (serveChain): NOERROR,
-		// and no AD, as that end is signed by no one.
+		// The chain leads into resolver.arpa and ends there, as a chain the
+		// resolver follows itself does (serveChain): NOERROR, and no AD, as
+		// that end is signed by no one. A client's answer gets the DDR
+		// records there when it is served (writeAnswer).
 		rcode = dns.RcodeSuccess
 		state = cache.ValidationStateInsecure
 	}
@@ -1197,40 +1198,51 @@ func (imr *Imr) acceptForwardedAnswer(qname string, qtype uint16, r *dns.Msg, tr
 // name, with their signatures. It reports whether the chain led there; when
 // it did not, rrset is left as it was. For a question no chain is followed
 // for, a CNAME one say, the CNAME is the answer and nothing is cut
-// (followsCNAME).
+// (followsCNAME). What a client gets at that name, the DDR answer or nothing,
+// is added when the answer is served (writeAnswer, ddrChainEndForQuery): it
+// is the resolver's own, not the upstream's, and not for its own lookups.
 func endChainAtResolverArpa(qname string, rrset *core.RRset) bool {
 	switch rrset.RRtype {
 	case dns.TypeCNAME, dns.TypeRRSIG, dns.TypeNSEC:
 		return false
 	}
-	var links []dns.RR
-	var owners []string
+	links, owners, end := chainIntoResolverArpa(qname, rrset.RRs)
+	if end == "" {
+		return false
+	}
+	var sigs []dns.RR
+	for _, rr := range rrset.RRSIGs {
+		if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == dns.TypeCNAME && core.EqualNamesContains(owners, sig.Hdr.Name) {
+			sigs = append(sigs, sig)
+		}
+	}
+	rrset.RRs, rrset.RRSIGs = links, sigs
+	return true
+}
+
+// chainIntoResolverArpa follows the CNAME chain in rrs from qname. When it
+// leads into resolver.arpa it returns the CNAMEs from qname to the first name
+// there, their owners, and that name; end is "" when it does not.
+func chainIntoResolverArpa(qname string, rrs []dns.RR) (links []dns.RR, owners []string, end string) {
 	name := qname
 	// At most one step per record: a loop in the answer ends the walk.
-	for range rrset.RRs {
+	for range rrs {
 		var link *dns.CNAME
-		for _, rr := range rrset.RRs {
+		for _, rr := range rrs {
 			if cn, ok := rr.(*dns.CNAME); ok && core.EqualNames(cn.Hdr.Name, name) {
 				link = cn
 				break
 			}
 		}
 		if link == nil {
-			return false
+			return nil, nil, ""
 		}
 		links = append(links, link)
 		owners = append(owners, name)
 		if InResolverArpa(link.Target) {
-			var sigs []dns.RR
-			for _, rr := range rrset.RRSIGs {
-				if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == dns.TypeCNAME && core.EqualNamesContains(owners, sig.Hdr.Name) {
-					sigs = append(sigs, sig)
-				}
-			}
-			rrset.RRs, rrset.RRSIGs = links, sigs
-			return true
+			return links, owners, link.Target
 		}
 		name = link.Target
 	}
-	return false
+	return nil, nil, ""
 }

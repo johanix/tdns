@@ -1064,6 +1064,8 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 		if kind == hitAnswer && crrset.State != cache.ValidationStateSecure {
 			validateResponse()
 		}
+		// A trust-ad chain into resolver.arpa, held cut there.
+		imr.ddrChainEndForQuery(lookupCtx, &resp, qname, qtype, qclass)
 		return &resp, nil
 	case hitRequery:
 		imr.lgImr().Debug("ImrQuery: cache hit that does not answer, querying", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
@@ -1105,6 +1107,9 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 			dns.RcodeToString[rcode], cache.CacheContextToString[context])
 		return &resp, errors.New(resp.ErrorMsg)
 	}
+	// A client's chain that ends at the DDR question gets the DDR answer
+	// there, as Responder gives it.
+	imr.ddrChainEndForQuery(lookupCtx, &resp, qname, qtype, qclass)
 	return &resp, nil
 }
 

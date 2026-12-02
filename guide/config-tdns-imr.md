@@ -165,8 +165,11 @@ imrengine:
 - `resolver.arpa` is a locally served zone: no question in it is ever
   forwarded or iterated, whatever forward or stub zone covers it, and every
   question there other than `_dns.resolver.arpa. SVCB` is answered NODATA
-  (RFC 9462 section 6.4). A CNAME chain that leads into it ends there, in
-  that NODATA. A forward zone at or below `resolver.arpa` is dropped at
+  (RFC 9462 section 6.4). A CNAME chain that leads into it ends at the
+  first name there, with what a question for that name gets: the records
+  above after the chain when it leads to `_dns.resolver.arpa.` and the
+  question is for SVCB, NODATA otherwise. A forward zone at or below
+  `resolver.arpa` is dropped at
   start (a reload refuses the config) and a stub zone there is left out;
   `config check` warns about either.
 - The answer is for clients: DNS queries and the management API's

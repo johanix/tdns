@@ -30,9 +30,10 @@ import (
 // its special-use registration): no question in it is ever forwarded or
 // iterated. Every other question in it, and the DDR question while DDR is
 // off, is answered NODATA (section 6.4). The answer is the resolver's own:
-// only a client's query gets it (Responder, and Query marked AsClientQuery).
-// The resolver's own lookups, which reach the walk (IterativeDNSQuery), get
-// the NODATA, so that the resolver never takes its own endpoints for another
+// only a client's query gets it (Responder, and Query marked AsClientQuery),
+// asked directly or reached through a CNAME chain (addDDRAtChainEnd). The
+// resolver's own lookups, which reach the walk (IterativeDNSQuery), get the
+// NODATA, so that the resolver never takes its own endpoints for another
 // server's.
 
 const (
@@ -220,6 +221,14 @@ func (a *ddrAnswer) records() []dns.RR {
 	return out
 }
 
+// questionClass is the class r asks for; IN when r holds no single question.
+func questionClass(r *dns.Msg) uint16 {
+	if r != nil && len(r.Question) == 1 {
+		return r.Question[0].Qclass
+	}
+	return dns.ClassINET
+}
+
 // answerResolverArpa answers a client's question in resolver.arpa, which the
 // resolver serves itself: the DDR answer to _dns.resolver.arpa SVCB with the
 // target's A and AAAA beside it (ddrAddresses), NODATA otherwise (RFC 9462
@@ -227,11 +236,7 @@ func (a *ddrAnswer) records() []dns.RR {
 // are the resolver's own, signed by no one.
 func (imr *Imr) answerResolverArpa(w dns.ResponseWriter, r, m *dns.Msg, qname string, qtype uint16, msgoptions *edns0.MsgOptions) {
 	m.SetRcode(r, dns.RcodeSuccess)
-	qclass := uint16(dns.ClassINET)
-	if len(r.Question) == 1 {
-		qclass = r.Question[0].Qclass
-	}
-	if a := imr.ddrAnswerFor(qname, qtype, qclass); a != nil {
+	if a := imr.ddrAnswerFor(qname, qtype, questionClass(r)); a != nil {
 		m.Answer = a.records()
 		m.Extra = append(m.Extra, imr.ddrAddresses(a.target, msgoptions)...)
 	}
@@ -239,6 +244,76 @@ func (imr *Imr) answerResolverArpa(w dns.ResponseWriter, r, m *dns.Msg, qname st
 	// about one.
 	imr.setPrivacyStatus(m, msgoptions, edns0.PrivacyCached)
 	w.WriteMsg(m)
+}
+
+// A client's CNAME chain into resolver.arpa.
+//
+// A CNAME is zone data, so a name in any zone can point into resolver.arpa.
+// The query restarts at the target (RFC 1034 sections 3.6.2 and 4.3.2), and
+// the target is in a zone the resolver serves itself (RFC 9462 section 6.4,
+// RFC 6303): the chain ends at its first name there, with what a client's
+// question for that name gets (answerResolverArpa). That is the DDR answer at
+// the DDR question while DDR is on, and NODATA for anything else. RFC 9462
+// says nothing of CNAMEs, and nothing that keeps the DDR answer from a
+// restarted query. The resolver's own lookups get NODATA there, as they do
+// for a direct question (queryResolverArpa): the resolver never takes its own
+// endpoints for another server's transport signal, wherever a chain points.
+
+// addDDRAtChainEnd adds to m, a client's answer to r whose CNAME chain has
+// reached end, the first name of the chain in resolver.arpa, what a question
+// for end gets: the DDR records, with the target's A and AAAA in the
+// additional section (ddrAddresses), when <end, qtype> in r's class is the
+// DDR question and DDR is on; nothing, which leaves the NODATA, otherwise.
+// The links' privacy status and the rest of m are the caller's: serveChain
+// for a chain the resolver followed itself, writeAnswer for a trust-ad one.
+func (imr *Imr) addDDRAtChainEnd(r, m *dns.Msg, end string, qtype uint16, msgoptions *edns0.MsgOptions) {
+	if a := imr.ddrAnswerFor(end, qtype, questionClass(r)); a != nil {
+		m.Answer = append(m.Answer, a.records()...)
+		m.Extra = append(m.Extra, imr.ddrAddresses(a.target, msgoptions)...)
+	}
+}
+
+// ddrChainEndForQuery gives a client's Query (ctx marked AsClientQuery) for
+// <qname, qtype, qclass> the DDR answer at the end of a CNAME chain from
+// qname that ends at the DDR question, as Responder gives it
+// (addDDRAtChainEnd). resp is what the lookup found: the NODATA at the end of
+// a chain the resolver followed itself (chainAt), or a trust-ad answer, its
+// chain cut at the first name in resolver.arpa (endChainAtResolverArpa). Its
+// verdict is left as it is, the links' (chainVerdict) or the upstream's: the
+// DDR records add none. Anything else, and the resolver's own lookups, are
+// left alone. A trust-ad answer is copied: the cached entry is never changed.
+func (imr *Imr) ddrChainEndForQuery(ctx context.Context, resp *Response, qname string, qtype, qclass uint16) {
+	if resp == nil || resp.Error || !isClientQuery(ctx) {
+		return
+	}
+	switch {
+	case resp.RRset == nil && resp.Denial == cache.ContextNoErrNoAns:
+		_, final, _, err := imr.chainAt(qname, qtype, edns0.PrivacyNone, imr.freshChainGrace())
+		if err != nil || final == nil || !isResolverArpaEnd(final) {
+			return
+		}
+		a := imr.ddrAnswerFor(final.Name, qtype, qclass)
+		if a == nil {
+			return
+		}
+		resp.RRset = &core.RRset{Name: ddrOwner, Class: dns.ClassINET, RRtype: dns.TypeSVCB, RRs: a.records()}
+		resp.Denial = 0
+		resp.Msg = fmt.Sprintf("ImrEngine: a CNAME chain from %s ends at %s, answered locally (RFC 9462)", qname, ddrOwner)
+	case resp.RRset != nil && core.EqualNames(resp.RRset.Name, qname):
+		_, _, end := chainIntoResolverArpa(qname, resp.RRset.RRs)
+		if end == "" {
+			return
+		}
+		a := imr.ddrAnswerFor(end, qtype, qclass)
+		if a == nil {
+			return
+		}
+		resp.RRset = &core.RRset{
+			Name: resp.RRset.Name, Class: resp.RRset.Class, RRtype: resp.RRset.RRtype,
+			RRs:    append(slices.Clone(resp.RRset.RRs), a.records()...),
+			RRSIGs: resp.RRset.RRSIGs,
+		}
+	}
 }
 
 // ddrAddresses is the target's A and AAAA RRsets as the cache holds them, for

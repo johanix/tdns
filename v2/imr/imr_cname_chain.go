@@ -404,9 +404,9 @@ func (imr *Imr) chainEntry(name string, t uint16, privacy edns0.PrivacyLevel, gr
 // a CNAME; final is nil when some part of the chain is missing. err reports a
 // loop, or a chain longer than MaxCNAMEChain.
 //
-// A chain that leads into resolver.arpa ends at the first name there, in
-// NODATA (resolverArpaEnd): the resolver serves that zone itself, and nothing
-// the cache holds for a name in it counts.
+// A chain that leads into resolver.arpa ends at the first name there
+// (resolverArpaEnd): the resolver serves that zone itself, and nothing the
+// cache holds for a name in it counts.
 func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, grace time.Duration) (links []*cache.CachedRRset, final *cache.CachedRRset, started bool, err error) {
 	name := qname
 	seen := map[string]bool{core.CanonicalizeName(qname): true}
@@ -449,10 +449,13 @@ func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, 
 }
 
 // resolverArpaEnd is the end of a CNAME chain that leads into resolver.arpa
-// (chainAt), at name: NODATA, as a question for name gets (RFC 9462 section
-// 6.4). The CNAME is zone data, so any zone can point into resolver.arpa, but
-// the resolver answers every name there itself and never asks for one. The
-// entry is held nowhere: no SOA, no proof, no verdict.
+// (chainAt), at name. The CNAME is zone data, so any zone can point into
+// resolver.arpa, but the resolver answers every name there itself and never
+// asks for one. The entry is the NODATA every name there holds for the
+// resolver's own lookups (RFC 9462 section 6.4). A client's answer gets what
+// a client's question for name gets: the DDR records are added to it at the
+// DDR question (addDDRAtChainEnd, ddrChainEndForQuery). The entry is held
+// nowhere: no SOA, no proof, no verdict.
 func resolverArpaEnd(name string, qtype uint16) *cache.CachedRRset {
 	return &cache.CachedRRset{
 		Name:    name,
@@ -546,12 +549,14 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 
 	switch {
 	case isResolverArpaEnd(final):
-		// The chain leads into resolver.arpa: NODATA at its last name, as
-		// the resolver answers a question for it (answerResolverArpa). No
-		// SOA, and no AD: that end is the resolver's own and signed by no
-		// one, so nothing validates it.
+		// The chain leads into resolver.arpa, and ends at its last name with
+		// what the resolver answers a question for that name
+		// (answerResolverArpa): the DDR answer at the DDR question, NODATA
+		// otherwise (addDDRAtChainEnd). No SOA, and no AD: that end is the
+		// resolver's own and signed by no one, so nothing validates it.
 		m.SetRcode(r, dns.RcodeSuccess)
 		m.Answer = answer
+		imr.addDDRAtChainEnd(r, m, final.Name, qtype, msgoptions)
 		m.AuthenticatedData = false
 	case final.Context == cache.ContextNXDOMAIN || final.Context == cache.ContextNoErrNoAns:
 		final = imr.revalidateDenial(ctx, final, msgoptions)
