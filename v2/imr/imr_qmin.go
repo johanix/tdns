@@ -342,11 +342,14 @@ func (imr *Imr) resolveMinimised(ctx context.Context, qname string, qtype uint16
 
 // finishMinimised sends the original question. A CNAME cached at the
 // original name, by a probe, is chased: the cache short-circuit that would
-// have done it ran before any probe.
+// have done it ran before any probe. The link is recorded on the lookup's
+// chain recorder as that short-circuit records it (recordChainLink), so the
+// lookup's chain end and expiration include it.
 func (imr *Imr) finishMinimised(ctx context.Context, qname string, qtype uint16, serverMap map[string]*cache.AuthServer, serversZone string, force bool, visitedZones map[string]bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
 	if !force && followsCNAME(ctx, qtype) {
-		if _, target, ok := imr.cachedLink(qname, privacy); ok {
-			return imr.chaseCNAME(ctx, qname, target, qtype, force, privacy)
+		if link, target, ok := imr.cachedLink(qname, privacy); ok {
+			recordChainLink(ctx, qname, target, link.Expiration)
+			return imr.chaseCNAME(ctx, qname, target, qtype, link.Transport, force, privacy)
 		}
 	}
 	return imr.askOriginal(ctx, qname, qtype, serverMap, serversZone, force, visitedZones, privacy)

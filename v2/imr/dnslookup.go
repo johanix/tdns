@@ -1353,6 +1353,16 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 		lg.Printf("IterativeDNSQuery: looking up <%s, %s> using %d servers", qname, dns.TypeToString[qtype], len(serverMap))
 	}
 
+	// resolver.arpa is a locally served zone (RFC 9462 sections 6.1 and 6.4):
+	// no question in it is forwarded or iterated, whatever forward or stub
+	// zone would take it. Here, where every internal consumer comes in, it is
+	// NODATA, the DDR answer included: that one is for clients
+	// (imr_ddr.go). Nothing is cached.
+	if InResolverArpa(qname) {
+		imr.lgDns().Debug("IterativeDNSQuery: resolver.arpa is answered locally; not asking", "qname", qname, "qtype", dns.TypeToString[qtype])
+		return nil, dns.RcodeSuccess, cache.ContextNoErrNoAns, core.TransportDo53, nil
+	}
+
 	// The resolver's own DS or DNSKEY question at the owner of a CNAME link
 	// that is being validated (cnameValidationKey): the name is a CNAME, and
 	// holds neither. Answered without asking, and nothing is cached. Asking
@@ -1400,7 +1410,7 @@ func (imr *Imr) IterativeDNSQueryWithLoopDetection(ctx context.Context, qname st
 			switch {
 			case followsCNAME(ctx, qtype):
 				recordChainLink(ctx, qname, target, link.Expiration)
-				return imr.chaseCNAME(ctx, qname, target, qtype, force, privacy)
+				return imr.chaseCNAME(ctx, qname, target, qtype, link.Transport, force, privacy)
 			case cnameDeniesType(ctx, qtype):
 				return nil, dns.RcodeSuccess, cache.ContextNoErrNoAns, link.Transport, nil
 			}
@@ -4226,7 +4236,14 @@ func extendCNAMEChain(ctx context.Context, owner, target string) ([]string, erro
 // negative end -- no RRset, and the rcode and context of the name that does
 // not exist (NXDOMAIN) or has no qtype (NODATA). Each link is cached on the
 // way (cacheCNAMELink); the client's answer is built from them (serveChain).
-func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint16, force bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
+//
+// linkTransport is the transport the link from owner to target arrived over:
+// a link that came in cleartext makes the whole chain cleartext, whatever
+// the rest came over. For a target in resolver.arpa it is the chain's
+// transport, as the resolver answers that name itself without an exchange
+// (IterativeDNSQueryWithLoopDetection): no hop past the link, so nothing
+// more to report as cleartext.
+func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint16, linkTransport core.Transport, force bool, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error) {
 	chain, err := extendCNAMEChain(ctx, owner, target)
 	if err != nil {
 		return nil, dns.RcodeServerFailure, cache.ContextFailure, core.TransportDo53, err
@@ -4240,8 +4257,13 @@ func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint
 		imr.Cache.Logger.Printf("*** IterativeDNSQuery: Error from IterativeDNSQuery: %v", err)
 		return nil, rcode, cctx, core.TransportDo53, err
 	}
-	// The chain's privacy is that of its cleartext hop, if it had one.
-	if !core.IsEncryptedTransport(transport) {
+	// The chain's privacy is that of its cleartext hop, if it had one: the
+	// link from owner, or any hop after it. The local answer for a name in
+	// resolver.arpa was no hop.
+	if InResolverArpa(target) {
+		transport = linkTransport
+	}
+	if !core.IsEncryptedTransport(transport) || !core.IsEncryptedTransport(linkTransport) {
 		transport = core.TransportDo53
 	}
 	// The data at the chain's last name. When target is itself a CNAME,

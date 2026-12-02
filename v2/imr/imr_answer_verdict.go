@@ -352,7 +352,17 @@ func (imr *Imr) judgeAnswer(ctx context.Context, qname string, qtype uint16, rrs
 // are already in m: the wildcard proof kept with entry, the EDE that goes out
 // beside the answer, AD for a Secure one to a client that can take it, and
 // the PRIVACY status.
+//
+// A trust-ad answer whose CNAME chain leads into resolver.arpa is held cut at
+// the first name there (endChainAtResolverArpa). What the resolver answers a
+// question for that name is added here, as serveChain adds it to a chain the
+// resolver followed itself (addDDRAtChainEnd).
 func (imr *Imr) writeAnswer(w dns.ResponseWriter, r, m *dns.Msg, entry *cache.CachedRRset, v answerJudgement, msgoptions *edns0.MsgOptions, status edns0.PrivacyStatus) {
+	if r != nil && len(r.Question) == 1 {
+		if _, _, end := chainIntoResolverArpa(r.Question[0].Name, m.Answer); end != "" {
+			imr.addDDRAtChainEnd(r, m, end, r.Question[0].Qtype)
+		}
+	}
 	appendWildcardProof(m, entry, msgoptions)
 	attachAnswerEDE(m, r, v.state, v.edeCode, v.edeText, msgoptions)
 	m.AuthenticatedData = v.disp == answerServeSecure && adWanted(r, msgoptions)
