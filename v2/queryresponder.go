@@ -891,7 +891,10 @@ func (zd *ZoneData) collectSignalRRsets(snap *zoneSnapshot) []core.RRset {
 // not its to serve, so nothing is read there (as for a CNAME target,
 // handleCNAMEChain). Another zone is read only while it answers queries
 // (servesQueries): a withheld or failed home keeps its snapshot, but answers
-// SERVFAIL itself, and its signal is not handed out for it. Failing that,
+// SERVFAIL itself, and its signal is not handed out for it. What is read is
+// its servableSnapshot, one load that checks and pins, as servesQueries'
+// own look at the snapshot is a moment earlier and a publish can land
+// between the two (#1108). Failing that,
 // the per-snapshot fallback beside the snapshot, which the SVCB start-up
 // pass no longer fills (a server writes signals only into its own zones,
 // rule 2).
@@ -906,7 +909,7 @@ func (zd *ZoneData) lookupSignalRRsets(snap *zoneSnapshot, name string) []core.R
 	if zd.isHomeOf(name) {
 		read(zd, snap)
 	} else if home := FindZone(name); home != nil && home.servesQueries() {
-		read(home, home.publishedSnapshot())
+		read(home, home.servableSnapshot())
 	}
 	if len(rrs) > 0 {
 		return rrs
