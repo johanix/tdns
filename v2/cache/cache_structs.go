@@ -81,10 +81,11 @@ type RRsetCacheT struct {
 	// hints are the writers, and all do exactly that, holding serverMapMu:
 	// AddServers copies, adds and stores, and two writers for one zone
 	// interleaving those steps would each store a map without the other's
-	// servers (#682). They store, and the expiry, eviction and flushes
-	// remove, through storeServerMapLocked and removeServerMapLocked, which
-	// count the servers a zone's map lets go toward the auth-server slots'
-	// next sweep (authserver_slots.go).
+	// servers (#682). They store, and the expiry, eviction, flushes and
+	// RemoveStub remove, through storeServerMapLocked and
+	// removeServerMapLocked, which count the servers a zone's map lets go
+	// toward the auth-server slots' next sweep; each then runs that sweep
+	// once it has let go of serverMapMu (authserver_slots.go).
 	//
 	// The invariant exists because IterativeDNSQuery writes into the server
 	// map it is given (adding servers resolved from glue, pruning expired

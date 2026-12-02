@@ -261,7 +261,14 @@ func withinHold(as *AuthServer, now, hold int64) bool {
 // otherwise look idle since the referral that brought it, and be evicted
 // first. The caller holds serverMapMu, as every writer of ServerMap does
 // (removeServerMapLocked, storeServerMapLocked), and calls boundAuthServers
-// once it has let go of it.
+// once it has let go of it: the count can make the sweep due, which would
+// otherwise wait for the next writer or new name. The writers are
+// Get on an NS RRset's expiry, forgetServerMapWithoutNS, FlushDomain,
+// FlushAll, AddServers, AddStub, RemoveStub and seeding the root from the
+// hints, and every one of them does. A stub's map lists instances of its
+// own, which AuthServerMap does not hold (AddStub): they are counted all the
+// same, which brings the next sweep forward by no more than the stub's
+// servers.
 func (rrcache *RRsetCacheT) releaseListingsLocked(old, next map[string]*AuthServer) {
 	released := 0
 	for key, as := range old {

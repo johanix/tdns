@@ -634,12 +634,16 @@ func (rrcache *RRsetCacheT) stubSignal(server *AuthServer) SignalSpec {
 
 // RemoveStub drops a stub zone's server map and the record that it is a stub,
 // for a stub the configuration no longer has. Ordinary iteration re-learns the
-// zone's servers from a referral on the next query into it.
+// zone's servers from a referral on the next query into it. The servers the
+// map lets go count toward the auth-server slots' next sweep, and RemoveStub
+// runs that sweep if they made it due (releaseListingsLocked), as every
+// other writer of the zones' maps does.
 func (rrcache *RRsetCacheT) RemoveStub(zone string) {
 	rrcache.serverMapMu.Lock()
 	rrcache.removeServerMapLocked(zone)
 	rrcache.stubZones.Remove(zone)
 	rrcache.serverMapMu.Unlock()
+	rrcache.boundAuthServers()
 }
 
 // AddServers merges sm into zone's server map. A stub's map is left as
