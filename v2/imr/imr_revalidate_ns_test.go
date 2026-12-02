@@ -575,10 +575,7 @@ func TestRevalidateNSTriesTheNextServerAfterANonAuthoritativeAnswer(t *testing.T
 			badPort, badAsked := startNotAnswerDouble(t, zone, c.aa, c.rcode)
 			seedRevalReferral(t, imr, zone)
 			srv := cache.NewAuthServer(revalNS1)
-			srv.SetAddrs([]string{
-				net.JoinHostPort("127.0.0.1", strconv.Itoa(badPort)),
-				net.JoinHostPort("127.0.0.1", strconv.Itoa(good.port)),
-			})
+			revalAddrs(srv, badPort, good.port)
 
 			imr.revalidateReferralNS(context.Background(), zone, map[string]*cache.AuthServer{cache.ServerKey(revalNS1): srv})
 
