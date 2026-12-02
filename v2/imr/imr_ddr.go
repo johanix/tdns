@@ -26,6 +26,14 @@ import (
 // listener the daemon runs (SetDDRListeners), with the TargetName of
 // imrengine.ddr.target-name.
 //
+// The answer carries no address records in the additional section: nothing
+// is looked up or read from the cache for the TargetName. The question is
+// about the resolver itself, which may have no name in the DNS at all, and a
+// resolver rarely has its own name's addresses cached. Its addresses are the
+// ipv4hint and ipv6hint of each record, the addresses its listeners are bound
+// on (a wildcard listener gives none); a client that needs more resolves the
+// TargetName itself.
+//
 // resolver.arpa is a locally served zone (RFC 9462 sections 6.1 and 6.4, and
 // its special-use registration): no question in it is ever forwarded or
 // iterated. Every other question in it, and the DDR question while DDR is
@@ -60,8 +68,7 @@ type DDRListener struct {
 
 // ddrAnswer is the resolver's answer to _dns.resolver.arpa SVCB.
 type ddrAnswer struct {
-	target string
-	svcb   *core.RRset
+	svcb *core.RRset
 }
 
 // ddrAlpn is the ALPN of each transport (RFC 9461 section 4.1, RFC 9250
@@ -198,7 +205,7 @@ func (imr *Imr) SetDDRListeners(listeners []DDRListener) {
 		rrset.RRs = append(rrset.RRs, rr)
 		shown = append(shown, rr.String())
 	}
-	imr.ddr.Store(&ddrAnswer{target: target, svcb: rrset})
+	imr.ddr.Store(&ddrAnswer{svcb: rrset})
 	imr.lgImr().Info("DDR: answering _dns.resolver.arpa SVCB", "target-name", target, "records", shown)
 }
 
@@ -230,15 +237,14 @@ func questionClass(r *dns.Msg) uint16 {
 }
 
 // answerResolverArpa answers a client's question in resolver.arpa, which the
-// resolver serves itself: the DDR answer to _dns.resolver.arpa SVCB with the
-// target's A and AAAA beside it (ddrAddresses), NODATA otherwise (RFC 9462
-// section 6.4). Whatever RD says: nothing is recursed for. No AD: the records
-// are the resolver's own, signed by no one.
+// resolver serves itself: the DDR answer to _dns.resolver.arpa SVCB, with
+// nothing in the additional section, NODATA otherwise (RFC 9462 section 6.4).
+// Whatever RD says: nothing is recursed for. No AD: the records are the
+// resolver's own, signed by no one.
 func (imr *Imr) answerResolverArpa(w dns.ResponseWriter, r, m *dns.Msg, qname string, qtype uint16, msgoptions *edns0.MsgOptions) {
 	m.SetRcode(r, dns.RcodeSuccess)
 	if a := imr.ddrAnswerFor(qname, qtype, questionClass(r)); a != nil {
 		m.Answer = a.records()
-		m.Extra = append(m.Extra, imr.ddrAddresses(a.target, msgoptions)...)
 	}
 	// Nothing was fetched over any transport: the status that asserts nothing
 	// about one.
@@ -261,16 +267,15 @@ func (imr *Imr) answerResolverArpa(w dns.ResponseWriter, r, m *dns.Msg, qname st
 
 // addDDRAtChainEnd adds to m, a client's answer to r whose CNAME chain has
 // reached end, the first name of the chain in resolver.arpa, what a question
-// for end gets: the DDR records, with the target's A and AAAA in the
-// additional section (ddrAddresses), when <end, qtype> in r's class is the
-// DDR question and DDR is on; nothing, which leaves the NODATA, otherwise.
-// The links' privacy status and the rest of m are the caller's: serveChain
-// for a chain the resolver followed itself, also when its last name holds a
-// trust-ad answer cut there, and writeAnswer for a trust-ad one.
-func (imr *Imr) addDDRAtChainEnd(r, m *dns.Msg, end string, qtype uint16, msgoptions *edns0.MsgOptions) {
+// for end gets: the DDR records, and nothing in the additional section, when
+// <end, qtype> in r's class is the DDR question and DDR is on; nothing, which
+// leaves the NODATA, otherwise. The links' privacy status and the rest of m
+// are the caller's: serveChain for a chain the resolver followed itself, also
+// when its last name holds a trust-ad answer cut there, and writeAnswer for a
+// trust-ad one.
+func (imr *Imr) addDDRAtChainEnd(r, m *dns.Msg, end string, qtype uint16) {
 	if a := imr.ddrAnswerFor(end, qtype, questionClass(r)); a != nil {
 		m.Answer = append(m.Answer, a.records()...)
-		m.Extra = append(m.Extra, imr.ddrAddresses(a.target, msgoptions)...)
 	}
 }
 
@@ -322,58 +327,6 @@ func (imr *Imr) ddrChainEndForQuery(ctx context.Context, resp *Response, qname s
 			RRSIGs: resp.RRset.RRSIGs,
 		}
 	}
-}
-
-// ddrAddresses is the target's A and AAAA RRsets as the cache holds them, for
-// the additional section: only an answer the resolver would serve to a direct
-// question, by the same verdict rule (dispositionFor), with its RRSIGs for a
-// client that set DO. Nothing is looked up: a client asks for what is missing.
-//
-// Only the target's own A and AAAA records go in (ddrOwnRecords). A trust-ad
-// answer is cached whole under its question (acceptForwardedAnswer): when the
-// target is a CNAME there, the entry holds the chain and another name's
-// addresses, and none of that is the target's address.
-func (imr *Imr) ddrAddresses(target string, msgoptions *edns0.MsgOptions) []dns.RR {
-	if imr.Cache == nil {
-		return nil
-	}
-	var out []dns.RR
-	now := cache.Now()
-	for _, t := range []uint16{dns.TypeA, dns.TypeAAAA} {
-		c := imr.Cache.Get(target, t)
-		if imr.classifyHit(c, t, msgoptions.Privacy) != hitAnswer || c.Rcode != uint8(dns.RcodeSuccess) ||
-			!core.EqualNames(c.RRset.Name, target) {
-			continue
-		}
-		recs, sigs := ddrOwnRecords(c.RRset, target, t)
-		if len(recs) == 0 {
-			continue
-		}
-		if disp, _ := imr.dispositionFor(c.State, c.EDECode, len(c.RRset.RRSIGs) > 0, msgoptions); disp == answerServfail {
-			continue
-		}
-		out = append(out, c.ServeRRs(recs, now)...)
-		if msgoptions.DO {
-			out = append(out, c.ServeRRs(sigs, now)...)
-		}
-	}
-	return out
-}
-
-// ddrOwnRecords is what rrset holds of target's own <t> RRset: the records
-// of type t owned by target, and the RRSIGs owned by target that cover t.
-func ddrOwnRecords(rrset *core.RRset, target string, t uint16) (recs, sigs []dns.RR) {
-	for _, rr := range rrset.RRs {
-		if rr != nil && rr.Header().Rrtype == t && core.EqualNames(rr.Header().Name, target) {
-			recs = append(recs, rr)
-		}
-	}
-	for _, rr := range rrset.RRSIGs {
-		if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == t && core.EqualNames(sig.Hdr.Name, target) {
-			sigs = append(sigs, sig)
-		}
-	}
-	return recs, sigs
 }
 
 // queryResolverArpa is Query's answer to a question in resolver.arpa: for a

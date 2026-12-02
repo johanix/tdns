@@ -77,8 +77,9 @@ func TestResolverArpaNeverLeavesTheResolver(t *testing.T) {
 // 3.6.2 and 4.3.2), which is in a zone the resolver serves itself (RFC 9462
 // section 6.4), so the chain ends at the first name there with what a
 // client's question for that name gets: the resolver's own DDR records at
-// _dns.resolver.arpa SVCB while DDR is on, with the target's address beside
-// them, and NODATA for anything else, the CNAME alone with no SOA. No AD:
+// _dns.resolver.arpa SVCB while DDR is on, with nothing in the additional
+// section although the target's A is cached, and NODATA for anything else,
+// the CNAME alone with no SOA. No AD:
 // that end is signed by no one. The target is never asked for, and what an
 // upstream sends for it beside the CNAME is not believed. The resolver's own
 // lookups get NODATA, as a direct question of theirs does. The chain used to
@@ -136,7 +137,7 @@ func TestCNAMEIntoResolverArpaGetsTheLocalAnswer(t *testing.T) {
 					if cn, ok := m.Answer[0].(*dns.CNAME); !ok || cn.Hdr.Name != q.qname || cn.Target != q.target {
 						t.Errorf("%s (%s): answer %v, want the CNAME to %s first", what, round, m.Answer[0], q.target)
 					}
-					checkDDRExtra(t, what+" ("+round+")", m, ddrEnd)
+					checkDDRExtra(t, what+" ("+round+")", m)
 					if ddrEnd {
 						checkDDRRecords(t, what+" ("+round+")", m.Answer[1:])
 						continue
@@ -176,7 +177,7 @@ func TestCNAMEIntoResolverArpaGetsTheLocalAnswer(t *testing.T) {
 }
 
 // turnOnTestDDR gives imr the DDR answer of ddrTestImr, and the target's A in
-// the cache for the additional section.
+// the cache, which no DDR answer may carry (checkDDRExtra).
 func turnOnTestDDR(t *testing.T, imr *Imr) {
 	t.Helper()
 	imr.bootConf.DDR.TargetName = "imr.example.net"
@@ -215,26 +216,14 @@ func extraAddresses(m *dns.Msg) []string {
 	return out
 }
 
-// checkDDRExtra checks the additional section of m, the OPT left out: beside
-// the DDR records (ddr) exactly the target's A of turnOnTestDDR, and nothing
-// at all without them.
-func checkDDRExtra(t *testing.T, what string, m *dns.Msg, ddr bool) {
+// checkDDRExtra checks that the additional section of m, the OPT left out, is
+// empty: the DDR answer carries no address records, whatever the cache holds
+// for the target (the resolver's addresses are the hints), and a NODATA none
+// either.
+func checkDDRExtra(t *testing.T, what string, m *dns.Msg) {
 	t.Helper()
-	extra := extraAddresses(m)
-	if !ddr {
-		if len(extra) != 0 {
-			t.Errorf("%s: additional %v; want none without the DDR records", what, extra)
-		}
-		return
-	}
-	var a *dns.A
-	for _, rr := range m.Extra {
-		if rr.Header().Rrtype != dns.TypeOPT {
-			a, _ = rr.(*dns.A)
-		}
-	}
-	if len(extra) != 1 || a == nil || a.Hdr.Name != "imr.example.net." || a.A.String() != "192.0.2.53" {
-		t.Errorf("%s: additional %v; want imr.example.net. A 192.0.2.53 alone", what, extra)
+	if extra := extraAddresses(m); len(extra) != 0 {
+		t.Errorf("%s: additional %v; want nothing but the OPT", what, extra)
 	}
 }
 
@@ -477,7 +466,7 @@ func TestTrustADChainIntoResolverArpaEndsThere(t *testing.T) {
 							what, round, dns.RcodeToString[m.Rcode], m.Answer, len(m.Ns), m.AuthenticatedData,
 							q.cnames, wantLocal, q.data, q.ad)
 					}
-					checkDDRExtra(t, what+" ("+round+")", m, wantLocal > 0)
+					checkDDRExtra(t, what+" ("+round+")", m)
 				}
 
 				for _, fresh := range []bool{false, true} {
@@ -534,7 +523,8 @@ func countChainAnswer(t *testing.T, what string, rrs []dns.RR) (cnames, local, d
 // A chain from outside a trust-ad forward zone that reaches it, and whose
 // trust-ad link points at _dns.resolver.arpa, ends there as a chain wholly
 // inside either does: the CNAMEs, NOERROR, no AD, and the DDR records after
-// them with the target's A beside them while DDR is on, to a DNS client and
+// them, with nothing in the additional section, while DDR is on, to a DNS
+// client and
 // to Query as a client's, fresh and from the cache. The resolver's own
 // lookup gets no DDR records. The trust-ad answer is cached cut at
 // resolver.arpa and is the data at the chain's last name, so the DDR records
@@ -605,7 +595,7 @@ func TestMixedChainIntoResolverArpaGetsTheLocalAnswer(t *testing.T) {
 						t.Errorf("%s: answer %v, want the CNAME at %s first", what, m.Answer[0], q.qname)
 					}
 				}
-				checkDDRExtra(t, what, m, wantLocal > 0)
+				checkDDRExtra(t, what, m)
 			}
 
 			for _, fresh := range []bool{false, true} {
@@ -642,13 +632,14 @@ func TestMixedChainIntoResolverArpaGetsTheLocalAnswer(t *testing.T) {
 	}
 }
 
-// The additional section of the DDR answer holds only the target's own A and
-// AAAA records, and with DO their own RRSIGs. A trust-ad answer is cached
-// whole under its question, so when the trust-ad upstream answers the
-// target's A with a CNAME chain, the entry under <target, A> holds the CNAME
-// and another name's A. Those used to go into the additional section as the
-// target's addresses, with the chain's signatures for a DO client.
-func TestDDRAddressesAreTheTargetsOwn(t *testing.T) {
+// The DDR answer carries no address records: the additional section holds
+// nothing but the OPT, with DO and without, though the cache holds the
+// target's A and AAAA as served answers with their RRSIGs (here a trust-ad
+// CNAME chain for the A, the target's own AAAA). The question is about the
+// resolver itself, whose addresses are the hints. The served AAAA and its
+// RRSIG used to go into the additional section, and before that the chain's
+// CNAME and the other name's A too.
+func TestDDRAnswerHasNoAddresses(t *testing.T) {
 	withAD := func(answer []dns.RR) *dns.Msg {
 		m := &dns.Msg{Answer: answer}
 		m.AuthenticatedData = true
@@ -686,28 +677,16 @@ func TestDDRAddressesAreTheTargetsOwn(t *testing.T) {
 		t.Fatalf("<imr.example.net., A> in the cache: %+v; want the trust-ad chain", c)
 	}
 
+	if c := imr.Cache.Get("imr.example.net.", dns.TypeAAAA); c == nil || c.RRset == nil || len(c.RRset.RRs) != 1 || len(c.RRset.RRSIGs) != 1 {
+		t.Fatalf("<imr.example.net., AAAA> in the cache: %+v; want the signed AAAA", c)
+	}
+
 	for _, do := range []bool{false, true} {
 		m := ddrAsk(t, imr, "_dns.resolver.arpa.", dns.TypeSVCB, &edns0.MsgOptions{RD: true, DO: do})
 		checkDDRRecords(t, fmt.Sprintf("DO=%v", do), m.Answer)
-		var aaaa, sigs int
-		for _, rr := range m.Extra {
-			h := rr.Header()
-			switch {
-			case h.Rrtype == dns.TypeOPT:
-			case h.Name == "imr.example.net." && h.Rrtype == dns.TypeAAAA:
-				aaaa++
-			case h.Name == "imr.example.net." && h.Rrtype == dns.TypeRRSIG && rr.(*dns.RRSIG).TypeCovered == dns.TypeAAAA:
-				sigs++
-			default:
-				t.Errorf("DO=%v: %v in the additional section; only the target's own AAAA and its RRSIG belong there", do, rr)
-			}
-		}
-		wantSigs := 0
-		if do {
-			wantSigs = 1
-		}
-		if aaaa != 1 || sigs != wantSigs {
-			t.Errorf("DO=%v: additional %v; want the target's AAAA and %d RRSIG", do, extraAddresses(m), wantSigs)
+		checkDDRExtra(t, fmt.Sprintf("DO=%v", do), m)
+		if m.IsEdns0() == nil {
+			t.Errorf("DO=%v: no OPT in the response to an EDNS query", do)
 		}
 	}
 }
@@ -1055,9 +1034,10 @@ func ddrAsk(t *testing.T, imr *Imr, qname string, qtype uint16, opts *edns0.MsgO
 	return cw.got
 }
 
-// The DDR answer: the records, the target's addresses the cache holds and
-// serves, no AD, whether or not RD is set. Everything else in resolver.arpa
-// is NODATA (RFC 9462 section 6.4).
+// The DDR answer: the records, nothing in the additional section although the
+// cache holds the target's A (served) and AAAA (bogus), no AD, whether or not
+// RD is set. Everything else in resolver.arpa is NODATA (RFC 9462 section
+// 6.4).
 func TestDDRAnswer(t *testing.T) {
 	imr := ddrTestImr(t)
 	exp := time.Now().Add(time.Hour)
@@ -1066,8 +1046,6 @@ func TestDDRAnswer(t *testing.T) {
 		State: cache.ValidationStateIndeterminate, Expiration: exp, Ttl: 3600,
 		RRset: &core.RRset{Name: "imr.example.net.", Class: dns.ClassINET, RRtype: dns.TypeA, RRs: rrs(t, "imr.example.net. 3600 IN A 192.0.2.53")},
 	})
-	// A bogus AAAA is not served to a direct question, and not beside the
-	// answer either.
 	imr.Cache.Set("imr.example.net.", dns.TypeAAAA, &cache.CachedRRset{
 		Name: "imr.example.net.", RRtype: dns.TypeAAAA, Rcode: uint8(dns.RcodeSuccess), Context: cache.ContextAnswer,
 		State: cache.ValidationStateBogus, Expiration: exp, Ttl: 3600,
@@ -1079,15 +1057,7 @@ func TestDDRAnswer(t *testing.T) {
 		if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 4 || m.AuthenticatedData {
 			t.Fatalf("RD=%v: rcode %s, %d answers, AD %v; want NOERROR, 4 SVCB, no AD", rd, dns.RcodeToString[m.Rcode], len(m.Answer), m.AuthenticatedData)
 		}
-		var extra []string
-		for _, rr := range m.Extra {
-			if rr.Header().Rrtype != dns.TypeOPT {
-				extra = append(extra, rr.String())
-			}
-		}
-		if len(extra) != 1 || !strings.Contains(extra[0], "192.0.2.53") {
-			t.Errorf("RD=%v: additional %v, want only the target's A", rd, extra)
-		}
+		checkDDRExtra(t, fmt.Sprintf("RD=%v", rd), m)
 		if m.IsEdns0() == nil {
 			t.Errorf("RD=%v: no OPT in the response to an EDNS query", rd)
 		}
@@ -1174,8 +1144,11 @@ func TestDDROff(t *testing.T) {
 // dohpath, and the port, when none is stated, the transport's default (853
 // for DoT and DoQ, 443 for DoH; RFC 9461 section 4.2); and the RFC 9462
 // section 4 rule on the TargetName, which must be neither "." nor
-// resolver.arpa. The target's A goes in the additional section, where that
-// client takes its addresses from.
+// resolver.arpa. No address records go in the additional section, though the
+// target's A is cached: that client takes a record's addresses from the
+// additional section when there are any, else from its hints, else it looks
+// up the target's addresses itself. Here every record but the one of the
+// wildcard listener has hints.
 func TestDDRAnswerOnTheWire(t *testing.T) {
 	imr := ddrTestImr(t)
 	imr.Cache.Set("imr.example.net.", dns.TypeA, &cache.CachedRRset{
@@ -1249,15 +1222,7 @@ func TestDDRAnswerOnTheWire(t *testing.T) {
 	if got, want := strings.Join(endpoints, " "), "doq/853 dot/853 dot/8853 h2/443"; got != want {
 		t.Errorf("endpoints %s, want %s", got, want)
 	}
-	var addrs int
-	for _, rr := range got.Extra {
-		if a, ok := rr.(*dns.A); ok && a.Hdr.Name == "imr.example.net." {
-			addrs++
-		}
-	}
-	if addrs != 1 {
-		t.Errorf("additional %v: want the target's A", got.Extra)
-	}
+	checkDDRExtra(t, "on the wire", got)
 }
 
 // The shared builder: SvcParams in key order, an IPv4-mapped hint as an IPv4

@@ -146,9 +146,9 @@ type ClientStatsConf struct {
 // is NODATA. Read at startup: a change needs a restart.
 type DDRConf struct {
 	// TargetName is the TargetName of every record: the name a client sends
-	// as SNI and checks the resolver's certificate against, and whose A and
-	// AAAA go in the additional section when the cache holds them. Not "."
-	// and not resolver.arpa or a name below it (RFC 9462 section 4).
+	// as SNI and checks the resolver's certificate against. Its A and AAAA
+	// are never added to the answer: the resolver's addresses are the hints.
+	// Not "." and not resolver.arpa or a name below it (RFC 9462 section 4).
 	TargetName string `yaml:"target-name" mapstructure:"target-name"`
 }
 

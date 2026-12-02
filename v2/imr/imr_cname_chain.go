@@ -570,7 +570,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		// resolver's own and signed by no one, so nothing validates it.
 		m.SetRcode(r, dns.RcodeSuccess)
 		m.Answer = answer
-		imr.addDDRAtChainEnd(r, m, final.Name, qtype, msgoptions)
+		imr.addDDRAtChainEnd(r, m, final.Name, qtype)
 		m.AuthenticatedData = false
 	case final.Context == cache.ContextNXDOMAIN || final.Context == cache.ContextNoErrNoAns:
 		final = imr.revalidateDenial(ctx, final, msgoptions)
@@ -594,7 +594,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		// for the trust-ad name (writeAnswer), and no AD.
 		if final.RRset != nil {
 			if _, _, end := chainIntoResolverArpa(final.Name, final.RRset.RRs); end != "" {
-				imr.addDDRAtChainEnd(r, m, end, qtype, msgoptions)
+				imr.addDDRAtChainEnd(r, m, end, qtype)
 				m.AuthenticatedData = false
 			}
 		}

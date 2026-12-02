@@ -152,8 +152,11 @@ imrengine:
   listener is bound on; a wildcard listener (`0.0.0.0`, `[::]`) gives none,
   and loopback and link-local addresses are left out beside others. A DoH
   record has `alpn=h2` and `listeners.doh-path` as its `dohpath`.
-- The target's A and AAAA go in the additional section when the cache holds
-  them as an answer it would serve. Nothing is looked up for them.
+- The answer has no address records in the additional section: the
+  target's A and AAAA are neither looked up nor taken from the cache. The
+  question is about the resolver itself, which may have no name in the DNS,
+  and its addresses are the hints above. A client that needs more resolves
+  the target name itself.
 - NODATA while `target-name` is unset, and while no encrypted listener runs
   (none configured, or the certificate did not load); the log says which.
   The resolver embedded in tdns-auth and tdns-agent runs no listeners, so
