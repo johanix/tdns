@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -264,5 +265,112 @@ func TestKeysCachedWhileTheDSIsFetchedSurvive(t *testing.T) {
 					ValidationStateToString[got.State], got.EDECode, got.RRset == want.RRset, rrcache.HoldsRRset(got, old.dnskey))
 			}
 		})
+	}
+}
+
+// #1235: an entry without an RRset -- a denial that came without an SOA, or
+// one markRRsetBogus stored when nothing was cached -- has no records whose
+// identity tells it from another entry: nil is nil. Matched only by expiry
+// and state, another such entry stored while the first was being judged,
+// with the same expiry and state and anything else different, took the
+// verdict reached on the first. markRRsetBogus and SetVerdict write over an
+// entry without an RRset only while every field is as it was read. Each case
+// here stores, meanwhile, the entry judged with one field changed. Every
+// field of CachedRRset is tried, so one added and not compared fails here.
+func TestAVerdictOnAnEntryWithoutRecordsLandsOnlyWhileItIsUnchanged(t *testing.T) {
+	const qname = "nodata.example."
+	k := rrsetKey(qname, dns.TypeA)
+	writers := []struct {
+		name   string
+		write  func(rrcache *RRsetCacheT, judged *CachedRRset)
+		marked ValidationState
+	}{
+		{"MarkRRsetBogus", func(rrcache *RRsetCacheT, judged *CachedRRset) {
+			rrcache.MarkRRsetBogus(qname, dns.TypeA, nil, judged, true)
+		}, ValidationStateBogus},
+		{"SetVerdict", func(rrcache *RRsetCacheT, judged *CachedRRset) {
+			rrcache.SetVerdict(judged, ValidationStateIndeterminate, 0, "")
+		}, ValidationStateIndeterminate},
+	}
+	type change struct {
+		name      string
+		meanwhile func(t *testing.T, rrcache *RRsetCacheT, judged *CachedRRset)
+		lands     bool
+	}
+	changes := []change{
+		{"unchanged", func(*testing.T, *RRsetCacheT, *CachedRRset) {}, true},
+		{"stored again as it was", func(t *testing.T, rrcache *RRsetCacheT, judged *CachedRRset) {
+			again := *judged
+			rrcache.Set(qname, dns.TypeA, &again)
+		}, true},
+	}
+	for i := 0; i < reflect.TypeOf(CachedRRset{}).NumField(); i++ {
+		field := reflect.TypeOf(CachedRRset{}).Field(i).Name
+		changes = append(changes, change{field + " changed", func(t *testing.T, rrcache *RRsetCacheT, judged *CachedRRset) {
+			newer := *judged
+			changeField(t, field, reflect.ValueOf(&newer).Elem().Field(i))
+			rrcache.RRsets.Set(k, newer)
+		}, false})
+	}
+	for _, w := range writers {
+		for _, c := range changes {
+			t.Run(w.name+", "+c.name, func(t *testing.T) {
+				rrcache := negCache(t)
+				rrcache.RRsets.Set(k, CachedRRset{
+					Name: qname, RRtype: dns.TypeA, Rcode: uint8(dns.RcodeSuccess), Context: ContextNoErrNoAns,
+					State: ValidationStateInsecure, Ttl: 300, Expiration: Now().Add(300 * time.Second),
+					NegAuthority:  []*core.RRset{{Name: "example.", RRtype: dns.TypeNSEC}},
+					WildcardProof: []*core.RRset{{Name: "example.", RRtype: dns.TypeNSEC}},
+				})
+				judged := rrcache.Peek(qname, dns.TypeA)
+				c.meanwhile(t, rrcache, judged)
+				want := *rrcache.Peek(qname, dns.TypeA)
+
+				w.write(rrcache, judged)
+
+				got := rrcache.Peek(qname, dns.TypeA)
+				switch {
+				case got == nil:
+					t.Fatal("entry gone after the write")
+				case c.lands && got.State != w.marked:
+					t.Errorf("the entry judged was not written: %s, want %s",
+						ValidationStateToString[got.State], ValidationStateToString[w.marked])
+				case !c.lands && (got.State != want.State || got.RRset != want.RRset):
+					t.Errorf("the entry stored meanwhile took the verdict: %s, want %s as stored",
+						ValidationStateToString[got.State], ValidationStateToString[want.State])
+				}
+			})
+		}
+	}
+}
+
+// changeField gives v, the field named field of a CachedRRset, another value.
+func changeField(t *testing.T, field string, v reflect.Value) {
+	t.Helper()
+	if !v.CanSet() {
+		t.Fatalf("field %s cannot be set: teach changeField to change it", field)
+	}
+	switch v.Interface().(type) {
+	case time.Time:
+		v.Set(reflect.ValueOf(v.Interface().(time.Time).Add(time.Second)))
+		return
+	case *core.RRset:
+		v.Set(reflect.ValueOf(&core.RRset{Name: "other.example.", RRtype: dns.TypeA}))
+		return
+	case []*core.RRset:
+		v.Set(reflect.ValueOf([]*core.RRset{{Name: "example.", RRtype: dns.TypeNSEC}}))
+		return
+	}
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString(v.String() + "x")
+	case reflect.Bool:
+		v.SetBool(!v.Bool())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		v.SetUint(v.Uint() + 1)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(v.Int() + 1)
+	default:
+		t.Fatalf("field %s is a %s: teach changeField to change it", field, v.Type())
 	}
 }

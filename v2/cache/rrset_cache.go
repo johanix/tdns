@@ -276,16 +276,16 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 // reached on: judged, as the caller read it before it began to judge, or nil
 // when nothing was cached then. mark gives the entry its new state, EDE and
 // records, and must not touch the cache. The write is made only while judged
-// is still the entry cached -- the same records, the same expiry and the same
-// state, as SetVerdict checks -- or, when judged is nil, while nothing is
-// cached. Deciding and writing are one step, under the lock the write takes.
-// Judging can take network round trips, and an entry another writer stored,
-// changed or removed meanwhile is newer than the verdict: it is left as it
-// is. On judged, mark is applied to the entry as stored, so the fields it
-// does not set stay as they are. In that same write the entry keeps its
-// expiry, with the Ttl that goes with it, when that is earlier than the one
-// its records now give it: a re-store never extends an entry's life (see
-// set), whatever records mark gave it. It reports whether it wrote.
+// is still the entry cached (stillJudged, as SetVerdict checks), or, when
+// judged is nil, while nothing is cached. Deciding and writing are one step,
+// under the lock the write takes. Judging can take network round trips, and
+// an entry another writer stored, changed or removed meanwhile is newer than
+// the verdict: it is left as it is. On judged, mark is applied to the entry
+// as stored, so the fields it does not set stay as they are. In that same
+// write the entry keeps its expiry, with the Ttl that goes with it, when that
+// is earlier than the one its records now give it: a re-store never extends
+// an entry's life (see set), whatever records mark gave it. It reports
+// whether it wrote.
 func (rrcache *RRsetCacheT) markJudged(qname string, qtype uint16, judged *CachedRRset, mark func(e *CachedRRset)) bool {
 	if judged == nil {
 		e := &CachedRRset{
@@ -298,7 +298,7 @@ func (rrcache *RRsetCacheT) markJudged(qname string, qtype uint16, judged *Cache
 		return rrcache.SetUnless(qname, qtype, e, func(CachedRRset) bool { return true })
 	}
 	return rrcache.RRsets.UpdateIf(rrsetKey(qname, qtype), func(stored CachedRRset) (CachedRRset, bool) {
-		if stored.RRset != judged.RRset || !stored.Expiration.Equal(judged.Expiration) || stored.State != judged.State {
+		if !stillJudged(&stored, judged) {
 			return stored, false
 		}
 		e := stored
@@ -309,6 +309,47 @@ func (rrcache *RRsetCacheT) markJudged(qname string, qtype uint16, judged *Cache
 		}
 		return e, true
 	})
+}
+
+// stillJudged reports whether stored, the entry cached now, is still judged,
+// the entry a verdict was reached on: the same records, the same expiry and
+// the same state. Records are told apart by their RRset. Fresh data always
+// arrives in an RRset of its own, and an entry stored again keeps the RRset
+// it had, so one stored again with another field changed is still the entry
+// judged (see set). An entry without an RRset has no records to tell it by:
+// nil is nil, and another such entry stored meanwhile with the same expiry
+// and state would pass for it. It is the entry judged only while every field
+// is as judged had it, its RRset slices holding the same RRsets. Another entry
+// that matches it in every field holds what judged held, and a verdict
+// written on it is the one that would have been written had it not been
+// stored.
+func stillJudged(stored, judged *CachedRRset) bool {
+	if stored.RRset != judged.RRset || !stored.Expiration.Equal(judged.Expiration) || stored.State != judged.State {
+		return false
+	}
+	if stored.RRset != nil {
+		return true
+	}
+	return stored.Name == judged.Name && stored.RRtype == judged.RRtype && stored.Rcode == judged.Rcode &&
+		stored.CompactDenial == judged.CompactDenial && stored.Ttl == judged.Ttl && stored.Context == judged.Context &&
+		stored.EDECode == judged.EDECode && stored.EDEText == judged.EDEText && stored.Transport == judged.Transport &&
+		stored.SynthesizedFrom == judged.SynthesizedFrom &&
+		sameRRsets(stored.NegAuthority, judged.NegAuthority) && sameRRsets(stored.WildcardProof, judged.WildcardProof)
+}
+
+// sameRRsets reports whether a and b hold the same RRsets, the same pointers
+// in the same order. The records are not read: a cached RRset is shared, and
+// identity is what tells one store from another.
+func sameRRsets(a, b []*core.RRset) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // evictOldestRRset removes the entry with the earliest expiration time from the RRsets cache.
@@ -1346,16 +1387,16 @@ func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *co
 // with what is left of it.
 //
 // The verdict is stored only while that entry is still the one cached: the
-// same records, the same expiry and the state judged had. Validation can take
-// a while, and another query may have replaced the entry meanwhile; a verdict
-// reached for one entry is never written onto another. It reports whether the
-// verdict was stored.
+// same records, the same expiry and the state judged had (stillJudged).
+// Validation can take a while, and another query may have replaced the entry
+// meanwhile; a verdict reached for one entry is never written onto another.
+// It reports whether the verdict was stored.
 func (rrcache *RRsetCacheT) SetVerdict(judged *CachedRRset, state ValidationState, edeCode uint16, edeText string) bool {
 	if judged == nil {
 		return false
 	}
 	stored := rrcache.RRsets.UpdateIf(rrsetKey(judged.Name, judged.RRtype), func(stored CachedRRset) (CachedRRset, bool) {
-		if stored.RRset != judged.RRset || !stored.Expiration.Equal(judged.Expiration) || stored.State != judged.State {
+		if !stillJudged(&stored, judged) {
 			return stored, false
 		}
 		stored.State, stored.EDECode, stored.EDEText = state, edeCode, edeText
