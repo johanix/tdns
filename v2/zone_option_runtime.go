@@ -98,7 +98,9 @@ func (zd *ZoneData) setOptionLocked(opt ZoneOption, on bool) {
 		next[o] = v
 	}
 	next[opt] = on
+	wasOriginating := zoneMayOriginateContent(zd)
 	zd.setOptionsLocked(next)
+	zd.markRelayCopyIfOriginationEnded(wasOriginating)
 }
 
 // setOptionsLocked replaces the zone's options. It is the one way the field is

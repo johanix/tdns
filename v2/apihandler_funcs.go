@@ -439,6 +439,17 @@ func APIcommand(conf *Config, rtr *mux.Router) func(w http.ResponseWriter, r *ht
 	}
 }
 
+// ConfigOperatorCommands are the /config commands an operator runs, per
+// daemon type ("identity" is the CLI's own). Every one has a command of the
+// same name under `config` in that daemon's CLI tree (design 2026-11-26,
+// change 4; a test in v2/cli checks it). transport-signal-release is
+// `config transport-signal --release`.
+var ConfigOperatorCommands = map[AppType][]string{
+	AppTypeAuth:  {"reload", "reload-zones", "reload-tsig", "status", "transport-signal"},
+	AppTypeAgent: {"reload", "reload-zones", "reload-tsig", "status"},
+	AppTypeImr:   {"reload", "status"},
+}
+
 func APIconfig(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 
@@ -519,8 +530,10 @@ func APIconfig(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 			resp.Do53QueriesRefused = conf.Internal.do53QueriesRefused.Load()
 			// Every daemon that carries an IMR — tdns-imr itself or the
 			// embedded resolver in tdns-auth/tdns-agent — reports its state.
-			resp.Imr = Globals.ImrEngine.StatusReport()
+			resp.Imr = Globals.Imr().StatusReport()
 			resp.Proc = CollectProcStatus()
+			resp.Access = conf.apiAccessStatus().withoutComments()
+			fillApiTCPStatus(&resp)
 			health := "Configuration is ok"
 			if len(resp.ServerErrors) > 0 {
 				health = fmt.Sprintf("DEGRADED: %d active error(s)", len(resp.ServerErrors))
@@ -528,9 +541,23 @@ func APIconfig(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 			resp.Msg = fmt.Sprintf("%s: %s, boot time: %s, last config reload: %s",
 				Globals.App.Name, health, Globals.App.ServerBootTime.Format(TimeLayout), Globals.App.ServerConfigTime.Format(TimeLayout))
 
+		case "identity":
+			// Which daemon this is: the ConfigFile every reply carries, and
+			// nothing else to compute. tdns-ncli asks before it uses a local
+			// admin socket, which another daemon could hold.
+			resp.Msg = Globals.App.Name
+
 		default:
 			resp.ErrorMsg = fmt.Sprintf("Unknown config command: %s", cp.Command)
 			resp.Error = true
+		}
+
+		// Every reply says which daemon gave it: its config file, absolute
+		// from its own working directory. A client on its host checks that
+		// the daemon it reached (for a reload, the one that reloaded) is the
+		// one whose config it means.
+		if cfg := conf.Internal.CfgFile; cfg != "" {
+			resp.ConfigFile = absConfigFile(cfg)
 		}
 
 		w.Header().Set("Content-Type", "application/json")

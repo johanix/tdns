@@ -4,8 +4,6 @@
 #   listeners.addresses    (validated: required)
 #   listeners.transports   (validated: required)
 #   log.file               (validated: required, and read before anything else)
-#   apiserver.apikey       (not validated, but the API router refuses to start
-#                           without it, and that aborts startup)
 #
 # Everything else below is optional and shown with its default.
 #
@@ -32,6 +30,10 @@ listeners:
    # /dns-query. Nothing advertises the path, so clients need the full URI
    # template, e.g. https://resolver.example/dns-query{?dns}.
    # doh-path:            /dns-query
+   # The certificate of the DoT, DoH and DoQ listeners. For a client to
+   # verify the endpoints it discovers through _dns.resolver.arpa
+   # (imrengine.ddr below, RFC 9462 section 4.2), it carries the resolver's
+   # addresses as iPAddress subjectAltNames, beside imrengine.ddr.target-name.
    # certfile:            /etc/tdns/certs/imr.crt
    # keyfile:             /etc/tdns/certs/imr.key
 
@@ -48,17 +50,30 @@ imrengine:
    # Per-client transport counters: for each client address, how many queries
    # arrived over Do53 (UDP, TCP), DoT, DoQ and DoH, since startup or the last
    # reset ("tdns-cli imr stats client-transports"). They record client addresses,
-   # never query names, and are off by default. Read at startup: changing
-   # "enabled" needs a restart, not a reload.
+   # never query names, and are off by default. How many clients they hold is
+   # tuning.client-stats-slots (below). Read at startup: changing "enabled"
+   # needs a restart, not a reload.
    # client-stats:
    #    enabled:     false
-   #    max-clients: 4096      # least recently seen evicted into a total
+
+   # Discovery of designated resolvers (RFC 9462): the answer to
+   # _dns.resolver.arpa SVCB lists the DoT, DoQ and DoH listeners that run,
+   # with this TargetName, the name in the listeners' certificate. Unset, or
+   # with no encrypted listener, the answer is NODATA. A host name: not ".",
+   # nor resolver.arpa or a name below it, nor an address, and no port or
+   # URL. Takes a restart.
+   # ddr:
+   #    target-name: imr.example.net
 
    # IMR Options (all are boolean flags, no values needed):
    # - query-for-transport: Query for transport signals opportunistically when observed
    # - always-query-for-transport: Always query for new auth servers
    # - query-for-transport-tlsa: Query for TLSA records for encrypted transports
    # - transport-signal-type: Specify "svcb" (default) or "tsync"
+   # - qname-minimisation: Hide the full query name from servers above the
+   #   zone that holds it (RFC 9156). Off when absent. For a standalone
+   #   tdns-imr; leave it off in a copied config so the query stream matches
+   #   the resolver tests.
    # - allow-loopback-nameservers: Also query nameserver addresses on this host
    #   (127.0.0.0/8, ::1, 0.0.0.0, ::) that come from referrals, glue or address
    #   lookups. Off by default: a delegation cannot point the resolver at
@@ -72,11 +87,14 @@ imrengine:
    # DNSSEC trust anchors, in any of the three forms below (they add up).
    #
    # If none is set, the daemon uses the IANA root anchor compiled into the
-   # binary (KSK-2017 20326 and KSK-2024 38696), but ONLY with the compiled-in
-   # root hints (root-hints unset) and the root neither forwarded nor a stub
-   # zone. With a root-hints file, a "zone: ." forward or a stub for "." the
-   # root may be a private one: the daemon then uses no anchor at all,
-   # validates nothing, and warns at start. Set the anchor for the root you use.
+   # binary (KSK-2017 20326 and KSK-2024 38696). With the compiled-in root
+   # hints (root-hints unset) and the root neither forwarded nor a stub zone it
+   # does so at once. With a root-hints file, a "zone: ." forward or a stub for
+   # "." the root may be a private one, so at start the daemon asks the root for
+   # its DNSKEY RRset and uses the compiled-in anchor only if the root serves a
+   # key that matches it and signs the set with a signature valid now. A private
+   # root does not match: the daemon then uses no anchor at all, validates
+   # nothing, and warns. Set the anchor for the root you use.
    # Validation is on by default — require-dnssec-validation defaults to true.
    #
    # trust-anchor-ds and trust-anchor-dnskey take one record, or several, one
@@ -98,14 +116,26 @@ imrengine:
    #
    # `servers:` is a list of OBJECTS, not a list of addresses. A bare list of
    # IPs does not decode into []AuthServer, and the daemon refuses to start.
-   # `addrs:` holds BARE IP literals -- no port, no host:port.
-   # `alpn:` is optional and defaults to do53.
+   # `addrs:` holds BARE IP literals -- no port, no host:port. An IPv6
+   # address in brackets is read as the bare one. An address with a port is
+   # left out, with a warning: the configuration cannot give a stub server
+   # a port of its own. Earlier builds dialed an address written as ip:port
+   # at that port; a stub whose addresses all carry a port now gets no
+   # answer (SERVFAIL).
+   # `transport:` is optional: the transports to ask the server over, with
+   # their weights written as in an OOTS signal, e.g. "dot:100" (DoT first,
+   # every query) or "doq:30,dot:70". Without it the server is asked over
+   # do53. Do53 stays the last resort when the transports given fail,
+   # whatever `transport:` says, udp:0 included; only a query that asks for
+   # strict privacy (the PRIVACY EDNS(0) option) goes without it. The old
+   # `alpn:` list is refused: give each transport it lists weight 100 in
+   # `transport:` instead, so alpn: [ dot ] is "dot:100".
    # stubs:
    #    - zone:  internal.example.
    #      servers:
-   #         - name:   ns1.internal.example.
-   #           addrs:  [ 192.0.2.53, 2001:db8::53 ]
-   #           alpn:   [ do53 ]
+   #         - name:      ns1.internal.example.
+   #           addrs:     [ 192.0.2.53, 2001:db8::53 ]
+   #           transport: "dot:100"
 
    # Forward zones: send queries for names at or below `zone:` as RECURSIVE
    # queries (RD=1) to the listed upstream resolvers, in order, first usable
@@ -162,6 +192,7 @@ imrengine:
    # default. Inspect the effective values at runtime with `dump tuning`
    # (interactive mode) or `tdns-cli agent imr dump-tuning`.
    # tuning:
+   #    client-stats-slots: 128   # clients the client-stats counters hold; least recently seen evicted into a total
    #    backoff:
    #       first-failure:     15s    # first backoff after a server failure
    #       max-failure:       1h     # ceiling (raised to first-failure if set lower)
@@ -184,6 +215,8 @@ imrengine:
    #    cache-min-ttl:            0  # seconds, as in Unbound; floor (0 = none)
    #    zone-state-recheck:     30s  # how long an insecure or indeterminate zone verdict stands
    #    nsec3-max-iterations:    10  # NSEC3 proofs above this are not judged (RFC 9276)
+   #    qmin-max-iterations:     10  # probe rounds for one name (RFC 9156); at least 1
+   #    qmin-one-label:           4  # of those rounds, how many add a single label; 0 up to the maximum-1
 
 # DNSSEC algorithms whose DNSKEY/RRSIG payloads are large for UDP. When a
 # referral DS RRset uses one, the IMR fetches the child zone's DNSKEY over TCP
@@ -212,19 +245,33 @@ dnssec:
    large-algorithms: [ MLDSA*, SLHDSA*, FALCON*, CROSS* ]
    dnskey-query-transport: use_ds_signal
 
-# The HTTP management API. apikey is effectively required: SetupSimpleAPIRouter
-# returns an error when it is empty, and that aborts tdns-imr startup.
-# addresses, by contrast, is optional — omit it and the API simply does not
-# listen while the resolver keeps running.
+# The management API. Nothing here is required: the local admin socket is on
+# by default, and there is no API key. addresses is optional — omit it and the
+# API does not listen on TCP while the resolver keeps running.
 apiserver:
-   apikey:     "REPLACE-ME-with-a-long-random-string"
    addresses:  [ 127.0.0.1:8080 ]
-   # usetls defaults to TRUE when not set. With usetls true you must also give
-   # certfile/keyfile, or the API listener fails to start (the resolver itself
-   # keeps running). Set it false for a plaintext API on loopback.
-   usetls:     false
-   # certfile:   /etc/tdns/certs/api.crt
-   # keyfile:    /etc/tdns/certs/api.key
+   # The TCP API is TLS 1.3. The certificate is certfile/keyfile below, or,
+   # with neither set, certs/tdns-imr-api.crt and .key next to this file,
+   # which the daemon writes (self-signed) at its first start; clients verify
+   # it by its certificate pin (tdns-ncli config add writes the pin).
+   # Local admin socket: the management API without TLS, for root on this
+   # host (whoever can open the socket is admin). The directory is
+   # created 0700 if missing; one that group or others can enter is refused.
+   # tdns-ncli config add uses it when run as root.
+   socket:     /var/run/tdns/tdns-imr.sock
+   # Network clients, by certificate pin, with roles (read-only,
+   # read-write): the access file. It is always read, at
+   # <config dir>/<config name>-access.yaml, here /etc/tdns/tdns-imr-access.yaml. Without it the
+   # daemon takes no TLS clients and the socket is the only way in.
+   # Create it to take them (touch is enough; it must not be writable by
+   # group or others), then add clients with tdns-ncli <daemon> client ...
+   # or tdns-ncli config add. The daemon writes what is in it and never
+   # creates it. access-file: only moves it; see guide/config-tdns-auth.md.
+   # access-file: /etc/tdns/tdns-imr-access.yaml
+   # Only to use a pair of your own; one per daemon (a certificate two
+   # daemons share lets a client pinned to one accept the other).
+   # certfile:   /etc/tdns/certs/tdns-imr-api.crt
+   # keyfile:    /etc/tdns/certs/tdns-imr-api.key
 
 log:
    file:                /var/log/tdns/tdns-imr.log
@@ -232,6 +279,9 @@ log:
    # max-size:          20      # MB before the file is rotated (default 20)
    # max-backups:       3       # rotated files kept (default 3)
    # max-age:           14      # days a rotated file is kept (default 14)
+   # subsystems:                # per-subsystem level overrides
+   #    imr:            debug   # the resolver: priming, cache, listeners
+   #    imr-lookups:    debug   # the resolver's lookups
 
 # Optional second config file, merged on top of this one. This is the only
 # `imr.`-prefixed key; it is read directly and is not part of `imrengine:`.

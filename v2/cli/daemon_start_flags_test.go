@@ -57,12 +57,12 @@ func TestDaemonStartFlagsCarryTheInstanceConfig(t *testing.T) {
 	// included.
 	root, start = newTree()
 	root.PersistentFlags().Set("config", "/tmp/explicit.yaml")
-	if got, want := flags(start, &ApiDetails{Name: "tdns-imr"}), []string{"--config", "/tmp/explicit.yaml"}; !reflect.DeepEqual(got, want) {
+	if got, want := flags(start, &ApiDetails{Name: "imr"}), []string{"--config", "/tmp/explicit.yaml"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("entry with no config-file: and --config: %q, want %q", got, want)
 	}
 
 	_, start = newTree()
-	if got := flags(start, &ApiDetails{Name: "tdns-imr"}); len(got) != 0 {
+	if got := flags(start, &ApiDetails{Name: "imr"}); len(got) != 0 {
 		t.Errorf("entry with no config-file: %q, want none", got)
 	}
 	if got := flags(start, nil); len(got) != 0 {
@@ -84,9 +84,9 @@ func TestDaemonStartFlagsCarryTheInstanceConfig(t *testing.T) {
 	}
 }
 
-// What `imr2 config mwe` tells the operator: an entry whose config-file: is
-// the file it wrote and the start command uses (the .mwe when the config was
-// already there), and a check through imr2's own entry.
+// What `imr2 config mwe` tells the operator: config add for the file it
+// wrote and the start command uses (the .mwe when the config was already
+// there), its access file to create, and a check through imr2's own entry.
 func TestImrConfigMweOutputForAnInstance(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "tdns-imr2.yaml")
@@ -97,8 +97,11 @@ func TestImrConfigMweOutputForAnInstance(t *testing.T) {
 	out := captureStdout(t, func() { runImrConfigMwe("imr2", cfg) })
 
 	mwe := cfg + ".mwe"
-	if !strings.Contains(out, "config-file: "+mwe+"\n") {
-		t.Errorf("the entry's config-file: is not the written %s:\n%s", mwe, out)
+	if !strings.Contains(unwrapCommands(out), "tdns-ncli config add --name imr2 "+mwe+"\n") {
+		t.Errorf("config add does not name imr2 and the written %s:\n%s", mwe, out)
+	}
+	if !strings.Contains(out, "touch "+filepath.Join(dir, "tdns-imr2.yaml-access.yaml")+"\n") {
+		t.Errorf("no touch line for the access file:\n%s", out)
 	}
 	if !strings.Contains(out, "tdns-imr --config "+mwe) {
 		t.Errorf("the start command does not use %s:\n%s", mwe, out)
@@ -108,5 +111,61 @@ func TestImrConfigMweOutputForAnInstance(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(cfg); string(b) != "# the existing config\n" {
 		t.Error("the existing config was changed")
+	}
+}
+
+// command: may carry arguments, as an operator writes it: split as a shell
+// would, and a --config in it agreeing with config-file: passed once.
+func TestDaemonCommandLine(t *testing.T) {
+	for _, tc := range []struct {
+		name, command string
+		flags         []string
+		bin           string
+		args          []string
+		err           string
+	}{
+		{"binary only", "/usr/local/libexec/tdns-auth", []string{"--config", "/etc/tdns-enc/tdns-auth.yaml"},
+			"/usr/local/libexec/tdns-auth", []string{"--config", "/etc/tdns-enc/tdns-auth.yaml"}, ""},
+		{"testor's auth2", "/usr/local/libexec/tdns-auth --config /etc/tdns-enc/tdns-auth.yaml", []string{"--config", "/etc/tdns-enc/tdns-auth.yaml", "--debug"},
+			"/usr/local/libexec/tdns-auth", []string{"--config", "/etc/tdns-enc/tdns-auth.yaml", "--debug"}, ""},
+		{"--config= spelling", "/usr/local/libexec/tdns-auth --config=/etc/tdns-enc/tdns-auth.yaml", []string{"--config", "/etc/tdns-enc/tdns-auth.yaml"},
+			"/usr/local/libexec/tdns-auth", []string{"--config=/etc/tdns-enc/tdns-auth.yaml"}, ""},
+		{"no config-file", "/usr/local/libexec/tdns-auth --config /etc/tdns-enc/tdns-auth.yaml", nil,
+			"/usr/local/libexec/tdns-auth", []string{"--config", "/etc/tdns-enc/tdns-auth.yaml"}, ""},
+		{"disagreeing --config", "/usr/local/libexec/tdns-auth --config /etc/tdns-site/tdns-auth.yaml", []string{"--config", "/etc/tdns-enc/tdns-auth.yaml"},
+			"", nil, "make them the same"},
+		{"quoted", `'/opt/my tdns/tdns-auth' -v "--config" /etc/a\ b.yaml`, nil,
+			"/opt/my tdns/tdns-auth", []string{"-v", "--config", "/etc/a b.yaml"}, ""},
+		{"unclosed quote", `/usr/local/libexec/tdns-auth 'x`, nil, "", nil, "not closed"},
+		{"empty", "", []string{"--debug"}, "", []string{"--debug"}, ""},
+		// After "--" an option is an argument: the generated flags go
+		// before it, where the daemon reads them as options.
+		{"ends in --", "/usr/local/libexec/tdns-imr --", []string{"--config", "/etc/instance.yaml"},
+			"/usr/local/libexec/tdns-imr", []string{"--config", "/etc/instance.yaml", "--"}, ""},
+		{"arguments after --", "/usr/local/libexec/tdns-imr -v -- --config /etc/x.yaml", []string{"--config", "/etc/instance.yaml"},
+			"/usr/local/libexec/tdns-imr", []string{"-v", "--config", "/etc/instance.yaml", "--", "--config", "/etc/x.yaml"}, ""},
+		// The daemon takes the last --config: every one in command: counts.
+		{"two config files", "/usr/local/libexec/tdns-imr --config /etc/a.yaml --config /etc/b.yaml", []string{"--config", "/etc/a.yaml"},
+			"", nil, "names two config files"},
+		{"the same file twice", "/usr/local/libexec/tdns-imr --config /etc/a.yaml --config=/etc/a.yaml", []string{"--config", "/etc/a.yaml"},
+			"/usr/local/libexec/tdns-imr", []string{"--config", "/etc/a.yaml", "--config=/etc/a.yaml"}, ""},
+		// The daemons parse with pflag, which refuses a one-dash -config:
+		// refused here, before anything is stopped (Johan, 2026-11-23).
+		{"one-dash -config", "/usr/local/libexec/tdns-auth -config /etc/tdns-enc/tdns-auth.yaml", []string{"--config", "/etc/tdns-enc/tdns-auth.yaml"},
+			"", nil, "with one dash"},
+		{"one-dash -config=", "/usr/local/libexec/tdns-auth --config /etc/a.yaml -config=/etc/a.yaml --", []string{"--config", "/etc/a.yaml"},
+			"", nil, "with one dash"},
+		{"one-dash after --", "/usr/local/libexec/tdns-imr -- -config x", []string{"--config", "/etc/a.yaml"},
+			"/usr/local/libexec/tdns-imr", []string{"--config", "/etc/a.yaml", "--", "-config", "x"}, ""},
+	} {
+		bin, args, err := daemonCommandLine(tc.command, tc.flags)
+		switch {
+		case tc.err != "":
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%s: err = %v, want %q", tc.name, err, tc.err)
+			}
+		case err != nil || bin != tc.bin || !reflect.DeepEqual(args, tc.args):
+			t.Errorf("%s: %q %q %v, want %q %q", tc.name, bin, args, err, tc.bin, tc.args)
+		}
 	}
 }

@@ -6,6 +6,7 @@ package cache
 import (
 	"context"
 	"crypto"
+	"errors"
 	"log"
 	"os"
 	"testing"
@@ -70,7 +71,7 @@ func TestAZoneMarkedIndeterminateValidatesOnceTheStateLapses(t *testing.T) {
 
 	// While the state stands, the validator does not look (that is the point
 	// of recording it).
-	if got, _ := rrcache.ValidateRRsetWithParentZone(context.Background(), rrset, nil, nil); got != ValidationStateIndeterminate {
+	if got, _ := rrcache.ValidateRRset(context.Background(), rrset); got != ValidationStateIndeterminate {
 		t.Fatalf("within the retry interval: got %s, want indeterminate", ValidationStateToString[got])
 	}
 
@@ -78,12 +79,82 @@ func TestAZoneMarkedIndeterminateValidatesOnceTheStateLapses(t *testing.T) {
 	z.mu.Lock()
 	z.stateSince = time.Now().Add(-ZoneStateRecheck() - time.Second)
 	z.mu.Unlock()
-	got, err := rrcache.ValidateRRsetWithParentZone(context.Background(), rrset, nil, nil)
+	got, err := rrcache.ValidateRRset(context.Background(), rrset)
 	if err != nil {
-		t.Fatalf("ValidateRRsetWithParentZone: %v", err)
+		t.Fatalf("ValidateRRset: %v", err)
 	}
 	if got != ValidationStateSecure {
 		t.Fatalf("after the retry interval: got %s, want secure -- the zone stayed Indeterminate for good",
 			ValidationStateToString[got])
 	}
+}
+
+// cacheKidDS caches a Secure DS for kid's key in sec.example., as a DS the
+// parent has published since kid was last looked at.
+func cacheKidDS(t *testing.T, rrcache *RRsetCacheT, k *zoneKey, kid kidZone) {
+	t.Helper()
+	ds := kid.dnskey.RRs[0].(*dns.DNSKEY).ToDS(dns.SHA256)
+	ds.Hdr.Ttl = 300
+	rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, RRset: k.sign(t, ds),
+		Context: ContextAnswer, State: ValidationStateSecure, Expiration: time.Now().Add(5 * time.Minute)})
+}
+
+// An Indeterminate verdict that ValidateDNSKEYs gives a zone with no ZoneMap
+// entry, because the parent's denial of its DS cannot be judged (NSEC3 over the
+// iteration limit), lapses ZoneStateRecheck after it was set, not after it was
+// first read: a DS published meanwhile is found by the next validation.
+func TestAnUnjudgedIndeterminateLapsesFromWhenItWasSet(t *testing.T) {
+	SetZoneStateRecheck(50 * time.Millisecond)
+	t.Cleanup(func() { SetZoneStateRecheck(0) })
+	rrcache, k := secCache(t)
+	seedDSDenial(t, rrcache, secKid, k.sign(t, soaFor(t, secZone)),
+		k.sign(t, nsec3In(secZone, secKid, false, 0, DefaultNSEC3MaxIterations+1, dns.TypeNS)))
+	if _, ok := rrcache.ZoneMap.Get(secKid); ok {
+		t.Fatalf("precondition: %s already has a ZoneMap entry", secKid)
+	}
+	kid := newKidZone(t)
+	if got, _ := rrcache.ValidateDNSKEYs(context.Background(), kid.dnskey.Clone()); got != ValidationStateIndeterminate {
+		t.Fatalf("ValidateDNSKEYs = %s, want indeterminate", ValidationStateToString[got])
+	}
+	time.Sleep(200 * time.Millisecond)
+	cacheKidDS(t, rrcache, k, kid)
+	if got, _ := rrcache.ValidateDNSKEYs(context.Background(), kid.dnskey.Clone()); got != ValidationStateSecure {
+		t.Errorf("ValidateDNSKEYs 200ms after the Indeterminate verdict was set (recheck 50ms) = %s, want secure",
+			ValidationStateToString[got])
+	}
+}
+
+// The Indeterminate mark that a signer-key fetch leaves on a zone with no
+// ZoneMap entry starts its recheck clock when it is first read (GetState), not
+// when it is set: the validation that sets it returns at once. After a quiet
+// spell the next validation still reads Indeterminate, which starts the clock,
+// and the chain is followed again once that has stood ZoneStateRecheck.
+func TestAFetchedSignerMarkStartsItsClockWhenFirstRead(t *testing.T) {
+	SetZoneStateRecheck(50 * time.Millisecond)
+	t.Cleanup(func() { SetZoneStateRecheck(0) })
+	rrcache, k := secCache(t)
+	kid := newKidZone(t)
+	withFetch(rrcache, func(_ context.Context, qname string, qtype uint16) (*core.RRset, error) {
+		if core.EqualNames(qname, secKid) && qtype == dns.TypeDNSKEY {
+			return kid.dnskey.Clone(), nil
+		}
+		return nil, errors.New("no answer")
+	})
+	validate := func(when string, want ValidationState) {
+		t.Helper()
+		got, err := rrcache.ValidateRRset(context.Background(), kid.www.Clone())
+		if err != nil || got != want {
+			t.Fatalf("%s: got %s (err %v), want %s", when, ValidationStateToString[got], err, ValidationStateToString[want])
+		}
+	}
+	if _, ok := rrcache.ZoneMap.Get(secKid); ok {
+		t.Fatalf("precondition: %s already has a ZoneMap entry", secKid)
+	}
+	// No DS for kid: its fetched keys validate Indeterminate, and kid is marked.
+	validate("no DS", ValidationStateIndeterminate)
+	time.Sleep(200 * time.Millisecond)
+	cacheKidDS(t, rrcache, k, kid)
+	validate("200ms after the mark (recheck 50ms), its first read", ValidationStateIndeterminate)
+	time.Sleep(200 * time.Millisecond)
+	validate("200ms after the mark was first read", ValidationStateSecure)
 }

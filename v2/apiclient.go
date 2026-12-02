@@ -8,10 +8,11 @@ package tdns
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"io"
+	"net"
 	"os"
 	"strings"
 
@@ -20,116 +21,155 @@ import (
 	"net/url"
 )
 
-func NewClient(name, baseurl, apikey, authmethod, rootcafile string) *ApiClient {
+// ClientOptions is how a management API client verifies the daemon and
+// authenticates itself. Over TCP that is TLS with the daemon's certificate
+// pins (Pins) and the operator's client certificate (ClientCert); on the
+// daemon's local admin socket (a unix:///path base URL) it is nothing: the
+// socket's file permissions are the authentication. There is no API key.
+type ClientOptions struct {
+	// Pins are the daemon's SPKI SHA-256 pins: its leaf certificate's must
+	// be one of these (no name, no expiry check; the pin is the trust
+	// anchor). An https client without pins refuses every connection.
+	Pins []string
+	// PinFix, when set, is added to the refusal of a daemon whose pin is
+	// not one of Pins: how the caller's user takes the daemon's new pins.
+	PinFix string
+	// ClientCert is presented on the TLS connection.
+	ClientCert *tls.Certificate
+	// ExpectConfigFile, for a local socket client, is the config file the
+	// daemon must run. Every request carries it (ExpectConfigFileHeader), and
+	// a daemon that runs another config refuses the request before acting
+	// on it: the check is part of the very request that does the work, so a
+	// daemon that took the socket after an earlier check cannot run it.
+	ExpectConfigFile string
+}
+
+// ExpectConfigFileHeader carries ClientOptions.ExpectConfigFile. A daemon
+// refuses a request whose header names another config file than its own
+// (412), whatever the request.
+const ExpectConfigFileHeader = "X-Tdns-Config-File"
+
+// expectConfigTransport adds the ExpectConfigFileHeader to every request.
+type expectConfigTransport struct {
+	base http.RoundTripper
+	file string
+}
+
+func (t expectConfigTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set(ExpectConfigFileHeader, t.file)
+	return t.base.RoundTrip(r)
+}
+
+// NewClientWithOptions builds a management API client for baseurl.
+func NewClientWithOptions(name, baseurl string, o ClientOptions) *ApiClient {
 	api := ApiClient{
-		Name:       name,
-		BaseUrl:    baseurl,
-		apiKey:     apikey,
-		AuthMethod: authmethod,
+		Name:    name,
+		BaseUrl: baseurl,
 	}
 
-	tlsconfig := &tls.Config{}
-
-	if rootcafile == "insecure" {
-		tlsconfig.InsecureSkipVerify = true
-	} else if rootcafile == "tlsa" {
-
-		// In the TLSA case, do nothing here, the TLSConfig will be filled in from the Agent side afterwards.
-
-		// use TLSA RR for verification
-		//		tlsconfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-		//			for _, rawCert := range rawCerts {
-		//				cert, err := x509.ParseCertificate(rawCert)
-		//				if err != nil {
-		//					return fmt.Errorf("failed to parse certificate: %v", err)
-		//				}
-		//				if cert.Subject.CommonName != sc.Identity {
-		//					return fmt.Errorf("unexpected certificate common name (should have been %s)", sc.Identity)
-		//				}
-		//
-		//				err = tdns.VerifyCertAgainstTlsaRR(sc.Details[tdns.MsignerMethodDNS].TlsaRR, rawCert)
-		//				if err != nil {
-		//					return fmt.Errorf("failed to verify certificate against TLSA record: %v", err)
-		//				}
-		//			}
-		//			return nil
-		//		}
-	} else {
-		rootCAPool := x509.NewCertPool()
-		// rootCA, err := os.ReadFile(viper.GetString("musicd.rootCApem"))
-		rootCA, err := os.ReadFile(rootcafile)
-		if err != nil {
-			lgApi.Error("reading cert failed", "err", err)
-			os.Exit(1)
+	// unix:///path is the daemon's local admin socket. Every request is
+	// dialled to that socket whatever the URL's host says, so the URL the rest
+	// of this client builds is plain http on a fixed host. No TLS, and no
+	// credential: the daemon authenticates the socket by file permissions.
+	// A unix:// URL whose path is not absolute is still a socket URL: it must
+	// not fall through to the TCP client, so every request fails, saying why.
+	if strings.HasPrefix(baseurl, "unix://") {
+		path, ok := unixSocketPath(baseurl)
+		api.Socket = path
+		api.BaseUrl = "http://localhost/api/v1"
+		var tr http.RoundTripper = &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				if !ok {
+					return nil, fmt.Errorf("baseurl %s: a local socket is unix:///absolute/path", baseurl)
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", path)
+			},
 		}
-		lgApi.Debug("creating API client with root CAs", "name", name, "rootcafile", rootcafile)
-
-		rootCAPool.AppendCertsFromPEM(rootCA)
-		tlsconfig.RootCAs = rootCAPool
+		if o.ExpectConfigFile != "" {
+			// Absolute, from this process's working directory: the daemon
+			// has another one, and compares with its own absolute path.
+			tr = expectConfigTransport{base: tr, file: absConfigFile(o.ExpectConfigFile)}
+		}
+		api.Client = &http.Client{Transport: tr}
+		return &api
 	}
 
-	//	} else {
-	//		rootCAPool := x509.NewCertPool()
-	//		// rootCA, err := os.ReadFile(viper.GetString("musicd.rootCApem"))
-	//		rootCA, err := os.ReadFile(rootcafile)
-	//		if err != nil {
-	//			log.Fatalf("reading cert failed : %v", err)
-	//		}
-	//		if debug {
-	//			log.Printf("NewClient: Creating '%s' API client based on root CAs in file '%s'\n", name, rootcafile)
-	//		}
-	//
-	//		rootCAPool.AppendCertsFromPEM(rootCA)
-
-	//		api.Client = &http.Client{
-	//			Transport: &http.Transport{
-	//				TLSClientConfig: &tls.Config{
-	//					RootCAs: rootCAPool,
-	//				},
-	//			},
-	//		}
-	//	}
-	api.Client = &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: tlsconfig,
+	// TLS 1.3, as the daemon serves it. Pinning replaces chain building:
+	// InsecureSkipVerify turns off the default verification and
+	// VerifyConnection, which still runs (on resumed connections too), is
+	// the gate. With no pins it refuses every daemon.
+	pins, fix := append([]string(nil), o.Pins...), o.PinFix
+	tlsconfig := &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(pins) == 0 {
+				return fmt.Errorf("no certificate pin for the daemon, so it cannot be verified")
+			}
+			err := verifyServerPin(cs, pins)
+			if err != nil && fix != "" {
+				err = fmt.Errorf("%w; fix: %s", err, fix)
+			}
+			return err
 		},
 	}
-	// api.Debug = Globals.Debug
-	//api.Verbose = Globals.Verbose
-	// log.Printf("client is a: %T\n", api.Client)
-
-	//	if Globals.Debug {
-	//		log.Printf("Setting up %s API client:\n", name)
-	//		log.Printf("* baseurl is: %s \n* apikey is: %s \n* authmethod is: %s \n",
-	//			api.BaseUrl, api.apiKey, api.AuthMethod)
-	//	}
-
+	if o.ClientCert != nil {
+		tlsconfig.Certificates = []tls.Certificate{*o.ClientCert}
+	}
+	api.Client = &http.Client{
+		Transport: httpsOnly{&http.Transport{
+			TLSClientConfig: tlsconfig,
+		}},
+	}
 	return &api
+}
+
+// httpsOnly refuses every request that is not https before it is sent: an
+// http:// base URL, or a redirect to one, would go out in plaintext with no
+// pin checked (VerifyConnection runs only in a TLS handshake).
+type httpsOnly struct{ base http.RoundTripper }
+
+func (t httpsOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "https" {
+		return nil, fmt.Errorf("%s: the management API is https only", r.URL.Redacted())
+	}
+	return t.base.RoundTrip(r)
+}
+
+// unixSocketPath returns the socket path of a unix:///path base URL.
+func unixSocketPath(baseurl string) (string, bool) {
+	const prefix = "unix://"
+	if !strings.HasPrefix(baseurl, prefix) {
+		return "", false
+	}
+	p := strings.TrimPrefix(baseurl, prefix)
+	if !strings.HasPrefix(p, "/") {
+		return "", false
+	}
+	return p, true
+}
+
+// verifyServerPin is the VerifyConnection gate for a pinned daemon: the leaf
+// certificate's SPKI SHA-256 must match one of pins.
+func verifyServerPin(cs tls.ConnectionState, pins []string) error {
+	if len(cs.PeerCertificates) == 0 {
+		return fmt.Errorf("the daemon presented no certificate")
+	}
+	got := SPKISHA256(cs.PeerCertificates[0])
+	for _, want := range pins {
+		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
+			return nil
+		}
+	}
+	return fmt.Errorf("the daemon's certificate has pin %s, which is not one of the %d pinned for this entry (the daemon's certificate changed, or this is not the daemon you meant)", got, len(pins))
 }
 
 // request helper function
 func (api *ApiClient) requestHelper(req *http.Request) (int, []byte, error) {
 
 	req.Header.Add("Content-Type", "application/json")
-
-	if api.AuthMethod == "" || api.AuthMethod == "none" {
-		// no auth needed
-	} else if api.AuthMethod == "X-API-Key" {
-		if api.apiKey == "" {
-			return 0, nil, fmt.Errorf("X-API-Key auth method requires apiKey to be set")
-		}
-		req.Header.Add("X-API-Key", api.apiKey)
-	} else if api.AuthMethod == "Authorization" {
-		if api.apiKey == "" {
-			return 0, nil, fmt.Errorf("authorization auth method requires apiKey to be set")
-		}
-		req.Header.Add("Authorization", fmt.Sprintf("token %s", api.apiKey))
-	} else {
-		lgApi.Error("unknown auth method", "method", api.AuthMethod)
-		return 501, []byte{}, fmt.Errorf("unknown auth method: %s", api.AuthMethod)
-	}
-
-	lgApi.Debug("sending request", "authMethod", api.AuthMethod)
 
 	resp, err := api.Client.Do(req)
 
@@ -148,7 +188,25 @@ func (api *ApiClient) requestHelper(req *http.Request) (int, []byte, error) {
 		lgApi.Debug("received response data", "bytes", len(buf), "data", prettyJSON.String())
 	}
 
+	// A refusal made before any handler runs (the access check's 401, 403,
+	// 413 or 503) has a plain-text body, not the JSON the callers decode.
+	// Return it as an error, so that the operator sees the daemon's own
+	// words instead of a JSON parse error. A non-2xx reply with a JSON body
+	// is a handler's own and goes back as before.
+	if err == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) && !json.Valid(buf) {
+		return resp.StatusCode, buf, plainHTTPError(resp.StatusCode, buf)
+	}
+
 	return resp.StatusCode, buf, err
+}
+
+// plainHTTPError is the error for a non-2xx reply whose body is plain text.
+func plainHTTPError(status int, body []byte) error {
+	msg := strings.TrimSpace(string(body))
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+	return fmt.Errorf("HTTP %d from the daemon: %s", status, msg)
 }
 
 func (api *ApiClient) Post(endpoint string, data []byte) (int, []byte, error) {
@@ -227,11 +285,7 @@ func (api *ApiClient) UrlReport(method, endpoint string, data []byte) {
 		return
 	}
 
-	if api.UseTLS {
-		fmt.Printf("API%s: apiurl: %s (using TLS)\n", method, api.BaseUrl+endpoint)
-	} else {
-		fmt.Printf("API%s: apiurl: %s (not using TLS)\n", method, api.BaseUrl+endpoint)
-	}
+	fmt.Printf("API%s: apiurl: %s\n", method, api.BaseUrl+endpoint)
 
 	if (method == http.MethodPost) || (method == http.MethodPut) {
 		var prettyJSON bytes.Buffer
@@ -249,11 +303,7 @@ func (api *ApiClient) UrlReportNG(method, fullurl string, data []byte) {
 		return
 	}
 
-	if api.UseTLS {
-		fmt.Printf("API%s: apiurl: %s (using TLS)\n", method, fullurl)
-	} else {
-		fmt.Printf("API%s: apiurl: %s (not using TLS)\n", method, fullurl)
-	}
+	fmt.Printf("API%s: apiurl: %s\n", method, fullurl)
 
 	if (method == http.MethodPost) || (method == http.MethodPut) {
 		var prettyJSON bytes.Buffer
@@ -329,13 +379,6 @@ func (api *ApiClient) RequestNG(method, endpoint string, data interface{}, dieOn
 			continue // Try next address
 		}
 		req.Header.Add("Content-Type", "application/json")
-		if api.AuthMethod == "X-API-Key" {
-			req.Header.Add("X-API-Key", api.apiKey)
-		} else if api.AuthMethod == "Authorization" {
-			req.Header.Add("Authorization", fmt.Sprintf("token %s", api.apiKey))
-		} else if api.AuthMethod == "none" {
-			// do not add any authentication header at all
-		}
 		resp, err = api.Client.Do(req)
 
 		if err != nil {
@@ -356,6 +399,9 @@ func (api *ApiClient) RequestNG(method, endpoint string, data interface{}, dieOn
 		if strings.Contains(lastErr.Error(), "connection refused") {
 			// Show which URLs were tried for better debugging
 			msg = fmt.Sprintf("Connection refused. Server process probably not running.\nTried addresses: %v\nBase URL: %s%s", addressesToTry, api.BaseUrl, endpoint)
+			if api.Socket != "" {
+				msg = fmt.Sprintf("Cannot reach the local admin socket %s: %v\n(daemon not running, or the socket is not yours to open)", api.Socket, lastErr)
+			}
 		} else {
 			msg = fmt.Sprintf("Error from API request %s: %v", method, lastErr)
 		}
@@ -488,13 +534,6 @@ func (api *ApiClient) RequestNGWithContext(ctx context.Context, method, endpoint
 		// }
 
 		req.Header.Add("Content-Type", "application/json")
-		if api.AuthMethod == "X-API-Key" {
-			req.Header.Add("X-API-Key", api.apiKey)
-		} else if api.AuthMethod == "Authorization" {
-			req.Header.Add("Authorization", fmt.Sprintf("token %s", api.apiKey))
-		} else if api.AuthMethod == "none" {
-			// do not add any authentication header at all
-		}
 		resp, err = api.Client.Do(req)
 
 		if err != nil {
@@ -515,6 +554,9 @@ func (api *ApiClient) RequestNGWithContext(ctx context.Context, method, endpoint
 		if strings.Contains(lastErr.Error(), "connection refused") {
 			// Show which URLs were tried for better debugging
 			msg = fmt.Sprintf("Connection refused. Server process probably not running.\nTried addresses: %v\nBase URL: %s%s", addressesToTry, api.BaseUrl, endpoint)
+			if api.Socket != "" {
+				msg = fmt.Sprintf("Cannot reach the local admin socket %s: %v\n(daemon not running, or the socket is not yours to open)", api.Socket, lastErr)
+			}
 		} else {
 			msg = fmt.Sprintf("Error from API request %s: %v", method, lastErr)
 		}

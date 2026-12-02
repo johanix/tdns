@@ -17,18 +17,13 @@ certfile/keyfile` are hard startup errors naming their new homes.
 ## Minimal working example
 
 Three keys are validated as required (`listeners.addresses`,
-`listeners.transports`, `log.file`), and one more is required in practice:
-`apiserver.apikey`. The API router refuses to build without an API key, and
-that error aborts startup — even though the resolver would otherwise not need
-the API at all.
+`listeners.transports`, `log.file`). The management API needs nothing: its
+local admin socket is on by default, and there is no API key.
 
 ```yaml
 listeners:
    addresses:   [ 127.0.0.1:53, '[::1]:53' ]   # required
    transports:  [ do53 ]                       # required
-
-apiserver:
-   apikey:  "a-long-random-string"             # required in practice
 
 log:
    file:   /var/log/tdns/tdns-imr.log          # required
@@ -37,24 +32,37 @@ log:
 
 Everything else defaults. Two caveats:
 
-**`apiserver.addresses` is optional.** Omit it and the management API simply
-does not listen, while the resolver runs normally. If you do set it, note that
-`apiserver.usetls` defaults to **true**, which then requires `certfile` and
-`keyfile`; otherwise the API listener fails to start (the resolver keeps
-running).
+**`apiserver.addresses` is optional.** Omit it and the management API does
+not listen on TCP, while the resolver runs normally and root on the host
+reaches it over the local admin socket. If you do set it, the TCP API is
+TLS 1.3, with `certfile`/`keyfile` or, with neither, a self-signed pair the
+daemon writes at its first start; TLS clients need a certificate in its
+access file (`<config dir>/tdns-imr-access.yaml`, which you create; see
+[the access file](config-tdns-auth.md#network-clients-and-roles-the-access-file)).
 
-**With no trust anchor configured, the compiled-in IANA root anchor is used —
-but only with the compiled-in root hints.** DNSSEC validation is on —
+**With no trust anchor configured, the compiled-in IANA root anchor is used
+when the root is the IANA root.** DNSSEC validation is on —
 `require-dnssec-validation` defaults to true. When none of the three anchor
 settings below is set, `imrengine.root-hints` is unset and the root is neither
 forwarded nor a stub zone, the resolver validates against the IANA root DS
 records compiled into the binary (KSK-2017, key tag 20326, and KSK-2024, key
-tag 38696), and logs that it does. A root-hints file, a `zone: .` forward or a
-stub for `.` may lead to a private root, and there the IANA anchor would make
-every signed answer bogus; with any of them and no anchor configured, the
-resolver uses no anchor at all, validates nothing (every signed answer is
-indeterminate), and logs a warning saying so. Configure the anchor for the root
-you use. See below.
+tag 38696), and logs that it does.
+
+A root-hints file, a `zone: .` forward or a stub for `.` may lead to the IANA
+root (a stub for `.` that names `b.root-servers.net`) or to a private one, and
+the config cannot tell which. So with any of them and no anchor configured, the
+resolver asks the root: it fetches the root's DNSKEY RRset and uses the
+compiled-in anchor if a key in it matches one of the compiled-in DS records and
+signs the set with a signature valid now. The choice is logged. Until it is
+made, answers are indeterminate, and lookups that require validation (TLSA and
+other security-sensitive ones, while `require-dnssec-validation` is true, the
+default) fail. While the root cannot be reached, or its signature is not valid
+by this host's clock, the fetch is repeated. A private root does not match, and
+the resolver then uses no anchor at all, validates nothing (every signed answer
+is indeterminate, and those lookups fail), and logs a warning saying so: the
+IANA anchor would make every signed answer bogus. Configure the anchor for a
+private root.
+See below.
 
 ## Trust anchors
 
@@ -89,7 +97,7 @@ interactive shell.
 |-----|---------|---------|
 | `listeners.addresses` | — | **required**. `addr:port` sockets to listen on |
 | `listeners.transports` | — | **required**. Any of `do53`, `dot`, `doh`, `doq` |
-| `listeners.certfile` / `keyfile` | — | required for `dot`/`doh`/`doq` |
+| `listeners.certfile` / `keyfile` | — | required for `dot`/`doh`/`doq`. For clients to verify the endpoints they discover through `_dns.resolver.arpa`, the certificate carries the resolver's addresses as iPAddress subjectAltNames: see [DDR](#discovery-of-designated-resolvers-ddr) |
 | `listeners.ports.{dot,doh,doq}` | 853/443/853 | per-transport listen ports (numbers) |
 | `listeners.doh-path` | `/dns-query` | the one HTTP path the DoH listener answers on, matched exactly; every other path gets 404. Same rules as in the [tdns-auth reference](config-tdns-auth.md#the-listeners-and-authengine-blocks). It sets only what this resolver serves: DoH to forwarding upstreams still goes to `/dns-query` |
 | `imrengine.active` | `true` | set `false` to disable the resolver entirely |
@@ -97,14 +105,92 @@ interactive shell.
 | `imrengine.require-dnssec-validation` | `true` | — |
 
 `imrengine.options:` accepts `query-for-transport`,
-`always-query-for-transport`, `query-for-transport-tlsa` and
-`transport-signal-type`. Transport-signal *processing* is always on: signals
+`always-query-for-transport`, `query-for-transport-tlsa`,
+`transport-signal-type` and `qname-minimisation`. `qname-minimisation` takes
+no value. When it is set, a server above the zone that holds the name is asked for a
+shortened form of the name, type A. The original name and type go only to a
+server known to hold the name (RFC 9156). Absent, the resolver
+sends the query as asked. It is left unset in the sample: a copied config then
+matches the resolver tests, and an operator of a standalone tdns-imr opts in.
+
+Transport-signal *processing* is always on: signals
 that arrive in the Additional section are applied whether or not these options
 are set; the options control whether the resolver goes looking for them. A
 strict-privacy query goes looking regardless, for the servers it knows nothing
 about, and waits up to `tuning.discovery.strict-wait` for the answers. So does
 any query left with no transport it may use, such as one whose only server
 answers only over encrypted transports and has not signalled them yet.
+
+## Discovery of designated resolvers (DDR)
+
+A client that knows only the resolver's address can ask it for
+`_dns.resolver.arpa. SVCB` over plain DNS, and learn its encrypted
+endpoints from the answer (RFC 9462). tdns-imr answers from the DoT, DoQ
+and DoH listeners it actually runs, once they are up:
+
+```
+_dns.resolver.arpa. 300 IN SVCB 1 imr.example.net. alpn="doq" ipv4hint="192.0.2.53"
+_dns.resolver.arpa. 300 IN SVCB 2 imr.example.net. alpn="dot" ipv4hint="192.0.2.53"
+_dns.resolver.arpa. 300 IN SVCB 3 imr.example.net. alpn="h2" ipv4hint="192.0.2.53" dohpath="/dns-query{?dns}"
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `imrengine.ddr.target-name` | — | the TargetName of the records: the name in the resolver's certificate, which a client sends as SNI. Unset, the answer is NODATA |
+
+```yaml
+imrengine:
+   ddr:
+      target-name:  imr.example.net
+```
+
+- One record per transport and port, DoQ first (priority 1), then DoT (2),
+  then DoH (3). The port is stated only when it is not the transport's
+  default (853 for DoT and DoQ, 443 for DoH): a client that does not
+  support the port key ignores every record that has one (RFC 9461
+  section 4.2). The hints are the addresses each
+  listener is bound on; a wildcard listener (`0.0.0.0`, `[::]`) gives none,
+  and loopback and link-local addresses are left out beside others. A DoH
+  record has `alpn=h2` and `listeners.doh-path` as its `dohpath`.
+- The answer has no address records in the additional section: the
+  target's A and AAAA are neither looked up nor taken from the cache. The
+  question is about the resolver itself, which may have no name in the DNS,
+  and its addresses are the hints above. A client that needs more resolves
+  the target name itself. This departs on purpose from RFC 9462 section 4,
+  which says the resolver SHOULD include those records.
+- NODATA while `target-name` is unset, and while no encrypted listener runs
+  (none configured, or the certificate did not load); the log says which.
+  The resolver embedded in tdns-auth and tdns-agent runs no listeners, so
+  it answers NODATA too.
+- `target-name` is a host name: not `.`, nor `resolver.arpa` or a name below
+  it (RFC 9462 section 4), nor an address, and no port, scheme or path
+  (`imr.example.net`, not `imr.example.net:853`). The daemon and `config
+  check` refuse anything else. A change takes a restart.
+- `resolver.arpa` is a locally served zone: no question in it is ever
+  forwarded or iterated, whatever forward or stub zone covers it, and every
+  question there other than `_dns.resolver.arpa. SVCB` is answered NODATA
+  (RFC 9462 section 6.4). A CNAME chain that leads into it ends at the
+  first name there, with what a question for that name gets: the records
+  above after the chain when it leads to `_dns.resolver.arpa.` and the
+  question is for SVCB, NODATA otherwise. A forward zone at or below
+  `resolver.arpa` is dropped at
+  start (a reload refuses the config) and a stub zone there is left out;
+  `config check` warns about either.
+- The answer is for clients: DNS queries and the management API's
+  resolve (`imr-resolve`). The resolver's own lookups, and the interactive
+  shell's `query`, which runs as one, get NODATA.
+
+**The certificate.** A client that discovers the endpoints this way checks
+the certificate of each (verified discovery, RFC 9462 section 4.2): it must
+chain to a trust anchor the client has, and carry the address the client
+asked, the resolver's plain-DNS address, in an **iPAddress** subjectAltName
+entry. The certificate is `listeners.certfile` (with `listeners.keyfile`),
+the one the DoT, DoH and DoQ listeners serve. So for verified discovery that
+certificate names the target-name as a DNS name **and** every address
+clients reach the resolver on as an IP address; a certificate with DNS names
+only, or a self-signed one, gets the endpoints used only opportunistically
+(a private or local resolver address, the endpoint on that same address,
+section 4.3) or not at all.
 
 ## Stub zones
 
@@ -113,19 +199,33 @@ iterating from the root. The resolver still iterates (RD=0) and follows
 referrals below the stub.
 
 `servers:` is a list of objects, not a list of addresses; `addrs:` holds bare
-IP literals (no port), and `alpn:` is optional (defaults to `do53`).
+IP literals (no port). An IPv6 address in brackets is read as the bare one.
+An address with a port is left out, with a warning in the log: the
+configuration cannot give a stub server a port of its own. Earlier builds
+dialed an address written as `ip:port` at that port, despite this rule; a stub
+whose addresses all carry a port now gets no answer (SERVFAIL).
+`transport:` is optional: the transports to ask the server over, with their
+weights written as in an OOTS signal, e.g. `"dot:100"` (DoT first, every
+query) or `"doq:30,dot:70"`. Without it the server is asked over `do53`.
+Do53 stays the last resort when the transports given fail, whatever
+`transport:` says, `udp:0` included; only a query that asks for strict privacy
+(the PRIVACY EDNS(0) option) goes without it.
 
 ```yaml
 imrengine:
    stubs:
       - zone:  internal.example.
         servers:
-           - name:   ns1.internal.example.
-             addrs:  [ 192.0.2.53, 2001:db8::53 ]
-             alpn:   [ do53 ]
+           - name:      ns1.internal.example.
+             addrs:     [ 192.0.2.53, 2001:db8::53 ]
+             transport: "dot:100"
 ```
 
-Both `zone` and `servers` are required in each entry.
+Both `zone` and `servers` are required in each entry. The old `alpn:` list on
+a stub server is refused: the daemon does not start on such a config, and a
+reload of one fails. Give each transport it lists weight 100 in `transport:`
+instead: `alpn: [ dot ]` is `transport: "dot:100"`, which selects as the list
+did.
 
 ## Forward zones
 
@@ -206,8 +306,9 @@ The rest of `imrengine:` is not reloadable — trust anchors, tuning, options,
 root hints and logging are consumed once at startup. Editing one of those and
 reloading reports it (`restart required for imrengine.tuning`) rather than
 silently ignoring it. So does a reload that adds or removes a forward or stub
-for `.` on a resolver with no anchor configured: it changes whether the
-compiled-in root anchor applies, and the anchor is loaded once, at startup.
+for `.` on a resolver with no anchor configured: it changes how the
+compiled-in root anchor is chosen (at once, or from the root's keys), and the
+anchor is loaded once, at startup.
 
 Startup behaviour: when a forward zone covers the root, the live `. NS`
 priming fetch is skipped — the hints are seeded offline and the cache is
@@ -298,6 +399,8 @@ imrengine:
       cache-min-ttl:             0      # seconds; floor on cached lifetimes (0 = none)
       zone-state-recheck:        30s    # how long an insecure or indeterminate zone verdict stands
       nsec3-max-iterations:      10     # NSEC3 proofs above this are not judged (RFC 9276)
+      qmin-max-iterations:       10     # probe rounds for one name (RFC 9156); at least 1
+      qmin-one-label:            4      # of those rounds, how many add a single label
 ```
 
 The `address-family` group is what demotes a broken IPv6 (or IPv4) path: once

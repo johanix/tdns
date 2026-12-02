@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	imrcore "github.com/johanix/tdns/v2/imr"
+
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -35,29 +37,6 @@ type ImrServerTransportStats struct {
 	Truncated uint64            `json:"truncated"`
 }
 
-// transportName returns the string name for t, with a stable fallback so an
-// unregistered transport (a future enum value missing from TransportToString)
-// never produces an empty-string map key in the API JSON.
-func transportName(t core.Transport) string {
-	if name, ok := core.TransportToString[t]; ok {
-		return name
-	}
-	return fmt.Sprintf("unknown-%d", t)
-}
-
-// transportCountsToStrings converts a transport-keyed counter map to a
-// name-keyed one for JSON transport over the API.
-func transportCountsToStrings(m map[core.Transport]uint64) map[string]uint64 {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make(map[string]uint64, len(m))
-	for t, c := range m {
-		out[transportName(t)] = c
-	}
-	return out
-}
-
 // transportWeightsToStrings converts a transport-keyed weight map to a
 // name-keyed one for JSON transport over the API.
 func transportWeightsToStrings(m map[core.Transport]uint8) map[string]uint8 {
@@ -66,7 +45,7 @@ func transportWeightsToStrings(m map[core.Transport]uint8) map[string]uint8 {
 	}
 	out := make(map[string]uint8, len(m))
 	for t, w := range m {
-		out[transportName(t)] = w
+		out[imrcore.TransportName(t)] = w
 	}
 	return out
 }
@@ -117,7 +96,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 
 		switch amp.Command {
 		case "imr-query":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -163,7 +142,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			resp.Msg = fmt.Sprintf("Cache entry for %s %s", qname, dns.TypeToString[qtype])
 
 		case "imr-flush":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -203,7 +182,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "imr-reset":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -214,7 +193,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 
 		case "imr-forward-list", "imr-forward-status", "imr-forward-probe",
 			"imr-stub-list", "imr-stub-status", "imr-stub-probe":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -259,7 +238,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "imr-show":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -341,7 +320,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			resp.Msg = "IMR tuning snapshot"
 
 		case "imr-dump-zone-backoffs":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -402,7 +381,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			// A lookup through the resolver, which is what "imr query" does
 			// inside tdns-imr's own shell. imr-query above reads the cache and
 			// nothing else; tdns-cli had no way to ask the daemon a question.
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -422,11 +401,11 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 				resp.ErrorMsg = fmt.Sprintf("unknown RR type: %s", qtypeStr)
 				return
 			}
-			// Asked as a DNS client asks (asClientQuery), so that it is
+			// Asked as a DNS client asks (imrcore.AsClientQuery), so that it is
 			// answered as dig is: a DS or DNSKEY question at a CNAME owner
 			// follows the CNAME (#875). It is counted as client traffic too,
 			// with no PRIVACY level.
-			ir, err := imr.ImrQuery(asClientQuery(r.Context()), qname, qtype, dns.ClassINET, nil)
+			ir, err := imr.ImrQuery(imrcore.AsClientQuery(r.Context()), qname, qtype, dns.ClassINET)
 			data := map[string]interface{}{"qname": qname, "qtype": dns.TypeToString[qtype]}
 			if ir != nil {
 				data["state"] = cache.ValidationStateToString[ir.ValidationState]
@@ -464,7 +443,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			// Per-client transport counters. "clients" (addresses or
 			// prefixes) only filters what is returned; "reset" clears the
 			// whole store afterwards, whatever the filter.
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.ClientStats == nil {
 				resp.Error = true
 				resp.ErrorMsg = "per-client transport counters are off (imrengine.client-stats.enabled; it takes effect at restart)"
@@ -494,7 +473,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			// below it) and "zone" (only the servers it lists) only filter
 			// what is returned; "reset" clears every server's counters
 			// afterwards, whatever the filter.
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -522,7 +501,7 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			resp.Data = imr.AuthTransportsSnapshot(filter, zone, reset)
 
 		case "imr-transport-stats":
-			imr := Globals.ImrEngine
+			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
 				resp.ErrorMsg = "IMR engine not available"
@@ -547,9 +526,9 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 						Zone:      item.Key,
 						Server:    name,
 						Weights:   transportWeightsToStrings(server.GetTransportWeights()),
-						Attempted: transportCountsToStrings(ts.Attempted),
-						Used:      transportCountsToStrings(ts.Used),
-						Failed:    transportCountsToStrings(ts.Failed),
+						Attempted: imrcore.TransportCountsToStrings(ts.Attempted),
+						Used:      imrcore.TransportCountsToStrings(ts.Used),
+						Failed:    imrcore.TransportCountsToStrings(ts.Failed),
 						Truncated: ts.Truncated,
 					})
 				}

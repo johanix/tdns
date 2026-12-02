@@ -56,12 +56,12 @@ func (kdb *KeyDB) SendSig0KeyUpdate(ctx context.Context, childpri, parpri string
 		removes = []dns.RR{}
 	}
 
-	if Globals.ImrEngine == nil {
+	if Globals.Imr() == nil {
 		return fmt.Errorf("imrEngine not initialized: cannot lookup DSYNC target for parent zone %s (scheme=UPDATE)",
 			Globals.ParentZone)
 	}
 
-	dsynctarget, err := Globals.ImrEngine.LookupDSYNCTarget(ctx, Globals.ParentZone, dns.TypeANY, core.SchemeUpdate)
+	dsynctarget, err := Globals.Imr().LookupDSYNCTarget(ctx, Globals.ParentZone, dns.TypeANY, core.SchemeUpdate)
 	if err != nil {
 		return fmt.Errorf("error from LookupDSYNCTarget for parent zone %s (scheme=UPDATE): %v",
 			Globals.ParentZone, err)

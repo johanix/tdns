@@ -5,7 +5,6 @@
 package cache
 
 import (
-	"log"
 	"strings"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -130,11 +129,11 @@ func (rrcache *RRsetCacheT) signalRRsetVerdict(rrset *core.RRset) ValidationStat
 	if state, ok := rrcache.reusableVerdict(rrset); ok {
 		return SignalState(state)
 	}
-	// No context and no fetcher: validateRRsetWithRRSIG then neither rechecks
-	// an insecure zone nor fetches a missing DNSKEY. A missing key is a chain
+	// No context: validateRRsetWithRRSIG then neither rechecks an insecure
+	// zone nor fetches a missing DNSKEY (canFetch). A missing key is a chain
 	// gap, Indeterminate, which is unknown here.
 	//lint:ignore SA1012 a nil context is what keeps validateRRsetWithRRSIG from fetching
-	state, _, err := rrcache.validateSignatures(nil, rrset, rrset.RRSIGs, rrcache.DnskeyCache, nil)
+	state, _, err := rrcache.validateSignatures(nil, rrset, rrset.RRSIGs)
 	if err != nil {
 		return SignalStateUnknown
 	}
@@ -149,6 +148,6 @@ func (rrcache *RRsetCacheT) equalToSecureCopy(rrset *core.RRset) bool {
 	if cached == nil || cached.State != ValidationStateSecure || cached.RRset == nil || len(cached.RRset.RRs) == 0 {
 		return false
 	}
-	differ, _, _ := cached.RRset.RRsetDiffer(rrset, log.Default(), false, false)
+	differ, _, _ := cached.RRset.RRsetDiffer(rrset, rrcache.DebugLog(), false, false)
 	return !differ
 }
