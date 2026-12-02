@@ -2151,7 +2151,7 @@ type ootsRecord struct {
 	raw      map[string]uint8
 	alpn     []string
 	port     uint16
-	target   string // the TargetName, "" for "." (the nameserver itself)
+	target   string // the TargetName, "" for "." (the nameserver itself; through an alias, see svcbSignalSet.forServer)
 	priority uint16
 	rdata    []byte
 }
@@ -2553,11 +2553,11 @@ func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, 
 	if set.alias {
 		// RFC 9460 section 2.4.1: the ServiceMode records beside an AliasMode
 		// one are ignored. The signal is the one the alias leads to, read with
-		// the whole path.
+		// the whole path, its "." the alias target's host (forServer).
 		if set.final != nil && !set.final.alias {
 			imr.lgDns().Debug("SVCB signal through an AliasMode record", "servername", server.Name,
 				"via", set.via, "state", pathState, "path", pathText)
-			res := imr.installSVCBSignal(server, set.final, guard)
+			res := imr.installSVCBSignal(server, set.final.forServer(server.Name), guard)
 			res.needsVerify = res.needsVerify || set.awaitsLookup
 			return res
 		}
@@ -2591,6 +2591,44 @@ func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, 
 	spec.Via, spec.Path = set.via, set.path
 	res.installed = ok && server.InstallSignal(guard, cache.BuildSignal(spec))
 	return res
+}
+
+// forServer is set, the final set of an alias path, as it applies to the
+// nameserver ns the alias started from. RFC 9460 section 2.5.2 makes a
+// TargetName of "." the owner of the ServiceMode record, and that owner is the
+// alias target, not ns: "." names the target's host, its owner without the
+// _dns. label. Unless that host is ns itself, a record with "." is a record
+// with a target like any other: honoured only on a Secure path
+// (honouredRecords), its port never joined onto ns's own address, and do53
+// dropped from it (dropDo53WithEndpoint). set is left as it is: it is shared
+// by every server the signal is installed on.
+func (set *svcbSignalSet) forServer(ns string) *svcbSignalSet {
+	host, _, _ := parseOwnerName(set.owner)
+	if host == "" || cache.ServerKey(host) == cache.ServerKey(ns) {
+		return set
+	}
+	out := *set
+	out.recs = withDotTarget(set.recs, host)
+	out.alpn = withDotTarget(set.alpn, host)
+	return &out
+}
+
+// withDotTarget is recs with each record whose TargetName is "." sent to
+// host. A record left with no token once do53 is dropped is dropped whole, as
+// one with a target is when it is read (dropDo53WithEndpoint).
+func withDotTarget(recs []ootsRecord, host string) []ootsRecord {
+	out := make([]ootsRecord, 0, len(recs))
+	for _, rec := range recs {
+		if rec.target == "" {
+			rec.raw = maps.Clone(rec.raw)
+			if !dropDo53WithEndpoint(rec.raw, rec.port, host) {
+				continue
+			}
+			rec.target = host
+		}
+		out = append(out, rec)
+	}
+	return out
 }
 
 // applySVCBSignalSet installs one server's SVCB signal from an Additional
