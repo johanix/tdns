@@ -110,12 +110,22 @@ type AuthServerStats struct {
 	TransportStats
 }
 
+// EvictedAuthServerStats is what the instances evicted from AuthServerMap in
+// the counting period had counted, folded together (authserver_slots.go), and
+// how many they were. It includes what queries still holding one counted
+// after it was evicted.
+type EvictedAuthServerStats struct {
+	Servers uint64
+	TransportStats
+}
+
 // AuthServerStats snapshots the transport-usage counters of every AuthServer
 // instance, once each, and returns them sorted by name with the start of the
-// counting period. With reset, each instance's counters are cleared in the same
-// step as its snapshot and a new period starts: all of them, always -- the
-// counters the per-zone listings show are the same ones.
-func (rrcache *RRsetCacheT) AuthServerStats(reset bool) (time.Time, []AuthServerStats) {
+// counting period and the evicted instances' total. With reset, each
+// instance's counters are cleared in the same step as its snapshot, the total
+// too, and a new period starts: all of them, always -- the counters the
+// per-zone listings show are the same ones.
+func (rrcache *RRsetCacheT) AuthServerStats(reset bool) (time.Time, []AuthServerStats, EvictedAuthServerStats) {
 	rrcache.statsMu.Lock()
 	defer rrcache.statsMu.Unlock()
 
@@ -173,8 +183,13 @@ func (rrcache *RRsetCacheT) AuthServerStats(reset bool) (time.Time, []AuthServer
 		}
 		out = append(out, s)
 	}
+	evicted := EvictedAuthServerStats{Servers: rrcache.evictedServers}
 	if reset {
+		evicted.TransportStats = rrcache.evicted.TakeTransportStats()
+		rrcache.evictedServers = 0
 		rrcache.statsSince = time.Now()
+	} else {
+		evicted.TransportStats = rrcache.evicted.SnapshotTransportStats()
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Name != out[j].Name {
@@ -182,5 +197,5 @@ func (rrcache *RRsetCacheT) AuthServerStats(reset bool) (time.Time, []AuthServer
 		}
 		return out[i].Shared && !out[j].Shared
 	})
-	return since, out
+	return since, out, evicted
 }

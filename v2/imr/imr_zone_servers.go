@@ -254,11 +254,32 @@ func (imr *Imr) nsLookup(ctx context.Context, nsname, zone string) <-chan struct
 		for _, z := range zones {
 			imr.storeZoneServers(z, map[string]*cache.AuthServer{key: srv})
 		}
+		// srv may be an instance the cache evicted while the lookup ran
+		// (serverAfterLookup). The signal reaches the instance the zones'
+		// maps list all the same: installTransportRRset installs it on
+		// every instance a zone's map lists, and the store above merged
+		// any signal srv held into that one.
 		if len(zones) > 0 && len(srv.GetTransportWeights()) == 0 {
 			imr.applyCachedTransportSignal(aliasWalkFor(ctx), owner, srv)
 		}
 	}(lctx, cancel)
 	return lookup.done
+}
+
+// serverAfterLookup is the instance to use for nsname in zone once its
+// address lookup (nsLookup) has ended: the one zone's cached server map lists
+// for the name, which is where the lookup stored what it found, or held when
+// the map lists none. held is the instance the caller took before it waited.
+// It is the same one, unless the cache evicted held while the lookup ran
+// (cache/authserver_slots.go): then the lookup's store put the addresses on
+// the instance the cache holds now, and held has none of them.
+func (imr *Imr) serverAfterLookup(zone, nsname string, held *cache.AuthServer) *cache.AuthServer {
+	if sm, ok := imr.Cache.ServerMap.Get(zone); ok {
+		if srv := sm[cache.ServerKey(nsname)]; srv != nil {
+			return srv
+		}
+	}
+	return held
 }
 
 // resolveZoneServersInBackground resolves the addresses of nsnames, the
