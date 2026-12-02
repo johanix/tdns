@@ -185,6 +185,29 @@ func TestAStrippedAnswerFromASecureZoneIsNotServed(t *testing.T) {
 	}
 }
 
+// A glue address revalidated from a zone held Secure, its RRSIG stripped, is
+// cached Bogus with the EDE that says why, RRSIGs Missing, as the lookup
+// before it caches it (#1219). revalidateGlueRR stored the verdict without
+// the EDE, and a query for the address from the cache got EDE 6.
+func TestRevalidatedStrippedGlueKeepsItsEDE(t *testing.T) {
+	imr := strippingImr(t)
+	servers, ok := imr.Cache.ServerMap.Get(strippedZone)
+	if !ok || servers["ns."+strippedZone] == nil {
+		t.Fatalf("test setup: no stub server for %s", strippedZone)
+	}
+	imr.revalidateGlueRR(context.Background(), strippedZone, strippedWWW, dns.TypeA, servers["ns."+strippedZone], true)
+
+	e := imr.Cache.Peek(strippedWWW, dns.TypeA)
+	if e == nil || e.State != cache.ValidationStateBogus || e.EDECode != dns.ExtendedErrorCodeRRSIGsMissing {
+		t.Fatalf("after revalidateGlueRR: %+v; want Bogus with EDE %d (RRSIGs Missing)", e, dns.ExtendedErrorCodeRRSIGsMissing)
+	}
+	m := askResponder(t, imr, strippedWWW, verdictQuery{do: true})
+	if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeRRSIGsMissing {
+		t.Errorf("from the cache: %s with EDE %d, want SERVFAIL with EDE %d (RRSIGs Missing)",
+			dns.RcodeToString[m.Rcode], edeOf(m), dns.ExtendedErrorCodeRRSIGsMissing)
+	}
+}
+
 // What the fix must not break: a child delegated insecurely from the secure zone,
 // on the same server, so it has no ZoneMap entry of its own and the closest zone
 // the resolver knows for its data is the secure parent. The parent's NSEC for

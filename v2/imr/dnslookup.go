@@ -3631,10 +3631,16 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 	// as cleared by a broken server. An unsigned NS RRset from a zone held
 	// Secure, AA set or not, had its signatures stripped on the way, and is
 	// Bogus unless the parent side proves the delegation insecure.
-	var vstate cache.ValidationState
-	vstate, err = imr.Cache.ValidateRRset(ctx, rrset)
+	//
+	// A Bogus verdict is stored with the EDE that says why (RRSIGs Missing
+	// for those stripped signatures), as a fresh answer's is. Stored
+	// without it, the SERVFAIL for the NS RRset carried DNSSEC Bogus, and
+	// so did a validation of the same RRset later, which reuses the
+	// verdict cached (reusableVerdict).
+	var verdict cache.AnswerVerdict
+	verdict, err = imr.Cache.ValidateRRsetVerdict(ctx, rrset)
 	if err != nil {
-		imr.Cache.Logger.Printf("*** revalidateReferralNS: Error from ValidateRRset: %v", err)
+		imr.Cache.Logger.Printf("*** revalidateReferralNS: Error from ValidateRRsetVerdict: %v", err)
 	}
 
 	// An answer cached while the NS RRset was fetched and validated (a
@@ -3649,7 +3655,9 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 			Rcode:      uint8(rcode),
 			RRset:      rrset,
 			Context:    cache.ContextAnswer,
-			State:      vstate,
+			State:      verdict.State,
+			EDECode:    verdict.EDECode,
+			EDEText:    verdict.EDEText,
 			Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
 			Transport:  core.TransportDo53, // revalidateReferralNS - default to Do53
 		}, func(stored cache.CachedRRset) bool {
@@ -3752,11 +3760,14 @@ func (imr *Imr) revalidateGlueRR(ctx context.Context, zonename, host string, rrt
 	if c := imr.Cache.Peek(host, rrtype); c != nil && c.RRset == rrset {
 		proof = c.WildcardProof
 	}
-	// Always call ValidateRRset - it will check zone state even when there are no RRSIGs
-	var vstate cache.ValidationState
-	vstate, err = imr.Cache.ValidateRRset(ctx, rrset)
+	// Validated even when there are no RRSIGs: the zone state decides then.
+	// A Bogus verdict is stored with the EDE that says why, as handleAnswer
+	// stores it. Without it, an address whose RRSIGs were stripped was
+	// served from the cache with DNSSEC Bogus, not RRSIGs Missing.
+	var verdict cache.AnswerVerdict
+	verdict, err = imr.Cache.ValidateRRsetVerdict(ctx, rrset)
 	if err != nil {
-		imr.Cache.Logger.Printf("*** revalidateGlueRR: Error from ValidateRRset: %v", err)
+		imr.Cache.Logger.Printf("*** revalidateGlueRR: Error from ValidateRRsetVerdict: %v", err)
 	}
 	imr.Cache.Set(host, rrtype, &cache.CachedRRset{
 		Name:          host,
@@ -3764,7 +3775,9 @@ func (imr *Imr) revalidateGlueRR(ctx context.Context, zonename, host string, rrt
 		Rcode:         uint8(dns.RcodeSuccess),
 		RRset:         rrset,
 		Context:       cache.ContextAnswer,
-		State:         vstate,
+		State:         verdict.State,
+		EDECode:       verdict.EDECode,
+		EDEText:       verdict.EDEText,
 		WildcardProof: proof,
 		Expiration:    cache.Now().Add(cache.GetMinTTL(rrset.RRs)), // XXX: This will be overridden by imr.Cache.Set(). TODO: Fix this.
 		Transport:     core.TransportDo53,                          // revalidateGlueRR - default to Do53
