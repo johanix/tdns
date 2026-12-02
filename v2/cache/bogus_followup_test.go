@@ -548,6 +548,36 @@ func TestAHoldForAnEntryThatExpiresFirstGivesWayToANewHold(t *testing.T) {
 	}
 }
 
+// THE DEFECT. holdBogus read data time twice: for what the new hold's DS
+// entry has left, and again for what the running hold's has. A clock moved
+// between the reads judged the running hold at the later time. Held for an
+// entry expiring at +50 s, then at +20 s for one expiring at +45 s, with
+// the clock moved to +46 s between the reads, the running hold had 4 s
+// left against the new one's 25 s, and gave way: the zone read as none at
+// once, the new entry expired, while the first was live until +50 s. One
+// reading judges both now, and the first hold, 30 s left, is kept.
+func TestHoldBogusJudgesBothHoldsAtOneTime(t *testing.T) {
+	start := time.Now().Truncate(time.Second)
+	_, path := useFaketime(t, start)
+	z := &Zone{ZoneName: secKid}
+	first := start.Add(50 * time.Second)
+	z.holdBogus(first)
+	writeFaketime(t, path, start.Add(20*time.Second))
+	testHookHoldBogusRead = func() { writeFaketime(t, path, start.Add(46*time.Second)) }
+	t.Cleanup(func() { testHookHoldBogusRead = nil })
+	z.holdBogus(start.Add(45 * time.Second))
+	testHookHoldBogusRead = nil
+	z.mu.Lock()
+	dsExpires := z.dsExpires
+	z.mu.Unlock()
+	if !dsExpires.Equal(first) {
+		t.Errorf("held for the DS entry expiring %v; want the first hold kept, for the entry expiring %v", dsExpires, first)
+	}
+	if st := z.GetState(); st != ValidationStateBogus {
+		t.Errorf("at +46s, the first DS entry live: %s; want bogus", ValidationStateToString[st])
+	}
+}
+
 // A zone the cache does not know is not entered for a DS entry that has
 // expired: the hold holds nothing (Zone.holdBogus), and the entry was left
 // in the zone map with no state.

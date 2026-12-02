@@ -307,7 +307,10 @@ func (z *Zone) SetState(state ValidationState) {
 // mu was taken was added to the hold, past the entry's expiry. It is data
 // time, and the hold runs on elapsed time (clock.go); dsExpires is kept
 // with it, and GetState lets the hold lapse at whichever comes first, so a
-// test clock moved past the entry's expiry ends it too.
+// test clock moved past the entry's expiry ends it too. Data time is read
+// once, for both entries: read again for the running hold's, a clock
+// moved between the reads judged that hold at a later time than the new
+// one, and a hold still live gave way to one whose entry had expired.
 // Thread-safe: acquires mu lock.
 func (z *Zone) holdBogus(dsExpires time.Time) {
 	if z == nil {
@@ -315,23 +318,26 @@ func (z *Zone) holdBogus(dsExpires time.Time) {
 	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	now := time.Now()
+	now, dataNow := time.Now(), Now()
 	hold := bogusLifetime()
 	if !dsExpires.IsZero() {
-		left := Until(dsExpires)
+		left := dsExpires.Sub(dataNow)
 		if left <= 0 {
 			return
 		}
 		hold = min(hold, left)
 	}
 	until := now.Add(hold)
+	if testHookHoldBogusRead != nil {
+		testHookHoldBogusRead()
+	}
 	if z.State == ValidationStateBogus && !z.stateSince.IsZero() {
 		end := z.stateSince.Add(bogusLifetime())
 		if !z.bogusUntil.IsZero() && z.bogusUntil.Before(end) {
 			end = z.bogusUntil
 		}
 		if !z.dsExpires.IsZero() {
-			if e := now.Add(Until(z.dsExpires)); e.Before(end) {
+			if e := now.Add(z.dsExpires.Sub(dataNow)); e.Before(end) {
 				end = e
 			}
 		}
@@ -344,6 +350,11 @@ func (z *Zone) holdBogus(dsExpires time.Time) {
 	z.bogusUntil = until
 	z.dsExpires = dsExpires
 }
+
+// testHookHoldBogusRead, when set, runs in holdBogus once the new hold's
+// end is set and before a running hold's is: where a test moves the data
+// clock.
+var testHookHoldBogusRead func()
 
 type CacheContext uint8
 
