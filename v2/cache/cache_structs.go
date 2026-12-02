@@ -258,11 +258,18 @@ func (z *Zone) GetState() ValidationState {
 			return ValidationStateNone
 		case z.State == ValidationStateBogus && !z.bogusUntil.IsZero() && now.After(z.bogusUntil):
 			return ValidationStateNone
-		case z.State == ValidationStateBogus && !z.dsExpires.IsZero() && !Now().Before(z.dsExpires):
+		case z.State == ValidationStateBogus && z.dsLapsed():
 			return ValidationStateNone
 		}
 	}
 	return z.State
+}
+
+// dsLapsed reports whether the DS entry a Bogus hold mirrors has expired, in
+// data time (dsExpires). A hold that mirrors none has not. The caller holds
+// mu.
+func (z *Zone) dsLapsed() bool {
+	return !z.dsExpires.IsZero() && !Now().Before(z.dsExpires)
 }
 
 // SetState sets the validation state of the zone.
@@ -286,7 +293,10 @@ func (z *Zone) SetState(state ValidationState) {
 // passed holds nothing, and the zone keeps the state it had. A Bogus hold
 // still running that ends later is kept as it is: a DS entry read from the
 // cache holds the zone only as long as the entry has left, and that cut
-// short the full hold a DS fetched a moment before had started.
+// short the full hold a DS fetched a moment before had started. A hold
+// whose DS entry has expired in data time is not running (GetState), and
+// gives way: kept for the elapsed time it had left, it held nothing, and
+// the hold for the live entry was not made.
 //
 // The time the entry has left is read here, under mu, with the clock the
 // hold starts from: read by the caller and handed over, any delay before
@@ -311,7 +321,7 @@ func (z *Zone) holdBogus(dsExpires time.Time) {
 		hold = min(hold, left)
 	}
 	until := now.Add(hold)
-	if z.State == ValidationStateBogus && !z.stateSince.IsZero() {
+	if z.State == ValidationStateBogus && !z.stateSince.IsZero() && !z.dsLapsed() {
 		end := z.stateSince.Add(bogusLifetime())
 		if !z.bogusUntil.IsZero() && z.bogusUntil.Before(end) {
 			end = z.bogusUntil

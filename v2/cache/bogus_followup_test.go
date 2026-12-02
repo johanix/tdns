@@ -478,6 +478,40 @@ func TestAZoneHeldForADSLapsesWhenTheEntryExpiresInDataTime(t *testing.T) {
 	}
 }
 
+// THE DEFECT. A Bogus hold whose DS entry has expired in data time no
+// longer holds the zone (GetState), but holdBogus kept it, as a hold still
+// running, when its elapsed-time end was later than the new hold's: the
+// hold for the live DS entry was not made, and the zone read as none, its
+// Bogus data validated again on each question, until the old hold ran out
+// in elapsed time. Held for 30 s, the clock moved on 31 s, and held again
+// for an entry with 10 s left, the zone is held Bogus for those 10 s, and
+// lapses with that entry.
+func TestAHoldWhoseDSEntryExpiredGivesWayToANewHold(t *testing.T) {
+	start := time.Now().Truncate(time.Second)
+	_, path := useFaketime(t, start)
+	z := &Zone{ZoneName: secKid}
+	z.holdBogus(start.Add(30 * time.Second))
+	writeFaketime(t, path, start.Add(31*time.Second))
+	if st := z.GetState(); st != ValidationStateNone {
+		t.Fatalf("the DS entry expired: %s; want none", ValidationStateToString[st])
+	}
+	next := start.Add(41 * time.Second)
+	z.holdBogus(next)
+	z.mu.Lock()
+	since, until, dsExpires := z.stateSince, z.bogusUntil, z.dsExpires
+	z.mu.Unlock()
+	if st := z.GetState(); st != ValidationStateBogus {
+		t.Errorf("held again for a DS entry with 10s left: %s; want bogus", ValidationStateToString[st])
+	}
+	if hold := until.Sub(since); !dsExpires.Equal(next) || hold > 10*time.Second || hold < 8*time.Second {
+		t.Errorf("held %v for a DS entry expiring %v; want about 10s, for the entry expiring %v", hold, dsExpires, next)
+	}
+	writeFaketime(t, path, next)
+	if st := z.GetState(); st != ValidationStateNone {
+		t.Errorf("the new DS entry expired: %s; want none", ValidationStateToString[st])
+	}
+}
+
 // A zone the cache does not know is not entered for a DS entry that has
 // expired: the hold holds nothing (Zone.holdBogus), and the entry was left
 // in the zone map with no state.
