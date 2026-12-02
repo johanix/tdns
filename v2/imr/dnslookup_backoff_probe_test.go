@@ -886,3 +886,157 @@ func TestAProbeAnsweredAfterTruncationClearsTheZoneBackoff(t *testing.T) {
 		t.Errorf("the probe was answered, and the zone still holds Do53 back until %s", b.Ends)
 	}
 }
+
+// targetAnswer is an authoritative answer to qname's A, for a fake client to
+// give.
+func targetAnswer(t *testing.T, qname string) *dns.Msg {
+	t.Helper()
+	q := new(dns.Msg)
+	q.SetQuestion(qname, dns.TypeA)
+	r := new(dns.Msg)
+	r.SetReply(q)
+	r.Authoritative = true
+	r.Answer = append(r.Answer, mustRR(t, qname+" 300 IN A 192.0.2.80"))
+	return r
+}
+
+// A transport the signal sends to a target with one address, the only
+// transport strict privacy leaves, and that address in backoff: the attempt
+// dials nothing, every address of the target being held back, and the probe
+// left the target out as well, so no query was sent until the backoff ran
+// out. The probe now goes to the target's address, dials it, although
+// resolved afresh the attempt is refused for the backoff, and the answer
+// clears the backoff (CodeRabbit on #1239).
+func TestTheBackoffProbeReachesARedirectTargetInBackoff(t *testing.T) {
+	probeBackoffPolicy(t)
+	imr, server, _, serverMap := epLameZoneImr(t)
+	qname := "www." + epLameZone
+	const targetAddr, port = "192.0.2.53", 1234
+	dot := core.NewFakeDNSClient(core.TransportDoT)
+	dot.Set(qname, "192.0.2.53:1234", core.FakeResponse{Msg: targetAnswer(t, qname)})
+	imr.Cache.DNSClient = map[core.Transport]core.DNSClienter{core.TransportDoT: dot}
+	redirectTo(server, map[string]uint8{"dot": 100}, core.TransportDoT, port)
+	imr.endpointAddrs.set(epLameTarget, []string{targetAddr}, time.Now().Add(time.Hour))
+	target, _, known, _ := imr.endpointAddrs.get(epLameTarget, time.Now())
+	if !known {
+		t.Fatal("setup: the target's address is not known")
+	}
+	target.RecordEndpointAddrFailure(targetAddr, port, core.TransportDoT, errors.New("i/o timeout"))
+	if _, err := imr.endpointFor(context.Background(), server, nil, epLameNSAddr, core.TransportDoT); err == nil {
+		t.Fatal("setup: the DoT attempt is not refused for the target's backoff")
+	}
+
+	rrset, _, _, _, err := imr.IterativeDNSQuery(context.Background(), qname, dns.TypeA, serverMap, true, edns0.PrivacyStrict)
+	if err != nil || rrset == nil || len(rrset.RRs) != 1 {
+		t.Fatalf("IterativeDNSQuery: %v, %v; want the target's answer", rrset, err)
+	}
+	if calls := dot.Calls(); len(calls) != 1 || calls[0].Addr != "192.0.2.53:1234" {
+		t.Errorf("dialed %+v, want the target's address once", calls)
+	}
+	if !target.IsEndpointAddrAvailable(targetAddr, port, core.TransportDoT) {
+		t.Error("the target answered the probe, and is still in backoff")
+	}
+}
+
+// A DNSKEY query under the transport bypass, whose bypass transport goes to a
+// target every address of which is in backoff, probes the target's address
+// as the plain query does, and tryServer dials the address claimed.
+func TestTheBackoffProbeOfABypassedDNSKEYQueryReachesARedirectTarget(t *testing.T) {
+	probeBackoffPolicy(t)
+	imr, server, _, serverMap := epLameZoneImr(t)
+	imr.dnskeyTransport = DNSKEYTransportTryEncrypted
+	const targetAddr, port = "192.0.2.53", 1234
+	q := new(dns.Msg)
+	q.SetQuestion(epLameZone, dns.TypeDNSKEY)
+	r := new(dns.Msg)
+	r.SetReply(q)
+	r.Authoritative = true
+	dot := core.NewFakeDNSClient(core.TransportDoT)
+	dot.Set(epLameZone, "192.0.2.53:1234", core.FakeResponse{Msg: r})
+	imr.Cache.DNSClient[core.TransportDoT] = dot
+	redirectTo(server, map[string]uint8{"dot": 60, "do53": 40}, core.TransportDoT, port)
+	imr.endpointAddrs.set(epLameTarget, []string{targetAddr}, time.Now().Add(time.Hour))
+	target, _, _, _ := imr.endpointAddrs.get(epLameTarget, time.Now())
+	target.RecordEndpointAddrFailure(targetAddr, port, core.TransportDoT, errors.New("i/o timeout"))
+	ctx := context.Background()
+
+	_, zone, tuples := imr.selectOrProbe(ctx, epLameZone, dns.TypeDNSKEY, serverMap, edns0.PrivacyNone)
+	if len(tuples) != 1 || tuples[0].backoffProbe == nil || tuples[0].Transport != core.TransportDoT {
+		t.Fatalf("tuples %+v; want the one backoff probe, over DoT", tuples)
+	}
+	if !target.HoldsEndpointBackoffProbe(targetAddr, port, core.TransportDoT, time.Now()) {
+		t.Fatal("the probe is not claimed at the target's address")
+	}
+	tup := tuples[0]
+	got, _, eff, ep, err := imr.tryServer(ctx, server, zone, tup.Addr, tup.Transport, q, epLameZone, dns.TypeDNSKEY, true, cache.ClassNone,
+		attemptSelection{family: tup.Family, probe: tup.Probe, backoffProbe: tup.backoffProbe})
+	if err != nil || got == nil || eff != core.TransportDoT || !ep.backoffProbe || ep.addr != targetAddr {
+		t.Fatalf("tryServer: %v, %v over %s to %+v; want the probe answered by the target over DoT", got, err, core.TransportToString[eff], ep)
+	}
+	if calls := dot.Calls(); len(calls) != 1 || calls[0].Addr != "192.0.2.53:1234" {
+		t.Errorf("dialed %+v, want the target's address once", calls)
+	}
+}
+
+// Selection claims the probe of the nameserver's own IPv6 address, in
+// backoff over udp, as the probe of IPv6, held suspect, too. Before the
+// attempt dials, a signal sends udp to a target whose address is usable, and
+// tryServer dials that instead. The exchange is not the probe: the claim on
+// the backoff is given back, and so is the probe of IPv6 when the target's
+// address is IPv4, which the exchange did not use. Kept, it held every IPv6
+// endpoint back from probing until the family's probe interval had passed.
+// A target address of IPv6 is that family's probe, which stays used
+// (CodeRabbit on #1239).
+func TestAProbeRedirectedToAUsableEndpointGivesBackWhatItDidNotUse(t *testing.T) {
+	for _, tc := range []struct {
+		name, targetAddr string
+		familyProbeBack  bool
+	}{
+		{"to IPv4", "192.0.2.53", true},
+		{"to IPv6", "2001:db8::53", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probeBackoffPolicy(t)
+			imr, server, _, serverMap := epLameZoneImr(t)
+			const ownAddr = "2001:db8::1"
+			server.SetAddrs([]string{ownAddr})
+			server.RecordAddressFailure(ownAddr, core.TransportDo53, errors.New("i/o timeout"))
+			imr.FamilyTracker = cache.NewFamilyTracker(10*time.Minute, 10*time.Minute, time.Hour, 1)
+			imr.FamilyTracker.RecordResult("2001:db8::99", false)
+			if !imr.FamilyTracker.IsSuspect(cache.FamilyV6) {
+				t.Fatal("setup: IPv6 is not suspect")
+			}
+			ctx := context.Background()
+			qname := "www." + epLameZone
+
+			_, zone, tuples := imr.selectOrProbe(ctx, qname, dns.TypeA, serverMap, edns0.PrivacyNone)
+			if len(tuples) != 1 || tuples[0].backoffProbe == nil || !tuples[0].Probe || tuples[0].Family != cache.FamilyV6 || tuples[0].Addr != ownAddr {
+				t.Fatalf("tuples %+v; want the backoff probe of %s as the IPv6 probe", tuples, ownAddr)
+			}
+			tup := tuples[0]
+
+			redirectTo(server, map[string]uint8{"udp": 100}, core.TransportDo53, 5353)
+			imr.endpointAddrs.set(epLameTarget, []string{tc.targetAddr}, time.Now().Add(time.Hour))
+			dial := cache.JoinDialAddr(tc.targetAddr, 5353)
+			udp := core.NewFakeDNSClient(core.TransportDo53)
+			udp.Set(qname, dial, core.FakeResponse{Msg: targetAnswer(t, qname)})
+			imr.Cache.DNSClient[core.TransportDo53] = udp
+			m := new(dns.Msg)
+			m.SetQuestion(qname, dns.TypeA)
+			r, _, _, ep, err := imr.tryServer(ctx, server, zone, tup.Addr, tup.Transport, m, qname, dns.TypeA, false, cache.ClassNone,
+				attemptSelection{family: tup.Family, probe: tup.Probe, backoffProbe: tup.backoffProbe})
+			if err != nil || r == nil || ep.addr != tc.targetAddr || ep.backoffProbe {
+				t.Fatalf("tryServer: %v, %v to %+v; want an ordinary exchange with the target at %s", r, err, ep, tc.targetAddr)
+			}
+			if calls := udp.Calls(); len(calls) != 1 || calls[0].Addr != dial {
+				t.Fatalf("dialed %+v, want %s once", calls, dial)
+			}
+			if server.HoldsEndpointBackoffProbe(ownAddr, 0, core.TransportDo53, time.Now()) {
+				t.Error("the probe of the nameserver's own address, not sent, still holds its claim")
+			}
+			if back := imr.FamilyTracker.ShouldProbe(cache.FamilyV6); back != tc.familyProbeBack {
+				t.Errorf("the IPv6 probe is due again: %v, want %v", back, tc.familyProbeBack)
+			}
+		})
+	}
+}

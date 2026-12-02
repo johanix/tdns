@@ -354,7 +354,9 @@ REFUSED, NOTAUTH or NOTIMP) is not probed this way. One on an address family
 that is suspect is probed only when the family's own probe is due, and that
 query is the family's probe as well. A DNSKEY query sent over TCP or an
 encrypted transport (`dnssec.dnskey-query-transport`) probes the address over
-that transport.
+that transport. When a server's transport signal sends DoT, DoQ or DoH to
+another name, and every address of that name is held back, its addresses are
+probed the same way.
 
 The `address-family` group is what demotes a broken IPv6 (or IPv4) path: once
 `failure-threshold` distinct failures are seen inside `window-duration`, that

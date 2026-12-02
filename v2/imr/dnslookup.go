@@ -482,6 +482,9 @@ func (imr *Imr) selectOrProbe(ctx context.Context, qname string, qtype uint16, s
 //
 // An endpoint held back as lame or broken (cache.RcodeIsLame: REFUSED,
 // NOTAUTH, NOTIMP) is not probed, nor one whose endpoint cannot be resolved.
+// A transport sent to a target every address of which is held back is probed
+// at the target's address whose backoff ends first (targetProbeEndpoints):
+// strict privacy may leave nothing else.
 // One on an address family held suspect is probed only as that family's
 // probe as well (FamilyTracker.ShouldProbe): selection reserves the family's
 // probe only for a tuple not in backoff, and while every endpoint left was,
@@ -592,7 +595,7 @@ func claimEndpointProbe(d endpointDial, zone *cache.Zone, t core.Transport, srvH
 // does it, and the probe is not sent: its claim is given back (release), as
 // that of any probe that is not sent.
 func (c *backoffClaim) holdForExchange(ep endpointDial, zone *cache.Zone, t core.Transport, now time.Time) bool {
-	if c == nil || ep.server != c.inst || c.key != (cache.AddrXport{Addr: ep.addr, Port: ep.keyPort, Transport: t}) {
+	if !c.claims(ep, t) {
 		return false
 	}
 	srv := ep.server.EndpointBackoffAt(ep.addr, ep.keyPort, t, now)
@@ -641,7 +644,7 @@ func (c *backoffClaim) exchangeEnded(now time.Time) {
 // stalled past its hold, allows nothing: two would be in flight. A nil claim
 // allows nothing.
 func (c *backoffClaim) mayDial(ep endpointDial, zone *cache.Zone, t core.Transport, now time.Time) bool {
-	if c == nil || ep.server != c.inst || c.key != (cache.AddrXport{Addr: ep.addr, Port: ep.keyPort, Transport: t}) {
+	if !c.claims(ep, t) {
 		return false
 	}
 	srv := ep.server.EndpointBackoffAt(ep.addr, ep.keyPort, t, now)
@@ -655,6 +658,12 @@ func (c *backoffClaim) mayDial(ep endpointDial, zone *cache.Zone, t core.Transpo
 		return false
 	}
 	return true
+}
+
+// claims reports whether c is the claim of ep over t: of the instance ep
+// belongs to, at its address and key port. A nil claim is of nothing.
+func (c *backoffClaim) claims(ep endpointDial, t core.Transport) bool {
+	return c != nil && ep.server == c.inst && c.key == (cache.AddrXport{Addr: ep.addr, Port: ep.keyPort, Transport: t})
 }
 
 // release ends the claim, for a query that sends no probe after all: the
@@ -679,15 +688,37 @@ func (c *backoffClaim) release() {
 	}
 }
 
+// releaseUnused ends the claim for a query whose exchange was not its probe:
+// the attempt dialed an endpoint usable after all, of address family fam,
+// that tryServer chose instead of the one claimed, as a signal update or an
+// answer to another query may leave it. The claim on the backoffs is given
+// back, as release gives it, and so is the probe of the claim's address
+// family unless fam is that family: the exchange was then the family's probe,
+// and tryServer recorded its result as one. Kept, a family's probe the
+// exchange did not use held every endpoint of the family back from probing
+// until the family's probe interval had passed. Nil-safe.
+func (c *backoffClaim) releaseUnused(fam cache.AddressFamily) {
+	if c == nil {
+		return
+	}
+	if fam == c.family {
+		c.familyAt = time.Time{}
+	}
+	c.release()
+}
+
 // claimBackoffProbe finds the tuples of serverMap that selection leaves out
 // only for a backoff of the endpoint an attempt would dial (attemptKey, or
 // under the DNSKEY bypass resolveDNSKEYAttempt): the server backoff of the
 // instance dialed, the zone's backoff on the ordinary schedule, or both, and
-// neither as lame. It claims the probe of the one whose backoff ends first,
-// the later of the two, that no other query has claimed, and returns that
-// tuple, holding the claim (backoffProbe), and when its backoff ends. A tuple
-// on a suspect address family is returned only when the family's probe is
-// due as well (FamilyTracker.ShouldProbe), and is then that probe too.
+// neither as lame. An attempt sent to a target every address of which is
+// held back would dial nothing: its endpoints are then the target's
+// addresses (probeEndpoints), and the probe dials the one it claimed
+// (claimedTargetEndpoint). It claims the probe of the one whose backoff ends
+// first, the later of the two, that no other query has claimed, and returns
+// that tuple, holding the claim (backoffProbe), and when its backoff ends. A
+// tuple on a suspect address family is returned only when the family's probe
+// is due as well (FamilyTracker.ShouldProbe), and is then that probe too.
 func (imr *Imr) claimBackoffProbe(ctx context.Context, qname string, serverMap map[string]*cache.AuthServer, zone *cache.Zone, privacy edns0.PrivacyLevel, bypass bool) (ServerAddrXportTuple, time.Time, bool) {
 	type candidate struct {
 		tup               ServerAddrXportTuple
@@ -728,13 +759,17 @@ func (imr *Imr) claimBackoffProbe(ctx context.Context, qname string, serverMap m
 				// address: the probe is of that endpoint, and claimed by
 				// what tryServer will dial.
 				a := imr.resolveDNSKEYAttempt(ctx, server, zone, addr)
-				if a.transport != 0 && a.err == nil {
-					add(ServerAddrXportTuple{Server: server, Addr: addr, NSName: nsname, Transport: a.transport}, a.ep)
+				if a.transport == 0 {
+					continue
+				}
+				for _, d := range imr.probeEndpoints(server, a.transport, a.ep, a.err) {
+					add(ServerAddrXportTuple{Server: server, Addr: addr, NSName: nsname, Transport: a.transport}, d)
 				}
 				continue
 			}
 			for rank, t := range transports {
-				if d, ok := imr.attemptKey(ctx, server, zone, addr, t, false); ok {
+				d, err := imr.attemptEndpoint(ctx, server, zone, addr, t, false)
+				for _, d := range imr.probeEndpoints(server, t, d, err) {
 					add(ServerAddrXportTuple{Server: server, Addr: addr, NSName: nsname, Transport: t, Rank: rank}, d)
 				}
 			}
@@ -768,6 +803,43 @@ func (imr *Imr) claimBackoffProbe(ctx context.Context, qname string, serverMap m
 		return c.tup, c.ends, true
 	}
 	return ServerAddrXportTuple{}, time.Time{}, false
+}
+
+// probeEndpoints is what the probe of an endpoint in backoff may dial for an
+// attempt over t at server that resolved to d, or failed with err: d itself,
+// or, when the attempt would dial nothing because every address of the
+// target the signal sends t to is held back (errEndpointUnavailable), each of
+// those addresses (targetProbeEndpoints). Nothing for any other failure.
+func (imr *Imr) probeEndpoints(server *cache.AuthServer, t core.Transport, d endpointDial, err error) []endpointDial {
+	if err == nil {
+		return []endpointDial{d}
+	}
+	var unavailable errEndpointUnavailable
+	if errors.As(err, &unavailable) {
+		return imr.targetProbeEndpoints(server, t)
+	}
+	return nil
+}
+
+// claimedTargetEndpoint is the endpoint a probe that holds claim c dials for
+// an attempt over t at server that resolved to nothing, failing with err: the
+// target's address c claimed (targetProbeEndpoints), while the signal still
+// sends t to that target, the address is still one of the target's, and
+// nothing but its backoff holds the attempt back (errEndpointUnavailable).
+// Resolved afresh, the attempt is refused for that very backoff, and the
+// probe selection claimed was never sent. ok is false otherwise: the attempt
+// fails as it would without the claim.
+func (imr *Imr) claimedTargetEndpoint(server *cache.AuthServer, t core.Transport, err error, c *backoffClaim) (endpointDial, bool) {
+	var unavailable errEndpointUnavailable
+	if c == nil || !errors.As(err, &unavailable) {
+		return endpointDial{}, false
+	}
+	for _, d := range imr.targetProbeEndpoints(server, t) {
+		if c.claims(d, t) {
+			return d, true
+		}
+	}
+	return endpointDial{}, false
 }
 
 // awaitUsableTuples is prioritizeServersFor for the query loop. When no
@@ -1044,7 +1116,9 @@ func (imr *Imr) anotherPassAfter(ctx context.Context, budget *signalWaitBudget, 
 // tryServer dials rather than resolve them again. backoffProbe is
 // ServerAddrXportTuple's: the claim under which the attempt may dial an
 // endpoint in backoff (orBackoffProbe), which tryServer releases if it dials
-// nothing. The zero value holds the attempt to nothing.
+// nothing, and gives back the part it did not use if it dials an endpoint
+// usable after all instead (backoffClaim.releaseUnused). The zero value
+// holds the attempt to nothing.
 type attemptSelection struct {
 	family       cache.AddressFamily
 	probe        bool
@@ -2861,11 +2935,18 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// A probe of an endpoint in backoff that is not sent after all, whatever
 	// stops it before the exchange, gives its claim back: held for its full
 	// time, it kept the next query from probing the endpoint (orBackoffProbe).
-	exchanged := false
+	// So does one whose attempt went to an endpoint usable after all, which
+	// it dialed in place of the probe, except for the probe of the address
+	// family that exchange was of (backoffClaim.releaseUnused).
+	var ep endpointDial
+	exchanged, probing := false, false
 	if sel.backoffProbe != nil {
 		defer func() {
-			if !exchanged {
+			switch {
+			case !exchanged:
 				sel.backoffProbe.release()
+			case !probing:
+				sel.backoffProbe.releaseUnused(cache.FamilyOf(ep.addr))
 			}
 		}()
 	}
@@ -2906,13 +2987,17 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// the target's own instance (ep.server), as are the attempt's counters.
 	// The server keeps the count of answers its targets carried for it.
 	// Under the DNSKEY bypass the endpoint is the one the attempt was
-	// resolved with.
-	var ep endpointDial
+	// resolved with. The probe of a target's address in backoff dials the
+	// address it claimed, when every address of the target is held back
+	// still (claimedTargetEndpoint).
 	var eerr error
 	if dnskeyBypass {
 		ep, eerr = dnskey.ep, dnskey.err
 	} else {
 		ep, eerr = imr.endpointFor(ctx, server, zone, addr, eff)
+	}
+	if d, ok := imr.claimedTargetEndpoint(server, eff, eerr, sel.backoffProbe); ok {
+		ep, eerr = d, nil
 	}
 	// The endpoint chosen now is checked again: selection checked the one
 	// an attempt would have dialed then, and an attempt earlier in the pass
@@ -2935,7 +3020,6 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// endpoint in backoff that selection claimed (orBackoffProbe), for the
 	// endpoint and transport it was claimed for: then probing is set, and a
 	// failure is not recorded against the endpoint.
-	probing := false
 	if eerr == nil {
 		target := cache.JoinDialAddr(ep.addr, ep.port)
 		usable := endpointUsable(ep.server, zone, ep.addr, ep.keyPort, eff)
