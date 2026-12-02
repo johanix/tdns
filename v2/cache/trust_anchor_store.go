@@ -103,11 +103,12 @@ func (rrcache *RRsetCacheT) HasTrustAnchors() bool {
 
 // hasTrustAnchorKey reports whether a trust anchor key has been loaded: a
 // configured DNSKEY anchor, or a key that activation, at start-up or retried
-// after it, matched to a DS anchor (matchDSTrustAnchorsToDNSKEYs promotes it).
-// Keys validated on demand against a DS anchor are not anchor keys and do not
-// count. ReferralChildState's
-// fallback is Insecure only once this is true, as on main, so a DS anchor whose
-// activation never succeeds does not turn validation off below it.
+// after it, matched to a DS anchor in a DNSKEY RRset that validated
+// (matchDSTrustAnchorsToDNSKEYs promotes it). Keys validated on demand
+// against a DS anchor are not anchor keys and do not count.
+// ReferralChildState's fallback is Insecure only once this is true, as on
+// main, so a DS anchor whose activation never succeeds does not turn
+// validation off below it.
 func (rrcache *RRsetCacheT) hasTrustAnchorKey() bool {
 	rrcache.anchorMu.RLock()
 	defer rrcache.anchorMu.RUnlock()

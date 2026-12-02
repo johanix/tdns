@@ -444,6 +444,63 @@ func TestADSAnchorIsRetriedUntilAKeyMatches(t *testing.T) {
 	}
 }
 
+// A key that matches the DS anchor, in a DNSKEY RRset whose signature does
+// not verify (stripped, or expired), is not loaded as a trust anchor key:
+// activation has failed. Until the RRset validates, a delegation that nothing
+// above it judges stays Indeterminate rather than Insecure (ruling F2). The
+// key used to be loaded on its digest alone, before the signature was
+// checked, and stayed loaded when the check failed.
+func TestADSAnchorWhoseKeysDoNotValidateLoadsNoKey(t *testing.T) {
+	fastAnchorRetry(t)
+	const zone = "island.test."
+	key := newRefKey(t, zone)
+	now := time.Now()
+	signedWithin := func(from, to time.Time) *core.RRset {
+		signed := key.signWithin(t, from, to, key.key)
+		return &core.RRset{Name: zone, Class: dns.ClassINET, RRtype: dns.TypeDNSKEY, RRs: signed[:1], RRSIGs: signed[1:]}
+	}
+	serve := []struct {
+		name  string
+		rrset *core.RRset
+	}{
+		{"stripped", &core.RRset{Name: zone, Class: dns.ClassINET, RRtype: dns.TypeDNSKEY, RRs: []dns.RR{key.key}}},
+		{"expired", signedWithin(now.Add(-2*time.Hour), now.Add(-time.Hour))},
+		{"valid", signedWithin(now.Add(-time.Hour), now.Add(time.Hour))},
+	}
+	imr := newAnchorTestImr(t)
+	unjudged := func() cache.ValidationState {
+		state, _ := imr.Cache.ReferralChildState(context.Background(), "kid.unanchored.", nil)
+		return state
+	}
+	var fetches int
+	imr.anchorKeysFetch = func(context.Context, string) (*core.RRset, map[string]*cache.AuthServer, string, error) {
+		if fetches > 0 {
+			// What the attempt before, which failed, left.
+			before := serve[fetches-1].name
+			if anchorKeyLoaded(imr, key.key) {
+				t.Errorf("after the %s RRset the key is loaded as a trust anchor key", before)
+			}
+			if s := unjudged(); s != cache.ValidationStateIndeterminate {
+				t.Errorf("after the %s RRset an unjudged delegation is %s, want indeterminate", before, cache.ValidationStateToString[s])
+			}
+		}
+		rrset := serve[min(fetches, len(serve)-1)].rrset
+		fetches++
+		return rrset, nil, "", nil
+	}
+	ds := key.key.ToDS(dns.SHA256)
+	retryTrustAnchors(t.Context(), imr, Config{TrustAnchorDS: ds.String()})
+	if fetches != len(serve) {
+		t.Errorf("fetched the keys %d times, want %d: two that do not validate and the match", fetches, len(serve))
+	}
+	if !anchorKeyLoaded(imr, key.key) {
+		t.Fatal("no trust anchor key once the RRset validated")
+	}
+	if s := unjudged(); s != cache.ValidationStateInsecure {
+		t.Errorf("with the key loaded an unjudged delegation is %s, want insecure", cache.ValidationStateToString[s])
+	}
+}
+
 // A compiled-in root anchor chosen by the root's keys (rootAnchorByProbe) is a
 // DS anchor like any other: when the fetch after the probe fails, it is
 // retried, and the anchor is matched.

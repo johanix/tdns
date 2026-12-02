@@ -1826,8 +1826,13 @@ func (imr *Imr) seedDSRRsetFromTrustAnchors(anchorName string, dslist []*dns.DS)
 }
 
 // matchDSTrustAnchorsToDNSKEYs records each DNSKEY in the fetched RRset that
-// one of the zone's DS trust anchors refers to as a trust anchor key, so it
-// can validate the RRset's signatures.
+// one of the zone's DS trust anchors refers to as a trust anchor key. Only
+// for an RRset that has validated against the anchor
+// (validateAndCacheDNSKEYRRset): a trust anchor key is what makes
+// ReferralChildState's fallback Insecure rather than Indeterminate, and a
+// digest that matches says nothing of whether the RRset's signature
+// verifies. Recorded before the check, a DNSKEY RRset served with its RRSIG
+// stripped or expired left the key loaded although activation failed.
 func (imr *Imr) matchDSTrustAnchorsToDNSKEYs(anchorName string, dslist []*dns.DS, rrset *core.RRset) {
 	for _, rr := range rrset.RRs {
 		dk, ok := rr.(*dns.DNSKEY)
@@ -2015,14 +2020,15 @@ func (imr *Imr) processTrustAnchorZone(ctx context.Context, anchorName string, d
 		return err
 	}
 
-	// If DS present, match and add corresponding DNSKEY(s) to the TA store (trusted)
-	if dslist := dsByName[anchorName]; len(dslist) > 0 {
-		imr.matchDSTrustAnchorsToDNSKEYs(anchorName, dslist, rrset)
-	}
-
-	// Validate and cache the DNSKEY RRset
+	// Validate and cache the DNSKEY RRset. The DS anchor validates it by
+	// itself (TrustAnchorValidates), with no key of the zone loaded.
 	if err := imr.validateAndCacheDNSKEYRRset(ctx, anchorName, rrset); err != nil {
 		return err
+	}
+
+	// Only then are the keys the DS anchor matches its trust anchor keys.
+	if dslist := dsByName[anchorName]; len(dslist) > 0 {
+		imr.matchDSTrustAnchorsToDNSKEYs(anchorName, dslist, rrset)
 	}
 
 	// Every key in the validated RRset is Secure; a trust anchor key keeps its
