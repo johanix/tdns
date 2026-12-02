@@ -185,8 +185,24 @@ func ValidateConfig(v *viper.Viper, cfgfile string) error {
 		return fmt.Errorf("ValidateConfig: %v", err)
 	}
 
-	// The same refusal of a negative max-clients the daemon applies at load.
-	if err := config.Imr.ClientStats.Validate(); err != nil {
+	// The same refusals of a bad client-stats-slots the daemon applies at load.
+	if err := config.Imr.Tuning.ValidateClientStatsSlots(); err != nil {
+		return fmt.Errorf("ValidateConfig: %v", err)
+	}
+	if err := config.Imr.DDR.Validate(); err != nil {
+		return fmt.Errorf("ValidateConfig: %v", err)
+	}
+	if err := config.AuthEngine.Tuning.Validate(); err != nil {
+		return fmt.Errorf("ValidateConfig: %v", err)
+	}
+
+	// The qmin tuning NewImr refuses at start, refused here too, so that
+	// config check and the daemon's load fail on it instead of the resolver
+	// failing to start. The defaults first, on a copy, so that absent keys
+	// get them, as NewImr would give them.
+	qminTuning := config.Imr.Tuning
+	LoadImrTuningDefaults(&qminTuning)
+	if err := qminTuning.ValidateQmin(); err != nil {
 		return fmt.Errorf("ValidateConfig: %v", err)
 	}
 

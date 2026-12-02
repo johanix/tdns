@@ -27,7 +27,7 @@ func zoneRecords(t *testing.T, rrcache *RRsetCacheT, zone string, sets []*core.R
 			continue
 		}
 		copied := &core.RRset{Name: zs.Name, Class: zs.Class, RRtype: zs.RRtype, RRs: zs.RRs, RRSIGs: zs.RRSIGs}
-		if state, err := rrcache.ValidateRRset(context.Background(), copied, nil); err != nil || state != ValidationStateSecure {
+		if state, err := rrcache.ValidateRRset(context.Background(), copied); err != nil || state != ValidationStateSecure {
 			continue
 		}
 		for _, rr := range zs.RRs {
@@ -46,7 +46,7 @@ func zoneRecords(t *testing.T, rrcache *RRsetCacheT, zone string, sets []*core.R
 // comes to what ValidateDenial does on sets, and to want.
 func agreeDenial(t *testing.T, rrcache *RRsetCacheT, zone, qname string, qtype uint16, rcode uint8, sets []*core.RRset, want ValidationState) {
 	t.Helper()
-	resolver, _ := rrcache.ValidateDenial(context.Background(), qname, qtype, rcode, sets, nil)
+	resolver, _ := rrcache.ValidateDenial(context.Background(), qname, qtype, rcode, sets)
 	nsecs, nsec3s := zoneRecords(t, rrcache, zone, sets)
 	walk := ProveDenial(qname, qtype, rcode, zone, nsecs, nsec3s)
 	if walk.State != want {

@@ -44,6 +44,8 @@ var apiRouteRoles = map[string]map[string]ApiRole{
 		"reload-tsig":              RoleAdmin, // reconciles TSIG secrets into the keystore
 	},
 	"/api/v1/config/paths": {"": RoleReadOnly},
+	// --reset clears counters, as imr-client-stats's does: read-only, as there.
+	"/api/v1/stats": {"client-transports": RoleReadOnly},
 	"/api/v1/debug": {
 		"rrset":           RoleReadOnly,
 		"validate-rrset":  RoleReadOnly,
@@ -153,6 +155,9 @@ var apiRouteRoles = map[string]map[string]ApiRole{
 	"/api/v1/truststore":                {"*": RoleAdmin, "": RoleAdmin},
 	"/api/v1/dsync-api/credential":      {"*": RoleAdmin, "": RoleAdmin},
 	"/api/v1/dsync-api/cert-credential": {"*": RoleAdmin, "": RoleAdmin},
+	// The access file, which the daemon writes: admin for every command,
+	// list included, so the local socket only (authenticateApiRequest).
+	"/api/v1/access": {"*": RoleAdmin, "": RoleAdmin},
 }
 
 var (

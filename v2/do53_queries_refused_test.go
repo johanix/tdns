@@ -48,7 +48,7 @@ func do53Exchange(t *testing.T, refuse bool, r *dns.Msg) (*dns.Msg, bool) {
 		_ = w.WriteMsg(m)
 	}
 	w := &do53Writer{}
-	do53Handler(refuse, auth)(w, r)
+	do53Handler(refuse, auth, nil)(w, r)
 	if w.msg == nil {
 		t.Fatalf("%v: nothing written", r.Question)
 	}
@@ -351,7 +351,7 @@ func TestDo53QueryWithTwoQuestionsGetsFormerr(t *testing.T) {
 	handled := false
 	auth := func(w dns.ResponseWriter, r *dns.Msg) { handled = true }
 	started := make(chan struct{})
-	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(do53Handler(true, auth)),
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(do53Handler(true, auth, nil)),
 		MsgAcceptFunc: MsgAcceptFunc, NotifyStartedFunc: func() { close(started) }}
 	go func() { _ = srv.ActivateAndServe() }()
 	<-started

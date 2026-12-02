@@ -3,10 +3,8 @@ package cli
 import (
 	"fmt"
 	"log"
-	"sort"
 
 	cache "github.com/johanix/tdns/v2/cache"
-	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 	"github.com/spf13/cobra"
 )
@@ -69,7 +67,7 @@ Examples:
 		if setReset {
 			// Reset to defaults - clear all weights. One install, as signal
 			// discovery does it: a reader never sees half of the change.
-			server.SetTransportSignal([]core.Transport{core.TransportDo53}, []string{"do53"}, nil, nil)
+			server.InstallSignal(nil, cache.BuildSignal(cache.SignalSpec{}))
 			fmt.Printf("Transport signal reset for server %s\n", setServerName)
 			fmt.Printf("  Transports: [do53:100]\n")
 			fmt.Printf("  Connection mode: %s\n", server.ConnectionMode().String())
@@ -81,57 +79,26 @@ Examples:
 			return
 		}
 
-		// Parse the transport signal
-		kvMap, err := core.ParseTransportString(setTransportSig)
+		// Parse the transport signal, as a stub's transport string is read.
+		spec, unknown, err := cache.ParseSignalString("operator", setTransportSig)
 		if err != nil {
 			fmt.Printf("Error: Invalid transport string %q: %v\n", setTransportSig, err)
 			return
 		}
-
-		// Build sorted transport list by weight (descending)
-		type pair struct {
-			k string
-			w uint8
-		}
-		var pairs []pair
-		weights := map[core.Transport]uint8{}
-		for k, v := range kvMap {
-			t, err := core.StringToTransport(k)
-			if err != nil {
-				log.Printf("Warning: Unknown transport %q, skipping", k)
-				continue
-			}
-			pairs = append(pairs, pair{k: k, w: v})
-			weights[t] = v
-		}
-
-		sort.SliceStable(pairs, func(i, j int) bool {
-			return pairs[i].w > pairs[j].w || (pairs[i].w == pairs[j].w && pairs[i].k < pairs[j].k)
-		})
-
-		var transports []core.Transport
-		var alpnOrder []string
-		for _, p := range pairs {
-			t, err := core.StringToTransport(p.k)
-			// tcp keeps its weight, a cap on optional TCP, but is not a
-			// transport selection chooses.
-			if err != nil || !core.SelectableTransport(t) {
-				continue
-			}
-			transports = append(transports, t)
-			alpnOrder = append(alpnOrder, core.TransportToString[t])
+		for _, k := range unknown {
+			log.Printf("Warning: Unknown transport %q, skipping", k)
 		}
 
 		// Apply to server (complete replacement, not merge), in one install as
 		// signal discovery does it: selection and the transport stats never see
 		// the transports, weights or signal of one override with another's.
-		server.SetTransportSignal(transports, alpnOrder, weights, receivedSignal("operator", setTransportSig))
+		server.InstallSignal(nil, cache.BuildSignal(spec))
 		server.PromoteConnMode(cache.ConnModeOpportunistic)
 
 		// Display result
 		fmt.Printf("Transport signal set for server %s\n", setServerName)
 		fmt.Printf("  Signal: %s\n", setTransportSig)
-		fmt.Printf("  Transports: %s\n", formatTransportWeights(server))
+		fmt.Printf("  Transports: %s\n", formatTransportWeights(server.Signal()))
 		fmt.Printf("  Connection mode: %s\n", server.ConnectionMode().String())
 		fmt.Printf("\nNote: This is a runtime override. It will be lost on IMR restart.\n")
 	},
@@ -145,22 +112,4 @@ func init() {
 	imrSetServerTransportCmd.Flags().StringVarP(&setTransportSig, "signal", "t", "", "Transport signal (e.g., \"doq:20,dot:100,udp:3,tcp:0\"; do53:N is udp:N and tcp:N)")
 	imrSetServerTransportCmd.Flags().BoolVarP(&setReset, "reset", "r", false, "Reset to default (do53 only)")
 	imrSetServerTransportCmd.MarkFlagRequired("server")
-}
-
-// receivedSignal is the signal string s as given, without the absence
-// defaults but with the do53 shorthand read as udp and tcp, for the transport
-// stats to show; nil if s does not parse.
-func receivedSignal(source, s string) *cache.ReceivedSignal {
-	raw, err := core.ParseTransportStringRaw(s)
-	if err != nil {
-		return nil
-	}
-	core.ExpandDo53Shorthand(raw)
-	r := &cache.ReceivedSignal{Source: source, Weights: map[core.Transport]uint8{}}
-	for k, v := range raw {
-		if t, err := core.StringToTransport(k); err == nil {
-			r.Weights[t] = v
-		}
-	}
-	return r
 }

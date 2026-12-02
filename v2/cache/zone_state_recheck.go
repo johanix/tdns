@@ -8,7 +8,6 @@ package cache
 
 import (
 	"context"
-	"log"
 	"sync/atomic"
 	"time"
 
@@ -116,8 +115,8 @@ func (z *Zone) claimInsecureRecheck() bool {
 // A DS that validates Secure makes the zone Secure, in the DS case of
 // validateRRsetWithRRSIG. No DS, a DS that does not validate, or no answer at
 // all leaves the zone Insecure until the next interval, as it was.
-func (rrcache *RRsetCacheT) recheckInsecureZone(ctx context.Context, name string, fetcher RRsetFetcher) {
-	if rrcache == nil || ctx == nil || fetcher == nil {
+func (rrcache *RRsetCacheT) recheckInsecureZone(ctx context.Context, name string) {
+	if rrcache == nil || !rrcache.canFetch(ctx) {
 		return
 	}
 	name = dns.Fqdn(name)
@@ -129,16 +128,16 @@ func (rrcache *RRsetCacheT) recheckInsecureZone(ctx context.Context, name string
 		return
 	}
 	// The DS entry cached alongside the Insecure verdict would be reused as it
-	// stands, since ValidateRRsetWithParentZone keeps the verdict of an RRset
+	// stands, since ValidateRRset keeps the verdict of an RRset
 	// that has not changed. The recheck is a question about the DS, so the
 	// entry goes.
 	rrcache.RRsets.Remove(rrsetKey(name, dns.TypeDS))
 	if rrcache.Verbose {
-		log.Printf("recheckInsecureZone: zone %q has been insecure for %s; asking its parent for a DS", name, ZoneStateRecheck())
+		rrcache.Logger.Printf("recheckInsecureZone: zone %q has been insecure for %s; asking its parent for a DS", name, ZoneStateRecheck())
 	}
-	entry := rrcache.backfillDS(ctx, name, fetcher)
+	entry := rrcache.backfillDS(ctx, name)
 	if z, ok := rrcache.ZoneMap.Get(name); ok && z.GetState() == ValidationStateSecure {
-		log.Printf("recheckInsecureZone: zone %q is now secure: its parent publishes a DS that validates", name)
+		rrcache.Logger.Printf("recheckInsecureZone: zone %q is now secure: its parent publishes a DS that validates", name)
 		return
 	}
 	if rrcache.Verbose {
@@ -146,6 +145,6 @@ func (rrcache *RRsetCacheT) recheckInsecureZone(ctx context.Context, name string
 		if len(actualDSRecords(entry)) > 0 {
 			found = "a DS that is " + ValidationStateToString[entry.State]
 		}
-		log.Printf("recheckInsecureZone: zone %q stays insecure (%s); next recheck in %s", name, found, ZoneStateRecheck())
+		rrcache.Logger.Printf("recheckInsecureZone: zone %q stays insecure (%s); next recheck in %s", name, found, ZoneStateRecheck())
 	}
 }
