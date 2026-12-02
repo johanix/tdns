@@ -3184,8 +3184,9 @@ func collectDSFromAuthority(authority []dns.RR, zonename string) (dsRRs, dsSigs 
 }
 
 // zoneHasVerdict reports whether a ZoneMap entry holds a validation verdict. An
-// entry made before its zone was judged holds none, and an Indeterminate state
-// reads as none once it has stood for cache.ZoneStateRecheck.
+// entry made before its zone was judged holds none, an Indeterminate state
+// reads as none once it has stood for cache.ZoneStateRecheck, and a Bogus one
+// once it has stood for cache.BogusTTL.
 func zoneHasVerdict(z *cache.Zone) bool {
 	switch z.GetState() {
 	case cache.ValidationStateSecure, cache.ValidationStateInsecure,

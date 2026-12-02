@@ -193,7 +193,18 @@ func TestAZoneHeldBogusIsJudgedOnItsOwnProofOnceTheStateLapses(t *testing.T) {
 		t.Fatalf("kid's signed www: %s, want bogus", ValidationStateToString[got])
 	}
 	z, ok := rrcache.ZoneMap.Get(secKid)
-	if !ok || z.GetState() != ValidationStateBogus {
+	if !ok {
+		t.Fatalf("%s has no zone entry after its keys were validated beneath a Bogus DS", secKid)
+	}
+	// Its clock started when the state was set, as the Bogus DS entry's
+	// lifetime did, not when the state is first read: read before GetState.
+	z.mu.Lock()
+	clockStarted := !z.stateSince.IsZero()
+	z.mu.Unlock()
+	if !clockStarted {
+		t.Errorf("%s was set bogus without its state clock started: it would lapse bogus-ttl after its first read, not after the DS entry", secKid)
+	}
+	if z.GetState() != ValidationStateBogus {
 		t.Fatalf("%s is not held bogus after its keys were validated beneath a Bogus DS", secKid)
 	}
 	if state := validateUnsigned(t, rrcache, unsignedWWW, nil); state != ValidationStateBogus || dsQuestions != 0 {
