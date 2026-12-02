@@ -48,9 +48,15 @@ func newZoneSigner(t *testing.T, zone string) *zoneSigner {
 // sign returns rrs followed by their RRSIG.
 func (s *zoneSigner) sign(t *testing.T, rrs ...dns.RR) []dns.RR {
 	t.Helper()
+	return s.signAt(t, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), rrs...)
+}
+
+// signAt returns rrs followed by their RRSIG, valid from inception to
+// expiration.
+func (s *zoneSigner) signAt(t *testing.T, inception, expiration time.Time, rrs ...dns.RR) []dns.RR {
+	t.Helper()
 	sig := &dns.RRSIG{Hdr: dns.RR_Header{Ttl: rrs[0].Header().Ttl}, Algorithm: dns.ED25519, KeyTag: s.key.KeyTag(), SignerName: s.zone,
-		Inception:  uint32(time.Now().Add(-time.Hour).Unix()),
-		Expiration: uint32(time.Now().Add(time.Hour).Unix())}
+		Inception: uint32(inception.Unix()), Expiration: uint32(expiration.Unix())}
 	if err := sig.Sign(s.priv, rrs); err != nil {
 		t.Fatal(err)
 	}

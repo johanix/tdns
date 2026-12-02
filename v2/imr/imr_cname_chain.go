@@ -250,9 +250,9 @@ func synthesizeFromDNAME(qname, owner, target string) string {
 //
 // A CNAME synthesized from a DNAME is unsigned: the DNAME carries the RRSIG
 // (RFC 6672 §5.3.1). So the DNAME is validated and cached instead, and the
-// CNAME takes its verdict (SynthesizedFrom). The chain follows the CNAME only
-// as the DNAME synthesizes it: a CNAME that says otherwise is replaced by the
-// synthesized one (RFC 6672 §3.2).
+// CNAME takes its verdict and EDE (SynthesizedFrom). The chain follows the
+// CNAME only as the DNAME synthesizes it: a CNAME that says otherwise is
+// replaced by the synthesized one (RFC 6672 §3.2).
 //
 // The link is validated with qname on the context as a link being validated
 // (cnameValidationKey): the resolver's own DS or DNSKEY question at qname,
@@ -287,7 +287,12 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 			Hdr:    dns.RR_Header{Name: qname, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: d.Hdr.Ttl},
 			Target: target,
 		}}
-		verdict, synthesizedFrom = cache.AnswerVerdict{State: v.State}, dname.Name
+		// The link takes the DNAME's verdict, and the EDE that says why it
+		// is Bogus: a link held Bogus with no code is served as DNSSEC
+		// Bogus, an expired DNAME signature among them. Not its proof,
+		// which is the DNAME's, served beside the DNAME.
+		verdict = cache.AnswerVerdict{State: v.State, EDECode: v.EDECode, EDEText: v.EDEText}
+		synthesizedFrom = dname.Name
 	} else {
 		link.RRs = []dns.RR{cn}
 		link.RRSIGs = sigsFor(r.Answer, qname, dns.TypeCNAME)
