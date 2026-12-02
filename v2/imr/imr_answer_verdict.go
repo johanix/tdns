@@ -223,7 +223,7 @@ func denialSigned(c *cache.CachedRRset) bool {
 func (imr *Imr) servfailDenial(w dns.ResponseWriter, r, m *dns.Msg, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) bool {
 	servfail, ede, text := imr.denialServfail(c, msgoptions)
 	if servfail {
-		writeServfail(w, r, m, ede, text, false)
+		writeServfail(w, r, m, ede, text)
 	}
 	return servfail
 }
@@ -280,17 +280,22 @@ func inClientChain(ctx context.Context, qname, name string) bool {
 
 // attachBogusDenialEDE attaches to m, a SERVFAIL for the client's question
 // r, the EDE of the denial of it that last failed validation, if one did
-// (noteBogusDenial), when the query has EDNS.
-func attachBogusDenialEDE(ctx context.Context, m, r *dns.Msg, msgoptions *edns0.MsgOptions) {
+// (noteBogusDenial), when the query has EDNS. The OPT echoes the query's DO
+// bit, as writeServfail's does.
+func attachBogusDenialEDE(ctx context.Context, m, r *dns.Msg) {
 	b, ok := ctx.Value(bogusDenialKey{}).(*bogusDenial)
-	if !ok || r == nil || r.IsEdns0() == nil {
+	if !ok || r == nil {
+		return
+	}
+	opt := r.IsEdns0()
+	if opt == nil {
 		return
 	}
 	b.mu.Lock()
 	code, text, seen := b.code, b.text, b.seen
 	b.mu.Unlock()
 	if seen {
-		edns0.AttachEDEToResponseWithText(m, code, text, msgoptions != nil && msgoptions.DO)
+		edns0.AttachEDEToResponseWithText(m, code, text, opt.Do())
 	}
 }
 
@@ -298,15 +303,16 @@ func attachBogusDenialEDE(ctx context.Context, m, r *dns.Msg, msgoptions *edns0.
 // is one, and no answer or authority records. ede 0 is a SERVFAIL without an
 // EDE. A query without EDNS has nowhere to take an EDE. A SERVFAIL carries no
 // PRIVACY status: there is no served data whose privacy could be reported.
-func writeServfail(w dns.ResponseWriter, r, m *dns.Msg, ede uint16, text string, do bool) {
+//
+// The response's OPT echoes the query's DO bit (RFC 3225 section 3), read
+// from r: attaching an EDE with a text sets the bit to what it is given.
+// Each caller used to pass it, and a denial's SERVFAIL passed false, which
+// cleared DO once that SERVFAIL carried a Bogus denial's EDE text.
+func writeServfail(w dns.ResponseWriter, r, m *dns.Msg, ede uint16, text string) {
 	m.Answer, m.Ns = nil, nil
 	m.SetRcode(r, dns.RcodeServerFailure)
-	if ede != 0 && r.IsEdns0() != nil {
-		if text != "" {
-			edns0.AttachEDEToResponseWithText(m, ede, text, do)
-		} else {
-			edns0.AttachEDEToResponse(m, ede)
-		}
+	if opt := r.IsEdns0(); ede != 0 && opt != nil {
+		edns0.AttachEDEToResponseWithText(m, ede, text, opt.Do())
 	}
 	w.WriteMsg(m)
 }
@@ -436,7 +442,7 @@ func (imr *Imr) writeAnswer(w dns.ResponseWriter, r, m *dns.Msg, entry *cache.Ca
 func (imr *Imr) serveCachedPositive(ctx context.Context, w dns.ResponseWriter, r, m *dns.Msg, qname string, qtype uint16, crrset *cache.CachedRRset, msgoptions *edns0.MsgOptions) {
 	v, _ := imr.judgeAnswer(ctx, qname, qtype, crrset.RRset, crrset, msgoptions, false)
 	if v.disp == answerServfail {
-		writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
+		writeServfail(w, r, m, v.edeCode, v.edeText)
 		return
 	}
 	m.SetRcode(r, dns.RcodeSuccess)

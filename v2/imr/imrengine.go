@@ -1279,7 +1279,7 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 			fallback, _, _ := imr.Cache.FindClosestKnownZoneFor(qname, qtype)
 			attachPrivacyUnavailableEDE(m, r, privacyUnavailableZone(err, fallback), msgoptions)
 		} else {
-			attachBogusDenialEDE(ctx, m, r, msgoptions)
+			attachBogusDenialEDE(ctx, m, r)
 		}
 		w.WriteMsg(m)
 		return
@@ -1310,7 +1310,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		if outcome == chainIncomplete || (rrset != nil && len(rrset.RRs) > 0) {
 			imr.lgImr().Debug("ProcessAuthDNSResponse: a CNAME chain was followed but cannot be answered from its links",
 				"qname", qname, "qtype", dns.TypeToString[qtype])
-			writeServfail(w, r, m, 0, "", false)
+			writeServfail(w, r, m, 0, "")
 			return
 		}
 	}
@@ -1386,7 +1386,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// (judgeAnswer).
 		v, _ := imr.judgeAnswer(ctx, qname, qtype, rrset, entry, msgoptions, true)
 		if v.disp == answerServfail {
-			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
+			writeServfail(w, r, m, v.edeCode, v.edeText)
 			return
 		}
 		imr.writeAnswer(w, r, m, entry, v, msgoptions, privacyStatusFor(transport))
@@ -1412,7 +1412,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		c := imr.freshDenial(qname, qtype, context)
 		if c == nil {
 			if servfail, ede, text := imr.freshDenialServfail(qname, nil, msgoptions); servfail {
-				writeServfail(w, r, m, ede, text, false)
+				writeServfail(w, r, m, ede, text)
 				return
 			}
 			c = bareDenial(qname, qtype, context)
@@ -1424,7 +1424,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 	// error, which Responder has answered. A denial that failed validation
 	// says why (attachBogusDenialEDE).
 	m.SetRcode(r, dns.RcodeServerFailure)
-	attachBogusDenialEDE(ctx, m, r, msgoptions)
+	attachBogusDenialEDE(ctx, m, r)
 	w.WriteMsg(m)
 }
 

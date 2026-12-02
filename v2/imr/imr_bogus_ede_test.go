@@ -385,3 +385,65 @@ func TestBogusTTLTuning(t *testing.T) {
 		}
 	}
 }
+
+// askKidDO asks imr for <qname, qtype> with EDNS, and with DO when do is set.
+func askKidDO(t *testing.T, imr *Imr, qname string, qtype uint16, do bool) *dns.Msg {
+	t.Helper()
+	r := new(dns.Msg)
+	r.SetQuestion(qname, qtype)
+	r.SetEdns0(4096, do)
+	cw := &captureWriter{}
+	imr.Responder(context.Background(), cw, r, qname, qtype, &edns0.MsgOptions{RD: true, DO: do})
+	if cw.got == nil {
+		t.Fatalf("%s %s: nothing written", qname, dns.TypeToString[qtype])
+	}
+	return cw.got
+}
+
+// A SERVFAIL that says why validation failed echoes the query's DO bit in
+// its OPT (RFC 3225 section 3), fresh and from the cache, for an answer, for
+// a denial and for a CNAME chain that ends in one. A Bogus denial carries
+// its EDE with a text, and the code that attached it cleared DO, where the
+// SERVFAIL with EDE 5 it replaced kept it.
+func TestASERVFAILThatSaysWhyEchoesDO(t *testing.T) {
+	const nx, alias = "nx." + fwdSecKid, "alias." + fwdSecParent
+	cases := []struct {
+		name     string
+		ownFails bool
+		qname    string
+	}{
+		{"an answer through keys that match no DS", false, fwdSecWWW},
+		{"a denial through keys that match no DS", false, nx},
+		{"a CNAME chain to a denial through keys that match no DS", false, alias},
+		{"a denial whose NSEC signature does not verify", true, nx},
+	}
+	for _, c := range cases {
+		for _, mode := range []string{"forwarded", "iterative"} {
+			for _, do := range []bool{true, false} {
+				t.Run(c.name+"/"+mode+"/DO="+strconv.FormatBool(do), func(t *testing.T) {
+					parent, ksk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecKid)
+					ds := ksk.dnskey.ToDS(dns.SHA256)
+					if !c.ownFails {
+						ds = newFwdSecKey(t, fwdSecKid).dnskey.ToDS(dns.SHA256)
+					}
+					answers := kidDenialAnswers(t, parent, ksk, ds, c.ownFails, nx, alias)
+					answers[fwdSecWWW+" A"] = &dns.Msg{Answer: ksk.sign(t, fwdSecRR(t, fwdSecWWW+" 300 IN A 192.0.2.7"))}
+					imr := kidImr(t, mode == "iterative", parent, answers)
+					for _, path := range []string{"fresh", "asked again"} {
+						m := askKidDO(t, imr, c.qname, dns.TypeA, do)
+						if m.Rcode != dns.RcodeServerFailure || edeOf(m) == 0 {
+							t.Fatalf("%s: rcode %s, EDE %d; want SERVFAIL with an EDE", path, dns.RcodeToString[m.Rcode], edeOf(m))
+						}
+						opt := m.IsEdns0()
+						if opt == nil {
+							t.Fatalf("%s: no OPT in the response", path)
+						}
+						if opt.Do() != do {
+							t.Errorf("%s: DO %v in the response, the query had %v", path, opt.Do(), do)
+						}
+					}
+				})
+			}
+		}
+	}
+}

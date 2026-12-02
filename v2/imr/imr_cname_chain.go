@@ -464,7 +464,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 	links, final, started, err := imr.chainAt(qname, qtype, msgoptions.Privacy, grace)
 	if err != nil {
 		imr.lgImr().Debug("ImrResponder: refusing a CNAME chain", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
-		writeServfail(w, r, m, 0, "", false)
+		writeServfail(w, r, m, 0, "")
 		return chainServed
 	}
 	if !started {
@@ -490,7 +490,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		v, _ := imr.judgeAnswer(ctx, qname, qtype, e.RRset, e, msgoptions, false)
 		switch v.disp {
 		case answerServfail:
-			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
+			writeServfail(w, r, m, v.edeCode, v.edeText)
 			return false
 		case answerServe:
 			secure = false
