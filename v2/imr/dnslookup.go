@@ -496,10 +496,13 @@ func (imr *Imr) selectOrProbe(ctx context.Context, qname string, qtype uint16, s
 // endpoint; when only the server backoff held it, the SERVFAIL is booked on
 // the zone, as any is, with the zone's next probe claimed. Either way the
 // server backoff is then cleared, the server having answered. Any other
-// answer clears the backoff, as it always does. A query that stalled past
-// its claim's hold sends nothing: the probe may be another query's by then
-// (backoffClaim.mayDial). Once sent, the probe holds its claim until its
-// exchange ends, however long that takes (backoffClaim.holdForExchange).
+// answer clears the backoff, as it always does. A minimisation step books
+// none of these answers, and its probe, so answered, gives its claim back
+// for the original question (backoffClaim.releaseAnswered). A query that
+// stalled past its claim's hold sends nothing: the probe may be another
+// query's by then (backoffClaim.mayDial). Once sent, the probe holds its
+// claim until its exchange ends, however long that takes
+// (backoffClaim.holdForExchange).
 //
 // An endpoint held back as lame or broken (cache.RcodeIsLame: REFUSED,
 // NOTAUTH, NOTIMP) is not probed, nor one whose endpoint cannot be resolved.
@@ -731,6 +734,21 @@ func (c *backoffClaim) releaseUnused(fam cache.AddressFamily) {
 	if fam == c.family {
 		c.familyAt = time.Time{}
 	}
+	c.release()
+}
+
+// releaseAnswered ends the claim of a probe that was sent and answered, for
+// a query whose answer is not the one the probe is for and leaves the
+// backoffs the claim holds as they were: a minimisation step's (askServers).
+// The question sent next, the original one, is then the probe of the
+// endpoint. Held, the claim kept it from being sent at all. The probe of the
+// claim's address family is not given back: the exchange was that probe, and
+// tryServer recorded its result as one. Nil-safe.
+func (c *backoffClaim) releaseAnswered() {
+	if c == nil {
+		return
+	}
+	c.familyAt = time.Time{}
 	c.release()
 }
 

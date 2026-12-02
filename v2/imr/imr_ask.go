@@ -232,15 +232,30 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// for. A minimisation step (bookLameness false) books
 				// nothing, as it books no refusal: the original question
 				// does.
+				//
+				// Nor does a minimisation step's probe keep its claim once
+				// answered with any of these rcodes, which leave the
+				// backoff as it was (backoffClaim.releaseAnswered): the
+				// step's question is not the client's, and the original
+				// question, sent next, is the probe to send. Kept, the
+				// step's claim held the endpoint, and the original
+				// question was not sent at all, though the server would
+				// have answered it.
 				if ep.backoffProbe && zone != nil && !cache.RcodeIsLame(uint8(rcode), true) {
 					booked := bookLameness && zone.BookEndpointProbeAnswer(ep.addr, ep.keyPort, wireTransport, uint8(rcode), time.Now(), backoffProbeHold, imr.Debug)
 					ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, wireTransport)
+					if !bookLameness {
+						tuple.backoffProbe.releaseAnswered()
+					}
 					if imr.Debug {
 						lg.Printf("IterativeDNSQuery: %s from %s@%s answered a probe in backoff; booked on zone %q: %v", dns.RcodeToString[rcode], addr, nsname, zoneName, booked)
 					}
 					continue
 				}
 				if !bookLameness {
+					if ep.backoffProbe {
+						tuple.backoffProbe.releaseAnswered()
+					}
 					continue
 				}
 				if !refusalIndicatesLameness(qtype, rcode) {

@@ -528,6 +528,96 @@ func TestAProbeAnsweredServfailForOneZoneLeavesTheServerToAnother(t *testing.T) 
 	}
 }
 
+// qminQname is the original question of the minimisation tests below, whose
+// step asks for b.probe.test.
+const qminQname = "a.b.probe.test."
+
+// qminProbeDouble answers qminQname's A, and every other question with
+// stepRcode, counting the queries in asked and those for qminQname in
+// askedOrig.
+func qminProbeDouble(t *testing.T, stepRcode int, asked, askedOrig *atomic.Int32) dns.HandlerFunc {
+	return func(w dns.ResponseWriter, r *dns.Msg) {
+		asked.Add(1)
+		m := new(dns.Msg)
+		if dns.CanonicalName(r.Question[0].Name) != qminQname {
+			m.SetRcode(r, stepRcode)
+			_ = w.WriteMsg(m)
+			return
+		}
+		askedOrig.Add(1)
+		m.SetReply(r)
+		m.Authoritative = true
+		m.Answer = append(m.Answer, mustRR(t, qminQname+" 300 IN A 192.0.2.82"))
+		_ = w.WriteMsg(m)
+	}
+}
+
+// With QNAME minimisation on, the zone's backoff holds its only endpoint, for
+// an earlier SERVFAIL. The minimisation step is the probe, and the server
+// answers it SERVFAIL, or REFUSED, as it may for a name it does not hold; it
+// answers the original question. The step books nothing, and gives its claim
+// back: the original question is sent as the probe, and answered. Kept, the
+// step's claim held the endpoint, and the original question was not sent at
+// all.
+func TestAMinimisationStepsProbeAnsweredLeavesTheProbeToTheOriginalQuestion(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeServerFailure, dns.RcodeRefused} {
+		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {
+			probeBackoffPolicy(t)
+			var asked, askedOrig atomic.Int32
+			port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, qminProbeDouble(t, rcode, &asked, &askedOrig))
+			imr, _ := probeImr(t, port, "ns.probe.test.")
+			imr.Options[OptQnameMinimisation] = "true"
+			zone := probeZoneOf(t, imr)
+			zone.RecordZoneEndpointFailureForRcode("127.0.0.1", 0, core.TransportDo53, dns.RcodeServerFailure, false)
+
+			rrset, _, _, _, err := imr.IterativeDNSQuery(context.Background(), qminQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+			if err != nil || rrset == nil || len(rrset.RRs) != 1 {
+				t.Fatalf("IterativeDNSQuery: %v, %v; want the original question sent and answered", rrset, err)
+			}
+			if asked.Load() != 2 || askedOrig.Load() != 1 {
+				t.Errorf("the server was asked %d times, %d of them the original question; want the step and the original question, once each",
+					asked.Load(), askedOrig.Load())
+			}
+			if !zone.IsZoneEndpointAvailable("127.0.0.1", 0, core.TransportDo53) {
+				t.Error("the server answered the original question, and the zone still holds it back")
+			}
+		})
+	}
+}
+
+// With QNAME minimisation on, the zone's backoff does not hold its only
+// endpoint, and the server's does, for a query that got no answer. The
+// minimisation step is the probe, and the server answers it SERVFAIL. The
+// step books nothing on the zone, as it books no refusal: the zone's backoff
+// stays empty, and the original question is sent, and answered. Booked, the
+// step's SERVFAIL held the endpoint for the zone with its next probe claimed,
+// and the original question was not sent.
+func TestAMinimisationStepsProbeAnsweredServfailIsNotBookedOnTheZone(t *testing.T) {
+	probeBackoffPolicy(t)
+	const nsname = "ns.probe.test."
+	var asked, askedOrig atomic.Int32
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, qminProbeDouble(t, dns.RcodeServerFailure, &asked, &askedOrig))
+	imr, servers := probeImr(t, port, nsname)
+	imr.Options[OptQnameMinimisation] = "true"
+	zone := probeZoneOf(t, imr)
+	srv := servers[cache.ServerKey(nsname)]
+	srv.RecordAddressFailure("127.0.0.1", core.TransportDo53, errors.New("read udp: i/o timeout"))
+
+	rrset, _, _, _, err := imr.IterativeDNSQuery(context.Background(), qminQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+	key := cache.AddrXport{Addr: "127.0.0.1", Transport: core.TransportDo53}
+	if b := zone.SnapshotAddressBackoffs(time.Now())[key]; b != nil {
+		t.Errorf("after the step's SERVFAIL the zone holds the endpoint back, %d failures until %s; want nothing booked",
+			b.FailureCount, b.NextTry)
+	}
+	if err != nil || rrset == nil || len(rrset.RRs) != 1 || askedOrig.Load() != 1 {
+		t.Fatalf("IterativeDNSQuery: %v, %v (the original question asked %d times); want it asked once, and answered",
+			rrset, err, askedOrig.Load())
+	}
+	if !srv.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
+		t.Error("the server answered, and is still in server backoff")
+	}
+}
+
 // A query that claimed a probe and stalled past the claim's hold before it
 // dialed does not send it once another query has claimed the probe since:
 // the two would be in flight at once (CodeRabbit on #1239). The claim made
