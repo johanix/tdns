@@ -950,6 +950,11 @@ func (imr *Imr) QueryFresh(ctx context.Context, qname string, qtype uint16, qcla
 // itself can start some (a root server's transport signal, a nameserver
 // address), and would otherwise wait for its own end.
 func (imr *Imr) queryWhenReady(ctx context.Context, qname string, qtype uint16, qclass uint16, fresh bool) (*Response, error) {
+	// resolver.arpa is answered from the configuration alone (imr_ddr.go):
+	// it needs no root, so it does not wait for one.
+	if InResolverArpa(qname) {
+		return imr.imrQuery(ctx, qname, qtype, qclass, fresh)
+	}
 	select {
 	case <-imr.Ready():
 	default:
@@ -1294,6 +1299,14 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 		edns0.SetCO(m)
 	}
 
+	// resolver.arpa is the resolver's own: answered here, never looked up
+	// (RFC 9462, imr_ddr.go). It is built from the configuration alone, so
+	// it needs no root and does not wait for one.
+	if InResolverArpa(qname) {
+		imr.answerResolverArpa(w, r, m, qname, qtype, msgoptions)
+		return
+	}
+
 	// The listeners are open before the root is primed (#1216). A query that
 	// comes first waits for it, as a Query does (untilReady), and is answered
 	// SERVFAIL with EDE 14 (Not Ready) if the root has not answered within the
@@ -1315,14 +1328,6 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 			w.WriteMsg(m)
 			return
 		}
-	}
-
-	// resolver.arpa is the resolver's own: answered here, never looked up
-	// (RFC 9462, imr_ddr.go). After the wait for the root, as Query answers
-	// it after that wait too.
-	if InResolverArpa(qname) {
-		imr.answerResolverArpa(w, r, m, qname, qtype, msgoptions)
-		return
 	}
 
 	crrset := imr.Cache.Get(qname, qtype)
