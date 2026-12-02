@@ -144,10 +144,21 @@ func authExchange(m *dns.Msg, ns string) (*dns.Msg, error) {
 // holds no such RRset (only records of another name, class or type), or none
 // at all, moves on to the next server; when none is left the error says so,
 // and the rcode is the last reply's, 0 when no server replied. The answer is
-// logged only when verbose. The auth side's child lookups (zone_lookup.go) and
-// NS revalidation (revalidateReferralNS) use it.
+// logged only when verbose. The auth side's child lookups (zone_lookup.go) use
+// it; NS revalidation asks through authDNSQuery, which can require AA.
 func AuthDNSQuery(qname string, lg *log.Logger, nameservers []string,
 	rrtype uint16, verbose bool) (*core.RRset, int, error) {
+	return authDNSQuery(qname, lg, nameservers, rrtype, verbose, false)
+}
+
+// authDNSQuery is AuthDNSQuery. With authoritative set, only an authoritative
+// NOERROR reply (AA set) is taken, with an answer or without; any other reply
+// moves on to the next server, whatever its answer section holds. NS
+// revalidation (revalidateReferralNS) asks so: what it takes is cached as the
+// zone's answer, an unsigned NS RRset with no signature to check it by, so it
+// must come from a server that speaks for the zone, and say it has answered.
+func authDNSQuery(qname string, lg *log.Logger, nameservers []string,
+	rrtype uint16, verbose, authoritative bool) (*core.RRset, int, error) {
 	var rrset core.RRset
 	var rcode int
 
@@ -166,6 +177,13 @@ func AuthDNSQuery(qname string, lg *log.Logger, nameservers []string,
 			continue
 		}
 		rcode = r.MsgHdr.Rcode
+		if authoritative && (!r.Authoritative || rcode != dns.RcodeSuccess) {
+			if verbose {
+				lg.Printf("AuthDNSQuery: discarding a reply from %s: not an authoritative NOERROR (AA %t, rcode %s)",
+					ns, r.Authoritative, dns.RcodeToString[rcode])
+			}
+			continue // go to next server
+		}
 		if len(r.Answer) == 0 {
 			if rcode == dns.RcodeSuccess {
 				return &rrset, rcode, nil // no point in continuing
@@ -3536,12 +3554,13 @@ func cloneServerMap(src map[string]*cache.AuthServer) map[string]*cache.AuthServ
 }
 
 // revalidateReferralNS asks the zone's own servers for its NS RRset (the
-// static AuthDNSQuery: Do53, RD=0, TC to TCP, the reply's question checked),
-// validates the answer and caches it as an answer with its verdict, then
-// revalidates the in-bailiwick glue. Nothing is cached before the verdict. A
-// reply that is not an answer (a lame server's NODATA or referral) moves on to
-// the next server, and when none answers the cache is left as it was. An
-// answer cached meanwhile is not overwritten.
+// static authDNSQuery: Do53, RD=0, TC to TCP, the reply's question checked, an
+// authoritative NOERROR required), validates the answer, signed or not, and
+// caches it as an answer with its verdict, then revalidates the in-bailiwick
+// glue. Nothing is cached before the verdict. A reply that is not an answer
+// (a lame server's NODATA or referral, an NS RRset without AA, an error
+// rcode) moves on to the next server, and when none answers the cache is left
+// as it was. An answer cached meanwhile is not overwritten.
 func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serverMap map[string]*cache.AuthServer) {
 	if imr.Cache == nil || imr.Options[OptRevalidateNS] != "true" || zonename == "" || len(serverMap) == 0 {
 		return
@@ -3558,11 +3577,13 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 		addrs = addrs[:maxNSRevalidateServers]
 	}
 
-	// The addresses are asked one at a time. AuthDNSQuery ends at the first
+	// The addresses are asked one at a time. authDNSQuery ends at the first
 	// NOERROR reply without an answer, so handed them all, one lame server's
 	// NODATA or referral ended the revalidation with the others never asked.
 	// A zone's apex always has an NS RRset: from a server of the zone, a reply
 	// without one means that server is lame or broken, and the next is asked.
+	// So is a reply without AA, or with an error rcode, whatever it holds:
+	// that server is not answering for the zone.
 	var rrset *core.RRset
 	var rcode int
 	var err error
@@ -3572,7 +3593,7 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 			return
 		default:
 		}
-		rrset, rcode, err = AuthDNSQuery(zonename, imr.Cache.Logger, []string{addr}, dns.TypeNS, imr.Cache.Verbose)
+		rrset, rcode, err = authDNSQuery(zonename, imr.Cache.Logger, []string{addr}, dns.TypeNS, imr.Cache.Verbose, true)
 		if err == nil && rrset != nil && len(rrset.RRs) > 0 {
 			break
 		}
@@ -3586,12 +3607,18 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 	rrset.Name = zonename
 	rrset.Class = dns.ClassINET
 	rrset.RRtype = dns.TypeNS
-	vstate := cache.ValidationStateNone
-	if len(rrset.RRSIGs) > 0 {
-		vstate, err = imr.Cache.ValidateRRset(ctx, rrset)
-		if err != nil {
-			imr.Cache.Logger.Printf("*** revalidateReferralNS: Error from ValidateRRset: %v", err)
-		}
+	// Signed or not, the RRset is validated, as a fresh answer and the glue
+	// below are: an unsigned one is judged by its zone (unsignedRRsetState).
+	// Only a signed one used to be, and an unsigned NS RRset was cached with
+	// state None, which the cache path serves as NOERROR without asking
+	// again. AA is one header bit, as easily set by whoever forges the reply
+	// as cleared by a broken server. An unsigned NS RRset from a zone held
+	// Secure, AA set or not, had its signatures stripped on the way, and is
+	// Bogus unless the parent side proves the delegation insecure.
+	var vstate cache.ValidationState
+	vstate, err = imr.Cache.ValidateRRset(ctx, rrset)
+	if err != nil {
+		imr.Cache.Logger.Printf("*** revalidateReferralNS: Error from ValidateRRset: %v", err)
 	}
 
 	// An answer cached while the NS RRset was fetched and validated (a
