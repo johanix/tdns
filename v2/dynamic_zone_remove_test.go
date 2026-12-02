@@ -1,11 +1,15 @@
 package tdns
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 // Removing a dynamic zone and the KeyDB records it leaves (CodeRabbit on
@@ -45,7 +49,7 @@ func storedSignalRows(t *testing.T, kdb *KeyDB, zone string) int {
 // refresh confirmation.
 func TestADeleteInAnotherCaseDropsTheZoneRecords(t *testing.T) {
 	conf, kdb, zd := removalFixture(t)
-	if _, err := conf.RemoveDynamicZone(strings.ToUpper(zd.ZoneName)); err != nil {
+	if _, err := conf.RemoveDynamicZone(strings.ToUpper(zd.ZoneName), false); err != nil {
 		t.Fatalf("RemoveDynamicZone: %v", err)
 	}
 	if n := storedSignalRows(t, kdb, zd.ZoneName); n != 0 {
@@ -67,8 +71,8 @@ func TestADeleteWhoseStoredSignalDeleteFailsRemovesNothing(t *testing.T) {
 BEGIN SELECT RAISE(ABORT, 'delete refused by the test'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if msg, err := conf.RemoveDynamicZone(zd.ZoneName); err == nil {
-		t.Fatalf("the delete succeeded (%q) with the stored-signal record left in the KeyDB", msg)
+	if removal, err := conf.RemoveDynamicZone(zd.ZoneName, false); err == nil {
+		t.Fatalf("the delete succeeded (%q) with the stored-signal record left in the KeyDB", removal.Msg())
 	}
 	if cur, ok := Zones.Get(zd.ZoneName); !ok || cur != zd {
 		t.Fatal("the failed delete removed the zone")
@@ -86,7 +90,7 @@ BEGIN SELECT RAISE(ABORT, 'delete refused by the test'); END`); err != nil {
 	if _, err := kdb.DB.Exec(`DROP TRIGGER refuse_delete`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conf.RemoveDynamicZone(zd.ZoneName); err != nil {
+	if _, err := conf.RemoveDynamicZone(zd.ZoneName, false); err != nil {
 		t.Fatalf("the delete run again: %v", err)
 	}
 	if n := storedSignalRows(t, kdb, zd.ZoneName); n != 0 {
@@ -113,7 +117,7 @@ func TestADeleteWhoseConfigRewriteFailsKeepsTheSignalRecord(t *testing.T) {
 	// A directory that does not exist: the rewrite cannot create its file.
 	conf.DynamicZones.ConfigFile = filepath.Join(t.TempDir(), "missing", "dynamic.yaml")
 
-	if _, err := conf.RemoveDynamicZone(z); err == nil || !strings.Contains(err.Error(), "will reappear on restart") {
+	if _, err := conf.RemoveDynamicZone(z, false); err == nil || !strings.Contains(err.Error(), "will reappear on restart") {
 		t.Fatalf("the delete with a failed config rewrite returned %v", err)
 	}
 	for owner, digests := range want {
@@ -152,7 +156,7 @@ func TestAReleaseDuringARemovalIsRefused(t *testing.T) {
 	var releaseErr error
 	testHookSignalRecordTaken = func() { released, releaseErr = zd.releaseSignal(owner) }
 	t.Cleanup(func() { testHookSignalRecordTaken = nil })
-	if _, err := conf.RemoveDynamicZone(z); err == nil || !strings.Contains(err.Error(), "will reappear on restart") {
+	if _, err := conf.RemoveDynamicZone(z, false); err == nil || !strings.Contains(err.Error(), "will reappear on restart") {
 		t.Fatalf("the delete with a failed config rewrite returned %v", err)
 	}
 	if released || releaseErr == nil {
@@ -172,7 +176,7 @@ func TestADeleteWhoseRecordCannotBePutBackSaysSo(t *testing.T) {
 BEGIN SELECT RAISE(ABORT, 'insert refused by the test'); END`); err != nil {
 		t.Fatal(err)
 	}
-	_, err := conf.RemoveDynamicZone(zd.ZoneName)
+	_, err := conf.RemoveDynamicZone(zd.ZoneName, false)
 	if err == nil || !strings.Contains(err.Error(), "will reappear on restart") || !strings.Contains(err.Error(), "could not be put back") {
 		t.Fatalf("the delete whose record could not be put back returned %v", err)
 	}
@@ -183,7 +187,7 @@ BEGIN SELECT RAISE(ABORT, 'insert refused by the test'); END`); err != nil {
 // delete would outlive the zone.
 func TestARemovedZonesSignalPassRecordsNothing(t *testing.T) {
 	conf, kdb, zd := removalFixture(t)
-	if _, err := conf.RemoveDynamicZone(zd.ZoneName); err != nil {
+	if _, err := conf.RemoveDynamicZone(zd.ZoneName, false); err != nil {
 		t.Fatalf("RemoveDynamicZone: %v", err)
 	}
 	sconf := &Config{}
@@ -223,7 +227,7 @@ func TestADeleteHoldsOffAnAddOfTheSameName(t *testing.T) {
 	templateApplyMu.Lock()
 	done := make(chan error, 1)
 	go func() {
-		_, err := conf.RemoveDynamicZone(zd.ZoneName)
+		_, err := conf.RemoveDynamicZone(zd.ZoneName, false)
 		done <- err
 	}()
 	<-reached
@@ -267,7 +271,7 @@ func TestASignalPassOnAStaleInstanceRecordsNothing(t *testing.T) {
 	}
 
 	// And once the zone is gone.
-	if _, err := conf.RemoveDynamicZone(zd.ZoneName); err != nil {
+	if _, err := conf.RemoveDynamicZone(zd.ZoneName, false); err != nil {
 		t.Fatalf("RemoveDynamicZone: %v", err)
 	}
 	if err := stale.CreateTransportSignalRRs(sconf); err != nil {
@@ -275,5 +279,313 @@ func TestASignalPassOnAStaleInstanceRecordsNothing(t *testing.T) {
 	}
 	if n := storedSignalRows(t, kdb, z); n != 0 {
 		t.Fatalf("the pass on an instance of the removed zone recorded a stored signal (%d rows)", n)
+	}
+}
+
+// A delete whose rewrite of the dynamic config took effect but could not be
+// synced to disk is a removal a crash could still undo. It is reported as
+// such, not as a failed rewrite ("will reappear on restart"): the zone is
+// out of Zones and out of the file, and a retry would find no zone. The
+// keys are kept until the removal is on disk, and so is the record of the
+// signals its zone file holds, for the zone a crash would bring back; the
+// report offers the commands to delete the keys only for after that. The
+// configured zone set follows the file, which no longer names the zone.
+func TestADeleteNotSyncedToDiskIsReportedWithItsKeysKept(t *testing.T) {
+	conf, kdb, zd := removalFixture(t)
+	z := zd.ZoneName
+	fixtureActivePair(t, kdb, z)
+	generateSig0Key(t, kdb, z, Sig0StateActive)
+	// With a space and an apostrophe in the path, which the command to
+	// remove the zone file quotes for the shell, as it does whatever
+	// TMPDIR holds.
+	dir := filepath.Join(t.TempDir(), "zone's dir")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conf.DynamicZones.ConfigFile = filepath.Join(dir, "dynamic.yaml")
+	conf.DynamicZones.ZoneDirectory = dir
+	// The file names the zone, as it does once the zone is added, so that
+	// its not naming it after the delete tells that the rewrite took effect.
+	if err := conf.writeDynamicConfigFile([]ZoneConf{zoneDataToZoneConf(zd, dir)}); err != nil {
+		t.Fatal(err)
+	}
+	zoneFile := filepath.Join(dir, z+"zone")
+	if err := os.WriteFile(zoneFile, []byte(z+" 3600 IN SOA . . 1 2 3 4 5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := syncDynamicConfigDir
+	syncDynamicConfigDir = func(string) error { return errors.New("sync refused by the test") }
+	t.Cleanup(func() { syncDynamicConfigDir = prev })
+	signalConfiguredZones.Store(&map[string]bool{z: true})
+	t.Cleanup(func() { signalConfiguredZones.Store(nil) })
+
+	r, err := conf.RemoveDynamicZone(z, false)
+	if err != nil {
+		t.Fatalf("a delete whose removal is not on disk returned an error, not a report: %v", err)
+	}
+	if r == nil || r.NotSynced == "" {
+		t.Fatalf("the report does not say the removal is not on disk: %+v", r)
+	}
+	if _, back := Zones.Get(z); back {
+		t.Error("the zone is still in Zones")
+	}
+	cf, err := conf.loadDynamicConfigFile()
+	if err != nil {
+		t.Fatalf("reading the dynamic config file: %v", err)
+	}
+	for _, zc := range cf.Zones {
+		if zc.Name == z {
+			t.Error("the dynamic config file still names the zone")
+		}
+	}
+	if n := countRows(t, kdb, "DnssecKeyStore", "zonename", z); n != 2 {
+		t.Errorf("%d DNSSEC keys left, want the 2 kept", n)
+	}
+	if n := countRows(t, kdb, "Sig0KeyStore", "zonename", z); n != 1 {
+		t.Errorf("%d SIG(0) keys left, want the 1 kept", n)
+	}
+	if n := storedSignalRows(t, kdb, z); n != 1 {
+		t.Errorf("the zone has %d stored-signal rows, want its record put back", n)
+	}
+	// The refresh confirmation goes, as on the synced path: a later add of
+	// the name that loads the kept zone file would take it at the same
+	// serial, and a zone a crash brings back starts a fresh budget.
+	if _, ok, err := kdb.GetZoneRefreshState(z); err != nil || ok {
+		t.Errorf("the refresh confirmation outlived the delete (present %v, error %v)", ok, err)
+	}
+	msg := r.Msg()
+	for _, want := range []string{
+		"zone " + z + " deleted, but a crash could bring it back",
+		"must stay until the removal is on disk",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the report lacks %q:\n%s", want, msg)
+		}
+	}
+	// The later rewrite does not delete the keys, so the report gives the
+	// commands, after the steps they must wait for: a synced rewrite, which
+	// the log tells, and the zone still gone.
+	if !strings.Contains(msg, `logs "wrote dynamic config file"`) {
+		t.Errorf("the report does not say how to tell that the removal is on disk:\n%s", msg)
+	}
+	after := strings.Index(msg, "unless zone "+z+" has been added again")
+	if cmd := strings.Index(msg, "  keystore dnssec clear --zone "+z+" --force"); after < 0 || cmd < after {
+		t.Errorf("the report lacks the commands to delete the keys once the removal is on disk, or offers them before that:\n%s", msg)
+	}
+	// The zone file is kept with the keys, for the zone a crash brings
+	// back, and goes with them: a later add of the name would load it.
+	if _, err := os.Stat(zoneFile); err != nil {
+		t.Errorf("the zone file was not kept: %v", err)
+	}
+	if !slices.Equal(r.ZoneFiles, []string{zoneFile}) {
+		t.Errorf("the report names the zone files %q, want %q", r.ZoneFiles, zoneFile)
+	}
+	if cmd := strings.Index(msg, "  rm -- "+shellWord(zoneFile)); after < 0 || cmd < after {
+		t.Errorf("the report lacks the command to remove the zone file once the removal is on disk, or offers it before that:\n%s", msg)
+	}
+	if strings.Contains(msg, "reappear") || len(r.Warnings()) != 0 {
+		t.Errorf("the report overstates it: %s %q", msg, r.Warnings())
+	}
+	if names := signalConfiguredZones.Load(); names == nil || (*names)[z] {
+		t.Error("the configured zone set still counts the zone the file no longer names")
+	}
+}
+
+// A write of the zone's file that is under way when the zone is deleted
+// does not put the file back. An API-managed primary's update writes its
+// file after the client has its answer and outside zd.mu, so a delete can
+// run in between; a later add of the name would load the file put back,
+// and after a re-add the write would replace the new zone's file
+// (CodeRabbit on #1188, zone_updater.go:489).
+func TestAZoneFileWriteDuringADeleteDoesNotPutTheFileBack(t *testing.T) {
+	conf, _, zd := removalFixture(t)
+	zd.Zonefile = filepath.Join(t.TempDir(), "remove.sig.example.zone")
+	if _, err := zd.WriteZone(true, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(zd.Zonefile); err != nil {
+		t.Fatalf("the zone file was not written: %v", err)
+	}
+	t.Cleanup(func() { testHookZoneFileWriting = nil })
+	testHookZoneFileWriting = func() {
+		testHookZoneFileWriting = nil
+		if _, err := conf.RemoveDynamicZone(zd.ZoneName, false); err != nil {
+			t.Errorf("RemoveDynamicZone: %v", err)
+		}
+		if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
+			t.Errorf("the delete did not remove the zone file: %v", err)
+		}
+	}
+	if _, err := zd.WriteZone(true, true); !errors.Is(err, errZoneFileOfRemovedZone) {
+		t.Errorf("the write under way during the delete returned %v, want it refused", err)
+	}
+	if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
+		t.Errorf("the write put the deleted zone's file back: %v", err)
+	}
+}
+
+// A delete waits for a write of the zone's file that has passed that check
+// and is renaming the file into place: leaveZones marks the zone under the
+// write's zoneFileMu, so the delete removes the file after the rename, and
+// no write renames one after the delete has removed it.
+func TestADeleteWaitsForAZoneFileRenameUnderWay(t *testing.T) {
+	conf, _, zd := removalFixture(t)
+	zd.Zonefile = filepath.Join(t.TempDir(), "remove.sig.example.zone")
+	removed := make(chan error, 1)
+	// The wait is timed from the delete's arrival at the lock, not from
+	// the start of a goroutine that may not have run yet.
+	atLock := make(chan struct{}, 1)
+	t.Cleanup(func() {
+		testHookZoneFileRenamed = nil
+		testHookLeaveZonesLocking = nil
+	})
+	testHookLeaveZonesLocking = func() {
+		select {
+		case atLock <- struct{}{}:
+		default:
+		}
+	}
+	// Set by the rename hook, which runs on this goroutine, in WriteZone.
+	started := false
+	testHookZoneFileRenamed = func() {
+		testHookZoneFileRenamed = nil
+		started = true
+		go func() {
+			_, err := conf.RemoveDynamicZone(zd.ZoneName, false)
+			removed <- err
+		}()
+		select {
+		case <-atLock:
+		case <-time.After(10 * time.Second):
+			t.Error("the delete did not reach the zone file lock")
+			return
+		}
+		select {
+		case err := <-removed:
+			removed <- err
+			t.Error("the delete finished while a write of the zone's file was renaming it into place")
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	_, werr := zd.WriteZone(true, true)
+	if !started {
+		t.Fatalf("the write did not reach the rename hook (error %v)", werr)
+	}
+	// The delete is joined before either is reported: one still running
+	// would use the hooks and the fixture while the cleanup takes them
+	// apart.
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Errorf("RemoveDynamicZone: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the delete did not finish")
+	}
+	if werr != nil {
+		t.Fatalf("the write: %v", werr)
+	}
+	if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
+		t.Errorf("the zone file outlived the delete: %v", err)
+	}
+}
+
+// A parent DS TTL observation that looked the zone up before its delete
+// and records the TTL after it does not put the deleted ZoneData back in
+// Zones. Its republish did: the zone was served again, out of the dynamic
+// config, and unsigned, as a removed ZoneData gets no keys (found while
+// answering CodeRabbit on #1188, v2/zone_mutation.go:1503).
+func TestADSTTLObservationAfterADeleteDoesNotBringTheZoneBack(t *testing.T) {
+	conf, _, zd := removalFixture(t)
+	z := zd.ZoneName
+	t.Cleanup(func() { testHookParentDSTTLLookedUp = nil })
+	testHookParentDSTTLLookedUp = func() {
+		testHookParentDSTTLLookedUp = nil
+		if _, err := conf.RemoveDynamicZone(z, false); err != nil {
+			t.Errorf("RemoveDynamicZone: %v", err)
+		}
+	}
+	ds := &dns.DS{Hdr: dns.RR_Header{Name: z, Rrtype: dns.TypeDS, Class: dns.ClassINET, Ttl: 7200},
+		KeyTag: 12345, Algorithm: dns.ECDSAP256SHA256, DigestType: dns.SHA256, Digest: strings.Repeat("ab", 32)}
+	recordParentDSTTLObservation(z, nil, []dns.RR{ds})
+	if testHookParentDSTTLLookedUp != nil {
+		t.Fatal("the observation did not look the zone up")
+	}
+	if cur, back := Zones.Get(z); back {
+		t.Errorf("the DS TTL observation put the deleted zone back in Zones (the deleted instance: %v)", cur == zd)
+	}
+}
+
+// A synced delete syncs the directory of each zone file it removes, so
+// that the unlink is on disk: until then a crash can bring the file back,
+// which the dynamic config no longer names, and a later add of the name
+// loads it. A directory that could not be synced is reported with the
+// files it held, and the commands that remove them should they come
+// back, not as a clean removal. The delete still answers success, after
+// its verdict, which comes first. The lines it adds, the commands aside,
+// are at most 72 characters (CodeRabbit on #1188, dynamic_zones.go:1675).
+func TestADeleteSyncsTheDirectoryOfTheZoneFilesItRemoves(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{{"synced", false}, {"not synced", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf, _, zd := removalFixture(t)
+			dir := t.TempDir()
+			zd.Zonefile = filepath.Join(dir, "remove.sig.example.zone")
+			if err := os.WriteFile(zd.Zonefile, []byte(zd.ZoneName+" 3600 IN SOA . . 1 2 3 4 5\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var synced []string
+			prev := syncRemovedZoneFileDir
+			t.Cleanup(func() { syncRemovedZoneFileDir = prev })
+			syncRemovedZoneFileDir = func(d string) error {
+				synced = append(synced, d)
+				if tc.fail {
+					return errors.New("sync refused by the test")
+				}
+				return prev(d)
+			}
+
+			r, err := conf.RemoveDynamicZone(zd.ZoneName, false)
+			if err != nil {
+				t.Fatalf("the delete: %v", err)
+			}
+			if _, err := os.Stat(zd.Zonefile); !os.IsNotExist(err) {
+				t.Errorf("the delete did not remove the zone file: %v", err)
+			}
+			if !slices.Equal(synced, []string{dir}) {
+				t.Errorf("the delete synced the directories %q, want %q", synced, dir)
+			}
+			msg := r.Msg()
+			if !strings.HasPrefix(msg, "zone "+zd.ZoneName+" deleted") {
+				t.Errorf("the report does not start with the verdict:\n%s", msg)
+			}
+			if !tc.fail {
+				if len(r.ZoneFilesNotSynced) != 0 || strings.Contains(msg, "not on disk") {
+					t.Errorf("a synced removal is reported as not on disk (%q):\n%s", r.ZoneFilesNotSynced, msg)
+				}
+				return
+			}
+			if !slices.Equal(r.ZoneFilesNotSynced, []string{zd.Zonefile}) {
+				t.Errorf("the report names the zone files %q, want %q", r.ZoneFilesNotSynced, zd.Zonefile)
+			}
+			for _, want := range []string{
+				"zone file removal not on disk; a crash can bring it back",
+				"  rm -- " + shellWord(zd.Zonefile),
+			} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("the report lacks %q:\n%s", want, msg)
+				}
+			}
+			if len(r.Warnings()) != 0 {
+				t.Errorf("the report warns: %q", r.Warnings())
+			}
+			for _, l := range r.notSyncedFileLines() {
+				if len(l) > 72 && !strings.HasPrefix(l, "  rm -- ") {
+					t.Errorf("a line over 72 characters: %q", l)
+				}
+			}
+		})
 	}
 }

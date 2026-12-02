@@ -278,6 +278,10 @@ func (zd *ZoneData) MusicSig0KeyPrep(name string, kdb *KeyDB) error {
 	return zd.Sig0KeyPreparation(name, alg, kdb)
 }
 
+// testHookSig0KeyPrepRecheck, when set, runs in Sig0KeyPreparation under
+// the zone keys lock, before it reads the active SIG(0) keys again.
+var testHookSig0KeyPrepRecheck func()
+
 func (zd *ZoneData) Sig0KeyPreparation(name string, alg uint8, kdb *KeyDB) error {
 	lgDns.Debug("Sig0KeyPreparation: setting up SIG(0) key pair", "zone", zd.ZoneName, "name", name)
 
@@ -385,20 +389,44 @@ func (zd *ZoneData) Sig0KeyPreparation(name string, alg uint8, kdb *KeyDB) error
 		if len(sak.Keys) == 0 {
 			lgDns.Info("Sig0KeyPreparation: no active SIG(0) key found, will generate new key", "name", name)
 
-			kp := KeystorePost{
-				Command:    "sig0-mgmt",
-				SubCommand: "generate",
-				Zone:       zd.ZoneName,
-				Keyname:    name,
-				Algorithm:  alg,
-				State:      Sig0StateActive,
-				Creator:    "del-sync-setup",
-			}
-			resp, err := zd.KeyDB.Sig0KeyMgmt(nil, kp)
+			// Under the zone keys lock, and only for a ZoneData still in Zones
+			// (lockZoneKeys): a setup queued before a zone delete makes no key
+			// for a zone that is gone. Read again under the lock: a key
+			// another caller made meanwhile is the one to publish. A read
+			// that fails makes none: it cannot tell there is no such key,
+			// and the generation does not look.
+			resp, err := func() (*KeystoreResponse, error) {
+				unlock, err := zd.lockZoneKeys("Sig0KeyPreparation")
+				if err != nil {
+					return nil, err
+				}
+				defer unlock()
+				if testHookSig0KeyPrepRecheck != nil {
+					testHookSig0KeyPrepRecheck()
+				}
+				again, err := kdb.GetSig0Keys(name, Sig0StateActive)
+				if err != nil {
+					return nil, fmt.Errorf("read the active SIG(0) keys again: %w", err)
+				}
+				if len(again.Keys) > 0 {
+					return nil, nil
+				}
+				return zd.KeyDB.Sig0KeyMgmt(nil, KeystorePost{
+					Command:    "sig0-mgmt",
+					SubCommand: "generate",
+					Zone:       zd.ZoneName,
+					Keyname:    name,
+					Algorithm:  alg,
+					State:      Sig0StateActive,
+					Creator:    "del-sync-setup",
+				})
+			}()
 			if err != nil {
 				return fmt.Errorf("Sig0KeyPreparation(%s) failed to generate keypair: %w", name, err)
 			}
-			lgDns.Info("Sig0KeyPreparation: key generated", "msg", resp.Msg)
+			if resp != nil {
+				lgDns.Info("Sig0KeyPreparation: key generated", "msg", resp.Msg)
+			}
 
 			sak, err = zd.KeyDB.GetSig0Keys(name, Sig0StateActive)
 			if err != nil {
@@ -1347,6 +1375,22 @@ func handleDelegationSyncSetupWith(ctx context.Context, conf *Config, delsyncq c
 			"delay", delay, "err", err)
 		return requeueSetupAfter(ctx, delsyncq, next, delay)
 
+	case errors.Is(err, errSig0ZoneBusy):
+		// A rollover, another bootstrap or a delete of the zone held its
+		// SIG(0) claim. Not a verdict on the zone: the same bounded backoff.
+		// After a delete the retry finds the zone gone and ends quietly.
+		if ds.Attempt+1 >= delegationSyncMaxRetries {
+			lgDns.Error("DelegationSyncher: SIG(0) bootstrap setup gave up; the zone's SIG(0) key stayed busy",
+				"zone", ds.ZoneName, "attempts", ds.Attempt+1, "err", err)
+			return nil
+		}
+		return deferSetupRetry(ctx, delsyncq, ds, "the zone's SIG(0) key was busy")
+
+	case isNoKeysForRemovedZone(err):
+		// The zone was deleted or replaced while the setup was queued: no
+		// key is made or sent for it, and noKeysForRemovedZone has said so.
+		return nil
+
 	default:
 		lgDns.Error("DelegationSyncher: error from DelegationSyncSetup, ignoring sync request",
 			"zone", ds.ZoneName, "err", err)
@@ -1448,6 +1492,16 @@ func (zd *ZoneData) finishDelegationSyncSetup(msg string, ur UpdateResult, err e
 		lgDns.Info("DelegationSyncSetup: parent requires manual SIG(0) bootstrap; the apex KEY is published, waiting for the operator",
 			"zone", zd.ZoneName, "msg", msg)
 		return nil
+	}
+	if isNoKeysForRemovedZone(err) {
+		// The zone was deleted or replaced: noKeysForRemovedZone has said so.
+		return err
+	}
+	if errors.Is(err, errSig0ZoneBusy) {
+		// A rollover, another bootstrap or a delete of the zone holds its
+		// SIG(0) claim; the syncher tries again.
+		lgDns.Info("DelegationSyncSetup: the zone's SIG(0) key is busy; the bootstrap waits", "zone", zd.ZoneName, "err", err)
+		return err
 	}
 	if err != nil {
 		lgDns.Error("DelegationSyncSetup: error from BootstrapSig0KeyWithParent", "zone", zd.ZoneName, "err", err)

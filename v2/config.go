@@ -1314,7 +1314,12 @@ func (conf *Config) reloadZoneConfig(ctx context.Context, confirm bool) (string,
 		lgConfig.Info("ReloadZoneConfig: zone no longer in config, removing from zone list", "zone", zname)
 		removedZones = append(removedZones, zname)
 		stopZonePublisher(zname)
-		Zones.Remove(zname)
+		// Out of Zones for good, as a delete takes a zone (leaveZones): a
+		// refresh still running on it must not put it back when it sets
+		// or clears an error, and a key write that holds it is refused
+		// (lockZoneKeys). Its keys stay, for the zone's return to the
+		// config. zd.mu under confMu, as ParseZones above takes it.
+		zd.leaveZones(zname)
 		// Bump generation so any in-flight refresh on the captured pointer fails
 		// the pre-persist guard (B5b) and does not resurrect the removed zone.
 		zd.generation.Add(1)
