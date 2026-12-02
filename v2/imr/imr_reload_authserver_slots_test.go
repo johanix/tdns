@@ -19,6 +19,15 @@ import (
 // make the sweep due. RemoveStub counted them and returned, so that sweep
 // waited for some later lookup to run it, and the instances no zone lists
 // stayed over the slots until then.
+//
+// This test relies on that count on purpose: the names below leave the next
+// sweep due at exactly one more release, and the dropped stub's one server
+// is that release. Dropping the stub leaves no instance of AuthServerMap
+// unlisted, so if releaseListingsLocked ever stops counting a stub's own
+// instances, no sweep is due here, the names may stay over the slots until
+// the next one, as the slots allow for names met within the hold, and this
+// test must change. TestRemoveStubLeavesNoSweepDue in the cache package
+// checks RemoveStub's part whatever it counts.
 func TestReloadThatDropsAStubRunsTheAuthServerSweep(t *testing.T) {
 	const slots = 8
 	imr := newReloadTestImr(t)

@@ -125,3 +125,49 @@ func TestAuthServerSlotsLetGoCountsAsUse(t *testing.T) {
 		}
 	}
 }
+
+// #1233: every writer of the zones' maps runs, once it has let go of
+// serverMapMu, the sweep that is due by then (releaseListingsLocked).
+// RemoveStub counted the servers of the stub's map and returned. Those are
+// instances of the stub's own, which AuthServerMap never holds, so what it
+// counts says nothing of what it leaves unlisted, and may one day count
+// nothing: the sweep is made due here before RemoveStub runs, as releases
+// counted since the last sweep make it, and RemoveStub must leave none due
+// whatever it counts itself.
+func TestRemoveStubLeavesNoSweepDue(t *testing.T) {
+	const slots = 8
+	rc := newSlotsTestCache(slots)
+	if err := rc.AddStub("stub.example.", []AuthServer{{Name: "ns.stub.example.", Addrs: []string{"192.0.2.53"}}}); err != nil {
+		t.Fatal(err)
+	}
+	// Twice the slots in names no zone lists, each handed out within the
+	// hold: the sweeps they make due evict none of them.
+	rc.SetAuthServerHold(time.Hour)
+	for i := 0; i < 2*slots; i++ {
+		rc.GetOrCreateAuthServer(fmt.Sprintf("ns%d.example.", i))
+	}
+	rc.SetAuthServerHold(0)
+	if got := rc.AuthServerMap.Count(); got != 2*slots {
+		t.Fatalf("setup: %d held, want all %d names", got, 2*slots)
+	}
+	if rc.sweepDue(slots) {
+		t.Fatal("setup: a sweep is due before any release")
+	}
+	// One release past the mark the last sweep set.
+	mark := max(slots, int(rc.authServerSweepAt.Load()))
+	rc.authServerReleased.Store(int64(mark - rc.AuthServerMap.Count() + 1))
+	if !rc.sweepDue(slots) {
+		t.Fatal("setup: no sweep due after the releases")
+	}
+
+	rc.RemoveStub("stub.example.")
+	if rc.IsStubZone("stub.example.") {
+		t.Fatal("stub.example. is still a stub after RemoveStub")
+	}
+	if rc.sweepDue(slots) {
+		t.Error("a sweep is still due after RemoveStub let go of serverMapMu")
+	}
+	if got := rc.AuthServerMap.Count(); got > slots {
+		t.Errorf("%d held, none listed by a zone, after RemoveStub; want at most the %d slots", got, slots)
+	}
+}
