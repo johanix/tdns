@@ -55,11 +55,13 @@ func TestZoneRcodeBackoff_ServfailIsNotLame(t *testing.T) {
 }
 
 // BookEndpointProbeAnswer books a probe's SERVFAIL on a zone whose backoff
-// does not hold the endpoint, and claims the zone's next probe of it in the
-// same step: the endpoint is never held back for the zone with its probe
-// unclaimed. Over a backoff that has run out it books the next step of the
-// schedule, as any SERVFAIL would. Over one that holds the endpoint it books
-// nothing, claims nothing, and leaves that backoff as it was.
+// does not hold the endpoint, and claims the zone's next probe of it. That
+// the two are one step, so that the endpoint is never held back for the zone
+// with its probe unclaimed, holds by construction and is not tested here
+// (see BookEndpointProbeAnswer). Over a backoff that has run out it books
+// the next step of the schedule, as any SERVFAIL would. Over one that holds
+// the endpoint it books nothing, claims nothing, and leaves that backoff as
+// it was.
 func TestBookEndpointProbeAnswer(t *testing.T) {
 	prev := GetBackoffPolicy()
 	t.Cleanup(func() { SetBackoffPolicy(prev) })

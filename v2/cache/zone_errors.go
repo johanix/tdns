@@ -41,9 +41,12 @@ func (z *Zone) RecordZoneEndpointFailureForRcode(addr string, port uint16, t cor
 // (ClaimEndpointBackoffProbe). It books nothing, and reports false, when the
 // zone's backoff holds the endpoint at now already: the answer confirms
 // that backoff, which it must not lengthen. The check, the booking and the
-// claim are one step under the zone's lock: a query that came in between
-// found the endpoint held back for the zone with its probe unclaimed, and
-// sent a second probe. Thread-safe.
+// claim are one step, made in one critical section under the zone's lock:
+// were the claim made apart from the booking, a query that came in between
+// would find the endpoint held back for the zone with its probe unclaimed,
+// and send a second probe. That holds by construction and is not tested:
+// interleaving a claim between the two would take a hook inside the lock, a
+// test of where the hook sits rather than of the step. Thread-safe.
 func (z *Zone) BookEndpointProbeAnswer(addr string, port uint16, t core.Transport, rcode uint8, now time.Time, hold time.Duration, debug bool) bool {
 	if z == nil {
 		return false
