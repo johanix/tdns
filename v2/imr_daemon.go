@@ -393,6 +393,17 @@ func (imr *Imr) createImrHandler(ctx context.Context, conf *Config) func(w dns.R
 			return
 		}
 		qname := r.Question[0].Name
+		// An EDNS version this resolver does not implement gets BADVERS
+		// (RFC 6891 §6.1.3), whatever the opcode, class or name, before
+		// anything reads the request's OPT as version 0. Every transport
+		// comes through here: the Do53 mux, and DoT, DoH and DoQ.
+		if m := edns0.BadVersResponse(r, dns.DefaultMsgSize); m != nil {
+			m.RecursionAvailable = true
+			lgResolver.Debug("unsupported EDNS version, answering BADVERS", "qname", qname,
+				"version", r.IsEdns0().Version(), "from", w.RemoteAddr())
+			_ = w.WriteMsg(m)
+			return
+		}
 		// var dnssec_ok bool
 		msgoptions, err := edns0.ExtractFlagsAndEDNS0Options(r)
 		if err != nil {
