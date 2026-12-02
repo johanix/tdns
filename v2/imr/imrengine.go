@@ -1987,6 +1987,14 @@ func (imr *Imr) validateNSRRsetForAnchor(ctx context.Context, anchorName string,
 // the network, not the configuration, and cache-max-ttl bounds them, which a
 // priming entry escaped. The entry that holds nsRRset, made Secure, loses the
 // EDE of its earlier verdict, as createOrUpdateCachedDNSKEYRRset's does.
+//
+// One difference from the DNSKEY path: ValidateRRset takes the verdict an
+// entry already holds for nsRRset when it can be reused, Bogus and Insecure
+// included, where TrustAnchorValidates judges the DNSKEY RRset afresh. An entry that holds nsRRset as Bogus or Insecure is therefore left
+// as it is, EDE and all, until it expires, though nsRRset would validate now.
+// That may follow a DS anchor's retry (#1229): an NS RRset judged Bogus
+// before the anchor's keys were in stays Bogus, served without AD, until
+// then.
 func (imr *Imr) validateAndCacheNSRRset(ctx context.Context, anchorName string, nsRRset *core.RRset) {
 	nsCrr := imr.Cache.Get(anchorName, dns.TypeNS)
 	holds := imr.Cache.HoldsRRset(nsCrr, nsRRset)
