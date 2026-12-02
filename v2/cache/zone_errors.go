@@ -44,8 +44,20 @@ func (z *Zone) RecordZoneEndpointFailureForRcode(addr string, port uint16, t cor
 // claim are one step, made in one critical section under the zone's lock:
 // were the claim made apart from the booking, a query that came in between
 // would find the endpoint held back for the zone with its probe unclaimed,
-// and send a second probe. That holds by construction and is not tested:
-// interleaving a claim between the two would take a hook inside the lock, a
+// and send a second probe.
+//
+// Whatever it books on the ordinary schedule, it claims: the claim replaces
+// any left on the backoff, rather than give way to it as a probe's claim gives
+// way to another's. A claim on a backoff that no longer holds the endpoint is
+// the probe's own exchange claim, still held while the exchange runs (imr's
+// backoffClaim.holdForExchange), or one left from before. Given way to, it
+// left the booking unclaimed, and the probe's exchangeEnded then moved that
+// claim back to its first hold, already past when the exchange took longer
+// than that: the zone held the endpoint with its probe unclaimed, and the next
+// query sent a second probe at once. Replaced, the exchange claim is no longer
+// the probe's to move, and exchangeEnded leaves it as it is. That the claim
+// follows every booking is tested; that no query comes between the two is by
+// construction, since interleaving one would take a hook inside the lock, a
 // test of where the hook sits rather than of the step. Thread-safe.
 func (z *Zone) BookEndpointProbeAnswer(addr string, port uint16, t core.Transport, rcode uint8, now time.Time, hold time.Duration, debug bool) bool {
 	if z == nil {
@@ -58,7 +70,9 @@ func (z *Zone) BookEndpointProbeAnswer(addr string, port uint16, t core.Transpor
 		return false
 	}
 	z.recordEndpointFailure(key, rcode, now, debug)
-	claimProbe(z.AddressBackoffs, key, now, hold)
+	if b := z.AddressBackoffs[key]; !b.lame {
+		b.probeUntil = now.Add(hold)
+	}
 	return true
 }
 

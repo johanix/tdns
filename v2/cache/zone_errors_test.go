@@ -55,13 +55,14 @@ func TestZoneRcodeBackoff_ServfailIsNotLame(t *testing.T) {
 }
 
 // BookEndpointProbeAnswer books a probe's SERVFAIL on a zone whose backoff
-// does not hold the endpoint, and claims the zone's next probe of it. That
-// the two are one step, so that the endpoint is never held back for the zone
-// with its probe unclaimed, holds by construction and is not tested here
-// (see BookEndpointProbeAnswer). Over a backoff that has run out it books
-// the next step of the schedule, as any SERVFAIL would. Over one that holds
-// the endpoint it books nothing, claims nothing, and leaves that backoff as
-// it was.
+// does not hold the endpoint, and claims the zone's next probe of it, in
+// every case it books: also over a backoff that ran out while the probe's
+// own exchange claim still held it, which the booking replaces. That no
+// query comes between the booking and the claim holds by construction and
+// is not tested here (see BookEndpointProbeAnswer). Over a backoff that has
+// run out it books the next step of the schedule, as any SERVFAIL would.
+// Over one that holds the endpoint it books nothing, claims nothing, and
+// leaves that backoff as it was.
 func TestBookEndpointProbeAnswer(t *testing.T) {
 	prev := GetBackoffPolicy()
 	t.Cleanup(func() { SetBackoffPolicy(prev) })
@@ -103,6 +104,45 @@ func TestBookEndpointProbeAnswer(t *testing.T) {
 		}
 		if !z.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
 			t.Error("the zone's probe of the endpoint is not claimed")
+		}
+	})
+
+	// The probe was claimed while the zone's backoff held the endpoint,
+	// and its exchange held the claim longer than hold (holdForExchange).
+	// The backoff runs out during the exchange, and the SERVFAIL is
+	// booked: the zone's next probe is claimed for hold from the booking,
+	// and the probe's exchangeEnded, moving its exchange claim back to the
+	// hold it was made with, already past, leaves that claim as it is.
+	// Given way to, the exchange claim left the booking unclaimed, and the
+	// move then ended it: the zone held the endpoint with its probe
+	// unclaimed.
+	t.Run("a backoff that ran out under the probe's exchange claim", func(t *testing.T) {
+		z := &Zone{ZoneName: "example."}
+		z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+		claimAt := z.AddressBackoffs[key].NextTry.Add(-time.Second)
+		until, ok := z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, claimAt, hold)
+		if !ok {
+			t.Fatal("setup: the probe not claimed")
+		}
+		exchange := claimAt.Add(4 * hold)
+		if !z.MoveEndpointBackoffProbe(addr, 0, core.TransportDo53, until, claimAt, exchange) {
+			t.Fatal("setup: the claim not held for the exchange")
+		}
+		now := claimAt.Add(2 * hold)
+		if !book(z, now) {
+			t.Fatal("not booked")
+		}
+		if b := z.AddressBackoffs[key]; b.FailureCount != 2 {
+			t.Fatalf("backoff %+v; want the second step", b)
+		}
+		if !z.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, now.Add(hold), now) {
+			t.Error("the zone's next probe is not claimed for hold from the booking")
+		}
+		if z.MoveEndpointBackoffProbe(addr, 0, core.TransportDo53, exchange, now, until) {
+			t.Error("the probe's exchangeEnded moved a claim the booking replaced")
+		}
+		if !z.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now.Add(hold-time.Millisecond)) {
+			t.Error("after exchangeEnded the zone holds the endpoint with its probe unclaimed")
 		}
 	})
 

@@ -609,6 +609,59 @@ func TestAProbeAnsweredAfterItsHoldIsBookedBeforeItsClaimIsGivenBack(t *testing.
 	}
 }
 
+// The zone's backoff holds its only endpoint when the probe is claimed, and
+// runs out while the probe's exchange runs, which takes longer than
+// backoffProbeHold. The server answers SERVFAIL, which is booked as the next
+// step of the zone's schedule, with the zone's next probe claimed for
+// backoffProbeHold from the booking: a query right after sends nothing. The
+// probe's own exchange claim, still on the backoff when the SERVFAIL was
+// booked, kept the booking from claiming, and when the exchange ended the
+// claim was moved back to its first hold, already past: the zone held the
+// endpoint with its probe unclaimed, and the next query sent a second probe.
+func TestAZoneBackoffThatRunsOutDuringALongProbeIsBookedWithItsProbeClaimed(t *testing.T) {
+	restoreProcessWideTuning(t)
+	prev := backoffProbeHold
+	backoffProbeHold = 250 * time.Millisecond
+	t.Cleanup(func() { backoffProbeHold = prev })
+	var asked atomic.Int32
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+		asked.Add(1)
+		time.Sleep(2 * backoffProbeHold)
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeServerFailure)
+		_ = w.WriteMsg(m)
+	})
+	imr, _ := probeImr(t, port, "ns.probe.test.")
+	imr.Cache.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, strconv.Itoa(port), nil,
+		core.WithTimeout(5*time.Second), core.WithDisableFallback())
+	zone := probeZoneOf(t, imr)
+	// A short first step, so that the zone's backoff runs out during the
+	// probe's exchange; then a long schedule, so that the next step holds.
+	cache.SetBackoffPolicy(cache.BackoffPolicy{FirstFailure: 100 * time.Millisecond, MaxFailure: time.Hour, Multiplier: 3,
+		RoutingFailure: time.Hour, LameDelegation: 5 * time.Minute})
+	zone.RecordZoneEndpointFailureForRcode("127.0.0.1", 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	cache.SetBackoffPolicy(cache.BackoffPolicy{FirstFailure: time.Minute, MaxFailure: time.Hour, Multiplier: 3,
+		RoutingFailure: time.Hour, LameDelegation: 5 * time.Minute})
+
+	if _, _, _, _, err := imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone); err == nil {
+		t.Fatal("no error from a server that answers SERVFAIL")
+	}
+	if got := asked.Load(); got != 1 {
+		t.Fatalf("setup: the first query asked the server %d times", got)
+	}
+	key := cache.AddrXport{Addr: "127.0.0.1", Transport: core.TransportDo53}
+	if b := zone.SnapshotAddressBackoffs(time.Now())[key]; b == nil || b.FailureCount != 2 {
+		t.Fatalf("the zone's backoff is %+v; want the probe's SERVFAIL booked as the second failure", b)
+	}
+	if !zone.HoldsEndpointBackoffProbe("127.0.0.1", 0, core.TransportDo53, time.Now()) {
+		t.Error("the SERVFAIL was booked on the zone with the zone's next probe unclaimed")
+	}
+	_, _, _, _, _ = imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+	if got := asked.Load(); got != 1 {
+		t.Errorf("the server was asked %d times, want once: the query right after the booked SERVFAIL sent a second probe", got)
+	}
+}
+
 // A server that serves two zones is in server backoff, for a query that got
 // no answer. A probe for one zone is answered SERVFAIL, and the server
 // backoff is cleared as soon as the SERVFAIL is booked on that zone: a query

@@ -654,7 +654,9 @@ func (c *backoffClaim) holdForExchange(ep endpointDial, zone *cache.Zone, t core
 // next probe of the endpoint waits until backoffProbeHold after this one was
 // claimed, or goes at once when the exchange took longer than that. A claim
 // that no longer holds is left as it is: one on a backoff the answer cleared
-// is gone with it. Nil-safe.
+// is gone with it, and one the booking of a SERVFAIL replaced with the
+// zone's next probe (Zone.BookEndpointProbeAnswer) is that probe's, held
+// for backoffProbeHold from the booking. Nil-safe.
 func (c *backoffClaim) exchangeEnded(now time.Time) {
 	if c == nil {
 		return
