@@ -133,6 +133,19 @@ DNSSEC chain validation:
                           names the trust anchor it used (-k)
   +algchase, +algcha, +ac as +sigchase, naming each algorithm number
 
+Transport discovery:
+  +discover               ask @server which transports it offers and print
+                          what it finds: a resolver through _dns.resolver.arpa
+                          SVCB (RFC 9462), an auth server through the oots
+                          signal at _dns.<name>; the RA bit and the data tell
+                          which. With a query, send it over the encrypted
+                          endpoint with the largest share
+  +discover=udp|dot|doq|doh
+                          the same, but send the query over that transport
+  +ddrstrict              with +discover, refuse a resolver's endpoints that
+                          are neither verified nor opportunistic (RFC 9462);
+                          +cafile= gives the roots they are verified against
+
 Output:
   +short                  print only the answer RDATA (same as --short)
   +multi                  multi-line RR output
@@ -248,7 +261,8 @@ See guide/app-dog.md for the long form.
 		// resolver itself. Opportunistic gets no warning: accepting cleartext
 		// is precisely what it asked for.
 		// TODO: Once resolver supports encrypted transports, change this to hard fail
-		if level, ok := privacyLevel(options); ok && level == edns0.PrivacyStrict {
+		_, discover := options["discover"]
+		if level, ok := privacyLevel(options); ok && level == edns0.PrivacyStrict && !discover {
 			transportStr := options["transport"]
 			transport, err := core.StringToTransport(transportStr)
 			if err != nil {
@@ -283,6 +297,23 @@ See guide/app-dog.md for the long form.
 		if tdns.Globals.Debug {
 			fmt.Printf("*** Will send %s to server %s using transport %s, port %s\n",
 				options["opcode"], options["server"], options["transport"], options["port"])
+		}
+
+		// +discover asks the server which transports it offers. With no
+		// qname it prints that and is done; with one, it points the options
+		// at the endpoint it chose, and the query goes there.
+		if err := checkDiscoverOptions(options, rrtype); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		if discover {
+			if err := runDiscover(cmd.Context(), options, len(cleanArgs) > 0); err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			if len(cleanArgs) == 0 {
+				return
+			}
 		}
 
 		// +showpin needs no qname: connect, print the server cert's SPKI pin
@@ -462,7 +493,8 @@ See guide/app-dog.md for the long form.
 					log.Fatal("No server specified")
 				}
 
-				var tlsConfig *tls.Config
+				// The endpoint +discover chose brings its own TLS config.
+				tlsConfig := discoveredTLS
 				// Verify flags only take effect over an encrypted transport;
 				// refuse rather than silently ignore them on plain Do53 (else
 				// +pin/+cafile/+tlsa/+cert/+key give a false sense of a
@@ -474,7 +506,7 @@ See guide/app-dog.md for the long form.
 				// PlainDo53 is case-insensitive and also covers Do53-TCP/tcp;
 				// a bare transport != "do53" mishandles the canonical "Do53"
 				// spelling and would wrap a plain query in a TLS config.
-				if transport, ok := options["transport"]; ok && !dogtransport.PlainDo53(transport) {
+				if transport, ok := options["transport"]; ok && !dogtransport.PlainDo53(transport) && tlsConfig == nil {
 					if verifyFlagsGiven(options) {
 						var terr error
 						tlsConfig, terr = buildDogTLSConfig(options)
@@ -577,6 +609,8 @@ See guide/app-dog.md for the long form.
 				clientOpts = append(clientOpts, timeoutOptions(options)...)
 				// -4/-6, likewise applied again to the TCP retry below.
 				clientOpts = append(clientOpts, familyOptions(options)...)
+				// The DoH path and Host of the endpoint +discover chose.
+				clientOpts = append(clientOpts, discoveredOpts...)
 				client := core.NewDNSClient(t, options["port"], tlsConfig, clientOpts...)
 
 				tries := triesFrom(options)
@@ -1180,7 +1214,24 @@ func ProcessOptions(options map[string]string, ucarg, arg string) (map[string]st
 		return options, nil
 	}
 
+	// +discover[=transport]: transport discovery (discover.go).
+	if strings.HasPrefix(ucarg, "+DISCOVER=") {
+		v := strings.ToLower(arg[len("+discover="):])
+		if _, ok := discoverTransports[v]; !ok {
+			return nil, fmt.Errorf("+discover= takes udp, dot, doq or doh, not %q", v)
+		}
+		options["discover"] = v
+		return options, nil
+	}
+
 	switch ucarg {
+	case "+DISCOVER":
+		options["discover"] = "any"
+		return options, nil
+	case "+DDRSTRICT":
+		// With +discover: refuse a resolver's unverified endpoints.
+		options["ddrstrict"] = "true"
+		return options, nil
 	case "+TLSA":
 		// DANE-verify the server cert: TLSA at _<port>._tcp.<server>,
 		// chase-validated from the root trust anchors.

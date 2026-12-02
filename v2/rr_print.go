@@ -756,7 +756,9 @@ func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, opti
 		transport = "DoT"
 	case "doh", "DoH":
 		transport = "DoH"
-		server = fmt.Sprintf("https://%s/dns-query", server)
+		// The path the query went to: dog's +discover sets the endpoint's
+		// dohpath, which is "/dns-query" when there is none.
+		server = "https://" + server + core.ExpandDoHPath(options["dohpath"])
 	case "doq", "DoQ":
 		transport = "DoQ"
 	}
