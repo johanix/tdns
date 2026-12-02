@@ -19,6 +19,7 @@ import (
 
 	"github.com/johanix/tdns/v2/cache"
 	"github.com/johanix/tdns/v2/core"
+	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -47,6 +48,10 @@ const (
 	revalNS1    = "ns1.out.test."
 	revalNS2    = "ns2.out.test."
 )
+
+// revalUnsignedState is the verdict on the double's unsigned NS RRset when
+// the resolver knows nothing of its zone, nor of any zone above it.
+const revalUnsignedState = cache.ValidationStateIndeterminate
 
 func revalZone(label string) string { return label + "." + revalParent }
 
@@ -160,7 +165,9 @@ func seedRevalReferral(t *testing.T, imr *Imr, zone string) {
 
 // An answer is cached as an answer with the verdict on what the servers sent,
 // records and RRSIGs both: Secure for a good signature, Bogus for a broken
-// one, None for none at all.
+// one. With none at all its zone decides (unsignedRRsetState), and the
+// resolver knows nothing of the unsigned zone: Indeterminate. That case was
+// cached with state None, never judged.
 func TestRevalidateNSCachesTheAnswerWithItsVerdict(t *testing.T) {
 	for _, c := range []struct {
 		label string
@@ -168,7 +175,7 @@ func TestRevalidateNSCachesTheAnswerWithItsVerdict(t *testing.T) {
 	}{
 		{"signed", cache.ValidationStateSecure},
 		{"bogus", cache.ValidationStateBogus},
-		{"unsigned", cache.ValidationStateNone},
+		{"unsigned", revalUnsignedState},
 	} {
 		t.Run(c.label, func(t *testing.T) {
 			imr := revalImr(t)
@@ -193,6 +200,69 @@ func TestRevalidateNSCachesTheAnswerWithItsVerdict(t *testing.T) {
 			}
 			if wantSigs := c.label != "unsigned"; (len(e.RRset.RRSIGs) > 0) != wantSigs {
 				t.Errorf("<%s, NS> holds %d RRSIGs, want some: %t", zone, len(e.RRset.RRSIGs), wantSigs)
+			}
+		})
+	}
+}
+
+// An unsigned answer is judged by its zone, as a fresh answer is
+// (unsignedRRsetState), and a query for it is answered by that verdict. AA
+// proves nothing here: whoever forges the reply sets it. From a zone held
+// Secure, behind a secure DS, an unsigned NS RRset had its signatures
+// stripped: Bogus, and SERVFAIL with EDE 6. It was cached with state None,
+// never judged, and served as NOERROR. From a zone held Insecure it is
+// Insecure, and from a zone the resolver knows nothing of, Indeterminate:
+// both are served.
+func TestRevalidateNSJudgesAnUnsignedAnswerByItsZone(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		zoneState cache.ValidationState // the zone's ZoneMap entry; None: no entry
+		want      cache.ValidationState
+		rcode     int
+		ede       uint16
+	}{
+		{"zone unknown", cache.ValidationStateNone, cache.ValidationStateIndeterminate, dns.RcodeSuccess, 0},
+		{"zone held Insecure", cache.ValidationStateInsecure, cache.ValidationStateInsecure, dns.RcodeSuccess, 0},
+		{"zone held Secure", cache.ValidationStateSecure, cache.ValidationStateBogus, dns.RcodeServerFailure, edns0.EDEDNSSECBogus},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			imr := verdictImr(t, true)
+			imr.Options[OptRevalidateNS] = "true"
+			d := startRevalDouble(t, imr)
+			zone := revalZone("unsigned")
+			seedRevalReferral(t, imr, zone)
+			if c.zoneState == cache.ValidationStateSecure {
+				// The parent's DS for the zone, validated: a secure
+				// delegation, so the zone's data is signed.
+				ds := newSignerTestKey(t, zone, 257).dnskey.ToDS(dns.SHA256)
+				imr.Cache.Set(zone, dns.TypeDS, &cache.CachedRRset{
+					Name: zone, RRtype: dns.TypeDS, Rcode: uint8(dns.RcodeSuccess),
+					RRset:   &core.RRset{Name: zone, Class: dns.ClassINET, RRtype: dns.TypeDS, RRs: []dns.RR{ds}},
+					Context: cache.ContextReferral, State: cache.ValidationStateSecure,
+				})
+			}
+			if c.zoneState != cache.ValidationStateNone {
+				imr.Cache.SetZoneState(zone, c.zoneState)
+			}
+
+			imr.revalidateReferralNS(context.Background(), zone, revalServerMap(d.port))
+
+			e := imr.Cache.Peek(zone, dns.TypeNS)
+			if e == nil || e.RRset == nil || e.Context != cache.ContextAnswer || e.State != c.want {
+				t.Fatalf("<%s, NS> after an unsigned answer: %+v; want %s/%s", zone, e,
+					cache.CacheContextToString[cache.ContextAnswer], cache.ValidationStateToString[c.want])
+			}
+			r := new(dns.Msg)
+			r.SetQuestion(zone, dns.TypeNS)
+			r.SetEdns0(4096, true)
+			w := &fakeResponseWriter{}
+			imr.serveCachedPositive(context.Background(), w, r, new(dns.Msg), zone, dns.TypeNS, e, &edns0.MsgOptions{RD: true, DO: true})
+			if w.msg == nil {
+				t.Fatalf("a query for <%s, NS> got no response", zone)
+			}
+			if w.msg.Rcode != c.rcode || edeOf(w.msg) != c.ede {
+				t.Errorf("a query for <%s, NS>: %s with EDE %d, want %s with EDE %d", zone,
+					dns.RcodeToString[w.msg.Rcode], edeOf(w.msg), dns.RcodeToString[c.rcode], c.ede)
 			}
 		})
 	}
@@ -396,9 +466,9 @@ func TestRevalidateNSTriesTheNextServerAfterALameReply(t *testing.T) {
 			imr.revalidateReferralNS(context.Background(), zone, map[string]*cache.AuthServer{cache.ServerKey(revalNS1): srv})
 
 			e := imr.Cache.Peek(zone, dns.TypeNS)
-			if e == nil || e.Context != cache.ContextAnswer || e.State != cache.ValidationStateNone {
+			if e == nil || e.Context != cache.ContextAnswer || e.State != revalUnsignedState {
 				t.Errorf("<%s, NS> after a lame reply and a good one: %+v; want the answer, %s", zone, e,
-					cache.ValidationStateToString[cache.ValidationStateNone])
+					cache.ValidationStateToString[revalUnsignedState])
 			}
 			if n := lameAsked.Load(); n != 1 {
 				t.Errorf("the lame server was asked %d times, want 1", n)
@@ -427,15 +497,98 @@ func TestRevalidateNSStopsAtTheFirstAnswer(t *testing.T) {
 	imr.revalidateReferralNS(context.Background(), zone, map[string]*cache.AuthServer{cache.ServerKey(revalNS1): srv})
 
 	e := imr.Cache.Peek(zone, dns.TypeNS)
-	if e == nil || e.Context != cache.ContextAnswer || e.State != cache.ValidationStateNone {
+	if e == nil || e.Context != cache.ContextAnswer || e.State != revalUnsignedState {
 		t.Errorf("<%s, NS> after a good reply: %+v; want the answer, %s", zone, e,
-			cache.ValidationStateToString[cache.ValidationStateNone])
+			cache.ValidationStateToString[revalUnsignedState])
 	}
 	if n := good.asked.Load(); n != 1 {
 		t.Errorf("the good server was asked %d times, want 1", n)
 	}
 	if n := lameAsked.Load(); n != 0 {
 		t.Errorf("the lame server after it was asked %d times, want 0", n)
+	}
+}
+
+// revalNotAnswers are replies that hold the zone's NS RRset, with the right
+// name, class and type, but are not an authoritative NOERROR. A server that
+// does not set AA is not speaking for the zone: its NS RRset, unsigned, was
+// cached as the zone's answer with no signature to check it by. An error
+// rcode says the server did not answer, whatever its answer section holds:
+// the RRset was cached as an answer with that rcode.
+var revalNotAnswers = []struct {
+	name  string
+	aa    bool
+	rcode int
+}{
+	{"AA clear", false, dns.RcodeSuccess},
+	{"SERVFAIL", true, dns.RcodeServerFailure},
+	{"NXDOMAIN", true, dns.RcodeNameError},
+}
+
+// startNotAnswerDouble answers every question with zone's NS RRset, one
+// record (revalNSRRs has two), AA set as aa says, and rcode.
+func startNotAnswerDouble(t *testing.T, zone string, aa bool, rcode int) (int, *atomic.Int32) {
+	rrs := []dns.RR{mustRR(t, zone+" 300 IN NS ns9.out.test.")}
+	return startLameDouble(t, func(m *dns.Msg) {
+		m.Authoritative, m.Rcode, m.Answer = aa, rcode, rrs
+	})
+}
+
+// A reply that is not an authoritative NOERROR is no answer, though it holds
+// the zone's NS RRset: the referral's NS RRset stays.
+func TestRevalidateNSNonAuthoritativeAnswerLeavesTheReferral(t *testing.T) {
+	for _, c := range revalNotAnswers {
+		t.Run(c.name, func(t *testing.T) {
+			imr := revalImr(t)
+			zone := revalZone("unsigned")
+			port, asked := startNotAnswerDouble(t, zone, c.aa, c.rcode)
+			seedRevalReferral(t, imr, zone)
+
+			imr.revalidateReferralNS(context.Background(), zone, revalServerMap(port))
+
+			if n := asked.Load(); n != 1 {
+				t.Fatalf("the server was asked %d times, want 1", n)
+			}
+			e := imr.Cache.Peek(zone, dns.TypeNS)
+			if e == nil || e.Context != cache.ContextReferral || e.RRset == nil || len(e.RRset.RRs) != 2 {
+				t.Errorf("<%s, NS> after a reply with AA %t, rcode %s: %+v; want the referral's NS RRset",
+					zone, c.aa, dns.RcodeToString[c.rcode], e)
+			}
+		})
+	}
+}
+
+// A reply that is not an authoritative NOERROR moves on to the next address,
+// and the answer cached is the next server's, not the one before it.
+func TestRevalidateNSTriesTheNextServerAfterANonAuthoritativeAnswer(t *testing.T) {
+	for _, c := range revalNotAnswers {
+		t.Run(c.name, func(t *testing.T) {
+			imr := revalImr(t)
+			good := startRevalDouble(t, imr)
+			zone := revalZone("unsigned")
+			badPort, badAsked := startNotAnswerDouble(t, zone, c.aa, c.rcode)
+			seedRevalReferral(t, imr, zone)
+			srv := cache.NewAuthServer(revalNS1)
+			srv.SetAddrs([]string{
+				net.JoinHostPort("127.0.0.1", strconv.Itoa(badPort)),
+				net.JoinHostPort("127.0.0.1", strconv.Itoa(good.port)),
+			})
+
+			imr.revalidateReferralNS(context.Background(), zone, map[string]*cache.AuthServer{cache.ServerKey(revalNS1): srv})
+
+			e := imr.Cache.Peek(zone, dns.TypeNS)
+			if e == nil || e.RRset == nil || e.Context != cache.ContextAnswer || e.State != revalUnsignedState ||
+				e.Rcode != uint8(dns.RcodeSuccess) || len(e.RRset.RRs) != 2 {
+				t.Errorf("<%s, NS> after a reply with AA %t, rcode %s and a good one: %+v; want the good server's answer, NOERROR, %s",
+					zone, c.aa, dns.RcodeToString[c.rcode], e, cache.ValidationStateToString[revalUnsignedState])
+			}
+			if n := badAsked.Load(); n != 1 {
+				t.Errorf("the first server was asked %d times, want 1", n)
+			}
+			if n := good.asked.Load(); n != 1 {
+				t.Errorf("the good server was asked %d times, want 1", n)
+			}
+		})
 	}
 }
 
