@@ -194,6 +194,7 @@ imrengine:
    # tuning:
    #    client-stats-slots: 128   # clients the client-stats counters hold; least recently seen evicted into a total
    #    auth-server-slots:  512   # auth servers no cached zone lists; beyond that the least recently used evicted into a total
+   #    detailed-transport-stats: false # auth-transports report adds each signal's path and SVCB records (reloadable)
    #    backoff:
    #       first-failure:     15s    # first backoff after a server failure
    #       max-failure:       1h     # ceiling (raised to first-failure if set lower)

@@ -417,6 +417,7 @@ imrengine:
       qmin-max-iterations:       10     # probe rounds for one name (RFC 9156); at least 1
       qmin-one-label:            4      # of those rounds, how many add a single label
       auth-server-slots:         512    # auth servers no cached zone lists, held before eviction
+      detailed-transport-stats:  false  # auth-transports report adds each signal's path and SVCB records
 ```
 
 The `backoff` group holds a server's address back after a failure, and a
@@ -494,6 +495,18 @@ none of its counts, and the addresses and signal a referral gives it reach the
 server the zone lists; what it learns of backoffs, round-trip times and a
 signal in a response is lost until it learns them again. A negative value is
 refused; 0 is the default. Changing it takes a restart.
+
+`detailed-transport-stats` adds to the `imr-auth-transports` report (the
+JSON that `stats auth-transports --json` shows) what each server's transport
+signal was read from: `signal_path`, each RRset on the path with its
+validation state (secure, insecure, bogus or unknown), and `signal_records`,
+every SVCB record of those RRsets as published, one entry per record, with
+`signal_records_missing` when an RRset on the path is no longer in the cache.
+A signal with no path lists the RRset at the server's own `_dns.` name. The
+report marks itself `"details": true`. The records are read from the cache
+when the report is made, and nothing is looked up or kept for them, so they
+show what the cache holds then. Off, the default, the report is as it was. A
+reload applies a change; no restart is needed.
 
 ## Test-harness switches
 

@@ -554,9 +554,26 @@ func sameOptions(boot, current Config) bool {
 	return maps.Equal(boot.Options, current.Options)
 }
 
+// DetailedTransportStats reports whether the auth-transports report carries
+// each signal's path and records (imrengine.tuning.detailed-transport-stats).
+func (imr *Imr) DetailedTransportStats() bool {
+	return imr != nil && imr.detailedTransportStats.Load()
+}
+
+// SetDetailedTransportStats turns those details on or off: at start from the
+// config, and by a reload. Nothing is kept for them, so turning them on shows
+// them for every signal the resolver holds.
+func (imr *Imr) SetDetailedTransportStats(on bool) {
+	if imr != nil {
+		imr.detailedTransportStats.Store(on)
+	}
+}
+
 // imrTuningEqual compares two tuning blocks by value. Written out rather than
 // reflect.DeepEqual'd so that adding a knob to TuningConf without teaching
 // this function about it is a compile error, not a silently missed report.
+// DetailedTransportStats is left out: a reload applies it
+// (Imr.SetDetailedTransportStats), so a change needs no restart.
 func imrTuningEqual(a, b TuningConf) bool {
 	if a.Backoff != b.Backoff || a.AddressFamily != b.AddressFamily ||
 		a.Discovery != b.Discovery || a.QueryBudget != b.QueryBudget ||
