@@ -314,36 +314,29 @@ func TestAProbeAnsweredServfailWithNoZoneLeavesTheServerBackoffAsItWas(t *testin
 	}
 }
 
-// probeAnswerKeepsBackoff keeps the server backoff for an rcode on the
-// ordinary schedule while the zone's backoff does not hold the endpoint:
-// with no zone that is SERVFAIL, REFUSED and NOTAUTH, with a zone SERVFAIL
-// only, REFUSED being lame there, and booked. When the zone's backoff holds
-// the endpoint, an answer clears the server backoff. NOTIMP is lame, and
-// booked.
+// probeAnswerKeepsBackoff keeps the server backoff only for an rcode on the
+// ordinary schedule with no zone: with a zone that schedule is the zone's,
+// and an answer clears the server backoff; NOTIMP is lame, and booked.
 func TestProbeAnswerKeepsBackoff(t *testing.T) {
 	zone := &cache.Zone{ZoneName: probeZone}
 	for _, tc := range []struct {
-		rcode     int
-		zone      *cache.Zone
-		zoneHolds bool
-		want      bool
+		rcode int
+		zone  *cache.Zone
+		want  bool
 	}{
-		{dns.RcodeServerFailure, nil, false, true},
-		{dns.RcodeRefused, nil, false, true},
-		{dns.RcodeNotAuth, nil, false, true},
-		{dns.RcodeNotImplemented, nil, false, false},
-		{dns.RcodeSuccess, nil, false, false},
-		{dns.RcodeNameError, nil, false, false},
-		{dns.RcodeServerFailure, zone, false, true},
-		{dns.RcodeRefused, zone, false, false},
-		{dns.RcodeNotAuth, zone, false, false},
-		{dns.RcodeSuccess, zone, false, false},
-		{dns.RcodeServerFailure, zone, true, false},
-		{dns.RcodeRefused, zone, true, false},
+		{dns.RcodeServerFailure, nil, true},
+		{dns.RcodeRefused, nil, true},
+		{dns.RcodeNotAuth, nil, true},
+		{dns.RcodeNotImplemented, nil, false},
+		{dns.RcodeSuccess, nil, false},
+		{dns.RcodeNameError, nil, false},
+		{dns.RcodeServerFailure, zone, false},
+		{dns.RcodeRefused, zone, false},
+		{dns.RcodeNotAuth, zone, false},
+		{dns.RcodeSuccess, zone, false},
 	} {
-		if got := probeAnswerKeepsBackoff(tc.rcode, tc.zone, tc.zoneHolds); got != tc.want {
-			t.Errorf("probeAnswerKeepsBackoff(%s, zone %v, zone holds %v) = %v, want %v",
-				dns.RcodeToString[tc.rcode], tc.zone != nil, tc.zoneHolds, got, tc.want)
+		if got := probeAnswerKeepsBackoff(tc.rcode, tc.zone); got != tc.want {
+			t.Errorf("probeAnswerKeepsBackoff(%s, zone %v) = %v, want %v", dns.RcodeToString[tc.rcode], tc.zone != nil, got, tc.want)
 		}
 	}
 }
@@ -353,11 +346,12 @@ func TestProbeAnswerKeepsBackoff(t *testing.T) {
 // left the zone's backoff as it was, there being none, and cleared the
 // server's: nothing held the endpoint back any longer, and the next query
 // went out as ordinary traffic (CodeRabbit on #1239). The server backoff is
-// now left as it was, and the next query, while the probe holds, sends
-// nothing. With the zone's backoff holding the endpoint too, the probe's
-// answer clears the server backoff and leaves the zone's as it was, as
-// before.
-func TestAProbeAnsweredServfailKeepsTheServerBackoffTheZoneDoesNotHold(t *testing.T) {
+// still cleared, the server having answered, and the SERVFAIL is booked on
+// the zone, whose next probe of the endpoint waits as after any probe: the
+// next query sends nothing. With the zone's backoff holding the endpoint
+// too, the probe's answer clears the server backoff and leaves the zone's as
+// it was.
+func TestAProbeAnsweredServfailIsBookedOnTheZoneWhenOnlyTheServerHeldIt(t *testing.T) {
 	for _, zoneToo := range []bool{false, true} {
 		t.Run(map[bool]string{false: "server backoff", true: "server and zone backoff"}[zoneToo], func(t *testing.T) {
 			probeBackoffPolicy(t)
@@ -377,9 +371,9 @@ func TestAProbeAnsweredServfailKeepsTheServerBackoffTheZoneDoesNotHold(t *testin
 				zone.RecordZoneEndpointFailureForRcode("127.0.0.1", 0, core.TransportDo53, dns.RcodeServerFailure, false)
 			}
 			key := cache.AddrXport{Addr: "127.0.0.1", Transport: core.TransportDo53}
-			srvBefore := backoffOf(t, srv, "127.0.0.1")
 			zoneBefore := zone.SnapshotAddressBackoffs(time.Now())[key]
 
+			var zoneFirst *cache.AddressBackoff
 			for i := range 2 {
 				if _, _, _, _, err := imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone); err == nil {
 					t.Fatalf("query %d: no error from a server that answers SERVFAIL", i+1)
@@ -387,26 +381,83 @@ func TestAProbeAnsweredServfailKeepsTheServerBackoffTheZoneDoesNotHold(t *testin
 				if got := asked.Load(); got != 1 {
 					t.Errorf("after query %d the server was asked %d times, want once", i+1, got)
 				}
+				if i == 0 {
+					zoneFirst = zone.SnapshotAddressBackoffs(time.Now())[key]
+				}
+			}
+			if !srv.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
+				t.Error("the server answered the probe, and is still in server backoff")
 			}
 			zoneAfter := zone.SnapshotAddressBackoffs(time.Now())[key]
-			if !zoneToo {
-				after := backoffOf(t, srv, "127.0.0.1")
-				if after.FailureCount != srvBefore.FailureCount || !after.NextTry.Equal(srvBefore.NextTry) {
-					t.Errorf("the server backoff is %d failures until %s; want it as it was, %d until %s",
-						after.FailureCount, after.NextTry, srvBefore.FailureCount, srvBefore.NextTry)
-				}
-				if zoneAfter != nil {
-					t.Errorf("the zone's backoff is %+v; want none, the probe's answer not booked", zoneAfter)
+			if zoneToo {
+				if zoneAfter == nil || zoneAfter.FailureCount != zoneBefore.FailureCount || !zoneAfter.NextTry.Equal(zoneBefore.NextTry) {
+					t.Errorf("the zone's backoff is %+v; want it as it was, %+v", zoneAfter, zoneBefore)
 				}
 				return
 			}
-			if !srv.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
-				t.Error("the server answered the probe while the zone held it back, and is still in server backoff")
+			if zoneFirst == nil || zoneFirst.FailureCount != 1 || !zoneFirst.NextTry.After(time.Now()) {
+				t.Fatalf("after the probe the zone's backoff is %+v; want the SERVFAIL booked, once", zoneFirst)
 			}
-			if zoneAfter == nil || zoneAfter.FailureCount != zoneBefore.FailureCount || !zoneAfter.NextTry.Equal(zoneBefore.NextTry) {
-				t.Errorf("the zone's backoff is %+v; want it as it was, %+v", zoneAfter, zoneBefore)
+			if zoneAfter == nil || zoneAfter.FailureCount != zoneFirst.FailureCount || !zoneAfter.NextTry.Equal(zoneFirst.NextTry) {
+				t.Errorf("after the next query the zone's backoff is %+v; want it as the probe left it, %+v", zoneAfter, zoneFirst)
 			}
 		})
+	}
+}
+
+// A server that serves two zones is in server backoff, for a query that got
+// no answer. A probe for one zone, which the server answers SERVFAIL, clears
+// the server backoff and is booked on that zone, and the other zone's next
+// query is sent and answered. Kept for the first zone's SERVFAIL, the server
+// backoff held the other zone back while the server answered for it.
+func TestAProbeAnsweredServfailForOneZoneLeavesTheServerToAnother(t *testing.T) {
+	probeBackoffPolicy(t)
+	const (
+		nsname     = "ns.probe.test."
+		otherZone  = "other.test."
+		otherQname = "www.other.test."
+	)
+	var askedProbe, askedOther atomic.Int32
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		q := r.Question[0]
+		if !dns.IsSubDomain(otherZone, dns.CanonicalName(q.Name)) {
+			askedProbe.Add(1)
+			m.SetRcode(r, dns.RcodeServerFailure)
+			_ = w.WriteMsg(m)
+			return
+		}
+		askedOther.Add(1)
+		m.SetReply(r)
+		m.Authoritative = true
+		if dns.CanonicalName(q.Name) == otherQname && q.Qtype == dns.TypeA {
+			m.Answer = append(m.Answer, mustRR(t, otherQname+" 300 IN A 192.0.2.81"))
+		} else {
+			m.Ns = append(m.Ns, mustRR(t, otherZone+" 300 IN SOA ns.probe.test. hostmaster."+otherZone+" 1 7200 1800 604800 300"))
+		}
+		_ = w.WriteMsg(m)
+	})
+	imr, servers := probeImr(t, port, nsname)
+	zone := probeZoneOf(t, imr)
+	other := &cache.Zone{ZoneName: otherZone}
+	imr.Cache.ServerMap.Set(otherZone, servers)
+	imr.Cache.ZoneMap.Set(otherZone, other)
+	srv := servers[cache.ServerKey(nsname)]
+	srv.RecordAddressFailure("127.0.0.1", core.TransportDo53, errors.New("read udp: i/o timeout"))
+
+	if _, _, _, _, err := imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone); err == nil || askedProbe.Load() != 1 {
+		t.Fatalf("the probe for %s: %v, the server asked %d times; want it asked once, and SERVFAIL", probeZone, err, askedProbe.Load())
+	}
+	rrset, _, _, _, err := imr.IterativeDNSQuery(context.Background(), otherQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+	if err != nil || rrset == nil || len(rrset.RRs) != 1 || askedOther.Load() == 0 {
+		t.Fatalf("the query for %s: %v, %v (the server asked %d times); want it sent, and answered", otherQname, rrset, err, askedOther.Load())
+	}
+	key := cache.AddrXport{Addr: "127.0.0.1", Transport: core.TransportDo53}
+	if zone.SnapshotAddressBackoffs(time.Now())[key] == nil {
+		t.Errorf("the SERVFAIL is not booked on %s", probeZone)
+	}
+	if b := other.SnapshotAddressBackoffs(time.Now())[key]; b != nil {
+		t.Errorf("%s holds the server back, %+v; want nothing", otherZone, b)
 	}
 }
 
@@ -1163,6 +1214,63 @@ func TestTheBackoffProbeOfABypassedDNSKEYQueryReachesARedirectTarget(t *testing.
 	}
 	if calls := dot.Calls(); len(calls) != 1 || calls[0].Addr != "192.0.2.53:1234" {
 		t.Errorf("dialed %+v, want the target's address once", calls)
+	}
+}
+
+// A DNSKEY query under the transport bypass, whose bypass transport goes to a
+// target with an IPv4 address in backoff and an IPv6 address, in none, of a
+// family held suspect whose probe is used up, probes the IPv4 address as the
+// plain query does (TestTheBackoffProbeReachesATargetAddressBesideASuspectOne):
+// the bypass attempt resolves to the IPv6 address, and tryServer dials the
+// IPv4 address claimed in its place. The answer clears the IPv4 backoff.
+func TestTheBackoffProbeOfABypassedDNSKEYQueryReachesATargetAddressBesideASuspectOne(t *testing.T) {
+	probeBackoffPolicy(t)
+	imr, server, _, serverMap := epLameZoneImr(t)
+	imr.dnskeyTransport = DNSKEYTransportTryEncrypted
+	const v4, v6, port = "192.0.2.53", "2001:db8::53", 1234
+	q := new(dns.Msg)
+	q.SetQuestion(epLameZone, dns.TypeDNSKEY)
+	r := new(dns.Msg)
+	r.SetReply(q)
+	r.Authoritative = true
+	dot := core.NewFakeDNSClient(core.TransportDoT)
+	dot.Set(epLameZone, "192.0.2.53:1234", core.FakeResponse{Msg: r})
+	imr.Cache.DNSClient[core.TransportDoT] = dot
+	redirectTo(server, map[string]uint8{"dot": 60, "do53": 40}, core.TransportDoT, port)
+	imr.endpointAddrs.set(epLameTarget, []string{v4, v6}, time.Now().Add(time.Hour))
+	target, _, known, _ := imr.endpointAddrs.get(epLameTarget, time.Now())
+	if !known {
+		t.Fatal("setup: the target's addresses are not known")
+	}
+	target.RecordEndpointAddrFailure(v4, port, core.TransportDoT, errors.New("i/o timeout"))
+	imr.FamilyTracker = cache.NewFamilyTracker(10*time.Minute, 10*time.Minute, time.Hour, 1)
+	imr.FamilyTracker.RecordResult("2001:db8::99", false)
+	if _, ok := imr.FamilyTracker.ClaimProbe(cache.FamilyV6); !ok || !imr.FamilyTracker.IsSuspect(cache.FamilyV6) {
+		t.Fatal("setup: IPv6 is not suspect, or its probe was not there to use up")
+	}
+	ctx := context.Background()
+	if a := imr.resolveDNSKEYAttempt(ctx, server, nil, epLameNSAddr); a.err != nil || a.ep.addr != v6 {
+		t.Fatalf("setup: the bypass attempt resolves to %+v, %v; want the IPv6 address", a.ep, a.err)
+	}
+
+	_, zone, tuples := imr.selectOrProbe(ctx, epLameZone, dns.TypeDNSKEY, serverMap, edns0.PrivacyNone)
+	if len(tuples) != 1 || tuples[0].backoffProbe == nil || tuples[0].Transport != core.TransportDoT {
+		t.Fatalf("tuples %+v; want the one backoff probe, over DoT", tuples)
+	}
+	if !target.HoldsEndpointBackoffProbe(v4, port, core.TransportDoT, time.Now()) {
+		t.Fatal("the probe is not claimed at the target's IPv4 address")
+	}
+	tup := tuples[0]
+	got, _, eff, ep, err := imr.tryServer(ctx, server, zone, tup.Addr, tup.Transport, q, epLameZone, dns.TypeDNSKEY, true, cache.ClassNone,
+		attemptSelection{family: tup.Family, probe: tup.Probe, backoffProbe: tup.backoffProbe})
+	if err != nil || got == nil || eff != core.TransportDoT || !ep.backoffProbe || ep.addr != v4 {
+		t.Fatalf("tryServer: %v, %v over %s to %+v; want the probe answered at the target's IPv4 address over DoT", got, err, core.TransportToString[eff], ep)
+	}
+	if calls := dot.Calls(); len(calls) != 1 || calls[0].Addr != "192.0.2.53:1234" {
+		t.Errorf("dialed %+v, want the target's IPv4 address once", calls)
+	}
+	if !target.IsEndpointAddrAvailable(v4, port, core.TransportDoT) {
+		t.Error("the target answered the probe at its IPv4 address, which is still in backoff")
 	}
 }
 
