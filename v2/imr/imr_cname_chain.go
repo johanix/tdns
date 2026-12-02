@@ -156,6 +156,20 @@ func recordChainLink(ctx context.Context, owner, target string, expire time.Time
 	}
 }
 
+// chainReached is the name the CNAME chain followed from the question of the
+// lookup ctx belongs to has reached, as its recorder holds it
+// (withChainRecorder): the question itself when no link was followed, and ""
+// when ctx carries no recorder.
+func chainReached(ctx context.Context) string {
+	rec, _ := ctx.Value(chainRecorderKey{}).(*chainRecorder)
+	if rec == nil {
+		return ""
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return rec.last
+}
+
 // expiryTo is the earliest expiration among the links recorded, when the
 // chain reached name; the zero time when it did not, or no link was recorded:
 // an answer owned by name was not reached through this chain.

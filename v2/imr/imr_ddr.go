@@ -278,23 +278,27 @@ func (imr *Imr) addDDRAtChainEnd(r, m *dns.Msg, end string, qtype uint16, msgopt
 // <qname, qtype, qclass> the DDR answer at the end of a CNAME chain from
 // qname that ends at the DDR question, as Responder gives it
 // (addDDRAtChainEnd). resp is what the lookup found: the NODATA at the end of
-// a chain the resolver followed itself (chainAt), or a trust-ad answer, its
-// chain cut at the first name in resolver.arpa (endChainAtResolverArpa),
-// owned by qname or by the last name of a chain that reached it. Its
-// verdict is left as it is, the links' (chainVerdict) or the upstream's: the
-// DDR records add none. Anything else, and the resolver's own lookups, are
-// left alone. A trust-ad answer is copied: the cached entry is never changed.
+// a chain the resolver followed itself, or a trust-ad answer, its chain cut
+// at the first name in resolver.arpa (endChainAtResolverArpa), owned by qname
+// or by the last name of a chain that reached it. The end of a chain the
+// resolver followed is the name the lookup reached, as ctx's chain recorder
+// holds it (withChainRecorder), not the chain the cache holds afterwards: a
+// link stored or replaced since, or one the lookup went past, would give the
+// DDR records to a lookup that never reached that name. Its verdict is left as
+// it is, the links' (chainVerdict) or the upstream's: the DDR records add
+// none. Anything else, and the resolver's own lookups, are left alone. A
+// trust-ad answer is copied: the cached entry is never changed.
 func (imr *Imr) ddrChainEndForQuery(ctx context.Context, resp *Response, qname string, qtype, qclass uint16) {
 	if resp == nil || resp.Error || !isClientQuery(ctx) {
 		return
 	}
 	switch {
 	case resp.RRset == nil && resp.Denial == cache.ContextNoErrNoAns:
-		_, final, _, err := imr.chainAt(qname, qtype, edns0.PrivacyNone, imr.freshChainGrace())
-		if err != nil || final == nil || !isResolverArpaEnd(final) {
+		end := chainReached(ctx)
+		if end == "" || core.EqualNames(end, qname) || !InResolverArpa(end) {
 			return
 		}
-		a := imr.ddrAnswerFor(final.Name, qtype, qclass)
+		a := imr.ddrAnswerFor(end, qtype, qclass)
 		if a == nil {
 			return
 		}
@@ -324,23 +328,52 @@ func (imr *Imr) ddrChainEndForQuery(ctx context.Context, resp *Response, qname s
 // the additional section: only an answer the resolver would serve to a direct
 // question, by the same verdict rule (dispositionFor), with its RRSIGs for a
 // client that set DO. Nothing is looked up: a client asks for what is missing.
+//
+// Only the target's own A and AAAA records go in (ddrOwnRecords). A trust-ad
+// answer is cached whole under its question (acceptForwardedAnswer): when the
+// target is a CNAME there, the entry holds the chain and another name's
+// addresses, and none of that is the target's address.
 func (imr *Imr) ddrAddresses(target string, msgoptions *edns0.MsgOptions) []dns.RR {
 	if imr.Cache == nil {
 		return nil
 	}
 	var out []dns.RR
+	now := cache.Now()
 	for _, t := range []uint16{dns.TypeA, dns.TypeAAAA} {
 		c := imr.Cache.Get(target, t)
 		if imr.classifyHit(c, t, msgoptions.Privacy) != hitAnswer || c.Rcode != uint8(dns.RcodeSuccess) ||
-			!core.EqualNames(c.RRset.Name, target) || len(c.RRset.RRs) == 0 {
+			!core.EqualNames(c.RRset.Name, target) {
+			continue
+		}
+		recs, sigs := ddrOwnRecords(c.RRset, target, t)
+		if len(recs) == 0 {
 			continue
 		}
 		if disp, _ := imr.dispositionFor(c.State, c.EDECode, len(c.RRset.RRSIGs) > 0, msgoptions); disp == answerServfail {
 			continue
 		}
-		out = append(out, c.ServeAnswer(cache.Now(), msgoptions.DO)...)
+		out = append(out, c.ServeRRs(recs, now)...)
+		if msgoptions.DO {
+			out = append(out, c.ServeRRs(sigs, now)...)
+		}
 	}
 	return out
+}
+
+// ddrOwnRecords is what rrset holds of target's own <t> RRset: the records
+// of type t owned by target, and the RRSIGs owned by target that cover t.
+func ddrOwnRecords(rrset *core.RRset, target string, t uint16) (recs, sigs []dns.RR) {
+	for _, rr := range rrset.RRs {
+		if rr != nil && rr.Header().Rrtype == t && core.EqualNames(rr.Header().Name, target) {
+			recs = append(recs, rr)
+		}
+	}
+	for _, rr := range rrset.RRSIGs {
+		if sig, ok := rr.(*dns.RRSIG); ok && sig.TypeCovered == t && core.EqualNames(sig.Hdr.Name, target) {
+			sigs = append(sigs, sig)
+		}
+	}
+	return recs, sigs
 }
 
 // queryResolverArpa is Query's answer to a question in resolver.arpa: for a
