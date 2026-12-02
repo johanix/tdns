@@ -547,3 +547,145 @@ func TestALearnedKeyExpiresNoLaterThanTheSignatureOverItsRRset(t *testing.T) {
 		t.Errorf("key expires %v, %v after the signature over its RRset", key.Expiration, key.Expiration.Sub(sigExpires).Round(time.Second))
 	}
 }
+
+// rolloverKeys returns two keys for kid that the resolver does not hold, with
+// different key tags: kid's old key and its new one.
+func rolloverKeys(t *testing.T) (oldKey, newKey *zoneKey) {
+	t.Helper()
+	oldKey, newKey = strayKey(t, secKid), strayKey(t, secKid)
+	for newKey.key.KeyTag() == oldKey.key.KeyTag() {
+		newKey = strayKey(t, secKid)
+	}
+	return oldKey, newKey
+}
+
+// rolloverSigs signs kid's www A with two keys of kid's, as in a key rollover,
+// and returns the RRset's RRs, one signature by each key, and kid's DNSKEY
+// RRset signed with the new key. With oldSigBroken, the old key's signature is
+// over other data: it fails to verify.
+func rolloverSigs(t *testing.T, oldKey, newKey *zoneKey, oldSigBroken bool) (rrs []dns.RR, byOld, byNew dns.RR, dnskeys *core.RRset) {
+	t.Helper()
+	www := kidWWW + " 300 IN A 192.0.2.7"
+	signedByOld := www
+	if oldSigBroken {
+		signedByOld = kidWWW + " 300 IN A 192.0.2.8"
+	}
+	byOld = oldKey.sign(t, rrFrom(t, signedByOld)).RRSIGs[0]
+	byNew = newKey.sign(t, rrFrom(t, www)).RRSIGs[0]
+	return []dns.RR{rrFrom(t, www)}, byOld, byNew, newKey.sign(t, newKey.key, oldKey.key)
+}
+
+// holdKey puts k in rrcache's DnskeyCache as Secure.
+func holdKey(rrcache *RRsetCacheT, k *zoneKey) {
+	rrcache.DnskeyCache.Set(k.zone, k.key.KeyTag(), &CachedDnskeyRRset{Name: k.zone, Keyid: k.key.KeyTag(),
+		State: ValidationStateSecure, Dnskey: *k.key, Expiration: time.Now().Add(time.Hour)})
+}
+
+// dnskeyFetcher answers the DNSKEY question at zone with dnskeys, and counts
+// the questions. Anything else gets no answer.
+func dnskeyFetcher(zone string, dnskeys *core.RRset, questions *int) fetchFunc {
+	return func(_ context.Context, qname string, qtype uint16) (*core.RRset, error) {
+		if core.EqualNames(qname, zone) && qtype == dns.TypeDNSKEY {
+			*questions++
+			return dnskeys, nil
+		}
+		return nil, errors.New("no answer")
+	}
+}
+
+// An RRset signed twice in a key rollover: with kid's old key, which the
+// resolver holds Secure, and with its new key, which it does not hold. kid's
+// DNSKEY RRset cannot be validated: no DS for kid can be had. The signatures
+// were tried in the order they came, and the new key's came first: the DNSKEY
+// fetch for it came out Indeterminate, which ended the validation before the
+// old key's signature was looked at. With a trust anchor that is SERVFAIL. A
+// signature whose key is held Secure is tried first, and the RRset is Secure
+// in either order, without a DNSKEY question (#1230).
+func TestASignatureWithAKeyHeldSecureIsTriedBeforeOneThatNeedsAFetch(t *testing.T) {
+	oldKey, newKey := rolloverKeys(t)
+	rrs, byOld, byNew, dnskeys := rolloverSigs(t, oldKey, newKey, false)
+	for _, c := range []struct {
+		name string
+		sigs []dns.RR
+	}{
+		{"held key's signature first", []dns.RR{byOld, byNew}},
+		{"held key's signature last", []dns.RR{byNew, byOld}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rrcache, _ := secCache(t)
+			holdKey(rrcache, oldKey)
+			var questions int
+			withFetch(rrcache, dnskeyFetcher(secKid, dnskeys, &questions))
+			rrset := &core.RRset{Name: kidWWW, Class: dns.ClassINET, RRtype: dns.TypeA, RRs: rrs, RRSIGs: c.sigs}
+
+			got, err := rrcache.ValidateRRset(context.Background(), rrset)
+			if err != nil || got != ValidationStateSecure {
+				t.Fatalf("ValidateRRset = %s, %v; want secure: the held key's signature validates", ValidationStateToString[got], err)
+			}
+			if questions != 0 {
+				t.Errorf("%d DNSKEY question(s) for %s; a held key validated the RRset", questions, secKid)
+			}
+		})
+	}
+}
+
+// The fetch is still there for an RRset whose usable signatures all need it:
+// here the held key's signature fails to verify, and the new key's DNSKEY RRset
+// validates with kid's DS. Secure in either order, with one DNSKEY question.
+func TestASignatureThatNeedsAFetchIsTriedWhenTheHeldKeysFail(t *testing.T) {
+	oldKey, newKey := rolloverKeys(t)
+	rrs, byOld, byNew, dnskeys := rolloverSigs(t, oldKey, newKey, true)
+	for _, c := range []struct {
+		name string
+		sigs []dns.RR
+	}{
+		{"held key's signature first", []dns.RR{byOld, byNew}},
+		{"held key's signature last", []dns.RR{byNew, byOld}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rrcache, k := secCache(t)
+			holdKey(rrcache, oldKey)
+			ds := newKey.key.ToDS(dns.SHA256)
+			ds.Hdr.Ttl = 300
+			rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, RRset: k.sign(t, ds),
+				Context: ContextAnswer, State: ValidationStateSecure, Expiration: time.Now().Add(5 * time.Minute)})
+			var questions int
+			withFetch(rrcache, dnskeyFetcher(secKid, dnskeys, &questions))
+			rrset := &core.RRset{Name: kidWWW, Class: dns.ClassINET, RRtype: dns.TypeA, RRs: rrs, RRSIGs: c.sigs}
+
+			got, err := rrcache.ValidateRRset(context.Background(), rrset)
+			if err != nil || got != ValidationStateSecure {
+				t.Fatalf("ValidateRRset = %s, %v; want secure: the new key's signature validates", ValidationStateToString[got], err)
+			}
+			if questions != 1 {
+				t.Errorf("%d DNSKEY question(s) for %s, want 1", questions, secKid)
+			}
+		})
+	}
+}
+
+// heldKeysFirst keeps the groups in the order given, and within each puts the
+// signatures whose key is held Secure first, the rest after, each in the
+// order given.
+func TestHeldKeysFirstSplitsEachGroupAndKeepsTheirOrder(t *testing.T) {
+	oldKey, newKey := rolloverKeys(t)
+	rrcache, _ := secCache(t)
+	holdKey(rrcache, oldKey)
+	sig := func(k *zoneKey, addr string) dns.RR {
+		return k.sign(t, rrFrom(t, kidWWW+" 300 IN A "+addr)).RRSIGs[0]
+	}
+	first := []dns.RR{sig(newKey, "192.0.2.1"), sig(oldKey, "192.0.2.2"), sig(newKey, "192.0.2.3")}
+	second := []dns.RR{sig(newKey, "192.0.2.4"), sig(oldKey, "192.0.2.5")}
+	want := []dns.RR{first[1], first[0], first[2], second[1], second[0]}
+
+	got := rrcache.heldKeysFirst(first, second)
+	if len(got) != len(want) {
+		t.Fatalf("%d signatures, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i].(*dns.RRSIG) {
+			t.Errorf("signature %d is over %s by key %d, want the one over %s by key %d", i,
+				got[i].Hdr.Name, got[i].KeyTag, want[i].Header().Name, want[i].(*dns.RRSIG).KeyTag)
+		}
+	}
+}
