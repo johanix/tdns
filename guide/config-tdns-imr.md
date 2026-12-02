@@ -325,7 +325,7 @@ imrengine:
       nsec3-max-iterations:      10     # NSEC3 proofs above this are not judged (RFC 9276)
       qmin-max-iterations:       10     # probe rounds for one name (RFC 9156); at least 1
       qmin-one-label:            4      # of those rounds, how many add a single label
-      auth-server-slots:         512    # auth servers held before unlisted ones are evicted
+      auth-server-slots:         512    # auth servers no cached zone lists, held before eviction
 ```
 
 The `address-family` group is what demotes a broken IPv6 (or IPv4) path: once
@@ -372,14 +372,21 @@ and the zone below it is treated as indeterminate. 0 is allowed.
 
 `auth-server-slots` bounds what the resolver keeps per nameserver name: its
 addresses, transport signal, backoffs, round-trip times and the counters that
-`stats auth-transports` shows. Once it holds more servers than this, it evicts
-the least recently used of those that no cached zone lists, and adds what they
-counted to one row of that report, "(N evicted)". A server that a cached zone
-lists is never evicted, since the zone's queries use it, so the resolver holds
-more than the slots while its cached zones list more servers; those go with
-their zones' NS RRsets. A server evicted and met again starts over, and learns
-its addresses and transport signal again, from the cache where it holds them.
-A negative value is refused; 0 is the default. Changing it takes a restart.
+`stats auth-transports` shows. It counts the servers that no cached zone
+lists. Once it holds more of those than this, it evicts the least recently
+used of them, and adds what they counted to one row of that report, "(N
+evicted)". A server that a cached zone lists is never evicted, since the
+zone's queries use it, and takes no slot: the resolver holds those as well,
+and they go with their zones' NS RRsets. Nor is a server evicted within twice
+`query-budget` of its last use, while a referral or an address lookup may
+still be filling it in before the zone lists it; a burst of new names can take
+the resolver over the slots for that long. A server evicted and met again
+starts over, and learns its addresses and transport signal again, from the
+cache where it holds them. A query that still uses an evicted server loses
+none of its counts, and the addresses and signal a referral gives it reach the
+server the zone lists; what it learns of backoffs, round-trip times and a
+signal in a response is lost until it learns them again. A negative value is
+refused; 0 is the default. Changing it takes a restart.
 
 ## Test-harness switches
 

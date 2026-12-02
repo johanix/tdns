@@ -16,43 +16,66 @@ import (
 // resolver had ever met, with its addresses, signal, backoffs and transport
 // counters.
 //
-// An instance that a zone's ServerMap lists is never evicted. Queries into the
-// zone reach it through that map (FindClosestKnownZone, ServerMapCopy), not
-// through GetOrCreateAuthServer, so evicting it would leave the zone listing
-// an instance the registry no longer knows, and the next GetOrCreateAuthServer
-// for the name would make a second one: two instances for one name, each with
-// addresses, backoffs, RTTs, signal and counters of its own, and the zone's
-// shown as a separate row by "imr stats auth-transports". For the same reason,
-// when GetOrCreateAuthServer last handed out a listed instance says nothing
-// about its use: zone maps hand it out without asking, and the busiest
-// servers, the root's and the TLDs', are listed ones. A listed instance lives
-// as long as the zone's map does, and that goes with the zone's NS RRset.
+// The slots count the instances that no zone's ServerMap lists. Once there
+// are more of those than the slots, the least recently used of them are
+// evicted, down to seven eighths of the slots. A sweep reads every zone's map,
+// so it runs only once the map has grown by an eighth of the slots since the
+// last one, whatever that one could evict: not once per new name.
 //
-// What the slots bound is the rest: instances that no zone lists any more,
-// once the map holds more than the slots. Those are reached only through
-// GetOrCreateAuthServer, so when it last handed one out is when it was last
-// used, and the least recently used go first. They go an eighth of the slots
-// at a time (to seven eighths of them), so that the zone maps are read once
-// per that many new names, not once per name. If the listed instances alone
-// fill the slots, the map stays over them until their zones' maps go: a sweep
-// that cannot get under the slots is not repeated until the map has grown by
-// another eighth.
+// An instance that a zone's ServerMap lists is never evicted, and takes no
+// slot. Queries into the zone reach it through that map (FindClosestKnownZone,
+// ServerMapCopy), not through GetOrCreateAuthServer, so evicting it would
+// leave the zone listing an instance the registry no longer knows, and the
+// next GetOrCreateAuthServer for the name would make a second one: two
+// instances for one name, each with addresses, backoffs, RTTs, signal and
+// counters of its own. For the same reason, when GetOrCreateAuthServer last
+// handed out a listed instance says nothing about its use: zone maps hand it
+// out without asking, and the busiest servers, the root's and the TLDs', are
+// listed ones. A listed instance lives as long as the zone's map does, and
+// that goes with the zone's NS RRset, so the RRset cache bounds them.
+//
+// An unlisted instance is reached only through GetOrCreateAuthServer, so when
+// it last handed one out is when it was last used. A caller that takes one
+// from it to store in a zone's map holds it unlisted until the store: a
+// referral's servers while the referral's glue and transport signals are put
+// on them (ParseAdditionalForNSAddrs in imr), a nameserver's while its
+// addresses are looked up (nsLookup, and the walks that wait for one).
+// Evicting it then would lose what was put on it. So an instance handed out
+// within the auth-server hold is never evicted (SetAuthServerHold): the
+// resolver sets the hold to twice its query budget, the limit on an address
+// lookup. Names first met within the hold may take the map over the slots
+// for that long.
+//
+// A query can still hold an instance when it is evicted: one it took from a
+// copy of a zone's map, when the zone's map has gone since. That is not
+// prevented, and costs little. What it counts afterwards goes into the
+// evicted total (retire), so no count is lost. A store into a zone's map
+// (AddServers, the root hints' store) lists the registry's instance, never an
+// evicted one, and merges into it the held one's addresses, its received
+// signal when the registry's holds none, and its expiry when later
+// (sharedServerLocked): what a referral put on it is kept. What the query
+// learns on it otherwise, backoffs, round-trip times and a signal in a
+// response, is lost until the server's next response or lookup brings it
+// again.
 //
 // An evicted instance's counters are folded into one total, as the client
 // counters fold an evicted client's (imr_client_stats.go), and "imr stats
-// auth-transports" shows that total. A query or an address lookup may still
-// hold the instance when it goes. That is harmless: what it counts afterwards
-// goes into the total too (retire), so no count is lost; the addresses it
-// learns are merged into the registry's instance when the zone's map is
-// stored (AddServers); and a query takes the signal the cache holds for
-// whatever instance it holds (startSignalWaits in imr). What it learns of
-// backoff and round-trip times is lost, which costs at most a retry.
+// auth-transports" shows that total.
 
 // DefaultAuthServerSlots is imrengine.tuning.auth-server-slots when unset.
 const DefaultAuthServerSlots = 512
 
-// SetAuthServerSlots sets how many instances AuthServerMap holds before it
-// evicts the least recently used of those no zone lists; n <= 0 is
+// DefaultAuthServerHold is a new cache's auth-server hold: twice the
+// resolver's default query budget, as the resolver sets it.
+const DefaultAuthServerHold = 16 * time.Second
+
+// authServerEpoch is what an instance's handedOut is measured from, on the
+// monotonic clock: a step of the wall clock or a test clock (clock.go) does
+// not move the hold.
+var authServerEpoch = time.Now()
+
+// SetAuthServerSlots sets how many instances that no zone lists AuthServerMap
+// holds before it evicts the least recently used of them; n <= 0 is
 // DefaultAuthServerSlots. It does not evict at once: the next instance made
 // does.
 func (rrcache *RRsetCacheT) SetAuthServerSlots(n int) {
@@ -67,35 +90,65 @@ func (rrcache *RRsetCacheT) AuthServerSlots() int {
 	return DefaultAuthServerSlots
 }
 
-// touch records that the instance was handed out now, on the cache's use
-// clock.
+// SetAuthServerHold sets how long after GetOrCreateAuthServer last handed an
+// instance out it is kept whatever the slots say: at least as long as a
+// caller holds one it took from there before it stores it in a zone's map.
+// d <= 0 keeps none that way.
+func (rrcache *RRsetCacheT) SetAuthServerHold(d time.Duration) {
+	rrcache.authServerHold.Store(int64(max(d, 0)))
+}
+
+// AuthServerHold is the hold SetAuthServerHold set.
+func (rrcache *RRsetCacheT) AuthServerHold() time.Duration {
+	return time.Duration(rrcache.authServerHold.Load())
+}
+
+// touch records that the instance was handed out now: on the cache's use
+// clock, which orders the evictions, and as elapsed time, which the hold is
+// measured on.
 func (rrcache *RRsetCacheT) touch(as *AuthServer) {
 	if as != nil {
 		as.lastUse.Store(rrcache.authServerUse.Add(1))
+		as.handedOut.Store(int64(time.Since(authServerEpoch)))
 	}
 }
 
-// boundAuthServers evicts, once AuthServerMap holds more instances than the
-// slots, the least recently used of those no zone's ServerMap lists, down to
-// seven eighths of the slots. keep is never evicted: the instance the caller
-// is about to hand out.
+// boundAuthServers evicts, once more instances that no zone's ServerMap lists
+// are held than the slots, the least recently used of them
+// (evictAuthServers), and folds their counters into the evicted total. The
+// caller must hold neither serverMapMu nor statsMu.
+func (rrcache *RRsetCacheT) boundAuthServers() {
+	slots := rrcache.AuthServerSlots()
+	if rrcache.AuthServerMap.Count() <= max(slots, int(rrcache.authServerSweepAt.Load())) {
+		return
+	}
+	// Folded once serverMapMu is let go. AuthServerStats holds statsMu
+	// while it reads every instance, and a fold under serverMapMu would make
+	// every store into a zone's map wait for that. An instance removed is in
+	// neither map by now, and no store lists it again (sharedServerLocked):
+	// a report in between shows its counts in the next one.
+	for _, as := range rrcache.evictAuthServers(slots) {
+		rrcache.foldEvicted(as)
+	}
+}
+
+// evictAuthServers removes from AuthServerMap, once more instances that no
+// zone's ServerMap lists are held than the slots, the least recently used of
+// them, down to seven eighths of the slots, and returns them. One handed out
+// within the hold stays.
 //
 // It holds serverMapMu, which every writer that adds an instance to a zone's
 // map holds from taking the instance out of AuthServerMap until it is stored
 // (AddServers, seedFromHints): so an instance found unlisted here cannot be
 // stored in a map before it is gone, and one stored after it is gone is a new
-// instance the store made. The caller must not hold serverMapMu.
-func (rrcache *RRsetCacheT) boundAuthServers(keep *AuthServer) {
-	slots := rrcache.AuthServerSlots()
-	if rrcache.AuthServerMap.Count() <= max(slots, int(rrcache.authServerSweepAt.Load())) {
-		return
-	}
+// instance the store made.
+func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 	rrcache.serverMapMu.Lock()
 	defer rrcache.serverMapMu.Unlock()
-	held := rrcache.AuthServerMap.Count()
-	if held <= max(slots, int(rrcache.authServerSweepAt.Load())) {
-		return
+	if rrcache.AuthServerMap.Count() <= max(slots, int(rrcache.authServerSweepAt.Load())) {
+		return nil
 	}
+	rrcache.authServerSweeps.Add(1)
 
 	listed := map[*AuthServer]bool{}
 	for item := range rrcache.ServerMap.IterBuffered() {
@@ -109,35 +162,54 @@ func (rrcache *RRsetCacheT) boundAuthServers(keep *AuthServer) {
 		use  uint64
 	}
 	var idle []candidate
+	held, unlisted := 0, 0
+	hold := int64(rrcache.AuthServerHold())
+	now := int64(time.Since(authServerEpoch))
 	for item := range rrcache.AuthServerMap.IterBuffered() {
-		if as := item.Val; as != nil && as != keep && !listed[as] {
-			idle = append(idle, candidate{name: item.Key, as: as, use: as.lastUse.Load()})
+		as := item.Val
+		if as == nil {
+			continue
 		}
+		held++
+		if listed[as] {
+			continue
+		}
+		unlisted++
+		if now-as.handedOut.Load() < hold {
+			continue // a caller may hold it still, to store it in a zone's map
+		}
+		idle = append(idle, candidate{name: item.Key, as: as, use: as.lastUse.Load()})
 	}
-	sort.Slice(idle, func(i, j int) bool { return idle[i].use < idle[j].use })
 
 	step := max(slots/8, 1)
 	low := slots - slots/8
-	for _, c := range idle {
-		if held <= low {
-			break
+	var evicted []*AuthServer
+	if unlisted > slots {
+		sort.Slice(idle, func(i, j int) bool { return idle[i].use < idle[j].use })
+		for _, c := range idle {
+			if unlisted <= low {
+				break
+			}
+			// Only a sweep removes an instance, and it holds serverMapMu;
+			// but the name must still hold this very instance.
+			if !rrcache.AuthServerMap.RemoveIf(c.name, func(stored *AuthServer) bool { return stored == c.as }) {
+				continue
+			}
+			held--
+			unlisted--
+			evicted = append(evicted, c.as)
 		}
-		// Only a sweep removes an instance, and it holds serverMapMu; but the
-		// name must still hold this very instance.
-		if !rrcache.AuthServerMap.RemoveIf(c.name, func(stored *AuthServer) bool { return stored == c.as }) {
-			continue
-		}
-		held--
-		rrcache.foldEvicted(c.as)
 	}
-	sweepAt := 0
-	if held > slots {
-		sweepAt = held + step
-	}
-	rrcache.authServerSweepAt.Store(int64(sweepAt))
+	// The next sweep once the unlisted instances may have gone over the
+	// slots again, and not before the map has grown by another eighth of
+	// them: a sweep that could not get down to seven eighths, the rest being
+	// listed or within the hold, is not repeated for every new name.
+	rrcache.authServerSweepAt.Store(int64(held + max(slots-unlisted, step)))
 	if rrcache.Debug {
-		rrcache.DebugLog().Printf("boundAuthServers: %d auth servers held (%d slots), %d listed by a zone", held, slots, len(listed))
+		rrcache.DebugLog().Printf("boundAuthServers: %d auth servers held, %d of them listed by a zone; %d unlisted (%d slots), %d evicted",
+			held, held-unlisted, unlisted, slots, len(evicted))
 	}
+	return evicted
 }
 
 // foldEvicted folds the counters of as, just evicted, into the evicted
@@ -194,4 +266,17 @@ func (as *AuthServer) addTransportStats(ts TransportStats) {
 	}
 	as.TruncatedCount += ts.Truncated
 	as.IgnoredRedirects += ts.IgnoredRedirects
+}
+
+// laterExpire sets the instance's expiry to t when t is later, or when it has
+// none, and t is set. Thread-safe.
+func (as *AuthServer) laterExpire(t time.Time) {
+	if as == nil || t.IsZero() {
+		return
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if as.Expire.IsZero() || t.After(as.Expire) {
+		as.Expire = t
+	}
 }

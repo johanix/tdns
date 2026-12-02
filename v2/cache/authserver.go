@@ -106,6 +106,10 @@ type AuthServer struct {
 	// lastUse is when GetOrCreateAuthServer last handed the instance out,
 	// on the cache's use clock: what the auth-server slots evict by.
 	lastUse atomic.Uint64
+	// handedOut is the same moment as elapsed time since authServerEpoch,
+	// in nanoseconds: an instance handed out within the auth-server hold is
+	// not evicted (authserver_slots.go).
+	handedOut atomic.Int64
 	// foldedInto is set, under mu, when the instance is evicted from
 	// AuthServerMap: its counters were folded into that holder of the
 	// evicted instances' counts, and whatever a query still holding the

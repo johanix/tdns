@@ -261,6 +261,22 @@ func (imr *Imr) nsLookup(ctx context.Context, nsname, zone string) <-chan struct
 	return lookup.done
 }
 
+// serverAfterLookup is the instance to use for nsname in zone once its
+// address lookup (nsLookup) has ended: the one zone's cached server map lists
+// for the name, which is where the lookup stored what it found, or held when
+// the map lists none. held is the instance the caller took before it waited.
+// It is the same one, unless the cache evicted held while the lookup ran
+// (cache/authserver_slots.go): then the lookup's store put the addresses on
+// the instance the cache holds now, and held has none of them.
+func (imr *Imr) serverAfterLookup(zone, nsname string, held *cache.AuthServer) *cache.AuthServer {
+	if sm, ok := imr.Cache.ServerMap.Get(zone); ok {
+		if srv := sm[cache.ServerKey(nsname)]; srv != nil {
+			return srv
+		}
+	}
+	return held
+}
+
 // resolveZoneServersInBackground resolves the addresses of nsnames, the
 // out-of-bailiwick nameservers a referral to zone carried no addresses for,
 // and adds each one that gets an address to zone's server map. It does not

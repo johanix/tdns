@@ -117,15 +117,17 @@ func TestImrAuthTransportsFilter(t *testing.T) {
 
 // The evicted servers (#1233): the report carries the slots, how many were
 // evicted and their counts folded into one row, which a zone or a server name
-// leaves out and a reset clears.
+// leaves out and a reset clears. ns1, which example.net. lists, takes no slot;
+// with no hold, the third unlisted server evicts the least recently used.
 func TestImrAuthTransportsEvicted(t *testing.T) {
 	rc := authTransportsTestCache(t)
-	rc.SetAuthServerSlots(3)
+	rc.SetAuthServerSlots(2)
+	rc.SetAuthServerHold(0)
 	rc.GetOrCreateAuthServer("x.test.") // used again: ns2 is now the least recently used
 	rc.GetOrCreateAuthServer("ns3.example.net.").IncrementUsedCounter(core.TransportDoT, cache.ClassStrict)
 	rep := ImrAuthTransportsSnapshot(rc, nil, "", false)
-	if rep.Slots != 3 || rep.EvictedServers != 1 || rep.Servers != 3 {
-		t.Fatalf("report slots %d evicted %d held %d, want 3, 1, 3", rep.Slots, rep.EvictedServers, rep.Servers)
+	if rep.Slots != 2 || rep.EvictedServers != 1 || rep.Servers != 3 {
+		t.Fatalf("report slots %d evicted %d held %d, want 2, 1, 3", rep.Slots, rep.EvictedServers, rep.Servers)
 	}
 	for _, r := range rep.Rows {
 		if r.Server == "ns2.example.net." {

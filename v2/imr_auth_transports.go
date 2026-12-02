@@ -72,11 +72,12 @@ type ImrAuthTransportsReport struct {
 	Since   time.Time `json:"since"`          // resolver start or the last reset
 	Zone    string    `json:"zone,omitempty"` // only the servers of this zone were selected
 	Servers int       `json:"servers"`        // servers held, before any filter
-	// Slots is imrengine.tuning.auth-server-slots: how many servers the
-	// resolver holds before it evicts the least recently used of those no
-	// cached zone lists. Servers may exceed it: none that a cached zone
-	// lists is evicted, and Servers counts the stubs' and the redirect
-	// targets' own instances too. 0 from a resolver that predates the slots.
+	// Slots is imrengine.tuning.auth-server-slots: how many servers that
+	// no cached zone lists the resolver holds before it evicts the least
+	// recently used of them. Servers may exceed it: the servers a cached
+	// zone lists take no slot, one used within twice the query budget is
+	// not evicted, and Servers counts the stubs' and the redirect targets'
+	// own instances too. 0 from a resolver that predates the slots.
 	Slots int `json:"slots,omitempty"`
 	// EvictedServers counts the servers evicted in the period, and Evicted
 	// is what they counted, folded into one row without a name. Evicted is

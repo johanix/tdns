@@ -1243,6 +1243,12 @@ func (imr *Imr) expandServerMapWithMissingNSSince(ctx context.Context, qname str
 			imr.storeZoneServers(zonename, usable)
 			return added
 		}
+		// Read again: the lookup stored its addresses on the zone's
+		// server, which l.srv may no longer be.
+		if srv := imr.serverAfterLookup(zonename, l.nsname, l.srv); srv != l.srv {
+			l.srv = srv
+			serverMap[cache.ServerKey(l.nsname)] = srv
+		}
 		if addrs := l.srv.GetAddrs(); len(addrs) > 0 {
 			added++
 			usable[cache.ServerKey(l.nsname)] = l.srv
@@ -1475,7 +1481,8 @@ func (imr *Imr) walkGluelessZone(ctx context.Context, qname string, qtype uint16
 			continue
 		}
 		want++
-		srv := imr.Cache.GetOrCreateAuthServer(ns.Ns)
+		nsname := ns.Ns
+		srv := imr.Cache.GetOrCreateAuthServer(nsname)
 		if len(srv.GetAddrs()) > 0 {
 			resolved <- srv
 			continue
@@ -1483,10 +1490,12 @@ func (imr *Imr) walkGluelessZone(ctx context.Context, qname string, qtype uint16
 		go func(done <-chan struct{}) {
 			select {
 			case <-done:
-				resolved <- srv
+				// Read again: the lookup stored its addresses on the
+				// zone's server, which srv may no longer be.
+				resolved <- imr.serverAfterLookup(zone, nsname, srv)
 			case <-wait.Done():
 			}
-		}(imr.nsLookup(ctx, ns.Ns, zone))
+		}(imr.nsLookup(ctx, nsname, zone))
 	}
 
 	servers := map[string]*cache.AuthServer{}

@@ -114,7 +114,7 @@ func NewRRsetCache(lg *log.Logger, verbose, debug bool) *RRsetCacheT {
 	if lg == nil {
 		lg = log.Default()
 	}
-	return &RRsetCacheT{
+	rrcache := &RRsetCacheT{
 		RRsets:               core.NewCmap[CachedRRset](),
 		ServerMap:            core.NewNameMap[map[string]*AuthServer](), // servers stored as map[nsname]*AuthServer{}
 		stubZones:            core.NewNameMap[struct{}](),               // the zones AddStub stored a server map for
@@ -132,6 +132,8 @@ func NewRRsetCache(lg *log.Logger, verbose, debug bool) *RRsetCacheT {
 		statsSince:           time.Now(),
 		evicted:              NewAuthServer("evicted"), // the evicted instances' counters (authserver_slots.go); in no map
 	}
+	rrcache.SetAuthServerHold(DefaultAuthServerHold)
+	return rrcache
 }
 
 // rrsetKey builds the composite map key, folding the name half. See dnskeyKey.
@@ -639,7 +641,7 @@ func (rrcache *RRsetCacheT) RemoveStub(zone string) {
 // not join it.
 func (rrcache *RRsetCacheT) AddServers(zone string, sm map[string]*AuthServer) error {
 	// Deferred first, so it runs after the unlock: it takes serverMapMu.
-	defer rrcache.boundAuthServers(nil)
+	defer rrcache.boundAuthServers()
 	rrcache.serverMapMu.Lock()
 	defer rrcache.serverMapMu.Unlock()
 	if rrcache.keepsServerMap(zone) {
@@ -670,16 +672,19 @@ func (rrcache *RRsetCacheT) AddServers(zone string, sm map[string]*AuthServer) e
 // sharedServerLocked returns the instance AuthServerMap holds for name, made
 // if there is none, with what server knows merged into it when server is
 // another instance: one the caller made, or one evicted since the caller took
-// it from AuthServerMap (authserver_slots.go). The caller holds serverMapMu
-// and stores the result in a zone's map before it lets go.
+// it, from AuthServerMap or from a copy of a zone's map (authserver_slots.go).
+// The caller holds serverMapMu and stores the result in a zone's map before
+// it lets go.
 func (rrcache *RRsetCacheT) sharedServerLocked(name string, server *AuthServer) *AuthServer {
 	// Ensure we use a shared AuthServer instance across all zones
 	sharedServer, _ := rrcache.getOrCreateAuthServer(name)
 
 	// Merge data from the input server into the shared instance using
 	// thread-safe accessors on both sides. The resolver passes the shared
-	// instance itself, which has nothing to merge. A transport signal is
-	// never merged: a server takes one whole (InstallSignal).
+	// instance itself, which has nothing to merge, unless it was evicted
+	// while the caller held it: then what was put on it since, glue and a
+	// transport signal from a referral's Additional section, must not be
+	// lost.
 	if server != nil && server != sharedServer {
 		for _, addr := range server.GetAddrs() {
 			sharedServer.AddAddr(addr)
@@ -694,6 +699,14 @@ func (rrcache *RRsetCacheT) sharedServerLocked(name string, server *AuthServer) 
 		if server.GetDebug() {
 			sharedServer.PromoteDebug()
 		}
+		// A received signal goes whole (InstallSignal), and only onto a
+		// shared instance that holds none: one it holds came from a lookup
+		// of its own, and stays. A stub's configured signal stays with the
+		// stub's private instance.
+		if sig := server.Signal(); sig.Received != nil && !sig.Configured() {
+			sharedServer.InstallSignal(func(held *ServerSignal) bool { return held.Received == nil }, sig)
+		}
+		sharedServer.laterExpire(server.GetExpire())
 	}
 	return sharedServer
 }
@@ -716,11 +729,12 @@ func (rrcache *RRsetCacheT) NewTargetAuthServer(name string) *AuthServer {
 // or creates a new one if it doesn't exist. This ensures there is only one AuthServer instance
 // per nameserver name across all zones. Uses O(1) map lookup instead of iterating through zones.
 // Creating one may evict others that no zone lists, to keep the map within the auth-server
-// slots (authserver_slots.go); never the one returned.
+// slots (authserver_slots.go); never one handed out within the auth-server hold, so never the
+// one returned before the caller has stored it in a zone's map.
 func (rrcache *RRsetCacheT) GetOrCreateAuthServer(nsname string) *AuthServer {
 	as, created := rrcache.getOrCreateAuthServer(nsname)
 	if created {
-		rrcache.boundAuthServers(as)
+		rrcache.boundAuthServers()
 	}
 	return as
 }
@@ -1111,7 +1125,7 @@ func (rrcache *RRsetCacheT) seedFromHints(hintsfile string) (map[string]*AuthSer
 		rrcache.ServerMap.Set(".", authMap)
 	}
 	rrcache.serverMapMu.Unlock()
-	rrcache.boundAuthServers(nil)
+	rrcache.boundAuthServers()
 
 	if rrcache.Debug {
 		rrcache.Logger.Printf("*** RRsetCache: seeded root hints from %s: %v", source, rootns)

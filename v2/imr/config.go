@@ -147,10 +147,11 @@ type TuningConf struct {
 	// authengine.tuning.client-stats-slots. Read at startup.
 	ClientStatsSlots int `yaml:"client-stats-slots" mapstructure:"client-stats-slots"`
 	// AuthServerSlots is how many auth server instances (one per
-	// nameserver name) the resolver holds before it evicts the least
-	// recently used of those no cached zone lists, folding their transport
+	// nameserver name) that no cached zone lists the resolver holds before
+	// it evicts the least recently used of them, folding their transport
 	// counters into an evicted total. An instance a cached zone's server
-	// map lists stays as long as that map does, so the resolver may hold
+	// map lists takes no slot and stays as long as that map does, and one
+	// used within twice the query budget stays too, so the resolver holds
 	// more than this. Default cache.DefaultAuthServerSlots. Read at startup.
 	AuthServerSlots int `yaml:"auth-server-slots" mapstructure:"auth-server-slots"`
 	// UpgradeIndirectCacheHits controls whether cache hits with an

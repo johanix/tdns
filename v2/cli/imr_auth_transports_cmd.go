@@ -82,11 +82,12 @@ the servers of that zone. The per-zone listing of the same counters, attempted
 and failed per transport included, is "transport-stats". A stub zone's server
 is counted apart from the same name found by resolution, and is marked (stub).
 
-Once the resolver holds more servers than imrengine.tuning.auth-server-slots
-(default 512), it evicts the least recently used of those no cached zone
-lists, and keeps what they counted in one row, "(N evicted)", which TOTAL
-includes. A server a cached zone lists is not evicted, so the servers held may
-exceed the slots. [zone] and -s leave that row out.
+Once the resolver holds more servers that no cached zone lists than
+imrengine.tuning.auth-server-slots (default 512), it evicts the least recently
+used of them, and keeps what they counted in one row, "(N evicted)", which
+TOTAL includes. A server a cached zone lists takes no slot and is not
+evicted, nor is one used within twice the query budget, so the servers held
+may exceed the slots. [zone] and -s leave that row out.
 
 -s selects servers by name, and may be given more than once: a name selects
 that server and every server below it. With none, all servers are shown.
