@@ -292,8 +292,9 @@ type answerJudgement struct {
 // Three rules hold only for a fresh answer, the one handleAnswer has just
 // cached: it is validated even when unsigned; a validation that fails with an
 // error is a SERVFAIL with EDE 6 unless the client set CD, and the error is
-// returned; and a Bogus verdict without an EDE is recorded on the entry
-// (MarkRRsetBogus), whose more specific EDE the SERVFAIL then carries. A
+// returned; and a Bogus verdict without an EDE is recorded on the entry, if
+// it is still the one cached (MarkRRsetBogus), and the more specific EDE
+// MarkRRsetBogus finds is the one the SERVFAIL then carries. A
 // cached answer is validated again only when it is signed and the client did
 // not set CD, and keeps its verdict when that fails.
 //
@@ -325,7 +326,9 @@ func (imr *Imr) judgeAnswer(ctx context.Context, qname string, qtype uint16, rrs
 	if v.edeCode != 0 {
 		text = v.edeText // dispositionFor returned the verdict's own EDE
 	} else if fresh && v.state == cache.ValidationStateBogus {
-		if code, t := imr.Cache.MarkRRsetBogus(qname, qtype, rrset, msgoptions.DO); code != 0 {
+		// Marked on entry, the one judged: an entry another query cached
+		// while this one validated is newer than the verdict, and stays.
+		if code, t := imr.Cache.MarkRRsetBogus(qname, qtype, rrset, entry, msgoptions.DO); code != 0 {
 			ede, text = code, t
 		}
 	}

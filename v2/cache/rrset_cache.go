@@ -272,38 +272,43 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 	return stored
 }
 
-// replace stores crrset for <qname, qtype> in place of read, the entry a Get
-// returned there (nil if none), and only while that entry is still the one
-// cached: the same records, the same expiry and the same state, as SetVerdict
-// checks; or, when there was none, while there is none. Deciding and writing
-// are one step, under the lock the write takes. An entry another writer
-// stored, changed or removed since the Get is newer than whatever crrset was
-// decided from, and is left as it is. In that same write, crrset keeps the
-// expiry of the entry it replaces when that is earlier: a re-store never
-// extends an entry's life (see set), whatever RRset crrset now holds. It
-// reports whether crrset was stored.
-func (rrcache *RRsetCacheT) replace(qname string, qtype uint16, crrset *CachedRRset, read *CachedRRset) bool {
-	if read == nil {
-		return rrcache.SetUnless(qname, qtype, crrset, func(CachedRRset) bool { return true })
+// markJudged applies mark to the entry for <qname, qtype> that a verdict was
+// reached on: judged, as the caller read it before it began to judge, or nil
+// when nothing was cached then. mark gives the entry its new state, EDE and
+// records, and must not touch the cache. The write is made only while judged
+// is still the entry cached -- the same records, the same expiry and the same
+// state, as SetVerdict checks -- or, when judged is nil, while nothing is
+// cached. Deciding and writing are one step, under the lock the write takes.
+// Judging can take network round trips, and an entry another writer stored,
+// changed or removed meanwhile is newer than the verdict: it is left as it
+// is. On judged, mark is applied to the entry as stored, so the fields it
+// does not set stay as they are. In that same write the entry keeps its
+// expiry, with the Ttl that goes with it, when that is earlier than the one
+// its records now give it: a re-store never extends an entry's life (see
+// set), whatever records mark gave it. It reports whether it wrote.
+func (rrcache *RRsetCacheT) markJudged(qname string, qtype uint16, judged *CachedRRset, mark func(e *CachedRRset)) bool {
+	if judged == nil {
+		e := &CachedRRset{
+			Name:    qname,
+			RRtype:  qtype,
+			Rcode:   uint8(dns.RcodeSuccess),
+			Context: ContextAnswer,
+		}
+		mark(e)
+		return rrcache.SetUnless(qname, qtype, e, func(CachedRRset) bool { return true })
 	}
-	if crrset == nil {
-		return false
-	}
-	rrcache.setLifetime(qname, qtype, crrset)
-	entry := *crrset
-	stored := rrcache.RRsets.UpdateIf(rrsetKey(qname, qtype), func(stored CachedRRset) (CachedRRset, bool) {
-		if stored.RRset != read.RRset || !stored.Expiration.Equal(read.Expiration) || stored.State != read.State {
+	return rrcache.RRsets.UpdateIf(rrsetKey(qname, qtype), func(stored CachedRRset) (CachedRRset, bool) {
+		if stored.RRset != judged.RRset || !stored.Expiration.Equal(judged.Expiration) || stored.State != judged.State {
 			return stored, false
 		}
-		if stored.Expiration.Before(entry.Expiration) {
-			entry.Ttl, entry.Expiration = stored.Ttl, stored.Expiration
+		e := stored
+		mark(&e)
+		rrcache.setLifetime(qname, qtype, &e)
+		if stored.Expiration.Before(e.Expiration) {
+			e.Ttl, e.Expiration = stored.Ttl, stored.Expiration
 		}
-		return entry, true
+		return e, true
 	})
-	if stored {
-		crrset.Ttl, crrset.Expiration = entry.Ttl, entry.Expiration
-	}
-	return stored
 }
 
 // evictOldestRRset removes the entry with the earliest expiration time from the RRsets cache.
@@ -1251,12 +1256,17 @@ func (rrcache *RRsetCacheT) ClearNSRevalidation(zone string) {
 	delete(rrcache.nsRevalidateInFlight, core.CanonicalizeName(zone))
 }
 
-// markRRsetBogusReadHook, when set, runs in markRRsetBogus after it has read
-// the cached entry and before it writes: tests store another entry there.
-var markRRsetBogusReadHook func()
-
-func (rrcache *RRsetCacheT) MarkRRsetBogus(qname string, qtype uint16, rrset *core.RRset, dnssecOK bool) (uint16, string) {
-	return rrcache.markRRsetBogus(qname, qtype, rrset, dnssecOK, 0, "")
+// MarkRRsetBogus records that rrset, the records cached for <qname, qtype>,
+// validated Bogus, and returns the EDE that goes with that: the one the
+// DNSKEY RRset of rrset's signer carries (lookupDnskeyEDE), if any. judged
+// is the cache entry the verdict was reached on, as the caller read it
+// before it began to validate, or nil when it had none. The entry is
+// marked only while judged is still the one cached, or, with judged nil,
+// while nothing is cached (markJudged): an entry another query stored
+// while rrset was being judged is newer than the verdict and is left
+// alone.
+func (rrcache *RRsetCacheT) MarkRRsetBogus(qname string, qtype uint16, rrset *core.RRset, judged *CachedRRset, dnssecOK bool) (uint16, string) {
+	return rrcache.markRRsetBogus(qname, qtype, rrset, judged, dnssecOK, 0, "")
 }
 
 // markRRsetBogus is MarkRRsetBogus with an EDE the caller gives. A caller's
@@ -1264,7 +1274,7 @@ func (rrcache *RRsetCacheT) MarkRRsetBogus(qname string, qtype uint16, rrset *co
 // write as the Bogus state. Stamped on afterwards, with a Get and a Set of its
 // own, it could land on an entry another writer had stored in between, or put
 // the older copy back over one.
-func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *core.RRset, dnssecOK bool,
+func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *core.RRset, judged *CachedRRset, dnssecOK bool,
 	edeCode uint16, edeText string) (uint16, string) {
 	if rrcache == nil || qname == "" {
 		return 0, ""
@@ -1296,39 +1306,31 @@ func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *co
 			}
 		}
 	}
-	read := rrcache.Get(qname, qtype)
-	cached := &CachedRRset{
-		Name:    qname,
-		RRtype:  qtype,
-		Rcode:   uint8(dns.RcodeSuccess),
-		Context: ContextAnswer,
-	}
-	if read != nil {
-		c := *read
-		cached = &c
-	}
-	if markRRsetBogusReadHook != nil {
-		markRRsetBogusReadHook()
-	}
-	cached.State = ValidationStateBogus
-	if edeCode != 0 {
-		cached.EDECode = edeCode
-		cached.EDEText = edeText
-	}
+	var records *core.RRset
 	if rrset != nil {
-		cached.RRset = rrset.Clone()
+		records = rrset.Clone()
 	}
-	// One conditional write (replace, #1235): the entry is marked only while
-	// it is still the one read, so an entry another writer stored in between
-	// is never put back to the older copy marked Bogus. In the same write it
-	// keeps the expiry it had, when that is earlier than the one its TTLs
-	// would give it now. Marking an entry bogus must not extend its
-	// life: Set recomputes the expiry from the TTLs, so a stale DNSKEY RRset
-	// re-marked on every failed validation was never let go, and a child that
-	// had re-keyed kept being checked against its old keys for as long as
-	// anything kept asking (#694).
-	if !rrcache.replace(qname, qtype, cached, read) && rrcache.Debug {
-		rrcache.DebugLog().Printf("RRsetCache: %s %s changed since it was read; not marked bogus",
+	// One conditional write (markJudged, #1235): the entry is marked only
+	// while it is still the one the caller judged, so an entry another
+	// writer stored while rrset was being judged is never put back to the
+	// older records marked Bogus. In the same write it keeps the expiry it
+	// had, when that is earlier than the one its TTLs would give it now.
+	// Marking an entry bogus must not extend its life: Set recomputes the
+	// expiry from the TTLs, so a stale DNSKEY RRset re-marked on every
+	// failed validation was never let go, and a child that had re-keyed kept
+	// being checked against its old keys for as long as anything kept asking
+	// (#694).
+	marked := rrcache.markJudged(qname, qtype, judged, func(e *CachedRRset) {
+		e.State = ValidationStateBogus
+		if edeCode != 0 {
+			e.EDECode, e.EDEText = edeCode, edeText
+		}
+		if records != nil {
+			e.RRset = records
+		}
+	})
+	if !marked && rrcache.Debug {
+		rrcache.DebugLog().Printf("RRsetCache: %s %s changed since it was judged; not marked bogus",
 			qname, dns.TypeToString[qtype])
 	}
 	return edeCode, edeText

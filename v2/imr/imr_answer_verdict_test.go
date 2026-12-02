@@ -437,3 +437,64 @@ func TestAFreshAnswerIsJudgedOnlyByAnEntryThatHoldsIt(t *testing.T) {
 		})
 	}
 }
+
+// #1235: a fresh answer judged Bogus is marked Bogus on the entry it was
+// judged by (MarkRRsetBogus), and the SERVFAIL carries the EDE its signer's
+// DNSKEY RRset holds. Another query may cache other records for the name
+// while this one is judged: they are newer than the verdict, and the cache
+// keeps them as they were stored.
+func TestABogusFreshAnswerIsMarkedOnlyOnTheEntryItWasJudgedBy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		meanwhile bool
+	}{
+		{"nothing cached meanwhile", false},
+		{"other records cached meanwhile", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr := verdictImr(t, true)
+			// The signer's keys match no DS: EDE 9, which the SERVFAIL carries.
+			const signer = "verdict.example."
+			imr.Cache.Set(signer, dns.TypeDNSKEY, &cache.CachedRRset{
+				Name: signer, RRtype: dns.TypeDNSKEY, Rcode: uint8(dns.RcodeSuccess),
+				RRset: &core.RRset{Name: signer, Class: dns.ClassINET, RRtype: dns.TypeDNSKEY,
+					RRs: []dns.RR{mustRR(t, signer+" 3600 IN DNSKEY 257 3 15 l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4=")}},
+				Context: cache.ContextAnswer, State: cache.ValidationStateBogus, EDECode: 9, EDEText: "no DNSKEY matches DS",
+			})
+			rrset := verdictRRset(true)
+			seedVerdict(imr, rrset, cache.ValidationStateBogus)
+			entry := imr.Cache.Peek(verdictName, dns.TypeA)
+			var newer *cache.CachedRRset
+			if tc.meanwhile {
+				imr.Cache.Set(verdictName, dns.TypeA, &cache.CachedRRset{
+					Name: verdictName, RRtype: dns.TypeA, Rcode: uint8(dns.RcodeSuccess),
+					RRset: &core.RRset{Name: verdictName, Class: dns.ClassINET, RRtype: dns.TypeA,
+						RRs: []dns.RR{mustRR(t, verdictName+" 60 IN A 192.0.2.8")}},
+					Context: cache.ContextAnswer, State: cache.ValidationStateSecure,
+				})
+				newer = imr.Cache.Peek(verdictName, dns.TypeA)
+			}
+
+			_, opts := verdictQuery{do: true}.msg()
+			v, err := imr.judgeAnswer(context.Background(), verdictName, dns.TypeA, rrset, entry, opts, true)
+			if err != nil || v.disp != answerServfail || v.edeCode != 9 {
+				t.Fatalf("disposition %v, EDE %d, err %v; want SERVFAIL with EDE 9", v.disp, v.edeCode, err)
+			}
+
+			got := imr.Cache.Peek(verdictName, dns.TypeA)
+			switch {
+			case got == nil:
+				t.Fatal("entry gone after judgeAnswer")
+			case !tc.meanwhile:
+				if got.State != cache.ValidationStateBogus || got.EDECode != 9 || got.RRset == nil || len(got.RRset.RRSIGs) == 0 {
+					t.Errorf("got %s with EDE %d; want the answer judged marked bogus with EDE 9",
+						cache.ValidationStateToString[got.State], got.EDECode)
+				}
+			case got.RRset != newer.RRset || got.State != cache.ValidationStateSecure || got.EDECode != 0 ||
+				!got.Expiration.Equal(newer.Expiration):
+				t.Errorf("the records cached meanwhile were overwritten: %s, EDE %d, kept %v",
+					cache.ValidationStateToString[got.State], got.EDECode, got.RRset == newer.RRset)
+			}
+		})
+	}
+}

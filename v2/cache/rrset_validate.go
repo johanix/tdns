@@ -497,6 +497,12 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 	name := dns.Fqdn(rrset.Name)
 	rrcache.verbosef("ValidateDNSKEYs: start: owner=%q rrs=%d sigs=%d", name, len(rrset.RRs), len(rrset.RRSIGs))
 
+	// The DNSKEY entry as it stands before validation begins: a Bogus
+	// verdict below is written only over this (noKeyMatchesDS). Fetching the
+	// DS takes network round trips, and the zone's keys that another query
+	// caches meanwhile are newer than the verdict on these (#1235).
+	judged := rrcache.Get(name, dns.TypeDNSKEY)
+
 	if len(rrset.RRSIGs) > 0 {
 		rrcache.recheckInsecureZone(ctx, name)
 	}
@@ -574,11 +580,11 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 			}
 		}
 		rrcache.verbosef("ValidateDNSKEYs: no DS-backed DNSKEY/RRSIG combination validated for %s", name)
-		return rrcache.noKeyMatchesDS(name, rrset), nil
+		return rrcache.noKeyMatchesDS(name, rrset, judged), nil
 	}
 	// A DNSKEY trust anchor was tried before the DS, and there is no DS.
 	if len(taKeys) > 0 {
-		return rrcache.noKeyMatchesDS(name, rrset), nil
+		return rrcache.noKeyMatchesDS(name, rrset, judged), nil
 	}
 	rrcache.verbosef("ValidateDNSKEYs: no DS RRset for %q and no trust anchors found", name)
 	return ValidationStateIndeterminate, nil
@@ -587,9 +593,10 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 // noKeyMatchesDS stores zone's DNSKEY RRset as Bogus with EDE 9 (RFC 8914:
 // DNSKEY Missing), where the RRsets it signs find it (lookupDnskeyEDE), and
 // returns Bogus. The state and the EDE are stored in one write
-// (markRRsetBogus).
-func (rrcache *RRsetCacheT) noKeyMatchesDS(zone string, rrset *core.RRset) ValidationState {
-	rrcache.markRRsetBogus(zone, dns.TypeDNSKEY, rrset, true, 9, fmt.Sprintf("No DNSKEY matches DS RRs of %s", zone))
+// (markRRsetBogus), and only while judged, the DNSKEY entry read before
+// rrset was validated (nil if none), is still the one cached.
+func (rrcache *RRsetCacheT) noKeyMatchesDS(zone string, rrset *core.RRset, judged *CachedRRset) ValidationState {
+	rrcache.markRRsetBogus(zone, dns.TypeDNSKEY, rrset, judged, true, 9, fmt.Sprintf("No DNSKEY matches DS RRs of %s", zone))
 	return ValidationStateBogus
 }
 
