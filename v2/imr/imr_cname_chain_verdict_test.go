@@ -397,6 +397,13 @@ func TestTrustAnchorNSRRsetIsCachedAsTheRRsetThatValidated(t *testing.T) {
 		{"other records, Secure", func(*core.RRset) *cache.CachedRRset {
 			return &cache.CachedRRset{RRset: forged, Context: cache.ContextAnswer, State: cache.ValidationStateSecure}
 		}},
+		// The fetched RRset itself, with an earlier verdict and its EDE: made
+		// Secure in place, it loses the EDE, which kept had it answered
+		// SERVFAIL (dispositionFor).
+		{"the fetched RRset, Indeterminate with an EDE", func(fetched *core.RRset) *cache.CachedRRset {
+			return &cache.CachedRRset{RRset: fetched, Context: cache.ContextAnswer, State: cache.ValidationStateIndeterminate,
+				EDECode: edns0.EDEDNSSECIndeterminate, EDEText: "no DNSKEY for " + anchor}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			imr, _ := sigChainImr(t)
@@ -425,6 +432,9 @@ func TestTrustAnchorNSRRsetIsCachedAsTheRRsetThatValidated(t *testing.T) {
 			if got.Context != cache.ContextAnswer {
 				t.Errorf("the cached %s NS entry's context is %s; want %s", anchor,
 					cache.CacheContextToString[got.Context], cache.CacheContextToString[cache.ContextAnswer])
+			}
+			if got.EDECode != 0 || got.EDEText != "" {
+				t.Errorf("the cached %s NS entry is Secure with EDE %d (%q); want none", anchor, got.EDECode, got.EDEText)
 			}
 		})
 	}

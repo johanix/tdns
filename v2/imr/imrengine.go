@@ -1888,7 +1888,9 @@ func (imr *Imr) matchDSTrustAnchorsToDNSKEYs(anchorName string, dslist []*dns.DS
 // The new entry is an answer, as the fetch that got rrset cached it
 // (handleAnswer): the keys come from the network, not the configuration,
 // and cache-max-ttl bounds them as it bounds the entry they replace, which
-// a priming entry escaped.
+// a priming entry escaped. crr loses the EDE of its earlier verdict, which
+// vstate replaces: kept, a Bogus verdict's EDE on an entry made Secure had
+// it answered SERVFAIL (dispositionFor).
 func (imr *Imr) createOrUpdateCachedDNSKEYRRset(anchorName string, rrset *core.RRset, crr *cache.CachedRRset, vstate cache.ValidationState) *cache.CachedRRset {
 	if crr == nil {
 		// Nothing cached, or an entry of other keys (validateAndCacheDNSKEYRRset).
@@ -1906,8 +1908,7 @@ func (imr *Imr) createOrUpdateCachedDNSKEYRRset(anchorName string, rrset *core.R
 			Expiration: cache.Now().Add(minTTL),
 		}
 	}
-	// Update existing cached RRset
-	crr.State = vstate
+	crr.State, crr.EDECode, crr.EDEText = vstate, 0, ""
 	return crr
 }
 
@@ -1984,7 +1985,8 @@ func (imr *Imr) validateNSRRsetForAnchor(ctx context.Context, anchorName string,
 // other records is replaced by nsRRset once nsRRset validates. The new entry
 // is an answer, as the fetch cached it (handleAnswer): the records come from
 // the network, not the configuration, and cache-max-ttl bounds them, which a
-// priming entry escaped.
+// priming entry escaped. The entry that holds nsRRset, made Secure, loses the
+// EDE of its earlier verdict, as createOrUpdateCachedDNSKEYRRset's does.
 func (imr *Imr) validateAndCacheNSRRset(ctx context.Context, anchorName string, nsRRset *core.RRset) {
 	nsCrr := imr.Cache.Get(anchorName, dns.TypeNS)
 	holds := imr.Cache.HoldsRRset(nsCrr, nsRRset)
@@ -2017,7 +2019,7 @@ func (imr *Imr) validateAndCacheNSRRset(ctx context.Context, anchorName string, 
 			Expiration: cache.Now().Add(minTTL),
 		}
 	} else {
-		nsCrr.State = nsVstate
+		nsCrr.State, nsCrr.EDECode, nsCrr.EDEText = nsVstate, 0, ""
 	}
 	imr.Cache.Set(anchorName, dns.TypeNS, nsCrr)
 }
