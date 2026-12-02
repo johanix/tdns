@@ -436,6 +436,21 @@ func TestAReferralBelowAnUnvalidatedParentAsksNothing(t *testing.T) {
 	}
 }
 
+// bogusTTLRunsOut lets bogus-ttl run out for a zone held Bogus and for the
+// entries cached Bogus. The test held them under the default bogus-ttl, 60 s,
+// started on the data clock at start (startTestDataClock): no pause of the
+// test can make them lapse before it gets here. A zone's hold is elapsed time
+// (Zone.GetState), and the data clock does not move it: bogus-ttl is lowered
+// to 1 s, which the hold is measured against when it is read, and more than
+// that is let pass. An entry's lifetime was fixed when it was stored: the
+// data clock is moved past it.
+func bogusTTLRunsOut(t *testing.T, path string, start time.Time) {
+	t.Helper()
+	cache.SetBogusTTL(1)
+	time.Sleep(1100 * time.Millisecond)
+	writeFaketimeFile(t, path, start.Add((cache.DefaultBogusTTL+1)*time.Second))
+}
+
 // A child held Bogus, for a DS that failed validation, is held so for
 // bogus-ttl, and is then judged on its own proof. Here the parent has since
 // removed the DS, and proves the child an insecure delegation when asked for
@@ -443,7 +458,9 @@ func TestAReferralBelowAnUnvalidatedParentAsksNothing(t *testing.T) {
 // the parent was never asked about the DS again, and the child's data was
 // SERVFAIL for as long as the resolver ran.
 func TestAChildHeldBogusIsServedOnceItsDSIsRemoved(t *testing.T) {
-	cache.SetBogusTTL(1)
+	start := time.Now().Truncate(time.Second)
+	path := startTestDataClock(t, start)
+	cache.SetBogusTTL(0)
 	t.Cleanup(func() { cache.SetBogusTTL(0) })
 	imr, asked := newReferralImr(t, referralSetup{unsignedKid: true, path: func(z *referralZones) referralPath {
 		return referralPath{dsDenial: slices.Concat(z.soa, z.nsec)}
@@ -459,7 +476,7 @@ func TestAChildHeldBogusIsServedOnceItsDSIsRemoved(t *testing.T) {
 		t.Errorf("child held bogus: %d DS question(s) asked of the parent, want none", n)
 	}
 
-	time.Sleep(time.Duration(cache.BogusTTL())*time.Second + 200*time.Millisecond)
+	bogusTTLRunsOut(t, path, start)
 	m = askReferralImr(t, imr, refKidWWW)
 	if state := zoneStateOf(imr, refKid); state != "insecure" {
 		t.Errorf("after bogus-ttl: child zone is %s, want insecure", state)
@@ -505,7 +522,9 @@ func TestTheUnsignedSOAOfADenialIsNotCachedAsAnAnswer(t *testing.T) {
 // judged on the parent's proof, as the data is, and the parent proves the
 // child an insecure delegation.
 func TestADenialFromAChildHeldBogusIsSERVFAIL(t *testing.T) {
-	cache.SetBogusTTL(1)
+	start := time.Now().Truncate(time.Second)
+	path := startTestDataClock(t, start)
+	cache.SetBogusTTL(0)
 	t.Cleanup(func() { cache.SetBogusTTL(0) })
 	imr, asked := newReferralImr(t, referralSetup{unsignedKid: true, path: func(z *referralZones) referralPath {
 		return referralPath{dsDenial: slices.Concat(z.soa, z.nsec)}
@@ -522,7 +541,7 @@ func TestADenialFromAChildHeldBogusIsSERVFAIL(t *testing.T) {
 		t.Errorf("child held bogus: %d DS question(s) asked of the parent, want none", n)
 	}
 
-	time.Sleep(time.Duration(cache.BogusTTL())*time.Second + 200*time.Millisecond)
+	bogusTTLRunsOut(t, path, start)
 	m = askReferralImr(t, imr, nodata)
 	if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 || m.AuthenticatedData {
 		t.Errorf("after bogus-ttl: rcode %s, AD %v, answer %v, EDE %d; want NOERROR, no answer, no AD",
