@@ -63,6 +63,9 @@ func TestMarkRRsetBogusKeepsTheExpiry(t *testing.T) {
 // marked Bogus, nor have its expiry cut to the older entry's. This holds for
 // the resolver's MarkRRsetBogus and for noKeyMatchesDS, which stores EDE 9
 // with the state, and whether or not an entry was cached when judging began.
+// It holds too when the entry was read only after the newer one was stored,
+// the old records having been fetched before: it holds other records than
+// the ones judged.
 func TestMarkRRsetBogusLeavesANewerEntryAlone(t *testing.T) {
 	const zone = "kid.example."
 	keyset := func(t *testing.T) *core.RRset {
@@ -81,14 +84,17 @@ func TestMarkRRsetBogusLeavesANewerEntryAlone(t *testing.T) {
 		rrcache.noKeyMatchesDS(zone, set, judged)
 	}
 	for _, tc := range []struct {
-		name   string
-		cached bool // an entry is cached when judging begins
-		mark   func(rrcache *RRsetCacheT, set *core.RRset, judged *CachedRRset)
+		name     string
+		cached   bool // an entry is cached when judging begins
+		readLate bool // the entry is read after the newer one is stored
+		mark     func(rrcache *RRsetCacheT, set *core.RRset, judged *CachedRRset)
 	}{
-		{"MarkRRsetBogus, an entry cached", true, resolver},
-		{"MarkRRsetBogus, nothing cached", false, resolver},
-		{"noKeyMatchesDS, an entry cached", true, noDSMatch},
-		{"noKeyMatchesDS, nothing cached", false, noDSMatch},
+		{"MarkRRsetBogus, an entry cached", true, false, resolver},
+		{"MarkRRsetBogus, nothing cached", false, false, resolver},
+		{"MarkRRsetBogus, the newer entry read", false, true, resolver},
+		{"noKeyMatchesDS, an entry cached", true, false, noDSMatch},
+		{"noKeyMatchesDS, nothing cached", false, false, noDSMatch},
+		{"noKeyMatchesDS, the newer entry read", false, true, noDSMatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rrcache := negCache(t)
@@ -108,6 +114,9 @@ func TestMarkRRsetBogusLeavesANewerEntryAlone(t *testing.T) {
 			rrcache.Set(zone, dns.TypeDNSKEY, &CachedRRset{Name: zone, RRtype: dns.TypeDNSKEY, RRset: newer,
 				Context: ContextAnswer, State: ValidationStateSecure})
 			want := *rrcache.Peek(zone, dns.TypeDNSKEY)
+			if tc.readLate {
+				judged = rrcache.Get(zone, dns.TypeDNSKEY)
+			}
 
 			tc.mark(rrcache, old, judged)
 
@@ -262,6 +271,82 @@ func TestKeysCachedWhileTheDSIsFetchedSurvive(t *testing.T) {
 			case got.RRset != want.RRset || got.State != ValidationStateSecure || got.EDECode != 0 ||
 				!got.Expiration.Equal(want.Expiration):
 				t.Errorf("the new keys cached meanwhile were overwritten: %s, EDE %d, new keys kept %v, old keys back %v",
+					ValidationStateToString[got.State], got.EDECode, got.RRset == want.RRset, rrcache.HoldsRRset(got, old.dnskey))
+			}
+		})
+	}
+}
+
+// #1235: fetchSignerKeys fetches the signer's DNSKEY RRset first, and
+// ValidateDNSKEYs reads the zone's DNSKEY entry only then, as it begins.
+// Another query can cache newer keys, validated, in between, and the entry
+// read holds those, not the keys fetched. The keys fetched match no DS, and
+// the Bogus verdict on them (noKeyMatchesDS, EDE 9) must not be written over
+// the newer keys, nor must the entry read be taken for none. An entry that
+// holds the keys fetched, in an RRset of its own as a copy stored again has
+// them, is still the one judged, and is marked. With nothing cached, the
+// keys fetched are stored marked, as before.
+func TestKeysCachedAfterTheKeysWereFetchedSurvive(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// what another query caches after the keys were fetched, if anything
+		meanwhile func(old, newer kidZone) *CachedRRset
+		marked    bool // the keys fetched end up cached, Bogus with EDE 9
+	}{
+		{"newer keys cached after the fetch", func(_, newer kidZone) *CachedRRset {
+			return &CachedRRset{Name: secKid, RRtype: dns.TypeDNSKEY, RRset: newer.dnskey,
+				Context: ContextAnswer, State: ValidationStateSecure}
+		}, false},
+		{"the keys fetched cached again after the fetch", func(old, _ kidZone) *CachedRRset {
+			return &CachedRRset{Name: secKid, RRtype: dns.TypeDNSKEY, RRset: old.dnskey.Clone(),
+				Context: ContextAnswer}
+		}, true},
+		{"nothing cached", func(kidZone, kidZone) *CachedRRset { return nil }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rrcache, k := secCache(t)
+			old, newer := newKidZone(t), newKidZone(t)
+			var want *CachedRRset
+			var askedDS bool
+			withFetch(rrcache, func(_ context.Context, qname string, qtype uint16) (*core.RRset, error) {
+				switch {
+				case core.EqualNames(qname, secKid) && qtype == dns.TypeDNSKEY:
+					// The old keys come back, and before they are
+					// validated another query caches what it got.
+					if c := tc.meanwhile(old, newer); c != nil {
+						rrcache.Set(secKid, dns.TypeDNSKEY, c)
+						want = rrcache.Peek(secKid, dns.TypeDNSKEY)
+					}
+					return old.dnskey, nil
+				case core.EqualNames(qname, secKid) && qtype == dns.TypeDS:
+					// The parent's DS names the new key.
+					askedDS = true
+					ds := newer.dnskey.RRs[0].(*dns.DNSKEY).ToDS(dns.SHA256)
+					ds.Hdr.Ttl = 300
+					return k.sign(t, ds), nil
+				}
+				return nil, errors.New("no answer")
+			})
+
+			// Signed with the old key, which the validator does not hold:
+			// it fetches kid's keys (fetchSignerKeys).
+			_, _ = rrcache.ValidateRRset(context.Background(), old.www)
+			if !askedDS {
+				t.Fatal("the DS was not fetched: the keys fetched were not validated against it")
+			}
+
+			got := rrcache.Peek(secKid, dns.TypeDNSKEY)
+			switch {
+			case got == nil:
+				t.Fatal("no DNSKEY entry after the validation")
+			case tc.marked:
+				if got.State != ValidationStateBogus || got.EDECode != 9 || !rrcache.HoldsRRset(got, old.dnskey) {
+					t.Errorf("got %s, EDE %d, the keys fetched %v; want the keys fetched marked bogus with EDE 9",
+						ValidationStateToString[got.State], got.EDECode, rrcache.HoldsRRset(got, old.dnskey))
+				}
+			case got.RRset != want.RRset || got.State != ValidationStateSecure || got.EDECode != 0 ||
+				!got.Expiration.Equal(want.Expiration) || got.Ttl != want.Ttl:
+				t.Errorf("the new keys cached after the fetch were overwritten: %s, EDE %d, new keys kept %v, old keys back %v",
 					ValidationStateToString[got.State], got.EDECode, got.RRset == want.RRset, rrcache.HoldsRRset(got, old.dnskey))
 			}
 		})

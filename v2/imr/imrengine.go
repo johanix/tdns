@@ -1339,7 +1339,11 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// query may have stored other records under the key since, and
 		// their lifetime, verdict and proof are not this RRset's: it is
 		// served with its own TTLs and judged on its own (judgeAnswer).
-		entry := imr.freshEntry(rrset.Name, rrset.RRtype)
+		// The entry as read is kept too, as judged: a Bogus verdict is
+		// written over it only if it holds this RRset, and nowhere when it
+		// holds other records (MarkRRsetBogus).
+		judged := imr.freshEntry(rrset.Name, rrset.RRtype)
+		entry := judged
 		if entry != nil && !imr.Cache.HoldsRRset(entry, rrset) {
 			entry = nil
 		}
@@ -1376,7 +1380,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// decides what the answer carries, not whether it is judged. handleAnswer
 		// has normally just validated this RRset and cached the verdict
 		// (judgeAnswer).
-		v, _ := imr.judgeAnswer(ctx, qname, qtype, rrset, entry, msgoptions, true)
+		v, _ := imr.judgeAnswer(ctx, qname, qtype, rrset, entry, judged, msgoptions, true)
 		if v.disp == answerServfail {
 			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
 			return

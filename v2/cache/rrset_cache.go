@@ -1305,7 +1305,8 @@ func (rrcache *RRsetCacheT) ClearNSRevalidation(zone string) {
 // marked only while judged is still the one cached, or, with judged nil,
 // while nothing is cached (markJudged): an entry another query stored
 // while rrset was being judged is newer than the verdict and is left
-// alone.
+// alone. A judged that does not hold rrset is not the entry the verdict
+// was reached on, and nothing is written.
 func (rrcache *RRsetCacheT) MarkRRsetBogus(qname string, qtype uint16, rrset *core.RRset, judged *CachedRRset, dnssecOK bool) (uint16, string) {
 	return rrcache.markRRsetBogus(qname, qtype, rrset, judged, dnssecOK, 0, "")
 }
@@ -1346,6 +1347,20 @@ func (rrcache *RRsetCacheT) markRRsetBogus(qname string, qtype uint16, rrset *co
 				edeText = text
 			}
 		}
+	}
+	// The verdict is on rrset, and judged must hold it (HoldsRRset): the
+	// same records and signatures, whatever their TTLs, in rrset itself or
+	// in a copy. An entry that holds other records is not the one the
+	// verdict was reached on: the caller read it after rrset was fetched,
+	// and another query had cached newer records in between (#1235). They
+	// are left alone. Nor is such an entry taken for none: judged nil lets
+	// the mark be stored once nothing is cached.
+	if judged != nil && rrset != nil && !rrcache.HoldsRRset(judged, rrset) {
+		if rrcache.Debug {
+			rrcache.DebugLog().Printf("RRsetCache: %s %s held other records than the ones judged; not marked bogus",
+				qname, dns.TypeToString[qtype])
+		}
+		return edeCode, edeText
 	}
 	var records *core.RRset
 	if rrset != nil {

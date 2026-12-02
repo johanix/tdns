@@ -500,7 +500,10 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 	// The DNSKEY entry as it stands before validation begins: a Bogus
 	// verdict below is written only over this (noKeyMatchesDS). Fetching the
 	// DS takes network round trips, and the zone's keys that another query
-	// caches meanwhile are newer than the verdict on these (#1235).
+	// caches meanwhile are newer than the verdict on these (#1235). It is
+	// read after rrset was fetched (fetchSignerKeys), and may already hold
+	// newer keys another query cached in between: the verdict is written
+	// over it only if it holds rrset (markRRsetBogus).
 	judged := rrcache.Get(name, dns.TypeDNSKEY)
 
 	if len(rrset.RRSIGs) > 0 {
@@ -594,7 +597,8 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 // DNSKEY Missing), where the RRsets it signs find it (lookupDnskeyEDE), and
 // returns Bogus. The state and the EDE are stored in one write
 // (markRRsetBogus), and only while judged, the DNSKEY entry read before
-// rrset was validated (nil if none), is still the one cached.
+// rrset was validated (nil if none), is still the one cached and holds
+// rrset.
 func (rrcache *RRsetCacheT) noKeyMatchesDS(zone string, rrset *core.RRset, judged *CachedRRset) ValidationState {
 	rrcache.markRRsetBogus(zone, dns.TypeDNSKEY, rrset, judged, true, 9, fmt.Sprintf("No DNSKEY matches DS RRs of %s", zone))
 	return ValidationStateBogus
