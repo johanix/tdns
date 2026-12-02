@@ -40,17 +40,35 @@ type DiscoveryState struct {
 	LastAttemptAt time.Time // wall-clock of the most recent Begin
 	NextAttemptAt time.Time // earliest time Begin will return true again after Fail
 	LastError     string    // populated by Fail (empty string allowed)
-	// done is closed when the attempt in progress ends (Succeed, Fail or
-	// Reset), so a caller can wait for it (Pending). Nil when none is.
-	done chan struct{}
 }
 
-// finish ends the attempt in progress, if any, releasing its waiters.
-// Callers hold d.mu.
-func (s *DiscoveryState) finish() {
-	if s.done != nil {
-		close(s.done)
-		s.done = nil
+// LookupEnds tells whoever waits for background lookups that one has ended:
+// each channel Next hands out is closed by the first End after it. A waiter
+// takes the channel before it looks at where the lookups stand, so that one
+// ending after the look always wakes it. Its zero value is ready for use.
+type LookupEnds struct {
+	mu   sync.Mutex
+	next chan struct{}
+}
+
+// Next returns a channel that is closed when a lookup next ends.
+func (e *LookupEnds) Next() <-chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.next == nil {
+		e.next = make(chan struct{})
+	}
+	return e.next
+}
+
+// End records that a lookup has ended. The lookup calls it once what it found
+// is in place, and its end is visible to whoever looks.
+func (e *LookupEnds) End() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.next != nil {
+		close(e.next)
+		e.next = nil
 	}
 }
 
@@ -70,6 +88,7 @@ type DiscoveryTracker struct {
 	states      map[string]*DiscoveryState
 	retryAfter  time.Duration
 	maxFailures int
+	ends        LookupEnds // an attempt has ended (Ended)
 }
 
 // NewDiscoveryTracker constructs a tracker. retryAfter is the base cooldown
@@ -108,7 +127,6 @@ func (d *DiscoveryTracker) Begin(owner string) bool {
 			Status:        DiscoveryInProgress,
 			AttemptCount:  1,
 			LastAttemptAt: now,
-			done:          make(chan struct{}),
 		}
 		return true
 	}
@@ -125,24 +143,30 @@ func (d *DiscoveryTracker) Begin(owner string) bool {
 	s.Status = DiscoveryInProgress
 	s.AttemptCount++
 	s.LastAttemptAt = now
-	s.done = make(chan struct{})
 	return true
 }
 
-// Pending returns a channel that is closed when the attempt in progress for
-// owner ends, or nil when no attempt is in progress. A caller that cannot go
-// on without the result waits on it; nothing else needs to.
-func (d *DiscoveryTracker) Pending(owner string) <-chan struct{} {
+// InProgress reports whether an attempt for owner is in progress.
+func (d *DiscoveryTracker) InProgress(owner string) bool {
 	if d == nil || owner == "" {
-		return nil
+		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	s, ok := d.states[owner]
-	if !ok || s.Status != DiscoveryInProgress || s.done == nil {
+	return ok && s.Status == DiscoveryInProgress
+}
+
+// Ended returns a channel that is closed when an attempt, for any owner, next
+// ends (Succeed, Fail or Reset). A caller that cannot go on without an
+// owner's result takes it, then asks InProgress, and waits on it while the
+// attempt is: one that ends after the question always closes it. A nil
+// tracker's never closes.
+func (d *DiscoveryTracker) Ended() <-chan struct{} {
+	if d == nil {
 		return nil
 	}
-	return s.done
+	return d.ends.Next()
 }
 
 // Succeed records a successful attempt for owner. Subsequent Begin calls
@@ -166,7 +190,7 @@ func (d *DiscoveryTracker) Succeed(owner string) {
 	}
 	s.Status = DiscoverySucceeded
 	s.LastError = ""
-	s.finish()
+	d.ends.End()
 }
 
 // Fail records a failed attempt. Subsequent Begin calls return false until
@@ -189,7 +213,7 @@ func (d *DiscoveryTracker) Fail(owner string, err error) {
 		d.states[owner] = s
 	} else {
 		s.Status = DiscoveryFailed
-		s.finish()
+		d.ends.End()
 	}
 	if err != nil {
 		s.LastError = err.Error()
@@ -213,8 +237,8 @@ func (d *DiscoveryTracker) Reset(owner string) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if s, ok := d.states[owner]; ok {
-		s.finish()
+	if _, ok := d.states[owner]; ok {
+		d.ends.End()
 	}
 	delete(d.states, owner)
 }

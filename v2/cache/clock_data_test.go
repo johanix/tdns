@@ -70,14 +70,14 @@ func TestA2010SignatureValidatesOnA2010Clock(t *testing.T) {
 	}
 
 	rrcache, k := secCache(t)
-	if state, err := rrcache.ValidateRRset(context.Background(), sign(k), nil); err != nil || state != ValidationStateBogus {
+	if state, err := rrcache.ValidateRRset(context.Background(), sign(k)); err != nil || state != ValidationStateBogus {
 		t.Fatalf("on real time: %s, %v; want bogus, the signature expired in 2010", ValidationStateToString[state], err)
 	}
 
 	useFaketime(t, faketime2010)
 	rrcache, k = secCache(t)
 	rrset := sign(k)
-	state, err := rrcache.ValidateRRset(context.Background(), rrset, nil)
+	state, err := rrcache.ValidateRRset(context.Background(), rrset)
 	if err != nil || state != ValidationStateSecure {
 		t.Fatalf("on a 2010 clock: %s, %v; want secure", ValidationStateToString[state], err)
 	}

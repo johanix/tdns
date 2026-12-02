@@ -32,7 +32,7 @@ func TestValidateDenialNSECThatDoesNotCount(t *testing.T) {
 				s := newNegSigner(t, rrcache)
 				other := newZoneKey(t, rrcache, otherZone, true)
 				auth := []*core.RRset{s.sign(t, negSOA(t)), other.sign(t, rrFromString(t, nsec))}
-				v, err := rrcache.ValidateDenial(context.Background(), www, dns.TypeA, rcode, auth, nil)
+				v, err := rrcache.ValidateDenial(context.Background(), www, dns.TypeA, rcode, auth)
 				if v.State == ValidationStateSecure || err == nil {
 					t.Errorf("state %s, err %v: want an answer that is not used", ValidationStateToString[v.State], err)
 				}
@@ -46,7 +46,7 @@ func TestValidateDenialNSECThatDoesNotCount(t *testing.T) {
 		rrcache, k := secCache(t)
 		other := newZoneKey(t, rrcache, otherZone, true)
 		auth := []*core.RRset{k.sign(t, soaFor(t, secZone)), other.sign(t, rrFromString(t, foreign["the NSEC of a zone of one name"]))}
-		v, err := rrcache.ValidateDenial(context.Background(), n3WWW, dns.TypeA, dns.RcodeNameError, auth, nil)
+		v, err := rrcache.ValidateDenial(context.Background(), n3WWW, dns.TypeA, dns.RcodeNameError, auth)
 		if v.State == ValidationStateSecure || err == nil {
 			t.Errorf("state %s, err %v: want an answer that is not used", ValidationStateToString[v.State], err)
 		}
@@ -61,7 +61,7 @@ func TestValidateDenialNSECThatDoesNotCount(t *testing.T) {
 		rrcache.ZoneMap.Set("example.", &Zone{ZoneName: "example.", State: ValidationStateSecure})
 		s := newNegSigner(t, rrcache)
 		auth := []*core.RRset{s.sign(t, negSOA(t)), above.sign(t, negNSEC(t))}
-		v, err := rrcache.ValidateDenial(context.Background(), www, dns.TypeA, dns.RcodeNameError, auth, nil)
+		v, err := rrcache.ValidateDenial(context.Background(), www, dns.TypeA, dns.RcodeNameError, auth)
 		if v.State == ValidationStateSecure || err == nil {
 			t.Errorf("state %s, err %v: want an answer that is not used", ValidationStateToString[v.State], err)
 		}

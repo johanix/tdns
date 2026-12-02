@@ -237,7 +237,7 @@ type parentConfirmer func(ctx context.Context, status DelegationSyncStatus) (str
 // can stand in for the parent.
 var parentConfirmerFor = func(zd *ZoneData) parentConfirmer {
 	return func(ctx context.Context, status DelegationSyncStatus) (string, error) {
-		return zd.confirmWithParent(ctx, zd.KeyDB, Globals.ImrEngine, status)
+		return zd.confirmWithParent(ctx, zd.KeyDB, Globals.Imr(), status)
 	}
 }
 

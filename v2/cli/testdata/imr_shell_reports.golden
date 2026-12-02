@@ -1,0 +1,115 @@
+### dump zone backoffs
+Zone | Address | Transport | Backoff Time | Failures | Error
+--------------------------------------------------------------------------------
+example. | 192.0.2.53 | do53 | retry in <d> | 1 | -
+example. | 192.0.2.9 | do53 | retry in <d> | 1 | -
+example. | 2001:db8::53 | dot | retry in <d> | 1 | -
+a.example. | 198.51.100.1 | do53 | retry in <d> | 1 | -
+test. | 203.0.113.7 | doq | retry in <d> | 1 | -
+
+### dump zone backoffs EXAMPLE
+Zone | Address | Transport | Backoff Time | Failures | Error
+--------------------------------------------------------------------------------
+example. | 192.0.2.53 | do53 | retry in <d> | 1 | -
+example. | 192.0.2.9 | do53 | retry in <d> | 1 | -
+example. | 2001:db8::53 | dot | retry in <d> | 1 | -
+
+### dump zone backoffs quiet.
+No zone-scoped backoffs for quiet.
+
+### dump tuning
+Backoff policy (effective):
+  first-failure   : 2m0s
+  max-failure     : 1h0m0s
+  multiplier      : 3.00
+  jitter-fraction : 0.00
+  routing-failure : 1h0m0s
+  lame-delegation : 5m0s
+
+Address-family tracker:
+  window-duration   : 10m0s
+  failure-threshold : 5
+  suspect-duration  : 10m0s
+  probe-interval    : 30s
+
+Discovery state machine:
+  retry-after-failure : 30s
+  max-failures        : 3
+  strict-wait         : 2s
+
+Per-query budget   : 8s
+Upgrade indirect cache hits: true (legacy default)
+
+Cache TTL bounds (seconds):
+  cache-max-ttl : 86400
+  cache-min-ttl : 0
+
+Zone state recheck : 30s
+
+### dump tuning explicit
+Backoff policy (effective):
+  first-failure   : 2m0s
+  max-failure     : 1h0m0s
+  multiplier      : 3.00
+  jitter-fraction : 0.00
+  routing-failure : 1h0m0s
+  lame-delegation : 5m0s
+
+Address-family tracker:
+  window-duration   : 10m0s
+  failure-threshold : 5
+  suspect-duration  : 10m0s
+  probe-interval    : 30s
+
+Discovery state machine:
+  retry-after-failure : 30s
+  max-failures        : 3
+  strict-wait         : 2s
+
+Per-query budget   : 8s
+Upgrade indirect cache hits: false (explicit) -- indirect cache hits returned without re-query
+
+Cache TTL bounds (seconds):
+  cache-max-ttl : 86400
+  cache-min-ttl : 0
+
+Zone state recheck : 30s
+
+### stats transport-stats
+
+Zone: example.net.
+  Server: ns1.example.net.
+    signal: dot=50,udp=100,tcp=100
+    attempted=[dot:1 (total: 1)] used=[do53:1 dot:1 (total: 2)] failed=[doq:1 (total: 1)] truncated=1
+  Server: ns2.example.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[do53-tcp:1 (total: 1)] failed=[none] truncated=0
+
+Zone: other.org.
+  Server: ns.other.org.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+
+### stats transport-stats Example.Net
+
+Zone: example.net.
+  Server: ns1.example.net.
+    signal: dot=50,udp=100,tcp=100
+    attempted=[dot:1 (total: 1)] used=[do53:1 dot:1 (total: 2)] failed=[doq:1 (total: 1)] truncated=1
+  Server: ns2.example.net.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[do53-tcp:1 (total: 1)] failed=[none] truncated=0
+
+### stats transport-stats nonesuch
+No auth servers recorded for nonesuch.
+
+### stats transport-stats suffix org
+
+Zone: other.org.
+  Server: ns.other.org.
+    signal: udp=100,tcp=100
+    attempted=[none] used=[none] failed=[none] truncated=0
+
+### stats transport-stats suffix nonesuch
+No auth servers recorded with suffix nonesuch.
+

@@ -21,7 +21,7 @@ func TestServerMapAccessorsCopy(t *testing.T) {
 	rrcache := NewRRsetCache(log.New(os.Stderr, "test ", log.LstdFlags), false, false)
 	const zone = "example."
 	if err := rrcache.AddStub(zone, []AuthServer{
-		{Name: "ns1.example.", Addrs: []string{"192.0.2.1"}, Alpn: []string{"do53"}},
+		{Name: "ns1.example.", Addrs: []string{"192.0.2.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}

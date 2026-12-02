@@ -224,7 +224,7 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			}
 
 		case "proxy-key":
-			resp.Msg, err = zd.ProxyKeyStatus(context.Background(), kdb, Globals.ImrEngine)
+			resp.Msg, err = zd.ProxyKeyStatus(context.Background(), kdb, Globals.Imr())
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
@@ -1259,7 +1259,7 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 			// hard-coded -- a sync time from 2024 and an unconditional "in
 			// sync" for every zone.
 			resp.Msg = fmt.Sprintf("Zone %s: delegation sync status", zd.ZoneName)
-			resp.Report, resp.Todo = zd.ParentSyncStatus(r.Context(), kdb, Globals.ImrEngine, delsyncq)
+			resp.Report, resp.Todo = zd.ParentSyncStatus(r.Context(), kdb, Globals.Imr(), delsyncq)
 
 		case "bootstrap":
 			switch req.Scheme {
@@ -1314,7 +1314,7 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 			}
 			key := sak.Keys[0]
 			keyid := key.KeyId
-			ks, authenticated, err := QueryParentKeyState(ctx, kdb, Globals.ImrEngine, zd.ZoneName, keyid)
+			ks, authenticated, err := QueryParentKeyState(ctx, kdb, Globals.Imr(), zd.ZoneName, keyid)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = fmt.Sprintf("KeyState inquiry failed: %v", err)

@@ -223,14 +223,14 @@ func (zd *ZoneData) bootstrapSig0KeyWithParent(ctx context.Context, alg uint8, w
 	pkc := sak.Keys[0]
 
 	// 2. Get the parent DSYNC RRset
-	dsyncTarget, err := Globals.ImrEngine.LookupDSYNCTarget(ctx, zd.ZoneName, dns.TypeANY, core.SchemeUpdate)
+	dsyncTarget, err := Globals.Imr().LookupDSYNCTarget(ctx, zd.ZoneName, dns.TypeANY, core.SchemeUpdate)
 	if err != nil {
 		return fmt.Sprintf("zone %s: failed to lookup DSYNC target: %v", zd.ZoneName, err), UpdateResult{}, err
 	}
 
 	lgHandler.Info("BootstrapSig0KeyWithParent: DSYNC target found", "zone", zd.ZoneName, "target", dsyncTarget.RR)
 
-	advertised, present, aerr := advertisedBootstrapMethods(ctx, Globals.ImrEngine, dsyncTarget,
+	advertised, present, aerr := advertisedBootstrapMethods(ctx, Globals.Imr(), dsyncTarget,
 		ParentSyncConfig().Update.AllowInsecure)
 	if aerr != nil {
 		// Retryable, not "no advertisement": see advertisedBootstrapMethods.
@@ -348,7 +348,7 @@ func (zd *ZoneData) sendSig0BootstrapCeremony(ctx context.Context, sak *Sig0Acti
 // rolloverLookupDSYNCTarget and rolloverSendUpdate are the parent exchanges
 // RolloverSig0KeyWithParent makes; a test replaces them to play the parent.
 var rolloverLookupDSYNCTarget = func(ctx context.Context, zone string) (*DsyncTarget, error) {
-	return Globals.ImrEngine.LookupDSYNCTarget(ctx, zone, dns.TypeANY, core.SchemeUpdate)
+	return Globals.Imr().LookupDSYNCTarget(ctx, zone, dns.TypeANY, core.SchemeUpdate)
 }
 var rolloverSendUpdate = SendUpdate
 

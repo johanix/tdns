@@ -8,7 +8,8 @@ import (
 	"io"
 	"log"
 	"testing"
-	"time"
+
+	imrcore "github.com/johanix/tdns/v2/imr"
 
 	"github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
@@ -27,8 +28,7 @@ func TestScannerValidatesWildcardGlueWithItsProof(t *testing.T) {
 	const host = "ns1.w." + zone
 	s := newZoneSigner(t, zone)
 	imr := verdictImr(t, false)
-	imr.Cache.DnskeyCache.Set(zone, s.key.KeyTag(), &cache.CachedDnskeyRRset{Name: zone, Keyid: s.key.KeyTag(),
-		TrustAnchor: true, State: cache.ValidationStateSecure, Dnskey: *s.key, Expiration: time.Now().Add(time.Hour)})
+	imr.Cache.AddTrustAnchorKey(zone, s.key)
 	imr.Cache.ZoneMap.Set(zone, &cache.Zone{ZoneName: zone, State: cache.ValidationStateSecure})
 	conf := &Config{}
 	conf.Internal.ImrReady = NewImrReadiness()
@@ -36,7 +36,7 @@ func TestScannerValidatesWildcardGlueWithItsProof(t *testing.T) {
 
 	answer := wildcardSigned(t, s, "*.w."+zone+" 300 IN A 192.0.2.53", host)
 	glue := &core.RRset{Name: host, Class: dns.ClassINET, RRtype: dns.TypeA, RRs: answer[:1], RRSIGs: answer[1:]}
-	proof := authorityRRsets(s.sign(t, mustRR(t, "a.w."+zone+" 300 IN NSEC zz.w."+zone+" A RRSIG NSEC")))
+	proof := imrcore.AuthorityRRsets(s.sign(t, mustRR(t, "a.w."+zone+" 300 IN NSEC zz.w."+zone+" A RRSIG NSEC")))
 	ns := &core.RRset{Name: zone, Class: dns.ClassINET, RRtype: dns.TypeNS, RRs: []dns.RR{mustRR(t, zone+" 300 IN NS "+host)}}
 
 	for _, c := range []struct {

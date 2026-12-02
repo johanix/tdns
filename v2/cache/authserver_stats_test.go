@@ -71,7 +71,7 @@ func TestAuthServerStatsOneRowPerInstance(t *testing.T) {
 		}
 	}
 	if err := rc.AddStub("stub.test.", []AuthServer{
-		{Name: "ns1.example.", Addrs: []string{"192.0.2.1"}, Alpn: []string{"do53"}},
+		{Name: "ns1.example.", Addrs: []string{"192.0.2.1"}},
 	}); err != nil {
 		t.Fatalf("AddStub: %v", err)
 	}
@@ -194,7 +194,8 @@ func TestSignalStateIsReadTogether(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 20000; i++ {
-		_, weights, received := s.GetSignalState()
+		sig := s.Signal()
+		weights, received := sig.Weights, sig.Received
 		if received == nil {
 			continue
 		}

@@ -22,7 +22,9 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -245,7 +247,7 @@ func instanceFlavour(role string) string {
 // apiDetailsForRole finds the apiservers entry a role targets.
 //
 // Two lookups, and both are needed. A built-in role resolves through
-// RegisterRole: "auth" to the entry named "tdns-auth". An extra instance is
+// RegisterRole: "auth" to the entry named "auth". An extra instance is
 // registered under its own name ("sectdns"), so the same lookup finds its
 // entry. Trying only the raw name silently ignored config-file: on every
 // canonical entry while honouring it on instances -- the same key working for
@@ -253,8 +255,8 @@ func instanceFlavour(role string) string {
 //
 // The mapping comes first, as in GetApiClient, which picks the client the
 // request is sent with: an entry that happens to be named "auth" must not
-// stand in for "tdns-auth", or acceptedApiKey reports a key the request did
-// not send. The raw name is the fallback for a role with no mapping.
+// stand in for another role's entry. The raw name is the fallback for a role
+// with no mapping.
 func apiDetailsForRole(role string) *ApiDetails {
 	if key := GetClientKeyFromParent(role); key != "" {
 		if ad := getApiDetailsByClientKey(key); ad != nil {
@@ -439,10 +441,12 @@ func runConfigCheck(role, explicitPath string, offline bool) {
 			fmt.Sprintf("could not fully decode config into structs: %v", err),
 			"structural checks below may be incomplete; often caused by legacy bare-string primaries:/downstreams:")
 	}
+	applyDaemonDefaults(v, &cfg, cfgPath)
 
 	checkListeners(&cfg, rep)
 	checkDo53QueriesRefused(&cfg, rep, effectiveRole(role) == "agent")
 	checkApiServer(&cfg, cfgPath, rep)
+	checkObsoleteApiKeys(v, rep)
 	checkDnssecPolicies(v, rep, online, role)
 	checkZones(&cfg, rep, online, role)
 	checkDelegationSync(&cfg, rep)
@@ -673,24 +677,61 @@ func checkDoHPath(cfg *tdns.Config, rep *ccReport, g string, doh bool) {
 	}
 }
 
+// applyDaemonDefaults gives cfg the defaults the daemon applies after it
+// decodes (ParseConfig) and a viper Unmarshal does not, so the checks judge
+// the config the daemon will run.
+func applyDaemonDefaults(v *viper.Viper, cfg *tdns.Config, cfgPath string) {
+	// The access file: apiserver.access-file, or by default next to the
+	// config file.
+	cfg.ApiServer.AccessFile = tdns.ApiAccessFilePath(cfg.ApiServer.AccessFile, cfgPath)
+	// The socket the daemon serves: apiserver.socket, none, or by default one
+	// named after the config file, as ParseConfig fills it in.
+	cfg.ApiServer.Socket = tdns.ApiSocketPath(cfg.ApiServer.Socket, cfgPath)
+	// The API certificate: certfile/keyfile, or the config file's default
+	// pair (looked for, not written).
+	cfg.ApiServer.LookupCertDefaults(cfgPath)
+}
+
+// socketPathHint is the fix for an apiserver.socket the daemon refuses
+// (tdns.CheckApiSocketPath).
+const socketPathHint = "make apiserver.socket an absolute path of at most 100 bytes, e.g. /var/run/tdns/etc_tdns_tdns-auth.yaml.sock, or leave it out for that default"
+
 func checkApiServer(cfg *tdns.Config, cfgPath string, rep *ccReport) {
 	const g = "API server"
-	if len(cfg.ApiServer.Addresses) == 0 {
-		rep.fail(g, "addresses", "apiserver.addresses is empty",
-			"set at least one addr:port (loopback is fine, e.g. 127.0.0.1:8989)")
-	} else {
+	checkApiAccessFile(cfg, rep)
+	tcp := len(cfg.ApiServer.Addresses) > 0
+	sock := cfg.ApiServer.Socket
+	var sockErr error
+	if sock != "" {
+		sockErr = tdns.CheckApiSocketPath(sock)
+	}
+	switch {
+	case tcp:
 		rep.pass(g, "addresses", fmt.Sprintf("listening on %v", cfg.ApiServer.Addresses))
+	case sock != "" && sockErr == nil:
+		// A socket-only daemon is valid: the socket is served without
+		// any TCP listener (APIdispatcher).
+		rep.pass(g, "addresses", fmt.Sprintf("apiserver.addresses is empty: the API is served only on the local admin socket %s", sock))
+	case sock != "":
+		rep.fail(g, "addresses", fmt.Sprintf("apiserver.addresses is empty and the daemon refuses the socket (%v), so there is no management API", sockErr),
+			socketPathHint)
+	default:
+		rep.fail(g, "addresses", "apiserver.addresses is empty and there is no apiserver.socket",
+			"set at least one addr:port (loopback is fine, e.g. 127.0.0.1:8989), or apiserver.socket")
 	}
-	if cfg.ApiServer.ApiKey.Value() == "" {
-		rep.fail(g, "apikey", "apiserver.apikey is empty — the API router refuses to start without it",
-			"set a long random apiserver.apikey")
-	} else {
-		rep.pass(g, "apikey", "apiserver.apikey is set")
+	if tcp && sockErr != nil {
+		rep.warn(g, "socket", fmt.Sprintf("%v: the daemon does not serve the local admin socket", sockErr), socketPathHint)
 	}
-	// certfile/keyfile are required even with usetls:false; the required-fields
-	// check validates the pair, but surface the plain existence here too.
-	if cfg.ApiServer.CertFile == "" || cfg.ApiServer.KeyFile == "" {
-		rep.fail(g, "cert", "apiserver.certfile/keyfile must be set (required even when usetls:false)",
+	// certfile/keyfile are required with a TCP listener; the
+	// required-fields check validates the pair, but surface the plain
+	// existence here too. The socket alone needs neither.
+	if !tcp && cfg.ApiServer.CertFile == "" && cfg.ApiServer.KeyFile == "" {
+		rep.info(g, "cert", "no apiserver.certfile/keyfile: none is needed without apiserver.addresses")
+	} else if cfg.ApiServer.CertPending {
+		cert, _ := tdns.ApiCertPaths(cfgPath)
+		rep.info(g, "cert", fmt.Sprintf("no apiserver.certfile/keyfile: the daemon writes a self-signed pair at %s (and .key) when it first starts", cert))
+	} else if cfg.ApiServer.CertFile == "" || cfg.ApiServer.KeyFile == "" {
+		rep.fail(g, "cert", "apiserver.certfile and keyfile go together: set both, or neither for the default pair",
 			"generate a cert/key pair (see `tdns-cli auth config mwe`) and point certfile/keyfile at it")
 	} else {
 		checkFileExists(rep, g, "certfile", cfg.ApiServer.CertFile)
@@ -1178,17 +1219,6 @@ func checkApiServerCorrelation(role string, cfg *tdns.Config, rep *ccReport) {
 	} else if cfgPort != "" && cliPort == cfgPort {
 		rep.pass(g, "port", fmt.Sprintf("tdns-cli.yaml %q targets the right port (%s)", clientKey, cfgPort))
 	}
-
-	// Compare api key.
-	if cfg.ApiServer.ApiKey.Value() != "" && det.ApiKey != "" {
-		if cfg.ApiServer.ApiKey.Value() != det.ApiKey {
-			rep.fail(g, "apikey",
-				fmt.Sprintf("apiserver.apikey does not match the apikey in tdns-cli.yaml %q", clientKey),
-				"copy the server's apiserver.apikey into the matching tdns-cli.yaml apiservers entry")
-		} else {
-			rep.pass(g, "apikey", fmt.Sprintf("tdns-cli.yaml %q apikey matches apiserver.apikey", clientKey))
-		}
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,7 +1241,7 @@ func correlateRunningConfig(role string, cfg *tdns.Config, cfgPath, daemonDBPath
 	} else if resp, err := SendConfigCommand(api, tdns.ConfigPost{Command: "status"}); err != nil {
 		rep.warn(g, "status", fmt.Sprintf("could not fetch running status: %v — status drift not correlated", err), "")
 	} else {
-		correlateStatus(cfg, resp, acceptedApiKey(role), rep, g)
+		correlateStatus(cfg, resp, rep, g)
 	}
 
 	// Running zones vs config zones.
@@ -1238,22 +1268,8 @@ func correlateRunningConfig(role string, cfg *tdns.Config, cfgPath, daemonDBPath
 	}
 }
 
-// acceptedApiKey is the API key this CLI sends to role's daemon, or "" when it
-// sends none (another auth method, or no entry).
-func acceptedApiKey(role string) string {
-	ad := apiDetailsForRole(role)
-	if ad == nil || ad.AuthMethod != "X-API-Key" {
-		return ""
-	}
-	return ad.ApiKey
-}
-
 // correlateStatus compares a config file with the running server's status.
-//
-// acceptedKey is the API key the status request was sent with. The reply came
-// back, so the running server accepted it: that is how the running key is
-// known, because the status reply no longer carries it (it is redacted).
-func correlateStatus(cfg *tdns.Config, resp tdns.ConfigResponse, acceptedKey string, rep *ccReport, g string) {
+func correlateStatus(cfg *tdns.Config, resp tdns.ConfigResponse, rep *ccReport, g string) {
 	if !sameStringSet(cfg.Listeners.Addresses, resp.Listeners.Addresses) {
 		rep.warn(g, "listeners-addresses",
 			fmt.Sprintf("config listeners.addresses %v differ from running %v", cfg.Listeners.Addresses, resp.Listeners.Addresses),
@@ -1272,18 +1288,6 @@ func correlateStatus(cfg *tdns.Config, resp tdns.ConfigResponse, acceptedKey str
 		rep.warn(g, "debug-do53-queries-refused",
 			fmt.Sprintf("config has debug-do53-queries-refused %s, the running server has it %s", onOff(on), onOff(resp.Do53QueriesRefused)),
 			"the option takes effect at the next restart")
-	}
-	warnApiKeyDrift(cfg, acceptedKey, rep, g)
-}
-
-// warnApiKeyDrift warns when the file's apiserver.apikey is not the key the
-// running server accepted (acceptedKey, the key a request that succeeded was
-// sent with). It says nothing when either is unknown.
-func warnApiKeyDrift(cfg *tdns.Config, acceptedKey string, rep *ccReport, g string) {
-	if acceptedKey != "" && cfg.ApiServer.ApiKey.Value() != "" && acceptedKey != cfg.ApiServer.ApiKey.Value() {
-		rep.warn(g, "apikey",
-			"apiserver.apikey in the file differs from the key the running server accepts",
-			"the running apikey changes only on restart")
 	}
 }
 
@@ -1974,5 +1978,45 @@ func checkDuplicateTemplates(cfg *tdns.Config, rep *ccReport) {
 	if dups == 0 {
 		rep.pass("Zones", "duplicate template",
 			fmt.Sprintf("no duplicate names among %d template(s)", len(cfg.Templates)))
+	}
+}
+
+// checkApiAccessFile runs the daemon's own loader over the access file, so a
+// file the daemon would not use is found before the reload rather than by
+// it. A missing file is no TLS clients: said, with how to create it.
+func checkApiAccessFile(cfg *tdns.Config, rep *ccReport) {
+	const g = "API access file"
+	path := cfg.ApiServer.AccessFile
+	if path == "" {
+		return
+	}
+	af, err := tdns.LoadAccessFile(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		rep.info(g, "access-file", fmt.Sprintf("%s is missing, so the daemon takes no TLS clients (the local socket works). To take them: touch %s", path, shellQuote(path)))
+		return
+	case err != nil:
+		rep.fail(g, "access-file", err.Error(),
+			"fix the file as it says (tdns-ncli <daemon> client ... writes only files that pass this check); the daemon loads it at the next client command or reload")
+		return
+	}
+	rep.pass(g, "access-file", fmt.Sprintf("%s: %d client(s)", path, len(af.Clients)))
+	if af.KeyAuth != nil {
+		rep.warn(g, "keyauth", "keyauth: in the access file is obsolete (there is no API key) and ignored",
+			"delete the line; the daemon's next write of the file drops it")
+	}
+}
+
+// checkObsoleteApiKeys warns about apiserver: keys of the API key era, which
+// the daemon ignores (and warns about at start).
+func checkObsoleteApiKeys(v *viper.Viper, rep *ccReport) {
+	const g = "API server"
+	if v.IsSet("apiserver.apikey") {
+		rep.warn(g, "apikey", "apiserver.apikey is no longer used: there are no API keys; clients authenticate with a certificate in the access file",
+			"delete the line")
+	}
+	if v.IsSet("apiserver.usetls") {
+		rep.warn(g, "usetls", "apiserver.usetls is no longer used: the TCP API is always TLS 1.3",
+			"delete the line")
 	}
 }

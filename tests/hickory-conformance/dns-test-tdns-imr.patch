@@ -1,0 +1,426 @@
+diff --git a/conformance/dns-test/src/client.rs b/conformance/dns-test/src/client.rs
+index 927ca13..1d23670 100644
+--- a/conformance/dns-test/src/client.rs
++++ b/conformance/dns-test/src/client.rs
+@@ -566,10 +566,13 @@ impl FromStr for DigOutput {
+ 
+                 status = Some(status_text.parse()?);
+             } else if let Some(unprefixed) = line.strip_prefix(EDE_PREFIX) {
+-                let code = unprefixed
+-                    .split_once(' ')
+-                    .map(|(code, _rest)| code)
+-                    .unwrap_or(unprefixed);
++                // dig prints "EDE: 6 (DNSSEC Bogus)", or "EDE: 27: (extra text)" for
++                // a code it has no name for: take the leading digits.
++                let unprefixed = unprefixed.trim_start();
++                let end = unprefixed
++                    .find(|c: char| !c.is_ascii_digit())
++                    .unwrap_or(unprefixed.len());
++                let code = &unprefixed[..end];
+ 
+                 let code = code.parse()?;
+                 let inserted = ede.insert(code);
+@@ -678,13 +681,36 @@ impl FromStr for DigOutput {
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
+ pub enum ExtendedDnsError {
++    Other = 0,
+     UnsupportedDnskeyAlgorithm = 1,
++    UnsupportedDsDigestType = 2,
++    StaleAnswer = 3,
++    ForgedAnswer = 4,
++    DnssecIndeterminate = 5,
+     DnssecBogus = 6,
++    SignatureExpired = 7,
++    SignatureNotYetValid = 8,
+     DnskeyMissing = 9,
+     RrsigsMissing = 10,
++    NoZoneKeyBitSet = 11,
+     NsecMissing = 12,
++    CachedError = 13,
++    NotReady = 14,
++    Blocked = 15,
++    Censored = 16,
++    Filtered = 17,
+     Prohibited = 18,
++    StaleNxdomainAnswer = 19,
++    NotAuthoritative = 20,
++    NotSupported = 21,
+     NoReachableAuthority = 22,
++    NetworkError = 23,
++    InvalidData = 24,
++    SignatureExpiredBeforeValid = 25,
++    TooEarly = 26,
++    UnsupportedNsec3IterationsValue = 27,
++    UnableToConformToPolicy = 28,
++    Synthesized = 29,
+ }
+ 
+ impl FromStr for ExtendedDnsError {
+@@ -693,15 +719,39 @@ impl FromStr for ExtendedDnsError {
+     fn from_str(input: &str) -> Result<Self, Self::Err> {
+         let code: u16 = input.parse()?;
+ 
++        // The IANA "Extended DNS Error Codes" registry (RFC 8914 and later).
+         let code = match code {
++            0 => Self::Other,
+             1 => Self::UnsupportedDnskeyAlgorithm,
++            2 => Self::UnsupportedDsDigestType,
++            3 => Self::StaleAnswer,
++            4 => Self::ForgedAnswer,
++            5 => Self::DnssecIndeterminate,
+             6 => Self::DnssecBogus,
++            7 => Self::SignatureExpired,
++            8 => Self::SignatureNotYetValid,
+             9 => Self::DnskeyMissing,
+             10 => Self::RrsigsMissing,
++            11 => Self::NoZoneKeyBitSet,
+             12 => Self::NsecMissing,
++            13 => Self::CachedError,
++            14 => Self::NotReady,
++            15 => Self::Blocked,
++            16 => Self::Censored,
++            17 => Self::Filtered,
+             18 => Self::Prohibited,
++            19 => Self::StaleNxdomainAnswer,
++            20 => Self::NotAuthoritative,
++            21 => Self::NotSupported,
+             22 => Self::NoReachableAuthority,
+-            _ => todo!("EDE {code} has not yet been implemented"),
++            23 => Self::NetworkError,
++            24 => Self::InvalidData,
++            25 => Self::SignatureExpiredBeforeValid,
++            26 => Self::TooEarly,
++            27 => Self::UnsupportedNsec3IterationsValue,
++            28 => Self::UnableToConformToPolicy,
++            29 => Self::Synthesized,
++            _ => return Err(format!("unknown EDE code {code}").into()),
+         };
+ 
+         Ok(code)
+diff --git a/conformance/dns-test/src/container.rs b/conformance/dns-test/src/container.rs
+index e3a9b26..8a8da0d 100644
+--- a/conformance/dns-test/src/container.rs
++++ b/conformance/dns-test/src/container.rs
+@@ -40,6 +40,9 @@ pub enum Image {
+         repo: Repository<'static>,
+         transport: String,
+     },
++    Tdns {
++        repo: Repository<'static>,
++    },
+ }
+ 
+ impl Image {
+@@ -59,6 +62,7 @@ impl Image {
+             Self::Unbound => include_str!("docker/unbound.Dockerfile"),
+             Self::EdeDotCom => include_str!("docker/ede-dot-com/Dockerfile"),
+             Self::TestServer { .. } => include_str!("docker/test-server.Dockerfile"),
++            Self::Tdns { .. } => include_str!("docker/tdns.Dockerfile"),
+         }
+     }
+ 
+@@ -98,6 +102,11 @@ impl Image {
+                 static TESTSERVER_ONCE: Once = Once::new();
+                 &TESTSERVER_ONCE
+             }
++
++            Self::Tdns { .. } => {
++                static TDNS_ONCE: Once = Once::new();
++                &TDNS_ONCE
++            }
+         }
+     }
+ }
+@@ -126,6 +135,7 @@ impl From<Implementation> for Image {
+                 repo,
+                 transport,
+             },
++            Implementation::Tdns { repo } => Self::Tdns { repo },
+         }
+     }
+ }
+@@ -142,6 +152,7 @@ impl fmt::Display for Image {
+             Self::Unbound => f.write_str("unbound"),
+             Self::EdeDotCom => f.write_str("ede-dot-com"),
+             Self::TestServer { .. } => f.write_str("test-server"),
++            Self::Tdns { .. } => f.write_str("tdns"),
+         }
+     }
+ }
+@@ -197,6 +208,7 @@ impl Container {
+                         Image::Unbound => "unbound",
+                         Image::EdeDotCom => "ede-dot-com",
+                         Image::TestServer { .. } => "test-server",
++                        Image::Tdns { .. } => "tdns",
+                     };
+ 
+                     command.arg(format!("--cache-from=type=gha,scope=${scope}"));
+@@ -237,7 +249,7 @@ impl Container {
+                     .expect("could not copy configure_parent.sh");
+                 }
+ 
+-                if let Image::TestServer { repo, .. } = image {
++                if let Image::TestServer { repo, .. } | Image::Tdns { repo } = image {
+                     let mut cp_r = Command::new("git");
+                     cp_r.args([
+                         "clone",
+@@ -408,6 +420,9 @@ impl Container {
+                 Implementation::Pdns => panic!("Pdns unsupported as name server"),
+                 Implementation::TestServer { .. } => "TEST SERVER STARTED",
+                 Implementation::Unbound if role == Role::Resolver => "start of service",
++                // tdns-imr logs this as it starts its UDP listener, after
++                // priming.
++                Implementation::Tdns { .. } => "serving addr=0.0.0.0:53 net=udp",
+                 Implementation::Unbound => "nsd started",
+             };
+ 
+diff --git a/conformance/dns-test/src/docker/tdns.Dockerfile b/conformance/dns-test/src/docker/tdns.Dockerfile
+new file mode 100644
+index 0000000..5db6583
+--- /dev/null
++++ b/conformance/dns-test/src/docker/tdns.Dockerfile
+@@ -0,0 +1,18 @@
++# `dns-test` invokes `docker build` from a temporary directory holding a
++# clone of the tdns repository in ./src (the repository named in
++# DNS_TEST_SUBJECT="tdns <repo>"; only committed changes are cloned).
++
++FROM golang:1.25-bookworm AS builder
++COPY ./src /usr/src/tdns
++WORKDIR /usr/src/tdns/cmdv2/imr
++# Without algs.list the build links only the algorithms every tdns binary
++# has, and needs no C libraries.
++RUN rm -f algs.list && make version && \
++    CGO_ENABLED=0 go build -o /usr/local/bin/tdns-imr .
++
++FROM debian:bookworm-slim
++# tshark is needed for packet captures.
++RUN apt-get update && \
++    apt-get install -y \
++    tshark
++COPY --from=builder /usr/local/bin/tdns-imr /usr/bin/
+diff --git a/conformance/dns-test/src/implementation.rs b/conformance/dns-test/src/implementation.rs
+index 8032a41..9530317 100644
+--- a/conformance/dns-test/src/implementation.rs
++++ b/conformance/dns-test/src/implementation.rs
+@@ -80,6 +80,11 @@ pub enum Implementation {
+         repo: Repository<'static>,
+         transport: String,
+     },
++    /// tdns-imr, the recursive resolver of the tdns project, built from `repo`.
++    /// Runs as a resolver or a forwarder, not as a name server.
++    Tdns {
++        repo: Repository<'static>,
++    },
+ }
+ 
+ impl Implementation {
+@@ -91,6 +96,7 @@ impl Implementation {
+             Self::Unbound => true,
+             Self::EdeDotCom => false, // does not support running a resolver
+             Self::TestServer { .. } => true,
++            Self::Tdns { .. } => true,
+         }
+     }
+ 
+@@ -143,6 +149,11 @@ impl Implementation {
+         matches!(self, Self::TestServer { .. })
+     }
+ 
++    #[must_use]
++    pub fn is_tdns(&self) -> bool {
++        matches!(self, Self::Tdns { .. })
++    }
++
+     #[must_use]
+     pub fn is_unbound(&self) -> bool {
+         matches!(self, Self::Unbound)
+@@ -204,6 +215,13 @@ impl Implementation {
+                     // TestServer instances don't have a config
+                     "".into()
+                 }
++
++                Self::Tdns { .. } => minijinja::render!(
++                    include_str!("templates/tdns-imr.resolver.yaml.jinja"),
++                    use_dnssec => use_dnssec,
++                    case_randomization => case_randomization,
++                    logfile => self.stderr_logfile(Role::Resolver),
++                ),
+             },
+ 
+             Config::NameServer {
+@@ -260,6 +278,8 @@ impl Implementation {
+                     // TestServer instances don't have a config
+                     "".into()
+                 }
++
++                Self::Tdns { .. } => panic!("tdns-imr does not run as a name server"),
+             },
+ 
+             Config::Forwarder {
+@@ -299,6 +319,13 @@ impl Implementation {
+                     // Does not support running a forwarder
+                     "".into()
+                 }
++
++                Self::Tdns { .. } => minijinja::render!(
++                    include_str!("templates/tdns-imr.forwarder.yaml.jinja"),
++                    resolver_ip => resolver_ip,
++                    use_dnssec => use_dnssec,
++                    logfile => self.stderr_logfile(Role::Forwarder),
++                ),
+             },
+         }
+     }
+@@ -322,10 +349,26 @@ impl Implementation {
+             Self::EdeDotCom => Some("/etc/named.conf"),
+ 
+             Self::TestServer { .. } => None,
++
++            Self::Tdns { .. } => Some("/etc/tdns-imr.yaml"),
+         }
+     }
+ 
+     pub(crate) fn cmd_args(&self, role: Role) -> Vec<String> {
++        if let Self::Tdns { .. } = self {
++            // tdns-imr logs only to the file its config names, which is the
++            // stderr log file (see the templates); the process's own stdout
++            // and stderr, panics included, go to the stdout log file.
++            return vec![
++                "sh".into(),
++                "-c".into(),
++                format!(
++                    "GODEBUG=rsa1024min=0 tdns-imr --config /etc/tdns-imr.yaml >{} 2>&1",
++                    self.stdout_logfile(role)
++                ),
++            ];
++        }
++
+         let base = match self {
+             Self::Bind | Self::EdeDotCom => "named -g -d5",
+             Self::Hickory { .. } => "hickory-dns -d",
+@@ -346,6 +389,7 @@ impl Implementation {
+                 "test-server --transport {transport} {handler} {}",
+                 handler_args.join(" ")
+             )[..],
++            Self::Tdns { .. } => unreachable!("handled above"),
+         };
+ 
+         vec![
+@@ -383,6 +427,8 @@ impl Implementation {
+             },
+ 
+             Self::TestServer { .. } => "/tmp/test-server",
++
++            Self::Tdns { .. } => "/tmp/tdns-imr",
+         };
+ 
+         format!("{path}.{suffix}")
+diff --git a/conformance/dns-test/src/lib.rs b/conformance/dns-test/src/lib.rs
+index 8d6b933..24f78f5 100644
+--- a/conformance/dns-test/src/lib.rs
++++ b/conformance/dns-test/src/lib.rs
+@@ -134,6 +134,12 @@ fn parse_implementation(env_var: &str) -> Implementation {
+             return Implementation::Pdns;
+         }
+ 
++        if let Some(repo) = subject.strip_prefix("tdns ") {
++            return Implementation::Tdns {
++                repo: Repository(repo.trim().to_string()),
++            };
++        }
++
+         if subject.starts_with("hickory ") {
+             let tokens = subject.split_ascii_whitespace().collect::<Vec<_>>();
+             let Ok([_, url, crypto_provider]) = <[&str; 3]>::try_from(tokens) else {
+diff --git a/conformance/dns-test/src/resolver.rs b/conformance/dns-test/src/resolver.rs
+index 1b88dd2..49ea9b2 100644
+--- a/conformance/dns-test/src/resolver.rs
++++ b/conformance/dns-test/src/resolver.rs
+@@ -50,7 +50,10 @@ impl Resolver {
+ 
+     /// Returns the logs collected so far
+     pub fn logs(&self) -> Result<String, Error> {
+-        if self.implementation.is_hickory() || self.implementation.is_test_server() {
++        if self.implementation.is_hickory()
++            || self.implementation.is_test_server()
++            || self.implementation.is_tdns()
++        {
+             Ok(format!(
+                 "STDOUT:\n{}\nSTDERR:\n{}",
+                 self.stdout()?,
+diff --git a/conformance/dns-test/src/templates/tdns-imr.forwarder.yaml.jinja b/conformance/dns-test/src/templates/tdns-imr.forwarder.yaml.jinja
+new file mode 100644
+index 0000000..2e958d8
+--- /dev/null
++++ b/conformance/dns-test/src/templates/tdns-imr.forwarder.yaml.jinja
+@@ -0,0 +1,28 @@
++# tdns-imr as dns-test's forwarder: everything goes to the resolver at
++# {{ resolver_ip }}. Answers are validated locally (trust-ad is off).
++listeners:
++   addresses:  [ "0.0.0.0:53" ]
++   transports: [ do53 ]
++
++imrengine:
++{% if use_dnssec %}
++   trust-anchor-file: /etc/trusted-key.key
++{% endif %}
++   outbound-address-families: [ ipv4 ]
++   options: [ "use-transport-signals:false" ]
++   tuning:
++      nsec3-max-iterations: 150
++   forward:
++      - zone: .
++        upstreams:
++           - addr: {{ resolver_ip }}
++
++apiserver:
++   apikey: "dns-test"
++
++log:
++   file:  "{{ logfile }}"
++   level: debug
++   subsystems:
++      engine: debug
++      dns:    debug
+diff --git a/conformance/dns-test/src/templates/tdns-imr.resolver.yaml.jinja b/conformance/dns-test/src/templates/tdns-imr.resolver.yaml.jinja
+new file mode 100644
+index 0000000..384e86d
+--- /dev/null
++++ b/conformance/dns-test/src/templates/tdns-imr.resolver.yaml.jinja
+@@ -0,0 +1,35 @@
++# tdns-imr as dns-test's recursive resolver.
++listeners:
++   addresses:  [ "0.0.0.0:53" ]
++   transports: [ do53 ]
++
++imrengine:
++   # Written by dns-test: ". NS <root ns>" and the root server's A record.
++   root-hints: /etc/root.hints
++{% if use_dnssec %}
++   # One DNSKEY per line.
++   trust-anchor-file: /etc/trusted-key.key
++{% endif %}
++   # dns-test's networks are IPv4 only.
++   outbound-address-families: [ ipv4 ]
++   # Keeps the experimental transport-signal option off outgoing queries.
++   options: [ "use-transport-signals:false" ]
++   # tdns-imr has no switch for 0x20 case randomization of outgoing queries;
++   # case_randomization={{ case_randomization }} is not acted on.
++   tuning:
++      # As in dns-test's Unbound resolver config.
++      cache-max-ttl: 60
++      # Some tests sign with RFC 5155's example zone, which uses 12 NSEC3
++      # iterations: 150 instead of the default 10, so their proofs are judged
++      # (as in tests/deckard in the tdns repository).
++      nsec3-max-iterations: 150
++
++apiserver:
++   apikey: "dns-test"
++
++log:
++   file:  "{{ logfile }}"
++   level: debug
++   subsystems:
++      engine: debug
++      dns:    debug

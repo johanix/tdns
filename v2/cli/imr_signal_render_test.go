@@ -33,7 +33,7 @@ func TestSignalRenderingSplitsUDPAndTCP(t *testing.T) {
 	}
 	s := cache.NewAuthServer("ns.example.")
 	s.SetTransportWeights(w)
-	if got, want := formatTransportWeights(s), "[dot:30 udp:100 tcp:20]"; got != want {
+	if got, want := formatTransportWeights(s.Signal()), "[dot:30 udp:100 tcp:20]"; got != want {
 		t.Errorf("formatTransportWeights = %q, want %q", got, want)
 	}
 }

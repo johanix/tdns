@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // A SensitiveString is redacted in JSON as it is in logs: anything that sends a
@@ -36,15 +39,19 @@ func TestSensitiveStringMarshalJSON(t *testing.T) {
 	}
 }
 
-// `config status` is what used to hand the key out: the reply carries the whole
-// apiserver: block. Drive the real handler and look at the bytes it writes.
-func TestConfigStatusDoesNotReturnTheApiKey(t *testing.T) {
+// `config status` carries the whole apiserver: block; an API key in a config
+// written before keys went is not decoded at all, so it cannot be in the
+// reply. Drive the real handler and look at the bytes it writes.
+func TestConfigStatusCarriesNoApiKey(t *testing.T) {
 	const secret = "s3cret-api-key-value"
+	var raw map[string]interface{}
+	if err := yaml.Unmarshal([]byte("apiserver:\n   addresses: [ 127.0.0.1:8989 ]\n   apikey: "+secret+"\n"), &raw); err != nil {
+		t.Fatal(err)
+	}
 	conf := &Config{}
-	conf.ApiServer.Addresses = []string{"127.0.0.1:8989"}
-	conf.ApiServer.ApiKey = secret
-	conf.ApiServer.Server.ApiKey = secret + "-server"
-	conf.ApiServer.Agent.ApiKey = secret + "-agent"
+	if err := decodeConfigMap(raw, conf, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	body, _ := json.Marshal(ConfigPost{Command: "status"})
 	rec := httptest.NewRecorder()
@@ -60,10 +67,25 @@ func TestConfigStatusDoesNotReturnTheApiKey(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.ApiServer.ApiKey.Value() == "" {
-		t.Error("the reply should still say that a key is set")
-	}
 	if len(resp.ApiServer.Addresses) != 1 {
 		t.Errorf("addresses lost: %+v", resp.ApiServer)
+	}
+}
+
+// `config status` says which config file the daemon runs, absolute: a client
+// editing the daemon's files checks that it reaches the daemon it edits.
+func TestConfigStatusNamesTheConfigFile(t *testing.T) {
+	conf := &Config{}
+	conf.Internal.CfgFile = "tdns-auth.yaml" // relative, as from the command line
+	body, _ := json.Marshal(ConfigPost{Command: "status"})
+	rec := httptest.NewRecorder()
+	APIconfig(conf)(rec, httptest.NewRequest(http.MethodPost, "/api/v1/config", bytes.NewReader(body)))
+	var resp ConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := filepath.Abs("tdns-auth.yaml")
+	if resp.ConfigFile != want {
+		t.Errorf("ConfigFile %q, want %q", resp.ConfigFile, want)
 	}
 }

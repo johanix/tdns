@@ -158,10 +158,10 @@ func TestDiscoveryTracker_NilSafe(t *testing.T) {
 	}
 }
 
-// Pending hands out a channel only while an attempt is in progress, and
-// every way the attempt can end closes it: a caller waiting on it must never
-// be left waiting on an attempt that is already over.
-func TestDiscoveryTracker_PendingClosesWhenTheAttemptEnds(t *testing.T) {
+// An attempt is in progress from Begin until it ends, and every way it can
+// end closes the channel Ended handed out before: a caller waiting on it must
+// never be left waiting on an attempt that is already over.
+func TestDiscoveryTracker_EndedClosesWhenTheAttemptEnds(t *testing.T) {
 	owner := "a.example."
 	for name, end := range map[string]func(d *DiscoveryTracker){
 		"succeed": func(d *DiscoveryTracker) { d.Succeed(owner) },
@@ -169,14 +169,14 @@ func TestDiscoveryTracker_PendingClosesWhenTheAttemptEnds(t *testing.T) {
 		"reset":   func(d *DiscoveryTracker) { d.Reset(owner) },
 	} {
 		d := NewDiscoveryTracker(time.Second, 3)
-		if ch := d.Pending(owner); ch != nil {
-			t.Errorf("%s: Pending before any Begin returned a channel", name)
+		if d.InProgress(owner) {
+			t.Errorf("%s: in progress before any Begin", name)
 		}
 		d.Begin(owner)
-		ch := d.Pending(owner)
-		if ch == nil {
-			t.Fatalf("%s: Pending during an attempt returned nil", name)
+		if !d.InProgress(owner) {
+			t.Fatalf("%s: not in progress during an attempt", name)
 		}
+		ch := d.Ended()
 		select {
 		case <-ch:
 			t.Fatalf("%s: channel closed before the attempt ended", name)
@@ -188,19 +188,19 @@ func TestDiscoveryTracker_PendingClosesWhenTheAttemptEnds(t *testing.T) {
 		default:
 			t.Errorf("%s: channel still open after the attempt ended", name)
 		}
-		if ch := d.Pending(owner); ch != nil {
-			t.Errorf("%s: Pending after the attempt ended returned a channel", name)
+		if d.InProgress(owner) {
+			t.Errorf("%s: still in progress after the attempt ended", name)
 		}
 	}
 }
 
-// A retry after a failure is a new attempt with a channel of its own; the
-// one closed by the failure stays closed.
-func TestDiscoveryTracker_PendingIsPerAttempt(t *testing.T) {
+// A retry after a failure is a new attempt: a channel taken during it stays
+// open until the retry ends, though the failure closed the one taken before.
+func TestDiscoveryTracker_EndedIsPerEnd(t *testing.T) {
 	owner := "a.example."
 	d := NewDiscoveryTracker(time.Millisecond, 3)
 	d.Begin(owner)
-	first := d.Pending(owner)
+	first := d.Ended()
 	d.Fail(owner, errors.New("boom"))
 	d.mu.Lock()
 	d.states[owner].NextAttemptAt = time.Now().Add(-time.Second)
@@ -208,10 +208,7 @@ func TestDiscoveryTracker_PendingIsPerAttempt(t *testing.T) {
 	if !d.Begin(owner) {
 		t.Fatal("Begin after the cooldown should return true")
 	}
-	second := d.Pending(owner)
-	if second == nil {
-		t.Fatal("Pending during the retry returned nil")
-	}
+	second := d.Ended()
 	select {
 	case <-second:
 		t.Error("the retry's channel is already closed")
@@ -221,5 +218,11 @@ func TestDiscoveryTracker_PendingIsPerAttempt(t *testing.T) {
 	case <-first:
 	default:
 		t.Error("the failed attempt's channel is open again")
+	}
+	d.Succeed(owner)
+	select {
+	case <-second:
+	default:
+		t.Error("the retry's end did not close its channel")
 	}
 }

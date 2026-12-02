@@ -68,8 +68,8 @@ func LoadRawConfigMap(file string) (map[string]interface{}, []string, error) {
 }
 
 // decodeConfigFile turns a config FILE into a Config exactly as the daemon
-// does: include processing, transfer-alias normalisation, the apiserver.usetls
-// default, then a STRICT mapstructure decode.
+// does: include processing, transfer-alias normalisation, then a STRICT
+// mapstructure decode.
 //
 // Shared by ParseConfig and ValidateConfig so that `config check` cannot pass a
 // file the daemon would refuse to start on. The checker used to decode through
@@ -91,6 +91,12 @@ func decodeConfigFile(cfgfile string, conf *Config) (mapstructure.Metadata, []st
 	if err := decodeConfigMap(configMap, conf, &md); err != nil {
 		return md, includedFiles, aliasConflicts, err
 	}
+	// As ParseConfig does: the socket a daemon on this file serves, its
+	// access file, and its API certificate (only looked for here, never
+	// written).
+	conf.ApiServer.Socket = ApiSocketPath(conf.ApiServer.Socket, cfgfile)
+	conf.ApiServer.AccessFile = ApiAccessFilePath(conf.ApiServer.AccessFile, cfgfile)
+	conf.ApiServer.applyCertDefaults(cfgfile, false)
 	return md, includedFiles, aliasConflicts, nil
 }
 
@@ -123,12 +129,71 @@ func rejectMovedConfigKeys(configMap map[string]interface{}) error {
 	return fmt.Errorf("config uses pre-#446 schema keys:\n  - %s", strings.Join(errs, "\n  - "))
 }
 
+// rejectStubAlpn refuses a stub server that still has alpn:, given the
+// imrengine: block as read. The key listed the transports to ask the server
+// over, before transport: gave them with weights. The field is gone, and the
+// full decode only warns about an unknown key: the server would be asked over
+// do53 alone, a DoT stub in clear text, without a word. So it is a hard error,
+// on every path that decodes the block (decodeConfigMap and
+// reloadImrEngineFromFile). Keys match as the decoder matches them, case
+// ignored.
+//
+// The error says how to write the list as transport:, each transport at
+// weight 100, as alpn: gave them, and what that does not change: Do53 stays
+// the last resort after the transports given (candidateTransports appends
+// it), as it was with alpn:. No transport: value takes it out, udp:0 and
+// tcp:0 included; only a query that asks for strict privacy goes without
+// it.
+func rejectStubAlpn(imrRaw interface{}) error {
+	var errs []error
+	stubs, _ := foldLookup(imrRaw, "stubs")
+	stubList, _ := stubs.([]interface{})
+	for _, stub := range stubList {
+		zone, _ := foldLookup(stub, "zone")
+		servers, _ := foldLookup(stub, "servers")
+		serverList, _ := servers.([]interface{})
+		for _, server := range serverList {
+			if _, ok := foldLookup(server, "alpn"); !ok {
+				continue
+			}
+			name, _ := foldLookup(server, "name")
+			errs = append(errs, fmt.Errorf(`imrengine.stubs: zone %v, server %v: alpn: is no longer supported; give each transport it lists weight 100 in transport:, e.g. transport: "dot:100" for alpn: [ dot ]; as with alpn:, Do53 stays the last resort when the transports given fail, whatever transport: says, except for a query that asks for strict privacy (the PRIVACY EDNS(0) option)`,
+				zone, name))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// foldLookup is m's value for key when m is a map read from the config file:
+// the exact key, else one that differs only in case, as mapstructure matches
+// a key to a field.
+func foldLookup(m interface{}, key string) (interface{}, bool) {
+	mm, ok := m.(map[string]interface{})
+	if !ok {
+		return nil, false
+	}
+	if v, ok := mm[key]; ok {
+		return v, true
+	}
+	for k, v := range mm {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
 // decodeConfigMap is the decode half alone, for callers that already hold a
 // settings map. Same strictness, same hooks, same tag: a divergence here is a
 // checker that disagrees with the daemon.
 func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstructure.Metadata) error {
 	if err := rejectMovedConfigKeys(configMap); err != nil {
 		return err
+	}
+	if imrRaw, ok := foldLookup(configMap, "imrengine"); ok {
+		if err := rejectStubAlpn(imrRaw); err != nil {
+			return err
+		}
 	}
 	decoderConfig := &mapstructure.DecoderConfig{
 		TagName: "yaml",
@@ -163,14 +228,6 @@ func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstru
 		return fmt.Errorf("error creating decoder: %v", derr)
 	}
 
-	// apiserver.usetls defaults to true, applied to the raw map so an absent
-	// key and an explicit `usetls: true` decode identically.
-	if apiserverMap, ok := configMap["apiserver"].(map[string]interface{}); ok {
-		if _, explicitlySet := apiserverMap["usetls"]; !explicitlySet {
-			apiserverMap["usetls"] = true
-		}
-	}
-
 	// Reset raw fields that derive an internal default when omitted, so a
 	// reload after the operator removes the YAML key reverts to the default
 	// instead of preserving the previously-decoded value (mapstructure leaves
@@ -179,6 +236,13 @@ func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstru
 	// service.transport as a whole: a signal, or a key of ports, that the new
 	// file removes would otherwise stay published.
 	conf.Service.Transport = TransportConf{}
+	// apiserver: as a whole, for the same reason: an access-file: or socket:
+	// line the operator took out would otherwise stay set, so a reload
+	// would go on enforcing an access file the config no longer names, and
+	// say "reloaded". What
+	// the running listeners use was fixed when they started (APIdispatcher);
+	// a reload that changes it says so (apiListenerReloadNote).
+	conf.ApiServer = ApiServerConf{}
 
 	if derr := decoder.Decode(configMap); derr != nil {
 		return fmt.Errorf("error decoding config: %v", derr)
@@ -340,6 +404,10 @@ type deprecatedConfigKey struct {
 	exact  bool
 	advice string
 	key    string // populated per-occurrence by classifyUnusedConfigKeys (the actual offending path)
+	// warn: the key is dead but harmless (nothing breaks without it), so it
+	// is logged as a warning, not an error, and log sweeps for ERROR stay
+	// clean on configs that old and new binaries share.
+	warn bool
 }
 
 // deprecatedConfigKeys is the registry of config keys removed or moved by
@@ -361,6 +429,18 @@ type deprecatedConfigKey struct {
 // Keep advice concrete: name the new location and, ideally, the change date
 // or doc so an operator can find the migration.
 var deprecatedConfigKeys = append([]deprecatedConfigKey{
+	// The client counters' cap is one tuning knob in both engines (tdns#1228).
+	// Warn, not error: the daemon runs as configured otherwise, with the
+	// default cap, and the line only needs deleting.
+	{match: "imrengine.client-stats.max-clients", exact: true, warn: true,
+		advice: "imrengine.client-stats.max-clients is no longer read: the cap is imrengine.tuning.client-stats-slots, default 128, the same knob as authengine.tuning.client-stats-slots. The old value is not carried over: set the new key if 128 is not what you want, and delete this line"},
+	// API keys and the plaintext TCP API are gone (2026-11-27): the TCP API
+	// is TLS 1.3, and clients authenticate with a certificate pinned in the
+	// access file.
+	{match: "apiserver.apikey", exact: true, warn: true,
+		advice: "apiserver.apikey is no longer used: API keys are gone, and clients authenticate with a certificate in the access file. Delete the line"},
+	{match: "apiserver.usetls", exact: true, warn: true,
+		advice: "apiserver.usetls is no longer used: the TCP API is always TLS 1.3. Delete the line"},
 	// Config restructure 2026-06-16 (per-role KSK/ZSK algorithms + nesting):
 	// the DNSSEC config moved under a single top-level `dnssec:` block.
 	{match: "dnssecpolicies", exact: true,
@@ -557,7 +637,7 @@ func classifyUnusedConfigKeys(unused []string) (deprecated []deprecatedConfigKey
 		if hit != nil {
 			// Carry the actual key in a per-occurrence copy so the log line
 			// names the offending path, not just the pattern.
-			deprecated = append(deprecated, deprecatedConfigKey{key: key, advice: hit.advice})
+			deprecated = append(deprecated, deprecatedConfigKey{key: key, advice: hit.advice, warn: hit.warn})
 		} else {
 			unknown = append(unknown, key)
 		}
@@ -594,6 +674,16 @@ func (conf *Config) ParseConfig(reload bool) error {
 	if err := decodeConfigMap(configMap, conf, &md); err != nil {
 		return err
 	}
+	// The local admin socket: apiserver.socket, none for no socket, or by
+	// default one named after this config file (ApiSocketPath).
+	conf.ApiServer.Socket = ApiSocketPath(conf.ApiServer.Socket, cfgfile)
+	// The access file: always on, at apiserver.access-file or by default
+	// next to the config file (ApiAccessFilePath).
+	conf.ApiServer.AccessFile = ApiAccessFilePath(conf.ApiServer.AccessFile, cfgfile)
+	// The API certificate: certfile/keyfile, or the config file's default
+	// pair, written self-signed at the daemon's first start (not on a
+	// reload: the running listeners keep the key they started with).
+	conf.ApiServer.applyCertDefaults(cfgfile, !reload)
 
 	// peers: block — validate/normalize definitions; a broken peer does not
 	// abort (zones referencing it are quarantined at expansion in ParseZones).
@@ -629,7 +719,14 @@ func (conf *Config) ParseConfig(reload bool) error {
 		return err
 	}
 
-	if err := conf.Imr.ClientStats.Validate(); err != nil {
+	if err := conf.Imr.Tuning.ValidateClientStatsSlots(); err != nil {
+		return err
+	}
+	// imrengine.ddr.target-name: refused at load, as NewImr refuses it.
+	if err := conf.Imr.DDR.Validate(); err != nil {
+		return err
+	}
+	if err := conf.AuthEngine.Tuning.Validate(); err != nil {
 		return err
 	}
 
@@ -643,6 +740,10 @@ func (conf *Config) ParseConfig(reload bool) error {
 		// its own rather than being buried in the generic list.
 		deprecated, unknown := classifyUnusedConfigKeys(md.Unused)
 		for _, d := range deprecated {
+			if d.warn {
+				lgConfig.Warn("obsolete config key ignored — "+d.advice, "key", d.key)
+				continue
+			}
 			lgConfig.Error("deprecated config key (config lags the code) — "+d.advice,
 				"key", d.key)
 		}
@@ -769,6 +870,7 @@ func (conf *Config) ParseConfig(reload bool) error {
 				lg.Warn("authengine option debug-do53-queries-refused changed; it takes effect at the next restart",
 					"configured", want, "running", conf.Internal.do53QueriesRefused.Load())
 			}
+			warnAuthClientStatsChanged(conf)
 		}
 	}
 
@@ -1696,9 +1798,14 @@ func (conf *Config) ParseZones(ctx context.Context, reload bool) ([]string, []st
 		// Likewise whether the resolver's source for the zone changes: what it
 		// holds about the zone came from the source it no longer uses.
 		sourceChanged := zdp.Options[OptModifiedDownstream] != newOpts[OptModifiedDownstream]
+		// Before the swap: a tdns-agent zone whose origination this reload
+		// ends must not keep serving what it wrote itself. The refresher
+		// queued below finds the new options already in place.
+		wasOriginating := zoneMayOriginateContent(zdp)
 		// An option the daemon set by itself is not in the file; a reload
 		// must not take it away (SetRuntimeOption).
 		zdp.Options = zdp.withRuntimeOptionsLocked(newOpts)
+		zdp.markRelayCopyIfOriginationEnded(wasOriginating)
 		zdp.publishCadence = publishCadence
 		zdp.ixfrChainMaxBytes = zconf.IxfrChainMaxBytes
 		retries, retryInterval := zoneNotifyRetrySettings(zname, zconf)
@@ -2005,7 +2112,8 @@ func activateUpdatePolicy(zconf *ZoneConf, options map[ZoneOption]bool) (UpdateP
 		return UpdatePolicy{}, fmt.Errorf("allow-child-updates requires delegationbackend to be configured (e.g. 'delegationbackend: direct')")
 	}
 
-	// Conflict resolution: exactly one of the two is always set on the zone.
+	// Conflict resolution: on a zone that may originate content, exactly one of
+	// the two is always set.
 	//
 	// Setting both is a contradiction, not a preference order, so it is a hard
 	// config error rather than a silent pick.
@@ -2017,12 +2125,30 @@ func activateUpdatePolicy(zconf *ZoneConf, options map[ZoneOption]bool) (UpdateP
 	// Setting it once means the merge faces a question with two answers rather
 	// than three, and `zone status` reports what the zone actually runs under
 	// instead of a blank the operator has to interpret.
+	//
+	// Not on a secondary that makes no changes of its own (optionsChangeTheZone:
+	// a tdns-auth secondary that may not originate content, or a tdns-agent
+	// secondary with no origination option, multi-provider or not). The policy
+	// decides a contest between the zone file and the journal of THIS server's
+	// changes, and such a secondary makes none: it serves what upstream sent.
+	// Giving it db-wins made `zone list` show a mirror as having a policy for
+	// edits it cannot have, and persisted the option into its config. Only a zone
+	// known to be a secondary is treated so; an unset type keeps the default.
+	// on-conflict-zonefile-wins on a tdns-auth secondary has already been
+	// stripped, with a warning, by normalizeOptionsForRole, which runs first.
 	if options[OptOnConflictDBWins] && options[OptOnConflictZonefileWins] {
 		return UpdatePolicy{}, fmt.Errorf(
 			"zone options on-conflict-db-wins and on-conflict-zonefile-wins are mutually exclusive;" +
 				" set one or neither (neither means on-conflict-db-wins)")
 	}
-	if !options[OptOnConflictZonefileWins] {
+	ztype := Primary
+	if strings.EqualFold(zconf.Type, "secondary") {
+		ztype = Secondary
+	}
+	switch {
+	case !optionsChangeTheZone(Globals.App.Type, ztype, options):
+		delete(options, OptOnConflictDBWins)
+	case !options[OptOnConflictZonefileWins]:
 		options[OptOnConflictDBWins] = true
 	}
 
@@ -2529,6 +2655,14 @@ func (conf *Config) reloadImrEngineFromFile() (*ImrEngineConf, error) {
 		// zones when the caller commits it.
 		return &ImrEngineConf{}, nil
 	}
+	// Before the decode, which would refuse a stub's alpn: too, as an unknown
+	// key, without naming what replaces it.
+	if err := rejectStubAlpn(raw); err != nil {
+		return nil, err
+	}
+
+	// A key the start ignored with a migration message is ignored here too.
+	dropDeprecatedImrEngineKeys(raw)
 
 	// Decode the block into the REAL ImrEngineConf, with ErrorUnused, rather
 	// than into a two-field partial. A partial ignores every key it does not
@@ -2557,8 +2691,56 @@ func (conf *Config) reloadImrEngineFromFile() (*ImrEngineConf, error) {
 	if err := decoder.Decode(raw); err != nil {
 		return nil, fmt.Errorf("error decoding imrengine config: %v", err)
 	}
+	// ParseConfig refuses these at start and on a full reload; the
+	// zone-reload path reaches the block only through here.
+	if err := block.Tuning.ValidateClientStatsSlots(); err != nil {
+		return nil, err
+	}
 
 	return &block, nil
+}
+
+// dropDeprecatedImrEngineKeys removes from a raw imrengine: block the keys
+// deprecatedConfigKeys names exactly, logging each as ParseConfig does at
+// start. The start ignores such a key with that message; the strict decode in
+// reloadImrEngineFromFile would instead refuse every reload until the line was
+// removed.
+func dropDeprecatedImrEngineKeys(raw interface{}) {
+	for _, d := range deprecatedConfigKeys {
+		path, ok := strings.CutPrefix(strings.ToLower(d.match), "imrengine.")
+		if !d.exact || !ok || !deleteConfigPath(raw, strings.Split(path, ".")) {
+			continue
+		}
+		if d.warn {
+			lgConfig.Warn("obsolete config key ignored — "+d.advice, "key", d.match)
+		} else {
+			lgConfig.Error("deprecated config key (config lags the code) — "+d.advice, "key", d.match)
+		}
+	}
+}
+
+// deleteConfigPath deletes the key at path from a raw config map, reporting
+// whether it was there. Keys are matched without regard to case, as
+// classifyUnusedConfigKeys matches them at start: the map keeps the file's
+// spelling.
+func deleteConfigPath(node interface{}, path []string) bool {
+	m, ok := node.(map[string]interface{})
+	if !ok || len(path) == 0 {
+		return false
+	}
+	for k, v := range m {
+		if !strings.EqualFold(k, path[0]) {
+			continue
+		}
+		if len(path) == 1 {
+			delete(m, k)
+			return true
+		}
+		if deleteConfigPath(v, path[1:]) {
+			return true
+		}
+	}
+	return false
 }
 
 // reloadTsigKeysFromFile re-reads the config file and decodes just the keys:
