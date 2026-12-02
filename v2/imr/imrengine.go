@@ -1970,46 +1970,56 @@ func (imr *Imr) validateNSRRsetForAnchor(ctx context.Context, anchorName string,
 		imr.lgImr().Warn("trust anchor zone name is a CNAME, its NS RRset not validated", "zone", anchorName, "owner", nsRRset.Name)
 		return
 	}
-	// Check if the NS RRset is already validated in cache (from IterativeDNSQuery)
+	imr.validateAndCacheNSRRset(ctx, anchorName, nsRRset)
+}
+
+// validateAndCacheNSRRset validates nsRRset, the NS RRset of anchorName just
+// fetched (validateNSRRsetForAnchor), and caches it Secure, as
+// validateAndCacheDNSKEYRRset does the zone's DNSKEY RRset. The entry the
+// fetch cached is taken as it is only while it still holds nsRRset
+// (HoldsRRset): Secure, it needs nothing more. Another lookup may have cached
+// other NS records there between the fetch and this check, and once nsRRset
+// validated that entry was marked Secure, whatever records it held: they were
+// served with AD although nothing had validated them. An entry that holds
+// other records is replaced by nsRRset once nsRRset validates. The new entry
+// is an answer, as the fetch cached it (handleAnswer): the records come from
+// the network, not the configuration, and cache-max-ttl bounds them, which a
+// priming entry escaped.
+func (imr *Imr) validateAndCacheNSRRset(ctx context.Context, anchorName string, nsRRset *core.RRset) {
 	nsCrr := imr.Cache.Get(anchorName, dns.TypeNS)
-	var nsVstate cache.ValidationState
-	if nsCrr != nil && nsCrr.State == cache.ValidationStateSecure {
-		// Already validated, use the cached state
+	holds := imr.Cache.HoldsRRset(nsCrr, nsRRset)
+	if holds && nsCrr.State == cache.ValidationStateSecure {
 		imr.lgImr().Debug("NS RRset already validated in cache", "zone", anchorName)
-		// nsVstate not needed here as we're using cached state
-	} else {
-		// Not validated yet, validate it now
-		nsVstate, err = imr.Cache.ValidateRRset(ctx, nsRRset)
-		if err != nil {
-			imr.lgImr().Warn("failed to validate NS RRset for trust anchor zone", "zone", anchorName, "err", err)
-			return
-		}
-		if nsVstate != cache.ValidationStateSecure {
-			imr.lgImr().Warn("NS RRset failed to validate for trust anchor zone", "zone", anchorName, "vstate", cache.ValidationStateToString[nsVstate])
-			return
-		}
-		// Update cached NS RRset with validated state
-		if nsCrr == nil {
-			// Create new cached RRset if it doesn't exist (shouldn't happen, but be safe)
-			minTTL := cache.GetMinTTL(nsRRset.RRs)
-			if minTTL <= 0 {
-				minTTL = 86400 * time.Second
-			}
-			nsCrr = &cache.CachedRRset{
-				Name:       anchorName,
-				RRtype:     dns.TypeNS,
-				Rcode:      uint8(dns.RcodeSuccess),
-				RRset:      nsRRset,
-				Context:    cache.ContextPriming,
-				State:      nsVstate,
-				Expiration: cache.Now().Add(minTTL),
-			}
-		} else {
-			// Update existing cached RRset
-			nsCrr.State = nsVstate
-		}
-		imr.Cache.Set(anchorName, dns.TypeNS, nsCrr)
+		return
 	}
+	nsVstate, err := imr.Cache.ValidateRRset(ctx, nsRRset)
+	if err != nil {
+		imr.lgImr().Warn("failed to validate NS RRset for trust anchor zone", "zone", anchorName, "err", err)
+		return
+	}
+	if nsVstate != cache.ValidationStateSecure {
+		imr.lgImr().Warn("NS RRset failed to validate for trust anchor zone", "zone", anchorName, "vstate", cache.ValidationStateToString[nsVstate])
+		return
+	}
+	if !holds {
+		// Nothing cached, or an entry of other records.
+		minTTL := cache.GetMinTTL(nsRRset.RRs)
+		if minTTL <= 0 {
+			minTTL = 86400 * time.Second
+		}
+		nsCrr = &cache.CachedRRset{
+			Name:       anchorName,
+			RRtype:     dns.TypeNS,
+			Rcode:      uint8(dns.RcodeSuccess),
+			RRset:      nsRRset,
+			Context:    cache.ContextAnswer,
+			State:      nsVstate,
+			Expiration: cache.Now().Add(minTTL),
+		}
+	} else {
+		nsCrr.State = nsVstate
+	}
+	imr.Cache.Set(anchorName, dns.TypeNS, nsCrr)
 }
 
 // fetchAnchorKeys fetches the DNSKEY RRset of an anchor zone, from the servers

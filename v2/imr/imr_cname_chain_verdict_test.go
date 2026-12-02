@@ -11,6 +11,7 @@ import (
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -367,5 +368,64 @@ func TestTrustAnchorNSRRsetIsNotTheOneAtTheEndOfACNAMEChain(t *testing.T) {
 	if e := imr.Cache.Peek(anchor, dns.TypeNS); e != nil && e.State == cache.ValidationStateSecure {
 		t.Errorf("%s NS is cached Secure, owned by %s: the NS RRset at the end of the chain was taken for the anchor's",
 			anchor, e.RRset.Name)
+	}
+}
+
+// The anchor zone's NS RRset, once it validates, is cached Secure in an entry
+// that holds it. Another lookup may cache other NS records at the anchor's
+// name between the fetch and the check: the parent's delegation, unsigned, or
+// records nobody signed. That entry is replaced, not marked Secure, which
+// served its records with AD although nothing had validated them. The entry
+// that replaces it is an answer, as the fetch caches it, and not a priming
+// entry, which cache-max-ttl leaves out.
+func TestTrustAnchorNSRRsetIsCachedAsTheRRsetThatValidated(t *testing.T) {
+	anchor := sigChainZone
+	forged := &core.RRset{Name: anchor, Class: dns.ClassINET, RRtype: dns.TypeNS,
+		RRs: []dns.RR{mustRR(t, anchor+" 300 IN NS ns.attacker.invalid.")}}
+	for _, tc := range []struct {
+		name string
+		// other is the entry another lookup stores beside the fetch.
+		other func(fetched *core.RRset) *cache.CachedRRset
+	}{
+		{"the parent's delegation", func(fetched *core.RRset) *cache.CachedRRset {
+			unsigned := &core.RRset{Name: anchor, Class: dns.ClassINET, RRtype: dns.TypeNS, RRs: fetched.RRs}
+			return &cache.CachedRRset{RRset: unsigned, Context: cache.ContextReferral, State: cache.ValidationStateIndeterminate}
+		}},
+		{"other records", func(*core.RRset) *cache.CachedRRset {
+			return &cache.CachedRRset{RRset: forged, Context: cache.ContextAnswer, State: cache.ValidationStateIndeterminate}
+		}},
+		{"other records, Secure", func(*core.RRset) *cache.CachedRRset {
+			return &cache.CachedRRset{RRset: forged, Context: cache.ContextAnswer, State: cache.ValidationStateSecure}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr, _ := sigChainImr(t)
+			servers, ok := imr.Cache.ServerMap.Get(sigChainZone)
+			if !ok || len(servers) == 0 {
+				t.Fatalf("test setup: no stub servers for %s", sigChainZone)
+			}
+			fetched, _, _, _, err := imr.IterativeDNSQueryInZone(context.Background(), anchor, dns.TypeNS, servers, sigChainZone, true, edns0.PrivacyNone)
+			if err != nil || fetched == nil || len(fetched.RRs) == 0 || len(fetched.RRSIGs) == 0 {
+				t.Fatalf("test setup: %s NS fetched as %v, %v; want a signed RRset", anchor, fetched, err)
+			}
+			other := tc.other(fetched)
+			other.Name, other.RRtype, other.Rcode = anchor, dns.TypeNS, uint8(dns.RcodeSuccess)
+			other.Expiration = time.Now().Add(time.Hour)
+			imr.Cache.Set(anchor, dns.TypeNS, other)
+
+			imr.validateAndCacheNSRRset(context.Background(), anchor, fetched)
+			got := imr.Cache.Peek(anchor, dns.TypeNS)
+			if got == nil {
+				t.Fatalf("no %s NS entry is cached", anchor)
+			}
+			if holds := imr.Cache.HoldsRRset(got, fetched); !holds || got.State != cache.ValidationStateSecure {
+				t.Fatalf("the cached %s NS entry is %s and holds the RRset that validated: %v; want it to, Secure:\n%s",
+					anchor, cache.ValidationStateToString[got.State], holds, got.RRset.String(0))
+			}
+			if got.Context != cache.ContextAnswer {
+				t.Errorf("the cached %s NS entry's context is %s; want %s", anchor,
+					cache.CacheContextToString[got.Context], cache.CacheContextToString[cache.ContextAnswer])
+			}
+		})
 	}
 }
