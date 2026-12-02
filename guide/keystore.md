@@ -58,6 +58,10 @@ keys one at a time (`keystore <class> export`), but `bulk-export` reads the
 whole keystore in a single call that needs no prior knowledge of what is in
 there. That is not new authority, but it is a much shorter path.
 
+A read-write client certificate may list, add and delete TSIG keys, but it
+never reads a secret back and cannot overwrite a key. The roles are in
+[Network clients and roles](config-tdns-auth.md#network-clients-and-roles-the-access-file).
+
 ### Not the keystore: the truststore
 
 `tdns-cli auth truststore sig0` is a different store with a confusingly similar

@@ -87,7 +87,9 @@ for keys created here; config keys are managed via keys.tsig.`,
 	add.Flags().StringVar(&tsigAlgo, "algorithm", "hmac-sha256", "HMAC algorithm")
 	add.Flags().StringVar(&tsigSecretFile, "secret-file", "", "File containing the base64 TSIG secret; preferred over --secret")
 	add.Flags().StringVar(&tsigSecret, "secret", "", "Inline TSIG secret (base64). WARNING: visible in shell history / process list; prefer --secret-file")
-	add.Flags().StringVar(&tsigOwner, "owner", "api", "Owner label (default api)")
+	// No default sent: the daemon records "api". Naming an owner needs admin
+	// (the local socket), so a read-write certificate leaves it out.
+	add.Flags().StringVar(&tsigOwner, "owner", "", "Owner label (default api; naming one needs admin)")
 	add.Flags().BoolVar(&tsigForce, "force", false, "Overwrite on secret/algorithm conflict")
 	add.MarkFlagRequired("name")
 
@@ -100,7 +102,7 @@ for keys created here; config keys are managed via keys.tsig.`,
 	}
 	generate.Flags().StringVar(&tsigName, "name", "", "TSIG key name")
 	generate.Flags().StringVar(&tsigAlgo, "algorithm", "hmac-sha256", "HMAC algorithm")
-	generate.Flags().StringVar(&tsigOwner, "owner", "api", "Owner label (default api)")
+	generate.Flags().StringVar(&tsigOwner, "owner", "", "Owner label (default api)")
 	generate.MarkFlagRequired("name")
 
 	importCmd := &cobra.Command{
