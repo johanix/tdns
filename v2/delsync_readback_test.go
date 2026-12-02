@@ -3,6 +3,7 @@ package tdns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -44,8 +45,9 @@ type lateParent struct {
 	done    chan struct{}
 }
 
-// startLateParent serves UPDATE over TCP and queries over UDP on one address,
-// the way a parent does: the child sends the UPDATE and reads back with AuthQuery.
+// startLateParent serves UPDATE and queries over TCP and UDP on one address, the
+// way a parent does. Its UDP answers are cut to the size a real server's would
+// be, TC bit and all.
 func startLateParent(t *testing.T, mode parentMode, firstAnswerAfter time.Duration, ns ...string) *lateParent {
 	t.Helper()
 	p := &lateParent{mode: mode, firstAnswerAfter: firstAnswerAfter, done: make(chan struct{})}
@@ -105,10 +107,16 @@ func (p *lateParent) serve(w dns.ResponseWriter, r *dns.Msg) {
 	if r.Opcode != dns.OpcodeUpdate {
 		p.mu.Lock()
 		p.queries++
-		if len(r.Question) == 1 && r.Question[0].Qtype == dns.TypeNS {
-			m.Ns = append(m.Ns, p.ns...) // a referral, as a parent answers for a delegation
-		}
+		// A referral, as a parent answers for any name at or below a delegation.
+		m.Ns = append(m.Ns, p.ns...)
 		p.mu.Unlock()
+		if _, udp := w.RemoteAddr().(*net.UDPAddr); udp {
+			size := dns.MinMsgSize
+			if opt := r.IsEdns0(); opt != nil {
+				size = int(opt.UDPSize())
+			}
+			m.Truncate(size)
+		}
 		_ = w.WriteMsg(m)
 		return
 	}
@@ -364,4 +372,111 @@ func TestParentServesUpdate(t *testing.T) {
 			t.Errorf("%s: applied = %v (%s), err = %v, want %v", c.name, applied, detail, err, c.applied)
 		}
 	}
+}
+
+// bigDelegation is a delegation too large for a 512-byte UDP answer, with the
+// nameserver a test deletes last: what a truncated answer drops first.
+func bigDelegation() (ns []string, last string) {
+	for i := 0; i < 30; i++ {
+		ns = append(ns, fmt.Sprintf("ns%02d.a-long-nameserver-label-for-the-test.child.example.", i))
+	}
+	last = "tmp.example."
+	return append(ns, last), last
+}
+
+// A delegation that does not fit a UDP answer comes back from UDP without the
+// records that did not fit, and a record missing from the answer is not a
+// record the parent deleted. The read-back goes over TCP and sees all of it.
+func TestReadBackOfADelegationLargerThanAUDPAnswer(t *testing.T) {
+	ns, last := bigDelegation()
+
+	t.Run("a record the parent still holds is not taken for deleted", func(t *testing.T) {
+		p := startLateParent(t, parentHangs, 0, ns...)
+		applied, detail, err := readBackChild(p).parentServesUpdate(deleteNS(t, last).Ns)
+		if err != nil || applied {
+			t.Fatalf("applied = %v (%s), err = %v, want the delete not applied: the parent holds %s", applied, detail, err, last)
+		}
+	})
+
+	t.Run("a record the parent deleted is", func(t *testing.T) {
+		p := startLateParent(t, parentHangs, 0, ns[:len(ns)-1]...)
+		applied, detail, err := readBackChild(p).parentServesUpdate(deleteNS(t, last).Ns)
+		if err != nil || !applied {
+			t.Fatalf("applied = %v (%s), err = %v, want the delete applied", applied, detail, err)
+		}
+	})
+
+	t.Run("a replace is compared with the whole delegation", func(t *testing.T) {
+		p := startLateParent(t, parentHangs, 0, ns...)
+		var set []dns.RR
+		for _, s := range ns {
+			set = append(set, readbackNS(t, s))
+		}
+		m, err := CreateChildReplaceUpdate("example.", "child.example.", set, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applied, detail, err := readBackChild(p).parentServesUpdate(m.Ns)
+		if err != nil || !applied {
+			t.Fatalf("applied = %v (%s), err = %v, want the whole delegation seen", applied, detail, err)
+		}
+	})
+}
+
+// startNotTheParent serves an empty NOERROR to every query, with no AA bit and
+// no referral: what a nameserver that is not the parent's can answer.
+func startNotTheParent(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	pc, err := net.ListenPacket("udp", ln.Addr().String())
+	if err != nil {
+		ln.Close()
+		t.Fatalf("listen udp: %v", err)
+	}
+	h := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		_ = w.WriteMsg(m)
+	})
+	var started sync.WaitGroup
+	for _, srv := range []*dns.Server{
+		{Listener: ln, Net: "tcp", Handler: h},
+		{PacketConn: pc, Net: "udp", Handler: h},
+	} {
+		started.Add(1)
+		srv.NotifyStartedFunc = started.Done
+		go func() { _ = srv.ActivateAndServe() }()
+		t.Cleanup(func() { _ = srv.Shutdown() })
+	}
+	started.Wait()
+	return ln.Addr().String()
+}
+
+// An empty NOERROR with no AA bit and no referral says nothing about what the
+// parent serves. It must not confirm a delete, and a nameserver that gave one is
+// passed over for the next.
+func TestReadBackIgnoresAnAnswerThatIsNotTheParents(t *testing.T) {
+	notParent := startNotTheParent(t)
+	p := startLateParent(t, parentHangs, 0, "ns1.child.example.", "tmp.example.")
+
+	t.Run("it alone leaves the outcome unknown", func(t *testing.T) {
+		zd := readBackChild(p)
+		zd.ParentServers = []string{notParent}
+		applied, detail, err := zd.parentServesUpdate(deleteNS(t, "tmp.example.").Ns)
+		if err == nil || applied {
+			t.Fatalf("applied = %v (%s), err = %v, want the parent unreadable", applied, detail, err)
+		}
+	})
+
+	t.Run("the parent's own answer after it decides", func(t *testing.T) {
+		zd := readBackChild(p)
+		zd.ParentServers = []string{notParent, p.addr}
+		applied, detail, err := zd.parentServesUpdate(deleteNS(t, "tmp.example.").Ns)
+		if err != nil || applied {
+			t.Fatalf("applied = %v (%s), err = %v, want the delete not applied: the parent holds tmp.example.", applied, detail, err)
+		}
+	})
 }

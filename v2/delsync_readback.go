@@ -83,7 +83,7 @@ func (zd *ZoneData) parentServesUpdate(update []dns.RR) (applied bool, detail st
 
 	for _, key := range order {
 		w := want[key]
-		rrs, err := parentRRset(servers, key.name, key.rrtype)
+		rrs, err := parentRRset(servers, zd.ZoneName, key.name, key.rrtype)
 		if err != nil {
 			return false, "", err
 		}
@@ -107,17 +107,72 @@ func (zd *ZoneData) parentServesUpdate(update []dns.RR) (applied bool, detail st
 }
 
 // parentRRset asks the parent's nameservers, in turn, for the RRset at name
-// and returns the first answer. It is an error only when none answered.
-func parentRRset(servers []string, name string, rrtype uint16) ([]dns.RR, error) {
+// and returns the first answer that can be relied on. It is an error only when
+// none gave one.
+func parentRRset(servers []string, zone, name string, rrtype uint16) ([]dns.RR, error) {
 	var errs []string
 	for _, server := range servers {
-		rrs, err := AuthQuery(name, server, rrtype)
+		rrs, err := readBackQuery(server, zone, name, rrtype)
 		if err == nil {
 			return rrs, nil
 		}
 		errs = append(errs, fmt.Sprintf("%s: %v", server, err))
 	}
 	return nil, fmt.Errorf("could not read %s %s from the parent: %s", name, dns.TypeToString[rrtype], strings.Join(errs, "; "))
+}
+
+// readBackQuery reads the RRset at name from one of the parent's nameservers. A
+// missing record reads as a deleted one, so an answer that may be missing
+// records, or that does not come from the parent, is an error and never a
+// "not there" (#1158):
+//
+//   - It goes over TCP. A delegation with many nameservers and glue does not fit
+//     a UDP answer, and the part that does not is simply absent from it.
+//   - It must be an authoritative answer, or a referral to the child zone, which
+//     is what a parent answers for a name at or below a delegation. An empty
+//     NOERROR from a server that is neither says nothing about the parent.
+func readBackQuery(server, zone, name string, rrtype uint16) ([]dns.RR, error) {
+	m := new(dns.Msg)
+	m.SetQuestion(name, rrtype)
+	res, _, err := (&dns.Client{Net: "tcp"}).Exchange(m, server)
+	if err != nil {
+		return nil, err
+	}
+	if res.Rcode != dns.RcodeSuccess {
+		return nil, fmt.Errorf("rcode %s", dns.RcodeToString[res.Rcode])
+	}
+	if res.Truncated {
+		return nil, fmt.Errorf("the answer is truncated")
+	}
+	zone = core.CanonicalizeName(dns.Fqdn(zone))
+	if !res.Authoritative && !holdsReferralToZone(res.Ns, zone) {
+		return nil, fmt.Errorf("the answer is neither authoritative nor a referral to %s", zone)
+	}
+	// The first section that holds the RRset: the answer, else the referral's
+	// authority, else its glue.
+	for _, section := range [][]dns.RR{res.Answer, res.Ns, res.Extra} {
+		var rrs []dns.RR
+		for _, rr := range section {
+			if h := rr.Header(); h.Rrtype == rrtype && core.CanonicalizeName(dns.Fqdn(h.Name)) == name {
+				rrs = append(rrs, rr)
+			}
+		}
+		if len(rrs) > 0 {
+			return rrs, nil
+		}
+	}
+	return nil, nil
+}
+
+// holdsReferralToZone says whether authority is a referral to zone: it holds an NS
+// RRset owned by zone.
+func holdsReferralToZone(authority []dns.RR, zone string) bool {
+	for _, rr := range authority {
+		if h := rr.Header(); h.Rrtype == dns.TypeNS && core.CanonicalizeName(dns.Fqdn(h.Name)) == zone {
+			return true
+		}
+	}
+	return false
 }
 
 // confirmedByReadBack is ur for an UPDATE whose answer did not come but whose
