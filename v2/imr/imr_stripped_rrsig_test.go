@@ -16,7 +16,6 @@ import (
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
-	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -160,7 +159,8 @@ func askResponder(t *testing.T, imr *Imr, qname string, q verdictQuery) *dns.Msg
 // THE DEFECT. The RRSIGs of an answer from a zone the resolver holds as Secure
 // were stripped on the way, and the answer validated Insecure -- so it went to
 // the client as NOERROR, fresh and from the cache, where it must be SERVFAIL.
-// A client that does not validate for itself took the attacker's data.
+// A client that does not validate for itself took the attacker's data. The
+// SERVFAIL carries EDE 10, RRSIGs Missing (#1219).
 func TestAStrippedAnswerFromASecureZoneIsNotServed(t *testing.T) {
 	for name, q := range map[string]verdictQuery{"DO": {do: true}, "no DO": {}} {
 		t.Run(name, func(t *testing.T) {
@@ -171,8 +171,8 @@ func TestAStrippedAnswerFromASecureZoneIsNotServed(t *testing.T) {
 					t.Fatalf("%s: rcode %s with %d answer RRs; a stripped answer from a secure zone must be SERVFAIL",
 						path, dns.RcodeToString[m.Rcode], len(m.Answer))
 				}
-				if got := edeOf(m); got != edns0.EDEDNSSECBogus {
-					t.Errorf("%s: EDE %d, want %d (DNSSEC Bogus)", path, got, edns0.EDEDNSSECBogus)
+				if got := edeOf(m); got != dns.ExtendedErrorCodeRRSIGsMissing {
+					t.Errorf("%s: EDE %d, want %d (RRSIGs Missing)", path, got, dns.ExtendedErrorCodeRRSIGsMissing)
 				}
 			}
 		})

@@ -130,8 +130,8 @@ func TestClientDSAtAStrippedLinkIsBogus(t *testing.T) {
 		if m.Rcode != dns.RcodeServerFailure || len(m.Answer) != 0 {
 			t.Fatalf("%s: rcode %s with %d answer RRs; want SERVFAIL", path, dns.RcodeToString[m.Rcode], len(m.Answer))
 		}
-		if got := edeOf(m); got != edns0.EDEDNSSECBogus {
-			t.Errorf("%s: EDE %d, want %d (DNSSEC Bogus)", path, got, edns0.EDEDNSSECBogus)
+		if got := edeOf(m); got != dns.ExtendedErrorCodeRRSIGsMissing {
+			t.Errorf("%s: EDE %d, want %d (RRSIGs Missing)", path, got, dns.ExtendedErrorCodeRRSIGsMissing)
 		}
 	}
 }

@@ -1262,6 +1262,7 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 	// that holds the question: for a DS that is the parent's, as asking the
 	// qname's own servers got REFUSED from a child that is not also the
 	// parent, and a SERVFAIL for the client (#150).
+	ctx = withBogusDenial(ctx, qname, qtype)
 	rrset, rcode, context, transport, err := imr.IterativeDNSQuery(ctx, qname, qtype, nil, false, msgoptions.Privacy)
 	if err != nil {
 		// Strict privacy was requested and no encrypted transport was
@@ -1269,9 +1270,14 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 		// cleartext. The EDE names the zone the walk failed in, which the
 		// error carries; an error that names none falls back to the closest
 		// zone cut.
+		//
+		// A server's denial that failed validation is not taken, and the
+		// SERVFAIL says why (attachBogusDenialEDE).
 		if errors.Is(err, ErrPrivacyUnavailable) {
 			fallback, _, _ := imr.Cache.FindClosestKnownZoneFor(qname, qtype)
 			attachPrivacyUnavailableEDE(m, r, privacyUnavailableZone(err, fallback), msgoptions)
+		} else {
+			attachBogusDenialEDE(ctx, m, r, msgoptions)
 		}
 		w.WriteMsg(m)
 		return
@@ -1413,8 +1419,10 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		return
 	}
 	// No data and no denial: the walk ends in one or the other, or in an
-	// error, which Responder has answered.
+	// error, which Responder has answered. A denial that failed validation
+	// says why (attachBogusDenialEDE).
 	m.SetRcode(r, dns.RcodeServerFailure)
+	attachBogusDenialEDE(ctx, m, r, msgoptions)
 	w.WriteMsg(m)
 }
 

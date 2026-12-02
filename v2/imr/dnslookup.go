@@ -4030,6 +4030,9 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 				// Continue to cache with indeterminate state
 			} else {
 				imr.lgDns().Error("handleNegative: failed to validate negative response", "response", err)
+				if vstate == cache.ValidationStateBogus {
+					noteBogusDenial(ctx, qname, qtype, verdict)
+				}
 				return cache.ContextFailure, r.MsgHdr.Rcode, false
 			}
 		}

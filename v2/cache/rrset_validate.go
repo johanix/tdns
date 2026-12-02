@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -69,12 +70,13 @@ func SignerHoldsRRset(rrset *core.RRset, sig *dns.RRSIG) bool {
 }
 
 // validateRRsetWithRRSIG validates a single RRSIG against an RRset. It returns
-// the verdict the signature gives and whether that verdict is final for the
-// RRset: Secure, a signer zone held Insecure or Indeterminate, or an error. A
-// verdict that is not final is Bogus (the signature failed, or its window is
-// invalid) or Indeterminate (no usable key: the chain is unavailable), and the
-// caller goes on to the next signature.
-func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *core.RRset, sig *dns.RRSIG) (ValidationState, bool, error) {
+// the verdict the signature gives, why when it is Bogus, and whether that
+// verdict is final for the RRset: Secure, a signer zone held Insecure or
+// Indeterminate, or an error. A verdict that is not final is Bogus (the
+// signature failed, its window is invalid, or the signer's keys do not
+// validate beneath a DS or trust anchor) or Indeterminate (no usable key: the
+// chain is unavailable), and the caller goes on to the next signature.
+func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *core.RRset, sig *dns.RRSIG) (ValidationState, bogusReason, bool, error) {
 	signer := dns.Fqdn(sig.SignerName)
 	keyid := sig.KeyTag
 	what := rrset.Name + " " + dns.TypeToString[rrset.RRtype]
@@ -89,7 +91,7 @@ func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *c
 	// fetch that zone's DNSKEYs.
 	if !SignerHoldsRRset(rrset, sig) {
 		rrcache.verbosef("ValidateRRset: signer %q cannot hold %s (labels=%d); signature rejected", signer, what, sig.Labels)
-		return ValidationStateBogus, false, nil
+		return ValidationStateBogus, bogusf(dns.ExtendedErrorCodeDNSBogus, "signer %s cannot hold %s", signer, what), false, nil
 	}
 	// A signer above a zone held Secure that holds the RRset did not sign it,
 	// whatever state its own zone is held in (RFC 4035 section 5.3.1): the Secure
@@ -99,13 +101,13 @@ func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *c
 	// ValidateDNSKEYs gives a zone its DS's state.
 	if rrcache.secureHolderBelow(rrset, signer) {
 		rrcache.verbosef("ValidateRRset: signer %q is above a secure zone holding %s; signature rejected", signer, what)
-		return ValidationStateBogus, false, nil
+		return ValidationStateBogus, bogusf(dns.ExtendedErrorCodeDNSBogus, "signer %s is above the signed zone that holds %s", signer, what), false, nil
 	}
 	// A signer held Insecure has its parent asked for a DS again once the state
 	// has stood for ZoneStateRecheck.
 	rrcache.recheckInsecureZone(ctx, signer)
 	if state, stop := rrcache.signerZoneStops(signer, what); stop {
-		return state, true, nil
+		return state, bogusReason{}, true, nil
 	}
 	dkc := rrcache.DnskeyCache
 	dkrr := dkc.Get(signer, keyid)
@@ -113,13 +115,21 @@ func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *c
 		rrcache.verbosef("ValidateRRset: signer DNSKEY %q::%d not in cache; attempting to obtain keys", signer, keyid)
 		// Keys that validate Indeterminate are final at once: reading the mark
 		// fetchSignerKeys leaves would start a new entry's recheck clock now.
-		state, fetched, err := rrcache.fetchSignerKeys(ctx, signer, keyid)
+		state, fetched, why, err := rrcache.fetchSignerKeys(ctx, signer, keyid)
 		if err != nil || state == ValidationStateIndeterminate {
-			return state, true, err
+			return state, bogusReason{}, true, err
+		}
+		// Keys that do not validate beneath an authenticated DS, or a trust
+		// anchor, fail this signature (RFC 4035 section 5): Bogus, not the
+		// chain gap below, which said Indeterminate as if the keys could not
+		// be fetched (#1232). Not final: another signature may validate.
+		if state == ValidationStateBogus {
+			rrcache.verbosef("ValidateRRset: the DNSKEY RRset of %q is bogus; so is the signature over %s", signer, what)
+			return ValidationStateBogus, why, false, nil
 		}
 		// Validating the keys may have judged the signer's zone.
 		if state, stop := rrcache.signerZoneStops(signer, what); stop {
-			return state, true, nil
+			return state, bogusReason{}, true, nil
 		}
 		// A key whose RRset has TTL 0 is stored already expired, and Get
 		// drops it; it validated just now, and validates this RRset.
@@ -135,12 +145,12 @@ func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *c
 		if rrcache.Debug {
 			rrcache.Logger.Printf("ValidateRRset: no secure DNSKEY in cache for %q::%d", signer, keyid)
 		}
-		return ValidationStateIndeterminate, false, nil
+		return ValidationStateIndeterminate, bogusReason{}, false, nil
 	}
 	if err := sig.Verify(&dkrr.Dnskey, rrset.RRs); err != nil {
 		// Real verification failure: had the key, sig didn't verify.
 		rrcache.verbosef("ValidateRRset: signature verify FAILED for %s using %s::%d: %v", what, signer, keyid, err)
-		return ValidationStateBogus, false, nil
+		return ValidationStateBogus, signatureFailure(sig, what, "the signature over %s by %s::%d does not verify", what, signer, keyid), false, nil
 	}
 	// Time validity, and the TTL cap below, from one reading of the clock.
 	now := Now()
@@ -149,14 +159,68 @@ func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *c
 		// or expired): a real Bogus condition, not a chain gap.
 		rrcache.verbosef("ValidateRRset: signature time INVALID for %s using %s::%d (inc=%d exp=%d now=%d)",
 			what, signer, keyid, sig.Inception, sig.Expiration, now.UTC().Unix())
-		return ValidationStateBogus, false, nil
+		return ValidationStateBogus, signatureWindowFailure(sig, what, now), false, nil
 	}
 	// If this is a DS RRset we now know that the zone is a secure zone.
 	if rrset.RRtype == dns.TypeDS {
 		rrcache.SetZoneState(rrset.Name, ValidationStateSecure)
 	}
 	capTTLToSignature(rrset.RRs, sig.Expiration, now)
-	return ValidationStateSecure, true, nil
+	return ValidationStateSecure, bogusReason{}, true, nil
+}
+
+// bogusReason is why a validation came out Bogus: the RFC 8914 code that says
+// so, and its extra text. It is served with the SERVFAIL (AnswerVerdict).
+// The zero value says no more than Bogus does: the EDE served is 6, DNSSEC
+// Bogus. Indeterminate never has one: dispositionFor gives it EDE 5.
+type bogusReason struct {
+	code uint16
+	text string
+}
+
+// bogusf is a bogusReason with code and the text format makes.
+func bogusf(code uint16, format string, args ...any) bogusReason {
+	return bogusReason{code: code, text: fmt.Sprintf(format, args...)}
+}
+
+// and is why an RRset is Bogus when one signature over it failed for r and
+// another for o. A code both give stands. Unsupported DNSKEY Algorithm gives
+// way to any other: a signature the resolver cannot check says less about the
+// RRset than one it could (RFC 8914 section 4.2 has it for when there are only
+// such). Two other codes make DNSSEC Bogus.
+func (r bogusReason) and(o bogusReason) bogusReason {
+	switch {
+	case r.code == o.code || o.code == dns.ExtendedErrorCodeUnsupportedDNSKEYAlgorithm:
+		return r
+	case r.code == dns.ExtendedErrorCodeUnsupportedDNSKEYAlgorithm:
+		return o
+	}
+	return bogusReason{code: dns.ExtendedErrorCodeDNSBogus}
+}
+
+// signatureFailure is why sig, a signature over what, does not verify:
+// Unsupported DNSKEY Algorithm when it claims an algorithm the resolver
+// cannot verify signatures with (AlgorithmSupported), otherwise DNSSEC Bogus
+// with the text format makes.
+func signatureFailure(sig *dns.RRSIG, what, format string, args ...any) bogusReason {
+	if !AlgorithmSupported(sig.Algorithm) {
+		return bogusf(dns.ExtendedErrorCodeUnsupportedDNSKEYAlgorithm, "the signature over %s by %s::%d is made with algorithm %d, which is not supported",
+			what, dns.Fqdn(sig.SignerName), sig.KeyTag, sig.Algorithm)
+	}
+	return bogusf(dns.ExtendedErrorCodeDNSBogus, format, args...)
+}
+
+// signatureWindowFailure is why sig, a signature over what that verifies, is
+// not valid at now: Signature Expired once its expiration has passed,
+// Signature Not Yet Valid before its inception (#813).
+func signatureWindowFailure(sig *dns.RRSIG, what string, now time.Time) bogusReason {
+	signer := dns.Fqdn(sig.SignerName)
+	if _, te, t := validityWindow(sig.Inception, sig.Expiration, now); t > te {
+		return bogusf(dns.ExtendedErrorCodeSignatureExpired, "the signature over %s by %s::%d expired at %s",
+			what, signer, sig.KeyTag, dns.TimeToString(sig.Expiration))
+	}
+	return bogusf(dns.ExtendedErrorCodeSignatureNotYetValid, "the signature over %s by %s::%d is not valid until %s",
+		what, signer, sig.KeyTag, dns.TimeToString(sig.Inception))
 }
 
 // signerZoneStops reports the state of signer's zone when it ends the
@@ -181,20 +245,21 @@ func (rrcache *RRsetCacheT) signerZoneStops(signer, what string) (ValidationStat
 // fails and the chain is unavailable. Keys that validate
 // Indeterminate mark the zone Indeterminate, so that it is not asked again
 // until ZoneStateRecheck. Keys that validate Secure come with the key keyid
-// among them, if there is one, for the validation that needed it.
-func (rrcache *RRsetCacheT) fetchSignerKeys(ctx context.Context, signer string, keyid uint16) (ValidationState, *CachedDnskeyRRset, error) {
+// among them, if there is one, for the validation that needed it. Keys that
+// validate Bogus come with why.
+func (rrcache *RRsetCacheT) fetchSignerKeys(ctx context.Context, signer string, keyid uint16) (ValidationState, *CachedDnskeyRRset, bogusReason, error) {
 	rrcache.DebugLog().Printf("ValidateRRset: issuing a DNS query for DNSKEY RRset from the signer zone %q", signer)
 	dkeys, err := rrcache.Resolver.Fetch(ctx, signer, dns.TypeDNSKEY)
 	if err != nil || dkeys == nil || len(dkeys.RRs) == 0 {
 		if err != nil {
 			rrcache.verbosef("ValidateRRset: failed fetching DNSKEY for %q: %v", signer, err)
 		}
-		return ValidationStateNone, nil, nil
+		return ValidationStateNone, nil, bogusReason{}, nil
 	}
-	vstate, err := rrcache.ValidateDNSKEYs(ctx, dkeys)
+	vstate, why, err := rrcache.validateDNSKEYs(ctx, dkeys)
 	if err != nil {
 		rrcache.Logger.Printf("ValidateRRset: failed validating DNSKEYs for %q: %v", signer, err)
-		return vstate, nil, err
+		return vstate, nil, bogusReason{}, err
 	}
 	var key *CachedDnskeyRRset
 	switch vstate {
@@ -207,7 +272,7 @@ func (rrcache *RRsetCacheT) fetchSignerKeys(ctx context.Context, signer string, 
 			}
 		}
 	}
-	return vstate, key, nil
+	return vstate, key, why, nil
 }
 
 // verbosef logs to the cache's logger when it is verbose.
@@ -240,22 +305,30 @@ func capTTLToSignature(rrs []dns.RR, expiration uint32, now time.Time) {
 // An RRset with no RRSIGs is judged by its zone: the ZoneMap entry closest to
 // the owner names it (unsignedRRsetState).
 func (rrcache *RRsetCacheT) ValidateRRset(ctx context.Context, rrset *core.RRset) (ValidationState, error) {
+	state, _, err := rrcache.validateRRset(ctx, rrset)
+	return state, err
+}
+
+// validateRRset is ValidateRRset, and says why an RRset that is Bogus is:
+// what ValidateAnswer serves with it.
+func (rrcache *RRsetCacheT) validateRRset(ctx context.Context, rrset *core.RRset) (ValidationState, bogusReason, error) {
 	if rrcache == nil {
-		return ValidationStateNone, fmt.Errorf("rrcache is nil; nothing to validate")
+		return ValidationStateNone, bogusReason{}, fmt.Errorf("rrcache is nil; nothing to validate")
 	}
 	if rrset == nil {
 		rrcache.Logger.Printf("ValidateRRset: rrset is nil; nothing to validate")
-		return ValidationStateNone, fmt.Errorf("rrset is nil; nothing to validate")
+		return ValidationStateNone, bogusReason{}, fmt.Errorf("rrset is nil; nothing to validate")
 	}
 
 	// An RRset synthesized from a wildcard is judged with the proof kept on
 	// its cache entry (wildcard_answer.go).
 	if rrset.RRtype != dns.TypeDNSKEY && hasExpansionSignature(rrset) {
-		return rrcache.validateWithKeptProof(ctx, rrset)
+		state, err := rrcache.validateWithKeptProof(ctx, rrset)
+		return state, bogusReason{}, err
 	}
 
-	if state, ok := rrcache.reusableVerdict(rrset); ok {
-		return state, nil
+	if state, why, ok := rrcache.reusableVerdict(rrset); ok {
+		return state, why, nil
 	}
 
 	if rrcache.Debug {
@@ -273,22 +346,24 @@ func (rrcache *RRsetCacheT) ValidateRRset(ctx context.Context, rrset *core.RRset
 			rrcache.Logger.Printf("ValidateRRset: validating %s DNSKEY RRset; handing over to ValidateDNSKEYs", rrset.Name)
 		}
 		// ValidateDNSKEYs will add keys to DnskeyCache upon successful validation
-		return rrcache.ValidateDNSKEYs(ctx, rrset)
+		return rrcache.validateDNSKEYs(ctx, rrset)
 	}
 	if len(rrset.RRSIGs) == 0 {
 		if rrcache.Debug {
 			rrcache.Logger.Printf("ValidateRRset: no RRSIGs present for %s %s", rrset.Name, dns.TypeToString[rrset.RRtype])
 		}
-		return rrcache.unsignedRRsetState(ctx, rrset), nil
+		state, why := rrcache.unsignedRRsetState(ctx, rrset)
+		return state, why, nil
 	}
 
-	state, _, err := rrcache.validateSignatures(ctx, rrset, rrset.RRSIGs)
-	return state, err
+	state, _, why, err := rrcache.validateSignatures(ctx, rrset, rrset.RRSIGs)
+	return state, why, err
 }
 
 // reusableVerdict returns the verdict cached for rrset, when the entry holds
-// the same RRs and RRSIGs, has not expired, and its verdict can be reused.
-func (rrcache *RRsetCacheT) reusableVerdict(rrset *core.RRset) (ValidationState, bool) {
+// the same RRs and RRSIGs, has not expired, and its verdict can be reused. A
+// Bogus verdict comes with the EDE stored with it, which says why.
+func (rrcache *RRsetCacheT) reusableVerdict(rrset *core.RRset) (ValidationState, bogusReason, bool) {
 	// Only a verdict that can be served as it stands is reused
 	// (ValidationState.Reusable). Not the zero value: a cached entry written
 	// without an explicit State field is "not validated yet". Nor
@@ -300,12 +375,16 @@ func (rrcache *RRsetCacheT) reusableVerdict(rrset *core.RRset) (ValidationState,
 	// Get returns nothing for an entry that has expired.
 	cached := rrcache.Get(rrset.Name, rrset.RRtype)
 	if cached == nil || !cached.State.Reusable() || !rrcache.HoldsRRset(cached, rrset) {
-		return ValidationStateNone, false
+		return ValidationStateNone, bogusReason{}, false
 	}
 	if rrcache.Debug {
 		rrcache.Logger.Printf("ValidateRRset: using cached validation state %s for %s %s (RRset unchanged, not expired)", ValidationStateToString[cached.State], rrset.Name, dns.TypeToString[rrset.RRtype])
 	}
-	return cached.State, true
+	var why bogusReason
+	if cached.State == ValidationStateBogus {
+		why = bogusReason{code: cached.EDECode, text: cached.EDEText}
+	}
+	return cached.State, why, true
 }
 
 // HoldsRRset reports whether the cache entry c holds the RRs and RRSIGs of
@@ -321,8 +400,8 @@ func (rrcache *RRsetCacheT) HoldsRRset(c *CachedRRset, rrset *core.RRset) bool {
 
 // validateSignatures tries sigs, in order, on rrset. It returns Secure, and
 // the signature, at the first that validates and is time-valid; otherwise the
-// verdict the failures add up to.
-func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.RRset, sigs []dns.RR) (ValidationState, *dns.RRSIG, error) {
+// verdict the failures add up to, and, when it is Bogus, why (bogusReason.and).
+func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.RRset, sigs []dns.RR) (ValidationState, *dns.RRSIG, bogusReason, error) {
 	// A signature that is not final is Bogus when it actually failed
 	// verification or its validity window is invalid, and Indeterminate when
 	// the chain to the signer's DNSKEY is unavailable (no real verify
@@ -330,21 +409,25 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 	// reported truthfully even if other sigs couldn't be attempted.
 	sawSigFail := false  // at least one sig actually failed verification
 	sawChainGap := false // at least one sig couldn't be attempted at all
+	var why bogusReason  // why the signatures that failed did
 	for _, rr := range sigs {
 		sig, ok := rr.(*dns.RRSIG)
 		if !ok {
 			continue
 		}
-		state, final, err := rrcache.validateRRsetWithRRSIG(ctx, rrset, sig)
+		state, reason, final, err := rrcache.validateRRsetWithRRSIG(ctx, rrset, sig)
 		switch {
 		case err != nil:
-			return state, nil, err
+			return state, nil, bogusReason{}, err
 		case final && state == ValidationStateSecure:
-			return state, sig, nil
+			return state, sig, bogusReason{}, nil
 		case final:
-			return state, nil, nil
+			return state, nil, bogusReason{}, nil
 		case state == ValidationStateBogus:
-			sawSigFail = true
+			if sawSigFail {
+				reason = why.and(reason)
+			}
+			why, sawSigFail = reason, true
 		case state == ValidationStateIndeterminate:
 			sawChainGap = true
 		}
@@ -353,9 +436,12 @@ func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.
 		rrset.Name, dns.TypeToString[rrset.RRtype], sawSigFail, sawChainGap)
 	// Only chain gaps: Indeterminate. A failure, or no signature at all: Bogus.
 	if sawChainGap && !sawSigFail {
-		return ValidationStateIndeterminate, nil, nil
+		return ValidationStateIndeterminate, nil, bogusReason{}, nil
 	}
-	return ValidationStateBogus, nil, nil
+	if !sawSigFail {
+		why = bogusf(dns.ExtendedErrorCodeRRSIGsMissing, "no RRSIG over %s %s", rrset.Name, dns.TypeToString[rrset.RRtype])
+	}
+	return ValidationStateBogus, nil, why, nil
 }
 
 // KeyMatchesDS reports whether the DS record ds refers to the DNSKEY dk (RFC
@@ -483,12 +569,19 @@ func ValidateDNSKEYRRsetSignatureWithLogger(lg *log.Logger, rrset *core.RRset, k
 // (fetched when not cached). Every key of an RRset that validates goes in the
 // DnskeyCache as Secure.
 func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRset) (ValidationState, error) {
+	state, _, err := rrcache.validateDNSKEYs(ctx, rrset)
+	return state, err
+}
+
+// validateDNSKEYs is ValidateDNSKEYs, and says why a DNSKEY RRset that is
+// Bogus is.
+func (rrcache *RRsetCacheT) validateDNSKEYs(ctx context.Context, rrset *core.RRset) (ValidationState, bogusReason, error) {
 	if rrcache == nil {
-		return ValidationStateNone, fmt.Errorf("rrcache is nil")
+		return ValidationStateNone, bogusReason{}, fmt.Errorf("rrcache is nil")
 	}
 	if rrset == nil {
 		rrcache.Logger.Printf("ValidateDNSKEYs: rrset is nil; nothing to validate")
-		return ValidationStateNone, fmt.Errorf("rrset is nil; nothing to validate")
+		return ValidationStateNone, bogusReason{}, fmt.Errorf("rrset is nil; nothing to validate")
 	}
 	if rrcache.Debug {
 		rrcache.Logger.Printf("ValidateDNSKEYs: start: rrset:")
@@ -504,7 +597,7 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 		switch zstate := zone.GetState(); zstate {
 		case ValidationStateIndeterminate, ValidationStateInsecure:
 			rrcache.verbosef("ValidateDNSKEYs: zone %q is %s; returning it", name, ValidationStateToString[zstate])
-			return zstate, nil
+			return zstate, bogusReason{}, nil
 		}
 	}
 
@@ -518,7 +611,7 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 	// zone to the DS below, as before.
 	taKeys := rrcache.trustAnchorKeys(name)
 	if len(taKeys) > 0 && rrcache.validateWithTrustAnchorKeys(rrset, name, taKeys) {
-		return ValidationStateSecure, nil
+		return ValidationStateSecure, bogusReason{}, nil
 	}
 
 	// A zone with a DS trust anchor has the anchor's DS, whatever its parent
@@ -545,7 +638,7 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 	case evidenceInsecureCut:
 		rrcache.markZoneState(name, ValidationStateInsecure)
 		rrcache.verbosef("ValidateDNSKEYs: the parent proves %q an insecure delegation; returning insecure", name)
-		return ValidationStateInsecure, nil
+		return ValidationStateInsecure, bogusReason{}, nil
 	case evidenceUnjudged:
 		// A proof that cannot be judged -- NSEC3 over the iteration limit --
 		// leaves the zone Indeterminate, as belowSecureZone and
@@ -554,13 +647,21 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 		// entry starts its recheck clock now, not when first read.
 		rrcache.SetZoneState(name, ValidationStateIndeterminate)
 		rrcache.verbosef("ValidateDNSKEYs: the parent's proof about %q cannot be judged; returning indeterminate", name)
-		return ValidationStateIndeterminate, nil
+		return ValidationStateIndeterminate, bogusReason{}, nil
 	}
-	// A DS that is not secure cannot validate DNSKEYs: the zone takes its state.
+	// A DS that is not secure cannot validate DNSKEYs: the zone takes its
+	// state, and a Bogus one the EDE stored with it.
 	if dsRRs != nil && dsRRs.State != ValidationStateSecure {
 		rrcache.markZoneState(name, dsRRs.State)
 		rrcache.verbosef("ValidateDNSKEYs: DS for %q is %s; cannot validate DNSKEYs", name, ValidationStateToString[dsRRs.State])
-		return dsRRs.State, nil
+		var why bogusReason
+		if dsRRs.State == ValidationStateBogus {
+			why = bogusReason{code: dsRRs.EDECode, text: dsRRs.EDEText}
+			if why.code == 0 {
+				why = bogusf(dns.ExtendedErrorCodeDNSBogus, "the parent's DS answer for %s is bogus", name)
+			}
+		}
+		return dsRRs.State, why, nil
 	}
 
 	// Only actual DS records count: a Secure denial's SOA/NSEC RRs must not
@@ -570,27 +671,84 @@ func (rrcache *RRsetCacheT) ValidateDNSKEYs(ctx context.Context, rrset *core.RRs
 			if valid, _ := ValidateDNSKEYRRsetUsingDSWithLogger(rrcache.Logger, rrset, ds, name, rrcache.Verbose); valid {
 				rrcache.AddValidatedKeys(rrset)
 				rrcache.verbosef("ValidateDNSKEYs: added %d DNSKEYs to DnskeyCache for %q", len(rrset.RRs), name)
-				return ValidationStateSecure, nil
+				return ValidationStateSecure, bogusReason{}, nil
 			}
 		}
 		rrcache.verbosef("ValidateDNSKEYs: no DS-backed DNSKEY/RRSIG combination validated for %s", name)
-		return rrcache.noKeyMatchesDS(name, rrset), nil
+		why := rrcache.noKeyValidates(name, rrset, dsRecs, taKeys)
+		return ValidationStateBogus, why, nil
 	}
 	// A DNSKEY trust anchor was tried before the DS, and there is no DS.
 	if len(taKeys) > 0 {
-		return rrcache.noKeyMatchesDS(name, rrset), nil
+		why := rrcache.noKeyValidates(name, rrset, nil, taKeys)
+		return ValidationStateBogus, why, nil
 	}
 	rrcache.verbosef("ValidateDNSKEYs: no DS RRset for %q and no trust anchors found", name)
-	return ValidationStateIndeterminate, nil
+	return ValidationStateIndeterminate, bogusReason{}, nil
 }
 
-// noKeyMatchesDS stores zone's DNSKEY RRset as Bogus with EDE 9 (RFC 8914:
-// DNSKEY Missing), where the RRsets it signs find it (lookupDnskeyEDE), and
-// returns Bogus. The state and the EDE are stored in one write
+// noKeyValidates stores zone's DNSKEY RRset as Bogus, with the EDE that says
+// why no DS in ds and no trust anchor key in taKeys validates it
+// (dnskeyFailure), where the RRsets it signs find it (lookupDnskeyEDE), and
+// returns that reason. The state and the EDE are stored in one write
 // (markRRsetBogus).
-func (rrcache *RRsetCacheT) noKeyMatchesDS(zone string, rrset *core.RRset) ValidationState {
-	rrcache.markRRsetBogus(zone, dns.TypeDNSKEY, rrset, true, 9, fmt.Sprintf("No DNSKEY matches DS RRs of %s", zone))
-	return ValidationStateBogus
+func (rrcache *RRsetCacheT) noKeyValidates(zone string, rrset *core.RRset, ds []*dns.DS, taKeys []dns.DNSKEY) bogusReason {
+	why := dnskeyFailure(rrset, zone, ds, taKeys)
+	rrcache.markRRsetBogus(zone, dns.TypeDNSKEY, rrset, true, why.code, why.text)
+	return why
+}
+
+// dnskeyFailure is why no DS in ds, and no trust anchor key in taKeys,
+// validates zone's DNSKEY RRset (RFC 4035 section 5.2), as the RFC 8914 code
+// that says so:
+//
+//   - DNSKEY Missing (9): no key in the RRset matches a DS or a trust anchor
+//     key;
+//   - RRSIGs Missing (10): the RRset has no RRSIGs;
+//   - Signature Expired (7), Signature Not Yet Valid (8): a signature by a key
+//     that matches verifies, but is not valid now;
+//   - DNSSEC Bogus (6): no key that matches signed the RRset, or its
+//     signature does not verify.
+func dnskeyFailure(rrset *core.RRset, zone string, ds []*dns.DS, taKeys []dns.DNSKEY) bogusReason {
+	var keys []*dns.DNSKEY // the keys in the RRset that a DS or a trust anchor names
+	for _, rr := range rrset.RRs {
+		dk, ok := rr.(*dns.DNSKEY)
+		if !ok {
+			continue
+		}
+		named := slices.ContainsFunc(ds, func(d *dns.DS) bool { return KeyMatchesDS(dk, d) }) ||
+			slices.ContainsFunc(taKeys, func(k dns.DNSKEY) bool { return sameKey(&k, dk) })
+		if named {
+			keys = append(keys, dk)
+		}
+	}
+	switch {
+	case len(keys) == 0 && len(ds) > 0:
+		return bogusf(dns.ExtendedErrorCodeDNSKEYMissing, "No DNSKEY matches DS RRs of %s", zone)
+	case len(keys) == 0:
+		return bogusf(dns.ExtendedErrorCodeDNSKEYMissing, "No DNSKEY matches a trust anchor of %s", zone)
+	case len(rrset.RRSIGs) == 0:
+		return bogusf(dns.ExtendedErrorCodeRRSIGsMissing, "no RRSIG over the DNSKEY RRset of %s", zone)
+	}
+	now := Now()
+	for _, dk := range keys {
+		for _, rr := range rrset.RRSIGs {
+			sig, ok := rr.(*dns.RRSIG)
+			if !ok || sig.TypeCovered != dns.TypeDNSKEY || sig.KeyTag != dk.KeyTag() || !core.EqualNames(sig.SignerName, zone) {
+				continue
+			}
+			if sig.Verify(dk, rrset.RRs) == nil && !WithinValidityPeriod(sig.Inception, sig.Expiration, now) {
+				return signatureWindowFailure(sig, zone+" DNSKEY", now)
+			}
+		}
+	}
+	return bogusf(dns.ExtendedErrorCodeDNSBogus, "no valid signature over the DNSKEY RRset of %s by a key its DS or trust anchor names", zone)
+}
+
+// sameKey reports whether a and b hold the same key: flags, protocol,
+// algorithm and public key.
+func sameKey(a, b *dns.DNSKEY) bool {
+	return a.Flags == b.Flags && a.Protocol == b.Protocol && a.Algorithm == b.Algorithm && a.PublicKey == b.PublicKey
 }
 
 // validateWithTrustAnchorKeys validates the DNSKEY RRset of zone with one of
@@ -693,7 +851,7 @@ func (rrcache *RRsetCacheT) backfillDS(ctx context.Context, name string) *Cached
 	// Validate the fetched DS against the parent's DNSKEY (recurses up-tree).
 	// This also marks the zone Secure in ZoneMap on success (see ValidateRRset's
 	// DS special-case).
-	vstate, err := rrcache.ValidateRRset(ctx, fetched)
+	vstate, why, err := rrcache.validateRRset(ctx, fetched)
 	if err != nil {
 		if rrcache.Verbose {
 			rrcache.Logger.Printf("backfillDS: ValidateRRset for DS %q failed: %v", name, err)
@@ -706,6 +864,8 @@ func (rrcache *RRsetCacheT) backfillDS(ctx context.Context, name string) *Cached
 		RRset:      fetched,
 		Context:    ContextAnswer,
 		State:      vstate,
+		EDECode:    why.code,
+		EDEText:    why.text,
 		Expiration: Now().Add(GetMinTTL(fetched.RRs)),
 	}
 	rrcache.Set(name, dns.TypeDS, entry)
@@ -718,9 +878,12 @@ func (rrcache *RRsetCacheT) backfillDS(ctx context.Context, name string) *Cached
 // DenialVerdict is what ValidateDenial makes of a negative answer: its
 // validation state, the rcode it proves, and an EDE to serve beside it.
 type DenialVerdict struct {
-	State   ValidationState
-	Rcode   uint8
-	EDECode uint16 // 27 when an NSEC3 proof needs records over the iteration limit
+	State ValidationState
+	Rcode uint8
+	// EDECode is 27 when an NSEC3 proof needs records over the iteration
+	// limit. A denial whose records fail validation, Bogus, has the RFC 8914
+	// code that says why, for the SERVFAIL it is answered with.
+	EDECode uint16
 	EDEText string
 }
 
@@ -823,14 +986,18 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 		if zs := zoneProofSet(set, zoneName); zs != nil {
 			set, counts = zs, true
 		}
-		vstate, err := rrcache.ValidateRRset(ctx, set)
+		vstate, why, err := rrcache.validateRRset(ctx, set)
 		if err != nil {
 			return DenialVerdict{State: vstate, Rcode: rcode}, err
 		}
 		// The Auth section has a set of RRsets that prove non-existence. Each RRset must validate for the proof to be valid
 		switch vstate {
 		case ValidationStateBogus, ValidationStateIndeterminate:
-			return DenialVerdict{State: vstate, Rcode: rcode}, fmt.Errorf("negative authority RRset for %s is bogus or indeterminate", qname)
+			v := DenialVerdict{State: vstate, Rcode: rcode}
+			if vstate == ValidationStateBogus {
+				v.EDECode, v.EDEText = why.code, why.text
+			}
+			return v, fmt.Errorf("negative authority RRset for %s is bogus or indeterminate", qname)
 		case ValidationStateSecure:
 		default:
 			sawInsecure = true
@@ -1067,7 +1234,14 @@ func signatureTTLCap(expiration uint32, now time.Time) time.Duration {
 }
 
 func WithinValidityPeriod(inc, exp uint32, t time.Time) bool {
-	var utc int64
+	ti, te, utc := validityWindow(inc, exp, t)
+	return ti <= utc && utc <= te
+}
+
+// validityWindow is a signature's inception and expiration as the times
+// nearest t they can stand for, the serial number arithmetic of RFC 4034
+// section 3.1.5, and t, all in seconds since the epoch. The zero t is now.
+func validityWindow(inc, exp uint32, t time.Time) (ti, te, utc int64) {
 	if t.IsZero() {
 		utc = Now().UTC().Unix()
 	} else {
@@ -1075,9 +1249,7 @@ func WithinValidityPeriod(inc, exp uint32, t time.Time) bool {
 	}
 	modi := (int64(inc) - utc) / year68
 	mode := (int64(exp) - utc) / year68
-	ti := int64(inc) + modi*year68
-	te := int64(exp) + mode*year68
-	return ti <= utc && utc <= te
+	return int64(inc) + modi*year68, int64(exp) + mode*year68, utc
 }
 
 // nsecCoversName reports whether an NSEC proves that name does not exist: name

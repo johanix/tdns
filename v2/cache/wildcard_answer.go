@@ -25,8 +25,11 @@ import (
 
 // AnswerVerdict is what ValidateAnswer makes of a positive RRset.
 type AnswerVerdict struct {
-	State   ValidationState
-	EDECode uint16 // 27 when the wildcard proof needs NSEC3 records over the iteration limit
+	State ValidationState
+	// EDECode is 27 when the wildcard proof needs NSEC3 records over the
+	// iteration limit. A Bogus RRset has the RFC 8914 code that says why, when
+	// the validation knows: 1, 6, 7, 8, 9 or 10.
+	EDECode uint16
 	EDEText string
 	// Proof is set when the RRset carries an expansion signature: the NSEC and
 	// NSEC3 RRsets of the authority section that the signer's zone signed.
@@ -40,10 +43,19 @@ type AnswerVerdict struct {
 // the same RRset is not reused, as the authority section is new.
 func (rrcache *RRsetCacheT) ValidateAnswer(ctx context.Context, rrset *core.RRset, authority []*core.RRset) (AnswerVerdict, error) {
 	if rrcache == nil || rrset == nil || rrset.RRtype == dns.TypeDNSKEY || !hasExpansionSignature(rrset) {
-		state, err := rrcache.ValidateRRset(ctx, rrset)
-		return AnswerVerdict{State: state}, err
+		state, why, err := rrcache.validateRRset(ctx, rrset)
+		v := AnswerVerdict{State: state}
+		v.setBogusReason(why)
+		return v, err
 	}
 	return rrcache.validateExpansion(ctx, rrset, authority)
+}
+
+// setBogusReason gives a Bogus verdict the EDE that says why.
+func (v *AnswerVerdict) setBogusReason(why bogusReason) {
+	if v.State == ValidationStateBogus {
+		v.EDECode, v.EDEText = why.code, why.text
+	}
 }
 
 // validateWithKeptProof is ValidateRRset for an RRset with an
@@ -54,7 +66,7 @@ func (rrcache *RRsetCacheT) validateWithKeptProof(ctx context.Context, rrset *co
 	// Read before reusableVerdict, whose Get drops an expired entry: one
 	// stored with TTL 0 holds the proof of the answer its query just fetched.
 	kept := rrcache.keptProof(rrset)
-	if state, ok := rrcache.reusableVerdict(rrset); ok {
+	if state, _, ok := rrcache.reusableVerdict(rrset); ok {
 		return state, nil
 	}
 	v, err := rrcache.validateExpansion(ctx, rrset, kept)
@@ -91,8 +103,9 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 		rrcache.Logger.Printf("ValidateAnswer: %s %s carries %d expansion signature(s); %d proof RRset(s) in the authority section",
 			owner, dns.TypeToString[rrset.RRtype], len(exp), len(v.Proof))
 	}
-	state, sig, err := rrcache.validateSignatures(ctx, rrset, append(own, exp...))
+	state, sig, why, err := rrcache.validateSignatures(ctx, rrset, append(own, exp...))
 	v.State = state
+	v.setBogusReason(why)
 	if err != nil || state != ValidationStateSecure || sig == nil {
 		return v, err
 	}

@@ -27,12 +27,17 @@ import (
 // parent side is asked for the DS at each name from the secure zone down to the
 // owner (delegationEvidence), and a proven insecure delegation on the way makes
 // the data Insecure.
-func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.RRset) ValidationState {
+//
+// Bogus comes with why: RRSIGs Missing (RFC 8914) for data stripped of its
+// signatures below a zone held Secure (#1219), DNSSEC Bogus for data in a
+// zone held Bogus.
+func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.RRset) (ValidationState, bogusReason) {
 	// A DS is the parent's data: its zone is the one holding the owner's parent.
 	name := dns.Fqdn(rrset.Name)
 	if rrset.RRtype == dns.TypeDS {
 		name = parentOf(name)
 	}
+	what := rrset.Name + " " + dns.TypeToString[rrset.RRtype]
 	zoneName, zone := rrcache.closestKnownZone(name)
 	if zone == nil {
 		// No zone found - return indeterminate without flagging an error
@@ -40,15 +45,23 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 		if rrcache.Verbose {
 			rrcache.Logger.Printf("ValidateRRset: no zone found for %s %s; returning indeterminate", rrset.Name, dns.TypeToString[rrset.RRtype])
 		}
-		return ValidationStateIndeterminate
+		return ValidationStateIndeterminate, bogusReason{}
 	}
 	// closestKnownZone passes over entries that do not decide (judgedZone), so
 	// the state is a verdict, and any verdict but Secure is the data's too: a
 	// zone held Bogus serves nothing, signed or not.
-	if state := zone.GetState(); state != ValidationStateSecure {
-		return state
+	switch state := zone.GetState(); state {
+	case ValidationStateSecure:
+	case ValidationStateBogus:
+		return state, bogusf(dns.ExtendedErrorCodeDNSBogus, "%s is in %s, which is bogus", what, zoneName)
+	default:
+		return state, bogusReason{}
 	}
-	return rrcache.belowSecureZone(ctx, zoneName, name, rrset.Name+" "+dns.TypeToString[rrset.RRtype])
+	state := rrcache.belowSecureZone(ctx, zoneName, name, what)
+	if state != ValidationStateBogus {
+		return state, bogusReason{}
+	}
+	return state, bogusf(dns.ExtendedErrorCodeRRSIGsMissing, "no RRSIG over %s, at or below the signed zone %s", what, zoneName)
 }
 
 // unsignedDenialState is the verdict for a denial from zone, its SOA owner, whose

@@ -6,6 +6,7 @@ package imr
 
 import (
 	"context"
+	"sync"
 
 	"github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
@@ -219,6 +220,65 @@ func (imr *Imr) servfailDenial(w dns.ResponseWriter, r, m *dns.Msg, c *cache.Cac
 		writeServfail(w, r, m, ede, "", false)
 	}
 	return servfail
+}
+
+// bogusDenialKey is the context key for a client's bogusDenial.
+type bogusDenialKey struct{}
+
+// bogusDenial keeps, for a client's question, why the last denial of it that
+// failed validation did: a server's denial whose records validate Bogus is
+// not taken, and the next server is asked (handleNegative). When none is
+// left, the SERVFAIL the walk ends in carries that EDE (attachBogusDenialEDE).
+// It used to carry none. A denial from a zone whose keys match no DS, or
+// whose signatures have all expired, came out Indeterminate, and was cached
+// and served with EDE 5; it is Bogus (#1232), and is not taken, as any
+// denial that fails validation.
+type bogusDenial struct {
+	qname string
+	qtype uint16
+	mu    sync.Mutex
+	code  uint16
+	text  string
+	seen  bool
+}
+
+// withBogusDenial is ctx with a place to keep why denials of the client's
+// question <qname, qtype> failed validation.
+func withBogusDenial(ctx context.Context, qname string, qtype uint16) context.Context {
+	return context.WithValue(ctx, bogusDenialKey{}, &bogusDenial{qname: qname, qtype: qtype})
+}
+
+// noteBogusDenial keeps v, the verdict on a denial of <qname, qtype> that
+// failed validation Bogus, on ctx when that is the client's question. A code
+// of 0 is DNSSEC Bogus. Denials met on the way, for other questions, say
+// nothing about it.
+func noteBogusDenial(ctx context.Context, qname string, qtype uint16, v cache.DenialVerdict) {
+	b, ok := ctx.Value(bogusDenialKey{}).(*bogusDenial)
+	if !ok || b.qtype != qtype || !core.EqualNames(b.qname, qname) {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.code, b.text, b.seen = v.EDECode, v.EDEText, true
+	if b.code == 0 {
+		b.code, b.text = edns0.EDEDNSSECBogus, ""
+	}
+}
+
+// attachBogusDenialEDE attaches to m, a SERVFAIL for the client's question
+// r, the EDE of the denial of it that last failed validation, if one did
+// (noteBogusDenial), when the query has EDNS.
+func attachBogusDenialEDE(ctx context.Context, m, r *dns.Msg, msgoptions *edns0.MsgOptions) {
+	b, ok := ctx.Value(bogusDenialKey{}).(*bogusDenial)
+	if !ok || r == nil || r.IsEdns0() == nil {
+		return
+	}
+	b.mu.Lock()
+	code, text, seen := b.code, b.text, b.seen
+	b.mu.Unlock()
+	if seen {
+		edns0.AttachEDEToResponseWithText(m, code, text, msgoptions != nil && msgoptions.DO)
+	}
 }
 
 // writeServfail answers r with a SERVFAIL carrying ede, with text when there

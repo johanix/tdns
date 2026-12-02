@@ -112,7 +112,7 @@ func TestRRSIGSignerMustHoldTheOwner(t *testing.T) {
 
 			got, err := rrcache.ValidateRRset(context.Background(), rrset)
 			if hasExpansionSignature(rrset) {
-				got, _, err = rrcache.validateSignatures(context.Background(), rrset, rrset.RRSIGs)
+				got, _, _, err = rrcache.validateSignatures(context.Background(), rrset, rrset.RRSIGs)
 			}
 			if err != nil {
 				t.Fatalf("ValidateRRset: %v", err)

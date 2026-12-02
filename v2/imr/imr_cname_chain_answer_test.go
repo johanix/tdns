@@ -325,7 +325,8 @@ func TestSecureCNAMEChainIsAuthenticated(t *testing.T) {
 	}
 }
 
-// A link whose RRSIG was stripped, in a zone held Secure, fails the answer.
+// A link whose RRSIG was stripped, in a zone held Secure, fails the answer,
+// with EDE 10, RRSIGs Missing (#1219).
 func TestCNAMEChainWithAStrippedLinkIsBogus(t *testing.T) {
 	imr, _ := sigChainImr(t)
 	for _, path := range []string{"fresh", "cached"} {
@@ -334,8 +335,8 @@ func TestCNAMEChainWithAStrippedLinkIsBogus(t *testing.T) {
 			t.Fatalf("%s: rcode %s with %d answer RRs; a stripped link must be SERVFAIL",
 				path, dns.RcodeToString[m.Rcode], len(m.Answer))
 		}
-		if got := edeOf(m); got != edns0.EDEDNSSECBogus {
-			t.Errorf("%s: EDE %d, want %d (DNSSEC Bogus)", path, got, edns0.EDEDNSSECBogus)
+		if got := edeOf(m); got != dns.ExtendedErrorCodeRRSIGsMissing {
+			t.Errorf("%s: EDE %d, want %d (RRSIGs Missing)", path, got, dns.ExtendedErrorCodeRRSIGsMissing)
 		}
 	}
 }

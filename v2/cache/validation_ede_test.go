@@ -1,0 +1,239 @@
+/*
+ * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
+ */
+package cache
+
+import (
+	"context"
+	"crypto"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
+)
+
+// Why a validation failed is told with the verdict: a Bogus answer carries
+// the RFC 8914 code that says why (#1218, #1219, #813), and an authenticated
+// DS with no DNSKEY to match it makes the data below it Bogus, not
+// Indeterminate (#1232).
+
+// kidKey is a key of secKid that the resolver does not hold: only the DS
+// sec.example. holds for kid can make it trusted.
+func kidKey(t *testing.T, flags uint16) *zoneKey {
+	t.Helper()
+	k := &dns.DNSKEY{Hdr: dns.RR_Header{Name: secKid, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 300},
+		Flags: flags, Protocol: 3, Algorithm: dns.ED25519}
+	p, err := generateSigningKey(k, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &zoneKey{zone: secKid, key: k, priv: p.(crypto.Signer)}
+}
+
+// kidWithDS is a cache that holds sec.example. Secure, and ds, sec.example.'s DS
+// for kid, as validated Secure. A fetch of kid's DNSKEY RRset gets dnskey; one
+// that is nil gets no answer.
+func kidWithDS(t *testing.T, ds *dns.DS, dnskey *core.RRset) *RRsetCacheT {
+	t.Helper()
+	rrcache, _ := secCache(t)
+	rrcache.Set(secKid, dns.TypeDS, &CachedRRset{Name: secKid, RRtype: dns.TypeDS, Context: ContextAnswer,
+		State: ValidationStateSecure, Expiration: time.Now().Add(5 * time.Minute),
+		RRset: &core.RRset{Name: secKid, Class: dns.ClassINET, RRtype: dns.TypeDS, RRs: []dns.RR{ds}}})
+	withFetch(rrcache, func(_ context.Context, qname string, qtype uint16) (*core.RRset, error) {
+		if dnskey != nil && core.EqualNames(qname, secKid) && qtype == dns.TypeDNSKEY {
+			return dnskey, nil
+		}
+		return nil, errors.New("no answer")
+	})
+	return rrcache
+}
+
+// withoutKey is rrset with key's record taken out and its RRSIGs kept: a key
+// removed from the RRset after it was signed.
+func withoutKey(rrset *core.RRset, key *dns.DNSKEY) *core.RRset {
+	out := &core.RRset{Name: rrset.Name, Class: rrset.Class, RRtype: rrset.RRtype, RRSIGs: rrset.RRSIGs}
+	for _, rr := range rrset.RRs {
+		if dk, ok := rr.(*dns.DNSKEY); !ok || dk.KeyTag() != key.KeyTag() {
+			out.RRs = append(out.RRs, rr)
+		}
+	}
+	return out
+}
+
+// withSigsOf is rrset with the RRSIGs of other: a signature made over other
+// records.
+func withSigsOf(rrset, other *core.RRset) *core.RRset {
+	return &core.RRset{Name: rrset.Name, Class: rrset.Class, RRtype: rrset.RRtype, RRs: rrset.RRs, RRSIGs: other.RRSIGs}
+}
+
+// claimingAlgorithm is rrset with its RRSIGs claiming algorithm alg.
+func claimingAlgorithm(rrset *core.RRset, alg uint8) *core.RRset {
+	out := &core.RRset{Name: rrset.Name, Class: rrset.Class, RRtype: rrset.RRtype, RRs: rrset.RRs}
+	for _, rr := range rrset.RRSIGs {
+		sig := dns.Copy(rr).(*dns.RRSIG)
+		sig.Algorithm = alg
+		out.RRSIGs = append(out.RRSIGs, sig)
+	}
+	return out
+}
+
+// THE DEFECTS. kid is signed, and sec.example. holds an authenticated DS for it,
+// so data in kid that does not validate is Bogus (RFC 4035 section 4.3), and
+// the verdict carries the code that says why. Through kid's keys it came out
+// Indeterminate (#1232), served with EDE 5 as if the chain could not be built
+// (#1218, #813); and a failure of the answer's own signature carried no code,
+// served as EDE 6 where RFC 8914 has a more specific one (#1219, #813).
+// Indeterminate stays for a chain that cannot be built: a DNSKEY fetch that
+// gets no answer.
+func TestValidateAnswerSaysWhyItIsBogus(t *testing.T) {
+	ksk, zsk := kidKey(t, 257), kidKey(t, 256)
+	ds := ksk.key.ToDS(dns.SHA256)
+	otherDS := kidKey(t, 257).key.ToDS(dns.SHA256)
+	expired := [2]time.Time{time.Now().Add(-2 * time.Hour), time.Now().Add(-time.Hour)}
+	notYet := [2]time.Time{time.Now().Add(time.Hour), time.Now().Add(2 * time.Hour)}
+
+	keys := ksk.sign(t, ksk.key, zsk.key)
+	www := func() dns.RR { return rrFrom(t, kidWWW+" 300 IN A 192.0.2.7") }
+	byZSK := zsk.sign(t, www())
+
+	cases := []struct {
+		name   string
+		ds     *dns.DS
+		dnskey *core.RRset
+		answer *core.RRset
+		state  ValidationState
+		ede    uint16
+	}{
+		{"no DNSKEY matches the DS (#1232)", otherDS, keys, byZSK, ValidationStateBogus, 9},
+		{"the signature over the DNSKEY RRset has expired (#813)", ds,
+			ksk.signAt(t, expired[0], expired[1], ksk.key, zsk.key), byZSK, ValidationStateBogus, 7},
+		{"the signature over the DNSKEY RRset is not valid yet", ds,
+			ksk.signAt(t, notYet[0], notYet[1], ksk.key, zsk.key), byZSK, ValidationStateBogus, 8},
+		{"a key was removed from the DNSKEY RRset after it was signed (#1218)", ds,
+			withoutKey(keys, zsk.key), byZSK, ValidationStateBogus, 6},
+		{"the DNSKEY RRset has no RRSIGs", ds, unsigned(ksk.key, zsk.key), byZSK, ValidationStateBogus, 10},
+		// A key the validated DNSKEY RRset does not hold yet is a gap in the
+		// chain, as in a key rollover the cached RRset has not caught up with:
+		// Indeterminate, validated again when served.
+		{"the DNSKEY RRset holds no key with the answer's key tag", ds, ksk.sign(t, ksk.key), byZSK, ValidationStateIndeterminate, 0},
+		{"the answer's signature has expired (#813)", ds, keys,
+			zsk.signAt(t, expired[0], expired[1], www()), ValidationStateBogus, 7},
+		{"the answer's signature is not valid yet", ds, keys,
+			zsk.signAt(t, notYet[0], notYet[1], www()), ValidationStateBogus, 8},
+		{"the answer's signature does not verify", ds, keys,
+			withSigsOf(unsigned(www()), zsk.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.8"))), ValidationStateBogus, 6},
+		{"the DNSKEY fetch gets no answer", ds, nil, byZSK, ValidationStateIndeterminate, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rrcache := kidWithDS(t, c.ds, c.dnskey)
+			v, err := rrcache.ValidateAnswer(context.Background(), c.answer, nil)
+			if err != nil {
+				t.Fatalf("ValidateAnswer: %v", err)
+			}
+			if v.State != c.state || v.EDECode != c.ede {
+				t.Errorf("%s, EDE %d (%q); want %s, EDE %d",
+					ValidationStateToString[v.State], v.EDECode, v.EDEText, ValidationStateToString[c.state], c.ede)
+			}
+		})
+	}
+}
+
+// An RRSIG that claims an algorithm the resolver cannot verify is EDE 1,
+// Unsupported DNSKEY Algorithm (#1219): the answer is Bogus either way, the
+// code tells the operator why.
+func TestValidateAnswerUnsupportedAlgorithmIsEDE1(t *testing.T) {
+	SetAlgorithmSupported(func(alg uint8) bool { return alg != dns.RSAMD5 })
+	t.Cleanup(func() { SetAlgorithmSupported(nil) })
+	ksk, zsk := kidKey(t, 257), kidKey(t, 256)
+	rrcache := kidWithDS(t, ksk.key.ToDS(dns.SHA256), ksk.sign(t, ksk.key, zsk.key))
+
+	answer := claimingAlgorithm(zsk.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.7")), dns.RSAMD5)
+	v, err := rrcache.ValidateAnswer(context.Background(), answer, nil)
+	if err != nil {
+		t.Fatalf("ValidateAnswer: %v", err)
+	}
+	if v.State != ValidationStateBogus || v.EDECode != 1 {
+		t.Errorf("%s, EDE %d (%q); want bogus, EDE 1", ValidationStateToString[v.State], v.EDECode, v.EDEText)
+	}
+}
+
+// Unsigned data from a zone held Secure had its RRSIGs stripped: EDE 10, RRSIGs
+// Missing (#1219).
+func TestValidateAnswerStrippedRRSIGsIsEDE10(t *testing.T) {
+	rrcache, k := secCache(t)
+	seedDSDenial(t, rrcache, secWWW, k.sign(t, soaFor(t, secZone)),
+		k.sign(t, rrFrom(t, secWWW+" 300 IN NSEC zzz."+secZone+" A RRSIG NSEC")))
+
+	v, err := rrcache.ValidateAnswer(context.Background(), unsigned(rrFrom(t, secWWW+" 300 IN A 192.0.2.1")), nil)
+	if err != nil {
+		t.Fatalf("ValidateAnswer: %v", err)
+	}
+	if v.State != ValidationStateBogus || v.EDECode != 10 {
+		t.Errorf("%s, EDE %d (%q); want bogus, EDE 10", ValidationStateToString[v.State], v.EDECode, v.EDEText)
+	}
+}
+
+// A lone signature through keys that do not match the DS fails, and another
+// signature that validates still makes the RRset Secure (#1232).
+func TestAnotherSignatureValidatesPastADNSKEYThatMatchesNoDS(t *testing.T) {
+	ksk, zsk := kidKey(t, 257), kidKey(t, 256)
+	rrcache := kidWithDS(t, kidKey(t, 257).key.ToDS(dns.SHA256), ksk.sign(t, ksk.key, zsk.key))
+	parent := newZoneKey(t, rrcache, secZone, false)
+
+	www := rrFrom(t, kidWWW+" 300 IN A 192.0.2.7")
+	answer := zsk.sign(t, www)
+	answer.RRSIGs = append(answer.RRSIGs, parent.sign(t, www).RRSIGs...)
+	v, err := rrcache.ValidateAnswer(context.Background(), answer, nil)
+	if err != nil {
+		t.Fatalf("ValidateAnswer: %v", err)
+	}
+	if v.State != ValidationStateSecure || v.EDECode != 0 {
+		t.Errorf("%s, EDE %d; want secure: the second signature validates", ValidationStateToString[v.State], v.EDECode)
+	}
+}
+
+// When every signature over an RRset fails, a code they all give stands, a
+// signature the resolver cannot check (EDE 1) gives way to one it could, and
+// different codes make DNSSEC Bogus.
+func TestValidateAnswerSaysWhyEverySignatureFailed(t *testing.T) {
+	SetAlgorithmSupported(func(alg uint8) bool { return alg != dns.RSAMD5 })
+	t.Cleanup(func() { SetAlgorithmSupported(nil) })
+	ksk, zsk := kidKey(t, 257), kidKey(t, 256)
+	expired := [2]time.Time{time.Now().Add(-2 * time.Hour), time.Now().Add(-time.Hour)}
+	www := func() dns.RR { return rrFrom(t, kidWWW+" 300 IN A 192.0.2.7") }
+	sigs := map[string][]dns.RR{
+		"expired":     zsk.signAt(t, expired[0], expired[1], www()).RRSIGs,
+		"algorithm 1": claimingAlgorithm(zsk.sign(t, www()), dns.RSAMD5).RRSIGs,
+		"no verify":   zsk.sign(t, rrFrom(t, kidWWW+" 300 IN A 192.0.2.8")).RRSIGs,
+	}
+	cases := []struct {
+		sigs []string
+		ede  uint16
+	}{
+		{[]string{"expired", "expired"}, 7},
+		{[]string{"algorithm 1", "expired"}, 7},
+		{[]string{"expired", "algorithm 1"}, 7},
+		{[]string{"algorithm 1", "algorithm 1"}, 1},
+		{[]string{"expired", "no verify"}, 6},
+	}
+	for _, c := range cases {
+		t.Run(strings.Join(c.sigs, ", "), func(t *testing.T) {
+			rrcache := kidWithDS(t, ksk.key.ToDS(dns.SHA256), ksk.sign(t, ksk.key, zsk.key))
+			answer := unsigned(www())
+			for _, s := range c.sigs {
+				answer.RRSIGs = append(answer.RRSIGs, sigs[s]...)
+			}
+			v, err := rrcache.ValidateAnswer(context.Background(), answer, nil)
+			if err != nil {
+				t.Fatalf("ValidateAnswer: %v", err)
+			}
+			if v.State != ValidationStateBogus || v.EDECode != c.ede {
+				t.Errorf("%s, EDE %d (%q); want bogus, EDE %d", ValidationStateToString[v.State], v.EDECode, v.EDEText, c.ede)
+			}
+		})
+	}
+}
