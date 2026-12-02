@@ -104,8 +104,11 @@ imrengine:
    # `servers:` is a list of OBJECTS, not a list of addresses. A bare list of
    # IPs does not decode into []AuthServer, and the daemon refuses to start.
    # `addrs:` holds BARE IP literals -- no port, no host:port. An IPv6
-   # address in brackets is read as the bare one; an address with a port is
-   # left out, with a warning.
+   # address in brackets is read as the bare one. An address with a port is
+   # left out, with a warning: the configuration cannot give a stub server
+   # a port of its own. Earlier builds dialed an address written as ip:port
+   # at that port; a stub whose addresses all carry a port now gets no
+   # answer (SERVFAIL).
    # `transport:` is optional: the transports to ask the server over, with
    # their weights written as in an OOTS signal, e.g. "dot:100" (DoT first,
    # every query) or "doq:30,dot:70". Without it the server is asked over

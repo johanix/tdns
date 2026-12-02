@@ -557,10 +557,12 @@ func (rrcache *RRsetCacheT) AddStub(zone string, servers []AuthServer) error {
 		// address in brackets without them, and none that carries a port
 		// (bareAddr). They are the one place an address reaches a server
 		// as the operator wrote it rather than as an A or AAAA record
-		// renders it.
+		// renders it. The configuration cannot give a stub server a port
+		// of its own: an address written as ip:port, which was dialed at
+		// that port before #1203, is left out.
 		addrs, refused := bareAddrs(server.Addrs)
 		for _, a := range refused {
-			rrcache.Logger.Printf("AddStub: zone %s server %s: WARNING: address %q carries a port and is left out: addrs are bare IPs, and the port is the transport's", zone, server.Name, a)
+			rrcache.Logger.Printf("AddStub: zone %s server %s: WARNING: address %q carries a port and is left out: addrs are bare IPs, and the configuration cannot give a stub server a port of its own", zone, server.Name, a)
 		}
 		switch kept := rrcache.families.filter(addrs); {
 		case len(addrs) == 0 && len(refused) > 0:

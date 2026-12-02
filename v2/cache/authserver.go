@@ -160,13 +160,21 @@ func (as *AuthServer) GetAddrs() []string {
 // one the server's signal gives (DialAddr), and one joined on here would be
 // joined on again. So is the empty string.
 func bareAddr(addr string) (string, bool) {
-	if n := len(addr); n > 2 && addr[0] == '[' && addr[n-1] == ']' {
-		addr = addr[1 : n-1]
-	}
+	addr = unbracket(addr)
 	if _, _, err := net.SplitHostPort(addr); err == nil {
 		return "", false
 	}
 	return addr, addr != ""
+}
+
+// unbracket is addr without the brackets around it, "[2001:db8::1]" →
+// "2001:db8::1", and anything else unchanged. "[2001:db8::1]:853" is not in
+// brackets as a whole and is left as it is.
+func unbracket(addr string) string {
+	if n := len(addr); n > 2 && addr[0] == '[' && addr[n-1] == ']' {
+		return addr[1 : n-1]
+	}
+	return addr
 }
 
 // bareAddrs returns the addresses in addrs as Addrs holds them (bareAddr),
@@ -463,8 +471,13 @@ func (as *AuthServer) DialAddr(addr string, t core.Transport) string {
 }
 
 // JoinDialAddr is addr, a bare IP, with port joined onto it; addr alone for
-// port 0, where the client adds the transport's default.
+// port 0, where the client adds the transport's default. An address in
+// brackets is taken as the bare one: JoinHostPort adds the brackets an IPv6
+// address needs, and joined as it is, it was wrapped twice,
+// "[[2001:db8::1]]:8853", which neither SplitHostPort nor Dial accepts
+// (#1203). Addrs holds bare IPs (bareAddr), but a caller may pass another.
 func JoinDialAddr(addr string, port uint16) string {
+	addr = unbracket(addr)
 	if port == 0 {
 		return addr
 	}

@@ -90,3 +90,27 @@ func TestAddStubStoresBracketedAddressBare(t *testing.T) {
 		t.Errorf("IPv4-only stub server Addrs = %q, want %q", got, want)
 	}
 }
+
+// JoinDialAddr is the other place on the dial path where a port is joined
+// onto a server's address: tryServer dials JoinDialAddr(addr, port) for a
+// transport whose signal gives a port. An address in brackets is joined as
+// the bare one; kept in them it was wrapped twice, "[[2001:db8::1]]:8853",
+// which SplitHostPort refuses, so the client wrapped it a third time (#1203).
+func TestJoinDialAddrUnbrackets(t *testing.T) {
+	for _, tc := range []struct {
+		addr string
+		port uint16
+		want string
+	}{
+		{"192.0.2.1", 0, "192.0.2.1"},
+		{"192.0.2.1", 5353, "192.0.2.1:5353"},
+		{"2001:db8::1", 0, "2001:db8::1"},
+		{"2001:db8::1", 8853, "[2001:db8::1]:8853"},
+		{"[2001:db8::1]", 8853, "[2001:db8::1]:8853"},
+		{"[2001:db8::1]", 0, "2001:db8::1"},
+	} {
+		if got := JoinDialAddr(tc.addr, tc.port); got != tc.want {
+			t.Errorf("JoinDialAddr(%q, %d) = %q, want %q", tc.addr, tc.port, got, tc.want)
+		}
+	}
+}
