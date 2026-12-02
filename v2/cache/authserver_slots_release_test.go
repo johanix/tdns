@@ -25,8 +25,8 @@ func putZoneNS(t *testing.T, rc *RRsetCacheT, zone, ns string) {
 }
 
 // #1233: a server that a zone's map lists takes no slot. Once the zone's map
-// goes, as it goes with the zone's NS RRset, the server counts toward the
-// next sweep. It used to be counted only once as many new names as the slots
+// goes, as it goes with the zone's NS RRset, or a stub's map replaces it, the
+// server counts toward the next sweep. It used to be counted only once as many new names as the slots
 // had come: a resolver that had met all its nameservers kept every one,
 // however often it used them again.
 func TestAuthServerSlotsSweepWhenZonesLetGo(t *testing.T) {
@@ -61,6 +61,13 @@ func TestAuthServerSlotsSweepWhenZonesLetGo(t *testing.T) {
 		{"FlushAll", func(t *testing.T, rc *RRsetCacheT) {
 			rc.FlushAll()
 		}},
+		{"stubs replace the learned maps", func(t *testing.T, rc *RRsetCacheT) {
+			for i := 0; i < zones; i++ {
+				if err := rc.AddStub(zone(i), []AuthServer{{Name: "stub." + zone(i), Addrs: []string{"192.0.2.53"}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rc := newSlotsTestCache(slots)
@@ -76,8 +83,8 @@ func TestAuthServerSlotsSweepWhenZonesLetGo(t *testing.T) {
 
 			tc.drop(t, rc)
 			for i := 0; i < zones; i++ {
-				if rc.ServerMap.Has(zone(i)) {
-					t.Fatalf("setup: the server map of %s stayed", zone(i))
+				if sm, ok := rc.ServerMap.Get(zone(i)); ok && sm[ServerKey(ns(i))] != nil {
+					t.Fatalf("setup: the server map of %s still lists %s", zone(i), ns(i))
 				}
 			}
 			if got := rc.AuthServerMap.Count(); got > slots {
