@@ -195,14 +195,14 @@ type Zone struct {
 	// Tracks per-zone, per-(address,transport) failures (e.g., REFUSED for
 	// this zone from this address over a specific transport).
 	AddressBackoffs map[AddrXport]*AddressBackoff
-	mu              sync.Mutex // Protects State, stateSince and AddressBackoffs
+	mu              sync.Mutex // Protects State, stateSince, bogusUntil and AddressBackoffs
 
 	// stateSince is when State was last set, or, for a state written by a
 	// struct literal, when it was first read. Indeterminate and Insecure use
 	// it (see ZoneStateRecheck), and Bogus (see BogusTTL).
 	stateSince time.Time
-	// bogusUntil is when a Bogus state set to be held for less than BogusTTL
-	// lapses (holdBogus); zero for one held for BogusTTL.
+	// bogusUntil is when a Bogus state set by holdBogus lapses, at most
+	// BogusTTL after it was set; zero for a state set otherwise.
 	bogusUntil time.Time
 }
 
@@ -223,8 +223,8 @@ type Zone struct {
 // zone is judged from the zone above (unsignedRRsetState), with a question
 // about the DS where nothing cached answers it.
 //
-// A Bogus state set to be held for less than BogusTTL (holdBogus) reads as
-// ValidationStateNone once that hold has run out.
+// A Bogus state set by holdBogus reads as ValidationStateNone once its hold
+// has run out, which may be before BogusTTL.
 //
 // The clocks are elapsed time, not data time (clock.go): they pace how often
 // the resolver looks at a zone again.
@@ -268,7 +268,10 @@ func (z *Zone) SetState(state ValidationState) {
 }
 
 // holdBogus sets the zone's state to Bogus, held for hold, or for BogusTTL
-// when that is shorter (GetState). Its clock starts now.
+// when that is shorter (GetState). Its clock starts now. A Bogus hold still
+// running that ends later is kept as it is: a DS entry read from the cache
+// holds the zone only as long as the entry has left (dsBogusHold), and that
+// cut short the full hold a DS fetched a moment before had started.
 // Thread-safe: acquires mu lock.
 func (z *Zone) holdBogus(hold time.Duration) {
 	if z == nil {
@@ -277,12 +280,19 @@ func (z *Zone) holdBogus(hold time.Duration) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	now := time.Now()
+	until := now.Add(min(hold, bogusLifetime()))
+	if z.State == ValidationStateBogus && !z.stateSince.IsZero() {
+		end := z.stateSince.Add(bogusLifetime())
+		if !z.bogusUntil.IsZero() && z.bogusUntil.Before(end) {
+			end = z.bogusUntil
+		}
+		if end.After(until) {
+			return
+		}
+	}
 	z.State = ValidationStateBogus
 	z.stateSince = now
-	z.bogusUntil = time.Time{}
-	if hold < bogusLifetime() {
-		z.bogusUntil = now.Add(hold)
-	}
+	z.bogusUntil = until
 }
 
 type CacheContext uint8

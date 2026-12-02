@@ -5,6 +5,8 @@ package cache
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -239,7 +241,8 @@ func TestAZoneHeldBogusIsJudgedOnItsOwnProofOnceTheStateLapses(t *testing.T) {
 // read: the DS cached at 0 s and read at 59 s held kid until 119 s, with
 // bogus-ttl 60, and unsigned data from kid was Bogus all that time without
 // the parent asked about the DS. kid is held Bogus no longer than the DS entry
-// lives now: here a second after the validation.
+// lives now: here until 60 s, the DS read at 30 s. The hold is read from the
+// zone, not waited out, so a stall of the test does not decide it.
 func TestAZoneHeldBogusForADSLapsesWithTheDSEntry(t *testing.T) {
 	start := time.Now().Truncate(time.Second)
 	_, path := useFaketime(t, start)
@@ -254,22 +257,129 @@ func TestAZoneHeldBogusForADSLapsesWithTheDSEntry(t *testing.T) {
 	var dsQuestions int
 	withFetch(rrcache, forwardedDSFetcher(t, rrcache, kid,
 		[]*core.RRset{k.sign(t, soaFor(t, secZone)), kidInsecureNSEC(t, k)}, &dsQuestions))
-	if c := rrcache.Peek(secKid, dns.TypeDS); c == nil || !near(c.Expiration, start.Add(DefaultBogusTTL*time.Second), 2*time.Second) {
+	c := rrcache.Peek(secKid, dns.TypeDS)
+	if c == nil || !near(c.Expiration, start.Add(DefaultBogusTTL*time.Second), 2*time.Second) {
 		t.Fatalf("the Bogus DS entry is %+v; want it to expire bogus-ttl after it was stored", c)
 	}
 
-	writeFaketime(t, path, start.Add((DefaultBogusTTL-1)*time.Second))
-	if got, _ := rrcache.ValidateRRset(context.Background(), kid.www.Clone()); got != ValidationStateBogus {
-		t.Fatalf("kid's signed www: %s, want bogus", ValidationStateToString[got])
+	writeFaketime(t, path, start.Add(DefaultBogusTTL/2*time.Second))
+	dsExpires := time.Now().Add(Until(c.Expiration)) // in elapsed time
+	if got, _ := rrcache.ValidateRRset(context.Background(), kid.www.Clone()); got != ValidationStateBogus || dsQuestions != 0 {
+		t.Fatalf("kid's signed www: %s after %d DS question(s), want bogus after none", ValidationStateToString[got], dsQuestions)
 	}
 	z, ok := rrcache.ZoneMap.Get(secKid)
 	if !ok {
 		t.Fatalf("%s has no zone entry after its keys were validated beneath a Bogus DS", secKid)
 	}
-	// Past what was left of the DS entry, and far short of bogus-ttl.
-	time.Sleep(1100 * time.Millisecond)
+	z.mu.Lock()
+	since, until := z.stateSince, z.bogusUntil
+	z.mu.Unlock()
+	if until.IsZero() || until.After(dsExpires.Add(time.Second)) || until.Sub(since) > bogusLifetime()-10*time.Second {
+		t.Fatalf("%s is held bogus for %v (until %v); want no later than its DS entry expires, %v: held bogus-ttl from the read",
+			secKid, until.Sub(since), until, dsExpires)
+	}
+	// Its hold run out, kid reads as not known.
+	z.mu.Lock()
+	z.bogusUntil = time.Now().Add(-time.Millisecond)
+	z.mu.Unlock()
 	if st := z.GetState(); st != ValidationStateNone {
-		t.Errorf("%s is %s after its Bogus DS entry expired, want none: held bogus-ttl from the read", secKid, ValidationStateToString[st])
+		t.Errorf("%s is %s once its hold has run out, want none", secKid, ValidationStateToString[st])
+	}
+}
+
+// A DS fetched and validated Bogus by the validation that asks for it holds
+// the zone Bogus for bogus-ttl, whatever its TTL. Bounded by its entry, a DS
+// with TTL 0 held kid not at all: each unsigned answer from kid had the
+// parent asked for the DS again, and was served EDE 10, RRSIGs Missing, for
+// EDE 6. Nor is a hold still running cut short by the DS entry read from the
+// cache moments later, which has only its TTL left: 5 s in the second case.
+func TestAZoneHeldBogusForAFetchedDSIsHeldForBogusTTL(t *testing.T) {
+	for _, c := range []struct {
+		ttl         uint32
+		dsQuestions int // for kid's www validated twice
+	}{
+		{0, 2}, // the entry is stored expired, and asked for again
+		{5, 1}, // the second validation reads the entry
+	} {
+		t.Run(fmt.Sprintf("DS TTL %d", c.ttl), func(t *testing.T) {
+			rrcache, k := secCache(t)
+			kid := newKidZone(t)
+			ds := kid.dnskey.RRs[0].(*dns.DNSKEY).ToDS(dns.SHA256)
+			ds.Hdr.Ttl = c.ttl
+			expired := [2]time.Time{time.Now().Add(-2 * time.Hour), time.Now().Add(-time.Hour)}
+			bogusDS := k.signAt(t, expired[0], expired[1], ds)
+			var dsQuestions int
+			withFetch(rrcache, func(_ context.Context, qname string, qtype uint16) (*core.RRset, error) {
+				switch {
+				case core.EqualNames(qname, secKid) && qtype == dns.TypeDS:
+					dsQuestions++
+					return bogusDS.Clone(), nil
+				case core.EqualNames(qname, secKid) && qtype == dns.TypeDNSKEY:
+					return kid.dnskey, nil
+				}
+				return nil, errors.New("no answer")
+			})
+
+			fullHold := time.Now().Add(bogusLifetime() - 10*time.Second)
+			for i := range 2 {
+				if got, _ := rrcache.ValidateRRset(context.Background(), kid.www.Clone()); got != ValidationStateBogus {
+					t.Fatalf("kid's signed www, validation %d: %s, want bogus", i+1, ValidationStateToString[got])
+				}
+				z, ok := rrcache.ZoneMap.Get(secKid)
+				if !ok {
+					t.Fatalf("%s has no zone entry after its keys were validated beneath a Bogus DS", secKid)
+				}
+				z.mu.Lock()
+				until := z.bogusUntil
+				z.mu.Unlock()
+				if z.GetState() != ValidationStateBogus || until.Before(fullHold) {
+					t.Fatalf("validation %d: %s is %s, held until %v; want bogus, held bogus-ttl from the fetch",
+						i+1, secKid, ValidationStateToString[z.GetState()], until)
+				}
+			}
+			if dsQuestions != c.dsQuestions {
+				t.Fatalf("%d DS question(s) for two validations, want %d", dsQuestions, c.dsQuestions)
+			}
+			v, err := rrcache.ValidateAnswer(context.Background(), unsigned(rrFrom(t, kidWWW+" 300 IN A 192.0.2.2")), nil)
+			if err != nil {
+				t.Fatalf("ValidateAnswer: %v", err)
+			}
+			if v.State != ValidationStateBogus || v.EDECode != dns.ExtendedErrorCodeDNSBogus || dsQuestions != c.dsQuestions {
+				t.Errorf("unsigned data from kid: %s, EDE %d, after %d more DS question(s); want bogus, EDE 6, after none",
+					ValidationStateToString[v.State], v.EDECode, dsQuestions-c.dsQuestions)
+			}
+		})
+	}
+}
+
+// holdBogus holds a zone Bogus for what it is given, bogus-ttl at most. A
+// hold still running that ends later is kept; one that has run out, or a
+// state that is not Bogus, gives way to the new hold.
+func TestHoldBogusKeepsALaterHold(t *testing.T) {
+	held := func(z *Zone) time.Duration {
+		z.mu.Lock()
+		defer z.mu.Unlock()
+		return time.Until(z.bogusUntil)
+	}
+	z := &Zone{ZoneName: secKid}
+	z.SetState(ValidationStateSecure)
+	z.holdBogus(time.Hour)
+	if d := held(z); z.GetState() != ValidationStateBogus || d > bogusLifetime() || d < bogusLifetime()-10*time.Second {
+		t.Fatalf("held for an hour: %s for %v; want bogus for bogus-ttl, %v", ValidationStateToString[z.GetState()], d, bogusLifetime())
+	}
+	z.holdBogus(time.Second)
+	if d := held(z); d < bogusLifetime()-10*time.Second {
+		t.Errorf("held for 1s during a hold of bogus-ttl: held for %v; want the later hold kept", d)
+	}
+	z.mu.Lock()
+	z.bogusUntil = time.Now().Add(-time.Millisecond)
+	z.mu.Unlock()
+	if st := z.GetState(); st != ValidationStateNone {
+		t.Fatalf("its hold run out: %s, want none", ValidationStateToString[st])
+	}
+	z.holdBogus(time.Minute / 2)
+	if d := held(z); z.GetState() != ValidationStateBogus || d > time.Minute/2 || d < time.Minute/2-10*time.Second {
+		t.Errorf("held for 30s once the last hold had run out: %s for %v; want bogus for 30s", ValidationStateToString[z.GetState()], d)
 	}
 }
 

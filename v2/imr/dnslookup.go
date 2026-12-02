@@ -3224,7 +3224,8 @@ func collectDSFromAuthority(authority []dns.RR, zonename string) (dsRRs, dsSigs 
 // zoneHasVerdict reports whether a ZoneMap entry holds a validation verdict. An
 // entry made before its zone was judged holds none, an Indeterminate state
 // reads as none once it has stood for cache.ZoneStateRecheck, and a Bogus one
-// once it has stood for cache.BogusTTL.
+// once its hold has run out: cache.BogusTTL at most, and no longer than the
+// Bogus DS entry it was held for when that was read from the cache.
 func zoneHasVerdict(z *cache.Zone) bool {
 	switch z.GetState() {
 	case cache.ValidationStateSecure, cache.ValidationStateInsecure,
@@ -3345,7 +3346,7 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 	// A child the referral has not made Secure is entered as its parent proves
 	// it (ReferralChildState), and so is one whose entry holds no verdict: an
 	// Indeterminate state reads as none once it has stood for ZoneStateRecheck,
-	// and a Bogus one once it has stood for BogusTTL.
+	// and a Bogus one once its hold has run out (zoneHasVerdict).
 	// This used to be Insecure whenever the resolver held any trust anchor, so a
 	// referral with its DS stripped turned DNSSEC off for the child. A DS that
 	// validated Insecure is decided the same way, by the parent's own state:
