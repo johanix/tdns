@@ -204,6 +204,10 @@ type Zone struct {
 	// bogusUntil is when a Bogus state set by holdBogus lapses, at most
 	// BogusTTL after it was set; zero for a state set otherwise.
 	bogusUntil time.Time
+	// dsExpires is the expiry, in data time, of the DS entry a Bogus state
+	// set by holdBogus mirrors: the state lapses when that entry does. Zero
+	// for a hold of BogusTTL, and for a state set otherwise.
+	dsExpires time.Time
 }
 
 // GetState returns the current validation state of the zone. An Indeterminate
@@ -227,7 +231,12 @@ type Zone struct {
 // has run out, which may be before BogusTTL.
 //
 // The clocks are elapsed time, not data time (clock.go): they pace how often
-// the resolver looks at a zone again.
+// the resolver looks at a zone again. A hold that mirrors a DS entry also
+// lapses once that entry has expired in data time, the clock its expiry is
+// read in: a test clock moved past it ends the hold, as it ends the entry.
+// The hold ran on, Bogus, for the elapsed time it had left, up to BogusTTL,
+// and unsigned data from the zone was SERVFAIL with no question to the zone
+// above about the DS.
 // Thread-safe: acquires mu lock.
 func (z *Zone) GetState() ValidationState {
 	if z == nil {
@@ -249,6 +258,8 @@ func (z *Zone) GetState() ValidationState {
 			return ValidationStateNone
 		case z.State == ValidationStateBogus && !z.bogusUntil.IsZero() && now.After(z.bogusUntil):
 			return ValidationStateNone
+		case z.State == ValidationStateBogus && !z.dsExpires.IsZero() && !Now().Before(z.dsExpires):
+			return ValidationStateNone
 		}
 	}
 	return z.State
@@ -265,6 +276,7 @@ func (z *Zone) SetState(state ValidationState) {
 	z.State = state
 	z.stateSince = time.Now()
 	z.bogusUntil = time.Time{}
+	z.dsExpires = time.Time{}
 }
 
 // holdBogus sets the zone's state to Bogus, held for BogusTTL (GetState), or
@@ -279,9 +291,9 @@ func (z *Zone) SetState(state ValidationState) {
 // The time the entry has left is read here, under mu, with the clock the
 // hold starts from: read by the caller and handed over, any delay before
 // mu was taken was added to the hold, past the entry's expiry. It is data
-// time, and the hold runs on elapsed time (clock.go): the zone lapses with
-// the entry while the two run at the same pace, which they do unless a test
-// clock is moved.
+// time, and the hold runs on elapsed time (clock.go); dsExpires is kept
+// with it, and GetState lets the hold lapse at whichever comes first, so a
+// test clock moved past the entry's expiry ends it too.
 // Thread-safe: acquires mu lock.
 func (z *Zone) holdBogus(dsExpires time.Time) {
 	if z == nil {
@@ -311,6 +323,7 @@ func (z *Zone) holdBogus(dsExpires time.Time) {
 	z.State = ValidationStateBogus
 	z.stateSince = now
 	z.bogusUntil = until
+	z.dsExpires = dsExpires
 }
 
 type CacheContext uint8

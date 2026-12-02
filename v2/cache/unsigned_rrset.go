@@ -246,11 +246,16 @@ func (rrcache *RRsetCacheT) SetZoneState(name string, state ValidationState) {
 }
 
 // holdZoneBogus is SetZoneState for a Bogus state held for BogusTTL, or
-// until dsExpires, in data time, when that is sooner (Zone.holdBogus).
+// until dsExpires, in data time, when that is sooner (Zone.holdBogus). A
+// zone it does not know is not entered for a deadline that has passed: the
+// hold holds nothing, and the entry was left with no state.
 func (rrcache *RRsetCacheT) holdZoneBogus(name string, dsExpires time.Time) {
 	for {
 		if zone, ok := rrcache.ZoneMap.Get(name); ok {
 			zone.holdBogus(dsExpires)
+			return
+		}
+		if !dsExpires.IsZero() && Until(dsExpires) <= 0 {
 			return
 		}
 		zone := &Zone{ZoneName: name}

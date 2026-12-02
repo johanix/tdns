@@ -438,6 +438,63 @@ func TestAZoneHeldForADSIsHeldNoLongerThanTheEntryHasLeftWhenHeld(t *testing.T) 
 	}
 }
 
+// A zone held Bogus for a DS entry read from the cache lapses when the
+// entry expires in data time, the clock its expiry is read in, as well as
+// when its hold runs out in elapsed time: a test clock moved past the
+// entry's expiry ends the hold at once. The hold ran on for the elapsed
+// time it had left. A hold of BogusTTL, for a DS the validation fetched,
+// mirrors no entry, and a move of the clock does not end it; nor does one
+// that does not reach the entry's expiry. No sleep: the clock is a file.
+func TestAZoneHeldForADSLapsesWhenTheEntryExpiresInDataTime(t *testing.T) {
+	start := time.Now().Truncate(time.Second)
+	_, path := useFaketime(t, start)
+	for _, c := range []struct {
+		name      string
+		dsExpires time.Time // zero: a DS the validation fetched
+		moved     time.Duration
+		want      ValidationState
+	}{
+		{"the clock moved past the entry's expiry", start.Add(30 * time.Second), time.Hour, ValidationStateNone},
+		{"the clock moved, short of the entry's expiry", start.Add(30 * time.Second), 20 * time.Second, ValidationStateBogus},
+		{"a hold of bogus-ttl, the clock moved", time.Time{}, time.Hour, ValidationStateBogus},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			writeFaketime(t, path, start)
+			z := &Zone{ZoneName: secKid}
+			z.holdBogus(c.dsExpires)
+			if st := z.GetState(); st != ValidationStateBogus {
+				t.Fatalf("held: %s; want bogus", ValidationStateToString[st])
+			}
+			writeFaketime(t, path, start.Add(c.moved))
+			if st := z.GetState(); st != c.want {
+				t.Errorf("the clock moved on %v: %s; want %s", c.moved, ValidationStateToString[st], ValidationStateToString[c.want])
+			}
+			// A state set otherwise mirrors no DS entry.
+			z.SetState(ValidationStateBogus)
+			if st := z.GetState(); st != ValidationStateBogus {
+				t.Errorf("set bogus after the hold: %s; want bogus", ValidationStateToString[st])
+			}
+		})
+	}
+}
+
+// A zone the cache does not know is not entered for a DS entry that has
+// expired: the hold holds nothing (Zone.holdBogus), and the entry was left
+// in the zone map with no state.
+func TestAZoneHeldForAnExpiredDSEntryIsNotEntered(t *testing.T) {
+	start := time.Now().Truncate(time.Second)
+	useFaketime(t, start)
+	rrcache, _ := secCache(t)
+	rrcache.holdZoneBogus(secKid, start.Add(-time.Second))
+	if z, ok := rrcache.ZoneMap.Get(secKid); ok {
+		t.Errorf("zone %s entered, %s; want it not entered", secKid, ValidationStateToString[z.GetState()])
+	}
+	rrcache.holdZoneBogus(secKid, start.Add(30*time.Second))
+	if z, ok := rrcache.ZoneMap.Get(secKid); !ok || z.GetState() != ValidationStateBogus {
+		t.Errorf("zone %s not held bogus for a DS entry with time left (known %v)", secKid, ok)
+	}
+}
+
 // THE DEFECT. A denial that proves nothing -- it has no RRSIGs, or its
 // records validate Insecure -- was Insecure outside a zone held Secure, a
 // zone held Bogus included, where unsigned data is Bogus. kid is held Bogus,
