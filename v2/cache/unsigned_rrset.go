@@ -40,7 +40,7 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 		name = parentOf(name)
 	}
 	what := rrset.Name + " " + dns.TypeToString[rrset.RRtype]
-	zoneName, zone := rrcache.closestKnownZone(name)
+	zoneName, zone, zstate := rrcache.closestKnownZone(name)
 	if zone == nil {
 		// No zone found - return indeterminate without flagging an error
 		// This can happen during priming before zone state is established
@@ -50,9 +50,11 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 		return ValidationStateIndeterminate, bogusReason{}
 	}
 	// closestKnownZone passes over entries that do not decide (judgedZone), so
-	// the state is a verdict, and any verdict but Secure is the data's too: a
-	// zone held Bogus serves nothing, signed or not.
-	switch state := zone.GetState(); state {
+	// the state it chose the zone by is a verdict, and any verdict but Secure
+	// is the data's too: a zone held Bogus serves nothing, signed or not. The
+	// zone's state is not read again: a Bogus state that lapsed since read as
+	// none, and the data was served with no verdict at all.
+	switch state := zstate; state {
 	case ValidationStateSecure:
 	case ValidationStateBogus:
 		return state, bogusf(dns.ExtendedErrorCodeDNSBogus, "%s is in %s, which is bogus", what, zoneName)
@@ -104,11 +106,14 @@ func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname
 		name = parentOf(name)
 	}
 	what := "the denial of " + qname + " " + dns.TypeToString[qtype]
-	zoneName, z := rrcache.closestKnownZone(name)
+	// As in unsignedRRsetState, the state closestKnownZone chose the zone by
+	// decides. Read again, a Bogus state that lapsed in between read as none,
+	// and the denial was Insecure without the zone above asked.
+	zoneName, z, zstate := rrcache.closestKnownZone(name)
 	if z == nil {
 		return ValidationStateInsecure, bogusReason{}
 	}
-	switch z.GetState() {
+	switch zstate {
 	case ValidationStateSecure:
 	case ValidationStateBogus:
 		return ValidationStateBogus, bogusf(dns.ExtendedErrorCodeDNSBogus, "%s is in %s, which is bogus", what, zoneName)
@@ -159,20 +164,31 @@ func (rrcache *RRsetCacheT) belowSecureZone(ctx context.Context, zoneName, name,
 }
 
 // closestKnownZone is the ZoneMap entry at name or nearest above it that decides
-// for the names below it (judgedZone), the root included. The root used to be
-// passed over, and unsigned data that no zone below it claimed -- the root's
-// own, or a name under a TLD not met yet -- was Indeterminate and served, even
-// with the root held Secure under its trust anchor.
-func (rrcache *RRsetCacheT) closestKnownZone(name string) (string, *Zone) {
+// for the names below it (judgedZone), the root included, and the state it
+// decides with: the one reading of the zone's state that chose it, which the
+// caller decides with. The root used to be passed over, and unsigned data that
+// no zone below it claimed -- the root's own, or a name under a TLD not met yet
+// -- was Indeterminate and served, even with the root held Secure under its
+// trust anchor.
+func (rrcache *RRsetCacheT) closestKnownZone(name string) (string, *Zone, ValidationState) {
 	for n := dns.Fqdn(name); ; n = parentOf(n) {
-		if zone, ok := rrcache.ZoneMap.Get(n); ok && rrcache.judgedZone(n, zone) {
-			return n, zone
+		if zone, ok := rrcache.ZoneMap.Get(n); ok {
+			if state, judged := rrcache.judgedZone(n, zone); judged {
+				if testHookZoneChosen != nil {
+					testHookZoneChosen(n, zone)
+				}
+				return n, zone, state
+			}
 		}
 		if n == "." {
-			return "", nil
+			return "", nil, ValidationStateNone
 		}
 	}
 }
+
+// testHookZoneChosen, when set, runs in closestKnownZone once it has chosen
+// zone, the entry for name, by its state: where a test lets that state lapse.
+var testHookZoneChosen func(name string, zone *Zone)
 
 // proofNames lists, top down, the names whose DS decides whether unsigned data
 // at name is legitimate below the secure zone zoneName: every name below the
