@@ -3129,17 +3129,18 @@ func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r 
 			imr.Cache.Logger.Printf("*** handleAnswer: validated RRset for %s %s:\n%s", qname, dns.TypeToString[qtype], rrset.String(imr.LineWidth))
 		}
 		cr := &cache.CachedRRset{
-			Name:          qname,
-			RRtype:        qtype,
-			Rcode:         uint8(r.MsgHdr.Rcode),
-			RRset:         &rrset,
-			Context:       cache.ContextAnswer,
-			State:         vstate,
-			EDECode:       verdict.EDECode,
-			EDEText:       verdict.EDEText,
-			WildcardProof: verdict.Proof,
-			Expiration:    cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
-			Transport:     transport,
+			Name:            qname,
+			RRtype:          qtype,
+			Rcode:           uint8(r.MsgHdr.Rcode),
+			RRset:           &rrset,
+			Context:         cache.ContextAnswer,
+			State:           vstate,
+			EDECode:         verdict.EDECode,
+			EDEText:         verdict.EDEText,
+			SignerKeysBogus: verdict.SignerKeysBogus,
+			WildcardProof:   verdict.Proof,
+			Expiration:      cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
+			Transport:       transport,
 		}
 		imr.Cache.Set(qname, qtype, cr)
 		if qtype == dns.TypeSVCB || qtype == core.TypeTSYNC {
@@ -3319,16 +3320,17 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		// zone below takes (validateDNSKEYs), as for a DS fetched on its own.
 		imr.noteDSEncountered(dsRRs)
 		imr.Cache.Set(zonename, dns.TypeDS, &cache.CachedRRset{
-			Name:       zonename,
-			RRtype:     dns.TypeDS,
-			Rcode:      uint8(r.MsgHdr.Rcode),
-			RRset:      dsRRset,
-			Context:    cache.ContextReferral,
-			State:      vstate,
-			EDECode:    verdict.EDECode,
-			EDEText:    verdict.EDEText,
-			Expiration: cache.Now().Add(cache.GetMinTTL(dsRRs)),
-			Transport:  transport,
+			Name:            zonename,
+			RRtype:          dns.TypeDS,
+			Rcode:           uint8(r.MsgHdr.Rcode),
+			RRset:           dsRRset,
+			Context:         cache.ContextReferral,
+			State:           vstate,
+			EDECode:         verdict.EDECode,
+			EDEText:         verdict.EDEText,
+			SignerKeysBogus: verdict.SignerKeysBogus,
+			Expiration:      cache.Now().Add(cache.GetMinTTL(dsRRs)),
+			Transport:       transport,
 		})
 		// A DS that validated makes the child Secure. Any other verdict proves
 		// nothing about the child by itself, and ReferralChildState below
@@ -3659,16 +3661,17 @@ func (imr *Imr) revalidateReferralNS(ctx context.Context, zonename string, serve
 	// expired answer is replaced.
 	if err == nil {
 		imr.Cache.SetUnless(zonename, dns.TypeNS, &cache.CachedRRset{
-			Name:       zonename,
-			RRtype:     dns.TypeNS,
-			Rcode:      uint8(rcode),
-			RRset:      rrset,
-			Context:    cache.ContextAnswer,
-			State:      verdict.State,
-			EDECode:    verdict.EDECode,
-			EDEText:    verdict.EDEText,
-			Expiration: cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
-			Transport:  core.TransportDo53, // revalidateReferralNS - default to Do53
+			Name:            zonename,
+			RRtype:          dns.TypeNS,
+			Rcode:           uint8(rcode),
+			RRset:           rrset,
+			Context:         cache.ContextAnswer,
+			State:           verdict.State,
+			EDECode:         verdict.EDECode,
+			EDEText:         verdict.EDEText,
+			SignerKeysBogus: verdict.SignerKeysBogus,
+			Expiration:      cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
+			Transport:       core.TransportDo53, // revalidateReferralNS - default to Do53
 		}, func(stored cache.CachedRRset) bool {
 			return stored.Context == cache.ContextAnswer && stored.Expiration.After(cache.Now())
 		})
@@ -3779,17 +3782,18 @@ func (imr *Imr) revalidateGlueRR(ctx context.Context, zonename, host string, rrt
 		imr.Cache.Logger.Printf("*** revalidateGlueRR: Error from ValidateRRsetVerdict: %v", err)
 	}
 	imr.Cache.Set(host, rrtype, &cache.CachedRRset{
-		Name:          host,
-		RRtype:        rrtype,
-		Rcode:         uint8(dns.RcodeSuccess),
-		RRset:         rrset,
-		Context:       cache.ContextAnswer,
-		State:         verdict.State,
-		EDECode:       verdict.EDECode,
-		EDEText:       verdict.EDEText,
-		WildcardProof: proof,
-		Expiration:    cache.Now().Add(cache.GetMinTTL(rrset.RRs)), // XXX: This will be overridden by imr.Cache.Set(). TODO: Fix this.
-		Transport:     core.TransportDo53,                          // revalidateGlueRR - default to Do53
+		Name:            host,
+		RRtype:          rrtype,
+		Rcode:           uint8(dns.RcodeSuccess),
+		RRset:           rrset,
+		Context:         cache.ContextAnswer,
+		State:           verdict.State,
+		EDECode:         verdict.EDECode,
+		EDEText:         verdict.EDEText,
+		SignerKeysBogus: verdict.SignerKeysBogus,
+		WildcardProof:   proof,
+		Expiration:      cache.Now().Add(cache.GetMinTTL(rrset.RRs)), // XXX: This will be overridden by imr.Cache.Set(). TODO: Fix this.
+		Transport:       core.TransportDo53,                          // revalidateGlueRR - default to Do53
 	})
 }
 

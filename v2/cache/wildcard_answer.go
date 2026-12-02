@@ -31,6 +31,11 @@ type AnswerVerdict struct {
 	// the validation knows: 1, 6, 7, 8, 9 or 10.
 	EDECode uint16
 	EDEText string
+	// SignerKeysBogus is set on a Bogus RRset whose signer's keys do not
+	// validate beneath its DS or trust anchor, as DenialVerdict has it: what
+	// failed is not the RRset's own signatures. Stored with the verdict
+	// (CachedRRset.SignerKeysBogus), it is reused with it.
+	SignerKeysBogus bool
 	// Proof is set when the RRset carries an expansion signature: the NSEC and
 	// NSEC3 RRsets of the authority section that the signer's zone signed.
 	Proof []*core.RRset
@@ -51,10 +56,11 @@ func (rrcache *RRsetCacheT) ValidateAnswer(ctx context.Context, rrset *core.RRse
 	return rrcache.validateExpansion(ctx, rrset, authority)
 }
 
-// setBogusReason gives a Bogus verdict the EDE that says why.
+// setBogusReason gives a Bogus verdict the EDE that says why, and whether it
+// was the signer's keys that failed.
 func (v *AnswerVerdict) setBogusReason(why bogusReason) {
 	if v.State == ValidationStateBogus {
-		v.EDECode, v.EDEText = why.code, why.text
+		v.EDECode, v.EDEText, v.SignerKeysBogus = why.code, why.text, why.keys
 	}
 }
 
@@ -73,7 +79,7 @@ func (rrcache *RRsetCacheT) validateWithKeptProof(ctx context.Context, rrset *co
 	v, err := rrcache.validateExpansion(ctx, rrset, kept)
 	var why bogusReason
 	if v.State == ValidationStateBogus {
-		why = bogusReason{code: v.EDECode, text: v.EDEText}
+		why = bogusReason{code: v.EDECode, text: v.EDEText, keys: v.SignerKeysBogus}
 	}
 	return v.State, why, err
 }

@@ -401,6 +401,32 @@ func TestADenialSaysWhetherItsSignersKeysFailed(t *testing.T) {
 	}
 }
 
+// A verdict reused from the cache says whether it was the signer's keys that
+// failed, as the validation that reached it did. kid's SOA is validated on
+// its own and cached as the resolver caches an answer, and a denial carrying
+// the same SOA reuses its verdict: it said the denial's own records failed.
+func TestAReusedVerdictSaysWhetherItsSignersKeysFailed(t *testing.T) {
+	ksk := kidKey(t, 257)
+	const nx = "nx." + secKid
+	soa := ksk.sign(t, soaFor(t, secKid))
+	nsec := ksk.sign(t, rrFrom(t, secKid+" 300 IN NSEC zzz."+secKid+" SOA NS RRSIG NSEC DNSKEY"))
+	rrcache := kidWithDS(t, kidKey(t, 257).key.ToDS(dns.SHA256), ksk.sign(t, ksk.key))
+
+	a, err := rrcache.ValidateAnswer(context.Background(), soa, nil)
+	if err != nil || a.State != ValidationStateBogus || a.EDECode != dns.ExtendedErrorCodeDNSKEYMissing || !a.SignerKeysBogus {
+		t.Fatalf("the SOA: %s, EDE %d, signer's keys bogus %v, error %v; want bogus, EDE 9, true",
+			ValidationStateToString[a.State], a.EDECode, a.SignerKeysBogus, err)
+	}
+	rrcache.Set(secKid, dns.TypeSOA, &CachedRRset{Name: secKid, RRtype: dns.TypeSOA, Context: ContextAnswer, RRset: soa,
+		State: a.State, EDECode: a.EDECode, EDEText: a.EDEText, SignerKeysBogus: a.SignerKeysBogus})
+
+	v, err := rrcache.ValidateDenial(context.Background(), nx, dns.TypeA, dns.RcodeNameError, []*core.RRset{soa, nsec})
+	if err == nil || v.State != ValidationStateBogus || v.EDECode != dns.ExtendedErrorCodeDNSKEYMissing || !v.SignerKeysBogus {
+		t.Errorf("the denial: %s, EDE %d, signer's keys bogus %v, error %v; want bogus, EDE 9, true, an error",
+			ValidationStateToString[v.State], v.EDECode, v.SignerKeysBogus, err)
+	}
+}
+
 // A denial stripped of its RRSIGs below a zone held Secure is Bogus with EDE
 // 10, RRSIGs Missing, as an answer stripped of them is (#1219).
 func TestAStrippedDenialIsEDE10(t *testing.T) {

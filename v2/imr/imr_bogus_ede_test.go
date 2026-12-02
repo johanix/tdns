@@ -275,6 +275,36 @@ func TestADenialThroughKeysThatFailIsServedToACDClient(t *testing.T) {
 	}
 }
 
+// THE DEFECT. kid's SOA, asked for on its own, fails through keys that match
+// no DS, and is cached Bogus with EDE 9. A denial from kid carries the same
+// signed SOA, and its validation reused that verdict without knowing that it
+// was the signer's keys that failed: the denial read as one whose own records
+// fail, was not taken, and a client that set CD was answered SERVFAIL, where
+// it got the denial when the SOA had not been asked for first. The verdict
+// cached keeps whose failure it was now.
+func TestADenialThroughKeysThatFailIsServedToACDClientAfterItsSOA(t *testing.T) {
+	const nx, alias = "nx." + fwdSecKid, "alias." + fwdSecParent
+	for _, mode := range []string{"forwarded", "iterative"} {
+		t.Run(mode, func(t *testing.T) {
+			parent, ksk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecKid)
+			ds := newFwdSecKey(t, fwdSecKid).dnskey.ToDS(dns.SHA256) // matches no key of kid
+			answers := kidDenialAnswers(t, parent, ksk, ds, false, nx, alias)
+			answers[fwdSecKid+" SOA"] = &dns.Msg{Answer: answers[nx+" A"].Ns[:2]} // the denial's SOA and its RRSIG
+			imr := kidImr(t, mode == "iterative", parent, answers)
+			if m := askKidCD(t, imr, fwdSecKid, dns.TypeSOA, false); m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSKEYMissing {
+				t.Fatalf("SOA: rcode %s, EDE %d; want SERVFAIL, EDE 9", dns.RcodeToString[m.Rcode], edeOf(m))
+			}
+			if m := askKidCD(t, imr, nx, dns.TypeA, true); m.Rcode != dns.RcodeNameError || m.AuthenticatedData || edeOf(m) != 0 {
+				t.Errorf("CD: rcode %s, AD %v, EDE %d; want NXDOMAIN, no AD, no EDE",
+					dns.RcodeToString[m.Rcode], m.AuthenticatedData, edeOf(m))
+			}
+			if m := askKidCD(t, imr, nx, dns.TypeA, false); m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSKEYMissing {
+				t.Errorf("rcode %s, EDE %d; want SERVFAIL, EDE 9", dns.RcodeToString[m.Rcode], edeOf(m))
+			}
+		})
+	}
+}
+
 // A CNAME chain that ends in a denial that fails validation is SERVFAIL with
 // the denial's EDE. Where the denial's signer's keys fail it is cached Bogus,
 // and the chain is served from the cache, to a client that set CD as well;

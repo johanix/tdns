@@ -51,7 +51,14 @@ type CachedRRset struct {
 	Expiration time.Time
 	EDECode    uint16
 	EDEText    string
-	Transport  core.Transport // Transport used to receive this data (for privacy tracking)
+	// SignerKeysBogus is set on an entry held Bogus because the keys of the
+	// zone that signed it do not validate beneath its DS or trust anchor, not
+	// because of its own signatures (AnswerVerdict.SignerKeysBogus). A
+	// validation that reuses the verdict (reusableVerdict) needs it as much
+	// as the EDE: a denial whose records fail through their signer's keys is
+	// taken, and one whose own records fail is not (DenialVerdict).
+	SignerKeysBogus bool
+	Transport       core.Transport // Transport used to receive this data (for privacy tracking)
 	// SynthesizedFrom is set on a CNAME synthesized from a DNAME (RFC 6672):
 	// the owner of that DNAME. The CNAME itself is unsigned. The DNAME's own
 	// entry carries the signature and the verdict, and is served beside it.

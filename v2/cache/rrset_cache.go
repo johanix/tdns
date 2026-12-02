@@ -341,7 +341,8 @@ func stillJudged(stored, judged *CachedRRset) bool {
 	}
 	return stored.Name == judged.Name && stored.RRtype == judged.RRtype && stored.Rcode == judged.Rcode &&
 		stored.CompactDenial == judged.CompactDenial && stored.Ttl == judged.Ttl && stored.Context == judged.Context &&
-		stored.EDECode == judged.EDECode && stored.EDEText == judged.EDEText && stored.Transport == judged.Transport &&
+		stored.EDECode == judged.EDECode && stored.EDEText == judged.EDEText &&
+		stored.SignerKeysBogus == judged.SignerKeysBogus && stored.Transport == judged.Transport &&
 		stored.SynthesizedFrom == judged.SynthesizedFrom &&
 		sameRRsets(stored.NegAuthority, judged.NegAuthority) && sameRRsets(stored.WildcardProof, judged.WildcardProof)
 }
@@ -1534,7 +1535,8 @@ func (rrcache *RRsetCacheT) SetVerdict(judged *CachedRRset, state ValidationStat
 		if !stillJudged(&stored, judged) {
 			return stored, false
 		}
-		stored.State, stored.EDECode, stored.EDEText = state, edeCode, edeText
+		// The verdict is new, and says nothing about whose keys failed.
+		stored.State, stored.EDECode, stored.EDEText, stored.SignerKeysBogus = state, edeCode, edeText, false
 		if stored.RRset != nil && len(stored.RRset.RRs) > 0 {
 			storedAt := stored.Expiration.Add(-time.Duration(stored.Ttl) * time.Second)
 			ttl, exp := entryLifetime(&stored, judged.RRtype, storedAt, GetTTLLimits(), ttlBounded(stored.Context))

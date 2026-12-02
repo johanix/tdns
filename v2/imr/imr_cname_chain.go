@@ -289,8 +289,8 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 		imr.Cache.Set(dname.Name, dns.TypeDNAME, &cache.CachedRRset{
 			Name: dname.Name, RRtype: dns.TypeDNAME, Rcode: uint8(dns.RcodeSuccess), RRset: dname,
 			Context: cache.ContextAnswer, State: v.State, EDECode: v.EDECode, EDEText: v.EDEText,
-			WildcardProof: v.Proof,
-			Expiration:    now.Add(cache.GetMinTTL(dname.RRs)), Transport: transport,
+			SignerKeysBogus: v.SignerKeysBogus, WildcardProof: v.Proof,
+			Expiration: now.Add(cache.GetMinTTL(dname.RRs)), Transport: transport,
 		})
 		target := synthesizeFromDNAME(qname, dname.Name, d.Target)
 		if !core.EqualNames(cn.Target, target) {
@@ -305,7 +305,7 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 		// is Bogus: a link held Bogus with no code is served as DNSSEC
 		// Bogus, an expired DNAME signature among them. Not its proof,
 		// which is the DNAME's, served beside the DNAME.
-		verdict = cache.AnswerVerdict{State: v.State, EDECode: v.EDECode, EDEText: v.EDEText}
+		verdict = cache.AnswerVerdict{State: v.State, EDECode: v.EDECode, EDEText: v.EDEText, SignerKeysBogus: v.SignerKeysBogus}
 		synthesizedFrom = dname.Name
 	} else {
 		link.RRs = []dns.RR{cn}
@@ -320,8 +320,8 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 	entry := &cache.CachedRRset{
 		Name: qname, RRtype: dns.TypeCNAME, Rcode: uint8(dns.RcodeSuccess), RRset: link,
 		Context: cache.ContextAnswer, State: verdict.State, EDECode: verdict.EDECode, EDEText: verdict.EDEText,
-		WildcardProof: verdict.Proof,
-		Expiration:    expire, Transport: transport,
+		SignerKeysBogus: verdict.SignerKeysBogus, WildcardProof: verdict.Proof,
+		Expiration: expire, Transport: transport,
 		SynthesizedFrom: synthesizedFrom,
 	}
 	imr.Cache.Set(qname, dns.TypeCNAME, entry)

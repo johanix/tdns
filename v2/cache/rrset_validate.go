@@ -189,8 +189,8 @@ func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *c
 // keys is set when the failure is the signer's: its DNSKEY RRset does not
 // validate beneath its DS or trust anchor. The RRset's own signatures are
 // not what failed, and another server of the zone would send the same RRset
-// to the same verdict (DenialVerdict). A verdict reused from the cache does
-// not say, and counts as the RRset's own failure.
+// to the same verdict (DenialVerdict). A verdict reused from the cache says
+// so when it was stored with it (CachedRRset.SignerKeysBogus).
 type bogusReason struct {
 	code uint16
 	text string
@@ -406,7 +406,11 @@ func (rrcache *RRsetCacheT) validateRRset(ctx context.Context, rrset *core.RRset
 
 // reusableVerdict returns the verdict cached for rrset, when the entry holds
 // the same RRs and RRSIGs, has not expired, and its verdict can be reused. A
-// Bogus verdict comes with the EDE stored with it, which says why.
+// Bogus verdict comes with the EDE stored with it, which says why, and with
+// whether it was the signer's keys that failed (CachedRRset.SignerKeysBogus).
+// It came without that: an SOA asked for on its own and cached Bogus through
+// keys that match no DS made a denial carrying the same SOA read as one whose
+// own records fail, and the denial was not taken.
 func (rrcache *RRsetCacheT) reusableVerdict(rrset *core.RRset) (ValidationState, bogusReason, bool) {
 	// Only a verdict that can be served as it stands is reused
 	// (ValidationState.Reusable). Not the zero value: a cached entry written
@@ -426,7 +430,7 @@ func (rrcache *RRsetCacheT) reusableVerdict(rrset *core.RRset) (ValidationState,
 	}
 	var why bogusReason
 	if cached.State == ValidationStateBogus {
-		why = bogusReason{code: cached.EDECode, text: cached.EDEText}
+		why = bogusReason{code: cached.EDECode, text: cached.EDEText, keys: cached.SignerKeysBogus}
 	}
 	return cached.State, why, true
 }
@@ -1059,6 +1063,7 @@ func (rrcache *RRsetCacheT) backfillDS(ctx context.Context, name string) *Cached
 		EDEText:    why.text,
 		Expiration: Now().Add(GetMinTTL(fetched.RRs)),
 	}
+	entry.SignerKeysBogus = vstate == ValidationStateBogus && why.keys
 	rrcache.Set(name, dns.TypeDS, entry)
 	if rrcache.Verbose {
 		rrcache.Logger.Printf("backfillDS: fetched+validated DS for %q (state=%s)", name, ValidationStateToString[vstate])
