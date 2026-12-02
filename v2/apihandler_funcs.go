@@ -78,6 +78,7 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 
 		var resp *KeystoreResponse
 		var tsigCacheDelta *TsigCacheDelta
+		var httpStatus int // 0: 200
 		tsigMgmt := kp.Command == "tsig-mgmt"
 		if tsigMgmt {
 			confMu.Lock()
@@ -197,6 +198,9 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 				confMu.Unlock()
 			}
 			w.Header().Set("Content-Type", "application/json")
+			if httpStatus != 0 {
+				w.WriteHeader(httpStatus)
+			}
 			json.NewEncoder(w).Encode(resp)
 		}()
 
@@ -256,6 +260,19 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 				if kp.Owner == "" {
 					kp.Owner = CallerApiOwner(r.Context())
 				}
+			case "delete":
+				// A read-write client deletes only its own keys; admin any.
+				if rerr := tsigDeleteRefusal(r.Context(), tx, kp); rerr != nil {
+					id, _ := ApiIdentityFrom(r.Context())
+					lgApi.Info("keystore tsig-mgmt delete refused", "client", id.Name, "role", id.Role, "key", kp.TsigKeyname, "err", rerr)
+					err = rerr
+					httpStatus = http.StatusForbidden
+					resp = &KeystoreResponse{Time: time.Now(), Error: true, ErrorMsg: rerr.Error()}
+					break
+				}
+			}
+			if err != nil {
+				break
 			}
 			resp, err = kdb.TsigKeyMgmt(conf, tx, kp)
 			if err != nil {

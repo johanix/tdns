@@ -236,6 +236,105 @@ func TestKeystoreTsigAddOwnerNeedsAdmin(t *testing.T) {
 	}
 }
 
+// A read-write client deletes only TSIG keys it owns: the ones it added
+// (owner cert:<its name>) and ones handed to it with setowner. Not another
+// client's, not an operator's ("api"). Admin deletes any of them.
+func TestKeystoreTsigDeleteOwnKeysOnly(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	handler := kdb.APIkeystore(&Config{})
+	call := func(id *ApiIdentity, kp KeystorePost) (int, KeystoreResponse) {
+		t.Helper()
+		b, err := json.Marshal(kp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/keystore", bytes.NewReader(b))
+		if id != nil {
+			r = r.WithContext(context.WithValue(r.Context(), apiIdentityKey{}, *id))
+		}
+		w := httptest.NewRecorder()
+		handler(w, r)
+		var kr KeystoreResponse
+		if err := json.NewDecoder(w.Result().Body).Decode(&kr); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		return w.Code, kr
+	}
+	add := func(id *ApiIdentity, name string) {
+		t.Helper()
+		st, kr := call(id, KeystorePost{Command: "tsig-mgmt", SubCommand: "add",
+			TsigKeyname: name, TsigAlgorithm: "hmac-sha256", TsigSecret: "c2VjcmV0LWQtMDEyMzQ1Njc4OQ=="})
+		if st != 200 || kr.Error {
+			t.Fatalf("add %s: %d %q", name, st, kr.ErrorMsg)
+		}
+	}
+	del := func(id *ApiIdentity, name string) (int, KeystoreResponse) {
+		t.Helper()
+		return call(id, KeystorePost{Command: "tsig-mgmt", SubCommand: "delete", TsigKeyname: name})
+	}
+	present := func(name string) bool {
+		_, err := getTsigKeystoreByName(kdb, name)
+		return err == nil
+	}
+	bob := &ApiIdentity{Name: "bob", Role: RoleReadWrite, Via: ApiViaCertificate}
+	alice := &ApiIdentity{Name: "alice", Role: RoleReadWrite, Via: ApiViaCertificate}
+	admin := &ApiIdentity{Name: "local", Role: RoleAdmin, Via: "local socket"}
+
+	add(bob, "bob1.example.")
+	add(alice, "alice1.example.")
+	add(admin, "op1.example.")
+	if row, err := getTsigKeystoreByName(kdb, "bob1.example."); err != nil || row.Owner != "cert:bob" {
+		t.Fatalf("bob's key: %+v %v, want owner cert:bob", row, err)
+	}
+
+	// Someone else's key: refused, and still there.
+	for _, tc := range []struct {
+		id   *ApiIdentity
+		who  string
+		name string
+	}{
+		{bob, "bob", "alice1.example."},
+		{bob, "bob", "op1.example."},
+		{alice, "alice", "bob1.example."},
+		{nil, "no identity", "bob1.example."},
+	} {
+		st, kr := del(tc.id, tc.name)
+		if st != 403 || !strings.Contains(kr.ErrorMsg, "only its own keys") {
+			t.Errorf("%s deletes %s: %d %q, want 403 only its own keys", tc.who, tc.name, st, kr.ErrorMsg)
+		}
+		if !present(tc.name) {
+			t.Errorf("%s's refused delete removed %s", tc.who, tc.name)
+		}
+	}
+
+	// Its own key: deleted.
+	if st, kr := del(bob, "bob1.example."); st != 200 || kr.Error {
+		t.Errorf("bob deletes his own key: %d %q", st, kr.ErrorMsg)
+	}
+	if present("bob1.example.") {
+		t.Error("bob's own key is still there after his delete")
+	}
+
+	// A key handed over with setowner is the new owner's to delete.
+	if st, kr := call(admin, KeystorePost{Command: "tsig-mgmt", SubCommand: "setowner",
+		TsigKeyname: "op1.example.", Owner: "cert:bob"}); st != 200 || kr.Error {
+		t.Fatalf("setowner: %d %q", st, kr.ErrorMsg)
+	}
+	if st, kr := del(bob, "op1.example."); st != 200 || kr.Error {
+		t.Errorf("bob deletes a key handed to him: %d %q", st, kr.ErrorMsg)
+	}
+
+	// A key that is not there: TsigKeyMgmt says so, as before.
+	if st, kr := del(bob, "none.example."); !kr.Error || !strings.Contains(kr.ErrorMsg, "not found") {
+		t.Errorf("bob deletes a missing key: %d %q, want not found", st, kr.ErrorMsg)
+	}
+
+	// Admin deletes anyone's.
+	if st, kr := del(admin, "alice1.example."); st != 200 || kr.Error {
+		t.Errorf("admin deletes alice's key: %d %q", st, kr.ErrorMsg)
+	}
+}
+
 // Every subcommand apiSubCommandRoles names must still be a case of the
 // handler it reaches, and its route and command must be in apiRouteRoles.
 func TestApiSubCommandRolesMatchTheHandlers(t *testing.T) {

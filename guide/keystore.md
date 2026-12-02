@@ -59,7 +59,9 @@ whole keystore in a single call that needs no prior knowledge of what is in
 there. That is not new authority, but it is a much shorter path.
 
 A read-write client certificate may list, add and delete TSIG keys, but it
-never reads a secret back and cannot overwrite a key. The roles are in
+never reads a secret back, cannot overwrite a key, and deletes only keys it
+owns (the ones it added, or ones an operator handed it with `setowner`). The
+roles are in
 [Network clients and roles](config-tdns-auth.md#network-clients-and-roles-the-access-file).
 
 ### Not the keystore: the truststore

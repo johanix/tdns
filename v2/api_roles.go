@@ -195,9 +195,11 @@ func RegisterApiRouteRoles(route string, roles map[string]ApiRole) {
 // TSIG keys for a provisioning application (dnssvcd) with a read-write
 // certificate: it adds its customers' keys and deletes them when they are no
 // longer used. list shows no secrets. delete refuses a key from the config
-// file and a key that a zone still uses (TsigKeyMgmt). add creates a key or
-// re-adds an identical one; overwriting a key (--force) and naming its owner
-// need admin (APIkeystore). Everything else on the keystore stays admin:
+// file and a key that a zone still uses (TsigKeyMgmt), and a read-write
+// client may delete only a key it owns (tsigDeleteRefusal). add creates a key
+// owned by the caller, or re-adds an identical one; overwriting a key
+// (--force) and naming its owner need admin (APIkeystore). Everything else
+// on the keystore stays admin:
 // export, import, generate, purge, setowner, and every SIG(0) and DNSSEC
 // command.
 var apiSubCommandRoles = map[string]map[string]map[string]ApiRole{

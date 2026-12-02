@@ -5,10 +5,42 @@
 package tdns
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
+
+// tsigDeleteRefusal says why the caller of a management API request may not
+// delete the TSIG key kp names, or nil if it may. Admin (the local socket)
+// may delete any key TsigKeyMgmt allows. Anyone else, a read-write
+// certificate client, may delete only a key it owns: one it added, or one an
+// operator handed it with `keystore tsig setowner --owner cert:<name>`. A key
+// that is not there is TsigKeyMgmt's to report.
+func tsigDeleteRefusal(ctx context.Context, tx *Tx, kp KeystorePost) error {
+	id, ok := ApiIdentityFrom(ctx)
+	if ok && id.Role >= RoleAdmin {
+		return nil
+	}
+	name := kp.TsigKeyname
+	if name == "" {
+		name = kp.Keyname
+	}
+	row, err := getTsigKeystoreByName(tx, name)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	caller := CallerApiOwner(ctx)
+	owner := tsigKeystoreEffectiveOwner(row)
+	if ok && strings.HasPrefix(caller, ApiOwnerCertPrefix) && owner == caller {
+		return nil
+	}
+	return fmt.Errorf("TSIG key %q is owned by %s, not by you (%s): a read-write client may delete only its own keys", name, owner, caller)
+}
 
 // TsigKeyMgmt implements DB CRUD for the global TSIG keystore. Mutations return
 // TsigCacheDelta on the response for post-commit cache refresh (§4); they do not
