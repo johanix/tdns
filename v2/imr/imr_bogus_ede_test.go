@@ -817,6 +817,38 @@ func TestAKeptDisprovedDenialIsServedAsCachedNotReadBack(t *testing.T) {
 	}
 }
 
+// Only the client's own walk keeps a denial to answer the client from
+// (noteKeptDenial). A lookup the resolver makes for itself inside the
+// client's query (withOwnTraffic) may cache a disproved denial of the
+// client's very question; that is not the client's answer and is not
+// kept. Nor is a denial of another name or type, and a kept denial is
+// only returned for its own kind.
+func TestOnlyTheClientsWalkKeepsADenialToAnswerFrom(t *testing.T) {
+	const qname = "a." + fwdSecKid
+	client := withBogusDenial(withClientQuery(context.Background()), qname, dns.TypeA)
+	denial := func(name string, qtype uint16) *cache.CachedRRset {
+		return &cache.CachedRRset{Name: name, RRtype: qtype, Context: cache.ContextNoErrNoAns}
+	}
+	for what, note := range map[string]func(){
+		"the resolver's own lookup": func() { noteKeptDenial(withOwnTraffic(client), denial(qname, dns.TypeA)) },
+		"another name":              func() { noteKeptDenial(client, denial("b."+fwdSecKid, dns.TypeA)) },
+		"another type":              func() { noteKeptDenial(client, denial(qname, dns.TypeAAAA)) },
+	} {
+		note()
+		if c := keptDenial(client, qname, dns.TypeA, cache.ContextNoErrNoAns); c != nil {
+			t.Fatalf("kept %+v from %s; want none", c, what)
+		}
+	}
+	want := denial(qname, dns.TypeA)
+	noteKeptDenial(client, want)
+	if c := keptDenial(client, qname, dns.TypeA, cache.ContextNoErrNoAns); c != want {
+		t.Errorf("kept %+v; want the client's walk's denial", c)
+	}
+	if c := keptDenial(client, qname, dns.TypeA, cache.ContextNXDOMAIN); c != nil {
+		t.Errorf("kept %+v as an NXDOMAIN; want none for another kind", c)
+	}
+}
+
 // A denial cached Bogus because its signer's keys fail is stored saying so
 // (CachedRRset.SignerKeysBogus): when it is taken, and when a denial held
 // Indeterminate is validated again as it is served (revalidateDenial), on
