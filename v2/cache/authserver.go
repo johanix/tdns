@@ -835,10 +835,32 @@ func (as *AuthServer) RecordEndpointAddrFailureForRcode(addr string, port uint16
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	as.recordEndpointRcode(AddrXport{Addr: addr, Port: port, Transport: t}, rcode)
+}
+
+// ReplaceEndpointAddrBackoffForRcode replaces the backoff of addr at port over
+// t with rcode's, as RecordEndpointAddrSuccess and then
+// RecordEndpointAddrFailureForRcode would, but in one critical section: no
+// query comes in between to find the endpoint held back by neither. The
+// failures booked before it are forgotten, as the server has answered.
+// Thread-safe.
+func (as *AuthServer) ReplaceEndpointAddrBackoffForRcode(addr string, port uint16, t core.Transport, rcode uint8) {
+	if as == nil {
+		return
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	key := AddrXport{Addr: addr, Port: port, Transport: t}
+	delete(as.AddressBackoffs, key)
+	as.recordEndpointRcode(key, rcode)
+}
+
+// recordEndpointRcode is RecordEndpointAddrFailureForRcode for key, with
+// as.mu held.
+func (as *AuthServer) recordEndpointRcode(key AddrXport, rcode uint8) {
 	if as.AddressBackoffs == nil {
 		as.AddressBackoffs = make(map[AddrXport]*AddressBackoff)
 	}
-	key := AddrXport{Addr: addr, Port: port, Transport: t}
 	backoff, exists := as.AddressBackoffs[key]
 
 	lame := RcodeIsLame(rcode, false)

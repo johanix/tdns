@@ -226,13 +226,21 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				if !bookLameness {
 					continue
 				}
-				// A SERVFAIL that answers a probe for a zone was booked by
-				// tryServer, on the zone when the zone's backoff did not hold
-				// the endpoint, and the server backoff cleared after it
-				// (probeAnswerKeepsBackoff). Kept for the zone's SERVFAIL,
-				// the server backoff held back the other zones the server
-				// answers for.
-				if ep.backoffProbe && zone != nil && !cache.RcodeIsLame(uint8(rcode), true) {
+				// tryServer handled the answer to a probe of an endpoint in
+				// backoff (orBackoffProbe), before the response hooks ran.
+				// A SERVFAIL for a zone was booked on the zone when the
+				// zone's backoff did not hold the endpoint, and lameness
+				// where it belongs, each before the server backoff was
+				// cleared: kept for the zone's SERVFAIL, the server backoff
+				// held back the other zones the server answers for. With no
+				// zone, a REFUSED, NOTAUTH or SERVFAIL is on the ordinary
+				// schedule and is not booked: like a probe that fails, it
+				// confirms what the server backoff says and must not
+				// lengthen it (probeAnswerKeepsBackoff). Booked here, after
+				// the hooks, lameness left the endpoint held back by neither
+				// backoff while they ran, and a query in between sent it
+				// ordinary traffic.
+				if ep.backoffProbe {
 					continue
 				}
 				if !refusalIndicatesLameness(qtype, rcode) {
@@ -254,22 +262,6 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// (design 2026-11-14, section 3). The endpoint is the one
 				// tried, not a fresh reading, which a signal update during
 				// the exchange may have moved.
-				//
-				// The answer to a probe of an endpoint in backoff
-				// (orBackoffProbe) for a server with no zone is not booked
-				// when it is on the ordinary schedule, a REFUSED, NOTAUTH
-				// or SERVFAIL: like a probe that fails, it confirms what
-				// the server backoff says and must not lengthen it. Nor did
-				// tryServer clear that backoff (probeAnswerKeepsBackoff).
-				// With a zone such an answer, a SERVFAIL, was handled
-				// above. Lameness is booked: it takes the endpoint out of
-				// probing.
-				if ep.backoffProbe && !cache.RcodeIsLame(uint8(rcode), zone != nil) {
-					if imr.Debug {
-						lg.Printf("IterativeDNSQuery: %s from %s@%s answered a probe in backoff; not booked", dns.RcodeToString[rcode], addr, nsname)
-					}
-					continue
-				}
 				if zone != nil {
 					zone.RecordZoneEndpointFailureForRcode(ep.addr, ep.keyPort, wireTransport, uint8(rcode), imr.Debug)
 				} else {

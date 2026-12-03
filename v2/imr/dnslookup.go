@@ -3299,7 +3299,34 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			ep.server.IncrementFailedCounter(xres.WireTransport)
 			return nil, rtt, eff, ep, qerr
 		}
+		// lame: the answer to a probe is lameness (cache.RcodeIsLame) that
+		// the question books, as askServers books it for any other query:
+		// not a minimisation step's question, nor a refusal of a DS query
+		// (refusalIndicatesLameness).
+		lame := probing && !sel.qminStep && cache.RcodeIsLame(uint8(r.MsgHdr.Rcode), zone != nil) && refusalIndicatesLameness(qtype, r.MsgHdr.Rcode)
 		switch rcode := r.MsgHdr.Rcode; {
+		case lame:
+			// Lameness that answers a probe: REFUSED or NOTAUTH for a
+			// zone, NOTIMP with or without one. It is booked here, before
+			// the server backoff is cleared, the claim given back its hold
+			// and the response hooks run, for the reason a zone's SERVFAIL
+			// is (below): booked by askServers after the hooks, the
+			// endpoint was held back by neither backoff while they ran,
+			// and a query in between sent it ordinary traffic. On a zone
+			// the lameness is booked even when the zone's backoff holds
+			// the endpoint already: it takes the endpoint out of probing.
+			// With no zone it takes the place of the server backoff, in
+			// one step.
+			if zone != nil {
+				zone.RecordZoneEndpointFailureForRcode(ep.addr, ep.keyPort, eff, uint8(rcode), imr.Debug)
+				ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, eff)
+			} else {
+				ep.server.ReplaceEndpointAddrBackoffForRcode(ep.addr, ep.keyPort, eff, uint8(rcode))
+			}
+			if imr.Debug {
+				imr.lgDns().Debug("tryServer: lame answer to a probe in backoff", "rcode", dns.RcodeToString[rcode],
+					"server", server.Name, "addr", addr, "zone", zone != nil)
+			}
 		case !probing || !probeAnswerKeepsBackoff(rcode, zone):
 			ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, eff)
 		case zone != nil:
@@ -3369,7 +3396,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 
 // probeAnswerKeepsBackoff reports whether tryServer leaves the server backoff
 // of an endpoint in backoff as it is when rcode answers a probe of it
-// (orBackoffProbe), rather than clear it as any other answer does: an rcode
+// (orBackoffProbe), rather than clear it as any other answer does. Lameness
+// that the question books is booked before this is asked, and it decides
+// only what follows the booking. It is true for an rcode
 // askServers books on the ordinary schedule (SERVFAIL, and with no zone
 // REFUSED and NOTAUTH too; not lame, cache.RcodeIsLame). With no zone that
 // schedule is the server backoff's. askServers does not book such an answer
