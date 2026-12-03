@@ -99,8 +99,9 @@ type endpointDial struct {
 	// alike (AddrXport).
 	keyPort uint16
 	// backoffProbe is set on the endpoint tryServer returns when it dialed
-	// it in backoff, as the probe a query claimed (orBackoffProbe): the
-	// caller books no rcode on the ordinary schedule against it (askServers).
+	// it in backoff, as the probe a query claimed (orBackoffProbe):
+	// tryServer booked the answer before the response hooks ran, lameness
+	// included, and the caller books nothing against it (askServers).
 	backoffProbe bool
 }
 

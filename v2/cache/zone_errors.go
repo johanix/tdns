@@ -76,6 +76,34 @@ func (z *Zone) BookEndpointProbeAnswer(addr string, port uint16, t core.Transpor
 	return true
 }
 
+// BookEndpointProbeLameness books rcode, lameness (RcodeIsLame) that answers
+// a probe of addr at port over t, on the zone's backoff, as
+// RecordZoneEndpointFailureForRcode books it. Where the claim on the
+// endpoint is still the probe's own, the one that holds until, it gives that
+// claim the hold it was made with, hold, in the same step, and reports true.
+// The probe's exchangeEnded does that for any other answer once it is
+// booked. It cannot for lameness: a lame entry holds no claim (holdsClaim),
+// and the exchange's longer hold (imr's holdForExchange) was left on the
+// entry. Should the entry stop being lame early, by a SERVFAIL booked over
+// it, the zone's next probe waited for the exchange hold rather than the
+// probe's own. A zero until moves nothing, nor does a claim another query
+// made since. Thread-safe.
+func (z *Zone) BookEndpointProbeLameness(addr string, port uint16, t core.Transport, rcode uint8, until, hold time.Time, debug bool) bool {
+	if z == nil {
+		return false
+	}
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	key := AddrXport{Addr: addr, Port: port, Transport: t}
+	z.recordEndpointFailure(key, rcode, time.Now(), debug)
+	b := z.AddressBackoffs[key]
+	if until.IsZero() || !b.probeUntil.Equal(until) {
+		return false
+	}
+	b.probeUntil = hold
+	return true
+}
+
 // recordEndpointFailure is RecordZoneEndpointFailureForRcode for key at now,
 // with z.mu held.
 func (z *Zone) recordEndpointFailure(key AddrXport, rcode uint8, now time.Time, debug bool) {

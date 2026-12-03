@@ -229,11 +229,13 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// tryServer handled the answer to a probe of an endpoint in
 				// backoff (orBackoffProbe), before the response hooks ran.
 				// A SERVFAIL for a zone was booked on the zone when the
-				// zone's backoff did not hold the endpoint, and lameness
-				// where it belongs, each before the server backoff was
-				// cleared: kept for the zone's SERVFAIL, the server backoff
-				// held back the other zones the server answers for. With no
-				// zone, a REFUSED, NOTAUTH or SERVFAIL is on the ordinary
+				// zone's backoff did not hold the endpoint, and lameness on
+				// the zone, each before the server backoff was cleared
+				// (kept for the zone's SERVFAIL, the server backoff held
+				// back the other zones the server answers for). With no
+				// zone, lameness took the place of the server backoff in
+				// one step (ReplaceEndpointAddrBackoffForRcode), and a
+				// REFUSED, NOTAUTH or SERVFAIL is on the ordinary
 				// schedule and is not booked: like a probe that fails, it
 				// confirms what the server backoff says and must not
 				// lengthen it (probeAnswerKeepsBackoff). Booked here, after

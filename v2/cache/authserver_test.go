@@ -535,3 +535,75 @@ func TestRTT_Decay(t *testing.T) {
 		t.Error("expected stale RTT (older than MaxFailure) to read as missing")
 	}
 }
+
+// ReplaceEndpointAddrBackoffForRcode puts rcode's backoff in place of the
+// endpoint's, forgetting the failures before it and any claim on it, and
+// leaves the other endpoints of the address as they were. A lame rcode
+// takes the endpoint out of probing.
+func TestReplaceEndpointAddrBackoffForRcode(t *testing.T) {
+	prev := GetBackoffPolicy()
+	t.Cleanup(func() { SetBackoffPolicy(prev) })
+	SetBackoffPolicy(BackoffPolicy{FirstFailure: time.Minute, MaxFailure: time.Hour, Multiplier: 3,
+		RoutingFailure: time.Hour, LameDelegation: 5 * time.Minute})
+	const addr = "192.0.2.1"
+	timeout := fmt.Errorf("read udp: i/o timeout")
+
+	t.Run("no backoff", func(t *testing.T) {
+		as := NewAuthServer("ns1.example.")
+		as.ReplaceEndpointAddrBackoffForRcode(addr, 0, core.TransportDo53, dns.RcodeNotImplemented)
+		b := as.EndpointBackoffAt(addr, 0, core.TransportDo53, time.Now())
+		if !b.Held || !b.Lame {
+			t.Fatalf("backoff %+v; want the endpoint held back as lame", b)
+		}
+		if got := as.AddressBackoffs[AddrXport{Addr: addr, Transport: core.TransportDo53}].FailureCount; got != 1 {
+			t.Errorf("the backoff counts %d failures, want 1", got)
+		}
+	})
+
+	t.Run("a claimed backoff after timeouts", func(t *testing.T) {
+		as := NewAuthServer("ns1.example.")
+		as.RecordEndpointAddrFailure(addr, 5353, core.TransportDo53, timeout)
+		as.RecordEndpointAddrFailure(addr, 5353, core.TransportDo53, timeout)
+		as.RecordEndpointAddrFailure(addr, 0, core.TransportDo53, timeout)
+		now := time.Now()
+		if _, ok := as.ClaimEndpointBackoffProbe(addr, 5353, core.TransportDo53, now, 5*time.Second); !ok {
+			t.Fatal("setup: the probe not claimed")
+		}
+		other := as.AddressBackoffs[AddrXport{Addr: addr, Transport: core.TransportDo53}].NextTry
+
+		as.ReplaceEndpointAddrBackoffForRcode(addr, 5353, core.TransportDo53, dns.RcodeNotImplemented)
+		key := AddrXport{Addr: addr, Port: 5353, Transport: core.TransportDo53}
+		if b := as.EndpointBackoffAt(addr, 5353, core.TransportDo53, now); !b.Held || !b.Lame {
+			t.Fatalf("backoff %+v; want the endpoint held back as lame", b)
+		}
+		if b := as.AddressBackoffs[key]; b.FailureCount != 1 || !b.probeUntil.IsZero() {
+			t.Errorf("backoff %+v; want the lameness alone: one failure and no claim", b)
+		}
+		if _, ok := as.ClaimEndpointBackoffProbe(addr, 5353, core.TransportDo53, now, 5*time.Second); ok {
+			t.Error("a probe of the lame endpoint was claimed")
+		}
+		if b := as.AddressBackoffs[AddrXport{Addr: addr, Transport: core.TransportDo53}]; b == nil || b.lame || !b.NextTry.Equal(other) {
+			t.Errorf("the endpoint at the default port has backoff %+v; want it as it was, until %s", b, other)
+		}
+	})
+
+	t.Run("an rcode on the ordinary schedule", func(t *testing.T) {
+		as := NewAuthServer("ns1.example.")
+		as.RecordEndpointAddrFailure(addr, 0, core.TransportDo53, timeout)
+		as.RecordEndpointAddrFailure(addr, 0, core.TransportDo53, timeout)
+		before := time.Now()
+		as.ReplaceEndpointAddrBackoffForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure)
+		b := as.AddressBackoffs[AddrXport{Addr: addr, Transport: core.TransportDo53}]
+		if b == nil || b.lame || b.FailureCount != 1 {
+			t.Fatalf("backoff %+v; want one failure, not lame", b)
+		}
+		if got := b.NextTry.Sub(before); got < time.Minute-time.Second || got > time.Minute+time.Second {
+			t.Errorf("backoff for %v, want the first step, a minute", got.Round(time.Second))
+		}
+	})
+
+	t.Run("nil server", func(t *testing.T) {
+		var as *AuthServer
+		as.ReplaceEndpointAddrBackoffForRcode(addr, 0, core.TransportDo53, dns.RcodeNotImplemented)
+	})
+}
