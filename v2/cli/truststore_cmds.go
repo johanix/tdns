@@ -5,8 +5,10 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -105,11 +107,17 @@ A child's own re-bootstrap is refused for a while after a verification ends;
 this is not. Unlike "trust", which trusts a key without looking at it, this
 trusts it only if the verification accepts it.`,
 		Run: func(cmd *cobra.Command, args []string) {
-			PrepArgs("keyid", "child")
+			// Not PrepArgs("keyid"), which reads 0 as "not given": 0 is a key
+			// tag like any other.
+			if err := requireKeyidFlag(cmd); err != nil {
+				fmt.Printf("Error: %v\n", err)
+				os.Exit(1)
+			}
+			PrepArgs("child")
 			sig0TrustMgmt(role, "revalidate")
 		},
 	}
-	revalidate.PersistentFlags().IntVarP(&keyid, "keyid", "", 0, "Keyid of the child SIG(0) key to verify again")
+	revalidate.Flags().IntVarP(&keyid, "keyid", "", 0, "Keyid of the child SIG(0) key to verify again")
 
 	tombstone := &cobra.Command{
 		Use:   "tombstone",
@@ -147,6 +155,18 @@ that child with that keyid), after which the key can be added like any new key.`
 
 	c.AddCommand(add, del, list, trust, untrust, revalidate, tombstone)
 	return c
+}
+
+// requireKeyidFlag checks that --keyid was given, whatever its value, and that
+// it is a key tag: 0 to 65535. The flag's value is in keyid.
+func requireKeyidFlag(cmd *cobra.Command) error {
+	if !cmd.Flags().Changed("keyid") {
+		return errors.New("key id not specified using --keyid flag")
+	}
+	if keyid < 0 || keyid > math.MaxUint16 {
+		return fmt.Errorf("key id %d is out of range (0-%d)", keyid, math.MaxUint16)
+	}
+	return nil
 }
 
 func sig0TombstoneMgmt(role, subcommand string) {

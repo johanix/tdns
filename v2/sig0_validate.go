@@ -520,10 +520,22 @@ func (zd *ZoneData) TrustUpdate(r *dns.Msg, us *UpdateStatus) error {
 	// A re-bootstrap refused for the cooldown alone says so, and when to try
 	// again. Only in place of the automatic-bootstrap answers: under a manual
 	// policy no re-bootstrap would help anyway.
+	//
+	// Nor does one help when the policy takes no unvalidated uploads: the same
+	// re-upload, after the cooldown, reaches ApproveTrustUpdate and is refused
+	// there with EDESig0UnvalidatedUploadNotAccepted. So that is the answer now
+	// too, not "retry in ..." followed by that refusal, and not the failure
+	// code the key's record would give (KEY-VALIDATION-FAILED also asks for a
+	// re-bootstrap).
 	if signer.ReBootstrapTooSoon > 0 && us.RejectionEDE != edns0.EDESig0ManualBootstrapRequired {
-		us.RejectionEDE = edns0.EDESig0ReBootstrapTooSoon
-		us.RejectionEDEText = reBootstrapTooSoonText(signer.ReBootstrapTooSoon)
-		why = us.RejectionEDEText
+		if zoneAllowsUnvalidatedUpload(zd) {
+			us.RejectionEDE = edns0.EDESig0ReBootstrapTooSoon
+			us.RejectionEDEText = reBootstrapTooSoonText(signer.ReBootstrapTooSoon)
+			why = us.RejectionEDEText
+		} else {
+			us.RejectionEDE = edns0.EDESig0UnvalidatedUploadNotAccepted
+			why = edns0.EDECodeToString[us.RejectionEDE]
+		}
 	}
 	return fmt.Errorf("update is signed by %s (keyid %d) which is known but not trusted (%s)",
 		signer.Name, signer.KeyId, why)

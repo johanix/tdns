@@ -4,6 +4,9 @@
 package tdns
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -194,14 +197,71 @@ func TestRevalidateLeavesTheRowToAVerificationStartedMeanwhile(t *testing.T) {
 	}
 }
 
-// The text a refused re-bootstrap carries says how long to wait, never less
-// than a second.
+// The text a refused re-bootstrap carries says how long to wait: rounded up
+// to a whole second, so that a retry at that time finds the cooldown over, and
+// never less than a second.
 func TestReBootstrapTooSoonText(t *testing.T) {
-	if got, want := reBootstrapTooSoonText(3*time.Minute+12*time.Second+400*time.Millisecond),
-		"verification failed; retry in 3m12s"; got != want {
-		t.Errorf("got %q, want %q", got, want)
+	for _, tc := range []struct {
+		left time.Duration
+		want string
+	}{
+		{3*time.Minute + 12*time.Second + 400*time.Millisecond, "3m13s"},
+		{1400 * time.Millisecond, "2s"},
+		{1500 * time.Millisecond, "2s"},
+		{time.Second, "1s"},
+		{10 * time.Millisecond, "1s"},
+		{0, "1s"},
+		{5 * time.Minute, "5m0s"},
+	} {
+		if got, want := reBootstrapTooSoonText(tc.left), "verification failed; retry in "+tc.want; got != want {
+			t.Errorf("%v left: got %q, want %q", tc.left, got, want)
+		}
 	}
-	if got := reBootstrapTooSoonText(10 * time.Millisecond); !strings.HasSuffix(got, "retry in 1s") {
-		t.Errorf("%q", got)
+}
+
+// A key tag is 16 bits. Zero is a tag like any other; a value outside the
+// range is refused, not narrowed.
+func TestTruststoreKeyid(t *testing.T) {
+	for _, tc := range []struct {
+		id   int
+		want uint16
+		ok   bool
+	}{
+		{0, 0, true},
+		{1, 1, true},
+		{65535, 65535, true},
+		{65536, 0, false},
+		{65537, 0, false},
+		{-1, 0, false},
+	} {
+		got, err := truststoreKeyid(tc.id)
+		if (err == nil) != tc.ok || got != tc.want {
+			t.Errorf("%d: got %d, %v; want %d, ok=%v", tc.id, got, err, tc.want, tc.ok)
+		}
+	}
+}
+
+// THE DEFECT, through the API handler: key id 65537 was narrowed to key 1, so
+// a request for an invalid ID cleared key 1's recorded failure and verified it.
+func TestAPIRevalidateRefusesAKeyidOutOfRange(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	keyid, _ := addVfChildKey(t, kdb, false)
+	recordFailure(t, kdb, keyid, "at-apex: no KEY")
+
+	body, _ := json.Marshal(TruststorePost{
+		Command: "child-sig0-mgmt", SubCommand: "revalidate",
+		Keyname: vfChild, Keyid: int(keyid) + 65536, // narrows to keyid
+	})
+	w := httptest.NewRecorder()
+	kdb.APItruststore()(w, httptest.NewRequest("POST", "/truststore", bytes.NewReader(body)))
+	var resp TruststoreResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("response: %v", err)
+	}
+	if !resp.Error || !strings.Contains(resp.ErrorMsg, "out of range") {
+		t.Errorf("an out-of-range key id was not refused: %+v", resp)
+	}
+	if sk := lookupChildKey(t, kdb, keyid); !sk.ValidationFailed {
+		t.Errorf("the refused request cleared the failure of key %d: %+v", keyid, sk)
 	}
 }

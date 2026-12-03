@@ -73,8 +73,16 @@ func alignedLastField(head, last string) []string {
 	if col+len(last) <= outputWidth {
 		return []string{head + last}
 	}
-	if outputWidth-col < 16 { // too little room after head: indent instead
+	if outputWidth-col < 16 {
+		// Too little room after head: head keeps a line to itself and the
+		// field, all of it, goes on indented lines below. Not its first chunk
+		// after head, which is what overran outputWidth.
 		col = 8
+		out := []string{strings.TrimRight(head, " ")}
+		for _, c := range evenChunks(last, outputWidth-col) {
+			out = append(out, strings.Repeat(" ", col)+c)
+		}
+		return out
 	}
 	chunks := evenChunks(last, outputWidth-col)
 	out := []string{head + chunks[0]}
@@ -238,12 +246,15 @@ func printBootstrapResult(w io.Writer, keyid uint16, ur tdns.UpdateResult, faile
 }
 
 // printRollResult is "parentsync roll-key": "key 16282: rolled to 40112
-// (parent: NOERROR)", or the refusal. msg is the daemon's own line, printed
-// for the hidden debug phases, which do not roll from one key to another.
-func printRollResult(w io.Writer, oldID, newID uint16, ur tdns.UpdateResult, failed bool, errMsg, msg string) bool {
+// (parent: NOERROR)", or the refusal. action is the phase asked for ("complete"
+// when none was). msg is the daemon's own line, printed for the hidden debug
+// phases: they either do not roll from one key to another, or ("add") return
+// both key IDs after only the new key has been added, which "rolled to" would
+// misreport.
+func printRollResult(w io.Writer, action string, oldID, newID uint16, ur tdns.UpdateResult, failed bool, errMsg, msg string) bool {
 	answered, verdict, text := parentAnswer(ur)
 	if !failed {
-		if oldID == 0 || newID == 0 {
+		if (action != "" && action != "complete") || oldID == 0 || newID == 0 {
 			writeLines(w, wrapLines(msg, "", "  "))
 			return true
 		}

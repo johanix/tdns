@@ -112,7 +112,7 @@ to print.`,
 			if tdns.Globals.Verbose {
 				PrintUpdateResult(resp.UpdateResult)
 			}
-			if !printRollResult(os.Stdout, resp.OldKeyID, resp.NewKeyID, resp.UpdateResult,
+			if !printRollResult(os.Stdout, rollaction, resp.OldKeyID, resp.NewKeyID, resp.UpdateResult,
 				resp.Error, resp.ErrorMsg, resp.Msg) {
 				os.Exit(1)
 			}

@@ -360,7 +360,17 @@ func (kdb *KeyDB) APItruststoreWith(ctx context.Context) func(w http.ResponseWri
 			// revalidate (#1172) ends the transaction itself: the row is
 			// committed before the verification it starts writes it again.
 			if tp.SubCommand == "revalidate" {
-				resp, err = kdb.revalidateChildKey(tx, tp.Keyname, uint16(tp.Keyid), kdb.triggerFor(ctx), revalidateWait)
+				keyid, kerr := truststoreKeyid(tp.Keyid)
+				if kerr != nil {
+					// Not narrowed to some other key's tag: 65537 is not key 1.
+					tx.Rollback()
+					tx = nil
+					err = kerr
+					resp = &TruststoreResponse{Time: time.Now(), Error: true, ErrorMsg: kerr.Error()}
+					lgApi.Warn("truststore revalidate refused", "zone", tp.Keyname, "keyid", tp.Keyid, "err", err)
+					return
+				}
+				resp, err = kdb.revalidateChildKey(tx, tp.Keyname, keyid, kdb.triggerFor(ctx), revalidateWait)
 				tx = nil
 				if err != nil {
 					lgApi.Warn("truststore revalidate refused", "zone", tp.Keyname, "keyid", tp.Keyid, "err", err)

@@ -144,8 +144,11 @@ func reBootstrapDecision(ns []dns.RR, sig *dns.SIG, known *Sig0Key, now time.Tim
 // as it comes, after its own "key N: refused by parent (EDE 547)": the code
 // already says that the key's verification failed within the cooldown.
 func reBootstrapTooSoonText(left time.Duration) string {
+	// Up to the next whole second, never to the nearest: a retry at the
+	// stated time must not still find the cooldown running (1.4s left is "2s").
+	left = (left + time.Second - 1) / time.Second * time.Second
 	if left < time.Second {
 		left = time.Second
 	}
-	return fmt.Sprintf("verification failed; retry in %s", left.Round(time.Second))
+	return fmt.Sprintf("verification failed; retry in %s", left)
 }

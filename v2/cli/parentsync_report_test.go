@@ -285,6 +285,31 @@ func TestDelegationDelta(t *testing.T) {
 	}
 }
 
+// A header that leaves too little room for the first piece of the last field
+// keeps its own line and the field goes below it, indented: the first piece
+// used to be appended to the header, and a glue AAAA for a long name came out
+// at 99 bytes.
+func TestChangeLineWhenTheHeaderLeavesNoRoom(t *testing.T) {
+	const addr = "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff"
+	owner := "ns1." + strings.Repeat("a", 45) + ".example."
+	lines := changeLine("  ", "+", "child.example.", owner+"\t3600\tIN\tAAAA\t"+addr)
+	want := []string{"  + AAAA  " + owner, "        " + addr}
+	if len(lines) != len(want) || lines[0] != want[0] || lines[1] != want[1] {
+		t.Errorf("got %q, want %q", lines, want)
+	}
+	for _, l := range lines {
+		if len(l) > outputWidth {
+			t.Errorf("%d bytes, over %d: %q", len(l), outputWidth, l)
+		}
+	}
+
+	// Room enough after the header: the field stays on its line.
+	lines = changeLine("  ", "+", "child.example.", "ns2.child.example.\t3600\tIN\tAAAA\t"+addr)
+	if want := "  + AAAA  ns2.child.example. " + addr; len(lines) != 1 || lines[0] != want {
+		t.Errorf("got %q, want %q", lines, want)
+	}
+}
+
 // The parent's answer to an UPDATE, as the bootstrap and sync results word it.
 func answer(rcode int, ede uint16, text string) tdns.UpdateResult {
 	return tdns.UpdateResult{
@@ -329,19 +354,35 @@ func TestBootstrapResult(t *testing.T) {
 
 func TestRollResult(t *testing.T) {
 	var b bytes.Buffer
-	if !printRollResult(&b, 16282, 40112, answer(dns.RcodeSuccess, 0, ""), false, "", "") ||
+	if !printRollResult(&b, "complete", 16282, 40112, answer(dns.RcodeSuccess, 0, ""), false, "", "") ||
 		b.String() != "key 16282: rolled to 40112 (parent: NOERROR)\n" {
 		t.Errorf("rolled: %q", b.String())
 	}
 	b.Reset()
-	if printRollResult(&b, 16282, 40112, answer(dns.RcodeRefused, 541, "at-apex: no KEY"), true, "update message failed", "") ||
+	if printRollResult(&b, "complete", 16282, 40112, answer(dns.RcodeRefused, 541, "at-apex: no KEY"), true, "update message failed", "") ||
 		b.String() != "key 16282: roll refused by parent (EDE 541)\n  at-apex: no KEY\n" {
 		t.Errorf("refused: %q", b.String())
 	}
 	b.Reset()
-	printRollResult(&b, 16282, 0, tdns.UpdateResult{}, true, "zone child.example.: failed to sign message: no key", "")
+	printRollResult(&b, "complete", 16282, 0, tdns.UpdateResult{}, true, "zone child.example.: failed to sign message: no key", "")
 	if b.String() != "key 16282: roll failed:\n  zone child.example.: failed to sign message: no key\n" {
 		t.Errorf("local failure: %q", b.String())
+	}
+}
+
+// The "add" phase returns both key IDs after only the new key has been added;
+// it is not a roll, and says what it did in the daemon's own words.
+func TestRollResultOfAnAddIsNotARoll(t *testing.T) {
+	const msg = "zone child.example.: successfully added new key with keyid 40112"
+	var b bytes.Buffer
+	if !printRollResult(&b, "add", 16282, 40112, answer(dns.RcodeSuccess, 0, ""), false, "", msg) ||
+		b.String() != msg+"\n" {
+		t.Errorf("add: %q", b.String())
+	}
+	b.Reset()
+	if !printRollResult(&b, "", 16282, 40112, answer(dns.RcodeSuccess, 0, ""), false, "", msg) ||
+		b.String() != "key 16282: rolled to 40112 (parent: NOERROR)\n" {
+		t.Errorf("no action given: %q", b.String())
 	}
 }
 

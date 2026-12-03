@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -17,6 +18,17 @@ import (
 // outcome. A verification that has to retry outlives it and is reported as
 // running.
 const revalidateWait = 5 * time.Second
+
+// truststoreKeyid is a key ID from a request as a key tag. TruststorePost
+// carries it as an int, a key tag is 16 bits, and a value outside that range
+// must be refused, not narrowed into the tag of some other key. Zero is a
+// valid tag.
+func truststoreKeyid(id int) (uint16, error) {
+	if id < 0 || id > math.MaxUint16 {
+		return 0, fmt.Errorf("key id %d is out of range (0-%d)", id, math.MaxUint16)
+	}
+	return uint16(id), nil
+}
 
 // childKeyVerificationTrigger starts the verification of child's key keyid
 // and returns a channel closed when it ends, or nil when none was started.
