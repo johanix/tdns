@@ -282,8 +282,16 @@ func TestReadSignalFollowsCNAME(t *testing.T) {
 		"_dns.edge.example. 60 IN SVCB 1 dot.example. alpn=dot",
 	)
 	s := readSignal(answer, nil, "_dns.r.example.", "")
-	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].target != "dot.example." {
+	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].target != "dot.example." ||
+		s.cname != "" {
 		t.Errorf("signal %+v", s)
+	}
+
+	// A chain that ends at a name with no SVCB in the answer returns that
+	// name, for the caller to ask.
+	s = readSignal(answer[:2], nil, "_dns.r.example.", "")
+	if s.cname != "_dns.edge.example." || s.records != 0 || s.style != "" {
+		t.Errorf("CNAME only: %+v", s)
 	}
 }
 
@@ -300,6 +308,35 @@ func TestUnusableRecordDoesNotDecideStyle(t *testing.T) {
 	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].target != "b.example." ||
 		!strings.Contains(strings.Join(s.ignored, ","), "mandatory key65000") {
 		t.Errorf("signal %+v", s)
+	}
+}
+
+// An oots record that offers nothing once do53 is dropped from its target
+// does not make the signal auth-style: the resolver-style record beside it
+// is used, and why the oots was not is kept. An oots that offers only a
+// transport too light to draw (dot:1) is still auth-style: udp only.
+func TestInapplicableOOTSLeavesResolverStyle(t *testing.T) {
+	o := "_dns.resolver.arpa."
+	answer := rrs(t,
+		o+` 60 IN SVCB 1 other.example. oots="do53:50"`,
+		o+" 60 IN SVCB 2 encrypted.example. alpn=dot ipv4hint=192.0.2.1",
+	)
+	s := readSignal(answer, nil, o, "")
+	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].kind != KindDoT ||
+		s.eps[0].target != "encrypted.example." ||
+		!strings.Contains(strings.Join(s.ignored, ","), "do53 with a target or port") {
+		t.Errorf("signal %+v", s)
+	}
+
+	n := "_dns.ns.example."
+	answer = rrs(t,
+		n+` 60 IN SVCB 1 . oots="dot:1"`,
+		n+" 60 IN SVCB 2 encrypted.example. alpn=dot",
+	)
+	s = readSignal(answer, nil, n, "")
+	if s.style != styleAuth || len(s.eps) != 1 || s.eps[0].kind != KindUDP ||
+		!strings.Contains(strings.Join(s.ignored, ","), "dot:1 not used") {
+		t.Errorf("dot:1: %+v", s)
 	}
 }
 

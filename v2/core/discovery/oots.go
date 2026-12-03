@@ -78,13 +78,6 @@ func ootsWeights(v *dns.SVCBOots) (raw map[string]uint8, skipped []string) {
 	return raw, skipped
 }
 
-// ootsKnown says whether an oots value names a token discovery acts on: one
-// that names none is no signal, as tdns-imr has it.
-func ootsKnown(v *dns.SVCBOots) bool {
-	raw, _ := ootsWeights(v)
-	return len(raw) > 0
-}
-
 // ootsRecord is one ServiceMode record of an auth-style signal.
 type ootsRecord struct {
 	rec      int              // the record's index in readSignal

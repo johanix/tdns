@@ -773,3 +773,45 @@ func TestUnknownOnlyOOTSIsNoSignal(t *testing.T) {
 		t.Errorf("discovery %+v", d)
 	}
 }
+
+// A server that answers _dns.<name> with only a CNAME, its target out of its
+// zone, has the end of the chain asked next, as an alias is: one step. The
+// signal there is the server's, and the report names the CNAME.
+func TestCNAMEOnlyAnswerIsFollowed(t *testing.T) {
+	o, p := "_dns.ns.example.test.", "_dns.provider.example.test."
+	f := &fakeServer{answers: map[string][]string{
+		o: {o + " 60 IN CNAME " + p},
+		p: {p + ` 60 IN SVCB 1 . oots="doq:40" port=8853 ipv4hint=127.0.0.1`},
+	}}
+	cfg := f.target(t)
+	cfg.ServerName = "ns.example.test"
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if d.Type != Auth || epsString(d) !=
+		fmt.Sprintf("udp@127.0.0.1:%d doq@127.0.0.1:8853", cfg.Port) {
+		t.Fatalf("discovery %s %+v", epsString(d), d)
+	}
+	if d.Endpoints[1].SNI != "ns.example.test" {
+		t.Errorf("endpoint %+v", d.Endpoints[1])
+	}
+	if len(d.Asked) != 2 ||
+		d.Asked[0] != "asked "+o+" SVCB: CNAME to _dns.provider.example.test" ||
+		d.Asked[1] != "asked "+p+" SVCB (CNAME): auth-style signal" {
+		t.Errorf("asked %q", d.Asked)
+	}
+
+	// A second CNAME-only answer is not followed.
+	q := "_dns.other.example.test."
+	f = &fakeServer{answers: map[string][]string{
+		o: {o + " 60 IN CNAME " + p},
+		p: {p + " 60 IN CNAME " + q},
+	}}
+	cfg = f.target(t)
+	cfg.ServerName = "ns.example.test"
+	d = mustDiscover(t, "127.0.0.1", cfg)
+	if epsString(d) != fmt.Sprintf("udp@127.0.0.1:%d", cfg.Port) ||
+		d.Outcome != "no transport signal" || len(d.Asked) != 2 || f.count(q) != 0 ||
+		d.Asked[1] != "asked "+p+" SVCB (CNAME): CNAME again, to "+
+			"_dns.other.example.test; not followed" {
+		t.Errorf("discovery %s %q %q", epsString(d), d.Outcome, d.Asked)
+	}
+}

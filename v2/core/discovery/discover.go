@@ -422,7 +422,7 @@ func (d *run) svcbQuery(ctx context.Context, server, qname string) (*dns.Msg, er
 // from it.
 type reply struct {
 	qname string // as asked
-	owner string // whose records were read: qname, or the alias target
+	owner string // whose records were read: qname, or where an alias or CNAME led
 	rcode int
 	err   error
 	sig   svcbSignal
@@ -479,6 +479,9 @@ func (d *run) describe(r reply) string {
 	case r.sig.alias != "":
 		return "alias again, to " + strings.TrimSuffix(r.sig.alias, ".") +
 			"; not followed"
+	case r.sig.cname != "":
+		return "CNAME again, to " + strings.TrimSuffix(r.sig.cname, ".") +
+			"; not followed"
 	case r.sig.records == 0:
 		return "no SVCB"
 	case r.sig.style == "" && len(r.sig.ignored) > 0:
@@ -498,22 +501,28 @@ func (d *run) ask(ctx context.Context, server, qname, via string) reply {
 	return d.read(ctx, server, qname, via, r, err)
 }
 
-// read reads the response r to qname, follows an AliasMode record in it once,
-// from the same server, and notes each question asked and what came of it.
+// read reads the response r to qname and notes each question asked and what
+// came of it. Where the response leads on, by an AliasMode record or by a
+// CNAME chain that ends at a name with no SVCB record in it, that name is
+// asked once more, of the same server: one step, whichever kind. The reply
+// keeps qname, the name discovery asked about.
 func (d *run) read(ctx context.Context, server, qname, via string, r *dns.Msg, err error) reply {
 	rep := reply{qname: qname, owner: qname}
 	rep.take(r, err, d.cfg.DoHPath)
-	if a := rep.sig.alias; a != "" && a != "." {
-		d.note(qname, via, "alias to "+strings.TrimSuffix(a, "."))
-		alias := "alias"
+	next, how := rep.sig.alias, "alias"
+	if next == "" {
+		next, how = rep.sig.cname, "CNAME"
+	}
+	if next != "" && next != "." {
+		d.note(qname, via, how+" to "+strings.TrimSuffix(next, "."))
 		if via != "" {
-			alias = via + ", alias"
+			how = via + ", " + how
 		}
-		r, err = d.svcbQuery(ctx, server, a)
-		rep = reply{qname: qname, owner: a}
+		r, err = d.svcbQuery(ctx, server, next)
+		rep = reply{qname: qname, owner: next}
 		rep.take(r, err, d.cfg.DoHPath)
 		d.proveResolver(server, rep)
-		d.note(a, alias, d.describe(rep))
+		d.note(next, how, d.describe(rep))
 		return rep
 	}
 	d.proveResolver(server, rep)

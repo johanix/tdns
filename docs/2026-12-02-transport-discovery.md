@@ -80,11 +80,17 @@ with a `dohpath`; `port`, hints, `dohpath`; h3 and unknown alpns left
 out. Auth-style: the oots tokens udp, tcp, dot, doq, doh, read
 lowercased as imr reads them (do53 as udp and tcp, dropped from a record
 with a target or port), records combined by imr's tie-break, a doh
-without `dohpath` posted to `/dns-query` as imr does. An oots value that
-names none of those tokens is no signal, as for imr. Both: a mandatory
-key not understood, or not present, makes the record unusable, and an
-unusable record does not decide the style; a CNAME chain in the answer
-is followed; AliasMode is followed once.
+without `dohpath` posted to `/dns-query` as imr does. A record is
+auth-style only when its oots still offers a transport after that: an
+oots value that names none of those tokens, or only do53 on a record
+with a target, is no signal, as for imr, and a resolver-style record
+beside it is then read by alpn. A transport too light to draw (`dot:1`)
+still makes a signal: udp only. Both: a mandatory key not understood, or
+not present, makes the record unusable, and an unusable record does not
+decide the style; a CNAME chain in the answer is followed. Where the
+answer leads on, by AliasMode or by a CNAME chain that ends at a name
+with no SVCB in the answer, that name is asked once more, of the same
+server: one step, whichever kind, and the report names it.
 
 Addresses come from the additional section, then the hints, then a
 lookup, each filtered by family before the next is tried; never a lookup
@@ -179,8 +185,9 @@ zone transfers. The long form is in `guide/app-dog.md`.
   with calls to `Discover`, passing `--privacy` as `Prepare` and
   `--max-qps` as `Pace`. After review the package reads some answers
   differently from tdns-traffic #15: a truncated answer TCP does not
-  replace, CNAMEs, unusable records, unknown-only oots values, oots token
-  case, the family filter, "." after an alias in a resolver's signal, a
+  replace, CNAMEs (in the answer, and a CNAME-only answer followed one
+  step), unusable records, oots values that offer nothing (unknown
+  tokens, or do53 on a target), oots token case, the family filter, "." after an alias in a resolver's signal, a
   resolver's TLS name and DoH host when found by name, and shares split
   over addresses (section 3). The switch picks these up with the package.
 - **The record combining has two copies.** imr's
@@ -205,7 +212,9 @@ with a real handshake, the hooks, and core's DoH path and Host. After
 review, a test per finding: truncation, the family filter, the TLS name
 and DoH host of a resolver found by name, "." after an alias, an
 unknown-only oots value, CNAMEs, an unusable record, token case, and the
-shares split over addresses. Each fails on the code before the fix.
+shares split over addresses; then a CNAME-only answer and an oots that
+offers nothing beside a resolver-style record. Each fails on the code
+before the fix.
 
 Live, against a tdns-imr running #1238 on a non-standard port, with its
 test-CA certificates: see the PR.

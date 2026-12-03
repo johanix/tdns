@@ -62,6 +62,10 @@ type svcbRecord struct {
 	extra  []net.IP
 	path   string
 	oots   *dns.SVCBOots
+	// What the oots offers (ootsOffer), when the record has one: the
+	// tokens discovery acts on and their weights, and what was left out.
+	ootsRaw  map[string]uint8
+	ootsSkip []string
 }
 
 // readRecord reads one ServiceMode record of owner. A record with a mandatory
@@ -119,7 +123,23 @@ func readRecord(sv *dns.SVCB, extra []dns.RR, owner string) (svcbRecord, []strin
 			r.extra = append(r.extra, a.AAAA)
 		}
 	}
+	if r.oots != nil {
+		r.ootsRaw, r.ootsSkip = ootsOffer(r)
+	}
 	return r, ignored
+}
+
+// ootsOffer is what a record's oots offers: its tokens and weights
+// (ootsWeights), less do53 on a record with a target or a port, which do53
+// never carries, as tdns-imr has it; and what was left out. A record whose
+// offer is empty is no auth-style signal.
+func ootsOffer(r svcbRecord) (raw map[string]uint8, skipped []string) {
+	raw, skipped = ootsWeights(r.oots)
+	if _, ok := raw["do53"]; ok && (!r.dot || r.port != 0) {
+		delete(raw, "do53")
+		skipped = append(skipped, "do53 with a target or port")
+	}
+	return raw, skipped
 }
 
 // svcbSignal is what an answer says for one owner.
@@ -128,6 +148,9 @@ type svcbSignal struct {
 	records int    // ServiceMode records of the owner
 	eps     []svcbEP
 	alias   string // the target of an AliasMode record, "" if none
+	// The end of the owner's CNAME chain when the answer holds no SVCB
+	// record there: the name to ask next. "" if none.
+	cname   string
 	ignored []string
 	// For an auth-style signal: udp's weight (-1 when the signal names
 	// none), and how many encrypted transports it offers with a weight
@@ -160,15 +183,18 @@ func canonical(answer []dns.RR, owner string) string {
 
 // readSignal reads the SVCB records for owner in an answer, at the end of
 // owner's CNAME chain in it (canonical): SVCB has ordinary CNAME processing.
-// Usable records that carry oots with a token discovery acts on make an
-// auth-style signal, read as tdns-imr reads it (ootsEndpoints); usable
-// records with alpn make a resolver-style one, read by alpn (alpnEndpoints).
-// A record that is not usable counts for neither, and why is kept. An
-// AliasMode record is returned for the caller to follow; the ServiceMode
-// records beside it do not count (RFC 9460 section 2.4.1). dohPath is where
-// an oots doh with no dohpath goes.
+// When the chain ends at a name with no SVCB record in the answer, that name
+// is returned for the caller to ask (cname). Usable records whose oots
+// offers a transport (ootsOffer) make an auth-style signal, read as
+// tdns-imr reads it (ootsEndpoints); otherwise usable records with alpn make
+// a resolver-style one, read by alpn (alpnEndpoints). A record that is not
+// usable counts for neither, and why is kept. An AliasMode record is
+// returned for the caller to follow; the ServiceMode records beside it do
+// not count (RFC 9460 section 2.4.1). dohPath is where an oots doh with no
+// dohpath goes.
 func readSignal(answer, extra []dns.RR, owner, dohPath string) svcbSignal {
 	s := svcbSignal{udp: -1}
+	asked := owner
 	owner = canonical(answer, owner)
 	var recs []svcbRecord
 	for _, rr := range answer {
@@ -186,9 +212,12 @@ func readSignal(answer, extra []dns.RR, owner, dohPath string) svcbSignal {
 		r, ign := readRecord(sv, extra, owner)
 		s.ignored = append(s.ignored, ign...)
 		recs = append(recs, r)
-		if r.usable && r.oots != nil && ootsKnown(r.oots) {
+		if r.usable && len(r.ootsRaw) > 0 {
 			s.style = styleAuth
 		}
+	}
+	if s.records == 0 && s.alias == "" && !core.EqualNames(owner, asked) {
+		s.cname = owner
 	}
 	if s.style == "" {
 		for _, r := range recs {
@@ -201,18 +230,19 @@ func readSignal(answer, extra []dns.RR, owner, dohPath string) svcbSignal {
 	switch s.style {
 	case styleAuth:
 		s.eps, s.udp, s.offered, ign = ootsEndpoints(recs, dohPath)
-		if s.eps == nil {
-			s.style = "" // no record survived: no signal, as for tdns-imr
-		}
 	case styleResolver:
 		s.eps, ign = alpnEndpoints(recs)
+		for _, r := range recs {
+			if r.usable {
+				ign = append(ign, r.ootsSkip...) // why its oots was not used
+			}
+		}
 	default:
 		for _, r := range recs {
 			switch {
 			case !r.usable:
 			case r.oots != nil:
-				_, skipped := ootsWeights(r.oots)
-				ign = append(ign, skipped...)
+				ign = append(ign, r.ootsSkip...)
 			default:
 				ign = append(ign, "no alpn")
 			}
@@ -269,11 +299,11 @@ func alpnEndpoints(recs []svcbRecord) (eps []svcbEP, ignored []string) {
 // share of the load: udp, and each encrypted transport with a weight above 1.
 // doh goes to its record's dohpath, or with none to dohPath (default
 // /dns-query), as tdns-imr does. The records are combined as tdns-imr
-// combines them (ootsCombine). do53 is dropped from a record with a target or
-// a port, which it never carries. udp with no weight in the signal is at the
-// server's own address, on the port discovery asked on; its weight is then
-// the default, 100. tcp is never drawn (TransportPool). With no record left
-// to read, eps is nil: no signal.
+// combines them (ootsCombine), each with what its oots offers (ootsOffer).
+// udp with no weight in the signal is at the server's own address, on the
+// port discovery asked on; its weight is then the default, 100. tcp is never
+// drawn (TransportPool). With no record that offers anything, eps is nil: no
+// signal.
 func ootsEndpoints(recs []svcbRecord, dohPath string) (eps []svcbEP, udp, offered int, ignored []string) {
 	var in []ootsRecord
 	for i, r := range recs {
@@ -284,16 +314,11 @@ func ootsEndpoints(recs []svcbRecord, dohPath string) (eps []svcbEP, udp, offere
 			ignored = append(ignored, "record without oots")
 			continue
 		}
-		raw, skipped := ootsWeights(r.oots)
-		ignored = append(ignored, skipped...)
-		if _, ok := raw["do53"]; ok && (!r.dot || r.port != 0) {
-			delete(raw, "do53")
-			ignored = append(ignored, "do53 with a target or port")
-		}
-		if len(raw) == 0 {
+		ignored = append(ignored, r.ootsSkip...)
+		if len(r.ootsRaw) == 0 {
 			continue
 		}
-		in = append(in, ootsRecord{rec: i, raw: raw,
+		in = append(in, ootsRecord{rec: i, raw: r.ootsRaw,
 			priority: r.sv.Priority, rdata: svcbRdata(r.sv)})
 	}
 	udp = -1
