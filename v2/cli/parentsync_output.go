@@ -65,22 +65,34 @@ func evenChunks(s string, max int) []string {
 	return append(out, s)
 }
 
-// alignedLastField is line, whose last field is long (a key, a digest), broken
-// so that no line exceeds outputWidth: the field continues on the next lines,
-// aligned under its start. For reading, not for pasting into a zone file.
-func alignedLastField(head, last string) []string {
+// alignedLastField is a record's line, whose last field is long (a key, a
+// digest), broken so that no line exceeds outputWidth: the field continues on
+// the next lines, aligned under its start. For reading, not for pasting into a
+// zone file. prefix is what starts the line (indent, sign, type), mid the
+// fields between it and the last field (an owner name, a key's flags).
+func alignedLastField(prefix string, mid []string, last string) []string {
+	head := prefix
+	if len(mid) > 0 {
+		head += strings.Join(mid, " ") + " "
+	}
 	col := len(head)
 	if col+len(last) <= outputWidth {
 		return []string{head + last}
 	}
 	if outputWidth-col < 16 {
-		// Too little room after head: head keeps a line to itself and the
+		// Too little room after head: head keeps lines to itself and the
 		// field, all of it, goes on indented lines below. Not its first chunk
 		// after head, which is what overran outputWidth.
-		col = 8
+		const indent = "        "
 		out := []string{strings.TrimRight(head, " ")}
-		for _, c := range evenChunks(last, outputWidth-col) {
-			out = append(out, strings.Repeat(" ", col)+c)
+		if len(out[0]) > outputWidth && len(mid) > 0 {
+			// head alone is too long, a long owner name: the prefix has a
+			// line of its own, and the fields before the last go below it.
+			out = append([]string{strings.TrimRight(prefix, " ")},
+				wrapLines(strings.Join(mid, " "), indent, indent)...)
+		}
+		for _, c := range evenChunks(last, outputWidth-len(indent)) {
+			out = append(out, indent+c)
 		}
 		return out
 	}
@@ -151,11 +163,8 @@ func changeLine(indent, sign, zone, text string) []string {
 	if !core.EqualNames(dns.Fqdn(rr.Header().Name), dns.Fqdn(zone)) {
 		rdata = append([]string{rr.Header().Name}, rdata...)
 	}
-	head := fmt.Sprintf("%s%s %-6s", indent, sign, dns.TypeToString[rr.Header().Rrtype])
-	if len(rdata) > 1 {
-		head += strings.Join(rdata[:len(rdata)-1], " ") + " "
-	}
-	return alignedLastField(head, rdata[len(rdata)-1])
+	prefix := fmt.Sprintf("%s%s %-6s", indent, sign, dns.TypeToString[rr.Header().Rrtype])
+	return alignedLastField(prefix, rdata[:len(rdata)-1], rdata[len(rdata)-1])
 }
 
 // unreadLine says what the comparison got no answer to, if anything: a

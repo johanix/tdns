@@ -303,6 +303,20 @@ func TestChangeLineWhenTheHeaderLeavesNoRoom(t *testing.T) {
 		}
 	}
 
+	// A header that is itself over the width, a long but valid owner name:
+	// the prefix has a line, the owner the next, the field the last.
+	owner = "ns1." + strings.Repeat("a", 50) + ".example."
+	lines = changeLine("  ", "+", "child.example.", owner+"\t3600\tIN\tAAAA\t"+addr)
+	want = []string{"  + AAAA", "        " + owner, "        " + addr}
+	if len(lines) != len(want) || lines[0] != want[0] || lines[1] != want[1] || lines[2] != want[2] {
+		t.Errorf("long header: got %q, want %q", lines, want)
+	}
+	for _, l := range lines {
+		if len(l) > outputWidth {
+			t.Errorf("long header: %d bytes, over %d: %q", len(l), outputWidth, l)
+		}
+	}
+
 	// Room enough after the header: the field stays on its line.
 	lines = changeLine("  ", "+", "child.example.", "ns2.child.example.\t3600\tIN\tAAAA\t"+addr)
 	if want := "  + AAAA  ns2.child.example. " + addr; len(lines) != 1 || lines[0] != want {
