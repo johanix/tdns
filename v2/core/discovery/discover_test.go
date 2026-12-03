@@ -10,6 +10,7 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -26,7 +27,9 @@ import (
 type fakeServer struct {
 	ra        bool
 	silent    bool
-	truncated bool // sets TC on every answer; there is no TCP to retry on
+	truncated bool // sets TC over UDP
+	tcp       bool // serves TCP as well, on the same port
+	tcpTC     bool // sets TC over TCP as well
 	rcodes    map[string]int
 	answers   map[string][]string
 	extra     map[string][]string
@@ -61,7 +64,7 @@ func (f *fakeServer) start(t *testing.T, addr string) string {
 	if err != nil {
 		t.Skipf("cannot listen on %s: %v", addr, err)
 	}
-	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(
+	h := dns.HandlerFunc(
 		func(w dns.ResponseWriter, m *dns.Msg) {
 			q := strings.ToLower(m.Question[0].Name)
 			f.mu.Lock()
@@ -72,7 +75,8 @@ func (f *fakeServer) start(t *testing.T, addr string) string {
 			}
 			r := new(dns.Msg).SetReply(m)
 			r.RecursionAvailable = f.ra
-			r.Truncated = f.truncated
+			_, overTCP := w.RemoteAddr().(*net.TCPAddr)
+			r.Truncated = f.truncated && !overTCP || f.tcpTC && overTCP
 			if rc, ok := f.rcodes[q]; ok {
 				r.Rcode = rc
 			}
@@ -94,9 +98,23 @@ func (f *fakeServer) start(t *testing.T, addr string) string {
 				r.Extra = append(r.Extra, rr)
 			}
 			w.WriteMsg(r)
-		})}
-	// Wait for the server to start, so that cleanup never shuts down a
-	// server that has not started yet, which would leave it running.
+		})
+	serve(t, &dns.Server{PacketConn: pc, Handler: h}, pc, addr)
+	if f.tcp {
+		ln, err := net.Listen("tcp", pc.LocalAddr().String())
+		if err != nil {
+			t.Skipf("cannot listen on tcp %s: %v", pc.LocalAddr(), err)
+		}
+		serve(t, &dns.Server{Listener: ln, Handler: h}, ln, addr)
+	}
+	return pc.LocalAddr().String()
+}
+
+// serve starts srv and waits for it to start, so that cleanup never shuts
+// down a server that has not started yet, which would leave it running. On
+// a startup error it closes conn and fails.
+func serve(t *testing.T, srv *dns.Server, conn io.Closer, addr string) {
+	t.Helper()
 	started := make(chan struct{})
 	srv.NotifyStartedFunc = func() { close(started) }
 	failed := make(chan error, 1)
@@ -104,11 +122,10 @@ func (f *fakeServer) start(t *testing.T, addr string) string {
 	select {
 	case <-started:
 	case err := <-failed:
-		pc.Close()
+		conn.Close()
 		t.Fatalf("fake server on %s: %v", addr, err)
 	}
 	t.Cleanup(func() { srv.Shutdown() })
-	return pc.LocalAddr().String()
 }
 
 func portOf(t *testing.T, addr string) int {
@@ -813,5 +830,25 @@ func TestCNAMEOnlyAnswerIsFollowed(t *testing.T) {
 		d.Asked[1] != "asked "+p+" SVCB (CNAME): CNAME again, to "+
 			"_dns.other.example.test; not followed" {
 		t.Errorf("discovery %s %q %q", epsString(d), d.Outcome, d.Asked)
+	}
+}
+
+// A TCP answer with TC set is not used either (RFC 2181 section 9): the dns
+// client returns it without an error. A complete TCP answer replaces a
+// truncated UDP one.
+func TestTruncatedTCPAnswerIsNotUsed(t *testing.T) {
+	q := "_dns.resolver.arpa."
+	ans := map[string][]string{q: {q + " 60 IN SVCB 1 . alpn=dot port=1"}}
+	f := &fakeServer{ra: true, truncated: true, tcp: true, tcpTC: true, answers: ans}
+	d := mustDiscover(t, "127.0.0.1", f.target(t))
+	if d.Type != Resolver || d.Outcome != "no transport signal" ||
+		d.Asked[0] != "asked "+q+" SVCB: truncated over TCP" || f.count(q) != 2 {
+		t.Errorf("discovery %+v", d)
+	}
+
+	f = &fakeServer{ra: true, truncated: true, tcp: true, answers: ans}
+	d = mustDiscover(t, "127.0.0.1", f.target(t))
+	if epsString(d) != "dot@127.0.0.1:1" || f.count(q) != 2 {
+		t.Errorf("complete TCP answer: %s %+v", epsString(d), d)
 	}
 }

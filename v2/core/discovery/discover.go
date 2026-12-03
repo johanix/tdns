@@ -364,18 +364,19 @@ func (c Config) lookupPTR(ctx context.Context, d *run, ip net.IP) string {
 	return ""
 }
 
-// errTruncated is the error of a truncated UDP response whose TCP retry
-// failed: its header can be read, its records are not used (RFC 2181 section
-// 9).
-var errTruncated = errors.New("truncated, and TCP failed")
+// errTruncated marks a response with TC set that no complete TCP response
+// replaced: a UDP one whose TCP retry failed, or a TCP one. Its header can be
+// read; its records are not used (RFC 2181 section 9).
+var errTruncated = errors.New("truncated")
 
 // query asks server for qname of qtype with RD set, over UDP, and over TCP
 // when the answer is truncated or none comes. Each try is paced
 // (Config.Pace). Any rcode is an answer. A response that does not unpack in
 // full (a malformed SvcParam fails the whole message) still has its header,
 // and is returned with the error: the RA bit and the rcode can be read off
-// it. So is a truncated one whose TCP retry failed, with errTruncated. Only
-// no response at all leaves r nil.
+// it. So is a truncated one that no complete TCP response replaced, with
+// errTruncated; a TCP response with TC set is truncated too. Only no
+// response at all leaves r nil.
 func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*dns.Msg, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(qname, qtype) // sets RD
@@ -401,12 +402,14 @@ func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*d
 	pace()
 	r2, _, err2 := c.ExchangeContext(ctx, m, server)
 	switch {
+	case err2 == nil && r2.Truncated:
+		return r2, fmt.Errorf("%w over TCP", errTruncated)
 	case err2 == nil:
 		return r2, nil
 	case r2 != nil && r2.Response && r2.Id == m.Id:
 		return r2, err2
 	case err == nil:
-		return r, fmt.Errorf("%w: %v", errTruncated, err2)
+		return r, fmt.Errorf("%w, and TCP failed: %v", errTruncated, err2)
 	}
 	return nil, err
 }
@@ -417,9 +420,9 @@ func (d *run) svcbQuery(ctx context.Context, server, qname string) (*dns.Msg, er
 }
 
 // reply is what came of one question: the rcode of the last response (-1 for
-// none, -2 for one that did not unpack, -3 for one truncated over UDP that
-// TCP did not replace), an AliasMode record followed, and the signal read
-// from it.
+// none, -2 for one that did not unpack, -3 for a truncated one that no
+// complete TCP response replaced), an AliasMode record followed, and the
+// signal read from it.
 type reply struct {
 	qname string // as asked
 	owner string // whose records were read: qname, or where an alias or CNAME led

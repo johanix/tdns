@@ -55,8 +55,8 @@ for _, e := range res.Usable() { ... }  // the endpoints, with shares
 1. The first question is a guess: `_dns.<name> SVCB` for a target with a
    name (a hostname, or `Config.ServerName`), else `_dns.resolver.arpa.
    SVCB`. RD set, UDP, then TCP if truncated or unanswered. A truncated
-   answer that TCP does not replace gives its header only: its records
-   are not used.
+   answer that no complete TCP answer replaces gives its header only: its
+   records are not used. A TCP answer with TC set is truncated too.
 2. The RA bit of the response, whatever its rcode, gives the type: set, a
    resolver; clear, an auth server. A resolver-style answer to
    `_dns.resolver.arpa.` proves a resolver whatever RA says (Quad9 answers
@@ -184,10 +184,11 @@ zone transfers. The long form is in `guide/app-dog.md`.
   replaces `discover.go`, `oots.go` and the share half of `targets.go`
   with calls to `Discover`, passing `--privacy` as `Prepare` and
   `--max-qps` as `Pace`. After review the package reads some answers
-  differently from tdns-traffic #15: a truncated answer TCP does not
-  replace, CNAMEs (in the answer, and a CNAME-only answer followed one
-  step), unusable records, oots values that offer nothing (unknown
-  tokens, or do53 on a target), oots token case, the family filter, "." after an alias in a resolver's signal, a
+  differently from tdns-traffic #15: a truncated answer that no complete
+  TCP answer replaces, CNAMEs (in the answer, and a CNAME-only answer
+  followed one step), unusable records, oots values that offer nothing
+  (unknown tokens, or do53 on a target), oots token case, the family
+  filter, "." after an alias in a resolver's signal, a
   resolver's TLS name and DoH host when found by name, and shares split
   over addresses (section 3). The switch picks these up with the package.
 - **The record combining has two copies.** imr's
@@ -212,9 +213,9 @@ with a real handshake, the hooks, and core's DoH path and Host. After
 review, a test per finding: truncation, the family filter, the TLS name
 and DoH host of a resolver found by name, "." after an alias, an
 unknown-only oots value, CNAMEs, an unusable record, token case, and the
-shares split over addresses; then a CNAME-only answer and an oots that
-offers nothing beside a resolver-style record. Each fails on the code
-before the fix.
+shares split over addresses; then a CNAME-only answer, an oots that
+offers nothing beside a resolver-style record, and a TCP answer with TC
+set. Each fails on the code before the fix.
 
 Live, against a tdns-imr running #1238 on a non-standard port, with its
 test-CA certificates: see the PR.
