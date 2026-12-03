@@ -44,6 +44,12 @@ type ImrAuthTransportsRow struct {
 	// SignalTargets is the host other than the server itself that a validated
 	// signal record sent each transport to, keyed as Signal.
 	SignalTargets map[string]string `json:"signal_targets,omitempty"`
+	// SignalAlias is the owner each AliasMode hop led to when the signal
+	// was read through an alias (_dns.<ns> SVCB 0 <owner>), in the order
+	// followed: the signal is the last one's. Absent when it was read at
+	// the server's own _dns owner. Present with the details off too, so
+	// that a reader can tell an alias without them.
+	SignalAlias []string `json:"signal_alias,omitempty"`
 	// Redirected counts the answers such a target carried for this server.
 	// They are counted in the target's own row (Target), not in Counts.
 	Redirected map[string]uint64 `json:"redirected,omitempty"`
@@ -271,6 +277,9 @@ func authTransportsRow(s cache.AuthServerStats) ImrAuthTransportsRow {
 		row.SignalSource = s.Received.Source
 		row.SignalPorts = transportPortsToStrings(s.Received.Ports)
 		row.SignalTargets = transportTargetsToStrings(s.Received.Targets)
+		for _, hop := range s.Received.Path[min(1, len(s.Received.Path)):] {
+			row.SignalAlias = append(row.SignalAlias, hop.Owner)
+		}
 	}
 	row.IgnoredRedirects = s.IgnoredRedirects
 	for t, c := range s.Redirected {

@@ -506,7 +506,9 @@ A signal with no path lists the RRset at the server's own `_dns.` name. The
 report marks itself `"details": true`. The records are read from the cache
 when the report is made, and nothing is looked up or kept for them, so they
 show what the cache holds then. Off, the default, the report is as it was. A
-reload applies a change; no restart is needed.
+reload applies a change; no restart is needed. Either way, a server whose
+signal was read through an alias has `signal_alias`, the owner each alias led
+to, in the order followed.
 
 ## Test-harness switches
 
