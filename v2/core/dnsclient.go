@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strings"
 	"time"
 
 	"github.com/miekg/dns"
@@ -185,6 +186,9 @@ type DNSClient struct {
 	// AddrFamily restricts the IP family used to reach the server
 	// (WithAddrFamily); FamilyAny, the zero value, is dual-stack.
 	AddrFamily AddrFamily
+	// DoHPath is where a DoH query is POSTed (WithDoHPath): a path as it
+	// appears in the URL, optionally with ?query. Empty is /dns-query.
+	DoHPath string
 	// logger is where the client logs (WithLogger); nil is the log package's.
 	logger *log.Logger
 }
@@ -251,6 +255,39 @@ func WithTimeout(d time.Duration) DNSClientOption {
 			c.QUICConfig.KeepAlivePeriod = d / 2
 		}
 	}
+}
+
+// defaultDoHPath is where a DoH query goes when no path was given: the
+// path RFC 8484's examples use, and what most servers answer on.
+const defaultDoHPath = "/dns-query"
+
+// WithDoHPath sets the path a DoH query is POSTed to, for a server that
+// answers somewhere other than /dns-query: RFC 8484 leaves the path to the
+// server, and some resolvers serve each user on a path of their own.
+// target is the path as it appears in the URL, percent-encoding and all,
+// optionally followed by ?query, which is sent as given. "" or "/" keeps
+// /dns-query. No effect on the other transports.
+func WithDoHPath(target string) DNSClientOption {
+	return func(c *DNSClient) {
+		c.DoHPath = target
+	}
+}
+
+// dohURL is the URL exchangeDoH POSTs to: hostPort, which dialAddr has
+// already joined, and c.DoHPath, or /dns-query when that has no path.
+func (c *DNSClient) dohURL(hostPort string) string {
+	path, query, _ := strings.Cut(c.DoHPath, "?")
+	switch {
+	case path == "" || path == "/":
+		path = defaultDoHPath
+	case path[0] != '/':
+		path = "/" + path
+	}
+	u := "https://" + hostPort + path
+	if query != "" {
+		u += "?" + query
+	}
+	return u
 }
 
 // WithTsigSecret enables TSIG on the underlying miekg clients (Do53 / Do53-TCP /
@@ -539,7 +576,7 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 	hostPort := server
 
 	// Create HTTP request
-	url := fmt.Sprintf("https://%s/dns-query", hostPort)
+	url := c.dohURL(hostPort)
 	if debug {
 		c.log().Printf("*** DoH sending HTTPS POST to %s opcode: %s qname: %s rrtype: %s", url, dns.OpcodeToString[msg.Opcode], msg.Question[0].Name, dns.TypeToString[msg.Question[0].Qtype])
 	}

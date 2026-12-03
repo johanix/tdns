@@ -65,6 +65,10 @@ doh:// quic:// doq://. udp:// is dns://, UDP with a TCP retry after truncation:
 the oots tokens udp and tcp name the two cleartext transports. Queries are
 always class IN.
 
+A DoH query is POSTed to the path of an https:// or doh:// URL, query string
+included: @https://doh.example/u/abc123 goes to /u/abc123. With no path, or
+just /, it goes to /dns-query.
+
 Query:
   +opcode=QUERY|NOTIFY|UPDATE
                           set the opcode (numeric 0/4/5 also accepted)
@@ -91,7 +95,7 @@ DNSSEC and EDNS flags:
 Transport:
   +tcp                    force Do53 over TCP
   +tls, +dot              DoT (default port 853)
-  +https, +doh            DoH (default port 443)
+  +https, +doh            DoH (default port 443, path /dns-query)
   +quic, +doq             DoQ (default port 853)
 
 Address family:
@@ -322,6 +326,7 @@ See guide/app-dog.md for the long form.
 				// -4/-6 reaches it for the same reason: every query of the
 				// walk goes through this one client.
 				chaserOpts := append(timeoutOptions(options), familyOptions(options)...)
+				chaserOpts = append(chaserOpts, dohPathOptions(options)...)
 				chaserClient := core.NewDNSClient(chaserTransport, options["port"], nil, chaserOpts...)
 				dss, taSource := loadChaserAnchors()
 				chaser := tdns.NewChaser(chaserClient, options["server"], dss)
@@ -577,6 +582,7 @@ See guide/app-dog.md for the long form.
 				clientOpts = append(clientOpts, timeoutOptions(options)...)
 				// -4/-6, likewise applied again to the TCP retry below.
 				clientOpts = append(clientOpts, familyOptions(options)...)
+				clientOpts = append(clientOpts, dohPathOptions(options)...)
 				client := core.NewDNSClient(t, options["port"], tlsConfig, clientOpts...)
 
 				tries := triesFrom(options)
@@ -820,6 +826,16 @@ func loadChaserAnchors() ([]*dns.DS, string) {
 // options (+tlsa, +pin=, +cafile=) was requested.
 func verifyFlagsGiven(options map[string]string) bool {
 	return options["tlsa"] == "true" || options["pins"] != "" || options["cafile"] != ""
+}
+
+// dohPathOptions hands the path of an https:// or doh:// server URL to
+// the client, which POSTs a DoH query there instead of /dns-query. Only
+// DoH reads it, so it is safe on a client of any transport.
+func dohPathOptions(options map[string]string) []core.DNSClientOption {
+	if options["path"] == "" {
+		return nil
+	}
+	return []core.DNSClientOption{core.WithDoHPath(options["path"])}
 }
 
 // timeoutOptions returns the client options implied by +time=, or nil.
@@ -1581,9 +1597,18 @@ func ParseServer(serverArg string, options map[string]string) (map[string]string
 		options["port"] = u.Port()
 	}
 
-	// For DoH, DoQ, etc., the path may be important
-	if u.Path != "" && u.Path != "/" {
-		options["path"] = u.Path
+	// A DoH query goes to the URL's path (and query), not /dns-query: a
+	// resolver may serve each user on a path of their own. Kept encoded,
+	// as typed. The other transports have no path and ignore it.
+	target := u.EscapedPath()
+	if target == "/" {
+		target = ""
+	}
+	if u.RawQuery != "" {
+		target += "?" + u.RawQuery
+	}
+	if target != "" {
+		options["path"] = target
 	}
 
 	if strings.HasSuffix(options["server"], "/") {
