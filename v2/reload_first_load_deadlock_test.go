@@ -107,11 +107,19 @@ func TestReloadDoesNotDeadlockTheFirstLoadOfASecondary(t *testing.T) {
 	// The engine is not stuck on the lock the reload released, nor on
 	// anything else: a refresher sent after the three is answered once it has
 	// been through them all.
+	//
+	// The send is bounded too: if the engine is stuck, the channel still holds
+	// a refresher and the send would block the suite instead of failing here.
 	barrier := make(chan RefresherResponse, 1)
-	conf.Internal.RefreshZoneCh <- ZoneRefresher{Name: "barrier.reload1149.example.", Response: barrier}
+	stalled := time.After(deadlockBound)
+	select {
+	case conf.Internal.RefreshZoneCh <- ZoneRefresher{Name: "barrier.reload1149.example.", Response: barrier}:
+	case <-stalled:
+		t.Fatal("the refresh engine did not take the barrier refresher: its channel is still full after the reload")
+	}
 	select {
 	case <-barrier:
-	case <-time.After(deadlockBound):
+	case <-stalled:
 		t.Fatal("the refresh engine did not get through the zones the reload queued")
 	}
 
