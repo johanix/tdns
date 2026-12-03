@@ -42,7 +42,9 @@ type lateParent struct {
 	ns      []dns.RR // the NS RRset it holds for child.example.
 	updates int
 	queries int
-	done    chan struct{}
+	// queryDelay is how long it waits before it answers a query.
+	queryDelay time.Duration
+	done       chan struct{}
 }
 
 // startLateParent serves UPDATE and queries over TCP and UDP on one address, the
@@ -109,7 +111,15 @@ func (p *lateParent) serve(w dns.ResponseWriter, r *dns.Msg) {
 		p.queries++
 		// A referral, as a parent answers for any name at or below a delegation.
 		m.Ns = append(m.Ns, p.ns...)
+		delay := p.queryDelay
 		p.mu.Unlock()
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-p.done:
+				return
+			}
+		}
 		if _, udp := w.RemoteAddr().(*net.UDPAddr); udp {
 			size := dns.MinMsgSize
 			if opt := r.IsEdns0(); opt != nil {
@@ -367,7 +377,7 @@ func TestParentServesUpdate(t *testing.T) {
 		{"delete one it lacks", deleteNS(t, "ns3.child.example.").Ns, true},
 		{"delete one it holds", deleteNS(t, "ns2.child.example.").Ns, false},
 	} {
-		applied, detail, err := zd.parentServesUpdate(c.update)
+		applied, detail, err := zd.parentServesUpdate(context.Background(), c.update)
 		if err != nil || applied != c.applied {
 			t.Errorf("%s: applied = %v (%s), err = %v, want %v", c.name, applied, detail, err, c.applied)
 		}
@@ -392,7 +402,7 @@ func TestReadBackOfADelegationLargerThanAUDPAnswer(t *testing.T) {
 
 	t.Run("a record the parent still holds is not taken for deleted", func(t *testing.T) {
 		p := startLateParent(t, parentHangs, 0, ns...)
-		applied, detail, err := readBackChild(p).parentServesUpdate(deleteNS(t, last).Ns)
+		applied, detail, err := readBackChild(p).parentServesUpdate(context.Background(), deleteNS(t, last).Ns)
 		if err != nil || applied {
 			t.Fatalf("applied = %v (%s), err = %v, want the delete not applied: the parent holds %s", applied, detail, err, last)
 		}
@@ -400,7 +410,7 @@ func TestReadBackOfADelegationLargerThanAUDPAnswer(t *testing.T) {
 
 	t.Run("a record the parent deleted is", func(t *testing.T) {
 		p := startLateParent(t, parentHangs, 0, ns[:len(ns)-1]...)
-		applied, detail, err := readBackChild(p).parentServesUpdate(deleteNS(t, last).Ns)
+		applied, detail, err := readBackChild(p).parentServesUpdate(context.Background(), deleteNS(t, last).Ns)
 		if err != nil || !applied {
 			t.Fatalf("applied = %v (%s), err = %v, want the delete applied", applied, detail, err)
 		}
@@ -416,7 +426,7 @@ func TestReadBackOfADelegationLargerThanAUDPAnswer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		applied, detail, err := readBackChild(p).parentServesUpdate(m.Ns)
+		applied, detail, err := readBackChild(p).parentServesUpdate(context.Background(), m.Ns)
 		if err != nil || !applied {
 			t.Fatalf("applied = %v (%s), err = %v, want the whole delegation seen", applied, detail, err)
 		}
@@ -465,7 +475,7 @@ func TestReadBackIgnoresAnAnswerThatIsNotTheParents(t *testing.T) {
 	t.Run("it alone leaves the outcome unknown", func(t *testing.T) {
 		zd := readBackChild(p)
 		zd.ParentServers = []string{notParent}
-		applied, detail, err := zd.parentServesUpdate(deleteNS(t, "tmp.example.").Ns)
+		applied, detail, err := zd.parentServesUpdate(context.Background(), deleteNS(t, "tmp.example.").Ns)
 		if err == nil || applied {
 			t.Fatalf("applied = %v (%s), err = %v, want the parent unreadable", applied, detail, err)
 		}
@@ -474,9 +484,68 @@ func TestReadBackIgnoresAnAnswerThatIsNotTheParents(t *testing.T) {
 	t.Run("the parent's own answer after it decides", func(t *testing.T) {
 		zd := readBackChild(p)
 		zd.ParentServers = []string{notParent, p.addr}
-		applied, detail, err := zd.parentServesUpdate(deleteNS(t, "tmp.example.").Ns)
+		applied, detail, err := zd.parentServesUpdate(context.Background(), deleteNS(t, "tmp.example.").Ns)
 		if err != nil || applied {
 			t.Fatalf("applied = %v (%s), err = %v, want the delete not applied: the parent holds tmp.example.", applied, detail, err)
 		}
 	})
+}
+
+// A name has no case in DNS. A parent may serve the delegation under an owner
+// written in mixed case, and the read-back must find it there: a referral
+// dropped for its owner's spelling reads as a delegation without the record.
+func TestReadBackMatchesOwnerNamesWhateverTheirCase(t *testing.T) {
+	setOwner := func(p *lateParent) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, rr := range p.ns {
+			rr.Header().Name = "CHILD.Example."
+		}
+	}
+
+	t.Run("a record the parent still holds is not taken for deleted", func(t *testing.T) {
+		p := startLateParent(t, parentHangs, 0, "ns1.child.example.", "tmp.example.")
+		setOwner(p)
+		applied, detail, err := readBackChild(p).parentServesUpdate(context.Background(), deleteNS(t, "tmp.example.").Ns)
+		if err != nil || applied {
+			t.Fatalf("applied = %v (%s), err = %v, want the delete not applied: the parent holds tmp.example.", applied, detail, err)
+		}
+	})
+
+	t.Run("a replace is compared with the delegation it finds", func(t *testing.T) {
+		p := startLateParent(t, parentHangs, 0, "ns1.child.example.", "ns2.child.example.")
+		setOwner(p)
+		m, err := CreateChildReplaceUpdate("example.", "child.example.",
+			[]dns.RR{readbackNS(t, "ns1.child.example."), readbackNS(t, "ns2.child.example.")}, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applied, detail, err := readBackChild(p).parentServesUpdate(context.Background(), m.Ns)
+		if err != nil || !applied {
+			t.Fatalf("applied = %v (%s), err = %v, want the delegation found", applied, detail, err)
+		}
+	})
+}
+
+// A read-back is part of the operation its context cancels. One that is
+// cancelled while it waits for the parent ends there, with the cancellation, and
+// is neither a confirmation nor a refusal.
+func TestReadBackStopsWhenItsContextIsCancelled(t *testing.T) {
+	p := startLateParent(t, parentHangs, 0, "ns1.child.example.")
+	p.mu.Lock()
+	p.queryDelay = 600 * time.Millisecond
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(150*time.Millisecond, cancel)
+	start := time.Now()
+	// The parent holds no tmp.example. and answers after 600 ms: read to the end,
+	// that is a delete applied.
+	applied, detail, err := readBackChild(p).parentServesUpdate(ctx, deleteNS(t, "tmp.example.").Ns)
+	if !errors.Is(err, context.Canceled) || applied {
+		t.Fatalf("applied = %v (%s), err = %v, want the cancellation", applied, detail, err)
+	}
+	if took := time.Since(start); took > 450*time.Millisecond {
+		t.Errorf("the read-back took %v to notice the cancellation", took)
+	}
 }

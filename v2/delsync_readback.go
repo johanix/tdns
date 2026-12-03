@@ -1,9 +1,12 @@
 package tdns
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
+	"time"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -32,7 +35,7 @@ var errUpdateOutcomeUnknown = errors.New("outcome of the UPDATE unknown")
 //
 // applied false comes with the first difference found in detail. An error says
 // the parent could not be read; it is not a "no".
-func (zd *ZoneData) parentServesUpdate(update []dns.RR) (applied bool, detail string, err error) {
+func (zd *ZoneData) parentServesUpdate(ctx context.Context, update []dns.RR) (applied bool, detail string, err error) {
 	type rrsetKey struct {
 		name   string
 		rrtype uint16
@@ -83,7 +86,7 @@ func (zd *ZoneData) parentServesUpdate(update []dns.RR) (applied bool, detail st
 
 	for _, key := range order {
 		w := want[key]
-		rrs, err := parentRRset(servers, zd.ZoneName, key.name, key.rrtype)
+		rrs, err := parentRRset(ctx, servers, zd.ZoneName, key.name, key.rrtype)
 		if err != nil {
 			return false, "", err
 		}
@@ -109,12 +112,15 @@ func (zd *ZoneData) parentServesUpdate(update []dns.RR) (applied bool, detail st
 // parentRRset asks the parent's nameservers, in turn, for the RRset at name
 // and returns the first answer that can be relied on. It is an error only when
 // none gave one.
-func parentRRset(servers []string, zone, name string, rrtype uint16) ([]dns.RR, error) {
+func parentRRset(ctx context.Context, servers []string, zone, name string, rrtype uint16) ([]dns.RR, error) {
 	var errs []string
 	for _, server := range servers {
-		rrs, err := readBackQuery(server, zone, name, rrtype)
+		rrs, err := readBackQuery(ctx, server, zone, name, rrtype)
 		if err == nil {
 			return rrs, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		errs = append(errs, fmt.Sprintf("%s: %v", server, err))
 	}
@@ -131,10 +137,19 @@ func parentRRset(servers []string, zone, name string, rrtype uint16) ([]dns.RR, 
 //   - It must be an authoritative answer, or a referral to the child zone, which
 //     is what a parent answers for a name at or below a delegation. An empty
 //     NOERROR from a server that is neither says nothing about the parent.
-func readBackQuery(server, zone, name string, rrtype uint16) ([]dns.RR, error) {
+func readBackQuery(ctx context.Context, server, zone, name string, rrtype uint16) ([]dns.RR, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(name, rrtype)
-	res, _, err := (&dns.Client{Net: "tcp"}).Exchange(m, server)
+	// Dialled here and closed when ctx ends: the client's own ExchangeContext
+	// honours the context's deadline and not its cancellation.
+	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", server)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	res, _, err := (&dns.Client{Net: "tcp"}).ExchangeWithConn(m, &dns.Conn{Conn: conn})
 	if err != nil {
 		return nil, err
 	}

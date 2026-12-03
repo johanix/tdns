@@ -220,7 +220,7 @@ func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, msg *dns.Msg, parent
 			if rcode != dns.RcodeNXRrset || !everUnanswered {
 				return rcode, ur, nil
 			}
-			applied, detail, rerr := zd.parentServesUpdate(msg.Ns)
+			applied, detail, rerr := zd.parentServesUpdate(ctx, msg.Ns)
 			switch {
 			case rerr != nil:
 				lastUnanswered = true
@@ -245,7 +245,7 @@ func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, msg *dns.Msg, parent
 		return rcode, ur, err
 	}
 
-	applied, detail, rerr := zd.parentServesUpdate(msg.Ns)
+	applied, detail, rerr := zd.parentServesUpdate(ctx, msg.Ns)
 	switch {
 	case rerr != nil:
 		lgDns.Warn("the UPDATE got no answer, and what the parent serves could not be read to tell whether it was applied",

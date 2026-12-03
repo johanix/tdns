@@ -94,7 +94,9 @@ goes over TCP, since a delegation with many nameservers and glue does not fit a
 UDP answer and the part that does not is simply absent. It counts only if it is
 an authoritative answer or a referral to the child zone; a truncated answer, or
 an empty NOERROR from a nameserver that is neither, makes that nameserver
-unreadable, and the next one is asked.
+unreadable, and the next one is asked. Owner names are compared without regard
+to case. The read ends when the sender's context is cancelled, and a read cut
+short confirms nothing.
 
 The three steps run detached from the caller's cancellation. A client that
 hangs up after step 1 must not leave the zone half-changed with nobody to undo
