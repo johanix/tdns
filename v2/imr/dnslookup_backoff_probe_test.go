@@ -585,6 +585,7 @@ func TestAZoneHeldProbeAnsweredLameGivesItsClaimItsOwnHold(t *testing.T) {
 			zone := probeZoneOf(t, imr)
 			zone.RecordZoneEndpointFailureForRcode("127.0.0.1", 0, core.TransportDo53, dns.RcodeServerFailure, false)
 
+			start := time.Now()
 			if _, _, _, _, err := imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone); err == nil {
 				t.Fatalf("no error from a server that answers %s", dns.RcodeToString[rcode])
 			}
@@ -596,6 +597,13 @@ func TestAZoneHeldProbeAnsweredLameGivesItsClaimItsOwnHold(t *testing.T) {
 			}
 
 			zone.RecordZoneEndpointFailureForRcode("127.0.0.1", 0, core.TransportDo53, dns.RcodeServerFailure, false)
+			// The claim was made after start and holds for backoffProbeHold
+			// from then: it holds at start. Released rather than given its
+			// hold, it would hold at no time, and the zone's next probe
+			// would go at once.
+			if !zone.HoldsEndpointBackoffProbe("127.0.0.1", 0, core.TransportDo53, start) {
+				t.Error("the probe's claim was released, not given the hold it was claimed with")
+			}
 			// Well past the probe's own hold, and far short of the
 			// exchange's (backoffProbeExchangeHold).
 			time.Sleep(4 * backoffProbeHold)
@@ -634,6 +642,9 @@ func TestAProbeAnsweredWithAnExtendedRcodeIsNotLame(t *testing.T) {
 	}
 	srv := servers[cache.ServerKey(nsname)]
 	srv.RecordAddressFailure("127.0.0.1", core.TransportDo53, errors.New("read udp: i/o timeout"))
+	if srv.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
+		t.Fatal("setup: the server is not in backoff, so the query is no probe")
+	}
 
 	_, _, _, _, _ = imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeA, nil, false, edns0.PrivacyNone)
 	if got := asked.Load(); got != 1 {
@@ -663,6 +674,9 @@ func TestAProbesRefusalOfADSQueryIsNotBookedAsLame(t *testing.T) {
 	zone := probeZoneOf(t, imr)
 	srv := servers[cache.ServerKey(nsname)]
 	srv.RecordAddressFailure("127.0.0.1", core.TransportDo53, errors.New("read udp: i/o timeout"))
+	if srv.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
+		t.Fatal("setup: the server is not in backoff, so the query is no probe")
+	}
 
 	_, _, _, _, _ = imr.IterativeDNSQuery(context.Background(), probeQname, dns.TypeDS, nil, false, edns0.PrivacyNone)
 	if got := asked.Load(); got != 1 {
@@ -1680,7 +1694,7 @@ func TestAProbeThatIsNotSentGivesTheFamilysProbeBack(t *testing.T) {
 // The probe of an endpoint the zone holds back over Do53 is answered over TCP
 // after a truncated UDP answer. The answer clears the zone's backoff over
 // Do53, the transport the probe was claimed and booked on, not over TCP: the
-// transport askServers books an answer on is the one tryServer attempted,
+// transport tryServer books a probe's answer on is the one it attempted,
 // whatever the exchange fell back to on the wire.
 func TestAProbeAnsweredAfterTruncationClearsTheZoneBackoff(t *testing.T) {
 	probeBackoffPolicy(t)

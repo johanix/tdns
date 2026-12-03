@@ -457,7 +457,8 @@ var backoffProbeHold = core.DefaultClientTimeout
 // time passes between holdForExchange and the start of the exchange, so
 // three timeouts exactly could run out just before the exchange ended. The
 // claim is given back its own hold when the exchange ends
-// (backoffClaim.exchangeEnded); this bound only matters should that never
+// (backoffClaim.exchangeEnded), or for lameness on the zone when it is booked
+// (backoffClaim.bookZoneLameness); this bound only matters should neither
 // come.
 const backoffProbeExchangeHold = 4 * core.DefaultClientTimeout
 
@@ -3076,10 +3077,11 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// it dialed in place of the probe, except for the probe of the address
 	// family that exchange was of (backoffClaim.releaseUnused). A probe that
 	// was sent gets back the hold it was claimed with once its answer is
-	// booked, as tryServer returns (backoffClaim.exchangeEnded). A
-	// minimisation step's probe whose answer leaves the probe to the
-	// original question gives its claim back instead (stepAnswered,
-	// backoffClaim.releaseAnswered).
+	// booked: as tryServer returns (backoffClaim.exchangeEnded), or, for
+	// lameness booked on the zone, in that booking
+	// (backoffClaim.bookZoneLameness). A minimisation step's probe whose
+	// answer leaves the probe to the original question gives its claim
+	// back instead (stepAnswered, backoffClaim.releaseAnswered).
 	var ep endpointDial
 	exchanged, probing, stepAnswered := false, false, false
 	if sel.backoffProbe != nil {
@@ -3335,17 +3337,16 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 		case lame:
 			// Lameness that answers a probe: REFUSED or NOTAUTH for a
 			// zone, NOTIMP with or without one. It is booked here, before
-			// the server backoff is cleared, the claim given back its hold
-			// and the response hooks run, for the reason a zone's SERVFAIL
-			// is (below): booked by askServers after the hooks, the
-			// endpoint was held back by neither backoff while they ran,
-			// and a query in between sent it ordinary traffic. On a zone
-			// the lameness is booked even when the zone's backoff holds
-			// the endpoint already: it takes the endpoint out of probing.
-			// The probe's claim on the zone's backoff is given its hold in
-			// the same step (backoffClaim.bookZoneLameness). With no zone
-			// the lameness takes the place of the server backoff, in one
-			// step.
+			// the server backoff is cleared and before the response hooks
+			// run, for the reason a zone's SERVFAIL is (below): booked by
+			// askServers after the hooks, the endpoint was held back by
+			// neither backoff while they ran, and a query in between sent
+			// it ordinary traffic. On a zone the lameness is booked even
+			// when the zone's backoff holds the endpoint already: it takes
+			// the endpoint out of probing. The probe's claim on the zone's
+			// backoff is given its hold in the same step
+			// (backoffClaim.bookZoneLameness). With no zone the lameness
+			// takes the place of the server backoff, in one step.
 			if zone != nil {
 				sel.backoffProbe.bookZoneLameness(zone, ep, eff, uint8(rcode), imr.Debug)
 				ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, eff)
