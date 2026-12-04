@@ -769,6 +769,111 @@ func TestReadBackDoesNotTakeTheChildZonesOwnAnswerForTheParents(t *testing.T) {
 	})
 }
 
+// startReferring serves what a parent that delegates child.example. serves for
+// every query at or below it: a referral, with the delegation's NS RRset in the
+// authority section and whatever glue it chooses to show in the additional
+// section.
+func startReferring(t *testing.T, ns []string, glue ...string) string {
+	t.Helper()
+	var nsrrs, extra []dns.RR
+	for _, s := range ns {
+		nsrrs = append(nsrrs, readbackNS(t, s))
+	}
+	for _, g := range glue {
+		rr, err := dns.NewRR(g)
+		if err != nil {
+			t.Fatalf("NewRR(%s): %v", g, err)
+		}
+		extra = append(extra, rr)
+	}
+	return startAnswering(t, func(_ dns.Question, m *dns.Msg) {
+		for _, rr := range nsrrs {
+			m.Ns = append(m.Ns, dns.Copy(rr))
+		}
+		for _, rr := range extra {
+			m.Extra = append(m.Extra, dns.Copy(rr))
+		}
+	})
+}
+
+// glueUpdate is the child's UPDATE replacing ns1.child.example.'s A RRset with
+// adds, so deleting it when adds is empty.
+func glueUpdate(t *testing.T, adds ...string) []dns.RR {
+	t.Helper()
+	m := new(dns.Msg)
+	m.SetUpdate("example.")
+	m.RemoveRRset([]dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "ns1.child.example.", Rrtype: dns.TypeA, Class: dns.ClassANY, Ttl: 3600}}})
+	for _, s := range adds {
+		rr, err := dns.NewRR(s)
+		if err != nil {
+			t.Fatalf("NewRR(%s): %v", s, err)
+		}
+		m.Insert([]dns.RR{rr})
+	}
+	return m.Ns
+}
+
+// Glue sits in the additional section of a referral, and a parent may leave it
+// out, or serve it for a nameserver that is no longer in the NS set and not show
+// it. What the referral shows is there; what it does not show may be. The NS
+// RRset in its authority section is the delegation in full. A delete confirmed
+// by glue that is not shown stops the sender's retries on a delete the parent
+// may not have applied, and an add refused for glue not shown is a refusal of
+// an UPDATE the parent did apply.
+func TestReadBackOfGlueIsOnlyWhatTheReferralShows(t *testing.T) {
+	const glue1 = "ns1.child.example. 3600 IN A 192.0.2.1"
+	const glue1New = "ns1.child.example. 3600 IN A 192.0.2.9"
+	ds := mustRR(t, "child.example. 3600 IN DS 12345 13 2 "+strings.Repeat("ab", 32))
+	addNSAndGlue, err := CreateChildUpdate("example.", "child.example.",
+		[]dns.RR{readbackNS(t, "ns1.child.example."), mustRR(t, glue1)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addGlue, err := CreateChildUpdate("example.", "child.example.", []dns.RR{mustRR(t, glue1)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteDS, err := CreateChildUpdate("example.", "child.example.", nil, []dns.RR{ds})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		name    string
+		parent  string
+		update  []dns.RR
+		applied bool
+		unknown bool // the parent's answer cannot tell
+	}{
+		{"a glue delete the referral does not show cannot be confirmed",
+			startReferring(t, []string{"ns1.child.example."}), glueUpdate(t), false, true},
+		{"a glue delete the parent still shows is not applied",
+			startReferring(t, []string{"ns1.child.example."}, glue1), glueUpdate(t), false, false},
+		{"glue replaced, the parent shows the old address",
+			startReferring(t, []string{"ns1.child.example."}, glue1), glueUpdate(t, glue1New), false, false},
+		{"glue replaced, the parent shows the new address",
+			startReferring(t, []string{"ns1.child.example."}, glue1New), glueUpdate(t, glue1New), true, false},
+		{"glue added to an NS the parent shows, glue not shown",
+			startReferring(t, []string{"ns1.child.example."}), addNSAndGlue.Ns, true, false},
+		{"glue added alone, not shown, cannot be confirmed",
+			startReferring(t, []string{"ns1.child.example."}), addGlue.Ns, false, true},
+		{"a withdrawn nameserver and its glue, the NS gone from the parent",
+			startReferring(t, []string{"ns1.child.example."}), deleteNS(t, "ns2.child.example.").Ns, true, false},
+		{"a withdrawn nameserver and its glue, the NS still there",
+			startReferring(t, []string{"ns1.child.example.", "ns2.child.example."}), deleteNS(t, "ns2.child.example.").Ns, false, false},
+		{"a DS delete answered by a referral cannot be confirmed",
+			startReferring(t, []string{"ns1.child.example."}), deleteDS.Ns, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			zd := readBackChild(&lateParent{addr: c.parent})
+			applied, detail, err := zd.parentServesUpdate(context.Background(), c.update)
+			if applied != c.applied || (err != nil) != c.unknown {
+				t.Fatalf("applied = %v (%s), err = %v, want applied = %v, unknown = %v", applied, detail, err, c.applied, c.unknown)
+			}
+		})
+	}
+}
+
 // SendUpdate tries a target's addresses in turn. One that gives no answer may
 // have applied the UPDATE, and an NXRRSET from the next is then the answer to a
 // delete of a record already gone, which is no refusal. An NXRRSET that no
