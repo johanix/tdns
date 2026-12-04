@@ -65,9 +65,10 @@ doh:// quic:// doq://. udp:// is dns://, UDP with a TCP retry after truncation:
 the oots tokens udp and tcp name the two cleartext transports. Queries are
 always class IN.
 
-A DoH query is POSTed to the path of an https:// or doh:// URL, query string
-included: @https://doh.example/u/abc123 goes to /u/abc123. With no path, or
-just /, it goes to /dns-query.
+A DoH query is POSTed to the path of an https:// or doh:// URL:
+@https://doh.example/u/abc123 goes to /u/abc123, and no path (or just /)
+goes to /dns-query. The question itself always goes in the POST body. A
+?query on the URL is sent as typed, for a server that wants parameters.
 
 Query:
   +opcode=QUERY|NOTIFY|UPDATE
