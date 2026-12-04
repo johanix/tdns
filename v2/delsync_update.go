@@ -205,13 +205,20 @@ func (zd *ZoneData) ResolveParent() (string, error) {
 // ResolveParentVia is ResolveParent against a specific resolver, for the paths
 // that already hold one rather than reaching for Globals.ImrEngine.
 func (zd *ZoneData) ResolveParentVia(imr *Imr) (string, error) {
+	return zd.ResolveParentViaContext(context.Background(), imr)
+}
+
+// ResolveParentViaContext is ResolveParentVia for a caller that can be
+// cancelled: the lookup of the parent is part of its operation, and stops when
+// it does. A lookup that was cut short caches nothing.
+func (zd *ZoneData) ResolveParentViaContext(ctx context.Context, imr *Imr) (string, error) {
 	if p := zd.GetParent(); p != "" && p != "." {
 		return p, nil
 	}
 	if imr == nil {
 		return "", fmt.Errorf("parent zone for %s is unknown: %w", zd.ZoneName, ErrNoImrEngine)
 	}
-	p, err := imr.ParentZone(zd.ZoneName)
+	p, err := imr.ParentZoneContext(ctx, zd.ZoneName)
 	if err != nil {
 		return "", fmt.Errorf("ParentZone(%s): %w", zd.ZoneName, err)
 	}

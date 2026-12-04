@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -631,6 +632,61 @@ func TestReadBackLookupsDoNotStartForACancelledSender(t *testing.T) {
 	}
 	if len(zd.ParentNS) != 0 || len(zd.ParentServers) != 0 {
 		t.Errorf("the lookups ran for a cancelled sender: ParentNS %v, ParentServers %v", zd.ParentNS, zd.ParentServers)
+	}
+}
+
+// The lookup of the parent itself, when it is not known yet, is part of the
+// operation as well. A sender that is cancelled while that lookup waits for a
+// nameserver that does not answer stops there, with the cancellation, and the
+// parent is left unresolved.
+func TestParentLookupStopsWithACancelledSender(t *testing.T) {
+	restoreProcessWideTuning(t)
+	asked := make(chan struct{}, 1)
+	release := make(chan struct{})
+	addr := startAnswering(t, func(dns.Question, *dns.Msg) {
+		select {
+		case asked <- struct{}{}:
+		default:
+		}
+		<-release
+	})
+	t.Cleanup(func() { close(release) }) // runs before the server's shutdown
+
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imr, err := NewImr(context.Background(), ImrEngineConf{Forward: rootForward(host, uint16(port))}, ImrOptions{})
+	if err != nil {
+		t.Fatalf("NewImr: %v", err)
+	}
+
+	zd := &ZoneData{ZoneName: "child.example.", Logger: log.New(io.Discard, "", 0)} // no parent yet
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- zd.FetchParentDataContext(ctx, imr) }()
+
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lookup of the parent never reached the nameserver")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want the cancellation", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the lookup of the parent went on after its sender was cancelled")
+	}
+	if p := zd.GetParent(); p != "" {
+		t.Errorf("a lookup that was cut short left the parent as %q", p)
 	}
 }
 
