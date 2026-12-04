@@ -28,13 +28,15 @@ import (
 // endpoint; until they are known the transport uses its default endpoint.
 // When every address of an endpoint is backed off or lame for the zone, an
 // encrypted transport's attempt fails without a dial, and the query goes on
-// to its next tuple. udp and tcp fall back to the nameserver's own address on
-// port 53 instead: the one endpoint the delegation guarantees (section 3), and
-// the last resort candidateTransports keeps. Backoff, RTT and the zone's
-// lameness are all kept under the address and port an attempt dials, so a
-// lame endpoint holds back only itself. A target is a server of its own
-// (endpointTarget): the server backoff and RTT of the attempts sent to it are
-// kept on its instance, not on the nameserver that redirected them.
+// to its next tuple; with no tuple left, the probe of an endpoint in backoff
+// may go to one of those addresses (targetProbeEndpoints). udp and tcp fall
+// back to the nameserver's own address on port 53 instead: the one endpoint
+// the delegation guarantees (section 3), and the last resort
+// candidateTransports keeps. Backoff, RTT and the zone's lameness are all
+// kept under the address and port an attempt dials, so a lame endpoint holds
+// back only itself. A target is a server of its own (endpointTarget): the
+// server backoff and RTT of the attempts sent to it are kept on its
+// instance, not on the nameserver that redirected them.
 
 // honouredRecords is recs without the records whose target the set's path does
 // not allow: all of them unless the path validated Secure (R1, R5). Their
@@ -96,6 +98,11 @@ type endpointDial struct {
 	// under: the port dialed, at the server's own address and at a target's
 	// alike (AddrXport).
 	keyPort uint16
+	// backoffProbe is set on the endpoint tryServer returns when it dialed
+	// it in backoff, as the probe a query claimed (orBackoffProbe):
+	// tryServer booked the answer before the response hooks ran, lameness
+	// included, and the caller books nothing against it (askServers).
+	backoffProbe bool
 }
 
 // dialAddr is d as passed to Exchange: the address, with the port joined on
@@ -180,10 +187,7 @@ func (imr *Imr) endpointFor(ctx context.Context, server *cache.AuthServer, zone 
 // one that leaves the port out.
 func (imr *Imr) resolveEndpoint(server *cache.AuthServer, zone *cache.Zone, addr string, t core.Transport, lookup bool) (endpointDial, error) {
 	own := endpointDial{server: server, addr: addr}
-	ep := server.GetTransportEndpoint(t)
-	if ep.Port != 0 && ep.Port == imr.clientDefaultPort(t) {
-		ep.Port = 0
-	}
+	ep := imr.signalledEndpoint(server, t)
 	if ep.Target == "" {
 		if ep.Port != 0 && fallsBackToPort53(t) && !endpointUsable(server, zone, addr, ep.Port, t) {
 			return own, nil
@@ -207,6 +211,58 @@ func (imr *Imr) resolveEndpoint(server *cache.AuthServer, zone *cache.Zone, addr
 	return endpointDial{server: target, addr: pick, port: ep.Port, redirect: true, keyPort: ep.Port}, nil
 }
 
+// signalledEndpoint is the endpoint the signal gives t at server, with a port
+// that is the client's own default for t kept under 0, as the default
+// endpoint's socket is (resolveEndpoint).
+func (imr *Imr) signalledEndpoint(server *cache.AuthServer, t core.Transport) cache.Endpoint {
+	ep := server.GetTransportEndpoint(t)
+	if ep.Port != 0 && ep.Port == imr.clientDefaultPort(t) {
+		ep.Port = 0
+	}
+	return ep
+}
+
+// targetProbeEndpoints is what the probe of an endpoint in backoff
+// (claimBackoffProbe) may dial for an attempt over t at server when the
+// attempt itself would dial nothing (errEndpointUnavailable), or a target's
+// address of a suspect family (probeEndpoints): each address of the target
+// the signal sends t to, at the endpoint's port, that
+// chooseEndpointAddr leaves out only for being held back. None on this host
+// unless allow-loopback-nameservers is set, and none of an address family not
+// in use (targetAddrAllowed). Whether one is held back as lame, and whether
+// its address family is held suspect, are left to the probe, as they are for
+// the server's own addresses. Without it, a transport sent to a target with
+// one address, the only transport strict privacy leaves, sent nothing while
+// that address was in backoff, and no query could learn that it answered
+// again. None for udp and tcp, which give way to the nameserver's own address
+// on port 53 instead (resolveEndpoint), nor for a transport at the
+// nameserver's own name, whose one endpoint the attempt dials.
+func (imr *Imr) targetProbeEndpoints(server *cache.AuthServer, t core.Transport) []endpointDial {
+	ep := imr.signalledEndpoint(server, t)
+	if ep.Target == "" || fallsBackToPort53(t) {
+		return nil
+	}
+	target, addrs, known, _ := imr.endpointAddrs.get(ep.Target, time.Now())
+	if !known {
+		return nil
+	}
+	allowHostLocal := imr.allowHostLocalServers()
+	var out []endpointDial
+	for _, a := range addrs {
+		if targetAddrAllowed(target, a, allowHostLocal) {
+			out = append(out, endpointDial{server: target, addr: a, port: ep.Port, redirect: true, keyPort: ep.Port})
+		}
+	}
+	return out
+}
+
+// targetAddrAllowed reports whether a, an address of target, may be dialed at
+// all: it is not on this host unless allowHostLocal (allow-loopback-
+// nameservers), and it is of an address family in use.
+func targetAddrAllowed(target *cache.AuthServer, a string, allowHostLocal bool) bool {
+	return (allowHostLocal || !hostLocalAddr(a)) && target.AllowsAddrFamily(a)
+}
+
 // healthyEndpoint reports whether the server's own address addr may be dialed
 // on the default port for t: it is usable there (endpointUsable), and its
 // address family is not held suspect.
@@ -222,14 +278,17 @@ func (imr *Imr) healthyEndpoint(server *cache.AuthServer, zone *cache.Zone, addr
 // tuple from being tried, does not keep the target from being found either.
 // ok is false when no attempt would be made.
 func (imr *Imr) attemptKey(ctx context.Context, server *cache.AuthServer, zone *cache.Zone, addr string, t core.Transport, lookup bool) (endpointDial, bool) {
+	d, err := imr.attemptEndpoint(ctx, server, zone, addr, t, lookup)
+	return d, err == nil
+}
+
+// attemptEndpoint is attemptKey, with the reason no attempt would be made
+// (errEndpointUnavailable) in place of ok.
+func (imr *Imr) attemptEndpoint(ctx context.Context, server *cache.AuthServer, zone *cache.Zone, addr string, t core.Transport, lookup bool) (endpointDial, error) {
 	if defaultEndpointsOnly(ctx) {
-		return endpointDial{server: server, addr: addr}, true
+		return endpointDial{server: server, addr: addr}, nil
 	}
-	d, err := imr.resolveEndpoint(server, zone, addr, t, lookup)
-	if err != nil {
-		return endpointDial{}, false
-	}
-	return d, true
+	return imr.resolveEndpoint(server, zone, addr, t, lookup)
 }
 
 // tupleRTT is the RTT of what an attempt for tup would dial (attemptKey),
@@ -293,10 +352,7 @@ func (imr *Imr) chooseEndpointAddr(target *cache.AuthServer, zone *cache.Zone, a
 	}
 	var cands []cand
 	for _, a := range addrs {
-		if !allowHostLocal && hostLocalAddr(a) {
-			continue
-		}
-		if !target.AllowsAddrFamily(a) {
+		if !targetAddrAllowed(target, a, allowHostLocal) {
 			continue
 		}
 		if !endpointUsable(target, zone, a, port, t) {

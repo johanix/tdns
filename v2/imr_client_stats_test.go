@@ -323,16 +323,31 @@ func TestImrClientStatsExistWhileTheResolverPrimes(t *testing.T) {
 		}
 	}()
 
+	// The listeners start at once, and the resolver is announced once it is
+	// ready (#1216): both are waited for, so that the announcement's store
+	// in Globals.ImrEngine is done before the cleanup restores it.
 	listening := make(chan struct{})
-	go conf.startImr(ctx, imr, func(ctx context.Context) {
-		imr.StartImrEngineListeners(ctx, conf)
-		close(listening)
-	})
+	started := make(chan bool, 1)
+	go func() {
+		started <- conf.startImr(ctx, imr, func(ctx context.Context) {
+			imr.StartImrEngineListeners(ctx, conf)
+			close(listening)
+		})
+	}()
 	select {
 	case <-listening:
 	case <-time.After(10 * time.Second):
 		close(stop)
-		t.Fatal("the resolver was not primed and listening")
+		t.Fatal("the resolver was not listening")
+	}
+	select {
+	case ready := <-started:
+		if !ready {
+			t.Error("startImr reported the resolver not ready")
+		}
+	case <-time.After(10 * time.Second):
+		close(stop)
+		t.Fatal("the resolver was not announced")
 	}
 	close(stop)
 	<-stopped

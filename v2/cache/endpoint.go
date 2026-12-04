@@ -123,6 +123,10 @@ func (as *AuthServer) IncrementRedirectedCounter(t core.Transport) {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementRedirectedCounter(t)
+		return
+	}
 	if as.RedirectedCounters == nil {
 		as.RedirectedCounters = make(map[core.Transport]uint64)
 	}
@@ -137,5 +141,9 @@ func (as *AuthServer) AddIgnoredRedirects(n int) {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.AddIgnoredRedirects(n)
+		return
+	}
 	as.IgnoredRedirects += uint64(n)
 }

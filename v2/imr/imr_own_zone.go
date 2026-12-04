@@ -6,6 +6,7 @@ package imr
 
 import (
 	"context"
+	"fmt"
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
@@ -179,6 +180,26 @@ func (imr *Imr) answerFromOwnZone(ctx context.Context, qname string, qtype uint1
 	case responseKindNegativeNoData, responseKindNegativeNXDOMAIN:
 		if cctx, rcode, handled := imr.handleNegative(ctx, qname, qtype, r, ownZoneTransport, z.Apex()); handled {
 			return nil, rcode, cctx, ownZoneTransport, nil, true
+		}
+		// The zone is the one server for the name: a denial that its own
+		// records disprove is not asked about elsewhere, but cached Bogus
+		// and answered here (refusedDenial). Asked of the world outside, an
+		// answer signed with the zone's key, a stale secondary's, was
+		// served with AD, and an unsigned one SERVFAIL with EDE 10.
+		//
+		// When the cache keeps an entry stored before it, live, not Bogus
+		// and an answer to the question (cacheRefusedDenial), as for a
+		// forced walk, the question stays here too, and fails, as a walk
+		// that found nothing better does; the entry stays. It went on to
+		// the world outside.
+		if c := takeRefusedDenial(ctx, qname, qtype); c != nil {
+			if imr.cacheRefusedDenial(c) {
+				noteKeptDenial(ctx, c)
+				return nil, int(c.Rcode), c.Context, ownZoneTransport, nil, true
+			}
+			return nil, dns.RcodeServerFailure, cache.ContextFailure, ownZoneTransport,
+				fmt.Errorf("own zone %s: its denial of %s %s is disproved by its own records; the entry cached for it is kept",
+					z.Apex(), qname, dns.TypeToString[qtype]), true
 		}
 	}
 	return nil, 0, cache.ContextFailure, ownZoneTransport, nil, false

@@ -79,9 +79,11 @@ type Config struct {
 type TestingConf struct {
 	// Priming false seeds the cache from the root hints and marks it primed,
 	// without the live ". NS" query. A harness such as Deckard starts its
-	// scripted servers only once the resolver accepts connections, and the
-	// resolver listens only once priming has succeeded: without this switch it
-	// never becomes ready there.
+	// scripted servers only once the resolver accepts connections. The
+	// resolver used to listen only once priming had succeeded, and without
+	// this switch it never became ready there. It listens at once now
+	// (#1216), and answers SERVFAIL, Not Ready, until it is primed; the switch
+	// still spares a harness the priming query.
 	Priming *bool `yaml:"priming" mapstructure:"priming"`
 
 	// Faketime makes the resolver's data time -- what signatures, cache
@@ -249,6 +251,14 @@ type TuningConf struct {
 	// an evicted total. Default DefaultClientStatsSlots. The same knob as
 	// authengine.tuning.client-stats-slots. Read at startup.
 	ClientStatsSlots int `yaml:"client-stats-slots" mapstructure:"client-stats-slots"`
+	// AuthServerSlots is how many auth server instances (one per
+	// nameserver name) that no cached zone lists the resolver holds before
+	// it evicts the least recently used of them, folding their transport
+	// counters into an evicted total. An instance a cached zone's server
+	// map lists takes no slot and stays as long as that map does, and one
+	// used within twice the query budget stays too, so the resolver holds
+	// more than this. Default cache.DefaultAuthServerSlots. Read at startup.
+	AuthServerSlots int `yaml:"auth-server-slots" mapstructure:"auth-server-slots"`
 	// UpgradeIndirectCacheHits controls whether cache hits with an
 	// indirect context (Glue, Referral, Hint) trigger a fresh query
 	// to "upgrade" the data quality. nil = legacy behaviour (true).
@@ -267,6 +277,13 @@ type TuningConf struct {
 	// Indeterminate zone has its chain followed afresh, an Insecure one has its
 	// parent asked for a DS. Default 30s. See cache.ZoneStateRecheck.
 	ZoneStateRecheck time.Duration `yaml:"zone-state-recheck" mapstructure:"zone-state-recheck"`
+	// BogusTTL is how long, in seconds, the resolver keeps an answer or a
+	// denial that failed DNSSEC validation, and the DNSKEY or DS RRset that
+	// made it fail, before it validates them afresh; and how long it holds a
+	// zone whose DS failed as bogus. Unbound's val-bogus-ttl, with its
+	// default, 60. At most 300 (RFC 9520 section 3.2); a larger value is
+	// lowered to it. See cache.BogusTTL.
+	BogusTTL uint32 `yaml:"bogus-ttl" mapstructure:"bogus-ttl"`
 	// NSEC3MaxIterations is the most NSEC3 hash iterations the validator
 	// computes a proof for (RFC 9276 section 3.2). A denial that needs NSEC3
 	// records above it is served without AD, with EDE 27; a zone cut they
@@ -339,6 +356,9 @@ func LoadTuningDefaults(t *TuningConf) {
 	if t.ClientStatsSlots <= 0 {
 		t.ClientStatsSlots = DefaultClientStatsSlots
 	}
+	if t.AuthServerSlots <= 0 {
+		t.AuthServerSlots = cache.DefaultAuthServerSlots
+	}
 	// Backoff
 	if t.Backoff.FirstFailure <= 0 {
 		t.Backoff.FirstFailure = 15 * time.Second
@@ -404,6 +424,12 @@ func LoadTuningDefaults(t *TuningConf) {
 	}
 	if t.ZoneStateRecheck <= 0 {
 		t.ZoneStateRecheck = cache.DefaultZoneStateRecheck
+	}
+	if t.BogusTTL == 0 {
+		t.BogusTTL = cache.DefaultBogusTTL
+	}
+	if t.BogusTTL > cache.MaxBogusTTL {
+		t.BogusTTL = cache.MaxBogusTTL
 	}
 	if t.NSEC3MaxIterations == nil {
 		n := uint16(cache.DefaultNSEC3MaxIterations)
@@ -485,6 +511,15 @@ const DefaultClientStatsSlots = 128
 func (t TuningConf) ValidateClientStatsSlots() error {
 	if t.ClientStatsSlots < 0 {
 		return fmt.Errorf("imrengine.tuning.client-stats-slots: %d is negative; use 0 for the default (%d)", t.ClientStatsSlots, DefaultClientStatsSlots)
+	}
+	return nil
+}
+
+// ValidateAuthServerSlots refuses a negative auth-server-slots rather than
+// taking it for the default, as ValidateClientStatsSlots does.
+func (t TuningConf) ValidateAuthServerSlots() error {
+	if t.AuthServerSlots < 0 {
+		return fmt.Errorf("imrengine.tuning.auth-server-slots: %d is negative; use 0 for the default (%d)", t.AuthServerSlots, cache.DefaultAuthServerSlots)
 	}
 	return nil
 }

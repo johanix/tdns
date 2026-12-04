@@ -264,9 +264,9 @@ func synthesizeFromDNAME(qname, owner, target string) string {
 //
 // A CNAME synthesized from a DNAME is unsigned: the DNAME carries the RRSIG
 // (RFC 6672 §5.3.1). So the DNAME is validated and cached instead, and the
-// CNAME takes its verdict (SynthesizedFrom). The chain follows the CNAME only
-// as the DNAME synthesizes it: a CNAME that says otherwise is replaced by the
-// synthesized one (RFC 6672 §3.2).
+// CNAME takes its verdict and EDE (SynthesizedFrom). The chain follows the
+// CNAME only as the DNAME synthesizes it: a CNAME that says otherwise is
+// replaced by the synthesized one (RFC 6672 §3.2).
 //
 // The link is validated with qname on the context as a link being validated
 // (cnameValidationKey): the resolver's own DS or DNSKEY question at qname,
@@ -289,8 +289,8 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 		imr.Cache.Set(dname.Name, dns.TypeDNAME, &cache.CachedRRset{
 			Name: dname.Name, RRtype: dns.TypeDNAME, Rcode: uint8(dns.RcodeSuccess), RRset: dname,
 			Context: cache.ContextAnswer, State: v.State, EDECode: v.EDECode, EDEText: v.EDEText,
-			WildcardProof: v.Proof,
-			Expiration:    now.Add(cache.GetMinTTL(dname.RRs)), Transport: transport,
+			SignerKeysBogus: v.SignerKeysBogus, WildcardProof: v.Proof,
+			Expiration: now.Add(cache.GetMinTTL(dname.RRs)), Transport: transport,
 		})
 		target := synthesizeFromDNAME(qname, dname.Name, d.Target)
 		if !core.EqualNames(cn.Target, target) {
@@ -301,7 +301,12 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 			Hdr:    dns.RR_Header{Name: qname, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: d.Hdr.Ttl},
 			Target: target,
 		}}
-		verdict, synthesizedFrom = cache.AnswerVerdict{State: v.State}, dname.Name
+		// The link takes the DNAME's verdict, and the EDE that says why it
+		// is Bogus: a link held Bogus with no code is served as DNSSEC
+		// Bogus, an expired DNAME signature among them. Not its proof,
+		// which is the DNAME's, served beside the DNAME.
+		verdict = cache.AnswerVerdict{State: v.State, EDECode: v.EDECode, EDEText: v.EDEText, SignerKeysBogus: v.SignerKeysBogus}
+		synthesizedFrom = dname.Name
 	} else {
 		link.RRs = []dns.RR{cn}
 		link.RRSIGs = sigsFor(r.Answer, qname, dns.TypeCNAME)
@@ -315,8 +320,8 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 	entry := &cache.CachedRRset{
 		Name: qname, RRtype: dns.TypeCNAME, Rcode: uint8(dns.RcodeSuccess), RRset: link,
 		Context: cache.ContextAnswer, State: verdict.State, EDECode: verdict.EDECode, EDEText: verdict.EDEText,
-		WildcardProof: verdict.Proof,
-		Expiration:    expire, Transport: transport,
+		SignerKeysBogus: verdict.SignerKeysBogus, WildcardProof: verdict.Proof,
+		Expiration: expire, Transport: transport,
 		SynthesizedFrom: synthesizedFrom,
 	}
 	imr.Cache.Set(qname, dns.TypeCNAME, entry)
@@ -505,7 +510,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 	links, final, started, err := imr.chainAt(qname, qtype, msgoptions.Privacy, grace)
 	if err != nil {
 		imr.lgImr().Debug("ImrResponder: refusing a CNAME chain", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
-		writeServfail(w, r, m, 0, "", false)
+		writeServfail(w, r, m, 0, "")
 		return chainServed
 	}
 	if !started {
@@ -531,7 +536,7 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		v, _ := imr.judgeAnswer(ctx, qname, qtype, e.RRset, e, e, msgoptions, false)
 		switch v.disp {
 		case answerServfail:
-			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
+			writeServfail(w, r, m, v.edeCode, v.edeText)
 			return false
 		case answerServe:
 			secure = false

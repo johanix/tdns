@@ -131,6 +131,7 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 		for _, tuple := range prioritized {
 			select {
 			case <-ctx.Done():
+				tuple.backoffProbe.release()
 				return nil, 0, cache.ContextFailure, core.TransportDo53, walkErr(zoneName, lastNS, lastAddr, lastTransport, attempts, lastErr, ctx.Err())
 			default:
 			}
@@ -149,6 +150,7 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				// once made (dnskeyTried).
 				a := imr.resolveDNSKEYAttempt(ctx, server, zone, addr)
 				if key, ok := a.key(); ok && dnskeyAttempted[key] {
+					tuple.backoffProbe.release()
 					continue
 				}
 				if a.transport != 0 {
@@ -165,7 +167,10 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 					addr, nsname, core.TransportToString[effTransport], server.GetAlpn(), qname, dns.TypeToString[qtype])
 			}
 
-			r, _, wireTransport, ep, err := imr.tryServer(ctx, server, zone, addr, transport, m, qname, qtype, dnskeyBypass, trafficClass(ctx, privacy), attemptSelection{family: tuple.Family, probe: tuple.Probe, tried: triedBefore, dnskey: dnskey})
+			// wireTransport is the transport tryServer attempted, the one
+			// the endpoint's backoff is kept under, not xres.WireTransport:
+			// a Do53 answer that came over TCP after TC=1 is still Do53 here.
+			r, _, wireTransport, ep, err := imr.tryServer(ctx, server, zone, addr, transport, m, qname, qtype, dnskeyBypass, trafficClass(ctx, privacy), attemptSelection{family: tuple.Family, probe: tuple.Probe, tried: triedBefore, dnskey: dnskey, backoffProbe: tuple.backoffProbe, qminStep: !bookLameness})
 			if dnskeyBypass {
 				// Under the endpoint tryServer dialed. An attempt that
 				// dialed none is not recorded (dnskeyTried).
@@ -208,7 +213,36 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 
 			switch rcode {
 			case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeServerFailure, dns.RcodeNotImplemented:
+				// A minimisation step (bookLameness false) books nothing, as
+				// it books no refusal: the original question does. Nor did
+				// its probe of an endpoint in backoff (orBackoffProbe) keep
+				// its claim once answered with any of these rcodes: tryServer
+				// gave it back (backoffClaim.releaseAnswered), before the
+				// response hooks ran. The step's question is not the
+				// client's, and the original question, sent next, is the
+				// probe to send. Kept, the step's claim held the endpoint,
+				// and the original question was not sent at all, though the
+				// server would have answered it.
 				if !bookLameness {
+					continue
+				}
+				// tryServer handled the answer to a probe of an endpoint in
+				// backoff (orBackoffProbe), before the response hooks ran.
+				// A SERVFAIL for a zone was booked on the zone when the
+				// zone's backoff did not hold the endpoint, and lameness on
+				// the zone, each before the server backoff was cleared
+				// (kept for the zone's SERVFAIL, the server backoff held
+				// back the other zones the server answers for). With no
+				// zone, lameness took the place of the server backoff in
+				// one step (ReplaceEndpointAddrBackoffForRcode), and a
+				// REFUSED, NOTAUTH or SERVFAIL is on the ordinary
+				// schedule and is not booked: like a probe that fails, it
+				// confirms what the server backoff says and must not
+				// lengthen it (probeAnswerKeepsBackoff). Booked here, after
+				// the hooks, lameness left the endpoint held back by neither
+				// backoff while they ran, and a query in between sent it
+				// ordinary traffic.
+				if ep.backoffProbe {
 					continue
 				}
 				if !refusalIndicatesLameness(qtype, rcode) {
@@ -237,11 +271,16 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 				}
 				continue
 			case dns.RcodeSuccess:
-				if zone != nil {
+				// An answer to a probe of an endpoint in backoff cleared
+				// the zone's backoff in tryServer, before the response
+				// hooks ran: cleared only here, the zone held the
+				// endpoint, with its probe claimed, while they ran. So
+				// did any other answer to a probe (default).
+				if zone != nil && !ep.backoffProbe {
 					zone.RecordZoneEndpointSuccess(ep.addr, ep.keyPort, wireTransport)
 				}
 			default:
-				if zone != nil {
+				if zone != nil && !ep.backoffProbe {
 					zone.RecordZoneEndpointSuccess(ep.addr, ep.keyPort, wireTransport)
 				}
 			}

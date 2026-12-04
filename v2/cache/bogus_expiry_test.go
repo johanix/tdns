@@ -61,8 +61,9 @@ func TestMarkRRsetBogusKeepsTheExpiry(t *testing.T) {
 // take network round trips. An entry another query stored meanwhile is newer
 // than the verdict and must survive: not be put back to the older records
 // marked Bogus, nor have its expiry cut to the older entry's. This holds for
-// the resolver's MarkRRsetBogus and for noKeyMatchesDS, which stores EDE 9
-// with the state, and whether or not an entry was cached when judging began.
+// the resolver's MarkRRsetBogus and for noKeyValidates, which stores the EDE
+// (here 9, no key matches the DS) with the state, and whether or not an
+// entry was cached when judging began.
 // It holds too when the entry was read only after the newer one was stored,
 // the old records having been fetched before: it holds other records than
 // the ones judged.
@@ -81,7 +82,7 @@ func TestMarkRRsetBogusLeavesANewerEntryAlone(t *testing.T) {
 		rrcache.MarkRRsetBogus(zone, dns.TypeDNSKEY, set, judged, true)
 	}
 	noDSMatch := func(rrcache *RRsetCacheT, set *core.RRset, judged *CachedRRset) {
-		rrcache.noKeyMatchesDS(zone, set, judged)
+		rrcache.noKeyValidates(zone, set, judged, (&dnskeyFailures{}).reason(zone, true))
 	}
 	for _, tc := range []struct {
 		name     string
@@ -92,9 +93,9 @@ func TestMarkRRsetBogusLeavesANewerEntryAlone(t *testing.T) {
 		{"MarkRRsetBogus, an entry cached", true, false, resolver},
 		{"MarkRRsetBogus, nothing cached", false, false, resolver},
 		{"MarkRRsetBogus, the newer entry read", false, true, resolver},
-		{"noKeyMatchesDS, an entry cached", true, false, noDSMatch},
-		{"noKeyMatchesDS, nothing cached", false, false, noDSMatch},
-		{"noKeyMatchesDS, the newer entry read", false, true, noDSMatch},
+		{"noKeyValidates, an entry cached", true, false, noDSMatch},
+		{"noKeyValidates, nothing cached", false, false, noDSMatch},
+		{"noKeyValidates, the newer entry read", false, true, noDSMatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rrcache := negCache(t)
@@ -175,7 +176,7 @@ func TestMarkRRsetBogusWritesOnlyOverTheEntryJudged(t *testing.T) {
 		{
 			name: "judged secure",
 			meanwhile: func(rrcache *RRsetCacheT) {
-				if !rrcache.SetVerdict(rrcache.Peek(zone, dns.TypeDNSKEY), ValidationStateSecure, 0, "") {
+				if !rrcache.SetVerdict(rrcache.Peek(zone, dns.TypeDNSKEY), ValidationStateSecure, 0, "", false) {
 					t.Fatal("SetVerdict did not store the verdict")
 				}
 			},
@@ -221,7 +222,7 @@ func TestMarkRRsetBogusWritesOnlyOverTheEntryJudged(t *testing.T) {
 }
 
 // #1235, end to end: ValidateDNSKEYs reads the zone's DNSKEY entry before it
-// begins, and its Bogus verdict (noKeyMatchesDS, EDE 9) is written only over
+// begins, and its Bogus verdict (noKeyValidates, EDE 9) is written only over
 // that entry. Here the DS is not cached, and the validation fetches it. The
 // parent's DS names the zone's new key. Before the DS comes back, another
 // query caches the new keys, validated: they are newer than the verdict on
@@ -281,7 +282,7 @@ func TestKeysCachedWhileTheDSIsFetchedSurvive(t *testing.T) {
 // ValidateDNSKEYs reads the zone's DNSKEY entry only then, as it begins.
 // Another query can cache newer keys, validated, in between, and the entry
 // read holds those, not the keys fetched. The keys fetched match no DS, and
-// the Bogus verdict on them (noKeyMatchesDS, EDE 9) must not be written over
+// the Bogus verdict on them (noKeyValidates, EDE 9) must not be written over
 // the newer keys, nor must the entry read be taken for none. An entry that
 // holds the keys fetched, in an RRset of its own as a copy stored again has
 // them, is still the one judged, and is marked. With nothing cached, the
@@ -374,7 +375,7 @@ func TestAVerdictOnAnEntryWithoutRecordsLandsOnlyWhileItIsUnchanged(t *testing.T
 			rrcache.MarkRRsetBogus(qname, dns.TypeA, nil, judged, true)
 		}, ValidationStateBogus},
 		{"SetVerdict", func(rrcache *RRsetCacheT, judged *CachedRRset) {
-			rrcache.SetVerdict(judged, ValidationStateIndeterminate, 0, "")
+			rrcache.SetVerdict(judged, ValidationStateIndeterminate, 0, "", false)
 		}, ValidationStateIndeterminate},
 	}
 	type change struct {

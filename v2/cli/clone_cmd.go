@@ -43,6 +43,11 @@ func cloneCmdOnly(src *cobra.Command, keep func(name string) bool) *cobra.Comman
 }
 
 func cloneCmd(src *cobra.Command, keep func(name string) bool) *cobra.Command {
+	completion := src.CompletionOptions
+	if completion.DefaultShellCompDirective != nil {
+		d := *completion.DefaultShellCompDirective
+		completion.DefaultShellCompDirective = &d
+	}
 	dst := &cobra.Command{
 		Use:                        src.Use,
 		Aliases:                    append([]string(nil), src.Aliases...),
@@ -69,7 +74,7 @@ func cloneCmd(src *cobra.Command, keep func(name string) bool) *cobra.Command {
 		PersistentPostRun:          src.PersistentPostRun,
 		PersistentPostRunE:         src.PersistentPostRunE,
 		FParseErrWhitelist:         src.FParseErrWhitelist,
-		CompletionOptions:          src.CompletionOptions,
+		CompletionOptions:          completion,
 		TraverseChildren:           src.TraverseChildren,
 		Hidden:                     src.Hidden,
 		SilenceErrors:              src.SilenceErrors,

@@ -67,7 +67,7 @@ func TestValidateDenialNSEC3(t *testing.T) {
 		}, ValidationStateSecure, 0},
 		{"no data, the type exists", n3WWW, dns.TypeA, dns.RcodeSuccess, func(t *testing.T, _ *RRsetCacheT, k *zoneKey) []*core.RRset {
 			return n3Denial(t, k, synthNSEC3(secZone, n3WWW, false, 0, 0, "", dns.TypeA, dns.TypeRRSIG))
-		}, ValidationStateBogus, 0},
+		}, ValidationStateBogus, dns.ExtendedErrorCodeDNSBogus},
 		{"over the iteration limit", n3NX, dns.TypeA, dns.RcodeNameError, func(t *testing.T, _ *RRsetCacheT, k *zoneKey) []*core.RRset {
 			return n3Denial(t, k, n3NameError(0, DefaultNSEC3MaxIterations+1)...)
 		}, ValidationStateInsecure, edeUnsupportedNSEC3Iterations},

@@ -53,6 +53,7 @@ type familyStats struct {
 	recentSuccesses []time.Time // sliding window of success timestamps
 	suspectUntil    time.Time   // zero if not suspect; otherwise the time the suspect mark lifts
 	lastProbeAt     time.Time   // most recent time ShouldProbe returned true
+	prevProbeAt     time.Time   // lastProbeAt before that, for ReleaseProbe
 }
 
 // FamilyStatsSnapshot is the read-only view returned by Snapshot for
@@ -151,25 +152,49 @@ func (f *FamilyTracker) IsSuspect(fam AddressFamily) bool {
 // Returns false when not suspect (the regular sort already includes that
 // family) or when called too soon after a previous probe.
 func (f *FamilyTracker) ShouldProbe(fam AddressFamily) bool {
+	_, ok := f.ClaimProbe(fam)
+	return ok
+}
+
+// ClaimProbe is ShouldProbe, and also returns when the probe was claimed,
+// which ReleaseProbe is given to hand it back.
+func (f *FamilyTracker) ClaimProbe(fam AddressFamily) (at time.Time, ok bool) {
 	if f == nil || fam == FamilyUnknown {
-		return false
+		return time.Time{}, false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	stats := f.statsFor(fam)
 	if stats.suspectUntil.IsZero() {
-		return false
+		return time.Time{}, false
 	}
 	now := time.Now()
 	if !now.Before(stats.suspectUntil) {
 		// suspect period expired; nothing to probe
-		return false
+		return time.Time{}, false
 	}
 	if !stats.lastProbeAt.IsZero() && now.Sub(stats.lastProbeAt) < f.probeInterval {
-		return false
+		return time.Time{}, false
 	}
-	stats.lastProbeAt = now
-	return true
+	stats.prevProbeAt, stats.lastProbeAt = stats.lastProbeAt, now
+	return now, true
+}
+
+// ReleaseProbe hands back the probe of fam that ClaimProbe claimed at at,
+// for a caller that sends nothing after all: the family's last probe is the
+// one before it again, and the next is due at once, as it was when this one
+// was claimed, rather than a whole ProbeInterval later. A probe claimed since
+// is left as it is.
+func (f *FamilyTracker) ReleaseProbe(fam AddressFamily, at time.Time) {
+	if f == nil || fam == FamilyUnknown || at.IsZero() {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	stats := f.statsFor(fam)
+	if stats.lastProbeAt.Equal(at) {
+		stats.lastProbeAt = stats.prevProbeAt
+	}
 }
 
 // Snapshot returns a thread-safe summary of the tracker state for dumps.
