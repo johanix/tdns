@@ -80,9 +80,11 @@ NXRRSET (#843). So after an unanswered attempt, the answers are not taken at
 their word (`sendUpdateAttempts`, `parentServesUpdate`):
 
 - an NXRRSET to a resend, and running out of attempts with the last one
-  unanswered, are settled by reading what the parent's nameservers serve. If
-  the parent serves what the UPDATE asked for (every record it adds, none it
-  deletes), the change is confirmed;
+  unanswered, are settled by reading what the parent's nameservers serve. An
+  attempt counts as unanswered when any one of the target's addresses gave no
+  answer, even if another address then answered: the first may be the one that
+  applied the change. If the parent serves what the UPDATE asked for (every
+  record it adds, none it deletes), the change is confirmed;
 - if it does not, the NXRRSET stands as a refusal, and an UPDATE that never got
   an answer is reported as failed;
 - if the parent cannot be read, the outcome is unknown and is reported as such,
@@ -91,10 +93,14 @@ their word (`sendUpdateAttempts`, `parentServesUpdate`):
 A record missing from an answer reads as a record the parent deleted, so the
 read is one that cannot be short or from the wrong server (`readBackQuery`). It
 goes over TCP, since a delegation with many nameservers and glue does not fit a
-UDP answer and the part that does not is simply absent. It counts only if it is
-an authoritative answer or a referral to the child zone; a truncated answer, or
-an empty NOERROR from a nameserver that is neither, makes that nameserver
-unreadable, and the next one is asked. Owner names are compared without regard
+UDP answer and the part that does not is simply absent. At or below the
+delegation it counts only as a referral to the child zone: a server that hosts
+the child as well as the parent answers there authoritatively, from the child's
+own data, which says nothing about the parent's delegation. DS, which the parent
+answers authoritatively, is the exception, and names elsewhere may be answered
+either way. A truncated answer, an authoritative answer where only a referral
+counts, or an empty NOERROR from a nameserver that is neither, makes that
+nameserver unreadable, and the next one is asked. Owner names are compared without regard
 to case. The read ends when the sender's context is cancelled, and a read cut
 short confirms nothing.
 

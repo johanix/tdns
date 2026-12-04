@@ -212,9 +212,13 @@ func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, msg *dns.Msg, parent
 	rcode, ur, err := sendUpdateWithRetry(ctx, attempts, initialDelay,
 		func() (int, UpdateResult, error) {
 			rcode, ur, err := SendUpdate(ctx, msg, parent, addrs)
-			lastUnanswered = err != nil
-			if err != nil {
+			// An address that gave no answer counts, whatever another address
+			// then said: it may be the one that applied the change.
+			lastUnanswered = err != nil || ur.unanswered
+			if lastUnanswered {
 				everUnanswered = true
+			}
+			if err != nil {
 				return rcode, ur, err
 			}
 			if rcode != dns.RcodeNXRrset || !everUnanswered {

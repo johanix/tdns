@@ -437,6 +437,13 @@ func TestReadBackOfADelegationLargerThanAUDPAnswer(t *testing.T) {
 // no referral: what a nameserver that is not the parent's can answer.
 func startNotTheParent(t *testing.T) string {
 	t.Helper()
+	return startAnswering(t, func(dns.Question, *dns.Msg) {})
+}
+
+// startAnswering serves queries over TCP and UDP on one address, each answered by
+// answer filling in a reply that is otherwise empty.
+func startAnswering(t *testing.T, answer func(q dns.Question, m *dns.Msg)) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen tcp: %v", err)
@@ -449,12 +456,13 @@ func startNotTheParent(t *testing.T) string {
 	h := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		answer(r.Question[0], m)
 		_ = w.WriteMsg(m)
 	})
 	var started sync.WaitGroup
 	for _, srv := range []*dns.Server{
-		{Listener: ln, Net: "tcp", Handler: h},
-		{PacketConn: pc, Net: "udp", Handler: h},
+		{Listener: ln, Net: "tcp", MsgAcceptFunc: MsgAcceptFunc, Handler: h},
+		{PacketConn: pc, Net: "udp", MsgAcceptFunc: MsgAcceptFunc, Handler: h},
 	} {
 		started.Add(1)
 		srv.NotifyStartedFunc = started.Done
@@ -548,4 +556,121 @@ func TestReadBackStopsWhenItsContextIsCancelled(t *testing.T) {
 	if took := time.Since(start); took > 450*time.Millisecond {
 		t.Errorf("the read-back took %v to notice the cancellation", took)
 	}
+}
+
+// startSilent receives every message, UPDATEs included, and never answers one.
+func startSilent(t *testing.T) string {
+	t.Helper()
+	done := make(chan struct{})
+	addr := startAnswering(t, func(dns.Question, *dns.Msg) { <-done })
+	t.Cleanup(func() { close(done) }) // runs before the server's shutdown
+	return addr
+}
+
+// A server that hosts the child zone as well as the parent's answers a query at
+// the child's apex from the child's own zone, authoritatively. That is the
+// child's NS set, not the parent's delegation, and it cannot say whether the
+// parent applied an UPDATE. DS is the parent's own data at the cut and is read
+// from it either way.
+func TestReadBackDoesNotTakeTheChildZonesOwnAnswerForTheParents(t *testing.T) {
+	childNS := readbackNS(t, "ns1.child.example.")
+	ds, err := dns.NewRR("child.example. 3600 IN DS 12345 13 2 " + strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Authoritative for the child: its apex NS set, and nothing else.
+	bothZones := startAnswering(t, func(q dns.Question, m *dns.Msg) {
+		m.Authoritative = true
+		switch q.Qtype {
+		case dns.TypeNS:
+			m.Answer = []dns.RR{dns.Copy(childNS)}
+		case dns.TypeDS:
+			m.Answer = []dns.RR{dns.Copy(ds)}
+		}
+	})
+	p := startLateParent(t, parentHangs, 0, "ns1.child.example.", "tmp.example.")
+
+	t.Run("its NS answer alone leaves the outcome unknown", func(t *testing.T) {
+		zd := readBackChild(p)
+		zd.ParentServers = []string{bothZones}
+		// The child's NS set lacks tmp.example., so taken for the parent's it says
+		// the delete was applied; the parent still holds it.
+		applied, detail, err := zd.parentServesUpdate(context.Background(), deleteNS(t, "tmp.example.").Ns)
+		if err == nil || applied {
+			t.Fatalf("applied = %v (%s), err = %v, want the parent unreadable", applied, detail, err)
+		}
+	})
+
+	t.Run("the parent's own referral after it decides", func(t *testing.T) {
+		zd := readBackChild(p)
+		zd.ParentServers = []string{bothZones, p.addr}
+		applied, detail, err := zd.parentServesUpdate(context.Background(), deleteNS(t, "tmp.example.").Ns)
+		if err != nil || applied {
+			t.Fatalf("applied = %v (%s), err = %v, want the delete not applied: the parent holds tmp.example.", applied, detail, err)
+		}
+	})
+
+	t.Run("a DS at the cut is read from its authoritative answer", func(t *testing.T) {
+		zd := readBackChild(p)
+		zd.ParentServers = []string{bothZones}
+		add, err := CreateChildUpdate("example.", "child.example.", []dns.RR{dns.Copy(ds)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		remove, err := CreateChildUpdate("example.", "child.example.", nil, []dns.RR{dns.Copy(ds)}) // Remove rewrites the RR it is given, so each use gets its own copy
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct {
+			name    string
+			update  []dns.RR
+			applied bool
+		}{
+			{"add the DS it serves", add.Ns, true},
+			{"delete the DS it serves", remove.Ns, false},
+		} {
+			applied, detail, err := zd.parentServesUpdate(context.Background(), c.update)
+			if err != nil || applied != c.applied {
+				t.Errorf("%s: applied = %v (%s), err = %v, want %v", c.name, applied, detail, err, c.applied)
+			}
+		}
+	})
+}
+
+// SendUpdate tries a target's addresses in turn. One that gives no answer may
+// have applied the UPDATE, and an NXRRSET from the next is then the answer to a
+// delete of a record already gone, which is no refusal. An NXRRSET that no
+// unanswered exchange came before stays the refusal it is.
+func TestNXRRSETFromAnotherAddressAfterATimeoutIsReadBack(t *testing.T) {
+	t.Run("an address that did not answer came first", func(t *testing.T) {
+		withReadTimeout(t, 300*time.Millisecond)
+		silent := startSilent(t)
+		// The parent holds no tmp.example.: as if the silent address had taken the
+		// delete, and the next one is sent a delete of a record that is gone.
+		p := startLateParent(t, parentLate, 0, "ns1.child.example.")
+
+		rcode, ur, err := readBackChild(p).sendUpdateAttempts(context.Background(), deleteNS(t, "tmp.example."),
+			"example.", []string{silent, p.addr}, 2, time.Millisecond)
+		if err != nil {
+			t.Fatalf("a delete the parent applied was reported as failed: %v", err)
+		}
+		if rcode != dns.RcodeSuccess || !ur.readBack {
+			t.Errorf("rcode = %s, readBack = %v, want NOERROR confirmed by reading the parent", dns.RcodeToString[rcode], ur.readBack)
+		}
+	})
+
+	t.Run("every address answered", func(t *testing.T) {
+		p := startLateParent(t, parentLate, 0, "ns1.child.example.")
+
+		_, ur, err := readBackChild(p).sendUpdateAttempts(context.Background(), deleteNS(t, "tmp.example."),
+			"example.", []string{p.addr, p.addr}, 2, time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "NXRRSET") || ur.readBack {
+			t.Fatalf("err = %v, readBack = %v, want the NXRRSET refusal", err, ur.readBack)
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.queries != 0 {
+			t.Errorf("the parent was read %d times for an answer that settled the matter", p.queries)
+		}
+	})
 }

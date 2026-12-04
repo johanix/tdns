@@ -29,6 +29,11 @@ type UpdateResult struct {
 	// a resend, and Rcode is NOERROR because what the parent serves is what the
 	// UPDATE asked for (confirmedByReadBack).
 	readBack bool
+
+	// unanswered: at least one address the UPDATE was sent to gave no usable
+	// answer (a timeout or a transport failure) before this result, so a rejection
+	// from another address may be the answer to a change the first one applied.
+	unanswered bool
 }
 
 // updateReadTimeout is how long an UPDATE's sender waits for the answer.
@@ -230,6 +235,7 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 				continue
 			}
 			lgDns.Warn("error from dns.Exchange, trying next address", "dst", dst, "err", err)
+			ur.unanswered = true
 			ur.TargetStatus[dst] = TargetUpdateStatus{
 				Error:      true,
 				ErrorMsg:   err.Error(),

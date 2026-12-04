@@ -134,9 +134,12 @@ func parentRRset(ctx context.Context, servers []string, zone, name string, rrtyp
 //
 //   - It goes over TCP. A delegation with many nameservers and glue does not fit
 //     a UDP answer, and the part that does not is simply absent from it.
-//   - It must be an authoritative answer, or a referral to the child zone, which
-//     is what a parent answers for a name at or below a delegation. An empty
-//     NOERROR from a server that is neither says nothing about the parent.
+//   - At or below the delegation it must be a referral to the child zone, which
+//     is what a parent answers there. An authoritative answer there comes from
+//     the child's own zone when the server hosts it too, and an empty NOERROR
+//     from a server that is neither says nothing about the parent. DS, which the
+//     parent answers authoritatively, is the exception; names elsewhere may be
+//     answered either way.
 func readBackQuery(ctx context.Context, server, zone, name string, rrtype uint16) ([]dns.RR, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(name, rrtype)
@@ -160,7 +163,16 @@ func readBackQuery(ctx context.Context, server, zone, name string, rrtype uint16
 		return nil, fmt.Errorf("the answer is truncated")
 	}
 	zone = core.CanonicalizeName(dns.Fqdn(zone))
-	if !res.Authoritative && !holdsReferralToZone(res.Ns, zone) {
+	switch {
+	case res.Authoritative:
+		// At or below the cut, a server that hosts the child zone as well as the
+		// parent's answers from the child's own data, and that says nothing about
+		// the parent's delegation. DS is the exception: it sits on the parent's
+		// side of the cut.
+		if dns.IsSubDomain(zone, name) && rrtype != dns.TypeDS {
+			return nil, fmt.Errorf("an authoritative answer for %s is %s's own data, not the parent's delegation", name, zone)
+		}
+	case !holdsReferralToZone(res.Ns, zone):
 		return nil, fmt.Errorf("the answer is neither authoritative nor a referral to %s", zone)
 	}
 	// The first section that holds the RRset: the answer, else the referral's
