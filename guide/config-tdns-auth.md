@@ -133,6 +133,12 @@ To take TLS clients, create the file once; empty is fine:
 touch /etc/tdns/tdns-auth-access.yaml
 ```
 
+The daemon writes the file by writing a new one beside it and renaming it,
+so it must be able to write the file's directory. A daemon that runs as a
+user of its own under systemd cannot write `/etc/tdns`, and should not:
+put its access file in its state directory, and give the file to the
+daemon's user. See [Running a tdns daemon under systemd](systemd.md).
+
 No reload is needed: every TCP request checks the file (a `stat`), and a
 file created, edited or removed since the last load is loaded again, so it
 is in force at the next request. Neither the daemon nor tdns-ncli ever
@@ -180,7 +186,9 @@ clients:
   by group or others: whoever can write it can grant themselves access. The
   daemon refuses one that is, with the `chmod` or `chown` that fixes it.
   `touch` under umask 022 makes 0644, which passes: pins and roles are not
-  secrets.
+  secrets. A daemon that is not root loads a file of root's, but cannot
+  write it: a write keeps the file's owner and group, and only root may give
+  a file away. Give it the daemon's user and group (`chown tdns:tdns`).
 - A file that is there but cannot be used at start-up leaves DNS and the
   socket running and closes the TCP API (503) until it is fixed. A file that
   does not load at a reload leaves the running policy as it was.

@@ -336,3 +336,158 @@ func TestAccessReportsTheServedPins(t *testing.T) {
 		t.Errorf("no TCP listener: ServerPins %v, want none", got)
 	}
 }
+
+// readOnlyDir makes a directory the test user may not write, as a config
+// directory is to a daemon under systemd's ProtectSystem=, restored at the
+// end so the test can clean up. Skipped as root, who writes anyway.
+func readOnlyDir(t *testing.T) string {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root writes a read-only directory")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	return dir
+}
+
+// longLines are the lines of msg longer than 72 that name none of paths.
+func longLines(msg string, paths ...string) []string {
+	var long []string
+	for _, l := range strings.Split(msg, "\n") {
+		if len(l) > 72 && !slices.ContainsFunc(paths, func(p string) bool { return strings.Contains(l, p) }) {
+			long = append(long, l)
+		}
+	}
+	return long
+}
+
+// An access file in a directory the daemon may not write: every write is
+// refused before anything is tried, saying why and what to do. With a
+// systemd state directory that is copying the file there and naming the
+// copy in the config, which a reload loads (WriteReload); without one, the
+// same in words. A list works, and says what would refuse a write.
+func TestAccessRouteRefusesADirectoryItCannotWrite(t *testing.T) {
+	_, pins := clientCerts(t, "anna")
+	e := newAuthEnv(t, "clients: []\n", nil)
+	dir := readOnlyDir(t)
+	path := filepath.Join(dir, "tdns-auth-access.yaml")
+	os.Chmod(dir, 0o755)
+	if err := os.WriteFile(path, []byte("clients: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(dir, 0o555)
+	e.conf.ApiServer.AccessFile = path
+	state := t.TempDir()
+	t.Setenv("STATE_DIRECTORY", state+":"+t.TempDir())
+
+	add := AccessPost{Command: "add", Name: "anna", Pin: pins["anna"], Role: "read-write"}
+	resp := e.accessCall(t, add)
+	for _, want := range []string{
+		"cannot write its access file: it\ncannot create a file in " + dir + " (permission denied).",
+		"\n   cp -p " + path + " " + state + "/\n",
+		"\n   chown " + daemonOwner() + " " + filepath.Join(state, "tdns-auth-access.yaml") + "\n",
+		"\n   access-file: " + filepath.Join(state, "tdns-auth-access.yaml"),
+	} {
+		if !resp.Error || !strings.Contains(resp.ErrorMsg, want) {
+			t.Errorf("add: refusal lacks %q:\n%s", want, resp.ErrorMsg)
+		}
+	}
+	if resp.WriteProblem != resp.ErrorMsg || !resp.WriteReload {
+		t.Errorf("add: WriteProblem %q, WriteReload %v; want the refusal, and a reload", resp.WriteProblem, resp.WriteReload)
+	}
+	if l := longLines(resp.ErrorMsg, dir, state); len(l) > 0 {
+		t.Errorf("lines over 72 columns: %q", l)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "clients: []\n" {
+		t.Errorf("the file changed:\n%s", b)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 1 {
+		t.Errorf("%s has %d entries, want the access file alone", dir, len(ents))
+	}
+
+	resp = e.accessCall(t, AccessPost{Command: "list"})
+	if resp.Error || !strings.Contains(resp.WriteProblem, "cannot create a file in "+dir) {
+		t.Errorf("list: %+v, want it answered, with the write problem", resp)
+	}
+
+	// No state directory: the same, in words.
+	t.Setenv("STATE_DIRECTORY", "")
+	resp = e.accessCall(t, add)
+	if !resp.Error || !strings.Contains(resp.ErrorMsg, "Put the file in a directory the daemon may write") || strings.Contains(resp.ErrorMsg, "cp -p") {
+		t.Errorf("add without a state directory: %q", resp.ErrorMsg)
+	}
+
+	// No file: it is to be created in the state directory, not where the
+	// daemon could not write it.
+	t.Setenv("STATE_DIRECTORY", state)
+	os.Chmod(dir, 0o755)
+	os.Remove(path)
+	os.Chmod(dir, 0o555)
+	resp = e.accessCall(t, add)
+	if !resp.Error || !strings.Contains(resp.ErrorMsg, "Create it in a directory the daemon may write") ||
+		!strings.Contains(resp.ErrorMsg, "\n   touch "+filepath.Join(state, "tdns-auth-access.yaml")+"\n") || strings.Contains(resp.ErrorMsg, "touch "+path) {
+		t.Errorf("add with no file: %q", resp.ErrorMsg)
+	}
+}
+
+// An access file that is a link from a directory the daemon may not write
+// to one it may: written, with .prev next to the file it replaced and
+// nothing new beside the link.
+func TestAccessFileLinkedFromADirectoryItCannotWrite(t *testing.T) {
+	_, pins := clientCerts(t, "anna")
+	e := newAuthEnv(t, "clients: []\n", nil)
+	dir := readOnlyDir(t)
+	real := filepath.Join(t.TempDir(), "tdns-auth-access.yaml")
+	if err := os.WriteFile(real, []byte("clients: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "tdns-auth-access.yaml")
+	os.Chmod(dir, 0o755)
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(dir, 0o555)
+	e.conf.ApiServer.AccessFile = link
+
+	resp := e.accessCall(t, AccessPost{Command: "add", Name: "anna", Pin: pins["anna"], Role: "read-write"})
+	if resp.Error || resp.WriteProblem != "" || len(resp.Clients) != 1 {
+		t.Fatalf("add through the link: %+v, want it written", resp)
+	}
+	if prev, err := os.ReadFile(real + ".prev"); err != nil || string(prev) != "clients: []\n" {
+		t.Errorf("%s.prev: %v %q, want the file before the add", real, err, prev)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the link: %v %v, want it kept", fi, err)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 1 {
+		t.Errorf("%s has %d entries, want the link alone", dir, len(ents))
+	}
+}
+
+// An access file whose owner and group the daemon cannot give a new file
+// (root's, under a daemon that is not root) is refused with the chown that
+// fixes it, and no reload: the file stays where it is.
+func TestAccessUnwritableOwnerFix(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may give a file any owner")
+	}
+	path := filepath.Join(t.TempDir(), "tdns-auth-access.yaml")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(path)
+	if _, _, ok := fileOwner(fi); !ok {
+		t.Skip("no file owners on this platform")
+	}
+	e := &accessUnwritable{path: path, target: path, like: fi, own: true, err: os.ErrPermission}
+	msg := e.fix()
+	if !strings.Contains(msg, "cannot write its access file\n"+path+": a write keeps") || !strings.HasSuffix(msg, "\n   chown "+daemonOwner()+" "+path) {
+		t.Errorf("fix:\n%s", msg)
+	}
+	if l := longLines(msg, path); len(l) > 0 {
+		t.Errorf("lines over 72 columns: %q", l)
+	}
+}
