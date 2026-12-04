@@ -102,7 +102,10 @@ either way. A truncated answer, an authoritative answer where only a referral
 counts, or an empty NOERROR from a nameserver that is neither, makes that
 nameserver unreadable, and the next one is asked. Owner names are compared without regard
 to case. The read ends when the sender's context is cancelled, and a read cut
-short confirms nothing.
+short confirms nothing. That includes the lookups that find the parent's
+nameservers when they are not known yet. A sender cancelled while it waits to
+learn whether the UPDATE was applied returns an error that carries the
+cancellation as well as why the UPDATE had failed.
 
 The three steps run detached from the caller's cancellation. A client that
 hangs up after step 1 must not leave the zone half-changed with nobody to undo

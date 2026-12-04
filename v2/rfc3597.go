@@ -12,6 +12,15 @@ import (
 )
 
 func (zd *ZoneData) FetchParentData(imr *Imr) error {
+	return zd.FetchParentDataContext(context.Background(), imr)
+}
+
+// FetchParentDataContext is FetchParentData for a caller that can be cancelled:
+// the lookups are part of that caller's operation, and stop when it does.
+func (zd *ZoneData) FetchParentDataContext(ctx context.Context, imr *Imr) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	parent, err := zd.ResolveParentVia(imr)
 	if err != nil {
 		return err
@@ -22,7 +31,6 @@ func (zd *ZoneData) FetchParentData(imr *Imr) error {
 		// m := new(dns.Msg)
 		//m.SetQuestion(zd.Parent, dns.TypeNS)
 
-		ctx := context.Background()
 		resp, err := imr.ImrQuery(ctx, parent, dns.TypeNS, dns.ClassINET)
 		if err != nil {
 			return err
@@ -38,9 +46,11 @@ func (zd *ZoneData) FetchParentData(imr *Imr) error {
 
 	if len(zd.ParentServers) == 0 {
 		zd.Logger.Printf("Identifying all IP addresses for parent zone %s nameservers", parent)
-		ctx := context.Background()
 		for _, ns := range zd.ParentNS {
 			for _, rrtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				resp, err := imr.ImrQuery(ctx, ns, rrtype, dns.ClassINET)
 				if err != nil {
 					return err

@@ -75,7 +75,7 @@ func (zd *ZoneData) parentServesUpdate(ctx context.Context, update []dns.RR) (ap
 		if Globals.ImrEngine == nil {
 			return false, "", fmt.Errorf("the parent's nameservers are not known and there is no resolver to look them up")
 		}
-		if err := zd.FetchParentData(Globals.ImrEngine); err != nil {
+		if err := zd.FetchParentDataContext(ctx, Globals.ImrEngine); err != nil {
 			return false, "", err
 		}
 	}

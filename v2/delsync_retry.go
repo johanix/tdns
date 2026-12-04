@@ -245,8 +245,11 @@ func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, msg *dns.Msg, parent
 			// is part of the operation being cancelled, not separate from it.
 			return zd.reBootstrapSig0KeyAfterBADKEY(ctx)
 		})
-	if err == nil || !lastUnanswered || ctx.Err() != nil {
+	if err == nil || !lastUnanswered {
 		return rcode, ur, err
+	}
+	if ctx.Err() != nil {
+		return rcode, ur, withCancellation(ctx, err)
 	}
 
 	applied, detail, rerr := zd.parentServesUpdate(ctx, msg.Ns)
@@ -254,6 +257,7 @@ func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, msg *dns.Msg, parent
 	case rerr != nil:
 		lgDns.Warn("the UPDATE got no answer, and what the parent serves could not be read to tell whether it was applied",
 			"zone", zd.ZoneName, "parent", parent, "err", rerr)
+		return rcode, ur, withCancellation(ctx, err)
 	case applied:
 		lgDns.Info("the UPDATE got no answer, but the parent serves what it asked for: it was applied",
 			"zone", zd.ZoneName, "parent", parent)
@@ -263,6 +267,17 @@ func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, msg *dns.Msg, parent
 			"zone", zd.ZoneName, "parent", parent, "difference", detail)
 	}
 	return rcode, ur, err
+}
+
+// withCancellation is err with the caller's cancellation in it too, when ctx is
+// done and err does not say so already. A sender cancelled while it waits to
+// learn whether its UPDATE was applied has failed to learn it: the send error
+// alone reads as a plain failure, and the cancellation alone loses what failed.
+func withCancellation(ctx context.Context, err error) error {
+	if cerr := ctx.Err(); cerr == nil || errors.Is(err, cerr) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ctx.Err(), err)
 }
 
 // errBootstrapDeferredToPoll: a BADKEY re-bootstrap found a key-state poll for

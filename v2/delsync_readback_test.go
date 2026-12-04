@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/johanix/tdns/v2/cache"
+	imrcore "github.com/johanix/tdns/v2/imr"
 	"github.com/miekg/dns"
 )
 
@@ -44,7 +46,9 @@ type lateParent struct {
 	queries int
 	// queryDelay is how long it waits before it answers a query.
 	queryDelay time.Duration
-	done       chan struct{}
+	// onQuery, if set, is called when a query arrives, before it is answered.
+	onQuery func()
+	done    chan struct{}
 }
 
 // startLateParent serves UPDATE and queries over TCP and UDP on one address, the
@@ -111,8 +115,11 @@ func (p *lateParent) serve(w dns.ResponseWriter, r *dns.Msg) {
 		p.queries++
 		// A referral, as a parent answers for any name at or below a delegation.
 		m.Ns = append(m.Ns, p.ns...)
-		delay := p.queryDelay
+		delay, hook := p.queryDelay, p.onQuery
 		p.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		if delay > 0 {
 			select {
 			case <-time.After(delay):
@@ -555,6 +562,75 @@ func TestReadBackStopsWhenItsContextIsCancelled(t *testing.T) {
 	}
 	if took := time.Since(start); took > 450*time.Millisecond {
 		t.Errorf("the read-back took %v to notice the cancellation", took)
+	}
+}
+
+// A sender that is cancelled while it waits to learn whether its UPDATE was
+// applied has not learned it, and says so: the error carries the cancellation
+// as well as why the UPDATE had failed. Either alone misleads, a plain failure
+// for an operation that was cut short, or a cancellation that loses what failed.
+func TestCancelledSenderReportsTheCancellationAndTheFailure(t *testing.T) {
+	withReadTimeout(t, 300*time.Millisecond)
+
+	t.Run("while it reads what the parent serves", func(t *testing.T) {
+		p := startLateParent(t, parentHangs, 0, "ns1.child.example.", "tmp.example.")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		p.mu.Lock()
+		p.queryDelay = 600 * time.Millisecond
+		p.onQuery = cancel // the read-back has begun when the first query comes
+		p.mu.Unlock()
+
+		_, ur, err := readBackChild(p).sendUpdateAttempts(ctx, deleteNS(t, "tmp.example."),
+			"example.", []string{p.addr}, 1, time.Millisecond)
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrUpdateUnreachable) || ur.readBack {
+			t.Fatalf("err = %v, readBack = %v, want the cancellation and the unanswered UPDATE both in the error", err, ur.readBack)
+		}
+	})
+}
+
+// withCancellation puts the cancellation next to why the UPDATE had failed, once,
+// and only when the sender was cancelled.
+func TestWithCancellation(t *testing.T) {
+	failure := errors.New("no answer")
+
+	live := context.Background()
+	if got := withCancellation(live, failure); got != failure {
+		t.Errorf("a sender that was not cancelled: got %v, want the error unchanged", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got := withCancellation(ctx, failure)
+	if !errors.Is(got, context.Canceled) || !errors.Is(got, failure) {
+		t.Errorf("a cancelled sender: got %v, want the cancellation and the failure", got)
+	}
+	carries := fmt.Errorf("abandoned: %w", context.Canceled)
+	if got := withCancellation(ctx, carries); got != carries {
+		t.Errorf("an error that already carries the cancellation: got %v, want it unchanged", got)
+	}
+}
+
+// The lookups that find the parent's nameservers are part of the operation too.
+// A sender that is cancelled does not start them, and does not go on to read
+// from what they would have found.
+func TestReadBackLookupsDoNotStartForACancelledSender(t *testing.T) {
+	rrcache := cache.NewRRsetCache(log.New(io.Discard, "", 0), false, false)
+	saved := Globals.ImrEngine
+	Globals.ImrEngine = &Imr{Imr: &imrcore.Imr{Cache: rrcache}}
+	t.Cleanup(func() { Globals.ImrEngine = saved })
+
+	zd := &ZoneData{ZoneName: "child.example.", Logger: log.New(io.Discard, "", 0)}
+	zd.SetParent("example.")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	applied, _, err := zd.parentServesUpdate(ctx, deleteNS(t, "tmp.example.").Ns)
+	if !errors.Is(err, context.Canceled) || applied {
+		t.Fatalf("applied = %v, err = %v, want the cancellation", applied, err)
+	}
+	if len(zd.ParentNS) != 0 || len(zd.ParentServers) != 0 {
+		t.Errorf("the lookups ran for a cancelled sender: ParentNS %v, ParentServers %v", zd.ParentNS, zd.ParentServers)
 	}
 }
 
