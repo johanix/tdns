@@ -444,6 +444,7 @@ Invalid request format: invalid character 'n' looking for beginning of object ke
       "multiplier": 3,
       "routing_failure": "1h0m0s"
     },
+    "bogus_ttl": 60,
     "cache_max_ttl": 86400,
     "cache_min_ttl": 0,
     "discovery": {
@@ -482,6 +483,7 @@ Invalid request format: invalid character 'n' looking for beginning of object ke
       "multiplier": 3,
       "routing_failure": "1h0m0s"
     },
+    "bogus_ttl": 60,
     "cache_max_ttl": 86400,
     "cache_min_ttl": 0,
     "discovery": {

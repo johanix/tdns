@@ -42,7 +42,8 @@ func TestStoringAnEntryAgainKeepsItsExpiry(t *testing.T) {
 // ValidateDNSKEYs marks a DNSKEY RRset no DS matches Bogus, and stamps EDE 9
 // on the cached entry. MarkRRsetBogus keeps the entry's expiry (#694); the
 // stamp, stored with Set, used to give it a new life on every failed
-// validation, and the stale RRset was never let go.
+// validation, and the stale RRset was never let go. Held Bogus, the entry
+// lives for BogusTTL, not for its TTL of 300 s.
 func TestTheEDEStampOnABogusDNSKEYRRsetKeepsItsExpiry(t *testing.T) {
 	_, path := useFaketime(t, faketime2010)
 	rrcache := negCache(t)
@@ -70,14 +71,22 @@ func TestTheEDEStampOnABogusDNSKEYRRsetKeepsItsExpiry(t *testing.T) {
 		t.Fatalf("the DNSKEY RRset is not cached Bogus with EDE 9: %+v", first)
 	}
 
-	writeFaketime(t, path, faketime2010.Add(200*time.Second))
-	validate()
-	if again := rrcache.Peek(zone, dns.TypeDNSKEY); again == nil || again.Expiration.After(first.Expiration) {
-		t.Errorf("validated again 200 s on: expires %v, want no later than %v", again.Expiration, first.Expiration)
+	if want := faketime2010.Add(DefaultBogusTTL * time.Second); !near(first.Expiration, want, 2*time.Second) {
+		t.Errorf("expires %v, want about %v: held Bogus, it lives for BogusTTL", first.Expiration, want)
 	}
 
-	writeFaketime(t, path, faketime2010.Add(301*time.Second))
+	writeFaketime(t, path, faketime2010.Add(30*time.Second))
+	validate()
+	again := rrcache.Peek(zone, dns.TypeDNSKEY)
+	if again == nil {
+		t.Fatalf("validated again 30 s on: no longer cached, want it cached until %v", first.Expiration)
+	}
+	if again.Expiration.After(first.Expiration) {
+		t.Errorf("validated again 30 s on: expires %v, want no later than %v", again.Expiration, first.Expiration)
+	}
+
+	writeFaketime(t, path, faketime2010.Add((DefaultBogusTTL+1)*time.Second))
 	if c := rrcache.Get(zone, dns.TypeDNSKEY); c != nil {
-		t.Errorf("still cached 301 s on, expiring %v", c.Expiration)
+		t.Errorf("still cached %d s on, expiring %v", DefaultBogusTTL+1, c.Expiration)
 	}
 }

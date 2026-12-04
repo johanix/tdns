@@ -126,14 +126,14 @@ func (rrcache *RRsetCacheT) signalRRsetVerdict(rrset *core.RRset) ValidationStat
 	if len(rrset.RRSIGs) == 0 || hasExpansionSignature(rrset) {
 		return SignalStateUnknown
 	}
-	if state, ok := rrcache.reusableVerdict(rrset); ok {
+	if state, _, ok := rrcache.reusableVerdict(rrset); ok {
 		return SignalState(state)
 	}
 	// No context: validateRRsetWithRRSIG then neither rechecks an insecure
 	// zone nor fetches a missing DNSKEY (canFetch). A missing key is a chain
 	// gap, Indeterminate, which is unknown here.
 	//lint:ignore SA1012 a nil context is what keeps validateRRsetWithRRSIG from fetching
-	state, _, err := rrcache.validateSignatures(nil, rrset, rrset.RRSIGs)
+	state, _, _, err := rrcache.validateSignatures(nil, rrset, rrset.RRSIGs)
 	if err != nil {
 		return SignalStateUnknown
 	}

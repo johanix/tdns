@@ -215,6 +215,7 @@ imrengine:
    #    cache-max-ttl:        86400  # seconds, as in Unbound; ceiling on cached lifetimes
    #    cache-min-ttl:            0  # seconds, as in Unbound; floor (0 = none)
    #    zone-state-recheck:     30s  # how long an insecure or indeterminate zone verdict stands
+   #    bogus-ttl:               60  # seconds, as Unbound's val-bogus-ttl; how long a validation failure is cached (at most 300)
    #    nsec3-max-iterations:    10  # NSEC3 proofs above this are not judged (RFC 9276)
    #    qmin-max-iterations:     10  # probe rounds for one name (RFC 9156); at least 1
    #    qmin-one-label:           4  # of those rounds, how many add a single label; 0 up to the maximum-1

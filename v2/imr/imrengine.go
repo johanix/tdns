@@ -317,9 +317,10 @@ func (resp *Response) setVerdict(state cache.ValidationState) {
 //
 // Some of what ic configures is process-wide, and a second Imr in the process
 // shares it: cache.SetBackoffPolicy, cache.SetTTLLimits,
-// cache.SetZoneStateRecheck and cache.SetNSEC3MaxIterations are set from
-// ic.Tuning, and the last one built wins; the data clock (ic.Testing) and the
-// debug log hooks (ic.Logging) are set up once, by the first.
+// cache.SetZoneStateRecheck, cache.SetBogusTTL and
+// cache.SetNSEC3MaxIterations are set from ic.Tuning, and the last one built
+// wins; the data clock (ic.Testing) and the debug log hooks (ic.Logging) are
+// set up once, by the first.
 func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	// Option strings are the daemon's to translate (Config.OptionsStrs).
 	// Strings with no Options would be dropped without a word.
@@ -380,6 +381,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 		Max: ic.Tuning.CacheMaxTTL,
 	})
 	cache.SetZoneStateRecheck(ic.Tuning.ZoneStateRecheck)
+	cache.SetBogusTTL(ic.Tuning.BogusTTL)
 	cache.SetNSEC3MaxIterations(*ic.Tuning.NSEC3MaxIterations)
 	rrcache.SetAuthServerSlots(ic.Tuning.AuthServerSlots)
 	// An auth server taken from the cache is held, unlisted, until it is
@@ -1388,6 +1390,7 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 	// that holds the question: for a DS that is the parent's, as asking the
 	// qname's own servers got REFUSED from a child that is not also the
 	// parent, and a SERVFAIL for the client (#150).
+	ctx = withBogusDenial(ctx, qname, qtype)
 	rrset, rcode, context, transport, err := imr.IterativeDNSQuery(ctx, qname, qtype, nil, false, msgoptions.Privacy)
 	if err != nil {
 		// Strict privacy was requested and no encrypted transport was
@@ -1395,9 +1398,14 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 		// cleartext. The EDE names the zone the walk failed in, which the
 		// error carries; an error that names none falls back to the closest
 		// zone cut.
+		//
+		// A server's denial that failed validation is not taken, and the
+		// SERVFAIL says why (attachBogusDenialEDE).
 		if errors.Is(err, ErrPrivacyUnavailable) {
 			fallback, _, _ := imr.Cache.FindClosestKnownZoneFor(qname, qtype)
 			attachPrivacyUnavailableEDE(m, r, privacyUnavailableZone(err, fallback), msgoptions)
+		} else {
+			attachBogusDenialEDE(ctx, m, r)
 		}
 		w.WriteMsg(m)
 		return
@@ -1428,7 +1436,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		if outcome == chainIncomplete || (rrset != nil && len(rrset.RRs) > 0) {
 			imr.lgImr().Debug("ProcessAuthDNSResponse: a CNAME chain was followed but cannot be answered from its links",
 				"qname", qname, "qtype", dns.TypeToString[qtype])
-			writeServfail(w, r, m, 0, "", false)
+			writeServfail(w, r, m, 0, "")
 			return
 		}
 	}
@@ -1508,7 +1516,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// (judgeAnswer).
 		v, _ := imr.judgeAnswer(ctx, qname, qtype, rrset, entry, judged, msgoptions, true)
 		if v.disp == answerServfail {
-			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
+			writeServfail(w, r, m, v.edeCode, v.edeText)
 			return
 		}
 		imr.writeAnswer(w, r, m, entry, v, msgoptions, privacyStatusFor(transport))
@@ -1531,10 +1539,16 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// unsigned. Elsewhere, and with CD, it is the bare rcode of the kind
 		// fetched, with no proof and no verdict beside it (bareDenial), and
 		// nothing of the client's own query.
-		c := imr.freshDenial(qname, qtype, context)
+		//
+		// A denial its own records disprove that the walk cached as its
+		// answer is in hand, and is not read back (keptDenial).
+		c := keptDenial(ctx, qname, qtype, context)
 		if c == nil {
-			if servfail, ede := imr.freshDenialServfail(qname, nil, msgoptions); servfail {
-				writeServfail(w, r, m, ede, "", false)
+			c = imr.freshDenial(qname, qtype, context)
+		}
+		if c == nil {
+			if servfail, ede, text := imr.freshDenialServfail(qname, nil, msgoptions); servfail {
+				writeServfail(w, r, m, ede, text)
 				return
 			}
 			c = bareDenial(qname, qtype, context)
@@ -1543,8 +1557,10 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		return
 	}
 	// No data and no denial: the walk ends in one or the other, or in an
-	// error, which Responder has answered.
+	// error, which Responder has answered. A denial that failed validation
+	// says why (attachBogusDenialEDE).
 	m.SetRcode(r, dns.RcodeServerFailure)
+	attachBogusDenialEDE(ctx, m, r)
 	w.WriteMsg(m)
 }
 
@@ -1651,12 +1667,15 @@ func (imr *Imr) writeDenial(w dns.ResponseWriter, r, m *dns.Msg, c *cache.Cached
 //     (negativeAD). CD changes nothing here, as for a positive answer: the
 //     cached path always did this, and a fresh denial gave a CD client
 //     without DO neither AD nor the EDE;
-//   - the EDE that goes beside a denial (27, or 9 on a DNSKEY denial).
+//   - the EDE that goes beside a denial (27, or 9 on a DNSKEY denial). Not
+//     the EDE of a Bogus denial, served to a client that set CD: it says why
+//     the denial failed, and goes out only with the SERVFAIL, as for a
+//     positive answer (dispositionFor).
 func addDenial(m, r *dns.Msg, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) {
 	m.SetRcode(r, negativeRcode(c, msgoptions))
 	m.Ns = append(m.Ns, denialProof(c, msgoptions.DO, cache.Now())...)
 	m.AuthenticatedData = negativeAD(c, r, msgoptions)
-	if c.EDECode != 0 && r.IsEdns0() != nil {
+	if c.EDECode != 0 && c.State != cache.ValidationStateBogus && r.IsEdns0() != nil {
 		edns0.AttachEDEToResponseWithText(m, c.EDECode, c.EDEText, msgoptions.DO)
 	}
 }

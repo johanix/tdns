@@ -51,7 +51,14 @@ type CachedRRset struct {
 	Expiration time.Time
 	EDECode    uint16
 	EDEText    string
-	Transport  core.Transport // Transport used to receive this data (for privacy tracking)
+	// SignerKeysBogus is set on an entry held Bogus because the keys of the
+	// zone that signed it do not validate beneath its DS or trust anchor, not
+	// because of its own signatures (AnswerVerdict.SignerKeysBogus). A
+	// validation that reuses the verdict (reusableVerdict) needs it as much
+	// as the EDE: a denial whose records fail through their signer's keys is
+	// taken, and one whose own records fail is not (DenialVerdict).
+	SignerKeysBogus bool
+	Transport       core.Transport // Transport used to receive this data (for privacy tracking)
 	// SynthesizedFrom is set on a CNAME synthesized from a DNAME (RFC 6672):
 	// the owner of that DNAME. The CNAME itself is unsigned. The DNAME's own
 	// entry carries the signature and the verdict, and is served beside it.
@@ -188,12 +195,19 @@ type Zone struct {
 	// Tracks per-zone, per-(address,transport) failures (e.g., REFUSED for
 	// this zone from this address over a specific transport).
 	AddressBackoffs map[AddrXport]*AddressBackoff
-	mu              sync.Mutex // Protects State, stateSince and AddressBackoffs
+	mu              sync.Mutex // Protects State, stateSince, bogusUntil, dsExpires and AddressBackoffs
 
 	// stateSince is when State was last set, or, for a state written by a
 	// struct literal, when it was first read. Indeterminate and Insecure use
-	// it; see ZoneStateRecheck.
+	// it (see ZoneStateRecheck), and Bogus (see BogusTTL).
 	stateSince time.Time
+	// bogusUntil is when a Bogus state set by holdBogus lapses, at most
+	// BogusTTL after it was set; zero for a state set otherwise.
+	bogusUntil time.Time
+	// dsExpires is the expiry, in data time, of the DS entry a Bogus state
+	// set by holdBogus mirrors: the state lapses when that entry does. Zero
+	// for a hold of BogusTTL, and for a state set otherwise.
+	dsExpires time.Time
 }
 
 // GetState returns the current validation state of the zone. An Indeterminate
@@ -201,6 +215,28 @@ type Zone struct {
 // which sends every reader back to following the chain. An Insecure state reads
 // as Insecure however old it is; recheckInsecureZone is what revisits it. A
 // state written by a struct literal starts its clock when first read.
+//
+// A Bogus state older than BogusTTL reads as ValidationStateNone too. The
+// validator gives a zone the state of a DS that is not Secure
+// (validateDNSKEYs), and a Bogus DS is cached for BogusTTL; the zone's state
+// outlived it, as nothing else ended it. A signed answer from the zone looks
+// up the DS again once that entry has expired, and validates if the DS has
+// been fixed; unsigned data does not, and was Bogus for as long as the
+// process ran: after the DS had been removed, making the zone an insecure
+// delegation, its data was SERVFAIL. Once the state lapses, data from the
+// zone is judged from the zone above (unsignedRRsetState), with a question
+// about the DS where nothing cached answers it.
+//
+// A Bogus state set by holdBogus reads as ValidationStateNone once its hold
+// has run out, which may be before BogusTTL.
+//
+// The clocks are elapsed time, not data time (clock.go): they pace how often
+// the resolver looks at a zone again. A hold that mirrors a DS entry also
+// lapses once that entry has expired in data time, the clock its expiry is
+// read in: a test clock moved past it ends the hold, as it ends the entry.
+// The hold ran on, Bogus, for the elapsed time it had left, up to BogusTTL,
+// and unsigned data from the zone was SERVFAIL with no question to the zone
+// above about the DS.
 // Thread-safe: acquires mu lock.
 func (z *Zone) GetState() ValidationState {
 	if z == nil {
@@ -209,14 +245,31 @@ func (z *Zone) GetState() ValidationState {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	switch z.State {
-	case ValidationStateIndeterminate, ValidationStateInsecure:
+	case ValidationStateIndeterminate, ValidationStateInsecure, ValidationStateBogus:
 		if z.stateSince.IsZero() {
 			z.stateSince = time.Now()
-		} else if z.State == ValidationStateIndeterminate && time.Since(z.stateSince) > ZoneStateRecheck() {
+			break
+		}
+		now := time.Now()
+		switch age := now.Sub(z.stateSince); {
+		case z.State == ValidationStateIndeterminate && age > ZoneStateRecheck():
+			return ValidationStateNone
+		case z.State == ValidationStateBogus && age > bogusLifetime():
+			return ValidationStateNone
+		case z.State == ValidationStateBogus && !z.bogusUntil.IsZero() && now.After(z.bogusUntil):
+			return ValidationStateNone
+		case z.State == ValidationStateBogus && z.dsLapsed():
 			return ValidationStateNone
 		}
 	}
 	return z.State
+}
+
+// dsLapsed reports whether the DS entry a Bogus hold mirrors has expired, in
+// data time (dsExpires). A hold that mirrors none has not. The caller holds
+// mu.
+func (z *Zone) dsLapsed() bool {
+	return !z.dsExpires.IsZero() && !Now().Before(z.dsExpires)
 }
 
 // SetState sets the validation state of the zone.
@@ -229,7 +282,79 @@ func (z *Zone) SetState(state ValidationState) {
 	defer z.mu.Unlock()
 	z.State = state
 	z.stateSince = time.Now()
+	z.bogusUntil = time.Time{}
+	z.dsExpires = time.Time{}
 }
+
+// holdBogus sets the zone's state to Bogus, held for BogusTTL (GetState), or
+// until dsExpires when that is sooner: the expiry, in data time, of the DS
+// entry the zone takes the state from (dsBogusDeadline). The zero dsExpires
+// holds the zone for BogusTTL. Its clock starts now. A deadline that has
+// passed holds nothing, and the zone keeps the state it had. A Bogus hold
+// still running that ends later is kept as it is: a DS entry read from the
+// cache holds the zone only as long as the entry has left, and that cut
+// short the full hold a DS fetched a moment before had started. Its end is
+// the sooner of its elapsed-time end and what its DS entry has left in data
+// time, read now, as the new hold's is: a hold whose entry expires first
+// gives way, and one whose entry has expired, which is not running
+// (GetState), has no time left. Judged on elapsed time alone, such a hold
+// was kept, for a test clock moved part way or past the entry's expiry,
+// and the hold for the newer entry was not made: the zone read as none
+// while that entry was live.
+//
+// The time the entry has left is read here, under mu, with the clock the
+// hold starts from: read by the caller and handed over, any delay before
+// mu was taken was added to the hold, past the entry's expiry. It is data
+// time, and the hold runs on elapsed time (clock.go); dsExpires is kept
+// with it, and GetState lets the hold lapse at whichever comes first, so a
+// test clock moved past the entry's expiry ends it too. Data time is read
+// once, for both entries: read again for the running hold's, a clock
+// moved between the reads judged that hold at a later time than the new
+// one, and a hold still live gave way to one whose entry had expired.
+// Thread-safe: acquires mu lock.
+func (z *Zone) holdBogus(dsExpires time.Time) {
+	if z == nil {
+		return
+	}
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	now, dataNow := time.Now(), Now()
+	hold := bogusLifetime()
+	if !dsExpires.IsZero() {
+		left := dsExpires.Sub(dataNow)
+		if left <= 0 {
+			return
+		}
+		hold = min(hold, left)
+	}
+	until := now.Add(hold)
+	if testHookHoldBogusRead != nil {
+		testHookHoldBogusRead()
+	}
+	if z.State == ValidationStateBogus && !z.stateSince.IsZero() {
+		end := z.stateSince.Add(bogusLifetime())
+		if !z.bogusUntil.IsZero() && z.bogusUntil.Before(end) {
+			end = z.bogusUntil
+		}
+		if !z.dsExpires.IsZero() {
+			if e := now.Add(z.dsExpires.Sub(dataNow)); e.Before(end) {
+				end = e
+			}
+		}
+		if end.After(until) {
+			return
+		}
+	}
+	z.State = ValidationStateBogus
+	z.stateSince = now
+	z.bogusUntil = until
+	z.dsExpires = dsExpires
+}
+
+// testHookHoldBogusRead, when set, runs in holdBogus once the new hold's
+// end is set and before a running hold's is: where a test moves the data
+// clock.
+var testHookHoldBogusRead func()
 
 type CacheContext uint8
 

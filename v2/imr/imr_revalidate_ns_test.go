@@ -177,17 +177,18 @@ func seedRevalReferral(t *testing.T, imr *Imr, zone string) {
 
 // An answer is cached as an answer with the verdict on what the servers sent,
 // records and RRSIGs both: Secure for a good signature, Bogus for a broken
-// one. With none at all its zone decides (unsignedRRsetState), and the
-// resolver knows nothing of the unsigned zone: Indeterminate. That case was
-// cached with state None, never judged.
+// one, with the EDE that says why, 6. With none at all its zone decides
+// (unsignedRRsetState), and the resolver knows nothing of the unsigned zone:
+// Indeterminate. That case was cached with state None, never judged.
 func TestRevalidateNSCachesTheAnswerWithItsVerdict(t *testing.T) {
 	for _, c := range []struct {
 		label string
 		want  cache.ValidationState
+		ede   uint16
 	}{
-		{"signed", cache.ValidationStateSecure},
-		{"bogus", cache.ValidationStateBogus},
-		{"unsigned", revalUnsignedState},
+		{"signed", cache.ValidationStateSecure, 0},
+		{"bogus", cache.ValidationStateBogus, edns0.EDEDNSSECBogus},
+		{"unsigned", revalUnsignedState, 0},
 	} {
 		t.Run(c.label, func(t *testing.T) {
 			imr := revalImr(t)
@@ -201,10 +202,10 @@ func TestRevalidateNSCachesTheAnswerWithItsVerdict(t *testing.T) {
 			if e == nil || e.RRset == nil {
 				t.Fatalf("<%s, NS> not cached", zone)
 			}
-			if e.Context != cache.ContextAnswer || e.State != c.want {
-				t.Errorf("<%s, NS> is %s/%s, want %s/%s", zone, cache.CacheContextToString[e.Context],
-					cache.ValidationStateToString[e.State], cache.CacheContextToString[cache.ContextAnswer],
-					cache.ValidationStateToString[c.want])
+			if e.Context != cache.ContextAnswer || e.State != c.want || e.EDECode != c.ede {
+				t.Errorf("<%s, NS> is %s/%s with EDE %d, want %s/%s with EDE %d", zone, cache.CacheContextToString[e.Context],
+					cache.ValidationStateToString[e.State], e.EDECode, cache.CacheContextToString[cache.ContextAnswer],
+					cache.ValidationStateToString[c.want], c.ede)
 			}
 			if e.Rcode != uint8(dns.RcodeSuccess) || e.RRset.Name != zone || e.RRset.RRtype != dns.TypeNS || len(e.RRset.RRs) != 2 {
 				t.Errorf("<%s, NS>: rcode %d, RRset %s %s with %d records; want NOERROR, %s NS with 2",
@@ -221,10 +222,12 @@ func TestRevalidateNSCachesTheAnswerWithItsVerdict(t *testing.T) {
 // (unsignedRRsetState), and a query for it is answered by that verdict. AA
 // proves nothing here: whoever forges the reply sets it. From a zone held
 // Secure, behind a secure DS, an unsigned NS RRset had its signatures
-// stripped: Bogus, and SERVFAIL with EDE 6. It was cached with state None,
-// never judged, and served as NOERROR. From a zone held Insecure it is
-// Insecure, and from a zone the resolver knows nothing of, Indeterminate:
-// both are served.
+// stripped: Bogus, and SERVFAIL with EDE 10, RRSIGs Missing (#1219). It was
+// cached with state None, never judged, and served as NOERROR. The EDE is
+// stored with the verdict: without it, the SERVFAIL carried EDE 6, and so
+// did a later validation of the same RRset, which reuses the verdict
+// cached. From a zone held Insecure it is Insecure, and from a zone the
+// resolver knows nothing of, Indeterminate: both are served.
 func TestRevalidateNSJudgesAnUnsignedAnswerByItsZone(t *testing.T) {
 	for _, c := range []struct {
 		name      string
@@ -235,7 +238,7 @@ func TestRevalidateNSJudgesAnUnsignedAnswerByItsZone(t *testing.T) {
 	}{
 		{"zone unknown", cache.ValidationStateNone, cache.ValidationStateIndeterminate, dns.RcodeSuccess, 0},
 		{"zone held Insecure", cache.ValidationStateInsecure, cache.ValidationStateInsecure, dns.RcodeSuccess, 0},
-		{"zone held Secure", cache.ValidationStateSecure, cache.ValidationStateBogus, dns.RcodeServerFailure, edns0.EDEDNSSECBogus},
+		{"zone held Secure", cache.ValidationStateSecure, cache.ValidationStateBogus, dns.RcodeServerFailure, dns.ExtendedErrorCodeRRSIGsMissing},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			imr := verdictImr(t, true)
@@ -260,9 +263,13 @@ func TestRevalidateNSJudgesAnUnsignedAnswerByItsZone(t *testing.T) {
 			imr.revalidateReferralNS(context.Background(), zone, revalServerMap(d.port))
 
 			e := imr.Cache.Peek(zone, dns.TypeNS)
-			if e == nil || e.RRset == nil || e.Context != cache.ContextAnswer || e.State != c.want {
-				t.Fatalf("<%s, NS> after an unsigned answer: %+v; want %s/%s", zone, e,
-					cache.CacheContextToString[cache.ContextAnswer], cache.ValidationStateToString[c.want])
+			if e == nil || e.RRset == nil || e.Context != cache.ContextAnswer || e.State != c.want || e.EDECode != c.ede {
+				t.Fatalf("<%s, NS> after an unsigned answer: %+v; want %s/%s with EDE %d", zone, e,
+					cache.CacheContextToString[cache.ContextAnswer], cache.ValidationStateToString[c.want], c.ede)
+			}
+			if v, err := imr.Cache.ValidateRRsetVerdict(context.Background(), e.RRset); err != nil || v.State != c.want || v.EDECode != c.ede {
+				t.Errorf("<%s, NS> validated again: %s with EDE %d (%v), want %s with EDE %d", zone,
+					cache.ValidationStateToString[v.State], v.EDECode, err, cache.ValidationStateToString[c.want], c.ede)
 			}
 			r := new(dns.Msg)
 			r.SetQuestion(zone, dns.TypeNS)
