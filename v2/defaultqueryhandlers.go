@@ -134,9 +134,10 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 		// alone does not qualify: a zone that holds data is still
 		// authoritative for its current contents even when the last
 		// refresh failed -- until SOA EXPIRE, which the next guard
-		// enforces.
-		if !zd.HasPublishedData() {
-			lgHandler.Warn("zone holds no published data", "qname", qname, "zone", zd.ZoneName)
+		// enforces. Nor is a snapshot a zone that signs its own content
+		// has not signed yet something to answer from (#1108).
+		if !zd.hasServableData() {
+			lgHandler.Warn("zone holds no servable data", "qname", qname, "zone", zd.ZoneName)
 			replyRcode(w, r, msgoptions, dns.RcodeServerFailure)
 			return nil
 		}
@@ -204,9 +205,11 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 
 	// Nothing published means nothing to answer from. This guard used to
 	// read RefreshCount == 0, which fired on EVERY sub-apex query to an
-	// API-provisioned zone -- unconditionally, with no error present.
-	if !zd.HasPublishedData() {
-		lgHandler.Warn("zone holds no published data", "qname", qname, "zone", zd.ZoneName)
+	// API-provisioned zone -- unconditionally, with no error present. A
+	// snapshot a zone that signs its own content has not signed yet is
+	// nothing to answer from either (#1108).
+	if !zd.hasServableData() {
+		lgHandler.Warn("zone holds no servable data", "qname", qname, "zone", zd.ZoneName)
 		replyRcode(w, r, msgoptions, dns.RcodeServerFailure)
 		return nil
 	}
