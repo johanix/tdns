@@ -26,6 +26,7 @@ import (
 	// "github.com/johanix/tdns/v2/transport"
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/core/discovery"
 	"github.com/miekg/dns"
 )
 
@@ -1518,7 +1519,7 @@ func candidateTransports(server *cache.AuthServer, qname string, privacy edns0.P
 
 	total := 0
 	for _, c := range pool {
-		total += c.w
+		total += c.Weight
 	}
 
 	h := fnv.New32a()
@@ -1530,14 +1531,14 @@ func candidateTransports(server *cache.AuthServer, qname string, privacy edns0.P
 	winnerIdx := len(pool) - 1
 	acc := 0
 	for i, c := range pool {
-		acc += c.w
+		acc += c.Weight
 		if bucket < acc {
 			winnerIdx = i
 			break
 		}
 	}
 
-	rest := make([]poolEntry, 0, len(pool)-1)
+	rest := make([]discovery.PoolEntry, 0, len(pool)-1)
 	for i, c := range pool {
 		if i == winnerIdx {
 			continue
@@ -1545,16 +1546,16 @@ func candidateTransports(server *cache.AuthServer, qname string, privacy edns0.P
 		rest = append(rest, c)
 	}
 	sort.SliceStable(rest, func(i, j int) bool {
-		if rest[i].w != rest[j].w {
-			return rest[i].w > rest[j].w
+		if rest[i].Weight != rest[j].Weight {
+			return rest[i].Weight > rest[j].Weight
 		}
-		return rest[i].t < rest[j].t
+		return rest[i].Transport < rest[j].Transport
 	})
 
 	out := make([]core.Transport, 0, len(pool)+1)
-	out = append(out, pool[winnerIdx].t)
+	out = append(out, pool[winnerIdx].Transport)
 	for _, c := range rest {
-		out = append(out, c.t)
+		out = append(out, c.Transport)
 	}
 
 	if privacy != edns0.PrivacyStrict {
@@ -1572,89 +1573,14 @@ func candidateTransports(server *cache.AuthServer, qname string, privacy edns0.P
 	return out
 }
 
-// poolScale is the factor transportPool scales its weights by without
-// privacy, so that a Do53 weight cut to the udp cap keeps its precision.
-const poolScale = 100
-
-// poolEntry is a transport and its weight in the draw candidateTransports
-// makes.
-type poolEntry struct {
-	t core.Transport
-	w int
-}
-
 // transportPool is the weighted pool candidateTransports draws a server's
 // first transport from, given the server's signal (transports and weights,
-// absence defaults included) and the client's privacy level. It is shared with
-// the transport stats, which show the shares it implies, so that the two
-// cannot drift apart.
-//
-// Each encrypted transport with a weight above 1 is in the pool with its
-// weight. Without privacy, Do53 is in it with what the encrypted weights leave
-// of 100, cut so that its share of the draw is no more than the signal's udp
-// weight: a udp weight caps the share of queries the resolver sends over UDP
-// by its own choice (design 2026-11-14, sections 2 and 3). The cap is on the
-// share, not the weight: udp:20,dot:60 gives UDP 20% of first picks and DoT
-// 80%, not 20 parts in 80. udp:0 sends none that way. A signal that names no
-// udp weight has 100 by the absence default (core.ApplyTransportDefaults),
-// which caps nothing. Do53 stays the last resort all the same
-// (candidateTransports). With privacy (opportunistic or strict) only the
-// encrypted transports are.
-//
-// Without privacy the weights are scaled by poolScale, so that a Do53 weight
-// cut to a share rounds down, never above the cap.
-func transportPool(transports []core.Transport, weights map[core.Transport]uint8, privacy edns0.PrivacyLevel) []poolEntry {
-	seen := map[core.Transport]bool{}
-	var encrypted []poolEntry
-	encSum := 0
-	consider := func(t core.Transport) {
-		if seen[t] || !core.IsEncryptedTransport(t) {
-			return
-		}
-		seen[t] = true
-		w := weights[t]
-		// -03: MAY attempt connections over any transport with weight > 1.
-		if w <= 1 {
-			return
-		}
-		encrypted = append(encrypted, poolEntry{t: t, w: int(w)})
-		encSum += int(w)
-	}
-	for _, t := range transports {
-		consider(t)
-	}
-	for t := range weights {
-		consider(t)
-	}
-	sort.SliceStable(encrypted, func(i, j int) bool {
-		return encrypted[i].t < encrypted[j].t
-	})
-
-	if privacy != edns0.PrivacyNone {
-		// Opportunistic and strict both draw only from the encrypted
-		// transports; they part company over whether Do53 may be appended
-		// after them (candidateTransports).
-		return encrypted
-	}
-	var pool []poolEntry
-	do53Share := (100 - encSum) * poolScale
-	if c, ok := weights[core.TransportDo53]; ok && c < 100 {
-		// Do53's share of the draw is do53/(do53+encSum); at most c/100
-		// means do53 <= c*encSum/(100-c).
-		if capped := int(c) * encSum * poolScale / (100 - int(c)); capped < do53Share {
-			do53Share = capped
-		}
-	}
-	for i := range encrypted {
-		encrypted[i].w *= poolScale
-	}
-	if do53Share < 0 {
-		do53Share = 0
-	}
-	if do53Share > 0 {
-		pool = append(pool, poolEntry{t: core.TransportDo53, w: do53Share})
-	}
-	return append(pool, encrypted...)
+// absence defaults included) and the client's privacy level. The rule is
+// discovery.TransportPool, which the transport stats and transport discovery
+// share, so that they cannot drift apart; privacy (opportunistic or strict)
+// draws only from the encrypted transports.
+func transportPool(transports []core.Transport, weights map[core.Transport]uint8, privacy edns0.PrivacyLevel) []discovery.PoolEntry {
+	return discovery.TransportPool(transports, weights, privacy != edns0.PrivacyNone)
 }
 
 // ExpectedShares is the share of first picks, in percent, that
@@ -1662,22 +1588,13 @@ func transportPool(transports []core.Transport, weights map[core.Transport]uint8
 // privacy: the pool's weights, normalised. With an empty pool the pick is Do53
 // (100) unless privacy is strict, where the server is not used at all (nil).
 func ExpectedShares(transports []core.Transport, weights map[core.Transport]uint8, privacy edns0.PrivacyLevel) map[core.Transport]uint8 {
-	pool := transportPool(transports, weights, privacy)
-	if len(pool) == 0 {
-		if privacy == edns0.PrivacyStrict {
-			return nil
-		}
-		return map[core.Transport]uint8{core.TransportDo53: 100}
+	if shares := discovery.Shares(transportPool(transports, weights, privacy)); shares != nil {
+		return shares
 	}
-	total := 0
-	for _, e := range pool {
-		total += e.w
+	if privacy == edns0.PrivacyStrict {
+		return nil
 	}
-	out := make(map[core.Transport]uint8, len(pool))
-	for _, e := range pool {
-		out[e.t] = uint8((e.w*100 + total/2) / total)
-	}
-	return out
+	return map[core.Transport]uint8{core.TransportDo53: 100}
 }
 
 // hasStrictCandidate reports whether any server in serverMap can carry a

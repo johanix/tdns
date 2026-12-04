@@ -1,0 +1,226 @@
+# Transport discovery as a tdns package, and in dog
+
+**Date:** 2026-12-02
+**Status:** implemented on branch `feature/transport-discovery`, based on
+main at `c594c773`. Draft PR; the `+discover` option names in §5 are
+proposals.
+
+## 1. Why
+
+The server side of DNS transport discovery is in tdns: tdns-imr answers
+`_dns.resolver.arpa SVCB` (RFC 9462, #1238) and tdns-auth publishes the
+oots transport signal at `_dns.<name>`. The client side was written into
+tdns-traffic, in tdns-apps (its PRs 13 and 15): one question to a server,
+the type decided by its answer, the signal read, the endpoints judged and
+weighted. dog needs the same client, and two copies would drift. So the
+client moves into tdns, and tdns-traffic will use it from there.
+
+Two constraints shape the package:
+
+- **It must stay light.** tdns-traffic is built with `CGO_ENABLED=0` and
+  its library depends only on the johanix fork of miekg/dns. The v2 root
+  package pulls in sqlite through cgo. So the package imports only
+  `v2/core` and the dns fork.
+- **One copy of the share rule.** tdns-imr draws a server's first
+  transport from a weighted pool (`transportPool`), and its transport
+  stats show the shares that pool implies (`ExpectedShares`).
+  tdns-traffic reproduced the rule to send a server the mix a tdns
+  resolver would. The rule now lives in the package, and imr calls it.
+
+## 2. Where it lives
+
+`v2/core/discovery`: a package of the core module, not a module of its own.
+
+A module of its own (`v2/discovery`) would have been just as light. But
+imr imports the share rule, and every module that builds imr against the
+local tree replaces each tdns module by path. A new module means a new
+replace line in each of them: about a dozen go.mod files in tdns
+(v2, v2/cli, v2/debug, v2/externaldb and every app under cmdv2) and the
+same in every repository that builds tdns-imr against a local tdns
+(tdns-mp, tdns-apps' zonegen and others). Each would break at its next
+re-pin until it got the line. As a package of the core module it needs no
+go.mod change anywhere. tdns-apps will require `github.com/johanix/tdns/v2/core`,
+which depends on circl, quic-go and the dns fork, and no cgo.
+
+## 3. The package
+
+```go
+res, err := discovery.Discover(ctx, target, discovery.Config{...})
+res.Print(os.Stdout)        // the report, within 72 columns
+for _, e := range res.Usable() { ... }  // the endpoints, with shares
+```
+
+**The flow** is tdns-traffic's, unchanged:
+
+1. The first question is a guess: `_dns.<name> SVCB` for a target with a
+   name (a hostname, or `Config.ServerName`), else `_dns.resolver.arpa.
+   SVCB`. RD set, UDP, then TCP if truncated or unanswered. A truncated
+   answer that no complete TCP answer replaces gives its header only: its
+   records are not used. A TCP answer with TC set is truncated too. A
+   UDP answer cut in the middle of a record, which does not unpack, is
+   still truncated (its TC bit is read first) and goes to TCP; only an
+   answer without TC that does not unpack is malformed.
+2. The RA bit of the response, whatever its rcode, gives the type: set, a
+   resolver; clear, an auth server. A resolver-style answer to
+   `_dns.resolver.arpa.` proves a resolver whatever RA says (Quad9 answers
+   with RA clear).
+3. The right question for a resolver is `_dns.resolver.arpa.`, for an
+   auth server `_dns.<name>`.
+4. A positive answer whose style agrees with the type is used, whichever
+   question it answered. Style is read from the data: ServiceMode records
+   with oots are auth-style, records with alpn and no oots
+   resolver-style. A resolver given by name that recursed for
+   `_dns.<name>` gives the public record (RFC 9462 section 5).
+5. A negative answer to the right question leaves udp; an auth server
+   that said NOTAUTH or REFUSED first has the system resolver asked.
+6. A negative or contradicting answer to the wrong question has the
+   right question asked once. An auth server given by address is named
+   by its PTR.
+7. No response leaves udp, with a warning.
+
+**SVCB to endpoints.** Resolver-style: alpn `dot`, `doq`, and `h2` only
+with a `dohpath`; `port`, hints, `dohpath`; h3 and unknown alpns left
+out. Auth-style: the oots tokens udp, tcp, dot, doq, doh, read
+lowercased as imr reads them (do53 as udp and tcp, dropped from a record
+with a target or port), records combined by imr's tie-break, a doh
+without `dohpath` posted to `/dns-query` as imr does. A record is
+auth-style only when its oots still offers a transport after that: an
+oots value that names none of those tokens, or only do53 on a record
+with a target, is no signal, as for imr, and a resolver-style record
+beside it is then read by alpn. A transport too light to draw (`dot:1`)
+still makes a signal: udp only. Both: a mandatory key not understood, or
+not present, makes the record unusable, and an unusable record does not
+decide the style; a CNAME chain in the answer is followed. Where the
+answer leads on, by AliasMode or by a CNAME chain that ends at a name
+with no SVCB in the answer, that name is asked once more, of the same
+server: one step, whichever kind, and the report names it.
+
+Addresses come from the additional section, then the hints, then a
+lookup, each filtered by family before the next is tried; never a lookup
+for resolver.arpa; the target's own address wins when offered. A "."
+target is the server itself in an auth-style signal, alias or not, as imr
+reads it, and in a resolver-style signal read at the name asked about. In
+a resolver-style signal reached through an alias or a CNAME it is the
+name the record was read at (RFC 9460 section 2.5.2), and that name's
+addresses are looked up.
+
+TLS name and DoH host: a resolver found by name is authenticated by that
+name whatever the TargetName (RFC 9462 section 5), and that name is its
+SNI and its DoH host (RFC 9461 sections 3 and 5). A resolver found
+through resolver.arpa gets the TargetName as SNI and its own address as
+the DoH host (RFC 9462 section 6.3). An auth server's endpoint gets the
+TargetName, or the server's name for ".".
+
+**The verdict** (RFC 9462), from a handshake that is not a query:
+verified (chain verifies, and the certificate names the resolver's
+address, or its name when found by name), opportunistic (private or local
+resolver at its own address), or unverified. `Config.RootCAs` gives the
+roots; nil is the system's. `Config.Strict` makes `Usable` drop the
+unverified. `Endpoint.Leaf` keeps the certificate the verdict was made on.
+
+**The shares.** `TransportPool` and `Shares` are imr's rule, moved:
+each encrypted transport with a weight above 1 is in the pool with its
+weight; udp has what is left of 100, capped so that its share is no more
+than its own weight; tcp is never drawn; with `encryptedOnly` (imr's
+privacy) only the encrypted transports are in it. A transport at several
+addresses splits its part evenly among them without changing its part of
+the whole: the weights are scaled by the least common multiple of the
+address counts, so nothing is rounded.
+
+| Signal | udp | Encrypted |
+|--------|-----|-----------|
+| `doq:50` | 50% | doq 50% |
+| `dot:30,doq:30` | 40% | dot 30%, doq 30% |
+| `dot:80,doq:60` | 0% | dot 57%, doq 43% |
+| `udp:20,dot:60` | 20% | dot 80% |
+| `udp:0,dot:30` | 0% | dot 100% |
+| `dot:1` | 100% | none |
+
+**What the caller supplies.** Everything tdns-traffic took from globals is
+a `Config` field: the port, the server name, the family (-4/-6), the
+timeouts, the doh default path, the roots and strictness, and hooks:
+`Prepare` (add an EDNS option to each query: tdns-traffic's `--privacy`),
+`Pace` (before each send: its `--max-qps`), `LookupIP`,
+`SystemResolver` and `LookupPTR`. The report's two flag hints
+(`StrictFlag`, `NoNameHint`) name the caller's own options.
+
+## 4. What changed in imr and core
+
+- `v2/imr`: `transportPool` and `ExpectedShares` call the package; the
+  pool type and its scale moved with them. Behaviour is unchanged, and
+  the imr tests that pin selection against the shares pass as they were.
+- `v2/core`: `ExpandDoHPath` turns a `dohpath` URI template into the
+  path DoH posts to, for `WithDoHPath` (which came from main, #1268), and
+  DoH can send another Host (`WithDoHHost`). dog needs both to query a
+  discovered DoH endpoint: RFC 9461 lets a server put DoH elsewhere than
+  `/dns-query`, and RFC 9462 section 6.3 addresses a resolver found
+  through resolver.arpa by its own address. Without the options DoH is
+  as before.
+
+## 5. dog
+
+Proposed names; Johan decides:
+
+- `+discover`: discover `@server` (on `-p`, default 53) and print the
+  report as `;;` comments. With a query, send it over the encrypted
+  endpoint with the largest share (the first on a tie, which is the
+  signal's own order), else udp.
+- `+discover=udp|dot|doq|doh`: the same, sending over that transport.
+- `+ddrstrict`: refuse a resolver's endpoints that are neither verified
+  nor opportunistic.
+
+`+cafile=` gives the verdict its roots. The query's own connection to a
+verified endpoint is pinned to the leaf the verdict saw, so the verdict
+holds for the connection the query uses; any other endpoint is used
+unverified, with dog's usual warning. `+discover` is refused beside a
+transport flag or URL scheme (it picks the transport), beside `+pin=` and
+`+tlsa` (it verifies by RFC 9462), and for `+sigchase`, `+showpin` and
+zone transfers. The long form is in `guide/app-dog.md`.
+
+## 6. Left for later
+
+- **`_dns.authoritative.arpa`.** An auth server given by address is named
+  by its PTR today. The design for asking the server itself is being
+  settled with the tdns-traffic work. Its place is marked in
+  `nameByAddress`, before the PTR step; there is no code for it.
+- **tdns-traffic switches to the package**, in tdns-apps, once this
+  merges: it keeps its weighted round-robin and its endpoints, and
+  replaces `discover.go`, `oots.go` and the share half of `targets.go`
+  with calls to `Discover`, passing `--privacy` as `Prepare` and
+  `--max-qps` as `Pace`. After review the package reads some answers
+  differently from tdns-traffic #15: a truncated answer that no complete
+  TCP answer replaces, CNAMEs (in the answer, and a CNAME-only answer
+  followed one step), unusable records, oots values that offer nothing
+  (unknown tokens, or do53 on a target), oots token case, the family
+  filter, "." after an alias in a resolver's signal, a
+  resolver's TLS name and DoH host when found by name, and shares split
+  over addresses (section 3). The switch picks these up with the package.
+- **The record combining has two copies.** imr's
+  `combineOOTSEndpoints` and the package's `ootsCombine` apply the same
+  tie-break; imr's also handles TLSA, validated targets and ALPN-only
+  records. Folding imr's onto the package is a larger change than this
+  PR wants; the share rule was the part that had already drifted once.
+- **dog's endpoint choice** could later take an index into the report, if
+  choosing by transport turns out not to be enough.
+
+## 7. Tests
+
+The package carries tdns-traffic's discovery tests, moved to `Config`:
+SVCB reading, the oots tokens and combining, the shares, the address
+choice, both verdicts, and the whole flow against a fake server (RA set
+and clear, resolver.arpa proving a resolver, the wrong question then the
+right one, a contradicting style, NOTAUTH/REFUSED to the system
+resolver, PTR naming, no answer, a malformed answer, udp only, no usable
+transport, AliasMode, a target without an address, the report's line
+breaks). New: the pool table above, the verdict against `Config.RootCAs`
+with a real handshake, the hooks, and core's DoH path and Host. After
+review, a test per finding: truncation, the family filter, the TLS name
+and DoH host of a resolver found by name, "." after an alias, an
+unknown-only oots value, CNAMEs, an unusable record, token case, and the
+shares split over addresses; then a CNAME-only answer, an oots that
+offers nothing beside a resolver-style record, and a TCP answer with TC
+set; then a UDP answer cut in the middle of a record. Each fails on the
+code before the fix.
+
+Live, against a tdns-imr running #1238 on a non-standard port, with its
+test-CA certificates: see the PR.

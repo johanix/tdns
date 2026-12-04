@@ -190,6 +190,9 @@ type DNSClient struct {
 	// DoHPath is where a DoH query is POSTed (WithDoHPath): a path as it
 	// appears in the URL, optionally with ?query. Empty is /dns-query.
 	DoHPath string
+	// DoHHost is the Host DoH sends (WithDoHHost); "" is the server as
+	// dialled.
+	DoHHost string
 	// logger is where the client logs (WithLogger); nil is the log package's.
 	logger *log.Logger
 }
@@ -609,6 +612,9 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 		return nil, 0, "", fmt.Errorf("failed to create HTTP request: %v", urlErrCause(err))
 	}
 
+	if c.DoHHost != "" {
+		req.Host = c.DoHHost
+	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 
