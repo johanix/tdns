@@ -165,6 +165,36 @@ func (zd *ZoneData) optionsForIncoming() map[ZoneOption]bool {
 // disk sets and the write clears.
 var stateOptions = []ZoneOption{OptFrozen, OptDirty}
 
+// withoutStateOptions is opts without the state options: the options a request
+// carries when they came from the zone's own record, not from the caller. A
+// modify that names no options carries the zone's forward (the zone it builds
+// keeps its frozen and dirty flags), and the request it queues repeats them as
+// they were at that moment. A flag the request names is its word, so a copy
+// would undo a freeze or a thaw the zone gets before the refresh, a thaw's
+// explicit false included. Left out, the request is silent and the zone's flag
+// at the merge stands (withStateOptionsLocked). opts itself is not changed; a
+// copy is returned when anything is taken out.
+func withoutStateOptions(opts map[ZoneOption]bool) map[ZoneOption]bool {
+	has := false
+	for _, opt := range stateOptions {
+		if _, ok := opts[opt]; ok {
+			has = true
+			break
+		}
+	}
+	if !has {
+		return opts
+	}
+	out := make(map[ZoneOption]bool, len(opts))
+	for o, on := range opts {
+		out[o] = on
+	}
+	for _, opt := range stateOptions {
+		delete(out, opt)
+	}
+	return out
+}
+
 // withStateOptionsLocked is what a request that carries no configuration update
 // is merged into the zone as: opts, with the state options the zone has on laid
 // over the ones opts does not name. Such a request is a dynamic add or modify,

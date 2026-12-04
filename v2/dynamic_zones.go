@@ -1563,6 +1563,7 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 
 	// (2) Build a fresh ZoneData carrying the changed params; (3) replace.
 	options := in.Options
+	carriedForward := options == nil
 	if options == nil {
 		// Carry the old options forward into a FRESH map — newZd must not share a
 		// mutable map with oldZd, or the B5 replace-not-mutate strategy breaks
@@ -1719,13 +1720,23 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 		newZd.SetError(TemplateWarning, "%s", templateWarning)
 	}
 	// (5) Force a re-pull from the new upstream.
+	//
+	// Options the caller named are the request's word and go as they are. Ones
+	// carried forward from the zone's own record are not: the zone has its frozen
+	// and dirty flags from that record already, and the request repeating them
+	// as of now would undo a freeze or a thaw made before the refresh runs, so it
+	// is left silent on them (withStateOptionsLocked).
+	reqOptions := options
+	if carriedForward {
+		reqOptions = withoutStateOptions(options)
+	}
 	zr := ZoneRefresher{
 		Name:          name,
 		ZoneType:      newZd.ZoneType,
 		PrimariesConf: primariesConf,
 		Primaries:     upstreams,
 		ZoneStore:     MapZone,
-		Options:       options,
+		Options:       reqOptions,
 		Force:         true,
 
 		OutboundSoaSerial: outboundSoaSerial,
