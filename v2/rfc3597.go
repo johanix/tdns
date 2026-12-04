@@ -21,7 +21,7 @@ func (zd *ZoneData) FetchParentDataContext(ctx context.Context, imr *Imr) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	parent, err := zd.ResolveParentVia(imr)
+	parent, err := zd.ResolveParentViaContext(ctx, imr)
 	if err != nil {
 		return err
 	}
