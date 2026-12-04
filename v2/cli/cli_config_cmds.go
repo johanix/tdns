@@ -283,7 +283,7 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	res.Running = running
 	cert := res.Running && tcpURL != ""
 	if cert {
-		if err := daemonReady(info, list, tcpURL, true, retryAdd(o, o.ClientName)); err != nil {
+		if err := daemonReady(info, list, tcpURL, true, ncliFor(o.CliConfig), retryAdd(o, o.ClientName)); err != nil {
 			return nil, err
 		}
 		entry.BaseURL, entry.Pins = tcpURL, list.ServerPins
@@ -611,17 +611,21 @@ func askAccess(info *DaemonApi, cmd string) (sock *tdns.ApiClient, list tdns.Acc
 // daemonReady refuses a running daemon whose pins there is no taking: no
 // TCP API, or no certificate served on it. For a certificate (cert) also
 // one with no access file: the refusal names the file, how to create it,
-// and retry, the command to run again then.
-func daemonReady(info *DaemonApi, list tdns.AccessResponse, tcpURL string, cert bool, retry string) error {
+// and retry, the command to run again then. Where the daemon cannot write
+// a file it says where to create it instead, and the reload (ncli, the
+// CLI as it is run) that loads it there.
+func daemonReady(info *DaemonApi, list tdns.AccessResponse, tcpURL string, cert bool, ncli, retry string) error {
 	switch {
 	case tcpURL == "":
 		return fmt.Errorf("%s lists no apiserver.addresses: the\ndaemon has no TCP API to reach with pins", info.ConfigFile)
+	case cert && list.Missing && list.WriteProblem != "":
+		return fmt.Errorf("%s\n%s", list.WriteProblem, fixThenRetry(list, ncli, info.Role, retry))
 	case cert && list.Missing:
 		path := list.File
 		if path == "" {
 			path = info.AccessFile
 		}
-		return accessFileMissing(path, "tdns-"+info.Role, retry)
+		return accessFileMissing(path, "tdns-"+info.Role, list.DaemonOwner, retry)
 	case len(list.ServerPins) == 0:
 		return fmt.Errorf("the daemon serves no certificate on its TCP API (is it\nlistening on %s?), so there is nothing to pin", info.Addresses[0])
 	}
@@ -630,9 +634,16 @@ func daemonReady(info *DaemonApi, list tdns.AccessResponse, tcpURL string, cert 
 
 // accessFileMissing is the refusal for a daemon without its access file:
 // the file, how to create it, and retry, the command to run again then.
-func accessFileMissing(path, daemon, retry string) error {
+// owner is the owner and group the daemon needs on the file to write it,
+// when it is not root (AccessResponse.DaemonOwner): root's touch makes a
+// file of root's.
+func accessFileMissing(path, daemon, owner, retry string) error {
+	create := commandLines("touch "+shellQuote(path), 3)
+	if owner != "" {
+		create += "\n" + commandLines("chown "+shellQuote(owner)+" "+shellQuote(path), 3)
+	}
 	return fmt.Errorf("access file %s is missing, so\n%s takes no TLS clients. Create it (empty is fine):\n%s\nthen run this again:\n%s",
-		path, daemon, commandLines("touch "+shellQuote(path), 3), commandLines(retry, 3))
+		path, daemon, create, commandLines(retry, 3))
 }
 
 // commandLines is cmd as printed for the operator to run, indented by
@@ -757,11 +768,20 @@ func retryAdd(o AddOptions, client string) string {
 // enables a disabled client; cfg is the CLI config the printed commands name.
 func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retry string, entry *ApiDetails, steps *[]string, list tdns.AccessResponse, info *DaemonApi) error {
 	certPath, keyPath := clientCertPaths(cc)
+	// A daemon that cannot write its access file cannot enrol a pin: say
+	// so before a pair is made for it, unless the pair is in already.
+	if list.WriteProblem != "" && !pairEnrolled(certPath, list.Clients) {
+		return fmt.Errorf("%s\n%s", list.WriteProblem, fixThenRetry(list, ncliFor(cfg), info.Role, retry))
+	}
 	pin, made, err := ensureClientCert(certPath, keyPath, client)
 	if err != nil {
 		return err
 	}
+	// What a refusal below leaves: the CLI config is not written, and a
+	// pair this run made is kept for the next run.
+	notWritten := "Nothing was written."
 	if made {
+		notWritten = "The CLI config was not written. Your new client\ncertificate " + certPath + " is kept,\nand the next run uses it."
 		*steps = append(*steps, "Made your client certificate "+certPath)
 	}
 	if c := enrolledAs(list.Clients, pin); c != nil {
@@ -784,11 +804,11 @@ func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retr
 	switch {
 	case err != nil:
 		// The daemon may have added it and lost the answer.
-		return fmt.Errorf("%v\nNo answer that the daemon added your pin; nothing was\nwritten. Run it again, which reuses a pin added:\n%s", err, commandLines(retry, 3))
+		return fmt.Errorf("%v\nNo answer that the daemon added your pin. %s\nRun it again, which reuses a pin added:\n%s", err, notWritten, commandLines(retry, 3))
 	case ans.Error:
 		// A refusal, or a pin written to the access file but not loaded
 		// (the next run finds it there and reuses it).
-		return fmt.Errorf("the daemon did not add your client certificate; nothing was written:\n%s\nOnce that is fixed, run this again:\n%s", ans.ErrorMsg, commandLines(retry, 3))
+		return fmt.Errorf("the daemon did not add your client certificate:\n%s\n%s\nOnce that is fixed, run this again:\n%s", ans.ErrorMsg, notWritten, commandLines(retry, 3))
 	}
 	said := "The daemon: " + strings.ReplaceAll(ans.Msg, "\n", "\n   ")
 	*steps = append(*steps, said)
@@ -799,10 +819,26 @@ func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retr
 	if err != nil {
 		// What the daemon said stays: a pin there already but disabled is
 		// refused over TCP, and only its answer says to enable it.
-		return fmt.Errorf("%s\nbut a request over TCP to\n%s failed: %v\nNothing was written. The pin stays enrolled: once that is\nfixed, run this again, which reuses it:\n%s", said, entry.BaseURL, err, commandLines(retry, 3))
+		return fmt.Errorf("%s\nbut a request over TCP to\n%s failed: %v\n%s The pin stays enrolled: once that is\nfixed, run this again, which reuses it:\n%s", said, entry.BaseURL, err, notWritten, commandLines(retry, 3))
 	}
 	*steps = append(*steps, ok)
 	return nil
+}
+
+// pairEnrolled says whether the client certificate at certPath is an
+// enabled client in clients already, so enrolling it needs no write. A
+// certificate that is not there, or does not read, is not.
+func pairEnrolled(certPath string, clients []tdns.ApiAccessStatusClient) bool {
+	data, err := os.ReadFile(certPath)
+	if err != nil {
+		return false
+	}
+	pin, err := pemCertPin(data)
+	if err != nil {
+		return false
+	}
+	c := enrolledAs(clients, pin)
+	return c != nil && !c.Disabled
 }
 
 // samePair refuses the write when the CLI config cfg, as it will be once

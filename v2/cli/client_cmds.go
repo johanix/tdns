@@ -432,6 +432,8 @@ func runAccess(role, daemonCfg string, post tdns.AccessPost) error {
 	switch {
 	case err != nil:
 		return err
+	case resp.Error && resp.WriteProblem != "":
+		return fmt.Errorf("%s\n%s", resp.ErrorMsg, fixThenRetry(resp, ncliForThisRun(), role, thisCommandLine()))
 	case resp.Error && resp.Missing:
 		return fmt.Errorf("%s\nthen run this again:\n%s", resp.ErrorMsg, commandLines(thisCommandLine(), 3))
 	case resp.Error:
@@ -439,13 +441,29 @@ func runAccess(role, daemonCfg string, post tdns.AccessPost) error {
 	}
 	if post.Command == "list" {
 		printAccessList(resp)
-		return nil
+	} else {
+		fmt.Println(resp.Msg)
+		if resp.Rendered != "" {
+			fmt.Printf("\n%s", resp.Rendered)
+		}
 	}
-	fmt.Println(resp.Msg)
-	if resp.Rendered != "" {
-		fmt.Printf("\n%s", resp.Rendered)
+	// A list, a dry run or a change already made writes nothing: what
+	// would refuse a write is said all the same.
+	if resp.WriteProblem != "" {
+		fmt.Printf("\n%s\n", resp.WriteProblem)
 	}
 	return nil
+}
+
+// fixThenRetry ends a refusal for an access file the daemon cannot write
+// (resp.WriteProblem): the config reload, when the fix names a new file in
+// the daemon's config, then retry, the command to run again.
+func fixThenRetry(resp tdns.AccessResponse, ncli, role, retry string) string {
+	if !resp.WriteReload || resp.ConfigFile == "" {
+		return "then run this again:\n" + commandLines(retry, 3)
+	}
+	reload := ncli + " " + role + " config reload --daemon-config " + shellQuote(resp.ConfigFile)
+	return "then reload the daemon's config and run this again:\n" + commandLines(reload, 3) + "\n" + commandLines(retry, 3)
 }
 
 // printAccessList prints what the daemon runs: the verdict, the access file,

@@ -246,8 +246,8 @@ func accessFileMissing(path string) string {
 	if name == "" {
 		name = "the daemon"
 	}
-	return fmt.Sprintf("access file %s is missing, so\n%s takes no TLS clients. Create it (empty is fine):\n   touch %s",
-		path, name, shellWord(path))
+	return fmt.Sprintf("access file %s is missing, so\n%s takes no TLS clients. Create it (empty is fine):\n%s",
+		path, name, accessCreateLines(path))
 }
 
 // apiAuthMiddleware authenticates every request on the router it is installed
@@ -324,6 +324,15 @@ func (conf *Config) initApiAccess() {
 		conf.Internal.ApiAccess = &apiAccessHolder{}
 	}
 	conf.loadAccessPolicy(conf.ApiServer.AccessFile)
+	// Said at start, not first when an operator's client command is
+	// refused: a daemon under a service manager that keeps it out of its
+	// config directory (systemd's ProtectSystem=) cannot write a file there.
+	if path := conf.ApiServer.AccessFile; path != "" {
+		if e := accessWriteCheck(path); e != nil {
+			lgApi.Warn("management API: the daemon cannot write its access file, so tdns-ncli client commands and config add will be refused until it is in a directory the daemon may write",
+				"file", path, "err", e.Error())
+		}
+	}
 }
 
 // AccessFileNotReloaded begins the part of a reload's reply that says the
@@ -345,7 +354,7 @@ func (conf *Config) reloadApiAccess() string {
 	af, err := conf.loadAccessPolicy(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return fmt.Sprintf("\nNo access file, so no TLS clients. To take them:\n   touch %s", shellWord(path))
+		return fmt.Sprintf("\nNo access file, so no TLS clients. To take them:\n%s", accessCreateLines(path))
 	case err != nil:
 		return fmt.Sprintf("\n%s (the running policy is unchanged):\n   %v", AccessFileNotReloaded, err)
 	}

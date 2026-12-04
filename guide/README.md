@@ -49,6 +49,14 @@ companion [tdns-mp Guide](../../tdns-mp/guide/README.md).
   `zone zonemd status|verify` or `dog +zonemd`, and the
   secondary-only `use-hsyncparam`.
 
+- [Running a tdns daemon under systemd](systemd.md)
+  -- A unit that runs a daemon as a user of its own and lets
+  it write only its own directories (`ProtectSystem=strict`),
+  and where each file it writes has to go: the database,
+  dynamic zones, the access file (which it cannot write in
+  `/etc/tdns`), the local admin socket and its API
+  certificate.
+
 - [Changing Zone Content: DDNS and the Management API](zone-updates.md)
   -- The two channels that change a running primary zone
   without touching its file: RFC 2136 UPDATE and the
