@@ -47,8 +47,38 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 
 		lgApi.Debug("received /keystore request", "cmd", kp.Command, "subcmd", kp.SubCommand, "from", r.RemoteAddr)
 
+		// A read-write caller may add a TSIG key (apiSubCommandRoles), but
+		// not overwrite one (--force would change the secret under every
+		// zone that uses the key) and not name its owner (the key is the
+		// caller's). Both stay admin. No identity is not admin either.
+		if kp.Command == "tsig-mgmt" && kp.SubCommand == "add" && (kp.Force || kp.Owner != "") {
+			if id, ok := ApiIdentityFrom(r.Context()); !ok || id.Role < RoleAdmin {
+				var what []string
+				if kp.Force {
+					what = append(what, "--force (overwrite a key)")
+				}
+				if kp.Owner != "" {
+					what = append(what, "--owner (name a key's owner)")
+				}
+				verb := "needs"
+				if len(what) > 1 {
+					verb = "need"
+				}
+				lgApi.Info("keystore tsig-mgmt add refused", "client", id.Name, "role", id.Role, "key", kp.TsigKeyname, "force", kp.Force, "owner", kp.Owner)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				json.NewEncoder(w).Encode(&KeystoreResponse{
+					Time:     time.Now(),
+					Error:    true,
+					ErrorMsg: "keystore tsig-mgmt add " + strings.Join(what, " and ") + " " + verb + " admin, which is available only on the daemon's local admin socket",
+				})
+				return
+			}
+		}
+
 		var resp *KeystoreResponse
 		var tsigCacheDelta *TsigCacheDelta
+		var httpStatus int // 0: 200
 		tsigMgmt := kp.Command == "tsig-mgmt"
 		if tsigMgmt {
 			confMu.Lock()
@@ -168,6 +198,9 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 				confMu.Unlock()
 			}
 			w.Header().Set("Content-Type", "application/json")
+			if httpStatus != 0 {
+				w.WriteHeader(httpStatus)
+			}
 			json.NewEncoder(w).Encode(resp)
 		}()
 
@@ -227,6 +260,26 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 				if kp.Owner == "" {
 					kp.Owner = CallerApiOwner(r.Context())
 				}
+			case "delete":
+				// A read-write client deletes only its own keys; admin any.
+				// A failed lookup is reported as TsigKeyMgmt reports one,
+				// not as a refusal.
+				refusal, lerr := tsigDeleteRefusal(r.Context(), tx, kp)
+				switch {
+				case lerr != nil:
+					lgApi.Error("keystore tsig-mgmt delete: owner lookup failed", "key", kp.TsigKeyname, "err", lerr)
+					err = lerr
+					resp = &KeystoreResponse{Time: time.Now(), Error: true, ErrorMsg: lerr.Error()}
+				case refusal != nil:
+					id, _ := ApiIdentityFrom(r.Context())
+					lgApi.Info("keystore tsig-mgmt delete refused", "client", id.Name, "role", id.Role, "key", kp.TsigKeyname, "err", refusal)
+					err = refusal
+					httpStatus = http.StatusForbidden
+					resp = &KeystoreResponse{Time: time.Now(), Error: true, ErrorMsg: refusal.Error()}
+				}
+			}
+			if err != nil {
+				break
 			}
 			resp, err = kdb.TsigKeyMgmt(conf, tx, kp)
 			if err != nil {

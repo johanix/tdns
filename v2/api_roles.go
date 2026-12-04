@@ -153,7 +153,8 @@ var apiRouteRoles = map[string]map[string]ApiRole{
 	},
 	"/api/v1/scanner/status": {"": RoleReadOnly},
 
-	// Admin, said out loud: key material, trust, and credentials.
+	// Admin, said out loud: key material, trust, and credentials. The
+	// keystore has three exceptions, by subcommand, in apiSubCommandRoles.
 	"/api/v1/keystore":                  {"*": RoleAdmin, "": RoleAdmin},
 	"/api/v1/truststore":                {"*": RoleAdmin, "": RoleAdmin},
 	"/api/v1/dsync-api/credential":      {"*": RoleAdmin, "": RoleAdmin},
@@ -183,6 +184,48 @@ func RegisterApiRouteRoles(route string, roles map[string]ApiRole) {
 		m[strings.ToLower(strings.TrimSpace(k))] = v
 	}
 	extraRoles[route] = m
+}
+
+// apiSubCommandRoles lowers the role of a few subcommands below the role
+// apiRouteRoles gives their command. route -> command -> subcommand -> role.
+// The match is exact, as the handlers' switches are: "TSIG-MGMT" or "Delete"
+// is not here, so it needs the command's role (and the handler does not know
+// it either).
+//
+// TSIG keys for a provisioning application (dnssvcd) with a read-write
+// certificate: it adds its customers' keys and deletes them when they are no
+// longer used. list shows no secrets. delete refuses a key from the config
+// file and a key that a zone still uses (TsigKeyMgmt), and a read-write
+// client may delete only a key it owns (tsigDeleteRefusal). add creates a key
+// owned by the caller, or re-adds an identical one; overwriting a key
+// (--force) and naming its owner need admin (APIkeystore). Everything else
+// on the keystore stays admin:
+// export, import, generate, purge, setowner, and every SIG(0) and DNSSEC
+// command.
+var apiSubCommandRoles = map[string]map[string]map[string]ApiRole{
+	"/api/v1/keystore": {
+		"tsig-mgmt": {
+			"list":   RoleReadWrite,
+			"add":    RoleReadWrite,
+			"delete": RoleReadWrite,
+		},
+	},
+}
+
+// hasSubCommandRoles says that some command on route has a role by
+// subcommand.
+func hasSubCommandRoles(route string) bool {
+	_, ok := apiSubCommandRoles[route]
+	return ok
+}
+
+// RequiredApiRoleSub is RequiredApiRole for a request that may carry a
+// subcommand: the role apiSubCommandRoles gives it, else its command's.
+func RequiredApiRoleSub(route, cmd, sub string) ApiRole {
+	if r, ok := apiSubCommandRoles[route][cmd][sub]; ok {
+		return r
+	}
+	return RequiredApiRole(route, cmd)
 }
 
 // RequiredApiRole is the role a request needs: route is the matched mux path

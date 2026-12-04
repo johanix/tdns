@@ -87,7 +87,9 @@ for keys created here; config keys are managed via keys.tsig.`,
 	add.Flags().StringVar(&tsigAlgo, "algorithm", "hmac-sha256", "HMAC algorithm")
 	add.Flags().StringVar(&tsigSecretFile, "secret-file", "", "File containing the base64 TSIG secret; preferred over --secret")
 	add.Flags().StringVar(&tsigSecret, "secret", "", "Inline TSIG secret (base64). WARNING: visible in shell history / process list; prefer --secret-file")
-	add.Flags().StringVar(&tsigOwner, "owner", "", "API owner of the key (default: yours; api over the socket)")
+	// No default sent: the daemon records the caller. Naming an owner needs
+	// admin (the local socket), so a read-write certificate leaves it out.
+	add.Flags().StringVar(&tsigOwner, "owner", "", "API owner of the key (default: yours; api over the socket; naming one needs admin)")
 	add.Flags().BoolVar(&tsigForce, "force", false, "Overwrite on secret/algorithm conflict")
 	add.MarkFlagRequired("name")
 

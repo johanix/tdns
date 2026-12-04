@@ -754,7 +754,8 @@ func TestARestoredDynamicZoneKeepsItsApiOwnerAndCatalog(t *testing.T) {
 }
 
 // keystore tsig-mgmt add, generate and import give a new key the caller's
-// API owner unless the request names one.
+// API owner unless the request names one. Naming one needs admin
+// (TestKeystoreTsigAddOwnerNeedsAdmin).
 func TestKeystoreTsigOwnerDefaultsToTheCaller(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	conf := &Config{}
@@ -779,7 +780,7 @@ func TestKeystoreTsigOwnerDefaultsToTheCaller(t *testing.T) {
 	}
 	post(tsig("add", "added.", ""), certCaller)
 	post(tsig("generate", "generated.", ""), socketCaller)
-	post(tsig("add", "explicit.", "ops"), certCaller)
+	post(tsig("add", "explicit.", "ops"), socketCaller)
 	post(KeystorePost{Command: "tsig-mgmt", SubCommand: "import", TsigImportFormat: "bind",
 		TsigImportData: `key "imported." { algorithm hmac-sha256; secret "` + b64Secret16 + `"; };`}, certCaller)
 	for name, want := range map[string]string{
