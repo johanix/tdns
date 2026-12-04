@@ -375,8 +375,10 @@ var errTruncated = errors.New("truncated")
 // full (a malformed SvcParam fails the whole message) still has its header,
 // and is returned with the error: the RA bit and the rcode can be read off
 // it. So is a truncated one that no complete TCP response replaced, with
-// errTruncated; a TCP response with TC set is truncated too. Only no
-// response at all leaves r nil.
+// errTruncated; a TCP response with TC set is truncated too. A truncated
+// UDP response is retried over TCP whether it unpacks or not: one cut in
+// the middle of a record, the usual kind, fails to unpack, but its TC bit
+// is read before that. Only no response at all leaves r nil.
 func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*dns.Msg, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(qname, qtype) // sets RD
@@ -392,11 +394,14 @@ func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*d
 	c := &dns.Client{Net: "udp", Timeout: d.cfg.timeout()}
 	pace()
 	r, _, err := c.ExchangeContext(ctx, m, server)
-	if r != nil && err != nil && r.Response && r.Id == m.Id {
-		return r, err // malformed; over TCP it would be the same
-	}
-	if err == nil && !r.Truncated {
+	// A response, even one that did not unpack: the client returns the
+	// message with the unpack error, its header already read.
+	udp := r != nil && r.Response && r.Id == m.Id
+	switch {
+	case err == nil && !r.Truncated:
 		return r, nil
+	case err != nil && udp && !r.Truncated:
+		return r, err // malformed; over TCP it would be the same
 	}
 	c.Net = "tcp"
 	pace()
@@ -408,7 +413,7 @@ func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*d
 		return r2, nil
 	case r2 != nil && r2.Response && r2.Id == m.Id:
 		return r2, err2
-	case err == nil:
+	case err == nil || udp:
 		return r, fmt.Errorf("%w, and TCP failed: %v", errTruncated, err2)
 	}
 	return nil, err

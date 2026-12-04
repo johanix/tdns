@@ -56,7 +56,10 @@ for _, e := range res.Usable() { ... }  // the endpoints, with shares
    name (a hostname, or `Config.ServerName`), else `_dns.resolver.arpa.
    SVCB`. RD set, UDP, then TCP if truncated or unanswered. A truncated
    answer that no complete TCP answer replaces gives its header only: its
-   records are not used. A TCP answer with TC set is truncated too.
+   records are not used. A TCP answer with TC set is truncated too. A
+   UDP answer cut in the middle of a record, which does not unpack, is
+   still truncated (its TC bit is read first) and goes to TCP; only an
+   answer without TC that does not unpack is malformed.
 2. The RA bit of the response, whatever its rcode, gives the type: set, a
    resolver; clear, an auth server. A resolver-style answer to
    `_dns.resolver.arpa.` proves a resolver whatever RA says (Quad9 answers
@@ -216,7 +219,8 @@ and DoH host of a resolver found by name, "." after an alias, an
 unknown-only oots value, CNAMEs, an unusable record, token case, and the
 shares split over addresses; then a CNAME-only answer, an oots that
 offers nothing beside a resolver-style record, and a TCP answer with TC
-set. Each fails on the code before the fix.
+set; then a UDP answer cut in the middle of a record. Each fails on the
+code before the fix.
 
 Live, against a tdns-imr running #1238 on a non-standard port, with its
 test-CA certificates: see the PR.

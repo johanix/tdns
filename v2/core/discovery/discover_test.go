@@ -30,6 +30,7 @@ type fakeServer struct {
 	truncated bool // sets TC over UDP
 	tcp       bool // serves TCP as well, on the same port
 	tcpTC     bool // sets TC over TCP as well
+	udpCut    bool // over UDP sets TC and cuts the answer in its last record
 	rcodes    map[string]int
 	answers   map[string][]string
 	extra     map[string][]string
@@ -96,6 +97,16 @@ func (f *fakeServer) start(t *testing.T, addr string) string {
 					continue
 				}
 				r.Extra = append(r.Extra, rr)
+			}
+			if f.udpCut && !overTCP {
+				r.Truncated = true
+				buf, err := r.Pack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				w.Write(buf[:len(buf)-5])
+				return
 			}
 			w.WriteMsg(r)
 		})
@@ -850,5 +861,25 @@ func TestTruncatedTCPAnswerIsNotUsed(t *testing.T) {
 	d = mustDiscover(t, "127.0.0.1", f.target(t))
 	if epsString(d) != "dot@127.0.0.1:1" || f.count(q) != 2 {
 		t.Errorf("complete TCP answer: %s %+v", epsString(d), d)
+	}
+}
+
+// A truncated UDP answer cut in the middle of a record, which does not
+// unpack, is retried over TCP like one that does: its TC bit is read before
+// the records fail. With no TCP answer it is truncated, not malformed.
+func TestCutUDPAnswerIsRetriedOverTCP(t *testing.T) {
+	q := "_dns.resolver.arpa."
+	ans := map[string][]string{q: {q + " 60 IN SVCB 1 . alpn=dot port=1"}}
+	f := &fakeServer{ra: true, udpCut: true, tcp: true, answers: ans}
+	d := mustDiscover(t, "127.0.0.1", f.target(t))
+	if epsString(d) != "dot@127.0.0.1:1" || f.count(q) != 2 {
+		t.Errorf("complete TCP answer: %s %+v", epsString(d), d)
+	}
+
+	f = &fakeServer{ra: true, udpCut: true, answers: ans}
+	d = mustDiscover(t, "127.0.0.1", f.target(t))
+	if d.Type != Resolver || d.Outcome != "no transport signal" ||
+		!strings.HasPrefix(d.Asked[0], "asked "+q+" SVCB: truncated, and TCP failed") {
+		t.Errorf("no TCP answer: %+v", d)
 	}
 }
