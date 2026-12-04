@@ -501,19 +501,20 @@ www.broken.example. 3600 IN A 10.0.0.2
 		}
 	}
 
-	// Control: without DO, the same unsigned data answers normally (NOERROR) —
-	// an unsigned answer is fine when DNSSEC is not requested.
+	// Nor does a query without DO get the unsigned data: the zone must be signed
+	// and its snapshot, apex SOA included, is not, so it is not one a client is
+	// answered from, DO or not (#1108, query_servable_snapshot_test.go).
 	req2 := new(dns.Msg)
 	req2.SetQuestion("www.broken.example.", dns.TypeA)
 	rw2 := &fakeRW{}
 	if err := zd.QueryResponder(ctx, rw2, req2, "www.broken.example.", dns.TypeA, &edns0.MsgOptions{}, kdb, nil); err != nil {
 		t.Fatalf("QueryResponder (non-DO): %v", err)
 	}
-	if rw2.written == nil || rw2.written.MsgHdr.Rcode != dns.RcodeSuccess {
-		t.Fatalf("non-DO query should be NOERROR, got %+v", rw2.written)
+	if rw2.written == nil || rw2.written.MsgHdr.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("non-DO query on a broken signed zone should be SERVFAIL, got %+v", rw2.written)
 	}
-	if len(rw2.written.Answer) == 0 {
-		t.Fatal("non-DO query should still carry the A answer")
+	if len(rw2.written.Answer) != 0 {
+		t.Fatalf("non-DO query on a broken signed zone must not carry unsigned data, got %v", rw2.written.Answer)
 	}
 }
 
@@ -646,6 +647,7 @@ signed-wild.example. 3600 IN NS ns.signed-wild.example.
 ns.signed-wild.example. 3600 IN A 10.0.0.1
 *.signed-wild.example. 3600 IN A 10.0.0.5
 *.signed-wild.example. 3600 IN RRSIG A 13 2 3600 20260801000000 20260701000000 12345 signed-wild.example. AwEAAcBadDummySignatureBytesForTestingWildcardRRSIGPresence0000000000000000000000000000AA==
+signed-wild.example. 3600 IN RRSIG SOA 13 2 3600 20260801000000 20260701000000 12345 signed-wild.example. AwEAAcBadDummySignatureBytesForTestingSOARRSIGPresence00000000000000000000000000000AA==
 `)
 		// black-lies: the zone has no stored chain, so the NSEC proving the
 		// wildcard answer is synthesized. Without it the zone would answer

@@ -6,6 +6,7 @@ package tdns
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,6 +44,12 @@ type ImrAuthTransportsRow struct {
 	// SignalTargets is the host other than the server itself that a validated
 	// signal record sent each transport to, keyed as Signal.
 	SignalTargets map[string]string `json:"signal_targets,omitempty"`
+	// SignalAlias is the owner each AliasMode hop led to when the signal
+	// was read through an alias (_dns.<ns> SVCB 0 <owner>), in the order
+	// followed: the signal is the last one's. Absent when it was read at
+	// the server's own _dns owner. Present with the details off too, so
+	// that a reader can tell an alias without them.
+	SignalAlias []string `json:"signal_alias,omitempty"`
 	// Redirected counts the answers such a target carried for this server.
 	// They are counted in the target's own row (Target), not in Counts.
 	Redirected map[string]uint64 `json:"redirected,omitempty"`
@@ -65,15 +72,57 @@ type ImrAuthTransportsRow struct {
 	Failed      map[string]uint64           `json:"failed,omitempty"` // attempts that errored, by actual wire transport
 	FailedTotal uint64                      `json:"failed_total"`
 	Truncated   uint64                      `json:"truncated"` // Do53/UDP answers TC=1, retried over TCP
+	// SignalPath, SignalRecords and SignalRecordsMissing are present only
+	// with imrengine.tuning.detailed-transport-stats, and only for a server
+	// with a received signal (authTransportsDetails).
+	SignalPath           []ImrSignalHop    `json:"signal_path,omitempty"`
+	SignalRecords        []ImrSignalRecord `json:"signal_records,omitempty"`
+	SignalRecordsMissing bool              `json:"signal_records_missing,omitempty"`
+}
+
+// ImrSignalHop is one RRset on the path a server's transport signal was read
+// from: its owner and its validation state, "secure", "insecure", "bogus" or
+// "unknown" (cache.SignalStateString).
+type ImrSignalHop struct {
+	Owner string `json:"owner"`
+	State string `json:"state"`
+}
+
+// ImrSignalRecord is one SVCB record of a cached RRset on that path, as
+// published: Target as written ("." stays "."), Port 0 when the record has no
+// port key, Oots the oots SvcParam's presentation value.
+type ImrSignalRecord struct {
+	Owner    string   `json:"owner"`
+	Priority uint16   `json:"priority"`
+	Target   string   `json:"target"`
+	Port     uint16   `json:"port,omitempty"`
+	Oots     string   `json:"oots,omitempty"`
+	Alpn     []string `json:"alpn,omitempty"`
 }
 
 // ImrAuthTransportsReport is a snapshot of the per-server counters.
 type ImrAuthTransportsReport struct {
-	Since   time.Time              `json:"since"`          // resolver start or the last reset
-	Zone    string                 `json:"zone,omitempty"` // only the servers of this zone were selected
-	Servers int                    `json:"servers"`        // servers held, before any filter
-	Rows    []ImrAuthTransportsRow `json:"rows"`           // the servers that matched, by name
-	Reset   bool                   `json:"reset,omitempty"`
+	Since   time.Time `json:"since"`          // resolver start or the last reset
+	Zone    string    `json:"zone,omitempty"` // only the servers of this zone were selected
+	Servers int       `json:"servers"`        // servers held, before any filter
+	// Slots is imrengine.tuning.auth-server-slots: how many servers that
+	// no cached zone lists the resolver holds before it evicts the least
+	// recently used of them. Servers may exceed it: the servers a cached
+	// zone lists take no slot, one used within twice the query budget is
+	// not evicted, and Servers counts the stubs' and the redirect targets'
+	// own instances too. 0 from a resolver that predates the slots.
+	Slots int `json:"slots,omitempty"`
+	// EvictedServers counts the servers evicted in the period, and Evicted
+	// is what they counted, folded into one row without a name. Evicted is
+	// absent when a zone or a server name selected the rows: an evicted
+	// server has neither to select it by.
+	EvictedServers uint64                 `json:"evicted_servers,omitempty"`
+	Evicted        *ImrAuthTransportsRow  `json:"evicted,omitempty"`
+	Rows           []ImrAuthTransportsRow `json:"rows"` // the servers that matched, by name
+	Reset          bool                   `json:"reset,omitempty"`
+	// Details says the rows carry their signals' paths and records
+	// (imrengine.tuning.detailed-transport-stats). Absent when off.
+	Details bool `json:"details,omitempty"`
 }
 
 // ParseServerFilter reads server names for ImrAuthTransportsSnapshot. A name
@@ -101,21 +150,28 @@ func ParseServerFilter(specs []string) ([]string, error) {
 // selection, as with the client counters: clearing only the selected servers
 // would let an operator believe a new period had started when it had not.
 func ImrAuthTransportsSnapshot(rc *cache.RRsetCacheT, filter []string, zone string, reset bool) ImrAuthTransportsReport {
-	return authTransportsSnapshot(rc, nil, filter, zone, reset)
+	return authTransportsSnapshot(rc, nil, filter, zone, reset, false)
 }
 
 // AuthTransportsSnapshot is ImrAuthTransportsSnapshot for the resolver's
 // cache, with a row for each redirect target's own instance as well
 // (RedirectTargetServers), marked Target. A target serves no zone, so a
 // selection by zone leaves the targets out; with reset their counters are
-// cleared too.
+// cleared too. With imrengine.tuning.detailed-transport-stats the rows carry
+// their signals' paths and records (authTransportsDetails).
 func (imr *Imr) AuthTransportsSnapshot(filter []string, zone string, reset bool) ImrAuthTransportsReport {
-	return authTransportsSnapshot(imr.Cache, imr.RedirectTargetServers(), filter, zone, reset)
+	return authTransportsSnapshot(imr.Cache, imr.RedirectTargetServers(), filter, zone, reset, imr.DetailedTransportStats())
 }
 
-func authTransportsSnapshot(rc *cache.RRsetCacheT, targets []*cache.AuthServer, filter []string, zone string, reset bool) ImrAuthTransportsReport {
-	since, stats := rc.AuthServerStats(reset)
-	rep := ImrAuthTransportsReport{Since: since, Zone: zone, Servers: len(stats) + len(targets), Reset: reset}
+func authTransportsSnapshot(rc *cache.RRsetCacheT, targets []*cache.AuthServer, filter []string, zone string, reset, details bool) ImrAuthTransportsReport {
+	since, stats, evicted := rc.AuthServerStats(reset)
+	rep := ImrAuthTransportsReport{Since: since, Details: details, Zone: zone, Servers: len(stats) + len(targets), Reset: reset,
+		Slots: rc.AuthServerSlots(), EvictedServers: evicted.Servers}
+	if zone == "" && len(filter) == 0 && (evicted.Servers > 0 || hasTransportCounts(evicted.TransportStats)) {
+		row := authTransportsRow(cache.AuthServerStats{TransportStats: evicted.TransportStats})
+		row.Expected = nil
+		rep.Evicted = &row
+	}
 	for _, s := range stats {
 		if len(filter) > 0 && !namesCover(filter, s.Name) {
 			continue
@@ -123,7 +179,11 @@ func authTransportsSnapshot(rc *cache.RRsetCacheT, targets []*cache.AuthServer, 
 		if zone != "" && !zonesInclude(s.Zones, zone) {
 			continue
 		}
-		rep.Rows = append(rep.Rows, authTransportsRow(s))
+		row := authTransportsRow(s)
+		if details && s.Received != nil {
+			row.SignalPath, row.SignalRecords, row.SignalRecordsMissing = authTransportsDetails(rc, s.Name, s.Received.Path)
+		}
+		rep.Rows = append(rep.Rows, row)
 	}
 	for _, as := range targets {
 		s := cache.AuthServerStats{Name: as.Name, Src: as.GetSrc()}
@@ -140,6 +200,64 @@ func authTransportsSnapshot(rc *cache.RRsetCacheT, targets []*cache.AuthServer, 
 		rep.Rows = append(rep.Rows, row)
 	}
 	return rep
+}
+
+// authTransportsDetails is the path a server's signal was read from and the
+// SVCB records of the RRset at each owner on it, in path order; with no path
+// (a signal not read from SVCB, or stored before paths were), the RRset at
+// the server's own _dns. owner. They are read from the cache as it stands,
+// with Peek: nothing is looked up, and an expired entry is neither used nor
+// dropped. missing says that an owner had no unexpired SVCB RRset there; the
+// records found at the others are listed all the same. The resolver keeps
+// nothing for this: what is shown is what the cache still holds, which may
+// have changed since the signal was installed.
+func authTransportsDetails(rc *cache.RRsetCacheT, server string, path []cache.SignalHop) (hops []ImrSignalHop, recs []ImrSignalRecord, missing bool) {
+	owners := make([]string, 0, max(len(path), 1))
+	for _, hop := range path {
+		hops = append(hops, ImrSignalHop{Owner: hop.Owner, State: cache.SignalStateString(hop.State)})
+		owners = append(owners, hop.Owner)
+	}
+	if len(owners) == 0 {
+		owners = append(owners, dns.Fqdn(imrcore.OOBTransportPrefix+strings.TrimSuffix(server, ".")))
+	}
+	now := cache.Now()
+	for _, owner := range owners {
+		c := rc.Peek(owner, dns.TypeSVCB)
+		if c == nil || c.Context != cache.ContextAnswer || c.RRset == nil || now.After(c.Expiration) {
+			missing = true
+			continue
+		}
+		found := false
+		for _, rr := range c.RRset.RRs {
+			if svcb, ok := rr.(*dns.SVCB); ok {
+				recs = append(recs, imrSignalRecord(svcb))
+				found = true
+			}
+		}
+		missing = missing || !found
+	}
+	return hops, recs, missing
+}
+
+// imrSignalRecord is svcb as the report lists it.
+func imrSignalRecord(svcb *dns.SVCB) ImrSignalRecord {
+	rec := ImrSignalRecord{Owner: svcb.Hdr.Name, Priority: svcb.Priority, Target: svcb.Target}
+	for _, kv := range svcb.Value {
+		switch v := kv.(type) {
+		case *dns.SVCBPort:
+			rec.Port = v.Port
+		case *dns.SVCBOots:
+			rec.Oots = v.String()
+		case *dns.SVCBAlpn:
+			rec.Alpn = slices.Clone(v.Alpn)
+		}
+	}
+	return rec
+}
+
+// hasTransportCounts reports whether ts counted anything.
+func hasTransportCounts(ts cache.TransportStats) bool {
+	return len(ts.Attempted)+len(ts.Used)+len(ts.Failed)+len(ts.Redirected) > 0 || ts.Truncated+ts.IgnoredRedirects > 0
 }
 
 // authTransportsRow is the report's row for one instance's counters.
@@ -159,6 +277,9 @@ func authTransportsRow(s cache.AuthServerStats) ImrAuthTransportsRow {
 		row.SignalSource = s.Received.Source
 		row.SignalPorts = transportPortsToStrings(s.Received.Ports)
 		row.SignalTargets = transportTargetsToStrings(s.Received.Targets)
+		for _, hop := range s.Received.Path[min(1, len(s.Received.Path)):] {
+			row.SignalAlias = append(row.SignalAlias, hop.Owner)
+		}
 	}
 	row.IgnoredRedirects = s.IgnoredRedirects
 	for t, c := range s.Redirected {

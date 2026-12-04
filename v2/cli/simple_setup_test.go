@@ -118,9 +118,9 @@ func TestRefusalsPrintCommandsThatExist(t *testing.T) {
 	var refusals []string
 	refusals = append(refusals, updateUsage(cfg, entries, "lead").Error())
 	refusals = append(refusals, updateUsage(cfg, nil, "lead").Error())
-	refusals = append(refusals, accessFileMissing("/etc/tdns/tdns-auth-access.yaml", "tdns-auth",
+	refusals = append(refusals, accessFileMissing("/etc/tdns/tdns-auth-access.yaml", "tdns-auth", "",
 		retryAdd(AddOptions{CliConfig: cfg, DaemonConfig: "/etc/tdns/tdns-auth.yaml"}, "")).Error())
-	refusals = append(refusals, accessFileMissing("/etc/tdns/tdns-imr-access.yaml", "tdns-imr",
+	refusals = append(refusals, accessFileMissing("/etc/tdns/tdns-imr-access.yaml", "tdns-imr", "",
 		retryUpdate(UpdateOptions{CliConfig: cfg, Entry: "imr", Cert: true, DaemonConfig: "/etc/tdns/tdns-imr.yaml"}, "tester")).Error())
 	for _, e := range entries {
 		_, _, err := buildApiClient(e, CliClientConf{Cert: "/nonexistent/c.crt", Key: "/nonexistent/c.key"}, "", "")
@@ -279,7 +279,7 @@ func TestConfigTreesCoverTheServedCommands(t *testing.T) {
 // as pasted (a path with a space in it).
 func TestAccessFileMissingQuotesThePath(t *testing.T) {
 	const path = "/etc/my tdns/tdns-auth-access.yaml"
-	msg := accessFileMissing(path, "tdns-auth", "tdns-ncli config add /etc/tdns/tdns-auth.yaml").Error()
+	msg := accessFileMissing(path, "tdns-auth", "", "tdns-ncli config add /etc/tdns/tdns-auth.yaml").Error()
 	if !strings.Contains(msg, "\n   touch '"+path+"'\nthen run this again:\n") {
 		t.Errorf("refusal:\n%s\nwant the path quoted in the touch line", msg)
 	}

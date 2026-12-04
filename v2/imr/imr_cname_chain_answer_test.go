@@ -122,6 +122,7 @@ func TestCNAMEChainAnswerNegativeEnds(t *testing.T) {
 //	                                 signed; the CNAME's TTL is 60, the TLSA's 300
 //	sub  DNAME tgt; www.tgt A        the server synthesizes www.sub -> www.tgt
 //	lie  DNAME tgt                   the server's CNAME for www.lie says evil
+//	old  DNAME tgt                   the DNAME's RRSIG has expired
 //	s3 also has a DS, as though it were a delegation, for the DS test;
 //	asked for any other type, s3 is NODATA, proved by a signed NSEC
 //
@@ -172,7 +173,9 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 		"www.tgt." + z: "192.0.2.4",
 		"evil." + z:    "192.0.2.66",
 	}
-	dnames := map[string]string{"sub." + z: "tgt." + z, "lie." + z: "tgt." + z}
+	dnames := map[string]string{"sub." + z: "tgt." + z, "lie." + z: "tgt." + z, "old." + z: "tgt." + z}
+	// Signed here, not on the server's goroutine.
+	oldDNAME := s.signAt(t, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour), mustRR(t, "old."+z+" 300 IN DNAME tgt."+z))
 
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
@@ -208,7 +211,11 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 			if dnameOwner == "lie."+z {
 				target = "evil." + z
 			}
-			m.Answer = append(s.sign(t, dname), mustRR(t, q.Name+" 300 IN CNAME "+target))
+			signed := s.sign(t, dname)
+			if dnameOwner == "old."+z {
+				signed = append([]dns.RR{}, oldDNAME...)
+			}
+			m.Answer = append(signed, mustRR(t, q.Name+" 300 IN CNAME "+target))
 		case name == "self."+z:
 			m.Answer = selfSigner.sign(t, mustRR(t, q.Name+" 300 IN CNAME s3."+z))
 		case name == "www."+kid:
@@ -325,7 +332,8 @@ func TestSecureCNAMEChainIsAuthenticated(t *testing.T) {
 	}
 }
 
-// A link whose RRSIG was stripped, in a zone held Secure, fails the answer.
+// A link whose RRSIG was stripped, in a zone held Secure, fails the answer,
+// with EDE 10, RRSIGs Missing (#1219).
 func TestCNAMEChainWithAStrippedLinkIsBogus(t *testing.T) {
 	imr, _ := sigChainImr(t)
 	for _, path := range []string{"fresh", "cached"} {
@@ -334,8 +342,8 @@ func TestCNAMEChainWithAStrippedLinkIsBogus(t *testing.T) {
 			t.Fatalf("%s: rcode %s with %d answer RRs; a stripped link must be SERVFAIL",
 				path, dns.RcodeToString[m.Rcode], len(m.Answer))
 		}
-		if got := edeOf(m); got != edns0.EDEDNSSECBogus {
-			t.Errorf("%s: EDE %d, want %d (DNSSEC Bogus)", path, got, edns0.EDEDNSSECBogus)
+		if got := edeOf(m); got != dns.ExtendedErrorCodeRRSIGsMissing {
+			t.Errorf("%s: EDE %d, want %d (RRSIGs Missing)", path, got, dns.ExtendedErrorCodeRRSIGsMissing)
 		}
 	}
 }
@@ -385,6 +393,26 @@ func TestCNAMEThatContradictsItsDNAMEIsNotFollowed(t *testing.T) {
 		if a, ok := rr.(*dns.A); ok && a.A.Equal(net.ParseIP("192.0.2.66")) {
 			t.Errorf("the answer carries evil's address %v: the server's CNAME was followed", a)
 		}
+	}
+}
+
+// A CNAME synthesized from a DNAME takes the DNAME's verdict and the EDE that
+// says why it is Bogus. old's DNAME carries an RRSIG that has expired: EDE 7,
+// Signature Expired. The chain is judged by the DNAME's own entry, but the
+// link was cached Bogus with no code, and asked for as a CNAME it was served
+// EDE 6, DNSSEC Bogus.
+func TestALinkSynthesizedFromABogusDNAMEKeepsItsEDE(t *testing.T) {
+	imr, _ := sigChainImr(t)
+	qname := "www.old." + sigChainZone
+	if m, _ := askChain(t, imr, qname, dns.TypeA); m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeSignatureExpired {
+		t.Fatalf("%s A: rcode %s, EDE %d; want SERVFAIL, EDE 7", qname, dns.RcodeToString[m.Rcode], edeOf(m))
+	}
+	link := imr.Cache.Peek(qname, dns.TypeCNAME)
+	if link == nil || link.SynthesizedFrom == "" || link.State != cache.ValidationStateBogus || link.EDECode != dns.ExtendedErrorCodeSignatureExpired {
+		t.Errorf("the link at %s is cached as %+v; want it synthesized, bogus, with EDE 7", qname, link)
+	}
+	if m, _ := askChain(t, imr, qname, dns.TypeCNAME); m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeSignatureExpired {
+		t.Errorf("%s CNAME, from the cache: rcode %s, EDE %d; want SERVFAIL, EDE 7", qname, dns.RcodeToString[m.Rcode], edeOf(m))
 	}
 }
 

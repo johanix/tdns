@@ -22,9 +22,10 @@ type dsProofKey struct{}
 //
 //   - None: the verdict referrals always gave, Insecure once a trust anchor key
 //     has been loaded (hasTrustAnchorKey) and Indeterminate before that, as on
-//     main. A DS anchor gets its key only when start-up activation matches it
-//     to its zone's DNSKEY RRset. If that never succeeds, this stays
-//     Indeterminate, failing closed, until a restart.
+//     main. A DS anchor gets its key only when activation matches it to its
+//     zone's DNSKEY RRset. Until that succeeds, this stays Indeterminate,
+//     failing closed; the resolver retries the activation until it does
+//     (#1229).
 //   - Insecure or Indeterminate: nothing below it has a chain of trust either,
 //     and the child takes its state.
 //   - Secure: the parent signs its delegations, so a child without a DS must be
@@ -56,18 +57,21 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 	}
 	var parentName string
 	var parent *Zone
+	var parentState ValidationState
 	for n := child; parent == nil; n = parentOf(n) {
 		if !core.EqualNames(n, child) {
-			if zone, ok := rrcache.ZoneMap.Get(n); ok && rrcache.judgedZone(n, zone) {
-				parentName, parent = n, zone
-				break
+			if zone, ok := rrcache.ZoneMap.Get(n); ok {
+				if state, judged := rrcache.judgedZone(n, zone); judged {
+					parentName, parent, parentState = n, zone, state
+					break
+				}
 			}
 		}
 		if n == "." || rrcache.configuredZone(n) {
 			return legacy, true
 		}
 	}
-	switch state := parent.GetState(); state {
+	switch state := parentState; state {
 	case ValidationStateSecure:
 	case ValidationStateInsecure, ValidationStateIndeterminate:
 		return state, true
@@ -125,23 +129,30 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 }
 
 // judgedZone reports whether zone, the ZoneMap entry for name, decides for the
-// names below it. An entry made before its zone was judged does not. Nor does
-// one held Indeterminate below a zone held Secure: the chain from that zone is
-// there to follow, and a step in it that could not be followed -- a DS question
-// that went unanswered, a key signed by one the parent does not have -- is as
-// easily an attacker's doing as a missing signature. The validator enters a zone
-// as Indeterminate on such a step, and the unsigned data below it was served.
-func (rrcache *RRsetCacheT) judgedZone(name string, zone *Zone) bool {
+// names below it, and the state it decides with. An entry made before its zone
+// was judged does not. Nor does one held Indeterminate below a zone held
+// Secure: the chain from that zone is there to follow, and a step in it that
+// could not be followed -- a DS question that went unanswered, a key signed by
+// one the parent does not have -- is as easily an attacker's doing as a missing
+// signature. The validator enters a zone as Indeterminate on such a step, and
+// the unsigned data below it was served.
+//
+// The state is read once, and the caller decides with the state returned, not
+// with another reading: a Bogus state that lapses in between reads as no state
+// at all (Zone.GetState), and the zone that was chosen for it would then
+// decide with none.
+func (rrcache *RRsetCacheT) judgedZone(name string, zone *Zone) (ValidationState, bool) {
 	if zone == nil {
-		return false
+		return ValidationStateNone, false
 	}
-	switch zone.GetState() {
+	switch state := zone.GetState(); state {
 	case ValidationStateSecure, ValidationStateInsecure, ValidationStateBogus:
-		return true
+		return state, true
 	case ValidationStateIndeterminate:
-		return !rrcache.parentSideSecure(name)
+		return state, !rrcache.parentSideSecure(name)
+	default:
+		return state, false
 	}
-	return false
 }
 
 // cutProof reads what the NSEC or NSEC3 records in sets, from a referral or a

@@ -216,7 +216,7 @@ func applyZonePolicyTransactionalLocked(
 	if newPol.Error != "" {
 		return 0, fmt.Errorf("applyZonePolicyTransactional: DNSSEC policy %q is broken: %s", newName, newPol.Error)
 	}
-	if !zd.Options[OptOnlineSigning] && !zd.Options[OptInlineSigning] {
+	if !zd.signsHere() {
 		return 0, fmt.Errorf("applyZonePolicyTransactional: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 
@@ -296,7 +296,7 @@ func backfillAppliedIfEligible(kdb *KeyDB, zd *ZoneData, intentName string, inte
 	if intentPol == nil || intentName == "" {
 		return false, nil
 	}
-	if !zd.Options[OptOnlineSigning] && !zd.Options[OptInlineSigning] {
+	if !zd.signsHere() {
 		return false, nil
 	}
 	match, err := zoneActiveKeysMatchAlgs(kdb, zd.ZoneName, intentPol)
@@ -441,7 +441,7 @@ func syncZoneDnssecPolicyFromConfigIn(ctx context.Context, zd *ZoneData, kdb *Ke
 	if zd == nil || kdb == nil {
 		return fmt.Errorf("syncZoneDnssecPolicyFromConfig: nil zone or keydb")
 	}
-	if !zd.Options[OptOnlineSigning] && !zd.Options[OptInlineSigning] {
+	if !zd.signsHere() {
 		return nil
 	}
 

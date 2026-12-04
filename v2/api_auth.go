@@ -27,12 +27,19 @@ import (
 type ApiIdentity struct {
 	Name string  // the access-file client, or "local"
 	Role ApiRole // what it may do
-	Via  string  // "local socket" or "certificate"
+	Via  string  // ApiViaSocket or ApiViaCertificate
 }
+
+// How a caller was authenticated (ApiIdentity.Via). Only a certificate
+// names its caller: Name is then an access-file client.
+const (
+	ApiViaSocket      = "local socket"
+	ApiViaCertificate = "certificate"
+)
 
 // Describe is the sentence `ping` answers with.
 func (id ApiIdentity) Describe() string {
-	if id.Via == "local socket" {
+	if id.Via == ApiViaSocket {
 		return fmt.Sprintf("on the local socket (%s)", id.Role)
 	}
 	return fmt.Sprintf("authenticated as %s (%s) by %s", id.Name, id.Role, id.Via)
@@ -146,14 +153,19 @@ var maxPeekBody = 64 << 20
 // unknownCommand matches no entry in the role table, so it needs admin.
 const unknownCommand = "\x00unknown"
 
-// peekCommand returns the request body's Command field and puts the body back
-// for the handler. It decodes with encoding/json into a field named Command,
-// as every handler does, so both read the same value (the same case-insensitive
-// key match, the same last-one-wins on a repeated key). tooLarge says the body
-// is over maxPeekBody; the command is then unknownCommand.
-func peekCommand(r *http.Request) (cmd string, tooLarge bool) {
+// peekCommand returns the request body's Command and SubCommand fields and
+// puts the body back for the handler. It decodes with encoding/json into
+// fields named Command and SubCommand, as the handlers do, so both read the
+// same values (the same case-insensitive key match, the same last-one-wins on
+// a repeated key). tooLarge says the body is over maxPeekBody; the command is
+// then unknownCommand.
+//
+// SubCommand is read raw, so that a body whose subcommand is not a string
+// still decodes: most routes have no SubCommand field and must not be refused
+// over one. A subcommand that is not a string is unknownCommand.
+func peekCommand(r *http.Request) (cmd, sub string, tooLarge bool) {
 	if r.Body == nil || r.Body == http.NoBody {
-		return "", false
+		return "", "", false
 	}
 	buf, err := io.ReadAll(io.LimitReader(r.Body, int64(maxPeekBody)+1))
 	r.Body = struct {
@@ -162,22 +174,31 @@ func peekCommand(r *http.Request) (cmd string, tooLarge bool) {
 	}{io.MultiReader(bytes.NewReader(buf), r.Body), r.Body}
 	switch {
 	case len(buf) > maxPeekBody:
-		return unknownCommand, true
+		return unknownCommand, unknownCommand, true
 	case err != nil:
-		return unknownCommand, false
+		return unknownCommand, unknownCommand, false
 	}
 	if len(bytes.TrimSpace(buf)) == 0 {
-		return "", false
+		return "", "", false
 	}
 	// A body that does not decode as one JSON value is not a commandless
 	// request: a handler's Decoder reads the first value and ignores the
 	// rest, so `{"command":"off"}{}` would run "off" with only the role a
 	// commandless request needs. It needs admin instead.
-	var c struct{ Command string }
-	if json.Unmarshal(buf, &c) != nil {
-		return unknownCommand, false
+	var c struct {
+		Command    string
+		SubCommand json.RawMessage
 	}
-	return c.Command, false
+	if json.Unmarshal(buf, &c) != nil {
+		return unknownCommand, unknownCommand, false
+	}
+	switch raw := bytes.TrimSpace(c.SubCommand); {
+	case len(raw) == 0 || string(raw) == "null":
+		// Absent, or null, which a handler's string field reads as "".
+	case json.Unmarshal(raw, &sub) != nil:
+		sub = unknownCommand
+	}
+	return c.Command, sub, false
 }
 
 // authenticateApiRequest decides who r is. A non-zero status means refuse
@@ -186,7 +207,7 @@ func peekCommand(r *http.Request) (cmd string, tooLarge bool) {
 // access file there are no TLS clients.
 func (conf *Config) authenticateApiRequest(r *http.Request) (ApiIdentity, int, string) {
 	if FromLocalSocket(r.Context()) {
-		return ApiIdentity{Name: "local", Role: RoleAdmin, Via: "local socket"}, 0, ""
+		return ApiIdentity{Name: "local", Role: RoleAdmin, Via: ApiViaSocket}, 0, ""
 	}
 	conf.refreshApiAccess()
 	st := conf.Internal.ApiAccess.load()
@@ -211,7 +232,7 @@ func (conf *Config) authenticateApiRequest(r *http.Request) (ApiIdentity, int, s
 	pin := SPKISHA256(r.TLS.PeerCertificates[0])
 	if c, ok := st.byPin[pin]; ok && !c.Disabled {
 		role, _ := parseNetworkRole(c.Role) // validated when loaded
-		return ApiIdentity{Name: c.Name, Role: role, Via: "certificate"}, 0, ""
+		return ApiIdentity{Name: c.Name, Role: role, Via: ApiViaCertificate}, 0, ""
 	}
 	return ApiIdentity{}, http.StatusForbidden,
 		fmt.Sprintf("Forbidden: the client certificate's pin %s is not an\nenabled client in the daemon's access file", pin)
@@ -225,8 +246,8 @@ func accessFileMissing(path string) string {
 	if name == "" {
 		name = "the daemon"
 	}
-	return fmt.Sprintf("access file %s is missing, so\n%s takes no TLS clients. Create it (empty is fine):\n   touch %s",
-		path, name, shellWord(path))
+	return fmt.Sprintf("access file %s is missing, so\n%s takes no TLS clients. Create it (empty is fine):\n%s",
+		path, name, accessCreateLines(path))
 }
 
 // apiAuthMiddleware authenticates every request on the router it is installed
@@ -258,27 +279,33 @@ func (conf *Config) apiAuthMiddleware() mux.MiddlewareFunc {
 					route = tpl
 				}
 			}
-			cmd, tooLarge := peekCommand(r)
-			need := RequiredApiRole(route, cmd)
+			cmd, sub, tooLarge := peekCommand(r)
+			need := RequiredApiRoleSub(route, cmd, sub)
 			if tooLarge && id.Role < RoleAdmin {
 				lgApi.Info("api request refused: body too large", "client", id.Name, "role", id.Role, "route", route, "limit", maxPeekBody)
 				http.Error(w, fmt.Sprintf("%s: request body is over %d bytes, the most the management API reads to check a request; the daemon's local admin socket has no such limit",
 					route, maxPeekBody), http.StatusRequestEntityTooLarge)
 				return
 			}
+			// The command as the refusal names it: with its subcommand on a
+			// route whose role depends on one ("tsig-mgmt export").
+			what := cmd
+			if hasSubCommandRoles(route) && sub != "" {
+				what = cmd + " " + sub
+			}
 			if id.Role < need {
-				lgApi.Info("api request denied", "client", id.Name, "role", id.Role, "route", route, "command", cmd, "needs", need)
+				lgApi.Info("api request denied", "client", id.Name, "role", id.Role, "route", route, "command", what, "needs", need)
 				if need == RoleAdmin {
-					http.Error(w, fmt.Sprintf("%s %s needs admin, which is available only on the daemon's local admin socket", route, cmd), http.StatusForbidden)
+					http.Error(w, fmt.Sprintf("%s %s needs admin, which is available only on the daemon's local admin socket", route, what), http.StatusForbidden)
 				} else {
-					http.Error(w, fmt.Sprintf("%s %s needs %s; %s is %s", route, cmd, need, id.Name, id.Role), http.StatusForbidden)
+					http.Error(w, fmt.Sprintf("%s %s needs %s; %s is %s", route, what, need, id.Name, id.Role), http.StatusForbidden)
 				}
 				return
 			}
 			if need >= RoleReadWrite {
-				lgApi.Info("api request", "client", id.Name, "role", id.Role, "via", id.Via, "route", route, "command", strings.TrimSpace(cmd))
+				lgApi.Info("api request", "client", id.Name, "role", id.Role, "via", id.Via, "route", route, "command", strings.TrimSpace(what))
 			} else {
-				lgApi.Debug("api request", "client", id.Name, "role", id.Role, "via", id.Via, "route", route, "command", strings.TrimSpace(cmd))
+				lgApi.Debug("api request", "client", id.Name, "role", id.Role, "via", id.Via, "route", route, "command", strings.TrimSpace(what))
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), apiIdentityKey{}, id)))
 		})
@@ -297,6 +324,15 @@ func (conf *Config) initApiAccess() {
 		conf.Internal.ApiAccess = &apiAccessHolder{}
 	}
 	conf.loadAccessPolicy(conf.ApiServer.AccessFile)
+	// Said at start, not first when an operator's client command is
+	// refused: a daemon under a service manager that keeps it out of its
+	// config directory (systemd's ProtectSystem=) cannot write a file there.
+	if path := conf.ApiServer.AccessFile; path != "" {
+		if e := accessWriteCheck(path); e != nil {
+			lgApi.Warn("management API: the daemon cannot write its access file, so tdns-ncli client commands and config add will be refused until it is in a directory the daemon may write",
+				"file", path, "err", e.Error())
+		}
+	}
 }
 
 // AccessFileNotReloaded begins the part of a reload's reply that says the
@@ -318,7 +354,7 @@ func (conf *Config) reloadApiAccess() string {
 	af, err := conf.loadAccessPolicy(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return fmt.Sprintf("\nNo access file, so no TLS clients. To take them:\n   touch %s", shellWord(path))
+		return fmt.Sprintf("\nNo access file, so no TLS clients. To take them:\n%s", accessCreateLines(path))
 	case err != nil:
 		return fmt.Sprintf("\n%s (the running policy is unchanged):\n   %v", AccessFileNotReloaded, err)
 	}

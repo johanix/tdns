@@ -5,7 +5,9 @@ package cache
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"time"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -27,28 +29,47 @@ import (
 // parent side is asked for the DS at each name from the secure zone down to the
 // owner (delegationEvidence), and a proven insecure delegation on the way makes
 // the data Insecure.
-func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.RRset) ValidationState {
+//
+// Bogus comes with why: RRSIGs Missing (RFC 8914) for data stripped of its
+// signatures below a zone held Secure (#1219), DNSSEC Bogus for data in a
+// zone held Bogus. A zone is held Bogus for BogusTTL at most, and for a DS
+// entry read from the cache no longer than that entry lives (Zone.GetState,
+// dsBogusDeadline); then closestKnownZone passes over it, and its data is
+// judged from the zone above, the DS asked for again -- a DS removed since
+// makes it Insecure.
+func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.RRset) (ValidationState, bogusReason) {
 	// A DS is the parent's data: its zone is the one holding the owner's parent.
 	name := dns.Fqdn(rrset.Name)
 	if rrset.RRtype == dns.TypeDS {
 		name = parentOf(name)
 	}
-	zoneName, zone := rrcache.closestKnownZone(name)
+	what := rrset.Name + " " + dns.TypeToString[rrset.RRtype]
+	zoneName, zone, zstate := rrcache.closestKnownZone(name)
 	if zone == nil {
 		// No zone found - return indeterminate without flagging an error
 		// This can happen during priming before zone state is established
 		if rrcache.Verbose {
 			rrcache.Logger.Printf("ValidateRRset: no zone found for %s %s; returning indeterminate", rrset.Name, dns.TypeToString[rrset.RRtype])
 		}
-		return ValidationStateIndeterminate
+		return ValidationStateIndeterminate, bogusReason{}
 	}
 	// closestKnownZone passes over entries that do not decide (judgedZone), so
-	// the state is a verdict, and any verdict but Secure is the data's too: a
-	// zone held Bogus serves nothing, signed or not.
-	if state := zone.GetState(); state != ValidationStateSecure {
-		return state
+	// the state it chose the zone by is a verdict, and any verdict but Secure
+	// is the data's too: a zone held Bogus serves nothing, signed or not. The
+	// zone's state is not read again: a Bogus state that lapsed since read as
+	// none, and the data was served with no verdict at all.
+	switch state := zstate; state {
+	case ValidationStateSecure:
+	case ValidationStateBogus:
+		return state, bogusf(dns.ExtendedErrorCodeDNSBogus, "%s is in %s, which is bogus", what, zoneName)
+	default:
+		return state, bogusReason{}
 	}
-	return rrcache.belowSecureZone(ctx, zoneName, name, rrset.Name+" "+dns.TypeToString[rrset.RRtype])
+	state := rrcache.belowSecureZone(ctx, zoneName, name, what)
+	if state != ValidationStateBogus {
+		return state, bogusReason{}
+	}
+	return state, bogusf(dns.ExtendedErrorCodeRRSIGsMissing, "no RRSIG over %s, at or below the signed zone %s", what, zoneName)
 }
 
 // unsignedDenialState is the verdict for a denial from zone, its SOA owner, whose
@@ -63,31 +84,62 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 //
 // A denial is data from zone, and is judged as unsigned data is: below the
 // closest zone held Secure it is Bogus unless the parent side proves an insecure
-// delegation on the way down to zone (belowSecureZone). Outside a zone held
-// Secure it is Insecure, as it always was.
+// delegation on the way down to zone (belowSecureZone). In a zone held Bogus it
+// is Bogus, DNSSEC Bogus, as unsigned data there is (unsignedRRsetState). Only
+// that verdict comes with its reason; the caller says why a denial below a zone
+// held Secure is Bogus. It was Insecure, and a stripped NXDOMAIN or NODATA from
+// a zone whose DS had failed was served while its data was SERVFAIL. Outside a
+// zone held Secure or Bogus it is Insecure, as it always was.
 //
 // A denial of the DS at zone's own apex is the child speaking for its parent's
 // data, and is judged from the zone above, as an unsigned DS is. That also keeps
 // the DS questions asked for a DS denial strictly above the name denied, so the
 // denials those questions draw cannot lead back to it.
-// UnsignedDenialState is unsignedDenialState for the resolver: the verdict for a
-// denial from zone that carries nothing to validate. The resolver uses it for a
-// negative answer without an SOA, whose zone is known only from the servers
-// that sent it.
-func (rrcache *RRsetCacheT) UnsignedDenialState(ctx context.Context, zone, qname string, qtype uint16) ValidationState {
-	return rrcache.unsignedDenialState(ctx, zone, dns.CanonicalName(qname), qtype)
+// UnsignedDenialVerdict is unsignedDenialVerdict for the resolver: the verdict
+// for a denial from zone, with rcode, that carries nothing to validate. The
+// resolver uses it for a negative answer without an SOA, whose zone is known
+// only from the servers that sent it. A Bogus one says why, for the SERVFAIL
+// the resolver answers when no server sends a denial it can take. It came
+// without, and that SERVFAIL carried no EDE.
+func (rrcache *RRsetCacheT) UnsignedDenialVerdict(ctx context.Context, zone, qname string, qtype uint16, rcode uint8) DenialVerdict {
+	return rrcache.unsignedDenialVerdict(ctx, dns.CanonicalName(zone), dns.CanonicalName(qname), qtype, rcode)
 }
 
-func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname string, qtype uint16) ValidationState {
+// unsignedDenialVerdict is the verdict for a denial of qname and qtype, with
+// rcode, from zone that has no signatures (unsignedDenialState), as
+// ValidateDenial gives it: a Bogus one says why, DNSSEC Bogus from a zone held
+// Bogus, and RRSIGs Missing from one at or below a zone held Secure.
+func (rrcache *RRsetCacheT) unsignedDenialVerdict(ctx context.Context, zone, qname string, qtype uint16, rcode uint8) DenialVerdict {
+	state, why := rrcache.unsignedDenialState(ctx, zone, qname, qtype)
+	v := DenialVerdict{State: state, Rcode: rcode, EDECode: why.code, EDEText: why.text}
+	if v.State == ValidationStateBogus && v.EDECode == 0 {
+		v.EDECode = dns.ExtendedErrorCodeRRSIGsMissing
+		v.EDEText = fmt.Sprintf("no RRSIG over the denial of %s %s from %s, at or below a signed zone", qname, dns.TypeToString[qtype], zone)
+	}
+	return v
+}
+
+func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname string, qtype uint16) (ValidationState, bogusReason) {
 	name := dns.Fqdn(zone)
 	if qtype == dns.TypeDS && core.EqualNames(name, qname) {
 		name = parentOf(name)
 	}
-	zoneName, z := rrcache.closestKnownZone(name)
-	if z == nil || z.GetState() != ValidationStateSecure {
-		return ValidationStateInsecure
+	what := "the denial of " + qname + " " + dns.TypeToString[qtype]
+	// As in unsignedRRsetState, the state closestKnownZone chose the zone by
+	// decides. Read again, a Bogus state that lapsed in between read as none,
+	// and the denial was Insecure without the zone above asked.
+	zoneName, z, zstate := rrcache.closestKnownZone(name)
+	if z == nil {
+		return ValidationStateInsecure, bogusReason{}
 	}
-	return rrcache.belowSecureZone(ctx, zoneName, name, "the denial of "+qname+" "+dns.TypeToString[qtype])
+	switch zstate {
+	case ValidationStateSecure:
+	case ValidationStateBogus:
+		return ValidationStateBogus, bogusf(dns.ExtendedErrorCodeDNSBogus, "%s is in %s, which is bogus", what, zoneName)
+	default:
+		return ValidationStateInsecure, bogusReason{}
+	}
+	return rrcache.belowSecureZone(ctx, zoneName, name, what), bogusReason{}
 }
 
 // belowSecureZone is the verdict for unsigned data at name, in or below the zone
@@ -131,20 +183,31 @@ func (rrcache *RRsetCacheT) belowSecureZone(ctx context.Context, zoneName, name,
 }
 
 // closestKnownZone is the ZoneMap entry at name or nearest above it that decides
-// for the names below it (judgedZone), the root included. The root used to be
-// passed over, and unsigned data that no zone below it claimed -- the root's
-// own, or a name under a TLD not met yet -- was Indeterminate and served, even
-// with the root held Secure under its trust anchor.
-func (rrcache *RRsetCacheT) closestKnownZone(name string) (string, *Zone) {
+// for the names below it (judgedZone), the root included, and the state it
+// decides with: the one reading of the zone's state that chose it, which the
+// caller decides with. The root used to be passed over, and unsigned data that
+// no zone below it claimed -- the root's own, or a name under a TLD not met yet
+// -- was Indeterminate and served, even with the root held Secure under its
+// trust anchor.
+func (rrcache *RRsetCacheT) closestKnownZone(name string) (string, *Zone, ValidationState) {
 	for n := dns.Fqdn(name); ; n = parentOf(n) {
-		if zone, ok := rrcache.ZoneMap.Get(n); ok && rrcache.judgedZone(n, zone) {
-			return n, zone
+		if zone, ok := rrcache.ZoneMap.Get(n); ok {
+			if state, judged := rrcache.judgedZone(n, zone); judged {
+				if testHookZoneChosen != nil {
+					testHookZoneChosen(n, zone)
+				}
+				return n, zone, state
+			}
 		}
 		if n == "." {
-			return "", nil
+			return "", nil, ValidationStateNone
 		}
 	}
 }
+
+// testHookZoneChosen, when set, runs in closestKnownZone once it has chosen
+// zone, the entry for name, by its state: where a test lets that state lapse.
+var testHookZoneChosen func(name string, zone *Zone)
 
 // proofNames lists, top down, the names whose DS decides whether unsigned data
 // at name is legitimate below the secure zone zoneName: every name below the
@@ -176,6 +239,27 @@ func (rrcache *RRsetCacheT) SetZoneState(name string, state ValidationState) {
 		}
 		zone := &Zone{ZoneName: name}
 		zone.SetState(state)
+		if rrcache.ZoneMap.SetIfAbsent(name, zone) {
+			return
+		}
+	}
+}
+
+// holdZoneBogus is SetZoneState for a Bogus state held for BogusTTL, or
+// until dsExpires, in data time, when that is sooner (Zone.holdBogus). A
+// zone it does not know is not entered for a deadline that has passed: the
+// hold holds nothing, and the entry was left with no state.
+func (rrcache *RRsetCacheT) holdZoneBogus(name string, dsExpires time.Time) {
+	for {
+		if zone, ok := rrcache.ZoneMap.Get(name); ok {
+			zone.holdBogus(dsExpires)
+			return
+		}
+		if !dsExpires.IsZero() && Until(dsExpires) <= 0 {
+			return
+		}
+		zone := &Zone{ZoneName: name}
+		zone.holdBogus(dsExpires)
 		if rrcache.ZoneMap.SetIfAbsent(name, zone) {
 			return
 		}

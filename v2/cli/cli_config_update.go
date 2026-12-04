@@ -222,7 +222,7 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	case !running:
 		return nil, fmt.Errorf("the daemon of %s is not running: its\nlocal admin socket %s does not answer.\nconfig update needs it running; nothing was written", info.ConfigFile, info.Socket)
 	}
-	if err := daemonReady(info, list, tcpURL, o.Cert, retryUpdate(o, o.ClientName)); err != nil {
+	if err := daemonReady(info, list, tcpURL, o.Cert, ncliFor(o.CliConfig), retryUpdate(o, o.ClientName)); err != nil {
 		return nil, err
 	}
 

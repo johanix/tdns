@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -131,6 +132,23 @@ func ValidateAccessFile(af *AccessFile) error {
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// CheckAccessClientName checks a client name as an access file and an API
+// owner ("cert:<name>") spell it: not empty, and no white space or control
+// characters, since names are typed on command lines and printed in columns.
+// ValidateAccessFile asks only for a name: a file written by hand before
+// this rule must keep loading.
+func CheckAccessClientName(name string) error {
+	if name == "" {
+		return errors.New("the client name is empty")
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("client name %q has white space or a control character", name)
+		}
 	}
 	return nil
 }
@@ -274,6 +292,38 @@ func userName(uid int) string {
 		return u.Username
 	}
 	return strconv.Itoa(uid)
+}
+
+// groupName is gid's group name, or the number when it has none.
+func groupName(gid int) string {
+	if g, err := user.LookupGroupId(strconv.Itoa(gid)); err == nil && g.Name != "" {
+		return g.Name
+	}
+	return strconv.Itoa(gid)
+}
+
+// daemonOwner is the owner and group, as chown takes them ("tdns:tdns"), an
+// access file needs for this daemon to write it when the daemon is not
+// root: a write keeps the file's owner and group, and only root may give a
+// file away. "" for a daemon running as root, which may keep any owner, and
+// where the platform has no owners.
+func daemonOwner() string {
+	uid := os.Geteuid()
+	if uid <= 0 {
+		return ""
+	}
+	return userName(uid) + ":" + groupName(os.Getegid())
+}
+
+// accessCreateLines are the commands that create the access file at path
+// for this daemon, indented for a hint: touch, and for a daemon that is not
+// root the chown that lets it write the file root created.
+func accessCreateLines(path string) string {
+	lines := "   touch " + shellWord(path)
+	if owner := daemonOwner(); owner != "" {
+		lines += "\n   chown " + shellWord(owner) + " " + shellWord(path)
+	}
+	return lines
 }
 
 // validateAccessSettings checks apiserver.access-file: an explicit path

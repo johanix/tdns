@@ -1111,14 +1111,14 @@ func PrintCacheItem(item core.Tuple[string, cache.CachedRRset], suffix string) {
 		return
 	}
 
-	// Evict expired entries on-the-fly to keep dump output consistent with effective cache state
-	if !item.Val.Expiration.IsZero() && item.Val.Expiration.Before(time.Now()) {
+	// An expired entry is dropped and not shown, so the dump shows the
+	// cache's effective state. Get drops it as a read does: for an NS RRset
+	// it removes the zone's server map too, keeping a stub's, and counts the
+	// servers that map listed toward the auth-server slots' next sweep.
+	// Expiration is data time, so it is compared with cache.Now.
+	if !item.Val.Expiration.IsZero() && item.Val.Expiration.Before(cache.Now()) {
 		if Conf.Internal.RRsetCache != nil {
-			Conf.Internal.RRsetCache.RRsets.Remove(item.Key)
-			// If the expired RRset is NS, also remove its ServerMap entry, mirroring Get()
-			if uint16(tmp) == dns.TypeNS {
-				Conf.Internal.RRsetCache.ServerMap.Remove(parts[0])
-			}
+			Conf.Internal.RRsetCache.Get(parts[0], uint16(tmp))
 		}
 		return
 	}

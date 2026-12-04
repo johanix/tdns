@@ -15,7 +15,6 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
-	"github.com/miekg/dns"
 )
 
 // AddressBackoff tracks backoff state for a single (address, transport) tuple.
@@ -24,6 +23,13 @@ type AddressBackoff struct {
 	NextTry      time.Time // When this address can be tried again
 	FailureCount uint8     // Number of consecutive failures (1 = first failure, 2+ = second+ failure)
 	LastError    string    // Last error message (stored when debug mode is enabled)
+	// lame is whether the backoff holds the address back as lame or broken
+	// (RcodeIsLame) rather than on the ordinary failure schedule. A lame
+	// address is not probed while it is in backoff (claimProbe).
+	lame bool
+	// probeUntil is when the last probe of the address while it is in
+	// backoff (ClaimEndpointBackoffProbe) stops holding the next one back.
+	probeUntil time.Time
 }
 
 // AddrXport keys backoff state by both address and transport. A timeout on
@@ -104,6 +110,18 @@ type AuthServer struct {
 	// RTT estimates (guarded by mu). Used by prioritizeServers to prefer
 	// faster (address, transport) tuples.
 	RTTEstimates map[AddrXport]*RTTEstimate
+	// lastUse is when GetOrCreateAuthServer last handed the instance out,
+	// on the cache's use clock: what the auth-server slots evict by.
+	lastUse atomic.Uint64
+	// handedOut is the same moment as elapsed time since authServerEpoch,
+	// in nanoseconds: an instance handed out within the auth-server hold is
+	// not evicted (authserver_slots.go).
+	handedOut atomic.Int64
+	// foldedInto is set, under mu, when the instance is evicted from
+	// AuthServerMap: its counters were folded into that holder of the
+	// evicted instances' counts, and whatever a query still holding the
+	// instance counts afterwards goes there too (retire).
+	foldedInto *AuthServer
 }
 
 // NewAuthServer creates a new AuthServer instance with default values.
@@ -537,6 +555,10 @@ func (as *AuthServer) IncrementTransportCounter(t core.Transport) {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementTransportCounter(t)
+		return
+	}
 	if as.TransportCounters == nil {
 		as.TransportCounters = make(map[core.Transport]uint64)
 	}
@@ -558,6 +580,10 @@ func (as *AuthServer) IncrementUsedCounter(t core.Transport, class TrafficClass)
 	now := time.Now()
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementUsedCounter(t, class)
+		return
+	}
 	if as.UsedCounters == nil {
 		as.UsedCounters = make(map[core.Transport]uint64)
 		as.LastUsed = make(map[core.Transport]time.Time)
@@ -579,6 +605,10 @@ func (as *AuthServer) IncrementFailedCounter(t core.Transport) {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementFailedCounter(t)
+		return
+	}
 	if as.FailedCounters == nil {
 		as.FailedCounters = make(map[core.Transport]uint64)
 	}
@@ -593,6 +623,10 @@ func (as *AuthServer) IncrementTruncated() {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementTruncated()
+		return
+	}
 	as.TruncatedCount++
 }
 
@@ -644,14 +678,18 @@ func (as *AuthServer) SnapshotTransportStats() TransportStats {
 // clears the counters in the same step, so that no query counted between the
 // two is lost: it lands either in this snapshot or in the next period.
 func (as *AuthServer) TakeTransportStats() TransportStats {
-	var ts TransportStats
 	if as == nil {
-		return ts
+		return TransportStats{}
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	return as.takeTransportStatsLocked()
+}
+
+// takeTransportStatsLocked is TakeTransportStats for a caller holding mu.
+func (as *AuthServer) takeTransportStatsLocked() TransportStats {
 	// The maps are handed over, not copied: the counters start again from nil.
-	ts = TransportStats{
+	ts := TransportStats{
 		Attempted:   as.TransportCounters,
 		Used:        as.UsedCounters,
 		UsedByClass: as.UsedByClass,
@@ -806,6 +844,7 @@ func (as *AuthServer) RecordEndpointAddrFailure(addr string, port uint16, t core
 	}
 	backoff.NextTry = time.Now().Add(categorizeError(err, backoff))
 	backoff.LastError = errMsg
+	backoff.lame = false
 	if backoff.FailureCount < 255 {
 		backoff.FailureCount++
 	}
@@ -828,14 +867,37 @@ func (as *AuthServer) RecordEndpointAddrFailureForRcode(addr string, port uint16
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	as.recordEndpointRcode(AddrXport{Addr: addr, Port: port, Transport: t}, rcode)
+}
+
+// ReplaceEndpointAddrBackoffForRcode replaces the backoff of addr at port over
+// t with rcode's, as RecordEndpointAddrSuccess and then
+// RecordEndpointAddrFailureForRcode would, but in one critical section: no
+// query comes in between to find the endpoint held back by neither. The
+// failures booked before it are forgotten, as the server has answered.
+// Thread-safe.
+func (as *AuthServer) ReplaceEndpointAddrBackoffForRcode(addr string, port uint16, t core.Transport, rcode uint8) {
+	if as == nil {
+		return
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	key := AddrXport{Addr: addr, Port: port, Transport: t}
+	delete(as.AddressBackoffs, key)
+	as.recordEndpointRcode(key, rcode)
+}
+
+// recordEndpointRcode is RecordEndpointAddrFailureForRcode for key, with
+// as.mu held.
+func (as *AuthServer) recordEndpointRcode(key AddrXport, rcode uint8) {
 	if as.AddressBackoffs == nil {
 		as.AddressBackoffs = make(map[AddrXport]*AddressBackoff)
 	}
-	key := AddrXport{Addr: addr, Port: port, Transport: t}
 	backoff, exists := as.AddressBackoffs[key]
 
+	lame := RcodeIsLame(rcode, false)
 	var backoffDuration time.Duration
-	if rcode == dns.RcodeNotImplemented {
+	if lame {
 		backoffDuration = applyJitter(GetBackoffPolicy().LameDelegation)
 	} else {
 		var count uint8
@@ -854,10 +916,12 @@ func (as *AuthServer) RecordEndpointAddrFailureForRcode(addr string, port uint16
 			NextTry:      time.Now().Add(backoffDuration),
 			FailureCount: 1,
 			LastError:    errMsg,
+			lame:         lame,
 		}
 		return
 	}
 	backoff.NextTry = time.Now().Add(backoffDuration)
+	backoff.lame = lame
 	if as.Debug {
 		backoff.LastError = errMsg
 	}

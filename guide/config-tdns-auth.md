@@ -133,6 +133,12 @@ To take TLS clients, create the file once; empty is fine:
 touch /etc/tdns/tdns-auth-access.yaml
 ```
 
+The daemon writes the file by writing a new one beside it and renaming it,
+so it must be able to write the file's directory. A daemon that runs as a
+user of its own under systemd cannot write `/etc/tdns`, and should not:
+put its access file in its state directory, and give the file to the
+daemon's user. See [Running a tdns daemon under systemd](systemd.md).
+
 No reload is needed: every TCP request checks the file (a `stat`), and a
 file created, edited or removed since the last load is loaded again, so it
 is in force at the next request. Neither the daemon nor tdns-ncli ever
@@ -164,13 +170,25 @@ clients:
   including reading or changing stored key material, the truststore,
   credentials and `stop`, and **exists only on the local socket**. An access
   file entry with `role: admin` is refused.
+- One exception to "key material is admin": **read-write** may list, add and
+  delete TSIG keys (`keystore tsig list`, `add`, `delete`), so that a
+  provisioning application can manage its customers' keys. A key it adds is
+  owned by its certificate (`cert:<name>`), and it may delete only keys it
+  owns. It may not overwrite a key (`add --force`) or name a key's owner
+  (`add --owner`), and `delete` also refuses a key from the config file or one
+  that a zone still uses. An operator hands an existing key to a client with
+  `keystore tsig setowner --name <key> --owner cert:<name>` on the local
+  socket. Every other keystore command, and every SIG(0) and DNSSEC one, stays
+  admin.
 - Anything the daemon does not know a role for needs admin. The role of every
   command is in `v2/api_roles.go`.
 - The file must be owned by the daemon's user (or root) and not be writable
   by group or others: whoever can write it can grant themselves access. The
   daemon refuses one that is, with the `chmod` or `chown` that fixes it.
   `touch` under umask 022 makes 0644, which passes: pins and roles are not
-  secrets.
+  secrets. A daemon that is not root loads a file of root's, but cannot
+  write it: a write keeps the file's owner and group, and only root may give
+  a file away. Give it the daemon's user and group (`chown tdns:tdns`).
 - A file that is there but cannot be used at start-up leaves DNS and the
   socket running and closes the TCP API (503) until it is fixed. A file that
   does not load at a reload leaves the running policy as it was.

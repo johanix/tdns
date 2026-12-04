@@ -16,7 +16,6 @@ import (
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
-	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -49,9 +48,15 @@ func newZoneSigner(t *testing.T, zone string) *zoneSigner {
 // sign returns rrs followed by their RRSIG.
 func (s *zoneSigner) sign(t *testing.T, rrs ...dns.RR) []dns.RR {
 	t.Helper()
+	return s.signAt(t, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), rrs...)
+}
+
+// signAt returns rrs followed by their RRSIG, valid from inception to
+// expiration.
+func (s *zoneSigner) signAt(t *testing.T, inception, expiration time.Time, rrs ...dns.RR) []dns.RR {
+	t.Helper()
 	sig := &dns.RRSIG{Hdr: dns.RR_Header{Ttl: rrs[0].Header().Ttl}, Algorithm: dns.ED25519, KeyTag: s.key.KeyTag(), SignerName: s.zone,
-		Inception:  uint32(time.Now().Add(-time.Hour).Unix()),
-		Expiration: uint32(time.Now().Add(time.Hour).Unix())}
+		Inception: uint32(inception.Unix()), Expiration: uint32(expiration.Unix())}
 	if err := sig.Sign(s.priv, rrs); err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +165,8 @@ func askResponder(t *testing.T, imr *Imr, qname string, q verdictQuery) *dns.Msg
 // THE DEFECT. The RRSIGs of an answer from a zone the resolver holds as Secure
 // were stripped on the way, and the answer validated Insecure -- so it went to
 // the client as NOERROR, fresh and from the cache, where it must be SERVFAIL.
-// A client that does not validate for itself took the attacker's data.
+// A client that does not validate for itself took the attacker's data. The
+// SERVFAIL carries EDE 10, RRSIGs Missing (#1219).
 func TestAStrippedAnswerFromASecureZoneIsNotServed(t *testing.T) {
 	for name, q := range map[string]verdictQuery{"DO": {do: true}, "no DO": {}} {
 		t.Run(name, func(t *testing.T) {
@@ -171,11 +177,34 @@ func TestAStrippedAnswerFromASecureZoneIsNotServed(t *testing.T) {
 					t.Fatalf("%s: rcode %s with %d answer RRs; a stripped answer from a secure zone must be SERVFAIL",
 						path, dns.RcodeToString[m.Rcode], len(m.Answer))
 				}
-				if got := edeOf(m); got != edns0.EDEDNSSECBogus {
-					t.Errorf("%s: EDE %d, want %d (DNSSEC Bogus)", path, got, edns0.EDEDNSSECBogus)
+				if got := edeOf(m); got != dns.ExtendedErrorCodeRRSIGsMissing {
+					t.Errorf("%s: EDE %d, want %d (RRSIGs Missing)", path, got, dns.ExtendedErrorCodeRRSIGsMissing)
 				}
 			}
 		})
+	}
+}
+
+// A glue address revalidated from a zone held Secure, its RRSIG stripped, is
+// cached Bogus with the EDE that says why, RRSIGs Missing, as the lookup
+// before it caches it (#1219). revalidateGlueRR stored the verdict without
+// the EDE, and a query for the address from the cache got EDE 6.
+func TestRevalidatedStrippedGlueKeepsItsEDE(t *testing.T) {
+	imr := strippingImr(t)
+	servers, ok := imr.Cache.ServerMap.Get(strippedZone)
+	if !ok || servers["ns."+strippedZone] == nil {
+		t.Fatalf("test setup: no stub server for %s", strippedZone)
+	}
+	imr.revalidateGlueRR(context.Background(), strippedZone, strippedWWW, dns.TypeA, servers["ns."+strippedZone], true)
+
+	e := imr.Cache.Peek(strippedWWW, dns.TypeA)
+	if e == nil || e.State != cache.ValidationStateBogus || e.EDECode != dns.ExtendedErrorCodeRRSIGsMissing {
+		t.Fatalf("after revalidateGlueRR: %+v; want Bogus with EDE %d (RRSIGs Missing)", e, dns.ExtendedErrorCodeRRSIGsMissing)
+	}
+	m := askResponder(t, imr, strippedWWW, verdictQuery{do: true})
+	if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeRRSIGsMissing {
+		t.Errorf("from the cache: %s with EDE %d, want SERVFAIL with EDE %d (RRSIGs Missing)",
+			dns.RcodeToString[m.Rcode], edeOf(m), dns.ExtendedErrorCodeRRSIGsMissing)
 	}
 }
 

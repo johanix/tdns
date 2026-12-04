@@ -762,6 +762,24 @@ func TestClientCommandsCallTheDaemon(t *testing.T) {
 	if err := runAccess("auth", cfg, tdns.AccessPost{Command: "add", Name: "anna"}); err == nil || err.Error() != d.reply.ErrorMsg {
 		t.Errorf("refusal: %v, want the daemon's words", err)
 	}
+	// A daemon that cannot write its access file: its words, then the
+	// reload when the fix moves the file, and this command again.
+	problem := "the daemon (user tdns) cannot write its access file: it\ncannot create a file in /etc/tdns (read-only file system)."
+	d.mu.Lock()
+	d.reply = tdns.AccessResponse{Error: true, ErrorMsg: problem, WriteProblem: problem, WriteReload: true, ConfigFile: cfg}
+	d.mu.Unlock()
+	reload := ncliForThisRun() + " auth config reload --daemon-config " + cfg
+	if err := runAccess("auth", cfg, tdns.AccessPost{Command: "add", Name: "anna"}); err == nil ||
+		!strings.HasPrefix(unwrapCommands(err.Error()), problem+"\nthen reload the daemon's config and run this again:\n   "+reload+"\n   ") {
+		t.Errorf("write refused: %v, want the problem, the reload and the command", err)
+	}
+	d.mu.Lock()
+	d.reply.WriteReload = false
+	d.mu.Unlock()
+	if err := runAccess("auth", cfg, tdns.AccessPost{Command: "add", Name: "anna"}); err == nil ||
+		!strings.HasPrefix(err.Error(), problem+"\nthen run this again:\n   ") {
+		t.Errorf("write refused, no reload: %v", err)
+	}
 	if resp, err := configAtDaemon("auth", cfg, tdns.ConfigPost{Command: "reload"}); err != nil || resp.Msg != "Config reloaded." {
 		t.Errorf("config reload --daemon-config: %+v %v", resp, err)
 	}

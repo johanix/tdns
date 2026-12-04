@@ -401,7 +401,7 @@ func TestPeekCommandMalformedBody(t *testing.T) {
 		{`{}`, ""},
 	} {
 		r := httptest.NewRequest(http.MethodPost, "/api/v1/scanner/poll", strings.NewReader(tc.body))
-		if got, _ := peekCommand(r); got != tc.want {
+		if got, _, _ := peekCommand(r); got != tc.want {
 			t.Errorf("peekCommand(%q) = %q, want %q", tc.body, got, tc.want)
 		}
 	}

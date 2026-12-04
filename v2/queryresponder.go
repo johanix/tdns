@@ -179,7 +179,7 @@ func (zd *ZoneData) signRRsetForZone(rrset core.RRset, name string, msgoptions *
 	// DO answer from an unsigned zone served without one a SERVFAIL, the
 	// opposite of QueryResponder's "responding without DNSSEC". A missing
 	// KeyDB is an error only for a zone that must be signed.
-	if !zd.Options[OptOnlineSigning] && !zd.Options[OptInlineSigning] {
+	if !zd.signsHere() {
 		return rrset, nil
 	}
 	if kdb == nil {
@@ -317,8 +317,9 @@ func (zd *ZoneData) answerDS(m *dns.Msg, w dns.ResponseWriter, qname string, pzd
 	}
 
 	// Switch to the parent-side zone: pin ITS snapshot, apex, and signer. A
-	// snapshot gone since servesQueries looked has no apex either.
-	psnap := pzd.publishedSnapshot()
+	// snapshot gone, or replaced by one not servable, since servesQueries
+	// looked has no apex either.
+	psnap := pzd.servableSnapshot()
 	papex := getOwnerFrom(psnap, pzd.ZoneName)
 	if papex == nil {
 		lgHandler.Error("DS query: parent-side zone snapshot missing apex",
@@ -437,9 +438,9 @@ func (zd *ZoneData) answerDS(m *dns.Msg, w dns.ResponseWriter, qname string, pzd
 func (zd *ZoneData) sendChildApexDSNodata(m *dns.Msg, w dns.ResponseWriter, qname string,
 	msgoptions *edns0.MsgOptions, kdb *KeyDB) error {
 
-	snap := zd.publishedSnapshot()
+	snap := zd.servableSnapshot()
 	if snap == nil {
-		lgHandler.Error("DS query at apex: no published snapshot", "zone", zd.ZoneName)
+		lgHandler.Error("DS query at apex: no servable snapshot", "zone", zd.ZoneName)
 		m.MsgHdr.Rcode = dns.RcodeServerFailure
 		w.WriteMsg(m)
 		return nil
@@ -890,7 +891,10 @@ func (zd *ZoneData) collectSignalRRsets(snap *zoneSnapshot) []core.RRset {
 // not its to serve, so nothing is read there (as for a CNAME target,
 // handleCNAMEChain). Another zone is read only while it answers queries
 // (servesQueries): a withheld or failed home keeps its snapshot, but answers
-// SERVFAIL itself, and its signal is not handed out for it. Failing that,
+// SERVFAIL itself, and its signal is not handed out for it. What is read is
+// its servableSnapshot, one load that checks and pins, as servesQueries'
+// own look at the snapshot is a moment earlier and a publish can land
+// between the two (#1108). Failing that,
 // the per-snapshot fallback beside the snapshot, which the SVCB start-up
 // pass no longer fills (a server writes signals only into its own zones,
 // rule 2).
@@ -905,7 +909,7 @@ func (zd *ZoneData) lookupSignalRRsets(snap *zoneSnapshot, name string) []core.R
 	if zd.isHomeOf(name) {
 		read(zd, snap)
 	} else if home := FindZone(name); home != nil && home.servesQueries() {
-		read(home, home.publishedSnapshot())
+		read(home, home.servableSnapshot())
 	}
 	if len(rrs) > 0 {
 		return rrs
@@ -1069,8 +1073,15 @@ func (zd *ZoneData) handleCNAMEChain(m *dns.Msg, w dns.ResponseWriter, qname, or
 			break
 		}
 
-		// Pin the target zone's snapshot for the cut check and the read.
-		tgtSnap := tgtZone.publishedSnapshot()
+		// Pin the target zone's snapshot for the cut check and the read. A
+		// target zone that signs its own content and holds nothing signed has
+		// nothing to answer from: the chain stops, with the CNAME only, as it
+		// does for a target outside our authority (#1108).
+		tgtSnap := tgtZone.servableSnapshot()
+		if tgtSnap == nil {
+			lgHandler.Debug("CNAME target zone has no servable snapshot", "target", tgt, "zone", tgtZone.ZoneName)
+			break
+		}
 
 		// A target at or below a zone cut in the target zone is the child's to
 		// answer for: all the target zone holds there is glue and occluded
@@ -1251,9 +1262,12 @@ func (zd *ZoneData) QueryResponder(ctx context.Context, w dns.ResponseWriter, r 
 
 	// Pin ONE snapshot for the whole response so the answer, authority SOA, NS,
 	// and glue all come from the same serial — no intra-response tearing (C1).
-	snap := zd.publishedSnapshot()
+	// A snapshot a zone that signs its own content has not signed is not one to
+	// answer from, whatever the DO bit says (#1108): it is checked HERE, on the
+	// snapshot that answers, and not only by the handler's earlier look.
+	snap := zd.servableSnapshot()
 	if snap == nil {
-		lgHandler.Error("no published snapshot; serving SERVFAIL", "zone", zd.ZoneName)
+		lgHandler.Error("no servable snapshot; serving SERVFAIL", "zone", zd.ZoneName)
 		m.MsgHdr.Rcode = dns.RcodeServerFailure
 		w.WriteMsg(m)
 		return nil

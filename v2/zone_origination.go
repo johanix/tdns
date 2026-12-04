@@ -52,7 +52,7 @@ func zoneMayOriginateContent(zd *ZoneData) bool {
 	if !originationRuleAppTypes[Globals.App.Type] {
 		return true
 	}
-	return zd.ZoneType == Primary || zd.Options[OptInlineSigning]
+	return zd.ZoneType == Primary || zd.Option(OptInlineSigning)
 }
 
 // agentZoneMayOriginateContent is the rule for tdns-agent. A primary or an
@@ -73,11 +73,12 @@ func zoneMayOriginateContent(zd *ZoneData) bool {
 // A childsync-proxy zone is one of these too, although it carries childsync
 // (implied) and allow-child-updates: see childUpdatesLeaveTheZone.
 func agentZoneMayOriginateContent(zd *ZoneData) bool {
-	if zd.ZoneType == Primary || zd.Options[OptInlineSigning] {
+	opts := zd.optionsMap() // one map: the options below are read together
+	if zd.ZoneType == Primary || opts[OptInlineSigning] {
 		return true
 	}
 	for _, opt := range originationOptions {
-		if zd.Options[opt] && !childUpdatesLeaveTheZone(zd, opt) {
+		if opts[opt] && !childUpdatesLeaveFrom(opts, opt) {
 			return true
 		}
 	}
@@ -126,7 +127,14 @@ func (zd *ZoneData) markRelayCopyUnconfirmedLocked() {
 // originating: each transfer would advance the served serial and a restart
 // would lift it.
 func childUpdatesLeaveTheZone(zd *ZoneData, opt ZoneOption) bool {
-	return zd.Options[OptChildSyncProxy] && (opt == OptChildSync || opt == OptAllowChildUpdates)
+	return childUpdatesLeaveFrom(zd.optionsMap(), opt)
+}
+
+// childUpdatesLeaveFrom is childUpdatesLeaveTheZone over an options map the
+// caller already holds, for a caller that asks about several options of one
+// map.
+func childUpdatesLeaveFrom(opts map[ZoneOption]bool, opt ZoneOption) bool {
+	return opts[OptChildSyncProxy] && (opt == OptChildSync || opt == OptAllowChildUpdates)
 }
 
 // originationRuleAppTypes are the app types whose zones follow the rule above.

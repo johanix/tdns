@@ -141,6 +141,53 @@ func TestFamilyTracker_ShouldProbeOncePerInterval(t *testing.T) {
 	}
 }
 
+// A probe claimed and handed back (ReleaseProbe) is due again at once, and
+// the last probe is the one before it again. A release of a probe that is
+// no longer the last leaves the one claimed since.
+func TestFamilyTracker_ReleaseProbe(t *testing.T) {
+	ft := newTrackerForTest()
+	for i := 0; i < 5; i++ {
+		ft.RecordResult(v6Addr, false)
+	}
+	first, ok := ft.ClaimProbe(FamilyV6)
+	if !ok || first.IsZero() {
+		t.Fatal("no probe of a suspect family")
+	}
+	// The interval passes; the next probe is claimed and handed back.
+	ft.mu.Lock()
+	ft.v6.lastProbeAt = time.Now().Add(-time.Hour)
+	earlier := ft.v6.lastProbeAt
+	ft.mu.Unlock()
+	at, ok := ft.ClaimProbe(FamilyV6)
+	if !ok {
+		t.Fatal("no probe once the interval had passed")
+	}
+	if _, ok := ft.ClaimProbe(FamilyV6); ok {
+		t.Fatal("a second probe within the interval")
+	}
+	ft.ReleaseProbe(FamilyV6, at)
+	if _, v6 := ft.Snapshot(); !v6.LastProbeAt.Equal(earlier) {
+		t.Errorf("after the release the last probe is %s, want the one before, %s", v6.LastProbeAt, earlier)
+	}
+	again, ok := ft.ClaimProbe(FamilyV6)
+	if !ok {
+		t.Fatal("no probe after the claim was handed back")
+	}
+	ft.ReleaseProbe(FamilyV6, at) // the probe handed back before: not the last
+	if _, ok := ft.ClaimProbe(FamilyV6); ok {
+		t.Error("an old probe's release handed back the one claimed since")
+	}
+	ft.ReleaseProbe(FamilyV4, again) // another family's
+	if _, ok := ft.ClaimProbe(FamilyV6); ok {
+		t.Error("a release for IPv4 handed back the IPv6 probe")
+	}
+	var nilTracker *FamilyTracker
+	nilTracker.ReleaseProbe(FamilyV6, again) // must not panic
+	if _, ok := nilTracker.ClaimProbe(FamilyV6); ok {
+		t.Error("nil tracker granted a probe")
+	}
+}
+
 // TestFamilyTracker_SlidingWindowExpires verifies that failures older than
 // WindowDuration drop out of the count, so a brief outage doesn't keep the
 // family suspect forever once the failures age out.

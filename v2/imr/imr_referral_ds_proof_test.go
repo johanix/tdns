@@ -50,9 +50,15 @@ func newRefKey(t *testing.T, zone string) *refKey {
 // sign returns rrs followed by their RRSIG.
 func (k *refKey) sign(t *testing.T, rrs ...dns.RR) []dns.RR {
 	t.Helper()
+	return k.signAt(t, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), rrs...)
+}
+
+// signAt returns rrs followed by their RRSIG, valid from inception to
+// expiration.
+func (k *refKey) signAt(t *testing.T, inception, expiration time.Time, rrs ...dns.RR) []dns.RR {
+	t.Helper()
 	sig := &dns.RRSIG{Hdr: dns.RR_Header{Ttl: rrs[0].Header().Ttl}, Algorithm: dns.ED25519, KeyTag: k.key.KeyTag(), SignerName: k.key.Hdr.Name,
-		Inception:  uint32(time.Now().Add(-time.Hour).Unix()),
-		Expiration: uint32(time.Now().Add(time.Hour).Unix())}
+		Inception: uint32(inception.Unix()), Expiration: uint32(expiration.Unix())}
 	if err := sig.Sign(k.priv, rrs); err != nil {
 		t.Fatal(err)
 	}
@@ -97,6 +103,7 @@ func refNSEC3(zone, name string, cover bool, flags uint8, types ...uint16) *dns.
 type referralZones struct {
 	ds        []dns.RR // refKid's DS and its RRSIG
 	dsAltered []dns.RR // the DS changed on the path, its RRSIG kept
+	dsExpired []dns.RR // refKid's DS, and an RRSIG by the parent that has expired
 	nsec      []dns.RR // the NSEC at the cut: NS, and no DS
 	optOut    []dns.RR // an NSEC3 closest encloser proof for refKid, its covering NSEC3 with Opt-Out
 	apexNSEC3 []dns.RR // the apex NSEC3 alone, which proves nothing about refKid
@@ -182,6 +189,7 @@ func newReferralImr(t *testing.T, s referralSetup) (*Imr, *atomic.Int32) {
 		soa:       parent.sign(t, mustRR(t, refParent+" 300 IN SOA ns."+refParent+" hostmaster."+refParent+" 1 7200 1800 604800 300")),
 	}
 	z.dsAltered = []dns.RR{altered, z.ds[1]}
+	z.dsExpired = parent.signAt(t, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour), dns.Copy(ds))
 	z.optOut = slices.Concat(z.apexNSEC3, parent.sign(t, refNSEC3(refParent, refKid, true, 1, dns.TypeA, dns.TypeRRSIG)))
 	var path referralPath
 	if s.path != nil {
@@ -425,5 +433,124 @@ func TestAReferralBelowAnUnvalidatedParentAsksNothing(t *testing.T) {
 				t.Errorf("%d DS question(s) asked of the parent", n)
 			}
 		})
+	}
+}
+
+// bogusTTLRunsOut lets bogus-ttl run out for a zone held Bogus and for the
+// entries cached Bogus. The test held them under the default bogus-ttl, 60 s,
+// started on the data clock at start (startTestDataClock): no pause of the
+// test can make them lapse before it gets here. A zone's hold is elapsed time
+// (Zone.GetState), and the data clock does not move it: bogus-ttl is lowered
+// to 1 s, which the hold is measured against when it is read, and more than
+// that is let pass. An entry's lifetime was fixed when it was stored: the
+// data clock is moved past it.
+func bogusTTLRunsOut(t *testing.T, path string, start time.Time) {
+	t.Helper()
+	cache.SetBogusTTL(1)
+	time.Sleep(1100 * time.Millisecond)
+	writeFaketimeFile(t, path, start.Add((cache.DefaultBogusTTL+1)*time.Second))
+}
+
+// A child held Bogus, for a DS that failed validation, is held so for
+// bogus-ttl, and is then judged on its own proof. Here the parent has since
+// removed the DS, and proves the child an insecure delegation when asked for
+// it; the child serves unsigned data. The child's Bogus state never lapsed,
+// the parent was never asked about the DS again, and the child's data was
+// SERVFAIL for as long as the resolver ran.
+func TestAChildHeldBogusIsServedOnceItsDSIsRemoved(t *testing.T) {
+	start := time.Now().Truncate(time.Second)
+	path := startTestDataClock(t, start)
+	cache.SetBogusTTL(0)
+	t.Cleanup(func() { cache.SetBogusTTL(0) })
+	imr, asked := newReferralImr(t, referralSetup{unsignedKid: true, path: func(z *referralZones) referralPath {
+		return referralPath{dsDenial: slices.Concat(z.soa, z.nsec)}
+	}})
+	// The state validateDNSKEYs leaves on the child when its DS is Bogus.
+	imr.Cache.SetZoneState(refKid, cache.ValidationStateBogus)
+
+	m := askReferralImr(t, imr, refKidWWW)
+	if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus {
+		t.Fatalf("child held bogus: rcode %s, EDE %d; want SERVFAIL, EDE 6", dns.RcodeToString[m.Rcode], edeOf(m))
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("child held bogus: %d DS question(s) asked of the parent, want none", n)
+	}
+
+	bogusTTLRunsOut(t, path, start)
+	m = askReferralImr(t, imr, refKidWWW)
+	if state := zoneStateOf(imr, refKid); state != "insecure" {
+		t.Errorf("after bogus-ttl: child zone is %s, want insecure", state)
+	}
+	if m.Rcode != dns.RcodeSuccess || len(m.Answer) == 0 || m.AuthenticatedData {
+		t.Errorf("after bogus-ttl: rcode %s, AD %v, answer %v, EDE %d; want NOERROR without AD -- the child stayed bogus for good",
+			dns.RcodeToString[m.Rcode], m.AuthenticatedData, m.Answer, edeOf(m))
+	}
+	if n := asked.Load(); n != 1 {
+		t.Errorf("after bogus-ttl: %d DS question(s) asked of the parent, want 1", n)
+	}
+}
+
+// THE DEFECT. A denial's SOA is cached as an answer of its own, for a later
+// question for it. An unsigned one was cached with no verdict, and an answer
+// with no verdict served from the cache is not validated again: the NODATA
+// from the child held Bogus was SERVFAIL, and its SOA, asked for next, was
+// served from the cache as NOERROR. Only an SOA that was validated is cached
+// as an answer now.
+func TestTheUnsignedSOAOfADenialIsNotCachedAsAnAnswer(t *testing.T) {
+	imr, _ := newReferralImr(t, referralSetup{unsignedKid: true, path: func(z *referralZones) referralPath {
+		return referralPath{dsDenial: slices.Concat(z.soa, z.nsec)}
+	}})
+	imr.Cache.SetZoneState(refKid, cache.ValidationStateBogus)
+	if m := askReferralImr(t, imr, "nodata."+refKid); m.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("the NODATA from the child held bogus: rcode %s, want SERVFAIL", dns.RcodeToString[m.Rcode])
+	}
+	if c := imr.Cache.Get(refKid, dns.TypeSOA); c != nil {
+		t.Errorf("the denial's unsigned SOA was cached as an answer, %s", cache.ValidationStateToString[c.State])
+	}
+	r, opts := verdictQuery{do: true}.msgFor(refKid, dns.TypeSOA)
+	cw := &captureWriter{}
+	imr.Responder(context.Background(), cw, r, refKid, dns.TypeSOA, opts)
+	if m := cw.got; m == nil || m.Rcode != dns.RcodeServerFailure {
+		t.Errorf("the SOA of the child held bogus: %v; want SERVFAIL", m)
+	}
+}
+
+// A denial from a child held Bogus is SERVFAIL, as its data is. A NODATA from
+// the child, with no RRSIG over its SOA, was served without AD while the
+// child's data was SERVFAIL: a stripped denial passed where a stripped answer
+// did not. Once the child's state has stood for bogus-ttl, the denial is
+// judged on the parent's proof, as the data is, and the parent proves the
+// child an insecure delegation.
+func TestADenialFromAChildHeldBogusIsSERVFAIL(t *testing.T) {
+	start := time.Now().Truncate(time.Second)
+	path := startTestDataClock(t, start)
+	cache.SetBogusTTL(0)
+	t.Cleanup(func() { cache.SetBogusTTL(0) })
+	imr, asked := newReferralImr(t, referralSetup{unsignedKid: true, path: func(z *referralZones) referralPath {
+		return referralPath{dsDenial: slices.Concat(z.soa, z.nsec)}
+	}})
+	imr.Cache.SetZoneState(refKid, cache.ValidationStateBogus)
+	nodata := "nodata." + refKid
+
+	m := askReferralImr(t, imr, nodata)
+	if m.Rcode != dns.RcodeServerFailure || edeOf(m) != dns.ExtendedErrorCodeDNSBogus {
+		t.Fatalf("child held bogus: rcode %s, AD %v, EDE %d; want SERVFAIL, EDE 6 -- the stripped denial was served",
+			dns.RcodeToString[m.Rcode], m.AuthenticatedData, edeOf(m))
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("child held bogus: %d DS question(s) asked of the parent, want none", n)
+	}
+
+	bogusTTLRunsOut(t, path, start)
+	m = askReferralImr(t, imr, nodata)
+	if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 || m.AuthenticatedData {
+		t.Errorf("after bogus-ttl: rcode %s, AD %v, answer %v, EDE %d; want NOERROR, no answer, no AD",
+			dns.RcodeToString[m.Rcode], m.AuthenticatedData, m.Answer, edeOf(m))
+	}
+	if state := zoneStateOf(imr, refKid); state != "insecure" {
+		t.Errorf("after bogus-ttl: child zone is %s, want insecure", state)
+	}
+	if n := asked.Load(); n != 1 {
+		t.Errorf("after bogus-ttl: %d DS question(s) asked of the parent, want 1", n)
 	}
 }

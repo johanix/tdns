@@ -230,7 +230,7 @@ func initialLoadZone(ctx context.Context, zd *ZoneData, zone string, zr ZoneRefr
 	})
 
 	// Check if this is a catalog zone and parse it
-	if zd.Options[OptCatalogZone] {
+	if zd.Option(OptCatalogZone) {
 		// A catalog this server originates: its member list is rebuilt from
 		// what it was loaded with (rebuildCatalogMembership), and again once
 		// the journal has been replayed (completeFirstZonePolicyAndLoad).
@@ -631,7 +631,7 @@ func completeFirstZonePolicyAndLoadIn(ctx context.Context, zd *ZoneData, conf *C
 	// replayed content. The rebuild at the start of the load read the file
 	// alone, and a member added since the last write of the file is only in
 	// the journal; left out of the list, the next catalog edit would drop it.
-	if zd.Options[OptCatalogZone] {
+	if zd.Option(OptCatalogZone) {
 		if _, err := rebuildCatalogMembership(zd); err != nil {
 			lgEngine.Error("failed to rebuild the catalog's member list after the journal replay", "zone", zd.ZoneName, "error", err)
 		}
@@ -1107,8 +1107,9 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 							zd.ZoneType = zr.ZoneType
 							// Normalize AFTER ZoneType is assigned — the
 							// predicate depends on it (Fix B chokepoint).
-							zd.Options, zd.OutboundSoaSerial =
-								zd.applyOptionNormalization(zr.ZoneType, zr.Options, zr.OutboundSoaSerial)
+							normOpts, normSerial := zd.applyOptionNormalization(zr.ZoneType, zr.Options, zr.OutboundSoaSerial)
+							zd.setOptionsLocked(normOpts)
+							zd.OutboundSoaSerial = normSerial
 							zd.TransferSrc = zr.TransferSrc
 							zd.UpdatePolicy = zr.UpdatePolicy
 							if zr.DelegationPolicy != nil {
@@ -1304,20 +1305,28 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 							if zr.ZoneType != 0 {
 								ztype = zr.ZoneType
 							}
-							newOpts := zd.Options
+							newOpts := zd.OptionsSnapshot()
 							if zr.Options != nil {
 								// The configured options, with the ones the
 								// daemon set by itself laid over them: those
 								// are in no configuration, and a reload must
 								// not take them away (SetRuntimeOption).
 								newOpts = zd.withRuntimeOptionsLocked(zr.Options)
+								if !zr.ConfigUpdate {
+									// The zone's own record of itself (frozen,
+									// dirty) is newer than a request that was
+									// built before it and repeats the options
+									// the zone was given.
+									newOpts = zd.withStateOptionsLocked(newOpts)
+								}
 							}
 							newSerial := zd.OutboundSoaSerial
 							if zr.ConfigUpdate {
 								newSerial = zr.OutboundSoaSerial
 							}
-							zd.Options, zd.OutboundSoaSerial =
-								zd.applyOptionNormalization(ztype, newOpts, newSerial)
+							normOpts, normSerial := zd.applyOptionNormalization(ztype, newOpts, newSerial)
+							zd.setOptionsLocked(normOpts)
+							zd.OutboundSoaSerial = normSerial
 							// Same rule as newSerial above: a config update
 							// replaces the source, anything else keeps it.
 							if zr.ConfigUpdate {
@@ -1526,6 +1535,7 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 						Zonefile:          zr.Zonefile,
 						Template:          zr.Template,
 						InlineTsigKey:     zr.InlineTsigKey,
+						SourceCatalog:     zr.SourceCatalog,
 						ZoneType:          zr.ZoneType,
 						Options:           zr.Options,
 						OutboundSoaSerial: zr.OutboundSoaSerial,
@@ -1544,6 +1554,9 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 						notifyRetries:       zr.NotifyRetries,
 						notifyRetryInterval: zr.NotifyRetryInterval,
 					}
+					if zr.ApiOwner != "" {
+						zd.setApiOwner(zr.ApiOwner)
+					}
 
 					// Strip origination settings this zone may not act on. The
 					// ZoneData is fully constructed at this point, so the
@@ -1553,8 +1566,9 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 					// on the ZoneData and requires the lock. Nothing else holds
 					// it here, so this cannot deadlock.
 					zd.mu.Lock()
-					zd.Options, zd.OutboundSoaSerial =
-						zd.applyOptionNormalization(zd.ZoneType, zd.Options, zd.OutboundSoaSerial)
+					normOpts, normSerial := zd.applyOptionNormalization(zd.ZoneType, zd.OptionsSnapshot(), zd.OutboundSoaSerial)
+					zd.setOptionsLocked(normOpts)
+					zd.OutboundSoaSerial = normSerial
 					zd.mu.Unlock()
 
 					// Register the OnFirstLoad callbacks BEFORE the initial load:

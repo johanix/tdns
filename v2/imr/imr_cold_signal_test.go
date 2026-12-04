@@ -27,6 +27,31 @@ import (
 
 const coldNoTuples = "no auth-server attempts made"
 
+// coldProbes counts, until the test ends, the probes of Do53 in server
+// backoff to the child's server, server, that selection claims for queries
+// for qname (orBackoffProbe, #1217).
+func coldProbes(t *testing.T, server *cache.AuthServer, qname string) *atomic.Int32 {
+	t.Helper()
+	n := new(atomic.Int32)
+	testHookBackoffProbeClaimed = func(q string, tup ServerAddrXportTuple) {
+		if q == qname && tup.Server == server && tup.Addr == "192.0.2.53" && tup.Transport == core.TransportDo53 && tup.backoffProbe != nil {
+			n.Add(1)
+		}
+	}
+	t.Cleanup(func() { testHookBackoffProbeClaimed = nil })
+	return n
+}
+
+// coldProbeOnly reports whether err is that of a query whose one attempt was
+// the probe of Do53 in server backoff (orBackoffProbe, #1217): the server had
+// no other transport. The attempt fails for want of a DNS client in the test
+// cache, as an ordinary Do53 attempt would, one that selection let through
+// although Do53 is in backoff. So the attempt is checked at selection too:
+// probes (coldProbes) says selection claimed the backoff probe for it, once.
+func coldProbeOnly(err error, probes *atomic.Int32) bool {
+	return err != nil && strings.Contains(err.Error(), "attempts=1") && strings.Contains(err.Error(), "/do53") && probes.Load() == 1
+}
+
 // newColdTestImr is newStrictTestImr with Do53 to the child's server in
 // backoff.
 func newColdTestImr(t *testing.T, wait time.Duration) (*Imr, *cache.AuthServer, map[string]*cache.AuthServer) {
@@ -71,14 +96,19 @@ func TestColdQueryWaitsForARunningSignalLookup(t *testing.T) {
 // discovery options say. The lookup here is real and fails at once, as the
 // test cache has no client to send it with.
 func TestColdQueryStartsTheSignalLookup(t *testing.T) {
-	imr, _, serverMap := newColdTestImr(t, 5*time.Second)
+	imr, server, serverMap := newColdTestImr(t, 5*time.Second)
+	probes := coldProbes(t, server, "www."+strictChildZone)
 
 	elapsed, err := coldQuery(context.Background(), imr, serverMap)
 	if elapsed >= 5*time.Second {
 		t.Errorf("waited %s, the whole bound, for a lookup that failed at once", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt: the server has no transport left", err)
+	// The lookup's own query took the server's backoff probe
+	// (orBackoffProbe), and gave it back, having sent nothing for want of a
+	// client: the query itself makes the probe, and nothing else, as the
+	// server has no other transport.
+	if !coldProbeOnly(err, probes) {
+		t.Errorf("got %v, want only the backoff probe over Do53: the server has no transport left", err)
 	}
 	st, ok := imr.TransportSignalDiscovery.Snapshot()[strictChildOwner]
 	if !ok {
@@ -93,7 +123,8 @@ func TestColdQueryStartsTheSignalLookup(t *testing.T) {
 // A cached denial of the signal means no signal until it expires: nothing to
 // look up, nothing to wait for.
 func TestColdQueryDoesNotWaitOnADenial(t *testing.T) {
-	imr, _, serverMap := newColdTestImr(t, 5*time.Second)
+	imr, server, serverMap := newColdTestImr(t, 5*time.Second)
+	probes := coldProbes(t, server, "www."+strictChildZone)
 	imr.Cache.Set(strictChildOwner, dns.TypeSVCB, &cache.CachedRRset{
 		Name:       strictChildOwner,
 		RRtype:     dns.TypeSVCB,
@@ -106,8 +137,8 @@ func TestColdQueryDoesNotWaitOnADenial(t *testing.T) {
 	if elapsed > time.Second {
 		t.Errorf("waited %s on a denied signal", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err, probes) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 	if snap := imr.TransportSignalDiscovery.Snapshot(); len(snap) != 0 {
 		t.Errorf("a lookup was started although the signal is denied: %v", snap)
@@ -116,7 +147,8 @@ func TestColdQueryDoesNotWaitOnADenial(t *testing.T) {
 
 // A lookup that failed and is cooling down is not retried, nor waited for.
 func TestColdQueryDoesNotWaitOnAFailedLookup(t *testing.T) {
-	imr, _, serverMap := newColdTestImr(t, 5*time.Second)
+	imr, server, serverMap := newColdTestImr(t, 5*time.Second)
+	probes := coldProbes(t, server, "www."+strictChildZone)
 	if !imr.TransportSignalDiscovery.Begin(strictChildOwner) {
 		t.Fatal("setup: could not start the lookup")
 	}
@@ -126,8 +158,8 @@ func TestColdQueryDoesNotWaitOnAFailedLookup(t *testing.T) {
 	if elapsed > time.Second {
 		t.Errorf("waited %s on a failed lookup", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err, probes) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 	if st := imr.TransportSignalDiscovery.Snapshot()[strictChildOwner]; st.AttemptCount != 1 {
 		t.Errorf("the lookup was retried during its cooldown: %d attempts", st.AttemptCount)
@@ -139,14 +171,15 @@ func TestColdQueryDoesNotWaitOnAFailedLookup(t *testing.T) {
 // another after it (signalWaitBudget).
 func TestColdQueryStopsAtTheBound(t *testing.T) {
 	imr, server, serverMap := newColdTestImr(t, 300*time.Millisecond)
+	probes := coldProbes(t, server, "www."+strictChildZone)
 	startSignalLookup(t, imr, server)
 
 	elapsed, err := coldQuery(context.Background(), imr, serverMap)
 	if elapsed < 300*time.Millisecond || elapsed > 500*time.Millisecond {
 		t.Errorf("waited %s, want about the 300ms bound, once", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err, probes) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 }
 
@@ -285,11 +318,12 @@ func TestColdQueryDoesNotWaitForAServerWithoutAddresses(t *testing.T) {
 
 // With transport signals turned off there is nothing to look up.
 func TestColdQueryOffWhenSignalsAreOff(t *testing.T) {
-	imr, _, serverMap := newColdTestImr(t, 5*time.Second)
+	imr, server, serverMap := newColdTestImr(t, 5*time.Second)
+	probes := coldProbes(t, server, "www."+strictChildZone)
 	imr.Options[OptUseTransportSignals] = "false"
 
-	if _, err := coldQuery(context.Background(), imr, serverMap); err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if _, err := coldQuery(context.Background(), imr, serverMap); !coldProbeOnly(err, probes) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 	if snap := imr.TransportSignalDiscovery.Snapshot(); len(snap) != 0 {
 		t.Errorf("a lookup was started with transport signals off: %v", snap)
@@ -300,14 +334,15 @@ func TestColdQueryOffWhenSignalsAreOff(t *testing.T) {
 // waiting for itself.
 func TestSignalLookupDoesNotWaitForSignals(t *testing.T) {
 	imr, server, serverMap := newColdTestImr(t, 5*time.Second)
+	probes := coldProbes(t, server, "www."+strictChildZone)
 	startSignalLookup(t, imr, server)
 
 	elapsed, err := coldQuery(withTransportSignalLookup(context.Background()), imr, serverMap)
 	if elapsed > time.Second {
 		t.Errorf("a signal lookup waited %s for a signal lookup", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err, probes) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 }
 
@@ -634,6 +669,7 @@ func TestAwaitTransportSignalsAppliesACachedSignalToAServerInNoZoneMap(t *testin
 // as a referral followed below does, waits no more.
 func TestColdQueryWaitsWithinTheBudgetItInherits(t *testing.T) {
 	imr, server, serverMap := newColdTestImr(t, 300*time.Millisecond)
+	probes := coldProbes(t, server, "www."+strictChildZone)
 	startSignalLookup(t, imr, server)
 	ctx, budget := signalWaitBudgetFor(context.Background())
 	budget.spent = 300 * time.Millisecond
@@ -642,8 +678,8 @@ func TestColdQueryWaitsWithinTheBudgetItInherits(t *testing.T) {
 	if elapsed > 150*time.Millisecond {
 		t.Errorf("waited %s although the query's budget was spent", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err, probes) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 }
 

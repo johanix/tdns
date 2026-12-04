@@ -1308,18 +1308,22 @@ func TestQminPublicEntryKeepsOneCountPerRequest(t *testing.T) {
 // Uses newColdTestImr and startSignalLookup of the signal tests.
 func TestQminWaitsForSignalsWithinOneBudget(t *testing.T) {
 	imr, server, serverMap := newColdTestImr(t, 300*time.Millisecond)
+	probes := coldProbes(t, server, "a.www."+strictChildZone)
 	imr.Options[OptQnameMinimisation] = "true"
 	startSignalLookup(t, imr, server)
 
 	// Two labels below the servers' zone: a probe for www.child.example. A,
-	// which finds no server to ask, and then the original question.
+	// and then the original question. Each finds the server's one transport,
+	// Do53, in backoff, and makes only the backoff probe of it
+	// (orBackoffProbe), which sends nothing for want of a client and is
+	// given back.
 	start := time.Now()
 	_, _, _, _, err := imr.IterativeDNSQuery(context.Background(), "a.www."+strictChildZone, dns.TypeA, serverMap, true, edns0.PrivacyNone)
 	elapsed := time.Since(start)
 	if elapsed < 300*time.Millisecond || elapsed > 500*time.Millisecond {
 		t.Errorf("waited %s, want about the 300ms bound, once", elapsed)
 	}
-	if err == nil || !strings.Contains(err.Error(), coldNoTuples) {
-		t.Errorf("got %v, want no attempt", err)
+	if !coldProbeOnly(err, probes) {
+		t.Errorf("got %v, want only the backoff probe over Do53", err)
 	}
 }

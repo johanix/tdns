@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func primingErrorIn(errs *ServerErrorRegistry) string {
@@ -23,10 +24,12 @@ func primingErrorIn(errs *ServerErrorRegistry) string {
 	return ""
 }
 
-// While the root cannot be primed, the daemon's resolver is not announced and
-// has no listeners, and `config status` says why. Start keeps retrying; here
-// the root hints cannot be read, which no retry fixes, and shutdown ends it.
-func TestImrIsAnnouncedOnlyOncePrimed(t *testing.T) {
+// While the root cannot be primed, the daemon's resolver is not announced, and
+// `config status` says why, but its listeners are open: a client is told
+// SERVFAIL, Not Ready, rather than nothing at all, and is answered as soon as
+// the root answers (#1216). Start keeps retrying; here the root hints cannot
+// be read, which no retry fixes, and shutdown ends it.
+func TestImrListensBeforeItIsPrimed(t *testing.T) {
 	restoreProcessWideTuning(t)
 	prevGlobal := Globals.ImrEngine
 	t.Cleanup(func() { Globals.ImrEngine = prevGlobal })
@@ -45,6 +48,11 @@ func TestImrIsAnnouncedOnlyOncePrimed(t *testing.T) {
 	ready := make(chan bool, 1)
 	go func() { ready <- conf.startImr(ctx, imr, func(context.Context) { close(listened) }) }()
 
+	select {
+	case <-listened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the listeners did not start while the root could not be primed")
+	}
 	waitUntil(t, "the failed priming to show in config status", func() bool {
 		return primingErrorIn(conf.Internal.ServerErrors) != ""
 	})
@@ -53,11 +61,6 @@ func TestImrIsAnnouncedOnlyOncePrimed(t *testing.T) {
 	}
 	if conf.Internal.ImrReady.Published() {
 		t.Error("the resolver was announced before the root was primed")
-	}
-	select {
-	case <-listened:
-		t.Error("the listeners started before the root was primed")
-	default:
 	}
 
 	cancel()

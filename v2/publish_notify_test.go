@@ -115,8 +115,10 @@ func TestRestartPublishesUnsignedThenSignsWhenThePolicyBinds(t *testing.T) {
 	// turning the unbound-policy case from "publish unsigned" into "refuse and
 	// set DnssecError" passes all three. That is the arm this test exists for,
 	// and it is the field-regression path -- a restart of an inline-signing
-	// secondary would go SERVFAIL instead of serving its data unsigned while it
-	// waits for the bind.
+	// secondary would be marked in error, with nothing published for the sign
+	// after the bind to sign. (Queries are another matter: since #1108 the
+	// zone answers SERVFAIL while that snapshot is unsigned, published or
+	// not; query_servable_snapshot_test.go.)
 	if od := getOwnerFrom(zd.publishedSnapshot(), "one.example.test."); od == nil ||
 		len(od.RRtypes.GetOnlyRRSet(dns.TypeA).RRs) == 0 {
 		t.Fatal("the publish was refused: an unbound policy must publish unsigned, not refuse." +

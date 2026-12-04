@@ -444,6 +444,7 @@ Invalid request format: invalid character 'n' looking for beginning of object ke
       "multiplier": 3,
       "routing_failure": "1h0m0s"
     },
+    "bogus_ttl": 60,
     "cache_max_ttl": 86400,
     "cache_min_ttl": 0,
     "discovery": {
@@ -482,6 +483,7 @@ Invalid request format: invalid character 'n' looking for beginning of object ke
       "multiplier": 3,
       "routing_failure": "1h0m0s"
     },
+    "bogus_ttl": 60,
     "cache_max_ttl": 86400,
     "cache_min_ttl": 0,
     "discovery": {
@@ -795,6 +797,7 @@ Invalid request format: invalid character 'n' looking for beginning of object ke
   "data": {
     "since": "<time>",
     "servers": 15,
+    "slots": 512,
     "rows": [
       {
         "server": "ns1.example.net.",
@@ -862,6 +865,7 @@ Invalid request format: invalid character 'n' looking for beginning of object ke
     "since": "<time>",
     "zone": "stub.example.",
     "servers": 15,
+    "slots": 512,
     "rows": [
       {
         "server": "ns.stub.example.",

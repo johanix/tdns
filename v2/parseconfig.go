@@ -723,6 +723,9 @@ func (conf *Config) ParseConfig(reload bool) error {
 	if err := conf.Imr.Tuning.ValidateClientStatsSlots(); err != nil {
 		return err
 	}
+	if err := conf.Imr.Tuning.ValidateAuthServerSlots(); err != nil {
+		return err
+	}
 	// imrengine.ddr.target-name: refused at load, as NewImr refuses it.
 	if err := conf.Imr.DDR.Validate(); err != nil {
 		return err
@@ -1505,6 +1508,15 @@ func (conf *Config) parseZones(ctx context.Context, reload bool) ([]string, []st
 			// catalog among them writes its own zonefile.
 			zd.fromStaticConfig.Store(true)
 		}
+		// Stored on every parse, before anything below can quarantine the
+		// zone: a reload that removes a grant, or breaks it, must not leave
+		// the previous grant in force. An unusable value is the config's
+		// owner, and the zone is quarantined over it further down.
+		apiOwner, apiOwnerErr := StaticApiOwner(zconf.ApiOwner)
+		if apiOwnerErr != nil {
+			apiOwner = ApiOwnerConfig
+		}
+		zd.setApiOwner(apiOwner)
 
 		// A zone defined more than once is served under NEITHER definition.
 		// Quarantining it rather than refusing the whole config is the same
@@ -1535,6 +1547,13 @@ func (conf *Config) parseZones(ctx context.Context, reload bool) ([]string, []st
 		if strings.Contains(zconf.Name, "..") || strings.Contains(zconf.Name, "//") {
 			lgConfig.Error("zone name contains invalid characters, ignoring", "zone", zconf.Name)
 			zd.SetError(ConfigError, "zone name contains invalid characters: %q", zconf.Name)
+			broken_zones = append(broken_zones, zname)
+			continue
+		}
+
+		if apiOwnerErr != nil {
+			lgConfig.Error("zone api-owner invalid, zone in error state", "zone", zname, "err", apiOwnerErr)
+			zd.SetError(ConfigError, "%v", apiOwnerErr)
 			broken_zones = append(broken_zones, zname)
 			continue
 		}
@@ -1914,18 +1933,18 @@ func (conf *Config) parseZones(ctx context.Context, reload bool) ([]string, []st
 		// so no publish would otherwise be queued -- and the stale ZONEMD
 		// would go on being served until something unrelated touched the zone.
 		zonemdChanged := zonemdSettingsDiffer(
-			zdp.Options[OptPublishZonemd], zdp.zonemdScheme, zdp.zonemdAlgs,
+			zdp.Option(OptPublishZonemd), zdp.zonemdScheme, zdp.zonemdAlgs,
 			newOpts[OptPublishZonemd], zonemdSet.Scheme, zonemdSet.Algorithms)
 		// Likewise whether the resolver's source for the zone changes: what it
 		// holds about the zone came from the source it no longer uses.
-		sourceChanged := zdp.Options[OptModifiedDownstream] != newOpts[OptModifiedDownstream]
+		sourceChanged := zdp.Option(OptModifiedDownstream) != newOpts[OptModifiedDownstream]
 		// Before the swap: a tdns-agent zone whose origination this reload
 		// ends must not keep serving what it wrote itself. The refresher
 		// queued below finds the new options already in place.
 		wasOriginating := zoneMayOriginateContent(zdp)
 		// An option the daemon set by itself is not in the file; a reload
 		// must not take it away (SetRuntimeOption).
-		zdp.Options = zdp.withRuntimeOptionsLocked(newOpts)
+		zdp.setOptionsLocked(zdp.withRuntimeOptionsLocked(newOpts))
 		zdp.markRelayCopyIfOriginationEnded(wasOriginating)
 		zdp.publishCadence = publishCadence
 		zdp.ixfrChainMaxBytes = zconf.IxfrChainMaxBytes
@@ -2453,6 +2472,10 @@ func ExpandTemplate(zconf ZoneConf, tmpl *ZoneConf, appMode AppType) (ZoneConf, 
 		// A dynamic zone's own inline TSIG key (persisted by the daemon),
 		// never a template's to hand out.
 		"InlineTsigKey": true,
+		// Handing a zone to an application is said of that zone, in the
+		// zone's own config: a template would hand over every zone stamped
+		// from it, the dynamic zones included.
+		"ApiOwner": true,
 	}
 	gapFillStruct(reflect.ValueOf(&zconf).Elem(), reflect.ValueOf(tmpl).Elem(), bespoke, false)
 	return zconf, nil
@@ -2832,6 +2855,9 @@ func (conf *Config) reloadImrEngineFromFile() (*ImrEngineConf, error) {
 	// ParseConfig refuses these at start and on a full reload; the
 	// zone-reload path reaches the block only through here.
 	if err := block.Tuning.ValidateClientStatsSlots(); err != nil {
+		return nil, err
+	}
+	if err := block.Tuning.ValidateAuthServerSlots(); err != nil {
 		return nil, err
 	}
 

@@ -270,8 +270,9 @@ func TestChildKeyCoolingDown(t *testing.T) {
 }
 
 // The cooldown, through the real update path. A re-bootstrap straight after a
-// failed verification is refused the way a failed key is (KEY-VALIDATION-
-// FAILED) and starts nothing; once the cooldown has passed it starts over.
+// failed verification is refused, starts nothing, and says when the next one
+// will be taken (#1172: it used to get KEY-VALIDATION-FAILED, which asks for
+// a re-bootstrap); once the cooldown has passed it starts over.
 func TestAReBootstrapWithinTheCooldownIsRefused(t *testing.T) {
 	zd, key := rebootstrapParent(t, true)
 	stubSig0Verify(t)
@@ -290,14 +291,70 @@ func TestAReBootstrapWithinTheCooldownIsRefused(t *testing.T) {
 	if err == nil {
 		t.Fatal("a re-bootstrap within the cooldown started a verification over")
 	}
-	if us.RejectionEDE != edns0.EDESig0KeyValidationFailed {
-		t.Errorf("EDE %d, want %d", us.RejectionEDE, edns0.EDESig0KeyValidationFailed)
+	if us.RejectionEDE != edns0.EDESig0ReBootstrapTooSoon {
+		t.Errorf("EDE %d, want %d (re-bootstrap too soon)", us.RejectionEDE, edns0.EDESig0ReBootstrapTooSoon)
+	}
+	if !strings.Contains(us.RejectionEDEText, "retry in") {
+		t.Errorf("EXTRA-TEXT %q does not say when to re-bootstrap", us.RejectionEDEText)
 	}
 
 	noteChildKeyVerificationEnded(key.Hdr.Name, key.KeyTag(),
 		func() time.Time { return time.Now().Add(-childKeyReBootstrapCooldown - time.Second) })
 	if _, err := reBootstrap(); err != nil {
 		t.Errorf("a re-bootstrap after the cooldown was refused: %v", err)
+	}
+}
+
+// Under a policy that takes no unvalidated uploads every re-bootstrap is
+// refused, in the cooldown and after it. The cooldown refusal has to give that
+// answer: "retry in ..." would send the child back to be refused all the same,
+// and KEY-VALIDATION-FAILED, which the key's record would give, asks for a
+// re-bootstrap too.
+func TestACooldownRefusalDoesNotPromiseARetryThePolicyRefuses(t *testing.T) {
+	zd, key := rebootstrapParent(t, true)
+	pol := *zd.DelegationPolicy
+	pol.AllowUnvalidatedUpload = false
+	zd.DelegationPolicy = &pol
+	stubSig0Verify(t)
+
+	reBootstrap := func() (*UpdateStatus, bool) {
+		r := ceremonyUpdateFrom(t, zd.ZoneName, key)
+		us := &UpdateStatus{Type: "TRUSTSTORE-UPDATE"}
+		if err := zd.ValidateUpdate(context.Background(), r, nil, us); err != nil {
+			t.Fatalf("ValidateUpdate: %v", err)
+		}
+		if err := zd.TrustUpdate(r, us); err != nil {
+			return us, false
+		}
+		approved, _, err := zd.ApproveTrustUpdate(zd.ZoneName, us, r)
+		if err != nil {
+			t.Fatalf("ApproveTrustUpdate: %v", err)
+		}
+		return us, approved
+	}
+
+	noteChildKeyVerificationEnded(key.Hdr.Name, key.KeyTag(), time.Now)
+	within, approved := reBootstrap()
+	if approved {
+		t.Fatal("a re-bootstrap within the cooldown was approved")
+	}
+	if within.RejectionEDE != edns0.EDESig0UnvalidatedUploadNotAccepted {
+		t.Errorf("EDE %d within the cooldown, want %d (the policy's own answer)",
+			within.RejectionEDE, edns0.EDESig0UnvalidatedUploadNotAccepted)
+	}
+	if strings.Contains(within.RejectionEDEText, "retry in") {
+		t.Errorf("EXTRA-TEXT %q promises a retry the policy will refuse", within.RejectionEDEText)
+	}
+
+	noteChildKeyVerificationEnded(key.Hdr.Name, key.KeyTag(),
+		func() time.Time { return time.Now().Add(-childKeyReBootstrapCooldown - time.Second) })
+	after, approved := reBootstrap()
+	if approved {
+		t.Fatal("a re-bootstrap was approved under a policy that takes no unvalidated uploads")
+	}
+	if after.RejectionEDE != within.RejectionEDE {
+		t.Errorf("EDE %d after the cooldown, %d within it: the answer changed with time",
+			after.RejectionEDE, within.RejectionEDE)
 	}
 }
 

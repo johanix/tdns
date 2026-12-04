@@ -520,6 +520,13 @@ func (h fetchHook) Fetch(ctx context.Context, qname string, qtype uint16) (*core
 // answer was judged, the answer would be cached marked Bogus in their place.
 // With nothing cached when the entry was read, the answer is cached marked
 // Bogus, as before.
+//
+// judgeAnswer records only a Bogus verdict without an EDE (MarkRRsetBogus):
+// one with an EDE, such as a signature that does not verify (6), is stored
+// by handleAnswer with the entry it caches. So the answer here is
+// synthesized from a wildcard, its expansion signature good, by a key held
+// Secure, and comes without the proof that the name does not exist: Bogus,
+// with no EDE that says why (wildcardAnswerProof), and a SERVFAIL with EDE 6.
 func TestABogusFreshAnswerIsNotMarkedWhereOtherRecordsWereRead(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -533,10 +540,16 @@ func TestABogusFreshAnswerIsNotMarkedWhereOtherRecordsWereRead(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			imr := verdictImr(t, true)
 			const signer = "verdict.example."
-			key := &dns.DNSKEY{Hdr: dns.RR_Header{Name: signer, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
-				Flags: 257, Protocol: 3, Algorithm: dns.ED25519, PublicKey: "l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4="}
-			rrset := verdictRRset(true)
-			rrset.RRSIGs[0].(*dns.RRSIG).KeyTag = key.KeyTag() // and the signature does not verify
+			key := newSignerTestKey(t, signer, 257)
+			// Signed at *.verdict.example., served owned by verdictName.
+			rrset := key.sign(t, mustRR(t, "*."+signer+" 60 IN A 192.0.2.7"))
+			rrset.Name = verdictName
+			for _, rr := range rrset.RRs {
+				rr.Header().Name = verdictName
+			}
+			for _, rr := range rrset.RRSIGs {
+				rr.Header().Name = verdictName
+			}
 			var other *cache.CachedRRset
 			if tc.other {
 				imr.Cache.Set(verdictName, dns.TypeA, &cache.CachedRRset{
@@ -557,22 +570,21 @@ func TestABogusFreshAnswerIsNotMarkedWhereOtherRecordsWereRead(t *testing.T) {
 						t.Errorf("flush removed %d entries (%v); want the other records", n, err)
 					}
 				}
-				imr.Cache.DnskeyCache.Set(signer, key.KeyTag(), &cache.CachedDnskeyRRset{Name: signer, Keyid: key.KeyTag(),
-					State: cache.ValidationStateSecure, Dnskey: *key, Expiration: time.Now().Add(time.Hour)})
+				key.holdSecure(imr.Cache.DnskeyCache)
 				return nil, errors.New("no answer")
 			}}
 
 			m := fresh(t, imr, rrset, verdictQuery{do: true})
-			if !fetched || m.Rcode != dns.RcodeServerFailure {
-				t.Fatalf("fetched %v, rcode %s; want the key fetched and SERVFAIL: the answer validates bogus",
-					fetched, dns.RcodeToString[m.Rcode])
+			if !fetched || m.Rcode != dns.RcodeServerFailure || edeOf(m) != edns0.EDEDNSSECBogus {
+				t.Fatalf("fetched %v, rcode %s, EDE %d; want the key fetched and SERVFAIL with EDE %d: the answer validates bogus",
+					fetched, dns.RcodeToString[m.Rcode], edeOf(m), edns0.EDEDNSSECBogus)
 			}
 
 			got := imr.Cache.Peek(verdictName, dns.TypeA)
 			switch {
 			case !tc.other:
-				if got == nil || got.State != cache.ValidationStateBogus || !imr.Cache.HoldsRRset(got, rrset) {
-					t.Errorf("got %v; want the answer cached marked bogus", got)
+				if got == nil || got.State != cache.ValidationStateBogus || got.EDECode != 0 || !imr.Cache.HoldsRRset(got, rrset) {
+					t.Errorf("got %v; want the answer cached marked bogus, with no EDE", got)
 				}
 			case tc.removed:
 				if got != nil {

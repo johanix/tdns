@@ -88,6 +88,12 @@ syntax. Every record in `trust-anchor-ds` must be a DS, and every record in
 `trust-anchor-dnskey` a DNSKEY; anything else is an error, and the resolver
 then loads no anchor at all.
 
+A DS anchor is matched to its zone's DNSKEY RRset at start. If the keys cannot
+be fetched, or none of them matches the DS and signs the set, the fetch is
+repeated after 5 s, 15 s and 30 s, and then every minute, until one does. The
+compiled-in root anchor, when the root's keys choose it, is matched the same
+way.
+
 Inspect what the running resolver actually loaded with `show config` in the
 interactive shell.
 
@@ -325,6 +331,15 @@ per-upstream reachability — with `tdns-cli imr config status` (the same block
 appears in `auth config status` / `agent config status` for the embedded
 resolver those daemons carry).
 
+When the root is iterated, the resolver opens its listeners at once and primes
+the root in the background. A failed attempt is retried after 1 s, then after
+twice as long each time, up to 30 s. A query that arrives before priming has
+succeeded brings the next attempt forward, to no sooner than 5 s after the
+last one ended, and waits for it, within `tuning.query-budget`. If the root
+has still not answered by then, the query gets SERVFAIL with EDE 14 (Not
+Ready). While priming fails, `config status` says why and shows DEGRADED, and
+the log warns once every 30 s, or when the reason changes.
+
 ## Debug logging
 
 Separate from `log.file`, and off by default.
@@ -398,10 +413,29 @@ imrengine:
       cache-max-ttl:             86400  # seconds; ceiling on cached lifetimes
       cache-min-ttl:             0      # seconds; floor on cached lifetimes (0 = none)
       zone-state-recheck:        30s    # how long an insecure or indeterminate zone verdict stands
+      bogus-ttl:                 60     # seconds; how long a validation failure is cached (at most 300)
       nsec3-max-iterations:      10     # NSEC3 proofs above this are not judged (RFC 9276)
       qmin-max-iterations:       10     # probe rounds for one name (RFC 9156); at least 1
       qmin-one-label:            4      # of those rounds, how many add a single label
+      auth-server-slots:         512    # auth servers no cached zone lists, held before eviction
+      detailed-transport-stats:  false  # auth-transports report adds each signal's path and SVCB records
 ```
+
+The `backoff` group holds a server's address back after a failure, and a
+zone holds an address back after it answered SERVFAIL for the zone. When every
+address of every server of a zone is held back, a query is sent all the same
+to the one whose backoff ends first, at most once every 5 seconds per address,
+and never while the last such query to it still waits for its answer.
+If that query fails, or is answered SERVFAIL, the backoff stays as it was,
+neither longer nor counted again; if it is answered otherwise, the backoff is
+cleared. An address held back as lame for the zone (`lame-delegation`:
+REFUSED, NOTAUTH or NOTIMP) is not probed this way. One on an address family
+that is suspect is probed only when the family's own probe is due, and that
+query is the family's probe as well. A DNSKEY query sent over TCP or an
+encrypted transport (`dnssec.dnskey-query-transport`) probes the address over
+that transport. When a server's transport signal sends DoT, DoQ or DoH to
+another name, and every address of that name is held back, its addresses are
+probed the same way.
 
 The `address-family` group is what demotes a broken IPv6 (or IPv4) path: once
 `failure-threshold` distinct failures are seen inside `window-duration`, that
@@ -438,12 +472,54 @@ delegated without a DS costs one DS query per interval for as long as it is in
 use. Flushing a zone without keeping its structural records, or resetting the
 cache, drops these verdicts at once.
 
+`bogus-ttl` is Unbound's `val-bogus-ttl`, in seconds, with its default: how long
+the resolver keeps an answer or a denial that failed DNSSEC validation, and the
+DNSKEY or DS RRset that made it fail; a zone whose DS failed is held bogus for
+as long. Until then the name is answered SERVFAIL from the cache, to a client
+that did not set CD, and only then validated afresh, so a zone that fixes its
+DS, removes it, or signs its records again validates within about this time.
+It holds whatever the records' TTLs and `cache-min-ttl` say. RFC 9520 section
+3.2 caps how long a resolution failure may be cached at five minutes, and a
+value above 300 is lowered to that.
+
 `nsec3-max-iterations` is the most NSEC3 hash iterations the validator computes
 a proof for. RFC 9276 asks zones to use 0, and deployed zones rarely use more
 than a few. A denial whose proof needs NSEC3 records above the limit is served
 without AD, with EDE 27 (Unsupported NSEC3 Iterations Value), once the records'
 signatures have validated; a zone cut such records would prove is not judged,
 and the zone below it is treated as indeterminate. 0 is allowed.
+
+`auth-server-slots` bounds what the resolver keeps per nameserver name: its
+addresses, transport signal, backoffs, round-trip times and the counters that
+`stats auth-transports` shows. It counts the servers that no cached zone
+lists. Once it holds more of those than this, it evicts the least recently
+used of them, and adds what they counted to one row of that report, "(N
+evicted)". A server that a cached zone lists is never evicted, since the
+zone's queries use it, and takes no slot: the resolver holds those as well,
+and they go with their zones' NS RRsets. Nor is a server evicted within twice
+`query-budget` of its last use, while a referral or an address lookup may
+still be filling it in before the zone lists it; a burst of new names can take
+the resolver over the slots for that long. A server evicted and met again
+starts over, and learns its addresses and transport signal again, from the
+cache where it holds them. A query that still uses an evicted server loses
+none of its counts, and the addresses and signal a referral gives it reach the
+server the zone lists; what it learns of backoffs, round-trip times and a
+signal in a response is lost until it learns them again. A negative value is
+refused; 0 is the default. Changing it takes a restart.
+
+`detailed-transport-stats` adds to the `imr-auth-transports` report (the
+JSON that `stats auth-transports --json` shows) what each server's transport
+signal was read from: `signal_path`, each RRset on the path with its
+validation state (secure, insecure, bogus or unknown), and `signal_records`,
+every SVCB record of those RRsets as published, one entry per record, with
+`signal_records_missing` when an RRset on the path is no longer in the cache.
+A signal with no path lists the RRset at the server's own `_dns.` name. The
+report marks itself `"details": true`. The records are read from the cache
+when the report is made, and nothing is looked up or kept for them, so they
+show what the cache holds then. Off, the default, the report is as it was. A
+reload applies a change; no restart is needed. Either way, a server whose
+signal was read through an alias has `signal_alias`, the owner each alias led
+to, in the order followed.
 
 ## Test-harness switches
 
@@ -466,10 +542,11 @@ A change to any of them takes a restart.
 **`priming: false`**
 - **What it does.** It seeds the cache from `root-hints` as they stand and
   marks it primed, without asking the roots for their NS RRset.
-- **Why a harness needs it.** A harness that starts its scripted servers only
-  once the resolver accepts connections needs this switch. Otherwise the
-  resolver opens its listeners only after priming has succeeded, and never
-  becomes ready.
+- **Why a harness uses it.** A harness that starts its scripted servers only
+  once the resolver accepts connections used to need this switch: the
+  resolver opened its listeners only after priming had succeeded, and never
+  became ready. The listeners open at once now, and the switch still spares
+  the harness the priming query.
 - **What still happens.** The root NS is still refreshed from the live roots
   before the hints' copy expires, unless `root-refresh` is false.
 

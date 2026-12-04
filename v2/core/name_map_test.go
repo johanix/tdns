@@ -71,6 +71,21 @@ func TestNameMapRemoveFolds(t *testing.T) {
 	}
 }
 
+// RemoveIf folds as Remove does, and deletes only what cond accepts.
+func TestNameMapRemoveIf(t *testing.T) {
+	nm := NewNameMap[int]()
+	nm.Set("ns1.example.com.", 1)
+	if nm.RemoveIf("NS1.EXAMPLE.COM.", func(v int) bool { return v == 2 }) || !nm.Has("ns1.example.com.") {
+		t.Error("RemoveIf deleted a value cond refused")
+	}
+	if !nm.RemoveIf("NS1.Example.COM.", func(v int) bool { return v == 1 }) || nm.Has("ns1.example.com.") {
+		t.Error("RemoveIf with another spelling left the entry cond accepted")
+	}
+	if nm.RemoveIf("absent.example.", func(int) bool { return true }) {
+		t.Error("RemoveIf reported deleting an absent name")
+	}
+}
+
 // Iteration exposes canonical keys, and every view of the map agrees on them.
 // A caller that builds one list from Keys and another from Iter must not get
 // two different sets of names.

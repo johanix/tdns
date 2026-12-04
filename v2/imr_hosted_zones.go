@@ -110,7 +110,7 @@ func ownZonePending(conf *Config, zone string) bool {
 // goes where any other goes, and the answer is the published zone's, through
 // the parent's delegation and validated through the parent's DS (#863).
 func (zd *ZoneData) modifiedDownstream() bool {
-	return zd != nil && zd.Options[OptModifiedDownstream]
+	return zd != nil && zd.Option(OptModifiedDownstream)
 }
 
 // forgetResolverSource drops what the running resolver holds about zone, after
@@ -134,14 +134,15 @@ func forgetResolverSource(zone string) {
 
 // servesQueries reports whether zd answers queries now, by the tests
 // DefaultQueryHandler applies before it hands one to QueryResponder: the zone
-// has published data, no service-impacting error, is not withheld, and has not
-// passed SOA EXPIRE. A zone held only for transfer answers nothing, and nor does
-// an agent, which answers no ordinary query.
+// has servable published data (a zone that signs its own content has signed
+// it), no service-impacting error, is not withheld, and has not passed SOA
+// EXPIRE. A zone held only for transfer answers nothing, and nor does an agent,
+// which answers no ordinary query.
 func (zd *ZoneData) servesQueries() bool {
 	if Globals.App.Type == AppTypeAgent || zd.ZoneStore == XfrZone {
 		return false
 	}
-	return zd.HasPublishedData() && !zd.HasServiceImpactingError() && !zd.Withheld() && !zd.HasExpired()
+	return zd.hasServableData() && !zd.HasServiceImpactingError() && !zd.Withheld() && !zd.HasExpired()
 }
 
 // localResponse is zd's response to <qname, qtype> asked with DO set, as a
