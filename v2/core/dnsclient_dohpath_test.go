@@ -101,3 +101,28 @@ func TestDoHPathWrongPathIs404(t *testing.T) {
 		t.Fatalf("Exchange to /dns-query: err = %v, want a 404", err)
 	}
 }
+
+// TestDoHErrorHidesPath: a failed request must not print the DoH path.
+// net/http's *url.Error quotes the whole request URL, and the path may
+// be a per-user token.
+func TestDoHErrorHidesPath(t *testing.T) {
+	ts := httptest.NewTLSServer(http.NotFoundHandler())
+	addr := ts.Listener.Addr().String()
+	ts.Close() // nothing listens now: the dial fails
+
+	c := NewDNSClient(TransportDoH, "", nil, WithDoHPath("/u/secret?k=hidden"))
+	m := new(dns.Msg)
+	m.SetQuestion("kth.se.", dns.TypeA)
+	_, _, err := c.Exchange(m, addr, false)
+	if err == nil {
+		t.Fatal("Exchange to a closed port succeeded")
+	}
+	for _, leak := range []string{"secret", "hidden", "https://"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("error %q contains %q", err, leak)
+		}
+	}
+	if !strings.Contains(err.Error(), "HTTP request failed") {
+		t.Errorf("error %q lost its context", err)
+	}
+}

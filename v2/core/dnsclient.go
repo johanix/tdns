@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"strings"
 	"time"
 
@@ -288,6 +289,17 @@ func (c *DNSClient) dohURL(hostPort string) string {
 		u += "?" + query
 	}
 	return u
+}
+
+// urlErrCause strips the request URL from a net/http error. Its
+// *url.Error quotes the whole URL, and a DoH path may be a per-user
+// token (WithDoHPath) that does not belong in an error message.
+func urlErrCause(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		return uerr.Err
+	}
+	return err
 }
 
 // WithTsigSecret enables TSIG on the underlying miekg clients (Do53 / Do53-TCP /
@@ -576,9 +588,9 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 	hostPort := server
 
 	// Create HTTP request
-	url := c.dohURL(hostPort)
+	reqURL := c.dohURL(hostPort)
 	if debug {
-		c.log().Printf("*** DoH sending HTTPS POST to %s opcode: %s qname: %s rrtype: %s", url, dns.OpcodeToString[msg.Opcode], msg.Question[0].Name, dns.TypeToString[msg.Question[0].Qtype])
+		c.log().Printf("*** DoH sending HTTPS POST to %s opcode: %s qname: %s rrtype: %s", reqURL, dns.OpcodeToString[msg.Opcode], msg.Question[0].Name, dns.TypeToString[msg.Question[0].Qtype])
 	}
 
 	// Ask net/http which connection it ended up using; the URL names a host,
@@ -592,9 +604,9 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 		},
 	})
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(packed))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(packed))
 	if err != nil {
-		return nil, 0, "", fmt.Errorf("failed to create HTTP request: %v", err)
+		return nil, 0, "", fmt.Errorf("failed to create HTTP request: %v", urlErrCause(err))
 	}
 
 	req.Header.Set("Content-Type", "application/dns-message")
@@ -603,7 +615,7 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 	// Send request
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return nil, 0, remote, fmt.Errorf("HTTP request failed: %v", err)
+		return nil, 0, remote, fmt.Errorf("HTTP request failed: %v", urlErrCause(err))
 	}
 	defer resp.Body.Close()
 

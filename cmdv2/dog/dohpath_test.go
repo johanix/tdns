@@ -40,6 +40,26 @@ func TestParseServerDoHPath(t *testing.T) {
 	}
 }
 
+// TestParseServerDoHPathReplaced: dog keeps one options map across the
+// argument loop, so a later @server without a path must clear the path
+// an earlier one set, or the query goes to the earlier token path.
+func TestParseServerDoHPathReplaced(t *testing.T) {
+	opts, err := ParseServer("https://doh.example/u/abc", map[string]string{})
+	if err != nil {
+		t.Fatalf("first ParseServer: %v", err)
+	}
+	opts, err = ParseServer("https://doh.example/", opts)
+	if err != nil {
+		t.Fatalf("second ParseServer: %v", err)
+	}
+	if p, ok := opts["path"]; ok {
+		t.Errorf("path = %q after a URL with no path, want it unset", p)
+	}
+	if got := dohPathOptions(opts); got != nil {
+		t.Errorf("dohPathOptions = %d options, want none", len(got))
+	}
+}
+
 // TestDoHQueryUsesURLPath is the bug: @https://host/<token> was POSTed
 // to /dns-query and got 404. The server here answers only on the token
 // path; the client is built from the URL the way dog builds it.

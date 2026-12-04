@@ -1600,7 +1600,9 @@ func ParseServer(serverArg string, options map[string]string) (map[string]string
 
 	// A DoH query goes to the URL's path (and query), not /dns-query: a
 	// resolver may serve each user on a path of their own. Kept encoded,
-	// as typed. The other transports have no path and ignore it.
+	// as typed. The other transports have no path and ignore it. Every
+	// @server sets or clears it: options outlives the argument loop, and
+	// a later @server without a path must not inherit an earlier one's.
 	target := u.EscapedPath()
 	if target == "/" {
 		target = ""
@@ -1610,6 +1612,8 @@ func ParseServer(serverArg string, options map[string]string) (map[string]string
 	}
 	if target != "" {
 		options["path"] = target
+	} else {
+		delete(options, "path")
 	}
 
 	if strings.HasSuffix(options["server"], "/") {
