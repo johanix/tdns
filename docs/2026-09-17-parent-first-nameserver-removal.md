@@ -69,6 +69,54 @@ The parent's answer is bounded at 60 seconds. UPDATE is tried twice, one
 second apart: enough for one BADKEY re-bootstrap. Someone is waiting on the
 answer, so a REFUSED is not retried with the background sync's backoff.
 
+Each UPDATE waits up to `updateReadTimeout` (15 s) for its answer, not the DNS
+library's 2 s: a parent answers once the change is applied and published, and
+may first validate the child's glue (`UpdateApplyTimeout` is 10 s).
+
+An attempt that gets no answer is not one the parent did not apply (#1158). The
+parent may have applied it and answered after the child stopped listening, and
+a resend then deletes a record that is gone, which a tdns parent answers
+NXRRSET (#843). So after an unanswered attempt, the answers are not taken at
+their word (`sendUpdateAttempts`, `parentServesUpdate`):
+
+- an NXRRSET to a resend, and running out of attempts with the last one
+  unanswered, are settled by reading what the parent's nameservers serve. An
+  attempt counts as unanswered when any one of the target's addresses gave no
+  answer, even if another address then answered: the first may be the one that
+  applied the change. If the parent serves what the UPDATE asked for (every
+  record it adds, none it deletes), the change is confirmed;
+- if it does not, the NXRRSET stands as a refusal, and an UPDATE that never got
+  an answer is reported as failed;
+- if the parent cannot be read, the outcome is unknown and is reported as such,
+  not as a refusal.
+
+A record missing from an answer reads as a record the parent deleted, so the
+read is one that cannot be short or from the wrong server (`readBackQuery`). It
+goes over TCP, since a delegation with many nameservers and glue does not fit a
+UDP answer and the part that does not is simply absent. At or below the
+delegation it counts only as a referral to the child zone: a server that hosts
+the child as well as the parent answers there authoritatively, from the child's
+own data, which says nothing about the parent's delegation. DS, which the parent
+answers authoritatively, is the exception, and names elsewhere may be answered
+either way. A truncated answer, an authoritative answer where only a referral
+counts, or an empty NOERROR from a nameserver that is neither, makes that
+nameserver unreadable, and the next one is asked. Owner names are compared
+without regard to case.
+
+A referral shows the delegation's NS RRset in full, in its authority section, but
+only the glue the parent chooses to put in its additional section: a parent may
+leave glue out, or serve it for a nameserver that is no longer in the NS set and
+not show it. So a record seen there is there, and one not seen may still be
+served. Such an answer can refute an UPDATE (a glue record it deletes is shown)
+and confirm an add, but never confirm a delete. An UPDATE for which nothing can
+be told from the answers, glue alone, is reported as unknown.
+
+The read ends when the sender's context is cancelled, and a read cut short
+confirms nothing. That includes the lookups that find the parent and its
+nameservers when they are not known yet. A sender cancelled while it waits to
+learn whether the UPDATE was applied returns an error that carries the
+cancellation as well as why the UPDATE had failed.
+
 The three steps run detached from the caller's cancellation. A client that
 hangs up after step 1 must not leave the zone half-changed with nobody to undo
 it.
@@ -109,6 +157,9 @@ moment it is asked, so the order itself is under test. Covered:
 - zones without `parentsync` unchanged;
 - a DNS UPDATE refusal and its EDE;
 - the plan filter;
+- a delete the parent applies and answers late, past the old 2 s timeout, and
+  the read-back of an unanswered attempt (`v2/delsync_readback_test.go`, against
+  a stand-in parent that serves UPDATE over TCP and queries over UDP);
 - the kept-nameserver glue split.
 
 Also covered: an API update and a DNS UPDATE that arrive during the parent wait
