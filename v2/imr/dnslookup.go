@@ -457,7 +457,8 @@ var backoffProbeHold = core.DefaultClientTimeout
 // time passes between holdForExchange and the start of the exchange, so
 // three timeouts exactly could run out just before the exchange ended. The
 // claim is given back its own hold when the exchange ends
-// (backoffClaim.exchangeEnded); this bound only matters should that never
+// (backoffClaim.exchangeEnded), or for lameness on the zone when it is booked
+// (backoffClaim.bookZoneLameness); this bound only matters should neither
 // come.
 const backoffProbeExchangeHold = 4 * core.DefaultClientTimeout
 
@@ -495,11 +496,16 @@ func (imr *Imr) selectOrProbe(ctx context.Context, qname string, qtype uint16, s
 // With a zone, a SERVFAIL is not booked while the zone's backoff holds the
 // endpoint; when only the server backoff held it, the SERVFAIL is booked on
 // the zone, as any is, with the zone's next probe claimed. Either way the
-// server backoff is then cleared, the server having answered. Any other
-// answer clears the backoff, as it always does. A query that stalled past
-// its claim's hold sends nothing: the probe may be another query's by then
-// (backoffClaim.mayDial). Once sent, the probe holds its claim until its
-// exchange ends, however long that takes (backoffClaim.holdForExchange).
+// server backoff is then cleared, the server having answered. Lameness
+// (cache.RcodeIsLame) is booked before the server backoff is cleared: on
+// the zone, or with no zone in its place. Any other answer clears the
+// backoff, as it always does. A minimisation step books
+// none of these answers, and its probe, so answered, gives its claim back
+// for the original question (backoffClaim.releaseAnswered). A query that
+// stalled past its claim's hold sends nothing: the probe may be another
+// query's by then (backoffClaim.mayDial). Once sent, the probe holds its
+// claim until its exchange ends, however long that takes
+// (backoffClaim.holdForExchange).
 //
 // An endpoint held back as lame or broken (cache.RcodeIsLame: REFUSED,
 // NOTAUTH, NOTIMP) is not probed, nor one whose endpoint cannot be resolved.
@@ -647,10 +653,15 @@ func (c *backoffClaim) holdForExchange(ep endpointDial, zone *cache.Zone, t core
 }
 
 // exchangeEnded gives the claim back the hold it was made with, now that
-// the probe's exchange has ended: the next probe of the endpoint waits until
-// backoffProbeHold after this one was claimed, or goes at once when the
-// exchange took longer than that. A claim that no longer holds is left as
-// it is. Nil-safe.
+// the probe's exchange has ended and tryServer has booked its answer: the
+// next probe of the endpoint waits until backoffProbeHold after this one was
+// claimed, or goes at once when the exchange took longer than that. A claim
+// that no longer holds is left as it is: one on a backoff the answer cleared
+// is gone with it, one the booking of a SERVFAIL replaced with the zone's
+// next probe (Zone.BookEndpointProbeAnswer) is that probe's, held for
+// backoffProbeHold from the booking, and one on a zone's backoff the answer
+// made lame was given its hold by the booking (bookZoneLameness), a lame
+// entry holding no claim to move. Nil-safe.
 func (c *backoffClaim) exchangeEnded(now time.Time) {
 	if c == nil {
 		return
@@ -660,6 +671,26 @@ func (c *backoffClaim) exchangeEnded(now time.Time) {
 	}
 	if c.zone != nil && c.zone.MoveEndpointBackoffProbe(c.key.Addr, c.key.Port, c.key.Transport, c.zoneUntil, now, c.zoneHold) {
 		c.zoneUntil = c.zoneHold
+	}
+}
+
+// bookZoneLameness books rcode, lameness that answers the probe of ep over
+// t, on zone's backoff, and gives c's claim on that backoff the hold it was
+// made with in the same step (Zone.BookEndpointProbeLameness), as
+// exchangeEnded gives it for any other answer once it is booked. Once the
+// entry is lame exchangeEnded cannot: a lame entry holds no claim, and the
+// exchange's hold (holdForExchange) was left on it. A SERVFAIL booked over
+// the lameness, by a query already in flight, then had the zone's next
+// probe wait for the exchange hold instead of the probe's own. A claim that
+// holds nothing on zone's backoff, or none at all (nil-safe), moves nothing,
+// and the lameness is booked all the same.
+func (c *backoffClaim) bookZoneLameness(zone *cache.Zone, ep endpointDial, t core.Transport, rcode uint8, debug bool) {
+	var until, hold time.Time
+	if c.claims(ep, t) && c.zone == zone {
+		until, hold = c.zoneUntil, c.zoneHold
+	}
+	if zone.BookEndpointProbeLameness(ep.addr, ep.keyPort, t, rcode, until, hold, debug) {
+		c.zoneUntil = hold
 	}
 }
 
@@ -731,6 +762,22 @@ func (c *backoffClaim) releaseUnused(fam cache.AddressFamily) {
 	if fam == c.family {
 		c.familyAt = time.Time{}
 	}
+	c.release()
+}
+
+// releaseAnswered ends the claim of a probe that was sent and answered, for
+// a query whose answer is not the one the probe is for and books nothing: a
+// minimisation step's (tryServer). A backoff the answer cleared took its
+// claim with it; the claim on one it left as it was is ended here. The
+// question sent next, the original one, is then the probe of the endpoint.
+// Held, the claim kept it from being sent at all. The probe of the claim's
+// address family is not given back: the exchange was that probe, and
+// tryServer recorded its result as one. Nil-safe.
+func (c *backoffClaim) releaseAnswered() {
+	if c == nil {
+		return
+	}
+	c.familyAt = time.Time{}
 	c.release()
 }
 
@@ -1185,14 +1232,19 @@ func (imr *Imr) anotherPassAfter(ctx context.Context, budget *signalWaitBudget, 
 // ServerAddrXportTuple's: the claim under which the attempt may dial an
 // endpoint in backoff (orBackoffProbe), which tryServer releases if it dials
 // nothing, and gives back the part it did not use if it dials an endpoint
-// usable after all instead (backoffClaim.releaseUnused). The zero value
-// holds the attempt to nothing.
+// usable after all instead (backoffClaim.releaseUnused). qminStep is a
+// minimisation step's attempt (askServers with bookLameness false), whose
+// SERVFAIL to such a probe tryServer books nothing for, and whose claim it
+// gives back when the answer leaves the probe to the original question
+// (backoffClaim.releaseAnswered). The zero value holds the attempt to
+// nothing.
 type attemptSelection struct {
 	family       cache.AddressFamily
 	probe        bool
 	tried        map[passTuple]bool
 	dnskey       *dnskeyAttempt
 	backoffProbe *backoffClaim
+	qminStep     bool
 }
 
 // suspectWithoutProbe reports whether addr, the address an attempt is about
@@ -3038,7 +3090,15 @@ func buildQuery(qname string, qtype uint16, withOOTS bool) (*dns.Msg, error) {
 // outcome by the same endpoint, not a fresh reading: a signal update during
 // the exchange may have moved the port, and the answer came from the
 // endpoint tried. zone is the zone the query is for (nil when none is
-// known): an endpoint lame for it is not chosen (endpointFor).
+// known): an endpoint lame for it is not chosen (endpointFor). The answer to
+// a probe of an endpoint in backoff is booked here, before tryServer
+// returns, and the caller books none of it: lameness the question books, on
+// the zone, or with no zone in place of the server backoff
+// (AuthServer.ReplaceEndpointAddrBackoffForRcode); a SERVFAIL for a zone
+// (probeAnswerKeepsBackoff); and an answer that clears the zone's backoff.
+// A minimisation step's probe answered with a
+// refusal, SERVFAIL or NOTIMP gives its claim back here as well
+// (backoffClaim.releaseAnswered).
 //
 // class is whose query it is, for the per-class answer counters. sel is
 // what selection decided for the attempt (attemptSelection).
@@ -3048,9 +3108,15 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// time, it kept the next query from probing the endpoint (orBackoffProbe).
 	// So does one whose attempt went to an endpoint usable after all, which
 	// it dialed in place of the probe, except for the probe of the address
-	// family that exchange was of (backoffClaim.releaseUnused).
+	// family that exchange was of (backoffClaim.releaseUnused). A probe that
+	// was sent gets back the hold it was claimed with once its answer is
+	// booked: as tryServer returns (backoffClaim.exchangeEnded), or, for
+	// lameness booked on the zone, in that booking
+	// (backoffClaim.bookZoneLameness). A minimisation step's probe whose
+	// answer leaves the probe to the original question gives its claim
+	// back instead (stepAnswered, backoffClaim.releaseAnswered).
 	var ep endpointDial
-	exchanged, probing := false, false
+	exchanged, probing, stepAnswered := false, false, false
 	if sel.backoffProbe != nil {
 		defer func() {
 			switch {
@@ -3058,6 +3124,10 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 				sel.backoffProbe.release()
 			case !probing:
 				sel.backoffProbe.releaseUnused(cache.FamilyOf(ep.addr))
+			case stepAnswered:
+				sel.backoffProbe.releaseAnswered()
+			default:
+				sel.backoffProbe.exchangeEnded(time.Now())
 			}
 		}()
 	}
@@ -3218,9 +3288,6 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	start := time.Now()
 	r, _, xres, err := core.ExchangeCtxWithResult(ctx, c, m, dial, imr.Debug)
 	rtt := time.Since(start)
-	if probing {
-		sel.backoffProbe.exchangeEnded(time.Now())
-	}
 	// A TC=1 truncation upgrade is a size-driven fact about this exchange (not a
 	// failure); record it regardless of the subsequent TCP outcome.
 	if xres.Truncated {
@@ -3294,8 +3361,86 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			ep.server.IncrementFailedCounter(xres.WireTransport)
 			return nil, rtt, eff, ep, qerr
 		}
-		if !probing || !probeAnswerKeepsBackoff(r.MsgHdr.Rcode, zone) {
+		// lame: the answer to a probe is lameness (rcodeIsLame) that the
+		// question books, as askServers books it for any other query: not a
+		// minimisation step's question, nor a refusal of a DS query
+		// (refusalIndicatesLameness).
+		lame := probing && !sel.qminStep && rcodeIsLame(r.MsgHdr.Rcode, zone != nil) && refusalIndicatesLameness(qtype, r.MsgHdr.Rcode)
+		switch rcode := r.MsgHdr.Rcode; {
+		case lame:
+			// Lameness that answers a probe: REFUSED or NOTAUTH for a
+			// zone, NOTIMP with or without one. It is booked here, before
+			// the server backoff is cleared and before the response hooks
+			// run, for the reason a zone's SERVFAIL is (below): booked by
+			// askServers after the hooks, the endpoint was held back by
+			// neither backoff while they ran, and a query in between sent
+			// it ordinary traffic. On a zone the lameness is booked even
+			// when the zone's backoff holds the endpoint already: it takes
+			// the endpoint out of probing. The probe's claim on the zone's
+			// backoff is given its hold in the same step
+			// (backoffClaim.bookZoneLameness). With no zone the lameness
+			// takes the place of the server backoff, in one step.
+			if zone != nil {
+				sel.backoffProbe.bookZoneLameness(zone, ep, eff, uint8(rcode), imr.Debug)
+				ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, eff)
+			} else {
+				ep.server.ReplaceEndpointAddrBackoffForRcode(ep.addr, ep.keyPort, eff, uint8(rcode))
+			}
+			if imr.Debug {
+				imr.lgDns().Debug("tryServer: lame answer to a probe in backoff", "rcode", dns.RcodeToString[rcode],
+					"server", server.Name, "addr", addr, "zone", zone != nil)
+			}
+		case !probing || !probeAnswerKeepsBackoff(rcode, zone):
 			ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, eff)
+		case zone != nil:
+			// A SERVFAIL that answers a probe for a zone. The server
+			// answered, so its backoff, which is for not answering, is
+			// cleared, but only once the SERVFAIL is booked on the zone,
+			// when the zone's backoff did not hold the endpoint: cleared
+			// first, a query in between found the endpoint held back by
+			// neither backoff and sent it ordinary traffic. The booking
+			// claims the zone's next probe of the endpoint with it
+			// (Zone.BookEndpointProbeAnswer), so the zone's next query
+			// waits as after any probe. Over a zone backoff that holds the
+			// endpoint the SERVFAIL is not booked: like a probe that
+			// fails, it confirms that backoff and must not lengthen it. A
+			// minimisation step books nothing, as it books no refusal: the
+			// original question does (askServers).
+			//
+			// Both are done here, before the claim is given back its hold
+			// (exchangeEnded, deferred) and before askServers runs the
+			// response hooks. Done after them, the server backoff held,
+			// with its probe claimed, while the hooks ran, and a query for
+			// another zone the server answers for sent nothing; and an
+			// exchange that took longer than backoffProbeHold got its
+			// claim back already run out, and a query in between sent a
+			// second probe.
+			booked := !sel.qminStep && zone.BookEndpointProbeAnswer(ep.addr, ep.keyPort, eff, uint8(rcode), time.Now(), backoffProbeHold, imr.Debug)
+			ep.server.RecordEndpointAddrSuccess(ep.addr, ep.keyPort, eff)
+			if imr.Debug {
+				imr.lgDns().Debug("tryServer: answer to a probe in backoff", "rcode", dns.RcodeToString[rcode],
+					"server", server.Name, "addr", addr, "zone", zone.ZoneName, "booked", booked)
+			}
+		}
+		// The rest of a probe's answer is handled here too, before the
+		// claim is given back its hold and before askServers runs the
+		// response hooks. Handled after them, the claim held while they
+		// ran, and a query for the same zone sent nothing, though the
+		// server had answered; or, after an exchange longer than
+		// backoffProbeHold, the claim was given back already run out, and
+		// such a query sent a second probe beside the original question.
+		if probing {
+			switch r.MsgHdr.Rcode {
+			case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeServerFailure, dns.RcodeNotImplemented:
+				// A minimisation step books none of these, and leaves
+				// the probe to the original question, sent next
+				// (askServers): its claim is given back, deferred.
+				stepAnswered = sel.qminStep
+			default:
+				// Any other answer clears the zone's backoff, as
+				// askServers clears it for any answer to anything else.
+				zone.RecordZoneEndpointSuccess(ep.addr, ep.keyPort, eff)
+			}
 		}
 		ep.server.IncrementUsedCounter(xres.WireTransport, class)
 		if ep.redirect {
@@ -3312,9 +3457,23 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	return r, rtt, eff, ep, nil
 }
 
+// rcodeIsLame is cache.RcodeIsLame for a reply's full rcode, the header's
+// four bits with the OPT's extended ones above them. An extended rcode is no
+// lameness, whatever its low bits, as askServers, which matches whole
+// rcodes, treats it: truncated to eight bits, 260 read as NOTIMP.
+func rcodeIsLame(rcode int, zoneScoped bool) bool {
+	return rcode >= 0 && rcode <= 0xF && cache.RcodeIsLame(uint8(rcode), zoneScoped)
+}
+
 // probeAnswerKeepsBackoff reports whether tryServer leaves the server backoff
 // of an endpoint in backoff as it is when rcode answers a probe of it
-// (orBackoffProbe), rather than clear it as any other answer does: an rcode
+// (orBackoffProbe), rather than clear it as any other answer does. It is not
+// asked about lameness that the question books: tryServer books that first,
+// on the zone before it clears the server backoff, or with no zone in place
+// of the server backoff (AuthServer.ReplaceEndpointAddrBackoffForRcode). A
+// lame rcode reaches it only when it is not booked, for a minimisation
+// step's question or a refusal of a DS query, and the server backoff is then
+// cleared. It is true for an rcode
 // askServers books on the ordinary schedule (SERVFAIL, and with no zone
 // REFUSED and NOTAUTH too; not lame, cache.RcodeIsLame). With no zone that
 // schedule is the server backoff's. askServers does not book such an answer
@@ -3323,10 +3482,10 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 // answered, so that the next such answer booked the first step of the
 // schedule again. With a zone the schedule is the zone's, and the server
 // backoff, the endpoint's for not answering, is cleared, since the server
-// answered, but by askServers, once it has booked the SERVFAIL on the zone
-// where it must be (Zone.BookEndpointProbeAnswer): cleared here first, a
-// query in between found the endpoint held back by neither and sent it
-// ordinary traffic.
+// answered, but only once tryServer has booked the SERVFAIL on the zone
+// where it must be (Zone.BookEndpointProbeAnswer): cleared first, as any
+// other answer clears it, a query in between found the endpoint held back
+// by neither and sent it ordinary traffic.
 func probeAnswerKeepsBackoff(rcode int, zone *cache.Zone) bool {
 	switch rcode {
 	case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeServerFailure:

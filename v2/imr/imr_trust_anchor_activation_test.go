@@ -17,6 +17,7 @@ import (
 
 	"github.com/johanix/tdns/v2/cache"
 	"github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -658,5 +659,41 @@ func TestAnAnchorsKeysComeOnlyFromTheRRsetThatValidates(t *testing.T) {
 					cache.CacheContextToString[crr.Context], cache.CacheContextToString[cache.ContextAnswer])
 			}
 		})
+	}
+}
+
+// The entry the fetch of a DS anchor's keys cached holds the fetched RRset
+// with a Bogus verdict and its EDE, as one that failed to validate before
+// the anchor's DS was seeded is left. The RRset validates against the
+// anchor, and the entry is made Secure in place: it loses the earlier
+// verdict's EDE too. Kept, a Secure entry with an EDE was answered SERVFAIL
+// (dispositionFor), not with AD.
+func TestAnAnchorsDNSKEYEntryMadeSecureLosesTheEarlierEDE(t *testing.T) {
+	const zone = "island.test."
+	key := newRefKey(t, zone)
+	signed := key.sign(t, key.key)
+	genuine := &core.RRset{Name: zone, Class: dns.ClassINET, RRtype: dns.TypeDNSKEY, RRs: signed[:1], RRSIGs: signed[1:]}
+	ds := key.key.ToDS(dns.SHA256)
+	ds.Hdr.Ttl = 3600
+	imr := newAnchorTestImr(t)
+	imr.anchorKeysFetch = func(context.Context, string) (*core.RRset, map[string]*cache.AuthServer, string, error) {
+		imr.Cache.Set(zone, dns.TypeDNSKEY, &cache.CachedRRset{Name: zone, RRtype: dns.TypeDNSKEY, RRset: genuine,
+			Context: cache.ContextAnswer, State: cache.ValidationStateBogus,
+			EDECode: edns0.EDEDNSSECBogus, EDEText: "No DNSKEY matches DS RRs of " + zone,
+			Expiration: time.Now().Add(time.Hour)})
+		return genuine, nil, "", nil
+	}
+	if err := imr.processTrustAnchorZone(context.Background(), zone, map[string][]*dns.DS{zone: {ds}}); err != nil {
+		t.Fatalf("processTrustAnchorZone: %v", err)
+	}
+	crr := imr.Cache.Get(zone, dns.TypeDNSKEY)
+	if crr == nil || crr.State != cache.ValidationStateSecure || !imr.Cache.HoldsRRset(crr, genuine) {
+		t.Fatalf("the cached DNSKEY entry is %+v; want the fetched RRset, Secure", crr)
+	}
+	if crr.EDECode != 0 || crr.EDEText != "" {
+		t.Errorf("the anchor's DNSKEY entry is Secure with EDE %d (%q); want none", crr.EDECode, crr.EDEText)
+	}
+	if d, _ := imr.dispositionFor(crr.State, crr.EDECode, true, nil); d != answerServeSecure {
+		t.Errorf("the anchor's DNSKEY entry is served as disposition %d; want %d, with AD", d, answerServeSecure)
 	}
 }
