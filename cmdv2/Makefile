@@ -64,7 +64,8 @@ install: check-root install-dirs
 # OS_VERSION mismatch only warns. Which trees exist is a property of that
 # host, not of this repo.
 #
-# cli/ also builds and installs dog/, so dog is not listed separately.
+# cli/ also builds and installs dog/ and ncli/, so neither is listed
+# separately.
 pkg: check-root install-dirs genalgs
 	$(MAKE) -C ./auth/ pkg
 	$(MAKE) -C ./signer/ pkg
@@ -74,7 +75,7 @@ pkg: check-root install-dirs genalgs
 
 TAR_VERSION:=v2
 TARFILE:=/tmp/usr.local.tdns.$(TAR_VERSION).tar.gz
-TAR_CONTENTS:=bin/tdns-cli bin/dog \
+TAR_CONTENTS:=bin/tdns-cli bin/dog bin/tdns-ncli \
 	libexec/tdns-imr libexec/tdns-auth \
 	libexec/tdns-agent libexec/tdns-signer
 

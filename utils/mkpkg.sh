@@ -6,7 +6,7 @@
 #             tarball.
 #
 #   usage: mkpkg.sh <pkgbase> <prefix> <file> [file ...]
-#   e.g.   mkpkg.sh tdns-cli /usr/local bin/tdns-cli bin/dog
+#   e.g.   mkpkg.sh tdns-auth /usr/local libexec/tdns-auth
 #
 # This is a near-verbatim sibling of labstuff's utils/mkpkg.sh. The ~20 lines
 # of duplication are deliberate: they are separate repos, and vendoring one
@@ -151,7 +151,7 @@ done
 SRCREV=$(git describe --dirty=+WiP --always 2>/dev/null || echo unknown)
 SRCBRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
 
-# tdns produces four packages from one repo, so a single hardcoded one-line
+# tdns produces five packages from one repo, so a single hardcoded one-line
 # COMMENT would describe none of them. Callers pass PKGCOMMENT; the default
 # below is the fallback for a hand-run invocation.
 COMMENT="${PKGCOMMENT:-$PKGBASE, part of the tdns DNS toolset}"
