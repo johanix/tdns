@@ -254,14 +254,17 @@ func TestAFirstLoadThatANewerReloadOvertookWhileItLoadedLeavesItsPolicyToThatRel
 	if !zoneIsReady(zd) {
 		t.Error("the zone is not Ready: the first load was never completed")
 	}
-	sigs := servedRRset(t, zd, h.zone, dns.TypeSOA).RRSIGs
-	if len(sigs) == 0 {
-		t.Error("the SOA is unsigned")
-	}
-	for _, rr := range sigs {
-		if sig, ok := rr.(*dns.RRSIG); ok && sig.Algorithm != dns.ECDSAP256SHA256 {
-			t.Errorf("the SOA is signed with algorithm %d, want the newer reload's %d", sig.Algorithm, dns.ECDSAP256SHA256)
+	signed := 0
+	for _, rr := range servedRRset(t, zd, h.zone, dns.TypeSOA).RRSIGs {
+		if sig, ok := rr.(*dns.RRSIG); ok {
+			signed++
+			if sig.Algorithm != dns.ECDSAP256SHA256 {
+				t.Errorf("the SOA is signed with algorithm %d, want the newer reload's %d", sig.Algorithm, dns.ECDSAP256SHA256)
+			}
 		}
+	}
+	if signed == 0 {
+		t.Error("the SOA is unsigned")
 	}
 	// The older config's algorithm never got a key.
 	keys, err := kdb.GetDnssecKeys(h.zone, DnskeyStateActive)
@@ -289,17 +292,20 @@ func TestAFirstLoadNothingOvertookIsCompletedByItself(t *testing.T) {
 	withLivePolicies(t, map[string]DnssecPolicy{})
 	prevSync := delegationSyncConf.Load()
 	t.Cleanup(func() { delegationSyncConf.Store(prevSync) })
-	var asked sync.WaitGroup
-	asked.Add(1)
+	asked := make(chan struct{})
 	var once sync.Once
 	firstBindProbe = func(z *ZoneData, zr ZoneRefresher) {
 		if z.ZoneName == h.zone {
-			once.Do(asked.Done)
+			once.Do(func() { close(asked) })
 		}
 	}
 
 	zd := h.reload(false, "base", pols)
-	asked.Wait() // the first load asked whether it was overtaken
+	select {
+	case <-asked: // the first load asked whether it was overtaken
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first load never asked whether it was overtaken; the probe was skipped")
+	}
 	if zd.firstBindOwed.Load() {
 		t.Error("a first load that nothing overtook left its completion owed")
 	}
@@ -412,9 +418,245 @@ func TestAFirstLoadThatAdoptedAPersistedCopyLeavesItsPolicyToANewerReload(t *tes
 		t.Errorf("the zone records %q bound to KSK algorithm %d; want %q bound to the newer reload's %d",
 			n, kskAlgOf(p), "base", dns.ECDSAP256SHA256)
 	}
+	signed := 0
 	for _, rr := range servedRRset(t, zd, "example.", dns.TypeSOA).RRSIGs {
-		if sig, ok := rr.(*dns.RRSIG); ok && sig.Algorithm != dns.ECDSAP256SHA256 {
-			t.Errorf("the SOA is signed with algorithm %d, want the newer reload's %d", sig.Algorithm, dns.ECDSAP256SHA256)
+		if sig, ok := rr.(*dns.RRSIG); ok {
+			signed++
+			if sig.Algorithm != dns.ECDSAP256SHA256 {
+				t.Errorf("the SOA is signed with algorithm %d, want the newer reload's %d", sig.Algorithm, dns.ECDSAP256SHA256)
+			}
 		}
+	}
+	if signed == 0 {
+		t.Error("the served SOA carries no signature")
+	}
+}
+
+// The wait for an owed refresher is asked again once the load is through. A manual
+// reload, a NOTIFY or the ticker's retry that starts while no reload is in
+// progress is admitted, and its load can take long; a reload that parses and
+// publishes its snapshot meanwhile has a snapshot that no longer defines the name
+// the zone has stored, which is what the completion would resolve. The zone was
+// quarantined for it (DnssecError) and the reload's refresher, skipped for a zone
+// in that state, never bound the new policy. The load now leaves the bind to the
+// refresher the reload owes.
+func TestAFirstLoadAdmittedBeforeAReloadParsedLeavesThePolicyToItsRefresher(t *testing.T) {
+	for _, trigger := range []string{"manual reload", "ticker retry"} {
+		t.Run(trigger, func(t *testing.T) {
+			authApp(t)
+			t.Cleanup(func() { firstBindProbe = nil })
+			prevRetry := firstLoadRetrySeconds
+			firstLoadRetrySeconds = 3600 // the manual reload's test: the ticker is not the one that loads it
+			if trigger == "ticker retry" {
+				firstLoadRetrySeconds = 1
+			}
+			t.Cleanup(func() { firstLoadRetrySeconds = prevRetry })
+			h := newReloadHarness(t, Conf.Internal.KeyDB, "admitted.config.example.", "online-signing")
+			const month = 30 * 86400
+			polOld := map[string]DnssecPolicy{"old": named(validFor(kskzsk(dns.ED25519, dns.ED25519), month), "old")}
+			polNew := map[string]DnssecPolicy{"new": named(validFor(kskzsk(dns.ED25519, dns.ED25519), 2*month), "new")}
+			withLivePolicies(t, map[string]DnssecPolicy{})
+			prevSync := delegationSyncConf.Load()
+			t.Cleanup(func() { delegationSyncConf.Store(prevSync) })
+
+			zd, zoneFile := waitingForItsFirstLoad(t, h, "old", polOld)
+			liveConfig.Store(&RuntimeConfig{DnssecPolicies: polOld})
+			if zd.refresherOwed() {
+				t.Fatal("the zone is owed a refresher; the test has lost its point")
+			}
+
+			// The engine is held at the end of the load that the trigger starts.
+			inFlight, release := make(chan struct{}), make(chan struct{})
+			var once, releaseOnce sync.Once
+			closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+			defer closeRelease()
+			firstBindProbe = func(z *ZoneData, zr ZoneRefresher) {
+				if z != zd || zr.Registered != nil {
+					return
+				}
+				once.Do(func() {
+					close(inFlight)
+					<-release
+				})
+			}
+			if err := os.WriteFile(h.file, zoneFile, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var resp chan RefresherResponse
+			if trigger == "manual reload" {
+				resp = make(chan RefresherResponse, 1)
+				h.engineConf.Internal.RefreshZoneCh <- ZoneRefresher{Name: h.zone, Force: true, Response: resp}
+			}
+			select {
+			case <-inFlight:
+			case <-time.After(15 * time.Second):
+				t.Fatal("the engine did not reach the end of the load")
+			}
+
+			// A reload names "new", and no longer defines "old": it has parsed and
+			// published its snapshot, and its refresher is not at the engine yet.
+			h.conf.Internal.DnssecPolicies, h.conf.Zones = polNew, zonesNaming(h, "new")
+			_, _, pending, err := h.conf.parseZones(context.Background(), true)
+			if err != nil || len(pending) != 1 {
+				t.Fatalf("parseZones: %d refreshers, err %v", len(pending), err)
+			}
+			liveConfig.Store(&RuntimeConfig{DnssecPolicies: polNew})
+			if !zd.refresherOwed() {
+				t.Fatal("the zone is not owed a refresher after the reload parsed; the test has lost its point")
+			}
+			closeRelease()
+
+			if resp != nil {
+				select {
+				case r := <-resp:
+					if r.Error {
+						t.Errorf("the engine refused the reload: %s", r.ErrorMsg)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("the engine did not answer the manual reload")
+				}
+			}
+			for deadline := time.Now().Add(10 * time.Second); !zd.firstBindOwed.Load(); time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the load did not leave its bind to the refresher that is owed")
+				}
+			}
+			if zd.HasError(DnssecError) {
+				zd.mu.Lock()
+				msg := zd.Errors[DnssecError].Msg
+				zd.mu.Unlock()
+				t.Fatalf("the load quarantined the zone for the policy the reload replaced: %s", msg)
+			}
+			if _, p, _ := policyState(zd); p != nil {
+				t.Error("the load bound a policy although a refresher with the current config was owed")
+			}
+
+			// The refresher arrives and completes the first load, with its own name
+			// and policies.
+			// The marker is for a name no refresher builds a zone for, answered when
+			// the engine is through with the reload's refresher. (Not a refresh of
+			// the zone: the engine reads the zone's fields as it dispatches one,
+			// while the refresh that this refresher started is still writing them.)
+			h.engineConf.Internal.RefreshZoneCh <- pending[0]
+			marker := ZoneRefresher{Name: "marker.config.example.", Wait: true, Response: make(chan RefresherResponse, 1)}
+			h.engineConf.Internal.RefreshZoneCh <- marker
+			select {
+			case <-marker.Response:
+			case <-time.After(15 * time.Second):
+				t.Fatal("the engine did not get through the reload's refresher")
+			}
+			if zd.firstBindOwed.Load() {
+				t.Error("the completion of the first load is still owed after the reload's refresher was applied")
+			}
+			if zd.HasServiceImpactingError() {
+				t.Errorf("the zone is in an error state: %s", zd.ErrorMsg)
+			}
+			if n, p, _ := policyState(zd); n != "new" || p == nil || validityOf(p) != 2*month {
+				t.Errorf("after the first load: %q bound with signature validity %d; want %q bound to the reload's definition", n, validityOf(p), "new")
+			}
+			if !zoneIsReady(zd) {
+				t.Error("the zone is not Ready: the first load was never completed")
+			}
+		})
+	}
+}
+
+// A zone a reload removes while its first load is in flight is not the zone's
+// registration any more, and the load binds, signs and records nothing for it: the
+// keys and the last-applied policy are the keystore's, under the zone's name, and
+// a registration of the zone that comes after finds them and is bound by them.
+func TestAFirstLoadOfAZoneAReloadRemovedBindsNoPolicyAndRecordsNone(t *testing.T) {
+	authApp(t)
+	kdb := Conf.Internal.KeyDB
+	t.Cleanup(func() { firstBindProbe = nil })
+	h := newReloadHarness(t, kdb, "removedbind.kept.config.example.")
+	withLivePolicies(t, map[string]DnssecPolicy{})
+	prevSync := delegationSyncConf.Load()
+	t.Cleanup(func() { delegationSyncConf.Store(prevSync) })
+
+	const gone = "removedbind.gone.config.example."
+	goneFile := filepath.Join(t.TempDir(), "zone")
+	body := gone + "\t3600\tIN\tSOA\tns1." + gone + " hostmaster." + gone + " 1 7200 1800 604800 7200\n" +
+		gone + "\t3600\tIN\tNS\tns1." + gone + "\n" + "ns1." + gone + "\t3600\tIN\tA\t192.0.2.53\n"
+	if err := os.WriteFile(goneFile, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if z, ok := Zones.Get(gone); ok {
+			z.stopPublisher()
+		}
+		Zones.Remove(gone)
+	})
+
+	conf := &Config{}
+	conf.Internal.KeyDB = kdb
+	conf.Internal.RefreshZoneCh = h.engineConf.Internal.RefreshZoneCh // the harness's engine
+	conf.Internal.BumpZoneCh = make(chan BumperData, 1)
+	pol := DnssecPolicyConf{Algorithm: "ED25519"}
+	pol.KSK.Lifetime, pol.ZSK.Lifetime, pol.CSK.Lifetime = "forever", "forever", "none"
+	pol.SigValidity = DnssecPolicySigValidityConf{Default: "30d", Dnskey: "30d", Ds: "30d"}
+	conf.Dnssec.Policies = map[string]DnssecPolicyConf{"base": pol}
+	kept := ZoneConf{Name: h.zone, Type: "primary", Store: "map", Zonefile: h.file, DnssecPolicy: "base", OptionsStrs: []string{"online-signing"}}
+	leaving := ZoneConf{Name: gone, Type: "primary", Store: "map", Zonefile: goneFile, DnssecPolicy: "base", OptionsStrs: []string{"online-signing"}}
+
+	inFlight, release := make(chan struct{}), make(chan struct{})
+	var once, releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	defer closeRelease()
+	firstBindProbe = func(z *ZoneData, zr ZoneRefresher) {
+		if z.ZoneName != gone {
+			return
+		}
+		once.Do(func() {
+			close(inFlight)
+			<-release
+		})
+	}
+
+	conf.Zones = []ZoneConf{kept, leaving}
+	if _, err := conf.ReloadZoneConfig(context.Background()); err != nil {
+		t.Fatalf("the reload that adds the zones: %v", err)
+	}
+	select {
+	case <-inFlight:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the engine did not reach the end of the first load of the second zone")
+	}
+	goneZd, ok := Zones.Get(gone)
+	if !ok {
+		t.Fatal("the zone is not registered while its first load is in flight; the test has lost its point")
+	}
+	conf.Zones = []ZoneConf{kept}
+	if _, err := conf.ReloadZoneConfig(context.Background()); err != nil {
+		t.Fatalf("the reload that removes the zone: %v", err)
+	}
+	if _, still := Zones.Get(gone); still {
+		t.Fatal("the reload did not remove the zone; the test has lost its point")
+	}
+
+	closeRelease()
+	marker := ZoneRefresher{Name: "marker.config.example.", Wait: true, Response: make(chan RefresherResponse, 1)}
+	h.engineConf.Internal.RefreshZoneCh <- marker
+	select {
+	case <-marker.Response:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the engine did not get through the first load")
+	}
+
+	if name, _, ok, err := GetZoneAppliedPolicy(kdb, gone); err != nil || ok {
+		t.Errorf("the load recorded a last-applied policy for the zone that was removed: %q %v %v", name, ok, err)
+	}
+	if keys, err := kdb.GetDnssecKeys(gone, DnskeyStateActive); err == nil && keys != nil && len(keys.KSKs)+len(keys.ZSKs) > 0 {
+		t.Errorf("the load made signing keys for the zone that was removed: %d KSK, %d ZSK", len(keys.KSKs), len(keys.ZSKs))
+	}
+	goneZd.mu.Lock()
+	bound := goneZd.DnssecPolicy != nil
+	goneZd.mu.Unlock()
+	if bound {
+		t.Error("the load bound a policy to the zone that was removed")
+	}
+	if z, registered := Zones.Get(gone); registered {
+		z.stopPublisher()
+		t.Error("the zone a reload removed while its first load was in flight is registered again")
 	}
 }

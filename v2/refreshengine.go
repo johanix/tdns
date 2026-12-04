@@ -165,15 +165,20 @@ func initialLoadZone(ctx context.Context, zd *ZoneData, zone string, zr ZoneRefr
 			// The refresh that failed may have taken long, and the policy this
 			// would bind is the config of the parse that built zr: a newer reload
 			// has the refresher that binds the zone's, as for a first load that
-			// succeeded (leaveFirstBindToNewerRefresher).
-			if zd.leaveFirstBindToNewerRefresher(zr) {
+			// succeeded (judgeFirstBind).
+			switch zd.judgeFirstBind(zr) {
+			case firstBindLeft:
 				lgEngine.Info("first load overtaken by a newer reload of the zone; its policy is left to that reload's refresher",
 					"zone", zone)
-			} else if cerr := completeFirstZonePolicyAndLoadIn(ctx, zd, conf, zd.DnssecPolicyName, zr.DnssecPolicies); cerr != nil {
-				lgEngine.Error("policy sync after adopting a persisted copy failed",
-					"zone", zone, "error", cerr)
-				zd.SetError(DnssecPolicyWarning, "DNSSEC policy sync failed: %v", cerr)
-				zd.LatestError = time.Now()
+			case firstBindGone:
+				lgEngine.Info("first load of a zone that is no longer registered; no policy bound", "zone", zone)
+			default:
+				if cerr := completeFirstZonePolicyAndLoadIn(ctx, zd, conf, zd.DnssecPolicyName, zr.DnssecPolicies); cerr != nil {
+					lgEngine.Error("policy sync after adopting a persisted copy failed",
+						"zone", zone, "error", cerr)
+					zd.SetError(DnssecPolicyWarning, "DNSSEC policy sync failed: %v", cerr)
+					zd.LatestError = time.Now()
+				}
 			}
 			// And install the real refresh interval, for the same reason. The
 			// success path below does this; a zone that adopted a copy has an
@@ -416,35 +421,69 @@ func (zr ZoneRefresher) overtaken(zd *ZoneData) bool {
 	return zr.Registered != nil && zr.ParseSeq < zd.latestParseSeq.Load()
 }
 
+// registrationGone reports whether zd is no longer the zone registered under its
+// name: a reload removed it, or another registration took the name.
+func (zd *ZoneData) registrationGone() bool {
+	cur, ok := Zones.Get(zd.ZoneName)
+	return !ok || cur != zd
+}
+
 // firstBindProbe is nil, and is set by a test that has to hold the engine at the
 // point a first load has its data in and has not yet committed a policy, or land
 // something there. It is called with the zone and the refresher, just before
-// leaveFirstBindToNewerRefresher asks whether the refresher has been overtaken.
+// judgeFirstBind decides.
 var firstBindProbe func(zd *ZoneData, zr ZoneRefresher)
 
-// leaveFirstBindToNewerRefresher is asked by a first load after its data is in
-// and before it commits a DNSSEC policy: the policy it holds is the config of
-// its own parse, and a reload that parsed while the load was in flight (a transfer
-// can take minutes) has queued a refresher with the newest config's. It reports
-// whether the load must leave the bind alone, and has recorded that the
-// completion is owed (ZoneData.firstBindOwed), for the refresher that is next in
-// the queue for the zone to finish.
+// firstBindVerdict is what a first load is told once its data is in and before it
+// commits a DNSSEC policy.
+type firstBindVerdict int
+
+const (
+	// firstBindGo: the load binds the policy it holds.
+	firstBindGo firstBindVerdict = iota
+	// firstBindLeft: a refresher with the config that is current is owed, and the
+	// load binds nothing. The completion is owed to it (ZoneData.firstBindOwed).
+	firstBindLeft
+	// firstBindGone: the zone is no longer the registered one, and the load binds,
+	// signs and records nothing.
+	firstBindGone
+)
+
+// judgeFirstBind is asked by a first load after its data is in and before it
+// commits a DNSSEC policy, which takes the load's time to reach: a transfer can
+// take minutes, and what was true when the refresher was admitted may not be.
+//
+// The registration it was loading may have gone (a reload removed the zone, or
+// another registration took its name). Binding, signing and recording the
+// policy of a zone that is not held would write keys and a last-applied policy
+// under a name that a later registration of the zone then finds and is bound by.
+//
+// A reload that parsed meanwhile has queued, or is about to queue, a refresher
+// with the newest config's. The policy a refresher from a parse holds is its own
+// parse's, and one that carries none (a `zone reload`, a NOTIFY, the ticker's retry)
+// binds the name the zone stored, which is the previous config's until that
+// refresher is applied (firstLoadWaitsForRefresher). Either way the load leaves the
+// bind to it, and has recorded that the completion is owed (ZoneData.firstBindOwed)
+// for the refresher that is next in the queue for the zone to finish.
 //
 // The dequeue checks the same before the load starts, and a refresher it drops
 // there is the zone's first bind for the newest one. This is that check for the
-// time the load took. What stays open is a parse that takes the zone's number
-// after this has asked, in the instructions before the bind: the refresher is
-// then applied before the newer parse, as one that finished before it would have
-// been, and the newest config's change of algorithm is the change it is.
-func (zd *ZoneData) leaveFirstBindToNewerRefresher(zr ZoneRefresher) bool {
+// time the load took. What stays open is a reload that parses, or a removal, after
+// this has asked, in the instructions before the bind: the load then ends as one
+// that finished before it would have, and the newest config's change of algorithm
+// is the change it is.
+func (zd *ZoneData) judgeFirstBind(zr ZoneRefresher) firstBindVerdict {
 	if firstBindProbe != nil {
 		firstBindProbe(zd, zr)
 	}
-	if !zr.overtaken(zd) {
-		return false
+	if zd.registrationGone() {
+		return firstBindGone
 	}
-	zd.firstBindOwed.Store(true)
-	return true
+	if zr.overtaken(zd) || zd.firstLoadWaitsForRefresher(zr) {
+		zd.firstBindOwed.Store(true)
+		return firstBindLeft
+	}
+	return firstBindGo
 }
 
 // firstLoadWaitsForRefresher reports whether a refresher for a zone that is
@@ -935,7 +974,7 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 			//	                          signed zone. A first load that a newer
 			//	                          parse overtakes while it loads is asked
 			//	                          again once its data is in
-			//	                          (leaveFirstBindToNewerRefresher): it
+			//	                          (judgeFirstBind): it
 			//	                          binds nothing, and the newer refresher
 			//	                          completes it (ZoneData.firstBindOwed)
 			//	another ZoneData          dropped: a later reload removed the zone
@@ -970,7 +1009,12 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 			//	the engine's merge, sync, first    go on, on the zone they hold. It is
 			//	load and refresh                   detached; nothing they write registers
 			//	                                   it, and the persist steps stop at the
-			//	                                   generation (B5b)
+			//	                                   generation (B5b). A first load stops
+			//	                                   short of the bind, the signing and the
+			//	                                   record of its policy, which are the
+			//	                                   keystore's and are under the zone's
+			//	                                   name for a later registration to find
+			//	                                   (judgeFirstBind)
 			//	SetError, ClearError, SetStatus    write the zone's own state and nothing
 			//	and the *Locked forms              in Zones: they used to end with a
 			//	                                   Zones.Set, which put a removed zone
@@ -1103,14 +1147,23 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 							}
 							continue
 						}
-						// The data is in, and the load may have taken a long time. A
-						// newer reload that parsed meanwhile has the config the zone
-						// is to be bound by, and its refresher is next for this zone.
-						if zd.leaveFirstBindToNewerRefresher(zr) {
+						// The data is in, and the load may have taken a long time. The
+						// zone may be gone, and a newer reload that parsed meanwhile
+						// has the config the zone is to be bound by, and its refresher
+						// is next for this zone (judgeFirstBind).
+						switch zd.judgeFirstBind(zr) {
+						case firstBindLeft:
 							lgEngine.Info("first load overtaken by a newer reload of the zone; its policy is left to that reload's refresher", "zone", zone)
 							if zr.Response != nil {
+								resp.Msg = fmt.Sprintf("RefreshEngine: zone %s is loaded; the config reload that is queued for it binds its DNSSEC policy", zone)
+								zr.Response <- resp
+							}
+							continue
+						case firstBindGone:
+							lgEngine.Info("first load of a zone that is no longer registered; no policy bound", "zone", zone)
+							if zr.Response != nil {
 								resp.Error = true
-								resp.ErrorMsg = fmt.Sprintf("refresher for zone %s superseded: a newer reload of the zone is queued behind it, which binds the zone's policy", zone)
+								resp.ErrorMsg = fmt.Sprintf("zone %s is not a zone this server holds", zone)
 								zr.Response <- resp
 							}
 							continue
@@ -1536,6 +1589,11 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 						noteRefreshFailure(zd, zone, err, "zone refresh failed")
 						continue
 					}
+					// The registration this loaded may be gone by now (judgeFirstBind).
+					if zd.judgeFirstBind(zr) != firstBindGo {
+						lgEngine.Info("first load of a dynamic zone that is no longer registered; no policy bound", "zone", zone)
+						continue
+					}
 
 					// completeFirstZonePolicyAndLoad, not the three steps by
 					// hand. This path used to install the snapshot, replay, and
@@ -1646,9 +1704,17 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 					// Clear RefreshError to allow the retry. Other categories
 					// (rollover-policy, config) are independent and survive.
 					zd.ClearError(RefreshError)
-					if _, err := initialLoadZone(ctx, zd, zone, ZoneRefresher{Name: zone, Force: true}, conf,
+					retry := ZoneRefresher{Name: zone, Force: true}
+					if _, err := initialLoadZone(ctx, zd, zone, retry, conf,
 						refreshCounters); err != nil {
 						noteRefreshFailure(zd, zone, err, "initial load retry failed")
+					} else if verdict := zd.judgeFirstBind(retry); verdict != firstBindGo {
+						// The load took long enough for the zone to go, or for a
+						// reload to publish a config that the stored name is not in:
+						// the retry carries no refresher of its own, and the one that
+						// is owed completes the first load.
+						lgEngine.Info("initial load retry: policy bind left alone",
+							"zone", zone, "zone_gone", verdict == firstBindGone)
 					} else {
 						if err := completeFirstZonePolicyAndLoad(ctx, zd, conf, zd.DnssecPolicyName); err != nil {
 							lgEngine.Error("initial load retry: policy sync failed", "zone", zone, "error", err)

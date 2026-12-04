@@ -142,7 +142,7 @@ type ZoneData struct {
 	handledParseSeq atomic.Uint64
 	// firstBindOwed is set when a first load got its data in and found, before it
 	// committed a DNSSEC policy, that a newer parse of the config had produced a
-	// refresher for the zone (leaveFirstBindToNewerRefresher). The completion of
+	// refresher for the zone (judgeFirstBind). The completion of
 	// the first load (the bind, the signing, the journal replay, the callbacks) is
 	// then owed to that refresher, which has the policy of the newest config: a
 	// first load that bound its own would create keys under an algorithm the newest
