@@ -140,6 +140,15 @@ type ZoneData struct {
 	// latestParseSeq is above it, a refresher of the newest parse is owed to the
 	// engine: it is queued, or about to be (refresherOwed).
 	handledParseSeq atomic.Uint64
+	// firstBindOwed is set when a first load got its data in and found, before it
+	// committed a DNSSEC policy, that a newer parse of the config had produced a
+	// refresher for the zone (leaveFirstBindToNewerRefresher). The completion of
+	// the first load (the bind, the signing, the journal replay, the callbacks) is
+	// then owed to that refresher, which has the policy of the newest config: a
+	// first load that bound its own would create keys under an algorithm the newest
+	// config no longer names, and the newest config's change of algorithm would be
+	// refused as one for a signed zone. Cleared by the refresher that completes it.
+	firstBindOwed atomic.Bool
 	//	RRs            RRArray
 	Data *core.NameMap[OwnerData]
 	// 20260415 johani: MP    *ZoneMPExtension // Multi-provider state; nil for non-MP zones
