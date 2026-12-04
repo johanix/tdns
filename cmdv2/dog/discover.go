@@ -225,7 +225,7 @@ func applyEndpoint(options map[string]string, e discovery.Endpoint) error {
 	discoveredTLS = cfg
 	if e.Transport == discovery.KindDoH {
 		options["dohpath"] = e.DoHPath // for the SERVER line
-		discoveredOpts = append(discoveredOpts, core.WithDoHPath(e.DoHPath))
+		discoveredOpts = append(discoveredOpts, core.WithDoHPath(core.ExpandDoHPath(e.DoHPath)))
 		if e.HTTPHost != "" {
 			discoveredOpts = append(discoveredOpts,
 				core.WithDoHHost(dohHost(e.HTTPHost, e.Port)))

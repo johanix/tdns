@@ -57,7 +57,7 @@ func TestDoHPathAndHost(t *testing.T) {
 		wantPath, wantHost string
 	}{
 		{nil, "/dns-query", addr},
-		{[]DNSClientOption{WithDoHPath("/q{?dns}"), WithDoHHost("dns.example.test")},
+		{[]DNSClientOption{WithDoHPath(ExpandDoHPath("/q{?dns}")), WithDoHHost("dns.example.test")},
 			"/q", "dns.example.test"},
 	} {
 		c0 := NewDNSClient(TransportDoH, "443", nil, c.opts...)

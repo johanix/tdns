@@ -6,16 +6,14 @@ package core
 
 import "strings"
 
-// DefaultDoHPath is the path DoH posts to when nothing names another.
-const DefaultDoHPath = "/dns-query"
-
 // ExpandDoHPath turns a dohpath URI template (RFC 9461 section 5, such as
-// "/dns-query{?dns}") into the path a POST goes to: every {...} expression is
-// dropped, since a POST carries the query in its body and no variable is
-// filled in. "" is DefaultDoHPath, and the path always starts with "/".
+// "/dns-query{?dns}") into the path a POST goes to, for WithDoHPath: every
+// {...} expression is dropped, since a POST carries the query in its body
+// and no variable is filled in. "" is /dns-query, and the path always starts
+// with "/".
 func ExpandDoHPath(tmpl string) string {
 	if tmpl == "" {
-		tmpl = DefaultDoHPath
+		tmpl = defaultDoHPath
 	}
 	var b strings.Builder
 	for {
@@ -36,15 +34,6 @@ func ExpandDoHPath(tmpl string) string {
 		p = "/" + p
 	}
 	return p
-}
-
-// WithDoHPath makes DoH post to the path of the dohpath template tmpl
-// (ExpandDoHPath) rather than to DefaultDoHPath. No effect on the other
-// transports.
-func WithDoHPath(tmpl string) DNSClientOption {
-	return func(c *DNSClient) {
-		c.DoHPath = ExpandDoHPath(tmpl)
-	}
 }
 
 // WithDoHHost makes DoH send host, as host or host:port, as the Host of its

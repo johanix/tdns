@@ -164,6 +164,16 @@ clients:
   including reading or changing stored key material, the truststore,
   credentials and `stop`, and **exists only on the local socket**. An access
   file entry with `role: admin` is refused.
+- One exception to "key material is admin": **read-write** may list, add and
+  delete TSIG keys (`keystore tsig list`, `add`, `delete`), so that a
+  provisioning application can manage its customers' keys. A key it adds is
+  owned by its certificate (`cert:<name>`), and it may delete only keys it
+  owns. It may not overwrite a key (`add --force`) or name a key's owner
+  (`add --owner`), and `delete` also refuses a key from the config file or one
+  that a zone still uses. An operator hands an existing key to a client with
+  `keystore tsig setowner --name <key> --owner cert:<name>` on the local
+  socket. Every other keystore command, and every SIG(0) and DNSSEC one, stays
+  admin.
 - Anything the daemon does not know a role for needs admin. The role of every
   command is in `v2/api_roles.go`.
 - The file must be owned by the daemon's user (or root) and not be writable

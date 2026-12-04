@@ -185,8 +185,15 @@ func ValidateConfig(v *viper.Viper, cfgfile string) error {
 		return fmt.Errorf("ValidateConfig: %v", err)
 	}
 
-	// The same refusals of a bad client-stats-slots the daemon applies at load.
+	// The same refusals of a bad client-stats-slots and auth-server-slots
+	// the daemon applies at load.
 	if err := config.Imr.Tuning.ValidateClientStatsSlots(); err != nil {
+		return fmt.Errorf("ValidateConfig: %v", err)
+	}
+	if err := config.Imr.Tuning.ValidateAuthServerSlots(); err != nil {
+		return fmt.Errorf("ValidateConfig: %v", err)
+	}
+	if err := config.Imr.DDR.Validate(); err != nil {
 		return fmt.Errorf("ValidateConfig: %v", err)
 	}
 	if err := config.AuthEngine.Tuning.Validate(); err != nil {

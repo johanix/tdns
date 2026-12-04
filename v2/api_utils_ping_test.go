@@ -28,3 +28,32 @@ func TestPingClientOnAdminSocket(t *testing.T) {
 		}
 	}
 }
+
+// The reply carries service.name, which tells apart several daemons on one
+// host, and leaves it out when the config has none.
+func TestPingServiceName(t *testing.T) {
+	named := &Config{}
+	named.Service.Name = "ns2.example."
+	for _, tc := range []struct {
+		conf *Config
+		want string
+	}{
+		{named, "ns2.example."},
+		{&Config{}, ""},
+		{nil, ""},
+	} {
+		r := httptest.NewRequest("POST", "/api/v1/ping", strings.NewReader(`{"Pings":0}`))
+		w := httptest.NewRecorder()
+		APIping(tc.conf)(w, r)
+		var pr PingResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &pr); err != nil {
+			t.Fatal(err)
+		}
+		if pr.ServiceName != tc.want {
+			t.Errorf("service name %q, want %q", pr.ServiceName, tc.want)
+		}
+		if tc.want == "" && strings.Contains(w.Body.String(), "ServiceName") {
+			t.Errorf("an empty service name is in the reply: %s", w.Body.String())
+		}
+	}
+}

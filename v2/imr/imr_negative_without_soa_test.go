@@ -150,6 +150,32 @@ func TestDenialWithoutSOAFromASecureZoneIsNotUsed(t *testing.T) {
 	}
 }
 
+// A denial without an SOA that is not used says why when no server is left:
+// DNSSEC Bogus from a zone held Bogus, RRSIGs Missing from one held Secure,
+// as a denial with an SOA and nothing signed does. The SERVFAIL carried no
+// EDE.
+func TestDenialWithoutSOAThatIsNotUsedSaysWhy(t *testing.T) {
+	cases := []struct {
+		name   string
+		secure bool
+		state  cache.ValidationState
+		ede    uint16
+	}{
+		{"zone held bogus", false, cache.ValidationStateBogus, dns.ExtendedErrorCodeDNSBogus},
+		{"zone held secure", true, cache.ValidationStateSecure, dns.ExtendedErrorCodeRRSIGsMissing},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			imr := negImr(t, map[string]negReply{negNX: {rcode: dns.RcodeNameError, aa: true}}, c.secure)
+			imr.Cache.SetZoneState(negZone, c.state)
+			got := askReferralImr(t, imr, negNX)
+			if got.Rcode != dns.RcodeServerFailure || edeOf(got) != c.ede {
+				t.Errorf("got %s, EDE %d; want SERVFAIL, EDE %d", dns.RcodeToString[got.Rcode], edeOf(got), c.ede)
+			}
+		})
+	}
+}
+
 // Only the zone's own NS RRset makes an authoritative empty reply a NODATA.
 // Some servers set AA on a genuine referral: an NS RRset below the zone is
 // still followed (Deckard's iter_ns_badaa). An NS RRset above the zone is an

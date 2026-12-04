@@ -15,7 +15,6 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
-	"github.com/miekg/dns"
 )
 
 // AddressBackoff tracks backoff state for a single (address, transport) tuple.
@@ -24,6 +23,13 @@ type AddressBackoff struct {
 	NextTry      time.Time // When this address can be tried again
 	FailureCount uint8     // Number of consecutive failures (1 = first failure, 2+ = second+ failure)
 	LastError    string    // Last error message (stored when debug mode is enabled)
+	// lame is whether the backoff holds the address back as lame or broken
+	// (RcodeIsLame) rather than on the ordinary failure schedule. A lame
+	// address is not probed while it is in backoff (claimProbe).
+	lame bool
+	// probeUntil is when the last probe of the address while it is in
+	// backoff (ClaimEndpointBackoffProbe) stops holding the next one back.
+	probeUntil time.Time
 }
 
 // AddrXport keys backoff state by both address and transport. A timeout on
@@ -63,10 +69,11 @@ type AuthServer struct {
 	// NOT host:port. DialAddr joins a port the latest oots signal assigned
 	// to the transport being dialed at the server's own name (endpoint.go),
 	// udp and tcp included; otherwise the client adds its default
-	// via net.JoinHostPort(addr, c.Port). Passing a host:port string through
-	// AddAddr makes JoinHostPort produce "[1.2.3.4:53]:53" because of the
-	// embedded colon, after which Dial tries to resolve "1.2.3.4:53" as a
-	// hostname and fails with "no such host". Always pass bare IPs.
+	// via net.JoinHostPort(addr, c.Port). A port joined on here would be
+	// joined on again ("[1.2.3.4:53]:853"), and an IPv6 address kept in
+	// brackets was wrapped twice ("[[2001:db8::1]]:853"): AddAddr and
+	// SetAddrs store an address in brackets bare and refuse one that carries
+	// a port (bareAddr). Always pass bare IPs.
 	Addrs []string
 	// TransportSignal is configuration only, a stub's (AddStub): its
 	// transports and their weights as a string, e.g. "doq:30,dot:70". What
@@ -103,6 +110,18 @@ type AuthServer struct {
 	// RTT estimates (guarded by mu). Used by prioritizeServers to prefer
 	// faster (address, transport) tuples.
 	RTTEstimates map[AddrXport]*RTTEstimate
+	// lastUse is when GetOrCreateAuthServer last handed the instance out,
+	// on the cache's use clock: what the auth-server slots evict by.
+	lastUse atomic.Uint64
+	// handedOut is the same moment as elapsed time since authServerEpoch,
+	// in nanoseconds: an instance handed out within the auth-server hold is
+	// not evicted (authserver_slots.go).
+	handedOut atomic.Int64
+	// foldedInto is set, under mu, when the instance is evicted from
+	// AuthServerMap: its counters were folded into that holder of the
+	// evicted instances' counts, and whatever a query still holding the
+	// instance counts afterwards goes there too (retire).
+	foldedInto *AuthServer
 }
 
 // NewAuthServer creates a new AuthServer instance with default values.
@@ -151,10 +170,50 @@ func (as *AuthServer) GetAddrs() []string {
 	return addrs
 }
 
+// bareAddr is addr as Addrs holds it: a bare IP. An address in brackets,
+// "[2001:db8::1]", is the bare one: the client adds the brackets when it
+// joins the port, and kept in them, the address was wrapped twice,
+// "[[2001:db8::1]]:853", and could not be dialed (#1203). An address that
+// carries a port is refused (ok false): the port is the transport's, or the
+// one the server's signal gives (DialAddr), and one joined on here would be
+// joined on again. So is the empty string.
+func bareAddr(addr string) (string, bool) {
+	addr = unbracket(addr)
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return "", false
+	}
+	return addr, addr != ""
+}
+
+// unbracket is addr without the brackets around it, "[2001:db8::1]" →
+// "2001:db8::1", and anything else unchanged. "[2001:db8::1]:853" is not in
+// brackets as a whole and is left as it is.
+func unbracket(addr string) string {
+	if n := len(addr); n > 2 && addr[0] == '[' && addr[n-1] == ']' {
+		return addr[1 : n-1]
+	}
+	return addr
+}
+
+// bareAddrs returns the addresses in addrs as Addrs holds them (bareAddr),
+// and those it refuses for carrying a port. An empty address is in neither.
+func bareAddrs(addrs []string) (kept, refused []string) {
+	for _, a := range addrs {
+		if b, ok := bareAddr(a); ok {
+			kept = append(kept, b)
+		} else if a != "" {
+			refused = append(refused, a)
+		}
+	}
+	return kept, refused
+}
+
 // AddAddr adds an address if it doesn't already exist, and if the server's
-// address-family policy allows it. Thread-safe.
+// address-family policy allows it. The address is stored bare, and one that
+// carries a port is not added (bareAddr). Thread-safe.
 func (as *AuthServer) AddAddr(addr string) {
-	if as == nil || addr == "" || !as.families.allows(addr) {
+	addr, ok := bareAddr(addr)
+	if as == nil || !ok || !as.families.allows(addr) {
 		return
 	}
 	as.mu.Lock()
@@ -167,12 +226,14 @@ func (as *AuthServer) AddAddr(addr string) {
 	as.Addrs = append(as.Addrs, addr)
 }
 
-// SetAddrs sets the addresses slice, less those the server's address-family
-// policy leaves out. Thread-safe.
+// SetAddrs sets the addresses slice, stored bare, less those that carry a
+// port (bareAddr) and those the server's address-family policy leaves out.
+// Thread-safe.
 func (as *AuthServer) SetAddrs(addrs []string) {
 	if as == nil {
 		return
 	}
+	addrs, _ = bareAddrs(addrs)
 	addrs = as.families.filter(addrs)
 	as.mu.Lock()
 	defer as.mu.Unlock()
@@ -184,9 +245,12 @@ func (as *AuthServer) SetAddrs(addrs []string) {
 	copy(as.Addrs, addrs)
 }
 
-// canonicalAddr returns an IP literal in canonical form ("0:0::1" → "::1"), and
-// anything else unchanged.
+// canonicalAddr returns an IP literal in canonical form ("0:0::1" → "::1"),
+// one in brackets included, and anything else unchanged.
 func canonicalAddr(addr string) string {
+	if b, ok := bareAddr(addr); ok {
+		addr = b
+	}
 	if ip := net.ParseIP(addr); ip != nil {
 		return ip.String()
 	}
@@ -425,8 +489,13 @@ func (as *AuthServer) DialAddr(addr string, t core.Transport) string {
 }
 
 // JoinDialAddr is addr, a bare IP, with port joined onto it; addr alone for
-// port 0, where the client adds the transport's default.
+// port 0, where the client adds the transport's default. An address in
+// brackets is taken as the bare one: JoinHostPort adds the brackets an IPv6
+// address needs, and joined as it is, it was wrapped twice,
+// "[[2001:db8::1]]:8853", which neither SplitHostPort nor Dial accepts
+// (#1203). Addrs holds bare IPs (bareAddr), but a caller may pass another.
 func JoinDialAddr(addr string, port uint16) string {
+	addr = unbracket(addr)
 	if port == 0 {
 		return addr
 	}
@@ -486,6 +555,10 @@ func (as *AuthServer) IncrementTransportCounter(t core.Transport) {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementTransportCounter(t)
+		return
+	}
 	if as.TransportCounters == nil {
 		as.TransportCounters = make(map[core.Transport]uint64)
 	}
@@ -507,6 +580,10 @@ func (as *AuthServer) IncrementUsedCounter(t core.Transport, class TrafficClass)
 	now := time.Now()
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementUsedCounter(t, class)
+		return
+	}
 	if as.UsedCounters == nil {
 		as.UsedCounters = make(map[core.Transport]uint64)
 		as.LastUsed = make(map[core.Transport]time.Time)
@@ -528,6 +605,10 @@ func (as *AuthServer) IncrementFailedCounter(t core.Transport) {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementFailedCounter(t)
+		return
+	}
 	if as.FailedCounters == nil {
 		as.FailedCounters = make(map[core.Transport]uint64)
 	}
@@ -542,6 +623,10 @@ func (as *AuthServer) IncrementTruncated() {
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementTruncated()
+		return
+	}
 	as.TruncatedCount++
 }
 
@@ -593,14 +678,18 @@ func (as *AuthServer) SnapshotTransportStats() TransportStats {
 // clears the counters in the same step, so that no query counted between the
 // two is lost: it lands either in this snapshot or in the next period.
 func (as *AuthServer) TakeTransportStats() TransportStats {
-	var ts TransportStats
 	if as == nil {
-		return ts
+		return TransportStats{}
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	return as.takeTransportStatsLocked()
+}
+
+// takeTransportStatsLocked is TakeTransportStats for a caller holding mu.
+func (as *AuthServer) takeTransportStatsLocked() TransportStats {
 	// The maps are handed over, not copied: the counters start again from nil.
-	ts = TransportStats{
+	ts := TransportStats{
 		Attempted:   as.TransportCounters,
 		Used:        as.UsedCounters,
 		UsedByClass: as.UsedByClass,
@@ -755,6 +844,7 @@ func (as *AuthServer) RecordEndpointAddrFailure(addr string, port uint16, t core
 	}
 	backoff.NextTry = time.Now().Add(categorizeError(err, backoff))
 	backoff.LastError = errMsg
+	backoff.lame = false
 	if backoff.FailureCount < 255 {
 		backoff.FailureCount++
 	}
@@ -777,14 +867,37 @@ func (as *AuthServer) RecordEndpointAddrFailureForRcode(addr string, port uint16
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	as.recordEndpointRcode(AddrXport{Addr: addr, Port: port, Transport: t}, rcode)
+}
+
+// ReplaceEndpointAddrBackoffForRcode replaces the backoff of addr at port over
+// t with rcode's, as RecordEndpointAddrSuccess and then
+// RecordEndpointAddrFailureForRcode would, but in one critical section: no
+// query comes in between to find the endpoint held back by neither. The
+// failures booked before it are forgotten, as the server has answered.
+// Thread-safe.
+func (as *AuthServer) ReplaceEndpointAddrBackoffForRcode(addr string, port uint16, t core.Transport, rcode uint8) {
+	if as == nil {
+		return
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	key := AddrXport{Addr: addr, Port: port, Transport: t}
+	delete(as.AddressBackoffs, key)
+	as.recordEndpointRcode(key, rcode)
+}
+
+// recordEndpointRcode is RecordEndpointAddrFailureForRcode for key, with
+// as.mu held.
+func (as *AuthServer) recordEndpointRcode(key AddrXport, rcode uint8) {
 	if as.AddressBackoffs == nil {
 		as.AddressBackoffs = make(map[AddrXport]*AddressBackoff)
 	}
-	key := AddrXport{Addr: addr, Port: port, Transport: t}
 	backoff, exists := as.AddressBackoffs[key]
 
+	lame := RcodeIsLame(rcode, false)
 	var backoffDuration time.Duration
-	if rcode == dns.RcodeNotImplemented {
+	if lame {
 		backoffDuration = applyJitter(GetBackoffPolicy().LameDelegation)
 	} else {
 		var count uint8
@@ -803,10 +916,12 @@ func (as *AuthServer) RecordEndpointAddrFailureForRcode(addr string, port uint16
 			NextTry:      time.Now().Add(backoffDuration),
 			FailureCount: 1,
 			LastError:    errMsg,
+			lame:         lame,
 		}
 		return
 	}
 	backoff.NextTry = time.Now().Add(backoffDuration)
+	backoff.lame = lame
 	if as.Debug {
 		backoff.LastError = errMsg
 	}

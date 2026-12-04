@@ -534,6 +534,9 @@ Roles are read-only and read-write. Admin is the local socket's alone.`, role),
 			if roleName == "" {
 				fatalf("--role read-only|read-write is required:\n%s", commandLines(thisCommandLine()+" --role read-write", 3))
 			}
+			if err := tdns.CheckAccessClientName(args[0]); err != nil {
+				fatalf("%v", err)
+			}
 			send(tdns.AccessPost{Command: "add", Name: args[0], Pin: p, Role: roleName, Comment: comment})
 		},
 	}

@@ -257,6 +257,23 @@ func checkImrEngine(cfg *tdns.Config, rep *ccReport) {
 	case !v4:
 		rep.pass(g, "outbound-address-families", "IPv6 only: IPv4 addresses of authoritative servers are neither looked up nor used")
 	}
+	// resolver.arpa is answered by the resolver itself (RFC 9462): the daemon
+	// drops a forward zone there at start (a reload refuses the config) and
+	// leaves out a stub zone there.
+	for _, fc := range cfg.Imr.Forward {
+		if z := strings.TrimSpace(fc.Zone); z != "" && tdns.ImrInResolverArpa(z) {
+			rep.warn(g, "forward", fmt.Sprintf("forward zone %s: resolver.arpa is answered by the resolver itself and never forwarded (RFC 9462);"+
+				" the daemon drops this zone at start, and a reload refuses the config", z),
+				"remove the forward zone")
+		}
+	}
+	for _, sc := range cfg.Imr.Stubs {
+		if z := strings.TrimSpace(sc.Zone); z != "" && tdns.ImrInResolverArpa(z) {
+			rep.warn(g, "stub", fmt.Sprintf("stub zone %s: resolver.arpa is answered by the resolver itself, which never asks another server there (RFC 9462);"+
+				" the daemon leaves this zone out", z),
+				"remove the stub zone")
+		}
+	}
 	t := cfg.Imr.Testing
 	if t.SkipPriming() {
 		rep.warn(g, "testing",

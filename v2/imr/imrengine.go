@@ -104,6 +104,9 @@ type Imr struct {
 	pendingOwnZone func(zone string) bool
 	// ownZones is Options.OwnZones. Nil: no own zones.
 	ownZones OwnZones
+	// ddr is the answer to _dns.resolver.arpa SVCB, nil while DDR is off or
+	// no encrypted listener runs (SetDDRListeners, imr_ddr.go).
+	ddr atomic.Pointer[ddrAnswer]
 	// fwdErrMu serializes updateForwardUpstreamError's scan of the
 	// per-upstream failing flags with its registry write: without it, two
 	// concurrent recomputes (a live query racing an on-demand probe) can
@@ -136,6 +139,11 @@ type Imr struct {
 	// stopped is closed when the context given to Start ends before the
 	// resolver is Ready (WaitReady). Nil in an Imr built by hand.
 	stopped chan struct{}
+	// primeWake wakes the priming retry when a query waits for the resolver
+	// to be Ready (untilReady, primeRetrying). Buffered for one, so a send
+	// never blocks and several collapse into one wake-up. Nil in an Imr
+	// built by hand, which has no priming to wake.
+	primeWake chan struct{}
 	// primingErr is the error of the last failed priming attempt while the
 	// resolver is not ready (PrimingError), under primingMu, which guards
 	// PrimedVia and PrimedAt too.
@@ -309,9 +317,10 @@ func (resp *Response) setVerdict(state cache.ValidationState) {
 //
 // Some of what ic configures is process-wide, and a second Imr in the process
 // shares it: cache.SetBackoffPolicy, cache.SetTTLLimits,
-// cache.SetZoneStateRecheck and cache.SetNSEC3MaxIterations are set from
-// ic.Tuning, and the last one built wins; the data clock (ic.Testing) and the
-// debug log hooks (ic.Logging) are set up once, by the first.
+// cache.SetZoneStateRecheck, cache.SetBogusTTL and
+// cache.SetNSEC3MaxIterations are set from ic.Tuning, and the last one built
+// wins; the data clock (ic.Testing) and the debug log hooks (ic.Logging) are
+// set up once, by the first.
 func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	// Option strings are the daemon's to translate (Config.OptionsStrs).
 	// Strings with no Options would be dropped without a word.
@@ -356,6 +365,9 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	if err := validateQminTuning(&ic.Tuning); err != nil {
 		return nil, err
 	}
+	if err := ic.DDR.Validate(); err != nil {
+		return nil, err
+	}
 	cache.SetBackoffPolicy(cache.BackoffPolicy{
 		FirstFailure:   ic.Tuning.Backoff.FirstFailure,
 		MaxFailure:     ic.Tuning.Backoff.MaxFailure,
@@ -369,7 +381,17 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 		Max: ic.Tuning.CacheMaxTTL,
 	})
 	cache.SetZoneStateRecheck(ic.Tuning.ZoneStateRecheck)
+	cache.SetBogusTTL(ic.Tuning.BogusTTL)
 	cache.SetNSEC3MaxIterations(*ic.Tuning.NSEC3MaxIterations)
+	rrcache.SetAuthServerSlots(ic.Tuning.AuthServerSlots)
+	// An auth server taken from the cache is held, unlisted, until it is
+	// stored in a zone's map; an address lookup holds one longest, twice
+	// the query budget (nsLookup). The cache keeps it that long.
+	if budget := ic.Tuning.QueryBudget; budget > 0 {
+		rrcache.SetAuthServerHold(2 * budget)
+	} else {
+		rrcache.SetAuthServerHold(2 * nsAddrLookupFallbackBudget)
+	}
 	var errs ErrorSink = noErrorSink{}
 	if opts.Errors != nil {
 		errs = opts.Errors
@@ -462,6 +484,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	// needs no priming is settled: a resolver with nothing to prime is ready.
 	imr.ready = make(chan struct{})
 	imr.stopped = make(chan struct{})
+	imr.primeWake = make(chan struct{}, 1)
 	if imr.forwardZoneFor(".") != nil {
 		// The root is covered by a forward zone, so nothing is iterated: the
 		// root NS is never used to send a query, and there is nothing to
@@ -529,11 +552,13 @@ func warnUnreadableRootHints(lg *slog.Logger, hintsfile string) {
 
 // Start brings up an Imr built by New and keeps it going: it primes the
 // root, retrying until that works (primeRetrying), and then fetches and
-// validates the trust anchors' DNSKEY RRsets and keeps the root NS refreshed.
-// It probes the forward upstreams at once. It reads the configuration New
-// was given (bootConf), starts no listeners, and returns at once: the work runs
-// in goroutines that end when ctx does. Ready and WaitReady say when the
-// resolver is up; if ctx ends before that, WaitReady and Query fail at once.
+// validates the trust anchors' DNSKEY RRsets, again until a DS anchor's keys
+// have been matched (activateTrustAnchorsRetrying), and keeps the root NS
+// refreshed. It probes the forward upstreams at once. It reads the
+// configuration New was given (bootConf), starts no listeners, and returns at
+// once: the work runs in goroutines that end when ctx does. Ready and WaitReady
+// say when the resolver is up; if ctx ends before that, WaitReady and Query
+// fail at once.
 func (imr *Imr) Start(ctx context.Context) {
 	// Verify the forward upstreams are reachable, concurrently with normal
 	// operation: failures WARN and mark `config status` DEGRADED, they do
@@ -554,11 +579,7 @@ func (imr *Imr) Start(ctx context.Context) {
 		// themselves are in the cache already (loadConfiguredTrustAnchors, in
 		// New): a query that arrives first has its DNSKEY RRset fetched and
 		// validated against them on demand.
-		go func(ctx context.Context) {
-			if err := imr.activateTrustAnchors(ctx, imr.bootConf); err != nil {
-				imr.lgImr().Warn("trust anchor initialization failed", "err", err)
-			}
-		}(ctx)
+		go imr.activateTrustAnchorsRetrying(ctx, imr.bootConf)
 
 		// Keep an iterated root NS alive: priming fetches it once, and without
 		// this it expires on its TTL and cannot be re-fetched, because fetching
@@ -584,14 +605,28 @@ func (imr *Imr) Start(ctx context.Context) {
 // up with no resolver, the DelegationSyncher waited for it forever, and every DS
 // change a parent had to check was refused as unverifiable -- one root timeout
 // at boot cost a restart. So it is retried, as long as it takes.
+//
+// The listeners are open meanwhile (#1216), and a client's query waits for the
+// root within its budget (untilReady). The retry is kept short so that the
+// resolver is up soon after the root answers, and a waiting query wakes it, so
+// that the root is asked again soon rather than when the retry is due: a
+// test harness that starts its root after the resolver, or a network that
+// comes up late, costs the first query a few seconds, not a minute.
 
 const (
-	primingFirstRetry = 5 * time.Second
-	primingMaxRetry   = 2 * time.Minute
+	primingFirstRetry = time.Second
+	primingMaxRetry   = 30 * time.Second
 )
 
-// primingRetryDelay is the wait before priming attempt attempt+2: 5s, doubling,
-// capped at two minutes.
+// primingWakeSpacing is the least time from the end of one priming attempt to
+// the start of the next that a waiting query brings forward (primeRetrying).
+// Without it, steady client load during a long outage made an attempt every
+// second, each with its warning and an error from every root server tried. A
+// variable so that a test can shorten it.
+var primingWakeSpacing = 5 * time.Second
+
+// primingRetryDelay is the wait before priming attempt attempt+2: 1s, doubling,
+// capped at 30 seconds. A waiting query cuts it short (primeRetrying).
 func primingRetryDelay(attempt int) time.Duration {
 	d := primingFirstRetry
 	for i := 0; i < attempt && d < primingMaxRetry; i++ {
@@ -607,13 +642,20 @@ func primingRetryDelay(attempt int) time.Duration {
 // whether the resolver is Ready. A resolver that is Ready already, with nothing
 // to prime, is left as it is. While priming keeps failing, PrimingError has the
 // latest reason, and so has the ErrorSink (`config status` shows DEGRADED);
-// both are cleared once it works.
+// both are cleared once it works. A query waiting for the resolver
+// (untilReady) wakes the wait between attempts: the next one is made then,
+// though never sooner than primingWakeSpacing after the last one ended, nor
+// later than it was due. The warning is given once per primingMaxRetry, and
+// whenever the error changes; a failure that repeats the last one's error
+// within that time is logged at debug level.
 func (imr *Imr) primeRetrying(ctx context.Context, prime func(context.Context) error, delay func(attempt int) time.Duration) bool {
 	select {
 	case <-imr.Ready():
 		return true
 	default:
 	}
+	var warned time.Time
+	var warnedErr string
 	for attempt := 0; ; attempt++ {
 		err := prime(ctx)
 		if err == nil {
@@ -624,18 +666,44 @@ func (imr *Imr) primeRetrying(ctx context.Context, prime func(context.Context) e
 			imr.markReady()
 			return true
 		}
+		ended := time.Now()
 		wait := delay(attempt)
 		imr.primingMu.Lock()
 		imr.primingErr = err
 		imr.primingMu.Unlock()
 		imr.errorRegistry.SetImrPrimingError(
 			fmt.Sprintf("IMR root priming failed, not resolving yet; retrying in %s: %v", wait, err))
-		imr.lgImr().Warn("root priming failed; will retry", "attempt", attempt+1, "retry-in", wait, "err", err)
+		if text := err.Error(); text != warnedErr || ended.Sub(warned) >= primingMaxRetry {
+			imr.lgImr().Warn("root priming failed; will retry", "attempt", attempt+1, "retry-in", wait, "err", err)
+			warned, warnedErr = ended, text
+		} else {
+			imr.lgImr().Debug("root priming failed again; will retry", "attempt", attempt+1, "retry-in", wait, "err", err)
+		}
+		next := ended.Add(wait)
 		select {
 		case <-ctx.Done():
 			return false
 		case <-time.After(wait):
+			continue
+		case <-imr.primeWake:
+			if woken := ended.Add(primingWakeSpacing); woken.Before(next) {
+				next = woken
+			}
 		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Until(next)):
+		}
+	}
+}
+
+// wakePriming wakes the priming retry, if it is waiting (primeRetrying). It
+// never blocks.
+func (imr *Imr) wakePriming() {
+	select {
+	case imr.primeWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -893,21 +961,39 @@ func (imr *Imr) QueryFresh(ctx context.Context, qname string, qtype uint16, qcla
 // itself can start some (a root server's transport signal, a nameserver
 // address), and would otherwise wait for its own end.
 func (imr *Imr) queryWhenReady(ctx context.Context, qname string, qtype uint16, qclass uint16, fresh bool) (*Response, error) {
+	// resolver.arpa is answered from the configuration alone (imr_ddr.go):
+	// it needs no root, so it does not wait for one.
+	if InResolverArpa(qname) {
+		return imr.imrQuery(ctx, qname, qtype, qclass, fresh)
+	}
 	select {
 	case <-imr.Ready():
 	default:
-		// The budget imrQuery applies is counted from here, as the deadline
-		// it inherits.
-		if budget := imr.Tuning.QueryBudget; budget > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, budget)
-			defer cancel()
-		}
-		if err := imr.WaitReady(ctx); err != nil {
+		var cancel context.CancelFunc
+		var err error
+		ctx, cancel, err = imr.untilReady(ctx)
+		defer cancel()
+		if err != nil {
 			return nil, err
 		}
 	}
 	return imr.imrQuery(ctx, qname, qtype, qclass, fresh)
+}
+
+// untilReady is the wait of a query that comes before the resolver is Ready
+// (queryWhenReady, Responder). It wakes the priming retry (wakePriming), so
+// that the root is asked again now rather than when the retry is due, and
+// waits for it within ctx and the query budget (imrengine.tuning.query-budget).
+// It returns ctx bounded by that budget, for the rest of the query: the budget
+// the query applies is counted from here, as the deadline it inherits. The
+// error is WaitReady's.
+func (imr *Imr) untilReady(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	cancel := context.CancelFunc(func() {})
+	if budget := imr.Tuning.QueryBudget; budget > 0 {
+		ctx, cancel = context.WithTimeout(ctx, budget)
+	}
+	imr.wakePriming()
+	return ctx, cancel, imr.WaitReady(ctx)
 }
 
 func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass uint16, fresh bool) (*Response, error) {
@@ -939,6 +1025,12 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 	// What the lookups below run as: the resolver's own lookup, or a DNS
 	// client's when the caller asked for that (AsClientQuery).
 	lookupCtx := imrQueryContext(ctx)
+
+	// resolver.arpa is answered locally, as Responder answers it, and for the
+	// resolver's own lookups as the walk does (imr_ddr.go).
+	if InResolverArpa(qname) {
+		return imr.queryResolverArpa(lookupCtx, qname, qtype, qclass), nil
+	}
 
 	resp := Response{
 		Validated: false,
@@ -1052,6 +1144,8 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 		if kind == hitAnswer && crrset.State != cache.ValidationStateSecure {
 			validateResponse()
 		}
+		// A trust-ad chain into resolver.arpa, held cut there.
+		imr.ddrChainEndForQuery(lookupCtx, &resp, qname, qtype, qclass)
 		return &resp, nil
 	case hitRequery:
 		imr.lgImr().Debug("ImrQuery: cache hit that does not answer, querying", "qname", qname, "qtype", dns.TypeToString[qtype], "context", cache.CacheContextToString[crrset.Context])
@@ -1093,6 +1187,9 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 			dns.RcodeToString[rcode], cache.CacheContextToString[context])
 		return &resp, errors.New(resp.ErrorMsg)
 	}
+	// A client's chain that ends at the DDR question gets the DDR answer
+	// there, as Responder gives it.
+	imr.ddrChainEndForQuery(lookupCtx, &resp, qname, qtype, qclass)
 	return &resp, nil
 }
 
@@ -1213,6 +1310,37 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 		edns0.SetCO(m)
 	}
 
+	// resolver.arpa is the resolver's own: answered here, never looked up
+	// (RFC 9462, imr_ddr.go). It is built from the configuration alone, so
+	// it needs no root and does not wait for one.
+	if InResolverArpa(qname) {
+		imr.answerResolverArpa(w, r, m, qname, qtype, msgoptions)
+		return
+	}
+
+	// The listeners are open before the root is primed (#1216). A query that
+	// comes first waits for it, as a Query does (untilReady), and is answered
+	// SERVFAIL with EDE 14 (Not Ready) if the root has not answered within the
+	// query budget: nothing is answered from before then, the cache included.
+	select {
+	case <-imr.Ready():
+	default:
+		var cancel context.CancelFunc
+		var err error
+		ctx, cancel, err = imr.untilReady(ctx)
+		defer cancel()
+		if err != nil {
+			imr.lgImr().Debug("ImrResponder: not ready", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
+			m.SetRcode(r, dns.RcodeServerFailure)
+			if r.IsEdns0() != nil {
+				edns0.AttachEDEToResponseWithText(m, dns.ExtendedErrorCodeNotReady,
+					"the resolver has not primed the root yet", msgoptions.DO)
+			}
+			w.WriteMsg(m)
+			return
+		}
+	}
+
 	crrset := imr.Cache.Get(qname, qtype)
 	kind := imr.classifyHit(crrset, qtype, msgoptions.Privacy)
 	if crrset != nil {
@@ -1262,6 +1390,7 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 	// that holds the question: for a DS that is the parent's, as asking the
 	// qname's own servers got REFUSED from a child that is not also the
 	// parent, and a SERVFAIL for the client (#150).
+	ctx = withBogusDenial(ctx, qname, qtype)
 	rrset, rcode, context, transport, err := imr.IterativeDNSQuery(ctx, qname, qtype, nil, false, msgoptions.Privacy)
 	if err != nil {
 		// Strict privacy was requested and no encrypted transport was
@@ -1269,9 +1398,14 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 		// cleartext. The EDE names the zone the walk failed in, which the
 		// error carries; an error that names none falls back to the closest
 		// zone cut.
+		//
+		// A server's denial that failed validation is not taken, and the
+		// SERVFAIL says why (attachBogusDenialEDE).
 		if errors.Is(err, ErrPrivacyUnavailable) {
 			fallback, _, _ := imr.Cache.FindClosestKnownZoneFor(qname, qtype)
 			attachPrivacyUnavailableEDE(m, r, privacyUnavailableZone(err, fallback), msgoptions)
+		} else {
+			attachBogusDenialEDE(ctx, m, r)
 		}
 		w.WriteMsg(m)
 		return
@@ -1302,7 +1436,7 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		if outcome == chainIncomplete || (rrset != nil && len(rrset.RRs) > 0) {
 			imr.lgImr().Debug("ProcessAuthDNSResponse: a CNAME chain was followed but cannot be answered from its links",
 				"qname", qname, "qtype", dns.TypeToString[qtype])
-			writeServfail(w, r, m, 0, "", false)
+			writeServfail(w, r, m, 0, "")
 			return
 		}
 	}
@@ -1339,7 +1473,11 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// query may have stored other records under the key since, and
 		// their lifetime, verdict and proof are not this RRset's: it is
 		// served with its own TTLs and judged on its own (judgeAnswer).
-		entry := imr.freshEntry(rrset.Name, rrset.RRtype)
+		// The entry as read is kept too, as judged: a Bogus verdict is
+		// written over it only if it holds this RRset, and nowhere when it
+		// holds other records (MarkRRsetBogus).
+		judged := imr.freshEntry(rrset.Name, rrset.RRtype)
+		entry := judged
 		if entry != nil && !imr.Cache.HoldsRRset(entry, rrset) {
 			entry = nil
 		}
@@ -1376,9 +1514,9 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// decides what the answer carries, not whether it is judged. handleAnswer
 		// has normally just validated this RRset and cached the verdict
 		// (judgeAnswer).
-		v, _ := imr.judgeAnswer(ctx, qname, qtype, rrset, entry, msgoptions, true)
+		v, _ := imr.judgeAnswer(ctx, qname, qtype, rrset, entry, judged, msgoptions, true)
 		if v.disp == answerServfail {
-			writeServfail(w, r, m, v.edeCode, v.edeText, msgoptions.DO)
+			writeServfail(w, r, m, v.edeCode, v.edeText)
 			return
 		}
 		imr.writeAnswer(w, r, m, entry, v, msgoptions, privacyStatusFor(transport))
@@ -1401,10 +1539,16 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		// unsigned. Elsewhere, and with CD, it is the bare rcode of the kind
 		// fetched, with no proof and no verdict beside it (bareDenial), and
 		// nothing of the client's own query.
-		c := imr.freshDenial(qname, qtype, context)
+		//
+		// A denial its own records disprove that the walk cached as its
+		// answer is in hand, and is not read back (keptDenial).
+		c := keptDenial(ctx, qname, qtype, context)
 		if c == nil {
-			if servfail, ede := imr.freshDenialServfail(qname, nil, msgoptions); servfail {
-				writeServfail(w, r, m, ede, "", false)
+			c = imr.freshDenial(qname, qtype, context)
+		}
+		if c == nil {
+			if servfail, ede, text := imr.freshDenialServfail(qname, nil, msgoptions); servfail {
+				writeServfail(w, r, m, ede, text)
 				return
 			}
 			c = bareDenial(qname, qtype, context)
@@ -1413,8 +1557,10 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 		return
 	}
 	// No data and no denial: the walk ends in one or the other, or in an
-	// error, which Responder has answered.
+	// error, which Responder has answered. A denial that failed validation
+	// says why (attachBogusDenialEDE).
 	m.SetRcode(r, dns.RcodeServerFailure)
+	attachBogusDenialEDE(ctx, m, r)
 	w.WriteMsg(m)
 }
 
@@ -1521,12 +1667,15 @@ func (imr *Imr) writeDenial(w dns.ResponseWriter, r, m *dns.Msg, c *cache.Cached
 //     (negativeAD). CD changes nothing here, as for a positive answer: the
 //     cached path always did this, and a fresh denial gave a CD client
 //     without DO neither AD nor the EDE;
-//   - the EDE that goes beside a denial (27, or 9 on a DNSKEY denial).
+//   - the EDE that goes beside a denial (27, or 9 on a DNSKEY denial). Not
+//     the EDE of a Bogus denial, served to a client that set CD: it says why
+//     the denial failed, and goes out only with the SERVFAIL, as for a
+//     positive answer (dispositionFor).
 func addDenial(m, r *dns.Msg, c *cache.CachedRRset, msgoptions *edns0.MsgOptions) {
 	m.SetRcode(r, negativeRcode(c, msgoptions))
 	m.Ns = append(m.Ns, denialProof(c, msgoptions.DO, cache.Now())...)
 	m.AuthenticatedData = negativeAD(c, r, msgoptions)
-	if c.EDECode != 0 && r.IsEdns0() != nil {
+	if c.EDECode != 0 && c.State != cache.ValidationStateBogus && r.IsEdns0() != nil {
 		edns0.AttachEDEToResponseWithText(m, c.EDECode, c.EDEText, msgoptions.DO)
 	}
 }
@@ -1739,8 +1888,13 @@ func (imr *Imr) seedDSRRsetFromTrustAnchors(anchorName string, dslist []*dns.DS)
 }
 
 // matchDSTrustAnchorsToDNSKEYs records each DNSKEY in the fetched RRset that
-// one of the zone's DS trust anchors refers to as a trust anchor key, so it
-// can validate the RRset's signatures.
+// one of the zone's DS trust anchors refers to as a trust anchor key. Only
+// for an RRset that has validated against the anchor
+// (validateAndCacheDNSKEYRRset): a trust anchor key is what makes
+// ReferralChildState's fallback Insecure rather than Indeterminate, and a
+// digest that matches says nothing of whether the RRset's signature
+// verifies. Recorded before the check, a DNSKEY RRset served with its RRSIG
+// stripped or expired left the key loaded although activation failed.
 func (imr *Imr) matchDSTrustAnchorsToDNSKEYs(anchorName string, dslist []*dns.DS, rrset *core.RRset) {
 	for _, rr := range rrset.RRs {
 		dk, ok := rr.(*dns.DNSKEY)
@@ -1757,10 +1911,17 @@ func (imr *Imr) matchDSTrustAnchorsToDNSKEYs(anchorName string, dslist []*dns.DS
 	}
 }
 
-// createOrUpdateCachedDNSKEYRRset creates a new CachedRRset or updates an existing one with validated state.
+// createOrUpdateCachedDNSKEYRRset returns crr, an entry that holds rrset,
+// with state vstate, or with crr nil a new entry of rrset in that state.
+// The new entry is an answer, as the fetch that got rrset cached it
+// (handleAnswer): the keys come from the network, not the configuration,
+// and cache-max-ttl bounds them as it bounds the entry they replace, which
+// a priming entry escaped. crr loses the EDE of its earlier verdict, which
+// vstate replaces: kept, a Bogus verdict's EDE on an entry made Secure had
+// it answered SERVFAIL (dispositionFor).
 func (imr *Imr) createOrUpdateCachedDNSKEYRRset(anchorName string, rrset *core.RRset, crr *cache.CachedRRset, vstate cache.ValidationState) *cache.CachedRRset {
 	if crr == nil {
-		// Create new cached RRset if it doesn't exist (shouldn't happen, but be safe)
+		// Nothing cached, or an entry of other keys (validateAndCacheDNSKEYRRset).
 		minTTL := cache.GetMinTTL(rrset.RRs)
 		if minTTL <= 0 {
 			minTTL = 86400 * time.Second
@@ -1770,41 +1931,52 @@ func (imr *Imr) createOrUpdateCachedDNSKEYRRset(anchorName string, rrset *core.R
 			RRtype:     dns.TypeDNSKEY,
 			Rcode:      uint8(dns.RcodeSuccess),
 			RRset:      rrset,
-			Context:    cache.ContextPriming,
+			Context:    cache.ContextAnswer,
 			State:      vstate,
 			Expiration: cache.Now().Add(minTTL),
 		}
 	}
-	// Update existing cached RRset
-	crr.State = vstate
+	crr.State, crr.EDECode, crr.EDEText = vstate, 0, ""
 	return crr
 }
 
-// validateAndCacheDNSKEYRRset validates the DNSKEY RRset using trust anchors directly,
-// bypassing the normal validation chain which may fail for indeterminate zones.
-// It uses helper functions to validate against DS TAs and direct DNSKEY TAs.
+// validateAndCacheDNSKEYRRset validates rrset, the DNSKEY RRset of anchorName
+// just fetched (fetchAnchorKeys), with the zone's trust anchors directly,
+// bypassing the normal validation chain which may fail for indeterminate
+// zones, and caches it Secure. The caller then takes its keys as validated
+// (matchDSTrustAnchorsToDNSKEYs, AddValidatedKeys), so an error means none
+// of them may be.
+//
+// The fetch cached the RRset it returned with its verdict: Secure when it
+// validated on the way, or where the resolver takes the source's word, a
+// trust-ad forward's AD bit or a zone hosted here. That verdict is used only
+// while the entry still holds rrset (HoldsRRset). Another lookup may have
+// cached other keys there between the fetch and this check, and a Secure
+// verdict on those says nothing of rrset: taken for it, as it once was,
+// rrset's keys went into the trust store with no signature checked. An
+// entry that holds other keys is likewise replaced by rrset once rrset
+// validates, not marked Secure itself. So a trust-ad entry that another
+// lookup rewrote beside the fetch, with the same keys and other signatures,
+// no longer holds rrset either, and rrset, which a trust-ad forward may
+// return without its RRSIGs, then fails to validate: the attempt fails,
+// loading nothing, and the retry takes the next fetch
+// (activateTrustAnchorsRetrying).
 func (imr *Imr) validateAndCacheDNSKEYRRset(ctx context.Context, anchorName string, rrset *core.RRset) error {
-	// Check if the DNSKEY RRset is already validated in cache (from IterativeDNSQuery)
 	crr := imr.Cache.Get(anchorName, dns.TypeDNSKEY)
-	var vstate cache.ValidationState
-	if crr != nil && crr.State == cache.ValidationStateSecure {
-		// Already validated, use the cached state
+	holds := imr.Cache.HoldsRRset(crr, rrset)
+	if holds && crr.State == cache.ValidationStateSecure {
 		imr.lgImr().Debug("DNSKEY RRset already validated in cache", "zone", anchorName)
-		// vstate not needed here as we're using cached state
-	} else {
-		// Not validated yet, validate using trust anchors directly
-		// This bypasses the normal validation chain which may fail for indeterminate zones
-		if !imr.Cache.TrustAnchorValidates(anchorName, rrset) {
-			imr.lgImr().Error("DNSKEY RRset failed to validate using trust anchors", "zone", anchorName)
-			return fmt.Errorf("failed to validate %q DNSKEY RRset using trust anchors", anchorName)
-		}
-		imr.lgImr().Debug("DNSKEY RRset validated using trust anchor", "zone", anchorName)
-
-		vstate = cache.ValidationStateSecure
-		// Update cached RRset with validated state
-		crr = imr.createOrUpdateCachedDNSKEYRRset(anchorName, rrset, crr, vstate)
-		imr.Cache.Set(anchorName, dns.TypeDNSKEY, crr)
+		return nil
 	}
+	if !imr.Cache.TrustAnchorValidates(anchorName, rrset) {
+		imr.lgImr().Error("DNSKEY RRset failed to validate using trust anchors", "zone", anchorName)
+		return fmt.Errorf("failed to validate %q DNSKEY RRset using trust anchors", anchorName)
+	}
+	imr.lgImr().Debug("DNSKEY RRset validated using trust anchor", "zone", anchorName)
+	if !holds {
+		crr = nil
+	}
+	imr.Cache.Set(anchorName, dns.TypeDNSKEY, imr.createOrUpdateCachedDNSKEYRRset(anchorName, rrset, crr, cache.ValidationStateSecure))
 	return nil
 }
 
@@ -1827,46 +1999,65 @@ func (imr *Imr) validateNSRRsetForAnchor(ctx context.Context, anchorName string,
 		imr.lgImr().Warn("trust anchor zone name is a CNAME, its NS RRset not validated", "zone", anchorName, "owner", nsRRset.Name)
 		return
 	}
-	// Check if the NS RRset is already validated in cache (from IterativeDNSQuery)
+	imr.validateAndCacheNSRRset(ctx, anchorName, nsRRset)
+}
+
+// validateAndCacheNSRRset validates nsRRset, the NS RRset of anchorName just
+// fetched (validateNSRRsetForAnchor), and caches it Secure, as
+// validateAndCacheDNSKEYRRset does the zone's DNSKEY RRset. The entry the
+// fetch cached is taken as it is only while it still holds nsRRset
+// (HoldsRRset): Secure, it needs nothing more. Another lookup may have cached
+// other NS records there between the fetch and this check, and once nsRRset
+// validated that entry was marked Secure, whatever records it held: they were
+// served with AD although nothing had validated them. An entry that holds
+// other records is replaced by nsRRset once nsRRset validates. The new entry
+// is an answer, as the fetch cached it (handleAnswer): the records come from
+// the network, not the configuration, and cache-max-ttl bounds them, which a
+// priming entry escaped. The entry that holds nsRRset, made Secure, loses the
+// EDE of its earlier verdict, as createOrUpdateCachedDNSKEYRRset's does.
+//
+// One difference from the DNSKEY path: ValidateRRset takes the verdict an
+// entry already holds for nsRRset when it can be reused, Bogus and Insecure
+// included, where TrustAnchorValidates judges the DNSKEY RRset afresh. An entry that holds nsRRset as Bogus or Insecure is therefore left
+// as it is, EDE and all, until it expires, though nsRRset would validate now.
+// That may follow a DS anchor's retry (#1229): an NS RRset judged Bogus
+// before the anchor's keys were in stays Bogus, served without AD, until
+// then.
+func (imr *Imr) validateAndCacheNSRRset(ctx context.Context, anchorName string, nsRRset *core.RRset) {
 	nsCrr := imr.Cache.Get(anchorName, dns.TypeNS)
-	var nsVstate cache.ValidationState
-	if nsCrr != nil && nsCrr.State == cache.ValidationStateSecure {
-		// Already validated, use the cached state
+	holds := imr.Cache.HoldsRRset(nsCrr, nsRRset)
+	if holds && nsCrr.State == cache.ValidationStateSecure {
 		imr.lgImr().Debug("NS RRset already validated in cache", "zone", anchorName)
-		// nsVstate not needed here as we're using cached state
-	} else {
-		// Not validated yet, validate it now
-		nsVstate, err = imr.Cache.ValidateRRset(ctx, nsRRset)
-		if err != nil {
-			imr.lgImr().Warn("failed to validate NS RRset for trust anchor zone", "zone", anchorName, "err", err)
-			return
-		}
-		if nsVstate != cache.ValidationStateSecure {
-			imr.lgImr().Warn("NS RRset failed to validate for trust anchor zone", "zone", anchorName, "vstate", cache.ValidationStateToString[nsVstate])
-			return
-		}
-		// Update cached NS RRset with validated state
-		if nsCrr == nil {
-			// Create new cached RRset if it doesn't exist (shouldn't happen, but be safe)
-			minTTL := cache.GetMinTTL(nsRRset.RRs)
-			if minTTL <= 0 {
-				minTTL = 86400 * time.Second
-			}
-			nsCrr = &cache.CachedRRset{
-				Name:       anchorName,
-				RRtype:     dns.TypeNS,
-				Rcode:      uint8(dns.RcodeSuccess),
-				RRset:      nsRRset,
-				Context:    cache.ContextPriming,
-				State:      nsVstate,
-				Expiration: cache.Now().Add(minTTL),
-			}
-		} else {
-			// Update existing cached RRset
-			nsCrr.State = nsVstate
-		}
-		imr.Cache.Set(anchorName, dns.TypeNS, nsCrr)
+		return
 	}
+	nsVstate, err := imr.Cache.ValidateRRset(ctx, nsRRset)
+	if err != nil {
+		imr.lgImr().Warn("failed to validate NS RRset for trust anchor zone", "zone", anchorName, "err", err)
+		return
+	}
+	if nsVstate != cache.ValidationStateSecure {
+		imr.lgImr().Warn("NS RRset failed to validate for trust anchor zone", "zone", anchorName, "vstate", cache.ValidationStateToString[nsVstate])
+		return
+	}
+	if !holds {
+		// Nothing cached, or an entry of other records.
+		minTTL := cache.GetMinTTL(nsRRset.RRs)
+		if minTTL <= 0 {
+			minTTL = 86400 * time.Second
+		}
+		nsCrr = &cache.CachedRRset{
+			Name:       anchorName,
+			RRtype:     dns.TypeNS,
+			Rcode:      uint8(dns.RcodeSuccess),
+			RRset:      nsRRset,
+			Context:    cache.ContextAnswer,
+			State:      nsVstate,
+			Expiration: cache.Now().Add(minTTL),
+		}
+	} else {
+		nsCrr.State, nsCrr.EDECode, nsCrr.EDEText = nsVstate, 0, ""
+	}
+	imr.Cache.Set(anchorName, dns.TypeNS, nsCrr)
 }
 
 // fetchAnchorKeys fetches the DNSKEY RRset of an anchor zone, from the servers
@@ -1928,14 +2119,15 @@ func (imr *Imr) processTrustAnchorZone(ctx context.Context, anchorName string, d
 		return err
 	}
 
-	// If DS present, match and add corresponding DNSKEY(s) to the TA store (trusted)
-	if dslist := dsByName[anchorName]; len(dslist) > 0 {
-		imr.matchDSTrustAnchorsToDNSKEYs(anchorName, dslist, rrset)
-	}
-
-	// Validate and cache the DNSKEY RRset
+	// Validate and cache the DNSKEY RRset. The DS anchor validates it by
+	// itself (TrustAnchorValidates), with no key of the zone loaded.
 	if err := imr.validateAndCacheDNSKEYRRset(ctx, anchorName, rrset); err != nil {
 		return err
+	}
+
+	// Only then are the keys the DS anchor matches its trust anchor keys.
+	if dslist := dsByName[anchorName]; len(dslist) > 0 {
+		imr.matchDSTrustAnchorsToDNSKEYs(anchorName, dslist, rrset)
 	}
 
 	// Every key in the validated RRset is Secure; a trust anchor key keeps its
@@ -1987,27 +2179,84 @@ func (imr *Imr) initializeImrTrustAnchors(ctx context.Context, ic Config) error 
 //
 // One zone that fails does not stop the others: every anchor zone is Secure
 // from the moment it was loaded, and one whose DNSKEY RRset was not fetched
-// here has it fetched on demand.
+// here has it fetched on demand. Start processes a DS anchor that failed again
+// until its keys match (activateTrustAnchorsRetrying).
 func (imr *Imr) activateTrustAnchors(ctx context.Context, ic Config) error {
+	_, err := imr.activateTrustAnchorZones(ctx, ic)
+	return err
+}
+
+// anchorKeysRetry is how long to wait between attempts to match a DS trust
+// anchor to its zone's keys (activateTrustAnchorsRetrying), as the root probe
+// waits for the root (rootProbeRetry). The last wait repeats, for as long as
+// the resolver runs. A variable so that a test can shorten it.
+var anchorKeysRetry = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute}
+
+// activateTrustAnchorsRetrying is activateTrustAnchors for Start. A DS anchor
+// whose zone failed (processTrustAnchorZone: its DNSKEY RRset could not be
+// fetched, or no key in it matches the DS and validates the set) is processed
+// again, after 5s, 15s, 30s and then every minute, until it succeeds or ctx
+// ends (#1229).
+//
+// Until then the zone is Secure and its signed data still validates against
+// the DS, but no trust anchor key is loaded for it. A delegation that nothing
+// above it judges is then Indeterminate rather than Insecure
+// (ReferralChildState, ruling F2), and with a trust anchor configured a signed
+// answer from below it is SERVFAIL. One transient failure at start-up used to
+// leave the resolver so until a restart. A zone with only DNSKEY anchors has
+// its keys from the configuration, and is not retried.
+func (imr *Imr) activateTrustAnchorsRetrying(ctx context.Context, ic Config) {
+	pending, err := imr.activateTrustAnchorZones(ctx, ic)
+	if err != nil {
+		imr.lgImr().Warn("trust anchor initialization failed", "err", err)
+	}
+	for attempt := 0; len(pending) > 0; attempt++ {
+		wait := anchorKeysRetry[min(attempt, len(anchorKeysRetry)-1)]
+		imr.lgImr().Warn("DS trust anchor not matched to its zone's keys yet; until it is, no trust anchor key"+
+			" is loaded for it and delegations nothing else judges stay indeterminate. Will retry",
+			"zones", slices.Sorted(maps.Keys(pending)), "retry-in", wait)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		for name := range pending {
+			if err := imr.processTrustAnchorZone(ctx, name, pending); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				imr.lgImr().Warn("DS trust anchor still not matched", "zone", name, "attempt", attempt+2, "err", err)
+				continue
+			}
+			imr.lgImr().Info("DS trust anchor matched to its zone's keys after failed attempts", "zone", name, "attempts", attempt+2)
+			delete(pending, name)
+		}
+	}
+}
+
+// activateTrustAnchorZones is activateTrustAnchors. It also returns the DS
+// anchors of the zones that failed, by zone, for Start to retry.
+func (imr *Imr) activateTrustAnchorZones(ctx context.Context, ic Config) (map[string][]*dns.DS, error) {
 	if imr.anchorsErr != nil {
-		return imr.anchorsErr
+		return nil, imr.anchorsErr
 	}
 	ta := imr.anchors
 	if ta.empty() {
 		probe, why := ic.RootAnchorProbe()
 		if !probe {
-			return nil
+			return nil, nil
 		}
 		ta = newTrustAnchors()
 		ta.add(imr.rootAnchorByProbe(ctx, why), nil)
 		if ta.empty() {
-			return nil
+			return nil, nil
 		}
 		imr.installTrustAnchors(ta)
 	}
 	names := ta.zones()
 	imr.lgImr().Info("processing trust anchor zones", "count", len(names), "names", names)
 	var errs []error
+	failed := map[string][]*dns.DS{}
 	for _, name := range names {
 		// An anchor zone this server hosts is its own trust point once it
 		// answers (holdOwnZoneKeys). The resolver starts before the zones
@@ -2023,7 +2272,10 @@ func (imr *Imr) activateTrustAnchors(ctx context.Context, ic Config) error {
 		}
 		if err := imr.processTrustAnchorZone(ctx, name, ta.ds); err != nil {
 			errs = append(errs, fmt.Errorf("trust anchor %s: %w", name, err))
+			if dslist := ta.ds[name]; len(dslist) > 0 {
+				failed[name] = dslist
+			}
 		}
 	}
-	return errors.Join(errs...)
+	return failed, errors.Join(errs...)
 }

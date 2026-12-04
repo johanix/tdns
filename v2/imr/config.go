@@ -6,10 +6,14 @@ package imr
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	cache "github.com/johanix/tdns/v2/cache"
+	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
 )
 
 // Config is RESOLVER behavior only. The listener keys (addresses,
@@ -62,6 +66,9 @@ type Config struct {
 	Tuning TuningConf `yaml:"tuning" mapstructure:"tuning"`
 	// ClientStats: per-client transport counters (imr_client_stats.go).
 	ClientStats ClientStatsConf `yaml:"client-stats" mapstructure:"client-stats"`
+	// DDR is the resolver's answer to _dns.resolver.arpa SVCB, discovery of
+	// designated resolvers (RFC 9462). See imr_ddr.go.
+	DDR DDRConf `yaml:"ddr" mapstructure:"ddr"`
 	// Testing holds switches for black-box test harnesses, not for production.
 	// `config check` warns about any that is set. See
 	// docs/2026-09-28-imr-deckard-test-clock-and-switches.md.
@@ -72,9 +79,11 @@ type Config struct {
 type TestingConf struct {
 	// Priming false seeds the cache from the root hints and marks it primed,
 	// without the live ". NS" query. A harness such as Deckard starts its
-	// scripted servers only once the resolver accepts connections, and the
-	// resolver listens only once priming has succeeded: without this switch it
-	// never becomes ready there.
+	// scripted servers only once the resolver accepts connections. The
+	// resolver used to listen only once priming had succeeded, and without
+	// this switch it never became ready there. It listens at once now
+	// (#1216), and answers SERVFAIL, Not Ready, until it is primed; the switch
+	// still spares a harness the priming query.
 	Priming *bool `yaml:"priming" mapstructure:"priming"`
 
 	// Faketime makes the resolver's data time -- what signatures, cache
@@ -132,6 +141,102 @@ type ClientStatsConf struct {
 	Enabled bool `yaml:"enabled" mapstructure:"enabled"`
 }
 
+// DDRConf configures the resolver's answer to _dns.resolver.arpa SVCB, by
+// which a client that knows only the resolver's address finds its encrypted
+// transports (RFC 9462). The answer lists the DoT, DoQ and DoH listeners the
+// resolver runs. Without TargetName, and while no encrypted listener runs, it
+// is NODATA. Read at startup: a change needs a restart.
+type DDRConf struct {
+	// TargetName is the TargetName of every record: the name a client sends
+	// as SNI and checks the resolver's certificate against. Its A and AAAA
+	// are never added to the answer: the resolver's addresses are the hints.
+	// Not "." and not resolver.arpa or a name below it (RFC 9462 section 4).
+	TargetName string `yaml:"target-name" mapstructure:"target-name"`
+}
+
+// Target is TargetName fully qualified and folded, or "" when unset.
+func (d DDRConf) Target() string {
+	t := strings.TrimSpace(d.TargetName)
+	if t == "" {
+		return ""
+	}
+	return core.CanonicalizeName(dns.Fqdn(t))
+}
+
+// Validate refuses a target-name RFC 9462 section 4 forbids, "." and
+// resolver.arpa, and any name below resolver.arpa too: the resolver answers
+// those itself, NODATA, so no address could be found for one. It refuses an
+// address, with or without brackets, a zone or a port, and anything else that
+// is not a host name (hostNameProblem): a client sends the TargetName as SNI,
+// looks up its addresses and matches it against the certificate, and none of
+// that works for a port, a URL, a wildcard or a name with a space in it.
+func (d DDRConf) Validate() error {
+	raw := strings.TrimSpace(d.TargetName)
+	t := d.Target()
+	switch {
+	case t == "":
+		return nil
+	case t == ".":
+		return fmt.Errorf("imrengine.ddr.target-name %q: the TargetName must not be \".\" (RFC 9462 section 4); give the name in the resolver's certificate", d.TargetName)
+	case InResolverArpa(t):
+		return fmt.Errorf("imrengine.ddr.target-name %q: the TargetName must not be resolver.arpa or a name below it (RFC 9462 section 4); give the name in the resolver's certificate", d.TargetName)
+	case isAddressLiteral(raw):
+		return fmt.Errorf("imrengine.ddr.target-name %q is an address; it must be a host name, the name in the resolver's certificate", d.TargetName)
+	case strings.ContainsAny(raw, ":/"):
+		return fmt.Errorf("imrengine.ddr.target-name %q is not a host name; give the name alone, without a scheme, port or path (the ports are the listeners')", d.TargetName)
+	}
+	if why := hostNameProblem(t); why != "" {
+		return fmt.Errorf("imrengine.ddr.target-name %q is not a host name: %s", d.TargetName, why)
+	}
+	return nil
+}
+
+// isAddressLiteral reports whether s is an IP address as an operator might
+// write one: bare, in brackets, with a zone, or with a port.
+func isAddressLiteral(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	if _, err := netip.ParseAddrPort(s); err == nil {
+		return true
+	}
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if i := strings.IndexByte(s, '%'); i >= 0 {
+		s = s[:i]
+	}
+	_, err := netip.ParseAddr(s)
+	return err == nil
+}
+
+// hostNameProblem says why name, fully qualified, is not a host name, or ""
+// when it is one: at least one label, each of 1 to 63 letters, digits and
+// hyphens, none starting or ending with a hyphen (RFC 1123 section 2.1), and
+// at most 253 octets in all.
+func hostNameProblem(name string) string {
+	n := strings.TrimSuffix(name, ".")
+	switch {
+	case n == "":
+		return "no label"
+	case len(n) > 253:
+		return "longer than 253 octets"
+	}
+	for _, label := range strings.Split(n, ".") {
+		switch {
+		case label == "":
+			return "an empty label"
+		case len(label) > 63:
+			return fmt.Sprintf("the label %q is longer than 63 octets", label)
+		case label[0] == '-' || label[len(label)-1] == '-':
+			return fmt.Sprintf("the label %q starts or ends with a hyphen", label)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-') {
+				return fmt.Sprintf("the label %q holds %q; a host name has only letters, digits and hyphens", label, string(c))
+			}
+		}
+	}
+	return ""
+}
+
 // TuningConf holds runtime-tunable behaviour knobs for the IMR.
 // Fields are exposed as YAML / mapstructure for config files;
 // LoadTuningDefaults fills zero values with sensible defaults so
@@ -146,6 +251,14 @@ type TuningConf struct {
 	// an evicted total. Default DefaultClientStatsSlots. The same knob as
 	// authengine.tuning.client-stats-slots. Read at startup.
 	ClientStatsSlots int `yaml:"client-stats-slots" mapstructure:"client-stats-slots"`
+	// AuthServerSlots is how many auth server instances (one per
+	// nameserver name) that no cached zone lists the resolver holds before
+	// it evicts the least recently used of them, folding their transport
+	// counters into an evicted total. An instance a cached zone's server
+	// map lists takes no slot and stays as long as that map does, and one
+	// used within twice the query budget stays too, so the resolver holds
+	// more than this. Default cache.DefaultAuthServerSlots. Read at startup.
+	AuthServerSlots int `yaml:"auth-server-slots" mapstructure:"auth-server-slots"`
 	// UpgradeIndirectCacheHits controls whether cache hits with an
 	// indirect context (Glue, Referral, Hint) trigger a fresh query
 	// to "upgrade" the data quality. nil = legacy behaviour (true).
@@ -164,6 +277,13 @@ type TuningConf struct {
 	// Indeterminate zone has its chain followed afresh, an Insecure one has its
 	// parent asked for a DS. Default 30s. See cache.ZoneStateRecheck.
 	ZoneStateRecheck time.Duration `yaml:"zone-state-recheck" mapstructure:"zone-state-recheck"`
+	// BogusTTL is how long, in seconds, the resolver keeps an answer or a
+	// denial that failed DNSSEC validation, and the DNSKEY or DS RRset that
+	// made it fail, before it validates them afresh; and how long it holds a
+	// zone whose DS failed as bogus. Unbound's val-bogus-ttl, with its
+	// default, 60. At most 300 (RFC 9520 section 3.2); a larger value is
+	// lowered to it. See cache.BogusTTL.
+	BogusTTL uint32 `yaml:"bogus-ttl" mapstructure:"bogus-ttl"`
 	// NSEC3MaxIterations is the most NSEC3 hash iterations the validator
 	// computes a proof for (RFC 9276 section 3.2). A denial that needs NSEC3
 	// records above it is served without AD, with EDE 27; a zone cut they
@@ -236,6 +356,9 @@ func LoadTuningDefaults(t *TuningConf) {
 	if t.ClientStatsSlots <= 0 {
 		t.ClientStatsSlots = DefaultClientStatsSlots
 	}
+	if t.AuthServerSlots <= 0 {
+		t.AuthServerSlots = cache.DefaultAuthServerSlots
+	}
 	// Backoff
 	if t.Backoff.FirstFailure <= 0 {
 		t.Backoff.FirstFailure = 15 * time.Second
@@ -301,6 +424,12 @@ func LoadTuningDefaults(t *TuningConf) {
 	}
 	if t.ZoneStateRecheck <= 0 {
 		t.ZoneStateRecheck = cache.DefaultZoneStateRecheck
+	}
+	if t.BogusTTL == 0 {
+		t.BogusTTL = cache.DefaultBogusTTL
+	}
+	if t.BogusTTL > cache.MaxBogusTTL {
+		t.BogusTTL = cache.MaxBogusTTL
 	}
 	if t.NSEC3MaxIterations == nil {
 		n := uint16(cache.DefaultNSEC3MaxIterations)
@@ -382,6 +511,15 @@ const DefaultClientStatsSlots = 128
 func (t TuningConf) ValidateClientStatsSlots() error {
 	if t.ClientStatsSlots < 0 {
 		return fmt.Errorf("imrengine.tuning.client-stats-slots: %d is negative; use 0 for the default (%d)", t.ClientStatsSlots, DefaultClientStatsSlots)
+	}
+	return nil
+}
+
+// ValidateAuthServerSlots refuses a negative auth-server-slots rather than
+// taking it for the default, as ValidateClientStatsSlots does.
+func (t TuningConf) ValidateAuthServerSlots() error {
+	if t.AuthServerSlots < 0 {
+		return fmt.Errorf("imrengine.tuning.auth-server-slots: %d is negative; use 0 for the default (%d)", t.AuthServerSlots, cache.DefaultAuthServerSlots)
 	}
 	return nil
 }

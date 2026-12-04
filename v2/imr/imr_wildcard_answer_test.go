@@ -309,7 +309,7 @@ func TestCNAMEChainThroughWildcards(t *testing.T) {
 	// A link held Indeterminate is validated again, with the proof kept with
 	// it, as the chain is served.
 	link := imr.Cache.Peek("x.c."+wcnZone, dns.TypeCNAME)
-	if link == nil || !imr.Cache.SetVerdict(link, cache.ValidationStateIndeterminate, 0, "") {
+	if link == nil || !imr.Cache.SetVerdict(link, cache.ValidationStateIndeterminate, 0, "", false) {
 		t.Fatalf("test setup: cannot hold the x.c link Indeterminate: %+v", link)
 	}
 	if m := askWith(t, imr, "s1."+wcnZone, dns.TypeA, true); m.Rcode != dns.RcodeSuccess || !m.AuthenticatedData {

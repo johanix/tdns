@@ -15,6 +15,11 @@ Features:
 
 - supports modern DNS transports (DoT, DoH and DoQ) in addition to Do53 (UDP/TCP).
 
+- answers `_dns.resolver.arpa. SVCB` with the encrypted listeners it runs,
+  so that a client that knows only its address finds them (DDR, RFC 9462);
+  `resolver.arpa` is never forwarded or iterated. See
+  [DDR](config-tdns-imr.md#discovery-of-designated-resolvers-ddr).
+
 - besides full iteration, supports **stub zones** (iterate against named
   authoritative servers) and **forward zones** (hand the query to an upstream
   recursive resolver, per zone or for everything). See
@@ -167,10 +172,12 @@ Details of forwarding behaviour:
   naming it, clearing on the first successful exchange. `tdns-cli imr config
   status` reports priming state, stub zones, and per-upstream reachability —
   and the same IMR block appears in `auth config status` / `agent config
-  status` for the resolver embedded in those daemons. A failed IMR init
-  (priming failure in iterative mode) also registers an `Upstream/ImrPriming`
-  error, so a daemon running without its DNS listeners is visible as DEGRADED
-  rather than silently answering nothing. `config status` also reports the
+  status` for the resolver embedded in those daemons. A priming failure in
+  iterative mode, retried until the root answers, registers an
+  `Upstream/ImrPriming` error, so a resolver that cannot reach the root yet is
+  visible as DEGRADED. Its listeners are open meanwhile, and a query that the
+  root does not answer in time gets SERVFAIL with EDE 14 (Not Ready) rather
+  than no answer at all. `config status` also reports the
   process's open-descriptor count against its limit (and goroutine count),
   with a warning above 80% — the tdns#443 wedge was fd exhaustion starving
   outbound dials, and this makes that class of leak visible while it grows.
@@ -257,7 +264,7 @@ zone reload.
 |---------|--------|
 | `stats` | Large-KSK metrics, and lists the subcommands |
 | `stats large-ksk` | DNSKEY-over-TCP counters for large algorithms |
-| `stats auth-transports [zone] [-s name] [--pct] [--privacy] [--sort label\|oots\|name\|total\|last]` | One row per auth server (only those of `[zone]` when given): answers per transport, failures, truncations and last use, next to the transport signal as the server gave it (OOTS). `--sort` orders the rows: `label` (default) by DNS labels from the TLD down, so that all `*.root-servers.net.` rows, all `*.gtld-servers.net.` rows and so on sit together; `oots` the servers that gave a signal first, then the rest, each in label order; `name` plain alphabetical; `total` busiest first; `last` most recently used first. `--pct` shows shares instead of counts, and what selection would give (EXPECTED); `--privacy` splits each server's answers by the client's PRIVACY level, with the resolver's own lookups as `internal` (`tdns-cli imr query` over the API counts as a client's, `none`); `--reset` starts a new period for every server. Alias `auth-servers` |
+| `stats auth-transports [zone] [-s name] [--pct] [--privacy] [--sort label\|oots\|name\|total\|last]` | One row per auth server (only those of `[zone]` when given): answers per transport, failures, truncations and last use, next to the transport signal as the server gave it (OOTS). `--sort` orders the rows: `label` (default) by DNS labels from the TLD down, so that all `*.root-servers.net.` rows, all `*.gtld-servers.net.` rows and so on sit together; `oots` the servers that gave a signal first, then the rest, each in label order; `name` plain alphabetical; `total` busiest first; `last` most recently used first. `--pct` shows shares instead of counts, and what selection would give (EXPECTED); `--privacy` splits each server's answers by the client's PRIVACY level, with the resolver's own lookups as `internal` (`tdns-cli imr query` over the API counts as a client's, `none`); `--reset` starts a new period for every server. Beyond `imrengine.tuning.auth-server-slots` servers that no cached zone lists (default 512), the least recently used of them are evicted into one row, "(N evicted)". Alias `auth-servers` |
 | `stats transport-stats [zone]` | The same counters listed per zone, attempted/used/failed; a server serving several zones repeats under each. `suffix <name>` selects zones by suffix |
 | `stats client-transports [-c addr] [--pct] [--privacy]` | Queries per client address and transport (off unless `imrengine.client-stats.enabled`; up to `imrengine.tuning.client-stats-slots` clients, default 128, the least recently seen evicted into a total); `--privacy` splits them by the PRIVACY level they carried. Alias `client-stats` |
 

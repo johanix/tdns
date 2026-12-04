@@ -10,6 +10,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
 )
 
 // TestAddrXportKeying_PerTransportIsolation verifies that recording a failure
@@ -17,22 +18,271 @@ import (
 // a different transport.
 func TestAddrXportKeying_PerTransportIsolation(t *testing.T) {
 	as := NewAuthServer("ns1.example.")
-	as.SetAddrs([]string{"127.0.0.1:53"})
+	as.SetAddrs([]string{"127.0.0.1"})
 
-	if !as.IsAddrXportAvailable("127.0.0.1:53", core.TransportDo53) {
+	if !as.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
 		t.Fatal("fresh tuple should be available")
 	}
 
-	as.RecordAddressFailure("127.0.0.1:53", core.TransportDoT, fmt.Errorf("tls handshake failed"))
+	as.RecordAddressFailure("127.0.0.1", core.TransportDoT, fmt.Errorf("tls handshake failed"))
 
-	if as.IsAddrXportAvailable("127.0.0.1:53", core.TransportDoT) {
+	if as.IsAddrXportAvailable("127.0.0.1", core.TransportDoT) {
 		t.Error("(addr, DoT) should be in backoff after a failure")
 	}
-	if !as.IsAddrXportAvailable("127.0.0.1:53", core.TransportDo53) {
+	if !as.IsAddrXportAvailable("127.0.0.1", core.TransportDo53) {
 		t.Error("(addr, Do53) should still be available — DoT failure must not poison Do53")
 	}
-	if !as.IsAddrXportAvailable("127.0.0.1:53", core.TransportDoH) {
+	if !as.IsAddrXportAvailable("127.0.0.1", core.TransportDoH) {
 		t.Error("(addr, DoH) should still be available — DoT failure must not poison DoH")
+	}
+}
+
+// A probe of an address in backoff is claimed once per hold, only while the
+// address is in backoff, and leaves the backoff as it was; an answer clears
+// the backoff and the claim with it. A released claim lets the next query
+// probe at once.
+func TestEndpointBackoffProbeClaim(t *testing.T) {
+	as := NewAuthServer("ns-probe.example.")
+	const addr = "192.0.2.9"
+	claim := func(t core.Transport, at time.Time) bool {
+		_, ok := as.ClaimEndpointBackoffProbe(addr, 0, t, at, time.Second)
+		return ok
+	}
+	now := time.Now()
+	if claim(core.TransportDo53, now) {
+		t.Fatal("claimed a probe of an address not in backoff")
+	}
+	as.RecordAddressFailure(addr, core.TransportDo53, fmt.Errorf("i/o timeout"))
+	before := *as.SnapshotAddressBackoffs(now)[AddrXport{Addr: addr, Transport: core.TransportDo53}]
+	if b := as.EndpointBackoffAt(addr, 0, core.TransportDo53, now); !b.Held || b.Lame || !b.Ends.Equal(before.NextTry) {
+		t.Fatalf("EndpointBackoffAt = %+v; want held until %s, not lame", b, before.NextTry)
+	}
+	if claim(core.TransportDoT, now) {
+		t.Error("claimed a probe over a transport that is not in backoff")
+	}
+	until, ok := as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second)
+	if !ok {
+		t.Fatal("no probe of an address in backoff")
+	}
+	if !as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
+		t.Error("the claimed probe does not hold")
+	}
+	if claim(core.TransportDo53, now.Add(500*time.Millisecond)) {
+		t.Error("a second probe within the hold")
+	}
+	as.ReleaseEndpointBackoffProbe(addr, 0, core.TransportDo53, until)
+	if as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
+		t.Error("the probe holds after it was released")
+	}
+	if !claim(core.TransportDo53, now) {
+		t.Error("no probe after the claim was released")
+	}
+	later := now.Add(1500 * time.Millisecond)
+	if as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, later) {
+		t.Error("the probe still holds after its hold")
+	}
+	if !claim(core.TransportDo53, later) {
+		t.Error("no probe after the hold")
+	}
+	// A release by a query whose claim ran out leaves the one made since.
+	as.ReleaseEndpointBackoffProbe(addr, 0, core.TransportDo53, now.Add(time.Second))
+	if !as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, later) {
+		t.Error("an old claim's release ended the claim made since")
+	}
+	after := *as.SnapshotAddressBackoffs(now)[AddrXport{Addr: addr, Transport: core.TransportDo53}]
+	if after.FailureCount != before.FailureCount || !after.NextTry.Equal(before.NextTry) {
+		t.Errorf("claiming changed the backoff: %+v, was %+v", after, before)
+	}
+	if claim(core.TransportDo53, before.NextTry.Add(time.Millisecond)) {
+		t.Error("claimed a probe after the backoff ended")
+	}
+	as.RecordAddressSuccess(addr, core.TransportDo53)
+	if as.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, later) {
+		t.Error("the probe holds after an answer cleared the backoff")
+	}
+}
+
+// A claim that ran out is not the probe that holds once another query has
+// claimed it since, though a probe of the address holds: only the claim that
+// holds may be sent, so that a query that stalled past its hold does not send
+// a second probe beside the new claim's. On a server's backoff and a zone's
+// alike.
+func TestEndpointBackoffProbeClaimIsTheCallers(t *testing.T) {
+	const addr = "192.0.2.11"
+	now := time.Now()
+	stale := now.Add(-2 * time.Second)
+	as := NewAuthServer("ns-claim.example.")
+	as.RecordAddressFailure(addr, core.TransportDo53, fmt.Errorf("i/o timeout"))
+	z := &Zone{ZoneName: "claim.example."}
+	z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	type owner struct {
+		name  string
+		claim func(at time.Time) (time.Time, bool)
+		holds func(until, at time.Time) bool
+	}
+	for _, o := range []owner{
+		{"server",
+			func(at time.Time) (time.Time, bool) {
+				return as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, at, time.Second)
+			},
+			func(until, at time.Time) bool {
+				return as.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, until, at)
+			}},
+		{"zone",
+			func(at time.Time) (time.Time, bool) {
+				return z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, at, time.Second)
+			},
+			func(until, at time.Time) bool {
+				return z.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, until, at)
+			}},
+	} {
+		a, ok := o.claim(stale)
+		if !ok {
+			t.Fatalf("%s: setup: no probe of an address in backoff", o.name)
+		}
+		if !o.holds(a, stale) {
+			t.Errorf("%s: the claim does not hold within its hold", o.name)
+		}
+		b, ok := o.claim(now)
+		if !ok {
+			t.Fatalf("%s: no probe after the first claim ran out", o.name)
+		}
+		if o.holds(a, now) {
+			t.Errorf("%s: the claim that ran out holds beside the one made since", o.name)
+		}
+		if !o.holds(b, now) {
+			t.Errorf("%s: the claim made since does not hold", o.name)
+		}
+		if o.holds(time.Time{}, now) {
+			t.Errorf("%s: no claim at all holds", o.name)
+		}
+	}
+	var nilZone *Zone
+	if nilZone.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, now, now) {
+		t.Error("a nil zone holds a claim")
+	}
+}
+
+// A claim that holds can be made to hold longer, as a probe's exchange
+// keeps it, and back again; one that no longer holds, or that another query
+// has made since, is left as it is. A time already past ends the claim. On a
+// server's backoff and a zone's alike.
+func TestEndpointBackoffProbeClaimMoves(t *testing.T) {
+	const addr = "192.0.2.12"
+	now := time.Now()
+	as := NewAuthServer("ns-move.example.")
+	as.RecordAddressFailure(addr, core.TransportDo53, fmt.Errorf("i/o timeout"))
+	z := &Zone{ZoneName: "move.example."}
+	z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	type owner struct {
+		name  string
+		claim func(at time.Time) (time.Time, bool)
+		holds func(until, at time.Time) bool
+		move  func(until, at, to time.Time) bool
+	}
+	for _, o := range []owner{
+		{"server",
+			func(at time.Time) (time.Time, bool) {
+				return as.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, at, time.Second)
+			},
+			func(until, at time.Time) bool {
+				return as.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, until, at)
+			},
+			func(until, at, to time.Time) bool {
+				return as.MoveEndpointBackoffProbe(addr, 0, core.TransportDo53, until, at, to)
+			}},
+		{"zone",
+			func(at time.Time) (time.Time, bool) {
+				return z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, at, time.Second)
+			},
+			func(until, at time.Time) bool {
+				return z.HoldsEndpointBackoffProbeClaim(addr, 0, core.TransportDo53, until, at)
+			},
+			func(until, at, to time.Time) bool {
+				return z.MoveEndpointBackoffProbe(addr, 0, core.TransportDo53, until, at, to)
+			}},
+	} {
+		held, ok := o.claim(now)
+		if !ok {
+			t.Fatalf("%s: setup: no probe of an address in backoff", o.name)
+		}
+		longer := now.Add(10 * time.Second)
+		if !o.move(held, now, longer) {
+			t.Fatalf("%s: the claim that holds was not moved", o.name)
+		}
+		if o.holds(held, now) || !o.holds(longer, now.Add(5*time.Second)) {
+			t.Errorf("%s: the moved claim does not hold until its new time alone", o.name)
+		}
+		if _, ok := o.claim(now.Add(5 * time.Second)); ok {
+			t.Errorf("%s: another probe was claimed while the moved claim held", o.name)
+		}
+		if o.move(held, now, longer) {
+			t.Errorf("%s: the claim was moved by the time it no longer holds until", o.name)
+		}
+		// Back to its own hold, which has passed: the claim has ended.
+		later := now.Add(2 * time.Second)
+		if !o.move(longer, later, held) {
+			t.Fatalf("%s: the claim was not moved back", o.name)
+		}
+		if o.holds(held, later) {
+			t.Errorf("%s: a claim moved back to a time past still holds", o.name)
+		}
+		since, ok := o.claim(later)
+		if !ok {
+			t.Fatalf("%s: no probe once the claim was moved back past its hold", o.name)
+		}
+		if o.move(held, later, longer) || o.move(longer, later, held) {
+			t.Errorf("%s: a claim that ended was moved, over the one made since", o.name)
+		}
+		if !o.holds(since, later) {
+			t.Errorf("%s: the claim made since does not hold", o.name)
+		}
+	}
+	var nilZone *Zone
+	var nilServer *AuthServer
+	if nilZone.MoveEndpointBackoffProbe(addr, 0, core.TransportDo53, now, now, now) || nilServer.MoveEndpointBackoffProbe(addr, 0, core.TransportDo53, now, now, now) {
+		t.Error("a nil zone or server moved a claim")
+	}
+}
+
+// A zone's backoff on the ordinary schedule, a SERVFAIL's, is probed as a
+// server backoff is. Lameness is not: REFUSED, NOTAUTH and NOTIMP hold the
+// address back for the zone, and no probe is claimed for it, nor is one
+// claimed earlier held once the address is booked lame.
+func TestZoneEndpointBackoffProbeClaim(t *testing.T) {
+	z := &Zone{ZoneName: "probe.example."}
+	const addr = "192.0.2.10"
+	now := time.Now()
+	z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+	if b := z.EndpointBackoffAt(addr, 0, core.TransportDo53, now); !b.Held || b.Lame {
+		t.Fatalf("after SERVFAIL: %+v, want held and not lame", b)
+	}
+	if _, ok := z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second); !ok {
+		t.Fatal("no probe of an address the zone holds back after a SERVFAIL")
+	}
+	if !z.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
+		t.Error("the claimed probe does not hold")
+	}
+	for _, rcode := range []int{dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeNotImplemented} {
+		z := &Zone{ZoneName: "probe.example."}
+		z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure, false)
+		if _, ok := z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second); !ok {
+			t.Fatalf("%s: setup: no probe after SERVFAIL", dns.RcodeToString[rcode])
+		}
+		z.RecordZoneEndpointFailureForRcode(addr, 0, core.TransportDo53, uint8(rcode), false)
+		if b := z.EndpointBackoffAt(addr, 0, core.TransportDo53, now); !b.Held || !b.Lame {
+			t.Errorf("%s: %+v, want held as lame", dns.RcodeToString[rcode], b)
+		}
+		if z.HoldsEndpointBackoffProbe(addr, 0, core.TransportDo53, now) {
+			t.Errorf("%s: the probe claimed before still holds", dns.RcodeToString[rcode])
+		}
+		if _, ok := z.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now.Add(2*time.Second), time.Second); ok {
+			t.Errorf("%s: claimed a probe of a lame address", dns.RcodeToString[rcode])
+		}
+	}
+	var nilZone *Zone
+	if _, ok := nilZone.ClaimEndpointBackoffProbe(addr, 0, core.TransportDo53, now, time.Second); ok || nilZone.EndpointBackoffAt(addr, 0, core.TransportDo53, now).Held {
+		t.Error("a nil zone holds something back")
 	}
 }
 
@@ -284,4 +534,76 @@ func TestRTT_Decay(t *testing.T) {
 	if _, ok := as.GetRTT("1.2.3.4:53", core.TransportDo53); ok {
 		t.Error("expected stale RTT (older than MaxFailure) to read as missing")
 	}
+}
+
+// ReplaceEndpointAddrBackoffForRcode puts rcode's backoff in place of the
+// endpoint's, forgetting the failures before it and any claim on it, and
+// leaves the other endpoints of the address as they were. A lame rcode
+// takes the endpoint out of probing.
+func TestReplaceEndpointAddrBackoffForRcode(t *testing.T) {
+	prev := GetBackoffPolicy()
+	t.Cleanup(func() { SetBackoffPolicy(prev) })
+	SetBackoffPolicy(BackoffPolicy{FirstFailure: time.Minute, MaxFailure: time.Hour, Multiplier: 3,
+		RoutingFailure: time.Hour, LameDelegation: 5 * time.Minute})
+	const addr = "192.0.2.1"
+	timeout := fmt.Errorf("read udp: i/o timeout")
+
+	t.Run("no backoff", func(t *testing.T) {
+		as := NewAuthServer("ns1.example.")
+		as.ReplaceEndpointAddrBackoffForRcode(addr, 0, core.TransportDo53, dns.RcodeNotImplemented)
+		b := as.EndpointBackoffAt(addr, 0, core.TransportDo53, time.Now())
+		if !b.Held || !b.Lame {
+			t.Fatalf("backoff %+v; want the endpoint held back as lame", b)
+		}
+		if got := as.AddressBackoffs[AddrXport{Addr: addr, Transport: core.TransportDo53}].FailureCount; got != 1 {
+			t.Errorf("the backoff counts %d failures, want 1", got)
+		}
+	})
+
+	t.Run("a claimed backoff after timeouts", func(t *testing.T) {
+		as := NewAuthServer("ns1.example.")
+		as.RecordEndpointAddrFailure(addr, 5353, core.TransportDo53, timeout)
+		as.RecordEndpointAddrFailure(addr, 5353, core.TransportDo53, timeout)
+		as.RecordEndpointAddrFailure(addr, 0, core.TransportDo53, timeout)
+		now := time.Now()
+		if _, ok := as.ClaimEndpointBackoffProbe(addr, 5353, core.TransportDo53, now, 5*time.Second); !ok {
+			t.Fatal("setup: the probe not claimed")
+		}
+		other := as.AddressBackoffs[AddrXport{Addr: addr, Transport: core.TransportDo53}].NextTry
+
+		as.ReplaceEndpointAddrBackoffForRcode(addr, 5353, core.TransportDo53, dns.RcodeNotImplemented)
+		key := AddrXport{Addr: addr, Port: 5353, Transport: core.TransportDo53}
+		if b := as.EndpointBackoffAt(addr, 5353, core.TransportDo53, now); !b.Held || !b.Lame {
+			t.Fatalf("backoff %+v; want the endpoint held back as lame", b)
+		}
+		if b := as.AddressBackoffs[key]; b.FailureCount != 1 || !b.probeUntil.IsZero() {
+			t.Errorf("backoff %+v; want the lameness alone: one failure and no claim", b)
+		}
+		if _, ok := as.ClaimEndpointBackoffProbe(addr, 5353, core.TransportDo53, now, 5*time.Second); ok {
+			t.Error("a probe of the lame endpoint was claimed")
+		}
+		if b := as.AddressBackoffs[AddrXport{Addr: addr, Transport: core.TransportDo53}]; b == nil || b.lame || !b.NextTry.Equal(other) {
+			t.Errorf("the endpoint at the default port has backoff %+v; want it as it was, until %s", b, other)
+		}
+	})
+
+	t.Run("an rcode on the ordinary schedule", func(t *testing.T) {
+		as := NewAuthServer("ns1.example.")
+		as.RecordEndpointAddrFailure(addr, 0, core.TransportDo53, timeout)
+		as.RecordEndpointAddrFailure(addr, 0, core.TransportDo53, timeout)
+		before := time.Now()
+		as.ReplaceEndpointAddrBackoffForRcode(addr, 0, core.TransportDo53, dns.RcodeServerFailure)
+		b := as.AddressBackoffs[AddrXport{Addr: addr, Transport: core.TransportDo53}]
+		if b == nil || b.lame || b.FailureCount != 1 {
+			t.Fatalf("backoff %+v; want one failure, not lame", b)
+		}
+		if got := b.NextTry.Sub(before); got < time.Minute-time.Second || got > time.Minute+time.Second {
+			t.Errorf("backoff for %v, want the first step, a minute", got.Round(time.Second))
+		}
+	})
+
+	t.Run("nil server", func(t *testing.T) {
+		var as *AuthServer
+		as.ReplaceEndpointAddrBackoffForRcode(addr, 0, core.TransportDo53, dns.RcodeNotImplemented)
+	})
 }

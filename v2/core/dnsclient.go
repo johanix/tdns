@@ -16,6 +16,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/miekg/dns"
@@ -185,8 +187,8 @@ type DNSClient struct {
 	// AddrFamily restricts the IP family used to reach the server
 	// (WithAddrFamily); FamilyAny, the zero value, is dual-stack.
 	AddrFamily AddrFamily
-	// DoHPath is the path DoH posts to (WithDoHPath); "" is
-	// DefaultDoHPath.
+	// DoHPath is where a DoH query is POSTed (WithDoHPath): a path as it
+	// appears in the URL, optionally with ?query. Empty is /dns-query.
 	DoHPath string
 	// DoHHost is the Host DoH sends (WithDoHHost); "" is the server as
 	// dialled.
@@ -257,6 +259,50 @@ func WithTimeout(d time.Duration) DNSClientOption {
 			c.QUICConfig.KeepAlivePeriod = d / 2
 		}
 	}
+}
+
+// defaultDoHPath is where a DoH query goes when no path was given: the
+// path RFC 8484's examples use, and what most servers answer on.
+const defaultDoHPath = "/dns-query"
+
+// WithDoHPath sets the path a DoH query is POSTed to, for a server that
+// answers somewhere other than /dns-query: RFC 8484 leaves the path to the
+// server, and some resolvers serve each user on a path of their own.
+// target is the path as it appears in the URL, percent-encoding and all,
+// optionally followed by ?query, which is sent as given. "" or "/" keeps
+// /dns-query. No effect on the other transports.
+func WithDoHPath(target string) DNSClientOption {
+	return func(c *DNSClient) {
+		c.DoHPath = target
+	}
+}
+
+// dohURL is the URL exchangeDoH POSTs to: hostPort, which dialAddr has
+// already joined, and c.DoHPath, or /dns-query when that has no path.
+func (c *DNSClient) dohURL(hostPort string) string {
+	path, query, _ := strings.Cut(c.DoHPath, "?")
+	switch {
+	case path == "" || path == "/":
+		path = defaultDoHPath
+	case path[0] != '/':
+		path = "/" + path
+	}
+	u := "https://" + hostPort + path
+	if query != "" {
+		u += "?" + query
+	}
+	return u
+}
+
+// urlErrCause strips the request URL from a net/http error. Its
+// *url.Error quotes the whole URL, and a DoH path may be a per-user
+// token (WithDoHPath) that does not belong in an error message.
+func urlErrCause(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		return uerr.Err
+	}
+	return err
 }
 
 // WithTsigSecret enables TSIG on the underlying miekg clients (Do53 / Do53-TCP /
@@ -436,10 +482,16 @@ func ctxEnded(ctx context.Context, now time.Time) bool {
 // as-is so the client's default port is not joined on again. A bare host,
 // including a bare IPv6 address, is joined with port. SplitHostPort rejects
 // a bare IPv4 (no port) and a bare IPv6 (too many colons), and accepts
-// "ip:port" and "[ipv6]:port".
+// "ip:port" and "[ipv6]:port". A host in brackets with no port is the bare
+// host: JoinHostPort adds the brackets an IPv6 address needs, and joined as
+// it is, it was wrapped twice, "[[2001:db8::1]]:853", which Dial refuses
+// (#1203).
 func dialAddr(server, port string) string {
 	if _, _, err := net.SplitHostPort(server); err == nil {
 		return server
+	}
+	if n := len(server); n > 2 && server[0] == '[' && server[n-1] == ']' {
+		server = server[1 : n-1]
 	}
 	return net.JoinHostPort(server, port)
 }
@@ -539,13 +591,9 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 	hostPort := server
 
 	// Create HTTP request
-	path := c.DoHPath
-	if path == "" {
-		path = DefaultDoHPath
-	}
-	url := "https://" + hostPort + path
+	reqURL := c.dohURL(hostPort)
 	if debug {
-		c.log().Printf("*** DoH sending HTTPS POST to %s opcode: %s qname: %s rrtype: %s", url, dns.OpcodeToString[msg.Opcode], msg.Question[0].Name, dns.TypeToString[msg.Question[0].Qtype])
+		c.log().Printf("*** DoH sending HTTPS POST to %s opcode: %s qname: %s rrtype: %s", reqURL, dns.OpcodeToString[msg.Opcode], msg.Question[0].Name, dns.TypeToString[msg.Question[0].Qtype])
 	}
 
 	// Ask net/http which connection it ended up using; the URL names a host,
@@ -559,9 +607,9 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 		},
 	})
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(packed))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(packed))
 	if err != nil {
-		return nil, 0, "", fmt.Errorf("failed to create HTTP request: %v", err)
+		return nil, 0, "", fmt.Errorf("failed to create HTTP request: %v", urlErrCause(err))
 	}
 
 	if c.DoHHost != "" {
@@ -573,7 +621,7 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 	// Send request
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return nil, 0, remote, fmt.Errorf("HTTP request failed: %v", err)
+		return nil, 0, remote, fmt.Errorf("HTTP request failed: %v", urlErrCause(err))
 	}
 	defer resp.Body.Close()
 

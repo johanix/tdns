@@ -294,8 +294,8 @@ func (imr *Imr) ReloadZones(stubconf []StubConf, fwdconf []ForwardConf) (ZoneRel
 
 // canonicalStubs canonicalises the configured stub zones and fingerprints
 // each one's server list. Lenient by design — the same config that booted
-// must keep booting — so a duplicate zone (last wins) or an empty server list
-// is a WARN, not an error.
+// must keep booting — so a duplicate zone (last wins), an empty server list
+// or a zone in resolver.arpa (left out) is a WARN, not an error.
 func canonicalStubs(lg *slog.Logger, stubs []StubConf) ([]string, map[string]string, map[string][]cache.AuthServer) {
 	zones := make([]string, 0, len(stubs))
 	fps := make(map[string]string, len(stubs))
@@ -308,6 +308,13 @@ func canonicalStubs(lg *slog.Logger, stubs []StubConf) ([]string, map[string]str
 		zone := dns.Fqdn(core.CanonicalizeName(sc.Zone))
 		if _, ok := dns.IsDomainName(zone); !ok {
 			lg.Warn("stub zone is not a valid domain name, ignored", "zone", sc.Zone)
+			continue
+		}
+		// resolver.arpa is answered by the resolver itself, and no question
+		// in it is sent anywhere (RFC 9462, imr_ddr.go): a stub zone there
+		// would never be used, and its servers are not probed.
+		if InResolverArpa(zone) {
+			lg.Warn("stub zone in resolver.arpa, ignored: the resolver answers resolver.arpa itself and never asks another server (RFC 9462)", "zone", zone)
 			continue
 		}
 		if len(sc.Servers) == 0 {
@@ -528,6 +535,8 @@ func imrRestartRequiredKeys(boot, current Config) []string {
 	check("logging", boot.Logging == current.Logging)
 	check("tuning", imrTuningEqual(effective(boot.Tuning), effective(current.Tuning)))
 	check("client-stats", boot.ClientStats == current.ClientStats)
+	// The DDR answer is built when the listeners start (SetDDRListeners).
+	check("ddr", boot.DDR.Target() == current.DDR.Target())
 	check("testing", imrTestingEqual(boot.Testing, current.Testing))
 	return keys
 }
@@ -552,7 +561,8 @@ func imrTuningEqual(a, b TuningConf) bool {
 	if a.Backoff != b.Backoff || a.AddressFamily != b.AddressFamily ||
 		a.Discovery != b.Discovery || a.QueryBudget != b.QueryBudget ||
 		a.CacheMaxTTL != b.CacheMaxTTL || a.CacheMinTTL != b.CacheMinTTL ||
-		a.ZoneStateRecheck != b.ZoneStateRecheck || a.ClientStatsSlots != b.ClientStatsSlots {
+		a.ZoneStateRecheck != b.ZoneStateRecheck || a.BogusTTL != b.BogusTTL ||
+		a.ClientStatsSlots != b.ClientStatsSlots || a.AuthServerSlots != b.AuthServerSlots {
 		return false
 	}
 	if i, j := a.NSEC3MaxIterations, b.NSEC3MaxIterations; (i == nil) != (j == nil) || (i != nil && *i != *j) {

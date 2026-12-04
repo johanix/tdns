@@ -30,6 +30,10 @@ listeners:
    # /dns-query. Nothing advertises the path, so clients need the full URI
    # template, e.g. https://resolver.example/dns-query{?dns}.
    # doh-path:            /dns-query
+   # The certificate of the DoT, DoH and DoQ listeners. For a client to
+   # verify the endpoints it discovers through _dns.resolver.arpa
+   # (imrengine.ddr below, RFC 9462 section 4.2), it carries the resolver's
+   # addresses as iPAddress subjectAltNames, beside imrengine.ddr.target-name.
    # certfile:            /etc/tdns/certs/imr.crt
    # keyfile:             /etc/tdns/certs/imr.key
 
@@ -51,6 +55,15 @@ imrengine:
    # needs a restart, not a reload.
    # client-stats:
    #    enabled:     false
+
+   # Discovery of designated resolvers (RFC 9462): the answer to
+   # _dns.resolver.arpa SVCB lists the DoT, DoQ and DoH listeners that run,
+   # with this TargetName, the name in the listeners' certificate. Unset, or
+   # with no encrypted listener, the answer is NODATA. A host name: not ".",
+   # nor resolver.arpa or a name below it, nor an address, and no port or
+   # URL. Takes a restart.
+   # ddr:
+   #    target-name: imr.example.net
 
    # IMR Options (all are boolean flags, no values needed):
    # - query-for-transport: Query for transport signals opportunistically when observed
@@ -103,7 +116,12 @@ imrengine:
    #
    # `servers:` is a list of OBJECTS, not a list of addresses. A bare list of
    # IPs does not decode into []AuthServer, and the daemon refuses to start.
-   # `addrs:` holds BARE IP literals -- no port, no host:port.
+   # `addrs:` holds BARE IP literals -- no port, no host:port. An IPv6
+   # address in brackets is read as the bare one. An address with a port is
+   # left out, with a warning: the configuration cannot give a stub server
+   # a port of its own. Earlier builds dialed an address written as ip:port
+   # at that port; a stub whose addresses all carry a port now gets no
+   # answer (SERVFAIL).
    # `transport:` is optional: the transports to ask the server over, with
    # their weights written as in an OOTS signal, e.g. "dot:100" (DoT first,
    # every query) or "doq:30,dot:70". Without it the server is asked over
@@ -175,6 +193,7 @@ imrengine:
    # (interactive mode) or `tdns-cli agent imr dump-tuning`.
    # tuning:
    #    client-stats-slots: 128   # clients the client-stats counters hold; least recently seen evicted into a total
+   #    auth-server-slots:  512   # auth servers no cached zone lists; beyond that the least recently used evicted into a total
    #    backoff:
    #       first-failure:     15s    # first backoff after a server failure
    #       max-failure:       1h     # ceiling (raised to first-failure if set lower)
@@ -196,6 +215,7 @@ imrengine:
    #    cache-max-ttl:        86400  # seconds, as in Unbound; ceiling on cached lifetimes
    #    cache-min-ttl:            0  # seconds, as in Unbound; floor (0 = none)
    #    zone-state-recheck:     30s  # how long an insecure or indeterminate zone verdict stands
+   #    bogus-ttl:               60  # seconds, as Unbound's val-bogus-ttl; how long a validation failure is cached (at most 300)
    #    nsec3-max-iterations:    10  # NSEC3 proofs above this are not judged (RFC 9276)
    #    qmin-max-iterations:     10  # probe rounds for one name (RFC 9156); at least 1
    #    qmin-one-label:           4  # of those rounds, how many add a single label; 0 up to the maximum-1

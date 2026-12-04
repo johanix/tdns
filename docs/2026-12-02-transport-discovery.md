@@ -146,12 +146,13 @@ timeouts, the doh default path, the roots and strictness, and hooks:
 - `v2/imr`: `transportPool` and `ExpectedShares` call the package; the
   pool type and its scale moved with them. Behaviour is unchanged, and
   the imr tests that pin selection against the shares pass as they were.
-- `v2/core`: DoH can post to a `dohpath` (`WithDoHPath`, with
-  `ExpandDoHPath` for the URI template) and send another Host
-  (`WithDoHHost`). dog needs both to query a discovered DoH endpoint:
-  RFC 9461 lets a server put DoH elsewhere than `/dns-query`, and RFC
-  9462 section 6.3 addresses a resolver found through resolver.arpa by
-  its own address. Without the options DoH is as before.
+- `v2/core`: `ExpandDoHPath` turns a `dohpath` URI template into the
+  path DoH posts to, for `WithDoHPath` (which came from main, #1268), and
+  DoH can send another Host (`WithDoHHost`). dog needs both to query a
+  discovered DoH endpoint: RFC 9461 lets a server put DoH elsewhere than
+  `/dns-query`, and RFC 9462 section 6.3 addresses a resolver found
+  through resolver.arpa by its own address. Without the options DoH is
+  as before.
 
 ## 5. dog
 

@@ -25,9 +25,17 @@ import (
 
 // AnswerVerdict is what ValidateAnswer makes of a positive RRset.
 type AnswerVerdict struct {
-	State   ValidationState
-	EDECode uint16 // 27 when the wildcard proof needs NSEC3 records over the iteration limit
+	State ValidationState
+	// EDECode is 27 when the wildcard proof needs NSEC3 records over the
+	// iteration limit. A Bogus RRset has the RFC 8914 code that says why, when
+	// the validation knows: 1, 6, 7, 8, 9 or 10.
+	EDECode uint16
 	EDEText string
+	// SignerKeysBogus is set on a Bogus RRset whose signer's keys do not
+	// validate beneath its DS or trust anchor, as DenialVerdict has it: what
+	// failed is not the RRset's own signatures. Stored with the verdict
+	// (CachedRRset.SignerKeysBogus), it is reused with it.
+	SignerKeysBogus bool
 	// Proof is set when the RRset carries an expansion signature: the NSEC and
 	// NSEC3 RRsets of the authority section that the signer's zone signed.
 	Proof []*core.RRset
@@ -40,25 +48,40 @@ type AnswerVerdict struct {
 // the same RRset is not reused, as the authority section is new.
 func (rrcache *RRsetCacheT) ValidateAnswer(ctx context.Context, rrset *core.RRset, authority []*core.RRset) (AnswerVerdict, error) {
 	if rrcache == nil || rrset == nil || rrset.RRtype == dns.TypeDNSKEY || !hasExpansionSignature(rrset) {
-		state, err := rrcache.ValidateRRset(ctx, rrset)
-		return AnswerVerdict{State: state}, err
+		state, why, err := rrcache.validateRRset(ctx, rrset)
+		v := AnswerVerdict{State: state}
+		v.setBogusReason(why)
+		return v, err
 	}
 	return rrcache.validateExpansion(ctx, rrset, authority)
+}
+
+// setBogusReason gives a Bogus verdict the EDE that says why, and whether it
+// was the signer's keys that failed.
+func (v *AnswerVerdict) setBogusReason(why bogusReason) {
+	if v.State == ValidationStateBogus {
+		v.EDECode, v.EDEText, v.SignerKeysBogus = why.code, why.text, why.keys
+	}
 }
 
 // validateWithKeptProof is ValidateRRset for an RRset with an
 // expansion signature: its authority section is the proof kept on the cache
 // entry that holds the same RRs and RRSIGs. A verdict cached for that RRset is
-// reused, as for any other: it was reached with the proof.
-func (rrcache *RRsetCacheT) validateWithKeptProof(ctx context.Context, rrset *core.RRset) (ValidationState, error) {
+// reused, as for any other: it was reached with the proof. A Bogus verdict
+// comes with why.
+func (rrcache *RRsetCacheT) validateWithKeptProof(ctx context.Context, rrset *core.RRset) (ValidationState, bogusReason, error) {
 	// Read before reusableVerdict, whose Get drops an expired entry: one
 	// stored with TTL 0 holds the proof of the answer its query just fetched.
 	kept := rrcache.keptProof(rrset)
-	if state, ok := rrcache.reusableVerdict(rrset); ok {
-		return state, nil
+	if state, why, ok := rrcache.reusableVerdict(rrset); ok {
+		return state, why, nil
 	}
 	v, err := rrcache.validateExpansion(ctx, rrset, kept)
-	return v.State, err
+	var why bogusReason
+	if v.State == ValidationStateBogus {
+		why = bogusReason{code: v.EDECode, text: v.EDEText, keys: v.SignerKeysBogus}
+	}
+	return v.State, why, err
 }
 
 // keptProof returns the proof kept on the cache entry for rrset, if that
@@ -91,8 +114,9 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 		rrcache.Logger.Printf("ValidateAnswer: %s %s carries %d expansion signature(s); %d proof RRset(s) in the authority section",
 			owner, dns.TypeToString[rrset.RRtype], len(exp), len(v.Proof))
 	}
-	state, sig, err := rrcache.validateSignatures(ctx, rrset, append(own, exp...))
+	state, sig, why, err := rrcache.validateSignatures(ctx, rrset, own, exp)
 	v.State = state
+	v.setBogusReason(why)
 	if err != nil || state != ValidationStateSecure || sig == nil {
 		return v, err
 	}
@@ -103,10 +127,7 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 	if rrcache.answeredLocally(owner, rrset.RRtype) {
 		return v, nil
 	}
-	v.State, v.EDECode = rrcache.WildcardAnswerProof(ctx, sig.SignerName, owner, sig.Labels, v.Proof)
-	if v.EDECode == edeUnsupportedNSEC3Iterations {
-		v.EDEText = fmt.Sprintf("NSEC3 iterations above the limit of %d", NSEC3MaxIterations())
-	}
+	v.State, v.EDECode, v.EDEText = rrcache.wildcardAnswerProof(ctx, sig.SignerName, owner, sig.Labels, v.Proof)
 	if rrcache.Verbose {
 		rrcache.Logger.Printf("ValidateAnswer: %s %s synthesized from *.%s in %s: %s",
 			owner, dns.TypeToString[rrset.RRtype], lastLabels(dns.SplitDomainName(owner), int(sig.Labels)),
@@ -123,12 +144,24 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 //
 // Only NSEC RRsets owned at or below zone, and NSEC3 RRsets owned directly
 // below it, count, validated with zone's signatures alone; one that does not
-// validate Secure decides the verdict. An NSEC that proves it: Secure.
-// Otherwise the NSEC3 verdict: Secure, Insecure through an Opt-Out span
-// (section 9.2), Insecure with EDE 27 over the iteration limit (RFC 9276).
-// No proof: Bogus. The EDE code is 0 unless 27.
+// validate Secure decides the verdict, and when it is Bogus the EDE code is
+// why (an expired signature over an NSEC is 7). An NSEC that proves it:
+// Secure. Otherwise the NSEC3 verdict: Secure, Insecure through an Opt-Out
+// span (section 9.2), Insecure with EDE 27 over the iteration limit (RFC
+// 9276). No proof: Bogus, with EDE code 0.
 func (rrcache *RRsetCacheT) WildcardAnswerProof(ctx context.Context, zone, qname string, labels uint8,
 	proof []*core.RRset) (ValidationState, uint16) {
+	state, code, _ := rrcache.wildcardAnswerProof(ctx, zone, qname, labels, proof)
+	return state, code
+}
+
+// wildcardAnswerProof is WildcardAnswerProof, and gives the EDE's text too.
+// A proof RRset that is Bogus makes the answer Bogus for the reason the RRset
+// is (validateRRset). That reason was dropped: an answer whose own
+// signature validated, with an NSEC whose signature had expired, was served
+// as DNSSEC Bogus (6), not Signature Expired (7).
+func (rrcache *RRsetCacheT) wildcardAnswerProof(ctx context.Context, zone, qname string, labels uint8,
+	proof []*core.RRset) (ValidationState, uint16, string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -141,15 +174,22 @@ func (rrcache *RRsetCacheT) WildcardAnswerProof(ctx context.Context, zone, qname
 		if zs == nil {
 			continue
 		}
-		if state, err := rrcache.ValidateRRset(ctx, zs); err != nil || state != ValidationStateSecure {
-			if err != nil {
-				return ValidationStateIndeterminate, 0
-			}
-			return state, 0
+		state, why, err := rrcache.validateRRset(ctx, zs)
+		switch {
+		case err != nil:
+			return ValidationStateIndeterminate, 0, ""
+		case state == ValidationStateBogus:
+			return state, why.code, why.text
+		case state != ValidationStateSecure:
+			return state, 0, ""
 		}
 		nsecs, nsec3s = appendProofRecords(zs.RRs, nsecs, nsec3s)
 	}
-	return ProveWildcardAnswer(zone, qname, labels, nsecs, nsec3s)
+	state, code := ProveWildcardAnswer(zone, qname, labels, nsecs, nsec3s)
+	if code == edeUnsupportedNSEC3Iterations {
+		return state, code, fmt.Sprintf("NSEC3 iterations above the limit of %d", NSEC3MaxIterations())
+	}
+	return state, code, ""
 }
 
 // ProveWildcardAnswer reads what nsecs and nsec3s, records of zone whose

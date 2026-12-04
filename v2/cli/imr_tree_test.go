@@ -59,12 +59,21 @@ func TestCloneCopiesEveryCobraField(t *testing.T) {
 				return out
 			}))
 		case reflect.Struct:
-			// FParseErrWhitelist, CompletionOptions: bool fields only.
+			// FParseErrWhitelist, CompletionOptions: bool fields, and a
+			// pointer to an int type (CompletionOptions.DefaultShellCompDirective,
+			// cobra 1.9 and later).
 			for j := 0; j < fv.NumField(); j++ {
-				if fv.Field(j).Kind() != reflect.Bool {
-					t.Fatalf("cobra.Command.%s has a %s field: teach this test and cloneCmd about it", f.Name, fv.Field(j).Kind())
+				ff := fv.Field(j)
+				switch {
+				case ff.Kind() == reflect.Bool:
+					ff.SetBool(true)
+				case ff.Kind() == reflect.Ptr && ff.Type().Elem().Kind() == reflect.Int:
+					p := reflect.New(ff.Type().Elem())
+					p.Elem().SetInt(5)
+					ff.Set(p)
+				default:
+					t.Fatalf("cobra.Command.%s has a %s field: teach this test and cloneCmd about it", f.Name, ff.Kind())
 				}
-				fv.Field(j).SetBool(true)
 			}
 		default:
 			t.Fatalf("cobra.Command.%s is a %s: teach this test and cloneCmd about it", f.Name, f.Type)
@@ -97,6 +106,9 @@ func TestCloneCopiesEveryCobraField(t *testing.T) {
 		if !reflect.DeepEqual(a.Interface(), b.Interface()) {
 			t.Errorf("field %s was not copied: %v vs %v", f.Name, a.Interface(), b.Interface())
 		}
+	}
+	if src.CompletionOptions.DefaultShellCompDirective == dst.CompletionOptions.DefaultShellCompDirective {
+		t.Error("CompletionOptions.DefaultShellCompDirective is shared with the source, not copied")
 	}
 }
 

@@ -72,11 +72,19 @@ func isDoHPathByte(c byte) bool {
 
 func DnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, path, certFile, keyFile string,
 	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) error {
+	_, err := dnsDoHEngine(ctx, conf, dohaddrs, ports, path, certFile, keyFile, ourDNSHandler)
+	return err
+}
+
+// dnsDoHEngine is DnsDoHEngine, returning the addresses its listeners bound
+// (the IMR's DDR answer lists them).
+func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, path, certFile, keyFile string,
+	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) ([]netip.AddrPort, error) {
 
 	// path comes from the caller's listeners: block, like ports. The config
 	// loader has already refused a bad one; this is for any other caller.
 	if err := validateDoHPath(path); err != nil {
-		return err
+		return nil, err
 	}
 	if path == "" {
 		path = DefaultDoHPath
@@ -87,7 +95,7 @@ func DnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	// DoH reported as started (debug-do53-queries-refused counts on it).
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return fmt.Errorf("DnsDoHEngine: loading certfile/keyfile: %w", err)
+		return nil, fmt.Errorf("DnsDoHEngine: loading certfile/keyfile: %w", err)
 	}
 	lgDns.Info("DnsEngine: DoH addresses", "addrs", dohaddrs, "path", path)
 	// The closure captures ourDNSHandler (a function parameter) and conf (a pointer).
@@ -179,6 +187,7 @@ func DnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	// Each listener binds here, before the engine returns, as in
 	// DnsDoTEngine: a caller learns whether DoH came up.
 	var servers []*http.Server
+	var bound []netip.AddrPort
 	for _, addr := range dohaddrs {
 		for _, port := range ports {
 			hostport := net.JoinHostPort(addr, port)
@@ -189,6 +198,9 @@ func DnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 					conf.Internal.ServerErrors.SetTransportPortError("doh "+hostport, err)
 				}
 				continue
+			}
+			if ap, ok := listenerAddrPort(ln.Addr()); ok {
+				bound = append(bound, ap)
 			}
 			srv := &http.Server{
 				Addr:    hostport,
@@ -229,7 +241,7 @@ func DnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	}
 	// Every listener failed, each with its own error recorded above.
 	if len(servers) == 0 {
-		return fmt.Errorf("DnsDoHEngine: no DoH listener could be set up on %v, ports %v", dohaddrs, ports)
+		return nil, fmt.Errorf("DnsDoHEngine: no DoH listener could be set up on %v, ports %v", dohaddrs, ports)
 	}
 	go func() {
 		<-ctx.Done()
@@ -243,7 +255,7 @@ func DnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 			}
 		}
 	}()
-	return nil
+	return bound, nil
 }
 
 // dohResponseWriter answers one DoH request. It is not a miekg dns.Server
