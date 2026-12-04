@@ -293,7 +293,9 @@ func TestSendUpdateWithRetryManualBootstrapIsTerminal(t *testing.T) {
 
 // REFUSED is a bounded retry only while the parent says bootstrap is in
 // progress (EDE 514). KEY-VALIDATION-FAILED (541) and
-// MANUAL-BOOTSTRAP-REQUIRED (542) mean waiting will not help, and stop the
+// MANUAL-BOOTSTRAP-REQUIRED (542), like the unvalidated-upload refusal and a
+// re-bootstrap refused for the cooldown (547, which outlasts the retries),
+// mean waiting will not help here, and stop the
 // loop on the first answer with an error that names the reason.
 func TestSendUpdateWithRetryTerminalBootstrapEDEs(t *testing.T) {
 	fast := time.Millisecond
@@ -308,6 +310,9 @@ func TestSendUpdateWithRetryTerminalBootstrapEDEs(t *testing.T) {
 	}{
 		{edns0.EDESig0KeyValidationFailed, "validation of our SIG(0) key FAILED"},
 		{edns0.EDESig0ManualBootstrapRequired, "requires manual SIG(0) bootstrap"},
+		{edns0.EDESig0UnvalidatedUploadNotAccepted, "does not accept unvalidated SIG(0) key uploads"},
+		// The parent's cooldown outlasts the whole bounded retry (#1173 review F2).
+		{edns0.EDESig0ReBootstrapTooSoon, "ended too recently"},
 	} {
 		sends := 0
 		send := refusedWith(c.code)

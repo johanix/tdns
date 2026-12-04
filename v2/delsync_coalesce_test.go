@@ -398,9 +398,9 @@ func TestAnExplicitSyncClearsTheMarkOnlyWhenTheParentHoldsItAll(t *testing.T) {
 		run := func() DelegationSyncStatus {
 			return zd.runExplicitSyncWith(
 				func() (DelegationSyncStatus, error) { return c.analysis, nil },
-				func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
+				func(DelegationSyncStatus) syncAttempt {
 					sent = true
-					return "sent", dns.RcodeSuccess, UpdateResult{}, c.scheme, c.sendErr
+					return syncAttempt{msg: "sent", rcode: dns.RcodeSuccess, scheme: c.scheme, err: c.sendErr}
 				})
 		}
 		look := DelegationSyncRequest{Command: "EXPLICIT-SYNC-DELEGATION", ZoneName: zd.ZoneName, ZoneData: zd}
@@ -432,8 +432,8 @@ func TestAnExplicitSyncClearsTheMarkOnlyWhenTheParentHoldsItAll(t *testing.T) {
 	done := handleExplicitSyncWith(context.Background(), nil, q, asked, func() DelegationSyncStatus {
 		return zd.runExplicitSyncWith(
 			func() (DelegationSyncStatus, error) { return differs, nil },
-			func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
-				return "", dns.RcodeServerFailure, UpdateResult{}, "", errors.New("refused")
+			func(DelegationSyncStatus) syncAttempt {
+				return syncAttempt{rcode: dns.RcodeServerFailure, err: errors.New("refused")}
 			})
 	})
 	if done != nil {

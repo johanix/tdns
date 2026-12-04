@@ -468,6 +468,32 @@ func (zd *ZoneData) syncZoneDelegationVia(ctx context.Context, kdb *KeyDB, notif
 	// 	return fmt.Sprintf("Error from LookupDSYNCTarget(%s, %s): %v", zd.Parent, zd.ParentServers[0], err), err
 	// }
 
+	a := zd.syncZoneDelegation(ctx, kdb, notifyq, syncstate, imr)
+	if a.err != nil {
+		return "", 0, UpdateResult{}, "", a.err
+	}
+	return a.msg, a.rcode, a.ur, a.scheme, nil
+}
+
+// syncAttempt is what syncZoneDelegation did. On success: the scheme that
+// carried the change and the parent's answer. When every scheme failed: the
+// last scheme tried and its own answer -- never one scheme's answer under
+// another's name. When the parent offers nothing usable (ErrNoUsableDsync):
+// skipped, one line per scheme saying why.
+type syncAttempt struct {
+	msg     string
+	scheme  string
+	rcode   uint8
+	ur      UpdateResult
+	skipped []string
+	err     error
+}
+
+// syncZoneDelegation is SyncZoneDelegation, reporting which scheme it used:
+// "parentsync sync" says so.
+func (zd *ZoneData) syncZoneDelegation(ctx context.Context, kdb *KeyDB, notifyq chan NotifyRequest,
+	syncstate DelegationSyncStatus, imr *Imr) syncAttempt {
+
 	// One discovery, then every usable transport in operator-preference order.
 	//
 	// This replaced BestSyncScheme, which picked ONE scheme and lived with it:
@@ -481,19 +507,18 @@ func (zd *ZoneData) syncZoneDelegationVia(ctx context.Context, kdb *KeyDB, notif
 	if err != nil {
 		lgDns.Error("DelegationSyncEngine: could not build the parent sync plan, ignoring sync request",
 			"zone", zd.ZoneName, "err", err)
-		return "", 0, UpdateResult{}, "", err
+		return syncAttempt{err: err}
 	}
 	// A parent that offers nothing this child can use is ErrNoUsableDsync:
 	// one warning per zone, not an error (planUsable).
 	if err := zd.planUsable(plan); err != nil {
-		return "", 0, UpdateResult{}, "", err
+		return syncAttempt{err: err, skipped: planSkipLines(plan)}
 	}
 
 	// rcode and ur are captured from whichever attempt succeeds; on total
-	// failure walkSyncPlan returns the error and they are not consulted.
-	var rcode uint8
-	var ur UpdateResult
-	var scheme string
+	// failure walkSyncPlan returns the error, and the last attempt's own
+	// scheme and answer are reported instead.
+	var a, last syncAttempt
 
 	msg, err := zd.walkSyncPlan(ctx, plan, func(cand SyncCandidate) (string, error) {
 		var m string
@@ -516,13 +541,35 @@ func (zd *ZoneData) syncZoneDelegationVia(ctx context.Context, kdb *KeyDB, notif
 			// returns a POPULATED UpdateResult alongside its error, so assigning
 			// unconditionally paired a failed UPDATE's TargetStatus with a later
 			// transport's rcode, and the caller stored that as the outcome.
+			last = syncAttempt{scheme: cand.Scheme, rcode: candRcode, ur: candUr}
 			return m, e
 		}
-		rcode, ur, scheme = candRcode, candUr, cand.Scheme
+		a.scheme, a.rcode, a.ur = cand.Scheme, candRcode, candUr
 		return m, e
 	})
+	if err != nil {
+		last.err = err
+		return last
+	}
+	a.msg = msg
+	return a
+}
 
-	return msg, rcode, ur, scheme, err
+// planSkipLines is why a plan that offers nothing usable sends nothing: one
+// line per scheme, in the operator's words.
+func planSkipLines(plan *ParentSyncPlan) []string {
+	if plan == nil || len(plan.Skipped) == 0 {
+		return []string{"no usable scheme"}
+	}
+	out := make([]string, 0, len(plan.Skipped))
+	for _, s := range plan.Skipped {
+		if s.Scheme == "all" {
+			out = append(out, s.Reason)
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s skipped: %s", s.Scheme, describeSkipReason(s.Scheme, s.Reason)))
+	}
+	return out
 }
 
 func (zd *ZoneData) SyncZoneDelegationViaUpdate(ctx context.Context, kdb *KeyDB, syncstate DelegationSyncStatus,
@@ -1384,7 +1431,9 @@ var errBootstrapValidationFailed = errors.New("the parent's validation of the SI
 //     operator, not as an error.
 //   - a failed validation (EDE KeyValidationFailed): errBootstrapValidationFailed.
 //     Final now; the setup arm re-bootstraps later, when what the parent could
-//     not find may have appeared.
+//     not find may have appeared. A re-bootstrap the parent refused for its
+//     cooldown (EDE ReBootstrapTooSoon, #1172) is the same outcome, with the
+//     parent's word on when it will take the next one.
 //   - a retired key (EDE Sig0KeyRetired): ErrSig0KeyTombstoned. A trusted
 //     UPDATE from the zone deleted this key at the parent, which will not
 //     take it again. Final; only a new key can bootstrap.
@@ -1412,6 +1461,13 @@ func bootstrapOutcome(ur UpdateResult, err error) error {
 				return fmt.Errorf("%w (EDE %d)", errBootstrapManual, ur.EDECode)
 			case edns0.EDESig0KeyValidationFailed:
 				return fmt.Errorf("%w (EDE %d %q)", errBootstrapValidationFailed, ur.EDECode, ur.EDEMessage)
+			case edns0.EDESig0ReBootstrapTooSoon:
+				// The key's validation failed, and this re-bootstrap came
+				// within the parent's cooldown. The same outcome as a failed
+				// validation: re-bootstrap later, on a schedule that starts
+				// above the cooldown. The parent's text says when.
+				return fmt.Errorf("%w: the parent refused the re-bootstrap until its cooldown ends (EDE %d %q)",
+					errBootstrapValidationFailed, ur.EDECode, ur.EDEMessage)
 			case edns0.EDESig0KeyRetired:
 				return fmt.Errorf("%w (EDE %d %q); make a new SIG(0) key", ErrSig0KeyTombstoned, ur.EDECode, ur.EDEMessage)
 			}
@@ -1469,18 +1525,20 @@ func (zd *ZoneData) runExplicitSync(ctx context.Context, kdb *KeyDB, notifyq cha
 	lgDns.Info("DelegationSyncher: request for explicit delegation sync", "zone", zd.ZoneName)
 	return zd.runExplicitSyncWith(
 		func() (DelegationSyncStatus, error) { return zd.AnalyseZoneDelegation(imr) },
-		func(syncstate DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
-			return zd.syncZoneDelegationVia(ctx, kdb, notifyq, syncstate, imr)
+		func(syncstate DelegationSyncStatus) syncAttempt {
+			return zd.syncZoneDelegation(ctx, kdb, notifyq, syncstate, imr)
 		})
 }
 
 // runExplicitSyncWith is runExplicitSync with the compare and the send passed
-// in, so a test can stand in for the parent. send returns the scheme that
-// carried the difference. It decides what the outcome means for the zone's
-// mark that the parent may lack a change (delegationOutOfStep): it clears it
-// only when the parent is known to hold the whole delegation (inStepAfter).
+// in, so a test can stand in for the parent. send returns what the send did:
+// the scheme that carried the difference or, when every scheme failed, the
+// last one tried with its own answer (syncAttempt). It decides what the
+// outcome means for the zone's mark that the parent may lack a change
+// (delegationOutOfStep): it clears it only when the parent is known to hold
+// the whole delegation (inStepAfter).
 func (zd *ZoneData) runExplicitSyncWith(analyse func() (DelegationSyncStatus, error),
-	send func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error)) DelegationSyncStatus {
+	send func(DelegationSyncStatus) syncAttempt) DelegationSyncStatus {
 
 	syncstate, err := analyse()
 	if err != nil {
@@ -1500,39 +1558,44 @@ func (zd *ZoneData) runExplicitSyncWith(analyse func() (DelegationSyncStatus, er
 	}
 
 	// Not in sync, let's fix that.
-	msg, rcode, ur, scheme, err := send(syncstate)
-	if errors.Is(err, ErrNoUsableDsync) {
+	a := send(syncstate)
+	syncstate.Scheme = a.scheme
+	if errors.Is(a.err, ErrNoUsableDsync) {
 		// Not a failure: the answer says why nothing was sent, with no
 		// error (planUsable warned once), and nothing retries, since there
 		// is nothing usable to retry through. But the parent lacks the
 		// difference this compare found, so a later change must go as a
 		// compare too, as when a stored change is not sent for this reason.
-		lgDns.Debug("DelegationSyncher: nothing sent", "zone", zd.ZoneName, "reason", err)
+		lgDns.Debug("DelegationSyncher: nothing sent", "zone", zd.ZoneName, "reason", a.err)
 		zd.noteDelegationSyncNotSent()
-		syncstate.noUsableScheme = true
-		syncstate.Msg = err.Error()
+		syncstate.NothingSent = true
+		syncstate.Msg = strings.Join(a.skipped, "\n")
+		if syncstate.Msg == "" {
+			syncstate.Msg = a.err.Error()
+		}
 		return syncstate
 	}
-	if err != nil {
+	if a.err != nil {
 		// The compare found a difference the parent did not get. A retry
 		// marks that too (requeueLookAfter), but a request an operator waits
 		// on is answered and not retried.
-		lgDns.Error("DelegationSyncher: error from SyncZoneDelegation", "zone", zd.ZoneName, "err", err)
+		lgDns.Error("DelegationSyncher: error from SyncZoneDelegation", "zone", zd.ZoneName, "err", a.err)
 		zd.noteDelegationSyncNotSent()
 		syncstate.Error = true
-		syncstate.ErrorMsg = err.Error()
-		syncstate.UpdateResult = ur
+		syncstate.ErrorMsg = a.err.Error()
 	} else {
-		lgDns.Info("DelegationSyncher: SyncZoneDelegation completed", "zone", zd.ZoneName, "msg", msg,
-			"rcode", dns.RcodeToString[int(rcode)], "scheme", scheme)
-		if syncstate.inStepAfter(scheme) {
+		lgDns.Info("DelegationSyncher: SyncZoneDelegation completed", "zone", zd.ZoneName, "msg", a.msg,
+			"rcode", dns.RcodeToString[int(a.rcode)], "scheme", a.scheme)
+		if syncstate.inStepAfter(a.scheme) {
 			zd.noteDelegationSyncInStep()
 		} else {
-			zd.noteDelegationSyncSentBy(scheme)
+			zd.noteDelegationSyncSentBy(a.scheme)
 		}
 	}
-	syncstate.Msg = msg
-	syncstate.Rcode = rcode
+	// On failure, the last scheme's own answer: what "parentsync sync" shows.
+	syncstate.UpdateResult = a.ur
+	syncstate.Msg = a.msg
+	syncstate.Rcode = a.rcode
 	return syncstate
 }
 
@@ -1585,7 +1648,7 @@ func handleExplicitSyncWith(ctx context.Context, ready *ImrReadiness, delsyncq c
 		ds.Response <- syncstate
 		return nil
 	}
-	if syncstate.noUsableScheme || (!syncstate.Error && syncstate.Complete()) {
+	if syncstate.NothingSent || (!syncstate.Error && syncstate.Complete()) {
 		return nil
 	}
 	why := syncstate.ErrorMsg
