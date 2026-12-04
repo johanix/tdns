@@ -199,12 +199,13 @@ func keystoreApiOwner(zone string) string {
 // config, and a catalog member has its catalog zone's.
 func (zd *ZoneData) apiOwnerFixedBy() string {
 	name := zd.ZoneName
+	opts := zd.optionsMap() // one map for the two options below
 	switch {
 	case zd.fromStaticConfig.Load():
 		return fmt.Sprintf("zone %s: a config-file zone; set api-owner: in its config", name)
 	case zd.SourceCatalog != "":
 		return fmt.Sprintf("zone %s: a member of catalog zone %s, whose API owner it has", name, zd.SourceCatalog)
-	case zd.Options[OptApiManagedZone], zd.Options[OptCatalogZone]:
+	case opts[OptApiManagedZone], opts[OptCatalogZone]:
 		return ""
 	}
 	return fmt.Sprintf("zone %s: not created over the API; its API owner is fixed", name)

@@ -1812,18 +1812,18 @@ func (conf *Config) ParseZones(ctx context.Context, reload bool) ([]string, []st
 		// so no publish would otherwise be queued -- and the stale ZONEMD
 		// would go on being served until something unrelated touched the zone.
 		zonemdChanged := zonemdSettingsDiffer(
-			zdp.Options[OptPublishZonemd], zdp.zonemdScheme, zdp.zonemdAlgs,
+			zdp.Option(OptPublishZonemd), zdp.zonemdScheme, zdp.zonemdAlgs,
 			newOpts[OptPublishZonemd], zonemdSet.Scheme, zonemdSet.Algorithms)
 		// Likewise whether the resolver's source for the zone changes: what it
 		// holds about the zone came from the source it no longer uses.
-		sourceChanged := zdp.Options[OptModifiedDownstream] != newOpts[OptModifiedDownstream]
+		sourceChanged := zdp.Option(OptModifiedDownstream) != newOpts[OptModifiedDownstream]
 		// Before the swap: a tdns-agent zone whose origination this reload
 		// ends must not keep serving what it wrote itself. The refresher
 		// queued below finds the new options already in place.
 		wasOriginating := zoneMayOriginateContent(zdp)
 		// An option the daemon set by itself is not in the file; a reload
 		// must not take it away (SetRuntimeOption).
-		zdp.Options = zdp.withRuntimeOptionsLocked(newOpts)
+		zdp.setOptionsLocked(zdp.withRuntimeOptionsLocked(newOpts))
 		zdp.markRelayCopyIfOriginationEnded(wasOriginating)
 		zdp.publishCadence = publishCadence
 		zdp.ixfrChainMaxBytes = zconf.IxfrChainMaxBytes

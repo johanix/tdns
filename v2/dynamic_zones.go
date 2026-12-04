@@ -158,17 +158,17 @@ func (conf *Config) ShouldPersistZone(zd *ZoneData) bool {
 	}
 
 	// Check zone type and storage setting
-	if zd.Options[OptCatalogZone] {
+	if zd.Option(OptCatalogZone) {
 		// Catalog zone
 		return conf.DynamicZones.CatalogZones.Storage == "persistent" && conf.DynamicZones.CatalogZones.Allowed
 	}
 
-	if zd.Options[OptAutomaticZone] {
+	if zd.Option(OptAutomaticZone) {
 		// Catalog member zone (auto-configured)
 		return conf.DynamicZones.CatalogMembers.Storage == "persistent" && conf.DynamicZones.CatalogMembers.Allowed
 	}
 
-	if zd.Options[OptApiManagedZone] {
+	if zd.Option(OptApiManagedZone) {
 		// API-managed zone (zone add/delete/modify); the allowed: gate is
 		// per zone type since the dynamic-primary extension
 		return conf.DynamicZones.Dynamic.Storage == "persistent" && conf.DynamicZones.Dynamic.Allows(zd.ZoneType)
@@ -659,7 +659,7 @@ func zoneDataToZoneConf(zd *ZoneData, zoneDirectory string) ZoneConf {
 		OptionsStrs:       optionsStrs,
 		Template:          zd.Template,
 		SourceCatalog:     zd.SourceCatalog,
-		ApiManaged:        zd.Options[OptApiManagedZone],
+		ApiManaged:        zd.Option(OptApiManagedZone),
 		// The owner the zone records, not its effective one: a catalog
 		// member records none, so that it follows its catalog zone.
 		ApiOwner: zd.recordedApiOwner(),
@@ -676,7 +676,7 @@ func zoneDataToZoneConf(zd *ZoneData, zoneDirectory string) ZoneConf {
 	// keyless downstreams are bound to is persisted in their place. (An
 	// error-state shell of an entry from before this rule keeps what it was
 	// loaded with; see keepPersistedOutbound.)
-	if zd.Template != "" && zd.Options[OptApiManagedZone] && !zd.keepPersistedOutbound {
+	if zd.Template != "" && zd.Option(OptApiManagedZone) && !zd.keepPersistedOutbound {
 		clearTemplateOwned(&zconf)
 		zconf.InlineTsigKey = zd.InlineTsigKey
 	}
@@ -1342,7 +1342,7 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 	if !exists {
 		return "", fmt.Errorf("zone %s not found", name)
 	}
-	if !zd.Options[OptApiManagedZone] {
+	if !zd.Option(OptApiManagedZone) {
 		return "", fmt.Errorf("zone %s is not API-managed and cannot be deleted here", name)
 	}
 
@@ -1471,7 +1471,7 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 	if !exists {
 		return "", fmt.Errorf("zone %s not found", name)
 	}
-	if !oldZd.Options[OptApiManagedZone] {
+	if !oldZd.Option(OptApiManagedZone) {
 		return "", fmt.Errorf("zone %s is not API-managed and cannot be modified here", name)
 	}
 	// v1: modify is secondary-only. Modify-for-primary has murky semantics
@@ -1563,6 +1563,7 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 
 	// (2) Build a fresh ZoneData carrying the changed params; (3) replace.
 	options := in.Options
+	carriedForward := options == nil
 	if options == nil {
 		// Carry the old options forward into a FRESH map — newZd must not share a
 		// mutable map with oldZd, or the B5 replace-not-mutate strategy breaks
@@ -1719,13 +1720,23 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 		newZd.SetError(TemplateWarning, "%s", templateWarning)
 	}
 	// (5) Force a re-pull from the new upstream.
+	//
+	// Options the caller named are the request's word and go as they are. Ones
+	// carried forward from the zone's own record are not: the zone has its frozen
+	// and dirty flags from that record already, and the request repeating them
+	// as of now would undo a freeze or a thaw made before the refresh runs, so it
+	// is left silent on them (withStateOptionsLocked).
+	reqOptions := options
+	if carriedForward {
+		reqOptions = withoutStateOptions(options)
+	}
 	zr := ZoneRefresher{
 		Name:          name,
 		ZoneType:      newZd.ZoneType,
 		PrimariesConf: primariesConf,
 		Primaries:     upstreams,
 		ZoneStore:     MapZone,
-		Options:       options,
+		Options:       reqOptions,
 		Force:         true,
 
 		OutboundSoaSerial: outboundSoaSerial,
