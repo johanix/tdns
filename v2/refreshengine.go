@@ -1189,6 +1189,27 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 						}
 					} else {
 						// EXISTING ZONE: already loaded, normal refresh path.
+						//
+						// Not while a first load's completion is owed to a config
+						// refresher that has not been applied (firstBindOwed), and this
+						// one cannot do it: it carries no config and names no policy (a
+						// `zone reload`, a NOTIFY). The refresh it would dispatch
+						// publishes the replacement and runs the post-refresh callbacks
+						// as the refresh of a zone that is complete, which this one is
+						// not: before its policy is bound and signed, before its journal
+						// is replayed and before its OnFirstLoad callbacks. The bind comes
+						// first, then the publish, then the callbacks; the refresher that
+						// is owed completes the load (below) and then refreshes. One that
+						// carries a config does the completion itself, and so does one
+						// that arrives when none is owed any more.
+						if zd.firstBindOwed.Load() && zd.firstLoadWaitsForRefresher(zr) {
+							lgEngine.Info("a first load's completion is owed to a config refresher that is queued; this refresh waits for it", "zone", zone)
+							if zr.Response != nil {
+								resp.Msg = fmt.Sprintf("RefreshEngine: zone %s is loaded, and the config reload that is queued for it completes its first load; reload again after it", zone)
+								zr.Response <- resp
+							}
+							continue
+						}
 						if zd.HasServiceImpactingError() {
 							lgEngine.Warn("zone in error state", "zone", zone, "errortype", ErrorTypeToString[zd.ErrorType], "error", zd.ErrorMsg)
 							resp.Msg = fmt.Sprintf("RefreshEngine: Zone %s is in %s error state: %s", zone, ErrorTypeToString[zd.ErrorType], zd.ErrorMsg)
@@ -1692,7 +1713,9 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 				// any zone in that state. The refresher does the first load itself,
 				// with its own name and policies, so the retry leaves it to it. The
 				// counter is not touched: the zone is due again on the next tick.
-				if (zd.FirstZoneLoad || hasPendingOnFirstLoad(zd)) && zd.refresherOwed() {
+				// Nor is a zone refreshed whose first load left its completion to
+				// that refresher (firstBindOwed): the bind comes before the publish.
+				if (zd.FirstZoneLoad || zd.firstBindOwed.Load() || hasPendingOnFirstLoad(zd)) && zd.refresherOwed() {
 					lgEngine.Debug("ticker: a config refresher for the zone is queued, its first-load retry waits for it", "zone", zone)
 					continue
 				}
