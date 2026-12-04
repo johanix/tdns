@@ -84,47 +84,75 @@ func (zd *ZoneData) parentServesUpdate(ctx context.Context, update []dns.RR) (ap
 		return false, "", fmt.Errorf("no nameserver of the parent %q is known", zd.GetParent())
 	}
 
+	// decided: something the UPDATE changes was seen in the parent's answer, so
+	// that the parent's answer says it was applied. An answer that is not
+	// complete (readBackQuery) shows what the parent serves and nothing about
+	// what it does not: a record in it is there, and one missing from it may
+	// still be served. Such an answer can refute an UPDATE, or confirm an add. It
+	// cannot confirm a delete, and an UPDATE it alone could confirm is not
+	// confirmed.
+	decided := false
 	for _, key := range order {
 		w := want[key]
-		rrs, err := parentRRset(ctx, servers, zd.ZoneName, key.name, key.rrtype)
+		rrs, complete, err := parentRRset(ctx, servers, zd.ZoneName, key.name, key.rrtype)
 		if err != nil {
 			return false, "", err
 		}
 		typ := dns.TypeToString[key.rrtype]
-		if w.replaces && !sameRRsetContent(rrs, w.adds) {
-			return false, fmt.Sprintf("%s %s: the parent serves %d record(s), the UPDATE leaves %d",
-				key.name, typ, len(rrs), len(w.adds)), nil
+		if w.replaces {
+			if complete {
+				if !sameRRsetContent(rrs, w.adds) {
+					return false, fmt.Sprintf("%s %s: the parent serves %d record(s), the UPDATE leaves %d",
+						key.name, typ, len(rrs), len(w.adds)), nil
+				}
+				decided = true
+			} else {
+				for _, rr := range rrs {
+					if !recordIn(w.adds, rr) {
+						return false, fmt.Sprintf("%s %s: the parent serves a record the UPDATE removes", key.name, typ), nil
+					}
+				}
+			}
 		}
 		for _, rr := range w.adds {
-			if !recordIn(rrs, rr) {
+			switch {
+			case recordIn(rrs, rr):
+				decided = true
+			case complete:
 				return false, fmt.Sprintf("%s %s: the parent does not serve the added record", key.name, typ), nil
 			}
 		}
 		for _, rr := range w.deletes {
-			if recordIn(rrs, rr) {
+			switch {
+			case recordIn(rrs, rr):
 				return false, fmt.Sprintf("%s %s: the parent still serves the deleted record", key.name, typ), nil
+			case complete:
+				decided = true
 			}
 		}
+	}
+	if !decided {
+		return false, "", fmt.Errorf("nothing the UPDATE changes can be told from what the parent serves: a referral does not show a delegation's glue completely")
 	}
 	return true, "", nil
 }
 
 // parentRRset asks the parent's nameservers, in turn, for the RRset at name
-// and returns the first answer that can be relied on. It is an error only when
-// none gave one.
-func parentRRset(ctx context.Context, servers []string, zone, name string, rrtype uint16) ([]dns.RR, error) {
+// and returns the first answer that can be relied on, and whether that answer
+// is complete (readBackQuery). It is an error only when none gave one.
+func parentRRset(ctx context.Context, servers []string, zone, name string, rrtype uint16) (rrs []dns.RR, complete bool, err error) {
 	var errs []string
 	for _, server := range servers {
-		rrs, err := readBackQuery(ctx, server, zone, name, rrtype)
+		rrs, complete, err := readBackQuery(ctx, server, zone, name, rrtype)
 		if err == nil {
-			return rrs, nil
+			return rrs, complete, nil
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 		errs = append(errs, fmt.Sprintf("%s: %v", server, err))
 	}
-	return nil, fmt.Errorf("could not read %s %s from the parent: %s", name, dns.TypeToString[rrtype], strings.Join(errs, "; "))
+	return nil, false, fmt.Errorf("could not read %s %s from the parent: %s", name, dns.TypeToString[rrtype], strings.Join(errs, "; "))
 }
 
 // readBackQuery reads the RRset at name from one of the parent's nameservers. A
@@ -140,27 +168,34 @@ func parentRRset(ctx context.Context, servers []string, zone, name string, rrtyp
 //     from a server that is neither says nothing about the parent. DS, which the
 //     parent answers authoritatively, is the exception; names elsewhere may be
 //     answered either way.
-func readBackQuery(ctx context.Context, server, zone, name string, rrtype uint16) ([]dns.RR, error) {
+//
+// complete says whether a record missing from the result is one the parent does
+// not serve. It is for an authoritative answer, and for the NS RRset at the cut,
+// which a referral carries in full in its authority section. Anything else read
+// from a referral, the glue in its additional section above all, is only what
+// the parent chose to put there: a parent may leave glue out, or serve glue for
+// a nameserver that is no longer in the NS set and not show it.
+func readBackQuery(ctx context.Context, server, zone, name string, rrtype uint16) (rrs []dns.RR, complete bool, err error) {
 	m := new(dns.Msg)
 	m.SetQuestion(name, rrtype)
 	// Dialled here and closed when ctx ends: the client's own ExchangeContext
 	// honours the context's deadline and not its cancellation.
 	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", server)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	res, _, err := (&dns.Client{Net: "tcp"}).ExchangeWithConn(m, &dns.Conn{Conn: conn})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if res.Rcode != dns.RcodeSuccess {
-		return nil, fmt.Errorf("rcode %s", dns.RcodeToString[res.Rcode])
+		return nil, false, fmt.Errorf("rcode %s", dns.RcodeToString[res.Rcode])
 	}
 	if res.Truncated {
-		return nil, fmt.Errorf("the answer is truncated")
+		return nil, false, fmt.Errorf("the answer is truncated")
 	}
 	zone = core.CanonicalizeName(dns.Fqdn(zone))
 	switch {
@@ -170,25 +205,26 @@ func readBackQuery(ctx context.Context, server, zone, name string, rrtype uint16
 		// the parent's delegation. DS is the exception: it sits on the parent's
 		// side of the cut.
 		if dns.IsSubDomain(zone, name) && rrtype != dns.TypeDS {
-			return nil, fmt.Errorf("an authoritative answer for %s is %s's own data, not the parent's delegation", name, zone)
+			return nil, false, fmt.Errorf("an authoritative answer for %s is %s's own data, not the parent's delegation", name, zone)
 		}
 	case !holdsReferralToZone(res.Ns, zone):
-		return nil, fmt.Errorf("the answer is neither authoritative nor a referral to %s", zone)
+		return nil, false, fmt.Errorf("the answer is neither authoritative nor a referral to %s", zone)
 	}
+	complete = res.Authoritative || (rrtype == dns.TypeNS && name == zone)
 	// The first section that holds the RRset: the answer, else the referral's
 	// authority, else its glue.
 	for _, section := range [][]dns.RR{res.Answer, res.Ns, res.Extra} {
-		var rrs []dns.RR
+		var found []dns.RR
 		for _, rr := range section {
 			if h := rr.Header(); h.Rrtype == rrtype && core.CanonicalizeName(dns.Fqdn(h.Name)) == name {
-				rrs = append(rrs, rr)
+				found = append(found, rr)
 			}
 		}
-		if len(rrs) > 0 {
-			return rrs, nil
+		if len(found) > 0 {
+			return found, complete, nil
 		}
 	}
-	return nil, nil
+	return nil, complete, nil
 }
 
 // holdsReferralToZone says whether authority is a referral to zone: it holds an NS

@@ -100,9 +100,19 @@ own data, which says nothing about the parent's delegation. DS, which the parent
 answers authoritatively, is the exception, and names elsewhere may be answered
 either way. A truncated answer, an authoritative answer where only a referral
 counts, or an empty NOERROR from a nameserver that is neither, makes that
-nameserver unreadable, and the next one is asked. Owner names are compared without regard
-to case. The read ends when the sender's context is cancelled, and a read cut
-short confirms nothing. That includes the lookups that find the parent and its
+nameserver unreadable, and the next one is asked. Owner names are compared
+without regard to case.
+
+A referral shows the delegation's NS RRset in full, in its authority section, but
+only the glue the parent chooses to put in its additional section: a parent may
+leave glue out, or serve it for a nameserver that is no longer in the NS set and
+not show it. So a record seen there is there, and one not seen may still be
+served. Such an answer can refute an UPDATE (a glue record it deletes is shown)
+and confirm an add, but never confirm a delete. An UPDATE for which nothing can
+be told from the answers, glue alone, is reported as unknown.
+
+The read ends when the sender's context is cancelled, and a read cut short
+confirms nothing. That includes the lookups that find the parent and its
 nameservers when they are not known yet. A sender cancelled while it waits to
 learn whether the UPDATE was applied returns an error that carries the
 cancellation as well as why the UPDATE had failed.
