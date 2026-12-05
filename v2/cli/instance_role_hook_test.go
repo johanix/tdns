@@ -121,4 +121,7 @@ func TestRegisterInstanceRoleNeedsARoleAndAFactory(t *testing.T) {
 	if _, ok := knownInstanceRoles["signer"]; ok {
 		t.Error("a nil factory was registered")
 	}
+	if _, ok := knownInstanceRoles[""]; ok {
+		t.Error("an empty role was registered")
+	}
 }

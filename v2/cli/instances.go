@@ -43,8 +43,9 @@ var knownInstanceRoles = map[string]func(use, role string) *cobra.Command{
 // that newTree builds. It is the hook a downstream CLI uses to wire the
 // instances of its own daemons with this package's code rather than a copy of
 // it: tdns-mpcli registers signer, combiner, agent and auditor with its own
-// tree factories, and its root then calls WireInstanceTrees before Execute
-// and InitApiClients after the config load, as tdns-ncli's root does.
+// tree factories, and its root then calls InitDefaultHelpCmd and
+// InitDefaultCompletionCmd, WireInstanceTrees before Execute, and
+// InitApiClients after the config load, as tdns-ncli's root does.
 //
 // newTree builds the tree for one instance. use is the command word and role
 // the key GetApiClient resolves to the instance's client; WireInstanceTrees
