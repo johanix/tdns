@@ -29,7 +29,6 @@ type GlobalStuff struct {
 	// have not yet migrated:
 	//   - tdns-es/es/cli (es_cmds.go, cmd/es-cli/main.go)
 	//   - tdns-nm/cmd/{kdc-cli,krs-cli}/main.go, tdns-nm/tnm/cli
-	//   - tdns/music/ (music cli commands — legacy)
 	// Delete once those are converted to cli.GetApiClient.
 	Api         *ApiClient
 	ApiClients  map[string]*ApiClient

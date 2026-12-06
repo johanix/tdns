@@ -234,7 +234,7 @@ func InitApiClients(c *CliConf) error {
 	}
 
 	// Shim: tdns.Globals.Api is still used by external packages
-	// (tdns-es, tdns-nm, tdns/music). Point it at the auth client
+	// (tdns-es, tdns-nm). Point it at the auth client
 	// when available so those keep working. Nothing inside tdns/v2/cli
 	// reads it any more; the shim can go away once the external
 	// consumers migrate to GetApiClient(role, …).
