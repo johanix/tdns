@@ -231,7 +231,7 @@ func readDaemonConfig(abs string) (*viper.Viper, error) {
 func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path string) (role, warning string, err error) {
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	refuse := func(w string) (string, string, error) {
-		return "", "", fmt.Errorf("%s looks like a tdns-mp daemon (%q); tdns-ncli drives the tdns daemons (auth, agent, imr) only -- use --role to override", path, w)
+		return "", "", fmt.Errorf("%s looks like a tdns-mp daemon (%q); %s drives the tdns daemons (auth, agent, imr) only -- use --role to override", path, w, ToolName)
 	}
 
 	if w := mpWord(serviceName); w != "" {

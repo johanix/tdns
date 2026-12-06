@@ -35,9 +35,9 @@ asks it over its local admin socket. The daemon is the entry's
 config-file:, or --daemon-config <file> for an entry without one (the
 line is then written).
 
-  tdns-ncli config update auth --cert
-  tdns-ncli config update auth2 --repin
-  tdns-ncli config update tdns-auth --rename auth
+  ` + ToolName + ` config update auth --cert
+  ` + ToolName + ` config update auth2 --repin
+  ` + ToolName + ` config update tdns-auth --rename auth
 
 --cert: as config add: your certificate (made if you have none), its pin
 added by the daemon to its access file as --client-name, one request over
@@ -222,7 +222,7 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	case !running:
 		return nil, fmt.Errorf("the daemon of %s is not running: its\nlocal admin socket %s does not answer.\nconfig update needs it running; nothing was written", info.ConfigFile, info.Socket)
 	}
-	if err := daemonReady(info, list, tcpURL, o.Cert, ncliFor(o.CliConfig), retryUpdate(o, o.ClientName)); err != nil {
+	if err := daemonReady(info, list, tcpURL, o.Cert, cliFor(o.CliConfig), retryUpdate(o, o.ClientName)); err != nil {
 		return nil, err
 	}
 
@@ -410,7 +410,7 @@ func updateUsage(cfg string, entries []ApiDetails, lead string) error {
 // config update command for it: --rename for an old name, --repin for an
 // entry with pins, else --cert.
 func entryFix(cfg string, e ApiDetails) (state, fix string) {
-	cmd := ncliFor(cfg) + " config update " + shellQuote(e.Name)
+	cmd := cliFor(cfg) + " config update " + shellQuote(e.Name)
 	rename := ""
 	if n := renamedTo(e); n != "" {
 		rename = " --rename " + shellQuote(n)
@@ -437,7 +437,7 @@ func entryFix(cfg string, e ApiDetails) (state, fix string) {
 // retryUpdate is o's config update, enrolling as client (--cert, when
 // set), as the command line to run it again: a refusal gives it.
 func retryUpdate(o UpdateOptions, client string) string {
-	c := ncliFor(o.CliConfig) + " config update " + shellQuote(o.Entry)
+	c := cliFor(o.CliConfig) + " config update " + shellQuote(o.Entry)
 	if o.Rename != "" {
 		c += " --rename " + shellQuote(o.Rename)
 	}
@@ -515,7 +515,7 @@ func printUpdateResult(w io.Writer, r *UpdateResult, o UpdateOptions) {
 	}
 	if lead != "" {
 		if r.Wrote {
-			verify := ncliFor(o.CliConfig) + " " + commandWord(r.Entry) + " ping"
+			verify := cliFor(o.CliConfig) + " " + commandWord(r.Entry) + " ping"
 			if line := lead + " Verify with:  " + verify; len(line) <= 72 {
 				lead = line
 			} else {

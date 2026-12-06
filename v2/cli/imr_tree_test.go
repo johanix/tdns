@@ -188,7 +188,7 @@ func findPath(root *cobra.Command, path string) *cobra.Command {
 
 func TestImrInstanceIsWired(t *testing.T) {
 	withCleanRoleRegistry(t)
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	w := WireInstanceTrees(root, []ApiDetails{
 		{Name: "imr", BaseURL: "http://127.0.0.1:8080/api/v1"},
 		{Name: "imr2", Role: "imr", BaseURL: "http://127.0.0.1:8081/api/v1"},

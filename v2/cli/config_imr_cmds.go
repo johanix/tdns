@@ -422,7 +422,7 @@ resolver listens on IPv4 and IPv6 localhost; DNSSEC validation is disabled so it
 resolves out of the box (the config shows, commented, how to turn it into a
 validating resolver). The generated tree passes ` + "`tdns-cli imr config check`" + `.
 
-An extra instance (tdns-ncli imr2 config mwe) needs a config-file: on its entry,
+An extra instance (` + ToolName + ` imr2 config mwe) needs a config-file: on its entry,
 or --dir: without either the only name there is to write is the canonical
 resolver's tdns-imr.yaml.`,
 		Run: func(cmd *cobra.Command, args []string) {
@@ -510,7 +510,7 @@ func runImrConfigMwe(role, cfgPath string) {
 	// An instance is checked through its own entry: `imr config check` would
 	// compare the file with the first resolver's port.
 	printMweNextSteps("imr", role, cfgPath)
-	fmt.Println(commandLines("tdns-ncli "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
+	fmt.Println(commandLines(ToolName+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
 func renderImrMweConfig(dir, certFile, keyFile, apiPort, dnsPort string) string {

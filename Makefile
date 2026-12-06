@@ -56,10 +56,21 @@ namecheck:
 # v1 tree, music/ and obe/ are frozen and are not what this checks; a target
 # that fails because a frozen module no longer builds is one people learn to
 # skip.
-TESTMODS = v2 v2/core v2/cache v2/cli v2/debug v2/edns0 v2/algorithms v2/imr tools/namecheck
+#
+# TESTAPPS are the app directories among them. Their tests build the binary's
+# package, which needs files that are build output and gitignored (version.go,
+# genalgs' metadata_algs.go and registered_algs.go), so "version generate"
+# writes them first. generate needs the dnssec-algorithms checkout recorded in
+# cmdv2/algs-env.mk, as building the app does.
+TESTAPPS = cmdv2/cli cmdv2/ncli
+TESTMODS = v2 v2/core v2/cache v2/cli v2/debug v2/edns0 v2/algorithms v2/imr tools/namecheck $(TESTAPPS)
 
 check-all:
 	@rc=0; \
+	for app in $(TESTAPPS); do \
+	   printf '==> make version generate %s\n' "$$app"; \
+	   $(MAKE) --no-print-directory -C $$app version generate || rc=1; \
+	done; \
 	for mod in $(TESTMODS); do \
 	   printf '==> go test %s\n' "$$mod"; \
 	   ( cd $$mod && go test ./... ) || rc=1; \

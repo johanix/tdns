@@ -17,11 +17,11 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 )
 
-// ncliTree is the command tree a tdns-ncli run presents, enough of it to
+// toolTree is the command tree a ToolName run presents, enough of it to
 // parse the commands a refusal prints: the root's --config, the CLI config
 // commands, the client commands, and each daemon's tree.
-func ncliTree() *cobra.Command {
-	root := &cobra.Command{Use: "tdns-ncli"}
+func toolTree() *cobra.Command {
+	root := &cobra.Command{Use: ToolName}
 	root.PersistentFlags().String("config", "", "")
 	root.AddCommand(NewCliConfigCmd(), NewClientTopCmd(),
 		NewAuthTree("auth", "auth"), NewAgentTree("agent", "agent"), NewImrTree("imr", "imr"),
@@ -30,7 +30,7 @@ func ncliTree() *cobra.Command {
 }
 
 // checkPrintedCommand parses line, a command a refusal printed for the
-// operator to run, against a fresh tdns-ncli tree: the command must exist,
+// operator to run, against a fresh ToolName tree: the command must exist,
 // take every flag given, and accept its arguments. A line broken between
 // flags is joined first.
 func checkPrintedCommand(t *testing.T, line string) {
@@ -42,11 +42,11 @@ func checkPrintedCommand(t *testing.T, line string) {
 
 // printedCommandError is checkPrintedCommand's verdict on line.
 func printedCommandError(line string) error {
-	root := ncliTree()
+	root := toolTree()
 	line = strings.TrimSpace(unwrapCommands(line))
 	words, err := splitCommandLine(line)
-	if err != nil || len(words) == 0 || words[0] != "tdns-ncli" {
-		return fmt.Errorf("%q: not a tdns-ncli command line (%v)", line, err)
+	if err != nil || len(words) == 0 || words[0] != ToolName {
+		return fmt.Errorf("%q: not a %s command line (%v)", line, ToolName, err)
 	}
 	cmd, rest, err := root.Find(words[1:])
 	// A group (config) is found for "config reload" too, with "reload" left
@@ -70,32 +70,32 @@ func printedCommandError(line string) error {
 // among them.
 func TestPrintedCommandCheckRefuses(t *testing.T) {
 	for _, line := range []string{
-		"tdns-ncli config reload",
-		"tdns-ncli config",
-		"tdns-ncli nosuch",
-		"tdns-ncli config update auth --nosuchflag",
+		ToolName + " config reload",
+		ToolName + " config",
+		ToolName + " nosuch",
+		ToolName + " config update auth --nosuchflag",
 	} {
 		if printedCommandError(line) == nil {
 			t.Errorf("%q passed", line)
 		}
 	}
-	if err := printedCommandError("tdns-ncli config update auth --rename auth2"); err != nil {
+	if err := printedCommandError(ToolName + " config update auth --rename auth2"); err != nil {
 		t.Errorf("a real command was refused: %v", err)
 	}
 }
 
 // commandsIn are the lines of a refusal that are commands for the operator:
-// indented, starting with tdns-ncli, joined where broken.
+// indented, starting with ToolName, joined where broken.
 func commandsIn(s string) []string {
 	var out []string
 	for _, l := range strings.Split(unwrapCommands(s), "\n") {
-		if t := strings.TrimSpace(l); strings.HasPrefix(t, "tdns-ncli ") {
+		if t := strings.TrimSpace(l); strings.HasPrefix(t, ToolName+" ") {
 			// A table row: name and state, then the command.
-			if i := strings.Index(t, "tdns-ncli "); i > 0 {
+			if i := strings.Index(t, ToolName+" "); i > 0 {
 				t = t[i:]
 			}
 			out = append(out, t)
-		} else if i := strings.Index(l, "  tdns-ncli "); i >= 0 {
+		} else if i := strings.Index(l, "  "+ToolName+" "); i >= 0 {
 			out = append(out, strings.TrimSpace(l[i:]))
 		}
 	}
@@ -107,7 +107,7 @@ func commandsIn(s string) []string {
 // 2). The refusal for a daemon's missing access file printed a reload that
 // tdns-imr's tree did not have; this is what would have caught it.
 func TestRefusalsPrintCommandsThatExist(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	cfg := tdns.DefaultNcliCfgFile
 	entries := []ApiDetails{
 		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: []string{pinOf("a")}, ConfigFile: "/etc/tdns/tdns-auth.yaml"},
@@ -139,7 +139,7 @@ func TestRefusalsPrintCommandsThatExist(t *testing.T) {
 		}
 	}
 	var sb strings.Builder
-	CheckCliConfig(&sb, ncliTree(), cfg, entries, nil)
+	CheckCliConfig(&sb, toolTree(), cfg, entries, nil)
 	refusals = append(refusals, sb.String())
 
 	n := 0
@@ -158,11 +158,11 @@ func TestRefusalsPrintCommandsThatExist(t *testing.T) {
 // one that does not is broken between flags only, with a trailing
 // backslash, so it runs as pasted.
 func TestCommandLines(t *testing.T) {
-	short := "tdns-ncli imr config reload --daemon-config /etc/tdns/tdns-imr.yaml"
+	short := ToolName + " imr config reload --daemon-config /etc/tdns/tdns-imr.yaml"
 	if got := commandLines(short, 3); got != "   "+short {
 		t.Errorf("a command that fits (%d columns with its indent) was broken:\n%s", 3+len(short), got)
 	}
-	long := "tdns-ncli --config /etc/tdns/some/longer/path/tdns-ncli.yaml config update auth2 --cert --client-name operator-host --daemon-config /etc/tdns/tdns-auth2.yaml"
+	long := ToolName + " --config /etc/tdns/some/longer/path/tdns-ncli.yaml config update auth2 --cert --client-name operator-host --daemon-config /etc/tdns/tdns-auth2.yaml"
 	got := commandLines(long, 3)
 	lines := strings.Split(got, "\n")
 	if len(lines) < 2 {
@@ -190,7 +190,7 @@ func TestCommandLines(t *testing.T) {
 // on plain http and on an https entry without pins, with --cert. An entry
 // that can be used passes; leftover key lines are a note.
 func TestCheckCliConfig(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "tdns-ncli.yaml")
 	if err := os.WriteFile(cfg, []byte(`apiservers:
@@ -214,12 +214,12 @@ func TestCheckCliConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sb strings.Builder
-	n := CheckCliConfig(&sb, ncliTree(), cfg, entries, obsoleteEntryKeysIn(cfg))
+	n := CheckCliConfig(&sb, toolTree(), cfg, entries, obsoleteEntryKeysIn(cfg))
 	out := sb.String()
 	if n != 2 || !strings.HasPrefix(out, "CLI config "+cfg+": 2 problems.\n") {
 		t.Fatalf("%d problems:\n%s", n, out)
 	}
-	cmd := "tdns-ncli --config " + cfg + " config update "
+	cmd := ToolName + " --config " + cfg + " config update "
 	for _, want := range []string{
 		"tdns-auth: the old name of the auth entry",
 		"\n   " + cmd + "tdns-auth --rename auth --cert\n",
@@ -241,14 +241,14 @@ func TestCheckCliConfig(t *testing.T) {
 // A role whose entry the CLI config has under its old name: the refusal
 // says so and gives the rename; with no entry at all, config add.
 func TestMissingEntryRefusal(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	allEntries = []ApiDetails{{Name: "tdns-auth", ConfigFile: "/etc/tdns/tdns-auth.yaml"}}
 	t.Cleanup(func() { allEntries = nil })
 	var r clientRefusal
-	if !errors.As(missingEntry("auth", "auth"), &r) || r.fix != "tdns-ncli config update tdns-auth --rename auth" {
+	if !errors.As(missingEntry("auth", "auth"), &r) || r.fix != ToolName+" config update tdns-auth --rename auth" {
 		t.Errorf("old name: %+v", r)
 	}
-	if !errors.As(missingEntry("imr", "imr"), &r) || r.fix != "tdns-ncli config add "+tdns.DefaultImrCfgFile {
+	if !errors.As(missingEntry("imr", "imr"), &r) || r.fix != ToolName+" config add "+tdns.DefaultImrCfgFile {
 		t.Errorf("no entry: %+v", r)
 	}
 }
@@ -279,7 +279,7 @@ func TestConfigTreesCoverTheServedCommands(t *testing.T) {
 // as pasted (a path with a space in it).
 func TestAccessFileMissingQuotesThePath(t *testing.T) {
 	const path = "/etc/my tdns/tdns-auth-access.yaml"
-	msg := accessFileMissing(path, "tdns-auth", "", "tdns-ncli config add /etc/tdns/tdns-auth.yaml").Error()
+	msg := accessFileMissing(path, "tdns-auth", "", ToolName+" config add /etc/tdns/tdns-auth.yaml").Error()
 	if !strings.Contains(msg, "\n   touch '"+path+"'\nthen run this again:\n") {
 		t.Errorf("refusal:\n%s\nwant the path quoted in the touch line", msg)
 	}
@@ -289,8 +289,8 @@ func TestAccessFileMissingQuotesThePath(t *testing.T) {
 // create it for the daemon the command is for: imr ping names tdns-imr's
 // config, not tdns-auth's.
 func TestMissingCliConfigNamesTheCommandsDaemon(t *testing.T) {
-	asNcli(t)
-	root := ncliTree()
+	asToolRun(t)
+	root := toolTree()
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -305,7 +305,7 @@ func TestMissingCliConfigNamesTheCommandsDaemon(t *testing.T) {
 			t.Fatalf("%v: %v", tc.args, err)
 		}
 		got := MissingCliConfig(cmd, tdns.DefaultNcliCfgFile)
-		want := "no CLI config " + tdns.DefaultNcliCfgFile + ". Create it with:\n   tdns-ncli config add " + tc.want
+		want := "no CLI config " + tdns.DefaultNcliCfgFile + ". Create it with:\n   " + ToolName + " config add " + tc.want
 		if got != want {
 			t.Errorf("%v:\n%s\nwant\n%s", tc.args, got, want)
 		}
@@ -315,7 +315,7 @@ func TestMissingCliConfigNamesTheCommandsDaemon(t *testing.T) {
 // A dry run's refusal gives a retry that is a dry run too, for config add
 // and config update both.
 func TestRetriesKeepDryRun(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	add := retryAdd(AddOptions{DaemonConfig: "/etc/tdns/tdns-auth2.yaml", DryRun: true}, "")
 	up := retryUpdate(UpdateOptions{Entry: "auth2", Cert: true, DryRun: true}, "")
 	for _, c := range []string{add, up} {
@@ -345,7 +345,7 @@ func TestRoleEntryStartsWithoutConfigFile(t *testing.T) {
 // --rename refuses a command word, as wiring would, but takes the role's
 // own name.
 func TestRenameRefusesACommandWord(t *testing.T) {
-	root := ncliTree()
+	root := toolTree()
 	taken := func(n string) bool { return findChild(root, n) != nil }
 	e := ApiDetails{Name: "auth2", Role: "auth"}
 	err := checkRename(UpdateOptions{Rename: "config", CommandWordTaken: taken}, []ApiDetails{e}, e)
@@ -375,7 +375,7 @@ func TestRenamedToFollowsAnExplicitRole(t *testing.T) {
 
 // config check reports a baseurl the client refuses, not just http://.
 func TestCheckCliConfigRefusesOtherSchemes(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	cfg := filepath.Join(t.TempDir(), "tdns-ncli.yaml")
 	if err := os.WriteFile(cfg, []byte("apiservers:\n   - name: auth\n     role: auth\n     baseurl: ftp://localhost/api/v1\n     config-file: /etc/tdns/tdns-auth.yaml\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -385,7 +385,7 @@ func TestCheckCliConfigRefusesOtherSchemes(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sb strings.Builder
-	if n := CheckCliConfig(&sb, ncliTree(), cfg, entries, nil); n != 1 || !strings.Contains(sb.String(), "neither https:// nor unix://") {
+	if n := CheckCliConfig(&sb, toolTree(), cfg, entries, nil); n != 1 || !strings.Contains(sb.String(), "neither https:// nor unix://") {
 		t.Errorf("%d problems:\n%s", n, sb.String())
 	}
 }
@@ -394,7 +394,7 @@ func TestCheckCliConfigRefusesOtherSchemes(t *testing.T) {
 // path stays in it.
 func TestCommandLinesKeepsQuotedWords(t *testing.T) {
 	path := "/srv/a --b/" + strings.Repeat("x", 60) + "/tdns-auth.yaml"
-	cmd := "tdns-ncli config update auth --daemon-config " + shellQuote(path) + " --cert"
+	cmd := ToolName + " config update auth --daemon-config " + shellQuote(path) + " --cert"
 	if parts := splitAtFlags(cmd); len(parts) != 3 {
 		t.Errorf("split into %d: %q", len(parts), parts)
 	}
@@ -445,14 +445,14 @@ func TestLifecycleFallsBackToTheSocket(t *testing.T) {
 // An entry kept off this host's socket by its address says so, with the
 // fix that takes the daemon's own address and pins.
 func TestTCPRefusalNamesTheAddress(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	dir := shortSockDir(t)
 	cfg := filepath.Join(dir, "tdns-auth.yaml")
 	writeFile(t, cfg, daemonYAML("TDNS-AUTH", "127.0.0.1:8989", "   socket: "+filepath.Join(dir, "a.sock")+"\n"))
 
 	_, _, err := buildApiClient(ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"}, CliClientConf{}, "", "")
 	var r clientRefusal
-	if !errors.As(err, &r) || !strings.Contains(r.why, "127.0.0.1:8075 is not one") || r.fix != "tdns-ncli config update auth --repin" {
+	if !errors.As(err, &r) || !strings.Contains(r.why, "127.0.0.1:8075 is not one") || r.fix != ToolName+" config update auth --repin" {
 		t.Errorf("refusal = %+v (%v)", r, err)
 	}
 	// Another host's address: that config may not be the daemon's there,
@@ -495,7 +495,7 @@ func TestTCPRefusalNamesTheAddress(t *testing.T) {
 // lists (a stale address) reaches the daemon over its local admin socket,
 // with a warning that gives the fix. One on another host does not.
 func TestStaleLocalAddressUsesTheSocket(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	saved := ForceTCP
 	t.Cleanup(func() { ForceTCP = saved })
 	ForceTCP = false
@@ -513,7 +513,7 @@ func TestStaleLocalAddressUsesTheSocket(t *testing.T) {
 	t.Cleanup(func() { srv.Close() })
 
 	got, note := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"})
-	if got != sock || !strings.Contains(note, "127.0.0.1:8075 is not one") || !strings.Contains(note, "tdns-ncli config update imr --repin") {
+	if got != sock || !strings.Contains(note, "127.0.0.1:8075 is not one") || !strings.Contains(note, ToolName+" config update imr --repin") {
 		t.Errorf("stale local address: %q, note %q", got, note)
 	}
 	if got, note := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8084/api/v1"}); got != sock || note != "" {
