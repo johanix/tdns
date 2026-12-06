@@ -149,15 +149,14 @@ companion [tdns-mp Guide](../../tdns-mp/guide/README.md).
 
 - [Driving several instances of one daemon](multi-instance-cli.md)
   -- Running two `tdns-auth` instances on one host and
-  addressing each as its own command word with `tdns-ncli`
-  (a PROTOTYPE shipped alongside `tdns-cli`, which remains
-  the management tool)
-  (`tdns-ncli sectdns zone list`): `config add` / `config update` / `config list`
-  and tdns-ncli's own config file, the `role:` key in
-  `apiservers`, keeping both daemon configs in `/etc/tdns`,
-  what `config check` reads, reserved instance names, the
-  `listeners.udp-sockets` hazard when two daemons share an
-  address, and why `tdns-cli` is unaffected.
+  addressing each as its own command word with `tdns-cli`
+  (`tdns-cli sectdns zone list`): `config add` /
+  `config update` / `config list` and the CLI config, the
+  `role:` key in `apiservers`, keeping both daemon configs
+  in `/etc/tdns`, what an instance's `config check` reads,
+  reserved instance names, the `listeners.udp-sockets`
+  hazard when two daemons share an address, and moving from
+  the previous tdns-cli or from tdns-ncli.
 
 - [Structured Aggressive Testing with tdns-debug](testing.md)
   -- Developer framework for aggressive correctness testing of a
