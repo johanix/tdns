@@ -1423,6 +1423,9 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 			lg.Warn("RemoveDynamicZone: failed to remove refresh state", "zone", name, "error", err)
 		}
 	}
+	// And its NOTIFY record, for the same reason: a zone added later under
+	// this name has received none of these NOTIFYs.
+	notifyRecv().forget(name)
 
 	// Also the zone's actual file when it differs (a template-expanded
 	// primary's file lives at the template's pattern path, not under

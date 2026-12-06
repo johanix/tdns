@@ -300,6 +300,7 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 	if ntype == dns.TypeSOA {
 		if ok, rcode, ede, reason := zd.authorizeInboundNotify(dnr.ResponseWriter, dnr.Msg); !ok {
 			lgHandler.Warn("NOTIFY(SOA) refused", "zone", targetZoneName, "from", dnr.ResponseWriter.RemoteAddr(), "reason", reason)
+			recordNotifySoaRefused(dnr, targetZoneName, ede, reason)
 			m.SetRcode(dnr.Msg, rcode)
 			edns0.AttachEDEToResponseWithText(m, ede, reason, false)
 			writeNotifyReply(dnr, m)
@@ -320,6 +321,10 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 			recordNotifyRefusal(ntype, targetZoneName, qname, dns.RcodeServerFailure, edns0.EDENotifyZoneInErrorState,
 				fmt.Sprintf("the parent zone is in error state: %s", zd.ErrorMsg))
 		}
+		if ntype == dns.TypeSOA {
+			recordNotifySoaRefused(dnr, targetZoneName, edns0.EDENotifyZoneInErrorState,
+				fmt.Sprintf("zone %s in error state: %s", targetZoneName, zd.ErrorMsg))
+		}
 		writeNotifyReply(dnr, m)
 		return nil
 	}
@@ -334,6 +339,7 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 		case <-ctx.Done():
 			// Send immediate failure so NOTIFY sender doesn't block on cancellation
 			m.SetRcode(dnr.Msg, dns.RcodeServerFailure)
+			recordNotifySoaRefused(dnr, targetZoneName, 0, "server shutting down; the NOTIFY was not acted on")
 			writeNotifyReply(dnr, m)
 			return nil
 		case zonech <- ZoneRefresher{
@@ -342,6 +348,7 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 			Edns0Options: dnr.Options,
 		}:
 		}
+		recordNotifyAccepted(dnr, targetZoneName)
 		lgHandler.Info("refreshing zone on NOTIFY", "type", dns.TypeToString[ntype], "qname", qname, "zone", targetZoneName)
 
 	case dns.TypeCDS, dns.TypeCSYNC:
