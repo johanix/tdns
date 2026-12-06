@@ -13,9 +13,10 @@ import (
 
 // The imr role is registered here, next to its factory, rather than in the map
 // literal in instances.go: a role is one new file this way, and the roles'
-// pull requests do not all edit the same three lines.
+// pull requests do not all edit the same three lines. It goes through
+// RegisterInstanceRole, the hook a downstream CLI uses for its own roles.
 func init() {
-	knownInstanceRoles["imr"] = NewImrTree
+	RegisterInstanceRole("imr", NewImrTree)
 }
 
 // imrInstanceStats are the `imr stats` subcommands that ask the daemon over
