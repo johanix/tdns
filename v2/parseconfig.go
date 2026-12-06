@@ -2334,6 +2334,9 @@ func ExpandTemplate(zconf ZoneConf, tmpl *ZoneConf, appMode AppType) (ZoneConf, 
 		// A dynamic zone's own inline TSIG key (persisted by the daemon),
 		// never a template's to hand out.
 		"InlineTsigKey": true,
+		// An API zone's own allow-notify (persisted by the daemon): said of
+		// that zone, never a template's.
+		"AllowNotifyOverride": true,
 		// Handing a zone to an application is said of that zone, in the
 		// zone's own config: a template would hand over every zone stamped
 		// from it, the dynamic zones included.

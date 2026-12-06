@@ -393,6 +393,16 @@ type ZonePost struct {
 	// On modify, a nil slice leaves the current value alone; an explicitly
 	// empty one clears it. See ModifyDynamicZone.
 	TransferSrc []string
+	// AllowNotify is the zone's own allow-notify, for an API secondary
+	// (add and modify): who may send it NOTIFY(SOA). Absent (nil) keeps the
+	// default on an add -- the template's allow-notify or, with none,
+	// "accept from the primaries" -- and keeps what the zone has on a
+	// modify. Present and empty clears the zone's own list, back to that
+	// default. Present and non-empty REPLACES the zone's allow-notify, the
+	// template's included, for this zone. Each entry is {Prefix, Key}, as in
+	// the config file: an explicit prefix (/32 or /128 for one address) and
+	// NOKEY, BLOCKED or a TSIG key name.
+	AllowNotify *[]AclEntry `json:"allow_notify,omitempty"`
 	// ApiOwner is the new API owner for "setowner": api or cert:<name>.
 	ApiOwner string `json:"apiowner,omitempty"`
 }

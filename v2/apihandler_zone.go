@@ -370,6 +370,7 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				TsigSecret:  zp.TsigSecret,
 				TsigAlgo:    zp.TsigAlgo,
 				TransferSrc: zp.TransferSrc,
+				AllowNotify: zp.AllowNotify,
 				ApiOwner:    CallerApiOwner(r.Context()),
 			}, true)
 			if err != nil {
@@ -403,6 +404,7 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 				TsigSecret:    zp.TsigSecret,
 				TsigAlgo:      zp.TsigAlgo,
 				TransferSrc:   zp.TransferSrc,
+				AllowNotify:   zp.AllowNotify,
 				ApiOwner:      CallerApiOwner(r.Context()),
 			})
 			if err != nil {
@@ -448,9 +450,13 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 					zc.ErrorMsg = zd.ErrorMsg
 					// The live outbound settings: for a template-driven zone
 					// they are not in the persisted form, being the template's.
+					// AllowNotify is the list the zone decides with: its own
+					// (AllowNotifyOverride, what an API client set) when it
+					// has one.
 					zd.mu.Lock()
 					zc.Notify = append([]PeerConf(nil), zd.Notify...)
-					zc.AllowNotify = append([]AclEntry(nil), zd.AllowNotify...)
+					zc.AllowNotify = append([]AclEntry(nil), zd.allowNotifyACLLocked()...)
+					zc.AllowNotifyOverride = append([]AclEntry(nil), zd.AllowNotifyOverride...)
 					zc.Downstreams = append([]AclEntry(nil), zd.Downstreams...)
 					zc.DownstreamAuth = append([]string(nil), zd.DownstreamAuth...)
 					zd.mu.Unlock()

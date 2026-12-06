@@ -55,6 +55,11 @@ func zoneDataReferencesTsigKey(zd *ZoneData, cname string) bool {
 			return true
 		}
 	}
+	for _, e := range zd.AllowNotifyOverride {
+		if dns.CanonicalName(e.Key) == cname {
+			return true
+		}
+	}
 	for _, e := range zd.Downstreams {
 		if dns.CanonicalName(e.Key) == cname {
 			return true
