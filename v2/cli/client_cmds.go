@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Johan Stenstam, johani@johani.org
  *
- * tdns-ncli's side of the management API's access control: the operator's own
+ * tdns-cli's side of the management API's access control: the operator's own
  * client certificate (client init), and the daemon's access file (<daemon>
  * client add|list|disable|enable|set-role|keyauth), which the daemon writes
  * when asked over its local socket (/access). Design:
@@ -90,7 +90,7 @@ func loadClientCert(cc CliClientConf) (*tls.Certificate, error) {
 
 // ---------------------------------------------------------------- client init
 
-// NewClientTopCmd is tdns-ncli's top-level `client`: the operator's own key.
+// NewClientTopCmd is tdns-cli's top-level `client`: the operator's own key.
 func NewClientTopCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "client",
@@ -471,11 +471,11 @@ func runAccess(role, daemonCfg string, post tdns.AccessPost) error {
 // fixThenRetry ends a refusal for an access file the daemon cannot write
 // (resp.WriteProblem): the config reload, when the fix names a new file in
 // the daemon's config, then retry, the command to run again.
-func fixThenRetry(resp tdns.AccessResponse, ncli, role, retry string) string {
+func fixThenRetry(resp tdns.AccessResponse, tool, role, retry string) string {
 	if !resp.WriteReload || resp.ConfigFile == "" {
 		return "then run this again:\n" + commandLines(retry, 3)
 	}
-	reload := ncli + " " + role + " config reload --daemon-config " + shellQuote(resp.ConfigFile)
+	reload := tool + " " + role + " config reload --daemon-config " + shellQuote(resp.ConfigFile)
 	return "then reload the daemon's config and run this again:\n" + commandLines(reload, 3) + "\n" + commandLines(retry, 3)
 }
 

@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Johan Stenstam, johani@johani.org
  *
- * /access: the daemon writes its own access file. tdns-ncli's client commands
+ * /access: the daemon writes its own access file. tdns-cli's client commands
  * call it over the local admin socket (it is admin, so the socket only).
  * Design: docs/2026-11-25-tdns-ncli-cert-setup-design.md section 3.
  */
@@ -303,7 +303,7 @@ func renderAccessFile(af *AccessFile, daemonConfig string) ([]byte, error) {
 	}
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "# Access file of the management API of %s.\n", daemonConfig)
-	fmt.Fprintf(&buf, "# Written by the daemon (tdns-ncli <daemon> client ...). Hand edits\n")
+	fmt.Fprintf(&buf, "# Written by the daemon (tdns-cli <daemon> client ...). Hand edits\n")
 	fmt.Fprintf(&buf, "# work, but comments are not kept: put notes in a client's comment:.\n")
 	fmt.Fprintf(&buf, "# Roles: read-only, read-write (admin is the local socket's alone).\n")
 	enc := yaml.NewEncoder(&buf)

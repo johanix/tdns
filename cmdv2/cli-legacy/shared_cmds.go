@@ -13,7 +13,7 @@ import (
 // silent drift. A command added to one and not the other reaches `auth` on one
 // binary and not the other, with no compile error.
 //
-// TestInstanceTreeMatchesCanonicalAuthTree (cmdv2/ncli) catches the case that
+// TestInstanceTreeMatchesCanonicalAuthTree (cmdv2/cli) catches the case that
 // matters -- a command on the canonical tree but on no instance tree. Adding a
 // command here means adding it there too.
 

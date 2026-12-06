@@ -13,7 +13,7 @@ version: genalgs
 	$(MAKE) -C ./auth/ version
 	$(MAKE) -C ./signer/ version
 	$(MAKE) -C ./cli/ version
-	$(MAKE) -C ./ncli/ version
+	$(MAKE) -C ./cli-legacy/ version
 	$(MAKE) -C ./agent/ version
 	$(MAKE) -C ./imr/ version
 	$(MAKE) -C ./dog/ version
@@ -23,7 +23,7 @@ v2: genalgs
 	$(MAKE) -C ./auth/
 	$(MAKE) -C ./signer/
 	$(MAKE) -C ./cli/
-	$(MAKE) -C ./ncli/
+	$(MAKE) -C ./cli-legacy/
 	$(MAKE) -C ./agent/
 	$(MAKE) -C ./imr/
 	$(MAKE) -C ./dog/
@@ -33,7 +33,7 @@ clean:
 	$(MAKE) -C ./auth/ clean
 	$(MAKE) -C ./signer/ clean
 	$(MAKE) -C ./cli/ clean
-	$(MAKE) -C ./ncli/ clean
+	$(MAKE) -C ./cli-legacy/ clean
 	$(MAKE) -C ./agent/ clean
 	$(MAKE) -C ./imr/ clean
 	$(MAKE) -C ./dog/ clean
@@ -48,7 +48,7 @@ install: check-root install-dirs
 	$(MAKE) -C ./auth/ install
 	$(MAKE) -C ./signer/ install
 	$(MAKE) -C ./cli/ install
-	$(MAKE) -C ./ncli/ install
+	$(MAKE) -C ./cli-legacy/ install
 	$(MAKE) -C ./agent/ install
 	$(MAKE) -C ./imr/ install
 	$(MAKE) -C ./dog/ install
@@ -64,7 +64,7 @@ install: check-root install-dirs
 # OS_VERSION mismatch only warns. Which trees exist is a property of that
 # host, not of this repo.
 #
-# cli/ also builds and installs dog/ and ncli/, so neither is listed
+# cli/ also builds and installs dog/ and cli-legacy/, so neither is listed
 # separately.
 pkg: check-root install-dirs genalgs
 	$(MAKE) -C ./auth/ pkg
@@ -75,7 +75,7 @@ pkg: check-root install-dirs genalgs
 
 TAR_VERSION:=v2
 TARFILE:=/tmp/usr.local.tdns.$(TAR_VERSION).tar.gz
-TAR_CONTENTS:=bin/tdns-cli bin/dog bin/tdns-ncli \
+TAR_CONTENTS:=bin/tdns-cli bin/dog bin/tdns-cli-legacy \
 	libexec/tdns-imr libexec/tdns-auth \
 	libexec/tdns-agent libexec/tdns-signer
 

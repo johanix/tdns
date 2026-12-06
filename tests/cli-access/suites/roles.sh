@@ -1,8 +1,8 @@
 # suites/roles.sh: #1167, the access file and the three roles. Sourced by run.sh.
 #
-# tdns-ncli presents client certificates only from #1168 on, so here the
+# tdns-cli presents client certificates only from #1168 on, so here the
 # certificate clients are raw.sh (openssl s_client) and the access file is
-# written by hand, as the design allows for recovery. tdns-ncli's own client
+# written by hand, as the design allows for recovery. tdns-cli's own client
 # commands are checked in the pins suite.
 
 ACC=$RIG/auth/access.yaml

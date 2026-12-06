@@ -633,7 +633,7 @@ func APIconfig(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 
 		case "identity":
 			// Which daemon this is: the ConfigFile every reply carries, and
-			// nothing else to compute. tdns-ncli asks before it uses a local
+			// nothing else to compute. tdns-cli asks before it uses a local
 			// admin socket, which another daemon could hold.
 			resp.Msg = Globals.App.Name
 

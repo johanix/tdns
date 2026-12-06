@@ -101,7 +101,7 @@ func TestZoneDetailShowsTheApiOwner(t *testing.T) {
 	}
 }
 
-// Both trees, and so tdns-cli and tdns-ncli, have zone setowner with its
+// Both trees, and so tdns-cli and tdns-cli-legacy, have zone setowner with its
 // two arguments.
 func TestZoneSetOwnerCommand(t *testing.T) {
 	for parent, p := range map[string]*cobra.Command{

@@ -289,7 +289,7 @@ func TestReservedNamesAreAllRefused(t *testing.T) {
 			for _, n := range []string{"cert", "util", "version"} {
 				root.AddCommand(&cobra.Command{Use: n})
 			}
-			// As cmdv2/ncli/root.go does, before wiring.
+			// As cmdv2/cli/root.go does, before wiring.
 			root.InitDefaultHelpCmd()
 			root.InitDefaultCompletionCmd()
 
@@ -408,7 +408,7 @@ func TestDuplicateInstanceNameIsReportedAsADuplicate(t *testing.T) {
 // The client: pair is read as the CLI's full load decodes it: an
 // environment leaf override (CLIENT.CERT) wins over the file, as there.
 func TestReadCliClientConfTakesTheEnvironment(t *testing.T) {
-	cfg := filepath.Join(t.TempDir(), "tdns-ncli.yaml")
+	cfg := filepath.Join(t.TempDir(), "tdns-cli.yaml")
 	writeFile(t, cfg, "client:\n   cert: /a/me.crt\n   key: /a/me.key\n")
 	t.Setenv("CLIENT.CERT", "/b/me.crt")
 	t.Setenv("CLIENT.KEY", "") // the file's key, whatever the caller's environment says

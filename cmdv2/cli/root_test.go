@@ -17,8 +17,36 @@ import (
 
 	"github.com/spf13/cobra"
 
+	tdns "github.com/johanix/tdns/v2"
 	cli "github.com/johanix/tdns/v2/cli"
 )
+
+// The advice the shared commands print names this binary: the root's name
+// and cli.ToolName must agree, or every printed command line names another
+// tool.
+func TestRootNameIsToolName(t *testing.T) {
+	if rootCmd.Name() != cli.ToolName {
+		t.Errorf("root is %q but the advice names %q", rootCmd.Name(), cli.ToolName)
+	}
+}
+
+// tdns-cli reads /etc/tdns/tdns-cli.yaml when --config is not given: the
+// file tdns-cli-legacy reads too, and the one its advice leaves --config out
+// for.
+func TestDefaultCliConfigIsTdnsCli(t *testing.T) {
+	if rootCmd.Name() != "tdns-cli" {
+		t.Errorf("root is %q, want tdns-cli", rootCmd.Name())
+	}
+	if cli.DefaultCliConfigFile != tdns.DefaultCliCfgFile {
+		t.Errorf("default CLI config %s, want %s", cli.DefaultCliConfigFile, tdns.DefaultCliCfgFile)
+	}
+	if got := cli.ConfigPathFromArgs([]string{"auth", "ping"}); got != tdns.DefaultCliCfgFile {
+		t.Errorf("no --config: the instances are read from %s, want %s", got, tdns.DefaultCliCfgFile)
+	}
+	if f := rootCmd.PersistentFlags().Lookup("config"); f == nil || !strings.Contains(f.Usage, tdns.DefaultCliCfgFile) {
+		t.Errorf("--config help does not name %s", tdns.DefaultCliCfgFile)
+	}
+}
 
 // The no-config exemptions find the root by its place, not its name: under
 // a renamed root, cert and util keys still need no CLI config, and a daemon

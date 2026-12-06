@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Johan Stenstam, johani@johani.org
  *
- * `tdns-ncli config add|update|list`: maintaining the CLI's own list of daemons
+ * `tdns-cli config add|update|list`: maintaining the CLI's own list of daemons
  * (apiservers:) from the daemons' config files.
  */
 package cli
@@ -615,14 +615,14 @@ func askAccess(info *DaemonApi, cmd string) (sock *tdns.ApiClient, list tdns.Acc
 // TCP API, or no certificate served on it. For a certificate (cert) also
 // one with no access file: the refusal names the file, how to create it,
 // and retry, the command to run again then. Where the daemon cannot write
-// a file it says where to create it instead, and the reload (ncli, the
+// a file it says where to create it instead, and the reload (tool, the
 // CLI as it is run) that loads it there.
-func daemonReady(info *DaemonApi, list tdns.AccessResponse, tcpURL string, cert bool, ncli, retry string) error {
+func daemonReady(info *DaemonApi, list tdns.AccessResponse, tcpURL string, cert bool, tool, retry string) error {
 	switch {
 	case tcpURL == "":
 		return fmt.Errorf("%s lists no apiserver.addresses: the\ndaemon has no TCP API to reach with pins", info.ConfigFile)
 	case cert && list.Missing && list.WriteProblem != "":
-		return fmt.Errorf("%s\n%s", list.WriteProblem, fixThenRetry(list, ncli, info.Role, retry))
+		return fmt.Errorf("%s\n%s", list.WriteProblem, fixThenRetry(list, tool, info.Role, retry))
 	case cert && list.Missing:
 		path := list.File
 		if path == "" {
@@ -1079,14 +1079,13 @@ func ConfigAddHint(cfg string) string {
 
 // cliFor is ToolName, with --config cfg when cfg is not the file ToolName
 // reads without it: the start of any command line printed as advice, so
-// that it reads the CLI config the command that printed it read. The tool
-// running may be another (tdns-cli, tdns-debug), whose own default ToolName
-// does not read (#1205); "" is the running tool's default.
+// that it reads the CLI config the command that printed it read (#1205).
+// "" is the running tool's default.
 func cliFor(cfg string) string {
 	if cfg == "" {
 		cfg = DefaultCliConfigFile
 	}
-	if cfg == tdns.DefaultNcliCfgFile {
+	if cfg == DefaultCliConfigFile {
 		return ToolName
 	}
 	return ToolName + " --config " + shellQuote(cfg)

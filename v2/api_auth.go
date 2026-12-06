@@ -263,7 +263,7 @@ func (conf *Config) apiAuthMiddleware() mux.MiddlewareFunc {
 				http.Error(w, msg, status)
 				return
 			}
-			// A client that names the config it means (tdns-ncli on the local
+			// A client that names the config it means (tdns-cli on the local
 			// socket it found through that config) is refused here, before
 			// the request does anything, when this daemon runs another: the
 			// socket path may be held by a daemon other than the one the
@@ -329,7 +329,7 @@ func (conf *Config) initApiAccess() {
 	// config directory (systemd's ProtectSystem=) cannot write a file there.
 	if path := conf.ApiServer.AccessFile; path != "" {
 		if e := accessWriteCheck(path); e != nil {
-			lgApi.Warn("management API: the daemon cannot write its access file, so tdns-ncli client commands and config add will be refused until it is in a directory the daemon may write",
+			lgApi.Warn("management API: the daemon cannot write its access file, so tdns-cli client commands and config add will be refused until it is in a directory the daemon may write",
 				"file", path, "err", e.Error())
 		}
 	}

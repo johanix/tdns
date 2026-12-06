@@ -20,15 +20,6 @@ import (
 	cli "github.com/johanix/tdns/v2/cli"
 )
 
-// The advice the shared commands print names this binary: the root's name
-// and cli.ToolName must agree, or every printed command line names another
-// tool.
-func TestRootNameIsToolName(t *testing.T) {
-	if rootCmd.Name() != cli.ToolName {
-		t.Errorf("root is %q but the advice names %q", rootCmd.Name(), cli.ToolName)
-	}
-}
-
 // The no-config exemptions find the root by its place, not its name: under
 // a renamed root, cert and util keys still need no CLI config, and a daemon
 // command still does.

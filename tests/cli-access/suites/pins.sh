@@ -1,5 +1,5 @@
-# suites/pins.sh: #1168, tdns-ncli verifies the daemon (pins) and presents a
-# client certificate; a local tdns-ncli manages the access file. Sourced by
+# suites/pins.sh: #1168, tdns-cli verifies the daemon (pins) and presents a
+# client certificate; a local tdns-cli manages the access file. Sourced by
 # run.sh. Needs the roles suite's helpers (access_variants) and #1167's
 # daemon, so it runs only on a build that has both.
 . "$SRC/suites/roles.sh"
@@ -34,11 +34,11 @@ suite_pins() {
 	o=$(out P1-noverify); ncli_remote pins authnoverify ping > "$o" 2>&1
 	if newcli; then
 		# #1202 names the CLI config in the fix when it is not the default.
-		[ "$(rc_of "$o")" = 1 ] && grep -q '^Error: not connecting to authnoverify:' "$o" && grep -q "Fix: tdns-ncli config add\|Fix: tdns-ncli config update authnoverify --repin\|Fix: tdns-ncli --config $RIG/ncli/pins.yaml config update authnoverify --repin" "$o" && ! grep -q 'pongs:' "$o"
+		[ "$(rc_of "$o")" = 1 ] && grep -q '^Error: not connecting to authnoverify:' "$o" && grep -q "Fix: tdns-cli config add\|Fix: tdns-cli config update authnoverify --repin\|Fix: tdns-cli --config $RIG/ncli/pins.yaml config update authnoverify --repin" "$o" && ! grep -q 'pongs:' "$o"
 	else
 		[ "$(rc_of "$o")" != 0 ] && grep -q 'does not verify the daemon' "$o" && ! grep -q 'pongs:' "$o"
 	fi
-	judge P1e "an https entry that verifies nothing: tdns-ncli refuses it (an error, with config add or, #1202, config update --repin as the fix)" $? "$o"
+	judge P1e "an https entry that verifies nothing: tdns-cli refuses it (an error, with config add or, #1202, config update --repin as the fix)" $? "$o"
 
 	# ---- the operator's client certificate ----------------------------------------------
 	o=$(out P2-init)
@@ -65,7 +65,7 @@ suite_pins() {
 	[ "$(status_of "$o")" = 403 ]
 	judge P2f "an unknown client certificate with a valid key: refused (403)" $? "$o"
 
-	# ---- the local tdns-ncli manages the access file -------------------------------------
+	# ---- the local tdns-cli manages the access file -------------------------------------
 	o=$(out P3-list); ncli_root rootacc auth client list > "$o"
 	[ "$(rc_of "$o")" = 0 ] && grep -q 'operator' "$o" && ! grep -qi 'pending' "$o"
 	judge P3a "client list: operator, and the daemon runs the file (nothing pending)" $? "$o"
@@ -119,12 +119,8 @@ suite_pins() {
 	o=$(out P6-same); ncli_remote cert config list > "$o" 2>&1
 	grep -q 'pin the same key' "$o" && echo "INFO config list also warns for two entries of ONE daemon (key + certificate), see $o" | tee -a "$RES"
 
-	# ---- tdns-cli is unchanged -------------------------------------------------------------------
-	o=$(out P7-cli); ncli_remote cli cli auth ping > "$o" 2>&1
-	o2=$(out P7-cli-http); ncli_remote cli cli imr ping > "$o2" 2>&1
-	[ "$(rc_of "$o")" = 0 ] && grep -q 'pongs:' "$o" && ! grep -qi 'warning' "$o" \
-		&& [ "$(rc_of "$o2")" = 0 ] && ! grep -qi 'warning' "$o2"
-	judge P7 "tdns-cli: an unverified https entry and an http:// entry work as before, no warnings" $? "$o" "$o2"
+	# P7 (tdns-cli-legacy with tdns-cli's CLI config) is in the simple
+	# suite: this one needs the key, which tdns-cli no longer has.
 
 	newcli && routing
 	defcert && default_cert
@@ -151,7 +147,7 @@ default_cert() {
 	o=$(out P11b-add); ncli_root add-defcert config add "$V" > "$o" 2>&1
 	cat "$f" >> "$o" 2>/dev/null; ls -l "$crt" "$key" >> "$o" 2>&1
 	if certadd; then
-		# #1200: tdns-ncli never makes the daemon's pair; a stopped daemon gets
+		# #1200: tdns-cli never makes the daemon's pair; a stopped daemon gets
 		# the config-file: entry, and the daemon writes its pair at its first start.
 		[ "$(rc_of "$o")" = 0 ] && [ ! -e "$crt" ] && [ ! -e "$key" ] && grep -q "config-file: *$V" "$f" \
 			&& ! grep -q 'baseurl' "$f" && grep -q 'config update tdns-auth --cert' "$o"
@@ -230,7 +226,7 @@ sockping() {
 		| nc -U "$AUTH_SOCK" 2>&1 | tr -d '\r'
 }
 
-# routing: #1168's revised routing (2026-11-23), on a build with tdns-ncli
+# routing: #1168's revised routing (2026-11-23), on a build with tdns-cli
 # --tcp. Root's TCP entry with config-file: reaches the daemon over its admin
 # socket, only when the entry's address is that daemon's and the daemon on the
 # socket runs that config; --tcp keeps TCP; config add pins a known entry;

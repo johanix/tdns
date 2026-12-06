@@ -3,7 +3,7 @@
  *
  * The management API's TLS certificate when the config names none: a path
  * per config file, and a self-signed pair the daemon writes at its first
- * start. Clients verify the daemon by the pin of its key (tdns-ncli config
+ * start. Clients verify the daemon by the pin of its key (tdns-cli config
  * add writes the pin, as the daemon serves it), so no CA is involved.
  */
 package tdns
@@ -84,7 +84,7 @@ func (a *ApiServerConf) applyCertDefaults(cfgfile string, write bool) {
 		return
 	}
 	if created {
-		lgApi.Info("management API: wrote a self-signed API certificate (clients verify it by its certificate pin, which tdns-ncli config add writes)",
+		lgApi.Info("management API: wrote a self-signed API certificate (clients verify it by its certificate pin, which tdns-cli config add writes)",
 			"cert", cert, "key", key, "pin", pin)
 	}
 	a.CertFile, a.KeyFile = cert, key
@@ -95,7 +95,7 @@ func (a *ApiServerConf) applyCertDefaults(cfgfile string, write bool) {
 // as the daemon does at its first start (applyCertDefaults), and returns
 // the key's pin when it wrote them. addresses are the API's listen
 // addresses, which the certificate names (apiCertSANs). The daemon is the
-// only writer of its pair: tdns-ncli never makes it.
+// only writer of its pair: tdns-cli never makes it.
 //
 // A pair that is there is left as it is (created false). One file without
 // the other is an error, as the validator refuses it: something removed half

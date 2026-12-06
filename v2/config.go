@@ -517,7 +517,7 @@ type ApiServerConf struct {
 	// A file that is not there means no TLS clients: the TCP API refuses
 	// every request, and the local socket is the only way in. The operator
 	// creates the file (touch is enough); the daemon then writes what is in
-	// it when tdns-ncli asks (/access), and never creates it. It is read by
+	// it when tdns-cli asks (/access), and never creates it. It is read by
 	// its own loader (api_access.go), not decoded with this config.
 	AccessFile string `yaml:"access-file" mapstructure:"access-file"`
 }

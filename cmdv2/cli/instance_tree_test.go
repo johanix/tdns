@@ -39,10 +39,10 @@ func paths(root *cobra.Command) map[string]bool {
 //
 // This exists because the alternative is a COUNT. "194 of 201 subcommands" was
 // true the day it was measured and pins nothing: a command added only to
-// cmdv2/{cli,ncli}/shared_cmds.go -- which is where most of the auth tree is
+// cmdv2/{cli,cli-legacy}/shared_cmds.go -- which is where most of the auth tree is
 // actually wired -- lands on the canonical tree and silently misses every
 // instance, with no compile error and no failing test. An operator then finds
-// that `tdns-ncli auth X` works and `tdns-ncli sectdns X` does not exist.
+// that `tdns-cli auth X` works and `tdns-cli sectdns X` does not exist.
 //
 // Lives here rather than in v2/cli because the canonical AuthCmd is only
 // FULLY wired once this binary's init()s have run.

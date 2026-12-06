@@ -69,7 +69,7 @@ func daemonFlagsFrom(cmd *cobra.Command, withConfig bool) []string {
 // tdns-auth on the first one's config, and then wait in vain for auth2's API.
 //
 // The CLI's own --config is then not passed on. It names the CLI config
-// (tdns-ncli.yaml), not a daemon's, so it must neither replace the entry's
+// (tdns-cli.yaml), not a daemon's, so it must neither replace the entry's
 // config-file: nor follow it.
 //
 // A named instance (an entry with a role:) with no config-file: is refused:

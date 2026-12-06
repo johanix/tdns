@@ -3,8 +3,8 @@
 # It builds its router with SetupSimpleAPIRouter, not SetupAPIRouter as
 # tdns-auth does, so the socket and the key check are checked on both
 # builders. Its API is plain http on purpose: it is the daemon the pins suite
-# uses for tdns-ncli's warning about http:// to a non-loopback host.
-# No service: block: with an imrengine: block, that is how tdns-ncli config
+# uses for tdns-cli's warning about http:// to a non-loopback host.
+# No service: block: with an imrengine: block, that is how tdns-cli config
 # add knows a tdns-imr config.
 
 log:

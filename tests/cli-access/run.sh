@@ -1,8 +1,8 @@
 #!/bin/sh
 # run.sh: the cli-access rig, run as root on the DAEMON host. See README.md.
 #
-#   use ARMDIR        install a build (tdns-auth tdns-imr tdns-ncli tdns-cli
-#                     dog + BUILD) into /var/tmp/cli-access/bin
+#   use ARMDIR        install a build (tdns-auth tdns-imr tdns-cli
+#                     tdns-cli-legacy dog + BUILD) into /var/tmp/cli-access/bin
 #   ship              copy the rig, the client binaries, the public certs and
 #                     the CLI host's configs to the CLI host ($CLI_SSH)
 #   start | stop | status
@@ -22,7 +22,7 @@ build_id() { sed -n '1p' "$BIN/BUILD" 2>/dev/null; }
 
 use() {
 	[ -n "$1" ] && [ -d "$1" ] || die "usage: run.sh use ARMDIR"
-	for b in tdns-auth tdns-imr tdns-ncli tdns-cli dog BUILD; do
+	for b in tdns-auth tdns-imr tdns-cli tdns-cli-legacy dog BUILD; do
 		[ -e "$1/$b" ] || die "$1 has no $b"
 	done
 	daemon_stop auth; daemon_stop imr
@@ -30,7 +30,7 @@ use() {
 	# ARMDIR may be $BIN itself: on a host short of disk the arm is unpacked
 	# straight into it, and this only checks it.
 	if [ "$(cd "$1" && pwd)" != "$BIN" ]; then
-		for b in tdns-auth tdns-imr tdns-ncli tdns-cli dog BUILD; do cp "$1/$b" "$BIN/"; done
+		for b in tdns-auth tdns-imr tdns-cli tdns-cli-legacy dog BUILD; do cp "$1/$b" "$BIN/"; done
 	fi
 	chmod 0755 "$BIN" "$BIN"/tdns-* "$BIN/dog"
 	echo "using: $(build_id)"
@@ -43,11 +43,11 @@ ship() {
 	mkdir -p "$tmp/cli-access/bin" "$tmp/cli-access/certs" "$tmp/cli-access/ncli" "$tmp/cli-access/home"
 	cp -R "$SRC" "$tmp/cli-access/src"
 	# tdns-auth too: the simple suite runs one on the CLI host (B19).
-	cp "$BIN/tdns-auth" "$BIN/tdns-ncli" "$BIN/tdns-cli" "$BIN/dog" "$BIN/BUILD" "$tmp/cli-access/bin/"
+	cp "$BIN/tdns-auth" "$BIN/tdns-cli" "$BIN/tdns-cli-legacy" "$BIN/dog" "$BIN/BUILD" "$tmp/cli-access/bin/"
 	cp "$CERTS"/*.crt "$CERTS/pins.txt" "$tmp/cli-access/certs/"
 	# Client keys only (raw.sh presents them); never the daemon's key.
 	cp "$CERTS/ro.key" "$CERTS/rw.key" "$CERTS/off.key" "$CERTS/unknown.key" "$tmp/cli-access/certs/"
-	for f in remote pins cert unknown dup cli; do cp "$RIG/ncli/$f.yaml" "$tmp/cli-access/ncli/"; done
+	for f in remote pins cert unknown dup; do cp "$RIG/ncli/$f.yaml" "$tmp/cli-access/ncli/"; done
 	cp "$RIG/apikey" "$RIG/daemon-addr" "$tmp/cli-access/"
 	(cd "$tmp" && tar cf - cli-access) | $CLI_SSH "
 		set -e

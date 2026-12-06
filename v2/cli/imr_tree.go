@@ -51,14 +51,14 @@ var imrInstanceStats = map[string]bool{
 // nothing at all:
 //
 //   - show (config, options) and set (linewidth, server transport) read and
-//     change the state of the process they run in, which for tdns-ncli is not
+//     change the state of the process they run in, which for tdns-cli is not
 //     the resolver. They exist for `tdns-imr --cli`.
 //   - stats large-ksk is the same: in-process metrics.
 //   - zone (list, check) are placeholders that print a line and do nothing.
 //   - dsync-query starts its own resolver inside the CLI process and queries
 //     with that; no daemon, so no instance.
 //
-// TestInstanceTreeMatchesCanonicalImrTree (cmdv2/ncli) fails if the canonical
+// TestInstanceTreeMatchesCanonicalImrTree (cmdv2/cli) fails if the canonical
 // tree grows a command that is neither on this tree nor in that list.
 func NewImrTree(use, role string) *cobra.Command {
 	c := &cobra.Command{
@@ -90,8 +90,8 @@ the CLI config.`, role, role),
 		cloneCmdTree(ImrFlushCmd),
 		stats,
 	)
-	// The daemon's access file, managed from its host (tdns-ncli only: the
-	// factories are only used for tdns-ncli's instance trees).
+	// The daemon's access file, managed from its host (tdns-cli only: the
+	// factories are only used for tdns-cli's instance trees).
 	c.AddCommand(NewClientCmd(role))
 	return c
 }

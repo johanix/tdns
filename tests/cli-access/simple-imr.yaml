@@ -4,7 +4,7 @@
 # No certfile:/keyfile:: the daemon writes its own pair at the first start
 # (simple/imr/certs/tdns-imr-api.crt), so its pin is not tdns-auth's. Its
 # TCP API is TLS 1.3, as every daemon's is now. No service: block: with an
-# imrengine: block, that is how tdns-ncli config add knows a tdns-imr config.
+# imrengine: block, that is how tdns-cli config add knows a tdns-imr config.
 
 log:
    file:       /var/tmp/cli-access/log/tdns-imr.log

@@ -26,8 +26,8 @@ import (
 // The binary's tree, run in a child process (log.Fatalf ends it), with
 // --config naming a file that does not exist.
 func TestDaemonConfigRunsWithoutACliConfig(t *testing.T) {
-	if os.Getenv("NCLI_TEST_ARGS") != "" {
-		rootCmd.SetArgs(strings.Split(os.Getenv("NCLI_TEST_ARGS"), "\x1f"))
+	if os.Getenv("CLI_TEST_ARGS") != "" {
+		rootCmd.SetArgs(strings.Split(os.Getenv("CLI_TEST_ARGS"), "\x1f"))
 		if err := rootCmd.Execute(); err != nil {
 			os.Exit(1)
 		}
@@ -35,7 +35,7 @@ func TestDaemonConfigRunsWithoutACliConfig(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	sockDir, err := os.MkdirTemp("/tmp", "ncli") // short: a socket path has a limit
+	sockDir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestDaemonConfigRunsWithoutACliConfig(t *testing.T) {
 	run := func(t *testing.T, args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonConfigRunsWithoutACliConfig$")
-		cmd.Env = append(os.Environ(), "NCLI_TEST_ARGS="+strings.Join(append([]string{"--config", missing}, args...), "\x1f"))
+		cmd.Env = append(os.Environ(), "CLI_TEST_ARGS="+strings.Join(append([]string{"--config", missing}, args...), "\x1f"))
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -86,7 +86,7 @@ func TestDaemonConfigRunsWithoutACliConfig(t *testing.T) {
 		{"auth", "config", "reload", "--daemon-config", d},
 	} {
 		if out, err := run(t, args...); err != nil || strings.Contains(out, "no CLI config") {
-			t.Errorf("tdns-ncli %s, no CLI config: %v\n%s", strings.Join(args, " "), err, out)
+			t.Errorf("%s %s, no CLI config: %v\n%s", rootCmd.Name(), strings.Join(args, " "), err, out)
 		}
 	}
 	mu.Lock()
@@ -96,6 +96,6 @@ func TestDaemonConfigRunsWithoutACliConfig(t *testing.T) {
 	}
 	mu.Unlock()
 	if out, err := run(t, "auth", "client", "list"); err == nil || !strings.Contains(out, "no CLI config") {
-		t.Errorf("tdns-ncli auth client list, no CLI config, no flag: %v\n%s\nwant it stopped, as before", err, out)
+		t.Errorf("%s auth client list, no CLI config, no flag: %v\n%s\nwant it stopped, as before", rootCmd.Name(), err, out)
 	}
 }

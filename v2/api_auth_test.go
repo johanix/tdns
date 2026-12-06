@@ -481,7 +481,7 @@ func TestApiListenerReloadNote(t *testing.T) {
 	}
 }
 
-// A socket client that names the config it means (tdns-ncli, which found the
+// A socket client that names the config it means (tdns-cli, which found the
 // socket through that config) is refused, before anything runs, by a daemon
 // that runs another: the check rides on the request that does the work.
 func TestRequestForAnotherConfigIsRefused(t *testing.T) {

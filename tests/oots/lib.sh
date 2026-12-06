@@ -310,23 +310,14 @@ y_secondary() { # zone primary-addr
 	echo "          key:    NOKEY"
 }
 
-cli_conf() { # name api-address role (auth or imr; tdns-auth is read as auth)
-	_role=${3#tdns-}
+cli_conf() { # name role (auth or imr; tdns-auth is read as auth)
+	_role=${2#tdns-}
 	cat > "$WORK/$1/tdns-cli.yaml" <<EOF
 apiservers:
-   # A build from 2026-11-27 on: the daemon's local admin socket, found
-   # through its config (there are no API keys; inside the rig's namespace
-   # the CLI is root).
+   # The daemon's local admin socket, found through its config (there are
+   # no API keys; inside the rig's namespace the CLI is root).
    - name:        $_role
      config-file: $WORK/$1/tdns-$_role.yaml
-   # An older build reaches its daemon with the key. A newer CLI ignores
-   # this entry (its name is the old one).
-   - name:        tdns-$_role
-     baseurl:     https://$2:8080/api/v1
-     authmethod:  X-API-Key
-     apikey:      $APIKEY
-     # The rig's own loopback, inside its own namespace: no CA to check.
-     rootca:      insecure
 EOF
 }
 
@@ -350,7 +341,7 @@ zonefile() { # zone "nsname=addr ..." [ttl]
 auth_up() { # name binary address zone
 	mkdir -p "$WORK/$1"
 	cat > "$WORK/$1/tdns-auth.yaml"
-	cli_conf "$1" "$3" auth
+	cli_conf "$1" auth
 	start_daemon "$1" "$2" "$WORK/$1/tdns-auth.yaml"
 	if ! wait_for 20 answers "$3" "$4" SOA; then
 		echo "rig: $1 did not answer $4 SOA at $3; its log:" >&2
@@ -385,7 +376,7 @@ log:
    file:       $WORK/q/tdns-imr.log
    level:      ${LOGLEVEL:-info}
 EOF
-	cli_conf q 127.0.0.100 imr
+	cli_conf q imr
 	start_daemon q "$IMR" "$WORK/q/tdns-imr.yaml"
 	if ! wait_for 20 answers 127.0.0.100 . SOA; then
 		echo "rig: the resolver does not answer; its log:" >&2

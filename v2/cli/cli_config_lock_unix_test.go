@@ -14,7 +14,7 @@ import (
 // Two `config add` runs on one file take turns: the second waits for the
 // first to release the lock, and then gets it.
 func TestLockCliConfigTakesTurns(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "tdns-ncli.yaml")
+	p := filepath.Join(t.TempDir(), "tdns-cli.yaml")
 	unlock, err := lockCliConfig(context.Background(), p)
 	if err != nil {
 		t.Fatal(err)
@@ -52,8 +52,8 @@ func TestLockCliConfigsThroughADirectoryAlias(t *testing.T) {
 	if err := os.Symlink(dir, alias); err != nil {
 		t.Skip("no symlinks here")
 	}
-	a := filepath.Join(dir, "tdns-ncli.yaml") // does not exist
-	b := filepath.Join(alias, "tdns-ncli.yaml")
+	a := filepath.Join(dir, "tdns-cli.yaml") // does not exist
+	b := filepath.Join(alias, "tdns-cli.yaml")
 	if cliConfigLockPath(a) != cliConfigLockPath(b) {
 		t.Errorf("two lock names for one file: %s and %s", cliConfigLockPath(a), cliConfigLockPath(b))
 	}
@@ -172,7 +172,7 @@ func TestAddCreatesTheCliConfigNamedThroughADirectoryAlias(t *testing.T) {
 		t.Skip("no symlinks here")
 	}
 	d := env.daemon(t, "tdns-auth.yaml", "TDNS-AUTH", "127.0.0.1:8989")
-	res, err := env.add(t, d, func(o *AddOptions) { o.TargetFile = filepath.Join(alias, "tdns-ncli.yaml") })
+	res, err := env.add(t, d, func(o *AddOptions) { o.TargetFile = filepath.Join(alias, "tdns-cli.yaml") })
 	if err != nil {
 		t.Fatal(err)
 	}

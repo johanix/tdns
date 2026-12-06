@@ -89,7 +89,6 @@ cp "$SRC/ncli-root.yaml" "$RIG/ncli/root.yaml"
 subst "$SRC/ncli-local.yaml" > "$RIG/ncli/local.yaml"
 cp "$SRC/ncli-root.yaml" "$RIG/ncli/usersock.yaml"   # the user, pointed at the socket
 for f in remote pins cert unknown dup; do subst "$SRC/ncli-$f.yaml" > "$RIG/ncli/$f.yaml"; done
-subst "$SRC/cli-remote.yaml" > "$RIG/ncli/cli.yaml"
 chmod 0600 "$RIG/ncli"/*.yaml
 chown "$RIGUSER" "$RIG/ncli/local.yaml" "$RIG/ncli/usersock.yaml"
 

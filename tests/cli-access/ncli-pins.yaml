@@ -1,4 +1,4 @@
-# tdns-ncli on the CLI host, for the pins suite (#1168): how the CLI
+# tdns-cli on the CLI host, for the pins suite (#1168): how the CLI
 # verifies the daemon. @PIN_DAEMON@ is the pin of the daemon's certificate,
 # @PIN_OTHER@ that of a certificate the daemon does not have.
 apiservers:
@@ -22,7 +22,7 @@ apiservers:
      authmethod:  X-API-Key
      tlsauth:     pkix
      rootca:      /var/tmp/cli-access/certs/ca.crt
-   - name:        authnoverify         # verifies nothing: tdns-ncli refuses it
+   - name:        authnoverify         # verifies nothing: tdns-cli refuses it
      role:        auth
      baseurl:     https://@DAEMON@:8991/api/v1
      apikey:      cli-access-rig-test-key
