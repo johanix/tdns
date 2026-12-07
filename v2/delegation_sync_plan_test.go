@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -465,6 +466,63 @@ func TestWalkSyncPlanReportsEveryFailure(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q is missing %q", err, want)
 		}
+	}
+}
+
+// When every scheme failed, each scheme's error stays in the chain under the
+// same text, so a caller can tell an UPDATE that was cancelled mid-retry (a
+// leader stops it on purpose) from one the parent refused to the end. tdns-mp
+// logs the first at WARN and the second at ERROR. The UPDATE here is
+// retryWithBackoff itself, which is what the leader's UPDATE runs in.
+func TestWalkSyncPlanKeepsEachSchemesError(t *testing.T) {
+	zd := &ZoneData{ZoneName: "child.example."}
+	plan := &ParentSyncPlan{Parent: "example.", Candidates: []SyncCandidate{{Scheme: "UPDATE"}}}
+	refused := errors.New("parent REFUSED the delegation UPDATE (EDE 543: child update refused as incoherent)")
+	// walk runs the UPDATE's retries, all refused, and cancels the context
+	// at attempt cancelAt (0: never)
+	walk := func(cancelAt int) error {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, err := zd.walkSyncPlan(ctx, plan, func(SyncCandidate) (string, error) {
+			return "", retryWithBackoff(ctx, 3, time.Millisecond, func(attempt int) (bool, error) {
+				if attempt == cancelAt {
+					cancel()
+				}
+				return false, refused
+			})
+		})
+		return err
+	}
+
+	// Cancelled after the parent's second refusal: a cancellation
+	err := walk(2)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("a cancelled UPDATE does not say so: errors.Is(err, context.Canceled) is false for %v", err)
+	}
+	want := "zone child.example.: every available sync scheme failed: UPDATE failed: retryWithBackoff: cancelled after attempt 2 (last error: " +
+		refused.Error() + "): context canceled [" + plan.Summary() + "]"
+	if err == nil || err.Error() != want {
+		t.Errorf("the text changed:\n got %v\nwant %s", err, want)
+	}
+
+	// Refused to the end, never cancelled: a real failure
+	err = walk(0)
+	if err == nil {
+		t.Fatal("no error after every attempt was refused")
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Errorf("a refusal that was not cancelled reads as a cancellation: %v", err)
+	}
+	if !errors.Is(err, refused) {
+		t.Errorf("the parent's refusal is not in the chain: %v", err)
+	}
+
+	// A timeout is no cancellation either
+	_, err = zd.walkSyncPlan(context.Background(), plan, func(SyncCandidate) (string, error) {
+		return "", fmt.Errorf("UPDATE to child.example. timed out: %w", context.DeadlineExceeded)
+	})
+	if errors.Is(err, context.Canceled) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a timeout: %v", err)
 	}
 }
 
