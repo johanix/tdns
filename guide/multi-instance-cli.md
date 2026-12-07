@@ -515,8 +515,8 @@ identities. Two things are worth knowing:
 ### From the previous tdns-cli
 
 The previous `tdns-cli`, which knew one instance of each daemon, ships in the
-same package as `tdns-cli-legacy` for a while (from source: `make -C
-cmdv2/cli-legacy install`). It reads the same CLI config and has the same
+same package as `tdns-oldcli` for a while (from source: `make -C
+cmdv2/oldcli install`). It reads the same CLI config and has the same
 daemon commands, but no instance command words, no `config` and `client`
 commands and no `--tcp`. It goes once nothing needs it.
 

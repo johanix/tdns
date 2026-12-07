@@ -180,7 +180,7 @@ func init() {
 	// "client ..." subtree, which has the daemon change its access file
 	// (over its local socket). Added to
 	// the canonical trees here, not in the shared cli package, so
-	// tdns-cli-legacy and tdns-imr's own shell are unchanged; the instance
+	// tdns-oldcli and tdns-imr's own shell are unchanged; the instance
 	// trees get theirs from their factories.
 	rootCmd.AddCommand(cli.NewClientTopCmd())
 	cli.AuthCmd.AddCommand(cli.NewClientCmd("auth"))

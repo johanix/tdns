@@ -1,6 +1,6 @@
 # cli-access: the management API's access changes, end to end
 
-Real `tdns-cli` (and `tdns-cli-legacy`) commands against real tdns daemons run as
+Real `tdns-cli` (and `tdns-oldcli`) commands against real tdns daemons run as
 root, on two hosts, for the stack that changes how the CLI reaches the
 daemons: the local admin socket (#1165), the access file and its roles
 (#1167), and the CLI's pins and client certificates (#1168). Design:
@@ -67,7 +67,7 @@ against one build; #1165 is verdicted on the socket suite alone.
 | #1182: with neither `certfile` nor `keyfile`, `config check` says the daemon will write `{confdir}/certs/{name}-api.crt`; `config add` before the first start makes the pair (key 0600) and pins it; the daemon uses it and writes none; the entry works; a restart keeps the pair; half a pair is refused and not rewritten; a `certfile:` the config names that is missing is refused by `config add` | P11a–P11g |
 | `http://` to a non-loopback host warns once; loopback stays quiet | P5a P5b |
 | `config list` warns about duplicate pins | P6 |
-| tdns-cli-legacy works with tdns-cli's CLI config | P7, in the simple suite (this one needs the key) |
+| tdns-oldcli works with tdns-cli's CLI config | P7, in the simple suite (this one needs the key) |
 
 An `INFO` line is an observation, not an assertion (for example the socket
 file that outlives a stop, which the design notes as cosmetic).
@@ -95,7 +95,7 @@ copies tdns-auth there too.
 | TLS 1.2 fails the handshake (loopback and from the CLI host); TLS 1.3 completes it | A5a A5b A5c |
 | Nothing sent over TCP passes as the socket: a read-write certificate with spoofing headers asking for an admin command gets 403 (B21) | S5a S5b S5c |
 | A remote operator over TCP: read-only reads and is refused writes, read-write writes and is refused admin; `client` commands and `config update --cert` from the CLI host are refused, so is the daemon's `/access` route sent straight over TCP, and the access file is unchanged (B20) | R1a–R1c B20a–B20e |
-| tdns-cli-legacy reads tdns-cli's CLI config: from the CLI host, with the read-write certificate entry B20c uses, its ping works the same | P7 |
+| tdns-oldcli reads tdns-cli's CLI config: from the CLI host, with the read-write certificate entry B20c uses, its ping works the same | P7 |
 | A certificate is the identity: an unknown, a disabled or no certificate gets 403, and tdns-cli's refusal names the pin | R4a R4b |
 | A read-write certificate over loopback TCP is not admin; a body over 64 MiB gets 413 | R3c R5 |
 | The CLI verifies the daemon: the right pin works, and a wrong pin is refused before any request is sent | P1a P1b P1c |
@@ -118,7 +118,7 @@ Two hosts on one network, both with root:
   socket in `/var/run/tdns/<daemon>.sock`. tdns-cli runs here as root (over
   the socket) and as an ordinary user, `cliacc` (over loopback TCP with the
   key). `run.sh` runs here, as root, and drives the other host.
-- **the CLI host** runs tdns-cli and tdns-cli-legacy as `cliacc`, over the
+- **the CLI host** runs tdns-cli and tdns-oldcli as `cliacc`, over the
   network: every pin and client-certificate case runs from here, never over
   loopback.
 

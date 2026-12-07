@@ -223,7 +223,7 @@ emergency fallback if the 24-site conversion runs long.
 > prototype has taken over the name. `cmdv2/cli` builds the multi-instance
 > CLI as `tdns-cli`, reading `/etc/tdns/tdns-cli.yaml`. `cmdv2/ncli`, the
 > name `tdns-ncli` and `/etc/tdns/tdns-ncli.yaml` are gone. The previous
-> `tdns-cli` is built from `cmdv2/cli-legacy` as `tdns-cli-legacy`, and
+> `tdns-cli` is built from `cmdv2/oldcli` as `tdns-oldcli`, and
 > ships in the same package until nothing uses it. It took more than the
 > one-line `PROG` change foreseen below: the new root moved into
 > `cmdv2/cli`, the printed advice reads one tool name (`cli.ToolName`), and

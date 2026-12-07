@@ -264,11 +264,11 @@ suite_simple() {
 		grep -q 'pong (TLS, read-write, certificate rw-client) from' "$o" && [ "$(grep -c '^RC=0$' "$o")" = 2 ] \
 			&& [ "$(rc_of "$o2")" != 0 ] && grep -q 'needs admin' "$o2"
 		judge B20c "read-write certificate: ping and zone bump work, config reload-tsig refused (needs admin)" $? "$o" "$o2"
-		# P7, from the pins suite: tdns-cli-legacy reads tdns-cli's CLI
+		# P7, from the pins suite: tdns-oldcli reads tdns-cli's CLI
 		# config, the same file and entry as B20c.
-		o=$(out P7-legacy); ncli_remote legacy s-rw auth ping > "$o" 2>&1
+		o=$(out P7-old); ncli_remote old s-rw auth ping > "$o" 2>&1
 		[ "$(rc_of "$o")" = 0 ] && grep -q 'pong (TLS, read-write, certificate rw-client) from' "$o"
-		judge P7 "tdns-cli-legacy with tdns-cli's CLI config: ping (TLS, read-write, certificate rw-client), as B20c" $? "$o"
+		judge P7 "tdns-oldcli with tdns-cli's CLI config: ping (TLS, read-write, certificate rw-client), as B20c" $? "$o"
 		cp -p "$SACC" "$RUNDIR/access-before-remote.yaml"
 		o=$(out B20-remote-edit)
 		{
