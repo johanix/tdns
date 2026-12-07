@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -588,8 +589,10 @@ func TestDiscoverAuthNoUsableTransport(t *testing.T) {
 }
 
 // _dns.<name> for a named auth server, AliasMode followed once, and a "."
-// target that stands for the owner, with its address from the hints, and a
-// record port for the transports it names.
+// target there that names the alias target's host (RFC 9460 section 2.5.2,
+// as tdns-imr reads it): its address from the hints, its record port, and
+// the TLS name that host. udp, which the signal does not name, stays at the
+// server.
 func TestDiscoverServerNameWithAlias(t *testing.T) {
 	f := &fakeServer{answers: map[string][]string{
 		"_dns.ns.example.test.": {
@@ -605,12 +608,57 @@ func TestDiscoverServerNameWithAlias(t *testing.T) {
 		fmt.Sprintf("udp@127.0.0.1:%d doq@127.0.0.1:8853", cfg.Port) {
 		t.Fatalf("discovery %+v", d)
 	}
-	if d.Endpoints[1].SNI != "ns.example.test" || d.Endpoints[1].Verdict != "" {
+	if d.Endpoints[1].SNI != "alias.example.test" || d.Endpoints[1].Verdict != "" {
 		t.Errorf("endpoint %+v", d.Endpoints[1])
 	}
 	if d.Asked[0] != "asked _dns.ns.example.test. SVCB: alias to alias.example.test" ||
 		d.Asked[1] != "asked alias.example.test. SVCB (alias): auth-style signal" {
 		t.Errorf("asked %q", d.Asked)
+	}
+}
+
+// The testbed's vanity alias: _dns.<vanity> aliases to the provider's _dns
+// owner, whose "." record names the provider's host, _dns. stripped. Its
+// address is looked up, its port goes with it, and do53 is dropped from it
+// as from any record with a target. An alias to the server's own name
+// leaves "." the server itself, port and do53 and all.
+func TestAliasDotNamesTheProviderHost(t *testing.T) {
+	v, p := "_dns.ns2.vanity.test.", "_dns.ns2.provider.test."
+	f := &fakeServer{answers: map[string][]string{
+		v: {v + " 60 IN SVCB 0 " + p},
+		p: {p + ` 60 IN SVCB 1 . oots="dot:30,do53:70" port=8853`},
+	}}
+	cfg := f.target(t)
+	cfg.ServerName = "ns2.vanity.test"
+	cfg.LookupIP = func(_ context.Context, name string) ([]net.IP, error) {
+		if name == "ns2.provider.test." {
+			return []net.IP{net.ParseIP("192.0.2.7")}, nil
+		}
+		return nil, nil
+	}
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if d.Type != Auth || epsString(d) !=
+		fmt.Sprintf("udp@127.0.0.1:%d dot@192.0.2.7:8853", cfg.Port) {
+		t.Fatalf("discovery %s %+v", epsString(d), d)
+	}
+	if d.Endpoints[1].SNI != "ns2.provider.test" ||
+		!slices.Contains(d.Ignored, "do53 with a target or port") {
+		t.Errorf("endpoint %+v, ignored %q", d.Endpoints[1], d.Ignored)
+	}
+
+	// An alias to the server's own name: "." is the server, the port its.
+	o := "_dns.ns.example.test."
+	f = &fakeServer{answers: map[string][]string{
+		o:                  {o + " 60 IN SVCB 0 ns.example.test."},
+		"ns.example.test.": {`ns.example.test. 60 IN SVCB 1 . oots="dot:30,do53:70"`},
+	}}
+	cfg = f.target(t)
+	cfg.ServerName = "ns.example.test"
+	d = mustDiscover(t, "127.0.0.1", cfg)
+	if d.Type != Auth || epsString(d) !=
+		fmt.Sprintf("udp@127.0.0.1:%d dot@127.0.0.1:853", cfg.Port) ||
+		d.Endpoints[1].SNI != "ns.example.test" {
+		t.Errorf("alias to its own name: %s %+v", epsString(d), d)
 	}
 }
 

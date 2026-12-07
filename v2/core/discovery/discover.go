@@ -434,9 +434,12 @@ func (d *run) svcbQuery(ctx context.Context, server, qname string) (*dns.Msg, er
 type reply struct {
 	qname string // as asked
 	owner string // whose records were read: qname, or where an alias or CNAME led
-	rcode int
-	err   error
-	sig   svcbSignal
+	// The server an AliasMode record led from to owner, for readSignal; ""
+	// when owner is qname or a CNAME's.
+	aliasFrom string
+	rcode     int
+	err       error
+	sig       svcbSignal
 }
 
 const (
@@ -524,13 +527,17 @@ func (d *run) read(ctx context.Context, server, qname, via string, r *dns.Msg, e
 	if next == "" {
 		next, how = rep.sig.cname, "CNAME"
 	}
+	aliasFrom := "" // after an alias, "." may name another host (readSignal)
+	if how == "alias" {
+		aliasFrom = dnsHost(qname)
+	}
 	if next != "" && next != "." {
 		d.note(qname, via, how+" to "+strings.TrimSuffix(next, "."))
 		if via != "" {
 			how = via + ", " + how
 		}
 		r, err = d.svcbQuery(ctx, server, next)
-		rep = reply{qname: qname, owner: next}
+		rep = reply{qname: qname, owner: next, aliasFrom: aliasFrom}
 		rep.take(r, err, d.cfg.DoHPath)
 		d.proveResolver(server, rep)
 		d.note(next, how, d.describe(rep))
@@ -567,7 +574,7 @@ func (rep *reply) take(r *dns.Msg, err error, dohPath string) {
 	default:
 		rep.rcode = r.Rcode
 		if r.Rcode == dns.RcodeSuccess {
-			rep.sig = readSignal(r.Answer, r.Extra, rep.owner, dohPath)
+			rep.sig = readSignal(r.Answer, r.Extra, rep.owner, dohPath, rep.aliasFrom)
 		}
 	}
 }
@@ -638,8 +645,10 @@ func (d *run) use(ctx context.Context, got reply) {
 			continue
 		}
 		// A "." target stands for the target itself in an auth server's
-		// signal, as tdns-imr reads it, an AliasMode record followed or not;
-		// and in a resolver's signal read at the name asked about. In a
+		// signal, where readSignal left it as "." (no alias, or an alias
+		// to the server's own name; after any other alias it is already
+		// the alias target's host, as tdns-imr reads it); and in a
+		// resolver's signal read at the name asked about. In a
 		// resolver's signal reached through an alias or a CNAME it is the
 		// name the record was read at (RFC 9460 section 2.5.2), which has
 		// addresses of its own. Never ask A or AAAA for resolver.arpa (RFC

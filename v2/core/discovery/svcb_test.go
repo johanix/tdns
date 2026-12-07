@@ -11,6 +11,7 @@ package discovery
 import (
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 
@@ -50,7 +51,7 @@ func TestSVCBEndpoints(t *testing.T) {
 		"dns.example.net. 300 IN AAAA 2001:db8::53",
 		"unrelated.example. 300 IN A 192.0.2.99",
 	)
-	s := readSignal(answer, extra, owner, "")
+	s := readSignal(answer, extra, owner, "", "")
 	if s.alias != "" || s.style != styleResolver {
 		t.Errorf("alias %q, style %q", s.alias, s.style)
 	}
@@ -80,7 +81,7 @@ func TestSVCBAliasAndDotTarget(t *testing.T) {
 	owner := "_dns.ns.example."
 	s := readSignal(rrs(t,
 		owner+" 300 IN SVCB 0 alias.example.",
-		owner+" 300 IN SVCB 1 . alpn=dot"), nil, owner, "")
+		owner+" 300 IN SVCB 1 . alpn=dot"), nil, owner, "", "")
 	if s.alias != "alias.example." {
 		t.Errorf("alias %q, want alias.example.", s.alias)
 	}
@@ -91,6 +92,42 @@ func TestSVCBAliasAndDotTarget(t *testing.T) {
 	}
 	if (reply{rcode: 0, sig: s}).matches(Resolver) {
 		t.Errorf("a reply holding an alias matched")
+	}
+}
+
+// After an alias, a "." in an oots record names the alias target's host:
+// the record reads as one with that target, its address from the
+// additional section, do53 dropped; a record that offered only do53 then
+// offers nothing. With no alias, or an alias from that host itself, "." is
+// the server.
+func TestReadSignalAliasDotHost(t *testing.T) {
+	o := "_dns.ns2.provider.test."
+	answer := rrs(t, o+` 60 IN SVCB 1 . oots="doq:40,do53:60"`)
+	extra := rrs(t, "ns2.provider.test. 60 IN A 192.0.2.7",
+		o+" 60 IN A 192.0.2.99")
+	s := readSignal(answer, extra, o, "", "ns2.vanity.test.")
+	if s.style != styleAuth || len(s.eps) != 2 {
+		t.Fatalf("signal %+v", s)
+	}
+	doq := s.eps[1]
+	if doq.target != "ns2.provider.test." || doq.dot || doq.port != 853 ||
+		len(doq.extra) != 1 || !doq.extra[0].Equal(net.ParseIP("192.0.2.7")) {
+		t.Errorf("doq %+v", doq)
+	}
+	if s.udp != -1 || !slices.Contains(s.ignored, "do53 with a target or port") {
+		t.Errorf("udp %d, ignored %q", s.udp, s.ignored)
+	}
+
+	for _, from := range []string{"", "ns2.provider.test.", "NS2.Provider.Test."} {
+		s := readSignal(answer, extra, o, "", from)
+		if len(s.eps) != 2 || !s.eps[1].dot || s.udp != 60 {
+			t.Errorf("from %q: %+v", from, s)
+		}
+	}
+
+	only := rrs(t, o+` 60 IN SVCB 1 . oots="do53:60" alpn=dot`)
+	if s := readSignal(only, nil, o, "", "ns2.vanity.test."); s.style == styleAuth {
+		t.Errorf("do53 alone after an alias: %+v", s)
 	}
 }
 
@@ -148,7 +185,7 @@ func sharesString(m map[string]int) string {
 func sharesOf(t *testing.T, oots string) string {
 	t.Helper()
 	o := "_dns.ns1.example.test."
-	s := readSignal(rrs(t, o+` 60 IN SVCB 1 . oots="`+oots+`"`), nil, o, "")
+	s := readSignal(rrs(t, o+` 60 IN SVCB 1 . oots="`+oots+`"`), nil, o, "", "")
 	enc := map[string]uint8{}
 	for _, e := range s.eps {
 		if isEncrypted(e.kind) {
@@ -212,7 +249,7 @@ func TestOOTSCombine(t *testing.T) {
 	), rrs(t,
 		"dot.example.test. 60 IN A 192.0.2.8",
 		"doq.example.test. 60 IN A 192.0.2.9",
-	), o, "")
+	), o, "", "")
 	var got []string
 	for _, e := range s.eps {
 		got = append(got, fmt.Sprintf("%s:%d@%s:%d", e.kind, e.weight,
@@ -232,7 +269,7 @@ func TestOOTSEndpointsIgnored(t *testing.T) {
 		o+` 60 IN SVCB 1 . oots="do53:50,doh:30,dot:1,tcp:20,foo:5"`,
 		o+` 60 IN SVCB 1 udp.example.test. oots="do53:100" port=5353`,
 		o+` 60 IN SVCB 1 . alpn=dot`,
-	), nil, o, "")
+	), nil, o, "", "")
 	want := []string{`oots token "foo"`, "do53 with a target or port",
 		"record without oots", "tcp:20 (optional only)", "dot:1 not used"}
 	if strings.Join(s.ignored, "|") != strings.Join(want, "|") {
@@ -257,7 +294,7 @@ func TestOOTSDoHWithoutDohpath(t *testing.T) {
 		{"/q", ` . oots="doh:40"`, "/q"},
 		{"/q", ` . oots="doh:40" dohpath=/own{?dns}`, "/own{?dns}"},
 	} {
-		s := readSignal(rrs(t, o+" 60 IN SVCB 1"+c.rec), nil, o, c.doh)
+		s := readSignal(rrs(t, o+" 60 IN SVCB 1"+c.rec), nil, o, c.doh, "")
 		if len(s.eps) != 2 || s.eps[1].kind != KindDoH ||
 			s.eps[1].path != c.want || s.eps[1].port != 443 {
 			t.Errorf("DoHPath %q, %s: %+v", c.doh, c.rec, s.eps)
@@ -267,7 +304,7 @@ func TestOOTSDoHWithoutDohpath(t *testing.T) {
 		t.Errorf("doh:40: %s, want udp:60 doh:40", got)
 	}
 	s := readSignal(rrs(t, "_dns.resolver.arpa. 60 IN SVCB 1 . alpn=h2"),
-		nil, "_dns.resolver.arpa.", "")
+		nil, "_dns.resolver.arpa.", "", "")
 	if len(s.eps) != 0 {
 		t.Errorf("alpn h2 without dohpath used: %+v", s.eps)
 	}
@@ -281,7 +318,7 @@ func TestReadSignalFollowsCNAME(t *testing.T) {
 		"_dns.mid.example. 60 IN CNAME _dns.edge.example.",
 		"_dns.edge.example. 60 IN SVCB 1 dot.example. alpn=dot",
 	)
-	s := readSignal(answer, nil, "_dns.r.example.", "")
+	s := readSignal(answer, nil, "_dns.r.example.", "", "")
 	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].target != "dot.example." ||
 		s.cname != "" {
 		t.Errorf("signal %+v", s)
@@ -289,7 +326,7 @@ func TestReadSignalFollowsCNAME(t *testing.T) {
 
 	// A chain that ends at a name with no SVCB in the answer returns that
 	// name, for the caller to ask.
-	s = readSignal(answer[:2], nil, "_dns.r.example.", "")
+	s = readSignal(answer[:2], nil, "_dns.r.example.", "", "")
 	if s.cname != "_dns.edge.example." || s.records != 0 || s.style != "" {
 		t.Errorf("CNAME only: %+v", s)
 	}
@@ -304,7 +341,7 @@ func TestUnusableRecordDoesNotDecideStyle(t *testing.T) {
 		o+` 60 IN SVCB 1 a.example. oots="dot:50" mandatory=key65000 key65000=x`,
 		o+" 60 IN SVCB 2 b.example. alpn=dot",
 	)
-	s := readSignal(answer, nil, o, "")
+	s := readSignal(answer, nil, o, "", "")
 	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].target != "b.example." ||
 		!strings.Contains(strings.Join(s.ignored, ","), "mandatory key65000") {
 		t.Errorf("signal %+v", s)
@@ -321,7 +358,7 @@ func TestInapplicableOOTSLeavesResolverStyle(t *testing.T) {
 		o+` 60 IN SVCB 1 other.example. oots="do53:50"`,
 		o+" 60 IN SVCB 2 encrypted.example. alpn=dot ipv4hint=192.0.2.1",
 	)
-	s := readSignal(answer, nil, o, "")
+	s := readSignal(answer, nil, o, "", "")
 	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].kind != KindDoT ||
 		s.eps[0].target != "encrypted.example." ||
 		!strings.Contains(strings.Join(s.ignored, ","), "do53 with a target or port") {
@@ -333,7 +370,7 @@ func TestInapplicableOOTSLeavesResolverStyle(t *testing.T) {
 		n+` 60 IN SVCB 1 . oots="dot:1"`,
 		n+" 60 IN SVCB 2 encrypted.example. alpn=dot",
 	)
-	s = readSignal(answer, nil, n, "")
+	s = readSignal(answer, nil, n, "", "")
 	if s.style != styleAuth || len(s.eps) != 1 || s.eps[0].kind != KindUDP ||
 		!strings.Contains(strings.Join(s.ignored, ","), "dot:1 not used") {
 		t.Errorf("dot:1: %+v", s)

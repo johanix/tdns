@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strings"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -66,13 +67,20 @@ type svcbRecord struct {
 	// tokens discovery acts on and their weights, and what was left out.
 	ootsRaw  map[string]uint8
 	ootsSkip []string
+	// For a record with oots and a "." reached through an AliasMode record
+	// (readSignal): the host "." names, the alias target's, and its
+	// addresses in the additional section. The record is then read as one
+	// with that target. "" when "." is the server itself.
+	dotHost   string
+	hostExtra []net.IP
 }
 
 // readRecord reads one ServiceMode record of owner. A record with a mandatory
 // key it does not understand is not usable (RFC 9462 section 3), and nor is
 // one with a mandatory key it does not hold, which is malformed (RFC 9460
-// section 8).
-func readRecord(sv *dns.SVCB, extra []dns.RR, owner string) (svcbRecord, []string) {
+// section 8). dotHost, when not "", is the host a "." in its oots names
+// (readSignal).
+func readRecord(sv *dns.SVCB, extra []dns.RR, owner, dotHost string) (svcbRecord, []string) {
 	r := svcbRecord{sv: sv, usable: true}
 	var ignored []string
 	var mandatory []dns.SVCBKey
@@ -111,17 +119,27 @@ func readRecord(sv *dns.SVCB, extra []dns.RR, owner string) (svcbRecord, []strin
 	r.target = dns.Fqdn(sv.Target)
 	if r.target == "." {
 		r.dot, r.target = true, dns.Fqdn(owner)
+		if r.oots != nil {
+			r.dotHost = dotHost
+		}
 	}
-	for _, x := range extra {
-		if !core.EqualNames(x.Header().Name, r.target) {
-			continue
+	addrs := func(name string) (ips []net.IP) {
+		for _, x := range extra {
+			if !core.EqualNames(x.Header().Name, name) {
+				continue
+			}
+			switch a := x.(type) {
+			case *dns.A:
+				ips = append(ips, a.A)
+			case *dns.AAAA:
+				ips = append(ips, a.AAAA)
+			}
 		}
-		switch a := x.(type) {
-		case *dns.A:
-			r.extra = append(r.extra, a.A)
-		case *dns.AAAA:
-			r.extra = append(r.extra, a.AAAA)
-		}
+		return ips
+	}
+	r.extra = addrs(r.target)
+	if r.dotHost != "" {
+		r.hostExtra = addrs(r.dotHost)
 	}
 	if r.oots != nil {
 		r.ootsRaw, r.ootsSkip = ootsOffer(r)
@@ -131,11 +149,12 @@ func readRecord(sv *dns.SVCB, extra []dns.RR, owner string) (svcbRecord, []strin
 
 // ootsOffer is what a record's oots offers: its tokens and weights
 // (ootsWeights), less do53 on a record with a target or a port, which do53
-// never carries, as tdns-imr has it; and what was left out. A record whose
-// offer is empty is no auth-style signal.
+// never carries, as tdns-imr has it, a "." that names the alias target's
+// host (dotHost) counting as a target; and what was left out. A record
+// whose offer is empty is no auth-style signal.
 func ootsOffer(r svcbRecord) (raw map[string]uint8, skipped []string) {
 	raw, skipped = ootsWeights(r.oots)
-	if _, ok := raw["do53"]; ok && (!r.dot || r.port != 0) {
+	if _, ok := raw["do53"]; ok && (!r.dot || r.port != 0 || r.dotHost != "") {
 		delete(raw, "do53")
 		skipped = append(skipped, "do53 with a target or port")
 	}
@@ -161,6 +180,16 @@ type svcbSignal struct {
 
 // maxCNAME bounds the CNAME chain readSignal follows in one answer.
 const maxCNAME = 8
+
+// dnsHost is name without a leading _dns. label, in any case: the host a
+// transport signal's owner is for. A name without one is its own host.
+func dnsHost(name string) string {
+	name = dns.Fqdn(name)
+	if len(name) > len("_dns.") && strings.EqualFold(name[:len("_dns.")], "_dns.") {
+		return name[len("_dns."):]
+	}
+	return name
+}
 
 // canonical is the name owner's CNAME chain in answer ends at: owner itself
 // when the answer holds no CNAME for it.
@@ -192,10 +221,24 @@ func canonical(answer []dns.RR, owner string) string {
 // returned for the caller to follow; the ServiceMode records beside it do
 // not count (RFC 9460 section 2.4.1). dohPath is where an oots doh with no
 // dohpath goes.
-func readSignal(answer, extra []dns.RR, owner, dohPath string) svcbSignal {
+//
+// aliasFrom is the server whose AliasMode record led to owner, "" when none
+// did. A "." target is the record's owner (RFC 9460 section 2.5.2), so after
+// an alias a "." in an oots record names the alias target's host: the owner
+// at the end of the chain without its _dns. label. Unless that host is
+// aliasFrom itself, the record is read as one with that target, as tdns-imr
+// reads it (svcbSignalSet.forServer): its port goes with that host, and
+// do53 is dropped from it. A CNAME alone changes nothing.
+func readSignal(answer, extra []dns.RR, owner, dohPath, aliasFrom string) svcbSignal {
 	s := svcbSignal{udp: -1}
 	asked := owner
 	owner = canonical(answer, owner)
+	dotHost := ""
+	if aliasFrom != "" {
+		if h := dnsHost(owner); !core.EqualNames(h, aliasFrom) {
+			dotHost = h
+		}
+	}
 	var recs []svcbRecord
 	for _, rr := range answer {
 		sv, ok := rr.(*dns.SVCB)
@@ -209,7 +252,7 @@ func readSignal(answer, extra []dns.RR, owner, dohPath string) svcbSignal {
 			continue
 		}
 		s.records++
-		r, ign := readRecord(sv, extra, owner)
+		r, ign := readRecord(sv, extra, owner, dotHost)
 		s.ignored = append(s.ignored, ign...)
 		recs = append(recs, r)
 		if r.usable && len(r.ootsRaw) > 0 {
@@ -333,12 +376,16 @@ func ootsEndpoints(recs []svcbRecord, dohPath string) (eps []svcbEP, udp, offere
 		dohPath = DefaultDoHPath
 	}
 	ep := func(kind string, r svcbRecord, w int) svcbEP {
+		target, dot, extra := r.target, r.dot, r.extra
+		if r.dotHost != "" {
+			target, dot, extra = r.dotHost, false, r.hostExtra
+		}
 		p := r.port
-		if p == 0 && (!r.dot || isEncrypted(kind)) {
+		if p == 0 && (!dot || isEncrypted(kind)) {
 			p = defaultPort(kind)
 		}
-		e := svcbEP{kind: kind, port: p, target: r.target, dot: r.dot,
-			prio: r.sv.Priority, hints: r.hints, extra: r.extra, weight: w}
+		e := svcbEP{kind: kind, port: p, target: target, dot: dot,
+			prio: r.sv.Priority, hints: r.hints, extra: extra, weight: w}
 		if kind == KindDoH {
 			e.path = r.path
 			if e.path == "" {

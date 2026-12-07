@@ -98,11 +98,20 @@ server: one step, whichever kind, and the report names it.
 Addresses come from the additional section, then the hints, then a
 lookup, each filtered by family before the next is tried; never a lookup
 for resolver.arpa; the target's own address wins when offered. A "."
-target is the server itself in an auth-style signal, alias or not, as imr
-reads it, and in a resolver-style signal read at the name asked about. In
-a resolver-style signal reached through an alias or a CNAME it is the
-name the record was read at (RFC 9460 section 2.5.2), and that name's
-addresses are looked up.
+target is the record's owner (RFC 9460 section 2.5.2). In an auth-style
+signal read at the name asked about, or reached by a CNAME alone, that is
+the server itself. Reached through an AliasMode record, it names the
+alias target's host, the owner at the end of the chain without its
+`_dns.` label, and unless that host is the server itself the record is
+one with that target: its addresses are looked up, its port goes with
+it, do53 is dropped from it, and that host is its TLS name. This is how
+tdns-imr reads it after #1265 (`svcbSignalSet.forServer`), which Johan
+ruled right on 2026-12-07; until then both read "." after an alias as the
+server itself. A tdns resolver honours a record with a target only on a
+Secure path; discovery does not validate, and reports it as offered. In
+a resolver-style signal read at the name asked about "." is the server
+too; reached through an alias or a CNAME it is the name the record was
+read at, and that name's addresses are looked up.
 
 TLS name and DoH host: a resolver found by name is authenticated by that
 name whatever the TargetName (RFC 9462 section 5), and that name is its
@@ -200,14 +209,16 @@ zone transfers. The long form is in `guide/app-dog.md`.
   TCP answer replaces, CNAMEs (in the answer, and a CNAME-only answer
   followed one step), unusable records, oots values that offer nothing
   (unknown tokens, or do53 on a target), oots token case, the family
-  filter, "." after an alias in a resolver's signal, a
+  filter, "." after an alias (in a resolver's signal, and in an auth
+  server's as #1265 has it), a
   resolver's TLS name and DoH host when found by name, and shares split
   over addresses (section 3). The switch picks these up with the package.
-- **The record combining has two copies.** imr's
-  `combineOOTSEndpoints` and the package's `ootsCombine` apply the same
-  tie-break; imr's also handles TLSA, validated targets and ALPN-only
-  records. Folding imr's onto the package is a larger change than this
-  PR wants; the share rule was the part that had already drifted once.
+- **The signal reading has two copies.** imr's `combineOOTSEndpoints`,
+  `dropDo53WithEndpoint` and (#1265) `forServer` and the package's
+  `ootsCombine`, `ootsOffer` and alias host are kept alike by hand; imr's
+  also handles TLSA, validated targets and ALPN-only records. "." after
+  an alias is where they drifted. Johan, 2026-12-07: once this PR is
+  merged, imr moves onto the package's reading, so that one copy is left.
 - **dog's endpoint choice** could later take an index into the report, if
   choosing by transport turns out not to be enough.
 
@@ -229,8 +240,8 @@ shares split over addresses; then a CNAME-only answer, an oots that
 offers nothing beside a resolver-style record, and a TCP answer with TC
 set; then a UDP answer cut in the middle of a record; then a cut TCP
 answer with TC set, a redirect, an HTTP/2-only server, a template that
-expands to "/", and `+discover` beside `udp://`. Each fails on the code
-before the fix. The tests stub the address lookup, so none asks the
+expands to "/", and `+discover` beside `udp://`; then "." after an alias
+naming the alias target's host. Each fails on the code before the fix. The tests stub the address lookup, so none asks the
 system resolver.
 
 Live, against a tdns-imr running #1238 on a non-standard port, with its
