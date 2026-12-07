@@ -38,7 +38,6 @@ Interact with tdns-auth (authoritative) via API
 * [tdns-cli auth report](tdns-cli_auth_report.md)	 - Send a report and (optionally) discover DSYNC via the internal resolver (imr)
 * [tdns-cli auth scanner](tdns-cli_auth_scanner.md)	 - Control tdns-auth's built-in CDS/CSYNC scanner
 * [tdns-cli auth show-cmds](tdns-cli_auth_show-cmds.md)	 - List the whole command tree below this command, one line per command
-* [tdns-cli auth stop](tdns-cli_auth_stop.md)	 - Send stop command to the daemon
 * [tdns-cli auth truststore](tdns-cli_auth_truststore.md)	 - Prefix command to access different features of the truststore
 * [tdns-cli auth zone](tdns-cli_auth_zone.md)	 - Prefix command, not usable by itself
 

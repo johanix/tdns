@@ -484,10 +484,10 @@ suite_simple() {
 
 	daemon_stop auth
 	daemon_start auth "$SA"
-	o=$(out S12-stop); sroot auth stop > "$o"
+	o=$(out S12-stop); sroot auth daemon stop > "$o"
 	sleep 3
-	[ -z "$(pids_of auth)" ]
-	judge S12 "root: stop over the socket stops the daemon" $? "$o"
+	[ "$(rc_of "$o")" = 0 ] && grep -q 'acknowledged stop command' "$o" && [ -z "$(pids_of auth)" ]
+	judge S12 "root: daemon stop over the socket stops the daemon (\"acknowledged\")" $? "$o"
 	o2=$(out S12b-gone); ls -l /var/run/tdns/ > "$o2" 2>&1
 	[ ! -e "$SASOCK" ]
 	judge S12b "...and the socket file is gone after it" $? "$o2"

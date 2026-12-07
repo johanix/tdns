@@ -89,7 +89,7 @@ copies tdns-auth there too.
 |---|---|
 | With no access file, both daemons start; the daemon logs INFO (not ERROR), and TCP gets 403 with the `touch` line | S0 A0a A0b |
 | `config add` with no access file is refused with `touch <file>` and the command to run again. After the `touch`, it writes the entry `auth` (https, the daemon's pin, `config-file:`) and enrols root read-write. Root gets the socket, and TLS with `--tcp`. The same holds for tdns-imr (entry `imr`, TLS) | C1a–C1d I1a I1b |
-| Root gets admin over the socket (`config reload-tsig`, `stop`), and `client add`/`disable` work over it | S1c S12 C2 |
+| Root gets admin over the socket (`config reload-tsig`, `daemon stop`), and `client add`/`disable` work over it | S1c S12 C2 |
 | The socket is 0600 root's in a 0700 directory, and its file is gone after a stop or SIGTERM | S2 S12b S12c |
 | A non-root user cannot open the socket: an error naming it, no fall-back to TCP, no request at the daemon | S3a S3b |
 | TLS 1.2 fails the handshake (loopback and from the CLI host); TLS 1.3 completes it | A5a A5b A5c |

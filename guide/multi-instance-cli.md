@@ -380,8 +380,9 @@ Two subtrees are deliberately absent from an instance:
 
 Everything else `tdns-cli auth` offers is available on an instance, including
 `zone`, `keystore`, `truststore`, `config`, `daemon`, `db`, `debug`, `catalog`,
-`ddns`, `del`, `dsync-api`, `imr`, `client`, `scanner`, `stats`, `ping` and
-`stop`.
+`ddns`, `del`, `dsync-api`, `imr`, `client`, `scanner`, `stats` and `ping`.
+An instance stops with `daemon stop`, as `auth` does: tdns-cli has no
+top-level `stop`.
 
 ## Agent instances
 
