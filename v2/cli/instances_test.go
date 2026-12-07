@@ -198,7 +198,9 @@ func TestWireInstanceTreesWiresAGoodEntry(t *testing.T) {
 }
 
 // The config path has to be recovered without cobra's flag parsing, because
-// this runs before Find(). Both spellings, and a sane fallback.
+// this runs before Find(). Both spellings, and a sane fallback. And the same
+// answer pflag gives: last --config wins, the value after "--config" is taken
+// whatever it looks like, and "--" ends the flags.
 func TestConfigPathFromArgs(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
@@ -209,6 +211,11 @@ func TestConfigPathFromArgs(t *testing.T) {
 		{[]string{"auth", "zone", "list"}, "/etc/tdns/tdns-cli.yaml"},
 		{[]string{"--config"}, "/etc/tdns/tdns-cli.yaml"}, // dangling: fall back, don't panic
 		{nil, "/etc/tdns/tdns-cli.yaml"},
+		{[]string{"--config", "/tmp/a.yaml", "--config", "/tmp/b.yaml", "auth2", "ping"}, "/tmp/b.yaml"},
+		{[]string{"--config=/tmp/a.yaml", "auth2", "--config", "/tmp/b.yaml"}, "/tmp/b.yaml"},
+		{[]string{"--config", "/tmp/a.yaml", "--config=/tmp/b.yaml"}, "/tmp/b.yaml"},
+		{[]string{"--config", "/tmp/a.yaml", "--", "--config", "/tmp/b.yaml"}, "/tmp/a.yaml"},
+		{[]string{"--config", "--", "--config=/tmp/b.yaml"}, "/tmp/b.yaml"}, // "--" is the value here
 	} {
 		if got := ConfigPathFromArgs(tc.args); got != tc.want {
 			t.Errorf("ConfigPathFromArgs(%v) = %q, want %q", tc.args, got, tc.want)
