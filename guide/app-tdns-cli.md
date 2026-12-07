@@ -90,9 +90,9 @@ every command takes `-h`, which describes the binary you run. The
 [CLI reference](../reference/cli/) is generated from that help
 (`make -C cmdv2/cli docs`) and can lag behind it.
 
-## tdns-cli-legacy
+## tdns-oldcli
 
 The previous tdns-cli, which knows one instance of each daemon, ships in the
-same package as `tdns-cli-legacy` for a while. It reads the same CLI config
+same package as `tdns-oldcli` for a while. It reads the same CLI config
 and has the same daemon commands, but no instances, no `config` and `client`
 commands and no `--tcp`. It goes once nothing needs it.

@@ -20,8 +20,10 @@ var errorTimeout string
 var showfile, shownotify, showprimary bool
 
 // NewStopCmd returns a fresh "stop" *cobra.Command bound to the given
-// role. Each attachment site must create its own command (root "server"
-// default in tdns-cli; signer / combiner / agent in mpcli).
+// role. Each attachment site must create its own command. Its users now:
+// tdns-oldcli ("auth stop") and tdns-mp's mpcli (signer, combiner, agent,
+// auditor). tdns-cli has none: "daemon stop" (NewDaemonCmd) sends the same
+// command and also handles a daemon that is not running.
 func NewStopCmd(role string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "stop",

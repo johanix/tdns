@@ -22,8 +22,8 @@ var LocalConfig string
 var showVersion bool // --version : print version + supported algorithms, then exit
 
 var rootCmd = &cobra.Command{
-	Use:   "tdns-cli-legacy",
-	Short: "tdns-cli-legacy is the previous tdns-cli: one instance per daemon",
+	Use:   "tdns-oldcli",
+	Short: "tdns-oldcli is the previous tdns-cli: one instance per daemon",
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		// --version is answered before any config/API setup: it reports what
 		// this binary knows, in-process, and exits.

@@ -119,7 +119,7 @@ suite_pins() {
 	o=$(out P6-same); ncli_remote cert config list > "$o" 2>&1
 	grep -q 'pin the same key' "$o" && echo "INFO config list also warns for two entries of ONE daemon (key + certificate), see $o" | tee -a "$RES"
 
-	# P7 (tdns-cli-legacy with tdns-cli's CLI config) is in the simple
+	# P7 (tdns-oldcli with tdns-cli's CLI config) is in the simple
 	# suite: this one needs the key, which tdns-cli no longer has.
 
 	newcli && routing

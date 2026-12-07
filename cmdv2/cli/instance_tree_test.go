@@ -39,7 +39,7 @@ func paths(root *cobra.Command) map[string]bool {
 //
 // This exists because the alternative is a COUNT. "194 of 201 subcommands" was
 // true the day it was measured and pins nothing: a command added only to
-// cmdv2/{cli,cli-legacy}/shared_cmds.go -- which is where most of the auth tree is
+// cmdv2/{cli,oldcli}/shared_cmds.go -- which is where most of the auth tree is
 // actually wired -- lands on the canonical tree and silently misses every
 // instance, with no compile error and no failing test. An operator then finds
 // that `tdns-cli auth X` works and `tdns-cli sectdns X` does not exist.
@@ -56,6 +56,35 @@ func TestInstanceTreeMatchesCanonicalAuthTree(t *testing.T) {
 func TestInstanceTreeMatchesCanonicalAgentTree(t *testing.T) {
 	assertTreeParity(t, "agent", "cli.NewAgentTree",
 		paths(cli.AgentCmd), paths(cli.NewAgentTree("sectagent", "sectagent")), nil)
+}
+
+// tdns-cli stops a daemon with "daemon stop" alone, on every daemon tree,
+// canonical and instance. The top-level "stop" it had sent the same command;
+// "daemon stop" also says when the daemon is not running. tdns-oldcli keeps
+// its "auth stop".
+func TestNoTopLevelStop(t *testing.T) {
+	trees := []struct {
+		name string
+		tree *cobra.Command
+	}{
+		{"auth", cli.AuthCmd},
+		{"agent", cli.AgentCmd},
+		{"imr", cli.ImrCmd},
+		{"scanner", cli.ScannerCmd},
+		{"sectdns", cli.NewAuthTree("sectdns", "sectdns")},
+		{"sectagent", cli.NewAgentTree("sectagent", "sectagent")},
+		{"sectimr", cli.NewImrTree("sectimr", "sectimr")},
+	}
+	for _, tc := range trees {
+		p := paths(tc.tree)
+		if p["stop"] {
+			t.Errorf("%q has a top-level stop: tdns-cli stops a daemon with %q only",
+				tc.name, tc.name+" daemon stop")
+		}
+		if !p["daemon stop"] {
+			t.Errorf("%q has no %q", tc.name, tc.name+" daemon stop")
+		}
+	}
 }
 
 func assertTreeParity(t *testing.T, label, factory string, canonical, instance map[string]bool, absent map[string]string) {
