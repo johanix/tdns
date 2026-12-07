@@ -239,8 +239,14 @@ type instanceVerdict struct {
 	// whose instance this is, when that is a registered role the tool does
 	// not drive (notDriven): the entry is not this tool's, and nothing warns
 	// about it. A role's entry is Canonical too, with no RoleEntry, and its
-	// API client is built all the same; an instance is not wired.
+	// API client is built all the same; an instance is not wired, and its
+	// client is built when Client says so.
 	NotDriven string
+	// Client: an instance of a role the tool does not drive (NotDriven)
+	// whose API client is built, as building clients is not filtered by
+	// ToolRoles: its name is no other client's (instanceNameRefusal). It
+	// gets no command tree.
+	Client bool
 	// Rename is the name an entry with an old name must have now; such an
 	// entry is not used.
 	Rename string
@@ -326,7 +332,14 @@ func checkInstanceEntries(root *cobra.Command, entries []ApiDetails, registry ma
 			v.Canonical = true // no role: and no tree's entry
 			seen[e.Name] = true
 		case notDriven(e.Role):
-			v.NotDriven = e.Role // an instance of another tool's role
+			// An instance of another tool's role: no tree, and no
+			// warning, but its client when its name is free, as a
+			// wired instance's must be.
+			v.NotDriven = e.Role
+			if instanceNameRefusal(e, registry, clientNames, canonical, claimed) == "" {
+				v.Client = true
+				claimed[e.Name] = true
+			}
 		default:
 			v.Why = instanceRefusal(root, e, registry, clientNames, canonical, claimed)
 			if v.Why == "" {
@@ -347,6 +360,35 @@ func instanceRefusal(root *cobra.Command, e ApiDetails, registry map[string]stri
 			"apiservers entry %q: role %q has no command tree (known: %s) -- entry ignored",
 			e.Name, e.Role, knownRoleList())
 	}
+	if why := instanceNameRefusal(e, registry, clientNames, canonical, claimed); why != "" {
+		return why
+	}
+	if existing := findChild(root, e.Name); existing != nil {
+		return fmt.Sprintf(
+			"apiservers entry %q: name collides with the existing %q command -- entry ignored (choose another name)",
+			e.Name, existing.Name())
+	}
+	// show-cmds is attached AFTER instance wiring -- it walks the tree and
+	// gives every node with children its own copy, so it has to see the
+	// instance trees. That means findChild above cannot see it, and an
+	// instance called "show-cmds" would collide with a command that does
+	// not exist yet. Reserve the name explicitly.
+	//
+	// The caller is responsible for the same problem with cobra's lazily
+	// added "help" and "completion": it must call InitDefaultHelpCmd and
+	// InitDefaultCompletionCmd before this, so findChild can see them.
+	if e.Name == ShowCmdsName {
+		return fmt.Sprintf(
+			"apiservers entry %q: name is reserved -- entry ignored (choose another name)",
+			e.Name)
+	}
+	return ""
+}
+
+// instanceNameRefusal returns why an instance entry's name cannot be its
+// API client's, or "" if it can: no name, or the name of a built-in role,
+// of an instance accepted earlier, or of another entry's client.
+func instanceNameRefusal(e ApiDetails, registry map[string]string, clientNames, canonical, claimed map[string]bool) string {
 	if e.Name == "" {
 		return "apiservers entry with role but no name -- entry ignored"
 	}
@@ -376,25 +418,6 @@ func instanceRefusal(root *cobra.Command, e ApiDetails, registry map[string]stri
 			"apiservers entry %q: name is the API-client name of %s, so the two would share one client -- entry ignored (choose another name)",
 			e.Name, what)
 	}
-	if existing := findChild(root, e.Name); existing != nil {
-		return fmt.Sprintf(
-			"apiservers entry %q: name collides with the existing %q command -- entry ignored (choose another name)",
-			e.Name, existing.Name())
-	}
-	// show-cmds is attached AFTER instance wiring -- it walks the tree and
-	// gives every node with children its own copy, so it has to see the
-	// instance trees. That means findChild above cannot see it, and an
-	// instance called "show-cmds" would collide with a command that does
-	// not exist yet. Reserve the name explicitly.
-	//
-	// The caller is responsible for the same problem with cobra's lazily
-	// added "help" and "completion": it must call InitDefaultHelpCmd and
-	// InitDefaultCompletionCmd before this, so findChild can see them.
-	if e.Name == ShowCmdsName {
-		return fmt.Sprintf(
-			"apiservers entry %q: name is reserved -- entry ignored (choose another name)",
-			e.Name)
-	}
 	return ""
 }
 
@@ -410,6 +433,10 @@ func instanceRefusal(root *cobra.Command, e ApiDetails, registry map[string]stri
 func WireInstanceTrees(root *cobra.Command, entries []ApiDetails) []string {
 	var warnings []string
 	for _, v := range checkInstanceEntries(root, entries, builtinRoles()) {
+		if v.Client {
+			clientInstances[v.Entry.Name] = v.Entry // no tree, a client
+			continue
+		}
 		if v.Canonical || v.NotDriven != "" {
 			continue // reached through its built-in tree, no tree, or not this tool's
 		}
@@ -441,10 +468,17 @@ func WireInstanceTrees(root *cobra.Command, entries []ApiDetails) []string {
 // entries InitApiClients builds clients for.
 var wiredInstances = map[string]ApiDetails{}
 
+// clientInstances holds the instance entries of roles the tool does not
+// drive that WireInstanceTrees accepted for a client only (Client), by
+// name: no command tree reaches them, but building clients is not filtered
+// by ToolRoles (ApiClientByName reaches them).
+var clientInstances = map[string]ApiDetails{}
+
 // clientEntries returns the entries to build API clients for: every entry
 // that is not an instance (a role's entry, or one with no role:), and each
-// instance entry the wiring gave a command tree, once. An entry with an old
-// name gets none: commands that need it say to rename it.
+// instance entry the wiring gave a command tree or accepted for a client
+// only (clientInstances), once. An entry with an old name gets none:
+// commands that need it say to rename it.
 //
 // tdns.Globals.ApiClients is keyed by entry name, so a client built for an
 // instance the wiring refused can replace the one the name already stands
@@ -471,7 +505,11 @@ func clientEntries(entries []ApiDetails) []ApiDetails {
 			}
 			continue
 		}
-		if w, ok := wiredInstances[e.Name]; ok && !taken[e.Name] && reflect.DeepEqual(w, e) {
+		w, ok := wiredInstances[e.Name]
+		if !ok {
+			w, ok = clientInstances[e.Name]
+		}
+		if ok && !taken[e.Name] && reflect.DeepEqual(w, e) {
 			taken[e.Name] = true
 			out = append(out, e)
 		}

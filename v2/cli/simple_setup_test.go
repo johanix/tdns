@@ -528,6 +528,15 @@ func TestStaleLocalAddressUsesTheSocket(t *testing.T) {
 	if got, note := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8084/api/v1"}); got != sock || note != "" {
 		t.Errorf("its own address: %q, note %q", got, note)
 	}
+	// An entry of a role the tool does not drive: the warning, without a
+	// fix that config update would refuse.
+	withCleanRoleDaemons(t)
+	ToolRoles = []string{"auth", "agent"}
+	got, note = usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"})
+	if got != sock || !strings.Contains(note, "127.0.0.1:8075 is not one") || strings.Contains(note, "config update") || strings.Contains(note, "fixes") {
+		t.Errorf("stale local address, imr not driven: %q, note %q", got, note)
+	}
+	ToolRoles = nil
 	if got, _ := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://192.0.2.1:8084/api/v1"}); got != "" {
 		t.Errorf("another host's address used this host's socket %q", got)
 	}

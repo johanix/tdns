@@ -89,6 +89,8 @@ type replacedDaemon struct{ role, name string }
 // place do not have: "agent", tdns's agent, once tdns-mp registers its own.
 // Detection refuses such a daemon by name: a tdns-agent is not tdns-mp's
 // agent, and a guess or a --role suggestion would file it under that role.
+// An explicit --role is the operator's word, and replaces the detection
+// with its refusals (ReadDaemonApi).
 var replacedWords = map[string]replacedDaemon{}
 
 // daemonName is a daemon as messages name it: the base name of its config
