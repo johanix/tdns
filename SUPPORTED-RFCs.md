@@ -101,7 +101,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 9567 - DNS Error Reporting
 **Status**: ✅ Fully Supported  
-**Implementation**: `tdns/v2/edns0/edns0_er.go`, `tdns/v2/do53.go`, `tdns-apps/cmd/reporter`  
+**Implementation**: `tdns/v2/edns0/edns0_er.go`, `tdns/v2/defaultqueryhandlers.go`, `tdns-apps/cmd/reporter`  
 **Notes**: 
 - **EDNS(0) ER Option (Option Code 18)**: Full support for adding and extracting the Error Reporting option
   - Implemented in `tdns/v2/edns0/edns0_er.go`
@@ -111,8 +111,8 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
   - Implemented in `ErrorChannelReporter()` function
   - tdns-reporter can act as a monitoring agent
 - **Integration**: 
-  - ER option extraction in `ExtractEDNS0Options()`
-  - Error channel query handling in `createAuthDnsHandler()` for reporter app type
+  - ER option extraction in `ExtractFlagsAndEDNS0Options()`
+  - Error channel query handling in `DefaultQueryHandler()` for reporter app type
 
 ---
 
@@ -120,7 +120,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 9859 - Generalized NOTIFY (DSYNC)
 **Status**: ✅ Supported  
-**Implementation**: `tdns/v2/core/rr_dsync.go` (the record); `tdns/v2/ops_dsync.go` (publication); `tdns/v2/dsync_lookup.go` (discovery)  
+**Implementation**: `tdns/v2/core/rr_dsync.go` (the record); `tdns/v2/ops_dsync.go` (publication); `tdns/v2/imr/dsync_lookup.go` (discovery)  
 **Notes**: 
 - **The record:** the RRtype field is a mnemonic or `TYPEnnn`, the scheme a mnemonic or any number 0–255, the port 0–65535. Rdata that ends before the target is refused.
 - **Selection:** a record with the null scheme 0, port 0 or the root as its target is never used.
