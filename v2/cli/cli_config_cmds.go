@@ -211,7 +211,7 @@ func configAddIntro() string {
 	}
 	intro := "Reads the config of a daemon " + ToolName + " drives (" + orList(roles) + ") and adds one apiservers: entry for that daemon to the CLI config. Run it as root on the daemon's host: it asks the daemon over its local admin socket."
 	how := "The daemon type comes from service.name"
-	if slices.Contains(roles, "imr") {
+	if slices.Contains(roles, "imr") && replacedImr() == nil {
 		how += " (or, for tdns-imr, from having an imrengine: block and no service: block)"
 	}
 	how += ", and failing that from the file name; --role overrides it. An entry's name is the command word that reaches it."

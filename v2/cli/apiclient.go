@@ -330,17 +330,19 @@ func missingEntry(role, clientKey string) error {
 	if apiConfig != nil && apiConfig.File != "" {
 		cfg = apiConfig.File
 	}
+	// Before the rename: config update refuses an entry of a role the tool
+	// does not drive, the --rename too.
+	daemon := effectiveRole(role)
+	if notDriven(daemon) {
+		return fmt.Errorf("the CLI config %s has no entry\nnamed %q, and %s does not drive %s\n(it drives %s)",
+			cfg, clientKey, ToolName, daemon, toolRoleList())
+	}
 	for _, e := range allEntries {
 		if renamedTo(e) == clientKey {
 			return clientRefusal{entry: clientKey,
 				why: fmt.Sprintf("the CLI config %s names it %q, the old\nname; an entry's name is now its command word", cfg, e.Name),
 				fix: cliFor(cfg) + " config update " + shellQuote(e.Name) + " --rename " + shellQuote(clientKey)}
 		}
-	}
-	daemon := effectiveRole(role)
-	if notDriven(daemon) {
-		return fmt.Errorf("the CLI config %s has no entry\nnamed %q, and %s does not drive %s\n(it drives %s)",
-			cfg, clientKey, ToolName, daemon, toolRoleList())
 	}
 	daemonCfg, err := defaultDaemonConfig(daemon)
 	if err != nil {
@@ -458,8 +460,12 @@ func cliForThisRun() string {
 // without config-file: needs the daemon config named: the one it most
 // likely is (likelyDaemonConfig), so that the command runs as printed. When
 // there is none to name, as e's role has no daemon record, that is the
-// error: no command is printed.
+// error: no command is printed. An entry of a role the tool does not drive
+// has none either: config update refuses it.
 func updateFix(e ApiDetails, flag string) (string, error) {
+	if role := entryRole(e); notDriven(role) {
+		return "", fmt.Errorf("%s does not drive %s", ToolName, role)
+	}
 	fix := cliForThisRun() + " config update " + shellQuote(e.Name) + " " + flag
 	if e.ConfigFile == "" {
 		daemonCfg, err := likelyDaemonConfig(e)
@@ -473,7 +479,8 @@ func updateFix(e ApiDetails, flag string) (string, error) {
 
 // updateRefusal refuses entry e for why, with the config update (flag) that
 // fixes it (updateFix). When there is no such command, as e's role has no
-// daemon record, the refusal says so instead of printing a fix.
+// daemon record or is not the tool's, the refusal says so instead of
+// printing a fix.
 func updateRefusal(e ApiDetails, why, flag string) clientRefusal {
 	fix, err := updateFix(e, flag)
 	if err != nil {
@@ -601,12 +608,15 @@ func usableDaemonSocket(e ApiDetails) (sock, note string) {
 			return "", ""
 		}
 		if !servesAddress(listen, hp) {
-			lead := fmt.Sprintf("%s: its address %s is not one %s lists (%s), so the local admin socket is used. This fixes the entry:",
+			lead := fmt.Sprintf("%s: its address %s is not one %s lists (%s), so the local admin socket is used.",
 				e.Name, hp, e.ConfigFile, strings.Join(listen, ", "))
 			// e names its config (socketCandidate): the fix needs no
-			// daemon record, and has no error.
+			// daemon record. An entry of a role the tool does not
+			// drive has none (updateFix): the warning without it.
 			if fix, err := updateFix(e, "--repin"); err == nil {
-				stale = strings.Join(wrapText(lead, 63), "\n") + "\n" + commandLines(fix, 3)
+				stale = strings.Join(wrapText(lead+" This fixes the entry:", 63), "\n") + "\n" + commandLines(fix, 3)
+			} else {
+				stale = strings.Join(wrapText(lead, 63), "\n")
 			}
 		}
 	}
@@ -777,13 +787,19 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 			return nil, "", tcpRefusal(e, pinRefusal(e, "its entry has no pin of the daemon's certificate,\nso the daemon cannot be verified"))
 		}
 		o.Pins = e.Pins
-		fix, err := updateFix(e, "--repin")
-		if err != nil {
-			// The fix a changed pin names guesses the daemon config
-			// from the role's record, which it does not have.
-			return nil, "", clientRefusal{entry: e.Name, why: err.Error()}
+		// An entry of a role the tool does not drive gets its client
+		// all the same (ToolRoles), with no fix for a changed pin:
+		// config update refuses it, and its record is not needed.
+		if !notDriven(entryRole(e)) {
+			fix, err := updateFix(e, "--repin")
+			if err != nil {
+				// The fix a changed pin names guesses the daemon
+				// config from the role's record, which it does not
+				// have.
+				return nil, "", clientRefusal{entry: e.Name, why: err.Error()}
+			}
+			o.PinFix = fix
 		}
-		o.PinFix = fix
 		cert, err := loadClientCert(cc)
 		if err != nil {
 			return nil, "", tcpRefusal(e, clientRefusal{entry: e.Name, why: err.Error(), fix: cliForThisRun() + " client init"})

@@ -52,8 +52,11 @@ type DaemonApi struct {
 // to start with that include, but that is the daemon's complaint to make, and
 // the apiserver: block is very rarely in an include.
 //
-// roleOverride, when non-empty, replaces the detection (and skips the check
-// that refuses tdns-mp daemons).
+// roleOverride, when non-empty, replaces the detection, and with it every
+// refusal the detection makes: of a tdns-mp daemon, of a daemon the tool
+// does not drive, and of one whose record another replaced. It is the
+// operator's word (config add --role), and a config's words are evidence,
+// not proof: a tdns-mpagent config can say service.name TDNS-AGENT.
 func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -212,7 +215,8 @@ func readDaemonConfig(abs string) (*viper.Viper, error) {
 //     a tdns-mp daemon's TDNS-MPSIGNER). The digits some operators append,
 //     TDNS-AUTH2, are ignored.
 //  2. No service: block at all but an imrengine: block: that is tdns-imr,
-//     whose config has no service: section.
+//     whose config has no service: section. The imr role's only while its
+//     record is tdns's (replacedImr).
 //  3. The file name (tdns-auth2.yaml, sec-tdns-auth.yaml).
 //
 // Words are matched whole, so TDNS-MPAGENT is not an agent unless a role's
@@ -259,13 +263,24 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 	}
 	// A daemon whose record was replaced (tdns's agent, in a tool with its
 	// own) is refused by name, not left to --role: it is not the role's.
-	replaced := func(what, s string, d replacedDaemon) (string, string, error) {
-		why := "it drives " + list
+	replacedWhy := func(d replacedDaemon) string {
 		if cur, err := roleDaemon(d.role); err == nil && slices.Contains(driven, d.role) {
-			why = "its " + d.role + " is " + daemonName(cur.DefaultConfig)
+			return "its " + d.role + " is " + daemonName(cur.DefaultConfig)
 		}
-		return "", "", fmt.Errorf("%s: %s %q\nnames %s, which %s does not drive\n(%s)", path, what, s, d.name, ToolName, why)
+		return "it drives " + list
 	}
+	replaced := func(what, s string, d replacedDaemon) (string, string, error) {
+		return "", "", fmt.Errorf("%s: %s %q\nnames %s, which %s does not drive\n(%s)", path, what, s, d.name, ToolName, replacedWhy(d))
+	}
+	notImr := func(why string) (string, string, error) {
+		return "", "", fmt.Errorf("%s is a tdns-imr config (an imrengine: block,\nno service: block), which %s does not drive\n(%s)", path, ToolName, why)
+	}
+	// The shape of a tdns-imr config (an imrengine: block and no service:
+	// block) is tdns-imr's, and decides imr only while the imr record is
+	// tdns's own. Once a downstream record replaces it, a config of that
+	// shape is the imr role's only when its file name says so (the
+	// replacement's words); else it is tdns-imr, refused by name.
+	imrShape, imrGone := !hasService && hasImrEngine, replacedImr()
 	// mpWord only in a tool that drives no tdns-mp daemon: one that does
 	// knows them by their records.
 	mp := func(s string) string {
@@ -280,13 +295,16 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 	}
 	// A deciding name that names two roles (west-agent-auth) is no evidence
 	// for either: the first word is not better evidence than the second.
+	// That holds when the tool drives only one of them too, so a name is
+	// checked against every role's record before the tool's are picked.
 	ambiguous := func(what, s string, roles []string) (string, string, error) {
 		return "", "", fmt.Errorf("%s %q names more than one daemon type (%s); use --role %s",
 			what, s, strings.Join(roles, ", "), choice)
 	}
 	nameRoles, fileRoles := rolesFromWords(serviceName, driven), rolesFromWords(base, driven)
-	if len(nameRoles) > 1 {
-		return ambiguous("service.name", serviceName, nameRoles)
+	nameAll, fileAll := rolesFromWords(serviceName, roleDaemonOrder), rolesFromWords(base, roleDaemonOrder)
+	if len(nameAll) > 1 {
+		return ambiguous("service.name", serviceName, nameAll)
 	}
 	fileMp := mp(base)
 	switch {
@@ -303,24 +321,36 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 		return notDriven("service.name", serviceName, rolesFromWords(serviceName, others)[0])
 	case replacedIn(serviceName) != nil:
 		return replaced("service.name", serviceName, *replacedIn(serviceName))
-	case !hasService && hasImrEngine && slices.Contains(driven, "imr"):
+	case imrShape && imrGone == nil && slices.Contains(driven, "imr"):
 		return "imr", "", nil
-	case !hasService && hasImrEngine:
-		return "", "", fmt.Errorf("%s is a tdns-imr config (an imrengine: block,\nno service: block), which %s does not drive\n(it drives %s)", path, ToolName, list)
+	case imrShape && imrGone == nil:
+		return notImr("it drives " + list)
 	case fileMp != "":
 		return refuseMp(fileMp)
-	case len(fileRoles) > 1:
-		return ambiguous("the file name", filepath.Base(path), fileRoles)
+	case len(fileAll) > 1:
+		return ambiguous("the file name", filepath.Base(path), fileAll)
 	case len(fileRoles) == 1:
 		return fileRoles[0], "", nil
 	case len(rolesFromWords(base, others)) > 0:
 		return notDriven("the file name", filepath.Base(path), rolesFromWords(base, others)[0])
 	case replacedIn(base) != nil:
 		return replaced("the file name", filepath.Base(path), *replacedIn(base))
+	case imrShape:
+		return notImr(replacedWhy(*imrGone))
 	}
 	return "", "", fmt.Errorf(
 		"cannot tell which daemon %s is for (service.name %q, file name %q); use --role %s",
 		path, serviceName, filepath.Base(path), choice)
+}
+
+// replacedImr is tdns-imr when a downstream record for imr replaced tdns's
+// (replacedWords), else nil: then the shape of a tdns-imr config (an
+// imrengine: block, no service: block) no longer names the imr role.
+func replacedImr() *replacedDaemon {
+	if d, ok := replacedWords["imr"]; ok && d.role == "imr" {
+		return &d
+	}
+	return nil
 }
 
 // replacedIn is the replaced daemon (replacedWords) a whole word of s names,
