@@ -813,6 +813,27 @@ func glueUpdate(t *testing.T, adds ...string) []dns.RR {
 	return m.Ns
 }
 
+// glueSwapUpdate is the child's UPDATE deleting one address of ns1.child.example.
+// and adding another, each as the one record.
+func glueSwapUpdate(t *testing.T, del, add string) []dns.RR {
+	t.Helper()
+	m := new(dns.Msg)
+	m.SetUpdate("example.")
+	m.Remove([]dns.RR{mustRR(t, del)})
+	m.Insert([]dns.RR{mustRR(t, add)})
+	return m.Ns
+}
+
+// nsWithGlueReplacedUpdate is the child's UPDATE adding ns1.child.example. to
+// the delegation and replacing its glue with glue1New.
+func nsWithGlueReplacedUpdate(t *testing.T, glueNew string) []dns.RR {
+	t.Helper()
+	m := new(dns.Msg)
+	m.SetUpdate("example.")
+	m.Insert([]dns.RR{readbackNS(t, "ns1.child.example.")})
+	return append(m.Ns, glueUpdate(t, glueNew)...)
+}
+
 // Glue sits in the additional section of a referral, and a parent may leave it
 // out, or serve it for a nameserver that is no longer in the NS set and not show
 // it. What the referral shows is there; what it does not show may be. The NS
@@ -851,8 +872,16 @@ func TestReadBackOfGlueIsOnlyWhatTheReferralShows(t *testing.T) {
 			startReferring(t, []string{"ns1.child.example."}, glue1), glueUpdate(t), false, false},
 		{"glue replaced, the parent shows the old address",
 			startReferring(t, []string{"ns1.child.example."}, glue1), glueUpdate(t, glue1New), false, false},
-		{"glue replaced, the parent shows the new address",
-			startReferring(t, []string{"ns1.child.example."}, glue1New), glueUpdate(t, glue1New), true, false},
+		// The parent may hold the old address as well and show only one of them, so
+		// the new address being shown does not say the old one is gone.
+		{"glue replaced, only the new address shown, the old may be served too",
+			startReferring(t, []string{"ns1.child.example."}, glue1New), glueUpdate(t, glue1New), false, true},
+		{"one glue address swapped for another, only the new one shown",
+			startReferring(t, []string{"ns1.child.example."}, glue1New), glueSwapUpdate(t, glue1, glue1New), false, true},
+		{"one glue address swapped for another, the old one shown",
+			startReferring(t, []string{"ns1.child.example."}, glue1), glueSwapUpdate(t, glue1, glue1New), false, false},
+		{"an NS added with its glue replaced, the NS shown, glue not shown",
+			startReferring(t, []string{"ns1.child.example."}), nsWithGlueReplacedUpdate(t, glue1New), true, false},
 		{"glue added to an NS the parent shows, glue not shown",
 			startReferring(t, []string{"ns1.child.example."}), addNSAndGlue.Ns, true, false},
 		{"glue added alone, not shown, cannot be confirmed",

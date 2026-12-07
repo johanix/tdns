@@ -88,9 +88,9 @@ func (zd *ZoneData) parentServesUpdate(ctx context.Context, update []dns.RR) (ap
 	// that the parent's answer says it was applied. An answer that is not
 	// complete (readBackQuery) shows what the parent serves and nothing about
 	// what it does not: a record in it is there, and one missing from it may
-	// still be served. Such an answer can refute an UPDATE, or confirm an add. It
-	// cannot confirm a delete, and an UPDATE it alone could confirm is not
-	// confirmed.
+	// still be served. Such an answer can refute an UPDATE, and confirm an add that
+	// removes nothing from the RRset. It cannot confirm a delete, or an add that
+	// comes with one, and an UPDATE it alone could confirm is not confirmed.
 	decided := false
 	for _, key := range order {
 		w := want[key]
@@ -114,10 +114,17 @@ func (zd *ZoneData) parentServesUpdate(ctx context.Context, update []dns.RR) (ap
 				}
 			}
 		}
+		removes := w.replaces || len(w.deletes) > 0
 		for _, rr := range w.adds {
 			switch {
 			case recordIn(rrs, rr):
-				decided = true
+				// An add shown is there. It says nothing about the records the same
+				// UPDATE removes from this RRset, which an incomplete answer may not
+				// show: a parent that applied nothing can show only the records the
+				// UPDATE keeps.
+				if complete || !removes {
+					decided = true
+				}
 			case complete:
 				return false, fmt.Sprintf("%s %s: the parent does not serve the added record", key.name, typ), nil
 			}
