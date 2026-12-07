@@ -86,7 +86,7 @@ invocation:
     tdns-cli sectdns zone list
 
 The previous tdns-cli, which knows one instance of each
-daemon, ships beside it as `tdns-cli-legacy` for a while.
+daemon, ships beside it as `tdns-oldcli` for a while.
 It reads the same config file.
 
 [Full documentation](app-tdns-cli.md), and

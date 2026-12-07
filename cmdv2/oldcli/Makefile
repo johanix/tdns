@@ -1,4 +1,4 @@
-PROG:=tdns-cli-legacy
+PROG:=tdns-oldcli
 
 # CGO for the same reason tdns-cli needs it: sqlite, for the --offline
 # keystore commands.
@@ -16,7 +16,7 @@ include ../../utils/Makefile.common
 install:
 	install -s -b -c ${PROG} /usr/local/bin/
 
-# No "pkg" target here on purpose: tdns-cli-legacy ships inside the tdns-cli
+# No "pkg" target here on purpose: tdns-oldcli ships inside the tdns-cli
 # package, whose recipe (in ../../utils/Makefile.common) builds and installs
 # this directory before packing.
 

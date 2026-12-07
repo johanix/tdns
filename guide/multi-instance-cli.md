@@ -391,8 +391,9 @@ Two subtrees are deliberately absent from an instance:
 
 Everything else `tdns-cli auth` offers is available on an instance, including
 `zone`, `keystore`, `truststore`, `config`, `daemon`, `db`, `debug`, `catalog`,
-`ddns`, `del`, `dsync-api`, `imr`, `client`, `scanner`, `stats`, `ping` and
-`stop`.
+`ddns`, `del`, `dsync-api`, `imr`, `client`, `scanner`, `stats` and `ping`.
+An instance stops with `daemon stop`, as `auth` does: tdns-cli has no
+top-level `stop`.
 
 ## Agent instances
 
@@ -586,8 +587,8 @@ tdns-cli drives no tdns-mp daemon, so it still refuses one by name.
 ### From the previous tdns-cli
 
 The previous `tdns-cli`, which knew one instance of each daemon, ships in the
-same package as `tdns-cli-legacy` for a while (from source: `make -C
-cmdv2/cli-legacy install`). It reads the same CLI config and has the same
+same package as `tdns-oldcli` for a while (from source: `make -C
+cmdv2/oldcli install`). It reads the same CLI config and has the same
 daemon commands, but no instance command words, no `config` and `client`
 commands and no `--tcp`. It goes once nothing needs it.
 
@@ -623,7 +624,9 @@ host that ran it:
    the old file if it had anything else:
 
    ```sh
-   mv /etc/tdns/tdns-cli.yaml /etc/tdns/tdns-cli.yaml.old   # if there is one
+   if [ -e /etc/tdns/tdns-cli.yaml ]; then
+       mv /etc/tdns/tdns-cli.yaml /etc/tdns/tdns-cli.yaml.old
+   fi
    mv /etc/tdns/tdns-ncli.yaml /etc/tdns/tdns-cli.yaml
    ```
 

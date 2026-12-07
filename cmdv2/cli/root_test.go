@@ -31,7 +31,7 @@ func TestRootNameIsToolName(t *testing.T) {
 }
 
 // tdns-cli reads /etc/tdns/tdns-cli.yaml when --config is not given: the
-// file tdns-cli-legacy reads too, and the one its advice leaves --config out
+// file tdns-oldcli reads too, and the one its advice leaves --config out
 // for.
 func TestDefaultCliConfigIsTdnsCli(t *testing.T) {
 	if rootCmd.Name() != "tdns-cli" {

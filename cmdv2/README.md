@@ -11,7 +11,7 @@ cd cmdv2 && make
 ```
 
 Builds `tdns-genalgs` first, then `tdns-auth`, `tdns-signer`, `tdns-cli`,
-`tdns-cli-legacy`, `tdns-agent`, `tdns-imr` and `dog`. Each app links the
+`tdns-oldcli`, `tdns-agent`, `tdns-imr` and `dog`. Each app links the
 algorithms named in its `algs.list`, on top of those every binary has (the
 classical algorithms, ED448 and ML-DSA-44); C-backed libraries are detected
 at generate time and recorded in that app's `algs-libs.mk`. The shared

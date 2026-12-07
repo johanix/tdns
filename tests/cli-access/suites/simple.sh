@@ -264,11 +264,11 @@ suite_simple() {
 		grep -q 'pong (TLS, read-write, certificate rw-client) from' "$o" && [ "$(grep -c '^RC=0$' "$o")" = 2 ] \
 			&& [ "$(rc_of "$o2")" != 0 ] && grep -q 'needs admin' "$o2"
 		judge B20c "read-write certificate: ping and zone bump work, config reload-tsig refused (needs admin)" $? "$o" "$o2"
-		# P7, from the pins suite: tdns-cli-legacy reads tdns-cli's CLI
+		# P7, from the pins suite: tdns-oldcli reads tdns-cli's CLI
 		# config, the same file and entry as B20c.
-		o=$(out P7-legacy); ncli_remote legacy s-rw auth ping > "$o" 2>&1
+		o=$(out P7-old); ncli_remote old s-rw auth ping > "$o" 2>&1
 		[ "$(rc_of "$o")" = 0 ] && grep -q 'pong (TLS, read-write, certificate rw-client) from' "$o"
-		judge P7 "tdns-cli-legacy with tdns-cli's CLI config: ping (TLS, read-write, certificate rw-client), as B20c" $? "$o"
+		judge P7 "tdns-oldcli with tdns-cli's CLI config: ping (TLS, read-write, certificate rw-client), as B20c" $? "$o"
 		cp -p "$SACC" "$RUNDIR/access-before-remote.yaml"
 		o=$(out B20-remote-edit)
 		{
@@ -484,10 +484,10 @@ suite_simple() {
 
 	daemon_stop auth
 	daemon_start auth "$SA"
-	o=$(out S12-stop); sroot auth stop > "$o"
+	o=$(out S12-stop); sroot auth daemon stop > "$o"
 	sleep 3
-	[ -z "$(pids_of auth)" ]
-	judge S12 "root: stop over the socket stops the daemon" $? "$o"
+	[ "$(rc_of "$o")" = 0 ] && grep -q 'acknowledged stop command' "$o" && [ -z "$(pids_of auth)" ]
+	judge S12 "root: daemon stop over the socket stops the daemon (\"acknowledged\")" $? "$o"
 	o2=$(out S12b-gone); ls -l /var/run/tdns/ > "$o2" 2>&1
 	[ ! -e "$SASOCK" ]
 	judge S12b "...and the socket file is gone after it" $? "$o2"

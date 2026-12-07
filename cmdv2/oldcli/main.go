@@ -13,7 +13,7 @@ import (
 	_ "github.com/johanix/tdns/v2/core" // Import for RR type registration
 )
 
-// tdns-cli-legacy is the tdns-cli from before it addressed several instances
+// tdns-oldcli is the tdns-cli from before it addressed several instances
 // of one daemon: one command tree per daemon type, and no config add or client
 // commands. It reads the same CLI config as tdns-cli (../cli) and ships in the
 // same package, as a fallback while hosts move; it goes once nothing uses it.

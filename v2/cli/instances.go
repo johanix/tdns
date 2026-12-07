@@ -21,7 +21,7 @@ import (
 )
 
 // DefaultCliConfigFile is the CLI config read when --config is not given:
-// tdns-cli's (and tdns-cli-legacy's and tdns-debug's), /etc/tdns/tdns-cli.yaml.
+// tdns-cli's (and tdns-oldcli's and tdns-debug's), /etc/tdns/tdns-cli.yaml.
 // A variable so that another CLI built on this package can name its own,
 // set in its root's init() before anything here reads it.
 var DefaultCliConfigFile = tdns.DefaultCliCfgFile

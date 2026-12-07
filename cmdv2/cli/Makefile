@@ -16,8 +16,8 @@ install:
 	install -s -b -c ${PROG} /usr/local/bin/
 
 # NetBSD binary package; rule and rationale in ../../utils/Makefile.common.
-# This one also ships dog and tdns-cli-legacy, and builds and installs ../dog
-# and ../cli-legacy to get them.
+# This one also ships dog and tdns-oldcli, and builds and installs ../dog
+# and ../oldcli to get them.
 pkg:	pkg_tdns_cli
 
 # Regenerate the generated CLI reference (reference/cli/*.md) from the live

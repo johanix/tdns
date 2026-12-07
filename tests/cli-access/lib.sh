@@ -63,7 +63,7 @@ out() { echo "$RUNDIR/$1.out"; }
 # ncli.sh prints the command's output and then "RC=<exit status>".
 rc_of() { sed -n 's/^RC=//p' "$1" | tail -1; }
 
-# Local tdns-cli (or tdns-cli-legacy) as root, or as the ordinary user.
+# Local tdns-cli (or tdns-oldcli) as root, or as the ordinary user.
 ncli_root() { sh "$SRC/ncli.sh" "$@"; }
 ncli_user() { su "$RIGUSER" -c "sh $SRC/ncli.sh $*"; }
 
