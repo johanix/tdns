@@ -221,6 +221,12 @@ findings do not fall, the PR stops and Johan is asked before the next fix.
 
 - `--daemon-config <file>` on the `client` commands and `config reload`, and
   running them without a CLI config (`cli.NoCliConfigNeeded`).
+  2026-12-07: without `--daemon-config` the `client` commands need the
+  role's entry, whose `config-file:` names the daemon. As built, a role
+  with no entry went to the role's default daemon config; now it is
+  refused with the missing-entry refusal every command that talks to a
+  daemon gives (Johan: no entry, no communication). `--daemon-config` is
+  the explicit way to a daemon the CLI config has no entry for.
 - The YAML entry editor's `config-file:` line (v2/cli/apiservers_edit.go).
 - The fake daemon in cmdv2/ncli/daemon_config_test.go, for the tests.
 

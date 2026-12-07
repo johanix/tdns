@@ -1,0 +1,649 @@
+package cli
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+
+	tdns "github.com/johanix/tdns/v2"
+)
+
+// cfgFileForRole is defaultCfgFileForRole, failing the test on an error.
+func cfgFileForRole(t *testing.T, role string) string {
+	t.Helper()
+	p, err := defaultCfgFileForRole(role)
+	if err != nil {
+		t.Fatalf("defaultCfgFileForRole(%q): %v", role, err)
+	}
+	return p
+}
+
+// withCleanRoleDaemons restores the daemon records, ToolRoles and the old
+// entry names after the test, as withCleanRoleRegistry does the roles.
+func withCleanRoleDaemons(t *testing.T) {
+	t.Helper()
+	saved, savedOrder := maps.Clone(roleDaemons), slices.Clone(roleDaemonOrder)
+	savedTool, savedOld := slices.Clone(ToolRoles), maps.Clone(oldEntryNames)
+	savedReplaced := maps.Clone(replacedWords)
+	t.Cleanup(func() {
+		roleDaemons, roleDaemonOrder = saved, savedOrder
+		ToolRoles, oldEntryNames = savedTool, savedOld
+		replacedWords = savedReplaced
+	})
+}
+
+// mpRoles are a downstream CLI's roles, as tdns-mpcli's.
+var mpRoles = []string{"signer", "combiner", "agent", "auditor"}
+
+// asDownstreamTool sets the test up as a downstream CLI does from its
+// init(): tdns-mpcli with its four roles, each with an entry named after
+// it, a daemon record (tdns-mp<role>.yaml, word mp<role>), instance trees
+// for signer and agent, and ToolRoles. Its agent replaces tdns's.
+func asDownstreamTool(t *testing.T) {
+	t.Helper()
+	withCleanRoleRegistry(t)
+	withCleanRoleDaemons(t)
+	withToolName(t, "tdns-mpcli")
+	savedCfg := DefaultCliConfigFile
+	t.Cleanup(func() { DefaultCliConfigFile = savedCfg })
+	DefaultCliConfigFile = "/etc/tdns/tdns-mpcli.yaml"
+	for _, r := range mpRoles {
+		RegisterRole(r, r)
+		RegisterRoleDaemon(r, RoleDaemon{DefaultConfig: "/etc/tdns/tdns-mp" + r + ".yaml", Words: []string{"mp" + r}})
+	}
+	RegisterInstanceRole("signer", (&downstreamFactory{}).newTree)
+	RegisterInstanceRole("agent", (&downstreamFactory{}).newTree)
+	RegisterOldEntryName("tdns-mpsigner", "signer")
+	ToolRoles = slices.Clone(mpRoles)
+}
+
+// tdns registers a daemon record for each of its roles, with today's
+// default files, in the order its advice names them.
+func TestTdnsRoleDaemons(t *testing.T) {
+	if got := toolRoles(); !slices.Equal(got, []string{"auth", "agent", "imr"}) {
+		t.Errorf("toolRoles() = %v, want auth, agent, imr", got)
+	}
+	for role, want := range map[string]string{
+		"auth": tdns.DefaultAuthCfgFile, "agent": tdns.DefaultAgentCfgFile, "imr": tdns.DefaultImrCfgFile,
+	} {
+		if got, err := defaultDaemonConfig(role); err != nil || got != want {
+			t.Errorf("defaultDaemonConfig(%q) = %q, %v; want %q", role, got, err, want)
+		}
+		if !drives(role) {
+			t.Errorf("tdns-cli does not drive %s", role)
+		}
+	}
+}
+
+// A role registered without a daemon record is an error wherever its
+// daemon is needed, naming the role and the tool: nothing falls back to
+// another daemon's config, and no fix with a guessed file is printed.
+func TestRoleWithoutRecordIsAHardError(t *testing.T) {
+	asDownstreamTool(t)
+	RegisterRole("scanner", "scanner")
+	RegisterInstanceRole("scanner", (&downstreamFactory{}).newTree)
+	ToolRoles = append(ToolRoles, "scanner")
+	isRecordError := func(what string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), `role "scanner"`) || !strings.Contains(err.Error(), "tdns-mpcli") {
+			t.Errorf("%s: err = %v, want the record error naming scanner and tdns-mpcli", what, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "tdns-auth") {
+			t.Errorf("%s names tdns-auth: %v", what, err)
+		}
+	}
+
+	_, err := defaultCfgFileForRole("scanner")
+	isRecordError("defaultCfgFileForRole", err)
+	// With no entry, the client commands' socket is GetApiClient's refusal
+	// (no entry, no communication), which here is the record error; with
+	// an entry that has no config-file:, the default config is needed.
+	saved := apiConfig
+	t.Cleanup(func() { apiConfig = saved })
+	apiConfig = &CliConf{}
+	_, err = daemonSocketClient("scanner", "")
+	isRecordError("daemonSocketClient (no entry)", err)
+	if err == nil || !strings.Contains(err.Error(), `no entry`) {
+		t.Errorf("daemonSocketClient (no entry): %v, want the missing entry", err)
+	}
+	apiConfig = &CliConf{ApiServers: []ApiDetails{{Name: "scanner"}}}
+	_, err = daemonSocketClient("scanner", "")
+	isRecordError("daemonSocketClient (entry)", err)
+	apiConfig = saved
+	isRecordError("missingEntry", missingEntry("scanner", "scanner"))
+	_, err = AddDaemonConfig(AddOptions{Role: "scanner", DaemonConfig: "/nonexistent/tdns-scanner.yaml", CliConfig: t.TempDir() + "/cli.yaml"})
+	isRecordError("config add --role scanner", err)
+	_, _, err = detectDaemonRole("TDNS-MPSIGNER", true, false, "/etc/tdns/tdns-mpsigner.yaml")
+	isRecordError("detection", err)
+
+	root := &cobra.Command{Use: "tdns-mpcli"}
+	scanner := TagRole(&cobra.Command{Use: "scanner"}, "scanner")
+	ping := &cobra.Command{Use: "ping", Run: func(*cobra.Command, []string) {}}
+	scanner.AddCommand(ping)
+	root.AddCommand(scanner)
+	if msg := MissingCliConfig(ping, DefaultCliConfigFile); !strings.Contains(msg, `role "scanner"`) || strings.Contains(msg, "config add") {
+		t.Errorf("MissingCliConfig(scanner ping) = %q, want the record error and no config add", msg)
+	}
+	rows := BuildListRows(root, []ApiDetails{{Name: "scanner"}})
+	if rows[0].Status == "ok" || !strings.Contains(rows[0].Status, `role "scanner"`) || strings.Contains(rows[0].ConfigFile, "tdns-auth") {
+		t.Errorf("config list row = %+v, want the record error", rows[0])
+	}
+	_, err = likelyDaemonConfig(ApiDetails{Name: "scanner"})
+	isRecordError("likelyDaemonConfig(scanner)", err)
+	_, err = likelyDaemonConfig(ApiDetails{Name: "scanner2", Role: "scanner"})
+	isRecordError("likelyDaemonConfig(scanner2)", err)
+
+	// The fixes printed for an entry with no config-file: give way to the
+	// record error.
+	pinned := ApiDetails{Name: "scanner", BaseURL: "https://127.0.0.1:8999/api/v1", Pins: []string{"b2xk"}}
+	r := pinRefusal(ApiDetails{Name: "scanner"}, "its entry has no pin")
+	isRecordError("pinRefusal", r)
+	if r.fix != "" || strings.Contains(r.Error(), "config update") {
+		t.Errorf("pinRefusal = %+v, want no fix", r)
+	}
+	_, _, err = buildApiClient(pinned, CliClientConf{}, "", "")
+	isRecordError("buildApiClient (pinned)", err)
+	_, _, err = buildApiClient(ApiDetails{Name: "scanner", BaseURL: "http://127.0.0.1:8999/api/v1"}, CliClientConf{}, "", "")
+	isRecordError("buildApiClient (http)", err)
+	_, _, err = entryFix(DefaultCliConfigFile, pinned)
+	isRecordError("entryFix", err)
+	err = updateUsage(DefaultCliConfigFile, []ApiDetails{pinned}, "lead")
+	isRecordError("updateUsage", err)
+	if err != nil && strings.Contains(err.Error(), "config update") {
+		t.Errorf("updateUsage prints a fix: %v", err)
+	}
+	var sb strings.Builder
+	if n := CheckCliConfig(&sb, root, DefaultCliConfigFile, []ApiDetails{pinned}, nil); n != 1 ||
+		!strings.Contains(sb.String(), `scanner: tdns-mpcli has no daemon record for role "scanner"`) {
+		t.Errorf("config check: %d problems:\n%s", n, sb.String())
+	}
+
+	// With the record the role works.
+	RegisterRoleDaemon("scanner", RoleDaemon{DefaultConfig: tdns.DefaultScannerCfgFile})
+	if got := cfgFileForRole(t, "scanner"); got != tdns.DefaultScannerCfgFile {
+		t.Errorf("scanner's config = %q", got)
+	}
+}
+
+// A downstream record for an existing role replaces tdns's: the agent of
+// tdns-mpcli is tdns-mpagent, found by its own words and default file, and
+// a tdns-agent is not filed under it. Roles the tool does not drive (tdns's
+// auth and imr) are refused by name; the mp daemons it drives are not
+// refused by the static tdns-mp list.
+func TestDownstreamRecordReplacesAgent(t *testing.T) {
+	asDownstreamTool(t)
+	if got := cfgFileForRole(t, "agent"); got != "/etc/tdns/tdns-mpagent.yaml" {
+		t.Errorf("agent's config = %q, want tdns-mpagent.yaml", got)
+	}
+	if i := slices.Index(roleDaemonOrder, "agent"); i != 1 {
+		t.Errorf("the replaced agent moved to %d in %v", i, roleDaemonOrder)
+	}
+	for _, tc := range []struct {
+		name, service string
+		hasService    bool
+		hasImr        bool
+		path          string
+		want, errIn   string
+	}{
+		{name: "mpagent by service.name", service: "TDNS-MPAGENT", hasService: true, path: "/etc/tdns/tdns-mpagent.yaml", want: "agent"},
+		{name: "mpsigner by file name", path: "/etc/tdns/tdns-mpsigner2.yaml", want: "signer"},
+		{name: "tdns-agent refused by name", service: "TDNS-AGENT", hasService: true, path: "/etc/tdns/x.yaml", errIn: "names tdns-agent, which tdns-mpcli does not drive\n(its agent is tdns-mpagent)"},
+		{name: "tdns-agent file refused by name", path: "/etc/tdns/tdns-agent2.yaml", errIn: "names tdns-agent, which tdns-mpcli does not drive"},
+		{name: "tdns-auth refused by name", service: "TDNS-AUTH", hasService: true, path: "/etc/tdns/tdns-auth.yaml", errIn: "names the auth daemon, which tdns-mpcli does not drive\n(it drives signer, combiner, agent, auditor)"},
+		{name: "tdns-auth file refused by name", path: "/etc/tdns/tdns-auth2.yaml", errIn: "names the auth daemon, which tdns-mpcli does not drive"},
+		{name: "tdns-imr refused", hasImr: true, path: "/etc/tdns/x.yaml", errIn: "tdns-imr config (an imrengine: block,\nno service: block), which tdns-mpcli does not drive"},
+		{name: "two mp roles", service: "MPSIGNER-MPCOMBINER", hasService: true, path: "/etc/tdns/x.yaml", errIn: "more than one daemon type (signer, combiner)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, err := detectDaemonRole(tc.service, tc.hasService, tc.hasImr, tc.path)
+			if tc.errIn != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.errIn) {
+					t.Fatalf("role %q, err = %v; want one with %q", got, err, tc.errIn)
+				}
+				if strings.Contains(err.Error(), "--role") && strings.Contains(err.Error(), "agent") && strings.Contains(tc.name, "tdns-agent") {
+					t.Errorf("a tdns-agent is offered --role: %v", err)
+				}
+				// Past the line that names the file, at most 72 columns.
+				for _, l := range strings.Split(err.Error(), "\n")[1:] {
+					if len(l) > 72 {
+						t.Errorf("a line of %d columns: %q", len(l), l)
+					}
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Errorf("role = %q, err = %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// tdns-cli, which drives no tdns-mp daemon, still refuses one by name, and
+// the refusal lists the roles it drives.
+func TestToolCliStillRefusesMpDaemons(t *testing.T) {
+	for _, tc := range []struct{ service, path string }{
+		{"TDNS-MPSIGNER", "/etc/tdns/tdns-mpsigner.yaml"},
+		{"", "/etc/tdns/tdns-mpsigner.yaml"},
+		{"TDNS-MP-AGENT", "/etc/tdns/x.yaml"},
+	} {
+		_, _, err := detectDaemonRole(tc.service, tc.service != "", false, tc.path)
+		if err == nil || !strings.Contains(err.Error(), "looks like a tdns-mp daemon") ||
+			!strings.Contains(err.Error(), ToolName+" drives auth, agent, imr only") {
+			t.Errorf("%s %s: err = %v, want the tdns-mp refusal listing auth, agent, imr", tc.service, tc.path, err)
+		}
+	}
+}
+
+// ToolRoles filters what config add takes, the entry checks and the role
+// lists in refusals; the API clients are built for every entry as before.
+func TestToolRolesFilter(t *testing.T) {
+	asDownstreamTool(t)
+	if _, err := AddDaemonConfig(AddOptions{Role: "imr", DaemonConfig: "/nonexistent.yaml"}); err == nil ||
+		!strings.Contains(err.Error(), "--role must be one of signer, combiner, agent, auditor") {
+		t.Errorf("config add --role imr: %v", err)
+	}
+	if got := knownRoleList(); got != "agent, signer" {
+		t.Errorf("knownRoleList() = %q, want the driven roles with instance trees", got)
+	}
+
+	root := &cobra.Command{Use: "tdns-mpcli"}
+	for _, r := range mpRoles {
+		root.AddCommand(TagRole(&cobra.Command{Use: r}, r))
+	}
+	entries := []ApiDetails{
+		{Name: "auth", BaseURL: "http://127.0.0.1:8989/api/v1"}, // tdns's role: not this tool's
+		{Name: "tdns-auth"}, // its old name: not this tool's either
+		{Name: "imr2", Role: "imr", ConfigFile: "/etc/tdns/tdns-imr2.yaml"},
+		{Name: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner.yaml"},
+		{Name: "signer2", Role: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner2.yaml"},
+		{Name: "tdns-mpsigner"},
+	}
+	v := checkInstanceEntries(root, entries, builtinRoles())
+	if v[0].NotDriven != "auth" || v[0].RoleEntry != "" || !v[0].Canonical {
+		t.Errorf("auth: %+v, want an entry of a role not driven", v[0])
+	}
+	if v[1].NotDriven != "auth" || v[1].Rename != "" {
+		t.Errorf("tdns-auth: %+v, want an entry of a role not driven, not a rename", v[1])
+	}
+	if v[2].Wire || v[2].NotDriven != "imr" || v[2].Why != "" {
+		t.Errorf("imr2: %+v, want an instance of a role not driven, with no warning", v[2])
+	}
+	if v[3].RoleEntry != "signer" || !v[4].Wire || v[5].Rename != "signer" {
+		t.Errorf("signer, signer2, tdns-mpsigner: %+v %+v %+v", v[3], v[4], v[5])
+	}
+
+	rows := BuildListRows(root, entries)
+	if rows[0].Status != "ignored: tdns-mpcli does not drive auth" || rows[0].Command != "-" {
+		t.Errorf("config list auth row = %+v", rows[0])
+	}
+	if rows[2].Status != "ignored: tdns-mpcli does not drive imr" || rows[2].Kind != "instance of imr" {
+		t.Errorf("config list imr2 row = %+v", rows[2])
+	}
+	if rows[3].Status != "ok" || rows[3].ConfigFile != "/etc/tdns/tdns-mpsigner.yaml" {
+		t.Errorf("config list signer row = %+v", rows[3])
+	}
+	if got := BuildListRows(root, []ApiDetails{{Name: "combiner"}}); got[0].ConfigFile != "/etc/tdns/tdns-mpcombiner.yaml (default)" {
+		t.Errorf("combiner's default = %q, want its record's", got[0].ConfigFile)
+	}
+
+	var sb strings.Builder
+	n := CheckCliConfig(&sb, root, "/etc/tdns/tdns-mpcli.yaml", entries, nil)
+	out := sb.String()
+	// The old signer name is a problem; auth and imr2 are notes, as
+	// another tool's entries, and auth's plain http is not this tool's to
+	// judge.
+	if n != 1 || strings.Contains(out, "plain http") ||
+		!strings.Contains(out, "auth is an entry for auth, which tdns-mpcli does not drive") ||
+		!strings.Contains(out, "imr2 is an entry for imr, which tdns-mpcli does not drive") {
+		t.Errorf("config check: %d problems:\n%s", n, out)
+	}
+	// The wiring warns about neither.
+	if w := WireInstanceTrees(root, entries[2:3]); len(w) != 0 {
+		t.Errorf("wiring imr2 warns: %v", w)
+	}
+
+	// config update refuses another tool's entry, before asking any
+	// daemon, and its entry list offers no fix for it.
+	cfgFile := t.TempDir() + "/tdns-mpcli.yaml"
+	writeFile(t, cfgFile, "apiservers:\n   - name: auth\n     baseurl: http://127.0.0.1:8989/api/v1\n")
+	_, err := UpdateEntry(UpdateOptions{CliConfig: cfgFile, Entry: "auth", Cert: true})
+	if err == nil || !strings.Contains(err.Error(), "entry \"auth\" is for auth, which tdns-mpcli does not drive\n(it drives signer") {
+		t.Errorf("config update auth --cert: %v", err)
+	}
+	if state, fix, err := entryFix(cfgFile, entries[0]); err != nil || fix != "" || state != "tdns-mpcli does not drive auth" {
+		t.Errorf("entryFix(auth) = %q, %q, %v", state, fix, err)
+	}
+
+	// Clients are not filtered: the auth entry still gets one.
+	var names []string
+	for _, e := range clientEntries(entries) {
+		names = append(names, e.Name)
+	}
+	if !slices.Contains(names, "auth") {
+		t.Errorf("client entries %v lack auth", names)
+	}
+
+	// A missing entry of a role not driven is not one to config add.
+	savedEntries := allEntries
+	t.Cleanup(func() { allEntries = savedEntries })
+	allEntries = nil
+	if err := missingEntry("auth", "auth"); err == nil || !strings.Contains(err.Error(), "tdns-mpcli does not drive auth\n(it drives signer") {
+		t.Errorf("missingEntry(auth) = %v", err)
+	}
+}
+
+// config add makes a downstream daemon's config the role's own entry when
+// its derived name is one of the role's words or it is the role's default
+// config, not an instance named after the file (mpsigner), which left the
+// role with no entry and its advice in a loop.
+func TestRolesFileBecomesTheRolesEntry(t *testing.T) {
+	asDownstreamTool(t)
+	for _, tc := range []struct {
+		name, file string
+		existing   []ApiDetails
+		want       string
+		canonical  bool
+	}{
+		{"by its word", "/etc/tdns/tdns-mpsigner.yaml", nil, "signer", true},
+		{"elsewhere, by its word", "/srv/x/tdns-mpsigner.yaml", nil, "signer", true},
+		{"a second one", "/etc/tdns/tdns-mpsigner2.yaml", []ApiDetails{{Name: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner.yaml"}}, "mpsigner2", false},
+		{"the role's file again, entry taken", "/srv/x/tdns-mpsigner.yaml", []ApiDetails{{Name: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner.yaml"}}, "signer2", false},
+		{"another file first", "/etc/tdns/west.yaml", nil, "west", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var entry ApiDetails
+			var res AddResult
+			if err := chooseEntryName(&entry, &res, "signer", tc.existing, AddOptions{DaemonConfig: tc.file}); err != nil {
+				t.Fatal(err)
+			}
+			if entry.Name != tc.want || entry.Role != "signer" || res.Canonical != tc.canonical {
+				t.Errorf("entry %+v, canonical %v; want %q, canonical %v", entry, res.Canonical, tc.want, tc.canonical)
+			}
+		})
+	}
+
+	// The role's default config, whatever it is called.
+	RegisterRoleDaemon("combiner", RoleDaemon{DefaultConfig: "/etc/tdns/mp/combiner-main.yaml", Words: []string{"mpcombiner"}})
+	var entry ApiDetails
+	var res AddResult
+	if err := chooseEntryName(&entry, &res, "combiner", nil, AddOptions{DaemonConfig: "/etc/tdns/mp/combiner-main.yaml"}); err != nil || entry.Name != "combiner" || !res.Canonical {
+		t.Errorf("default config: entry %+v, err %v; want the combiner entry", entry, err)
+	}
+
+	// tdns-cli as before: tdns-auth.yaml is auth, tdns-auth2.yaml auth2.
+	withCleanRoleDaemons(t)
+	roleDaemons, roleDaemonOrder, ToolRoles = map[string]RoleDaemon{}, nil, nil
+	RegisterRoleDaemon("auth", RoleDaemon{DefaultConfig: tdns.DefaultAuthCfgFile, Words: []string{"auth"}})
+	RegisterRole("auth", "auth")
+	for file, want := range map[string]string{"/etc/tdns/tdns-auth.yaml": "auth", "/etc/tdns/tdns-auth2.yaml": "auth2"} {
+		var entry ApiDetails
+		var res AddResult
+		if err := chooseEntryName(&entry, &res, "auth", nil, AddOptions{DaemonConfig: file}); err != nil || entry.Name != want {
+			t.Errorf("%s: entry %+v, err %v; want %q", file, entry, err, want)
+		}
+	}
+}
+
+// The advice for a missing CLI config names the tool's first role, never a
+// hard-coded auth, or the placeholder when the tool drives no role.
+func TestAdviceNamesTheToolsFirstRole(t *testing.T) {
+	asDownstreamTool(t)
+	root := &cobra.Command{Use: "tdns-mpcli"}
+	cfgCmd := NewCliConfigCmd()
+	root.AddCommand(cfgCmd)
+	if got := MissingCliConfig(cfgCmd, DefaultCliConfigFile); !strings.HasSuffix(got, "tdns-mpcli config add /etc/tdns/tdns-mpsigner.yaml") {
+		t.Errorf("MissingCliConfig = %q, want config add of the first role's default", got)
+	}
+	cfg := t.TempDir() + "/none.yaml"
+	_, err := UpdateEntry(UpdateOptions{CliConfig: cfg, Entry: "signer", Cert: true})
+	if err == nil || !strings.Contains(err.Error(), "config add /etc/tdns/tdns-mpsigner.yaml") || strings.Contains(err.Error(), "tdns-auth") {
+		t.Errorf("config update with no CLI config: %v", err)
+	}
+	if got := updateUsage(cfg, nil, "x"); !strings.Contains(got.Error(), "config add /etc/tdns/tdns-mpsigner.yaml") {
+		t.Errorf("updateUsage: %v", got)
+	}
+
+	// A tool that registers no role at all: the placeholder.
+	roleDaemons, roleDaemonOrder, ToolRoles = map[string]RoleDaemon{}, nil, nil
+	roleToClientKey, knownInstanceRoles = map[string]string{}, map[string]func(use, role string) *cobra.Command{}
+	if got, err := adviceDaemonConfig(""); err != nil || got != daemonConfigPlaceholder {
+		t.Errorf("adviceDaemonConfig with no roles = %q, %v; want the placeholder", got, err)
+	}
+	if got := MissingCliConfig(cfgCmd, DefaultCliConfigFile); !strings.HasSuffix(got, "config add "+daemonConfigPlaceholder) {
+		t.Errorf("MissingCliConfig with no roles = %q, want the placeholder unquoted", got)
+	}
+	if got, err := likelyDaemonConfig(ApiDetails{Name: "west"}); err != nil || got != daemonConfigPlaceholder {
+		t.Errorf("likelyDaemonConfig(west) with no roles = %q, %v; want the placeholder", got, err)
+	}
+}
+
+// Unset, ToolRoles is every registered role: those with a daemon record
+// first, then those with only an entry or an instance tree. Such a role
+// with no record is a hard error in config add and detection too, not a
+// role the tool silently skips.
+func TestUnsetToolRolesIsEveryRegisteredRole(t *testing.T) {
+	withCleanRoleRegistry(t)
+	withCleanRoleDaemons(t)
+	RegisterRole("scanner", "scanner")
+	RegisterInstanceRole("keeper", (&downstreamFactory{}).newTree)
+	if got := toolRoles(); !slices.Equal(got, []string{"auth", "agent", "imr", "keeper", "scanner"}) {
+		t.Errorf("toolRoles() = %v", got)
+	}
+	if !drives("scanner") || notDriven("scanner") || notDriven("nosuchrole") {
+		t.Errorf("drives(scanner) %v, notDriven(scanner) %v, notDriven(nosuchrole) %v",
+			drives("scanner"), notDriven("scanner"), notDriven("nosuchrole"))
+	}
+	_, err := AddDaemonConfig(AddOptions{Role: "scanner", DaemonConfig: "/nonexistent/x.yaml", CliConfig: t.TempDir() + "/cli.yaml"})
+	if err == nil || !strings.Contains(err.Error(), `tdns-cli has no daemon record for role "scanner"`) {
+		t.Errorf("config add --role scanner: %v", err)
+	}
+	if _, _, err := detectDaemonRole("TDNS-AUTH", true, false, "/etc/tdns/tdns-auth.yaml"); err == nil ||
+		!strings.Contains(err.Error(), `role "keeper"`) {
+		t.Errorf("detection: %v, want the record error", err)
+	}
+}
+
+// A fix for an entry with no config-file: guesses its daemon config from
+// its role's default, as config add would name the file's entry.
+func TestLikelyDaemonConfig(t *testing.T) {
+	for _, tc := range []struct {
+		e    ApiDetails
+		want string
+	}{
+		{ApiDetails{Name: "auth"}, tdns.DefaultAuthCfgFile},
+		{ApiDetails{Name: "auth2", Role: "auth"}, "/etc/tdns/tdns-auth2.yaml"},
+		{ApiDetails{Name: "west"}, "/etc/tdns/tdns-west.yaml"},
+		{ApiDetails{Name: "tdns-imr"}, tdns.DefaultImrCfgFile},
+	} {
+		if got, err := likelyDaemonConfig(tc.e); err != nil || got != tc.want {
+			t.Errorf("tdns-cli: likelyDaemonConfig(%+v) = %q, %v; want %q", tc.e, got, err, tc.want)
+		}
+	}
+	asDownstreamTool(t)
+	for _, tc := range []struct {
+		e    ApiDetails
+		want string
+	}{
+		{ApiDetails{Name: "signer"}, "/etc/tdns/tdns-mpsigner.yaml"},
+		{ApiDetails{Name: "mpsigner2", Role: "signer"}, "/etc/tdns/tdns-mpsigner2.yaml"},
+		{ApiDetails{Name: "signer2", Role: "signer"}, "/etc/tdns/tdns-mpsigner2.yaml"},
+		{ApiDetails{Name: "west", Role: "agent"}, "/etc/tdns/tdns-west.yaml"},
+		{ApiDetails{Name: "west"}, "/etc/tdns/tdns-west.yaml"},
+	} {
+		if got, err := likelyDaemonConfig(tc.e); err != nil || got != tc.want {
+			t.Errorf("tdns-mpcli: likelyDaemonConfig(%+v) = %q, %v; want %q", tc.e, got, err, tc.want)
+		}
+	}
+}
+
+// The help of the CLI-file commands is built from ToolName and ToolRoles
+// when the command is built, so a downstream CLI that sets them in its
+// init() gets its own: no tdns daemon in it, no tdns-cli.
+func TestHelpFollowsToolRoles(t *testing.T) {
+	asDownstreamTool(t)
+	cfg := NewCliConfigCmd()
+	var add, update, check *cobra.Command
+	for _, c := range cfg.Commands() {
+		switch c.Name() {
+		case "add":
+			add = c
+		case "update":
+			update = c
+		case "check":
+			check = c
+		}
+	}
+	for _, want := range []string{
+		"daemon tdns-mpcli drives (signer, combiner, agent or auditor)",
+		"tdns-mpcli config add /etc/tdns/tdns-mpsigner2.yaml",
+		`("signer", "combiner", "agent", "auditor": tdns-mpcli signer ...)`,
+		"(tdns-mpsigner2.yaml -> mpsigner2)",
+	} {
+		if !strings.Contains(strings.Join(strings.Fields(add.Long), " "), want) {
+			t.Errorf("config add help lacks %q:\n%s", want, add.Long)
+		}
+	}
+	if u := add.Flags().Lookup("role").Usage; !strings.Contains(u, "signer, combiner, agent or auditor") {
+		t.Errorf("--role usage = %q", u)
+	}
+	for _, want := range []string{
+		"tdns-mpcli config update signer --cert",
+		"tdns-mpcli config update mpsigner2 --repin",
+		"tdns-mpcli config update tdns-mpsigner --rename signer",
+		"an old name (tdns-mpsigner",
+	} {
+		if !strings.Contains(strings.Join(strings.Fields(update.Long), " "), want) {
+			t.Errorf("config update help lacks %q:\n%s", want, update.Long)
+		}
+	}
+	if !strings.Contains(check.Long, "such as tdns-mpsigner") {
+		t.Errorf("config check help:\n%s", check.Long)
+	}
+	for _, c := range []*cobra.Command{add, update, check} {
+		for _, bad := range []string{"tdns-auth", "tdns-imr", "tdns-cli", "imrengine"} {
+			if strings.Contains(c.Long, bad) {
+				t.Errorf("config %s help names %s:\n%s", c.Name(), bad, c.Long)
+			}
+		}
+	}
+	// The text built here keeps to 72 columns.
+	for _, text := range []string{configAddIntro(), configUpdateIntro(), configUpdateRename(), configCheckLong()} {
+		for _, l := range strings.Split(text, "\n") {
+			if len(l) > 72 {
+				t.Errorf("help: a line of %d columns: %q", len(l), l)
+			}
+		}
+	}
+}
+
+// tdns-cli's own help still names its daemons and its examples.
+func TestHelpOfTdnsCli(t *testing.T) {
+	add := newConfigAddCmd()
+	for _, want := range []string{"(auth, agent or imr)", "config add /etc/tdns/tdns-auth2.yaml", "imrengine:", "(tdns-auth2.yaml -> auth2)"} {
+		if !strings.Contains(strings.Join(strings.Fields(add.Long), " "), want) {
+			t.Errorf("config add help lacks %q:\n%s", want, add.Long)
+		}
+	}
+	update := newConfigUpdateCmd()
+	if !strings.Contains(update.Long, ToolName+" config update tdns-auth --rename auth") {
+		t.Errorf("config update help:\n%s", update.Long)
+	}
+}
+
+// The wiring's warning for an entry under an old name, and the missing
+// entry's error for an instance wired with no entry whose name has no
+// daemon record, fit in 72 columns as printed: the warning after the
+// tool's name and ": " (both roots print it so), the error after "Error: "
+// (dieOn), for a long tool name and long role and instance names. Before,
+// both broke at a fixed place: "tdns-mpcli: " and the warning for
+// tdns-mpcombiner made 78 columns, and the error's second line for
+// p2-signer was 75.
+func TestOldNameWarningAndRecordErrorFit72(t *testing.T) {
+	asDownstreamTool(t)
+	const long = "configurationauditor" // a long role
+	RegisterRole(long, long)
+	RegisterRoleDaemon(long, RoleDaemon{DefaultConfig: "/etc/tdns/tdns-mp" + long + ".yaml", Words: []string{"mp" + long}})
+	ToolRoles = append(ToolRoles, long)
+	fits := func(what, lead, text string) {
+		t.Helper()
+		for _, l := range strings.Split(lead+text, "\n") {
+			// A command is printed whole, for copy and paste: commandLines
+			// breaks it only between flags.
+			if strings.HasPrefix(l, "   "+ToolName+" ") {
+				continue
+			}
+			if len(l) > 72 {
+				t.Errorf("%s: a line of %d columns: %q", what, len(l), l)
+			}
+		}
+	}
+
+	for _, r := range append(slices.Clone(mpRoles), long) {
+		old := "tdns-mp" + r
+		RegisterOldEntryName(old, r)
+		warnings := WireInstanceTrees(&cobra.Command{Use: ToolName}, []ApiDetails{{Name: old, BaseURL: "https://127.0.0.1:8999/api/v1"}})
+		if len(warnings) != 1 {
+			t.Fatalf("%s: warnings %q, want the old name's", old, warnings)
+		}
+		want := fmt.Sprintf("apiservers entry %q is the old name of the %s entry, and is ignored. Rename it: %s config update %s --rename %s",
+			old, r, ToolName, old, r)
+		if got := strings.Join(strings.Fields(warnings[0]), " "); got != want {
+			t.Errorf("%s: warning\n%s\nwant (words)\n%s", old, warnings[0], want)
+		}
+		fits(old, ToolName+": ", warnings[0])
+	}
+
+	saved, savedEntries := apiConfig, allEntries
+	t.Cleanup(func() { apiConfig, allEntries = saved, savedEntries })
+	for _, name := range []string{"p2-signer", "p2-signer-in-the-second-provider"} {
+		if w := WireInstanceTrees(&cobra.Command{Use: ToolName}, []ApiDetails{{Name: name, Role: "signer", BaseURL: "https://127.0.0.1:8999/api/v1"}}); len(w) != 0 {
+			t.Fatalf("%s: wiring warnings %q", name, w)
+		}
+		// The CLI config read later has no entry for the instance.
+		apiConfig, allEntries = &CliConf{}, nil
+		err := missingEntry(name, name)
+		if err == nil {
+			t.Fatalf("missingEntry(%q): no error", name)
+		}
+		want := fmt.Sprintf("the CLI config %s has no entry named %q, and %s has no daemon record for role %q",
+			DefaultCliConfigFile, name, ToolName, name)
+		if got := strings.Join(strings.Fields(err.Error()), " "); got != want {
+			t.Errorf("missingEntry(%q):\n%s\nwant (words)\n%s", name, err, want)
+		}
+		fits("missingEntry("+name+")", "Error: ", err.Error())
+	}
+}
+
+// A record with no role, no default config or an unusable word is a
+// programming error, caught at init.
+func TestRegisterRoleDaemonPanics(t *testing.T) {
+	withCleanRoleDaemons(t)
+	for _, tc := range []struct {
+		name string
+		role string
+		d    RoleDaemon
+	}{
+		{"no role", "", RoleDaemon{DefaultConfig: "/x.yaml"}},
+		{"no default config", "x", RoleDaemon{}},
+		{"upper case", "x", RoleDaemon{DefaultConfig: "/x.yaml", Words: []string{"MPX"}}},
+		{"hyphen", "x", RoleDaemon{DefaultConfig: "/x.yaml", Words: []string{"mp-x"}}},
+		{"trailing digit", "x", RoleDaemon{DefaultConfig: "/x.yaml", Words: []string{"x2"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("RegisterRoleDaemon(%q, %+v) did not panic", tc.role, tc.d)
+				}
+			}()
+			RegisterRoleDaemon(tc.role, tc.d)
+		})
+	}
+	RegisterRoleDaemon("x", RoleDaemon{DefaultConfig: "/x.yaml"})
+	if d := roleDaemons["x"]; !slices.Equal(d.Words, []string{"x"}) {
+		t.Errorf("no words: %v, want the role's name", d.Words)
+	}
+}

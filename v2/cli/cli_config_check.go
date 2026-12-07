@@ -21,19 +21,18 @@ func newConfigCheckCliCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "check",
 		Short: "Check that every entry of the CLI config can be used",
-		Long: `Checks every apiservers: entry of the CLI config without asking any
-daemon: its name (an old name such as tdns-auth must be renamed: an
-entry's name is now its command word), its role, its address (https, or
-the local socket through config-file:) and its pins. Each problem comes
-with the command that fixes it. The exit status is non-zero if there is
-any. config list --check asks the daemons as well.`,
-		Args: cobra.NoArgs,
+		Long:  configCheckLong(),
+		Args:  cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cliConfigPath(cmd)
 			entries, err := ReadApiServers(cfg)
 			if errors.Is(err, os.ErrNotExist) {
+				daemonCfg, err := adviceDaemonConfig("")
+				if err != nil {
+					fatalf("no CLI config %s, and\n%v", cfg, err)
+				}
 				fatalf("no CLI config %s. This writes one:\n%s", cfg,
-					commandLines(ConfigAddHint(cfg)+" "+defaultDaemonConfig("auth"), 3))
+					commandLines(ConfigAddHint(cfg)+" "+shellQuote(daemonCfg), 3))
 			}
 			if err != nil {
 				fatalf("%v", err)
@@ -43,6 +42,17 @@ any. config list --check asks the daemons as well.`,
 			}
 		},
 	}
+}
+
+// configCheckLong is config check's help, its example of an old name taken
+// from the roles the tool drives when the command is built.
+func configCheckLong() string {
+	name := "an old name"
+	if old, _ := oldNamesOf(toolRoles()); len(old) > 0 {
+		name += " such as " + old[0]
+	}
+	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. config list --check asks the daemons as well."
+	return strings.Join(wrapText(text, 72), "\n")
 }
 
 // CheckCliConfig writes the verdict on entries, the apiservers: list of
@@ -57,9 +67,17 @@ func CheckCliConfig(w io.Writer, root *cobra.Command, cfg string, entries []ApiD
 	var notes []string
 	for i, e := range entries {
 		v := verdicts[i]
-		_, fix := entryFix(cfg, e)
+		_, fix, err := entryFix(cfg, e)
 		lower := strings.ToLower(e.BaseURL)
 		switch {
+		case v.NotDriven != "":
+			// Not this tool's entry: its address and pins are not its
+			// business either.
+			notes = append(notes, fmt.Sprintf("%s is an entry for %s, which %s does not drive", e.Name, v.NotDriven, ToolName))
+		case err != nil && (v.Rename != "" || v.Canonical || v.Wire):
+			// An entry the CLI would use, or once renamed, whose role has
+			// no daemon record: what config list says too.
+			problems = append(problems, problem{fmt.Sprintf("%s: %v", e.Name, err), ""})
 		case v.Rename != "":
 			problems = append(problems, problem{fmt.Sprintf("%s: the old name of the %s entry; an entry's name is\nnow its command word. Rename it:", e.Name, v.Rename), fix})
 		case !v.Canonical && !v.Wire:

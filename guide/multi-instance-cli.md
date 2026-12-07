@@ -34,6 +34,17 @@ instances included, so one file describes the whole host. A host with one
 daemon of each type has the same file, built the same way, with no
 instances in it.
 
+A command for a daemon (`tdns-cli auth ...`) talks to it through its
+entry: no entry, no communication. With no entry, every command that talks
+to the daemon is refused, with the `config add` that makes the entry (for
+an entry with an old name, the `config update --rename`). That includes
+`daemon start`, `stop` and `restart`, before they start or stop anything,
+and the `client` commands, before they reach the daemon. The explicit way
+to a daemon the CLI config has no entry for is `--daemon-config <file>`,
+which the `client` commands and `config reload` take. `<daemon> config
+check` with no entry checks the role's default config file: it reads the
+file and does not talk to the daemon.
+
 ### Adding a daemon: `config add`
 
 You do not have to write the `apiservers:` entries by hand. Point `tdns-cli`
@@ -224,10 +235,10 @@ auth2  auth2    instance of auth  https://127.0.0.1:8990/api/v1   /etc/tdns/tdns
 ```
 
 One row per entry: the command word that reaches it, what kind of entry it is,
-the API it talks to, the daemon config it refers to (the compiled-in default,
-marked `(default)`, for a role's entry with no `config-file:`), and whether
-`tdns-cli` can use it. An entry that is ignored says why, with the same
-reasons the start-up warnings give. `--check` pings every API and exits
+the API it talks to, the daemon config it refers to (the role's default
+config, marked `(default)`, for a role's entry with no `config-file:`), and
+whether `tdns-cli` can use it. An entry that is ignored says why, with the
+same reasons the start-up warnings give. `--check` pings every API and exits
 non-zero if any does not answer.
 
 (This is the CLI's own config. `tdns-cli auth config check` is the other
@@ -480,16 +491,17 @@ tdns-cli auth client set-role anna read-only
 
 The daemon writes the file, so the commands need it running: each one goes
 to its local admin socket, found through its daemon config (`--daemon-config
-<file>`, else the role's entry's `config-file:`). The daemon checks every
-change with its own validator (a file it would refuse is not written),
-writes it atomically with the previous file kept as `.prev`, and puts it in
-force at once (`--dry-run` shows the result and changes nothing;
-`--no-reload` is ignored). With `--daemon-config` they need no CLI config.
-The daemon never creates the file: without it the commands stop with the
-`touch` that creates it, and the same command to run again. A stopped
+<file>`, else the role's entry's `config-file:`). With neither the flag nor
+an entry they are refused, as every command that talks to a daemon is. The
+daemon checks every change with its own validator (a file it would refuse is
+not written), writes it atomically with the previous file kept as `.prev`,
+and puts it in force at once (`--dry-run` shows the result and changes
+nothing; `--no-reload` is ignored). With `--daemon-config` they need no CLI
+config. The daemon never creates the file: without it the commands stop with
+the `touch` that creates it, and the same command to run again. A stopped
 daemon's file can still be edited by hand and checked with `config check`.
-Roles and the rules behind them: `guide/config-tdns-auth.md`, "Network clients
-and roles".
+Roles and the rules behind them: `guide/config-tdns-auth.md`, "Network
+clients and roles".
 
 ## Running two tdns-auth daemons
 
@@ -509,6 +521,65 @@ identities. Two things are worth knowing:
   from being accepted. Leaving `certfile:` and `keyfile:` out gives each
   daemon its own default pair; `config list` warns about two daemons with one
   pin.
+
+## Downstream CLIs
+
+A CLI built on this package for its own daemons, such as tdns-mp's
+`tdns-mpcli`, gets the same `config add|list|check|update` and `client init`
+by registering its roles as data, in its package's `init()`, before any
+command is built. There is no hook:
+
+```go
+func init() {
+	cli.ToolName = "tdns-mpcli"
+	cli.DefaultCliConfigFile = "/etc/tdns/tdns-mpcli.yaml"
+	cli.ToolRoles = []string{"signer", "combiner", "agent", "auditor"}
+	for _, r := range cli.ToolRoles {
+		cli.RegisterRole(r, r) // the role's own entry is named after it
+		cli.RegisterRoleDaemon(r, cli.RoleDaemon{
+			DefaultConfig: "/etc/tdns/tdns-mp" + r + ".yaml",
+			Words:         []string{"mp" + r}, // TDNS-MPSIGNER, tdns-mpsigner.yaml
+		})
+	}
+	cli.RegisterInstanceRole("signer", NewSignerTree) // each role with instances
+}
+```
+
+- **The daemon record** (`RoleDaemon`) is the daemon behind a role: its
+  default config file and the words that name it in `service.name` and in
+  its file name. tdns registers `auth`, `agent` and `imr`. A later record
+  for the same role replaces the earlier one: here tdns-mp's agent replaces
+  tdns's, and `config add` then refuses a tdns-agent by name rather than
+  file it under `agent`.
+- **A role the tool drives with no record is an error** wherever its default
+  config is needed or its daemon must be recognised, and the error names the
+  role and the tool: the advice to run `config add`, `config add` itself,
+  `config list`, `config check`, `<daemon> config check`, the `client`
+  commands, and the fix printed for an entry with no `config-file:`, which
+  is the error instead of a command. Nothing falls back to another daemon's
+  config.
+- **`ToolRoles`** are the roles the tool drives, the first one first in its
+  advice. Unset, it is every registered role: those with a record, then
+  those with only `RegisterRole` or `RegisterInstanceRole` (tdns-cli: auth,
+  agent, imr). `config add` takes only these roles and recognises only
+  their daemons, and refusals list only these roles. An entry or instance
+  of another registered role is not this tool's: `config list` shows it as
+  `ignored: tdns-mpcli does not drive auth`, `config check` notes it,
+  `config update` refuses it, and the wiring passes over it without a
+  warning. Such a role's own entry still gets its API client.
+- **The role's own entry.** `config add` names a daemon config after its role
+  when it is the role's default config, or its file name less `tdns-` is one
+  of the role's words: `tdns-mpsigner.yaml` becomes `signer`,
+  `tdns-mpsigner2.yaml` the instance `mpsigner2`.
+- **Text.** Advice names `ToolName` and the default config of the role at
+  hand, or of the tool's first role. Help, usage and role lists are built
+  from `ToolName` and `ToolRoles` when the command is built.
+- **Old names.** tdns registers `tdns-auth`, `tdns-agent` and `tdns-imr` as
+  old names of `auth`, `agent` and `imr` (`RegisterOldEntryName`). A
+  downstream CLI whose `agent` is another daemon cancels tdns's with
+  `RegisterOldEntryName("tdns-agent", "")`.
+
+tdns-cli drives no tdns-mp daemon, so it still refuses one by name.
 
 ## Moving to this tdns-cli
 

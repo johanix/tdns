@@ -23,7 +23,8 @@ import (
 type DaemonApi struct {
 	// ConfigFile is the absolute path of the daemon config that was read.
 	ConfigFile string
-	// Role is the daemon type: auth, agent or imr.
+	// Role is the daemon type: a role the running tool drives (auth,
+	// agent or imr in tdns-cli).
 	Role string
 	// Addresses are apiserver.addresses, verbatim.
 	Addresses []string
@@ -201,53 +202,93 @@ func readDaemonConfig(abs string) (*viper.Viper, error) {
 	return v, nil
 }
 
-// detectDaemonRole decides which daemon a config is for.
+// detectDaemonRole decides which daemon a config is for, among the roles
+// the running tool drives (toolRoles), by their daemon records' words.
 //
 // Nothing in a daemon config states its type outright (the binary decides),
 // so this goes by evidence, strongest first:
 //
-//  1. service.name, which every sample config sets to TDNS-AUTH or TDNS-AGENT
-//     (the digits some operators append, TDNS-AUTH2, are ignored).
+//  1. service.name, which every sample config sets (TDNS-AUTH, TDNS-AGENT;
+//     a tdns-mp daemon's TDNS-MPSIGNER). The digits some operators append,
+//     TDNS-AUTH2, are ignored.
 //  2. No service: block at all but an imrengine: block: that is tdns-imr,
 //     whose config has no service: section.
 //  3. The file name (tdns-auth2.yaml, sec-tdns-auth.yaml).
 //
-// Words are matched whole, so TDNS-MPAGENT is not an agent. A tdns-mp daemon
-// is refused outright: tdns-cli drives the tdns daemons only, and a wrong
-// guess here would file an mp daemon's API under the wrong command tree. That
-// covers the glued names (TDNS-MPAGENT, the samples' form) and the word "mp"
-// on its own, because the split on hyphens turns TDNS-MP-AGENT and
-// tdns-mp-agent.yaml into "tdns", "mp", "agent", which would otherwise read as
-// an agent.
+// Words are matched whole, so TDNS-MPAGENT is not an agent unless a role's
+// words say so. A daemon the tool does not drive is refused by name: a
+// wrong guess here would file its API under the wrong command tree. That
+// covers a role registered here that the tool does not drive (ToolRoles),
+// a daemon whose record another replaced (tdns's agent in a tool that
+// registers its own agent: replacedWords), and the tdns-mp daemons in a
+// tool that drives none of them, which knows them by a static list of
+// words since it does not import tdns-mp: the glued names (TDNS-MPAGENT,
+// the samples' form) and the word "mp" on its own, because the split on
+// hyphens turns TDNS-MP-AGENT and tdns-mp-agent.yaml into "tdns", "mp",
+// "agent", which would otherwise read as an agent.
 //
-// The tdns-mp check follows the same order as the evidence. A tdns-mp
-// service.name is refused whatever the file is called, but a file name only
-// counts when it is what decides: service.name TDNS-AUTH in west-mp-auth.yaml
-// is tdns-auth (with a warning), not a tdns-mp daemon.
+// The refusals follow the same order as the evidence. A tdns-mp service.name
+// is refused whatever the file is called, but a file name only counts when
+// it is what decides: service.name TDNS-AUTH in west-mp-auth.yaml is
+// tdns-auth (with a warning), not a tdns-mp daemon.
 //
 // When the evidence does not settle it the answer is an error asking for
 // --role, never a guess: a daemon filed under the wrong role gets the wrong
-// command tree pointed at it.
+// command tree pointed at it. A role the tool drives with no daemon record
+// is an error too.
 func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path string) (role, warning string, err error) {
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-	refuse := func(w string) (string, string, error) {
-		return "", "", fmt.Errorf("%s looks like a tdns-mp daemon (%q); %s drives the tdns daemons (auth, agent, imr) only -- use --role to override", path, w, ToolName)
+	driven := toolRoles()
+	for _, r := range driven {
+		if _, err := roleDaemon(r); err != nil {
+			return "", "", err
+		}
+	}
+	var others []string // registered, not driven
+	for _, r := range roleDaemonOrder {
+		if !slices.Contains(driven, r) {
+			others = append(others, r)
+		}
+	}
+	list, choice := strings.Join(driven, ", "), strings.Join(driven, "|")
+	refuseMp := func(w string) (string, string, error) {
+		return "", "", fmt.Errorf("%s looks like a tdns-mp daemon (%q);\n%s drives %s only -- use --role to override", path, w, ToolName, list)
+	}
+	notDriven := func(what, s, r string) (string, string, error) {
+		return "", "", fmt.Errorf("%s: %s %q\nnames the %s daemon, which %s does not drive\n(it drives %s)", path, what, s, r, ToolName, list)
+	}
+	// A daemon whose record was replaced (tdns's agent, in a tool with its
+	// own) is refused by name, not left to --role: it is not the role's.
+	replaced := func(what, s string, d replacedDaemon) (string, string, error) {
+		why := "it drives " + list
+		if cur, err := roleDaemon(d.role); err == nil && slices.Contains(driven, d.role) {
+			why = "its " + d.role + " is " + daemonName(cur.DefaultConfig)
+		}
+		return "", "", fmt.Errorf("%s: %s %q\nnames %s, which %s does not drive\n(%s)", path, what, s, d.name, ToolName, why)
+	}
+	// mpWord only in a tool that drives no tdns-mp daemon: one that does
+	// knows them by their records.
+	mp := func(s string) string {
+		if drivesMp(driven) {
+			return ""
+		}
+		return mpWord(s)
 	}
 
-	if w := mpWord(serviceName); w != "" {
-		return refuse(w)
+	if w := mp(serviceName); w != "" {
+		return refuseMp(w)
 	}
 	// A deciding name that names two roles (west-agent-auth) is no evidence
 	// for either: the first word is not better evidence than the second.
 	ambiguous := func(what, s string, roles []string) (string, string, error) {
-		return "", "", fmt.Errorf("%s %q names more than one daemon type (%s); use --role auth|agent|imr",
-			what, s, strings.Join(roles, ", "))
+		return "", "", fmt.Errorf("%s %q names more than one daemon type (%s); use --role %s",
+			what, s, strings.Join(roles, ", "), choice)
 	}
-	nameRoles, fileRoles := rolesFromWords(serviceName), rolesFromWords(base)
+	nameRoles, fileRoles := rolesFromWords(serviceName, driven), rolesFromWords(base, driven)
 	if len(nameRoles) > 1 {
 		return ambiguous("service.name", serviceName, nameRoles)
 	}
-	fileMp := mpWord(base)
+	fileMp := mp(base)
 	switch {
 	case len(nameRoles) == 1:
 		fromName := nameRoles[0]
@@ -258,29 +299,67 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 			warning = fmt.Sprintf("service.name says %s but the file name suggests %s; using %s", fromName, strings.Join(fileRoles, " or "), fromName)
 		}
 		return fromName, warning, nil
-	case !hasService && hasImrEngine:
+	case len(rolesFromWords(serviceName, others)) > 0:
+		return notDriven("service.name", serviceName, rolesFromWords(serviceName, others)[0])
+	case replacedIn(serviceName) != nil:
+		return replaced("service.name", serviceName, *replacedIn(serviceName))
+	case !hasService && hasImrEngine && slices.Contains(driven, "imr"):
 		return "imr", "", nil
+	case !hasService && hasImrEngine:
+		return "", "", fmt.Errorf("%s is a tdns-imr config (an imrengine: block,\nno service: block), which %s does not drive\n(it drives %s)", path, ToolName, list)
 	case fileMp != "":
-		return refuse(fileMp)
+		return refuseMp(fileMp)
 	case len(fileRoles) > 1:
 		return ambiguous("the file name", filepath.Base(path), fileRoles)
 	case len(fileRoles) == 1:
 		return fileRoles[0], "", nil
+	case len(rolesFromWords(base, others)) > 0:
+		return notDriven("the file name", filepath.Base(path), rolesFromWords(base, others)[0])
+	case replacedIn(base) != nil:
+		return replaced("the file name", filepath.Base(path), *replacedIn(base))
 	}
 	return "", "", fmt.Errorf(
-		"cannot tell which daemon %s is for (service.name %q, file name %q); use --role auth|agent|imr",
-		path, serviceName, filepath.Base(path))
+		"cannot tell which daemon %s is for (service.name %q, file name %q); use --role %s",
+		path, serviceName, filepath.Base(path), choice)
 }
 
-// mpWord returns the word of s that names a tdns-mp daemon, or "".
+// replacedIn is the replaced daemon (replacedWords) a whole word of s names,
+// trailing digits ignored, or nil.
+func replacedIn(s string) *replacedDaemon {
+	for _, w := range splitWords(s) {
+		if d, ok := replacedWords[strings.TrimRight(w, "0123456789")]; ok {
+			return &d
+		}
+	}
+	return nil
+}
+
+// mpWord returns the word of s that names a tdns-mp daemon, or "": the
+// static list a tool that does not import tdns-mp knows them by.
 func mpWord(s string) string {
 	for _, w := range splitWords(s) {
-		switch strings.TrimRight(w, "0123456789") {
-		case "mp", "mpagent", "mpsigner", "mpcombiner", "mpauditor":
+		if slices.Contains(mpDaemonWords, strings.TrimRight(w, "0123456789")) {
 			return w
 		}
 	}
 	return ""
+}
+
+// mpDaemonWords are the words that name a tdns-mp daemon.
+var mpDaemonWords = []string{"mp", "mpagent", "mpsigner", "mpcombiner", "mpauditor"}
+
+// drivesMp says whether one of roles is a tdns-mp daemon: one of its words
+// is one of mpDaemonWords. Such a tool knows the mp daemons by their
+// records, and refuses none of them by the static list.
+func drivesMp(roles []string) bool {
+	for _, r := range roles {
+		for _, w := range roleDaemons[r].Words {
+			if slices.Contains(mpDaemonWords, w) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // splitWords lower-cases s and splits it into runs of letters and digits.
@@ -290,19 +369,20 @@ func splitWords(s string) []string {
 	})
 }
 
-// rolesFromWords returns the distinct daemon roles named by whole words of s,
-// ignoring trailing digits (auth2), in the order they first appear.
-func rolesFromWords(s string) []string {
-	var roles []string
+// rolesFromWords returns the distinct roles among roles whose daemon
+// record has a whole word of s among its words, ignoring trailing digits
+// (auth2), in the order they first appear in s.
+func rolesFromWords(s string, roles []string) []string {
+	var out []string
 	for _, w := range splitWords(s) {
-		switch r := strings.TrimRight(w, "0123456789"); r {
-		case "auth", "agent", "imr":
-			if !slices.Contains(roles, r) {
-				roles = append(roles, r)
+		w = strings.TrimRight(w, "0123456789")
+		for _, r := range roles {
+			if slices.Contains(roleDaemons[r].Words, w) && !slices.Contains(out, r) {
+				out = append(out, r)
 			}
 		}
 	}
-	return roles
+	return out
 }
 
 // apiBaseURL turns one apiserver.addresses entry into the base URL the CLI

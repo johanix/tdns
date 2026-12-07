@@ -36,10 +36,13 @@ var ToolName = "tdns-cli"
 // knownInstanceRoles are the roles an apiservers entry may ask to be wired as:
 // the ones with a NewXxxTree factory (auth and agent here; imr registers itself
 // from imr_tree.go, and a downstream CLI adds its own with
-// RegisterInstanceRole).
-var knownInstanceRoles = map[string]func(use, role string) *cobra.Command{
-	"auth":  NewAuthTree,
-	"agent": NewAgentTree,
+// RegisterInstanceRole). Filled in init(): the trees' code reads the
+// registrations (toolRoles), which read this map.
+var knownInstanceRoles = map[string]func(use, role string) *cobra.Command{}
+
+func init() {
+	RegisterInstanceRole("auth", NewAuthTree)
+	RegisterInstanceRole("agent", NewAgentTree)
 }
 
 // RegisterInstanceRole lets an apiservers entry with role: role and a name of
@@ -230,8 +233,14 @@ type instanceVerdict struct {
 	// role: and no tree reaches it.
 	Canonical bool
 	// RoleEntry is the role whose entry this is (its name is the role's
-	// entry name), or "".
+	// entry name), or "". Only a role the tool drives (ToolRoles).
 	RoleEntry string
+	// NotDriven is the role whose entry this is, would be once renamed, or
+	// whose instance this is, when that is a registered role the tool does
+	// not drive (notDriven): the entry is not this tool's, and nothing warns
+	// about it. A role's entry is Canonical too, with no RoleEntry, and its
+	// API client is built all the same; an instance is not wired.
+	NotDriven string
 	// Rename is the name an entry with an old name must have now; such an
 	// entry is not used.
 	Rename string
@@ -259,7 +268,10 @@ func roleEntryOf(e ApiDetails, registry map[string]string) string {
 // reports is what the wiring does.
 //
 // registry is the role -> clientKey map to judge names against: the built-in
-// roles (builtinRoles), without the instances the wiring registers.
+// roles (builtinRoles), without the instances the wiring registers. Names
+// are judged against all of it, as the API clients are keyed by name; an
+// entry, or an instance, of a role the tool does not drive (ToolRoles) is
+// not the tool's.
 func checkInstanceEntries(root *cobra.Command, entries []ApiDetails, registry map[string]string) []instanceVerdict {
 	// The API-client names that are already spoken for: the built-in roles'
 	// entries (auth, imr, ...) and every role-less entry. An instance
@@ -289,7 +301,13 @@ func checkInstanceEntries(root *cobra.Command, entries []ApiDetails, registry ma
 	for _, e := range entries {
 		v := instanceVerdict{Entry: e}
 		notInstance := e.Role == "" || roleEntryOf(e, registry) != ""
+		renamedRole := ""
+		if n := renamedTo(e); n != "" {
+			renamedRole = roleEntryOf(ApiDetails{Name: n}, registry)
+		}
 		switch {
+		case notDriven(renamedRole):
+			v.Canonical, v.NotDriven = true, renamedRole
 		case renamedTo(e) != "":
 			v.Rename = renamedTo(e)
 			v.Why = fmt.Sprintf("apiservers entry %q: the old name of the %s entry -- entry ignored (rename it to %s)",
@@ -297,11 +315,18 @@ func checkInstanceEntries(root *cobra.Command, entries []ApiDetails, registry ma
 		case notInstance && seen[e.Name]:
 			v.Why = fmt.Sprintf("apiservers entry %q: an earlier apiservers entry has the same name -- entry ignored (choose another name)", e.Name)
 		case roleEntryOf(e, registry) != "":
-			v.Canonical, v.RoleEntry = true, roleEntryOf(e, registry)
+			v.Canonical = true
+			if role := roleEntryOf(e, registry); notDriven(role) {
+				v.NotDriven = role
+			} else {
+				v.RoleEntry = role
+			}
 			seen[e.Name] = true
 		case e.Role == "":
 			v.Canonical = true // no role: and no tree's entry
 			seen[e.Name] = true
+		case notDriven(e.Role):
+			v.NotDriven = e.Role // an instance of another tool's role
 		default:
 			v.Why = instanceRefusal(root, e, registry, clientNames, canonical, claimed)
 			if v.Why == "" {
@@ -379,18 +404,22 @@ func instanceRefusal(root *cobra.Command, e ApiDetails, registry map[string]stri
 //
 // Returns the problems it declined to act on, for the caller to print. They
 // are warnings rather than fatal errors on purpose: a typo in one apiservers
-// entry should cost that entry's subcommand, not the whole CLI.
+// entry should cost that entry's subcommand, not the whole CLI. An old
+// name's warning is wrapped for printing after ToolName and ": ", as
+// tdns-cli's root prints each one.
 func WireInstanceTrees(root *cobra.Command, entries []ApiDetails) []string {
 	var warnings []string
 	for _, v := range checkInstanceEntries(root, entries, builtinRoles()) {
-		if v.Canonical {
-			continue // reached through its built-in tree, or no tree
+		if v.Canonical || v.NotDriven != "" {
+			continue // reached through its built-in tree, no tree, or not this tool's
 		}
 		if v.Rename != "" {
 			// The command, for the CLI config this run reads (its root
 			// read --config the same way, to wire the trees at all).
-			warnings = append(warnings, fmt.Sprintf("apiservers entry %q is the old name of the %s\nentry, and is ignored. Rename it:\n%s",
-				v.Entry.Name, v.Rename, commandLines(cliFor(ConfigPathFromArgs(os.Args[1:]))+" config update "+shellQuote(v.Entry.Name)+" --rename "+shellQuote(v.Rename), 3)))
+			lead := fmt.Sprintf("apiservers entry %q is the old name of the %s entry, and is ignored. Rename it:",
+				v.Entry.Name, v.Rename)
+			warnings = append(warnings, textAfter(ToolName+": ", lead)+"\n"+
+				commandLines(cliFor(ConfigPathFromArgs(os.Args[1:]))+" config update "+shellQuote(v.Entry.Name)+" --rename "+shellQuote(v.Rename), 3))
 			continue
 		}
 		if !v.Wire {
@@ -473,10 +502,14 @@ func findChild(root *cobra.Command, name string) *cobra.Command {
 	return nil
 }
 
+// knownRoleList lists the roles with an instance tree that the tool
+// drives, for a refusal.
 func knownRoleList() string {
 	names := make([]string, 0, len(knownInstanceRoles))
 	for r := range knownInstanceRoles {
-		names = append(names, r)
+		if drives(r) {
+			names = append(names, r)
+		}
 	}
 	slices.Sort(names)
 	return strings.Join(names, ", ")

@@ -221,7 +221,11 @@ func describeConfigTarget(role string) (label, defaultDesc string) {
 	switch role {
 	case "auth", "agent", "imr":
 		// A built-in role: the compiled-in default is a fixed, knowable path.
-		return "tdns-" + role, "the compiled-in default (" + defaultCfgFileForRole(role) + ")"
+		def, err := defaultCfgFileForRole(role)
+		if err != nil {
+			return "tdns-" + role, "none: " + err.Error()
+		}
+		return "tdns-" + role, "the compiled-in default (" + def + ")"
 	default:
 		// An extra instance. Name it as the operator addresses it, and describe
 		// the resolution rather than guessing at a path.
@@ -288,18 +292,15 @@ func effectiveRole(role string) string {
 // Without this, `config check` against an instance would silently check the
 // CANONICAL daemon's config file and report on the wrong server -- the same
 // class of wrong-target failure as a hardcoded role, one level up.
-func defaultCfgFileForRole(role string) string {
+//
+// With no config-file:, the default is the one in the daemon record of the
+// role it behaves as (RegisterRoleDaemon). A role with no record is an
+// error: no other daemon's config stands in for it.
+func defaultCfgFileForRole(role string) (string, error) {
 	if ad := apiDetailsForRole(role); ad != nil && ad.ConfigFile != "" {
-		return ad.ConfigFile
+		return ad.ConfigFile, nil
 	}
-	switch effectiveRole(role) {
-	case "agent":
-		return tdns.DefaultAgentCfgFile
-	case "imr":
-		return tdns.DefaultImrCfgFile
-	default:
-		return tdns.DefaultAuthCfgFile
-	}
+	return defaultDaemonConfig(effectiveRole(role))
 }
 
 // appTypeForRole maps a CLI role to the tdns app type, which selects the
@@ -376,7 +377,10 @@ func runConfigCheck(role, explicitPath string, offline bool) {
 	case daemonCfgPath != "":
 		cfgPath = daemonCfgPath
 	default:
-		cfgPath = defaultCfgFileForRole(role)
+		var err error
+		if cfgPath, err = defaultCfgFileForRole(role); err != nil {
+			fatalf("%v", err)
+		}
 	}
 	cfgPath = absClean(cfgPath)
 

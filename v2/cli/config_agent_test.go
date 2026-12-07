@@ -46,12 +46,10 @@ func TestRolePlumbing(t *testing.T) {
 		{"auth", tdns.DefaultAuthCfgFile, tdns.AppTypeAuth, true},
 		{"agent", tdns.DefaultAgentCfgFile, tdns.AppTypeAgent, false},
 		{"imr", tdns.DefaultImrCfgFile, tdns.AppTypeImr, false},
-		// Unknown roles fall back to auth rather than producing an empty path.
-		{"nosuchrole", tdns.DefaultAuthCfgFile, tdns.AppTypeAuth, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.role, func(t *testing.T) {
-			if got := defaultCfgFileForRole(tc.role); got != tc.wantCfg {
+			if got := cfgFileForRole(t, tc.role); got != tc.wantCfg {
 				t.Errorf("defaultCfgFileForRole(%q) = %q, want %q", tc.role, got, tc.wantCfg)
 			}
 			if got := appTypeForRole(tc.role); got != tc.wantType {
@@ -309,5 +307,18 @@ func TestCheckZonesFlagsParentSyncPlusProxy(t *testing.T) {
 				t.Errorf("mutual-exclusion finding = %v, want %v (options %v)", got, tc.want, tc.opts)
 			}
 		})
+	}
+}
+
+// A role with no daemon record has no default config: an error naming the
+// role and the tool, never another daemon's config (tdns-auth.yaml once).
+func TestRoleWithoutDaemonRecordHasNoDefaultConfig(t *testing.T) {
+	withToolName(t, "other-cli")
+	got, err := defaultCfgFileForRole("nosuchrole")
+	if err == nil || !strings.Contains(err.Error(), `"nosuchrole"`) || !strings.Contains(err.Error(), "other-cli") {
+		t.Fatalf("defaultCfgFileForRole(nosuchrole) = %q, %v; want an error naming the role and the tool", got, err)
+	}
+	if got != "" {
+		t.Errorf("defaultCfgFileForRole(nosuchrole) = %q, want none", got)
 	}
 }

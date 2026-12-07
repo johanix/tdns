@@ -317,7 +317,9 @@ func resolvePending(name string) {
 
 // missingEntry is the refusal for a role whose entry (clientKey) the CLI
 // config does not have: an entry with the old name says to rename it, else
-// config add names the role's default daemon config.
+// config add names the role's default daemon config. A role the tool does
+// not drive, or one with no daemon record, gets that error instead: no
+// config add of this tool would add it.
 func missingEntry(role, clientKey string) error {
 	cfg := DefaultCliConfigFile
 	if apiConfig != nil && apiConfig.File != "" {
@@ -330,9 +332,42 @@ func missingEntry(role, clientKey string) error {
 				fix: cliFor(cfg) + " config update " + shellQuote(e.Name) + " --rename " + shellQuote(clientKey)}
 		}
 	}
+	daemon := effectiveRole(role)
+	if notDriven(daemon) {
+		return fmt.Errorf("the CLI config %s has no entry\nnamed %q, and %s does not drive %s\n(it drives %s)",
+			cfg, clientKey, ToolName, daemon, toolRoleList())
+	}
+	daemonCfg, err := defaultDaemonConfig(daemon)
+	if err != nil {
+		// Printed after "Error: " (dieOn), and the role may be a long
+		// instance name: wrapped, not broken at a fixed place.
+		return errors.New(textAfter("Error: ", fmt.Sprintf("the CLI config %s has no entry named %q, and %v", cfg, clientKey, err)))
+	}
 	return clientRefusal{entry: clientKey,
 		why: fmt.Sprintf("the CLI config %s has no entry\nnamed %q", cfg, clientKey),
-		fix: cliFor(cfg) + " config add " + shellQuote(defaultDaemonConfig(role))}
+		fix: cliFor(cfg) + " config add " + shellQuote(daemonCfg)}
+}
+
+// roleEntry is role's apiservers entry, for a command that needs the entry
+// but not its API client (daemon start, stop and restart; the client
+// commands). Without one it is the refusal GetApiClient gives: an unknown
+// role, an entry under its old name, or no entry and the config add that
+// makes one. No entry, no communication: no default daemon config stands
+// in for a missing entry, and no other role's entry for an unknown role.
+func roleEntry(role string) (*ApiDetails, error) {
+	key := getClientKeyFromParent(role)
+	if key != "" {
+		if ad := getApiDetailsByClientKey(key); ad != nil {
+			return ad, nil
+		}
+	}
+	_, err := GetApiClient(role, false)
+	if err == nil {
+		// A client with no entry, which InitApiClients never makes: still
+		// no entry.
+		err = missingEntry(role, key)
+	}
+	return nil, err
 }
 
 // ApiClientByName is the client of the apiservers entry called name, its
@@ -365,10 +400,8 @@ func tcpRefusal(e ApiDetails, r clientRefusal) clientRefusal {
 	if hp == "" {
 		return r
 	}
-	return clientRefusal{entry: e.Name,
-		why: fmt.Sprintf("its address %s is not one %s listens on (%s)",
-			hp, e.ConfigFile, strings.Join(addrs, ", ")),
-		fix: updateFix(e, "--repin")}
+	return updateRefusal(e, fmt.Sprintf("its address %s is not one %s listens on (%s)",
+		hp, e.ConfigFile, strings.Join(addrs, ", ")), "--repin")
 }
 
 // addressNotListed is e's TCP address and the addresses its daemon config
@@ -390,13 +423,18 @@ func addressNotListed(e ApiDetails) (string, []string) {
 
 // clientRefusal is an entry tdns-cli will not connect through: why, and the
 // command that fixes it. GetApiClient prints it as a refusal, the command on
-// a line of its own; Error() is the one-line form, for config list.
+// a line of its own; Error() is the one-line form, for config list. With no
+// fix (updateRefusal for a role with no daemon record), why says it all.
 type clientRefusal struct {
 	entry, why, fix string
 }
 
 func (r clientRefusal) Error() string {
-	return fmt.Sprintf("not connecting to %s: %s; fix: %s", r.entry, strings.ReplaceAll(r.why, "\n", " "), r.fix)
+	msg := fmt.Sprintf("not connecting to %s: %s", r.entry, strings.ReplaceAll(r.why, "\n", " "))
+	if r.fix == "" {
+		return msg
+	}
+	return msg + "; fix: " + r.fix
 }
 
 // cliForThisRun is the ToolName command for the CLI config this run read:
@@ -413,34 +451,91 @@ func cliForThisRun() string {
 // config this run read: flag is --cert (your certificate enrolled, the
 // daemon's address and pins taken) or --repin (its new pins taken). An entry
 // without config-file: needs the daemon config named: the one it most
-// likely is (likelyDaemonConfig), so that the command runs as printed.
-func updateFix(e ApiDetails, flag string) string {
+// likely is (likelyDaemonConfig), so that the command runs as printed. When
+// there is none to name, as e's role has no daemon record, that is the
+// error: no command is printed.
+func updateFix(e ApiDetails, flag string) (string, error) {
 	fix := cliForThisRun() + " config update " + shellQuote(e.Name) + " " + flag
 	if e.ConfigFile == "" {
-		fix += " --daemon-config " + shellQuote(likelyDaemonConfig(e))
+		daemonCfg, err := likelyDaemonConfig(e)
+		if err != nil {
+			return "", err
+		}
+		fix += " --daemon-config " + shellQuote(daemonCfg)
 	}
-	return fix
+	return fix, nil
+}
+
+// updateRefusal refuses entry e for why, with the config update (flag) that
+// fixes it (updateFix). When there is no such command, as e's role has no
+// daemon record, the refusal says so instead of printing a fix.
+func updateRefusal(e ApiDetails, why, flag string) clientRefusal {
+	fix, err := updateFix(e, flag)
+	if err != nil {
+		return clientRefusal{entry: e.Name, why: why + ",\nand " + err.Error()}
+	}
+	return clientRefusal{entry: e.Name, why: why, fix: fix}
 }
 
 // likelyDaemonConfig is the daemon config of an entry that names none, as a
 // command printed for the operator guesses it: a role's entry's default
 // (/etc/tdns/tdns-auth.yaml), else one named after the entry, as config add
-// names an instance after its file (auth2: /etc/tdns/tdns-auth2.yaml).
-func likelyDaemonConfig(e ApiDetails) string {
-	if role := roleEntryOf(e, builtinRoles()); role != "" {
+// names an instance after its file (instanceConfigGuess: auth2,
+// /etc/tdns/tdns-auth2.yaml), from its role's default config (with no
+// role:, the tool's first role's). A role with no daemon record is an
+// error: no other daemon's config stands in for it. The placeholder only
+// for an entry with no role: in a tool that drives no role.
+func likelyDaemonConfig(e ApiDetails) (string, error) {
+	role := roleEntryOf(e, builtinRoles())
+	if role == "" && renamedTo(e) != "" {
+		role = entryRole(e)
+	}
+	if role != "" {
 		return defaultDaemonConfig(role)
 	}
-	if n := renamedTo(e); n != "" {
-		return defaultDaemonConfig(entryRole(e))
+	role = e.Role
+	if role == "" {
+		roles := toolRoles()
+		if len(roles) == 0 {
+			return daemonConfigPlaceholder, nil
+		}
+		role = roles[0]
 	}
-	return filepath.Join(filepath.Dir(tdns.DefaultAuthCfgFile), "tdns-"+e.Name+".yaml")
+	def, err := defaultDaemonConfig(role)
+	if err != nil {
+		return "", err
+	}
+	return instanceConfigGuess(role, def, e.Name), nil
+}
+
+// instanceConfigGuess is the config file of a further daemon of role, whose
+// default config is def, for the entry name: def with the role's part of
+// its file name (what config add derives from it, deriveInstanceName)
+// replaced by the name, so that config add would name the file's entry so.
+// tdns-auth.yaml and auth2 give tdns-auth2.yaml; tdns-mpsigner.yaml and
+// mpsigner2 give tdns-mpsigner2.yaml. A name that starts with the role's
+// entry name where the file has more (signer2) takes the file's part
+// (tdns-mpsigner2.yaml). A file name that does not hold its part as it
+// stands gives tdns-<name> beside def.
+func instanceConfigGuess(role, def, name string) string {
+	dir, ext := filepath.Dir(def), filepath.Ext(def)
+	base := strings.TrimSuffix(filepath.Base(def), ext)
+	part, key := deriveInstanceName(def), roleEntryName(role)
+	i := strings.LastIndex(base, part)
+	if part == "" || i < 0 {
+		return filepath.Join(dir, "tdns-"+name+ext)
+	}
+	if part != key && strings.HasPrefix(name, key) && !strings.HasPrefix(name, part) {
+		name = part + strings.TrimPrefix(name, key)
+	}
+	return filepath.Join(dir, base[:i]+name+base[i+len(part):]+ext)
 }
 
 // pinRefusal refuses entry e for want of a pin: config update --cert gives
 // it the pins of the certificate its daemon serves, with the client
 // certificate enrolled.
 func pinRefusal(e ApiDetails, why string) clientRefusal {
-	return clientRefusal{entry: e.Name, why: why, fix: updateFix(e, "--cert")}
+	return updateRefusal(e, why, "--cert")
 }
 
 // dieOn ends the process on err, which GetApiClient could not get past. A
@@ -451,7 +546,11 @@ func dieOn(err error) {
 	var r clientRefusal
 	if errors.As(err, &r) {
 		lead := "Error: not connecting to " + r.entry + ": " + strings.ReplaceAll(r.why, "\n", " ") + "."
-		fmt.Fprintf(os.Stderr, "%s\nFix:\n%s\n", strings.Join(wrapText(lead, 72), "\n"), commandLines(r.fix, 3))
+		if r.fix == "" {
+			fmt.Fprintln(os.Stderr, strings.Join(wrapText(lead, 72), "\n"))
+		} else {
+			fmt.Fprintf(os.Stderr, "%s\nFix:\n%s\n", strings.Join(wrapText(lead, 72), "\n"), commandLines(r.fix, 3))
+		}
 		os.Exit(1)
 	}
 	fatalf("%v", err)
@@ -499,7 +598,11 @@ func usableDaemonSocket(e ApiDetails) (sock, note string) {
 		if !servesAddress(listen, hp) {
 			lead := fmt.Sprintf("%s: its address %s is not one %s lists (%s), so the local admin socket is used. This fixes the entry:",
 				e.Name, hp, e.ConfigFile, strings.Join(listen, ", "))
-			stale = strings.Join(wrapText(lead, 63), "\n") + "\n" + commandLines(updateFix(e, "--repin"), 3)
+			// e names its config (socketCandidate): the fix needs no
+			// daemon record, and has no error.
+			if fix, err := updateFix(e, "--repin"); err == nil {
+				stale = strings.Join(wrapText(lead, 63), "\n") + "\n" + commandLines(fix, 3)
+			}
 		}
 	}
 	c, err := net.DialTimeout("unix", sock, time.Second)
@@ -669,16 +772,21 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 			return nil, "", tcpRefusal(e, pinRefusal(e, "its entry has no pin of the daemon's certificate,\nso the daemon cannot be verified"))
 		}
 		o.Pins = e.Pins
-		o.PinFix = updateFix(e, "--repin")
+		fix, err := updateFix(e, "--repin")
+		if err != nil {
+			// The fix a changed pin names guesses the daemon config
+			// from the role's record, which it does not have.
+			return nil, "", clientRefusal{entry: e.Name, why: err.Error()}
+		}
+		o.PinFix = fix
 		cert, err := loadClientCert(cc)
 		if err != nil {
 			return nil, "", tcpRefusal(e, clientRefusal{entry: e.Name, why: err.Error(), fix: cliForThisRun() + " client init"})
 		}
 		o.ClientCert = cert
 	case strings.HasPrefix(lower, "http://"):
-		return nil, "", tcpRefusal(e, clientRefusal{entry: e.Name,
-			why: fmt.Sprintf("its baseurl %s is plain http, and the\nmanagement API is TLS only", e.BaseURL),
-			fix: updateFix(e, "--cert")})
+		return nil, "", tcpRefusal(e, updateRefusal(e,
+			fmt.Sprintf("its baseurl %s is plain http, and the\nmanagement API is TLS only", e.BaseURL), "--cert"))
 	default:
 		return nil, "", fmt.Errorf("entry %q: baseurl %s is neither https:// nor unix://", e.Name, e.BaseURL)
 	}
