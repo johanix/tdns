@@ -6,8 +6,11 @@ package tdns
 
 import (
 	"context"
+	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -111,5 +114,165 @@ log:
 	Globals.App.Type = AppTypeAuth
 	if err := ValidateConfig(nil, cfg); err == nil || !strings.Contains(err.Error(), "missing required attributes") {
 		t.Errorf("CLI config as a tdns-auth config: error = %v, want missing required attributes", err)
+	}
+}
+
+// keepLogging puts back, when the test ends, what SetupLogging changes: the
+// process's slog and log loggers and the level.
+func keepLogging(t *testing.T) {
+	t.Helper()
+	def, out, flags := slog.Default(), log.Writer(), log.Flags()
+	w, lvl := logWriter, defaultLevel.Level()
+	t.Cleanup(func() {
+		slog.SetDefault(def)
+		log.SetOutput(out)
+		log.SetFlags(flags)
+		logWriter = w
+		defaultLevel.Set(lvl)
+	})
+}
+
+// cliConfigBody is a CLI config as the CLI roots read it: apiservers:,
+// client:, keys: with the TSIG key auth report signs with, imrengine: and
+// dnssec: for the IMR the CLI starts, log:, and, unless zones is empty,
+// zones: as the CLI's schema has it, a list of names. A daemon's zones: is
+// a list of zone configs.
+func cliConfigBody(dir string, zones []string) string {
+	body := `apiservers:
+   - name:        auth
+     role:        auth
+     config-file: ` + filepath.Join(dir, "tdns-auth.yaml") + `
+client:
+   cert: ` + filepath.Join(dir, "client.crt") + `
+   key:  ` + filepath.Join(dir, "client.key") + `
+keys:
+   tsig:
+      - name:      alice.key.
+        algorithm: hmac-sha256
+        secret:    c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MTI=
+imrengine:
+   root-hints: ` + filepath.Join(dir, "root.hints") + `
+dnssec:
+   dnskey-query-transport: force_udp
+log:
+   file: ` + filepath.Join(dir, "tdns-cli.log") + `
+`
+	if len(zones) > 0 {
+		body += "zones: [ " + strings.Join(zones, ", ") + " ]\n"
+	}
+	return body
+}
+
+// TestMainInitCliConfig runs MainInit as auth report and the KSK rollover
+// commands run it: as the CLI, on a CLI config. The CLI's zones: is a list
+// of names; decoded as a daemon's list of zone configs it refused the
+// file, and the report stopped before it sent anything. For the CLI,
+// MainInit decodes only the sections its CLI callers read (log:, keys:,
+// imrengine:, dnssec:). The rest of the file is the CLI's own. Fails on
+// 7c9cd60c for the config with zones:.
+func TestMainInitCliConfig(t *testing.T) {
+	keepLogging(t)
+	savedApp, savedVerbose := Globals.App, Globals.Verbose
+	prevLive := liveConfig.Load()
+	t.Cleanup(func() {
+		Globals.App, Globals.Verbose = savedApp, savedVerbose
+		liveConfig.Store(prevLive)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		zones []string
+	}{
+		{"zones as names", []string{"example.com.", "example.net."}},
+		{"no zones", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := filepath.Join(dir, "tdns-cli.yaml")
+			if err := os.WriteFile(cfg, []byte(cliConfigBody(dir, tc.zones)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			Globals.App.Name, Globals.App.Type = "tdns-cli", AppTypeCli
+			Globals.Verbose = false
+
+			var conf Config
+			if err := conf.MainInit(context.Background(), cfg); err != nil {
+				t.Fatalf("MainInit on a CLI config: %v", err)
+			}
+			if len(conf.Keys.Tsig) != 1 || conf.Keys.Tsig[0].Name != "alice.key." {
+				t.Errorf("keys.tsig = %+v, want the key alice.key.", conf.Keys.Tsig)
+			}
+			if want := filepath.Join(dir, "root.hints"); conf.Imr.RootHints != want {
+				t.Errorf("imrengine.root-hints = %q, want %q", conf.Imr.RootHints, want)
+			}
+			if conf.Internal.DNSKEYTransport != DNSKEYTransportForceUDP {
+				t.Errorf("dnssec.dnskey-query-transport = %q, want %q",
+					conf.Internal.DNSKEYTransport, DNSKEYTransportForceUDP)
+			}
+			if len(conf.Zones) != 0 {
+				t.Errorf("the CLI's zones: decoded as daemon zones: %+v", conf.Zones)
+			}
+			// config check's path: the same file, the same decode.
+			if err := ValidateConfig(nil, cfg); err != nil {
+				t.Errorf("ValidateConfig for the CLI: %v", err)
+			}
+		})
+	}
+}
+
+// TestDecodeConfigDaemonUnchanged checks that a daemon still decodes the
+// whole file: its zones: as zone configs, and a key it has no field for
+// (here a CLI's apiservers:) reported as unused, as before. A list of
+// names under zones: is still refused for a daemon.
+func TestDecodeConfigDaemonUnchanged(t *testing.T) {
+	savedType := Globals.App.Type
+	t.Cleanup(func() { Globals.App.Type = savedType })
+
+	dir := t.TempDir()
+	daemonCfg := filepath.Join(dir, "tdns-auth.yaml")
+	body := `apiservers:
+   - name: auth
+keys:
+   tsig:
+      - name:      alice.key.
+        algorithm: hmac-sha256
+        secret:    c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MTI=
+log:
+   file: ` + filepath.Join(dir, "tdns-auth.log") + `
+zones:
+   - name:  example.com.
+     store: map
+`
+	if err := os.WriteFile(daemonCfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	namesCfg := filepath.Join(dir, "names.yaml")
+	if err := os.WriteFile(namesCfg, []byte(cliConfigBody(dir, []string{"example.com."})), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, at := range []AppType{AppTypeAuth, AppTypeAgent, AppTypeImr} {
+		Globals.App.Type = at
+		name := AppTypeToString[at]
+
+		var conf Config
+		md, _, _, err := decodeConfigFile(daemonCfg, &conf)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(conf.Zones) != 1 || conf.Zones[0].Name != "example.com." {
+			t.Errorf("%s: zones = %+v, want the zone example.com.", name, conf.Zones)
+		}
+		if len(conf.Keys.Tsig) != 1 {
+			t.Errorf("%s: keys.tsig = %+v, want one key", name, conf.Keys.Tsig)
+		}
+		if !slices.Contains(md.Unused, "apiservers") {
+			t.Errorf("%s: unused keys = %v, want apiservers among them", name, md.Unused)
+		}
+
+		var names Config
+		if _, _, _, err := decodeConfigFile(namesCfg, &names); err == nil {
+			t.Errorf("%s: zones: as a list of names decoded for a daemon", name)
+		}
 	}
 }

@@ -242,7 +242,10 @@ func ValidateConfig(v *viper.Viper, cfgfile string) error {
 	case AppTypeCli:
 		// A CLI command that calls MainInit (auth report, the KSK
 		// rollover commands) hands it the CLI config, which has none of
-		// a daemon's sections. Only log: is required, as above.
+		// a daemon's sections. Only log: is required, as above. The
+		// decode above took only the sections the CLI reads
+		// (configSectionsForApp), so the CLI's zones: list of names is
+		// not refused.
 	case AppTypeImr:
 		configsections["imrengine"] = config.Imr
 		configsections["listeners"] = config.Listeners
