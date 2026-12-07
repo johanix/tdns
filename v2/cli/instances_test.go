@@ -118,9 +118,17 @@ func withCleanRoleRegistry(t *testing.T) {
 	// reads it.
 	savedWired := wiredInstances
 	wiredInstances = map[string]ApiDetails{}
+	// So is the instance-role registry: a test that registers a role with
+	// RegisterInstanceRole must not leave it for the tests after it (the
+	// "unknown role" case below relies on combiner having no tree).
+	savedRoles := make(map[string]func(use, role string) *cobra.Command, len(knownInstanceRoles))
+	for k, v := range knownInstanceRoles {
+		savedRoles[k] = v
+	}
 	t.Cleanup(func() {
 		roleToClientKey = saved
 		wiredInstances = savedWired
+		knownInstanceRoles = savedRoles
 	})
 }
 
