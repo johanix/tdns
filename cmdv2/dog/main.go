@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"os"
 	"os/signal"
 	"syscall"
@@ -26,6 +27,12 @@ func main() {
 	tdns.Globals.App.Name = appName
 	tdns.Globals.App.Version = appVersion
 	tdns.Globals.App.Date = appDate
+
+	// A line a library writes to the standard logger (quic-go's UDP buffer
+	// warning, for one) prints as a dig comment, ";; ...", not as a log line
+	// with a date in front.
+	log.SetFlags(0)
+	log.SetPrefix(";; ")
 
 	// Create root context with signal handling
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
