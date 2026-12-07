@@ -53,12 +53,23 @@ func TestRootClientCertIgnoresToolName(t *testing.T) {
 	if cert != "/etc/tdns/certs/client.crt" || key != "/etc/tdns/certs/client.key" {
 		t.Errorf("root's pair = %s, %s; want /etc/tdns/certs/client.{crt,key}", cert, key)
 	}
+	// The user's home is theirs to name, even after a tool: only the path
+	// below it is the CLI's choice.
+	home := "/home/tdns-cli"
+	t.Setenv("HOME", home)
 	cert, key = defaultClientCertPaths(1000)
 	if filepath.Base(cert) != "client.crt" || filepath.Base(key) != "client.key" ||
 		!strings.HasSuffix(filepath.Dir(cert), filepath.Join(".config", "tdns", "certs")) {
 		t.Errorf("a user's pair = %s, %s; want ~/.config/tdns/certs/client.{crt,key}", cert, key)
 	}
-	for _, p := range []string{cert, key, rootClientCert, rootClientKey} {
+	below := func(p string) string {
+		rel, err := filepath.Rel(home, p)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			t.Errorf("%s is not below %s", p, home)
+		}
+		return rel
+	}
+	for _, p := range []string{below(cert), below(key), rootClientCert, rootClientKey} {
 		if strings.Contains(p, "other-cli") || strings.Contains(p, "tdns-cli") {
 			t.Errorf("%s names a tool", p)
 		}

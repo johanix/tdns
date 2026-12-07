@@ -88,16 +88,26 @@ func RegisterInstanceRole(role string, newTree func(use, role string) *cobra.Com
 // back to the default path. The authoritative parse still happens later in the
 // normal config load, which reports errors properly; getting this wrong costs
 // the instance subcommands, not correctness of anything else.
+//
+// It does agree with pflag on which file is meant: a repeated --config means
+// the LAST one, "--config x" consumes x whatever it looks like, and nothing
+// after a bare "--" is a flag. Otherwise the early scan would wire the
+// instances of one file while the command loads another.
 func ConfigPathFromArgs(args []string) string {
-	for i, a := range args {
-		if strings.HasPrefix(a, "--config=") {
-			return strings.TrimPrefix(a, "--config=")
-		}
-		if a == "--config" && i+1 < len(args) {
-			return args[i+1]
+	path := DefaultCliConfigFile
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return path
+		case strings.HasPrefix(a, "--config="):
+			path = strings.TrimPrefix(a, "--config=")
+		case a == "--config" && i+1 < len(args):
+			i++
+			path = args[i]
 		}
 	}
-	return DefaultCliConfigFile
+	return path
 }
 
 // EarlyApiServers reads just the apiservers: block from the CLI config.
