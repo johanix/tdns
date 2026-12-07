@@ -479,34 +479,38 @@ func TestWalkSyncPlanKeepsEachSchemesError(t *testing.T) {
 	plan := &ParentSyncPlan{Parent: "example.", Candidates: []SyncCandidate{{Scheme: "UPDATE"}}}
 	refused := errors.New("parent REFUSED the delegation UPDATE (EDE 543: child update refused as incoherent)")
 	// walk runs the UPDATE's retries, all refused, and cancels the context
-	// at attempt cancelAt (0: never)
-	walk := func(cancelAt int) error {
+	// at attempt cancelAt (0: never). It returns the walk's error and the
+	// UPDATE's own.
+	walk := func(cancelAt int) (err, sent error) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		_, err := zd.walkSyncPlan(ctx, plan, func(SyncCandidate) (string, error) {
-			return "", retryWithBackoff(ctx, 3, time.Millisecond, func(attempt int) (bool, error) {
+		_, err = zd.walkSyncPlan(ctx, plan, func(SyncCandidate) (string, error) {
+			sent = retryWithBackoff(ctx, 3, time.Millisecond, func(attempt int) (bool, error) {
 				if attempt == cancelAt {
 					cancel()
 				}
 				return false, refused
 			})
+			return "", sent
 		})
-		return err
+		return err, sent
 	}
 
-	// Cancelled after the parent's second refusal: a cancellation
-	err := walk(2)
+	// Cancelled after the parent's second refusal: a cancellation. Which
+	// of its two texts retryWithBackoff gives (after attempt 2, or before
+	// attempt 3, when its next timer is due too) is its own; the walk's
+	// text around it is what must not change (CodeRabbit on a3c17a8d).
+	err, sent := walk(2)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("a cancelled UPDATE does not say so: errors.Is(err, context.Canceled) is false for %v", err)
 	}
-	want := "zone child.example.: every available sync scheme failed: UPDATE failed: retryWithBackoff: cancelled after attempt 2 (last error: " +
-		refused.Error() + "): context canceled [" + plan.Summary() + "]"
+	want := "zone child.example.: every available sync scheme failed: UPDATE failed: " + sent.Error() + " [" + plan.Summary() + "]"
 	if err == nil || err.Error() != want {
 		t.Errorf("the text changed:\n got %v\nwant %s", err, want)
 	}
 
 	// Refused to the end, never cancelled: a real failure
-	err = walk(0)
+	err, _ = walk(0)
 	if err == nil {
 		t.Fatal("no error after every attempt was refused")
 	}
