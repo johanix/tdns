@@ -36,6 +36,18 @@ func ExpandDoHPath(tmpl string) string {
 	return p
 }
 
+// WithDoHTemplate makes DoH POST to the path a dohpath URI template
+// expands to (ExpandDoHPath), sent as it is: a template that expands to "/"
+// sends to "/" (RFC 9461 section 5), where WithDoHPath("/") would keep
+// /dns-query, the default a typed URL with no path means. No effect on the
+// other transports.
+func WithDoHTemplate(tmpl string) DNSClientOption {
+	return func(c *DNSClient) {
+		c.DoHPath = ExpandDoHPath(tmpl)
+		c.dohPathExact = true
+	}
+}
+
 // WithDoHHost makes DoH send host, as host or host:port, as the Host of its
 // requests rather than the server it dials. For a server dialled by address
 // whose URI names it otherwise: a resolver found through resolver.arpa is

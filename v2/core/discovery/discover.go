@@ -378,7 +378,8 @@ var errTruncated = errors.New("truncated")
 // errTruncated; a TCP response with TC set is truncated too. A truncated
 // UDP response is retried over TCP whether it unpacks or not: one cut in
 // the middle of a record, the usual kind, fails to unpack, but its TC bit
-// is read before that. Only no response at all leaves r nil.
+// is read before that. A TC bit is read the same way over TCP. Only no
+// response at all leaves r nil.
 func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*dns.Msg, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(qname, qtype) // sets RD
@@ -406,12 +407,14 @@ func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*d
 	c.Net = "tcp"
 	pace()
 	r2, _, err2 := c.ExchangeContext(ctx, m, server)
+	tcp := r2 != nil && r2.Response && r2.Id == m.Id
 	switch {
-	case err2 == nil && r2.Truncated:
+	case (err2 == nil || tcp) && r2.Truncated:
+		// Cut, unpacked or not: truncated, not malformed.
 		return r2, fmt.Errorf("%w over TCP", errTruncated)
 	case err2 == nil:
 		return r2, nil
-	case r2 != nil && r2.Response && r2.Id == m.Id:
+	case tcp:
 		return r2, err2
 	case err == nil || udp:
 		return r, fmt.Errorf("%w, and TCP failed: %v", errTruncated, err2)

@@ -149,7 +149,8 @@ Transport discovery:
                           the same, but send the query over that transport
   +ddrstrict              with +discover, refuse a resolver's endpoints that
                           are neither verified nor opportunistic (RFC 9462);
-                          +cafile= gives the roots they are verified against
+                          +cafile= gives the verdict its roots, and without
+                          +ddrstrict it refuses nothing
 
 Output:
   +short                  print only the answer RDATA (same as --short)
@@ -1571,6 +1572,10 @@ func ParseServer(serverArg string, options map[string]string) (map[string]string
 
 	// Map scheme to transport
 	scheme := strings.ToLower(u.Scheme)
+	if strings.Contains(serverArg, "://") {
+		// Given, not the default: +discover refuses even udp://.
+		options["urlscheme"] = scheme
+	}
 	switch scheme {
 	case "dns", "do53", "udp":
 		transport = "Do53"

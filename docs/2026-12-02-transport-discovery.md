@@ -150,12 +150,19 @@ timeouts, the doh default path, the roots and strictness, and hooks:
   pool type and its scale moved with them. Behaviour is unchanged, and
   the imr tests that pin selection against the shares pass as they were.
 - `v2/core`: `ExpandDoHPath` turns a `dohpath` URI template into the
-  path DoH posts to, for `WithDoHPath` (which came from main, #1268), and
-  DoH can send another Host (`WithDoHHost`). dog needs both to query a
-  discovered DoH endpoint: RFC 9461 lets a server put DoH elsewhere than
-  `/dns-query`, and RFC 9462 section 6.3 addresses a resolver found
-  through resolver.arpa by its own address. Without the options DoH is
-  as before.
+  path DoH posts to, and `WithDoHTemplate` posts there as it is: a
+  template that expands to "/" posts to "/" (RFC 9461), where
+  `WithDoHPath("/")` (main, #1268) keeps `/dns-query`, the default a typed
+  URL without a path means. DoH can send another Host (`WithDoHHost`).
+  dog needs both to query a discovered DoH endpoint: RFC 9461 lets a
+  server put DoH elsewhere than `/dns-query`, and RFC 9462 section 6.3
+  addresses a resolver found through resolver.arpa by its own address.
+  Without the options DoH posts where it did. Two changes reach every DoH
+  query, typed or discovered: DoH no longer follows a redirect (one to
+  http: would carry the query in clear, past the TLS config and its pin;
+  a 3xx is an error), and it speaks HTTP/2 when the server offers it
+  (RFC 8484 section 5.2; net/http left it off for a transport with its
+  own TLS config, so an HTTP/2-only server failed).
 
 ## 5. dog
 
@@ -169,11 +176,12 @@ Proposed names; Johan decides:
 - `+ddrstrict`: refuse a resolver's endpoints that are neither verified
   nor opportunistic.
 
-`+cafile=` gives the verdict its roots. The query's own connection to a
-verified endpoint is pinned to the leaf the verdict saw, so the verdict
-holds for the connection the query uses; any other endpoint is used
-unverified, with dog's usual warning. `+discover` is refused beside a
-transport flag or URL scheme (it picks the transport), beside `+pin=` and
+`+cafile=` gives the verdict its roots, and refuses nothing by itself. The
+query's own connection to a verified endpoint is pinned to the leaf the
+verdict saw, so the verdict holds for the connection the query uses; any
+other endpoint is used unverified, with dog's usual warning, unless
+`+ddrstrict` refuses it. `+discover` is refused beside a transport flag or
+any URL scheme, `udp://` and `dns://` too (it picks the transport), beside `+pin=` and
 `+tlsa` (it verifies by RFC 9462), and for `+sigchase`, `+showpin` and
 zone transfers. The long form is in `guide/app-dog.md`.
 
@@ -219,8 +227,11 @@ and DoH host of a resolver found by name, "." after an alias, an
 unknown-only oots value, CNAMEs, an unusable record, token case, and the
 shares split over addresses; then a CNAME-only answer, an oots that
 offers nothing beside a resolver-style record, and a TCP answer with TC
-set; then a UDP answer cut in the middle of a record. Each fails on the
-code before the fix.
+set; then a UDP answer cut in the middle of a record; then a cut TCP
+answer with TC set, a redirect, an HTTP/2-only server, a template that
+expands to "/", and `+discover` beside `udp://`. Each fails on the code
+before the fix. The tests stub the address lookup, so none asks the
+system resolver.
 
 Live, against a tdns-imr running #1238 on a non-standard port, with its
 test-CA certificates: see the PR.

@@ -94,3 +94,23 @@ func TestCheckDiscoverOptions(t *testing.T) {
 		}
 	}
 }
+
+// +discover refuses a server given as a URL, udp:// and dns:// too, since it
+// picks the transport itself; a bare @host[:port] is taken.
+func TestDiscoverRefusesURLScheme(t *testing.T) {
+	for arg, ok := range map[string]bool{
+		"udp://192.0.2.1":       false,
+		"dns://192.0.2.1:5353":  false,
+		"https://doh.example/q": false,
+		"192.0.2.1":             true,
+		"resolver.example:5353": true,
+	} {
+		opts, err := ParseServer(arg, map[string]string{"discover": ""})
+		if err != nil {
+			t.Fatalf("ParseServer(%q): %v", arg, err)
+		}
+		if err := checkDiscoverOptions(opts, dns.TypeA); (err == nil) != ok {
+			t.Errorf("%s: %v", arg, err)
+		}
+	}
+}

@@ -174,8 +174,10 @@ any other is used unverified, with a warning, unless `+ddrstrict` refuses it.
 
 `+discover` picks the transport, so it is refused beside `+tcp`, `+dot`,
 `+doh`, `+doq` or a URL scheme, and it verifies by RFC 9462, so it is refused
-beside `+pin=` and `+tlsa`. `+cafile=` gives the verdict its roots. It is
-for queries: not for `+sigchase`, `+showpin` or zone transfers. `-4`/`-6` and
+beside `+pin=` and `+tlsa`. `+cafile=` gives the verdict its roots, and
+that is all: it does not make dog refuse an endpoint that fails. That one
+is used with a warning unless `+ddrstrict` refuses it, and with no signal
+at all the query goes over udp. It is for queries: not for `+sigchase`, `+showpin` or zone transfers. `-4`/`-6` and
 `+time=` apply to discovery too.
 
 ## DNSSEC chain validation

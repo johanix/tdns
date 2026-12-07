@@ -41,8 +41,8 @@ var (
 )
 
 // checkDiscoverOptions refuses what +discover cannot be combined with. It
-// picks the transport, so a transport given another way is refused rather
-// than silently overridden; it verifies by RFC 9462, so +pin= and +tlsa are
+// picks the transport, so a transport given another way, by an option or a
+// URL scheme (udp:// too), is refused rather than silently overridden; it verifies by RFC 9462, so +pin= and +tlsa are
 // refused; and it is for the plain query path only.
 func checkDiscoverOptions(options map[string]string, rrtype uint16) error {
 	_, disc := options["discover"]
@@ -51,6 +51,9 @@ func checkDiscoverOptions(options map[string]string, rrtype uint16) error {
 			return fmt.Errorf("+ddrstrict needs +discover")
 		}
 		return nil
+	}
+	if s := options["urlscheme"]; s != "" {
+		return fmt.Errorf("+discover picks the transport; give @server without a URL scheme, not %s://", s)
 	}
 	if t := options["transport"]; t != "" && t != "Do53" {
 		return fmt.Errorf("+discover picks the transport; give it as +discover=<transport>, not as %s", t)
@@ -225,7 +228,7 @@ func applyEndpoint(options map[string]string, e discovery.Endpoint) error {
 	discoveredTLS = cfg
 	if e.Transport == discovery.KindDoH {
 		options["dohpath"] = e.DoHPath // for the SERVER line
-		discoveredOpts = append(discoveredOpts, core.WithDoHPath(core.ExpandDoHPath(e.DoHPath)))
+		discoveredOpts = append(discoveredOpts, core.WithDoHTemplate(e.DoHPath))
 		if e.HTTPHost != "" {
 			discoveredOpts = append(discoveredOpts,
 				core.WithDoHHost(dohHost(e.HTTPHost, e.Port)))

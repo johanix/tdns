@@ -31,6 +31,7 @@ type fakeServer struct {
 	tcp       bool // serves TCP as well, on the same port
 	tcpTC     bool // sets TC over TCP as well
 	udpCut    bool // over UDP sets TC and cuts the answer in its last record
+	tcpCut    bool // the same over TCP
 	rcodes    map[string]int
 	answers   map[string][]string
 	extra     map[string][]string
@@ -98,7 +99,7 @@ func (f *fakeServer) start(t *testing.T, addr string) string {
 				}
 				r.Extra = append(r.Extra, rr)
 			}
-			if f.udpCut && !overTCP {
+			if f.udpCut && !overTCP || f.tcpCut && overTCP {
 				r.Truncated = true
 				buf, err := r.Pack()
 				if err != nil {
@@ -150,16 +151,20 @@ func portOf(t *testing.T, addr string) int {
 }
 
 // target starts f as the target at 127.0.0.1 and returns a config that asks
-// it there. The system resolver and the PTR lookup are out of reach, so that
-// no test asks a real server.
+// it there. The system resolver, the PTR lookup and the address lookup of a
+// named target are out of reach, so that no test asks a real server; a test
+// that needs an address looked up sets LookupIP.
 func (f *fakeServer) target(t *testing.T) Config {
 	return Config{
 		Port:           portOf(t, f.start(t, "127.0.0.1:0")),
 		Timeout:        300 * time.Millisecond,
 		SystemResolver: func() string { return "" },
 		LookupPTR:      func(context.Context, net.IP) string { return "" },
-		StrictFlag:     "--ddr-strict",
-		NoNameHint:     "give --server-name",
+		LookupIP: func(context.Context, string) ([]net.IP, error) {
+			return nil, nil
+		},
+		StrictFlag: "--ddr-strict",
+		NoNameHint: "give --server-name",
 	}
 }
 
@@ -881,5 +886,13 @@ func TestCutUDPAnswerIsRetriedOverTCP(t *testing.T) {
 	if d.Type != Resolver || d.Outcome != "no transport signal" ||
 		!strings.HasPrefix(d.Asked[0], "asked "+q+" SVCB: truncated, and TCP failed") {
 		t.Errorf("no TCP answer: %+v", d)
+	}
+
+	// A TCP answer cut the same way, with TC set, is truncated too.
+	f = &fakeServer{ra: true, udpCut: true, tcp: true, tcpCut: true, answers: ans}
+	d = mustDiscover(t, "127.0.0.1", f.target(t))
+	if d.Type != Resolver || d.Outcome != "no transport signal" ||
+		d.Asked[0] != "asked "+q+" SVCB: truncated over TCP" || f.count(q) != 2 {
+		t.Errorf("cut TCP answer: %+v", d)
 	}
 }
