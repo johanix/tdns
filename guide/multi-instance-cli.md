@@ -552,7 +552,9 @@ host that ran it:
    the old file if it had anything else:
 
    ```sh
-   mv /etc/tdns/tdns-cli.yaml /etc/tdns/tdns-cli.yaml.old   # if there is one
+   if [ -e /etc/tdns/tdns-cli.yaml ]; then
+       mv /etc/tdns/tdns-cli.yaml /etc/tdns/tdns-cli.yaml.old
+   fi
    mv /etc/tdns/tdns-ncli.yaml /etc/tdns/tdns-cli.yaml
    ```
 
