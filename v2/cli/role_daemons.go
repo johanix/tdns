@@ -42,10 +42,10 @@ var roleDaemonOrder []string
 // RegisterRoleDaemon records the daemon behind role: its default config
 // file and the words that identify it. Next to RegisterRole and
 // RegisterInstanceRole, it is the third thing a downstream CLI registers
-// for each of its roles; tdns registers auth, agent and imr. A later call
-// for the same role replaces the earlier record (tdns-mp's agent for
-// tdns's), keeping the role's place in the order; detection then refuses
-// the replaced daemon by name (replacedWords).
+// for each of its roles; tdns registers auth, agent, imr and scanner. A
+// later call for the same role replaces the earlier record (tdns-mp's
+// agent for tdns's), keeping the role's place in the order; detection then
+// refuses the replaced daemon by name (replacedWords).
 //
 // A role the tool drives with no record is an error wherever its default
 // config or its words are needed: nothing falls back to another daemon's
@@ -283,4 +283,8 @@ func init() {
 	RegisterRoleDaemon("auth", RoleDaemon{DefaultConfig: tdns.DefaultAuthCfgFile, Words: []string{"auth"}})
 	RegisterRoleDaemon("agent", RoleDaemon{DefaultConfig: tdns.DefaultAgentCfgFile, Words: []string{"agent"}})
 	RegisterRoleDaemon("imr", RoleDaemon{DefaultConfig: tdns.DefaultImrCfgFile, Words: []string{"imr"}})
+	// tdns-scanner, built in tdns-apps: service.name TDNS-SCANNER, and
+	// /etc/tdns/tdns-scanner.yaml, the default its binary derives from
+	// its name. Last, so that advice still names auth first.
+	RegisterRoleDaemon("scanner", RoleDaemon{DefaultConfig: tdns.DefaultScannerCfgFile, Words: []string{"scanner"}})
 }

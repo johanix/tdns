@@ -47,6 +47,12 @@ apiservers:
      role:              imr
      config-file:       /etc/tdns/tdns-imr.yaml
 
+   # tdns-scanner, the scanner daemon (built from tdns-apps), on a host that
+   # runs it: `tdns-cli config add /etc/tdns/tdns-scanner.yaml` writes this.
+   # - name:            scanner
+   #   role:            scanner
+   #   config-file:     /etc/tdns/tdns-scanner.yaml
+
    # A second tdns-auth: an instance, reached as `tdns-cli auth2 ...`.
    # - name:            auth2
    #   role:            auth

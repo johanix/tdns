@@ -1,8 +1,9 @@
 # tdns-cli
 
 The management CLI for the TDNS daemons: tdns-auth (and tdns-signer),
-tdns-agent and tdns-imr, including several instances of one daemon, each
-reached by a command word of its own. It reads `/etc/tdns/tdns-cli.yaml`,
+tdns-agent, tdns-imr and tdns-scanner (whose daemon is built from
+tdns-apps), including several instances of one daemon, each reached by a
+command word of its own. It reads `/etc/tdns/tdns-cli.yaml`,
 which `tdns-cli config add` builds from the daemons' own config files;
 `tdns-cli.sample.yaml` is a sample.
 

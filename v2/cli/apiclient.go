@@ -121,14 +121,19 @@ func RegisterRole(role, clientKey string) {
 func init() {
 	// tdns-owned roles. Downstream cli packages register their own
 	// daemons' roles (signer/combiner/agent→mpagent in tdns-mp,
-	// scanner in tdns-apps, kdc/krs in tdns-nm, …).
+	// kdc/krs in tdns-nm, …).
 	// An entry's name is its command word (design 2026-11-26, change 3).
 	RegisterRole("auth", "auth")
 	RegisterRole("imr", "imr")
 	RegisterRole("agent", "agent")
+	// The scanner's daemon, tdns-scanner, is built in tdns-apps; its code
+	// and its command tree (scanner_cmds.go) are here, so tdns-cli drives
+	// it as it drives its own daemons.
+	RegisterRole("scanner", "scanner")
 	RegisterOldEntryName("tdns-auth", "auth")
 	RegisterOldEntryName("tdns-imr", "imr")
 	RegisterOldEntryName("tdns-agent", "agent")
+	RegisterOldEntryName("tdns-scanner", "scanner")
 }
 
 // oldEntryNames maps an entry name of the past (the program's name, before

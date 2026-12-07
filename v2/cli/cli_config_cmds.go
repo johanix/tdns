@@ -443,8 +443,11 @@ func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []
 	}
 	asInstance := func(name string) error {
 		if _, ok := knownInstanceRoles[role]; !ok {
-			return fmt.Errorf("a %s entry already exists, and %s has no command tree for a second %s instance yet (it has one for: %s)",
-				roleName, ToolName, role, knownRoleList())
+			// A role with no instance trees: the scanner, in tdns-cli.
+			// Printed after "Error: " (config add): wrapped at 72.
+			return errors.New(textAfter("Error: ", fmt.Sprintf(
+				"a %s entry already exists, and %s has no command tree for a second %s instance yet (it has one for: %s)",
+				roleName, ToolName, role, knownRoleList())))
 		}
 		entry.Name, entry.Role = name, role
 		return nil

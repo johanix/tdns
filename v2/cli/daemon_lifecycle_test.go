@@ -78,16 +78,20 @@ func runLifecycle(t *testing.T, dir, setup string, args ...string) lifecycleRun 
 // command tests. Without lifecycleChildEnv it does nothing. With it, it
 // points every daemon record into the directory lifecycleDirEnv names,
 // builds the CLI config's entries for the setup, runs the command and
-// exits. auth has its daemon and client commands, scanner its daemon
-// commands. The setups:
+// exits. auth has its daemon and client commands, watcher (a role
+// registered nowhere) its daemon commands, and scanner is tdns-cli's own
+// scanner tree, with the client commands added, which tdns-cli does not
+// wire. The setups:
 //
-//	none           no entries at all
-//	old-name       an entry tdns-auth, the auth entry's old name
-//	auth           an auth entry, with config-file: and command:
-//	instance       the instance auth2, with config-file: and command:,
-//	               and no baseurl
-//	instance-gone  auth2 has its command tree, but the CLI config the
-//	               clients are built from has no entry for it
+//	none              no entries at all
+//	old-name          an entry tdns-auth, the auth entry's old name
+//	auth              an auth entry, with config-file: and command:
+//	instance          the instance auth2, with config-file: and command:,
+//	                  and no baseurl
+//	instance-gone     auth2 has its command tree, but the CLI config the
+//	                  clients are built from has no entry for it
+//	scanner           a scanner entry, with config-file: and no baseurl
+//	scanner-old-name  an entry tdns-scanner, the scanner entry's old name
 func TestLifecycleChild(t *testing.T) {
 	setup := os.Getenv(lifecycleChildEnv)
 	if setup == "" {
@@ -113,6 +117,10 @@ func TestLifecycleChild(t *testing.T) {
 		wired, entries = []ApiDetails{auth2}, []ApiDetails{auth2}
 	case "instance-gone":
 		wired = []ApiDetails{auth2}
+	case "scanner":
+		entries = []ApiDetails{{Name: "scanner", Role: "scanner", ConfigFile: filepath.Join(dir, "tdns-scanner.yaml")}}
+	case "scanner-old-name":
+		entries = []ApiDetails{{Name: "tdns-scanner", ConfigFile: filepath.Join(dir, "tdns-scanner.yaml")}}
 	default:
 		t.Fatalf("no setup %q", setup)
 	}
@@ -120,7 +128,7 @@ func TestLifecycleChild(t *testing.T) {
 	root := &cobra.Command{Use: ToolName, SilenceUsage: true, SilenceErrors: true}
 	root.InitDefaultHelpCmd()
 	root.InitDefaultCompletionCmd()
-	for _, role := range []string{"auth", "scanner"} { // scanner: no RegisterRole in tdns
+	for _, role := range []string{"auth", "watcher"} { // watcher: no RegisterRole anywhere
 		c := TagRole(&cobra.Command{Use: role}, role)
 		c.AddCommand(NewDaemonCmd(role))
 		if role == "auth" {
@@ -128,6 +136,8 @@ func TestLifecycleChild(t *testing.T) {
 		}
 		root.AddCommand(c)
 	}
+	ScannerCmd.AddCommand(NewClientCmd("scanner"))
+	root.AddCommand(ScannerCmd)
 	if w := WireInstanceTrees(root, wired); len(w) > 0 {
 		t.Fatalf("wiring: %v", w)
 	}
@@ -144,13 +154,24 @@ func TestLifecycleChild(t *testing.T) {
 
 // lifecycleDaemon is a fake daemon on a local admin socket. It records every
 // request. Asked which config it runs, it does not say, so no entry takes
-// it for its client; it takes status ("ok") and stop ("stopping"), and
-// /access: every change is added to its access file, as the daemon writes
-// its own (setAccess), and the answer is its verdict.
+// it for its client, unless it was told what it is (runAs); it takes status
+// ("ok") and stop ("stopping"), ping, and /access: every change is added to
+// its access file, as the daemon writes its own (setAccess), and the answer
+// is its verdict.
 type lifecycleDaemon struct {
 	mu     sync.Mutex
 	seen   []string // per request: path, body and the config it named
 	access string   // its access file, or "" for none
+	name   string   // the daemon it says it is in a ping (runAs)
+	runs   string   // the config it says it runs (runAs), or "" for none
+}
+
+// runAs makes the daemon say it is name (tdns-scanner), running the config
+// cfg: an entry whose config-file: is cfg then takes its socket.
+func (d *lifecycleDaemon) runAs(name, cfg string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.name, d.runs = name, cfg
 }
 
 // setAccess makes path the daemon's access file.
@@ -171,7 +192,7 @@ func newLifecycleDaemon(t *testing.T, sock string) *lifecycleDaemon {
 		body, _ := io.ReadAll(r.Body)
 		d.mu.Lock()
 		d.seen = append(d.seen, r.URL.Path+" "+string(bytes.TrimSpace(body))+" "+r.Header.Get(tdns.ExpectConfigFileHeader))
-		access := d.access
+		access, name, runs := d.access, d.name, d.runs
 		d.mu.Unlock()
 		if r.URL.Path == "/api/v1/access" {
 			var ap tdns.AccessPost
@@ -186,7 +207,16 @@ func newLifecycleDaemon(t *testing.T, sock string) *lifecycleDaemon {
 			return
 		}
 		if r.URL.Path == "/api/v1/config" {
+			if runs != "" {
+				json.NewEncoder(w).Encode(tdns.ConfigResponse{ConfigFile: runs})
+				return
+			}
 			json.NewEncoder(w).Encode(tdns.ConfigResponse{Error: true, ErrorMsg: "not saying"})
+			return
+		}
+		if r.URL.Path == "/api/v1/ping" {
+			json.NewEncoder(w).Encode(tdns.PingResponse{Msg: "pong", Daemon: name, ServerHost: "testhost",
+				Pings: 1, Pongs: 1, Time: time.Now(), BootTime: time.Now()})
 			return
 		}
 		var cp tdns.CommandPost
@@ -301,20 +331,20 @@ func TestLifecycleWithAnOldNamedEntrySaysRename(t *testing.T) {
 	}
 }
 
-// A role with no client key (scanner in tdns-cli) is the unknown-role error
-// GetApiClient gives. Before, start and restart took the auth entry: its
-// command:, its config-file: and its daemon's socket.
+// A role with no client key (watcher, registered nowhere) is the
+// unknown-role error GetApiClient gives. Before, start and restart took the
+// auth entry: its command:, its config-file: and its daemon's socket.
 func TestLifecycleOfAnUnknownRoleIsAnError(t *testing.T) {
 	dir, authSock, _ := lifecycleDir(t)
 	d := newLifecycleDaemon(t, authSock)
 	for _, sub := range []string{"start", "stop", "restart"} {
-		r := runLifecycle(t, dir, "auth", "scanner", "daemon", sub)
-		refused(t, "scanner daemon "+sub, r)
-		if r.stderr != "Error: unknown role: scanner\n" {
-			t.Errorf("scanner daemon %s: stderr %q", sub, r.stderr)
+		r := runLifecycle(t, dir, "auth", "watcher", "daemon", sub)
+		refused(t, "watcher daemon "+sub, r)
+		if r.stderr != "Error: unknown role: watcher\n" {
+			t.Errorf("watcher daemon %s: stderr %q", sub, r.stderr)
 		}
 		if seen := d.take(); len(seen) > 0 {
-			t.Errorf("scanner daemon %s asked the auth daemon: %q", sub, seen)
+			t.Errorf("watcher daemon %s asked the auth daemon: %q", sub, seen)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
