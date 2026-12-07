@@ -6,7 +6,8 @@ several applications built on those libraries.
 The applications include an authoritative nameserver
 (tdns-auth), a recursive nameserver (tdns-imr), a dig-like
 query tool with support for experimental record types (dog),
-a management CLI (tdns-cli), and a single-provider agent
+a management CLI (tdns-cli) that also drives several
+instances of one daemon, and a single-provider agent
 (tdns-agent) for delegation synchronization.
 
 For multi-provider DNSSEC coordination (RFC 8901), see the
@@ -29,6 +30,9 @@ See the [TDNS Guide](guide/README.md):
 
 - [TDNS Applications](guide/applications.md) -- overview of
   all applications with links to detailed docs
+- [Driving several instances of one daemon](guide/multi-instance-cli.md)
+  -- tdns-cli's config, built from the daemons' own configs,
+  and one command word per daemon instance
 - [Special Features and Extensions](guide/special-features.md)
   -- delegation sync, transport signaling, experimental RR types
 - [The tdns Keystore](guide/keystore.md) -- DNSSEC, SIG(0)

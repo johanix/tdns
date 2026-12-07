@@ -9,7 +9,6 @@ TDNS includes several applications built on the TDNS Go library.
 | tdns-agent      | tdns-agent   | Single-provider delegation-sync agent    |
 | tdns-imr        | tdns-imr     | Recursive DNS nameserver (IMR)           |
 | tdns-cli        | tdns-cli     | Management CLI for all TDNS services     |
-| tdns-ncli       | tdns-ncli    | PROTOTYPE: tdns-cli plus multi-instance  |
 | dog             | dog          | DNS query tool with extended RR support  |
 
 For the multi-provider applications (tdns-mpagent,
@@ -72,32 +71,26 @@ SIG(0), and TSIG keys) and truststore management,
 generalized NOTIFY, and
 DSYNC inspection.
 
-[Full documentation](app-tdns-cli.md)
+It reads `/etc/tdns/tdns-cli.yaml`, which it builds from
+the daemons' own config files, as root on their host:
 
-## tdns-ncli -- multi-instance CLI (PROTOTYPE)
+    tdns-cli config add /etc/tdns/tdns-auth.yaml
+    tdns-cli config list --check
 
-**A prototype, not a replacement for `tdns-cli`.** It ships in parallel
-because it is not yet tested enough to be the management tool; `tdns-cli`
-still is. Use it to try the multi-instance behaviour, not to run production.
+Several instances of one daemon -- two `tdns-auth`
+processes on one host, serving different zones -- are
+separate command words rather than a `--config` on every
+invocation:
 
-Otherwise the same tool as `tdns-cli`, plus the ability to address
-several instances of one daemon -- two `tdns-auth` processes
-on one host, serving different zones -- as separate command
-words rather than by passing `--config` on every invocation:
+    tdns-cli auth    zone list
+    tdns-cli sectdns zone list
 
-    tdns-ncli auth    zone list
-    tdns-ncli sectdns zone list
+The previous tdns-cli, which knows one instance of each
+daemon, ships beside it as `tdns-cli-legacy` for a while.
+It reads the same config file.
 
-It reads its own config, `/etc/tdns/tdns-ncli.yaml`, which it builds
-from the daemons' own config files:
-
-    tdns-ncli config add /etc/tdns/tdns-auth2.yaml
-    tdns-ncli config list --check
-
-Installed alongside `tdns-cli`, which is unaffected and
-remains the supported management tool.
-
-[Full documentation](multi-instance-cli.md)
+[Full documentation](app-tdns-cli.md), and
+[driving several instances of one daemon](multi-instance-cli.md)
 
 ## dog -- DNS Query Tool
 

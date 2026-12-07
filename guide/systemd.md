@@ -81,7 +81,7 @@ the state directory: the daemon writes the new file and its `.prev` next to
 the file the link names.
 
 A daemon that cannot write its access file still loads it. It says so in
-its log at start, and `tdns-ncli` refuses `config add` and the `client`
+its log at start, and `tdns-cli` refuses `config add` and the `client`
 commands with the fix before it changes anything.
 
 **The API certificate.** With no `apiserver.certfile` and `keyfile`, the

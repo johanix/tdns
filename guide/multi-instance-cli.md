@@ -1,67 +1,48 @@
-# Driving several instances of one daemon: tdns-ncli
-
-> **`tdns-ncli` is a prototype.** It is shipped alongside `tdns-cli`, not in
-> place of it, precisely because it is not yet tested enough to be the
-> management tool. `tdns-cli` remains that. Treat what follows as something to
-> try on a deployment where you can afford to, and keep driving production
-> through `tdns-cli`.
+# Driving several instances of one daemon
 
 One host can usefully run more than one instance of the same tdns daemon —
 two `tdns-auth` processes serving different sets of zones, each with its own
 config file, database, listen addresses and management API.
 
-`tdns-cli` assumes one instance per daemon type. It reaches the authoritative
-server through the `apiservers` entry named `auth`, so a second instance
-can only be addressed by pointing the whole CLI at a different config file:
+**`tdns-cli`** makes each instance a command word of its own:
+
+```bash
+tdns-cli auth    zone list      # the first tdns-auth
+tdns-cli sectdns zone list      # a second tdns-auth
+```
+
+The other way to reach a second daemon is a second CLI config, named on
+every invocation:
 
 ```bash
 tdns-cli --config /etc/tdns-second/tdns-cli.yaml auth zone list
 ```
 
-on every invocation. That works, but the flag is easy to forget, and
-forgetting it is silent: the command runs against the *other* server and
-reports success.
+That works, but the flag is easy to forget, and forgetting it is silent: the
+command runs against the *other* server and reports success. A command word
+cannot be left out that way.
 
-**`tdns-ncli`** makes the instance a command word instead:
-
-```bash
-tdns-ncli auth    zone list      # the first tdns-auth
-tdns-ncli sectdns zone list      # a second tdns-auth
-```
-
-Everything else is the same tool. `tdns-ncli`'s `auth` command tree is
-identical to `tdns-cli`'s, command for command.
-
-## tdns-ncli and tdns-cli run side by side
-
-**That is the point, not a transition step.** `tdns-ncli` is a prototype: it
-carries the multi-instance behaviour so it can be exercised without putting
-`tdns-cli` — the tool everything else depends on — behind a refactor. Until it
-has the testing to be a replacement, both exist and `tdns-cli` is the one to
-reach for.
-
-`tdns-ncli` is installed alongside `tdns-cli`, not in place of it. Both are
-built from the same library, but **each reads its own config file**:
-`tdns-cli` reads `/etc/tdns/tdns-cli.yaml`, as it always has and unchanged,
-and `tdns-ncli` reads `/etc/tdns/tdns-ncli.yaml`. Only `tdns-ncli` understands
-the `role:` key described below, so it gets its own file rather than sharing
-`tdns-cli`'s. When `tdns-ncli` replaces `tdns-cli`, both the binary name and
-the config file name change.
-
-If you use only one instance of each daemon, there is no reason to change
-anything: keep using `tdns-cli`.
+Everything else is the same tool. An instance's command tree is its role's:
+`tdns-cli sectdns ...` has the commands of `tdns-cli auth ...`, with the few
+exceptions listed below.
 
 ## Configuration
 
+`tdns-cli` reads one CLI config, `/etc/tdns/tdns-cli.yaml` (`--config` names
+another). Its `apiservers:` list names every daemon the CLI addresses, extra
+instances included, so one file describes the whole host. A host with one
+daemon of each type has the same file, built the same way, with no
+instances in it.
+
 ### Adding a daemon: `config add`
 
-You do not have to write the `apiservers:` entries by hand. Point `tdns-ncli`
+You do not have to write the `apiservers:` entries by hand. Point `tdns-cli`
 at the daemon's own config file, as root on the daemon's host, and it builds
 one entry for that daemon:
 
 ```bash
-tdns-ncli config add /etc/tdns/tdns-auth.yaml     # the first tdns-auth
-tdns-ncli config add /etc/tdns/tdns-auth2.yaml    # a second one
+tdns-cli config add /etc/tdns/tdns-auth.yaml     # the first tdns-auth
+tdns-cli config add /etc/tdns/tdns-auth2.yaml    # a second one
 ```
 
 For each file it:
@@ -76,16 +57,16 @@ For each file it:
   (`service.name` decides over the file name here too);
 - names the entry. **An entry's name is the command word that reaches
   it.** The first daemon of a type is named after the type, `auth`, `agent`
-  or `imr` (`tdns-ncli auth ...`). Each further one becomes an instance,
+  or `imr` (`tdns-cli auth ...`). Each further one becomes an instance,
   named after its file: `tdns-auth2.yaml` gives `auth2`, reached as
-  `tdns-ncli auth2 ...`. `--name` chooses another; a name that is a role, an
+  `tdns-cli auth2 ...`. `--name` chooses another; a name that is a role, an
   existing entry, or an existing command is refused. Every entry gets its
   `role:`;
 - asks the daemon over its local admin socket whether it is running.
 
 **A running daemon** takes TLS clients once its **access file** is there:
 `<config dir>/<config name>-access.yaml`, or what `apiserver.access-file`
-says. The daemon never creates it, and neither does tdns-ncli; without it
+says. The daemon never creates it, and neither does tdns-cli; without it
 `config add` stops before it does anything, naming the file:
 
 ```
@@ -93,13 +74,13 @@ Error: access file /etc/tdns/tdns-auth-access.yaml is missing, so
 tdns-auth takes no TLS clients. Create it (empty is fine):
    touch /etc/tdns/tdns-auth-access.yaml
 then run this again:
-   tdns-ncli config add /etc/tdns/tdns-auth.yaml
+   tdns-cli config add /etc/tdns/tdns-auth.yaml
 ```
 
 No reload is needed: the daemon reads the file when asked. Then the daemon
 gets an entry that uses your client certificate:
 
-1. your certificate is made if you have none, as `tdns-ncli client init`
+1. your certificate is made if you have none, as `tdns-cli client init`
    does;
 2. the daemon adds its pin to its access file, as `--client-name` (default
    `user-host`), read-write;
@@ -120,12 +101,12 @@ the output says why, with the command to run again. A pin the daemon added
 before a failure stays (`client list` shows it); the next run reuses it.
 
 **A stopped daemon** gets an entry with `config-file:` only. Run as root,
-tdns-ncli reaches the daemon's local admin socket through it once the
+tdns-cli reaches the daemon's local admin socket through it once the
 daemon runs. The output names the command that completes the entry once the
 daemon is up, and the `touch` for its access file if that is missing:
 
 ```bash
-tdns-ncli config update auth --cert
+tdns-cli config update auth --cert
 ```
 
 A daemon with a socket and no TCP address gets the same `config-file:`-only
@@ -142,7 +123,7 @@ would change it: `--cert` for an entry with no pins or no address yet,
 daemons on one address, or one daemon config with two addresses, are
 refused.
 
-It creates `/etc/tdns/tdns-ncli.yaml` (mode 0600) if it does not exist, so the
+It creates `/etc/tdns/tdns-cli.yaml` (mode 0600) if it does not exist, so the
 whole file can be built from the daemons' own configs. If it does exist, the
 new entry is spliced into the existing `apiservers:` list in the style of the
 entries already there; comments and everything else in the file are left
@@ -166,9 +147,9 @@ A second daemon of any of the three types becomes an instance: `auth`,
 one, named by its `name:`:
 
 ```bash
-tdns-ncli config update auth2 --cert         # enrol your certificate, take the pins
-tdns-ncli config update auth2 --repin        # after the daemon's certificate changed
-tdns-ncli config update tdns-auth --rename auth   # an old name
+tdns-cli config update auth2 --cert         # enrol your certificate, take the pins
+tdns-cli config update auth2 --repin        # after the daemon's certificate changed
+tdns-cli config update tdns-auth --rename auth   # an old name
 ```
 
 Given no entry, or none of the three flags, it lists your entries with the
@@ -177,9 +158,9 @@ command for each, so the first refusal is the only one:
 ```
 Error: config update needs an entry and --cert, --repin or
 --rename.
-Your entries in /etc/tdns/tdns-ncli.yaml:
-   auth   pinned   tdns-ncli config update auth --repin
-   auth2  no pins  tdns-ncli config update auth2 --cert
+Your entries in /etc/tdns/tdns-cli.yaml:
+   auth   pinned   tdns-cli config update auth --repin
+   auth2  no pins  tdns-cli config update auth2 --cert
 ```
 
 **`--cert`** enrols your client certificate with the daemon and takes its
@@ -194,7 +175,7 @@ the daemon's pins. It needs the daemon's access file, as `config add` does.
 example after its API certificate was renewed. One request over TCP with
 the new pins and your certificate, and the entry's pins are replaced; the old
 ones go. An entry that has the daemon's pins already is left as it is.
-tdns-ncli names this command when the daemon's certificate does not match.
+tdns-cli names this command when the daemon's certificate does not match.
 
 **`--rename`** gives the entry a new name, which is its command word. An
 entry with an old name (`tdns-auth`, `tdns-imr`, `tdns-agent`: the program's
@@ -215,16 +196,16 @@ the entry as it would become.
 
 ### Checking: `config check`
 
-`tdns-ncli config check` checks every entry without asking any daemon, and
+`tdns-cli config check` checks every entry without asking any daemon, and
 gives the command that fixes each one that cannot be used:
 
 ```console
-$ tdns-ncli config check
-CLI config /etc/tdns/tdns-ncli.yaml: 1 problem.
+$ tdns-cli config check
+CLI config /etc/tdns/tdns-cli.yaml: 1 problem.
 
 tdns-auth: the old name of the auth entry; an entry's name is
 now its command word. Rename it:
-   tdns-ncli config update tdns-auth --rename auth --cert
+   tdns-cli config update tdns-auth --rename auth --cert
 ```
 
 It fails on an old name, on plain `http://` (the management API is TLS only)
@@ -234,8 +215,8 @@ two daemons with one certificate.
 ### Listing: `config list`
 
 ```console
-$ tdns-ncli config list --check
-CLI config: /etc/tdns/tdns-ncli.yaml
+$ tdns-cli config list --check
+CLI config: /etc/tdns/tdns-cli.yaml
 
 NAME   COMMAND  KIND              API                             DAEMON CONFIG              STATUS  CHECK
 auth   auth     auth              https://127.0.0.1:8989/api/v1   /etc/tdns/tdns-auth.yaml   ok      ok, up 3d4h, v1.2.3
@@ -245,11 +226,11 @@ auth2  auth2    instance of auth  https://127.0.0.1:8990/api/v1   /etc/tdns/tdns
 One row per entry: the command word that reaches it, what kind of entry it is,
 the API it talks to, the daemon config it refers to (the compiled-in default,
 marked `(default)`, for a role's entry with no `config-file:`), and whether
-`tdns-ncli` can use it. An entry that is ignored says why, with the same
+`tdns-cli` can use it. An entry that is ignored says why, with the same
 reasons the start-up warnings give. `--check` pings every API and exits
 non-zero if any does not answer.
 
-(This is the CLI's own config. `tdns-ncli auth config check` is the other
+(This is the CLI's own config. `tdns-cli auth config check` is the other
 `config`: it checks a *daemon's* config.)
 
 ### The file format
@@ -274,7 +255,7 @@ apiservers:
 
 | key | meaning |
 |---|---|
-| `name` | the command word **and** the API-client name. `name: sectdns` gives you `tdns-ncli sectdns ...` |
+| `name` | the command word **and** the API-client name. `name: sectdns` gives you `tdns-cli sectdns ...` |
 | `role` | which daemon's command tree to build: `auth`, `agent` or `imr`. |
 | `config-file` | the daemon's own config: root reaches its local admin socket through it, and `config check` reads it (see below) |
 | `pins` | the SPKI pins of the daemon's API certificate, by which the CLI verifies it over TCP |
@@ -286,8 +267,8 @@ before (`tdns-auth`): `config check` fails on them and prints the rename.
 
 There is no limit of two. Any number of entries may carry `role: auth`, each
 getting its own command word, and likewise `role: agent` for a second
-`tdns-agent` (see "Agent instances" below). `tdns-imr` instances are not
-supported yet.
+`tdns-agent` (see "Agent instances" below) and `role: imr` for a second
+`tdns-imr` (see "imr instances").
 
 ### Both configs can live in /etc/tdns
 
@@ -297,7 +278,7 @@ longer needs a parallel `/etc` tree:
 ```
 /etc/tdns/tdns-auth.yaml         # instance 1
 /etc/tdns/sec-tdns-auth.yaml     # instance 2
-/etc/tdns/tdns-ncli.yaml         # one CLI config describing both
+/etc/tdns/tdns-cli.yaml          # one CLI config describing both
 ```
 
 The two daemons must still differ in everything that cannot be shared:
@@ -322,14 +303,14 @@ whose listen addresses are its own.
 ## What each command talks to
 
 Every command resolves its target from the command word it was reached
-through. `tdns-ncli sectdns zone list` asks the `sectdns` server; the
+through. `tdns-cli sectdns zone list` asks the `sectdns` server; the
 first tdns-auth is not contacted.
 
 `--debug` prints the resolution, which is the quickest way to confirm a new
 entry is wired the way you meant:
 
 ```console
-$ tdns-ncli --debug sectdns zone list
+$ tdns-cli --debug sectdns zone list
 InitApiClients: setting up API clients for: auth sectdns
 Using API client for "sectdns":
 BaseUrl: https://127.0.0.1:8990/api/v1
@@ -341,10 +322,10 @@ BaseUrl: https://127.0.0.1:8990/api/v1
 key:
 
 ```console
-$ tdns-ncli auth config check
+$ tdns-cli auth config check
 Checking auth config: /etc/tdns/tdns-auth.yaml
 
-$ tdns-ncli sectdns config check
+$ tdns-cli sectdns config check
 Checking sectdns config: /etc/tdns/sec-tdns-auth.yaml
 ```
 
@@ -369,18 +350,18 @@ A resolver offers the CLI less than an authoritative server does, so an imr
 instance has only what talks to the daemon's management API:
 
 ```
-tdns-ncli imr2 ping | daemon | config (check, mwe, reload, status)
-tdns-ncli imr2 query <name> <type>
-tdns-ncli imr2 flush (common | all) <domain>
-tdns-ncli imr2 forward (list | probe | status)
-tdns-ncli imr2 stub (list | probe | status)
-tdns-ncli imr2 stats (auth-transports | client-transports | transport-stats)
+tdns-cli imr2 ping | daemon | client | config (check, mwe, reload, status)
+tdns-cli imr2 query <name> <type>
+tdns-cli imr2 flush (common | all) <domain>
+tdns-cli imr2 forward (list | probe | status)
+tdns-cli imr2 stub (list | probe | status)
+tdns-cli imr2 stats (auth-transports | client-transports | transport-stats)
 ```
 
 and not the commands that only describe the process they run in, which for
-`tdns-ncli` is never the resolver: `show` and `set` (they are for
+`tdns-cli` is never the resolver: `show` and `set` (they are for
 `tdns-imr --cli`), `stats large-ksk`, `dsync-query` (it starts a resolver of
-its own inside the CLI), and `zone` (placeholders). `tdns-ncli imr ...` has them
+its own inside the CLI), and `zone` (placeholders). `tdns-cli imr ...` has them
 as before; they report on the CLI process and say so.
 
 `imr2 config check` reads `imr2`'s own `config-file:` by default. `imr2 flush`,
@@ -399,7 +380,8 @@ Two subtrees are deliberately absent from an instance:
 
 Everything else `tdns-cli auth` offers is available on an instance, including
 `zone`, `keystore`, `truststore`, `config`, `daemon`, `db`, `debug`, `catalog`,
-`ddns`, `del`, `dsync-api`, `imr`, `ping` and `stop`.
+`ddns`, `del`, `dsync-api`, `imr`, `client`, `scanner`, `stats`, `ping` and
+`stop`.
 
 ## Agent instances
 
@@ -413,10 +395,10 @@ A second `tdns-agent` is wired the same way, with `role: agent`:
      config-file:       /etc/tdns/tdns-agent2.yaml
 ```
 
-`tdns-ncli agent2 ...` then offers exactly what `tdns-ncli agent ...` does:
-`zone` (including `dsync` and `parentsync`), `config`, `daemon`, `db`, `debug`,
-`imr`, `keystore`, `truststore` and `ping`. Nothing is left out: every subtree
-of the agent's tree talks to the agent's management API.
+`tdns-cli agent2 ...` then offers exactly what `tdns-cli agent ...` does:
+`zone` (including `dsync` and `parentsync`), `client`, `config`, `daemon`,
+`db`, `debug`, `imr`, `keystore`, `truststore` and `ping`. Nothing is left
+out: every subtree of the agent's tree talks to the agent's management API.
 
 Two things differ from an auth instance, both because an agent instance is an
 agent. `config` has no `transport-signal` (the agent does not synthesize one),
@@ -430,12 +412,12 @@ two daemons side by side) applies unchanged.
 ## Choosing instance names
 
 The name becomes a top-level command word, so it must not collide with an
-existing one. `tdns-ncli` refuses a collision at start-up rather than
+existing one. `tdns-cli` refuses a collision at start-up rather than
 shadowing the built-in command, and says so:
 
 ```console
-$ tdns-ncli auth zone list
-tdns-ncli: apiservers entry "imr": name collides with a built-in role -- entry ignored (choose another name)
+$ tdns-cli auth zone list
+tdns-cli: apiservers entry "imr": name collides with a built-in role -- entry ignored (choose another name)
 ```
 
 (for an entry named `imr` with `role: auth`).
@@ -456,7 +438,7 @@ and the later one is ignored, saying why.
 
 ## Verifying the daemon, and being known by a certificate
 
-**tdns-ncli verifies the daemon on every https entry, by its pins and
+**tdns-cli verifies the daemon on every https entry, by its pins and
 nothing else.** `config add` pins the certificate the running daemon serves,
 as the daemon itself reports it, so there is nothing to do:
 
@@ -476,23 +458,24 @@ with the `config update --cert` that gives it some, and so is a plain
 **Your own certificate** is made once:
 
 ```bash
-tdns-ncli client init
+tdns-cli client init
 ```
 
 It writes a self-signed certificate and its key (mode 0600) to
-`~/.config/tdns/certs/` (for root, `/etc/tdns/certs/tdns-ncli-client.crt`
-and `.key`) and prints its pin and the line that enrolls it on a daemon
-(`config add` does both for a daemon on the same host). Every TCP connection
-presents it; a top-level `client:` block (`cert:`, `key:`) names other files.
+`~/.config/tdns/certs/client.crt` and `client.key` (for root,
+`/etc/tdns/certs/client.crt` and `.key`), and prints its pin and the line
+that enrolls it on a daemon (`config add` does both for a daemon on the same
+host). Every TCP connection presents it; a top-level `client:` block
+(`cert:`, `key:`) names other files.
 
-**On the daemon's host**, as root, `tdns-ncli <daemon> client ...` has the
+**On the daemon's host**, as root, `tdns-cli <daemon> client ...` has the
 daemon change its access file:
 
 ```bash
-tdns-ncli auth client add anna --pin <pin> --role read-write
-tdns-ncli auth client list            # what the daemon runs, and its server pins
-tdns-ncli auth client disable anna    # revoked, entry kept
-tdns-ncli auth client set-role anna read-only
+tdns-cli auth client add anna --pin <pin> --role read-write
+tdns-cli auth client list            # what the daemon runs, and its server pins
+tdns-cli auth client disable anna    # revoked, entry kept
+tdns-cli auth client set-role anna read-only
 ```
 
 The daemon writes the file, so the commands need it running: each one goes
@@ -527,19 +510,67 @@ identities. Two things are worth knowing:
   daemon its own default pair; `config list` warns about two daemons with one
   pin.
 
-## Migrating
+## Moving to this tdns-cli
 
-1. Install `tdns-ncli` alongside `tdns-cli` (`make -C cmdv2/ncli install`).
-2. Create each daemon's access file (`touch
-   /etc/tdns/tdns-auth-access.yaml`), then build tdns-ncli's config from the
-   daemons' own, as root on their host: `tdns-ncli config add
-   /etc/tdns/tdns-auth.yaml`, then once for each further daemon or instance.
-   `/etc/tdns/tdns-cli.yaml` is not touched; an existing one is moved over
-   with `tdns-ncli --config /etc/tdns/tdns-cli.yaml config check`, which
-   prints a command for each entry to change.
-3. Check it with `tdns-ncli config list --check`, or one daemon with
-   `tdns-ncli --debug <name> ping`.
-4. Use whichever binary you prefer. `tdns-cli` is unchanged, and every
-   existing command line keeps working under both names.
+### From the previous tdns-cli
 
-There is no cut-over date and no behaviour change to `tdns-cli`.
+The previous `tdns-cli`, which knew one instance of each daemon, ships in the
+same package as `tdns-cli-legacy` for a while (from source: `make -C
+cmdv2/cli-legacy install`). It reads the same CLI config and has the same
+daemon commands, but no instance command words, no `config` and `client`
+commands and no `--tcp`. It goes once nothing needs it.
+
+The CLI config stays where it is. Two things behave differently:
+
+- An entry with an old name (`tdns-auth`, `tdns-agent`, `tdns-imr`) is
+  still ignored, but every run now warns about it, with the `config update
+  --rename` that fixes it.
+- A missing CLI config is an error that names the `config add` that creates
+  it.
+
+To bring an existing file up to date:
+
+1. Create each daemon's access file (`touch
+   /etc/tdns/tdns-auth-access.yaml`).
+2. As root on the daemons' host, run `tdns-cli config check`. It prints the
+   command that fixes each entry that cannot be used: `config update
+   <entry> --rename <role>` for an old name, `--cert` to enrol your client
+   certificate and take the daemon's pins. Or build the file afresh with
+   `tdns-cli config add /etc/tdns/tdns-auth.yaml`, then once for each further
+   daemon or instance.
+3. Check it with `tdns-cli config list --check`, or one daemon with
+   `tdns-cli --debug <name> ping`.
+
+### From tdns-ncli
+
+`tdns-ncli` was this tool's name while it was tried out beside the previous
+`tdns-cli`. That name is gone, and no link is left behind. As root, on each
+host that ran it:
+
+1. **The CLI config.** Nothing reads `/etc/tdns/tdns-ncli.yaml` any more. If
+   it holds the entries you use, it becomes `/etc/tdns/tdns-cli.yaml`; keep
+   the old file if it had anything else:
+
+   ```sh
+   if [ -e /etc/tdns/tdns-cli.yaml ]; then
+       mv /etc/tdns/tdns-cli.yaml /etc/tdns/tdns-cli.yaml.old
+   fi
+   mv /etc/tdns/tdns-ncli.yaml /etc/tdns/tdns-cli.yaml
+   ```
+
+2. **Root's client certificate.** Its default pair is now
+   `/etc/tdns/certs/client.crt` and `.key`; it was `tdns-ncli-client.crt`
+   and `.key`. Unless a `client:` block in the CLI config names the pair,
+   move it. The pin stays the same, so no daemon's access file changes:
+
+   ```sh
+   mv /etc/tdns/certs/tdns-ncli-client.crt /etc/tdns/certs/client.crt
+   mv /etc/tdns/certs/tdns-ncli-client.key /etc/tdns/certs/client.key
+   ```
+
+   Until it is moved, root's commands over TCP fail with "no usable client
+   certificate". Move it before running `client init` or `config add`:
+   either would make a new pair, with a new pin, at the new path.
+
+3. **The binary.** `make install` does not remove an old
+   `/usr/local/bin/tdns-ncli`; remove it by hand.

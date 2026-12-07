@@ -219,6 +219,19 @@ emergency fallback if the 24-site conversion runs long.
 
 ## Delivery vehicle: a parallel binary, not a change to tdns-cli
 
+> **Status note, added with the rename of tdns-ncli to tdns-cli.** The
+> prototype has taken over the name. `cmdv2/cli` builds the multi-instance
+> CLI as `tdns-cli`, reading `/etc/tdns/tdns-cli.yaml`. `cmdv2/ncli`, the
+> name `tdns-ncli` and `/etc/tdns/tdns-ncli.yaml` are gone. The previous
+> `tdns-cli` is built from `cmdv2/cli-legacy` as `tdns-cli-legacy`, and
+> ships in the same package until nothing uses it. It took more than the
+> one-line `PROG` change foreseen below: the new root moved into
+> `cmdv2/cli`, the printed advice reads one tool name (`cli.ToolName`), and
+> root's default client certificate moved from
+> `/etc/tdns/certs/tdns-ncli-client.{crt,key}` to
+> `/etc/tdns/certs/client.{crt,key}`. The rest of this section describes
+> the prototype as it was. See `guide/multi-instance-cli.md`.
+
 `tdns-ncli` is a **prototype**, and that is the reason for the parallel binary
 rather than a consequence of it. The multi-instance behaviour needs to be run
 and exercised before anything depends on it, and `tdns-cli` is depended on by
