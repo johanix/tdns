@@ -18,6 +18,8 @@ func TestQuietQuicBufferWarning(t *testing.T) {
 		{name: "linux keeps the real warning", goos: "linux"},
 		{name: "darwin keeps the real warning", goos: "darwin"},
 		{name: "freebsd keeps the real warning", goos: "freebsd"},
+		{name: "android (linux build tag) keeps the real warning", goos: "android"},
+		{name: "ios (darwin build tag) keeps the real warning", goos: "ios"},
 		{name: "netbsd, operator set false: kept", goos: "netbsd", preset: strp("false")},
 		{name: "netbsd, operator set empty: kept", goos: "netbsd", preset: strp("")},
 	}

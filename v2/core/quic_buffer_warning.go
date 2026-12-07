@@ -19,9 +19,14 @@ const quicBufferWarningEnv = "QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING"
 // size (wanted: 7168 kiB, got 0 kiB)" on every QUIC socket, whatever the
 // buffer really is. The line goes to stderr, once per process: in dog that is
 // every DoQ query.
+//
+// The keys are runtime.GOOS values, not build tags: android matches the linux
+// build tag and ios the darwin one, so quic-go builds its real check there too.
 var quicCanInspectBuffers = map[string]bool{
 	"darwin":  true,
+	"ios":     true,
 	"linux":   true,
+	"android": true,
 	"freebsd": true,
 	"windows": true,
 }
