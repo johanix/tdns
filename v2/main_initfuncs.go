@@ -141,10 +141,16 @@ func (conf *Config) MainInit(ctx context.Context, defaultcfg string) error {
 	// global set (which lacks imr's Cobra-registered flags) and would
 	// reject --cli/--debug/etc. Because MainInit cannot see imr's --config,
 	// imr passes the file it already resolved in as defaultcfg; take it as
-	// given. Every other app type is a plain-flag daemon: register the
-	// shared flags (including --version) and parse. This AppType inversion
-	// avoids enumerating downstream-defined types (tdns-mp, tdns-nm, tdns-es).
-	if Globals.App.Type == AppTypeImr {
+	// given. The CLI is the same case: a CLI command that calls MainInit
+	// (auth report, the KSK rollover commands) runs inside Cobra, which has
+	// parsed argv already, and the global set would reject the command's
+	// own flags (-z, -S, --target) before it did anything. It passes the
+	// CLI config in effect as defaultcfg. Every other app type is a
+	// plain-flag daemon: register the shared flags (including --version)
+	// and parse. This AppType inversion avoids enumerating
+	// downstream-defined types (tdns-mp, tdns-nm, tdns-es): the two Cobra
+	// app types are tdns's own.
+	if Globals.App.Type == AppTypeImr || Globals.App.Type == AppTypeCli {
 		conf.Internal.CfgFile = defaultcfg
 	} else {
 		var showVersion bool
