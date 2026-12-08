@@ -376,6 +376,32 @@ func TestFreeLockInAnUnsafeDirSaysNothing(t *testing.T) {
 	}
 }
 
+// A free lock next to a socket path that is too long for one
+// (CheckApiSocketPath) says nothing either, even in a 0700 directory: a
+// client can still dial a path a few bytes longer, but no daemon serves
+// or locks it, so a lock file there is stale or planted.
+func TestFreeLockOnAnUnservedSocketPathSaysNothing(t *testing.T) {
+	dir := lockDir(t, 0o700)
+	pad := maxApiSocketPathLen + 1 - len(dir+"/.sock")
+	if pad < 1 {
+		t.Fatalf("%s is too long for this test", dir)
+	}
+	sock := filepath.Join(dir, strings.Repeat("a", pad)+".sock")
+	if CheckApiSocketPath(sock) == nil {
+		t.Fatalf("%s (%d bytes): want a path CheckApiSocketPath refuses", sock, len(sock))
+	}
+	if err := os.WriteFile(ApiSocketLockPath(sock), []byte(lockContents(4242, "tdns-auth")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	api := NewClientWithOptions("auth", "unix://"+sock, ClientOptions{})
+	if st, _, _ := api.lifecycleLock(); st != lockUnknown {
+		t.Errorf("lifecycleLock: state %d; want unknown (%d)", st, lockUnknown)
+	}
+	if gone, err := api.StopDaemonWait(); gone || err != nil {
+		t.Errorf("StopDaemonWait = %v, %v; want not gone (not known), nil", gone, err)
+	}
+}
+
 // The same free lock in a 0700 or 0755 socket directory, where every
 // daemon takes the lock or does not start, says that the daemon exited.
 func TestFreeLockInASafeDirMeansExited(t *testing.T) {
@@ -522,8 +548,10 @@ func TestStopDaemonNotAnswering(t *testing.T) {
 	})
 
 	t.Run("free", func(t *testing.T) {
-		if _, err := os.Stat(lock); err != nil {
-			t.Fatal(err) // left by the subtest before, as a daemon leaves it
+		// Left behind, as a daemon that has exited leaves it; written
+		// here, so that this subtest runs alone too.
+		if err := os.WriteFile(lock, []byte(lockContents(4242, "tdns-auth")), 0o644); err != nil {
+			t.Fatal(err)
 		}
 		if gone, err := api.StopDaemonWait(); !gone || err != nil {
 			t.Errorf("StopDaemonWait = %v, %v; want gone, nil", gone, err)
