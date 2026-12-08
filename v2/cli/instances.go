@@ -90,19 +90,27 @@ func RegisterInstanceRole(role string, newTree func(use, role string) *cobra.Com
 // the LAST one, "--config x" consumes x whatever it looks like, and nothing
 // after a bare "--" is a flag. Otherwise the early scan would wire the
 // instances of one file while the command loads another.
+//
+// And it agrees with the root's cliConfigPath on what an empty value means:
+// a last --config that is empty ("--config=" or "--config ''") is the
+// default file, not no file.
 func ConfigPathFromArgs(args []string) string {
-	path := DefaultCliConfigFile
+	path := ""
+scan:
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--":
-			return path
+			break scan
 		case strings.HasPrefix(a, "--config="):
 			path = strings.TrimPrefix(a, "--config=")
 		case a == "--config" && i+1 < len(args):
 			i++
 			path = args[i]
 		}
+	}
+	if path == "" {
+		return DefaultCliConfigFile
 	}
 	return path
 }
