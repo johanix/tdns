@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -105,7 +106,9 @@ func TestStopDaemonGivesUpAfterTheWait(t *testing.T) {
 }
 
 // A daemon that sends no pid (an older one) is not waited for, and is not
-// known to be gone; restart then waits as before. One not running is gone.
+// known to be gone; restart then waits as before. So with one that does
+// not answer, over TCP or through a socket that is not there: a daemon
+// closes both as soon as it has acknowledged a stop, and then winds down.
 func TestStopDaemonWithoutAPid(t *testing.T) {
 	withStopWait(t, 3*time.Second, 20*time.Millisecond)
 	start := time.Now()
@@ -120,8 +123,36 @@ func TestStopDaemonWithoutAPid(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	url := srv.URL
 	srv.Close()
-	if gone, err := (&ApiClient{BaseUrl: url, Client: &http.Client{}}).StopDaemonWait(); err != nil || !gone {
-		t.Errorf("not running: StopDaemonWait = %v, %v; want gone, nil", gone, err)
+	if gone, err := (&ApiClient{BaseUrl: url, Client: &http.Client{}}).StopDaemonWait(); err != nil || gone {
+		t.Errorf("no answer over TCP: StopDaemonWait = %v, %v; want not gone (not known), nil", gone, err)
+	}
+
+	dir, err := os.MkdirTemp("/tmp", "tdnssock") // short: a socket path has a limit
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sc := NewClientWithOptions("auth", "unix://"+filepath.Join(dir, "d.sock"), ClientOptions{})
+	if gone, err := sc.StopDaemonWait(); err != nil || gone {
+		t.Errorf("no socket: StopDaemonWait = %v, %v; want not gone (not known), nil", gone, err)
+	}
+}
+
+// Where no process can be looked at (pidObservable false: not unix), the
+// pid in the stop reply says nothing about the exit: not known to be gone,
+// so restart waits as before, and nothing says that the daemon has exited.
+func TestStopDaemonPidNotObservable(t *testing.T) {
+	withStopWait(t, 3*time.Second, 20*time.Millisecond)
+	saved := pidObservable
+	t.Cleanup(func() { pidObservable = saved })
+	pidObservable = false
+
+	proc, done := sleeper(t)
+	proc.Process.Kill()
+	<-done // the pid is gone, as pidAlive on such a platform says of any
+	gone, err := stoppingDaemon(t, proc.Process.Pid).StopDaemonWait()
+	if err != nil || gone {
+		t.Errorf("StopDaemonWait = %v, %v; want not gone (not known), nil", gone, err)
 	}
 }
 
