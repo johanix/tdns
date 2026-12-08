@@ -365,15 +365,29 @@ func signResponseLikeRequest(w dns.ResponseWriter, req, resp *dns.Msg) {
 // operators needn't restate the primary list — and ignores everything else. A
 // non-empty ACL is matched verbatim (matchACL: BLOCKED/no-match => deny).
 func (zd *ZoneData) allowNotifyDecision(src netip.Addr) (allowed bool, approvedKeys []string) {
-	if len(zd.AllowNotify) == 0 {
-		for _, p := range zd.Upstreams { // resolved primaries
+	zd.mu.Lock()
+	acl := zd.allowNotifyACLLocked()
+	upstreams := zd.Upstreams
+	zd.mu.Unlock()
+	if len(acl) == 0 {
+		for _, p := range upstreams { // resolved primaries
 			if pip, ok := peerIP(p.Addr); ok && pip == src {
 				return true, []string{NOKEY}
 			}
 		}
 		return false, nil
 	}
-	return matchACL(zd.AllowNotify, src)
+	return matchACL(acl, src)
+}
+
+// allowNotifyACLLocked is the allow-notify the zone decides with: the list an
+// API client gave the zone when it has one, else its AllowNotify (the
+// template's, or the zone's own). The caller holds zd.mu.
+func (zd *ZoneData) allowNotifyACLLocked() []AclEntry {
+	if len(zd.AllowNotifyOverride) > 0 {
+		return zd.AllowNotifyOverride
+	}
+	return zd.AllowNotify
 }
 
 // peerIP reduces a "host:port" (or bare "host") address to its IP for ACL

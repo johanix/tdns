@@ -161,6 +161,42 @@ func (zd *ZoneData) Refresh(ctx context.Context, verbose, debug, force bool, con
 	return zd.refresh(ctx, verbose, debug, force, conf, nil)
 }
 
+// followResolvedPrimaries re-resolves the zone's configured primaries and, if
+// any resolve, makes them its upstreams (D1). A reload replaces PrimariesConf
+// and Upstreams under zd.mu, and the TSIG reference count reads them under it,
+// so this reads and writes them under zd.mu too. The lookups run without the
+// lock. If a reload replaced the primaries during the lookup, the result
+// describes the old ones and is dropped: the reload set fresh upstreams, and
+// the next refresh resolves the new list. The caller must not hold zd.mu.
+func (zd *ZoneData) followResolvedPrimaries(ctx context.Context, imr *Imr) {
+	zd.mu.Lock()
+	primaries := zd.PrimariesConf
+	zd.mu.Unlock()
+	if len(primaries) == 0 {
+		return
+	}
+	res := resolvePrimaries(ctx, imr, primaries)
+	if len(res.Resolved) == 0 {
+		lg.Warn("zone refresh: no primary resolved this cycle, will retry next refresh", "zone", zd.ZoneName, "unresolved", res.Unresolved)
+		return
+	}
+	zd.setUpstreamsFor(primaries, res.Resolved)
+}
+
+// setUpstreamsFor makes resolved the zone's upstreams if primaries, the list
+// they were resolved from, is still the zone's PrimariesConf: the same list,
+// not merely equal contents, since a reload installs a fresh copy. It takes
+// zd.mu and reports whether it wrote.
+func (zd *ZoneData) setUpstreamsFor(primaries, resolved []PeerConf) bool {
+	zd.mu.Lock()
+	defer zd.mu.Unlock()
+	if len(primaries) == 0 || len(zd.PrimariesConf) != len(primaries) || &zd.PrimariesConf[0] != &primaries[0] {
+		return false
+	}
+	zd.Upstreams = resolved
+	return true
+}
+
 // refresh is Refresh with the pool's transfer gate threaded in. A nil gate is
 // ungated; see transferGate for why the cap sits around the transfer rather
 // than around this call.
@@ -208,13 +244,7 @@ func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, con
 		// temporarily unreachable), keep the previous upstreams; DoTransfer then
 		// surfaces a refresh error and we retry next cycle — never a permanent
 		// quarantine.
-		if len(zd.PrimariesConf) > 0 {
-			if res := resolvePrimaries(ctx, conf.Internal.ImrEngine, zd.PrimariesConf); len(res.Resolved) > 0 {
-				zd.Upstreams = res.Resolved
-			} else {
-				lg.Warn("zone refresh: no primary resolved this cycle, will retry next refresh", "zone", zd.ZoneName, "unresolved", res.Unresolved)
-			}
-		}
+		zd.followResolvedPrimaries(ctx, conf.Internal.ImrEngine)
 		do_transfer, upstream_serial, usableSOA, err := zd.doTransfer(ctx, conf)
 		if err != nil {
 			return false, err

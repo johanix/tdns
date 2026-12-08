@@ -837,6 +837,7 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 							}
 							zd.Notify = normalizePeerAddrs(zr.Notify)
 							zd.AllowNotify = zr.AllowNotify
+							zd.AllowNotifyOverride = zr.AllowNotifyOverride
 							zd.Downstreams = zr.Downstreams
 							zd.DownstreamAuth = zr.DownstreamAuth
 							zd.Zonefile = zr.Zonefile
@@ -954,6 +955,7 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 						if zr.ConfigUpdate {
 							zd.Notify = normalizePeerAddrs(zr.Notify)
 							zd.AllowNotify = zr.AllowNotify
+							zd.AllowNotifyOverride = zr.AllowNotifyOverride
 							zd.Downstreams = zr.Downstreams
 							zd.DownstreamAuth = zr.DownstreamAuth
 							zd.notifyRetries, zd.notifyRetryInterval = zr.NotifyRetries, zr.NotifyRetryInterval
@@ -1190,6 +1192,9 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 
 						notifyRetries:       zr.NotifyRetries,
 						notifyRetryInterval: zr.NotifyRetryInterval,
+
+						// An API zone's own allow-notify, persisted with it.
+						AllowNotifyOverride: zr.AllowNotifyOverride,
 					}
 					if zr.ApiOwner != "" {
 						zd.setApiOwner(zr.ApiOwner)

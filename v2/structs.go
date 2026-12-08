@@ -198,6 +198,16 @@ type ZoneData struct {
 	// instead of dropping them: they are the only record of which TSIG key
 	// the zone's downstreams were bound to.
 	keepPersistedOutbound bool
+	// AllowNotifyOverride is the allow-notify an API client gave this zone
+	// (zone add/modify allow_notify). When set it REPLACES AllowNotify --
+	// the template's or the zone's own -- for this zone
+	// (allowNotifyACLLocked). It lives beside AllowNotify rather than in it
+	// so that a template re-expansion, which replaces AllowNotify, leaves it
+	// alone, and so that clearing it brings back the default the zone would
+	// have had.
+	// Persisted in the dynamic config. Read and written under mu once the
+	// zone is in Zones.
+	AllowNotifyOverride []AclEntry
 	// fromStaticConfig marks a zone the configuration file defines (set where
 	// ParseZones creates it). Such a zone is never written into the dynamic
 	// config file, and a catalog among them writes its changes back to its
@@ -830,6 +840,13 @@ type ZoneConf struct {
 	// (see ZoneData.InlineTsigKey). Never copied from a template, and
 	// meaningless in the static config.
 	InlineTsigKey string `yaml:"inline-tsig-key,omitempty" mapstructure:"inline-tsig-key"`
+	// AllowNotifyOverride is written by the daemon in the dynamic config
+	// only: the allow-notify an API client gave an API zone (zone
+	// add/modify allow_notify), which replaces the template's or the zone's
+	// own allow-notify (ZoneData.AllowNotifyOverride). Not read from the
+	// static config, where a zone says allow-notify itself, and never copied
+	// from a template. In list-dynamic, what the API client set.
+	AllowNotifyOverride []AclEntry `yaml:"allow-notify-override,omitempty" mapstructure:"-"`
 	// DynamicZones marks a TEMPLATE as instantiable via the dynamic-zones API
 	// (zone add --type primary --template <name>). It is the per-template
 	// opt-in gate: an API client can only pick among operator-blessed
@@ -1415,6 +1432,11 @@ type ZoneRefresher struct {
 	// downstreams => deny, empty allow-notify => primaries) instead of keeping
 	// stale permissions.
 	ConfigUpdate bool
+	// AllowNotifyOverride carries an API zone's own allow-notify to the
+	// zone (zd.AllowNotifyOverride) wherever AllowNotify is copied: always
+	// for a new zone, and only from a config-bearing refresher for an
+	// existing one.
+	AllowNotifyOverride []AclEntry
 	// UpdatePolicySet marks a refresher whose UpdatePolicy is the zone's
 	// activated policy (ParseZones, a persisted dynamic primary), which then
 	// replaces the zone's even when it is empty. ConfigUpdate cannot mean

@@ -451,6 +451,12 @@ func (conf *Config) LoadDynamicZoneFiles(ctx context.Context) error {
 			skippedCount++
 			continue
 		}
+		// The allow-notify an API client gave the zone, by the same rule.
+		if err := ValidateACL(zconf.AllowNotifyOverride, conf.tsigKeyDefined); err != nil {
+			lg.Error("dynamic zone: invalid allow-notify-override ACL, skipping zone", "zone", zoneName, "err", err)
+			skippedCount++
+			continue
+		}
 		if err := ValidateACL(zconf.Downstreams, conf.tsigKeyDefined); err != nil {
 			lg.Error("dynamic zone: invalid downstreams ACL, skipping zone", "zone", zoneName, "err", err)
 			skippedCount++
@@ -512,6 +518,8 @@ func (conf *Config) LoadDynamicZoneFiles(ctx context.Context) error {
 			TemplateWarning: templateWarning,
 			ApiOwner:        apiOwner,
 			SourceCatalog:   zconf.SourceCatalog,
+
+			AllowNotifyOverride: zconf.AllowNotifyOverride,
 		}
 
 		// Blocking send, exactly like the static-zone enqueue in ParseZones.
@@ -663,6 +671,9 @@ func zoneDataToZoneConf(zd *ZoneData, zoneDirectory string) ZoneConf {
 		// The owner the zone records, not its effective one: a catalog
 		// member records none, so that it follows its catalog zone.
 		ApiOwner: zd.recordedApiOwner(),
+		// An API zone's own allow-notify: persisted whether or not the zone
+		// has a template, since a template does not own it.
+		AllowNotifyOverride: append([]AclEntry(nil), zd.AllowNotifyOverride...),
 		// Note: We don't serialize Frozen, Dirty, Error, ErrorType, ErrorMsg, RefreshCount
 		// as these are runtime state, not configuration
 	}
@@ -963,11 +974,58 @@ type DynamicZoneInput struct {
 	// because the caller built this struct, so the distinction is honest here
 	// in a way a JSON round-trip alone would not be.
 	TransferSrc []string
+	// AllowNotify is the zone's own allow-notify (secondaries only), kept
+	// in ZoneData.AllowNotifyOverride. nil says nothing: an add gets the
+	// default (the template's allow-notify, or "accept from the primaries"),
+	// a modify keeps what the zone has. A non-nil empty list clears the
+	// zone's own list, back to that default. A non-empty one replaces the
+	// zone's allow-notify, the template's included.
+	AllowNotify *[]AclEntry
 	// ApiOwner is the caller's API owner (CallerApiOwner): the owner an
 	// add gives the zone, and the owner of an inline TSIG key that an add
 	// or a modify puts into the keystore. A modify never changes the zone's
 	// owner; `zone setowner` does. Empty is "api".
 	ApiOwner string
+}
+
+// validateApiAllowNotify checks an allow_notify list given with a zone add or
+// modify, by the rules the config file's allow-notify gets (ValidateACL): an
+// explicit prefix (a single address as /32 or /128; a bare address is
+// refused), and a key that is NOKEY, BLOCKED or a TSIG key this server has.
+// staged is the inline TSIG key of the same request, which counts as one the
+// server has. Peer references (peers:) are config-file syntax and are refused
+// here, as are the fields only a peer expansion fills.
+func (conf *Config) validateApiAllowNotify(name string, acl []AclEntry, staged *TsigDetails) error {
+	for _, e := range acl {
+		switch {
+		case len(e.PeersRef) > 0:
+			return fmt.Errorf("zone %s: allow_notify: peer references are not accepted over the API; give each entry as {Prefix, Key}", name)
+		case e.TLSIdentity != nil || e.PeerName != "":
+			return fmt.Errorf("zone %s: allow_notify: entry %q: only Prefix and Key may be given", name, e.Prefix)
+		case strings.TrimSpace(e.Prefix) == "":
+			return fmt.Errorf("zone %s: allow_notify: an entry has no Prefix (e.g. 192.0.2.1/32)", name)
+		case e.Key == "":
+			return fmt.Errorf("zone %s: allow_notify: entry %q has no Key (NOKEY for unsigned NOTIFYs, BLOCKED to refuse, or a TSIG key name)", name, e.Prefix)
+		}
+	}
+	keyOK := func(k string) bool { return conf.tsigKeyAcceptable(k, staged) }
+	if err := ValidateACL(acl, keyOK); err != nil {
+		return fmt.Errorf("zone %s: allow_notify: %v", name, err)
+	}
+	return nil
+}
+
+// apiAllowNotifyList is the list an allow_notify gives the zone: nil for an
+// empty one (back to the default), else a copy carrying only Prefix and Key.
+func apiAllowNotifyList(acl []AclEntry) []AclEntry {
+	if len(acl) == 0 {
+		return nil
+	}
+	out := make([]AclEntry, len(acl))
+	for i, e := range acl {
+		out[i] = AclEntry{Prefix: strings.TrimSpace(e.Prefix), Key: e.Key}
+	}
+	return out
 }
 
 // stageInlineTsigKey validates an inline TSIG key supplied with an add/modify
@@ -1112,7 +1170,11 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 	}
 
 	// Primary zones take the template-constrained path (dynamic_primary.go).
+	// allow-notify is a secondary's: who may tell it to refresh.
 	if in.Type == Primary {
+		if in.AllowNotify != nil && len(*in.AllowNotify) > 0 {
+			return "", fmt.Errorf("zone %s: allow_notify applies to secondary zones only", name)
+		}
 		return conf.provisionDynamicPrimary(ctx, in, fromAPI)
 	}
 
@@ -1150,6 +1212,14 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 		if err := validatePrimariesXoT(in.Primaries); err != nil {
 			return "", fmt.Errorf("zone %s: %v", name, err)
 		}
+	}
+	// The zone's own allow-notify, if the request gives one.
+	var allowNotifyOverride []AclEntry
+	if in.AllowNotify != nil {
+		if err := conf.validateApiAllowNotify(name, *in.AllowNotify, staged); err != nil {
+			return "", err
+		}
+		allowNotifyOverride = apiAllowNotifyList(*in.AllowNotify)
 	}
 
 	options := in.Options
@@ -1221,6 +1291,9 @@ func (conf *Config) ProvisionDynamicZone(ctx context.Context, in DynamicZoneInpu
 		Template:    in.Template,
 
 		SuppressedOptions: suppressedOptions,
+		// Here for the same reason as TransferSrc: the persist below writes
+		// it.
+		AllowNotifyOverride: allowNotifyOverride,
 	}
 	// Before Zones.Set and the persist below, which writes it.
 	zd.setApiOwner(inputApiOwner(in.ApiOwner))
@@ -1376,6 +1449,10 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 
 	stopZonePublisher(name)
 	Zones.Remove(name)
+	// Drop the zone's NOTIFY record with the zone itself, before the config
+	// rewrite below can fail: a zone added later under this name has received
+	// none of these NOTIFYs, whether or not this removal reached the file.
+	notifyRecv().forget(name)
 	// Bump generation AFTER removing from the map so any refresh goroutine that
 	// snapshotted the old generation fails the pre-persist guard (B5b) and does
 	// not resurrect the files we are about to remove.
@@ -1423,7 +1500,6 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 			lg.Warn("RemoveDynamicZone: failed to remove refresh state", "zone", name, "error", err)
 		}
 	}
-
 	// Also the zone's actual file when it differs (a template-expanded
 	// primary's file lives at the template's pattern path, not under
 	// zonedirectory:). An API-managed zone is disposable by construction.
@@ -1503,6 +1579,11 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 	}
 	if err := validatePrimariesXoT(in.Primaries); err != nil {
 		return "", fmt.Errorf("zone %s: %v", name, err)
+	}
+	if in.AllowNotify != nil {
+		if err := conf.validateApiAllowNotify(name, *in.AllowNotify, staged); err != nil {
+			return "", err
+		}
 	}
 
 	// Resolve any new primaries up front, before mutating state, so a
@@ -1606,6 +1687,13 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 		notify, allowNotify, downstreams, downstreamAuth = nil, nil, nil, nil
 		notifyRetries, notifyRetryInterval = nil, 0
 	}
+	// The zone's own allow-notify is not the template's, so a template
+	// change leaves it alone. The request keeps it (nil), clears it (empty)
+	// or replaces it.
+	allowNotifyOverride := append([]AclEntry(nil), oldZd.AllowNotifyOverride...)
+	if in.AllowNotify != nil {
+		allowNotifyOverride = apiAllowNotifyList(*in.AllowNotify)
+	}
 	// Same reason as the ACLs above: modify does not carry an outbound serial
 	// mode (there is deliberately no API knob for it), so without this a
 	// TSIG-only modify would silently reset a zone that has one to the global
@@ -1667,6 +1755,8 @@ func (conf *Config) ModifyDynamicZone(ctx context.Context, in DynamicZoneInput) 
 
 		notifyRetries:       notifyRetries,
 		notifyRetryInterval: notifyRetryInterval,
+
+		AllowNotifyOverride: allowNotifyOverride,
 	}
 	// The zone keeps its owner across a modify, whoever modifies it.
 	newZd.apiOwner.Store(oldZd.apiOwner.Load())

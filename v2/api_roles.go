@@ -44,8 +44,11 @@ var apiRouteRoles = map[string]map[string]ApiRole{
 		"reload-tsig":              RoleAdmin, // reconciles TSIG secrets into the keystore
 	},
 	"/api/v1/config/paths": {"": RoleReadOnly},
-	// --reset clears counters, as imr-client-stats's does: read-only, as there.
-	"/api/v1/stats": {"client-transports": RoleReadOnly},
+	"/api/v1/stats": {
+		// --reset clears counters, as imr-client-stats's does: read-only, as there.
+		"client-transports": RoleReadOnly,
+		"notify-received":   RoleReadOnly, // the NOTIFY record; changes nothing
+	},
 	"/api/v1/debug": {
 		"rrset":           RoleReadOnly,
 		"validate-rrset":  RoleReadOnly,

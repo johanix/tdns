@@ -1,6 +1,7 @@
 package tdns
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 )
@@ -225,7 +226,9 @@ func TestTsigKeyZoneRefCount_AllFields(t *testing.T) {
 		{"upstream", &ZoneData{ZoneName: "u.example.", Upstreams: []PeerConf{{Key: "k."}}}},
 		{"notify", &ZoneData{ZoneName: "n.example.", Notify: []PeerConf{{Key: "k."}}}},
 		{"allownotify", &ZoneData{ZoneName: "a.example.", AllowNotify: []AclEntry{{Key: "k."}}}},
+		{"primaries", &ZoneData{ZoneName: "p.example.", PrimariesConf: []PeerConf{{Key: "k."}}}},
 		{"downstream", &ZoneData{ZoneName: "d.example.", Downstreams: []AclEntry{{Key: "k."}}}},
+		{"allownotifyoverride", &ZoneData{ZoneName: "o.example.", AllowNotifyOverride: []AclEntry{{Key: "k."}}}},
 	}
 	for _, tc := range fields {
 		Zones.Set(tc.zd.ZoneName, tc.zd)
@@ -285,5 +288,89 @@ func TestReloadTsigConfig_ReconcileInPlace(t *testing.T) {
 	}
 	if !conf.Internal.TsigKeyStore.Has("live.") || !conf.Internal.TsigKeyStore.Has("api.") {
 		t.Fatalf("cache: %v", conf.Internal.TsigKeyStore.Names())
+	}
+}
+
+// The count reads a zone's key-bearing lists under zd.mu, so it can run while
+// a reload replaces them (refreshengine assigns them under zd.mu). Run with
+// -race: without the lock the reads race the writes.
+func TestTsigKeyZoneRefCount_SafeDuringReload(t *testing.T) {
+	conf := &Config{}
+	zd := &ZoneData{ZoneName: "r.example.", AllowNotifyOverride: []AclEntry{{Key: "k."}}}
+	Zones.Set(zd.ZoneName, zd)
+	t.Cleanup(func() { Zones.Remove("r.example.") })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			zd.mu.Lock()
+			zd.Notify = []PeerConf{{Key: "k."}}
+			zd.AllowNotify = []AclEntry{{Key: "k."}}
+			zd.AllowNotifyOverride = []AclEntry{{Key: "k."}}
+			zd.mu.Unlock()
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		if n := conf.tsigKeyZoneRefCount("k."); n != 1 {
+			t.Fatalf("refcount = %d, want 1", n)
+		}
+	}
+	<-done
+}
+
+// A refresh re-resolves the primaries and writes Upstreams under zd.mu
+// (followResolvedPrimaries), so the count can run during a refresh. Run with
+// -race.
+func TestTsigKeyZoneRefCount_SafeDuringPrimaryResolve(t *testing.T) {
+	conf := &Config{}
+	zd := &ZoneData{ZoneName: "p2.example.", PrimariesConf: []PeerConf{{Addr: "192.0.2.1", Key: "k."}}}
+	Zones.Set(zd.ZoneName, zd)
+	t.Cleanup(func() { Zones.Remove("p2.example.") })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			zd.followResolvedPrimaries(context.Background(), nil)
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		if n := conf.tsigKeyZoneRefCount("k."); n != 1 {
+			t.Fatalf("refcount = %d, want 1", n)
+		}
+	}
+	<-done
+	zd.mu.Lock()
+	up := zd.Upstreams
+	zd.mu.Unlock()
+	if len(up) != 1 || up[0].Addr != "192.0.2.1:53" || up[0].Key != "k." {
+		t.Errorf("upstreams %+v, want the literal primary with port 53 and its key", up)
+	}
+}
+
+// A reload that replaces the primaries while a refresh resolves the old ones
+// keeps its own upstreams: the refresh drops a result for a list that is gone,
+// even when the new list has the same contents (a reload installs a copy).
+func TestSetUpstreamsFor_DropsResultForReplacedList(t *testing.T) {
+	old := []PeerConf{{Addr: "192.0.2.1", Key: NOKEY}}
+	zd := &ZoneData{ZoneName: "p3.example.", PrimariesConf: old}
+	resolved := []PeerConf{{Addr: "192.0.2.1:53", Key: NOKEY}}
+
+	// The reload lands between the refresh's read and its write.
+	reloaded := []PeerConf{{Addr: "192.0.2.1:53", Key: NOKEY}}
+	zd.PrimariesConf = clonePeerConfs(old)
+	zd.Upstreams = reloaded
+	if zd.setUpstreamsFor(old, resolved) {
+		t.Error("wrote upstreams resolved from a list a reload replaced")
+	}
+	if &zd.Upstreams[0] != &reloaded[0] {
+		t.Error("the reload's upstreams were overwritten")
+	}
+
+	// The current list is written.
+	if !zd.setUpstreamsFor(zd.PrimariesConf, resolved) || &zd.Upstreams[0] != &resolved[0] {
+		t.Error("did not write upstreams resolved from the current list")
+	}
+	if zd.setUpstreamsFor(nil, resolved) {
+		t.Error("wrote upstreams for an empty list")
 	}
 }
