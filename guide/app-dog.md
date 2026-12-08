@@ -70,6 +70,10 @@ $ dog -x 192.0.2 AXFR @ns1.example.com
 - An **IPv6 address** becomes its 32 nibbles reversed under `ip6.arpa`. An
   IPv4-mapped address (`::ffff:192.0.2.1`) is written as IPv6 and so goes under
   `ip6.arpa`, as in dig.
+- A **`%zone`** (`fe80::1%en0`) is dropped: dog asks about the address as
+  written. dig 9.20 on macOS writes the interface's index into the address
+  instead (`fe80::1%en0` becomes `fe80:10::1` when `en0` is interface 16) and
+  so asks about a different address.
 - The type defaults to **PTR**; a type given as well replaces it, and holds for
   every name on the command line.
 - `-x` can be **repeated**, and a name can be given beside it: each `-x` name
@@ -78,8 +82,8 @@ $ dog -x 192.0.2 AXFR @ns1.example.com
   queries go first.
 - dig reverses any dotted string at all; dog refuses an argument that is not an
   address (a name, an octet over 255 or with a leading zero, an address with a
-  port or a `%zone`), so a typo is an error rather than a query for a name that
-  does not exist. An RFC 2317 name such as `0/25.2.0.192.in-addr.arpa` can be
+  port), so a typo is an error rather than a query for a name that does not
+  exist. An RFC 2317 name such as `0/25.2.0.192.in-addr.arpa` can be
   given as a name.
 
 ### `-4` and `-6`

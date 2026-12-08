@@ -43,7 +43,10 @@ func TestReverseName(t *testing.T) {
 		{"192.0.2.0/24", "", "not an IPv4 or IPv6 address"},
 		{"2001:db8::zz", "", "not an IPv4 or IPv6 address"},
 		{"2001:db8::/32", "", "not an IPv4 or IPv6 address"},
-		{"fe80::1%en0", "", "leave out the zone (%en0)"},
+		// The zone is dropped: the same name as fe80::1. (dig on macOS
+		// writes en0's interface index into the address instead.)
+		{"fe80::1%en0", "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa.", ""},
+		{"fe80::1%17", "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa.", ""},
 	} {
 		got, err := reverseName(tc.addr)
 		switch {

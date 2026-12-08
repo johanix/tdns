@@ -757,9 +757,12 @@ func reverseName(addr string) (string, error) {
 		if err != nil || !ip.Is6() {
 			return "", fmt.Errorf("-x %s: not an IPv4 or IPv6 address", addr)
 		}
-		if ip.Zone() != "" {
-			return "", fmt.Errorf("-x %s: leave out the zone (%%%s)", addr, ip.Zone())
-		}
+		// A zone (fe80::1%en0) names an interface on this host and has no
+		// place in the reverse name, so dog drops it (As16 leaves it out)
+		// and asks about the address as written. dig 9.20 on macOS does
+		// not: for a known interface it writes the interface index into
+		// the second 16-bit group (fe80::1%en0 becomes fe80:10::1 when en0
+		// is interface 16) and asks about that other address.
 		const hexdigits = "0123456789abcdef"
 		b := ip.As16()
 		var sb strings.Builder
