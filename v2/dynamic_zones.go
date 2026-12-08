@@ -1449,6 +1449,10 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 
 	stopZonePublisher(name)
 	Zones.Remove(name)
+	// Drop the zone's NOTIFY record with the zone itself, before the config
+	// rewrite below can fail: a zone added later under this name has received
+	// none of these NOTIFYs, whether or not this removal reached the file.
+	notifyRecv().forget(name)
 	// Bump generation AFTER removing from the map so any refresh goroutine that
 	// snapshotted the old generation fails the pre-persist guard (B5b) and does
 	// not resurrect the files we are about to remove.
@@ -1496,10 +1500,6 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 			lg.Warn("RemoveDynamicZone: failed to remove refresh state", "zone", name, "error", err)
 		}
 	}
-	// And its NOTIFY record, for the same reason: a zone added later under
-	// this name has received none of these NOTIFYs.
-	notifyRecv().forget(name)
-
 	// Also the zone's actual file when it differs (a template-expanded
 	// primary's file lives at the template's pattern path, not under
 	// zonedirectory:). An API-managed zone is disposable by construction.

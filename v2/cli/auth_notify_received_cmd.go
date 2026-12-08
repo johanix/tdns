@@ -159,7 +159,7 @@ func writeNotifyZone(b *strings.Builder, z tdns.NotifyZoneRecord) {
 			phrases = append(phrases, []string{fmt.Sprintf("serial %d", *r.Serial)})
 		}
 		packPhrases(b, lead, indent, phrases, notifyReceivedWidth)
-		for _, l := range wrapText(r.Detail, notifyReceivedWidth-len(indent)) {
+		for _, l := range wrapDetail(r.Detail, notifyReceivedWidth-len(indent)) {
 			b.WriteString(indent + l + "\n")
 		}
 	}
@@ -171,6 +171,21 @@ func writeNotifyZone(b *strings.Builder, z tdns.NotifyZoneRecord) {
 		}
 	}
 	packPhrases(b, lead, indent, phrases, notifyReceivedWidth)
+}
+
+// wrapDetail wraps a refusal's detail text in lines of at most width columns.
+// Words wrap as in wrapText. A word too long for a line of its own, such as an
+// approved key name of two long labels, is cut into pieces that fit.
+func wrapDetail(s string, width int) []string {
+	var out []string
+	for _, l := range wrapText(s, width) {
+		for len(l) > width {
+			out = append(out, l[:width])
+			l = l[width:]
+		}
+		out = append(out, l)
+	}
+	return out
 }
 
 // packPhrases writes phrases, joined by ", ", in lines of at most width

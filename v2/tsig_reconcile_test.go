@@ -225,7 +225,9 @@ func TestTsigKeyZoneRefCount_AllFields(t *testing.T) {
 		{"upstream", &ZoneData{ZoneName: "u.example.", Upstreams: []PeerConf{{Key: "k."}}}},
 		{"notify", &ZoneData{ZoneName: "n.example.", Notify: []PeerConf{{Key: "k."}}}},
 		{"allownotify", &ZoneData{ZoneName: "a.example.", AllowNotify: []AclEntry{{Key: "k."}}}},
+		{"primaries", &ZoneData{ZoneName: "p.example.", PrimariesConf: []PeerConf{{Key: "k."}}}},
 		{"downstream", &ZoneData{ZoneName: "d.example.", Downstreams: []AclEntry{{Key: "k."}}}},
+		{"allownotifyoverride", &ZoneData{ZoneName: "o.example.", AllowNotifyOverride: []AclEntry{{Key: "k."}}}},
 	}
 	for _, tc := range fields {
 		Zones.Set(tc.zd.ZoneName, tc.zd)
@@ -286,4 +288,31 @@ func TestReloadTsigConfig_ReconcileInPlace(t *testing.T) {
 	if !conf.Internal.TsigKeyStore.Has("live.") || !conf.Internal.TsigKeyStore.Has("api.") {
 		t.Fatalf("cache: %v", conf.Internal.TsigKeyStore.Names())
 	}
+}
+
+// The count reads a zone's key-bearing lists under zd.mu, so it can run while
+// a reload replaces them (refreshengine assigns them under zd.mu). Run with
+// -race: without the lock the reads race the writes.
+func TestTsigKeyZoneRefCount_SafeDuringReload(t *testing.T) {
+	conf := &Config{}
+	zd := &ZoneData{ZoneName: "r.example.", AllowNotifyOverride: []AclEntry{{Key: "k."}}}
+	Zones.Set(zd.ZoneName, zd)
+	t.Cleanup(func() { Zones.Remove("r.example.") })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			zd.mu.Lock()
+			zd.Notify = []PeerConf{{Key: "k."}}
+			zd.AllowNotify = []AclEntry{{Key: "k."}}
+			zd.AllowNotifyOverride = []AclEntry{{Key: "k."}}
+			zd.mu.Unlock()
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		if n := conf.tsigKeyZoneRefCount("k."); n != 1 {
+			t.Fatalf("refcount = %d, want 1", n)
+		}
+	}
+	<-done
 }

@@ -2,7 +2,11 @@ package tdns
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // newTestConfigForCores builds a minimal Config with a drained RefreshZoneCh so
@@ -145,6 +149,38 @@ func TestRemoveDynamicZone_GuardAndGenerationBump(t *testing.T) {
 	// Deleting a missing zone errors.
 	if _, err := conf.RemoveDynamicZone("nope.example"); err == nil {
 		t.Error("expected error deleting a non-existent zone")
+	}
+}
+
+// A removal that cannot rewrite the dynamic config file still drops the
+// zone's NOTIFY record: the zone has left memory, and a zone added again
+// under its name has received none of those NOTIFYs.
+func TestRemoveDynamicZone_ForgetsNotifyRecordWhenConfigWriteFails(t *testing.T) {
+	resetZonesForTest()
+	conf, _ := newTestConfigForCores(t)
+	saved := notifyRecordPtr.Load()
+	notifyRecordPtr.Store(newNotifyRecord(time.Now()))
+	t.Cleanup(func() { notifyRecordPtr.Store(saved) })
+
+	in := DynamicZoneInput{Name: "fail.example", Type: Secondary, Primaries: []PeerConf{{Addr: "192.0.2.1:53", Key: NOKEY}}}
+	if _, err := conf.ProvisionDynamicZone(context.Background(), in, true); err != nil {
+		t.Fatalf("add failed: %v", err)
+	}
+	notifyRecv().accepted("fail.example.", "192.0.2.1", nil, time.Now())
+
+	// A config file under a regular file cannot be written.
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	conf.DynamicZones.ConfigFile = filepath.Join(notADir, "dynamic.yaml")
+
+	_, err := conf.RemoveDynamicZone("fail.example")
+	if err == nil || !strings.Contains(err.Error(), "removed from memory") {
+		t.Fatalf("err %v, want the failed config rewrite", err)
+	}
+	if zs := notifyRecv().report(nil).Zones; len(zs) != 0 {
+		t.Errorf("NOTIFY record kept %+v after the zone left memory", zs)
 	}
 }
 

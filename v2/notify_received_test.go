@@ -270,8 +270,8 @@ func notifySOA(zone string, serial *uint32, tsigKey string) *dns.Msg {
 	m.SetNotify(zone)
 	if serial != nil {
 		m.Answer = []dns.RR{&dns.SOA{
-			Hdr:    dns.RR_Header{Name: zone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
-			Ns:     "ns.example.com.", Mbox: "hostmaster.example.com.", Serial: *serial,
+			Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
+			Ns:  "ns.example.com.", Mbox: "hostmaster.example.com.", Serial: *serial,
 			Refresh: 3600, Retry: 600, Expire: 86400, Minttl: 300,
 		}}
 	}

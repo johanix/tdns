@@ -149,9 +149,48 @@ func TestFormatNotifyReceived(t *testing.T) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
 	}
-	// A source refused once has no separate first time.
-	if strings.Contains(out, "(acl), last 2026-12-06 10:15:02, first") {
-		t.Errorf("a single refusal shows a first time:\n%s", out)
+	// A source refused once has no separate first time. Rendered alone, so
+	// the check finds the label wherever the line breaks.
+	var single strings.Builder
+	writeNotifyZone(&single, tdns.NotifyZoneRecord{Zone: "d.example.org.", Refused: []tdns.NotifyRefused{
+		{Source: "198.51.100.7", Count: 1, First: t0, Last: t0, Reason: "acl", Detail: "source 198.51.100.7 not permitted by allow-notify"},
+	}})
+	if strings.Contains(single.String(), "first ") {
+		t.Errorf("a single refusal shows a first time:\n%s", single.String())
+	}
+}
+
+// A detail word too long for a line, here an approved key of two 50-character
+// labels, is cut to fit, and no character of it is lost.
+func TestWriteNotifyZoneCutsLongDetailWords(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 10, 15, 2, 0, time.UTC)
+	key := strings.Repeat("k", 50) + "." + strings.Repeat("l", 50) + "."
+	var b strings.Builder
+	writeNotifyZone(&b, tdns.NotifyZoneRecord{Zone: "example.com.", Refused: []tdns.NotifyRefused{
+		{Source: "192.0.2.9", Count: 1, First: t0, Last: t0, Reason: "tsig",
+			Detail: "unsigned, approved keys: [" + key + "]"},
+	}})
+	out := b.String()
+	checkWidth(t, out)
+	if joined := strings.Join(strings.Fields(out), ""); !strings.Contains(joined, "["+key+"]") {
+		t.Errorf("the key is not all there:\n%s", out)
+	}
+}
+
+func TestWrapDetail(t *testing.T) {
+	for _, tc := range []struct {
+		in    string
+		width int
+		want  []string
+	}{
+		{"", 10, nil},
+		{"short words wrap as usual", 12, []string{"short words", "wrap as", "usual"}},
+		{"abcdefghijklmnopqrstuvwxy", 10, []string{"abcdefghij", "klmnopqrst", "uvwxy"}},
+		{"a abcdefghij b", 10, []string{"a", "abcdefghij", "b"}},
+	} {
+		if got := wrapDetail(tc.in, tc.width); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("wrapDetail(%q, %d) = %q, want %q", tc.in, tc.width, got, tc.want)
+		}
 	}
 }
 

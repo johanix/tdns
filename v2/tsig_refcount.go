@@ -34,35 +34,29 @@ func (conf *Config) tsigKeyReferencedByZone(keyname string) bool {
 	return conf.tsigKeyZoneRefCount(keyname) > 0
 }
 
+// zoneDataReferencesTsigKey reports whether zd names cname in any of its
+// key-bearing lists. A config reload and the refresh engine replace these
+// lists under zd.mu, so it copies them under that lock and scans the copies.
+// The caller must not hold zd.mu. The lock order is confMu, then the KeyDB
+// transaction, then zd.mu: the reload and the keystore API reach here holding
+// the first two, and no code that holds zd.mu takes either of them.
 func zoneDataReferencesTsigKey(zd *ZoneData, cname string) bool {
-	for _, p := range zd.PrimariesConf {
-		if dns.CanonicalName(p.Key) == cname {
-			return true
+	zd.mu.Lock()
+	peers := [][]PeerConf{zd.PrimariesConf, zd.Upstreams, zd.Notify}
+	acls := [][]AclEntry{zd.AllowNotify, zd.AllowNotifyOverride, zd.Downstreams}
+	zd.mu.Unlock()
+	for _, list := range peers {
+		for _, p := range list {
+			if dns.CanonicalName(p.Key) == cname {
+				return true
+			}
 		}
 	}
-	for _, p := range zd.Upstreams {
-		if dns.CanonicalName(p.Key) == cname {
-			return true
-		}
-	}
-	for _, p := range zd.Notify {
-		if dns.CanonicalName(p.Key) == cname {
-			return true
-		}
-	}
-	for _, e := range zd.AllowNotify {
-		if dns.CanonicalName(e.Key) == cname {
-			return true
-		}
-	}
-	for _, e := range zd.AllowNotifyOverride {
-		if dns.CanonicalName(e.Key) == cname {
-			return true
-		}
-	}
-	for _, e := range zd.Downstreams {
-		if dns.CanonicalName(e.Key) == cname {
-			return true
+	for _, list := range acls {
+		for _, e := range list {
+			if dns.CanonicalName(e.Key) == cname {
+				return true
+			}
 		}
 	}
 	return false
