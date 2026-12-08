@@ -616,7 +616,8 @@ func (zd *ZoneData) syncWithParentVia(ctx context.Context, kdb *KeyDB, notifyq c
 // the parent advertised another transport that would have worked.
 //
 // All failures are returned together. A caller shown only the last one cannot
-// tell which transport was even expected to work.
+// tell which transport was even expected to work. Their errors stay in the
+// chain (syncSchemesFailed).
 //
 // One error does end the walk: errDelegationNotAllRead, from an analysis that
 // could not read all of the parent's delegation. That is not a transport
@@ -628,6 +629,7 @@ func (zd *ZoneData) walkSyncPlan(ctx context.Context, plan *ParentSyncPlan,
 	send func(SyncCandidate) (string, error)) (string, error) {
 
 	var failures []string
+	var errs []error
 	for _, cand := range plan.Candidates {
 		// Each candidate is a network round trip over a different transport, and
 		// the senders observe cancellation unevenly -- ProxyUpdateParent reaches
@@ -659,11 +661,29 @@ func (zd *ZoneData) walkSyncPlan(ctx context.Context, plan *ParentSyncPlan,
 		lgDns.Warn("delegation sync: scheme failed, trying the next one",
 			"zone", zd.ZoneName, "scheme", cand.Scheme, "err", err)
 		failures = append(failures, fmt.Sprintf("%s failed: %v", cand.Scheme, err))
+		errs = append(errs, err)
 	}
 
-	return "", fmt.Errorf("zone %s: every available sync scheme failed: %s [%s]",
-		zd.ZoneName, strings.Join(failures, "; "), plan.Summary())
+	return "", syncSchemesFailed{
+		msg: fmt.Sprintf("zone %s: every available sync scheme failed: %s [%s]",
+			zd.ZoneName, strings.Join(failures, "; "), plan.Summary()),
+		errs: errs,
+	}
 }
+
+// syncSchemesFailed is the walk's error when every scheme failed. Its text
+// names each failure, and it keeps each failure's error, so a caller can ask
+// what ended a scheme: errors.Is(err, context.Canceled) tells a sync that was
+// cancelled from one the parent refused. With the text alone it could not: a
+// leader whose UPDATE it stopped on purpose, mid-retry, saw "every available
+// sync scheme failed" and logged it as a failed sync.
+type syncSchemesFailed struct {
+	msg  string
+	errs []error
+}
+
+func (e syncSchemesFailed) Error() string   { return e.msg }
+func (e syncSchemesFailed) Unwrap() []error { return e.errs }
 
 // proxyAnalysisFromSyncStatus synthesises the change analysis that the NOTIFY
 // path needs, from a parent-vs-child comparison rather than from a transfer

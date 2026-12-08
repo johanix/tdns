@@ -38,10 +38,42 @@ var ToolName = "tdns-ncli"
 
 // knownInstanceRoles are the roles an apiservers entry may ask to be wired as:
 // the ones with a NewXxxTree factory (auth and agent here; imr registers itself
-// from imr_tree.go).
+// from imr_tree.go, and a downstream CLI adds its own with
+// RegisterInstanceRole).
 var knownInstanceRoles = map[string]func(use, role string) *cobra.Command{
 	"auth":  NewAuthTree,
 	"agent": NewAgentTree,
+}
+
+// RegisterInstanceRole lets an apiservers entry with role: role and a name of
+// its own be wired as an instance (WireInstanceTrees), with a command tree
+// that newTree builds. It is the hook a downstream CLI uses to wire the
+// instances of its own daemons with this package's code rather than a copy of
+// it: tdns-mpcli registers signer, combiner, agent and auditor with its own
+// tree factories, and its root then calls InitDefaultHelpCmd and
+// InitDefaultCompletionCmd, WireInstanceTrees before Execute, and
+// InitApiClients after the config load, as tdns-ncli's root does.
+//
+// newTree builds the tree for one instance. use is the command word and role
+// the key GetApiClient resolves to the instance's client; WireInstanceTrees
+// passes the entry's name for both. Each call must return a new tree, tagged
+// with role at its root (TagRole), that shares no command with any other
+// tree.
+//
+// This decides only which roles may have instances, and how their trees are
+// built. The role's own entry, the one named after the role and reached
+// through the role's own tree, is registered with RegisterRole, not here.
+//
+// A later call for the same role replaces the earlier factory, as with
+// RegisterRole, so a downstream package can put its own tree in place of an
+// upstream one (tdns-mp's agent for tdns's). As RegisterRole, call it only
+// from init() or before Execute. An empty role or a nil newTree is a
+// programming error, and panics.
+func RegisterInstanceRole(role string, newTree func(use, role string) *cobra.Command) {
+	if role == "" || newTree == nil {
+		panic(fmt.Sprintf("RegisterInstanceRole(%q): needs a role and a tree factory", role))
+	}
+	knownInstanceRoles[role] = newTree
 }
 
 // ConfigPathFromArgs finds the config file the user asked for, WITHOUT running

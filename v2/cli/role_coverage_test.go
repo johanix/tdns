@@ -257,10 +257,9 @@ func TestConfigCheckHelpNamesNoBogusPath(t *testing.T) {
 // and the primary-zone refusal, and running signing checks that cannot apply.
 // (CodeRabbit, PR #544 round 2.)
 //
-// Note no agent instance can be WIRED yet — knownInstanceRoles only carries
-// "auth" — so this is latent rather than live. It is pinned now because the
-// day "agent" is added there, six silent misclassifications would arrive with
-// it.
+// Agent instances are wired (knownInstanceRoles carries "agent", and a
+// downstream CLI may add more with RegisterInstanceRole), so this is live:
+// it pins the classification, which six behaviour branches depend on.
 func TestAgentFlavouredInstanceIsClassifiedAsAnAgent(t *testing.T) {
 	saved := apiConfig
 	t.Cleanup(func() { apiConfig = saved })

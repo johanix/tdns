@@ -183,10 +183,46 @@ func foldLookup(m interface{}, key string) (interface{}, bool) {
 	return nil, false
 }
 
+// cliConfigSections are the sections of a CLI config that the CLI commands
+// calling MainInit read from Config: auth report, and the KSK rollover
+// commands (keystore dnssec ds-push and query-parent, and the rollover
+// commands run with --offline). log: is the logging, and the one section
+// ValidateConfig requires of the CLI. keys: holds the TSIG keys. imrengine:
+// and dnssec: (large-algorithms, dnskey-query-transport, policies) set up
+// the IMR those commands start (StartImrForCli) and hold the policies they
+// look up. db.file they read through viper, which ParseConfig loads with
+// the whole file.
+var cliConfigSections = []string{"log", "keys", "imrengine", "dnssec"}
+
+// configSectionsForApp is the part of configMap that decodeConfigMap decodes
+// into Config. For a daemon it is the whole map. The CLI hands MainInit its
+// own config, whose schema is not a daemon's: its zones: is a list of zone
+// names where a daemon's is a list of zone configs, and apiservers: and
+// client: are the CLI's alone. Decoded as a daemon's config, the file was
+// refused. So for the CLI only cliConfigSections are decoded, and the rest
+// of the file is left to the CLI. Keys match as the decoder matches them,
+// case ignored.
+func configSectionsForApp(configMap map[string]interface{}) map[string]interface{} {
+	if Globals.App.Type != AppTypeCli {
+		return configMap
+	}
+	m := make(map[string]interface{}, len(cliConfigSections))
+	for k, v := range configMap {
+		for _, s := range cliConfigSections {
+			if strings.EqualFold(k, s) {
+				m[k] = v
+			}
+		}
+	}
+	return m
+}
+
 // decodeConfigMap is the decode half alone, for callers that already hold a
 // settings map. Same strictness, same hooks, same tag: a divergence here is a
-// checker that disagrees with the daemon.
+// checker that disagrees with the daemon. For the CLI it decodes only the
+// sections the CLI reads (configSectionsForApp).
 func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstructure.Metadata) error {
+	configMap = configSectionsForApp(configMap)
 	if err := rejectMovedConfigKeys(configMap); err != nil {
 		return err
 	}

@@ -755,6 +755,16 @@ func TestARefreshSyncWithNoUsableSchemeMarksTheParent(t *testing.T) {
 	if !zd.delegationOutOfStep.Load() {
 		t.Error("a difference not sent for want of a usable scheme left the parent marked in step")
 	}
+
+	// A scheme that was tried and failed with an ErrNoUsableDsync of its
+	// own (a BADKEY re-bootstrap's DSYNC lookup) is a failed send: retried
+	// (CodeRabbit on a3c17a8d)
+	rec = runArm(t, zd, refreshRequest(zd), func() (DelegationSyncStatus, error) {
+		return DelegationSyncStatus{ZoneName: zd.ZoneName}, nil
+	}, schemeFailedNoUsableDsync(t, zd.ZoneName))
+	if len(rec.synced) != 1 || len(rec.requeued) != 1 {
+		t.Errorf("a scheme's own ErrNoUsableDsync: %d sends and %d retries, want 1 and 1", len(rec.synced), len(rec.requeued))
+	}
 }
 
 // A refresh sync whose difference went by NOTIFY marks the parent: the

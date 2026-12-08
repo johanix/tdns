@@ -280,3 +280,42 @@ func TestASetupWithNoUpdateTargetIsOneWarning(t *testing.T) {
 		t.Errorf("a refused bootstrap was not logged as an ERROR\n%s", logs)
 	}
 }
+
+// schemeFailedNoUsableDsync is the walk's error when its one scheme failed
+// with an ErrNoUsableDsync of its own: an UPDATE whose BADKEY re-bootstrap
+// looked up the parent's DSYNC and found no UPDATE target.
+func schemeFailedNoUsableDsync(t *testing.T, zone string) error {
+	t.Helper()
+	zd := &ZoneData{ZoneName: zone}
+	plan := &ParentSyncPlan{Parent: "example.", Candidates: []SyncCandidate{{Scheme: "UPDATE"}}}
+	_, err := zd.walkSyncPlan(context.Background(), plan, func(SyncCandidate) (string, error) {
+		return "", fmt.Errorf("re-bootstrap after BADKEY failed: zone %s: %w", zone, ErrNoUsableDsync)
+	})
+	if !errors.Is(err, ErrNoUsableDsync) {
+		t.Fatalf("the walk's error %v does not hold the scheme's ErrNoUsableDsync", err)
+	}
+	return err
+}
+
+// Only the plan's own verdict says that nothing usable was found and
+// nothing was sent. The walk's error keeps each scheme's error, so it can
+// hold an ErrNoUsableDsync of a scheme that was tried and failed. That sync
+// failed: it is retried, and it is not answered as nothing sent (CodeRabbit
+// on a3c17a8d).
+func TestNothingUsableIsThePlansOwnVerdict(t *testing.T) {
+	captureDnsLog(t)
+	zd := &ZoneData{ZoneName: "verdict.nodsync.example."}
+	plan := &ParentSyncPlan{Parent: "nodsync.example.", discovered: true, Skipped: []SkippedScheme{
+		{Scheme: "all", Reason: "parent nodsync.example. publishes no DSYNC records"}}}
+	if err := zd.planUsable(plan); !nothingUsable(err) {
+		t.Errorf("the plan's own ErrNoUsableDsync: nothingUsable is false for %v", err)
+	}
+	if err := schemeFailedNoUsableDsync(t, zd.ZoneName); nothingUsable(err) {
+		t.Errorf("a scheme's own ErrNoUsableDsync, in the walk's error: nothingUsable is true for %v", err)
+	}
+	for _, err := range []error{nil, errors.New("the parent answered SERVFAIL")} {
+		if nothingUsable(err) {
+			t.Errorf("nothingUsable is true for %v", err)
+		}
+	}
+}

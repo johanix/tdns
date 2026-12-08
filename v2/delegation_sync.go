@@ -1109,7 +1109,7 @@ func handleSyncDelegationWith(ds DelegationSyncRequest, steps syncDelegationStep
 		return
 	}
 	msg, rcode, _, scheme, err := steps.sync(dss)
-	if errors.Is(err, ErrNoUsableDsync) {
+	if nothingUsable(err) {
 		// Not a failure: warned about once (planUsable), and nothing to retry
 		// through. But the parent lacks the change now.
 		lgDns.Debug("DelegationSyncher: nothing sent", "zone", ds.ZoneName, "reason", err)
@@ -1560,7 +1560,7 @@ func (zd *ZoneData) runExplicitSyncWith(analyse func() (DelegationSyncStatus, er
 	// Not in sync, let's fix that.
 	a := send(syncstate)
 	syncstate.Scheme = a.scheme
-	if errors.Is(a.err, ErrNoUsableDsync) {
+	if nothingUsable(a.err) {
 		// Not a failure: the answer says why nothing was sent, with no
 		// error (planUsable warned once), and nothing retries, since there
 		// is nothing usable to retry through. But the parent lacks the
