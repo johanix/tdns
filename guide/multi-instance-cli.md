@@ -385,9 +385,12 @@ Both commands check the binary and the config file before they stop or
 start anything: a binary that does not exist, or is not an executable
 file, or a config file (`config-file:`, or the `--config` of
 `command:`) that is not there or cannot be read, is refused with the
-running daemon left alone. `restart --update` installs a newer
-`$TMPDIR/<binary>` (named as the binary it replaces: `tdns-signer` for
-the signer) over the daemon's binary, and checks it first too.
+running daemon left alone. `daemon start` asks the daemon first: one
+that answers is left alone, as its help says, and the binary and the
+config file are checked only when nothing runs. `restart --update`
+installs a newer `$TMPDIR/<binary>` (named as the binary it replaces:
+`tdns-signer` for the signer) over the daemon's binary, and checks it
+first too.
 `common.command`, one command for every role, is deprecated: it is used
 only for a role with no binary of its own, which none of tdns-cli's roles
 is. A downstream CLI registers each of its roles'
