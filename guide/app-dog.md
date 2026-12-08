@@ -105,6 +105,9 @@ $ dog -4 @ns1.example.com www.example.com AAAA
 | `+pin=<spki-b64>` | Verify the server cert by SPKI pin (encrypted transport) |
 | `+tlsa` | DANE-verify the server cert against `_port._tcp.<server>` (encrypted transport) |
 | `+showpin` | Print the server cert's SPKI pin (for use with `+pin=`/`pins:`) |
+| `+discover` | Ask `@server` which transports it offers and print what it finds; with a query, send it over the encrypted endpoint with the largest share. See [Transport discovery](#transport-discovery) |
+| `+discover=udp\|dot\|doq\|doh` | The same, but send the query over that transport |
+| `+ddrstrict` | With `+discover`: refuse a resolver's endpoints that are neither verified nor opportunistic (RFC 9462). `+cafile=` gives the roots they are verified against |
 | `+OPCODE=QUERY\|NOTIFY\|UPDATE` | Set the opcode (numeric 0/4/5 also accepted) |
 | `+OOTS`, `+OOTS=opt_in` | EDNS(0) transport-signaling option. Presence-only in the -03 draft: `opt_in` and `1` are the only accepted arguments, and `+oots=opt_out` is rejected |
 | `+ER=<agent.domain>` | EDNS(0) Error Reporting, RFC 9567 |
@@ -116,6 +119,66 @@ A truncated UDP response is retried over TCP automatically. `+time=` and
 bounds the `+sigchase` chain walker. Only a transport failure is retried: a
 response that came back — SERVFAIL, NXDOMAIN, or one whose TSIG did not
 verify — is an answer, and asking again cannot change it.
+
+## Transport discovery
+
+`+discover` asks the server which transports it offers, the way
+tdns-traffic and a tdns resolver read it (package `v2/core/discovery`):
+
+```
+dog @192.0.2.1 +discover
+dog @ns1.example.com +discover
+dog @192.0.2.1 www.example.com AAAA +discover
+dog @192.0.2.1 www.example.com AAAA +discover=doh +cafile=ca.pem
+```
+
+The questions go over plain DNS to `@server` on `-p` (default 53). The kind
+of server is decided by its answer, not by how it was written:
+
+- **The RA bit** of the first answer says resolver (set) or auth server
+  (clear). A resolver-style answer to `_dns.resolver.arpa.` proves a resolver
+  whatever RA says, since only a resolver answers that name.
+- **A resolver** is asked `_dns.resolver.arpa. SVCB` (RFC 9462, DDR); one
+  given by name may answer `_dns.<name> SVCB` with the public record (RFC 9462
+  section 5). Its endpoints are alpn `dot`, `doq` and `h2` with a `dohpath`,
+  and each gets a verdict from a TLS handshake: **verified** (the chain
+  verifies and the certificate names the resolver's address, or its name when
+  it was found by name), **opportunistic** (a private or local resolver
+  designating its own address) or **unverified**.
+- **An auth server** is asked `_dns.<name> SVCB`, and its signal is the oots
+  SvcParam. One given by address is named by its PTR. NOTAUTH or REFUSED has
+  the system resolver asked the same question. Its endpoints get the shares a
+  tdns resolver would give them: each encrypted transport with a weight above
+  1 has that weight as its percentage, udp the rest, capped by its own weight.
+- **No signal, or no answer**, leaves udp, with a warning.
+
+The report comes first, as `;;` comments, within 72 columns behind them:
+
+```
+;; discover 192.0.2.1: resolver (RA set): ok: 3 endpoints
+;;   asked _dns.resolver.arpa. SVCB: resolver-style signal
+;;   dot 192.0.2.1:853 33% verified dns.example.net
+;;   doq 192.0.2.1:853 33% verified dns.example.net
+;;   doh 192.0.2.1:443 33% verified dns.example.net /dns-query{?dns}
+;;   ignored: alpn h3
+;; query over dot 192.0.2.1:853 (verified)
+```
+
+With no name to query, that is all. With one, dog sends it over the endpoint
+it chose: with `+discover=<transport>` the first usable one of that
+transport, else the encrypted one with the largest share, else udp. The TLS
+name is the one the endpoint was found with, and a DoH query goes to the
+endpoint's `dohpath` (an oots signal without one: `/dns-query`). A verified
+endpoint's connection is pinned to the certificate the verdict was made on;
+any other is used unverified, with a warning, unless `+ddrstrict` refuses it.
+
+`+discover` picks the transport, so it is refused beside `+tcp`, `+dot`,
+`+doh`, `+doq` or a URL scheme, and it verifies by RFC 9462, so it is refused
+beside `+pin=` and `+tlsa`. `+cafile=` gives the verdict its roots, and
+that is all: it does not make dog refuse an endpoint that fails. That one
+is used with a warning unless `+ddrstrict` refuses it, and with no signal
+at all the query goes over udp. It is for queries: not for `+sigchase`, `+showpin` or zone transfers. `-4`/`-6` and
+`+time=` apply to discovery too.
 
 ## DNSSEC chain validation
 

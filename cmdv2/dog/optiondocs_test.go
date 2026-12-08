@@ -54,6 +54,9 @@ var dogOptions = []struct {
 	{arg: "+tlsa"},
 	{arg: "+showpin"},
 
+	{arg: "+discover"}, {arg: "+discover=dot", doc: "+discover="},
+	{arg: "+ddrstrict"},
+
 	{arg: "+zonemd"}, {arg: "+zmd"},
 	{arg: "+ignoreserial"}, {arg: "+ignser"},
 
@@ -193,6 +196,7 @@ func TestDocumentedValuesAreAccepted(t *testing.T) {
 		"+opcode=0", "+opcode=4", "+opcode=5",
 		"+time=1", "+time=65535", "+tries=1", "+retry=0",
 		"+bufsize=512", "+bufsize=4096", "+bufsiz=1232",
+		"+discover=udp", "+discover=dot", "+discover=doq", "+discover=doh",
 	} {
 		t.Run(arg, func(t *testing.T) {
 			if _, err := ProcessOptions(map[string]string{}, strings.ToUpper(arg), arg); err != nil {

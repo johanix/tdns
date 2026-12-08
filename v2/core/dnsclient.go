@@ -190,6 +190,11 @@ type DNSClient struct {
 	// DoHPath is where a DoH query is POSTed (WithDoHPath): a path as it
 	// appears in the URL, optionally with ?query. Empty is /dns-query.
 	DoHPath string
+	// DoHHost is the Host DoH sends (WithDoHHost); "" is the server as
+	// dialled.
+	DoHHost string
+	// dohPathExact sends DoHPath as it is, "/" too (WithDoHTemplate).
+	dohPathExact bool
 	// logger is where the client logs (WithLogger); nil is the log package's.
 	logger *log.Logger
 }
@@ -267,10 +272,12 @@ const defaultDoHPath = "/dns-query"
 // server, and some resolvers serve each user on a path of their own.
 // target is the path as it appears in the URL, percent-encoding and all,
 // optionally followed by ?query, which is sent as given. "" or "/" keeps
-// /dns-query. No effect on the other transports.
+// /dns-query, also after a WithDoHTemplate. No effect on the other
+// transports.
 func WithDoHPath(target string) DNSClientOption {
 	return func(c *DNSClient) {
 		c.DoHPath = target
+		c.dohPathExact = false
 	}
 }
 
@@ -279,7 +286,7 @@ func WithDoHPath(target string) DNSClientOption {
 func (c *DNSClient) dohURL(hostPort string) string {
 	path, query, _ := strings.Cut(c.DoHPath, "?")
 	switch {
-	case path == "" || path == "/":
+	case path == "" || path == "/" && !c.dohPathExact:
 		path = defaultDoHPath
 	case path[0] != '/':
 		path = "/" + path
@@ -363,9 +370,25 @@ func NewDNSClient(transport Transport, port string, tlsConfig *tls.Config, opts 
 			Timeout:   client.Timeout,
 		}
 	case TransportDoH:
+		// The client's own copy, shared with its transport so that a
+		// change made through c.TLSConfig still applies: net/http adds
+		// h2 and http/1.1 to the NextProtos of the config it is given,
+		// and the caller's is left alone.
+		client.TLSConfig = tlsConfig.Clone()
 		client.HTTPClient = &http.Client{
 			Transport: &http.Transport{
-				TLSClientConfig: tlsConfig,
+				TLSClientConfig: client.TLSConfig,
+				// HTTP/2 is the minimum RECOMMENDED version for DoH
+				// (RFC 8484 section 5.2), and some servers speak no
+				// other. net/http leaves it off for a transport with
+				// its own TLS config unless asked.
+				ForceAttemptHTTP2: true,
+			},
+			// A DNS message is not sent on to another URL: a redirect
+			// to http: would carry it in clear, past the TLS config
+			// and any pin in it. A 3xx is the response, and an error.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
 			},
 			Timeout: client.Timeout,
 		}
@@ -609,6 +632,9 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 		return nil, 0, "", fmt.Errorf("failed to create HTTP request: %v", urlErrCause(err))
 	}
 
+	if c.DoHHost != "" {
+		req.Host = c.DoHHost
+	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 
