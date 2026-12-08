@@ -623,8 +623,9 @@ func binaryProblem(path string) string {
 // them: config-file:, or the --config of command:): it does not exist, or
 // cannot be read, or is a directory, or does not load as the daemon loads
 // it (readDaemonConfig), with its include: files: one of them is gone, or
-// cannot be read. nil when they name none (the daemon's own default) or
-// when it loads. start and restart ask it before anything is stopped or
+// cannot be read; or it has no top-level log: block the daemon takes
+// (tdns.CheckLogConf). nil when they name none (the daemon's own default)
+// or when it loads. start and restart ask it before anything is stopped or
 // started, as daemonBinaryProblem: a restart that stops the daemon and
 // starts another on a config that is gone leaves it down, whichever
 // binary the config's name picked. A file this user may not read, an
@@ -645,16 +646,40 @@ func configFileProblem(entry string, args []string) error {
 		}
 	}
 	if err == nil {
-		abs, aerr := filepath.Abs(cfg)
-		if aerr != nil {
-			return nil
-		}
-		_, lerr := readDaemonConfig(abs)
+		// cfg as the daemon gets it: a cleaned path is another file
+		// when a symlinked directory comes before a "..".
+		_, lerr := readDaemonConfig(cfg)
 		var pe *fs.PathError
 		switch {
 		case lerr == nil:
-			return nil
-		case errors.As(lerr, &pe) && pe.Path != abs:
+			// The daemon sets up its logging first, from the main
+			// file's own top-level log: block, before it reads any
+			// include: file: a log: block in one is not there to it.
+			_, lerr = tdns.CheckLogConf(cfg)
+			if lerr == nil {
+				return nil
+			}
+			if errors.As(lerr, &pe) {
+				err = lerr
+				break
+			}
+			// The daemon's words, every line wrapped at 72, its
+			// indent kept.
+			var why []string
+			for _, l := range strings.Split(lerr.Error(), "\n") {
+				t := strings.TrimLeft(l, " ")
+				if t == "" {
+					why = append(why, "")
+					continue
+				}
+				for _, w := range wrapText(t, 72-(len(l)-len(t))) {
+					why = append(why, l[:len(l)-len(t)]+w)
+				}
+			}
+			return unreadConfig{fmt.Errorf("%s%s\n%s\nFix: correct the config file.", lead,
+				strings.Join(wrapText("does not set up the daemon's logging (from its own top-level log: block, read before any include: file):", 72), "\n"),
+				strings.Join(why, "\n")), lerr}
+		case errors.As(lerr, &pe) && pe.Path != cfg:
 			// An include: file (or one it includes).
 			return unreadConfig{fmt.Errorf("%sincludes\n   %s\nwhich %s.\n%s", lead, pe.Path, pathProblem(lerr),
 				strings.Join(wrapText("Fix: put the included file back, or correct the include: in the config file.", 72), "\n")), lerr}
@@ -907,11 +932,18 @@ Right now this doesn't do much, but later on various services will be able to re
 				// Which program runs the config cannot be told, or it
 				// is another role's (roleLaunch). A daemon that answers
 				// is left alone all the same: nothing is started, so
-				// no program is picked. Else the refusal, and nothing
-				// is started with another command in its place.
-				if _, resp, serr := api.UpdateDaemon(tdns.CommandPost{Command: "status"}, false); serr == nil {
+				// no program is picked. A status ask that fails for
+				// another reason than nothing running there is said,
+				// as below. Else the refusal, and nothing is started
+				// with another command in its place.
+				_, resp, serr := api.UpdateDaemon(tdns.CommandPost{Command: "status"}, false)
+				switch {
+				case serr == nil:
 					reportRunning(resp)
 					return
+				case !tdns.DaemonNotRunning(serr):
+					fmt.Printf("StartDaemon: Error: there is some other problem: %v\n", serr)
+					os.Exit(1)
 				}
 				fmt.Printf("Error: %v\n", err)
 				os.Exit(1)

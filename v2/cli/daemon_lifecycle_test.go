@@ -249,8 +249,8 @@ func lifecycleDir(t *testing.T) (dir, authSock, auth2Sock string) {
 	t.Helper()
 	dir = shortSockDir(t)
 	authSock, auth2Sock = filepath.Join(dir, "a.sock"), filepath.Join(dir, "a2.sock")
-	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), daemonYAML("TDNS-AUTH", "127.0.0.1:8989", "   socket: "+authSock+"\n"))
-	writeFile(t, filepath.Join(dir, "tdns-auth2.yaml"), daemonYAML("TDNS-AUTH", "127.0.0.1:8995", "   socket: "+auth2Sock+"\n"))
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), daemonYAML("TDNS-AUTH", "127.0.0.1:8989", "   socket: "+authSock+"\n"+logBlock))
+	writeFile(t, filepath.Join(dir, "tdns-auth2.yaml"), daemonYAML("TDNS-AUTH", "127.0.0.1:8995", "   socket: "+auth2Sock+"\n"+logBlock))
 	script := "#!/bin/sh\necho \"$@\" > " + filepath.Join(dir, "started") + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "daemon.sh"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)

@@ -109,16 +109,11 @@ func (lc LogConf) rotatingWriter(file string) *lumberjack.Logger {
 	}
 }
 
-// SetupLogging configures the slog-based logging system with lumberjack rotation.
-// It also bridges the old log package so that existing log.Printf calls flow
-// through slog to the same output.
-//
-// Reads the log: section directly from the supplied config file so it can be
-// called BEFORE ParseConfig — that way ParseConfig and its hooks have a live
-// logger to write to. Returns the parsed LogConf so callers can stash it if
-// desired (the full ParseConfig will re-populate Conf.Log from the same input,
-// so a caller that drops the return value is fine).
-func SetupLogging(cfgfile string) (LogConf, error) {
+// CheckLogConf is SetupLogging's check of the log: block of cfgfile, the
+// main config file, without setting up logging: a daemon refuses to start
+// on a file it refuses. For the CLI, which asks it before it starts or
+// restarts a daemon on cfgfile.
+func CheckLogConf(cfgfile string) (LogConf, error) {
 	logConf, err := parseLogConfFromFile(cfgfile)
 	if err != nil {
 		return LogConf{}, err
@@ -129,8 +124,25 @@ func SetupLogging(cfgfile string) (LogConf, error) {
 	if strings.Contains(logfile, "..") {
 		return LogConf{}, fmt.Errorf("log file path must not contain directory traversal: %s", logfile)
 	}
+	return logConf, nil
+}
 
-	logWriter = logConf.rotatingWriter(logfile)
+// SetupLogging configures the slog-based logging system with lumberjack rotation.
+// It also bridges the old log package so that existing log.Printf calls flow
+// through slog to the same output.
+//
+// Reads the log: section directly from the supplied config file so it can be
+// called BEFORE ParseConfig — that way ParseConfig and its hooks have a live
+// logger to write to. Returns the parsed LogConf so callers can stash it if
+// desired (the full ParseConfig will re-populate Conf.Log from the same input,
+// so a caller that drops the return value is fine).
+func SetupLogging(cfgfile string) (LogConf, error) {
+	logConf, err := CheckLogConf(cfgfile)
+	if err != nil {
+		return LogConf{}, err
+	}
+
+	logWriter = logConf.rotatingWriter(filepath.Clean(logConf.File))
 
 	// Parse default level from config (default: info)
 	defaultLevel.Set(ParseLogLevel(logConf.Level))

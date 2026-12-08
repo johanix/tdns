@@ -40,7 +40,8 @@ const restartChildEnv = "TDNS_RESTART_CHILD"
 // TDNS_LIFECYCLE_COMMAND. The auth role's binary is TDNS_LIFECYCLE_DEFAULT
 // (none when it is empty, as TestMain leaves it), and common.command
 // TDNS_LIFECYCLE_COMMON. Its config file is TDNS_LIFECYCLE_CONFIG
-// (tdns-auth.yaml when it is empty), next to the socket.
+// (tdns-auth.yaml when it is empty), next to the socket. Restart waits
+// TDNS_LIFECYCLE_MAXWAIT seconds for the daemon it starts, when set.
 func TestRestartChild(t *testing.T) {
 	args := os.Getenv(restartChildEnv)
 	if args == "" {
@@ -66,6 +67,10 @@ func TestRestartChild(t *testing.T) {
 	tdns.Globals.ApiClients = map[string]*tdns.ApiClient{
 		"auth": tdns.NewClientWithOptions("auth", "unix://"+sock, tdns.ClientOptions{})}
 	c := NewDaemonCmd("auth")
+	// How long restart waits for the daemon it started (start's -W).
+	if s, err := strconv.Atoi(os.Getenv("TDNS_LIFECYCLE_MAXWAIT")); err == nil {
+		MaxWait = s
+	}
 	c.SetArgs(strings.Fields(args))
 	if err := c.Execute(); err != nil {
 		t.Fatal(err)
@@ -169,6 +174,11 @@ const (
 	fixInclude = "Fix: put the included file back, or correct the include: in the config\nfile."
 )
 
+// logBlock is the top-level log: block a daemon config needs: the daemon
+// sets up its logging from it before it reads anything else, and start
+// and restart refuse a config without one (tdns.CheckLogConf).
+const logBlock = "log:\n   file: /var/log/tdns/tdns-auth.log\n"
+
 // A restart that could not start the daemon again refuses before it sends
 // stop: no command: and neither a role's binary nor common.command, a
 // binary that does not exist or is not executable (the role's default
@@ -192,11 +202,15 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 	// A signer config whose name names no program, but its service.name.
 	writeFile(t, filepath.Join(dir, "signer.yaml"), "service:\n   name: TDNS-SIGNER\n")
 	// The configs the daemons start on; tdns-signer2.yaml is not there.
-	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
-	writeFile(t, filepath.Join(dir, "tdns-signer.yaml"), "service:\n   name: TDNS-SIGNER\n")
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), logBlock+"service:\n   name: TDNS-AUTH\n")
+	writeFile(t, filepath.Join(dir, "tdns-signer.yaml"), logBlock+"service:\n   name: TDNS-SIGNER\n")
 	// A config that is there and named for the binary, but does not load
 	// as the daemon loads it: an include: of it is gone.
 	writeFile(t, filepath.Join(dir, "tdns-auth3.yaml"), "include:\n   - nosuch-inc.yaml\nservice:\n   name: TDNS-AUTH\n")
+	// One that loads, but whose log: block is in its include: only: the
+	// daemon sets up its logging from the main file's own, first.
+	writeFile(t, filepath.Join(dir, "log-inc.yaml"), logBlock)
+	writeFile(t, filepath.Join(dir, "tdns-auth4.yaml"), "include:\n   - log-inc.yaml\nservice:\n   name: TDNS-AUTH\n")
 
 	for _, tc := range []struct {
 		name, args, command, want, fix string
@@ -235,6 +249,9 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 		{"an include gone", "restart", "", "its config file\n   " + filepath.Join(dir, "tdns-auth3.yaml") + "\nincludes\n   " +
 			filepath.Join(dir, "nosuch-inc.yaml") + "\nwhich does not exist.", fixInclude,
 			[]string{"TDNS_LIFECYCLE_DEFAULT=" + good, "TDNS_LIFECYCLE_CONFIG=tdns-auth3.yaml"}},
+		{"the log: block in an include only", "restart", "", "its config file\n   " + filepath.Join(dir, "tdns-auth4.yaml") +
+			"\ndoes not set up the daemon's logging (from its own top-level log: block,\nread before any include: file):\nno log: section found",
+			"Fix: correct the config file.", []string{"TDNS_LIFECYCLE_DEFAULT=" + good, "TDNS_LIFECYCLE_CONFIG=tdns-auth4.yaml"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sock := filepath.Join(dir, "d.sock")
@@ -289,47 +306,101 @@ func TestConfigFileProblemLoadsAsTheDaemonDoes(t *testing.T) {
 		}
 		checkWidth(t, err.Error())
 	}
-	if err := configFileProblem("auth", cfg("d.yaml", "include:\n   - e.yaml\nservice:\n   name: TDNS-AUTH\n")); err == nil {
+	if err := configFileProblem("auth", cfg("d.yaml", "include:\n   - e.yaml\n"+logBlock+"service:\n   name: TDNS-AUTH\n")); err == nil {
 		t.Error("d.yaml before its include is there: no problem, want the refusal")
 	}
 	writeFile(t, filepath.Join(dir, "e.yaml"), "apiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
 	if err := configFileProblem("auth", []string{"--config", filepath.Join(dir, "d.yaml")}); err != nil {
 		t.Errorf("a config that loads: %v, want none", err)
 	}
+
+	// The log: block only in an include: the merged config has one, but
+	// the daemon reads the main file's own before any include, and
+	// refuses to start.
+	writeFile(t, filepath.Join(dir, "log-inc.yaml"), logBlock)
+	want := lead("f.yaml") + "does not set up the daemon's logging (from its own top-level log: block,\n" +
+		"read before any include: file):\nno log: section found"
+	err := configFileProblem("auth", cfg("f.yaml", "include:\n   - log-inc.yaml\nservice:\n   name: TDNS-AUTH\n"))
+	var u unreadConfig
+	if err == nil || !errors.As(err, &u) || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "\nFix: correct the config file.") {
+		t.Errorf("log: block only in an include: %v\nwant:\n%s", err, want)
+	} else {
+		checkWidth(t, err.Error())
+	}
+	if err := configFileProblem("auth", cfg("g.yaml", "include:\n   - log-inc.yaml\n"+logBlock+"service:\n   name: TDNS-AUTH\n")); err != nil {
+		t.Errorf("a top-level log: block and an include: %v, want none", err)
+	}
+	if err := configFileProblem("auth", cfg("h.yaml", "log:\n   file: ../x.log\nservice:\n   name: TDNS-AUTH\n")); err == nil ||
+		!strings.Contains(err.Error(), "log file path must not contain directory traversal") {
+		t.Errorf("a log file with ..: %v, want the daemon's refusal", err)
+	}
+
+	// The path as the daemon gets it: through a symlinked directory and
+	// "..", which the kernel resolves to the symlink target's parent, not
+	// to the cleaned path's file next to the symlink.
+	if err := os.MkdirAll(filepath.Join(dir, "real", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "real", "sub"), filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "s.yaml"), logBlock+"service:\n   name: TDNS-AUTH\n")
+	writeFile(t, filepath.Join(dir, "real", "s.yaml"), "service: [\n")
+	viaLink := filepath.Join(dir, "link") + "/../s.yaml"
+	want = "entry \"auth\" cannot start its daemon: its config file\n   " + viaLink + "\ndoes not load as the daemon loads it:\n"
+	if err := configFileProblem("auth", []string{"--config", viaLink}); err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("through a symlinked directory: %v\nwant:\n%s", err, want)
+	}
 }
 
 // An entry with no command:, as config add writes it, restarts its daemon
 // with the role's binary; command: names another, and comes first. So
-// does common.command, for a role with no binary.
+// does common.command, for a role with no binary. The fake daemon goes
+// away after its stop reply, so restart starts the daemon again: a
+// script in each binary's place records how it was run.
 func TestRestartUsesTheRolesBinary(t *testing.T) {
 	dir := shortSockDir(t)
+	marker := filepath.Join(dir, "started")
+	recorder := func(path string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\necho \"$0 $*\" > "+marker+"\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	good := filepath.Join(dir, "bin", "tdns-auth")
-	executable(t, good, 0o755)
+	recorder(good)
 	blanks := filepath.Join(dir, "TDNS Suite", "tdns-auth")
-	executable(t, blanks, 0o755)
+	recorder(blanks)
 	missing := filepath.Join(dir, "nosuch", "tdns-auth")
-	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
+	cfg := filepath.Join(dir, "tdns-auth.yaml")
+	writeFile(t, cfg, logBlock+"service:\n   name: TDNS-AUTH\n")
 	for _, tc := range []struct {
-		name, command string
-		env           []string
+		name, command, want string
+		env                 []string
 	}{
-		{"role's binary", "", []string{"TDNS_LIFECYCLE_DEFAULT=" + good}},
-		{"role's binary, blanks in its path", "", []string{"TDNS_LIFECYCLE_DEFAULT=" + blanks}},
-		{"command: first", good, []string{"TDNS_LIFECYCLE_DEFAULT=" + missing}},
-		{"common.command, no role's binary", "", []string{"TDNS_LIFECYCLE_COMMON=" + good}},
+		{"role's binary", "", good, []string{"TDNS_LIFECYCLE_DEFAULT=" + good}},
+		{"role's binary, blanks in its path", "", blanks, []string{"TDNS_LIFECYCLE_DEFAULT=" + blanks}},
+		{"command: first", good, good, []string{"TDNS_LIFECYCLE_DEFAULT=" + missing}},
+		{"common.command, no role's binary", "", good, []string{"TDNS_LIFECYCLE_COMMON=" + good}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sock := filepath.Join(dir, "d.sock")
 			os.Remove(sock)
-			d := &stoppableDaemon{}
+			os.Remove(marker)
+			d := &stoppableDaemon{closeOnStop: true}
 			d.serve(t, sock)
-			out, rc := runRestart(t, "restart", append(tc.env, "TDNS_LIFECYCLE_SOCK="+sock,
-				"TDNS_LIFECYCLE_COMMAND="+tc.command, "TDNS_LIFECYCLE_OLDWAIT=10")...)
-			// The fake daemon still answers after the stop, so start finds
-			// it running and starts nothing: what counts is that the
-			// restart got past its check and stopped it.
-			if cmds, _ := d.sent(); rc != 0 || len(cmds) != 2 || cmds[0] != "stop" || cmds[1] != "status" {
-				t.Errorf("exit %d, the daemon was sent %v; output:\n%s\nwant exit 0, stop and then status", rc, cmds, out)
+			// The old daemon is gone 50 ms after its stop reply, well
+			// within the 300 ms restart gives one that sent no pid.
+			out, _ := runRestart(t, "restart", append(tc.env, "TDNS_LIFECYCLE_SOCK="+sock,
+				"TDNS_LIFECYCLE_COMMAND="+tc.command, "TDNS_LIFECYCLE_OLDWAIT=300", "TDNS_LIFECYCLE_MAXWAIT=1")...)
+			if cmds, _ := d.sent(); len(cmds) != 1 || cmds[0] != "stop" {
+				t.Errorf("the daemon was sent %v; output:\n%s\nwant the stop only", cmds, out)
+			}
+			got, err := os.ReadFile(marker)
+			if want := tc.want + " --config " + cfg; err != nil || strings.TrimSpace(string(got)) != want {
+				t.Errorf("started %q (%v), want %q; output:\n%s", got, err, want, out)
 			}
 		})
 	}
@@ -345,7 +416,7 @@ func TestStartAndRestartWarnThatCommonCommandIsUnused(t *testing.T) {
 	executable(t, good, 0o755)
 	launcher := filepath.Join(dir, "launcher", "run-tdns")
 	executable(t, launcher, 0o755)
-	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), logBlock+"service:\n   name: TDNS-AUTH\n")
 	common := launcher + " --debug"
 	want := "Warning: " + commonCommandUnused(&ApiDetails{Name: "auth", Role: "auth"}, common, good, "the auth role's default").Error() + "\n"
 	for _, s := range []string{`Warning: entry "auth" does not start with common.command;`, "\n   " + good + "\n",
@@ -391,7 +462,7 @@ func TestStartRunsTheRolesBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	sock := filepath.Join(dir, "d.sock") // no daemon there: start starts it
-	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), logBlock+"service:\n   name: TDNS-AUTH\n")
 	out, _ := runRestart(t, "start -W 1", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND=", "TDNS_LIFECYCLE_DEFAULT="+bin)
 	got, err := os.ReadFile(marker)
 	want := bin + " --config " + filepath.Join(dir, "tdns-auth.yaml")
@@ -421,7 +492,7 @@ func TestStartRunsTheConfigsProgram(t *testing.T) {
 		}
 	}
 	sock := filepath.Join(dir, "d.sock") // no daemon there: start starts it
-	writeFile(t, filepath.Join(dir, "tdns-signer.yaml"), "service:\n   name: TDNS-SIGNER\n")
+	writeFile(t, filepath.Join(dir, "tdns-signer.yaml"), logBlock+"service:\n   name: TDNS-SIGNER\n")
 	env := []string{"TDNS_LIFECYCLE_SOCK=" + sock, "TDNS_LIFECYCLE_COMMAND=", "TDNS_LIFECYCLE_DEFAULT=" + auth, "TDNS_LIFECYCLE_CONFIG=tdns-signer.yaml"}
 	out, _ := runRestart(t, "start -W 1", env...)
 	got, err := os.ReadFile(marker)
@@ -445,7 +516,7 @@ func TestStartRunsTheConfigsProgram(t *testing.T) {
 
 	// tdns-west.yaml, as config add --role auth names its entry west: no
 	// program's name, so the auth role's tdns-auth.
-	writeFile(t, filepath.Join(dir, "tdns-west.yaml"), "service:\n   name: TDNS-AUTH\n")
+	writeFile(t, filepath.Join(dir, "tdns-west.yaml"), logBlock+"service:\n   name: TDNS-AUTH\n")
 	out, _ = runRestart(t, "start -W 1", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND=", "TDNS_LIFECYCLE_DEFAULT="+auth, "TDNS_LIFECYCLE_CONFIG=tdns-west.yaml")
 	got, err = os.ReadFile(marker)
 	want = auth + " --config " + filepath.Join(dir, "tdns-west.yaml")
@@ -866,6 +937,32 @@ func TestStartLeavesARunningDaemonAlone(t *testing.T) {
 	}
 }
 
+// When which program runs the config cannot be told (west.yaml, named for
+// no program and not there), a status ask that fails for another reason
+// than nothing running there (HTTP 403) is said, as when the program is
+// known, not hidden behind the launch refusal. Nothing is started.
+func TestStartSaysAFailedStatusAskWhenTheProgramIsUnknown(t *testing.T) {
+	dir := shortSockDir(t)
+	good := filepath.Join(dir, "bin", "tdns-auth")
+	executable(t, good, 0o755)
+	sock := filepath.Join(dir, "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	out, rc := runRestart(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND=",
+		"TDNS_LIFECYCLE_DEFAULT="+good, "TDNS_LIFECYCLE_CONFIG=west.yaml")
+	if rc != 1 || !strings.Contains(out, "there is some other problem") || !strings.Contains(out, "returned HTTP 403: forbidden") ||
+		strings.Contains(out, "Starting new daemon") {
+		t.Errorf("exit %d, output:\n%s\nwant exit 1 and the HTTP 403 of the status ask", rc, out)
+	}
+}
+
 // start checks the binary only when nothing runs there. A daemon that is
 // there but cannot be asked (it closes the connection at once, say) is not
 // one a binary would fix: StartDaemon says so, not the binary check.
@@ -981,7 +1078,7 @@ func sleeperProc(t *testing.T) (*exec.Cmd, <-chan struct{}) {
 // starts: not after a fixed 4 s.
 func TestRestartWaitsForThePid(t *testing.T) {
 	dir := shortSockDir(t)
-	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), logBlock+"service:\n   name: TDNS-AUTH\n")
 	good := filepath.Join(dir, "bin", "tdns-auth")
 	executable(t, good, 0o755)
 	sock := filepath.Join(dir, "d.sock")
@@ -1020,7 +1117,7 @@ func TestRestartWaitsForThePid(t *testing.T) {
 // second one, and fails; so does stop.
 func TestRestartNeverStartsASecondDaemon(t *testing.T) {
 	dir := shortSockDir(t)
-	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), logBlock+"service:\n   name: TDNS-AUTH\n")
 	good := filepath.Join(dir, "bin", "tdns-auth")
 	executable(t, good, 0o755)
 	proc, _ := sleeperProc(t)
@@ -1051,7 +1148,7 @@ func TestRestartNeverStartsASecondDaemon(t *testing.T) {
 // then starts.
 func TestRestartWithoutAPidWaitsAsBefore(t *testing.T) {
 	dir := shortSockDir(t)
-	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), logBlock+"service:\n   name: TDNS-AUTH\n")
 	good := filepath.Join(dir, "bin", "tdns-auth")
 	executable(t, good, 0o755)
 	sock := filepath.Join(dir, "d.sock")
@@ -1075,7 +1172,7 @@ func TestRestartWithoutAPidWaitsAsBefore(t *testing.T) {
 // starts the binary; it never says that the daemon has exited.
 func TestRestartAgainWhileTheOldDaemonWindsDown(t *testing.T) {
 	dir := shortSockDir(t)
-	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), logBlock+"service:\n   name: TDNS-AUTH\n")
 	// The binary stands in for the new daemon, and leaves a mark.
 	mark := filepath.Join(dir, "started")
 	bin := filepath.Join(dir, "bin", "tdns-auth")

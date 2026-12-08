@@ -60,7 +60,7 @@ func TestConfigCheckWarnsAboutLaunchBinaries(t *testing.T) {
 	// The daemons over a socket are on this host: their configs are, or
 	// their sockets.
 	for _, f := range []string{"tdns-auth.yaml", "tdns-auth2.yaml", "tdns-auth3.yaml", "tdns-signer.yaml"} {
-		writeFile(t, filepath.Join(dir, f), "service:\n   name: TDNS-AUTH\n")
+		writeFile(t, filepath.Join(dir, f), logBlock+"service:\n   name: TDNS-AUTH\n")
 	}
 	listenUnix(t, filepath.Join(dir, "imr.sock"))
 
@@ -286,7 +286,7 @@ func TestConfigCheckNamesEntriesCommonCommandNoLongerStarts(t *testing.T) {
 	executable(t, launcher, 0o755)
 	withRoleBinaries(t, map[string]string{"auth": good, "imr": ""})
 	for _, f := range []string{"tdns-auth.yaml", "tdns-auth2.yaml"} {
-		writeFile(t, filepath.Join(dir, f), "service:\n   name: TDNS-AUTH\n")
+		writeFile(t, filepath.Join(dir, f), logBlock+"service:\n   name: TDNS-AUTH\n")
 	}
 	listenUnix(t, filepath.Join(dir, "imr.sock"))
 	root := configCheckRoot()
@@ -422,13 +422,13 @@ func TestConfigCheckWarnsAboutAMissingConfigFile(t *testing.T) {
 		checkWidth(t, "Warning: "+w)
 	}
 
-	writeFile(t, cfg, "service:\n   name: TDNS-AUTH\n")
+	writeFile(t, cfg, logBlock+"service:\n   name: TDNS-AUTH\n")
 	if lv := launchWarnings(root, entries, ""); len(lv.warnings) != 0 || len(lv.notes()) != 0 {
 		t.Errorf("config there: %+v, want nothing", lv)
 	}
 	// An include: of it that is gone: the daemon loads that too.
 	inc := filepath.Join(dir, "auth2-inc.yaml")
-	writeFile(t, cfg, "include:\n   - auth2-inc.yaml\n")
+	writeFile(t, cfg, "include:\n   - auth2-inc.yaml\n"+logBlock)
 	lv = launchWarnings(root, entries, "")
 	want = "entry \"auth2\" cannot start its daemon: its config file\n   " + cfg + "\nincludes\n   " + inc + "\nwhich does not exist.\n" + fixInclude
 	if len(lv.warnings) != 1 || lv.warnings[0] != want || len(lv.notes()) != 0 {
