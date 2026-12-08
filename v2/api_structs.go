@@ -312,6 +312,10 @@ type CommandResponse struct {
 	// Warnings are shown before the status: what the operator must not
 	// overlook, such as DNSSEC validation not being enforced.
 	Warnings []string
+	// Pid is the daemon's process id, in its reply to "stop": daemon stop
+	// and restart wait for that process to exit. A daemon that sends none
+	// (0, an older one) is not waited for.
+	Pid      int `json:",omitempty"`
 	Error    bool
 	ErrorMsg string
 }

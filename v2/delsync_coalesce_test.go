@@ -234,6 +234,9 @@ func TestAFailedStoredChangeIsRetriedAsACompare(t *testing.T) {
 	}{
 		{"the parent refused", nil, errors.New("the parent answered SERVFAIL"), 1},
 		{"the parent was not found", errors.New("no parent"), nil, 0},
+		// a scheme's own ErrNoUsableDsync is a failed send, not a plan with
+		// nothing usable (CodeRabbit on a3c17a8d)
+		{"a scheme failed with an ErrNoUsableDsync of its own", nil, schemeFailedNoUsableDsync(t, zd.ZoneName), 1},
 	} {
 		sent, out := run(c.resolveErr, c.syncErr)
 		if sent != c.sent || len(out) != 1 {
@@ -392,6 +395,8 @@ func TestAnExplicitSyncClearsTheMarkOnlyWhenTheParentHoldsItAll(t *testing.T) {
 		{"in step while a rollover owns the DS", true, rollingInStep, "", nil, true, false},
 		{"sent by UPDATE while a rollover owns the DS", true, rolling, "UPDATE", nil, true, false},
 		{"a send that failed", false, differs, "", errors.New("refused"), true, true},
+		// not answered as nothing sent (CodeRabbit on a3c17a8d)
+		{"a scheme failed with an ErrNoUsableDsync of its own", false, differs, "", schemeFailedNoUsableDsync(t, zd.ZoneName), true, true},
 	} {
 		zd.delegationOutOfStep.Store(c.before)
 		sent := false
