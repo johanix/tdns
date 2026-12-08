@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -39,6 +40,7 @@ var tsigKeyFlag string     // -y / --tsig : [algorithm:]name:secret (dig-compati
 var showVersion bool       // --version : print version + supported algorithms, then exit
 var ipv4Only bool          // -4 : use IPv4 only (dig-compatible)
 var ipv6Only bool          // -6 : use IPv6 only (dig-compatible)
+var reverseAddrs []string  // -x : reverse lookup of an address (dig-compatible), repeatable
 
 var options = make(map[string]string, 2)
 
@@ -57,7 +59,7 @@ var rootCmd = &cobra.Command{
 	Long: `dog issues DNS queries and presents the result. The CLI is as close to
 dig's as possible; arguments are case-insensitive and may appear in any order.
 
-  dog [-4 | -6] [@server] [name] [type] [+option ...]
+  dog [-4 | -6] [@server] [name | -x addr] [type] [+option ...]
 
 @server takes @host, @host:port, @[ipv6], @[ipv6]:port, or a URL form that
 selects the transport directly: dns:// udp:// tcp:// tls:// dot:// https://
@@ -69,6 +71,14 @@ A DoH query is POSTed to the path of an https:// or doh:// URL:
 @https://doh.example/u/abc123 goes to /u/abc123, and no path (or just /)
 goes to /dns-query. The question itself always goes in the POST body. A
 ?query on the URL is sent as typed, for a server that wants parameters.
+
+Reverse lookups:
+  -x addr, --reverse addr ask for the PTR record of an address, as dig -x:
+                          192.0.2.1 becomes 1.2.0.192.in-addr.arpa., and an
+                          IPv6 address its nibble name under ip6.arpa. A type
+                          given as well replaces PTR. Fewer than four IPv4
+                          octets name the reverse zone: -x 192.0.2 SOA.
+                          Repeatable; the -x queries are sent first.
 
 Query:
   +opcode=QUERY|NOTIFY|UPDATE
@@ -200,6 +210,14 @@ See guide/app-dog.md for the long form.
 			cleanArgs = append(cleanArgs, arg)
 		}
 
+		// -x names first, then the names given as they are. Each one keeps
+		// the type given on the command line, or defaults by kind.
+		queries, err := buildQueries(reverseAddrs, cleanArgs, rrtype)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+
 		// +SHORT (and --short) both flow through to MsgPrint via the
 		// short variable. Either source enables short mode.
 		if options["short"] == "true" {
@@ -268,10 +286,6 @@ See guide/app-dog.md for the long form.
 			}
 		}
 
-		if rrtype == 0 {
-			rrtype = dns.TypeA
-		}
-
 		_, err = strconv.Atoi(options["port"])
 		if err != nil {
 			fmt.Printf("Error: port %q is not valid: %v\n", options["port"], err)
@@ -298,10 +312,10 @@ See guide/app-dog.md for the long form.
 			return
 		}
 
-		for _, qname := range cleanArgs {
-			qname = dns.Fqdn(qname)
+		for _, q := range queries {
+			qname, qtype := q.name, q.qtype
 			if tdns.Globals.Verbose {
-				fmt.Printf("*** %s for %s IN %s:\n", options["opcode"], qname, dns.TypeToString[rrtype])
+				fmt.Printf("*** %s for %s IN %s:\n", options["opcode"], qname, dns.TypeToString[qtype])
 			}
 
 			// +sigchase short-circuits the normal Exchange path and
@@ -332,7 +346,7 @@ See guide/app-dog.md for the long form.
 				dss, taSource := loadChaserAnchors()
 				chaser := tdns.NewChaser(chaserClient, options["server"], dss)
 				chaser.TrustAnchorSource = taSource
-				result, err := chaser.Chase(qname, rrtype)
+				result, err := chaser.Chase(qname, qtype)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error: chase failed: %v\n", err)
 					os.Exit(1)
@@ -353,7 +367,7 @@ See guide/app-dog.md for the long form.
 				}
 			}
 
-			switch rrtype {
+			switch qtype {
 			case dns.TypeAXFR, dns.TypeIXFR:
 				upstream := net.JoinHostPort(options["server"], options["port"])
 				// Verify flags only take effect over an encrypted transport;
@@ -379,7 +393,7 @@ See guide/app-dog.md for the long form.
 					fmt.Printf("Zone transfer only supported over Do53/TCP and DoT, not %s\n", options["transport"])
 					os.Exit(1)
 				}
-				if err := tdns.ZoneTransferPrint(qname, upstream, serial, rrtype, options, tsigName, tsigAlgo, tsigSecret, xferTLS); err != nil {
+				if err := tdns.ZoneTransferPrint(qname, upstream, serial, qtype, options, tsigName, tsigAlgo, tsigSecret, xferTLS); err != nil {
 					os.Exit(1)
 				}
 
@@ -388,11 +402,11 @@ See guide/app-dog.md for the long form.
 				m := new(dns.Msg)
 				if options["opcode"] == "NOTIFY" {
 					m.SetNotify(qname)
-					m.Question = []dns.Question{dns.Question{Name: qname, Qtype: rrtype, Qclass: dns.ClassINET}}
+					m.Question = []dns.Question{dns.Question{Name: qname, Qtype: qtype, Qclass: dns.ClassINET}}
 				} else if options["opcode"] == "UPDATE" {
 					m.SetUpdate(qname)
 				} else {
-					m.SetQuestion(qname, rrtype)
+					m.SetQuestion(qname, qtype)
 				}
 				// Set CD (Checking Disabled) flag if requested
 				if options["cd_bit"] == "true" {
@@ -688,6 +702,94 @@ func init() {
 	rootCmd.PersistentFlags().StringVarP(&tsigKeyFlag, "tsig", "y", "", "TSIG-sign the query. Format [algorithm:]name:secret (dig-compatible); algorithm defaults to hmac-sha256. Do53/Do53-TCP/DoT only.")
 	rootCmd.PersistentFlags().BoolVarP(&ipv4Only, "ipv4", "4", false, "Use IPv4 only (dig-compatible); cannot be combined with -6")
 	rootCmd.PersistentFlags().BoolVarP(&ipv6Only, "ipv6", "6", false, "Use IPv6 only (dig-compatible); cannot be combined with -4")
+	rootCmd.PersistentFlags().StringArrayVarP(&reverseAddrs, "reverse", "x", nil, "Reverse lookup (dig-compatible): ask for the PTR record of an IPv4 or IPv6 address. Repeatable.")
+}
+
+// query is one question dog sends: the name, and the type to ask for.
+type query struct {
+	name  string
+	qtype uint16
+}
+
+// buildQueries makes the list of questions from the -x addresses and the
+// names given as arguments, -x ones first. A type given on the command line
+// (explicit, non-zero) applies to every question. Without one, a -x name asks
+// for PTR and any other name for A, as each dig lookup defaults on its own:
+// "dog -x 192.0.2.1 www.example.com" is a PTR query and an A query.
+func buildQueries(reverse, names []string, explicit uint16) ([]query, error) {
+	pick := func(def uint16) uint16 {
+		if explicit != 0 {
+			return explicit
+		}
+		return def
+	}
+	var qs []query
+	for _, addr := range reverse {
+		name, err := reverseName(addr)
+		if err != nil {
+			return nil, err
+		}
+		qs = append(qs, query{name: name, qtype: pick(dns.TypePTR)})
+	}
+	for _, name := range names {
+		qs = append(qs, query{name: dns.Fqdn(name), qtype: pick(dns.TypeA)})
+	}
+	return qs, nil
+}
+
+// reverseName is the name under in-addr.arpa or ip6.arpa that -x asks about,
+// as dig -x builds it.
+//
+// An address with a colon is IPv6 and becomes its 32-nibble name under
+// ip6.arpa. That includes an IPv4-mapped one (::ffff:192.0.2.1): dig takes
+// the written form, not the address inside it.
+//
+// Otherwise it is IPv4, as one to four decimal octets. Four is an address;
+// fewer name the reverse zone above it (-x 192.0.2 gives
+// 2.0.192.in-addr.arpa.), which dig also does and which is what to give
+// SOA, NS or AXFR. dig goes further and reverses any dotted string at all,
+// for RFC 2317 names; dog refuses what is not an address, so a mistyped
+// argument (a name, a stray zero) is an error rather than a question about
+// a name that does not exist. RFC 2317 names can be typed as names.
+func reverseName(addr string) (string, error) {
+	if strings.Contains(addr, ":") {
+		ip, err := netip.ParseAddr(addr)
+		if err != nil || !ip.Is6() {
+			return "", fmt.Errorf("-x %s: not an IPv4 or IPv6 address", addr)
+		}
+		if ip.Zone() != "" {
+			return "", fmt.Errorf("-x %s: leave out the zone (%%%s)", addr, ip.Zone())
+		}
+		const hexdigits = "0123456789abcdef"
+		b := ip.As16()
+		var sb strings.Builder
+		for i := len(b) - 1; i >= 0; i-- {
+			sb.WriteByte(hexdigits[b[i]&0x0f])
+			sb.WriteByte('.')
+			sb.WriteByte(hexdigits[b[i]>>4])
+			sb.WriteByte('.')
+		}
+		sb.WriteString("ip6.arpa.")
+		return sb.String(), nil
+	}
+
+	octets := strings.Split(addr, ".")
+	if len(octets) > 4 {
+		return "", fmt.Errorf("-x %s: not an IPv4 or IPv6 address", addr)
+	}
+	labels := make([]string, 0, len(octets)+2)
+	for i := len(octets) - 1; i >= 0; i-- {
+		o := octets[i]
+		n, err := strconv.Atoi(o)
+		// Leading zeros are refused, as netip refuses them: "010" is 10 to
+		// some parsers and 8 to others.
+		if err != nil || n < 0 || n > 255 || o != strconv.Itoa(n) {
+			return "", fmt.Errorf("-x %s: not an IPv4 or IPv6 address", addr)
+		}
+		labels = append(labels, o)
+	}
+	labels = append(labels, "in-addr", "arpa.")
+	return strings.Join(labels, "."), nil
 }
 
 // addrFamilyFromFlags turns -4 and -6 into the family every connection of this
