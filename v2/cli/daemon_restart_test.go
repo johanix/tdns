@@ -522,6 +522,10 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 		{"service.name TDNS-AUTH-WEST", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west11.yaml", "TDNS-AUTH-WEST")}, authBin, fromRole},
 		{"not one: TDNS-SIGNERX-WEST", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west12.yaml", "TDNS-SIGNERX-WEST")}, authBin, fromRole},
 		{"not one: mytdns-signer.yaml", ApiDetails{Name: "my", Role: "auth", ConfigFile: cfg("mytdns-signer.yaml", "TDNS-AUTH")}, authBin, fromRole},
+		// A letter right before a program's name in a service.name: not
+		// that program (programInServiceName).
+		{"not one: XTDNS-SIGNER-WEST", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west16.yaml", "XTDNS-SIGNER-WEST")}, authBin, fromRole},
+		{"not one: MYTDNS-IMR", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west17.yaml", "MYTDNS-IMR")}, authBin, fromRole},
 		// Read as YAML whatever the extension, as the daemons read it.
 		{"auth.conf", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("auth.conf", "TDNS-AUTH")}, authBin, fromRole},
 		// Another role's own.
@@ -734,15 +738,22 @@ func TestStartRefusesUpFront(t *testing.T) {
 	executable(t, good, 0o755)
 	sock := filepath.Join(dir, "d.sock") // no daemon there: start would start it
 
-	for _, tc := range []struct{ name, command, want string }{
-		{"no command", "", "it has no\ncommand:, and neither its role nor common.command names a\nbinary."},
-		{"missing binary", filepath.Join(dir, "nosuch", "tdns-auth"), "does not exist."},
-		{"not executable", plain, "is not an executable file."},
+	for _, tc := range []struct {
+		name, command, want string
+		env                 []string
+	}{
+		{"no command", "", "it has no\ncommand:, and neither its role nor common.command names a\nbinary.", nil},
+		{"missing binary", filepath.Join(dir, "nosuch", "tdns-auth"), "does not exist.", nil},
+		{"not executable", plain, "is not an executable file.", nil},
 		// tdns-auth.yaml, the entry's config, is not there.
-		{"config file gone", good, "its config file\n   " + filepath.Join(dir, "tdns-auth.yaml") + "\ndoes not exist.\n" + fixConfig},
+		{"config file gone", good, "its config file\n   " + filepath.Join(dir, "tdns-auth.yaml") + "\ndoes not exist.\n" + fixConfig, nil},
+		// west.yaml, named for no program, is not there: which program
+		// runs it cannot be told (roleLaunch).
+		{"unread config named for no program", "", "its config file\n   " + filepath.Join(dir, "west.yaml") + "\ncannot be read (it does not exist)",
+			[]string{"TDNS_LIFECYCLE_DEFAULT=" + good, "TDNS_LIFECYCLE_CONFIG=west.yaml"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, rc := runRestart(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)
+			out, rc := runRestart(t, "start", append(tc.env, "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)...)
 			if rc != 1 || !strings.Contains(out, tc.want) || strings.Contains(out, "Starting new daemon") {
 				t.Errorf("exit %d, output:\n%s\nwant exit 1 and %q, before \"Starting new daemon\"", rc, out, tc.want)
 			}
@@ -754,21 +765,27 @@ func TestStartRefusesUpFront(t *testing.T) {
 // A running daemon is left alone by start, as its help says, whatever its
 // entry says about the binary or its config file (tdns-auth.yaml, not
 // there): they are checked only for a start that will start a process.
+// So is the program that runs it: west.yaml, named for no program and
+// not there, would be refused (roleLaunch), but nothing is started.
 func TestStartLeavesARunningDaemonAlone(t *testing.T) {
 	dir := shortSockDir(t)
 	good := filepath.Join(dir, "bin", "tdns-auth")
 	executable(t, good, 0o755)
-	for _, tc := range []struct{ name, command string }{
-		{"no command", ""},
-		{"missing binary", filepath.Join(dir, "nosuch", "tdns-auth")},
-		{"config file gone", good},
+	for _, tc := range []struct {
+		name, command string
+		env           []string
+	}{
+		{"no command", "", nil},
+		{"missing binary", filepath.Join(dir, "nosuch", "tdns-auth"), nil},
+		{"config file gone", good, nil},
+		{"unread config named for no program", "", []string{"TDNS_LIFECYCLE_DEFAULT=" + good, "TDNS_LIFECYCLE_CONFIG=west.yaml"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sock := filepath.Join(dir, "d.sock")
 			os.Remove(sock)
 			d := &stoppableDaemon{}
 			d.serve(t, sock)
-			out, rc := runRestart(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)
+			out, rc := runRestart(t, "start", append(tc.env, "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)...)
 			if rc != 0 || !strings.Contains(out, "Daemon is already running. No change needed.") ||
 				strings.Contains(out, "cannot start") || strings.Contains(out, "Starting new daemon") {
 				t.Errorf("exit %d, output:\n%s\nwant exit 0 and that the daemon is already running", rc, out)

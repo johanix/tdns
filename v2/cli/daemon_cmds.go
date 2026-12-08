@@ -284,7 +284,8 @@ func launchCommand(ad *ApiDetails) (command, from string, err error) {
 // layout. Whatever is chosen, start and restart check it before anything is
 // stopped or started (daemonBinaryProblem). err is a refusal, also before
 // anything is stopped: the config is another role's, or which program runs
-// it cannot be told (roleLaunch).
+// it cannot be told (roleLaunch). start still leaves a daemon that answers
+// alone, as it starts nothing; restart refuses before the stop.
 func launchCommandWith(ad *ApiDetails, common string) (command, from string, err error) {
 	if ad == nil {
 		return common, "common.command", nil
@@ -775,6 +776,17 @@ func mustDaemonStartFlags(cmd *cobra.Command, ad *ApiDetails) []string {
 	return flags
 }
 
+// reportRunning says that start leaves the daemon alone, as StartDaemon
+// says it of a daemon that answers status with resp.
+func reportRunning(resp tdns.CommandResponse) {
+	if resp.Status == "ok" {
+		fmt.Printf("Daemon is already running. No change needed.\n")
+		return
+	}
+	fmt.Printf("Daemon already running, but status is strange. Status: %v. Message: %v\n",
+		resp.Status, resp.Msg)
+}
+
 // NewDaemonCmd returns a fresh "daemon" command tree bound to the given
 // role. Each attachment point (auth, agent, imr, scanner in tdns-cli;
 // signer, combiner, agent in mpcli; plus root "server") gets its own
@@ -831,15 +843,24 @@ Right now this doesn't do much, but later on various services will be able to re
 			// (or the CLI's --config, for a canonical entry without one),
 			// --debug, -v.
 			daemonFlags := mustDaemonStartFlags(cmd, ad)
+			api := lifecycleClient(role, ad)
 			daemonCommand, from, err := launchCommand(ad)
 			if err != nil {
+				// Which program runs the config cannot be told, or it
+				// is another role's (roleLaunch). A daemon that answers
+				// is left alone all the same: nothing is started, so
+				// no program is picked. Else the refusal, and nothing
+				// is started with another command in its place.
+				if _, resp, serr := api.UpdateDaemon(tdns.CommandPost{Command: "status"}, false); serr == nil {
+					reportRunning(resp)
+					return
+				}
 				fmt.Printf("Error: %v\n", err)
 				os.Exit(1)
 			}
 			warnCommonCommandUnused(ad, daemonCommand, from)
 			// command: may carry arguments of its own, --config among them.
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
-			api := lifecycleClient(role, ad)
 			// A daemon that answers is left alone (StartDaemon says it
 			// runs), whatever its entry says about the binary and the
 			// config file: they are checked only when nothing runs there,

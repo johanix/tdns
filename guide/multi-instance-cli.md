@@ -354,8 +354,8 @@ Only the programs the CLI knows count: each role's binary and other
 programs. Any other name is the role's own, however it is spelled:
 `tdns-auth2.yaml`, `sec-tdns-auth.yaml`, `west.yaml` and `tdns-west.yaml`
 (an entry `west`, as `config add` names it) all run `tdns-auth`.
-`daemon start` refuses, before it stops anything, an entry with no
-`command:` whose config
+`daemon start` and `restart` refuse, before they start or stop
+anything, an entry with no `command:` whose config
 
 - is named for another role's program (`tdns-imr.yaml` under `auth`), or
   has its `service.name` (`TDNS-IMR`): the entry is filed under the wrong
@@ -373,7 +373,9 @@ programs. Any other name is the role's own, however it is spelled:
 
 A `service.name` with an instance's suffix still names its program:
 `TDNS-SIGNER-WEST` is `tdns-signer`'s, `TDNS-IMR-WEST` `tdns-imr`'s.
-Give such an entry `command:`, or the right `role:`. So an entry as
+Give such an entry `command:`, or the right `role:`. `daemon start`
+asks the daemon first here too: one that answers is left alone, as it
+starts nothing, and no program is picked. So an entry as
 `config add` writes it starts its daemon with nothing added. `command:`
 in an entry is needed only for another layout:
 

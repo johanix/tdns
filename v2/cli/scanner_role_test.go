@@ -146,6 +146,25 @@ func TestConfigAddRefusesANamedScanner(t *testing.T) {
 	if got := mustEntries(t, d.cli); len(got) != 1 || got[0].Name != "scanner" || got[0].Role != "scanner" {
 		t.Errorf("entries = %+v, want the one scanner entry", got)
 	}
+
+	// With the scanner's entry under its old name, tdns-scanner, --name
+	// west gets what --name scanner and no --name get: rename it first.
+	// --name scanner would not do either.
+	writeFile(t, d.cli, "apiservers:\n   - name: tdns-scanner\n     config-file: "+tdns.DefaultScannerCfgFile+"\n")
+	before, _ = os.ReadFile(d.cli)
+	rename := cliFor(d.cli) + " config update tdns-scanner --rename scanner"
+	for _, name := range []string{"west", "scanner", ""} {
+		_, err := d.add(t, func(o *AddOptions) { o.Name = name })
+		words := ""
+		if err != nil {
+			words = strings.Join(strings.Fields(strings.ReplaceAll(err.Error(), "\\\n", " ")), " ")
+		}
+		if err == nil || !strings.Contains(words, `the old name "tdns-scanner": rename it first`) ||
+			!strings.Contains(words, rename) || strings.Contains(words, "Drop --name") {
+			t.Errorf("config add --name %q under the old name: %v, want the rename first: %s", name, err, rename)
+		}
+		d.unchanged(t, string(before))
+	}
 }
 
 // With no CLI config, a scanner command's advice is the config add of the
