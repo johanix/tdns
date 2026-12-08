@@ -453,12 +453,20 @@ Right now this doesn't do much, but later on various services will be able to re
 			daemonCommand, from := launchCommand(ad)
 			// command: may carry arguments of its own, --config among them.
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
-			if err := daemonBinaryProblem(ad.Name, ad, from, daemonBinary); err != nil {
-				fmt.Printf("Error: %v\n", err)
-				os.Exit(1)
+			api := lifecycleClient(role, ad)
+			// A daemon that answers is left alone (StartDaemon says it
+			// runs), whatever its entry says about the binary: that is
+			// checked only when nothing runs there, for a start that will
+			// start a process. Any other failure is StartDaemon's to
+			// report: no binary would fix it.
+			if _, _, err := api.UpdateDaemon(tdns.CommandPost{Command: "status"}, false); tdns.DaemonNotRunning(err) {
+				if err := daemonBinaryProblem(ad.Name, ad, from, daemonBinary); err != nil {
+					fmt.Printf("Error: %v\n", err)
+					os.Exit(1)
+				}
 			}
 
-			lifecycleClient(role, ad).StartDaemon(maxwait, tdns.Globals.Slurp, daemonBinary, daemonArgs)
+			api.StartDaemon(maxwait, tdns.Globals.Slurp, daemonBinary, daemonArgs)
 		},
 	}
 	start.Flags().BoolVarP(&tdns.Globals.Slurp, "slurp", "", false,
@@ -517,8 +525,9 @@ Right now this doesn't do much, but later on various services will be able to re
 				os.Exit(1)
 			}
 			if !gone {
-				// It sent no pid (an older daemon): when it is done is not
-				// known, so give it time, as before.
+				// It sent no pid (an older daemon), or it did not answer
+				// (it may still be winding down from an earlier stop):
+				// when it is done is not known, so give it time, as before.
 				time.Sleep(restartOldDaemonWait)
 			}
 

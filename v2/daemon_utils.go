@@ -29,6 +29,9 @@ func daemonNotRunning(err error) bool {
 		errors.Is(err, syscall.ENOENT))
 }
 
+// DaemonNotRunning is daemonNotRunning, for the CLI's daemon commands.
+func DaemonNotRunning(err error) bool { return daemonNotRunning(err) }
+
 // StopWait is how long daemon stop and restart wait for a daemon that sent
 // its pid in the stop reply to exit, and StopPoll how often they look.
 // Variables, so that the tests can shorten them.
@@ -67,22 +70,27 @@ func seconds(d time.Duration) string {
 // returns when that process has exited, or DaemonStillRunning when it is
 // still there after StopWait. Stop is admin, which only the daemon's local
 // socket gives, so the pid is one on this host. A daemon that sends no pid
-// (an older one) is not waited for.
+// (an older one) is not waited for, nor is one where no process can be
+// looked at (pidObservable).
 func (api *ApiClient) StopDaemon() error {
 	_, err := api.StopDaemonWait()
 	return err
 }
 
 // StopDaemonWait is StopDaemon, also saying whether the daemon is known to
-// be gone: it was not running, or it sent its pid and that process has
-// exited. gone is false with a nil error for a daemon that sent no pid: it
-// is winding down, and when it is done is not known.
+// be gone: it sent its pid and that process has exited. gone is false with
+// a nil error when that is not known, and restart then waits its fixed
+// time, as before. A daemon that sent no pid is winding down. One that does
+// not answer may be too: a daemon closes its admin socket and its TCP
+// listeners as soon as it has acknowledged a stop, and then winds down for
+// up to stopDrainLimit, so a stop or restart run again after one that gave
+// up finds nothing that answers while the old daemon is still there.
 func (api *ApiClient) StopDaemonWait() (gone bool, err error) {
 	_, resp, err := api.UpdateDaemon(CommandPost{Command: "stop"}, false)
 	if err != nil {
 		if daemonNotRunning(err) {
 			fmt.Printf("Daemon seems to not be running.\n")
-			return true, nil
+			return false, nil
 		}
 		fmt.Printf("Stop failed: %v\n", err)
 		return false, err
@@ -94,7 +102,7 @@ func (api *ApiClient) StopDaemonWait() (gone bool, err error) {
 		return false, fmt.Errorf("daemon did not acknowledge stop (status %q)", resp.Status)
 	}
 	fmt.Printf("Daemon acknowledged stop command and is winding down.\n")
-	if resp.Pid <= 0 {
+	if resp.Pid <= 0 || !pidObservable {
 		return false, nil
 	}
 	app := resp.AppName
