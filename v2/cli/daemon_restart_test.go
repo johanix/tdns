@@ -4,10 +4,12 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -886,6 +888,77 @@ func TestStartChecksTheBinaryOnlyWhenNothingRuns(t *testing.T) {
 	out, rc := runRestart(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND=")
 	if rc != 1 || !strings.Contains(out, "there is some other problem") || strings.Contains(out, "cannot start its daemon") {
 		t.Errorf("exit %d, output:\n%s\nwant exit 1, \"some other problem\", no binary error", rc, out)
+	}
+}
+
+// A daemon that exits right after start's status ask, which skipped the
+// binary and config checks since something was there, never gets an
+// unchecked process started in its place: the config file (tdns-auth.yaml)
+// is not there, and the binary, which leaves a mark, is never run. start
+// says what its one ask found: a daemon running, or some other problem.
+func TestStartNeverStartsUncheckedAfterAStatusRace(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		rc         int
+		answer     bool
+	}{
+		{"answers, then exits", "Daemon is already running. No change needed.", 0, true},
+		{"cannot be asked, then exits", "there is some other problem", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := shortSockDir(t)
+			mark := filepath.Join(dir, "started")
+			bin := filepath.Join(dir, "bin", "tdns-auth")
+			executable(t, bin, 0o755)
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\ntouch "+mark+"\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sock := filepath.Join(dir, "d.sock")
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { ln.Close() })
+			var asks int
+			var mu sync.Mutex
+			go func() {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				// Gone (its socket too) before the reply reaches start.
+				ln.Close()
+				if !tc.answer {
+					return
+				}
+				req, err := http.ReadRequest(bufio.NewReader(c))
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				asks++
+				mu.Unlock()
+				body, _ := json.Marshal(tdns.CommandResponse{AppName: "tdns-auth", Status: "ok"})
+				resp := &http.Response{StatusCode: 200, ProtoMajor: 1, ProtoMinor: 1, Request: req, Close: true,
+					Header:        http.Header{"Content-Type": {"application/json"}},
+					ContentLength: int64(len(body)), Body: io.NopCloser(bytes.NewReader(body))}
+				resp.Write(c)
+			}()
+
+			out, rc := runRestart(t, "start -W 1", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+bin)
+			if _, err := os.Stat(mark); err == nil {
+				t.Errorf("start ran the binary unchecked; output:\n%s", out)
+			}
+			if rc != tc.rc || !strings.Contains(out, tc.want) || strings.Contains(out, "Starting new daemon") {
+				t.Errorf("exit %d, output:\n%s\nwant exit %d and %q", rc, out, tc.rc, tc.want)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.answer && asks != 1 {
+				t.Errorf("the daemon answered %d status asks; want 1", asks)
+			}
+		})
 	}
 }
 

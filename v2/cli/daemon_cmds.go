@@ -919,20 +919,32 @@ Right now this doesn't do much, but later on various services will be able to re
 			warnCommonCommandUnused(ad, daemonCommand, from)
 			// command: may carry arguments of its own, --config among them.
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
-			// A daemon that answers is left alone (StartDaemon says it
-			// runs), whatever its entry says about the binary and the
-			// config file: they are checked only when nothing runs there,
-			// for a start that will start a process. Any other failure is
-			// StartDaemon's to report: no binary would fix it.
-			if _, _, err := api.UpdateDaemon(tdns.CommandPost{Command: "status"}, false); tdns.DaemonNotRunning(err) {
-				err := daemonBinaryProblem(ad.Name, ad, from, daemonBinary)
-				if err == nil {
-					err = configFileProblem(ad.Name, daemonArgs)
-				}
-				if err != nil {
-					fmt.Printf("Error: %v\n", err)
-					os.Exit(1)
-				}
+			// A daemon that answers is left alone, whatever its entry
+			// says about the binary and the config file: they are
+			// checked only when nothing runs there, for a start that
+			// will start a process. This status ask decides, and
+			// StartDaemon (which asks again, and starts a process when
+			// nothing answers) is reached only once the checks pass: a
+			// daemon that exits between the two asks is never followed
+			// by an unchecked start. Any other failure is not one a
+			// binary would fix: said as StartDaemon says it, and
+			// nothing is started.
+			_, resp, serr := api.UpdateDaemon(tdns.CommandPost{Command: "status"}, false)
+			switch {
+			case serr == nil:
+				reportRunning(resp)
+				return
+			case !tdns.DaemonNotRunning(serr):
+				fmt.Printf("StartDaemon: Error: there is some other problem: %v\n", serr)
+				os.Exit(1)
+			}
+			err = daemonBinaryProblem(ad.Name, ad, from, daemonBinary)
+			if err == nil {
+				err = configFileProblem(ad.Name, daemonArgs)
+			}
+			if err != nil {
+				fmt.Printf("Error: %v\n", err)
+				os.Exit(1)
 			}
 
 			api.StartDaemon(maxwait, tdns.Globals.Slurp, daemonBinary, daemonArgs)
