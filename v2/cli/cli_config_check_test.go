@@ -72,4 +72,27 @@ func TestConfigCheckWarnsAboutLaunchBinaries(t *testing.T) {
 	if got := launchWarnings(root, entries[4:5], good); len(got) != 0 {
 		t.Errorf("imr with common.command %s: %q", good, got)
 	}
+
+	// The signer's entry, as config add --role auth writes it: its
+	// program, tdns-signer, next to the auth role's binary, is what start
+	// would run, and is missing; tdns-auth would not do. A signer config
+	// named for no program, whose service.name names tdns-signer, is
+	// refused as start refuses it.
+	writeFile(t, filepath.Join(dir, "signer.yaml"), "service:\n   name: TDNS-SIGNER\n")
+	signers := []ApiDetails{
+		{Name: "signer", Role: "auth", ConfigFile: filepath.Join(dir, "tdns-signer.yaml")},
+		{Name: "signer2", Role: "auth", ConfigFile: filepath.Join(dir, "signer.yaml")},
+	}
+	got = launchWarnings(root, signers, "")
+	want = []string{
+		"entry \"signer\" cannot start its daemon: the binary\n   " + filepath.Join(dir, "nosuch", "tdns-signer") + "\n(from the name of its config file) does not exist.\n" + fixDefault,
+		"entry \"signer2\" cannot start its daemon: its config file\n   " + filepath.Join(dir, "signer.yaml") +
+			"\nhas service.name TDNS-SIGNER: it is tdns-signer's config, and\nthe auth role's binary is tdns-auth.\nFix: set command: <path to tdns-signer> in the entry.",
+	}
+	if strings.Join(got, "\n--\n") != strings.Join(want, "\n--\n") {
+		t.Errorf("signer warnings:\n%s\nwant:\n%s", strings.Join(got, "\n--\n"), strings.Join(want, "\n--\n"))
+	}
+	for _, w := range got {
+		checkWidth(t, "Warning: "+w)
+	}
 }

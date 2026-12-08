@@ -32,7 +32,8 @@ const restartChildEnv = "TDNS_RESTART_CHILD"
 // auth, whose client is the fake daemon's socket and whose command: is
 // TDNS_LIFECYCLE_COMMAND. The auth role's binary is TDNS_LIFECYCLE_DEFAULT
 // (none when it is empty, as TestMain leaves it), and common.command
-// TDNS_LIFECYCLE_COMMON.
+// TDNS_LIFECYCLE_COMMON. Its config file is TDNS_LIFECYCLE_CONFIG
+// (tdns-auth.yaml when it is empty), next to the socket.
 func TestRestartChild(t *testing.T) {
 	args := os.Getenv(restartChildEnv)
 	if args == "" {
@@ -49,8 +50,12 @@ func TestRestartChild(t *testing.T) {
 		restartOldDaemonWait = time.Duration(ms) * time.Millisecond
 	}
 	sock := os.Getenv("TDNS_LIFECYCLE_SOCK")
+	cfg := os.Getenv("TDNS_LIFECYCLE_CONFIG")
+	if cfg == "" {
+		cfg = "tdns-auth.yaml"
+	}
 	apiConfig = &CliConf{ApiServers: []ApiDetails{{Name: "auth", Role: "auth", BaseURL: "unix://" + sock,
-		Command: os.Getenv("TDNS_LIFECYCLE_COMMAND"), ConfigFile: filepath.Join(filepath.Dir(sock), "tdns-auth.yaml")}}}
+		Command: os.Getenv("TDNS_LIFECYCLE_COMMAND"), ConfigFile: filepath.Join(filepath.Dir(sock), cfg)}}}
 	tdns.Globals.ApiClients = map[string]*tdns.ApiClient{
 		"auth": tdns.NewClientWithOptions("auth", "unix://"+sock, tdns.ClientOptions{})}
 	c := NewDaemonCmd("auth")
@@ -165,6 +170,12 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 	missing := filepath.Join(dir, "nosuch", "tdns-auth")
 	emptyTmp := filepath.Join(dir, "tmp")
 	os.MkdirAll(emptyTmp, 0o755)
+	// The signer's binary next to the auth role's, for --update.
+	withSigner := filepath.Join(dir, "both", "tdns-auth")
+	executable(t, withSigner, 0o755)
+	executable(t, filepath.Join(dir, "both", "tdns-signer"), 0o755)
+	// A signer config whose name names no program, but its service.name.
+	writeFile(t, filepath.Join(dir, "signer.yaml"), "service:\n   name: TDNS-SIGNER\n")
 
 	for _, tc := range []struct {
 		name, args, command, want, fix string
@@ -183,6 +194,14 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 		{"update, no new binary", "restart --update", good, "--update: the new binary\n   " + filepath.Join(emptyTmp, "tdns-auth") + "\ndoes not exist.", "", []string{"TMPDIR=" + emptyTmp}},
 		{"update of the role's binary, no new binary", "restart --update", "", "--update: the new binary\n   " + filepath.Join(emptyTmp, "tdns-auth") + "\ndoes not exist.", "",
 			[]string{"TMPDIR=" + emptyTmp, "TDNS_LIFECYCLE_DEFAULT=" + good}},
+		// The signer's config: its program, never the auth role's binary
+		// (which is there).
+		{"the config's program missing", "restart", "", "the binary\n   " + filepath.Join(dir, "bin", "tdns-signer") + "\n(from the name of its config file) does not exist.", fixDefault,
+			[]string{"TDNS_LIFECYCLE_DEFAULT=" + good, "TDNS_LIFECYCLE_CONFIG=tdns-signer.yaml"}},
+		{"update of the config's program, no new binary", "restart --update", "", "--update: the new binary\n   " + filepath.Join(emptyTmp, "tdns-signer") + "\ndoes not exist.", "",
+			[]string{"TMPDIR=" + emptyTmp, "TDNS_LIFECYCLE_DEFAULT=" + withSigner, "TDNS_LIFECYCLE_CONFIG=tdns-signer.yaml"}},
+		{"another program's service.name", "restart", "", "has service.name TDNS-SIGNER: it is tdns-signer's config, and\nthe auth role's binary is tdns-auth.", "Fix: set command: <path to tdns-signer> in the entry.",
+			[]string{"TDNS_LIFECYCLE_DEFAULT=" + good, "TDNS_LIFECYCLE_CONFIG=signer.yaml"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sock := filepath.Join(dir, "d.sock")
@@ -258,6 +277,46 @@ func TestStartRunsTheRolesBinary(t *testing.T) {
 	}
 }
 
+// start runs the program the entry's config file is named for, from the
+// role binary's directory: tdns-signer for tdns-signer.yaml, not the auth
+// role's tdns-auth (which is there too). An unusable one is refused
+// before anything is started, tdns-auth not run in its place.
+func TestStartRunsTheConfigsProgram(t *testing.T) {
+	dir := shortSockDir(t)
+	marker := filepath.Join(dir, "started")
+	auth := filepath.Join(dir, "bin", "tdns-auth")
+	signer := filepath.Join(dir, "bin", "tdns-signer")
+	if err := os.MkdirAll(filepath.Dir(auth), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, bin := range []string{auth, signer} {
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"$0 $*\" > "+marker+"\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sock := filepath.Join(dir, "d.sock") // no daemon there: start starts it
+	env := []string{"TDNS_LIFECYCLE_SOCK=" + sock, "TDNS_LIFECYCLE_COMMAND=", "TDNS_LIFECYCLE_DEFAULT=" + auth, "TDNS_LIFECYCLE_CONFIG=tdns-signer.yaml"}
+	out, _ := runRestart(t, "start -W 1", env...)
+	got, err := os.ReadFile(marker)
+	want := signer + " --config " + filepath.Join(dir, "tdns-signer.yaml")
+	if err != nil || strings.TrimSpace(string(got)) != want {
+		t.Errorf("started %q (%v), want %q; output:\n%s", got, err, want, out)
+	}
+
+	os.Remove(marker)
+	if err := os.Chmod(signer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, rc := runRestart(t, "start -W 1", env...)
+	if rc != 1 || !strings.Contains(out, "(from the name of its config file) is not an executable file.") {
+		t.Errorf("exit %d, output:\n%s\nwant exit 1 and the refusal", rc, out)
+	}
+	if got, err := os.ReadFile(marker); err == nil {
+		t.Errorf("started %q in its place", got)
+	}
+	checkWidth(t, out)
+}
+
 // The order of launchCommandWith: the entry's command:, its role's binary
 // (an instance's role is its role:), common.command.
 func TestLaunchCommandOrder(t *testing.T) {
@@ -279,10 +338,66 @@ func TestLaunchCommandOrder(t *testing.T) {
 		{"no role", &ApiDetails{Name: "other"}, "/common", "/common", "common.command"},
 		{"no entry", nil, "/common", "/common", "common.command"},
 	} {
-		got, from := launchCommandWith(tc.ad, tc.common)
-		if got != tc.want || from != tc.wFrom {
-			t.Errorf("%s: %q from %q, want %q from %q", tc.name, got, from, tc.want, tc.wFrom)
+		got, from, err := launchCommandWith(tc.ad, tc.common)
+		if got != tc.want || from != tc.wFrom || err != nil {
+			t.Errorf("%s: %q from %q (%v), want %q from %q", tc.name, got, from, err, tc.want, tc.wFrom)
 		}
+	}
+}
+
+// An entry whose config file is another tdns program's does not run its
+// role's binary: an auth instance on tdns-signer.yaml, as config add
+// --role auth writes the signer's entry (guide/app-tdns-signer.md), runs
+// tdns-signer from the role binary's directory, never tdns-auth. A config
+// of another name whose service.name names another program is refused,
+// since a service.name is not proof enough to pick a binary by. The
+// role's own names (tdns-auth2.yaml, sec-tdns-auth.yaml, TDNS-AUTH2) run
+// the role's binary, and command: comes first.
+func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
+	saved := roleDaemons["auth"]
+	t.Cleanup(func() { roleDaemons["auth"] = saved })
+	d := saved
+	d.Binary = "/opt/x/libexec/tdns-auth"
+	roleDaemons["auth"] = d
+	dir := t.TempDir()
+	cfg := func(name, service string) string {
+		path := filepath.Join(dir, name)
+		writeFile(t, path, "service:\n   name: "+service+"\napiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+		return path
+	}
+	signer := cfg("tdns-signer.yaml", "TDNS-SIGNER")
+	plainSigner := cfg("signer.yaml", "TDNS-SIGNER")
+	for _, tc := range []struct {
+		name        string
+		ad          ApiDetails
+		want, wFrom string
+	}{
+		{"tdns-signer.yaml", ApiDetails{Name: "signer", Role: "auth", ConfigFile: signer}, "/opt/x/libexec/tdns-signer", fromConfigName},
+		{"tdns-signer2.yaml", ApiDetails{Name: "signer2", Role: "auth", ConfigFile: cfg("tdns-signer2.yaml", "TDNS-AUTH")}, "/opt/x/libexec/tdns-signer", fromConfigName},
+		{"not read: the name decides", ApiDetails{Name: "signer", Role: "auth", ConfigFile: filepath.Join(dir, "nosuch", "tdns-signer.yaml")}, "/opt/x/libexec/tdns-signer", fromConfigName},
+		{"command: first", ApiDetails{Name: "signer", Role: "auth", ConfigFile: signer, Command: "/opt/y/tdns-signer"}, "/opt/y/tdns-signer", "its command:"},
+		{"tdns-auth2.yaml", ApiDetails{Name: "auth2", Role: "auth", ConfigFile: cfg("tdns-auth2.yaml", "TDNS-SIGNER")}, "/opt/x/libexec/tdns-auth", "the auth role's default"},
+		{"sec-tdns-auth.yaml", ApiDetails{Name: "sec", Role: "auth", ConfigFile: cfg("sec-tdns-auth.yaml", "TDNS-AUTH2")}, "/opt/x/libexec/tdns-auth", "the auth role's default"},
+		{"another service.name form", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west.yaml", "TDNS-MP-AUTH")}, "/opt/x/libexec/tdns-auth", "the auth role's default"},
+		{"the canonical entry", ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg("tdns-auth.yaml", "TDNS-AUTH")}, "/opt/x/libexec/tdns-auth", "the auth role's default"},
+	} {
+		got, from, err := launchCommandWith(&tc.ad, "/common")
+		if err != nil || got != tc.want || from != tc.wFrom {
+			t.Errorf("%s: %q from %q (%v), want %q from %q", tc.name, got, from, err, tc.want, tc.wFrom)
+		}
+		if strings.HasSuffix(got, "/tdns-auth") && tc.ad.ConfigFile == signer {
+			t.Errorf("%s: the signer's config runs tdns-auth", tc.name)
+		}
+	}
+
+	got, _, err := launchCommandWith(&ApiDetails{Name: "signer", Role: "auth", ConfigFile: plainSigner}, "/common")
+	want := "entry \"signer\" cannot start its daemon: its config file\n   " + plainSigner +
+		"\nhas service.name TDNS-SIGNER: it is tdns-signer's config, and\nthe auth role's binary is tdns-auth.\n" +
+		"Fix: set command: <path to tdns-signer> in the entry."
+	if err == nil || err.Error() != want || got != "" {
+		t.Errorf("signer.yaml: %q, %v\nwant the refusal:\n%s", got, err, want)
+	} else {
+		checkWidth(t, "Error: "+err.Error())
 	}
 }
 

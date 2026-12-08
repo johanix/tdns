@@ -17,7 +17,9 @@ import (
 // subcommands and no Run of its own refuse an unknown subcommand: "tdns-cli
 // auth nosuch" exits 1 with "unknown command "nosuch" for "tdns-cli auth"",
 // and cobra's suggestions if it has any. The parent alone ("tdns-cli auth"),
-// or with "help", still prints its help and exits 0. Commands with a Run of
+// or with "help", still prints its help and exits 0; "help" and a
+// subcommand ("tdns-cli auth help zone") print the subcommand's help, as
+// "tdns-cli help auth zone" does. Commands with a Run of
 // their own are left alone: they take their arguments. So is root, where
 // cobra itself refuses an unknown command.
 //
@@ -54,14 +56,34 @@ func rejectUnknownSubcommands(c *cobra.Command) {
 
 // unknownSubcommand is the argument check of a parent with no Run of its
 // own: no word, or "help", is its help (pflag.ErrHelp, which cobra answers
-// with the help and exit 0); any other word is an unknown subcommand.
+// with the help and exit 0), and "help" followed by the words of a
+// subcommand is that subcommand's (helpOf); a word that names none after
+// "help" is the parent's. Any other word is an unknown subcommand.
 func unknownSubcommand(cmd *cobra.Command, args []string) error {
-	if len(args) == 0 || len(args) == 1 && args[0] == "help" {
+	if len(args) == 0 {
+		return pflag.ErrHelp
+	}
+	if args[0] == "help" {
+		if target, _, err := cmd.Find(args[1:]); err == nil && target != cmd {
+			helpOf(cmd, target)
+		}
 		return pflag.ErrHelp
 	}
 	// The error says it all: no usage screen after it.
 	cmd.SilenceUsage = true
 	return fmt.Errorf("unknown command %q for %q%s", args[0], cmd.CommandPath(), suggestionsFor(cmd, args[0]))
+}
+
+// helpOf makes the help cobra prints for cmd, once its argument check has
+// returned pflag.ErrHelp, target's help: cobra prints the help of the
+// command it ran, and the check has no other way to name another. Once:
+// cmd's help is its own again after it.
+func helpOf(cmd, target *cobra.Command) {
+	help := cmd.HelpFunc()
+	cmd.SetHelpFunc(func(_ *cobra.Command, args []string) {
+		cmd.SetHelpFunc(help)
+		help(target, args)
+	})
 }
 
 // suggestionsFor is cobra's "Did you mean this?" for typed, as cobra gives

@@ -713,6 +713,47 @@ func TestAddDisabledWithoutClientCommands(t *testing.T) {
 	}
 }
 
+// config add and config update, as the commands run them, ask the tool's
+// own tree: the scanner has no client enable there, so a disabled
+// certificate's refusal names none, and a command word is taken.
+func TestConfigCommandsAskTheTree(t *testing.T) {
+	root := &cobra.Command{Use: ToolName}
+	auth := &cobra.Command{Use: "auth"}
+	auth.AddCommand(NewClientCmd("auth"))
+	cfg := NewCliConfigCmd()
+	root.AddCommand(auth, &cobra.Command{Use: "scanner"}, cfg)
+	add, _, err := root.Find([]string{"config", "add"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upd, _, err := root.Find([]string{"config", "update"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a AddOptions
+	a.fromCommand(add, []string{"/etc/tdns/tdns-scanner.yaml"})
+	var u UpdateOptions
+	u.fromCommand(upd, []string{"scanner"})
+	if a.DaemonConfig != "/etc/tdns/tdns-scanner.yaml" || u.Entry != "scanner" {
+		t.Errorf("add's daemon config %q, update's entry %q", a.DaemonConfig, u.Entry)
+	}
+	for what, f := range map[string]struct {
+		exists func(...string) bool
+		taken  func(string) bool
+	}{"add": {a.CommandExists, a.CommandWordTaken}, "update": {u.CommandExists, u.CommandWordTaken}} {
+		if f.exists == nil || f.taken == nil {
+			t.Errorf("%s: CommandExists or CommandWordTaken not set", what)
+			continue
+		}
+		if !f.exists("auth", "client", "enable") || f.exists("scanner", "client", "enable") {
+			t.Errorf("%s: want auth client enable and no scanner client enable", what)
+		}
+		if !f.taken("auth") || !f.taken("config") || f.taken("west") {
+			t.Errorf("%s: want auth and config taken, west free", what)
+		}
+	}
+}
+
 // A daemon that cannot write its access file: config add says why, with
 // the daemon's fix, the reload that loads the moved file and the command
 // to run again, before it makes a client pair or asks for an add. A pair

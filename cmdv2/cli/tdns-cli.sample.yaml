@@ -35,8 +35,10 @@
 # `<entry> daemon start` and `restart` run the daemon's binary where its
 # package and make install put it: /usr/local/libexec/tdns-auth,
 # tdns-agent and tdns-scanner, and /usr/local/bin/tdns-imr. An instance
-# runs its role's, with its own config-file:. command: is only needed for
-# another layout (command: /opt/tdns/libexec/tdns-auth). common.command,
+# runs its role's, with its own config-file:, unless that file is named
+# for another program: tdns-signer.yaml runs tdns-signer, from the same
+# directory. command: is only needed for another layout
+# (command: /opt/tdns/libexec/tdns-auth). common.command,
 # one command for every role, is deprecated: it is used only for a role
 # with no binary of its own.
 apiservers:

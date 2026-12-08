@@ -123,13 +123,7 @@ update" changes it. The CLI config is created, mode 0600, if it does not
 exist.`,
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
-			o.Ctx = cmd.Context()
-			o.DaemonConfig = args[0]
-			o.CliConfig = cliConfigPath(cmd)
-			root := cmd.Root()
-			o.CommandWordTaken = func(n string) bool { return findChild(root, n) != nil }
-			o.CommandExists = func(words ...string) bool { return hasCommandPath(root, words...) }
-
+			o.fromCommand(cmd, args)
 			res, err := AddDaemonConfig(o)
 			if err != nil {
 				fatalf("%v", err)
@@ -172,6 +166,24 @@ type AddOptions struct {
 	// ("scanner", "client", "enable"), for a refusal that would print it.
 	// Optional; without it every such command is taken to exist.
 	CommandExists func(words ...string) bool
+}
+
+// fromCommand fills in what config add takes from its command line, cmd
+// and args (the daemon config), and the questions it asks the tool's
+// command tree (treeLookups).
+func (o *AddOptions) fromCommand(cmd *cobra.Command, args []string) {
+	o.Ctx = cmd.Context()
+	o.DaemonConfig = args[0]
+	o.CliConfig = cliConfigPath(cmd)
+	o.CommandWordTaken, o.CommandExists = treeLookups(cmd.Root())
+}
+
+// treeLookups are the questions config add and update ask the command
+// tree under root: whether a name is a command word (CommandWordTaken),
+// and whether a command exists (CommandExists).
+func treeLookups(root *cobra.Command) (taken func(string) bool, exists func(...string) bool) {
+	return func(n string) bool { return findChild(root, n) != nil },
+		func(words ...string) bool { return hasCommandPath(root, words...) }
 }
 
 // hasCommandPath says whether root has the command the words name, each a

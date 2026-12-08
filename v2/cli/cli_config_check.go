@@ -135,9 +135,10 @@ func CheckCliConfig(w io.Writer, root *cobra.Command, cfg string, entries []ApiD
 // that the tool uses and whose daemon is here (its socket, or a TCP
 // address of this host), with a launch command (launchCommandWith, common
 // as common.command) that resolves to no binary, or to one that is not an
-// executable file. The refusal start and restart would give, before they
-// stop anything. An entry of another host is not judged: its binary is
-// there.
+// executable file, or that is refused (a config file another program's
+// service.name names). The refusal start and restart would give, before
+// they stop anything. An entry of another host is not judged: its binary
+// is there.
 func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) []string {
 	verdicts := checkInstanceEntries(commandsWithoutInstances(root), entries, builtinRoles())
 	var out []string
@@ -146,7 +147,12 @@ func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) []
 		if v.NotDriven != "" || v.Rename != "" || !(v.Canonical || v.Wire) || !daemonOnThisHost(e) {
 			continue
 		}
-		command, from := launchCommandWith(&e, common)
+		command, from, err := launchCommandWith(&e, common)
+		if err != nil {
+			// The config is another program's: start would refuse it.
+			out = append(out, err.Error())
+			continue
+		}
 		var flags []string
 		if e.ConfigFile != "" {
 			flags = []string{"--config", e.ConfigFile}

@@ -255,8 +255,10 @@ It fails on an old name, on plain `http://` (the management API is TLS only)
 and on an https entry without pins, and notes lines of the API key era and
 two daemons with one certificate. It warns about an entry whose daemon is
 on this host when `daemon start` could not start it: its binary (see
-"Starting a daemon") does not exist or is not an executable file. That is
-a warning, not a problem: the entry can be used for everything else.
+"Starting a daemon") does not exist or is not an executable file, or its
+config is another program's by its `service.name` and the entry has no
+`command:`. That is a warning, not a problem: the entry can be used for
+everything else.
 
 ### Listing: `config list`
 
@@ -330,8 +332,17 @@ its package and `make install` put it:
 | `scanner` | `/usr/local/libexec/tdns-scanner` (installed from tdns-apps) |
 
 An instance runs its role's binary, with its own `config-file:` as
-`--config`. So an entry as `config add` writes it starts its daemon with
-nothing added. `command:` in an entry is needed only for another layout:
+`--config`, unless that file is named for another program. A daemon's
+default config is named after its binary, so `tdns-signer.yaml` (or
+`tdns-signer2.yaml`) is `tdns-signer`'s: an auth instance with that
+`config-file:` runs `tdns-signer` from the directory of the role's
+binary, `/usr/local/libexec/tdns-signer`, never `tdns-auth` (see
+[tdns-signer](app-tdns-signer.md)). Names such as `tdns-auth2.yaml` and
+`sec-tdns-auth.yaml` are the role's own. A config whose name names no
+program, but whose `service.name` names another one (`TDNS-SIGNER` in
+`signer.yaml`), is refused: give that entry `command:`. So an entry as
+`config add` writes it starts its daemon with nothing added. `command:`
+in an entry is needed only for another layout:
 
 ```yaml
    - name:              auth

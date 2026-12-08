@@ -34,8 +34,11 @@ type RoleDaemon struct {
 	// Binary is the daemon's binary, an absolute path, where its package
 	// and make install put it: /usr/local/libexec/tdns-auth for auth.
 	// daemon start and restart run it for an entry with no command:, an
-	// instance too (with its own --config); command: names another. Empty:
-	// the role has none, and such an entry falls back to common.command.
+	// instance too (with its own --config); command: names another. An
+	// entry whose config file is named for another program
+	// (tdns-signer.yaml) runs that program from Binary's directory
+	// (roleLaunch). Empty: the role has none, and such an entry falls back
+	// to common.command.
 	Binary string
 }
 

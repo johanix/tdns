@@ -91,6 +91,19 @@ tdns-cli signer zone list
 tdns-cli signer keystore dnssec list -z example.com.
 ```
 
+`tdns-cli signer daemon start` and `restart` run
+`/usr/local/libexec/tdns-signer --config /etc/tdns/tdns-signer.yaml`, not
+the auth role's `tdns-auth`: the config file is named for `tdns-signer`,
+so that program runs, from the directory of the auth role's binary.
+`restart --update` installs a newer `$TMPDIR/tdns-signer` over it. A
+signer config of another name has no program in its name, and since its
+`service.name` says `TDNS-SIGNER`, `daemon start` refuses it rather than
+run `tdns-auth`. Give such an entry the binary:
+
+```yaml
+     command:     /usr/local/libexec/tdns-signer
+```
+
 `tdns-cli auth ...` stays the authoritative server and `tdns-cli signer ...`
 is the signer, from one CLI config and with no `--config`. Be deliberate
 about which one a command names: the failure is silent. A command that

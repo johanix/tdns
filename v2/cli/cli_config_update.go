@@ -49,14 +49,7 @@ included, stays as it is.`,
 		// message would name neither the entries nor a command to run.
 		Args: cobra.ArbitraryArgs,
 		Run: func(cmd *cobra.Command, args []string) {
-			o.Ctx, o.CliConfig = cmd.Context(), cliConfigPath(cmd)
-			root := cmd.Root()
-			o.CommandWordTaken = func(n string) bool { return findChild(root, n) != nil }
-			o.CommandExists = func(words ...string) bool { return hasCommandPath(root, words...) }
-			o.Args = args
-			if len(args) == 1 {
-				o.Entry = args[0]
-			}
+			o.fromCommand(cmd, args)
 			res, err := UpdateEntry(o)
 			if err != nil {
 				fatalf("%v", err)
@@ -134,6 +127,18 @@ type UpdateOptions struct {
 	// CommandExists reports whether the CLI has a command (as for config
 	// add). Optional; without it every command is taken to exist.
 	CommandExists func(words ...string) bool
+}
+
+// fromCommand fills in what config update takes from its command line,
+// cmd and args (the entry), and the questions it asks the tool's command
+// tree (treeLookups).
+func (o *UpdateOptions) fromCommand(cmd *cobra.Command, args []string) {
+	o.Ctx, o.CliConfig = cmd.Context(), cliConfigPath(cmd)
+	o.CommandWordTaken, o.CommandExists = treeLookups(cmd.Root())
+	o.Args = args
+	if len(args) == 1 {
+		o.Entry = args[0]
+	}
 }
 
 // UpdateResult describes what UpdateEntry did.

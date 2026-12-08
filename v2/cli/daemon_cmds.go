@@ -251,7 +251,7 @@ func mustDaemonCommandLine(command string, flags []string) (string, []string) {
 // launchCommand is the command that starts the daemon of the entry ad, and
 // where it comes from, for a refusal (launchCommandWith), common.command
 // taken from the CLI config this run read.
-func launchCommand(ad *ApiDetails) (command, from string) {
+func launchCommand(ad *ApiDetails) (command, from string, err error) {
 	return launchCommandWith(ad, viper.GetString("common.command"))
 }
 
@@ -261,7 +261,9 @@ func launchCommand(ad *ApiDetails) (command, from string) {
 //   - the entry's command:, which may carry arguments;
 //   - the binary of its role's daemon record (RoleDaemon.Binary), where
 //     make install and the package put it: an instance (auth2, role: auth)
-//     runs its role's, with its own --config;
+//     runs its role's, with its own --config. Unless its config file is
+//     another program's (roleLaunch): tdns-signer.yaml, as config add
+//     --role auth writes the signer's entry, runs tdns-signer;
 //   - common, the CLI config's common.command: deprecated, since it is one
 //     command for every role (an imr restart would start tdns-auth), and
 //     only reached for a role whose record names no binary.
@@ -269,20 +271,100 @@ func launchCommand(ad *ApiDetails) (command, from string) {
 // So an entry as config add writes it, with no command:, starts its daemon
 // on a host laid out as the packages lay it out; command: is for another
 // layout. Whatever is chosen, start and restart check it before anything is
-// stopped or started (daemonBinaryProblem).
-func launchCommandWith(ad *ApiDetails, common string) (command, from string) {
+// stopped or started (daemonBinaryProblem). err is a refusal, also before
+// anything is stopped: the config is another program's, and which binary
+// that is cannot be told (roleLaunch).
+func launchCommandWith(ad *ApiDetails, common string) (command, from string, err error) {
 	if ad == nil {
-		return common, "common.command"
+		return common, "common.command", nil
 	}
 	if ad.Command != "" {
-		return ad.Command, "its command:"
+		return ad.Command, "its command:", nil
 	}
 	if role := entryRole(*ad); role != "" {
 		if bin := roleBinary(role); bin != "" {
-			return bin, "the " + role + roleDefaultSuffix
+			return roleLaunch(ad, role, bin)
 		}
 	}
-	return common, "common.command"
+	return common, "common.command", nil
+}
+
+// roleLaunch is launchCommandWith's choice for the entry ad, of role, with
+// no command:: bin, the role's binary, unless the entry's config file is
+// another program's. That would start the wrong daemon: tdns-signer is
+// tdns-auth built as a second binary, and an auth instance of it run as
+// tdns-auth has tdns-auth's process name (which tdns-auth's rc script
+// stops) and tdns-auth's algorithms.
+//
+//   - The config file's name, less its extension and trailing digits,
+//     names a tdns program (configProgram) that is not bin's: that program,
+//     in bin's directory. A daemon derives its default config from its
+//     binary's name, so /etc/tdns/tdns-signer.yaml is tdns-signer's, run
+//     as /usr/local/libexec/tdns-signer. tdns-auth2.yaml and
+//     sec-tdns-auth.yaml are the role's own.
+//   - Its name names none, but its service.name does (TDNS-SIGNER in
+//     signer.yaml), and not bin's: a refusal asking for command:. A
+//     service.name is evidence, not proof (a tdns-mp agent's config may say
+//     TDNS-AGENT), so no binary is picked by it.
+func roleLaunch(ad *ApiDetails, role, bin string) (command, from string, err error) {
+	own, def := filepath.Base(bin), "the "+role+roleDefaultSuffix
+	if ad.ConfigFile == "" {
+		return bin, def, nil
+	}
+	if p := configProgram(ad.ConfigFile); p != "" {
+		if p == own {
+			return bin, def, nil
+		}
+		return filepath.Join(filepath.Dir(bin), p), fromConfigName, nil
+	}
+	name, p := serviceProgram(ad.ConfigFile)
+	if p == "" || p == own {
+		return bin, def, nil
+	}
+	return "", "", fmt.Errorf("entry %q cannot start its daemon: its config file\n   %s\nhas service.name %s: it is %s's config, and\nthe %s role's binary is %s.\nFix: set command: <path to %s> in the entry.",
+		ad.Name, ad.ConfigFile, name, p, role, own, p)
+}
+
+// fromConfigName is the from of launchCommandWith for the program the
+// entry's config file is named for (roleLaunch).
+const fromConfigName = "the name of its config file"
+
+// configProgram is the tdns program the daemon config file path is named
+// for (tdnsProgram of its name less its extension): tdns-signer for
+// /etc/tdns/tdns-signer.yaml and tdns-signer2.yaml, "" for
+// sec-tdns-auth.yaml.
+func configProgram(path string) string {
+	return tdnsProgram(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+}
+
+// serviceProgram is the service.name of the daemon config file path, and
+// the tdns program it names (tdnsProgram): "" when it names none, or the
+// file does not read.
+func serviceProgram(path string) (name, program string) {
+	v, err := readDaemonViper(path)
+	if err != nil {
+		return "", ""
+	}
+	name = v.GetString("service.name")
+	return name, tdnsProgram(name)
+}
+
+// tdnsProgram is s as the name of a tdns program, "tdns-" and lower-case
+// letters, its trailing digits dropped and its case folded: "tdns-auth"
+// for TDNS-AUTH2 and tdns-auth2; "" when s is not one (sec-tdns-auth,
+// tdns-mp-agent).
+func tdnsProgram(s string) string {
+	s = strings.TrimRight(strings.ToLower(s), "0123456789")
+	word, ok := strings.CutPrefix(s, "tdns-")
+	if !ok || word == "" {
+		return ""
+	}
+	for _, r := range word {
+		if r < 'a' || r > 'z' {
+			return ""
+		}
+	}
+	return s
 }
 
 // roleDefaultSuffix ends the from of launchCommandWith for a role's
@@ -291,9 +373,10 @@ const roleDefaultSuffix = " role's default"
 
 // launchFix is how to give an entry whose launch command came from from
 // (launchCommandWith) a daemon binary it can start: command: in the entry,
-// or for the role's default binary, the daemon installed there.
+// or for the role's default binary, or the program its config file is
+// named for, the daemon installed there.
 func launchFix(from string) string {
-	if strings.HasSuffix(from, roleDefaultSuffix) {
+	if strings.HasSuffix(from, roleDefaultSuffix) || from == fromConfigName {
 		return "Fix: install the daemon there, or set command: <path to the\nbinary> in the entry."
 	}
 	return "Fix: set command: <path to the binary> in the entry."
@@ -491,7 +574,11 @@ Right now this doesn't do much, but later on various services will be able to re
 			// (or the CLI's --config, for a canonical entry without one),
 			// --debug, -v.
 			daemonFlags := mustDaemonStartFlags(cmd, ad)
-			daemonCommand, from := launchCommand(ad)
+			daemonCommand, from, err := launchCommand(ad)
+			if err != nil {
+				fmt.Printf("Error: %v\n", err)
+				os.Exit(1)
+			}
 			// command: may carry arguments of its own, --config among them.
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
 			if err := daemonBinaryProblem(ad.Name, ad, from, daemonBinary); err != nil {
@@ -534,11 +621,13 @@ Right now this doesn't do much, but later on various services will be able to re
 			// The command line too: command:, else the role's binary, else
 			// common.command (launchCommand); command: may carry arguments
 			// of its own, --config among them.
-			daemonCommand, from := launchCommand(ad)
+			daemonCommand, from, problem := launchCommand(ad)
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
 			// And a binary that can start the daemon again, the new one
 			// too with --update: else the stop would leave it down.
-			problem := daemonBinaryProblem(ad.Name, ad, from, daemonBinary)
+			if problem == nil {
+				problem = daemonBinaryProblem(ad.Name, ad, from, daemonBinary)
+			}
 			if problem == nil && updateBinary {
 				problem = updateProblem(daemonBinary)
 			}
