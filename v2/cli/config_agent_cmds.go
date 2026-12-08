@@ -238,7 +238,7 @@ func runAgentConfigMwe(role, dir string) {
 	}
 
 	printMweNextSteps(role, role, cfgPath)
-	fmt.Println(commandLines("tdns-ncli "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
+	fmt.Println(commandLines(ToolName+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
 func renderAgentMweConfig(role, dir, certFile, keyFile, apiPort, dnsPort string) string {

@@ -241,7 +241,7 @@ func TestAddRunningDaemonWritesACertEntry(t *testing.T) {
 	var sb strings.Builder
 	printAddResult(&sb, res, false, d.cli)
 	out := sb.String()
-	verdict := "Added the new entry \"auth\" to " + d.cli + ".\nVerify with:  " + ncliFor(d.cli) + " auth ping\n"
+	verdict := "Added the new entry \"auth\" to " + d.cli + ".\nVerify with:  " + cliFor(d.cli) + " auth ping\n"
 	if !strings.HasPrefix(out, verdict) || !strings.Contains(out, "Made your client certificate "+d.certPath) ||
 		strings.Contains(out, "TCP check") || strings.Contains(out, "pins:") {
 		t.Errorf("printed:\n%s\nwant it to start with\n%s", out, verdict)
@@ -278,7 +278,7 @@ func TestAddStopsWhenTheDaemonRefuses(t *testing.T) {
 	_, err := d.add(t, nil)
 	if err == nil || !strings.Contains(err.Error(), "access file /etc/tdns/tdns-auth-access.yaml is missing, so\ntdns-auth takes no TLS clients") ||
 		!strings.Contains(err.Error(), "\n   touch /etc/tdns/tdns-auth-access.yaml\nthen run this again:\n") ||
-		!strings.Contains(unwrapCommands(err.Error()), "\n   "+ncliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
 		t.Errorf("no access file: %v, want the touch line and the command to run again", err)
 	}
 	if _, err := os.Stat(d.certPath); err == nil || d.commands() != "list" {
@@ -291,7 +291,7 @@ func TestAddStopsWhenTheDaemonRefuses(t *testing.T) {
 	d.mu.Unlock()
 	if _, err := d.add(t, nil); err == nil || !strings.Contains(err.Error(), d.refuseAdd) ||
 		!strings.Contains(err.Error(), "The CLI config was not written. Your new client\ncertificate "+d.certPath+" is kept,\nand the next run uses it.") ||
-		!strings.Contains(unwrapCommands(err.Error()), "\n   "+ncliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
 		t.Errorf("refused add: %v", err)
 	}
 	d.unchanged(t, string(before))
@@ -310,7 +310,7 @@ func TestAddTCPCheckFailsThenARerunReusesThePin(t *testing.T) {
 	before, _ := os.ReadFile(d.cli)
 	d.refusePing = true
 	_, err := d.add(t, nil)
-	if err == nil || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(err.Error(), "The CLI config was not written") || !strings.Contains(unwrapCommands(err.Error()), "reuses it:\n   "+ncliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(err.Error(), "The CLI config was not written") || !strings.Contains(unwrapCommands(err.Error()), "reuses it:\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
 		t.Fatalf("err = %v", err)
 	}
 	// What the daemon said stays (a disabled pin: "enable it").
@@ -353,7 +353,7 @@ func TestAddStoppedDaemonAndDryRun(t *testing.T) {
 	}
 	var sb strings.Builder
 	printAddResult(&sb, res, false, d.cli)
-	if hint := ncliFor(d.cli) + " config update auth --cert"; res.Update != hint || !strings.Contains(sb.String(), "not running") || strings.Contains(sb.String(), "Try it") {
+	if hint := cliFor(d.cli) + " config update auth --cert"; res.Update != hint || !strings.Contains(sb.String(), "not running") || strings.Contains(sb.String(), "Try it") {
 		t.Errorf("update %q, printed:\n%s", res.Update, sb.String())
 	}
 	if _, err := os.Stat(d.certPath); err == nil {
@@ -674,9 +674,9 @@ func TestAddStopsWhenTheDaemonCannotWriteItsAccessFile(t *testing.T) {
 	before, _ := os.ReadFile(d.cli)
 	d.writeProblem = "the daemon (user tdns) cannot write its access file: it\ncannot create a file in /etc/tdns (read-only file system)."
 	_, err := d.add(t, nil)
-	reload := ncliFor(d.cli) + " auth config reload --daemon-config " + d.cfg
+	reload := cliFor(d.cli) + " auth config reload --daemon-config " + d.cfg
 	if err == nil || !strings.HasPrefix(err.Error(), d.writeProblem+"\nthen reload the daemon's config and run this again:\n") ||
-		!strings.Contains(unwrapCommands(err.Error()), "\n   "+reload+"\n   "+ncliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+reload+"\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
 		t.Errorf("err = %v, want the daemon's problem, the reload and the command to run again", err)
 	}
 	if _, err := os.Stat(d.certPath); err == nil || d.commands() != "list" {

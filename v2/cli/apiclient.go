@@ -327,12 +327,12 @@ func missingEntry(role, clientKey string) error {
 		if renamedTo(e) == clientKey {
 			return clientRefusal{entry: clientKey,
 				why: fmt.Sprintf("the CLI config %s names it %q, the old\nname; an entry's name is now its command word", cfg, e.Name),
-				fix: ncliFor(cfg) + " config update " + shellQuote(e.Name) + " --rename " + shellQuote(clientKey)}
+				fix: cliFor(cfg) + " config update " + shellQuote(e.Name) + " --rename " + shellQuote(clientKey)}
 		}
 	}
 	return clientRefusal{entry: clientKey,
 		why: fmt.Sprintf("the CLI config %s has no entry\nnamed %q", cfg, clientKey),
-		fix: ncliFor(cfg) + " config add " + shellQuote(defaultDaemonConfig(role))}
+		fix: cliFor(cfg) + " config add " + shellQuote(defaultDaemonConfig(role))}
 }
 
 // ApiClientByName is the client of the apiservers entry called name, its
@@ -399,15 +399,15 @@ func (r clientRefusal) Error() string {
 	return fmt.Sprintf("not connecting to %s: %s; fix: %s", r.entry, strings.ReplaceAll(r.why, "\n", " "), r.fix)
 }
 
-// ncliForThisRun is the tdns-ncli command for the CLI config this run read,
-// whichever tool is running: a tdns-cli or tdns-debug run gets tdns-ncli
-// with --config <its file>, which tdns-ncli edits as well (#1205).
-func ncliForThisRun() string {
+// cliForThisRun is the ToolName command for the CLI config this run read,
+// whichever tool is running: a tdns-cli or tdns-debug run gets ToolName
+// with --config <its file>, which ToolName edits as well (#1205).
+func cliForThisRun() string {
 	cfg := ""
 	if apiConfig != nil {
 		cfg = apiConfig.File
 	}
-	return ncliFor(cfg)
+	return cliFor(cfg)
 }
 
 // updateFix is the config update command that fixes entry e, in the CLI
@@ -416,7 +416,7 @@ func ncliForThisRun() string {
 // without config-file: needs the daemon config named: the one it most
 // likely is (likelyDaemonConfig), so that the command runs as printed.
 func updateFix(e ApiDetails, flag string) string {
-	fix := ncliForThisRun() + " config update " + shellQuote(e.Name) + " " + flag
+	fix := cliForThisRun() + " config update " + shellQuote(e.Name) + " " + flag
 	if e.ConfigFile == "" {
 		fix += " --daemon-config " + shellQuote(likelyDaemonConfig(e))
 	}
@@ -673,7 +673,7 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 		o.PinFix = updateFix(e, "--repin")
 		cert, err := loadClientCert(cc)
 		if err != nil {
-			return nil, "", tcpRefusal(e, clientRefusal{entry: e.Name, why: err.Error(), fix: ncliForThisRun() + " client init"})
+			return nil, "", tcpRefusal(e, clientRefusal{entry: e.Name, why: err.Error(), fix: cliForThisRun() + " client init"})
 		}
 		o.ClientCert = cert
 	case strings.HasPrefix(lower, "http://"):

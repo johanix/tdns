@@ -111,7 +111,7 @@ func TestAgentInstanceConfigHasNoTransportSignal(t *testing.T) {
 
 func TestAgentInstanceIsWired(t *testing.T) {
 	withCleanRoleRegistry(t)
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	w := WireInstanceTrees(root, []ApiDetails{
 		{Name: "agent", BaseURL: "https://127.0.0.1:8987/api/v1"},
 		{Name: "sectagent", Role: "agent", BaseURL: "https://127.0.0.1:8988/api/v1"},

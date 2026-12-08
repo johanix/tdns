@@ -148,7 +148,7 @@ func TestWireInstanceTreesRefusesBadEntries(t *testing.T) {
 		{"no name", ApiDetails{Name: "", Role: "auth"}, "no name"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := &cobra.Command{Use: "tdns-ncli"}
+			root := &cobra.Command{Use: ToolName}
 			root.AddCommand(&cobra.Command{Use: "version"})
 			before := len(root.Commands())
 
@@ -171,7 +171,7 @@ func TestWireInstanceTreesRefusesBadEntries(t *testing.T) {
 // tree. It must not produce a second tree, and must not warn.
 func TestWireInstanceTreesIgnoresCanonicalEntries(t *testing.T) {
 	withCleanRoleRegistry(t)
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	warnings := WireInstanceTrees(root, []ApiDetails{
 		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1"},
 	})
@@ -185,7 +185,7 @@ func TestWireInstanceTreesIgnoresCanonicalEntries(t *testing.T) {
 
 func TestWireInstanceTreesWiresAGoodEntry(t *testing.T) {
 	withCleanRoleRegistry(t)
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	warnings := WireInstanceTrees(root, []ApiDetails{
 		{Name: "sectdns", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1"},
 	})
@@ -289,7 +289,7 @@ func TestReservedNamesAreAllRefused(t *testing.T) {
 
 	for _, name := range reserved {
 		t.Run(name, func(t *testing.T) {
-			root := &cobra.Command{Use: "tdns-ncli"}
+			root := &cobra.Command{Use: ToolName}
 			// The tree a real binary presents at wiring time.
 			for _, c := range []*cobra.Command{AuthCmd, AgentCmd, ImrCmd, ScannerCmd} {
 				root.AddCommand(&cobra.Command{Use: c.Name()})
@@ -382,7 +382,7 @@ apiservers:
 // looking for a conflict that does not exist. (PR #544 re-review, R1.)
 func TestDuplicateInstanceNameIsReportedAsADuplicate(t *testing.T) {
 	withCleanRoleRegistry(t)
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	root.AddCommand(&cobra.Command{Use: "version"})
 
 	warnings := WireInstanceTrees(root, []ApiDetails{

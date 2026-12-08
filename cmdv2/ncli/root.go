@@ -23,7 +23,7 @@ var showVersion bool // --version : print version + supported algorithms, then e
 
 var rootCmd = &cobra.Command{
 	Use:   "tdns-ncli",
-	Short: "tdns-ncli interacts with the TDNS applications via a mgmt API, including several instances of one daemon",
+	Short: cli.ToolName + " interacts with the TDNS applications via a mgmt API, including several instances of one daemon",
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		// --version is answered before any config/API setup: it reports what
 		// this binary knows, in-process, and exits.
@@ -93,7 +93,7 @@ func wireInstances() {
 		return
 	}
 	for _, w := range warnings {
-		fmt.Fprintf(os.Stderr, "tdns-ncli: %s\n", w)
+		fmt.Fprintf(os.Stderr, "%s: %s\n", cli.ToolName, w)
 	}
 }
 
@@ -129,9 +129,13 @@ func ExecuteContext(ctx context.Context) {
 // isCertCommand returns true inside the root-level "cert" subtree — the
 // offline PKI provisioning commands, which must work with no daemon, no
 // tdns-cli config, and no API.
+//
+// Both look for the root as the command with no parent, not by its name: a
+// binary is renamed now and then, and a check that still named the old root
+// would demand a CLI config of every cert command.
 func isCertCommand(cmd *cobra.Command) bool {
 	for c := cmd; c != nil; c = c.Parent() {
-		if c.Name() == "cert" && c.Parent() != nil && c.Parent().Name() == "tdns-ncli" {
+		if c.Name() == "cert" && c.HasParent() && !c.Parent().HasParent() {
 			return true
 		}
 	}
@@ -147,11 +151,11 @@ func isRootKeysCommand(cmd *cobra.Command) bool {
 		if p == nil {
 			return false
 		}
-		if p.Name() == "tdns-ncli" {
+		if !p.HasParent() {
 			return true
 		}
 		gp := p.Parent()
-		return p.Name() == "util" && gp != nil && gp.Name() == "tdns-ncli"
+		return p.Name() == "util" && gp != nil && !gp.HasParent()
 	}
 	return false
 }

@@ -29,6 +29,13 @@ import (
 // own init(), before anything here reads it.
 var DefaultCliConfigFile = tdns.DefaultCliCfgFile
 
+// ToolName is the CLI binary's name as the advice the shared commands print
+// spells it: every command line printed for the operator to run starts with
+// it. One name, so that renaming the binary renames its advice. Not the
+// client certificate's path (DefaultClientCertPaths): root's pair belongs to
+// the host, whatever the tool is called.
+var ToolName = "tdns-ncli"
+
 // knownInstanceRoles are the roles an apiservers entry may ask to be wired as:
 // the ones with a NewXxxTree factory (auth and agent here; imr registers itself
 // from imr_tree.go, and a downstream CLI adds its own with
@@ -386,7 +393,7 @@ func WireInstanceTrees(root *cobra.Command, entries []ApiDetails) []string {
 			// The command, for the CLI config this run reads (its root
 			// read --config the same way, to wire the trees at all).
 			warnings = append(warnings, fmt.Sprintf("apiservers entry %q is the old name of the %s\nentry, and is ignored. Rename it:\n%s",
-				v.Entry.Name, v.Rename, commandLines(ncliFor(ConfigPathFromArgs(os.Args[1:]))+" config update "+shellQuote(v.Entry.Name)+" --rename "+shellQuote(v.Rename), 3)))
+				v.Entry.Name, v.Rename, commandLines(cliFor(ConfigPathFromArgs(os.Args[1:]))+" config update "+shellQuote(v.Entry.Name)+" --rename "+shellQuote(v.Rename), 3)))
 			continue
 		}
 		if !v.Wire {

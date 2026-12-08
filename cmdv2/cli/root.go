@@ -79,9 +79,13 @@ func ExecuteContext(ctx context.Context) {
 // isCertCommand returns true inside the root-level "cert" subtree — the
 // offline PKI provisioning commands, which must work with no daemon, no
 // tdns-cli config, and no API.
+//
+// Both look for the root as the command with no parent, not by its name: a
+// binary is renamed now and then, and a check that still named the old root
+// would demand a CLI config of every cert command.
 func isCertCommand(cmd *cobra.Command) bool {
 	for c := cmd; c != nil; c = c.Parent() {
-		if c.Name() == "cert" && c.Parent() != nil && c.Parent().Name() == "tdns-cli" {
+		if c.Name() == "cert" && c.HasParent() && !c.Parent().HasParent() {
 			return true
 		}
 	}
@@ -97,11 +101,11 @@ func isRootKeysCommand(cmd *cobra.Command) bool {
 		if p == nil {
 			return false
 		}
-		if p.Name() == "tdns-cli" {
+		if !p.HasParent() {
 			return true
 		}
 		gp := p.Parent()
-		return p.Name() == "util" && gp != nil && gp.Name() == "tdns-cli"
+		return p.Name() == "util" && gp != nil && !gp.HasParent()
 	}
 	return false
 }

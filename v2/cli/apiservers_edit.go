@@ -36,7 +36,15 @@ import (
 
 // errFlowApiservers is returned for an apiservers: written inline
 // (`apiservers: [ ... ]`), which the splice does not edit.
-var errFlowApiservers = errors.New("apiservers: is written inline (flow style), which tdns-ncli does not edit")
+var errFlowApiservers error = flowApiserversError{}
+
+// flowApiserversError is errFlowApiservers' type: its message names the tool
+// when it is printed, not when the package is initialised.
+type flowApiserversError struct{}
+
+func (flowApiserversError) Error() string {
+	return "apiservers: is written inline (flow style), which " + ToolName + " does not edit"
+}
 
 var (
 	reApiserversKey = regexp.MustCompile(`^apiservers:[ \t]*(#.*)?$`)
@@ -565,7 +573,7 @@ func writeFileAtomic(path string, data []byte) error {
 			target = real
 		}
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".tdns-ncli-*")
+	tmp, err := os.CreateTemp(filepath.Dir(target), "."+ToolName+"-*")
 	if err != nil {
 		return err
 	}

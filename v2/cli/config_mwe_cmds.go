@@ -155,7 +155,7 @@ func runConfigMwe(role, dir string) {
 	}
 
 	printMweNextSteps(role, role, cfgPath)
-	fmt.Println(commandLines("tdns-ncli "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
+	fmt.Println(commandLines(ToolName+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
 // printMweNextSteps says how to start the MWE daemon of the given type
@@ -163,13 +163,13 @@ func runConfigMwe(role, dir string) {
 // an entry for it named name.
 func printMweNextSteps(daemonType, name, cfgPath string) {
 	access := tdns.ApiAccessFilePath("", cfgPath)
-	add := "tdns-ncli config add " + shellQuote(cfgPath)
+	add := ToolName + " config add " + shellQuote(cfgPath)
 	if name != daemonType {
-		add = "tdns-ncli config add --name " + shellQuote(name) + " " + shellQuote(cfgPath)
+		add = ToolName + " config add --name " + shellQuote(name) + " " + shellQuote(cfgPath)
 	}
 	fmt.Printf("\nNext steps: start the daemon,\n%s\n", commandLines("tdns-"+daemonType+" --config "+shellQuote(cfgPath), 3))
 	fmt.Printf("create its access file, so that it takes TLS clients,\n%s\n", commandLines("touch "+shellQuote(access), 3))
-	fmt.Printf("and, as root, give tdns-ncli an entry for it:\n%s\n", commandLines(add, 3))
+	fmt.Printf("and, as root, give %s an entry for it:\n%s\n", ToolName, commandLines(add, 3))
 	fmt.Printf("Validate the config any time with:\n")
 }
 

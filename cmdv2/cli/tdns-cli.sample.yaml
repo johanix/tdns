@@ -48,8 +48,8 @@ apiservers:
 # The client certificate presented over TCP. Unset, the default pair is used
 # (tdns-ncli client init makes it and prints its pin).
 # client:
-#    cert:              /etc/tdns/certs/tdns-ncli-client.crt
-#    key:               /etc/tdns/certs/tdns-ncli-client.key
+#    cert:              /etc/tdns/certs/client.crt
+#    key:               /etc/tdns/certs/client.key
 
 keys:
    tsig:
