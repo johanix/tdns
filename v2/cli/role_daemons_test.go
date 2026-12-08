@@ -977,6 +977,71 @@ func TestMpCheckSparesOnlyTheDrivenMpDaemons(t *testing.T) {
 	})
 }
 
+// config add (detectDaemonRole) and daemon start (roleLaunch) take a
+// config's service.name one way: serviceNameRole decides for both. In
+// each tool, a service.name that decides gives detectDaemonRole that
+// role; one that does not (a tdns-mp daemon the tool does not drive, two
+// daemon types, a replaced daemon, an undriven one, no daemon at all)
+// leaves it with no role from a file name that names none.
+func TestServiceNameDecidesOneWay(t *testing.T) {
+	type nameCase struct{ service, want string }
+	check := func(t *testing.T, cases []nameCase) {
+		t.Helper()
+		for _, tc := range cases {
+			if got := serviceNameRole(tc.service); got != tc.want {
+				t.Errorf("serviceNameRole(%q) = %q, want %q", tc.service, got, tc.want)
+			}
+			got, _, err := detectDaemonRole(tc.service, true, false, "/etc/tdns/x.yaml")
+			switch {
+			case tc.want != "" && (err != nil || got != tc.want):
+				t.Errorf("detectDaemonRole(%q): role %q, err = %v; want %q", tc.service, got, err, tc.want)
+			case tc.want == "" && err == nil:
+				t.Errorf("detectDaemonRole(%q): role %q; want a refusal", tc.service, got)
+			}
+		}
+	}
+	t.Run("tdns-cli", func(t *testing.T) {
+		check(t, []nameCase{
+			{"TDNS-AUTH", "auth"},
+			{"TDNS-AUTH2", "auth"},
+			{"tdns-agent", "agent"},
+			{"TDNS-IMR", "imr"},
+			{"TDNS-MP-AGENT", ""},        // tdns-mp
+			{"TDNS-MPSIGNER", ""},        // tdns-mp
+			{"TDNS-AGENT-AUTH", ""},      // ambiguous
+			{"TDNS-MP-SIGNER-AGENT", ""}, // tdns-mp
+			{"TDNS-SIGNER", ""},          // no role's word
+			{"WEST", ""},
+			{"", ""},
+		})
+	})
+	t.Run("signer next to tdns's agent", func(t *testing.T) {
+		withCleanRoleRegistry(t)
+		withCleanRoleDaemons(t)
+		RegisterRole("signer", "signer")
+		RegisterRoleDaemon("signer", RoleDaemon{DefaultConfig: "/etc/tdns/tdns-mpsigner.yaml", Words: []string{"mpsigner"}})
+		ToolRoles = []string{"agent", "signer"}
+		check(t, []nameCase{
+			{"TDNS-MP-SIGNER", "signer"},
+			{"TDNS-AGENT", "agent"},
+			{"TDNS-MP-WEST-AGENT", ""},   // tdns-mp
+			{"TDNS-MP-SIGNER-AGENT", ""}, // ambiguous
+			{"TDNS-AUTH", ""},            // not driven
+		})
+	})
+	t.Run("tdns-mpcli", func(t *testing.T) {
+		asDownstreamTool(t)
+		check(t, []nameCase{
+			{"TDNS-MP-SIGNER", "signer"},
+			{"TDNS-MP-AGENT", "agent"},
+			{"TDNS-AGENT", ""},           // replaced
+			{"TDNS-MP-SIGNER-AGENT", ""}, // driven and replaced
+			{"TDNS-MP", ""},
+			{"TDNS-AUTH", ""}, // not driven
+		})
+	})
+}
+
 // In tdns-mpcli, whose agent replaced tdns's, a bare "agent" names
 // tdns-agent. A name that names a driven role and tdns-agent both names
 // more than one daemon type, one of them not driven: it is refused, glued

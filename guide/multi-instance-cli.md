@@ -264,7 +264,9 @@ its daemon config (`config-file:`, else its role's default) or its socket
 is here: one CLI config may list the daemons of several hosts, so the
 others get a note, not a warning. So does an entry whose config this
 user may not read, when `daemon start` would have to read it: run
-`config check` as root to judge it.
+`config check` as root to judge it. The `common.command` warning (see
+"Upgrading a CLI config that sets `common.command`") is the exception:
+it is given for every entry, on this host or another.
 
 ### Listing: `config list`
 
@@ -393,13 +395,17 @@ binaries (`RoleDaemon.Binary`; see "Downstream CLIs").
 **Upgrading a CLI config that sets `common.command`.** It used to start
 every entry's daemon. Now an entry with no `command:` runs its role's
 binary instead, without `common.command`'s arguments. `config check`
-names each entry this changes, and `daemon start` and `restart` warn
-about it. Before the upgrade restarts such an entry, if it needs what
-`common.command` ran (another binary, or arguments), move that full
-command, arguments and all, into the entry's own `command:`. Give each
-entry the command for its own daemon: copying one command into every
-entry would repeat the old mistake, an `imr` restart starting
-`tdns-auth`.
+names each entry this changes, whichever host its daemon is on: the
+CLI config, and its `common.command`, are the same wherever it is read.
+An entry whose binary depends on its config's `service.name` is judged
+only where that config reads; else it gets a note: run `config check`
+as root, or on the entry's own host. `daemon start` and `restart` warn
+about the change too. Before the upgrade restarts such an entry, if it
+needs what `common.command` ran (another binary, or arguments), move
+that full command, arguments and all, into the entry's own `command:`;
+if no entry needs it, remove `common.command`. Give each entry the
+command for its own daemon: copying one command into every entry would
+repeat the old mistake, an `imr` restart starting `tdns-auth`.
 
 ### Both configs can live in /etc/tdns
 

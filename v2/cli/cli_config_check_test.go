@@ -174,7 +174,7 @@ func TestConfigCheckJudgesOnlyDaemonsOnThisHost(t *testing.T) {
 		t.Errorf("not on this host: %q, want auth2 auth4 agent", got)
 	}
 	notes := lv.notes()
-	want := "not on this host, so daemon start is not judged: auth2, auth4, agent."
+	want := "not on this host, so whether daemon start can start them is not judged: auth2, auth4, agent."
 	if len(notes) != 1 || notes[0] != want {
 		t.Errorf("notes %q, want %q", notes, want)
 	}
@@ -298,7 +298,8 @@ func TestConfigCheckNamesEntriesCommonCommandNoLongerStarts(t *testing.T) {
 	common := launcher + " --debug"
 	lv := launchWarnings(root, entries, common)
 	want := "entry \"auth\" does not start with common.command; daemon start\nand restart run\n   " + good +
-		"\n(from the auth role's default), which comes before the deprecated\ncommon.command, one command for every role. To keep common.command for\nthis entry, move it, arguments and all, to the entry's command:."
+		"\n(from the auth role's default), which comes before the deprecated\ncommon.command, one command for every role. If this entry needs what\n" +
+		"common.command ran, move it, arguments and all, to its command:;\notherwise remove common.command."
 	if len(lv.warnings) != 1 || lv.warnings[0] != want {
 		t.Errorf("warnings:\n%s\nwant:\n%s", strings.Join(lv.warnings, "\n--\n"), want)
 	}
@@ -307,5 +308,132 @@ func TestConfigCheckNamesEntriesCommonCommandNoLongerStarts(t *testing.T) {
 	}
 	if lv := launchWarnings(root, entries[:1], good); len(lv.warnings) != 0 {
 		t.Errorf("common.command is the role's binary: warnings %q, want none", lv.warnings)
+	}
+}
+
+// The common.command warning is for every entry, on this host or
+// another: one CLI config, and its common.command, may serve several
+// hosts, and an entry of another host changes there as one here does.
+// Its other launch warnings stay this host's: the missing role's binary
+// is another host's business. An entry of another host whose binary its
+// config's service.name picks, when that config does not read here, gets
+// a note: config check on its own host judges it. An instance start
+// refuses (no config-file:) gets no common.command warning, here or not:
+// the refusal comes first, and the config-file: that fixes it may pick
+// another binary.
+func TestConfigCheckNamesCommonCommandEntriesOfOtherHosts(t *testing.T) {
+	withCleanRoleRegistry(t)
+	withCleanRoleDaemons(t)
+	dir := shortSockDir(t)
+	missing := filepath.Join(dir, "nosuch", "tdns-auth")
+	launcher := filepath.Join(dir, "launcher", "run-tdns")
+	executable(t, launcher, 0o755)
+	withRoleBinaries(t, map[string]string{"auth": missing})
+	d := roleDaemons["auth"]
+	d.DefaultConfig = filepath.Join(dir, "etc", "tdns-auth.yaml") // not here
+	roleDaemons["auth"] = d
+	gone := filepath.Join(dir, "elsewhere")
+
+	root := configCheckRoot()
+	entries := []ApiDetails{
+		// Another host's, by its TCP address, its config named for the
+		// role's program: its binary is the role's, wherever it is.
+		{Name: "auth", Role: "auth", BaseURL: "https://192.0.2.1:8989/api/v1", Pins: []string{pinOf("a")},
+			ConfigFile: filepath.Join(gone, "tdns-auth.yaml")},
+		// Over a local socket, neither it nor its config here.
+		{Name: "auth2", Role: "auth", BaseURL: "unix://" + filepath.Join(gone, "auth2.sock"),
+			ConfigFile: filepath.Join(gone, "tdns-auth2.yaml")},
+		// A config named for no program: its service.name picks the
+		// binary, and it is not here.
+		{Name: "west", Role: "auth", BaseURL: "https://192.0.2.1:8990/api/v1", Pins: []string{pinOf("w")},
+			ConfigFile: filepath.Join(gone, "west.yaml")},
+		// Instances with no config-file:, of another host and of this one.
+		{Name: "auth3", Role: "auth", BaseURL: "https://192.0.2.1:8991/api/v1", Pins: []string{pinOf("b")}},
+		{Name: "auth4", Role: "auth", BaseURL: "https://127.0.0.1:8992/api/v1", Pins: []string{pinOf("c")}},
+		// A command: of its own: nothing to say.
+		{Name: "auth5", Role: "auth", BaseURL: "https://192.0.2.1:8993/api/v1", Pins: []string{pinOf("d")},
+			ConfigFile: filepath.Join(gone, "tdns-auth5.yaml"), Command: launcher},
+	}
+	lv := launchWarnings(root, entries, launcher+" --debug")
+	var warned []string
+	for _, w := range lv.warnings {
+		// The entry's name, the first quoted word.
+		warned = append(warned, `"`+strings.Split(w, `"`)[1]+`"`)
+		checkWidth(t, "Warning: "+w)
+	}
+	if got := strings.Join(warned, " "); got != `"auth" "auth2" "auth4"` {
+		t.Errorf("warned about %s, want auth, auth2 and auth4:\n%s", got, strings.Join(lv.warnings, "\n--\n"))
+	}
+	for i, n := range []string{"auth", "auth2"} {
+		if i >= len(lv.warnings) || !strings.HasPrefix(lv.warnings[i], `entry "`+n+`" does not start with common.command;`) ||
+			!strings.Contains(lv.warnings[i], "\n   "+missing+"\n") {
+			t.Errorf("%s: warnings\n%s\nwant the common.command warning naming %s", n, strings.Join(lv.warnings, "\n--\n"), missing)
+		}
+	}
+	if len(lv.warnings) == 3 && !strings.Contains(lv.warnings[2], `"auth4" has no config-file:`) {
+		t.Errorf("auth4: %q, want the refusal of an instance with no config-file:", lv.warnings[2])
+	}
+	want := []string{
+		"not on this host, so whether daemon start can start them is not judged: auth2.",
+		"not on this host, and the config that picks the binary does not read here, so the common.command change is not judged (run config check on their hosts): west.",
+	}
+	notes := lv.notes()
+	if strings.Join(notes, "\n") != strings.Join(want, "\n") {
+		t.Errorf("notes:\n%s\nwant:\n%s", strings.Join(notes, "\n"), strings.Join(want, "\n"))
+	}
+	for _, n := range notes {
+		// As config check prints it.
+		checkWidth(t, "Note: "+strings.Join(wrapText(n, 66), "\n      "))
+	}
+
+	// With no common.command there is nothing to judge for it: only the
+	// refusal of the instance here, and the note of the socket elsewhere.
+	lv = launchWarnings(root, entries, "")
+	if len(lv.warnings) != 1 || !strings.Contains(lv.warnings[0], `"auth4" has no config-file:`) ||
+		strings.Join(lv.notes(), "\n") != want[0] {
+		t.Errorf("no common.command: warnings %q, notes %q; want the auth4 refusal and the note %q", lv.warnings, lv.notes(), want[0])
+	}
+}
+
+// config check warns, as start and restart refuse, about an entry of
+// this host whose config file is not there, though its name picks a
+// binary that is (configFileProblem): the new daemon could not load it.
+// One this user may not read gets the note to run config check as root.
+func TestConfigCheckWarnsAboutAMissingConfigFile(t *testing.T) {
+	withCleanRoleRegistry(t)
+	dir := shortSockDir(t)
+	good := filepath.Join(dir, "bin", "tdns-auth")
+	executable(t, good, 0o755)
+	withRoleBinaries(t, map[string]string{"auth": good})
+	cfg := filepath.Join(dir, "tdns-auth2.yaml")
+	root := configCheckRoot()
+	entries := []ApiDetails{
+		// On this host by its address; its config's name picks tdns-auth.
+		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", Pins: []string{pinOf("a")}, ConfigFile: cfg},
+	}
+	lv := launchWarnings(root, entries, "")
+	want := "entry \"auth2\" cannot start its daemon: its config file\n   " + cfg + "\ndoes not exist.\n" + fixConfig
+	if len(lv.warnings) != 1 || lv.warnings[0] != want || len(lv.notes()) != 0 {
+		t.Errorf("missing config: warnings\n%s\nnotes %q\nwant:\n%s", strings.Join(lv.warnings, "\n--\n"), lv.notes(), want)
+	}
+	for _, w := range lv.warnings {
+		checkWidth(t, "Warning: "+w)
+	}
+
+	writeFile(t, cfg, "service:\n   name: TDNS-AUTH\n")
+	if lv := launchWarnings(root, entries, ""); len(lv.warnings) != 0 || len(lv.notes()) != 0 {
+		t.Errorf("config there: %+v, want nothing", lv)
+	}
+	// Root reads it anyway.
+	if os.Geteuid() == 0 {
+		return
+	}
+	if err := os.Chmod(cfg, 0); err != nil {
+		t.Fatal(err)
+	}
+	lv = launchWarnings(root, entries, "")
+	note := "config not readable, daemon start not judged (run as root): auth2."
+	if notes := lv.notes(); len(lv.warnings) != 0 || len(notes) != 1 || notes[0] != note {
+		t.Errorf("unreadable config: warnings %q, notes %q; want no warning and the note %q", lv.warnings, notes, note)
 	}
 }

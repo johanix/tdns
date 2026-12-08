@@ -273,6 +273,49 @@ func TestRestartUsesTheRolesBinary(t *testing.T) {
 	}
 }
 
+// start and restart say, first thing, that common.command no longer
+// starts the entry, whose role's binary comes before it, and what to do
+// about it; config check gives the same warning. Not when common.command
+// is unset. The fake daemon is up, so neither runs a binary.
+func TestStartAndRestartWarnThatCommonCommandIsUnused(t *testing.T) {
+	dir := shortSockDir(t)
+	good := filepath.Join(dir, "bin", "tdns-auth")
+	executable(t, good, 0o755)
+	launcher := filepath.Join(dir, "launcher", "run-tdns")
+	executable(t, launcher, 0o755)
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
+	common := launcher + " --debug"
+	want := "Warning: " + commonCommandUnused(&ApiDetails{Name: "auth", Role: "auth"}, common, good, "the auth role's default").Error() + "\n"
+	for _, s := range []string{`Warning: entry "auth" does not start with common.command;`, "\n   " + good + "\n",
+		"If this entry needs what\ncommon.command ran, move it, arguments and all, to its command:;\notherwise remove common.command.\n"} {
+		if !strings.Contains(want, s) {
+			t.Fatalf("the warning:\n%s\nwant %q in it", want, s)
+		}
+	}
+	checkWidth(t, want)
+	for _, args := range []string{"start -W 1", "restart"} {
+		for _, set := range []string{common, ""} {
+			t.Run(fmt.Sprintf("%s, common.command %q", args, set), func(t *testing.T) {
+				sock := filepath.Join(dir, "d.sock")
+				os.Remove(sock)
+				d := &stoppableDaemon{}
+				d.serve(t, sock)
+				out, rc := runRestart(t, args, "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND=",
+					"TDNS_LIFECYCLE_DEFAULT="+good, "TDNS_LIFECYCLE_COMMON="+set, "TDNS_LIFECYCLE_OLDWAIT=10")
+				if rc != 0 {
+					t.Fatalf("exit %d, output:\n%s", rc, out)
+				}
+				switch {
+				case set != "" && !strings.HasPrefix(out, want):
+					t.Errorf("output:\n%s\nwant it to start with:\n%s", out, want)
+				case set == "" && strings.Contains(out, "common.command"):
+					t.Errorf("no common.command, output:\n%s\nwant no word of it", out)
+				}
+			})
+		}
+	}
+}
+
 // start runs the role's binary for an entry with no command:, with the
 // entry's config file.
 func TestStartRunsTheRolesBinary(t *testing.T) {

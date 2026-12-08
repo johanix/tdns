@@ -613,8 +613,10 @@ func configFileProblem(entry string, args []string) error {
 // every role (an imr restart would start tdns-auth). Before the roles had
 // binaries common.command started every entry's daemon, so after an
 // upgrade such an entry runs another command, without common.command's
-// arguments: said, never silent. The fix is common.command, arguments and
-// all, in that entry's own command:. nil when there is nothing to say.
+// arguments: said, never silent. The fix, if the entry needs what
+// common.command ran, is common.command, arguments and all, in that
+// entry's own command:; else common.command goes. nil when there is
+// nothing to say.
 func commonCommandUnused(ad *ApiDetails, common, command, from string) error {
 	if common == "" || ad == nil || ad.Command != "" || from == "common.command" || sameCommandLine(common, command) {
 		return nil
@@ -625,7 +627,8 @@ func commonCommandUnused(ad *ApiDetails, common, command, from string) error {
 	}
 	lead := fmt.Sprintf("entry %q does not start with common.command; daemon start and restart run", ad.Name)
 	rest := fmt.Sprintf("(from %s), which comes before the deprecated common.command, one command for every role. "+
-		"To keep common.command for this entry, move it, arguments and all, to the entry's command:.", from)
+		"If this entry needs what common.command ran, move it, arguments and all, to its command:; "+
+		"otherwise remove common.command.", from)
 	return fmt.Errorf("%s\n   %s\n%s", textAfter("Warning: ", lead), bin, strings.Join(wrapText(rest, 72), "\n"))
 }
 

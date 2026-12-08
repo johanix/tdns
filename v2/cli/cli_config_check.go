@@ -66,7 +66,7 @@ func configCheckLong() string {
 	if old, _ := oldNamesOf(toolRoles()); len(old) > 0 {
 		name += " such as " + old[0]
 	}
-	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. An entry whose daemon is on this host (its TCP address, or its daemon config or socket) gets a warning when daemon start could not start it: its launch binary (command:, else the role's default) is missing or not executable, or its config is another role's or is not there; and when common.command, which it would have run before, no longer starts it. config list --check asks the daemons as well."
+	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. An entry whose daemon is on this host (its TCP address, or its daemon config or socket) gets a warning when daemon start could not start it: its launch binary (command:, else the role's default) is missing or not executable, or its config is another role's or is not there. Every entry, on this host or another, gets a warning when common.command, which it would have run before, no longer starts it. config list --check asks the daemons as well."
 	return strings.Join(wrapText(text, 72), "\n")
 }
 
@@ -147,6 +147,10 @@ type launchVerdict struct {
 	// unread are the entries whose config files this user may not read,
 	// and that start would have to read: not judged.
 	unread []string
+	// commonElsewhere are the entries of other hosts whose binaries
+	// their configs pick, and which do not read here: whether
+	// common.command still starts them is not judged.
+	commonElsewhere []string
 }
 
 // notes are config check's notes on the entries it did not judge, one
@@ -154,10 +158,14 @@ type launchVerdict struct {
 func (lv launchVerdict) notes() []string {
 	var out []string
 	if len(lv.elsewhere) > 0 {
-		out = append(out, "not on this host, so daemon start is not judged: "+strings.Join(lv.elsewhere, ", ")+".")
+		out = append(out, "not on this host, so whether daemon start can start them is not judged: "+strings.Join(lv.elsewhere, ", ")+".")
 	}
 	if len(lv.unread) > 0 {
 		out = append(out, "config not readable, daemon start not judged (run as root): "+strings.Join(lv.unread, ", ")+".")
+	}
+	if len(lv.commonElsewhere) > 0 {
+		out = append(out, "not on this host, and the config that picks the binary does not read here, so the common.command change is not judged (run config check on their hosts): "+
+			strings.Join(lv.commonElsewhere, ", ")+".")
 	}
 	return out
 }
@@ -172,12 +180,19 @@ func (lv launchVerdict) notes() []string {
 // (the config is another role's, or another program's by its
 // service.name, or cannot be read), or whose config file is not there
 // (configFileProblem). The refusal start and restart would give, before
-// they stop anything. And the warning they give when common.command no
-// longer starts an entry's daemon (commonCommandUnused). An entry of
-// another host is not judged: its binary is there. Nor is one whose
-// config file this user may not read, when start would have to read it:
-// it is noted. Nor a role-less entry that no command tree reaches
-// (CheckCliConfig notes it): there is no daemon start to judge.
+// they stop anything. An entry of another host is not judged: its binary
+// is there. Nor is one whose config file this user may not read, when
+// start would have to read it: it is noted. Nor a role-less entry that
+// no command tree reaches (CheckCliConfig notes it): there is no daemon
+// start to judge.
+//
+// And the warning start and restart give when common.command no longer
+// starts an entry's daemon (commonCommandUnused), for every entry, on
+// this host or another: one CLI config, and its common.command, may
+// serve several hosts. Not for an instance start refuses (no
+// config-file:), nor one whose launch command cannot be told here: on
+// this host start refuses it, and for another host's entry, whose config
+// does not read here, it is noted (run config check on its host).
 func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) launchVerdict {
 	verdicts := checkInstanceEntries(commandsWithoutInstances(root), entries, builtinRoles())
 	var lv launchVerdict
@@ -189,20 +204,28 @@ func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) la
 		if v.Canonical && v.RoleEntry == "" && e.Role == "" {
 			continue
 		}
-		if !daemonHere(e) {
-			if e.BaseURL == "" || isUnixURL(e.BaseURL) {
-				lv.elsewhere = append(lv.elsewhere, e.Name)
-			}
-			continue
+		here := daemonHere(e)
+		if !here && (e.BaseURL == "" || isUnixURL(e.BaseURL)) {
+			lv.elsewhere = append(lv.elsewhere, e.Name)
 		}
 		if err := instanceConfigRefusal(&e); err != nil {
-			// Printed after "Warning: ", wrapped at 72.
-			lv.warnings = append(lv.warnings, textAfter("Warning: ", err.Error()))
+			// start refuses it before it picks a binary, and the
+			// config-file: that fixes it may pick another one.
+			if here {
+				// Printed after "Warning: ", wrapped at 72.
+				lv.warnings = append(lv.warnings, textAfter("Warning: ", err.Error()))
+			}
 			continue
 		}
 		command, from, err := launchCommandWith(&e, common)
 		var unread unreadConfig
 		switch {
+		case err != nil && !here:
+			// Its config, which picks its binary, is on its own host.
+			if common != "" && errors.As(err, &unread) {
+				lv.commonElsewhere = append(lv.commonElsewhere, e.Name)
+			}
+			continue
 		case errors.As(err, &unread) && errors.Is(err, fs.ErrPermission):
 			lv.unread = append(lv.unread, e.Name)
 			continue
@@ -212,8 +235,13 @@ func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) la
 			lv.warnings = append(lv.warnings, err.Error())
 			continue
 		}
+		// Every entry, on this host or another: the CLI config, and its
+		// common.command, are the same wherever it is read.
 		if w := commonCommandUnused(&e, common, command, from); w != nil {
 			lv.warnings = append(lv.warnings, w.Error())
+		}
+		if !here {
+			continue
 		}
 		var flags []string
 		if e.ConfigFile != "" {
