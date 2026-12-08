@@ -19,8 +19,8 @@ appversion=$1
 appdate=$2
 prog=$3
 
-versioned_progs="tdns-agent tdns-auth tdns-combiner tdns-cli tdns-oldcli \
-		 tdns-signer dog tdns-imr tdns-reporter tdns-scanner tdns-debug"
+versioned_progs="tdns-agent tdns-auth tdns-cli tdns-oldcli \
+		 tdns-signer dog tdns-imr tdns-debug"
 
 case " $versioned_progs " in
     *" $prog "*)

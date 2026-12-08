@@ -16,11 +16,6 @@ import (
 	"github.com/miekg/dns"
 )
 
-// frozenTrees are the top-level directories whose modules are not built or
-// tested any more (the v1 tree, music/, obe/; see check-all in the top
-// Makefile). They require upstream miekg/dns and are left as they are.
-var frozenTrees = map[string]bool{"cmd": true, "tdns": true, "music": true, "obe": true}
-
 // stripGoModComments drops // comments, so a commented-out replace does not
 // count and "// indirect" does not hide a requirement.
 func stripGoModComments(data []byte) string {
@@ -52,9 +47,6 @@ func TestEveryLiveModuleUsesTheDNSFork(t *testing.T) {
 		}
 		if d.IsDir() {
 			if d.Name() == ".git" || d.Name() == "testdata" || d.Name() == "node_modules" {
-				return filepath.SkipDir
-			}
-			if rel, _ := filepath.Rel(root, p); frozenTrees[rel] {
 				return filepath.SkipDir
 			}
 			return nil

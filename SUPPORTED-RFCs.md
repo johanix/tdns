@@ -18,14 +18,14 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 1982 - Serial Number Arithmetic
 **Status**: ✅ Fully Supported  
-**Implementation**: `tdns/dnssec_validate.go`, `tdns/cache/rrset_validate.go`  
+**Implementation**: `tdns/v2/dnssec_validate.go`, `tdns/v2/cache/rrset_validate.go`  
 **Notes**: 
 - Used for DNSSEC validation period calculations
 - Implements 32-bit serial arithmetic for SOA serial number comparisons
 
 ### RFC 4033, RFC 4034, RFC 4035 - DNSSEC Protocol Modifications
 **Status**: ✅ Mostly Supported  
-**Implementation**: `tdns/dnssec_validate.go`, `tdns/queryresponder.go`  
+**Implementation**: `tdns/v2/dnssec_validate.go`, `tdns/v2/queryresponder.go`  
 **Notes**: 
 - DNSSEC validation support
 - RRSIG, DNSKEY, NSEC, NSEC3 handling
@@ -34,10 +34,10 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 9824 - Compact Denial of Existence for DNSSEC
 **Status**: ✅ Fully Supported  
-**Implementation**: `tdns/queryresponder.go`, `tdns/cache/rrset_validate.go`, `tdns/edns0/edns0.go`, `dog/cmd/dog.go`  
+**Implementation**: `tdns/v2/queryresponder.go`, `tdns/v2/cache/rrset_validate.go`, `tdns/v2/edns0/edns0.go`, `tdns/cmdv2/dog/dog.go`  
 **Notes**: 
 - **CO (Compact Ok) Bit**: Full support for the CO bit (bit 14) in EDNS(0) OPT header TTL
-  - Extracted in `ExtractFlagsAndEDNS0Options()` in `tdns/edns0/edns0.go`
+  - Extracted in `ExtractFlagsAndEDNS0Options()` in `tdns/v2/edns0/edns0.go`
   - Supported in `dog` tool via `+CO` or `+COMPACT` option
 - **Compact Denial Responses**: Complete implementation of compact denial format
   - **NXDOMAIN**: NSEC with owner=qname, bitmap containing exactly RRSIG, NSEC, NXNAME; Rcode=NXDOMAIN
@@ -84,7 +84,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 8914 - Extended DNS Errors
 **Status**: ✅ Fully Supported  
-**Implementation**: `tdns/edns0/edns0_ede.go`  
+**Implementation**: `tdns/v2/edns0/edns0_ede.go`  
 **Notes**: 
 - Full support for EDE codes in EDNS(0) options
 - Standard EDE codes from RFC 8914
@@ -101,18 +101,18 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 9567 - DNS Error Reporting
 **Status**: ✅ Fully Supported  
-**Implementation**: `tdns/edns0/edns0_er.go`, `reporter/main.go`, `tdns/do53.go`  
+**Implementation**: `tdns/v2/edns0/edns0_er.go`, `tdns/v2/defaultqueryhandlers.go`, `tdns-apps/cmd/reporter`  
 **Notes**: 
 - **EDNS(0) ER Option (Option Code 18)**: Full support for adding and extracting the Error Reporting option
-  - Implemented in `tdns/edns0/edns0_er.go`
+  - Implemented in `tdns/v2/edns0/edns0_er.go`
   - Support in `dog` tool via `+ER=agent.domain` option
 - **Error Channel Queries**: Full support for receiving and parsing error channel queries
   - QNAME format: `_er.<orig qtype>.<orig-qname>.<ede code>._er.<agent domain>`
   - Implemented in `ErrorChannelReporter()` function
   - tdns-reporter can act as a monitoring agent
 - **Integration**: 
-  - ER option extraction in `ExtractEDNS0Options()`
-  - Error channel query handling in `createAuthDnsHandler()` for reporter app type
+  - ER option extraction in `ExtractFlagsAndEDNS0Options()`
+  - Error channel query handling in `DefaultQueryHandler()` for reporter app type
 
 ---
 
@@ -120,7 +120,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 9859 - Generalized NOTIFY (DSYNC)
 **Status**: ✅ Supported  
-**Implementation**: `tdns/v2/core/rr_dsync.go` (the record); `tdns/v2/ops_dsync.go` (publication); `tdns/v2/dsync_lookup.go` (discovery)  
+**Implementation**: `tdns/v2/core/rr_dsync.go` (the record); `tdns/v2/ops_dsync.go` (publication); `tdns/v2/imr/dsync_lookup.go` (discovery)  
 **Notes**: 
 - **The record:** the RRtype field is a mnemonic or `TYPEnnn`, the scheme a mnemonic or any number 0–255, the port 0–65535. Rdata that ends before the target is refused.
 - **Selection:** a record with the null scheme 0, port 0 or the root as its target is never used.
@@ -166,7 +166,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 9460 - Service Binding and Parameter Specification via the DNS (SVCB)
 **Status**: ✅ Supported  
-**Implementation**: `tdns/ops_svcb.go`, `music/sidecar.go`  
+**Implementation**: `tdns/v2/ops_svcb.go`  
 **Notes**: 
 - SVCB record type support
 - Used for DNS transport signaling
@@ -317,7 +317,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 7858 - Specification for DNS over Transport Layer Security (DoT)
 **Status**: ✅ Fully Supported  
-**Implementation**: `tdns/dot.go`  
+**Implementation**: `tdns/v2/dot.go`  
 **Notes**: 
 - Full DoT server and client support
 - TLS 1.3 minimum version
@@ -326,7 +326,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 8484 - DNS Queries over HTTPS (DoH)
 **Status**: ✅ Fully Supported  
-**Implementation**: `tdns/doh.go`  
+**Implementation**: `tdns/v2/doh.go`  
 **Notes**: 
 - Full DoH server and client support
 - GET and POST methods
@@ -335,7 +335,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 9250 - DNS over Dedicated QUIC Connections (DoQ)
 **Status**: ✅ Fully Supported  
-**Implementation**: `tdns/doq.go`  
+**Implementation**: `tdns/v2/doq.go`  
 **Notes**: 
 - Full DoQ server and client support
 - QUIC stream handling
@@ -357,7 +357,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### RFC 6891 - Extension Mechanisms for DNS (EDNS(0))
 **Status**: ✅ Fully Supported  
-**Implementation**: `tdns/edns0/` package  
+**Implementation**: `tdns/v2/edns0/` package  
 **Notes**: 
 - Base EDNS(0) support
 - DO (DNSSEC OK) bit
@@ -378,7 +378,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### HSYNC / HSYNC2 Records
 **Status**: ✅ Implemented (Experimental)  
-**Implementation**: `tdns/core/rr_hsync.go`, `tdns/core/rr_hsync2.go`  
+**Implementation**: `tdns/v2/core/rr_hsync.go`, `tdns/v2/core/rr_hsync2.go`  
 **Notes**: 
 - Zone owner signaling for multi-provider setups
 - Not yet standardized
@@ -386,7 +386,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### DELEG Record
 **Status**: ✅ Partially Implemented (Experimental)  
-**Implementation**: `tdns/core/rr_deleg.go`  
+**Implementation**: `tdns/v2/core/rr_deleg.go`  
 **Notes**: 
 - Authoritative part of DELEG record
 - Discussed in dd@ietf.org working group
@@ -394,14 +394,14 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 
 ### TSYNC Record
 **Status**: ✅ Implemented (Experimental)  
-**Implementation**: `tdns/core/rr_tsync.go`  
+**Implementation**: `tdns/v2/core/rr_tsync.go`  
 **Notes**: 
 - Transport signaling without using SVCB
 - Alternative to SVCB for transport discovery
 
 ### KeyState EDNS(0) Option
 **Status**: ✅ Implemented (Proprietary)  
-**Implementation**: `tdns/edns0/edns0_keystate.go`  
+**Implementation**: `tdns/v2/edns0/edns0_keystate.go`  
 **Notes**: 
 - Custom EDNS(0) option for SIG(0) key state communication
 - Enables child-to-parent key validation status exchange

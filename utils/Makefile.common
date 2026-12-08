@@ -267,7 +267,7 @@ test:
 # cross-directory staleness hole for the only package that has it.
 
 # VERSION lives at the repo root, and this file is included from three
-# different depths (repo/Makefile, repo/cmd/Makefile, repo/cmdv2/<app>/
+# different depths (repo/Makefile, repo/v2/Makefile, repo/cmdv2/<app>/
 # Makefile), so the lookup walks up rather than assuming one of them.
 #
 # "!=" rather than "$(shell ...)": $(shell) is GNU-make only and under NetBSD's

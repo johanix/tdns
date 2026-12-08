@@ -263,6 +263,8 @@ it; a top-level `client:` block can name other files. `tdns-ncli client init`
 creates the pair if it is absent and never overwrites one. Root on a daemon host
 does not need one (it uses the socket); the key is for people on their own
 machines.
+(Revised 2026-12-08, #1278: root's default pair is now
+`/etc/tdns/certs/client.crt` and `client.key`, named after no tool.)
 
 **The access policy of the network API** is one file, named by one line in the
 daemon config. Unset, the network API behaves exactly as it does today.
