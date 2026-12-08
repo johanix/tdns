@@ -68,11 +68,12 @@ For each file it:
   daemon is refused (`service.name` decides over the file name here too);
 - names the entry. **An entry's name is the command word that reaches
   it.** The first daemon of a type is named after the type, `auth`, `agent`,
-  `imr` or `scanner` (`tdns-cli auth ...`). Each further one becomes an
-  instance, named after its file: `tdns-auth2.yaml` gives `auth2`, reached
-  as `tdns-cli auth2 ...`. `--name` chooses another; a name that is a role,
-  an existing entry, or an existing command is refused. Every entry gets its
-  `role:`;
+  `imr` or `scanner` (`tdns-cli auth ...`). Each further `auth`, `agent`
+  or `imr` daemon becomes an instance, named after its file:
+  `tdns-auth2.yaml` gives `auth2`, reached as `tdns-cli auth2 ...`.
+  `--name` chooses another; a name that is a role, an existing entry, or an
+  existing command is refused. A second scanner is refused: the scanner has
+  no instances (below). Every entry gets its `role:`;
 - asks the daemon over its local admin socket whether it is running.
 
 **A running daemon** takes TLS clients once its **access file** is there:
