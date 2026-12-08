@@ -50,7 +50,7 @@ func newConfigCheckCliCmd() *cobra.Command {
 				fmt.Printf("\nNote: %s\n", strings.Join(wrapText(n, 66), "\n      "))
 			}
 			if common != "" {
-				fmt.Printf("\nNote: %s\n", strings.Join(wrapText("common.command is deprecated: a role's default binary comes first, and command: in an entry names another.", 66), "\n      "))
+				fmt.Printf("\nNote: %s\n", strings.Join(wrapText("common.command is deprecated: an entry with no command: runs its role's default binary, and common.command only when its role has none. An entry that needs common.command gets it, arguments and all, in its own command:.", 66), "\n      "))
 			}
 			if n > 0 {
 				os.Exit(1)
@@ -66,7 +66,7 @@ func configCheckLong() string {
 	if old, _ := oldNamesOf(toolRoles()); len(old) > 0 {
 		name += " such as " + old[0]
 	}
-	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. An entry whose daemon is on this host (its TCP address, or its daemon config or socket) gets a warning when daemon start could not start it: its launch binary (command:, else the role's default) is missing or not executable, or its config is another role's. config list --check asks the daemons as well."
+	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. An entry whose daemon is on this host (its TCP address, or its daemon config or socket) gets a warning when daemon start could not start it: its launch binary (command:, else the role's default) is missing or not executable, or its config is another role's or is not there; and when common.command, which it would have run before, no longer starts it. config list --check asks the daemons as well."
 	return strings.Join(wrapText(text, 72), "\n")
 }
 
@@ -164,14 +164,20 @@ func (lv launchVerdict) notes() []string {
 
 // launchWarnings is config check's verdict on the entries whose daemons
 // daemon start and restart could not start on this host: each one that
-// the tool uses and whose daemon is here (daemonHere), with a launch
-// command (launchCommandWith, common as common.command) that resolves to
-// no binary, or to one that is not an executable file, or that is
-// refused (the config is another role's, or another program's by its
-// service.name, or cannot be read). The refusal start and restart would
-// give, before they stop anything. An entry of another host is not
-// judged: its binary is there. Nor is one whose config file this user
-// may not read, when start would have to read it: it is noted.
+// the tool uses through a command tree and whose daemon is here
+// (daemonHere), that is an instance with no config-file: (as
+// daemonStartFlags refuses it), or with a launch command
+// (launchCommandWith, common as common.command) that resolves to no
+// binary, or to one that is not an executable file, or that is refused
+// (the config is another role's, or another program's by its
+// service.name, or cannot be read), or whose config file is not there
+// (configFileProblem). The refusal start and restart would give, before
+// they stop anything. And the warning they give when common.command no
+// longer starts an entry's daemon (commonCommandUnused). An entry of
+// another host is not judged: its binary is there. Nor is one whose
+// config file this user may not read, when start would have to read it:
+// it is noted. Nor a role-less entry that no command tree reaches
+// (CheckCliConfig notes it): there is no daemon start to judge.
 func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) launchVerdict {
 	verdicts := checkInstanceEntries(commandsWithoutInstances(root), entries, builtinRoles())
 	var lv launchVerdict
@@ -180,10 +186,18 @@ func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) la
 		if v.NotDriven != "" || v.Rename != "" || !(v.Canonical || v.Wire) {
 			continue
 		}
+		if v.Canonical && v.RoleEntry == "" && e.Role == "" {
+			continue
+		}
 		if !daemonHere(e) {
 			if e.BaseURL == "" || isUnixURL(e.BaseURL) {
 				lv.elsewhere = append(lv.elsewhere, e.Name)
 			}
+			continue
+		}
+		if err := instanceConfigRefusal(&e); err != nil {
+			// Printed after "Warning: ", wrapped at 72.
+			lv.warnings = append(lv.warnings, textAfter("Warning: ", err.Error()))
 			continue
 		}
 		command, from, err := launchCommandWith(&e, common)
@@ -198,16 +212,26 @@ func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) la
 			lv.warnings = append(lv.warnings, err.Error())
 			continue
 		}
+		if w := commonCommandUnused(&e, common, command, from); w != nil {
+			lv.warnings = append(lv.warnings, w.Error())
+		}
 		var flags []string
 		if e.ConfigFile != "" {
 			flags = []string{"--config", e.ConfigFile}
 		}
-		bin, _, err := daemonCommandLine(command, flags)
+		bin, args, err := daemonCommandLine(command, flags)
 		if err == nil {
 			err = daemonBinaryProblem(e.Name, &e, from, bin)
 		} else {
 			// Printed after "Warning: ", wrapped at 72.
 			err = errors.New(textAfter("Warning: ", fmt.Sprintf("entry %q cannot start its daemon: %v", e.Name, err)))
+		}
+		if err == nil {
+			err = configFileProblem(e.Name, args)
+			if errors.As(err, &unread) && errors.Is(err, fs.ErrPermission) {
+				lv.unread = append(lv.unread, e.Name)
+				continue
+			}
 		}
 		if err != nil {
 			lv.warnings = append(lv.warnings, err.Error())
@@ -218,21 +242,31 @@ func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) la
 
 // daemonHere says whether e's daemon plausibly runs on this host, so that
 // config check judges whether daemon start could start it. A TCP address
-// says where it is: here when it is this host's. An entry reached over a
-// local socket (no baseurl, or unix://) does not, since a CLI config may
-// list entries of daemons on other hosts (one config for several): it is
-// here when its daemon config is (config-file:, else its role's default)
-// or its socket is.
+// says where it is: here when it is this host's, or when its daemon config
+// here (config-file:, else its role's default) lists that address, a name
+// (ns1.example.net:8989) as much as an address, as daemon start, stop and
+// restart take it (lifecycleSocketClient). An entry reached over a local
+// socket (no baseurl, or unix://) does not, since a CLI config may list
+// entries of daemons on other hosts (one config for several): it is here
+// when its daemon config is or its socket is.
 func daemonHere(e ApiDetails) bool {
-	if e.BaseURL != "" && !isUnixURL(e.BaseURL) {
-		return onThisHost(hostPort(e.BaseURL))
-	}
-	if isUnixURL(e.BaseURL) && present(e.BaseURL[len("unix://"):]) {
-		return true
-	}
 	cfg := e.ConfigFile
 	if cfg == "" {
 		cfg, _ = defaultDaemonConfig(entryRole(e))
+	}
+	if e.BaseURL != "" && !isUnixURL(e.BaseURL) {
+		hp := hostPort(e.BaseURL)
+		if onThisHost(hp) {
+			return true
+		}
+		if cfg == "" {
+			return false
+		}
+		_, listen := daemonSocket(cfg)
+		return listedAddress(listen, hp)
+	}
+	if isUnixURL(e.BaseURL) && present(e.BaseURL[len("unix://"):]) {
+		return true
 	}
 	return cfg != "" && present(cfg)
 }

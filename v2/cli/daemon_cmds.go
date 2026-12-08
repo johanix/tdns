@@ -4,7 +4,6 @@
 package cli
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -80,17 +79,26 @@ func daemonFlagsFrom(cmd *cobra.Command, withConfig bool) []string {
 // there is nothing right to start it with. A canonical entry with no
 // config-file: gets the flags as before, the CLI's --config included.
 func daemonStartFlags(cmd *cobra.Command, ad *ApiDetails) ([]string, error) {
-	switch {
-	case ad != nil && ad.ConfigFile != "":
+	if err := instanceConfigRefusal(ad); err != nil {
+		return nil, err
+	}
+	if ad != nil && ad.ConfigFile != "" {
 		return append([]string{"--config", ad.ConfigFile}, daemonFlagsFrom(cmd, false)...), nil
-	case ad != nil && ad.Role != "" && roleEntryOf(*ad, builtinRoles()) == "":
-		// An instance (auth2). A role's own entry (auth, as config update
-		// --rename writes it, role: and all) starts on the role's default
-		// config, as it did without role:.
-		return nil, fmt.Errorf("apiservers entry %q has no config-file:, so its daemon would start on the "+
-			"canonical daemon's config. Add config-file: <its daemon config> to the entry", ad.Name)
 	}
 	return extractDaemonFlags(cmd), nil
+}
+
+// instanceConfigRefusal is daemonStartFlags's refusal of the entry ad, an
+// instance (auth2) with no config-file:, or nil. A role's own entry (auth,
+// as config update --rename writes it, role: and all) starts on the role's
+// default config, as it did without role:. config check gives the same
+// refusal (launchWarnings).
+func instanceConfigRefusal(ad *ApiDetails) error {
+	if ad == nil || ad.ConfigFile != "" || ad.Role == "" || roleEntryOf(*ad, builtinRoles()) != "" {
+		return nil
+	}
+	return fmt.Errorf("apiservers entry %q has no config-file:, so its daemon would start on the "+
+		"canonical daemon's config. Add config-file: <its daemon config> to the entry", ad.Name)
 }
 
 // daemonCommandLine is how to start the daemon: the binary and its arguments.
@@ -265,7 +273,8 @@ func launchCommand(ad *ApiDetails) (command, from string, err error) {
 //     runs its role's, with its own --config. Unless its config file is
 //     named for one of the role's other programs (RoleDaemon.AltBinaries):
 //     tdns-signer.yaml, as config add --role auth writes the signer's
-//     entry, runs tdns-signer (roleLaunch);
+//     entry, runs tdns-signer (roleLaunch). A path, not a command line:
+//     it is quoted as one word (shellQuote), blanks and all;
 //   - common, the CLI config's common.command: deprecated, since it is one
 //     command for every role (an imr restart would start tdns-auth), and
 //     only reached for a role whose record names no binary.
@@ -285,18 +294,22 @@ func launchCommandWith(ad *ApiDetails, common string) (command, from string, err
 	}
 	if role := entryRole(*ad); role != "" {
 		if bin := roleBinary(role); bin != "" {
-			return roleLaunch(ad, role, bin)
+			path, from, err := roleLaunch(ad, role, bin)
+			if err != nil {
+				return "", "", err
+			}
+			return shellQuote(path), from, nil
 		}
 	}
 	return common, "common.command", nil
 }
 
 // roleLaunch is launchCommandWith's choice for the entry ad, of role, with
-// no command:: bin, the role's binary, unless the entry's config file is
-// another program's. That would start the wrong daemon: tdns-signer is
-// tdns-auth built as a second binary, and an auth instance of it run as
-// tdns-auth has tdns-auth's process name (which tdns-auth's rc script
-// stops) and tdns-auth's algorithms.
+// no command:, as a path: bin, the role's binary, unless the entry's
+// config file is another program's. That would start the wrong daemon:
+// tdns-signer is tdns-auth built as a second binary, and an auth instance
+// of it run as tdns-auth has tdns-auth's process name (which tdns-auth's
+// rc script stops) and tdns-auth's algorithms.
 //
 // Only the programs the tool knows count (launchPrograms): the role's
 // binary and its AltBinaries, and those of the other roles it drives. Any
@@ -315,12 +328,17 @@ func launchCommandWith(ad *ApiDetails, common string) (command, from string, err
 //   - Its name or, for a name of no program, its service.name names
 //     another role's program (tdns-imr.yaml, or TDNS-IMR in west.yaml
 //     under auth): a refusal. The entry is filed under the wrong role.
+//     Unless, for a name, its service.name names the entry's role
+//     (TDNS-AUTH in west-tdns-agent.yaml under auth): config add files a
+//     config by its service.name first (serviceNameRole), and it runs
+//     bin. Not when the config cannot be read: the name decides.
 //   - A name of no program: its service.name. One of the role's
 //     AltBinaries (TDNS-SIGNER in signer.yaml) is refused: a service.name
 //     is evidence, not proof, so no binary is picked by it. A config that
 //     cannot be read is refused too: which program runs it cannot be
-//     told. Read as YAML, whatever its extension, as the daemons read it.
-func roleLaunch(ad *ApiDetails, role, bin string) (command, from string, err error) {
+//     told. Read as YAML, whatever its extension, with its include:
+//     files, as the daemons read it (configServiceName).
+func roleLaunch(ad *ApiDetails, role, bin string) (path, from string, err error) {
 	own, def := filepath.Base(bin), "the "+role+roleDefaultSuffix
 	if ad.ConfigFile == "" {
 		return bin, def, nil
@@ -329,8 +347,16 @@ func roleLaunch(ad *ApiDetails, role, bin string) (command, from string, err err
 	if p, exact, ok := programNamed(daemonName(ad.ConfigFile), progs); ok {
 		switch {
 		case p.role != role:
-			return "", "", configRefusal(ad, fmt.Sprintf("is named for %s, a daemon of the %s role, but the entry's role is %s.",
+			refusal := configRefusal(ad, fmt.Sprintf("is named for %s, a daemon of the %s role, but the entry's role is %s.",
 				p.name, p.role, role), otherRoleFix(p.role))
+			name, rerr := configServiceName(ad.ConfigFile)
+			switch {
+			case rerr != nil:
+				return "", "", unreadConfig{refusal, rerr}
+			case serviceNameRole(name) == role:
+				return bin, def, nil
+			}
+			return "", "", refusal
 		case !p.alt:
 			return bin, def, nil
 		case exact:
@@ -463,16 +489,18 @@ func readProblem(err error) string {
 }
 
 // configServiceName is the service.name of the daemon config file path,
-// read as YAML whatever its extension, as the daemons read their configs
-// (signer.conf, signer.yaml.bak, a file with none); "" when it has none.
+// read as the daemons read their configs (readDaemonConfig): as YAML
+// whatever its extension (signer.conf, signer.yaml.bak, a file with none),
+// with its include: files, so that a service.name set in one counts; ""
+// when it has none. An include: that cannot be read is an error, as it is
+// for the daemon, with the cause kept (fs.ErrPermission for config check).
 func configServiceName(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
-	v := viper.New()
-	v.SetConfigType("yaml")
-	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
+	v, err := readDaemonConfig(abs)
+	if err != nil {
 		return "", err
 	}
 	return v.GetString("service.name"), nil
@@ -534,6 +562,91 @@ func binaryProblem(path string) string {
 		return "is not an executable file"
 	}
 	return ""
+}
+
+// configFileProblem is why the daemon of the entry named entry cannot start
+// on the config file its arguments name (args, as daemonCommandLine gave
+// them: config-file:, or the --config of command:): it does not exist, or
+// cannot be read, or is a directory. nil when they name none (the daemon's
+// own default) or when it reads. start and restart ask it before anything
+// is stopped or started, as daemonBinaryProblem: a restart that stops the
+// daemon and starts another on a config that is gone leaves it down,
+// whichever binary the config's name picked. A file this user may not
+// read is an unreadConfig with its cause, for config check.
+func configFileProblem(entry string, args []string) error {
+	cfg, ok := configArg(args)
+	if !ok {
+		return nil
+	}
+	f, err := os.Open(cfg)
+	if err == nil {
+		var fi os.FileInfo
+		fi, err = f.Stat()
+		f.Close()
+		if err == nil && fi.IsDir() {
+			err = errors.New("is a directory")
+		}
+	}
+	var p string
+	var pe *fs.PathError
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, fs.ErrNotExist):
+		p = "does not exist"
+	case errors.Is(err, fs.ErrPermission):
+		p = "cannot be read (permission denied)"
+	case errors.As(err, &pe):
+		p = "cannot be read: " + pe.Err.Error()
+	default:
+		p = err.Error()
+	}
+	return unreadConfig{fmt.Errorf("entry %q cannot start its daemon: its config file\n   %s\n%s.\n%s", entry, cfg, p,
+		strings.Join(wrapText("Fix: put the file back, or correct config-file: (or the --config of command:) in the entry.", 72), "\n")), err}
+}
+
+// commonCommandUnused is the warning for the entry ad, whose daemon
+// launchCommandWith starts with command, from from, when the CLI config's
+// common.command (common) is set and is not that command: ad has no
+// command:, and its role's binary (or the program its config file is
+// named for) comes before the deprecated common.command, one command for
+// every role (an imr restart would start tdns-auth). Before the roles had
+// binaries common.command started every entry's daemon, so after an
+// upgrade such an entry runs another command, without common.command's
+// arguments: said, never silent. The fix is common.command, arguments and
+// all, in that entry's own command:. nil when there is nothing to say.
+func commonCommandUnused(ad *ApiDetails, common, command, from string) error {
+	if common == "" || ad == nil || ad.Command != "" || from == "common.command" || sameCommandLine(common, command) {
+		return nil
+	}
+	bin := command
+	if w, err := splitCommandLine(command); err == nil && len(w) > 0 {
+		bin = w[0]
+	}
+	lead := fmt.Sprintf("entry %q does not start with common.command; daemon start and restart run", ad.Name)
+	rest := fmt.Sprintf("(from %s), which comes before the deprecated common.command, one command for every role. "+
+		"To keep common.command for this entry, move it, arguments and all, to the entry's command:.", from)
+	return fmt.Errorf("%s\n   %s\n%s", textAfter("Warning: ", lead), bin, strings.Join(wrapText(rest, 72), "\n"))
+}
+
+// sameCommandLine says whether the command lines a and b run the same
+// binary (resolvedPath) with the same arguments.
+func sameCommandLine(a, b string) bool {
+	wa, erra := splitCommandLine(a)
+	wb, errb := splitCommandLine(b)
+	if erra != nil || errb != nil || len(wa) == 0 || len(wa) != len(wb) {
+		return false
+	}
+	return resolvedPath(wa[0]) == resolvedPath(wb[0]) && slices.Equal(wa[1:], wb[1:])
+}
+
+// warnCommonCommandUnused prints commonCommandUnused's warning for the
+// entry ad, if any, as start and restart give it: before they check or
+// start anything.
+func warnCommonCommandUnused(ad *ApiDetails, command, from string) {
+	if w := commonCommandUnused(ad, viper.GetString("common.command"), command, from); w != nil {
+		fmt.Printf("Warning: %v\n", w)
+	}
 }
 
 // updateProblem is why restart --update cannot install the new binary
@@ -690,9 +803,14 @@ Right now this doesn't do much, but later on various services will be able to re
 				fmt.Printf("Error: %v\n", err)
 				os.Exit(1)
 			}
+			warnCommonCommandUnused(ad, daemonCommand, from)
 			// command: may carry arguments of its own, --config among them.
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
-			if err := daemonBinaryProblem(ad.Name, ad, from, daemonBinary); err != nil {
+			err = daemonBinaryProblem(ad.Name, ad, from, daemonBinary)
+			if err == nil {
+				err = configFileProblem(ad.Name, daemonArgs)
+			}
+			if err != nil {
 				fmt.Printf("Error: %v\n", err)
 				os.Exit(1)
 			}
@@ -733,11 +851,18 @@ Right now this doesn't do much, but later on various services will be able to re
 			// common.command (launchCommand); command: may carry arguments
 			// of its own, --config among them.
 			daemonCommand, from, problem := launchCommand(ad)
+			if problem == nil {
+				warnCommonCommandUnused(ad, daemonCommand, from)
+			}
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
 			// And a binary that can start the daemon again, the new one
-			// too with --update: else the stop would leave it down.
+			// too with --update, on a config it can read: else the stop
+			// would leave it down.
 			if problem == nil {
 				problem = daemonBinaryProblem(ad.Name, ad, from, daemonBinary)
+			}
+			if problem == nil {
+				problem = configFileProblem(ad.Name, daemonArgs)
 			}
 			if problem == nil && updateBinary {
 				problem = updateProblem(daemonBinary)

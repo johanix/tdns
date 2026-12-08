@@ -273,7 +273,7 @@ func processConfigFile(file string, baseDir string, depth int, st *mergeState) (
 	lgConfig.Debug("reading config file", "file", file)
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return nil, nil, fmt.Errorf("error reading file %s: %v", file, err)
+		return nil, nil, fmt.Errorf("error reading file %s: %w", file, err)
 	}
 
 	// Parse YAML directly into a map

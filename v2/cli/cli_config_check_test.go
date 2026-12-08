@@ -59,7 +59,7 @@ func TestConfigCheckWarnsAboutLaunchBinaries(t *testing.T) {
 	withRoleBinaries(t, map[string]string{"auth": missing, "agent": good, "imr": "", "scanner": missing})
 	// The daemons over a socket are on this host: their configs are, or
 	// their sockets.
-	for _, f := range []string{"tdns-auth.yaml", "tdns-auth3.yaml", "tdns-signer.yaml"} {
+	for _, f := range []string{"tdns-auth.yaml", "tdns-auth2.yaml", "tdns-auth3.yaml", "tdns-signer.yaml"} {
 		writeFile(t, filepath.Join(dir, f), "service:\n   name: TDNS-AUTH\n")
 	}
 	listenUnix(t, filepath.Join(dir, "imr.sock"))
@@ -91,6 +91,11 @@ func TestConfigCheckWarnsAboutLaunchBinaries(t *testing.T) {
 	}
 	for _, w := range got {
 		checkWidth(t, "Warning: "+w)
+	}
+	// auth2 was judged, and its command: (there) won over the role's
+	// binary (missing): no warning, and not another host's.
+	if len(lv.elsewhere) != 0 {
+		t.Errorf("not judged as another host's: %q, want none", lv.elsewhere)
 	}
 
 	// common.command, for the role with no binary: there, no warning.
@@ -202,5 +207,105 @@ func TestConfigCheckJudgesOnlyDaemonsOnThisHost(t *testing.T) {
 		if notes := lv.notes(); len(lv.warnings) != 0 || len(notes) != 1 || notes[0] != want {
 			t.Errorf("unreadable config: %+v, notes %q; want no warning and the note %q", lv, notes, want)
 		}
+	}
+}
+
+// config check judges daemon start only for an entry a command tree
+// reaches: a role-less entry that none does (CheckCliConfig notes it)
+// gets no launch warning, as command: would not give it a tree.
+func TestConfigCheckSkipsEntriesWithNoCommandTree(t *testing.T) {
+	withCleanRoleRegistry(t)
+	root := configCheckRoot()
+	entries := []ApiDetails{
+		{Name: "external", BaseURL: "https://127.0.0.1:8999/api/v1", Pins: []string{pinOf("e")}},
+	}
+	if lv := launchWarnings(root, entries, ""); len(lv.warnings) != 0 || len(lv.elsewhere) != 0 {
+		t.Errorf("an entry no tree reaches: %+v, want nothing", lv)
+	}
+}
+
+// An instance with no config-file: gets the refusal daemon start gives
+// it (daemonStartFlags) before its binary is looked at: it would start
+// on the canonical daemon's config. A role's own entry needs none.
+func TestConfigCheckRefusesAnInstanceWithoutConfigFile(t *testing.T) {
+	withCleanRoleRegistry(t)
+	dir := shortSockDir(t)
+	good := filepath.Join(dir, "bin", "tdns-auth")
+	executable(t, good, 0o755)
+	withRoleBinaries(t, map[string]string{"auth": good})
+	root := configCheckRoot()
+	entries := []ApiDetails{
+		{Name: "auth", Role: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: []string{pinOf("a")}},
+		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", Pins: []string{pinOf("b")}, Command: good},
+	}
+	lv := launchWarnings(root, entries, "")
+	if len(lv.warnings) != 1 || !strings.Contains(lv.warnings[0], `"auth2" has no config-file:`) {
+		t.Fatalf("warnings %q, want the one refusal of auth2", lv.warnings)
+	}
+	checkWidth(t, "Warning: "+lv.warnings[0])
+}
+
+// An entry whose TCP address is a name, not an address, is this host's
+// when its daemon config here lists that address, as daemon start, stop
+// and restart take it (lifecycleSocketClient): judged. One its config
+// does not list is not.
+func TestConfigCheckJudgesANamedAddressItsConfigLists(t *testing.T) {
+	withCleanRoleRegistry(t)
+	dir := shortSockDir(t)
+	missing := filepath.Join(dir, "nosuch", "tdns-auth")
+	withRoleBinaries(t, map[string]string{"auth": missing})
+	cfg := filepath.Join(dir, "tdns-auth.yaml")
+	// A socket of its own: TestMain leaves no default one.
+	writeFile(t, cfg, "service:\n   name: TDNS-AUTH\napiserver:\n   socket: "+filepath.Join(dir, "auth.sock")+
+		"\n   addresses: [ ns1.example.net:8989 ]\n")
+	root := configCheckRoot()
+	entries := []ApiDetails{
+		{Name: "auth", Role: "auth", BaseURL: "https://ns1.example.net:8989/api/v1", Pins: []string{pinOf("a")}, ConfigFile: cfg},
+	}
+	lv := launchWarnings(root, entries, "")
+	if len(lv.warnings) != 1 || !strings.Contains(lv.warnings[0], "(from the auth role's default) does not exist.") {
+		t.Errorf("listed name: warnings %q, want the missing binary", lv.warnings)
+	}
+	entries[0].BaseURL = "https://ns2.example.net:8989/api/v1"
+	if lv := launchWarnings(root, entries, ""); len(lv.warnings) != 0 {
+		t.Errorf("a name its config does not list: warnings %q, want none", lv.warnings)
+	}
+}
+
+// config check names each entry that common.command no longer starts:
+// one with no command: whose role's binary comes first, when the two
+// differ. Not one with command:, nor one whose role has no binary (it
+// still runs common.command), nor one whose role's binary is
+// common.command itself.
+func TestConfigCheckNamesEntriesCommonCommandNoLongerStarts(t *testing.T) {
+	withCleanRoleRegistry(t)
+	dir := shortSockDir(t)
+	good := filepath.Join(dir, "bin", "tdns-auth")
+	executable(t, good, 0o755)
+	launcher := filepath.Join(dir, "launcher", "run-tdns")
+	executable(t, launcher, 0o755)
+	withRoleBinaries(t, map[string]string{"auth": good, "imr": ""})
+	for _, f := range []string{"tdns-auth.yaml", "tdns-auth2.yaml"} {
+		writeFile(t, filepath.Join(dir, f), "service:\n   name: TDNS-AUTH\n")
+	}
+	listenUnix(t, filepath.Join(dir, "imr.sock"))
+	root := configCheckRoot()
+	entries := []ApiDetails{
+		{Name: "auth", Role: "auth", ConfigFile: filepath.Join(dir, "tdns-auth.yaml")},
+		{Name: "auth2", Role: "auth", ConfigFile: filepath.Join(dir, "tdns-auth2.yaml"), Command: good},
+		{Name: "imr", Role: "imr", BaseURL: "unix://" + filepath.Join(dir, "imr.sock")},
+	}
+	common := launcher + " --debug"
+	lv := launchWarnings(root, entries, common)
+	want := "entry \"auth\" does not start with common.command; daemon start\nand restart run\n   " + good +
+		"\n(from the auth role's default), which comes before the deprecated\ncommon.command, one command for every role. To keep common.command for\nthis entry, move it, arguments and all, to the entry's command:."
+	if len(lv.warnings) != 1 || lv.warnings[0] != want {
+		t.Errorf("warnings:\n%s\nwant:\n%s", strings.Join(lv.warnings, "\n--\n"), want)
+	}
+	for _, w := range lv.warnings {
+		checkWidth(t, "Warning: "+w)
+	}
+	if lv := launchWarnings(root, entries[:1], good); len(lv.warnings) != 0 {
+		t.Errorf("common.command is the role's binary: warnings %q, want none", lv.warnings)
 	}
 }

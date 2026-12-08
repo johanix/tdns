@@ -155,6 +155,7 @@ func checkWidth(t *testing.T, out string) {
 const (
 	fixCommand = "Fix: set command: <path to the binary> in the entry."
 	fixDefault = "Fix: install the daemon there, or set command: <path to the\nbinary> in the entry."
+	fixConfig  = "Fix: put the file back, or correct config-file: (or the --config of\ncommand:) in the entry."
 )
 
 // A restart that could not start the daemon again refuses before it sends
@@ -179,6 +180,9 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 	executable(t, filepath.Join(dir, "both", "tdns-signer"), 0o755)
 	// A signer config whose name names no program, but its service.name.
 	writeFile(t, filepath.Join(dir, "signer.yaml"), "service:\n   name: TDNS-SIGNER\n")
+	// The configs the daemons start on; tdns-signer2.yaml is not there.
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
+	writeFile(t, filepath.Join(dir, "tdns-signer.yaml"), "service:\n   name: TDNS-SIGNER\n")
 
 	for _, tc := range []struct {
 		name, args, command, want, fix string
@@ -205,6 +209,12 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 			[]string{"TMPDIR=" + emptyTmp, "TDNS_LIFECYCLE_DEFAULT=" + withSigner, "TDNS_LIFECYCLE_CONFIG=tdns-signer.yaml"}},
 		{"another program's service.name", "restart", "", "has service.name TDNS-SIGNER: it is tdns-signer's config, and the auth\nrole's binary is tdns-auth.", "Fix: set command: <path to tdns-signer> in the entry.",
 			[]string{"TDNS_LIFECYCLE_DEFAULT=" + good, "TDNS_LIFECYCLE_CONFIG=signer.yaml"}},
+		// The config is gone, though its name picks a binary that is
+		// there: the new daemon could not load it.
+		{"config file gone", "restart", "", "its config file\n   " + filepath.Join(dir, "tdns-signer2.yaml") + "\ndoes not exist.", fixConfig,
+			[]string{"TDNS_LIFECYCLE_DEFAULT=" + withSigner, "TDNS_LIFECYCLE_CONFIG=tdns-signer2.yaml"}},
+		{"config file gone, command:", "restart", good, "its config file\n   " + filepath.Join(dir, "tdns-auth2.yaml") + "\ndoes not exist.", fixConfig,
+			[]string{"TDNS_LIFECYCLE_CONFIG=tdns-auth2.yaml"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sock := filepath.Join(dir, "d.sock")
@@ -233,12 +243,16 @@ func TestRestartUsesTheRolesBinary(t *testing.T) {
 	dir := shortSockDir(t)
 	good := filepath.Join(dir, "bin", "tdns-auth")
 	executable(t, good, 0o755)
+	blanks := filepath.Join(dir, "TDNS Suite", "tdns-auth")
+	executable(t, blanks, 0o755)
 	missing := filepath.Join(dir, "nosuch", "tdns-auth")
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
 	for _, tc := range []struct {
 		name, command string
 		env           []string
 	}{
 		{"role's binary", "", []string{"TDNS_LIFECYCLE_DEFAULT=" + good}},
+		{"role's binary, blanks in its path", "", []string{"TDNS_LIFECYCLE_DEFAULT=" + blanks}},
 		{"command: first", good, []string{"TDNS_LIFECYCLE_DEFAULT=" + missing}},
 		{"common.command, no role's binary", "", []string{"TDNS_LIFECYCLE_COMMON=" + good}},
 	} {
@@ -272,6 +286,7 @@ func TestStartRunsTheRolesBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	sock := filepath.Join(dir, "d.sock") // no daemon there: start starts it
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
 	out, _ := runRestart(t, "start -W 1", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND=", "TDNS_LIFECYCLE_DEFAULT="+bin)
 	got, err := os.ReadFile(marker)
 	want := bin + " --config " + filepath.Join(dir, "tdns-auth.yaml")
@@ -301,6 +316,7 @@ func TestStartRunsTheConfigsProgram(t *testing.T) {
 		}
 	}
 	sock := filepath.Join(dir, "d.sock") // no daemon there: start starts it
+	writeFile(t, filepath.Join(dir, "tdns-signer.yaml"), "service:\n   name: TDNS-SIGNER\n")
 	env := []string{"TDNS_LIFECYCLE_SOCK=" + sock, "TDNS_LIFECYCLE_COMMAND=", "TDNS_LIFECYCLE_DEFAULT=" + auth, "TDNS_LIFECYCLE_CONFIG=tdns-signer.yaml"}
 	out, _ := runRestart(t, "start -W 1", env...)
 	got, err := os.ReadFile(marker)
@@ -342,6 +358,31 @@ func TestStartRunsTheConfigsProgram(t *testing.T) {
 		t.Errorf("signer.yaml: started %q", got)
 	}
 	checkWidth(t, out)
+}
+
+// A role's binary whose path has blanks in it is one word of the launch
+// command: daemonCommandLine checks and runs that path, not its first
+// part. So is the role's other program next to it.
+func TestRoleBinaryWithBlanks(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "TDNS Suite", "tdns-auth")
+	withRoleBinaries(t, map[string]string{"auth": bin})
+	for _, tc := range []struct {
+		ad   ApiDetails
+		want string
+	}{
+		{ApiDetails{Name: "auth", Role: "auth"}, bin},
+		{ApiDetails{Name: "signer", Role: "auth", ConfigFile: filepath.Join(dir, "tdns-signer.yaml")}, filepath.Join(dir, "TDNS Suite", "tdns-signer")},
+	} {
+		command, _, err := launchCommandWith(&tc.ad, "")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.ad.Name, err)
+		}
+		got, args, err := daemonCommandLine(command, []string{"--config", "x.yaml"})
+		if err != nil || got != tc.want || strings.Join(args, " ") != "--config x.yaml" {
+			t.Errorf("%s: %q %q (%v), want %q --config x.yaml", tc.ad.Name, got, args, err, tc.want)
+		}
+	}
 }
 
 // The order of launchCommandWith: the entry's command:, its role's binary
@@ -397,6 +438,14 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 		writeFile(t, path, body)
 		return path
 	}
+	// withInclude is a config file name whose service.name is in the
+	// include: file inc, as the daemon reads it.
+	withInclude := func(name, inc, service string) string {
+		writeFile(t, filepath.Join(dir, inc), "service:\n   name: "+service+"\n")
+		path := filepath.Join(dir, name)
+		writeFile(t, path, "include:\n   - "+inc+"\napiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+		return path
+	}
 	signer := cfg("tdns-signer.yaml", "TDNS-SIGNER")
 	const authBin, signerBin, fromRole = "/opt/x/libexec/tdns-auth", "/opt/x/libexec/tdns-signer", "the auth role's default"
 	for _, tc := range []struct {
@@ -423,6 +472,11 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 		{"auth.conf", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("auth.conf", "TDNS-AUTH")}, authBin, fromRole},
 		// Another role's own.
 		{"imr's own", ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg("tdns-imr.yaml", "TDNS-IMR")}, "/opt/x/bin/tdns-imr", "the imr role's default"},
+		// Named for another role's program, but its service.name names
+		// the entry's role: config add files it under auth on that
+		// (detectDaemonRole), and start runs auth's binary.
+		{"another role's program at the end, auth's service.name", ApiDetails{Name: "east", Role: "auth", ConfigFile: cfg("east-tdns-agent.yaml", "TDNS-AUTH")}, authBin, fromRole},
+		{"another role's program, auth's service.name", ApiDetails{Name: "agent", Role: "auth", ConfigFile: cfg("tdns-agent.yaml", "TDNS-AUTH2")}, authBin, fromRole},
 	} {
 		got, from, err := launchCommandWith(&tc.ad, "/common")
 		if err != nil || got != tc.want || from != tc.wFrom {
@@ -463,6 +517,11 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 			"has service.name TDNS-SCANNER: it is tdns-scanner's config, a daemon of\nthe scanner role, but the entry's role is auth.\n" + fmt.Sprintf(otherFix, "scanner")},
 		{"not there", ApiDetails{Name: "west", Role: "auth", ConfigFile: filepath.Join(dir, "west5.yaml")},
 			"cannot be read (it does not exist), and with no program in its name,\nonly its service.name could tell which binary runs it.\nFix: correct config-file:, or set command: <path to the binary> in the\nentry."},
+		// The service.name the daemon reads from an include: file.
+		{"service.name from an include", ApiDetails{Name: "west", Role: "auth", ConfigFile: withInclude("west7.yaml", "west7-svc.yaml", "TDNS-SIGNER")},
+			"has service.name TDNS-SIGNER: it is tdns-signer's config, and the auth\nrole's binary is tdns-auth.\n" + signerFix},
+		{"another role's service.name from an include", ApiDetails{Name: "west", Role: "auth", ConfigFile: withInclude("west8.yaml", "west8-svc.yaml", "TDNS-IMR")},
+			"has service.name TDNS-IMR: it is tdns-imr's config, a daemon of the imr\nrole, but the entry's role is auth.\n" + fmt.Sprintf(otherFix, "imr")},
 	} {
 		got, _, err := launchCommandWith(&tc.ad, "/common")
 		want := refusal(tc.ad.Name, tc.ad.ConfigFile, tc.want[:strings.LastIndex(tc.want, "Fix:")-1], tc.want[strings.LastIndex(tc.want, "Fix:"):])
@@ -485,6 +544,30 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 		if !errors.As(err, &u) || !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), "cannot be read (permission denied)") {
 			t.Errorf("unreadable config: %v", err)
 		}
+		// An include: this user may not read is the same: the daemon
+		// reads it.
+		inc := withInclude("west9.yaml", "west9-svc.yaml", "TDNS-AUTH")
+		if err := os.Chmod(filepath.Join(dir, "west9-svc.yaml"), 0); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = launchCommandWith(&ApiDetails{Name: "west", Role: "auth", ConfigFile: inc}, "/common")
+		if !errors.As(err, &u) || !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("unreadable include: %v, want the refusal with its cause", err)
+		}
+	}
+	// A missing include: is refused, as the daemon would refuse it.
+	gone := filepath.Join(dir, "west10.yaml")
+	writeFile(t, gone, "include:\n   - nosuch.yaml\n")
+	if _, _, err := launchCommandWith(&ApiDetails{Name: "west", Role: "auth", ConfigFile: gone}, "/common"); err == nil || !strings.Contains(err.Error(), "cannot be read (it does not exist)") {
+		t.Errorf("missing include: %v, want the refusal", err)
+	}
+
+	// config add and start agree on a config named for another role's
+	// program whose service.name names auth: config add files it under
+	// auth, with a warning, and start runs auth's binary.
+	east := filepath.Join(dir, "east-tdns-agent.yaml")
+	if da, err := ReadDaemonApi(east, ""); err != nil || da.Role != "auth" {
+		t.Errorf("config add of %s: %+v, %v; want role auth", east, da, err)
 	}
 }
 
@@ -583,12 +666,16 @@ func TestStartRefusesUpFront(t *testing.T) {
 	dir := shortSockDir(t)
 	plain := filepath.Join(dir, "plain", "tdns-auth")
 	executable(t, plain, 0o644)
+	good := filepath.Join(dir, "bin", "tdns-auth")
+	executable(t, good, 0o755)
 	sock := filepath.Join(dir, "d.sock") // no daemon there: start would start it
 
 	for _, tc := range []struct{ name, command, want string }{
 		{"no command", "", "it has no\ncommand:, and neither its role nor common.command names a\nbinary."},
 		{"missing binary", filepath.Join(dir, "nosuch", "tdns-auth"), "does not exist."},
 		{"not executable", plain, "is not an executable file."},
+		// tdns-auth.yaml, the entry's config, is not there.
+		{"config file gone", good, "its config file\n   " + filepath.Join(dir, "tdns-auth.yaml") + "\ndoes not exist.\n" + fixConfig},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, rc := runRestart(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)
@@ -619,6 +706,7 @@ func sleeperProc(t *testing.T) (*exec.Cmd, <-chan struct{}) {
 // starts: not after a fixed 4 s.
 func TestRestartWaitsForThePid(t *testing.T) {
 	dir := shortSockDir(t)
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
 	good := filepath.Join(dir, "bin", "tdns-auth")
 	executable(t, good, 0o755)
 	sock := filepath.Join(dir, "d.sock")
@@ -657,6 +745,7 @@ func TestRestartWaitsForThePid(t *testing.T) {
 // second one, and fails; so does stop.
 func TestRestartNeverStartsASecondDaemon(t *testing.T) {
 	dir := shortSockDir(t)
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
 	good := filepath.Join(dir, "bin", "tdns-auth")
 	executable(t, good, 0o755)
 	proc, _ := sleeperProc(t)
@@ -687,6 +776,7 @@ func TestRestartNeverStartsASecondDaemon(t *testing.T) {
 // then starts.
 func TestRestartWithoutAPidWaitsAsBefore(t *testing.T) {
 	dir := shortSockDir(t)
+	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
 	good := filepath.Join(dir, "bin", "tdns-auth")
 	executable(t, good, 0o755)
 	sock := filepath.Join(dir, "d.sock")

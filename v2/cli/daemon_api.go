@@ -384,6 +384,25 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 		path, serviceName, filepath.Base(path), choice)
 }
 
+// serviceNameRole is the role detectDaemonRole files a daemon config under
+// by its service.name, its first evidence: the one role the tool drives
+// that the name's words name, when they name no other registered role, no
+// tdns-mp daemon the tool does not drive, and no replaced daemon. "" when
+// the service.name does not decide (detectDaemonRole then goes on to
+// other evidence, or refuses). roleLaunch asks it, so that config add and
+// daemon start agree on a config named for another role's program.
+func serviceNameRole(serviceName string) string {
+	words := daemonWords(serviceName)
+	driven := toolRoles()
+	if mpWord(words, driven) != "" || replacedIn(words) != nil || len(rolesFromWords(words, roleDaemonOrder)) > 1 {
+		return ""
+	}
+	if roles := rolesFromWords(words, driven); len(roles) == 1 {
+		return roles[0]
+	}
+	return ""
+}
+
 // replacedImr is tdns-imr when a downstream record for imr replaced tdns's
 // (imrReplaced), else nil: then the shape of a tdns-imr config (an
 // imrengine: block, no service: block) no longer names the imr role.

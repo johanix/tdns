@@ -355,15 +355,17 @@ programs. Any other name is the role's own, however it is spelled:
 
 - is named for another role's program (`tdns-imr.yaml` under `auth`), or
   has its `service.name` (`TDNS-IMR`): the entry is filed under the wrong
-  role;
+  role. A name is overruled by a `service.name` of the entry's own role
+  (`TDNS-AUTH` in `west-tdns-agent.yaml` under `auth`), the evidence
+  `config add` filed it by: that runs the role's binary;
 - has a name of no program, and a `service.name` of one of the role's
   other programs (`TDNS-SIGNER` in `signer.yaml`): a `service.name` is
   not proof enough to pick a binary by;
 - has one of the role's other programs at the end of its name only
   (`west-tdns-signer.yaml`): only the program's own name picks it;
 - has a name of no program and cannot be read, so its `service.name`
-  cannot be checked. It is read as YAML whatever its extension, as the
-  daemons read it.
+  cannot be checked. It is read as YAML whatever its extension, with its
+  `include:` files, as the daemons read it.
 
 Give such an entry `command:`, or the right `role:`. So an entry as
 `config add` writes it starts its daemon with nothing added. `command:`
@@ -376,8 +378,10 @@ in an entry is needed only for another layout:
      command:           /opt/tdns/libexec/tdns-auth
 ```
 
-Both commands check the binary before they stop or start anything: one
-that does not exist, or is not an executable file, is refused with the
+Both commands check the binary and the config file before they stop or
+start anything: a binary that does not exist, or is not an executable
+file, or a config file (`config-file:`, or the `--config` of
+`command:`) that is not there or cannot be read, is refused with the
 running daemon left alone. `restart --update` installs a newer
 `$TMPDIR/<binary>` (named as the binary it replaces: `tdns-signer` for
 the signer) over the daemon's binary, and checks it first too.
@@ -385,6 +389,17 @@ the signer) over the daemon's binary, and checks it first too.
 only for a role with no binary of its own, which none of tdns-cli's roles
 is. A downstream CLI registers each of its roles'
 binaries (`RoleDaemon.Binary`; see "Downstream CLIs").
+
+**Upgrading a CLI config that sets `common.command`.** It used to start
+every entry's daemon. Now an entry with no `command:` runs its role's
+binary instead, without `common.command`'s arguments. `config check`
+names each entry this changes, and `daemon start` and `restart` warn
+about it. Before the upgrade restarts such an entry, if it needs what
+`common.command` ran (another binary, or arguments), move that full
+command, arguments and all, into the entry's own `command:`. Give each
+entry the command for its own daemon: copying one command into every
+entry would repeat the old mistake, an `imr` restart starting
+`tdns-auth`.
 
 ### Both configs can live in /etc/tdns
 
