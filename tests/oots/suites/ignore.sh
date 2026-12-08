@@ -27,7 +27,7 @@
 # an SVCB RRset that mixes the two modes since c4708512, so P4 never ran on any
 # build this rig has run, main included: its zone was never served, and its
 # checks passed on nothing. The rule is covered by TestOOTSAliasSetIsIgnored
-# (v2/oots_resolver_test.go).
+# (v2/imr/oots_resolver_test.go).
 
 suite_ignore() {
 	ZDIR="$WORK/ign/zones"; mkdir -p "$ZDIR"

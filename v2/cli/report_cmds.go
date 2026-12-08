@@ -43,10 +43,14 @@ var ReportCmd = &cobra.Command{
 		defer cancel()
 
 		tdns.Globals.App.Type = tdns.AppTypeCli
+		// The CLI config this run reads (--config, or this binary's
+		// default), not tdns-cli's: MainInit parses no argv for the CLI,
+		// so it reads the file it is given.
+		cfg := cliConfigPath(cmd)
 		if tdns.Globals.Debug {
-			fmt.Printf("ReportCmd: Calling Conf.MainInit(%q)\n", tdns.DefaultCliCfgFile)
+			fmt.Printf("ReportCmd: Calling Conf.MainInit(%q)\n", cfg)
 		}
-		if err := Conf.MainInit(ctx, tdns.DefaultCliCfgFile); err != nil {
+		if err := Conf.MainInit(ctx, cfg); err != nil {
 			tdns.Shutdowner(&Conf, fmt.Sprintf("Error initializing tdns-cli: %v", err))
 		}
 
