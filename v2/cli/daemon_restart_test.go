@@ -54,10 +54,12 @@ func TestLifecycleChild(t *testing.T) {
 }
 
 // stoppableDaemon answers status with ok and stop with stopping, and the pid it
-// is given (0: none, as an older daemon).
+// is given (0: none, as an older daemon). With closeOnStop it then closes its
+// socket, as a daemon does while it goes on winding down.
 type stoppableDaemon struct {
-	pid    int
-	onStop func()
+	pid         int
+	onStop      func()
+	closeOnStop bool
 
 	mu   sync.Mutex
 	cmds []string
@@ -70,7 +72,8 @@ func (d *stoppableDaemon) serve(t *testing.T, sock string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := &http.Server{}
+	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var cp tdns.CommandPost
 		json.NewDecoder(r.Body).Decode(&cp)
 		d.mu.Lock()
@@ -82,9 +85,12 @@ func (d *stoppableDaemon) serve(t *testing.T, sock string) {
 			if d.onStop != nil {
 				go d.onStop()
 			}
+			if d.closeOnStop {
+				go func() { time.Sleep(50 * time.Millisecond); srv.Close() }()
+			}
 		}
 		json.NewEncoder(w).Encode(resp)
-	})}
+	})
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 }
@@ -197,6 +203,35 @@ func TestStartRefusesUpFront(t *testing.T) {
 				t.Errorf("exit %d, output:\n%s\nwant exit 1 and %q, before \"Starting new daemon\"", rc, out, tc.want)
 			}
 			checkWidth(t, out)
+		})
+	}
+}
+
+// A running daemon is left alone by start, as its help says, whatever its
+// entry says about the binary: that is checked only for a start that will
+// start a process.
+func TestStartLeavesARunningDaemonAlone(t *testing.T) {
+	dir := shortSockDir(t)
+	for _, tc := range []struct{ name, command string }{
+		{"no command", ""},
+		{"missing binary", filepath.Join(dir, "nosuch", "tdns-auth")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := filepath.Join(dir, "d.sock")
+			os.Remove(sock)
+			d := &stoppableDaemon{}
+			d.serve(t, sock)
+			out, rc := runLifecycle(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)
+			if rc != 0 || !strings.Contains(out, "Daemon is already running. No change needed.") || strings.Contains(out, "cannot start") {
+				t.Errorf("exit %d, output:\n%s\nwant exit 0 and that the daemon is already running", rc, out)
+			}
+			cmds, _ := d.sent()
+			for _, c := range cmds {
+				if c != "status" {
+					t.Errorf("the daemon was sent %v; want status only", cmds)
+					break
+				}
+			}
 		})
 	}
 }

@@ -256,6 +256,13 @@ func serveApiSocket(path string, router http.Handler, done <-chan struct{}, fail
 	if err := prepareApiSocket(path); err != nil {
 		return err
 	}
+	// Taken before the socket is there and held until the process ends:
+	// once the socket is gone, daemon stop, start and restart look at it
+	// to tell whether this daemon has exited (ApiSocketLockPath).
+	if err := holdLifecycleLock(path, Globals.App.Name); err != nil {
+		lgApi.Warn("lifecycle lock: daemon restart may not see when this daemon has exited",
+			"lock", ApiSocketLockPath(path), "err", err)
+	}
 	raw, err := net.Listen("unix", path)
 	if err != nil {
 		return err

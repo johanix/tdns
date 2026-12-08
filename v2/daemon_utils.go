@@ -46,7 +46,16 @@ type DaemonStillRunning struct {
 }
 
 func (e DaemonStillRunning) Error() string {
-	return fmt.Sprintf("%s (pid %d) is still shutting down after %s", e.App, e.Pid, seconds(e.After))
+	return fmt.Sprintf("%s is still shutting down after %s", procName(e.App, e.Pid), seconds(e.After))
+}
+
+// procName is "app (pid N)", as the CLI names a daemon process, or app
+// alone when its pid is not known (0).
+func procName(app string, pid int) string {
+	if pid <= 0 {
+		return app
+	}
+	return fmt.Sprintf("%s (pid %d)", app, pid)
 }
 
 // seconds is d as the CLI prints a wait: "3 s", "0.5 s".
@@ -67,22 +76,23 @@ func seconds(d time.Duration) string {
 // returns when that process has exited, or DaemonStillRunning when it is
 // still there after StopWait. Stop is admin, which only the daemon's local
 // socket gives, so the pid is one on this host. A daemon that sends no pid
-// (an older one) is not waited for.
+// (an older one) is not waited for. One that does not answer but holds its
+// lifecycle lock is still shutting down, and is waited for in the same way.
 func (api *ApiClient) StopDaemon() error {
 	_, err := api.StopDaemonWait()
 	return err
 }
 
 // StopDaemonWait is StopDaemon, also saying whether the daemon is known to
-// be gone: it was not running, or it sent its pid and that process has
-// exited. gone is false with a nil error for a daemon that sent no pid: it
-// is winding down, and when it is done is not known.
+// be gone: it sent its pid and that process has exited, or it does not
+// answer and its lifecycle lock says it has exited (notAnswering). gone is
+// false with a nil error when that is not known: a daemon that sent no pid
+// is winding down, and one that does not answer may be.
 func (api *ApiClient) StopDaemonWait() (gone bool, err error) {
 	_, resp, err := api.UpdateDaemon(CommandPost{Command: "stop"}, false)
 	if err != nil {
 		if daemonNotRunning(err) {
-			fmt.Printf("Daemon seems to not be running.\n")
-			return true, nil
+			return api.notAnswering()
 		}
 		fmt.Printf("Stop failed: %v\n", err)
 		return false, err
@@ -108,6 +118,56 @@ func (api *ApiClient) StopDaemonWait() (gone bool, err error) {
 	}
 	fmt.Printf("%s (pid %d) has exited.\n", app, resp.Pid)
 	return true, nil
+}
+
+// notAnswering is StopDaemonWait for a daemon that does not answer. That
+// alone does not show that it has exited: a daemon closes its admin socket
+// as soon as it has acknowledged a stop, and then winds down for up to
+// stopDrainLimit, so a stop or restart run again after one that gave up
+// finds no socket while the old daemon is still there. Its lifecycle lock
+// says: free, it has exited; held, it is still there, and is waited for as
+// a pid in the stop reply is. With no lock to look at (an older daemon, or
+// a client over TCP) it is not known: not gone.
+func (api *ApiClient) notAnswering() (bool, error) {
+	st, pid, app := api.lifecycleLock()
+	switch st {
+	case lockFree:
+		fmt.Printf("Daemon is not running.\n")
+		return true, nil
+	case lockUnknown:
+		fmt.Printf("Daemon seems to not be running.\n")
+		return false, nil
+	}
+	lock := ApiSocketLockPath(api.Socket)
+	printLockHolder(app, pid, lock)
+	if !waitForLockFree(lock, StopWait, StopPoll) {
+		e := DaemonStillRunning{App: app, Pid: pid, After: StopWait}
+		fmt.Printf("%v\n", e)
+		return false, e
+	}
+	fmt.Printf("%s has exited.\n", procName(app, pid))
+	return true, nil
+}
+
+// lifecycleLock is what the lifecycle lock of api's daemon says, with the
+// pid and name of a holder ("the daemon" when it wrote none). A client over
+// TCP has none to look at: lockUnknown.
+func (api *ApiClient) lifecycleLock() (lockState, int, string) {
+	if api.Socket == "" {
+		return lockUnknown, 0, ""
+	}
+	st, pid, app := probeLifecycleLock(ApiSocketLockPath(api.Socket))
+	if app == "" {
+		app = "the daemon"
+	}
+	return st, pid, app
+}
+
+// printLockHolder says that the daemon does not answer but app (pid)
+// holds its lifecycle lock at lock.
+func printLockHolder(app string, pid int, lock string) {
+	fmt.Printf("The daemon does not answer, but has not exited yet:\n"+
+		"%s holds its lock\n   %s\n", procName(app, pid), lock)
 }
 
 // waitForExit looks every poll whether process pid is still there, until it
@@ -143,6 +203,13 @@ func (api *ApiClient) StartDaemon(maxwait int, slurp bool, command string, daemo
 	_, resp, err := api.UpdateDaemon(CommandPost{Command: "status"}, false) // don't die
 	if err != nil {
 		if daemonNotRunning(err) {
+			// No answer is not no daemon: one still shutting down, or
+			// starting, holds its lifecycle lock. Never two at once.
+			if st, pid, app := api.lifecycleLock(); st == lockHeld {
+				printLockHolder(app, pid, ApiSocketLockPath(api.Socket))
+				fmt.Printf("Not starting another. Try again once it has exited.\n")
+				os.Exit(1)
+			}
 			fmt.Printf("Daemon not responding. Starting new daemon (timeout: %d seconds)\n", maxwait)
 
 			daemonbinary := command

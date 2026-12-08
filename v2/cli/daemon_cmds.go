@@ -435,12 +435,18 @@ Right now this doesn't do much, but later on various services will be able to re
 			daemonCommand, from := launchCommand(ad)
 			// command: may carry arguments of its own, --config among them.
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
-			if err := daemonBinaryProblem(clientKey, ad, from, daemonBinary); err != nil {
-				fmt.Printf("Error: %v\n", err)
-				os.Exit(1)
+			api := lifecycleClient(role, ad)
+			// A daemon that answers is left alone (StartDaemon says it
+			// runs), whatever its entry says about the binary: that is
+			// checked only for a start that will start a process.
+			if _, _, err := api.UpdateDaemon(tdns.CommandPost{Command: "status"}, false); err != nil {
+				if err := daemonBinaryProblem(clientKey, ad, from, daemonBinary); err != nil {
+					fmt.Printf("Error: %v\n", err)
+					os.Exit(1)
+				}
 			}
 
-			lifecycleClient(role, ad).StartDaemon(maxwait, tdns.Globals.Slurp, daemonBinary, daemonArgs)
+			api.StartDaemon(maxwait, tdns.Globals.Slurp, daemonBinary, daemonArgs)
 		},
 	}
 	start.Flags().BoolVarP(&tdns.Globals.Slurp, "slurp", "", false,
@@ -497,13 +503,18 @@ Right now this doesn't do much, but later on various services will be able to re
 			if err != nil {
 				var still tdns.DaemonStillRunning
 				if errors.As(err, &still) {
-					fmt.Printf("Not starting another %s while pid %d runs.\n", still.App, still.Pid)
+					if still.Pid > 0 {
+						fmt.Printf("Not starting another %s while pid %d runs.\n", still.App, still.Pid)
+					} else {
+						fmt.Printf("Not starting another while it runs.\n")
+					}
 				}
 				os.Exit(1)
 			}
 			if !gone {
-				// It sent no pid (an older daemon): when it is done is not
-				// known, so give it time, as before.
+				// It sent no pid (an older daemon), or did not answer and
+				// left no lifecycle lock to say whether it has exited: give
+				// it time, as before.
 				time.Sleep(restartOldDaemonWait)
 			}
 
