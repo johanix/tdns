@@ -60,7 +60,7 @@ func dohQuery(addr string, opts ...DNSClientOption) error {
 // DoH posts to /dns-query unless WithDoHPath names another path, and sends
 // the server it dials as the Host unless WithDoHHost names another. A
 // template that expands to "/" (WithDoHTemplate) posts to "/", where
-// WithDoHPath("/") keeps /dns-query.
+// WithDoHPath("/") keeps /dns-query. Whichever of the two comes last wins.
 func TestDoHPathAndHost(t *testing.T) {
 	type seen struct{ path, host string }
 	got := make(chan seen, 1)
@@ -80,6 +80,8 @@ func TestDoHPathAndHost(t *testing.T) {
 		{[]DNSClientOption{WithDoHTemplate("/q{?dns}")}, "/q", addr},
 		{[]DNSClientOption{WithDoHTemplate("/{?dns}")}, "/", addr},
 		{[]DNSClientOption{WithDoHPath("/")}, "/dns-query", addr},
+		{[]DNSClientOption{WithDoHTemplate("/q{?dns}"), WithDoHPath("/")}, "/dns-query", addr},
+		{[]DNSClientOption{WithDoHPath("/"), WithDoHTemplate("/{?dns}")}, "/", addr},
 	} {
 		if err := dohQuery(addr, c.opts...); err != nil {
 			t.Fatalf("exchange: %v", err)

@@ -272,10 +272,12 @@ const defaultDoHPath = "/dns-query"
 // server, and some resolvers serve each user on a path of their own.
 // target is the path as it appears in the URL, percent-encoding and all,
 // optionally followed by ?query, which is sent as given. "" or "/" keeps
-// /dns-query. No effect on the other transports.
+// /dns-query, also after a WithDoHTemplate. No effect on the other
+// transports.
 func WithDoHPath(target string) DNSClientOption {
 	return func(c *DNSClient) {
 		c.DoHPath = target
+		c.dohPathExact = false
 	}
 }
 
