@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -28,11 +31,11 @@ func withCleanRoleDaemons(t *testing.T) {
 	t.Helper()
 	saved, savedOrder := maps.Clone(roleDaemons), slices.Clone(roleDaemonOrder)
 	savedTool, savedOld := slices.Clone(ToolRoles), maps.Clone(oldEntryNames)
-	savedReplaced := maps.Clone(replacedWords)
+	savedReplaced, savedImr := maps.Clone(replacedWords), imrReplaced
 	t.Cleanup(func() {
 		roleDaemons, roleDaemonOrder = saved, savedOrder
 		ToolRoles, oldEntryNames = savedTool, savedOld
-		replacedWords = savedReplaced
+		replacedWords, imrReplaced = savedReplaced, savedImr
 	})
 }
 
@@ -115,6 +118,18 @@ func TestRoleWithoutRecordIsAHardError(t *testing.T) {
 	isRecordError("daemonSocketClient (entry)", err)
 	apiConfig = saved
 	isRecordError("missingEntry", missingEntry("scanner", "scanner"))
+	// An entry with the old name gets the record error too, not the
+	// --rename: no repair of the CLI config mends a missing record.
+	RegisterOldEntryName("tdns-scanner", "scanner")
+	savedEntries := allEntries
+	t.Cleanup(func() { allEntries = savedEntries })
+	allEntries = []ApiDetails{{Name: "tdns-scanner", BaseURL: "https://127.0.0.1:8999/api/v1", Pins: []string{"b2xk"}}}
+	err = missingEntry("scanner", "scanner")
+	isRecordError("missingEntry (old name)", err)
+	if err != nil && strings.Contains(err.Error(), "--rename") {
+		t.Errorf("missingEntry (old name) offers the rename: %v", err)
+	}
+	allEntries = savedEntries
 	_, err = AddDaemonConfig(AddOptions{Role: "scanner", DaemonConfig: "/nonexistent/tdns-scanner.yaml", CliConfig: t.TempDir() + "/cli.yaml"})
 	isRecordError("config add --role scanner", err)
 	_, _, err = detectDaemonRole("TDNS-MPSIGNER", true, false, "/etc/tdns/tdns-mpsigner.yaml")
@@ -366,8 +381,10 @@ func TestRolesFileBecomesTheRolesEntry(t *testing.T) {
 		})
 	}
 
-	// The role's default config, whatever it is called.
+	// The role's default config, whatever it is called. With an instance
+	// tree, so that the default, not the lack of a tree, decides.
 	RegisterRoleDaemon("combiner", RoleDaemon{DefaultConfig: "/etc/tdns/mp/combiner-main.yaml", Words: []string{"mpcombiner"}})
+	RegisterInstanceRole("combiner", (&downstreamFactory{}).newTree)
 	var entry ApiDetails
 	var res AddResult
 	if err := chooseEntryName(&entry, &res, "combiner", nil, AddOptions{DaemonConfig: "/etc/tdns/mp/combiner-main.yaml"}); err != nil || entry.Name != "combiner" || !res.Canonical {
@@ -696,6 +713,10 @@ func TestReplacedImrIsNotFoundByItsShape(t *testing.T) {
 		{name: "tdns-imr file", path: "/etc/tdns/tdns-imr.yaml", errIn: "names tdns-imr, which " + ToolName + " does not drive\n(its imr is newresolver)"},
 		{name: "replacement's file", path: "/etc/tdns/newresolver2.yaml", want: "imr"},
 		{name: "replacement's service.name", service: "NEWRESOLVER", path: "/etc/tdns/x.yaml", want: "imr"},
+		// Another role's file name, or its default config, is not
+		// evidence against the shape: it is still tdns-imr.
+		{name: "auth's default config", path: "/etc/tdns/tdns-auth.yaml", errIn: "tdns-auth.yaml is a tdns-imr config (an imrengine: block,\nno service: block), which " + ToolName + " does not drive\n(its imr is newresolver)"},
+		{name: "auth's file name", path: "/srv/x/tdns-auth2.yaml", errIn: "tdns-auth2.yaml is a tdns-imr config"},
 	} {
 		role, _, err := detectDaemonRole(tc.service, tc.service != "", true, tc.path)
 		if tc.errIn != "" {
@@ -812,5 +833,161 @@ func TestUndrivenInstanceGetsAClient(t *testing.T) {
 		if ac := ApiClientByName(name); ac == nil || ac.BaseUrl != want {
 			t.Errorf("client %s = %+v, want %s", name, ac, want)
 		}
+	}
+}
+
+// The shape of a tdns-imr config stays off once the imr record is
+// replaced, also when the replacement keeps the word imr, and when a
+// later role claims that word: the shape is tdns-imr's, not the
+// replacement's. The replacement is still found by name. A record that
+// names tdns-imr again, at another default path, replaces nothing: the
+// shape still decides imr.
+func TestImrShapeStaysOffAfterReplacement(t *testing.T) {
+	t.Run("same daemon, another path", func(t *testing.T) {
+		withCleanRoleDaemons(t)
+		RegisterRoleDaemon("imr", RoleDaemon{DefaultConfig: "/usr/local/etc/tdns/tdns-imr.yaml", Words: []string{"imr"}})
+		if role, _, err := detectDaemonRole("", false, true, "/etc/tdns/resolver.yaml"); err != nil || role != "imr" {
+			t.Errorf("shape only: role %q, err = %v; want imr", role, err)
+		}
+		if !strings.Contains(configAddIntro(), "imrengine") {
+			t.Errorf("config add help lost tdns-imr's shape:\n%s", configAddIntro())
+		}
+	})
+	for _, tc := range []struct {
+		name     string
+		register func()
+	}{
+		{"replacement keeps imr", func() {
+			RegisterRoleDaemon("imr", RoleDaemon{DefaultConfig: "/etc/tdns/newresolver.yaml", Words: []string{"imr", "newresolver"}})
+		}},
+		{"another role claims imr", func() {
+			RegisterRoleDaemon("imr", RoleDaemon{DefaultConfig: "/etc/tdns/newresolver.yaml", Words: []string{"newresolver"}})
+			RegisterRoleDaemon("keeper", RoleDaemon{DefaultConfig: "/etc/tdns/keeper.yaml", Words: []string{"imr"}})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withCleanRoleDaemons(t)
+			tc.register()
+			role, _, err := detectDaemonRole("", false, true, "/etc/tdns/x.yaml")
+			if err == nil || !strings.Contains(err.Error(), "x.yaml is a tdns-imr config") ||
+				!strings.Contains(err.Error(), "(its imr is newresolver)") {
+				t.Errorf("shape only: role %q, err = %v; want the tdns-imr refusal", role, err)
+			}
+			if role, _, err := detectDaemonRole("NEWRESOLVER", true, true, "/etc/tdns/x.yaml"); err != nil || role != "imr" {
+				t.Errorf("replacement's service.name: role %q, err = %v; want imr", role, err)
+			}
+			if strings.Contains(configAddIntro(), "imrengine") {
+				t.Errorf("config add help names tdns-imr's shape for a replaced imr:\n%s", configAddIntro())
+			}
+		})
+	}
+}
+
+// A tool that drives one tdns-mp daemon next to tdns's agent still refuses
+// the tdns-mp daemons it does not drive by the static list: TDNS-MP-AGENT
+// is not its agent. The mp daemon it drives is found by its record, and
+// tdns-mpcli, which drives them all, refuses none of its own.
+func TestMpCheckSparesOnlyTheDrivenMpDaemons(t *testing.T) {
+	t.Run("signer next to tdns's agent", func(t *testing.T) {
+		withCleanRoleRegistry(t)
+		withCleanRoleDaemons(t)
+		RegisterRole("signer", "signer")
+		RegisterRoleDaemon("signer", RoleDaemon{DefaultConfig: "/etc/tdns/tdns-mpsigner.yaml", Words: []string{"mpsigner"}})
+		ToolRoles = []string{"agent", "signer"}
+		for _, tc := range []struct{ service, path, want string }{
+			{"TDNS-MP-AGENT", "/etc/tdns/x.yaml", ""},
+			{"TDNS-MPAGENT", "/etc/tdns/x.yaml", ""},
+			{"", "/etc/tdns/tdns-mp-agent.yaml", ""},
+			{"", "/etc/tdns/tdns-mpagent2.yaml", ""},
+			{"TDNS-MPSIGNER", "/etc/tdns/x.yaml", "signer"},
+			{"", "/etc/tdns/tdns-mpsigner2.yaml", "signer"},
+			{"TDNS-AGENT", "/etc/tdns/x.yaml", "agent"},
+			{"TDNS-MP-WEST-AGENT", "/etc/tdns/x.yaml", ""},
+			{"", "/etc/tdns/tdns-mp-west-agent.yaml", ""},
+		} {
+			got, _, err := detectDaemonRole(tc.service, tc.service != "", false, tc.path)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "looks like a tdns-mp daemon") {
+					t.Errorf("%s %s: role %q, err = %v; want the tdns-mp refusal", tc.service, tc.path, got, err)
+				}
+				continue
+			}
+			if err != nil || got != tc.want {
+				t.Errorf("%s %s: role %q, err = %v; want %q", tc.service, tc.path, got, err, tc.want)
+			}
+		}
+	})
+	t.Run("tdns-mpcli", func(t *testing.T) {
+		asDownstreamTool(t)
+		for _, tc := range []struct{ service, path string }{
+			{"TDNS-MP-SIGNER", "/etc/tdns/x.yaml"},
+			{"TDNS-MPSIGNER", "/etc/tdns/tdns-mp-signer.yaml"},
+			{"TDNS-MP", "/etc/tdns/x.yaml"},
+		} {
+			_, warn, err := detectDaemonRole(tc.service, true, false, tc.path)
+			if err != nil && strings.Contains(err.Error(), "tdns-mp daemon") || strings.Contains(warn, "tdns-mp daemon") {
+				t.Errorf("%s %s: warning %q, err = %v; want no tdns-mp refusal", tc.service, tc.path, warn, err)
+			}
+		}
+	})
+}
+
+// The config add that the advice for a missing entry names reaches the
+// role's entry also when the role's default config has none of its words
+// in its file name: detection takes a driven role's default config as
+// that role's, as config add then names its entry. Another file of the
+// same kind still needs --role.
+func TestAdviceForAnUnnamedDefaultDetects(t *testing.T) {
+	asDownstreamTool(t)
+	def := filepath.Join(t.TempDir(), "mp", "combiner-main.yaml")
+	if err := os.MkdirAll(filepath.Dir(def), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, def, daemonYAML("WEST", "127.0.0.1:8999", ""))
+	RegisterRoleDaemon("combiner", RoleDaemon{DefaultConfig: def, Words: []string{"mpcombiner"}})
+	savedEntries, savedConf := allEntries, apiConfig
+	t.Cleanup(func() { allEntries, apiConfig = savedEntries, savedConf })
+	allEntries, apiConfig = nil, nil
+
+	var r clientRefusal
+	if err := missingEntry("combiner", "combiner"); !errors.As(err, &r) || !strings.HasSuffix(r.fix, " config add "+shellQuote(def)) {
+		t.Fatalf("missingEntry(combiner) = %v, want config add of %s", err, def)
+	}
+	f := strings.Fields(r.fix)
+	if got, err := ReadDaemonApi(f[len(f)-1], ""); err != nil || got.Role != "combiner" {
+		t.Errorf("detection of the advice's file: %+v, %v; want combiner", got, err)
+	}
+	other := filepath.Join(filepath.Dir(def), "combiner-west.yaml")
+	writeFile(t, other, daemonYAML("WEST", "127.0.0.1:8999", ""))
+	if _, err := ReadDaemonApi(other, ""); err == nil || !strings.Contains(err.Error(), "cannot tell which daemon") {
+		t.Errorf("another file: %v, want the request for --role", err)
+	}
+}
+
+// A second entry of a role the tool does not drive is not this tool's
+// either: a note in config check, as the first, and no warning when the
+// trees are wired. A driven role's second entry is still refused.
+func TestDuplicateUndrivenEntryIsANote(t *testing.T) {
+	withCleanRoleRegistry(t)
+	withCleanRoleDaemons(t)
+	ToolRoles = []string{"auth"}
+	root := &cobra.Command{Use: "tdns-cli"}
+	root.AddCommand(TagRole(&cobra.Command{Use: "auth"}, "auth"))
+	entries := []ApiDetails{{Name: "imr"}, {Name: "imr"}}
+
+	v := checkInstanceEntries(root, entries, builtinRoles())
+	if v[1].NotDriven != "imr" || v[1].Why != "" {
+		t.Errorf("second imr: %+v, want an entry of a role not driven, with no warning", v[1])
+	}
+	var sb strings.Builder
+	if n := CheckCliConfig(&sb, root, DefaultCliConfigFile, entries, nil); n != 0 ||
+		strings.Count(sb.String(), "imr is an entry for imr, which "+ToolName+" does not drive") != 2 {
+		t.Errorf("config check: %d problems:\n%s", n, sb.String())
+	}
+	if w := WireInstanceTrees(root, entries); len(w) != 0 {
+		t.Errorf("wiring warns: %v", w)
+	}
+	if v := checkInstanceEntries(root, []ApiDetails{{Name: "auth"}, {Name: "auth"}}, builtinRoles()); !strings.Contains(v[1].Why, "same name") {
+		t.Errorf("second auth: %+v, want the duplicate warning", v[1])
 	}
 }

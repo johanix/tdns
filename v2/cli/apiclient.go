@@ -332,18 +332,20 @@ func missingEntry(role, clientKey string) error {
 		return fmt.Errorf("the CLI config %s has no entry\nnamed %q, and %s does not drive %s\n(it drives %s)",
 			cfg, clientKey, ToolName, daemon, toolRoleList())
 	}
+	// Before the rename too: a role with no daemon record is a bug in the
+	// tool, which no repair of the CLI config mends.
+	daemonCfg, err := defaultDaemonConfig(daemon)
+	if err != nil {
+		// Printed after "Error: " (dieOn), and the role may be a long
+		// instance name: wrapped, not broken at a fixed place.
+		return errors.New(textAfter("Error: ", fmt.Sprintf("the CLI config %s has no entry named %q, and %v", cfg, clientKey, err)))
+	}
 	for _, e := range allEntries {
 		if renamedTo(e) == clientKey {
 			return clientRefusal{entry: clientKey,
 				why: fmt.Sprintf("the CLI config %s names it %q, the old\nname; an entry's name is now its command word", cfg, e.Name),
 				fix: cliFor(cfg) + " config update " + shellQuote(e.Name) + " --rename " + shellQuote(clientKey)}
 		}
-	}
-	daemonCfg, err := defaultDaemonConfig(daemon)
-	if err != nil {
-		// Printed after "Error: " (dieOn), and the role may be a long
-		// instance name: wrapped, not broken at a fixed place.
-		return errors.New(textAfter("Error: ", fmt.Sprintf("the CLI config %s has no entry named %q, and %v", cfg, clientKey, err)))
 	}
 	return clientRefusal{entry: clientKey,
 		why: fmt.Sprintf("the CLI config %s has no entry\nnamed %q", cfg, clientKey),
