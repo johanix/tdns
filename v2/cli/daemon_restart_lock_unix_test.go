@@ -81,7 +81,7 @@ func TestRestartAgainWhileTheOldDaemonWindsDown(t *testing.T) {
 	holder := "The daemon does not answer, but has not exited yet:\ntdns-auth (pid " + pid + ") holds its lock\n"
 	for _, tc := range []struct{ args, want string }{
 		{"restart", "tdns-auth (pid " + pid + ") has still not exited after 0.5 s\nNot starting another tdns-auth while pid " + pid + " runs.\n"},
-		{"start", "Not starting another. Try again once it has exited.\n"},
+		{"start", "Not starting another: it is starting or stopping.\nTry again in a few seconds.\n"},
 		{"stop", "tdns-auth (pid " + pid + ") has still not exited after 0.5 s\n"},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
@@ -190,7 +190,7 @@ func TestRestartAgainOverTCPWhileTheOldDaemonWindsDown(t *testing.T) {
 	holder := "The daemon does not answer, but has not exited yet:\ntdns-auth (pid " + pid + ") holds its lock\n   " + tdns.ApiSocketLockPath(sock) + "\n"
 	for _, tc := range []struct{ args, want string }{
 		{"restart", "tdns-auth (pid " + pid + ") has still not exited after 0.5 s\nNot starting another tdns-auth while pid " + pid + " runs.\n"},
-		{"start", "Not starting another. Try again once it has exited.\n"},
+		{"start", "Not starting another: it is starting or stopping.\nTry again in a few seconds.\n"},
 		{"stop", "tdns-auth (pid " + pid + ") has still not exited after 0.5 s\n"},
 	} {
 		t.Run(tc.args, func(t *testing.T) {

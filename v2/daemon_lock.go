@@ -9,6 +9,8 @@ package tdns
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -42,21 +44,62 @@ var lifecycleLockPoll = 100 * time.Millisecond
 // does not start then: one that ran without the lock would look exited to
 // them once its socket was gone, and a second daemon could be started
 // beside it. One held by another process is waited for (holdLifecycleLock).
-// No socket (socket: none), no lock; nor for a socket directory that
-// cannot be used, where no socket is served either (APIdispatcher reports
-// that). A CLI takes none.
+// No socket (socket: none), no lock. Where the lock may be taken when the
+// socket cannot be served there, and where not, is lifecycleLockDir's
+// call; a place it refuses is said in the log, at WARN, once (MainInit
+// runs once). A CLI takes none.
 func (conf *Config) takeLifecycleLock() error {
 	sock := conf.ApiServer.Socket
 	if sock == "" || Globals.App.Type == AppTypeCli {
 		return nil
 	}
-	if err := prepareApiSocketDir(sock); err != nil {
+	lock, why := lifecycleLockDir(sock)
+	if !lock {
+		if why != "" {
+			lgApi.Warn("no lifecycle lock: daemon stop, start and restart cannot tell when this daemon has exited",
+				"lock", ApiSocketLockPath(sock), "reason", why)
+		}
 		return nil
 	}
 	if err := holdLifecycleLock(sock, Globals.App.Name); err != nil {
 		return fmt.Errorf("lifecycle lock %s: %w", ApiSocketLockPath(sock), err)
 	}
 	return nil
+}
+
+// lifecycleLockDir says whether a daemon takes the lifecycle lock of its
+// admin socket sock: when sock's directory is fit for the socket
+// (prepareApiSocketDir, which makes it, 0700, when it is missing), and
+// also when it is not, as long as it is a real directory that group and
+// others cannot write (a 0755 one, say). The socket is not served there
+// (APIdispatcher says so, and the daemon runs on), but a CLI that finds
+// no socket reads the lock, and a stale one would tell it that this
+// daemon had exited. why is, when it takes none, the reason for the log:
+// a directory that is not a real one (a symlink is refused, as for the
+// socket), or one that group or others can write, where any of them
+// could plant or hold the file. It is "" where no CLI looks for a lock: a
+// path no client takes for a socket (CheckApiSocketPath), or a directory
+// that is not there.
+func lifecycleLockDir(sock string) (lock bool, why string) {
+	if prepareApiSocketDir(sock) == nil {
+		return true, ""
+	}
+	if CheckApiSocketPath(sock) != nil {
+		return false, ""
+	}
+	dir := filepath.Dir(sock)
+	fi, err := os.Lstat(dir)
+	switch {
+	case os.IsNotExist(err):
+		return false, ""
+	case err != nil:
+		return false, err.Error()
+	case !fi.IsDir():
+		return false, fmt.Sprintf("%s is not a directory (a symlink is refused too)", dir)
+	case fi.Mode().Perm()&0o022 != 0:
+		return false, fmt.Sprintf("%s is writable by group or others (mode %04o)", dir, fi.Mode().Perm())
+	}
+	return true, ""
 }
 
 // lockState is what a lifecycle lock says about its daemon.

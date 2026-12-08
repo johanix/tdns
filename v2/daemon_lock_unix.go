@@ -36,13 +36,20 @@ func holdLifecycleLock(sock, app string) error {
 	if _, ok := lifecycleLocks.held[path]; ok {
 		return nil
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	// Not through a symlink, and only a plain file with no other name: the
+	// daemon (root, often) truncates and writes it, and a directory it
+	// does not own (lifecycleLockDir) must not get it to write elsewhere.
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		var pe *os.PathError
 		if errors.As(err, &pe) {
 			err = pe.Err
 		}
 		return fmt.Errorf("cannot open it (%v); if no %s runs on this config, remove it", err, app)
+	}
+	if !plainFile(f) {
+		f.Close()
+		return fmt.Errorf("it is not a plain file with one name; if no %s runs on this config, remove it", app)
 	}
 	if err := lockExclusive(f, path, app); err != nil {
 		f.Close()
@@ -59,6 +66,17 @@ func holdLifecycleLock(sock, app string) error {
 		return fmt.Errorf("held, but its contents not written: %w", err)
 	}
 	return nil
+}
+
+// plainFile says whether f is a regular file with no other name (one
+// link): not a device or a fifo, nor a hard link to a file elsewhere.
+func plainFile(f *os.File) bool {
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && st.Nlink == 1
 }
 
 // lockExclusive takes an exclusive flock(2) on f, the lifecycle lock at

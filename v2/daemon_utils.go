@@ -229,10 +229,12 @@ func (api *ApiClient) StartDaemon(maxwait int, slurp bool, command string, daemo
 		if daemonNotRunning(err) {
 			// No answer is not no daemon: one still shutting down, or
 			// starting (from just after it has read its config), holds
-			// its lifecycle lock. Never two at once.
+			// its lifecycle lock. Never two at once. Which of the two
+			// is not known, so the refusal names both.
 			if st, pid, app := api.lifecycleLock(); st == lockHeld {
 				printLockHolder(app, pid, api.lifecycleLockPath())
-				fmt.Printf("Not starting another. Try again once it has exited.\n")
+				fmt.Printf("Not starting another: it is starting or stopping.\n" +
+					"Try again in a few seconds.\n")
 				os.Exit(1)
 			}
 			fmt.Printf("Daemon not responding. Starting new daemon (timeout: %d seconds)\n", maxwait)

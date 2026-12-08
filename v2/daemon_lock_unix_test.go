@@ -6,8 +6,10 @@
 package tdns
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -200,6 +202,153 @@ func TestUnwritableStaleLockRefusesToStart(t *testing.T) {
 	}
 	if _, err := os.Lstat(sock); err == nil {
 		t.Error("the socket is served without the lifecycle lock")
+	}
+}
+
+// lockDir is a socket directory of mode perm (shortTempDir makes it 0700),
+// for the tests of where the lifecycle lock is taken.
+func lockDir(t *testing.T, perm os.FileMode) string {
+	t.Helper()
+	dir := shortTempDir(t)
+	if err := os.Chmod(dir, perm); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A socket directory the socket may not be served from (0755: not 0700)
+// that only its owner can write still holds the lifecycle lock. The daemon
+// runs there without its socket (APIdispatcher says so), and a stale lock
+// a CLI can read must not tell it the daemon has exited.
+func TestStaleLockIn0755DirIsNotFree(t *testing.T) {
+	saved, savedType := Globals.App.Name, Globals.App.Type
+	t.Cleanup(func() { Globals.App.Name, Globals.App.Type = saved, savedType })
+	Globals.App.Name, Globals.App.Type = "tdns-auth", AppTypeAuth
+
+	sock := filepath.Join(lockDir(t, 0o755), "admin.sock")
+	if err := prepareApiSocketDir(sock); err == nil {
+		t.Fatal("a 0755 socket directory passes the socket's check")
+	}
+	lock := ApiSocketLockPath(sock)
+	if err := os.WriteFile(lock, []byte(lockContents(4242, "tdns-auth")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, _ := probeLifecycleLock(lock); st != lockFree {
+		t.Fatalf("the stale lock: state %d; want free, as the CLI reads it", st)
+	}
+
+	conf := &Config{}
+	conf.ApiServer.Socket = sock
+	if err := conf.takeLifecycleLock(); err != nil {
+		t.Fatalf("takeLifecycleLock: %v", err)
+	}
+	if st, pid, app := probeLifecycleLock(lock); st != lockHeld || pid != os.Getpid() || app != "tdns-auth" {
+		t.Fatalf("lock while the daemon runs: state %d, pid %d, app %q; want held by %d, tdns-auth",
+			st, pid, app, os.Getpid())
+	}
+
+	// What stop then finds: no socket, and a lock still held.
+	withStopWait(t, 100*time.Millisecond, 20*time.Millisecond)
+	api := NewClientWithOptions("auth", "unix://"+sock, ClientOptions{})
+	var still DaemonStillRunning
+	if gone, err := api.StopDaemonWait(); gone || !errors.As(err, &still) || still.Pid != os.Getpid() {
+		t.Errorf("StopDaemonWait = %v, %v; want DaemonStillRunning for pid %d", gone, err, os.Getpid())
+	}
+}
+
+// In a 0755 socket directory too, a stale lock the daemon cannot open
+// keeps it from starting: it would run without the lock.
+func TestUnopenableStaleLockIn0755DirRefusesToStart(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a file whatever its mode")
+	}
+	saved, savedType := Globals.App.Name, Globals.App.Type
+	t.Cleanup(func() { Globals.App.Name, Globals.App.Type = saved, savedType })
+	Globals.App.Name, Globals.App.Type = "tdns-auth", AppTypeAuth
+
+	sock := filepath.Join(lockDir(t, 0o755), "admin.sock")
+	lock := ApiSocketLockPath(sock)
+	if err := os.WriteFile(lock, []byte(lockContents(4242, "tdns-auth")), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	conf := &Config{}
+	conf.ApiServer.Socket = sock
+	err := conf.takeLifecycleLock()
+	want := "lifecycle lock " + lock + ": cannot open it (permission denied); if no tdns-auth runs on this config, remove it"
+	if err == nil || err.Error() != want {
+		t.Errorf("takeLifecycleLock: %v\nwant %q", err, want)
+	}
+}
+
+// A socket directory that group or others can write, or one that is not a
+// real directory, gets no lifecycle lock: the daemon starts without one,
+// and says so in its log, at WARN.
+func TestNoLifecycleLockInAnUnsafeDir(t *testing.T) {
+	saved, savedType, savedLg := Globals.App.Name, Globals.App.Type, lgApi
+	t.Cleanup(func() { Globals.App.Name, Globals.App.Type, lgApi = saved, savedType, savedLg })
+	Globals.App.Name, Globals.App.Type = "tdns-auth", AppTypeAuth
+
+	link := filepath.Join(shortTempDir(t), "run")
+	if err := os.Symlink(shortTempDir(t), link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, dir, reason string
+	}{
+		{"group-writable", lockDir(t, 0o775), "is writable by group or others (mode 0775)"},
+		{"others-writable", lockDir(t, 0o757), "is writable by group or others (mode 0757)"},
+		{"a symlink", link, "is not a directory (a symlink is refused too)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			lgApi = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			sock := filepath.Join(tc.dir, "admin.sock")
+			conf := &Config{}
+			conf.ApiServer.Socket = sock
+			if err := conf.takeLifecycleLock(); err != nil {
+				t.Fatalf("takeLifecycleLock: %v; want no lock and no error", err)
+			}
+			if _, err := os.Lstat(ApiSocketLockPath(sock)); err == nil {
+				t.Error("a lifecycle lock was made there")
+			}
+			logs := buf.String()
+			if strings.Count(logs, "level=WARN") != 1 || !strings.Contains(logs, "no lifecycle lock") ||
+				!strings.Contains(logs, tc.reason) {
+				t.Errorf("log:\n%s\nwant one WARN: no lifecycle lock, %q", logs, tc.reason)
+			}
+		})
+	}
+}
+
+// The daemon writes its lifecycle lock, so it does not take one that is a
+// symlink or a hard link: that would get it to write the file it names.
+func TestLifecycleLockRefusesALinkedFile(t *testing.T) {
+	withLockWait(t, 100*time.Millisecond)
+	for _, tc := range []struct {
+		name string
+		link func(target, lock string) error
+	}{
+		{"a symlink", os.Symlink},
+		{"a hard link", os.Link},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := filepath.Join(shortTempDir(t), "precious")
+			const contents = "not a lock\n"
+			if err := os.WriteFile(target, []byte(contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sock := filepath.Join(shortTempDir(t), "admin.sock")
+			if err := tc.link(target, ApiSocketLockPath(sock)); err != nil {
+				t.Fatal(err)
+			}
+			err := holdLifecycleLock(sock, "tdns-auth")
+			if err == nil || !strings.HasSuffix(err.Error(), "; if no tdns-auth runs on this config, remove it") {
+				t.Errorf("holdLifecycleLock: %v; want it refused", err)
+			}
+			if b, _ := os.ReadFile(target); string(b) != contents {
+				t.Errorf("the file the link names now holds %q", b)
+			}
+		})
 	}
 }
 
