@@ -353,7 +353,7 @@ func TestYamlScalar(t *testing.T) {
 // number, mostly -- must come back through the CLI's own reader exactly as
 // written, or the add would undo itself.
 func TestNumericLookingValuesReadBackAsWritten(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "tdns-ncli.yaml")
+	p := filepath.Join(t.TempDir(), "tdns-cli.yaml")
 	for _, v := range []string{"001234", "0x1F", "0o17", "1e3", "12", "1.50", "1_000", ".inf", "~", "null"} {
 		e := newEntry()
 		e.ConfigFile = v
@@ -384,7 +384,7 @@ func TestReadApiServersReportsAnUnreadableLocalConfig(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(locked, 0o700) })
 
 	list := "apiservers:\n" + renderEntry(newEntry(), itemLayout{indent: 3, gap: 1, valueCol: defValueCol})
-	cfg := filepath.Join(dir, "tdns-ncli.yaml")
+	cfg := filepath.Join(dir, "tdns-cli.yaml")
 	writeFile(t, cfg, "cli:\n   localconfig: "+filepath.Join(locked, "local.yaml")+"\n"+list)
 	got, err := ReadApiServers(cfg)
 	if err == nil || !strings.Contains(err.Error(), "cli.localconfig") {
@@ -408,7 +408,7 @@ func TestReadApiServersTakesSettingsFromTheEnvironment(t *testing.T) {
 	e.Name = "from-env"
 	local := filepath.Join(dir, "local.yaml")
 	writeFile(t, local, "apiservers:\n"+renderEntry(e, itemLayout{indent: 3, gap: 1, valueCol: defValueCol}))
-	cfg := filepath.Join(dir, "tdns-ncli.yaml")
+	cfg := filepath.Join(dir, "tdns-cli.yaml")
 	writeFile(t, cfg, "apiservers:\n"+renderEntry(newEntry(), itemLayout{indent: 3, gap: 1, valueCol: defValueCol}))
 	t.Setenv("CLI.LOCALCONFIG", local)
 	got, err := ReadApiServers(cfg)
@@ -520,7 +520,7 @@ type addEnv struct {
 func newAddEnv(t *testing.T) *addEnv {
 	t.Helper()
 	withCleanRoleRegistry(t)
-	sockDir, err := os.MkdirTemp("/tmp", "ncli") // short: a socket path has a limit
+	sockDir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +528,7 @@ func newAddEnv(t *testing.T) *addEnv {
 	t.Cleanup(func() { tdns.DefaultApiSocketDir = saved; os.RemoveAll(sockDir) })
 	tdns.DefaultApiSocketDir = sockDir
 	dir := t.TempDir()
-	return &addEnv{dir: dir, cli: filepath.Join(dir, "tdns-ncli.yaml")}
+	return &addEnv{dir: dir, cli: filepath.Join(dir, "tdns-cli.yaml")}
 }
 
 func (e *addEnv) daemon(t *testing.T, file, service, addr string) string {
@@ -613,7 +613,7 @@ func TestAddTwoAuthDaemons(t *testing.T) {
 	}
 
 	// The result is exactly what the wiring accepts: one instance, no warnings.
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	if w := WireInstanceTrees(root, env.entries(t)); len(w) != 0 {
 		t.Errorf("wiring warned: %v", w)
 	}
@@ -929,7 +929,7 @@ func TestInstanceNameMayNotShareAnApiClient(t *testing.T) {
 			if tc.register[0] != "" {
 				RegisterRole(tc.register[0], tc.register[1])
 			}
-			root := &cobra.Command{Use: "tdns-ncli"}
+			root := &cobra.Command{Use: ToolName}
 			w := WireInstanceTrees(root, tc.entries)
 			if len(w) != 1 || !strings.Contains(w[0], tc.want) {
 				t.Fatalf("warnings = %v, want one with %q", w, tc.want)
@@ -943,7 +943,7 @@ func TestInstanceNameMayNotShareAnApiClient(t *testing.T) {
 
 // Refusing the colliding instance its tree is not enough: InitApiClients must
 // not build its client either, or the client replaces the canonical one and
-// `tdns-ncli auth ...` reaches the instance's daemon.
+// `tdns-cli auth ...` reaches the instance's daemon.
 func TestCollidingInstanceGetsNoClient(t *testing.T) {
 	withCleanRoleRegistry(t)
 	savedClients, savedApi, savedConf := tdns.Globals.ApiClients, tdns.Globals.Api, apiConfig
@@ -964,7 +964,7 @@ func TestCollidingInstanceGetsNoClient(t *testing.T) {
 		// Refused for its name (a command).
 		{Name: "config", Role: "auth", BaseURL: "https://127.0.0.1:8996/api/v1", Pins: p},
 	}}
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	root.AddCommand(&cobra.Command{Use: "config"})
 	WireInstanceTrees(root, c.ApiServers)
 	if err := InitApiClients(c); err != nil {
@@ -994,7 +994,7 @@ func TestCollidingInstanceGetsNoClient(t *testing.T) {
 
 func TestBuildListRows(t *testing.T) {
 	withCleanRoleRegistry(t)
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	root.AddCommand(&cobra.Command{Use: "version"}, NewCliConfigCmd())
 	entries := []ApiDetails{
 		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1"},
@@ -1099,16 +1099,16 @@ func TestCheckEntriesPingsEachAPI(t *testing.T) {
 func TestConfigAddHint(t *testing.T) {
 	saved := DefaultCliConfigFile
 	t.Cleanup(func() { DefaultCliConfigFile = saved })
-	DefaultCliConfigFile = "/etc/tdns/tdns-ncli.yaml"
+	DefaultCliConfigFile = tdns.DefaultCliCfgFile
 	for cfg, want := range map[string]string{
-		"":                         "tdns-ncli config add",
-		"/etc/tdns/tdns-ncli.yaml": "tdns-ncli config add",
-		"/tmp/lab.yaml":            "tdns-ncli --config /tmp/lab.yaml config add",
-		"/tmp/my lab.yaml":         "tdns-ncli --config '/tmp/my lab.yaml' config add",
-		"/tmp/lab;backup.yaml":     "tdns-ncli --config '/tmp/lab;backup.yaml' config add",
-		"/tmp/a&b|c.yaml":          "tdns-ncli --config '/tmp/a&b|c.yaml' config add",
-		"~/lab.yaml":               "tdns-ncli --config '~/lab.yaml' config add",
-		"/tmp/it's.yaml":           `tdns-ncli --config '/tmp/it'\''s.yaml' config add`,
+		"":                     ToolName + " config add",
+		tdns.DefaultCliCfgFile: ToolName + " config add",
+		"/tmp/lab.yaml":        ToolName + " --config /tmp/lab.yaml config add",
+		"/tmp/my lab.yaml":     ToolName + " --config '/tmp/my lab.yaml' config add",
+		"/tmp/lab;backup.yaml": ToolName + " --config '/tmp/lab;backup.yaml' config add",
+		"/tmp/a&b|c.yaml":      ToolName + " --config '/tmp/a&b|c.yaml' config add",
+		"~/lab.yaml":           ToolName + " --config '~/lab.yaml' config add",
+		"/tmp/it's.yaml":       ToolName + ` --config '/tmp/it'\''s.yaml' config add`,
 	} {
 		if got := ConfigAddHint(cfg); got != want {
 			t.Errorf("ConfigAddHint(%q) = %q, want %q", cfg, got, want)
@@ -1117,7 +1117,7 @@ func TestConfigAddHint(t *testing.T) {
 }
 
 func TestIsCliConfigCmd(t *testing.T) {
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	cfg := NewCliConfigCmd()
 	root.AddCommand(cfg)
 	other := &cobra.Command{Use: "config"}
@@ -1145,12 +1145,12 @@ func statOf(t *testing.T, p string) os.FileInfo {
 // renamed: an add that would become the auth entry says to rename it, with
 // the command, and an add under a name of its own is not blocked by it.
 func TestOldNameEntryHoldsTheRoleEntry(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	existing := []ApiDetails{{Name: "tdns-auth", BaseURL: "https://127.0.0.1:8989/api/v1"}}
 	var entry ApiDetails
 	var res AddResult
 	err := chooseEntryName(&entry, &res, "auth", existing, AddOptions{DaemonConfig: "/etc/tdns/tdns-auth.yaml"})
-	if err == nil || !strings.Contains(err.Error(), "\n   tdns-ncli config update tdns-auth --rename auth") {
+	if err == nil || !strings.Contains(err.Error(), "\n   "+ToolName+" config update tdns-auth --rename auth") {
 		t.Fatalf("err = %v, entry = %+v; want the rename named", err, entry)
 	}
 	entry, res = ApiDetails{}, AddResult{}
@@ -1182,25 +1182,25 @@ func TestSameDaemonThroughASymlinkIsAlreadyKnown(t *testing.T) {
 func TestPrintedAdviceKeepsTheCliConfig(t *testing.T) {
 	saved := DefaultCliConfigFile
 	t.Cleanup(func() { DefaultCliConfigFile = saved })
-	DefaultCliConfigFile = "/etc/tdns/tdns-ncli.yaml"
+	DefaultCliConfigFile = tdns.DefaultCliCfgFile
 	cfg := "/tmp/lab config.yaml"
 
 	var sb strings.Builder
 	res := &AddResult{Entry: ApiDetails{Name: "auth2", Role: "auth"}, File: "/tmp/local.yaml", Running: true}
 	printAddResult(&sb, res, false, cfg)
-	if want := "Verify with:  tdns-ncli --config '/tmp/lab config.yaml' auth2 ping"; !strings.Contains(sb.String(), want) {
+	if want := "Verify with:  " + ToolName + " --config '/tmp/lab config.yaml' auth2 ping"; !strings.Contains(sb.String(), want) {
 		t.Errorf("missing %q in:\n%s", want, sb.String())
 	}
 	sb.Reset()
 	printListRows(&sb, nil, false, cfg)
-	if want := "tdns-ncli --config '/tmp/lab config.yaml' config add <daemon-config.yaml>"; !strings.Contains(sb.String(), want) {
+	if want := ToolName + " --config '/tmp/lab config.yaml' config add <daemon-config.yaml>"; !strings.Contains(sb.String(), want) {
 		t.Errorf("missing %q in:\n%s", want, sb.String())
 	}
 	sb.Reset()
 	printAddResult(&sb, res, false, DefaultCliConfigFile)
 	// The whole output: the verdict, and the command to try it on a line of
 	// its own when the one line would pass 72 columns.
-	if want := "Added the new entry \"auth2\" to /tmp/local.yaml.\nVerify with:  tdns-ncli auth2 ping\n"; sb.String() != want {
+	if want := "Added the new entry \"auth2\" to /tmp/local.yaml.\nVerify with:  " + ToolName + " auth2 ping\n"; sb.String() != want {
 		t.Errorf("missing %q in:\n%s", want, sb.String())
 	}
 }

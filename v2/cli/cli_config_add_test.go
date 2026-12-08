@@ -33,6 +33,7 @@ type addDaemon struct {
 	mu           sync.Mutex
 	noAccessFile bool
 	refuseAdd    string
+	writeProblem string // the daemon cannot write its access file: why
 	refusePing   bool
 	dropAdd      bool              // enrol, then lose the answer
 	stall        bool              // never answer
@@ -53,7 +54,7 @@ func newAddDaemon(t *testing.T, running bool) *addDaemon {
 	for _, k := range []string{"CLIENT.CERT", "CLIENT.KEY", "CLI.LOCALCONFIG"} {
 		t.Setenv(k, "")
 	}
-	dir, err := os.MkdirTemp("/tmp", "ncli") // short: a socket path has a limit
+	dir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +73,7 @@ func newAddDaemon(t *testing.T, running bool) *addDaemon {
 	// The operator's pair goes where the CLI config's client: block says,
 	// never into the home directory of whoever runs the tests.
 	d.certPath = filepath.Join(dir, "certs", "me.crt")
-	d.cli = filepath.Join(dir, "tdns-ncli.yaml")
+	d.cli = filepath.Join(dir, "cli.yaml")
 	writeFile(t, d.cli, "client:\n   cert: "+d.certPath+"\n   key: "+filepath.Join(dir, "certs", "me.key")+"\n")
 	if running {
 		d.start(t)
@@ -117,7 +118,12 @@ func (d *addDaemon) access(w http.ResponseWriter, r *http.Request) {
 	for name, pin := range d.clients {
 		resp.Clients = append(resp.Clients, tdns.ApiAccessStatusClient{Name: name, Pin: pin, Role: "read-write", Disabled: d.disabled[name]})
 	}
+	if d.writeProblem != "" {
+		resp.WriteProblem, resp.WriteReload = d.writeProblem, true
+	}
 	switch {
+	case ap.Command == "add" && d.writeProblem != "":
+		resp.Error, resp.ErrorMsg = true, d.writeProblem
 	case d.noAccessFile:
 		resp.Missing, resp.Msg = true, "No access file, so no TLS clients."
 		if ap.Command != "list" {
@@ -235,7 +241,7 @@ func TestAddRunningDaemonWritesACertEntry(t *testing.T) {
 	var sb strings.Builder
 	printAddResult(&sb, res, false, d.cli)
 	out := sb.String()
-	verdict := "Added the new entry \"auth\" to " + d.cli + ".\nVerify with:  " + ncliFor(d.cli) + " auth ping\n"
+	verdict := "Added the new entry \"auth\" to " + d.cli + ".\nVerify with:  " + cliFor(d.cli) + " auth ping\n"
 	if !strings.HasPrefix(out, verdict) || !strings.Contains(out, "Made your client certificate "+d.certPath) ||
 		strings.Contains(out, "TCP check") || strings.Contains(out, "pins:") {
 		t.Errorf("printed:\n%s\nwant it to start with\n%s", out, verdict)
@@ -272,7 +278,7 @@ func TestAddStopsWhenTheDaemonRefuses(t *testing.T) {
 	_, err := d.add(t, nil)
 	if err == nil || !strings.Contains(err.Error(), "access file /etc/tdns/tdns-auth-access.yaml is missing, so\ntdns-auth takes no TLS clients") ||
 		!strings.Contains(err.Error(), "\n   touch /etc/tdns/tdns-auth-access.yaml\nthen run this again:\n") ||
-		!strings.Contains(unwrapCommands(err.Error()), "\n   "+ncliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
 		t.Errorf("no access file: %v, want the touch line and the command to run again", err)
 	}
 	if _, err := os.Stat(d.certPath); err == nil || d.commands() != "list" {
@@ -283,8 +289,15 @@ func TestAddStopsWhenTheDaemonRefuses(t *testing.T) {
 	d.mu.Lock()
 	d.noAccessFile, d.refuseAdd = false, "\"tester\" is already there with another pin"
 	d.mu.Unlock()
-	if _, err := d.add(t, nil); err == nil || !strings.Contains(err.Error(), d.refuseAdd) || !strings.Contains(err.Error(), "nothing was written") || !strings.Contains(unwrapCommands(err.Error()), "\n   "+ncliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+	if _, err := d.add(t, nil); err == nil || !strings.Contains(err.Error(), d.refuseAdd) ||
+		!strings.Contains(err.Error(), "The CLI config was not written. Your new client\ncertificate "+d.certPath+" is kept,\nand the next run uses it.") ||
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
 		t.Errorf("refused add: %v", err)
+	}
+	d.unchanged(t, string(before))
+	// Run again, the pair is there: nothing was written this time.
+	if _, err := d.add(t, nil); err == nil || !strings.Contains(err.Error(), "\nNothing was written.\n") {
+		t.Errorf("refused add, pair there: %v", err)
 	}
 	d.unchanged(t, string(before))
 }
@@ -297,7 +310,7 @@ func TestAddTCPCheckFailsThenARerunReusesThePin(t *testing.T) {
 	before, _ := os.ReadFile(d.cli)
 	d.refusePing = true
 	_, err := d.add(t, nil)
-	if err == nil || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(err.Error(), "Nothing was written") || !strings.Contains(unwrapCommands(err.Error()), "reuses it:\n   "+ncliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(err.Error(), "The CLI config was not written") || !strings.Contains(unwrapCommands(err.Error()), "reuses it:\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
 		t.Fatalf("err = %v", err)
 	}
 	// What the daemon said stays (a disabled pin: "enable it").
@@ -340,7 +353,7 @@ func TestAddStoppedDaemonAndDryRun(t *testing.T) {
 	}
 	var sb strings.Builder
 	printAddResult(&sb, res, false, d.cli)
-	if hint := ncliFor(d.cli) + " config update auth --cert"; res.Update != hint || !strings.Contains(sb.String(), "not running") || strings.Contains(sb.String(), "Try it") {
+	if hint := cliFor(d.cli) + " config update auth --cert"; res.Update != hint || !strings.Contains(sb.String(), "not running") || strings.Contains(sb.String(), "Try it") {
 		t.Errorf("update %q, printed:\n%s", res.Update, sb.String())
 	}
 	if _, err := os.Stat(d.certPath); err == nil {
@@ -649,5 +662,36 @@ func TestAddReusesAnEnrolledCertificate(t *testing.T) {
 	}
 	if clients, _ := d.state(); len(clients) != 1 {
 		t.Errorf("clients %v, want johani alone", clients)
+	}
+}
+
+// A daemon that cannot write its access file: config add says why, with
+// the daemon's fix, the reload that loads the moved file and the command
+// to run again, before it makes a client pair or asks for an add. A pair
+// the daemon has enrolled already needs no write, and is used.
+func TestAddStopsWhenTheDaemonCannotWriteItsAccessFile(t *testing.T) {
+	d := newAddDaemon(t, true)
+	before, _ := os.ReadFile(d.cli)
+	d.writeProblem = "the daemon (user tdns) cannot write its access file: it\ncannot create a file in /etc/tdns (read-only file system)."
+	_, err := d.add(t, nil)
+	reload := cliFor(d.cli) + " auth config reload --daemon-config " + d.cfg
+	if err == nil || !strings.HasPrefix(err.Error(), d.writeProblem+"\nthen reload the daemon's config and run this again:\n") ||
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+reload+"\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+		t.Errorf("err = %v, want the daemon's problem, the reload and the command to run again", err)
+	}
+	if _, err := os.Stat(d.certPath); err == nil || d.commands() != "list" {
+		t.Errorf("asked %q, client pair made: %v; want a list alone, no pair", d.commands(), err == nil)
+	}
+	d.unchanged(t, string(before))
+
+	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	d.clients["tester"] = pin
+	d.mu.Unlock()
+	if res, err := d.add(t, nil); err != nil || !res.Wrote || d.commands() != "list list" {
+		t.Errorf("%+v, %v (asked %q); want the enrolled pair used, no add sent", res, err, d.commands())
 	}
 }

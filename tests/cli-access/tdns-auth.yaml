@@ -9,7 +9,7 @@
 # access-file line uncommented; the socket suite's variants are this file
 # with one apiserver line changed (see suites/socket.sh).
 service:
-   name:       TDNS-AUTH  # tdns-ncli config add reads the daemon type from here
+   name:       TDNS-AUTH  # tdns-cli config add reads the daemon type from here
    verbose:    true
    debug:      false
 

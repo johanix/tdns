@@ -65,38 +65,38 @@ indistinguishable to it, and either rc script's `stop` matches both.
 
 Because it is the same program, every `tdns-auth` option works here.
 
-Manage it with **`tdns-cli`**, pointed at the signer by a CLI config of its
-own. `tdns-cli` resolves `auth` to the `apiservers` entry named `tdns-auth`,
-so the signer's CLI config gives that name the signer's API:
-
-```yaml
-# /etc/tdns/tdns-signer-cli.yaml
-apiservers:
-   - name:        auth
-     config-file: /etc/tdns/tdns-signer.yaml   # the SIGNER: its socket, as root
-```
-
-As root on the signer's host, `tdns-ncli --config
-/etc/tdns/tdns-signer-cli.yaml config add --role auth
-/etc/tdns/tdns-signer.yaml` writes such an entry, with the signer's TCP
-address and pins when it runs and its access file is there.
+Manage it with **`tdns-cli`**. The signer is a second auth daemon, so in the
+CLI config it is an **instance** of the auth role, with a command word of its
+own. As root on the signer's host:
 
 ```bash
-tdns-cli --config /etc/tdns/tdns-signer-cli.yaml auth zone list
-tdns-cli --config /etc/tdns/tdns-signer-cli.yaml auth keystore dnssec list -z example.com.
+tdns-cli config add --role auth /etc/tdns/tdns-signer.yaml
 ```
 
-Two configs, and `--config` on every signer command. That is the cost of
-running two daemons of the same type, and it is worth being deliberate about:
-the failure it prevents is silent. A single config whose `tdns-auth` entry
-points at one daemon while you believe it points at the other drives the wrong
-server and reports success.
+`--role auth` is needed because nothing in the signer's config says which
+daemon type it is (its `service.name` is `TDNS-SIGNER`). The entry is named
+after the file, `signer`, and gets the signer's TCP address and pins when the
+signer runs and its access file is there:
 
-> `tdns-ncli` exists to remove the `--config`, by making the instance a command
-> word (`tdns-ncli signer zone list`). It is a **prototype** — not yet tested
-> enough to be the management tool — so it is an experiment to try, not the
-> recommendation here. See
-> [Driving several instances of one daemon](multi-instance-cli.md).
+```yaml
+   - name:        signer
+     role:        auth
+     baseurl:     https://127.0.0.1:8990/api/v1
+     pins:        [ "<the SPKI pin of the signer's certificate>" ]
+     config-file: /etc/tdns/tdns-signer.yaml
+```
+
+```bash
+tdns-cli signer zone list
+tdns-cli signer keystore dnssec list -z example.com.
+```
+
+`tdns-cli auth ...` stays the authoritative server and `tdns-cli signer ...`
+is the signer, from one CLI config and with no `--config`. Be deliberate
+about which one a command names: the failure is silent. A command that
+reaches one daemon while you believe it reaches the other drives the wrong
+server and reports success. See
+[Driving several instances of one daemon](multi-instance-cli.md).
 
 ## Configuring a signer zone
 
@@ -197,20 +197,20 @@ it should. Only raise it on a daemon whose listen addresses are its own.
 ## Keys and rollovers
 
 The signer holds the DNSSEC keys, so the keystore and the rollover engine act
-on the signer, not on the primary — and so must the CLI. Use the signer's own
-CLI config, as above:
+on the signer, not on the primary — and so must the CLI. Use the signer's
+command word, as above:
 
 ```bash
-tdns-cli --config /etc/tdns/tdns-signer-cli.yaml auth keystore dnssec list -z example.com.
-tdns-cli --config /etc/tdns/tdns-signer-cli.yaml auth zone dnssec auto-rollover status -z example.com.
+tdns-cli signer keystore dnssec list -z example.com.
+tdns-cli signer zone dnssec auto-rollover status -z example.com.
 ```
 
 See [the keystore guide](keystore.md) and
 [Automatic DNSSEC Rollovers](key-rollover.md); nothing about them is special
-here, beyond addressing the signer rather than the primary. Forgetting
-`--config` here is the expensive case: the keystore and the rollovers are the
-signer's whole job, and the command will happily read or act on the
-authoritative server's keystore instead.
+here, beyond addressing the signer rather than the primary. Typing `auth`
+where you meant `signer` is the expensive case: the keystore and the
+rollovers are the signer's whole job, and the command will happily read or
+act on the authoritative server's keystore instead.
 
 The one thing worth planning: a KSK rollover involves the parent zone, and the
 signer is the thing that knows the keys. If you use delegation sync, configure

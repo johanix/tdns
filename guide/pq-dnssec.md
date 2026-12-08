@@ -51,7 +51,7 @@ distinct place in the source tree:
    cannot be re-registered. Every module that wants PQ support carries a
    `replace github.com/miekg/dns => github.com/johanix/dns <version>`
    directive. Design and rationale:
-   [`docs/2026-05-13-miekg-dns-pluggable-algorithms-proposal.md`](../docs/2026-05-13-DONE-miekg-dns-pluggable-algorithms-proposal.md).
+   [`docs/2026-05-13-DONE-miekg-dns-pluggable-algorithms-proposal.md`](../docs/2026-05-13-DONE-miekg-dns-pluggable-algorithms-proposal.md).
 
 2. **The `dnssec-algorithms` module** — a separate repository of unified
    Go wrappers, one subpackage per algorithm, each presenting the single

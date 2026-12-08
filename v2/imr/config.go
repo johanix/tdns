@@ -259,6 +259,13 @@ type TuningConf struct {
 	// used within twice the query budget stays too, so the resolver holds
 	// more than this. Default cache.DefaultAuthServerSlots. Read at startup.
 	AuthServerSlots int `yaml:"auth-server-slots" mapstructure:"auth-server-slots"`
+	// DetailedTransportStats adds to the auth-transports report, for each
+	// server with a received transport signal, the path the signal was read
+	// from and the SVCB records of each RRset on it, read at report time from
+	// what the server stores and from the cache. Nothing more is kept for it.
+	// Default false: the report as it always was. Reloadable
+	// (Imr.SetDetailedTransportStats).
+	DetailedTransportStats bool `yaml:"detailed-transport-stats" mapstructure:"detailed-transport-stats"`
 	// UpgradeIndirectCacheHits controls whether cache hits with an
 	// indirect context (Glue, Referral, Hint) trigger a fresh query
 	// to "upgrade" the data quality. nil = legacy behaviour (true).

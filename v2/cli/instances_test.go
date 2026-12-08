@@ -118,9 +118,17 @@ func withCleanRoleRegistry(t *testing.T) {
 	// reads it.
 	savedWired := wiredInstances
 	wiredInstances = map[string]ApiDetails{}
+	// So is the instance-role registry: a test that registers a role with
+	// RegisterInstanceRole must not leave it for the tests after it (the
+	// "unknown role" case below relies on combiner having no tree).
+	savedRoles := make(map[string]func(use, role string) *cobra.Command, len(knownInstanceRoles))
+	for k, v := range knownInstanceRoles {
+		savedRoles[k] = v
+	}
 	t.Cleanup(func() {
 		roleToClientKey = saved
 		wiredInstances = savedWired
+		knownInstanceRoles = savedRoles
 	})
 }
 
@@ -140,7 +148,7 @@ func TestWireInstanceTreesRefusesBadEntries(t *testing.T) {
 		{"no name", ApiDetails{Name: "", Role: "auth"}, "no name"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := &cobra.Command{Use: "tdns-ncli"}
+			root := &cobra.Command{Use: ToolName}
 			root.AddCommand(&cobra.Command{Use: "version"})
 			before := len(root.Commands())
 
@@ -163,7 +171,7 @@ func TestWireInstanceTreesRefusesBadEntries(t *testing.T) {
 // tree. It must not produce a second tree, and must not warn.
 func TestWireInstanceTreesIgnoresCanonicalEntries(t *testing.T) {
 	withCleanRoleRegistry(t)
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	warnings := WireInstanceTrees(root, []ApiDetails{
 		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1"},
 	})
@@ -177,7 +185,7 @@ func TestWireInstanceTreesIgnoresCanonicalEntries(t *testing.T) {
 
 func TestWireInstanceTreesWiresAGoodEntry(t *testing.T) {
 	withCleanRoleRegistry(t)
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	warnings := WireInstanceTrees(root, []ApiDetails{
 		{Name: "sectdns", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1"},
 	})
@@ -198,7 +206,9 @@ func TestWireInstanceTreesWiresAGoodEntry(t *testing.T) {
 }
 
 // The config path has to be recovered without cobra's flag parsing, because
-// this runs before Find(). Both spellings, and a sane fallback.
+// this runs before Find(). Both spellings, and a sane fallback. And the same
+// answer pflag gives: last --config wins, the value after "--config" is taken
+// whatever it looks like, and "--" ends the flags.
 func TestConfigPathFromArgs(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
@@ -209,6 +219,17 @@ func TestConfigPathFromArgs(t *testing.T) {
 		{[]string{"auth", "zone", "list"}, "/etc/tdns/tdns-cli.yaml"},
 		{[]string{"--config"}, "/etc/tdns/tdns-cli.yaml"}, // dangling: fall back, don't panic
 		{nil, "/etc/tdns/tdns-cli.yaml"},
+		{[]string{"--config", "/tmp/a.yaml", "--config", "/tmp/b.yaml", "auth2", "ping"}, "/tmp/b.yaml"},
+		{[]string{"--config=/tmp/a.yaml", "auth2", "--config", "/tmp/b.yaml"}, "/tmp/b.yaml"},
+		{[]string{"--config", "/tmp/a.yaml", "--config=/tmp/b.yaml"}, "/tmp/b.yaml"},
+		{[]string{"--config", "/tmp/a.yaml", "--", "--config", "/tmp/b.yaml"}, "/tmp/a.yaml"},
+		{[]string{"--config", "--", "--config=/tmp/b.yaml"}, "/tmp/b.yaml"}, // "--" is the value here
+		// An empty last value is the default file, as the root's
+		// cliConfigPath reads it, not "".
+		{[]string{"--config", "/tmp/a.yaml", "--config=", "auth2", "ping"}, "/etc/tdns/tdns-cli.yaml"},
+		{[]string{"--config=/tmp/a.yaml", "--config", "", "auth2"}, "/etc/tdns/tdns-cli.yaml"},
+		{[]string{"--config=", "--", "--config=/tmp/b.yaml"}, "/etc/tdns/tdns-cli.yaml"},
+		{[]string{"--config=", "--config", "/tmp/b.yaml"}, "/tmp/b.yaml"},
 	} {
 		if got := ConfigPathFromArgs(tc.args); got != tc.want {
 			t.Errorf("ConfigPathFromArgs(%v) = %q, want %q", tc.args, got, tc.want)
@@ -281,7 +302,7 @@ func TestReservedNamesAreAllRefused(t *testing.T) {
 
 	for _, name := range reserved {
 		t.Run(name, func(t *testing.T) {
-			root := &cobra.Command{Use: "tdns-ncli"}
+			root := &cobra.Command{Use: ToolName}
 			// The tree a real binary presents at wiring time.
 			for _, c := range []*cobra.Command{AuthCmd, AgentCmd, ImrCmd, ScannerCmd} {
 				root.AddCommand(&cobra.Command{Use: c.Name()})
@@ -289,7 +310,7 @@ func TestReservedNamesAreAllRefused(t *testing.T) {
 			for _, n := range []string{"cert", "util", "version"} {
 				root.AddCommand(&cobra.Command{Use: n})
 			}
-			// As cmdv2/ncli/root.go does, before wiring.
+			// As cmdv2/cli/root.go does, before wiring.
 			root.InitDefaultHelpCmd()
 			root.InitDefaultCompletionCmd()
 
@@ -374,7 +395,7 @@ apiservers:
 // looking for a conflict that does not exist. (PR #544 re-review, R1.)
 func TestDuplicateInstanceNameIsReportedAsADuplicate(t *testing.T) {
 	withCleanRoleRegistry(t)
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	root.AddCommand(&cobra.Command{Use: "version"})
 
 	warnings := WireInstanceTrees(root, []ApiDetails{
@@ -408,7 +429,7 @@ func TestDuplicateInstanceNameIsReportedAsADuplicate(t *testing.T) {
 // The client: pair is read as the CLI's full load decodes it: an
 // environment leaf override (CLIENT.CERT) wins over the file, as there.
 func TestReadCliClientConfTakesTheEnvironment(t *testing.T) {
-	cfg := filepath.Join(t.TempDir(), "tdns-ncli.yaml")
+	cfg := filepath.Join(t.TempDir(), "tdns-cli.yaml")
 	writeFile(t, cfg, "client:\n   cert: /a/me.crt\n   key: /a/me.key\n")
 	t.Setenv("CLIENT.CERT", "/b/me.crt")
 	t.Setenv("CLIENT.KEY", "") // the file's key, whatever the caller's environment says

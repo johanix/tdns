@@ -100,7 +100,7 @@ The zone to update is mandatory to specify on the command line with the --zone f
 			if err != nil {
 				log.Fatalf("Error getting API client: %v", err)
 			}
-			showParentSyncStatus(api, "Error from agent")
+			showParentSyncStatus(api, "error from agent")
 		},
 	}
 

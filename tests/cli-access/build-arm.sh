@@ -21,9 +21,9 @@ if [ ! -f "$co/cmdv2/algs-env.mk" ] && [ -n "$ALGREPO" ]; then
 	echo "ALGREPO := $ALGREPO" > "$co/cmdv2/algs-env.mk"
 fi
 $MAKE -C "$co/cmdv2" genalgs
-for d in auth imr ncli cli dog; do $MAKE -C "$co/cmdv2/$d"; done
+for d in auth imr cli oldcli dog; do $MAKE -C "$co/cmdv2/$d"; done
 mkdir -p "$outdir"
-for b in auth/tdns-auth imr/tdns-imr ncli/tdns-ncli cli/tdns-cli dog/dog; do
+for b in auth/tdns-auth imr/tdns-imr cli/tdns-cli oldcli/tdns-oldcli dog/dog; do
 	cp "$co/cmdv2/$b" "$outdir/"
 done
 echo "$tag $commit $(date -u +%FT%TZ) $(uname -sm)" > "$outdir/BUILD"

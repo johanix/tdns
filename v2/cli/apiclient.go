@@ -34,8 +34,8 @@ type ApiDetails struct {
 	Command string `yaml:"command,omitempty"`
 	// Role is the daemon type: auth, agent, imr. An entry named after its
 	// role is that role's entry, reached through the role's command tree
-	// (tdns-ncli auth ...). Any other name with a role: gets a command tree
-	// of its own (tdns-ncli auth2 ...). An entry named after its role may
+	// (tdns-cli auth ...). Any other name with a role: gets a command tree
+	// of its own (tdns-cli auth2 ...). An entry named after its role may
 	// leave role: out.
 	//
 	// mapstructure as well as yaml, for the same reason ConfigFile below
@@ -234,7 +234,7 @@ func InitApiClients(c *CliConf) error {
 	}
 
 	// Shim: tdns.Globals.Api is still used by external packages
-	// (tdns-es, tdns-nm, tdns/music). Point it at the auth client
+	// (tdns-es, tdns-nm). Point it at the auth client
 	// when available so those keep working. Nothing inside tdns/v2/cli
 	// reads it any more; the shim can go away once the external
 	// consumers migrate to GetApiClient(role, …).
@@ -327,12 +327,12 @@ func missingEntry(role, clientKey string) error {
 		if renamedTo(e) == clientKey {
 			return clientRefusal{entry: clientKey,
 				why: fmt.Sprintf("the CLI config %s names it %q, the old\nname; an entry's name is now its command word", cfg, e.Name),
-				fix: ncliFor(cfg) + " config update " + shellQuote(e.Name) + " --rename " + shellQuote(clientKey)}
+				fix: cliFor(cfg) + " config update " + shellQuote(e.Name) + " --rename " + shellQuote(clientKey)}
 		}
 	}
 	return clientRefusal{entry: clientKey,
 		why: fmt.Sprintf("the CLI config %s has no entry\nnamed %q", cfg, clientKey),
-		fix: ncliFor(cfg) + " config add " + shellQuote(defaultDaemonConfig(role))}
+		fix: cliFor(cfg) + " config add " + shellQuote(defaultDaemonConfig(role))}
 }
 
 // ApiClientByName is the client of the apiservers entry called name, its
@@ -388,7 +388,7 @@ func addressNotListed(e ApiDetails) (string, []string) {
 	return hp, listen
 }
 
-// clientRefusal is an entry tdns-ncli will not connect through: why, and the
+// clientRefusal is an entry tdns-cli will not connect through: why, and the
 // command that fixes it. GetApiClient prints it as a refusal, the command on
 // a line of its own; Error() is the one-line form, for config list.
 type clientRefusal struct {
@@ -399,15 +399,14 @@ func (r clientRefusal) Error() string {
 	return fmt.Sprintf("not connecting to %s: %s; fix: %s", r.entry, strings.ReplaceAll(r.why, "\n", " "), r.fix)
 }
 
-// ncliForThisRun is the tdns-ncli command for the CLI config this run read,
-// whichever tool is running: a tdns-cli or tdns-debug run gets tdns-ncli
-// with --config <its file>, which tdns-ncli edits as well (#1205).
-func ncliForThisRun() string {
+// cliForThisRun is the ToolName command for the CLI config this run read:
+// with --config <that file> when it is not the default (#1205).
+func cliForThisRun() string {
 	cfg := ""
 	if apiConfig != nil {
 		cfg = apiConfig.File
 	}
-	return ncliFor(cfg)
+	return cliFor(cfg)
 }
 
 // updateFix is the config update command that fixes entry e, in the CLI
@@ -416,7 +415,7 @@ func ncliForThisRun() string {
 // without config-file: needs the daemon config named: the one it most
 // likely is (likelyDaemonConfig), so that the command runs as printed.
 func updateFix(e ApiDetails, flag string) string {
-	fix := ncliForThisRun() + " config update " + shellQuote(e.Name) + " " + flag
+	fix := cliForThisRun() + " config update " + shellQuote(e.Name) + " " + flag
 	if e.ConfigFile == "" {
 		fix += " --daemon-config " + shellQuote(likelyDaemonConfig(e))
 	}
@@ -459,7 +458,7 @@ func dieOn(err error) {
 }
 
 // ForceTCP makes every entry use its TCP address, never its daemon's local
-// admin socket (tdns-ncli --tcp): to see what a remote operator sees, roles
+// admin socket (tdns-cli --tcp): to see what a remote operator sees, roles
 // and all, from the daemon's own host.
 var ForceTCP bool
 
@@ -593,7 +592,7 @@ func zoneInterface(zone string) *net.Interface {
 }
 
 // askIdentity asks the daemon on probe which config it runs. Quietly: it is
-// how tdns-ncli picks its route, not the command the operator gave, so -v does
+// how tdns-cli picks its route, not the command the operator gave, so -v does
 // not print its status (SendConfigCommand would).
 func askIdentity(probe *tdns.ApiClient) (tdns.ConfigResponse, error) {
 	var cr tdns.ConfigResponse
@@ -673,7 +672,7 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 		o.PinFix = updateFix(e, "--repin")
 		cert, err := loadClientCert(cc)
 		if err != nil {
-			return nil, "", tcpRefusal(e, clientRefusal{entry: e.Name, why: err.Error(), fix: ncliForThisRun() + " client init"})
+			return nil, "", tcpRefusal(e, clientRefusal{entry: e.Name, why: err.Error(), fix: cliForThisRun() + " client init"})
 		}
 		o.ClientCert = cert
 	case strings.HasPrefix(lower, "http://"):

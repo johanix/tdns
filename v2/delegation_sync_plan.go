@@ -339,7 +339,7 @@ func (zd *ZoneData) updateGateBlockedFor(kdb *KeyDB, role SyncRole, report bool)
 // wrongly call an online-signing child unsigned and silently drop NOTIFY from
 // its plan.
 func zoneIsSigned(zd *ZoneData) bool {
-	return zd.Options[OptOnlineSigning] || zd.Options[OptInlineSigning] || zoneLooksSigned(zd)
+	return zd.signsHere() || zoneLooksSigned(zd)
 }
 
 // findDsync returns the first advertised, usable DSYNC RR for a scheme, or
@@ -418,8 +418,8 @@ func (zd *ZoneData) planConsiderApi(res DsyncResult, plan *ParentSyncPlan) {
 	// its own requireDnssec, so one setting governs the whole path rather than
 	// half of it.
 	if !res.Validated && !ParentSyncConfig().Api.AllowInsecure {
-		plan.skip("API", "the DSYNC lookup did not DNSSEC-validate and"+
-			" parentsync.api.allow-insecure is not set", true)
+		plan.skip("API", "DSYNC not validated and parentsync.api.allow-insecure"+
+			" is not set", true)
 		return
 	}
 	// The credential arrives out of band by definition (§10), so its absence
@@ -427,8 +427,7 @@ func (zd *ZoneData) planConsiderApi(res DsyncResult, plan *ParentSyncPlan) {
 	// for and nothing to retry.
 	cred, ok := ParentSyncConfig().Api.CredentialForChild(zd.GetParent(), zd.ZoneName)
 	if !ok || !cred.Usable() {
-		plan.skip("API", fmt.Sprintf("no usable credential for parent %s (parentsync.api.credentials)",
-			zd.GetParent()), true)
+		plan.skip("API", "no usable credential (parentsync.api.credentials)", true)
 		return
 	}
 	// No address resolution for API (§16.7): the DSYNC target is a service
@@ -474,7 +473,8 @@ func (zd *ZoneData) planConsiderNotify(ctx context.Context, imr *Imr, res DsyncR
 	// tried. So it is removed from the list, not merely ranked below the
 	// others.
 	if !zoneIsSigned(zd) {
-		plan.skip("NOTIFY", "zone is unsigned; a NOTIFY would leave the parent nothing it can validate", true)
+		// A NOTIFY would leave the parent nothing it can validate.
+		plan.skip("NOTIFY", "zone is unsigned", true)
 		return
 	}
 	// The other half of the same gate, and the one the proxy actually meets.
@@ -495,7 +495,8 @@ func (zd *ZoneData) planConsiderNotify(ctx context.Context, imr *Imr, res DsyncR
 	// is none to point at, so the same test there would only race that
 	// publication.
 	if role == SyncRoleProxy && !zoneHasCdsOrCsync(zd) {
-		plan.skip("NOTIFY", "proxied zone publishes neither CDS nor CSYNC; a NOTIFY would leave the parent nothing to read", true)
+		// A NOTIFY would leave the parent nothing to read.
+		plan.skip("NOTIFY", "zone publishes neither CDS nor CSYNC", true)
 		return
 	}
 	target, terr := plan.resolveTarget(ctx, imr, drr)
@@ -615,7 +616,8 @@ func (zd *ZoneData) syncWithParentVia(ctx context.Context, kdb *KeyDB, notifyq c
 // the parent advertised another transport that would have worked.
 //
 // All failures are returned together. A caller shown only the last one cannot
-// tell which transport was even expected to work.
+// tell which transport was even expected to work. Their errors stay in the
+// chain (syncSchemesFailed).
 //
 // One error does end the walk: errDelegationNotAllRead, from an analysis that
 // could not read all of the parent's delegation. That is not a transport
@@ -627,6 +629,7 @@ func (zd *ZoneData) walkSyncPlan(ctx context.Context, plan *ParentSyncPlan,
 	send func(SyncCandidate) (string, error)) (string, error) {
 
 	var failures []string
+	var errs []error
 	for _, cand := range plan.Candidates {
 		// Each candidate is a network round trip over a different transport, and
 		// the senders observe cancellation unevenly -- ProxyUpdateParent reaches
@@ -658,11 +661,29 @@ func (zd *ZoneData) walkSyncPlan(ctx context.Context, plan *ParentSyncPlan,
 		lgDns.Warn("delegation sync: scheme failed, trying the next one",
 			"zone", zd.ZoneName, "scheme", cand.Scheme, "err", err)
 		failures = append(failures, fmt.Sprintf("%s failed: %v", cand.Scheme, err))
+		errs = append(errs, err)
 	}
 
-	return "", fmt.Errorf("zone %s: every available sync scheme failed: %s [%s]",
-		zd.ZoneName, strings.Join(failures, "; "), plan.Summary())
+	return "", syncSchemesFailed{
+		msg: fmt.Sprintf("zone %s: every available sync scheme failed: %s [%s]",
+			zd.ZoneName, strings.Join(failures, "; "), plan.Summary()),
+		errs: errs,
+	}
 }
+
+// syncSchemesFailed is the walk's error when every scheme failed. Its text
+// names each failure, and it keeps each failure's error, so a caller can ask
+// what ended a scheme: errors.Is(err, context.Canceled) tells a sync that was
+// cancelled from one the parent refused. With the text alone it could not: a
+// leader whose UPDATE it stopped on purpose, mid-retry, saw "every available
+// sync scheme failed" and logged it as a failed sync.
+type syncSchemesFailed struct {
+	msg  string
+	errs []error
+}
+
+func (e syncSchemesFailed) Error() string   { return e.msg }
+func (e syncSchemesFailed) Unwrap() []error { return e.errs }
 
 // proxyAnalysisFromSyncStatus synthesises the change analysis that the NOTIFY
 // path needs, from a parent-vs-child comparison rather than from a transfer

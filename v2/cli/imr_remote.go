@@ -38,7 +38,7 @@ func imrIsRemote() bool { return flushViaApiWanted() }
 // the instance's own name for an extra one.
 //
 // It replaces the literal "imr" these commands used to pass. With one resolver
-// that was invisible; with a second, `tdns-ncli imr2 flush all x.` would have
+// that was invisible; with a second, `tdns-cli imr2 flush all x.` would have
 // flushed the FIRST resolver's cache and reported success. The fallback covers
 // a command run outside a tagged tree (the tdns-imr shell), where "imr" is what
 // it always meant.

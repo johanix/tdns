@@ -92,7 +92,7 @@ func TestUpdateCertSwitchesAKeyEntry(t *testing.T) {
 	printUpdateResult(&sb, res, UpdateOptions{Cert: true, CliConfig: d.cli})
 	out := sb.String()
 	if !strings.HasPrefix(out, `"auth" now uses your client certificate, in `+d.cli+".") ||
-		!strings.Contains(out, "Verify with:  "+ncliFor(d.cli)+" auth ping") || strings.Contains(out, "TCP check") {
+		!strings.Contains(out, "Verify with:  "+cliFor(d.cli)+" auth ping") || strings.Contains(out, "TCP check") {
 		t.Errorf("printed:\n%s", out)
 	}
 
@@ -216,7 +216,7 @@ func TestUpdateCertClientPairChanged(t *testing.T) {
 	d.writeCli(t, keyEntries)
 	changed := strings.Replace(d.cliText(keyEntries), d.certPath, d.certPath+".new", 1)
 	d.onAdd = func() error { return os.WriteFile(d.cli, []byte(changed), 0o600) }
-	if _, err := d.update(t, withCert); err == nil || !strings.Contains(err.Error(), "changed while config update") || !strings.Contains(err.Error(), "enrolled as tester") || !strings.Contains(unwrapCommands(err.Error()), "\n   "+ncliFor(d.cli)+" config update auth --cert --client-name tester\nor run that with another --client-name") {
+	if _, err := d.update(t, withCert); err == nil || !strings.Contains(err.Error(), "changed while config update") || !strings.Contains(err.Error(), "enrolled as tester") || !strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config update auth --cert --client-name tester\nor run that with another --client-name") {
 		t.Errorf("client pair changed: %v", err)
 	}
 	d.unchanged(t, changed)
@@ -230,7 +230,7 @@ func TestUpdateCertStopsWhenTheDaemonRefuses(t *testing.T) {
 	body := d.writeCli(t, keyEntries)
 	d.noAccessFile = true
 	if _, err := d.update(t, withCert); err == nil || !strings.Contains(err.Error(), "touch /etc/tdns/tdns-auth-access.yaml") ||
-		!strings.Contains(unwrapCommands(err.Error()), "then run this again:\n   "+ncliFor(d.cli)+" config update auth --cert --client-name tester") {
+		!strings.Contains(unwrapCommands(err.Error()), "then run this again:\n   "+cliFor(d.cli)+" config update auth --cert --client-name tester") {
 		t.Errorf("no access file: %v", err)
 	}
 	if _, err := os.Stat(d.certPath); err == nil || d.commands() != "list" {
@@ -249,7 +249,7 @@ func TestUpdateCertStopsWhenTheDaemonRefuses(t *testing.T) {
 	d.mu.Lock()
 	d.refuseAdd, d.refusePing = "", true
 	d.mu.Unlock()
-	if _, err := d.update(t, withCert); err == nil || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(unwrapCommands(err.Error()), "reuses it:\n   "+ncliFor(d.cli)+" config update auth --cert --client-name tester") {
+	if _, err := d.update(t, withCert); err == nil || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(unwrapCommands(err.Error()), "reuses it:\n   "+cliFor(d.cli)+" config update auth --cert --client-name tester") {
 		t.Errorf("TCP check fails: %v", err)
 	}
 	d.unchanged(t, body)
@@ -379,7 +379,7 @@ func TestUpdateRefusalsAndDryRun(t *testing.T) {
 			continue
 		}
 		msg := unwrapCommands(err.Error())
-		for _, want := range []string{"Your entries in " + d.cli + ":", ncliFor(d.cli) + " config update auth --cert", ncliFor(d.cli) + " config update other --repin"} {
+		for _, want := range []string{"Your entries in " + d.cli + ":", cliFor(d.cli) + " config update auth --cert", cliFor(d.cli) + " config update other --repin"} {
 			if !strings.Contains(msg, want) {
 				t.Errorf("%s: the refusal lacks %q:\n%s", tc.want, want, err)
 			}
@@ -418,18 +418,18 @@ func TestUpdateRefusalsAndDryRun(t *testing.T) {
 // The listing in a refusal: one aligned line per entry when every line fits
 // in 72 columns, the command for each; an old name gets --rename.
 func TestUpdateUsageListsTheEntries(t *testing.T) {
-	asNcli(t)
-	err := updateUsage(tdns.DefaultNcliCfgFile, []ApiDetails{
+	asToolRun(t)
+	err := updateUsage(tdns.DefaultCliCfgFile, []ApiDetails{
 		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: []string{pinOf("a")}, ConfigFile: "/etc/tdns/tdns-auth.yaml"},
 		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", ConfigFile: "/etc/tdns/tdns-auth2.yaml"},
 		{Name: "tdns-imr", ConfigFile: "/etc/tdns/tdns-imr.yaml"},
 	}, "config update needs an entry and --cert, --repin or\n--rename.")
 	want := `config update needs an entry and --cert, --repin or
 --rename.
-Your entries in /etc/tdns/tdns-ncli.yaml:
-   auth      pinned    tdns-ncli config update auth --repin
-   auth2     no pins   tdns-ncli config update auth2 --cert
-   tdns-imr  old name  tdns-ncli config update tdns-imr --rename imr`
+Your entries in ` + tdns.DefaultCliCfgFile + `:
+   auth      pinned    ` + ToolName + ` config update auth --repin
+   auth2     no pins   ` + ToolName + ` config update auth2 --cert
+   tdns-imr  old name  ` + ToolName + ` config update tdns-imr --rename imr`
 	if err == nil || err.Error() != want {
 		t.Errorf("refusal:\n%v\nwant\n%s", err, want)
 	}
@@ -443,9 +443,9 @@ Your entries in /etc/tdns/tdns-ncli.yaml:
 	}
 }
 
-// A tdns-cli run (#1205): the stale-pin fix names tdns-ncli with --config
-// <the file this run read>, not tdns-ncli's own config, and that command,
-// run as printed, re-pins the entry in the tdns-cli config.
+// A run with --config (#1205): the stale-pin fix names the file this run
+// read, which is not the tool's default, and that command, run as printed,
+// re-pins the entry there and leaves the file's other sections alone.
 func TestPinRefusalWorksForATdnsCliConfig(t *testing.T) {
 	d := newAddDaemon(t, true)
 	// As tdns-cli has it: its own sections, a key entry, a stale pin.
@@ -474,17 +474,17 @@ apiservers:
 	DefaultCliConfigFile = tdns.DefaultCliCfgFile // as tdns-cli runs
 
 	e := mustEntries(t, cfg)[0]
-	apiConfig = nil // the file not known: tdns-cli's default
-	if fix := updateFix(e, "--repin"); fix != "tdns-ncli --config "+tdns.DefaultCliCfgFile+" config update auth --repin" {
+	apiConfig = nil // the file not known: the default, so no --config
+	if fix := updateFix(e, "--repin"); fix != ToolName+" config update auth --repin" {
 		t.Errorf("no file known: fix = %q", fix)
 	}
 	apiConfig = &CliConf{File: cfg} // as tdns-cli's root sets it
 	fix := updateFix(e, "--repin")
-	if want := "tdns-ncli --config " + cfg + " config update auth --repin"; fix != want {
+	if want := ToolName + " --config " + cfg + " config update auth --repin"; fix != want {
 		t.Fatalf("fix = %q, want %q", fix, want)
 	}
 
-	// Run as printed: tdns-ncli's root flag --config, then config update.
+	// Run as printed: the root flag --config, then config update.
 	words := strings.Fields(fix) // cfg is one shell word (a temp dir)
 	root := &cobra.Command{Use: words[0]}
 	root.PersistentFlags().String("config", "", "")

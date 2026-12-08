@@ -233,10 +233,11 @@ test:
 
 # --- packages -----------------------------------------------------------
 #
-# Four NetBSD binary packages, one per component: tdns-auth, tdns-agent and
-# tdns-imr each ship their own daemon, and tdns-cli ships the two client tools
-# (tdns-cli and dog). See utils/mkpkg.sh for why a package rather than a
-# tarball, and for the pkg_create details that are not obvious.
+# Five NetBSD binary packages, one per component: tdns-auth, tdns-signer,
+# tdns-agent and tdns-imr each ship their own daemon, and tdns-cli ships the
+# three client tools (tdns-cli, dog and tdns-oldcli). See utils/mkpkg.sh for why
+# a package rather than a tarball, and for the pkg_create details that are not
+# obvious.
 #
 # The file lists below are exactly the paths each app's OWN "install:" target
 # places under /usr/local -- libexec for the daemons, bin for the clients.
@@ -260,13 +261,13 @@ test:
 # optimisation is gone. That is the right trade: a 40MB repack costs seconds,
 # and the alternative cost a stale binary reaching a booted master silently.
 #
-# tdns-cli is the one package shipping a binary built in ANOTHER app directory
-# (dog). Rather than leave that to be remembered, its recipe builds and
-# installs ../dog itself, which closes the cross-directory staleness hole for
-# the only case tdns has.
+# tdns-cli is the one package shipping binaries built in OTHER app directories
+# (dog and tdns-oldcli). Rather than leave that to be remembered, its
+# recipe builds and installs ../dog and ../oldcli itself, which closes the
+# cross-directory staleness hole for the only package that has it.
 
 # VERSION lives at the repo root, and this file is included from three
-# different depths (repo/Makefile, repo/cmd/Makefile, repo/cmdv2/<app>/
+# different depths (repo/Makefile, repo/v2/Makefile, repo/cmdv2/<app>/
 # Makefile), so the lookup walks up rather than assuming one of them.
 #
 # "!=" rather than "$(shell ...)": $(shell) is GNU-make only and under NetBSD's
@@ -311,17 +312,21 @@ $(PKG_TDNS_IMR): $(PROG) install
 	/bin/sh ../../utils/mkpkg.sh tdns-imr /usr/local \
 	bin/tdns-imr
 
-# dog ships here rather than in its own package, and is built and installed by
-# this recipe because nothing else in the cli/ directory would do it.
+# dog and tdns-oldcli ship here rather than in packages of their own,
+# and are built and installed by this recipe because nothing else in the cli/
+# directory would do it.
 pkg_tdns_cli: $(PKG_TDNS_CLI)
 $(PKG_TDNS_CLI): $(PROG) install
 	$(MAKE) -C ../dog
 	$(MAKE) -C ../dog install
+	$(MAKE) -C ../oldcli
+	$(MAKE) -C ../oldcli install
 	PKGVERSION=$(PKGVER) \
-	PKGCOMMENT="tdns-cli and dog, the tdns command-line tools" \
+	PKGCOMMENT="tdns-cli, dog and tdns-oldcli, the tdns command-line tools" \
 	/bin/sh ../../utils/mkpkg.sh tdns-cli /usr/local \
 	bin/tdns-cli \
-	bin/dog
+	bin/dog \
+	bin/tdns-oldcli
 
 # install:
 # 	install -s -b -c ${PROG} /usr/local/bin/

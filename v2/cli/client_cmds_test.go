@@ -115,7 +115,7 @@ func testClientPair(t *testing.T) CliClientConf {
 // Plain http is refused: the management API is TLS only. The socket needs
 // nothing.
 func TestNewApiClientForVerification(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	cc := testClientPair(t)
 	for _, tc := range []struct {
 		name    string
@@ -124,14 +124,14 @@ func TestNewApiClientForVerification(t *testing.T) {
 		wantErr string
 	}{
 		{name: "https with no pins", e: ApiDetails{Name: "a", BaseURL: "https://127.0.0.1:1/api/v1"}, cc: cc, wantErr: "no pin of the daemon's certificate"},
-		{name: "the refusal says how to pin", e: ApiDetails{Name: "a", BaseURL: "https://127.0.0.1:1/api/v1", ConfigFile: "/etc/tdns/tdns-imr.yaml"}, cc: cc, wantErr: "fix: tdns-ncli config update a --cert"},
-		{name: "no config-file: the likely daemon config", e: ApiDetails{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:1/api/v1"}, cc: cc, wantErr: "fix: tdns-ncli config update auth2 --cert --daemon-config /etc/tdns/tdns-auth2.yaml"},
+		{name: "the refusal says how to pin", e: ApiDetails{Name: "a", BaseURL: "https://127.0.0.1:1/api/v1", ConfigFile: "/etc/tdns/tdns-imr.yaml"}, cc: cc, wantErr: "fix: " + ToolName + " config update a --cert"},
+		{name: "no config-file: the likely daemon config", e: ApiDetails{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:1/api/v1"}, cc: cc, wantErr: "fix: " + ToolName + " config update auth2 --cert --daemon-config /etc/tdns/tdns-auth2.yaml"},
 		{name: "pinned", e: ApiDetails{Name: "a", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pinOf("d")}}, cc: cc},
-		{name: "plain http", e: ApiDetails{Name: "a", BaseURL: "http://127.0.0.1:1/api/v1", ConfigFile: "/etc/tdns/tdns-auth.yaml"}, cc: cc, wantErr: "TLS only; fix: tdns-ncli config update a --cert"},
+		{name: "plain http", e: ApiDetails{Name: "a", BaseURL: "http://127.0.0.1:1/api/v1", ConfigFile: "/etc/tdns/tdns-auth.yaml"}, cc: cc, wantErr: "TLS only; fix: " + ToolName + " config update a --cert"},
 		{name: "neither https nor unix", e: ApiDetails{Name: "a", BaseURL: "ftp://127.0.0.1:1/"}, cc: cc, wantErr: "neither https:// nor unix://"},
 		{name: "the socket needs nothing", e: ApiDetails{Name: "a", BaseURL: "unix:///var/run/tdns/x.sock"}, cc: CliClientConf{Cert: "/nonexistent/c.crt", Key: "/nonexistent/c.key"}},
 		{name: "no client certificate", e: ApiDetails{Name: "a", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pinOf("d")}},
-			cc: CliClientConf{Cert: "/nonexistent/c.crt", Key: "/nonexistent/c.key"}, wantErr: "fix: tdns-ncli client init"},
+			cc: CliClientConf{Cert: "/nonexistent/c.crt", Key: "/nonexistent/c.key"}, wantErr: "fix: " + ToolName + " client init"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api, warn, err := newApiClientFor(tc.e, tc.cc)
@@ -154,7 +154,7 @@ func TestNewApiClientForVerification(t *testing.T) {
 // daemon config says socket: none, or with --tcp (ForceTCP). The CLI config
 // holds no socket path.
 func TestEntryUsesTheDaemonSocket(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "ncli") // short: a socket path has a limit
+	dir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,32 +339,32 @@ func TestPingHow(t *testing.T) {
 
 // A refusal is an error with its fix, found as such through the wrapping
 // GetApiClient may add.
-// asNcli makes this a tdns-ncli run for the test: its default CLI config is
-// tdns-ncli's own, as its root sets it.
-func asNcli(t *testing.T) {
+// asToolRun makes this a run with the tool's own default CLI config,
+// whatever an earlier test left in DefaultCliConfigFile.
+func asToolRun(t *testing.T) {
 	t.Helper()
 	saved := DefaultCliConfigFile
 	t.Cleanup(func() { DefaultCliConfigFile = saved })
-	DefaultCliConfigFile = tdns.DefaultNcliCfgFile
+	DefaultCliConfigFile = tdns.DefaultCliCfgFile
 }
 
 func TestPinRefusal(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	err := fmt.Errorf("wrapped: %w", pinRefusal(ApiDetails{Name: "auth", ConfigFile: "/etc/tdns/tdns-auth.yaml"}, "its entry has no pin"))
 	var r clientRefusal
-	if !errors.As(err, &r) || r.entry != "auth" || r.fix != "tdns-ncli config update auth --cert" {
+	if !errors.As(err, &r) || r.entry != "auth" || r.fix != ToolName+" config update auth --cert" {
 		t.Errorf("refusal = %+v from %v", r, err)
 	}
-	if !strings.Contains(err.Error(), "not connecting to auth: its entry has no pin; fix: tdns-ncli config update") {
+	if !strings.Contains(err.Error(), "not connecting to auth: its entry has no pin; fix: "+ToolName+" config update") {
 		t.Errorf("one-line form: %v", err)
 	}
-	if r := pinRefusal(ApiDetails{Name: "old"}, "x"); r.fix != "tdns-ncli config update old --cert --daemon-config /etc/tdns/tdns-old.yaml" {
+	if r := pinRefusal(ApiDetails{Name: "old"}, "x"); r.fix != ToolName+" config update old --cert --daemon-config /etc/tdns/tdns-old.yaml" {
 		t.Errorf("no config-file: fix = %q", r.fix)
 	}
 	// Read from another CLI config, the fix names it.
 	defer func(was *CliConf) { apiConfig = was }(apiConfig)
 	apiConfig = &CliConf{File: "/x/my cli.yaml"}
-	if r := pinRefusal(ApiDetails{Name: "a", ConfigFile: "/x/d.yaml"}, "x"); r.fix != "tdns-ncli --config '/x/my cli.yaml' config update a --cert" {
+	if r := pinRefusal(ApiDetails{Name: "a", ConfigFile: "/x/d.yaml"}, "x"); r.fix != ToolName+" --config '/x/my cli.yaml' config update a --cert" {
 		t.Errorf("another CLI config: fix = %q", r.fix)
 	}
 }
@@ -389,7 +389,7 @@ func TestInitApiClientsRefusalNamesTheCliConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	var r clientRefusal
-	if err := apiClientErrors["auth"]; !errors.As(err, &r) || !strings.HasPrefix(r.fix, "tdns-ncli --config '/x/my cli.yaml' config update auth --cert") {
+	if err := apiClientErrors["auth"]; !errors.As(err, &r) || !strings.HasPrefix(r.fix, ToolName+" --config '/x/my cli.yaml' config update auth --cert") {
 		t.Errorf("refusal = %+v (%v), want this run's CLI config named", r, err)
 	}
 }
@@ -398,7 +398,7 @@ func TestInitApiClientsRefusalNamesTheCliConfig(t *testing.T) {
 // in an include: file, or in cli.localconfig.
 func TestReadCliClientConfMerges(t *testing.T) {
 	dir := t.TempDir()
-	main := filepath.Join(dir, "tdns-ncli.yaml")
+	main := filepath.Join(dir, "tdns-cli.yaml")
 	writeFile(t, filepath.Join(dir, "client.yaml"), "client:\n   cert: /etc/tdns/inc.crt\n   key: /etc/tdns/inc.key\n")
 	writeFile(t, main, "include:\n   - client.yaml\n")
 	if cc := ReadCliClientConf(main); cc.Cert != "/etc/tdns/inc.crt" || cc.Key != "/etc/tdns/inc.key" {
@@ -500,7 +500,7 @@ func TestDuplicatePins(t *testing.T) {
 // every daemon in the CLI config first cost a round trip each (and printed a
 // status line each under -v).
 func TestSocketCheckedOnFirstUse(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "ncli") // short: a socket path has a limit
+	dir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -654,7 +654,7 @@ func (d *fakeDaemon) last(t *testing.T) (tdns.AccessPost, string) {
 // another daemon there refuses it. They print the daemon's words. Nothing
 // else is touched: no access file, no reload.
 func TestClientCommandsCallTheDaemon(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "ncli") // short: a socket path has a limit
+	dir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,6 +762,24 @@ func TestClientCommandsCallTheDaemon(t *testing.T) {
 	if err := runAccess("auth", cfg, tdns.AccessPost{Command: "add", Name: "anna"}); err == nil || err.Error() != d.reply.ErrorMsg {
 		t.Errorf("refusal: %v, want the daemon's words", err)
 	}
+	// A daemon that cannot write its access file: its words, then the
+	// reload when the fix moves the file, and this command again.
+	problem := "the daemon (user tdns) cannot write its access file: it\ncannot create a file in /etc/tdns (read-only file system)."
+	d.mu.Lock()
+	d.reply = tdns.AccessResponse{Error: true, ErrorMsg: problem, WriteProblem: problem, WriteReload: true, ConfigFile: cfg}
+	d.mu.Unlock()
+	reload := cliForThisRun() + " auth config reload --daemon-config " + cfg
+	if err := runAccess("auth", cfg, tdns.AccessPost{Command: "add", Name: "anna"}); err == nil ||
+		!strings.HasPrefix(unwrapCommands(err.Error()), problem+"\nthen reload the daemon's config and run this again:\n   "+reload+"\n   ") {
+		t.Errorf("write refused: %v, want the problem, the reload and the command", err)
+	}
+	d.mu.Lock()
+	d.reply.WriteReload = false
+	d.mu.Unlock()
+	if err := runAccess("auth", cfg, tdns.AccessPost{Command: "add", Name: "anna"}); err == nil ||
+		!strings.HasPrefix(err.Error(), problem+"\nthen run this again:\n   ") {
+		t.Errorf("write refused, no reload: %v", err)
+	}
 	if resp, err := configAtDaemon("auth", cfg, tdns.ConfigPost{Command: "reload"}); err != nil || resp.Msg != "Config reloaded." {
 		t.Errorf("config reload --daemon-config: %+v %v", resp, err)
 	}
@@ -850,14 +868,14 @@ func TestSocketErrnoNotASocket(t *testing.T) {
 // with pins, config update --cert (config add writes new entries only), with
 // --daemon-config when the entry has no config-file:.
 func TestPlainHttpRefusalNamesConfigUpdate(t *testing.T) {
-	asNcli(t)
+	asToolRun(t)
 	e := ApiDetails{Name: "remote", BaseURL: "http://192.0.2.1:8989/api/v1", ConfigFile: "/etc/tdns/tdns-auth.yaml"}
 	var r clientRefusal
-	if _, _, err := buildApiClient(e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != "tdns-ncli config update remote --cert" {
+	if _, _, err := buildApiClient(e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != ToolName+" config update remote --cert" {
 		t.Errorf("refusal %+v (%v)", r, err)
 	}
 	e.ConfigFile = ""
-	if _, _, err := buildApiClient(e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != "tdns-ncli config update remote --cert --daemon-config /etc/tdns/tdns-remote.yaml" {
+	if _, _, err := buildApiClient(e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != ToolName+" config update remote --cert --daemon-config /etc/tdns/tdns-remote.yaml" {
 		t.Errorf("no config-file: refusal %+v (%v)", r, err)
 	}
 }

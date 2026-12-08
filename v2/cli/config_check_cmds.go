@@ -2038,7 +2038,7 @@ func checkApiAccessFile(cfg *tdns.Config, rep *ccReport) {
 		return
 	case err != nil:
 		rep.fail(g, "access-file", err.Error(),
-			"fix the file as it says (tdns-ncli <daemon> client ... writes only files that pass this check); the daemon loads it at the next client command or reload")
+			"fix the file as it says ("+ToolName+" <daemon> client ... writes only files that pass this check); the daemon loads it at the next client command or reload")
 		return
 	}
 	rep.pass(g, "access-file", fmt.Sprintf("%s: %d client(s)", path, len(af.Clients)))

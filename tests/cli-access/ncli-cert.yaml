@@ -1,4 +1,4 @@
-# tdns-ncli on the CLI host, for the pins suite (#1168): the operator's own
+# tdns-cli on the CLI host, for the pins suite (#1168): the operator's own
 # client certificate (made by "client init" during the suite), presented by
 # the entry that asks for it and by no other.
 client:

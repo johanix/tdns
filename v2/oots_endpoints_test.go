@@ -46,7 +46,7 @@ func TestAuthTransportsListsTargets(t *testing.T) {
 	target.ForceSetSrc("target")
 	target.IncrementUsedCounter(core.TransportDoT, cache.ClassNone)
 	targets := []*cache.AuthServer{target}
-	rep := authTransportsSnapshot(imr.Cache, targets, nil, "", false)
+	rep := authTransportsSnapshot(imr.Cache, targets, nil, "", false, false)
 	var row *ImrAuthTransportsRow
 	for i := range rep.Rows {
 		if rep.Rows[i].Server == dotTarget {
@@ -59,10 +59,10 @@ func TestAuthTransportsListsTargets(t *testing.T) {
 	if !row.Target || row.Shared || row.Src != "target" || row.Counts["dot"] != 1 || row.Signal != nil {
 		t.Errorf("target row %+v: want a target, not shared, one DoT answer, no signal", *row)
 	}
-	if rep := authTransportsSnapshot(imr.Cache, targets, nil, "example.", false); len(rep.Rows) != 0 {
+	if rep := authTransportsSnapshot(imr.Cache, targets, nil, "example.", false, false); len(rep.Rows) != 0 {
 		t.Errorf("a selection by zone listed %+v", rep.Rows)
 	}
-	authTransportsSnapshot(imr.Cache, targets, nil, "", true)
+	authTransportsSnapshot(imr.Cache, targets, nil, "", true, false)
 	if got := target.SnapshotTransportStats().Used[core.TransportDoT]; got != 0 {
 		t.Errorf("after a reset the target still counts %d answers", got)
 	}

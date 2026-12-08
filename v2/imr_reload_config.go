@@ -67,6 +67,9 @@ func (conf *Config) applyImrEngineReload() (ImrZoneReloadResult, error) {
 	// the resolver had just rejected.
 	conf.Imr.Stubs = block.Stubs
 	conf.Imr.Forward = block.Forward
+	// The one tuning knob a reload applies: it only adds to a report.
+	imr.SetDetailedTransportStats(block.Tuning.DetailedTransportStats)
+	conf.Imr.Tuning.DetailedTransportStats = block.Tuning.DetailedTransportStats
 	// Diffed against the block just read from the FILE, not conf.Imr: on the
 	// zone-reload path conf.Imr still holds the boot values for everything
 	// except stubs and forwards, so that comparison would compare the boot

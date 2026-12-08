@@ -5,6 +5,7 @@
 package tdns
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -97,6 +98,17 @@ func (zd *ZoneData) planUsable(plan *ParentSyncPlan) error {
 			"zone", zd.ZoneName, "parent", plan.Parent, "found", plan.Summary())
 	}
 	return fmt.Errorf("zone %s: %w (parent %s): %s", zd.ZoneName, ErrNoUsableDsync, plan.Parent, plan.Summary())
+}
+
+// nothingUsable says that a sync sent nothing because the parent offers no
+// scheme this zone can use (planUsable): not a failure, and nothing to
+// retry. An ErrNoUsableDsync inside the walk's error (syncSchemesFailed) is
+// not that. A scheme was tried and failed, and its own error holds the
+// sentinel, for example a BADKEY re-bootstrap's DSYNC lookup. That sync
+// failed, and it is retried like any other.
+func nothingUsable(err error) bool {
+	var tried syncSchemesFailed
+	return errors.Is(err, ErrNoUsableDsync) && !errors.As(err, &tried)
 }
 
 // noteNoUpdateTarget is the SIG(0) bootstrap's warning for a parent that

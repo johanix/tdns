@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Johan Stenstam, johani@johani.org
  *
- * `tdns-ncli config add|update|list`: maintaining the CLI's own list of daemons
+ * `tdns-cli config add|update|list`: maintaining the CLI's own list of daemons
  * (apiservers:) from the daemons' config files.
  */
 package cli
@@ -105,15 +105,15 @@ func newConfigAddCmd() *cobra.Command {
 one apiservers: entry for that daemon to the CLI config. Run it as root on
 the daemon's host: it asks the daemon over its local admin socket.
 
-  tdns-ncli config add /etc/tdns/tdns-auth2.yaml
+  ` + ToolName + ` config add /etc/tdns/tdns-auth2.yaml
 
 The daemon type comes from service.name (or, for tdns-imr, from having an
 imrengine: block and no service: block), and failing that from the file
 name; --role overrides it. An entry's name is the command word that
 reaches it. The first daemon of a type is named after the type ("auth",
-"agent", "imr": tdns-ncli auth ...). Any further one is named after the
+"agent", "imr": ` + ToolName + ` auth ...). Any further one is named after the
 file (tdns-auth2.yaml -> auth2) unless --name says otherwise, reached as
-"tdns-ncli auth2 ...".
+"` + ToolName + ` auth2 ...".
 
 A running daemon takes TLS clients once its access file is there:
 <config dir>/<config name>-access.yaml, or apiserver.access-file. The
@@ -213,7 +213,10 @@ type AddResult struct {
 
 var addableRoles = map[string]bool{"auth": true, "agent": true, "imr": true}
 
-const newCliConfigHeader = "# tdns-ncli configuration.\n# apiservers: lists the daemons (and instances of a daemon) tdns-ncli addresses;\n# `tdns-ncli config add <daemon-config.yaml>` adds to it. An entry's name is\n# the command word that reaches it.\n\n"
+// newCliConfigHeader starts a CLI config that config add creates.
+func newCliConfigHeader() string {
+	return "# " + ToolName + " configuration.\n# apiservers: lists the daemons (and instances of a daemon) " + ToolName + " addresses;\n# `" + ToolName + " config add <daemon-config.yaml>` adds to it. An entry's name is\n# the command word that reaches it.\n\n"
+}
 
 // AddDaemonConfig adds one apiservers: entry for the daemon whose config is
 // o.DaemonConfig to the CLI config (design 2026-11-25 section 4). A running
@@ -283,7 +286,7 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	res.Running = running
 	cert := res.Running && tcpURL != ""
 	if cert {
-		if err := daemonReady(info, list, tcpURL, true, retryAdd(o, o.ClientName)); err != nil {
+		if err := daemonReady(info, list, tcpURL, true, cliFor(o.CliConfig), retryAdd(o, o.ClientName)); err != nil {
 			return nil, err
 		}
 		entry.BaseURL, entry.Pins = tcpURL, list.ServerPins
@@ -359,7 +362,7 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	}
 	res.Entry, res.File = entry, target
 	if !res.Running && tcpURL != "" {
-		res.Update = fmt.Sprintf("%s config update %s --cert", ncliFor(o.CliConfig), shellQuote(entry.Name))
+		res.Update = fmt.Sprintf("%s config update %s --cert", cliFor(o.CliConfig), shellQuote(entry.Name))
 	}
 	if o.DryRun {
 		return res, nil
@@ -411,7 +414,7 @@ func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []
 	// renamed: a second one for it would be one daemon too many.
 	oldNameRefusal := func() error {
 		return fmt.Errorf("the CLI config has an entry with the old name %q:\nrename it first, then run this again:\n%s",
-			oldHolder, commandLines(ncliFor(o.CliConfig)+" config update "+shellQuote(oldHolder)+" --rename "+shellQuote(roleName), 3))
+			oldHolder, commandLines(cliFor(o.CliConfig)+" config update "+shellQuote(oldHolder)+" --rename "+shellQuote(roleName), 3))
 	}
 	asRoleEntry := func() {
 		entry.Name, entry.Role = roleName, role
@@ -419,8 +422,8 @@ func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []
 	}
 	asInstance := func(name string) error {
 		if _, ok := knownInstanceRoles[role]; !ok {
-			return fmt.Errorf("a %s entry already exists, and tdns-ncli has no command tree for a second %s instance yet (it has one for: %s)",
-				roleName, role, knownRoleList())
+			return fmt.Errorf("a %s entry already exists, and %s has no command tree for a second %s instance yet (it has one for: %s)",
+				roleName, ToolName, role, knownRoleList())
 		}
 		entry.Name, entry.Role = name, role
 		return nil
@@ -542,7 +545,7 @@ func knownEntry(o AddOptions, res *AddResult, existing []ApiDetails, info *Daemo
 		if e.ConfigFile == "" && (strings.Contains(flag, "--cert") || strings.Contains(flag, "--repin")) {
 			flag += " --daemon-config " + shellQuote(info.ConfigFile)
 		}
-		res.Update = fmt.Sprintf("%s config update %s %s", ncliFor(o.CliConfig), shellQuote(e.Name), flag)
+		res.Update = fmt.Sprintf("%s config update %s %s", cliFor(o.CliConfig), shellQuote(e.Name), flag)
 		return true, nil
 	}
 	return false, nil
@@ -611,17 +614,21 @@ func askAccess(info *DaemonApi, cmd string) (sock *tdns.ApiClient, list tdns.Acc
 // daemonReady refuses a running daemon whose pins there is no taking: no
 // TCP API, or no certificate served on it. For a certificate (cert) also
 // one with no access file: the refusal names the file, how to create it,
-// and retry, the command to run again then.
-func daemonReady(info *DaemonApi, list tdns.AccessResponse, tcpURL string, cert bool, retry string) error {
+// and retry, the command to run again then. Where the daemon cannot write
+// a file it says where to create it instead, and the reload (tool, the
+// CLI as it is run) that loads it there.
+func daemonReady(info *DaemonApi, list tdns.AccessResponse, tcpURL string, cert bool, tool, retry string) error {
 	switch {
 	case tcpURL == "":
 		return fmt.Errorf("%s lists no apiserver.addresses: the\ndaemon has no TCP API to reach with pins", info.ConfigFile)
+	case cert && list.Missing && list.WriteProblem != "":
+		return fmt.Errorf("%s\n%s", list.WriteProblem, fixThenRetry(list, tool, info.Role, retry))
 	case cert && list.Missing:
 		path := list.File
 		if path == "" {
 			path = info.AccessFile
 		}
-		return accessFileMissing(path, "tdns-"+info.Role, retry)
+		return accessFileMissing(path, "tdns-"+info.Role, list.DaemonOwner, retry)
 	case len(list.ServerPins) == 0:
 		return fmt.Errorf("the daemon serves no certificate on its TCP API (is it\nlistening on %s?), so there is nothing to pin", info.Addresses[0])
 	}
@@ -630,9 +637,16 @@ func daemonReady(info *DaemonApi, list tdns.AccessResponse, tcpURL string, cert 
 
 // accessFileMissing is the refusal for a daemon without its access file:
 // the file, how to create it, and retry, the command to run again then.
-func accessFileMissing(path, daemon, retry string) error {
+// owner is the owner and group the daemon needs on the file to write it,
+// when it is not root (AccessResponse.DaemonOwner): root's touch makes a
+// file of root's.
+func accessFileMissing(path, daemon, owner, retry string) error {
+	create := commandLines("touch "+shellQuote(path), 3)
+	if owner != "" {
+		create += "\n" + commandLines("chown "+shellQuote(owner)+" "+shellQuote(path), 3)
+	}
 	return fmt.Errorf("access file %s is missing, so\n%s takes no TLS clients. Create it (empty is fine):\n%s\nthen run this again:\n%s",
-		path, daemon, commandLines("touch "+shellQuote(path), 3), commandLines(retry, 3))
+		path, daemon, create, commandLines(retry, 3))
 }
 
 // commandLines is cmd as printed for the operator to run, indented by
@@ -727,7 +741,7 @@ func enrolledAs(inForce []tdns.ApiAccessStatusClient, pin string) *tdns.ApiAcces
 // retryAdd is o's config add, enrolling as client (if set), as the command
 // line to run it again: a refusal gives it to copy.
 func retryAdd(o AddOptions, client string) string {
-	c := ncliFor(o.CliConfig) + " config add"
+	c := cliFor(o.CliConfig) + " config add"
 	if o.Role != "" {
 		c += " --role " + shellQuote(o.Role)
 	}
@@ -757,16 +771,25 @@ func retryAdd(o AddOptions, client string) string {
 // enables a disabled client; cfg is the CLI config the printed commands name.
 func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retry string, entry *ApiDetails, steps *[]string, list tdns.AccessResponse, info *DaemonApi) error {
 	certPath, keyPath := clientCertPaths(cc)
+	// A daemon that cannot write its access file cannot enrol a pin: say
+	// so before a pair is made for it, unless the pair is in already.
+	if list.WriteProblem != "" && !pairEnrolled(certPath, list.Clients) {
+		return fmt.Errorf("%s\n%s", list.WriteProblem, fixThenRetry(list, cliFor(cfg), info.Role, retry))
+	}
 	pin, made, err := ensureClientCert(certPath, keyPath, client)
 	if err != nil {
 		return err
 	}
+	// What a refusal below leaves: the CLI config is not written, and a
+	// pair this run made is kept for the next run.
+	notWritten := "Nothing was written."
 	if made {
+		notWritten = "The CLI config was not written. Your new client\ncertificate " + certPath + " is kept,\nand the next run uses it."
 		*steps = append(*steps, "Made your client certificate "+certPath)
 	}
 	if c := enrolledAs(list.Clients, pin); c != nil {
 		if c.Disabled {
-			enable := ncliFor(cfg) + " " + info.Role + " client enable " + shellQuote(c.Name) + " --daemon-config " + shellQuote(info.ConfigFile)
+			enable := cliFor(cfg) + " " + info.Role + " client enable " + shellQuote(c.Name) + " --daemon-config " + shellQuote(info.ConfigFile)
 			return fmt.Errorf("your client certificate is in the daemon's access file as %q,\nbut disabled; nothing was written. Enable it, then run this again:\n%s\n%s",
 				c.Name, commandLines(enable, 3), commandLines(retry, 3))
 		}
@@ -780,15 +803,15 @@ func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retr
 		return nil
 	}
 	ans, err := accessOver(sock, tdns.AccessPost{Command: "add", Name: client, Pin: pin,
-		Role: "read-write", Comment: "tdns-ncli " + cmd})
+		Role: "read-write", Comment: ToolName + " " + cmd})
 	switch {
 	case err != nil:
 		// The daemon may have added it and lost the answer.
-		return fmt.Errorf("%v\nNo answer that the daemon added your pin; nothing was\nwritten. Run it again, which reuses a pin added:\n%s", err, commandLines(retry, 3))
+		return fmt.Errorf("%v\nNo answer that the daemon added your pin. %s\nRun it again, which reuses a pin added:\n%s", err, notWritten, commandLines(retry, 3))
 	case ans.Error:
 		// A refusal, or a pin written to the access file but not loaded
 		// (the next run finds it there and reuses it).
-		return fmt.Errorf("the daemon did not add your client certificate; nothing was written:\n%s\nOnce that is fixed, run this again:\n%s", ans.ErrorMsg, commandLines(retry, 3))
+		return fmt.Errorf("the daemon did not add your client certificate:\n%s\n%s\nOnce that is fixed, run this again:\n%s", ans.ErrorMsg, notWritten, commandLines(retry, 3))
 	}
 	said := "The daemon: " + strings.ReplaceAll(ans.Msg, "\n", "\n   ")
 	*steps = append(*steps, said)
@@ -799,10 +822,26 @@ func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retr
 	if err != nil {
 		// What the daemon said stays: a pin there already but disabled is
 		// refused over TCP, and only its answer says to enable it.
-		return fmt.Errorf("%s\nbut a request over TCP to\n%s failed: %v\nNothing was written. The pin stays enrolled: once that is\nfixed, run this again, which reuses it:\n%s", said, entry.BaseURL, err, commandLines(retry, 3))
+		return fmt.Errorf("%s\nbut a request over TCP to\n%s failed: %v\n%s The pin stays enrolled: once that is\nfixed, run this again, which reuses it:\n%s", said, entry.BaseURL, err, notWritten, commandLines(retry, 3))
 	}
 	*steps = append(*steps, ok)
 	return nil
+}
+
+// pairEnrolled says whether the client certificate at certPath is an
+// enabled client in clients already, so enrolling it needs no write. A
+// certificate that is not there, or does not read, is not.
+func pairEnrolled(certPath string, clients []tdns.ApiAccessStatusClient) bool {
+	data, err := os.ReadFile(certPath)
+	if err != nil {
+		return false
+	}
+	pin, err := pemCertPin(data)
+	if err != nil {
+		return false
+	}
+	c := enrolledAs(clients, pin)
+	return c != nil && !c.Disabled
 }
 
 // samePair refuses the write when the CLI config cfg, as it will be once
@@ -927,7 +966,7 @@ func renderAdd(o AddOptions, target string, existing []ApiDetails, entry ApiDeta
 		return nil, err
 	}
 	if created {
-		out = append([]byte(newCliConfigHeader), out...)
+		out = append([]byte(newCliConfigHeader()), out...)
 	}
 	want := append(append([]ApiDetails(nil), existing...), entry)
 	if err := loadsAs(o.CliConfig, target, out, want); err != nil {
@@ -1035,22 +1074,21 @@ func MissingCliConfig(cmd *cobra.Command, cfg string) string {
 // config the caller found missing: with --config when cfg is not the default,
 // so that following the advice creates the file that was missing.
 func ConfigAddHint(cfg string) string {
-	return ncliFor(cfg) + " config add"
+	return cliFor(cfg) + " config add"
 }
 
-// ncliFor is "tdns-ncli", with --config cfg when cfg is not the file
-// tdns-ncli reads without it: the start of any command line printed as
-// advice, so that it reads the CLI config the command that printed it read.
-// The tool running may be another (tdns-cli, tdns-debug), whose own default
-// tdns-ncli does not read (#1205); "" is the running tool's default.
-func ncliFor(cfg string) string {
+// cliFor is ToolName, with --config cfg when cfg is not the file ToolName
+// reads without it: the start of any command line printed as advice, so
+// that it reads the CLI config the command that printed it read (#1205).
+// "" is the running tool's default.
+func cliFor(cfg string) string {
 	if cfg == "" {
 		cfg = DefaultCliConfigFile
 	}
-	if cfg == tdns.DefaultNcliCfgFile {
-		return "tdns-ncli"
+	if cfg == DefaultCliConfigFile {
+		return ToolName
 	}
-	return "tdns-ncli --config " + shellQuote(cfg)
+	return ToolName + " --config " + shellQuote(cfg)
 }
 
 // reShellSafe matches a word a POSIX shell takes as it stands: no expansion,
@@ -1072,7 +1110,7 @@ func shellQuote(s string) string {
 // What the operator must know stays: a certificate made, the notes, and
 // what a stopped daemon still needs.
 func printAddResult(w io.Writer, r *AddResult, dryRun bool, cfg string) {
-	verify := ncliFor(cfg) + " " + commandWord(r.Entry) + " ping"
+	verify := cliFor(cfg) + " " + commandWord(r.Entry) + " ping"
 	switch {
 	case r.AlreadyKnown != "":
 		fmt.Fprintf(w, "Already known as %q; nothing written.\n", r.AlreadyKnown)
@@ -1180,7 +1218,7 @@ func newConfigListCmd() *cobra.Command {
 		Short: "List the daemons and instances in the CLI config",
 		Long: `Lists every apiservers: entry of the CLI config: its name, the command word
 that reaches it, what kind of entry it is, its API address, the daemon config it
-refers to, and whether tdns-ncli can use it. An entry that is ignored says why.
+refers to, and whether ` + ToolName + ` can use it. An entry that is ignored says why.
 
 With --check each API is also pinged, and the exit status is non-zero if any
 of them does not answer.`,
@@ -1463,7 +1501,7 @@ func samePinWarning(cfg string, names []string, es []ApiDetails, pin string) str
 	own, _ := tdns.ApiCertPaths(second.ConfigFile)
 	msg := fmt.Sprintf("%s use the same API certificate (%s): the CLI cannot tell them apart, so a command meant for one is accepted by the other. To give %s its own, remove certfile: and keyfile: under apiserver: in %s and restart it (at start it writes %s). Then run:",
 		who, cert, second.Name, second.ConfigFile, own)
-	return warningText(msg) + "\n" + commandLines(ncliFor(cfg)+" config update "+shellQuote(second.Name)+" --repin", 3)
+	return warningText(msg) + "\n" + commandLines(cliFor(cfg)+" config update "+shellQuote(second.Name)+" --repin", 3)
 }
 
 // warningText is msg wrapped in lines of at most 72, the first of them with

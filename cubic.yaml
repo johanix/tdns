@@ -20,11 +20,6 @@ reviews:
       - "**/testdata/**"
       - "**/fixtures/**"
       - "**/vendor/**"
-      # The v1 tree (cmd/, tdns/), music/ and obe/ are frozen
-      - "cmd/**"
-      - "tdns/**"
-      - "music/**"
-      - "obe/**"
 
 # Keep the PR descriptions we write
 pr_descriptions:

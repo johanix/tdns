@@ -142,27 +142,39 @@ func (conf *Config) LoadTsigKeys() error {
 	return conf.loadTsigKeysFromYAML()
 }
 
-func (conf *Config) loadTsigKeysFromYAML() error {
-	entries, firstErr := collectValidConfigTsigKeys(conf.Keys.Tsig)
-	store := NewTsigKeyStore()
-	for _, t := range entries {
-		store.Add(t)
+// ensureTsigKeyStore returns conf's TSIG store, creating it the first time.
+// The store is ONE object for the life of the process: a load or a reload
+// replaces what is in it (ReplaceAll, under the store's own lock) and never the
+// pointer to it. That is what lets a reader that must not wait for confMu, the
+// refresh engine's first load of a secondary (DoTransfer, #1149), read the
+// pointer without it: a reload holds confMu while it waits for that goroutine.
+//
+// Every load runs it first, so the pointer is set by the load at startup, before
+// any engine runs, whether or not that load then succeeds.
+func (conf *Config) ensureTsigKeyStore() *TsigKeyStore {
+	if conf.Internal.TsigKeyStore == nil {
+		conf.Internal.TsigKeyStore = NewTsigKeyStore()
 	}
-	conf.Internal.TsigKeyStore = store
+	return conf.Internal.TsigKeyStore
+}
+
+func (conf *Config) loadTsigKeysFromYAML() error {
+	store := conf.ensureTsigKeyStore()
+	entries, firstErr := collectValidConfigTsigKeys(conf.Keys.Tsig)
+	store.ReplaceAll(entries)
 	return firstErr
 }
 
 func (conf *Config) loadTsigKeysFromDB() error {
+	store := conf.ensureTsigKeyStore()
 	kdb := conf.Internal.KeyDB
 	entries, firstErr := collectValidConfigTsigKeys(conf.Keys.Tsig)
 	if err := kdb.SyncConfigTsigKeys(entries); err != nil {
 		return err
 	}
-	store := NewTsigKeyStore()
 	if err := kdb.LoadTsigKeystoreInto(store); err != nil {
 		return err
 	}
-	conf.Internal.TsigKeyStore = store
 	return firstErr
 }
 
@@ -180,10 +192,7 @@ func (conf *Config) reconcileAndRefreshTsigKeys(opts TsigReconcileOptions) (Tsig
 	if err != nil {
 		return result, err
 	}
-	if conf.Internal.TsigKeyStore == nil {
-		conf.Internal.TsigKeyStore = NewTsigKeyStore()
-	}
-	if err := ApplyTsigCacheDelta(conf.Internal.TsigKeyStore, kdb, result.TsigCacheDelta); err != nil {
+	if err := ApplyTsigCacheDelta(conf.ensureTsigKeyStore(), kdb, result.TsigCacheDelta); err != nil {
 		return result, err
 	}
 	return result, firstErr

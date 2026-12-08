@@ -234,6 +234,9 @@ func TestAFailedStoredChangeIsRetriedAsACompare(t *testing.T) {
 	}{
 		{"the parent refused", nil, errors.New("the parent answered SERVFAIL"), 1},
 		{"the parent was not found", errors.New("no parent"), nil, 0},
+		// a scheme's own ErrNoUsableDsync is a failed send, not a plan with
+		// nothing usable (CodeRabbit on a3c17a8d)
+		{"a scheme failed with an ErrNoUsableDsync of its own", nil, schemeFailedNoUsableDsync(t, zd.ZoneName), 1},
 	} {
 		sent, out := run(c.resolveErr, c.syncErr)
 		if sent != c.sent || len(out) != 1 {
@@ -392,15 +395,17 @@ func TestAnExplicitSyncClearsTheMarkOnlyWhenTheParentHoldsItAll(t *testing.T) {
 		{"in step while a rollover owns the DS", true, rollingInStep, "", nil, true, false},
 		{"sent by UPDATE while a rollover owns the DS", true, rolling, "UPDATE", nil, true, false},
 		{"a send that failed", false, differs, "", errors.New("refused"), true, true},
+		// not answered as nothing sent (CodeRabbit on a3c17a8d)
+		{"a scheme failed with an ErrNoUsableDsync of its own", false, differs, "", schemeFailedNoUsableDsync(t, zd.ZoneName), true, true},
 	} {
 		zd.delegationOutOfStep.Store(c.before)
 		sent := false
 		run := func() DelegationSyncStatus {
 			return zd.runExplicitSyncWith(
 				func() (DelegationSyncStatus, error) { return c.analysis, nil },
-				func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
+				func(DelegationSyncStatus) syncAttempt {
 					sent = true
-					return "sent", dns.RcodeSuccess, UpdateResult{}, c.scheme, c.sendErr
+					return syncAttempt{msg: "sent", rcode: dns.RcodeSuccess, scheme: c.scheme, err: c.sendErr}
 				})
 		}
 		look := DelegationSyncRequest{Command: "EXPLICIT-SYNC-DELEGATION", ZoneName: zd.ZoneName, ZoneData: zd}
@@ -432,8 +437,8 @@ func TestAnExplicitSyncClearsTheMarkOnlyWhenTheParentHoldsItAll(t *testing.T) {
 	done := handleExplicitSyncWith(context.Background(), nil, q, asked, func() DelegationSyncStatus {
 		return zd.runExplicitSyncWith(
 			func() (DelegationSyncStatus, error) { return differs, nil },
-			func(DelegationSyncStatus) (string, uint8, UpdateResult, string, error) {
-				return "", dns.RcodeServerFailure, UpdateResult{}, "", errors.New("refused")
+			func(DelegationSyncStatus) syncAttempt {
+				return syncAttempt{rcode: dns.RcodeServerFailure, err: errors.New("refused")}
 			})
 	})
 	if done != nil {

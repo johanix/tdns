@@ -7,6 +7,10 @@ on main. Step 2, the local socket, is #1165, stacked on the tdns-ncli PRs #1159,
 #1165; step 4, tdns-ncli's side, is stacked on #1167. Section 9 lists what
 implementing changed or settled.
 
+**2026-12-07:** tdns-ncli is now tdns-cli (#1279), and root's default client
+pair is `/etc/tdns/certs/client.crt` and `client.key` (#1278). The text below
+keeps the names of its time.
+
 Scope: the management API of every daemon that builds its router with
 `SetupAPIRouter` (tdns-auth, tdns-agent, ...) or `SetupSimpleAPIRouter`
 (tdns-imr, ...), and the tools that call it (tdns-ncli first; tdns-cli keeps
@@ -259,6 +263,8 @@ it; a top-level `client:` block can name other files. `tdns-ncli client init`
 creates the pair if it is absent and never overwrites one. Root on a daemon host
 does not need one (it uses the socket); the key is for people on their own
 machines.
+(Revised 2026-12-08, #1278: root's default pair is now
+`/etc/tdns/certs/client.crt` and `client.key`, named after no tool.)
 
 **The access policy of the network API** is one file, named by one line in the
 daemon config. Unset, the network API behaves exactly as it does today.

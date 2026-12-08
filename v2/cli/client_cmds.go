@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Johan Stenstam, johani@johani.org
  *
- * tdns-ncli's side of the management API's access control: the operator's own
+ * tdns-cli's side of the management API's access control: the operator's own
  * client certificate (client init), and the daemon's access file (<daemon>
  * client add|list|disable|enable|set-role|keyauth), which the daemon writes
  * when asked over its local socket (/access). Design:
@@ -36,6 +36,14 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 )
 
+// rootClientCert and rootClientKey are root's client certificate pair. The
+// host's pair, not a tool's: named after no binary, so that renaming the CLI
+// moves no certificate. The same file names as every other user's.
+const (
+	rootClientCert = "/etc/tdns/certs/client.crt"
+	rootClientKey  = "/etc/tdns/certs/client.key"
+)
+
 // DefaultClientCertPaths is where the operator's certificate lives when the
 // CLI config's client: block does not say: per user, so the key is a person's,
 // except for root, whose key is kept in /etc/tdns/certs where it can be
@@ -43,8 +51,13 @@ import (
 // directory, where certificates and keys are looked for, never loose next to
 // the configs.
 func DefaultClientCertPaths() (cert, key string) {
-	if os.Geteuid() == 0 {
-		return "/etc/tdns/certs/tdns-ncli-client.crt", "/etc/tdns/certs/tdns-ncli-client.key"
+	return defaultClientCertPaths(os.Geteuid())
+}
+
+// defaultClientCertPaths is DefaultClientCertPaths for the user euid.
+func defaultClientCertPaths(euid int) (cert, key string) {
+	if euid == 0 {
+		return rootClientCert, rootClientKey
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -77,7 +90,7 @@ func loadClientCert(cc CliClientConf) (*tls.Certificate, error) {
 
 // ---------------------------------------------------------------- client init
 
-// NewClientTopCmd is tdns-ncli's top-level `client`: the operator's own key.
+// NewClientTopCmd is tdns-cli's top-level `client`: the operator's own key.
 func NewClientTopCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "client",
@@ -94,7 +107,7 @@ func newClientInitCmd() *cobra.Command {
 		Short: "Create your client certificate (once) and print its pin",
 		Long: `Create the key pair a daemon knows you by: a self-signed certificate (ECDSA
 P-256) and its key (mode 0600). The default location is ~/.config/tdns/certs/
-(for root: /etc/tdns/certs/tdns-ncli-client.crt and .key). An existing pair is never
+(for root: ` + rootClientCert + ` and .key). An existing pair is never
 overwritten; its pin is printed again.
 
 The pin is public. Give it to whoever runs the daemon (or run the printed line
@@ -125,7 +138,7 @@ address and pins. It enrols this host's pair, so not from another host.`,
 			}
 			fmt.Printf("\nPin: %s\n\n", pin)
 			fmt.Printf("To let a daemon know you, run on its host (as root):\n\n")
-			fmt.Printf("   tdns-ncli <daemon> client add %s --pin %s --role read-write\n\n", name, pin)
+			fmt.Printf("   %s <daemon> client add %s --pin %s --role read-write\n\n", ToolName, name, pin)
 			// The client, and config update --cert, use the default pair
 			// unless client: names another. So a pair made elsewhere is
 			// named first: config update would enrol the default pair (and
@@ -133,7 +146,7 @@ address and pins. It enrols this host's pair, so not from another host.`,
 			if certPath != defCert || keyPath != defKey {
 				fmt.Printf("The pair is not in the default place, so name it first, at\nthe top level of the CLI config:\n\n   client:\n      cert: %s\n      key:  %s\n\n", yamlScalar(certPath), yamlScalar(keyPath))
 			}
-			fmt.Printf("If this is the daemon's host, this does that and gives the\nentry the daemon's address and pins:\n\n   tdns-ncli config update <entry> --cert\n")
+			fmt.Printf("If this is the daemon's host, this does that and gives the\nentry the daemon's address and pins:\n\n   %s config update <entry> --cert\n", ToolName)
 		},
 	}
 	c.Flags().StringVar(&certPath, "cert", "", "certificate file (default: see above)")
@@ -414,7 +427,7 @@ func accessOver(c *tdns.ApiClient, post tdns.AccessPost) (tdns.AccessResponse, e
 	case errors.As(err, &nerr) && nerr.Timeout(): // headers sent or not
 		return resp, fmt.Errorf("the daemon did not answer on its local socket\n%s within %v", c.Socket, accessTimeout)
 	case status == http.StatusNotFound:
-		return resp, errors.New("the daemon has no /access route: is it older than tdns-ncli?")
+		return resp, errors.New("the daemon has no /access route: it is older than\nthe client commands; update the daemon")
 	case err != nil:
 		return resp, socketError(c.Socket, err)
 	}
@@ -432,6 +445,8 @@ func runAccess(role, daemonCfg string, post tdns.AccessPost) error {
 	switch {
 	case err != nil:
 		return err
+	case resp.Error && resp.WriteProblem != "":
+		return fmt.Errorf("%s\n%s", resp.ErrorMsg, fixThenRetry(resp, cliForThisRun(), role, thisCommandLine()))
 	case resp.Error && resp.Missing:
 		return fmt.Errorf("%s\nthen run this again:\n%s", resp.ErrorMsg, commandLines(thisCommandLine(), 3))
 	case resp.Error:
@@ -439,13 +454,29 @@ func runAccess(role, daemonCfg string, post tdns.AccessPost) error {
 	}
 	if post.Command == "list" {
 		printAccessList(resp)
-		return nil
+	} else {
+		fmt.Println(resp.Msg)
+		if resp.Rendered != "" {
+			fmt.Printf("\n%s", resp.Rendered)
+		}
 	}
-	fmt.Println(resp.Msg)
-	if resp.Rendered != "" {
-		fmt.Printf("\n%s", resp.Rendered)
+	// A list, a dry run or a change already made writes nothing: what
+	// would refuse a write is said all the same.
+	if resp.WriteProblem != "" {
+		fmt.Printf("\n%s\n", resp.WriteProblem)
 	}
 	return nil
+}
+
+// fixThenRetry ends a refusal for an access file the daemon cannot write
+// (resp.WriteProblem): the config reload, when the fix names a new file in
+// the daemon's config, then retry, the command to run again.
+func fixThenRetry(resp tdns.AccessResponse, tool, role, retry string) string {
+	if !resp.WriteReload || resp.ConfigFile == "" {
+		return "then run this again:\n" + commandLines(retry, 3)
+	}
+	reload := tool + " " + role + " config reload --daemon-config " + shellQuote(resp.ConfigFile)
+	return "then reload the daemon's config and run this again:\n" + commandLines(reload, 3) + "\n" + commandLines(retry, 3)
 }
 
 // printAccessList prints what the daemon runs: the verdict, the access file,
@@ -529,7 +560,7 @@ Roles are read-only and read-write. Admin is the local socket's alone.`, role),
 					fatalf("%s %v", certFile, err)
 				}
 			case p == "":
-				fatalf("give the client's pin (--pin) or its certificate (--cert),\nnever its private key. Its pin is what\n   tdns-ncli client init\nprints on the client's host")
+				fatalf("give the client's pin (--pin) or its certificate (--cert),\nnever its private key. Its pin is what\n   %s client init\nprints on the client's host", ToolName)
 			}
 			if roleName == "" {
 				fatalf("--role read-only|read-write is required:\n%s", commandLines(thisCommandLine()+" --role read-write", 3))
@@ -540,7 +571,7 @@ Roles are read-only and read-write. Admin is the local socket's alone.`, role),
 			send(tdns.AccessPost{Command: "add", Name: args[0], Pin: p, Role: roleName, Comment: comment})
 		},
 	}
-	add.Flags().StringVar(&pin, "pin", "", "the SPKI pin of the client's certificate (tdns-ncli client init prints it)")
+	add.Flags().StringVar(&pin, "pin", "", "the SPKI pin of the client's certificate ("+ToolName+" client init prints it)")
 	add.Flags().StringVar(&certFile, "cert", "", "the client's certificate (public); its pin is computed")
 	add.Flags().StringVar(&roleName, "role", "", "read-only or read-write")
 	add.Flags().StringVar(&comment, "comment", "", "a note kept with the entry")

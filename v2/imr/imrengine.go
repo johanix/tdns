@@ -41,6 +41,9 @@ type Imr struct {
 	// work items read backoff / address-family / discovery /
 	// query-budget knobs from here.
 	Tuning TuningConf
+	// detailedTransportStats is Tuning.DetailedTransportStats as it stands:
+	// set at New and by a reload, which leaves Tuning as it was at start.
+	detailedTransportStats atomic.Bool
 	// FamilyTracker deprioritizes v4 or v6 tuples when the local host
 	// appears to have lost connectivity over that family. Sourced from
 	// Tuning.AddressFamily; see W8.
@@ -426,6 +429,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 		lookupLogger:    opts.LookupLogger,
 	}
 	imr.FamilyTracker.Logger = rrcache.Logger
+	imr.detailedTransportStats.Store(ic.Tuning.DetailedTransportStats)
 	imr.attachCacheHooks()
 
 	if ic.Logging.Enabled {

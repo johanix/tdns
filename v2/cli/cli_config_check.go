@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Johan Stenstam, johani@johani.org
  *
- * `tdns-ncli config check`: whether every apiservers: entry of the CLI
+ * `tdns-cli config check`: whether every apiservers: entry of the CLI
  * config can be used, and the command that fixes each one that cannot.
  */
 package cli

@@ -2,7 +2,7 @@
  * Copyright (c) Johan Stenstam, johani@johani.org
  *
  * Reading a DAEMON's config to learn how to reach its management API, for
- * `tdns-ncli config add`.
+ * `tdns-cli config add`.
  */
 package cli
 
@@ -213,7 +213,7 @@ func readDaemonConfig(abs string) (*viper.Viper, error) {
 //  3. The file name (tdns-auth2.yaml, sec-tdns-auth.yaml).
 //
 // Words are matched whole, so TDNS-MPAGENT is not an agent. A tdns-mp daemon
-// is refused outright: tdns-ncli drives the tdns daemons only, and a wrong
+// is refused outright: tdns-cli drives the tdns daemons only, and a wrong
 // guess here would file an mp daemon's API under the wrong command tree. That
 // covers the glued names (TDNS-MPAGENT, the samples' form) and the word "mp"
 // on its own, because the split on hyphens turns TDNS-MP-AGENT and
@@ -231,7 +231,7 @@ func readDaemonConfig(abs string) (*viper.Viper, error) {
 func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path string) (role, warning string, err error) {
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	refuse := func(w string) (string, string, error) {
-		return "", "", fmt.Errorf("%s looks like a tdns-mp daemon (%q); tdns-ncli drives the tdns daemons (auth, agent, imr) only -- use --role to override", path, w)
+		return "", "", fmt.Errorf("%s looks like a tdns-mp daemon (%q); %s drives the tdns daemons (auth, agent, imr) only -- use --role to override", path, w, ToolName)
 	}
 
 	if w := mpWord(serviceName); w != "" {

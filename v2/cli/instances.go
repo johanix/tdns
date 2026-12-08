@@ -20,21 +20,57 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 )
 
-// DefaultCliConfigFile is the CLI config read when --config is not given.
-//
-// A variable rather than the tdns.DefaultCliCfgFile constant because two
-// binaries share this package and read two different files: tdns-cli reads
-// /etc/tdns/tdns-cli.yaml (this initial value, so it behaves exactly as it
-// always did) and tdns-ncli sets it to its own /etc/tdns/tdns-ncli.yaml in its
-// own init(), before anything here reads it.
+// DefaultCliConfigFile is the CLI config read when --config is not given:
+// tdns-cli's (and tdns-oldcli's and tdns-debug's), /etc/tdns/tdns-cli.yaml.
+// A variable so that another CLI built on this package can name its own,
+// set in its root's init() before anything here reads it.
 var DefaultCliConfigFile = tdns.DefaultCliCfgFile
+
+// ToolName is the CLI binary's name as the advice the shared commands print
+// spells it: every command line printed for the operator to run starts with
+// it. One name, so that renaming the binary renames its advice. Not the
+// client certificate's path (DefaultClientCertPaths): root's pair belongs to
+// the host, whatever the tool is called.
+var ToolName = "tdns-cli"
 
 // knownInstanceRoles are the roles an apiservers entry may ask to be wired as:
 // the ones with a NewXxxTree factory (auth and agent here; imr registers itself
-// from imr_tree.go).
+// from imr_tree.go, and a downstream CLI adds its own with
+// RegisterInstanceRole).
 var knownInstanceRoles = map[string]func(use, role string) *cobra.Command{
 	"auth":  NewAuthTree,
 	"agent": NewAgentTree,
+}
+
+// RegisterInstanceRole lets an apiservers entry with role: role and a name of
+// its own be wired as an instance (WireInstanceTrees), with a command tree
+// that newTree builds. It is the hook a downstream CLI uses to wire the
+// instances of its own daemons with this package's code rather than a copy of
+// it: tdns-mpcli registers signer, combiner, agent and auditor with its own
+// tree factories, and its root then calls InitDefaultHelpCmd and
+// InitDefaultCompletionCmd, WireInstanceTrees before Execute, and
+// InitApiClients after the config load, as tdns-ncli's root does.
+//
+// newTree builds the tree for one instance. use is the command word and role
+// the key GetApiClient resolves to the instance's client; WireInstanceTrees
+// passes the entry's name for both. Each call must return a new tree, tagged
+// with role at its root (TagRole), that shares no command with any other
+// tree.
+//
+// This decides only which roles may have instances, and how their trees are
+// built. The role's own entry, the one named after the role and reached
+// through the role's own tree, is registered with RegisterRole, not here.
+//
+// A later call for the same role replaces the earlier factory, as with
+// RegisterRole, so a downstream package can put its own tree in place of an
+// upstream one (tdns-mp's agent for tdns's). As RegisterRole, call it only
+// from init() or before Execute. An empty role or a nil newTree is a
+// programming error, and panics.
+func RegisterInstanceRole(role string, newTree func(use, role string) *cobra.Command) {
+	if role == "" || newTree == nil {
+		panic(fmt.Sprintf("RegisterInstanceRole(%q): needs a role and a tree factory", role))
+	}
+	knownInstanceRoles[role] = newTree
 }
 
 // ConfigPathFromArgs finds the config file the user asked for, WITHOUT running
@@ -49,16 +85,34 @@ var knownInstanceRoles = map[string]func(use, role string) *cobra.Command{
 // back to the default path. The authoritative parse still happens later in the
 // normal config load, which reports errors properly; getting this wrong costs
 // the instance subcommands, not correctness of anything else.
+//
+// It does agree with pflag on which file is meant: a repeated --config means
+// the LAST one, "--config x" consumes x whatever it looks like, and nothing
+// after a bare "--" is a flag. Otherwise the early scan would wire the
+// instances of one file while the command loads another.
+//
+// And it agrees with the root's cliConfigPath on what an empty value means:
+// a last --config that is empty ("--config=" or --config "") is the
+// default file, not no file.
 func ConfigPathFromArgs(args []string) string {
-	for i, a := range args {
-		if strings.HasPrefix(a, "--config=") {
-			return strings.TrimPrefix(a, "--config=")
-		}
-		if a == "--config" && i+1 < len(args) {
-			return args[i+1]
+	path := ""
+scan:
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			break scan
+		case strings.HasPrefix(a, "--config="):
+			path = strings.TrimPrefix(a, "--config=")
+		case a == "--config" && i+1 < len(args):
+			i++
+			path = args[i]
 		}
 	}
-	return DefaultCliConfigFile
+	if path == "" {
+		return DefaultCliConfigFile
+	}
+	return path
 }
 
 // EarlyApiServers reads just the apiservers: block from the CLI config.
@@ -354,7 +408,7 @@ func WireInstanceTrees(root *cobra.Command, entries []ApiDetails) []string {
 			// The command, for the CLI config this run reads (its root
 			// read --config the same way, to wire the trees at all).
 			warnings = append(warnings, fmt.Sprintf("apiservers entry %q is the old name of the %s\nentry, and is ignored. Rename it:\n%s",
-				v.Entry.Name, v.Rename, commandLines(ncliFor(ConfigPathFromArgs(os.Args[1:]))+" config update "+shellQuote(v.Entry.Name)+" --rename "+shellQuote(v.Rename), 3)))
+				v.Entry.Name, v.Rename, commandLines(cliFor(ConfigPathFromArgs(os.Args[1:]))+" config update "+shellQuote(v.Entry.Name)+" --rename "+shellQuote(v.Rename), 3)))
 			continue
 		}
 		if !v.Wire {
@@ -383,7 +437,7 @@ var wiredInstances = map[string]ApiDetails{}
 //
 // tdns.Globals.ApiClients is keyed by entry name, so a client built for an
 // instance the wiring refused can replace the one the name already stands
-// for (`tdns-ncli auth ...` then reaching the instance's daemon), or stand in
+// for (`tdns-cli auth ...` then reaching the instance's daemon), or stand in
 // for the entry the wiring did accept under that name (two auth2 entries,
 // the first refused and the second wired). Only the wiring knows all of its
 // decisions (a command collision needs the command tree), so this takes them

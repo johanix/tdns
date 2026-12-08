@@ -4,9 +4,11 @@
 package tdns
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -327,9 +329,16 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 	}
 }
 
+// APItruststore is APItruststoreWith(context.Background()), kept for the
+// callers that have no daemon context to give it (tdns-mp's agent routes).
 func (kdb *KeyDB) APItruststore() func(w http.ResponseWriter, r *http.Request) {
+	return kdb.APItruststoreWith(context.Background())
+}
 
-	// kdb := conf.Internal.KeyDB
+// APItruststoreWith is the /truststore handler. ctx is the daemon's: a
+// "revalidate" starts a child key verification that runs under it, not under
+// the request, which ends before a verification that retries.
+func (kdb *KeyDB) APItruststoreWith(ctx context.Context) func(w http.ResponseWriter, r *http.Request) {
 
 	return func(w http.ResponseWriter, r *http.Request) {
 
@@ -411,6 +420,26 @@ func (kdb *KeyDB) APItruststore() func(w http.ResponseWriter, r *http.Request) {
 			if tp.SubCommand == "delete" {
 				tp.Src = ""
 			}
+			// revalidate (#1172) ends the transaction itself: the row is
+			// committed before the verification it starts writes it again.
+			if tp.SubCommand == "revalidate" {
+				keyid, kerr := truststoreKeyid(tp.Keyid)
+				if kerr != nil {
+					// Not narrowed to some other key's tag: 65537 is not key 1.
+					tx.Rollback()
+					tx = nil
+					err = kerr
+					resp = &TruststoreResponse{Time: time.Now(), Error: true, ErrorMsg: kerr.Error()}
+					lgApi.Warn("truststore revalidate refused", "zone", tp.Keyname, "keyid", tp.Keyid, "err", err)
+					return
+				}
+				resp, err = kdb.revalidateChildKey(tx, tp.Keyname, keyid, kdb.triggerFor(ctx), revalidateWait)
+				tx = nil
+				if err != nil {
+					lgApi.Warn("truststore revalidate refused", "zone", tp.Keyname, "keyid", tp.Keyid, "err", err)
+				}
+				return
+			}
 			resp, err = kdb.Sig0TrustMgmt(tx, tp)
 			if err != nil {
 				lgApi.Error("Sig0TrustMgmt failed", "err", err)
@@ -470,6 +499,9 @@ func APIcommand(conf *Config, rtr *mux.Router) func(w http.ResponseWriter, r *ht
 			// var done struct{}
 			resp.Status = "stopping"
 			resp.Msg = fmt.Sprintf("%s: Daemon was happy, but now winding down", Globals.App.Name)
+			// So that daemon stop and restart can wait for this process
+			// to exit, not a fixed time.
+			resp.Pid = os.Getpid()
 
 			go func() {
 				// Allow the HTTP response to be sent before triggering shutdown
@@ -605,7 +637,7 @@ func APIconfig(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 
 		case "identity":
 			// Which daemon this is: the ConfigFile every reply carries, and
-			// nothing else to compute. tdns-ncli asks before it uses a local
+			// nothing else to compute. tdns-cli asks before it uses a local
 			// admin socket, which another daemon could hold.
 			resp.Msg = Globals.App.Name
 

@@ -17,7 +17,6 @@ package tdns
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 )
@@ -42,7 +41,7 @@ func childDelegationSyncPredicate(app AppType, opts map[ZoneOption]bool) bool {
 func (zd *ZoneData) childDelegationSyncEnabled() bool {
 	zd.mu.Lock()
 	defer zd.mu.Unlock()
-	return childDelegationSyncPredicate(Globals.App.Type, zd.Options)
+	return childDelegationSyncPredicate(Globals.App.Type, zd.OptionsSnapshot())
 }
 
 type delegationChangeMode int
@@ -61,9 +60,9 @@ func (zd *ZoneData) delegationChangeModeOf() delegationChangeMode {
 	zd.mu.Lock()
 	defer zd.mu.Unlock()
 	switch {
-	case zd.Options[OptParentSyncProxy]:
+	case zd.Option(OptParentSyncProxy):
 		return delegationChangeProxy
-	case childDelegationSyncPredicate(Globals.App.Type, zd.Options):
+	case childDelegationSyncPredicate(Globals.App.Type, zd.OptionsSnapshot()):
 		return delegationChangeChild
 	}
 	return delegationChangeNone
@@ -292,7 +291,7 @@ func handleRefreshSyncDelegationWith(ctx context.Context, ready *ImrReadiness, d
 		"a_removes", len(dss.ARemoves), "a_adds", len(dss.AAdds),
 		"aaaa_removes", len(dss.AAAARemoves), "aaaa_adds", len(dss.AAAAAdds))
 	msg, rcode, _, scheme, err := steps.sync(dss)
-	if errors.Is(err, ErrNoUsableDsync) {
+	if nothingUsable(err) {
 		// The parent offers nothing to send it through: not a failure, and
 		// nothing to retry (planUsable warned once). The next NS or glue
 		// change, or a reload, looks again. The parent lacks the difference

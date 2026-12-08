@@ -74,7 +74,7 @@ func TestAgentInstanceCommandsRunAgainstTheirOwnDaemon(t *testing.T) {
 	}
 	t.Cleanup(func() { tdns.Globals.ApiClients = savedClients })
 
-	root := &cobra.Command{Use: "tdns-ncli"}
+	root := &cobra.Command{Use: ToolName}
 	canon := TagRole(&cobra.Command{Use: "agent"}, "agent")
 	canon.AddCommand(NewAgentZoneCmd("agent"))
 	root.AddCommand(canon, NewAgentTree("sectagent", "sectagent"))

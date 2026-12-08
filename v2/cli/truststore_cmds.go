@@ -5,8 +5,10 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -92,6 +94,31 @@ func newTruststoreSig0Cmd(role string) *cobra.Command {
 	}
 	untrust.PersistentFlags().IntVarP(&keyid, "keyid", "", 0, "Keyid of child SIG(0) key to change trust for")
 
+	revalidate := &cobra.Command{
+		Use:   "revalidate",
+		Short: "Verify a child SIG(0) key that is not trusted again, now",
+		Long: `Run the verification a child's re-bootstrap starts, at once: look for the
+child's KEY where the delegation policy says to (at the apex, at the signal
+names of its nameservers) and trust it if it is found and validates. Clears a
+recorded validation failure first.
+
+For a key whose verification failed and whose publication has since been fixed.
+A child's own re-bootstrap is refused for a while after a verification ends;
+this is not. Unlike "trust", which trusts a key without looking at it, this
+trusts it only if the verification accepts it.`,
+		Run: func(cmd *cobra.Command, args []string) {
+			// Not PrepArgs("keyid"), which reads 0 as "not given": 0 is a key
+			// tag like any other.
+			if err := requireKeyidFlag(cmd); err != nil {
+				fmt.Printf("Error: %v\n", err)
+				os.Exit(1)
+			}
+			PrepArgs("child")
+			sig0TrustMgmt(role, "revalidate")
+		},
+	}
+	revalidate.Flags().IntVarP(&keyid, "keyid", "", 0, "Keyid of the child SIG(0) key to verify again")
+
 	tombstone := &cobra.Command{
 		Use:   "tombstone",
 		Short: "List or clear the child SIG(0) keys their children have retired",
@@ -126,8 +153,20 @@ that child with that keyid), after which the key can be added like any new key.`
 	tsClear.Flags().IntVarP(&keyid, "keyid", "", 0, "Keyid of the tombstoned child SIG(0) key")
 	tombstone.AddCommand(tsList, tsClear)
 
-	c.AddCommand(add, del, list, trust, untrust, tombstone)
+	c.AddCommand(add, del, list, trust, untrust, revalidate, tombstone)
 	return c
+}
+
+// requireKeyidFlag checks that --keyid was given, whatever its value, and that
+// it is a key tag: 0 to 65535. The flag's value is in keyid.
+func requireKeyidFlag(cmd *cobra.Command) error {
+	if !cmd.Flags().Changed("keyid") {
+		return errors.New("key id not specified using --keyid flag")
+	}
+	if keyid < 0 || keyid > math.MaxUint16 {
+		return fmt.Errorf("key id %d is out of range (0-%d)", keyid, math.MaxUint16)
+	}
+	return nil
 }
 
 func sig0TombstoneMgmt(role, subcommand string) {
@@ -251,7 +290,7 @@ func sig0TrustMgmt(role, subcommand string) {
 		tsp.Keyname = tdns.Globals.Zonename
 	}
 
-	if subcommand == "trust" || subcommand == "untrust" {
+	if subcommand == "trust" || subcommand == "untrust" || subcommand == "revalidate" {
 		mapkey := fmt.Sprintf("%s::%d", tdns.Globals.Zonename, keyid)
 		if _, ok := tr.ChildSig0keys[mapkey]; !ok {
 			fmt.Printf("Error: no key with name %s and keyid %d is known.\n", tdns.Globals.Zonename, keyid)

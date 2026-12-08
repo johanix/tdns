@@ -74,10 +74,10 @@ suite_socket() {
 		judge S4b "TCP from the CLI host with no key: 403" $? "$o"
 		o=$(out S4-ncli-nokey); ncli_remote remote authnokey ping > "$o" 2>&1
 		[ "$(rc_of "$o")" != 0 ] && grep -qi '403\|forbidden' "$o" && ! grep -q 'pongs:' "$o"
-		judge S4c "tdns-ncli from the CLI host, entry with no key: refused (403)" $? "$o"
+		judge S4c "tdns-cli from the CLI host, entry with no key: refused (403)" $? "$o"
 		o=$(out S4-ncli-badkey); ncli_remote remote authbadkey ping > "$o" 2>&1
 		[ "$(rc_of "$o")" != 0 ] && grep -qi '403\|forbidden' "$o" && ! grep -q 'pongs:' "$o"
-		judge S4d "tdns-ncli from the CLI host, a wrong key: refused (403)" $? "$o"
+		judge S4d "tdns-cli from the CLI host, a wrong key: refused (403)" $? "$o"
 		o=$(out S4-imr-nokey); ncli_remote remote imrnokey ping > "$o" 2>&1
 		[ "$(rc_of "$o")" != 0 ] && grep -qi '403\|forbidden' "$o" && ! grep -q 'pongs:' "$o"
 		judge S4e "tdns-imr from the CLI host, no key: refused (403)" $? "$o"
@@ -144,7 +144,7 @@ suite_socket() {
 		if newcli; then
 			o2=$(out S7f-add-root-tcp); ncli_root add-root --tcp auth ping > "$o2"
 			[ "$(rc_of "$o2")" = 0 ] && grep -q 'pong (TLS, admin) from' "$o2"
-			judge S7f "...tdns-ncli --tcp: the same entry over TCP with the key (admin: no access file)" $? "$o2"
+			judge S7f "...tdns-cli --tcp: the same entry over TCP with the key (admin: no access file)" $? "$o2"
 		fi
 
 		f=$RIG/ncli/add-tcp.yaml; rm -f "$f"
@@ -277,10 +277,10 @@ suite_socket() {
 	# ---- stop is admin, and the socket has it -----------------------------------------------
 	daemon_stop auth
 	daemon_start auth
-	o=$(out S12-stop); ncli_root root auth stop > "$o"
+	o=$(out S12-stop); ncli_root root auth daemon stop > "$o"
 	sleep 3
-	[ -z "$(pids_of auth)" ]
-	judge S12 "root: stop over the socket stops the daemon" $? "$o"
+	[ "$(rc_of "$o")" = 0 ] && grep -q 'acknowledged stop command' "$o" && [ -z "$(pids_of auth)" ]
+	judge S12 "root: daemon stop over the socket stops the daemon (\"acknowledged\")" $? "$o"
 	o2=$(out S12b-gone); ls -l /var/run/tdns/ > "$o2" 2>&1
 	[ ! -e "$AUTH_SOCK" ]
 	judge S12b "...and the socket file is gone after it" $? "$o2"
@@ -435,7 +435,7 @@ config_add_cert() {
 	judge S7b "...and the entry it wrote works (as root, over the socket)" $? "$o2"
 	o2=$(out S7f-add-root-tcp); ncli_root add-root --tcp auth ping > "$o2"
 	[ "$(rc_of "$o2")" = 0 ] && grep -q 'pong (TLS, read-write, certificate ' "$o2"
-	judge S7f "...tdns-ncli --tcp: over TCP with the client certificate, read-write" $? "$o2"
+	judge S7f "...tdns-cli --tcp: over TCP with the client certificate, read-write" $? "$o2"
 	cp "$f" "$RUNDIR/add-root.after"
 	o=$(out S7-add-again); ncli_root add-root config add "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
 	cmp -s "$f" "$RUNDIR/add-root.after" && grep -q 'config update tdns-auth --repin' "$o" && [ "$(grep -c "$cpin" "$A")" = 1 ]

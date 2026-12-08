@@ -7,15 +7,18 @@ import (
 	cli "github.com/johanix/tdns/v2/cli"
 )
 
-// NOTE: this file is deliberately a near-copy of cmdv2/ncli/shared_cmds.go.
+// NOTE: this file is deliberately a near-copy of cmdv2/oldcli/shared_cmds.go.
 // The parallel-binary strategy accepts the duplication (see
 // docs/2026-09-07-cli-multi-instance-design.md); what it does NOT accept is
 // silent drift. A command added to one and not the other reaches `auth` on one
 // binary and not the other, with no compile error.
 //
-// TestInstanceTreeMatchesCanonicalAuthTree (cmdv2/ncli) catches the case that
+// TestInstanceTreeMatchesCanonicalAuthTree (cmdv2/cli) catches the case that
 // matters -- a command on the canonical tree but on no instance tree. Adding a
 // command here means adding it there too.
+//
+// One difference is deliberate: tdns-oldcli has 'auth stop', tdns-cli does
+// not (see the note in init() below).
 
 func init() {
 	// From ../../v2/cli/db_cmds.go: per-daemon factory; both auth and agent
@@ -69,9 +72,11 @@ func init() {
 	// (CDS/CSYNC/DNSKEY) toward the parent or signer, an auth-daemon op.
 	cli.AuthCmd.AddCommand(cli.NotifyCmd)
 
-	// 'auth stop'. Note the trees are asymmetric: the agent has no top-level
-	// 'agent stop', only 'agent daemon stop' (from NewDaemonCmd).
-	cli.AuthCmd.AddCommand(cli.NewStopCmd("auth"))
+	// No 'auth stop' here, unlike tdns-oldcli: 'auth daemon stop' (from
+	// NewDaemonCmd) sends the same stop command, says when the daemon is not
+	// running, and uses the daemon's local admin socket when the entry has no
+	// usable client. Every daemon tree in tdns-cli stops with 'daemon stop'
+	// alone (TestNoTopLevelStop).
 
 	// From ../../v2/cli/combiner_cmds.go:
 	//	rootCmd.AddCommand(cli.CombinerCmd)

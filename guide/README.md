@@ -49,6 +49,14 @@ companion [tdns-mp Guide](../../tdns-mp/guide/README.md).
   `zone zonemd status|verify` or `dog +zonemd`, and the
   secondary-only `use-hsyncparam`.
 
+- [Running a tdns daemon under systemd](systemd.md)
+  -- A unit that runs a daemon as a user of its own and lets
+  it write only its own directories (`ProtectSystem=strict`),
+  and where each file it writes has to go: the database,
+  dynamic zones, the access file (which it cannot write in
+  `/etc/tdns`), the local admin socket and its API
+  certificate.
+
 - [Changing Zone Content: DDNS and the Management API](zone-updates.md)
   -- The two channels that change a running primary zone
   without touching its file: RFC 2136 UPDATE and the
@@ -141,15 +149,14 @@ companion [tdns-mp Guide](../../tdns-mp/guide/README.md).
 
 - [Driving several instances of one daemon](multi-instance-cli.md)
   -- Running two `tdns-auth` instances on one host and
-  addressing each as its own command word with `tdns-ncli`
-  (a PROTOTYPE shipped alongside `tdns-cli`, which remains
-  the management tool)
-  (`tdns-ncli sectdns zone list`): `config add` / `config update` / `config list`
-  and tdns-ncli's own config file, the `role:` key in
-  `apiservers`, keeping both daemon configs in `/etc/tdns`,
-  what `config check` reads, reserved instance names, the
-  `listeners.udp-sockets` hazard when two daemons share an
-  address, and why `tdns-cli` is unaffected.
+  addressing each as its own command word with `tdns-cli`
+  (`tdns-cli sectdns zone list`): `config add` /
+  `config update` / `config list` and the CLI config, the
+  `role:` key in `apiservers`, keeping both daemon configs
+  in `/etc/tdns`, what an instance's `config check` reads,
+  reserved instance names, the `listeners.udp-sockets`
+  hazard when two daemons share an address, and moving from
+  the previous tdns-cli or from tdns-ncli.
 
 - [Structured Aggressive Testing with tdns-debug](testing.md)
   -- Developer framework for aggressive correctness testing of a

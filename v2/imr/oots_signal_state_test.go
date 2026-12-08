@@ -327,11 +327,12 @@ func TestOOTSSignalStateAliasHops(t *testing.T) {
 			if got := cache.SignalPathState(set.path); got != tc.state {
 				t.Errorf("path state %s, want %s", cache.SignalStateString(got), cache.SignalStateString(tc.state))
 			}
-			// The alias delegates the signal to the RRset its path ends at,
-			// and its records with TargetName "." are inherited whatever the
-			// state (R4). A path that ends nowhere installs nothing.
-			wantInstall := !map[string]bool{
-				"target not in the section": true, "a loop ends the path": true, "the depth cap ends the path": true,
+			// The alias delegates the signal to the RRset its path ends at.
+			// Its records with TargetName "." name that RRset's host, not
+			// <ns>, so they are honoured only on a Secure path (R5). A path
+			// that ends nowhere installs nothing.
+			wantInstall := tc.state == secure && !map[string]bool{
+				"a loop ends the path": true,
 			}[tc.name]
 			if installed := imr.installSVCBSignal(cache.NewAuthServer(pathNS), set, notConfigured).installed; installed != wantInstall {
 				t.Errorf("installed %v, want %v", installed, wantInstall)
