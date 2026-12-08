@@ -108,9 +108,11 @@ only the glue the parent chooses to put in its additional section: a parent may
 leave glue out, or serve it for a nameserver that is no longer in the NS set and
 not show it. So a record seen there is there, and one not seen may still be
 served. Such an answer can refute an UPDATE (a glue record it deletes is shown)
-and confirm an add that removes nothing, but never confirm a delete, nor an add
-that replaces records: the parent may hold the old address as well and show only
-the new one. An UPDATE for which nothing can be told from the answers, glue
+and confirm an add that removes nothing and whose every record it shows, but
+never confirm a delete, nor an add that replaces records (the parent may hold
+the old address as well and show only the new one), nor an add it shows in part
+(the parent may already hold one of the records and never have applied the
+UPDATE). An UPDATE for which nothing can be told from the answers, glue
 alone, is reported as unknown. When the NS RRset, which the referral does show
 in full, decides the UPDATE, the glue part follows it: a parent applies an
 UPDATE whole or not at all.

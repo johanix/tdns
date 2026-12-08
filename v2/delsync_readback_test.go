@@ -824,6 +824,15 @@ func glueSwapUpdate(t *testing.T, del, add string) []dns.RR {
 	return m.Ns
 }
 
+// nsAddOnly is the update section adding one NS record to the delegation.
+func nsAddOnly(t *testing.T, ns string) []dns.RR {
+	t.Helper()
+	m := new(dns.Msg)
+	m.SetUpdate("example.")
+	m.Insert([]dns.RR{readbackNS(t, ns)})
+	return m.Ns
+}
+
 // nsWithGlueReplacedUpdate is the child's UPDATE adding ns1.child.example. to
 // the delegation and replacing its glue with glue1New.
 func nsWithGlueReplacedUpdate(t *testing.T, glueNew string) []dns.RR {
@@ -851,6 +860,11 @@ func TestReadBackOfGlueIsOnlyWhatTheReferralShows(t *testing.T) {
 		t.Fatal(err)
 	}
 	addGlue, err := CreateChildUpdate("example.", "child.example.", []dns.RR{mustRR(t, glue1)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addTwoGlue, err := CreateChildUpdate("example.", "child.example.",
+		[]dns.RR{mustRR(t, glue1), mustRR(t, glue1New)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -886,6 +900,16 @@ func TestReadBackOfGlueIsOnlyWhatTheReferralShows(t *testing.T) {
 			startReferring(t, []string{"ns1.child.example."}), addNSAndGlue.Ns, true, false},
 		{"glue added alone, not shown, cannot be confirmed",
 			startReferring(t, []string{"ns1.child.example."}), addGlue.Ns, false, true},
+		// The parent may hold one of two added addresses already and never have
+		// applied the UPDATE, and may leave the other out of what it shows.
+		{"two glue addresses added alone, only one shown, cannot be confirmed",
+			startReferring(t, []string{"ns1.child.example."}, glue1), addTwoGlue.Ns, false, true},
+		{"two glue addresses added alone, only the other shown, cannot be confirmed",
+			startReferring(t, []string{"ns1.child.example."}, glue1New), addTwoGlue.Ns, false, true},
+		{"two glue addresses added alone, both shown",
+			startReferring(t, []string{"ns1.child.example."}, glue1, glue1New), addTwoGlue.Ns, true, false},
+		{"two glue addresses added with an NS the parent shows, only one glue shown",
+			startReferring(t, []string{"ns1.child.example."}, glue1), append(nsAddOnly(t, "ns1.child.example."), addTwoGlue.Ns...), true, false},
 		{"a withdrawn nameserver and its glue, the NS gone from the parent",
 			startReferring(t, []string{"ns1.child.example."}), deleteNS(t, "ns2.child.example.").Ns, true, false},
 		{"a withdrawn nameserver and its glue, the NS still there",
