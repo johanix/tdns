@@ -17,8 +17,13 @@ import (
 
 const providerDoT = "dot.provider.example."
 
+// providerNS is the host a TargetName of "." at providerOwner names: the
+// owner without its _dns. label (RFC 9460 section 2.5.2).
+const providerNS = "ns." + providerZone
+
 // providerRecords is the signal a provider publishes at its own name and
-// customers alias to: DoT on another host, DoQ on the nameserver itself.
+// customers alias to: DoT on another host, DoQ on the provider's nameserver
+// itself (providerNS).
 func providerRecords(t *testing.T) []dns.RR {
 	return []dns.RR{
 		mustRR(t, providerOwner+` 3600 IN SVCB 1 `+providerDoT+` port=1234 oots="dot:30"`),
@@ -28,8 +33,9 @@ func providerRecords(t *testing.T) []dns.RR {
 
 // Through an alias in the Additional section the nameserver takes the
 // provider's signal. A target at the end of the path is honoured only when
-// every hop validated Secure (R5); the provider's records with TargetName "."
-// are inherited whatever the state (R4).
+// every hop validated Secure (R5). So is the provider's record with
+// TargetName ".", which names the provider's nameserver, not this one: on a
+// path that is not Secure nothing is installed.
 func TestOOTSAliasAdditionalR5(t *testing.T) {
 	dkc := signerTestDnskeyCache(t)
 	kid := newSignerTestKey(t, stateZone, 256)
@@ -60,8 +66,14 @@ func TestOOTSAliasAdditionalR5(t *testing.T) {
 			imr.decideAdditionalPath(set, tc.section, cache.SignalViaResponse)
 			server := cache.NewAuthServer(pathNS)
 			res := imr.installSVCBSignal(server, set, notConfigured)
-			if !res.installed {
-				t.Fatal("nothing installed through the alias")
+			if res.needsVerify != tc.awaits {
+				t.Errorf("awaits lookup %v, want %v", res.needsVerify, tc.awaits)
+			}
+			if res.installed != tc.redirect {
+				t.Fatalf("installed %v, want %v", res.installed, tc.redirect)
+			}
+			if !tc.redirect {
+				return
 			}
 			rec := server.GetReceivedSignal()
 			if len(rec.Path) != 2 || rec.Path[1].Owner != providerOwner {
@@ -70,12 +82,11 @@ func TestOOTSAliasAdditionalR5(t *testing.T) {
 			if rec.Weights[core.TransportDoQ] != 20 {
 				t.Errorf("DoQ weight %d, want 20 from the provider's \".\" record", rec.Weights[core.TransportDoQ])
 			}
-			ep := server.GetTransportEndpoint(core.TransportDoT)
-			if tc.redirect != (ep.Target == providerDoT) {
-				t.Errorf("DoT endpoint %v, redirect wanted: %v", ep, tc.redirect)
+			if ep := server.GetTransportEndpoint(core.TransportDoQ); ep.Target != providerNS {
+				t.Errorf("DoQ endpoint %v, want the provider's nameserver %s", ep, providerNS)
 			}
-			if res.needsVerify != tc.awaits {
-				t.Errorf("awaits lookup %v, want %v", res.needsVerify, tc.awaits)
+			if ep := server.GetTransportEndpoint(core.TransportDoT); ep.Target != providerDoT {
+				t.Errorf("DoT endpoint %v, want %s", ep, providerDoT)
 			}
 		})
 	}
@@ -112,7 +123,8 @@ func cacheSignal(imr *Imr, owner string, rrs []dns.RR, state cache.ValidationSta
 }
 
 // The lookup path follows the alias through the cache: each hop with the
-// verdict of the lookup that brought it, R5 deciding the target at the end.
+// verdict of the lookup that brought it, R5 deciding the targets at the end,
+// the provider's "." among them.
 func TestOOTSAliasLookupFromCache(t *testing.T) {
 	alias := []dns.RR{mustRR(t, pathOwner+` 3600 IN SVCB 0 `+providerOwner)}
 	for _, tc := range []struct {
@@ -131,6 +143,12 @@ func TestOOTSAliasLookupFromCache(t *testing.T) {
 			imr.applyTransportRRsetFromAnswer(pathOwner, &core.RRset{Name: pathOwner, RRtype: dns.TypeSVCB, RRs: copyRRs(alias)},
 				cache.ValidationStateSecure)
 			rec := server.GetReceivedSignal()
+			if !tc.redirect {
+				if rec != nil {
+					t.Errorf("installed %v on a path that is not Secure", rec.Weights)
+				}
+				return
+			}
 			if rec == nil {
 				t.Fatal("nothing installed through the alias")
 			}
@@ -141,8 +159,11 @@ func TestOOTSAliasLookupFromCache(t *testing.T) {
 			if rec.Via != cache.SignalViaLookup || rec.Weights[core.TransportDoQ] != 20 {
 				t.Errorf("via %q, DoQ weight %d", rec.Via, rec.Weights[core.TransportDoQ])
 			}
-			if ep := server.GetTransportEndpoint(core.TransportDoT); tc.redirect != (ep.Target == providerDoT) {
-				t.Errorf("DoT endpoint %v, redirect wanted: %v", ep, tc.redirect)
+			if ep := server.GetTransportEndpoint(core.TransportDoQ); ep.Target != providerNS {
+				t.Errorf("DoQ endpoint %v, want %s", ep, providerNS)
+			}
+			if ep := server.GetTransportEndpoint(core.TransportDoT); ep.Target != providerDoT {
+				t.Errorf("DoT endpoint %v, want %s", ep, providerDoT)
 			}
 		})
 	}
@@ -370,7 +391,9 @@ func TestOOTSAliasSharedHopServesEveryOwner(t *testing.T) {
 // A hop that is a CNAME is read through its chain, as the lookup of
 // <hop, SVCB> follows and caches it: the alias is installed after one lookup,
 // not looked up again and again. The hop is held in the weakest state of the
-// link and the RRset it leads to (R5) (CodeRabbit on #1056).
+// link and the RRset it leads to (R5) (CodeRabbit on #1056). A TargetName of
+// "." there names the owner of the RRset at the chain's end, without its _dns.
+// label (RFC 9460 section 2.5.2).
 func TestOOTSAliasHopThroughACNAME(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -403,19 +426,23 @@ func TestOOTSAliasHopThroughACNAME(t *testing.T) {
 			})
 			imr.applyTransportRRsetFromAnswer(pathOwner, &core.RRset{Name: pathOwner, RRtype: dns.TypeSVCB, RRs: copyRRs(alias)},
 				cache.ValidationStateSecure)
-			deadline := time.Now().Add(5 * time.Second)
-			for server.GetReceivedSignal() == nil {
-				if time.Now().After(deadline) {
-					t.Fatal("nothing installed through the CNAME'd hop")
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			imr.signalAliasHops.running.Wait()
 			rec := server.GetReceivedSignal()
-			if rec.Weights[core.TransportDoQ] != 20 {
-				t.Errorf("DoQ weight %d, want 20", rec.Weights[core.TransportDoQ])
-			}
-			if ep := server.GetTransportEndpoint(core.TransportDoT); tc.redirect != (ep.Target == providerDoT) {
-				t.Errorf("DoT endpoint %v, redirect wanted: %v (path %s)", ep, tc.redirect, cache.FormatSignalPath(rec.Path))
+			switch {
+			case !tc.redirect && rec != nil:
+				t.Errorf("installed %v on a path that is not Secure", rec.Weights)
+			case tc.redirect && rec == nil:
+				t.Error("nothing installed through the CNAME'd hop")
+			case tc.redirect:
+				if rec.Weights[core.TransportDoQ] != 20 {
+					t.Errorf("DoQ weight %d, want 20", rec.Weights[core.TransportDoQ])
+				}
+				if ep := server.GetTransportEndpoint(core.TransportDoQ); ep.Target != "ns.elsewhere.example." {
+					t.Errorf("DoQ endpoint %v, want ns.elsewhere.example.", ep)
+				}
+				if ep := server.GetTransportEndpoint(core.TransportDoT); ep.Target != providerDoT {
+					t.Errorf("DoT endpoint %v, want %s (path %s)", ep, providerDoT, cache.FormatSignalPath(rec.Path))
+				}
 			}
 			time.Sleep(100 * time.Millisecond)
 			if n := calls.Load(); n != 1 {
@@ -465,5 +492,103 @@ func TestOOTSAliasExpiredHopLookedUpAgain(t *testing.T) {
 			t.Fatal("the expired hop was not looked up again")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// RFC 9460 section 2.5.2 makes a TargetName of "." the owner of the
+// ServiceMode record. Reached through an alias, that owner is the alias
+// target, and "." names its host, the owner without its _dns. label: a target
+// like any other, honoured only on a Secure path, its port never joined onto
+// the nameserver's own address. When that host is the nameserver itself, or
+// there is no alias, "." is the nameserver, as it always was.
+func TestOOTSAliasDotIsTheTargetHost(t *testing.T) {
+	aliasTo := func(target string) []dns.RR {
+		return []dns.RR{mustRR(t, pathOwner+` 3600 IN SVCB 0 `+target)}
+	}
+	provider := []dns.RR{
+		mustRR(t, providerOwner+` 3600 IN SVCB 1 . port=8853 oots="dot:30"`),
+		mustRR(t, providerOwner+` 3600 IN SVCB 1 doq.provider.example. oots="doq:60"`),
+	}
+	self := []dns.RR{mustRR(t, pathNS+` 3600 IN SVCB 1 . port=8853 oots="dot:30"`)}
+	direct := []dns.RR{mustRR(t, pathOwner+` 3600 IN SVCB 1 . port=8853 oots="dot:30"`)}
+	secure, insecure := cache.ValidationStateSecure, cache.ValidationStateInsecure
+	for _, tc := range []struct {
+		name        string
+		answer      []dns.RR // the RRset at _dns.<ns>
+		answerState cache.ValidationState
+		hop         []dns.RR // the RRset the alias leads to, cached under its owner
+		hopState    cache.ValidationState
+		dot         cache.Endpoint // DoT's endpoint; nothing is installed when ignored > 0
+		ignored     uint64
+	}{
+		{"every hop secure", aliasTo(providerOwner), secure, provider, secure, cache.Endpoint{Target: providerNS, Port: 8853}, 0},
+		{"the hop insecure", aliasTo(providerOwner), secure, provider, insecure, cache.Endpoint{}, 2},
+		{"the alias insecure", aliasTo(providerOwner), insecure, provider, secure, cache.Endpoint{}, 2},
+		{"an alias to the nameserver's own name", aliasTo(pathNS), secure, self, insecure, cache.Endpoint{Port: 8853}, 0},
+		{"no alias", direct, insecure, nil, 0, cache.Endpoint{Port: 8853}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr := newTestImr(t)
+			if len(tc.hop) > 0 {
+				cacheSignal(imr, dns.Fqdn(tc.hop[0].Header().Name), tc.hop, tc.hopState)
+			}
+			server := cache.NewAuthServer(pathNS)
+			imr.Cache.ServerMap.Set(stateZone, map[string]*cache.AuthServer{cache.ServerKey(pathNS): server})
+			imr.applyTransportRRsetFromAnswer(pathOwner, &core.RRset{Name: pathOwner, RRtype: dns.TypeSVCB, RRs: copyRRs(tc.answer)},
+				tc.answerState)
+			if got := server.SnapshotTransportStats().IgnoredRedirects; got != tc.ignored {
+				t.Errorf("%d redirects ignored, want %d", got, tc.ignored)
+			}
+			rec := server.GetReceivedSignal()
+			if tc.ignored > 0 {
+				if rec != nil {
+					t.Errorf("installed %v, DoT endpoint %v, on a path that is not Secure", rec.Weights, server.GetTransportEndpoint(core.TransportDoT))
+				}
+				return
+			}
+			if rec == nil {
+				t.Fatal("nothing installed")
+			}
+			if rec.Weights[core.TransportDoT] != 30 {
+				t.Errorf("DoT weight %d, want 30", rec.Weights[core.TransportDoT])
+			}
+			if ep := server.GetTransportEndpoint(core.TransportDoT); ep != tc.dot {
+				t.Errorf("DoT endpoint %+v, want %+v", ep, tc.dot)
+			}
+			if tc.dot.Target != "" && server.SelfPort(core.TransportDoT) != 0 {
+				t.Errorf("DoT on the nameserver's own address at port %d, want the default", server.SelfPort(core.TransportDoT))
+			}
+		})
+	}
+}
+
+// The TLSA SvcParam of a "." record at an alias target is about the target's
+// host, not the nameserver the alias started from: it is not kept for that
+// nameserver. The same record at _dns.<ns> itself is.
+func TestOOTSAliasDotTLSANotForTheNameserver(t *testing.T) {
+	const param = `key65281="3 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`
+	for _, tc := range []struct {
+		name   string
+		answer []dns.RR
+		kept   bool
+	}{
+		{"no alias", []dns.RR{mustRR(t, pathOwner+` 3600 IN SVCB 1 . oots="dot:30" `+param)}, true},
+		{"through an alias", []dns.RR{mustRR(t, pathOwner+` 3600 IN SVCB 0 `+providerOwner)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr := newTestImr(t)
+			cacheSignal(imr, providerOwner, []dns.RR{mustRR(t, providerOwner+` 3600 IN SVCB 1 . oots="dot:30" `+param)},
+				cache.ValidationStateSecure)
+			server := cache.NewAuthServer(pathNS)
+			imr.Cache.ServerMap.Set(stateZone, map[string]*cache.AuthServer{cache.ServerKey(pathNS): server})
+			imr.applyTransportRRsetFromAnswer(pathOwner, &core.RRset{Name: pathOwner, RRtype: dns.TypeSVCB, RRs: copyRRs(tc.answer)},
+				cache.ValidationStateSecure)
+			if server.GetReceivedSignal() == nil {
+				t.Fatal("nothing installed")
+			}
+			if kept := imr.Cache.LookupTLSAForServer(pathNS, "_853._tcp."+pathNS) != nil; kept != tc.kept {
+				t.Errorf("TLSA kept for %s: %v, want %v", pathNS, kept, tc.kept)
+			}
+		})
 	}
 }

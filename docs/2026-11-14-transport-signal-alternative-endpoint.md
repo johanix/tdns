@@ -241,6 +241,13 @@ Consequences:
   `.`. The resolver should log, at debug level, and count a redirect it ignored
   for want of validation, because the operator would otherwise see nothing
   (proposed).
+
+  **Amended 2026-12-07 (#1265):** the sentence "It still inherits the
+  provider's records with TargetName `.`" no longer holds. After an alias,
+  TargetName `.` names the alias target's host, the provider's nameserver, not
+  the vanity name's. So through an alias that is not Secure, those records
+  are redirects like any other and are ignored. Transport discovery reads
+  `.` after an alias the same way.
 - The 2026-09-26 design argues that a forged first signal "can only steer
   queries between the server's own transports", because applying a signal sets
   transports, ALPN order and weights and never addresses. A TargetName gives the
