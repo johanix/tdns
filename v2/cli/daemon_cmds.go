@@ -321,13 +321,13 @@ var restartOldDaemonWait = 4 * time.Second
 // lifecycleClient is the client daemon start, stop and restart use. They
 // ask the daemon whether it runs, and need no API beyond that: starting
 // needs only the command. So it is the entry's client when that can be
-// built (withDaemonSocket), else the daemon's local admin socket from its
-// config, which is not there until the daemon runs (start then starts it,
-// stop has nothing to stop). With neither, the entry's own refusal.
+// built, else the daemon's local admin socket from its config, which is
+// not there until the daemon runs (start then starts it, stop has nothing
+// to stop). With neither, the entry's own refusal.
 func lifecycleClient(role string, ad *ApiDetails) *tdns.ApiClient {
 	api, err := GetApiClient(role, false)
 	if err == nil {
-		return withDaemonSocket(role, ad, api)
+		return api
 	}
 	sc, err := lifecycleSocketClient(role, ad, err)
 	if err != nil {
@@ -347,53 +347,23 @@ func lifecycleSocketClient(role string, ad *ApiDetails, err error) (*tdns.ApiCli
 	if ad != nil {
 		cfg = ad.ConfigFile
 	}
-	if !thisHostsDaemon(role, ad) {
-		return nil, err
+	// Only this host's daemon: an entry with a TCP address on another host
+	// that its daemon config does not list may be that host's daemon (as in
+	// usableDaemonSocket).
+	if ad != nil && ad.BaseURL != "" && !isUnixURL(ad.BaseURL) {
+		path := cfg
+		if path == "" {
+			path = defaultCfgFileForRole(role)
+		}
+		_, listen := daemonSocket(path)
+		if hp := hostPort(ad.BaseURL); !listedAddress(listen, hp) && !onThisHost(hp) {
+			return nil, err
+		}
 	}
 	if sc, serr := daemonSocketClient(role, cfg); serr == nil {
 		return sc, nil
 	}
 	return nil, err
-}
-
-// thisHostsDaemon says whether the entry ad (nil: none) is for this host's
-// daemon of its config: it has no TCP address, or one its daemon config
-// lists, or one on this host. An entry with a TCP address on another host
-// that its daemon config does not list may be that host's daemon: the same
-// config path is on every host (as in usableDaemonSocket).
-func thisHostsDaemon(role string, ad *ApiDetails) bool {
-	if ad == nil || ad.BaseURL == "" || isUnixURL(ad.BaseURL) {
-		return true
-	}
-	path := ad.ConfigFile
-	if path == "" {
-		path = defaultCfgFileForRole(role)
-	}
-	_, listen := daemonSocket(path)
-	hp := hostPort(ad.BaseURL)
-	return listedAddress(listen, hp) || onThisHost(hp)
-}
-
-// withDaemonSocket is api, the client of the entry ad, knowing the local
-// admin socket of its daemon (DaemonSocket) when it reaches that daemon over
-// TCP: the entry names its config (config-file:) and the daemon is this
-// host's (thisHostsDaemon). On a stop the daemon closes its socket and its
-// TCP listeners and then winds down, so a stop or restart run again finds
-// nothing that answers, over TCP as over the socket; its lifecycle lock,
-// next to the socket, says whether it has exited. Even with --tcp: the lock
-// is a file on this host, and start starts the daemon on this host. A copy:
-// the entry's own client is left as it is.
-func withDaemonSocket(role string, ad *ApiDetails, api *tdns.ApiClient) *tdns.ApiClient {
-	if api.Socket != "" || ad == nil || ad.ConfigFile == "" || !thisHostsDaemon(role, ad) {
-		return api
-	}
-	sock, _ := daemonSocket(ad.ConfigFile)
-	if sock == "" {
-		return api
-	}
-	c := *api
-	c.DaemonSocket = sock
-	return &c
 }
 
 func mustDaemonStartFlags(cmd *cobra.Command, ad *ApiDetails) []string {
@@ -465,20 +435,12 @@ Right now this doesn't do much, but later on various services will be able to re
 			daemonCommand, from := launchCommand(ad)
 			// command: may carry arguments of its own, --config among them.
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
-			api := lifecycleClient(role, ad)
-			// A daemon that answers is left alone (StartDaemon says it
-			// runs), whatever its entry says about the binary: that is
-			// checked only for a start that will start a process, when
-			// nothing runs there. Any other failure is StartDaemon's to
-			// report: no binary would fix it.
-			if _, _, err := api.UpdateDaemon(tdns.CommandPost{Command: "status"}, false); tdns.DaemonNotRunning(err) {
-				if err := daemonBinaryProblem(clientKey, ad, from, daemonBinary); err != nil {
-					fmt.Printf("Error: %v\n", err)
-					os.Exit(1)
-				}
+			if err := daemonBinaryProblem(clientKey, ad, from, daemonBinary); err != nil {
+				fmt.Printf("Error: %v\n", err)
+				os.Exit(1)
 			}
 
-			api.StartDaemon(maxwait, tdns.Globals.Slurp, daemonBinary, daemonArgs)
+			lifecycleClient(role, ad).StartDaemon(maxwait, tdns.Globals.Slurp, daemonBinary, daemonArgs)
 		},
 	}
 	start.Flags().BoolVarP(&tdns.Globals.Slurp, "slurp", "", false,
@@ -535,18 +497,13 @@ Right now this doesn't do much, but later on various services will be able to re
 			if err != nil {
 				var still tdns.DaemonStillRunning
 				if errors.As(err, &still) {
-					if still.Pid > 0 {
-						fmt.Printf("Not starting another %s while pid %d runs.\n", still.App, still.Pid)
-					} else {
-						fmt.Printf("Not starting another while it runs.\n")
-					}
+					fmt.Printf("Not starting another %s while pid %d runs.\n", still.App, still.Pid)
 				}
 				os.Exit(1)
 			}
 			if !gone {
-				// It sent no pid (an older daemon), or did not answer and
-				// left no lifecycle lock to say whether it has exited: give
-				// it time, as before.
+				// It sent no pid (an older daemon): when it is done is not
+				// known, so give it time, as before.
 				time.Sleep(restartOldDaemonWait)
 			}
 

@@ -190,13 +190,6 @@ func (conf *Config) MainInit(ctx context.Context, defaultcfg string) error {
 	if err != nil {
 		return fmt.Errorf("error parsing config %q: %w", conf.Internal.CfgFile, err)
 	}
-	// The lifecycle lock, as soon as the config says where the admin socket
-	// is: from here to the process's end, daemon stop, start and restart see
-	// this daemon. One it cannot take (another daemon on this config holds
-	// it) means it does not start: never two at once.
-	if err := conf.takeLifecycleLock(); err != nil {
-		return fmt.Errorf("not starting: %w", err)
-	}
 	// Publish the initial runtime-config snapshot before any engine starts, so
 	// the hot readers (RefreshEngine, signer) never Load() an unpopulated one.
 	conf.publishRuntimeConfig()

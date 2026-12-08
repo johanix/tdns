@@ -102,14 +102,10 @@ func TestStopDaemonGivesUpAfterTheWait(t *testing.T) {
 	if got := (DaemonStillRunning{App: "tdns-auth", Pid: 7, After: 3 * time.Second}).Error(); got != "tdns-auth (pid 7) is still shutting down after 3 s" {
 		t.Errorf("the 3 s message = %q", got)
 	}
-	if got := (DaemonStillRunning{App: "tdns-auth", After: 3 * time.Second}).Error(); got != "tdns-auth is still shutting down after 3 s" {
-		t.Errorf("the message without a pid = %q", got)
-	}
 }
 
 // A daemon that sends no pid (an older one) is not waited for, and is not
-// known to be gone; restart then waits as before. So with one that does
-// not answer over TCP: there is no lifecycle lock to say it has exited.
+// known to be gone; restart then waits as before. One not running is gone.
 func TestStopDaemonWithoutAPid(t *testing.T) {
 	withStopWait(t, 3*time.Second, 20*time.Millisecond)
 	start := time.Now()
@@ -124,8 +120,8 @@ func TestStopDaemonWithoutAPid(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	url := srv.URL
 	srv.Close()
-	if gone, err := (&ApiClient{BaseUrl: url, Client: &http.Client{}}).StopDaemonWait(); err != nil || gone {
-		t.Errorf("no answer over TCP: StopDaemonWait = %v, %v; want not gone (not known), nil", gone, err)
+	if gone, err := (&ApiClient{BaseUrl: url, Client: &http.Client{}}).StopDaemonWait(); err != nil || !gone {
+		t.Errorf("not running: StopDaemonWait = %v, %v; want gone, nil", gone, err)
 	}
 }
 
