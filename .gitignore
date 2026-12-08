@@ -8,17 +8,7 @@
 *.so
 *.dylib
 
-cmd/*/version.go
 cmdv2/*/version.go
-
-cmd/auth/tdns-auth
-cmd/agent/tdns-agent
-cmd/combiner/tdns-combiner
-cmd/reporter/tdns-reporter
-cmd/scanner/tdns-scanner
-cmd/imr/tdns-imr
-cmd/cli/tdns-cli
-cmd/dog/dog
 
 cmdv2/auth/tdns-auth
 cmdv2/signer/tdns-signer
@@ -30,13 +20,7 @@ cmdv2/agent/tdns-agent
 
 # NetBSD binary packages built by "make pkg"; they land beside the binary in
 # the app directory.
-cmd/*/*.tgz
 cmdv2/*/*.tgz
-
-# old stuff; going away:
-sidecar/music-sidecar
-sidecar-cli/sidecar-cli
-msa/tdns-msa
 
 */version.go
 
