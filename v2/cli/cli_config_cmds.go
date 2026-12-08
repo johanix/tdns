@@ -396,9 +396,10 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 // config file (deriveInstanceName), or --name. The file that is the role's
 // own has the role's entry, whichever order the daemons are added in: its
 // derived name is the role's name or one of its daemon record's words
-// (tdns-auth.yaml: auth; tdns-mpsigner.yaml: signer), or it is the record's
-// default config. tdns-auth2.yaml is auth2. A role with no instance tree
-// has its one entry whatever the file is called.
+// (tdns-auth.yaml: auth; tdns-mpsigner.yaml and tdns-mp-signer.yaml:
+// signer), or it is the record's default config. tdns-auth2.yaml is
+// auth2. A role with no instance tree has its one entry whatever the file
+// is called.
 func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []ApiDetails, o AddOptions) error {
 	roleName := roleEntryName(role) // auth, agent, imr
 	d, err := roleDaemon(role)
@@ -453,8 +454,13 @@ func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []
 	_, hasInstances := knownInstanceRoles[role]
 	derived := deriveInstanceName(o.DaemonConfig)
 	// The file is the role's own: named after the role or its daemon, or
-	// the role's default config.
-	rolesFile := derived != "" && (derived == roleName || slices.Contains(d.Words, derived)) ||
+	// the role's default config. The derived name is read as detection
+	// reads a name (daemonWords), so that the file detected as the role's
+	// is its entry: tdns-mp-signer.yaml is tdns-mpsigner.yaml, the one
+	// word mpsigner. tdns-m-p-signer.yaml is three words, as in detection.
+	dw := daemonWords(derived)
+	rolesFile := derived != "" && (derived == roleName || slices.Contains(d.Words, derived) ||
+		len(dw) == 1 && slices.Contains(d.Words, dw[0])) ||
 		resolvedPath(o.DaemonConfig) == resolvedPath(d.DefaultConfig)
 	// The add would be the role's entry: named so, or by its file, or the
 	// role's only possible entry.

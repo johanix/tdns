@@ -238,17 +238,30 @@ func TestDownstreamRecordReplacesAgent(t *testing.T) {
 }
 
 // tdns-cli, which drives no tdns-mp daemon, still refuses one by name, and
-// the refusal lists the roles it drives.
+// the refusal lists the roles it drives. The path has a line of its own,
+// and the lines after it fit 72 columns whatever word the refusal quotes.
 func TestToolCliStillRefusesMpDaemons(t *testing.T) {
 	for _, tc := range []struct{ service, path string }{
 		{"TDNS-MPSIGNER", "/etc/tdns/tdns-mpsigner.yaml"},
 		{"", "/etc/tdns/tdns-mpsigner.yaml"},
 		{"TDNS-MP-AGENT", "/etc/tdns/x.yaml"},
+		{"", "/etc/tdns/tdns-mp-combiner2.yaml"},
+		{"TDNS-MP-COMBINER2", "/etc/tdns/x.yaml"},
 	} {
 		_, _, err := detectDaemonRole(tc.service, tc.service != "", false, tc.path)
 		if err == nil || !strings.Contains(err.Error(), "looks like a tdns-mp daemon") ||
 			!strings.Contains(err.Error(), ToolName+" drives auth, agent, imr only") {
 			t.Errorf("%s %s: err = %v, want the tdns-mp refusal listing auth, agent, imr", tc.service, tc.path, err)
+			continue
+		}
+		lines := strings.Split(err.Error(), "\n")
+		if lines[0] != tc.path {
+			t.Errorf("%s %s: first line %q, want the path alone", tc.service, tc.path, lines[0])
+		}
+		for _, l := range lines[1:] {
+			if len(l) > 72 {
+				t.Errorf("%s %s: a line of %d columns: %q", tc.service, tc.path, len(l), l)
+			}
 		}
 	}
 }
@@ -365,6 +378,12 @@ func TestRolesFileBecomesTheRolesEntry(t *testing.T) {
 	}{
 		{"by its word", "/etc/tdns/tdns-mpsigner.yaml", nil, "signer", true},
 		{"elsewhere, by its word", "/srv/x/tdns-mpsigner.yaml", nil, "signer", true},
+		// A lone mp reads glued to the daemon word after it, as in
+		// detection (daemonWords): tdns-mp-signer.yaml is tdns-mpsigner.yaml.
+		{"by its word, hyphenated", "/etc/tdns/tdns-mp-signer.yaml", nil, "signer", true},
+		{"a second one, hyphenated", "/etc/tdns/tdns-mp-signer2.yaml", []ApiDetails{{Name: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner.yaml"}}, "mp-signer2", false},
+		{"more than the word", "/etc/tdns/west-mp-signer.yaml", nil, "west-mp-signer", false},
+		{"split otherwise", "/etc/tdns/tdns-m-p-signer.yaml", nil, "m-p-signer", false},
 		{"a second one", "/etc/tdns/tdns-mpsigner2.yaml", []ApiDetails{{Name: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner.yaml"}}, "mpsigner2", false},
 		{"the role's file again, entry taken", "/srv/x/tdns-mpsigner.yaml", []ApiDetails{{Name: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner.yaml"}}, "signer2", false},
 		{"another file first", "/etc/tdns/west.yaml", nil, "west", false},
@@ -952,6 +971,53 @@ func TestMpCheckSparesOnlyTheDrivenMpDaemons(t *testing.T) {
 			{service: "TDNS-AGENT", path: "/etc/tdns/x.yaml", want: "agent"},
 		})
 	})
+}
+
+// In tdns-mpcli, whose agent replaced tdns's, a bare "agent" names
+// tdns-agent. A name that names a driven role and tdns-agent both names
+// more than one daemon type, one of them not driven: it is refused, glued
+// or not, in service.name or in a deciding file name, never filed under
+// the driven role. Where service.name decides, a file name that names
+// tdns-agent gets the service.name-versus-file-name warning.
+func TestNameOfADrivenAndAReplacedDaemonIsRefused(t *testing.T) {
+	asDownstreamTool(t)
+	const two = "names more than one daemon type (signer, tdns-agent),\nand tdns-mpcli does not drive tdns-agent\n(its agent is tdns-mpagent)"
+	for _, tc := range []struct{ service, path, what string }{
+		{"TDNS-MP-SIGNER-AGENT", "/etc/tdns/x.yaml", `service.name "TDNS-MP-SIGNER-AGENT"`},
+		{"TDNS-AGENT-MP-SIGNER", "/etc/tdns/x.yaml", `service.name "TDNS-AGENT-MP-SIGNER"`},
+		{"TDNS-MPSIGNER-AGENT", "/etc/tdns/x.yaml", `service.name "TDNS-MPSIGNER-AGENT"`},
+		{"TDNS-MPSIGNER-AGENT", "/etc/tdns/tdns-mpsigner.yaml", `service.name "TDNS-MPSIGNER-AGENT"`},
+		{"", "/etc/tdns/tdns-mp-signer-agent.yaml", `the file name "tdns-mp-signer-agent.yaml"`},
+		{"", "/etc/tdns/tdns-agent-mp-signer.yaml", `the file name "tdns-agent-mp-signer.yaml"`},
+		{"", "/etc/tdns/tdns-mpsigner-agent.yaml", `the file name "tdns-mpsigner-agent.yaml"`},
+		{"WEST", "/etc/tdns/tdns-mpsigner-agent2.yaml", `the file name "tdns-mpsigner-agent2.yaml"`},
+	} {
+		got, _, err := detectDaemonRole(tc.service, tc.service != "", false, tc.path)
+		if want := tc.path + ": " + tc.what + "\n" + two; err == nil || err.Error() != want {
+			t.Errorf("%s %s: role %q, err = %v; want\n%s", tc.service, tc.path, got, err, want)
+			continue
+		}
+		for _, l := range strings.Split(err.Error(), "\n")[1:] {
+			if len(l) > 72 {
+				t.Errorf("%s %s: a line of %d columns: %q", tc.service, tc.path, len(l), l)
+			}
+		}
+	}
+
+	for _, tc := range []struct{ service, path, warn string }{
+		{"TDNS-MP-SIGNER", "/etc/tdns/tdns-agent.yaml",
+			"service.name says signer but the file name suggests tdns-agent; using signer"},
+		{"TDNS-MPSIGNER", "/etc/tdns/tdns-mpsigner-agent.yaml",
+			"service.name says signer but the file name suggests signer or tdns-agent; using signer"},
+		{"TDNS-MPSIGNER", "/etc/tdns/tdns-mpcombiner-agent.yaml",
+			"service.name says signer but the file name suggests combiner or tdns-agent; using signer"},
+		{"TDNS-MP-SIGNER", "/etc/tdns/tdns-mp-signer.yaml", ""},
+	} {
+		got, warn, err := detectDaemonRole(tc.service, true, false, tc.path)
+		if err != nil || got != "signer" || warn != tc.warn {
+			t.Errorf("%s %s: role %q, warning %q, err = %v; want signer, warning %q", tc.service, tc.path, got, warn, err, tc.warn)
+		}
+	}
 }
 
 // The config add that the advice for a missing entry names reaches the
