@@ -29,15 +29,7 @@ func newConfigUpdateCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "update <entry> (--cert | --repin | --rename <name>)",
 		Short: "Enrol your client certificate for an entry, take its daemon's new pins, or rename it",
-		Long: `Changes one apiservers: entry, named by its name:. For --cert and
---repin run it as root on the daemon's host, with the daemon running: it
-asks it over its local admin socket. The daemon is the entry's
-config-file:, or --daemon-config <file> for an entry without one (the
-line is then written).
-
-  ` + ToolName + ` config update auth --cert
-  ` + ToolName + ` config update auth2 --repin
-  ` + ToolName + ` config update tdns-auth --rename auth
+		Long: configUpdateIntro() + `
 
 --cert: as config add: your certificate (made if you have none), its pin
 added by the daemon to its access file as --client-name, one request over
@@ -47,9 +39,7 @@ daemon's pins.
 --repin: the pins of the certificate the daemon serves now. One request
 over TCP with them, then they replace the entry's pins.
 
---rename: the entry's new name, which is its command word. An entry with
-an old name (tdns-auth, tdns-imr, tdns-agent) is renamed to its role
-(auth, imr, agent). Needs no daemon; it goes with --cert or --repin too.
+` + configUpdateRename() + `
 
 Every edit drops the entry's lines of the API key era (apikey:,
 authmethod:, tlsauth:, rootca:). If anything before the write fails, the
@@ -81,6 +71,36 @@ included, stays as it is.`,
 	c.Flags().StringVar(&o.TargetFile, "file", "", "file that holds the entry, if the apiservers: list is not in the CLI config itself")
 	c.Flags().BoolVar(&o.DryRun, "dry-run", false, "show the entry as it would become; enrol nothing, change nothing")
 	return c
+}
+
+// configUpdateIntro is the start of config update's help, its examples
+// built from the tool's name and its first role when the command is built.
+func configUpdateIntro() string {
+	text := strings.Join(wrapText("Changes one apiservers: entry, named by its name:. For --cert and --repin run it as root on the daemon's host, with the daemon running: it asks it over its local admin socket. The daemon is the entry's config-file:, or --daemon-config <file> for an entry without one (the line is then written).", 72), "\n")
+	roles := toolRoles()
+	if len(roles) == 0 {
+		return text
+	}
+	entry := roleEntryName(roles[0])
+	text += "\n\n  " + ToolName + " config update " + entry + " --cert"
+	if _, _, name, ok := instanceExample(); ok {
+		text += "\n  " + ToolName + " config update " + name + " --repin"
+	}
+	if old, now := oldNamesOf(roles[:1]); len(old) > 0 {
+		text += "\n  " + ToolName + " config update " + old[0] + " --rename " + now[0]
+	}
+	return text
+}
+
+// configUpdateRename is config update's help on --rename, its old names
+// those of the roles the tool drives.
+func configUpdateRename() string {
+	text := "--rename: the entry's new name, which is its command word."
+	if old, now := oldNamesOf(toolRoles()); len(old) > 0 {
+		text += " An entry with an old name (" + strings.Join(old, ", ") + ") is renamed to its role (" + strings.Join(now, ", ") + ")."
+	}
+	text += " Needs no daemon; it goes with --cert or --repin too."
+	return strings.Join(wrapText(text, 72), "\n")
 }
 
 // UpdateOptions is the input to UpdateEntry.
@@ -148,8 +168,12 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 		case err != nil:
 			return nil, 0, err
 		case missing:
+			daemonCfg, err := adviceDaemonConfig("")
+			if err != nil {
+				return nil, 0, fmt.Errorf("no CLI config %s, and\n%w", o.CliConfig, err)
+			}
 			return nil, 0, fmt.Errorf("no CLI config %s. This writes one:\n%s",
-				o.CliConfig, commandLines(ConfigAddHint(o.CliConfig)+" "+defaultDaemonConfig("auth"), 3))
+				o.CliConfig, commandLines(ConfigAddHint(o.CliConfig)+" "+shellQuote(daemonCfg), 3))
 		}
 		for i, e := range existing {
 			if e.Name == o.Entry {
@@ -171,6 +195,12 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 		return nil, updateUsage(o.CliConfig, existing, fmt.Sprintf("no entry named %q in %s; nothing was\nwritten.", o.Entry, o.CliConfig))
 	}
 	e := existing[i]
+	if role := entryRole(e); notDriven(role) {
+		// Not this tool's entry: config add would not have added it, and
+		// its daemon is not this tool's to ask.
+		return nil, fmt.Errorf("entry %q is for %s, which %s does not drive\n(it drives %s); nothing was written",
+			e.Name, role, ToolName, toolRoleList())
+	}
 	up := e
 	if o.Rename != "" {
 		if err := checkRename(o, existing, e); err != nil {
@@ -193,7 +223,12 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 				DaemonConfig: o.DaemonConfig, TargetFile: o.TargetFile, DryRun: o.DryRun}, ""), 3))
 	case daemonCfg == "" && o.DaemonConfig == "":
 		with := o
-		with.DaemonConfig = defaultDaemonConfig(entryRole(e))
+		with.DaemonConfig = daemonConfigPlaceholder // an entry with no role: says nothing
+		if role := entryRole(e); role != "" {
+			if with.DaemonConfig, err = defaultDaemonConfig(role); err != nil {
+				return nil, fmt.Errorf("entry %q names no daemon config (config-file:),\nand %w", e.Name, err)
+			}
+		}
 		return nil, fmt.Errorf("entry %q names no daemon config (config-file:), and the\ndaemon is never guessed from the address. If it runs %s:\n%s\nconfig update then writes the config-file: line",
 			e.Name, with.DaemonConfig, commandLines(retryUpdate(with, o.ClientName), 3))
 	case daemonCfg == "":
@@ -374,32 +409,49 @@ func roleOrUnknown(role string) string {
 
 // updateUsage is the refusal of a config update that cannot go ahead as
 // given: lead says why, and one line per entry of cfg gives the command
-// that fixes it (entryFix), so that the first refusal is the only one.
+// that fixes it (entryFix), so that the first refusal is the only one. An
+// entry with no such command says why instead: another tool's, or one whose
+// role has no daemon record.
 func updateUsage(cfg string, entries []ApiDetails, lead string) error {
 	if len(entries) == 0 {
+		daemonCfg, err := adviceDaemonConfig("")
+		if err != nil {
+			return fmt.Errorf("%s\nThe CLI config %s has no entries, and\n%w", lead, cfg, err)
+		}
 		return fmt.Errorf("%s\nThe CLI config %s has no entries. This adds one:\n%s",
-			lead, cfg, commandLines(ConfigAddHint(cfg)+" "+defaultDaemonConfig("auth"), 3))
+			lead, cfg, commandLines(ConfigAddHint(cfg)+" "+shellQuote(daemonCfg), 3))
 	}
 	type row struct{ name, state, fix string }
 	rows := make([]row, len(entries))
 	wn, ws := 0, 0
 	for i, e := range entries {
-		state, fix := entryFix(cfg, e)
+		state, fix, err := entryFix(cfg, e)
+		if err != nil {
+			state = err.Error() // no fix to print for it: the error says why
+		}
 		rows[i] = row{e.Name, state, fix}
-		wn, ws = max(wn, len(e.Name)), max(ws, len(state))
+		wn = max(wn, len(e.Name))
+		if fix != "" {
+			ws = max(ws, len(state))
+		}
 	}
 	fits := true
 	for _, r := range rows {
-		if 3+wn+2+ws+2+len(r.fix) > 72 {
+		if r.fix != "" && 3+wn+2+ws+2+len(r.fix) > 72 {
 			fits = false
 		}
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\nYour entries in %s:\n", lead, cfg)
 	for _, r := range rows {
-		if fits {
+		switch {
+		case r.fix == "" && fits:
+			fmt.Fprintf(&b, "   %-*s  %s\n", wn, r.name, r.state)
+		case r.fix == "":
+			fmt.Fprintf(&b, "   %s: %s\n", r.name, r.state)
+		case fits:
 			fmt.Fprintf(&b, "   %-*s  %-*s  %s\n", wn, r.name, ws, r.state, r.fix)
-		} else {
+		default:
 			fmt.Fprintf(&b, "   %s (%s):\n%s\n", r.name, r.state, commandLines(r.fix, 6))
 		}
 	}
@@ -408,30 +460,43 @@ func updateUsage(cfg string, entries []ApiDetails, lead string) error {
 
 // entryFix says what state entry e of the CLI config cfg is in, and the
 // config update command for it: --rename for an old name, --repin for an
-// entry with pins, else --cert.
-func entryFix(cfg string, e ApiDetails) (state, fix string) {
+// entry with pins, else --cert. An entry of a role the tool does not drive
+// has none. A fix that must name the daemon config of an entry that names
+// none, when its role has no daemon record, is that error
+// (likelyDaemonConfig).
+func entryFix(cfg string, e ApiDetails) (state, fix string, err error) {
+	if role := entryRole(e); notDriven(role) {
+		return ToolName + " does not drive " + role, "", nil
+	}
 	cmd := cliFor(cfg) + " config update " + shellQuote(e.Name)
 	rename := ""
 	if n := renamedTo(e); n != "" {
 		rename = " --rename " + shellQuote(n)
 	}
-	daemon := ""
-	if e.ConfigFile == "" {
-		daemon = " --daemon-config " + shellQuote(likelyDaemonConfig(e))
+	// withDaemon adds the daemon config an entry without config-file: needs.
+	withDaemon := func(state, c string) (string, string, error) {
+		if e.ConfigFile == "" {
+			daemonCfg, err := likelyDaemonConfig(e)
+			if err != nil {
+				return state, "", err
+			}
+			c += " --daemon-config " + shellQuote(daemonCfg)
+		}
+		return state, c, nil
 	}
 	switch {
 	case usesCert(e) && rename != "":
-		return "old name", cmd + rename
+		return "old name", cmd + rename, nil
 	case usesCert(e):
-		return "pinned", cmd + " --repin" + daemon
+		return withDaemon("pinned", cmd+" --repin")
 	case e.BaseURL == "" && rename != "":
-		return "old name", cmd + rename
+		return "old name", cmd + rename, nil
 	case e.BaseURL == "":
-		return "socket only", cmd + " --cert" + daemon
+		return withDaemon("socket only", cmd+" --cert")
 	case rename != "":
-		return "old name", cmd + rename + " --cert" + daemon
+		return withDaemon("old name", cmd+rename+" --cert")
 	}
-	return "no pins", cmd + " --cert" + daemon
+	return withDaemon("no pins", cmd+" --cert")
 }
 
 // retryUpdate is o's config update, enrolling as client (--cert, when

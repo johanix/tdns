@@ -317,13 +317,29 @@ func updateProblem(dst string) error {
 // in its stop reply (an older one) to wind down. A variable for the tests.
 var restartOldDaemonWait = 4 * time.Second
 
-// mustDaemonStartFlags is daemonStartFlags, exiting on its refusal.
-// lifecycleClient is the client daemon start, stop and restart use. They
-// ask the daemon whether it runs, and need no API beyond that: starting
-// needs only the command. So it is the entry's client when that can be
-// built, else the daemon's local admin socket from its config, which is
-// not there until the daemon runs (start then starts it, stop has nothing
-// to stop). With neither, the entry's own refusal.
+// lifecycleEntry is role's apiservers entry, the one daemon start, stop
+// and restart act on. Without it they stop here, before anything is
+// stopped or started, with GetApiClient's refusal (roleEntry), the one
+// every command that talks to role's daemon gives: an unknown role, an
+// entry under its old name, or no entry and the config add that makes
+// one. No entry, no communication: no default daemon config's socket
+// stands in for a missing entry, and no other role's entry (auth) for an
+// unknown role.
+func lifecycleEntry(role string) *ApiDetails {
+	ad, err := roleEntry(role)
+	if err != nil {
+		dieOn(err)
+	}
+	return ad
+}
+
+// lifecycleClient is the client daemon start, stop and restart use for
+// role's entry ad (lifecycleEntry). They ask the daemon whether it runs,
+// and need no API beyond that: starting needs only the command. So it is
+// the entry's client when that can be built, else the daemon's local admin
+// socket from its config, which is not there until the daemon runs (start
+// then starts it, stop has nothing to stop). With neither, the entry's own
+// refusal.
 func lifecycleClient(role string, ad *ApiDetails) *tdns.ApiClient {
 	api, err := GetApiClient(role, false)
 	if err == nil {
@@ -338,22 +354,24 @@ func lifecycleClient(role string, ad *ApiDetails) *tdns.ApiClient {
 
 // lifecycleSocketClient is lifecycleClient's fallback when the entry ad has
 // no client (err says why): its daemon's local admin socket, or err. Never
-// with --tcp, which means no socket.
+// with --tcp, which means no socket, and never without an entry (ad nil):
+// no entry, no communication.
 func lifecycleSocketClient(role string, ad *ApiDetails, err error) (*tdns.ApiClient, error) {
-	if ForceTCP {
+	if ForceTCP || ad == nil {
 		return nil, err
 	}
-	cfg := ""
-	if ad != nil {
-		cfg = ad.ConfigFile
-	}
+	cfg := ad.ConfigFile
 	// Only this host's daemon: an entry with a TCP address on another host
 	// that its daemon config does not list may be that host's daemon (as in
 	// usableDaemonSocket).
-	if ad != nil && ad.BaseURL != "" && !isUnixURL(ad.BaseURL) {
+	if ad.BaseURL != "" && !isUnixURL(ad.BaseURL) {
 		path := cfg
 		if path == "" {
-			path = defaultCfgFileForRole(role)
+			def, derr := defaultCfgFileForRole(role)
+			if derr != nil {
+				return nil, derr
+			}
+			path = def
 		}
 		_, listen := daemonSocket(path)
 		if hp := hostPort(ad.BaseURL); !listedAddress(listen, hp) && !onThisHost(hp) {
@@ -366,6 +384,7 @@ func lifecycleSocketClient(role string, ad *ApiDetails, err error) (*tdns.ApiCli
 	return nil, err
 }
 
+// mustDaemonStartFlags is daemonStartFlags, exiting on its refusal.
 func mustDaemonStartFlags(cmd *cobra.Command, ad *ApiDetails) []string {
 	flags, err := daemonStartFlags(cmd, ad)
 	if err != nil {
@@ -378,7 +397,9 @@ func mustDaemonStartFlags(cmd *cobra.Command, ad *ApiDetails) []string {
 // NewDaemonCmd returns a fresh "daemon" command tree bound to the given
 // role. Each attachment point (auth, agent, imr, scanner in tdns-cli;
 // signer, combiner, agent in mpcli; plus root "server") gets its own
-// *cobra.Command.
+// *cobra.Command. Like every command that talks to role's daemon, start,
+// stop and restart need role's entry, and a role with no RegisterRole is
+// an error (lifecycleEntry).
 func NewDaemonCmd(role string) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "daemon",
@@ -421,12 +442,9 @@ Right now this doesn't do much, but later on various services will be able to re
 				maxwait = MaxWait
 			}
 
-			// Get command from CLI config if available
-			clientKey := getClientKeyFromParent(role)
-			if clientKey == "" {
-				clientKey = "auth" // fallback for unknown roles
-			}
-			ad := getApiDetailsByClientKey(clientKey)
+			// The role's entry, or GetApiClient's refusal: no entry, no
+			// communication (lifecycleEntry).
+			ad := lifecycleEntry(role)
 
 			// Flags to pass to the daemon: --config <the entry's config-file:>
 			// (or the CLI's --config, for a canonical entry without one),
@@ -442,7 +460,7 @@ Right now this doesn't do much, but later on various services will be able to re
 			// start a process. Any other failure is StartDaemon's to
 			// report: no binary would fix it.
 			if _, _, err := api.UpdateDaemon(tdns.CommandPost{Command: "status"}, false); tdns.DaemonNotRunning(err) {
-				if err := daemonBinaryProblem(clientKey, ad, from, daemonBinary); err != nil {
+				if err := daemonBinaryProblem(ad.Name, ad, from, daemonBinary); err != nil {
 					fmt.Printf("Error: %v\n", err)
 					os.Exit(1)
 				}
@@ -461,8 +479,7 @@ Right now this doesn't do much, but later on various services will be able to re
 		Short: "Stop the management daemon",
 		Long:  `Stop the management daemon. If it was not running, then this is a no-op.`,
 		Run: func(cmd *cobra.Command, args []string) {
-			clientKey := getClientKeyFromParent(role)
-			if err := lifecycleClient(role, getApiDetailsByClientKey(clientKey)).StopDaemon(); err != nil {
+			if err := lifecycleClient(role, lifecycleEntry(role)).StopDaemon(); err != nil {
 				os.Exit(1)
 			}
 		},
@@ -472,11 +489,9 @@ Right now this doesn't do much, but later on various services will be able to re
 		Use:   "restart",
 		Short: "Stop and then start the management daemon",
 		Run: func(cmd *cobra.Command, args []string) {
-			clientKey := getClientKeyFromParent(role)
-			if clientKey == "" {
-				clientKey = "auth" // fallback for unknown roles
-			}
-			ad := getApiDetailsByClientKey(clientKey)
+			// The role's entry, or GetApiClient's refusal, before the stop:
+			// no entry, no communication (lifecycleEntry).
+			ad := lifecycleEntry(role)
 			api := lifecycleClient(role, ad)
 
 			// The flags as for start, worked out before the stop, so that a
@@ -489,7 +504,7 @@ Right now this doesn't do much, but later on various services will be able to re
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
 			// And a binary that can start the daemon again, the new one
 			// too with --update: else the stop would leave it down.
-			problem := daemonBinaryProblem(clientKey, ad, from, daemonBinary)
+			problem := daemonBinaryProblem(ad.Name, ad, from, daemonBinary)
 			if problem == nil && updateBinary {
 				problem = updateProblem(daemonBinary)
 			}

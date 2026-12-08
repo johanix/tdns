@@ -307,10 +307,10 @@ func TestImrInstanceConfigCheckUsesItsOwnConfigFile(t *testing.T) {
 		{Name: "imr", BaseURL: "http://127.0.0.1:8080/api/v1"},
 		{Name: "imr2", Role: "imr", BaseURL: "http://127.0.0.1:8081/api/v1", ConfigFile: "/etc/tdns/tdns-imr2.yaml"},
 	}}
-	if got := defaultCfgFileForRole("imr2"); got != "/etc/tdns/tdns-imr2.yaml" {
+	if got := cfgFileForRole(t, "imr2"); got != "/etc/tdns/tdns-imr2.yaml" {
 		t.Errorf("imr2 config file = %q", got)
 	}
-	if got := defaultCfgFileForRole("imr"); got != tdns.DefaultImrCfgFile {
+	if got := cfgFileForRole(t, "imr"); got != tdns.DefaultImrCfgFile {
 		t.Errorf("imr config file = %q, want the default %q", got, tdns.DefaultImrCfgFile)
 	}
 }

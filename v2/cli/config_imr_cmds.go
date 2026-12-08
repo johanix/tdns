@@ -165,7 +165,10 @@ func runImrConfigCheck(role, explicitPath string, offline bool) {
 	cfgPath := explicitPath
 	if cfgPath == "" {
 		// The entry's config-file: if it has one, else tdns-imr's default.
-		cfgPath = defaultCfgFileForRole(role)
+		var err error
+		if cfgPath, err = defaultCfgFileForRole(role); err != nil {
+			fatalf("%v", err)
+		}
 	}
 	cfgPath = absClean(cfgPath)
 

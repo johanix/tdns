@@ -21,21 +21,21 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 )
 
-// The lifecycle tests run "daemon start", "stop" and "restart" in a child
-// process (this test binary, running TestLifecycleChild), since the
+// The restart tests run "daemon start", "stop" and "restart" in a child
+// process (this test binary, running TestRestartChild), since the
 // commands exit. The daemon is a fake one on a unix socket in a temporary
 // directory, which records what it is sent. No daemon binary is ever run:
 // where a start must run one, a shell script stands in and leaves a mark.
 
-const lifecycleChildEnv = "TDNS_LIFECYCLE_CHILD"
+const restartChildEnv = "TDNS_RESTART_CHILD"
 
-// TestLifecycleChild is the child: it runs "daemon <args>" for the entry
+// TestRestartChild is the child: it runs "daemon <args>" for the entry
 // auth, whose client is the fake daemon's socket and whose command: is
 // TDNS_LIFECYCLE_COMMAND.
-func TestLifecycleChild(t *testing.T) {
-	args := os.Getenv(lifecycleChildEnv)
+func TestRestartChild(t *testing.T) {
+	args := os.Getenv(restartChildEnv)
 	if args == "" {
-		t.Skip("run by the lifecycle tests, in a child process")
+		t.Skip("run by the restart tests, in a child process")
 	}
 	if ms, err := strconv.Atoi(os.Getenv("TDNS_LIFECYCLE_STOPWAIT")); err == nil {
 		tdns.StopWait, tdns.StopPoll = time.Duration(ms)*time.Millisecond, 20*time.Millisecond
@@ -103,12 +103,12 @@ func (d *stoppableDaemon) sent() ([]string, []time.Time) {
 	return append([]string(nil), d.cmds...), append([]time.Time(nil), d.at...)
 }
 
-// runLifecycle runs "daemon <args>" in a child process, with env added.
+// runRestart runs "daemon <args>" in a child process, with env added.
 // It returns the output and the exit status.
-func runLifecycle(t *testing.T, args string, env ...string) (string, int) {
+func runRestart(t *testing.T, args string, env ...string) (string, int) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestLifecycleChild$")
-	cmd.Env = append(append(os.Environ(), lifecycleChildEnv+"="+args), env...)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRestartChild$")
+	cmd.Env = append(append(os.Environ(), restartChildEnv+"="+args), env...)
 	out, err := cmd.CombinedOutput()
 	var ee *exec.ExitError
 	switch {
@@ -171,7 +171,7 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 			os.Remove(sock)
 			d := &stoppableDaemon{}
 			d.serve(t, sock)
-			out, rc := runLifecycle(t, tc.args, append(tc.env, "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)...)
+			out, rc := runRestart(t, tc.args, append(tc.env, "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)...)
 			if cmds, _ := d.sent(); len(cmds) != 0 {
 				t.Errorf("the daemon was sent %v; want nothing (refused before the stop)", cmds)
 			}
@@ -200,7 +200,7 @@ func TestStartRefusesUpFront(t *testing.T) {
 		{"not executable", plain, "is not an executable file."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, rc := runLifecycle(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)
+			out, rc := runRestart(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)
 			if rc != 1 || !strings.Contains(out, tc.want) || strings.Contains(out, "Starting new daemon") {
 				t.Errorf("exit %d, output:\n%s\nwant exit 1 and %q, before \"Starting new daemon\"", rc, out, tc.want)
 			}
@@ -223,7 +223,7 @@ func TestStartLeavesARunningDaemonAlone(t *testing.T) {
 			os.Remove(sock)
 			d := &stoppableDaemon{}
 			d.serve(t, sock)
-			out, rc := runLifecycle(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)
+			out, rc := runRestart(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+tc.command)
 			if rc != 0 || !strings.Contains(out, "Daemon is already running. No change needed.") ||
 				strings.Contains(out, "cannot start") || strings.Contains(out, "Starting new daemon") {
 				t.Errorf("exit %d, output:\n%s\nwant exit 0 and that the daemon is already running", rc, out)
@@ -258,7 +258,7 @@ func TestStartChecksTheBinaryOnlyWhenNothingRuns(t *testing.T) {
 			c.Close()
 		}
 	}()
-	out, rc := runLifecycle(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND=")
+	out, rc := runRestart(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND=")
 	if rc != 1 || !strings.Contains(out, "there is some other problem") || strings.Contains(out, "cannot start its daemon") {
 		t.Errorf("exit %d, output:\n%s\nwant exit 1, \"some other problem\", no binary error", rc, out)
 	}
@@ -299,7 +299,7 @@ func TestRestartWaitsForThePid(t *testing.T) {
 	}}
 	d.serve(t, sock)
 
-	out, rc := runLifecycle(t, "restart", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+good, "TDNS_LIFECYCLE_STOPWAIT=3000")
+	out, rc := runRestart(t, "restart", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+good, "TDNS_LIFECYCLE_STOPWAIT=3000")
 	cmds, at := d.sent()
 	if rc != 0 || len(cmds) != 2 || cmds[0] != "stop" || cmds[1] != "status" {
 		t.Fatalf("exit %d, the daemon was sent %v; output:\n%s\nwant exit 0, stop and then status", rc, cmds, out)
@@ -332,7 +332,7 @@ func TestRestartNeverStartsASecondDaemon(t *testing.T) {
 			os.Remove(sock)
 			d := &stoppableDaemon{pid: proc.Process.Pid}
 			d.serve(t, sock)
-			out, rc := runLifecycle(t, args, "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+good, "TDNS_LIFECYCLE_STOPWAIT=500")
+			out, rc := runRestart(t, args, "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+good, "TDNS_LIFECYCLE_STOPWAIT=500")
 			if cmds, _ := d.sent(); len(cmds) != 1 || cmds[0] != "stop" {
 				t.Errorf("the daemon was sent %v; want only stop", cmds)
 			}
@@ -357,7 +357,7 @@ func TestRestartWithoutAPidWaitsAsBefore(t *testing.T) {
 	d := &stoppableDaemon{}
 	d.serve(t, sock)
 
-	out, rc := runLifecycle(t, "restart", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+good, "TDNS_LIFECYCLE_OLDWAIT=600")
+	out, rc := runRestart(t, "restart", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+good, "TDNS_LIFECYCLE_OLDWAIT=600")
 	cmds, at := d.sent()
 	if rc != 0 || len(cmds) != 2 || cmds[0] != "stop" || cmds[1] != "status" {
 		t.Fatalf("exit %d, the daemon was sent %v; output:\n%s\nwant exit 0, stop and then status", rc, cmds, out)
@@ -386,7 +386,7 @@ func TestRestartAgainWhileTheOldDaemonWindsDown(t *testing.T) {
 	d := &stoppableDaemon{pid: proc.Process.Pid, closeOnStop: true}
 	d.serve(t, sock)
 
-	out, rc := runLifecycle(t, "restart", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+bin, "TDNS_LIFECYCLE_STOPWAIT=300")
+	out, rc := runRestart(t, "restart", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND="+bin, "TDNS_LIFECYCLE_STOPWAIT=300")
 	if rc != 1 || !strings.Contains(out, "is still shutting down after 0.3 s") {
 		t.Fatalf("first restart: exit %d, output:\n%s\nwant exit 1, still shutting down", rc, out)
 	}
@@ -404,8 +404,8 @@ func TestRestartAgainWhileTheOldDaemonWindsDown(t *testing.T) {
 	}
 
 	const oldWait = 800 * time.Millisecond
-	cmd := exec.Command(os.Args[0], "-test.run=^TestLifecycleChild$")
-	cmd.Env = append(os.Environ(), lifecycleChildEnv+"=restart", "TDNS_LIFECYCLE_SOCK="+sock,
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRestartChild$")
+	cmd.Env = append(os.Environ(), restartChildEnv+"=restart", "TDNS_LIFECYCLE_SOCK="+sock,
 		"TDNS_LIFECYCLE_COMMAND="+bin, "TDNS_LIFECYCLE_OLDWAIT="+strconv.Itoa(int(oldWait/time.Millisecond)))
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf

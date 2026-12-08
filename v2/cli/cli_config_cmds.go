@@ -15,8 +15,10 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -101,19 +103,7 @@ func newConfigAddCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "add <daemon-config.yaml>",
 		Short: "Add the daemon described by a daemon config file to the CLI config",
-		Long: `Reads a daemon's own config (tdns-auth, tdns-agent or tdns-imr) and adds
-one apiservers: entry for that daemon to the CLI config. Run it as root on
-the daemon's host: it asks the daemon over its local admin socket.
-
-  ` + ToolName + ` config add /etc/tdns/tdns-auth2.yaml
-
-The daemon type comes from service.name (or, for tdns-imr, from having an
-imrengine: block and no service: block), and failing that from the file
-name; --role overrides it. An entry's name is the command word that
-reaches it. The first daemon of a type is named after the type ("auth",
-"agent", "imr": ` + ToolName + ` auth ...). Any further one is named after the
-file (tdns-auth2.yaml -> auth2) unless --name says otherwise, reached as
-"` + ToolName + ` auth2 ...".
+		Long: configAddIntro() + `
 
 A running daemon takes TLS clients once its access file is there:
 <config dir>/<config name>-access.yaml, or apiserver.access-file. The
@@ -146,7 +136,7 @@ exist.`,
 			printAddResult(os.Stdout, res, o.DryRun, o.CliConfig)
 		},
 	}
-	c.Flags().StringVar(&o.Role, "role", "", "daemon type: auth, agent or imr (default: detect from the daemon config)")
+	c.Flags().StringVar(&o.Role, "role", "", "daemon type: "+orList(toolRoles())+" (default: detect from the daemon config)")
 	c.Flags().StringVar(&o.Name, "name", "", "name (and command word) for the entry (default: from the file name)")
 	c.Flags().StringVar(&o.ClientName, "client-name", "", "your name in the daemon's access file (default: user-host, as client init)")
 	c.Flags().StringVar(&o.TargetFile, "file", "", "file to add the entry to, if the apiservers: list is not in the CLI config itself (an include or cli.localconfig)")
@@ -211,7 +201,30 @@ type AddResult struct {
 	AccessMissing string
 }
 
-var addableRoles = map[string]bool{"auth": true, "agent": true, "imr": true}
+// configAddIntro is the start of config add's help, built from the roles
+// the tool drives (toolRoles) and its name when the command is built.
+func configAddIntro() string {
+	roles := toolRoles()
+	var quoted []string
+	for _, r := range roles {
+		quoted = append(quoted, fmt.Sprintf("%q", roleEntryName(r)))
+	}
+	intro := "Reads the config of a daemon " + ToolName + " drives (" + orList(roles) + ") and adds one apiservers: entry for that daemon to the CLI config. Run it as root on the daemon's host: it asks the daemon over its local admin socket."
+	how := "The daemon type comes from service.name"
+	if slices.Contains(roles, "imr") && replacedImr() == nil {
+		how += " (or, for tdns-imr, from having an imrengine: block and no service: block)"
+	}
+	how += ", and failing that from the file name; --role overrides it. An entry's name is the command word that reaches it."
+	if len(roles) > 0 {
+		how += " The first daemon of a type is named after the type (" + strings.Join(quoted, ", ") + ": " + ToolName + " " + roleEntryName(roles[0]) + " ...)."
+	}
+	example := ""
+	if _, file, name, ok := instanceExample(); ok {
+		example = "\n\n  " + ToolName + " config add " + file
+		how += " Any further one is named after the file (" + filepath.Base(file) + " -> " + name + ") unless --name says otherwise, reached as \"" + ToolName + " " + name + " ...\"."
+	}
+	return strings.Join(wrapText(intro, 72), "\n") + example + "\n\n" + strings.Join(wrapText(how, 72), "\n")
+}
 
 // newCliConfigHeader starts a CLI config that config add creates.
 func newCliConfigHeader() string {
@@ -229,8 +242,13 @@ func newCliConfigHeader() string {
 // the one leftover is an enrolled pin with no entry, which the next run
 // reuses. Only the CLI config is locked, and only for its own edit.
 func AddDaemonConfig(o AddOptions) (*AddResult, error) {
-	if o.Role != "" && !addableRoles[o.Role] {
-		return nil, fmt.Errorf("--role must be one of auth, agent, imr (got %q)", o.Role)
+	if o.Role != "" {
+		if !slices.Contains(toolRoles(), o.Role) {
+			return nil, fmt.Errorf("--role must be one of %s (got %q)", toolRoleList(), o.Role)
+		}
+		if _, err := roleDaemon(o.Role); err != nil {
+			return nil, err
+		}
 	}
 	info, err := ReadDaemonApi(o.DaemonConfig, o.Role)
 	if err != nil {
@@ -375,14 +393,18 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 }
 
 // chooseEntryName fills in entry.Name and entry.Role: after the daemon's
-// config file (deriveInstanceName), or --name. The file whose name gives the
-// role's name (tdns-auth.yaml: auth) has the role's entry, whichever order
-// the daemons are added in; tdns-auth2.yaml is auth2. A role with no
-// instance tree has its one entry whatever the file is called.
+// config file (deriveInstanceName), or --name. The file that is the role's
+// own has the role's entry, whichever order the daemons are added in: its
+// derived name is the role's name or one of its daemon record's words
+// (tdns-auth.yaml: auth; tdns-mpsigner.yaml and tdns-mp-signer.yaml:
+// signer), or it is the record's default config. tdns-auth2.yaml is
+// auth2. A role with no instance tree has its one entry whatever the file
+// is called.
 func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []ApiDetails, o AddOptions) error {
-	roleName := roleToClientKey[role] // auth, agent, imr
-	if roleName == "" {
-		roleName = role
+	roleName := roleEntryName(role) // auth, agent, imr
+	d, err := roleDaemon(role)
+	if err != nil {
+		return err
 	}
 	used := map[string]bool{}
 	oldHolder := "" // an entry with the old name of this role's entry
@@ -431,18 +453,27 @@ func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []
 
 	_, hasInstances := knownInstanceRoles[role]
 	derived := deriveInstanceName(o.DaemonConfig)
+	// The file is the role's own: named after the role or its daemon, or
+	// the role's default config. The derived name is read as detection
+	// reads a name (daemonWords), so that the file detected as the role's
+	// is its entry: tdns-mp-signer.yaml is tdns-mpsigner.yaml, the one
+	// word mpsigner. tdns-m-p-signer.yaml is three words, as in detection.
+	dw := daemonWords(derived)
+	rolesFile := derived != "" && (derived == roleName || slices.Contains(d.Words, derived) ||
+		len(dw) == 1 && slices.Contains(d.Words, dw[0])) ||
+		resolvedPath(o.DaemonConfig) == resolvedPath(d.DefaultConfig)
 	// The add would be the role's entry: named so, or by its file, or the
 	// role's only possible entry.
-	roleEntry := o.Name == roleName ||
-		(o.Name == "" && (derived == roleName || !hasInstances))
+	isRoleEntry := o.Name == roleName ||
+		(o.Name == "" && (rolesFile || !hasInstances))
 	switch {
-	case roleEntry && !used[roleName] && oldHolder != "":
+	case isRoleEntry && !used[roleName] && oldHolder != "":
 		return oldNameRefusal()
-	case o.Name == "" && roleEntry && !used[roleName]:
+	case o.Name == "" && isRoleEntry && !used[roleName]:
 		asRoleEntry()
 	case o.Name == "":
 		base := derived
-		if base == "" || base == roleName {
+		if base == "" || rolesFile {
 			base = role
 		}
 		name := freeName(base, taken)
@@ -1056,18 +1087,24 @@ func (o *fileOverlay) OpenFile(name string, flag int, perm os.FileMode) (afero.F
 
 // MissingCliConfig is the refusal for cmd, which needs the CLI config cfg,
 // when cfg is not there: the config add that creates it, for the daemon cmd
-// is for (the role of its top-level command; auth when it names none).
+// is for (the role of its top-level command, when the tool drives it; the
+// tool's first role when it names none). A role with no daemon record
+// gets that error instead.
 func MissingCliConfig(cmd *cobra.Command, cfg string) string {
-	role := "auth"
+	role := ""
 	for c := cmd; c != nil && c.HasParent(); c = c.Parent() {
 		if !c.Parent().HasParent() {
-			if _, ok := builtinRoles()[c.Name()]; ok {
+			if _, ok := builtinRoles()[c.Name()]; ok && drives(c.Name()) {
 				role = c.Name()
 			}
 		}
 	}
+	daemonCfg, err := adviceDaemonConfig(role)
+	if err != nil {
+		return fmt.Sprintf("no CLI config %s, and\n%v", cfg, err)
+	}
 	return fmt.Sprintf("no CLI config %s. Create it with:\n%s", cfg,
-		commandLines(ConfigAddHint(cfg)+" "+shellQuote(defaultDaemonConfig(role)), 3))
+		commandLines(ConfigAddHint(cfg)+" "+shellQuote(daemonCfg), 3))
 }
 
 // ConfigAddHint is the `config add` command line that writes cfg, the CLI
@@ -1097,8 +1134,11 @@ var reShellSafe = regexp.MustCompile(`^[A-Za-z0-9_./:@%+=,-]+$`)
 
 // shellQuote returns s as one shell word: as it stands when that is safe,
 // single-quoted otherwise, so advice pasted into a shell runs as printed.
+//
+// The placeholder for a daemon config (daemonConfigPlaceholder) stays as
+// it is: it is for the operator to replace, not to paste.
 func shellQuote(s string) string {
-	if reShellSafe.MatchString(s) {
+	if reShellSafe.MatchString(s) || s == daemonConfigPlaceholder {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
@@ -1294,7 +1334,19 @@ func BuildListRows(root *cobra.Command, entries []ApiDetails) []ListRow {
 		case v.RoleEntry != "":
 			r.Command, r.Kind, r.Status = v.RoleEntry, v.RoleEntry, "ok"
 			if r.ConfigFile == "" {
-				r.ConfigFile = defaultDaemonConfig(v.RoleEntry) + " (default)"
+				if def, err := defaultDaemonConfig(v.RoleEntry); err != nil {
+					r.ConfigFile, r.Status = "-", "error: "+err.Error()
+				} else {
+					r.ConfigFile = def + " (default)"
+				}
+			}
+		case v.NotDriven != "":
+			r.Kind, r.Status = v.NotDriven, "ignored: "+ToolName+" does not drive "+v.NotDriven
+			if !v.Canonical {
+				r.Kind = "instance of " + e.Role
+			}
+			if r.ConfigFile == "" {
+				r.ConfigFile = "-"
 			}
 		case v.Canonical:
 			r.Kind, r.Status = "other", "no command tree in this CLI"
@@ -1305,6 +1357,10 @@ func BuildListRows(root *cobra.Command, entries []ApiDetails) []ListRow {
 			}
 			if v.Wire {
 				r.Command, r.Status = e.Name, "ok"
+				// With no config-file:, its role's default config.
+				if _, err := roleDaemon(e.Role); err != nil && e.ConfigFile == "" {
+					r.Status = "error: " + err.Error()
+				}
 			} else {
 				r.Status = "ignored: " + trimEntryPrefix(v.Why)
 			}
@@ -1329,16 +1385,6 @@ func commandsWithoutInstances(root *cobra.Command) *cobra.Command {
 		s.AddCommand(&cobra.Command{Use: c.Name(), Aliases: c.Aliases})
 	}
 	return s
-}
-
-func defaultDaemonConfig(role string) string {
-	switch role {
-	case "agent":
-		return tdns.DefaultAgentCfgFile
-	case "imr":
-		return tdns.DefaultImrCfgFile
-	}
-	return tdns.DefaultAuthCfgFile
 }
 
 // trimEntryPrefix drops the `apiservers entry "x": ` lead from a refusal, which
@@ -1507,7 +1553,13 @@ func samePinWarning(cfg string, names []string, es []ApiDetails, pin string) str
 // warningText is msg wrapped in lines of at most 72, the first of them with
 // room for the "Warning: " its printer puts before it.
 func warningText(msg string) string {
-	const lead = "Warning: "
+	return textAfter("Warning: ", msg)
+}
+
+// textAfter is msg wrapped in lines of at most 72, the first of them with
+// room for lead, which its printer puts before it ("Error: ", or the
+// tool's name and ": ").
+func textAfter(lead, msg string) string {
 	lines := wrapText(lead+msg, 72)
 	lines[0] = strings.TrimPrefix(lines[0], lead)
 	return strings.Join(lines, "\n")

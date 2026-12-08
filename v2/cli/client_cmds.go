@@ -284,13 +284,26 @@ func pemCertPin(data []byte) (string, error) {
 
 // daemonSocketClient is a client for the local admin socket of role's
 // daemon: the daemon of daemonCfg (--daemon-config) when it is set, else of
-// the role's daemon config (its entry's config-file:, else the default).
-// Every request names that config, so another daemon on the socket refuses
-// it (412) before it acts on it.
+// the daemon config of role's entry (its config-file:, else the role's
+// default). Every request names that config, so another daemon on the
+// socket refuses it (412) before it acts on it.
 func daemonSocketClient(role, daemonCfg string) (*tdns.ApiClient, error) {
 	cfg := daemonCfg
 	if cfg == "" {
-		cfg = defaultCfgFileForRole(role)
+		// No entry, no communication: without --daemon-config the entry
+		// names the daemon, and with no entry there is none to talk to.
+		// The refusal is GetApiClient's (roleEntry), as for every command
+		// that talks to role's daemon; no default daemon config stands in.
+		// --daemon-config is the explicit way to a daemon the CLI config
+		// has no entry for.
+		if _, err := roleEntry(role); err != nil {
+			return nil, err
+		}
+		def, err := defaultCfgFileForRole(role)
+		if err != nil {
+			return nil, err
+		}
+		cfg = def
 	}
 	info, err := ReadDaemonApi(cfg, effectiveRole(role))
 	// An entry without config-file: may reach another daemon altogether;
@@ -527,17 +540,23 @@ them as root on the daemon's host. The daemon checks every change with
 its validator, writes it atomically (the previous file is kept as .prev)
 and puts it in force at once.
 
-Roles are read-only and read-write. Admin is the local socket's alone.`, role),
+The daemon is the one of the CLI config's entry for %s.
+With no entry the commands refuse, as every command that talks to the
+daemon does, unless --daemon-config names the daemon's config.
+
+Roles are read-only and read-write. Admin is the local socket's alone.`, role, role),
 	}
 	c.PersistentFlags().BoolVar(&dryRun, "dry-run", false, "show the resulting file; change nothing")
 	c.PersistentFlags().StringVar(&daemonCfg, "daemon-config", "",
-		"the daemon's config file (default: the one the role's entry names, else the role's default)")
+		"the daemon's config file (default: the daemon of the role's entry, which is then needed)")
 	c.PersistentFlags().Bool("no-reload", false, "ignored")
 	_ = c.PersistentFlags().MarkDeprecated("no-reload", "the daemon puts every change it writes in force; the flag is ignored")
+	// dieOn, not fatalf: with no entry (and no --daemon-config) the
+	// refusal is GetApiClient's, printed as every command prints it.
 	send := func(post tdns.AccessPost) {
 		post.DryRun = dryRun
 		if err := runAccess(role, daemonCfg, post); err != nil {
-			fatalf("%v", err)
+			dieOn(err)
 		}
 	}
 
@@ -602,7 +621,7 @@ Roles are read-only and read-write. Admin is the local socket's alone.`, role),
 		Args:  cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
 			if err := runAccess(role, daemonCfg, tdns.AccessPost{Command: "list"}); err != nil {
-				fatalf("%v", err)
+				dieOn(err)
 			}
 		},
 	}

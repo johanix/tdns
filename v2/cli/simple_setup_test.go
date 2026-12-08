@@ -128,7 +128,11 @@ func TestRefusalsPrintCommandsThatExist(t *testing.T) {
 		if errors.As(err, &r) {
 			refusals = append(refusals, "\n   "+r.fix)
 		}
-		refusals = append(refusals, "\n   "+updateFix(e, "--repin"))
+		fix, err := updateFix(e, "--repin")
+		if err != nil {
+			t.Fatalf("updateFix(%s): %v", e.Name, err)
+		}
+		refusals = append(refusals, "\n   "+fix)
 	}
 	allEntries = entries
 	t.Cleanup(func() { allEntries = nil })
@@ -407,13 +411,18 @@ func TestCommandLinesKeepsQuotedWords(t *testing.T) {
 // daemon start, stop and restart need no API client: an entry without one
 // (no baseurl, its daemon not running yet) gets its daemon's local admin
 // socket. Not for an entry whose TCP address its daemon config does not
-// list: that may be another host's daemon.
+// list: that may be another host's daemon. Not with no entry at all: no
+// entry, no communication (daemon_lifecycle_test.go runs the commands).
 func TestLifecycleFallsBackToTheSocket(t *testing.T) {
 	dir := shortSockDir(t)
 	cfg := filepath.Join(dir, "tdns-auth2.yaml")
 	sock := filepath.Join(dir, "a2.sock")
 	writeFile(t, cfg, daemonYAML("TDNS-AUTH", "127.0.0.1:8995", "   socket: "+sock+"\n"))
 	noClient := errors.New("no client")
+
+	if c, err := lifecycleSocketClient("auth", nil, noClient); err != noClient || c != nil {
+		t.Errorf("no entry: %v, %+v; want no client and the entry's error", err, c)
+	}
 
 	c, err := lifecycleSocketClient("auth", &ApiDetails{Name: "auth2", Role: "auth", ConfigFile: cfg}, noClient)
 	if err != nil || c == nil || c.BaseUrl != "http://localhost/api/v1" {
@@ -519,6 +528,15 @@ func TestStaleLocalAddressUsesTheSocket(t *testing.T) {
 	if got, note := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8084/api/v1"}); got != sock || note != "" {
 		t.Errorf("its own address: %q, note %q", got, note)
 	}
+	// An entry of a role the tool does not drive: the warning, without a
+	// fix that config update would refuse.
+	withCleanRoleDaemons(t)
+	ToolRoles = []string{"auth", "agent"}
+	got, note = usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"})
+	if got != sock || !strings.Contains(note, "127.0.0.1:8075 is not one") || strings.Contains(note, "config update") || strings.Contains(note, "fixes") {
+		t.Errorf("stale local address, imr not driven: %q, note %q", got, note)
+	}
+	ToolRoles = nil
 	if got, _ := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://192.0.2.1:8084/api/v1"}); got != "" {
 		t.Errorf("another host's address used this host's socket %q", got)
 	}

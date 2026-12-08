@@ -148,19 +148,19 @@ func TestConfigCheckResolvesPerInstancePaths(t *testing.T) {
 		{Name: "thirdauth", Role: "auth", BaseURL: "https://127.0.0.1:8991/api/v1"},
 	}}
 
-	if got := defaultCfgFileForRole("sectdns"); got != "/etc/tdns/sec-tdns-auth.yaml" {
+	if got := cfgFileForRole(t, "sectdns"); got != "/etc/tdns/sec-tdns-auth.yaml" {
 		t.Errorf("sectdns config file = %q, want the instance's own", got)
 	}
 	// No config-file: on the entry -- fall back to the flavour's compiled-in
 	// default rather than inventing a path.
-	if got := defaultCfgFileForRole("thirdauth"); got != tdns.DefaultAuthCfgFile {
+	if got := cfgFileForRole(t, "thirdauth"); got != tdns.DefaultAuthCfgFile {
 		t.Errorf("thirdauth config file = %q, want %q", got, tdns.DefaultAuthCfgFile)
 	}
 	// Built-in roles are untouched.
-	if got := defaultCfgFileForRole("auth"); got != tdns.DefaultAuthCfgFile {
+	if got := cfgFileForRole(t, "auth"); got != tdns.DefaultAuthCfgFile {
 		t.Errorf("auth config file = %q, want %q", got, tdns.DefaultAuthCfgFile)
 	}
-	if got := defaultCfgFileForRole("agent"); got != tdns.DefaultAgentCfgFile {
+	if got := cfgFileForRole(t, "agent"); got != tdns.DefaultAgentCfgFile {
 		t.Errorf("agent config file = %q, want %q", got, tdns.DefaultAgentCfgFile)
 	}
 
@@ -196,7 +196,7 @@ func TestConfigFileHonouredOnCanonicalAndInstanceEntries(t *testing.T) {
 		{"agent", "/etc/tdns/custom-agent.yaml"},     // ditto
 		{"sectdns", "/etc/tdns/custom-sectdns.yaml"}, // raw name
 	} {
-		if got := defaultCfgFileForRole(tc.role); got != tc.want {
+		if got := cfgFileForRole(t, tc.role); got != tc.want {
 			t.Errorf("defaultCfgFileForRole(%q) = %q, want %q", tc.role, got, tc.want)
 		}
 	}
@@ -208,7 +208,7 @@ func TestConfigFileHonouredOnCanonicalAndInstanceEntries(t *testing.T) {
 		{Name: "sectdns", Role: "auth"},
 	}}
 	for _, role := range []string{"auth", "sectdns"} {
-		if got := defaultCfgFileForRole(role); got != tdns.DefaultAuthCfgFile {
+		if got := cfgFileForRole(t, role); got != tdns.DefaultAuthCfgFile {
 			t.Errorf("defaultCfgFileForRole(%q) = %q, want the compiled-in %q",
 				role, got, tdns.DefaultAuthCfgFile)
 		}
@@ -282,7 +282,7 @@ func TestAgentFlavouredInstanceIsClassifiedAsAnAgent(t *testing.T) {
 	if roleHasConfigPaths("secagent") {
 		t.Error("secagent: /config/paths discovery enabled, but only tdns-auth serves it")
 	}
-	if got := defaultCfgFileForRole("secagent"); got != "/etc/tdns/sec-tdns-agent.yaml" {
+	if got := cfgFileForRole(t, "secagent"); got != "/etc/tdns/sec-tdns-agent.yaml" {
 		t.Errorf("defaultCfgFileForRole(secagent) = %q, want the instance's own file", got)
 	}
 	// And an auth instance is still an auth instance.

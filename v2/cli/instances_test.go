@@ -116,8 +116,8 @@ func withCleanRoleRegistry(t *testing.T) {
 	}
 	// What the wiring recorded is part of the same state: InitApiClients
 	// reads it.
-	savedWired := wiredInstances
-	wiredInstances = map[string]ApiDetails{}
+	savedWired, savedClient := wiredInstances, clientInstances
+	wiredInstances, clientInstances = map[string]ApiDetails{}, map[string]ApiDetails{}
 	// So is the instance-role registry: a test that registers a role with
 	// RegisterInstanceRole must not leave it for the tests after it (the
 	// "unknown role" case below relies on combiner having no tree).
@@ -127,7 +127,7 @@ func withCleanRoleRegistry(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		roleToClientKey = saved
-		wiredInstances = savedWired
+		wiredInstances, clientInstances = savedWired, savedClient
 		knownInstanceRoles = savedRoles
 	})
 }

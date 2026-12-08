@@ -333,6 +333,15 @@ changed in the PR.
   admin socket to see whether it runs. Not when the entry's TCP address is
   on another host and its daemon config does not list it: that may be
   another host's daemon. Never with `--tcp`.
+  2026-12-07: they still need the entry. As built here (823687ba), a role
+  with no entry also fell back to the socket of the role's default daemon
+  config. That is gone (Johan: no entry, no communication), and so is an
+  older fallback (af8e1f66, 2026-04-22): `start` and `restart` took the
+  `auth` entry for a role with no client key, which is now an error. With
+  no entry they refuse, before anything is stopped or started, with the
+  missing-entry refusal every command that talks to a daemon gives. The
+  `client` commands, which went to the role's default daemon config, now
+  refuse the same way unless `--daemon-config` names the daemon's config.
 - **An entry whose TCP address its daemon config does not list:** when
   the address is on this host (loopback, or one of its own addresses), it
   is a stale address of this host's daemon. A scoped address
