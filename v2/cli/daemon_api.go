@@ -334,7 +334,8 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 	}
 	fileMp := mp(fileWords)
 	// The role service.name decides, as daemon start takes it too
-	// (roleLaunch): one decision, so the two cannot drift apart.
+	// (roleLaunch, configRole): one decision, so the two cannot drift
+	// apart.
 	switch fromName := serviceNameRole(serviceName); {
 	case len(nameRoles) == 1 && replacedIn(nameWords) != nil:
 		return drivenAndReplaced("service.name", serviceName, nameRoles[0], *replacedIn(nameWords))
@@ -390,8 +391,9 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 // tdns-mp daemon the tool does not drive, and no replaced daemon. "" when
 // the service.name does not decide (detectDaemonRole then goes on to
 // other evidence, or refuses). detectDaemonRole takes its answer, after
-// its refusals by name, and roleLaunch asks it: config add and daemon
-// start make one decision on a config named for another role's program.
+// its refusals by name, and roleLaunch takes detectDaemonRole's
+// (configRole): config add and daemon start make one decision on a
+// config named for another role's program.
 func serviceNameRole(serviceName string) string {
 	words := daemonWords(serviceName)
 	driven := toolRoles()

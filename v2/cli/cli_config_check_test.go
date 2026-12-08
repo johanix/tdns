@@ -398,7 +398,9 @@ func TestConfigCheckNamesCommonCommandEntriesOfOtherHosts(t *testing.T) {
 // config check warns, as start and restart refuse, about an entry of
 // this host whose config file is not there, though its name picks a
 // binary that is (configFileProblem): the new daemon could not load it.
-// One this user may not read gets the note to run config check as root.
+// So with an include: of it that is gone. One this user may not read,
+// or whose include: he may not, gets the note to run config check as
+// root.
 func TestConfigCheckWarnsAboutAMissingConfigFile(t *testing.T) {
 	withCleanRoleRegistry(t)
 	dir := shortSockDir(t)
@@ -424,9 +426,35 @@ func TestConfigCheckWarnsAboutAMissingConfigFile(t *testing.T) {
 	if lv := launchWarnings(root, entries, ""); len(lv.warnings) != 0 || len(lv.notes()) != 0 {
 		t.Errorf("config there: %+v, want nothing", lv)
 	}
+	// An include: of it that is gone: the daemon loads that too.
+	inc := filepath.Join(dir, "auth2-inc.yaml")
+	writeFile(t, cfg, "include:\n   - auth2-inc.yaml\n")
+	lv = launchWarnings(root, entries, "")
+	want = "entry \"auth2\" cannot start its daemon: its config file\n   " + cfg + "\nincludes\n   " + inc + "\nwhich does not exist.\n" + fixInclude
+	if len(lv.warnings) != 1 || lv.warnings[0] != want || len(lv.notes()) != 0 {
+		t.Errorf("missing include: warnings\n%s\nnotes %q\nwant:\n%s", strings.Join(lv.warnings, "\n--\n"), lv.notes(), want)
+	}
+	for _, w := range lv.warnings {
+		checkWidth(t, "Warning: "+w)
+	}
+	writeFile(t, inc, "service:\n   name: TDNS-AUTH\n")
+	if lv := launchWarnings(root, entries, ""); len(lv.warnings) != 0 || len(lv.notes()) != 0 {
+		t.Errorf("include there: %+v, want nothing", lv)
+	}
 	// Root reads it anyway.
 	if os.Geteuid() == 0 {
 		return
+	}
+	// An include: this user may not read: the note, as for the file.
+	if err := os.Chmod(inc, 0); err != nil {
+		t.Fatal(err)
+	}
+	lv = launchWarnings(root, entries, "")
+	if notes := lv.notes(); len(lv.warnings) != 0 || len(notes) != 1 || notes[0] != "config not readable, daemon start not judged (run as root): auth2." {
+		t.Errorf("unreadable include: warnings %q, notes %q; want no warning and the note", lv.warnings, notes)
+	}
+	if err := os.Chmod(inc, 0o644); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Chmod(cfg, 0); err != nil {
 		t.Fatal(err)

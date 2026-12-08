@@ -329,10 +329,12 @@ func launchCommandWith(ad *ApiDetails, common string) (command, from string, err
 //   - Its name or, for a name of no program, its service.name names
 //     another role's program (tdns-imr.yaml, or TDNS-IMR in west.yaml
 //     under auth): a refusal. The entry is filed under the wrong role.
-//     Unless, for a name, its service.name names the entry's role
-//     (TDNS-AUTH in west-tdns-agent.yaml under auth): config add files a
-//     config by its service.name first (serviceNameRole), and it runs
-//     bin. Not when the config cannot be read: the name decides.
+//     Unless, for a name, config add files the config under the entry's
+//     role all the same (configRole): by its service.name (TDNS-AUTH in
+//     west-tdns-agent.yaml under auth), or by tdns-imr's shape (an
+//     imrengine: block, no service: block, in west-tdns-auth.yaml under
+//     imr). Then it runs bin. Not when the config cannot be read: the
+//     name decides.
 //   - A name of no program: its service.name, an instance's suffix
 //     allowed (programInServiceName). One of the role's AltBinaries
 //     (TDNS-SIGNER, or TDNS-SIGNER-WEST, in signer.yaml) is refused: a
@@ -351,11 +353,11 @@ func roleLaunch(ad *ApiDetails, role, bin string) (path, from string, err error)
 		case p.role != role:
 			refusal := configRefusal(ad, fmt.Sprintf("is named for %s, a daemon of the %s role, but the entry's role is %s.",
 				p.name, p.role, role), otherRoleFix(p.role))
-			name, rerr := configServiceName(ad.ConfigFile)
+			filed, rerr := configRole(ad.ConfigFile)
 			switch {
 			case rerr != nil:
 				return "", "", unreadConfig{refusal, rerr}
-			case serviceNameRole(name) == role:
+			case filed == role:
 				return bin, def, nil
 			}
 			return "", "", refusal
@@ -537,6 +539,27 @@ func configServiceName(path string) (string, error) {
 	return v.GetString("service.name"), nil
 }
 
+// configRole is the role config add files the daemon config file path
+// under, read as configServiceName reads it: detectDaemonRole on its
+// service.name and its shape, as ReadDaemonApi asks it, so that config
+// add and daemon start make one decision. "" when config add refuses it.
+// err is why it could not be read.
+func configRole(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	v, err := readDaemonConfig(abs)
+	if err != nil {
+		return "", err
+	}
+	role, _, derr := detectDaemonRole(v.GetString("service.name"), v.IsSet("service"), v.IsSet("imrengine"), abs)
+	if derr != nil {
+		return "", nil
+	}
+	return role, nil
+}
+
 // roleDefaultSuffix ends the from of launchCommandWith for a role's
 // binary: "the auth role's default".
 const roleDefaultSuffix = " role's default"
@@ -598,17 +621,20 @@ func binaryProblem(path string) string {
 // configFileProblem is why the daemon of the entry named entry cannot start
 // on the config file its arguments name (args, as daemonCommandLine gave
 // them: config-file:, or the --config of command:): it does not exist, or
-// cannot be read, or is a directory. nil when they name none (the daemon's
-// own default) or when it reads. start and restart ask it before anything
-// is stopped or started, as daemonBinaryProblem: a restart that stops the
-// daemon and starts another on a config that is gone leaves it down,
-// whichever binary the config's name picked. A file this user may not
-// read is an unreadConfig with its cause, for config check.
+// cannot be read, or is a directory, or does not load as the daemon loads
+// it (readDaemonConfig), with its include: files: one of them is gone, or
+// cannot be read. nil when they name none (the daemon's own default) or
+// when it loads. start and restart ask it before anything is stopped or
+// started, as daemonBinaryProblem: a restart that stops the daemon and
+// starts another on a config that is gone leaves it down, whichever
+// binary the config's name picked. A file this user may not read, an
+// include: too, is an unreadConfig with its cause, for config check.
 func configFileProblem(entry string, args []string) error {
 	cfg, ok := configArg(args)
 	if !ok {
 		return nil
 	}
+	lead := fmt.Sprintf("entry %q cannot start its daemon: its config file\n   %s\n", entry, cfg)
 	f, err := os.Open(cfg)
 	if err == nil {
 		var fi os.FileInfo
@@ -618,22 +644,54 @@ func configFileProblem(entry string, args []string) error {
 			err = errors.New("is a directory")
 		}
 	}
-	var p string
+	if err == nil {
+		abs, aerr := filepath.Abs(cfg)
+		if aerr != nil {
+			return nil
+		}
+		_, lerr := readDaemonConfig(abs)
+		var pe *fs.PathError
+		switch {
+		case lerr == nil:
+			return nil
+		case errors.As(lerr, &pe) && pe.Path != abs:
+			// An include: file (or one it includes).
+			return unreadConfig{fmt.Errorf("%sincludes\n   %s\nwhich %s.\n%s", lead, pe.Path, pathProblem(lerr),
+				strings.Join(wrapText("Fix: put the included file back, or correct the include: in the config file.", 72), "\n")), lerr}
+		case errors.As(lerr, &pe):
+			err = lerr
+		default:
+			// Its YAML, or an include: entry, or a merge: the daemon's
+			// own words, wrapped at 72 but for its indented lines (the
+			// YAML context it shows).
+			var why []string
+			for _, l := range strings.Split(lerr.Error(), "\n") {
+				if l == "" || strings.HasPrefix(l, " ") {
+					why = append(why, l)
+					continue
+				}
+				why = append(why, wrapText(l, 72)...)
+			}
+			return unreadConfig{fmt.Errorf("%sdoes not load as the daemon loads it:\n%s\nFix: correct the config file.", lead, strings.Join(why, "\n")), lerr}
+		}
+	}
+	return unreadConfig{fmt.Errorf("%s%s.\n%s", lead, pathProblem(err),
+		strings.Join(wrapText("Fix: put the file back, or correct config-file: (or the --config of command:) in the entry.", 72), "\n")), err}
+}
+
+// pathProblem is why a file did not open or read, for configFileProblem:
+// "does not exist", "cannot be read (permission denied)", and so on.
+func pathProblem(err error) string {
 	var pe *fs.PathError
 	switch {
-	case err == nil:
-		return nil
 	case errors.Is(err, fs.ErrNotExist):
-		p = "does not exist"
+		return "does not exist"
 	case errors.Is(err, fs.ErrPermission):
-		p = "cannot be read (permission denied)"
+		return "cannot be read (permission denied)"
 	case errors.As(err, &pe):
-		p = "cannot be read: " + pe.Err.Error()
-	default:
-		p = err.Error()
+		return "cannot be read: " + pe.Err.Error()
 	}
-	return unreadConfig{fmt.Errorf("entry %q cannot start its daemon: its config file\n   %s\n%s.\n%s", entry, cfg, p,
-		strings.Join(wrapText("Fix: put the file back, or correct config-file: (or the --config of command:) in the entry.", 72), "\n")), err}
+	return err.Error()
 }
 
 // commonCommandUnused is the warning for the entry ad, whose daemon

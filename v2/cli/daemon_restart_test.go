@@ -164,6 +164,7 @@ const (
 	fixCommand = "Fix: set command: <path to the binary> in the entry."
 	fixDefault = "Fix: install the daemon there, or set command: <path to the\nbinary> in the entry."
 	fixConfig  = "Fix: put the file back, or correct config-file: (or the --config of\ncommand:) in the entry."
+	fixInclude = "Fix: put the included file back, or correct the include: in the config\nfile."
 )
 
 // A restart that could not start the daemon again refuses before it sends
@@ -191,6 +192,9 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 	// The configs the daemons start on; tdns-signer2.yaml is not there.
 	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\n")
 	writeFile(t, filepath.Join(dir, "tdns-signer.yaml"), "service:\n   name: TDNS-SIGNER\n")
+	// A config that is there and named for the binary, but does not load
+	// as the daemon loads it: an include: of it is gone.
+	writeFile(t, filepath.Join(dir, "tdns-auth3.yaml"), "include:\n   - nosuch-inc.yaml\nservice:\n   name: TDNS-AUTH\n")
 
 	for _, tc := range []struct {
 		name, args, command, want, fix string
@@ -223,6 +227,12 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 			[]string{"TDNS_LIFECYCLE_DEFAULT=" + withSigner, "TDNS_LIFECYCLE_CONFIG=tdns-signer2.yaml"}},
 		{"config file gone, command:", "restart", good, "its config file\n   " + filepath.Join(dir, "tdns-auth2.yaml") + "\ndoes not exist.", fixConfig,
 			[]string{"TDNS_LIFECYCLE_CONFIG=tdns-auth2.yaml"}},
+		// The config is there, but an include: of it is gone: the new
+		// daemon could not load it either, though nothing reads it to
+		// pick the binary (its name does).
+		{"an include gone", "restart", "", "its config file\n   " + filepath.Join(dir, "tdns-auth3.yaml") + "\nincludes\n   " +
+			filepath.Join(dir, "nosuch-inc.yaml") + "\nwhich does not exist.", fixInclude,
+			[]string{"TDNS_LIFECYCLE_DEFAULT=" + good, "TDNS_LIFECYCLE_CONFIG=tdns-auth3.yaml"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sock := filepath.Join(dir, "d.sock")
@@ -241,6 +251,48 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 			}
 			checkWidth(t, out)
 		})
+	}
+}
+
+// configFileProblem loads the config as the daemon does, include: files
+// and all, and refuses one that would not load: an include: that is gone
+// (or one it includes), or YAML that does not parse. One that loads is
+// no problem.
+func TestConfigFileProblemLoadsAsTheDaemonDoes(t *testing.T) {
+	dir := shortSockDir(t)
+	cfg := func(name, body string) []string {
+		writeFile(t, filepath.Join(dir, name), body)
+		return []string{"--config", filepath.Join(dir, name)}
+	}
+	writeFile(t, filepath.Join(dir, "inc.yaml"), "include:\n   - deeper.yaml\n")
+	lead := func(name string) string {
+		return "entry \"auth\" cannot start its daemon: its config file\n   " + filepath.Join(dir, name) + "\n"
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"an include gone", cfg("a.yaml", "include:\n   - nosuch.yaml\n"),
+			lead("a.yaml") + "includes\n   " + filepath.Join(dir, "nosuch.yaml") + "\nwhich does not exist.\n" + fixInclude},
+		{"an include's include gone", cfg("b.yaml", "include:\n   - inc.yaml\n"),
+			lead("b.yaml") + "includes\n   " + filepath.Join(dir, "deeper.yaml") + "\nwhich does not exist.\n" + fixInclude},
+		{"bad YAML", cfg("c.yaml", "service: [\n"), lead("c.yaml") + "does not load as the daemon loads it:\n"},
+	} {
+		err := configFileProblem("auth", tc.args)
+		var u unreadConfig
+		if err == nil || !errors.As(err, &u) || !strings.HasPrefix(err.Error(), tc.want) {
+			t.Errorf("%s: %v\nwant:\n%s", tc.name, err, tc.want)
+			continue
+		}
+		checkWidth(t, err.Error())
+	}
+	if err := configFileProblem("auth", cfg("d.yaml", "include:\n   - e.yaml\nservice:\n   name: TDNS-AUTH\n")); err == nil {
+		t.Error("d.yaml before its include is there: no problem, want the refusal")
+	}
+	writeFile(t, filepath.Join(dir, "e.yaml"), "apiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+	if err := configFileProblem("auth", []string{"--config", filepath.Join(dir, "d.yaml")}); err != nil {
+		t.Errorf("a config that loads: %v, want none", err)
 	}
 }
 
@@ -498,6 +550,10 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 		return path
 	}
 	signer := cfg("tdns-signer.yaml", "TDNS-SIGNER")
+	// tdns-imr's shape (an imrengine: block, no service: block), named
+	// for auth's program.
+	imrShaped := filepath.Join(dir, "west-tdns-auth.yaml")
+	writeFile(t, imrShaped, "imrengine:\n   active: true\napiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
 	const authBin, signerBin, fromRole = "/opt/x/libexec/tdns-auth", "/opt/x/libexec/tdns-signer", "the auth role's default"
 	for _, tc := range []struct {
 		name        string
@@ -535,6 +591,9 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 		// (detectDaemonRole), and start runs auth's binary.
 		{"another role's program at the end, auth's service.name", ApiDetails{Name: "east", Role: "auth", ConfigFile: cfg("east-tdns-agent.yaml", "TDNS-AUTH")}, authBin, fromRole},
 		{"another role's program, auth's service.name", ApiDetails{Name: "agent", Role: "auth", ConfigFile: cfg("tdns-agent.yaml", "TDNS-AUTH2")}, authBin, fromRole},
+		// Named for auth's program, but of tdns-imr's shape: config add
+		// files it under imr on that, and start runs imr's binary.
+		{"auth's program at the end, tdns-imr's shape", ApiDetails{Name: "west", Role: "imr", ConfigFile: imrShaped}, "/opt/x/bin/tdns-imr", "the imr role's default"},
 	} {
 		got, from, err := launchCommandWith(&tc.ad, "/common")
 		if err != nil || got != tc.want || from != tc.wFrom {
@@ -636,6 +695,10 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 	east := filepath.Join(dir, "east-tdns-agent.yaml")
 	if da, err := ReadDaemonApi(east, ""); err != nil || da.Role != "auth" {
 		t.Errorf("config add of %s: %+v, %v; want role auth", east, da, err)
+	}
+	// So on one of tdns-imr's shape named for auth's program: imr.
+	if da, err := ReadDaemonApi(imrShaped, ""); err != nil || da.Role != "imr" {
+		t.Errorf("config add of %s: %+v, %v; want role imr", imrShaped, da, err)
 	}
 }
 

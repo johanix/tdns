@@ -359,9 +359,11 @@ anything, an entry with no `command:` whose config
 
 - is named for another role's program (`tdns-imr.yaml` under `auth`), or
   has its `service.name` (`TDNS-IMR`): the entry is filed under the wrong
-  role. A name is overruled by a `service.name` of the entry's own role
-  (`TDNS-AUTH` in `west-tdns-agent.yaml` under `auth`), the evidence
-  `config add` filed it by: that runs the role's binary;
+  role. A name is overruled by the evidence `config add` filed it by: a
+  `service.name` of the entry's own role (`TDNS-AUTH` in
+  `west-tdns-agent.yaml` under `auth`), or under `imr` the shape of a
+  `tdns-imr` config (an `imrengine:` block, no `service:` block, in
+  `west-tdns-auth.yaml`): that runs the role's binary;
 - has a name of no program, and a `service.name` of one of the role's
   other programs (`TDNS-SIGNER` in `signer.yaml`): a `service.name` is
   not proof enough to pick a binary by;
@@ -389,8 +391,9 @@ in an entry is needed only for another layout:
 Both commands check the binary and the config file before they stop or
 start anything: a binary that does not exist, or is not an executable
 file, or a config file (`config-file:`, or the `--config` of
-`command:`) that is not there or cannot be read, is refused with the
-running daemon left alone. `daemon start` asks the daemon first: one
+`command:`) that is not there or cannot be read, or that does not load
+as the daemon loads it (an `include:` file gone or unreadable, YAML
+that does not parse), is refused with the running daemon left alone. `daemon start` asks the daemon first: one
 that answers is left alone, as its help says, and the binary and the
 config file are checked only when nothing runs. `restart --update`
 installs a newer `$TMPDIR/<binary>` (named as the binary it replaces:
