@@ -518,6 +518,9 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 		{"tdns-ns2.yaml", ApiDetails{Name: "ns2", Role: "auth", ConfigFile: cfg("tdns-ns2.yaml", "TDNS-AUTH")}, authBin, fromRole},
 		{"tdns-west.yaml, no service:", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("tdns-west2.yaml", "")}, authBin, fromRole},
 		{"a service.name of no program", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west3.yaml", "TDNS-WEST")}, authBin, fromRole},
+		// An instance's suffix on the role's own program.
+		{"service.name TDNS-AUTH-WEST", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west11.yaml", "TDNS-AUTH-WEST")}, authBin, fromRole},
+		{"not one: TDNS-SIGNERX-WEST", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west12.yaml", "TDNS-SIGNERX-WEST")}, authBin, fromRole},
 		{"not one: mytdns-signer.yaml", ApiDetails{Name: "my", Role: "auth", ConfigFile: cfg("mytdns-signer.yaml", "TDNS-AUTH")}, authBin, fromRole},
 		// Read as YAML whatever the extension, as the daemons read it.
 		{"auth.conf", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("auth.conf", "TDNS-AUTH")}, authBin, fromRole},
@@ -564,6 +567,16 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 			"is named for tdns-signer, a daemon of the auth role, but the entry's\nrole is agent.\n" + fmt.Sprintf(otherFix, "auth")},
 		{"another role's program at the end", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west-tdns-agent.yaml", "")},
 			"is named for tdns-agent, a daemon of the agent role, but the entry's\nrole is auth.\n" + fmt.Sprintf(otherFix, "agent")},
+		// An instance's suffix after the program in a service.name: still
+		// that program's config.
+		{"service.name with an instance's suffix", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west.yaml", "TDNS-SIGNER-WEST")},
+			"has service.name TDNS-SIGNER-WEST: it is tdns-signer's config, and the\nauth role's binary is tdns-auth.\n" + signerFix},
+		{"service.name with digits and a suffix", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west13.yaml", "TDNS-SIGNER2-WEST")},
+			"has service.name TDNS-SIGNER2-WEST: it is tdns-signer's config, and the\nauth role's binary is tdns-auth.\n" + signerFix},
+		{"service.name with a suffix on both sides", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west14.yaml", "WEST-TDNS-SIGNER-2")},
+			"has service.name WEST-TDNS-SIGNER-2: it is tdns-signer's config, and the\nauth role's binary is tdns-auth.\n" + signerFix},
+		{"another role's service.name with a suffix", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west15.yaml", "TDNS-IMR-WEST")},
+			"has service.name TDNS-IMR-WEST: it is tdns-imr's config, a daemon of the\nimr role, but the entry's role is auth.\n" + fmt.Sprintf(otherFix, "imr")},
 		{"another role's service.name", ApiDetails{Name: "west", Role: "auth", ConfigFile: cfg("west4.yaml", "TDNS-SCANNER")},
 			"has service.name TDNS-SCANNER: it is tdns-scanner's config, a daemon of\nthe scanner role, but the entry's role is auth.\n" + fmt.Sprintf(otherFix, "scanner")},
 		{"not there", ApiDetails{Name: "west", Role: "auth", ConfigFile: filepath.Join(dir, "west5.yaml")},

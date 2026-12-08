@@ -370,6 +370,8 @@ programs. Any other name is the role's own, however it is spelled:
   cannot be checked. It is read as YAML whatever its extension, with its
   `include:` files, as the daemons read it.
 
+A `service.name` with an instance's suffix still names its program:
+`TDNS-SIGNER-WEST` is `tdns-signer`'s, `TDNS-IMR-WEST` `tdns-imr`'s.
 Give such an entry `command:`, or the right `role:`. So an entry as
 `config add` writes it starts its daemon with nothing added. `command:`
 in an entry is needed only for another layout:

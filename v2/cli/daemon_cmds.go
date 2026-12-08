@@ -332,12 +332,13 @@ func launchCommandWith(ad *ApiDetails, common string) (command, from string, err
 //     (TDNS-AUTH in west-tdns-agent.yaml under auth): config add files a
 //     config by its service.name first (serviceNameRole), and it runs
 //     bin. Not when the config cannot be read: the name decides.
-//   - A name of no program: its service.name. One of the role's
-//     AltBinaries (TDNS-SIGNER in signer.yaml) is refused: a service.name
-//     is evidence, not proof, so no binary is picked by it. A config that
-//     cannot be read is refused too: which program runs it cannot be
-//     told. Read as YAML, whatever its extension, with its include:
-//     files, as the daemons read it (configServiceName).
+//   - A name of no program: its service.name, an instance's suffix
+//     allowed (programInServiceName). One of the role's AltBinaries
+//     (TDNS-SIGNER, or TDNS-SIGNER-WEST, in signer.yaml) is refused: a
+//     service.name is evidence, not proof, so no binary is picked by
+//     it. A config that cannot be read is refused too: which program
+//     runs it cannot be told. Read as YAML, whatever its extension, with
+//     its include: files, as the daemons read it (configServiceName).
 func roleLaunch(ad *ApiDetails, role, bin string) (path, from string, err error) {
 	own, def := filepath.Base(bin), "the "+role+roleDefaultSuffix
 	if ad.ConfigFile == "" {
@@ -371,7 +372,7 @@ func roleLaunch(ad *ApiDetails, role, bin string) (path, from string, err error)
 		return "", "", unreadConfig{configRefusal(ad, fmt.Sprintf("cannot be read (%s), and with no program in its name, only its service.name could tell which binary runs it.",
 			readProblem(rerr)), "correct config-file:, or set command: <path to the binary> in the entry."), rerr}
 	}
-	p, _, ok := programNamed(name, progs)
+	p, ok := programInServiceName(name, progs)
 	switch {
 	case !ok || p.role == role && !p.alt:
 		return bin, def, nil
@@ -447,6 +448,35 @@ func programNamed(s string, progs []launchProgram) (p launchProgram, exact, ok b
 		}
 	}
 	return p, exact, ok
+}
+
+// programInServiceName is the program of progs that name, a config's
+// service.name, is named for, case folded: as programNamed has it, or
+// with an instance's suffix after a separator (TDNS-SIGNER-WEST,
+// TDNS-AUTH2-WEST, WEST-TDNS-SIGNER-2). That is, its name anywhere in
+// name, with neither a letter nor a digit before it, and after it
+// nothing, or digits, then a character that is neither. The longest
+// name wins. A file's name keeps programNamed's rule: only its own name
+// picks one of a role's AltBinaries, and a service.name picks none.
+func programInServiceName(name string, progs []launchProgram) (p launchProgram, ok bool) {
+	s := strings.ToLower(name)
+	for _, q := range progs {
+		n := strings.ToLower(q.name)
+		if n == "" || ok && len(n) <= len(p.name) {
+			continue
+		}
+		for i := 0; i+len(n) <= len(s); i++ {
+			if s[i:i+len(n)] != n || i > 0 && isAlnum(s[i-1]) {
+				continue
+			}
+			rest := strings.TrimLeft(s[i+len(n):], "0123456789")
+			if rest == "" || !isAlnum(rest[0]) {
+				p, ok = q, true
+				break
+			}
+		}
+	}
+	return p, ok
 }
 
 // isAlnum says whether c is an ASCII letter or digit.
