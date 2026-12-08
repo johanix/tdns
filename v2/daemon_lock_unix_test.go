@@ -14,7 +14,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -320,6 +319,105 @@ func TestNoLifecycleLockInAnUnsafeDir(t *testing.T) {
 	}
 }
 
+// unsafeLockDirs are socket directories where no daemon takes the
+// lifecycle lock (TestNoLifecycleLockInAnUnsafeDir): one that group can
+// write, one that others can write, and a symlink to a 0700 one.
+func unsafeLockDirs(t *testing.T) []struct{ name, dir string } {
+	t.Helper()
+	link := filepath.Join(shortTempDir(t), "run")
+	if err := os.Symlink(shortTempDir(t), link); err != nil {
+		t.Fatal(err)
+	}
+	return []struct{ name, dir string }{
+		{"group-writable", lockDir(t, 0o775)},
+		{"others-writable", lockDir(t, 0o757)},
+		{"a symlink", link},
+	}
+}
+
+// Where no daemon takes the lifecycle lock, a free one says nothing: a
+// stale or planted file there would tell stop that a daemon running
+// without its lock (and without its socket) had exited, and restart would
+// start another at once. Not known: not gone, so restart waits as for an
+// older daemon. A held one there is still held, and waited for; one whose
+// holder lets go is not known to have exited either.
+func TestFreeLockInAnUnsafeDirSaysNothing(t *testing.T) {
+	for _, tc := range unsafeLockDirs(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := filepath.Join(tc.dir, "admin.sock") // never served: no answer
+			lock := ApiSocketLockPath(sock)
+			if err := os.WriteFile(lock, []byte(lockContents(4242, "tdns-auth")), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if st, _, _ := probeLifecycleLock(lock); st != lockFree {
+				t.Fatalf("the stale lock: state %d; want free, as flock(2) says", st)
+			}
+			api := NewClientWithOptions("auth", "unix://"+sock, ClientOptions{})
+			if st, _, _ := api.lifecycleLock(); st != lockUnknown {
+				t.Errorf("lifecycleLock: state %d; want unknown (%d)", st, lockUnknown)
+			}
+			if gone, err := api.StopDaemonWait(); gone || err != nil {
+				t.Errorf("stale: StopDaemonWait = %v, %v; want not gone (not known), nil", gone, err)
+			}
+
+			withStopWait(t, 100*time.Millisecond, 20*time.Millisecond)
+			release := holdLock(t, lock, lockContents(4242, "tdns-auth"))
+			var still DaemonStillRunning
+			if gone, err := api.StopDaemonWait(); gone || !errors.As(err, &still) || still.Pid != 4242 {
+				t.Errorf("held: StopDaemonWait = %v, %v; want DaemonStillRunning for pid 4242", gone, err)
+			}
+
+			withStopWait(t, 3*time.Second, 20*time.Millisecond)
+			go func() { time.Sleep(200 * time.Millisecond); release() }()
+			if gone, err := api.StopDaemonWait(); gone || err != nil {
+				t.Errorf("held, then let go: StopDaemonWait = %v, %v; want not gone (not known), nil", gone, err)
+			}
+		})
+	}
+}
+
+// The same free lock in a 0700 or 0755 socket directory, where every
+// daemon takes the lock or does not start, says that the daemon exited.
+func TestFreeLockInASafeDirMeansExited(t *testing.T) {
+	for _, perm := range []os.FileMode{0o700, 0o755} {
+		sock := filepath.Join(lockDir(t, perm), "admin.sock")
+		if err := os.WriteFile(ApiSocketLockPath(sock), []byte(lockContents(4242, "tdns-auth")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api := NewClientWithOptions("auth", "unix://"+sock, ClientOptions{})
+		if gone, err := api.StopDaemonWait(); !gone || err != nil {
+			t.Errorf("%04o: StopDaemonWait = %v, %v; want gone, nil", perm, gone, err)
+		}
+	}
+}
+
+// A socket directory that holds the lifecycle lock but where the daemon
+// cannot make the file (0555 here; a 0755 one another user owns, say)
+// keeps it from starting, and the error says that it could not be made
+// there, not that a file there should be removed.
+func TestCannotCreateLockRefusesToStart(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root makes a file whatever the directory's mode")
+	}
+	saved, savedType := Globals.App.Name, Globals.App.Type
+	t.Cleanup(func() { Globals.App.Name, Globals.App.Type = saved, savedType })
+	Globals.App.Name, Globals.App.Type = "tdns-auth", AppTypeAuth
+
+	dir := lockDir(t, 0o555)
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	sock := filepath.Join(dir, "admin.sock")
+	if lock, why := lifecycleLockDir(sock); !lock {
+		t.Fatalf("lifecycleLockDir: no lock (%s); want one in a 0555 directory", why)
+	}
+	conf := &Config{}
+	conf.ApiServer.Socket = sock
+	err := conf.takeLifecycleLock()
+	want := "lifecycle lock " + ApiSocketLockPath(sock) + ": cannot create it in " + dir + " (permission denied)"
+	if err == nil || err.Error() != want {
+		t.Errorf("takeLifecycleLock: %v\nwant %q", err, want)
+	}
+}
+
 // The daemon writes its lifecycle lock, so it does not take one that is a
 // symlink or a hard link: that would get it to write the file it names.
 func TestLifecycleLockRefusesALinkedFile(t *testing.T) {
@@ -444,7 +542,7 @@ func TestStopDaemonNotAnswering(t *testing.T) {
 		if took := time.Since(start); took < StopWait {
 			t.Errorf("gave up after %v, before the wait (%v)", took, StopWait)
 		}
-		if want := "tdns-auth (pid " + strconv.Itoa(4242) + ") has still not exited after 0.4 s"; err.Error() != want {
+		if want := "It still holds its lock after 0.4 s, and does not answer."; err.Error() != want {
 			t.Errorf("error = %q, want %q", err, want)
 		}
 	})
@@ -454,8 +552,10 @@ func TestStopDaemonNotAnswering(t *testing.T) {
 		holdLock(t, ApiSocketLockPath(sock+"2"), "")
 		api2 := NewClientWithOptions("auth", "unix://"+sock+"2", ClientOptions{})
 		_, err := api2.StopDaemonWait()
-		if err == nil || err.Error() != "the daemon has still not exited after 0.1 s" {
-			t.Errorf("err = %v; want that the daemon has still not exited", err)
+		var still DaemonStillRunning
+		if !errors.As(err, &still) || still.App != "the daemon" || still.Pid != 0 ||
+			err.Error() != "It still holds its lock after 0.1 s, and does not answer." {
+			t.Errorf("err = %v (%+v); want that the daemon still holds its lock", err, still)
 		}
 	})
 

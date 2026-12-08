@@ -8,7 +8,9 @@ package tdns
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -44,6 +46,11 @@ func holdLifecycleLock(sock, app string) error {
 		var pe *os.PathError
 		if errors.As(err, &pe) {
 			err = pe.Err
+		}
+		// No file to remove: the directory does not let this process
+		// make one (a 0755 one owned by another user, say).
+		if _, lerr := os.Lstat(path); errors.Is(lerr, fs.ErrNotExist) {
+			return fmt.Errorf("cannot create it in %s (%v)", filepath.Dir(path), err)
 		}
 		return fmt.Errorf("cannot open it (%v); if no %s runs on this config, remove it", err, app)
 	}

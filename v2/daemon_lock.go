@@ -87,19 +87,48 @@ func lifecycleLockDir(sock string) (lock bool, why string) {
 	if CheckApiSocketPath(sock) != nil {
 		return false, ""
 	}
-	dir := filepath.Dir(sock)
-	fi, err := os.Lstat(dir)
+	why, err := unsafeLockDir(filepath.Dir(sock))
 	switch {
 	case os.IsNotExist(err):
 		return false, ""
 	case err != nil:
 		return false, err.Error()
-	case !fi.IsDir():
-		return false, fmt.Sprintf("%s is not a directory (a symlink is refused too)", dir)
-	case fi.Mode().Perm()&0o022 != 0:
-		return false, fmt.Sprintf("%s is writable by group or others (mode %04o)", dir, fi.Mode().Perm())
 	}
-	return true, ""
+	return why == "", why
+}
+
+// unsafeLockDir is why dir, the directory of an admin socket, is no place
+// for its lifecycle lock: it is not a real directory (a symlink is
+// refused, as for the socket), or group or others can write it, and any
+// of them could plant or hold the file. "" when it is fit. err is from
+// the look at dir, which is not made when it is missing.
+func unsafeLockDir(dir string) (why string, err error) {
+	fi, err := os.Lstat(dir)
+	switch {
+	case err != nil:
+		return "", err
+	case !fi.IsDir():
+		return fmt.Sprintf("%s is not a directory (a symlink is refused too)", dir), nil
+	case fi.Mode().Perm()&0o022 != 0:
+		return fmt.Sprintf("%s is writable by group or others (mode %04o)", dir, fi.Mode().Perm()), nil
+	}
+	return "", nil
+}
+
+// freeLockMeansExited says whether a free lifecycle lock of the admin
+// socket sock shows that its daemon has exited. Only where every daemon on
+// sock takes the lock or does not start, which is where lifecycleLockDir
+// has it take one, told here without making the directory as
+// prepareApiSocketDir does. Elsewhere (a directory that is not a real one
+// or that group or others can write, or a path no daemon takes for a
+// socket) no daemon takes it: a lock file there is stale or planted, and
+// a free one says nothing.
+func freeLockMeansExited(sock string) bool {
+	if CheckApiSocketPath(sock) != nil {
+		return false
+	}
+	why, err := unsafeLockDir(filepath.Dir(sock))
+	return err == nil && why == ""
 }
 
 // lockState is what a lifecycle lock says about its daemon.
@@ -110,6 +139,8 @@ const (
 	// with one), or one that cannot be looked at: nothing can be told.
 	lockUnknown lockState = iota
 	// lockFree: no process holds it; the daemon that took it has exited.
+	// The CLI trusts that only where a daemon takes the lock
+	// (freeLockMeansExited); elsewhere it reads as lockUnknown.
 	lockFree
 	// lockHeld: a process holds it: the daemon, starting, running or
 	// shutting down.

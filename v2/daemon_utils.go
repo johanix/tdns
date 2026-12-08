@@ -42,8 +42,9 @@ var (
 
 // DaemonStillRunning is the error of a stop the daemon acknowledged, when
 // its process Pid was still there after StopWait; or, with NotAnswering, of
-// a stop the daemon did not answer while it held its lifecycle lock
-// throughout StopWait (shutting down, or starting: which is not known).
+// a stop that could not be sent while the daemon held its lifecycle lock
+// throughout StopWait: shutting down, starting, or running without its
+// socket (in a 0755 socket directory). Which is not known; its log says.
 type DaemonStillRunning struct {
 	App          string
 	Pid          int
@@ -53,7 +54,9 @@ type DaemonStillRunning struct {
 
 func (e DaemonStillRunning) Error() string {
 	if e.NotAnswering {
-		return fmt.Sprintf("%s has still not exited after %s", procName(e.App, e.Pid), seconds(e.After))
+		// Said after printLockHolder, which names the holder; so not
+		// here, which keeps the line short whatever its name and pid.
+		return fmt.Sprintf("It still holds its lock after %s, and does not answer.", seconds(e.After))
 	}
 	return fmt.Sprintf("%s is still shutting down after %s", procName(e.App, e.Pid), seconds(e.After))
 }
@@ -136,8 +139,10 @@ func (api *ApiClient) StopDaemonWait() (gone bool, err error) {
 // finds no socket while the old daemon is still there. Its lifecycle lock
 // says: free, it has exited; held, it is still there, and is waited for as
 // a pid in the stop reply is. With no lock to look at (an older daemon, or
-// a client over TCP to a daemon not known to be this host's) it is not
-// known: not gone.
+// a client over TCP to a daemon not known to be this host's), or one in a
+// directory where no daemon takes it (lifecycleLock), it is not known:
+// not gone. So with a holder there that lets go: it need not have been
+// the daemon.
 func (api *ApiClient) notAnswering() (bool, error) {
 	st, pid, app := api.lifecycleLock()
 	switch st {
@@ -155,32 +160,49 @@ func (api *ApiClient) notAnswering() (bool, error) {
 		fmt.Printf("%v\n", e)
 		return false, e
 	}
+	if !freeLockMeansExited(api.lifecycleSocket()) {
+		fmt.Printf("%s has let go of its lock.\n", procName(app, pid))
+		return false, nil
+	}
 	fmt.Printf("%s has exited.\n", procName(app, pid))
 	return true, nil
 }
 
-// lifecycleLockPath is the lifecycle lock of api's daemon: next to the
-// socket api reaches it on, or, for a client over TCP, next to the socket
-// DaemonSocket names; "" when there is none to look at.
+// lifecycleSocket is the admin socket whose lifecycle lock tells about
+// api's daemon: the socket api reaches it on, or, for a client over TCP,
+// the socket DaemonSocket names; "" when there is none.
+func (api *ApiClient) lifecycleSocket() string {
+	if api.Socket != "" {
+		return api.Socket
+	}
+	return api.DaemonSocket
+}
+
+// lifecycleLockPath is the lifecycle lock of api's daemon, next to its
+// lifecycleSocket; "" when there is none to look at.
 func (api *ApiClient) lifecycleLockPath() string {
-	switch {
-	case api.Socket != "":
-		return ApiSocketLockPath(api.Socket)
-	case api.DaemonSocket != "":
-		return ApiSocketLockPath(api.DaemonSocket)
+	if sock := api.lifecycleSocket(); sock != "" {
+		return ApiSocketLockPath(sock)
 	}
 	return ""
 }
 
 // lifecycleLock is what the lifecycle lock of api's daemon says, with the
 // pid and name of a holder ("the daemon" when it wrote none). With none to
-// look at (lifecycleLockPath): lockUnknown.
+// look at (lifecycleLockPath): lockUnknown. So with a free one where no
+// daemon takes the lock (freeLockMeansExited: a symlinked directory, or
+// one that group or others can write): a stale or planted file there must
+// not tell that a daemon has exited. A held one is held whatever the
+// directory: never two daemons at once.
 func (api *ApiClient) lifecycleLock() (lockState, int, string) {
-	lock := api.lifecycleLockPath()
-	if lock == "" {
+	sock := api.lifecycleSocket()
+	if sock == "" {
 		return lockUnknown, 0, ""
 	}
-	st, pid, app := probeLifecycleLock(lock)
+	st, pid, app := probeLifecycleLock(ApiSocketLockPath(sock))
+	if st == lockFree && !freeLockMeansExited(sock) {
+		st = lockUnknown
+	}
 	if app == "" {
 		app = "the daemon"
 	}
@@ -229,12 +251,14 @@ func (api *ApiClient) StartDaemon(maxwait int, slurp bool, command string, daemo
 		if daemonNotRunning(err) {
 			// No answer is not no daemon: one still shutting down, or
 			// starting (from just after it has read its config), holds
-			// its lifecycle lock. Never two at once. Which of the two
-			// is not known, so the refusal names both.
+			// its lifecycle lock; so does one that runs for good without
+			// its socket (a 0755 socket directory). Never two at once.
+			// Which it is is not known: the first two answer, or let go,
+			// within seconds; the last says why in its log.
 			if st, pid, app := api.lifecycleLock(); st == lockHeld {
 				printLockHolder(app, pid, api.lifecycleLockPath())
-				fmt.Printf("Not starting another: it is starting or stopping.\n" +
-					"Try again in a few seconds.\n")
+				fmt.Printf("Not starting another while it holds its lock.\n" +
+					"If it does not answer in a few seconds, its log says why.\n")
 				os.Exit(1)
 			}
 			fmt.Printf("Daemon not responding. Starting new daemon (timeout: %d seconds)\n", maxwait)

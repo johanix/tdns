@@ -6,6 +6,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -80,9 +81,9 @@ func TestRestartAgainWhileTheOldDaemonWindsDown(t *testing.T) {
 
 	holder := "The daemon does not answer, but has not exited yet:\ntdns-auth (pid " + pid + ") holds its lock\n"
 	for _, tc := range []struct{ args, want string }{
-		{"restart", "tdns-auth (pid " + pid + ") has still not exited after 0.5 s\nNot starting another tdns-auth while pid " + pid + " runs.\n"},
-		{"start", "Not starting another: it is starting or stopping.\nTry again in a few seconds.\n"},
-		{"stop", "tdns-auth (pid " + pid + ") has still not exited after 0.5 s\n"},
+		{"restart", "It still holds its lock after 0.5 s, and does not answer.\nNot starting another tdns-auth while pid " + pid + " runs.\n"},
+		{"start", "Not starting another while it holds its lock.\nIf it does not answer in a few seconds, its log says why.\n"},
+		{"stop", "It still holds its lock after 0.5 s, and does not answer.\n"},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			out, rc := runLifecycle(t, tc.args, env...)
@@ -189,9 +190,9 @@ func TestRestartAgainOverTCPWhileTheOldDaemonWindsDown(t *testing.T) {
 
 	holder := "The daemon does not answer, but has not exited yet:\ntdns-auth (pid " + pid + ") holds its lock\n   " + tdns.ApiSocketLockPath(sock) + "\n"
 	for _, tc := range []struct{ args, want string }{
-		{"restart", "tdns-auth (pid " + pid + ") has still not exited after 0.5 s\nNot starting another tdns-auth while pid " + pid + " runs.\n"},
-		{"start", "Not starting another: it is starting or stopping.\nTry again in a few seconds.\n"},
-		{"stop", "tdns-auth (pid " + pid + ") has still not exited after 0.5 s\n"},
+		{"restart", "It still holds its lock after 0.5 s, and does not answer.\nNot starting another tdns-auth while pid " + pid + " runs.\n"},
+		{"start", "Not starting another while it holds its lock.\nIf it does not answer in a few seconds, its log says why.\n"},
+		{"stop", "It still holds its lock after 0.5 s, and does not answer.\n"},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			out, rc := run(tc.args)
@@ -212,5 +213,86 @@ func TestRestartAgainOverTCPWhileTheOldDaemonWindsDown(t *testing.T) {
 	out, rc := run("stop")
 	if rc != 0 || !strings.Contains(out, "Daemon is not running.\n") {
 		t.Errorf("stop once it has exited: exit %d, output:\n%s\nwant exit 0, not running", rc, out)
+	}
+}
+
+// A readable stale lock where no daemon takes the lock (a socket directory
+// group can write, or a symlink to one) and no socket: a daemon may run
+// there without its lock and wind down, so the free lock does not say
+// that it has exited. restart waits as for an older daemon
+// (restartOldDaemonWait), and only then starts the binary.
+func TestRestartWaitsWhenAFreeLockSaysNothing(t *testing.T) {
+	group := shortSockDir(t)
+	if err := os.Chmod(group, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(shortSockDir(t), "run")
+	if err := os.Symlink(shortSockDir(t), link); err != nil {
+		t.Fatal(err)
+	}
+	const oldWait = 800 * time.Millisecond
+	for _, tc := range []struct{ name, dir string }{
+		{"group-writable", group},
+		{"a symlink", link},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The binary stands in for the new daemon, and leaves a mark.
+			bindir := shortSockDir(t)
+			mark := filepath.Join(bindir, "started")
+			bin := filepath.Join(bindir, "bin", "tdns-auth")
+			executable(t, bin, 0o755)
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\ntouch "+mark+"\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sock := filepath.Join(tc.dir, "d.sock")
+			if err := os.WriteFile(tdns.ApiSocketLockPath(sock), []byte("4242 tdns-auth\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command(os.Args[0], "-test.run=^TestLifecycleChild$")
+			cmd.Env = append(os.Environ(), lifecycleChildEnv+"=restart", "TDNS_LIFECYCLE_SOCK="+sock,
+				"TDNS_LIFECYCLE_COMMAND="+bin, "TDNS_LIFECYCLE_OLDWAIT="+strconv.Itoa(int(oldWait/time.Millisecond)))
+			var out bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &out
+			begin := time.Now()
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			t.Cleanup(func() { cmd.Process.Kill() })
+
+			// Once the binary has run, the new daemon's socket answers.
+			var started time.Time
+			for started.IsZero() {
+				select {
+				case err := <-done:
+					t.Fatalf("restart ended (%v) before it ran the binary; output:\n%s", err, out.String())
+				case <-time.After(10 * time.Millisecond):
+					if _, err := os.Stat(mark); err == nil {
+						started = time.Now()
+					}
+				}
+			}
+			d := &stoppableDaemon{}
+			d.serve(t, sock)
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("restart did not end")
+			}
+
+			if err != nil || !strings.Contains(out.String(), "Daemon seems to not be running.\n") ||
+				strings.Contains(out.String(), "Daemon is not running.") {
+				t.Errorf("restart: %v, output:\n%s\nwant exit 0, exit not known", err, out.String())
+			}
+			if gap := started.Sub(begin); gap < oldWait {
+				t.Errorf("the binary ran %v after restart began; want the old wait (%v) first", gap, oldWait)
+			}
+			// The start's own lines carry paths (the binary, --config).
+			stop, _, _ := strings.Cut(out.String(), "Daemon not responding.")
+			checkWidth(t, stop)
+		})
 	}
 }
