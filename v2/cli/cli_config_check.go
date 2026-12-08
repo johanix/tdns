@@ -37,7 +37,17 @@ func newConfigCheckCliCmd() *cobra.Command {
 			if err != nil {
 				fatalf("%v", err)
 			}
-			if n := CheckCliConfig(os.Stdout, cmd.Root(), cfg, entries, obsoleteEntryKeysIn(cfg)); n > 0 {
+			n := CheckCliConfig(os.Stdout, cmd.Root(), cfg, entries, obsoleteEntryKeysIn(cfg))
+			// Warnings, not problems: the entries can be used, but daemon
+			// start and restart would refuse to start their daemons.
+			common := commonCommandIn(cfg)
+			for _, w := range launchWarnings(cmd.Root(), entries, common) {
+				fmt.Printf("\nWarning: %s\n", w)
+			}
+			if common != "" {
+				fmt.Printf("\nNote: %s\n", strings.Join(wrapText("common.command is deprecated: a role's default binary comes first, and command: in an entry names another.", 66), "\n      "))
+			}
+			if n > 0 {
 				os.Exit(1)
 			}
 		},
@@ -51,7 +61,7 @@ func configCheckLong() string {
 	if old, _ := oldNamesOf(toolRoles()); len(old) > 0 {
 		name += " such as " + old[0]
 	}
-	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. config list --check asks the daemons as well."
+	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. An entry whose daemon is on this host gets a warning when daemon start could not start it: its launch binary (command:, else the role's default) is missing or not executable. config list --check asks the daemons as well."
 	return strings.Join(wrapText(text, 72), "\n")
 }
 
@@ -118,6 +128,58 @@ func CheckCliConfig(w io.Writer, root *cobra.Command, cfg string, entries []ApiD
 		fmt.Fprintf(w, "\nWarning: %s\n", d)
 	}
 	return len(problems)
+}
+
+// launchWarnings are config check's warnings about the entries whose
+// daemons daemon start and restart could not start on this host: each one
+// that the tool uses and whose daemon is here (its socket, or a TCP
+// address of this host), with a launch command (launchCommandWith, common
+// as common.command) that resolves to no binary, or to one that is not an
+// executable file. The refusal start and restart would give, before they
+// stop anything. An entry of another host is not judged: its binary is
+// there.
+func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) []string {
+	verdicts := checkInstanceEntries(commandsWithoutInstances(root), entries, builtinRoles())
+	var out []string
+	for i, e := range entries {
+		v := verdicts[i]
+		if v.NotDriven != "" || v.Rename != "" || !(v.Canonical || v.Wire) || !daemonOnThisHost(e) {
+			continue
+		}
+		command, from := launchCommandWith(&e, common)
+		var flags []string
+		if e.ConfigFile != "" {
+			flags = []string{"--config", e.ConfigFile}
+		}
+		bin, _, err := daemonCommandLine(command, flags)
+		if err == nil {
+			err = daemonBinaryProblem(e.Name, &e, from, bin)
+		} else {
+			// Printed after "Warning: ", wrapped at 72.
+			err = errors.New(textAfter("Warning: ", fmt.Sprintf("entry %q cannot start its daemon: %v", e.Name, err)))
+		}
+		if err != nil {
+			out = append(out, err.Error())
+		}
+	}
+	return out
+}
+
+// daemonOnThisHost says whether e's daemon runs on this host, as far as
+// e says: it is reached over its local socket (no baseurl, or unix://), or
+// at a TCP address of this host.
+func daemonOnThisHost(e ApiDetails) bool {
+	return e.BaseURL == "" || isUnixURL(e.BaseURL) || onThisHost(hostPort(e.BaseURL))
+}
+
+// commonCommandIn is the CLI config cfg's common.command (deprecated: see
+// launchCommandWith), "" when it has none or does not load.
+func commonCommandIn(cfg string) string {
+	v, _, err := loadCliViper(cfg, nil)
+	if err != nil {
+		return ""
+	}
+	return v.GetString("common.command")
 }
 
 // trimEntryPrefixKeep is an instance refusal as config check prints it: the

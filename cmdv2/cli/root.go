@@ -102,6 +102,7 @@ func wireInstances() {
 func Execute() {
 	wireInstances()
 	cli.AttachShowCmds(rootCmd)
+	cli.RejectUnknownSubcommands(rootCmd)
 	cobra.CheckErr(rootCmd.Execute())
 }
 
@@ -116,6 +117,9 @@ func ExecuteContext(ctx context.Context) {
 	// by init()s spread over several files in two packages, and show-cmds
 	// must not be attached until all of them have run.
 	cli.AttachShowCmds(rootCmd)
+	// Last, on the whole tree: an unknown subcommand is an error (exit 1),
+	// not the parent's help.
+	cli.RejectUnknownSubcommands(rootCmd)
 	cobra.CheckErr(rootCmd.ExecuteContext(ctx))
 }
 

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	tdns "github.com/johanix/tdns/v2"
+	"github.com/spf13/viper"
 )
 
 // The restart tests run "daemon start", "stop" and "restart" in a child
@@ -29,12 +30,18 @@ const restartChildEnv = "TDNS_RESTART_CHILD"
 
 // TestRestartChild is the child: it runs "daemon <args>" for the entry
 // auth, whose client is the fake daemon's socket and whose command: is
-// TDNS_LIFECYCLE_COMMAND.
+// TDNS_LIFECYCLE_COMMAND. The auth role's binary is TDNS_LIFECYCLE_DEFAULT
+// (none when it is empty, as TestMain leaves it), and common.command
+// TDNS_LIFECYCLE_COMMON.
 func TestRestartChild(t *testing.T) {
 	args := os.Getenv(restartChildEnv)
 	if args == "" {
 		t.Skip("run by the restart tests, in a child process")
 	}
+	d := roleDaemons["auth"]
+	d.Binary = os.Getenv("TDNS_LIFECYCLE_DEFAULT")
+	roleDaemons["auth"] = d
+	viper.Set("common.command", os.Getenv("TDNS_LIFECYCLE_COMMON"))
 	if ms, err := strconv.Atoi(os.Getenv("TDNS_LIFECYCLE_STOPWAIT")); err == nil {
 		tdns.StopWait, tdns.StopPoll = time.Duration(ms)*time.Millisecond, 20*time.Millisecond
 	}
@@ -135,28 +142,47 @@ func checkWidth(t *testing.T, out string) {
 	}
 }
 
+// The refusal's fix: command: in the entry, or for the role's default
+// binary, the daemon installed there.
+const (
+	fixCommand = "Fix: set command: <path to the binary> in the entry."
+	fixDefault = "Fix: install the daemon there, or set command: <path to the\nbinary> in the entry."
+)
+
 // A restart that could not start the daemon again refuses before it sends
-// stop: no command (as config add writes the entry), a binary that does not
-// exist or is not executable, and with --update a new binary that is not
-// there. The running daemon is left alone.
+// stop: no command: and neither a role's binary nor common.command, a
+// binary that does not exist or is not executable (the role's default
+// too, as config add writes the entry, with no command:), and with
+// --update a new binary that is not there. The running daemon is left
+// alone. command: comes before the role's binary, which comes before
+// common.command.
 func TestRestartRefusesBeforeTheStop(t *testing.T) {
 	dir := shortSockDir(t)
 	good := filepath.Join(dir, "bin", "tdns-auth")
 	executable(t, good, 0o755)
 	plain := filepath.Join(dir, "plain", "tdns-auth")
 	executable(t, plain, 0o644)
+	missing := filepath.Join(dir, "nosuch", "tdns-auth")
 	emptyTmp := filepath.Join(dir, "tmp")
 	os.MkdirAll(emptyTmp, 0o755)
 
 	for _, tc := range []struct {
-		name, args, command, want string
-		env                       []string
+		name, args, command, want, fix string
+		env                            []string
 	}{
-		{"no command", "restart", "", "it has no\ncommand: and there is no common.command", nil},
-		{"missing binary", "restart", filepath.Join(dir, "nosuch", "tdns-auth"), "(from its command:) does not exist.", nil},
-		{"not executable", "restart", plain, "(from its command:) is not an executable file.", nil},
-		{"directory", "restart", filepath.Join(dir, "bin"), "is not an executable file.", nil},
-		{"update, no new binary", "restart --update", good, "--update: the new binary\n   " + filepath.Join(emptyTmp, "tdns-auth") + "\ndoes not exist.", []string{"TMPDIR=" + emptyTmp}},
+		{"no command", "restart", "", "it has no\ncommand:, and neither its role nor common.command names a\nbinary.", fixCommand, nil},
+		{"missing binary", "restart", missing, "(from its command:) does not exist.", fixCommand, nil},
+		{"not executable", "restart", plain, "(from its command:) is not an executable file.", fixCommand, nil},
+		{"directory", "restart", filepath.Join(dir, "bin"), "is not an executable file.", fixCommand, nil},
+		{"role's binary missing", "restart", "", "the binary\n   " + missing + "\n(from the auth role's default) does not exist.", fixDefault,
+			[]string{"TDNS_LIFECYCLE_DEFAULT=" + missing}},
+		{"role's binary before common.command", "restart", "", "(from the auth role's default) is not an executable file.", fixDefault,
+			[]string{"TDNS_LIFECYCLE_DEFAULT=" + plain, "TDNS_LIFECYCLE_COMMON=" + good}},
+		{"common.command missing", "restart", "", "(from common.command) does not exist.", fixCommand,
+			[]string{"TDNS_LIFECYCLE_COMMON=" + missing}},
+		{"update, no new binary", "restart --update", good, "--update: the new binary\n   " + filepath.Join(emptyTmp, "tdns-auth") + "\ndoes not exist.", "", []string{"TMPDIR=" + emptyTmp}},
+		{"update of the role's binary, no new binary", "restart --update", "", "--update: the new binary\n   " + filepath.Join(emptyTmp, "tdns-auth") + "\ndoes not exist.", "",
+			[]string{"TMPDIR=" + emptyTmp, "TDNS_LIFECYCLE_DEFAULT=" + good}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sock := filepath.Join(dir, "d.sock")
@@ -170,12 +196,115 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 			if rc != 1 || !strings.Contains(out, tc.want) || !strings.Contains(out, "Nothing was stopped.") {
 				t.Errorf("exit %d, output:\n%s\nwant exit 1 and %q", rc, out, tc.want)
 			}
-			if tc.name != "update, no new binary" && !strings.Contains(out, "Fix: set command: <path to the binary> in the entry, or set\ncommon.command.") {
-				t.Errorf("output:\n%s\nwant the fix", out)
+			if tc.fix != "" && !strings.Contains(out, tc.fix) {
+				t.Errorf("output:\n%s\nwant the fix %q", out, tc.fix)
 			}
 			checkWidth(t, out)
 		})
 	}
+}
+
+// An entry with no command:, as config add writes it, restarts its daemon
+// with the role's binary; command: names another, and comes first. So
+// does common.command, for a role with no binary.
+func TestRestartUsesTheRolesBinary(t *testing.T) {
+	dir := shortSockDir(t)
+	good := filepath.Join(dir, "bin", "tdns-auth")
+	executable(t, good, 0o755)
+	missing := filepath.Join(dir, "nosuch", "tdns-auth")
+	for _, tc := range []struct {
+		name, command string
+		env           []string
+	}{
+		{"role's binary", "", []string{"TDNS_LIFECYCLE_DEFAULT=" + good}},
+		{"command: first", good, []string{"TDNS_LIFECYCLE_DEFAULT=" + missing}},
+		{"common.command, no role's binary", "", []string{"TDNS_LIFECYCLE_COMMON=" + good}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := filepath.Join(dir, "d.sock")
+			os.Remove(sock)
+			d := &stoppableDaemon{}
+			d.serve(t, sock)
+			out, rc := runRestart(t, "restart", append(tc.env, "TDNS_LIFECYCLE_SOCK="+sock,
+				"TDNS_LIFECYCLE_COMMAND="+tc.command, "TDNS_LIFECYCLE_OLDWAIT=10")...)
+			// The fake daemon still answers after the stop, so start finds
+			// it running and starts nothing: what counts is that the
+			// restart got past its check and stopped it.
+			if cmds, _ := d.sent(); rc != 0 || len(cmds) != 2 || cmds[0] != "stop" || cmds[1] != "status" {
+				t.Errorf("exit %d, the daemon was sent %v; output:\n%s\nwant exit 0, stop and then status", rc, cmds, out)
+			}
+		})
+	}
+}
+
+// start runs the role's binary for an entry with no command:, with the
+// entry's config file.
+func TestStartRunsTheRolesBinary(t *testing.T) {
+	dir := shortSockDir(t)
+	marker := filepath.Join(dir, "started")
+	bin := filepath.Join(dir, "bin", "tdns-auth")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"$0 $*\" > "+marker+"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "d.sock") // no daemon there: start starts it
+	out, _ := runRestart(t, "start -W 1", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND=", "TDNS_LIFECYCLE_DEFAULT="+bin)
+	got, err := os.ReadFile(marker)
+	want := bin + " --config " + filepath.Join(dir, "tdns-auth.yaml")
+	if err != nil || strings.TrimSpace(string(got)) != want {
+		t.Errorf("started %q (%v), want %q; output:\n%s", got, err, want, out)
+	}
+}
+
+// The order of launchCommandWith: the entry's command:, its role's binary
+// (an instance's role is its role:), common.command.
+func TestLaunchCommandOrder(t *testing.T) {
+	saved := roleDaemons["auth"]
+	t.Cleanup(func() { roleDaemons["auth"] = saved })
+	d := saved
+	d.Binary = "/opt/x/libexec/tdns-auth"
+	roleDaemons["auth"] = d
+
+	for _, tc := range []struct {
+		name                string
+		ad                  *ApiDetails
+		common, want, wFrom string
+	}{
+		{"command:", &ApiDetails{Name: "auth", Command: "/c/tdns-auth --debug"}, "/common", "/c/tdns-auth --debug", "its command:"},
+		{"role's binary", &ApiDetails{Name: "auth"}, "/common", "/opt/x/libexec/tdns-auth", "the auth role's default"},
+		{"an instance's role", &ApiDetails{Name: "auth2", Role: "auth"}, "", "/opt/x/libexec/tdns-auth", "the auth role's default"},
+		{"a role with no binary", &ApiDetails{Name: "imr"}, "/common", "/common", "common.command"},
+		{"no role", &ApiDetails{Name: "other"}, "/common", "/common", "common.command"},
+		{"no entry", nil, "/common", "/common", "common.command"},
+	} {
+		got, from := launchCommandWith(tc.ad, tc.common)
+		if got != tc.want || from != tc.wFrom {
+			t.Errorf("%s: %q from %q, want %q from %q", tc.name, got, from, tc.want, tc.wFrom)
+		}
+	}
+}
+
+// tdns's roles run their binaries where make install and the packages put
+// them (as init registered them; TestMain clears them for the other tests).
+func TestRolesBinaries(t *testing.T) {
+	for role, want := range map[string]string{
+		"auth":    "/usr/local/libexec/tdns-auth",
+		"agent":   "/usr/local/libexec/tdns-agent",
+		"imr":     "/usr/local/bin/tdns-imr",
+		"scanner": "/usr/local/libexec/tdns-scanner",
+	} {
+		if got := initBinaries[role]; got != want {
+			t.Errorf("role %s: binary %q, want %q", role, got, want)
+		}
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("a relative binary was registered")
+		}
+	}()
+	RegisterRoleDaemon("relbin", RoleDaemon{DefaultConfig: "/etc/tdns/tdns-relbin.yaml", Binary: "libexec/tdns-relbin"})
 }
 
 // start refuses an entry that cannot start its daemon before it says it
@@ -187,7 +316,7 @@ func TestStartRefusesUpFront(t *testing.T) {
 	sock := filepath.Join(dir, "d.sock") // no daemon there: start would start it
 
 	for _, tc := range []struct{ name, command, want string }{
-		{"no command", "", "it has no\ncommand: and there is no common.command"},
+		{"no command", "", "it has no\ncommand:, and neither its role nor common.command names a\nbinary."},
 		{"missing binary", filepath.Join(dir, "nosuch", "tdns-auth"), "does not exist."},
 		{"not executable", plain, "is not an executable file."},
 	} {
@@ -318,6 +447,7 @@ func TestDaemonBinaryProblemWording(t *testing.T) {
 		{ad, "common.command", missing, "\n(from common.command) does not exist.\nFix: set command:"},
 		{nil, "common.command", "", "cannot start the daemon of \"auth2\": there is no such\nentry and no common.command.\nFix: add the entry"},
 		{nil, "common.command", missing, "cannot start the daemon of \"auth2\": the binary\n"},
+		{ad, "the auth role's default", missing, "\n(from the auth role's default) does not exist.\n" + fixDefault},
 	} {
 		err := daemonBinaryProblem("auth2", tc.ad, tc.from, tc.bin)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

@@ -170,12 +170,16 @@ no `scanner` entry every scanner command that talks to the daemon is
 refused, with that `config add`. An entry named `tdns-scanner`, the
 program's name, as entries were named before, is an old name: `config
 update tdns-scanner --rename scanner`. The scanner has no instances: with a
-`scanner` entry, `config add` refuses a second scanner's config.
+`scanner` entry, `config add` refuses a second scanner's config, and
+`config update scanner --rename` refuses any name but `scanner`: no command
+would reach the entry under another name.
 
 The scanner has no `client` or `config` subtree: there is no `tdns-cli
 scanner client ...`. Only `config add` and `config update scanner --cert`
 put a client into its access file, and only your own client certificate.
-Any other client goes into that file by hand.
+Any other client goes into that file by hand, and so does enabling your
+own certificate when the access file has it disabled: `config add` then
+names the file and the `disabled: true` to take out.
 
 ### Changing an entry: `config update`
 
@@ -218,7 +222,9 @@ entry with an old name (`tdns-auth`, `tdns-imr`, `tdns-agent`,
 `tdns-scanner`: the program's name, which entries had before their name was
 their command word) is not used at all until it is renamed to its role
 (`auth`, `imr`, `agent`, `scanner`). It needs no daemon, and goes with
-`--cert` or `--repin` as well.
+`--cert` or `--repin` as well. Another name makes the entry an instance,
+so it is refused for a role with no instance trees: the `scanner` entry
+keeps that name.
 
 Every edit drops the entry's lines of the API key era (`apikey:`,
 `authmethod:`, `tlsauth:`, `rootca:`). `--cert` and `--repin` run as root on
@@ -247,7 +253,10 @@ now its command word. Rename it:
 
 It fails on an old name, on plain `http://` (the management API is TLS only)
 and on an https entry without pins, and notes lines of the API key era and
-two daemons with one certificate.
+two daemons with one certificate. It warns about an entry whose daemon is
+on this host when `daemon start` could not start it: its binary (see
+"Starting a daemon") does not exist or is not an executable file. That is
+a warning, not a problem: the entry can be used for everything else.
 
 ### Listing: `config list`
 
@@ -296,6 +305,7 @@ apiservers:
 | `role` | the daemon type: `auth`, `agent`, `imr` or `scanner`; for an instance, which command tree to build: `auth`, `agent` or `imr`. |
 | `config-file` | the daemon's own config: root reaches its local admin socket through it, and `config check` reads it (see below) |
 | `pins` | the SPKI pins of the daemon's API certificate, by which the CLI verifies it over TCP |
+| `command` | the daemon's binary, with any arguments, for `daemon start` and `restart`: only for another layout than the packages' (see "Starting a daemon") |
 
 An entry named after its role (`auth`, `role: auth`, or no `role:`) is that
 role's entry, reached through its built-in command tree. Any other name with
@@ -306,6 +316,37 @@ There is no limit of two. Any number of entries may carry `role: auth`, each
 getting its own command word, and likewise `role: agent` for a second
 `tdns-agent` (see "Agent instances" below) and `role: imr` for a second
 `tdns-imr` (see "imr instances").
+
+### Starting a daemon
+
+`<entry> daemon start` and `daemon restart` run the daemon's binary where
+its package and `make install` put it:
+
+| role | binary |
+|---|---|
+| `auth` | `/usr/local/libexec/tdns-auth` |
+| `agent` | `/usr/local/libexec/tdns-agent` |
+| `imr` | `/usr/local/bin/tdns-imr` |
+| `scanner` | `/usr/local/libexec/tdns-scanner` (installed from tdns-apps) |
+
+An instance runs its role's binary, with its own `config-file:` as
+`--config`. So an entry as `config add` writes it starts its daemon with
+nothing added. `command:` in an entry is needed only for another layout:
+
+```yaml
+   - name:              auth
+     role:              auth
+     config-file:       /etc/tdns/tdns-auth.yaml
+     command:           /opt/tdns/libexec/tdns-auth
+```
+
+Both commands check the binary before they stop or start anything: one
+that does not exist, or is not an executable file, is refused with the
+running daemon left alone (`restart --update` checks the new binary in
+`$TMPDIR` too). `common.command`, one command for every role, is
+deprecated: it is used only for a role with no binary of its own, which
+none of tdns-cli's roles is. A downstream CLI registers each of its roles'
+binaries (`RoleDaemon.Binary`; see "Downstream CLIs").
 
 ### Both configs can live in /etc/tdns
 
@@ -566,6 +607,7 @@ func init() {
 		cli.RegisterRoleDaemon(r, cli.RoleDaemon{
 			DefaultConfig: "/etc/tdns/tdns-mp" + r + ".yaml",
 			Words:         []string{"mp" + r}, // TDNS-MPSIGNER, tdns-mpsigner.yaml
+			Binary:        "/usr/local/libexec/tdns-mp" + r,
 		})
 	}
 	cli.RegisterInstanceRole("signer", NewSignerTree) // each role with instances
@@ -573,8 +615,11 @@ func init() {
 ```
 
 - **The daemon record** (`RoleDaemon`) is the daemon behind a role: its
-  default config file and the words that name it in `service.name` and in
-  its file name. tdns registers `auth`, `agent`, `imr` and `scanner`. A
+  default config file, the words that name it in `service.name` and in
+  its file name, and its binary, which `daemon start` and `restart` run
+  for an entry with no `command:` (an absolute path; without one such an
+  entry falls back to the deprecated `common.command`). tdns registers
+  `auth`, `agent`, `imr` and `scanner`. A
   later record for the same role replaces the earlier one: here tdns-mp's
   agent replaces tdns's, and `config add` then refuses a tdns-agent by name
   rather than file it under `agent`.

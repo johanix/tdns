@@ -31,6 +31,12 @@ type RoleDaemon struct {
 	// file name (less "tdns-") is one of them, or that is DefaultConfig,
 	// becomes the role's own entry in config add. Empty: the role's name.
 	Words []string
+	// Binary is the daemon's binary, an absolute path, where its package
+	// and make install put it: /usr/local/libexec/tdns-auth for auth.
+	// daemon start and restart run it for an entry with no command:, an
+	// instance too (with its own --config); command: names another. Empty:
+	// the role has none, and such an entry falls back to common.command.
+	Binary string
 }
 
 // roleDaemons holds each role's daemon record, and roleDaemonOrder the
@@ -40,7 +46,7 @@ var roleDaemons = map[string]RoleDaemon{}
 var roleDaemonOrder []string
 
 // RegisterRoleDaemon records the daemon behind role: its default config
-// file and the words that identify it. Next to RegisterRole and
+// file, the words that identify it, and its binary. Next to RegisterRole and
 // RegisterInstanceRole, it is the third thing a downstream CLI registers
 // for each of its roles; tdns registers auth, agent, imr and scanner. A
 // later call for the same role replaces the earlier record (tdns-mp's
@@ -50,11 +56,15 @@ var roleDaemonOrder []string
 // A role the tool drives with no record is an error wherever its default
 // config or its words are needed: nothing falls back to another daemon's
 // config. As RegisterRole, call it only from init() or before Execute. An
-// empty role, an empty DefaultConfig, or a word that is not lower-case
-// letters and digits is a programming error, and panics.
+// empty role, an empty DefaultConfig, a word that is not lower-case
+// letters and digits, or a Binary that is not an absolute path is a
+// programming error, and panics.
 func RegisterRoleDaemon(role string, d RoleDaemon) {
 	if role == "" || d.DefaultConfig == "" {
 		panic(fmt.Sprintf("RegisterRoleDaemon(%q): needs a role and a default config", role))
+	}
+	if d.Binary != "" && !filepath.IsAbs(d.Binary) {
+		panic(fmt.Sprintf("RegisterRoleDaemon(%q): binary %q is not an absolute path", role, d.Binary))
 	}
 	words := slices.Clone(d.Words)
 	if len(words) == 0 {
@@ -183,6 +193,12 @@ func noDaemonRecord(role string) error {
 	return fmt.Errorf("%s has no daemon record for role %q", ToolName, role)
 }
 
+// roleBinary is the binary of role's daemon (RoleDaemon.Binary): "" when
+// role has no daemon record, or one that names no binary.
+func roleBinary(role string) string {
+	return roleDaemons[role].Binary
+}
+
 // defaultDaemonConfig is role's daemon's default config file, or the error
 // that role has no daemon record.
 func defaultDaemonConfig(role string) (string, error) {
@@ -281,12 +297,19 @@ func oldNamesOf(roles []string) (old, now []string) {
 
 func init() {
 	// tdns's own daemons. A downstream CLI registers its own, and may
-	// replace one of these (tdns-mp's agent).
-	RegisterRoleDaemon("auth", RoleDaemon{DefaultConfig: tdns.DefaultAuthCfgFile, Words: []string{"auth"}})
-	RegisterRoleDaemon("agent", RoleDaemon{DefaultConfig: tdns.DefaultAgentCfgFile, Words: []string{"agent"}})
-	RegisterRoleDaemon("imr", RoleDaemon{DefaultConfig: tdns.DefaultImrCfgFile, Words: []string{"imr"}})
+	// replace one of these (tdns-mp's agent). Each binary is where its
+	// make install and its package put it (cmdv2/<app>/Makefile,
+	// utils/Makefile.common): the daemons in libexec, tdns-imr in bin.
+	RegisterRoleDaemon("auth", RoleDaemon{DefaultConfig: tdns.DefaultAuthCfgFile, Words: []string{"auth"},
+		Binary: "/usr/local/libexec/tdns-auth"})
+	RegisterRoleDaemon("agent", RoleDaemon{DefaultConfig: tdns.DefaultAgentCfgFile, Words: []string{"agent"},
+		Binary: "/usr/local/libexec/tdns-agent"})
+	RegisterRoleDaemon("imr", RoleDaemon{DefaultConfig: tdns.DefaultImrCfgFile, Words: []string{"imr"},
+		Binary: "/usr/local/bin/tdns-imr"})
 	// tdns-scanner, built in tdns-apps: service.name TDNS-SCANNER, and
 	// /etc/tdns/tdns-scanner.yaml, the default its binary derives from
-	// its name. Last, so that advice still names auth first.
-	RegisterRoleDaemon("scanner", RoleDaemon{DefaultConfig: tdns.DefaultScannerCfgFile, Words: []string{"scanner"}})
+	// its name; tdns-apps installs it in libexec. Last, so that advice
+	// still names auth first.
+	RegisterRoleDaemon("scanner", RoleDaemon{DefaultConfig: tdns.DefaultScannerCfgFile, Words: []string{"scanner"},
+		Binary: "/usr/local/libexec/tdns-scanner"})
 }

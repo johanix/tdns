@@ -31,6 +31,14 @@
 # `tdns-cli client init` makes), whose pin the daemon has in its access
 # file. There are no API keys. An entry with only config-file: works for
 # root on the daemon's host, over the socket.
+#
+# `<entry> daemon start` and `restart` run the daemon's binary where its
+# package and make install put it: /usr/local/libexec/tdns-auth,
+# tdns-agent and tdns-scanner, and /usr/local/bin/tdns-imr. An instance
+# runs its role's, with its own config-file:. command: is only needed for
+# another layout (command: /opt/tdns/libexec/tdns-auth). common.command,
+# one command for every role, is deprecated: it is used only for a role
+# with no binary of its own.
 apiservers:
    - name:              auth
      role:              auth
@@ -38,6 +46,8 @@ apiservers:
      # Written by config add for a running daemon:
      # baseurl:         https://127.0.0.1:8989/api/v1
      # pins:            [ <the SPKI pin of the daemon's API certificate> ]
+     # Only for another layout than the package's:
+     # command:         /opt/tdns/libexec/tdns-auth
 
    - name:              agent
      role:              agent

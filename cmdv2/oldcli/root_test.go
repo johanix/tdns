@@ -96,3 +96,43 @@ func writeTestCert(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 }
+
+// An unknown subcommand under a parent with no Run exits 1 with an error,
+// and the parent alone prints its help and exits 0, before the CLI config
+// is read (--config names a file that does not exist): the binary's tree,
+// as Execute prepares it, run in a child process.
+func TestUnknownSubcommandExitsOne(t *testing.T) {
+	if args := os.Getenv("UNKNOWN_TEST_ARGS"); args != "" {
+		cli.RejectUnknownSubcommands(rootCmd)
+		rootCmd.SetArgs(strings.Split(args, "\x1f"))
+		if err := rootCmd.Execute(); err != nil {
+			os.Stderr.WriteString("Error: " + err.Error() + "\n") // as cobra.CheckErr
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	missing := filepath.Join(t.TempDir(), "no-such-cli-config.yaml")
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"auth", "nosuch"}, 1, "Error: unknown command \"nosuch\" for \"tdns-oldcli auth\""},
+		{[]string{"auth", "zone", "nosuch"}, 1, "Error: unknown command \"nosuch\" for \"tdns-oldcli auth zone\""},
+		{[]string{"auth"}, 0, "Available Commands:"},
+		{[]string{"auth", "zone"}, 0, "Available Commands:"},
+	} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestUnknownSubcommandExitsOne$")
+		cmd.Env = append(os.Environ(), "UNKNOWN_TEST_ARGS="+strings.Join(append([]string{"--config", missing}, tc.args...), "\x1f"))
+		out, err := cmd.CombinedOutput()
+		code := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if code != tc.code || !strings.Contains(string(out), tc.want) {
+			t.Errorf("%s: exit %d, output:\n%s\nwant exit %d and %q", strings.Join(tc.args, " "), code, out, tc.code, tc.want)
+		}
+	}
+}

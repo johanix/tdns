@@ -93,7 +93,7 @@ func daemonStartFlags(cmd *cobra.Command, ad *ApiDetails) ([]string, error) {
 }
 
 // daemonCommandLine is how to start the daemon: the binary and its arguments.
-// command is the entry's command: (or common.command), split as a shell
+// command is the launch command (launchCommand), split as a shell
 // splits a command line, so that it may carry arguments, as in
 // "/usr/local/libexec/tdns-auth --config /etc/tdns-enc/tdns-auth.yaml".
 // flags (daemonStartFlags) follow its own options, before a "--" in it: after
@@ -249,17 +249,55 @@ func mustDaemonCommandLine(command string, flags []string) (string, []string) {
 }
 
 // launchCommand is the command that starts the daemon of the entry ad, and
-// where it comes from, for a refusal: the entry's command:, else the CLI
-// config's common.command.
+// where it comes from, for a refusal (launchCommandWith), common.command
+// taken from the CLI config this run read.
 func launchCommand(ad *ApiDetails) (command, from string) {
-	if ad != nil && ad.Command != "" {
-		return ad.Command, "its command:"
-	}
-	return viper.GetString("common.command"), "common.command"
+	return launchCommandWith(ad, viper.GetString("common.command"))
 }
 
-// launchFix is how to give an entry a daemon binary it can start.
-const launchFix = "Fix: set command: <path to the binary> in the entry, or set\ncommon.command."
+// launchCommandWith is the command that starts the daemon of the entry ad,
+// and where it comes from, for a refusal. In order:
+//
+//   - the entry's command:, which may carry arguments;
+//   - the binary of its role's daemon record (RoleDaemon.Binary), where
+//     make install and the package put it: an instance (auth2, role: auth)
+//     runs its role's, with its own --config;
+//   - common, the CLI config's common.command: deprecated, since it is one
+//     command for every role (an imr restart would start tdns-auth), and
+//     only reached for a role whose record names no binary.
+//
+// So an entry as config add writes it, with no command:, starts its daemon
+// on a host laid out as the packages lay it out; command: is for another
+// layout. Whatever is chosen, start and restart check it before anything is
+// stopped or started (daemonBinaryProblem).
+func launchCommandWith(ad *ApiDetails, common string) (command, from string) {
+	if ad == nil {
+		return common, "common.command"
+	}
+	if ad.Command != "" {
+		return ad.Command, "its command:"
+	}
+	if role := entryRole(*ad); role != "" {
+		if bin := roleBinary(role); bin != "" {
+			return bin, "the " + role + roleDefaultSuffix
+		}
+	}
+	return common, "common.command"
+}
+
+// roleDefaultSuffix ends the from of launchCommandWith for a role's
+// binary: "the auth role's default".
+const roleDefaultSuffix = " role's default"
+
+// launchFix is how to give an entry whose launch command came from from
+// (launchCommandWith) a daemon binary it can start: command: in the entry,
+// or for the role's default binary, the daemon installed there.
+func launchFix(from string) string {
+	if strings.HasSuffix(from, roleDefaultSuffix) {
+		return "Fix: install the daemon there, or set command: <path to the\nbinary> in the entry."
+	}
+	return "Fix: set command: <path to the binary> in the entry."
+}
 
 // daemonBinaryProblem is why bin, the daemon binary of the entry named entry
 // (ad, nil when the CLI config has none) as launchCommand gave it from from,
@@ -275,11 +313,14 @@ func daemonBinaryProblem(entry string, ad *ApiDetails, from, bin string) error {
 	switch p := binaryProblem(bin); {
 	case bin == "" && ad == nil:
 		return fmt.Errorf("%s: there is no such\nentry and no common.command.\n"+
-			"Fix: add the entry, with command: <path to the binary>, or set\ncommon.command.", lead)
+			"Fix: add the entry, with command: <path to the binary>.", lead)
 	case bin == "":
-		return fmt.Errorf("%s: it has no\ncommand: and there is no common.command.\n%s", lead, launchFix)
+		// No command:, and a role whose record names no binary (or no
+		// role at all), and no common.command.
+		return fmt.Errorf("%s: it has no\ncommand:, and neither its role nor common.command names a\nbinary.\n%s",
+			lead, launchFix(from))
 	case p != "":
-		return fmt.Errorf("%s: the binary\n   %s\n(from %s) %s.\n%s", lead, bin, from, p, launchFix)
+		return fmt.Errorf("%s: the binary\n   %s\n(from %s) %s.\n%s", lead, bin, from, p, launchFix(from))
 	}
 	return nil
 }
@@ -490,8 +531,9 @@ Right now this doesn't do much, but later on various services will be able to re
 			// refusal (a named instance with no config-file:) leaves the
 			// running daemon alone.
 			daemonFlags := mustDaemonStartFlags(cmd, ad)
-			// The command line too: command: (or common.command), which may
-			// carry arguments of its own, --config among them.
+			// The command line too: command:, else the role's binary, else
+			// common.command (launchCommand); command: may carry arguments
+			// of its own, --config among them.
 			daemonCommand, from := launchCommand(ad)
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
 			// And a binary that can start the daemon again, the new one

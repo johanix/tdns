@@ -305,3 +305,38 @@ func TestScannerEntryInConfigListAndCheck(t *testing.T) {
 		t.Errorf("config check: %d problems:\n%s", n, sb.String())
 	}
 }
+
+// The scanner has no instance trees: config update --rename of its entry
+// to any name but scanner is refused, nothing written. The renamed entry
+// (role: scanner, another name) would be no command's, and the scanner
+// commands would find no entry. Renaming its old name to scanner is
+// taken, and an auth entry may still become an instance.
+func TestScannerEntryKeepsItsName(t *testing.T) {
+	withCleanRoleRegistry(t)
+	cfg := filepath.Join(t.TempDir(), "tdns-cli.yaml")
+	body := "apiservers:\n   - name: scanner\n     role: scanner\n     config-file: " + tdns.DefaultScannerCfgFile + "\n"
+	writeFile(t, cfg, body)
+	_, err := UpdateEntry(UpdateOptions{CliConfig: cfg, Entry: "scanner", Rename: "west"})
+	want := `--rename "west": ` + ToolName + ` has no command tree for a scanner entry of another name (it has one for: ` + knownRoleList() + `), so no command would reach it. The scanner entry keeps its name, scanner; nothing was written`
+	if err == nil || strings.Join(strings.Fields(err.Error()), " ") != want {
+		t.Errorf("--rename west: %v\nwant (words): %s", err, want)
+	} else {
+		checkWidth(t, "Error: "+err.Error())
+		t.Logf("config update scanner --rename west:\nError: %s", err)
+	}
+	if raw, _ := os.ReadFile(cfg); string(raw) != body {
+		t.Errorf("the CLI config was written:\n%s", raw)
+	}
+	for _, tc := range []struct {
+		e    ApiDetails
+		name string
+	}{
+		{ApiDetails{Name: "tdns-scanner", ConfigFile: tdns.DefaultScannerCfgFile}, "scanner"},
+		{ApiDetails{Name: "tdns-scanner", Role: "scanner"}, "scanner"},
+		{ApiDetails{Name: "auth", Role: "auth"}, "west"},
+	} {
+		if err := checkRename(UpdateOptions{Rename: tc.name}, []ApiDetails{tc.e}, tc.e); err != nil {
+			t.Errorf("%s --rename %s: %v", tc.e.Name, tc.name, err)
+		}
+	}
+}
