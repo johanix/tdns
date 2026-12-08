@@ -28,9 +28,11 @@ type RoleDaemon struct {
 	// Words name the daemon in its config: whole words of service.name
 	// and of the file name, in lower case, trailing digits ignored. "auth"
 	// matches TDNS-AUTH, TDNS-AUTH2 and tdns-auth2.yaml; "mpsigner"
-	// matches TDNS-MPSIGNER and tdns-mpsigner.yaml. A daemon config whose
-	// file name (less "tdns-") is one of them, or that is DefaultConfig,
-	// becomes the role's own entry in config add. Empty: the role's name.
+	// matches TDNS-MPSIGNER, TDNS-MP-SIGNER and tdns-mpsigner.yaml (a
+	// lone "mp" is read glued to the tdns-mp daemon word after it:
+	// daemonWords). A daemon config whose file name (less "tdns-") is
+	// one of them, or that is DefaultConfig, becomes the role's own
+	// entry in config add. Empty: the role's name.
 	Words []string
 }
 

@@ -885,50 +885,72 @@ func TestImrShapeStaysOffAfterReplacement(t *testing.T) {
 
 // A tool that drives one tdns-mp daemon next to tdns's agent still refuses
 // the tdns-mp daemons it does not drive by the static list: TDNS-MP-AGENT
-// is not its agent. The mp daemon it drives is found by its record, and
-// tdns-mpcli, which drives them all, refuses none of its own.
+// is not its agent. The mp daemon it drives is found by its record, glued
+// or not (TDNS-MP-SIGNER), and a name that names it and the agent both is
+// ambiguous, glued or not. tdns-mpcli, which drives them all, refuses none
+// of its own, and tdns-cli, which drives none, refuses them all.
 func TestMpCheckSparesOnlyTheDrivenMpDaemons(t *testing.T) {
+	const mpRefusal = "looks like a tdns-mp daemon"
+	type detectCase struct{ service, path, want, errIn string }
+	check := func(t *testing.T, cases []detectCase) {
+		t.Helper()
+		for _, tc := range cases {
+			got, warn, err := detectDaemonRole(tc.service, tc.service != "", false, tc.path)
+			if tc.errIn != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.errIn) {
+					t.Errorf("%s %s: role %q, err = %v; want %q", tc.service, tc.path, got, err, tc.errIn)
+				}
+				continue
+			}
+			if err != nil || got != tc.want || strings.Contains(warn, "tdns-mp daemon") {
+				t.Errorf("%s %s: role %q, warning %q, err = %v; want %q", tc.service, tc.path, got, warn, err, tc.want)
+			}
+		}
+	}
 	t.Run("signer next to tdns's agent", func(t *testing.T) {
 		withCleanRoleRegistry(t)
 		withCleanRoleDaemons(t)
 		RegisterRole("signer", "signer")
 		RegisterRoleDaemon("signer", RoleDaemon{DefaultConfig: "/etc/tdns/tdns-mpsigner.yaml", Words: []string{"mpsigner"}})
 		ToolRoles = []string{"agent", "signer"}
-		for _, tc := range []struct{ service, path, want string }{
-			{"TDNS-MP-AGENT", "/etc/tdns/x.yaml", ""},
-			{"TDNS-MPAGENT", "/etc/tdns/x.yaml", ""},
-			{"", "/etc/tdns/tdns-mp-agent.yaml", ""},
-			{"", "/etc/tdns/tdns-mpagent2.yaml", ""},
-			{"TDNS-MPSIGNER", "/etc/tdns/x.yaml", "signer"},
-			{"", "/etc/tdns/tdns-mpsigner2.yaml", "signer"},
-			{"TDNS-AGENT", "/etc/tdns/x.yaml", "agent"},
-			{"TDNS-MP-WEST-AGENT", "/etc/tdns/x.yaml", ""},
-			{"", "/etc/tdns/tdns-mp-west-agent.yaml", ""},
-		} {
-			got, _, err := detectDaemonRole(tc.service, tc.service != "", false, tc.path)
-			if tc.want == "" {
-				if err == nil || !strings.Contains(err.Error(), "looks like a tdns-mp daemon") {
-					t.Errorf("%s %s: role %q, err = %v; want the tdns-mp refusal", tc.service, tc.path, got, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.want {
-				t.Errorf("%s %s: role %q, err = %v; want %q", tc.service, tc.path, got, err, tc.want)
-			}
-		}
+		check(t, []detectCase{
+			{service: "TDNS-MP-AGENT", path: "/etc/tdns/x.yaml", errIn: `tdns-mp daemon ("mpagent")`},
+			{service: "TDNS-MPAGENT", path: "/etc/tdns/x.yaml", errIn: mpRefusal},
+			{path: "/etc/tdns/tdns-mp-agent.yaml", errIn: mpRefusal},
+			{path: "/etc/tdns/tdns-mpagent2.yaml", errIn: mpRefusal},
+			{service: "TDNS-MPSIGNER", path: "/etc/tdns/x.yaml", want: "signer"},
+			{service: "TDNS-MP-SIGNER", path: "/etc/tdns/x.yaml", want: "signer"},
+			{path: "/etc/tdns/tdns-mpsigner2.yaml", want: "signer"},
+			{path: "/etc/tdns/tdns-mp-signer2.yaml", want: "signer"},
+			{service: "TDNS-AGENT", path: "/etc/tdns/x.yaml", want: "agent"},
+			{service: "TDNS-MP-SIGNER-AGENT", path: "/etc/tdns/x.yaml",
+				errIn: `service.name "TDNS-MP-SIGNER-AGENT" names more than one daemon type (signer, agent)`},
+			{service: "TDNS-AGENT-MP-SIGNER", path: "/etc/tdns/x.yaml",
+				errIn: "names more than one daemon type (agent, signer)"},
+			{path: "/etc/tdns/tdns-mp-signer-agent.yaml",
+				errIn: `the file name "tdns-mp-signer-agent.yaml" names more than one daemon type (signer, agent)`},
+			{service: "TDNS-MP-WEST-AGENT", path: "/etc/tdns/x.yaml", errIn: mpRefusal},
+			{path: "/etc/tdns/tdns-mp-west-agent.yaml", errIn: mpRefusal},
+		})
 	})
 	t.Run("tdns-mpcli", func(t *testing.T) {
 		asDownstreamTool(t)
-		for _, tc := range []struct{ service, path string }{
-			{"TDNS-MP-SIGNER", "/etc/tdns/x.yaml"},
-			{"TDNS-MPSIGNER", "/etc/tdns/tdns-mp-signer.yaml"},
-			{"TDNS-MP", "/etc/tdns/x.yaml"},
-		} {
-			_, warn, err := detectDaemonRole(tc.service, true, false, tc.path)
-			if err != nil && strings.Contains(err.Error(), "tdns-mp daemon") || strings.Contains(warn, "tdns-mp daemon") {
-				t.Errorf("%s %s: warning %q, err = %v; want no tdns-mp refusal", tc.service, tc.path, warn, err)
-			}
-		}
+		check(t, []detectCase{
+			{service: "TDNS-MP-SIGNER", path: "/etc/tdns/x.yaml", want: "signer"},
+			{service: "TDNS-MPSIGNER", path: "/etc/tdns/tdns-mp-signer.yaml", want: "signer"},
+			{service: "TDNS-MP-AGENT", path: "/etc/tdns/x.yaml", want: "agent"},
+			{path: "/etc/tdns/tdns-mp-combiner2.yaml", want: "combiner"},
+			{service: "TDNS-MP", path: "/etc/tdns/x.yaml", errIn: "cannot tell which daemon"},
+		})
+	})
+	t.Run("tdns-cli", func(t *testing.T) {
+		check(t, []detectCase{
+			{service: "TDNS-MP-AGENT", path: "/etc/tdns/x.yaml", errIn: mpRefusal},
+			{service: "TDNS-MP-SIGNER", path: "/etc/tdns/x.yaml", errIn: mpRefusal},
+			{service: "TDNS-MP-SIGNER-AGENT", path: "/etc/tdns/x.yaml", errIn: mpRefusal},
+			{path: "/etc/tdns/tdns-mp-agent.yaml", errIn: mpRefusal},
+			{service: "TDNS-AGENT", path: "/etc/tdns/x.yaml", want: "agent"},
+		})
 	})
 }
 
