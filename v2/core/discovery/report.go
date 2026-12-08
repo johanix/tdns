@@ -113,8 +113,41 @@ func fitPair(w io.Writer, first, rest, indent string) {
 // Print writes what was found: the type and the summary first, then a line
 // per question asked, a line per endpoint with its share of the target's
 // queries, what was left out, and the warning if the target stays with udp.
-// All within 72 columns.
+// All within 72 columns: a line that is wider still, which takes a long
+// name, is broken (wrap72).
 func (r *Result) Print(w io.Writer) {
+	var b strings.Builder
+	r.print(&b)
+	wrap72(w, b.String())
+}
+
+// wrap72 writes text, breaking each line wider than 72 columns at the last
+// space that fits, else after the last dot, so that a long name is broken
+// between its labels, else at column 72. The rest goes on, indented two
+// more than the line, until it fits.
+func wrap72(w io.Writer, text string) {
+	if text == "" {
+		return
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+		indent := line[:len(line)-len(strings.TrimLeft(line, " "))] + "  "
+		for len(line) > 72 {
+			var rest string
+			if cut := strings.LastIndex(line[:72], " "); cut > len(indent) {
+				line, rest = line[:cut], line[cut+1:]
+			} else if cut := strings.LastIndex(line[:72], "."); cut > len(indent) {
+				line, rest = line[:cut+1], line[cut+1:]
+			} else {
+				line, rest = line[:72], line[72:]
+			}
+			fmt.Fprintln(w, line)
+			line = indent + rest
+		}
+		fmt.Fprintln(w, line)
+	}
+}
+
+func (r *Result) print(w io.Writer) {
 	head := "discover " + r.Target + ": "
 	if r.Type != "" {
 		head += string(r.Type) + " (" + r.Why + "): "

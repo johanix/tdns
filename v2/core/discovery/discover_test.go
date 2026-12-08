@@ -9,6 +9,7 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,9 @@ type fakeServer struct {
 	tcpTC     bool // sets TC over TCP as well
 	udpCut    bool // over UDP sets TC and cuts the answer in its last record
 	tcpCut    bool // the same over TCP
+	udpEcho   bool // over UDP sends the query back, QR clear
+	tcpEcho   bool // the same over TCP
+	udpOtherQ bool // over UDP answers with another name in the question
 	rcodes    map[string]int
 	answers   map[string][]string
 	extra     map[string][]string
@@ -76,9 +80,16 @@ func (f *fakeServer) start(t *testing.T, addr string) string {
 			if f.silent {
 				return
 			}
+			_, overTCP := w.RemoteAddr().(*net.TCPAddr)
+			if f.udpEcho && !overTCP || f.tcpEcho && overTCP {
+				w.WriteMsg(m)
+				return
+			}
 			r := new(dns.Msg).SetReply(m)
 			r.RecursionAvailable = f.ra
-			_, overTCP := w.RemoteAddr().(*net.TCPAddr)
+			if f.udpOtherQ && !overTCP {
+				r.Question[0].Name = "other.example.test."
+			}
 			r.Truncated = f.truncated && !overTCP || f.tcpTC && overTCP
 			if rc, ok := f.rcodes[q]; ok {
 				r.Rcode = rc
@@ -749,6 +760,25 @@ func TestReportBreaksAfterTheType(t *testing.T) {
 	}
 }
 
+// A name too long for a line is broken between its labels, so that no line
+// of the report is wider than 72 columns (report checks each).
+func TestReportBreaksALongName(t *testing.T) {
+	name := strings.Repeat("a", 63) + ".example.test"
+	d := &Result{Target: name, Type: Auth, Why: "RA clear", UDPOnly: true,
+		Asked: []string{"asked _dns." + name + ". SVCB: NXDOMAIN"},
+		Endpoints: []Endpoint{{Transport: KindUDP, IP: net.ParseIP("192.0.2.1"),
+			Port: 53, Weight: 100, Share: 1}}}
+	lines := report(t, d)
+	joined := ""
+	for _, l := range lines {
+		joined += strings.TrimLeft(l, " ")
+	}
+	if !strings.Contains(joined, "discover"+name+":") ||
+		!strings.Contains(joined, "_dns."+name+". SVCB:") {
+		t.Errorf("report:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
 // A truncated UDP answer whose TCP retry fails is not used: its header still
 // gives the type, its records do not count (RFC 2181 section 9).
 func TestTruncatedAnswerIsNotUsed(t *testing.T) {
@@ -856,6 +886,24 @@ func TestUnknownOnlyOOTSIsNoSignal(t *testing.T) {
 	}
 }
 
+// When the system resolver's answer is not used either, what it held that was
+// not used is reported too.
+func TestSystemResolverIgnoredIsReported(t *testing.T) {
+	o := "_dns.ns1.example.test."
+	f := &fakeServer{rcodes: map[string]int{o: dns.RcodeRefused}}
+	cfg := f.target(t)
+	res := &fakeServer{ra: true, answers: map[string][]string{
+		o: {o + ` 60 IN SVCB 1 . oots="future:50"`}}}
+	resAddr := res.start(t, "127.0.0.1:0")
+	cfg.SystemResolver = func() string { return resAddr }
+	cfg.ServerName = "ns1.example.test"
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if res.total() != 1 || d.Outcome != "no transport signal" ||
+		strings.Join(d.Ignored, ",") != `oots token "future"` {
+		t.Errorf("asked %d times, discovery %+v", res.total(), d)
+	}
+}
+
 // A server that answers _dns.<name> with only a CNAME, its target out of its
 // zone, has the end of the chain asked next, as an alias is: one step. The
 // signal there is the server's, and the report names the CNAME.
@@ -938,10 +986,37 @@ func TestCutUDPAnswerIsRetriedOverTCP(t *testing.T) {
 	}
 
 	// A TCP answer cut the same way, with TC set, is truncated too.
+	// (Messages that do not answer the query: TestNonAnswerIsNoResponse.)
 	f = &fakeServer{ra: true, udpCut: true, tcp: true, tcpCut: true, answers: ans}
 	d = mustDiscover(t, "127.0.0.1", f.target(t))
 	if d.Type != Resolver || d.Outcome != "no transport signal" ||
 		d.Asked[0] != "asked "+q+" SVCB: truncated over TCP" || f.count(q) != 2 {
 		t.Errorf("cut TCP answer: %+v", d)
+	}
+}
+
+// A message that does not answer the query, the query echoed back or a
+// reply to another question, is no response: over UDP it sends discovery to
+// TCP, and neither its RA bit nor its records are read. Over both, it is no
+// response at all.
+func TestNonAnswerIsNoResponse(t *testing.T) {
+	q := "_dns.resolver.arpa."
+	ans := map[string][]string{q: {q + " 60 IN SVCB 1 . alpn=dot port=1"}}
+	for _, f := range []*fakeServer{
+		{ra: true, udpEcho: true, tcp: true, answers: ans},
+		{ra: true, udpOtherQ: true, tcp: true, answers: ans},
+	} {
+		d := mustDiscover(t, "127.0.0.1", f.target(t))
+		if d.Type != Resolver || epsString(d) != "dot@127.0.0.1:1" || f.count(q) != 2 {
+			t.Errorf("echo %v, other question %v: %s %+v",
+				f.udpEcho, f.udpOtherQ, epsString(d), d)
+		}
+	}
+	f := &fakeServer{ra: true, udpEcho: true, tcp: true, tcpEcho: true, answers: ans}
+	addr := f.start(t, "127.0.0.1:0")
+	d := &run{res: &Result{}}
+	r, err := d.query(context.Background(), addr, q, dns.TypeSVCB)
+	if r != nil || !errors.Is(err, errNotAnswer) || f.count(q) != 2 {
+		t.Errorf("echoed over both: %v, %v, asked %d times", r, err, f.count(q))
 	}
 }

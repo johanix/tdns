@@ -59,7 +59,11 @@ for _, e := range res.Usable() { ... }  // the endpoints, with shares
    records are not used. A TCP answer with TC set is truncated too. A
    UDP answer cut in the middle of a record, which does not unpack, is
    still truncated (its TC bit is read first) and goes to TCP; only an
-   answer without TC that does not unpack is malformed.
+   answer without TC that does not unpack is malformed. A message counts
+   only if it answers the query: QR set, the query's ID, and its question
+   echoed (with no question, only under an error rcode). Anything else,
+   such as the query echoed back, is no response: over UDP it goes to
+   TCP, and its RA bit and records are not read.
 2. The RA bit of the response, whatever its rcode, gives the type: set, a
    resolver; clear, an auth server. A resolver-style answer to
    `_dns.resolver.arpa.` proves a resolver whatever RA says (Quad9 answers
@@ -72,7 +76,8 @@ for _, e := range res.Usable() { ... }  // the endpoints, with shares
    resolver-style. A resolver given by name that recursed for
    `_dns.<name>` gives the public record (RFC 9462 section 5).
 5. A negative answer to the right question leaves udp; an auth server
-   that said NOTAUTH or REFUSED first has the system resolver asked.
+   that said NOTAUTH or REFUSED first has the system resolver asked. What
+   either answer held that was not used is listed in the report.
 6. A negative or contradicting answer to the wrong question has the
    right question asked once. An auth server given by address is named
    by its PTR.
@@ -134,7 +139,9 @@ than its own weight; tcp is never drawn; with `encryptedOnly` (imr's
 privacy) only the encrypted transports are in it. A transport at several
 addresses splits its part evenly among them without changing its part of
 the whole: the weights, reduced by their common divisor, are scaled by the
-least common multiple of the address counts, so nothing is rounded. The
+smallest number that splits each transport's part evenly over its
+addresses (the least common multiple of count/gcd(count, weight)), so
+nothing is rounded. The
 shares of a target add up to at most `MaxShareTotal` (2^20), so that they
 fit in an int on a 32-bit platform and a weighted draw over them stays
 small. Address counts whose multiple would pass that bound get each
@@ -247,7 +254,11 @@ offers nothing beside a resolver-style record, and a TCP answer with TC
 set; then a UDP answer cut in the middle of a record; then a cut TCP
 answer with TC set, a redirect, an HTTP/2-only server, a template that
 expands to "/", and `+discover` beside `udp://`; then "." after an alias
-naming the alias target's host. Each fails on the code before the fix. The tests stub the address lookup, so none asks the
+naming the alias target's host; then shares past `MaxShareTotal`, large
+shares in `Percent`, `WithDoHPath` after `WithDoHTemplate`, the smallest
+exact scale, a message that does not answer the query, what the system
+resolver's unused answer held, and a name too long for a report line.
+Each fails on the code before the fix. The tests stub the address lookup, so none asks the
 system resolver.
 
 Live, against a tdns-imr running #1238 on a non-standard port, with its

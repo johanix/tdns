@@ -370,9 +370,40 @@ func (c Config) lookupPTR(ctx context.Context, d *run, ip net.IP) string {
 // read; its records are not used (RFC 2181 section 9).
 var errTruncated = errors.New("truncated")
 
+// errNotAnswer is a message that came back but does not answer the query.
+var errNotAnswer = errors.New("response does not answer the query")
+
+// answers reports whether r is a response to m: QR set, m's ID, and m's
+// question echoed, its name compared by the DNS rule. A response with no
+// question section counts only with an error rcode: some servers leave the
+// question out of a FORMERR or a REFUSED.
+func answers(r, m *dns.Msg) bool {
+	if r == nil || !r.Response || r.Id != m.Id {
+		return false
+	}
+	switch len(r.Question) {
+	case 0:
+		return r.Rcode != dns.RcodeSuccess
+	case 1:
+		q, want := r.Question[0], m.Question[0]
+		return q.Qtype == want.Qtype && q.Qclass == want.Qclass &&
+			core.EqualNames(q.Name, want.Name)
+	}
+	return false
+}
+
+func orNotAnswer(err error) error {
+	if err == nil {
+		return errNotAnswer
+	}
+	return err
+}
+
 // query asks server for qname of qtype with RD set, over UDP, and over TCP
 // when the answer is truncated or none comes. Each try is paced
-// (Config.Pace). Any rcode is an answer. A response that does not unpack in
+// (Config.Pace). Any rcode is an answer, but only from a message that
+// answers the query (answers): one that does not, such as the query echoed
+// back, is no response, over UDP or TCP. A response that does not unpack in
 // full (a malformed SvcParam fails the whole message) still has its header,
 // and is returned with the error: the RA bit and the rcode can be read off
 // it. So is a truncated one that no complete TCP response replaced, with
@@ -398,29 +429,27 @@ func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*d
 	r, _, err := c.ExchangeContext(ctx, m, server)
 	// A response, even one that did not unpack: the client returns the
 	// message with the unpack error, its header already read.
-	udp := r != nil && r.Response && r.Id == m.Id
+	udp := answers(r, m)
 	switch {
-	case err == nil && !r.Truncated:
+	case udp && err == nil && !r.Truncated:
 		return r, nil
-	case err != nil && udp && !r.Truncated:
+	case udp && !r.Truncated:
 		return r, err // malformed; over TCP it would be the same
 	}
 	c.Net = "tcp"
 	pace()
 	r2, _, err2 := c.ExchangeContext(ctx, m, server)
-	tcp := r2 != nil && r2.Response && r2.Id == m.Id
+	tcp := answers(r2, m)
 	switch {
-	case (err2 == nil || tcp) && r2.Truncated:
+	case tcp && r2.Truncated:
 		// Cut, unpacked or not: truncated, not malformed.
 		return r2, fmt.Errorf("%w over TCP", errTruncated)
-	case err2 == nil:
-		return r2, nil
 	case tcp:
-		return r2, err2
-	case err == nil || udp:
-		return r, fmt.Errorf("%w, and TCP failed: %v", errTruncated, err2)
+		return r2, err2 // nil, or malformed
+	case udp: // and truncated
+		return r, fmt.Errorf("%w, and TCP failed: %v", errTruncated, orNotAnswer(err2))
 	}
-	return nil, err
+	return nil, orNotAnswer(err)
 }
 
 // svcbQuery asks server for qname SVCB (query).
@@ -583,7 +612,7 @@ func (rep *reply) take(r *dns.Msg, err error, dohPath string) {
 // settle takes the answer to the right question: a signal that matches the
 // type is used. Otherwise an auth server that said NOTAUTH or REFUSED has the
 // system resolver asked the same question, and failing that, the target stays
-// with udp, with what the answer held that was not used.
+// with udp, with what either answer held that was not used.
 func (d *run) settle(ctx context.Context, got reply) {
 	if got.matches(d.res.Type) {
 		d.use(ctx, got)
@@ -597,10 +626,12 @@ func (d *run) settle(ctx context.Context, got reply) {
 		case res == "":
 			d.res.Asked = append(d.res.Asked, "no system resolver to ask")
 		case res != d.res.Server:
-			if alt := d.ask(ctx, res, got.qname, "system resolver"); alt.matches(d.res.Type) {
+			alt := d.ask(ctx, res, got.qname, "system resolver")
+			if alt.matches(d.res.Type) {
 				d.use(ctx, alt)
 				return
 			}
+			d.res.Ignored = dedup(append(d.res.Ignored, alt.sig.ignored...))
 		}
 	}
 	d.stayUDP("no transport signal")
@@ -786,9 +817,11 @@ func (d *run) shareOOTS(sig svcbSignal) {
 // splitShares gives each endpoint whose transport has a weight in pool its
 // share, and drops the others. n counts the endpoints of each transport.
 //
-// When it fits under MaxShareTotal, the split is exact: the weights, reduced
-// by their greatest common divisor, are scaled by the least common multiple
-// of the address counts, so no share is rounded. Otherwise each transport
+// When it fits under MaxShareTotal, the split is exact: the weights are
+// reduced by their greatest common divisor and scaled by the smallest number
+// that each transport's weight times it divides evenly by the transport's
+// address count, the least common multiple of count/gcd(count, weight), so
+// no share is rounded. Otherwise each transport
 // gets its part of a budget just under MaxShareTotal, rounded down, which
 // moves its part of the whole by a few millionths at most, and splits it
 // over its addresses as evenly as whole numbers allow. No endpoint gets
@@ -814,9 +847,11 @@ func splitShares(eps []Endpoint, pool map[string]int, n map[string]int) []Endpoi
 	}
 	scale := int64(1)
 	for _, t := range sortedKinds(weight) {
-		// scale*sum stays at most MaxShareTotal, so scale*n[t] cannot
-		// overflow.
-		scale = scale / gcd(scale, int64(n[t])) * int64(n[t])
+		// weight[t]*scale must divide by n[t]: scale by n[t] over what it
+		// shares with the weight. scale*sum stays at most MaxShareTotal, so
+		// scale*k cannot overflow.
+		k := int64(n[t]) / gcd(int64(n[t]), weight[t])
+		scale = scale / gcd(scale, k) * k
 		if scale*sum > MaxShareTotal {
 			scale = 0
 			break

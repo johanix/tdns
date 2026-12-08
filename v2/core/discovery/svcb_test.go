@@ -498,6 +498,35 @@ func TestShareExactUnderTheBound(t *testing.T) {
 	}
 }
 
+// The scale is the smallest that splits exactly: with dot:40,doq:60 the
+// reduced weights are 2:3, and at 512 and 501 addresses 167 per dot address
+// and 256 per doq address keep that ratio (CodeRabbit's case), where the
+// least common multiple of the counts alone would pass MaxShareTotal and
+// round.
+func TestShareSmallestExactScale(t *testing.T) {
+	d := &run{res: &Result{Addrs: []net.IP{net.ParseIP("192.0.2.1")}}}
+	for i, c := range []struct {
+		kind string
+		n, w int
+	}{{KindDoT, 512, 40}, {KindDoQ, 501, 60}} {
+		for j := range c.n {
+			d.res.Endpoints = append(d.res.Endpoints, Endpoint{Transport: c.kind,
+				IP: net.IPv4(10, byte(i), byte(j>>8), byte(j)), Weight: c.w})
+		}
+	}
+	d.shareOOTS(svcbSignal{udp: 0, offered: 2})
+	want := map[string]int{KindDoT: 167, KindDoQ: 256}
+	for _, e := range d.res.Endpoints {
+		if e.Share != want[e.Transport] {
+			t.Fatalf("%s endpoint has share %d, want %d", e.Transport, e.Share,
+				want[e.Transport])
+		}
+	}
+	if len(d.res.Endpoints) != 1013 {
+		t.Errorf("%d endpoints, want 1013", len(d.res.Endpoints))
+	}
+}
+
 // Percent counts in big integers, so large shares neither overflow the sum
 // nor the scaling.
 func TestPercentLargeShares(t *testing.T) {
