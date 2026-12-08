@@ -527,12 +527,11 @@ func readProblem(err error) string {
 // with its include: files, so that a service.name set in one counts; ""
 // when it has none. An include: that cannot be read is an error, as it is
 // for the daemon, with the cause kept (fs.ErrPermission for config check).
+// path is read as given, the --config the daemon gets, as
+// configFileProblem reads it: a cleaned path is another file when a
+// symlinked directory comes before a "..".
 func configServiceName(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	v, err := readDaemonConfig(abs)
+	v, err := readDaemonConfig(path)
 	if err != nil {
 		return "", err
 	}
@@ -540,20 +539,16 @@ func configServiceName(path string) (string, error) {
 }
 
 // configRole is the role config add files the daemon config file path
-// under, read as configServiceName reads it: detectDaemonRole on its
-// service.name and its shape, as ReadDaemonApi asks it, so that config
-// add and daemon start make one decision. "" when config add refuses it.
-// err is why it could not be read.
+// under, read as configServiceName reads it, path as given:
+// detectDaemonRole on its service.name and its shape, as ReadDaemonApi
+// asks it, so that config add and daemon start make one decision. "" when
+// config add refuses it. err is why it could not be read.
 func configRole(path string) (string, error) {
-	abs, err := filepath.Abs(path)
+	v, err := readDaemonConfig(path)
 	if err != nil {
 		return "", err
 	}
-	v, err := readDaemonConfig(abs)
-	if err != nil {
-		return "", err
-	}
-	role, _, derr := detectDaemonRole(v.GetString("service.name"), v.IsSet("service"), v.IsSet("imrengine"), abs)
+	role, _, derr := detectDaemonRole(v.GetString("service.name"), v.IsSet("service"), v.IsSet("imrengine"), path)
 	if derr != nil {
 		return "", nil
 	}

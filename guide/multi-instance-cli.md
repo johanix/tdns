@@ -393,7 +393,16 @@ start anything: a binary that does not exist, or is not an executable
 file, or a config file (`config-file:`, or the `--config` of
 `command:`) that is not there or cannot be read, or that does not load
 as the daemon loads it (an `include:` file gone or unreadable, YAML
-that does not parse), is refused with the running daemon left alone. `daemon start` asks the daemon first: one
+that does not parse), or whose own top-level `log:` block the daemon
+refuses (none, an empty `log.file`, a `log.file` with `..`), is
+refused with the running daemon left alone. A main file whose `log:`
+block is only in an `include:` file is refused too: the daemon sets up
+its logging from the main file's own `log:` block, before it reads any
+`include:`. Move the block into the main file. The config file is read
+as the path is given, the `--config` the daemon gets, for this check
+and for the program its `service.name` picks alike: through a
+symlinked directory and `..`, that is the file the kernel opens.
+`daemon start` asks the daemon first: one
 that answers is left alone, as its help says, and the binary and the
 config file are checked only when nothing runs. `restart --update`
 installs a newer `$TMPDIR/<binary>` (named as the binary it replaces:

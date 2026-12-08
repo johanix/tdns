@@ -775,6 +775,52 @@ func TestLaunchCommandOfAnotherProgramsConfig(t *testing.T) {
 	}
 }
 
+// The program decision reads the config file as the daemon gets it, as
+// the preflight's load and log check do (configFileProblem): through a
+// symlinked directory and "..", the file the kernel opens, not the
+// cleaned path's file next to the symlink. A signer's config there runs
+// no tdns-auth, whatever the cleaned path's file says; an auth config
+// named for another role's program runs auth's binary, and the
+// preflight passes on that same file.
+func TestLaunchCommandReadsTheConfigAsTheDaemonGetsIt(t *testing.T) {
+	withRoleBinaries(t, map[string]string{"auth": "/opt/x/libexec/tdns-auth", "agent": "/opt/x/libexec/tdns-agent"})
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "real", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "real", "sub"), filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	const api = "apiserver:\n   addresses: [ 127.0.0.1:8990 ]\n"
+	// both writes name's two files: opened, the one the daemon opens
+	// (real/name), and cleaned, the one next to the symlink; it returns
+	// the path through the symlink.
+	both := func(name, opened, cleaned string) string {
+		writeFile(t, filepath.Join(dir, "real", name), opened)
+		writeFile(t, filepath.Join(dir, name), cleaned)
+		return filepath.Join(dir, "link") + "/../" + name
+	}
+
+	signer := both("west.yaml", logBlock+"service:\n   name: TDNS-SIGNER\n"+api, logBlock+"service:\n   name: TDNS-AUTH\n"+api)
+	want := "entry \"west\" cannot start its daemon: its config file\n   " + signer +
+		"\nhas service.name TDNS-SIGNER: it is tdns-signer's config, and the auth\nrole's binary is tdns-auth.\n" +
+		"Fix: set command: <path to tdns-signer> in the entry."
+	if got, _, err := launchCommandWith(&ApiDetails{Name: "west", Role: "auth", ConfigFile: signer}, "/common"); err == nil || err.Error() != want || got != "" {
+		t.Errorf("a signer's config through a symlinked directory: %q, %v\nwant the refusal:\n%s", got, err, want)
+	}
+
+	auth := both("tdns-agent.yaml", logBlock+"service:\n   name: TDNS-AUTH\n"+api, "service:\n   name: TDNS-AGENT\n"+api)
+	ad := &ApiDetails{Name: "agent", Role: "auth", ConfigFile: auth}
+	got, from, err := launchCommandWith(ad, "/common")
+	if err != nil || got != "/opt/x/libexec/tdns-auth" || from != "the auth role's default" {
+		t.Errorf("an auth config named for tdns-agent through a symlinked directory: %q from %q (%v), want tdns-auth", got, from, err)
+	}
+	// The --config the daemon gets (daemonStartFlags).
+	if err := configFileProblem(ad.Name, []string{"--config", auth}); err != nil {
+		t.Errorf("the preflight on %s: %v, want none", auth, err)
+	}
+}
+
 // A downstream tool's roles know only the programs of the roles it
 // drives: tdns-mpcli's signer (Binary tdns-mpsigner) runs tdns-mpsigner
 // on tdns-signer.yaml, which is no program of its, and its agent, which
