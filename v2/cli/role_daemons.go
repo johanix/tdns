@@ -35,12 +35,19 @@ type RoleDaemon struct {
 	// Binary is the daemon's binary, an absolute path, where its package
 	// and make install put it: /usr/local/libexec/tdns-auth for auth.
 	// daemon start and restart run it for an entry with no command:, an
-	// instance too (with its own --config); command: names another. An
-	// entry whose config file is named for another program
-	// (tdns-signer.yaml) runs that program from Binary's directory
-	// (roleLaunch). Empty: the role has none, and such an entry falls back
-	// to common.command.
+	// instance too (with its own --config); command: names another.
+	// Empty: the role has none, and such an entry falls back to
+	// common.command.
 	Binary string
+	// AltBinaries are the other programs that run the role's daemon, by
+	// base name, installed next to Binary: tdns-signer for auth, which is
+	// tdns-auth built as a second binary. An entry of the role with no
+	// command: whose config file is named as one's default config is
+	// (tdns-signer.yaml, tdns-signer2.yaml) runs it from Binary's
+	// directory. Any other name runs Binary, but a config named for
+	// another role's program (tdns-imr.yaml under auth) is refused
+	// (roleLaunch). Needs Binary.
+	AltBinaries []string
 }
 
 // roleDaemons holds each role's daemon record, and roleDaemonOrder the
@@ -62,7 +69,8 @@ var roleDaemonOrder []string
 // config or its words are needed: nothing falls back to another daemon's
 // config. As RegisterRole, call it only from init() or before Execute. An
 // empty role, an empty DefaultConfig, a word that is not lower-case
-// letters and digits, or a Binary that is not an absolute path is a
+// letters and digits, a Binary that is not an absolute path, or an
+// AltBinaries name that is not a base name, or with no Binary, is a
 // programming error, and panics.
 func RegisterRoleDaemon(role string, d RoleDaemon) {
 	if role == "" || d.DefaultConfig == "" {
@@ -71,6 +79,12 @@ func RegisterRoleDaemon(role string, d RoleDaemon) {
 	if d.Binary != "" && !filepath.IsAbs(d.Binary) {
 		panic(fmt.Sprintf("RegisterRoleDaemon(%q): binary %q is not an absolute path", role, d.Binary))
 	}
+	for _, a := range d.AltBinaries {
+		if d.Binary == "" || a == "" || a != filepath.Base(a) || a == "." || a == ".." {
+			panic(fmt.Sprintf("RegisterRoleDaemon(%q): other binary %q needs a binary and must be a base name", role, a))
+		}
+	}
+	d.AltBinaries = slices.Clone(d.AltBinaries)
 	words := slices.Clone(d.Words)
 	if len(words) == 0 {
 		words = []string{role}
@@ -315,8 +329,10 @@ func init() {
 	// replace one of these (tdns-mp's agent). Each binary is where its
 	// make install and its package put it (cmdv2/<app>/Makefile,
 	// utils/Makefile.common): the daemons in libexec, tdns-imr in bin.
+	// tdns-signer is tdns-auth built as a second binary, installed next
+	// to it (cmdv2/signer/Makefile); its instance is an auth entry.
 	RegisterRoleDaemon("auth", RoleDaemon{DefaultConfig: tdns.DefaultAuthCfgFile, Words: []string{"auth"},
-		Binary: "/usr/local/libexec/tdns-auth"})
+		Binary: "/usr/local/libexec/tdns-auth", AltBinaries: []string{"tdns-signer"}})
 	RegisterRoleDaemon("agent", RoleDaemon{DefaultConfig: tdns.DefaultAgentCfgFile, Words: []string{"agent"},
 		Binary: "/usr/local/libexec/tdns-agent"})
 	RegisterRoleDaemon("imr", RoleDaemon{DefaultConfig: tdns.DefaultImrCfgFile, Words: []string{"imr"},

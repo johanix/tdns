@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -262,8 +263,9 @@ func launchCommand(ad *ApiDetails) (command, from string, err error) {
 //   - the binary of its role's daemon record (RoleDaemon.Binary), where
 //     make install and the package put it: an instance (auth2, role: auth)
 //     runs its role's, with its own --config. Unless its config file is
-//     another program's (roleLaunch): tdns-signer.yaml, as config add
-//     --role auth writes the signer's entry, runs tdns-signer;
+//     named for one of the role's other programs (RoleDaemon.AltBinaries):
+//     tdns-signer.yaml, as config add --role auth writes the signer's
+//     entry, runs tdns-signer (roleLaunch);
 //   - common, the CLI config's common.command: deprecated, since it is one
 //     command for every role (an imr restart would start tdns-auth), and
 //     only reached for a role whose record names no binary.
@@ -272,8 +274,8 @@ func launchCommand(ad *ApiDetails) (command, from string, err error) {
 // on a host laid out as the packages lay it out; command: is for another
 // layout. Whatever is chosen, start and restart check it before anything is
 // stopped or started (daemonBinaryProblem). err is a refusal, also before
-// anything is stopped: the config is another program's, and which binary
-// that is cannot be told (roleLaunch).
+// anything is stopped: the config is another role's, or which program runs
+// it cannot be told (roleLaunch).
 func launchCommandWith(ad *ApiDetails, common string) (command, from string, err error) {
 	if ad == nil {
 		return common, "common.command", nil
@@ -296,75 +298,184 @@ func launchCommandWith(ad *ApiDetails, common string) (command, from string, err
 // tdns-auth has tdns-auth's process name (which tdns-auth's rc script
 // stops) and tdns-auth's algorithms.
 //
-//   - The config file's name, less its extension and trailing digits,
-//     names a tdns program (configProgram) that is not bin's: that program,
-//     in bin's directory. A daemon derives its default config from its
-//     binary's name, so /etc/tdns/tdns-signer.yaml is tdns-signer's, run
-//     as /usr/local/libexec/tdns-signer. tdns-auth2.yaml and
-//     sec-tdns-auth.yaml are the role's own.
-//   - Its name names none, but its service.name does (TDNS-SIGNER in
-//     signer.yaml), and not bin's: a refusal asking for command:. A
-//     service.name is evidence, not proof (a tdns-mp agent's config may say
-//     TDNS-AGENT), so no binary is picked by it.
+// Only the programs the tool knows count (launchPrograms): the role's
+// binary and its AltBinaries, and those of the other roles it drives. Any
+// other name, tdns-west.yaml as much as west.yaml, is the role's own: an
+// operator's name for an instance, as config add takes it.
+//
+//   - The config file's name, less its extension, is a program's, trailing
+//     digits allowed, as a daemon's default config is named after its
+//     binary: the role's own (tdns-auth2.yaml) runs bin, and one of its
+//     AltBinaries (tdns-signer.yaml) runs that, from bin's directory
+//     (/usr/local/libexec/tdns-signer).
+//   - Its name ends in a program's after a separator: the role's own
+//     (sec-tdns-auth.yaml) runs bin; one of its AltBinaries
+//     (west-tdns-signer.yaml) is refused, since only the program's own
+//     name picks it.
+//   - Its name or, for a name of no program, its service.name names
+//     another role's program (tdns-imr.yaml, or TDNS-IMR in west.yaml
+//     under auth): a refusal. The entry is filed under the wrong role.
+//   - A name of no program: its service.name. One of the role's
+//     AltBinaries (TDNS-SIGNER in signer.yaml) is refused: a service.name
+//     is evidence, not proof, so no binary is picked by it. A config that
+//     cannot be read is refused too: which program runs it cannot be
+//     told. Read as YAML, whatever its extension, as the daemons read it.
 func roleLaunch(ad *ApiDetails, role, bin string) (command, from string, err error) {
 	own, def := filepath.Base(bin), "the "+role+roleDefaultSuffix
 	if ad.ConfigFile == "" {
 		return bin, def, nil
 	}
-	if p := configProgram(ad.ConfigFile); p != "" {
-		if p == own {
+	progs := launchPrograms(role, own)
+	if p, exact, ok := programNamed(daemonName(ad.ConfigFile), progs); ok {
+		switch {
+		case p.role != role:
+			return "", "", configRefusal(ad, fmt.Sprintf("is named for %s, a daemon of the %s role, but the entry's role is %s.",
+				p.name, p.role, role), otherRoleFix(p.role))
+		case !p.alt:
 			return bin, def, nil
+		case exact:
+			return filepath.Join(filepath.Dir(bin), p.name), fromConfigName, nil
 		}
-		return filepath.Join(filepath.Dir(bin), p), fromConfigName, nil
+		return "", "", configRefusal(ad, fmt.Sprintf("has %s in its name, but only a config named %s (or %s) picks that program; the %s role's binary is %s.",
+			p.name, p.name+filepath.Ext(ad.ConfigFile), p.name+"2"+filepath.Ext(ad.ConfigFile), role, own),
+			"set command: <path to "+p.name+"> in the entry.")
 	}
-	name, p := serviceProgram(ad.ConfigFile)
-	if p == "" || p == own {
+	name, rerr := configServiceName(ad.ConfigFile)
+	if rerr != nil {
+		return "", "", unreadConfig{configRefusal(ad, fmt.Sprintf("cannot be read (%s), and with no program in its name, only its service.name could tell which binary runs it.",
+			readProblem(rerr)), "correct config-file:, or set command: <path to the binary> in the entry."), rerr}
+	}
+	p, _, ok := programNamed(name, progs)
+	switch {
+	case !ok || p.role == role && !p.alt:
 		return bin, def, nil
+	case p.role != role:
+		return "", "", configRefusal(ad, fmt.Sprintf("has service.name %s: it is %s's config, a daemon of the %s role, but the entry's role is %s.",
+			name, p.name, p.role, role), otherRoleFix(p.role))
 	}
-	return "", "", fmt.Errorf("entry %q cannot start its daemon: its config file\n   %s\nhas service.name %s: it is %s's config, and\nthe %s role's binary is %s.\nFix: set command: <path to %s> in the entry.",
-		ad.Name, ad.ConfigFile, name, p, role, own, p)
+	return "", "", configRefusal(ad, fmt.Sprintf("has service.name %s: it is %s's config, and the %s role's binary is %s.",
+		name, p.name, role, own), "set command: <path to "+p.name+"> in the entry.")
 }
 
 // fromConfigName is the from of launchCommandWith for the program the
 // entry's config file is named for (roleLaunch).
 const fromConfigName = "the name of its config file"
 
-// configProgram is the tdns program the daemon config file path is named
-// for (tdnsProgram of its name less its extension): tdns-signer for
-// /etc/tdns/tdns-signer.yaml and tdns-signer2.yaml, "" for
-// sec-tdns-auth.yaml.
-func configProgram(path string) string {
-	return tdnsProgram(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+// launchProgram is a program roleLaunch knows by name: the base name of
+// its binary, the role whose daemon it runs, and whether it is one of
+// that role's AltBinaries rather than its own.
+type launchProgram struct {
+	name, role string
+	alt        bool
 }
 
-// serviceProgram is the service.name of the daemon config file path, and
-// the tdns program it names (tdnsProgram): "" when it names none, or the
-// file does not read.
-func serviceProgram(path string) (name, program string) {
-	v, err := readDaemonViper(path)
-	if err != nil {
-		return "", ""
-	}
-	name = v.GetString("service.name")
-	return name, tdnsProgram(name)
-}
-
-// tdnsProgram is s as the name of a tdns program, "tdns-" and lower-case
-// letters, its trailing digits dropped and its case folded: "tdns-auth"
-// for TDNS-AUTH2 and tdns-auth2; "" when s is not one (sec-tdns-auth,
-// tdns-mp-agent).
-func tdnsProgram(s string) string {
-	s = strings.TrimRight(strings.ToLower(s), "0123456789")
-	word, ok := strings.CutPrefix(s, "tdns-")
-	if !ok || word == "" {
-		return ""
-	}
-	for _, r := range word {
-		if r < 'a' || r > 'z' {
-			return ""
+// launchPrograms are the programs roleLaunch knows for an entry of role,
+// whose binary's base name is own: own and role's AltBinaries, and the
+// binaries and AltBinaries of every other role the tool drives, by base
+// name. A role the tool does not drive is not its business: tdns-mpcli's
+// signer role knows nothing of tdns's tdns-signer. The first role to name
+// a program keeps it, role first.
+func launchPrograms(role, own string) []launchProgram {
+	var out []launchProgram
+	add := func(p launchProgram) {
+		if p.name != "" && !slices.ContainsFunc(out, func(q launchProgram) bool { return q.name == p.name }) {
+			out = append(out, p)
 		}
 	}
-	return s
+	add(launchProgram{name: own, role: role})
+	for _, r := range append([]string{role}, roleDaemonOrder...) {
+		d, ok := roleDaemons[r]
+		if !ok || r != role && !drives(r) {
+			continue
+		}
+		if d.Binary != "" {
+			add(launchProgram{name: filepath.Base(d.Binary), role: r})
+		}
+		for _, a := range d.AltBinaries {
+			add(launchProgram{name: a, role: r, alt: true})
+		}
+	}
+	return out
+}
+
+// programNamed is the program of progs that s, a config file's name less
+// its extension or a service.name, is named for, case folded: exact when
+// s is its name, with trailing digits allowed (tdns-signer2), else s ends
+// in its name after a character that is neither a letter nor a digit
+// (west-tdns-signer, but not mytdns-signer). The longest name wins. ok is
+// false when s names none.
+func programNamed(s string, progs []launchProgram) (p launchProgram, exact, ok bool) {
+	s = strings.ToLower(s)
+	bare := strings.TrimRight(s, "0123456789")
+	for _, q := range progs {
+		n := strings.ToLower(q.name)
+		isExact := s == n || bare == n
+		isTail := false
+		for _, t := range []string{s, bare} {
+			if i := len(t) - len(n); i > 0 && t[i:] == n && !isAlnum(t[i-1]) {
+				isTail = true
+			}
+		}
+		if (isExact || isTail) && (!ok || len(n) > len(p.name)) {
+			p, exact, ok = q, isExact, true
+		}
+	}
+	return p, exact, ok
+}
+
+// isAlnum says whether c is an ASCII letter or digit.
+func isAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+// otherRoleFix is the fix for an entry whose config is a daemon of
+// another role's (roleLaunch).
+func otherRoleFix(role string) string {
+	return "set role: " + role + " in the entry, or command: <path to the binary>."
+}
+
+// configRefusal is a refusal of roleLaunch for the entry ad: its config
+// file on a line of its own, then why and the fix, wrapped at 72.
+func configRefusal(ad *ApiDetails, why, fix string) error {
+	return fmt.Errorf("entry %q cannot start its daemon: its config file\n   %s\n%s\n%s", ad.Name, ad.ConfigFile,
+		strings.Join(wrapText(why, 72), "\n"), strings.Join(wrapText("Fix: "+fix, 72), "\n"))
+}
+
+// unreadConfig is roleLaunch's refusal of an entry whose config file it
+// had to read and could not, with why it could not: config check, run by
+// someone who may not read a daemon's config, tells that apart.
+type unreadConfig struct {
+	error
+	cause error
+}
+
+func (u unreadConfig) Unwrap() error { return u.cause }
+
+// readProblem is why a config file did not read, for a refusal.
+func readProblem(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "it does not exist"
+	case errors.Is(err, fs.ErrPermission):
+		return "permission denied"
+	}
+	return err.Error()
+}
+
+// configServiceName is the service.name of the daemon config file path,
+// read as YAML whatever its extension, as the daemons read their configs
+// (signer.conf, signer.yaml.bak, a file with none); "" when it has none.
+func configServiceName(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	v := viper.New()
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
+		return "", err
+	}
+	return v.GetString("service.name"), nil
 }
 
 // roleDefaultSuffix ends the from of launchCommandWith for a role's
@@ -706,7 +817,7 @@ Right now this doesn't do much, but later on various services will be able to re
 		},
 	}
 	restart.Flags().BoolVarP(&updateBinary, "update", "", false,
-		"Update the server binary from /tmp/{binary} to /usr/local/libexec/ before starting")
+		"Install a newer $TMPDIR/<binary> over the daemon binary before starting")
 	restart.Flags().StringVarP(&clearLogFile, "clear", "", "",
 		"Truncate the specified log file before starting")
 

@@ -255,10 +255,16 @@ It fails on an old name, on plain `http://` (the management API is TLS only)
 and on an https entry without pins, and notes lines of the API key era and
 two daemons with one certificate. It warns about an entry whose daemon is
 on this host when `daemon start` could not start it: its binary (see
-"Starting a daemon") does not exist or is not an executable file, or its
-config is another program's by its `service.name` and the entry has no
-`command:`. That is a warning, not a problem: the entry can be used for
-everything else.
+"Starting a daemon") does not exist or is not an executable file, or the
+entry has no `command:` and `daemon start` refuses its config (another
+role's, or one it cannot tell). That is a warning, not a problem: the
+entry can be used for everything else. An entry with a TCP address is on
+this host when the address is. One reached over the local socket is when
+its daemon config (`config-file:`, else its role's default) or its socket
+is here: one CLI config may list the daemons of several hosts, so the
+others get a note, not a warning. So does an entry whose config this
+user may not read, when `daemon start` would have to read it: run
+`config check` as root to judge it.
 
 ### Listing: `config list`
 
@@ -332,15 +338,34 @@ its package and `make install` put it:
 | `scanner` | `/usr/local/libexec/tdns-scanner` (installed from tdns-apps) |
 
 An instance runs its role's binary, with its own `config-file:` as
-`--config`, unless that file is named for another program. A daemon's
-default config is named after its binary, so `tdns-signer.yaml` (or
-`tdns-signer2.yaml`) is `tdns-signer`'s: an auth instance with that
-`config-file:` runs `tdns-signer` from the directory of the role's
-binary, `/usr/local/libexec/tdns-signer`, never `tdns-auth` (see
-[tdns-signer](app-tdns-signer.md)). Names such as `tdns-auth2.yaml` and
-`sec-tdns-auth.yaml` are the role's own. A config whose name names no
-program, but whose `service.name` names another one (`TDNS-SIGNER` in
-`signer.yaml`), is refused: give that entry `command:`. So an entry as
+`--config`, unless that file is named for one of the role's other
+programs. The auth role has one, `tdns-signer` (`tdns-auth` built as a
+second binary). A daemon's default config is named after its binary, so
+`tdns-signer.yaml` (or `tdns-signer2.yaml`) is `tdns-signer`'s: an auth
+instance with that `config-file:` runs `tdns-signer` from the directory
+of the role's binary, `/usr/local/libexec/tdns-signer`, never `tdns-auth`
+(see [tdns-signer](app-tdns-signer.md)).
+
+Only the programs the CLI knows count: each role's binary and other
+programs. Any other name is the role's own, however it is spelled:
+`tdns-auth2.yaml`, `sec-tdns-auth.yaml`, `west.yaml` and `tdns-west.yaml`
+(an entry `west`, as `config add` names it) all run `tdns-auth`.
+`daemon start` refuses, before it stops anything, an entry with no
+`command:` whose config
+
+- is named for another role's program (`tdns-imr.yaml` under `auth`), or
+  has its `service.name` (`TDNS-IMR`): the entry is filed under the wrong
+  role;
+- has a name of no program, and a `service.name` of one of the role's
+  other programs (`TDNS-SIGNER` in `signer.yaml`): a `service.name` is
+  not proof enough to pick a binary by;
+- has one of the role's other programs at the end of its name only
+  (`west-tdns-signer.yaml`): only the program's own name picks it;
+- has a name of no program and cannot be read, so its `service.name`
+  cannot be checked. It is read as YAML whatever its extension, as the
+  daemons read it.
+
+Give such an entry `command:`, or the right `role:`. So an entry as
 `config add` writes it starts its daemon with nothing added. `command:`
 in an entry is needed only for another layout:
 
@@ -353,10 +378,12 @@ in an entry is needed only for another layout:
 
 Both commands check the binary before they stop or start anything: one
 that does not exist, or is not an executable file, is refused with the
-running daemon left alone (`restart --update` checks the new binary in
-`$TMPDIR` too). `common.command`, one command for every role, is
-deprecated: it is used only for a role with no binary of its own, which
-none of tdns-cli's roles is. A downstream CLI registers each of its roles'
+running daemon left alone. `restart --update` installs a newer
+`$TMPDIR/<binary>` (named as the binary it replaces: `tdns-signer` for
+the signer) over the daemon's binary, and checks it first too.
+`common.command`, one command for every role, is deprecated: it is used
+only for a role with no binary of its own, which none of tdns-cli's roles
+is. A downstream CLI registers each of its roles'
 binaries (`RoleDaemon.Binary`; see "Downstream CLIs").
 
 ### Both configs can live in /etc/tdns
@@ -629,8 +656,12 @@ func init() {
   default config file, the words that name it in `service.name` and in
   its file name, and its binary, which `daemon start` and `restart` run
   for an entry with no `command:` (an absolute path; without one such an
-  entry falls back to the deprecated `common.command`). tdns registers
-  `auth`, `agent`, `imr` and `scanner`. A
+  entry falls back to the deprecated `common.command`). `AltBinaries` are
+  the role's other programs, by base name, installed next to `Binary`
+  (`tdns-signer` for `auth`): an entry whose config is named for one runs
+  it. tdns registers `auth`, `agent`, `imr` and `scanner`. Only the roles
+  the tool drives count when a config is named for another role's program,
+  so tdns-mpcli's signer runs `tdns-mpsigner` on a `tdns-signer.yaml`. A
   later record for the same role replaces the earlier one: here tdns-mp's
   agent replaces tdns's, and `config add` then refuses a tdns-agent by name
   rather than file it under `agent`.
