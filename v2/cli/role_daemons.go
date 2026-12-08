@@ -31,8 +31,9 @@ type RoleDaemon struct {
 	// matches TDNS-MPSIGNER, TDNS-MP-SIGNER and tdns-mpsigner.yaml (a
 	// lone "mp" is read glued to the tdns-mp daemon word after it:
 	// daemonWords). A daemon config whose file name (less "tdns-") is
-	// one of them, or that is DefaultConfig, becomes the role's own
-	// entry in config add. Empty: the role's name.
+	// one of them, read the same way (mp-signer is mpsigner), or that
+	// is DefaultConfig, becomes the role's own entry in config add.
+	// Empty: the role's name.
 	Words []string
 	// Binary is the daemon's binary, an absolute path, where its package
 	// and make install put it: /usr/local/libexec/tdns-auth for auth.

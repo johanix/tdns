@@ -235,6 +235,11 @@ func readDaemonConfig(abs string) (*viper.Viper, error) {
 // it: TDNS-MP-AGENT and tdns-mp-agent.yaml read as mpagent, not as an
 // agent, and TDNS-MP-SIGNER-AGENT names signer and agent both. The tdns-mp
 // check, the roles a name names and their ambiguity all read that list.
+// A deciding name that names a driven role and a replaced daemon both
+// (TDNS-MP-SIGNER-AGENT where the agent is tdns-mp's: signer and
+// tdns-agent) names two daemon types too, and is refused; where
+// service.name decides, a file name that names a replaced daemon gets
+// the warning a file name that names another role gets.
 //
 // The refusals follow the same order as the evidence. A tdns-mp service.name
 // is refused whatever the file is called, but a file name only counts when
@@ -261,7 +266,7 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 	}
 	list, choice := strings.Join(driven, ", "), strings.Join(driven, "|")
 	refuseMp := func(w string) (string, string, error) {
-		return "", "", fmt.Errorf("%s looks like a tdns-mp daemon (%q);\n%s drives %s only -- use --role to override", path, w, ToolName, list)
+		return "", "", fmt.Errorf("%s\nlooks like a tdns-mp daemon (%q);\n%s drives %s only -- use --role to override", path, w, ToolName, list)
 	}
 	notDriven := func(what, s, r string) (string, string, error) {
 		return "", "", fmt.Errorf("%s: %s %q\nnames the %s daemon, which %s does not drive\n(it drives %s)", path, what, s, r, ToolName, list)
@@ -276,6 +281,14 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 	}
 	replaced := func(what, s string, d replacedDaemon) (string, string, error) {
 		return "", "", fmt.Errorf("%s: %s %q\nnames %s, which %s does not drive\n(%s)", path, what, s, d.name, ToolName, replacedWhy(d))
+	}
+	// A name that names a driven role and a replaced daemon both
+	// (TDNS-MP-SIGNER-AGENT, where the agent is tdns-mp's: signer and
+	// tdns-agent) names more than one daemon type, one of them one the
+	// tool does not drive. It is refused, never taken as the driven role.
+	drivenAndReplaced := func(what, s, r string, d replacedDaemon) (string, string, error) {
+		return "", "", fmt.Errorf("%s: %s %q\nnames more than one daemon type (%s, %s),\nand %s does not drive %s\n(%s)",
+			path, what, s, r, d.name, ToolName, d.name, replacedWhy(d))
 	}
 	notImr := func(why string) (string, string, error) {
 		return "", "", fmt.Errorf("%s is a tdns-imr config (an imrengine: block,\nno service: block), which %s does not drive\n(%s)", path, ToolName, why)
@@ -323,9 +336,17 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 	switch {
 	case len(nameRoles) == 1:
 		fromName := nameRoles[0]
-		switch {
+		if d := replacedIn(nameWords); d != nil {
+			return drivenAndReplaced("service.name", serviceName, fromName, *d)
+		}
+		switch d := replacedIn(fileWords); {
 		case fileMp != "":
 			warning = fmt.Sprintf("service.name says %s but the file name suggests a tdns-mp daemon (%q); using %s", fromName, fileMp, fromName)
+		case d != nil:
+			// The file name names a daemon the tool does not drive
+			// (tdns-agent.yaml), alone or next to a driven role.
+			suggests := append(slices.Clone(fileRoles), d.name)
+			warning = fmt.Sprintf("service.name says %s but the file name suggests %s; using %s", fromName, strings.Join(suggests, " or "), fromName)
 		case len(fileRoles) > 1 || len(fileRoles) == 1 && fileRoles[0] != fromName:
 			warning = fmt.Sprintf("service.name says %s but the file name suggests %s; using %s", fromName, strings.Join(fileRoles, " or "), fromName)
 		}
@@ -347,6 +368,9 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 	case len(fileAll) > 1:
 		return ambiguous("the file name", filepath.Base(path), fileAll)
 	case len(fileRoles) == 1 && (!imrShape || fileRoles[0] == "imr"):
+		if d := replacedIn(fileWords); d != nil {
+			return drivenAndReplaced("the file name", filepath.Base(path), fileRoles[0], *d)
+		}
 		return fileRoles[0], "", nil
 	case len(rolesFromWords(fileWords, others)) > 0:
 		return notDriven("the file name", filepath.Base(path), rolesFromWords(fileWords, others)[0])
