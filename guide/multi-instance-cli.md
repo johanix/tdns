@@ -173,7 +173,8 @@ program's name, as entries were named before, is an old name: `config
 update tdns-scanner --rename scanner`. The scanner has no instances: with a
 `scanner` entry, `config add` refuses a second scanner's config, and
 `config update scanner --rename` refuses any name but `scanner`: no command
-would reach the entry under another name.
+would reach the entry under another name. For the same reason the first
+scanner's `config add` takes no `--name` but `scanner`.
 
 The scanner has no `client` or `config` subtree: there is no `tdns-cli
 scanner client ...`. Only `config add` and `config update scanner --cert`

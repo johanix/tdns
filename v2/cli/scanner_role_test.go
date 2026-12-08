@@ -113,6 +113,41 @@ func TestConfigAddRefusesASecondScanner(t *testing.T) {
 	t.Logf("config add of a second scanner:\nError: %v", err)
 }
 
+// With no scanner entry yet, a --name other than scanner is refused for
+// what it is: the scanner's one entry is named scanner, and takes no
+// other name. No entry exists to say one does. Nothing is written, and
+// --name scanner adds it.
+func TestConfigAddRefusesANamedScanner(t *testing.T) {
+	d := newAddDaemon(t, false)
+	d.cfg = filepath.Join(filepath.Dir(d.cfg), "tdns-scanner.yaml")
+	writeFile(t, d.cfg, daemonYAML("TDNS-SCANNER", hostPort(d.url), "   socket: "+d.sock+"\n"))
+	before, _ := os.ReadFile(d.cli)
+	_, err := d.add(t, func(o *AddOptions) { o.Name = "west" })
+	words := ""
+	if err != nil {
+		words = strings.Join(strings.Fields(err.Error()), " ")
+	}
+	want := "--name west: the scanner's one entry is named scanner and takes no other name"
+	if err == nil || !strings.Contains(words, want) || !strings.Contains(words, "Drop --name, or use --name scanner.") ||
+		strings.Contains(words, "already exists") {
+		t.Fatalf("config add --name west of the first scanner: %v, want %q", err, want)
+	}
+	for _, l := range strings.Split("Error: "+err.Error(), "\n") {
+		if len(l) > 72 {
+			t.Errorf("a line of %d columns: %q", len(l), l)
+		}
+	}
+	d.unchanged(t, string(before))
+	t.Logf("config add --name west of the first scanner:\nError: %v", err)
+
+	if _, err := d.add(t, func(o *AddOptions) { o.Name = "scanner" }); err != nil {
+		t.Fatalf("config add --name scanner: %v", err)
+	}
+	if got := mustEntries(t, d.cli); len(got) != 1 || got[0].Name != "scanner" || got[0].Role != "scanner" {
+		t.Errorf("entries = %+v, want the one scanner entry", got)
+	}
+}
+
 // With no CLI config, a scanner command's advice is the config add of the
 // scanner's config; with no scanner entry, so is GetApiClient's refusal.
 func TestScannerAdviceNamesTheScannerConfig(t *testing.T) {

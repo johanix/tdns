@@ -475,6 +475,13 @@ func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []
 		if _, ok := knownInstanceRoles[role]; !ok {
 			// A role with no instance trees: the scanner, in tdns-cli.
 			// Printed after "Error: " (config add): wrapped at 72.
+			// With no entry of the role's yet, only --name gets here
+			// (a name of the file's is the role's entry).
+			if !used[roleName] {
+				return errors.New(textAfter("Error: ", fmt.Sprintf(
+					"--name %s: the %s's one entry is named %s and takes no other name, as %s has no command tree for %s instances (it has them for: %s). Drop --name, or use --name %s.",
+					name, role, roleName, ToolName, role, knownRoleList(), roleName)))
+			}
 			return errors.New(textAfter("Error: ", fmt.Sprintf(
 				"a %s entry already exists, and %s has no command tree for a second %s instance yet (it has one for: %s)",
 				roleName, ToolName, role, knownRoleList())))
