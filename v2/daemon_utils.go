@@ -29,6 +29,9 @@ func daemonNotRunning(err error) bool {
 		errors.Is(err, syscall.ENOENT))
 }
 
+// DaemonNotRunning is daemonNotRunning, for the CLI's daemon commands.
+func DaemonNotRunning(err error) bool { return daemonNotRunning(err) }
+
 // StopWait is how long daemon stop and restart wait for a daemon that sent
 // its pid in the stop reply to exit, and StopPoll how often they look.
 // Variables, so that the tests can shorten them.
@@ -38,14 +41,20 @@ var (
 )
 
 // DaemonStillRunning is the error of a stop the daemon acknowledged, when
-// its process Pid was still there after StopWait.
+// its process Pid was still there after StopWait; or, with NotAnswering, of
+// a stop the daemon did not answer while it held its lifecycle lock
+// throughout StopWait (shutting down, or starting: which is not known).
 type DaemonStillRunning struct {
-	App   string
-	Pid   int
-	After time.Duration
+	App          string
+	Pid          int
+	After        time.Duration
+	NotAnswering bool
 }
 
 func (e DaemonStillRunning) Error() string {
+	if e.NotAnswering {
+		return fmt.Sprintf("%s has still not exited after %s", procName(e.App, e.Pid), seconds(e.After))
+	}
 	return fmt.Sprintf("%s is still shutting down after %s", procName(e.App, e.Pid), seconds(e.After))
 }
 
@@ -127,7 +136,8 @@ func (api *ApiClient) StopDaemonWait() (gone bool, err error) {
 // finds no socket while the old daemon is still there. Its lifecycle lock
 // says: free, it has exited; held, it is still there, and is waited for as
 // a pid in the stop reply is. With no lock to look at (an older daemon, or
-// a client over TCP) it is not known: not gone.
+// a client over TCP to a daemon not known to be this host's) it is not
+// known: not gone.
 func (api *ApiClient) notAnswering() (bool, error) {
 	st, pid, app := api.lifecycleLock()
 	switch st {
@@ -138,10 +148,10 @@ func (api *ApiClient) notAnswering() (bool, error) {
 		fmt.Printf("Daemon seems to not be running.\n")
 		return false, nil
 	}
-	lock := ApiSocketLockPath(api.Socket)
+	lock := api.lifecycleLockPath()
 	printLockHolder(app, pid, lock)
 	if !waitForLockFree(lock, StopWait, StopPoll) {
-		e := DaemonStillRunning{App: app, Pid: pid, After: StopWait}
+		e := DaemonStillRunning{App: app, Pid: pid, After: StopWait, NotAnswering: true}
 		fmt.Printf("%v\n", e)
 		return false, e
 	}
@@ -149,14 +159,28 @@ func (api *ApiClient) notAnswering() (bool, error) {
 	return true, nil
 }
 
+// lifecycleLockPath is the lifecycle lock of api's daemon: next to the
+// socket api reaches it on, or, for a client over TCP, next to the socket
+// DaemonSocket names; "" when there is none to look at.
+func (api *ApiClient) lifecycleLockPath() string {
+	switch {
+	case api.Socket != "":
+		return ApiSocketLockPath(api.Socket)
+	case api.DaemonSocket != "":
+		return ApiSocketLockPath(api.DaemonSocket)
+	}
+	return ""
+}
+
 // lifecycleLock is what the lifecycle lock of api's daemon says, with the
-// pid and name of a holder ("the daemon" when it wrote none). A client over
-// TCP has none to look at: lockUnknown.
+// pid and name of a holder ("the daemon" when it wrote none). With none to
+// look at (lifecycleLockPath): lockUnknown.
 func (api *ApiClient) lifecycleLock() (lockState, int, string) {
-	if api.Socket == "" {
+	lock := api.lifecycleLockPath()
+	if lock == "" {
 		return lockUnknown, 0, ""
 	}
-	st, pid, app := probeLifecycleLock(ApiSocketLockPath(api.Socket))
+	st, pid, app := probeLifecycleLock(lock)
 	if app == "" {
 		app = "the daemon"
 	}
@@ -204,9 +228,10 @@ func (api *ApiClient) StartDaemon(maxwait int, slurp bool, command string, daemo
 	if err != nil {
 		if daemonNotRunning(err) {
 			// No answer is not no daemon: one still shutting down, or
-			// starting, holds its lifecycle lock. Never two at once.
+			// starting (from just after it has read its config), holds
+			// its lifecycle lock. Never two at once.
 			if st, pid, app := api.lifecycleLock(); st == lockHeld {
-				printLockHolder(app, pid, ApiSocketLockPath(api.Socket))
+				printLockHolder(app, pid, api.lifecycleLockPath())
 				fmt.Printf("Not starting another. Try again once it has exited.\n")
 				os.Exit(1)
 			}

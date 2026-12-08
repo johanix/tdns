@@ -142,31 +142,11 @@ func CheckApiSocketPath(path string) error {
 // not a socket is left alone, as is a socket the probe gets anything but a
 // refused connection from.
 func prepareApiSocket(path string) error {
-	if err := CheckApiSocketPath(path); err != nil {
+	if err := prepareApiSocketDir(path); err != nil {
 		return err
 	}
 
-	dir := filepath.Dir(path)
-	fi, err := os.Lstat(dir)
-	switch {
-	case os.IsNotExist(err):
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("creating %s: %w", dir, err)
-		}
-		// MkdirAll applies the umask; say exactly what is meant.
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return fmt.Errorf("chmod %s: %w", dir, err)
-		}
-	case err != nil:
-		return err
-	case !fi.IsDir():
-		return fmt.Errorf("%s is not a directory (a symlink is refused too)", dir)
-	case fi.Mode().Perm()&0o077 != 0:
-		return fmt.Errorf("%s is accessible to group or others (mode %04o); whoever can open the admin socket is admin, so its directory must be 0700",
-			dir, fi.Mode().Perm())
-	}
-
-	fi, err = os.Lstat(path)
+	fi, err := os.Lstat(path)
 	switch {
 	case os.IsNotExist(err):
 		return nil
@@ -191,6 +171,36 @@ func prepareApiSocket(path string) error {
 	}
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("removing the stale socket %s: %w", path, err)
+	}
+	return nil
+}
+
+// prepareApiSocketDir is prepareApiSocket's check of path and of the
+// directory it lives in, which is created (0700) when it is missing. The
+// daemon's lifecycle lock lives there too (takeLifecycleLock).
+func prepareApiSocketDir(path string) error {
+	if err := CheckApiSocketPath(path); err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(path)
+	fi, err := os.Lstat(dir)
+	switch {
+	case os.IsNotExist(err):
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("creating %s: %w", dir, err)
+		}
+		// MkdirAll applies the umask; say exactly what is meant.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("chmod %s: %w", dir, err)
+		}
+	case err != nil:
+		return err
+	case !fi.IsDir():
+		return fmt.Errorf("%s is not a directory (a symlink is refused too)", dir)
+	case fi.Mode().Perm()&0o077 != 0:
+		return fmt.Errorf("%s is accessible to group or others (mode %04o); whoever can open the admin socket is admin, so its directory must be 0700",
+			dir, fi.Mode().Perm())
 	}
 	return nil
 }
@@ -256,12 +266,13 @@ func serveApiSocket(path string, router http.Handler, done <-chan struct{}, fail
 	if err := prepareApiSocket(path); err != nil {
 		return err
 	}
-	// Taken before the socket is there and held until the process ends:
-	// once the socket is gone, daemon stop, start and restart look at it
-	// to tell whether this daemon has exited (ApiSocketLockPath).
+	// Held until the process ends: once the socket is gone, daemon stop,
+	// start and restart look at it to tell whether this daemon has exited
+	// (ApiSocketLockPath). A daemon took it in MainInit already
+	// (takeLifecycleLock). Never served without it: to them, this daemon
+	// would look exited as soon as it had closed the socket on a stop.
 	if err := holdLifecycleLock(path, Globals.App.Name); err != nil {
-		lgApi.Warn("lifecycle lock: daemon restart may not see when this daemon has exited",
-			"lock", ApiSocketLockPath(path), "err", err)
+		return fmt.Errorf("not served without its lifecycle lock %s: %w", ApiSocketLockPath(path), err)
 	}
 	raw, err := net.Listen("unix", path)
 	if err != nil {

@@ -848,6 +848,12 @@ type ApiClient struct {
 	// Socket is the unix socket path when the client was made from a
 	// unix:///path base URL (the daemon's local admin socket), else "".
 	Socket string
+
+	// DaemonSocket is, for a client over TCP to this host's daemon, that
+	// daemon's local admin socket (the CLI's daemon stop, start and restart
+	// set it from the entry's config-file:): its lifecycle lock is next to
+	// it (ApiSocketLockPath). "" when not known.
+	DaemonSocket string
 }
 
 type MultiSignerPost struct {

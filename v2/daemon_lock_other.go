@@ -1,4 +1,4 @@
-//go:build !unix
+//go:build !unix || aix || (solaris && !illumos)
 
 /*
  * Copyright (c) Johan Stenstam, johani@johani.org

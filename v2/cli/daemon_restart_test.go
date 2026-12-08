@@ -236,6 +236,67 @@ func TestStartLeavesARunningDaemonAlone(t *testing.T) {
 	}
 }
 
+// start checks the binary only when nothing runs there. A daemon that is
+// there but cannot be asked (it closes the connection at once, say) is not
+// one a binary would fix: StartDaemon says so, not the binary check.
+func TestStartChecksTheBinaryOnlyWhenNothingRuns(t *testing.T) {
+	sock := filepath.Join(shortSockDir(t), "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	out, rc := runLifecycle(t, "start", "TDNS_LIFECYCLE_SOCK="+sock, "TDNS_LIFECYCLE_COMMAND=")
+	if rc != 1 || !strings.Contains(out, "there is some other problem") || strings.Contains(out, "cannot start its daemon") {
+		t.Errorf("exit %d, output:\n%s\nwant exit 1, \"some other problem\", no binary error", rc, out)
+	}
+}
+
+// A client over TCP learns its daemon's local admin socket (DaemonSocket),
+// for the lifecycle lock next to it, only for this host's daemon of the
+// entry's config-file:, as the socket fallback does. The entry's own
+// client is left as it is, and so is a socket client.
+func TestWithDaemonSocket(t *testing.T) {
+	dir := shortSockDir(t)
+	sock := filepath.Join(dir, "d.sock")
+	cfg := filepath.Join(dir, "tdns-auth.yaml")
+	writeFile(t, cfg, "apiserver:\n   addresses: [ 192.0.2.1:8989 ]\n   socket: "+sock+"\n")
+	tcp := tdns.NewClientWithOptions("auth", "https://192.0.2.1:8989/api/v1", tdns.ClientOptions{Pins: []string{pinOf("daemon")}})
+	for _, tc := range []struct {
+		name string
+		ad   *ApiDetails
+		want string
+	}{
+		{"an address its config lists", &ApiDetails{Name: "auth", BaseURL: "https://192.0.2.1:8989/api/v1", ConfigFile: cfg}, sock},
+		{"an address on this host", &ApiDetails{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", ConfigFile: cfg}, sock},
+		{"another host", &ApiDetails{Name: "auth", BaseURL: "https://192.0.2.7:8989/api/v1", ConfigFile: cfg}, ""},
+		{"no config-file", &ApiDetails{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1"}, ""},
+		{"no entry", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := withDaemonSocket("auth", tc.ad, tcp).DaemonSocket; got != tc.want {
+				t.Errorf("DaemonSocket = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if tcp.DaemonSocket != "" {
+		t.Errorf("the entry's own client was changed: DaemonSocket %q", tcp.DaemonSocket)
+	}
+	sc := tdns.NewClientWithOptions("auth", "unix://"+sock, tdns.ClientOptions{})
+	if got := withDaemonSocket("auth", &ApiDetails{Name: "auth", ConfigFile: cfg}, sc); got != sc || got.DaemonSocket != "" {
+		t.Errorf("a socket client was changed: %+v", got)
+	}
+}
+
 // sleeperProc is a process standing in for the daemon that winds down; it
 // runs until the test ends it, and is waited for (a zombie would still
 // answer signal 0).
