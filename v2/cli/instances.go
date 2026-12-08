@@ -92,7 +92,7 @@ func RegisterInstanceRole(role string, newTree func(use, role string) *cobra.Com
 // instances of one file while the command loads another.
 //
 // And it agrees with the root's cliConfigPath on what an empty value means:
-// a last --config that is empty ("--config=" or "--config ''") is the
+// a last --config that is empty ("--config=" or --config "") is the
 // default file, not no file.
 func ConfigPathFromArgs(args []string) string {
 	path := ""
