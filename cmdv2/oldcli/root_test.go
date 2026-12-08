@@ -125,6 +125,9 @@ func TestUnknownSubcommandExitsOne(t *testing.T) {
 		{[]string{"auth", "zone"}, 0, "Available Commands:"},
 		{[]string{"auth", "help"}, 0, "Available Commands:"},
 		{[]string{"auth", "help", "zone"}, 0, "tdns-oldcli auth zone [command]"},
+		// cobra's completion command, which it adds during Execute.
+		{[]string{"completion", "nosuch"}, 1, "Error: unknown command \"nosuch\" for \"tdns-oldcli completion\""},
+		{[]string{"completion"}, 0, "Available Commands:"},
 	} {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestUnknownSubcommandExitsOne$")
 		cmd.Env = append(os.Environ(), "UNKNOWN_TEST_ARGS="+strings.Join(append([]string{"--config", missing}, tc.args...), "\x1f"))

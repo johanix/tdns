@@ -73,6 +73,10 @@ func prepareTree() {
 	// by init()s spread over several files in two packages, and show-cmds
 	// must not be attached until all of them have run.
 	cli.AttachShowCmds(rootCmd)
+	// cobra adds its completion command during Execute, after the walk
+	// below: added here, it is in the tree the walk sees. Idempotent, so
+	// Execute adding it again is harmless.
+	rootCmd.InitDefaultCompletionCmd()
 	// Last, on the whole tree: an unknown subcommand is an error (exit 1),
 	// not the parent's help.
 	cli.RejectUnknownSubcommands(rootCmd)
