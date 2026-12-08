@@ -1,8 +1,8 @@
 # suites/roles.sh: #1167, the access file and the three roles. Sourced by run.sh.
 #
-# tdns-ncli presents client certificates only from #1168 on, so here the
+# tdns-cli presents client certificates only from #1168 on, so here the
 # certificate clients are raw.sh (openssl s_client) and the access file is
-# written by hand, as the design allows for recovery. tdns-ncli's own client
+# written by hand, as the design allows for recovery. tdns-cli's own client
 # commands are checked in the pins suite.
 
 ACC=$RIG/auth/access.yaml
@@ -50,10 +50,10 @@ suite_roles() {
 		o=$(out R2-bump); ncli_remote remote auth zone bump -z $ZONE > "$o" 2>&1
 		[ "$(rc_of "$o")" = 0 ] && ! grep -qi 'forbidden\|403\|needs' "$o"
 		judge R2b "the key: zone bump works" $? "$o"
-		o=$(out R2-stop); ncli_remote remote auth stop > "$o" 2>&1
+		o=$(out R2-stop); ncli_remote remote auth daemon stop > "$o" 2>&1
 		sleep 2
-		[ "$(rc_of "$o")" != 0 ] && grep -q 'needs admin' "$o" && grep -qi 'socket' "$o" && [ -n "$(pids_of auth)" ]
-		judge R2c "the key: stop refused (403, \"needs admin\", names the socket), daemon still running" $? "$o"
+		[ "$(rc_of "$o")" = 1 ] && grep -q 'Stop failed:' "$o" && grep -q 'needs admin' "$o" && grep -qi 'socket' "$o" && [ -n "$(pids_of auth)" ]
+		judge R2c "the key: daemon stop refused (\"Stop failed:\", 403, \"needs admin\", names the socket), daemon still running" $? "$o"
 		[ -n "$(pids_of auth)" ] || daemon_start auth "$RIG/auth/v-access.yaml"
 		o=$(out R2-tsig); ncli_remote remote auth config reload-tsig > "$o" 2>&1
 		[ "$(rc_of "$o")" != 0 ] && grep -q 'needs admin' "$o"
@@ -71,11 +71,11 @@ suite_roles() {
 	o=$(out R3-sock-tsig); ncli_root root auth config reload-tsig > "$o"
 	[ "$(rc_of "$o")" = 0 ] && ! grep -q 'needs admin' "$o"
 	judge R3b "root on the socket: config reload-tsig works" $? "$o"
-	o=$(out R3-loop-stop); ncli_user local auth stop > "$o"
+	o=$(out R3-loop-stop); ncli_user local auth daemon stop > "$o"
 	o2=$(out R3-loop-tsig); ncli_user local auth config reload-tsig > "$o2"
 	sleep 2
-	grep -q 'needs admin' "$o" && grep -q 'needs admin' "$o2" && [ -n "$(pids_of auth)" ]
-	judge R3c "the key over loopback TCP (a local non-root user): stop and reload-tsig refused" $? "$o" "$o2"
+	[ "$(rc_of "$o")" = 1 ] && grep -q 'Stop failed:' "$o" && grep -q 'needs admin' "$o" && grep -q 'needs admin' "$o2" && [ -n "$(pids_of auth)" ]
+	judge R3c "the key over loopback TCP (a local non-root user): daemon stop and reload-tsig refused" $? "$o" "$o2"
 	[ -n "$(pids_of auth)" ] || daemon_start auth "$RIG/auth/v-access.yaml"
 
 	# ---- a certificate is the identity --------------------------------------------------

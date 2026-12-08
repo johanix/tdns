@@ -1,6 +1,6 @@
 # cli-access: the management API's access changes, end to end
 
-Real `tdns-ncli` (and `tdns-cli`) commands against real tdns daemons run as
+Real `tdns-cli` (and `tdns-oldcli`) commands against real tdns daemons run as
 root, on two hosts, for the stack that changes how the CLI reaches the
 daemons: the local admin socket (#1165), the access file and its roles
 (#1167), and the CLI's pins and client certificates (#1168). Design:
@@ -22,7 +22,7 @@ against one build; #1165 is verdicted on the socket suite alone.
 | TCP without a key, or with a wrong one, gets 403 (loopback and from the CLI host, both daemons) | S4a–S4e (S4f is the control: with the key it answers) |
 | Nothing sent over TCP passes as a socket request (spoofed headers, absolute-form URL) | S5a S5b S5c |
 | `config status -v` shows the socket | S6a S6b |
-| `config add` picks the socket entry for root, the TCP entry with `--tcp` or as non-root, and the entries work. From #1168 6afcc580 (a build with `tdns-ncli --tcp`): it writes the TCP entry with `config-file:` for everyone; root's ping over it goes over the socket, and over TCP with `--tcp` | S7a–S7e, S7f (#1168) |
+| `config add` picks the socket entry for root, the TCP entry with `--tcp` or as non-root, and the entries work. From #1168 6afcc580 (a build with `tdns-cli --tcp`): it writes the TCP entry with `config-file:` for everyone; root's ping over it goes over the socket, and over TCP with `--tcp` | S7a–S7e, S7f (#1168) |
 | From #1184 (config add sets up the client certificate): as root a certificate entry with no key, its pin enrolled in a new access file, one `access-file:` line added to the daemon config, reloaded; the same pair is not enrolled twice; tdns-imr (no TLS) is refused; a non-root user is refused with the `client add` line as the fix, and once root runs it, config add gives the user a working certificate entry. The seeded config is put back after | S7a–S7g (#1184) |
 | From #1198 ee2d40b6, the first enrolment: the daemon runs a config with no access file; `access-file:` is added, naming a file not there yet, and reloaded (no file made); `client list` says the file does not exist yet and that `client add` creates it; the first add creates it, 0600 root's: `client add`, or from #1200 `config add`, whose certificate entry then works over TCP; from #1202 also `config update --cert` on a key entry, from the same state. The seeded config is put back after | E1–E4 |
 | A stale socket file is replaced at start | S8 |
@@ -48,7 +48,7 @@ against one build; #1165 is verdicted on the socket suite alone.
 | A broken access file at a reload changes nothing | R7a R7b |
 | A broken access file at start leaves DNS and the socket running, with TCP answering 503 (key or certificate), until a reload over the socket fixes it | R8a–R8e |
 | `access-file` without `socket` is refused. From #1168 6afcc580 no `socket` line is the default socket, which the daemon serves; `socket: none` with an access file is refused | R9, R9b (#1168) |
-| The access file is managed by a local tdns-ncli | in the pins suite (P3a–P3h): the `client` commands ship in #1168 |
+| The access file is managed by a local tdns-cli | in the pins suite (P3a–P3h): the `client` commands ship in #1168 |
 
 ### #1168, client pins: `run.sh verify pins`
 
@@ -58,7 +58,7 @@ against one build; #1165 is verdicted on the socket suite alone.
 | `tlsauth: pkix` works; an https entry that verifies nothing is refused | P1d P1e |
 | A client certificate works with `authmethod: certificate`, and only such entries present it | P2a–P2d |
 | An unknown client certificate is refused, even with a valid key | P2e P2f |
-| A local tdns-ncli manages the access file: list, set-role, disable, enable, keyauth; admin refused; no change from a remote host | P3a–P3h |
+| A local tdns-cli manages the access file: list, set-role, disable, enable, keyauth; admin refused; no change from a remote host | P3a–P3h |
 | `config add` writes the daemon's pin | P4 |
 | Root's TCP entry with `config-file:` goes over the daemon's socket (admin), and over TCP with `--tcp` (read-write); `--tcp` on a `unix://` entry is refused | P8a P8b P8c |
 | It stays on TCP when the entry's address is not one the daemon config lists, or when the daemon on the socket runs another config (said); the daemon refuses a socket request naming another config (412) | P8d P8e P8f |
@@ -67,7 +67,7 @@ against one build; #1165 is verdicted on the socket suite alone.
 | #1182: with neither `certfile` nor `keyfile`, `config check` says the daemon will write `{confdir}/certs/{name}-api.crt`; `config add` before the first start makes the pair (key 0600) and pins it; the daemon uses it and writes none; the entry works; a restart keeps the pair; half a pair is refused and not rewritten; a `certfile:` the config names that is missing is refused by `config add` | P11a–P11g |
 | `http://` to a non-loopback host warns once; loopback stays quiet | P5a P5b |
 | `config list` warns about duplicate pins | P6 |
-| tdns-cli's behaviour is unchanged | P7 |
+| tdns-oldcli works with tdns-cli's CLI config | P7, in the simple suite (this one needs the key) |
 
 An `INFO` line is an observation, not an assertion (for example the socket
 file that outlives a stop, which the design notes as cosmetic).
@@ -89,13 +89,14 @@ copies tdns-auth there too.
 |---|---|
 | With no access file, both daemons start; the daemon logs INFO (not ERROR), and TCP gets 403 with the `touch` line | S0 A0a A0b |
 | `config add` with no access file is refused with `touch <file>` and the command to run again. After the `touch`, it writes the entry `auth` (https, the daemon's pin, `config-file:`) and enrols root read-write. Root gets the socket, and TLS with `--tcp`. The same holds for tdns-imr (entry `imr`, TLS) | C1a–C1d I1a I1b |
-| Root gets admin over the socket (`config reload-tsig`, `stop`), and `client add`/`disable` work over it | S1c S12 C2 |
+| Root gets admin over the socket (`config reload-tsig`, `daemon stop`), and `client add`/`disable` work over it | S1c S12 C2 |
 | The socket is 0600 root's in a 0700 directory, and its file is gone after a stop or SIGTERM | S2 S12b S12c |
 | A non-root user cannot open the socket: an error naming it, no fall-back to TCP, no request at the daemon | S3a S3b |
 | TLS 1.2 fails the handshake (loopback and from the CLI host); TLS 1.3 completes it | A5a A5b A5c |
 | Nothing sent over TCP passes as the socket: a read-write certificate with spoofing headers asking for an admin command gets 403 (B21) | S5a S5b S5c |
 | A remote operator over TCP: read-only reads and is refused writes, read-write writes and is refused admin; `client` commands and `config update --cert` from the CLI host are refused, so is the daemon's `/access` route sent straight over TCP, and the access file is unchanged (B20) | R1a–R1c B20a–B20e |
-| A certificate is the identity: an unknown, a disabled or no certificate gets 403, and tdns-ncli's refusal names the pin | R4a R4b |
+| tdns-oldcli reads tdns-cli's CLI config: from the CLI host, with the read-write certificate entry B20c uses, its ping works the same | P7 |
+| A certificate is the identity: an unknown, a disabled or no certificate gets 403, and tdns-cli's refusal names the pin | R4a R4b |
 | A read-write certificate over loopback TCP is not admin; a body over 64 MiB gets 413 | R3c R5 |
 | The CLI verifies the daemon: the right pin works, and a wrong pin is refused before any request is sent | P1a P1b P1c |
 | A non-root operator on the daemon host: `client init` writes `~/.config/tdns/certs`, root runs the printed `client add` (read-only). `config add` as that user is refused (it needs the socket, as on main). With the entry written by hand (`config-file:` included), reads work over TLS, writes are refused, and the socket is never used (B18) | B18a–B18e |
@@ -114,19 +115,19 @@ Two hosts on one network, both with root:
 
 - **the daemon host** runs tdns-auth (TLS API on 8991, DNS on 5391) and
   tdns-imr (plain-http API on 8992, DNS on 5392) as root, each with its
-  socket in `/var/run/tdns/<daemon>.sock`. tdns-ncli runs here as root (over
+  socket in `/var/run/tdns/<daemon>.sock`. tdns-cli runs here as root (over
   the socket) and as an ordinary user, `cliacc` (over loopback TCP with the
   key). `run.sh` runs here, as root, and drives the other host.
-- **the CLI host** runs tdns-ncli and tdns-cli as `cliacc`, over the
+- **the CLI host** runs tdns-cli and tdns-oldcli as `cliacc`, over the
   network: every pin and client-certificate case runs from here, never over
   loopback.
 
-The certificate clients that tdns-ncli of a build cannot be (before #1168),
+The certificate clients that tdns-cli of a build cannot be (before #1168),
 and the requests it would never send (no key, spoofed headers, a 64 MiB
 body), are sent by `raw.sh` with `openssl s_client`.
 
 Files: `tdns-auth.yaml`, `tdns-imr.yaml` (the daemons), `access.yaml` (the
-roles suite's access file), `ncli-*.yaml` and `cli-remote.yaml` (the CLI
+roles suite's access file), `ncli-*.yaml` (the CLI
 configs: root and the user on the daemon host, the user on the CLI host),
 `lib.sh`, `ncli.sh`, `raw.sh`, `suites/*.sh`, `setup.sh`, `run.sh`,
 `build-arm.sh`.

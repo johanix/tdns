@@ -23,7 +23,7 @@ func withToolName(t *testing.T, name string) {
 func TestAdviceFollowsToolName(t *testing.T) {
 	asToolRun(t)
 	withToolName(t, "other-cli")
-	if got := cliFor(tdns.DefaultNcliCfgFile); got != "other-cli" {
+	if got := cliFor(tdns.DefaultCliCfgFile); got != "other-cli" {
 		t.Errorf("cliFor(default) = %q, want other-cli", got)
 	}
 	if got := cliFor("/tmp/lab.yaml"); got != "other-cli --config /tmp/lab.yaml" {
@@ -36,7 +36,7 @@ func TestAdviceFollowsToolName(t *testing.T) {
 	if err := missingEntry("auth", "auth"); !errors.As(err, &r) || !strings.HasPrefix(r.fix, "other-cli config add ") {
 		t.Errorf("missingEntry fix = %q, want it to start with other-cli", r.fix)
 	}
-	if h := newCliConfigHeader(); !strings.Contains(h, "# other-cli configuration.") || !strings.Contains(h, "`other-cli config add") || strings.Contains(h, "tdns-ncli") {
+	if h := newCliConfigHeader(); !strings.Contains(h, "# other-cli configuration.") || !strings.Contains(h, "`other-cli config add") || strings.Contains(h, "tdns-cli") {
 		t.Errorf("header names another tool:\n%s", h)
 	}
 	if msg := errFlowApiservers.Error(); !strings.Contains(msg, "which other-cli does not edit") {
@@ -55,7 +55,7 @@ func TestRootClientCertIgnoresToolName(t *testing.T) {
 	}
 	// The user's home is theirs to name, even after a tool: only the path
 	// below it is the CLI's choice.
-	home := "/home/ncli"
+	home := "/home/tdns-cli"
 	t.Setenv("HOME", home)
 	cert, key = defaultClientCertPaths(1000)
 	if filepath.Base(cert) != "client.crt" || filepath.Base(key) != "client.key" ||
@@ -70,7 +70,7 @@ func TestRootClientCertIgnoresToolName(t *testing.T) {
 		return rel
 	}
 	for _, p := range []string{below(cert), below(key), rootClientCert, rootClientKey} {
-		if strings.Contains(p, "other-cli") || strings.Contains(p, "ncli") {
+		if strings.Contains(p, "other-cli") || strings.Contains(p, "tdns-cli") {
 			t.Errorf("%s names a tool", p)
 		}
 	}

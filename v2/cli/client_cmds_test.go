@@ -154,7 +154,7 @@ func TestNewApiClientForVerification(t *testing.T) {
 // daemon config says socket: none, or with --tcp (ForceTCP). The CLI config
 // holds no socket path.
 func TestEntryUsesTheDaemonSocket(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "ncli") // short: a socket path has a limit
+	dir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,13 +339,13 @@ func TestPingHow(t *testing.T) {
 
 // A refusal is an error with its fix, found as such through the wrapping
 // GetApiClient may add.
-// asToolRun makes this a ToolName run for the test: its default CLI config is
-// ToolName's own, as its root sets it.
+// asToolRun makes this a run with the tool's own default CLI config,
+// whatever an earlier test left in DefaultCliConfigFile.
 func asToolRun(t *testing.T) {
 	t.Helper()
 	saved := DefaultCliConfigFile
 	t.Cleanup(func() { DefaultCliConfigFile = saved })
-	DefaultCliConfigFile = tdns.DefaultNcliCfgFile
+	DefaultCliConfigFile = tdns.DefaultCliCfgFile
 }
 
 func TestPinRefusal(t *testing.T) {
@@ -398,7 +398,7 @@ func TestInitApiClientsRefusalNamesTheCliConfig(t *testing.T) {
 // in an include: file, or in cli.localconfig.
 func TestReadCliClientConfMerges(t *testing.T) {
 	dir := t.TempDir()
-	main := filepath.Join(dir, "tdns-ncli.yaml")
+	main := filepath.Join(dir, "tdns-cli.yaml")
 	writeFile(t, filepath.Join(dir, "client.yaml"), "client:\n   cert: /etc/tdns/inc.crt\n   key: /etc/tdns/inc.key\n")
 	writeFile(t, main, "include:\n   - client.yaml\n")
 	if cc := ReadCliClientConf(main); cc.Cert != "/etc/tdns/inc.crt" || cc.Key != "/etc/tdns/inc.key" {
@@ -500,7 +500,7 @@ func TestDuplicatePins(t *testing.T) {
 // every daemon in the CLI config first cost a round trip each (and printed a
 // status line each under -v).
 func TestSocketCheckedOnFirstUse(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "ncli") // short: a socket path has a limit
+	dir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -654,7 +654,7 @@ func (d *fakeDaemon) last(t *testing.T) (tdns.AccessPost, string) {
 // another daemon there refuses it. They print the daemon's words. Nothing
 // else is touched: no access file, no reload.
 func TestClientCommandsCallTheDaemon(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "ncli") // short: a socket path has a limit
+	dir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
 	}

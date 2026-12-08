@@ -54,7 +54,7 @@ func newAddDaemon(t *testing.T, running bool) *addDaemon {
 	for _, k := range []string{"CLIENT.CERT", "CLIENT.KEY", "CLI.LOCALCONFIG"} {
 		t.Setenv(k, "")
 	}
-	dir, err := os.MkdirTemp("/tmp", "ncli") // short: a socket path has a limit
+	dir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func newAddDaemon(t *testing.T, running bool) *addDaemon {
 	// The operator's pair goes where the CLI config's client: block says,
 	// never into the home directory of whoever runs the tests.
 	d.certPath = filepath.Join(dir, "certs", "me.crt")
-	d.cli = filepath.Join(dir, "tdns-ncli.yaml")
+	d.cli = filepath.Join(dir, "cli.yaml")
 	writeFile(t, d.cli, "client:\n   cert: "+d.certPath+"\n   key: "+filepath.Join(dir, "certs", "me.key")+"\n")
 	if running {
 		d.start(t)

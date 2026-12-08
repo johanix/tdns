@@ -65,7 +65,7 @@ func parseNetworkRole(s string) (ApiRole, error) {
 }
 
 // AccessFile is the access file as written: what the daemon writes when
-// tdns-ncli asks (/access), and a person may edit.
+// tdns-cli asks (/access), and a person may edit.
 type AccessFile struct {
 	// KeyAuth is obsolete: it said whether the API key was still accepted,
 	// and there is no API key any more. A file that still has the line

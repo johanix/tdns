@@ -14,7 +14,7 @@ import (
 // entries match a command or anything below it.
 //
 // All of them have no management-API target: they read or change the state of
-// the process they run in, which for tdns-ncli is not the resolver, or they do
+// the process they run in, which for tdns-cli is not the resolver, or they do
 // nothing at all. See cli.NewImrTree.
 var imrDeliberatelyAbsent = map[string]string{
 	"show":            "reads the state of the process it runs in (for tdns-imr --cli)",

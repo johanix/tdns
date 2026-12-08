@@ -16,17 +16,19 @@
 # word that reaches it: "auth" is reached as `tdns-cli auth ...`. As root on
 # the daemon's host,
 #
-#    tdns-ncli config add /etc/tdns/tdns-auth.yaml
+#    tdns-cli config add /etc/tdns/tdns-auth.yaml
 #
 # writes the entry for a daemon: config-file:, through which root reaches the
 # daemon's local admin socket, and for a running daemon whose access file is
 # there, its TCP address and the pins of its certificate (having enrolled
-# your client certificate). tdns-ncli edits this file too:
-# `tdns-ncli --config /etc/tdns/tdns-cli.yaml config add ...`.
+# your client certificate). A second daemon of a type gets an entry of its
+# own name with a role:, and that name is its command word (`tdns-cli auth2
+# ...`); see guide/multi-instance-cli.md. `tdns-cli config check` checks
+# every entry and prints the command that fixes each one it cannot use.
 #
 # Over TCP the CLI verifies the daemon by its pins, and nothing else, and
 # presents your client certificate (client: below, or the default that
-# `tdns-ncli client init` makes), whose pin the daemon has in its access
+# `tdns-cli client init` makes), whose pin the daemon has in its access
 # file. There are no API keys. An entry with only config-file: works for
 # root on the daemon's host, over the socket.
 apiservers:
@@ -45,8 +47,14 @@ apiservers:
      role:              imr
      config-file:       /etc/tdns/tdns-imr.yaml
 
-# The client certificate presented over TCP. Unset, the default pair is used
-# (tdns-ncli client init makes it and prints its pin).
+   # A second tdns-auth: an instance, reached as `tdns-cli auth2 ...`.
+   # - name:            auth2
+   #   role:            auth
+   #   config-file:     /etc/tdns/tdns-auth2.yaml
+
+# The client certificate presented over TCP. Unset, the default pair is used:
+# /etc/tdns/certs/client.{crt,key} for root, ~/.config/tdns/certs/ for
+# others (tdns-cli client init makes it and prints its pin).
 # client:
 #    cert:              /etc/tdns/certs/client.crt
 #    key:               /etc/tdns/certs/client.key

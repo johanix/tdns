@@ -21,7 +21,7 @@ import (
 // different role. The canonical tree is: ping, imr and the hidden legacy
 // parentsync (v2/cli), zone (agent_zone_cmds.go), and db, daemon, debug,
 // keystore, truststore and config (the binaries' shared_cmds.go). Every one of
-// those is here, and TestInstanceTreeMatchesCanonicalAgentTree (cmdv2/ncli)
+// those is here, and TestInstanceTreeMatchesCanonicalAgentTree (cmdv2/cli)
 // fails if the canonical tree grows one that this does not.
 //
 // The agent's `zone` group is a factory (NewAgentZoneCmd) for the same reason
@@ -56,8 +56,8 @@ target is the apiservers entry named %q in the CLI config.`, role, role),
 		NewTruststoreCmd(role),
 	)
 
-	// The daemon's access file, managed from its host (tdns-ncli only: the
-	// factories are only used for tdns-ncli's instance trees).
+	// The daemon's access file, managed from its host (tdns-cli only: the
+	// factories are only used for tdns-cli's instance trees).
 	c.AddCommand(NewClientCmd(role))
 	return c
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -498,6 +499,9 @@ func APIcommand(conf *Config, rtr *mux.Router) func(w http.ResponseWriter, r *ht
 			// var done struct{}
 			resp.Status = "stopping"
 			resp.Msg = fmt.Sprintf("%s: Daemon was happy, but now winding down", Globals.App.Name)
+			// So that daemon stop and restart can wait for this process
+			// to exit, not a fixed time.
+			resp.Pid = os.Getpid()
 
 			go func() {
 				// Allow the HTTP response to be sent before triggering shutdown
@@ -633,7 +637,7 @@ func APIconfig(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 
 		case "identity":
 			// Which daemon this is: the ConfigFile every reply carries, and
-			// nothing else to compute. tdns-ncli asks before it uses a local
+			// nothing else to compute. tdns-cli asks before it uses a local
 			// admin socket, which another daemon could hold.
 			resp.Msg = Globals.App.Name
 

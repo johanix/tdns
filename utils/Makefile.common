@@ -235,7 +235,7 @@ test:
 #
 # Five NetBSD binary packages, one per component: tdns-auth, tdns-signer,
 # tdns-agent and tdns-imr each ship their own daemon, and tdns-cli ships the
-# three client tools (tdns-cli, dog and tdns-ncli). See utils/mkpkg.sh for why
+# three client tools (tdns-cli, dog and tdns-oldcli). See utils/mkpkg.sh for why
 # a package rather than a tarball, and for the pkg_create details that are not
 # obvious.
 #
@@ -262,8 +262,8 @@ test:
 # and the alternative cost a stale binary reaching a booted master silently.
 #
 # tdns-cli is the one package shipping binaries built in OTHER app directories
-# (dog and tdns-ncli). Rather than leave that to be remembered, its recipe
-# builds and installs ../dog and ../ncli itself, which closes the
+# (dog and tdns-oldcli). Rather than leave that to be remembered, its
+# recipe builds and installs ../dog and ../oldcli itself, which closes the
 # cross-directory staleness hole for the only package that has it.
 
 # VERSION lives at the repo root, and this file is included from three
@@ -312,21 +312,21 @@ $(PKG_TDNS_IMR): $(PROG) install
 	/bin/sh ../../utils/mkpkg.sh tdns-imr /usr/local \
 	bin/tdns-imr
 
-# dog and tdns-ncli ship here rather than in packages of their own, and are
-# built and installed by this recipe because nothing else in the cli/ directory
-# would do it.
+# dog and tdns-oldcli ship here rather than in packages of their own,
+# and are built and installed by this recipe because nothing else in the cli/
+# directory would do it.
 pkg_tdns_cli: $(PKG_TDNS_CLI)
 $(PKG_TDNS_CLI): $(PROG) install
 	$(MAKE) -C ../dog
 	$(MAKE) -C ../dog install
-	$(MAKE) -C ../ncli
-	$(MAKE) -C ../ncli install
+	$(MAKE) -C ../oldcli
+	$(MAKE) -C ../oldcli install
 	PKGVERSION=$(PKGVER) \
-	PKGCOMMENT="tdns-cli, dog and tdns-ncli, the tdns command-line tools" \
+	PKGCOMMENT="tdns-cli, dog and tdns-oldcli, the tdns command-line tools" \
 	/bin/sh ../../utils/mkpkg.sh tdns-cli /usr/local \
 	bin/tdns-cli \
 	bin/dog \
-	bin/tdns-ncli
+	bin/tdns-oldcli
 
 # install:
 # 	install -s -b -c ${PROG} /usr/local/bin/

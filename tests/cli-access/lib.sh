@@ -9,7 +9,7 @@ BIN=$RIG/bin                 # the build under test (run.sh use <arm>)
 CERTS=$RIG/certs
 LOG=$RIG/log
 
-# The ordinary (non-root) user that runs tdns-ncli on both hosts.
+# The ordinary (non-root) user that runs tdns-cli on both hosts.
 RIGUSER="${RIGUSER:-cliacc}"
 
 AUTH_API=8991   # tdns-auth management API, TLS
@@ -63,7 +63,7 @@ out() { echo "$RUNDIR/$1.out"; }
 # ncli.sh prints the command's output and then "RC=<exit status>".
 rc_of() { sed -n 's/^RC=//p' "$1" | tail -1; }
 
-# Local tdns-ncli/tdns-cli as root, or as the ordinary user.
+# Local tdns-cli (or tdns-oldcli) as root, or as the ordinary user.
 ncli_root() { sh "$SRC/ncli.sh" "$@"; }
 ncli_user() { su "$RIGUSER" -c "sh $SRC/ncli.sh $*"; }
 
@@ -74,13 +74,13 @@ raw_remote() { on_cli "su $RIGUSER -c 'sh $SRC/raw.sh $*'"; }
 raw_local() { su "$RIGUSER" -c "sh $SRC/raw.sh $*"; }
 
 # flat FILE: FILE as one line, runs of blanks squeezed: for phrases that
-# tdns-ncli's output may wrap (#1184 wraps at 72 columns).
+# tdns-cli's output may wrap (#1184 wraps at 72 columns).
 flat() { tr '\n' ' ' < "$1" | tr -s ' '; }
 
 # HTTP status from raw.sh output ("STATUS 403").
 status_of() { sed -n 's/^STATUS //p' "$1" | head -1; }
 
-# newcli: the build under test has #1168's revised routing (tdns-ncli --tcp,
+# newcli: the build under test has #1168's revised routing (tdns-cli --tcp,
 # 2026-11-23): every daemon serves an admin socket unless told "socket: none",
 # by default named after its config file's whole path; root's TCP entry with
 # config-file: reaches the daemon over that socket; config add always writes
@@ -88,7 +88,7 @@ status_of() { sed -n 's/^STATUS //p' "$1" | head -1; }
 # socket's path alone ("pong (/var/run/tdns/x.sock) from ..."). The rig
 # follows #1168 heads from 2bab8aa3 on; a build between 6afcc580 and
 # 2bab8aa3 is neither.
-newcli() { "$BIN/tdns-ncli" --help 2>&1 | grep -q -- '--tcp'; }
+newcli() { "$BIN/tdns-cli" --help 2>&1 | grep -q -- '--tcp'; }
 # defcert: the build has #1182's default API certificate: with neither
 # apiserver.certfile nor keyfile, the daemon writes {confdir}/certs/{config
 # name}-api.{crt,key} at its first start. certadd: the build has #1200's
@@ -97,21 +97,21 @@ newcli() { "$BIN/tdns-ncli" --help 2>&1 | grep -q -- '--tcp'; }
 # daemon enrol its pin over the local socket, checks it over TCP and writes
 # one certificate entry (pins, config-file:, no key); a stopped daemon gets an
 # entry with config-file: only; an entry already there is left alone. It needs
-# the socket and an access file. Both are asked of tdns-ncli's own messages.
+# the socket and an access file. Both are asked of tdns-cli's own messages.
 # (#1184's earlier config add, closed unmerged, is no longer recognised.)
-defcert() { grep -q 'the daemon writes a self-signed pair' "$BIN/tdns-ncli"; }
-certadd() { grep -q 'config update <entry> --cert' "$BIN/tdns-ncli"; }
+defcert() { grep -q 'the daemon writes a self-signed pair' "$BIN/tdns-cli"; }
+certadd() { grep -q 'config update <entry> --cert' "$BIN/tdns-cli"; }
 # certupdate: the build has #1202's config update <entry> (--cert | --repin)
 # (the design, section 5): root, daemon running; --cert turns an entry into a
 # certificate entry in place, --repin replaces its pins with the served ones.
-certupdate() { grep -q 'update <entry> (--cert | --repin)' "$BIN/tdns-ncli"; }
+certupdate() { grep -q 'update <entry> (--cert | --repin)' "$BIN/tdns-cli"; }
 # firstenrol: the daemon knows the first enrolment (from #1198 ee2d40b6): its
 # config names an access file that is not there yet, and the list says so
 # and that client add creates it (config add goes on to that add).
 firstenrol() { grep -q 'which does not exist yet: client add creates it' "$BIN/tdns-auth"; }
-# ncli_bare OUT ARGS...: tdns-ncli as root with no CLI config (from a directory
+# ncli_bare OUT ARGS...: tdns-cli as root with no CLI config (from a directory
 # without one), its output and an RC= line in OUT.
-ncli_bare() { _o=$1; shift; { (cd /var/tmp && "$BIN/tdns-ncli" "$@"); echo "RC=$?"; } > "$_o" 2>&1; }
+ncli_bare() { _o=$1; shift; { (cd /var/tmp && "$BIN/tdns-cli" "$@"); echo "RC=$?"; } > "$_o" 2>&1; }
 # The pin of one of the rig's certificates, by name (setup.sh's pins.txt).
 # Here, not in a suite, since run.sh sources each suite just before it runs:
 # the socket suite runs before pins.

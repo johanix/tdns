@@ -29,29 +29,106 @@ func daemonNotRunning(err error) bool {
 		errors.Is(err, syscall.ENOENT))
 }
 
+// DaemonNotRunning is daemonNotRunning, for the CLI's daemon commands.
+func DaemonNotRunning(err error) bool { return daemonNotRunning(err) }
+
+// StopWait is how long daemon stop and restart wait for a daemon that sent
+// its pid in the stop reply to exit, and StopPoll how often they look.
+// Variables, so that the tests can shorten them.
+var (
+	StopWait = 3 * time.Second
+	StopPoll = 100 * time.Millisecond
+)
+
+// DaemonStillRunning is the error of a stop the daemon acknowledged, when
+// its process Pid was still there after StopWait.
+type DaemonStillRunning struct {
+	App   string
+	Pid   int
+	After time.Duration
+}
+
+func (e DaemonStillRunning) Error() string {
+	return fmt.Sprintf("%s (pid %d) is still shutting down after %s", e.App, e.Pid, seconds(e.After))
+}
+
+// seconds is d as the CLI prints a wait: "3 s", "0.5 s".
+func seconds(d time.Duration) string {
+	if d%time.Second == 0 {
+		return fmt.Sprintf("%d s", d/time.Second)
+	}
+	return fmt.Sprintf("%.1f s", d.Seconds())
+}
+
 // StopDaemon asks the daemon to stop. It returns nil when the daemon is
 // winding down or was not running (stop is then a no-op), and an error when
 // the daemon is running and did not agree to stop, for instance a 403
 // because stop needs admin. The outcome is printed here, once; callers only
 // decide on the exit status.
+//
+// A daemon that sends its pid in the reply is waited for: StopDaemon
+// returns when that process has exited, or DaemonStillRunning when it is
+// still there after StopWait. Stop is admin, which only the daemon's local
+// socket gives, so the pid is one on this host. A daemon that sends no pid
+// (an older one) is not waited for, nor is one where no process can be
+// looked at (pidObservable).
 func (api *ApiClient) StopDaemon() error {
+	_, err := api.StopDaemonWait()
+	return err
+}
+
+// StopDaemonWait is StopDaemon, also saying whether the daemon is known to
+// be gone: it sent its pid and that process has exited. gone is false with
+// a nil error when that is not known, and restart then waits its fixed
+// time, as before. A daemon that sent no pid is winding down. One that does
+// not answer may be too: a daemon closes its admin socket and its TCP
+// listeners as soon as it has acknowledged a stop, and then winds down for
+// up to stopDrainLimit, so a stop or restart run again after one that gave
+// up finds nothing that answers while the old daemon is still there.
+func (api *ApiClient) StopDaemonWait() (gone bool, err error) {
 	_, resp, err := api.UpdateDaemon(CommandPost{Command: "stop"}, false)
 	if err != nil {
 		if daemonNotRunning(err) {
 			fmt.Printf("Daemon seems to not be running.\n")
-			return nil
+			return false, nil
 		}
 		fmt.Printf("Stop failed: %v\n", err)
-		return err
+		return false, err
 	}
 	// We got a response, so the daemon appears to be running.
-	if resp.Status == "stopping" {
-		fmt.Printf("Daemon acknowledged stop command and is winding down.\n")
-		return nil
+	if resp.Status != "stopping" {
+		fmt.Printf("Daemon is running, but status is strange. Status: %v. Message: %v\n",
+			resp.Status, resp.Msg)
+		return false, fmt.Errorf("daemon did not acknowledge stop (status %q)", resp.Status)
 	}
-	fmt.Printf("Daemon is running, but status is strange. Status: %v. Message: %v\n",
-		resp.Status, resp.Msg)
-	return fmt.Errorf("daemon did not acknowledge stop (status %q)", resp.Status)
+	fmt.Printf("Daemon acknowledged stop command and is winding down.\n")
+	if resp.Pid <= 0 || !pidObservable {
+		return false, nil
+	}
+	app := resp.AppName
+	if app == "" {
+		app = "the daemon"
+	}
+	if !waitForExit(resp.Pid, StopWait, StopPoll) {
+		e := DaemonStillRunning{App: app, Pid: resp.Pid, After: StopWait}
+		fmt.Printf("%v\n", e)
+		return false, e
+	}
+	fmt.Printf("%s (pid %d) has exited.\n", app, resp.Pid)
+	return true, nil
+}
+
+// waitForExit looks every poll whether process pid is still there, until it
+// is not or wait has passed. It says whether the process has exited.
+func waitForExit(pid int, wait, poll time.Duration) bool {
+	deadline := time.Now().Add(wait)
+	for pidAlive(pid) {
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(poll)
+	}
+	return true
 }
 
 // slurp means that we'll connect to stdout and stderr on the underlying

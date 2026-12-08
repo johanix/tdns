@@ -22,8 +22,8 @@ var LocalConfig string
 var showVersion bool // --version : print version + supported algorithms, then exit
 
 var rootCmd = &cobra.Command{
-	Use:   "tdns-ncli",
-	Short: cli.ToolName + " interacts with the TDNS applications via a mgmt API, including several instances of one daemon",
+	Use:   "tdns-oldcli",
+	Short: "tdns-oldcli is the previous tdns-cli: one instance per daemon",
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		// --version is answered before any config/API setup: it reports what
 		// this binary knows, in-process, and exits.
@@ -35,24 +35,15 @@ var rootCmd = &cobra.Command{
 		// show-cmds (pure introspection of the in-memory command tree) and
 		// the cert PKI subtree (offline provisioning; cert init reads the
 		// server config via its own --serverconfig flag) do not need
-		// config or API. Neither does "config add|update|list": they read and
-		// edit the CLI config themselves, and "config add" is how it gets
-		// created.
+		// config or API.
 		if isRootKeysCommand(cmd) || cmd.Name() == "gen-docs" ||
-			cmd.Name() == cli.ShowCmdsName || isCertCommand(cmd) ||
-			cli.IsCliConfigCmd(cmd) {
+			cmd.Name() == cli.ShowCmdsName || isCertCommand(cmd) {
 			return
 		}
-		// --daemon-config names the daemon (the client commands, config
-		// reload): on a host where root has no CLI config yet, they run
-		// without one.
-		if cli.NoCliConfigNeeded(cmd, cliConfigPath()) {
-			return
-		}
-		initConfig(cmd)
+		initConfig()
 		initApi()
 	},
-	// tdns-cli has no default action; with no subcommand it prints help.
+	// No default action; with no subcommand it prints help.
 	// (--version is handled in PersistentPreRun above, which Cobra runs
 	// before this Run even for the bare root command, so there is no need
 	// to re-check showVersion here.)
@@ -61,46 +52,9 @@ var rootCmd = &cobra.Command{
 	},
 }
 
-// wireInstances adds one command tree per extra daemon instance named in the
-// CLI config, and reports any entry it declined to wire.
-//
-// This runs from Execute rather than from an init() because it needs the
-// config, and it runs BEFORE rootCmd.Execute because an instance name is a
-// command WORD: cobra resolves the command path in Find(), which happens
-// before PersistentPreRun, where the config is normally loaded. A tree that
-// does not exist by then cannot be routed to.
-//
-// The read is deliberately best-effort (see cli.EarlyApiServers): commands
-// that need no config at all -- util keys generate, gen-docs, the cert subtree
-// -- must keep working with no config file present, and at this point we do
-// not yet know which command was typed. The authoritative config load, with
-// real error reporting, still happens in PersistentPreRun.
-func wireInstances() {
-	// cobra adds "help" and "completion" lazily, during Execute -- i.e. after
-	// this runs. Force them in first so the collision check below can see
-	// them: an instance named "help" would otherwise be accepted here and
-	// then fight cobra's own command. Both initialisers are idempotent, so
-	// Execute re-running them is harmless.
-	rootCmd.InitDefaultHelpCmd()
-	rootCmd.InitDefaultCompletionCmd()
-
-	cfgPath := cli.ConfigPathFromArgs(os.Args[1:])
-	warnings := cli.WireInstanceTrees(rootCmd, cli.EarlyApiServers(cfgPath))
-	// The CLI config commands (config add|update|list|check) report on the
-	// entries themselves, each problem once: the wiring's warnings would say
-	// it twice.
-	if c, _, err := rootCmd.Find(os.Args[1:]); err == nil && cli.IsCliConfigCmd(c) {
-		return
-	}
-	for _, w := range warnings {
-		fmt.Fprintf(os.Stderr, "%s: %s\n", cli.ToolName, w)
-	}
-}
-
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
-	wireInstances()
 	cli.AttachShowCmds(rootCmd)
 	cobra.CheckErr(rootCmd.Execute())
 }
@@ -108,10 +62,6 @@ func Execute() {
 // ExecuteContext adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main() with a context for signal handling.
 func ExecuteContext(ctx context.Context) {
-	// Instance trees first, so show-cmds (attached below) sees them: it
-	// introspects the in-memory command tree, and a tree wired afterwards
-	// would be missing from its output.
-	wireInstances()
 	// Attached here rather than from an init(): the command tree is wired up
 	// by init()s spread over several files in two packages, and show-cmds
 	// must not be attached until all of them have run.
@@ -161,38 +111,17 @@ func isRootKeysCommand(cmd *cobra.Command) bool {
 }
 
 func init() {
-	// tdns-ncli has its own CLI config, not tdns-cli's: only this binary
-	// understands the role: key. Set before anything reads the default (the
-	// flag help below, ConfigPathFromArgs, initConfig).
-	cli.DefaultCliConfigFile = tdns.DefaultNcliCfgFile
 	// One "Error:" per error: cobra would print a command's error itself,
 	// and cobra.CheckErr in Execute prints it again.
 	rootCmd.SilenceErrors = true
-
 	// Config/API init moved to rootCmd.PersistentPreRun (skipped for root-level "keys")
 
 	// Catalog zone management lives under 'auth' — catalog zones are an
 	// auth-daemon concern (RFC 9432 catalog zones served by tdns-auth).
 	cli.AuthCmd.AddCommand(cli.CatalogCmd)
 
-	// "config add|update|list|check": maintain the CLI config's apiservers:
-	// list. Attached here, before wireInstances runs, so an instance named
-	// "config" is refused as the collision it is.
-	rootCmd.AddCommand(cli.NewCliConfigCmd())
-
-	// "client init": the operator's own certificate. And each daemon's
-	// "client ..." subtree, which has the daemon change its access file
-	// (over its local socket). Added to
-	// the canonical trees here, not in the shared cli package, so tdns-cli and
-	// tdns-imr's own shell are unchanged; the instance trees get theirs from
-	// their factories.
-	rootCmd.AddCommand(cli.NewClientTopCmd())
-	cli.AuthCmd.AddCommand(cli.NewClientCmd("auth"))
-	cli.AgentCmd.AddCommand(cli.NewClientCmd("agent"))
-	cli.ImrCmd.AddCommand(cli.NewClientCmd("imr"))
-
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "",
-		fmt.Sprintf("config file (default is %s)", cli.DefaultCliConfigFile))
+		fmt.Sprintf("config file (default is %s)", tdns.DefaultCliCfgFile))
 	rootCmd.PersistentFlags().BoolVar(&showVersion, "version", false, "print version and supported algorithms, then exit")
 	rootCmd.PersistentFlags().StringVarP(&tdns.Globals.Zonename, "zone", "z", "", "zone name")
 	rootCmd.PersistentFlags().StringVarP(&tdns.Globals.ParentZone, "pzone", "Z", "", "parent zone name")
@@ -203,23 +132,16 @@ func init() {
 		false, "verbose output")
 	rootCmd.PersistentFlags().BoolVarP(&tdns.Globals.ShowHeaders, "headers", "H",
 		false, "show headers")
-	rootCmd.PersistentFlags().BoolVar(&cli.ForceTCP, "tcp", false,
-		"reach daemons over TCP even where their local admin socket can be used")
-}
-
-// cliConfigPath is the CLI config this run reads: --config, else the
-// default.
-func cliConfigPath() string {
-	if cfgFile != "" {
-		return cfgFile
-	}
-	return cli.DefaultCliConfigFile
 }
 
 // initConfig reads in config file and ENV variables if set.
-func initConfig(cmd *cobra.Command) {
-	// The file the pre-run check looked at, so the two cannot differ.
-	viper.SetConfigFile(cliConfigPath())
+func initConfig() {
+	if cfgFile != "" {
+		// Use config file from the flag.
+		viper.SetConfigFile(cfgFile)
+	} else {
+		viper.SetConfigFile(tdns.DefaultCliCfgFile)
+	}
 
 	viper.AutomaticEnv() // read in environment variables that match
 
@@ -230,17 +152,7 @@ func initConfig(cmd *cobra.Command) {
 		}
 		cfgFileUsed = viper.ConfigFileUsed()
 	} else {
-		if os.IsNotExist(err) {
-			// tdns-ncli's config is its own file, so on a host that has only
-			// ever run tdns-cli it does not exist yet. Say how to make it,
-			// for the daemon the command is for, and with --config if one
-			// was given: the advice has to create the file that is missing.
-			// A refusal, not a log line.
-			fmt.Fprintf(os.Stderr, "Error: %s\n", cli.MissingCliConfig(cmd, cliConfigPath()))
-			os.Exit(1)
-		}
-		fmt.Fprintf(os.Stderr, "Error: cannot load the CLI config %s: %v\n", viper.ConfigFileUsed(), err)
-		os.Exit(1)
+		log.Fatalf("Could not load config %s: Error: %v", viper.ConfigFileUsed(), err)
 	}
 
 	// Expand any top-level "include:" directives. viper has no native
@@ -283,7 +195,9 @@ func initConfig(cmd *cobra.Command) {
 	if err := viper.Unmarshal(&cconf); err != nil {
 		log.Fatalf("FATAL: viper.Unmarshal failed to parse config: %v", err)
 	}
-	cconf.File = cliConfigPath()
+	// The file read (before cli.localconfig was merged): the advice the
+	// shared client prints names it, for tdns-cli --config (#1205).
+	cconf.File = cfgFileUsed
 }
 
 var cconf cli.CliConf

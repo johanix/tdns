@@ -1,4 +1,4 @@
-module tdns-ncli
+module tdns-oldcli
 
 go 1.25.2
 

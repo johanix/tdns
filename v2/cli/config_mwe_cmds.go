@@ -159,7 +159,7 @@ func runConfigMwe(role, dir string) {
 }
 
 // printMweNextSteps says how to start the MWE daemon of the given type
-// whose config is cfgPath, let it take TLS clients, and give tdns-ncli
+// whose config is cfgPath, let it take TLS clients, and give tdns-cli
 // an entry for it named name.
 func printMweNextSteps(daemonType, name, cfgPath string) {
 	access := tdns.ApiAccessFilePath("", cfgPath)

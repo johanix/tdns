@@ -11,6 +11,8 @@ cmdv2/auth/tdns-auth
 cmdv2/auth/tdns-auth.netbsd
 cmdv2/cli/tdns-cli
 cmdv2/cli/tdns-cli.netbsd
+cmdv2/oldcli/tdns-oldcli
+cmdv2/oldcli/tdns-oldcli.netbsd
 cmdv2/dog/dog
 cmdv2/dog/dog.netbsd
 cmdv2/imr/tdns-imr

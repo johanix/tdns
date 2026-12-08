@@ -3,7 +3,7 @@
 /*
  * Copyright (c) Johan Stenstam, johani@johani.org
  *
- * The lock `tdns-ncli config add` holds while it edits a CLI config file.
+ * The lock `tdns-cli config add` holds while it edits a CLI config file.
  */
 package cli
 

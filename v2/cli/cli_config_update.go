@@ -1,7 +1,7 @@
 /*
  * Copyright (c) Johan Stenstam, johani@johani.org
  *
- * `tdns-ncli config update <entry> --cert|--repin`: changing one existing
+ * `tdns-cli config update <entry> --cert|--repin`: changing one existing
  * apiservers: entry, with the help of its running daemon.
  */
 package cli

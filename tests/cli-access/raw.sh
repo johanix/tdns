@@ -1,7 +1,7 @@
 #!/bin/sh
 # raw.sh [options] HOST:PORT PATH: one HTTPS request, sent with openssl
-# s_client, so the rig can send what tdns-ncli never would: a client
-# certificate tdns-ncli of this build cannot present, no key at all, spoofed
+# s_client, so the rig can send what tdns-cli never would: a client
+# certificate tdns-cli of this build cannot present, no key at all, spoofed
 # headers, a body over the daemon's limit. Prints "STATUS <code>" and the
 # response.
 #

@@ -20,13 +20,10 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 )
 
-// DefaultCliConfigFile is the CLI config read when --config is not given.
-//
-// A variable rather than the tdns.DefaultCliCfgFile constant because two
-// binaries share this package and read two different files: tdns-cli reads
-// /etc/tdns/tdns-cli.yaml (this initial value, so it behaves exactly as it
-// always did) and tdns-ncli sets it to its own /etc/tdns/tdns-ncli.yaml in its
-// own init(), before anything here reads it.
+// DefaultCliConfigFile is the CLI config read when --config is not given:
+// tdns-cli's (and tdns-oldcli's and tdns-debug's), /etc/tdns/tdns-cli.yaml.
+// A variable so that another CLI built on this package can name its own,
+// set in its root's init() before anything here reads it.
 var DefaultCliConfigFile = tdns.DefaultCliCfgFile
 
 // ToolName is the CLI binary's name as the advice the shared commands print
@@ -34,7 +31,7 @@ var DefaultCliConfigFile = tdns.DefaultCliCfgFile
 // it. One name, so that renaming the binary renames its advice. Not the
 // client certificate's path (DefaultClientCertPaths): root's pair belongs to
 // the host, whatever the tool is called.
-var ToolName = "tdns-ncli"
+var ToolName = "tdns-cli"
 
 // knownInstanceRoles are the roles an apiservers entry may ask to be wired as:
 // the ones with a NewXxxTree factory (auth and agent here; imr registers itself
@@ -88,16 +85,34 @@ func RegisterInstanceRole(role string, newTree func(use, role string) *cobra.Com
 // back to the default path. The authoritative parse still happens later in the
 // normal config load, which reports errors properly; getting this wrong costs
 // the instance subcommands, not correctness of anything else.
+//
+// It does agree with pflag on which file is meant: a repeated --config means
+// the LAST one, "--config x" consumes x whatever it looks like, and nothing
+// after a bare "--" is a flag. Otherwise the early scan would wire the
+// instances of one file while the command loads another.
+//
+// And it agrees with the root's cliConfigPath on what an empty value means:
+// a last --config that is empty ("--config=" or --config "") is the
+// default file, not no file.
 func ConfigPathFromArgs(args []string) string {
-	for i, a := range args {
-		if strings.HasPrefix(a, "--config=") {
-			return strings.TrimPrefix(a, "--config=")
-		}
-		if a == "--config" && i+1 < len(args) {
-			return args[i+1]
+	path := ""
+scan:
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			break scan
+		case strings.HasPrefix(a, "--config="):
+			path = strings.TrimPrefix(a, "--config=")
+		case a == "--config" && i+1 < len(args):
+			i++
+			path = args[i]
 		}
 	}
-	return DefaultCliConfigFile
+	if path == "" {
+		return DefaultCliConfigFile
+	}
+	return path
 }
 
 // EarlyApiServers reads just the apiservers: block from the CLI config.
@@ -422,7 +437,7 @@ var wiredInstances = map[string]ApiDetails{}
 //
 // tdns.Globals.ApiClients is keyed by entry name, so a client built for an
 // instance the wiring refused can replace the one the name already stands
-// for (`tdns-ncli auth ...` then reaching the instance's daemon), or stand in
+// for (`tdns-cli auth ...` then reaching the instance's daemon), or stand in
 // for the entry the wiring did accept under that name (two auth2 entries,
 // the first refused and the second wired). Only the wiring knows all of its
 // decisions (a command collision needs the command tree), so this takes them

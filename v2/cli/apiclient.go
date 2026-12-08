@@ -34,8 +34,8 @@ type ApiDetails struct {
 	Command string `yaml:"command,omitempty"`
 	// Role is the daemon type: auth, agent, imr. An entry named after its
 	// role is that role's entry, reached through the role's command tree
-	// (tdns-ncli auth ...). Any other name with a role: gets a command tree
-	// of its own (tdns-ncli auth2 ...). An entry named after its role may
+	// (tdns-cli auth ...). Any other name with a role: gets a command tree
+	// of its own (tdns-cli auth2 ...). An entry named after its role may
 	// leave role: out.
 	//
 	// mapstructure as well as yaml, for the same reason ConfigFile below
@@ -388,7 +388,7 @@ func addressNotListed(e ApiDetails) (string, []string) {
 	return hp, listen
 }
 
-// clientRefusal is an entry tdns-ncli will not connect through: why, and the
+// clientRefusal is an entry tdns-cli will not connect through: why, and the
 // command that fixes it. GetApiClient prints it as a refusal, the command on
 // a line of its own; Error() is the one-line form, for config list.
 type clientRefusal struct {
@@ -399,9 +399,8 @@ func (r clientRefusal) Error() string {
 	return fmt.Sprintf("not connecting to %s: %s; fix: %s", r.entry, strings.ReplaceAll(r.why, "\n", " "), r.fix)
 }
 
-// cliForThisRun is the ToolName command for the CLI config this run read,
-// whichever tool is running: a tdns-cli or tdns-debug run gets ToolName
-// with --config <its file>, which ToolName edits as well (#1205).
+// cliForThisRun is the ToolName command for the CLI config this run read:
+// with --config <that file> when it is not the default (#1205).
 func cliForThisRun() string {
 	cfg := ""
 	if apiConfig != nil {
@@ -459,7 +458,7 @@ func dieOn(err error) {
 }
 
 // ForceTCP makes every entry use its TCP address, never its daemon's local
-// admin socket (tdns-ncli --tcp): to see what a remote operator sees, roles
+// admin socket (tdns-cli --tcp): to see what a remote operator sees, roles
 // and all, from the daemon's own host.
 var ForceTCP bool
 
@@ -593,7 +592,7 @@ func zoneInterface(zone string) *net.Interface {
 }
 
 // askIdentity asks the daemon on probe which config it runs. Quietly: it is
-// how tdns-ncli picks its route, not the command the operator gave, so -v does
+// how tdns-cli picks its route, not the command the operator gave, so -v does
 // not print its status (SendConfigCommand would).
 func askIdentity(probe *tdns.ApiClient) (tdns.ConfigResponse, error) {
 	var cr tdns.ConfigResponse

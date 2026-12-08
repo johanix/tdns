@@ -6,6 +6,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -69,7 +70,7 @@ func daemonFlagsFrom(cmd *cobra.Command, withConfig bool) []string {
 // tdns-auth on the first one's config, and then wait in vain for auth2's API.
 //
 // The CLI's own --config is then not passed on. It names the CLI config
-// (tdns-ncli.yaml), not a daemon's, so it must neither replace the entry's
+// (tdns-cli.yaml), not a daemon's, so it must neither replace the entry's
 // config-file: nor follow it.
 //
 // A named instance (an entry with a role:) with no config-file: is refused:
@@ -102,7 +103,7 @@ func daemonStartFlags(cmd *cobra.Command, ad *ApiDetails) ([]string, error) {
 // command: naming two different config files (the daemon takes the last), and
 // one with a one-dash -config, which the daemons (pflag) do not take: the new
 // daemon would exit at once. All of it is decided before anything is stopped. An empty command gives an
-// empty binary, which StartDaemon refuses if it has to start anything.
+// empty binary, which start and restart refuse (daemonBinaryProblem).
 func daemonCommandLine(command string, flags []string) (string, []string, error) {
 	words, err := splitCommandLine(command)
 	if err != nil {
@@ -247,6 +248,75 @@ func mustDaemonCommandLine(command string, flags []string) (string, []string) {
 	return bin, args
 }
 
+// launchCommand is the command that starts the daemon of the entry ad, and
+// where it comes from, for a refusal: the entry's command:, else the CLI
+// config's common.command.
+func launchCommand(ad *ApiDetails) (command, from string) {
+	if ad != nil && ad.Command != "" {
+		return ad.Command, "its command:"
+	}
+	return viper.GetString("common.command"), "common.command"
+}
+
+// launchFix is how to give an entry a daemon binary it can start.
+const launchFix = "Fix: set command: <path to the binary> in the entry, or set\ncommon.command."
+
+// daemonBinaryProblem is why bin, the daemon binary of the entry named entry
+// (ad, nil when the CLI config has none) as launchCommand gave it from from,
+// cannot start the daemon, or nil: there is none, it does not exist, or it
+// is not an executable file. start and restart ask it before anything is
+// stopped or started: a restart that stops the daemon and then has nothing
+// to start leaves it down.
+func daemonBinaryProblem(entry string, ad *ApiDetails, from, bin string) error {
+	lead := fmt.Sprintf("entry %q cannot start its daemon", entry)
+	if ad == nil {
+		lead = fmt.Sprintf("cannot start the daemon of %q", entry)
+	}
+	switch p := binaryProblem(bin); {
+	case bin == "" && ad == nil:
+		return fmt.Errorf("%s: there is no such\nentry and no common.command.\n"+
+			"Fix: add the entry, with command: <path to the binary>, or set\ncommon.command.", lead)
+	case bin == "":
+		return fmt.Errorf("%s: it has no\ncommand: and there is no common.command.\n%s", lead, launchFix)
+	case p != "":
+		return fmt.Errorf("%s: the binary\n   %s\n(from %s) %s.\n%s", lead, bin, from, p, launchFix)
+	}
+	return nil
+}
+
+// binaryProblem is what keeps path from being run: "" when nothing does.
+func binaryProblem(path string) string {
+	fi, err := os.Stat(path)
+	var pe *fs.PathError
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "does not exist"
+	case errors.As(err, &pe):
+		return "cannot be checked: " + pe.Err.Error()
+	case err != nil:
+		return "cannot be checked: " + err.Error()
+	case !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0:
+		return "is not an executable file"
+	}
+	return ""
+}
+
+// updateProblem is why restart --update cannot install the new binary
+// over dst, the daemon binary: the new one, $TMPDIR/<the binary's name>,
+// is not there or not an executable file. Asked before the stop, as
+// daemonBinaryProblem is (which has checked dst).
+func updateProblem(dst string) error {
+	src := filepath.Join(os.TempDir(), filepath.Base(dst))
+	if p := binaryProblem(src); p != "" {
+		return fmt.Errorf("--update: the new binary\n   %s\n%s.", src, p)
+	}
+	return nil
+}
+
+// restartOldDaemonWait is how long restart gives a daemon that sent no pid
+// in its stop reply (an older one) to wind down. A variable for the tests.
+var restartOldDaemonWait = 4 * time.Second
+
 // mustDaemonStartFlags is daemonStartFlags, exiting on its refusal.
 // lifecycleClient is the client daemon start, stop and restart use. They
 // ask the daemon whether it runs, and need no API beyond that: starting
@@ -356,23 +426,29 @@ Right now this doesn't do much, but later on various services will be able to re
 			if clientKey == "" {
 				clientKey = "auth" // fallback for unknown roles
 			}
-			daemonCommand := ""
 			ad := getApiDetailsByClientKey(clientKey)
-			if ad != nil {
-				daemonCommand = ad.Command
-			}
 
 			// Flags to pass to the daemon: --config <the entry's config-file:>
 			// (or the CLI's --config, for a canonical entry without one),
 			// --debug, -v.
 			daemonFlags := mustDaemonStartFlags(cmd, ad)
-			if daemonCommand == "" {
-				daemonCommand = viper.GetString("common.command")
-			}
+			daemonCommand, from := launchCommand(ad)
 			// command: may carry arguments of its own, --config among them.
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
+			api := lifecycleClient(role, ad)
+			// A daemon that answers is left alone (StartDaemon says it
+			// runs), whatever its entry says about the binary: that is
+			// checked only when nothing runs there, for a start that will
+			// start a process. Any other failure is StartDaemon's to
+			// report: no binary would fix it.
+			if _, _, err := api.UpdateDaemon(tdns.CommandPost{Command: "status"}, false); tdns.DaemonNotRunning(err) {
+				if err := daemonBinaryProblem(clientKey, ad, from, daemonBinary); err != nil {
+					fmt.Printf("Error: %v\n", err)
+					os.Exit(1)
+				}
+			}
 
-			lifecycleClient(role, ad).StartDaemon(maxwait, tdns.Globals.Slurp, daemonBinary, daemonArgs)
+			api.StartDaemon(maxwait, tdns.Globals.Slurp, daemonBinary, daemonArgs)
 		},
 	}
 	start.Flags().BoolVarP(&tdns.Globals.Slurp, "slurp", "", false,
@@ -409,21 +485,36 @@ Right now this doesn't do much, but later on various services will be able to re
 			daemonFlags := mustDaemonStartFlags(cmd, ad)
 			// The command line too: command: (or common.command), which may
 			// carry arguments of its own, --config among them.
-			daemonCommand := ""
-			if ad != nil {
-				daemonCommand = ad.Command
-			}
-			if daemonCommand == "" {
-				daemonCommand = viper.GetString("common.command")
-			}
+			daemonCommand, from := launchCommand(ad)
 			daemonBinary, daemonArgs := mustDaemonCommandLine(daemonCommand, daemonFlags)
+			// And a binary that can start the daemon again, the new one
+			// too with --update: else the stop would leave it down.
+			problem := daemonBinaryProblem(clientKey, ad, from, daemonBinary)
+			if problem == nil && updateBinary {
+				problem = updateProblem(daemonBinary)
+			}
+			if problem != nil {
+				fmt.Printf("Error: %v\nNothing was stopped.\n", problem)
+				os.Exit(1)
+			}
 
 			// A daemon that refused to stop (a 403: stop needs admin) is
 			// still running; starting another would only fail, so stop here.
-			if err := api.StopDaemon(); err != nil {
+			// So with one that is still shutting down: never two at once.
+			gone, err := api.StopDaemonWait()
+			if err != nil {
+				var still tdns.DaemonStillRunning
+				if errors.As(err, &still) {
+					fmt.Printf("Not starting another %s while pid %d runs.\n", still.App, still.Pid)
+				}
 				os.Exit(1)
 			}
-			time.Sleep(4 * time.Second)
+			if !gone {
+				// It sent no pid (an older daemon), or it did not answer
+				// (it may still be winding down from an earlier stop):
+				// when it is done is not known, so give it time, as before.
+				time.Sleep(restartOldDaemonWait)
+			}
 
 			if clearLogFile != "" {
 				if f, err := os.OpenFile(clearLogFile, os.O_WRONLY|os.O_TRUNC, 0); err != nil {
@@ -441,10 +532,6 @@ Right now this doesn't do much, but later on various services will be able to re
 
 			if updateBinary {
 				dstbin := daemonBinary
-				if dstbin == "" {
-					fmt.Printf("Update binary: destination unspecified (key: apiservers[].command or common.command)\n")
-					os.Exit(1)
-				}
 				srcbin := filepath.Join(os.TempDir(), filepath.Base(dstbin))
 				dstat, err := os.Stat(dstbin)
 				if err != nil {

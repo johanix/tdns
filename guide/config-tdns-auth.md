@@ -103,14 +103,14 @@ The socket is on by default, at a path named after the config file under
 `/var/run/tdns`; `apiserver.socket` moves it, and `socket: none` turns it off
 (and with it the only way to be admin).
 
-`tdns-ncli config add` needs the socket: run as root on the daemon's host,
+`tdns-cli config add` needs the socket: run as root on the daemon's host,
 it asks the running daemon to add your client certificate's pin to its
 access file (below), checks one request over TCP, and writes one entry
 with the daemon's address, its pins and `config-file:`. A stopped daemon
 gets an entry with `config-file:` only, through which root reaches the
-socket once the daemon runs; `tdns-ncli config update <entry> --cert`
+socket once the daemon runs; `tdns-cli config update <entry> --cert`
 completes it then. After the daemon's API certificate changes,
-`tdns-ncli config update <entry> --repin` takes its new pins. See
+`tdns-cli config update <entry> --repin` takes its new pins. See
 `guide/multi-instance-cli.md`.
 
 ## Network clients and roles: the access file
@@ -141,9 +141,9 @@ daemon's user. See [Running a tdns daemon under systemd](systemd.md).
 
 No reload is needed: every TCP request checks the file (a `stat`), and a
 file created, edited or removed since the last load is loaded again, so it
-is in force at the next request. Neither the daemon nor tdns-ncli ever
+is in force at the next request. Neither the daemon nor tdns-cli ever
 creates it, or changes the daemon config; the daemon only writes what is in
-it, when `tdns-ncli <daemon> client ...` or `config add` asks. Removing the
+it, when `tdns-cli <daemon> client ...` or `config add` asks. Removing the
 file takes TLS access away at the next request.
 
 ```yaml
@@ -192,7 +192,7 @@ clients:
 - A file that is there but cannot be used at start-up leaves DNS and the
   socket running and closes the TCP API (503) until it is fixed. A file that
   does not load at a reload leaves the running policy as it was.
-- `tdns-ncli <daemon> ping` says who the daemon took you for, and `config
+- `tdns-cli <daemon> ping` says who the daemon took you for, and `config
   status` shows the running policy, or the touch line when there is no file.
   `config check` validates the file with the daemon's own code.
 
@@ -1083,7 +1083,7 @@ authengine:
 | `authengine.notify-retries` | `5` | how many times an unanswered NOTIFY is sent again (RFC 1996 §3.6). `0` sends once. Any reply ends the tries, REFUSED included. A zone's own `notify-retries` overrides it. Read at startup |
 | `authengine.notify-retry-interval` | `10s` | the wait before the first resend; each later one waits twice as long (10s, 20s, 40s, 80s, 160s). A zone's own `notify-retry-interval` overrides it |
 | `authengine.options` | — | server-wide options, below |
-| `authengine.client-stats.enabled` | `false` | per-client rows in the query counters (`tdns-ncli auth stats client-transports`). The totals per transport (Do53 over UDP and TCP, DoT, DoQ, DoH) are counted either way. Queries only: NOTIFY and UPDATE are not counted; zone transfers are. For demonstrations, not production: the rows record client addresses. Read at startup |
+| `authengine.client-stats.enabled` | `false` | per-client rows in the query counters (`tdns-cli auth stats client-transports`). The totals per transport (Do53 over UDP and TCP, DoT, DoQ, DoH) are counted either way. Queries only: NOTIFY and UPDATE are not counted; zone transfers are. For demonstrations, not production: the rows record client addresses. Read at startup |
 | `authengine.tuning.client-stats-slots` | `8` | how many rows: one each for the first that many client addresses seen, at most 64, never replaced until a `--reset`. Later clients count under "other clients". The same knob as `imrengine.tuning.client-stats-slots` (default 128 there) |
 
 `ports.do53` does not exist. Do53 always listens on the ports embedded in

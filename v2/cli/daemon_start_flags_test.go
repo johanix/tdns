@@ -44,10 +44,10 @@ func TestDaemonStartFlagsCarryTheInstanceConfig(t *testing.T) {
 		t.Errorf("instance with --debug: %q, want %q", got, want)
 	}
 
-	// tdns-ncli --config /etc/tdns/tdns-ncli.yaml imr2 daemon start: that
+	// tdns-cli --config /etc/tdns/tdns-cli.yaml imr2 daemon start: that
 	// --config is the CLI's config, not the daemon's.
 	root, start = newTree()
-	root.PersistentFlags().Set("config", "/etc/tdns/tdns-ncli.yaml")
+	root.PersistentFlags().Set("config", "/etc/tdns/tdns-cli.yaml")
 	root.PersistentFlags().Set("debug", "true")
 	if got, want := flags(start, inst), []string{"--config", "/etc/tdns/tdns-imr2.yaml", "--debug"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("with the CLI's --config: %q, want %q", got, want)
@@ -72,7 +72,7 @@ func TestDaemonStartFlagsCarryTheInstanceConfig(t *testing.T) {
 	// A named instance with no config-file: has nothing right to start on:
 	// the compiled-in default is the canonical daemon's config, and the
 	// CLI's --config is the CLI's. Refused, with or without --config.
-	for _, cfg := range []string{"", "/etc/tdns/tdns-ncli.yaml"} {
+	for _, cfg := range []string{"", "/etc/tdns/tdns-cli.yaml"} {
 		root, start = newTree()
 		if cfg != "" {
 			root.PersistentFlags().Set("config", cfg)

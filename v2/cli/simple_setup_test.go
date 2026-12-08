@@ -108,7 +108,7 @@ func commandsIn(s string) []string {
 // tdns-imr's tree did not have; this is what would have caught it.
 func TestRefusalsPrintCommandsThatExist(t *testing.T) {
 	asToolRun(t)
-	cfg := tdns.DefaultNcliCfgFile
+	cfg := tdns.DefaultCliCfgFile
 	entries := []ApiDetails{
 		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: []string{pinOf("a")}, ConfigFile: "/etc/tdns/tdns-auth.yaml"},
 		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", ConfigFile: "/etc/tdns/tdns-auth2.yaml"},
@@ -162,7 +162,7 @@ func TestCommandLines(t *testing.T) {
 	if got := commandLines(short, 3); got != "   "+short {
 		t.Errorf("a command that fits (%d columns with its indent) was broken:\n%s", 3+len(short), got)
 	}
-	long := ToolName + " --config /etc/tdns/some/longer/path/tdns-ncli.yaml config update auth2 --cert --client-name operator-host --daemon-config /etc/tdns/tdns-auth2.yaml"
+	long := ToolName + " --config /etc/tdns/some/longer/path/tdns-cli.yaml config update auth2 --cert --client-name operator-host --daemon-config /etc/tdns/tdns-auth2.yaml"
 	got := commandLines(long, 3)
 	lines := strings.Split(got, "\n")
 	if len(lines) < 2 {
@@ -192,7 +192,7 @@ func TestCommandLines(t *testing.T) {
 func TestCheckCliConfig(t *testing.T) {
 	asToolRun(t)
 	dir := t.TempDir()
-	cfg := filepath.Join(dir, "tdns-ncli.yaml")
+	cfg := filepath.Join(dir, "tdns-cli.yaml")
 	if err := os.WriteFile(cfg, []byte(`apiservers:
    - name: tdns-auth
      baseurl: https://127.0.0.1:8989/api/v1
@@ -304,8 +304,8 @@ func TestMissingCliConfigNamesTheCommandsDaemon(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%v: %v", tc.args, err)
 		}
-		got := MissingCliConfig(cmd, tdns.DefaultNcliCfgFile)
-		want := "no CLI config " + tdns.DefaultNcliCfgFile + ". Create it with:\n   " + ToolName + " config add " + tc.want
+		got := MissingCliConfig(cmd, tdns.DefaultCliCfgFile)
+		want := "no CLI config " + tdns.DefaultCliCfgFile + ". Create it with:\n   " + ToolName + " config add " + tc.want
 		if got != want {
 			t.Errorf("%v:\n%s\nwant\n%s", tc.args, got, want)
 		}
@@ -376,7 +376,7 @@ func TestRenamedToFollowsAnExplicitRole(t *testing.T) {
 // config check reports a baseurl the client refuses, not just http://.
 func TestCheckCliConfigRefusesOtherSchemes(t *testing.T) {
 	asToolRun(t)
-	cfg := filepath.Join(t.TempDir(), "tdns-ncli.yaml")
+	cfg := filepath.Join(t.TempDir(), "tdns-cli.yaml")
 	if err := os.WriteFile(cfg, []byte("apiservers:\n   - name: auth\n     role: auth\n     baseurl: ftp://localhost/api/v1\n     config-file: /etc/tdns/tdns-auth.yaml\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -616,7 +616,7 @@ func TestOnThisHostScoped(t *testing.T) {
 // has a limit.
 func shortSockDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "ncli")
+	dir, err := os.MkdirTemp("/tmp", "cli")
 	if err != nil {
 		t.Fatal(err)
 	}

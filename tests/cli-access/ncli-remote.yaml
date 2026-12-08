@@ -1,4 +1,4 @@
-# tdns-ncli on the CLI host, for the socket and roles suites: entries that
+# tdns-cli on the CLI host, for the socket and roles suites: entries that
 # every build of the stack understands. TLS is verified against the rig's CA
 # (rootca:), which needs nothing from #1168. @DAEMON@ is filled in by setup.sh.
 apiservers:

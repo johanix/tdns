@@ -463,7 +463,7 @@ func renderEntry(e ApiDetails, lay itemLayout) string {
 		kvs = append(kvs, kv{k: "role", v: e.Role})
 	}
 	// No baseurl for a daemon with only the local admin socket, which
-	// tdns-ncli finds through config-file:.
+	// tdns-cli finds through config-file:.
 	if e.BaseURL != "" {
 		kvs = append(kvs, kv{k: "baseurl", v: e.BaseURL})
 	}

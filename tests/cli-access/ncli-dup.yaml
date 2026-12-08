@@ -1,4 +1,4 @@
-# tdns-ncli on the CLI host, pins suite: two DIFFERENT daemons (other
+# tdns-cli on the CLI host, pins suite: two DIFFERENT daemons (other
 # ports) that pin the same key. "config list" must warn: a pin that cannot
 # tell two daemons apart is the shared-key hazard again. Nothing listens on
 # 8993; config list without --check does not connect.

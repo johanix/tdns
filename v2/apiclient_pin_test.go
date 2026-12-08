@@ -37,9 +37,9 @@ func TestClientPinsAndCertificate(t *testing.T) {
 	// With PinFix, the refusal names how to take the daemon's new pins.
 	api = NewClientWithOptions("bob", e.srv.URL+"/api/v1", ClientOptions{
 		Pins: []string{testPin("not-the-daemon")}, ClientCert: &bob,
-		PinFix: "tdns-ncli config update bob --repin",
+		PinFix: "tdns-cli config update bob --repin",
 	})
-	if _, _, err := api.Post("/t-rw", nil); err == nil || !strings.Contains(err.Error(), "fix: tdns-ncli config update bob --repin") {
+	if _, _, err := api.Post("/t-rw", nil); err == nil || !strings.Contains(err.Error(), "fix: tdns-cli config update bob --repin") {
 		t.Errorf("wrong pin with PinFix: err = %v, want the fix named", err)
 	}
 

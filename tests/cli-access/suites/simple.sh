@@ -21,10 +21,10 @@ SASOCK=$(default_sock "$SA")
 SISOCK=$(default_sock "$SI")
 SGOOD=$SD/access.good    # the access file with root and the rig's clients
 
-# sroot ARGS: tdns-ncli as root with root's CLI config for this suite, which
+# sroot ARGS: tdns-cli as root with root's CLI config for this suite, which
 # config add fills in.
 sroot() { ncli_root s-root "$@"; }
-# On the CLI host: this suite's helper, and tdns-ncli as root there.
+# On the CLI host: this suite's helper, and tdns-cli as root there.
 cli_helper() { on_cli "sh $SRC/simple-cli.sh $*"; }
 ncli_cliroot() { on_cli "sh $SRC/ncli.sh $*"; }
 
@@ -254,7 +254,7 @@ suite_simple() {
 
 		o=$(out B20-ro-ping); ncli_remote s-ro auth ping > "$o" 2>&1
 		[ "$(rc_of "$o")" = 0 ] && grep -q 'pong (TLS, read-only, certificate ro-client) from tdns-auth' "$o"
-		judge B20a "tdns-ncli from the CLI host, read-only certificate: ping (TLS, read-only, certificate ro-client)" $? "$o"
+		judge B20a "tdns-cli from the CLI host, read-only certificate: ping (TLS, read-only, certificate ro-client)" $? "$o"
 		o=$(out B20-ro-bump); ncli_remote s-ro auth zone bump -z $ZONE > "$o" 2>&1
 		o2=$(out B20-ro-reload); ncli_remote s-ro auth config reload > "$o2" 2>&1
 		[ "$(rc_of "$o")" != 0 ] && grep -q 'needs read-write' "$o" && [ "$(rc_of "$o2")" != 0 ] && grep -q 'needs read-write' "$o2"
@@ -264,6 +264,11 @@ suite_simple() {
 		grep -q 'pong (TLS, read-write, certificate rw-client) from' "$o" && [ "$(grep -c '^RC=0$' "$o")" = 2 ] \
 			&& [ "$(rc_of "$o2")" != 0 ] && grep -q 'needs admin' "$o2"
 		judge B20c "read-write certificate: ping and zone bump work, config reload-tsig refused (needs admin)" $? "$o" "$o2"
+		# P7, from the pins suite: tdns-oldcli reads tdns-cli's CLI
+		# config, the same file and entry as B20c.
+		o=$(out P7-old); ncli_remote old s-rw auth ping > "$o" 2>&1
+		[ "$(rc_of "$o")" = 0 ] && grep -q 'pong (TLS, read-write, certificate rw-client) from' "$o"
+		judge P7 "tdns-oldcli with tdns-cli's CLI config: ping (TLS, read-write, certificate rw-client), as B20c" $? "$o"
 		cp -p "$SACC" "$RUNDIR/access-before-remote.yaml"
 		o=$(out B20-remote-edit)
 		{
@@ -292,7 +297,7 @@ suite_simple() {
 		judge R4a "an unknown certificate, a disabled one and none at all: 403" $? "$o" "$o2" "$o3"
 		o=$(out R4-ncli); { ncli_remote s-unknown auth ping; ncli_remote s-off auth ping; } > "$o" 2>&1
 		[ "$(grep -c '^RC=0$' "$o")" = 0 ] && [ "$(flat "$o" | grep -o 'not an enabled client' | wc -l)" -ge 2 ] && ! grep -q 'pongs:' "$o"
-		judge R4b "tdns-ncli with an unknown or a disabled certificate: refused, naming the pin" $? "$o"
+		judge R4b "tdns-cli with an unknown or a disabled certificate: refused, naming the pin" $? "$o"
 
 		# ---- the CLI verifies the daemon ----
 		o=$(out P1-badpin); m=$(log_mark auth); ncli_remote s-badpin auth ping > "$o" 2>&1
@@ -479,10 +484,10 @@ suite_simple() {
 
 	daemon_stop auth
 	daemon_start auth "$SA"
-	o=$(out S12-stop); sroot auth stop > "$o"
+	o=$(out S12-stop); sroot auth daemon stop > "$o"
 	sleep 3
-	[ -z "$(pids_of auth)" ]
-	judge S12 "root: stop over the socket stops the daemon" $? "$o"
+	[ "$(rc_of "$o")" = 0 ] && grep -q 'acknowledged stop command' "$o" && [ -z "$(pids_of auth)" ]
+	judge S12 "root: daemon stop over the socket stops the daemon (\"acknowledged\")" $? "$o"
 	o2=$(out S12b-gone); ls -l /var/run/tdns/ > "$o2" 2>&1
 	[ ! -e "$SASOCK" ]
 	judge S12b "...and the socket file is gone after it" $? "$o2"
