@@ -86,7 +86,7 @@ func TestAuthTreesHaveStatsNotifyReceived(t *testing.T) {
 	}
 }
 
-func checkWidth(t *testing.T, out string) {
+func checkNotifyWidth(t *testing.T, out string) {
 	t.Helper()
 	for _, l := range strings.Split(out, "\n") {
 		if len(l) > notifyReceivedWidth {
@@ -123,7 +123,7 @@ func TestFormatNotifyReceived(t *testing.T) {
 		},
 	}
 	out := formatNotifyReceived(rep)
-	checkWidth(t, out)
+	checkNotifyWidth(t, out)
 	lines := strings.Split(out, "\n")
 	if lines[0] != "2 zones have refused NOTIFYs (3 zones received any)" {
 		t.Errorf("verdict %q", lines[0])
@@ -171,7 +171,7 @@ func TestWriteNotifyZoneCutsLongDetailWords(t *testing.T) {
 			Detail: "unsigned, approved keys: [" + key + "]"},
 	}})
 	out := b.String()
-	checkWidth(t, out)
+	checkNotifyWidth(t, out)
 	if joined := strings.Join(strings.Fields(out), ""); !strings.Contains(joined, "["+key+"]") {
 		t.Errorf("the key is not all there:\n%s", out)
 	}
@@ -205,7 +205,7 @@ func TestFormatNotifyReceivedVerdicts(t *testing.T) {
 	if !strings.HasPrefix(out, "No refused NOTIFYs: 1 zone accepted all they received\n") {
 		t.Errorf("all accepted: %q", out)
 	}
-	checkWidth(t, out)
+	checkNotifyWidth(t, out)
 	one.Refused = []tdns.NotifyRefused{{Source: "198.51.100.7", Count: 1, First: since, Last: since, Reason: "acl"}}
 	out = formatNotifyReceived(tdns.NotifyReceivedReport{Since: since, Zones: []tdns.NotifyZoneRecord{one}})
 	if !strings.HasPrefix(out, "1 zone has refused NOTIFYs (1 zone received any)\n") {
