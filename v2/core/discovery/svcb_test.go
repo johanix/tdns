@@ -10,6 +10,7 @@ package discovery
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"slices"
 	"strings"
@@ -412,5 +413,109 @@ func TestShareKeepsTransportTotals(t *testing.T) {
 	}
 	if pct := d.res.Percent(); pct[0]+pct[1]+pct[2] > 1 {
 		t.Errorf("udp has %v%%, above its 1%%", pct[:3])
+	}
+}
+
+// Address counts whose least common multiple is large made the exact split
+// overflow a 32-bit int (CodeRabbit's case: udp:1,dot:20,doq:20,doh:20 at
+// 101, 97, 103 and 107 addresses). The shares now stay under MaxShareTotal,
+// every endpoint keeps one, and each transport keeps its part of the whole.
+func TestShareStaysUnderMaxShareTotal(t *testing.T) {
+	counts := []struct {
+		kind string
+		n    int
+	}{{KindUDP, 101}, {KindDoT, 97}, {KindDoQ, 103}, {KindDoH, 107}}
+	enc := map[string]uint8{KindDoT: 20, KindDoQ: 20, KindDoH: 20}
+	d := &run{res: &Result{Addrs: []net.IP{net.ParseIP("192.0.2.1")}}}
+	for i, c := range counts {
+		for j := range c.n {
+			d.res.Endpoints = append(d.res.Endpoints, Endpoint{Transport: c.kind,
+				IP: net.IPv4(10, byte(i), byte(j>>8), byte(j)), Weight: int(enc[c.kind])})
+		}
+	}
+	d.shareOOTS(svcbSignal{udp: 1, offered: 3})
+	pool := ootsShares(enc, 1)
+	var total, poolTotal int64
+	sum := map[string]int64{}
+	for _, e := range d.res.Endpoints {
+		if e.Share <= 0 {
+			t.Fatalf("endpoint %+v has no share", e)
+		}
+		sum[e.Transport] += int64(e.Share)
+		total += int64(e.Share)
+	}
+	for _, w := range pool {
+		poolTotal += int64(w)
+	}
+	if len(d.res.Endpoints) != 408 || total > MaxShareTotal || total > math.MaxInt32 {
+		t.Fatalf("%d endpoints, shares add up to %d, want 408 under %d",
+			len(d.res.Endpoints), total, MaxShareTotal)
+	}
+	for k, w := range pool {
+		got, want := float64(sum[k])/float64(total), float64(w)/float64(poolTotal)
+		if math.Abs(got-want) > 1e-5 {
+			t.Errorf("%s has %.6f of the whole, want %.6f", k, got, want)
+		}
+	}
+	pct := d.res.Percent()
+	udp := 0
+	for i, e := range d.res.Endpoints {
+		if e.Transport == KindUDP {
+			udp += pct[i]
+		}
+	}
+	if udp > 1 {
+		t.Errorf("udp has %d%%, above its 1%%", udp)
+	}
+}
+
+// Within the bound, the split is still exact; reducing the weights by their
+// common divisor keeps it so for address counts whose least common multiple
+// is far above what the unreduced weights would allow.
+func TestShareExactUnderTheBound(t *testing.T) {
+	d := &run{res: &Result{Addrs: []net.IP{net.ParseIP("192.0.2.1")}}}
+	for i, c := range []struct {
+		kind string
+		n    int
+	}{{KindDoT, 7}, {KindDoQ, 8}, {KindDoH, 9}} {
+		for j := range c.n {
+			d.res.Endpoints = append(d.res.Endpoints, Endpoint{Transport: c.kind,
+				IP: net.IPv4(10, byte(i), 0, byte(j)), Weight: 40})
+		}
+	}
+	d.shareOOTS(svcbSignal{udp: -1, offered: 3})
+	sum, each := map[string]int{}, map[string]int{}
+	for _, e := range d.res.Endpoints {
+		sum[e.Transport] += e.Share
+		if s, ok := each[e.Transport]; ok && s != e.Share {
+			t.Errorf("%s endpoints have shares %d and %d, want them equal",
+				e.Transport, s, e.Share)
+		}
+		each[e.Transport] = e.Share
+	}
+	if len(d.res.Endpoints) != 24 || sum[KindDoT] != sum[KindDoQ] || sum[KindDoQ] != sum[KindDoH] {
+		t.Errorf("transport totals %v, want them equal", sum)
+	}
+}
+
+// Percent counts in big integers, so large shares neither overflow the sum
+// nor the scaling.
+func TestPercentLargeShares(t *testing.T) {
+	for _, c := range []struct {
+		shares []int
+		want   []int
+	}{
+		{[]int{math.MaxInt, 1}, []int{100, 0}},
+		{[]int{math.MaxInt / 3, math.MaxInt / 3, math.MaxInt / 3}, []int{33, 33, 33}},
+		{[]int{math.MaxInt32, 1}, []int{100, 0}},
+		{[]int{MaxShareTotal, MaxShareTotal, MaxShareTotal}, []int{33, 33, 33}},
+	} {
+		r := &Result{}
+		for _, s := range c.shares {
+			r.Endpoints = append(r.Endpoints, Endpoint{Share: s})
+		}
+		if got := r.Percent(); !slices.Equal(got, c.want) {
+			t.Errorf("Percent of %v = %v, want %v", c.shares, got, c.want)
+		}
 	}
 }

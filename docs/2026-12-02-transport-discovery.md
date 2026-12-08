@@ -133,8 +133,14 @@ weight; udp has what is left of 100, capped so that its share is no more
 than its own weight; tcp is never drawn; with `encryptedOnly` (imr's
 privacy) only the encrypted transports are in it. A transport at several
 addresses splits its part evenly among them without changing its part of
-the whole: the weights are scaled by the least common multiple of the
-address counts, so nothing is rounded.
+the whole: the weights, reduced by their common divisor, are scaled by the
+least common multiple of the address counts, so nothing is rounded. The
+shares of a target add up to at most `MaxShareTotal` (2^20), so that they
+fit in an int on a 32-bit platform and a weighted draw over them stays
+small. Address counts whose multiple would pass that bound get each
+transport's part of it rounded down instead, which moves a part of the
+whole by a few millionths at most, and no endpoint gets less than 1.
+`Percent` counts in big integers.
 
 | Signal | udp | Encrypted |
 |--------|-----|-----------|

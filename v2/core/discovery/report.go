@@ -7,6 +7,7 @@ package discovery
 import (
 	"fmt"
 	"io"
+	"math/big"
 	"strings"
 )
 
@@ -59,18 +60,23 @@ func (r *Result) Warning() string {
 }
 
 // Percent is each endpoint's share of the target's queries, in percent and
-// rounded, in the order of Endpoints.
+// rounded, in the order of Endpoints. It counts in big integers: Share is a
+// plain field, and summing or scaling large shares would overflow an int.
 func (r *Result) Percent() []int {
-	total := 0
+	total := new(big.Int)
 	for _, e := range r.Endpoints {
-		total += e.Share
+		total.Add(total, big.NewInt(int64(e.Share)))
 	}
 	out := make([]int, len(r.Endpoints))
-	if total == 0 {
+	if total.Sign() <= 0 {
 		return out
 	}
+	half := new(big.Int).Rsh(total, 1)
+	hundred := big.NewInt(100)
 	for i, e := range r.Endpoints {
-		out[i] = (e.Share*100 + total/2) / total
+		v := big.NewInt(int64(e.Share))
+		v.Mul(v, hundred).Add(v, half).Quo(v, total)
+		out[i] = int(v.Int64())
 	}
 	return out
 }

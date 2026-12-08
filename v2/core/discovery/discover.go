@@ -137,7 +137,8 @@ type Endpoint struct {
 	// Weight is the oots weight, -1 for none.
 	Weight int
 	// Share is the endpoint's weight in the draw over the target's
-	// endpoints.
+	// endpoints. The shares of a target add up to no more than
+	// MaxShareTotal.
 	Share int
 	// Verdict is set for a resolver's endpoint, "" otherwise.
 	Verdict Verdict
@@ -742,15 +743,17 @@ func chooseAddrs(candidates, own []net.IP) []net.IP {
 	}
 }
 
+// MaxShareTotal bounds the sum of a target's endpoint shares, so that the
+// sum, and a weighted draw over it, fit in an int on a 32-bit platform too.
+const MaxShareTotal = 1 << 20
+
 // shareOOTS gives the endpoints of an auth-style signal their shares,
 // TransportPool's over the transports that have an endpoint here: one with
 // no address of the family asked for is left out, as if the signal did not
 // name it. A transport at several addresses shares its part among them
-// evenly, and keeps its part of the whole: each transport's weight is scaled
-// by the least common multiple of the address counts, so no share is
-// rounded. Endpoints with no share are dropped. With no encrypted transport in the
-// pool, udp has it all; if the signal offered some and none is usable, the
-// target stays with udp.
+// evenly, and keeps its part of the whole. Endpoints with no share are
+// dropped. With no encrypted transport in the pool, udp has it all; if the
+// signal offered some and none is usable, the target stays with udp.
 func (d *run) shareOOTS(sig svcbSignal) {
 	res := d.res
 	enc := map[string]uint8{}
@@ -777,28 +780,81 @@ func (d *run) shareOOTS(sig svcbSignal) {
 			n[KindUDP] = 1
 		}
 	}
-	scale := 1
+	res.Endpoints = splitShares(res.Endpoints, pool, n)
+}
+
+// splitShares gives each endpoint whose transport has a weight in pool its
+// share, and drops the others. n counts the endpoints of each transport.
+//
+// When it fits under MaxShareTotal, the split is exact: the weights, reduced
+// by their greatest common divisor, are scaled by the least common multiple
+// of the address counts, so no share is rounded. Otherwise each transport
+// gets its part of a budget just under MaxShareTotal, rounded down, which
+// moves its part of the whole by a few millionths at most, and splits it
+// over its addresses as evenly as whole numbers allow. No endpoint gets
+// less than 1; the budget leaves room for that. The arithmetic is in int64,
+// with every product below MaxShareTotal times a weight or an address
+// count, so nothing overflows.
+func splitShares(eps []Endpoint, pool map[string]int, n map[string]int) []Endpoint {
+	var g, sum int64
 	for t, w := range pool {
 		if w > 0 && n[t] > 0 {
-			scale = lcm(scale, n[t])
+			g = gcd(g, int64(w))
+		}
+	}
+	if g == 0 {
+		return nil
+	}
+	weight := map[string]int64{}
+	for t, w := range pool {
+		if w > 0 && n[t] > 0 {
+			weight[t] = int64(w) / g
+			sum += weight[t]
+		}
+	}
+	scale := int64(1)
+	for _, t := range sortedKinds(weight) {
+		// scale*sum stays at most MaxShareTotal, so scale*n[t] cannot
+		// overflow.
+		scale = scale / gcd(scale, int64(n[t])) * int64(n[t])
+		if scale*sum > MaxShareTotal {
+			scale = 0
+			break
+		}
+	}
+	budget := max(int64(MaxShareTotal-len(eps)), 1)
+	part := map[string]int64{} // a transport's total
+	for t, w := range weight {
+		if scale > 0 {
+			part[t] = w * scale
+		} else {
+			part[t] = w * budget / sum
 		}
 	}
 	var kept []Endpoint
-	for _, e := range res.Endpoints {
-		if w := pool[e.Transport]; w > 0 {
-			e.Share = w * (scale / n[e.Transport])
-			kept = append(kept, e)
+	seen := map[string]int64{}
+	for _, e := range eps {
+		t := e.Transport
+		if weight[t] == 0 {
+			continue
 		}
+		cnt := int64(n[t])
+		share := part[t] / cnt
+		if seen[t] < part[t]%cnt {
+			share++ // the remainder, one each, to the first addresses
+		}
+		seen[t]++
+		e.Share = int(max(share, 1))
+		kept = append(kept, e)
 	}
-	res.Endpoints = kept
+	return kept
 }
 
-func lcm(a, b int) int {
-	x, y := a, b
-	for y != 0 {
-		x, y = y, x%y
+func gcd(a, b int64) int64 {
+	for b != 0 {
+		a, b = b, a%b
 	}
-	return a / x * b
+	return a
 }
 
 // Usable returns the endpoints queries may go to: all of them, or with

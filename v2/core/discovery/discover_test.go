@@ -815,9 +815,10 @@ func TestResolverByNameUsesItsNameForTLSAndDoH(t *testing.T) {
 
 // In a resolver's signal reached through an alias, a "." target is the name
 // the record was read at (RFC 9460 section 2.5.2), and its addresses are
-// looked up; the TLS name stays the resolver's. An auth server's "." target
-// stays the server itself, as tdns-imr reads it
-// (TestDiscoverServerNameWithAlias).
+// looked up; the TLS name stays the resolver's. In an auth server's signal
+// reached through an alias, "." names the alias target's host, which is
+// also its TLS name (TestAliasDotNamesTheProviderHost,
+// TestDiscoverServerNameWithAlias).
 func TestResolverAliasDotTargetIsLookedUp(t *testing.T) {
 	o := "_dns.dns.example.test."
 	f := &fakeServer{ra: true, answers: map[string][]string{
