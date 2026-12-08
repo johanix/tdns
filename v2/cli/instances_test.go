@@ -224,6 +224,12 @@ func TestConfigPathFromArgs(t *testing.T) {
 		{[]string{"--config", "/tmp/a.yaml", "--config=/tmp/b.yaml"}, "/tmp/b.yaml"},
 		{[]string{"--config", "/tmp/a.yaml", "--", "--config", "/tmp/b.yaml"}, "/tmp/a.yaml"},
 		{[]string{"--config", "--", "--config=/tmp/b.yaml"}, "/tmp/b.yaml"}, // "--" is the value here
+		// An empty last value is the default file, as the root's
+		// cliConfigPath reads it, not "".
+		{[]string{"--config", "/tmp/a.yaml", "--config=", "auth2", "ping"}, "/etc/tdns/tdns-cli.yaml"},
+		{[]string{"--config=/tmp/a.yaml", "--config", "", "auth2"}, "/etc/tdns/tdns-cli.yaml"},
+		{[]string{"--config=", "--", "--config=/tmp/b.yaml"}, "/etc/tdns/tdns-cli.yaml"},
+		{[]string{"--config=", "--config", "/tmp/b.yaml"}, "/tmp/b.yaml"},
 	} {
 		if got := ConfigPathFromArgs(tc.args); got != tc.want {
 			t.Errorf("ConfigPathFromArgs(%v) = %q, want %q", tc.args, got, tc.want)

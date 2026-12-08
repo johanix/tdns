@@ -93,19 +93,27 @@ func RegisterInstanceRole(role string, newTree func(use, role string) *cobra.Com
 // the LAST one, "--config x" consumes x whatever it looks like, and nothing
 // after a bare "--" is a flag. Otherwise the early scan would wire the
 // instances of one file while the command loads another.
+//
+// And it agrees with the root's cliConfigPath on what an empty value means:
+// a last --config that is empty ("--config=" or --config "") is the
+// default file, not no file.
 func ConfigPathFromArgs(args []string) string {
-	path := DefaultCliConfigFile
+	path := ""
+scan:
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--":
-			return path
+			break scan
 		case strings.HasPrefix(a, "--config="):
 			path = strings.TrimPrefix(a, "--config=")
 		case a == "--config" && i+1 < len(args):
 			i++
 			path = args[i]
 		}
+	}
+	if path == "" {
+		return DefaultCliConfigFile
 	}
 	return path
 }
@@ -328,15 +336,15 @@ func checkInstanceEntries(root *cobra.Command, entries []ApiDetails, registry ma
 			v.Rename = renamedTo(e)
 			v.Why = fmt.Sprintf("apiservers entry %q: the old name of the %s entry -- entry ignored (rename it to %s)",
 				e.Name, v.Rename, v.Rename)
+		case notDriven(roleEntryOf(e, registry)):
+			// Not this tool's entry, a second one of the name too:
+			// nothing warns about it (clientEntries keeps the first).
+			v.Canonical, v.NotDriven = true, roleEntryOf(e, registry)
+			seen[e.Name] = true
 		case notInstance && seen[e.Name]:
 			v.Why = fmt.Sprintf("apiservers entry %q: an earlier apiservers entry has the same name -- entry ignored (choose another name)", e.Name)
 		case roleEntryOf(e, registry) != "":
-			v.Canonical = true
-			if role := roleEntryOf(e, registry); notDriven(role) {
-				v.NotDriven = role
-			} else {
-				v.RoleEntry = role
-			}
+			v.Canonical, v.RoleEntry = true, roleEntryOf(e, registry)
 			seen[e.Name] = true
 		case e.Role == "":
 			v.Canonical = true // no role: and no tree's entry

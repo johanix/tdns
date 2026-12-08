@@ -22,7 +22,8 @@ type RoleDaemon struct {
 	// DefaultConfig is the daemon's config file when no entry names one
 	// (config-file:): /etc/tdns/tdns-auth.yaml for auth. config add names
 	// a missing entry's fix after it, config list shows it as the default,
-	// and config check and the client commands read it.
+	// config check and the client commands read it, and detection takes
+	// it as the role's whatever it is called.
 	DefaultConfig string
 	// Words name the daemon in its config: whole words of service.name
 	// and of the file name, in lower case, trailing digits ignored. "auth"
@@ -54,7 +55,8 @@ var roleDaemonOrder []string
 // for each of its roles; tdns registers auth, agent, imr and scanner. A
 // later call for the same role replaces the earlier record (tdns-mp's
 // agent for tdns's), keeping the role's place in the order; detection then
-// refuses the replaced daemon by name (replacedWords).
+// refuses the replaced daemon by name (replacedWords), and a replaced imr
+// by its config's shape too (imrReplaced).
 //
 // A role the tool drives with no record is an error wherever its default
 // config or its words are needed: nothing falls back to another daemon's
@@ -85,6 +87,9 @@ func RegisterRoleDaemon(role string, d RoleDaemon) {
 				replacedWords[w] = replacedDaemon{role: role, name: daemonName(old.DefaultConfig)}
 			}
 		}
+		if role == "imr" && imrReplaced == nil && daemonName(d.DefaultConfig) != daemonName(old.DefaultConfig) {
+			imrReplaced = &replacedDaemon{role: role, name: daemonName(old.DefaultConfig)}
+		}
 	} else {
 		roleDaemonOrder = append(roleDaemonOrder, role)
 	}
@@ -105,6 +110,13 @@ type replacedDaemon struct{ role, name string }
 // An explicit --role is the operator's word, and replaces the detection
 // with its refusals (ReadDaemonApi).
 var replacedWords = map[string]replacedDaemon{}
+
+// imrReplaced is tdns-imr once a later record for imr replaced tdns's own
+// with another daemon's, else nil (replacedImr). A record that names the
+// same daemon (another default path for tdns-imr) does not set it. Kept
+// apart from replacedWords, which loses "imr" when the replacement keeps
+// that word, or when another role claims it.
+var imrReplaced *replacedDaemon
 
 // daemonName is a daemon as messages name it: the base name of its config
 // file without the extension (tdns-agent for /etc/tdns/tdns-agent.yaml).

@@ -653,7 +653,9 @@ func init() {
 - **The role's own entry.** `config add` names a daemon config after its role
   when it is the role's default config, or its file name less `tdns-` is one
   of the role's words: `tdns-mpsigner.yaml` becomes `signer`,
-  `tdns-mpsigner2.yaml` the instance `mpsigner2`.
+  `tdns-mpsigner2.yaml` the instance `mpsigner2`. It also takes a role's
+  default config as that role's daemon, whatever it is called, so the
+  advice's `config add <default>` needs no `--role`.
 - **Text.** Advice names `ToolName` and the default config of the role at
   hand, or of the tool's first role. Help, usage and role lists are built
   from `ToolName` and `ToolRoles` when the command is built.
@@ -662,7 +664,8 @@ func init() {
   (`RegisterOldEntryName`). A downstream CLI whose `agent` is another
   daemon cancels tdns's with `RegisterOldEntryName("tdns-agent", "")`.
 
-tdns-cli drives no tdns-mp daemon, so it still refuses one by name.
+tdns-cli drives no tdns-mp daemon, so it still refuses one by name. A tool
+that drives some of them refuses the others by name.
 
 ## Moving to this tdns-cli
 
