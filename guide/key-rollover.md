@@ -1062,11 +1062,11 @@ planned KSK alg roll).
   -- cache-flush invariants, parent-DS-RRset contract,
   equations E1-E13.
 - **Design background:** the rollover-overhaul plan at
-  `tdns/docs/2026-04-29-rollover-overhaul.md` documents
+  `tdns/docs/2026-04-29-DONE-rollover-overhaul.md` documents
   the state machine, failure model, and
   softfail/hardfail bookkeeping.
 - **NOTIFY-scheme push path:** the design at
-  `tdns/docs/2026-04-30-rollover-notify-scheme.md`
+  `tdns/docs/2026-04-30-DONE-rollover-notify-scheme.md`
   documents the parallel UPDATE+NOTIFY DS-push model
   and the `dsync-scheme-preference` knob.
 - **Multi-provider DNSSEC:** see the

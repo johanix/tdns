@@ -9,7 +9,7 @@ a signed DNS UPDATE (the agent sends the delegation records directly).
 This proxy is one of the three delegation-sync roles; for how it fits with
 the parent and self-syncing-child roles see
 [Special Features §1.6](special-features.md). For the design rationale see
-`../docs/2026-06-22-agent-dsync-proxy-for-clueless-primary-plan.md`.
+`../docs/2026-06-22-DONE-agent-dsync-proxy-for-clueless-primary-plan.md`.
 
 
 ## When to use this
