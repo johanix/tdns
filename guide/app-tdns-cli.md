@@ -16,8 +16,12 @@ The first command word names the daemon, by its entry in the CLI config
 
 - "**tdns-cli imr ...**": tdns-imr.
 
-- "**tdns-cli <instance> ...**": a further daemon of one of those types,
-  under a command word of its own (`tdns-cli auth2 zone list`). A
+- "**tdns-cli scanner ...**": tdns-scanner, whose daemon is built from
+  tdns-apps (`tdns-cli config add /etc/tdns/tdns-scanner.yaml`; see
+  [the scanner](multi-instance-cli.md#the-scanner-tdns-scanner)).
+
+- "**tdns-cli <instance> ...**": a further tdns-auth, tdns-agent or
+  tdns-imr, under a command word of its own (`tdns-cli auth2 zone list`). A
   tdns-signer is one: an auth instance named `signer` (see
   [tdns-signer](app-tdns-signer.md)). See
   [Driving several instances of one daemon](multi-instance-cli.md).

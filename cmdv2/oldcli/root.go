@@ -55,18 +55,31 @@ var rootCmd = &cobra.Command{
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
-	cli.AttachShowCmds(rootCmd)
+	prepareTree()
 	cobra.CheckErr(rootCmd.Execute())
 }
 
 // ExecuteContext adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main() with a context for signal handling.
 func ExecuteContext(ctx context.Context) {
+	prepareTree()
+	cobra.CheckErr(rootCmd.ExecuteContext(ctx))
+}
+
+// prepareTree completes the command tree before it runs. Execute and
+// ExecuteContext call it, and so does the test of the binary's tree.
+func prepareTree() {
 	// Attached here rather than from an init(): the command tree is wired up
 	// by init()s spread over several files in two packages, and show-cmds
 	// must not be attached until all of them have run.
 	cli.AttachShowCmds(rootCmd)
-	cobra.CheckErr(rootCmd.ExecuteContext(ctx))
+	// cobra adds its completion command during Execute, after the walk
+	// below: added here, it is in the tree the walk sees. Idempotent, so
+	// Execute adding it again is harmless.
+	rootCmd.InitDefaultCompletionCmd()
+	// Last, on the whole tree: an unknown subcommand is an error (exit 1),
+	// not the parent's help.
+	cli.RejectUnknownSubcommands(rootCmd)
 }
 
 // isRootKeysCommand returns true if cmd is the no-config "keys" subtree

@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	tdns "github.com/johanix/tdns/v2"
 )
 
@@ -644,7 +646,7 @@ func TestAddReusesAnEnrolledCertificate(t *testing.T) {
 	d.mu.Unlock()
 	before, _ := os.ReadFile(d.cli)
 	_, err = d.add(t, nil)
-	if err == nil || !strings.Contains(err.Error(), `access file as "johani",`+"\nbut disabled") ||
+	if err == nil || !strings.Contains(err.Error(), `access file, as`+"\n\"johani\", but disabled") ||
 		!strings.Contains(unwrapCommands(err.Error()), "auth client enable johani --daemon-config "+d.cfg) || d.commands() != "list" {
 		t.Fatalf("disabled: %v (asked %q), want the enable command and nothing sent", err, d.commands())
 	}
@@ -662,6 +664,93 @@ func TestAddReusesAnEnrolledCertificate(t *testing.T) {
 	}
 	if clients, _ := d.state(); len(clients) != 1 {
 		t.Errorf("clients %v, want johani alone", clients)
+	}
+}
+
+// A disabled certificate of a daemon whose role has no client commands in
+// the tool (tdns-cli's scanner): the refusal names no command that does not
+// exist, but the access file and the line to take out of it by hand, then
+// the command to run again. The command it would name is looked up in the
+// tool's tree.
+func TestAddDisabledWithoutClientCommands(t *testing.T) {
+	d := newAddDaemon(t, true)
+	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	d.clients["johani"] = pin
+	d.disabled = map[string]bool{"johani": true}
+	d.mu.Unlock()
+	before, _ := os.ReadFile(d.cli)
+	var asked [][]string
+	_, err = d.add(t, func(o *AddOptions) {
+		o.CommandExists = func(words ...string) bool { asked = append(asked, words); return false }
+	})
+	want := "your client certificate is in the daemon's access file, as\n" +
+		`"johani", but disabled; nothing was written.` + "\n" +
+		ToolName + " has no auth client commands. In the access file\n" +
+		"   /etc/tdns/tdns-auth-access.yaml\n" +
+		`take "disabled: true" out of the entry for "johani" (the daemon loads` + "\n" +
+		"the file again at its next request), then run this again:\n" +
+		"   " + cliFor(d.cli) + " config add --client-name tester " + d.cfg
+	if err == nil || unwrapCommands(err.Error()) != want || d.commands() != "list" {
+		t.Fatalf("disabled: %v (asked %q)\nwant:\n%s", err, d.commands(), want)
+	}
+	if len(asked) != 1 || strings.Join(asked[0], " ") != "auth client enable" {
+		t.Errorf("looked up %q, want auth client enable", asked)
+	}
+	checkWidth(t, "Error: "+err.Error())
+	d.unchanged(t, string(before))
+
+	// In tdns-cli's own tree: auth has its client commands, the scanner none.
+	root := &cobra.Command{Use: ToolName}
+	auth := &cobra.Command{Use: "auth"}
+	auth.AddCommand(NewClientCmd("auth"))
+	root.AddCommand(auth, &cobra.Command{Use: "scanner"})
+	if !hasCommandPath(root, "auth", "client", "enable") || hasCommandPath(root, "scanner", "client", "enable") {
+		t.Error("hasCommandPath: want auth client enable and no scanner client enable")
+	}
+}
+
+// config add and config update, as the commands run them, ask the tool's
+// own tree: the scanner has no client enable there, so a disabled
+// certificate's refusal names none, and a command word is taken.
+func TestConfigCommandsAskTheTree(t *testing.T) {
+	root := &cobra.Command{Use: ToolName}
+	auth := &cobra.Command{Use: "auth"}
+	auth.AddCommand(NewClientCmd("auth"))
+	cfg := NewCliConfigCmd()
+	root.AddCommand(auth, &cobra.Command{Use: "scanner"}, cfg)
+	add, _, err := root.Find([]string{"config", "add"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upd, _, err := root.Find([]string{"config", "update"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a AddOptions
+	a.fromCommand(add, []string{"/etc/tdns/tdns-scanner.yaml"})
+	var u UpdateOptions
+	u.fromCommand(upd, []string{"scanner"})
+	if a.DaemonConfig != "/etc/tdns/tdns-scanner.yaml" || u.Entry != "scanner" {
+		t.Errorf("add's daemon config %q, update's entry %q", a.DaemonConfig, u.Entry)
+	}
+	for what, f := range map[string]struct {
+		exists func(...string) bool
+		taken  func(string) bool
+	}{"add": {a.CommandExists, a.CommandWordTaken}, "update": {u.CommandExists, u.CommandWordTaken}} {
+		if f.exists == nil || f.taken == nil {
+			t.Errorf("%s: CommandExists or CommandWordTaken not set", what)
+			continue
+		}
+		if !f.exists("auth", "client", "enable") || f.exists("scanner", "client", "enable") {
+			t.Errorf("%s: want auth client enable and no scanner client enable", what)
+		}
+		if !f.taken("auth") || !f.taken("config") || f.taken("west") {
+			t.Errorf("%s: want auth and config taken, west free", what)
+		}
 	}
 }
 

@@ -333,12 +333,13 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 		return ambiguous("service.name", serviceName, nameAll)
 	}
 	fileMp := mp(fileWords)
-	switch {
-	case len(nameRoles) == 1:
-		fromName := nameRoles[0]
-		if d := replacedIn(nameWords); d != nil {
-			return drivenAndReplaced("service.name", serviceName, fromName, *d)
-		}
+	// The role service.name decides, as daemon start takes it too
+	// (roleLaunch, configRole): one decision, so the two cannot drift
+	// apart.
+	switch fromName := serviceNameRole(serviceName); {
+	case len(nameRoles) == 1 && replacedIn(nameWords) != nil:
+		return drivenAndReplaced("service.name", serviceName, nameRoles[0], *replacedIn(nameWords))
+	case fromName != "":
 		switch d := replacedIn(fileWords); {
 		case fileMp != "":
 			warning = fmt.Sprintf("service.name says %s but the file name suggests a tdns-mp daemon (%q); using %s", fromName, fileMp, fromName)
@@ -382,6 +383,27 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 	return "", "", fmt.Errorf(
 		"cannot tell which daemon %s is for (service.name %q, file name %q); use --role %s",
 		path, serviceName, filepath.Base(path), choice)
+}
+
+// serviceNameRole is the role detectDaemonRole files a daemon config under
+// by its service.name, its first evidence: the one role the tool drives
+// that the name's words name, when they name no other registered role, no
+// tdns-mp daemon the tool does not drive, and no replaced daemon. "" when
+// the service.name does not decide (detectDaemonRole then goes on to
+// other evidence, or refuses). detectDaemonRole takes its answer, after
+// its refusals by name, and roleLaunch takes detectDaemonRole's
+// (configRole): config add and daemon start make one decision on a
+// config named for another role's program.
+func serviceNameRole(serviceName string) string {
+	words := daemonWords(serviceName)
+	driven := toolRoles()
+	if mpWord(words, driven) != "" || replacedIn(words) != nil || len(rolesFromWords(words, roleDaemonOrder)) > 1 {
+		return ""
+	}
+	if roles := rolesFromWords(words, driven); len(roles) == 1 {
+		return roles[0]
+	}
+	return ""
 }
 
 // replacedImr is tdns-imr when a downstream record for imr replaced tdns's

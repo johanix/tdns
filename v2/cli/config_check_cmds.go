@@ -311,6 +311,8 @@ func appTypeForRole(role string) tdns.AppType {
 		return tdns.AppTypeAgent
 	case "imr":
 		return tdns.AppTypeImr
+	case "scanner":
+		return tdns.AppTypeScanner
 	default:
 		return tdns.AppTypeAuth
 	}

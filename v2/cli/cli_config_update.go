@@ -49,13 +49,7 @@ included, stays as it is.`,
 		// message would name neither the entries nor a command to run.
 		Args: cobra.ArbitraryArgs,
 		Run: func(cmd *cobra.Command, args []string) {
-			o.Ctx, o.CliConfig = cmd.Context(), cliConfigPath(cmd)
-			root := cmd.Root()
-			o.CommandWordTaken = func(n string) bool { return findChild(root, n) != nil }
-			o.Args = args
-			if len(args) == 1 {
-				o.Entry = args[0]
-			}
+			o.fromCommand(cmd, args)
 			res, err := UpdateEntry(o)
 			if err != nil {
 				fatalf("%v", err)
@@ -130,6 +124,21 @@ type UpdateOptions struct {
 	// CommandWordTaken reports whether a name is already a command of the
 	// CLI (as for config add): --rename refuses one, which wiring would.
 	CommandWordTaken func(name string) bool
+	// CommandExists reports whether the CLI has a command (as for config
+	// add). Optional; without it every command is taken to exist.
+	CommandExists func(words ...string) bool
+}
+
+// fromCommand fills in what config update takes from its command line,
+// cmd and args (the entry), and the questions it asks the tool's command
+// tree (treeLookups).
+func (o *UpdateOptions) fromCommand(cmd *cobra.Command, args []string) {
+	o.Ctx, o.CliConfig = cmd.Context(), cliConfigPath(cmd)
+	o.CommandWordTaken, o.CommandExists = treeLookups(cmd.Root())
+	o.Args = args
+	if len(args) == 1 {
+		o.Entry = args[0]
+	}
 }
 
 // UpdateResult describes what UpdateEntry did.
@@ -304,7 +313,7 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	case o.DryRun:
 		res.Steps = []string{"check one request over TCP to " + up.BaseURL + " with these pins"}
 	case o.Cert:
-		if err := enrol(sock, o.CliConfig, cc, client, cmd, retryUpdate(o, client), &up, &res.Steps, list, info); err != nil {
+		if err := enrol(sock, o.CliConfig, cc, client, cmd, retryUpdate(o, client), &up, &res.Steps, list, info, o.CommandExists); err != nil {
 			return nil, err
 		}
 	default:
@@ -393,6 +402,15 @@ func checkRename(o UpdateOptions, existing []ApiDetails, e ApiDetails) error {
 	}
 	if other := roleEntryOf(ApiDetails{Name: n}, builtinRoles()); other != "" && other != role {
 		return fmt.Errorf("--rename %q: that is the %s entry's name, and this entry is\n%s; nothing was written", n, other, roleOrUnknown(role))
+	}
+	// Any other name makes the entry an instance, and a role with no
+	// instance trees (the scanner, in tdns-cli) has no command for one:
+	// the renamed entry would be no command's, and its role's commands
+	// would find no entry. Its entry keeps the role's name.
+	if _, ok := knownInstanceRoles[role]; role != "" && !ok && n != roleEntryName(role) {
+		return errors.New(textAfter("Error: ", fmt.Sprintf(
+			"--rename %q: %s has no command tree for a %s entry of another name (it has one for: %s), so no command would reach it. The %s entry keeps its name, %s; nothing was written",
+			n, ToolName, role, knownRoleList(), role, roleEntryName(role))))
 	}
 	if role == "" && roleEntryOf(ApiDetails{Name: n}, builtinRoles()) == "" {
 		return fmt.Errorf("entry %q has no role:, so it cannot become an instance;\nadd role: to it first; nothing was written", e.Name)

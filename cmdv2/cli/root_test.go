@@ -124,3 +124,50 @@ func writeTestCert(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 }
+
+// An unknown subcommand under a parent with no Run exits 1 with an error
+// and no usage screen, and the parent alone, or with help, prints its help
+// and exits 0, before the CLI config is read (--config names a file that
+// does not exist): the binary's tree, as Execute prepares it
+// (prepareTree), run in a child process.
+func TestUnknownSubcommandExitsOne(t *testing.T) {
+	if env := os.Getenv("UNKNOWN_TEST_ARGS"); env != "" {
+		args := strings.Split(env, "\x1f")
+		prepareTree(args)
+		rootCmd.SetArgs(args)
+		if err := rootCmd.Execute(); err != nil {
+			os.Stderr.WriteString("Error: " + err.Error() + "\n") // as cobra.CheckErr
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	missing := filepath.Join(t.TempDir(), "no-such-cli-config.yaml")
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"auth", "nosuch"}, 1, "Error: unknown command \"nosuch\" for \"tdns-cli auth\""},
+		{[]string{"auth", "zone", "nosuch"}, 1, "Error: unknown command \"nosuch\" for \"tdns-cli auth zone\""},
+		{[]string{"auth"}, 0, "Available Commands:"},
+		{[]string{"auth", "zone"}, 0, "Available Commands:"},
+		{[]string{"auth", "help"}, 0, "Available Commands:"},
+		{[]string{"auth", "help", "zone"}, 0, "tdns-cli auth zone [command]"},
+	} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestUnknownSubcommandExitsOne$")
+		cmd.Env = append(os.Environ(), "UNKNOWN_TEST_ARGS="+strings.Join(append([]string{"--config", missing}, tc.args...), "\x1f"))
+		out, err := cmd.CombinedOutput()
+		code := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if code != tc.code || !strings.Contains(string(out), tc.want) {
+			t.Errorf("%s: exit %d, output:\n%s\nwant exit %d and %q", strings.Join(tc.args, " "), code, out, tc.code, tc.want)
+		}
+		if tc.code != 0 && (strings.Contains(string(out), "Usage:") || strings.Count(string(out), "Error:") != 1) {
+			t.Errorf("%s: output:\n%s\nwant one error line and no usage screen", strings.Join(tc.args, " "), out)
+		}
+	}
+}

@@ -123,12 +123,7 @@ update" changes it. The CLI config is created, mode 0600, if it does not
 exist.`,
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
-			o.Ctx = cmd.Context()
-			o.DaemonConfig = args[0]
-			o.CliConfig = cliConfigPath(cmd)
-			root := cmd.Root()
-			o.CommandWordTaken = func(n string) bool { return findChild(root, n) != nil }
-
+			o.fromCommand(cmd, args)
 			res, err := AddDaemonConfig(o)
 			if err != nil {
 				fatalf("%v", err)
@@ -167,6 +162,40 @@ type AddOptions struct {
 	// CommandWordTaken reports whether a name is already a command of the CLI.
 	// Optional; without it only the names in the config and the registry count.
 	CommandWordTaken func(name string) bool
+	// CommandExists reports whether the CLI has the command words name
+	// ("scanner", "client", "enable"), for a refusal that would print it.
+	// Optional; without it every such command is taken to exist.
+	CommandExists func(words ...string) bool
+}
+
+// fromCommand fills in what config add takes from its command line, cmd
+// and args (the daemon config), and the questions it asks the tool's
+// command tree (treeLookups).
+func (o *AddOptions) fromCommand(cmd *cobra.Command, args []string) {
+	o.Ctx = cmd.Context()
+	o.DaemonConfig = args[0]
+	o.CliConfig = cliConfigPath(cmd)
+	o.CommandWordTaken, o.CommandExists = treeLookups(cmd.Root())
+}
+
+// treeLookups are the questions config add and update ask the command
+// tree under root: whether a name is a command word (CommandWordTaken),
+// and whether a command exists (CommandExists).
+func treeLookups(root *cobra.Command) (taken func(string) bool, exists func(...string) bool) {
+	return func(n string) bool { return findChild(root, n) != nil },
+		func(words ...string) bool { return hasCommandPath(root, words...) }
+}
+
+// hasCommandPath says whether root has the command the words name, each a
+// subcommand (by name or alias) of the one before.
+func hasCommandPath(root *cobra.Command, words ...string) bool {
+	c := root
+	for _, w := range words {
+		if c = findChild(c, w); c == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // AddResult describes what AddDaemonConfig did.
@@ -344,7 +373,7 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	case o.DryRun && cert:
 		res.Steps = enrolPlan(cc, client, tcpURL, list.Clients)
 	case cert:
-		if err := enrol(sock, o.CliConfig, cc, client, "config add", retryAdd(o, client), &entry, &res.Steps, list, info); err != nil {
+		if err := enrol(sock, o.CliConfig, cc, client, "config add", retryAdd(o, client), &entry, &res.Steps, list, info, o.CommandExists); err != nil {
 			return nil, err
 		}
 		enrolled = true
@@ -444,8 +473,23 @@ func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []
 	}
 	asInstance := func(name string) error {
 		if _, ok := knownInstanceRoles[role]; !ok {
-			return fmt.Errorf("a %s entry already exists, and %s has no command tree for a second %s instance yet (it has one for: %s)",
-				roleName, ToolName, role, knownRoleList())
+			// A role with no instance trees: the scanner, in tdns-cli.
+			// Printed after "Error: " (config add): wrapped at 72.
+			// With no entry of the role's yet, only --name gets here
+			// (a name of the file's is the role's entry). One under
+			// its old name holds it: rename that first, as --name
+			// scanner and no --name are told.
+			switch {
+			case !used[roleName] && oldHolder != "":
+				return oldNameRefusal()
+			case !used[roleName]:
+				return errors.New(textAfter("Error: ", fmt.Sprintf(
+					"--name %s: the %s's one entry is named %s and takes no other name, as %s has no command tree for %s instances (it has them for: %s). Drop --name, or use --name %s.",
+					name, role, roleName, ToolName, role, knownRoleList(), roleName)))
+			}
+			return errors.New(textAfter("Error: ", fmt.Sprintf(
+				"a %s entry already exists, and %s has no command tree for a second %s instance yet (it has one for: %s)",
+				roleName, ToolName, role, knownRoleList())))
 		}
 		entry.Name, entry.Role = name, role
 		return nil
@@ -799,8 +843,9 @@ func retryAdd(o AddOptions, client string) string {
 // over TCP with it and the server pins. A refusal or a failed request stops
 // cmd before anything is written. The pin stays enrolled after a failed
 // request; the next run reuses it. info is the daemon, for the command that
-// enables a disabled client; cfg is the CLI config the printed commands name.
-func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retry string, entry *ApiDetails, steps *[]string, list tdns.AccessResponse, info *DaemonApi) error {
+// enables a disabled client (when exists, nil or not, says the CLI has it:
+// disabledClient); cfg is the CLI config the printed commands name.
+func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retry string, entry *ApiDetails, steps *[]string, list tdns.AccessResponse, info *DaemonApi, exists func(...string) bool) error {
 	certPath, keyPath := clientCertPaths(cc)
 	// A daemon that cannot write its access file cannot enrol a pin: say
 	// so before a pair is made for it, unless the pair is in already.
@@ -820,9 +865,7 @@ func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retr
 	}
 	if c := enrolledAs(list.Clients, pin); c != nil {
 		if c.Disabled {
-			enable := cliFor(cfg) + " " + info.Role + " client enable " + shellQuote(c.Name) + " --daemon-config " + shellQuote(info.ConfigFile)
-			return fmt.Errorf("your client certificate is in the daemon's access file as %q,\nbut disabled; nothing was written. Enable it, then run this again:\n%s\n%s",
-				c.Name, commandLines(enable, 3), commandLines(retry, 3))
+			return disabledClient(cfg, c.Name, info, list.File, retry, exists)
 		}
 		*steps = append(*steps, "Your client certificate is enrolled already, as "+c.Name+" ("+c.Role+")")
 		ok, err := tcpCheck(*entry, cc)
@@ -857,6 +900,28 @@ func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retr
 	}
 	*steps = append(*steps, ok)
 	return nil
+}
+
+// disabledClient is enrol's refusal when the daemon's access file (file)
+// has the operator's certificate as name, but disabled: the command that
+// enables it, then retry. A tool with no client commands for the daemon's
+// role (exists says so; nil means it has them), tdns-cli's scanner, says
+// instead to take "disabled: true" out of the access file by hand: the
+// daemon loads the file again at its next request, this command's
+// included.
+func disabledClient(cfg, name string, info *DaemonApi, file, retry string, exists func(...string) bool) error {
+	lead := fmt.Sprintf("your client certificate is in the daemon's access file, as\n%q, but disabled; nothing was written.", name)
+	if exists == nil || exists(info.Role, "client", "enable") {
+		enable := cliFor(cfg) + " " + info.Role + " client enable " + shellQuote(name) + " --daemon-config " + shellQuote(info.ConfigFile)
+		return fmt.Errorf("%s\nEnable it, then run this again:\n%s\n%s", lead, commandLines(enable, 3), commandLines(retry, 3))
+	}
+	if file == "" {
+		file = "<the daemon's access file>"
+	}
+	edit := fmt.Sprintf(`take "disabled: true" out of the entry for %q (the daemon loads the file again at its next request), then run this again:`, name)
+	return fmt.Errorf("%s\n%s\n   %s\n%s\n%s", lead,
+		strings.Join(wrapText(fmt.Sprintf("%s has no %s client commands. In the access file", ToolName, info.Role), 72), "\n"),
+		file, strings.Join(wrapText(edit, 72), "\n"), commandLines(retry, 3))
 }
 
 // pairEnrolled says whether the client certificate at certPath is an

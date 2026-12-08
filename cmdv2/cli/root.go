@@ -74,8 +74,9 @@ var rootCmd = &cobra.Command{
 // that need no config at all -- util keys generate, gen-docs, the cert subtree
 // -- must keep working with no config file present, and at this point we do
 // not yet know which command was typed. The authoritative config load, with
-// real error reporting, still happens in PersistentPreRun.
-func wireInstances() {
+// real error reporting, still happens in PersistentPreRun. args are the
+// command-line arguments, without the program name.
+func wireInstances(args []string) {
 	// cobra adds "help" and "completion" lazily, during Execute -- i.e. after
 	// this runs. Force them in first so the collision check below can see
 	// them: an instance named "help" would otherwise be accepted here and
@@ -84,12 +85,12 @@ func wireInstances() {
 	rootCmd.InitDefaultHelpCmd()
 	rootCmd.InitDefaultCompletionCmd()
 
-	cfgPath := cli.ConfigPathFromArgs(os.Args[1:])
+	cfgPath := cli.ConfigPathFromArgs(args)
 	warnings := cli.WireInstanceTrees(rootCmd, cli.EarlyApiServers(cfgPath))
 	// The CLI config commands (config add|update|list|check) report on the
 	// entries themselves, each problem once: the wiring's warnings would say
 	// it twice.
-	if c, _, err := rootCmd.Find(os.Args[1:]); err == nil && cli.IsCliConfigCmd(c) {
+	if c, _, err := rootCmd.Find(args); err == nil && cli.IsCliConfigCmd(c) {
 		return
 	}
 	for _, w := range warnings {
@@ -100,23 +101,32 @@ func wireInstances() {
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
-	wireInstances()
-	cli.AttachShowCmds(rootCmd)
+	prepareTree(os.Args[1:])
 	cobra.CheckErr(rootCmd.Execute())
 }
 
 // ExecuteContext adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main() with a context for signal handling.
 func ExecuteContext(ctx context.Context) {
+	prepareTree(os.Args[1:])
+	cobra.CheckErr(rootCmd.ExecuteContext(ctx))
+}
+
+// prepareTree completes the command tree before it runs, for the
+// command-line arguments args (without the program name). Execute and
+// ExecuteContext call it, and so does the test of the binary's tree.
+func prepareTree(args []string) {
 	// Instance trees first, so show-cmds (attached below) sees them: it
 	// introspects the in-memory command tree, and a tree wired afterwards
 	// would be missing from its output.
-	wireInstances()
+	wireInstances(args)
 	// Attached here rather than from an init(): the command tree is wired up
 	// by init()s spread over several files in two packages, and show-cmds
 	// must not be attached until all of them have run.
 	cli.AttachShowCmds(rootCmd)
-	cobra.CheckErr(rootCmd.ExecuteContext(ctx))
+	// Last, on the whole tree: an unknown subcommand is an error (exit 1),
+	// not the parent's help.
+	cli.RejectUnknownSubcommands(rootCmd)
 }
 
 // isRootKeysCommand returns true if cmd is the no-config "keys" subtree

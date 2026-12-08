@@ -46,6 +46,9 @@ func TestRolePlumbing(t *testing.T) {
 		{"auth", tdns.DefaultAuthCfgFile, tdns.AppTypeAuth, true},
 		{"agent", tdns.DefaultAgentCfgFile, tdns.AppTypeAgent, false},
 		{"imr", tdns.DefaultImrCfgFile, tdns.AppTypeImr, false},
+		// tdns-scanner (built in tdns-apps): its config is checked as a
+		// scanner's, not as a tdns-auth's, and it serves no /config/paths.
+		{"scanner", tdns.DefaultScannerCfgFile, tdns.AppTypeScanner, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.role, func(t *testing.T) {
