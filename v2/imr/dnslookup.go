@@ -2141,7 +2141,8 @@ func parseOwnerName(owner string) (baseName string, isOOTSOwner bool, originalOw
 // is installed (installSVCBSignal). alias records that the set held an
 // AliasMode record, and then the whole set is ignored: RFC 9460 section
 // 2.4.1 has a client ignore the ServiceMode records of an RRset that holds an
-// AliasMode one.
+// AliasMode one. A set that holds a malformed record has no alias: the
+// RRset is rejected whole (section 2.2).
 //
 // owner and rrs are the RRset as received, which an in-place validation and
 // the reader need. via and path are where the set arrived and the validation
@@ -2151,6 +2152,8 @@ func parseOwnerName(owner string) (baseName string, isOOTSOwner bool, originalOw
 // set is the one it ends at (forServer).
 type svcbSignalSet struct {
 	alias     bool
+	aliasSeen bool // the set holds an AliasMode record
+	malformed bool // the set holds a malformed record (svcbMalformed)
 	owner     string
 	rrs       []dns.RR
 	via       string
@@ -2180,9 +2183,15 @@ func (set *svcbSignalSet) add(rr *dns.SVCB) {
 		set.owner = dns.Fqdn(rr.Hdr.Name)
 	}
 	set.rrs = append(set.rrs, rr)
-	if rr.Priority == 0 {
-		set.alias = true
+	switch {
+	case rr.Priority == 0:
+		set.aliasSeen = true
+	case svcbMalformed([]dns.RR{rr}):
+		set.malformed = true
 	}
+	// RFC 9460 section 2.2: a malformed record rejects the RRset, its
+	// AliasMode record included; the reader then gives no signal.
+	set.alias = set.aliasSeen && !set.malformed
 }
 
 // svcbUsable reports whether rr is about the nameserver itself: rr is in

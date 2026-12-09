@@ -12,6 +12,7 @@ import (
 
 	"github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/core/discovery"
 	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
@@ -35,6 +36,9 @@ const maxSignalAliasDepth = 3
 // hold more, the lowest target is taken, so that the path does not depend on
 // the order the records arrived in.
 func aliasTargetOf(rrs []dns.RR) string {
+	if svcbMalformed(rrs) {
+		return ""
+	}
 	target := ""
 	for _, rr := range rrs {
 		svcb, ok := rr.(*dns.SVCB)
@@ -138,8 +142,29 @@ func (set *svcbSignalSet) decideLookupPath(vstate cache.ValidationState) {
 	}
 }
 
-// hasAliasMode reports whether rrs holds an AliasMode record.
+// svcbMalformed reports whether the SVCB records in rrs hold a malformed
+// record (discovery.SVCBSet.Malformed): RFC 9460 section 2.2 has a client
+// reject the entire RRset then, an AliasMode record in it included, so it
+// leads nowhere and gives no signal.
+func svcbMalformed(rrs []dns.RR) bool {
+	for _, rr := range rrs {
+		svcb, ok := rr.(*dns.SVCB)
+		if !ok || svcb.Priority == 0 {
+			continue
+		}
+		if len(discovery.ReadSVCB(svcb.Hdr.Name, []dns.RR{svcb}, nil, discovery.SignalKey).Malformed) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// hasAliasMode reports whether rrs holds an AliasMode record, in an RRset
+// that is not malformed (svcbMalformed).
 func hasAliasMode(rrs []dns.RR) bool {
+	if svcbMalformed(rrs) {
+		return false
+	}
 	for _, rr := range rrs {
 		if svcb, ok := rr.(*dns.SVCB); ok && svcb.Priority == 0 {
 			return true

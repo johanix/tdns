@@ -149,3 +149,30 @@ func TestDoHClientFor(t *testing.T) {
 		t.Error("a client that is not a *core.DNSClient was replaced")
 	}
 }
+
+// A malformed record (a mandatory list naming mandatory itself) rejects its
+// whole RRset, as RFC 9460 section 2.2 has it: no signal from the valid
+// record beside it, and no alias followed from an AliasMode record beside
+// it.
+func TestMalformedRecordRejectsTheRRset(t *testing.T) {
+	bad := &dns.SVCB{Hdr: dns.RR_Header{Name: pathOwner, Rrtype: dns.TypeSVCB, Class: dns.ClassINET, Ttl: 300},
+		Priority: 2, Target: ".", Value: []dns.SVCBKeyValue{
+			&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_MANDATORY}},
+			&dns.SVCBOots{Oots: []dns.SVCBOotsEntry{{Proto: "doq", Weight: 20}}}}}
+	set := &svcbSignalSet{}
+	set.add(mustRR(t, pathOwner+` 300 IN SVCB 1 . oots="dot:30"`).(*dns.SVCB))
+	set.add(bad)
+	set.via = cache.SignalViaLookup
+	set.path = []cache.SignalHop{{Owner: pathOwner, State: cache.ValidationStateSecure}}
+	server := cache.NewAuthServer(pathNS)
+	if res := newTestImr(t).installSVCBSignal(server, set, notConfigured); res.installed {
+		t.Errorf("a signal was installed from a malformed RRset: %v", server.GetTransportWeights())
+	}
+
+	set = &svcbSignalSet{}
+	set.add(mustRR(t, pathOwner+` 300 IN SVCB 0 alias.example.`).(*dns.SVCB))
+	set.add(bad)
+	if set.alias || aliasTargetOf(set.rrs) != "" || hasAliasMode(set.rrs) {
+		t.Errorf("an alias beside a malformed record would be followed: alias %v, target %q", set.alias, aliasTargetOf(set.rrs))
+	}
+}
