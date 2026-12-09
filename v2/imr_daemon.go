@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -367,7 +368,7 @@ func (imr *Imr) StartImrEngineListeners(ctx context.Context, conf *Config) error
 		}
 
 		if CaseFoldContains(conf.Listeners.Transports, "doh") {
-			bound, err := dnsDoHEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoH), conf.Listeners.DoHPath, certFile, keyFile, handlers.doh)
+			bound, boundH3, err := dnsDoHEngine(ctx, conf, addresses, portStrings(conf.Listeners.Ports.DoH), conf.Listeners.DoHPath, certFile, keyFile, handlers.doh)
 			if err != nil {
 				lgResolver.Error("failed to setup DoH server", "err", err)
 			}
@@ -375,7 +376,7 @@ func (imr *Imr) StartImrEngineListeners(ctx context.Context, conf *Config) error
 			if path == "" {
 				path = DefaultDoHPath
 			}
-			ddr = appendDDRListeners(ddr, core.TransportDoH, bound, path)
+			ddr = appendDoHDDRListeners(ddr, bound, boundH3, path)
 		} else {
 			lgResolver.Info("not serving on transport DoH")
 		}
@@ -398,6 +399,16 @@ func (imr *Imr) StartImrEngineListeners(ctx context.Context, conf *Config) error
 func appendDDRListeners(ls []imrcore.DDRListener, t core.Transport, addrs []netip.AddrPort, path string) []imrcore.DDRListener {
 	for _, a := range addrs {
 		ls = append(ls, imrcore.DDRListener{Transport: t, Addr: a, DoHPath: path})
+	}
+	return ls
+}
+
+// appendDoHDDRListeners appends the DoH listeners bound at addrs, on path,
+// each marked as serving HTTP/3 too when it is among h3.
+func appendDoHDDRListeners(ls []imrcore.DDRListener, addrs, h3 []netip.AddrPort, path string) []imrcore.DDRListener {
+	for _, a := range addrs {
+		ls = append(ls, imrcore.DDRListener{Transport: core.TransportDoH, Addr: a, DoHPath: path,
+			H3: slices.Contains(h3, a)})
 	}
 	return ls
 }

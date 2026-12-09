@@ -1,0 +1,82 @@
+/*
+ * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
+ */
+
+package tdns
+
+import (
+	"fmt"
+	"net"
+	"slices"
+	"strconv"
+)
+
+// HTTP/3 for the DoH listeners, per port: listeners.ports.doh-h3 lists the
+// DoH ports that also answer HTTP/3 on UDP at the same port number, with the
+// same path and certificate (the DoH design of 2026-12-09, section 6; Q6,
+// decided 2026-12-09: per port). Only those ports announce h3, by Alt-Svc on
+// their HTTP/2 responses and in the DoH record of tdns-imr's DDR answer and
+// of tdns-auth's transport signal: once a browser has seen h3 announced it
+// tries HTTP/3 first, so h3 goes only on ports where UDP gets through.
+
+// dohPorts are the ports the DoH listeners use: listeners.ports.doh, or 443.
+func (l ListenersConf) dohPorts() []uint16 {
+	if len(l.Ports.DoH) == 0 {
+		return []uint16{443}
+	}
+	return l.Ports.DoH
+}
+
+// doqPorts are the ports the DoQ listeners use: listeners.ports.doq, or 853.
+func (l ListenersConf) doqPorts() []uint16 {
+	if len(l.Ports.DoQ) == 0 {
+		return []uint16{853}
+	}
+	return l.Ports.DoQ
+}
+
+// dohH3On says whether the DoH listeners serve HTTP/3 at port: it is a DoH
+// port, and listed in listeners.ports.doh-h3.
+func (l ListenersConf) dohH3On(port uint16) bool {
+	return slices.Contains(l.Ports.DoHH3, port) && slices.Contains(l.dohPorts(), port)
+}
+
+// dohH3Ports are the ports among ports, as the DoH engine takes them, that
+// serve HTTP/3 too (listeners.ports.doh-h3).
+func dohH3Ports(conf *Config, ports []string) map[string]bool {
+	out := map[string]bool{}
+	if conf == nil {
+		return out
+	}
+	for _, p := range ports {
+		if n, err := strconv.ParseUint(p, 10, 16); err == nil && slices.Contains(conf.Listeners.Ports.DoHH3, uint16(n)) {
+			out[p] = true
+		}
+	}
+	return out
+}
+
+// validateDoHH3 refuses listeners.ports.doh-h3 when a port in it is not a
+// DoH port, and, with DoH served, when its UDP socket would clash with
+// another listener's: DoQ at the same port, or Do53 at an address's port.
+// Each listener binds every one of listeners.addresses, so a shared port
+// number is a shared socket.
+func validateDoHH3(l ListenersConf) error {
+	for _, p := range l.Ports.DoHH3 {
+		if !slices.Contains(l.dohPorts(), p) {
+			return fmt.Errorf("listeners.ports.doh-h3: port %d is not a DoH port; add it to listeners.ports.doh (DoH ports now: %v)", p, l.dohPorts())
+		}
+		if !CaseFoldContains(l.Transports, "doh") {
+			continue
+		}
+		if CaseFoldContains(l.Transports, "doq") && slices.Contains(l.doqPorts(), p) {
+			return fmt.Errorf("listeners.ports.doh-h3: DoH over HTTP/3 and DoQ both want UDP port %d; give one of them another port", p)
+		}
+		for _, a := range l.Addresses {
+			if _, ps, err := net.SplitHostPort(a); err == nil && ps == strconv.Itoa(int(p)) {
+				return fmt.Errorf("listeners.ports.doh-h3: DoH over HTTP/3 and Do53 at %s both want UDP port %d; give one of them another port", a, p)
+			}
+		}
+	}
+	return nil
+}

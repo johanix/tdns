@@ -22,13 +22,20 @@ listeners:
    transports:          [ do53 ]
 
    # Ports for the encrypted transports default to dot 853, doh 443, doq 853.
+   # doh-h3 lists the DoH ports that also answer HTTP/3 on UDP at the same
+   # port number: the DDR answer lists h3 beside h2 for them, and their
+   # HTTP/2 responses carry Alt-Svc. Browsers that see h3 try it first, so
+   # list only ports where UDP gets through. Each must be a doh port, and
+   # not one DoQ or Do53 uses. None by default.
    # ports:
    #    dot: [ 853 ]
    #    doh: [ 443 ]
    #    doq: [ 853 ]
+   #    doh-h3: [ 443 ]
    # The one HTTP path DoH answers on; every other path is 404. Default
-   # /dns-query. Nothing advertises the path, so clients need the full URI
-   # template, e.g. https://resolver.example/dns-query{?dns}.
+   # /dns-query. The DDR answer (_dns.resolver.arpa) advertises it as the
+   # dohpath; other clients need the full URI template, e.g.
+   # https://resolver.example/dns-query{?dns}.
    # doh-path:            /dns-query
    # The certificate of the DoT, DoH and DoQ listeners. For a client to
    # verify the endpoints it discovers through _dns.resolver.arpa
