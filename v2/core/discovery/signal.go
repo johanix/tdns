@@ -6,9 +6,10 @@ package discovery
 
 /*
  * The transport signal reader: a server's _dns SVCB RRset read as the
- * transports it offers, with their weights and one endpoint each. tdns-imr,
- * dog and tdns-traffic all read signals through it, so they cannot drift
- * apart. The rules are R1 to R10 of the DoH design (2026-12-09):
+ * transports it offers, with their weights and one endpoint each. dog and
+ * tdns-traffic read signals through it, and tdns-imr is to move onto it, so
+ * that they cannot drift apart. The rules are R1 to R10 of the DoH design
+ * (2026-12-09):
  *
  *   - oots names the transports and their weights; in a record with oots,
  *     alpn never adds a transport and never removes one (R1).
@@ -67,11 +68,11 @@ const DefaultDoHPath = "/dns-query"
 // a record that makes it mandatory is still usable.
 const TLSAKey dns.SVCBKey = 65281
 
-// signalKey says whether a transport signal understands SvcParamKey k: a
+// SignalKey says whether a transport signal understands SvcParamKey k: a
 // record that makes any other key mandatory is ignored (RFC 9460 section
 // 8). no-default-alpn changes nothing for transports that have no default
 // ALPN (RFC 9461 section 4.1); the hints are only hints.
-func signalKey(k dns.SVCBKey) bool {
+func SignalKey(k dns.SVCBKey) bool {
 	switch k {
 	case dns.SVCB_MANDATORY, dns.SVCB_ALPN, dns.SVCB_NO_DEFAULT_ALPN,
 		dns.SVCB_PORT, dns.SVCB_IPV4HINT, dns.SVCB_IPV6HINT,
@@ -151,9 +152,12 @@ type SignalEndpoint struct {
 	// record's TargetName, or for "." the owner, or after an alias the
 	// alias target's host (SignalOptions.AliasFrom). Self says it is the
 	// server itself: a "." that no alias sent elsewhere, or a record whose
-	// port was refused.
-	Target string
-	Self   bool
+	// port was refused. PortRefused says the latter: the endpoint is the
+	// server itself wherever the records were read, through an alias or a
+	// CNAME too.
+	Target      string
+	Self        bool
+	PortRefused bool
 	// Priority is the SvcPriority of the record the endpoint is from.
 	Priority uint16
 	// Hints are the record's address hints, and Extra the A and AAAA
@@ -196,6 +200,7 @@ type signalRecord struct {
 	http   []string         // doh's HTTP versions
 	target string
 	self   bool
+	forced bool // the port was refused: the server itself
 	hints  []net.IP
 	extra  []net.IP
 	port   uint16
@@ -206,7 +211,7 @@ type signalRecord struct {
 // answer, by R1 to R10. extra is the additional section, for the targets'
 // addresses; it may be nil.
 func ReadSignal(owner string, answer, extra []dns.RR, opts SignalOptions) Signal {
-	set := ReadSVCB(owner, answer, extra, signalKey)
+	set := ReadSVCB(owner, answer, extra, SignalKey)
 	sig := Signal{Owner: set.Owner, Records: len(set.Records), Alias: set.Alias}
 	if set.Alias != "" {
 		return sig
@@ -254,7 +259,7 @@ func ReadSignal(owner string, answer, extra []dns.RR, opts SignalOptions) Signal
 			// had TargetName "." and no port.
 			sig.Ignored = append(sig.Ignored,
 				fmt.Sprintf("port %d refused (bad port)", sr.port))
-			sr.port, sr.target, sr.self = 0, set.Owner, true
+			sr.port, sr.target, sr.self, sr.forced = 0, set.Owner, true, true
 			sr.hints, sr.extra = nil, nil
 		}
 		recs = append(recs, sr)
@@ -360,8 +365,8 @@ func readSignalRecord(r SVCBRecord, hasOOTS bool, dotHost string, extra []dns.RR
 // endpoint is the record's endpoint for kind, at weight w.
 func (sr signalRecord) endpoint(kind string, w uint8, opts SignalOptions) SignalEndpoint {
 	e := SignalEndpoint{Transport: kind, Weight: int(w), Port: int(sr.port),
-		Target: sr.target, Self: sr.self, Priority: sr.rec.Priority,
-		Hints: sr.hints, Extra: sr.extra}
+		Target: sr.target, Self: sr.self, PortRefused: sr.forced,
+		Priority: sr.rec.Priority, Hints: sr.hints, Extra: sr.extra}
 	if e.Port == 0 {
 		e.DefaultPort = true
 		e.Port = defaultPort(kind)

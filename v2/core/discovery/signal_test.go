@@ -151,7 +151,7 @@ func TestReadSignalALPNValues(t *testing.T) {
 // mandatory key the record does not hold (RFC 9460 section 8).
 func TestReadSignalMandatoryKeys(t *testing.T) {
 	s := readAt(t, SignalOptions{},
-		`1 . oots="dot:30" mandatory=dohpath,ipv4hint,key65281 dohpath=/q ipv4hint=192.0.2.1 key65281=abc`,
+		`1 . oots="dot:30" mandatory=ipv4hint,dohpath,key65281 dohpath=/q ipv4hint=192.0.2.1 key65281=abc`,
 		`2 . oots="doq:30" mandatory=key65000 key65000=x`,
 		`3 . oots="doh:30" mandatory=port`)
 	if epsStr(s.Endpoints) != "dot:30@self:853" ||
@@ -164,18 +164,27 @@ func TestReadSignalMandatoryKeys(t *testing.T) {
 // server itself on their default ports, a record with a target included;
 // any other port is used as given.
 func TestReadSignalBadPort(t *testing.T) {
-	s := readAt(t, SignalOptions{},
-		`1 dot.example.test. port=22 oots="dot:30"`,
+	var lines []string
+	for _, r := range []string{
+		`1 dot.example.test. port=22 oots="dot:30" ipv4hint=192.0.2.8`,
 		`1 . port=25 oots="udp:100"`,
 		`1 . port=5353 oots="tcp:40"`,
-		`1 . port=853 oots="doq:20"`)
+		`1 . port=853 oots="doq:20"`,
+	} {
+		lines = append(lines, sigOwner+" 60 IN SVCB "+r)
+	}
+	s := ReadSignal(sigOwner, rrs(t, lines...),
+		rrs(t, "dot.example.test. 60 IN A 192.0.2.9"), SignalOptions{})
 	want := "udp:100@self:53 | tcp:40@self:5353 | dot:30@self:853 | doq:20@self:853"
 	if epsStr(s.Endpoints) != want ||
 		strings.Join(s.Ignored, ",") != "port 22 refused (bad port),port 25 refused (bad port)" {
 		t.Errorf("signal\n got %s\nwant %s\nignored %q", epsStr(s.Endpoints), want, s.Ignored)
 	}
-	if e, _ := s.Endpoint(KindDoT); !e.DefaultPort || e.Hints != nil {
-		t.Errorf("dot %+v", e)
+	if e, _ := s.Endpoint(KindDoT); !e.DefaultPort || !e.PortRefused || e.Hints != nil || e.Extra != nil {
+		t.Errorf("dot %+v: want the server itself, no addresses of the target kept", e)
+	}
+	if e, _ := s.Endpoint(KindTCP); e.PortRefused {
+		t.Errorf("tcp %+v: its port was not refused", e)
 	}
 }
 
@@ -334,5 +343,33 @@ func TestReadSVCB(t *testing.T) {
 	// nil understands every key.
 	if set := ReadSVCB(sigOwner, answer, nil, nil); !set.Records[2].Usable {
 		t.Errorf("nil understanding: %+v", set.Records[2])
+	}
+}
+
+// A malformed mandatory list (out of order, or naming mandatory itself) and
+// no-default-alpn without alpn make a record unusable: RFC 9460 sections 8,
+// 7.1.1 and 2.4.3. The wire decoder checks neither, so the records are built
+// as they would arrive.
+func TestReadSVCBMalformedRecords(t *testing.T) {
+	rec := func(values ...dns.SVCBKeyValue) dns.RR {
+		return &dns.SVCB{Hdr: dns.RR_Header{Name: sigOwner, Rrtype: dns.TypeSVCB, Class: dns.ClassINET},
+			Priority: 1, Target: ".", Value: values}
+	}
+	alpn := &dns.SVCBAlpn{Alpn: []string{"dot"}}
+	port := &dns.SVCBPort{Port: 8853}
+	for _, c := range []struct {
+		rr   dns.RR
+		want string // "" for usable
+	}{
+		{rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_ALPN, dns.SVCB_PORT}}, alpn, port), ""},
+		{rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_PORT, dns.SVCB_ALPN}}, alpn, port), "mandatory keys out of order"},
+		{rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_MANDATORY, dns.SVCB_ALPN}}, alpn), "mandatory lists mandatory"},
+		{rec(&dns.SVCBNoDefaultAlpn{}, port), "no-default-alpn without alpn"},
+		{rec(alpn, &dns.SVCBNoDefaultAlpn{}), ""},
+	} {
+		r := ReadSVCB(sigOwner, []dns.RR{c.rr}, nil, SignalKey).Records[0]
+		if got := strings.Join(r.Problems, ","); r.Usable != (c.want == "") || got != c.want {
+			t.Errorf("%s: usable %v, problems %q, want %q", c.rr, r.Usable, got, c.want)
+		}
 	}
 }

@@ -675,6 +675,7 @@ func (d *run) use(ctx context.Context, got reply) {
 		var ign []string
 		eps, udp, offered, ign = got.sig.authEPs()
 		res.Ignored = append(res.Ignored, ign...)
+		sortEPs(eps)
 	}
 	family := func(ips []net.IP) []net.IP {
 		var ok []net.IP
@@ -701,8 +702,9 @@ func (d *run) use(ctx context.Context, got reply) {
 		// record was read at (RFC 9460 section 2.5.2), and through an
 		// alias the alias target's host, which have addresses of their
 		// own. Never ask A or AAAA for resolver.arpa (RFC 9462 section
-		// 4), nor for what stands for the target itself.
-		self := ep.dot && (res.Type == Auth ||
+		// 4), nor for what stands for the target itself. A record whose
+		// port was refused is the target itself wherever it was read.
+		self := ep.forced || ep.dot && (res.Type == Auth ||
 			core.EqualNames(ep.target, got.qname))
 		named := !self && !dns.IsSubDomain(resolverArpa, ep.target)
 		// The addresses of the family asked for: from the additional
