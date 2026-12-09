@@ -32,6 +32,13 @@ func rrs(t *testing.T, lines ...string) []dns.RR {
 	return out
 }
 
+// readSig is readSignal with the options the old tests give: the DoH path
+// and the host an alias led from.
+func readSig(answer, extra []dns.RR, owner, dohPath, aliasFrom string) svcbSignal {
+	return readSignal(answer, extra, owner, SignalOptions{DoHPath: dohPath,
+		AliasFrom: aliasFrom})
+}
+
 func TestSVCBEndpoints(t *testing.T) {
 	owner := "_dns.resolver.arpa."
 	answer := rrs(t,
@@ -52,7 +59,7 @@ func TestSVCBEndpoints(t *testing.T) {
 		"dns.example.net. 300 IN AAAA 2001:db8::53",
 		"unrelated.example. 300 IN A 192.0.2.99",
 	)
-	s := readSignal(answer, extra, owner, "", "")
+	s := readSig(answer, extra, owner, "", "")
 	if s.alias != "" || s.style != styleResolver {
 		t.Errorf("alias %q, style %q", s.alias, s.style)
 	}
@@ -69,7 +76,7 @@ func TestSVCBEndpoints(t *testing.T) {
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("endpoints\n got %v\nwant %v", got, want)
 	}
-	for _, w := range []string{"alpn h3", "mandatory key65000",
+	for _, w := range []string{"mandatory key65000",
 		"mandatory port absent", "h2 without dohpath", "no alpn",
 		"alpn foo"} {
 		if !strings.Contains(strings.Join(s.ignored, ","), w) {
@@ -78,21 +85,25 @@ func TestSVCBEndpoints(t *testing.T) {
 	}
 }
 
+// An AliasMode record is returned for the caller to follow, and the
+// ServiceMode records beside it are not read (RFC 9460 section 2.4.1). A
+// "." target is the owner.
 func TestSVCBAliasAndDotTarget(t *testing.T) {
 	owner := "_dns.ns.example."
-	s := readSignal(rrs(t,
+	s := readSig(rrs(t,
 		owner+" 300 IN SVCB 0 alias.example.",
 		owner+" 300 IN SVCB 1 . alpn=dot"), nil, owner, "", "")
-	if s.alias != "alias.example." {
-		t.Errorf("alias %q, want alias.example.", s.alias)
-	}
-	// The ServiceMode record beside it is read; matches refuses a reply
-	// that holds an alias, so it is not used.
-	if len(s.eps) != 1 || s.eps[0].target != owner || s.eps[0].port != 853 {
-		t.Errorf("\".\" target: %+v, want the owner, port 853", s.eps)
+	if s.alias != "alias.example." || s.records != 1 || len(s.eps) != 0 ||
+		s.style != "" {
+		t.Errorf("signal %+v", s)
 	}
 	if (reply{rcode: 0, sig: s}).matches(Resolver) {
 		t.Errorf("a reply holding an alias matched")
+	}
+	s = readSig(rrs(t, owner+" 300 IN SVCB 1 . alpn=dot"), nil, owner, "", "")
+	if len(s.eps) != 1 || s.eps[0].target != owner || !s.eps[0].dot ||
+		s.eps[0].port != 853 {
+		t.Errorf("\".\" target: %+v, want the owner, port 853", s.eps)
 	}
 }
 
@@ -106,7 +117,7 @@ func TestReadSignalAliasDotHost(t *testing.T) {
 	answer := rrs(t, o+` 60 IN SVCB 1 . oots="doq:40,do53:60"`)
 	extra := rrs(t, "ns2.provider.test. 60 IN A 192.0.2.7",
 		o+" 60 IN A 192.0.2.99")
-	s := readSignal(answer, extra, o, "", "ns2.vanity.test.")
+	s := readSig(answer, extra, o, "", "ns2.vanity.test.")
 	if s.style != styleAuth || len(s.eps) != 2 {
 		t.Fatalf("signal %+v", s)
 	}
@@ -120,14 +131,14 @@ func TestReadSignalAliasDotHost(t *testing.T) {
 	}
 
 	for _, from := range []string{"", "ns2.provider.test.", "NS2.Provider.Test."} {
-		s := readSignal(answer, extra, o, "", from)
+		s := readSig(answer, extra, o, "", from)
 		if len(s.eps) != 2 || !s.eps[1].dot || s.udp != 60 {
 			t.Errorf("from %q: %+v", from, s)
 		}
 	}
 
 	only := rrs(t, o+` 60 IN SVCB 1 . oots="do53:60" alpn=dot`)
-	if s := readSignal(only, nil, o, "", "ns2.vanity.test."); s.style == styleAuth {
+	if s := readSig(only, nil, o, "", "ns2.vanity.test."); s.style == styleAuth {
 		t.Errorf("do53 alone after an alias: %+v", s)
 	}
 }
@@ -186,7 +197,7 @@ func sharesString(m map[string]int) string {
 func sharesOf(t *testing.T, oots string) string {
 	t.Helper()
 	o := "_dns.ns1.example.test."
-	s := readSignal(rrs(t, o+` 60 IN SVCB 1 . oots="`+oots+`"`), nil, o, "", "")
+	s := readSig(rrs(t, o+` 60 IN SVCB 1 . oots="`+oots+`"`), nil, o, "", "")
 	enc := map[string]uint8{}
 	for _, e := range s.eps {
 		if isEncrypted(e.kind) {
@@ -242,7 +253,7 @@ func TestOOTSWeights(t *testing.T) {
 // it names.
 func TestOOTSCombine(t *testing.T) {
 	o := "_dns.ns1.example.test."
-	s := readSignal(rrs(t,
+	s := readSig(rrs(t,
 		o+` 60 IN SVCB 2 . oots="dot:10,doh:40" dohpath=/dns-query{?dns}`,
 		o+` 60 IN SVCB 1 dot.example.test. oots="dot:30" port=8853`,
 		o+` 60 IN SVCB 1 . oots="doq:20"`,
@@ -266,7 +277,7 @@ func TestOOTSCombine(t *testing.T) {
 // What an auth-style signal leaves out, and why.
 func TestOOTSEndpointsIgnored(t *testing.T) {
 	o := "_dns.ns1.example.test."
-	s := readSignal(rrs(t,
+	s := readSig(rrs(t,
 		o+` 60 IN SVCB 1 . oots="do53:50,doh:30,dot:1,tcp:20,foo:5"`,
 		o+` 60 IN SVCB 1 udp.example.test. oots="do53:100" port=5353`,
 		o+` 60 IN SVCB 1 . alpn=dot`,
@@ -276,10 +287,11 @@ func TestOOTSEndpointsIgnored(t *testing.T) {
 	if strings.Join(s.ignored, "|") != strings.Join(want, "|") {
 		t.Errorf("ignored\n got %q\nwant %q", s.ignored, want)
 	}
-	// do53:50 gave udp:50, at "." on the discovery port; the explicit
-	// tcp:20 won over it. doh, with no dohpath, is used.
+	// do53:50 gave udp:50, at "." on the port the server was asked on (53
+	// here); the explicit tcp:20 won over it. doh, with no dohpath, is
+	// used.
 	if len(s.eps) != 2 || s.eps[0].kind != KindUDP || s.eps[0].weight != 50 ||
-		s.eps[0].port != 0 || s.udp != 50 || s.offered != 1 ||
+		s.eps[0].port != 53 || !s.eps[0].dot || s.udp != 50 || s.offered != 1 ||
 		s.eps[1].kind != KindDoH {
 		t.Errorf("signal %+v", s)
 	}
@@ -295,7 +307,7 @@ func TestOOTSDoHWithoutDohpath(t *testing.T) {
 		{"/q", ` . oots="doh:40"`, "/q"},
 		{"/q", ` . oots="doh:40" dohpath=/own{?dns}`, "/own{?dns}"},
 	} {
-		s := readSignal(rrs(t, o+" 60 IN SVCB 1"+c.rec), nil, o, c.doh, "")
+		s := readSig(rrs(t, o+" 60 IN SVCB 1"+c.rec), nil, o, c.doh, "")
 		if len(s.eps) != 2 || s.eps[1].kind != KindDoH ||
 			s.eps[1].path != c.want || s.eps[1].port != 443 {
 			t.Errorf("DoHPath %q, %s: %+v", c.doh, c.rec, s.eps)
@@ -304,7 +316,7 @@ func TestOOTSDoHWithoutDohpath(t *testing.T) {
 	if got := sharesOf(t, "doh:40"); got != "udp:60 doh:40" {
 		t.Errorf("doh:40: %s, want udp:60 doh:40", got)
 	}
-	s := readSignal(rrs(t, "_dns.resolver.arpa. 60 IN SVCB 1 . alpn=h2"),
+	s := readSig(rrs(t, "_dns.resolver.arpa. 60 IN SVCB 1 . alpn=h2"),
 		nil, "_dns.resolver.arpa.", "", "")
 	if len(s.eps) != 0 {
 		t.Errorf("alpn h2 without dohpath used: %+v", s.eps)
@@ -319,7 +331,7 @@ func TestReadSignalFollowsCNAME(t *testing.T) {
 		"_dns.mid.example. 60 IN CNAME _dns.edge.example.",
 		"_dns.edge.example. 60 IN SVCB 1 dot.example. alpn=dot",
 	)
-	s := readSignal(answer, nil, "_dns.r.example.", "", "")
+	s := readSig(answer, nil, "_dns.r.example.", "", "")
 	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].target != "dot.example." ||
 		s.cname != "" {
 		t.Errorf("signal %+v", s)
@@ -327,7 +339,7 @@ func TestReadSignalFollowsCNAME(t *testing.T) {
 
 	// A chain that ends at a name with no SVCB in the answer returns that
 	// name, for the caller to ask.
-	s = readSignal(answer[:2], nil, "_dns.r.example.", "", "")
+	s = readSig(answer[:2], nil, "_dns.r.example.", "", "")
 	if s.cname != "_dns.edge.example." || s.records != 0 || s.style != "" {
 		t.Errorf("CNAME only: %+v", s)
 	}
@@ -342,27 +354,26 @@ func TestUnusableRecordDoesNotDecideStyle(t *testing.T) {
 		o+` 60 IN SVCB 1 a.example. oots="dot:50" mandatory=key65000 key65000=x`,
 		o+" 60 IN SVCB 2 b.example. alpn=dot",
 	)
-	s := readSignal(answer, nil, o, "", "")
+	s := readSig(answer, nil, o, "", "")
 	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].target != "b.example." ||
 		!strings.Contains(strings.Join(s.ignored, ","), "mandatory key65000") {
 		t.Errorf("signal %+v", s)
 	}
 }
 
-// An oots record that offers nothing once do53 is dropped from its target
-// does not make the signal auth-style: the resolver-style record beside it
-// is used, and why the oots was not is kept. An oots that offers only a
-// transport too light to draw (dot:1) is still auth-style: udp only.
+// An RRset with a record that has oots ignores its records without oots
+// (R10), even when the oots offers nothing once do53 is dropped from its
+// target: there is no signal, and why is kept. An oots that offers only a
+// transport too light to draw (dot:1) is auth-style: udp only.
 func TestInapplicableOOTSLeavesResolverStyle(t *testing.T) {
 	o := "_dns.resolver.arpa."
 	answer := rrs(t,
 		o+` 60 IN SVCB 1 other.example. oots="do53:50"`,
 		o+" 60 IN SVCB 2 encrypted.example. alpn=dot ipv4hint=192.0.2.1",
 	)
-	s := readSignal(answer, nil, o, "", "")
-	if s.style != styleResolver || len(s.eps) != 1 || s.eps[0].kind != KindDoT ||
-		s.eps[0].target != "encrypted.example." ||
-		!strings.Contains(strings.Join(s.ignored, ","), "do53 with a target or port") {
+	s := readSig(answer, nil, o, "", "")
+	if s.style != "" || len(s.eps) != 0 ||
+		strings.Join(s.ignored, ",") != "do53 with a target or port,record without oots" {
 		t.Errorf("signal %+v", s)
 	}
 
@@ -371,7 +382,7 @@ func TestInapplicableOOTSLeavesResolverStyle(t *testing.T) {
 		n+` 60 IN SVCB 1 . oots="dot:1"`,
 		n+" 60 IN SVCB 2 encrypted.example. alpn=dot",
 	)
-	s = readSignal(answer, nil, n, "", "")
+	s = readSig(answer, nil, n, "", "")
 	if s.style != styleAuth || len(s.eps) != 1 || s.eps[0].kind != KindUDP ||
 		!strings.Contains(strings.Join(s.ignored, ","), "dot:1 not used") {
 		t.Errorf("dot:1: %+v", s)
@@ -401,7 +412,7 @@ func TestShareKeepsTransportTotals(t *testing.T) {
 		{Transport: KindUDP, IP: ip("192.0.2.3"), Weight: 1},
 		{Transport: KindDoT, IP: ip("192.0.2.4"), Weight: 2},
 	}}}
-	d.shareOOTS(svcbSignal{udp: 1, offered: 1})
+	d.shareOOTS(1, 1)
 	pool := ootsShares(map[string]uint8{KindDoT: 2}, 1)
 	sum := map[string]int{}
 	for _, e := range d.res.Endpoints {
@@ -433,7 +444,7 @@ func TestShareStaysUnderMaxShareTotal(t *testing.T) {
 				IP: net.IPv4(10, byte(i), byte(j>>8), byte(j)), Weight: int(enc[c.kind])})
 		}
 	}
-	d.shareOOTS(svcbSignal{udp: 1, offered: 3})
+	d.shareOOTS(1, 3)
 	pool := ootsShares(enc, 1)
 	var total, poolTotal int64
 	sum := map[string]int64{}
@@ -483,7 +494,7 @@ func TestShareExactUnderTheBound(t *testing.T) {
 				IP: net.IPv4(10, byte(i), 0, byte(j)), Weight: 40})
 		}
 	}
-	d.shareOOTS(svcbSignal{udp: -1, offered: 3})
+	d.shareOOTS(-1, 3)
 	sum, each := map[string]int{}, map[string]int{}
 	for _, e := range d.res.Endpoints {
 		sum[e.Transport] += e.Share
@@ -514,7 +525,7 @@ func TestShareSmallestExactScale(t *testing.T) {
 				IP: net.IPv4(10, byte(i), byte(j>>8), byte(j)), Weight: c.w})
 		}
 	}
-	d.shareOOTS(svcbSignal{udp: 0, offered: 2})
+	d.shareOOTS(0, 2)
 	want := map[string]int{KindDoT: 167, KindDoQ: 256}
 	for _, e := range d.res.Endpoints {
 		if e.Share != want[e.Transport] {

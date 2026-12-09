@@ -213,11 +213,13 @@ func mustDiscover(t *testing.T, target string, cfg Config) *Result {
 
 // RA set, asked as a resolver: the right question, a resolver-style answer,
 // judged by address. A loopback resolver designating itself is
-// opportunistic, even when the handshake fails.
+// opportunistic, even when the handshake fails. doh over h3 alone is
+// reported and not used: discovery has no HTTP/3 client.
 func TestDiscoverResolverByAddress(t *testing.T) {
 	f := &fakeServer{ra: true, answers: map[string][]string{
 		"_dns.resolver.arpa.": {"_dns.resolver.arpa. 60 IN SVCB 1 " +
-			"dns.example.test. alpn=dot,h3 port=1 ipv4hint=127.0.0.1,192.0.2.1"},
+			"dns.example.test. alpn=dot,h3 port=4 ipv4hint=127.0.0.1,192.0.2.1 " +
+			"dohpath=/q{?dns}"},
 	}}
 	cfg := f.target(t)
 	d := mustDiscover(t, "127.0.0.1", cfg)
@@ -225,13 +227,13 @@ func TestDiscoverResolverByAddress(t *testing.T) {
 		t.Fatalf("discovery %+v", d)
 	}
 	e := d.Endpoints[0]
-	if e.Transport != KindDoT || e.Port != 1 || e.IP.String() != "127.0.0.1" ||
+	if e.Transport != KindDoT || e.Port != 4 || e.IP.String() != "127.0.0.1" ||
 		e.SNI != "dns.example.test" || e.Verdict != Opportunistic ||
 		e.HTTPHost != "127.0.0.1" {
 		t.Errorf("endpoint %+v", e)
 	}
-	if strings.Join(d.Ignored, ",") != "alpn h3" {
-		t.Errorf("ignored %v, want alpn h3", d.Ignored)
+	if strings.Join(d.Ignored, ",") != "doh over h3 only" {
+		t.Errorf("ignored %v, want doh over h3 only", d.Ignored)
 	}
 	if f.total() != 1 {
 		t.Errorf("%d questions, want 1", f.total())
@@ -249,12 +251,12 @@ func TestDiscoverResolverByAddress(t *testing.T) {
 func TestDiscoverResolverArpaProvesResolver(t *testing.T) {
 	f := &fakeServer{ra: false, answers: map[string][]string{
 		"_dns.resolver.arpa.": {"_dns.resolver.arpa. 60 IN SVCB 1 . " +
-			"alpn=dot port=1"},
+			"alpn=dot port=4"},
 	}}
 	cfg := f.target(t)
 	d := mustDiscover(t, "127.0.0.1", cfg)
 	if d.Type != Resolver || d.JudgedBy != ByAddress ||
-		epsString(d) != "dot@127.0.0.1:1" || f.total() != 1 {
+		epsString(d) != "dot@127.0.0.1:4" || f.total() != 1 {
 		t.Fatalf("discovery %+v after %d questions", d, f.total())
 	}
 	lines := report(t, d)
@@ -270,7 +272,8 @@ func TestDiscoverResolverArpaProvesResolver(t *testing.T) {
 		t.Errorf("NXDOMAIN with RA clear: %s", d.Type)
 	}
 
-	// From the system resolver it proves nothing about the target.
+	// From the system resolver it proves nothing about the target, which
+	// stays an auth server; its alpn signal is read as oots (R4).
 	o := "_dns.ns1.example.test."
 	h := &fakeServer{rcodes: map[string]int{o: dns.RcodeRefused}}
 	cfg = h.target(t)
@@ -280,7 +283,7 @@ func TestDiscoverResolverArpaProvesResolver(t *testing.T) {
 	resAddr := res.start(t, "127.0.0.1:0")
 	cfg.SystemResolver = func() string { return resAddr }
 	if d = mustDiscover(t, "127.0.0.1", cfg); d.Type != Auth ||
-		d.Outcome != "no transport signal" {
+		epsString(d) != "dot@127.0.0.1:853" || d.JudgedBy != "" {
 		t.Errorf("system resolver's answer: %+v", d)
 	}
 }
@@ -291,7 +294,7 @@ func TestDiscoverResolverArpaProvesResolver(t *testing.T) {
 func TestDiscoverResolverByName(t *testing.T) {
 	f := &fakeServer{ra: true, answers: map[string][]string{
 		"_dns.dns.example.test.": {"_dns.dns.example.test. 60 IN SVCB 1 " +
-			"dns.example.test. alpn=dot port=1 ipv4hint=127.0.0.1"},
+			"dns.example.test. alpn=dot port=4 ipv4hint=127.0.0.1"},
 	}}
 	cfg := f.target(t)
 	cfg.ServerName = "dns.example.test"
@@ -310,7 +313,7 @@ func TestDiscoverResolverByName(t *testing.T) {
 	lines := report(t, d)
 	if lines[0] != "discover 127.0.0.1: resolver (RA set):" ||
 		lines[1] != "  1 of 1 endpoint refused (--ddr-strict)" ||
-		lines[3] != "  dot 127.0.0.1:1 100% unverified dns.example.test" {
+		lines[3] != "  dot 127.0.0.1:4 100% unverified dns.example.test" {
 		t.Errorf("report:\n%s", strings.Join(lines, "\n"))
 	}
 }
@@ -322,12 +325,12 @@ func TestDiscoverResolverWrongThenRight(t *testing.T) {
 		rcodes: map[string]int{"_dns.dns.example.test.": dns.RcodeNameError},
 		answers: map[string][]string{
 			"_dns.resolver.arpa.": {"_dns.resolver.arpa. 60 IN SVCB 1 . " +
-				"alpn=dot port=1"},
+				"alpn=dot port=4"},
 		}}
 	cfg := f.target(t)
 	cfg.ServerName = "dns.example.test"
 	d := mustDiscover(t, "127.0.0.1", cfg)
-	if d.JudgedBy != ByAddress || epsString(d) != "dot@127.0.0.1:1" {
+	if d.JudgedBy != ByAddress || epsString(d) != "dot@127.0.0.1:4" {
 		t.Fatalf("discovery %+v", d)
 	}
 	want := []string{
@@ -367,12 +370,12 @@ func TestDiscoverResolverNoSignal(t *testing.T) {
 func TestDiscoverContradictingStyle(t *testing.T) {
 	f := &fakeServer{ra: true, answers: map[string][]string{
 		"_dns.dns.example.test.": {`_dns.dns.example.test. 60 IN SVCB 1 . oots="dot:50"`},
-		"_dns.resolver.arpa.":    {"_dns.resolver.arpa. 60 IN SVCB 1 . alpn=dot port=1"},
+		"_dns.resolver.arpa.":    {"_dns.resolver.arpa. 60 IN SVCB 1 . alpn=dot port=4"},
 	}}
 	cfg := f.target(t)
 	cfg.ServerName = "dns.example.test"
 	d := mustDiscover(t, "127.0.0.1", cfg)
-	if d.JudgedBy != ByAddress || epsString(d) != "dot@127.0.0.1:1" {
+	if d.JudgedBy != ByAddress || epsString(d) != "dot@127.0.0.1:4" {
 		t.Fatalf("discovery %+v", d)
 	}
 	if !strings.HasSuffix(d.Asked[0], "auth-style signal, contradicts the type") {
@@ -380,14 +383,40 @@ func TestDiscoverContradictingStyle(t *testing.T) {
 	}
 
 	// The right question contradicting too: no more rounds.
-	g := &fakeServer{answers: map[string][]string{
-		"_dns.ns1.example.test.": {"_dns.ns1.example.test. 60 IN SVCB 1 . alpn=dot"},
+	g := &fakeServer{ra: true, answers: map[string][]string{
+		"_dns.resolver.arpa.": {`_dns.resolver.arpa. 60 IN SVCB 1 . oots="dot:50"`},
 	}}
-	cfg = g.target(t)
-	cfg.ServerName = "ns1.example.test"
-	d = mustDiscover(t, "127.0.0.1", cfg)
-	if d.Type != Auth || d.Outcome != "no transport signal" || g.total() != 1 {
+	d = mustDiscover(t, "127.0.0.1", g.target(t))
+	if d.Type != Resolver || d.Outcome != "no transport signal" || g.total() != 1 {
 		t.Errorf("discovery %+v after %d questions", d, g.total())
+	}
+}
+
+// An auth server whose RRset has no oots has its alpn records read as RFC
+// 9461 has them, each transport at weight 100 as if oots named it, with the
+// usual absence defaults (R4): dot:100,doq:100 leaves udp nothing. h2 with a
+// dohpath is doh. Its endpoints are not judged.
+func TestDiscoverAuthALPNSignal(t *testing.T) {
+	o := "_dns.ns1.example.test."
+	g := &fakeServer{answers: map[string][]string{
+		o: {o + " 60 IN SVCB 1 . alpn=dot,doq",
+			o + " 60 IN SVCB 2 . alpn=h2,h3 dohpath=/q{?dns}"},
+	}}
+	cfg := g.target(t)
+	cfg.ServerName = "ns1.example.test"
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	lines := report(t, d)
+	want := []string{
+		"discover 127.0.0.1: auth server (RA clear): ok: 3 endpoints",
+		"  asked _dns.ns1.example.test. SVCB: alpn signal",
+		"  dot 127.0.0.1:853 33% weight 100 ns1.example.test",
+		"  doq 127.0.0.1:853 33% weight 100 ns1.example.test",
+		"  doh 127.0.0.1:443 33% weight 100 ns1.example.test /q{?dns} h2,h3",
+	}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") || g.total() != 1 ||
+		d.JudgedBy != "" {
+		t.Errorf("report:\n%s\nwant:\n%s", strings.Join(lines, "\n"),
+			strings.Join(want, "\n"))
 	}
 }
 
@@ -678,7 +707,7 @@ func TestAliasDotNamesTheProviderHost(t *testing.T) {
 func TestDiscoveredDoHHostIsTheResolverAddress(t *testing.T) {
 	f := &fakeServer{ra: true, answers: map[string][]string{
 		"_dns.resolver.arpa.": {
-			"_dns.resolver.arpa. 60 IN SVCB 1 . alpn=h2 port=1 " +
+			"_dns.resolver.arpa. 60 IN SVCB 1 . alpn=h2 port=4 " +
 				"dohpath=/dns-query{?dns}",
 			"_dns.resolver.arpa. 60 IN SVCB 2 . alpn=h2 " +
 				"dohpath=/dns-query{?dns}"},
@@ -690,7 +719,7 @@ func TestDiscoveredDoHHostIsTheResolverAddress(t *testing.T) {
 	if len(d.Endpoints) != 2 {
 		t.Fatalf("endpoints %+v", d.Endpoints)
 	}
-	for i, port := range []int{1, 443} {
+	for i, port := range []int{4, 443} {
 		e := d.Endpoints[i]
 		if e.HTTPHost != "::1" || e.Port != port || e.SNI != "" ||
 			e.DoHPath != "/dns-query{?dns}" || e.Addr() != fmt.Sprintf("[::1]:%d", port) {
@@ -707,13 +736,13 @@ func TestNamedTargetWithoutAddressIsLeftOut(t *testing.T) {
 		"_dns.resolver.arpa.": {
 			"_dns.resolver.arpa. 60 IN SVCB 1 v6only.example.test. " +
 				"alpn=dot ipv6hint=2001:db8::53",
-			"_dns.resolver.arpa. 60 IN SVCB 2 . alpn=dot port=1"},
+			"_dns.resolver.arpa. 60 IN SVCB 2 . alpn=dot port=4"},
 	}}
 	cfg := f.target(t)
 	cfg.Family = core.FamilyIPv4
 	d := mustDiscover(t, "127.0.0.1", cfg)
-	if epsString(d) != "dot@127.0.0.1:1" {
-		t.Errorf("endpoints %s, want only dot at 127.0.0.1:1", epsString(d))
+	if epsString(d) != "dot@127.0.0.1:4" {
+		t.Errorf("endpoints %s, want only dot at 127.0.0.1:4", epsString(d))
 	}
 	if !strings.Contains(strings.Join(d.Ignored, ","),
 		"no address for v6only.example.test") {
@@ -784,7 +813,7 @@ func TestReportBreaksALongName(t *testing.T) {
 func TestTruncatedAnswerIsNotUsed(t *testing.T) {
 	f := &fakeServer{ra: true, truncated: true, answers: map[string][]string{
 		"_dns.resolver.arpa.": {"_dns.resolver.arpa. 60 IN SVCB 1 . " +
-			"alpn=dot port=1"},
+			"alpn=dot port=4"},
 	}}
 	d := mustDiscover(t, "127.0.0.1", f.target(t))
 	if d.Type != Resolver || d.Outcome != "no transport signal" ||
@@ -800,7 +829,7 @@ func TestFamilyFilterBeforeSource(t *testing.T) {
 	f := &fakeServer{ra: true, answers: map[string][]string{
 		"_dns.resolver.arpa.": {
 			"_dns.resolver.arpa. 60 IN SVCB 1 a.example.test. alpn=dot " +
-				"port=1 ipv4hint=127.0.0.1",
+				"port=4 ipv4hint=127.0.0.1",
 			"_dns.resolver.arpa. 60 IN SVCB 2 b.example.test. alpn=dot " +
 				"port=2 ipv6hint=::1"},
 	}, extra: map[string][]string{
@@ -816,8 +845,8 @@ func TestFamilyFilterBeforeSource(t *testing.T) {
 		return nil, fmt.Errorf("no such name %s", name)
 	}
 	d := mustDiscover(t, "127.0.0.1", cfg)
-	if epsString(d) != "dot@127.0.0.1:1 dot@127.0.0.2:2" {
-		t.Errorf("endpoints %s, want dot at 127.0.0.1:1 and 127.0.0.2:2",
+	if epsString(d) != "dot@127.0.0.1:4 dot@127.0.0.2:2" {
+		t.Errorf("endpoints %s, want dot at 127.0.0.1:4 and 127.0.0.2:2",
 			epsString(d))
 	}
 }
@@ -828,7 +857,7 @@ func TestFamilyFilterBeforeSource(t *testing.T) {
 func TestResolverByNameUsesItsNameForTLSAndDoH(t *testing.T) {
 	o := "_dns.dns.example.test."
 	f := &fakeServer{ra: true, answers: map[string][]string{
-		o: {o + " 60 IN SVCB 1 edge.example.test. alpn=h2 port=1 " +
+		o: {o + " 60 IN SVCB 1 edge.example.test. alpn=h2 port=4 " +
 			"dohpath=/q{?dns} ipv4hint=127.0.0.1"},
 	}}
 	cfg := f.target(t)
@@ -838,7 +867,7 @@ func TestResolverByNameUsesItsNameForTLSAndDoH(t *testing.T) {
 		t.Fatalf("discovery %+v", d)
 	}
 	if e := d.Endpoints[0]; e.SNI != "dns.example.test" ||
-		e.HTTPHost != "dns.example.test" || e.Addr() != "127.0.0.1:1" {
+		e.HTTPHost != "dns.example.test" || e.Addr() != "127.0.0.1:4" {
 		t.Errorf("endpoint %+v", e)
 	}
 }
@@ -951,7 +980,7 @@ func TestCNAMEOnlyAnswerIsFollowed(t *testing.T) {
 // truncated UDP one.
 func TestTruncatedTCPAnswerIsNotUsed(t *testing.T) {
 	q := "_dns.resolver.arpa."
-	ans := map[string][]string{q: {q + " 60 IN SVCB 1 . alpn=dot port=1"}}
+	ans := map[string][]string{q: {q + " 60 IN SVCB 1 . alpn=dot port=4"}}
 	f := &fakeServer{ra: true, truncated: true, tcp: true, tcpTC: true, answers: ans}
 	d := mustDiscover(t, "127.0.0.1", f.target(t))
 	if d.Type != Resolver || d.Outcome != "no transport signal" ||
@@ -961,7 +990,7 @@ func TestTruncatedTCPAnswerIsNotUsed(t *testing.T) {
 
 	f = &fakeServer{ra: true, truncated: true, tcp: true, answers: ans}
 	d = mustDiscover(t, "127.0.0.1", f.target(t))
-	if epsString(d) != "dot@127.0.0.1:1" || f.count(q) != 2 {
+	if epsString(d) != "dot@127.0.0.1:4" || f.count(q) != 2 {
 		t.Errorf("complete TCP answer: %s %+v", epsString(d), d)
 	}
 }
@@ -971,10 +1000,10 @@ func TestTruncatedTCPAnswerIsNotUsed(t *testing.T) {
 // the records fail. With no TCP answer it is truncated, not malformed.
 func TestCutUDPAnswerIsRetriedOverTCP(t *testing.T) {
 	q := "_dns.resolver.arpa."
-	ans := map[string][]string{q: {q + " 60 IN SVCB 1 . alpn=dot port=1"}}
+	ans := map[string][]string{q: {q + " 60 IN SVCB 1 . alpn=dot port=4"}}
 	f := &fakeServer{ra: true, udpCut: true, tcp: true, answers: ans}
 	d := mustDiscover(t, "127.0.0.1", f.target(t))
-	if epsString(d) != "dot@127.0.0.1:1" || f.count(q) != 2 {
+	if epsString(d) != "dot@127.0.0.1:4" || f.count(q) != 2 {
 		t.Errorf("complete TCP answer: %s %+v", epsString(d), d)
 	}
 
@@ -1001,13 +1030,13 @@ func TestCutUDPAnswerIsRetriedOverTCP(t *testing.T) {
 // response at all.
 func TestNonAnswerIsNoResponse(t *testing.T) {
 	q := "_dns.resolver.arpa."
-	ans := map[string][]string{q: {q + " 60 IN SVCB 1 . alpn=dot port=1"}}
+	ans := map[string][]string{q: {q + " 60 IN SVCB 1 . alpn=dot port=4"}}
 	for _, f := range []*fakeServer{
 		{ra: true, udpEcho: true, tcp: true, answers: ans},
 		{ra: true, udpOtherQ: true, tcp: true, answers: ans},
 	} {
 		d := mustDiscover(t, "127.0.0.1", f.target(t))
-		if d.Type != Resolver || epsString(d) != "dot@127.0.0.1:1" || f.count(q) != 2 {
+		if d.Type != Resolver || epsString(d) != "dot@127.0.0.1:4" || f.count(q) != 2 {
 			t.Errorf("echo %v, other question %v: %s %+v",
 				f.udpEcho, f.udpOtherQ, epsString(d), d)
 		}

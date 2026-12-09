@@ -5,20 +5,16 @@
 package discovery
 
 /*
- * The oots SvcParam (SvcParamKey 12): the transport signal of an
- * authoritative server. It is read the way tdns-imr reads it, so that what
- * discovery reports is the mix a tdns resolver would send: records are
- * combined as imr combineOOTSEndpoints does, and the shares are those of
- * TransportPool, without privacy.
+ * The transports of a signal, how its records are combined (R8), and the
+ * shares of an authoritative server's signal: those of TransportPool,
+ * without privacy, so that what discovery reports is the mix a tdns
+ * resolver would send.
  */
 
 import (
 	"bytes"
 	"cmp"
 	"slices"
-	"sort"
-	"strconv"
-	"strings"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -56,39 +52,17 @@ func isEncrypted(kind string) bool {
 	return kind == KindDoT || kind == KindDoQ || kind == KindDoH
 }
 
-// ootsTokens are the tokens of an oots value that discovery acts on, as
-// tdns-imr does: udp, tcp, dot, doq, doh, and do53, the deprecated shorthand
-// for udp and tcp (core.IsSignalToken). Others are skipped.
-func ootsToken(tok string) bool { return core.IsSignalToken(tok) }
-
-// ootsWeights reads an oots value: its tokens, lowercased as tdns-imr
-// lowercases them (DoT is dot), and their weights, a weight above 100 read as
-// 100, and the tokens it skipped, as they were spelled. The codec keeps every
-// entry; leaving out the ones it does not act on is the consumer's job.
-func ootsWeights(v *dns.SVCBOots) (raw map[string]uint8, skipped []string) {
-	raw = map[string]uint8{}
-	for _, e := range v.Oots {
-		tok := strings.ToLower(e.Proto)
-		if !ootsToken(tok) {
-			skipped = append(skipped, "oots token "+strconv.Quote(e.Proto))
-			continue
-		}
-		raw[tok] = min(e.Weight, 100)
-	}
-	return raw, skipped
-}
-
-// ootsRecord is one ServiceMode record of an auth-style signal.
+// ootsRecord is one record of a signal, as the tie-break sees it.
 type ootsRecord struct {
-	rec      int              // the record's index in readSignal
+	rec      int              // the record's index in ReadSignal
 	raw      map[string]uint8 // its tokens and weights
 	priority uint16
 	rdata    []byte // for the tie-break
 }
 
 // svcbRdata is rr's RDATA in wire form, which is also its canonical form (RFC
-// 4034 section 6.2 lowercases no SVCB field), as imr svcbRdata has it. nil
-// when rr does not pack.
+// 4034 section 6.2 lowercases no SVCB field, and the SvcParams are packed in
+// key order). nil when rr does not pack.
 func svcbRdata(rr *dns.SVCB) []byte {
 	bare := &dns.SVCB{
 		Hdr:      dns.RR_Header{Name: ".", Rrtype: dns.TypeSVCB, Class: dns.ClassINET},
@@ -104,14 +78,15 @@ func svcbRdata(rr *dns.SVCB) []byte {
 	return buf[11:off] // the root owner, type, class, TTL and RDLENGTH
 }
 
-// ootsCombine merges the records of a signal into one, as imr
-// combineOOTSEndpoints does: a transport named in several records takes its
-// weight and its endpoint from the record that wins the tie-break (the lower
-// priority, then the lower RDATA in canonical order, so "." before a target
-// on equal priority). do53 then reads as udp and tcp, an explicit udp or tcp
-// winning over it; the caller has already dropped it from a record with a
-// target or a port. weights holds the tokens named, without absence defaults;
-// from says which record each one's endpoint is.
+// ootsCombine merges the records of a signal into one (R8): a transport
+// named in several records takes its weight and its endpoint from the record
+// that wins the tie-break (the lower priority, then the lower RDATA in
+// canonical order, so "." before a target on equal priority). A record that
+// loses a transport still gives the others it names. do53 then reads as udp
+// and tcp, an explicit udp or tcp winning over it; the caller has already
+// dropped it from a record with a target or a port. weights holds the tokens
+// named, without absence defaults; from says which record each one's
+// endpoint is.
 func ootsCombine(recs []ootsRecord) (weights map[string]uint8, from map[string]int) {
 	ranked := slices.Clone(recs)
 	slices.SortStableFunc(ranked, func(a, b ootsRecord) int {
@@ -165,14 +140,4 @@ func ootsShares(enc map[string]uint8, udp int) map[string]int {
 		out[core.TransportToSignalToken[e.Transport]] = e.Weight
 	}
 	return out
-}
-
-// sortedKinds lists the kinds of m in the order endpoints are listed in.
-func sortedKinds[V any](m map[string]V) []string {
-	var ks []string
-	for k := range m {
-		ks = append(ks, k)
-	}
-	sort.Slice(ks, func(i, j int) bool { return kindOrder[ks[i]] < kindOrder[ks[j]] })
-	return ks
 }
