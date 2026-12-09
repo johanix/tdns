@@ -204,31 +204,20 @@ func TestOOTSAliasSetKeepsEarlierSignal(t *testing.T) {
 }
 
 // The tie-break order on records that differ only in TargetName or only in
-// SvcPriority. S1a ignores every record with a target, so this pins the rule
-// for the endpoint work: on equal priority "." comes first.
+// SvcPriority, as the reader combines them: on equal priority "." wins, and
+// a lower SvcPriority wins over "."; whichever order the records come in.
 func TestCompareOOTSRecordsCanonicalOrder(t *testing.T) {
-	rec := func(text string) ootsRecord {
-		svcb := mustRR(t, text).(*dns.SVCB)
-		m, _, _ := GetTransportParamRaw(svcb)
-		return newOOTSRecord(svcb, m, nil)
+	self := ootsRecordOf(t, pathOwner+` 3600 IN SVCB 1 . oots="dot:30"`)
+	other := ootsRecordOf(t, pathOwner+` 3600 IN SVCB 1 a.example. oots="dot:40"`)
+	later := ootsRecordOf(t, pathOwner+` 3600 IN SVCB 2 . oots="dot:50"`)
+	for _, recs := range [][]ootsRecord{{self, other}, {other, self}} {
+		if raw, _, targets := combineOOTSEndpoints(recs); raw["dot"] != 30 || targets[core.TransportDoT] != "" {
+			t.Errorf(`on equal priority "." does not win: %v %v`, raw, targets)
+		}
 	}
-	self := rec(pathOwner + ` 3600 IN SVCB 1 . oots="dot:30"`)
-	other := rec(pathOwner + ` 3600 IN SVCB 1 a.example. oots="dot:30"`)
-	later := rec(pathOwner + ` 3600 IN SVCB 2 . oots="dot:30"`)
-	if compareOOTSRecords(self, other) >= 0 || compareOOTSRecords(other, self) <= 0 {
-		t.Error(`on equal priority "." does not come first`)
-	}
-	if compareOOTSRecords(other, later) >= 0 {
-		t.Error("SvcPriority 1 with a target does not come before SvcPriority 2")
-	}
-	if compareOOTSRecords(self, self) != 0 {
-		t.Error("a record does not tie with itself")
-	}
-	if len(self.rdata) == 0 || self.rdata[0] != 0 || self.rdata[1] != 1 || self.rdata[2] != 0 {
-		t.Errorf("RDATA % x, want priority 0x0001 then the root name", self.rdata)
-	}
-	broken := ootsRecord{priority: 1}
-	if compareOOTSRecords(broken, self) <= 0 {
-		t.Error("a record without RDATA does not come last")
+	for _, recs := range [][]ootsRecord{{other, later}, {later, other}} {
+		if raw, _, targets := combineOOTSEndpoints(recs); raw["dot"] != 40 || targets[core.TransportDoT] != "a.example." {
+			t.Errorf("SvcPriority 1 with a target does not win over SvcPriority 2: %v %v", raw, targets)
+		}
 	}
 }

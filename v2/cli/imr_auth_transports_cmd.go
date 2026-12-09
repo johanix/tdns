@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -56,6 +57,18 @@ that transport (dot:30 port:1234), udp and tcp included. A record's port
 applies to every transport the record names; an older signal's do53 never
 takes one. The retry over TCP after truncation goes to the address and port
 that truncated, and forced TCP to the tcp port, or 53 when there is none.
+
+The OOTS column is laid out as webby's. A transport the signal sends to
+another host (an SVCB record's target) is not in the nameserver's cell: the
+cell ends "REDIRECT: <host>", and that host's own row says "TARGET:" and what
+is sent there, with weights, ports and paths, once when the nameservers that
+send there agree and else each "(from <nameserver>)". The answers sent there
+are counted in that host's row. A signal read through an alias (_dns.<ns>
+SVCB 0 <owner>) starts "ALIAS:" and the names it led to; the "." in the
+records there is the last one's host, so what they send is on its TARGET row.
+"IGNORED: N unvalidated redirects" counts the records with a target left out
+because the path to them did not validate Secure, each time the signal was
+read.
 
 --pct shows each transport's share of the row's answers instead of a count,
 and adds EXPECTED: the shares selection gives a query without PRIVACY (with
@@ -182,11 +195,13 @@ func checkAuthTransportsSort(mode string) error {
 		strings.Join(authTransportsSortModes[:last], ", "), authTransportsSortModes[last])
 }
 
-// advertisesOOTS reports whether the server gave a transport signal: anything
-// but "none" in the OOTS column. A signal that named no transport ("empty")
-// and a stub's configured or an operator's set one count.
+// advertisesOOTS reports whether the row goes with the signals in the "oots"
+// order: anything but "none" in the OOTS column. A signal that named no
+// transport ("empty"), a stub's configured or an operator's set one, one read
+// through an alias, one with records ignored, and a redirect target (whose
+// cell is what is sent to it) count.
 func advertisesOOTS(r tdns.ImrAuthTransportsRow) bool {
-	return len(r.Signal) > 0 || r.SignalSource != ""
+	return len(r.Signal) > 0 || r.SignalSource != "" || len(r.SignalAlias) > 0 || r.IgnoredRedirects > 0 || r.Target
 }
 
 // lessByLabel orders rows by server name from the right-hand label (TLD first),
@@ -307,8 +322,9 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 			fmt.Fprintln(tw, joinCells(cols, len(header)))
 		}
 	}
+	into := redirectsInto(rows)
 	for _, r := range rows {
-		group(r, authServerLabel(r), fmt.Sprint(len(r.Zones)), formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource))
+		group(r, authServerLabel(r), fmt.Sprint(len(r.Zones)), ootsCell(r, into))
 	}
 	// The evicted servers' counts, folded together, under the servers' rows
 	// and in the TOTAL, as client-transports shows its evicted clients'.
@@ -349,10 +365,10 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 }
 
 // authServerLabel is the server's name, marked when the row is a stub zone's
-// private instance or a redirect target's (Src "target") rather than the one
-// resolution shares.
+// private instance rather than the one resolution shares. A redirect
+// target's own instance says so in its OOTS cell (TARGET:), as webby has it.
 func authServerLabel(r tdns.ImrAuthTransportsRow) string {
-	if r.Shared {
+	if r.Shared || r.Target {
 		return r.Server
 	}
 	src := r.Src
@@ -364,43 +380,186 @@ func authServerLabel(r tdns.ImrAuthTransportsRow) string {
 
 // formatOOTSSignal renders a server's transport signal as it was given, in the
 // order of the table's columns: only the transports it named, an explicit zero
-// included. An encrypted transport's weight of 1 is marked: selection uses only
-// weights above 1. "none" when there was no signal, and "empty" when there was
+// included, each with its weight (ootsPart). An ALPN-only signal names each
+// transport at 100, as oots would, and is marked "alpn:"; an override is
+// marked "set:". "none" when there was no signal, and "empty" when there was
 // one that named no transport (an oots SvcParam without entries).
-func formatOOTSSignal(signal map[string]uint8, ports map[string]uint16, source string) string {
+func formatOOTSSignal(signal map[string]uint8, ports map[string]uint16, source, dohPath string, dohHTTP []string) string {
 	if len(signal) == 0 {
 		if source != "" {
 			return "empty"
 		}
 		return "none"
 	}
-	if source == "alpn" {
-		var parts []string
-		for _, t := range orderedTransports(signal) {
-			if ports[t] != 0 {
-				t += fmt.Sprintf(" port:%d", ports[t])
-			}
-			parts = append(parts, t)
-		}
-		return "alpn:" + strings.Join(parts, ",")
-	}
 	var parts []string
 	for _, t := range orderedTransports(signal) {
-		w := signal[t]
-		part := fmt.Sprintf("%s:%d", t, w)
-		if ports[t] != 0 {
-			part += fmt.Sprintf(" port:%d", ports[t])
-		}
-		if w == 1 && !cleartextToken(t) {
-			part += " (ignored)"
-		}
-		parts = append(parts, part)
+		parts = append(parts, ootsPart(t, signal[t], ports[t], dohPath, dohHTTP))
 	}
 	out := strings.Join(parts, " ")
-	if source == "operator" {
+	switch source {
+	case "alpn":
+		out = "alpn: " + out
+	case "operator":
 		out = "set: " + out
 	}
 	return out
+}
+
+// ootsPart is one transport of a signal: its weight, then a non-default port,
+// and for doh the dohpath and the HTTP versions when they are more than h2,
+// which DoH means without them. An encrypted transport's weight of 1 is
+// marked: selection uses only weights above 1.
+func ootsPart(t string, w uint8, port uint16, dohPath string, dohHTTP []string) string {
+	part := fmt.Sprintf("%s:%d", t, w)
+	if port != 0 {
+		part += fmt.Sprintf(" port:%d", port)
+	}
+	if t == "doh" && dohPath != "" {
+		part += " path:" + dohPath
+	}
+	if t == "doh" && len(dohHTTP) > 0 && !slices.Equal(dohHTTP, []string{"h2"}) {
+		part += " http:" + strings.Join(dohHTTP, ",")
+	}
+	if w == 1 && !cleartextToken(t) {
+		part += " (ignored)"
+	}
+	return part
+}
+
+// The OOTS column is laid out as webby lays it out. A nameserver's cell is
+// its signal with the transports it keeps (formatOOTSSignal), then
+// "REDIRECT:" and the hosts it sends the others to (SVCB targets), each once:
+// "dot:20 doq:40 + REDIRECT: doh.example.", or "REDIRECT: doh.example." when
+// it keeps none. What it sends there, with weights, ports and paths, is on
+// that host's own row, as "TARGET:" (redirectsInto). A signal read through an
+// alias starts with "ALIAS:" and the names it led to, without their _dns
+// label; the "." in the records there is the last one's host, so the
+// transports they send it are on its TARGET row and it is no REDIRECT here.
+// Records whose target was left out for want of a Secure path end the cell,
+// "IGNORED: N unvalidated redirects": the resolver counts them each time it
+// reads the signal, and keeps no names.
+func ootsCell(r tdns.ImrAuthTransportsRow, into map[string]string) string {
+	if r.Target {
+		if s := into[nameKey(r.Server)]; s != "" {
+			return "TARGET: " + s
+		}
+		return "TARGET" // no nameserver in the report sends anything here now
+	}
+	own, hosts := splitRedirects(r)
+	var alias []string
+	for _, owner := range r.SignalAlias {
+		alias = append(alias, withoutDNSLabel(owner))
+	}
+	if n := len(alias); n > 0 {
+		hosts = slices.DeleteFunc(hosts, func(h string) bool { return sameName(h, alias[n-1]) })
+	}
+	var parts []string
+	if len(alias) > 0 {
+		parts = append(parts, "ALIAS: "+strings.Join(alias, " -> "))
+	}
+	switch {
+	case len(own) > 0:
+		parts = append(parts, formatOOTSSignal(own, r.SignalPorts, r.SignalSource, r.SignalDoHPath, r.SignalDoHHTTP))
+	case len(hosts) == 0 && len(alias) == 0:
+		// "none" or "empty"; a signal of which every record was ignored
+		// shows only that.
+		if sig := formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource, r.SignalDoHPath, r.SignalDoHHTTP); sig != "none" || r.IgnoredRedirects == 0 {
+			parts = append(parts, sig)
+		}
+	}
+	if len(hosts) > 0 {
+		parts = append(parts, "REDIRECT: "+strings.Join(hosts, ", "))
+	}
+	switch n := r.IgnoredRedirects; {
+	case n == 1:
+		parts = append(parts, "IGNORED: 1 unvalidated redirect")
+	case n > 1:
+		parts = append(parts, fmt.Sprintf("IGNORED: %d unvalidated redirects", n))
+	}
+	return strings.Join(parts, " + ")
+}
+
+// splitRedirects splits r's signal into the transports it keeps and the
+// hosts, in transport order and each once, it sends the others to.
+func splitRedirects(r tdns.ImrAuthTransportsRow) (own map[string]uint8, hosts []string) {
+	own = map[string]uint8{}
+	for _, t := range orderedTransports(r.Signal) {
+		h := r.SignalTargets[t]
+		if h == "" || sameName(h, r.Server) {
+			own[t] = r.Signal[t]
+			continue
+		}
+		if !slices.ContainsFunc(hosts, func(x string) bool { return sameName(x, h) }) {
+			hosts = append(hosts, h)
+		}
+	}
+	return own, hosts
+}
+
+// redirectsInto is, per redirect target (nameKey), its row's OOTS cell after
+// "TARGET: ": the transports the nameservers in rows send there, each with
+// its weight, port and paths (ootsPart). Nameservers that send the same are
+// shown once; when they differ, each with the nameserver it is from:
+// "dot:40 (from ns1.example); dot:20 (from ns2.example)".
+func redirectsInto(rows []tdns.ImrAuthTransportsRow) map[string]string {
+	type from struct{ text, server string }
+	byTarget := map[string][]from{}
+	for _, r := range rows {
+		if r.Target {
+			continue
+		}
+		parts := map[string][]string{}
+		var order []string
+		for _, t := range orderedTransports(r.Signal) {
+			h := r.SignalTargets[t]
+			if h == "" || sameName(h, r.Server) {
+				continue
+			}
+			k := nameKey(h)
+			if _, seen := parts[k]; !seen {
+				order = append(order, k)
+			}
+			parts[k] = append(parts[k], ootsPart(t, r.Signal[t], r.SignalPorts[t], r.SignalDoHPath, r.SignalDoHHTTP))
+		}
+		for _, k := range order {
+			byTarget[k] = append(byTarget[k], from{text: strings.Join(parts[k], " "), server: r.Server})
+		}
+	}
+	out := map[string]string{}
+	for k, fs := range byTarget {
+		same := true
+		for _, f := range fs[1:] {
+			same = same && f.text == fs[0].text
+		}
+		if same {
+			out[k] = fs[0].text
+			continue
+		}
+		sort.Slice(fs, func(i, j int) bool { return fs[i].server < fs[j].server })
+		var l []string
+		for _, f := range fs {
+			l = append(l, f.text+" (from "+strings.TrimSuffix(f.server, ".")+")")
+		}
+		out[k] = strings.Join(l, "; ")
+	}
+	return out
+}
+
+// nameKey is a domain name as a map key: lower case, no final dot.
+func nameKey(name string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+}
+
+// sameName is whether a and b are one domain name, case and final dot aside.
+func sameName(a, b string) bool { return nameKey(a) == nameKey(b) }
+
+// withoutDNSLabel is owner without a leading _dns label: the host an alias
+// owner names.
+func withoutDNSLabel(owner string) string {
+	if len(owner) > 5 && strings.EqualFold(owner[:5], "_dns.") {
+		return owner[5:]
+	}
+	return owner
 }
 
 // formatExpected renders the shares selection gives a query at level (the

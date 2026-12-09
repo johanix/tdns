@@ -286,38 +286,35 @@ func TestSignalTokenFilter(t *testing.T) {
 	}
 }
 
-// The ALPN fallback is a received path too: alpn tokens that are not signal
-// tokens (do53-tcp, h2) are skipped, and an ALPN list naming none is not
-// applied. A tcp in the list is read, and not chosen. Case does not matter.
+// The ALPN fallback is a received path too, read as RFC 9461 has it (D2 of
+// the reader's evaluation): only the RFC ALPNs dot and doq, and h2 or h3 with
+// a dohpath, name transports, each at weight 100 with the absence defaults
+// (R4). ALPN identifiers are compared as written (RFC 7301). The oots tokens
+// (udp, tcp, do53, doh) and anything else are skipped, and an ALPN list
+// naming no transport is not applied. An HTTP version without a dohpath
+// drops the whole record (R5).
 func TestReceivedALPNSignalIgnoresOtherTokens(t *testing.T) {
 	run := func(alpn string) signalState {
 		s := cache.NewAuthServer(ootsTestNS)
-		applyAlpnSignalToServer(s, alpn)
+		set := &svcbSignalSet{}
+		set.add(mustRR(t, "_dns."+ootsTestNS+" 300 IN SVCB 1 . alpn="+alpn).(*dns.SVCB))
+		newTestImr(t).installSVCBSignal(s, set, notConfigured)
 		return stateOf(s)
 	}
 	base := run("dot,doq")
-	if base.Source != "alpn" || base.Weights[core.TransportDoT] != 100 {
-		t.Fatalf("the plain ALPN signal was not applied: %+v", base)
+	if base.Source != "alpn" || base.Weights[core.TransportDoT] != 100 || base.Weights[core.TransportDoQ] != 100 ||
+		base.Weights[core.TransportDo53] != 100 {
+		t.Fatalf("the plain ALPN signal was not applied with the absence defaults: %+v", base)
 	}
-	for _, alpn := range []string{"do53-tcp,dot,doq,h2", "DoT,DoQ"} {
+	for _, alpn := range []string{"do53-tcp,dot,doq,xyz", "dot,tcp,doq", "do53,dot,udp,doq,doh"} {
 		if got := run(alpn); !reflect.DeepEqual(got, base) {
 			t.Errorf("alpn %q: state %+v, want the same as dot,doq: %+v", alpn, got, base)
 		}
 	}
-	for _, alpn := range []string{"dot,tcp,doq", "dot, TCP ,doq"} {
-		got := run(alpn)
-		assertTCPNotChosen(t, "alpn "+alpn, got)
-		if !reflect.DeepEqual(chosenOf(got), chosenOf(base)) || got.Weights[core.TransportDo53TCP] != 100 {
-			t.Errorf("alpn %q: %+v, want the choice of dot,doq and tcp at 100: %+v", alpn, got, base)
+	for _, alpn := range []string{"DoT,DoQ", "do53-tcp,xyz", "dot,doq,h2", "do53,udp,tcp"} {
+		if got := run(alpn); got.Source != "" || len(got.Weights) != 0 {
+			t.Errorf("alpn %q was applied: %+v", alpn, got)
 		}
-	}
-	// do53 in an ALPN list is udp and tcp, as in oots.
-	if got := run("do53,dot"); got.Weights[core.TransportDo53] != 100 || got.Weights[core.TransportDo53TCP] != 100 ||
-		!reflect.DeepEqual(got.Transports, []core.Transport{core.TransportDo53, core.TransportDoT}) {
-		t.Errorf("alpn do53,dot: %+v, want udp and tcp at 100, Do53 and DoT chosen from", got)
-	}
-	if got := run("do53-tcp,h2,xyz"); got.Source != "" || len(got.Weights) != 0 {
-		t.Errorf("an ALPN list naming no signal token was applied: %+v", got)
 	}
 }
 

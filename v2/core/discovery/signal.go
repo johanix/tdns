@@ -6,10 +6,9 @@ package discovery
 
 /*
  * The transport signal reader: a server's _dns SVCB RRset read as the
- * transports it offers, with their weights and one endpoint each. dog and
- * tdns-traffic read signals through it, and tdns-imr is to move onto it, so
- * that they cannot drift apart. The rules are R1 to R10 of the DoH design
- * (2026-12-09):
+ * transports it offers, with their weights and one endpoint each. tdns-imr,
+ * dog and tdns-traffic all read signals through it, so they cannot drift
+ * apart. The rules are R1 to R10 of the DoH design (2026-12-09):
  *
  *   - oots names the transports and their weights; in a record with oots,
  *     alpn never adds a transport and never removes one (R1).
@@ -165,8 +164,10 @@ type SignalEndpoint struct {
 	// records for Target in the additional section.
 	Hints []net.IP
 	Extra []net.IP
-	// DoHPath is the dohpath URI template for doh, or the default (R6).
-	DoHPath string
+	// DoHPath is the dohpath URI template for doh, or the default (R6);
+	// DefaultDoHPath says the record gave none.
+	DoHPath        string
+	DefaultDoHPath bool
 	// HTTP are the HTTP versions doh is offered over, ALPNH2 and ALPNH3,
 	// in that order (R2, R3).
 	HTTP []string
@@ -386,6 +387,7 @@ func (sr signalRecord) endpoint(kind string, w uint8, opts SignalOptions) Signal
 		e.HTTP = slices.Clone(sr.http)
 		e.DoHPath = sr.rec.DoHPath
 		if e.DoHPath == "" {
+			e.DefaultDoHPath = true
 			e.DoHPath = opts.DoHPath
 		}
 		if e.DoHPath == "" {

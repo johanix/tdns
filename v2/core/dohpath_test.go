@@ -146,3 +146,52 @@ func TestDoHSpeaksHTTP2(t *testing.T) {
 		t.Errorf("the caller's TLS config was changed: NextProtos %q", own.NextProtos)
 	}
 }
+
+// ForDoHEndpoint reaches a DoH service by name at the address it is given:
+// the name goes out as the TLS server name and as the Host, and the query to
+// the path the template expands to. The client it was made from is left
+// alone.
+func TestForDoHEndpoint(t *testing.T) {
+	type seen struct{ path, host, sni string }
+	got := make(chan seen, 1)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		sni := ""
+		if req.TLS != nil {
+			sni = req.TLS.ServerName
+		}
+		got <- seen{req.URL.Path, req.Host, sni}
+		dohAnswer(w, req)
+	}))
+	defer ts.Close()
+	addr := strings.TrimPrefix(ts.URL, "https://")
+
+	base := NewDNSClient(TransportDoH, "443", nil)
+	c := base.ForDoHEndpoint("doh.example.test.", "doh.example.test", "/ns1.example.test/dns-query{?dns}")
+	if c == nil {
+		t.Fatal("ForDoHEndpoint returned nil for a DoH client")
+	}
+	m := new(dns.Msg)
+	m.SetQuestion("test.example.", dns.TypeA)
+	if _, _, err := c.Exchange(m, addr, false); err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+	want := seen{"/ns1.example.test/dns-query", "doh.example.test", "doh.example.test"}
+	if s := <-got; s != want {
+		t.Errorf("sent %+v, want %+v", s, want)
+	}
+	if base.DoHHost != "" || base.DoHPath != "" || base.TLSConfig.ServerName != "" {
+		t.Errorf("the base client changed: host %q path %q server name %q", base.DoHHost, base.DoHPath, base.TLSConfig.ServerName)
+	}
+
+	// Empty arguments keep what the base client does.
+	if _, _, err := base.ForDoHEndpoint("", "", "").Exchange(m, addr, false); err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+	if s := <-got; s.path != "/dns-query" || s.host != addr {
+		t.Errorf("with no name or template: sent %+v, want /dns-query to %s", s, addr)
+	}
+
+	if NewDNSClient(TransportDoT, "853", nil).ForDoHEndpoint("x.test", "x.test", "/q") != nil {
+		t.Error("ForDoHEndpoint made a client from a DoT one")
+	}
+}

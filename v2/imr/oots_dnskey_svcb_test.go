@@ -7,7 +7,6 @@ package imr
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -110,7 +109,9 @@ func TestTheDNSKEYBypassDoesNotDialABackedOffEndpoint(t *testing.T) {
 
 // A record whose mandatory SvcParam names a key tdns does not support is
 // ignored whole, oots and ALPN-only records alike, and gives no TLSA. The
-// other records of the RRset stay.
+// other records of the RRset stay. The hints are understood (D3 of the
+// reader's evaluation), and doh in alpn is no ALPN (D2): only the dot record
+// is left, read from alpn at weight 100 on its port.
 func TestARecordWithAnUnsupportedMandatoryKeyIsIgnored(t *testing.T) {
 	const owner = "_dns.ns.mandatory.example."
 	set := &svcbSignalSet{}
@@ -121,14 +122,15 @@ func TestARecordWithAnUnsupportedMandatoryKeyIsIgnored(t *testing.T) {
 	} {
 		set.add(mustRR(t, s).(*dns.SVCB))
 	}
-	if len(set.recs) != 0 {
-		t.Errorf("oots records %+v, want none", set.recs)
+	server := cache.NewAuthServer("ns.mandatory.example.")
+	newTestImr(t).installSVCBSignal(server, set, notConfigured)
+	got := server.GetReceivedSignal()
+	if got == nil || got.Source != "alpn" || len(got.Weights) != 1 || got.Weights[core.TransportDoT] != 100 ||
+		got.Ports[core.TransportDoT] != 1234 {
+		t.Errorf("received %+v, want alpn dot:100 on port 1234", got)
 	}
-	if len(set.alpn) != 1 || !slices.Equal(set.alpn[0].alpn, []string{"doh"}) || set.alpn[0].port != 4443 {
-		t.Errorf("ALPN records %+v, want only the doh one", set.alpn)
-	}
-	if svcbUsable(set.rrs[0].(*dns.SVCB)) {
-		t.Error("a record with an unsupported mandatory key is read for its TLSA")
+	if !svcbUsable(set.rrs[0].(*dns.SVCB)) || svcbUsable(set.rrs[1].(*dns.SVCB)) {
+		t.Error("TLSA: read from the record with an unsupported mandatory key, or not from the one with mandatory hints")
 	}
 	if len(set.rrs) != 3 {
 		t.Errorf("the set holds %d records of the RRset, want all 3", len(set.rrs))
@@ -143,10 +145,6 @@ func TestAnALPNIdentifierWithACommaStaysOne(t *testing.T) {
 		Priority: 1,
 		Target:   ".",
 		Value:    []dns.SVCBKeyValue{&dns.SVCBAlpn{Alpn: []string{"x,dot"}}},
-	}
-	rec, ok := alpnRecordFromSVCB(rr)
-	if ok && slices.Contains(rec.alpn, "dot") {
-		t.Errorf("ALPN tokens %v: dot from the identifier x,dot", rec.alpn)
 	}
 	server := cache.NewAuthServer("ns.alpn.example.")
 	set := &svcbSignalSet{}
