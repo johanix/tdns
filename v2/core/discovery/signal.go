@@ -217,6 +217,11 @@ func ReadSignal(owner string, answer, extra []dns.RR, opts SignalOptions) Signal
 	if set.Alias != "" {
 		return sig
 	}
+	if len(set.Malformed) > 0 {
+		// RFC 9460 section 2.2: a malformed record rejects the RRset.
+		sig.Ignored = dedup(append(set.Malformed, "malformed RRset rejected"))
+		return sig
+	}
 	dotHost := ""
 	if opts.AliasFrom != "" {
 		if h := dnsHost(set.Owner); !core.EqualNames(h, opts.AliasFrom) {

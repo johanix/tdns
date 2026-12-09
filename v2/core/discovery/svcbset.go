@@ -33,6 +33,11 @@ type SVCBSet struct {
 	Alias string
 	// Records are the ServiceMode records at the owner, in the order given.
 	Records []SVCBRecord
+	// Malformed says why the RRset is malformed, nil when it is not: a
+	// record whose mandatory list names a key twice, or names mandatory
+	// itself (RFC 9460 section 8). A client rejects the entire RRset then
+	// (section 2.2), whatever its other records hold.
+	Malformed []string
 }
 
 // SVCBRecord is one ServiceMode record, read.
@@ -59,11 +64,11 @@ type SVCBRecord struct {
 	// section that came with the RRset.
 	Extra []net.IP
 	// Usable is false for a record a client must ignore: one that makes a
-	// key mandatory that the reader does not understand, or that it does
-	// not hold (RFC 9460 section 8); one whose mandatory list is malformed
-	// (out of order, or naming mandatory itself); and one with
-	// no-default-alpn and no alpn, which is not self-consistent (section
-	// 7.1.1, which section 2.4.3 has a client reject). Problems say which.
+	// key mandatory that the reader does not understand (RFC 9460 section
+	// 8); one that is not self-consistent (section 2.4.3), because it makes
+	// a key mandatory that it does not hold (section 8) or has
+	// no-default-alpn and no alpn (section 7.1.1); and one that is
+	// malformed (SVCBSet.Malformed). Problems say which.
 	Usable   bool
 	Problems []string
 }
@@ -87,12 +92,22 @@ func ReadSVCB(owner string, rrs, extra []dns.RR, understood func(dns.SVCBKey) bo
 			}
 			continue
 		}
-		set.Records = append(set.Records, readSVCBRecord(sv, set.Owner, extra, understood))
+		r, malformed := readSVCBRecord(sv, set.Owner, extra, understood)
+		set.Records = append(set.Records, r)
+		set.Malformed = append(set.Malformed, malformed...)
 	}
 	return set
 }
 
-func readSVCBRecord(sv *dns.SVCB, owner string, extra []dns.RR, understood func(dns.SVCBKey) bool) SVCBRecord {
+// readSVCBRecord reads one ServiceMode record, and says why it is
+// malformed, nil when it is not.
+//
+// The order of the mandatory list is not judged. On the wire the keys are in
+// increasing order (RFC 9460 section 8), but in presentation format any order
+// is valid; the dns library keeps the order it was given whichever way the
+// record came, and sorts the keys when it packs them, so a decoded record
+// cannot show which way it came.
+func readSVCBRecord(sv *dns.SVCB, owner string, extra []dns.RR, understood func(dns.SVCBKey) bool) (SVCBRecord, []string) {
 	r := SVCBRecord{RR: sv, Priority: sv.Priority, Usable: true}
 	var mandatory []dns.SVCBKey
 	present := map[dns.SVCBKey]bool{}
@@ -115,15 +130,20 @@ func readSVCBRecord(sv *dns.SVCB, owner string, extra []dns.RR, understood func(
 			r.DoHPath = v.Template
 		}
 	}
-	for i, k := range mandatory {
+	var malformed []string
+	listed := map[dns.SVCBKey]bool{}
+	for _, k := range mandatory {
 		switch {
 		case k == dns.SVCB_MANDATORY:
-			r.Problems = append(r.Problems, "mandatory lists mandatory")
-			r.Usable = false
-		case i > 0 && k <= mandatory[i-1]:
-			r.Problems = append(r.Problems, "mandatory keys out of order")
-			r.Usable = false
+			malformed = append(malformed, "mandatory lists mandatory")
+		case listed[k]:
+			malformed = append(malformed, "mandatory lists "+k.String()+" twice")
 		}
+		listed[k] = true
+	}
+	if len(malformed) > 0 {
+		r.Problems = append(r.Problems, malformed...)
+		r.Usable = false
 	}
 	for _, k := range mandatory {
 		if understood != nil && !understood(k) && k != dns.SVCB_MANDATORY {
@@ -146,7 +166,7 @@ func readSVCBRecord(sv *dns.SVCB, owner string, extra []dns.RR, understood func(
 		r.Dot, r.Target = true, owner
 	}
 	r.Extra = addrsIn(extra, r.Target)
-	return r
+	return r, malformed
 }
 
 // addrsIn are the addresses the A and AAAA records for name in rrs hold.

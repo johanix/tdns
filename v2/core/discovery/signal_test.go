@@ -359,10 +359,12 @@ func TestPortRefused(t *testing.T) {
 	}
 }
 
-// A malformed mandatory list (out of order, or naming mandatory itself) and
-// no-default-alpn without alpn make a record unusable: RFC 9460 sections 8,
-// 7.1.1 and 2.4.3. The wire decoder checks neither, so the records are built
-// as they would arrive.
+// A mandatory list that names a key twice, or names mandatory itself, is
+// malformed (RFC 9460 section 8), and a client rejects the whole RRset
+// (section 2.2). A list in any order is not: presentation format allows it,
+// and the wire order cannot be told once decoded. no-default-alpn without
+// alpn is not self-consistent (section 7.1.1): that record alone is
+// rejected (section 2.4.3).
 func TestReadSVCBMalformedRecords(t *testing.T) {
 	rec := func(values ...dns.SVCBKeyValue) dns.RR {
 		return &dns.SVCB{Hdr: dns.RR_Header{Name: sigOwner, Rrtype: dns.TypeSVCB, Class: dns.ClassINET},
@@ -371,18 +373,39 @@ func TestReadSVCBMalformedRecords(t *testing.T) {
 	alpn := &dns.SVCBAlpn{Alpn: []string{"dot"}}
 	port := &dns.SVCBPort{Port: 8853}
 	for _, c := range []struct {
-		rr   dns.RR
-		want string // "" for usable
+		rr        dns.RR
+		problems  string // "" for usable
+		malformed bool
 	}{
-		{rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_ALPN, dns.SVCB_PORT}}, alpn, port), ""},
-		{rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_PORT, dns.SVCB_ALPN}}, alpn, port), "mandatory keys out of order"},
-		{rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_MANDATORY, dns.SVCB_ALPN}}, alpn), "mandatory lists mandatory"},
-		{rec(&dns.SVCBNoDefaultAlpn{}, port), "no-default-alpn without alpn"},
-		{rec(alpn, &dns.SVCBNoDefaultAlpn{}), ""},
+		{rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_ALPN, dns.SVCB_PORT}}, alpn, port), "", false},
+		{rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_PORT, dns.SVCB_ALPN}}, alpn, port), "", false},
+		{rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_PORT, dns.SVCB_PORT}}, port), "mandatory lists port twice", true},
+		{rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_MANDATORY, dns.SVCB_ALPN}}, alpn), "mandatory lists mandatory", true},
+		{rec(&dns.SVCBNoDefaultAlpn{}, port), "no-default-alpn without alpn", false},
+		{rec(alpn, &dns.SVCBNoDefaultAlpn{}), "", false},
 	} {
-		r := ReadSVCB(sigOwner, []dns.RR{c.rr}, nil, SignalKey).Records[0]
-		if got := strings.Join(r.Problems, ","); r.Usable != (c.want == "") || got != c.want {
-			t.Errorf("%s: usable %v, problems %q, want %q", c.rr, r.Usable, got, c.want)
+		set := ReadSVCB(sigOwner, []dns.RR{c.rr}, nil, SignalKey)
+		r := set.Records[0]
+		if got := strings.Join(r.Problems, ","); r.Usable != (c.problems == "") || got != c.problems ||
+			(len(set.Malformed) > 0) != c.malformed {
+			t.Errorf("%s: usable %v, problems %q, malformed %q; want %q, malformed %v",
+				c.rr, r.Usable, got, set.Malformed, c.problems, c.malformed)
 		}
+	}
+
+	// A malformed record rejects the RRset: the valid record beside it is
+	// not read either. A record that is only not self-consistent leaves
+	// the others.
+	valid := `1 . oots="dot:30"`
+	bad := rec(&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_MANDATORY}}, &dns.SVCBOots{Oots: []dns.SVCBOotsEntry{{Proto: "doq", Weight: 20}}})
+	s := ReadSignal(sigOwner, append(rrs(t, sigOwner+" 60 IN SVCB "+valid), bad), nil, SignalOptions{})
+	if s.Source != "" || len(s.Endpoints) != 0 ||
+		strings.Join(s.Ignored, ",") != "mandatory lists mandatory,malformed RRset rejected" {
+		t.Errorf("RRset with a malformed record: %q %s, ignored %q", s.Source, epsStr(s.Endpoints), s.Ignored)
+	}
+	inconsistent := rec(&dns.SVCBNoDefaultAlpn{}, &dns.SVCBOots{Oots: []dns.SVCBOotsEntry{{Proto: "doq", Weight: 20}}})
+	s = ReadSignal(sigOwner, append(rrs(t, sigOwner+" 60 IN SVCB "+valid), inconsistent), nil, SignalOptions{})
+	if epsStr(s.Endpoints) != "dot:30@self:853" {
+		t.Errorf("RRset with a record that is not self-consistent: %s", epsStr(s.Endpoints))
 	}
 }
