@@ -107,6 +107,14 @@ func (rrcache *RRsetCacheT) keptProof(rrset *core.RRset) []*core.RRset {
 // Data from a zone the server this resolver runs in is authoritative for
 // (AnsweredLocally) is the server's own, and is not held to the proof.
 func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.RRset, authority []*core.RRset) (AnswerVerdict, error) {
+	return rrcache.validateExpansionOf(ctx, rrset, authority, true)
+}
+
+// validateExpansionOf is validateExpansion. local lets data from a zone the
+// server is authoritative for go without the proof; it is off for an RRset
+// that one server served (ValidateServedRRset): that is the server's reply,
+// whatever zones this resolver's own server holds.
+func (rrcache *RRsetCacheT) validateExpansionOf(ctx context.Context, rrset *core.RRset, authority []*core.RRset, local bool) (AnswerVerdict, error) {
 	owner := answerOwner(rrset)
 	own, exp := splitExpansionSignatures(rrset)
 	v := AnswerVerdict{Proof: wildcardProofSets(authority, signersOf(exp))}
@@ -124,7 +132,7 @@ func (rrcache *RRsetCacheT) validateExpansion(ctx context.Context, rrset *core.R
 		v.Proof = nil
 		return v, nil
 	}
-	if rrcache.answeredLocally(owner, rrset.RRtype) {
+	if local && rrcache.answeredLocally(owner, rrset.RRtype) {
 		return v, nil
 	}
 	v.State, v.EDECode, v.EDEText = rrcache.wildcardAnswerProof(ctx, sig.SignerName, owner, sig.Labels, v.Proof)

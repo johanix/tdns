@@ -127,4 +127,21 @@ func TestAServedRRsetWithAnExpansionSignatureAloneIsNotSecure(t *testing.T) {
 	if v, _ := rrcache.ValidateServedRRset(ctx, served); v.State == ValidationStateSecure {
 		t.Fatal("ValidateServedRRset: secure on an expansion signature with no proof: the cached verdict was taken")
 	}
+
+	// The server this resolver runs in is authoritative for the zone: its own
+	// data goes without the proof, but a reply another server served does not
+	// (CodeRabbit on tdns #1302).
+	rrcache.Resolver = localResolver{}
+	if v, _ := rrcache.ValidateAnswer(ctx, served, nil); v.State != ValidationStateSecure {
+		t.Fatalf("ValidateAnswer with local authority: %s, want secure: the server's own data", ValidationStateToString[v.State])
+	}
+	if v, _ := rrcache.ValidateServedRRset(ctx, served); v.State == ValidationStateSecure {
+		t.Fatal("ValidateServedRRset with local authority: secure on an expansion signature with no proof")
+	}
 }
+
+// localResolver answers every name in process, from a zone the server it
+// runs in is authoritative for, and fetches nothing.
+type localResolver struct{ testResolver }
+
+func (localResolver) AnsweredLocally(string, uint16) bool { return true }

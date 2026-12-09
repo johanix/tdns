@@ -364,7 +364,8 @@ func (rrcache *RRsetCacheT) ValidateRRsetVerdict(ctx context.Context, rrset *cor
 // The signer's keys are still the cache's, chained from the trust anchor as
 // for any validation. An RRset with an expansion signature has no authority
 // section here to prove its owner absent (ValidateAnswer): only a signature
-// over the owner itself validates it. Like ValidateRRset, it lowers the TTLs
+// over the owner itself validates it, also where the server this resolver
+// runs in is authoritative for the zone (AnsweredLocally). Like ValidateRRset, it lowers the TTLs
 // of a Secure RRset's records to what is left of the signature that
 // validated it (capTTLToSignature); a caller that keeps the TTLs served
 // passes a copy.
@@ -398,7 +399,7 @@ func (rrcache *RRsetCacheT) validateRRsetReusing(ctx context.Context, rrset *cor
 	// Served afresh, it has no proof but the one it came with: none.
 	if rrset.RRtype != dns.TypeDNSKEY && hasExpansionSignature(rrset) {
 		if !reuse {
-			v, err := rrcache.validateExpansion(ctx, rrset, nil)
+			v, err := rrcache.validateExpansionOf(ctx, rrset, nil, false)
 			var why bogusReason
 			if v.State == ValidationStateBogus {
 				why = bogusReason{code: v.EDECode, text: v.EDEText, keys: v.SignerKeysBogus}
