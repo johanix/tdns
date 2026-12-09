@@ -113,7 +113,8 @@ type Signal struct {
 	// Alias is the TargetName of an AliasMode record at the owner, ""
 	// when there is none. With one there is no signal here: the
 	// ServiceMode records beside it are not read (RFC 9460 section 2.4.1),
-	// and the caller follows the alias if it will.
+	// and the caller follows the alias if it will. A malformed record
+	// beside it rejects the RRset, the alias too: Alias is then "".
 	Alias string
 	// Source is SourceOOTS or SourceALPN when a record offers a transport,
 	// "" when none does.
@@ -213,12 +214,14 @@ type signalRecord struct {
 func ReadSignal(owner string, answer, extra []dns.RR, opts SignalOptions) Signal {
 	set := ReadSVCB(owner, answer, extra, SignalKey)
 	sig := Signal{Owner: set.Owner, Records: len(set.Records), Alias: set.Alias}
-	if set.Alias != "" {
+	if len(set.Malformed) > 0 {
+		// RFC 9460 section 2.2: a malformed record rejects the RRset, an
+		// AliasMode record in it included.
+		sig.Alias = ""
+		sig.Ignored = dedup(append(set.Malformed, "malformed RRset rejected"))
 		return sig
 	}
-	if len(set.Malformed) > 0 {
-		// RFC 9460 section 2.2: a malformed record rejects the RRset.
-		sig.Ignored = dedup(append(set.Malformed, "malformed RRset rejected"))
+	if set.Alias != "" {
 		return sig
 	}
 	dotHost := ""

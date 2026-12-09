@@ -390,6 +390,13 @@ func TestReadSVCBMalformedRecords(t *testing.T) {
 		strings.Join(s.Ignored, ",") != "mandatory lists mandatory,malformed RRset rejected" {
 		t.Errorf("RRset with a malformed record: %q %s, ignored %q", s.Source, epsStr(s.Endpoints), s.Ignored)
 	}
+	// An AliasMode record beside a malformed record is rejected with the
+	// RRset: no alias to follow.
+	s = ReadSignal(sigOwner, append(rrs(t, sigOwner+" 60 IN SVCB 0 alias.example.test."), bad), nil, SignalOptions{})
+	if s.Alias != "" || s.Source != "" ||
+		strings.Join(s.Ignored, ",") != "mandatory lists mandatory,malformed RRset rejected" {
+		t.Errorf("alias beside a malformed record: alias %q, %q, ignored %q", s.Alias, s.Source, s.Ignored)
+	}
 	inconsistent := rec(&dns.SVCBNoDefaultAlpn{}, &dns.SVCBOots{Oots: []dns.SVCBOotsEntry{{Proto: "doq", Weight: 20}}})
 	s = ReadSignal(sigOwner, append(rrs(t, sigOwner+" 60 IN SVCB "+valid), inconsistent), nil, SignalOptions{})
 	if epsStr(s.Endpoints) != "dot:30@self:853" {
