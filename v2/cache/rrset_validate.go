@@ -354,9 +354,37 @@ func (rrcache *RRsetCacheT) ValidateRRsetVerdict(ctx context.Context, rrset *cor
 	return v, err
 }
 
+// ValidateServedRRset is ValidateRRset for an RRset as one server served it:
+// it is validated afresh, and a verdict cached for the same name and type is
+// never taken (reusableVerdict). A caller that asks each of a zone's servers
+// for the same RRset, and reads each reply on its own, gets that reply's own
+// verdict: ValidateRRset returns the verdict stored with an entry that holds
+// the same RRs and RRSIGs, reached at another time, with the keys of then.
+//
+// The signer's keys are still the cache's, chained from the trust anchor as
+// for any validation. An RRset with an expansion signature has no authority
+// section here to prove its owner absent (ValidateAnswer): only a signature
+// over the owner itself validates it. Like ValidateRRset, it lowers the TTLs
+// of a Secure RRset's records to what is left of the signature that
+// validated it (capTTLToSignature); a caller that keeps the TTLs served
+// passes a copy.
+func (rrcache *RRsetCacheT) ValidateServedRRset(ctx context.Context, rrset *core.RRset) (AnswerVerdict, error) {
+	state, why, err := rrcache.validateRRsetReusing(ctx, rrset, false)
+	v := AnswerVerdict{State: state}
+	v.setBogusReason(why)
+	return v, err
+}
+
 // validateRRset is ValidateRRset, and says why an RRset that is Bogus is:
 // what ValidateAnswer serves with it.
 func (rrcache *RRsetCacheT) validateRRset(ctx context.Context, rrset *core.RRset) (ValidationState, bogusReason, error) {
+	return rrcache.validateRRsetReusing(ctx, rrset, true)
+}
+
+// validateRRsetReusing is validateRRset, taking a verdict cached for the
+// RRset when reuse is set (reusableVerdict), and validating it afresh when
+// it is not (ValidateServedRRset).
+func (rrcache *RRsetCacheT) validateRRsetReusing(ctx context.Context, rrset *core.RRset, reuse bool) (ValidationState, bogusReason, error) {
 	if rrcache == nil {
 		return ValidationStateNone, bogusReason{}, fmt.Errorf("rrcache is nil; nothing to validate")
 	}
@@ -367,12 +395,23 @@ func (rrcache *RRsetCacheT) validateRRset(ctx context.Context, rrset *core.RRset
 
 	// An RRset synthesized from a wildcard is judged with the proof kept on
 	// its cache entry (wildcard_answer.go).
+	// Served afresh, it has no proof but the one it came with: none.
 	if rrset.RRtype != dns.TypeDNSKEY && hasExpansionSignature(rrset) {
+		if !reuse {
+			v, err := rrcache.validateExpansion(ctx, rrset, nil)
+			var why bogusReason
+			if v.State == ValidationStateBogus {
+				why = bogusReason{code: v.EDECode, text: v.EDEText, keys: v.SignerKeysBogus}
+			}
+			return v.State, why, err
+		}
 		return rrcache.validateWithKeptProof(ctx, rrset)
 	}
 
-	if state, why, ok := rrcache.reusableVerdict(rrset); ok {
-		return state, why, nil
+	if reuse {
+		if state, why, ok := rrcache.reusableVerdict(rrset); ok {
+			return state, why, nil
+		}
 	}
 
 	if rrcache.Debug {
@@ -1128,6 +1167,24 @@ func (rrcache *RRsetCacheT) ValidateNegativeResponse(ctx context.Context, qname 
 // knows of its zone (unsignedDenialState).
 func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qtype uint16, rcode uint8,
 	negAuthority []*core.RRset) (DenialVerdict, error) {
+	return rrcache.validateDenial(ctx, qname, qtype, rcode, negAuthority, true)
+}
+
+// ValidateServedDenial is ValidateDenial for a denial as one server served
+// it: each RRset of negAuthority is validated afresh (ValidateServedRRset),
+// and a verdict cached for the same name and type is never taken. A caller
+// that asks each of a zone's servers, and reads each reply on its own, gets
+// that reply's own verdict.
+func (rrcache *RRsetCacheT) ValidateServedDenial(ctx context.Context, qname string, qtype uint16, rcode uint8,
+	negAuthority []*core.RRset) (DenialVerdict, error) {
+	return rrcache.validateDenial(ctx, qname, qtype, rcode, negAuthority, false)
+}
+
+// validateDenial is ValidateDenial, taking the verdicts cached for its RRsets
+// when reuse is set, and validating each afresh when it is not
+// (ValidateServedDenial).
+func (rrcache *RRsetCacheT) validateDenial(ctx context.Context, qname string, qtype uint16, rcode uint8,
+	negAuthority []*core.RRset, reuse bool) (DenialVerdict, error) {
 	if len(negAuthority) == 0 {
 		return DenialVerdict{State: ValidationStateNone, Rcode: rcode}, fmt.Errorf("no negative authority RRsets to validate")
 	}
@@ -1212,7 +1269,7 @@ func (rrcache *RRsetCacheT) ValidateDenial(ctx context.Context, qname string, qt
 		if zs := zoneProofSet(set, zoneName); zs != nil {
 			set, counts = zs, true
 		}
-		vstate, why, err := rrcache.validateRRset(ctx, set)
+		vstate, why, err := rrcache.validateRRsetReusing(ctx, set, reuse)
 		if err != nil {
 			return DenialVerdict{State: vstate, Rcode: rcode}, err
 		}
