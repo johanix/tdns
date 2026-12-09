@@ -176,17 +176,24 @@ of server is decided by its answer, not by how it was written:
   whatever RA says, since only a resolver answers that name.
 - **A resolver** is asked `_dns.resolver.arpa. SVCB` (RFC 9462, DDR); one
   given by name may answer `_dns.<name> SVCB` with the public record (RFC 9462
-  section 5). Its endpoints are alpn `dot`, `doq` and `h2` with a `dohpath`,
-  and each gets a verdict from a TLS handshake: **verified** (the chain
+  section 5). Its endpoints are alpn `dot`, `doq`, and `h2` or `h3` with a
+  `dohpath` (DoH; offered over `h3` alone it is reported and not used, as
+  dog's discovery has no HTTP/3 client), and each gets a verdict from a TLS
+  handshake: **verified** (the chain
   verifies and the certificate names the resolver's address, or its name when
   it was found by name), **opportunistic** (a private or local resolver
   designating its own address) or **unverified**.
 - **An auth server** is asked `_dns.<name> SVCB`, and its signal is the oots
-  SvcParam. One given by address is named by its PTR. NOTAUTH or REFUSED has
-  the system resolver asked the same question. Its endpoints get the shares a
-  tdns resolver would give them: each encrypted transport with a weight above
-  1 has that weight as its percentage, udp the rest, capped by its own weight.
-- **No signal, or no answer**, leaves udp, with a warning.
+  SvcParam, or, in an RRset where no record has oots, alpn as a resolver's is
+  read, each transport at weight 100 (an "alpn signal"). One given by address
+  is named by its PTR. NOTAUTH or REFUSED has the system resolver asked the
+  same question. Its endpoints get the shares a tdns resolver would give
+  them: each encrypted transport with a weight above 1 has that weight as its
+  percentage, udp the rest, capped by its own weight.
+- **No signal, or no answer**, leaves udp, with a warning. A port on the
+  bad-port list sends a record's transports to the server itself on their
+  default ports, and a record whose alpn names `h2` or `h3` with no
+  `dohpath` is ignored whole; the report lists both.
 
 The report comes first, as `;;` comments, within 72 columns behind them:
 
@@ -195,8 +202,7 @@ The report comes first, as `;;` comments, within 72 columns behind them:
 ;;   asked _dns.resolver.arpa. SVCB: resolver-style signal
 ;;   dot 192.0.2.1:853 33% verified dns.example.net
 ;;   doq 192.0.2.1:853 33% verified dns.example.net
-;;   doh 192.0.2.1:443 33% verified dns.example.net /dns-query{?dns}
-;;   ignored: alpn h3
+;;   doh 192.0.2.1:443 33% verified dns.example.net /dns-query{?dns} h2
 ;; query over dot 192.0.2.1:853 (verified)
 ```
 
