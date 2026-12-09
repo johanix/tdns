@@ -241,13 +241,13 @@ func TestFormatOOTSSignal(t *testing.T) {
 		{map[string]uint8{"doq": 100, "dot": 100}, "alpn", "alpn: dot:100 doq:100"},
 		{map[string]uint8{"dot": 50}, "operator", "set: dot:50"},
 	} {
-		if got := formatOOTSSignal(tc.signal, nil, nil, tc.source, "", nil); got != tc.want {
+		if got := formatOOTSSignal(tc.signal, nil, tc.source, "", nil); got != tc.want {
 			t.Errorf("formatOOTSSignal(%v, %q) = %q, want %q", tc.signal, tc.source, got, tc.want)
 		}
 	}
 	got := formatOOTSSignal(
 		map[string]uint8{"dot": 30, "doq": 20},
-		map[string]uint16{"dot": 1234, "doq": 1235}, nil,
+		map[string]uint16{"dot": 1234, "doq": 1235},
 		"oots", "", nil,
 	)
 	if got != "dot:30 port:1234 doq:20 port:1235" {
@@ -255,33 +255,95 @@ func TestFormatOOTSSignal(t *testing.T) {
 	}
 	got = formatOOTSSignal(
 		map[string]uint8{"dot": 100, "doh": 100},
-		map[string]uint16{"dot": 1234}, nil,
+		map[string]uint16{"dot": 1234},
 		"alpn", "", []string{"h2"},
 	)
 	if got != "alpn: dot:100 port:1234 doh:100" {
 		t.Errorf("formatOOTSSignal alpn with ports = %q", got)
 	}
 	// alpn=h2 with a dohpath reads as doh at 100, the path beside it.
-	got = formatOOTSSignal(map[string]uint8{"doh": 100}, nil, nil, "alpn", "/ns1.example.net/dns-query{?dns}", nil)
+	got = formatOOTSSignal(map[string]uint8{"doh": 100}, nil, "alpn", "/ns1.example.net/dns-query{?dns}", nil)
 	if got != "alpn: doh:100 path:/ns1.example.net/dns-query{?dns}" {
 		t.Errorf("formatOOTSSignal alpn h2 with a dohpath = %q", got)
 	}
 	// h3 beside h2 is shown; h2 alone is what DoH means and is not.
-	got = formatOOTSSignal(map[string]uint8{"doh": 40}, nil, nil, "oots", "/q{?dns}", []string{"h2", "h3"})
+	got = formatOOTSSignal(map[string]uint8{"doh": 40}, nil, "oots", "/q{?dns}", []string{"h2", "h3"})
 	if got != "doh:40 path:/q{?dns} http:h2,h3" {
 		t.Errorf("formatOOTSSignal doh over h2 and h3 = %q", got)
 	}
-	// A record with a target: the host follows its transports, before the
-	// port; a transport at the server itself has none.
-	got = formatOOTSSignal(map[string]uint8{"dot": 30, "doh": 100}, map[string]uint16{"dot": 8853},
-		map[string]string{"dot": "dot.example.net.", "doh": "doh.example.net."}, "alpn",
-		"/ns1.example.net/dns-query{?dns}", []string{"h2", "h3"})
-	if got != "alpn: dot:30 target:dot.example.net. port:8853 doh:100 target:doh.example.net. path:/ns1.example.net/dns-query{?dns} http:h2,h3" {
-		t.Errorf("formatOOTSSignal with targets = %q", got)
+}
+
+// ootsTestRows are nameservers whose signals send transports to other hosts
+// (SVCB targets), through an alias too, with records ignored, and the
+// targets' own rows.
+func ootsTestRows() []tdns.ImrAuthTransportsRow {
+	return []tdns.ImrAuthTransportsRow{
+		// All of its DoH at a front: no transport kept.
+		{Server: "kakapo.example.", Shared: true, Signal: map[string]uint8{"doh": 100}, SignalSource: "alpn",
+			SignalTargets: map[string]string{"doh": "doh.example."}, SignalDoHPath: "/kakapo.example/dns-query{?dns}",
+			SignalDoHHTTP: []string{"h2", "h3"}},
+		{Server: "doh.example.", Src: "target", Target: true},
+		// udp, tcp and doq kept, dot at a target with a port; a second
+		// nameserver sends the same there, a third something else.
+		{Server: "ns2.prov.example.", Shared: true, Signal: map[string]uint8{"udp": 10, "tcp": 10, "dot": 40, "doq": 50},
+			SignalSource: "oots", SignalTargets: map[string]string{"dot": "dot.prov.example."}, SignalPorts: map[string]uint16{"dot": 8853}},
+		{Server: "ns2.brand.example.", Shared: true, Signal: map[string]uint8{"dot": 40}, SignalSource: "oots",
+			SignalTargets: map[string]string{"dot": "DOT.prov.example"}, SignalPorts: map[string]uint16{"dot": 8853}},
+		{Server: "dot.prov.example.", Src: "target", Target: true},
+		{Server: "ns1.odd.example.", Shared: true, Signal: map[string]uint8{"dot": 30}, SignalSource: "oots",
+			SignalTargets: map[string]string{"dot": "dot2.prov.example."}},
+		{Server: "ns2.odd.example.", Shared: true, Signal: map[string]uint8{"dot": 20}, SignalSource: "oots",
+			SignalTargets: map[string]string{"dot": "dot2.prov.example."}},
+		{Server: "dot2.prov.example.", Src: "target", Target: true},
+		// Read through an alias: its "." records go to the alias host, a
+		// record of its own to another target.
+		{Server: "ns2.vanity.example.", Shared: true, Signal: map[string]uint8{"dot": 30, "doq": 60}, SignalSource: "oots",
+			SignalAlias:   []string{"_dns.ns2.prov-a.example."},
+			SignalTargets: map[string]string{"dot": "ns2.prov-a.example.", "doq": "doq.prov-a.example."}},
+		{Server: "ns2.prov-a.example.", Src: "target", Target: true},
+		{Server: "doq.prov-a.example.", Src: "target", Target: true},
+		// A target that its own nameserver names stays its own; one record
+		// ignored; and a signal of which every record was ignored.
+		{Server: "ns3.example.", Shared: true, Signal: map[string]uint8{"dot": 30}, SignalSource: "oots",
+			SignalTargets: map[string]string{"dot": "NS3.example."}, IgnoredRedirects: 1},
+		{Server: "ns4.example.", Shared: true, IgnoredRedirects: 3},
+		// A target that no nameserver in the report sends to now.
+		{Server: "old.example.", Src: "target", Target: true},
 	}
-	got = formatOOTSSignal(map[string]uint8{"dot": 30, "doq": 20}, nil, map[string]string{"doq": "doq.example.net."}, "oots", "", nil)
-	if got != "dot:30 doq:20 target:doq.example.net." {
-		t.Errorf("formatOOTSSignal with one transport at a target = %q", got)
+}
+
+// The OOTS column as webby has it: REDIRECT on the nameserver, TARGET and
+// what is sent there on the target's row, ALIAS for a signal read through
+// one, and the ignored records counted.
+func TestOOTSCell(t *testing.T) {
+	rows := ootsTestRows()
+	into := redirectsInto(rows)
+	want := map[string]string{
+		"kakapo.example.":     "REDIRECT: doh.example.",
+		"doh.example.":        "TARGET: doh:100 path:/kakapo.example/dns-query{?dns} http:h2,h3",
+		"ns2.prov.example.":   "udp:10 tcp:10 doq:50 + REDIRECT: dot.prov.example.",
+		"ns2.brand.example.":  "REDIRECT: DOT.prov.example",
+		"dot.prov.example.":   "TARGET: dot:40 port:8853",
+		"dot2.prov.example.":  "TARGET: dot:30 (from ns1.odd.example); dot:20 (from ns2.odd.example)",
+		"ns2.vanity.example.": "ALIAS: ns2.prov-a.example. + REDIRECT: doq.prov-a.example.",
+		"ns2.prov-a.example.": "TARGET: dot:30",
+		"doq.prov-a.example.": "TARGET: doq:60",
+		"ns3.example.":        "dot:30 + IGNORED: 1 unvalidated redirect",
+		"ns4.example.":        "IGNORED: 3 unvalidated redirects",
+		"old.example.":        "TARGET",
+	}
+	for _, r := range rows {
+		w, ok := want[r.Server]
+		if !ok {
+			continue
+		}
+		if got := ootsCell(r, into); got != w {
+			t.Errorf("%s: OOTS %q, want %q", r.Server, got, w)
+		}
+	}
+	// A target's row has no "(target)" by its name: its OOTS says so.
+	if got := authServerLabel(rows[1]); got != "doh.example." {
+		t.Errorf("target label %q", got)
 	}
 }
 
@@ -458,8 +520,10 @@ func TestFormatAuthTransportsSortStubAndCase(t *testing.T) {
 
 // advertisesOOTS is the OOTS column's "none", seen from the row.
 func TestAdvertisesOOTSMatchesTheColumn(t *testing.T) {
-	for _, r := range sortTestRows() {
-		col := formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalTargets, r.SignalSource, r.SignalDoHPath, r.SignalDoHHTTP)
+	rows := append(sortTestRows(), ootsTestRows()...)
+	into := redirectsInto(rows)
+	for _, r := range rows {
+		col := ootsCell(r, into)
 		if got, want := advertisesOOTS(r), col != "none"; got != want {
 			t.Errorf("%s: advertisesOOTS = %v, but the OOTS column says %q", r.Server, got, col)
 		}
