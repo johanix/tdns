@@ -3544,27 +3544,23 @@ func ootsSignal(raw map[string]uint8) (spec cache.SignalSpec, ok bool) {
 	return spec, len(spec.Weights) > 0
 }
 
-// alpnSignal decodes a received ALPN list, the tokens in the order the
-// server gave them, as the signal cache.BuildSignal builds. A received ALPN
-// list is a received signal too, so only signal tokens count
-// (core.IsSignalToken, after lower-casing): an `alpn=do53-tcp` or `alpn=h2`
-// gives nothing through core.StringToTransport's operator aliases. Each token
-// listed weighs 100, and do53 is the shorthand for udp and tcp, as in oots.
-// ok is false when no token is left.
+// alpnSignal decodes a received ALPN list as the signal cache.BuildSignal
+// builds: alpn="foo" reads as oots="foo:100". Each token listed weighs 100,
+// and the absence defaults apply as they do to oots (udp and tcp 100, the
+// encrypted transports 0), so alpn=doh is doh and udp at 100 each, not doh
+// alone. It decodes through ootsSignal, so the same signal-token filter
+// applies: an `alpn=do53-tcp` or a bare `alpn=h2` gives nothing (h2 with a
+// dohpath was read as doh by alpnRecordFromSVCB), and do53 is the shorthand
+// for udp and tcp. Only the source tells the two apart. ok is false when no
+// token is left.
 func alpnSignal(tokens []string) (spec cache.SignalSpec, ok bool) {
-	spec = cache.SignalSpec{Source: "alpn"}
+	raw := map[string]uint8{}
 	for _, tok := range tokens {
-		k := strings.ToLower(strings.TrimSpace(tok))
-		switch {
-		case !core.IsSignalToken(k):
-		case k == "do53":
-			spec.List = append(spec.List, core.TransportDo53, core.TransportDo53TCP)
-		default:
-			t, _ := core.StringToTransport(k)
-			spec.List = append(spec.List, t)
-		}
+		raw[strings.ToLower(strings.TrimSpace(tok))] = 100
 	}
-	return spec, len(spec.List) > 0
+	spec, ok = ootsSignal(raw)
+	spec.Source = "alpn"
+	return spec, ok
 }
 
 func transportOwnerForNS(nsname string) string {

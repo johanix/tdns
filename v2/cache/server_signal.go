@@ -54,9 +54,11 @@ type SignalSpec struct {
 	// shorthand expanded, with their weights. Selection reads it with the
 	// absence defaults (udp and tcp 100, the others 0).
 	Weights map[core.Transport]uint8
-	// List is a list signal, an ALPN list: the transports it named in its
-	// order, each at weight 100, with no absence defaults. Read only when
-	// Weights is nil. With neither, the signal is NewAuthServer's default.
+	// List is a list signal: the transports it named in its order, each at
+	// weight 100, with no absence defaults (a stub configured with no
+	// transport string). A received ALPN list is not one: it is read as oots
+	// with weight 100 (imr alpnSignal). Read only when Weights is nil. With
+	// neither, the signal is NewAuthServer's default.
 	List []core.Transport
 	// ByWeight orders a weighted signal's transports by weight, the highest
 	// first, as an operator's string has always been read; otherwise they
