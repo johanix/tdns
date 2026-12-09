@@ -38,13 +38,14 @@ var imrStatsAuthTransportsCmd = &cobra.Command{
 	Aliases: []string{"auth-servers"},
 	Short:   "Show which transports this resolver uses to reach each auth server",
 	Long: `Show, per authoritative server, how many of the resolver's queries were
-answered over each transport (Do53 over UDP and TCP, DoT, DoQ, DoH), how many
-attempts failed (FAIL), how many Do53/UDP answers were truncated and retried
-over TCP (TC), and when the server last answered -- next to the transport
-signal the server gave (OOTS), so that the two can be compared. H3, shown
-when some server was asked over HTTP/3, is how many of the DoH answers came
-over HTTP/3, and after a slash how many HTTP/3 attempts failed (HTTP/2 may
-have answered those).
+answered over each transport (53/UDP and 53/TCP for Do53, DOT, DOQ, and
+DO/H2 for DoH over HTTP/2), how many attempts failed (FAIL), how many Do53/UDP
+answers were truncated and retried over TCP (TC), and when the server last
+answered -- next to the transport signal the server gave (OOTS), so that the
+two can be compared. DO/H3, after DO/H2 and shown when some server was asked
+over HTTP/3, is how many DoH answers came over HTTP/3 (DO/H2 counts the rest),
+and after a slash how many HTTP/3 attempts failed (HTTP/2 may have answered
+those).
 
 OOTS is the signal as the server gave it: only the transports it named, with
 their weights. "none" means it gave none. "alpn:" is an SVCB with an ALPN list
@@ -264,9 +265,6 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 	if privacy {
 		header = append(header, "PRIVACY")
 	}
-	for _, t := range tdns.ImrClientTransports {
-		header = append(header, strings.ToUpper(t))
-	}
 	showH3 := false
 	for _, r := range rep.Rows {
 		showH3 = showH3 || r.H3Used+r.H3Failed > 0
@@ -274,11 +272,9 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 	if ev := rep.Evicted; ev != nil {
 		showH3 = showH3 || ev.H3Used+ev.H3Failed > 0
 	}
-	header = append(header, "TOTAL", "FAIL", "TC")
-	if showH3 {
-		header = append(header, "H3")
-	}
-	header = append(header, "LAST USED")
+	keys, names := authColumns(showH3)
+	header = append(header, names...)
+	header = append(header, "TOTAL", "FAIL", "TC", "LAST USED")
 	if pct {
 		header = append(header, "EXPECTED")
 	}
@@ -286,7 +282,7 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 	fmt.Fprintln(tw, strings.Join(header, "\t"))
 
 	totals := newLevelTotals()
-	var failed, truncated, h3Used, h3Failed uint64
+	var failed, truncated, h3Failed uint64
 	unsplit := false
 	// group writes the rows of one server, or of the evicted servers, under
 	// label: one, or with privacy one per class of query.
@@ -296,9 +292,13 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 		}
 		failed += r.FailedTotal
 		truncated += r.Truncated
-		h3Used += r.H3Used
 		h3Failed += r.H3Failed
 		for i, cr := range countRows(r.Counts, r.Total, r.ByPrivacy, privacy) {
+			h3 := r.H3Used
+			if cr.level != "" && cr.level != "-" {
+				h3 = r.H3ByPrivacy[cr.level]
+			}
+			cr.counts = splitH3(cr.counts, h3)
 			totals.add(cr)
 			first := i == 0
 			cols := []string{"", ""}
@@ -308,16 +308,15 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 			if privacy {
 				cols = append(cols, privacyLabel(cr.level))
 			}
-			cols = append(cols, transportCells(cr.counts, cr.total, pct)...)
+			cells := authCells(keys, cr.counts, cr.total, pct)
+			if showH3 && first && !pct && r.H3Failed > 0 {
+				cells[len(cells)-1] += fmt.Sprintf("/%d", r.H3Failed)
+			}
+			cols = append(cols, cells...)
 			cols = append(cols, fmt.Sprint(cr.total))
-			switch {
-			case first && showH3:
-				cols = append(cols, fmt.Sprint(r.FailedTotal), fmt.Sprint(r.Truncated), h3Cell(r.H3Used, r.H3Failed), lastOver(r.LastUsed))
-			case first:
+			if first {
 				cols = append(cols, fmt.Sprint(r.FailedTotal), fmt.Sprint(r.Truncated), lastOver(r.LastUsed))
-			case showH3:
-				cols = append(cols, "", "", "", "")
-			default:
+			} else {
 				cols = append(cols, "", "", "")
 			}
 			if pct {
@@ -349,13 +348,14 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 		if privacy {
 			cols = append(cols, privacyLabel(cr.level))
 		}
-		cols = append(cols, transportCells(cr.counts, cr.total, pct)...)
+		cells := authCells(keys, cr.counts, cr.total, pct)
+		if showH3 && i == 0 && !pct && h3Failed > 0 {
+			cells[len(cells)-1] += fmt.Sprintf("/%d", h3Failed)
+		}
+		cols = append(cols, cells...)
 		cols = append(cols, fmt.Sprint(cr.total))
 		if i == 0 {
 			cols = append(cols, fmt.Sprint(failed), fmt.Sprint(truncated))
-			if showH3 {
-				cols = append(cols, h3Cell(h3Used, h3Failed))
-			}
 		}
 		fmt.Fprintln(tw, joinCells(cols, len(header)))
 	}
@@ -387,13 +387,64 @@ func authServerLabel(r tdns.ImrAuthTransportsRow) string {
 	return fmt.Sprintf("%s (%s)", r.Server, src)
 }
 
-// h3Cell is the H3 column: the DoH answers over HTTP/3, and after a slash the
-// HTTP/3 attempts that failed, when any did.
-func h3Cell(used, failed uint64) string {
-	if failed == 0 {
-		return fmt.Sprint(used)
+// The transport columns of auth-transports are the client counters' (Do53
+// over UDP and TCP apart, DoT, DoQ, DoH), DoH split by HTTP version: DO/H2 is
+// the DoH answers less those over HTTP/3, and DO/H3 those, after it, when
+// any server was asked over HTTP/3. The data keeps all DoH answers under
+// "doh" (and the HTTP/3 ones in doh_h3_used besides), as API readers expect.
+const authH3Key = "doh/h3"
+
+// authColumns are the keys of a row's counts (splitH3) and the headers of
+// the transport columns.
+func authColumns(showH3 bool) (keys, headers []string) {
+	for _, t := range tdns.ImrClientTransports {
+		keys = append(keys, t)
+		headers = append(headers, authColumnHeader(t))
 	}
-	return fmt.Sprintf("%d/%d", used, failed)
+	if showH3 {
+		keys = append(keys, authH3Key)
+		headers = append(headers, "DO/H3")
+	}
+	return keys, headers
+}
+
+// authColumnHeader is the header of the column of transport t: short, the
+// table being wide.
+func authColumnHeader(t string) string {
+	switch t {
+	case "do53/udp":
+		return "53/UDP"
+	case "do53/tcp":
+		return "53/TCP"
+	case "doh":
+		return "DO/H2"
+	}
+	return strings.ToUpper(t)
+}
+
+// splitH3 is counts with h3 of its DoH answers, those carried over HTTP/3,
+// moved from "doh" to authH3Key. counts is left as it is.
+func splitH3(counts map[string]uint64, h3 uint64) map[string]uint64 {
+	out := make(map[string]uint64, len(counts)+1)
+	for k, v := range counts {
+		out[k] = v
+	}
+	if h3 > 0 {
+		h3 = min(h3, out["doh"])
+		out["doh"] -= h3
+		out[authH3Key] = h3
+	}
+	return out
+}
+
+// authCells is a row's transport columns, counts or with pct shares of the
+// row's total, in the order of keys.
+func authCells(keys []string, counts map[string]uint64, total uint64, pct bool) []string {
+	cells := make([]string, 0, len(keys))
+	for _, k := range keys {
+		cells = append(cells, countOrShare(counts[k], total, pct))
+	}
+	return cells
 }
 
 // formatOOTSSignal renders a server's transport signal as it was given, in the
