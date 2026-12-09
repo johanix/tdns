@@ -3126,6 +3126,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			}
 		}
 		ep.server.IncrementUsedCounter(xres.WireTransport, class)
+		if xres.HTTP3 {
+			ep.server.IncrementH3Used(class)
+		}
 		if ep.redirect {
 			server.IncrementRedirectedCounter(xres.WireTransport)
 		}

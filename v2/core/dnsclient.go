@@ -444,6 +444,8 @@ type ExchangeResult struct {
 	// that tells an abandoned exchange from a failed one by ctx counts this
 	// one as failed.
 	FailedBeforeCtxEnded bool
+	// HTTP3 says a DoH response came over HTTP/3 (a client with HTTP3).
+	HTTP3 bool
 }
 
 // Exchange sends a DNS message and returns the response. Thin wrapper over
@@ -585,7 +587,7 @@ func (c *DNSClient) exchangeInner(ctx context.Context, msg *dns.Msg, server stri
 		return r, rtt, ExchangeResult{WireTransport: TransportDoT, RemoteAddr: remote}, err
 	case TransportDoH:
 		r, rtt, remote, err := c.exchangeDoH(ctx, msg, addr, debug)
-		return r, rtt, ExchangeResult{WireTransport: TransportDoH, RemoteAddr: remote}, err
+		return r, rtt, ExchangeResult{WireTransport: TransportDoH, RemoteAddr: remote, HTTP3: c.HTTP3}, err
 	case TransportDoQ:
 		r, rtt, remote, err := c.exchangeDoQ(ctx, msg, addr, debug)
 		return r, rtt, ExchangeResult{WireTransport: TransportDoQ, RemoteAddr: remote}, err

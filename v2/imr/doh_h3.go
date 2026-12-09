@@ -96,8 +96,9 @@ func (c *h3FirstClient) ExchangeContextWithResult(ctx context.Context, msg *dns.
 	r, rtt, xres, err := core.ExchangeCtxWithResult(ctx3, c.h3, msg, server, debug)
 	cancel()
 	if err == nil {
+		// The answer is counted by tryServer, with its query's class
+		// (xres.HTTP3).
 		c.server.RecordEndpointAddrSuccess(c.addr, c.port, core.TransportDoH3)
-		c.server.IncrementH3(true)
 		return r, rtt, xres, nil
 	}
 	if ctx.Err() != nil {
@@ -105,7 +106,7 @@ func (c *h3FirstClient) ExchangeContextWithResult(ctx context.Context, msg *dns.
 		return r, rtt, xres, err
 	}
 	c.server.RecordEndpointAddrFailure(c.addr, c.port, core.TransportDoH3, err)
-	c.server.IncrementH3(false)
+	c.server.IncrementH3Failed()
 	if c.h2 == nil {
 		return r, rtt, xres, err
 	}

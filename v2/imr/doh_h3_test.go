@@ -38,21 +38,21 @@ func fakeDoH(fail bool) *core.FakeDNSClient {
 	return c
 }
 
-// An h3 attempt that answers is the answer, counted, with no h2 sent. One
-// that fails is booked against h3 at the endpoint, not against doh, counted,
-// and h2 answers in the same attempt; with no h2 (h3 offered alone) the
-// attempt fails.
+// An h3 attempt that answers is the answer, with no h2 sent (tryServer counts
+// it, by xres.HTTP3). One that fails is booked against h3 at the endpoint,
+// not against doh, counted as an h3 failure, and h2 answers in the same
+// attempt; with no h2 (h3 offered alone) the attempt fails.
 func TestH3FirstClient(t *testing.T) {
 	for _, c := range []struct {
-		name               string
-		h3Fails, withH2    bool
-		wantErr            bool
-		wantH2Calls        int
-		wantUsed, wantFail uint64
+		name            string
+		h3Fails, withH2 bool
+		wantErr         bool
+		wantH2Calls     int
+		wantFail        uint64
 	}{
-		{"h3 answers", false, true, false, 0, 1, 0},
-		{"h3 fails, h2 answers", true, true, false, 1, 0, 1},
-		{"h3 alone fails", true, false, true, 0, 0, 1},
+		{"h3 answers", false, true, false, 0, 0},
+		{"h3 fails, h2 answers", true, true, false, 1, 1},
+		{"h3 alone fails", true, false, true, 0, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			server := cache.NewAuthServer("ns.example.")
@@ -72,8 +72,8 @@ func TestH3FirstClient(t *testing.T) {
 				t.Errorf("wire transport %v", xres.WireTransport)
 			}
 			ts := server.SnapshotTransportStats()
-			if ts.H3Used != c.wantUsed || ts.H3Failed != c.wantFail {
-				t.Errorf("h3 used %d failed %d, want %d and %d", ts.H3Used, ts.H3Failed, c.wantUsed, c.wantFail)
+			if ts.H3Used() != 0 || ts.H3Failed != c.wantFail {
+				t.Errorf("h3 used %d failed %d, want 0 and %d", ts.H3Used(), ts.H3Failed, c.wantFail)
 			}
 			h3Avail := server.IsEndpointAddrAvailable(h3Addr, 0, core.TransportDoH3)
 			if h3Avail == c.h3Fails {

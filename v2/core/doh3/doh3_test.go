@@ -103,7 +103,7 @@ func TestDoHOverHTTP3(t *testing.T) {
 	if got := <-seen; got != [2]string{"/q", "dns.test.example"} {
 		t.Errorf("path and Host %q", got)
 	}
-	if xres.RemoteAddr != addr || xres.WireTransport != core.TransportDoH {
+	if xres.RemoteAddr != addr || xres.WireTransport != core.TransportDoH || !xres.HTTP3 {
 		t.Errorf("result %+v, want %s over doh", xres, addr)
 	}
 
