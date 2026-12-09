@@ -1252,3 +1252,23 @@ func TestSVCBRecordRR(t *testing.T) {
 		t.Errorf("Pack: %v", err)
 	}
 }
+
+// A DoH listener that serves HTTP/3 too has h3 beside h2 in its record's
+// alpn, at the same port (the DoH design of 2026-12-09, section 6). DoH at
+// another port without HTTP/3 gets a record of its own, h2 alone.
+func TestDDRRecordsListH3(t *testing.T) {
+	var got []string
+	for _, rec := range ddrRecords("imr.example.net.", []DDRListener{
+		{Transport: core.TransportDoH, Addr: netip.MustParseAddrPort("192.0.2.53:443"), DoHPath: "/q", H3: true},
+		{Transport: core.TransportDoH, Addr: netip.MustParseAddrPort("192.0.2.53:8443"), DoHPath: "/q"},
+	}) {
+		got = append(got, rec.RR(ddrOwner, ddrTTL).String())
+	}
+	want := []string{
+		"_dns.resolver.arpa.\t300\tIN\tSVCB\t3 imr.example.net. alpn=\"h2,h3\" ipv4hint=\"192.0.2.53\" dohpath=\"/q{?dns}\"",
+		"_dns.resolver.arpa.\t300\tIN\tSVCB\t3 imr.example.net. alpn=\"h2\" port=\"8443\" ipv4hint=\"192.0.2.53\" dohpath=\"/q{?dns}\"",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("records\n got %s\nwant %s", strings.Join(got, "\n     "), strings.Join(want, "\n     "))
+	}
+}

@@ -325,7 +325,7 @@ func (zd *ZoneData) buildServerSVCB(conf *Config, nsName string, ipv4s, ipv6s []
 	if Globals.ServerSVCB == nil {
 		return nil, fmt.Errorf("buildServerSVCB: no server SVCB configured")
 	}
-	rs, err := signalRRsetFor(conf.Service.Transport, conf.Listeners.DoHPath, nsName)
+	rs, err := signalRRsetFor(conf.Service.Transport, conf.Listeners, nsName)
 	if err != nil {
 		return nil, fmt.Errorf("buildServerSVCB: %w", err)
 	}
@@ -334,10 +334,10 @@ func (zd *ZoneData) buildServerSVCB(conf *Config, nsName string, ipv4s, ipv6s []
 
 // signalRRsetFor is the SVCB RRset at _dns.<name> that service.transport
 // gives: what the start-up pass writes, and what tdns-cli's "config
-// transport-signal" prints for an operator to provision instead. dohPath is
-// the DoH listeners' path (listeners.doh-path), "" for DefaultDoHPath.
-func signalRRsetFor(t TransportConf, dohPath, nsName string) (*core.RRset, error) {
-	recs, err := transportSignalLayout(t, dohPath)
+// transport-signal" prints for an operator to provision instead. l is the
+// listeners: block, whose DoH path and HTTP/3 the doh record names.
+func signalRRsetFor(t TransportConf, l ListenersConf, nsName string) (*core.RRset, error) {
+	recs, err := transportSignalLayout(t, l)
 	if err != nil {
 		return nil, err
 	}
@@ -384,9 +384,11 @@ var signalALPN = []struct{ token, alpn string }{
 // record carries, not only DoH's HTTP version: such a resolver would
 // otherwise take the record for DoH alone. The dohpath is the listeners'
 // path with the dns variable, which RFC 9461 section 5 requires. doh is in at
-// most one record (P2), so h2 and later h3 share its port. A record that
-// does not carry doh is left as it is.
-func withDoHKeys(recs []signalRecord, dohPath string) []signalRecord {
+// most one record (P2), so h2 and h3 share its port: h3 joins the alpn when
+// listeners.ports.doh-h3 lists that port (ListenersConf.dohH3On), the
+// record's port or 443. A record that does not carry doh is left as it is.
+func withDoHKeys(recs []signalRecord, l ListenersConf) []signalRecord {
+	dohPath := l.DoHPath
 	if dohPath == "" {
 		dohPath = DefaultDoHPath
 	}
@@ -398,6 +400,13 @@ func withDoHKeys(recs []signalRecord, dohPath string) []signalRecord {
 			if rec.weights[a.token] > 0 {
 				recs[i].alpn = append(recs[i].alpn, a.alpn)
 			}
+		}
+		port := rec.port
+		if port == 0 {
+			port = signalStandardPorts["doh"]
+		}
+		if l.dohH3On(port) {
+			recs[i].alpn = append(recs[i].alpn, "h3")
 		}
 		recs[i].dohPath = dohPath + "{?dns}"
 	}
@@ -504,9 +513,9 @@ func publishedSignalPort(ports map[string]uint16, t string) uint16 {
 //     record's endpoint applies to every transport it names (design
 //     2026-11-14 section 2).
 //
-// The record that carries doh gets an alpn and a dohpath (withDoHKeys);
-// dohPath is the DoH listeners' path, "" for DefaultDoHPath.
-func transportSignalLayout(t TransportConf, dohPath string) ([]signalRecord, error) {
+// The record that carries doh gets an alpn and a dohpath (withDoHKeys), from
+// the listeners: block l.
+func transportSignalLayout(t TransportConf, l ListenersConf) ([]signalRecord, error) {
 	weights := map[string]uint8{}
 	if t.Signal != "" {
 		var err error
@@ -535,9 +544,9 @@ func transportSignalLayout(t TransportConf, dohPath string) ([]signalRecord, err
 		return []signalRecord{{}}, nil
 	}
 	if len(ported) > 0 && svcbOotsFromWeights(weights) == nil {
-		return withDoHKeys(ported, dohPath), nil
+		return withDoHKeys(ported, l), nil
 	}
-	return withDoHKeys(append([]signalRecord{{weights: weights}}, ported...), dohPath), nil
+	return withDoHKeys(append([]signalRecord{{weights: weights}}, ported...), l), nil
 }
 
 // transportSignalToSVCBOots builds a dns.SVCBOots from a config signal string,

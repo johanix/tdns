@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ import (
 type dohTestEngine struct {
 	base   string // https://127.0.0.1:<port>
 	client *http.Client
+	tls    *tls.Config // the client's, for an HTTP/3 client
 }
 
 // dohEngineGoroutines counts the goroutines DnsDoHEngine started and that are
@@ -39,12 +41,19 @@ type dohTestEngine struct {
 // process-wide count would not do: an unrelated goroutine exiting could
 // satisfy it while an engine's stayed up.
 func dohEngineGoroutines() int {
-	creator := "created by " + runtime.FuncForPC(reflect.ValueOf(dnsDoHEngine).Pointer()).Name() + " in goroutine "
+	creators := []string{
+		"created by " + runtime.FuncForPC(reflect.ValueOf(dnsDoHEngine).Pointer()).Name() + " in goroutine ",
+		"created by " + runtime.FuncForPC(reflect.ValueOf(serveDoHH3).Pointer()).Name() + " in goroutine ",
+	}
 	buf := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(buf, true)
 		if n < len(buf) {
-			return strings.Count(string(buf[:n]), creator)
+			count := 0
+			for _, c := range creators {
+				count += strings.Count(string(buf[:n]), c)
+			}
+			return count
 		}
 		buf = make([]byte, 2*len(buf))
 	}
@@ -65,6 +74,14 @@ func dohEngineGoroutines() int {
 // engine started, which is exact because these tests do not run in parallel
 // and cleanups run in reverse order: the last engine started stops first.
 func startTestDoHEngine(t *testing.T, path string) *dohTestEngine {
+	t.Helper()
+	return startTestDoHEngineConf(t, path, &Config{})
+}
+
+// startTestDoHEngineConf is startTestDoHEngine with conf, the engine's
+// config: listeners.ports.doh-h3 is read from it, a 0 there standing for the
+// port the engine is started on.
+func startTestDoHEngineConf(t *testing.T, path string, conf *Config) *dohTestEngine {
 	t.Helper()
 	cert, pool := newUpstreamTestCert(t)
 	dir := t.TempDir()
@@ -88,6 +105,13 @@ func startTestDoHEngine(t *testing.T, path string) *dohTestEngine {
 	hostport := l.Addr().String()
 	_, port, _ := net.SplitHostPort(hostport)
 	l.Close()
+	if n, err := strconv.Atoi(port); err == nil {
+		for i, p := range conf.Listeners.Ports.DoHH3 {
+			if p == 0 {
+				conf.Listeners.Ports.DoHH3[i] = uint16(n)
+			}
+		}
+	}
 
 	handler := func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
@@ -98,11 +122,12 @@ func startTestDoHEngine(t *testing.T, path string) *dohTestEngine {
 	e := &dohTestEngine{
 		base:   "https://" + hostport,
 		client: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsConf}},
+		tls:    tlsConf,
 	}
 
 	before := dohEngineGoroutines()
 	ctx, cancel := context.WithCancel(context.Background())
-	if err := DnsDoHEngine(ctx, &Config{}, []string{"127.0.0.1"}, []string{port}, path, certFile, keyFile, handler); err != nil {
+	if err := DnsDoHEngine(ctx, conf, []string{"127.0.0.1"}, []string{port}, path, certFile, keyFile, handler); err != nil {
 		cancel()
 		t.Fatalf("DnsDoHEngine: %v", err)
 	}
