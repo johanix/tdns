@@ -17,6 +17,7 @@ import (
 
 	"github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/core/doh3"
 	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
@@ -81,6 +82,11 @@ type endpointDial struct {
 	// Host, /dns-query.
 	dohHost string
 	dohPath string
+	// dohH3 and dohNoH2 are, for doh, the HTTP versions the signal offers it
+	// over (cache.Endpoint.H3, NoH2): h3 among them, h2 not. Their zero value
+	// is h2 alone.
+	dohH3   bool
+	dohNoH2 bool
 	// backoffProbe is set on the endpoint tryServer returns when it dialed
 	// it in backoff, as the probe a query claimed (orBackoffProbe):
 	// tryServer booked the answer before the response hooks ran, lameness
@@ -175,7 +181,8 @@ func (imr *Imr) resolveEndpoint(server *cache.AuthServer, zone *cache.Zone, addr
 		if ep.Port != 0 && fallsBackToPort53(t) && !endpointUsable(server, zone, addr, ep.Port, t) {
 			return own, nil
 		}
-		d := endpointDial{server: server, addr: addr, port: ep.Port, keyPort: ep.Port, dohPath: ep.DoHPath}
+		d := endpointDial{server: server, addr: addr, port: ep.Port, keyPort: ep.Port, dohPath: ep.DoHPath,
+			dohH3: ep.H3, dohNoH2: ep.NoH2}
 		if ep.DoHPath != "" {
 			d.dohHost = server.Name
 		}
@@ -205,6 +212,7 @@ func targetDial(target *cache.AuthServer, addr string, ep cache.Endpoint, t core
 	d := endpointDial{server: target, addr: addr, port: ep.Port, redirect: true, keyPort: ep.Port}
 	if t == core.TransportDoH {
 		d.dohHost, d.dohPath = ep.Target, ep.DoHPath
+		d.dohH3, d.dohNoH2 = ep.H3, ep.NoH2
 	}
 	return d
 }
@@ -216,6 +224,7 @@ var dohEndpointClients sync.Map // dohClientKey -> *core.DNSClient
 type dohClientKey struct {
 	base                         *core.DNSClient
 	serverName, hostHeader, path string
+	h3                           bool
 }
 
 // dohClientFor is the client a DoH attempt to d goes through: base when d
@@ -238,6 +247,28 @@ func dohClientFor(base core.DNSClienter, d endpointDial) core.DNSClienter {
 		return c.(*core.DNSClient)
 	}
 	c, _ := dohEndpointClients.LoadOrStore(key, bc.ForDoHEndpoint(name, host, d.dohPath))
+	return c.(*core.DNSClient)
+}
+
+// dohH3ClientFor is the HTTP/3 client a DoH attempt to d goes through when
+// it takes h3: like dohClientFor's, with the same name, Host and path, over
+// HTTP/3 (doh3.WithHTTP3). One per DoH service, shared by its attempts and
+// their QUIC connections. nil when base is not a DoH *core.DNSClient.
+func dohH3ClientFor(base core.DNSClienter, d endpointDial) core.DNSClienter {
+	bc, ok := base.(*core.DNSClient)
+	if !ok || bc == nil || bc.Transport != core.TransportDoH {
+		return nil
+	}
+	name := strings.TrimSuffix(d.dohHost, ".")
+	host := name
+	if host != "" && d.port != 0 {
+		host = net.JoinHostPort(name, strconv.Itoa(int(d.port)))
+	}
+	key := dohClientKey{base: bc, serverName: name, hostHeader: host, path: d.dohPath, h3: true}
+	if c, ok := dohEndpointClients.Load(key); ok {
+		return c.(*core.DNSClient)
+	}
+	c, _ := dohEndpointClients.LoadOrStore(key, bc.ForDoHEndpoint(name, host, d.dohPath, doh3.WithHTTP3()))
 	return c.(*core.DNSClient)
 }
 

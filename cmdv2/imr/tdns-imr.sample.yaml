@@ -78,6 +78,12 @@ imrengine:
    #   (127.0.0.0/8, ::1, 0.0.0.0, ::) that come from referrals, glue or address
    #   lookups. Off by default: a delegation cannot point the resolver at
    #   services on its own host. A stub's configured servers are always queried.
+   # - prefer-doh-h3:false: An authoritative server whose transport signal
+   #   offers DoH over both HTTP/2 and HTTP/3 gets HTTP/3 first, and HTTP/2
+   #   when HTTP/3 fails; a failed HTTP/3 is backed off on its own, under the
+   #   backoff policy, and never holds HTTP/2 back. With prefer-doh-h3:false
+   #   HTTP/2 is used wherever it is offered, and HTTP/3 only for a server
+   #   that offers DoH over HTTP/3 alone.
    # Transport signal processing is always enabled - signals in Additional are automatically applied
    options:
       # - query-for-transport
@@ -154,6 +160,8 @@ imrengine:
    #                     certificate must carry the addr IP in a SAN.
    #   insecure:         dot/doh/doq only: disable certificate verification
    #                     (lab setups with self-signed certificates)
+   #   doh-h3:           doh only: send DoH over HTTP/3 (QUIC, UDP at the
+   #                     port), with no fallback to HTTP/2
    #
    # Per zone:
    #   trust-ad:  accept the upstream's AD bit instead of validating answers

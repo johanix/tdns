@@ -486,3 +486,41 @@ func TestCheckAuthTransportsSort(t *testing.T) {
 func authTransportsSortFlagDefault() string {
 	return imrStatsAuthTransportsCmd.Flags().Lookup("sort").DefValue
 }
+
+// The H3 column appears only when some server was asked over HTTP/3: the
+// answers over HTTP/3, and after a slash the attempts that failed. The
+// TOTAL row sums them.
+func TestFormatAuthTransportsH3Column(t *testing.T) {
+	rep := authTransportsTestReport()
+	if out := formatAuthTransports(rep, "", false, false); strings.Contains(out, "H3") {
+		t.Errorf("H3 column without HTTP/3 traffic:\n%s", out)
+	}
+	rep.Rows[0].H3Used, rep.Rows[0].H3Failed = 7, 2
+	rep.Rows[1].H3Used = 3
+	out := formatAuthTransports(rep, "", false, false)
+	lines := strings.Split(out, "\n")
+	header := ""
+	for _, l := range lines {
+		if strings.HasPrefix(l, "AUTH SERVER") {
+			header = l
+		}
+	}
+	if !strings.Contains(header, " H3 ") {
+		t.Fatalf("no H3 column:\n%s", out)
+	}
+	col := strings.Index(header, " H3 ") + 1
+	cell := func(prefix string) string {
+		for _, l := range lines {
+			if strings.HasPrefix(l, prefix) && len(l) > col {
+				return strings.Fields(l[col:])[0]
+			}
+		}
+		return ""
+	}
+	if got := cell(rep.Rows[0].Server); got != "7/2" {
+		t.Errorf("%s H3 %q, want 7/2:\n%s", rep.Rows[0].Server, got, out)
+	}
+	if got := cell("TOTAL"); got != "10/2" {
+		t.Errorf("TOTAL H3 %q, want 10/2:\n%s", got, out)
+	}
+}

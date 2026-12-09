@@ -53,6 +53,16 @@ func (conf *Config) parseImrOptions() {
 				}
 				// Default to enabled (don't set in map, absence = enabled)
 			}
+		case ImrOptPreferDoHH3:
+			// Opt-out, like use-transport-signals: HTTP/3 is preferred
+			// unless set to false (the DoH design of 2026-12-09, Q5).
+			switch optval {
+			case "false":
+				clean[imrOpt] = "false"
+			case "", "true":
+			default:
+				lg.Warn("IMR option has invalid value (use 'false' to turn the preference off), ignoring", "option", key, "value", optval)
+			}
 		case ImrOptTransportSignalType:
 			val := strings.ToLower(optval)
 			if val == "" {

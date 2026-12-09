@@ -5,6 +5,7 @@
 package cache
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/miekg/dns"
@@ -29,10 +30,17 @@ import (
 // DoHPath, for doh only, is the dohpath URI template (RFC 9461 section 5)
 // the signal gave: DoH is POSTed to the path it expands to
 // (core.ExpandDoHPath) rather than /dns-query. "" for none.
+//
+// H3 and NoH2, for doh only, are the HTTP versions the signal offers it over
+// (the DoH design of 2026-12-09, R2, R3): H3 that h3 is among them, NoH2 that
+// h2 is not, so that the zero value is h2 alone, what DoH means without
+// them.
 type Endpoint struct {
 	Target  string
 	Port    uint16
 	DoHPath string
+	H3      bool
+	NoH2    bool
 }
 
 // IsDefault reports whether ep is the transport's default endpoint: the
@@ -81,9 +89,12 @@ func endpointsFromReceived(received *ReceivedSignal) map[core.Transport]Endpoint
 		}
 		set(t, func(ep *Endpoint) { ep.Target = dns.Fqdn(target) })
 	}
-	if received.DoHPath != "" {
-		if _, named := received.Weights[core.TransportDoH]; named {
+	if _, named := received.Weights[core.TransportDoH]; named {
+		if received.DoHPath != "" {
 			set(core.TransportDoH, func(ep *Endpoint) { ep.DoHPath = received.DoHPath })
+		}
+		if h3, h2 := slices.Contains(received.DoHHTTP, "h3"), slices.Contains(received.DoHHTTP, "h2"); h3 || (len(received.DoHHTTP) > 0 && !h2) {
+			set(core.TransportDoH, func(ep *Endpoint) { ep.H3, ep.NoH2 = h3, !h2 })
 		}
 	}
 	return out

@@ -110,3 +110,19 @@ func TestParseServerUDPSchemeWithTCPFlag(t *testing.T) {
 		t.Error("+tcp @tls://: accepted, want a conflict")
 	}
 }
+
+// +h3 is DoH over HTTP/3: it implies DoH, beside +doh, and is refused beside
+// another transport.
+func TestH3Option(t *testing.T) {
+	opts, err := ProcessOptions(map[string]string{}, "+H3", "+h3")
+	if err != nil || opts["transport"] != "DoH" || opts["h3"] != "true" {
+		t.Errorf("+h3: %v, %v", opts, err)
+	}
+	opts, err = ProcessOptions(map[string]string{"transport": "DoH"}, "+H3", "+h3")
+	if err != nil || opts["h3"] != "true" {
+		t.Errorf("+doh +h3: %v, %v", opts, err)
+	}
+	if _, err := ProcessOptions(map[string]string{"transport": "DoT"}, "+H3", "+h3"); err == nil {
+		t.Error("+dot +h3 was accepted")
+	}
+}
