@@ -274,6 +274,23 @@ func TestOOTSCombine(t *testing.T) {
 	}
 }
 
+// An auth server's endpoints are in SvcPriority order, as the records give
+// them, so that dog's choice between equal shares keeps the first.
+func TestAuthEndpointsInPriorityOrder(t *testing.T) {
+	o := "_dns.ns1.example.test."
+	s := readSig(rrs(t,
+		o+` 60 IN SVCB 2 . oots="dot:50"`,
+		o+` 60 IN SVCB 1 . oots="doq:50"`,
+	), nil, o, "", "")
+	var got []string
+	for _, e := range s.eps {
+		got = append(got, e.kind)
+	}
+	if strings.Join(got, " ") != "udp doq dot" {
+		t.Errorf("endpoints %v, want udp, then doq (priority 1), then dot", got)
+	}
+}
+
 // What an auth-style signal leaves out, and why.
 func TestOOTSEndpointsIgnored(t *testing.T) {
 	o := "_dns.ns1.example.test."

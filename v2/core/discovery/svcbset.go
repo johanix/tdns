@@ -58,9 +58,12 @@ type SVCBRecord struct {
 	// Extra are the A and AAAA records for Target in the additional
 	// section that came with the RRset.
 	Extra []net.IP
-	// Usable is false for a record a client must ignore (RFC 9460 section
-	// 8): one that makes a key mandatory that the reader does not
-	// understand, or that it does not hold. Problems say which.
+	// Usable is false for a record a client must ignore: one that makes a
+	// key mandatory that the reader does not understand, or that it does
+	// not hold (RFC 9460 section 8); one whose mandatory list is malformed
+	// (out of order, or naming mandatory itself); and one with
+	// no-default-alpn and no alpn, which is not self-consistent (section
+	// 7.1.1, which section 2.4.3 has a client reject). Problems say which.
 	Usable   bool
 	Problems []string
 }
@@ -68,7 +71,7 @@ type SVCBRecord struct {
 // ReadSVCB reads the SVCB records of owner among rrs, records of other names
 // and types left out. understood says which SvcParamKeys the caller acts on;
 // a record that makes any other key mandatory is not usable, and neither is
-// one that makes a key mandatory and leaves it out, which is malformed. nil
+// one that is malformed or not self-consistent (SVCBRecord.Usable). nil
 // understands every key. extra is the additional section, for the targets'
 // addresses; it may be nil.
 func ReadSVCB(owner string, rrs, extra []dns.RR, understood func(dns.SVCBKey) bool) SVCBSet {
@@ -112,11 +115,25 @@ func readSVCBRecord(sv *dns.SVCB, owner string, extra []dns.RR, understood func(
 			r.DoHPath = v.Template
 		}
 	}
+	for i, k := range mandatory {
+		switch {
+		case k == dns.SVCB_MANDATORY:
+			r.Problems = append(r.Problems, "mandatory lists mandatory")
+			r.Usable = false
+		case i > 0 && k <= mandatory[i-1]:
+			r.Problems = append(r.Problems, "mandatory keys out of order")
+			r.Usable = false
+		}
+	}
 	for _, k := range mandatory {
-		if understood != nil && !understood(k) {
+		if understood != nil && !understood(k) && k != dns.SVCB_MANDATORY {
 			r.Problems = append(r.Problems, "mandatory "+k.String())
 			r.Usable = false
 		}
+	}
+	if r.NoDefaultALPN && len(r.ALPN) == 0 {
+		r.Problems = append(r.Problems, "no-default-alpn without alpn")
+		r.Usable = false
 	}
 	for _, k := range mandatory {
 		if !present[k] {

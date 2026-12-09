@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sort"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -26,6 +27,7 @@ type svcbEP struct {
 	port   int    // 0: the port discovery asked on (udp the signal does not name)
 	target string // the target name; "" for udp the signal does not name
 	dot    bool   // the target is the server itself (SignalEndpoint.Self)
+	forced bool   // the server itself, wherever read: its port was refused
 	prio   uint16
 	path   string   // dohpath, for doh
 	http   []string // HTTP versions, for doh
@@ -104,7 +106,14 @@ func readSignal(answer, extra []dns.RR, owner string, opts SignalOptions) svcbSi
 		s.eps, ign = s.resolverEPs()
 	}
 	s.ignored = dedup(append(s.ignored, ign...))
+	sortEPs(s.eps)
 	return s
+}
+
+// sortEPs puts endpoints in SvcPriority order, the order of equal ones kept:
+// dog's choice keeps the first of equal shares.
+func sortEPs(eps []svcbEP) {
+	sort.SliceStable(eps, func(i, j int) bool { return eps[i].prio < eps[j].prio })
 }
 
 // authEPs are the endpoints of a signal used at an auth server that may get
@@ -166,6 +175,6 @@ func usableHTTP(e SignalEndpoint) bool {
 
 func toEP(e SignalEndpoint, weight int) svcbEP {
 	return svcbEP{kind: e.Transport, port: e.Port, target: e.Target, dot: e.Self,
-		prio: e.Priority, path: e.DoHPath, http: e.HTTP, hints: e.Hints,
-		extra: e.Extra, weight: weight}
+		forced: e.PortRefused, prio: e.Priority, path: e.DoHPath, http: e.HTTP,
+		hints: e.Hints, extra: e.Extra, weight: weight}
 }

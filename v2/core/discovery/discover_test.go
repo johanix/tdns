@@ -897,6 +897,14 @@ func TestResolverAliasDotTargetIsLookedUp(t *testing.T) {
 	if epsString(d) != "dot@127.0.0.3:3" || d.Endpoints[0].SNI != "dns.example.test" {
 		t.Errorf("discovery %s %+v", epsString(d), d.Endpoints)
 	}
+	// A record whose port is refused (bad port) is the resolver itself on the
+	// default port, through the alias too: svc's addresses are not used.
+	f.answers["svc.example.test."] = []string{"svc.example.test. 60 IN SVCB 1 . alpn=dot port=25"}
+	d = mustDiscover(t, "127.0.0.1", cfg)
+	if epsString(d) != "dot@127.0.0.1:853" || d.Endpoints[0].SNI != "dns.example.test" ||
+		!slices.Contains(d.Ignored, "port 25 refused (bad port)") {
+		t.Errorf("refused port through an alias: %s %+v, ignored %q", epsString(d), d.Endpoints, d.Ignored)
+	}
 }
 
 // An oots record that names no token discovery acts on is no signal, as for

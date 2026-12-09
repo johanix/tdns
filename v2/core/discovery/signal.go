@@ -6,9 +6,10 @@ package discovery
 
 /*
  * The transport signal reader: a server's _dns SVCB RRset read as the
- * transports it offers, with their weights and one endpoint each. tdns-imr,
- * dog and tdns-traffic all read signals through it, so they cannot drift
- * apart. The rules are R1 to R10 of the DoH design (2026-12-09):
+ * transports it offers, with their weights and one endpoint each. dog and
+ * tdns-traffic read signals through it, and tdns-imr is to move onto it, so
+ * that they cannot drift apart. The rules are R1 to R10 of the DoH design
+ * (2026-12-09):
  *
  *   - oots names the transports and their weights; in a record with oots,
  *     alpn never adds a transport and never removes one (R1).
@@ -151,9 +152,12 @@ type SignalEndpoint struct {
 	// record's TargetName, or for "." the owner, or after an alias the
 	// alias target's host (SignalOptions.AliasFrom). Self says it is the
 	// server itself: a "." that no alias sent elsewhere, or a record whose
-	// port was refused.
-	Target string
-	Self   bool
+	// port was refused. PortRefused says the latter: the endpoint is the
+	// server itself wherever the records were read, through an alias or a
+	// CNAME too.
+	Target      string
+	Self        bool
+	PortRefused bool
 	// Priority is the SvcPriority of the record the endpoint is from.
 	Priority uint16
 	// Hints are the record's address hints, and Extra the A and AAAA
@@ -198,6 +202,7 @@ type signalRecord struct {
 	http   []string         // doh's HTTP versions
 	target string
 	self   bool
+	forced bool // the port was refused: the server itself
 	hints  []net.IP
 	extra  []net.IP
 	port   uint16
@@ -256,7 +261,7 @@ func ReadSignal(owner string, answer, extra []dns.RR, opts SignalOptions) Signal
 			// had TargetName "." and no port.
 			sig.Ignored = append(sig.Ignored,
 				fmt.Sprintf("port %d refused (bad port)", sr.port))
-			sr.port, sr.target, sr.self = 0, set.Owner, true
+			sr.port, sr.target, sr.self, sr.forced = 0, set.Owner, true, true
 			sr.hints, sr.extra = nil, nil
 		}
 		recs = append(recs, sr)
@@ -362,8 +367,8 @@ func readSignalRecord(r SVCBRecord, hasOOTS bool, dotHost string, extra []dns.RR
 // endpoint is the record's endpoint for kind, at weight w.
 func (sr signalRecord) endpoint(kind string, w uint8, opts SignalOptions) SignalEndpoint {
 	e := SignalEndpoint{Transport: kind, Weight: int(w), Port: int(sr.port),
-		Target: sr.target, Self: sr.self, Priority: sr.rec.Priority,
-		Hints: sr.hints, Extra: sr.extra}
+		Target: sr.target, Self: sr.self, PortRefused: sr.forced,
+		Priority: sr.rec.Priority, Hints: sr.hints, Extra: sr.extra}
 	if e.Port == 0 {
 		e.DefaultPort = true
 		e.Port = defaultPort(kind)
