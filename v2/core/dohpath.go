@@ -58,9 +58,9 @@ func WithDoHTemplate(tmpl string) DNSClientOption {
 // (ExpandDoHPath). "" for any of them keeps what c does. The address dialed
 // is still the one each exchange is given. A service behind a shared front,
 // such as a CDN, answers only for the name it is reached by, and only at the
-// path its signal gave. c itself is left alone. nil when c is not a DoH
-// client.
-func (c *DNSClient) ForDoHEndpoint(serverName, hostHeader, tmpl string) *DNSClient {
+// path its signal gave. more are applied last, such as WithHTTP3. c itself
+// is left alone. nil when c is not a DoH client.
+func (c *DNSClient) ForDoHEndpoint(serverName, hostHeader, tmpl string, more ...DNSClientOption) *DNSClient {
 	if c == nil || c.Transport != TransportDoH {
 		return nil
 	}
@@ -84,6 +84,9 @@ func (c *DNSClient) ForDoHEndpoint(serverName, hostHeader, tmpl string) *DNSClie
 	}
 	if tmpl != "" {
 		WithDoHTemplate(tmpl)(out)
+	}
+	for _, opt := range more {
+		opt(out)
 	}
 	return out
 }

@@ -270,6 +270,7 @@ var ImrOptionToString = map[ImrOption]string{
 	ImrOptUseTransportSignals:      "use-transport-signals",
 	ImrOptAllowLoopbackNameservers: "allow-loopback-nameservers",
 	ImrOptQnameMinimisation:        "qname-minimisation",
+	ImrOptPreferDoHH3:              "prefer-doh-h3",
 }
 
 var StringToImrOption = map[string]ImrOption{
@@ -281,6 +282,7 @@ var StringToImrOption = map[string]ImrOption{
 	"use-transport-signals":      ImrOptUseTransportSignals,
 	"allow-loopback-nameservers": ImrOptAllowLoopbackNameservers,
 	"qname-minimisation":         ImrOptQnameMinimisation,
+	"prefer-doh-h3":              ImrOptPreferDoHH3,
 }
 
 type AuthOption uint8

@@ -38,10 +38,14 @@ var imrStatsAuthTransportsCmd = &cobra.Command{
 	Aliases: []string{"auth-servers"},
 	Short:   "Show which transports this resolver uses to reach each auth server",
 	Long: `Show, per authoritative server, how many of the resolver's queries were
-answered over each transport (Do53 over UDP and TCP, DoT, DoQ, DoH), how many
-attempts failed (FAIL), how many Do53/UDP answers were truncated and retried
-over TCP (TC), and when the server last answered -- next to the transport
-signal the server gave (OOTS), so that the two can be compared.
+answered over each transport (53/UDP and 53/TCP for Do53, DOT, DOQ, and
+DOH/2 for DoH over HTTP/2), how many attempts failed (FAIL), how many Do53/UDP
+answers were truncated and retried over TCP (TC), and when the server last
+answered -- next to the transport signal the server gave (OOTS), so that the
+two can be compared. DOH/3, after DOH/2 and shown when some server was asked
+over HTTP/3, is how many DoH answers came over HTTP/3 (DOH/2 counts the rest),
+and after a slash how many HTTP/3 attempts failed (HTTP/2 may have answered
+those).
 
 OOTS is the signal as the server gave it: only the transports it named, with
 their weights. "none" means it gave none. "alpn:" is an SVCB with an ALPN list
@@ -275,9 +279,15 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 	if privacy {
 		header = append(header, "PRIVACY")
 	}
-	for _, t := range tdns.ImrClientTransports {
-		header = append(header, strings.ToUpper(t))
+	showH3 := false
+	for _, r := range rep.Rows {
+		showH3 = showH3 || r.H3Used+r.H3Failed > 0
 	}
+	if ev := rep.Evicted; ev != nil {
+		showH3 = showH3 || ev.H3Used+ev.H3Failed > 0
+	}
+	keys, names := transportColumns(showH3)
+	header = append(header, names...)
 	header = append(header, "TOTAL", "FAIL", "TC", "LAST USED")
 	if pct {
 		header = append(header, "EXPECTED")
@@ -286,7 +296,7 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 	fmt.Fprintln(tw, strings.Join(header, "\t"))
 
 	totals := newLevelTotals()
-	var failed, truncated uint64
+	var failed, truncated, h3Failed uint64
 	unsplit := false
 	// group writes the rows of one server, or of the evicted servers, under
 	// label: one, or with privacy one per class of query.
@@ -296,7 +306,13 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 		}
 		failed += r.FailedTotal
 		truncated += r.Truncated
+		h3Failed += r.H3Failed
 		for i, cr := range countRows(r.Counts, r.Total, r.ByPrivacy, privacy) {
+			h3 := r.H3Used
+			if cr.level != "" && cr.level != "-" {
+				h3 = r.H3ByPrivacy[cr.level]
+			}
+			cr.counts = splitH3(cr.counts, h3)
 			totals.add(cr)
 			first := i == 0
 			cols := []string{"", ""}
@@ -306,7 +322,11 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 			if privacy {
 				cols = append(cols, privacyLabel(cr.level))
 			}
-			cols = append(cols, transportCells(cr.counts, cr.total, pct)...)
+			cells := transportCells(keys, cr.counts, cr.total, pct)
+			if showH3 && first && !pct && r.H3Failed > 0 {
+				cells[len(cells)-1] += fmt.Sprintf("/%d", r.H3Failed)
+			}
+			cols = append(cols, cells...)
 			cols = append(cols, fmt.Sprint(cr.total))
 			if first {
 				cols = append(cols, fmt.Sprint(r.FailedTotal), fmt.Sprint(r.Truncated), lastOver(r.LastUsed))
@@ -343,7 +363,11 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 		if privacy {
 			cols = append(cols, privacyLabel(cr.level))
 		}
-		cols = append(cols, transportCells(cr.counts, cr.total, pct)...)
+		cells := transportCells(keys, cr.counts, cr.total, pct)
+		if showH3 && i == 0 && !pct && h3Failed > 0 {
+			cells[len(cells)-1] += fmt.Sprintf("/%d", h3Failed)
+		}
+		cols = append(cols, cells...)
 		cols = append(cols, fmt.Sprint(cr.total))
 		if i == 0 {
 			cols = append(cols, fmt.Sprint(failed), fmt.Sprint(truncated))

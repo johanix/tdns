@@ -54,16 +54,18 @@ func TestALPNH2WithDoHPathIsDoH(t *testing.T) {
 }
 
 // h2 without a dohpath makes the record contradict itself, and it is
-// ignored whole (R5). DoH over h3 alone is read, but tdns has no HTTP/3
-// client yet, so it is no usable transport (R9). Neither installs a signal.
+// ignored whole (R5): no signal. DoH over h3 alone is installed, with its
+// versions: the DoH attempt takes HTTP/3 (dohVersionClient).
 func TestALPNH2WithoutDoHPathOrH3IsNothing(t *testing.T) {
-	for _, rr := range []string{
-		pathOwner + ` 300 IN SVCB 1 ` + dohFront + ` alpn="h2"`,
-		pathOwner + ` 300 IN SVCB 1 ` + dohFront + ` alpn="h3" dohpath="/q{?dns}"`,
-	} {
-		if server, ok := installSignal(t, rr); ok {
-			t.Errorf("%s: installed %v", rr, server.GetTransportWeights())
-		}
+	if server, ok := installSignal(t, pathOwner+` 300 IN SVCB 1 `+dohFront+` alpn="h2"`); ok {
+		t.Errorf("h2 without a dohpath: installed %v", server.GetTransportWeights())
+	}
+	server, ok := installSignal(t, pathOwner+` 300 IN SVCB 1 `+dohFront+` alpn="h3" dohpath="/q{?dns}"`)
+	if !ok || server.GetTransportWeights()[core.TransportDoH] != 100 {
+		t.Fatalf("h3 alone: installed %v", ok)
+	}
+	if ep := server.GetTransportEndpoint(core.TransportDoH); !ep.H3 || !ep.NoH2 {
+		t.Errorf("h3 alone: endpoint %+v", ep)
 	}
 }
 

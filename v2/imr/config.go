@@ -508,6 +508,11 @@ type UpstreamConf struct {
 	// machine trust it. Same spelling as PeerConf.CAFile, deliberately:
 	// this is the same question asked of a different kind of peer.
 	CAFile string `yaml:"ca-file" mapstructure:"ca-file"`
+	// DoHH3 makes this upstream's DoH go over HTTP/3, on UDP at the
+	// upstream's port, rather than HTTP/2 over TCP. Only with transport
+	// doh. The operator names the upstream, and so the HTTP version it is
+	// reached over: there is no fallback to HTTP/2.
+	DoHH3 bool `yaml:"doh-h3" mapstructure:"doh-h3"`
 }
 
 // DefaultClientStatsSlots is imrengine.tuning.client-stats-slots when unset.

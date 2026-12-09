@@ -365,6 +365,10 @@ func (as *AuthServer) addTransportStats(ts TransportStats) {
 		}
 	}
 	as.TruncatedCount += ts.Truncated
+	for c := range ts.H3UsedByClass {
+		as.H3UsedByClass[c] += ts.H3UsedByClass[c]
+	}
+	as.H3FailedCount += ts.H3Failed
 	as.IgnoredRedirects += ts.IgnoredRedirects
 }
 

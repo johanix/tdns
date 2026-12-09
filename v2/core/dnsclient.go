@@ -35,6 +35,12 @@ const (
 	// TransportDo53TCP is an internal transport: plain DNS over TCP only.
 	// Not selectable via config; used when parent DS signals a large algorithm.
 	TransportDo53TCP
+	// TransportDoH3 is not a transport but a key: DoH over HTTP/3, which the
+	// resolver's per-endpoint backoff keeps apart from DoH over HTTP/2, so
+	// that a failed HTTP/3 never holds HTTP/2 back (the DoH design of
+	// 2026-12-09, Q5). Never selected, never a signal token: h2 and h3 are
+	// versions of one transport, doh.
+	TransportDoH3
 )
 
 var TransportToString = map[Transport]string{
@@ -43,6 +49,7 @@ var TransportToString = map[Transport]string{
 	TransportDoH:     "doh",
 	TransportDoQ:     "doq",
 	TransportDo53TCP: "do53-tcp",
+	TransportDoH3:    "doh3",
 }
 
 // StringToTransport converts a string transport name to Transport type
@@ -195,6 +202,8 @@ type DNSClient struct {
 	DoHHost string
 	// dohPathExact sends DoHPath as it is, "/" too (WithDoHTemplate).
 	dohPathExact bool
+	// HTTP3 says the DoH client speaks HTTP/3 (WithHTTP3).
+	HTTP3 bool
 	// logger is where the client logs (WithLogger); nil is the log package's.
 	logger *log.Logger
 }
@@ -435,6 +444,8 @@ type ExchangeResult struct {
 	// that tells an abandoned exchange from a failed one by ctx counts this
 	// one as failed.
 	FailedBeforeCtxEnded bool
+	// HTTP3 says a DoH response came over HTTP/3 (a client with HTTP3).
+	HTTP3 bool
 }
 
 // Exchange sends a DNS message and returns the response. Thin wrapper over
@@ -576,7 +587,7 @@ func (c *DNSClient) exchangeInner(ctx context.Context, msg *dns.Msg, server stri
 		return r, rtt, ExchangeResult{WireTransport: TransportDoT, RemoteAddr: remote}, err
 	case TransportDoH:
 		r, rtt, remote, err := c.exchangeDoH(ctx, msg, addr, debug)
-		return r, rtt, ExchangeResult{WireTransport: TransportDoH, RemoteAddr: remote}, err
+		return r, rtt, ExchangeResult{WireTransport: TransportDoH, RemoteAddr: remote, HTTP3: c.HTTP3}, err
 	case TransportDoQ:
 		r, rtt, remote, err := c.exchangeDoQ(ctx, msg, addr, debug)
 		return r, rtt, ExchangeResult{WireTransport: TransportDoQ, RemoteAddr: remote}, err
@@ -640,6 +651,11 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 
 	// Send request
 	resp, err := c.HTTPClient.Do(req)
+	if remote == "" && c.HTTP3 {
+		// HTTP/3 reports no connection to the trace: the address is the one
+		// the URL names, which an exchange is given as an address.
+		remote = hostPort
+	}
 	if err != nil {
 		return nil, 0, remote, fmt.Errorf("HTTP request failed: %v", urlErrCause(err))
 	}

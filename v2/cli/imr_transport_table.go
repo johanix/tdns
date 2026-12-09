@@ -61,12 +61,63 @@ func countRows(counts map[string]uint64, total uint64, byPrivacy map[string]map[
 	return rows
 }
 
-// transportCells is a row's transport columns, counts or with pct shares of
-// the row's total.
-func transportCells(counts map[string]uint64, total uint64, pct bool) []string {
-	cells := make([]string, 0, len(tdns.ImrClientTransports))
+// The transport columns of the transport tables (auth-transports and
+// client-transports) are the counters' (Do53 over UDP and TCP apart, DoT,
+// DoQ, DoH), DoH split by HTTP version: DOH/2 is the DoH queries less those
+// over HTTP/3, and DOH/3 those, after it, when there are any. The data keeps
+// all DoH queries under "doh" (and the HTTP/3 ones in doh_h3_used besides),
+// as API readers expect.
+const dohH3Key = "doh/h3"
+
+// transportColumns are the keys of a row's counts (splitH3) and the headers
+// of the transport columns.
+func transportColumns(showH3 bool) (keys, headers []string) {
 	for _, t := range tdns.ImrClientTransports {
-		cells = append(cells, countOrShare(counts[t], total, pct))
+		keys = append(keys, t)
+		headers = append(headers, transportHeader(t))
+	}
+	if showH3 {
+		keys = append(keys, dohH3Key)
+		headers = append(headers, "DOH/3")
+	}
+	return keys, headers
+}
+
+// transportHeader is the header of the column of transport t: short, the
+// tables being wide.
+func transportHeader(t string) string {
+	switch t {
+	case "do53/udp":
+		return "53/UDP"
+	case "do53/tcp":
+		return "53/TCP"
+	case "doh":
+		return "DOH/2"
+	}
+	return strings.ToUpper(t)
+}
+
+// splitH3 is counts with h3 of its DoH queries, those carried over HTTP/3,
+// moved from "doh" to dohH3Key. counts is left as it is.
+func splitH3(counts map[string]uint64, h3 uint64) map[string]uint64 {
+	out := make(map[string]uint64, len(counts)+1)
+	for k, v := range counts {
+		out[k] = v
+	}
+	if h3 > 0 {
+		h3 = min(h3, out["doh"])
+		out["doh"] -= h3
+		out[dohH3Key] = h3
+	}
+	return out
+}
+
+// transportCells is a row's transport columns, counts or with pct shares of
+// the row's total, in the order of keys.
+func transportCells(keys []string, counts map[string]uint64, total uint64, pct bool) []string {
+	cells := make([]string, 0, len(keys))
+	for _, k := range keys {
+		cells = append(cells, countOrShare(counts[k], total, pct))
 	}
 	return cells
 }

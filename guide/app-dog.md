@@ -132,6 +132,7 @@ $ dog -4 @ns1.example.com www.example.com AAAA
 | `+TCP` | Force Do53 over TCP |
 | `+TLS`, `+DOT` | DoT (default port 853) |
 | `+HTTPS`, `+DOH` | DoH (default port 443) |
+| `+H3` | DoH over HTTP/3: QUIC, on UDP at the DoH port |
 | `+QUIC`, `+DOQ` | DoQ (default port 853) |
 | `+TIME=T`, `+TIMEOUT=T` | Per-attempt timeout in seconds. dig's range: below 1 is raised to 1, above 65535 is refused rather than silently shortened |
 | `+TRIES=A` | Total attempts. Default 1, where dig's default is 3 |

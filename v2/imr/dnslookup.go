@@ -2298,8 +2298,7 @@ func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, 
 // signalSpec is the signal the reader read, as cache.BuildSignal builds it:
 // the weights it names (selection applies the absence defaults), the ports
 // and targets of the endpoints whose record gave one, and doh's dohpath and
-// HTTP versions. doh offered over h3 alone is left out: tdns has no HTTP/3
-// client, and the transport selection moves on (the DoH design, R9). ok is
+// HTTP versions, which the DoH attempt goes by (dohVersionClient). ok is
 // false when no transport is left.
 func signalSpec(sig discovery.Signal) (spec cache.SignalSpec, ok bool) {
 	spec = cache.SignalSpec{Source: sig.Source, Weights: map[core.Transport]uint8{}}
@@ -2309,9 +2308,6 @@ func signalSpec(sig discovery.Signal) (spec cache.SignalSpec, ok bool) {
 			continue
 		}
 		if t == core.TransportDoH {
-			if !slices.Contains(e.HTTP, discovery.ALPNH2) {
-				continue
-			}
 			spec.DoHHTTP = slices.Clone(e.HTTP)
 			if !e.DefaultDoHPath {
 				spec.DoHPath = e.DoHPath
@@ -2968,7 +2964,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// DoH to a service the signal named goes by that name and to the path
 	// it gave (dohClientFor); otherwise c as it is.
 	if eff == core.TransportDoH {
-		c = dohClientFor(c, ep)
+		// And over the HTTP version the signal offers, h3 first where it
+		// is (dohVersionClient).
+		c = imr.dohVersionClient(c, dohClientFor(c, ep), ep)
 	}
 	start := time.Now()
 	r, _, xres, err := core.ExchangeCtxWithResult(ctx, c, m, dial, imr.Debug)
@@ -3128,6 +3126,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			}
 		}
 		ep.server.IncrementUsedCounter(xres.WireTransport, class)
+		if xres.HTTP3 {
+			ep.server.IncrementH3Used(class)
+		}
 		if ep.redirect {
 			server.IncrementRedirectedCounter(xres.WireTransport)
 		}

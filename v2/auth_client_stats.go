@@ -97,6 +97,7 @@ func authClientSlots(ae AuthEngineConf) int {
 // authCounters is one row's counters, or the other clients'.
 type authCounters struct {
 	counts [numClientTransports][numPrivacyLevels]atomic.Uint64
+	h3     [numPrivacyLevels]atomic.Uint64   // DoH over HTTP/3, in counts as doh too
 	last   [numClientTransports]atomic.Int64 // unix nanoseconds; 0: never
 }
 
@@ -156,8 +157,8 @@ func (p *authStatsPeriod) countersFor(addr netip.Addr) *authCounters {
 // checks that the period is still current: a reset that swapped it out before
 // that check is not waiting for this query, which then counts into the new
 // period; one that swaps it out after the check waits until this query is
-// counted (Snapshot).
-func (s *AuthQueryStats) record(ra net.Addr, t clientTransport, level edns0.PrivacyLevel, now time.Time) {
+// counted (Snapshot). h3 says a DoH query came over HTTP/3 (overHTTP3).
+func (s *AuthQueryStats) record(ra net.Addr, t clientTransport, h3 bool, level edns0.PrivacyLevel, now time.Time) {
 	if int(level) >= numPrivacyLevels {
 		level = edns0.PrivacyNone
 	}
@@ -175,6 +176,9 @@ func (s *AuthQueryStats) record(ra net.Addr, t clientTransport, level edns0.Priv
 			}
 		}
 		c.counts[t][level].Add(1)
+		if h3 && t == ctDoH {
+			c.h3[level].Add(1)
+		}
 		storeLatest(&c.last[t], now.UnixNano())
 		p.inflight.Add(-1)
 		return
@@ -193,9 +197,12 @@ func storeLatest(a *atomic.Int64, ns int64) {
 	}
 }
 
-// load reads c into the plain form splitCounts takes.
-func (c *authCounters) load() (counts [numClientTransports][numPrivacyLevels]uint64, last map[string]time.Time, lastAny time.Time) {
+// load reads c into the plain form splitCounts and splitH3Counts take.
+func (c *authCounters) load() (counts [numClientTransports][numPrivacyLevels]uint64, h3 [numPrivacyLevels]uint64, last map[string]time.Time, lastAny time.Time) {
 	last = map[string]time.Time{}
+	for l := range c.h3 {
+		h3[l] = c.h3[l].Load()
+	}
 	for i := range c.counts {
 		for l := range c.counts[i] {
 			counts[i][l] = c.counts[i][l].Load()
@@ -208,7 +215,7 @@ func (c *authCounters) load() (counts [numClientTransports][numPrivacyLevels]uin
 			}
 		}
 	}
-	return counts, last, lastAny
+	return counts, h3, last, lastAny
 }
 
 // AuthQueryStatsReport is a snapshot of tdns-auth's query counters. The rows
@@ -225,7 +232,11 @@ type AuthQueryStatsReport struct {
 	Others          map[string]uint64            `json:"others,omitempty"`
 	OthersByPrivacy map[string]map[string]uint64 `json:"others_by_privacy,omitempty"`
 	OthersLastSeen  map[string]time.Time         `json:"others_last_seen,omitempty"`
-	Reset           bool                         `json:"reset,omitempty"` // a new period started after this snapshot
+	// OthersH3Used and OthersH3ByPrivacy are their DoH queries over HTTP/3,
+	// as a row's H3Used and H3ByPrivacy.
+	OthersH3Used      uint64            `json:"others_doh_h3_used,omitempty"`
+	OthersH3ByPrivacy map[string]uint64 `json:"others_doh_h3_by_privacy,omitempty"`
+	Reset             bool              `json:"reset,omitempty"` // a new period started after this snapshot
 }
 
 // Snapshot returns the counters, with only the rows of the clients filter
@@ -254,9 +265,10 @@ func (s *AuthQueryStats) Snapshot(filter []netip.Prefix, reset bool) AuthQuerySt
 		if len(filter) > 0 && !prefixesContain(filter, *addr) {
 			continue
 		}
-		counts, last, lastAny := sl.load()
+		counts, h3, last, lastAny := sl.load()
 		row := ImrClientStatsRow{Client: addr.String(), LastSeen: last, LastAny: lastAny}
 		row.Counts, row.ByPrivacy, row.Total = splitCounts(&counts)
+		row.H3Used, row.H3ByPrivacy = splitH3Counts(&h3)
 		rep.Rows = append(rep.Rows, row)
 	}
 	sort.Slice(rep.Rows, func(i, j int) bool {
@@ -267,9 +279,10 @@ func (s *AuthQueryStats) Snapshot(filter []netip.Prefix, reset bool) AuthQuerySt
 	if len(filter) > 0 {
 		return rep
 	}
-	counts, last, _ := p.others.load()
+	counts, h3, last, _ := p.others.load()
 	if others, byPrivacy, n := splitCounts(&counts); n > 0 {
 		rep.Others, rep.OthersByPrivacy, rep.OthersLastSeen = others, byPrivacy, last
+		rep.OthersH3Used, rep.OthersH3ByPrivacy = splitH3Counts(&h3)
 	}
 	return rep
 }
@@ -298,7 +311,7 @@ func countAuthQueries(s *AuthQueryStats, t clientTransport, handler func(dns.Res
 	}
 	return func(w dns.ResponseWriter, r *dns.Msg) {
 		if r != nil && r.Opcode == dns.OpcodeQuery && len(r.Question) > 0 {
-			s.record(w.RemoteAddr(), t, queryPrivacy(r), time.Now())
+			s.record(w.RemoteAddr(), t, t == ctDoH && overHTTP3(w), queryPrivacy(r), time.Now())
 		}
 		handler(w, r)
 	}

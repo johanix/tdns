@@ -19,6 +19,7 @@ import (
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/core/doh3"
 	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
@@ -479,6 +480,15 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 	} else if u.TLSServerName != "" || u.Insecure || u.CAFile != "" {
 		return nil, fmt.Errorf("forward zone %s: upstream %s: tls-server-name/insecure/ca-file are only meaningful for dot, doh or doq", zone, u.Addr)
 	}
+	opts := []core.DNSClientOption{core.WithLogger(lg)}
+	label := fmt.Sprintf("%s/%s", net.JoinHostPort(u.Addr, port), core.TransportToString[transport])
+	switch {
+	case u.DoHH3 && transport != core.TransportDoH:
+		return nil, fmt.Errorf("forward zone %s: upstream %s: doh-h3 is only meaningful for doh", zone, u.Addr)
+	case u.DoHH3:
+		opts = append(opts, doh3.WithHTTP3())
+		label += "-h3"
+	}
 
 	return &ForwardUpstream{
 		Addr:          u.Addr,
@@ -486,8 +496,8 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 		Transport:     transport,
 		Insecure:      u.Insecure,
 		TLSServerName: u.TLSServerName,
-		Label:         fmt.Sprintf("%s/%s", net.JoinHostPort(u.Addr, port), core.TransportToString[transport]),
-		Client:        core.NewDNSClient(transport, port, tlsConfig, core.WithLogger(lg)),
+		Label:         label,
+		Client:        core.NewDNSClient(transport, port, tlsConfig, opts...),
 		caPool:        caPool,
 	}, nil
 }
