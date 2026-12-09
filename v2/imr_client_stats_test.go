@@ -41,9 +41,9 @@ func rowFor(t *testing.T, rep ImrClientStatsReport, client string) ImrClientStat
 func TestClientStatsCountsOneClientOnce(t *testing.T) {
 	s := newImrClientStats(10)
 	now := time.Now()
-	s.record(udpFrom("192.0.2.10"), ctDo53UDP, edns0.PrivacyNone, now)
-	s.record(tcpFrom("::ffff:192.0.2.10"), ctDoT, edns0.PrivacyNone, now.Add(time.Second))
-	s.record(tcpFrom("::ffff:192.0.2.10"), ctDoT, edns0.PrivacyNone, now.Add(2*time.Second))
+	s.record(udpFrom("192.0.2.10"), ctDo53UDP, false, edns0.PrivacyNone, now)
+	s.record(tcpFrom("::ffff:192.0.2.10"), ctDoT, false, edns0.PrivacyNone, now.Add(time.Second))
+	s.record(tcpFrom("::ffff:192.0.2.10"), ctDoT, false, edns0.PrivacyNone, now.Add(2*time.Second))
 
 	rep := s.Snapshot(nil, false)
 	if len(rep.Rows) != 1 {
@@ -66,10 +66,10 @@ func TestClientStatsCountsOneClientOnce(t *testing.T) {
 func TestClientStatsEvictsTheLeastRecentlySeenOnAnyTransport(t *testing.T) {
 	s := newImrClientStats(2)
 	t0 := time.Now()
-	s.record(udpFrom("192.0.2.1"), ctDo53UDP, edns0.PrivacyNone, t0)                  // A: UDP long ago...
-	s.record(udpFrom("192.0.2.2"), ctDo53UDP, edns0.PrivacyNone, t0.Add(time.Second)) // B
-	s.record(tcpFrom("192.0.2.1"), ctDoT, edns0.PrivacyNone, t0.Add(2*time.Second))   // ...but A was on DoT just now
-	s.record(udpFrom("192.0.2.3"), ctDo53UDP, edns0.PrivacyNone, t0.Add(3*time.Second))
+	s.record(udpFrom("192.0.2.1"), ctDo53UDP, false, edns0.PrivacyNone, t0)                  // A: UDP long ago...
+	s.record(udpFrom("192.0.2.2"), ctDo53UDP, false, edns0.PrivacyNone, t0.Add(time.Second)) // B
+	s.record(tcpFrom("192.0.2.1"), ctDoT, false, edns0.PrivacyNone, t0.Add(2*time.Second))   // ...but A was on DoT just now
+	s.record(udpFrom("192.0.2.3"), ctDo53UDP, false, edns0.PrivacyNone, t0.Add(3*time.Second))
 
 	rep := s.Snapshot(nil, false)
 	if rep.Clients != 2 || rep.EvictedClients != 1 {
@@ -88,7 +88,7 @@ func TestClientStatsResetClearsTheWholeStore(t *testing.T) {
 	s := newImrClientStats(10)
 	now := time.Now()
 	for _, ip := range []string{"192.0.2.1", "192.0.2.2", "198.51.100.1"} {
-		s.record(udpFrom(ip), ctDo53UDP, edns0.PrivacyNone, now)
+		s.record(udpFrom(ip), ctDo53UDP, false, edns0.PrivacyNone, now)
 	}
 	filter, err := ParseClientFilter([]string{"192.0.2.0/24"})
 	if err != nil {
@@ -219,7 +219,7 @@ func TestClientStatsConcurrentUse(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for i := 0; i < 500; i++ {
-				s.record(udpFrom(fmt.Sprintf("10.0.%d.%d", g, i%100)), clientTransport(i%int(numClientTransports)), edns0.PrivacyLevel(i%numPrivacyLevels), time.Now())
+				s.record(udpFrom(fmt.Sprintf("10.0.%d.%d", g, i%100)), clientTransport(i%int(numClientTransports)), false, edns0.PrivacyLevel(i%numPrivacyLevels), time.Now())
 				if i%100 == 0 {
 					s.Snapshot(nil, i%200 == 0)
 				}
@@ -254,8 +254,8 @@ func TestImrClientStatsAPI(t *testing.T) {
 	}
 
 	Globals.ImrEngine = &Imr{ClientStats: newImrClientStats(10)}
-	Globals.ImrEngine.ClientStats.record(udpFrom("192.0.2.1"), ctDo53UDP, edns0.PrivacyNone, time.Now())
-	Globals.ImrEngine.ClientStats.record(udpFrom("198.51.100.1"), ctDo53UDP, edns0.PrivacyNone, time.Now())
+	Globals.ImrEngine.ClientStats.record(udpFrom("192.0.2.1"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
+	Globals.ImrEngine.ClientStats.record(udpFrom("198.51.100.1"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
 	resp := call()
 	raw, _ := json.Marshal(resp.Data)
 	var rep ImrClientStatsReport
@@ -415,8 +415,8 @@ func TestClientStatsByPrivacy(t *testing.T) {
 func TestClientStatsEvictionKeepsPrivacy(t *testing.T) {
 	s := newImrClientStats(1)
 	now := time.Now()
-	s.record(udpFrom("192.0.2.1"), ctDoT, edns0.PrivacyStrict, now)
-	s.record(udpFrom("192.0.2.2"), ctDo53UDP, edns0.PrivacyNone, now.Add(time.Second)) // evicts .1
+	s.record(udpFrom("192.0.2.1"), ctDoT, false, edns0.PrivacyStrict, now)
+	s.record(udpFrom("192.0.2.2"), ctDo53UDP, false, edns0.PrivacyNone, now.Add(time.Second)) // evicts .1
 	rep := s.Snapshot(nil, false)
 	if rep.EvictedClients != 1 || rep.EvictedCounts["dot"] != 1 || rep.EvictedByPrivacy["strict"]["dot"] != 1 {
 		t.Errorf("evicted %d %v %v, want one client, strict dot 1", rep.EvictedClients, rep.EvictedCounts, rep.EvictedByPrivacy)

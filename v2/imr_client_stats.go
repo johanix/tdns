@@ -59,6 +59,7 @@ const numPrivacyLevels = int(edns0.PrivacyStrict) + 1
 type clientStatsEntry struct {
 	addr    netip.Addr
 	counts  [numClientTransports][numPrivacyLevels]uint64
+	h3      [numPrivacyLevels]uint64 // DoH over HTTP/3, in counts as doh too
 	last    [numClientTransports]time.Time
 	lastAny time.Time // the latest of last: what eviction goes by
 	elem    *list.Element
@@ -74,6 +75,7 @@ type ImrClientStats struct {
 
 	evictedClients uint64
 	evicted        [numClientTransports][numPrivacyLevels]uint64
+	evictedH3      [numPrivacyLevels]uint64
 }
 
 func newImrClientStats(max int) *ImrClientStats {
@@ -112,8 +114,9 @@ func clientAddr(ra net.Addr) (netip.Addr, bool) {
 	return peerIP(ra.String()) // peerIP unmaps
 }
 
-// record counts one query from ra over t, carrying PRIVACY level.
-func (s *ImrClientStats) record(ra net.Addr, t clientTransport, level edns0.PrivacyLevel, now time.Time) {
+// record counts one query from ra over t, carrying PRIVACY level; h3 says a
+// DoH query came over HTTP/3 (overHTTP3).
+func (s *ImrClientStats) record(ra net.Addr, t clientTransport, h3 bool, level edns0.PrivacyLevel, now time.Time) {
 	addr, ok := clientAddr(ra)
 	if !ok {
 		return
@@ -135,6 +138,9 @@ func (s *ImrClientStats) record(ra net.Addr, t clientTransport, level edns0.Priv
 		level = edns0.PrivacyNone
 	}
 	e.counts[t][level]++
+	if h3 && t == ctDoH {
+		e.h3[level]++
+	}
 	e.last[t] = now
 	e.lastAny = now
 }
@@ -155,12 +161,15 @@ func (s *ImrClientStats) evictOldestLocked() {
 			s.evicted[i][l] += c
 		}
 	}
+	for l, c := range e.h3 {
+		s.evictedH3[l] += c
+	}
 }
 
 // wrap returns handler, counting each query by its client and t first.
 func (s *ImrClientStats) wrap(handler func(dns.ResponseWriter, *dns.Msg), t clientTransport) func(dns.ResponseWriter, *dns.Msg) {
 	return func(w dns.ResponseWriter, r *dns.Msg) {
-		s.record(w.RemoteAddr(), t, queryPrivacy(r), time.Now())
+		s.record(w.RemoteAddr(), t, t == ctDoH && overHTTP3(w), queryPrivacy(r), time.Now())
 		handler(w, r)
 	}
 }
@@ -210,6 +219,10 @@ type ImrClientStatsRow struct {
 	LastSeen  map[string]time.Time         `json:"last_seen"`
 	LastAny   time.Time                    `json:"last_any"`
 	Total     uint64                       `json:"total"`
+	// H3Used counts the DoH queries that came over HTTP/3 (in Counts as
+	// doh too), and H3ByPrivacy splits it as ByPrivacy splits Counts.
+	H3Used      uint64            `json:"doh_h3_used,omitempty"`
+	H3ByPrivacy map[string]uint64 `json:"doh_h3_by_privacy,omitempty"`
 }
 
 // ImrClientStatsReport is a snapshot of the counters.
@@ -221,7 +234,11 @@ type ImrClientStatsReport struct {
 	EvictedCounts  map[string]uint64   `json:"evicted_counts,omitempty"`
 	// EvictedByPrivacy splits EvictedCounts as ByPrivacy splits a row's.
 	EvictedByPrivacy map[string]map[string]uint64 `json:"evicted_by_privacy,omitempty"`
-	Reset            bool                         `json:"reset,omitempty"` // the counters were cleared after this snapshot
+	// EvictedH3Used and EvictedH3ByPrivacy are the evicted clients' DoH
+	// queries over HTTP/3, as a row's H3Used and H3ByPrivacy.
+	EvictedH3Used      uint64            `json:"evicted_doh_h3_used,omitempty"`
+	EvictedH3ByPrivacy map[string]uint64 `json:"evicted_doh_h3_by_privacy,omitempty"`
+	Reset              bool              `json:"reset,omitempty"` // the counters were cleared after this snapshot
 }
 
 // ParseClientFilter reads addresses and prefixes for Snapshot.
@@ -269,6 +286,7 @@ func (s *ImrClientStats) Snapshot(filter []netip.Prefix, reset bool) ImrClientSt
 	rep := ImrClientStatsReport{Since: s.since, Clients: len(s.clients), EvictedClients: s.evictedClients}
 	if s.evictedClients > 0 {
 		rep.EvictedCounts, rep.EvictedByPrivacy, _ = splitCounts(&s.evicted)
+		rep.EvictedH3Used, rep.EvictedH3ByPrivacy = splitH3Counts(&s.evictedH3)
 	}
 	for addr, e := range s.clients {
 		if len(filter) > 0 && !prefixesContain(filter, addr) {
@@ -276,6 +294,7 @@ func (s *ImrClientStats) Snapshot(filter []netip.Prefix, reset bool) ImrClientSt
 		}
 		row := ImrClientStatsRow{Client: addr.String(), LastSeen: map[string]time.Time{}, LastAny: e.lastAny}
 		row.Counts, row.ByPrivacy, row.Total = splitCounts(&e.counts)
+		row.H3Used, row.H3ByPrivacy = splitH3Counts(&e.h3)
 		for i := range e.counts {
 			if row.Counts[ImrClientTransports[i]] > 0 {
 				row.LastSeen[ImrClientTransports[i]] = e.last[i]
@@ -293,6 +312,7 @@ func (s *ImrClientStats) Snapshot(filter []netip.Prefix, reset bool) ImrClientSt
 		s.lru.Init()
 		s.evictedClients = 0
 		s.evicted = [numClientTransports][numPrivacyLevels]uint64{}
+		s.evictedH3 = [numPrivacyLevels]uint64{}
 		s.since = time.Now()
 		rep.Reset = true
 	}
@@ -325,6 +345,24 @@ func splitCounts(c *[numClientTransports][numPrivacyLevels]uint64) (map[string]u
 		}
 	}
 	return counts, byPrivacy, total
+}
+
+// splitH3Counts is the DoH queries over HTTP/3, by PRIVACY level, as a
+// total and keyed by level as splitCounts keys them; nil without any.
+func splitH3Counts(h3 *[numPrivacyLevels]uint64) (uint64, map[string]uint64) {
+	var total uint64
+	var byPrivacy map[string]uint64
+	for l, n := range h3 {
+		if n == 0 {
+			continue
+		}
+		if byPrivacy == nil {
+			byPrivacy = map[string]uint64{}
+		}
+		byPrivacy[edns0.PrivacyLevel(l).String()] += n
+		total += n
+	}
+	return total, byPrivacy
 }
 
 func prefixesContain(ps []netip.Prefix, a netip.Addr) bool {

@@ -270,6 +270,7 @@ type dohResponseWriter struct {
 	remote net.Addr
 	tsig   bool   // the request carried a TSIG RR
 	wire   []byte // the request as received (requestWire)
+	http3  bool   // the request came over HTTP/3 (overHTTP3)
 }
 
 // newDoHResponseWriter takes the client's address from the HTTP request: the
@@ -278,7 +279,7 @@ type dohResponseWriter struct {
 // the request context. Either falls back to dummyAddr only when it cannot be
 // read.
 func newDoHResponseWriter(buf *bytes.Buffer, r *http.Request, msg *dns.Msg) *dohResponseWriter {
-	w := &dohResponseWriter{buf: buf, local: dummyAddr{}, remote: dummyAddr{}, tsig: msg.IsTsig() != nil}
+	w := &dohResponseWriter{buf: buf, local: dummyAddr{}, remote: dummyAddr{}, tsig: msg.IsTsig() != nil, http3: r.ProtoMajor == 3}
 	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
 		w.remote = dohPeerAddr{ap}
 	}
@@ -291,6 +292,16 @@ func newDoHResponseWriter(buf *bytes.Buffer, r *http.Request, msg *dns.Msg) *doh
 // RawRequest returns the request as received, for SIG(0) verification
 // (requestWire).
 func (w *dohResponseWriter) RawRequest() []byte { return w.wire }
+
+// HTTP3 says whether the request came over HTTP/3 (overHTTP3).
+func (w *dohResponseWriter) HTTP3() bool { return w.http3 }
+
+// overHTTP3 says whether w answers a DoH request that came over HTTP/3: the
+// query counters count those apart, as DoH over HTTP/3 beside the rest.
+func overHTTP3(w dns.ResponseWriter) bool {
+	h, ok := w.(interface{ HTTP3() bool })
+	return ok && h.HTTP3()
+}
 
 func (w *dohResponseWriter) WriteMsg(m *dns.Msg) error {
 	raw, err := m.Pack()
