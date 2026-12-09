@@ -57,8 +57,8 @@ type Config struct {
 	Timeout time.Duration
 	// DialTimeout bounds each verdict handshake; 0 is DefaultDialTimeout.
 	DialTimeout time.Duration
-	// DoHPath is where doh goes when an oots signal gives no dohpath; ""
-	// is DefaultDoHPath, as tdns-imr has it.
+	// DoHPath is where doh goes when its record gives no dohpath; "" is
+	// DefaultDoHPath, as tdns-imr has it.
 	DoHPath string
 	// RootCAs verify a resolver's endpoints for the verdict; nil is the
 	// system roots.
@@ -134,6 +134,10 @@ type Endpoint struct {
 	HTTPHost string
 	// DoHPath is the dohpath URI template, for doh.
 	DoHPath string
+	// HTTP are the HTTP versions doh is offered over, for doh: h2, and h3
+	// too when the signal offers it. Discovery uses doh only where h2 is
+	// among them.
+	HTTP []string
 	// Weight is the oots weight, -1 for none.
 	Weight int
 	// Share is the endpoint's weight in the draw over the target's
@@ -479,9 +483,10 @@ const (
 )
 
 // matches says whether the reply is a signal whose style agrees with the
-// server type. A reply that still holds an AliasMode record, the second one,
-// or one to ".", is none: the ServiceMode records beside it do not count (RFC
-// 9460 section 2.4.1).
+// server type: an auth server's signal is read from oots, or from alpn when
+// no record has oots (R4), a resolver's from alpn. A reply that still holds
+// an AliasMode record, the second one, or one to ".", is none: the
+// ServiceMode records beside it do not count (RFC 9460 section 2.4.1).
 func (r reply) matches(stype ServerType) bool {
 	if r.rcode != dns.RcodeSuccess || r.sig.alias != "" {
 		return false
@@ -490,7 +495,7 @@ func (r reply) matches(stype ServerType) bool {
 	case styleAuth:
 		return stype == Auth
 	case styleResolver:
-		return stype == Resolver
+		return true
 	}
 	return false
 }
@@ -532,6 +537,8 @@ func (d *run) describe(r reply) string {
 		return "no usable SVCB"
 	case r.sig.style == "":
 		return "SVCB without alpn or oots"
+	case r.matches(d.res.Type) && d.res.Type == Auth && r.sig.style == styleResolver:
+		return "alpn signal"
 	case r.matches(d.res.Type):
 		return r.sig.style + " signal"
 	}
@@ -552,7 +559,7 @@ func (d *run) ask(ctx context.Context, server, qname, via string) reply {
 // keeps qname, the name discovery asked about.
 func (d *run) read(ctx context.Context, server, qname, via string, r *dns.Msg, err error) reply {
 	rep := reply{qname: qname, owner: qname}
-	rep.take(r, err, d.cfg.DoHPath)
+	rep.take(r, err, d.cfg)
 	next, how := rep.sig.alias, "alias"
 	if next == "" {
 		next, how = rep.sig.cname, "CNAME"
@@ -568,7 +575,7 @@ func (d *run) read(ctx context.Context, server, qname, via string, r *dns.Msg, e
 		}
 		r, err = d.svcbQuery(ctx, server, next)
 		rep = reply{qname: qname, owner: next, aliasFrom: aliasFrom}
-		rep.take(r, err, d.cfg.DoHPath)
+		rep.take(r, err, d.cfg)
 		d.proveResolver(server, rep)
 		d.note(next, how, d.describe(rep))
 		return rep
@@ -593,7 +600,7 @@ func (d *run) proveResolver(server string, rep reply) {
 }
 
 // take fills in the reply from response r and error err.
-func (rep *reply) take(r *dns.Msg, err error, dohPath string) {
+func (rep *reply) take(r *dns.Msg, err error, cfg Config) {
 	switch {
 	case r == nil:
 		rep.rcode, rep.err = rcodeNoAnswer, err
@@ -604,7 +611,8 @@ func (rep *reply) take(r *dns.Msg, err error, dohPath string) {
 	default:
 		rep.rcode = r.Rcode
 		if r.Rcode == dns.RcodeSuccess {
-			rep.sig = readSignal(r.Answer, r.Extra, rep.owner, dohPath, rep.aliasFrom)
+			rep.sig = readSignal(r.Answer, r.Extra, rep.owner, SignalOptions{
+				AliasFrom: rep.aliasFrom, UDPPort: cfg.port(), DoHPath: cfg.DoHPath})
 		}
 	}
 }
@@ -660,6 +668,15 @@ func (d *run) use(ctx context.Context, got reply) {
 		}
 	}
 	res.Ignored = append(res.Ignored, got.sig.ignored...)
+	// An auth server's signal read from alpn is used as if it were oots,
+	// each transport at weight 100 (R4).
+	eps, udp, offered := got.sig.eps, got.sig.udp, got.sig.offered
+	if res.Type == Auth && got.sig.style == styleResolver {
+		var ign []string
+		eps, udp, offered, ign = got.sig.authEPs()
+		res.Ignored = append(res.Ignored, ign...)
+		sortEPs(eps)
+	}
 	family := func(ips []net.IP) []net.IP {
 		var ok []net.IP
 		for _, ip := range ips {
@@ -669,7 +686,7 @@ func (d *run) use(ctx context.Context, got reply) {
 		}
 		return ok
 	}
-	for _, ep := range got.sig.eps {
+	for _, ep := range eps {
 		if ep.target == "" {
 			// udp the signal does not name: the server itself.
 			res.Endpoints = append(res.Endpoints, Endpoint{Transport: KindUDP,
@@ -677,15 +694,17 @@ func (d *run) use(ctx context.Context, got reply) {
 			continue
 		}
 		// A "." target stands for the target itself in an auth server's
-		// signal, where readSignal left it as "." (no alias, or an alias
+		// signal, where ReadSignal left it as "." (no alias, or an alias
 		// to the server's own name; after any other alias it is already
 		// the alias target's host, as tdns-imr reads it); and in a
 		// resolver's signal read at the name asked about. In a
-		// resolver's signal reached through an alias or a CNAME it is the
-		// name the record was read at (RFC 9460 section 2.5.2), which has
-		// addresses of its own. Never ask A or AAAA for resolver.arpa (RFC
-		// 9462 section 4), nor for what stands for the target itself.
-		self := ep.dot && (got.sig.style == styleAuth ||
+		// resolver's signal reached through a CNAME it is the name the
+		// record was read at (RFC 9460 section 2.5.2), and through an
+		// alias the alias target's host, which have addresses of their
+		// own. Never ask A or AAAA for resolver.arpa (RFC 9462 section
+		// 4), nor for what stands for the target itself. A record whose
+		// port was refused is the target itself wherever it was read.
+		self := ep.forced || ep.dot && (res.Type == Auth ||
 			core.EqualNames(ep.target, got.qname))
 		named := !self && !dns.IsSubDomain(resolverArpa, ep.target)
 		// The addresses of the family asked for: from the additional
@@ -729,12 +748,12 @@ func (d *run) use(ctx context.Context, got reply) {
 		for _, ip := range chooseAddrs(ok, res.Addrs) {
 			res.Endpoints = append(res.Endpoints, Endpoint{Transport: ep.kind,
 				IP: ip, Port: port, SNI: sni, HTTPHost: httpHost,
-				DoHPath: ep.path, Weight: ep.weight})
+				DoHPath: ep.path, HTTP: ep.http, Weight: ep.weight})
 		}
 	}
 	res.Ignored = dedup(res.Ignored)
-	if got.sig.style == styleAuth {
-		d.shareOOTS(got.sig)
+	if res.Type == Auth {
+		d.shareOOTS(udp, offered)
 	} else {
 		for i := range res.Endpoints {
 			res.Endpoints[i].Share = 1
@@ -778,14 +797,16 @@ func chooseAddrs(candidates, own []net.IP) []net.IP {
 // sum, and a weighted draw over it, fit in an int on a 32-bit platform too.
 const MaxShareTotal = 1 << 20
 
-// shareOOTS gives the endpoints of an auth-style signal their shares,
+// shareOOTS gives the endpoints of an auth server's signal their shares,
 // TransportPool's over the transports that have an endpoint here: one with
 // no address of the family asked for is left out, as if the signal did not
 // name it. A transport at several addresses shares its part among them
 // evenly, and keeps its part of the whole. Endpoints with no share are
 // dropped. With no encrypted transport in the pool, udp has it all; if the
-// signal offered some and none is usable, the target stays with udp.
-func (d *run) shareOOTS(sig svcbSignal) {
+// signal offered some and none is usable, the target stays with udp. udp is
+// the signal's udp weight, -1 for none; offered counts the encrypted
+// transports it offered with a weight above 1.
+func (d *run) shareOOTS(udp, offered int) {
 	res := d.res
 	enc := map[string]uint8{}
 	n := map[string]int{}
@@ -795,9 +816,9 @@ func (d *run) shareOOTS(sig svcbSignal) {
 			enc[e.Transport] = uint8(e.Weight)
 		}
 	}
-	pool := ootsShares(enc, sig.udp)
+	pool := ootsShares(enc, udp)
 	if len(pool) == 0 || (len(pool) == 1 && pool[KindUDP] > 0) {
-		if sig.offered > 0 {
+		if offered > 0 {
 			res.Endpoints = nil // stayUDP says why
 			return
 		}
@@ -807,7 +828,7 @@ func (d *run) shareOOTS(sig svcbSignal) {
 			// udp:0 and nothing else: udp stays the last resort, at the
 			// server itself.
 			res.Endpoints = append(res.Endpoints, Endpoint{Transport: KindUDP,
-				IP: res.Addrs[0], Port: d.cfg.port(), Weight: sig.udp})
+				IP: res.Addrs[0], Port: d.cfg.port(), Weight: udp})
 			n[KindUDP] = 1
 		}
 	}

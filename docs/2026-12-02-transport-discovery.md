@@ -263,3 +263,49 @@ system resolver.
 
 Live, against a tdns-imr running #1238 on a non-standard port, with its
 test-CA certificates: see the PR.
+
+## 8. Amendment 2026-12-09: one reader for every signal
+
+The reading layer of §3 ("SVCB to endpoints") is now an exported reader,
+which tdns-imr is to move onto as well (the DoH design of 2026-12-09, its
+reading rules R1–R10, and the evaluation of the two parsers, differences
+D1–D10; both live outside the repository until they are committed). It has
+two layers:
+
+- **The generic SVCB layer** (`ReadSVCB`, `SVCBSet`, `SVCBRecord`): one
+  owner's SVCB RRset by RFC 9460 alone. AliasMode and ServiceMode,
+  mandatory keys understood and present (the caller says which it
+  understands), "." as the owner, port, hints, alpn as written, dohpath,
+  and the target's addresses in the additional section. No oots or alpn
+  policy. Other SVCB readers in tdns are to move onto it once it has a
+  package of its own.
+- **The transport signal reader** (`ReadSignal`, `Signal`,
+  `SignalEndpoint`, `SignalOptions`): R1–R10 on top. Its options are what
+  depends on the caller: the host an alias led from, whether records with
+  a target are refused (tdns-imr refuses them off a Secure path; discovery
+  reports them), udp's port at the server itself, and the DoH path for a
+  record without one. It returns the combined signal (one endpoint per
+  transport, R8) for an auth server, and every record's transports in
+  SvcPriority order for a resolver.
+
+What changed in what discovery and dog report:
+
+- **doh's HTTP versions** are read (h2, h3) and shown on the endpoint
+  line, after the path. doh offered over h3 alone is reported ("doh over
+  h3 only") and not used: discovery's callers have no HTTP/3 client.
+- **An HTTP alpn without a dohpath** makes the whole record ignored (R5),
+  not only its h2 (D8).
+- **An RRset with oots** ignores its records without oots (R10), even
+  when the oots offers nothing; an oots record's alpn is never read as
+  transports (D1). A record a client must reject (a mandatory key, R5) is
+  as if it were not there, and does not count for this.
+- **An auth server whose RRset has no oots** has its alpn records read as
+  RFC 9461 has them, each transport at weight 100 with the absence
+  defaults, and used (D7). The report says "alpn signal".
+- **Ports on the bad-port list** (the WHATWG Fetch list, moved here from
+  imr) send the record's transports to the server itself on the default
+  ports, and the report says so (D4).
+- **The keys a signal understands** as mandatory are the union of both
+  readers': the hints, dohpath and tdns's private TLSA key too (D3).
+- **"." after an alias** names the alias target's host in alpn records
+  too, as imr reads them; before, only in oots records.
