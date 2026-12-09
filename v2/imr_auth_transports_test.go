@@ -297,3 +297,39 @@ func TestImrAuthTransportsCountsAClientsPrivacy(t *testing.T) {
 		t.Errorf("by privacy %v, want the client's answer under opportunistic, none under none or strict", bp)
 	}
 }
+
+// A signal that arrived as alpn=h2 with a dohpath is reported as doh at 100,
+// as oots="doh:100" would be, with its source, its target and its dohpath:
+// the row webby reads carries all four, and the record lists the dohpath.
+func TestAuthTransportsRowALPNDoHPath(t *testing.T) {
+	const tmpl = "/ns1.example.net/dns-query{?dns}"
+	row := authTransportsRow(cache.AuthServerStats{
+		Name: "ns1.example.net.",
+		Received: &cache.ReceivedSignal{
+			Source:  "alpn",
+			Weights: map[core.Transport]uint8{core.TransportDoH: 100},
+			Targets: map[core.Transport]string{core.TransportDoH: "doh.example.net."},
+			DoHPath: tmpl,
+		},
+	})
+	if row.SignalSource != "alpn" || len(row.Signal) != 1 || row.Signal["doh"] != 100 {
+		t.Errorf("signal %v from %q: want doh:100 from alpn", row.Signal, row.SignalSource)
+	}
+	if row.SignalTargets["doh"] != "doh.example.net." || row.SignalDoHPath != tmpl {
+		t.Errorf("targets %v, dohpath %q", row.SignalTargets, row.SignalDoHPath)
+	}
+	b, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"signal_dohpath":"`+tmpl+`"`) {
+		t.Errorf("JSON lacks signal_dohpath: %s", b)
+	}
+	rr, err := dns.NewRR(`_dns.ns1.example.net. 300 IN SVCB 1 doh.example.net. alpn="h2" dohpath="` + tmpl + `"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := imrSignalRecord(rr.(*dns.SVCB)); rec.DoHPath != tmpl {
+		t.Errorf("signal record %+v: want dohpath %q", rec, tmpl)
+	}
+}

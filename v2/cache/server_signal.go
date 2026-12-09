@@ -54,9 +54,11 @@ type SignalSpec struct {
 	// shorthand expanded, with their weights. Selection reads it with the
 	// absence defaults (udp and tcp 100, the others 0).
 	Weights map[core.Transport]uint8
-	// List is a list signal, an ALPN list: the transports it named in its
-	// order, each at weight 100, with no absence defaults. Read only when
-	// Weights is nil. With neither, the signal is NewAuthServer's default.
+	// List is a list signal: the transports it named in its order, each at
+	// weight 100, with no absence defaults (a stub configured with no
+	// transport string). A received ALPN list is not one: it is read as oots
+	// with weight 100 (imr alpnSignal). Read only when Weights is nil. With
+	// neither, the signal is NewAuthServer's default.
 	List []core.Transport
 	// ByWeight orders a weighted signal's transports by weight, the highest
 	// first, as an operator's string has always been read; otherwise they
@@ -68,6 +70,10 @@ type SignalSpec struct {
 	Targets map[core.Transport]string
 	Via     string
 	Path    []SignalHop
+	// DoHPath is the dohpath URI template (RFC 9461 section 5) of the record
+	// doh was taken from, "" for none: where DoH is POSTed, at the doh
+	// endpoint (Endpoint.DoHPath).
+	DoHPath string
 }
 
 // BuildSignal is the one constructor of the signal a server holds. A
@@ -112,7 +118,7 @@ func BuildSignal(spec SignalSpec) *ServerSignal {
 	}
 	if spec.Source != "" {
 		sig.Received = &ReceivedSignal{Source: spec.Source, Weights: named, Ports: dialPorts(spec.Ports),
-			Targets: maps.Clone(spec.Targets), Via: spec.Via, Path: slices.Clone(spec.Path)}
+			Targets: maps.Clone(spec.Targets), Via: spec.Via, Path: slices.Clone(spec.Path), DoHPath: spec.DoHPath}
 		sig.Endpoints = endpointsFromReceived(sig.Received)
 	}
 	return sig

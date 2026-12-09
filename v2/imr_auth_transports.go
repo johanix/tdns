@@ -44,6 +44,10 @@ type ImrAuthTransportsRow struct {
 	// SignalTargets is the host other than the server itself that a validated
 	// signal record sent each transport to, keyed as Signal.
 	SignalTargets map[string]string `json:"signal_targets,omitempty"`
+	// SignalDoHPath is the dohpath URI template (RFC 9461 section 5) the
+	// signal gave doh, as received: DoH is POSTed to the path it expands
+	// to. Absent when it gave none (/dns-query).
+	SignalDoHPath string `json:"signal_dohpath,omitempty"`
 	// SignalAlias is the owner each AliasMode hop led to when the signal
 	// was read through an alias (_dns.<ns> SVCB 0 <owner>), in the order
 	// followed: the signal is the last one's. Absent when it was read at
@@ -98,6 +102,7 @@ type ImrSignalRecord struct {
 	Port     uint16   `json:"port,omitempty"`
 	Oots     string   `json:"oots,omitempty"`
 	Alpn     []string `json:"alpn,omitempty"`
+	DoHPath  string   `json:"dohpath,omitempty"`
 }
 
 // ImrAuthTransportsReport is a snapshot of the per-server counters.
@@ -250,6 +255,8 @@ func imrSignalRecord(svcb *dns.SVCB) ImrSignalRecord {
 			rec.Oots = v.String()
 		case *dns.SVCBAlpn:
 			rec.Alpn = slices.Clone(v.Alpn)
+		case *dns.SVCBDoHPath:
+			rec.DoHPath = v.Template
 		}
 	}
 	return rec
@@ -277,6 +284,7 @@ func authTransportsRow(s cache.AuthServerStats) ImrAuthTransportsRow {
 		row.SignalSource = s.Received.Source
 		row.SignalPorts = transportPortsToStrings(s.Received.Ports)
 		row.SignalTargets = transportTargetsToStrings(s.Received.Targets)
+		row.SignalDoHPath = s.Received.DoHPath
 		for _, hop := range s.Received.Path[min(1, len(s.Received.Path)):] {
 			row.SignalAlias = append(row.SignalAlias, hop.Owner)
 		}

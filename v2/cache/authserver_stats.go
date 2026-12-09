@@ -66,6 +66,9 @@ type ReceivedSignal struct {
 	// state (signal_state.go): the _dns.<ns> RRset, then each AliasMode hop's
 	// target in the order followed. Nil when Via is empty.
 	Path []SignalHop
+	// DoHPath is the dohpath URI template (RFC 9461 section 5) of the record
+	// doh was taken from; "" when it had none, and DoH goes to /dns-query.
+	DoHPath string
 }
 
 // PathState is the validation state of the whole path (SignalPathState).
@@ -87,7 +90,7 @@ func (r *ReceivedSignal) clone() *ReceivedSignal {
 		path = append([]SignalHop(nil), r.Path...)
 	}
 	return &ReceivedSignal{Source: r.Source, Weights: copyMap(r.Weights), Ports: copyMap(r.Ports), Targets: copyMap(r.Targets),
-		Via: r.Via, Path: path}
+		Via: r.Via, Path: path, DoHPath: r.DoHPath}
 }
 
 // AuthServerStats is one AuthServer instance's transport-usage counters, with
