@@ -387,6 +387,13 @@ var signalALPN = []struct{ token, alpn string }{
 // most one record (P2), so h2 and h3 share its port: h3 joins the alpn when
 // listeners.ports.doh-h3 lists that port (ListenersConf.dohH3On), the
 // record's port or 443. A record that does not carry doh is left as it is.
+//
+// h3 comes from the configuration, as every transport, port and weight in
+// the signal does, not from whether its UDP socket bound: the signal states
+// what the operator offers. A doh-h3 port that fails to bind (or whose
+// HTTP/3 server stops later) is recorded as a port error, and only Alt-Svc
+// and DDR, which the listener sets up itself, wait for the bind. A client
+// that fails HTTP/3 there falls back to the h2 in the same alpn.
 func withDoHKeys(recs []signalRecord, l ListenersConf) []signalRecord {
 	dohPath := l.DoHPath
 	if dohPath == "" {

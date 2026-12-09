@@ -95,8 +95,11 @@ listeners:
       dot:   [ 853 ]
       doh:   [ 443 ]
       # The DoH ports that also answer HTTP/3 on UDP; the transport signal
-      # lists h3 beside h2 when the published doh port is among them. Each
-      # must be a doh port, and not one DoQ or Do53 uses. None by default.
+      # lists h3 beside h2 when the published doh port is among them. The
+      # signal follows this list, not whether the UDP socket bound: a port
+      # that fails to bind is a port error, and clients fall back to h2.
+      # Each must be a doh port, and not one DoQ or Do53 uses. None by
+      # default.
       # doh-h3: [ 443 ]
    # The one HTTP path DoH answers on; every other path is 404. Default
    # /dns-query. The transport signal advertises it as the dohpath when it
