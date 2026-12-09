@@ -68,6 +68,10 @@ type SignalSpec struct {
 	Targets map[core.Transport]string
 	Via     string
 	Path    []SignalHop
+	// DoHPath is the dohpath URI template (RFC 9461 section 5) of the record
+	// doh was taken from, "" for none: where DoH is POSTed, at the doh
+	// endpoint (Endpoint.DoHPath).
+	DoHPath string
 }
 
 // BuildSignal is the one constructor of the signal a server holds. A
@@ -112,7 +116,7 @@ func BuildSignal(spec SignalSpec) *ServerSignal {
 	}
 	if spec.Source != "" {
 		sig.Received = &ReceivedSignal{Source: spec.Source, Weights: named, Ports: dialPorts(spec.Ports),
-			Targets: maps.Clone(spec.Targets), Via: spec.Via, Path: slices.Clone(spec.Path)}
+			Targets: maps.Clone(spec.Targets), Via: spec.Via, Path: slices.Clone(spec.Path), DoHPath: spec.DoHPath}
 		sig.Endpoints = endpointsFromReceived(sig.Received)
 	}
 	return sig

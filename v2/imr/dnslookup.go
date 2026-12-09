@@ -2139,7 +2139,9 @@ func parseOwnerName(owner string) (baseName string, isOOTSOwner bool, originalOw
 // ootsRecord is one SVCB the resolver acts on: the weights its oots SvcParam
 // names (for an ALPN-only record, 100 for each ALPN it lists, kept in order),
 // the port key on the same RR (0 when the key is absent), and what the
-// tie-break compares, its SvcPriority and its RDATA in wire form.
+// tie-break compares, its SvcPriority and its RDATA in wire form. dohPath is
+// the record's dohpath URI template (RFC 9461 section 5), "" when it has
+// none: where doh from this record is POSTed (dohPathOf).
 type ootsRecord struct {
 	raw      map[string]uint8
 	alpn     []string
@@ -2147,6 +2149,7 @@ type ootsRecord struct {
 	target   string // the TargetName, "" for "." (the nameserver itself; through an alias, see svcbSignalSet.forServer)
 	priority uint16
 	rdata    []byte
+	dohPath  string
 }
 
 // svcbSignalSet collects the SVCB transport signals for one nameserver, from
@@ -2242,12 +2245,13 @@ func svcbMandatorySupported(rr *dns.SVCB) bool {
 }
 
 // svcbKeySupported reports whether tdns acts on SvcParamKey k in a transport
-// signal: mandatory, alpn, port, oots and the TLSA key, and no-default-alpn,
-// which changes nothing for a transport that has no default ALPN. A key it
-// does not act on, such as dohpath or the address hints, is not supported.
+// signal: mandatory, alpn, port, oots, dohpath and the TLSA key, and
+// no-default-alpn, which changes nothing for a transport that has no default
+// ALPN. A key it does not act on, such as the address hints, is not
+// supported.
 func svcbKeySupported(k dns.SVCBKey) bool {
 	switch k {
-	case dns.SVCB_MANDATORY, dns.SVCB_ALPN, dns.SVCB_NO_DEFAULT_ALPN, dns.SVCB_PORT, dns.SVCB_OOTS:
+	case dns.SVCB_MANDATORY, dns.SVCB_ALPN, dns.SVCB_NO_DEFAULT_ALPN, dns.SVCB_PORT, dns.SVCB_OOTS, dns.SVCB_DOHPATH:
 		return true
 	}
 	return uint16(k) == SvcbTLSAKey
@@ -2333,6 +2337,11 @@ func dropDo53WithEndpoint(raw map[string]uint8, port uint16, target string) bool
 // the transports it lists: RFC 9461 section 4.2 makes the port key
 // automatically mandatory for SVCB-DNS, so a client may not use the record
 // and drop the port.
+//
+// The ALPN of DoH is the HTTP version's, h2, with the URI template in
+// dohpath (RFC 9461 section 5), so h2 in a record with a dohpath reads as
+// doh; without one it names no DoH service and is skipped. h3 is not read
+// yet: tdns has no HTTP/3 client.
 func alpnRecordFromSVCB(rr *dns.SVCB) (ootsRecord, bool) {
 	ids := svcbAlpnList(rr)
 	if len(ids) == 0 {
@@ -2343,8 +2352,12 @@ func alpnRecordFromSVCB(rr *dns.SVCB) (ootsRecord, bool) {
 	// do53 in a record with a port or a target is skipped, as in oots
 	// (dropDo53WithEndpoint).
 	withEndpoint := svcbPortValue(rr) != 0 || svcbTarget(rr) != ""
+	hasDoHPath := svcbDoHPath(rr) != ""
 	for _, tok := range ids {
 		tok = strings.ToLower(strings.TrimSpace(tok))
+		if tok == "h2" && hasDoHPath {
+			tok = "doh"
+		}
 		if _, dup := raw[tok]; tok == "" || dup || (withEndpoint && tok == "do53") {
 			continue
 		}
@@ -2358,7 +2371,35 @@ func alpnRecordFromSVCB(rr *dns.SVCB) (ootsRecord, bool) {
 }
 
 func newOOTSRecord(rr *dns.SVCB, raw map[string]uint8, alpn []string) ootsRecord {
-	return ootsRecord{raw: raw, alpn: alpn, port: svcbPortValue(rr), target: svcbTarget(rr), priority: rr.Priority, rdata: svcbRdata(rr)}
+	return ootsRecord{raw: raw, alpn: alpn, port: svcbPortValue(rr), target: svcbTarget(rr), priority: rr.Priority,
+		rdata: svcbRdata(rr), dohPath: svcbDoHPath(rr)}
+}
+
+// svcbDoHPath is rr's dohpath URI template (RFC 9461 section 5), "" when it
+// has none.
+func svcbDoHPath(rr *dns.SVCB) string {
+	if rr == nil {
+		return ""
+	}
+	for _, kv := range rr.Value {
+		if p, ok := kv.(*dns.SVCBDoHPath); ok {
+			return p.Template
+		}
+	}
+	return ""
+}
+
+// dohPathOf is the dohpath of the record doh is taken from when recs are
+// combined (combineOOTSEndpoints): the tie-break's winner among the records
+// that name doh, a record with a target only where it may carry doh
+// (targetMayCarry). "" when that record has no dohpath, or none names doh.
+func dohPathOf(recs []ootsRecord) string {
+	for _, rec := range rankOOTSRecords(recs) {
+		if _, ok := rec.raw["doh"]; ok {
+			return rec.dohPath
+		}
+	}
+	return ""
 }
 
 // svcbRdata is rr's RDATA in wire form, which is also its canonical form:
@@ -2567,17 +2608,18 @@ func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, 
 	case len(recs) > 0:
 		raw, ports, targets := combineOOTSEndpoints(recs)
 		imr.lgDns().Debug("SVCB oots for", "servername", server.Name, "value", MarshalTransport(raw), "ports", ports,
-			"targets", targets, "via", set.via, "state", pathState, "path", pathText)
+			"targets", targets, "dohpath", dohPathOf(recs), "via", set.via, "state", pathState, "path", pathText)
 		spec, ok = ootsSignal(raw)
-		spec.Ports, spec.Targets = ports, targets
+		spec.Ports, spec.Targets, spec.DoHPath = ports, targets, dohPathOf(recs)
 		res.oots = true
 	case len(alpnRecs) > 0:
 		_, ports, targets := combineOOTSEndpoints(alpnRecs)
 		order := alpnOrder(alpnRecs)
+		dohPath := dohPathOf(alpnRecs)
 		imr.lgDns().Debug("SVCB ALPN for", "servername", server.Name, "alpn", strings.Join(order, ","), "ports", ports,
-			"targets", targets, "via", set.via, "state", pathState, "path", pathText)
+			"targets", targets, "dohpath", dohPath, "via", set.via, "state", pathState, "path", pathText)
 		spec, ok = alpnSignal(order)
-		spec.Ports, spec.Targets = ports, targets
+		spec.Ports, spec.Targets, spec.DoHPath = ports, targets, dohPath
 	default:
 		return res
 	}
@@ -3240,6 +3282,11 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// what we actually care about for prioritization.
 	ep.backoffProbe = probing
 	exchanged = true
+	// DoH to a service the signal named goes by that name and to the path
+	// it gave (dohClientFor); otherwise c as it is.
+	if eff == core.TransportDoH {
+		c = dohClientFor(c, ep)
+	}
 	start := time.Now()
 	r, _, xres, err := core.ExchangeCtxWithResult(ctx, c, m, dial, imr.Debug)
 	rtt := time.Since(start)

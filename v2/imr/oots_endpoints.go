@@ -7,9 +7,11 @@ package imr
 import (
 	"context"
 	"fmt"
+	"net"
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -98,6 +100,15 @@ type endpointDial struct {
 	// under: the port dialed, at the server's own address and at a target's
 	// alike (AddrXport).
 	keyPort uint16
+	// dohHost and dohPath are, for doh, the name the DoH service is reached
+	// by and the dohpath URI template the signal gave (RFC 9461 section 5):
+	// the TLS server name and Host the attempt sends, and the path it POSTs
+	// to (dohClientFor). dohHost is the target at a target, and the
+	// nameserver's own name at its own address when the signal gave a
+	// dohpath. "" for the client's defaults: no server name, the address as
+	// Host, /dns-query.
+	dohHost string
+	dohPath string
 	// backoffProbe is set on the endpoint tryServer returns when it dialed
 	// it in backoff, as the probe a query claimed (orBackoffProbe):
 	// tryServer booked the answer before the response hooks ran, lameness
@@ -192,7 +203,11 @@ func (imr *Imr) resolveEndpoint(server *cache.AuthServer, zone *cache.Zone, addr
 		if ep.Port != 0 && fallsBackToPort53(t) && !endpointUsable(server, zone, addr, ep.Port, t) {
 			return own, nil
 		}
-		return endpointDial{server: server, addr: addr, port: ep.Port, keyPort: ep.Port}, nil
+		d := endpointDial{server: server, addr: addr, port: ep.Port, keyPort: ep.Port, dohPath: ep.DoHPath}
+		if ep.DoHPath != "" {
+			d.dohHost = server.Name
+		}
+		return d, nil
 	}
 	target, addrs, known, stale := imr.endpointAddrs.get(ep.Target, time.Now())
 	if lookup && (!known || stale) {
@@ -208,7 +223,50 @@ func (imr *Imr) resolveEndpoint(server *cache.AuthServer, zone *cache.Zone, addr
 	if pick == "" {
 		return endpointDial{}, errEndpointUnavailable{server: server.Name, target: ep.Target, transport: t}
 	}
-	return endpointDial{server: target, addr: pick, port: ep.Port, redirect: true, keyPort: ep.Port}, nil
+	return targetDial(target, pick, ep, t), nil
+}
+
+// targetDial is an attempt over t at addr, an address of target, the
+// instance of the target ep sends t to. DoH there names the target (dohHost)
+// and goes to ep's dohpath.
+func targetDial(target *cache.AuthServer, addr string, ep cache.Endpoint, t core.Transport) endpointDial {
+	d := endpointDial{server: target, addr: addr, port: ep.Port, redirect: true, keyPort: ep.Port}
+	if t == core.TransportDoH {
+		d.dohHost, d.dohPath = ep.Target, ep.DoHPath
+	}
+	return d
+}
+
+// dohEndpointClients holds the DoH clients dohClientFor made, so that the
+// attempts to one DoH endpoint share a client and its connections.
+var dohEndpointClients sync.Map // dohClientKey -> *core.DNSClient
+
+type dohClientKey struct {
+	base                         *core.DNSClient
+	serverName, hostHeader, path string
+}
+
+// dohClientFor is the client a DoH attempt to d goes through: base when d
+// names no DoH service (dohHost and dohPath empty), and otherwise a client
+// like base that sends dohHost as the TLS server name and as Host (with the
+// port when it is not the default) and POSTs to the path dohPath expands to
+// (core.DNSClient.ForDoHEndpoint).
+func dohClientFor(base core.DNSClienter, d endpointDial) core.DNSClienter {
+	bc, ok := base.(*core.DNSClient)
+	if !ok || bc == nil || bc.Transport != core.TransportDoH || (d.dohHost == "" && d.dohPath == "") {
+		return base
+	}
+	name := strings.TrimSuffix(d.dohHost, ".")
+	host := name
+	if host != "" && d.port != 0 {
+		host = net.JoinHostPort(name, strconv.Itoa(int(d.port)))
+	}
+	key := dohClientKey{base: bc, serverName: name, hostHeader: host, path: d.dohPath}
+	if c, ok := dohEndpointClients.Load(key); ok {
+		return c.(*core.DNSClient)
+	}
+	c, _ := dohEndpointClients.LoadOrStore(key, bc.ForDoHEndpoint(name, host, d.dohPath))
+	return c.(*core.DNSClient)
 }
 
 // signalledEndpoint is the endpoint the signal gives t at server, with a port
@@ -250,7 +308,7 @@ func (imr *Imr) targetProbeEndpoints(server *cache.AuthServer, t core.Transport)
 	var out []endpointDial
 	for _, a := range addrs {
 		if targetAddrAllowed(target, a, allowHostLocal) {
-			out = append(out, endpointDial{server: target, addr: a, port: ep.Port, redirect: true, keyPort: ep.Port})
+			out = append(out, targetDial(target, a, ep, t))
 		}
 	}
 	return out
