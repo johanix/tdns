@@ -6,10 +6,9 @@ package discovery
 
 /*
  * The transport signal reader: a server's _dns SVCB RRset read as the
- * transports it offers, with their weights and one endpoint each. dog and
- * tdns-traffic read signals through it, and tdns-imr is to move onto it, so
- * that they cannot drift apart. The rules are R1 to R10 of the DoH design
- * (2026-12-09):
+ * transports it offers, with their weights and one endpoint each. tdns-imr,
+ * dog and tdns-traffic all read signals through it, so they cannot drift
+ * apart. The rules are R1 to R10 of the DoH design (2026-12-09):
  *
  *   - oots names the transports and their weights; in a record with oots,
  *     alpn never adds a transport and never removes one (R1).
