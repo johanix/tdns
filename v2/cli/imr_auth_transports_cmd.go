@@ -39,11 +39,11 @@ var imrStatsAuthTransportsCmd = &cobra.Command{
 	Short:   "Show which transports this resolver uses to reach each auth server",
 	Long: `Show, per authoritative server, how many of the resolver's queries were
 answered over each transport (53/UDP and 53/TCP for Do53, DOT, DOQ, and
-DO/H2 for DoH over HTTP/2), how many attempts failed (FAIL), how many Do53/UDP
+DOH/2 for DoH over HTTP/2), how many attempts failed (FAIL), how many Do53/UDP
 answers were truncated and retried over TCP (TC), and when the server last
 answered -- next to the transport signal the server gave (OOTS), so that the
-two can be compared. DO/H3, after DO/H2 and shown when some server was asked
-over HTTP/3, is how many DoH answers came over HTTP/3 (DO/H2 counts the rest),
+two can be compared. DOH/3, after DOH/2 and shown when some server was asked
+over HTTP/3, is how many DoH answers came over HTTP/3 (DOH/2 counts the rest),
 and after a slash how many HTTP/3 attempts failed (HTTP/2 may have answered
 those).
 
@@ -388,8 +388,8 @@ func authServerLabel(r tdns.ImrAuthTransportsRow) string {
 }
 
 // The transport columns of auth-transports are the client counters' (Do53
-// over UDP and TCP apart, DoT, DoQ, DoH), DoH split by HTTP version: DO/H2 is
-// the DoH answers less those over HTTP/3, and DO/H3 those, after it, when
+// over UDP and TCP apart, DoT, DoQ, DoH), DoH split by HTTP version: DOH/2 is
+// the DoH answers less those over HTTP/3, and DOH/3 those, after it, when
 // any server was asked over HTTP/3. The data keeps all DoH answers under
 // "doh" (and the HTTP/3 ones in doh_h3_used besides), as API readers expect.
 const authH3Key = "doh/h3"
@@ -403,7 +403,7 @@ func authColumns(showH3 bool) (keys, headers []string) {
 	}
 	if showH3 {
 		keys = append(keys, authH3Key)
-		headers = append(headers, "DO/H3")
+		headers = append(headers, "DOH/3")
 	}
 	return keys, headers
 }
@@ -417,7 +417,7 @@ func authColumnHeader(t string) string {
 	case "do53/tcp":
 		return "53/TCP"
 	case "doh":
-		return "DO/H2"
+		return "DOH/2"
 	}
 	return strings.ToUpper(t)
 }

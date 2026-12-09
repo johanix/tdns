@@ -72,7 +72,7 @@ func TestFormatAuthTransports(t *testing.T) {
 	for _, want := range []string{
 		"4 auth servers held, 3 shown, 0 evicted",
 		"counters since 2026-09-29 10:23:47",
-		"AUTH SERVER", "ZONES", "53/UDP", "53/TCP", "DO/H2", "FAIL", "TC", "LAST USED", "OOTS",
+		"AUTH SERVER", "ZONES", "53/UDP", "53/TCP", "DOH/2", "FAIL", "TC", "LAST USED", "OOTS",
 		"11:23:47 (dot)",
 		"ns1.example.net. (stub)",
 		"a new period starts now",
@@ -487,15 +487,15 @@ func authTransportsSortFlagDefault() string {
 	return imrStatsAuthTransportsCmd.Flags().Lookup("sort").DefValue
 }
 
-// DoH is split by HTTP version: DO/H2, and DO/H3 after it, before TOTAL,
-// only when some server was asked over HTTP/3. DO/H2 is the DoH answers less
-// those over HTTP/3; DO/H3 those, and after a slash on a server's first row
+// DoH is split by HTTP version: DOH/2, and DOH/3 after it, before TOTAL,
+// only when some server was asked over HTTP/3. DOH/2 is the DoH answers less
+// those over HTTP/3; DOH/3 those, and after a slash on a server's first row
 // the HTTP/3 attempts that failed. The TOTAL row sums them, and --privacy
 // splits them by level as the other columns.
 func TestFormatAuthTransportsH3Column(t *testing.T) {
 	rep := authTransportsTestReport()
-	if out := formatAuthTransports(rep, "", false, false); strings.Contains(out, "DO/H3") || strings.Contains(out, "DOH") {
-		t.Errorf("DO/H3 without HTTP/3 traffic, or the old DOH header:\n%s", out)
+	if out := formatAuthTransports(rep, "", false, false); strings.Contains(out, "DOH/3") || strings.Contains(out, " DOH ") {
+		t.Errorf("DOH/3 without HTTP/3 traffic, or the old DOH header:\n%s", out)
 	}
 	r0, r1 := &rep.Rows[0], &rep.Rows[1]
 	r0.Counts["doh"], r0.Total, r0.ByPrivacy["none"]["doh"] = 9, 367, 9
@@ -511,9 +511,9 @@ func TestFormatAuthTransportsH3Column(t *testing.T) {
 				header = l
 			}
 		}
-		h2, h3, tot := strings.Index(header, "DO/H2"), strings.Index(header, "DO/H3"), strings.Index(header, "TOTAL")
+		h2, h3, tot := strings.Index(header, "DOH/2"), strings.Index(header, "DOH/3"), strings.Index(header, "TOTAL")
 		if h2 < 0 || h3 < h2 || tot < h3 {
-			t.Fatalf("DO/H2 %d, DO/H3 %d, TOTAL %d: want them in that order:\n%s", h2, h3, tot, out)
+			t.Fatalf("DOH/2 %d, DOH/3 %d, TOTAL %d: want them in that order:\n%s", h2, h3, tot, out)
 		}
 		got := map[string][]string{}
 		for _, p := range prefixes {
@@ -534,12 +534,12 @@ func TestFormatAuthTransportsH3Column(t *testing.T) {
 		"TOTAL":              {"2", "10/2"},
 	} {
 		if strings.Join(got[p], " ") != strings.Join(want, " ") {
-			t.Errorf("%s DO/H2, DO/H3 %q, want %q:\n%s", p, got[p], want, out)
+			t.Errorf("%s DOH/2, DOH/3 %q, want %q:\n%s", p, got[p], want, out)
 		}
 	}
 
 	out = formatAuthTransports(rep, "name", false, true)
 	if got := cells(out, "ns1.example.net.  "); strings.Join(got["ns1.example.net.  "], " ") != "2 7/2" {
-		t.Errorf("--privacy, ns1's none row DO/H2, DO/H3 %q, want 2 and 7/2:\n%s", got, out)
+		t.Errorf("--privacy, ns1's none row DOH/2, DOH/3 %q, want 2 and 7/2:\n%s", got, out)
 	}
 }
