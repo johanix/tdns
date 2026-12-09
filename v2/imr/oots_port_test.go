@@ -41,6 +41,9 @@ func portsEqual(got, want map[core.Transport]uint16) bool {
 	return true
 }
 
+// A record's port is for every transport it names (RFC 9461 section 4.2),
+// udp and tcp included; do53 never takes one, and is dropped from a record
+// that has one.
 func TestPortsFromOOTSRecord(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -56,24 +59,15 @@ func TestPortsFromOOTSRecord(t *testing.T) {
 		{"doh alone", map[string]uint8{"doh": 100}, 8443, map[core.Transport]uint16{core.TransportDoH: 8443}},
 		{"doh beside do53 takes it, do53 does not", map[string]uint8{"doh": 10, "do53": 100}, 8443,
 			map[core.Transport]uint16{core.TransportDoH: 8443}},
-		{"do53 never takes it", map[string]uint8{"do53": 100}, 553, nil},
+		{"udp takes it too", map[string]uint8{"udp": 50}, 5353, map[core.Transport]uint16{core.TransportDo53: 5353}},
 		{"no port key", map[string]uint8{"dot": 30}, 0, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := portsFromOOTSRecord(tc.raw, tc.port); !portsEqual(got, tc.want) {
+			if _, got := combineOOTSRecords([]ootsRecord{{raw: tc.raw, port: tc.port}}); !portsEqual(got, tc.want) {
 				t.Errorf("ports %v, want %v", got, tc.want)
 			}
 		})
 	}
-}
-
-func ootsRecordOf(t *testing.T, text string) ootsRecord {
-	t.Helper()
-	rec, ok := ootsRecordFromSVCB(mustRR(t, text).(*dns.SVCB))
-	if !ok {
-		t.Fatalf("%s: not an oots record", text)
-	}
-	return rec
 }
 
 // Two SVCB records are one signal. Defaults are applied once to the combined

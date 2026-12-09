@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -308,7 +309,7 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 		}
 	}
 	for _, r := range rows {
-		group(r, authServerLabel(r), fmt.Sprint(len(r.Zones)), formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource))
+		group(r, authServerLabel(r), fmt.Sprint(len(r.Zones)), formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource, r.SignalDoHPath, r.SignalDoHHTTP))
 	}
 	// The evicted servers' counts, folded together, under the servers' rows
 	// and in the TOTAL, as client-transports shows its evicted clients'.
@@ -364,25 +365,19 @@ func authServerLabel(r tdns.ImrAuthTransportsRow) string {
 
 // formatOOTSSignal renders a server's transport signal as it was given, in the
 // order of the table's columns: only the transports it named, an explicit zero
-// included. An encrypted transport's weight of 1 is marked: selection uses only
-// weights above 1. "none" when there was no signal, and "empty" when there was
-// one that named no transport (an oots SvcParam without entries).
-func formatOOTSSignal(signal map[string]uint8, ports map[string]uint16, source string) string {
+// included, each with its weight. An ALPN-only signal names each transport at
+// 100, as oots would, and is marked "alpn:"; an override is marked "set:". An
+// encrypted transport's weight of 1 is marked: selection uses only weights
+// above 1. A non-default port follows its transport, and the dohpath doh, and
+// doh's HTTP versions when they are more than h2, which DoH means without
+// them. "none" when there was no signal, and "empty" when there was one that
+// named no transport (an oots SvcParam without entries).
+func formatOOTSSignal(signal map[string]uint8, ports map[string]uint16, source, dohPath string, dohHTTP []string) string {
 	if len(signal) == 0 {
 		if source != "" {
 			return "empty"
 		}
 		return "none"
-	}
-	if source == "alpn" {
-		var parts []string
-		for _, t := range orderedTransports(signal) {
-			if ports[t] != 0 {
-				t += fmt.Sprintf(" port:%d", ports[t])
-			}
-			parts = append(parts, t)
-		}
-		return "alpn:" + strings.Join(parts, ",")
 	}
 	var parts []string
 	for _, t := range orderedTransports(signal) {
@@ -391,13 +386,22 @@ func formatOOTSSignal(signal map[string]uint8, ports map[string]uint16, source s
 		if ports[t] != 0 {
 			part += fmt.Sprintf(" port:%d", ports[t])
 		}
+		if t == "doh" && dohPath != "" {
+			part += " path:" + dohPath
+		}
+		if t == "doh" && len(dohHTTP) > 0 && !slices.Equal(dohHTTP, []string{"h2"}) {
+			part += " http:" + strings.Join(dohHTTP, ",")
+		}
 		if w == 1 && !cleartextToken(t) {
 			part += " (ignored)"
 		}
 		parts = append(parts, part)
 	}
 	out := strings.Join(parts, " ")
-	if source == "operator" {
+	switch source {
+	case "alpn":
+		out = "alpn: " + out
+	case "operator":
 		out = "set: " + out
 	}
 	return out

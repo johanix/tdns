@@ -236,19 +236,19 @@ func TestFormatOOTSSignal(t *testing.T) {
 		// udp and tcp apart, cleartext first; a cleartext weight of 1 is
 		// not a share, so not marked.
 		{map[string]uint8{"udp": 100, "tcp": 1, "dot": 50}, "oots", "udp:100 tcp:1 dot:50"},
-		{map[string]uint8{"udp": 100, "tcp": 100, "doq": 100}, "alpn", "alpn:udp,tcp,doq"},
+		{map[string]uint8{"udp": 100, "tcp": 100, "doq": 100}, "alpn", "alpn: udp:100 tcp:100 doq:100"},
 		{map[string]uint8{"doq": 50, "doh": 30}, "oots", "doq:50 doh:30"},
-		{map[string]uint8{"doq": 100, "dot": 100}, "alpn", "alpn:dot,doq"},
+		{map[string]uint8{"doq": 100, "dot": 100}, "alpn", "alpn: dot:100 doq:100"},
 		{map[string]uint8{"dot": 50}, "operator", "set: dot:50"},
 	} {
-		if got := formatOOTSSignal(tc.signal, nil, tc.source); got != tc.want {
+		if got := formatOOTSSignal(tc.signal, nil, tc.source, "", nil); got != tc.want {
 			t.Errorf("formatOOTSSignal(%v, %q) = %q, want %q", tc.signal, tc.source, got, tc.want)
 		}
 	}
 	got := formatOOTSSignal(
 		map[string]uint8{"dot": 30, "doq": 20},
 		map[string]uint16{"dot": 1234, "doq": 1235},
-		"oots",
+		"oots", "", nil,
 	)
 	if got != "dot:30 port:1234 doq:20 port:1235" {
 		t.Errorf("formatOOTSSignal with ports = %q", got)
@@ -256,10 +256,20 @@ func TestFormatOOTSSignal(t *testing.T) {
 	got = formatOOTSSignal(
 		map[string]uint8{"dot": 100, "doh": 100},
 		map[string]uint16{"dot": 1234},
-		"alpn",
+		"alpn", "", []string{"h2"},
 	)
-	if got != "alpn:dot port:1234,doh" {
+	if got != "alpn: dot:100 port:1234 doh:100" {
 		t.Errorf("formatOOTSSignal alpn with ports = %q", got)
+	}
+	// alpn=h2 with a dohpath reads as doh at 100, the path beside it.
+	got = formatOOTSSignal(map[string]uint8{"doh": 100}, nil, "alpn", "/ns1.example.net/dns-query{?dns}", nil)
+	if got != "alpn: doh:100 path:/ns1.example.net/dns-query{?dns}" {
+		t.Errorf("formatOOTSSignal alpn h2 with a dohpath = %q", got)
+	}
+	// h3 beside h2 is shown; h2 alone is what DoH means and is not.
+	got = formatOOTSSignal(map[string]uint8{"doh": 40}, nil, "oots", "/q{?dns}", []string{"h2", "h3"})
+	if got != "doh:40 path:/q{?dns} http:h2,h3" {
+		t.Errorf("formatOOTSSignal doh over h2 and h3 = %q", got)
 	}
 }
 
@@ -437,7 +447,7 @@ func TestFormatAuthTransportsSortStubAndCase(t *testing.T) {
 // advertisesOOTS is the OOTS column's "none", seen from the row.
 func TestAdvertisesOOTSMatchesTheColumn(t *testing.T) {
 	for _, r := range sortTestRows() {
-		col := formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource)
+		col := formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource, r.SignalDoHPath, r.SignalDoHHTTP)
 		if got, want := advertisesOOTS(r), col != "none"; got != want {
 			t.Errorf("%s: advertisesOOTS = %v, but the OOTS column says %q", r.Server, got, col)
 		}

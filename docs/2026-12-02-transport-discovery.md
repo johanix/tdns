@@ -309,3 +309,11 @@ What changed in what discovery and dog report:
   readers': the hints, dohpath and tdns's private TLSA key too (D3).
 - **"." after an alias** names the alias target's host in alpn records
   too, as imr reads them; before, only in oots records.
+
+**Step 1c, same day:** tdns-imr reads its signals through `ReadSignal` too,
+and its own parser is gone (`combineOOTSEndpoints`, `forServer` and the rest
+of section 6's list). The imr keeps what is its own: where signals arrive,
+the alias walk with the validation state of each hop, the endpoint model,
+and TLSA. It passes `RefuseTargets` unless the signal's path validated
+Secure, and installs the dohpath and HTTP versions doh was read with. It
+has no HTTP/3 client, so doh offered over h3 alone is not installed.

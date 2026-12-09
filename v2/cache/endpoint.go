@@ -25,15 +25,20 @@ import (
 // transport; the do53 shorthand gives neither a port nor a target. Port 53 at
 // the nameserver's own name stays the last resort for cleartext (the
 // resolver's endpointFor).
+//
+// DoHPath, for doh only, is the dohpath URI template (RFC 9461 section 5)
+// the signal gave: DoH is POSTed to the path it expands to
+// (core.ExpandDoHPath) rather than /dns-query. "" for none.
 type Endpoint struct {
-	Target string
-	Port   uint16
+	Target  string
+	Port    uint16
+	DoHPath string
 }
 
 // IsDefault reports whether ep is the transport's default endpoint: the
-// nameserver's own name at the usual port.
+// nameserver's own name at the usual port, at the usual DoH path.
 func (ep Endpoint) IsDefault() bool {
-	return ep.Target == "" && ep.Port == 0
+	return ep.Target == "" && ep.Port == 0 && ep.DoHPath == ""
 }
 
 // String renders ep as "target:port", with "." for the nameserver itself and
@@ -75,6 +80,11 @@ func endpointsFromReceived(received *ReceivedSignal) map[core.Transport]Endpoint
 			continue
 		}
 		set(t, func(ep *Endpoint) { ep.Target = dns.Fqdn(target) })
+	}
+	if received.DoHPath != "" {
+		if _, named := received.Weights[core.TransportDoH]; named {
+			set(core.TransportDoH, func(ep *Endpoint) { ep.DoHPath = received.DoHPath })
+		}
 	}
 	return out
 }

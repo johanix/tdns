@@ -488,7 +488,7 @@ var testHookAliasRefollowRead func(owner string)
 //     install is overwritten by the older one. That takes more than
 //     maxSignalRefollows replacements of one owner's RRset during one
 //     refollow. A lock would close the window, but it would be held across
-//     the install, which runs honouredRecords.
+//     the install, which runs the signal reader.
 //   - No install withdraws a signal, on any path. An answer whose RRset
 //     installs none, such as an AliasMode record that leads to no signal,
 //     leaves in place the older RRset's signal that this refollow installed,

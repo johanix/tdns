@@ -336,3 +336,16 @@ func TestReadSVCB(t *testing.T) {
 		t.Errorf("nil understanding: %+v", set.Records[2])
 	}
 }
+
+// The bad-port list (WHATWG Fetch) refuses the ports of other services, and
+// never a transport's own default port or 0.
+func TestPortRefused(t *testing.T) {
+	for p, want := range map[uint16]bool{
+		0: false, 53: false, 443: false, 853: false, 1234: false, 5353: false, 8853: false,
+		1: true, 22: true, 25: true, 587: true, 6667: true, 10080: true,
+	} {
+		if got := PortRefused(p); got != want {
+			t.Errorf("port %d: refused %v, want %v", p, got, want)
+		}
+	}
+}

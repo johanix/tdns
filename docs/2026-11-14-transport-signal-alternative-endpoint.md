@@ -45,6 +45,8 @@ proposed.
   #1118: a ServiceMode target other than `.` is a server of its own, with its
   own backoff and RTT, apart from the nameserver that redirects to it
   (section 9, new; one line added to section 3).
+- **r6**, 2026-12-09: the resolver reads signals through the shared reader
+  in `v2/core/discovery` (section 10, new).
 
 Builds on `2026-10-04-transport-signal-publication-and-serving.md` (the
 authoritative side), `2026-09-26-imr-refresh-engine.md` (the resolver side, itself
@@ -514,3 +516,28 @@ written; this section says how section 3's rules apply at a target.
   identifier is read as decoded, a comma inside it included.
 - **Status output** lists each target on a line of its own, marked as a
   target.
+
+## 10. Delta 2026-12-09: one reader
+
+The resolver no longer reads signals itself: it uses the transport signal
+reader in `v2/core/discovery` (`ReadSignal`), the reader dog and
+tdns-traffic use, which implements the reading rules of the DoH design of
+2026-12-09. For this design that changes the following:
+
+- **Mandatory keys.** The keys a record may make mandatory and still be used
+  are `mandatory`, `alpn`, `no-default-alpn`, `port`, `ipv4hint`, `ipv6hint`,
+  `dohpath`, `oots` and the TLSA key. A mandatory key the record does not
+  hold makes it unusable too.
+- **ALPN-only records** are read as RFC 9461 has them: `dot`, `doq`, and `h2`
+  or `h3` with a `dohpath` as doh, each at weight 100 with the absence
+  defaults, and only in an RRset in which no record has `oots`. The oots
+  tokens are no ALPNs: `alpn=do53` or `alpn=doh` names nothing. A record
+  whose alpn names an HTTP version and that has no `dohpath` is ignored
+  whole.
+- **Targets and bad ports** are unchanged (section 4, section 9): records
+  with a target are honoured only on a Secure path, before the tie-break,
+  and a port on the bad-port list sends the record's transports to the
+  nameserver itself on the default ports.
+- **doh** goes to the `dohpath` of the record it was taken from, at the name
+  of the target that serves it (TLS name and Host), or the nameserver's own
+  name at its own address.

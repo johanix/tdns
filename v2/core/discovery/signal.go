@@ -67,11 +67,11 @@ const DefaultDoHPath = "/dns-query"
 // a record that makes it mandatory is still usable.
 const TLSAKey dns.SVCBKey = 65281
 
-// signalKey says whether a transport signal understands SvcParamKey k: a
+// SignalKey says whether a transport signal understands SvcParamKey k: a
 // record that makes any other key mandatory is ignored (RFC 9460 section
 // 8). no-default-alpn changes nothing for transports that have no default
 // ALPN (RFC 9461 section 4.1); the hints are only hints.
-func signalKey(k dns.SVCBKey) bool {
+func SignalKey(k dns.SVCBKey) bool {
 	switch k {
 	case dns.SVCB_MANDATORY, dns.SVCB_ALPN, dns.SVCB_NO_DEFAULT_ALPN,
 		dns.SVCB_PORT, dns.SVCB_IPV4HINT, dns.SVCB_IPV6HINT,
@@ -160,8 +160,10 @@ type SignalEndpoint struct {
 	// records for Target in the additional section.
 	Hints []net.IP
 	Extra []net.IP
-	// DoHPath is the dohpath URI template for doh, or the default (R6).
-	DoHPath string
+	// DoHPath is the dohpath URI template for doh, or the default (R6);
+	// DefaultDoHPath says the record gave none.
+	DoHPath        string
+	DefaultDoHPath bool
 	// HTTP are the HTTP versions doh is offered over, ALPNH2 and ALPNH3,
 	// in that order (R2, R3).
 	HTTP []string
@@ -206,7 +208,7 @@ type signalRecord struct {
 // answer, by R1 to R10. extra is the additional section, for the targets'
 // addresses; it may be nil.
 func ReadSignal(owner string, answer, extra []dns.RR, opts SignalOptions) Signal {
-	set := ReadSVCB(owner, answer, extra, signalKey)
+	set := ReadSVCB(owner, answer, extra, SignalKey)
 	sig := Signal{Owner: set.Owner, Records: len(set.Records), Alias: set.Alias}
 	if set.Alias != "" {
 		return sig
@@ -373,6 +375,7 @@ func (sr signalRecord) endpoint(kind string, w uint8, opts SignalOptions) Signal
 		e.HTTP = slices.Clone(sr.http)
 		e.DoHPath = sr.rec.DoHPath
 		if e.DoHPath == "" {
+			e.DefaultDoHPath = true
 			e.DoHPath = opts.DoHPath
 		}
 		if e.DoHPath == "" {

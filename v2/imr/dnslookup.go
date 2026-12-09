@@ -5,7 +5,6 @@
 package imr
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -2136,39 +2135,27 @@ func parseOwnerName(owner string) (baseName string, isOOTSOwner bool, originalOw
 	return baseName, isOOTSOwner, originalOwner
 }
 
-// ootsRecord is one SVCB the resolver acts on: the weights its oots SvcParam
-// names (for an ALPN-only record, 100 for each ALPN it lists, kept in order),
-// the port key on the same RR (0 when the key is absent), and what the
-// tie-break compares, its SvcPriority and its RDATA in wire form.
-type ootsRecord struct {
-	raw      map[string]uint8
-	alpn     []string
-	port     uint16
-	target   string // the TargetName, "" for "." (the nameserver itself; through an alias, see svcbSignalSet.forServer)
-	priority uint16
-	rdata    []byte
-}
-
 // svcbSignalSet collects the SVCB transport signals for one nameserver, from
-// one message's Additional section or from one answer RRset. Its oots records
-// are combined into one signal. Its ALPN-only records are combined the same
-// way and used only when no record carried oots. alias records that the set
-// held an AliasMode record, and then the whole set is ignored: RFC 9460
-// section 2.4.1 has a client ignore the ServiceMode records of an RRset that
-// holds an AliasMode one.
+// one message's Additional section or from one answer RRset, for the
+// transport signal reader (discovery.ReadSignal) to read as one RRset when it
+// is installed (installSVCBSignal). alias records that the set held an
+// AliasMode record, and then the whole set is ignored: RFC 9460 section
+// 2.4.1 has a client ignore the ServiceMode records of an RRset that holds an
+// AliasMode one.
 //
-// owner and rrs are the RRset as received, which an in-place validation
-// needs. via and path are where the set arrived and the validation state of
-// each RRset on its path (oots_signal_state.go). They are stored with the
-// signal and change nothing that is installed.
+// owner and rrs are the RRset as received, which an in-place validation and
+// the reader need. via and path are where the set arrived and the validation
+// state of each RRset on its path (oots_signal_state.go). They are stored with
+// the signal; the path's state also decides whether records with a target are
+// honoured. aliasFrom is the nameserver an alias path started from, when the
+// set is the one it ends at (forServer).
 type svcbSignalSet struct {
-	recs  []ootsRecord
-	alpn  []ootsRecord
-	alias bool
-	owner string
-	rrs   []dns.RR
-	via   string
-	path  []cache.SignalHop
+	alias     bool
+	owner     string
+	rrs       []dns.RR
+	via       string
+	path      []cache.SignalHop
+	aliasFrom string
 	// awaitsLookup records that the set's alias path ran into a target the
 	// Additional section did not hold (decideAdditionalPath): the verifying
 	// lookup follows the alias. installSVCBSignal reports it, with the
@@ -2195,315 +2182,21 @@ func (set *svcbSignalSet) add(rr *dns.SVCB) {
 	set.rrs = append(set.rrs, rr)
 	if rr.Priority == 0 {
 		set.alias = true
-		return
-	}
-	if !svcbMandatorySupported(rr) {
-		return
-	}
-	if rec, ok := ootsRecordFromSVCB(rr); ok {
-		set.recs = append(set.recs, rec)
-		return
-	}
-	if rec, ok := alpnRecordFromSVCB(rr); ok {
-		set.alpn = append(set.alpn, rec)
 	}
 }
 
 // svcbUsable reports whether rr is about the nameserver itself: rr is in
 // ServiceMode (SvcPriority above 0) and its TargetName is ".". SvcParams in
 // AliasMode are to be ignored (RFC 9460 section 2.4.2). The TLSA SvcParam is
-// read only from such a record, and not from one whose mandatory SvcParam
-// names a key tdns does not support (svcbMandatorySupported).
+// read only from such a record, and not from one a client must ignore: one
+// whose mandatory SvcParam names a key a transport signal does not act on
+// (discovery.SignalKey), or a key the record does not hold.
 func svcbUsable(rr *dns.SVCB) bool {
-	return svcbServiceMode(rr) && rr.Target == "." && svcbMandatorySupported(rr)
-}
-
-// svcbMandatorySupported reports whether tdns supports every key rr's
-// mandatory SvcParam lists. RFC 9460 section 8 has a client ignore a
-// ServiceMode record whose mandatory names a key it does not support: the
-// record does not work for a client that ignores that key. The other records
-// of the RRset stay.
-func svcbMandatorySupported(rr *dns.SVCB) bool {
-	if rr == nil {
+	if rr == nil || rr.Priority == 0 || rr.Target != "." {
 		return false
 	}
-	for _, kv := range rr.Value {
-		m, ok := kv.(*dns.SVCBMandatory)
-		if !ok {
-			continue
-		}
-		for _, k := range m.Code {
-			if !svcbKeySupported(k) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// svcbKeySupported reports whether tdns acts on SvcParamKey k in a transport
-// signal: mandatory, alpn, port, oots and the TLSA key, and no-default-alpn,
-// which changes nothing for a transport that has no default ALPN. A key it
-// does not act on, such as dohpath or the address hints, is not supported.
-func svcbKeySupported(k dns.SVCBKey) bool {
-	switch k {
-	case dns.SVCB_MANDATORY, dns.SVCB_ALPN, dns.SVCB_NO_DEFAULT_ALPN, dns.SVCB_PORT, dns.SVCB_OOTS:
-		return true
-	}
-	return uint16(k) == SvcbTLSAKey
-}
-
-// svcbServiceMode reports whether rr is a ServiceMode record, whose SvcParams
-// a signal is read from. One with a TargetName other than "." names another
-// endpoint: it is collected with its target and honoured only when its path
-// validated Secure (honouredRecords). Its port is never joined onto the
-// nameserver's own address.
-func svcbServiceMode(rr *dns.SVCB) bool {
-	return rr != nil && rr.Priority != 0
-}
-
-// svcbTarget is rr's TargetName, "" for ".".
-func svcbTarget(rr *dns.SVCB) string {
-	if rr == nil || rr.Target == "." || rr.Target == "" {
-		return ""
-	}
-	return dns.Fqdn(rr.Target)
-}
-
-func svcbPortValue(rr *dns.SVCB) uint16 {
-	if rr == nil {
-		return 0
-	}
-	for _, kv := range rr.Value {
-		if p, ok := kv.(*dns.SVCBPort); ok {
-			return p.Port
-		}
-	}
-	return 0
-}
-
-// svcbAlpnList is rr's ALPN list, each identifier as decoded from the wire,
-// one of which may hold a comma. nil when rr has none, is not in ServiceMode,
-// or carries an oots SvcParam: a record with oots is read by its oots alone,
-// and one whose oots names no signal token is ignored, its alpn not read in
-// its place (hasOotsParam).
-func svcbAlpnList(rr *dns.SVCB) []string {
-	if !svcbServiceMode(rr) || hasOotsParam(rr) {
-		return nil
-	}
-	for _, kv := range rr.Value {
-		if a, ok := kv.(*dns.SVCBAlpn); ok && len(a.Alpn) > 0 {
-			return a.Alpn
-		}
-	}
-	return nil
-}
-
-// ootsRecordFromSVCB is rr's oots SvcParam as a record, when rr carries one
-// and is in ServiceMode. A record with a target keeps it (ootsRecord.target).
-func ootsRecordFromSVCB(rr *dns.SVCB) (ootsRecord, bool) {
-	if !svcbServiceMode(rr) {
-		return ootsRecord{}, false
-	}
-	m, ok, err := GetTransportParamRaw(rr)
-	if !ok || err != nil {
-		return ootsRecord{}, false
-	}
-	if !dropDo53WithEndpoint(m, svcbPortValue(rr), svcbTarget(rr)) {
-		return ootsRecord{}, false
-	}
-	return newOOTSRecord(rr, m, nil), true
-}
-
-// dropDo53WithEndpoint deletes do53 from the tokens of a record with a port
-// key or a target, and reports whether any token is left; a record left with
-// none is ignored whole. do53 is the receive-only shorthand for udp and tcp on
-// the nameserver's own port 53: it carries no port and no target, and is
-// ignored in a record that has one (the alternative-endpoint design, section
-// 2). udp and tcp, which do take them, are kept. tdns-auth never published
-// do53 beside a port.
-func dropDo53WithEndpoint(raw map[string]uint8, port uint16, target string) bool {
-	if port != 0 || target != "" {
-		delete(raw, "do53")
-	}
-	return len(raw) > 0
-}
-
-// alpnRecordFromSVCB is an ALPN-only SVCB as a record. Its port applies to
-// the transports it lists: RFC 9461 section 4.2 makes the port key
-// automatically mandatory for SVCB-DNS, so a client may not use the record
-// and drop the port.
-func alpnRecordFromSVCB(rr *dns.SVCB) (ootsRecord, bool) {
-	ids := svcbAlpnList(rr)
-	if len(ids) == 0 {
-		return ootsRecord{}, false
-	}
-	raw := map[string]uint8{}
-	var order []string
-	// do53 in a record with a port or a target is skipped, as in oots
-	// (dropDo53WithEndpoint).
-	withEndpoint := svcbPortValue(rr) != 0 || svcbTarget(rr) != ""
-	for _, tok := range ids {
-		tok = strings.ToLower(strings.TrimSpace(tok))
-		if _, dup := raw[tok]; tok == "" || dup || (withEndpoint && tok == "do53") {
-			continue
-		}
-		raw[tok] = 100
-		order = append(order, tok)
-	}
-	if len(order) == 0 {
-		return ootsRecord{}, false
-	}
-	return newOOTSRecord(rr, raw, order), true
-}
-
-func newOOTSRecord(rr *dns.SVCB, raw map[string]uint8, alpn []string) ootsRecord {
-	return ootsRecord{raw: raw, alpn: alpn, port: svcbPortValue(rr), target: svcbTarget(rr), priority: rr.Priority, rdata: svcbRdata(rr)}
-}
-
-// svcbRdata is rr's RDATA in wire form, which is also its canonical form:
-// RFC 4034 section 6.2 lowercases no SVCB field, and the SvcParams are packed
-// in key order. nil when rr does not pack.
-func svcbRdata(rr *dns.SVCB) []byte {
-	bare := &dns.SVCB{
-		Hdr:      dns.RR_Header{Name: ".", Rrtype: dns.TypeSVCB, Class: dns.ClassINET},
-		Priority: rr.Priority,
-		Target:   rr.Target,
-		Value:    rr.Value,
-	}
-	buf := make([]byte, dns.Len(bare))
-	off, err := dns.PackRR(bare, buf, 0, nil, false)
-	if err != nil {
-		return nil
-	}
-	// The root owner is one octet; type, class, TTL and RDLENGTH are ten.
-	return buf[11:off]
-}
-
-// compareOOTSRecords orders records for the tie-break: the lower SvcPriority
-// first, then the lower RDATA in DNSSEC canonical order (RFC 4034 section
-// 6.3). The priority octets lead the RDATA and the root name sorts before any
-// label, so on equal priority a record with TargetName "." comes before one
-// that names another host. A record whose RDATA did not pack comes last.
-func compareOOTSRecords(a, b ootsRecord) int {
-	if a.priority != b.priority {
-		return cmp.Compare(a.priority, b.priority)
-	}
-	if (a.rdata == nil) != (b.rdata == nil) {
-		if a.rdata == nil {
-			return 1
-		}
-		return -1
-	}
-	return bytes.Compare(a.rdata, b.rdata)
-}
-
-// rankOOTSRecords returns a copy of recs, the tie-break's winner first.
-func rankOOTSRecords(recs []ootsRecord) []ootsRecord {
-	ranked := slices.Clone(recs)
-	slices.SortStableFunc(ranked, compareOOTSRecords)
-	return ranked
-}
-
-// portsFromOOTSRecord applies the port key of one record. The port applies to
-// every transport the record names, as RFC 9461 has it for SVCB-DNS, udp and
-// tcp included: cleartext is not special (the alternative-endpoint design,
-// section 2). The do53 shorthand never carries a port; a record with a port
-// has it dropped (dropDo53WithEndpoint). A port of 0 means the key is absent.
-func portsFromOOTSRecord(raw map[string]uint8, port uint16) map[core.Transport]uint16 {
-	if port == 0 {
-		return nil
-	}
-	var out map[core.Transport]uint16
-	for k := range raw {
-		t, err := core.StringToTransport(k)
-		if err != nil || k == "do53" {
-			continue
-		}
-		if out == nil {
-			out = map[core.Transport]uint16{}
-		}
-		out[t] = port
-	}
-	return out
-}
-
-// combineOOTSEndpoints merges one server's records into one signal: the raw
-// weights they name, and the ports and targets of the endpoints their port
-// keys and TargetNames assign. A transport named in several records takes its
-// weight and endpoint from the one that wins the tie-break
-// (compareOOTSRecords), on equal priority "." before a target. A record that
-// loses a transport still supplies the others it names. The result does not
-// depend on the order the records arrived in. Absence defaults are not
-// applied here; the caller applies them once to the combined set.
-//
-// A record with a target names only the tokens it may carry there
-// (targetMayCarry): udp and tcp go to a target like the encrypted
-// transports, the do53 shorthand never does. recs holds a record with a
-// target only once its path has validated (honouredRecords).
-func combineOOTSEndpoints(recs []ootsRecord) (map[string]uint8, map[core.Transport]uint16, map[core.Transport]string) {
-	raw := map[string]uint8{}
-	var ports map[core.Transport]uint16
-	var targets map[core.Transport]string
-	for _, rec := range rankOOTSRecords(recs) {
-		assigned := portsFromOOTSRecord(rec.raw, rec.port)
-		for k, w := range rec.raw {
-			if _, taken := raw[k]; taken {
-				continue
-			}
-			if rec.target != "" && !targetMayCarry(k) {
-				continue
-			}
-			t, err := core.StringToTransport(k)
-			raw[k] = w
-			if err != nil {
-				continue
-			}
-			if p := assigned[t]; p != 0 {
-				if ports == nil {
-					ports = map[core.Transport]uint16{}
-				}
-				ports[t] = p
-			}
-			if rec.target != "" {
-				if targets == nil {
-					targets = map[core.Transport]string{}
-				}
-				targets[t] = rec.target
-			}
-		}
-	}
-	return raw, ports, targets
-}
-
-// targetMayCarry reports whether a record with a target may name transport
-// token k there: a signal token other than the do53 shorthand, which carries
-// no target (dropDo53WithEndpoint). udp and tcp go to a target like any
-// transport (the design, section 2).
-func targetMayCarry(k string) bool {
-	k = strings.ToLower(strings.TrimSpace(k))
-	return k != "do53" && core.IsSignalToken(k)
-}
-
-// alpnOrder lists the ALPN tokens of recs once each: the tie-break's winner
-// first, each record's tokens as written. A record with a target gives only
-// the tokens it may carry (targetMayCarry), as in combineOOTSEndpoints; do53
-// comes only from a record with TargetName ".".
-func alpnOrder(recs []ootsRecord) []string {
-	seen := map[string]bool{}
-	var order []string
-	for _, rec := range rankOOTSRecords(recs) {
-		for _, tok := range rec.alpn {
-			if rec.target != "" && !targetMayCarry(tok) {
-				continue
-			}
-			if !seen[tok] {
-				seen[tok] = true
-				order = append(order, tok)
-			}
-		}
-	}
-	return order
+	set := discovery.ReadSVCB(rr.Hdr.Name, []dns.RR{rr}, nil, discovery.SignalKey)
+	return len(set.Records) == 1 && set.Records[0].Usable
 }
 
 func (imr *Imr) collectSVCBSignal(pending map[string]*svcbSignalSet, serverName string, rr *dns.SVCB) {
@@ -2526,22 +2219,29 @@ type signalInstall struct {
 	// needsVerify says the set waits for the verifying lookup: its alias
 	// path ran into a hop the Additional section did not hold
 	// (decideAdditionalPath), or a record with a target was ignored while its
-	// path was undecided (honouredRecords). The lookup may give either.
+	// path was undecided (installSVCBSignal). The lookup may give either.
 	needsVerify bool
 }
 
 // installSVCBSignal installs one server's collected SVCB signal, which
-// replaces the whole previous signal, ports included: the combined oots
-// records, or the combined ALPN-only records when no record carried oots. A
-// set that held an AliasMode record installs the signal the alias leads to,
-// or nothing. guard says, under the server's lock, whether the signal may
+// replaces the whole previous signal, ports included. The set is read by the
+// transport signal reader (discovery.ReadSignal), the reader dog and
+// tdns-traffic use too: oots names the transports, or, in an RRset with no
+// oots, alpn does (each at weight 100); the record that wins the tie-break
+// gives a transport everything; ports on the bad-port list send a record's
+// transports to the nameserver itself. A record with a target is honoured
+// only when the set's path validated Secure (the alternative-endpoint design,
+// section 4); the redirects ignored are counted on the server. A set that
+// held an AliasMode record installs the signal the alias leads to, or
+// nothing. guard says, under the server's lock, whether the signal may
 // replace the one the server holds (cache.AuthServer.InstallSignal).
 // Promotion and the follow-up lookups are the caller's.
 func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, guard signalGuard) signalInstall {
 	if server == nil || set == nil {
 		return signalInstall{}
 	}
-	pathState := cache.SignalStateString(cache.SignalPathState(set.path))
+	state := cache.SignalPathState(set.path)
+	pathState := cache.SignalStateString(state)
 	pathText := cache.FormatSignalPath(set.path)
 	if set.alias {
 		// RFC 9460 section 2.4.1: the ServiceMode records beside an AliasMode
@@ -2558,70 +2258,86 @@ func (imr *Imr) installSVCBSignal(server *cache.AuthServer, set *svcbSignalSet, 
 			"via", set.via, "state", pathState, "path", pathText)
 		return signalInstall{needsVerify: set.awaitsLookup}
 	}
-	recs, undecided := imr.honouredRecords(server, set, set.recs)
-	alpnRecs, alpnUndecided := imr.honouredRecords(server, set, set.alpn)
-	res := signalInstall{needsVerify: set.awaitsLookup || undecided || alpnUndecided}
-	var spec cache.SignalSpec
-	var ok bool
-	switch {
-	case len(recs) > 0:
-		raw, ports, targets := combineOOTSEndpoints(recs)
-		imr.lgDns().Debug("SVCB oots for", "servername", server.Name, "value", MarshalTransport(raw), "ports", ports,
-			"targets", targets, "via", set.via, "state", pathState, "path", pathText)
-		spec, ok = ootsSignal(raw)
-		spec.Ports, spec.Targets = ports, targets
-		res.oots = true
-	case len(alpnRecs) > 0:
-		_, ports, targets := combineOOTSEndpoints(alpnRecs)
-		order := alpnOrder(alpnRecs)
-		imr.lgDns().Debug("SVCB ALPN for", "servername", server.Name, "alpn", strings.Join(order, ","), "ports", ports,
-			"targets", targets, "via", set.via, "state", pathState, "path", pathText)
-		spec, ok = alpnSignal(order)
-		spec.Ports, spec.Targets = ports, targets
-	default:
+	sig := discovery.ReadSignal(set.owner, set.rrs, nil, discovery.SignalOptions{
+		AliasFrom:     set.aliasFrom,
+		RefuseTargets: state != cache.ValidationStateSecure,
+	})
+	if sig.RefusedTargets > 0 {
+		imr.lgDns().Debug("transport signal: redirects ignored for want of validation", "servername", server.Name,
+			"count", sig.RefusedTargets, "state", pathState, "via", set.via, "path", pathText)
+		server.AddIgnoredRedirects(sig.RefusedTargets)
+	}
+	res := signalInstall{needsVerify: set.awaitsLookup ||
+		(sig.RefusedTargets > 0 && state == cache.SignalStateUnknown)}
+	if len(sig.Ignored) > 0 {
+		imr.lgDns().Debug("transport signal: records or parts of them not used", "servername", server.Name,
+			"ignored", strings.Join(sig.Ignored, "; "), "via", set.via)
+	}
+	spec, ok := signalSpec(sig)
+	if !ok {
 		return res
 	}
+	imr.lgDns().Debug("SVCB signal for", "servername", server.Name, "source", spec.Source,
+		"weights", spec.Weights, "ports", spec.Ports, "targets", spec.Targets, "dohpath", spec.DoHPath,
+		"via", set.via, "state", pathState, "path", pathText)
+	res.oots = sig.Source == discovery.SourceOOTS
 	spec.Via, spec.Path = set.via, set.path
-	res.installed = ok && server.InstallSignal(guard, cache.BuildSignal(spec))
+	res.installed = server.InstallSignal(guard, cache.BuildSignal(spec))
 	return res
+}
+
+// signalSpec is the signal the reader read, as cache.BuildSignal builds it:
+// the weights it names (selection applies the absence defaults), the ports
+// and targets of the endpoints whose record gave one, and doh's dohpath and
+// HTTP versions. doh offered over h3 alone is left out: tdns has no HTTP/3
+// client, and the transport selection moves on (the DoH design, R9). ok is
+// false when no transport is left.
+func signalSpec(sig discovery.Signal) (spec cache.SignalSpec, ok bool) {
+	spec = cache.SignalSpec{Source: sig.Source, Weights: map[core.Transport]uint8{}}
+	for _, e := range sig.Endpoints {
+		t, err := core.StringToTransport(e.Transport)
+		if err != nil {
+			continue
+		}
+		if t == core.TransportDoH {
+			if !slices.Contains(e.HTTP, discovery.ALPNH2) {
+				continue
+			}
+			spec.DoHHTTP = slices.Clone(e.HTTP)
+			if !e.DefaultDoHPath {
+				spec.DoHPath = e.DoHPath
+			}
+		}
+		spec.Weights[t] = uint8(e.Weight)
+		if !e.DefaultPort {
+			if spec.Ports == nil {
+				spec.Ports = map[core.Transport]uint16{}
+			}
+			spec.Ports[t] = uint16(e.Port)
+		}
+		if !e.Self {
+			if spec.Targets == nil {
+				spec.Targets = map[core.Transport]string{}
+			}
+			spec.Targets[t] = e.Target
+		}
+	}
+	return spec, len(spec.Weights) > 0
 }
 
 // forServer is set, the final set of an alias path, as it applies to the
 // nameserver ns the alias started from. RFC 9460 section 2.5.2 makes a
 // TargetName of "." the owner of the ServiceMode record, and that owner is the
 // alias target, not ns: "." names the target's host, its owner without the
-// _dns. label. Unless that host is ns itself, a record with "." is a record
-// with a target like any other: honoured only on a Secure path
-// (honouredRecords), its port never joined onto ns's own address, and do53
-// dropped from it (dropDo53WithEndpoint). set is left as it is: it is shared
-// by every server the signal is installed on.
+// _dns. label. Unless that host is ns itself, the reader reads a record with
+// "." as one with that target (discovery.SignalOptions.AliasFrom): honoured
+// only on a Secure path, its port never joined onto ns's own address, and
+// do53 dropped from it. set is left as it is: it is shared by every server
+// the signal is installed on.
 func (set *svcbSignalSet) forServer(ns string) *svcbSignalSet {
-	host, _, _ := parseOwnerName(set.owner)
-	if host == "" || cache.ServerKey(host) == cache.ServerKey(ns) {
-		return set
-	}
 	out := *set
-	out.recs = withDotTarget(set.recs, host)
-	out.alpn = withDotTarget(set.alpn, host)
+	out.aliasFrom = ns
 	return &out
-}
-
-// withDotTarget is recs with each record whose TargetName is "." sent to
-// host. A record left with no token once do53 is dropped is dropped whole, as
-// one with a target is when it is read (dropDo53WithEndpoint).
-func withDotTarget(recs []ootsRecord, host string) []ootsRecord {
-	out := make([]ootsRecord, 0, len(recs))
-	for _, rec := range recs {
-		if rec.target == "" {
-			rec.raw = maps.Clone(rec.raw)
-			if !dropDo53WithEndpoint(rec.raw, rec.port, host) {
-				continue
-			}
-			rec.target = host
-		}
-		out = append(out, rec)
-	}
-	return out
 }
 
 // applySVCBSignalSet installs one server's SVCB signal from an Additional
@@ -3240,6 +2956,11 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// what we actually care about for prioritization.
 	ep.backoffProbe = probing
 	exchanged = true
+	// DoH to a service the signal named goes by that name and to the path
+	// it gave (dohClientFor); otherwise c as it is.
+	if eff == core.TransportDoH {
+		c = dohClientFor(c, ep)
+	}
 	start := time.Now()
 	r, _, xres, err := core.ExchangeCtxWithResult(ctx, c, m, dial, imr.Debug)
 	rtt := time.Since(start)
@@ -3495,29 +3216,6 @@ func ootsSignal(raw map[string]uint8) (spec cache.SignalSpec, ok bool) {
 		}
 	}
 	return spec, len(spec.Weights) > 0
-}
-
-// alpnSignal decodes a received ALPN list, the tokens in the order the
-// server gave them, as the signal cache.BuildSignal builds. A received ALPN
-// list is a received signal too, so only signal tokens count
-// (core.IsSignalToken, after lower-casing): an `alpn=do53-tcp` or `alpn=h2`
-// gives nothing through core.StringToTransport's operator aliases. Each token
-// listed weighs 100, and do53 is the shorthand for udp and tcp, as in oots.
-// ok is false when no token is left.
-func alpnSignal(tokens []string) (spec cache.SignalSpec, ok bool) {
-	spec = cache.SignalSpec{Source: "alpn"}
-	for _, tok := range tokens {
-		k := strings.ToLower(strings.TrimSpace(tok))
-		switch {
-		case !core.IsSignalToken(k):
-		case k == "do53":
-			spec.List = append(spec.List, core.TransportDo53, core.TransportDo53TCP)
-		default:
-			t, _ := core.StringToTransport(k)
-			spec.List = append(spec.List, t)
-		}
-	}
-	return spec, len(spec.List) > 0
 }
 
 func transportOwnerForNS(nsname string) string {
