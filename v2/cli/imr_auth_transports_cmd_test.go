@@ -72,7 +72,7 @@ func TestFormatAuthTransports(t *testing.T) {
 	for _, want := range []string{
 		"4 auth servers held, 3 shown, 0 evicted",
 		"counters since 2026-09-29 10:23:47",
-		"AUTH SERVER", "ZONES", "53/UDP", "53/TCP", "DO/H2", "FAIL", "TC", "LAST USED", "OOTS",
+		"AUTH SERVER", "ZONES", "53/UDP", "53/TCP", "DOH/2", "FAIL", "TC", "LAST USED", "OOTS",
 		"11:23:47 (dot)",
 		"ns1.example.net. (stub)",
 		"a new period starts now",
@@ -241,13 +241,13 @@ func TestFormatOOTSSignal(t *testing.T) {
 		{map[string]uint8{"doq": 100, "dot": 100}, "alpn", "alpn: dot:100 doq:100"},
 		{map[string]uint8{"dot": 50}, "operator", "set: dot:50"},
 	} {
-		if got := formatOOTSSignal(tc.signal, nil, tc.source, "", nil); got != tc.want {
+		if got := formatOOTSSignal(tc.signal, nil, nil, tc.source, "", nil); got != tc.want {
 			t.Errorf("formatOOTSSignal(%v, %q) = %q, want %q", tc.signal, tc.source, got, tc.want)
 		}
 	}
 	got := formatOOTSSignal(
 		map[string]uint8{"dot": 30, "doq": 20},
-		map[string]uint16{"dot": 1234, "doq": 1235},
+		map[string]uint16{"dot": 1234, "doq": 1235}, nil,
 		"oots", "", nil,
 	)
 	if got != "dot:30 port:1234 doq:20 port:1235" {
@@ -255,21 +255,33 @@ func TestFormatOOTSSignal(t *testing.T) {
 	}
 	got = formatOOTSSignal(
 		map[string]uint8{"dot": 100, "doh": 100},
-		map[string]uint16{"dot": 1234},
+		map[string]uint16{"dot": 1234}, nil,
 		"alpn", "", []string{"h2"},
 	)
 	if got != "alpn: dot:100 port:1234 doh:100" {
 		t.Errorf("formatOOTSSignal alpn with ports = %q", got)
 	}
 	// alpn=h2 with a dohpath reads as doh at 100, the path beside it.
-	got = formatOOTSSignal(map[string]uint8{"doh": 100}, nil, "alpn", "/ns1.example.net/dns-query{?dns}", nil)
+	got = formatOOTSSignal(map[string]uint8{"doh": 100}, nil, nil, "alpn", "/ns1.example.net/dns-query{?dns}", nil)
 	if got != "alpn: doh:100 path:/ns1.example.net/dns-query{?dns}" {
 		t.Errorf("formatOOTSSignal alpn h2 with a dohpath = %q", got)
 	}
 	// h3 beside h2 is shown; h2 alone is what DoH means and is not.
-	got = formatOOTSSignal(map[string]uint8{"doh": 40}, nil, "oots", "/q{?dns}", []string{"h2", "h3"})
+	got = formatOOTSSignal(map[string]uint8{"doh": 40}, nil, nil, "oots", "/q{?dns}", []string{"h2", "h3"})
 	if got != "doh:40 path:/q{?dns} http:h2,h3" {
 		t.Errorf("formatOOTSSignal doh over h2 and h3 = %q", got)
+	}
+	// A record with a target: the host follows its transports, before the
+	// port; a transport at the server itself has none.
+	got = formatOOTSSignal(map[string]uint8{"dot": 30, "doh": 100}, map[string]uint16{"dot": 8853},
+		map[string]string{"dot": "dot.example.net.", "doh": "doh.example.net."}, "alpn",
+		"/ns1.example.net/dns-query{?dns}", []string{"h2", "h3"})
+	if got != "alpn: dot:30 target:dot.example.net. port:8853 doh:100 target:doh.example.net. path:/ns1.example.net/dns-query{?dns} http:h2,h3" {
+		t.Errorf("formatOOTSSignal with targets = %q", got)
+	}
+	got = formatOOTSSignal(map[string]uint8{"dot": 30, "doq": 20}, nil, map[string]string{"doq": "doq.example.net."}, "oots", "", nil)
+	if got != "dot:30 doq:20 target:doq.example.net." {
+		t.Errorf("formatOOTSSignal with one transport at a target = %q", got)
 	}
 }
 
@@ -447,7 +459,7 @@ func TestFormatAuthTransportsSortStubAndCase(t *testing.T) {
 // advertisesOOTS is the OOTS column's "none", seen from the row.
 func TestAdvertisesOOTSMatchesTheColumn(t *testing.T) {
 	for _, r := range sortTestRows() {
-		col := formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource, r.SignalDoHPath, r.SignalDoHHTTP)
+		col := formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalTargets, r.SignalSource, r.SignalDoHPath, r.SignalDoHHTTP)
 		if got, want := advertisesOOTS(r), col != "none"; got != want {
 			t.Errorf("%s: advertisesOOTS = %v, but the OOTS column says %q", r.Server, got, col)
 		}
@@ -487,15 +499,15 @@ func authTransportsSortFlagDefault() string {
 	return imrStatsAuthTransportsCmd.Flags().Lookup("sort").DefValue
 }
 
-// DoH is split by HTTP version: DO/H2, and DO/H3 after it, before TOTAL,
-// only when some server was asked over HTTP/3. DO/H2 is the DoH answers less
-// those over HTTP/3; DO/H3 those, and after a slash on a server's first row
+// DoH is split by HTTP version: DOH/2, and DOH/3 after it, before TOTAL,
+// only when some server was asked over HTTP/3. DOH/2 is the DoH answers less
+// those over HTTP/3; DOH/3 those, and after a slash on a server's first row
 // the HTTP/3 attempts that failed. The TOTAL row sums them, and --privacy
 // splits them by level as the other columns.
 func TestFormatAuthTransportsH3Column(t *testing.T) {
 	rep := authTransportsTestReport()
-	if out := formatAuthTransports(rep, "", false, false); strings.Contains(out, "DO/H3") || strings.Contains(out, "DOH") {
-		t.Errorf("DO/H3 without HTTP/3 traffic, or the old DOH header:\n%s", out)
+	if out := formatAuthTransports(rep, "", false, false); strings.Contains(out, "DOH/3") || strings.Contains(out, " DOH ") {
+		t.Errorf("DOH/3 without HTTP/3 traffic, or the old DOH header:\n%s", out)
 	}
 	r0, r1 := &rep.Rows[0], &rep.Rows[1]
 	r0.Counts["doh"], r0.Total, r0.ByPrivacy["none"]["doh"] = 9, 367, 9
@@ -511,9 +523,9 @@ func TestFormatAuthTransportsH3Column(t *testing.T) {
 				header = l
 			}
 		}
-		h2, h3, tot := strings.Index(header, "DO/H2"), strings.Index(header, "DO/H3"), strings.Index(header, "TOTAL")
+		h2, h3, tot := strings.Index(header, "DOH/2"), strings.Index(header, "DOH/3"), strings.Index(header, "TOTAL")
 		if h2 < 0 || h3 < h2 || tot < h3 {
-			t.Fatalf("DO/H2 %d, DO/H3 %d, TOTAL %d: want them in that order:\n%s", h2, h3, tot, out)
+			t.Fatalf("DOH/2 %d, DOH/3 %d, TOTAL %d: want them in that order:\n%s", h2, h3, tot, out)
 		}
 		got := map[string][]string{}
 		for _, p := range prefixes {
@@ -534,12 +546,12 @@ func TestFormatAuthTransportsH3Column(t *testing.T) {
 		"TOTAL":              {"2", "10/2"},
 	} {
 		if strings.Join(got[p], " ") != strings.Join(want, " ") {
-			t.Errorf("%s DO/H2, DO/H3 %q, want %q:\n%s", p, got[p], want, out)
+			t.Errorf("%s DOH/2, DOH/3 %q, want %q:\n%s", p, got[p], want, out)
 		}
 	}
 
 	out = formatAuthTransports(rep, "name", false, true)
 	if got := cells(out, "ns1.example.net.  "); strings.Join(got["ns1.example.net.  "], " ") != "2 7/2" {
-		t.Errorf("--privacy, ns1's none row DO/H2, DO/H3 %q, want 2 and 7/2:\n%s", got, out)
+		t.Errorf("--privacy, ns1's none row DOH/2, DOH/3 %q, want 2 and 7/2:\n%s", got, out)
 	}
 }

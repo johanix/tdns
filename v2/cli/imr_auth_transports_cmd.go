@@ -39,11 +39,11 @@ var imrStatsAuthTransportsCmd = &cobra.Command{
 	Short:   "Show which transports this resolver uses to reach each auth server",
 	Long: `Show, per authoritative server, how many of the resolver's queries were
 answered over each transport (53/UDP and 53/TCP for Do53, DOT, DOQ, and
-DO/H2 for DoH over HTTP/2), how many attempts failed (FAIL), how many Do53/UDP
+DOH/2 for DoH over HTTP/2), how many attempts failed (FAIL), how many Do53/UDP
 answers were truncated and retried over TCP (TC), and when the server last
 answered -- next to the transport signal the server gave (OOTS), so that the
-two can be compared. DO/H3, after DO/H2 and shown when some server was asked
-over HTTP/3, is how many DoH answers came over HTTP/3 (DO/H2 counts the rest),
+two can be compared. DOH/3, after DOH/2 and shown when some server was asked
+over HTTP/3, is how many DoH answers came over HTTP/3 (DOH/2 counts the rest),
 and after a slash how many HTTP/3 attempts failed (HTTP/2 may have answered
 those).
 
@@ -56,8 +56,11 @@ tcp:N, and an explicit udp or tcp wins over it. A weight of 1 is marked
 (ignored): selection uses only weights above 1. Nor are the udp and tcp
 weights shares: Do53 gets what the encrypted weights leave of 100, and tcp
 only caps the TCP the resolver would choose on its own, which is none (TCP
-after truncation, or forced, ignores it). A port the signal assigns follows
-that transport (dot:30 port:1234), udp and tcp included. A record's port
+after truncation, or forced, ignores it). A host other than the server that
+the signal sends a transport to (an SVCB record's target) follows that
+transport (doh:100 target:doh.example.); the answers sent there are counted in
+that host's own row, marked (target). A port the signal assigns follows that
+transport (dot:30 port:1234), udp and tcp included. A record's port
 applies to every transport the record names; an older signal's do53 never
 takes one. The retry over TCP after truncation goes to the address and port
 that truncated, and forced TCP to the tcp port, or 53 when there is none.
@@ -329,7 +332,7 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 		}
 	}
 	for _, r := range rows {
-		group(r, authServerLabel(r), fmt.Sprint(len(r.Zones)), formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource, r.SignalDoHPath, r.SignalDoHHTTP))
+		group(r, authServerLabel(r), fmt.Sprint(len(r.Zones)), formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalTargets, r.SignalSource, r.SignalDoHPath, r.SignalDoHHTTP))
 	}
 	// The evicted servers' counts, folded together, under the servers' rows
 	// and in the TOTAL, as client-transports shows its evicted clients'.
@@ -388,8 +391,8 @@ func authServerLabel(r tdns.ImrAuthTransportsRow) string {
 }
 
 // The transport columns of auth-transports are the client counters' (Do53
-// over UDP and TCP apart, DoT, DoQ, DoH), DoH split by HTTP version: DO/H2 is
-// the DoH answers less those over HTTP/3, and DO/H3 those, after it, when
+// over UDP and TCP apart, DoT, DoQ, DoH), DoH split by HTTP version: DOH/2 is
+// the DoH answers less those over HTTP/3, and DOH/3 those, after it, when
 // any server was asked over HTTP/3. The data keeps all DoH answers under
 // "doh" (and the HTTP/3 ones in doh_h3_used besides), as API readers expect.
 const authH3Key = "doh/h3"
@@ -403,7 +406,7 @@ func authColumns(showH3 bool) (keys, headers []string) {
 	}
 	if showH3 {
 		keys = append(keys, authH3Key)
-		headers = append(headers, "DO/H3")
+		headers = append(headers, "DOH/3")
 	}
 	return keys, headers
 }
@@ -417,7 +420,7 @@ func authColumnHeader(t string) string {
 	case "do53/tcp":
 		return "53/TCP"
 	case "doh":
-		return "DO/H2"
+		return "DOH/2"
 	}
 	return strings.ToUpper(t)
 }
@@ -452,11 +455,12 @@ func authCells(keys []string, counts map[string]uint64, total uint64, pct bool) 
 // included, each with its weight. An ALPN-only signal names each transport at
 // 100, as oots would, and is marked "alpn:"; an override is marked "set:". An
 // encrypted transport's weight of 1 is marked: selection uses only weights
-// above 1. A non-default port follows its transport, and the dohpath doh, and
-// doh's HTTP versions when they are more than h2, which DoH means without
-// them. "none" when there was no signal, and "empty" when there was one that
-// named no transport (an oots SvcParam without entries).
-func formatOOTSSignal(signal map[string]uint8, ports map[string]uint16, source, dohPath string, dohHTTP []string) string {
+// above 1. The host a record sends a transport to, when it is not the server
+// itself, follows that transport (target:), then a non-default port, and the
+// dohpath doh, and doh's HTTP versions when they are more than h2, which DoH
+// means without them. "none" when there was no signal, and "empty" when there
+// was one that named no transport (an oots SvcParam without entries).
+func formatOOTSSignal(signal map[string]uint8, ports map[string]uint16, targets map[string]string, source, dohPath string, dohHTTP []string) string {
 	if len(signal) == 0 {
 		if source != "" {
 			return "empty"
@@ -467,6 +471,9 @@ func formatOOTSSignal(signal map[string]uint8, ports map[string]uint16, source, 
 	for _, t := range orderedTransports(signal) {
 		w := signal[t]
 		part := fmt.Sprintf("%s:%d", t, w)
+		if targets[t] != "" {
+			part += " target:" + targets[t]
+		}
 		if ports[t] != 0 {
 			part += fmt.Sprintf(" port:%d", ports[t])
 		}
