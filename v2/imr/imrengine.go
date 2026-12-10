@@ -1263,6 +1263,9 @@ func attachPrivacyUnavailableEDE(m, r *dns.Msg, zone string, msgoptions *edns0.M
 	if zone != "" {
 		edeText += fmt.Sprintf(" for zone %s", zone)
 	}
+	// The EDE goes into the OPT mirrored from the request (RFC 6891
+	// section 7); the helper no longer makes one of its own.
+	edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
 	edns0.AttachEDEToResponseWithText(m, edns0.EDEPrivacyRequestedUnavailable, edeText, msgoptions.DO)
 }
 
@@ -1337,6 +1340,9 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 			imr.lgImr().Debug("ImrResponder: not ready", "qname", qname, "qtype", dns.TypeToString[qtype], "err", err)
 			m.SetRcode(r, dns.RcodeServerFailure)
 			if r.IsEdns0() != nil {
+				// The EDE goes into the OPT mirrored from the request (RFC 6891
+				// section 7); the helper no longer makes one of its own.
+				edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
 				edns0.AttachEDEToResponseWithText(m, dns.ExtendedErrorCodeNotReady,
 					"the resolver has not primed the root yet", msgoptions.DO)
 			}
@@ -1680,6 +1686,9 @@ func addDenial(m, r *dns.Msg, c *cache.CachedRRset, msgoptions *edns0.MsgOptions
 	m.Ns = append(m.Ns, denialProof(c, msgoptions.DO, cache.Now())...)
 	m.AuthenticatedData = negativeAD(c, r, msgoptions)
 	if c.EDECode != 0 && c.State != cache.ValidationStateBogus && r.IsEdns0() != nil {
+		// The EDE goes into the OPT mirrored from the request (RFC 6891
+		// section 7); the helper no longer makes one of its own.
+		edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
 		edns0.AttachEDEToResponseWithText(m, c.EDECode, c.EDEText, msgoptions.DO)
 	}
 }

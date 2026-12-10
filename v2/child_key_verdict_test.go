@@ -305,59 +305,6 @@ func TestAReBootstrapWithinTheCooldownIsRefused(t *testing.T) {
 	}
 }
 
-// Under a policy that takes no unvalidated uploads every re-bootstrap is
-// refused, in the cooldown and after it. The cooldown refusal has to give that
-// answer: "retry in ..." would send the child back to be refused all the same,
-// and KEY-VALIDATION-FAILED, which the key's record would give, asks for a
-// re-bootstrap too.
-func TestACooldownRefusalDoesNotPromiseARetryThePolicyRefuses(t *testing.T) {
-	zd, key := rebootstrapParent(t, true)
-	pol := *zd.DelegationPolicy
-	pol.AllowUnvalidatedUpload = false
-	zd.DelegationPolicy = &pol
-	stubSig0Verify(t)
-
-	reBootstrap := func() (*UpdateStatus, bool) {
-		r := ceremonyUpdateFrom(t, zd.ZoneName, key)
-		us := &UpdateStatus{Type: "TRUSTSTORE-UPDATE"}
-		if err := zd.ValidateUpdate(context.Background(), r, nil, us); err != nil {
-			t.Fatalf("ValidateUpdate: %v", err)
-		}
-		if err := zd.TrustUpdate(r, us); err != nil {
-			return us, false
-		}
-		approved, _, err := zd.ApproveTrustUpdate(zd.ZoneName, us, r)
-		if err != nil {
-			t.Fatalf("ApproveTrustUpdate: %v", err)
-		}
-		return us, approved
-	}
-
-	noteChildKeyVerificationEnded(key.Hdr.Name, key.KeyTag(), time.Now)
-	within, approved := reBootstrap()
-	if approved {
-		t.Fatal("a re-bootstrap within the cooldown was approved")
-	}
-	if within.RejectionEDE != edns0.EDESig0UnvalidatedUploadNotAccepted {
-		t.Errorf("EDE %d within the cooldown, want %d (the policy's own answer)",
-			within.RejectionEDE, edns0.EDESig0UnvalidatedUploadNotAccepted)
-	}
-	if strings.Contains(within.RejectionEDEText, "retry in") {
-		t.Errorf("EXTRA-TEXT %q promises a retry the policy will refuse", within.RejectionEDEText)
-	}
-
-	noteChildKeyVerificationEnded(key.Hdr.Name, key.KeyTag(),
-		func() time.Time { return time.Now().Add(-childKeyReBootstrapCooldown - time.Second) })
-	after, approved := reBootstrap()
-	if approved {
-		t.Fatal("a re-bootstrap was approved under a policy that takes no unvalidated uploads")
-	}
-	if after.RejectionEDE != within.RejectionEDE {
-		t.Errorf("EDE %d after the cooldown, %d within it: the answer changed with time",
-			after.RejectionEDE, within.RejectionEDE)
-	}
-}
-
 // The verifier stamps the end of its run, so the cooldown is measured from
 // the verification the child is reacting to.
 func TestAVerificationStartsTheCooldown(t *testing.T) {
@@ -409,5 +356,27 @@ func TestImrQueryFreshSkipsTheCachedAnswer(t *testing.T) {
 	resp, err := imr.ImrQueryFresh(ctx, qname, dns.TypeKEY, dns.ClassINET)
 	if err == nil && (resp == nil || !resp.Error) {
 		t.Errorf("ImrQueryFresh served the cached NXDOMAIN (resp=%+v)", resp)
+	}
+}
+
+// A verification that succeeds after the policy turned manual (a reload while
+// it ran) does not promote the key: it stays known and untrusted, with no
+// failure recorded, for the operator to trust.
+func TestAVerificationDoesNotPromoteOnceThePolicyIsManual(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	zd := cuParentZone(t)
+	zd.KeyDB = kdb
+	registerZones(t, zd)
+	keyid, _ := addVfChildKey(t, kdb, false)
+	started := DelegationPolicy{Name: "auto", Mechanisms: []string{"at-ns"}, RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
+	zd.DelegationPolicy = &DelegationPolicy{Name: "now-manual", Mechanisms: []string{"at-ns"}, Manual: true}
+
+	ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, started,
+		func(context.Context) (bool, bool, error) { return true, true, nil })
+	if ok {
+		t.Error("the key was promoted under a manual policy")
+	}
+	if sk := lookupChildKey(t, kdb, keyid); sk.Trusted || sk.ValidationFailed {
+		t.Errorf("key after the verification: trusted=%v failed=%v, want known, untrusted, no failure", sk.Trusted, sk.ValidationFailed)
 	}
 }

@@ -190,8 +190,11 @@ func writeTsigErrorResponse(w dns.ResponseWriter, r *dns.Msg, reqTsig *dns.TSIG,
 	resp := new(dns.Msg)
 	resp.SetRcode(r, dns.RcodeNotAuth)
 	resp.Authoritative = true
-	edns0.AttachEDEToResponseWithText(resp, dns.ExtendedErrorCodeOther,
-		fmt.Sprintf("TSIG %s for key %q", reason, reqTsig.Hdr.Name), false)
+	// RFC 6891 section 7: an OPT, and so the EDE, only if the request had
+	// one. The DO bit is the request's.
+	edns0.EnsureResponseOPT(resp, r, dns.DefaultMsgSize)
+	edns0.AttachEDEWithExtraText(resp, dns.ExtendedErrorCodeOther,
+		fmt.Sprintf("TSIG %s for key %q", reason, reqTsig.Hdr.Name))
 	et := &dns.TSIG{
 		Hdr:        dns.RR_Header{Name: reqTsig.Hdr.Name, Rrtype: dns.TypeTSIG, Class: dns.ClassANY},
 		Algorithm:  reqTsig.Algorithm,

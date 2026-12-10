@@ -263,7 +263,7 @@ func childrenWithDSChanges(parent string, actions []dns.RR) []string {
 // one refused the connection, or a parent-side precondition was missing -- says
 // nothing about the update at all, and is worth retrying.
 //
-// Both used to arrive as EDE 518, "Zone does not allow DNS UPDATE", on a zone
+// Both used to arrive as EDEZoneUpdatesNotAllowed, "Zone does not allow DNS UPDATE", on a zone
 // that had just approved the update (#571).
 var ErrDelegationUnverifiable = errors.New("the delegation could not be verified")
 

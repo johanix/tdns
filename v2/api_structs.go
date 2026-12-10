@@ -271,6 +271,11 @@ type TruststorePost struct {
 	Src             string // "dns" | "file"
 	KeyRR           string // RR string for key
 	ValidationError string // "validation-failed": why automatic verification gave up
+	// LastInception is the SIG(0) inception of the bootstrap UPDATE that is
+	// storing this key ("add" with src child-update, from the ZoneUpdater):
+	// the replay memory of the key starts there. Not part of the API: an API
+	// client has no business setting a key's replay memory.
+	LastInception uint32 `json:"-"`
 }
 
 type TruststoreResponse struct {

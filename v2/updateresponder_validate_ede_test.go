@@ -44,6 +44,10 @@ func (c *captureWriter) Hijack()                     {}
 // rcode misreported a malformed message as a server failure, the EDE claimed a
 // key problem for a message that carried no key at all, and EDESig0FormatError
 // became unreachable on the wire from this path.
+//
+// The request has no OPT, so neither has the response (RFC 6891 section 7),
+// and the EDE has nowhere to go: the rcode is what is relayed. The same
+// message with an OPT is the case that carries the EDE, below.
 func TestUpdateResponderRelaysValidationRcodeAndEDE(t *testing.T) {
 	const zone = "parent.example."
 
@@ -93,13 +97,12 @@ ns.parent.example.	3600	IN	A	192.0.2.53
 			got, dns.RcodeToString[got], want, dns.RcodeToString[want])
 	}
 
-	found, code, _ := edns0.ExtractEDEFromMsg(cw.got)
-	if !found {
-		t.Fatal("response carries no EDE option")
+	if cw.got.IsEdns0() != nil {
+		t.Error("the response carries an OPT record; the request had none (RFC 6891 section 7)")
 	}
-	if code != edns0.EDESig0FormatError {
-		t.Errorf("EDE = %d, want %d (EDESig0FormatError) — a message with no signature at all is a format error, not an unknown key",
-			code, edns0.EDESig0FormatError)
+	if dur.Status.RejectionEDE != edns0.EDESig0FormatError {
+		t.Errorf("Status.RejectionEDE = %d, want %d (EDESig0FormatError) — a message with no signature at all is a format error, not an unknown key",
+			dur.Status.RejectionEDE, edns0.EDESig0FormatError)
 	}
 
 	// The status the responder acted on must agree with what went on the wire.
@@ -184,5 +187,38 @@ func TestUpdateResponderReleasesOnShutdownRatherThanBlocking(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("UpdateResponder did not return after its context was cancelled; the DNS" +
 			" update engine cannot shut down while it is parked on this send")
+	}
+}
+
+// The same relay with an OPT in the request: the response mirrors it, and the
+// EDE ValidateUpdate / TrustUpdate chose goes into it. A child's UPDATE signed
+// by a key the parent does not know is BADKEY with EDE KEY-NOT-KNOWN, an
+// extended rcode that only the OPT can carry.
+func TestUpdateResponderRelaysTheEDEInTheMirroredOPT(t *testing.T) {
+	zd := cuParentZone(t)
+	registerZones(t, zd)
+	zd.KeyDB = newTestKeyDB(t)
+	zd.Logger = log.New(os.Stderr, "", 0)
+	zd.Options = map[ZoneOption]bool{OptAllowChildUpdates: true}
+
+	m := signedUpdateFrom(t, zd.ZoneName, "child.example.", 4711)
+	cw := &captureWriter{}
+	_ = UpdateResponder(context.Background(), &DnsUpdateRequest{
+		ResponseWriter: cw, Msg: m, Qname: zd.ZoneName, Status: &UpdateStatus{},
+	}, nil)
+	if cw.got == nil {
+		t.Fatal("responder wrote no response")
+	}
+	if cw.got.Rcode != dns.RcodeBadKey {
+		t.Errorf("rcode = %s, want BADKEY for an unknown signer", dns.RcodeToString[cw.got.Rcode])
+	}
+	if cw.got.IsEdns0() == nil {
+		t.Fatal("no OPT in the response to a request with one (RFC 6891 section 7)")
+	}
+	if found, code, _ := edns0.ExtractEDEFromMsg(cw.got); !found || code != edns0.EDESig0KeyNotKnown {
+		t.Errorf("EDE = %d (found %v), want EDESig0KeyNotKnown", code, found)
+	}
+	if _, err := cw.got.Pack(); err != nil {
+		t.Errorf("the BADKEY response does not pack: %v", err)
 	}
 }

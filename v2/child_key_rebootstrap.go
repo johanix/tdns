@@ -94,6 +94,7 @@ func childKeyVerificationRunning(child string, keyid uint16) bool {
 //
 // Only a genuine re-upload qualifies:
 //   - the update is the bootstrap ceremony, and its ADD KEY is the signing key;
+//   - the key's algorithm is one the receiver accepts (sig0RefusedAlgorithms);
 //   - that key is the key already stored, byte for byte: a different key under
 //     the same tag would replace a row it has no claim to;
 //   - the stored key is not trusted, since a trusted key needs no bootstrap;
@@ -116,6 +117,11 @@ func reBootstrapDecision(ns []dns.RR, sig *dns.SIG, known *Sig0Key, now time.Tim
 	addKey, _, ok := bootstrapCeremony(ns)
 	if !ok || addKey.KeyTag() != sig.RRSIG.KeyTag || addKey.Algorithm != sig.RRSIG.Algorithm ||
 		!core.EqualNames(addKey.Header().Name, sig.RRSIG.SignerName) {
+		return nil, 0
+	}
+	// A key of an algorithm the receiver does not accept is not bootstrapped,
+	// first time or again (sig0RefusedAlgorithms).
+	if sig0AlgorithmRefused(addKey.Algorithm) {
 		return nil, 0
 	}
 	if addKey.Flags != known.Key.Flags || addKey.Protocol != known.Key.Protocol ||
@@ -141,7 +147,7 @@ func reBootstrapDecision(ns []dns.RR, sig *dns.SIG, known *Sig0Key, now time.Tim
 
 // reBootstrapTooSoonText is the EXTRA-TEXT of EDESig0ReBootstrapTooSoon: when
 // the same re-bootstrap will be accepted. Short, because the child prints it
-// as it comes, after its own "key N: refused by parent (EDE 547)": the code
+// as it comes, after its own "key N: refused by parent (EDE <code>)": the code
 // already says that the key's verification failed within the cooldown.
 func reBootstrapTooSoonText(left time.Duration) string {
 	// Up to the next whole second, never to the nearest: a retry at the

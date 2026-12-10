@@ -23,10 +23,20 @@ const (
 	EDEUnsupportedNSEC3Iterations uint16 = 27 // RFC 9276: Unsupported NSEC3 Iterations Value
 )
 
-// Private EDE codes (above 512). The first entry pins the base; the rest follow
-// by iota, so this block MUST begin at iota == 0 — do not prepend entries.
+// Private EDE codes. The first entry pins the base; the rest follow by iota,
+// so this block MUST begin at iota == 0 — do not prepend entries.
+//
+// The base is 49152, the first code of the Private Use range of the Extended
+// DNS Error registry (RFC 8914 section 5.2: 49152-65535). The block used to
+// start at 513, in the First Come First Served range, where IANA may assign
+// any of these numbers to somebody else. draft-ietf-dnsop-delegation-mgmt-
+// via-ddns-03 asks IANA for its three codes (§"Extended DNS Error Codes");
+// until they are assigned tdns uses private-use codes for them, and for its
+// own diagnostic codes, as for every other code point the draft has not got
+// yet. The order is unchanged, so an old code N is 49152 + (N - 513) now. A
+// clean break: tdns does not read the old numbers.
 const (
-	EDESig0KeyNotKnown uint16 = 513 + iota
+	EDESig0KeyNotKnown uint16 = 49152 + iota
 	EDESig0KeyKnownButNotTrusted
 	EDEDelegationSyncNotSupported
 	EDEZoneFrozen
@@ -112,20 +122,14 @@ const (
 	EDEDelegationIncoherent
 	EDEDelegationUnverifiable
 
-	// Ordered AFTER the coherence pair on purpose. Those two are 543 and 544 on
-	// main, published by PR #573, and this code has shipped nowhere -- so this
-	// is the one that moves. Renumbering the pair to make room here would
-	// change the meaning of two codes that are already on the wire, which is
-	// the exact hazard the note at the end of this block describes.
-	// The parent does automatic bootstrap, but not on trust: its delegation
-	// policy sets allow-unvalidated-upload false, so a self-signed KEY upload
-	// from an unknown key is refused. Distinct from
-	// EDESig0ManualBootstrapRequired, which says no automatic bootstrap exists
-	// at all -- here it exists, and the child completes it from the other end
-	// by publishing the KEY where the parent can fetch and validate it.
-	//
-	// Terminal for the upload: retrying it cannot succeed.
-	EDESig0UnvalidatedUploadNotAccepted
+	// Retired: this slot was EDESig0UnvalidatedUploadNotAccepted, the refusal
+	// of a self-signed bootstrap UPDATE under allow-unvalidated-upload: false.
+	// In draft-ietf-dnsop-delegation-mgmt-via-ddns-03 the bootstrap UPDATE is
+	// the mechanism itself (§"Bootstrapping the Child's Key"): a validly
+	// self-signed one for a delegated child is always queued, so the option
+	// and its refusal are gone. The slot stays, unused, so that the codes
+	// after it keep their place in the block.
+	_
 
 	// The key in the upload is one this child retired: its own trusted UPDATE
 	// deleted it, and the parent keeps a tombstone so that whoever still
@@ -139,6 +143,25 @@ const (
 	// the re-bootstrap it was refusing. Not terminal: the same re-bootstrap is
 	// accepted once the cooldown ends, and the EXTRA-TEXT says when.
 	EDESig0ReBootstrapTooSoon
+
+	// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Replay": the UPDATE's
+	// SIG(0) inception is earlier than that of an UPDATE the receiver already
+	// accepted for the same key. Rides on BADTIME, as the other time failure
+	// (EDESig0BadTime) does; the child re-signs with a later inception.
+	EDESig0Replayed
+
+	// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Choice of SIG(0)
+	// Signature Algorithm": the key's algorithm is "MUST NOT" in the "Use for
+	// DNSSEC Signing" column of the DNSSEC algorithm registry (RFC 9904), so
+	// the receiver does not accept it, in a bootstrap, in a rollover, or as
+	// the signer of an UPDATE. Rides on REFUSED.
+	EDESig0AlgorithmNotAccepted
+
+	// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Denial of Service": null
+	// UPDATEs are rate-limited per child, separately from changes, and this
+	// child has used up its allowance for now. Rides on REFUSED, which the
+	// draft makes a transient answer for exactly this case.
+	EDENullUpdateRateLimited
 )
 
 // NOTE for anyone adding codes above: append at the END of the const block.
@@ -151,7 +174,7 @@ var EDECodeToString = map[uint16]string{
 	EDEDNSSECBogus:                 "DNSSEC Bogus",                       // RFC 8914
 	EDEUnsupportedNSEC3Iterations:  "Unsupported NSEC3 Iterations Value", // RFC 9276
 	EDESig0KeyNotKnown:             "SIG(0) key not known",
-	EDESig0KeyKnownButNotTrusted:   "SIG(0) key known, but not yet trusted",
+	EDESig0KeyKnownButNotTrusted:   "SIG(0) key known but not yet trusted", // draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Interpretation of the Response"
 	EDEDelegationSyncNotSupported:  "Delegation sync via DNS UPDATE is not supported",
 	EDEZoneFrozen:                  "Zone is frozen, updates not currently possible",
 	EDEZoneNotFound:                "Zone not found",
@@ -183,17 +206,24 @@ var EDECodeToString = map[uint16]string{
 	EDEZoneUpdateNotApplied:   "update was authorized but could not be applied or made durable",
 	EDEZoneUpdateApplyTimeout: "timed out waiting for the update to be applied; it may or may not have taken effect",
 
-	EDESig0KeyValidationFailed:     "SIG(0) key known, but validation failed; re-bootstrap after fixing the key's publication",
-	EDESig0ManualBootstrapRequired: "Automatic bootstrap of SIG(0) keys not supported; manual bootstrap required",
+	// The texts of the draft's three codes begin with the draft's words
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Interpretation of the
+	// Response"); anything after them is tdns's own advice.
+	EDESig0KeyValidationFailed:     "SIG(0) key known but validation failed; re-bootstrap after fixing the key's publication",
+	EDESig0ManualBootstrapRequired: "Automatic SIG(0) bootstrap not supported; manual bootstrap required",
 
-	EDESig0UnvalidatedUploadNotAccepted: "unvalidated SIG(0) key upload not accepted by policy; publish the KEY at the zone apex or the RFC 9615 signal name so it can be fetched and validated",
-	EDEDelegationIncoherent:             "the resulting delegation is not what the child's nameservers serve",
-	EDEDelegationUnverifiable:           "the parent could not verify the delegation against the child's nameservers; try again later",
-	EDESig0KeyRetired:                   "SIG(0) key was deleted by the child's own trusted UPDATE and will not be accepted again; bootstrap a new key",
-	EDESig0ReBootstrapTooSoon:           "SIG(0) key validation failed and the last verification ended too recently; re-bootstrap again after the parent's cooldown",
+	EDEDelegationIncoherent:     "the resulting delegation is not what the child's nameservers serve",
+	EDEDelegationUnverifiable:   "the parent could not verify the delegation against the child's nameservers; try again later",
+	EDESig0KeyRetired:           "SIG(0) key was deleted by the child's own trusted UPDATE and will not be accepted again; bootstrap a new key",
+	EDESig0ReBootstrapTooSoon:   "SIG(0) key validation failed and the last verification ended too recently; re-bootstrap again after the parent's cooldown",
+	EDESig0Replayed:             "SIG(0) inception is earlier than that of an UPDATE already accepted for this key",
+	EDESig0AlgorithmNotAccepted: "SIG(0) key algorithm not accepted (MUST NOT for DNSSEC signing, RFC 9904)",
+	EDENullUpdateRateLimited:    "too many null UPDATEs for this child; retry later",
 }
 
-// AttachEDEToResponse attaches an Extended DNS Error (EDE) option to the DNS response
+// AttachEDEToResponse attaches an Extended DNS Error (EDE) option to the
+// response msg, in the OPT record msg already carries. A response without an
+// OPT gets none: see AttachEDEWithExtraText.
 func AttachEDEToResponse(msg *dns.Msg, edeCode uint16) {
 	AttachEDEWithExtraText(msg, edeCode, "")
 }
@@ -201,43 +231,48 @@ func AttachEDEToResponse(msg *dns.Msg, edeCode uint16) {
 // AttachEDEWithExtraText is AttachEDEToResponse with an EXTRA-TEXT of the
 // caller's: one that says more than the code's standard text, such as how long
 // to wait. An empty extraText gives the standard text.
+//
+// The EDE goes into the OPT record msg already carries, and only there. A
+// response carries an OPT only if the request did (RFC 6891 section 7), so
+// the responder mirrors the request's OPT right after SetReply
+// (EnsureResponseOPT), and a request without one gets a response without one,
+// and without the EDE, which has nowhere else to go. These helpers used to
+// create an OPT when the response had none -- with the DO bit set, whatever
+// the request said -- which put an OPT into answers to plain-DNS requests.
 func AttachEDEWithExtraText(msg *dns.Msg, edeCode uint16, extraText string) {
+	if msg == nil {
+		return
+	}
 	opt := msg.IsEdns0()
 	if opt == nil {
-		msg.SetEdns0(4096, true)
-		opt = msg.IsEdns0()
+		return
 	}
-
-	ede := new(dns.EDNS0_EDE)
-	ede.InfoCode = edeCode
-	if extraText != "" {
-		ede.ExtraText = extraText
-	} else if s, ok := EDECodeToString[edeCode]; ok {
-		ede.ExtraText = s
-	} else if s, ok := dns.ExtendedErrorCodeToString[edeCode]; ok {
-		ede.ExtraText = s
-	}
-
-	opt.Option = append(opt.Option, ede)
+	opt.Option = append(opt.Option, newEDE(edeCode, extraText))
 }
 
+// AttachEDEToResponseWithText is AttachEDEWithExtraText that also sets the
+// response OPT's DO bit to dnssecOK. Like it, it attaches nothing to a
+// response without an OPT.
 func AttachEDEToResponseWithText(msg *dns.Msg, edeCode uint16, extraText string, dnssecOK bool) {
 	if msg == nil {
 		return
 	}
 	opt := msg.IsEdns0()
 	if opt == nil {
-		msg.SetEdns0(4096, dnssecOK)
-		opt = msg.IsEdns0()
-	} else {
-		const doBit = uint32(1 << 15)
-		if dnssecOK {
-			opt.Hdr.Ttl |= doBit
-		} else {
-			opt.Hdr.Ttl &^= doBit
-		}
+		return
 	}
+	const doBit = uint32(1 << 15)
+	if dnssecOK {
+		opt.Hdr.Ttl |= doBit
+	} else {
+		opt.Hdr.Ttl &^= doBit
+	}
+	opt.Option = append(opt.Option, newEDE(edeCode, extraText))
+}
 
+// newEDE is the EDE option for edeCode, with extraText as its EXTRA-TEXT or,
+// when that is empty, the code's standard text.
+func newEDE(edeCode uint16, extraText string) *dns.EDNS0_EDE {
 	ede := new(dns.EDNS0_EDE)
 	ede.InfoCode = edeCode
 	if extraText != "" {
@@ -247,8 +282,7 @@ func AttachEDEToResponseWithText(msg *dns.Msg, edeCode uint16, extraText string,
 	} else if s, ok := dns.ExtendedErrorCodeToString[edeCode]; ok {
 		ede.ExtraText = s
 	}
-
-	opt.Option = append(opt.Option, ede)
+	return ede
 }
 
 func AddEDEToOPT(opt *dns.OPT, edeCode uint16) {

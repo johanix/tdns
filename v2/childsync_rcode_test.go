@@ -183,6 +183,9 @@ func startRcodeEDEResponder(t *testing.T, answer int, ede uint16) string {
 			m := new(dns.Msg)
 			m.SetReply(r)
 			m.Rcode = answer
+			// As the parent does: the OPT mirrored from the request (RFC
+			// 6891 section 7), which the EDE goes into.
+			edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
 			edns0.AttachEDEToResponse(m, ede)
 			_ = w.WriteMsg(m)
 		}),

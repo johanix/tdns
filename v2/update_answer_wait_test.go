@@ -172,6 +172,7 @@ func TestUpdateQueueFullAnsweredAtBackstop(t *testing.T) {
 
 	upd := new(dns.Msg)
 	upd.SetUpdate("example.test.")
+	upd.SetEdns0(1232, false) // an EDE is returned only to a request with an OPT
 	cw := &captureWriter{}
 	returned := make(chan struct{})
 	go func() {

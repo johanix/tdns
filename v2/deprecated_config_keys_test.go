@@ -39,6 +39,9 @@ func TestClassifyUnusedConfigKeys(t *testing.T) {
 		"childsync.update.key-verification",
 		"childsync.bootstrap",
 		"childsync.bootstrap.methods",
+		// deprecated -- draft-ietf-dnsop-delegation-mgmt-via-ddns-03 has no
+		// policy that refuses a self-signed bootstrap UPDATE as such
+		"childsync.policies[default].bootstrap.allow-unvalidated-upload",
 		// genuine typos — not deprecated, should land in unknown
 		"servce", // misspelled "service"
 		"dnsengine.adresses",
@@ -73,6 +76,7 @@ func TestClassifyUnusedConfigKeys(t *testing.T) {
 		"childsync.update.key-verification",
 		"childsync.bootstrap",
 		"childsync.bootstrap.methods",
+		"childsync.policies[default].bootstrap.allow-unvalidated-upload",
 	} {
 		if !gotDep[want] {
 			t.Errorf("expected %q classified as deprecated, was not", want)
@@ -150,5 +154,18 @@ func TestDeprecatedConfigKeysAdviceNamesReplacement(t *testing.T) {
 		if len(d.advice) < 20 {
 			t.Errorf("deprecated entry %q has uselessly short advice %q", d.match, d.advice)
 		}
+	}
+}
+
+// allow-unvalidated-upload is reported as an error, not a warning: a config
+// that said false meant "refuse self-signed uploads", and that is no longer
+// what happens.
+func TestAllowUnvalidatedUploadIsAnErrorNotAWarning(t *testing.T) {
+	dep, _ := classifyUnusedConfigKeys([]string{"childsync.policies[manual].bootstrap.allow-unvalidated-upload"})
+	if len(dep) != 1 {
+		t.Fatalf("allow-unvalidated-upload classified as %+v, want one deprecated key", dep)
+	}
+	if dep[0].warn {
+		t.Error("allow-unvalidated-upload is reported as a warning; its behaviour changed, so it is an error")
 	}
 }

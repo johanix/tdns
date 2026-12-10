@@ -82,11 +82,9 @@ func (zd *ZoneData) respondTsigUpdate(ctx context.Context, w dns.ResponseWriter,
 		us.Approved = false
 		us.RejectionEDE = ede
 		m.SetRcode(r, dns.RcodeRefused)
-		if text != "" {
-			edns0.AttachEDEToResponseWithText(m, ede, text, false)
-		} else {
-			edns0.AttachEDEToResponse(m, ede)
-		}
+		// m carries the OPT UpdateResponder mirrored from the request, if
+		// the request had one; without one there is nowhere for the EDE.
+		edns0.AttachEDEWithExtraText(m, ede, text)
 		w.WriteMsg(m)
 		return nil
 	}
