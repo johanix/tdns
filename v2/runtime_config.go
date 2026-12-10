@@ -72,6 +72,19 @@ type transportSignalConf struct {
 	Transport         TransportConf
 	Identities        []string
 	ListenerAddresses []string
+	// DoH is what the DoH listeners started with (dohListenerConf).
+	DoH dohListenerConf
+}
+
+// dohListenerConf is the part of the listeners: block that the record that
+// carries doh publishes (withDoHKeys), as the DoH listeners started with.
+// The listeners take it only when the daemon starts, and a reload does not
+// restart them, so the snapshot keeps the values of the first one built
+// from a Config (buildRuntimeConfig): the signal then says what the running
+// listeners serve, and a change shows in it at the restart that puts it in
+// force, as in tdns-imr's DDR answer.
+type dohListenerConf struct {
+	Path string // listeners.doh-path
 }
 
 // clone is a copy that shares no map or slice with t.
@@ -81,7 +94,13 @@ func (t transportSignalConf) clone() transportSignalConf {
 	c.Transport.Targets = maps.Clone(t.Transport.Targets)
 	c.Identities = slices.Clone(t.Identities)
 	c.ListenerAddresses = slices.Clone(t.ListenerAddresses)
+	c.DoH = t.DoH.clone()
 	return c
+}
+
+// clone is a copy that shares no slice with d.
+func (d dohListenerConf) clone() dohListenerConf {
+	return d
 }
 
 // liveConfig holds the current published snapshot. Seeded with an empty snapshot
@@ -108,6 +127,10 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 	for k, v := range conf.MultiSigner {
 		ms[k] = v
 	}
+	doh := dohListenerConf{Path: conf.Listeners.DoHPath}
+	if prev := ConfLive(); prev.src == conf {
+		doh = prev.TransportSignal.DoH.clone()
+	}
 	return &RuntimeConfig{
 		DnssecPolicies:   pols,
 		MultiSigner:      ms,
@@ -128,6 +151,7 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 			Transport:         conf.Service.Transport,
 			Identities:        conf.Service.Identities,
 			ListenerAddresses: conf.Listeners.Addresses,
+			DoH:               doh,
 		}.clone(),
 		src: conf,
 	}
@@ -136,8 +160,9 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 // transportSignalConfig is the Config the transport signal's readers use:
 // the pass at a zone's first load (runTransportSignalPass), the preview and
 // release API, and config status. It holds service.transport,
-// service.identities and listeners.addresses as last accepted, from the
-// published runtime-config snapshot, and nothing else.
+// service.identities and listeners.addresses as last accepted, and
+// listeners.doh-path as the DoH listeners started with (dohListenerConf),
+// from the published runtime-config snapshot, and nothing else.
 //
 // Not conf itself: a reload decodes those fields into conf in place, under
 // confMu, clearing service.transport first, and puts the running values back
@@ -161,6 +186,7 @@ func (conf *Config) transportSignalConfig() *Config {
 	c.Service.Transport = t.Transport
 	c.Service.Identities = t.Identities
 	c.Listeners.Addresses = t.ListenerAddresses
+	c.Listeners.DoHPath = t.DoH.Path
 	return c
 }
 
