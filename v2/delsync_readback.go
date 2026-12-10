@@ -92,7 +92,15 @@ func (zd *ZoneData) parentServesUpdate(ctx context.Context, update []dns.RR) (ap
 	// removes nothing from the RRset and whose every record it shows. It cannot
 	// confirm a delete, an add that comes with one, or an add shown in part, and an
 	// UPDATE it alone could confirm is not confirmed.
-	decided := false
+	//
+	// unseen: the UPDATE removes records that an incomplete answer cannot show
+	// gone, glue above all. A parent applies an UPDATE whole or not at all, so
+	// they follow what else was seen, but only a removal seen carries them
+	// (removalSeen): a record the UPDATE deletes, which was there before, seen
+	// gone from a complete answer. What an add or a replacement leaves in place
+	// does not, because the parent may have held it before the UPDATE and never
+	// applied it.
+	decided, unseen, removalSeen := false, false, false
 	for _, key := range order {
 		w := want[key]
 		rrs, complete, err := parentRRset(ctx, servers, zd.ZoneName, key.name, key.rrtype)
@@ -113,6 +121,7 @@ func (zd *ZoneData) parentServesUpdate(ctx context.Context, update []dns.RR) (ap
 						return false, fmt.Sprintf("%s %s: the parent serves a record the UPDATE removes", key.name, typ), nil
 					}
 				}
+				unseen = true
 			}
 		}
 		removes := w.replaces || len(w.deletes) > 0
@@ -138,12 +147,17 @@ func (zd *ZoneData) parentServesUpdate(ctx context.Context, update []dns.RR) (ap
 			case recordIn(rrs, rr):
 				return false, fmt.Sprintf("%s %s: the parent still serves the deleted record", key.name, typ), nil
 			case complete:
-				decided = true
+				decided, removalSeen = true, true
+			default:
+				unseen = true
 			}
 		}
 	}
 	if !decided {
 		return false, "", fmt.Errorf("nothing the UPDATE changes can be told from what the parent serves: a referral does not show a delegation's glue completely")
+	}
+	if unseen && !removalSeen {
+		return false, "", fmt.Errorf("what the parent serves shows nothing the UPDATE removes gone, and what it does show may have been there before the UPDATE: a referral does not show a delegation's glue completely")
 	}
 	return true, "", nil
 }

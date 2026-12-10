@@ -372,7 +372,10 @@ func TestParentServesUpdate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return m.Ns
+		// The NS part of the replace: this compares the NS RRset. The glue deletes
+		// the replace form adds for in-bailiwick names are read as glue is
+		// (TestReadBackOfGlueIsOnlyWhatTheReferralShows).
+		return nsPart(m.Ns)
 	}
 	for _, c := range []struct {
 		name    string
@@ -400,6 +403,17 @@ func bigDelegation() (ns []string, last string) {
 	}
 	last = "tmp.example."
 	return append(ns, last), last
+}
+
+// nsPart keeps the NS records of an update section.
+func nsPart(rrs []dns.RR) []dns.RR {
+	var ns []dns.RR
+	for _, rr := range rrs {
+		if rr.Header().Rrtype == dns.TypeNS {
+			ns = append(ns, rr)
+		}
+	}
+	return ns
 }
 
 // A delegation that does not fit a UDP answer comes back from UDP without the
@@ -434,7 +448,10 @@ func TestReadBackOfADelegationLargerThanAUDPAnswer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		applied, detail, err := readBackChild(p).parentServesUpdate(context.Background(), m.Ns)
+		// The NS part of the replace: what is compared here is the delegation read
+		// over TCP. The glue deletes the replace form adds for these in-bailiwick
+		// names are read as glue is (TestReadBackOfGlueIsOnlyWhatTheReferralShows).
+		applied, detail, err := readBackChild(p).parentServesUpdate(context.Background(), nsPart(m.Ns))
 		if err != nil || !applied {
 			t.Fatalf("applied = %v (%s), err = %v, want the whole delegation seen", applied, detail, err)
 		}
@@ -536,7 +553,7 @@ func TestReadBackMatchesOwnerNamesWhateverTheirCase(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		applied, detail, err := readBackChild(p).parentServesUpdate(context.Background(), m.Ns)
+		applied, detail, err := readBackChild(p).parentServesUpdate(context.Background(), nsPart(m.Ns))
 		if err != nil || !applied {
 			t.Fatalf("applied = %v (%s), err = %v, want the delegation found", applied, detail, err)
 		}
@@ -863,6 +880,11 @@ func TestReadBackOfGlueIsOnlyWhatTheReferralShows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	replaceNS, err := CreateChildReplaceUpdate("example.", "child.example.",
+		[]dns.RR{readbackNS(t, "ns1.child.example.")}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	addTwoGlue, err := CreateChildUpdate("example.", "child.example.",
 		[]dns.RR{mustRR(t, glue1), mustRR(t, glue1New)}, nil)
 	if err != nil {
@@ -894,8 +916,24 @@ func TestReadBackOfGlueIsOnlyWhatTheReferralShows(t *testing.T) {
 			startReferring(t, []string{"ns1.child.example."}, glue1New), glueSwapUpdate(t, glue1, glue1New), false, true},
 		{"one glue address swapped for another, the old one shown",
 			startReferring(t, []string{"ns1.child.example."}, glue1), glueSwapUpdate(t, glue1, glue1New), false, false},
-		{"an NS added with its glue replaced, the NS shown, glue not shown",
-			startReferring(t, []string{"ns1.child.example."}), nsWithGlueReplacedUpdate(t, glue1New), true, false},
+		// The NS the UPDATE adds may be one the parent held before, and the UPDATE
+		// never applied: the NS shown carries nothing about the glue it replaces.
+		{"an NS added with its glue replaced, the NS shown, glue not shown, cannot be confirmed",
+			startReferring(t, []string{"ns1.child.example."}), nsWithGlueReplacedUpdate(t, glue1New), false, true},
+		{"an NS added with its glue replaced, the NS and the old glue shown",
+			startReferring(t, []string{"ns1.child.example."}, glue1), nsWithGlueReplacedUpdate(t, glue1New), false, false},
+		// The replace form deletes the glue of an in-bailiwick NS and replaces the
+		// NS RRset: an NS RRset that matches may have matched before.
+		{"a replace of an in-bailiwick NS set, the NS shown, glue not shown, cannot be confirmed",
+			startReferring(t, []string{"ns1.child.example."}), replaceNS.Ns, false, true},
+		// An NS the UPDATE deletes, seen gone, was there before: that is a removal
+		// seen, and the glue the UPDATE removes with it follows.
+		{"an NS withdrawn and another added with its glue replaced, the withdrawn NS gone",
+			startReferring(t, []string{"ns1.child.example."}),
+			append(nsWithGlueReplacedUpdate(t, glue1New), deleteNS(t, "ns2.child.example.").Ns...), true, false},
+		{"an NS withdrawn and another added with its glue replaced, the withdrawn NS still there",
+			startReferring(t, []string{"ns1.child.example.", "ns2.child.example."}),
+			append(nsWithGlueReplacedUpdate(t, glue1New), deleteNS(t, "ns2.child.example.").Ns...), false, false},
 		{"glue added to an NS the parent shows, glue not shown",
 			startReferring(t, []string{"ns1.child.example."}), addNSAndGlue.Ns, true, false},
 		{"glue added alone, not shown, cannot be confirmed",

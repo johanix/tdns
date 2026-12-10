@@ -113,9 +113,14 @@ never confirm a delete, nor an add that replaces records (the parent may hold
 the old address as well and show only the new one), nor an add it shows in part
 (the parent may already hold one of the records and never have applied the
 UPDATE). An UPDATE for which nothing can be told from the answers, glue
-alone, is reported as unknown. When the NS RRset, which the referral does show
-in full, decides the UPDATE, the glue part follows it: a parent applies an
-UPDATE whole or not at all.
+alone, is reported as unknown. A parent applies an UPDATE whole or not at all,
+so glue the UPDATE removes follows an NS record it deletes, seen gone from the
+NS RRset, which the referral does show in full: that record was there before.
+It does not follow an NS the UPDATE adds, or an NS RRset that a replacement
+leaves, which the parent may have held before and never applied the UPDATE. So
+an UPDATE in replace mode that also removes in-bailiwick glue is reported as
+unknown unless the parent shows that glue, and the delta form, which deletes
+the NS records, is not.
 
 The read ends when the sender's context is cancelled, and a read cut short
 confirms nothing. That includes the lookups that find the parent and its
