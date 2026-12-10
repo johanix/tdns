@@ -13,7 +13,7 @@ import (
 )
 
 // #677, the tdns-auth child: a bootstrap the parent accepted is followed by a
-// KeyState poll, so a verification that fails afterwards leads to a
+// null-UPDATE poll, so a verification that fails afterwards leads to a
 // re-bootstrap rather than silence.
 
 // Only a ceremony the parent answered NOERROR counts as accepted, driven
@@ -65,8 +65,8 @@ func TestBootstrapAcceptedOnlyForACeremonyAnsweredNOERROR(t *testing.T) {
 
 	// Never sent: the ceremony returns an empty result, whose zero Rcode is
 	// NOERROR.
-	if bootstrapAccepted(UpdateResult{}, fmt.Errorf("%w for child.example.", errBootstrapManual)) {
-		t.Error("a ceremony not sent to a manual parent counted as accepted")
+	if bootstrapAccepted(UpdateResult{}, fmt.Errorf("%w for child.example.", errBootstrapNoActiveKey)) {
+		t.Error("a ceremony never sent counted as accepted")
 	}
 }
 
@@ -133,7 +133,7 @@ func TestOneKeyStatePollPerChildKey(t *testing.T) {
 }
 
 // The ceremony has been sent. A parent that has not processed it yet is polled
-// again, not sent another ceremony.
+// again, not sent another ceremony before the round is over.
 func TestAPollAfterAnAcceptedBootstrapDoesNotBootstrapAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

@@ -208,14 +208,19 @@ parentsync:
          # A proxy can never satisfy via-ns (the _signal name lives in the
          # nameserver's zone), so it is dropped from this list at run time.
          methods: [ at-apex, via-ns ]
-      # Act on KeyState responses and SVCB bootstrap advertisements that
-      # cannot be authenticated (receiver KEY neither DNSSEC-validated nor
-      # manually trusted). Default false rejects them. A BOGUS DNSSEC
-      # verdict is rejected regardless. Unsigned-parent test setups need
-      # `unsigned` in `methods` above as well, or the honoured advertisement
-      # refuses the bootstrap. See the tdns-auth sample for the full
-      # description. Lab convenience only.
+      # Act on SVCB bootstrap advertisements that cannot be authenticated
+      # (not DNSSEC-validated). Default false ignores them and falls back
+      # to `methods` above. A BOGUS DNSSEC verdict is rejected regardless.
+      # Unsigned-parent test setups need `unsigned` in `methods` above as
+      # well, or the honoured advertisement refuses the bootstrap. See the
+      # tdns-auth sample for the full description. Lab convenience only.
       allow-insecure: false
+      # Agent domain of an RFC 9567 error-reporting agent. When set, every
+      # UPDATE to the parent (bootstrap, delegation sync, null UPDATE, key
+      # roll) carries a Report-Channel EDNS option naming it, covered by the
+      # SIG(0), so a parent that accepts a change and later fails to apply
+      # it can report that. Empty (the default) sends no option.
+      # report-channel: agent.example.net.
 
 
 dnssec:

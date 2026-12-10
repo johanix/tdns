@@ -92,20 +92,21 @@ func ExtractFlagsAndEDNS0Options(r *dns.Msg) (*MsgOptions, error) {
 
 	// Loop once through all EDNS0 options and extract them based on their code
 	for _, option := range opt.Option {
+		// The Report-Channel option comes off the wire as the fork's
+		// *dns.EDNS0_REPORTING, not as an EDNS0_LOCAL; erOptionDomain reads
+		// both forms (see ExtractEdns0EROption).
+		if !msgoptions.HasEROption {
+			if domain, ok := erOptionDomain(option); ok {
+				msgoptions.ErAgentDomain = domain
+				msgoptions.HasEROption = true
+				continue
+			}
+		}
 		if localOpt, ok := option.(*dns.EDNS0_LOCAL); ok {
 			switch localOpt.Code {
 			case EDNS0_OOTS_OPTION_CODE:
 				// -03: OPTION-LENGTH MUST be 0; presence alone is opt-in.
 				msgoptions.OotsOptIn = true
-			case EDNS0_ER_OPTION_CODE:
-				// Extract ER option (domain name in DNS wire format)
-				if len(localOpt.Data) > 0 {
-					domain, _, err := dns.UnpackDomainName(localOpt.Data, 0)
-					if err == nil && domain != "" && len(domain) <= 255 {
-						msgoptions.ErAgentDomain = domain
-						msgoptions.HasEROption = true
-					}
-				}
 			case EDNS0_KEYSTATE_OPTION_CODE:
 				// Extract KeyState option
 				keystate, err := ParseKeyStateOption(localOpt)

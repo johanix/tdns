@@ -1556,6 +1556,72 @@ SELECT keyid, algorithm, privatekey, keyrr FROM Sig0KeyStore WHERE zonename=? AN
 // store; a test commits a key change there. Nil in production.
 var getSig0KeysBeforeStore func()
 
+// GetSig0KeyByKeyid returns zonename's SIG(0) key keyid from the keystore,
+// whatever its state, with the state and the creator. found is false when the
+// keystore holds no such key.
+//
+// GetSig0Keys answers "which key signs for the zone now"; this answers "sign
+// with this key". A child asks the parent about one key with a null UPDATE
+// signed by that key itself (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Rolling the SIG(0) Key and Re-bootstrapping"), and the key it asks about
+// may be one being rolled in or one being retired. Not cached: it is read
+// once per question, and a cache keyed by state would not see it.
+func (kdb *KeyDB) GetSig0KeyByKeyid(zonename string, keyid uint16) (pkc *PrivateKeyCache, state, creator string, found bool, err error) {
+	const q = `SELECT state, algorithm, privatekey, keyrr, COALESCE(creator, '') FROM Sig0KeyStore WHERE zonename=? AND keyid=?`
+	if kdb == nil {
+		return nil, "", "", false, fmt.Errorf("no keystore")
+	}
+	rows, err := kdb.Query(q, zonename, keyid)
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, "", "", false, rows.Err()
+	}
+	var algorithm, privatekey, keyrr string
+	if err := rows.Scan(&state, &algorithm, &privatekey, &keyrr, &creator); err != nil {
+		return nil, "", "", false, err
+	}
+	pkc, alg, err := PrivateKeyCacheFromDB(privatekey, algorithm, keyrr)
+	if err != nil {
+		return nil, "", "", false, fmt.Errorf("SIG(0) key %s/%d: %w", zonename, keyid, err)
+	}
+	if pkc.Algorithm != alg {
+		return nil, "", "", false, fmt.Errorf("SIG(0) key %s/%d: algorithm mismatch: stored=%d, parsed=%d",
+			zonename, keyid, alg, pkc.Algorithm)
+	}
+	return pkc, state, creator, true, nil
+}
+
+// sig0KeyidsInState returns the key tags of zonename's SIG(0) keys in state
+// made by creator ("" for any creator), oldest row first. GetSig0Keys returns
+// one key per state; a rollover that lost its answer can leave a second key in
+// the created state beside an older one.
+func (kdb *KeyDB) sig0KeyidsInState(zonename, state, creator string) ([]uint16, error) {
+	q := `SELECT keyid FROM Sig0KeyStore WHERE zonename=? AND state=?`
+	args := []interface{}{zonename, state}
+	if creator != "" {
+		q += ` AND creator=?`
+		args = append(args, creator)
+	}
+	q += ` ORDER BY id`
+	rows, err := kdb.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []uint16
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, uint16(id))
+	}
+	return ids, rows.Err()
+}
+
 // GetSig0KeyRaw returns the raw database column values for a SIG(0) key.
 // Used for transferring key material between agents via RFI CONFIG.
 func (kdb *KeyDB) GetSig0KeyRaw(zonename, state string) (algorithm, privatekey, keyrr string, found bool, err error) {

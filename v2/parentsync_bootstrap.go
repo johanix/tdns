@@ -17,20 +17,25 @@ import (
 )
 
 // ParentSyncAfterKeyPublication is called asynchronously after onLeaderElected
-// publishes the SIG(0) KEY to the combiner. It queries the parent via KeyState
-// EDNS(0) to determine if bootstrap is needed, and if so, sends the bootstrap
-// UPDATE.
+// publishes the SIG(0) KEY to the combiner. It asks the parent about the key
+// with a null UPDATE (QueryParentKeyState) to determine if bootstrap is
+// needed, and if so, sends the bootstrap UPDATE, and polls until the parent
+// trusts the key.
 //
-// Flow:
+// Flow (pollParentKeyState):
 //  1. Check HSYNCPARAM parentsync=agent (caller already verified OptParentSync),
-//     and again before every inquiry, bootstrap and delegation sync: the
+//     and again before every null UPDATE, bootstrap and delegation sync: the
 //     poll stops when the zone's owner has taken the sync over
-//  2. Query parent via KeyState EDNS(0) inquiry
-//  3. KeyStateTrusted → done
-//  4. KeyStateUnknown → bootstrap, once the zone's nameservers serve the
-//     key (#917)
-//  5. KeyStateBootstrapAutoOngoing → poll
-//  6. Query failure → retry with backoff
+//  2. Null UPDATE signed with the key
+//  3. NOERROR (trusted) → done
+//  4. BADKEY (unknown) → bootstrap, once the zone's nameservers serve the
+//     key (#917); again, at most once a round, if it stays unknown
+//  5. REFUSED (known, not trusted) → poll; re-send the bootstrap if it stays
+//     so long after the bootstrap
+//  6. No answer, or an answer that says nothing about the key → poll
+//
+// The polls back off while the answer stays the same, up to an hour apart,
+// and do not give up while the key is the zone's active key.
 func (conf *Config) ParentSyncAfterKeyPublication(ctx context.Context, zone ZoneName, keyName string, keyid uint16, algorithm uint8) {
 	kdb := conf.Internal.KeyDB
 
@@ -73,14 +78,14 @@ func (conf *Config) ParentSyncAfterKeyPublication(ctx context.Context, zone Zone
 	poll.state = st
 	syncErr := conf.pollParentKeyState(ctx, poll)
 	if syncErr != nil {
-		lgElect.Warn("ParentSyncAfterKeyPublication: gave up (exhausted retries or terminal error)",
+		lgElect.Warn("ParentSyncAfterKeyPublication: the poll ended without the parent trusting the key",
 			"zone", zone, "keyid", keyid, "err", syncErr)
 	}
 }
 
 // agentKeyStatePoll is the agent's poll of the parent for its key. The poll
-// can run for many minutes, and the zone's owner may take the delegation sync
-// over meanwhile, so it asks HSYNCPARAM again before every inquiry, bootstrap
+// can run for hours, and the zone's owner may take the delegation sync over
+// meanwhile, so it asks HSYNCPARAM again before every null UPDATE, bootstrap
 // and delegation sync.
 func agentKeyStatePoll(kdb *KeyDB, imr *Imr, zone ZoneName, keyName string, keyid uint16, algorithm uint8) parentKeyStatePoll {
 	return parentKeyStatePoll{
@@ -96,9 +101,35 @@ func agentKeyStatePoll(kdb *KeyDB, imr *Imr, zone ZoneName, keyName string, keyi
 			return BootstrapWithParent(ctx, zone, keyName, algorithm)
 		},
 		served:           sig0KeyServed(kdb, imr, keyName, keyid),
+		current:          sig0KeyIsActive(kdb, keyName, keyid),
 		pollDelay:        delegationSyncInitialDelay,
 		wait:             waitOrDone,
 		reBootstrapDelay: childReBootstrapDelay,
+	}
+}
+
+// sig0KeyIsActive says whether zone's SIG(0) key keyid is still the zone's
+// active key: the one a bootstrap uploads. A poll about a key that has been
+// rolled out or deleted ends rather than bootstrap: the bootstrap would send
+// the zone's current key, not this one, and a key the zone retired must never
+// be sent again. A keystore that cannot be read does not end the poll.
+func sig0KeyIsActive(kdb *KeyDB, zone string, keyid uint16) func() bool {
+	if kdb == nil {
+		return nil
+	}
+	return func() bool {
+		sak, err := kdb.GetSig0Keys(zone, Sig0StateActive)
+		if err != nil {
+			return true
+		}
+		if sak != nil {
+			for _, pkc := range sak.Keys {
+				if pkc.KeyRR.KeyTag() == keyid {
+					return true
+				}
+			}
+		}
+		return false
 	}
 }
 
@@ -124,7 +155,7 @@ func sig0KeyServed(kdb *KeyDB, imr *Imr, zone string, keyid uint16) func(context
 	}
 }
 
-// childKeyStatePolls holds the child keys a KeyState poll of the parent is
+// childKeyStatePolls holds the child keys a null-UPDATE poll of the parent is
 // running for in this process, so that there is at most one per key: the
 // agent's (ParentSyncAfterKeyPublication) or the tdns-auth post-bootstrap one
 // (pollAfterAcceptedBootstrap). Keyed like childKeyVerifications; the value is
@@ -134,10 +165,9 @@ var childKeyStatePolls sync.Map
 // childKeyPoll is what a running poll tells others about itself through
 // childKeyStatePolls.
 type childKeyPoll struct {
-	// bootstrapped mirrors the poll's own flag: the poll has sent its
-	// bootstrap. From then on a parent that does not know the key is polled
-	// again, not sent the key again (onParentKeyState), so a BADKEY
-	// re-bootstrap must not leave the upload to this poll (#944).
+	// bootstrapped: the poll has sent its bootstrap. From then on it sends
+	// the key again only on its re-bootstrap schedule, minutes away, so a
+	// BADKEY re-bootstrap must not leave the upload to this poll (#944).
 	bootstrapped atomic.Bool
 }
 
@@ -168,16 +198,18 @@ func startChildKeyStatePoll(zone string, keyid uint16, poll func(st *childKeyPol
 	return done
 }
 
-// pollAfterAcceptedBootstrap polls the parent's KeyState after it accepted a
-// tdns-auth child's bootstrap ceremony, the way an agent polls after
-// publishing its key (#677). A failed verification then leads to a
-// re-bootstrap on the child's schedule, not to silence.
+// pollAfterAcceptedBootstrap polls the parent with null UPDATEs after it
+// accepted a tdns-auth child's bootstrap ceremony, the way an agent polls
+// after publishing its key (#677). A verification that fails, or a key the
+// parent loses, then leads to a re-bootstrap on the child's schedule, not to
+// silence.
 //
 // The key is the zone's first active SIG(0) key, the one the ceremony sent
-// (bootstrapSig0KeyWithParent). The ceremony has been sent, so a parent that
-// still does not know the key is polled again, not bootstrapped again. Unlike
-// the agent, this poll does not start a delegation sync when the key is
-// trusted: the ceremony runs at every zone load, and so does this poll.
+// (bootstrapSig0KeyWithParent). The ceremony has been sent, so the poll
+// starts in its first round: a parent that does not know the key yet is sent
+// it again only when that round is over. Unlike the agent, this poll does not
+// start a delegation sync when the key is trusted: the ceremony runs at every
+// zone load, and so does this poll.
 func (conf *Config) pollAfterAcceptedBootstrap(ctx context.Context, kdb *KeyDB, zd *ZoneData, algorithm uint8) <-chan struct{} {
 	imr := conf.Internal.ImrEngine
 	if imr == nil || kdb == nil {
@@ -208,6 +240,7 @@ func (conf *Config) pollAfterAcceptedBootstrap(ctx context.Context, kdb *KeyDB, 
 				return BootstrapWithParent(ctx, ZoneName(keyName), keyName, algorithm)
 			},
 			served:           sig0KeyServed(kdb, imr, keyName, keyid),
+			current:          sig0KeyIsActive(kdb, keyName, keyid),
 			pollDelay:        delegationSyncInitialDelay,
 			wait:             waitOrDone,
 			reBootstrapDelay: childReBootstrapDelay,
@@ -229,8 +262,9 @@ func (conf *Config) pollAfterAcceptedBootstrap(ctx context.Context, kdb *KeyDB, 
 type parentKeyStatePoll struct {
 	zone  ZoneName
 	keyid uint16
-	// bootstrapped: the ceremony has already been sent, so a parent that does
-	// not know the key yet is polled again rather than bootstrapped again.
+	// bootstrapped: the ceremony has already been sent, so the poll starts in
+	// its first round, and a parent that does not know the key yet is sent it
+	// again only when that round is over.
 	bootstrapped bool
 	// state is the poll's entry in childKeyStatePolls, told when the poll
 	// has sent its bootstrap. Nil when the poll is not registered.
@@ -239,12 +273,15 @@ type parentKeyStatePoll struct {
 	// trusts the key.
 	syncDelegationWhenTrusted bool
 	// agentsSync says whether the zone's delegation sync is still the
-	// agents' (HSYNCPARAM parentsync=agent). It is asked before each
-	// inquiry, bootstrap and delegation sync, and the poll stops when it
-	// says no. Nil for the tdns-auth child's poll, which is the owner's own.
+	// agents' (HSYNCPARAM parentsync=agent). It is asked before each null
+	// UPDATE, bootstrap and delegation sync, and the poll stops when it says
+	// no. Nil for the tdns-auth child's poll, which is the owner's own.
 	agentsSync func() bool
-	// query asks the parent for our key's state; authenticated says whether
-	// the answer was.
+	// current says whether the key is still the zone's active key; the poll
+	// ends when it is not (sig0KeyIsActive). Nil: always.
+	current func() bool
+	// query asks the parent for our key's state (QueryParentKeyState);
+	// authenticated says whether the answer was.
 	query func(ctx context.Context) (ks *edns0.KeyStateOption, authenticated bool, err error)
 	// record stores the parent's answer in the local keystore.
 	record func(state uint8)
@@ -253,13 +290,28 @@ type parentKeyStatePoll struct {
 	// served looks at what the zone's nameservers serve of the key; a
 	// bootstrap waits until they serve it (keyIsServed). Nil: no look.
 	served func(ctx context.Context) (keyServedState, string)
-	// pollDelay is the first wait between inquiries; it doubles.
+	// pollDelay is the first wait between null UPDATEs. It doubles while
+	// the parent's answer stays the same, up to maxPollDelay, and starts
+	// over when the answer changes or a bootstrap goes out.
 	pollDelay time.Duration
+	// maxPollDelay caps the wait; zero means childKeyPollMaxDelay.
+	maxPollDelay time.Duration
 	// wait sleeps for d, or returns false when ctx is cancelled.
 	wait func(ctx context.Context, d time.Duration) bool
-	// reBootstrapDelay is the wait before re-bootstrap round (0-based).
+	// now is the clock the re-bootstrap schedule is read against; nil means
+	// time.Now. A test that plays the waits plays the clock with them.
+	now func() time.Time
+	// reBootstrapDelay is how long round (0-based) lasts: the time from a
+	// bootstrap to the next one the poll may send.
 	reBootstrapDelay func(round int) time.Duration
 }
+
+// childKeyPollMaxDelay caps the backoff between the null UPDATEs of a poll.
+// The draft asks for exponential backoff while the answer stays the same
+// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Denial of Service") and
+// sets no limit; an hour keeps a parent whose operator trusts the key by
+// hand from waiting long for the child to notice.
+const childKeyPollMaxDelay = time.Hour
 
 // ownerTookOver reports whether the zone's owner has taken the delegation
 // sync over since the poll started, in which case the poll stops before
@@ -273,6 +325,17 @@ func (p parentKeyStatePoll) ownerTookOver(next string) bool {
 	return true
 }
 
+// keyRolledOut reports whether the key is no longer the zone's active key,
+// in which case the poll stops before sending what it was about to send.
+func (p parentKeyStatePoll) keyRolledOut(next string) bool {
+	if p.current == nil || p.current() {
+		return false
+	}
+	lgElect.Info("ParentSyncAfterKeyPublication: the key is no longer the zone's active SIG(0) key, and the poll stops",
+		"zone", p.zone, "keyid", p.keyid, "withheld", next)
+	return true
+}
+
 // keyIsServed holds a bootstrap until the zone's nameservers serve the key
 // (waitUntilKeyServed, #917). It returns false only when ctx ends first.
 func (p parentKeyStatePoll) keyIsServed(ctx context.Context) bool {
@@ -282,93 +345,111 @@ func (p parentKeyStatePoll) keyIsServed(ctx context.Context) bool {
 	return waitUntilKeyServed(ctx, p.zone, p.keyid, p.served, p.wait, keyServedWait)
 }
 
-// pollParentKeyState polls the parent's KeyState with the shared
-// delegation-sync backoff (5s, 10s, 20s, 40s, then give up), bootstrapping if
-// the parent reports our key as unknown.
+// keyPollRounds is the poll's re-bootstrap schedule. A round starts with
+// each bootstrap UPDATE the parent answered, and round r lasts
+// reBootstrapDelay(r): 10, 20, 40, 80 minutes, the last repeating.
+type keyPollRounds struct {
+	sent     bool      // a bootstrap of the key has gone out
+	lastSent time.Time // when the last one went out, or the poll started
+	round    int       // bootstraps sent since the first one
+}
+
+// due reports whether the current round is over at now.
+func (r *keyPollRounds) due(now time.Time, delay func(int) time.Duration) bool {
+	if !r.sent {
+		return true
+	}
+	return now.Sub(r.lastSent) >= delay(min(r.round, childReBootstrapRounds-1))
+}
+
+// pollParentKeyState polls the parent with null UPDATEs (p.query) until it
+// trusts the key, bootstrapping when the parent does not know the key
+// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Rolling the SIG(0) Key and
+// Re-bootstrapping"). The RCODE of each answer is the key's state:
 //
-// A parent that reports the key's validation FAILED is not the end (#677). The
-// parent looked a few times and keeps no state waiting for us, and what it
-// could not find may still appear: typically a KEY our provider has not yet
-// published at its signal name. So we wait, re-bootstrap, which has the parent
-// verify again, and poll again, up to childReBootstrapRounds times.
+//   - NOERROR, trusted: recorded, the delegation synced if the poll is to,
+//     and done.
+//   - BADKEY, unknown: the key is bootstrapped, once the zone's nameservers
+//     serve it. Not again in the same round: a bootstrap the parent took may
+//     not be visible to it yet, and a receiver may rate-limit bootstraps. A
+//     key that stays unknown is bootstrapped again each round, without end:
+//     "On BADKEY, the child bootstraps the key again".
+//   - REFUSED, known and not trusted: the parent is verifying the key, or
+//     waiting for its operator. Polled; when it stays so a whole round, the
+//     bootstrap UPDATE is sent again, which has the parent verify anew
+//     (#677), up to childReBootstrapRounds times. After that the poll waits
+//     for the parent, an hour apart.
+//   - no answer, or one that says nothing about the key (FORMERR, BADTIME,
+//     SERVFAIL): polled again.
+//
+// The polls back off while the answer stays the same (§"Denial of Service"):
+// pollDelay, doubling, up to maxPollDelay. A changed answer, or a bootstrap,
+// starts the backoff over. There is no fixed give-up: the poll ends when the
+// key is trusted, when the key is no longer the zone's active key, when the
+// zone's owner takes the sync over, on shutdown, or on a bootstrap that
+// failed for good.
 func (conf *Config) pollParentKeyState(ctx context.Context, p parentKeyStatePoll) error {
-	zone, keyid := p.zone, p.keyid
-	bootstrapped := p.bootstrapped
-	if bootstrapped {
+	now := p.now
+	if now == nil {
+		now = time.Now
+	}
+	maxDelay := p.maxPollDelay
+	if maxDelay <= 0 {
+		maxDelay = childKeyPollMaxDelay
+	}
+	var rounds keyPollRounds
+	if p.bootstrapped {
+		rounds = keyPollRounds{sent: true, lastSent: now()}
 		p.state.markBootstrapped()
 	}
-	for round := 0; ; round++ {
-		validationFailed := false
-		syncErr := retryWithBackoff(ctx, delegationSyncMaxRetries, p.pollDelay, func(attempt int) (bool, error) {
-			return conf.onParentKeyState(ctx, p, round, attempt, &bootstrapped, &validationFailed)
-		})
-		if !validationFailed {
-			return syncErr
-		}
-		if !p.wait(ctx, p.reBootstrapDelay(round)) {
-			return fmt.Errorf("shut down while waiting to re-bootstrap: %w", ctx.Err())
-		}
-		if !p.keyIsServed(ctx) {
-			return fmt.Errorf("shut down while waiting for the key to be served: %w", ctx.Err())
-		}
-		if p.ownerTookOver("the re-bootstrap") {
+	delay := p.pollDelay
+	last := ""
+	for {
+		if p.ownerTookOver("the null UPDATE") || p.keyRolledOut("the null UPDATE") {
 			return nil
 		}
-		lgElect.Info("ParentSyncAfterKeyPublication: re-bootstrapping after the parent reported our key's validation failed",
-			"zone", zone, "keyid", keyid, "round", round+1, "of", childReBootstrapRounds)
-		sent := true
-		if err := p.bootstrap(ctx); err != nil {
-			if errors.Is(err, errBootstrapManual) {
-				lgElect.Info("ParentSyncAfterKeyPublication: parent requires manual SIG(0) bootstrap; waiting for the operator",
-					"zone", zone, "keyid", keyid)
-				return nil
-			}
-			if errors.Is(err, ErrSig0KeyTombstoned) {
-				// A trusted UPDATE from the zone deleted this key at the
-				// parent, which will not take it again. Polling cannot help.
-				lgElect.Error("ParentSyncAfterKeyPublication: the parent will not take this key again; make a new SIG(0) key",
-					"zone", zone, "keyid", keyid, "err", err)
-				return err
-			}
-			// Sent only if it failed after the parent accepted it. One that
-			// never went out leaves the poll free to bootstrap when the
-			// parent reports the key unknown.
-			sent = errors.Is(err, errBootstrapAfterSend)
-			// The poll that follows reports where the parent stands.
-			lgElect.Warn("ParentSyncAfterKeyPublication: re-bootstrap failed; polling the parent anyway",
-				"zone", zone, "keyid", keyid, "sent", sent, "err", err)
+		ks, authenticated, err := p.query(ctx)
+		answer := "no answer"
+		if err == nil {
+			answer = edns0.KeyStateToString(ks.KeyState)
 		}
-		if sent {
-			bootstrapped = true
-			p.state.markBootstrapped()
+		done, bootstrapped, rerr := conf.onParentKeyState(ctx, p, ks, authenticated, err, &rounds, now)
+		if done {
+			return rerr
+		}
+		switch {
+		case bootstrapped:
+			delay, last = p.pollDelay, ""
+		case answer == last:
+			delay = min(2*delay, maxDelay)
+		default:
+			delay, last = p.pollDelay, answer
+		}
+		if !p.wait(ctx, delay) {
+			return fmt.Errorf("shut down while polling the parent for key %d (last answer: %s): %w",
+				p.keyid, answer, ctx.Err())
 		}
 	}
 }
 
-// onParentKeyState acts on one KeyState inquiry. It returns what
-// retryWithBackoff wants: done, and the error that ends or explains the
-// attempt. It sets *validationFailed when the parent reports the key's
-// validation failed and another re-bootstrap round is due.
-func (conf *Config) onParentKeyState(ctx context.Context, p parentKeyStatePoll, round, attempt int,
-	bootstrapped, validationFailed *bool) (bool, error) {
+// onParentKeyState acts on the parent's answer to one null UPDATE. done ends
+// the poll, with err; bootstrapped says a bootstrap went out.
+func (conf *Config) onParentKeyState(ctx context.Context, p parentKeyStatePoll, ks *edns0.KeyStateOption,
+	authenticated bool, qerr error, rounds *keyPollRounds, now func() time.Time) (done, bootstrapped bool, err error) {
 
 	zone, keyid := p.zone, p.keyid
-	if p.ownerTookOver("the KeyState inquiry") {
-		return true, nil // done
-	}
-	ks, authenticated, err := p.query(ctx)
-	if err != nil {
-		lgElect.Warn("ParentSyncAfterKeyPublication: KeyState inquiry failed",
-			"zone", zone, "attempt", attempt, "err", err)
-		return false, err // retry
+	if qerr != nil {
+		lgElect.Warn("ParentSyncAfterKeyPublication: the null UPDATE got no answer about the key; polling again",
+			"zone", zone, "keyid", keyid, "err", qerr)
+		return false, false, nil
 	}
 	keyState := ks.KeyState
-	// authenticated=false here means allow-insecure let an unauthenticated
-	// answer through; every transition below says so, so a bootstrap or a
-	// "trusted" verdict driven by such an answer is traceable in the log.
 	if !authenticated {
-		lgElect.Warn("ParentSyncAfterKeyPublication: acting on an UNAUTHENTICATED KeyState answer (allow-insecure)",
-			"zone", zone, "keyid", keyid, "state", keyState, "statename", edns0.KeyStateToString(keyState))
+		// The answer to a null UPDATE is not signed by the parent yet
+		// (QueryParentKeyState), as no answer to an UPDATE is; it is acted
+		// on by its RCODE, like those. Said at Debug, since it is every one.
+		lgElect.Debug("ParentSyncAfterKeyPublication: the parent's answer is not authenticated",
+			"zone", zone, "keyid", keyid, "state", edns0.KeyStateToString(keyState))
 	}
 
 	switch keyState {
@@ -394,139 +475,99 @@ func (conf *Config) onParentKeyState(ctx context.Context, p parentKeyStatePoll, 
 				lgElect.Warn("ParentSyncAfterKeyPublication: zone not found, skipping delegation verification", "zone", zone)
 			}
 		}
-		return true, nil // done
+		return true, false, nil
 
 	case edns0.KeyStateUnknown:
-		if *bootstrapped {
-			// Already sent bootstrap, parent hasn't processed it yet — keep polling
-			lgElect.Info("ParentSyncAfterKeyPublication: parent still unknown after bootstrap, polling",
-				"zone", zone, "keyid", keyid, "attempt", attempt)
-			return false, nil // retry
-		}
 		p.record(keyState)
-		if !p.keyIsServed(ctx) {
-			return true, fmt.Errorf("shut down while waiting for the key to be served: %w", ctx.Err())
+		if rounds.sent && !rounds.due(now(), p.reBootstrapDelay) {
+			lgElect.Info("ParentSyncAfterKeyPublication: the parent does not know our key yet; bootstrapping again when this round is over",
+				"zone", zone, "keyid", keyid, "round", rounds.round,
+				"next", rounds.lastSent.Add(p.reBootstrapDelay(min(rounds.round, childReBootstrapRounds-1))))
+			return false, false, nil
 		}
-		// The inquiry, and the wait for the key to be served, took their
-		// time; the owner may have taken over meanwhile.
-		if p.ownerTookOver("the bootstrap") {
-			return true, nil // done
+		why := "the parent does not know our key, bootstrapping"
+		if rounds.sent {
+			why = "the parent still does not know our key a round after the bootstrap, bootstrapping again"
 		}
-		lgElect.Info("ParentSyncAfterKeyPublication: parent does not know our key, bootstrapping",
-			"zone", zone, "keyid", keyid, "authenticated", authenticated)
-		if err := p.bootstrap(ctx); err != nil {
-			if errors.Is(err, errBootstrapManual) {
-				// MANUAL-BOOTSTRAP-REQUIRED from the child's side: nothing
-				// automatic will change this; the operator has to act.
-				lgElect.Info("ParentSyncAfterKeyPublication: parent requires manual SIG(0) bootstrap; waiting for the operator",
-					"zone", zone, "keyid", keyid)
-				return true, nil // done, not a failure
-			}
-			if errors.Is(err, errBootstrapAdvertisementLookup) {
-				// The parent's SVCB advertisement could not be looked up.
-				// Not a verdict on the method set, so not terminal: retry
-				// with the same backoff rather than either giving up or
-				// guessing.
-				lgElect.Warn("ParentSyncAfterKeyPublication: bootstrap deferred, advertisement lookup failed",
-					"zone", zone, "attempt", attempt, "err", err)
-				return false, err // retry
-			}
-			if errors.Is(err, errBootstrapTransient) {
-				// No answer, SERVFAIL, or the parent has the key and is still
-				// verifying it. Not a verdict: ask again, and bootstrap again
-				// if the parent still does not know the key.
-				lgElect.Warn("ParentSyncAfterKeyPublication: the parent's answer to the bootstrap is not final, will retry",
-					"zone", zone, "attempt", attempt, "err", err)
-				return false, err // retry
-			}
-			// Any other failure is final, a retired key (ErrSig0KeyTombstoned)
-			// included: its error says to make a new key.
-			lgElect.Error("ParentSyncAfterKeyPublication: bootstrap failed",
-				"zone", zone, "err", err)
-			return true, err // done (terminal error)
-		}
-		lgElect.Info("ParentSyncAfterKeyPublication: bootstrap UPDATE sent to parent, will poll for trust",
-			"zone", zone, "keyid", keyid)
-		*bootstrapped = true
-		p.state.markBootstrapped()
-		return false, nil // retry
+		return conf.bootstrapFromPoll(ctx, p, rounds, now, why)
 
 	case edns0.KeyStateBootstrapAutoOngoing:
-		lgElect.Info("ParentSyncAfterKeyPublication: parent is verifying key, will poll",
-			"zone", zone, "keyid", keyid, "attempt", attempt)
 		p.record(keyState)
-		return false, nil // retry
-
-	case edns0.KeyStateBootstrapManualRequired:
-		// keystate-03 code 10: the parent knows the key but will only
-		// trust it after a manual step. Terminal for this poll, and not
-		// a failure: the operator has to act. Same treatment as the
-		// child-side selection of the manual method above.
-		lgElect.Info("ParentSyncAfterKeyPublication: parent requires manual bootstrap for our key; waiting for the operator",
-			"zone", zone, "keyid", keyid, "detail", ks.ExtraText)
-		p.record(keyState)
-		return true, nil // done
-
-	case edns0.KeyStateValidationFail:
-		// keystate-03 code 8: the parent tried to verify the key and gave
-		// up. Polling will not change that; the EXTRA-TEXT says what the
-		// parent could not accept. A re-bootstrap has it verify again, so
-		// end this poll and let pollParentKeyState schedule one, until the
-		// rounds run out.
-		p.record(keyState)
-		if round >= childReBootstrapRounds {
-			lgElect.Error("ParentSyncAfterKeyPublication: parent still reports our key's validation FAILED"+
-				" after every re-bootstrap. Fix the KEY's publication (at-apex / via-ns, DNSSEC if the parent requires it) and re-bootstrap",
-				"zone", zone, "keyid", keyid, "rebootstraps", round, "detail", ks.ExtraText)
-			return true, fmt.Errorf("parent reports KEY_VALIDATION_FAILED for keyid %d after %d re-bootstraps: %s",
-				keyid, round, ks.ExtraText)
+		if !rounds.sent {
+			// Known to the parent from a bootstrap before this poll (an
+			// earlier run, another agent). The round starts now.
+			*rounds = keyPollRounds{sent: true, lastSent: now()}
+			p.state.markBootstrapped()
 		}
-		lgElect.Warn("ParentSyncAfterKeyPublication: parent reports our key's validation FAILED; will re-bootstrap",
-			"zone", zone, "keyid", keyid, "round", round+1, "of", childReBootstrapRounds,
-			"delay", p.reBootstrapDelay(round), "detail", ks.ExtraText)
-		*validationFailed = true
-		return true, nil
-
-	case edns0.KeyStateTemporaryFailure:
-		// keystate-03: the receiver understood the inquiry but is
-		// temporarily unable to determine the key's state (e.g. a transient
-		// truststore error) — the child MAY retry later. Keep polling with
-		// backoff rather than giving up as the default branch would.
-		lgElect.Info("ParentSyncAfterKeyPublication: parent reports a temporary failure, will retry",
-			"zone", zone, "keyid", keyid, "attempt", attempt)
-		p.record(keyState)
-		return false, nil // retry
+		if rounds.round < childReBootstrapRounds && rounds.due(now(), p.reBootstrapDelay) {
+			return conf.bootstrapFromPoll(ctx, p, rounds, now,
+				"the parent has held our key a whole round without trusting it; sending the bootstrap UPDATE again")
+		}
+		lgElect.Info("ParentSyncAfterKeyPublication: the parent knows our key and does not trust it yet; polling",
+			"zone", zone, "keyid", keyid, "round", rounds.round, "detail", ks.ExtraText)
+		return false, false, nil
 
 	default:
-		// Terminal, and a failure: the child's key is not trusted and no
-		// further attempt will change that. Reported at Info it looked like
-		// a successful outcome in the logs, and the caller's "gave up"
-		// branch never fired because the error was nil.
-		lgElect.Error("ParentSyncAfterKeyPublication: parent returned an unexpected key state;"+
-			" the child's key is NOT trusted and bootstrap will not complete",
-			"zone", zone, "keyid", keyid, "state", keyState,
-			"statename", edns0.KeyStateToString(keyState))
-		p.record(keyState)
-		return true, fmt.Errorf("parent returned unexpected key state %d (%s)",
-			keyState, edns0.KeyStateToString(keyState))
+		// QueryParentKeyState answers only the three states above.
+		lgElect.Warn("ParentSyncAfterKeyPublication: the parent's answer is not a key state the poll knows; polling again",
+			"zone", zone, "keyid", keyid, "state", keyState, "statename", edns0.KeyStateToString(keyState))
+		return false, false, nil
 	}
 }
 
-// QueryParentKeyState sends a SIG(0)-signed KeyState EDNS(0) inquiry for
-// (keyName, keyid) to the parent's UPDATE Receiver, found via DSYNC discovery,
-// and returns the KeyState option from the response plus whether that response
-// was authenticated (see keystate_verify.go). A response that cannot be
-// authenticated is an error unless parentsync.update.allow-insecure
-// is set, in which case it is returned with authenticated=false; a response
-// whose signature is present but wrong is always an error.
-func QueryParentKeyState(ctx context.Context, kdb *KeyDB, imr *Imr, keyName string, keyid uint16) (*edns0.KeyStateOption, bool, error) {
-	dsyncTarget, err := imr.LookupDSYNCTarget(ctx, keyName, dns.TypeANY, core.SchemeUpdate)
-	if err != nil {
-		return nil, false, fmt.Errorf("DSYNC lookup failed: %v", err)
+// bootstrapFromPoll sends the bootstrap UPDATE for the poll's key, once the
+// zone's nameservers serve it, and starts a round when the parent answered
+// it. why is logged.
+func (conf *Config) bootstrapFromPoll(ctx context.Context, p parentKeyStatePoll, rounds *keyPollRounds,
+	now func() time.Time, why string) (done, bootstrapped bool, err error) {
+
+	zone, keyid := p.zone, p.keyid
+	if !p.keyIsServed(ctx) {
+		return true, false, fmt.Errorf("shut down while waiting for the key to be served: %w", ctx.Err())
 	}
-	allowInsecure := ParentSyncConfig().Update.AllowInsecure
-	return queryKeyState(ctx, kdb, keyName, keyid, dsyncTarget,
-		kdb.receiverKeyTrust(), imrReceiverKeyFetcher(imr), allowInsecure)
+	// The null UPDATE, and the wait for the key to be served, took their
+	// time; the owner may have taken over meanwhile, or the key been rolled.
+	if p.ownerTookOver("the bootstrap") || p.keyRolledOut("the bootstrap") {
+		return true, false, nil
+	}
+	lgElect.Info("ParentSyncAfterKeyPublication: "+why, "zone", zone, "keyid", keyid, "round", rounds.round)
+	berr := p.bootstrap(ctx)
+	switch {
+	case berr == nil:
+		lgElect.Info("ParentSyncAfterKeyPublication: bootstrap UPDATE sent to parent, will poll for trust",
+			"zone", zone, "keyid", keyid)
+	case errors.Is(berr, errBootstrapRefused):
+		// Answered, and not applied (a rate limit, a key it will not
+		// take). It counts as this round's bootstrap: the next one waits
+		// for the round to end, and the poll goes on asking.
+		lgElect.Warn("ParentSyncAfterKeyPublication: the parent refused the bootstrap UPDATE; polling, and bootstrapping again next round",
+			"zone", zone, "keyid", keyid, "err", berr)
+	case errors.Is(berr, errBootstrapAfterSend):
+		// The parent accepted it; only the local state change failed.
+		lgElect.Warn("ParentSyncAfterKeyPublication: bootstrap UPDATE accepted, but the local key state was not updated; polling",
+			"zone", zone, "keyid", keyid, "err", berr)
+	case errors.Is(berr, errBootstrapRejected), errors.Is(berr, errBootstrapNoActiveKey):
+		// The parent's answer cannot change by sending the key again
+		// (FORMERR and the like), or there is no key to send.
+		lgElect.Error("ParentSyncAfterKeyPublication: bootstrap failed",
+			"zone", zone, "keyid", keyid, "err", berr)
+		return true, false, berr
+	default:
+		// Never went out (the parent's advertisement or DSYNC could not be
+		// looked up, the KEY could not be published where the method needs
+		// it), or no answer, SERVFAIL or BADTIME: not a verdict. The poll
+		// asks again, backing off, and bootstraps again if the parent still
+		// does not know the key.
+		lgElect.Warn("ParentSyncAfterKeyPublication: the bootstrap got no final answer; polling again",
+			"zone", zone, "keyid", keyid, "err", berr)
+		return false, false, nil
+	}
+	if rounds.sent {
+		rounds.round++
+	}
+	rounds.sent, rounds.lastSent = true, now()
+	p.state.markBootstrapped()
+	return false, true, nil
 }
 
 // UpdateParentState persists the parent's KeyState response in the local keystore.

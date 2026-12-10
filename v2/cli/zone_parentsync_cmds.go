@@ -146,7 +146,7 @@ to print.`,
 
 	inquire := &cobra.Command{
 		Use:   "inquire",
-		Short: "Inquire the parent about the current SIG(0) key state",
+		Short: "Ask the parent about the SIG(0) key (null UPDATE)",
 		Run:   inquireRun,
 	}
 	// The retired agent subtree spelled this "inquire update", with "inquire"

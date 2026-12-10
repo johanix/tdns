@@ -12,35 +12,61 @@ import (
 	"github.com/miekg/dns"
 )
 
-// ExtractEdns0EROption extracts the ER (Error Reporting) EDNS0 option from an OPT RR
-// Returns the agent domain and true if found, or empty string and false if not found
-// RFC9567: The ER option contains a domain name (the agent domain) in DNS wire format
+// ExtractEdns0EROption extracts the Report-Channel option (RFC 9567 §6.1,
+// option code 18) from an OPT RR: the agent domain, and true if found.
+//
+// The option arrives in either of two forms. The johanix/dns fork unpacks a
+// received option 18 as its native *dns.EDNS0_REPORTING; a message built in
+// this process (or by a library without that type) carries it as a
+// *dns.EDNS0_LOCAL with the agent domain in wire format. Reading only the
+// second form, as this did, missed every option 18 that came off the wire.
 func ExtractEdns0EROption(opt *dns.OPT) (string, bool) {
 	if opt == nil {
 		return "", false
 	}
-
 	for _, option := range opt.Option {
-		// Check for EDNS0_LOCAL with ER option code (RFC9567 option code 18)
-		if localOpt, ok := option.(*dns.EDNS0_LOCAL); ok {
-			if localOpt.Code == EDNS0_ER_OPTION_CODE {
-				// Parse the domain name from the data
-				// The data should contain a DNS wire-format domain name
-				if len(localOpt.Data) > 0 {
-					domain, _, err := dns.UnpackDomainName(localOpt.Data, 0)
-					if err == nil && domain != "" {
-						return domain, true
-					}
-				}
-			}
+		if domain, ok := erOptionDomain(option); ok {
+			return domain, true
 		}
 	}
-
 	return "", false
 }
 
+// erOptionDomain is the agent domain of option, when it is a well-formed
+// Report-Channel option in either form (see ExtractEdns0EROption).
+func erOptionDomain(option dns.EDNS0) (string, bool) {
+	switch o := option.(type) {
+	case *dns.EDNS0_REPORTING:
+		if o.AgentDomain != "" && len(o.AgentDomain) <= 255 {
+			return o.AgentDomain, true
+		}
+	case *dns.EDNS0_LOCAL:
+		if o.Code != EDNS0_ER_OPTION_CODE || len(o.Data) == 0 {
+			return "", false
+		}
+		domain, _, err := dns.UnpackDomainName(o.Data, 0)
+		if err == nil && domain != "" && len(domain) <= 255 {
+			return domain, true
+		}
+	}
+	return "", false
+}
+
+// isEROption reports whether option is a Report-Channel option in either form,
+// well-formed or not.
+func isEROption(option dns.EDNS0) bool {
+	switch o := option.(type) {
+	case *dns.EDNS0_REPORTING:
+		return true
+	case *dns.EDNS0_LOCAL:
+		return o.Code == EDNS0_ER_OPTION_CODE
+	}
+	return false
+}
+
 // AddEROption adds an ER (Error Reporting) EDNS0 option to an existing OPT RR
-// agentDomain is the domain name of the monitoring agent (RFC9567)
+// agentDomain is the domain name of the monitoring agent (RFC9567). It refuses
+// an OPT that carries one already, in either form.
 func AddEROption(opt *dns.OPT, agentDomain string) error {
 	if opt == nil {
 		return fmt.Errorf("OPT RR is nil")
@@ -62,38 +88,37 @@ func AddEROption(opt *dns.OPT, agentDomain string) error {
 		return fmt.Errorf("ER option already present")
 	}
 
-	// Pack the domain name into DNS wire format
-	// Domain names in wire format can be up to 255 bytes (RFC1035)
+	// A name that does not pack (longer than 255 octets in wire format, RFC
+	// 1035 §3.1) is refused here rather than when the message is packed.
 	domainBytes := make([]byte, 255)
-	off, err := dns.PackDomainName(agentDomain, domainBytes, 0, nil, false)
-	if err != nil {
+	if _, err := dns.PackDomainName(agentDomain, domainBytes, 0, nil, false); err != nil {
 		return fmt.Errorf("failed to pack domain name: %w", err)
 	}
-	if off <= 0 || off > len(domainBytes) {
-		return fmt.Errorf("PackDomainName returned invalid offset %d (buffer size %d)", off, len(domainBytes))
-	}
 
-	optionData := domainBytes[:off]
-
-	// Create the EDNS0 option using EDNS0_LOCAL (RFC9567 option code 18)
-	option := &dns.EDNS0_LOCAL{
-		Code: EDNS0_ER_OPTION_CODE,
-		Data: optionData,
-	}
-
-	// Add the option to the OPT RR
-	opt.Option = append(opt.Option, option)
+	// The fork's native type: the same octets on the wire as an
+	// EDNS0_LOCAL with code 18, and the type a received option arrives as.
+	opt.Option = append(opt.Option, &dns.EDNS0_REPORTING{
+		Code:        dns.EDNS0REPORTING,
+		AgentDomain: agentDomain,
+	})
 
 	return nil
 }
 
-// HasEROption checks if an OPT RR contains an ER option
+// HasEROption checks if an OPT RR contains an ER option, in either form.
 func HasEROption(opt *dns.OPT) bool {
-	_, found := ExtractEdns0EROption(opt)
-	return found
+	if opt == nil {
+		return false
+	}
+	for _, option := range opt.Option {
+		if isEROption(option) {
+			return true
+		}
+	}
+	return false
 }
 
-// RemoveEROption removes the ER EDNS0 option from an OPT RR
+// RemoveEROption removes the ER EDNS0 option, in either form, from an OPT RR
 func RemoveEROption(opt *dns.OPT) {
 	if opt == nil {
 		return
@@ -101,11 +126,8 @@ func RemoveEROption(opt *dns.OPT) {
 
 	var newOptions []dns.EDNS0
 	for _, option := range opt.Option {
-		// Check for EDNS0_LOCAL with ER code (RFC9567 option code 18)
-		if localOpt, ok := option.(*dns.EDNS0_LOCAL); ok {
-			if localOpt.Code == EDNS0_ER_OPTION_CODE {
-				continue // Skip this option
-			}
+		if isEROption(option) {
+			continue
 		}
 		newOptions = append(newOptions, option)
 	}

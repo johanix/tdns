@@ -3,6 +3,7 @@ package tdns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -19,6 +20,7 @@ import (
 // error, and BootstrapWithParent, the BADKEY re-bootstrap and the API's
 // bootstrap read only the error. A child whose retired key the parent refused
 // (EDE Sig0KeyRetired) logged success and polled the parent five times.
+// What a refusal leads to is decided by the RCODE alone.
 
 // ceremonyChild is a child with an active SIG(0) key, ready to send its
 // bootstrap ceremony.
@@ -43,20 +45,24 @@ func retiredKeyParent(t *testing.T) string {
 	return startRcodeEDEResponder(t, dns.RcodeRefused, edns0.EDESig0KeyRetired)
 }
 
-func TestBootstrapOutcomeTellsARetiredKeyApart(t *testing.T) {
+// The parent's reason (here a retired key) is in the error, for the operator;
+// the RCODE decides what happens next. REFUSED is not applied, and is retried
+// later (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Interpretation of the
+// Response"); the EDE does not make it final.
+func TestBootstrapOutcomeOfARetiredKeyIsARefusalWithItsReason(t *testing.T) {
 	_, ur, err := SendUpdate(context.Background(), testUpdateMsg(t), "child.parent.example.", []string{retiredKeyParent(t)})
 	if err != nil {
 		t.Fatalf("SendUpdate: %v", err)
 	}
 	out := bootstrapOutcome(ur, nil)
-	if !errors.Is(out, ErrSig0KeyTombstoned) {
-		t.Fatalf("outcome %v, want ErrSig0KeyTombstoned", out)
+	if !errors.Is(out, errBootstrapRefused) {
+		t.Fatalf("outcome %v, want errBootstrapRefused", out)
 	}
 	if errors.Is(out, errBootstrapTransient) {
-		t.Error("a retired key reads as not final; retrying it only repeats the refusal")
+		t.Error("a REFUSED reads as an answer that is not final")
 	}
-	if !strings.Contains(out.Error(), "make a new SIG(0) key") {
-		t.Errorf("outcome %q does not say what to do", out)
+	if !strings.Contains(out.Error(), fmt.Sprintf("EDE %d", edns0.EDESig0KeyRetired)) {
+		t.Errorf("outcome %q does not carry the parent's reason", out)
 	}
 }
 
@@ -68,12 +74,14 @@ func TestTheCeremonyReportsARefusalAsAnError(t *testing.T) {
 		want      error // nil: any error
 		transient bool
 	}{
-		{"retired key", dns.RcodeRefused, edns0.EDESig0KeyRetired, ErrSig0KeyTombstoned, false},
-		{"still verifying", dns.RcodeRefused, edns0.EDESig0KeyKnownButNotTrusted, errBootstrapTransient, true},
-		{"validation failed", dns.RcodeRefused, edns0.EDESig0KeyValidationFailed, errBootstrapValidationFailed, false},
-		{"re-bootstrap too soon", dns.RcodeRefused, edns0.EDESig0ReBootstrapTooSoon, errBootstrapValidationFailed, false},
-		{"plain REFUSED", dns.RcodeRefused, 0, nil, false},
+		{"retired key", dns.RcodeRefused, edns0.EDESig0KeyRetired, errBootstrapRefused, false},
+		{"still verifying", dns.RcodeRefused, edns0.EDESig0KeyKnownButNotTrusted, errBootstrapRefused, false},
+		{"validation failed", dns.RcodeRefused, edns0.EDESig0KeyValidationFailed, errBootstrapRefused, false},
+		{"re-bootstrap too soon", dns.RcodeRefused, edns0.EDESig0ReBootstrapTooSoon, errBootstrapRefused, false},
+		{"plain REFUSED", dns.RcodeRefused, 0, errBootstrapRefused, false},
 		{"SERVFAIL", dns.RcodeServerFailure, 0, errBootstrapTransient, true},
+		{"BADTIME", dns.RcodeBadTime, 0, errBootstrapTransient, true},
+		{"FORMERR", dns.RcodeFormatError, 0, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			zd, sak := ceremonyChild(t)
@@ -89,6 +97,9 @@ func TestTheCeremonyReportsARefusalAsAnError(t *testing.T) {
 			}
 			if tc.want != nil && !errors.Is(err, tc.want) {
 				t.Errorf("error %v, want %v", err, tc.want)
+			}
+			if tc.want == nil && (errors.Is(err, errBootstrapRefused) || errors.Is(err, errBootstrapTransient)) {
+				t.Errorf("error %v, want a final one", err)
 			}
 			if got := errors.Is(err, errBootstrapTransient); got != tc.transient {
 				t.Errorf("not final=%v, want %v (%v)", got, tc.transient, err)
@@ -124,63 +135,62 @@ func TestTheCeremonyReportsARefusalAsAnError(t *testing.T) {
 	})
 }
 
-// The rig's case: the parent reports the retired key unknown, the poll
-// bootstraps, and the parent refuses it. The poll ends there, with the
-// reason, instead of polling a parent that will never take the key.
-func TestAPollEndsAtTheFirstRefusalOfARetiredKey(t *testing.T) {
+// The rig's case: the parent reports the key unknown, the poll bootstraps,
+// and the parent refuses it (here, a retired key). The refusal counts as the
+// round's bootstrap: the poll goes on asking, and bootstraps again only when
+// each round is over, 10, 20, 40, 80 minutes, then 80 minutes apart, for as
+// long as the parent does not know the key. It does not hammer a parent that
+// refuses, and it does not give up on one that has lost the key.
+func TestARefusedBootstrapWaitsForTheNextRound(t *testing.T) {
 	zd, sak := ceremonyChild(t)
 	parent := retiredKeyParent(t)
-	inquiries, bootstraps := 0, 0
+	clock := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	start := clock
+	var sentAt []time.Duration
+	waits := 0
 	poll := parentKeyStatePoll{
 		zone:  ZoneName(zd.ZoneName),
 		keyid: sak.Keys[0].KeyRR.KeyTag(),
 		query: func(context.Context) (*edns0.KeyStateOption, bool, error) {
-			inquiries++
-			return &edns0.KeyStateOption{KeyState: edns0.KeyStateUnknown}, true, nil
+			return &edns0.KeyStateOption{KeyState: edns0.KeyStateUnknown}, false, nil
 		},
 		record: func(uint8) {},
 		bootstrap: func(ctx context.Context) error {
-			bootstraps++
+			sentAt = append(sentAt, clock.Sub(start))
 			_, _, err := zd.sendSig0BootstrapCeremony(ctx, sak, []string{parent})
 			return err
 		},
-		pollDelay:        time.Millisecond,
-		wait:             func(context.Context, time.Duration) bool { return true },
+		pollDelay: delegationSyncInitialDelay,
+		now:       func() time.Time { return clock },
+		wait: func(_ context.Context, d time.Duration) bool {
+			clock = clock.Add(d)
+			waits++
+			return clock.Sub(start) < 6*time.Hour
+		},
 		reBootstrapDelay: childReBootstrapDelay,
 	}
 	err := (&Config{}).pollParentKeyState(context.Background(), poll)
-	if !errors.Is(err, ErrSig0KeyTombstoned) {
-		t.Fatalf("poll ended with %v, want ErrSig0KeyTombstoned", err)
+	if err == nil || !strings.Contains(err.Error(), "shut down") {
+		t.Fatalf("poll ended with %v, want it still polling at shutdown", err)
 	}
-	if inquiries != 1 || bootstraps != 1 {
-		t.Errorf("%d inquiries and %d bootstraps, want 1 and 1", inquiries, bootstraps)
+	if len(sentAt) < 6 || sentAt[0] != 0 {
+		t.Fatalf("bootstraps at %v, want the first at once and one each round after", sentAt)
 	}
-}
-
-// A re-bootstrap after a failed validation that the parent refuses for a
-// retired key ends the poll too; it does not poll the parent anyway.
-func TestTheReBootstrapRoundEndsOnARetiredKey(t *testing.T) {
-	kp := &keyStateParent{t: t, waitOK: true, answers: [][]uint8{
-		{edns0.KeyStateValidationFail}, {edns0.KeyStateUnknown},
-	}}
-	poll := kp.poll()
-	poll.bootstrapped = true
-	poll.bootstrap = func(context.Context) error {
-		kp.bootstraps++
-		kp.asked = 0
-		return bootstrapOutcome(UpdateResult{Rcode: dns.RcodeRefused, EDEFound: true, EDECode: edns0.EDESig0KeyRetired}, nil)
+	for i := 1; i < len(sentAt); i++ {
+		gap := sentAt[i] - sentAt[i-1]
+		want := childReBootstrapDelay(min(i-1, childReBootstrapRounds-1))
+		if gap < want || gap > want+childKeyPollMaxDelay {
+			t.Errorf("bootstrap %d came %v after the one before, want a round of %v (bootstraps at %v)", i, gap, want, sentAt)
+		}
 	}
-	err := (&Config{}).pollParentKeyState(context.Background(), poll)
-	if !errors.Is(err, ErrSig0KeyTombstoned) {
-		t.Fatalf("poll ended with %v, want ErrSig0KeyTombstoned", err)
-	}
-	if kp.bootstraps != 1 || kp.asked != 0 {
-		t.Errorf("%d re-bootstraps and %d inquiries after it, want 1 and 0", kp.bootstraps, kp.asked)
+	if waits > 200 {
+		t.Errorf("%d null UPDATEs in six hours; the backoff does not hold", waits)
 	}
 }
 
-// No answer, SERVFAIL, or a parent still verifying the key is not a verdict:
-// the poll asks again rather than giving up.
+// No answer, SERVFAIL, or BADTIME to the bootstrap is not a verdict: the poll
+// asks again, and bootstraps again at once if the parent still does not know
+// the key.
 func TestAPollRetriesABootstrapThatIsNotFinal(t *testing.T) {
 	answers := []uint8{edns0.KeyStateUnknown, edns0.KeyStateUnknown, edns0.KeyStateTrusted}
 	asked, bootstraps := 0, 0
@@ -212,10 +222,11 @@ func TestAPollRetriesABootstrapThatIsNotFinal(t *testing.T) {
 	}
 }
 
-// A BADKEY whose re-bootstrap the parent refuses for a retired key ends the
-// UPDATE with that reason. The refusal used to count as a re-bootstrap, and
-// the UPDATE ended "still BADKEY after re-bootstrap".
-func TestABADKEYReBootstrapOfARetiredKeyEndsTheUpdate(t *testing.T) {
+// A BADKEY whose re-bootstrap the parent refuses ends the UPDATE with the
+// parent's reason. The refusal used to count as a re-bootstrap, and the
+// UPDATE ended "still BADKEY after re-bootstrap". The caller's own schedule
+// tries again later.
+func TestABADKEYReBootstrapThatIsRefusedEndsTheUpdate(t *testing.T) {
 	zd, sak := ceremonyChild(t)
 	parent := retiredKeyParent(t)
 	sends, reboots := 0, 0
@@ -226,23 +237,26 @@ func TestABADKEYReBootstrapOfARetiredKeyEndsTheUpdate(t *testing.T) {
 			_, _, err := zd.sendSig0BootstrapCeremony(context.Background(), sak, []string{parent})
 			return err
 		})
-	if !errors.Is(err, ErrSig0KeyTombstoned) {
-		t.Fatalf("UPDATE ended with %v, want ErrSig0KeyTombstoned", err)
+	if !errors.Is(err, errBootstrapRefused) {
+		t.Fatalf("UPDATE ended with %v, want errBootstrapRefused", err)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("EDE %d", edns0.EDESig0KeyRetired)) {
+		t.Errorf("UPDATE ended with %q, without the parent's reason", err)
 	}
 	if sends != 1 || reboots != 1 {
 		t.Errorf("%d sends and %d re-bootstraps, want 1 and 1", sends, reboots)
 	}
 }
 
-// A BADKEY re-bootstrap whose answer is not final (here the parent is still
-// verifying the key, EDE 514) does not end the UPDATE. The next attempt
-// re-bootstraps again, within the same bound. The answer goes through the
-// production callback's reBootstrapSig0KeyAfterBADKEYWith, so a layer that
-// lost the verdict would end the UPDATE here.
+// A BADKEY re-bootstrap whose answer is not final (here SERVFAIL) does not
+// end the UPDATE. The next attempt re-bootstraps again, within the same bound.
+// The answer goes through the production callback's
+// reBootstrapSig0KeyAfterBADKEYWith, so a layer that lost the verdict would
+// end the UPDATE here.
 func TestABADKEYReBootstrapThatIsNotFinalIsRetried(t *testing.T) {
 	zd, sak := ceremonyChild(t)
 	parents := []string{
-		startRcodeEDEResponder(t, dns.RcodeRefused, edns0.EDESig0KeyKnownButNotTrusted),
+		startRcodeEDEResponder(t, dns.RcodeServerFailure, edns0.EDESig0KeyKnownButNotTrusted),
 		startRcodeResponder(t, dns.RcodeSuccess),
 	}
 	sends, reboots := 0, 0
