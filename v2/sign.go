@@ -88,13 +88,16 @@ var sig0LastInceptions = struct {
 // only an earlier one), and which keeps two messages that are signed together
 // and arrive in the other order from refusing each other.
 //
-// Never later than now, though: a last inception from before the clock was
-// stepped back would otherwise put every inception in the future until the
-// clock caught up, and a receiver refuses those.
+// Never later than now, though, and never below the last inception: when the
+// clock has been stepped back past the last inception, no signature is made
+// and an error says why, until the clock has caught up. A signature below the
+// mark would be refused as a replay by a receiver that accepted the last one,
+// and an inception in the future is refused by every receiver. The mark is
+// kept as it is, so that signing resumes as soon as the clock reaches it.
 //
 // The times are 32-bit serial numbers (RFC 4034 section 3.1.5), compared by
 // their signed difference.
-func sig0SignatureTimes(signer string, keyid uint16, alg uint8, now time.Time) (inception, expiration uint32) {
+func sig0SignatureTimes(signer string, keyid uint16, alg uint8, now time.Time) (inception, expiration uint32, err error) {
 	n := uint32(now.Unix())
 	inception = uint32(now.Add(-sig0InceptionBackdate).Unix())
 	expiration = uint32(now.Add(sig0ExpirationAhead).Unix())
@@ -103,13 +106,14 @@ func sig0SignatureTimes(signer string, keyid uint16, alg uint8, now time.Time) (
 	sig0LastInceptions.mu.Lock()
 	defer sig0LastInceptions.mu.Unlock()
 	if last, ok := sig0LastInceptions.m[ref]; ok && int32(last-inception) > 0 {
-		inception = last
-		if int32(inception-n) > 0 {
-			inception = n
+		if int32(last-n) > 0 {
+			return 0, 0, fmt.Errorf("SIG(0) key %s/%d: the clock is %d s behind the inception of the last signature made with this key; not signing until it catches up",
+				signer, keyid, int32(last-n))
 		}
+		inception = last
 	}
 	sig0LastInceptions.m[ref] = inception
-	return inception, expiration
+	return inception, expiration, nil
 }
 
 // SignMsg signs m with SIG(0), one signature per key in sak, under the signer
@@ -136,8 +140,13 @@ func SignMsg(m dns.Msg, signer string, sak *Sig0ActiveKeys) (*dns.Msg, error) {
 		}
 		sigrr.RRSIG.KeyTag = key.KeyRR.DNSKEY.KeyTag()
 		sigrr.RRSIG.Algorithm = key.KeyRR.DNSKEY.Algorithm
-		sigrr.RRSIG.Inception, sigrr.RRSIG.Expiration = sig0SignatureTimes(signer, sigrr.RRSIG.KeyTag,
+		inception, expiration, err := sig0SignatureTimes(signer, sigrr.RRSIG.KeyTag,
 			sigrr.RRSIG.Algorithm, time.Now().UTC())
+		if err != nil {
+			lgSigner.Error("SignMsg: no acceptable signature times", "signer", signer, "err", err)
+			return nil, err
+		}
+		sigrr.RRSIG.Inception, sigrr.RRSIG.Expiration = inception, expiration
 		sigrr.RRSIG.SignerName = signer
 
 		signedBuf, err := sigrr.Sign(key.CS, &m)

@@ -481,10 +481,13 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 	}
 
 	// The null UPDATE rate limit, per child (§"Denial of Service"). Taken
-	// only once a signature has verified with a key the receiver knows, so
-	// that null UPDATEs anyone can forge in a child's name cannot use up that
-	// child's allowance; an unknown key is BADKEY at no cost anyway.
-	if dur.Status.Type == updateTypeNull && dur.Status.Validated &&
+	// only once a signature by a key named as the child has verified, so
+	// that null UPDATEs anyone can forge in a child's name -- unsigned by the
+	// child, or carrying a verified signature of some other key beside a
+	// bogus one naming the child -- cannot use up that child's allowance. An
+	// unknown key is BADKEY at no cost anyway, and check 5 refuses a null
+	// UPDATE that the child's own key did not sign.
+	if dur.Status.Type == updateTypeNull && validatedSignerNamed(dur.Status, dur.Status.ChildZone) &&
 		!nullUpdates.allow(dur.Status.ChildZone, time.Now()) {
 		return zd.refuseRateLimitedNullUpdate(w, m, dur.Status)
 	}
@@ -615,10 +618,13 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 	// bootstrap UPDATE it is the key being bootstrapped, which the ZoneUpdater
 	// stores with it.
 	if isDelegationManagementUpdate(dur.Status.Type) {
+		accepted := firstValidatedSigner(dur.Status)
 		if dur.Status.ValidatedByTrustedKey {
-			zd.noteAcceptedSigner(dur.Status, authorizedChildSigner(dur.Status))
-		} else {
-			zd.noteAcceptedSigner(dur.Status, firstValidatedSigner(dur.Status))
+			accepted = authorizedChildSigner(dur.Status)
+		}
+		if err := zd.noteAcceptedSigner(dur.Status, accepted); err != nil {
+			refuseUnrecordedUpdate(w, m, dur.Status)
+			return err
 		}
 	}
 

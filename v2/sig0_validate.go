@@ -5,6 +5,7 @@ package tdns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -383,6 +384,19 @@ func verifySigners(us *UpdateStatus, msgbuf []byte) {
 
 		keyrr := signer.Sig0Key.Key
 		err := sig0Verify(ssig, &keyrr, msgbuf)
+		if errors.Is(err, dns.ErrTime) {
+			// The verifier checks the validity period too, and the signature
+			// can expire between the check above and this one (a second
+			// boundary). That is a time failure, BADTIME, not a signature
+			// that does not verify.
+			if !us.Validated {
+				us.ValidationRcode = dns.RcodeBadTime
+				us.RejectionEDE = edns0.EDESig0BadTime
+			}
+			lgDns.Warn("ValidateUpdate: SIG(0) signature expired during verification", "signer", signer.Name,
+				"keyid", signer.KeyId, "inception", ssig.Inception, "expiration", ssig.Expiration)
+			continue
+		}
 		if err != nil {
 			// The signature does not verify: REFUSED, with the EDE that says
 			// so (check 3). Never BADSIG. A time failure an earlier signer

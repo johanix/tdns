@@ -40,18 +40,21 @@ func (kdb *KeyDB) Sig0TrustMgmt(tx *Tx, tp TruststorePost) (*TruststoreResponse,
 		// row and inserts a new one, so every column it does not name goes
 		// back to its default, and a replay memory that a re-upload of the
 		// same key could clear would let a captured UPDATE be replayed after
-		// it (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Replay"). A
-		// non-zero tp.LastInception -- the inception of the bootstrap UPDATE
-		// that is storing this key, which the receiver just accepted -- wins;
-		// otherwise the old row's value stays. The VALUES are evaluated before
-		// the REPLACE removes that row.
+		// it (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Replay"). The
+		// later of tp.LastInception (the inception of the UPDATE that is
+		// storing this key, which the receiver accepted) and the old row's
+		// value is kept: a queued KEY update applied after a newer UPDATE
+		// was accepted must not lower the floor that newer one set. A new
+		// row gets tp.LastInception. The VALUES are evaluated before the
+		// REPLACE removes the old row. Plain MAX is serial-number order for
+		// these values (seconds since 1970 in 32 bits) until 2106.
 		//
 		// method, replaces_others and known_since are the new row's own: a
 		// key stored again is a new decision about it, and they say how that
 		// decision was reached (§"Bootstrapping the Child's Key").
 		addkeysql = `
 INSERT OR REPLACE INTO Sig0TrustStore (zonename, keyid, validated, dnssecvalidated, trusted, source, keyrr, last_inception, method, replaces_others, known_since) VALUES (?, ?, ?, ?, ?, ?, ?,
- COALESCE(NULLIF(?, 0), (SELECT last_inception FROM Sig0TrustStore WHERE zonename=? AND keyid=?), 0), ?, ?, ?)`
+ MAX(?, COALESCE((SELECT last_inception FROM Sig0TrustStore WHERE zonename=? AND keyid=?), 0)), ?, ?, ?)`
 		// IGNORE, not REPLACE, and only for src=dns. A discovered key is
 		// recorded with trusted=0, so REPLACE could DEMOTE a row that
 		// verification had just promoted: two concurrent first updates from
@@ -681,14 +684,22 @@ SELECT child, keyid, validated, trusted, source, keyrr FROM Sig0TrustStore WHERE
 			k, keyrr := ck.name, ck.keyrr
 			lgSigner.Debug("loading child SIG(0) key from file", "key", k)
 			mapkey := fmt.Sprintf("%s::%d", k, keyrr.KeyTag())
+			// The replay floor is the keystore's, loaded into the cache
+			// above: the configured entry replaces the row's trust, not its
+			// memory of the last accepted inception (§"Replay").
+			var lastInception uint32
+			if old, ok := kdb.TruststoreSig0Cache.Map.Get(mapkey); ok {
+				lastInception = old.LastInception
+			}
 			kdb.TruststoreSig0Cache.Map.Set(mapkey, Sig0Key{
-				Name:      k,
-				Keyid:     keyrr.KeyTag(),
-				Validated: true, // always trust config
-				Trusted:   true, // always trust config
-				Source:    "file",
-				Method:    sig0MethodFile,
-				Key:       *keyrr,
+				Name:          k,
+				Keyid:         keyrr.KeyTag(),
+				Validated:     true, // always trust config
+				Trusted:       true, // always trust config
+				Source:        "file",
+				Method:        sig0MethodFile,
+				Key:           *keyrr,
+				LastInception: lastInception,
 			})
 			_, err = tx.Exec(insertchildsig0key, k, keyrr.KeyTag(), true, true, "file", keyrr.String(), k, keyrr.KeyTag(), sig0MethodFile)
 			if err != nil {
@@ -788,7 +799,9 @@ func (kdb *KeyDB) FindSig0TrustedKey(signer string, keyid uint16) (*Sig0Key, err
 // nothing to update here; the ZoneUpdater carries the inception into the row
 // it writes instead.
 func (kdb *KeyDB) RecordSig0Inception(signer string, keyid uint16, inception uint32) error {
-	const recordsql = `UPDATE Sig0TrustStore SET last_inception=? WHERE zonename=? AND keyid=?`
+	// MAX: the floor only ever moves forward, whatever order two writers
+	// reach the row in (see addkeysql in Sig0TrustMgmt).
+	const recordsql = `UPDATE Sig0TrustStore SET last_inception=MAX(last_inception, ?) WHERE zonename=? AND keyid=?`
 	if kdb == nil {
 		return fmt.Errorf("RecordSig0Inception: no keystore")
 	}
