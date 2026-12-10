@@ -261,7 +261,7 @@ func (zd *ZoneData) bootstrapSig0KeyWithParent(ctx context.Context, alg uint8, w
 		}
 	}
 
-	return zd.sendSig0BootstrapCeremony(ctx, sak, dsyncTarget.Addresses)
+	return zd.sendSig0BootstrapCeremony(ctx, sak, newUpdateReceiver(zd.KeyDB, Globals.Imr(), dsyncTarget))
 }
 
 // newKeyReplaceUpdate builds the UPDATE that makes key the child's only KEY
@@ -282,12 +282,12 @@ func newKeyReplaceUpdate(parent string, key *dns.KEY) *dns.Msg {
 }
 
 // sendSig0BootstrapCeremony sends the bootstrap ceremony for sak's first key
-// to the parent at addrs, and makes the key active once the parent has taken
-// it. A parent that does not answer NOERROR is an error (bootstrapOutcome),
+// to the parent's UPDATE Receiver rcv, and makes the key active once the
+// parent has taken it. A parent that does not answer NOERROR is an error (bootstrapOutcome),
 // with its rcode and EDE still in the UpdateResult. SendUpdate hands a
 // refusal back with a nil error, and the callers that read only the error
 // took a REFUSED for a success.
-func (zd *ZoneData) sendSig0BootstrapCeremony(ctx context.Context, sak *Sig0ActiveKeys, addrs []string) (string, UpdateResult, error) {
+func (zd *ZoneData) sendSig0BootstrapCeremony(ctx context.Context, sak *Sig0ActiveKeys, rcv *updateReceiver) (string, UpdateResult, error) {
 	pkc := sak.Keys[0]
 
 	// 3. Create the self-signed bootstrap ceremony "DEL <child> ANY KEY" +
@@ -305,7 +305,7 @@ func (zd *ZoneData) sendSig0BootstrapCeremony(ctx context.Context, sak *Sig0Acti
 	}
 
 	// 4. Send the message to the parent
-	rcode, ur, err := SendUpdate(ctx, msg, zd.GetParent(), addrs)
+	rcode, ur, err := sendChildUpdate(ctx, msg, zd.GetParent(), rcv)
 	if err != nil {
 		return fmt.Sprintf("zone %s: failed to send update message: %v", zd.ZoneName, err), ur, bootstrapOutcome(ur, err)
 	}
@@ -363,7 +363,7 @@ func (zd *ZoneData) sendSig0BootstrapCeremony(ctx context.Context, sak *Sig0Acti
 var rolloverLookupDSYNCTarget = func(ctx context.Context, zone string) (*DsyncTarget, error) {
 	return Globals.Imr().LookupDSYNCTarget(ctx, zone, dns.TypeANY, core.SchemeUpdate)
 }
-var rolloverSendUpdate = SendUpdate
+var rolloverSendUpdate = sendChildUpdate
 var rolloverReBootstrap = func(ctx context.Context, zd *ZoneData) error {
 	return zd.reBootstrapSig0KeyAfterBADKEY(ctx)
 }
@@ -379,14 +379,14 @@ var rolloverRetryDelay = delegationSyncInitialDelay
 // answer, so an earlier attempt may have been applied whatever the last
 // answer says. err is no answer at all after every attempt, or an UPDATE that
 // could not be signed.
-func (zd *ZoneData) sendRolloverUpdate(ctx context.Context, m *dns.Msg, sak *Sig0ActiveKeys, addrs []string) (rcode int, ur UpdateResult, unanswered bool, err error) {
+func (zd *ZoneData) sendRolloverUpdate(ctx context.Context, m *dns.Msg, sak *Sig0ActiveKeys, rcv *updateReceiver) (rcode int, ur UpdateResult, unanswered bool, err error) {
 	answered := false
 	err = retryWithBackoff(ctx, delegationSyncMaxRetries, rolloverRetryDelay, func(attempt int) (bool, error) {
 		sm, serr := signChildUpdate(m, zd.ZoneName, sak)
 		if serr != nil {
 			return true, serr
 		}
-		r, u, serr := rolloverSendUpdate(ctx, sm, zd.GetParent(), addrs)
+		r, u, serr := rolloverSendUpdate(ctx, sm, zd.GetParent(), rcv)
 		if serr != nil {
 			unanswered = true
 			lgHandler.Warn("RolloverSig0KeyWithParent: no answer from the parent, will retry",
@@ -492,7 +492,7 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 		return "", 0, 0, UpdateResult{}, fmt.Errorf("zone %s: failed to lookup DSYNC target: %v", zd.ZoneName, err)
 	}
 	lgHandler.Info("RolloverSig0KeyWithParent: DSYNC target found", "zone", zd.ZoneName)
-	addrs := dsyncTarget.Addresses
+	rcv := newUpdateReceiver(zd.KeyDB, Globals.Imr(), dsyncTarget)
 
 	sak, err := zd.KeyDB.GetSig0Keys(zd.ZoneName, Sig0StateActive)
 	if err != nil {
@@ -507,7 +507,7 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 	// 3. A roll an earlier call left unfinished is settled first: another
 	// roll on top of it would be signed with a key the parent may have
 	// dropped already.
-	msg, resumed, err := zd.resumeSig0Rollover(ctx, oldkey, addrs)
+	msg, resumed, err := zd.resumeSig0Rollover(ctx, oldkey, rcv)
 	if err != nil {
 		return "", oldkeyid, 0, UpdateResult{}, err
 	}
@@ -537,14 +537,14 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 	newkeyid := pkc.KeyRR.KeyTag()
 
 	if action == "add" {
-		return zd.rolloverAddOnly(ctx, sak, pkc, oldkeyid, addrs)
+		return zd.rolloverAddOnly(ctx, sak, pkc, oldkeyid, rcv)
 	}
 
 	// 5. The roll: one UPDATE, signed with the old key.
 	m := newKeyReplaceUpdate(zd.GetParent(), &pkc.KeyRR)
 	lgHandler.Info("RolloverSig0KeyWithParent: sending the roll, signed with the old key",
 		"zone", zd.ZoneName, "newKeyid", newkeyid, "signingKeyid", oldkeyid)
-	rcode, ur, unanswered, err := zd.sendRolloverUpdate(ctx, m, sak, addrs)
+	rcode, ur, unanswered, err := zd.sendRolloverUpdate(ctx, m, sak, rcv)
 	if err != nil {
 		if errors.Is(err, errChildUpdateSign) && !unanswered {
 			zd.discardRolloverKey(pkc)
@@ -562,14 +562,14 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 		return zd.finishSig0Rollover(ctx, pkc, oldkey, ur, "")
 
 	case dns.RcodeBadKey:
-		return zd.rolloverAfterBADKEY(ctx, pkc, oldkey, addrs, ur)
+		return zd.rolloverAfterBADKEY(ctx, pkc, oldkey, rcv, ur)
 	}
 
 	reason := edeSuffix(updateResultEDEText(ur))
 	if unanswered {
 		// An earlier attempt got no answer, and may have been applied: the
 		// refusal may be of the retry alone. The new key says which.
-		ks, kerr := zd.rolloverKeyState(ctx, pkc, addrs)
+		ks, kerr := zd.rolloverKeyState(ctx, pkc, rcv)
 		switch {
 		case kerr != nil:
 			return "", oldkeyid, newkeyid, ur, fmt.Errorf("zone %s: the roll to key %d was answered %s%s after an attempt that got no answer, "+
@@ -590,7 +590,7 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 
 // rolloverAddOnly sends an ADD of the new key pkc, signed with the old keys
 // in sak, and changes no key's state: action "add".
-func (zd *ZoneData) rolloverAddOnly(ctx context.Context, sak *Sig0ActiveKeys, pkc *PrivateKeyCache, oldkeyid uint16, addrs []string) (string, uint16, uint16, UpdateResult, error) {
+func (zd *ZoneData) rolloverAddOnly(ctx context.Context, sak *Sig0ActiveKeys, pkc *PrivateKeyCache, oldkeyid uint16, rcv *updateReceiver) (string, uint16, uint16, UpdateResult, error) {
 	newkeyid := pkc.KeyRR.KeyTag()
 	m, err := CreateUpdate(zd.GetParent(), []dns.RR{&pkc.KeyRR}, []dns.RR{})
 	if err != nil {
@@ -599,7 +599,7 @@ func (zd *ZoneData) rolloverAddOnly(ctx context.Context, sak *Sig0ActiveKeys, pk
 	}
 	lgHandler.Info("RolloverSig0KeyWithParent: signing addition of new key",
 		"zone", zd.ZoneName, "newKeyid", newkeyid, "signingKeyid", oldkeyid)
-	rcode, ur, unanswered, err := zd.sendRolloverUpdate(ctx, m, sak, addrs)
+	rcode, ur, unanswered, err := zd.sendRolloverUpdate(ctx, m, sak, rcv)
 	if err != nil {
 		if errors.Is(err, errChildUpdateSign) && !unanswered {
 			zd.discardRolloverKey(pkc)
@@ -620,10 +620,10 @@ func (zd *ZoneData) rolloverAddOnly(ctx context.Context, sak *Sig0ActiveKeys, pk
 		zd.ZoneName, newkeyid), oldkeyid, newkeyid, ur, nil
 }
 
-// rolloverKeyState asks the parent at addrs about key pkc with a null UPDATE
-// signed by pkc, with the rollover's retries.
-func (zd *ZoneData) rolloverKeyState(ctx context.Context, pkc *PrivateKeyCache, addrs []string) (*edns0.KeyStateOption, error) {
-	rcode, ur, _, err := zd.sendRolloverUpdate(ctx, newNullUpdate(zd.GetParent()), &Sig0ActiveKeys{Keys: []*PrivateKeyCache{pkc}}, addrs)
+// rolloverKeyState asks the parent's UPDATE Receiver rcv about key pkc with a
+// null UPDATE signed by pkc, with the rollover's retries.
+func (zd *ZoneData) rolloverKeyState(ctx context.Context, pkc *PrivateKeyCache, rcv *updateReceiver) (*edns0.KeyStateOption, error) {
+	rcode, ur, _, err := zd.sendRolloverUpdate(ctx, newNullUpdate(zd.GetParent()), &Sig0ActiveKeys{Keys: []*PrivateKeyCache{pkc}}, rcv)
 	if err != nil {
 		return nil, err
 	}
@@ -636,11 +636,11 @@ func (zd *ZoneData) rolloverKeyState(ctx context.Context, pkc *PrivateKeyCache, 
 // child should then switch to the new key, and re-bootstrap only if that key
 // is unknown as well" (§"Rolling the SIG(0) Key and Re-bootstrapping"). A null
 // UPDATE signed with the new key tells which.
-func (zd *ZoneData) rolloverAfterBADKEY(ctx context.Context, pkc, oldkey *PrivateKeyCache, addrs []string, ur UpdateResult) (string, uint16, uint16, UpdateResult, error) {
+func (zd *ZoneData) rolloverAfterBADKEY(ctx context.Context, pkc, oldkey *PrivateKeyCache, rcv *updateReceiver, ur UpdateResult) (string, uint16, uint16, UpdateResult, error) {
 	oldkeyid, newkeyid := oldkey.KeyRR.KeyTag(), pkc.KeyRR.KeyTag()
 	lgHandler.Warn("RolloverSig0KeyWithParent: the parent does not know the old key; asking it about the new one",
 		"zone", zd.ZoneName, "oldKeyid", oldkeyid, "newKeyid", newkeyid)
-	ks, err := zd.rolloverKeyState(ctx, pkc, addrs)
+	ks, err := zd.rolloverKeyState(ctx, pkc, rcv)
 	if err != nil {
 		return "", oldkeyid, newkeyid, ur, fmt.Errorf("zone %s: the parent answered BADKEY to the roll: it does not know key %d. "+
 			"Asking it about key %d failed: %v. Key %d is kept in state %s; the next roll-key asks again",
@@ -735,14 +735,14 @@ func (zd *ZoneData) pendingRolloverKeys() ([]*PrivateKeyCache, error) {
 // signed by it. A key the parent trusts finishes its roll, and resumed is its
 // key tag. A key the parent does not know was never applied, and is
 // discarded. Any other answer, or none, stops the new roll with an error.
-func (zd *ZoneData) resumeSig0Rollover(ctx context.Context, oldkey *PrivateKeyCache, addrs []string) (msg string, resumed uint16, err error) {
+func (zd *ZoneData) resumeSig0Rollover(ctx context.Context, oldkey *PrivateKeyCache, rcv *updateReceiver) (msg string, resumed uint16, err error) {
 	pending, err := zd.pendingRolloverKeys()
 	if err != nil {
 		return "", 0, fmt.Errorf("zone %s: looking for an unfinished SIG(0) roll: %v", zd.ZoneName, err)
 	}
 	for _, pkc := range pending {
 		keyid := pkc.KeyRR.KeyTag()
-		ks, kerr := zd.rolloverKeyState(ctx, pkc, addrs)
+		ks, kerr := zd.rolloverKeyState(ctx, pkc, rcv)
 		switch {
 		case kerr != nil:
 			return "", 0, fmt.Errorf("zone %s: an earlier roll to key %d got no answer, and asking the parent about key %d failed: %v. Not rolling again until the parent's answer is known",

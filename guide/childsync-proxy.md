@@ -21,9 +21,11 @@ proxy, seen from the other end of the delegation. The design is
   way to write into it: a TSIG key the primary's update policy accepts, or a
   provisioning system that reads a shared database.
 
-The agent is **not** in the parent's NS set and answers no ordinary query. The
-only query it answers is a child's KeyState inquiry, which is part of the
-UPDATE scheme.
+The agent is **not** in the parent's NS set and answers no query. It takes
+the children's NOTIFY, UPDATE and DSYNC API traffic, and nothing else. (A
+KeyState inquiry, the query option a child of draft -02 sent, is refused like
+any other query: under draft-ietf-dnsop-delegation-mgmt-via-ddns-03 a child
+asks with a null UPDATE.)
 
 ## Topology
 
@@ -39,7 +41,7 @@ UPDATE scheme.
           |  DSYNC API (HTTPS)                 +--------------------------+
           +--------------------------------->  |  tdns-agent              |
                                                |  secondary of example.   |
-             KeyState inquiry (KEY, SIG(0)) -> |  option: childsync-proxy |
+                                               |  option: childsync-proxy |
                                                +--------------------------+
                                                      ^
                           the parent zone's DSYNC RRset points HERE
@@ -62,7 +64,8 @@ UPDATE scheme.
 - For the UPDATE scheme, a delegation policy (`delegationpolicy:`) and the
   child SIG(0) keys in the agent's truststore, exactly as on tdns-auth. The
   receiver's own SIG(0) key is generated in the agent's keystore and
-  published at the parent primary by the proxy.
+  published at the parent primary by the proxy. Once the transferred zone
+  carries it, the agent signs every answer to a child's UPDATE with it.
 - For the API scheme, `childsync.api.listen`, a certificate, and credentials
   (`tdns-cli dsync-api credential ...`). The agent starts the DSYNC API
   listener on its own socket, as tdns-auth does.
@@ -206,7 +209,10 @@ checked against `updatepolicy.child`, the delegation policy and the coherence
 checks -- the parent's own code, unchanged -- and then **recorded** in the
 store. The child hears NOERROR: that means "accepted and recorded by the
 parent's delegation service", as it always has for the `db` and `zonefile`
-backends. The push engine then computes the difference between the store and
+backends. Every answer, NOERROR or not, is SIG(0)-signed by the receiver's
+key once the served zone carries its KEY at the UPDATE target
+(draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Mutual Authentication"), and
+a child that trusts that key acts on no other answer. The push engine then computes the difference between the store and
 the served zone for that child and pushes it. Several updates for one child
 collapse into one push.
 
@@ -419,7 +425,8 @@ discrepancy. The daemon and its other zones keep running.
 - Only the `mysql` driver ships. The dialect shim is where PostgreSQL would go.
 - `childsync.update.target` must be a name below the apex. The proxy mints
   no receiver KEY at the apex, so with the target there the UPDATE scheme is
-  advertised but cannot be signed; the log says so on every reconcile.
+  advertised and the receiver's answers cannot be signed; the log says so on
+  every reconcile.
 - `childsync` **without** `childsync-proxy` on an agent secondary publishes
   the advertisement into the agent's own copy, which the next transfer
   replaces. The zone gets a config warning and `tdns-cli agent config check`

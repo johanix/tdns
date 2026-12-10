@@ -76,4 +76,4 @@ require (
 	zgo.at/termtext v1.5.0 // indirect
 )
 
-replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6
+replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6.0.20261210064518-868eeca28b64

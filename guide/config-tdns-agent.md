@@ -66,9 +66,23 @@ parentsync:
 | `parentsync.schemes` | which transports to try: `notify`, `update`, `api`. **Empty means nothing is ever forwarded** |
 | `parentsync.update.keygen.algorithm` | algorithm for the SIG(0) keypair the agent signs UPDATEs with |
 | `parentsync.update.bootstrap.methods` | SIG(0) bootstrap methods this agent will let a parent use; intersected with the parent's advertisement; a parent advertising `manual` alone still gets the bootstrap UPDATE. Omitted means `[ at-apex, via-ns ]`; `at-ns`, the old name of `via-ns`, is refused |
-| `parentsync.update.allow-insecure` | act on a parent's SVCB bootstrap advertisement that is not DNSSEC-validated. **Lab only.** Never waives a *bogus* DNSSEC verdict |
+| `parentsync.update.allow-insecure` | act on a parent's SVCB bootstrap advertisement that is not DNSSEC-validated. **Lab only.** Never waives a *bogus* DNSSEC verdict. It does not touch the parent's answers to UPDATEs (below) |
 | `parentsync.update.report-channel` | agent domain of an RFC 9567 error-reporting agent. When set, every UPDATE to the parent carries a Report-Channel EDNS option naming it, covered by the SIG(0). Empty (the default) sends none |
 | `parentsync.api.*` | credentials for the HTTPS API scheme, one per parent |
+
+The agent authenticates the parent's answers to every UPDATE it sends, as a
+child on tdns-auth does (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+§"Mutual Authentication"; [special-features 1.5](special-features.md#after-the-bootstrap-null-updates)):
+when it trusts the parent UPDATE Receiver's key -- a DNSSEC-secure KEY RRset at
+the DSYNC UPDATE target, named by a secure DSYNC RRset, or a KEY the operator
+trusted with `truststore sig0 add --child <target>` and `trust` -- an answer
+not signed by that key counts as no answer and the UPDATE is retried. With no
+trusted key the answers are acted on unauthenticated. There is nothing to
+configure.
+
+As a parent (`childsync-proxy`) the agent signs its own answers to the
+children's UPDATEs with the receiver key the proxy publishes at the parent
+primary, once the served zone carries it.
 
 `via-ns` is in the omitted default but is filtered out for every zone this agent
 proxies for: it needs the child's KEY at `_sig0key.<child>._signal.<ns>`, and

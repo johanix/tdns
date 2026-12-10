@@ -277,6 +277,13 @@ childsync:
    update:
       types:      [ ANY ]
       port:       5354                      # MUST be a port the listeners: block listens on
+      # The UPDATE Receiver's name. A SIG(0) key for it is generated and its
+      # KEY published here, and the receiver signs every answer to a
+      # child's UPDATE with it, over the UPDATE it answers
+      # (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Mutual
+      # Authentication"; RFC 2931 §3.1). A child that trusts this key acts
+      # only on answers signed by it. An answer to a TSIG-signed UPDATE is
+      # TSIG-signed instead.
       target:     updates.{ZONENAME}
       addresses:  [ 127.0.0.1, '::1' ]
       keygen:
@@ -427,9 +434,19 @@ parentsync:
       # null UPDATEs, signed with that key (draft-ietf-dnsop-delegation-
       # mgmt-via-ddns-03 §"Rolling the SIG(0) Key and Re-bootstrapping").
       # The RCODE is the answer: NOERROR trusted, BADKEY unknown (the child
-      # bootstraps), REFUSED known and not yet trusted. Like the answer to
-      # every UPDATE, it is acted on by its RCODE; checking the receiver's
-      # SIG(0) on it (§"Mutual Authentication") is a later change.
+      # bootstraps), REFUSED known and not yet trusted.
+      #
+      # The parent's answers to every UPDATE this child sends are checked
+      # against the SIG(0) of the parent's UPDATE Receiver (§"Mutual
+      # Authentication"). The child trusts the receiver's key when the KEY
+      # RRset at the DSYNC UPDATE target and the DSYNC RRset that named it
+      # are both DNSSEC-secure, or when the operator has trusted the
+      # receiver's KEY in the truststore ("truststore sig0 add --child
+      # <target> --src <file>", then "trust"). With a trusted key, an answer
+      # that is unsigned or badly signed counts as no answer, and the UPDATE
+      # is retried; the KEY is fetched once more first, in case the receiver
+      # has rolled it. With no trusted key, answers are acted on
+      # unauthenticated. Nothing to configure.
       #
       # allow-insecure: the parent's SVCB bootstrap advertisement is
       # ignored (the child falls back to `methods` above) unless it is

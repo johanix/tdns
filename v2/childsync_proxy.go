@@ -263,7 +263,7 @@ func (zd *ZoneData) ReconcileChildSyncAdvertisement() ChildSyncProxyState {
 			" `zone childsync proxy-status` prints the nsupdate block", childSyncProxyWarningPrefix, len(actions))
 	case ChildSyncProxyForeignKey:
 		zd.SetError(DelegationSyncWarning, "%sa KEY this agent does not hold is published at %s; no competing key is minted,"+
-			" and the UPDATE scheme and KeyState answers cannot be signed until it is removed",
+			" and the UPDATE Receiver's answers cannot be signed until it is removed",
 			childSyncProxyWarningPrefix, DsyncUpdateTargetName(zd.ZoneName))
 	}
 	lg.Info("childsync-proxy: advertisement reconciled", "zone", zd.ZoneName, "state", st.State, "delta", st.Delta)

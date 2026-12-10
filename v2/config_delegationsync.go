@@ -196,20 +196,19 @@ type ParentSyncUpdateConf struct {
 		Methods []string `yaml:"methods" mapstructure:"methods"`
 	} `yaml:"bootstrap" mapstructure:"bootstrap"`
 
-	// AllowInsecure permits acting on parent-derived input that cannot be
-	// authenticated: a KeyState response that is unsigned or signed with a
-	// receiver KEY that is neither DNSSEC-validated (together with the DSYNC
-	// lookup that named it) nor manually trusted in the truststore, and an
-	// SVCB bootstrap advertisement discovered without DNSSEC validation. It
-	// is the draft's "subject to local policy" escape for an unsigned parent
-	// zone with no manually bootstrapped receiver key
-	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Authenticating
-	// Responses"), and mirrors ParentSyncApiConf.AllowInsecure: one switch,
-	// because the two inputs are the same protection seen from two sides.
+	// AllowInsecure permits acting on an SVCB bootstrap advertisement at the
+	// DSYNC UPDATE target that was discovered without DNSSEC validation (of
+	// the SVCB RRset, or of the DSYNC RRset that named the target). A bogus
+	// one is ignored regardless. It mirrors ParentSyncApiConf.AllowInsecure.
+	// A lab convenience. Never a production setting.
 	//
-	// It does NOT make a wrong signature acceptable: a response whose SIG(0)
-	// is present but fails to verify is rejected regardless. A lab
-	// convenience. Never a production setting.
+	// It has nothing to do with the UPDATE Receiver's answers to UPDATEs.
+	// Those are acted on unauthenticated when the child trusts no key of the
+	// receiver -- the draft's "subject to local policy", tdns's policy -- and
+	// held to the receiver's SIG(0) when it does
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Mutual
+	// Authentication", §"Authenticating Responses"; update_response_auth.go),
+	// whatever this says.
 	AllowInsecure bool `yaml:"allow-insecure" mapstructure:"allow-insecure"`
 
 	// ReportChannel is the agent domain of an RFC 9567 error-reporting

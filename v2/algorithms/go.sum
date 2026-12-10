@@ -2,8 +2,8 @@ github.com/cloudflare/circl v1.6.3 h1:9GPOhQGF9MCYUeXyMYlqTR6a5gTrgR/fBLXvUgtVcg
 github.com/cloudflare/circl v1.6.3/go.mod h1:2eXP6Qfat4O/Yhh8BznvKnJ+uzEoTQ6jVKJRn81BiS4=
 github.com/google/go-cmp v0.6.0 h1:ofyhxvXcZhMsU5ulbFiLKl/XBFqE1GSq7atu8tAmTRI=
 github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
-github.com/johanix/dns v1.1.72-johanix.6 h1:dYD2DfbdNgO+KHloI9uwYfRIL1nNMkAH04t4Mf5jFz0=
-github.com/johanix/dns v1.1.72-johanix.6/go.mod h1:hBcNfObhP6OL8tg/LRRiRxqToCk64JmTahUFw2q39GM=
+github.com/johanix/dns v1.1.72-johanix.6.0.20261210064518-868eeca28b64 h1:zNJfEzArh8FW1uuBhzap7drYqCPANwqAkNsN1uocavU=
+github.com/johanix/dns v1.1.72-johanix.6.0.20261210064518-868eeca28b64/go.mod h1:hBcNfObhP6OL8tg/LRRiRxqToCk64JmTahUFw2q39GM=
 github.com/johanix/dnssec-algorithms v0.0.0-20261111143226-7198849ded4b h1:njzW3wtjleAmqM5NZsLaqO5lj3Kv0GJGr5s/aRkAutU=
 github.com/johanix/dnssec-algorithms v0.0.0-20261111143226-7198849ded4b/go.mod h1:KU9Lp1GlvybBzmVwkg7j96PkauYu6/PPAGSQanNHMe4=
 golang.org/x/crypto v0.52.0 h1:RMs7fP2rXdep0CftQlK8Uf+kibLm7qkCcradZWYz988=

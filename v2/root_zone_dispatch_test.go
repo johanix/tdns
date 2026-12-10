@@ -1,7 +1,7 @@
 /*
  * Copyright (c) 2026 Johan Stenstam, johani@johani.org
  *
- * A hosted root is a zone like any other: the query, UPDATE, KeyState and
+ * A hosted root is a zone like any other: the query, UPDATE and
  * NOTIFY(CDS/CSYNC) paths find it for names below it, as they find any other
  * hosted parent. FindZone never returned the root for a name below it, so a
  * root-only server REFUSED every query under the root, a TLD's DS included.
@@ -130,12 +130,11 @@ func TestNotifyCDSForATLDFindsTheHostedRoot(t *testing.T) {
 	}
 }
 
-// A KeyState inquiry for a TLD is answered by its childsync parent, the root.
-// The option is only ever sent SIG(0)-signed by the parent's UPDATE Receiver
-// key (fail closed), so the root is given one: without it the inquiry is
-// processed and the answer still omitted, which a test cannot tell from the
-// inquiry never reaching the root.
-func TestKeyStateInquiryForATLDReachesTheRoot(t *testing.T) {
+// A KeyState inquiry for a TLD is answered by the root, its childsync
+// parent, as the KEY query it is: the option is not answered
+// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03), so the answer is the
+// root's referral, with no KeyState option, even with an UPDATE Receiver key.
+func TestKeyStateInquiryForATLDGetsTheRootsAnswer(t *testing.T) {
 	authApp(t)
 	zd := testSnapshotZone(t, ".", rootDispatchZone)
 	zd.Options = map[ZoneOption]bool{OptChildSync: true}
@@ -146,14 +145,11 @@ func TestKeyStateInquiryForATLDReachesTheRoot(t *testing.T) {
 	}, ParentSyncConf{}); err != nil {
 		t.Fatal(err)
 	}
-	genSig0Key(t, Conf.Internal.KeyDB, DsyncUpdateTargetName("."))
+	genProxySig0Key(t, Conf.Internal.KeyDB, DsyncUpdateTargetName("."))
 
 	resp := askKeyState(t, "tld.", 4242)
-	opt := resp.IsEdns0()
-	if opt == nil {
-		t.Fatal("no OPT in the response: the KeyState inquiry was not processed")
-	}
-	if ks, found := edns0.ExtractKeyStateOption(opt); !found || ks.KeyID != 4242 {
-		t.Errorf("KeyState option %+v (found=%v), want an answer for key 4242 from the root", ks, found)
+	wantNoKeyStateAnswer(t, "root", resp, ask(t, "tld.", dns.TypeKEY))
+	if resp.Rcode != dns.RcodeSuccess {
+		t.Errorf("the root answered %s, want its NOERROR referral", dns.RcodeToString[resp.Rcode])
 	}
 }

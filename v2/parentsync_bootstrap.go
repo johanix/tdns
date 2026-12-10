@@ -570,7 +570,9 @@ func (conf *Config) bootstrapFromPoll(ctx context.Context, p parentKeyStatePoll,
 	return false, true, nil
 }
 
-// UpdateParentState persists the parent's KeyState response in the local keystore.
+// UpdateParentState persists what the parent's answer to a null UPDATE said
+// about the key (as a KeyState code, keyStateFromNullUpdate) in the local
+// keystore.
 func UpdateParentState(kdb *KeyDB, keyName string, keyid uint16, parentState uint8) {
 	tx, err := kdb.Begin("UpdateParentState")
 	if err != nil {

@@ -1,6 +1,7 @@
 package tdns
 
 import (
+	"encoding/base64"
 	"errors"
 	"strconv"
 	"strings"
@@ -8,6 +9,17 @@ import (
 
 	"github.com/miekg/dns"
 )
+
+// validChildKeyRR returns a well-formed KEY RR string (ED25519) suitable for a
+// structurally-valid child key in the truststore.
+func validChildKeyRR(t *testing.T) string {
+	t.Helper()
+	rr, err := dns.NewRR("child.example. 3600 IN KEY 256 3 15 " + base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatalf("build KEY RR: %v", err)
+	}
+	return rr.String()
+}
 
 // TestBootstrapCeremony pins the recognition of the self-signed key-bootstrap
 // ceremony: exactly one ADD (class INET) KEY, optionally with a single

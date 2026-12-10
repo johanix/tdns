@@ -164,6 +164,9 @@ childsync:
    update:
       types:		[ ANY ]
       port:		5354				# MUST be a port the listeners: block listens on
+      # The UPDATE Receiver's name. Its SIG(0) KEY is published here (by
+      # the parent primary, for a childsync-proxy), and every answer to a
+      # child's UPDATE is signed with it; see the tdns-auth sample.
       target:	updates.{ZONENAME}
       addresses:	[ 127.0.0.1, '::1' ]
       keygen:
@@ -214,6 +217,9 @@ parentsync:
       # Unsigned-parent test setups need `unsigned` in `methods` above as
       # well, or the honoured advertisement refuses the bootstrap. See the
       # tdns-auth sample for the full description. Lab convenience only.
+      # It does not touch the parent's answers to UPDATEs: those are held
+      # to the parent receiver's SIG(0) when the child trusts its key, and
+      # acted on unauthenticated when it does not.
       allow-insecure: false
       # Agent domain of an RFC 9567 error-reporting agent. When set, every
       # UPDATE to the parent (bootstrap, delegation sync, null UPDATE, key

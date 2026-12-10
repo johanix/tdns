@@ -100,10 +100,11 @@ const (
 	EDEZoneUpdateApplyTimeout // authorized, but the server stopped waiting for the apply to finish
 
 	// The other two bootstrap states of draft-ietf-dnsop-delegation-mgmt-via-
-	// ddns-02 §"Communication in Case of Errors" (D-8), alongside
+	// ddns-03 §"Interpretation of the Response", alongside
 	// EDESig0KeyKnownButNotTrusted above. All three ride on RCODE REFUSED for
-	// an UPDATE signed by a key the receiver knows but does not trust; they
-	// mirror KeyState codes 9, 8 and 10 respectively. Private codepoints until
+	// an UPDATE signed by a key the receiver knows but does not trust, a null
+	// UPDATE's included, and the child reads them as the KeyState codes 9, 8
+	// and 10 respectively (keyStateFromNullUpdate). Private codepoints until
 	// IANA assigns (plan Phase 3).
 	EDESig0KeyValidationFailed     // "SIG(0) key is known, but validation failed": waiting will not help
 	EDESig0ManualBootstrapRequired // "Automatic bootstrap of SIG(0) keys not supported; manual bootstrap required"

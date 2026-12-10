@@ -149,9 +149,10 @@ records appear on initial zone load without operator action
 beyond enabling the zone option.
 
 The parent also runs a SIG(0) key preparation step
-(`ParentSig0KeyPrep`) so that the UPDATE receiver always
-has an active keypair available for replies that need to
-be signed (KeyState responses, for example).
+(`ParentSig0KeyPrep`): it generates a keypair for the UPDATE
+receiver's name (the `update.target`) if there is none, and
+publishes its KEY there. The receiver signs its answers to
+the children's UPDATEs with it (1.2).
 
 
 ### 1.2 Parent: the UPDATE receiver
@@ -238,6 +239,26 @@ sets it is told so at load.
 A verified UPDATE for a delegated child zone becomes a
 `CHILD-UPDATE` request (zone_updater.go) that is handed to
 the parent's `DelegationBackend` (see 1.4).
+
+**The receiver signs its answers**
+(draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Mutual
+Authentication"). When the receiver's KEY is published at
+its name, every answer to a delegation-management UPDATE
+(a child's delegation or DS change, its KEY bootstrap or
+roll, and its null UPDATE) carries a SIG(0) by that key,
+signer name = the receiver's name, whatever the RCODE. The
+signature covers the UPDATE it answers as well as the
+answer (RFC 2931 §3.1), so a signed answer to one UPDATE
+cannot be replayed as the answer to another. An answer
+given before the UPDATE is classified (a frozen zone, a
+prerequisite) is signed too. An update of the zone's own
+data is not part of the mechanism and its answer is not
+signed; neither is the answer to an UPDATE that carries a
+TSIG, which gets a TSIG instead (a message has room for
+one of the two). A receiver whose KEY is not published
+signs nothing. For a receiver name in a zone this server
+does not serve, publication cannot be seen, and an active
+key for the name is taken as published.
 
 
 ### 1.3 Parent: the generalized-NOTIFY scanner
@@ -555,8 +576,29 @@ signed afresh for each attempt, waits at most 5 s for an
 answer, and is tried at most 5 times. FORMERR is not
 retried; SERVFAIL and BADTIME are.
 
+**The child authenticates the answers** to every UPDATE it
+sends (§"Mutual Authentication"). It trusts the receiver's
+key when the KEY RRset at the DSYNC UPDATE target and the
+DSYNC RRset that named the target are both DNSSEC-secure,
+or when its operator has trusted the receiver's KEY in the
+truststore (`truststore sig0 add --child <target> --src
+<file>`, then `truststore sig0 trust`). With a trusted key,
+an answer that is unsigned, signed by another key, or not
+signed over this UPDATE is **disregarded**: it counts as no
+answer, and the UPDATE is retried as for a timeout. Before
+it disregards one, the child fetches the KEY RRset once
+more past its resolver's cache and checks again, so a
+receiver that has rolled its key is not cut off. With no
+trusted key (an unsigned parent, no KEY published, a KEY
+lookup that fails) the child acts on the answer
+unauthenticated, as local policy allows
+(§"Authenticating Responses"). A **bogus** DNSSEC verdict on
+the DSYNC or the KEY is not unsigned: the answer is
+disregarded unless the fresh lookup settles it.
+`parentsync.update.allow-insecure` plays no part here.
+
 `tdns-cli zone parentsync inquire` sends one null UPDATE
-and prints the answer. `roll-key` sends the new key in one
+and prints the answer, and whether it was authenticated. `roll-key` sends the new key in one
 UPDATE that deletes the old one, signed with the old key.
 If the answer is lost and the retry gets BADKEY, a null
 UPDATE signed with the new key tells whether the parent

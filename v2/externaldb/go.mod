@@ -11,7 +11,7 @@ replace (
 	github.com/johanix/tdns/v2/imr => ../imr
 )
 
-replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6
+replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6.0.20261210064518-868eeca28b64
 
 require (
 	github.com/go-sql-driver/mysql v1.9.3
