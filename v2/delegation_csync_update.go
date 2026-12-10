@@ -17,10 +17,11 @@ import (
 
 // The RFC 7477 rules applied to an ASSERTED change (D-3b, step 2).
 //
-// draft-ietf-dnsop-delegation-mgmt-via-ddns-02 §"Processing the UPDATE": a
-// delegation change that arrives by DNS UPDATE (or the DSYNC API) is subjected
-// to the same correctness tests a CSYNC scanner would have run, so the parent
-// applies one policy however the change arrives. For DS that is
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Processing the UPDATE in
+// the UPDATE Receiver" (check 7, "Acceptance checks"): a delegation change
+// that arrives by DNS UPDATE (or the DSYNC API) is subjected to the same
+// correctness tests a CSYNC scanner would have run, so the parent applies one
+// policy however the change arrives. For DS that is
 // CheckDelegationCoherence (delegation_coherence.go). This is the NS/glue
 // half, built on the rules the scanner uses (delegation_csync.go).
 //

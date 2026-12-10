@@ -39,16 +39,14 @@ func (zd *ZoneData) sendDelegationUpdate(ctx context.Context, kdb *KeyDB,
 		return "", 0, UpdateResult{}, err
 	}
 
-	smsg, err := zd.signDelegationUpdate(kdb, m)
-	if err != nil {
-		return "", 0, UpdateResult{}, err
-	}
-
-	lgDns.Info("SendDelegationUpdate: sending the signed update",
+	// Signed per attempt by sendUpdateAttempts, not once here: a retry
+	// carries its own signature, with a later inception
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Sending the UPDATE").
+	lgDns.Info("SendDelegationUpdate: sending the update",
 		"zone", zd.ZoneName, "target", target.Name, "addresses", target.Addresses, "port", target.Port,
 		"mode", mode, "update", strings.Join(ZoneUpdateActionsSummary(m.Ns), "; "))
 
-	rcode, ur, err := zd.sendUpdateAttempts(ctx, smsg, parent, target.Addresses, attempts, initialDelay)
+	rcode, ur, err := zd.sendUpdateAttempts(ctx, kdb, m, parent, target.Addresses, attempts, initialDelay)
 	if err != nil {
 		return "", 0, ur, err
 	}
@@ -59,24 +57,23 @@ func (zd *ZoneData) sendDelegationUpdate(ctx context.Context, kdb *KeyDB,
 }
 
 // signDelegationUpdate signs an UPDATE for the parent with the zone's active
-// SIG(0) key: the one signing step for every UPDATE the child sends, the
-// delegation sync's and the DS delivery's alike.
+// SIG(0) key: the one signing step for every delegation UPDATE the child
+// sends, the delegation sync's and the DS delivery's alike. The key is read
+// at each call, so a retry after a recovery that changed the key signs with
+// the new one. m is not changed (signChildUpdate). Every error is
+// errChildUpdateSign.
 func (zd *ZoneData) signDelegationUpdate(kdb *KeyDB, m *dns.Msg) (*dns.Msg, error) {
+	if kdb == nil {
+		return nil, fmt.Errorf("%w: no keystore for %s", errChildUpdateSign, zd.ZoneName)
+	}
 	sak, err := kdb.GetSig0Keys(zd.ZoneName, Sig0StateActive)
 	if err != nil {
-		return nil, fmt.Errorf("keystore lookup for %s: %w", zd.ZoneName, err)
+		return nil, fmt.Errorf("%w: keystore lookup for %s: %v", errChildUpdateSign, zd.ZoneName, err)
 	}
 	if sak == nil || len(sak.Keys) == 0 {
-		return nil, fmt.Errorf("no active SIG(0) key for %s", zd.ZoneName)
+		return nil, fmt.Errorf("%w: no active SIG(0) key for %s", errChildUpdateSign, zd.ZoneName)
 	}
-	smsg, err := SignMsg(*m, zd.ZoneName, sak)
-	if err != nil {
-		return nil, err
-	}
-	if smsg == nil {
-		return nil, fmt.Errorf("signing UPDATE for %s produced no message and no error", zd.ZoneName)
-	}
-	return smsg, nil
+	return signChildUpdate(m, zd.ZoneName, sak)
 }
 
 // BuildChildWholeDSUpdate builds a DNS UPDATE for the parent zone that

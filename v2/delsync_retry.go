@@ -11,10 +11,11 @@ import (
 	"github.com/miekg/dns"
 )
 
-// Delegation-sync retry schedule, per draft-ietf-dnsop-delegation-mgmt-via-ddns-02
-// §"No response to a DNS UPDATE": wait at least 5s before treating a missing
-// response as a timeout, double the interval each time, and give up after no
-// more than 5 attempts.
+// Delegation-sync retry schedule, per draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Interpretation of the Response": wait at least 5s before treating a
+// missing response as a timeout (updateResponseTimeout), double the interval
+// each time, and give up after no more than 5 retries. Five attempts in all,
+// which is within that.
 const (
 	delegationSyncMaxRetries   = 5
 	delegationSyncInitialDelay = 5 * time.Second
@@ -69,17 +70,32 @@ func retryWithBackoff(ctx context.Context, maxRetries int, initialDelay time.Dur
 }
 
 // sendUpdateWithRetry is the transport-independent core of SendUpdateWithRetry.
-// send performs one UPDATE send; reBootstrap performs the bounded BADKEY
-// recovery. Both are injected so the retry/backoff and re-bootstrap-bound logic
-// can be unit-tested without real DNS.
+// send performs one UPDATE attempt, signing it anew; reBootstrap performs the
+// bounded BADKEY recovery. Both are injected so the retry/backoff and
+// re-bootstrap-bound logic can be unit-tested without real DNS.
 //
-// RCODE handling (draft-ietf-dnsop-delegation-mgmt-via-ddns-02):
+// The RCODE alone decides (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Interpretation of the Response"). An EDE that came with the answer is the
+// parent's reason: it is logged and goes into the error the caller reports,
+// and it changes nothing here (RFC 8914 §6).
 //   - NOERROR  -> done.
-//   - REFUSED  -> bounded retry (a single REFUSED is not a stop signal).
+//   - FORMERR  -> hard error: the UPDATE does not meet the draft's
+//     requirements, and the same message would only be refused again.
+//   - REFUSED  -> bounded retry. A single REFUSED is not a stop signal; the
+//     receiver refuses for transient reasons too (a rate limit, a key still
+//     being verified). The caller's own schedule retries after this bound
+//     runs out.
 //   - SERVFAIL -> bounded retry (transient parent-side failure).
+//   - BADTIME  -> bounded retry: the parent does not accept the signature's
+//     times, most likely clock skew. Logged as such. Every attempt is
+//     signed anew, so a retry never repeats the rejected signature.
 //   - BADKEY   -> re-bootstrap the child's key with the parent AT MOST ONCE,
 //     then retry. A BADKEY that recurs after re-bootstrap is a hard error.
+//   - no answer -> bounded retry.
 //   - other    -> hard error.
+//
+// A send that could not sign the UPDATE (errChildUpdateSign) is a hard error:
+// no retry signs it any better.
 //
 // The re-bootstrap is bounded to one attempt per call and reBootstrap must not
 // itself route back through this function, so there is no BADKEY -> re-bootstrap
@@ -95,56 +111,40 @@ func sendUpdateWithRetry(ctx context.Context, maxRetries int, initialDelay time.
 		rcode, ur, serr := send()
 		lastRcode, lastUR = rcode, ur
 		if serr != nil {
+			if errors.Is(serr, errChildUpdateSign) {
+				lgDns.Error("sendUpdateWithRetry: the UPDATE could not be signed", "attempt", attempt, "err", serr)
+				return true, serr
+			}
 			// Transport error / no response — retry per the backoff.
 			lgDns.Warn("sendUpdateWithRetry: send failed, will retry", "attempt", attempt, "err", serr)
 			return false, serr
 		}
+		reason := edeSuffix(updateResultEDEText(ur))
 		switch rcode {
 		case dns.RcodeSuccess:
 			return true, nil
+		case dns.RcodeFormatError:
+			lgDns.Error("sendUpdateWithRetry: parent answered FORMERR; not sending the UPDATE again",
+				"attempt", attempt, "ede", ur.EDECode, "edeMsg", ur.EDEMessage)
+			return true, fmt.Errorf("parent answered FORMERR to the delegation UPDATE: it does not meet the draft's requirements%s", reason)
 		case dns.RcodeRefused:
-			// ddns-02 §"Communication in Case of Errors": a REFUSED for a known
-			// key carries one of three bootstrap-state EDEs, and they mean
-			// different things to a retry loop. KEY-KNOWN-NOT-TRUSTED:
-			// bootstrap is in progress, waiting may help, bounded retry.
-			// KEY-VALIDATION-FAILED and MANUAL-BOOTSTRAP-REQUIRED:
-			// waiting will not help, terminal, and the reason is actionable.
-			// Without this the child saw only "REFUSED" five times over.
-			if ur.EDEFound {
-				switch ur.EDECode {
-				case edns0.EDESig0KeyValidationFailed:
-					return true, fmt.Errorf("parent REFUSED the delegation UPDATE: the parent's validation of our SIG(0) key FAILED (EDE %d: %s); fix the KEY's publication and re-bootstrap",
-						ur.EDECode, ur.EDEMessage)
-				case edns0.EDESig0ManualBootstrapRequired:
-					return true, fmt.Errorf("parent REFUSED the delegation UPDATE: the parent requires manual SIG(0) bootstrap (EDE %d: %s); complete it and retry",
-						ur.EDECode, ur.EDEMessage)
-				case edns0.EDESig0ReBootstrapTooSoon:
-					// Terminal for this loop: the parent's cooldown
-					// (childKeyReBootstrapCooldown, five minutes) outlasts
-					// every retry here (five attempts from five seconds), so
-					// they would all be refused. The text says when to try
-					// again, and the caller's own schedule starts above it.
-					return true, fmt.Errorf("parent REFUSED the delegation UPDATE: the parent's last verification of our SIG(0) key ended too recently (EDE %d: %s); try again after its cooldown",
-						ur.EDECode, ur.EDEMessage)
-				}
-			}
 			lgDns.Warn("sendUpdateWithRetry: parent REFUSED, bounded retry", "attempt", attempt, "ede", ur.EDECode, "edeMsg", ur.EDEMessage)
 			// The EDE is the parent's reason. This error is what the caller
 			// finally reports, so without it a refusal logged only its code
 			// on the retry lines and nothing at all on the outcome.
-			if ur.EDEFound {
-				return false, fmt.Errorf("parent REFUSED the delegation UPDATE (EDE %d: %s)", ur.EDECode, ur.EDEMessage)
-			}
-			return false, fmt.Errorf("parent REFUSED the delegation UPDATE")
+			return false, fmt.Errorf("parent REFUSED the delegation UPDATE%s", reason)
 		case dns.RcodeServerFailure:
 			// Transient by definition: the parent failed to process a request
-			// it did not reject. The draft names BADKEY and REFUSED explicitly
-			// and is silent here, but treating SERVFAIL as terminal gives up
-			// after one attempt on exactly the failure a retry exists for --
-			// and it is indistinguishable, to the child, from the no-response
-			// case the draft does say to retry.
+			// it did not reject. The draft is silent here, but treating
+			// SERVFAIL as terminal gives up after one attempt on exactly the
+			// failure a retry exists for -- and it is indistinguishable, to
+			// the child, from the no-response case the draft does say to retry.
 			lgDns.Warn("sendUpdateWithRetry: parent SERVFAIL, bounded retry", "attempt", attempt)
-			return false, fmt.Errorf("parent returned SERVFAIL for the delegation UPDATE")
+			return false, fmt.Errorf("parent returned SERVFAIL for the delegation UPDATE%s", reason)
+		case dns.RcodeBadTime:
+			lgDns.Warn("sendUpdateWithRetry: parent answered BADTIME: it does not accept the signature's times, most likely clock skew; check this host's clock. The next attempt is signed anew",
+				"attempt", attempt)
+			return false, fmt.Errorf("parent answered BADTIME to the delegation UPDATE: check this host's clock%s", reason)
 		case dns.RcodeBadKey:
 			if reBootstrapped {
 				return true, fmt.Errorf("delegation UPDATE still BADKEY after re-bootstrap")
@@ -154,22 +154,15 @@ func sendUpdateWithRetry(ctx context.Context, maxRetries int, initialDelay time.
 			}
 			lgDns.Warn("sendUpdateWithRetry: BADKEY, re-bootstrapping SIG(0) key once")
 			if berr := reBootstrap(); berr != nil {
-				if errors.Is(berr, errBootstrapManual) {
-					// Terminal, and the reason is actionable: the UPDATE
-					// cannot proceed until the operator completes the
-					// parent's manual bootstrap.
-					return true, fmt.Errorf("delegation UPDATE got BADKEY and the parent requires manual SIG(0) bootstrap; complete it and retry: %w", berr)
-				}
 				if errors.Is(berr, errBootstrapAdvertisementLookup) || errors.Is(berr, errBootstrapDeferredToPoll) ||
 					errors.Is(berr, errBootstrapKeyNotServed) || errors.Is(berr, errBootstrapTransient) {
 					// The re-bootstrap never ran, or the parent's answer to it
 					// is not final: advertisement lookup failed, a key-state
 					// poll for this key is about to send it, the zone's
 					// nameservers do not all serve it yet, or the ceremony
-					// went unanswered, got SERVFAIL, or found the parent still
-					// verifying the key (KEY-KNOWN-NOT-TRUSTED). Leave the one re-bootstrap
-					// unspent and let the next attempt try again, within the
-					// same bound.
+					// went unanswered, got SERVFAIL or BADTIME. Leave the one
+					// re-bootstrap unspent and let the next attempt try again,
+					// within the same bound.
 					lgDns.Warn("sendUpdateWithRetry: re-bootstrap deferred", "attempt", attempt, "err", berr)
 					return false, fmt.Errorf("re-bootstrap after BADKEY deferred: %w", berr)
 				}
@@ -178,27 +171,37 @@ func sendUpdateWithRetry(ctx context.Context, maxRetries int, initialDelay time.
 			reBootstrapped = true
 			return false, fmt.Errorf("re-bootstrapped after BADKEY, retrying UPDATE")
 		default:
-			return true, fmt.Errorf("parent returned rcode %s", dns.RcodeToString[rcode])
+			return true, fmt.Errorf("parent returned rcode %s%s", rcodeName(rcode), reason)
 		}
 	})
 	return lastRcode, lastUR, err
 }
 
 // SendUpdateWithRetry sends a delegation-sync DNS UPDATE with the retry/backoff
-// and RCODE handling of draft-ietf-dnsop-delegation-mgmt-via-ddns-02. It is for
+// and RCODE handling of draft-ietf-dnsop-delegation-mgmt-via-ddns-03. It is for
 // the delegation-DATA senders only; the shared SendUpdate keeps single-shot
 // semantics for its other callers (KSK DS push, CLI, etc.).
+//
+// msg is the UPDATE unsigned: each attempt signs it anew with the zone's
+// active SIG(0) key (signChildUpdate), so that a retry carries a signature
+// with a later inception, and so that a retry after a BADKEY recovery that
+// changed the key is signed with the new one. A SIG(0) that msg carries is
+// dropped.
 func (zd *ZoneData) SendUpdateWithRetry(ctx context.Context, msg *dns.Msg, parent string, addrs []string) (int, UpdateResult, error) {
-	return zd.sendUpdateAttempts(ctx, msg, parent, addrs, delegationSyncMaxRetries, delegationSyncInitialDelay)
+	return zd.sendUpdateAttempts(ctx, zd.KeyDB, msg, parent, addrs, delegationSyncMaxRetries, delegationSyncInitialDelay)
 }
 
-// sendUpdateAttempts is SendUpdateWithRetry with the budget chosen by the
-// caller.
-func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, msg *dns.Msg, parent string, addrs []string,
+// sendUpdateAttempts is SendUpdateWithRetry with the keystore and the budget
+// chosen by the caller.
+func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, kdb *KeyDB, msg *dns.Msg, parent string, addrs []string,
 	attempts int, initialDelay time.Duration) (int, UpdateResult, error) {
 	return sendUpdateWithRetry(ctx, attempts, initialDelay,
 		func() (int, UpdateResult, error) {
-			return SendUpdate(ctx, msg, parent, addrs)
+			smsg, err := zd.signDelegationUpdate(kdb, msg)
+			if err != nil {
+				return 0, UpdateResult{}, err
+			}
+			return SendUpdate(ctx, smsg, parent, addrs)
 		},
 		func() error {
 			// The caller's context, not a fresh Background one: a re-bootstrap
@@ -233,7 +236,18 @@ type sig0KeyLook func(zone string, keyid uint16) func(context.Context) (keyServe
 // key after a BADKEY (#944). It never generates a key. It uploads only once
 // the zone's nameservers serve the key (#917), and leaves the upload to a
 // key-state poll that is about to send it.
+//
+// A roll whose answer was lost comes first (settlePendingRolloverAfterBADKEY):
+// the parent may have applied it, and then the BADKEY is for a key it has
+// retired, which must not be sent to it again
+// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Rolling the SIG(0) Key and
+// Re-bootstrapping"). Such a roll is finished here instead, and the retry is
+// signed with the new key.
 func (zd *ZoneData) reBootstrapSig0KeyAfterBADKEY(ctx context.Context) error {
+	settled, err := zd.settlePendingRolloverAfterBADKEY(ctx, zd.nullUpdateKeyState)
+	if err != nil || settled {
+		return err
+	}
 	return zd.reBootstrapSig0KeyAfterBADKEYWith(ctx,
 		func(zone string, keyid uint16) func(context.Context) (keyServedState, string) {
 			return sig0KeyServed(zd.KeyDB, Globals.Imr(), zone, keyid)
@@ -244,6 +258,80 @@ func (zd *ZoneData) reBootstrapSig0KeyAfterBADKEY(ctx context.Context) error {
 			_, _, berr := zd.bootstrapSig0KeyWithParent(ctx, 0, zd.zoneChildBootstrapMethods(), false)
 			return berr
 		})
+}
+
+// nullUpdateKeyState asks the zone's parent about key pkc with one null UPDATE
+// signed by pkc.
+func (zd *ZoneData) nullUpdateKeyState(ctx context.Context, pkc *PrivateKeyCache) (*edns0.KeyStateOption, error) {
+	parent, target, err := nullUpdateTarget(ctx, Globals.Imr(), zd.ZoneName)
+	if err != nil {
+		return nil, err
+	}
+	rcode, ur, err := sendNullUpdate(ctx, zd.ZoneName, pkc, parent, target.Addresses)
+	if err != nil {
+		return nil, err
+	}
+	return keyStateFromNullUpdate(pkc.KeyRR.KeyTag(), rcode, ur)
+}
+
+// settlePendingRolloverAfterBADKEY looks, after a BADKEY for the zone's active
+// key, for a roll whose answer was lost (pendingRolloverKeys), and asks the
+// parent about each pending key, newest first. settled: the parent trusts one,
+// so it had applied that roll; the roll is finished here, the key active and
+// the old one retired, and the UPDATE's retry signs with it. Not settled, nil
+// error: no pending key explains the BADKEY (none, or the parent knows none of
+// them), and the caller re-uploads the active key. An error: an answer that
+// cannot be acted on yet (errBootstrapTransient, the retry asks again), or a
+// parent that holds a pending key without trusting it, which leaves the roll
+// to an operator.
+func (zd *ZoneData) settlePendingRolloverAfterBADKEY(ctx context.Context,
+	ask func(context.Context, *PrivateKeyCache) (*edns0.KeyStateOption, error)) (settled bool, err error) {
+	if zd == nil || zd.KeyDB == nil {
+		return false, nil
+	}
+	pending, err := zd.pendingRolloverKeys()
+	if err != nil {
+		return false, fmt.Errorf("%w: looking for an unfinished SIG(0) roll: %v", errBootstrapTransient, err)
+	}
+	if len(pending) == 0 {
+		return false, nil
+	}
+	release, err := zd.KeyDB.beginSig0Rollover(zd.ZoneName)
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", errBootstrapTransient, err)
+	}
+	defer release()
+	sak, err := zd.KeyDB.GetSig0Keys(zd.ZoneName, Sig0StateActive)
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", errBootstrapTransient, err)
+	}
+	if sak == nil || len(sak.Keys) == 0 {
+		return false, fmt.Errorf("%w for zone %q", errBootstrapNoActiveKey, zd.ZoneName)
+	}
+	oldkey := sak.Keys[0]
+	for _, pkc := range pending {
+		keyid := pkc.KeyRR.KeyTag()
+		ks, kerr := ask(ctx, pkc)
+		if kerr != nil {
+			return false, fmt.Errorf("%w: asking the parent about key %d of an unfinished roll: %v", errBootstrapTransient, keyid, kerr)
+		}
+		switch ks.KeyState {
+		case edns0.KeyStateTrusted:
+			if _, _, _, _, ferr := zd.finishSig0Rollover(ctx, pkc, oldkey, UpdateResult{}, ""); ferr != nil {
+				return false, ferr
+			}
+			lgDns.Warn("BADKEY: the parent had applied an earlier SIG(0) roll whose answer was lost; finished it here, and the retry signs with the new key",
+				"zone", zd.ZoneName, "oldKeyid", oldkey.KeyRR.KeyTag(), "newKeyid", keyid)
+			return true, nil
+		case edns0.KeyStateUnknown:
+			continue
+		default:
+			return false, fmt.Errorf("the parent does not know the zone's active SIG(0) key %d and holds key %d of an unfinished roll without trusting it%s; "+
+				"not bootstrapping key %d over it. Run roll-key to settle the roll",
+				oldkey.KeyRR.KeyTag(), keyid, edeSuffix(ks.ExtraText), oldkey.KeyRR.KeyTag())
+		}
+	}
+	return false, nil
 }
 
 // reBootstrapSig0KeyAfterBADKEYWith is reBootstrapSig0KeyAfterBADKEY with the
@@ -268,9 +356,9 @@ func (zd *ZoneData) reBootstrapSig0KeyAfterBADKEYWith(ctx context.Context, serve
 		if st, ok := v.(*childKeyPoll); !ok || !st.bootstrapped.Load() {
 			return fmt.Errorf("%w for %s key %d", errBootstrapDeferredToPoll, zd.ZoneName, keyid)
 		}
-		// That poll has sent the key and only polls now: a parent that does
-		// not know the key, which is what BADKEY says, is polled again by it,
-		// not sent the key again. So the upload is ours.
+		// That poll has sent the key, and sends it again only when its round
+		// is over, minutes away, while this UPDATE waits now. So the upload
+		// is ours.
 	}
 	if look := served(zd.ZoneName, keyid); look != nil {
 		state, why := look(ctx)

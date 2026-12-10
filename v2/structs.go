@@ -1603,8 +1603,8 @@ type DelegationSyncRequest struct {
 	// try.
 	FailedAt time.Time
 	// ReBootstrapRound counts re-enqueues of a DELEGATION-SYNC-SETUP after the
-	// parent reported the key's validation failed (errBootstrapValidationFailed),
-	// up to childReBootstrapRounds. Zero on the first try.
+	// parent refused the bootstrap UPDATE (errBootstrapRefused), up to
+	// childReBootstrapRounds. Zero on the first try.
 	ReBootstrapRound int
 	// ProxyAnalysis is set for PROXY-SYNC: the changed-dimension set the proxy
 	// NOTIFY action keys on (parentsync-proxy).

@@ -20,10 +20,10 @@ import (
 //
 // This is the NS/glue acceptance logic that used to live inline in the
 // scanner's ProcessCSYNCNotify (D-3b of the ddns/keystate alignment plan).
-// draft-ietf-dnsop-delegation-mgmt-via-ddns-02 §"Processing the UPDATE"
-// requires a delegation change that arrives by DNS UPDATE to pass the same
-// checks a CSYNC scanner would run, so the rules have to exist somewhere
-// both callers can reach.
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Processing the UPDATE in the
+// UPDATE Receiver" (check 7, "Acceptance checks") requires a delegation
+// change that arrives by DNS UPDATE to pass the same checks a CSYNC scanner
+// would run, so the rules have to exist somewhere both callers can reach.
 //
 // Both now exist, and they are separate drivers on purpose. The scanner
 // DERIVES a change from what the child publishes (computeCsyncDelta, below);

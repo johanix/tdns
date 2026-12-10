@@ -38,7 +38,8 @@ func agentsZone(t *testing.T, zone string) (ownerTakesOver func()) {
 	}
 }
 
-// sentToParent counts what the agent's poll sent the parent, and asked for.
+// sentToParent counts what the agent's poll sent the parent: null UPDATEs
+// (inquiries), bootstraps, and the delegation syncs it asked for.
 type sentToParent struct {
 	inquiries, bootstraps, delegationSyncs int
 }
@@ -48,24 +49,28 @@ func TestTheAgentsPollStopsWhenTheOwnerTakesTheSyncOver(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		answers [][]uint8 // per bootstrap round, as keyStateParent plays them
-		// after: the inquiry after whose answer the owner takes over; 0 is
-		// while the poll waits to re-bootstrap.
+		// after: the null UPDATE after whose answer the owner takes over; 0
+		// is while the poll waits after the first.
 		after int
+		// pollDelay: the first wait between null UPDATEs; 0 is a millisecond.
+		pollDelay time.Duration
 		// what the poll sends while the agents sync the zone, and when the
 		// owner takes over
 		agents, owner sentToParent
 	}{
 		{"the parent does not know the key",
-			[][]uint8{{edns0.KeyStateUnknown}, {edns0.KeyStateTrusted}}, 1,
+			[][]uint8{{edns0.KeyStateUnknown}, {edns0.KeyStateTrusted}}, 1, 0,
 			sentToParent{2, 1, 1}, sentToParent{1, 0, 0}},
 		{"the parent is verifying the key",
-			[][]uint8{{edns0.KeyStateBootstrapAutoOngoing, edns0.KeyStateBootstrapAutoOngoing, edns0.KeyStateTrusted}}, 2,
+			[][]uint8{{edns0.KeyStateBootstrapAutoOngoing, edns0.KeyStateBootstrapAutoOngoing, edns0.KeyStateTrusted}}, 2, 0,
 			sentToParent{3, 0, 1}, sentToParent{2, 0, 0}},
-		{"the parent failed the key",
-			[][]uint8{{edns0.KeyStateValidationFail}, {edns0.KeyStateTrusted}}, 0,
-			sentToParent{2, 1, 1}, sentToParent{1, 0, 0}},
+		// A wait of a whole round: the parent still holds the key untrusted
+		// after it, and the bootstrap goes out again.
+		{"the parent holds the key a whole round",
+			[][]uint8{{edns0.KeyStateBootstrapAutoOngoing}, {edns0.KeyStateTrusted}}, 0, childReBootstrapDelay(0),
+			sentToParent{3, 1, 1}, sentToParent{1, 0, 0}},
 		{"the parent trusts the key",
-			[][]uint8{{edns0.KeyStateTrusted}}, 1,
+			[][]uint8{{edns0.KeyStateTrusted}}, 1, 0,
 			sentToParent{1, 0, 1}, sentToParent{1, 0, 0}},
 	} {
 		for _, takeOver := range []bool{false, true} {
@@ -94,7 +99,11 @@ func TestTheAgentsPollStopsWhenTheOwnerTakesTheSyncOver(t *testing.T) {
 				}
 				poll.record = parent.record
 				poll.bootstrap = parent.bootstrap
+				poll.now = parent.now
 				poll.pollDelay = time.Millisecond
+				if tc.pollDelay != 0 {
+					poll.pollDelay = tc.pollDelay
+				}
 				poll.wait = func(ctx context.Context, d time.Duration) bool {
 					if takeOver && tc.after == 0 {
 						ownerTakesOver()

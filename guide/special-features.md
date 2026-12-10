@@ -494,7 +494,7 @@ Five rules matter more than the list itself:
   the parent's operator decides, and the child's whole part
   is the self-signed UPDATE that puts its key in the queue
   (§"Manual Bootstrap"); the child then waits for the key
-  to be trusted, as KeyState reports it.
+  to be trusted, as its null UPDATEs show (below).
 - **An absent advertisement falls back to this list**, so a
   parent that publishes no bootstrap SVCB — every non-TDNS
   parent — is bootstrapped exactly as before. So does an
@@ -529,6 +529,55 @@ Five rules matter more than the list itself:
 The parent-side half of the same negotiation — how a zone's
 policy decides what it advertises — is
 [1.1](#11-parent-publishing-dsync).
+
+#### After the bootstrap: null UPDATEs
+
+The child learns what the parent holds about its key by
+sending a **null UPDATE**: an UPDATE that changes nothing,
+signed with that key
+(draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Rolling
+the SIG(0) Key and Re-bootstrapping"). The RCODE is the
+answer, and only the RCODE; an Extended DNS Error that
+comes with it is logged as the parent's reason and never
+acted on:
+
+| RCODE    | The key is            | The child              |
+|----------|-----------------------|------------------------|
+| NOERROR  | trusted               | stops polling, syncs   |
+| BADKEY   | unknown to the parent | bootstraps it again    |
+| REFUSED  | known, not trusted    | polls; re-sends the bootstrap after 10, 20, 40, 80 min |
+
+The polls start 5 s apart and double while the answer
+stays the same, up to an hour; they stop when the key is
+trusted or is no longer the zone's active key. Every
+UPDATE (null UPDATEs, delegation syncs and bootstraps) is
+signed afresh for each attempt, waits at most 5 s for an
+answer, and is tried at most 5 times. FORMERR is not
+retried; SERVFAIL and BADTIME are.
+
+`tdns-cli zone parentsync inquire` sends one null UPDATE
+and prints the answer. `roll-key` sends the new key in one
+UPDATE that deletes the old one, signed with the old key.
+If the answer is lost and the retry gets BADKEY, a null
+UPDATE signed with the new key tells whether the parent
+took the roll; only when it knows neither key is the new
+key bootstrapped. A retired key is never uploaded again.
+
+#### Report channel
+
+```yaml
+parentsync:
+   update:
+      report-channel: agent.example.net.
+```
+
+With `report-channel` set, every UPDATE the child sends
+its parent carries an RFC 9567 Report-Channel EDNS option
+naming that agent domain. It is put in the OPT before the
+UPDATE is signed, so the SIG(0) covers it. A parent that
+accepts a change (NOERROR) and later fails to apply it can
+then report the failure there. It must be a domain name;
+empty, the default, sends no option.
 
 
 ### 1.6 Agent: proxying for a DSYNC-unaware primary

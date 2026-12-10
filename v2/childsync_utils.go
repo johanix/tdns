@@ -95,8 +95,9 @@ func exchangeCancellable(ctx context.Context, client *dns.Client, msg *dns.Msg, 
 // error; the caller decides what the rejection means.
 //
 // This matters because the whole delegation-sync RCODE policy of
-// draft-ietf-dnsop-delegation-mgmt-via-ddns-02 (BADKEY -> re-bootstrap, REFUSED
-// -> bounded retry; see sendUpdateWithRetry) keys on the rcode. An earlier
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Interpretation of the
+// Response" (BADKEY -> re-bootstrap, REFUSED -> bounded retry; see
+// sendUpdateWithRetry) keys on the rcode. An earlier
 // version returned the rcode ONLY on the NOERROR path and folded every rejection
 // into "all target addresses responded with errors", which made those branches
 // unreachable: every BADKEY and REFUSED arrived as a transport error carrying
@@ -134,20 +135,24 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 	var edeMessage string
 
 	// Force TCP for these delegation-sync UPDATEs regardless of message
-	// size. Per draft-ietf-dnsop-delegation-mgmt-via-ddns-02 §"Choice of
-	// SIG(0) Signature Algorithm": these UPDATEs are infrequent and SHOULD
-	// be carried over TCP (or a connection-oriented secure transport such
-	// as DoT). TCP avoids the UDP spoofing/fragmentation exposure of a
-	// message that mutates parent-side state, and accommodates the larger
-	// SIG(0) signatures of post-quantum algorithms (e.g. ML-DSA-44, whose
-	// signature alone is ~2.4 KB).
+	// size. Per draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Sending the
+	// UPDATE": UPDATEs MUST NOT be carried over unencrypted UDP, and
+	// receivers MUST support SIG(0)-signed UPDATEs over TCP. TCP avoids the
+	// UDP spoofing/fragmentation exposure of a message that mutates
+	// parent-side state, and accommodates the larger SIG(0) signatures of
+	// post-quantum algorithms (e.g. ML-DSA-44, whose signature alone is
+	// ~2.4 KB).
 	//
 	// Do NOT "optimize" this back to a size-gated UDP-first path: dns.Exchange
 	// is hardcoded UDP and does not fall back on truncation, so a too-large
-	// UPDATE would just time out — and the draft prefers TCP for all of these
+	// UPDATE would just time out — and the draft forbids UDP for all of these
 	// UPDATEs regardless of size, not only the large ones.
+	//
+	// The timeout is updateResponseTimeout, for the dial, the write and the
+	// read alike: the client's default (2 s each) gave up before the draft's
+	// "at least 5 seconds" (§"Interpretation of the Response").
 	useTCP := true
-	client := &dns.Client{Net: "tcp"}
+	client := &dns.Client{Net: "tcp", Timeout: updateResponseTimeout}
 	if provider != nil {
 		client.TsigProvider = provider
 	}
@@ -157,9 +162,10 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 	// non-NOERROR answer is still reported to the caller after the remaining
 	// addresses have been tried: "try the next address" must not cost us the
 	// rejection reason -- neither the RCODE nor the EDE. The retry policy
-	// (sendUpdateWithRetry) reads the EDE off the top-level UpdateResult to
-	// tell a REFUSED that will resolve itself (KEY-KNOWN-NOT-TRUSTED) from one
-	// that will not (KEY-VALIDATION-FAILED, MANUAL-BOOTSTRAP-REQUIRED).
+	// (sendUpdateWithRetry) acts on the RCODE alone; the EDE is the parent's
+	// reason, logged and shown to the operator, and never acted on
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Interpretation of the
+	// Response", RFC 8914 §6).
 	var lastRcode int
 	var gotResponse bool
 	var lastEDEFound bool
@@ -257,9 +263,9 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 	}
 
 	// At least one address answered, but none with NOERROR. That is a parent
-	// REJECTION, not a transport failure: hand the caller the rcode and the
-	// EDE that came with it (and a nil error) so it can apply the draft's
-	// per-RCODE, per-EDE policy.
+	// REJECTION, not a transport failure: hand the caller the rcode (and a
+	// nil error) so it can apply the draft's per-RCODE policy, and the EDE
+	// that came with it, for the log and the operator.
 	if gotResponse {
 		lgDns.Warn("all target addresses rejected the update", "zone", zonename,
 			"addresses", addrs, "rcode", dns.RcodeToString[lastRcode], "ede", lastEDECode, "edeMsg", lastEDEMessage)
@@ -271,6 +277,12 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 	// No address produced a DNS response at all — a genuine transport failure.
 	return 0, ur, fmt.Errorf("%w: %v", ErrUpdateUnreachable, addrs)
 }
+
+// updateResponseTimeout is how long one UPDATE attempt waits for the
+// response from one address before it counts as unanswered: at least 5 s,
+// per draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Interpretation of the
+// Response". A var so that a test need not wait it out.
+var updateResponseTimeout = 5 * time.Second
 
 // ErrUpdateUnreachable reports that no address of an UPDATE's target produced
 // a DNS response at all. Matchable, so a caller can tell "the parent could not

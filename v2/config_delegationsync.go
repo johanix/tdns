@@ -202,7 +202,8 @@ type ParentSyncUpdateConf struct {
 	// lookup that named it) nor manually trusted in the truststore, and an
 	// SVCB bootstrap advertisement discovered without DNSSEC validation. It
 	// is the draft's "subject to local policy" escape for an unsigned parent
-	// zone with no manually bootstrapped receiver key (ddns-02 §"Authenticating
+	// zone with no manually bootstrapped receiver key
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Authenticating
 	// Responses"), and mirrors ParentSyncApiConf.AllowInsecure: one switch,
 	// because the two inputs are the same protection seen from two sides.
 	//
@@ -210,6 +211,37 @@ type ParentSyncUpdateConf struct {
 	// is present but fails to verify is rejected regardless. A lab
 	// convenience. Never a production setting.
 	AllowInsecure bool `yaml:"allow-insecure" mapstructure:"allow-insecure"`
+
+	// ReportChannel is the agent domain of an RFC 9567 error-reporting
+	// agent. When set, every UPDATE the child sends its parent (bootstrap,
+	// delegation sync, null UPDATE, rollover) carries a Report-Channel EDNS
+	// option (RFC 9567 §6.1) naming it, inside the OPT and so covered by
+	// the SIG(0) (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Sending
+	// the UPDATE"). A receiver that accepts a change and later fails to
+	// apply it can then report the failure to that agent domain
+	// (§"Interpretation of the Response", NOERROR). Empty (the default)
+	// sends no option.
+	ReportChannel string `yaml:"report-channel" mapstructure:"report-channel"`
+}
+
+// compileReportChannel validates parentsync.update.report-channel and returns
+// it as a fully qualified name. Empty stays empty: no option is sent.
+func compileReportChannel(agentDomain string) (string, error) {
+	agentDomain = strings.TrimSpace(agentDomain)
+	if agentDomain == "" {
+		return "", nil
+	}
+	fqdn := dns.Fqdn(agentDomain)
+	if _, ok := dns.IsDomainName(fqdn); !ok || fqdn == "." {
+		return "", fmt.Errorf("parentsync.update.report-channel: %q is not a domain name", agentDomain)
+	}
+	// The option carries the name in wire format, at most 255 octets (RFC
+	// 9567 §6.1, RFC 1035 §3.1); IsDomainName does not check the total.
+	buf := make([]byte, 256)
+	if _, err := dns.PackDomainName(fqdn, buf, 0, nil, false); err != nil {
+		return "", fmt.Errorf("parentsync.update.report-channel: %q: %v", agentDomain, err)
+	}
+	return fqdn, nil
 }
 
 // DsyncUpdateSchemeConf is the parent's UPDATE scheme: the DSYNC record keys
@@ -591,8 +623,13 @@ func SetDelegationSyncConfig(cs ChildSyncConf, ps ParentSyncConf) error {
 	if err != nil {
 		return err
 	}
+	reportChannel, err := compileReportChannel(ps.Update.ReportChannel)
+	if err != nil {
+		return err
+	}
 	cs.CompiledPolicies = compiled
 	ps.CompiledMethods = methods
+	ps.Update.ReportChannel = reportChannel
 	delegationSyncConf.Store(&delegationSyncRuntime{ChildSync: cs, ParentSync: ps})
 	installSyncLog(syncLogSize)
 	rebindLiveDelegationPolicies()

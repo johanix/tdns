@@ -1343,15 +1343,15 @@ func APIzoneParentSyncWith(ctx context.Context, app *AppDetails, refreshq chan Z
 			ks, authenticated, err := QueryParentKeyState(ctx, kdb, Globals.Imr(), zd.ZoneName, keyid)
 			if err != nil {
 				resp.Error = true
-				resp.ErrorMsg = fmt.Sprintf("KeyState inquiry failed: %v", err)
+				resp.ErrorMsg = fmt.Sprintf("null UPDATE to the parent failed: %v", err)
 				return
 			}
 			resp.KeyID = keyid
 			resp.KeyState = ks.KeyState
 			resp.StateName = edns0.KeyStateToString(ks.KeyState)
 			resp.Authenticated = authenticated
-			resp.Msg = fmt.Sprintf("Zone %s: KeyID=%d state=%s (code %d) authenticated=%v",
-				zd.ZoneName, keyid, resp.StateName, resp.KeyState, authenticated)
+			resp.Msg = fmt.Sprintf("Zone %s: KeyID=%d state=%s (code %d) authenticated=%v%s",
+				zd.ZoneName, keyid, resp.StateName, resp.KeyState, authenticated, edeSuffix(ks.ExtraText))
 
 		default:
 			resp.Error = true

@@ -117,9 +117,10 @@ func TestABootstrapWaitsUntilEveryNameserverServesTheKey(t *testing.T) {
 		t.Fatalf("%d bootstraps, the first after %d looks; want one, after the third look found both nameservers serving the key",
 			kp.bootstraps, lookAtBootstrap)
 	}
-	want := []time.Duration{keyServedWait.first, 2 * keyServedWait.first}
-	if len(kp.waits) != 2 || kp.waits[0] != want[0] || kp.waits[1] != want[1] {
-		t.Errorf("waited %v between the looks, want %v", kp.waits, want)
+	// The looks' waits, then the poll's own before it asks again.
+	want := []time.Duration{keyServedWait.first, 2 * keyServedWait.first, delegationSyncInitialDelay}
+	if len(kp.waits) != 3 || kp.waits[0] != want[0] || kp.waits[1] != want[1] || kp.waits[2] != want[2] {
+		t.Errorf("waited %v, want %v: the looks', then the poll's", kp.waits, want)
 	}
 }
 

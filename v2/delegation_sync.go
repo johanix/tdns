@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -1343,8 +1342,9 @@ func handleDelegationSyncSetupWith(ctx context.Context, conf *Config, delsyncq c
 		return deferSetupRetry(ctx, delsyncq, ds, "IMR published but not usable")
 
 	case errors.Is(err, errBootstrapTransient):
-		// The parent's answer was not final. Same bounded backoff as the
-		// other non-final failures, and the same give-up limit.
+		// The parent's answer was not final: no answer, SERVFAIL, or BADTIME.
+		// Same bounded backoff as the other non-final failures, and the same
+		// give-up limit.
 		if ds.Attempt+1 >= delegationSyncMaxRetries {
 			lgDns.Error("DelegationSyncher: SIG(0) bootstrap setup gave up; the parent's answer"+
 				" never became final", "zone", ds.ZoneName, "attempts", ds.Attempt+1, "err", err)
@@ -1378,18 +1378,22 @@ func handleDelegationSyncSetupWith(ctx context.Context, conf *Config, delsyncq c
 		}
 		return deferSetupRetry(ctx, delsyncq, ds, "advertisement lookup failed")
 
-	case errors.Is(err, errBootstrapValidationFailed):
-		// The parent looked and did not accept the key, and keeps no state
-		// waiting for us (#677). What it could not find may still appear, so
-		// re-bootstrap later, which has it verify again, a few times.
+	case errors.Is(err, errBootstrapRefused):
+		// The parent refused the bootstrap UPDATE. A single REFUSED is not a
+		// stop signal (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+		// §"Interpretation of the Response"): the parent may be rate-limiting,
+		// or its verification of the key failed and what it could not find
+		// may still appear (#677). Re-bootstrap later, a few times with long
+		// waits, which also keeps clear of a receiver's cooldown; final only
+		// after repeated REFUSED over hours.
 		next, delay, ok := nextReBootstrap(ds)
 		if !ok {
-			lgDns.Error("DelegationSyncher: SIG(0) bootstrap gave up; the parent still reports the key's"+
-				" validation failed after every re-bootstrap. Fix the KEY's publication and re-bootstrap",
+			lgDns.Error("DelegationSyncher: SIG(0) bootstrap gave up; the parent refused the bootstrap UPDATE"+
+				" after every re-bootstrap. Its reason, if it gave one, is in the error",
 				"zone", ds.ZoneName, "rebootstraps", ds.ReBootstrapRound, "err", err)
 			return nil
 		}
-		lgDns.Warn("DelegationSyncher: the parent reports the SIG(0) key's validation failed; will re-bootstrap",
+		lgDns.Warn("DelegationSyncher: the parent refused the SIG(0) bootstrap UPDATE; will re-bootstrap",
 			"zone", ds.ZoneName, "round", next.ReBootstrapRound, "of", childReBootstrapRounds,
 			"delay", delay, "err", err)
 		return requeueSetupAfter(ctx, delsyncq, next, delay)
@@ -1402,43 +1406,41 @@ func handleDelegationSyncSetupWith(ctx context.Context, conf *Config, delsyncq c
 }
 
 // errBootstrapTransient marks a SIG(0) bootstrap whose outcome is not final:
-// the parent could not be reached, failed, or is still verifying the key.
-// Retry with backoff rather than treating the attempt as done.
+// the parent could not be reached, failed, or did not accept the signature's
+// times. Retry with backoff rather than treating the attempt as done.
 var errBootstrapTransient = errors.New("the parent's answer to the SIG(0) bootstrap is not final")
 
-// errBootstrapValidationFailed marks a SIG(0) bootstrap the parent refused
-// because its verification of the key already failed (EDE
-// KEY-VALIDATION-FAILED). Final for this attempt; the setup arm re-bootstraps
-// later, a limited number of times.
-var errBootstrapValidationFailed = errors.New("the parent's validation of the SIG(0) key failed")
+// errBootstrapRefused marks a SIG(0) bootstrap UPDATE the parent answered
+// REFUSED. Final for this attempt; the setup arm re-bootstraps later, a
+// limited number of times, and a poll counts it as this round's bootstrap.
+var errBootstrapRefused = errors.New("the parent refused the SIG(0) bootstrap UPDATE")
+
+// errBootstrapRejected marks a SIG(0) bootstrap UPDATE the parent answered
+// with an RCODE that sending it again cannot change: FORMERR, NOTAUTH, and
+// any other this child does not act on. Final.
+var errBootstrapRejected = errors.New("the parent rejected the SIG(0) bootstrap UPDATE")
 
 // bootstrapOutcome turns the parent's answer to the bootstrap UPDATE into an
 // error the setup arm can act on.
 //
-// The ceremony hands back the parent's rcode and EDE with a nil error, on
-// purpose -- sendUpdateVia says so, "so it can apply the draft's per-RCODE,
-// per-EDE policy". Nothing applied it. DelegationSyncSetup logged "bootstrap
-// complete" for a SERVFAIL or a REFUSED alike, returned nil, and the setup arm
-// took nil as done: a zone whose parent answered "not yet" was left
+// The ceremony hands back the parent's rcode with a nil error, on purpose --
+// sendUpdateVia says so. Nothing applied it once: DelegationSyncSetup logged
+// "bootstrap complete" for a SERVFAIL or a REFUSED alike, returned nil, and the
+// setup arm took nil as done: a zone whose parent answered "not yet" was left
 // unbootstrapped until the next reload. #575's symptom, by another road.
 //
-// Three outcomes, and only one of them retries:
-//   - not final -- no answer at all, SERVFAIL, or REFUSED with EDE
-//     KnownButNotTrusted (the parent has the key and is still verifying it):
+// The RCODE alone decides (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Interpretation of the Response"). The EDE, if any, is the parent's reason:
+// it goes into the error, for the log and the operator, and changes nothing
+// (RFC 8914 §6).
+//   - NOERROR: nil. The key is queued for validation, or trusted.
+//   - not final -- no answer at all, SERVFAIL, or BADTIME (the parent does not
+//     accept the signature's times; the next ceremony is signed anew):
 //     errBootstrapTransient.
-//   - the parent requires manual bootstrap (EDE ManualBootstrapRequired):
-//     errBootstrapManual, which the caller already treats as waiting for the
-//     operator, not as an error.
-//   - a failed validation (EDE KeyValidationFailed): errBootstrapValidationFailed.
-//     Final now; the setup arm re-bootstraps later, when what the parent could
-//     not find may have appeared. A re-bootstrap the parent refused for its
-//     cooldown (EDE ReBootstrapTooSoon, #1172) is the same outcome, with the
-//     parent's word on when it will take the next one.
-//   - a retired key (EDE Sig0KeyRetired): ErrSig0KeyTombstoned. A trusted
-//     UPDATE from the zone deleted this key at the parent, which will not
-//     take it again. Final; only a new key can bootstrap.
-//   - anything else, any other refusal: a plain error. Retrying a verdict only
-//     repeats it.
+//   - REFUSED: errBootstrapRefused. Not applied; the setup arm re-bootstraps
+//     later, when what the parent refused for may have changed.
+//   - anything else, FORMERR among them: errBootstrapRejected. Sending the
+//     same message again only repeats it.
 func bootstrapOutcome(ur UpdateResult, err error) error {
 	if err != nil {
 		if errors.Is(err, ErrUpdateUnreachable) {
@@ -1446,38 +1448,19 @@ func bootstrapOutcome(ur UpdateResult, err error) error {
 		}
 		return err
 	}
+	reason := edeSuffix(updateResultEDEText(ur))
 	switch ur.Rcode {
 	case dns.RcodeSuccess:
 		return nil
 	case dns.RcodeServerFailure:
-		return fmt.Errorf("%w: the parent answered SERVFAIL", errBootstrapTransient)
+		return fmt.Errorf("%w: the parent answered SERVFAIL%s", errBootstrapTransient, reason)
+	case dns.RcodeBadTime:
+		lgDns.Warn("bootstrap: the parent answered BADTIME: it does not accept the signature's times, most likely clock skew; check this host's clock")
+		return fmt.Errorf("%w: the parent answered BADTIME; check this host's clock%s", errBootstrapTransient, reason)
 	case dns.RcodeRefused:
-		if ur.EDEFound {
-			switch ur.EDECode {
-			case edns0.EDESig0KeyKnownButNotTrusted:
-				return fmt.Errorf("%w: the parent has the key and is still verifying it (EDE %d)",
-					errBootstrapTransient, ur.EDECode)
-			case edns0.EDESig0ManualBootstrapRequired:
-				return fmt.Errorf("%w (EDE %d)", errBootstrapManual, ur.EDECode)
-			case edns0.EDESig0KeyValidationFailed:
-				return fmt.Errorf("%w (EDE %d %q)", errBootstrapValidationFailed, ur.EDECode, ur.EDEMessage)
-			case edns0.EDESig0ReBootstrapTooSoon:
-				// The key's validation failed, and this re-bootstrap came
-				// within the parent's cooldown. The same outcome as a failed
-				// validation: re-bootstrap later, on a schedule that starts
-				// above the cooldown. The parent's text says when.
-				return fmt.Errorf("%w: the parent refused the re-bootstrap until its cooldown ends (EDE %d %q)",
-					errBootstrapValidationFailed, ur.EDECode, ur.EDEMessage)
-			case edns0.EDESig0KeyRetired:
-				return fmt.Errorf("%w (EDE %d %q); make a new SIG(0) key", ErrSig0KeyTombstoned, ur.EDECode, ur.EDEMessage)
-			}
-		}
+		return fmt.Errorf("%w%s", errBootstrapRefused, reason)
 	}
-	if ur.EDEFound {
-		return fmt.Errorf("the parent refused the SIG(0) bootstrap: rcode %s, EDE %d %q",
-			dns.RcodeToString[ur.Rcode], ur.EDECode, ur.EDEMessage)
-	}
-	return fmt.Errorf("the parent refused the SIG(0) bootstrap: rcode %s", dns.RcodeToString[ur.Rcode])
+	return fmt.Errorf("%w: rcode %s%s", errBootstrapRejected, rcodeName(ur.Rcode), reason)
 }
 
 // finishDelegationSyncSetup decides what a bootstrap ceremony's result means
@@ -1494,15 +1477,6 @@ func (zd *ZoneData) finishDelegationSyncSetup(msg string, ur UpdateResult, err e
 		// bootstrap the key with. The common case, not an error: warned
 		// about once per zone, and the setup is done.
 		zd.noteNoUpdateTarget(err)
-		return nil
-	}
-	if errors.Is(err, errBootstrapManual) {
-		zd.noteUpdateTargetFound()
-		// The parent's bootstrap is manual by design; this is the state
-		// MANUAL-BOOTSTRAP-REQUIRED exists for, and it recurs on every load
-		// until the operator acts. Not an error.
-		lgDns.Info("DelegationSyncSetup: parent requires manual SIG(0) bootstrap; the apex KEY is published, waiting for the operator",
-			"zone", zd.ZoneName, "msg", msg)
 		return nil
 	}
 	if err != nil {
