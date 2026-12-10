@@ -93,6 +93,13 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 		return nil
 	}
 
+	// authoritative.arpa is served locally, before any zone, hosted root
+	// included (authoritative_arpa.go).
+	if conf.answersAuthoritativeArpa(qname) {
+		conf.answerAuthoritativeArpa(w, r, msgoptions)
+		return nil
+	}
+
 	if zd, ok := Zones.Get(qname); ok {
 		// qname is this zone's apex, so a DS is not this zone's data but its
 		// parent's (RFC 4035 section 3.1.4.1). With the parent hosted here, the

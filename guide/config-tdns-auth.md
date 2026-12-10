@@ -1183,6 +1183,7 @@ service:
 | `signal` | — | comma-separated `transport:weight` pairs, from `udp`, `tcp`, `dot`, `doq` and `doh`, weights 0 to 100. An absent `udp` or `tcp` is 100 and an absent encrypted transport 0. `do53:N` is accepted as the shorthand for `udp:N` and `tcp:N`, and an explicit `udp` or `tcp` wins over it |
 | `ports` | — | the port published for a transport that is not on its standard port (53 for `udp` and `tcp`, 853 for `dot` and `doq`, 443 for `doh`). Only with `type: svcb` |
 | `targets` | — | the host that serves a transport, when it is not the nameserver itself: `udp`, `tcp`, `dot` and `doq`. Only with `type: svcb` |
+| `authoritative-arpa` | `true` | answer `_dns.authoritative.arpa SVCB` with the signal, for a client that knows the server only by its address. See *The signal for a client with only an address*, below. `false` answers those names as before |
 
 `udp` is cleartext DNS over UDP, retried over TCP after truncation; `tcp` is
 cleartext DNS over TCP. The `tcp` weight caps only the TCP a resolver would
@@ -1383,6 +1384,30 @@ weight above 100 (resolvers read it as 100).
 the lossless `oots` codec (the dns fork's `v1.1.72-johanix.6`) drops them when
 it re-packs the record, which breaks its RRSIG. Publish them only where every
 tdns secondary, signer and resolver runs this version or later.
+
+**The signal for a client with only an address.** A client that knows the
+server only by its address has no name to ask `_dns.<name>` under. It can
+ask the server itself for `_dns.authoritative.arpa SVCB`, as RFC 9462 has a
+client ask a resolver for `_dns.resolver.arpa SVCB`. tdns-auth answers with
+its own signal:
+
+- the records it serves at `_dns.<identity>`, for the first name in
+  `service.identities` whose `_dns` owner is in a zone it serves, provisioned
+  or synthesized, with the owner changed and nothing else;
+- otherwise the records laid out from `service.transport`, as above, with
+  the DoH path and h3 the listeners started with.
+
+```
+_dns.authoritative.arpa. 10800 IN SVCB 1 . alpn="h2" port="8443" dohpath="/dns-query{?dns}" oots="doh:5"
+```
+
+`authoritative.arpa` is served locally, before any zone: every other name
+and type under it gets NODATA. The answer is authoritative, has RA clear,
+and is never signed, so a client takes it as a hint. Without
+`type: svcb` the answer is NODATA. This is an experiment: no client
+verifies an endpoint found this way, and no special-use name is
+registered. `authoritative-arpa: false` turns it off, and those names are
+then answered as before.
 
 ## DNSSEC policies
 
