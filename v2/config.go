@@ -261,6 +261,10 @@ type TransportConf struct {
 	// so a doh target is refused. "." is the nameserver itself
 	// and counts as absent. Only type svcb carries targets.
 	Targets map[string]string `yaml:"targets"`
+	// AuthoritativeArpa, when false, turns off tdns-auth's answer to
+	// _dns.authoritative.arpa SVCB, the signal for a client that knows the
+	// server only by its address (authoritative_arpa.go). Absent is on.
+	AuthoritativeArpa *bool `yaml:"authoritative-arpa" mapstructure:"authoritative-arpa"`
 }
 
 // Validate refuses, at config load, a signal this server would publish (type
