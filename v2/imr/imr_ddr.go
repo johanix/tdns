@@ -60,11 +60,13 @@ func InResolverArpa(name string) bool {
 
 // DDRListener is one encrypted listener the resolver runs, as the daemon
 // bound it: the transport (DoT, DoQ or DoH), the address and port, the address
-// unspecified for a wildcard listener, and for DoH the path it answers on.
+// unspecified for a wildcard listener, and for DoH the path it answers on and
+// whether it serves HTTP/3 on UDP at the same port too.
 type DDRListener struct {
 	Transport core.Transport
 	Addr      netip.AddrPort
 	DoHPath   string
+	H3        bool
 }
 
 // ddrAnswer is the resolver's answer to _dns.resolver.arpa SVCB.
@@ -74,7 +76,8 @@ type ddrAnswer struct {
 
 // ddrAlpn is the ALPN of each transport (RFC 9461 section 4.1, RFC 9250
 // section 4.1). The DoH listeners speak HTTP/2 and HTTP/1.1; h2 is the one
-// RFC 9461 section 5 names.
+// RFC 9461 section 5 names. A DoH listener that serves HTTP/3 too adds h3
+// (ddrRecords).
 var ddrAlpn = map[core.Transport]string{
 	core.TransportDoQ: "doq",
 	core.TransportDoT: "dot",
@@ -95,7 +98,9 @@ var ddrOrder = []core.Transport{core.TransportDoQ, core.TransportDoT, core.Trans
 // no hint. Loopback and link-local addresses are left out when there are other
 // addresses beside them, as a client elsewhere cannot reach them; a resolver
 // that listens only on such addresses hints them. A DoH record carries the
-// listener's path as its dohpath, with the dns variable (RFC 9461 section 5).
+// listener's path as its dohpath, with the dns variable (RFC 9461 section 5),
+// and h3 beside h2 in its alpn when the listener serves HTTP/3 too, at the
+// same port (ddrAlpnFor).
 // None when target is "" or no listener is an encrypted one.
 func ddrRecords(target string, listeners []DDRListener) []SVCBRecord {
 	if target == "" {
@@ -105,6 +110,7 @@ func ddrRecords(target string, listeners []DDRListener) []SVCBRecord {
 		transport core.Transport
 		port      uint16
 		path      string
+		h3        bool
 	}
 	addrs := map[key][]netip.Addr{}
 	for _, l := range listeners {
@@ -113,7 +119,7 @@ func ddrRecords(target string, listeners []DDRListener) []SVCBRecord {
 		}
 		k := key{transport: l.Transport, port: l.Addr.Port()}
 		if l.Transport == core.TransportDoH {
-			k.path = l.DoHPath
+			k.path, k.h3 = l.DoHPath, l.H3
 		}
 		a := l.Addr.Addr().Unmap().WithZone("")
 		if !a.IsValid() || a.IsUnspecified() {
@@ -134,14 +140,17 @@ func ddrRecords(target string, listeners []DDRListener) []SVCBRecord {
 		if c := cmp.Compare(a.port, b.port); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.path, b.path)
+		if c := cmp.Compare(a.path, b.path); c != 0 {
+			return c
+		}
+		return cmp.Compare(boolInt(a.h3), boolInt(b.h3))
 	})
 	recs := make([]SVCBRecord, 0, len(keys))
 	for _, k := range keys {
 		rec := SVCBRecord{
 			Priority: uint16(prio(k.transport) + 1),
 			Target:   target,
-			Alpn:     []string{ddrAlpn[k.transport]},
+			Alpn:     ddrAlpnFor(k.transport, k.h3),
 			Hints:    ddrHints(addrs[k]),
 		}
 		if k.port != standardPorts[k.transport] {
@@ -157,6 +166,23 @@ func ddrRecords(target string, listeners []DDRListener) []SVCBRecord {
 		recs = append(recs, rec)
 	}
 	return recs
+}
+
+// ddrAlpnFor is the alpn of a record for transport t: its ALPN, and for a
+// DoH listener that serves HTTP/3 too, h3 beside h2 (the DoH design of
+// 2026-12-09, section 6).
+func ddrAlpnFor(t core.Transport, h3 bool) []string {
+	if t == core.TransportDoH && h3 {
+		return []string{ddrAlpn[t], "h3"}
+	}
+	return []string{ddrAlpn[t]}
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // ddrHints is the hints of one record from the addresses its listeners are

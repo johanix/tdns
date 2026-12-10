@@ -197,7 +197,7 @@ func TestTheBridgeThroughTheConfigAPI(t *testing.T) {
 	if resp.Error || len(resp.TransportSignal) != 1 || resp.TransportSignal[0].Owner != "_dns.ns1."+z {
 		t.Fatalf("the API did not return the preview: %+v", resp)
 	}
-	want, err := signalRRsetFor(conf.Service.Transport, conf.Listeners.DoHPath, "ns1."+z)
+	want, err := signalRRsetFor(conf.Service.Transport, conf.Listeners, "ns1."+z)
 	if err != nil {
 		t.Fatal(err)
 	}

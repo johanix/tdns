@@ -20,6 +20,7 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go/http3"
 )
 
 // DefaultDoHPath is the path the DoH listeners answer on when
@@ -72,19 +73,23 @@ func isDoHPathByte(c byte) bool {
 
 func DnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, path, certFile, keyFile string,
 	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) error {
-	_, err := dnsDoHEngine(ctx, conf, dohaddrs, ports, path, certFile, keyFile, ourDNSHandler)
+	_, _, err := dnsDoHEngine(ctx, conf, dohaddrs, ports, path, certFile, keyFile, ourDNSHandler)
 	return err
 }
 
-// dnsDoHEngine is DnsDoHEngine, returning the addresses its listeners bound
-// (the IMR's DDR answer lists them).
+// dnsDoHEngine is DnsDoHEngine, returning the addresses its TCP listeners
+// bound and those of them that also serve HTTP/3 on UDP (the IMR's DDR answer
+// lists them). HTTP/3 is served at the same port number as HTTP/2, with the
+// same path and certificate, on the ports listeners.ports.doh-h3 lists
+// (dohH3Ports), and an Alt-Svc header on the HTTP/2 and HTTP/1.1 responses
+// there announces it (the DoH design of 2026-12-09, section 6).
 func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, path, certFile, keyFile string,
-	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) ([]netip.AddrPort, error) {
+	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) ([]netip.AddrPort, []netip.AddrPort, error) {
 
 	// path comes from the caller's listeners: block, like ports. The config
 	// loader has already refused a bad one; this is for any other caller.
 	if err := validateDoHPath(path); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if path == "" {
 		path = DefaultDoHPath
@@ -95,7 +100,7 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	// DoH reported as started (debug-do53-queries-refused counts on it).
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, fmt.Errorf("DnsDoHEngine: loading certfile/keyfile: %w", err)
+		return nil, nil, fmt.Errorf("DnsDoHEngine: loading certfile/keyfile: %w", err)
 	}
 	lgDns.Info("DnsEngine: DoH addresses", "addrs", dohaddrs, "path", path)
 	// The closure captures ourDNSHandler (a function parameter) and conf (a pointer).
@@ -184,10 +189,12 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	if len(ports) == 0 {
 		ports = []string{"443"}
 	}
+	h3Ports := dohH3Ports(conf, ports)
 	// Each listener binds here, before the engine returns, as in
 	// DnsDoTEngine: a caller learns whether DoH came up.
 	var servers []*http.Server
-	var bound []netip.AddrPort
+	var h3Servers []dohH3Server
+	var bound, boundH3 []netip.AddrPort
 	for _, addr := range dohaddrs {
 		for _, port := range ports {
 			hostport := net.JoinHostPort(addr, port)
@@ -199,12 +206,23 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 				}
 				continue
 			}
-			if ap, ok := listenerAddrPort(ln.Addr()); ok {
+			ap, apOK := listenerAddrPort(ln.Addr())
+			if apOK {
 				bound = append(bound, ap)
+			}
+			tcpHandler := http.Handler(handler)
+			if h3Ports[port] {
+				if s3, ok := serveDoHH3(ctx, conf, hostport, handler, cert); ok {
+					h3Servers = append(h3Servers, s3)
+					tcpHandler = withAltSvc(handler, port)
+					if apOK {
+						boundH3 = append(boundH3, ap)
+					}
+				}
 			}
 			srv := &http.Server{
 				Addr:    hostport,
-				Handler: handler,
+				Handler: tcpHandler,
 				TLSConfig: &tls.Config{
 					MinVersion:   tls.VersionTLS13,
 					Certificates: []tls.Certificate{cert},
@@ -241,7 +259,10 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	}
 	// Every listener failed, each with its own error recorded above.
 	if len(servers) == 0 {
-		return nil, fmt.Errorf("DnsDoHEngine: no DoH listener could be set up on %v, ports %v", dohaddrs, ports)
+		for _, s3 := range h3Servers {
+			_ = s3.shutdown(context.Background())
+		}
+		return nil, nil, fmt.Errorf("DnsDoHEngine: no DoH listener could be set up on %v, ports %v", dohaddrs, ports)
 	}
 	go func() {
 		<-ctx.Done()
@@ -254,8 +275,80 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 				lgDns.Error("DnsDoHEngine: error during shutdown", "addr", s.Addr, "err", err)
 			}
 		}
+		for _, s := range h3Servers {
+			if err := s.shutdown(shutdownCtx); err != nil {
+				lgDns.Error("DnsDoHEngine: error during HTTP/3 shutdown", "addr", s.Addr, "err", err)
+			}
+		}
 	}()
-	return bound, nil
+	return bound, boundH3, nil
+}
+
+// dohAltSvcMaxAge is how long a client may remember that HTTP/3 is offered,
+// in seconds: a day.
+const dohAltSvcMaxAge = 86400
+
+// withAltSvc is h with an Alt-Svc header on every response, announcing
+// HTTP/3 at port, the same port number on UDP (RFC 9114 section 3.1.1).
+func withAltSvc(h http.Handler, port string) http.Handler {
+	alt := fmt.Sprintf(`h3=":%s"; ma=%d`, port, dohAltSvcMaxAge)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Alt-Svc", alt)
+		h.ServeHTTP(w, r)
+	})
+}
+
+// dohH3Server is one HTTP/3 listener: the server and its UDP socket, which
+// closing the server leaves open.
+type dohH3Server struct {
+	*http3.Server
+	pc net.PacketConn
+}
+
+// shutdown stops s gracefully within ctx, then closes its socket.
+func (s dohH3Server) shutdown(ctx context.Context) error {
+	err := s.Shutdown(ctx)
+	if cerr := s.pc.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// serveDoHH3 serves HTTP/3 on UDP at hostport with handler and cert, the
+// same handler and certificate as the TCP listener there. A port that does
+// not bind is recorded as the TCP one's would be, and HTTP/2 there carries
+// on without it: ok is false, and no Alt-Svc announces it.
+func serveDoHH3(ctx context.Context, conf *Config, hostport string, handler http.Handler, cert tls.Certificate) (dohH3Server, bool) {
+	pc, err := net.ListenPacket("udp", hostport)
+	if err != nil {
+		lgDns.Error("failed to setup DoH HTTP/3 listener", "hostport", hostport, "err", err)
+		if ctx.Err() == nil {
+			conf.Internal.ServerErrors.SetTransportPortError("doh h3 "+hostport, err)
+		}
+		return dohH3Server{}, false
+	}
+	s := &http3.Server{
+		Addr:    hostport,
+		Handler: handler,
+		TLSConfig: http3.ConfigureTLSConfig(&tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+		}),
+		// As the TCP listener's IdleTimeout: a parked QUIC connection holds
+		// state, if not a file descriptor.
+		IdleTimeout: 120 * time.Second,
+	}
+	go func() {
+		lgDns.Info("DnsEngine: serving on DoH over HTTP/3", "hostport", hostport)
+		if err := s.Serve(pc); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			lgDns.Error("DoH HTTP/3 server stopped", "hostport", hostport, "err", err)
+			if ctx.Err() == nil {
+				conf.Internal.ServerErrors.SetTransportPortError("doh h3 "+hostport, err)
+			}
+		}
+		lgDns.Info("DnsEngine: done serving DoH over HTTP/3", "hostport", hostport)
+	}()
+	return dohH3Server{Server: s, pc: pc}, true
 }
 
 // dohResponseWriter answers one DoH request. It is not a miekg dns.Server

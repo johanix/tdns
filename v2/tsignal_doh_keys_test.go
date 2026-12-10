@@ -21,7 +21,7 @@ import (
 // listeners on dohPath.
 func signalRRs(t *testing.T, tc TransportConf, dohPath string) []string {
 	t.Helper()
-	rs, err := signalRRsetFor(tc, dohPath, pathNS)
+	rs, err := signalRRsetFor(tc, ListenersConf{DoHPath: dohPath}, pathNS)
 	if err != nil {
 		t.Fatalf("%+v: %v", tc, err)
 	}
