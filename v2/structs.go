@@ -1542,6 +1542,13 @@ type Sig0Key struct {
 	// carries the last reason for the operator and the KeyState EXTRA-TEXT.
 	ValidationFailed bool
 	ValidationError  string
+	// LastInception is the SIG(0) inception of the most recent UPDATE the
+	// receiver accepted signed by this key, zero when none has been recorded.
+	// An UPDATE signed by the key with an earlier inception is a replay and
+	// is answered BADTIME (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+	// §"Replay"). Persisted in Sig0TrustStore.last_inception, so it survives
+	// a restart.
+	LastInception uint32 `json:",omitempty"`
 	// ApiOwner is set in keystore listings only: the API owner of the zone
 	// the key belongs to, or "-" when that zone is not served here.
 	ApiOwner string `json:",omitempty"`
@@ -1645,8 +1652,26 @@ type Sig0UpdateSigner struct {
 // and approval processes.
 
 type UpdateStatus struct {
-	Zone                  string             // zone that the update applies to
-	ChildZone             string             // zone that the update applies to
+	Zone string // zone that the update applies to
+	// ChildZone is the child delegation a delegation-management UPDATE is
+	// for (CHILD-UPDATE, TRUSTSTORE-UPDATE, NULL-UPDATE), set when the update
+	// is classified. Empty for any other update. Check 5 of
+	// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Processing the UPDATE in
+	// the UPDATE Receiver" compares the signer's name with it.
+	ChildZone string
+	// KeyAndDelegationMixed: the update carries both KEY records and
+	// delegation records of ChildZone. The draft makes that a format error
+	// (check 1): an UPDATE changes the delegation or the KEY RRset, never both.
+	KeyAndDelegationMixed bool
+	// AcceptedKeyName, AcceptedKeyid and AcceptedInception name the SIG(0)
+	// key under which a delegation-management UPDATE was accepted and the
+	// inception of its signature: what the receiver remembers per key for the
+	// replay rule (§"Replay"). Set when the update is approved. The
+	// ZoneUpdater carries the inception into the row of a key it stores,
+	// which matters for a bootstrap UPDATE, whose key has no row before it.
+	AcceptedKeyName       string
+	AcceptedKeyid         uint16
+	AcceptedInception     uint32
 	Type                  string             // auth | child
 	Data                  string             // auth | delegation | key
 	ValidatorKey          *Sig0Key           // key that validated the update
@@ -1673,13 +1698,6 @@ type UpdateStatus struct {
 	Error            bool
 	ErrorMsg         string
 	Status           bool
-
-	// verifications holds the completion channel of every child-key
-	// verification this update's validation started (see
-	// rememberDiscoveredChildKey). Production ignores it. It exists so a test
-	// can wait for the verifier IT caused, rather than cancelling and hoping
-	// the goroutine is gone before the fixture's database is.
-	verifications []<-chan struct{}
 }
 
 type NotifyStatus struct {

@@ -30,8 +30,12 @@ const DefaultSyncLogSize = 10000
 
 // Mechanisms: how the change reached the parent.
 const (
-	SyncMechUpdate      = "UPDATE"
-	SyncMechUpdateKey   = "UPDATE(KEY)" // child key material for the truststore
+	SyncMechUpdate    = "UPDATE"
+	SyncMechUpdateKey = "UPDATE(KEY)" // child key material for the truststore
+	// A null UPDATE: a child asking about the state of its key, which changes
+	// nothing (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Rolling the
+	// SIG(0) Key and Re-bootstrapping").
+	SyncMechUpdateNull  = "UPDATE(null)"
 	SyncMechNotifyCDS   = "NOTIFY(CDS)"
 	SyncMechNotifyCSYNC = "NOTIFY(CSYNC)"
 	SyncMechScanCDS     = "scan(CDS)"
@@ -449,10 +453,13 @@ func (w *syncLogUpdateWriter) WriteMsg(m *dns.Msg) error {
 				Rcode:     dns.RcodeToString[m.Rcode],
 				EDE:       syncLogResponseEDE(m),
 			}
-			switch m.Rcode {
-			case dns.RcodeSuccess:
+			switch {
+			case m.Rcode == dns.RcodeSuccess && w.mechanism == SyncMechUpdateNull:
+				// Accepted, and there was nothing to apply.
+				ev.Outcome = SyncNoChange
+			case m.Rcode == dns.RcodeSuccess:
 				ev.Outcome = SyncApplied
-			case dns.RcodeServerFailure:
+			case m.Rcode == dns.RcodeServerFailure:
 				ev.Outcome = SyncApplyFailed
 			default:
 				ev.Outcome = SyncRefused

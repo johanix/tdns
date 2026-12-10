@@ -264,7 +264,6 @@ childsync:
             mechanisms:      [ at-apex, at-ns ]
             require-dnssec:  true
             manual:          false
-            allow-unvalidated-upload: false
             retry:
                max-attempts: 5
                interval:     10s
@@ -275,14 +274,12 @@ childsync:
             mechanisms:      [ at-apex, at-ns ]
             require-dnssec:  true
             manual:          true
-            allow-unvalidated-upload: false
       # Nothing automatic at all: advertises "manual" only. A child running
       # the default methods will refuse to bootstrap against this.
       locked-down:
          bootstrap:
             mechanisms:      [ ]
             manual:          true
-            allow-unvalidated-upload: false
    # Which DSYNC schemes this parent advertises at _dsync.<zone>. There is
    # deliberately no bootstrap.methods: here — the SVCB advertisement is
    # DERIVED from each zone's bound policy, so a parent cannot advertise

@@ -691,6 +691,15 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 				Validated:  ur.Validated,
 				Trusted:    ur.Trusted,
 			}
+			// The key that signed this UPDATE, being stored: a bootstrap
+			// UPDATE, whose key has no row until this one. Its replay memory
+			// starts at the inception of the UPDATE that was just accepted
+			// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Replay"), and
+			// the REPLACE below must not start it at zero.
+			if us := ur.Status; subcommand == "add" && us != nil && us.AcceptedInception != 0 &&
+				us.AcceptedKeyid == keyrr.KeyTag() && core.EqualNames(us.AcceptedKeyName, keyrr.Header().Name) {
+				tppost.LastInception = us.AcceptedInception
+			}
 
 			// Sig0TrustMgmt reports storage failures two ways: a
 			// returned error (canonicalisation, begin), and resp.Error

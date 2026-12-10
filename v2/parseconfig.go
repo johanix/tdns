@@ -508,7 +508,16 @@ var deprecatedConfigKeys = append([]deprecatedConfigKey{
 	{match: "keybootstrap", exact: true,
 		advice: "top-level `keybootstrap:` is gone; use `childsync.policies.*` and per-zone `delegationpolicy:`"},
 	{match: ".keyupload",
-		advice: "`keyupload:` moved to `childsync.policies.*.bootstrap.allow-unvalidated-upload`"},
+		advice: "`keyupload:` is gone: a validly self-signed bootstrap UPDATE for a delegated child is always queued for validation (draft-ietf-dnsop-delegation-mgmt-via-ddns-03); `childsync.policies.*.bootstrap` decides how the key is validated"},
+	// draft-ietf-dnsop-delegation-mgmt-via-ddns-03: the self-signed bootstrap
+	// UPDATE is the bootstrap mechanism itself, so there is no policy that
+	// refuses it as such (2026-12-10). An error, not a warning: a config that
+	// said false meant "refuse self-signed uploads", and that is not what
+	// happens any more -- the key is stored as known and validated by the
+	// policy's mechanisms, and only manual: true (or no mechanisms) keeps it
+	// from being trusted without an operator.
+	{match: ".allow-unvalidated-upload",
+		advice: "`allow-unvalidated-upload:` is gone (draft-ietf-dnsop-delegation-mgmt-via-ddns-03): a validly self-signed bootstrap UPDATE for a delegated child is always stored as known and queued for validation; use `mechanisms:`, `require-dnssec:` and `manual: true` in the same `bootstrap:` block to decide how, or whether, it becomes trusted, and delete this line"},
 	{match: ".key-verification",
 		advice: "`key-verification:` moved to `childsync.policies.*.bootstrap` (mechanisms, require-dnssec, retry)"},
 	// Both spellings of the block. The key itself is retired either way, so the

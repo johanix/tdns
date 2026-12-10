@@ -423,6 +423,11 @@ func dbMigrateSchema(db *sql.DB) {
 		{"Sig0TrustStore", "validation_failed", "ALTER TABLE Sig0TrustStore ADD COLUMN validation_failed INTEGER NOT NULL DEFAULT 0"},
 		{"Sig0TrustStore", "validation_error", "ALTER TABLE Sig0TrustStore ADD COLUMN validation_error TEXT NOT NULL DEFAULT ''"},
 		{"Sig0TrustStore", "validation_failed_at", "ALTER TABLE Sig0TrustStore ADD COLUMN validation_failed_at TEXT NOT NULL DEFAULT ''"},
+		// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Replay": the SIG(0)
+		// inception of the most recent UPDATE accepted for the key, so that an
+		// UPDATE with an earlier one is refused across a restart too. Zero is
+		// "none recorded yet", which is what every existing row has.
+		{"Sig0TrustStore", "last_inception", "ALTER TABLE Sig0TrustStore ADD COLUMN last_inception INTEGER NOT NULL DEFAULT 0"},
 	}
 
 	for _, m := range migrations {

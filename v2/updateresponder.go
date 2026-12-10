@@ -84,15 +84,16 @@ func UpdateHandler(ctx context.Context, conf *Config) error {
 // was originally missed.
 //
 // us.ValidationRcode is authoritative: ValidateUpdate fails closed by
-// defaulting it to BADSIG on entry, and TrustUpdate defends the same way, so
+// defaulting it to REFUSED on entry, and TrustUpdate defends the same way, so
 // an error return always carries a non-success rcode. The EDE is attached only
 // when one was actually selected — an EDE of 0 is "none recorded", not a
-// meaningful extended error.
+// meaningful extended error — and only to the OPT the response mirrors from
+// the request (RFC 6891 section 7): a request without one gets no EDE.
 func applyValidationFailure(m *dns.Msg, us *UpdateStatus) {
 	rcode := int(us.ValidationRcode)
 	if rcode == dns.RcodeSuccess {
 		// A validation error must never answer NOERROR. ValidateUpdate
-		// defaults ValidationRcode to BADSIG on entry, and TrustUpdate
+		// defaults ValidationRcode to REFUSED on entry, and TrustUpdate
 		// defends the same way, precisely so this cannot happen — fail
 		// closed if some future path forgets to set it. (Carried over from
 		// PR #307, which guarded only the ValidateUpdate branch inline;
@@ -100,28 +101,30 @@ func applyValidationFailure(m *dns.Msg, us *UpdateStatus) {
 		lgHandler.Error("SIG(0) UPDATE rejected but ValidationRcode was left at NOERROR; failing closed with SERVFAIL")
 		rcode = dns.RcodeServerFailure
 	}
-	m.SetRcode(m, rcode)
+	setUpdateRcode(m, rcode)
 	if us.RejectionEDE != 0 {
 		edns0.AttachEDEWithExtraText(m, us.RejectionEDE, us.RejectionEDEText)
 	}
-	// BADSIG(16)/BADKEY(17)/BADTIME(18) are extended rcodes: the header field
-	// is 4 bits, and Pack() refuses Rcode > 0xF unless an OPT RR is present
-	// to carry the upper bits (ErrExtendedRcode). Every path that records
-	// such an rcode today also records an EDE, and AttachEDEToResponse
-	// creates the OPT — but that is an invariant of the current callers, not
-	// of this helper. Guarantee it here: without the OPT the rejection would
-	// fail to pack inside WriteMsg, whose error both rejection paths discard,
-	// and the child would see a TIMEOUT instead of a rejection.
-	//
-	// Test the local rcode that was actually stamped onto m, not
-	// us.ValidationRcode: the fail-closed branch above can substitute a
-	// different value, and the OPT requirement is dictated by whatever will be
-	// packed. (They coincide today — the only substitution is Success→SERVFAIL,
-	// neither of which is extended — but coupling the guard to the packed value
-	// keeps it correct if that ever changes.)
+}
+
+// setUpdateRcode sets the rcode of the UPDATE response m.
+//
+// BADKEY(17) and BADTIME(18) are extended rcodes: the header field is 4 bits,
+// and the upper bits travel in the OPT record, which a response carries only
+// if the request did (RFC 6891 section 7). Pack() refuses an Rcode > 0xF with
+// no OPT to carry it (ErrExtendedRcode), and the child would see a timeout
+// instead of an answer. A delegation-management UPDATE always has an OPT (it
+// is FORMERR otherwise, check 1 of draft-ietf-dnsop-delegation-mgmt-via-ddns-03),
+// so only a plain RFC 2136 update without one can get here; it is answered
+// REFUSED, the nearest rcode that fits the header. The response used to grow
+// an OPT of its own for the purpose, which RFC 6891 does not allow.
+func setUpdateRcode(m *dns.Msg, rcode int) {
 	if rcode > 0xF && m.IsEdns0() == nil {
-		m.SetEdns0(4096, false)
+		lgHandler.Info("extended rcode cannot be sent without an OPT in the request; answering REFUSED",
+			"rcode", dns.RcodeToString[rcode])
+		rcode = dns.RcodeRefused
 	}
+	m.SetRcode(m, rcode)
 }
 
 func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan UpdateRequest) error {
@@ -135,37 +138,26 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 
 	m := new(dns.Msg)
 	m.SetReply(r)
-	var opt *dns.OPT
+	// RFC 6891 section 7: a response carries an OPT record if and only if the
+	// request did. Mirrored here, once, right after SetReply, so that every
+	// answer below has it when the request had one -- the refusals that carry
+	// an EDE, and the NOERROR an applied update gets, which SetReply alone
+	// does not give an OPT -- and none otherwise. The EDE helpers attach only
+	// to an OPT that is already there. The DO bit is the request's.
+	edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
 
 	lgHandler.Info("received UPDATE", "zone", qname, "updateRRs", len(r.Ns), "additionalRRs", len(r.Extra))
 
 	if len(r.Ns) > 0 {
 		lgHandler.Debug("update section RRs", "count", len(r.Ns))
-		//		for _, rr := range r.Ns {
-		//			log.Printf("UpdateResponder: Update RR: %s", rr.String())
-		//		}
 		lgHandler.Debug("update contents", "updates", SprintUpdates(r.Ns))
 	}
 	if len(r.Extra) > 0 {
 		lgHandler.Debug("additional section RRs", "count", len(r.Extra))
 		for _, rr := range r.Extra {
 			lgHandler.Debug("additional RR", "rr", rr.String())
-			if rr.Header().Rrtype == dns.TypeOPT {
-				opt = new(dns.OPT)
-				opt.Hdr.Name = "."
-				opt.Hdr.Rrtype = dns.TypeOPT
-			}
 		}
 	}
-
-	// example of how to populate an OPT RR. This is a DNS Cookie, we're interested in the EDE.
-	//	o := new(dns.OPT)
-	// o.Hdr.Name = "."
-	// o.Hdr.Rrtype = dns.TypeOPT
-	// e := new(dns.EDNS0_COOKIE)
-	// e.Code = dns.EDNS0COOKIE
-	// e.Cookie = "24a5ac.."
-	// o.Option = append(o.Option, e)
 
 	// This is a DNS UPDATE, so the Query Section becomes the Zone Section
 	zone := qname
@@ -221,8 +213,8 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 		lgHandler.Warn("update refused: prerequisites are not supported",
 			"zone", zd.ZoneName, "prerequisites", len(r.Answer))
 		m.SetRcode(r, dns.RcodeNotImplemented)
-		edns0.AttachEDEToResponseWithText(m, dns.ExtendedErrorCodeNotSupported,
-			"UPDATE prerequisites (RFC 2136 section 2.4) are not supported; nothing was changed", false)
+		edns0.AttachEDEWithExtraText(m, dns.ExtendedErrorCodeNotSupported,
+			"UPDATE prerequisites (RFC 2136 section 2.4) are not supported; nothing was changed")
 		w.WriteMsg(m)
 		return nil
 	}
@@ -256,7 +248,6 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 	if zd.Withheld() {
 		lgHandler.Warn("zone is withheld", "qname", qname, "zone", zd.ZoneName)
 		m.SetRcode(r, dns.RcodeServerFailure)
-		edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
 		w.WriteMsg(m)
 		return nil
 	}
@@ -292,24 +283,50 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 	// the child's own name, and the two are the same request.
 	if child, ok := zd.classifyTruststoreUpdate(r.Ns); ok {
 		lgHandler.Info("update carries child key material", "child", child)
-		dur.Status.Type = "TRUSTSTORE-UPDATE"
+		dur.Status.Type = updateTypeTruststore
+		dur.Status.ChildZone = child
 		slw.setChild(zd.ZoneName, child, SyncMechUpdateKey, r.Ns)
 		// Deliberately not gated on allow-child-updates: a truststore update
 		// writes no zone content at all. ApproveTrustUpdate is its gate.
 	} else if keyRR := zd.childKeyRR(r.Ns); keyRR != nil {
 		// Key material for a child that step 0 could not accept as a clean
-		// truststore update: keys for two children, or a key beside another
-		// child's delegation records. Refused HERE, because the classifiers
-		// below would both decline it and drop it into ZONE-UPDATE, where
-		// updatepolicy.zone -- which has no notion of zone cuts -- would be
-		// the only thing standing between a child's KEY and the parent zone.
-		lgHandler.Warn("update rejected: child key material that does not identify a single child",
-			"zone", zd.ZoneName, "owner", keyRR.Header().Name, "updateRRs", len(r.Ns))
-		slw.setChild(zd.ZoneName, keyRR.Header().Name, SyncMechUpdateKey, r.Ns)
-		m.SetRcode(r, dns.RcodeRefused)
-		edns0.AttachEDEToResponse(m, edns0.EDEZoneUpdateRRtypeNotAllowed)
-		w.WriteMsg(m)
-		return nil
+		// truststore update. Two kinds, answered differently.
+		if isChild, child := zd.classifyDelegationUpdate(r.Ns); isChild && child != "" && !viaTsig {
+			// KEY records and delegation records of ONE child: a
+			// delegation-management UPDATE that mixes the two kinds of change
+			// the draft keeps apart ("An UPDATE message MUST NOT contain both
+			// changes to the delegation information and changes to the KEY
+			// RRset", §"Sending the UPDATE"). That is a format error, check 1,
+			// answered after the admission gate like any other check. Classed
+			// as the CHILD-UPDATE it is, so that the gate and the sync log
+			// treat it as one.
+			lgHandler.Info("update mixes KEY and delegation records of one child", "child", child)
+			dur.Status.Type = updateTypeChild
+			dur.Status.ChildZone = child
+			dur.Status.KeyAndDelegationMixed = true
+			slw.setChild(zd.ZoneName, child, SyncMechUpdate, r.Ns)
+			if !zd.Option(OptAllowChildUpdates) {
+				lgHandler.Warn("zone does not allow child updates, ignoring", "zone", zd.ZoneName, "child", child)
+				m.SetRcode(r, dns.RcodeRefused)
+				edns0.AttachEDEToResponse(m, edns0.EDEZoneUpdatesNotAllowed)
+				w.WriteMsg(m)
+				return nil
+			}
+		} else {
+			// Keys for two children, or a key beside another child's
+			// records, or any of it under TSIG. Refused HERE, because the
+			// classifiers below would both decline it and drop it into
+			// ZONE-UPDATE, where updatepolicy.zone -- which has no notion of
+			// zone cuts -- would be the only thing standing between a child's
+			// KEY and the parent zone.
+			lgHandler.Warn("update rejected: child key material that does not identify a single child",
+				"zone", zd.ZoneName, "owner", keyRR.Header().Name, "updateRRs", len(r.Ns))
+			slw.setChild(zd.ZoneName, keyRR.Header().Name, SyncMechUpdateKey, r.Ns)
+			m.SetRcode(r, dns.RcodeRefused)
+			edns0.AttachEDEToResponse(m, edns0.EDEZoneUpdateRRtypeNotAllowed)
+			w.WriteMsg(m)
+			return nil
+		}
 	} else if core.EqualNames(qname, zd.ZoneName) {
 		// Per RFC 2136 the QNAME is the zone being updated, so the apex here
 		// says nothing about what is being changed. The update section does.
@@ -317,10 +334,30 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 
 		if isChildUpdate && childDel != "" {
 			lgHandler.Info("update targets child delegation", "child", childDel)
-			dur.Status.Type = "CHILD-UPDATE"
+			dur.Status.Type = updateTypeChild
+			dur.Status.ChildZone = childDel
 			slw.setChild(zd.ZoneName, childDel, SyncMechUpdate, r.Ns)
 			if !zd.Option(OptAllowChildUpdates) {
 				lgHandler.Warn("zone does not allow child updates, ignoring", "zone", zd.ZoneName, "child", childDel)
+				m.SetRcode(r, dns.RcodeRefused)
+				edns0.AttachEDEToResponse(m, edns0.EDEZoneUpdatesNotAllowed)
+				w.WriteMsg(m)
+				return nil
+			}
+		} else if child, ok := zd.nullUpdateChild(r, viaTsig); ok {
+			// A null UPDATE: a child asking about the state of its key
+			// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Rolling the
+			// SIG(0) Key and Re-bootstrapping"). It is a child's request, so
+			// allow-child-updates admits it and allow-updates, which is about
+			// the zone's own data, does not come into it. It used to be a
+			// ZONE-UPDATE, refused on a parent that takes no updates to its
+			// own data, and handed to the ZoneUpdater on one that does.
+			lgHandler.Info("null UPDATE from child", "child", child)
+			dur.Status.Type = updateTypeNull
+			dur.Status.ChildZone = child
+			slw.setChild(zd.ZoneName, child, SyncMechUpdateNull, nil)
+			if !zd.Option(OptAllowChildUpdates) {
+				lgHandler.Warn("zone does not allow child updates, ignoring null UPDATE", "zone", zd.ZoneName, "child", child)
 				m.SetRcode(r, dns.RcodeRefused)
 				edns0.AttachEDEToResponse(m, edns0.EDEZoneUpdatesNotAllowed)
 				w.WriteMsg(m)
@@ -354,7 +391,8 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 	} else if zd.IsChildDelegation(qname) {
 		zd.Logger.Printf("UpdateResponder: zone %s: qname %s is the name of an existing child zone",
 			zd.ZoneName, qname)
-		dur.Status.Type = "CHILD-UPDATE"
+		dur.Status.Type = updateTypeChild
+		dur.Status.ChildZone = qname
 		slw.setChild(zd.ZoneName, qname, SyncMechUpdate, r.Ns)
 		if !zd.Option(OptAllowChildUpdates) {
 			lgHandler.Warn("zone does not allow child updates, ignoring", "zone", zd.ZoneName, "qname", qname)
@@ -378,17 +416,14 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 		}
 	}
 
-	// Now we know that the update is for the zd.ZoneName zone, whether it is a child delegation update
-	// or an update of auth data. In both cases we should validate the update and then see
-	// if the update policy allows the update.
-
-	// XXX: Note that the validation process may find that the update is signed by a previously
-	// unknown key. If so that key will be looked up and if possible (according to policy) be
-	// validated and trusted.
-
-	// XXX: Also note that if the SIG(0) key is present in a zone that we are authoritative for (i.e.
-	// this is an update to auth data) then the update will validate and the SIG(0) key will be
-	// trusted. We always trust SIG(0) keys in the zone we are authoritative for.
+	// Now we know that the update is for the zd.ZoneName zone, whether it is a
+	// delegation-management UPDATE from a child or an update of the zone's own
+	// data. Either way it is authenticated and then judged against policy.
+	//
+	// A SIG(0) key is never looked up in the DNS here: an unknown signer is
+	// BADKEY, and the child bootstraps its key (draft check 2). The zone's own
+	// SIG(0) keys are in the truststore, trusted, so an update of the zone's
+	// own data signed by one of them validates and is trusted.
 
 	// applyValidationFailure is deliberately shared by all three rejection
 	// paths below: ValidateUpdate, TrustUpdate, and ApproveUpdate. They
@@ -403,12 +438,52 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 		return zd.respondTsigUpdate(ctx, w, m, r, dur, updateq)
 	}
 
+	// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Processing the UPDATE in
+	// the UPDATE Receiver", check 1 (format), for a delegation-management
+	// UPDATE only, after the admission gates and before any signature work.
+	// An ordinary RFC 2136 update of the zone's own data is not held to it:
+	// the draft does not cover those, and nsupdate-style clients do not always
+	// send an OPT.
+	if isDelegationManagementUpdate(dur.Status.Type) {
+		if r.IsEdns0() == nil {
+			// "An UPDATE MUST include an OPT record": the answers this
+			// mechanism uses (BADKEY, BADTIME, the EDEs) cannot be conveyed
+			// without one. FORMERR fits the header, and the response carries
+			// no OPT and so no EDE, because the request had none.
+			lgHandler.Warn("delegation-management UPDATE without an OPT record: FORMERR",
+				"zone", zd.ZoneName, "child", dur.Status.ChildZone, "type", dur.Status.Type)
+			dur.Status.ValidationRcode = dns.RcodeFormatError
+			setUpdateRcode(m, dns.RcodeFormatError)
+			w.WriteMsg(m)
+			return nil
+		}
+		if dur.Status.KeyAndDelegationMixed {
+			lgHandler.Warn("delegation-management UPDATE mixes KEY and delegation records: FORMERR",
+				"zone", zd.ZoneName, "child", dur.Status.ChildZone)
+			dur.Status.ValidationRcode = dns.RcodeFormatError
+			dur.Status.RejectionEDE = edns0.EDESig0FormatError
+			dur.Status.RejectionEDEText = "an UPDATE changes the delegation or the KEY RRset, never both"
+			applyValidationFailure(m, dur.Status)
+			w.WriteMsg(m)
+			return nil
+		}
+	}
+
 	err := zd.ValidateUpdate(ctx, r, dur.Wire, dur.Status)
 	if err != nil {
 		zd.Logger.Printf("Error from ValidateUpdate(): %v", err)
 		applyValidationFailure(m, dur.Status)
 		w.WriteMsg(m)
 		return err
+	}
+
+	// The null UPDATE rate limit, per child (§"Denial of Service"). Taken
+	// only once a signature has verified with a key the receiver knows, so
+	// that null UPDATEs anyone can forge in a child's name cannot use up that
+	// child's allowance; an unknown key is BADKEY at no cost anyway.
+	if dur.Status.Type == updateTypeNull && dur.Status.Validated &&
+		!nullUpdates.allow(dur.Status.ChildZone, time.Now()) {
+		return zd.refuseRateLimitedNullUpdate(w, m, dur.Status)
 	}
 
 	// Now we have the update validated by one or more keys, but we don't yet know if any of these keys
@@ -422,23 +497,47 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 		return err
 	}
 
-	//	log.Printf("UpdateResponder: isdel=%v ValidateAndTrustUpdate returned rcode=%d, validated=%t, trusted=%t, signername=%s",
-	//		isdel, rcode, validated, trusted, signername)
 	lgHandler.Info("update status", "type", dur.Status.Type, "rcode", dur.Status.ValidationRcode, "validated", dur.Status.Validated, "trusted", dur.Status.ValidatedByTrustedKey, "signer", dur.Status.SignerName)
+
+	// Check 5 (authorization): a delegation-management UPDATE signed by a
+	// trusted key is allowed only if that key's name is the child's, exactly
+	// (authorizedChildSigner). The signer it names is the one the update
+	// policy then judges. A bootstrap UPDATE whose key is not yet trusted is
+	// exempt (check 4 sends it to the bootstrap instead), and so is anything
+	// that is not a delegation-management UPDATE.
+	if isDelegationManagementUpdate(dur.Status.Type) && dur.Status.ValidatedByTrustedKey {
+		signer := authorizedChildSigner(dur.Status)
+		if signer == nil {
+			lgHandler.Warn("delegation-management UPDATE refused: not signed by the child's own trusted key",
+				"zone", zd.ZoneName, "child", dur.Status.ChildZone, "signer", dur.Status.SignerName, "type", dur.Status.Type)
+			dur.Status.Approved = false
+			dur.Status.ValidationRcode = dns.RcodeRefused
+			dur.Status.RejectionEDE = edns0.EDEZoneUpdateOwnerOutsidePolicy
+			dur.Status.RejectionEDEText = fmt.Sprintf("signer %s is not the child %s; only the child's own SIG(0) key may change its delegation",
+				dur.Status.SignerName, dur.Status.ChildZone)
+			applyValidationFailure(m, dur.Status)
+			w.WriteMsg(m)
+			return nil
+		}
+		dur.Status.SignerName = signer.Name
+	}
+
+	// A null UPDATE is answered here and goes no further: there is nothing to
+	// approve and nothing to apply.
+	if dur.Status.Type == updateTypeNull {
+		return zd.answerNullUpdate(w, m, dur.Status)
+	}
 
 	if dur.Status.ValidationRcode != dns.RcodeSuccess {
 		lgHandler.Error("error verifying DNS UPDATE, most likely ignoring contents")
-		// Don't return here — this might be an unvalidated key upload
-		// that ApproveUpdate accepts despite the validation failure.
-		// The final rcode and EDE are decided after ApproveUpdate
-		// returns (see below).
+		// Don't return here: the final rcode and EDE are decided after
+		// ApproveUpdate returns (see below).
 	}
 
-	// rcode from validation is input to ApproveUpdate only to enable the possibility of upload of unvalidated keys
 	approved, updatezone, err := zd.ApproveUpdate(zone, dur.Status, r)
 	dur.Status.Approved = approved
 	if !updatezone {
-		dur.Status.Type = "TRUSTSTORE-UPDATE"
+		dur.Status.Type = updateTypeTruststore
 	}
 	if err != nil {
 		lgHandler.Error("error from ApproveUpdate, ignoring update", "err", err)
@@ -468,14 +567,14 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 		finalRcode = dns.RcodeRefused
 	}
 	if dur.Status.RejectionEDE != 0 {
-		edns0.AttachEDEToResponse(m, dur.Status.RejectionEDE)
+		edns0.AttachEDEWithExtraText(m, dur.Status.RejectionEDE, dur.Status.RejectionEDEText)
 	}
 
 	// A rejected update is answered immediately: there is nothing to wait for.
 	// An approved one is NOT answered here -- see below, where the response is
 	// sent only after the update has actually been applied.
 	if !dur.Status.Approved {
-		m = m.SetRcode(m, finalRcode)
+		setUpdateRcode(m, finalRcode)
 		w.WriteMsg(m)
 		lgHandler.Warn("ApproveUpdate rejected the update, ignored")
 		for _, rr := range r.Ns {
@@ -496,6 +595,19 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 		zd.Logger.Printf("DnsEngine: Update validated and approved. Queued for zone update.")
 	} else {
 		zd.Logger.Printf("DnsEngine: Update NOT validated BUT still approved. Queued for zone update.")
+	}
+
+	// An accepted delegation-management UPDATE: its signature's inception is
+	// the key's last accepted inception from now on (§"Replay"). For a change
+	// signed by the child's trusted key that is the key check 5 named; for a
+	// bootstrap UPDATE it is the key being bootstrapped, which the ZoneUpdater
+	// stores with it.
+	if isDelegationManagementUpdate(dur.Status.Type) {
+		if dur.Status.ValidatedByTrustedKey {
+			zd.noteAcceptedSigner(dur.Status, authorizedChildSigner(dur.Status))
+		} else {
+			zd.noteAcceptedSigner(dur.Status, firstValidatedSigner(dur.Status))
+		}
 	}
 
 	// dump.P(dur.Status)
@@ -560,8 +672,8 @@ func answerWhenApplied(ctx context.Context, w dns.ResponseWriter, m *dns.Msg, re
 		lgHandler.Warn("too many updates waiting to be applied; answering SERVFAIL",
 			"zone", req.ZoneName, "limit", maxUpdatesAwaitingAnswer)
 		m.SetRcode(m, dns.RcodeServerFailure)
-		edns0.AttachEDEToResponseWithText(m, edns0.EDEZoneUpdateNotApplied,
-			"too many updates waiting to be applied; retry", false)
+		edns0.AttachEDEWithExtraText(m, edns0.EDEZoneUpdateNotApplied,
+			"too many updates waiting to be applied; retry")
 		w.WriteMsg(m)
 		return nil
 	}
@@ -647,7 +759,7 @@ func answerUpdateOutcome(w dns.ResponseWriter, m *dns.Msg, req UpdateRequest, re
 			if len(text) > 300 {
 				text = text[:300]
 			}
-			edns0.AttachEDEToResponseWithText(m, edns0.EDEZoneUpdateNotApplied, text, false)
+			edns0.AttachEDEWithExtraText(m, edns0.EDEZoneUpdateNotApplied, text)
 		case res.Err != nil:
 			// The update was refused or could not be made durable. SERVFAIL is
 			// the honest answer: the client learns to retry or escalate,
@@ -706,7 +818,7 @@ func (zd *ZoneData) answerOwnDelegationUpdate(ctx context.Context, w dns.Respons
 		if len(text) > 300 {
 			text = text[:300]
 		}
-		edns0.AttachEDEToResponseWithText(m, edns0.EDEZoneUpdateNotApplied, text, false)
+		edns0.AttachEDEWithExtraText(m, edns0.EDEZoneUpdateNotApplied, text)
 	} else {
 		lgHandler.Info("update applied parent-first", "zone", req.ZoneName, "msg", msg)
 		m.SetRcode(m, finalRcode)
@@ -768,11 +880,11 @@ func updateWaitBound(zone string) time.Duration {
 func (zd *ZoneData) ApproveUpdate(zone string, us *UpdateStatus, r *dns.Msg) (bool, bool, error) {
 	// dump.P(us)
 	switch us.Type {
-	case "CHILD-UPDATE":
+	case updateTypeChild:
 		return zd.ApproveChildUpdate(zone, us, r)
 	case "ZONE-UPDATE":
 		return zd.ApproveAuthUpdate(zone, us, r)
-	case "TRUSTSTORE-UPDATE":
+	case updateTypeTruststore:
 		// XXX: Perhaps there should be a separate function for approval of truststore updates?
 		// XXX: Then the ApproveChildUpdate() could be simplified.
 		return zd.ApproveTrustUpdate(zone, us, r)
@@ -781,15 +893,12 @@ func (zd *ZoneData) ApproveUpdate(zone string, us *UpdateStatus, r *dns.Msg) (bo
 	}
 }
 
-// Child updates are either validated updates for child delegation data,
-// or unvalidated key upload requests.
+// Child updates are validated updates for child delegation data, signed by
+// the child's trusted key.
 // Returns approved, updatezone, error
 func (zd *ZoneData) ApproveChildUpdate(zone string, us *UpdateStatus, r *dns.Msg) (bool, bool, error) {
-	un := ""
-	if us.ValidationRcode != dns.RcodeSuccess || !us.Validated {
-		un = "un"
-	}
-	lgHandler.Info("analysing child update", "validated", un == "", "policyType", zd.UpdatePolicy.Child.Type, "allowedRRtypes", zd.UpdatePolicy.Child.RRtypes)
+	lgHandler.Info("analysing child update", "validated", us.ValidationRcode == dns.RcodeSuccess && us.Validated,
+		"policyType", zd.UpdatePolicy.Child.Type, "allowedRRtypes", zd.UpdatePolicy.Child.RRtypes)
 
 	// A CHILD-UPDATE carries delegation data. Key material is a truststore
 	// matter, and step 0 of UpdateResponder classified every KEY-only update
@@ -810,76 +919,30 @@ func (zd *ZoneData) ApproveChildUpdate(zone string, us *UpdateStatus, r *dns.Msg
 		}
 	}
 
-	// With key material refused above, the unvalidated-KEY-upload allowance
-	// below is reached only to be declined: an untrusted signer asking to
-	// change delegation data is refused on the first record. The allowance
-	// itself now lives in ApproveTrustUpdate, which is where a KEY upload is
-	// classified to.
-	unvalidatedKeyUpload := false
-	for i := 0; i <= len(r.Ns)-1; i++ {
-		rr := r.Ns[i]
-		// rrname := rr.Header().Name
-		rrtype := rr.Header().Rrtype
-		rrclass := rr.Header().Class
-
-		// Requirement for unvalidated key upload:
-		// 1. Bound delegationpolicy has allow-unvalidated-upload: true
-		// 2. Single RR in Update section, which is a KEY
-		// 3. Class is not NONE or ANY (i.e. not a removal, but an add)
-		// 4. Name of key must be == existing delegation
-		lgHandler.Debug("ApproveChildUpdate checking RR", "rrtype", dns.TypeToString[rrtype], "delegationpolicy", zd.boundDelegationPolicy().Name, "class", dns.ClassToString[rrclass], "updateRRs", len(r.Ns))
-
-		if !us.ValidatedByTrustedKey {
-			// If the update is not trusted (i.e. validated against a trusted key) it should be
-			// rejected, except in the special case of unvalidated key uploads.
-
-			if rrtype != dns.TypeKEY {
-				us.Approved = false
-				lgHandler.Warn("child update rejected: signed by untrusted key", "rrtype", dns.TypeToString[rrtype])
-				return false, false, nil
-			}
-
-			if rrclass == dns.ClassNONE || rrclass == dns.ClassANY {
-				us.Approved = false
-				lgHandler.Warn("child update rejected: KEY delete signed by untrusted key")
-				return false, false, nil
-			}
-
-			if len(r.Ns) != 1 {
-				us.Approved = false
-				lgHandler.Warn("child update rejected: only a single KEY record allowed from untrusted key")
-				return false, false, nil
-			}
-
-			// This is the special case that we allow for unvalidated key uploads.
-			if zoneAllowsUnvalidatedUpload(zd) {
-				lgHandler.Info("child update approved: unvalidated KEY upload")
-				unvalidatedKeyUpload = true
-			}
+	// A change to delegation data must be signed by a trusted key; check 5 in
+	// UpdateResponder has already made sure that key is the child's own. The
+	// only untrusted signer the update path accepts at all is a bootstrap
+	// UPDATE's own key, and that is a TRUSTSTORE-UPDATE, not this.
+	if us.ValidationRcode != dns.RcodeSuccess || !us.Validated {
+		us.Approved = false
+		if us.RejectionEDE == 0 {
+			us.RejectionEDE = edns0.EDESig0BadSignature
 		}
+		lgHandler.Warn("update rejected: signature did not validate")
+		return false, false, nil
+	}
+	if !us.ValidatedByTrustedKey {
+		us.Approved = false
+		us.RejectionEDE = edns0.EDESig0KeyKnownButNotTrusted
+		lgHandler.Warn("update rejected: signature validated but key not trusted")
+		return false, false, nil
+	}
 
-		// Past the unvalidated key upload; from here update MUST be validated
-		if (us.ValidationRcode != dns.RcodeSuccess || !us.Validated) && !unvalidatedKeyUpload {
-			us.Approved = false
-			if us.RejectionEDE == 0 {
-				us.RejectionEDE = edns0.EDESig0BadSignature
-			}
-			lgHandler.Warn("update rejected: signature did not validate")
-			return false, false, nil
-		}
-
-		if !us.ValidatedByTrustedKey && !unvalidatedKeyUpload {
-			us.Approved = false
-			us.RejectionEDE = edns0.EDESig0KeyKnownButNotTrusted
-			lgHandler.Warn("update rejected: signature validated but key not trusted")
-			return false, false, nil
-		}
-
+	for _, rr := range r.Ns {
+		lgHandler.Debug("ApproveChildUpdate checking RR", "rrtype", dns.TypeToString[rr.Header().Rrtype],
+			"class", dns.ClassToString[rr.Header().Class], "updateRRs", len(r.Ns))
 		// The policy itself, shared with ApproveAuthUpdate and with the
-		// DSYNC API handler. Called here rather than after the loop so the
-		// interleaving with the SIG(0) checks above is unchanged: an update
-		// whose first record fails policy and whose second fails validation
-		// still reports the policy failure.
+		// DSYNC API handler.
 		if ok, ede := evalUpdatePolicyRR(zd.UpdatePolicy.Child, us.SignerName, rr, "update"); !ok {
 			us.Approved = false
 			us.RejectionEDE = ede
@@ -888,7 +951,6 @@ func (zd *ZoneData) ApproveChildUpdate(zone string, us *UpdateStatus, r *dns.Msg
 	}
 	us.Approved = true
 	lgHandler.Info("child update approved")
-	updateZone := !unvalidatedKeyUpload
 
 	// Coherence: the policy above decided whether this child MAY change these
 	// RRtypes. Whether the delegation that results still works is a separate
@@ -930,7 +992,7 @@ func (zd *ZoneData) ApproveChildUpdate(zone string, us *UpdateStatus, r *dns.Msg
 		return false, false, cerr
 	}
 
-	return true, updateZone, nil
+	return true, true, nil
 }
 
 // delegationCoherenceEDE picks the code that says what actually happened.
@@ -999,19 +1061,15 @@ func (zd *ZoneData) ApproveAuthUpdate(zone string, us *UpdateStatus, r *dns.Msg)
 	return true, true, nil
 }
 
-// Trust updates are either validated updates (signed by already trusted key) or unvalidated
-// (selfsigned initial uploads of key). In both cases the update section must only contain a
-// single KEY RR.
+// Trust updates are either validated updates (signed by an already trusted
+// key) or bootstrap UPDATEs (self-signed uploads of the key they add). In both
+// cases the update section must only contain a single KEY RR, or the
+// bootstrap DEL ANY KEY + ADD KEY.
 // Returns approved, updatezone, error
 func (zd *ZoneData) ApproveTrustUpdate(zone string, us *UpdateStatus, r *dns.Msg) (bool, bool, error) {
 	lgHandler.Info("approving trust update", "zone", zone)
-	un := ""
-	if us.ValidationRcode != dns.RcodeSuccess || !us.Validated {
-		un = "un"
-	}
-	lgHandler.Info("analysing trust update", "validated", un == "", "policyType", zd.UpdatePolicy.Child.Type, "allowedRRtypes", zd.UpdatePolicy.Child.RRtypes)
-
-	unvalidatedKeyUpload := false
+	lgHandler.Info("analysing trust update", "validated", us.ValidationRcode == dns.RcodeSuccess && us.Validated,
+		"policyType", zd.UpdatePolicy.Child.Type, "allowedRRtypes", zd.UpdatePolicy.Child.RRtypes)
 
 	// A trust update is either a single KEY RR, or the self-signed bootstrap
 	// ceremony "DEL <child> ANY KEY" + "ADD <child> KEY" (draft §"Bootstrapping
@@ -1031,21 +1089,47 @@ func (zd *ZoneData) ApproveTrustUpdate(zone string, us *UpdateStatus, r *dns.Msg
 	if isCeremony {
 		rr = addKey // operate on the ADD KEY; the DEL is handled by the apply path
 	}
-	// rrname := rr.Header().Name
 	rrtype := rr.Header().Rrtype
 	rrclass := rr.Header().Class
 
-	// Requirement for unvalidated key upload:
-	// 1. Bound delegationpolicy has allow-unvalidated-upload: true
-	// 2. Single RR in Update section, which is a KEY
-	// 3. Class is not NONE or ANY (i.e. not a removal, but an add)
-	// 4. Name of key must be == existing delegation
 	lgHandler.Debug("ApproveTrustUpdate checking RR", "rrtype", dns.TypeToString[rrtype], "delegationpolicy", zd.boundDelegationPolicy().Name, "class", dns.ClassToString[rrclass], "updateRRs", len(r.Ns))
+
+	// A child's key, or nobody's. The receiver keeps SIG(0) keys for the
+	// children it delegates to, and a key is not stored for any other name:
+	// "if the key is not queued (e.g., because the name is not delegated), the
+	// response is REFUSED" (draft §"Bootstrapping the Child's Key"; §"Denial
+	// of Service": refuse "bootstrap UPDATEs for names that are not
+	// delegated"). The classifier sends only a child's key material here, but
+	// ValidateUpdate re-types a self-signed key upload as a TRUSTSTORE-UPDATE
+	// whatever it was classified as, so a ceremony for an in-zone name that is
+	// no delegation, admitted as a ZONE-UPDATE under allow-updates, used to
+	// reach the truststore past every delegation check.
+	if !zd.IsChildDelegation(rr.Header().Name) {
+		us.Approved = false
+		us.RejectionEDE = edns0.EDEZoneUpdateOwnerOutsidePolicy
+		us.RejectionEDEText = fmt.Sprintf("%s is not a child delegation of %s; SIG(0) keys are kept only for delegated children",
+			rr.Header().Name, zd.ZoneName)
+		lgHandler.Warn("trust update rejected: the key's owner is not a child delegation",
+			"zone", zone, "owner", rr.Header().Name, "signer", us.SignerName)
+		return false, false, nil
+	}
+
+	// A key of an algorithm the receiver does not accept is not stored, by a
+	// bootstrap or by a rollover signed with the child's trusted key
+	// (sig0RefusedAlgorithms; draft §"Choice of SIG(0) Signature Algorithm").
+	if key, isKey := rr.(*dns.KEY); isKey && rrclass == dns.ClassINET && sig0AlgorithmRefused(key.Algorithm) {
+		us.Approved = false
+		us.RejectionEDE = edns0.EDESig0AlgorithmNotAccepted
+		us.RejectionEDEText = sig0AlgorithmRefusedText(key.Algorithm)
+		lgHandler.Warn("trust update rejected: the key's algorithm is not accepted",
+			"zone", zone, "owner", key.Hdr.Name, "keyid", key.KeyTag(), "algorithm", sig0AlgorithmName(key.Algorithm))
+		return false, false, nil
+	}
 
 	// A key this child retired with a trusted UPDATE is not taken back: not
 	// as a self-signed upload, not as the bootstrap ceremony, not from the
-	// child's trusted key (truststore_tombstone.go). Asked before the upload
-	// allowances below, so that the child is told why instead of being left
+	// child's trusted key (truststore_tombstone.go). Asked before the
+	// bootstrap below, so that the child is told why instead of being left
 	// to wait for a verification that would never start.
 	if key, isKey := rr.(*dns.KEY); isKey && rrclass == dns.ClassINET && zd.KeyDB != nil {
 		dead, deletedAt, terr := zd.KeyDB.Sig0KeyTombstoned(key.Hdr.Name, key)
@@ -1064,10 +1148,18 @@ func (zd *ZoneData) ApproveTrustUpdate(zone string, us *UpdateStatus, r *dns.Msg
 		}
 	}
 
-	if !us.ValidatedByTrustedKey {
-		// If the update is not trusted (i.e. validated against a trusted key) it should be
-		// rejected, except in the special case of unvalidated key uploads.
+	if us.ValidationRcode != dns.RcodeSuccess || !us.Validated {
+		us.Approved = false
+		if us.RejectionEDE == 0 {
+			us.RejectionEDE = edns0.EDESig0BadSignature
+		}
+		lgHandler.Warn("trust update rejected: signature did not validate")
+		return false, false, nil
+	}
 
+	if !us.ValidatedByTrustedKey {
+		// Not signed by a trusted key: acceptable only as the bootstrap
+		// UPDATE, the key adding itself.
 		if rrtype != dns.TypeKEY {
 			us.Approved = false
 			us.RejectionEDE = edns0.EDEZoneUpdateRRtypeNotAllowed
@@ -1082,52 +1174,29 @@ func (zd *ZoneData) ApproveTrustUpdate(zone string, us *UpdateStatus, r *dns.Msg
 			return false, false, nil
 		}
 
-		//		if len(r.Ns) != 1 {
-		//			us.Approved = false
-		//			us.Log("ApproveChildUpdate: update of KEY RRset rejected (only a single KEY record allowed to be added by untrusted key)")
-		//			return false, false, nil
-		//		}
-
-		// This is the special case that we allow for unvalidated key uploads.
-		if zoneAllowsUnvalidatedUpload(zd) {
-			lgHandler.Info("trust update approved: unvalidated KEY upload")
-			unvalidatedKeyUpload = true
-			us.Approved = true
-			return true, false, nil
+		// The bootstrap UPDATE (draft §"Bootstrapping the Child's Key"): a
+		// validly self-signed upload is stored as known -- not trusted -- and
+		// queued for validation by the methods the delegation policy allows
+		// (the ZoneUpdater stores it and starts that). It is the mechanism
+		// itself, so no policy refuses it as such: with no mechanisms, or
+		// manual: true, the key stays known until an operator trusts it. The
+		// response is NOERROR, which does not say the key is trusted.
+		//
+		// Self-signed: the key that made the verified signature is the key
+		// being added. Any other untrusted signer adding a key is not a
+		// bootstrap, and adds nothing.
+		key, _ := rr.(*dns.KEY)
+		if !selfSignedUpload(us, key) {
+			us.Approved = false
+			us.RejectionEDE = edns0.EDESig0KeyKnownButNotTrusted
+			lgHandler.Warn("trust update rejected: KEY added by an untrusted key other than itself",
+				"zone", zone, "owner", rr.Header().Name, "signer", us.SignerName)
+			return false, false, nil
 		}
-
-		// And this is that policy saying no, which is a different thing from
-		// every other reason an UPDATE gets REFUSED and has to say so. The
-		// operator has deliberately declined to take keys on trust; what the
-		// child needs to learn is that the ceremony it just attempted is not
-		// the way in, and that publishing the KEY where the parent can fetch
-		// and validate it is. Falling through to the generic
-		// "signature did not validate" below told it none of that, and carried
-		// no EDE at all, so the child could not tell policy from a wrong
-		// target or an ACL (#570).
-		us.Approved = false
-		us.RejectionEDE = edns0.EDESig0UnvalidatedUploadNotAccepted
-		lgHandler.Warn("trust update rejected: unvalidated KEY upload not accepted by policy",
-			"zone", zone, "signer", us.SignerName,
-			"delegationpolicy", zd.boundDelegationPolicy().Name)
-		return false, false, nil
-	}
-
-	// Past the unvalidated key upload; from here update MUST be validated
-	if (us.ValidationRcode != dns.RcodeSuccess || !us.Validated) && !unvalidatedKeyUpload {
-		us.Approved = false
-		if us.RejectionEDE == 0 {
-			us.RejectionEDE = edns0.EDESig0BadSignature
-		}
-		lgHandler.Warn("trust update rejected: signature did not validate")
-		return false, false, nil
-	}
-
-	if !us.ValidatedByTrustedKey && !unvalidatedKeyUpload {
-		us.Approved = false
-		us.RejectionEDE = edns0.EDESig0KeyKnownButNotTrusted
-		lgHandler.Warn("trust update rejected: signature validated but key not trusted")
-		return false, false, nil
+		lgHandler.Info("trust update approved: bootstrap UPDATE, key stored as known and queued for validation",
+			"zone", zone, "child", key.Hdr.Name, "keyid", key.KeyTag(), "delegationpolicy", zd.boundDelegationPolicy().Name)
+		us.Approved = true
+		return true, false, nil
 	}
 
 	if !zd.UpdatePolicy.Child.RRtypes[rrtype] {
@@ -1181,6 +1250,30 @@ func (zd *ZoneData) ApproveTrustUpdate(zone string, us *UpdateStatus, r *dns.Msg
 	return true, false, nil
 }
 
+// selfSignedUpload reports whether key is the key of a signer of the update
+// whose own signature verified, and which ValidateUpdate took from the update
+// itself as a bootstrap (a first upload, or a re-bootstrap of a known key that
+// reBootstrapDecision let through): the bootstrap UPDATE's self-signature. A
+// known key that is not being bootstrapped -- one whose verification is still
+// running, say -- does not qualify; it is already queued, and the answer to it
+// is that it is known but not trusted.
+func selfSignedUpload(us *UpdateStatus, key *dns.KEY) bool {
+	if us == nil || key == nil {
+		return false
+	}
+	for _, s := range us.Signers {
+		if !s.Validated || s.Sig0Key == nil || s.Sig0Key.Source != "child-key-upload" {
+			continue
+		}
+		k := s.Sig0Key.Key
+		if core.EqualNames(s.Name, key.Hdr.Name) && k.Flags == key.Flags && k.Protocol == key.Protocol &&
+			k.Algorithm == key.Algorithm && k.PublicKey == key.PublicKey {
+			return true
+		}
+	}
+	return false
+}
+
 // firstKeyRR returns the first KEY record in an update section, or nil. The
 // record rather than a bool, so the caller can name the owner it refused.
 func firstKeyRR(rrs []dns.RR) dns.RR {
@@ -1201,7 +1294,7 @@ func firstKeyRR(rrs []dns.RR) dns.RR {
 // control, and hands the parent's signer an RRset at a cut to sign. The record
 // belongs in the truststore, which is what the child is asking for by sending
 // it: this is the SIG(0) bootstrap of
-// draft-ietf-dnsop-delegation-mgmt-via-ddns-02 §"Bootstrapping the Child's
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Bootstrapping the Child's
 // Key".
 //
 // THE REGRESSION. ValidateUpdate also recognises a self-signed KEY upload and

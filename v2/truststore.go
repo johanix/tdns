@@ -36,8 +36,18 @@ type TmpSig0Key struct {
 func (kdb *KeyDB) Sig0TrustMgmt(tx *Tx, tp TruststorePost) (*TruststoreResponse, error) {
 
 	const (
+		// last_inception is carried over, not reset: REPLACE deletes the old
+		// row and inserts a new one, so every column it does not name goes
+		// back to its default, and a replay memory that a re-upload of the
+		// same key could clear would let a captured UPDATE be replayed after
+		// it (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Replay"). A
+		// non-zero tp.LastInception -- the inception of the bootstrap UPDATE
+		// that is storing this key, which the receiver just accepted -- wins;
+		// otherwise the old row's value stays. The VALUES are evaluated before
+		// the REPLACE removes that row.
 		addkeysql = `
-INSERT OR REPLACE INTO Sig0TrustStore (zonename, keyid, validated, dnssecvalidated, trusted, source, keyrr) VALUES (?, ?, ?, ?, ?, ?, ?)`
+INSERT OR REPLACE INTO Sig0TrustStore (zonename, keyid, validated, dnssecvalidated, trusted, source, keyrr, last_inception) VALUES (?, ?, ?, ?, ?, ?, ?,
+ COALESCE(NULLIF(?, 0), (SELECT last_inception FROM Sig0TrustStore WHERE zonename=? AND keyid=?), 0))`
 		// IGNORE, not REPLACE, and only for src=dns. A discovered key is
 		// recorded with trusted=0, so REPLACE could DEMOTE a row that
 		// verification had just promoted: two concurrent first updates from
@@ -50,7 +60,7 @@ INSERT OR REPLACE INTO Sig0TrustStore (zonename, keyid, validated, dnssecvalidat
 		adddiscoveredkeysql = `
 INSERT OR IGNORE INTO Sig0TrustStore (zonename, keyid, validated, dnssecvalidated, trusted, source, keyrr) VALUES (?, ?, ?, ?, ?, ?, ?)`
 		getallchildsig0keyssql = `
-SELECT zonename, keyid, validated, dnssecvalidated, trusted, source, keyrr, validation_failed, validation_error FROM Sig0TrustStore`
+SELECT zonename, keyid, validated, dnssecvalidated, trusted, source, keyrr, validation_failed, validation_error, last_inception FROM Sig0TrustStore`
 		getonechildsig0keyssql = `
 SELECT zonename, keyid, validated, dnssecvalidated, trusted, source, keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 		childsig0keyupdatetrustsql = `
@@ -107,10 +117,11 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 		var keyname, keyrrstr, source, validationError string
 		var keyid int
 		var validated, dnssecvalidated, trusted, validationFailed bool
+		var lastInception int64
 
 		tmp2 := map[string]Sig0Key{}
 		for rows.Next() {
-			err := rows.Scan(&keyname, &keyid, &validated, &dnssecvalidated, &trusted, &source, &keyrrstr, &validationFailed, &validationError)
+			err := rows.Scan(&keyname, &keyid, &validated, &dnssecvalidated, &trusted, &source, &keyrrstr, &validationFailed, &validationError, &lastInception)
 			if err != nil {
 				return nil, fmt.Errorf("error from rows.Scan(): %v", err)
 			}
@@ -125,6 +136,7 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 				Keystr:           keyrrstr,
 				ValidationFailed: validationFailed,
 				ValidationError:  validationError,
+				LastInception:    uint32(lastInception),
 			}
 		}
 		resp.ChildSig0keys = tmp2
@@ -171,7 +183,7 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 		//    verification that can promote it has a row to promote; with no
 		//    key supplied it is still only a request to go and fetch one.
 		if tp.Src == "file" {
-			_, err = tx.Exec(addkeysql, tp.Keyname, tp.Keyid, false, false, false, tp.Src, tp.KeyRR)
+			_, err = tx.Exec(addkeysql, tp.Keyname, tp.Keyid, false, false, false, tp.Src, tp.KeyRR, 0, tp.Keyname, tp.Keyid)
 			if err != nil {
 				lgSigner.Error("failed to add SIG(0) key to TrustStore", "err", err)
 				resp.Error = true
@@ -180,7 +192,7 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 				resp.Msg = fmt.Sprintf("Zone %s: SIG(0) key with keyid %d added (not yet trusted)", tp.Keyname, tp.Keyid)
 			}
 		} else if tp.Src == "keystore" {
-			_, err = tx.Exec(addkeysql, tp.Keyname, tp.Keyid, true, false, true, tp.Src, tp.KeyRR)
+			_, err = tx.Exec(addkeysql, tp.Keyname, tp.Keyid, true, false, true, tp.Src, tp.KeyRR, 0, tp.Keyname, tp.Keyid)
 			if err != nil {
 				lgSigner.Error("failed to add SIG(0) key to TrustStore from keystore", "err", err)
 				resp.Error = true
@@ -189,7 +201,8 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 				resp.Msg = fmt.Sprintf("Zone %s: SIG(0) key with keyid %d imported from KeyStore to TrustStore", tp.Keyname, tp.Keyid)
 			}
 		} else if tp.Src == "child-update" {
-			_, err = tx.Exec(addkeysql, tp.Keyname, tp.Keyid, tp.Validated, tp.DnssecValidated, tp.Trusted, tp.Src, tp.KeyRR)
+			_, err = tx.Exec(addkeysql, tp.Keyname, tp.Keyid, tp.Validated, tp.DnssecValidated, tp.Trusted, tp.Src, tp.KeyRR,
+				int64(tp.LastInception), tp.Keyname, tp.Keyid)
 			if err != nil {
 				lgSigner.Error("failed to add SIG(0) key to TrustStore from child-update", "err", err)
 				resp.Error = true
@@ -513,14 +526,17 @@ func (kdb *KeyDB) LoadDnskeyTrustAnchors() error {
 func (kdb *KeyDB) LoadSig0ChildKeys() error {
 
 	const (
-		loadsig0sql = "SELECT zonename, keyid, trusted, validated, dnssecvalidated, keyrr, validation_failed, validation_error FROM Sig0TrustStore"
+		loadsig0sql = "SELECT zonename, keyid, trusted, validated, dnssecvalidated, keyrr, validation_failed, validation_error, last_inception FROM Sig0TrustStore"
 		addkeysql   = `
 INSERT OR REPLACE INTO Sig0TrustStore (zonename, keyid, trusted, validated, source, keyrr) VALUES (?, ?, ?, ?, ?, ?)`
 		getonechildsig0keyssql = `
 SELECT child, keyid, validated, trusted, source, keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
+		// last_inception carried over, as in Sig0TrustMgmt's addkeysql: the
+		// configured keys are written again at every start, which must not
+		// clear their replay memory.
 		insertchildsig0key = `
-       	INSERT OR REPLACE INTO Sig0TrustStore(zonename, keyid, trusted, validated, source, keyrr)
-       VALUES (?, ?, ?, ?, ?, ?)`
+       	INSERT OR REPLACE INTO Sig0TrustStore(zonename, keyid, trusted, validated, source, keyrr, last_inception)
+       VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT last_inception FROM Sig0TrustStore WHERE zonename=? AND keyid=?), 0))`
 	)
 
 	lgSigner.Info("loading child SIG(0) keys")
@@ -535,9 +551,10 @@ SELECT child, keyid, validated, trusted, source, keyrr FROM Sig0TrustStore WHERE
 	var keyname, keyrrstr, validationError string
 	var keyid int
 	var trusted, validated, dnssecvalidated, validationFailed bool
+	var lastInception int64
 
 	for rows.Next() {
-		err := rows.Scan(&keyname, &keyid, &trusted, &validated, &dnssecvalidated, &keyrrstr, &validationFailed, &validationError)
+		err := rows.Scan(&keyname, &keyid, &trusted, &validated, &dnssecvalidated, &keyrrstr, &validationFailed, &validationError, &lastInception)
 		if err != nil {
 			return fmt.Errorf("error from rows.Scan(): %v", err)
 		}
@@ -583,6 +600,7 @@ SELECT child, keyid, validated, trusted, source, keyrr FROM Sig0TrustStore WHERE
 			Keystr:           keyrrstr,
 			ValidationFailed: validationFailed,
 			ValidationError:  validationError,
+			LastInception:    uint32(lastInception),
 		})
 	}
 
@@ -650,7 +668,7 @@ SELECT child, keyid, validated, trusted, source, keyrr FROM Sig0TrustStore WHERE
 				Source:    "file",
 				Key:       *keyrr,
 			})
-			_, err = tx.Exec(insertchildsig0key, k, keyrr.KeyTag(), true, true, "file", keyrr.String())
+			_, err = tx.Exec(insertchildsig0key, k, keyrr.KeyTag(), true, true, "file", keyrr.String(), k, keyrr.KeyTag())
 			if err != nil {
 				lgSigner.Error("failed to insert child SIG(0) key", "sql", insertchildsig0key, "err", err)
 				continue
@@ -684,7 +702,7 @@ func (kdb *KeyDB) FindSig0TrustedKey(signer string, keyid uint16) (*Sig0Key, err
 	}
 
 	const (
-		fetchsig0trustanchor = "SELECT validated, dnssecvalidated, trusted, keyrr, validation_failed, validation_error FROM Sig0TrustStore WHERE zonename=? AND keyid=?"
+		fetchsig0trustanchor = "SELECT validated, dnssecvalidated, trusted, keyrr, validation_failed, validation_error, last_inception FROM Sig0TrustStore WHERE zonename=? AND keyid=?"
 	)
 
 	// 2. Try to fetch the key from the Sig0TrustStore database. The generation
@@ -700,7 +718,8 @@ func (kdb *KeyDB) FindSig0TrustedKey(signer string, keyid uint16) (*Sig0Key, err
 	if rows.Next() {
 		var validated, dnssecvalidated, trusted, validationFailed bool
 		var keyrrstr, validationError string
-		err = rows.Scan(&validated, &dnssecvalidated, &trusted, &keyrrstr, &validationFailed, &validationError)
+		var lastInception int64
+		err = rows.Scan(&validated, &dnssecvalidated, &trusted, &keyrrstr, &validationFailed, &validationError, &lastInception)
 		if err != nil {
 			return nil, err
 		}
@@ -722,10 +741,42 @@ func (kdb *KeyDB) FindSig0TrustedKey(signer string, keyid uint16) (*Sig0Key, err
 			Keystr:           keyrrstr,
 			ValidationFailed: validationFailed,
 			ValidationError:  validationError,
+			LastInception:    uint32(lastInception),
 		}
 		kdb.TruststoreSig0Cache.fillIfCurrent(gen, mapkey, sk)
 		return &sk, nil
 	}
 
 	return nil, fmt.Errorf("SIG(0) trusted key %s not found in TrustStore", signer)
+}
+
+// RecordSig0Inception remembers inception as the SIG(0) inception of the most
+// recent UPDATE accepted signed by signer's key keyid: the receiver's half of
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Replay", which refuses with
+// BADTIME any later UPDATE signed by that key with an earlier inception
+// (verifySigners). An identical retransmission has an equal inception and is
+// still accepted.
+//
+// Called by UpdateResponder once an UPDATE is accepted. That is a single
+// goroutine, and the UPDATE has passed the replay check against the value
+// this overwrites, so the stored inception only ever moves forward. The cache
+// entry is dropped so that the next lookup reads the new value. A key with no
+// row (a bootstrap UPDATE's own key, before the ZoneUpdater stores it) has
+// nothing to update here; the ZoneUpdater carries the inception into the row
+// it writes instead.
+func (kdb *KeyDB) RecordSig0Inception(signer string, keyid uint16, inception uint32) error {
+	const recordsql = `UPDATE Sig0TrustStore SET last_inception=? WHERE zonename=? AND keyid=?`
+	if kdb == nil {
+		return fmt.Errorf("RecordSig0Inception: no keystore")
+	}
+	tx, err := kdb.Begin("RecordSig0Inception")
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(recordsql, int64(inception), signer, keyid); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("RecordSig0Inception: %s keyid %d: %v", signer, keyid, err)
+	}
+	kdb.dropSig0CacheEntry(tx, fmt.Sprintf("%s::%d", signer, keyid))
+	return tx.Commit()
 }

@@ -15,16 +15,26 @@ import (
 // approvalFor drives ApproveTrustUpdate for one KEY RR under one child policy,
 // with the update already validated by a trusted key so the check under test is
 // the only thing that can reject it.
+//
+// The owner is made a child delegation of the zone wherever it can be (not for
+// a name outside example.): the receiver keeps SIG(0) keys only for delegated
+// children (draft-ietf-dnsop-delegation-mgmt-via-ddns-03), and refuses any
+// other owner before the policy is asked, which would make every case here
+// pass or fail on that instead.
 func approvalFor(t *testing.T, policyType, signer, owner string) bool {
 	t.Helper()
 
-	zd := &ZoneData{
-		ZoneName: "example.",
-		UpdatePolicy: UpdatePolicy{
-			Child: UpdatePolicyDetail{
-				Type:    policyType,
-				RRtypes: map[uint16]bool{dns.TypeKEY: true},
-			},
+	zoneText := "example. 3600 IN SOA ns.example. hostmaster.example. 1 7200 1800 604800 7200\n" +
+		"example. 3600 IN NS ns.example.\n" +
+		"ns.example. 3600 IN A 192.0.2.1\n"
+	if dns.IsSubDomain("example.", owner) && !dns.IsSubDomain(owner, "example.") {
+		zoneText += owner + " 3600 IN NS ns1.provider.example.net.\n"
+	}
+	zd := testZone(t, "example.", zoneText)
+	zd.UpdatePolicy = UpdatePolicy{
+		Child: UpdatePolicyDetail{
+			Type:    policyType,
+			RRtypes: map[uint16]bool{dns.TypeKEY: true},
 		},
 	}
 	rr, err := dns.NewRR(owner + " 3600 IN KEY 512 3 15 kR7NlEmXPWWDCFZmJqFhOJjHtBSKuLnCJHBTLzNJnUE=")

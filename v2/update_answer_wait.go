@@ -110,8 +110,11 @@ func handOverAndWaitForAnswer(ctx context.Context, q chan DnsUpdateRequest, dur 
 			"zone", zone, "backstop", bound, "queued", len(q))
 		m := new(dns.Msg)
 		m.SetRcode(dur.Msg, dns.RcodeServerFailure)
-		edns0.AttachEDEToResponseWithText(m, edns0.EDEZoneUpdateNotApplied,
-			"too many updates waiting to be processed; retry", false)
+		// RFC 6891 section 7: an OPT, and so the EDE, only if the request
+		// had one.
+		edns0.EnsureResponseOPT(m, dur.Msg, dns.DefaultMsgSize)
+		edns0.AttachEDEWithExtraText(m, edns0.EDEZoneUpdateNotApplied,
+			"too many updates waiting to be processed; retry")
 		_ = w.WriteMsg(m)
 		return
 	}

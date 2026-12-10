@@ -36,9 +36,10 @@ import (
 // only the HYPHENATED keys. mapstructure falls back to case-insensitive field
 // NAME matching, so `mechanisms`, `manual` and `interval` decode into
 // Mechanisms/Manual/Interval with no tag at all -- dropping those is harmless.
-// `require-dnssec`, `max-attempts` and `allow-unvalidated-upload` have no such
-// fallback, and this test fails if any of the three loses its tag. Do not
-// "strengthen" it to chase the other three: there is nothing there to catch.
+// `require-dnssec` and `max-attempts` have no such fallback, and this test
+// fails if either loses its tag. Do not "strengthen" it to chase the other
+// three: there is nothing there to catch. (`allow-unvalidated-upload` was the
+// third; it is gone, draft-ietf-dnsop-delegation-mgmt-via-ddns-03.)
 func TestConfigCheckDecodesDelegationSyncTyped(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tdns.yaml")
@@ -59,7 +60,6 @@ childsync:
             mechanisms:      [ at-ns ]
             require-dnssec:  false
             manual:          true
-            allow-unvalidated-upload: true
             retry:
                max-attempts: 3
                interval:     7s
@@ -123,9 +123,6 @@ parentsync:
 	}
 	if !def.Manual {
 		t.Error("manual: true did not survive")
-	}
-	if !def.AllowUnvalidatedUpload {
-		t.Error("allow-unvalidated-upload: true did not survive")
 	}
 	if def.RetryMaxAttempts != 3 {
 		t.Errorf("retry max-attempts = %d, want 3", def.RetryMaxAttempts)
