@@ -742,9 +742,24 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 			ur.respond(false, fmt.Errorf("truststore update contained no records"))
 			return false
 		}
+		// The deferred half of a bootstrap DEL ANY KEY is registered before
+		// the commit, so that an operator's trust, which can only see the
+		// new key once it is committed, always finds the marker too. A
+		// failed commit takes back a marker registered here (not one an
+		// earlier store of the same key left).
+		var markerHere string
+		if ceremonyDeferred {
+			mk := pendingKeyReplacementKey(ceremonyKey.Header().Name, ceremonyKey.KeyTag())
+			if _, had := pendingKeyReplacements.LoadOrStore(mk, struct{}{}); !had {
+				markerHere = mk
+			}
+		}
 		err = tx.Commit()
 		txOpen = false
 		if err != nil {
+			if markerHere != "" {
+				pendingKeyReplacements.Delete(markerHere)
+			}
 			lg.Error("tx.Commit failed", "error", err)
 			ur.respond(false, fmt.Errorf("truststore update not committed: %v", err))
 			return false
@@ -752,16 +767,10 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 		ur.respond(true, nil)
 		logUpdateActions("TRUSTSTORE-UPDATE", ur.Actions)
 
-		// The deferred half of a bootstrap DEL-ANY-KEY: the new key is
-		// stored, so once it is validated and promoted to trusted the
-		// child's superseded keys may be removed. Registered only here,
-		// after the commit: every earlier exit rolls the transaction back
-		// and continues, so reaching this line IS the proof that the key
-		// landed. (The branch's own keyStoreFailed flag is gone with the
-		// partial-commit behaviour it guarded against -- a store failure
-		// now aborts and rolls back the whole truststore update.)
+		// The deferred half of a bootstrap DEL-ANY-KEY (registered above,
+		// before the commit): once the new key is validated and promoted
+		// to trusted, the child's superseded keys are removed.
 		if ceremonyDeferred {
-			registerPendingKeyReplacement(ceremonyKey.Header().Name, ceremonyKey.KeyTag())
 			lg.Info("ZoneUpdater: deferring DEL-ANY-KEY from self-signed bootstrap until new key is trusted",
 				"child", ceremonyKey.Header().Name, "keyid", ceremonyKey.KeyTag())
 		}

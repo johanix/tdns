@@ -231,3 +231,52 @@ func TestOperatorTrustWithoutAPendingReplacementKeepsOtherKeys(t *testing.T) {
 		t.Errorf("no key may be removed when no replacement is pending; have 111=%v 333=%v", keys[111], keys[333])
 	}
 }
+
+// Two bootstrap keys promoted close together, each with a DEL ANY KEY pending:
+// the first cleanup removes everything but its key, the second finds its key
+// gone and removes nothing. The child is never left without a key.
+func TestTwoPendingReplacementsLeaveTheChildOneKey(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	addChildKey(t, kdb, child, 222, keyRR, true, true)
+	addChildKey(t, kdb, child, 333, keyRR, true, true)
+	registerPendingKeyReplacement(child, 222)
+	registerPendingKeyReplacement(child, 333)
+	t.Cleanup(func() {
+		pendingKeyReplacements.Delete(pendingKeyReplacementKey(child, 222))
+		pendingKeyReplacements.Delete(pendingKeyReplacementKey(child, 333))
+	})
+
+	kdb.applyPendingKeyReplacement(context.Background(), child, 222)
+	kdb.applyPendingKeyReplacement(context.Background(), child, 333)
+
+	keys := listChildKeyids(t, kdb, child)
+	if keys[111] || !keys[222] || keys[333] {
+		t.Errorf("keys after both cleanups: 111=%v 222=%v 333=%v, want only 222", keys[111], keys[222], keys[333])
+	}
+	for _, id := range []uint16{222, 333} {
+		if _, pending := pendingKeyReplacements.Load(pendingKeyReplacementKey(child, id)); pending {
+			t.Errorf("the marker for %d is still there", id)
+		}
+	}
+}
+
+// A replacing key that is no longer trusted when its cleanup runs replaces
+// nothing.
+func TestAPendingReplacementByAnUntrustedKeyRemovesNothing(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	addChildKey(t, kdb, child, 222, keyRR, false, false)
+	registerPendingKeyReplacement(child, 222)
+	t.Cleanup(func() { pendingKeyReplacements.Delete(pendingKeyReplacementKey(child, 222)) })
+
+	kdb.applyPendingKeyReplacement(context.Background(), child, 222)
+
+	if keys := listChildKeyids(t, kdb, child); !keys[111] || !keys[222] {
+		t.Errorf("keys: 111=%v 222=%v, want both kept", keys[111], keys[222])
+	}
+}

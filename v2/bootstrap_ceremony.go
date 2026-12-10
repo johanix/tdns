@@ -2,9 +2,9 @@ package tdns
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -150,51 +150,67 @@ const (
 )
 
 // tryPendingKeyReplacement makes one attempt at removing the child's superseded
-// keys. done=false means "retry" -- either the listing failed or at least one
-// delete did.
+// keys. done=false means "retry": the attempt failed and changed nothing.
+//
+// One transaction, and KeyDB transactions run one at a time: the retained key
+// is checked to be still there and trusted, and the other keys are deleted,
+// with nothing in between. Two bootstrap keys promoted close together would
+// otherwise each list the other as superseded and delete it, leaving the child
+// with no key at all. Here the second cleanup finds its key gone and stops.
 func (kdb *KeyDB) tryPendingKeyReplacement(childZone string, keyid uint16) (bool, error) {
-	tr, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
-		Command:    "child-sig0-mgmt",
-		SubCommand: "list",
-	})
+	tx, err := kdb.Begin("tryPendingKeyReplacement")
 	if err != nil {
+		return false, fmt.Errorf("beginning the cleanup: %w", err)
+	}
+	var trusted bool
+	err = tx.QueryRow(`SELECT trusted FROM Sig0TrustStore WHERE zonename=? AND keyid=?`, childZone, keyid).Scan(&trusted)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !trusted) {
+		_ = tx.Rollback()
+		// The key that was to replace the others has been removed or
+		// distrusted since its promotion (by an operator, or by another
+		// replacement's cleanup). It replaces nothing now; the marker goes.
+		lgSigner.Warn("applyPendingKeyReplacement: the replacing key is no longer trusted; the child's other keys are left as they are",
+			"zone", childZone, "keyid", keyid)
+		return true, nil
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return false, fmt.Errorf("reading the replacing key: %w", err)
+	}
+
+	rows, err := tx.Query(`SELECT keyid FROM Sig0TrustStore WHERE zonename=? AND keyid!=?`, childZone, keyid)
+	if err != nil {
+		_ = tx.Rollback()
 		return false, fmt.Errorf("listing the child's keys: %w", err)
 	}
-
-	prefix := childZone + "::"
-	failed := 0
-	for mapKey := range tr.ChildSig0keys {
-		if !strings.HasPrefix(mapKey, prefix) {
-			continue
+	var others []uint16
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			_ = tx.Rollback()
+			return false, fmt.Errorf("listing the child's keys: %w", err)
 		}
-		// ParseUint bounded to 16 bits: a key id is a uint16, and Atoi+narrowing
-		// would silently wrap a malformed or oversized suffix into a valid-looking
-		// id -- which here selects which key gets DELETED.
-		otherKeyid64, err := strconv.ParseUint(strings.TrimPrefix(mapKey, prefix), 10, 16)
-		if err != nil {
-			continue
-		}
-		otherKeyid := uint16(otherKeyid64)
-		if otherKeyid == keyid {
-			continue // keep the newly-trusted key
-		}
-		if _, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
-			Command:    "child-sig0-mgmt",
-			SubCommand: "delete",
-			Keyname:    childZone,
-			Keyid:      int(otherKeyid),
-		}); err != nil {
-			failed++
-			lgSigner.Error("applyPendingKeyReplacement: failed to remove superseded key",
-				"zone", childZone, "keyid", otherKeyid, "err", err)
-		} else {
-			lgSigner.Info("applyPendingKeyReplacement: removed superseded key (deferred DEL-ANY-KEY completed)",
-				"zone", childZone, "removedKeyid", otherKeyid, "keptKeyid", keyid)
-		}
+		others = append(others, uint16(id))
 	}
-
-	if failed > 0 {
-		return false, fmt.Errorf("%d superseded key(s) could not be removed", failed)
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		_ = tx.Rollback()
+		return false, fmt.Errorf("listing the child's keys: %w", err)
+	}
+	for _, other := range others {
+		if _, err := tx.Exec(`DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`, childZone, other); err != nil {
+			_ = tx.Rollback()
+			return false, fmt.Errorf("removing superseded key %d: %w", other, err)
+		}
+		kdb.dropSig0CacheEntry(tx, fmt.Sprintf("%s::%d", childZone, other))
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("committing the cleanup: %w", err)
+	}
+	if len(others) > 0 {
+		lgSigner.Info("applyPendingKeyReplacement: removed superseded keys (deferred DEL-ANY-KEY completed)",
+			"zone", childZone, "removed", others, "keptKeyid", keyid)
 	}
 	return true, nil
 }

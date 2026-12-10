@@ -514,6 +514,16 @@ func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, childZone string,
 
 		accepted, dnssecValidated, reason := verify(ctx)
 		if accepted {
+			// The policy may have turned manual (a reload) while this
+			// verification ran. Under manual only an operator trusts a child
+			// key, so the key is not promoted: it stays known and untrusted,
+			// with no failure recorded, as any key under a manual policy,
+			// for the operator to trust.
+			if now, _ := childKeyPolicy(childZone, ""); now.Manual {
+				lgSigner.Info("child key verified, but the delegation policy is now manual; leaving it for the operator to trust",
+					"zone", childZone, "keyid", keyid, "policy", now.Name)
+				return false
+			}
 			// Update TrustStore: mark as validated + trusted.
 			tx, err := kdb.Begin("VerifyChildKey")
 			if err != nil {

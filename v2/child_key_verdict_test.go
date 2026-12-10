@@ -358,3 +358,25 @@ func TestImrQueryFreshSkipsTheCachedAnswer(t *testing.T) {
 		t.Errorf("ImrQueryFresh served the cached NXDOMAIN (resp=%+v)", resp)
 	}
 }
+
+// A verification that succeeds after the policy turned manual (a reload while
+// it ran) does not promote the key: it stays known and untrusted, with no
+// failure recorded, for the operator to trust.
+func TestAVerificationDoesNotPromoteOnceThePolicyIsManual(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	zd := cuParentZone(t)
+	zd.KeyDB = kdb
+	registerZones(t, zd)
+	keyid, _ := addVfChildKey(t, kdb, false)
+	started := DelegationPolicy{Name: "auto", Mechanisms: []string{"at-ns"}, RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
+	zd.DelegationPolicy = &DelegationPolicy{Name: "now-manual", Mechanisms: []string{"at-ns"}, Manual: true}
+
+	ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, started,
+		func(context.Context) (bool, bool, error) { return true, true, nil })
+	if ok {
+		t.Error("the key was promoted under a manual policy")
+	}
+	if sk := lookupChildKey(t, kdb, keyid); sk.Trusted || sk.ValidationFailed {
+		t.Errorf("key after the verification: trusted=%v failed=%v, want known, untrusted, no failure", sk.Trusted, sk.ValidationFailed)
+	}
+}
