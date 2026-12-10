@@ -23,7 +23,7 @@ import (
 
 // The validation methods of draft-ietf-dnsop-delegation-mgmt-via-ddns-03
 // §"Bootstrapping the Child's Key" (at-apex, unsigned, and the selection
-// between them and via-ns; via-ns itself is in child_key_at_ns_test.go), and
+// between them and via-ns; via-ns itself is in child_key_via_ns_test.go), and
 // the bounds on bootstrap work of §"Denial of Service".
 
 // numberedKey is a well-formed KEY for owner, different for every i.
@@ -35,7 +35,7 @@ func numberedKey(t *testing.T, owner string, i int) *dns.KEY {
 }
 
 func unsignedPolicy() DelegationPolicy {
-	return DelegationPolicy{Name: "unsigned", Mechanisms: []string{"at-apex", "at-ns", "unsigned"},
+	return DelegationPolicy{Name: "unsigned", Mechanisms: []string{"at-apex", "via-ns", "unsigned"},
 		UnsignedRounds: 3, UnsignedInterval: time.Millisecond}
 }
 
@@ -68,9 +68,9 @@ func sortedApex(apex []string) string {
 func TestAtApexAcceptsAKeyEveryAddressServesSecurely(t *testing.T) {
 	registerZones(t, dsParent(t))
 	w := newKeyWorld(t)
-	w.servesEverywhere(secureApex(atNsTestKey))
+	w.servesEverywhere(secureApex(viaNsTestKey))
 
-	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, strictBothMechanisms())
 	if method != sig0MethodAtApex || reason != nil {
 		t.Fatalf("method %q reason %v, want at-apex and accepted", method, reason)
 	}
@@ -102,35 +102,35 @@ func TestAtApexVerdicts(t *testing.T) {
 			w.apex[wProviderIP] = secureApex()
 		}, nil, "serves no KEY"},
 		{"one address serves another KEY RRset", func(w *keyWorld) {
-			w.apex[wProviderIP] = secureApex(atNsTestKey, vdOtherKey)
+			w.apex[wProviderIP] = secureApex(viaNsTestKey, vdOtherKey)
 		}, nil, "differ"},
 		{"every address serves another key", func(w *keyWorld) {
 			w.servesEverywhere(secureApex(vdOtherKey))
 		}, nil, "does not contain the offered key"},
 		{"validation is indeterminate at one address", func(w *keyWorld) {
-			w.apex[wProviderIP] = apexAnswer{keys: []string{atNsTestKey}, state: cache.ValidationStateIndeterminate}
+			w.apex[wProviderIP] = apexAnswer{keys: []string{viaNsTestKey}, state: cache.ValidationStateIndeterminate}
 		}, nil, "could not be validated"},
 		{"one address serves it bogus", func(w *keyWorld) {
-			w.apex[wProviderIP] = apexAnswer{keys: []string{atNsTestKey}, state: cache.ValidationStateBogus}
+			w.apex[wProviderIP] = apexAnswer{keys: []string{viaNsTestKey}, state: cache.ValidationStateBogus}
 		}, errChildKeyFinal, "DNSSEC-bogus"},
 		{"one address serves it insecure", func(w *keyWorld) {
-			w.apex[wProviderIP] = insecureApex(atNsTestKey)
+			w.apex[wProviderIP] = insecureApex(viaNsTestKey)
 		}, errChildKeyFinal, "insecure, although"},
 		{"one address serves it signed by another zone", func(w *keyWorld) {
-			w.apex[wProviderIP] = apexAnswer{keys: []string{atNsTestKey}, state: cache.ValidationStateSecure, signer: "provider.net."}
+			w.apex[wProviderIP] = apexAnswer{keys: []string{viaNsTestKey}, state: cache.ValidationStateSecure, signer: "provider.net."}
 		}, errChildKeyFinal, "not signed by"},
 		{"silence beside a bogus answer: the bogus answer decides", func(w *keyWorld) {
 			w.apex[wInChildV6] = apexAnswer{silent: true}
-			w.apex[wProviderIP] = apexAnswer{keys: []string{atNsTestKey}, state: cache.ValidationStateBogus}
+			w.apex[wProviderIP] = apexAnswer{keys: []string{viaNsTestKey}, state: cache.ValidationStateBogus}
 		}, errChildKeyFinal, "did not answer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			registerZones(t, dsParent(t))
 			w := newKeyWorld(t)
-			w.servesEverywhere(secureApex(atNsTestKey))
+			w.servesEverywhere(secureApex(viaNsTestKey))
 			tc.breakIt(w)
 
-			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, strictBothMechanisms())
 			if method != "" {
 				t.Fatalf("accepted by %s", method)
 			}
@@ -158,9 +158,9 @@ func TestTheMethodForAChildWithoutADS(t *testing.T) {
 			wantMethod: sig0MethodUnsigned},
 		{name: "an insecure denial", signal: keyAnswer{state: cache.ValidationStateInsecure},
 			wantMethod: sig0MethodUnsigned},
-		{name: "an insecure KEY", signal: keyAnswer{key: atNsTestKey, state: cache.ValidationStateInsecure},
+		{name: "an insecure KEY", signal: keyAnswer{key: viaNsTestKey, state: cache.ValidationStateInsecure},
 			wantMethod: sig0MethodUnsigned},
-		{name: "a validated KEY selects via-ns", signal: keyAnswer{key: atNsTestKey, state: cache.ValidationStateSecure},
+		{name: "a validated KEY selects via-ns", signal: keyAnswer{key: viaNsTestKey, state: cache.ValidationStateSecure},
 			wantMethod: sig0MethodViaNs},
 		{name: "a signaling lookup fails", signal: keyAnswer{err: errors.New("SERVFAIL")},
 			want: errChildKeySilent, says: "SERVFAIL"},
@@ -172,10 +172,10 @@ func TestTheMethodForAChildWithoutADS(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			registerZones(t, cuParentZone(t))
 			w := newKeyWorld(t)
-			w.servesEverywhere(insecureApex(atNsTestKey))
-			w.signals[atNsProviderName] = tc.signal
+			w.servesEverywhere(insecureApex(viaNsTestKey))
+			w.signals[viaNsProviderName] = tc.signal
 
-			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, unsignedPolicy())
+			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, unsignedPolicy())
 			if tc.wantMethod != "" {
 				if method != tc.wantMethod || reason != nil {
 					t.Errorf("method %q reason %v, want %s", method, reason, tc.wantMethod)
@@ -201,12 +201,12 @@ func TestTheMethodForAChildWithoutADS(t *testing.T) {
 func TestSignalingRecordsRuleOutUnsigned(t *testing.T) {
 	registerZones(t, cuParentZone(t))
 	w := newKeyWorld(t)
-	w.servesEverywhere(insecureApex(atNsTestKey))
-	w.signals[atNsProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateSecure}
+	w.servesEverywhere(insecureApex(viaNsTestKey))
+	w.signals[viaNsProviderName] = keyAnswer{key: viaNsTestKey, state: cache.ValidationStateSecure}
 	pol := unsignedPolicy()
 	pol.Mechanisms = []string{"at-apex", "unsigned"}
 
-	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, pol)
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, pol)
 	if method != "" {
 		t.Fatalf("accepted by %s", method)
 	}
@@ -220,9 +220,9 @@ func TestSignalingRecordsRuleOutUnsigned(t *testing.T) {
 func TestUnsignedAsksEveryAddressInEveryRound(t *testing.T) {
 	registerZones(t, cuParentZone(t))
 	w := newKeyWorld(t)
-	w.servesEverywhere(insecureApex(atNsTestKey))
+	w.servesEverywhere(insecureApex(viaNsTestKey))
 
-	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, unsignedPolicy())
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, unsignedPolicy())
 	if method != sig0MethodUnsigned || reason != nil {
 		t.Fatalf("method %q reason %v, want unsigned and accepted", method, reason)
 	}
@@ -243,21 +243,21 @@ func TestUnsignedVerdicts(t *testing.T) {
 	}{
 		{"the KEY RRset changes after the first round", func(ip string, n int) apexAnswer {
 			if n == 1 {
-				return insecureApex(atNsTestKey)
+				return insecureApex(viaNsTestKey)
 			}
-			return insecureApex(atNsTestKey, vdOtherKey)
+			return insecureApex(viaNsTestKey, vdOtherKey)
 		}, nil, "changed since the first round"},
 		{"a nameserver serves another RRset in the second round", func(ip string, n int) apexAnswer {
 			if ip == wProviderIP && n == 2 {
 				return insecureApex(vdOtherKey)
 			}
-			return insecureApex(atNsTestKey)
+			return insecureApex(viaNsTestKey)
 		}, nil, "round 2 of 3"},
 		{"a nameserver is silent in the last round", func(ip string, n int) apexAnswer {
 			if ip == wProviderIP && n == 3 {
 				return apexAnswer{silent: true}
 			}
-			return insecureApex(atNsTestKey)
+			return insecureApex(viaNsTestKey)
 		}, errChildKeySilent, "round 3 of 3"},
 		{"no nameserver serves the offered key", func(ip string, n int) apexAnswer {
 			return insecureApex(vdOtherKey)
@@ -266,10 +266,10 @@ func TestUnsignedVerdicts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			registerZones(t, cuParentZone(t))
 			w := newKeyWorld(t)
-			w.servesEverywhere(insecureApex(atNsTestKey))
+			w.servesEverywhere(insecureApex(viaNsTestKey))
 			w.apexAt = tc.apexAt
 
-			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, unsignedPolicy())
+			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, unsignedPolicy())
 			if method != "" {
 				t.Fatalf("accepted by %s", method)
 			}
@@ -288,12 +288,12 @@ func TestUnsignedIsNotTriedBesideAKeyTrustedAnotherWay(t *testing.T) {
 	registerZones(t, cuParentZone(t))
 	kdb := newTestKeyDB(t)
 	w := newKeyWorld(t)
-	w.servesEverywhere(insecureApex(atNsTestKey))
+	w.servesEverywhere(insecureApex(viaNsTestKey))
 	old := numberedKey(t, cuChild, 7)
 	addChildKey(t, kdb, cuChild, int(old.KeyTag()), old.String(), true, true) // method rollover
-	offered := mustRR(t, atNsTestKey).(*dns.KEY)
+	offered := mustRR(t, viaNsTestKey).(*dns.KEY)
 
-	method, reason := kdb.childKeyRequest(cuChild, cuParent, offered.KeyTag(), atNsTestKey, unsignedPolicy(), nil).verify(context.Background())
+	method, reason := kdb.childKeyRequest(cuChild, cuParent, offered.KeyTag(), viaNsTestKey, unsignedPolicy(), nil).verify(context.Background())
 	if method != "" || !errors.Is(reason, errUnsignedSupersedes) || !errors.Is(reason, errChildKeyFinal) {
 		t.Fatalf("method %q reason %v, want a final refusal: the child holds a key trusted another way", method, reason)
 	}
@@ -304,7 +304,7 @@ func TestUnsignedIsNotTriedBesideAKeyTrustedAnotherWay(t *testing.T) {
 	if _, err := kdb.Exec(`UPDATE Sig0TrustStore SET method=? WHERE zonename=?`, sig0MethodUnsigned, cuChild); err != nil {
 		t.Fatal(err)
 	}
-	method, reason = kdb.childKeyRequest(cuChild, cuParent, offered.KeyTag(), atNsTestKey, unsignedPolicy(), nil).verify(context.Background())
+	method, reason = kdb.childKeyRequest(cuChild, cuParent, offered.KeyTag(), viaNsTestKey, unsignedPolicy(), nil).verify(context.Background())
 	if method != sig0MethodUnsigned || reason != nil {
 		t.Errorf("method %q reason %v beside a key the unsigned method trusted, want unsigned", method, reason)
 	}
@@ -382,7 +382,7 @@ func TestAManualPolicyStartsNoVerification(t *testing.T) {
 	key := discoveredTestKey(t)
 
 	for _, pol := range []DelegationPolicy{
-		{Name: "manual", Mechanisms: []string{"at-apex", "at-ns"}, Manual: true, RetryMaxAttempts: 1},
+		{Name: "manual", Mechanisms: []string{"at-apex", "via-ns"}, Manual: true, RetryMaxAttempts: 1},
 		{Name: "none", Mechanisms: []string{}, RetryMaxAttempts: 1},
 	} {
 		zd.DelegationPolicy = &pol

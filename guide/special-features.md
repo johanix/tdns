@@ -92,7 +92,7 @@ childsync:
    policies:
       default:
          bootstrap:
-            mechanisms:     [ at-apex, at-ns ]
+            mechanisms:     [ at-apex, via-ns ]
             require-dnssec: true
             manual:         false
    parent:
@@ -117,14 +117,36 @@ code (`PublishDsyncRRs`, in
 [tdns/v2/ops_dsync.go](../v2/ops_dsync.go)) creates one
 DSYNC RR per scheme, accompanied by A/AAAA glue for the
 target FQDNs. For the UPDATE target it additionally
-publishes an SVCB record carrying a SIG(0) **bootstrap**
-SvcParam (key 65282) **derived from the bound policy** —
-every method it enables: `at-apex` and `at-ns` when listed
-in mechanisms, `unsigned` when listed and `require-dnssec`
-is false, and `manual` when that flag is set. Publication
-happens via the OnFirstLoad callback, so the records appear
-on initial zone load without operator action beyond enabling
-the zone option.
+publishes an SVCB record in ServiceMode with TargetName "."
+(draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Publishing
+Supported Bootstrap Methods"). It carries:
+
+- a SIG(0) **bootstrap** SvcParam (key 65282, a private-use
+  stand-in until IANA assigns one) **derived from the bound
+  policy**. The value is one octet per method: 1 `at-apex`,
+  2 `via-ns`, 3 `unsigned`, 4 `manual`; in a zone file or an
+  nsupdate it reads `key65282="\001\002"`. A policy with
+  `manual: true` advertises `manual` alone, as no automatic
+  method runs; otherwise it advertises `at-apex` and
+  `via-ns` when listed in mechanisms and `unsigned` when
+  listed and `require-dnssec` is false. A policy that
+  enables nothing gets no SVCB.
+- the encrypted transports the UPDATE Receiver's listeners
+  take: `alpn` `dot` for DoT, `doq` for DoQ and `h2` for DoH
+  (with `dohpath`, the listener's path plus `{?dns}`). One
+  `port` covers every alpn value, so: all of them on their
+  default ports (853, 853, 443) publish no `port`; all on
+  one other port publish that port; otherwise only the
+  transports on their default ports are announced. The
+  transports are read from `listeners:` at startup, as the
+  listeners themselves are, so a change takes a restart.
+
+The record is compared whole: a policy or listener change
+republishes it, and an earlier version's record (the old
+text encoding of key 65282 among them) is replaced.
+Publication happens via the OnFirstLoad callback, so the
+records appear on initial zone load without operator action
+beyond enabling the zone option.
 
 The parent also runs a SIG(0) key preparation step
 (`ParentSig0KeyPrep`) so that the UPDATE receiver always
@@ -156,7 +178,7 @@ parent's own zone data shows it:
   delegation; every answer must be secure, all must be
   identical, and they must contain the offered key.
 - no DS, and the child's nameservers publish signaling
-  records: **via-ns** (mechanism token `at-ns`), RFC 9615
+  records: **via-ns**, RFC 9615
   §4.2 with KEY at `_sig0key.<child>._signal.<ns>`. Every
   signaling name must hold a DNSSEC-validated copy, and the
   apex KEY RRset from every address of every nameserver must
@@ -173,8 +195,10 @@ A method the policy does not enable is not replaced by a
 weaker one. The settings:
 
 - `bootstrap.mechanisms` -- the methods this parent uses:
-  `at-apex`, `at-ns`, `unsigned`. Empty means no automatic
-  validation.
+  `at-apex`, `via-ns`, `unsigned`. Empty means no automatic
+  validation. `at-ns`, the name of `via-ns` before
+  draft-ietf-dnsop-delegation-mgmt-via-ddns-03, is refused
+  at load with a message naming `via-ns`.
 - `bootstrap.require-dnssec` -- true (the default) rules out
   `unsigned`; listing `unsigned` with it is a config error.
 - `bootstrap.retry` -- how many attempts, how far apart, the
@@ -250,10 +274,10 @@ trusted:
   CSYNC, the NS RRset and the glue (RFC 7477 §2). For the CDS
   of a child that has a DS, it is the CDS (RFC 7344 §6.2). A
   child with no DS bootstraps only through a mechanism the
-  policy lists: `at-ns` (RFC 9615 signaling names, validated)
+  policy lists: `via-ns` (RFC 9615 signaling names, validated)
   or `at-apex` with a CDS that validates at the apex. A child
   the parent holds no DS for is not Secure at its apex, so
-  under `require-dnssec` a first DS comes through `at-ns`,
+  under `require-dnssec` a first DS comes through `via-ns`,
   which needs nameservers outside the child, in signed zones.
 - **`require-dnssec: false`**: the same paths without
   validation. `at-apex` accepts a CDS after one all-NS check
@@ -262,7 +286,8 @@ trusted:
 Each scan result says whether its data was `validated`,
 `unvalidated` or `refused`, and why. `scanner.options` takes no
 part: `at-apex`, `at-ns` and `no-dnssec-validation` there are
-logged as ignored at startup.
+logged as ignored at startup (`at-ns` there is the policy's
+`via-ns` mechanism).
 
 For each scan the engine:
 
@@ -444,7 +469,7 @@ to come to trust its SIG(0) key. Which route is used is
 advertises what it will accept in the bootstrap SVCB
 ([1.1](#11-parent-publishing-dsync)), the child declares
 what it is willing to rely on, and the strongest survivor
-of the intersection wins — `at-apex` > `at-ns` >
+of the intersection wins — `at-apex` > `via-ns` >
 `unsigned` > `manual`.
 
 ```yaml
@@ -454,23 +479,35 @@ parentsync:
       keygen:
          algorithm: ED25519
       bootstrap:
-         methods: [ at-apex, at-ns ]
+         methods: [ at-apex, via-ns ]
 ```
 
-Four rules matter more than the list itself:
+Five rules matter more than the list itself:
 
 - **An empty intersection refuses.** It never silently
   degrades to a weaker method. A parent advertising only
-  `unsigned` or only `manual` is therefore refused by the
-  default child, which is the opt-in working as intended:
-  this decision is what authorises everything the child
-  later signs.
+  `unsigned` is therefore refused by the default child,
+  which is the opt-in working as intended: this decision is
+  what authorises everything the child later signs.
+- **A parent advertising only `manual` still gets the
+  bootstrap UPDATE**, unless the list is empty. Under manual
+  the parent's operator decides, and the child's whole part
+  is the self-signed UPDATE that puts its key in the queue
+  (§"Manual Bootstrap"); the child then waits for the key
+  to be trusted, as KeyState reports it.
 - **An absent advertisement falls back to this list**, so a
   parent that publishes no bootstrap SVCB — every non-TDNS
-  parent — is bootstrapped exactly as before. A *failed*
-  lookup is not the same thing and does not fall back: it
-  is an error, and the bootstrap is retried rather than
-  proceeding on a guess.
+  parent — is bootstrapped exactly as before. So does an
+  SVCB the child cannot use: one in AliasMode or with a
+  TargetName other than ".", which is ignored, and one
+  whose key 65282 value is malformed (empty, 0 or 255, or a
+  method twice), which rejects the RRset. Method numbers the
+  child does not know are dropped from the set it acts on,
+  and logged by number. A *failed* lookup is not the same
+  thing and does not fall back: it is an error, and the
+  bootstrap is retried rather than proceeding on a guess.
+  The child logs the transports the record announces
+  (`alpn`, `port`, `dohpath`) but sends over TCP.
 - **An advertisement that cannot be authenticated is
   ignored**, and the configured list is used instead. The
   SVCB and the DSYNC record that named its target must both
@@ -478,8 +515,8 @@ Four rules matter more than the list itself:
   waives that for a lab, but nothing waives a **bogus**
   verdict — a failed chain of trust is never treated as an
   unsigned one.
-- **`methods:` omitted means `[ at-apex, at-ns ]`**, and
-  `at-ns` is then filtered out per zone when this server
+- **`methods:` omitted means `[ at-apex, via-ns ]`**, and
+  `via-ns` is then filtered out per zone when this server
   cannot satisfy it. It needs the child's KEY at
   `_sig0key.<child>._signal.<ns>`, which is possible only
   when the server is primary for a zone one of those signal
@@ -487,7 +524,7 @@ Four rules matter more than the list itself:
   ([1.6](#16-agent-proxying-for-a-dsync-unaware-primary))
   never qualifies — those names live in the *nameserver's*
   zone, which a secondary does not control — so a proxy
-  drops `at-ns` on every path, BADKEY recovery included.
+  drops `via-ns` on every path, BADKEY recovery included.
 
 The parent-side half of the same negotiation — how a zone's
 policy decides what it advertises — is
@@ -876,7 +913,7 @@ just these two flags. Configuration details are in
 [config-tdns-auth.md](config-tdns-auth.md#use-hsyncparam).
 
 The child side of the same mechanism needs no option: when a
-tdns-auth child's own bootstrap ceremony selects the `at-ns`
+tdns-auth child's own bootstrap ceremony selects the `via-ns`
 method, publishing its KEY at the `_signal` name *is* the
 intent, and the method is offered in the first place only
 when at least one of the zone's nameservers is served here as

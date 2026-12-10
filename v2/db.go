@@ -280,6 +280,18 @@ WHERE policy IS NOT NULL AND policy != ''
 		}
 	}
 
+	// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 renamed the bootstrap
+	// method at-ns to via-ns, and the signal publication ledger names its
+	// publisher by the method (signalSourceViaNs). A row an older tdns wrote
+	// says at-ns; left so, withdrawal and the rollover refresh would not
+	// count it as the bootstrap's. Idempotent: nothing says at-ns after the
+	// first run.
+	if n, err := migrateSignalPublicationSource(db); err != nil {
+		lgConfig.Error("data migration: renaming the at-ns signal publications to via-ns failed", "err", err)
+	} else if n > 0 {
+		lgConfig.Info("data migration: renamed the at-ns signal publications to via-ns", "rows", n)
+	}
+
 	// The key columns (keyrow.go): pub and sign follow from the state for
 	// every row that has them unset. Last, after the state rewrites above,
 	// and at every open, so a row an older binary wrote without them gets
@@ -289,6 +301,20 @@ WHERE policy IS NOT NULL AND policy != ''
 	} else if n > 0 {
 		lgConfig.Info("data migration: derived pub and sign from the state for key rows that lacked them", "rows", n)
 	}
+}
+
+// migrateSignalPublicationSource renames the SignalPublication rows whose
+// source is the bootstrap method's old name, at-ns, to via-ns
+// (signalSourceViaNs), and returns how many it renamed.
+func migrateSignalPublicationSource(db *sql.DB) (int64, error) {
+	if !dbColumnExists(db, "SignalPublication", "source") {
+		return 0, nil
+	}
+	res, err := db.Exec(`UPDATE SignalPublication SET source = ? WHERE source = 'at-ns'`, signalSourceViaNs)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // dbMigrateSchema adds columns that may be missing from tables created by older schema versions.

@@ -935,6 +935,12 @@ func (conf *Config) ParseConfig(reload bool) error {
 	}
 	if reload {
 		warnDsyncApiClientAuthReload(conf.ChildSync.Api.ClientAuth.Enabled())
+	} else {
+		// The encrypted transports the bootstrap SVCB announces (alpn, port,
+		// dohpath) are the listeners the DNS engine starts with. A changed
+		// listeners: block takes a restart, so a reload keeps the running set
+		// rather than announce listeners that are not open.
+		setUpdateReceiverTransports(deriveUpdateReceiverTransports(conf.Listeners))
 	}
 
 	// On first start: build the KeyDB. On reload: keep the existing

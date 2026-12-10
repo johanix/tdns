@@ -45,7 +45,7 @@ package tdns
 //
 //     The same callback WITHDRAWS what it published once nothing justifies it
 //     (signal_withdraw.go), and that half self-gates on parentsync
-//     (OptParentSync) as well -- for a zone whose own at-ns bootstrap
+//     (OptParentSync) as well -- for a zone whose own via-ns bootstrap
 //     published a _sig0key, which is a zone this server is PRIMARY for. So
 //     "every zone regardless of type" is load-bearing here, not defensive.
 //

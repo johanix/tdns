@@ -154,11 +154,13 @@ func (zd *ZoneData) verifyPublishedKeyRRs(name string) (bool, error) {
 	return usable, nil
 }
 
-// errBootstrapManual: the selected SIG(0) bootstrap method is manual, so no
-// automatic ceremony was (or could be) sent. The draft's
+// errBootstrapManual: the parent refused the bootstrap UPDATE because its
+// bootstrap is manual (bootstrapOutcome). The draft's
 // MANUAL-BOOTSTRAP-REQUIRED state seen from the child's side; callers with a
 // per-load or retry loop treat it as "waiting for the operator", not as an
-// error to retry or to log as such.
+// error to retry or to log as such. A child that selects manual itself still
+// sends the bootstrap UPDATE (bootstrapSig0KeyWithParent), so selecting it is
+// not this error.
 var errBootstrapManual = errors.New("manual SIG(0) bootstrap required by the parent")
 
 // errBootstrapNoActiveKey: a path that may only re-upload an existing SIG(0)
@@ -243,23 +245,27 @@ func (zd *ZoneData) bootstrapSig0KeyWithParent(ctx context.Context, alg uint8, w
 	}
 	lgHandler.Info("BootstrapSig0KeyWithParent: selected bootstrap method",
 		"zone", zd.ZoneName, "method", method, "advertised", advertised, "willing", willing)
-	if method == "manual" {
-		// Not a failure: the parent said so (its SVCB advertisement, or the
-		// child's own list), and the operator has to do the rest. Callers
-		// that run on every zone load log this at Info, not Error.
-		msg := fmt.Sprintf("zone %s: parent requires manual SIG(0) bootstrap; not sending KEY UPDATE", zd.ZoneName)
-		return msg, UpdateResult{}, fmt.Errorf("%w for %s", errBootstrapManual, zd.ZoneName)
-	}
-	if method == "at-ns" {
+	switch method {
+	case "manual":
+		// The bootstrap UPDATE goes out for manual too: it is what starts
+		// every method (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+		// §"Bootstrapping the Child's Key"), and the parent holds the key as
+		// known until its operator trusts it by means outside the DNS
+		// (§"Manual Bootstrap"). There is nothing to publish first. NOERROR
+		// says the key is queued, as for every method; the poll that
+		// follows reports the parent waiting for its operator.
+		lgHandler.Info("BootstrapSig0KeyWithParent: the parent's operator has to trust the key; sending the bootstrap UPDATE so that the parent holds it",
+			"zone", zd.ZoneName)
+	case "via-ns":
 		// The parent will look for this KEY at _sig0key.<child>._signal.<ns>
 		// (childKeyRequest.viaNs) the moment the ceremony arrives, so it has
 		// to be APPLIED, not merely queued, before the ceremony is sent; the
 		// publish waits for the updater's verdict. The willing list only
-		// offers at-ns when at least one signal name is publishable here, so
+		// offers via-ns when at least one signal name is publishable here, so
 		// zero means the zone changed under us or the apply failed.
 		if n := zd.publishSig0KeyAtSignalNames(ctx, []dns.RR{&pkc.KeyRR}); n == 0 {
-			msg := fmt.Sprintf("zone %s: at-ns selected but the KEY could not be published at any _signal name", zd.ZoneName)
-			return msg, UpdateResult{}, fmt.Errorf("at-ns bootstrap: no _sig0key._signal name for %s is in a zone this server is primary for", zd.ZoneName)
+			msg := fmt.Sprintf("zone %s: via-ns selected but the KEY could not be published at any _signal name", zd.ZoneName)
+			return msg, UpdateResult{}, fmt.Errorf("via-ns bootstrap: no _sig0key._signal name for %s is in a zone this server is primary for", zd.ZoneName)
 		}
 	}
 
@@ -276,7 +282,7 @@ func (zd *ZoneData) sendSig0BootstrapCeremony(ctx context.Context, sak *Sig0Acti
 	pkc := sak.Keys[0]
 
 	// 3. Create the self-signed bootstrap ceremony "DEL <child> ANY KEY" +
-	// "ADD <child> KEY" (draft-ietf-dnsop-delegation-mgmt-via-ddns-02
+	// "ADD <child> KEY" (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
 	// §"Bootstrapping the Child's Key"). The DEL removes any previously
 	// published keys for this child; the parent UPDATE Receiver MUST defer it
 	// until this new key is validated, so it never evicts an already-trusted
@@ -533,9 +539,9 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 		zd.Logger.Print(msg)
 		return "", oldkeyid, newkeyid, ur, errors.New(msg)
 	}
-	// And wherever an at-ns bootstrap put the old one.
+	// And wherever a via-ns bootstrap put the old one.
 	if _, err := zd.refreshSig0KeyAtSignalNames(ctx, []dns.RR{&pkc.KeyRR}); err != nil {
-		msg := fmt.Sprintf("zone %s: rolled to SIG(0) key %d, but signal names where its at-ns bootstrap published key %d may still hold it: %v",
+		msg := fmt.Sprintf("zone %s: rolled to SIG(0) key %d, but signal names where its via-ns bootstrap published key %d may still hold it: %v",
 			zd.ZoneName, newkeyid, oldkeyid, err)
 		zd.Logger.Print(msg)
 		return "", oldkeyid, newkeyid, ur, errors.New(msg)

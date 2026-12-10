@@ -257,29 +257,30 @@ dnssec:
 childsync:
    policies:
       # How a child's SIG(0) key becomes trusted. mechanisms = the validation
-      # methods this parent uses: at-apex (child has a DS), at-ns (child's
+      # methods this parent uses: at-apex (child has a DS), via-ns (child's
       # nameservers are in signed zones; RFC 9615 signaling), unsigned
       # (neither; NOT RECOMMENDED, needs require-dnssec: false). The parent
       # picks the method from the child's DNSSEC status and never falls back
       # to a weaker one. manual: is a separate flag, not a mechanism.
       default:
          bootstrap:
-            mechanisms:      [ at-apex, at-ns ]
+            mechanisms:      [ at-apex, via-ns ]
             require-dnssec:  true
             manual:          false
             retry:
                max-attempts: 5
                interval:     10s
       # No automatic validation: the key stays known until an operator
-      # trusts it ("truststore sig0 trust"). This is what the shipped
+      # trusts it ("truststore sig0 trust"), and the bootstrap SVCB
+      # advertises "manual" only. A child still sends its bootstrap UPDATE,
+      # which is what puts the key there to trust. This is what the shipped
       # parent zone templates use.
       manual:
          bootstrap:
-            mechanisms:      [ at-apex, at-ns ]
+            mechanisms:      [ at-apex, via-ns ]
             require-dnssec:  true
             manual:          true
-      # Nothing automatic at all: advertises "manual" only. A child running
-      # the default methods will refuse to bootstrap against this.
+      # As manual, with no methods to fall back on if manual is dropped.
       locked-down:
          bootstrap:
             mechanisms:      [ ]

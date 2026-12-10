@@ -893,7 +893,7 @@ func checkDelegationSync(cfg *tdns.Config, rep *ccReport) {
 	if err != nil {
 		rep.fail(g, "delegationsync",
 			fmt.Sprintf("invalid delegationsync config: %v — the daemon refuses to start on this", err),
-			"fix the named token; parent mechanisms are at-apex/at-ns/unsigned (unsigned needs require-dnssec: false), child methods add manual")
+			"fix the named token; parent mechanisms are at-apex/via-ns/unsigned (unsigned needs require-dnssec: false), child methods add manual")
 		return
 	}
 

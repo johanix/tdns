@@ -336,15 +336,17 @@ parentsync:
          # SIG(0) bootstrap methods this child will let a parent use,
          # intersected with the parent's advertised set at run time; the
          # strongest survivor wins. An empty intersection refuses rather
-         # than silently downgrading.
+         # than silently downgrading, except that a parent advertising
+         # manual alone still gets the bootstrap UPDATE: its operator
+         # trusts the key from there.
          #
-         # at-ns is listed but is dropped automatically for every zone this
+         # via-ns is listed but is dropped automatically for every zone this
          # agent proxies for: it needs the child's KEY published at
          # _sig0key.<child>._signal.<ns>, and those names live in the
          # NAMESERVER's zone, which a secondary does not control. Listing it
          # costs such a zone nothing and keeps this file usable if the agent
          # later serves a zone that can signal.
-         methods: [ at-apex, at-ns ]
+         methods: [ at-apex, via-ns ]
 
 # Zone templates. Both are SECONDARY templates — see the note at the top.
 # The commented-out zone below uses the first one.

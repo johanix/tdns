@@ -47,7 +47,7 @@ func TestAValidatingMethodIsSufficientForTrust(t *testing.T) {
 		t.Run(tc.method, func(t *testing.T) {
 			kdb := newTestKeyDB(t)
 			keyid, _ := addVfChildKey(t, kdb, false)
-			pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex", "at-ns", "unsigned"},
+			pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex", "via-ns", "unsigned"},
 				RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
 			ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
 				func(context.Context) (string, error) { return tc.method, nil })

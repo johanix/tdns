@@ -160,7 +160,7 @@ childsync:
     key: /etc/tdns/dsync-api.key
   policies:
     registry-strict:
-      mechanisms: [ at-apex, at-ns ]
+      mechanisms: [ at-apex, via-ns ]
       require-dnssec: true
 
 delegationbackends:

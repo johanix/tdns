@@ -476,7 +476,7 @@ func (conf *Config) onParentKeyState(ctx context.Context, p parentKeyStatePoll, 
 		p.record(keyState)
 		if round >= childReBootstrapRounds {
 			lgElect.Error("ParentSyncAfterKeyPublication: parent still reports our key's validation FAILED"+
-				" after every re-bootstrap. Fix the KEY's publication (at-apex / at-ns, DNSSEC if the parent requires it) and re-bootstrap",
+				" after every re-bootstrap. Fix the KEY's publication (at-apex / via-ns, DNSSEC if the parent requires it) and re-bootstrap",
 				"zone", zone, "keyid", keyid, "rebootstraps", round, "detail", ks.ExtraText)
 			return true, fmt.Errorf("parent reports KEY_VALIDATION_FAILED for keyid %d after %d re-bootstraps: %s",
 				keyid, round, ks.ExtraText)

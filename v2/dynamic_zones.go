@@ -1441,7 +1441,7 @@ func (conf *Config) RemoveDynamicZone(name string) (string, error) {
 	// Withdraw anything published at an RFC 9615 signal name on this zone's
 	// behalf (WithdrawSignalPublicationsForZone). Before Zones.Remove, not
 	// because the ledger needs the zone -- it is keyed by name -- but because
-	// the zone can be its own TARGET: an at-ns bootstrap for an in-bailiwick
+	// the zone can be its own TARGET: a via-ns bootstrap for an in-bailiwick
 	// nameserver puts the _sig0key inside this very zone, and the withdrawal
 	// resolves the target through the registry. After the removal there would
 	// be no target to write to.

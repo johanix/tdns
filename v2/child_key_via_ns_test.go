@@ -11,7 +11,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-// via-ns (mechanism at-ns): draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// via-ns (mechanism via-ns): draft-ietf-dnsop-delegation-mgmt-via-ddns-03
 // §"When Child Nameservers Are In DNSSEC-signed Zones", the steps of RFC 9615
 // §4.2 with KEY and _sig0key.
 //
@@ -22,9 +22,9 @@ import (
 // parent's own delegation of the child, without the nameservers inside the
 // child, which have no signaling name.
 
-const atNsTestKey = "child.example. 3600 IN KEY 256 3 15 kR7NlEmXPWWDCFZmJqFhOJjHtBSKuLnCJHBTLzNJnUE="
+const viaNsTestKey = "child.example. 3600 IN KEY 256 3 15 kR7NlEmXPWWDCFZmJqFhOJjHtBSKuLnCJHBTLzNJnUE="
 
-var atNsProviderName = signalOwnerName(signalPrefixSig0Key, cuChild, "ns.provider.net.")
+var viaNsProviderName = signalOwnerName(signalPrefixSig0Key, cuChild, "ns.provider.net.")
 
 // installParent puts zd into Zones under its name for the rest of the test.
 func installParent(t *testing.T, zd *ZoneData) {
@@ -82,8 +82,8 @@ func oneNSParentNamed(t *testing.T, zone string) *ZoneData {
 	})
 }
 
-func atNsOnly() DelegationPolicy {
-	return DelegationPolicy{Name: "test-at-ns", Mechanisms: []string{"at-ns"}, RequireDnssec: true}
+func viaNsOnly() DelegationPolicy {
+	return DelegationPolicy{Name: "test-via-ns", Mechanisms: []string{"via-ns"}, RequireDnssec: true}
 }
 
 func sortedNames(names []string) []string {
@@ -98,8 +98,8 @@ func sortedNames(names []string) []string {
 func viaNsWorld(t *testing.T) *keyWorld {
 	t.Helper()
 	w := newKeyWorld(t)
-	w.signals[atNsProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateSecure}
-	w.servesEverywhere(insecureApex(atNsTestKey))
+	w.signals[viaNsProviderName] = keyAnswer{key: viaNsTestKey, state: cache.ValidationStateSecure}
+	w.servesEverywhere(insecureApex(viaNsTestKey))
 	return w
 }
 
@@ -112,12 +112,12 @@ func TestViaNsAsksTheSignalNamesOfTheParentsDelegation(t *testing.T) {
 	w := viaNsWorld(t)
 
 	// A nil IMR on purpose: the NS set must come from the parent's zone data.
-	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, viaNsOnly())
 
 	apex, signals := w.asked()
-	if got := strings.Join(signals, " "); got != atNsProviderName {
+	if got := strings.Join(signals, " "); got != viaNsProviderName {
 		t.Errorf("via-ns asked %q, want only the provider's signal name %q: the nameserver"+
-			" inside the child has no signaling name", got, atNsProviderName)
+			" inside the child has no signaling name", got, viaNsProviderName)
 	}
 	if want := []string{wInChildV4, wInChildV6, wProviderIP}; strings.Join(sortedNames(apex), " ") != strings.Join(sortedNames(want), " ") {
 		t.Errorf("asked %v at the apex, want every address of every nameserver %v", apex, want)
@@ -127,14 +127,14 @@ func TestViaNsAsksTheSignalNamesOfTheParentsDelegation(t *testing.T) {
 	}
 }
 
-// A DS selects at-apex, which a policy of at-ns alone does not enable: final,
+// A DS selects at-apex, which a policy of via-ns alone does not enable: final,
 // and no signaling name is asked. The KEY at a signaling name is not
 // evidence for a child the parent holds a DS for.
 func TestADSRulesOutViaNs(t *testing.T) {
 	installParent(t, dsParent(t))
 	w := viaNsWorld(t)
 
-	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, viaNsOnly())
 	if method != "" || !errors.Is(reason, errChildKeyFinal) {
 		t.Fatalf("method %q reason %v, want a final refusal", method, reason)
 	}
@@ -155,7 +155,7 @@ func TestViaNsSeesADelegationChangeAtTheNextAttempt(t *testing.T) {
 	w := viaNsWorld(t)
 	ctx := context.Background()
 
-	method, reason := VerifyChildKey(ctx, cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+	method, reason := VerifyChildKey(ctx, cuChild, cuParent, viaNsTestKey, nil, viaNsOnly())
 	if method != "" {
 		t.Fatal("fixture: verified before the delegation names the provider")
 	}
@@ -169,7 +169,7 @@ func TestViaNsSeesADelegationChangeAtTheNextAttempt(t *testing.T) {
 	// The delegation update lands: the same zone, now naming the provider too.
 	installParent(t, cuParentZone(t))
 
-	method, reason = VerifyChildKey(ctx, cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+	method, reason = VerifyChildKey(ctx, cuChild, cuParent, viaNsTestKey, nil, viaNsOnly())
 	if method != sig0MethodViaNs {
 		t.Errorf("method %q (reason %v) after the delegation gained the provider; the attempt"+
 			" must read the delegation as it is now", method, reason)
@@ -185,7 +185,7 @@ func TestViaNsNeedsTheKeyAtEverySignalingName(t *testing.T) {
 	w := viaNsWorld(t)
 
 	// The other provider denies, securely, that there is a KEY.
-	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, viaNsOnly())
 	if method != "" {
 		t.Fatal("accepted a key that one of two signaling names does not hold")
 	}
@@ -197,8 +197,8 @@ func TestViaNsNeedsTheKeyAtEverySignalingName(t *testing.T) {
 	}
 
 	// Published there too: accepted.
-	w.signals[vdOtherProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateSecure}
-	if method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly()); method != sig0MethodViaNs {
+	w.signals[vdOtherProviderName] = keyAnswer{key: viaNsTestKey, state: cache.ValidationStateSecure}
+	if method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, viaNsOnly()); method != sig0MethodViaNs {
 		t.Errorf("method %q reason %v once both signaling names hold the key", method, reason)
 	}
 }
@@ -213,10 +213,10 @@ func TestViaNsVerdicts(t *testing.T) {
 		says    string
 	}{
 		{"a signaling copy is bogus", func(w *keyWorld) {
-			w.signals[vdOtherProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateBogus}
+			w.signals[vdOtherProviderName] = keyAnswer{key: viaNsTestKey, state: cache.ValidationStateBogus}
 		}, errChildKeyFinal, "DNSSEC-bogus"},
 		{"a signaling copy is in an unsigned zone", func(w *keyWorld) {
-			w.signals[vdOtherProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateInsecure}
+			w.signals[vdOtherProviderName] = keyAnswer{key: viaNsTestKey, state: cache.ValidationStateInsecure}
 		}, errChildKeyFinal, "unsigned zone"},
 		{"a signaling lookup fails", func(w *keyWorld) {
 			w.signals[vdOtherProviderName] = keyAnswer{err: errors.New("SERVFAIL")}
@@ -225,7 +225,7 @@ func TestViaNsVerdicts(t *testing.T) {
 			w.signals[vdOtherProviderName] = keyAnswer{key: vdOtherKey, state: cache.ValidationStateSecure}
 		}, nil, "differ"},
 		{"the signaling copies hold another key", func(w *keyWorld) {
-			w.signals[atNsProviderName] = keyAnswer{key: vdOtherKey, state: cache.ValidationStateSecure}
+			w.signals[viaNsProviderName] = keyAnswer{key: vdOtherKey, state: cache.ValidationStateSecure}
 			w.signals[vdOtherProviderName] = keyAnswer{key: vdOtherKey, state: cache.ValidationStateSecure}
 			w.servesEverywhere(insecureApex(vdOtherKey))
 		}, nil, "does not contain the offered key"},
@@ -239,10 +239,10 @@ func TestViaNsVerdicts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			installParent(t, twoProviderParent(t))
 			w := viaNsWorld(t)
-			w.signals[vdOtherProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateSecure}
+			w.signals[vdOtherProviderName] = keyAnswer{key: viaNsTestKey, state: cache.ValidationStateSecure}
 			tc.breakIt(w)
 
-			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, viaNsOnly())
 			if method != "" || reason == nil {
 				t.Fatalf("method %q reason %v, want refused", method, reason)
 			}
@@ -278,7 +278,7 @@ func TestViaNsAsksNothingWithoutAnAuthoritativeDelegation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := viaNsWorld(t)
-			method, _ := VerifyChildKey(context.Background(), tc.child, tc.parent, atNsTestKey, nil, atNsOnly())
+			method, _ := VerifyChildKey(context.Background(), tc.child, tc.parent, viaNsTestKey, nil, viaNsOnly())
 			if apex, signals := w.asked(); len(signals) != 0 || len(apex) != 0 {
 				t.Errorf("asked signaling names %v and apex addresses %v with no authoritative delegation", signals, apex)
 			}
@@ -295,7 +295,7 @@ func TestViaNsAsksNothingWithoutAnAuthoritativeDelegation(t *testing.T) {
 // using some other zone's delegation.
 func TestChildKeyPolicyNamesTheZoneItsPolicyCameFrom(t *testing.T) {
 	parent := cuParentZone(t)
-	pol := DelegationPolicy{Name: "from-example", Mechanisms: []string{"at-ns"}, RequireDnssec: true}
+	pol := DelegationPolicy{Name: "from-example", Mechanisms: []string{"via-ns"}, RequireDnssec: true}
 	parent.DelegationPolicy = &pol
 	installParent(t, parent)
 

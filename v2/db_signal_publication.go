@@ -25,9 +25,9 @@ const (
 	// signalSourceHsyncparam: the transfer-driven republisher, acting on a
 	// customer zone's apex HSYNCPARAM under the use-hsyncparam option.
 	signalSourceHsyncparam = "hsyncparam"
-	// signalSourceAtNs: the child's own SIG(0) bootstrap ceremony, which puts
+	// signalSourceViaNs: the child's own SIG(0) bootstrap ceremony, which puts
 	// the KEY at the signal name before the self-signed UPDATE goes out.
-	signalSourceAtNs = "at-ns"
+	signalSourceViaNs = "via-ns"
 )
 
 // SignalPublication is one published signal name: the RRset of the prefix's

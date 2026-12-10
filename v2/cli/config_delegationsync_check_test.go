@@ -50,14 +50,14 @@ func TestConfigCheckDecodesDelegationSyncTyped(t *testing.T) {
 	// leaves the field zero, compile substitutes the default, and the
 	// assertion passes on a decode that never happened. require-dnssec is
 	// false (default true), manual true (false), the retry pair 3/7s (5/10s),
-	// and default's mechanisms are at-ns alone (at-apex + at-ns).
+	// and default's mechanisms are via-ns alone (at-apex + via-ns).
 	body := `
 childsync:
    schemes: [ notify, update ]
    policies:
       default:
          bootstrap:
-            mechanisms:      [ at-ns ]
+            mechanisms:      [ via-ns ]
             require-dnssec:  false
             manual:          true
             retry:
@@ -100,7 +100,7 @@ parentsync:
 	// An explicitly empty list must survive as a NON-NIL empty slice: compile
 	// only overrides Mechanisms when the decoded value is non-nil, so if YAML
 	// `[ ]` arrived as nil, locked-down would silently compile to
-	// [at-apex, at-ns] and advertise them -- the advertisement lying about the
+	// [at-apex, via-ns] and advertise them -- the advertisement lying about the
 	// policy, which is the defect §4.1 exists to close.
 	if m := cfg.ChildSync.Policies["locked-down"].Bootstrap.Mechanisms; m == nil {
 		t.Fatal("locked-down mechanisms decoded as nil; an explicit empty list must stay empty")
@@ -130,8 +130,8 @@ parentsync:
 	if def.RetryInterval != 7*time.Second {
 		t.Errorf("retry interval = %s, want 7s; the duration hook or its tag is not carrying", def.RetryInterval)
 	}
-	if !reflect.DeepEqual(def.Mechanisms, []string{"at-ns"}) {
-		t.Errorf("default mechanisms = %v, want [at-ns]", def.Mechanisms)
+	if !reflect.DeepEqual(def.Mechanisms, []string{"via-ns"}) {
+		t.Errorf("default mechanisms = %v, want [via-ns]", def.Mechanisms)
 	}
 
 	locked, ok := compiled["locked-down"]
