@@ -31,6 +31,12 @@ const (
 // section 4).
 const resolverArpa = "resolver.arpa."
 
+// authoritativeArpa is the name an auth server given as an address is asked
+// about itself under, as a resolver is under resolver.arpa: tdns-auth answers
+// _dns.authoritative.arpa SVCB with its own transport signal (the design
+// note of 2026-12-02, r2; an experiment, not a standard).
+const authoritativeArpa = "authoritative.arpa."
+
 // Defaults for the Config fields left zero.
 const (
 	DefaultTimeout     = 2 * time.Second // per answer
@@ -72,6 +78,10 @@ type Config struct {
 	// NoNameHint ends the report of an auth server given as an address that
 	// has no PTR, such as "give --server-name"; "" adds nothing.
 	NoNameHint string
+	// List asks the target only: no PTR, no system resolver, and no verdict
+	// handshakes. The report then lists what the target said about itself,
+	// with the records of the answer used.
+	List bool
 
 	// Prepare, when set, is called on each query discovery builds, before
 	// it is sent: to add an EDNS(0) option, say.
@@ -181,6 +191,9 @@ type Result struct {
 	JudgedBy  Judgement
 	Endpoints []Endpoint
 	Ignored   []string // what the signal held that is not used
+	// Records are the answer records of the reply the endpoints came
+	// from, as text; the report prints them in List mode.
+	Records []string
 	// UDPOnly marks an auth-style signal that leaves udp alone: not a
 	// failure.
 	UDPOnly bool
@@ -219,9 +232,13 @@ type run struct {
 //     for a zone it does not serve, has the system resolver asked the same
 //     question.
 //  6. A negative or contradicting answer to the wrong question has the right
-//     question asked once. An auth server given as an address is named by
-//     its PTR (nameByAddress).
+//     question asked once. An auth server given as an address has no name
+//     to ask _dns.<name> with: it is asked _dns.authoritative.arpa SVCB
+//     instead, and a signal in the answer is used as its own. Failing
+//     that, it is named by its PTR (nameByAddress).
 //  7. No response at all leaves the target with udp.
+//  8. Config.List asks the target only: no PTR, no system resolver, and no
+//     verdict handshakes.
 //
 // The error is for a target that cannot be asked at all: no address, or none
 // of the family. Everything else is in the Result.
@@ -279,6 +296,19 @@ func Discover(ctx context.Context, target string, cfg Config) (*Result, error) {
 		return res, nil
 	}
 	if right == "" {
+		// An auth server given as an address is asked about itself first,
+		// as a resolver is under resolver.arpa. Its answer is its own
+		// transport signal.
+		arpa := d.ask(ctx, res.Server, "_dns."+authoritativeArpa, "")
+		if arpa.matches(Auth) {
+			d.use(ctx, arpa)
+			return res, nil
+		}
+		res.Ignored = dedup(append(res.Ignored, arpa.sig.ignored...))
+		if d.cfg.List {
+			d.stayUDP("no signal for _dns." + authoritativeArpa)
+			return res, nil
+		}
 		name, why := d.nameByAddress(ctx)
 		if name == "" {
 			d.stayUDP(why)
@@ -293,11 +323,7 @@ func Discover(ctx context.Context, target string, cfg Config) (*Result, error) {
 // nameByAddress names an auth server that was given as an address and has no
 // name to ask _dns.<name> with: by its PTR, through the system resolver. The
 // name comes back without the final dot, "" for none, and why then says what
-// was missing.
-//
-// This is the place for a _dns.authoritative.arpa step: asking the server
-// itself, before its PTR is asked for. That client waits for its design; see
-// the design note, docs/2026-12-02-transport-discovery.md, section 6.
+// was missing. Discover asks the server _dns.authoritative.arpa first.
 func (d *run) nameByAddress(ctx context.Context) (name, why string) {
 	ip := d.res.Addrs[0]
 	name = strings.TrimSuffix(d.cfg.lookupPTR(ctx, d, ip), ".")
@@ -474,6 +500,7 @@ type reply struct {
 	rcode     int
 	err       error
 	sig       svcbSignal
+	records   []string // the answer section, as text
 }
 
 const (
@@ -610,6 +637,9 @@ func (rep *reply) take(r *dns.Msg, err error, cfg Config) {
 		rep.rcode, rep.err = rcodeMalformed, err
 	default:
 		rep.rcode = r.Rcode
+		for _, rr := range r.Answer {
+			rep.records = append(rep.records, rr.String())
+		}
 		if r.Rcode == dns.RcodeSuccess {
 			rep.sig = readSignal(r.Answer, r.Extra, rep.owner, SignalOptions{
 				AliasFrom: rep.aliasFrom, UDPPort: cfg.port(), DoHPath: cfg.DoHPath})
@@ -627,7 +657,7 @@ func (d *run) settle(ctx context.Context, got reply) {
 		return
 	}
 	d.res.Ignored = dedup(append(d.res.Ignored, got.sig.ignored...))
-	if d.res.Type == Auth && (got.rcode == dns.RcodeNotAuth ||
+	if d.res.Type == Auth && !d.cfg.List && (got.rcode == dns.RcodeNotAuth ||
 		got.rcode == dns.RcodeRefused) {
 		res := d.cfg.systemResolver()
 		switch {
@@ -660,8 +690,9 @@ func (d *run) stayUDP(why string) {
 // else by the name asked about.
 func (d *run) use(ctx context.Context, got reply) {
 	res := d.res
+	res.Records = got.records
 	ddr := dns.IsSubDomain(resolverArpa, got.qname)
-	if res.Type == Resolver {
+	if res.Type == Resolver && !d.cfg.List {
 		res.JudgedBy = ByName
 		if ddr {
 			res.JudgedBy = ByAddress
@@ -704,9 +735,11 @@ func (d *run) use(ctx context.Context, got reply) {
 		// own. Never ask A or AAAA for resolver.arpa (RFC 9462 section
 		// 4), nor for what stands for the target itself. A record whose
 		// port was refused is the target itself wherever it was read.
+		// Nor for authoritative.arpa, which stands for the server asked.
 		self := ep.forced || ep.dot && (res.Type == Auth ||
 			core.EqualNames(ep.target, got.qname))
-		named := !self && !dns.IsSubDomain(resolverArpa, ep.target)
+		named := !self && !dns.IsSubDomain(resolverArpa, ep.target) &&
+			!dns.IsSubDomain(authoritativeArpa, ep.target)
 		// The addresses of the family asked for: from the additional
 		// section, else from the hints, else, for a named target, looked
 		// up.

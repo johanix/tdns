@@ -143,7 +143,8 @@ $ dog -4 @ns1.example.com www.example.com AAAA
 | `+tlsa` | DANE-verify the server cert against `_port._tcp.<server>` (encrypted transport) |
 | `+showpin` | Print the server cert's SPKI pin (for use with `+pin=`/`pins:`) |
 | `+discover` | Ask `@server` which transports it offers and print what it finds; with a query, send it over the encrypted endpoint with the largest share. See [Transport discovery](#transport-discovery) |
-| `+discover=udp\|dot\|doq\|doh` | The same, but send the query over that transport |
+| `+discover=udp\|dot\|doq\|doh\|h3` | The same, but send the query over that transport: `doh` is DoH over HTTP/2, `h3` DoH over HTTP/3 at an endpoint that offers `h3` |
+| `+discover=list` | Ask `@server` only, list what it says about itself with the records it answered, and send no query. See [Transport discovery](#transport-discovery) |
 | `+ddrstrict` | With `+discover`: refuse a resolver's endpoints that are neither verified nor opportunistic (RFC 9462). `+cafile=` gives the roots they are verified against |
 | `+OPCODE=QUERY\|NOTIFY\|UPDATE` | Set the opcode (numeric 0/4/5 also accepted) |
 | `+OOTS`, `+OOTS=opt_in` | EDNS(0) transport-signaling option. Presence-only in the -03 draft: `opt_in` and `1` are the only accepted arguments, and `+oots=opt_out` is rejected |
@@ -167,6 +168,8 @@ dog @192.0.2.1 +discover
 dog @ns1.example.com +discover
 dog @192.0.2.1 www.example.com AAAA +discover
 dog @192.0.2.1 www.example.com AAAA +discover=doh +cafile=ca.pem
+dog @192.0.2.1 www.example.com AAAA +discover=h3
+dog @192.0.2.1 +discover=list
 ```
 
 The questions go over plain DNS to `@server` on `-p` (default 53). The kind
@@ -178,8 +181,8 @@ of server is decided by its answer, not by how it was written:
 - **A resolver** is asked `_dns.resolver.arpa. SVCB` (RFC 9462, DDR); one
   given by name may answer `_dns.<name> SVCB` with the public record (RFC 9462
   section 5). Its endpoints are alpn `dot`, `doq`, and `h2` or `h3` with a
-  `dohpath` (DoH; offered over `h3` alone it is reported and not used, as
-  dog's discovery has no HTTP/3 client), and each gets a verdict from a TLS
+  `dohpath` (DoH; one offered over `h3` alone is reported and not used: discovery
+  needs `h2`, and `+discover=h3` picks among endpoints that offer both), and each gets a verdict from a TLS
   handshake: **verified** (the chain
   verifies and the certificate names the resolver's address, or its name when
   it was found by name), **opportunistic** (a private or local resolver
@@ -187,7 +190,10 @@ of server is decided by its answer, not by how it was written:
 - **An auth server** is asked `_dns.<name> SVCB`, and its signal is the oots
   SvcParam, or, in an RRset where no record has oots, alpn as a resolver's is
   read, each transport at weight 100 (an "alpn signal"). One given by address
-  is named by its PTR. NOTAUTH or REFUSED has the system resolver asked the
+  is asked `_dns.authoritative.arpa. SVCB` first, and its answer, the
+  server's own signal, is used as such, with the address as the TLS name;
+  failing that, it is named by its PTR. `_dns.authoritative.arpa` is an
+  experiment that tdns-auth answers, not a standard. NOTAUTH or REFUSED has the system resolver asked the
   same question. Its endpoints get the shares a tdns resolver would give
   them: each encrypted transport with a weight above 1 has that weight as its
   percentage, udp the rest, capped by its own weight.
@@ -209,14 +215,31 @@ The report comes first, as `;;` comments, within 72 columns behind them:
 
 With no name to query, that is all. With one, dog sends it over the endpoint
 it chose: with `+discover=<transport>` the first usable one of that
-transport, else the encrypted one with the largest share, else udp. The TLS
+transport, with `+discover=h3` the first usable DoH endpoint that offers
+`h3`, queried over HTTP/3, else the encrypted one with the largest share, else udp. The TLS
 name is the one the endpoint was found with, and a DoH query goes to the
 endpoint's `dohpath` (an oots signal without one: `/dns-query`). A verified
 endpoint's connection is pinned to the certificate the verdict was made on;
 any other is used unverified, with a warning, unless `+ddrstrict` refuses it.
 
+`+discover=list` asks `@server` only and sends no query: a resolver through
+`_dns.resolver.arpa`, an auth server given by address through
+`_dns.authoritative.arpa`, one given by name through `_dns.<name>`. There is
+no PTR, no system resolver and no verdict handshake, so a resolver's
+endpoints are listed, not judged. The report adds the records of the answer
+it used:
+
+```
+;; discover 192.0.2.1: auth server (RA clear): listed: 4 endpoints
+;;   asked _dns.resolver.arpa. SVCB: REFUSED
+;;   asked _dns.authoritative.arpa. SVCB: auth-style signal
+;;   records:
+;;     _dns.authoritative.arpa. 3600 IN SVCB 1 . port="8853" oots="dot:20"
+;;     ...
+```
+
 `+discover` picks the transport, so it is refused beside `+tcp`, `+dot`,
-`+doh`, `+doq` or a URL scheme, and it verifies by RFC 9462, so it is refused
+`+doh`, `+doq`, `+h3` (use `+discover=h3`) or a URL scheme, and it verifies by RFC 9462, so it is refused
 beside `+pin=` and `+tlsa`. `+cafile=` gives the verdict its roots, and
 that is all: it does not make dog refuse an endpoint that fails. That one
 is used with a warning unless `+ddrstrict` refuses it, and with no signal
