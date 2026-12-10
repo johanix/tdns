@@ -465,104 +465,78 @@ func dsyncUpdateTargetIsZoneApex(zone, target string) bool {
 	return target != "" && dns.CanonicalName(dns.Fqdn(target)) == dns.CanonicalName(dns.Fqdn(zone))
 }
 
-func newBootstrapSVCB(target, data string, ttl uint32) *dns.SVCB {
-	return &dns.SVCB{
-		Hdr: dns.RR_Header{Name: target, Rrtype: dns.TypeSVCB, Class: dns.ClassINET, Ttl: ttl},
-		// ServiceMode -- SvcPriority non-zero -- and NOT the "SVCB 0 ." the
-		// draft's example shows. In AliasMode a TargetName of "." says the
-		// service does not exist (RFC 9460 §2.5.1), and recipients MUST ignore
-		// any SvcParams that are present (§2.4.2). Published that way, this
-		// record announces the opposite of what it is for and carries a
-		// bootstrap signal every conforming recipient is required to discard.
-		// In ServiceMode a TargetName of "." denotes the owner name itself
-		// (§2.5.2), which is the intended meaning.
-		//
-		// It is also the difference between parseable and not. BIND 9.18
-		// refuses an AliasMode SVCB carrying SvcParams outright -- "extra input
-		// data" -- so a zone publishing one fails AXFR for those clients, and
-		// the failure names the whole message rather than the record.
+// newBootstrapSVCB is the SVCB record the UPDATE Receiver publishes at the
+// DSYNC target (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Publishing
+// Supported Bootstrap Methods"): the bootstrap methods it supports, and the
+// encrypted transports it also takes UPDATEs over. Its SvcParams are in key
+// order, the order they go on the wire, so that the record prints as it is
+// packed; the `bootstrap` key, 65282, is last.
+func newBootstrapSVCB(target string, methods []string, tr updateReceiverTransports, ttl uint32) (*dns.SVCB, error) {
+	data, err := encodeBootstrapMethods(methods)
+	if err != nil {
+		return nil, err
+	}
+	// ServiceMode -- SvcPriority non-zero -- with TargetName ".", as the
+	// draft requires. In AliasMode a TargetName of "." says the service does
+	// not exist (RFC 9460 §2.5.1), and recipients MUST ignore any SvcParams
+	// that are present (§2.4.2). In ServiceMode a TargetName of "." denotes
+	// the owner name itself (§2.5.2), which is the intended meaning.
+	//
+	// It is also the difference between parseable and not. BIND 9.18
+	// refuses an AliasMode SVCB carrying SvcParams outright -- "extra input
+	// data" -- so a zone publishing one fails AXFR for those clients, and the
+	// failure names the whole message rather than the record.
+	svcb := imrcore.SVCBRecord{
 		Priority: 1,
-		Target:   ".",
-		Value: []dns.SVCBKeyValue{
-			&dns.SVCBLocal{
-				KeyCode: dns.SVCBKey(SvcbBootstrapKey),
-				Data:    []byte(data),
-			},
-		},
-	}
+		Alpn:     tr.Alpn,
+		Port:     tr.Port,
+		DoHPath:  tr.DoHPath,
+	}.RR(target, ttl)
+	svcb.Value = append(svcb.Value, &dns.SVCBLocal{
+		KeyCode: dns.SVCBKey(SvcbBootstrapKey),
+		Data:    data,
+	})
+	return svcb, nil
 }
 
-func publishedBootstrapSVCBData(rrs []dns.RR) (data string, count int) {
-	for _, rr := range rrs {
-		svcb, ok := rr.(*dns.SVCB)
-		if !ok {
-			continue
-		}
-		count++
-		for _, kv := range svcb.Value {
-			loc, ok := kv.(*dns.SVCBLocal)
-			if !ok || loc.KeyCode != dns.SVCBKey(SvcbBootstrapKey) {
-				continue
-			}
-			data = string(loc.Data)
-		}
-	}
-	return data, count
-}
-
-// bootstrapSVCBCurrent reports whether every published SVCB at the target is in
-// the shape this version writes: ServiceMode (SvcPriority non-zero) with a
-// TargetName of ".", which denotes the owner name itself (RFC 9460 §2.5.2).
+// bootstrapSVCBReconcile is the update that makes the SVCB RRset at target
+// the one record desired, or withdraws the record this server published when
+// desired is nil.
 //
-// Deliberately not folded into publishedBootstrapSVCBData, because the reader
-// and the writer want opposite things from the same record. The reader is
-// mode-blind on purpose: a child must still act on an advertisement that a
-// not-yet-upgraded parent published in AliasMode. The writer must treat exactly
-// that record as needing replacement.
+// The whole record is compared (dns.IsDuplicate: SvcPriority, TargetName and
+// every SvcParam), not the bootstrap value alone: a changed listener changes
+// alpn or port and has to be republished, and a record an earlier version
+// wrote -- the bootstrap methods as ASCII, or in AliasMode, which BIND 9.18
+// refuses together with the zone transfer it is in -- is replaced by an
+// ordinary publish rather than left for UnpublishDsyncRRs. The TTL is not
+// compared, as before.
 //
-// Using the reader's equality test as the writer's meant an already-published
-// AliasMode record carrying the right bootstrap string counted as "already
-// correct", so the record BIND 9.18 refuses -- taking the whole zone transfer
-// with it -- survived every subsequent PublishDsyncRRs, and the only way out
-// was UnpublishDsyncRRs first.
-func bootstrapSVCBCurrent(rrs []dns.RR) bool {
-	for _, rr := range rrs {
-		svcb, ok := rr.(*dns.SVCB)
-		if !ok {
-			continue
-		}
-		if svcb.Priority == 0 || svcb.Target != "." {
-			return false
-		}
-	}
-	return true
-}
-
-func bootstrapSVCBReconcile(target, desired string, existing []dns.RR, ttl uint32) []dns.RR {
+// With nothing desired, an RRset that carries no `bootstrap` SvcParam is not
+// this server's, and is left alone.
+func bootstrapSVCBReconcile(target string, desired *dns.SVCB, existing []dns.RR) []dns.RR {
 	if target == "" {
 		return nil
 	}
-	current, count := publishedBootstrapSVCBData(existing)
-	// Matching data is not enough to call it done: a record written by an
-	// earlier version carries the right bootstrap string in the wrong mode.
-	// The rewrite is only worth doing when there is something to publish --
-	// with nothing desired the branch below withdraws the record anyway, and
-	// with nothing desired AND nothing published there is no record of ours to
-	// repair, only whatever else may sit at that name.
-	if count == 1 && current == desired && (desired == "" || bootstrapSVCBCurrent(existing)) {
+	var svcbs []dns.RR
+	for _, rr := range existing {
+		if _, ok := rr.(*dns.SVCB); ok {
+			svcbs = append(svcbs, rr)
+		}
+	}
+	if desired == nil && !carriesBootstrapSVCB(svcbs) {
 		return nil
 	}
-	if count == 0 && desired == "" {
+	if desired != nil && len(svcbs) == 1 && dns.IsDuplicate(svcbs[0], desired) {
 		return nil
 	}
 	var out []dns.RR
-	if count > 0 {
+	if len(svcbs) > 0 {
 		out = append(out, &dns.SVCB{
 			Hdr: dns.RR_Header{Name: target, Rrtype: dns.TypeSVCB, Class: dns.ClassANY},
 		})
 	}
-	if desired != "" {
-		out = append(out, newBootstrapSVCB(target, desired, ttl))
+	if desired != nil {
+		out = append(out, desired)
 	}
 	return out
 }
@@ -588,7 +562,27 @@ func (zd *ZoneData) bootstrapSVCBActions(ttl uint32) []dns.RR {
 			existing = rrset.RRs
 		}
 	}
-	return bootstrapSVCBReconcile(target, zd.boundDelegationPolicy().bootstrapSVCBData(), existing, ttl)
+	// No methods, no record: an empty bootstrap value is malformed.
+	var desired *dns.SVCB
+	if methods := zd.boundDelegationPolicy().BootstrapSVCBMethods(); len(methods) > 0 {
+		svcb, err := newBootstrapSVCB(target, methods, currentUpdateReceiverTransports(), ttl)
+		if err != nil {
+			lgDns.Error("cannot build the bootstrap SVCB; leaving the published one as it is",
+				"zone", zd.ZoneName, "target", target, "methods", methods, "err", err)
+			return nil
+		}
+		desired = svcb
+	}
+	actions := bootstrapSVCBReconcile(target, desired, existing)
+	if desired != nil && len(actions) > 0 {
+		data, _ := bootstrapSVCBValue(desired)
+		methods, _ := decodeBootstrapMethods(data)
+		tr := currentUpdateReceiverTransports()
+		lgDns.Info("publishing the bootstrap SVCB at the DSYNC UPDATE target",
+			"zone", zd.ZoneName, "target", target, "bootstrap", formatBootstrapMethods(methods),
+			"alpn", strings.Join(tr.Alpn, ","), "port", tr.Port, "dohpath", tr.DoHPath)
+	}
+	return actions
 }
 
 func (zd *ZoneData) UnpublishDsyncRRs(ctx context.Context) error {

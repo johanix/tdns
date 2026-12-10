@@ -420,9 +420,9 @@ func (r *childKeyRequest) selectMethod(ctx context.Context, d *childDelegation) 
 		}
 		return sig0MethodAtApex, nil, nil
 	}
-	viaNs, unsigned := r.pol.hasMechanism("at-ns"), r.pol.allowsUnsigned()
+	viaNs, unsigned := r.pol.hasMechanism("via-ns"), r.pol.allowsUnsigned()
 	if !viaNs && !unsigned {
-		return "", nil, fmt.Errorf("%s holds no DS for %s, and delegation policy %q enables neither at-ns nor unsigned",
+		return "", nil, fmt.Errorf("%s holds no DS for %s, and delegation policy %q enables neither via-ns nor unsigned",
 			d.parent, d.child, r.pol.Name)
 	}
 
@@ -448,7 +448,7 @@ func (r *childKeyRequest) selectMethod(ctx context.Context, d *childDelegation) 
 	case signals > 0:
 		if !viaNs {
 			return "", nil, &childKeyFinalError{msg: fmt.Sprintf(
-				"%s has no DS but its nameservers publish signaling records, so the method is via-ns, which delegation policy %q does not enable (mechanism at-ns)",
+				"%s has no DS but its nameservers publish signaling records, so the method is via-ns, which delegation policy %q does not enable",
 				d.child, r.pol.Name)}
 		}
 		return sig0MethodViaNs, survey, nil

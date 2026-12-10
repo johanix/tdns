@@ -40,7 +40,7 @@ func twoProviderParent(t *testing.T) *ZoneData {
 }
 
 func strictBothMechanisms() DelegationPolicy {
-	return DelegationPolicy{Name: "strict", Mechanisms: []string{"at-apex", "at-ns"}, RequireDnssec: true}
+	return DelegationPolicy{Name: "strict", Mechanisms: []string{"at-apex", "via-ns"}, RequireDnssec: true}
 }
 
 const vdOtherKey = "child.example. 3600 IN KEY 256 3 15 AAAAlEmXPWWDCFZmJqFhOJjHtBSKuLnCJHBTLzNJnUE="
@@ -52,16 +52,16 @@ const vdOtherKey = "child.example. 3600 IN KEY 256 3 15 AAAAlEmXPWWDCFZmJqFhOJjH
 func TestAKeyNotYetAtTheSignalNameIsWorthAnotherAttempt(t *testing.T) {
 	registerZones(t, cuParentZone(t))
 	w := newKeyWorld(t)
-	w.servesEverywhere(insecureApex(atNsTestKey))
+	w.servesEverywhere(insecureApex(viaNsTestKey))
 
-	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, strictBothMechanisms())
 	if method != "" {
 		t.Fatalf("accepted a key that validates nowhere, by %s", method)
 	}
 	if reason == nil || errors.Is(reason, errChildKeyFinal) {
 		t.Errorf("reason %v; the signal name holds no KEY yet, and the next attempt may find it", reason)
 	}
-	for _, want := range []string{"no DNSSEC-validated signaling records yet", atNsProviderName, "does not enable unsigned"} {
+	for _, want := range []string{"no DNSSEC-validated signaling records yet", viaNsProviderName, "does not enable unsigned"} {
 		if reason == nil || !strings.Contains(reason.Error(), want) {
 			t.Errorf("reason %v lacks %q", reason, want)
 		}
@@ -76,9 +76,9 @@ func TestAKeyNotYetAtTheSignalNameIsWorthAnotherAttempt(t *testing.T) {
 func TestNoNameserverToAskIsWorthAnotherAttempt(t *testing.T) {
 	registerZones(t, oneNSParent(t))
 	w := newKeyWorld(t)
-	w.servesEverywhere(insecureApex(atNsTestKey))
+	w.servesEverywhere(insecureApex(viaNsTestKey))
 
-	_, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+	_, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, strictBothMechanisms())
 	if reason == nil || errors.Is(reason, errChildKeyFinal) {
 		t.Errorf("reason %v; want a failure that is not final", reason)
 	}
@@ -89,10 +89,10 @@ func TestNoNameserverToAskIsWorthAnotherAttempt(t *testing.T) {
 func TestABogusSignalingKeyIsFinal(t *testing.T) {
 	registerZones(t, cuParentZone(t))
 	w := newKeyWorld(t)
-	w.servesEverywhere(insecureApex(atNsTestKey))
-	w.signals[atNsProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateBogus}
+	w.servesEverywhere(insecureApex(viaNsTestKey))
+	w.signals[viaNsProviderName] = keyAnswer{key: viaNsTestKey, state: cache.ValidationStateBogus}
 
-	_, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+	_, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, strictBothMechanisms())
 	if !errors.Is(reason, errChildKeyFinal) {
 		t.Errorf("reason %v is not final; the signaling name's KEY is bogus", reason)
 	}
@@ -105,7 +105,7 @@ func TestABogusSignalingKeyIsFinal(t *testing.T) {
 func TestRunChildKeyVerificationStopsAtAFinalVerdict(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	keyid, _ := addVfChildKey(t, kdb, false)
-	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-ns"}, RequireDnssec: true,
+	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"via-ns"}, RequireDnssec: true,
 		RetryMaxAttempts: 3, RetryInterval: time.Millisecond}
 
 	calls := 0
@@ -132,7 +132,7 @@ func TestRunChildKeyVerificationSpacesAttemptsEvenly(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	keyid, _ := addVfChildKey(t, kdb, false)
 	const interval = 200 * time.Millisecond
-	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-ns"}, RequireDnssec: true,
+	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"via-ns"}, RequireDnssec: true,
 		RetryMaxAttempts: 3, RetryInterval: interval}
 
 	var at []time.Time

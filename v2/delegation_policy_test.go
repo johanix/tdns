@@ -1,7 +1,10 @@
 package tdns
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -17,7 +20,7 @@ func TestCompileDelegationPolicyEmptyMechanismsStayEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(p.Mechanisms) != 0 {
-		t.Fatalf("empty mechanisms filled to %v; locked-down must not inherit [at-apex, at-ns]", p.Mechanisms)
+		t.Fatalf("empty mechanisms filled to %v; locked-down must not inherit [at-apex, via-ns]", p.Mechanisms)
 	}
 	if !p.Manual {
 		t.Fatal("manual flag dropped")
@@ -30,11 +33,15 @@ func TestBootstrapSVCBMethods(t *testing.T) {
 		p    DelegationPolicy
 		want []string
 	}{
-		{"default", DefaultDelegationPolicy(), []string{"at-apex", "at-ns"}},
+		{"default", DefaultDelegationPolicy(), []string{"at-apex", "via-ns"}},
+		// Under manual no automatic method runs, so manual is the one
+		// advertised, whatever the mechanisms list. It used to be the
+		// mechanisms and manual beside them.
+		{"manual", DelegationPolicy{Mechanisms: []string{"at-apex", "via-ns"}, Manual: true}, []string{"manual"}},
+		{"manual, unsigned listed", DelegationPolicy{Mechanisms: []string{"at-apex", "via-ns", "unsigned"}, Manual: true}, []string{"manual"}},
 		// Every method the policy enables. It used to be "unsigned" instead of
 		// the DNSSEC methods whenever require-dnssec was off.
-		{"permissive", DelegationPolicy{Mechanisms: []string{"at-apex", "at-ns"}, Manual: true}, []string{"at-apex", "at-ns", "manual"}},
-		{"unsigned listed", DelegationPolicy{Mechanisms: []string{"unsigned", "at-ns", "at-apex"}}, []string{"at-apex", "at-ns", "unsigned"}},
+		{"unsigned listed", DelegationPolicy{Mechanisms: []string{"unsigned", "via-ns", "at-apex"}}, []string{"at-apex", "via-ns", "unsigned"}},
 		{"unsigned listed, DNSSEC required", DelegationPolicy{Mechanisms: []string{"at-apex", "unsigned"}, RequireDnssec: true}, []string{"at-apex"}},
 		{"locked-down", DelegationPolicy{Mechanisms: []string{}, RequireDnssec: true, Manual: true}, []string{"manual"}},
 		{"nothing", DelegationPolicy{}, nil},
@@ -105,7 +112,7 @@ func TestCompileChildBootstrapMethods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got, []string{"at-apex", "at-ns"}) {
+	if !reflect.DeepEqual(got, []string{"at-apex", "via-ns"}) {
 		t.Fatalf("omit defaulted to %v, want both secure automatic methods", got)
 	}
 	empty, err := compileChildBootstrapMethods([]string{})
@@ -146,14 +153,14 @@ func TestFindParentZoneSkipsTheChild(t *testing.T) {
 
 func TestParentDelegationPolicyUnknownUsesCompiledDefault(t *testing.T) {
 	if err := SetDelegationSyncConfig(ChildSyncConf{Policies: map[string]DelegationPolicyConf{
-		"default": {Bootstrap: DelegationBootstrapConf{Mechanisms: []string{"at-ns"}}},
+		"default": {Bootstrap: DelegationBootstrapConf{Mechanisms: []string{"via-ns"}}},
 	}}, ParentSyncConf{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = SetDelegationSyncConfig(ChildSyncConf{}, ParentSyncConf{}) })
 
 	pol := parentDelegationPolicy("orphan.example.")
-	if pol.Name != "default" || !reflect.DeepEqual(pol.Mechanisms, []string{"at-ns"}) {
+	if pol.Name != "default" || !reflect.DeepEqual(pol.Mechanisms, []string{"via-ns"}) {
 		t.Fatalf("unknown parent must use compiled default, got %+v", pol)
 	}
 }
@@ -172,12 +179,12 @@ func TestRebindLiveDelegationPoliciesOnSetConfig(t *testing.T) {
 	t.Cleanup(func() { Zones.Remove(zd.ZoneName) })
 
 	if err := SetDelegationSyncConfig(ChildSyncConf{Policies: map[string]DelegationPolicyConf{
-		"default": {Bootstrap: DelegationBootstrapConf{Mechanisms: []string{"at-ns"}}},
+		"default": {Bootstrap: DelegationBootstrapConf{Mechanisms: []string{"via-ns"}}},
 	}}, ParentSyncConf{}); err != nil {
 		t.Fatal(err)
 	}
 	got := zd.boundDelegationPolicy()
-	if len(got.Mechanisms) != 1 || got.Mechanisms[0] != "at-ns" {
+	if len(got.Mechanisms) != 1 || got.Mechanisms[0] != "via-ns" {
 		t.Fatalf("stale snapshot after SetDelegationSyncConfig: %+v", got)
 	}
 }
@@ -206,7 +213,7 @@ func TestCompileDelegationPolicyUnsigned(t *testing.T) {
 	}
 
 	p, err := compileDelegationPolicy("unsigned", DelegationPolicyConf{
-		Bootstrap: DelegationBootstrapConf{Mechanisms: []string{"at-apex", "at-ns", "unsigned"}, RequireDnssec: &f},
+		Bootstrap: DelegationBootstrapConf{Mechanisms: []string{"at-apex", "via-ns", "unsigned"}, RequireDnssec: &f},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -257,5 +264,63 @@ func TestCompileDelegationPolicyBootstrapKnobs(t *testing.T) {
 	}
 	if p.UnsignedRounds != 3 || p.UnsignedInterval != time.Hour || p.KnownKeysMax != 1000 || p.KnownKeysLifetime != 7*24*time.Hour {
 		t.Errorf("non-positive knobs did not keep the defaults: %+v", p)
+	}
+}
+
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 renamed the at-ns method
+// via-ns. A clean break: a config that still says at-ns, as a parent
+// mechanism or a child method, is refused, and the message names via-ns, so
+// the operator knows what to write. It is never read as an alias.
+func TestAtNsIsRefusedNamingViaNs(t *testing.T) {
+	wantRename := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("at-ns was accepted")
+		}
+		if !strings.Contains(err.Error(), `"at-ns"`) || !strings.Contains(err.Error(), "via-ns") {
+			t.Fatalf("the error %q does not name at-ns and via-ns", err)
+		}
+	}
+
+	_, err := compileDelegationPolicy("default", DelegationPolicyConf{
+		Bootstrap: DelegationBootstrapConf{Mechanisms: []string{"at-apex", "at-ns"}},
+	})
+	wantRename(t, err)
+	_, err = compileChildBootstrapMethods([]string{"at-ns"})
+	wantRename(t, err)
+
+	// Through the config file, as a SIGHUP reads it: refused, and the
+	// running policy stays.
+	if err := SetDelegationSyncConfig(ChildSyncConf{}, ParentSyncConf{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = SetDelegationSyncConfig(ChildSyncConf{}, ParentSyncConf{}) })
+	path := filepath.Join(t.TempDir(), "tdns.yaml")
+	for name, body := range map[string]string{
+		"parent mechanism": `
+childsync:
+  policies:
+    default:
+      bootstrap:
+        mechanisms: [ at-apex, at-ns ]
+`,
+		"child method": `
+parentsync:
+  update:
+    bootstrap:
+      methods: [ at-apex, at-ns ]
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+				t.Fatal(err)
+			}
+			conf := &Config{}
+			conf.Internal.CfgFile = path
+			wantRename(t, conf.reloadDelegationSyncFromFile())
+			if p, _ := lookupDelegationPolicy("default"); !reflect.DeepEqual(p.Mechanisms, []string{"at-apex", "via-ns"}) {
+				t.Fatalf("a refused config replaced the policy: %v", p.Mechanisms)
+			}
+		})
 	}
 }

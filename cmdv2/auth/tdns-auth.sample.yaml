@@ -319,16 +319,22 @@ childsync:
    # from the child's DNSSEC status and never falls back to a weaker one:
    #   at-apex   the child has a DS: the apex KEY, DNSSEC-validated, the same
    #             from every address of every nameserver
-   #   at-ns     no DS, nameservers in signed zones: a validated KEY at every
+   #   via-ns    no DS, nameservers in signed zones: a validated KEY at every
    #             RFC 9615 signaling name (_sig0key.<child>._signal.<ns>),
    #             equal to the apex KEY from every nameserver address
    #   unsigned  neither: the apex KEY, the same from every nameserver address
    #             over several rounds. NOT RECOMMENDED; used only when listed,
    #             and needs require-dnssec: false
+   # (at-ns, the earlier name of via-ns, is refused at load.)
+   #
+   # The SVCB record at the UPDATE target announces these methods to the
+   # children (key65282 in zone files: one octet per method, 1 at-apex,
+   # 2 via-ns, 3 unsigned, 4 manual), and the DoT/DoQ/DoH listeners of the
+   # listeners: block, as alpn (plus port and dohpath where needed).
    policies:
       default:
          bootstrap:
-            mechanisms:      [ at-apex, at-ns ]
+            mechanisms:      [ at-apex, via-ns ]
             require-dnssec:  true
             manual:          false
             retry:                          # while the method's evidence is not there yet
@@ -339,20 +345,20 @@ childsync:
                lifetime:     168h           # evicted when held longer
       # Faithful mapping of the old template `keybootstrap: [manual, dnssec-validated, consistent-lookup]`:
       # no automatic validation; the key stays known until an operator trusts
-      # it ("truststore sig0 trust"). The bootstrap SVCB still advertises
-      # at-apex and at-ns. Do not use `locked-down` for parent templates: that
-      # advertises nothing automatic and would refuse a child's default
-      # methods `[at-apex]` at intersection.
+      # it ("truststore sig0 trust"). The bootstrap SVCB advertises manual
+      # only, as nothing else runs; a child still sends its bootstrap UPDATE,
+      # which is what puts the key there to trust.
       manual:
          bootstrap:
-            mechanisms:      [ at-apex, at-ns ]
+            mechanisms:      [ at-apex, via-ns ]
             require-dnssec:  true
             manual:          true
-      # Advertises unsigned too. With manual: true nothing is promoted
-      # automatically; drop it to let the methods, unsigned included, do so.
+      # With manual: true nothing is promoted automatically, and only manual
+      # is advertised; drop it to let the methods, unsigned included, do so
+      # (and be advertised).
       permissive:
          bootstrap:
-            mechanisms:      [ at-apex, at-ns, unsigned ]
+            mechanisms:      [ at-apex, via-ns, unsigned ]
             require-dnssec:  false          # unsigned needs this
             manual:          true
             retry: { max-attempts: 5, interval: 30s }
@@ -402,17 +408,20 @@ parentsync:
       bootstrap:
          # Methods this child will accept a parent using. Intersected with
          # the parent's advertised SVCB bootstrap set at run time; strongest
-         # overlap wins (at-apex > at-ns > unsigned > manual). Omit defaults
-         # to [at-apex, at-ns]. `at-ns` publishes the KEY at
+         # overlap wins (at-apex > via-ns > unsigned > manual). Omit defaults
+         # to [at-apex, via-ns]. `via-ns` publishes the KEY at
          # _sig0key.<child>._signal.<ns> and is offered only for a zone
          # where at least one of its nameservers has that name in a zone
          # this server is primary for (a proxy never can). An empty list
          # refuses every method. `unsigned` and `manual` must be opted
-         # into. A parent template bound to the `manual` policy advertises
-         # `at-apex,at-ns,manual`; intersection with this default is
-         # `at-apex`. Absent SVCB falls back to this list; a FAILED SVCB
-         # lookup is retried, not treated as absent.
-         methods: [ at-apex, at-ns ]
+         # into, with one exception: a parent that advertises `manual` alone
+         # (a parent bound to a `manual` policy) still gets the bootstrap
+         # UPDATE, which is all manual asks of the child. Absent SVCB falls
+         # back to this list, and so does one that is malformed or in the
+         # wrong shape (not ServiceMode with TargetName "."); a FAILED SVCB
+         # lookup is retried, not treated as absent. The child logs the
+         # alpn the parent announces but sends over TCP.
+         methods: [ at-apex, via-ns ]
 
       # Mutual authentication (draft-ietf-dnsop-delegation-mgmt-via-ddns-02
       # §"Mutual Authentication"). The parent's UPDATE Receiver SIG(0)-signs
@@ -435,11 +444,11 @@ parentsync:
       # either way -- the verification applies to the KeyState poller.
       #
       # Unsigned-parent test setups: turning this on also makes the parent's
-      # advertisement count, and an unsigned parent advertises
-      # `unsigned,manual`, which does not intersect the default `methods`
-      # above. Add `unsigned` to `methods` as well, or enabling this refuses
-      # the bootstrap it is meant to allow. Lab convenience; never a
-      # production setting.
+      # advertisement count, and a parent whose policy enables unsigned
+      # alone advertises `unsigned`, which does not intersect the default
+      # `methods` above. Add `unsigned` to `methods` as well, or enabling
+      # this refuses the bootstrap it is meant to allow. Lab convenience;
+      # never a production setting.
       allow-insecure: false
 
 
@@ -468,7 +477,7 @@ scanner:
    # delegation policy bound to the parent zone: require-dnssec and mechanisms
    # under childsync.policies. A CDS for a child that already has a DS is
    # always validated. scanner.options no-dnssec-validation, at-apex and at-ns
-   # are ignored, and logged as such at startup.
+   # (now the via-ns mechanism) are ignored, and logged as such at startup.
    at-apex:
       checks:    1     # only 1 is implemented; > 1 refuses an unvalidated at-apex bootstrap
       interval:  300   # seconds between checks (default: 300)

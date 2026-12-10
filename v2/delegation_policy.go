@@ -24,10 +24,10 @@ type DelegationPolicyConf struct {
 //
 // mechanisms is the set of methods the receiver is willing to use. Which one
 // applies to a child is not the policy's choice but follows from the child's
-// DNSSEC status (selectChildKeyMethod): at-apex for a child with a DS, at-ns
-// (the draft's via-ns; the token is renamed later) for one whose nameservers
-// publish signaling records, unsigned otherwise. unsigned is the one method
-// without DNSSEC, so listing it also takes require-dnssec: false.
+// DNSSEC status (selectChildKeyMethod): at-apex for a child with a DS, via-ns
+// for one whose nameservers publish signaling records, unsigned otherwise.
+// unsigned is the one method without DNSSEC, so listing it also takes
+// require-dnssec: false.
 type DelegationBootstrapConf struct {
 	Mechanisms    []string                `yaml:"mechanisms" mapstructure:"mechanisms"`
 	RequireDnssec *bool                   `yaml:"require-dnssec" mapstructure:"require-dnssec"`
@@ -83,7 +83,7 @@ type DelegationPolicy struct {
 func DefaultDelegationPolicy() DelegationPolicy {
 	return DelegationPolicy{
 		Name:              "default",
-		Mechanisms:        []string{"at-apex", "at-ns"},
+		Mechanisms:        []string{"at-apex", "via-ns"},
 		RequireDnssec:     true,
 		Manual:            false,
 		RetryMaxAttempts:  3,
@@ -96,11 +96,27 @@ func DefaultDelegationPolicy() DelegationPolicy {
 }
 
 var (
-	validParentMechanisms = map[string]bool{"at-apex": true, "at-ns": true, "unsigned": true}
-	validChildMethods     = map[string]bool{"at-apex": true, "at-ns": true, "unsigned": true, "manual": true}
+	validParentMechanisms = map[string]bool{"at-apex": true, "via-ns": true, "unsigned": true}
+	validChildMethods     = map[string]bool{"at-apex": true, "via-ns": true, "unsigned": true, "manual": true}
 )
 
+// renamedConfigTokens are bootstrap method tokens that have been renamed,
+// and what they are now. A clean break: the old token is refused with a
+// message naming the new one, never read as an alias, so that a config is
+// fixed once rather than carried on in the old spelling.
+var renamedConfigTokens = map[string]string{
+	// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 names the method of
+	// §"When Child Nameservers Are In DNSSEC-signed Zones" via-ns.
+	"at-ns": "via-ns",
+}
+
 func validateConfigTokens(tokens []string, allowed map[string]bool, what string) error {
+	for _, t := range tokens {
+		if now, ok := renamedConfigTokens[t]; ok {
+			return fmt.Errorf("%s %q was renamed %q in draft-ietf-dnsop-delegation-mgmt-via-ddns-03; change it to %s",
+				what, t, now, now)
+		}
+	}
 	var bad []string
 	for _, t := range tokens {
 		if !allowed[t] {
@@ -192,11 +208,11 @@ func (p DelegationPolicy) automaticBootstrap() bool {
 
 func compileChildBootstrapMethods(methods []string) ([]string, error) {
 	if methods == nil {
-		// Both secure automatic methods. at-ns is filtered back out per zone
+		// Both secure automatic methods. via-ns is filtered back out per zone
 		// when this server cannot publish the child's KEY at any of its NS
 		// signal names (childBootstrapMethods), so listing it here costs a
 		// zone that cannot use it nothing.
-		return []string{"at-apex", "at-ns"}, nil
+		return []string{"at-apex", "via-ns"}, nil
 	}
 	if err := validateConfigTokens(methods, validChildMethods, "parentsync.update.bootstrap.methods"); err != nil {
 		return nil, err
@@ -311,17 +327,25 @@ func parentDelegationPolicy(childZone string) DelegationPolicy {
 
 // BootstrapSVCBMethods is the advertisement of
 // draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Publishing Supported
-// Bootstrap Methods": what the parent claims on the wire. Empty means publish
-// no bootstrap SVCB.
+// Bootstrap Methods": what the parent claims on the wire, as mnemonics, in a
+// fixed order. Empty means publish no bootstrap SVCB.
 //
-// Every method the policy enables, in a fixed order. It used to be either the
-// DNSSEC methods or "unsigned", by require-dnssec; the receiver now uses the
-// DNSSEC methods whatever require-dnssec says, and unsigned only when it is
-// listed (allowsUnsigned), so the either-or advertised a method it would not
-// use and left out ones it would.
+// Every method the policy enables. It used to be either the DNSSEC methods or
+// "unsigned", by require-dnssec; the receiver now uses the DNSSEC methods
+// whatever require-dnssec says, and unsigned only when it is listed
+// (allowsUnsigned), so the either-or advertised a method it would not use and
+// left out ones it would.
+//
+// Under manual no automatic method runs (automaticBootstrap): every key stays
+// known until an operator trusts it. So manual is then the one method
+// advertised; listing the automatic ones beside it would tell a child to
+// publish its key for a validation that never happens.
 func (p DelegationPolicy) BootstrapSVCBMethods() []string {
+	if p.Manual {
+		return []string{"manual"}
+	}
 	var out []string
-	for _, m := range []string{"at-apex", "at-ns"} {
+	for _, m := range []string{"at-apex", "via-ns"} {
 		if p.hasMechanism(m) {
 			out = append(out, m)
 		}
@@ -329,12 +353,5 @@ func (p DelegationPolicy) BootstrapSVCBMethods() []string {
 	if p.allowsUnsigned() {
 		out = append(out, "unsigned")
 	}
-	if p.Manual {
-		out = append(out, "manual")
-	}
 	return out
-}
-
-func (p DelegationPolicy) bootstrapSVCBData() string {
-	return strings.Join(p.BootstrapSVCBMethods(), ",")
 }

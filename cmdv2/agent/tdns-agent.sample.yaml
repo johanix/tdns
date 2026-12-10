@@ -173,11 +173,12 @@ childsync:
 
    # The validation methods for a child's bootstrapped SIG(0) key; see the
    # tdns-auth sample for what each one does, and for known-keys and the
-   # unsigned method's knobs. manual: true = no automatic validation.
+   # unsigned method's knobs. manual: true = no automatic validation, and
+   # the bootstrap SVCB advertises manual only.
    policies:
       default:
          bootstrap:
-            mechanisms:      [ at-apex, at-ns ]
+            mechanisms:      [ at-apex, via-ns ]
             require-dnssec:  true
             manual:          false
             retry:
@@ -185,7 +186,7 @@ childsync:
                interval:     10s
       manual:
          bootstrap:
-            mechanisms:      [ at-apex, at-ns ]
+            mechanisms:      [ at-apex, via-ns ]
             require-dnssec:  true
             manual:          true
       locked-down:
@@ -204,9 +205,9 @@ parentsync:
          generator:	/opt/local/bin/dnssec-keygen
          algorithm:	ED25519
       bootstrap:
-         # A proxy can never satisfy at-ns (the _signal name lives in the
+         # A proxy can never satisfy via-ns (the _signal name lives in the
          # nameserver's zone), so it is dropped from this list at run time.
-         methods: [ at-apex, at-ns ]
+         methods: [ at-apex, via-ns ]
       # Act on KeyState responses and SVCB bootstrap advertisements that
       # cannot be authenticated (receiver KEY neither DNSSEC-validated nor
       # manually trusted). Default false rejects them. A BOGUS DNSSEC

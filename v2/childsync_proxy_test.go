@@ -24,7 +24,7 @@ _dsync.example. 7200 IN DSYNC CDS API 8443 api.example.
 _dsync.example. 7200 IN DSYNC CSYNC API 8443 api.example.
 api.example. 7200 IN URI 1 1 "https://api.example:8443/dsync/v1"
 api.example. 7200 IN TXT "tdns-child-api-v1.0"
-updates.example. 7200 IN SVCB 1 . key65282="at-apex,at-ns"
+updates.example. 7200 IN SVCB 1 . key65282="\001\002"
 updates.example. 7200 IN A 192.0.2.53
 notifications.example. 7200 IN A 192.0.2.53
 notifications.example. 7200 IN AAAA 2001:db8::53
@@ -137,7 +137,7 @@ func TestProxyAdvertisementPublishesThroughTheEngine(t *testing.T) {
 	for _, want := range []string{
 		"IN _dsync.example.\t7200\tIN\tDSYNC\tCDS\tNOTIFY 5302 notifications.example.",
 		"IN api.example.\t7200\tIN\tURI\t1 1 \"https://api.example:8443/dsync/v1\"",
-		"IN updates.example.\t7200\tIN\tSVCB\t1 . key65282=\"at-apex,at-ns\"",
+		"IN updates.example.\t7200\tIN\tSVCB\t1 . key65282=\"\\001\\002\"",
 		"IN updates.example.\t7200\tIN\tKEY\t",
 	} {
 		if !strings.Contains(s, want) {

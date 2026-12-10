@@ -13,7 +13,7 @@ import (
 // the child's own CDS at the apex. They carry the same RDATA and different
 // owners. core.RRsetDiffer compares whole RRs, and dns.IsDuplicate compares the
 // owner name before the RDATA, so comparing them as they arrive can only ever
-// report a difference -- which made the at-ns CDS bootstrap impossible to
+// report a difference -- which made the via-ns CDS bootstrap impossible to
 // complete. signalCopyAtChildOwner re-owns the signaling copy first.
 //
 // A test written with equal owners passes with or without the fix, so the

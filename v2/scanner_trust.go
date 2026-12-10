@@ -35,7 +35,7 @@ import (
 //   - CSYNC (RFC 7477 §2, §3): the SOA, the CSYNC and every RRset copied from
 //     the child validate Secure, or the CSYNC is not processed.
 //   - CDS for a child without a DS: a mechanism the policy lists, validated.
-//     at-ns is RFC 9615; at-apex needs a CDS that validates at the apex.
+//     via-ns is RFC 9615; at-apex needs a CDS that validates at the apex.
 //
 // require-dnssec: false
 //   - CSYNC, and CDS for a child without a DS, without validation, and the scan
@@ -541,7 +541,7 @@ func (scanner *Scanner) authenticateCDS(ctx context.Context, childZone string, n
 	}
 
 	// No DS: a bootstrap, through a mechanism the policy lists.
-	if pol.hasMechanism("at-ns") {
+	if pol.hasMechanism("via-ns") {
 		sigCDS, allValidated, err := scanner.queryCDSAtSignalingNames(ctx, childZone, nsRRset, cds, pol.RequireDnssec, lg)
 		if err != nil {
 			return nil, ScanRefused, "", refusef("delegation policy %q: RFC 9615 signaling verification failed: %v", pol.Name, err)
@@ -577,7 +577,8 @@ func (scanner *Scanner) authenticateCDS(ctx context.Context, childZone string, n
 var retiredScannerOptions = []struct{ option, replacement string }{
 	{"no-dnssec-validation", "require-dnssec: false in the delegation policy bound to the parent zone"},
 	{"at-apex", "at-apex in the mechanisms of the delegation policy bound to the parent zone"},
-	{"at-ns", "at-ns in the mechanisms of the delegation policy bound to the parent zone"},
+	// The scanner option was at-ns; the mechanism that replaces it is via-ns.
+	{"at-ns", "via-ns in the mechanisms of the delegation policy bound to the parent zone"},
 }
 
 // logTrustConfig reports, at startup, scanner settings that no longer do what

@@ -31,7 +31,7 @@
 // operator of that zone has to say yes. The child-side publishes in this file
 // (publishSig0KeyAtSignalNames, refreshSig0KeyAtSignalNames) and the
 // satisfiability probe canPublishSig0KeyAtSignal are NOT gated -- there the
-// zone being published for is our own and selecting at-ns is the intent.
+// zone being published for is our own and selecting via-ns is the intent.
 //
 // With parentsync on, the zone's _sig0key names belong to that bootstrap, and
 // use-hsyncparam publishes only pubcds for it (signalSpec.leftToTheBootstrap).
@@ -84,7 +84,7 @@ var signalSpecs = []signalSpec{
 }
 
 // leftToTheBootstrap reports whether use-hsyncparam leaves this spec's signal
-// names to the zone's own at-ns SIG(0) bootstrap. With parentsync on, the
+// names to the zone's own via-ns SIG(0) bootstrap. With parentsync on, the
 // bootstrap publishes its keystore KEY at the _sig0key names
 // (publishSig0KeyAtSignalNames). use-hsyncparam would write the apex KEY, which
 // need not be that key, into the same RRset under the same ledger row. The
@@ -108,7 +108,7 @@ func (spec signalSpec) leftToTheBootstrap(delSyncChild bool) bool {
 // harmless. The publish half self-gates on Options[OptUseHsyncparam], which
 // only a secondary can hold (parseZoneOptions drops it on a primary) -- but the
 // WITHDRAWAL half also acts on parentsync (OptParentSync), for a zone whose
-// own at-ns bootstrap published a _sig0key, and that zone is one this server is
+// own via-ns bootstrap published a _sig0key, and that zone is one this server is
 // PRIMARY for. A primary registers this hook to do work, not to no-op.
 func (zdp *ZoneData) registerSignalReconcileHook() {
 	zdp.OnZonePostRefresh = append(zdp.OnZonePostRefresh, func(zd *ZoneData) {
@@ -212,9 +212,9 @@ func (tgt signalPublishTarget) at() signalAt {
 // local primary zone is a non-starter and is skipped; the draft has the
 // nameserver's operator publish it, and that is someone else.
 //
-// This is also the child-side test of whether the at-ns SIG(0) bootstrap
+// This is also the child-side test of whether the via-ns SIG(0) bootstrap
 // method is satisfiable at all (zoneChildBootstrapMethods): a child cannot
-// offer at-ns to a parent unless it can put its KEY somewhere the parent's
+// offer via-ns to a parent unless it can put its KEY somewhere the parent's
 // via-ns validation (childKeyRequest.viaNs) will look.
 func (childZD *ZoneData) signalPublishTargets(prefix string, nsNames []string) []signalPublishTarget {
 	var out []signalPublishTarget
@@ -248,7 +248,7 @@ func (childZD *ZoneData) signalPublishTargets(prefix string, nsNames []string) [
 // only enqueued, for callers that must not block (the post-refresh hook).
 //
 // source is what goes in the SignalPublication ledger: signalSourceHsyncparam
-// or signalSourceAtNs. A ledger row is written for every target that ends up
+// or signalSourceViaNs. A ledger row is written for every target that ends up
 // holding the desired content, INCLUDING one the change gate found already
 // correct -- otherwise a restart against a zone that is already published
 // would leave the publication unrecorded and therefore unwithdrawable.
@@ -297,7 +297,7 @@ func (childZD *ZoneData) publishAtSignalNames(ctx context.Context, what, source,
 			"signal", tgt.Owner, "target", tgt.Zone.ZoneName, "rrs", len(desired), "confirmed", ctx != nil)
 	}
 	if attempted > 0 && satisfied == 0 {
-		lgSignal.Warn("no signal name could be published for the zone; a parent verifying via at-ns will not find the KEY there",
+		lgSignal.Warn("no signal name could be published for the zone; a parent validating by via-ns will not find the KEY there",
 			"zone", childZD.ZoneName, "what", what, "prefix", prefix, "targets", attempted)
 	}
 	if len(failed) > 0 {
@@ -308,17 +308,17 @@ func (childZD *ZoneData) publishAtSignalNames(ctx context.Context, what, source,
 
 // canPublishSig0KeyAtSignal reports whether at least one of the child's
 // nameservers has its _sig0key signal name in a zone this server is primary
-// for -- the precondition for offering the at-ns bootstrap method.
+// for -- the precondition for offering the via-ns bootstrap method.
 func (childZD *ZoneData) canPublishSig0KeyAtSignal() bool {
 	return len(childZD.signalPublishTargets(signalPrefixSig0Key, childZD.apexNSNames())) > 0
 }
 
-// publishSig0KeyAtSignalNames is the at-ns half of the child's SIG(0)
-// bootstrap (draft-ietf-dnsop-delegation-mgmt-via-ddns-02 §"When Child
-// Nameserver Is In A DNSSEC-signed Zone"): put the KEY the child is about to
+// publishSig0KeyAtSignalNames is the via-ns half of the child's SIG(0)
+// bootstrap (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"When Child
+// Nameservers Are In DNSSEC-signed Zones"): put the KEY the child is about to
 // bootstrap at _sig0key.<child>._signal.<ns> for every NS this server can
 // publish for, before the self-signed UPDATE goes to the parent, so the
-// parent's at-ns verification finds it. The source is the keystore KEY, not
+// parent's via-ns verification finds it. The source is the keystore KEY, not
 // the apex RRset: the apex publication is itself an asynchronous zone update
 // and may not have landed yet. Returns the number of signal names satisfied.
 // The bootstrap needs one name the parent can find, so a failure at some of
@@ -327,13 +327,13 @@ func (childZD *ZoneData) publishSig0KeyAtSignalNames(ctx context.Context, keys [
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	n, _ := childZD.publishAtSignalNames(ctx, "at-ns bootstrap", signalSourceAtNs, signalPrefixSig0Key, []uint16{dns.TypeKEY}, keys, childZD.apexNSNames(), nil)
+	n, _ := childZD.publishAtSignalNames(ctx, "via-ns bootstrap", signalSourceViaNs, signalPrefixSig0Key, []uint16{dns.TypeKEY}, keys, childZD.apexNSNames(), nil)
 	return n
 }
 
 // refreshSig0KeyAtSignalNames re-publishes keys at every _sig0key signal name
 // a previous bootstrap recorded in the ledger, after a SIG(0) key rollover, so
-// a parent re-verifying via at-ns does not find the retired key. The ledger,
+// a parent re-validating by via-ns does not find the retired key. The ledger,
 // not the zone, says which names those are, and in which zone: one whose KEY
 // has gone since is published again, and a KEY that another publisher put at
 // a name is left alone (#968). Signal names never recorded are left alone, and
@@ -362,12 +362,12 @@ func (childZD *ZoneData) refreshSig0KeyAtSignalNames(ctx context.Context, keys [
 			}
 		}
 	}
-	return childZD.publishAtSignalNames(ctx, "SIG(0) rollover", signalSourceAtNs, signalPrefixSig0Key, []uint16{dns.TypeKEY}, keys, nsNames, recorded)
+	return childZD.publishAtSignalNames(ctx, "SIG(0) rollover", signalSourceViaNs, signalPrefixSig0Key, []uint16{dns.TypeKEY}, keys, nsNames, recorded)
 }
 
 // bootstrapSig0KeyPublications returns the _sig0key signal names, each in the
 // zone it was published into, that the ledger records for this zone's own
-// at-ns bootstrap. With no ledger at all, nothing was ever recorded, and the
+// via-ns bootstrap. With no ledger at all, nothing was ever recorded, and the
 // answer is no names. A ledger that is there and cannot be read is an error,
 // not an empty answer.
 func (childZD *ZoneData) bootstrapSig0KeyPublications() (map[signalAt]bool, error) {
@@ -380,7 +380,7 @@ func (childZD *ZoneData) bootstrapSig0KeyPublications() (map[signalAt]bool, erro
 		return nil, fmt.Errorf("reading the signal publication ledger: %w", err)
 	}
 	for _, p := range rows {
-		if p.Source == signalSourceAtNs && p.Prefix == signalPrefixSig0Key {
+		if p.Source == signalSourceViaNs && p.Prefix == signalPrefixSig0Key {
 			recorded[signalAt{Target: p.Target, Owner: p.Owner}] = true
 		}
 	}

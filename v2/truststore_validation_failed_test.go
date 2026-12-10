@@ -63,7 +63,7 @@ func TestValidationFailedPersistsAndReadsBack(t *testing.T) {
 	if sk := lookupChildKey(t, kdb, keyid); sk.ValidationFailed {
 		t.Fatal("fresh upload must not be marked failed")
 	}
-	recordFailure(t, kdb, keyid, "5 attempts via [at-apex at-ns]: KEY not found")
+	recordFailure(t, kdb, keyid, "5 attempts via [at-apex via-ns]: KEY not found")
 
 	// FindSig0TrustedKey (the UPDATE path's lookup; cache invalidated by the write).
 	sk := lookupChildKey(t, kdb, keyid)
@@ -170,7 +170,7 @@ UNIQUE (zonename, keyid))`); err != nil {
 func TestRunChildKeyVerificationRecordsExhaustion(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	keyid, _ := addVfChildKey(t, kdb, false)
-	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex", "at-ns"}, RequireDnssec: true,
+	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex", "via-ns"}, RequireDnssec: true,
 		RetryMaxAttempts: 3, RetryInterval: time.Millisecond}
 
 	calls := 0

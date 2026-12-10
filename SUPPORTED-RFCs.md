@@ -161,7 +161,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 **Implementation**: `tdns/v2/scanner.go`, `tdns/v2/scanner_trust.go` (parent)  
 **Notes**: 
 - **Delete (§4):** only the exact delete, one CDS record `0 0 0 00` (a digest of one zero byte on the wire), removes the child's DS RRset; for a child with no DS it changes nothing. Any other CDS RRset holding an algorithm-0 record (a delete beside real records, two deletes, an algorithm-0 record with a real key tag, digest type or digest) breaks §4 and is refused, with or without a DS, as RFC 7344 §4.1 requires. A `parentsync-proxy` agent delivers the exact delete as a DS withdrawal. tdns does not publish the delete CDS as a child.
-- **Bootstrap (§3):** a child with no DS gets its first DS only through a mechanism the parent zone's delegation policy lists. `at-apex` accepts the apex CDS after one check under `require-dnssec: false`, and refuses when `scanner.at-apex.checks` is above 1, since repeated checks (§3.3) are not implemented. Under `require-dnssec: true` the apex CDS of a child without a DS is not Secure, so the first DS comes through `at-ns` (RFC 9615).
+- **Bootstrap (§3):** a child with no DS gets its first DS only through a mechanism the parent zone's delegation policy lists. `at-apex` accepts the apex CDS after one check under `require-dnssec: false`, and refuses when `scanner.at-apex.checks` is above 1, since repeated checks (§3.3) are not implemented. Under `require-dnssec: true` the apex CDS of a child without a DS is not Secure, so the first DS comes through `via-ns` (RFC 9615).
 - **CDNSKEY:** a child publishes the CDNSKEY with its CDS. The parent acts on CDS and reads the CDNSKEY only to check it against the CDS. The CDNSKEY delete `0 3 0 AA==` agrees only with the exact delete CDS. A secondary republishes a customer's CDNSKEY at the RFC 9615 signaling names.
 
 ### RFC 9460 - Service Binding and Parameter Specification via the DNS (SVCB)
@@ -171,6 +171,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 - SVCB record type support
 - Used for DNS transport signaling
 - Supports IPv4/IPv6 hints and port specification
+- At a DSYNC UPDATE target (draft-ietf-dnsop-delegation-mgmt-via-ddns-03): a ServiceMode record with TargetName "." carrying the bootstrap methods (private-use key 65282, one octet per method) and the UPDATE Receiver's DoT/DoQ/DoH listeners as `alpn`, `port` and `dohpath` (RFC 9461). A child reads only such records, and rejects the RRset when the bootstrap value is malformed (§2.2)
 
 ### RFC 9461 - Service Binding Mapping for DNS Servers (HTTPS)
 **Status**: ✅ Supported  
@@ -194,7 +195,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
   than the child's. `signalOwnerName()` is the single spelling of that name,
   shared by the producer and both consumers so they cannot drift.
 - **Consumer, parent side** (`queryCDSAtSignalingNames`, `tdns/v2/scanner.go`):
-  when the delegation policy bound to the parent zone lists `at-ns`, a
+  when the delegation policy bound to the parent zone lists `via-ns`, a
   NOTIFY(CDS) for a child with no DS is verified this way. It queries CDS at the
   signaling name under each *out-of-bailiwick* NS via the IMR, requires each
   answer to be DNSSEC-validated when the policy has `require-dnssec: true`,
@@ -224,16 +225,16 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
     bootstrap-shaped content and inferring intent. Publication is change-gated
     and skips any nameserver whose zone is not served here as primary. See
     [guide/special-features.md](guide/special-features.md#18-secondary-publishing-a-customers-bootstrap-records-at-the-_signal-names).
-  - A **child** whose own SIG(0) bootstrap ceremony selects the `at-ns` method
+  - A **child** whose own SIG(0) bootstrap ceremony selects the `via-ns` method
     publishes its KEY at the signaling name before sending the self-signed
     UPDATE, so the parent's verification finds it. The publication is confirmed
-    (waited on to actually apply), not merely enqueued, and `at-ns` is offered
+    (waited on to actually apply), not merely enqueued, and `via-ns` is offered
     only when at least one of the zone's nameservers is served here as primary.
 - **Withdrawal**: a published record is deleted again when nothing justifies it
   any more -- the `use-hsyncparam` option removed, the flag dropped from the
   child's HSYNCPARAM, the nameserver dropped from the child's apex NS RRset, the
   child zone removed from this server, or `parentsync` turned off for a zone
-  whose `at-ns` bootstrap published a KEY. Only records tdns itself published are
+  whose `via-ns` bootstrap published a KEY. Only records tdns itself published are
   ever deleted: publication is recorded in the keystore, and that record is the
   authority for the delete, so a signal name an operator maintains by hand in the
   same zone is left alone.

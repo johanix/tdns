@@ -32,7 +32,7 @@ func parentsyncBlock() map[string]interface{} {
 func policiesBlock() map[string]interface{} {
 	return map[string]interface{}{
 		"default": map[string]interface{}{
-			"bootstrap": map[string]interface{}{"mechanisms": []interface{}{"at-ns"}},
+			"bootstrap": map[string]interface{}{"mechanisms": []interface{}{"via-ns"}},
 		},
 	}
 }
@@ -189,7 +189,7 @@ func TestCanonicalOnlyFieldsAreNotSilentlyOverwritten(t *testing.T) {
 }
 
 // An explicitly empty `bootstrap.methods: []` is not the same as an absent one:
-// compileChildBootstrapMethods reads nil as the default pair (at-apex, at-ns)
+// compileChildBootstrapMethods reads nil as the default pair (at-apex, via-ns)
 // and a non-nil empty slice as "no methods at all". A len() > 0 presence test
 // erased that distinction, so an operator's explicit empty was replaced by
 // whatever the deprecated block said.

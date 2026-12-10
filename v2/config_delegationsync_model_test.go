@@ -24,14 +24,14 @@ delegationsync:
    policies:
       default:
          bootstrap:
-            mechanisms: [ at-apex, at-ns ]
+            mechanisms: [ at-apex, via-ns ]
             require-dnssec: true
             retry:
                max-attempts: 7
                interval: 5s
       permissive:
          bootstrap:
-            mechanisms: [ at-apex, at-ns ]
+            mechanisms: [ at-apex, via-ns ]
             require-dnssec: false
             manual: true
       locked-down:
@@ -55,7 +55,7 @@ delegationsync:
             algorithm: ED25519
             generator: /usr/bin/childkeygen
          bootstrap:
-            methods: [ at-apex, at-ns ]
+            methods: [ at-apex, via-ns ]
          allow-insecure: true
 `
 	var m map[string]interface{}
