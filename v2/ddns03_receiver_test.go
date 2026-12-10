@@ -659,24 +659,28 @@ func TestSig0SignatureTimes(t *testing.T) {
 	now := time.Now()
 	n := uint32(now.Unix())
 
-	inc1, exp1 := sig0SignatureTimes(signer, 4711, dns.ED25519, now)
-	if inc1 != n-120 || exp1 != n+180 {
-		t.Fatalf("times at now: inception %d expiration %d, want %d and %d", inc1, exp1, n-120, n+180)
+	inc1, exp1, err := sig0SignatureTimes(signer, 4711, dns.ED25519, now)
+	if err != nil || inc1 != n-120 || exp1 != n+180 {
+		t.Fatalf("times at now: inception %d expiration %d err %v, want %d and %d", inc1, exp1, err, n-120, n+180)
 	}
-	// A clock stepped back 10 minutes: the inception does not go backwards,
-	// and is not put in the future either.
+	// A clock stepped back 60 s: now-120 is below the last inception, which
+	// is kept (the inception does not go backwards).
+	inc, _, err := sig0SignatureTimes(signer, 4711, dns.ED25519, now.Add(-60*time.Second))
+	if err != nil || inc != inc1 {
+		t.Errorf("clock 60 s back: inception %d err %v, want the last inception %d", inc, err, inc1)
+	}
+	// A clock stepped back 10 minutes, past the last inception: no
+	// signature, and the mark stays where it was.
 	back := now.Add(-10 * time.Minute)
-	inc2, exp2 := sig0SignatureTimes(signer, 4711, dns.ED25519, back)
-	if inc2 != uint32(back.Unix()) {
-		t.Errorf("after the clock stepped back: inception %d, want now %d (not earlier than %d, not later than now)",
-			inc2, uint32(back.Unix()), inc1)
+	if _, _, err := sig0SignatureTimes(signer, 4711, dns.ED25519, back); err == nil {
+		t.Error("clock stepped back past the last inception: want an error, got times")
 	}
-	if exp2 != uint32(back.Unix())+180 {
-		t.Errorf("after the clock stepped back: expiration %d, want %d", exp2, uint32(back.Unix())+180)
+	if inc, _, err := sig0SignatureTimes(signer, 4711, dns.ED25519, now.Add(time.Second)); err != nil || inc != inc1+1 {
+		t.Errorf("clock caught up: inception %d err %v, want %d", inc, err, inc1+1)
 	}
 	// Another key keeps its own record.
-	if inc, _ := sig0SignatureTimes(signer, 4712, dns.ED25519, back); inc != uint32(back.Unix())-120 {
-		t.Errorf("another key's inception %d, want %d", inc, uint32(back.Unix())-120)
+	if inc, _, err := sig0SignatureTimes(signer, 4712, dns.ED25519, back); err != nil || inc != uint32(back.Unix())-120 {
+		t.Errorf("another key's inception %d err %v, want %d", inc, err, uint32(back.Unix())-120)
 	}
 }
 

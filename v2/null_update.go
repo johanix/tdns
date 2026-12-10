@@ -114,23 +114,52 @@ func firstValidatedSigner(us *UpdateStatus) *Sig0UpdateSigner {
 // bootstrap UPDATE's key has no row until then, so the update below changes
 // nothing for it.
 //
-// A failure to record is logged and does not undo the acceptance: the UPDATE
-// has been approved, and the cost is a replay window for this key until the
-// next accepted UPDATE records a later inception.
-func (zd *ZoneData) noteAcceptedSigner(us *UpdateStatus, s *Sig0UpdateSigner) {
+// A failure to record is returned, and the caller does not accept the UPDATE:
+// an UPDATE accepted without its inception on record would leave older,
+// still valid UPDATEs signed by the key acceptable once the database is
+// available again. The child sees SERVFAIL and sends again, with a later
+// inception.
+func (zd *ZoneData) noteAcceptedSigner(us *UpdateStatus, s *Sig0UpdateSigner) error {
 	if us == nil || s == nil || s.Sig == nil {
-		return
+		return nil
 	}
 	us.AcceptedKeyName = s.Name
 	us.AcceptedKeyid = s.KeyId
 	us.AcceptedInception = s.Sig.Inception
 	if zd.KeyDB == nil {
-		return
+		return nil
 	}
 	if err := zd.KeyDB.RecordSig0Inception(s.Name, s.KeyId, s.Sig.Inception); err != nil {
-		lgHandler.Error("could not record the SIG(0) inception of an accepted UPDATE; replays of older UPDATEs signed by this key are not refused until the next one is recorded",
+		lgHandler.Error("could not record the SIG(0) inception of an accepted UPDATE; not accepting it",
 			"zone", zd.ZoneName, "signer", s.Name, "keyid", s.KeyId, "inception", s.Sig.Inception, "err", err)
+		return err
 	}
+	return nil
+}
+
+// refuseUnrecordedUpdate answers an UPDATE that was otherwise accepted but
+// whose SIG(0) inception could not be recorded (noteAcceptedSigner): SERVFAIL,
+// nothing changed, and the child sends again.
+func refuseUnrecordedUpdate(w dns.ResponseWriter, m *dns.Msg, us *UpdateStatus) {
+	us.Approved = false
+	setUpdateRcode(m, dns.RcodeServerFailure)
+	edns0.AttachEDEWithExtraText(m, edns0.EDEZoneUpdateNotApplied,
+		"the receiver could not record the signature's inception; nothing changed, retry")
+	w.WriteMsg(m)
+}
+
+// validatedSignerNamed reports whether a signer whose own signature verified
+// has the name name.
+func validatedSignerNamed(us *UpdateStatus, name string) bool {
+	if us == nil || name == "" {
+		return false
+	}
+	for i := range us.Signers {
+		if us.Signers[i].Validated && core.EqualNames(us.Signers[i].Name, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // The null UPDATE rate limit, per child: a token bucket that holds
@@ -230,7 +259,10 @@ func (zd *ZoneData) answerNullUpdate(w dns.ResponseWriter, m *dns.Msg, us *Updat
 		w.WriteMsg(m)
 		return fmt.Errorf("null UPDATE from %s signed by a key that is known but not trusted", us.ChildZone)
 	}
-	zd.noteAcceptedSigner(us, signer)
+	if err := zd.noteAcceptedSigner(us, signer); err != nil {
+		refuseUnrecordedUpdate(w, m, us)
+		return err
+	}
 	us.Approved = true
 	lgHandler.Info("null UPDATE: the child's key is trusted; answering NOERROR, nothing changed",
 		"zone", zd.ZoneName, "child", us.ChildZone, "keyid", signer.KeyId)
