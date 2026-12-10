@@ -144,3 +144,36 @@ func TestTheSignalReadersCopyIsTheirOwn(t *testing.T) {
 		t.Fatalf("a reader's change reached the snapshot: %v %v", again.Service.Identities, again.Service.Transport.Ports)
 	}
 }
+
+// The record that carries doh publishes listeners.doh-path as its dohpath,
+// not the default path, on both paths a reader takes, a zone's first-load
+// pass and the preview. It is the path the DoH listeners started with: a
+// later snapshot of the same Config, as a reload publishes one, keeps it,
+// since the listeners go on answering on it until a restart.
+func TestTheSignalReadersSeeTheDoHPathTheListenersStartedWith(t *testing.T) {
+	keepLiveConfig(t)
+	const z = "dohpath.sig.example."
+	const owner = "_dns.ns1." + z
+	zd, conf := signalTestZone(t, z, z+`	3600	IN	NS	ns1.`+z+`
+ns1.`+z+`	3600	IN	A	127.0.0.1
+`, "127.0.0.1:53")
+	conf.Service.Identities = []string{"ns1." + z}
+	conf.Service.Transport = TransportConf{Type: "svcb", Signal: "doh:50", Ports: map[string]uint16{"doh": 8443}}
+	conf.Listeners.DoHPath = "/custom"
+	conf.publishRuntimeConfig()
+	// What a reload that changes the path decodes, and the snapshot it
+	// then publishes.
+	conf.Listeners.DoHPath = "/new"
+	conf.publishRuntimeConfig()
+
+	const want = `dohpath="/custom{?dns}"`
+	resp := configAPI(t, conf, ConfigPost{Command: "transport-signal"})
+	if resp.Error || len(resp.TransportSignal) != 1 ||
+		!strings.Contains(strings.Join(resp.TransportSignal[0].Records, "\n"), want) {
+		t.Fatalf("the preview: %+v, want a record with %s", resp, want)
+	}
+	runTransportSignalPass(zd, conf)
+	if got := svcbRecords(zd, owner); len(got) != 1 || !strings.Contains(got[0].String(), want) {
+		t.Fatalf("the first-load pass stored %v, want one record with %s", got, want)
+	}
+}
