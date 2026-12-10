@@ -203,10 +203,13 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
   in-bailiwick has no signaling name. `at-apex` is then the only mechanism
   left, and under `require-dnssec` it cannot bootstrap a first DS: without a
   DS at the parent, the apex CDS is not Secure.
-- **Consumer, SIG(0) side** (`LookupChildKeyAtSignal`, `tdns/v2/truststore_verify.go`):
-  the same shape for a child's SIG(0) `KEY` at `_sig0key.<child>._signal.<ns>`,
-  used to verify a child's key before trusting a cross-zone-cut DNS UPDATE.
-  That name belongs to `draft-ietf-dnsop-delegation-mgmt-via-ddns`, which
+- **Consumer, SIG(0) side** (`childKeyRequest.viaNs`, `tdns/v2/truststore_verify.go`):
+  the same lookup, through the same code (`askSignalingNames`), for a child's
+  SIG(0) `KEY` at `_sig0key.<child>._signal.<ns>`: the via-ns validation
+  method of draft-ietf-dnsop-delegation-mgmt-via-ddns-03, for a child with no
+  DS, before its bootstrapped key is trusted. Every out-of-bailiwick NS's
+  signaling name must hold a DNSSEC-validated copy, and the apex `KEY` RRset
+  from every address of every NS must equal it. That name belongs to `draft-ietf-dnsop-delegation-mgmt-via-ddns`, which
   reuses the `_signal` label RFC 9615 registered in the "Underscored and
   Globally Scoped DNS Node Names" registry (RFC 8552).
 - **Producer** (`tdns/v2/signal_republish.go`): tdns publishes at these names for

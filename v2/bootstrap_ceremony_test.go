@@ -1,11 +1,10 @@
 package tdns
 
 import (
-	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/miekg/dns"
 )
@@ -88,45 +87,156 @@ func listChildKeyids(t *testing.T, kdb *KeyDB, name string) map[int]bool {
 	return out
 }
 
-// TestApplyPendingKeyReplacement verifies the deferred DEL-ANY-KEY completion:
-// once the new key is trusted and its replacement was registered, the child's
-// OTHER keys are removed and the new key is kept.
-func TestApplyPendingKeyReplacement(t *testing.T) {
-	kdb := newTestKeyDB(t)
-	child := "child.example."
-	keyRR := validChildKeyRR(t)
-	addChildKey(t, kdb, child, 111, keyRR, true, true) // old key
-	addChildKey(t, kdb, child, 222, keyRR, true, true) // new key, just promoted to trusted
-
-	registerPendingKeyReplacement(child, 222)
-	kdb.applyPendingKeyReplacement(context.Background(), child, 222)
-
-	keys := listChildKeyids(t, kdb, child)
-	if keys[111] {
-		t.Error("old key 111 should have been removed by the deferred DEL-ANY-KEY")
-	}
-	if !keys[222] {
-		t.Error("newly-trusted key 222 must be retained")
+// addKnownChildKey stores keyid as a bootstrap UPDATE does: known, not
+// trusted, carrying the bootstrap's DEL ANY KEY when replacesOthers.
+func addKnownChildKey(t *testing.T, kdb *KeyDB, name string, keyid int, keyRR string, replacesOthers bool) {
+	t.Helper()
+	if _, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
+		Command: "child-sig0-mgmt", SubCommand: "add", Src: "child-update",
+		Keyname: name, Keyid: keyid, KeyRR: keyRR, ReplacesOthers: replacesOthers,
+	}); err != nil {
+		t.Fatalf("add known child key %d: %v", keyid, err)
 	}
 }
 
-// TestApplyPendingKeyReplacementNoPending is the safety no-op: a key promoted to
-// trusted WITHOUT a registered bootstrap replacement must never evict any key.
-// This is the invariant that stops a self-signed DEL-ANY-KEY (which never
-// registers-and-trusts through independent validation) from becoming an
+// The DEL ANY KEY of a bootstrap UPDATE takes effect when, and only when, the
+// new key is promoted to trusted (-03 §"Bootstrapping the Child's Key": "MUST
+// NOT delete any old keys until the new key has been validated"). Kept on the
+// key's row, so the promotion applies it in the same transaction.
+func TestBootstrapDelAnyKeyTakesEffectAtPromotion(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true) // the child's trusted key
+	addKnownChildKey(t, kdb, child, 222, keyRR, true)  // bootstrap with DEL ANY KEY
+
+	if keys := listChildKeyids(t, kdb, child); !keys[111] || !keys[222] {
+		t.Fatalf("before promotion both keys must be held; have 111=%v 222=%v", keys[111], keys[222])
+	}
+
+	promoted, err := kdb.promoteVerifiedChildKey(child, 222, sig0MethodAtApex)
+	if err != nil || !promoted {
+		t.Fatalf("promoteVerifiedChildKey = %v, %v; want true, nil", promoted, err)
+	}
+	keys := listChildKeyids(t, kdb, child)
+	if keys[111] {
+		t.Error("old key 111 should have been removed by the bootstrap's DEL ANY KEY")
+	}
+	if !keys[222] {
+		t.Fatal("the promoted key 222 must be retained")
+	}
+	k, _ := trustStoreEntry(t, kdb, child, 222)
+	if !k.Trusted || k.Method != sig0MethodAtApex {
+		t.Errorf("key 222: trusted=%v method=%q, want trusted, method %q", k.Trusted, k.Method, sig0MethodAtApex)
+	}
+}
+
+// A key promoted without a bootstrap DEL ANY KEY on its row evicts nothing.
+// This is the invariant that stops a self-signed UPDATE from becoming an
 // eviction primitive.
-func TestApplyPendingKeyReplacementNoPending(t *testing.T) {
+func TestPromotionWithoutDelAnyKeyKeepsOtherKeys(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	child := "child.example."
 	keyRR := validChildKeyRR(t)
 	addChildKey(t, kdb, child, 111, keyRR, true, true)
-	addChildKey(t, kdb, child, 222, keyRR, true, true)
+	addKnownChildKey(t, kdb, child, 222, keyRR, false)
 
-	kdb.applyPendingKeyReplacement(context.Background(), child, 222) // nothing registered
-
+	if promoted, err := kdb.promoteVerifiedChildKey(child, 222, sig0MethodViaNs); err != nil || !promoted {
+		t.Fatalf("promoteVerifiedChildKey = %v, %v; want true, nil", promoted, err)
+	}
 	keys := listChildKeyids(t, kdb, child)
 	if !keys[111] || !keys[222] {
-		t.Errorf("no key may be removed when no replacement is pending; have 111=%v 222=%v", keys[111], keys[222])
+		t.Errorf("no key may be removed when the bootstrap carried no DEL ANY KEY; have 111=%v 222=%v", keys[111], keys[222])
+	}
+}
+
+// A promotion that matches no known key -- the key was evicted, deleted, or
+// trusted meanwhile -- applies no replacement. It used to: the cleanup ran
+// from a marker in memory whether or not the promotion had updated a row.
+func TestPromotionMatchingNoKnownKeyAppliesNoReplacement(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	addKnownChildKey(t, kdb, child, 222, keyRR, true)
+
+	if promoted, err := kdb.promoteVerifiedChildKey(child, 333, sig0MethodAtApex); err != nil || promoted {
+		t.Fatalf("promoting a key that is not held = %v, %v; want false, nil", promoted, err)
+	}
+	if keys := listChildKeyids(t, kdb, child); !keys[111] || !keys[222] {
+		t.Errorf("a promotion of no key removed keys; have 111=%v 222=%v", keys[111], keys[222])
+	}
+
+	// An operator trusted 111's sibling first, without its replacement
+	// pending any more: the automatic promotion that follows finds it
+	// trusted and does nothing.
+	if _, err := kdb.Exec(`UPDATE Sig0TrustStore SET trusted=1, replaces_others=0 WHERE zonename=? AND keyid=?`, child, 222); err != nil {
+		t.Fatal(err)
+	}
+	addChildKey(t, kdb, child, 444, keyRR, true, true)
+	if promoted, err := kdb.promoteVerifiedChildKey(child, 222, sig0MethodAtApex); err != nil || promoted {
+		t.Fatalf("promoting a key already trusted = %v, %v; want false, nil", promoted, err)
+	}
+	if keys := listChildKeyids(t, kdb, child); !keys[111] || !keys[444] {
+		t.Errorf("a promotion of a trusted key removed keys; have 111=%v 444=%v", keys[111], keys[444])
+	}
+}
+
+// "truststore sig0 trust" is a promotion too: it applies the bootstrap's DEL ANY
+// KEY, and records the method as manual.
+func TestOperatorTrustAppliesTheBootstrapDelAnyKey(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	addKnownChildKey(t, kdb, child, 222, keyRR, true)
+
+	if _, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
+		Command: "child-sig0-mgmt", SubCommand: "trust", Keyname: child, Keyid: 222,
+	}); err != nil {
+		t.Fatalf("trust: %v", err)
+	}
+	keys := listChildKeyids(t, kdb, child)
+	if keys[111] || !keys[222] {
+		t.Errorf("after the operator's trust: 111=%v 222=%v, want 111 removed and 222 kept", keys[111], keys[222])
+	}
+	if k, _ := trustStoreEntry(t, kdb, child, 222); !k.Trusted || k.Method != sig0MethodManual {
+		t.Errorf("key 222: trusted=%v method=%q, want trusted, method %q", k.Trusted, k.Method, sig0MethodManual)
+	}
+}
+
+// The unsigned method never supersedes a key trusted another way: its
+// promotion is refused, as final, while such a key is held.
+func TestUnsignedNeverSupersedesAKeyTrustedAnotherWay(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	if _, err := kdb.Exec(`UPDATE Sig0TrustStore SET method=? WHERE zonename=? AND keyid=?`, sig0MethodAtApex, child, 111); err != nil {
+		t.Fatal(err)
+	}
+	addKnownChildKey(t, kdb, child, 222, keyRR, true)
+
+	promoted, err := kdb.promoteVerifiedChildKey(child, 222, sig0MethodUnsigned)
+	if promoted || !errors.Is(err, errUnsignedSupersedes) || !errors.Is(err, errChildKeyFinal) {
+		t.Fatalf("unsigned promotion beside an at-apex key = %v, %v; want refused, final", promoted, err)
+	}
+	if k, _ := trustStoreEntry(t, kdb, child, 222); k.Trusted {
+		t.Error("key 222 was trusted although the unsigned method may not supersede key 111")
+	}
+	if keys := listChildKeyids(t, kdb, child); !keys[111] {
+		t.Error("the refused promotion applied the DEL ANY KEY")
+	}
+
+	// A key the unsigned method trusted is no obstacle to another.
+	if _, err := kdb.Exec(`UPDATE Sig0TrustStore SET method=? WHERE zonename=? AND keyid=?`, sig0MethodUnsigned, child, 111); err != nil {
+		t.Fatal(err)
+	}
+	if promoted, err := kdb.promoteVerifiedChildKey(child, 222, sig0MethodUnsigned); err != nil || !promoted {
+		t.Fatalf("unsigned promotion beside an unsigned key = %v, %v; want true, nil", promoted, err)
+	}
+	if k, _ := trustStoreEntry(t, kdb, child, 222); k.Method != sig0MethodUnsigned || k.DnssecValidated {
+		t.Errorf("key 222: method=%q dnssecvalidated=%v, want unsigned and not DNSSEC-validated", k.Method, k.DnssecValidated)
 	}
 }
 
@@ -149,34 +259,5 @@ func TestBootstrapCeremonyRejectsDelAnyKeyWithRdata(t *testing.T) {
 	del.Hdr.Rdlength = 4 // not a delete-RRset record any more
 	if _, _, ok := bootstrapCeremony([]dns.RR{del, addKey}); ok {
 		t.Error("a class-ANY KEY record carrying RDATA was accepted as a DEL-ANY-KEY")
-	}
-}
-
-// The cleanup must retry on its own. A key is promoted to trusted exactly once,
-// so "keep the marker and let the next promotion retry" never retries at all --
-// the superseded keys stay authorized for the life of the process.
-func TestPendingKeyReplacementRetriesRatherThanWaitingForAnotherPromotion(t *testing.T) {
-	const child = "retry.example."
-	registerPendingKeyReplacement(child, 111)
-	t.Cleanup(func() { pendingKeyReplacements.Delete(pendingKeyReplacementKey(child, 111)) })
-
-	// A cancelled context makes the bounded retry give up immediately instead
-	// of sleeping through its schedule; what matters is that it RETRIED rather
-	// than returning after a single attempt.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	kdb := newTestKeyDB(t)
-	start := time.Now()
-	kdb.applyPendingKeyReplacement(ctx, child, 111)
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Errorf("took %v — the cancelled context did not stop the retry schedule", elapsed)
-	}
-
-	// The marker is retained on failure: it is the only record that these keys
-	// were meant to be removed and still are not.
-	if _, still := pendingKeyReplacements.Load(pendingKeyReplacementKey(child, 111)); !still {
-		t.Error("the pending marker was dropped after a failed cleanup, so nothing records" +
-			" that superseded keys remain authorized")
 	}
 }

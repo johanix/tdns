@@ -621,27 +621,30 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 		}
 		var toVerify []pendingVerification
 
-		// If this is a self-signed bootstrap ceremony carrying a
-		// DEL-ANY-KEY, defer the DEL: register a pending key-replacement
-		// so that once the newly-added (untrusted) key is validated and
-		// promoted to trusted, the child's other keys are removed. The
-		// DEL itself is not applied now (the class-ANY case below skips
-		// it), so an un-validated bootstrap never evicts a trusted key.
-		// Noted here, REGISTERED after the commit below succeeds. A
-		// marker written for a key that then failed to store would
-		// outlive the failure and could complete a cleanup for a key
-		// this update never actually added.
+		// The ceremony "DEL <child> ANY KEY" + "ADD <child> KEY"
+		// (bootstrapCeremony) has two meanings, by who signed it
+		// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03).
 		//
-		// ceremonyHasDel and ceremonyDeferred are deliberately separate.
-		// The first says "this class-ANY KEY record is the ceremony's own
-		// DEL half", which is what licenses skipping it below; the second
-		// says "and the new key is not yet trusted, so the cleanup has to
-		// wait for validation". A ceremony that arrives already trusted
-		// still has its DEL skipped -- as it did before this path learned
-		// to reject class ANY -- but registers no deferred cleanup.
+		// Signed by the new key, it is the bootstrap UPDATE
+		// (§"Bootstrapping the Child's Key"): the key is stored known,
+		// and the DEL is kept on its row (replaces_others) to take effect
+		// only when the key is promoted to trusted (promoteChildKey). "The
+		// UPDATE Receiver MUST NOT delete any old keys until the new key
+		// has been validated", or a self-signed UPDATE anyone can make
+		// would evict the child's trusted key. Kept in the row, in this
+		// transaction: it cannot outlive a key that failed to store, nor
+		// be lost by a restart before the promotion.
+		//
+		// Signed by the child's trusted key, it is the rollover
+		// (§"Rolling the SIG(0) Key and Re-bootstrapping"): the new key is
+		// trusted at once, and the DEL takes effect at once, in this
+		// transaction, retiring the child's other keys as a trusted
+		// UPDATE deleting one of them does (tombstones). The two-step
+		// roll, a plain ADD and later a specific DEL, each signed by a
+		// trusted key, goes through the loop below as before.
 		ceremonyKey, hasDelAnyKey, isCeremony := bootstrapCeremony(ur.Actions)
 		ceremonyHasDel := isCeremony && hasDelAnyKey
-		ceremonyDeferred := ceremonyHasDel && !ur.Trusted
+		pol := zd.boundDelegationPolicy()
 
 		var applyErr error
 	trustLoop:
@@ -654,13 +657,10 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 				subcommand = "delete"
 			case dns.ClassANY:
 				// The ONE class-ANY record this path accepts is the
-				// "DEL <child> ANY KEY" half of the self-signed bootstrap
-				// ceremony (draft-ietf-dnsop-delegation-mgmt-via-ddns-02
-				// §"Bootstrapping the Child's Key"). It is deferred, not
-				// ignored: the registration below completes it once the
-				// newly added key has been independently validated, which
-				// is the rule that stops a bogus self-signed UPDATE from
-				// evicting the currently trusted key.
+				// "DEL <child> ANY KEY" half of the ceremony. It is not
+				// applied here: the bootstrap's ADD below carries it to
+				// the promotion, and the rollover's is applied after the
+				// loop, once the new key is stored.
 				//
 				// Everything else class-ANY is a wholesale RRset delete
 				// this path does not implement, and must fail the whole
@@ -690,6 +690,13 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 				KeyRR:      rr.String(),
 				Validated:  ur.Validated,
 				Trusted:    ur.Trusted,
+			}
+			if subcommand == "add" && !ur.Trusted {
+				// A known key: bounded per parent zone (§"Denial of
+				// Service"), and the bearer of the bootstrap's DEL.
+				tppost.KnownKeysMax = pol.KnownKeysMax
+				tppost.ParentZone = zd.ZoneName
+				tppost.ReplacesOthers = ceremonyHasDel && rr == dns.RR(ceremonyKey)
 			}
 			// The key that signed this UPDATE, being stored: a bootstrap
 			// UPDATE, whose key has no row until this one. Its replay memory
@@ -725,6 +732,17 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 				})
 			}
 		}
+		// The rollover's DEL: the new key is stored and trusted, and the
+		// child's other keys go, in the same transaction.
+		if applyErr == nil && ceremonyHasDel && ur.Trusted {
+			deleted, derr := kdb.deleteOtherChildKeys(tx, ceremonyKey.Header().Name, ceremonyKey.KeyTag(), true)
+			if derr != nil {
+				applyErr = fmt.Errorf("key rollover: the child's other keys could not be deleted: %v", derr)
+			} else {
+				lg.Info("ZoneUpdater: key rollover signed by the child's trusted key: new key trusted, other keys deleted",
+					"child", ceremonyKey.Header().Name, "keyid", ceremonyKey.KeyTag(), "deleted", deleted)
+			}
+		}
 		if applyErr != nil {
 			lg.Error("ZoneUpdater: TRUSTSTORE-UPDATE failed", "error", applyErr)
 			if rerr := tx.Rollback(); rerr != nil {
@@ -752,17 +770,8 @@ func (kdb *KeyDB) applyUpdate(ctx context.Context, ur UpdateRequest) (stop bool)
 		ur.respond(true, nil)
 		logUpdateActions("TRUSTSTORE-UPDATE", ur.Actions)
 
-		// The deferred half of a bootstrap DEL-ANY-KEY: the new key is
-		// stored, so once it is validated and promoted to trusted the
-		// child's superseded keys may be removed. Registered only here,
-		// after the commit: every earlier exit rolls the transaction back
-		// and continues, so reaching this line IS the proof that the key
-		// landed. (The branch's own keyStoreFailed flag is gone with the
-		// partial-commit behaviour it guarded against -- a store failure
-		// now aborts and rolls back the whole truststore update.)
-		if ceremonyDeferred {
-			registerPendingKeyReplacement(ceremonyKey.Header().Name, ceremonyKey.KeyTag())
-			lg.Info("ZoneUpdater: deferring DEL-ANY-KEY from self-signed bootstrap until new key is trusted",
+		if ceremonyHasDel && !ur.Trusted {
+			lg.Info("ZoneUpdater: bootstrap UPDATE stored; its DEL ANY KEY takes effect when the new key is trusted",
 				"child", ceremonyKey.Header().Name, "keyid", ceremonyKey.KeyTag())
 		}
 

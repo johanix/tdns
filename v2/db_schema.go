@@ -48,6 +48,9 @@ validation_failed INTEGER NOT NULL DEFAULT 0,
 validation_error  TEXT NOT NULL DEFAULT '',
 validation_failed_at TEXT NOT NULL DEFAULT '',
 last_inception    INTEGER NOT NULL DEFAULT 0,
+method            TEXT NOT NULL DEFAULT '',
+replaces_others   INTEGER NOT NULL DEFAULT 0,
+known_since       INTEGER NOT NULL DEFAULT 0,
 UNIQUE (zonename, keyid)
 )`,
 

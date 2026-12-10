@@ -13,52 +13,15 @@ import (
 	"github.com/miekg/dns"
 )
 
-// #677, fix 2: every KEY lookup gets its own verdict. A KEY that is not there
-// yet is worth another attempt; one that is there and wrong is not; one
-// DNSSEC-validated KEY is enough.
+// #677, fix 2 gave every KEY lookup its own verdict: a KEY that is not there
+// yet is worth another attempt; one that is there and wrong is not. Its "one
+// DNSSEC-validated KEY is enough" is gone with -03 (TestViaNsNeedsTheKeyAt
+// EverySignalingName); the kinds of verdict remain, with silence as a third
+// (errChildKeySilent).
 
-const (
-	vdOtherProviderNS = "ns.other.net."
-	vdApex            = cuChild
-)
+const vdOtherProviderNS = "ns.other.net."
 
 var vdOtherProviderName = signalOwnerName(signalPrefixSig0Key, cuChild, vdOtherProviderNS)
-
-// keyAnswer is one stubbed KEY lookup: the key it holds (empty for none) and
-// the DNSSEC state it validated to. err makes the lookup itself fail.
-type keyAnswer struct {
-	key   string
-	state cache.ValidationState
-	err   error
-}
-
-func (a keyAnswer) response(t *testing.T, name string) (*ImrResponse, error) {
-	t.Helper()
-	if a.err != nil {
-		return nil, a.err
-	}
-	if a.key == "" {
-		return &ImrResponse{Msg: "NXDOMAIN (negative response type 3)"}, nil
-	}
-	rr := mustRR(t, a.key)
-	rr.Header().Name = name
-	return &ImrResponse{
-		RRset:           &core.RRset{Name: name, RRtype: dns.TypeKEY, RRs: []dns.RR{rr}},
-		Validated:       a.state == cache.ValidationStateSecure,
-		ValidationState: a.state,
-	}, nil
-}
-
-// stubKeyAnswers answers each name from answers, and every other name with no
-// KEY.
-func stubKeyAnswers(t *testing.T, answers map[string]keyAnswer) {
-	t.Helper()
-	orig := childKeyQuery
-	t.Cleanup(func() { childKeyQuery = orig })
-	childKeyQuery = func(ctx context.Context, imr *Imr, name string) (*ImrResponse, error) {
-		return answers[name].response(t, name)
-	}
-}
 
 // twoProviderParent delegates child.example. to two providers and nothing
 // inside the child, with no DS.
@@ -82,82 +45,29 @@ func strictBothMechanisms() DelegationPolicy {
 
 const vdOtherKey = "child.example. 3600 IN KEY 256 3 15 AAAAlEmXPWWDCFZmJqFhOJjHtBSKuLnCJHBTLzNJnUE="
 
-func TestJudgeChildKeyAnswer(t *testing.T) {
-	strict := DelegationPolicy{Name: "strict", RequireDnssec: true}
-	lax := DelegationPolicy{Name: "lax", RequireDnssec: false}
-	const name = "_sig0key.child.example._signal.ns.provider.net."
-
-	for _, tc := range []struct {
-		name    string
-		answer  keyAnswer
-		pol     DelegationPolicy
-		verdict childKeyVerdict
-		dnssec  bool
-	}{
-		{"the lookup failed", keyAnswer{err: errors.New("timeout")}, strict, childKeyNotFound, false},
-		{"no KEY there", keyAnswer{}, strict, childKeyNotFound, false},
-		{"the offered key, validated", keyAnswer{key: atNsTestKey, state: cache.ValidationStateSecure}, strict, childKeyAccepted, true},
-		{"a different key, validated", keyAnswer{key: vdOtherKey, state: cache.ValidationStateSecure}, strict, childKeyRejected, false},
-		{"the offered key, bogus", keyAnswer{key: atNsTestKey, state: cache.ValidationStateBogus}, strict, childKeyRejected, false},
-		{"the offered key, bogus, DNSSEC not required", keyAnswer{key: atNsTestKey, state: cache.ValidationStateBogus}, lax, childKeyRejected, false},
-		{"the offered key, unsigned zone", keyAnswer{key: atNsTestKey, state: cache.ValidationStateInsecure}, strict, childKeyRejected, false},
-		{"the offered key, unsigned zone, DNSSEC not required", keyAnswer{key: atNsTestKey, state: cache.ValidationStateInsecure}, lax, childKeyAccepted, false},
-		{"a different key, unsigned zone, DNSSEC not required", keyAnswer{key: vdOtherKey, state: cache.ValidationStateInsecure}, lax, childKeyRejected, false},
-		{"the offered key, validation indeterminate", keyAnswer{key: atNsTestKey, state: cache.ValidationStateIndeterminate}, strict, childKeyNotFound, false},
-		{"the offered key, validation not attempted", keyAnswer{key: atNsTestKey}, strict, childKeyNotFound, false},
-		{"the offered key, validation indeterminate, DNSSEC not required", keyAnswer{key: atNsTestKey, state: cache.ValidationStateIndeterminate}, lax, childKeyAccepted, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			resp, err := tc.answer.response(t, name)
-			got := judgeChildKeyAnswer(name, resp, err, atNsTestKey, tc.pol)
-			if got.verdict != tc.verdict || got.dnssec != tc.dnssec {
-				t.Errorf("verdict %s dnssec=%v (%s), want %s dnssec=%v", got.verdict, got.dnssec, got.why, tc.verdict, tc.dnssec)
-			}
-			if !strings.Contains(got.why, name) {
-				t.Errorf("the reason %q does not name the lookup", got.why)
-			}
-		})
-	}
-}
-
-// One DNSSEC-validated KEY is enough, whatever the other provider serves. The
-// old rule required every name that answered to validate, so a second
-// provider serving the same key from an unsigned zone refused the bootstrap.
-func TestOneValidatedKeyIsEnough(t *testing.T) {
-	registerZones(t, twoProviderParent(t))
-	stubKeyAnswers(t, map[string]keyAnswer{
-		atNsProviderName:    {key: atNsTestKey, state: cache.ValidationStateSecure},
-		vdOtherProviderName: {key: atNsTestKey, state: cache.ValidationStateInsecure},
-	})
-
-	accepted, dnssec, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
-	if !accepted || !dnssec || reason != nil {
-		t.Errorf("accepted=%v dnssec=%v reason=%v, want accepted and validated: one provider"+
-			" serves the offered key DNSSEC-validated", accepted, dnssec, reason)
-	}
-}
-
-// The #677 bootstrap before the provider publishes. The unsigned child's apex
-// KEY is rejected under require-dnssec, and would be on every attempt; the
-// signal name holds nothing yet, which another attempt may change. The
-// verdict must not be final.
+// The #677 bootstrap before the provider publishes. The unsigned child has no
+// DS and the provider's signaling name holds nothing yet, which another
+// attempt may change. The verdict must not be final, and the key at the
+// child's apex, unsigned, is not evidence under require-dnssec.
 func TestAKeyNotYetAtTheSignalNameIsWorthAnotherAttempt(t *testing.T) {
 	registerZones(t, cuParentZone(t))
-	stubKeyAnswers(t, map[string]keyAnswer{
-		vdApex: {key: atNsTestKey, state: cache.ValidationStateInsecure},
-	})
+	w := newKeyWorld(t)
+	w.servesEverywhere(insecureApex(atNsTestKey))
 
-	accepted, _, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
-	if accepted {
-		t.Fatal("accepted a key that validates nowhere")
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+	if method != "" {
+		t.Fatalf("accepted a key that validates nowhere, by %s", method)
 	}
-	if errors.Is(reason, errChildKeyFinal) {
-		t.Errorf("reason %q is final; the signal name holds no KEY yet, and the next attempt may find it", reason)
+	if reason == nil || errors.Is(reason, errChildKeyFinal) {
+		t.Errorf("reason %v; the signal name holds no KEY yet, and the next attempt may find it", reason)
 	}
-	for _, want := range []string{"at-apex:", "unsigned zone", "at-ns:", "no KEY at " + atNsProviderName} {
+	for _, want := range []string{"no DNSSEC-validated signaling records yet", atNsProviderName, "does not enable unsigned"} {
 		if reason == nil || !strings.Contains(reason.Error(), want) {
 			t.Errorf("reason %v lacks %q", reason, want)
 		}
+	}
+	if apex, _ := w.asked(); len(apex) != 0 {
+		t.Errorf("asked the apex at %v with no method selected", apex)
 	}
 }
 
@@ -165,28 +75,26 @@ func TestAKeyNotYetAtTheSignalNameIsWorthAnotherAttempt(t *testing.T) {
 // next attempt reads it again.
 func TestNoNameserverToAskIsWorthAnotherAttempt(t *testing.T) {
 	registerZones(t, oneNSParent(t))
-	stubKeyAnswers(t, map[string]keyAnswer{
-		vdApex: {key: atNsTestKey, state: cache.ValidationStateInsecure},
-	})
+	w := newKeyWorld(t)
+	w.servesEverywhere(insecureApex(atNsTestKey))
 
-	_, _, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+	_, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
 	if reason == nil || errors.Is(reason, errChildKeyFinal) {
 		t.Errorf("reason %v; want a failure that is not final", reason)
 	}
 }
 
-// Every lookup rejected is final: nothing another attempt could see changes a
-// bogus KEY or an unsigned zone.
-func TestEveryLookupRejectedIsFinal(t *testing.T) {
+// A bogus KEY at a signaling name is final: nothing another attempt could
+// see changes it.
+func TestABogusSignalingKeyIsFinal(t *testing.T) {
 	registerZones(t, cuParentZone(t))
-	stubKeyAnswers(t, map[string]keyAnswer{
-		vdApex:           {key: atNsTestKey, state: cache.ValidationStateInsecure},
-		atNsProviderName: {key: atNsTestKey, state: cache.ValidationStateBogus},
-	})
+	w := newKeyWorld(t)
+	w.servesEverywhere(insecureApex(atNsTestKey))
+	w.signals[atNsProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateBogus}
 
-	_, _, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+	_, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
 	if !errors.Is(reason, errChildKeyFinal) {
-		t.Errorf("reason %v is not final; every lookup found a KEY it had to reject", reason)
+		t.Errorf("reason %v is not final; the signaling name's KEY is bogus", reason)
 	}
 	if reason == nil || !strings.Contains(reason.Error(), "DNSSEC-bogus") {
 		t.Errorf("reason %v does not say the signal name's KEY is bogus", reason)
@@ -202,9 +110,9 @@ func TestRunChildKeyVerificationStopsAtAFinalVerdict(t *testing.T) {
 
 	calls := 0
 	ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
-		func(context.Context) (bool, bool, error) {
+		func(context.Context) (string, error) {
 			calls++
-			return false, false, &childKeyFinalError{msg: "at-ns: the KEY at x is DNSSEC-bogus"}
+			return "", &childKeyFinalError{msg: "via-ns: the KEY at x is DNSSEC-bogus"}
 		})
 	if ok || calls != 1 {
 		t.Fatalf("ok=%v calls=%d, want false and 1: a final verdict must not wait out the retries", ok, calls)
@@ -229,9 +137,9 @@ func TestRunChildKeyVerificationSpacesAttemptsEvenly(t *testing.T) {
 
 	var at []time.Time
 	kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
-		func(context.Context) (bool, bool, error) {
+		func(context.Context) (string, error) {
 			at = append(at, time.Now())
-			return false, false, errors.New("no KEY yet")
+			return "", errors.New("no KEY yet")
 		})
 	if len(at) != 3 {
 		t.Fatalf("%d attempts, want 3", len(at))

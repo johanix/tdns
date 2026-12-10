@@ -114,6 +114,8 @@ func TestEDECodeValues(t *testing.T) {
 		{"EDESig0Replayed", EDESig0Replayed, 49187},
 		{"EDESig0AlgorithmNotAccepted", EDESig0AlgorithmNotAccepted, 49188},
 		{"EDENullUpdateRateLimited", EDENullUpdateRateLimited, 49189},
+		// Appended for the bootstrap bounds of -03 §"Denial of Service".
+		{"EDEBootstrapRateLimited", EDEBootstrapRateLimited, 49190},
 
 		// The standard code must keep its RFC 8914 value and must not be part
 		// of the private sequence.

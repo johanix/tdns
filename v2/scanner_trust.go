@@ -20,7 +20,7 @@ import (
 // parent (#637).
 //
 // The delegation policy bound to the parent zone decides: the same policy that
-// decides whether a child's SIG(0) key is trusted (childKeyAcceptable,
+// decides how a child's SIG(0) key is validated (selectMethod,
 // truststore_verify.go). The scanner used to read the global scanner.options
 // instead and never the policy, and it never validated CSYNC data at all, so a
 // parent whose policy said require-dnssec applied NS changes from

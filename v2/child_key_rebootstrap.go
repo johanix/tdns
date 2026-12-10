@@ -102,47 +102,62 @@ func childKeyVerificationRunning(child string, keyid uint16) bool {
 //     underneath it would reset the row it is about to write;
 //   - none ended within childKeyReBootstrapCooldown.
 func reBootstrapOfKnownKey(ns []dns.RR, sig *dns.SIG, known *Sig0Key) *Sig0Key {
-	reupload, _ := reBootstrapDecision(ns, sig, known, time.Now())
+	reupload, _, _ := reBootstrapDecision(ns, sig, known, time.Now())
 	return reupload
 }
 
 // reBootstrapDecision is reBootstrapOfKnownKey, and also says how long is left
-// of the cooldown when that alone refused a genuine re-upload. The refusal
-// then tells the child when to try again (EDESig0ReBootstrapTooSoon) rather
-// than to re-bootstrap, which it just did (#1172).
-func reBootstrapDecision(ns []dns.RR, sig *dns.SIG, known *Sig0Key, now time.Time) (*Sig0Key, time.Duration) {
+// of the cooldown when that alone refused a genuine re-upload of a key whose
+// verification failed. The refusal then tells the child when to try again
+// (EDESig0ReBootstrapTooSoon) rather than to re-bootstrap, which it just did
+// (#1172).
+//
+// queued says that the genuine re-upload is of a key that is still queued for
+// validation: one being verified right now, or one whose last verification
+// ended without a verdict (a nameserver did not answer) and that the child key
+// sweep will try again. "A bootstrap UPDATE re-sent while its key is already
+// queued is answered NOERROR" (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Bootstrapping the Child's Key", as the tdns design has it): it is answered
+// so, starts no second verification, and leaves the row alone. It used to be
+// refused as "known, but not yet trusted", which tells the child nothing it
+// can act on.
+func reBootstrapDecision(ns []dns.RR, sig *dns.SIG, known *Sig0Key, now time.Time) (reupload *Sig0Key, tooSoon time.Duration, queued bool) {
 	if known == nil || known.Trusted || sig == nil {
-		return nil, 0
+		return nil, 0, false
 	}
 	addKey, _, ok := bootstrapCeremony(ns)
 	if !ok || addKey.KeyTag() != sig.RRSIG.KeyTag || addKey.Algorithm != sig.RRSIG.Algorithm ||
 		!core.EqualNames(addKey.Header().Name, sig.RRSIG.SignerName) {
-		return nil, 0
+		return nil, 0, false
 	}
 	// A key of an algorithm the receiver does not accept is not bootstrapped,
 	// first time or again (sig0RefusedAlgorithms).
 	if sig0AlgorithmRefused(addKey.Algorithm) {
-		return nil, 0
+		return nil, 0, false
 	}
 	if addKey.Flags != known.Key.Flags || addKey.Protocol != known.Key.Protocol ||
 		addKey.Algorithm != known.Key.Algorithm || addKey.PublicKey != known.Key.PublicKey {
-		return nil, 0
+		return nil, 0, false
 	}
 	if childKeyVerificationRunning(sig.RRSIG.SignerName, sig.RRSIG.KeyTag) {
-		return nil, 0
+		return nil, 0, true
 	}
 	if left := childKeyCooldownLeft(sig.RRSIG.SignerName, sig.RRSIG.KeyTag, now); left > 0 {
+		if !known.ValidationFailed {
+			return nil, 0, true
+		}
 		lgSigner.Info("re-bootstrap of a child key refused: its last verification ended less than the cooldown ago",
 			"zone", sig.RRSIG.SignerName, "keyid", sig.RRSIG.KeyTag, "cooldown", childKeyReBootstrapCooldown,
 			"left", left.Round(time.Second))
-		return nil, left
+		return nil, left, false
 	}
-	reupload := *known
+	copied := *known
+	reupload = &copied
 	reupload.Key = *addKey
 	reupload.Source = "child-key-upload"
 	reupload.ValidationFailed = false
 	reupload.ValidationError = ""
-	return &reupload, 0
+	return reupload, 0, false
 }
 
 // reBootstrapTooSoonText is the EXTRA-TEXT of EDESig0ReBootstrapTooSoon: when

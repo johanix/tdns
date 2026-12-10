@@ -171,6 +171,9 @@ childsync:
          generator:	/opt/local/bin/dnssec-keygen
          algorithm:	ED25519
 
+   # The validation methods for a child's bootstrapped SIG(0) key; see the
+   # tdns-auth sample for what each one does, and for known-keys and the
+   # unsigned method's knobs. manual: true = no automatic validation.
    policies:
       default:
          bootstrap:

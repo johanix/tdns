@@ -232,7 +232,7 @@ func sig0TrustMgmt(role, subcommand string) {
 	if subcommand == "list" {
 		var out, tmplist []string
 		if tdns.Globals.ShowHeaders {
-			out = append(out, "Signer|KeyID|Validated|Trusted|Failed|Source|Record")
+			out = append(out, "Signer|KeyID|Validated|Trusted|Method|Failed|Source|Record")
 		}
 		if len(tr.ChildSig0keys) > 0 {
 			// fmt.Printf("Known child SIG(0) keys:\n")
@@ -245,8 +245,15 @@ func sig0TrustMgmt(role, subcommand string) {
 					// is what the child operator needs.
 					failed = "FAILED: " + v.ValidationError
 				}
-				tmplist = append(tmplist, fmt.Sprintf("%s|%d|%v|%v|%s|%s|%.55s...\n",
-					tmp[0], keyid, v.Validated, v.Trusted, failed, v.Source, v.Keystr))
+				// How the key came to be trusted: at-apex, via-ns, unsigned,
+				// manual, rollover, file or keystore; "-" while it is not, or
+				// when it was trusted before the method was recorded.
+				method := v.Method
+				if method == "" {
+					method = "-"
+				}
+				tmplist = append(tmplist, fmt.Sprintf("%s|%d|%v|%v|%s|%s|%s|%.40s...\n",
+					tmp[0], keyid, v.Validated, v.Trusted, method, failed, v.Source, v.Keystr))
 			}
 			sort.Strings(tmplist)
 			out = append(out, tmplist...)

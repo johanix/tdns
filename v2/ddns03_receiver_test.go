@@ -36,6 +36,8 @@ func r03Parent(t *testing.T) (*ZoneData, *KeyDB) {
 	registerZones(t, zd)
 	nullUpdates.reset()
 	t.Cleanup(nullUpdates.reset)
+	bootstrapUpdates.reset()
+	t.Cleanup(bootstrapUpdates.reset)
 	return zd, kdb
 }
 
@@ -84,6 +86,13 @@ func r03Signed(t *testing.T, zone string, key *dns.KEY, incOff, expOff time.Dura
 // ZoneUpdater was handed, if any.
 func r03Respond(t *testing.T, zd *ZoneData, r *dns.Msg) (*dns.Msg, *UpdateRequest, *UpdateStatus) {
 	t.Helper()
+	return r03RespondFrom(t, zd, r, "")
+}
+
+// r03RespondFrom is r03Respond for an UPDATE from source address src; ""
+// is the writer's own (127.0.0.1).
+func r03RespondFrom(t *testing.T, zd *ZoneData, r *dns.Msg, src string) (*dns.Msg, *UpdateRequest, *UpdateStatus) {
+	t.Helper()
 	updateq := make(chan UpdateRequest, 1)
 	got := make(chan UpdateRequest, 1)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -97,7 +106,7 @@ func r03Respond(t *testing.T, zd *ZoneData, r *dns.Msg) (*dns.Msg, *UpdateReques
 		}
 	}()
 	w := &r03Writer{ch: make(chan *dns.Msg, 1)}
-	dur := &DnsUpdateRequest{ResponseWriter: w, Msg: r, Qname: r.Question[0].Name, Status: &UpdateStatus{}}
+	dur := &DnsUpdateRequest{ResponseWriter: w, Msg: r, Qname: r.Question[0].Name, Status: &UpdateStatus{SourceAddr: src}}
 	_ = UpdateResponder(ctx, dur, updateq)
 	// An approved update is answered once applied, from a goroutine of its
 	// own (answerWhenApplied); a refusal at once.
@@ -241,7 +250,7 @@ func TestNullUpdatesAreRateLimitedPerChild(t *testing.T) {
 
 // The bucket refills one token per nullUpdateRefill, up to nullUpdateBurst.
 func TestNullUpdateLimiterRefills(t *testing.T) {
-	l := &nullUpdateLimiter{buckets: map[string]*nullUpdateBucket{}}
+	l := &updateRateLimiter{buckets: map[string]*nullUpdateBucket{}}
 	t0 := time.Now()
 	for i := 0; i < nullUpdateBurst; i++ {
 		if !l.allow("child.example.", t0) {

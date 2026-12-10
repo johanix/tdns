@@ -173,8 +173,21 @@ func (zd *ZoneData) ValidateUpdate(ctx context.Context, r *dns.Msg, wire []byte,
 				continue
 			}
 			// Known, untrusted, and uploading itself again: a re-bootstrap,
-			// which starts verification over exactly as a first upload does.
-			reupload, tooSoon := reBootstrapDecision(r.Ns, sig, sig0key, time.Now())
+			// which starts verification over exactly as a first upload does,
+			// unless the key is still queued, which is answered NOERROR and
+			// changes nothing.
+			reupload, tooSoon, queued := reBootstrapDecision(r.Ns, sig, sig0key, time.Now())
+			if queued {
+				lgDns.Info("ValidateUpdate: bootstrap UPDATE re-sent for a key already queued for validation",
+					"signer", signername, "keyid", keyid)
+				copied := *sig0key
+				copied.Source = "child-key-upload"
+				us.Signers = append(us.Signers, Sig0UpdateSigner{Name: signername, KeyId: keyid, Sig: sig, Sig0Key: &copied,
+					BootstrapQueued: true})
+				us.Data = "key"
+				us.Type = "TRUSTSTORE-UPDATE"
+				continue
+			}
 			if reupload != nil {
 				lgDns.Info("ValidateUpdate: untrusted key re-uploaded through the bootstrap ceremony; verification starts over",
 					"signer", signername, "keyid", keyid, "validation_failed", sig0key.ValidationFailed)
@@ -479,6 +492,14 @@ func (zd *ZoneData) TrustUpdate(r *dns.Msg, us *UpdateStatus) error {
 			lgDns.Info("TrustUpdate: update signed by trusted SIG(0) key", "signer", key.Name, "keyid", key.KeyId)
 			us.SignatureType = "by-trusted"
 			us.ValidatedByTrustedKey = true
+			return nil
+		}
+		// A bootstrap UPDATE re-sent for a key already queued: the
+		// self-signature of a bootstrap, answered NOERROR by the responder
+		// without storing anything (reBootstrapDecision).
+		if key.BootstrapQueued {
+			us.SignatureType = "self-signed"
+			us.BootstrapQueued = true
 			return nil
 		}
 		if key.Sig0Key.DnssecValidated {

@@ -135,6 +135,9 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 	w := dns.ResponseWriter(slw)
 	r := dur.Msg
 	qname := dur.Qname
+	if dur.Status != nil && dur.Status.SourceAddr == "" && dur.ResponseWriter != nil {
+		dur.Status.SourceAddr = remoteIP(dur.ResponseWriter.RemoteAddr())
+	}
 
 	m := new(dns.Msg)
 	m.SetReply(r)
@@ -497,6 +500,15 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 		return err
 	}
 
+	// The bootstrap UPDATE rate limit, per source address (§"Denial of
+	// Service"). Taken once the self-signature has verified, so that only a
+	// bootstrap UPDATE that would make the receiver store a key and verify it
+	// counts, and before anything is stored.
+	if dur.Status.Type == updateTypeTruststore && dur.Status.SignatureType == "self-signed" &&
+		!bootstrapUpdates.allow(bootstrapSourceKey(dur.Status.SourceAddr), time.Now()) {
+		return zd.refuseRateLimitedBootstrap(w, m, dur.Status)
+	}
+
 	lgHandler.Info("update status", "type", dur.Status.Type, "rcode", dur.Status.ValidationRcode, "validated", dur.Status.Validated, "trusted", dur.Status.ValidatedByTrustedKey, "signer", dur.Status.SignerName)
 
 	// Check 5 (authorization): a delegation-management UPDATE signed by a
@@ -608,6 +620,18 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 		} else {
 			zd.noteAcceptedSigner(dur.Status, firstValidatedSigner(dur.Status))
 		}
+	}
+
+	// A bootstrap UPDATE re-sent for a key that is already queued for
+	// validation: NOERROR, and nothing is handed to the ZoneUpdater, so the
+	// row and the verification already under way are left alone
+	// (reBootstrapDecision).
+	if dur.Status.BootstrapQueued {
+		lgHandler.Info("bootstrap UPDATE re-sent for a key already queued for validation; answering NOERROR, nothing changed",
+			"zone", zd.ZoneName, "child", dur.Status.ChildZone, "signer", dur.Status.SignerName)
+		setUpdateRcode(m, dns.RcodeSuccess)
+		w.WriteMsg(m)
+		return nil
 	}
 
 	// dump.P(dur.Status)

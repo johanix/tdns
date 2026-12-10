@@ -1,5 +1,13 @@
 /*
  * Copyright (c) 2024 Johan Stenstam, johani@johani.org
+ *
+ * Validation of a child's bootstrapped SIG(0) key, as
+ * draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Bootstrapping the Child's
+ * Key" has it. The receiver selects the method from the child's DNSSEC status
+ * (selectMethod): at-apex for a child with a DS, via-ns for one whose
+ * nameservers publish signaling records, unsigned otherwise. The policy's
+ * mechanisms say which of them the receiver is willing to use; a method that
+ * fails is not remedied by a weaker one.
  */
 package tdns
 
@@ -7,16 +15,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
 	"github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	imrcore "github.com/johanix/tdns/v2/imr"
 	"github.com/miekg/dns"
 )
 
-// childKeyQuery looks up the KEY RRset at name for child key verification:
-// the child's apex, or one signal name.
+// childKeyQuery looks up the KEY RRset at a signal name through the IMR, with
+// DNSSEC validation.
 //
 // Fresh, past the IMR cache (ImrQueryFresh). An attempt is only worth making
 // if it can see what changed since the last one, and a KEY published after
@@ -24,8 +34,9 @@ import (
 // for the whole negative TTL (#677).
 //
 // Indirected so a test can see which names are asked, and answer them,
-// without standing up an IMR. Production code MUST NOT reassign this. Tests
-// reassign it and restore the original via t.Cleanup.
+// without standing up an IMR. Production code MUST NOT reassign this, nor the
+// other seams below. Tests reassign them and restore the originals via
+// t.Cleanup.
 var childKeyQuery = func(ctx context.Context, imr *Imr, name string) (*ImrResponse, error) {
 	if imr == nil {
 		return nil, errors.New("IMR engine not available")
@@ -33,30 +44,187 @@ var childKeyQuery = func(ctx context.Context, imr *Imr, name string) (*ImrRespon
 	return imr.ImrQueryFresh(ctx, name, dns.TypeKEY, dns.ClassINET)
 }
 
-// atNsNameservers returns the nameservers at-ns builds its signal names from:
-// the NS RRset of childZone's delegation, as parentZone holds it on this server.
+// childKeyAsk asks the nameserver at addr (host:port) for the KEY RRset at
+// qname, over TCP with the DO bit set, and returns it with the RRSIGs that
+// came with it and, when there is no KEY, the authority section. Any failure
+// to get an authoritative NOERROR answer is an error: that address did not
+// answer.
 //
-// Read from the parent's own zone data, never resolved. It used to be the
-// child's apex NS RRset, asked of the IMR. That had two faults (#677). A stale
-// cached RRset sent every attempt to the old nameservers and never to the one
-// holding the key, so a correct, validating KEY failed its bootstrap. And the
-// child chose which nameservers were asked for its own key, which is what
-// signal names exist to prevent. The parent is authoritative for the
-// delegation, so it has nothing to resolve and nothing to validate.
+// TCP for every method: the unsigned method requires it (§"When Child Zone
+// Is Unsigned": "The lookups MUST use TCP"), and the others lose nothing by
+// it. It asks directly, not through the scanner's AuthQueryEngine, which
+// serves one query at a time: key verification must not hold up the scanner,
+// and must stop when its context does.
+var childKeyAsk = func(ctx context.Context, addr, qname string) (*core.RRset, []*core.RRset, error) {
+	m := new(dns.Msg)
+	m.SetQuestion(qname, dns.TypeKEY)
+	m.RecursionDesired = false
+	m.SetEdns0(dns.DefaultMsgSize, true)
+	c := &dns.Client{Net: "tcp", Timeout: childKeyQueryTimeout}
+	res, _, err := c.ExchangeContext(ctx, m, addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	if res.Rcode != dns.RcodeSuccess {
+		return nil, nil, fmt.Errorf("rcode %s", dns.RcodeToString[res.Rcode])
+	}
+	if !res.Authoritative {
+		return nil, nil, errors.New("the answer is not authoritative")
+	}
+	rrset := &core.RRset{Name: qname, Class: dns.ClassINET, RRtype: dns.TypeKEY}
+	for _, rr := range res.Answer {
+		if !core.EqualNames(rr.Header().Name, qname) {
+			continue
+		}
+		switch rr := rr.(type) {
+		case *dns.KEY:
+			rrset.RRs = append(rrset.RRs, rr)
+		case *dns.RRSIG:
+			if rr.TypeCovered == dns.TypeKEY {
+				rrset.RRSIGs = append(rrset.RRSIGs, rr)
+			}
+		}
+	}
+	var authority []*core.RRset
+	if len(rrset.RRs) == 0 {
+		authority = imrcore.AuthorityRRsets(res.Ns)
+	}
+	return rrset, authority, nil
+}
+
+// childKeyAddresses returns the IP addresses of nameserver ns, for one the
+// parent holds no glue for.
+var childKeyAddresses = func(ctx context.Context, imr *Imr, ns string) ([]string, error) {
+	if imr == nil {
+		return nil, errChildKeyNoImr
+	}
+	var out []string
+	var failures []string
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		resp, err := imr.ImrQuery(ctx, ns, qtype, dns.ClassINET)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", dns.TypeToString[qtype], err))
+			continue
+		}
+		if resp == nil || resp.RRset == nil {
+			continue
+		}
+		for _, rr := range resp.RRset.RRs {
+			switch rr := rr.(type) {
+			case *dns.A:
+				out = append(out, rr.A.String())
+			case *dns.AAAA:
+				out = append(out, rr.AAAA.String())
+			}
+		}
+	}
+	if len(out) == 0 && len(failures) > 0 {
+		return nil, errors.New(strings.Join(failures, "; "))
+	}
+	return out, nil
+}
+
+// childKeyValidate runs the IMR's validator over an answer a nameserver gave.
+var childKeyValidate = func(ctx context.Context, imr *Imr, rrset *core.RRset, authority []*core.RRset) (cache.ValidationState, error) {
+	if imr == nil || imr.Cache == nil {
+		return cache.ValidationStateNone, errChildKeyNoImr
+	}
+	v, err := imr.Cache.ValidateAnswer(ctx, rrset, authority)
+	return v.State, err
+}
+
+const (
+	// childKeyQueryTimeout bounds one query to one nameserver address.
+	childKeyQueryTimeout = 5 * time.Second
+	// childKeyMaxAddressesPerNS bounds how many addresses of one nameserver
+	// are asked: "all IP addresses of each nameserver" (§"When Child Zone Is
+	// DNSSEC-signed"), within reason, since the child decides how many there
+	// are.
+	childKeyMaxAddressesPerNS = 16
+)
+
+var errChildKeyNoImr = errors.New("IMR engine not yet available")
+
+// A verification attempt ends in one of four ways. Accepted returns the
+// method. Otherwise the reason says why not, and its kind says what the
+// retry loop (runChildKeyVerification) does with it:
 //
-// Nameservers inside the child zone are dropped while the parent holds no DS
-// for the child. Their signal names lie inside the child zone itself, so the
-// child alone controls them, and with no DS nothing there can validate. With a
-// DS the child's chain of trust reaches them, and they are kept.
-//
-// Read at every attempt rather than once, so a delegation update that lands
-// after the key upload is seen by the next attempt.
-//
-// An error means there is nothing to ask: no delegating zone was named, this
-// server does not hold it, it holds no NS for the child, or every NS is inside
-// the child and there is no DS. Falling back to the child's apex NS would
-// reintroduce both faults.
-func atNsNameservers(parentZone, childZone string) (*core.RRset, error) {
+//   - final (errChildKeyFinal): no further attempt can change it; the failure
+//     is recorded at once.
+//   - silent (errChildKeySilent): a nameserver, or a lookup the method needs,
+//     gave no answer. "A nameserver that does not respond SHOULD be retried
+//     later ... the key stays 'known' until every nameserver has responded"
+//     (§"When Child Zone Is DNSSEC-signed"). Never recorded as a failure:
+//     the key stays known, and the child key sweep tries again.
+//   - anything else: not yet. Something answered, but not what validation
+//     needs (the KEY not published there yet, the nameservers disagreeing).
+//     Retried; recorded as a failure when the attempts run out.
+var (
+	errChildKeyFinal  = errors.New("a further attempt cannot change this verdict")
+	errChildKeySilent = errors.New("not every nameserver or lookup answered")
+)
+
+type childKeyFinalError struct{ msg string }
+
+func (e *childKeyFinalError) Error() string        { return e.msg }
+func (e *childKeyFinalError) Is(target error) bool { return target == errChildKeyFinal }
+
+type childKeySilentError struct{ msg string }
+
+func (e *childKeySilentError) Error() string        { return e.msg }
+func (e *childKeySilentError) Is(target error) bool { return target == errChildKeySilent }
+
+// childKeyIssues collects what stands between an attempt and acceptance, by
+// kind, so that the reason names every one.
+type childKeyIssues struct {
+	final, notYet, silent []string
+}
+
+func (c *childKeyIssues) finalf(format string, args ...any) {
+	c.final = append(c.final, fmt.Sprintf(format, args...))
+}
+func (c *childKeyIssues) notYetf(format string, args ...any) {
+	c.notYet = append(c.notYet, fmt.Sprintf(format, args...))
+}
+func (c *childKeyIssues) silentf(format string, args ...any) {
+	c.silent = append(c.silent, fmt.Sprintf(format, args...))
+}
+
+// err sums the issues up, nil when there are none. A final issue makes the
+// whole verdict final. Otherwise an answer that was not good enough outranks
+// silence: what a nameserver did say is evidence, and the attempts run out on
+// it, while silence alone keeps the key known indefinitely.
+func (c *childKeyIssues) err() error {
+	all := strings.Join(append(append(append([]string(nil), c.final...), c.notYet...), c.silent...), "; ")
+	switch {
+	case len(c.final) > 0:
+		return &childKeyFinalError{msg: all}
+	case len(c.notYet) > 0:
+		return errors.New(all)
+	case len(c.silent) > 0:
+		return &childKeySilentError{msg: all}
+	}
+	return nil
+}
+
+// childDelegation is the child's delegation as the parent holds it: read from
+// the parent's own zone data, never resolved. The parent is authoritative for
+// the delegation, so it has nothing to resolve and nothing to validate, and
+// the child does not get to choose which nameservers are asked about its own
+// key (#677: an IMR-cached NS RRset sent every attempt to the old
+// nameservers).
+type childDelegation struct {
+	child, parent string
+	nsRRset       *core.RRset
+	hasDS         bool
+	glue          map[string][]string // NS name -> addresses the parent holds
+}
+
+// readChildDelegation reads childZone's delegation from parentZone. Read at
+// every attempt rather than once, so a delegation update that lands after the
+// key upload is seen by the next attempt. An error means there is nothing to
+// ask yet, which another attempt may change.
+func readChildDelegation(parentZone, childZone string) (*childDelegation, error) {
 	if parentZone == "" {
 		return nil, fmt.Errorf("no delegating zone known for %s", childZone)
 	}
@@ -79,251 +247,531 @@ func atNsNameservers(parentZone, childZone string) (*core.RRset, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the DS of %s from %s: %v", childZone, parentZone, err)
 	}
-	if dsRRset != nil && len(dsRRset.RRs) > 0 {
-		return nsRRset, nil
+	d := &childDelegation{
+		child:   child,
+		parent:  parentZone,
+		nsRRset: nsRRset,
+		hasDS:   dsRRset != nil && len(dsRRset.RRs) > 0,
+		glue:    map[string][]string{},
 	}
-
-	out := &core.RRset{Name: nsRRset.Name, Class: nsRRset.Class, RRtype: nsRRset.RRtype}
-	for _, rr := range nsRRset.RRs {
-		if ns, ok := rr.(*dns.NS); ok && dns.IsSubDomain(child, ns.Ns) {
-			continue
+	glue := pzd.currentGlueLookup()
+	for _, ns := range d.nameservers() {
+		for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+			rrs, _ := glue(ns, qtype)
+			for _, rr := range rrs {
+				switch rr := rr.(type) {
+				case *dns.A:
+					d.glue[ns] = append(d.glue[ns], rr.A.String())
+				case *dns.AAAA:
+					d.glue[ns] = append(d.glue[ns], rr.AAAA.String())
+				}
+			}
 		}
-		out.RRs = append(out.RRs, rr)
 	}
-	if len(out.RRs) == 0 {
-		return nil, fmt.Errorf("every NS of %s is inside the child and %s holds no DS for it", childZone, parentZone)
-	}
-	return out, nil
+	return d, nil
 }
 
-// childKeyVerdict is what one KEY lookup concluded about the offered key.
-type childKeyVerdict int
-
-const (
-	// childKeyNotFound: no KEY there, or the lookup did not finish. Another
-	// attempt may find it.
-	childKeyNotFound childKeyVerdict = iota
-	// childKeyRejected: a KEY is there and another attempt cannot change the
-	// answer. It is bogus, it is not the offered key, or it is in an unsigned
-	// zone while the policy requires DNSSEC.
-	childKeyRejected
-	// childKeyAccepted: the offered key, acceptable under the policy.
-	childKeyAccepted
-)
-
-func (v childKeyVerdict) String() string {
-	switch v {
-	case childKeyNotFound:
-		return "not-found"
-	case childKeyRejected:
-		return "rejected"
-	case childKeyAccepted:
-		return "accepted"
-	}
-	return fmt.Sprintf("verdict(%d)", int(v))
-}
-
-// childKeyFinding is the verdict on one lookup: the child's apex, or one
-// signal name.
-type childKeyFinding struct {
-	verdict childKeyVerdict
-	dnssec  bool // accepted, and DNSSEC-validated
-	why     string
-}
-
-// errChildKeyFinal marks a verification failure that no further attempt can
-// change. runChildKeyVerification stops retrying on it.
-var errChildKeyFinal = errors.New("a further attempt cannot change this verdict")
-
-type childKeyFinalError struct{ msg string }
-
-func (e *childKeyFinalError) Error() string        { return e.msg }
-func (e *childKeyFinalError) Is(target error) bool { return target == errChildKeyFinal }
-
-// judgeChildKeyAnswer turns one KEY lookup at name into a verdict on keyRR.
-// There are three cases (#677):
-//
-//   - No KEY there, or the lookup did not finish: not found, and worth another
-//     attempt. A DNSSEC validation that could not be concluded is a lookup
-//     that did not finish.
-//   - A KEY in a signed zone: DNSSEC decides. Bogus is rejected, and so is a
-//     valid KEY that is not the offered key. The offered key, validated, is
-//     accepted.
-//   - A KEY in an unsigned zone: accepted only where the policy does not
-//     require DNSSEC (childKeyAcceptable), rejected otherwise. Another attempt
-//     would find the zone just as unsigned.
-//
-// There is no "published but not yet signed" case: a signed zone serves its
-// data signed.
-func judgeChildKeyAnswer(name string, resp *ImrResponse, err error, keyRR string, pol DelegationPolicy) childKeyFinding {
-	switch {
-	case err != nil:
-		return childKeyFinding{verdict: childKeyNotFound, why: fmt.Sprintf("KEY lookup at %s failed: %v", name, err)}
-	case resp == nil:
-		return childKeyFinding{verdict: childKeyNotFound, why: fmt.Sprintf("KEY lookup at %s returned nothing", name)}
-	case resp.Error:
-		return childKeyFinding{verdict: childKeyNotFound, why: fmt.Sprintf("KEY lookup at %s failed: %s", name, resp.ErrorMsg)}
-	case resp.RRset == nil || len(resp.RRset.RRs) == 0:
-		return childKeyFinding{verdict: childKeyNotFound, why: fmt.Sprintf("no KEY at %s", name)}
-	}
-
-	match := matchKeyRR(resp.RRset.RRs, keyRR)
-	state := resp.ValidationState
-	if resp.Validated {
-		state = cache.ValidationStateSecure
-	}
-	switch state {
-	case cache.ValidationStateBogus:
-		return childKeyFinding{verdict: childKeyRejected, why: fmt.Sprintf("the KEY at %s is DNSSEC-bogus", name)}
-	case cache.ValidationStateSecure:
-		if match {
-			return childKeyFinding{verdict: childKeyAccepted, dnssec: true,
-				why: fmt.Sprintf("the offered KEY is at %s, DNSSEC-validated", name)}
+func (d *childDelegation) nameservers() []string {
+	var out []string
+	for _, rr := range d.nsRRset.RRs {
+		if ns, ok := rr.(*dns.NS); ok {
+			out = append(out, dns.Fqdn(ns.Ns))
 		}
-		return childKeyFinding{verdict: childKeyRejected,
-			why: fmt.Sprintf("the KEY at %s is DNSSEC-validated but is not the offered key", name)}
-	case cache.ValidationStateInsecure:
-		if !match {
-			return childKeyFinding{verdict: childKeyRejected, why: fmt.Sprintf("the KEY at %s is not the offered key", name)}
-		}
-		if childKeyAcceptable(true, false, pol) {
-			return childKeyFinding{verdict: childKeyAccepted,
-				why: fmt.Sprintf("the offered KEY is at %s, in an unsigned zone", name)}
-		}
-		return childKeyFinding{verdict: childKeyRejected,
-			why: fmt.Sprintf("the offered KEY is at %s, but in an unsigned zone, and require-dnssec is set", name)}
-	default:
-		if match && childKeyAcceptable(true, false, pol) {
-			return childKeyFinding{verdict: childKeyAccepted,
-				why: fmt.Sprintf("the offered KEY is at %s, not DNSSEC-validated", name)}
-		}
-		return childKeyFinding{verdict: childKeyNotFound,
-			why: fmt.Sprintf("the KEY at %s could not be DNSSEC-validated (%s)", name, validationStateName(state))}
-	}
-}
-
-// atNsFindings looks for the offered key at the signal name of each
-// nameserver atNsNameservers selects, one finding per name.
-//
-// With no nameserver to ask, the finding is not-found rather than rejected:
-// the delegation the next attempt reads may name one.
-func atNsFindings(ctx context.Context, childZone, parentZone, keyRR string, imr *Imr, pol DelegationPolicy) []childKeyFinding {
-	nameservers, err := atNsNameservers(parentZone, childZone)
-	if err != nil {
-		lgSigner.Info("VerifyChildKey: at-ns not tried, no nameserver in the delegation to build signal names from",
-			"zone", childZone, "parent", parentZone, "err", err)
-		return []childKeyFinding{{verdict: childKeyNotFound, why: err.Error()}}
-	}
-	var out []childKeyFinding
-	for _, rr := range nameservers.RRs {
-		ns, ok := rr.(*dns.NS)
-		if !ok {
-			continue
-		}
-		// _sig0key.<childzone>._signal.<ns>. -- the same spelling the child
-		// side publishes (signal_republish.go).
-		name := signalOwnerName(signalPrefixSig0Key, childZone, ns.Ns)
-		lgSigner.Debug("VerifyChildKey: querying signal name", "zone", childZone, "name", name)
-		resp, err := childKeyQuery(ctx, imr, name)
-		out = append(out, judgeChildKeyAnswer(name, resp, err, keyRR, pol))
 	}
 	return out
 }
 
-// VerifyChildKey looks for a child's offered KEY (keyRR) where the policy's
-// mechanisms say, and judges every answer on its own (judgeChildKeyAnswer).
-// The policy is the caller's: TriggerChildKeyVerification resolves it once
-// from the receiving parent zone and passes it here rather than looking it up
-// again from the child name. parentZone is that same zone: at-ns reads the
-// child's delegation from it (atNsNameservers).
+// childKeyRequest is one verification of a child's bootstrapped key: the key
+// offered (keyRR), the policy of the delegating zone, and the IMR to validate
+// with.
+type childKeyRequest struct {
+	child, parent, keyRR string
+	pol                  DelegationPolicy
+	imr                  *Imr
+	// strongerKey reports a trusted key of the child that another method
+	// than unsigned brought in, which unsigned may not supersede
+	// (strongerTrustedChildKey). nil: none is looked for here; the
+	// promotion still refuses (promoteChildKey).
+	strongerKey func() (keyid uint16, method string, found bool, err error)
+}
+
+// VerifyChildKey makes one attempt at validating keyRR, offered for
+// childZone in a bootstrap UPDATE to parentZone, under pol. It returns the
+// method that validated it, or why it did not (see errChildKeyFinal for the
+// kinds of reason). imr is the IMR to validate with.
+func VerifyChildKey(ctx context.Context, childZone, parentZone string, keyRR string, imr *Imr, pol DelegationPolicy) (string, error) {
+	r := &childKeyRequest{child: dns.Fqdn(childZone), parent: parentZone, keyRR: keyRR, pol: pol, imr: imr}
+	return r.verify(ctx)
+}
+
+func (r *childKeyRequest) verify(ctx context.Context) (string, error) {
+	d, err := readChildDelegation(r.parent, r.child)
+	if err != nil {
+		lgSigner.Info("VerifyChildKey: no delegation to verify against", "zone", r.child, "parent", r.parent, "err", err)
+		return "", err
+	}
+	method, survey, err := r.selectMethod(ctx, d)
+	if err != nil {
+		return "", err
+	}
+	lgSigner.Debug("VerifyChildKey: method selected", "zone", r.child, "method", method)
+	switch method {
+	case sig0MethodAtApex:
+		err = r.atApex(ctx, d)
+	case sig0MethodViaNs:
+		err = r.viaNs(ctx, d, survey)
+	case sig0MethodUnsigned:
+		err = r.unsigned(ctx, d)
+	default:
+		err = &childKeyFinalError{msg: fmt.Sprintf("no validation method %q", method)}
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", method, err)
+	}
+	lgSigner.Info("VerifyChildKey: key validated", "zone", r.child, "method", method)
+	return method, nil
+}
+
+// signalKind is what one signaling name said, for method selection.
+type signalKind int
+
+const (
+	signalFailed       signalKind = iota // the lookup did not complete
+	signalUnclear                        // answered, but neither a KEY that validated nor a usable denial
+	signalSecureKey                      // a KEY RRset, DNSSEC-secure
+	signalBogus                          // a KEY RRset, DNSSEC-bogus
+	signalInsecure                       // an insecure answer, with or without a KEY
+	signalSecureDenial                   // a DNSSEC-secure denial that there is a KEY
+)
+
+func classifySignal(a signalingAnswer) (signalKind, string) {
+	switch {
+	case a.err != nil:
+		return signalFailed, fmt.Sprintf("KEY lookup at %s failed: %v", a.name, a.err)
+	case a.resp == nil:
+		return signalFailed, fmt.Sprintf("KEY lookup at %s returned nothing", a.name)
+	case a.resp.Error:
+		return signalFailed, fmt.Sprintf("KEY lookup at %s failed: %s", a.name, a.resp.ErrorMsg)
+	}
+	state := a.resp.ValidationState
+	if a.resp.Validated {
+		state = cache.ValidationStateSecure
+	}
+	if a.copy != nil && len(a.copy.RRs) > 0 {
+		switch state {
+		case cache.ValidationStateSecure:
+			return signalSecureKey, fmt.Sprintf("a DNSSEC-validated KEY at %s", a.name)
+		case cache.ValidationStateBogus:
+			return signalBogus, fmt.Sprintf("the KEY at %s is DNSSEC-bogus", a.name)
+		case cache.ValidationStateInsecure:
+			return signalInsecure, fmt.Sprintf("the KEY at %s is in an unsigned zone", a.name)
+		}
+		return signalUnclear, fmt.Sprintf("the KEY at %s could not be DNSSEC-validated (%s)", a.name, validationStateName(state))
+	}
+	switch {
+	case state == cache.ValidationStateInsecure:
+		return signalInsecure, fmt.Sprintf("no KEY at %s, in an unsigned zone", a.name)
+	case state == cache.ValidationStateSecure && a.resp.Denial != 0:
+		return signalSecureDenial, fmt.Sprintf("no KEY at %s (DNSSEC-validated denial)", a.name)
+	}
+	return signalUnclear, fmt.Sprintf("no KEY at %s, and the denial is not DNSSEC-validated (%s)", a.name, validationStateName(state))
+}
+
+// signalingLookup is the KEY lookup at the RFC 9615 signaling names,
+// _sig0key.<child>._signal.<ns>.
+func (r *childKeyRequest) signalingLookup() signalingLookup {
+	return signalingLookup{
+		qtype:  dns.TypeKEY,
+		prefix: signalPrefixSig0Key,
+		reown:  signalCopyAtChildOwner,
+		query: func(ctx context.Context, name string, _ uint16) (*ImrResponse, error) {
+			return childKeyQuery(ctx, r.imr, name)
+		},
+	}
+}
+
+// selectMethod is the receiver's choice of method (§"Bootstrapping the
+// Child's Key"): "If a DS RRset is published for the child, it is the method
+// of at-apex. Otherwise, it is the method of via-ns if signaling records
+// exist, and else the method of unsigned, subject to the restriction above
+// and to the UPDATE Receiver's policy."
 //
-// One DNSSEC-validated KEY, at the apex or at any one signal name, is enough,
-// and ends the search. A KEY acceptable without validation (require-dnssec
-// off) is kept while the remaining mechanisms get the chance to validate it.
+// The restriction on unsigned is checked here: "MUST NOT be used unless no DS
+// RRset is published for the child and a lookup of the KEY RRset at each of
+// the child's signaling names yields a secure denial of existence or an
+// insecure response (any other outcome, including a lookup failure, rules the
+// method out)". A child whose nameservers are all inside it has no signaling
+// name, and nothing to rule unsigned out.
 //
-// When the key is not accepted, reason says why, naming every lookup. It Is
-// errChildKeyFinal when every lookup was rejected: nothing another attempt
-// could see would change that. If any lookup found nothing, or did not finish,
-// it is a plain error, and another attempt may succeed.
-func VerifyChildKey(ctx context.Context, childZone, parentZone string, keyRR string, imr *Imr, pol DelegationPolicy) (accepted, dnssecValidated bool, reason error) {
-	var findings []childKeyFinding
-	for _, mech := range pol.Mechanisms {
-		var found []childKeyFinding
-		switch mech {
-		case "at-apex":
-			name := dns.Fqdn(childZone)
-			resp, err := childKeyQuery(ctx, imr, name)
-			found = []childKeyFinding{judgeChildKeyAnswer(name, resp, err, keyRR, pol)}
-		case "at-ns":
-			found = atNsFindings(ctx, childZone, parentZone, keyRR, imr, pol)
+// The applicable method decides; the policy only says whether the receiver
+// will use it. An applicable method the policy does not enable is not
+// replaced by another: with a DS or with signaling records that is final. A
+// child with neither may still be about to publish signaling records, so a
+// policy without unsigned waits for them as long as the attempts last.
+//
+// The KEY at each signaling name is looked up once, here, and the answers are
+// handed to via-ns.
+func (r *childKeyRequest) selectMethod(ctx context.Context, d *childDelegation) (string, []signalingAnswer, error) {
+	if d.hasDS {
+		if !r.pol.hasMechanism("at-apex") {
+			return "", nil, &childKeyFinalError{msg: fmt.Sprintf(
+				"%s holds a DS for %s, so the method is at-apex, which delegation policy %q does not enable",
+				d.parent, d.child, r.pol.Name)}
+		}
+		return sig0MethodAtApex, nil, nil
+	}
+	viaNs, unsigned := r.pol.hasMechanism("at-ns"), r.pol.allowsUnsigned()
+	if !viaNs && !unsigned {
+		return "", nil, fmt.Errorf("%s holds no DS for %s, and delegation policy %q enables neither at-ns nor unsigned",
+			d.parent, d.child, r.pol.Name)
+	}
+
+	survey := askSignalingNames(ctx, r.signalingLookup(), d.child, d.nsRRset, discardLog)
+	var signals, denied int
+	var whyFailed, whyUnclear []string
+	for _, a := range survey {
+		kind, why := classifySignal(a)
+		lgSigner.Debug("VerifyChildKey: signaling name", "zone", d.child, "name", a.name, "finding", why)
+		switch kind {
+		case signalSecureKey, signalBogus:
+			signals++
+		case signalSecureDenial, signalInsecure:
+			denied++
+		case signalFailed:
+			whyFailed = append(whyFailed, why)
 		default:
-			continue // compileDelegationPolicy admits no other mechanism
+			whyUnclear = append(whyUnclear, why)
 		}
-		for _, f := range found {
-			lgSigner.Debug("VerifyChildKey: finding", "zone", childZone, "mechanism", mech,
-				"verdict", f.verdict, "why", f.why)
-			if f.verdict == childKeyAccepted && f.dnssec {
-				lgSigner.Info("VerifyChildKey: key found and DNSSEC-validated",
-					"zone", childZone, "mechanism", mech, "why", f.why)
-				return true, true, nil
+	}
+
+	switch {
+	case signals > 0:
+		if !viaNs {
+			return "", nil, &childKeyFinalError{msg: fmt.Sprintf(
+				"%s has no DS but its nameservers publish signaling records, so the method is via-ns, which delegation policy %q does not enable (mechanism at-ns)",
+				d.child, r.pol.Name)}
+		}
+		return sig0MethodViaNs, survey, nil
+	case denied == len(survey):
+		if !unsigned {
+			if len(survey) == 0 {
+				return "", nil, fmt.Errorf("%s has no DS and every nameserver is inside it, so there is no signaling name; delegation policy %q does not enable unsigned",
+					d.child, r.pol.Name)
 			}
-			f.why = mech + ": " + f.why
-			findings = append(findings, f)
+			return "", nil, fmt.Errorf("%s has no DS and no DNSSEC-validated signaling records yet (%s); delegation policy %q does not enable unsigned",
+				d.child, signalNames(survey), r.pol.Name)
 		}
+		return sig0MethodUnsigned, nil, nil
 	}
-	return childKeyOutcome(childZone, findings)
+	issues := &childKeyIssues{}
+	for _, why := range whyUnclear {
+		issues.notYetf("%s", why)
+	}
+	for _, why := range whyFailed {
+		issues.silentf("%s", why)
+	}
+	return "", nil, fmt.Errorf("the method cannot be selected: %w", issues.err())
 }
 
-// childKeyOutcome sums up findings that contain no validated acceptance.
-func childKeyOutcome(childZone string, findings []childKeyFinding) (accepted, dnssecValidated bool, reason error) {
-	if len(findings) == 0 {
-		return false, false, errors.New("no verification mechanism looked for the KEY")
+func signalNames(survey []signalingAnswer) string {
+	var names []string
+	for _, a := range survey {
+		names = append(names, a.name)
 	}
-	final := true
-	var why []string
-	for _, f := range findings {
-		switch f.verdict {
-		case childKeyAccepted:
-			lgSigner.Info("VerifyChildKey: key found, not DNSSEC-validated, and the policy allows that",
-				"zone", childZone, "why", f.why)
-			return true, false, nil
-		case childKeyNotFound:
-			final = false
-		}
-		why = append(why, f.why)
-	}
-	msg := strings.Join(why, "; ")
-	if final {
-		return false, false, &childKeyFinalError{msg: msg}
-	}
-	return false, false, errors.New(msg)
+	return strings.Join(names, ", ")
 }
 
-// matchKeyRR reports whether any of rrs carries the same KEY as keyRR.
+// addrAnswer is what one address of one of the child's nameservers answered
+// for the KEY RRset at the child's apex.
+type addrAnswer struct {
+	ns, addr  string
+	rrset     *core.RRset
+	authority []*core.RRset
+}
+
+// askEveryAddress asks every address of every nameserver of the delegation
+// for the KEY RRset at the child's apex, and returns the answers. An address
+// that does not answer, and a nameserver with no address to ask, go into
+// issues as silence.
+//
+// The addresses are the glue the parent holds, else what the IMR finds.
+func (r *childKeyRequest) askEveryAddress(ctx context.Context, d *childDelegation, issues *childKeyIssues) []addrAnswer {
+	var answers []addrAnswer
+	for _, ns := range d.nameservers() {
+		addrs := d.glue[ns]
+		if len(addrs) == 0 {
+			found, err := childKeyAddresses(ctx, r.imr, ns)
+			if err != nil {
+				issues.silentf("%s: no address to ask: %v", ns, err)
+				continue
+			}
+			addrs = found
+		}
+		if len(addrs) == 0 {
+			issues.silentf("%s: no address to ask", ns)
+			continue
+		}
+		if len(addrs) > childKeyMaxAddressesPerNS {
+			addrs = addrs[:childKeyMaxAddressesPerNS]
+		}
+		for _, ip := range addrs {
+			addr := net.JoinHostPort(ip, "53")
+			rrset, authority, err := childKeyAsk(ctx, addr, d.child)
+			if err != nil {
+				issues.silentf("%s at %s did not answer: %v", ns, addr, err)
+				continue
+			}
+			if rrset == nil {
+				rrset = &core.RRset{Name: d.child, Class: dns.ClassINET, RRtype: dns.TypeKEY}
+			}
+			answers = append(answers, addrAnswer{ns: ns, addr: addr, rrset: rrset, authority: authority})
+		}
+	}
+	return answers
+}
+
+// sameKeySet reports whether a and b hold the same KEY records, by RDATA:
+// owner and TTL do not matter (matchKeyRR says why).
+func sameKeySet(a, b []dns.RR) bool {
+	set := func(rrs []dns.RR) map[string]bool {
+		m := map[string]bool{}
+		for _, rr := range rrs {
+			if k, ok := rr.(*dns.KEY); ok {
+				m[fmt.Sprintf("%d %d %d %s", k.Flags, k.Protocol, k.Algorithm, k.PublicKey)] = true
+			}
+		}
+		return m
+	}
+	sa, sb := set(a), set(b)
+	if len(sa) != len(sb) {
+		return false
+	}
+	for k := range sa {
+		if !sb[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// agreeAndContain adds an issue unless every answer holds the same KEY
+// RRset, and that RRset contains the offered key. Both are not-yet issues: a
+// nameserver that has not picked up the child's new KEY RRset yet is what
+// either looks like.
+func (r *childKeyRequest) agreeAndContain(answers []addrAnswer, issues *childKeyIssues) {
+	if len(answers) == 0 {
+		return
+	}
+	base := answers[0]
+	for _, a := range answers[1:] {
+		if !sameKeySet(base.rrset.RRs, a.rrset.RRs) {
+			issues.notYetf("the KEY RRsets differ between %s at %s and %s at %s", base.ns, base.addr, a.ns, a.addr)
+			return
+		}
+	}
+	if !matchKeyRR(base.rrset.RRs, r.keyRR) {
+		issues.notYetf("the KEY RRset at %s does not contain the offered key", r.child)
+	}
+}
+
+// atApex is the method for a signed child (§"When Child Zone Is
+// DNSSEC-signed"): "the UPDATE Receiver MUST retrieve the KEY RRset at the
+// child apex, with DNSSEC validation, from all IP addresses of each
+// nameserver listed in the delegation ... Validation succeeds if every
+// response is DNSSEC-secure, the KEY RRsets are identical, and they contain
+// the key received in the bootstrap UPDATE. A secure KEY RRset from a single
+// nameserver is not sufficient".
+//
+// A KEY RRset that is bogus, or insecure while the parent holds a DS, is
+// final: another attempt validates it the same way. Secure means signed by
+// the child itself, not just a chain that holds.
+func (r *childKeyRequest) atApex(ctx context.Context, d *childDelegation) error {
+	issues := &childKeyIssues{}
+	answers := r.askEveryAddress(ctx, d, issues)
+	var good []addrAnswer
+	for _, a := range answers {
+		if len(a.rrset.RRs) == 0 {
+			issues.notYetf("%s at %s serves no KEY at %s", a.ns, a.addr, d.child)
+			continue
+		}
+		state, err := childKeyValidate(ctx, r.imr, a.rrset, a.authority)
+		switch {
+		case errors.Is(err, errChildKeyNoImr):
+			issues.silentf("the KEY from %s at %s cannot be validated: %v", a.ns, a.addr, err)
+		case err == nil && state == cache.ValidationStateSecure && signedBy(a.rrset, d.child):
+			good = append(good, a)
+		case state == cache.ValidationStateBogus:
+			issues.finalf("the KEY from %s at %s is DNSSEC-bogus", a.ns, a.addr)
+		case state == cache.ValidationStateInsecure:
+			issues.finalf("the KEY from %s at %s is insecure, although %s holds a DS for %s", a.ns, a.addr, d.parent, d.child)
+		case state == cache.ValidationStateSecure:
+			issues.finalf("the KEY from %s at %s is not signed by %s", a.ns, a.addr, d.child)
+		case err != nil:
+			issues.notYetf("the KEY from %s at %s could not be validated (%s): %v", a.ns, a.addr, validationStateName(state), err)
+		default:
+			issues.notYetf("the KEY from %s at %s could not be validated (%s)", a.ns, a.addr, validationStateName(state))
+		}
+	}
+	if err := issues.err(); err != nil {
+		return err
+	}
+	if len(good) == 0 {
+		issues.notYetf("no nameserver of %s answered", d.child)
+	}
+	r.agreeAndContain(good, issues)
+	return issues.err()
+}
+
+// viaNs is the method for an unsigned child whose nameservers are in signed
+// zones (§"When Child Nameservers Are In DNSSEC-signed Zones"): the steps of
+// RFC 9615 §4.2 with KEY in place of CDS and _sig0key in place of _dsboot.
+// "the KEY RRset retrieved from the child apex via each of the delegation's
+// nameservers has to equal the copies retrieved, with DNSSEC validation, from
+// each signaling name; a signed KEY RRset under a single nameserver's
+// hostname is not sufficient."
+//
+// This reverses the second fix of #677 (PR #684), which made one
+// DNSSEC-validated KEY at any one place the policy looked enough. In a multi-provider setup that
+// let either provider publish a key of its own and take over the delegation:
+// every signaling name now has to hold the validated copy, and every address
+// of every nameserver has to serve the same RRset at the apex.
+//
+// survey is what selectMethod found at the signaling names: one entry per
+// nameserver outside the child; those inside it have no signaling name but
+// are asked at the apex like the others.
+func (r *childKeyRequest) viaNs(ctx context.Context, d *childDelegation, survey []signalingAnswer) error {
+	issues := &childKeyIssues{}
+	var copies []signalingAnswer
+	for _, a := range survey {
+		kind, why := classifySignal(a)
+		switch kind {
+		case signalSecureKey:
+			copies = append(copies, a)
+		case signalBogus:
+			issues.finalf("%s", why)
+		case signalInsecure:
+			issues.finalf("%s; via-ns needs a DNSSEC-validated copy at every signaling name", why)
+		case signalFailed:
+			issues.silentf("%s", why)
+		default:
+			issues.notYetf("%s", why)
+		}
+	}
+	if err := issues.err(); err != nil {
+		return err
+	}
+	if len(copies) == 0 {
+		issues.notYetf("no signaling name holds a KEY")
+		return issues.err()
+	}
+	signaled := copies[0].copy
+	for _, a := range copies[1:] {
+		if !sameKeySet(signaled.RRs, a.copy.RRs) {
+			issues.notYetf("the KEY RRsets at %s and %s differ", copies[0].name, a.name)
+			return issues.err()
+		}
+	}
+	if !matchKeyRR(signaled.RRs, r.keyRR) {
+		issues.notYetf("the KEY RRset at the signaling names does not contain the offered key")
+		return issues.err()
+	}
+
+	answers := r.askEveryAddress(ctx, d, issues)
+	if len(answers) == 0 {
+		issues.notYetf("no nameserver of %s answered", d.child)
+	}
+	for _, a := range answers {
+		if !sameKeySet(signaled.RRs, a.rrset.RRs) {
+			issues.notYetf("the KEY RRset %s at %s serves at %s is not the one at the signaling names", a.ns, a.addr, d.child)
+		}
+	}
+	return issues.err()
+}
+
+// unsigned is the method for a child that is neither signed nor served from
+// signed zones (§"When Child Zone Is Unsigned"), modelled on RFC 8078 §3.3
+// "Accept after Delay": the KEY RRset at the child apex, from every address
+// of every nameserver, over TCP, pol.UnsignedRounds times,
+// pol.UnsignedInterval apart. "Validation succeeds if the KEY RRset is
+// consistent over time and space and contains the key received in the
+// bootstrap UPDATE." tdns asks from its own single vantage point; diversity
+// of vantage points is not provided.
+//
+// The method is off by default and NOT RECOMMENDED by the draft: it
+// authenticates only whoever answers for the child's nameservers. A key it
+// validates never supersedes one trusted another way (checked before the
+// rounds, so they are not spent in vain, and again at promotion).
+func (r *childKeyRequest) unsigned(ctx context.Context, d *childDelegation) error {
+	if r.strongerKey != nil {
+		other, method, found, err := r.strongerKey()
+		if err != nil {
+			return err
+		}
+		if found {
+			if method == "" {
+				method = "a method not recorded"
+			}
+			return &unsignedSupersedesError{msg: fmt.Sprintf(
+				"%s holds trusted key %d (%s), which a key validated by the unsigned method may not supersede", d.child, other, method)}
+		}
+	}
+	rounds := max(r.pol.UnsignedRounds, 1)
+	var first []dns.RR
+	for round := 1; round <= rounds; round++ {
+		if round > 1 {
+			lgSigner.Info("VerifyChildKey: unsigned: waiting for the next round", "zone", d.child,
+				"round", round, "rounds", rounds, "interval", r.pol.UnsignedInterval)
+			if !waitOrDone(ctx, r.pol.UnsignedInterval) {
+				return ctx.Err()
+			}
+		}
+		issues := &childKeyIssues{}
+		answers := r.askEveryAddress(ctx, d, issues)
+		if len(answers) == 0 {
+			issues.notYetf("no nameserver of %s answered", d.child)
+		}
+		for _, a := range answers {
+			if len(a.rrset.RRs) == 0 {
+				issues.notYetf("%s at %s serves no KEY at %s", a.ns, a.addr, d.child)
+			}
+		}
+		if issues.err() == nil {
+			r.agreeAndContain(answers, issues)
+		}
+		if issues.err() == nil && round > 1 && !sameKeySet(first, answers[0].rrset.RRs) {
+			issues.notYetf("the KEY RRset at %s changed since the first round", d.child)
+		}
+		if err := issues.err(); err != nil {
+			return fmt.Errorf("round %d of %d: %w", round, rounds, err)
+		}
+		if round == 1 {
+			first = answers[0].rrset.RRs
+		}
+	}
+	return nil
+}
+
+// matchKeyRR reports whether any of rrs carries the same KEY as keyRR: "a
+// KEY RRset is said to contain the key if one of its records has the same
+// RDATA as the KEY record in the bootstrap UPDATE" (§"Bootstrapping the
+// Child's Key").
 //
 // Compares the RDATA -- flags, protocol, algorithm, public key -- rather than
-// the rendered record, because the two verification mechanisms fetch the same
-// key under DIFFERENT owner names, and with whatever TTL the cache has left on
-// it.
+// the rendered record, because the key is fetched under DIFFERENT owner names,
+// and with whatever TTL the nameserver or cache has on it.
 //
-// at-ns is why. The child publishes its apex KEY re-owned to the RFC 9615
+// via-ns is why. The child publishes its apex KEY re-owned to the RFC 9615
 // signal name, _sig0key.<child>._signal.<ns>. -- that re-owning IS the
 // mechanism -- while keyRR is the child-apex form the parent was handed. Two
 // rendered strings that differ in their owner name by construction never
-// compared equal, so at-ns could not verify a key in any configuration, and the
-// log said "key not found" about a record that was present and validating
-// (#569).
+// compared equal, so the signal names could not verify a key in any
+// configuration, and the log said "key not found" about a record that was
+// present and validating (#569). TTL is the same defect one step quieter.
 //
-// TTL is the same defect one step quieter. Both lookups go through
-// imr.ImrQuery, so a record served from a warm cache renders with a decremented
-// TTL and stops matching. at-apex worked only for as long as the TTLs happened
-// to come back unchanged. The producer side had already settled this for the
-// same comparison -- signalRRsEqual is documented as "same set, ignoring TTL".
-//
-// No identity is given up by ignoring the owner: both lookups are already
-// scoped to the child, at-apex by querying it and at-ns by building the signal
-// name from it, so the only open question here is whether the key found there
-// is the key that was offered.
+// No identity is given up by ignoring the owner: every lookup is already
+// scoped to the child, at the apex by asking for it and at the signal names
+// by building them from it, so the only open question here is whether the key
+// found there is the key that was offered.
 func matchKeyRR(rrs []dns.RR, keyRR string) bool {
 	parsed, err := dns.NewRR(keyRR)
 	if err != nil {
@@ -369,7 +817,7 @@ func waitOrDone(ctx context.Context, d time.Duration) bool {
 }
 
 // TriggerChildKeyVerification starts an async verification of a child KEY
-// that was just stored in the TrustStore: DNS lookup, a few spaced retries,
+// that was just stored in the TrustStore: DNS lookups, a few spaced retries,
 // then trust. ctx is the engine's lifetime context. The verification can be
 // asleep between attempts when the process is asked to stop; without ctx the
 // goroutine ignores shutdown and the deferred key cleanup it performs runs
@@ -379,10 +827,19 @@ func waitOrDone(ctx context.Context, d time.Duration) bool {
 // for THIS verifier rather than watching the process-wide goroutine count,
 // which an unrelated goroutine starting or stopping makes meaningless in either
 // direction. Same shape as deferForImr.
+//
+// Nothing is started under a policy with no mechanisms, or with manual set:
+// "manual: true" is the operator deciding, and an automatic promotion would
+// take that decision away. The key stays known until the operator trusts it.
 func (kdb *KeyDB) TriggerChildKeyVerification(ctx context.Context, childZone, parentZone string, keyid uint16, keyRR string) <-chan struct{} {
 	pol, parentZone := childKeyPolicy(childZone, parentZone)
 	if len(pol.Mechanisms) == 0 {
 		lgSigner.Info("TriggerChildKeyVerification: policy has empty mechanisms; not verifying",
+			"zone", childZone, "keyid", keyid, "policy", pol.Name)
+		return nil
+	}
+	if pol.Manual {
+		lgSigner.Info("TriggerChildKeyVerification: policy is manual; the key stays known until an operator trusts it",
 			"zone", childZone, "keyid", keyid, "policy", pol.Name)
 		return nil
 	}
@@ -404,21 +861,21 @@ func (kdb *KeyDB) TriggerChildKeyVerification(ctx context.Context, childZone, pa
 		// so a re-bootstrap never finds the key neither verifying nor cooling
 		// down (childKeyCoolingDown).
 		defer noteChildKeyVerificationEnded(childZone, keyid, time.Now)
-		kdb.runChildKeyVerification(ctx, childZone, keyid, pol, imrChildKeyVerifier(childZone, parentZone, keyRR, pol))
+		kdb.runChildKeyVerification(ctx, childZone, keyid, pol, kdb.imrChildKeyVerifier(childZone, parentZone, keyid, keyRR, pol))
 	}()
 	return done
 }
 
 // childKeyPolicy resolves the delegation policy for verifying childZone's key,
-// and the delegating zone at-ns reads the delegation from. Both come from the
+// and the delegating zone the delegation is read from. Both come from the
 // same zone, so the policy and the delegation it is applied to cannot belong
 // to different parents.
 //
 // parentZone is the receiving zone when the caller knows it. When it is not
 // held here, the compiled default policy applies and the name is kept:
-// atNsNameservers reports it as not authoritative at each attempt, and at-ns is
-// not tried. An empty parentZone means the caller does not know it (only tests
-// reach this today), and the closest enclosing zone held here is used.
+// readChildDelegation reports it as not authoritative at each attempt. An
+// empty parentZone means the caller does not know it (the child key sweep,
+// and tests), and the closest enclosing zone held here is used.
 func childKeyPolicy(childZone, parentZone string) (DelegationPolicy, string) {
 	if parentZone != "" {
 		if pzd, ok := Zones.Get(parentZone); ok {
@@ -432,66 +889,78 @@ func childKeyPolicy(childZone, parentZone string) (DelegationPolicy, string) {
 	return compiledDefaultDelegationPolicy(), ""
 }
 
-// childKeyVerifier makes one verification attempt. accepted means the key may
-// be promoted to trusted now; otherwise reason says why not (it becomes the
-// persisted ValidationError if every attempt ends this way). Injected so the
-// retry/exhaustion engine can be tested without an IMR; the production
-// verifier is imrChildKeyVerifier.
-type childKeyVerifier func(ctx context.Context) (accepted, dnssecValidated bool, reason error)
+// childKeyVerifier makes one verification attempt. A non-empty method means
+// the key may be promoted to trusted now, as validated by that method;
+// otherwise reason says why not (see errChildKeyFinal for its kinds; it
+// becomes the persisted ValidationError if the attempts run out on it).
+// Injected so the retry/exhaustion engine can be tested without an IMR; the
+// production verifier is imrChildKeyVerifier.
+type childKeyVerifier func(ctx context.Context) (method string, reason error)
 
-// childKeyAcceptable is the trust rule, in one place so it cannot quietly grow
-// a third condition.
-//
-// A child KEY found where the policy allows, and DNSSEC-validated there, is
-// SUFFICIENT for promotion to trusted. That is not a convenience: DNSSEC
-// validation of the published KEY is the only evidence the at-apex and at-ns
-// mechanisms produce, so if it is not enough on its own, neither mechanism can
-// ever complete and there is no automatic bootstrap at all.
-//
-// require-dnssec makes that evidence necessary; nothing makes it insufficient.
-// mechanisms are the SCOPE of the search rather than an extra requirement --
-// VerifyChildKey only looks where they say -- so "validated" already means
-// "validated somewhere this parent agreed to look".
-//
-// The one thing that is not a cryptographic question: a policy with no
-// mechanisms at all is an operator declining automatic bootstrap, and
-// TriggerChildKeyVerification returns before reaching here.
-func childKeyAcceptable(verified, dnssecValidated bool, pol DelegationPolicy) bool {
-	if !verified {
-		return false
-	}
-	return dnssecValidated || !pol.RequireDnssec
-}
-
-func imrChildKeyVerifier(childZone, parentZone, keyRR string, pol DelegationPolicy) childKeyVerifier {
-	return func(ctx context.Context) (bool, bool, error) {
+func (kdb *KeyDB) imrChildKeyVerifier(childZone, parentZone string, keyid uint16, keyRR string, pol DelegationPolicy) childKeyVerifier {
+	return func(ctx context.Context) (string, error) {
 		imr := Globals.Imr()
 		if imr == nil {
-			return false, false, errors.New("IMR engine not yet available")
+			return "", &childKeySilentError{msg: errChildKeyNoImr.Error()}
 		}
-		return VerifyChildKey(ctx, childZone, parentZone, keyRR, imr, pol)
+		return kdb.childKeyRequest(childZone, parentZone, keyid, keyRR, pol, imr).verify(ctx)
 	}
+}
+
+// childKeyRequest is the verification of child's key keyid against the
+// truststore of kdb, which the unsigned method looks in for a key it may not
+// supersede.
+func (kdb *KeyDB) childKeyRequest(childZone, parentZone string, keyid uint16, keyRR string, pol DelegationPolicy, imr *Imr) *childKeyRequest {
+	child := dns.Fqdn(childZone)
+	return &childKeyRequest{child: child, parent: parentZone, keyRR: keyRR, pol: pol, imr: imr,
+		strongerKey: func() (uint16, string, bool, error) {
+			return strongerTrustedChildKey(kdb, child, keyid)
+		}}
+}
+
+// promoteVerifiedChildKey promotes child's key keyid as validated by method,
+// in a transaction of its own (promoteChildKey).
+func (kdb *KeyDB) promoteVerifiedChildKey(child string, keyid uint16, method string) (bool, error) {
+	tx, err := kdb.Begin("VerifyChildKey")
+	if err != nil {
+		return false, err
+	}
+	promoted, err := kdb.promoteChildKey(tx, child, keyid, method, method != sig0MethodUnsigned)
+	if err != nil {
+		tx.Rollback()
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return promoted, nil
 }
 
 // runChildKeyVerification is the retry/exhaustion engine behind
 // TriggerChildKeyVerification. On acceptance it promotes the key to trusted
-// (the "verify" truststore subcommand, which also clears any earlier failure)
-// and completes a deferred bootstrap DEL-ANY-KEY.
+// (promoteChildKey, which also clears any earlier failure and applies the DEL
+// ANY KEY of the bootstrap UPDATE that brought the key).
 //
 // Attempts are pol.RetryInterval apart, not backed off (#677). A KEY that is
 // simply not there yet is worth a few attempts, each of which really asks
-// (childKeyQuery bypasses the cache). A longer wait belongs to the child,
-// which knows when it asked for its key to be published; the parent keeps no
-// goroutine waiting on someone else's schedule. A final verdict
-// (errChildKeyFinal) ends the attempts at once.
+// (childKeyQuery bypasses the cache, childKeyAsk asks the nameservers). A
+// longer wait belongs to the child, which knows when it asked for its key to
+// be published; the parent keeps no goroutine waiting on someone else's
+// schedule. A final verdict (errChildKeyFinal) ends the attempts at once.
 //
-// On a final verdict or exhaustion it RECORDS the failure on the truststore
-// row (K-4 code 8): from then on the KeyState inquiry reports
-// KEY_VALIDATION_FAILED rather than "in progress", and a signed UPDATE is
-// refused with EDE KEY-VALIDATION-FAILED. The reason names every lookup. The
-// child's remedy is to re-bootstrap, which starts verification over
-// (reBootstrapOfKnownKey), once the cooldown has passed. A shutdown mid-way
-// records nothing; the row stays "in progress" and a re-upload starts over.
+// On a final verdict, or when the attempts run out on an answer that was not
+// good enough, it RECORDS the failure on the truststore row (K-4 code 8):
+// from then on the KeyState inquiry reports KEY_VALIDATION_FAILED rather than
+// "in progress", and a signed UPDATE is refused with EDE
+// KEY-VALIDATION-FAILED. The reason names every lookup. The child's remedy is
+// to re-bootstrap, which starts verification over (reBootstrapOfKnownKey),
+// once the cooldown has passed.
+//
+// When the attempts run out on silence (errChildKeySilent) nothing is
+// recorded: a nameserver that does not answer is retried later, never held
+// against the key (§"When Child Zone Is DNSSEC-signed"). The key stays
+// known, and the child key sweep starts the next verification. A shutdown
+// mid-way records nothing either.
 func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, childZone string, keyid uint16, pol DelegationPolicy, verify childKeyVerifier) bool {
 	maxAttempts, retryInterval := pol.RetryMaxAttempts, pol.RetryInterval
 	var lastReason error
@@ -502,38 +971,23 @@ func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, childZone string,
 		lgSigner.Info("verifying child key via DNS",
 			"zone", childZone, "keyid", keyid, "attempt", attempt, "max", maxAttempts)
 
-		accepted, dnssecValidated, reason := verify(ctx)
-		if accepted {
-			// Update TrustStore: mark as validated + trusted.
-			tx, err := kdb.Begin("VerifyChildKey")
+		method, reason := verify(ctx)
+		if method != "" {
+			promoted, err := kdb.promoteVerifiedChildKey(childZone, keyid, method)
+			if errors.Is(err, errUnsignedSupersedes) {
+				lastReason = err
+				break
+			}
 			if err != nil {
-				lgSigner.Error("TriggerChildKeyVerification: failed to begin tx", "err", err)
+				lgSigner.Error("TriggerChildKeyVerification: failed to promote the key", "zone", childZone, "keyid", keyid, "err", err)
 				return false
 			}
-
-			tppost := TruststorePost{
-				SubCommand:      "verify",
-				Keyname:         childZone,
-				Keyid:           int(keyid),
-				DnssecValidated: dnssecValidated,
-			}
-			_, err = kdb.Sig0TrustMgmt(tx, tppost)
-			if err != nil {
-				lgSigner.Error("TriggerChildKeyVerification: failed to update TrustStore", "err", err)
-				tx.Rollback()
+			if !promoted {
+				lgSigner.Info("child key validated, but there is no known key to promote: it was evicted, deleted or trusted meanwhile",
+					"zone", childZone, "keyid", keyid, "method", method)
 				return false
 			}
-			if err := tx.Commit(); err != nil {
-				lgSigner.Error("TriggerChildKeyVerification: failed to commit", "err", err)
-				return false
-			}
-
-			lgSigner.Info("child key verified and trusted",
-				"zone", childZone, "keyid", keyid, "dnssec", dnssecValidated)
-
-			// The key is now trusted; complete any deferred bootstrap
-			// DEL-ANY-KEY by removing the child's now-superseded keys.
-			kdb.applyPendingKeyReplacement(ctx, childZone, keyid)
+			lgSigner.Info("child key verified and trusted", "zone", childZone, "keyid", keyid, "method", method)
 			return true
 		}
 
@@ -565,6 +1019,11 @@ func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, childZone string,
 	if ctx.Err() != nil {
 		lgSigner.Info("TriggerChildKeyVerification: shutting down during the last attempt, not recording a verdict",
 			"zone", childZone, "keyid", keyid)
+		return false
+	}
+	if errors.Is(lastReason, errChildKeySilent) && !errors.Is(lastReason, errChildKeyFinal) {
+		lgSigner.Info("child key verification ended with a nameserver or lookup not answering; the key stays known and is tried again later",
+			"zone", childZone, "keyid", keyid, "reason", lastReason)
 		return false
 	}
 

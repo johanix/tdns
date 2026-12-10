@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -1460,6 +1461,72 @@ func (scanner *Scanner) ProcessCDSNotify(ctx context.Context, tuple ScanTuple, p
 	responseCh <- response
 }
 
+// signalingLookup says what an RFC 9615 §4.2 signaling lookup is about: the
+// record type, the signaling prefix (_dsboot for CDS, _sig0key for the KEY of
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"When Child Nameservers Are
+// In DNSSEC-signed Zones"), how a copy found at a signaling name is re-owned
+// onto the child, and how a signaling name is asked (through the IMR, with
+// DNSSEC validation).
+type signalingLookup struct {
+	qtype  uint16
+	prefix string
+	reown  func(rrset *core.RRset, childZone string) *core.RRset
+	query  func(ctx context.Context, name string, qtype uint16) (*ImrResponse, error)
+}
+
+// signalingAnswer is what one signaling name answered: the IMR's response,
+// the RRset in it re-owned onto the child (nil when there is none), or the
+// error that kept the lookup from completing.
+type signalingAnswer struct {
+	ns, name string
+	resp     *ImrResponse
+	copy     *core.RRset
+	err      error
+}
+
+// askSignalingNames asks the signaling name <prefix>.<child>._signal.<ns> of
+// every nameserver in nsRRset outside childZone, in the order of nsRRset, and
+// returns one answer per name. A nameserver inside the child has no signaling
+// name (RFC 9615 §4.1: the child's own data cannot vouch for itself).
+//
+// The verdict is the caller's: the CDS scan stops at the first name that does
+// not hold a validated CDS (queryCDSAtSignalingNames), child key verification
+// tells the outcomes apart (selectMethod).
+func askSignalingNames(ctx context.Context, sl signalingLookup, childZone string, nsRRset *core.RRset, lg *log.Logger) []signalingAnswer {
+	if lg == nil {
+		lg = discardLog
+	}
+	typeStr := dns.TypeToString[sl.qtype]
+	var out []signalingAnswer
+	for _, rr := range nsRRset.RRs {
+		ns, ok := rr.(*dns.NS)
+		if !ok {
+			continue
+		}
+		nsName := ns.Ns
+		if dns.IsSubDomain(childZone, nsName) {
+			lg.Printf("askSignalingNames: %s: skipping in-bailiwick NS %s", childZone, nsName)
+			continue
+		}
+		name := signalOwnerName(sl.prefix, childZone, nsName)
+		lg.Printf("askSignalingNames: %s: querying %s at signaling name %s", childZone, typeStr, name)
+		a := signalingAnswer{ns: nsName, name: name}
+		a.resp, a.err = sl.query(ctx, name, sl.qtype)
+		if a.err == nil && a.resp != nil && a.resp.RRset != nil && len(a.resp.RRset.RRs) > 0 {
+			// Re-owned onto the child before it is compared to anything, or
+			// returned: everything downstream wants the child's owner, not the
+			// signaling one (#688, signalCopyAtChildOwner).
+			a.copy = sl.reown(a.resp.RRset, childZone)
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// errSignalingNoImr: there is a signaling name to ask and no IMR to ask it
+// through.
+var errSignalingNoImr = errors.New("IMR engine required for RFC 9615 signaling queries")
+
 // queryCDSAtSignalingNames implements RFC 9615 authenticated bootstrap
 // via signaling names. For each out-of-bailiwick NS, it queries CDS at
 // _dsboot.<child>._signal.<ns> via IMR (DNSSEC-validated) and verifies
@@ -1472,58 +1539,46 @@ func (scanner *Scanner) queryCDSAtSignalingNames(ctx context.Context, childZone 
 	// nameservers are all in bailiwick has no signaling name to ask, and that
 	// answer does not depend on the IMR being up.
 	var imr *Imr
+	sl := signalingLookup{
+		qtype:  dns.TypeCDS,
+		prefix: signalPrefixDsboot,
+		reown:  signalCopyAtChildOwner,
+		query: func(ctx context.Context, name string, qtype uint16) (*ImrResponse, error) {
+			if imr == nil {
+				if imr = scanner.imr(); imr == nil {
+					return nil, errSignalingNoImr
+				}
+			}
+			return imr.ImrQuery(ctx, name, qtype, dns.ClassINET)
+		},
+	}
+	answers := askSignalingNames(ctx, sl, childZone, nsRRset, scanLog)
 
 	var signalingResults []*core.RRset
-	var queriedNS int
 	allValidated := true
-
-	for _, rr := range nsRRset.RRs {
-		ns, ok := rr.(*dns.NS)
-		if !ok {
-			continue
+	for _, a := range answers {
+		if errors.Is(a.err, errSignalingNoImr) {
+			return nil, false, errSignalingNoImr
 		}
-		nsName := ns.Ns
-
-		// Skip in-bailiwick NS (under childZone)
-		if dns.IsSubDomain(childZone, nsName) {
-			scanLog.Printf("queryCDSAtSignalingNames: %s: skipping in-bailiwick NS %s", childZone, nsName)
-			continue
+		if a.err != nil {
+			scanLog.Printf("queryCDSAtSignalingNames: %s: error querying %s: %v", childZone, a.name, a.err)
+			return nil, false, fmt.Errorf("signaling query to %s failed: %v", a.name, a.err)
 		}
-
-		// Build signaling name: _dsboot.<child>._signal.<ns>
-		signalingName := signalOwnerName(signalPrefixDsboot, childZone, nsName)
-		scanLog.Printf("queryCDSAtSignalingNames: %s: querying CDS at signaling name %s", childZone, signalingName)
-
-		if imr == nil {
-			if imr = scanner.imr(); imr == nil {
-				return nil, false, fmt.Errorf("IMR engine required for RFC 9615 signaling queries")
-			}
+		if a.copy == nil {
+			scanLog.Printf("queryCDSAtSignalingNames: %s: no CDS at signaling name %s", childZone, a.name)
+			return nil, false, fmt.Errorf("no CDS at signaling name %s", a.name)
 		}
-		resp, err := imr.ImrQuery(ctx, signalingName, dns.TypeCDS, dns.ClassINET)
-		if err != nil {
-			scanLog.Printf("queryCDSAtSignalingNames: %s: error querying %s: %v", childZone, signalingName, err)
-			return nil, false, fmt.Errorf("signaling query to %s failed: %v", signalingName, err)
-		}
-		if resp == nil || resp.RRset == nil || len(resp.RRset.RRs) == 0 {
-			scanLog.Printf("queryCDSAtSignalingNames: %s: no CDS at signaling name %s", childZone, signalingName)
-			return nil, false, fmt.Errorf("no CDS at signaling name %s", signalingName)
-		}
-
-		if !resp.Validated {
+		if !a.resp.Validated {
 			if requireDnssec {
-				scanLog.Printf("queryCDSAtSignalingNames: %s: CDS at %s not DNSSEC-validated", childZone, signalingName)
-				return nil, false, fmt.Errorf("CDS at signaling name %s not DNSSEC-validated", signalingName)
+				scanLog.Printf("queryCDSAtSignalingNames: %s: CDS at %s not DNSSEC-validated", childZone, a.name)
+				return nil, false, fmt.Errorf("CDS at signaling name %s not DNSSEC-validated", a.name)
 			}
 			allValidated = false
 		}
-		// Re-owned onto the child before it is compared to anything, or
-		// returned: everything downstream wants the child's owner, not the
-		// signaling one (#688, cdsAtChildOwner).
-		signalingResults = append(signalingResults, cdsAtChildOwner(resp.RRset, childZone))
-		queriedNS++
+		signalingResults = append(signalingResults, a.copy)
 	}
 
-	if queriedNS == 0 {
+	if len(signalingResults) == 0 {
 		// All NS are in-bailiwick: there is no signaling name, and the caller
 		// decides what the policy leaves.
 		scanLog.Printf("queryCDSAtSignalingNames: %s: no out-of-bailiwick NS, no signaling name to ask", childZone)
@@ -1544,16 +1599,17 @@ func (scanner *Scanner) queryCDSAtSignalingNames(ctx context.Context, childZone 
 		if changed {
 			return nil, false, fmt.Errorf("signaling CDS does not match direct CDS query")
 		}
-		scanLog.Printf("queryCDSAtSignalingNames: %s: signaling CDS matches direct CDS from %d NS", childZone, queriedNS)
+		scanLog.Printf("queryCDSAtSignalingNames: %s: signaling CDS matches direct CDS from %d NS", childZone, len(signalingResults))
 	}
 
 	return signalingResults[0], allValidated, nil
 }
 
-// cdsAtChildOwner returns a copy of an RFC 9615 signaling CDS RRset owned by the
-// child, instead of by _dsboot.<child>._signal.<ns>.
+// signalCopyAtChildOwner returns a copy of an RFC 9615 signaling RRset owned by
+// the child, instead of by <prefix>.<child>._signal.<ns>: a CDS at _dsboot, or
+// a KEY at _sig0key.
 //
-// The signaling copy is the same CDS published somewhere else, and everything
+// The signaling copy is the same RRset published somewhere else, and everything
 // downstream wants it at the child's owner:
 //
 //   - the agreement checks compare whole RRs through core.RRsetDiffer, and
@@ -1570,7 +1626,7 @@ func (scanner *Scanner) queryCDSAtSignalingNames(ctx context.Context, childZone 
 // The RRSIGs are dropped. They cover the signaling owner and cannot cover the
 // re-owned records; whether the signaling copy validated has already been
 // decided by the caller, from the IMR's answer.
-func cdsAtChildOwner(rrset *core.RRset, childZone string) *core.RRset {
+func signalCopyAtChildOwner(rrset *core.RRset, childZone string) *core.RRset {
 	if rrset == nil {
 		return nil
 	}

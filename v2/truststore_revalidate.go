@@ -96,7 +96,7 @@ func (kdb *KeyDB) revalidateChildKey(tx *Tx, child string, keyid uint16, trigger
 	done := trigger(child, keyid, keyRR)
 	if done == nil {
 		resp.Error = true
-		resp.ErrorMsg = fmt.Sprintf("verification of SIG(0) key %d for %s not started: one started meanwhile, or the delegation policy lists no verification mechanisms", keyid, child)
+		resp.ErrorMsg = fmt.Sprintf("verification of SIG(0) key %d for %s not started: one started meanwhile, or the delegation policy is manual or lists no verification mechanisms", keyid, child)
 		// Nothing verifies the key now, unless one started in the gap, and
 		// that one owns the row and decides it. So the failure cleared above
 		// goes back: otherwise the key reads as known and untrusted with no
@@ -126,7 +126,7 @@ func (kdb *KeyDB) revalidateChildKey(tx *Tx, child string, keyid uint16, trigger
 	case sk.ValidationFailed:
 		resp.Msg = fmt.Sprintf("SIG(0) key %d for %s still failed validation: %s", keyid, child, sk.ValidationError)
 	default:
-		resp.Msg = fmt.Sprintf("verification of SIG(0) key %d for %s ended without a verdict; see the log", keyid, child)
+		resp.Msg = fmt.Sprintf("verification of SIG(0) key %d for %s ended without a verdict (a nameserver or lookup did not answer; the key stays known and is tried again later); see the log", keyid, child)
 	}
 	return resp, nil
 }
