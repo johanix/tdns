@@ -180,3 +180,54 @@ func TestPendingKeyReplacementRetriesRatherThanWaitingForAnotherPromotion(t *tes
 			" that superseded keys remain authorized")
 	}
 }
+
+// The operator's "truststore sig0 trust" is a promotion too: it completes a
+// bootstrap's DEL ANY KEY, as an automatic verification does. Under manual:
+// true it is the only promotion, and without this the keys the bootstrap meant
+// to replace would stay authorised.
+func TestOperatorTrustCompletesTheBootstrapDelAnyKey(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	addChildKey(t, kdb, child, 222, keyRR, false, false)
+	registerPendingKeyReplacement(child, 222)
+	t.Cleanup(func() { pendingKeyReplacements.Delete(pendingKeyReplacementKey(child, 222)) })
+
+	if _, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
+		Command: "child-sig0-mgmt", SubCommand: "trust", Keyname: child, Keyid: 222,
+	}); err != nil {
+		t.Fatalf("trust: %v", err)
+	}
+	// The cleanup runs after the commit, off the caller's path.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		keys := listChildKeyids(t, kdb, child)
+		if !keys[111] && keys[222] {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after the operator's trust: 111=%v 222=%v, want 111 removed and 222 kept", keys[111], keys[222])
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A trust with no bootstrap replacement pending removes nothing.
+func TestOperatorTrustWithoutAPendingReplacementKeepsOtherKeys(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	addChildKey(t, kdb, child, 333, keyRR, false, false)
+
+	if _, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
+		Command: "child-sig0-mgmt", SubCommand: "trust", Keyname: child, Keyid: 333,
+	}); err != nil {
+		t.Fatalf("trust: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if keys := listChildKeyids(t, kdb, child); !keys[111] || !keys[333] {
+		t.Errorf("no key may be removed when no replacement is pending; have 111=%v 333=%v", keys[111], keys[333])
+	}
+}

@@ -277,3 +277,20 @@ func TestTheAddMessageReportsTheStoredTrustState(t *testing.T) {
 		t.Errorf("message %q claims trusted=true; the row was stored untrusted", resp.Msg)
 	}
 }
+
+// "manual: true" is the operator deciding: no automatic verification starts,
+// whatever mechanisms the policy also lists.
+func TestAManualPolicyStartsNoVerification(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	zd := cuParentZone(t)
+	zd.KeyDB = kdb
+	registerZones(t, zd)
+	key := discoveredTestKey(t)
+
+	pol := DelegationPolicy{Name: "manual", Mechanisms: []string{"at-apex", "at-ns"}, Manual: true, RetryMaxAttempts: 1}
+	zd.DelegationPolicy = &pol
+	if done := kdb.TriggerChildKeyVerification(context.Background(), key.Name, zd.ZoneName, key.Keyid, key.Key.String()); done != nil {
+		<-done
+		t.Error("a manual policy started an automatic verification")
+	}
+}

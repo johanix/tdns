@@ -144,6 +144,9 @@ func (kdb *KeyDB) applyPendingKeyReplacement(ctx context.Context, childZone stri
 const (
 	pendingCleanupMaxRetries   = 4
 	pendingCleanupInitialDelay = 2 * time.Second
+	// pendingCleanupDeadline bounds a cleanup started without a caller's
+	// context (the operator's trust): the retries above take about 30 s.
+	pendingCleanupDeadline = 2 * time.Minute
 )
 
 // tryPendingKeyReplacement makes one attempt at removing the child's superseded

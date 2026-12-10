@@ -4,6 +4,7 @@
 package tdns
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -379,6 +380,23 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 		} else {
 			rows, _ := res.RowsAffected()
 			resp.Msg = fmt.Sprintf("Updated %d rows", rows)
+			if keyid, kerr := truststoreKeyid(tp.Keyid); rows > 0 && kerr == nil {
+				// The operator's trust is a promotion like an automatic
+				// verification's, so it completes a bootstrap's DEL ANY KEY
+				// too: otherwise the keys the bootstrap meant to replace stay
+				// authorised (under manual: true this is the only promotion).
+				// After the commit, so that the cleanup sees the key trusted,
+				// and off the caller's path, since the cleanup retries with
+				// backoff; bounded, so it never outlives a stuck keystore.
+				child := tp.Keyname
+				tx.OnCommit(func() {
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), pendingCleanupDeadline)
+						defer cancel()
+						kdb.applyPendingKeyReplacement(ctx, child, keyid)
+					}()
+				})
+			}
 		}
 		// Must also delete from the cache
 		kdb.dropSig0CacheEntry(tx, fmt.Sprintf("%s::%d", tp.Keyname, tp.Keyid))
