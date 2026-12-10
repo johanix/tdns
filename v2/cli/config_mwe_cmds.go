@@ -256,9 +256,12 @@ dnssec:
 # exist QUARANTINES the zone, so config check verifies the reference.
 childsync:
    policies:
-      # How a child's SIG(0) key becomes trusted. Two orthogonal axes:
-      # mechanisms = WHERE to look for the key, require-dnssec = HOW strongly
-      # to trust what is found. manual: is a separate flag, not a mechanism.
+      # How a child's SIG(0) key becomes trusted. mechanisms = the validation
+      # methods this parent uses: at-apex (child has a DS), at-ns (child's
+      # nameservers are in signed zones; RFC 9615 signaling), unsigned
+      # (neither; NOT RECOMMENDED, needs require-dnssec: false). The parent
+      # picks the method from the child's DNSSEC status and never falls back
+      # to a weaker one. manual: is a separate flag, not a mechanism.
       default:
          bootstrap:
             mechanisms:      [ at-apex, at-ns ]
@@ -267,8 +270,9 @@ childsync:
             retry:
                max-attempts: 5
                interval:     10s
-      # Automatic lookup still happens, but an operator confirms before the
-      # key is trusted. This is what the shipped parent zone templates use.
+      # No automatic validation: the key stays known until an operator
+      # trusts it ("truststore sig0 trust"). This is what the shipped
+      # parent zone templates use.
       manual:
          bootstrap:
             mechanisms:      [ at-apex, at-ns ]

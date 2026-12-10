@@ -2,51 +2,29 @@ package tdns
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"testing"
 
-	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/cache"
 	"github.com/miekg/dns"
 )
 
-// #677: at-ns built its signal names from the child's apex NS RRset, read
+// via-ns (mechanism at-ns): draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"When Child Nameservers Are In DNSSEC-signed Zones", the steps of RFC 9615
+// §4.2 with KEY and _sig0key.
+//
+// #677: the signal names used to come from the child's apex NS RRset, read
 // through the IMR cache. A stale cached RRset sent every attempt to the old
 // nameservers, so a KEY that was published, correct and validating at the
-// provider's signal name failed its bootstrap. The names now come from the
+// provider's signal name failed its bootstrap. The names come from the
 // parent's own delegation of the child, without the nameservers inside the
-// child while the parent holds no DS for it.
+// child, which have no signaling name.
 
 const atNsTestKey = "child.example. 3600 IN KEY 256 3 15 kR7NlEmXPWWDCFZmJqFhOJjHtBSKuLnCJHBTLzNJnUE="
 
-var (
-	atNsInBailiwickName = signalOwnerName(signalPrefixSig0Key, cuChild, "ns1.child.example.")
-	atNsProviderName    = signalOwnerName(signalPrefixSig0Key, cuChild, "ns.provider.net.")
-)
-
-// stubSignalKeys makes the at-ns KEY lookup answer from published, keyed by
-// signal name, each answer DNSSEC-validated. Every name asked is recorded, in
-// order, and returned.
-func stubSignalKeys(t *testing.T, published map[string]string) *[]string {
-	t.Helper()
-	var asked []string
-	orig := childKeyQuery
-	t.Cleanup(func() { childKeyQuery = orig })
-	childKeyQuery = func(ctx context.Context, imr *Imr, name string) (*ImrResponse, error) {
-		asked = append(asked, name)
-		keyText, ok := published[name]
-		if !ok {
-			return &ImrResponse{Msg: "NXDOMAIN (negative response type 3)"}, nil
-		}
-		rr := mustRR(t, keyText)
-		rr.Header().Name = name // re-owned to the signal name, as the child publishes it
-		return &ImrResponse{
-			RRset:     &core.RRset{Name: name, RRtype: dns.TypeKEY, RRs: []dns.RR{rr}},
-			Validated: true,
-		}, nil
-	}
-	return &asked
-}
+var atNsProviderName = signalOwnerName(signalPrefixSig0Key, cuChild, "ns.provider.net.")
 
 // installParent puts zd into Zones under its name for the rest of the test.
 func installParent(t *testing.T, zd *ZoneData) {
@@ -114,42 +92,57 @@ func sortedNames(names []string) []string {
 	return out
 }
 
-// The names asked come from the parent's delegation. With no DS, the
-// nameserver inside the child is left out: its signal name is the child's own
-// data and cannot validate. The key at the provider's signal name is found.
-func TestAtNsAsksTheSignalNamesOfTheParentsDelegation(t *testing.T) {
+// viaNsWorld is cuParentZone's child as via-ns validates it: the offered key
+// at the provider's signaling name, DNSSEC-validated, and the same KEY RRset
+// at the apex from every address of every nameserver.
+func viaNsWorld(t *testing.T) *keyWorld {
+	t.Helper()
+	w := newKeyWorld(t)
+	w.signals[atNsProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateSecure}
+	w.servesEverywhere(insecureApex(atNsTestKey))
+	return w
+}
+
+// The names asked come from the parent's delegation. The nameserver inside
+// the child has no signaling name and is not asked at one, but it is asked at
+// the apex like every other: every address of every nameserver, the glue the
+// parent holds and what the IMR finds for the rest.
+func TestViaNsAsksTheSignalNamesOfTheParentsDelegation(t *testing.T) {
 	installParent(t, cuParentZone(t))
-	asked := stubSignalKeys(t, map[string]string{atNsProviderName: atNsTestKey})
+	w := viaNsWorld(t)
 
 	// A nil IMR on purpose: the NS set must come from the parent's zone data.
-	// Resolving it would dereference the IMR and fail the test.
-	verified, dnssec, _ := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly())
 
-	if got := strings.Join(*asked, " "); got != atNsProviderName {
-		t.Errorf("at-ns asked %q, want only the provider's signal name %q: the parent holds"+
-			" no DS, so the nameserver inside the child is not asked", got, atNsProviderName)
+	apex, signals := w.asked()
+	if got := strings.Join(signals, " "); got != atNsProviderName {
+		t.Errorf("via-ns asked %q, want only the provider's signal name %q: the nameserver"+
+			" inside the child has no signaling name", got, atNsProviderName)
 	}
-	if !verified || !dnssec {
-		t.Errorf("verified=%v dnssec=%v, want both true: the KEY is published and validating"+
-			" at the provider's signal name, which the delegation names", verified, dnssec)
+	if want := []string{wInChildV4, wInChildV6, wProviderIP}; strings.Join(sortedNames(apex), " ") != strings.Join(sortedNames(want), " ") {
+		t.Errorf("asked %v at the apex, want every address of every nameserver %v", apex, want)
+	}
+	if method != sig0MethodViaNs || reason != nil {
+		t.Errorf("method %q reason %v, want via-ns and accepted", method, reason)
 	}
 }
 
-// With a DS the child's chain of trust reaches the signal name inside the
-// child, so that nameserver is asked too.
-func TestAtNsAsksTheNameserverInsideTheChildWhenTheParentHoldsADS(t *testing.T) {
+// A DS selects at-apex, which a policy of at-ns alone does not enable: final,
+// and no signaling name is asked. The KEY at a signaling name is not
+// evidence for a child the parent holds a DS for.
+func TestADSRulesOutViaNs(t *testing.T) {
 	installParent(t, dsParent(t))
-	asked := stubSignalKeys(t, map[string]string{atNsInBailiwickName: atNsTestKey})
+	w := viaNsWorld(t)
 
-	verified, dnssec, _ := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly())
-
-	want := sortedNames([]string{atNsInBailiwickName, atNsProviderName})
-	if got := sortedNames(*asked); strings.Join(got, " ") != strings.Join(want, " ") {
-		t.Errorf("at-ns asked %v, want every nameserver of the delegation %v", got, want)
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+	if method != "" || !errors.Is(reason, errChildKeyFinal) {
+		t.Fatalf("method %q reason %v, want a final refusal", method, reason)
 	}
-	if !verified || !dnssec {
-		t.Errorf("verified=%v dnssec=%v, want both true: the KEY validates at the signal name"+
-			" inside the child, which a DS makes reachable", verified, dnssec)
+	if !strings.Contains(reason.Error(), "at-apex") {
+		t.Errorf("reason %q does not name the method a DS selects", reason)
+	}
+	if _, signals := w.asked(); len(signals) != 0 {
+		t.Errorf("asked signaling names %v for a child with a DS", signals)
 	}
 }
 
@@ -157,33 +150,120 @@ func TestAtNsAsksTheNameserverInsideTheChildWhenTheParentHoldsADS(t *testing.T) 
 // parent's delegation after the first attempt. The next attempt must ask the
 // provider's signal name, because the delegation is read at every attempt,
 // not captured once.
-func TestAtNsSeesADelegationChangeAtTheNextAttempt(t *testing.T) {
+func TestViaNsSeesADelegationChangeAtTheNextAttempt(t *testing.T) {
 	installParent(t, oneNSParent(t))
-	asked := stubSignalKeys(t, map[string]string{atNsProviderName: atNsTestKey})
+	w := viaNsWorld(t)
 	ctx := context.Background()
 
-	if verified, _, _ := VerifyChildKey(ctx, cuChild, cuParent, atNsTestKey, nil, atNsOnly()); verified {
+	method, reason := VerifyChildKey(ctx, cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+	if method != "" {
 		t.Fatal("fixture: verified before the delegation names the provider")
 	}
-	if len(*asked) != 0 {
-		t.Fatalf("first attempt asked %v; the only NS is inside the child and there is no DS", *asked)
+	if errors.Is(reason, errChildKeyFinal) {
+		t.Errorf("reason %v is final; the delegation may yet name a nameserver with a signaling name", reason)
+	}
+	if _, signals := w.asked(); len(signals) != 0 {
+		t.Fatalf("first attempt asked %v; the only NS is inside the child", signals)
 	}
 
 	// The delegation update lands: the same zone, now naming the provider too.
 	installParent(t, cuParentZone(t))
-	*asked = nil
 
-	verified, dnssec, _ := VerifyChildKey(ctx, cuChild, cuParent, atNsTestKey, nil, atNsOnly())
-	if !verified || !dnssec {
-		t.Errorf("verified=%v dnssec=%v after the delegation gained the provider; the attempt"+
-			" must read the delegation as it is now (asked %v)", verified, dnssec, *asked)
+	method, reason = VerifyChildKey(ctx, cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+	if method != sig0MethodViaNs {
+		t.Errorf("method %q (reason %v) after the delegation gained the provider; the attempt"+
+			" must read the delegation as it is now", method, reason)
+	}
+}
+
+// One DNSSEC-validated KEY is NOT enough any more. #677's second fix made one
+// validated KEY at any one place the policy looked sufficient; in a
+// multi-provider delegation that let either provider publish a key of its own
+// and take over. Every signaling name has to hold the validated copy.
+func TestViaNsNeedsTheKeyAtEverySignalingName(t *testing.T) {
+	installParent(t, twoProviderParent(t))
+	w := viaNsWorld(t)
+
+	// The other provider denies, securely, that there is a KEY.
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+	if method != "" {
+		t.Fatal("accepted a key that one of two signaling names does not hold")
+	}
+	if errors.Is(reason, errChildKeyFinal) || errors.Is(reason, errChildKeySilent) {
+		t.Errorf("reason %v; want not yet: the other provider may yet publish it", reason)
+	}
+	if !strings.Contains(reason.Error(), vdOtherProviderName) {
+		t.Errorf("reason %q does not name the signaling name that lacks the key", reason)
+	}
+
+	// Published there too: accepted.
+	w.signals[vdOtherProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateSecure}
+	if method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly()); method != sig0MethodViaNs {
+		t.Errorf("method %q reason %v once both signaling names hold the key", method, reason)
+	}
+}
+
+// What one signaling name or one apex answer can do to the verdict, with the
+// key validated everywhere else.
+func TestViaNsVerdicts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		breakIt func(w *keyWorld)
+		want    error // errChildKeyFinal, errChildKeySilent, or nil for not yet
+		says    string
+	}{
+		{"a signaling copy is bogus", func(w *keyWorld) {
+			w.signals[vdOtherProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateBogus}
+		}, errChildKeyFinal, "DNSSEC-bogus"},
+		{"a signaling copy is in an unsigned zone", func(w *keyWorld) {
+			w.signals[vdOtherProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateInsecure}
+		}, errChildKeyFinal, "unsigned zone"},
+		{"a signaling lookup fails", func(w *keyWorld) {
+			w.signals[vdOtherProviderName] = keyAnswer{err: errors.New("SERVFAIL")}
+		}, errChildKeySilent, "SERVFAIL"},
+		{"the signaling copies differ", func(w *keyWorld) {
+			w.signals[vdOtherProviderName] = keyAnswer{key: vdOtherKey, state: cache.ValidationStateSecure}
+		}, nil, "differ"},
+		{"the signaling copies hold another key", func(w *keyWorld) {
+			w.signals[atNsProviderName] = keyAnswer{key: vdOtherKey, state: cache.ValidationStateSecure}
+			w.signals[vdOtherProviderName] = keyAnswer{key: vdOtherKey, state: cache.ValidationStateSecure}
+			w.servesEverywhere(insecureApex(vdOtherKey))
+		}, nil, "does not contain the offered key"},
+		{"one nameserver serves another KEY RRset at the apex", func(w *keyWorld) {
+			w.apex[wOtherIP] = insecureApex(vdOtherKey)
+		}, nil, "is not the one at the signaling names"},
+		{"one nameserver does not answer at the apex", func(w *keyWorld) {
+			w.apex[wOtherIP] = apexAnswer{silent: true}
+		}, errChildKeySilent, "did not answer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installParent(t, twoProviderParent(t))
+			w := viaNsWorld(t)
+			w.signals[vdOtherProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateSecure}
+			tc.breakIt(w)
+
+			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, atNsOnly())
+			if method != "" || reason == nil {
+				t.Fatalf("method %q reason %v, want refused", method, reason)
+			}
+			final, silent := errors.Is(reason, errChildKeyFinal), errors.Is(reason, errChildKeySilent)
+			switch {
+			case tc.want == errChildKeyFinal && !final,
+				tc.want == errChildKeySilent && (!silent || final),
+				tc.want == nil && (final || silent):
+				t.Errorf("reason %v: final=%v silent=%v, want %v", reason, final, silent, tc.want)
+			}
+			if !strings.Contains(reason.Error(), tc.says) {
+				t.Errorf("reason %q does not say %q", reason, tc.says)
+			}
+		})
 	}
 }
 
 // With no authoritative delegation, or none of its nameservers usable, there
 // are no names to build, and the child's apex NS is not an acceptable
-// substitute. at-ns asks nothing.
-func TestAtNsAsksNothingWithoutAnAuthoritativeDelegation(t *testing.T) {
+// substitute. Nothing is asked, and nothing is accepted.
+func TestViaNsAsksNothingWithoutAnAuthoritativeDelegation(t *testing.T) {
 	installParent(t, cuParentZone(t))
 	installParent(t, oneNSParentNamed(t, "inside.example."))
 
@@ -197,13 +277,13 @@ func TestAtNsAsksNothingWithoutAnAuthoritativeDelegation(t *testing.T) {
 		{"every NS inside the child and no DS", "child.inside.example.", "inside.example."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			asked := stubSignalKeys(t, map[string]string{atNsProviderName: atNsTestKey})
-			verified, _, _ := VerifyChildKey(context.Background(), tc.child, tc.parent, atNsTestKey, nil, atNsOnly())
-			if len(*asked) != 0 {
-				t.Errorf("at-ns asked %v with no authoritative delegation to build names from", *asked)
+			w := viaNsWorld(t)
+			method, _ := VerifyChildKey(context.Background(), tc.child, tc.parent, atNsTestKey, nil, atNsOnly())
+			if apex, signals := w.asked(); len(signals) != 0 || len(apex) != 0 {
+				t.Errorf("asked signaling names %v and apex addresses %v with no authoritative delegation", signals, apex)
 			}
-			if verified {
-				t.Error("verified a key without asking any signal name")
+			if method != "" {
+				t.Error("verified a key without asking anything")
 			}
 		})
 	}
@@ -211,8 +291,8 @@ func TestAtNsAsksNothingWithoutAnAuthoritativeDelegation(t *testing.T) {
 
 // The policy and the delegation come from the same zone. An empty parent
 // resolves to the closest enclosing zone held here for both; a named parent not
-// held here keeps its name, so at-ns reports it rather than quietly using some
-// other zone's delegation.
+// held here keeps its name, so verification reports it rather than quietly
+// using some other zone's delegation.
 func TestChildKeyPolicyNamesTheZoneItsPolicyCameFrom(t *testing.T) {
 	parent := cuParentZone(t)
 	pol := DelegationPolicy{Name: "from-example", Mechanisms: []string{"at-ns"}, RequireDnssec: true}

@@ -31,7 +31,11 @@ func TestBootstrapSVCBMethods(t *testing.T) {
 		want []string
 	}{
 		{"default", DefaultDelegationPolicy(), []string{"at-apex", "at-ns"}},
-		{"permissive", DelegationPolicy{Mechanisms: []string{"at-apex", "at-ns"}, Manual: true}, []string{"unsigned", "manual"}},
+		// Every method the policy enables. It used to be "unsigned" instead of
+		// the DNSSEC methods whenever require-dnssec was off.
+		{"permissive", DelegationPolicy{Mechanisms: []string{"at-apex", "at-ns"}, Manual: true}, []string{"at-apex", "at-ns", "manual"}},
+		{"unsigned listed", DelegationPolicy{Mechanisms: []string{"unsigned", "at-ns", "at-apex"}}, []string{"at-apex", "at-ns", "unsigned"}},
+		{"unsigned listed, DNSSEC required", DelegationPolicy{Mechanisms: []string{"at-apex", "unsigned"}, RequireDnssec: true}, []string{"at-apex"}},
 		{"locked-down", DelegationPolicy{Mechanisms: []string{}, RequireDnssec: true, Manual: true}, []string{"manual"}},
 		{"nothing", DelegationPolicy{}, nil},
 		{"at-apex only", DelegationPolicy{Mechanisms: []string{"at-apex"}, RequireDnssec: true}, []string{"at-apex"}},
@@ -183,4 +187,75 @@ func zoneName(zd *ZoneData) string {
 		return "<nil>"
 	}
 	return zd.ZoneName
+}
+
+// The unsigned method is off by default and has to be asked for twice: listed
+// in mechanisms, and require-dnssec turned off. Listed with require-dnssec
+// on, it is a contradiction, refused at compile time rather than ignored.
+func TestCompileDelegationPolicyUnsigned(t *testing.T) {
+	f, tr := false, true
+	if _, err := compileDelegationPolicy("contradiction", DelegationPolicyConf{
+		Bootstrap: DelegationBootstrapConf{Mechanisms: []string{"at-apex", "unsigned"}, RequireDnssec: &tr},
+	}); err == nil {
+		t.Error("unsigned with require-dnssec: true compiled")
+	}
+	if _, err := compileDelegationPolicy("default-dnssec", DelegationPolicyConf{
+		Bootstrap: DelegationBootstrapConf{Mechanisms: []string{"unsigned"}},
+	}); err == nil {
+		t.Error("unsigned compiled with require-dnssec left at its default, true")
+	}
+
+	p, err := compileDelegationPolicy("unsigned", DelegationPolicyConf{
+		Bootstrap: DelegationBootstrapConf{Mechanisms: []string{"at-apex", "at-ns", "unsigned"}, RequireDnssec: &f},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.allowsUnsigned() {
+		t.Error("unsigned listed with require-dnssec: false is not allowed")
+	}
+	if p.UnsignedRounds != 3 || p.UnsignedInterval != time.Hour {
+		t.Errorf("unsigned rounds %d interval %v, want the defaults 3 and 1h", p.UnsignedRounds, p.UnsignedInterval)
+	}
+	if p.KnownKeysMax != 1000 || p.KnownKeysLifetime != 7*24*time.Hour {
+		t.Errorf("known keys max %d lifetime %v, want the defaults 1000 and 168h", p.KnownKeysMax, p.KnownKeysLifetime)
+	}
+
+	if d := DefaultDelegationPolicy(); d.allowsUnsigned() || d.hasMechanism("unsigned") {
+		t.Error("the default policy uses the unsigned method")
+	}
+}
+
+// The knobs of the unsigned method and of the bound on known keys, and the
+// defaults a non-positive value keeps.
+func TestCompileDelegationPolicyBootstrapKnobs(t *testing.T) {
+	f := false
+	p, err := compileDelegationPolicy("knobs", DelegationPolicyConf{
+		Bootstrap: DelegationBootstrapConf{
+			Mechanisms:    []string{"unsigned"},
+			RequireDnssec: &f,
+			Unsigned:      DelegationUnsignedConf{Rounds: 5, Interval: 10 * time.Minute},
+			KnownKeys:     DelegationKnownKeysConf{Max: 50, Lifetime: 48 * time.Hour},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.UnsignedRounds != 5 || p.UnsignedInterval != 10*time.Minute || p.KnownKeysMax != 50 || p.KnownKeysLifetime != 48*time.Hour {
+		t.Errorf("knobs not compiled: %+v", p)
+	}
+
+	p, err = compileDelegationPolicy("negative", DelegationPolicyConf{
+		Bootstrap: DelegationBootstrapConf{
+			Mechanisms: []string{"at-apex"},
+			Unsigned:   DelegationUnsignedConf{Rounds: -1, Interval: -time.Second},
+			KnownKeys:  DelegationKnownKeysConf{Max: -1, Lifetime: -time.Second},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.UnsignedRounds != 3 || p.UnsignedInterval != time.Hour || p.KnownKeysMax != 1000 || p.KnownKeysLifetime != 7*24*time.Hour {
+		t.Errorf("non-positive knobs did not keep the defaults: %+v", p)
+	}
 }

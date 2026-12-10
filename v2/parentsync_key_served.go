@@ -17,9 +17,10 @@ import (
 
 // A bootstrap offers the parent a key that the parent then looks for in DNS:
 // at the child's apex, and at the signal names under the child's nameservers.
-// A KEY there that is not the offered one is a verdict the parent does not
-// revisit (judgeChildKeyAnswer). So the child offers a new key only once the
-// zone's nameservers serve it (#917).
+// A KEY RRset there that does not hold the offered key keeps the key from
+// validating, and the parent records the failure when its attempts run out
+// (childKeyRequest.agreeAndContain). So the child offers a new key only once
+// the zone's nameservers serve it (#917).
 //
 // The child used to bootstrap in the same second it handed the key to
 // publication: it asked the parent, heard "unknown", and sent the bootstrap.

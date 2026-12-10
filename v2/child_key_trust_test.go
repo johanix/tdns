@@ -19,67 +19,45 @@ import (
 
 // The trust rule itself, pinned.
 //
-// A child KEY found where the policy allows and DNSSEC-validated there is
-// SUFFICIENT for promotion to trusted. Nothing further is required, and
-// nothing further should ever be added quietly: without this rule holding,
-// both bootstrap mechanisms are impossible, because DNSSEC validation of the
-// published KEY is the only evidence either of them produces.
+// A key that one of the receiver's validation methods validated is
+// SUFFICIENT for promotion to trusted (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Bootstrapping the Child's Key"). Nothing further is required, and nothing
+// further should ever be added quietly: the method's own checks are the only
+// evidence there is. What the method was is recorded, and the key is
+// recorded as DNSSEC-validated unless the method was unsigned.
 //
-// require-dnssec makes that evidence NECESSARY. This asserts the other half --
-// that it is also enough.
-func TestDnssecValidationIsSufficientForTrust(t *testing.T) {
+// The default policy requires DNSSEC, and so does not use unsigned.
+func TestAValidatingMethodIsSufficientForTrust(t *testing.T) {
 	pol := DefaultDelegationPolicy()
-	if !pol.RequireDnssec {
-		t.Fatal("the default policy no longer requires DNSSEC; the necessary half is gone")
+	if !pol.RequireDnssec || pol.allowsUnsigned() {
+		t.Fatal("the default policy no longer requires DNSSEC, or uses the unsigned method")
 	}
-	if len(pol.Mechanisms) == 0 {
+	if !pol.automaticBootstrap() {
 		t.Fatal("the default policy has no mechanisms, so it never bootstraps at all")
 	}
 
 	for _, tc := range []struct {
-		name          string
-		verified      bool
-		dnssec        bool
-		requireDnssec bool
-		wantAccepted  bool
-		why           string
+		method     string
+		wantDnssec bool
 	}{
-		{
-			name: "found and DNSSEC-validated", verified: true, dnssec: true,
-			requireDnssec: true, wantAccepted: true,
-			why: "this is the whole of the at-apex and at-ns bootstrap: if it does not " +
-				"promote, neither mechanism can ever complete",
-		},
-		{
-			name: "found but not DNSSEC-validated, and required", verified: true, dnssec: false,
-			requireDnssec: true, wantAccepted: false,
-			why: "require-dnssec means the evidence is necessary",
-		},
-		{
-			name: "found, not validated, not required", verified: true, dnssec: false,
-			requireDnssec: false, wantAccepted: true,
-			why: "an operator who turned require-dnssec off asked for exactly this",
-		},
-		{
-			name: "not found where the policy looks", verified: false, dnssec: true,
-			requireDnssec: true, wantAccepted: false,
-			why: "mechanisms are the scope of the search; a key validated somewhere " +
-				"the parent was not asked to look is not evidence for this parent",
-		},
+		{sig0MethodAtApex, true},
+		{sig0MethodViaNs, true},
+		{sig0MethodUnsigned, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			accepted := tc.verified && !(tc.requireDnssec && !tc.dnssec)
-			if accepted != tc.wantAccepted {
-				t.Fatalf("the rule this test encodes disagrees with itself; fix the test")
+		t.Run(tc.method, func(t *testing.T) {
+			kdb := newTestKeyDB(t)
+			keyid, _ := addVfChildKey(t, kdb, false)
+			pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex", "at-ns", "unsigned"},
+				RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
+			ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
+				func(context.Context) (string, error) { return tc.method, nil })
+			if !ok {
+				t.Fatal("a key the method validated was not promoted")
 			}
-			// And the rule as the code applies it, through the same predicate
-			// imrChildKeyVerifier uses.
-			got := childKeyAcceptable(tc.verified, tc.dnssec, DelegationPolicy{
-				Mechanisms:    []string{"at-apex", "at-ns"},
-				RequireDnssec: tc.requireDnssec,
-			})
-			if got != tc.wantAccepted {
-				t.Errorf("accepted=%v, want %v: %s", got, tc.wantAccepted, tc.why)
+			sk := lookupChildKey(t, kdb, keyid)
+			if !sk.Trusted || sk.Method != tc.method || sk.DnssecValidated != tc.wantDnssec {
+				t.Errorf("trusted=%v method=%q dnssecvalidated=%v, want trusted, %q, %v",
+					sk.Trusted, sk.Method, sk.DnssecValidated, tc.method, tc.wantDnssec)
 			}
 		})
 	}
@@ -139,12 +117,12 @@ func TestTheDiscoveredKeyVerifierExitsOnShutdown(t *testing.T) {
 	pol.RetryInterval = time.Hour // asleep until cancelled, or the test hangs
 
 	attempted := make(chan struct{}, 1)
-	verify := func(ctx context.Context) (bool, bool, error) {
+	verify := func(ctx context.Context) (string, error) {
 		select {
 		case attempted <- struct{}{}:
 		default:
 		}
-		return false, false, errors.New("not yet")
+		return "", errors.New("not yet")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -187,7 +165,7 @@ func TestTheDiscoveredKeyVerifierExitsOnShutdown(t *testing.T) {
 // ApproveChildUpdate accepts that key's signature on delegation data.
 //
 // Discovery records that a key EXISTS. Promotion is the verify subcommand's
-// job, after VerifyChildKey has actually found and validated it.
+// job, after a validation method has actually validated it.
 func TestAClientCannotAssertTrustForADnsDiscoveredKey(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	key := mustRR(t, "victim.example. 3600 IN KEY 256 3 15 kR7NlEmXPWWDCFZmJqFhOJjHtBSKuLnCJHBTLzNJnUE=").(*dns.KEY)
@@ -275,22 +253,5 @@ func TestTheAddMessageReportsTheStoredTrustState(t *testing.T) {
 	}
 	if strings.Contains(resp.Msg, "trusted=true") {
 		t.Errorf("message %q claims trusted=true; the row was stored untrusted", resp.Msg)
-	}
-}
-
-// "manual: true" is the operator deciding: no automatic verification starts,
-// whatever mechanisms the policy also lists.
-func TestAManualPolicyStartsNoVerification(t *testing.T) {
-	kdb := newTestKeyDB(t)
-	zd := cuParentZone(t)
-	zd.KeyDB = kdb
-	registerZones(t, zd)
-	key := discoveredTestKey(t)
-
-	pol := DelegationPolicy{Name: "manual", Mechanisms: []string{"at-apex", "at-ns"}, Manual: true, RetryMaxAttempts: 1}
-	zd.DelegationPolicy = &pol
-	if done := kdb.TriggerChildKeyVerification(context.Background(), key.Name, zd.ZoneName, key.Keyid, key.Key.String()); done != nil {
-		<-done
-		t.Error("a manual policy started an automatic verification")
 	}
 }

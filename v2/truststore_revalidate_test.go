@@ -275,7 +275,7 @@ func TestRevalidateNamesAPolicyThatVerifiesNothing(t *testing.T) {
 	zd.KeyDB = kdb
 	registerZones(t, zd)
 	keyid, _ := addVfChildKey(t, kdb, false)
-	recordFailure(t, kdb, keyid, "at-ns: no KEY at the signal name")
+	recordFailure(t, kdb, keyid, "via-ns: no KEY at the signal name")
 	before := lookupChildKey(t, kdb, keyid)
 
 	for _, c := range []struct {

@@ -175,9 +175,9 @@ func TestRunChildKeyVerificationRecordsExhaustion(t *testing.T) {
 
 	calls := 0
 	ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
-		func(context.Context) (bool, bool, error) {
+		func(context.Context) (string, error) {
 			calls++
-			return false, false, errors.New("KEY found but not DNSSEC-validated, and require-dnssec is set")
+			return "", errors.New("KEY found but not DNSSEC-validated, and require-dnssec is set")
 		})
 	if ok || calls != 3 {
 		t.Fatalf("ok=%v calls=%d, want false and 3", ok, calls)
@@ -202,12 +202,12 @@ func TestRunChildKeyVerificationRecordsExhaustion(t *testing.T) {
 	// The operator republishes the key; the next verification succeeds.
 	calls = 0
 	ok = kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
-		func(context.Context) (bool, bool, error) {
+		func(context.Context) (string, error) {
 			calls++
 			if calls == 1 {
-				return false, false, errors.New("still not there")
+				return "", errors.New("still not there")
 			}
-			return true, true, nil
+			return sig0MethodAtApex, nil
 		})
 	if !ok || calls != 2 {
 		t.Fatalf("ok=%v calls=%d, want true and 2", ok, calls)
@@ -230,13 +230,13 @@ func TestRunChildKeyVerificationCancelledOnLastAttemptRecordsNothing(t *testing.
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
 	ok := kdb.runChildKeyVerification(ctx, vfChild, keyid, pol,
-		func(context.Context) (bool, bool, error) {
+		func(context.Context) (string, error) {
 			calls++
 			if calls == pol.RetryMaxAttempts {
 				cancel() // shutdown arrives during the final lookup
-				return false, false, context.Canceled
+				return "", context.Canceled
 			}
-			return false, false, errors.New("not yet")
+			return "", errors.New("not yet")
 		})
 	if ok || calls != 2 {
 		t.Fatalf("ok=%v calls=%d, want false and 2", ok, calls)
@@ -286,9 +286,9 @@ func TestRunChildKeyVerificationCancelledRecordsNothing(t *testing.T) {
 	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex"}, RetryMaxAttempts: 5, RetryInterval: time.Hour}
 	ctx, cancel := context.WithCancel(context.Background())
 	ok := kdb.runChildKeyVerification(ctx, vfChild, keyid, pol,
-		func(context.Context) (bool, bool, error) {
+		func(context.Context) (string, error) {
 			cancel() // shutdown arrives during the backoff that follows
-			return false, false, errors.New("not yet")
+			return "", errors.New("not yet")
 		})
 	if ok {
 		t.Fatal("cancelled verification must not report success")

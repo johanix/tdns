@@ -5,6 +5,7 @@ package tdns
 
 import (
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -182,19 +183,38 @@ type nullUpdateBucket struct {
 	last   time.Time
 }
 
-type nullUpdateLimiter struct {
+// updateRateLimiter is a token bucket per key: it holds burst tokens and
+// gains one every refill. A zero burst or refill is the null UPDATE limit's
+// (nullUpdateBurst, nullUpdateRefill).
+type updateRateLimiter struct {
 	mu      sync.Mutex
 	buckets map[string]*nullUpdateBucket
+	burst   int
+	refill  time.Duration
 }
 
-// nullUpdates is the receiver's null UPDATE rate limit. In memory only: a
-// restart refills every bucket, which costs at most one burst per child.
-var nullUpdates = &nullUpdateLimiter{buckets: map[string]*nullUpdateBucket{}}
+// nullUpdates is the receiver's null UPDATE rate limit, per child. In memory
+// only: a restart refills every bucket, which costs at most one burst per
+// child.
+var nullUpdates = &updateRateLimiter{buckets: map[string]*nullUpdateBucket{}}
 
-// allow takes a token from child's bucket at now, and reports whether there
-// was one.
-func (l *nullUpdateLimiter) allow(child string, now time.Time) bool {
+func (l *updateRateLimiter) limits() (float64, time.Duration) {
+	burst, refill := l.burst, l.refill
+	if burst <= 0 {
+		burst = nullUpdateBurst
+	}
+	if refill <= 0 {
+		refill = nullUpdateRefill
+	}
+	return float64(burst), refill
+}
+
+// allow takes a token from the bucket of child (the null UPDATE limit's key;
+// any other limit's key is whatever it limits by) at now, and reports whether
+// there was one.
+func (l *updateRateLimiter) allow(child string, now time.Time) bool {
 	key := core.CanonicalizeName(child)
+	burst, refill := l.limits()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	b := l.buckets[key]
@@ -202,10 +222,10 @@ func (l *nullUpdateLimiter) allow(child string, now time.Time) bool {
 		if len(l.buckets) >= nullUpdateBucketsSwept {
 			l.sweepLocked(now)
 		}
-		b = &nullUpdateBucket{tokens: nullUpdateBurst, last: now}
+		b = &nullUpdateBucket{tokens: burst, last: now}
 		l.buckets[key] = b
 	} else if elapsed := now.Sub(b.last); elapsed > 0 {
-		b.tokens = min(float64(nullUpdateBurst), b.tokens+float64(elapsed)/float64(nullUpdateRefill))
+		b.tokens = min(burst, b.tokens+float64(elapsed)/float64(refill))
 		b.last = now
 	}
 	if b.tokens < 1 {
@@ -216,16 +236,17 @@ func (l *nullUpdateLimiter) allow(child string, now time.Time) bool {
 }
 
 // sweepLocked drops the buckets that would be full at now. l.mu is held.
-func (l *nullUpdateLimiter) sweepLocked(now time.Time) {
+func (l *updateRateLimiter) sweepLocked(now time.Time) {
+	burst, refill := l.limits()
 	for k, b := range l.buckets {
-		if b.tokens+float64(now.Sub(b.last))/float64(nullUpdateRefill) >= nullUpdateBurst {
+		if b.tokens+float64(now.Sub(b.last))/float64(refill) >= burst {
 			delete(l.buckets, k)
 		}
 	}
 }
 
 // reset empties the limiter. For tests.
-func (l *nullUpdateLimiter) reset() {
+func (l *updateRateLimiter) reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.buckets = map[string]*nullUpdateBucket{}
@@ -279,6 +300,80 @@ func (zd *ZoneData) refuseRateLimitedNullUpdate(w dns.ResponseWriter, m *dns.Msg
 		"zone", zd.ZoneName, "child", us.ChildZone, "burst", nullUpdateBurst, "refill", nullUpdateRefill)
 	us.ValidationRcode = dns.RcodeRefused
 	us.RejectionEDE = edns0.EDENullUpdateRateLimited
+	us.RejectionEDEText = ""
+	applyValidationFailure(m, us)
+	w.WriteMsg(m)
+	return nil
+}
+
+// The bootstrap UPDATE rate limit, per source address
+// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Denial of Service":
+// "Bootstrap UPDATEs are not authenticated. Each of them causes the UPDATE
+// Receiver to keep state and to send validation queries ... UPDATE Receivers
+// therefore MUST bound the resources spent on bootstrap processing, e.g., by
+// rate limiting per source address"). Limits per child would not help
+// against an attacker who cycles through child names.
+//
+// A bootstrap is something a child does once, and again only when something
+// went wrong, so the limit is generous to a provider bootstrapping many
+// children from one address and still bounds what one address can make the
+// receiver do: a burst of bootstrapUpdateBurst, then one per
+// bootstrapUpdateRefill.
+const (
+	bootstrapUpdateBurst  = 60
+	bootstrapUpdateRefill = 10 * time.Second
+)
+
+// bootstrapUpdates is the receiver's bootstrap UPDATE rate limit. In memory
+// only, like nullUpdates.
+var bootstrapUpdates = &updateRateLimiter{buckets: map[string]*nullUpdateBucket{},
+	burst: bootstrapUpdateBurst, refill: bootstrapUpdateRefill}
+
+// bootstrapSourceKey is the bucket a bootstrap UPDATE from ip is counted in:
+// the address for IPv4, its /64 for IPv6 (tdns choice: a single host is
+// usually given a whole /64, so per address would let it choose its own
+// bucket). Anything that does not parse, including no address at all, shares
+// one bucket.
+func bootstrapSourceKey(ip string) string {
+	addr := net.ParseIP(ip)
+	switch {
+	case addr == nil:
+		return "unknown"
+	case addr.To4() != nil:
+		return addr.To4().String()
+	default:
+		return addr.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+}
+
+// remoteIP is the address part of addr, empty when there is none.
+func remoteIP(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		return a.IP.String()
+	case *net.UDPAddr:
+		return a.IP.String()
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	return host
+}
+
+// refuseRateLimitedBootstrap answers a bootstrap UPDATE from a source address
+// that has used up its allowance (bootstrapUpdates): REFUSED, before anything
+// is stored or verified, with the EDE that says why.
+func (zd *ZoneData) refuseRateLimitedBootstrap(w dns.ResponseWriter, m *dns.Msg, us *UpdateStatus) error {
+	lgHandler.Warn("bootstrap UPDATE refused: rate limit for this source address exceeded",
+		"zone", zd.ZoneName, "child", us.ChildZone, "source", us.SourceAddr,
+		"burst", bootstrapUpdateBurst, "refill", bootstrapUpdateRefill)
+	us.Approved = false
+	us.ValidationRcode = dns.RcodeRefused
+	us.RejectionEDE = edns0.EDEBootstrapRateLimited
 	us.RejectionEDEText = ""
 	applyValidationFailure(m, us)
 	w.WriteMsg(m)

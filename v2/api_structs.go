@@ -276,6 +276,23 @@ type TruststorePost struct {
 	// the replay memory of the key starts there. Not part of the API: an API
 	// client has no business setting a key's replay memory.
 	LastInception uint32 `json:"-"`
+	// ReplacesOthers: the key is stored from a bootstrap UPDATE that carried
+	// "DEL <child> ANY KEY" ("add" with src child-update, untrusted). The DEL
+	// takes effect only when the key is promoted to trusted
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Bootstrapping the
+	// Child's Key"), so it is kept on the row until then. Not part of the
+	// API, like LastInception.
+	ReplacesOthers bool `json:"-"`
+	// KnownKeysMax bounds the known (untrusted) child keys of ParentZone: an
+	// "add" with src child-update of an untrusted key evicts the oldest known
+	// key of that zone first when it already holds this many
+	// (§"Denial of Service"). Zero: no bound. Not part of the API.
+	KnownKeysMax int    `json:"-"`
+	ParentZone   string `json:"-"`
+	// Method is the validation method a "verify" promotes the key with
+	// (Sig0Key.Method). Not part of the API: a "verify" asked for over the
+	// API is an operator's decision, and is recorded as manual.
+	Method string `json:"-"`
 }
 
 type TruststoreResponse struct {

@@ -21,16 +21,42 @@ type DelegationPolicyConf struct {
 // may validate it (mechanisms, require-dnssec) and whether an operator must
 // (manual). A config that still sets the key is told so at load
 // (deprecatedConfigKeys).
+//
+// mechanisms is the set of methods the receiver is willing to use. Which one
+// applies to a child is not the policy's choice but follows from the child's
+// DNSSEC status (selectChildKeyMethod): at-apex for a child with a DS, at-ns
+// (the draft's via-ns; the token is renamed later) for one whose nameservers
+// publish signaling records, unsigned otherwise. unsigned is the one method
+// without DNSSEC, so listing it also takes require-dnssec: false.
 type DelegationBootstrapConf struct {
-	Mechanisms    []string            `yaml:"mechanisms" mapstructure:"mechanisms"`
-	RequireDnssec *bool               `yaml:"require-dnssec" mapstructure:"require-dnssec"`
-	Manual        bool                `yaml:"manual" mapstructure:"manual"`
-	Retry         DelegationRetryConf `yaml:"retry" mapstructure:"retry"`
+	Mechanisms    []string                `yaml:"mechanisms" mapstructure:"mechanisms"`
+	RequireDnssec *bool                   `yaml:"require-dnssec" mapstructure:"require-dnssec"`
+	Manual        bool                    `yaml:"manual" mapstructure:"manual"`
+	Retry         DelegationRetryConf     `yaml:"retry" mapstructure:"retry"`
+	Unsigned      DelegationUnsignedConf  `yaml:"unsigned" mapstructure:"unsigned"`
+	KnownKeys     DelegationKnownKeysConf `yaml:"known-keys" mapstructure:"known-keys"`
 }
 
 type DelegationRetryConf struct {
 	MaxAttempts int           `yaml:"max-attempts" mapstructure:"max-attempts"`
 	Interval    time.Duration `yaml:"interval" mapstructure:"interval"`
+}
+
+// DelegationUnsignedConf is how the unsigned method looks: rounds of queries
+// to every address of every nameserver, interval apart
+// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"When Child Zone Is
+// Unsigned", modelled on RFC 8078 §3.3 "Accept after Delay").
+type DelegationUnsignedConf struct {
+	Rounds   int           `yaml:"rounds" mapstructure:"rounds"`
+	Interval time.Duration `yaml:"interval" mapstructure:"interval"`
+}
+
+// DelegationKnownKeysConf bounds the child keys a parent zone holds known but
+// not trusted: how many, and for how long
+// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Denial of Service").
+type DelegationKnownKeysConf struct {
+	Max      int           `yaml:"max" mapstructure:"max"`
+	Lifetime time.Duration `yaml:"lifetime" mapstructure:"lifetime"`
 }
 
 // DelegationPolicy is the bound runtime policy: how a child's SIG(0) key
@@ -43,21 +69,34 @@ type DelegationPolicy struct {
 	Manual           bool
 	RetryMaxAttempts int
 	RetryInterval    time.Duration
+	// UnsignedRounds and UnsignedInterval: the unsigned method asks every
+	// nameserver UnsignedRounds times, UnsignedInterval apart.
+	UnsignedRounds   int
+	UnsignedInterval time.Duration
+	// KnownKeysMax is how many known (untrusted) child keys the parent zone
+	// holds; a new one evicts the oldest. KnownKeysLifetime is how long one
+	// is held before it is evicted.
+	KnownKeysMax      int
+	KnownKeysLifetime time.Duration
 }
 
 func DefaultDelegationPolicy() DelegationPolicy {
 	return DelegationPolicy{
-		Name:             "default",
-		Mechanisms:       []string{"at-apex", "at-ns"},
-		RequireDnssec:    true,
-		Manual:           false,
-		RetryMaxAttempts: 3,
-		RetryInterval:    10 * time.Second,
+		Name:              "default",
+		Mechanisms:        []string{"at-apex", "at-ns"},
+		RequireDnssec:     true,
+		Manual:            false,
+		RetryMaxAttempts:  3,
+		RetryInterval:     10 * time.Second,
+		UnsignedRounds:    3,
+		UnsignedInterval:  time.Hour,
+		KnownKeysMax:      1000,
+		KnownKeysLifetime: 7 * 24 * time.Hour,
 	}
 }
 
 var (
-	validParentMechanisms = map[string]bool{"at-apex": true, "at-ns": true}
+	validParentMechanisms = map[string]bool{"at-apex": true, "at-ns": true, "unsigned": true}
 	validChildMethods     = map[string]bool{"at-apex": true, "at-ns": true, "unsigned": true, "manual": true}
 )
 
@@ -106,14 +145,49 @@ func compileDelegationPolicy(name string, conf DelegationPolicyConf) (Delegation
 	if conf.Bootstrap.RequireDnssec != nil {
 		p.RequireDnssec = *conf.Bootstrap.RequireDnssec
 	}
+	// unsigned is the one method that validates nothing with DNSSEC
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"When Child Zone Is
+	// Unsigned": NOT RECOMMENDED). It takes two settings to turn on, so that
+	// a policy that requires DNSSEC cannot quietly list it.
+	if p.hasMechanism("unsigned") && p.RequireDnssec {
+		return DelegationPolicy{}, fmt.Errorf("delegationpolicy %q: bootstrap mechanism unsigned needs require-dnssec: false", name)
+	}
 	p.Manual = conf.Bootstrap.Manual
+	// Non-positive values keep the defaults: zero is "unset", and a negative
+	// count or interval has no meaning that is safe to act on.
 	if conf.Bootstrap.Retry.MaxAttempts > 0 {
 		p.RetryMaxAttempts = conf.Bootstrap.Retry.MaxAttempts
 	}
 	if conf.Bootstrap.Retry.Interval > 0 {
 		p.RetryInterval = conf.Bootstrap.Retry.Interval
 	}
+	if conf.Bootstrap.Unsigned.Rounds > 0 {
+		p.UnsignedRounds = conf.Bootstrap.Unsigned.Rounds
+	}
+	if conf.Bootstrap.Unsigned.Interval > 0 {
+		p.UnsignedInterval = conf.Bootstrap.Unsigned.Interval
+	}
+	if conf.Bootstrap.KnownKeys.Max > 0 {
+		p.KnownKeysMax = conf.Bootstrap.KnownKeys.Max
+	}
+	if conf.Bootstrap.KnownKeys.Lifetime > 0 {
+		p.KnownKeysLifetime = conf.Bootstrap.KnownKeys.Lifetime
+	}
 	return p, nil
+}
+
+// allowsUnsigned reports whether the policy lets the unsigned method validate
+// a child's key. compileDelegationPolicy refuses unsigned with require-dnssec
+// set; the second condition keeps a policy built some other way to the same
+// rule.
+func (p DelegationPolicy) allowsUnsigned() bool {
+	return p.hasMechanism("unsigned") && !p.RequireDnssec
+}
+
+// automaticBootstrap reports whether a child key is ever promoted to trusted
+// without an operator: some method is enabled and manual is not set.
+func (p DelegationPolicy) automaticBootstrap() bool {
+	return !p.Manual && len(p.Mechanisms) > 0
 }
 
 func compileChildBootstrapMethods(methods []string) ([]string, error) {
@@ -235,17 +309,24 @@ func parentDelegationPolicy(childZone string) DelegationPolicy {
 	return parent.boundDelegationPolicy()
 }
 
-// BootstrapSVCBMethods is the §4.1 advertisement: what the parent claims on
-// the wire. Empty means publish no bootstrap SVCB.
+// BootstrapSVCBMethods is the advertisement of
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Publishing Supported
+// Bootstrap Methods": what the parent claims on the wire. Empty means publish
+// no bootstrap SVCB.
+//
+// Every method the policy enables, in a fixed order. It used to be either the
+// DNSSEC methods or "unsigned", by require-dnssec; the receiver now uses the
+// DNSSEC methods whatever require-dnssec says, and unsigned only when it is
+// listed (allowsUnsigned), so the either-or advertised a method it would not
+// use and left out ones it would.
 func (p DelegationPolicy) BootstrapSVCBMethods() []string {
 	var out []string
-	if p.RequireDnssec {
-		for _, m := range p.Mechanisms {
-			if m == "at-apex" || m == "at-ns" {
-				out = append(out, m)
-			}
+	for _, m := range []string{"at-apex", "at-ns"} {
+		if p.hasMechanism(m) {
+			out = append(out, m)
 		}
-	} else if len(p.Mechanisms) > 0 {
+	}
+	if p.allowsUnsigned() {
 		out = append(out, "unsigned")
 	}
 	if p.Manual {

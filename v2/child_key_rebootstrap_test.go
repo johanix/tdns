@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -115,9 +114,11 @@ func TestAReBootstrapOfARowLeftInProgressStartsOver(t *testing.T) {
 	}
 }
 
-// While a verification of the key is running, a re-upload changes nothing and
-// is answered as before: known, not yet trusted -- waiting will help.
-func TestAReBootstrapWhileVerifyingIsStillKnownButNotTrusted(t *testing.T) {
+// While a verification of the key is running, a re-sent bootstrap UPDATE
+// changes nothing and is answered NOERROR: the key is queued for validation
+// already, and no second verification starts. It used to be refused as
+// "known, not yet trusted", which tells the child nothing it can act on.
+func TestAReBootstrapWhileVerifyingIsAnsweredNoerror(t *testing.T) {
 	zd, key := rebootstrapParent(t, false)
 	stubSig0Verify(t)
 	id := childKeyVerificationID(key.Hdr.Name, key.KeyTag())
@@ -129,12 +130,71 @@ func TestAReBootstrapWhileVerifyingIsStillKnownButNotTrusted(t *testing.T) {
 	if err := zd.ValidateUpdate(context.Background(), r, nil, us); err != nil {
 		t.Fatalf("ValidateUpdate: %v", err)
 	}
-	if err := zd.TrustUpdate(r, us); err == nil {
-		t.Fatal("a re-upload started over underneath a running verification")
+	if err := zd.TrustUpdate(r, us); err != nil {
+		t.Fatalf("a bootstrap UPDATE re-sent while its key is being verified was refused (EDE %d): %v",
+			us.RejectionEDE, err)
 	}
-	if us.RejectionEDE != edns0.EDESig0KeyKnownButNotTrusted {
-		t.Errorf("EDE %d, want %d (known, not yet trusted)", us.RejectionEDE, edns0.EDESig0KeyKnownButNotTrusted)
+	if !us.BootstrapQueued || us.SignatureType != "self-signed" {
+		t.Errorf("BootstrapQueued=%v SignatureType=%q, want queued and self-signed", us.BootstrapQueued, us.SignatureType)
 	}
+}
+
+// Through the whole responder: NOERROR, and nothing reaches the ZoneUpdater,
+// so the row the running verification is about to decide is left alone.
+func TestAReSentBootstrapIsNotHandedToTheZoneUpdater(t *testing.T) {
+	zd, kdb := r03Parent(t)
+	stubSig0Verify(t)
+	key := r03ChildKey(t)
+	clearChildKeyCooldown(t, key.Hdr.Name, key.KeyTag())
+	r03StoreKey(t, kdb, key, false)
+	id := childKeyVerificationID(key.Hdr.Name, key.KeyTag())
+	childKeyVerifications.Store(id, struct{}{})
+	t.Cleanup(func() { childKeyVerifications.Delete(id) })
+
+	del := dns.Copy(key)
+	del.Header().Class, del.Header().Ttl = dns.ClassANY, 0
+	ans, ur, _ := r03Respond(t, zd, r03Signed(t, zd.ZoneName, key, -time.Minute, 4*time.Minute, del, key))
+	r03WantAnswer(t, "re-sent bootstrap UPDATE", ans, dns.RcodeSuccess, 0)
+	if ur != nil {
+		t.Errorf("a re-sent bootstrap UPDATE reached the ZoneUpdater: %+v", ur)
+	}
+}
+
+// The re-send decision. Queued (NOERROR, nothing changes): the key is being
+// verified, or its last verification ended without a verdict less than the
+// cooldown ago. Too soon (EDESig0ReBootstrapTooSoon): the last verification
+// FAILED less than the cooldown ago, so the child is re-bootstrapping as it
+// was told to and has to wait. Otherwise a re-bootstrap that starts over.
+func TestReBootstrapDecision(t *testing.T) {
+	key := discoveredTestKey(t).Key
+	r := ceremonyUpdateFrom(t, "example.", &key)
+	sig := r.Extra[0].(*dns.SIG)
+	clearChildKeyCooldown(t, key.Hdr.Name, key.KeyTag())
+	known := &Sig0Key{Name: key.Hdr.Name, Keyid: key.KeyTag(), Key: key}
+	failed := &Sig0Key{Name: key.Hdr.Name, Keyid: key.KeyTag(), Key: key, ValidationFailed: true}
+	now := time.Now()
+
+	check := func(what string, k *Sig0Key, wantReupload, wantTooSoon, wantQueued bool) {
+		t.Helper()
+		reupload, tooSoon, queued := reBootstrapDecision(r.Ns, sig, k, now)
+		if (reupload != nil) != wantReupload || (tooSoon > 0) != wantTooSoon || queued != wantQueued {
+			t.Errorf("%s: reupload=%v tooSoon=%v queued=%v, want %v %v %v",
+				what, reupload != nil, tooSoon, queued, wantReupload, wantTooSoon, wantQueued)
+		}
+	}
+
+	check("known, nothing running, no cooldown", known, true, false, false)
+	check("failed, nothing running, no cooldown", failed, true, false, false)
+
+	noteChildKeyVerificationEnded(key.Hdr.Name, key.KeyTag(), func() time.Time { return now.Add(-time.Minute) })
+	check("known, cooling down after a verification without a verdict", known, false, false, true)
+	check("failed, cooling down", failed, false, true, false)
+
+	id := childKeyVerificationID(key.Hdr.Name, key.KeyTag())
+	childKeyVerifications.Store(id, struct{}{})
+	t.Cleanup(func() { childKeyVerifications.Delete(id) })
+	check("known, being verified", known, false, false, true)
+	check("failed, being verified", failed, false, false, true)
 }
 
 // Only the stored key re-uploading itself counts. A different key under the

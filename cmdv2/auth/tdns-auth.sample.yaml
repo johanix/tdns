@@ -313,31 +313,52 @@ childsync:
    #    cert:      /etc/tdns/dsync-api.crt
    #    key:       /etc/tdns/dsync-api.key
 
+   # How a child's SIG(0) key, stored as "known" from its bootstrap UPDATE,
+   # becomes trusted (draft-ietf-dnsop-delegation-mgmt-via-ddns-03).
+   # mechanisms are the validation methods this parent uses. It picks one
+   # from the child's DNSSEC status and never falls back to a weaker one:
+   #   at-apex   the child has a DS: the apex KEY, DNSSEC-validated, the same
+   #             from every address of every nameserver
+   #   at-ns     no DS, nameservers in signed zones: a validated KEY at every
+   #             RFC 9615 signaling name (_sig0key.<child>._signal.<ns>),
+   #             equal to the apex KEY from every nameserver address
+   #   unsigned  neither: the apex KEY, the same from every nameserver address
+   #             over several rounds. NOT RECOMMENDED; used only when listed,
+   #             and needs require-dnssec: false
    policies:
       default:
          bootstrap:
             mechanisms:      [ at-apex, at-ns ]
             require-dnssec:  true
             manual:          false
-            retry:
+            retry:                          # while the method's evidence is not there yet
                max-attempts: 5
                interval:     10s
+            known-keys:                     # keys stored but not trusted
+               max:          1000           # per parent zone; the oldest makes room
+               lifetime:     168h           # evicted when held longer
       # Faithful mapping of the old template `keybootstrap: [manual, dnssec-validated, consistent-lookup]`:
-      # automatic lookup still happens (at-apex, at-ns), but the parent will not
-      # trust the key until an operator confirms. Do not use `locked-down` for
-      # parent templates: that advertises nothing automatic and would refuse a
-      # child's default methods `[at-apex]` at intersection.
+      # no automatic validation; the key stays known until an operator trusts
+      # it ("truststore sig0 trust"). The bootstrap SVCB still advertises
+      # at-apex and at-ns. Do not use `locked-down` for parent templates: that
+      # advertises nothing automatic and would refuse a child's default
+      # methods `[at-apex]` at intersection.
       manual:
          bootstrap:
             mechanisms:      [ at-apex, at-ns ]
             require-dnssec:  true
             manual:          true
+      # Advertises unsigned too. With manual: true nothing is promoted
+      # automatically; drop it to let the methods, unsigned included, do so.
       permissive:
          bootstrap:
-            mechanisms:      [ at-apex, at-ns ]
-            require-dnssec:  false          # advertises "unsigned"
+            mechanisms:      [ at-apex, at-ns, unsigned ]
+            require-dnssec:  false          # unsigned needs this
             manual:          true
             retry: { max-attempts: 5, interval: 30s }
+            unsigned:
+               rounds:       3              # apex KEY lookups that must agree
+               interval:     1h             # between rounds
       locked-down:
          bootstrap:
             mechanisms:      [ ]            # nothing automatic

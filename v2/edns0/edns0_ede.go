@@ -162,6 +162,11 @@ const (
 	// child has used up its allowance for now. Rides on REFUSED, which the
 	// draft makes a transient answer for exactly this case.
 	EDENullUpdateRateLimited
+
+	// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Denial of Service":
+	// bootstrap UPDATEs are rate-limited per source address, and this address
+	// has used up its allowance for now. Rides on REFUSED; nothing was stored.
+	EDEBootstrapRateLimited
 )
 
 // NOTE for anyone adding codes above: append at the END of the const block.
@@ -219,6 +224,7 @@ var EDECodeToString = map[uint16]string{
 	EDESig0Replayed:             "SIG(0) inception is earlier than that of an UPDATE already accepted for this key",
 	EDESig0AlgorithmNotAccepted: "SIG(0) key algorithm not accepted (MUST NOT for DNSSEC signing, RFC 9904)",
 	EDENullUpdateRateLimited:    "too many null UPDATEs for this child; retry later",
+	EDEBootstrapRateLimited:     "too many bootstrap UPDATEs from this source address; retry later",
 }
 
 // AttachEDEToResponse attaches an Extended DNS Error (EDE) option to the

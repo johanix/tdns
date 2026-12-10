@@ -119,9 +119,9 @@ DSYNC RR per scheme, accompanied by A/AAAA glue for the
 target FQDNs. For the UPDATE target it additionally
 publishes an SVCB record carrying a SIG(0) **bootstrap**
 SvcParam (key 65282) **derived from the bound policy** —
-`at-apex` / `at-ns` when `require-dnssec` is true,
-`unsigned` when mechanisms are set but `require-dnssec` is
-false, and `manual` when that flag is set. Publication
+every method it enables: `at-apex` and `at-ns` when listed
+in mechanisms, `unsigned` when listed and `require-dnssec`
+is false, and `manual` when that flag is set. Publication
 happens via the OnFirstLoad callback, so the records appear
 on initial zone load without operator action beyond enabling
 the zone option.
@@ -142,23 +142,74 @@ SIG(0) verification runs ahead of the responder; if the
 signature is missing, invalid, or signed by an unknown key,
 the UPDATE is rejected before any policy is evaluated.
 
-Trust evaluation is controlled by the zone's bound
-`delegationpolicy`:
+A child's validly self-signed bootstrap UPDATE is always
+stored as **known** and queued for validation
+(draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Bootstrapping
+the Child's Key"). The zone's bound `delegationpolicy` decides
+how, or whether, it becomes **trusted**. The receiver selects
+the validation method from the child's DNSSEC status, as the
+parent's own zone data shows it:
 
-- `bootstrap.mechanisms` -- where to look for the child's KEY
-  (`at-apex` at the child apex; `at-ns` at the RFC 9615
-  `_signal` name). Empty means do not verify automatically.
-- `bootstrap.retry` -- how aggressively the receiver retries
-  DNS lookups when the signing key is not yet known.
-- `bootstrap.require-dnssec` -- if true, the looked-up KEY
-  must be DNSSEC-validated.
-- `bootstrap.manual` -- whether an operator must confirm a
-  key before it is trusted. A child's validly self-signed
-  bootstrap UPDATE is always stored as known and queued for
-  validation (draft-ietf-dnsop-delegation-mgmt-via-ddns-03);
-  these settings decide only how, or whether, it becomes
-  trusted. The old `allow-unvalidated-upload` is gone, and a
-  config that still sets it is told so at load.
+- the parent holds a DS for the child: **at-apex**. The KEY
+  RRset at the child's apex is fetched, with DNSSEC
+  validation, from every address of every nameserver in the
+  delegation; every answer must be secure, all must be
+  identical, and they must contain the offered key.
+- no DS, and the child's nameservers publish signaling
+  records: **via-ns** (mechanism token `at-ns`), RFC 9615
+  §4.2 with KEY at `_sig0key.<child>._signal.<ns>`. Every
+  signaling name must hold a DNSSEC-validated copy, and the
+  apex KEY RRset from every address of every nameserver must
+  equal it. One validated KEY in one place is not enough.
+- neither: **unsigned**, if the policy allows it, and only
+  when every signaling name gives a secure denial or an
+  insecure answer (a lookup failure rules it out). The apex
+  KEY RRset is fetched over TCP from every address of every
+  nameserver, several rounds apart, and must be the same
+  every time. NOT RECOMMENDED; a key it validates never
+  supersedes one trusted another way.
+
+A method the policy does not enable is not replaced by a
+weaker one. The settings:
+
+- `bootstrap.mechanisms` -- the methods this parent uses:
+  `at-apex`, `at-ns`, `unsigned`. Empty means no automatic
+  validation.
+- `bootstrap.require-dnssec` -- true (the default) rules out
+  `unsigned`; listing `unsigned` with it is a config error.
+- `bootstrap.retry` -- how many attempts, how far apart, the
+  receiver makes when what the method needs is not there yet
+  (the KEY not yet published, nameservers disagreeing). A
+  bogus or otherwise impossible answer ends the attempts at
+  once; either way the failure is recorded, and the child
+  re-bootstraps. A nameserver that does not answer is never
+  held against the key: it stays known and is tried again.
+- `bootstrap.unsigned.rounds` / `.interval` -- the rounds of
+  the unsigned method (default 3, 1h apart).
+- `bootstrap.manual` -- no automatic validation: the key stays
+  known until an operator trusts it (`truststore sig0 trust`).
+- `bootstrap.known-keys.max` / `.lifetime` -- bounds on known
+  keys (§"Denial of Service"): at most `max` per parent zone
+  (default 1000; the oldest is evicted to make room), each
+  for at most `lifetime` (default 168h).
+
+The `DEL <child> ANY KEY` of a bootstrap UPDATE takes effect
+only when the new key is promoted to trusted, by a method or
+by an operator. The same pair signed by the child's trusted
+key is the -03 rollover: the new key is trusted at once and
+the child's other keys are deleted at once. A plain ADD and a
+later specific DEL, each signed by a trusted key, still work.
+
+Bootstrap UPDATEs are rate-limited per source address (IPv6
+per /64; REFUSED with a private EDE when exceeded). A
+bootstrap UPDATE re-sent while its key is already queued for
+validation is answered NOERROR and changes nothing. A child
+key sweep, every 10 minutes, resumes verifications a restart
+interrupted, retries keys whose nameservers did not answer,
+and evicts known keys past their lifetime. `truststore sig0
+list` shows how each key came to be trusted (Method). The old
+`allow-unvalidated-upload` is gone, and a config that still
+sets it is told so at load.
 
 A verified UPDATE for a delegated child zone becomes a
 `CHILD-UPDATE` request (zone_updater.go) that is handed to
