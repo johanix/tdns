@@ -80,6 +80,17 @@ func (kdb *KeyDB) revalidateChildKey(tx *Tx, child string, keyid uint16, trigger
 	if trusted {
 		return fail(fmt.Errorf("SIG(0) key %d for %s is already trusted; there is nothing to revalidate", keyid, child))
 	}
+	// A policy under which no automatic verification runs is said as such,
+	// before anything is changed, rather than as a verification that did not
+	// start: the operator's next step differs (trust the key, or enable a
+	// method), and the recorded failure stays as it is.
+	if pol, _ := childKeyPolicy(child, ""); pol.Manual {
+		return fail(fmt.Errorf("the delegation policy %q is manual, so no automatic verification runs; trust SIG(0) key %d for %s with \"truststore sig0 trust\"",
+			pol.Name, keyid, child))
+	} else if len(pol.Mechanisms) == 0 {
+		return fail(fmt.Errorf("the delegation policy %q lists no verification mechanisms, so nothing can verify SIG(0) key %d for %s",
+			pol.Name, keyid, child))
+	}
 
 	if _, err := tx.Exec(`UPDATE Sig0TrustStore SET validation_failed=0, validation_error='', validation_failed_at='' WHERE zonename=? AND keyid=? AND trusted=0`,
 		child, keyid); err != nil {
@@ -96,7 +107,7 @@ func (kdb *KeyDB) revalidateChildKey(tx *Tx, child string, keyid uint16, trigger
 	done := trigger(child, keyid, keyRR)
 	if done == nil {
 		resp.Error = true
-		resp.ErrorMsg = fmt.Sprintf("verification of SIG(0) key %d for %s not started: one started meanwhile, or the delegation policy is manual or lists no verification mechanisms", keyid, child)
+		resp.ErrorMsg = fmt.Sprintf("verification of SIG(0) key %d for %s not started: one started meanwhile, or the delegation policy changed", keyid, child)
 		// Nothing verifies the key now, unless one started in the gap, and
 		// that one owns the row and decides it. So the failure cleared above
 		// goes back: otherwise the key reads as known and untrusted with no
