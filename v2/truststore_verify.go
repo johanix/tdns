@@ -386,14 +386,6 @@ func (kdb *KeyDB) TriggerChildKeyVerification(ctx context.Context, childZone, pa
 			"zone", childZone, "keyid", keyid, "policy", pol.Name)
 		return nil
 	}
-	// manual: true: only an operator trusts a child key (draft
-	// §"Bootstrapping the Child's Key", manual). The key stays known and
-	// untrusted, and no automatic verification runs that nobody acts on.
-	if pol.Manual {
-		lgSigner.Info("TriggerChildKeyVerification: policy requires manual bootstrap; not verifying",
-			"zone", childZone, "keyid", keyid, "policy", pol.Name)
-		return nil
-	}
 	// One verification per key (childKeyVerifications says why). A second
 	// request while one runs is not lost: the running one decides the same row.
 	id := childKeyVerificationID(childZone, keyid)

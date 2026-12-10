@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto"
 	"database/sql"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -655,7 +656,10 @@ func TestNotifyResponseMirrorsTheOPT(t *testing.T) {
 // now-120 s, never earlier than the last one for the key, never later than
 // now; expiration now+180 s, inside the receiver's 5 minutes.
 func TestSig0SignatureTimes(t *testing.T) {
-	const signer = "times.example."
+	// A signer of its own per run: sig0SignatureTimes keeps its marks for
+	// the life of the process, and a mark left by an earlier run (go test
+	// -count=N) would decide this one.
+	signer := fmt.Sprintf("times-%d.example.", time.Now().UnixNano())
 	now := time.Now()
 	n := uint32(now.Unix())
 
