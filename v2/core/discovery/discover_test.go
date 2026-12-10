@@ -493,8 +493,9 @@ func TestDiscoverAuthFallsBackToSystemResolver(t *testing.T) {
 }
 
 // An auth server given as an address: the first question, the resolver's, is
-// the wrong one. Its PTR names it, and _dns.<name> is asked. With no PTR it
-// stays with udp, and says to give a name.
+// the wrong one. It is asked _dns.authoritative.arpa next; with no signal
+// there, its PTR names it, and _dns.<name> is asked. With no PTR it stays
+// with udp, and says to give a name.
 func TestDiscoverAuthByAddress(t *testing.T) {
 	o := "_dns.ns1.example.test."
 	f := &fakeServer{
@@ -515,6 +516,7 @@ func TestDiscoverAuthByAddress(t *testing.T) {
 	}
 	want := []string{
 		"asked _dns.resolver.arpa. SVCB: REFUSED",
+		"asked _dns.authoritative.arpa. SVCB: no SVCB",
 		"asked PTR of 127.0.0.1 (system resolver): ns1.example.test",
 		"asked _dns.ns1.example.test. SVCB: auth-style signal",
 	}
@@ -532,6 +534,7 @@ func TestDiscoverAuthByAddress(t *testing.T) {
 		"discover 127.0.0.1: auth server (RA clear):",
 		"  no name (no PTR); give --server-name",
 		"  asked _dns.resolver.arpa. SVCB: REFUSED",
+		"  asked _dns.authoritative.arpa. SVCB: no SVCB",
 		"  asked PTR of 127.0.0.1 (system resolver): none",
 		fmt.Sprintf("  udp 127.0.0.1:%d 100%%", cfg.Port),
 		"auth server 127.0.0.1: no name (no PTR); give --server-name;",
@@ -1055,5 +1058,112 @@ func TestNonAnswerIsNoResponse(t *testing.T) {
 	r, err := d.query(context.Background(), addr, q, dns.TypeSVCB)
 	if r != nil || !errors.Is(err, errNotAnswer) || f.count(q) != 2 {
 		t.Errorf("echoed over both: %v, %v, asked %d times", r, err, f.count(q))
+	}
+}
+
+// An auth server given as an address that answers _dns.authoritative.arpa
+// with its own signal: that signal is used, and its PTR is not asked. "."
+// stands for the server asked, with its address as the TLS name, and a
+// TargetName under authoritative.arpa is never looked up. The doh record's
+// alpn gives the HTTP versions, h3 included.
+func TestDiscoverAuthByAddressArpa(t *testing.T) {
+	a := "_dns.authoritative.arpa."
+	f := &fakeServer{
+		rcodes: map[string]int{"_dns.resolver.arpa.": dns.RcodeRefused},
+		answers: map[string][]string{a: {
+			a + ` 60 IN SVCB 1 . port=8853 oots="dot:20"`,
+			a + ` 60 IN SVCB 1 . port=8853 oots="doq:40"`,
+			a + ` 60 IN SVCB 1 . alpn="h2,h3" port=8443 dohpath="/dns-query{?dns}" oots="doh:40"`,
+		}},
+	}
+	cfg := f.target(t)
+	cfg.LookupPTR = func(context.Context, net.IP) string {
+		t.Error("PTR asked although authoritative.arpa answered")
+		return ""
+	}
+	cfg.LookupIP = func(_ context.Context, name string) ([]net.IP, error) {
+		if net.ParseIP(name) == nil {
+			t.Errorf("looked up %s", name)
+		}
+		return []net.IP{net.ParseIP(name)}, nil
+	}
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if d.Type != Auth || d.Name != "" || d.Outcome != "" {
+		t.Fatalf("discovery %+v", d)
+	}
+	want := []string{
+		"asked _dns.resolver.arpa. SVCB: REFUSED",
+		"asked _dns.authoritative.arpa. SVCB: auth-style signal",
+	}
+	if strings.Join(d.Asked, "|") != strings.Join(want, "|") {
+		t.Errorf("asked %q", d.Asked)
+	}
+	got := epsString(d)
+	for _, w := range []string{"dot@127.0.0.1:8853", "doq@127.0.0.1:8853", "doh@127.0.0.1:8443"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("endpoints %s, want %s", got, w)
+		}
+	}
+	for _, e := range d.Endpoints {
+		if e.SNI != "" {
+			t.Errorf("%s: TLS name %q, want the address", e.Transport, e.SNI)
+		}
+		if e.Transport == KindDoH && (e.DoHPath != "/dns-query{?dns}" ||
+			strings.Join(e.HTTP, ",") != "h2,h3") {
+			t.Errorf("doh: path %q, HTTP %v", e.DoHPath, e.HTTP)
+		}
+	}
+	if len(d.Records) != 3 {
+		t.Errorf("records %q, want the 3 of the answer", d.Records)
+	}
+}
+
+// List asks the target only. An auth server by address with no signal at
+// authoritative.arpa stays with udp, without its PTR asked. With a signal,
+// the report says "listed", and prints the answer's records. A resolver's
+// endpoints are listed, not judged: no handshake is made.
+func TestDiscoverList(t *testing.T) {
+	a := "_dns.authoritative.arpa."
+	f := &fakeServer{rcodes: map[string]int{
+		"_dns.resolver.arpa.": dns.RcodeRefused, a: dns.RcodeRefused}}
+	cfg := f.target(t)
+	cfg.List = true
+	cfg.LookupPTR = func(context.Context, net.IP) string {
+		t.Error("PTR asked in List mode")
+		return "ns1.example.test."
+	}
+	cfg.SystemResolver = func() string {
+		t.Error("system resolver asked in List mode")
+		return ""
+	}
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if d.Outcome != "no signal for _dns.authoritative.arpa." {
+		t.Errorf("outcome %q", d.Outcome)
+	}
+
+	f.rcodes = map[string]int{"_dns.resolver.arpa.": dns.RcodeRefused}
+	f.answers = map[string][]string{a: {a + ` 60 IN SVCB 1 . port=8853 oots="doq:40"`}}
+	d = mustDiscover(t, "127.0.0.1", cfg)
+	lines := report(t, d)
+	want := []string{
+		"discover 127.0.0.1: auth server (RA clear): listed: 2 endpoints",
+		"  asked _dns.resolver.arpa. SVCB: REFUSED",
+		"  asked _dns.authoritative.arpa. SVCB: auth-style signal",
+		"  records:",
+		`    _dns.authoritative.arpa. 60 IN SVCB 1 . port="8853" oots="doq:40"`,
+	}
+	if len(lines) < len(want) || strings.Join(lines[:len(want)], "\n") != strings.Join(want, "\n") {
+		t.Errorf("report:\n%s\nwant first:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+
+	r := "_dns.resolver.arpa."
+	f = &fakeServer{ra: true, answers: map[string][]string{r: {
+		r + ` 300 IN SVCB 1 res.example.test. alpn="dot" ipv4hint=127.0.0.1`}}}
+	cfg = f.target(t)
+	cfg.List = true
+	d = mustDiscover(t, "127.0.0.1", cfg)
+	if d.Type != Resolver || d.JudgedBy != "" || len(d.Endpoints) != 1 ||
+		d.Endpoints[0].Verdict != "" || d.Summary() != "listed: 1 endpoint, not judged" {
+		t.Errorf("resolver in List mode: %+v, summary %q", d, d.Summary())
 	}
 }

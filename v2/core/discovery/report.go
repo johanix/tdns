@@ -29,6 +29,12 @@ func (r *Result) Summary() string {
 	if len(r.Endpoints) == 1 {
 		total = "1 endpoint"
 	}
+	if r.cfg.List {
+		if r.Type == Resolver {
+			return "listed: " + total + ", not judged"
+		}
+		return "listed: " + total
+	}
 	switch {
 	case n == 0:
 		return "ok: " + total
@@ -111,7 +117,7 @@ func fitPair(w io.Writer, first, rest, indent string) {
 }
 
 // Print writes what was found: the type and the summary first, then a line
-// per question asked, a line per endpoint with its share of the target's
+// per question asked, in List mode the answer records, a line per endpoint with its share of the target's
 // queries (and for doh its path and HTTP versions), what was left out, and
 // the warning if the target stays with udp.
 // All within 72 columns: a line that is wider still, which takes a long
@@ -158,6 +164,12 @@ func (r *Result) print(w io.Writer) {
 		// The question holds no ": ", the outcome may.
 		q, outcome, _ := strings.Cut(a, ": ")
 		fitPair(w, "  "+q+":", outcome, "      ")
+	}
+	if r.cfg.List && len(r.Records) > 0 {
+		fmt.Fprintln(w, "  records:")
+		for _, rec := range r.Records {
+			fmt.Fprintln(w, "    "+strings.Join(strings.Fields(rec), " "))
+		}
 	}
 	pct := r.Percent()
 	for i, e := range r.Endpoints {

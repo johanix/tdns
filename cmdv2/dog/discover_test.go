@@ -15,7 +15,8 @@ import (
 
 // Bare +discover sends over the encrypted endpoint with the largest share,
 // the first on a tie; +discover=<transport> over the first of that
-// transport; with no encrypted endpoint, over udp.
+// transport, and +discover=h3 over the first doh endpoint that offers h3;
+// with no encrypted endpoint, over udp.
 func TestChooseEndpoint(t *testing.T) {
 	ep := func(tr string, share int) discovery.Endpoint {
 		return discovery.Endpoint{Transport: tr, IP: net.ParseIP("192.0.2.1"),
@@ -27,6 +28,33 @@ func TestChooseEndpoint(t *testing.T) {
 		ep("doh", 1), ep("dot", 1)}}
 	udpOnly := &discovery.Result{Type: discovery.Auth, UDPOnly: true,
 		Endpoints: []discovery.Endpoint{ep("udp", 100)}}
+	doh := func(port int, http ...string) discovery.Endpoint {
+		e := ep("doh", 1)
+		e.Port, e.HTTP = port, http
+		return e
+	}
+	withH3 := &discovery.Result{Type: discovery.Auth, Endpoints: []discovery.Endpoint{
+		ep("dot", 1), doh(443, "h2"), doh(8443, "h2", "h3")}}
+	for _, c := range []struct {
+		res  *discovery.Result
+		want string
+		port int
+		err  string
+	}{
+		{withH3, "h3", 8443, ""},
+		{withH3, "doh", 443, ""},
+		{auth, "h3", 0, "no usable doh endpoint that offers h3"},
+	} {
+		e, err := chooseEndpoint(c.res, c.want)
+		switch {
+		case c.err != "":
+			if err == nil || !strings.Contains(err.Error(), c.err) {
+				t.Errorf("%s: error %v, want %q", c.want, err, c.err)
+			}
+		case err != nil || e.Transport != "doh" || e.Port != c.port:
+			t.Errorf("%s: %s port %d, %v; want doh port %d", c.want, e.Transport, e.Port, err, c.port)
+		}
+	}
 	for _, c := range []struct {
 		res        *discovery.Result
 		want, got  string
@@ -87,6 +115,10 @@ func TestCheckDiscoverOptions(t *testing.T) {
 		{map[string]string{"discover": "any", "opcode": "NOTIFY"}, dns.TypeSOA, true},
 		{map[string]string{"ddrstrict": "true"}, dns.TypeA, true},
 		{map[string]string{"discover": "any", "ddrstrict": "true", "cafile": "x"}, dns.TypeA, false},
+		// +h3 sets the transport too: DoH over HTTP/3 is +discover=h3.
+		{map[string]string{"discover": "any", "transport": "DoH", "h3": "true"}, dns.TypeA, true},
+		{map[string]string{"discover": "h3"}, dns.TypeA, false},
+		{map[string]string{"discover": "list"}, dns.TypeA, false},
 	} {
 		if err := checkDiscoverOptions(c.opts, c.rrtype); (err != nil) != c.bad {
 			t.Errorf("%v %s: error %v, want refused %v", c.opts,

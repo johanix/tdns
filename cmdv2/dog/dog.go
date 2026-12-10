@@ -63,7 +63,16 @@ dig's as possible; arguments are case-insensitive and may appear in any order.
   dog [-4 | -6] [@server] [name | -x addr] [type] [+option ...]
 
 @server takes @host, @host:port, @[ipv6], @[ipv6]:port, or a URL form that
-selects the transport directly: dns:// udp:// tcp:// tls:// dot:// https://
+selects the transport directly: dns:// udp:// tcp:// tls://   +discover=udp|dot|doq|doh|h3
+                          the same, but send the query over that transport;
+                          doh is DoH over HTTP/2, h3 DoH over HTTP/3 (the
+                          endpoint must offer h3)
+  +discover=list          ask @server only, list what it says about itself
+                          and its records, and send no query: a resolver
+                          through _dns.resolver.arpa, an auth server by
+                          address through _dns.authoritative.arpa, by name
+                          through _dns.<name>; no PTR, no handshakes
+:// https://
 doh:// quic:// doq://. udp:// is dns://, UDP with a TCP retry after truncation:
 the oots tokens udp and tcp name the two cleartext transports. Queries are
 always class IN.
@@ -154,11 +163,17 @@ Transport discovery:
   +discover               ask @server which transports it offers and print
                           what it finds: a resolver through _dns.resolver.arpa
                           SVCB (RFC 9462), an auth server through the oots
-                          signal at _dns.<name>; the RA bit and the data tell
-                          which. With a query, send it over the encrypted
-                          endpoint with the largest share
-  +discover=udp|dot|doq|doh
-                          the same, but send the query over that transport
+                          signal at _dns.<name>, or given as an address, at
+                          _dns.authoritative.arpa; the RA bit and the data
+                          tell which. With a query, send it over the
+                          encrypted endpoint with the largest share
+  +discover=udp|dot|doq|doh|h3
+                          the same, but send the query over that transport:
+                          doh is DoH over HTTP/2, h3 DoH over HTTP/3, at an
+                          endpoint that offers h3
+  +discover=list          ask @server only, and list what it says about
+                          itself, with its records; send no query. No PTR,
+                          no system resolver, no verdict handshakes
   +ddrstrict              with +discover, refuse a resolver's endpoints that
                           are neither verified nor opportunistic (RFC 9462);
                           +cafile= gives the verdict its roots, and without
@@ -1347,8 +1362,8 @@ func ProcessOptions(options map[string]string, ucarg, arg string) (map[string]st
 	// +discover[=transport]: transport discovery (discover.go).
 	if strings.HasPrefix(ucarg, "+DISCOVER=") {
 		v := strings.ToLower(arg[len("+discover="):])
-		if _, ok := discoverTransports[v]; !ok {
-			return nil, fmt.Errorf("+discover= takes udp, dot, doq or doh, not %q", v)
+		if _, ok := discoverTransports[v]; !ok && v != discoverH3 && v != discoverList {
+			return nil, fmt.Errorf("+discover= takes udp, dot, doq, doh, h3 or list, not %q", v)
 		}
 		options["discover"] = v
 		return options, nil

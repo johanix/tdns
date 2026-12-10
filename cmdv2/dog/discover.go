@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,14 @@ var discoverTransports = map[string]string{
 	discovery.KindDoQ: "DoQ",
 	discovery.KindDoH: "DoH",
 }
+
+// The other values +discover= takes: h3 is doh over HTTP/3, at an endpoint
+// whose signal offers h3; list asks the server only, prints what it says
+// about itself, and sends no query.
+const (
+	discoverH3   = "h3"
+	discoverList = "list"
+)
 
 // What +discover chose for the query path: the TLS config for the endpoint,
 // and the client options it needs (the DoH path and Host). Both nil when
@@ -54,6 +63,9 @@ func checkDiscoverOptions(options map[string]string, rrtype uint16) error {
 	}
 	if s := options["urlscheme"]; s != "" {
 		return fmt.Errorf("+discover picks the transport; give @server without a URL scheme, not %s://", s)
+	}
+	if options["h3"] == "true" {
+		return fmt.Errorf("+discover picks the transport; for DoH over HTTP/3 give +discover=h3, not +h3")
 	}
 	if t := options["transport"]; t != "" && t != "Do53" {
 		return fmt.Errorf("+discover picks the transport; give it as +discover=<transport>, not as %s", t)
@@ -90,6 +102,10 @@ func runDiscover(ctx context.Context, options map[string]string, sendQuery bool)
 		Strict:     options["ddrstrict"] == "true",
 		StrictFlag: "+ddrstrict",
 		NoNameHint: "give @server by name",
+		List:       options["discover"] == discoverList,
+	}
+	if cfg.List && sendQuery {
+		return fmt.Errorf("+discover=list sends no query; leave out the name")
 	}
 	// +time= bounds each answer and each verdict handshake alike.
 	if n, err := strconv.Atoi(options["timeout"]); err == nil && n > 0 {
@@ -113,11 +129,12 @@ func runDiscover(ctx context.Context, options map[string]string, sendQuery bool)
 	if !sendQuery {
 		return nil
 	}
-	e, err := chooseEndpoint(res, options["discover"])
+	want := options["discover"]
+	e, err := chooseEndpoint(res, want)
 	if err != nil {
 		return err
 	}
-	return applyEndpoint(options, e)
+	return applyEndpoint(options, e, want == discoverH3)
 }
 
 // printReport writes what discovery found as dig comments: each line of the
@@ -144,11 +161,19 @@ func loadCAFile(path string) (*x509.CertPool, error) {
 
 // chooseEndpoint picks the endpoint the query goes over, among those
 // discovery says may be used: with +discover=<transport> the first of that
-// transport; with bare +discover the encrypted one with the largest share,
+// transport, and with +discover=h3 the first doh endpoint that offers h3; with bare +discover the encrypted one with the largest share,
 // the first of those on a tie, which is the signal's own order; and with no
 // encrypted one, the first, which is udp.
 func chooseEndpoint(res *discovery.Result, want string) (discovery.Endpoint, error) {
 	eps := res.Usable()
+	if want == discoverH3 {
+		for _, e := range eps {
+			if e.Transport == discovery.KindDoH && slices.Contains(e.HTTP, "h3") {
+				return e, nil
+			}
+		}
+		return discovery.Endpoint{}, fmt.Errorf("discovery found no usable doh endpoint that offers h3")
+	}
 	if want != "" && want != "any" {
 		for _, e := range eps {
 			if e.Transport == want {
@@ -182,12 +207,18 @@ func chooseEndpoint(res *discovery.Result, want string) (discovery.Endpoint, err
 // for an encrypted one the TLS name it was found with. A verified endpoint's
 // connection is pinned to the certificate the verdict was made on, so that
 // the verdict holds for the connection the query goes over; any other is not
-// verified, and dog says so, as it does for any unverified server.
-func applyEndpoint(options map[string]string, e discovery.Endpoint) error {
+// verified, and dog says so, as it does for any unverified server. With h3
+// the query goes over HTTP/3, as with +h3.
+func applyEndpoint(options map[string]string, e discovery.Endpoint, h3 bool) error {
 	options["server"] = e.IP.String()
 	options["port"] = strconv.Itoa(e.Port)
 	options["transport"] = discoverTransports[e.Transport]
-	line := ";; query over " + e.Transport + " " + e.Addr()
+	over := e.Transport
+	if h3 {
+		options["h3"] = "true"
+		over += "/h3"
+	}
+	line := ";; query over " + over + " " + e.Addr()
 	if e.Verdict != "" {
 		line += " (" + string(e.Verdict) + ")"
 	}
