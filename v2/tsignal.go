@@ -390,7 +390,10 @@ var signalALPN = []struct{ token, alpn string }{
 //
 // h3 comes from the configuration, as every transport, port and weight in
 // the signal does, not from whether its UDP socket bound: the signal states
-// what the operator offers. A doh-h3 port that fails to bind (or whose
+// what the operator offers. It is the configuration the DoH listeners
+// started with, as the dohpath is (dohListenerConf): a reload that adds or
+// drops h3 changes neither the listeners nor the signal, and a restart
+// changes both. A doh-h3 port that fails to bind (or whose
 // HTTP/3 server stops later) is recorded as a port error, and only Alt-Svc
 // and DDR, which the listener sets up itself, wait for the bind. A client
 // that fails HTTP/3 there falls back to the h2 in the same alpn.
