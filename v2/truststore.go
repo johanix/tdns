@@ -809,10 +809,30 @@ func (kdb *KeyDB) RecordSig0Inception(signer string, keyid uint16, inception uin
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(recordsql, int64(inception), signer, keyid); err != nil {
+	res, err := tx.Exec(recordsql, int64(inception), signer, keyid)
+	if err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("RecordSig0Inception: %s keyid %d: %v", signer, keyid, err)
 	}
-	kdb.dropSig0CacheEntry(tx, fmt.Sprintf("%s::%d", signer, keyid))
+	mapkey := fmt.Sprintf("%s::%d", signer, keyid)
+	if n, _ := res.RowsAffected(); n == 0 {
+		// No row. For a bootstrap UPDATE's own key that is normal: the
+		// ZoneUpdater writes the row, with this inception, when it stores
+		// the key. A key that has no row but is in the cache is one from
+		// the configured key file whose keystore copy could not be written
+		// (LoadSig0ChildKeys keeps the cache entry on purpose). Dropping the
+		// entry would make that key unusable, so the floor is raised in the
+		// cache instead, and the missing row is logged.
+		if sk, ok := kdb.TruststoreSig0Cache.Map.Get(mapkey); ok {
+			if int32(inception-sk.LastInception) > 0 {
+				sk.LastInception = inception
+				kdb.TruststoreSig0Cache.Map.Set(mapkey, sk)
+			}
+			lgSigner.Warn("RecordSig0Inception: the key has no keystore row; its replay floor is kept in memory only until the row is written",
+				"signer", signer, "keyid", keyid, "inception", inception)
+		}
+		return tx.Commit()
+	}
+	kdb.dropSig0CacheEntry(tx, mapkey)
 	return tx.Commit()
 }

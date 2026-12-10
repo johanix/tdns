@@ -124,3 +124,28 @@ func TestAConfiguredKeyKeepsItsReplayFloor(t *testing.T) {
 		t.Errorf("after a reload: %+v (err %v), want last inception %d", sk, err, inc)
 	}
 }
+
+// A configured key whose keystore row could not be written lives in the cache
+// only. Recording an accepted UPDATE's inception for it must keep it usable
+// (and raise its floor in the cache), not drop the only copy.
+func TestRecordingAnInceptionKeepsARowlessConfiguredKey(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	key := testBulkSig0Key(t, "rowless.example.")
+	rr, err := dns.NewRR(key.KeyRR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapkey := fmt.Sprintf("rowless.example.::%d", key.Keyid)
+	kdb.TruststoreSig0Cache.Map.Set(mapkey, Sig0Key{
+		Name: "rowless.example.", Keyid: uint16(key.Keyid), Validated: true, Trusted: true,
+		Source: "file", Key: *rr.(*dns.KEY),
+	})
+	const inc = 1765000400
+	if err := kdb.RecordSig0Inception("rowless.example.", uint16(key.Keyid), inc); err != nil {
+		t.Fatalf("RecordSig0Inception: %v", err)
+	}
+	sk, err := kdb.FindSig0TrustedKey("rowless.example.", uint16(key.Keyid))
+	if err != nil || sk == nil || !sk.Trusted || sk.LastInception != inc {
+		t.Errorf("after recording: %+v (err %v), want the trusted key with last inception %d", sk, err, inc)
+	}
+}
