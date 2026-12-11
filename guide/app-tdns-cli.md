@@ -90,7 +90,13 @@ Nothing is written unless all of these hold:
   gives `config add`'s reason instead, and when an entry reaches the
   file's daemon already by its address, it names that entry. The
   `--name` offered beside `config add` is not the name `config add`
-  gives the entry, so the two commands work in either order;
+  gives the entry, so the two commands work in either order. A daemon
+  config that is a symbolic link to nothing is said to be one, and no
+  `config add` is offered for it;
+- neither the daemon config nor its access file is the CLI config: a
+  `--config D/tdns-auth.yaml` or `--config D/tdns-auth-access.yaml`
+  that is not there yet would have the run write the daemon's file
+  where the CLI config goes. The refusal offers a free `--name`;
 - the ports are free: no daemon config that an entry of the CLI config
   names, and no `tdns-*.yaml` in the directory, uses them. A second MWE
   of a role takes other ports with `--api-port` and `--dns-port`. The
@@ -101,7 +107,12 @@ Nothing is written unless all of these hold:
 - an access file of the stem that is there already, left by another
   daemon, loads as the daemon loads it. It is then kept, and the output
   says which clients it lets in at once (with none, the `config update
-  --cert` that enrols you);
+  --cert` that enrols you). One that is a symbolic link to nothing is
+  refused;
+- no certificate or key of the daemon, zone file of the MWE, or client
+  certificate or key of yours is a symbolic link to nothing: it would
+  pass for no file, and the run fail on it after other files are
+  written;
 - the directory `D`, those of the daemon's certificate and zone files,
   and that of your client certificate when it is still to be made, can
   be made and written: a `HOME` you cannot write in, or a directory on
@@ -121,20 +132,21 @@ A refusal prints the command that passes these checks, and every other
 check of the run, so that it works as printed: with `--name` for a free
 name, and with `--api-port` and `--dns-port` when the ports it would
 take are in use, as they are for a second daemon of a role. A free name
-is one whose files are free too: no entry names its config (also
-through a symbolic link, to the file or a directory above it, whether
-what it points at is there yet or not), and no
-leftover of its stem (half a certificate pair, an access file that does
-not load) is in the way. Of the free names, one with no leftover of its
-stem at all is offered first, and one whose kept access file lets
-clients in never is. It names the same CLI config as the run, with
-`--config` when one was given, and `--dir` as typed. What no other name
-or port would change, such as a client certificate that is not usable,
-a `--dir` that cannot be made or a list written inline, is refused
-first, with no command. When no free name is found, a refused name gets
-no command either, and when no name would change that (the directory
-`D/certs`, or `D/zones` for auth, cannot be made), the refusal says
-why.
+is one whose files are free too: no entry names its config (also through
+a symbolic link, to the file or a directory above it, whether what it
+points at is there yet or not, and in other letter case on a file system
+that ignores case, as macOS does by default), neither its config nor its
+access file is the CLI config, and no leftover of its stem (half a
+certificate pair, an access file that does not load, a link to nothing)
+is in the way. Of the free names, one with no leftover of its stem at
+all is offered first, and one whose kept access file lets clients in
+never is. It names the same CLI config as the run, with `--config` when
+one was given, and `--dir` as typed. What no other name or port would
+change, such as a client certificate that is not usable, a `--dir` that
+cannot be made or a list written inline, is refused first, with no
+command. When no free name is found, a refused name gets no command
+either, and when no name would change that (the directory `D/certs`, or
+`D/zones` for auth, cannot be made), the refusal says why.
 
 The daemon's access file (`D/<stem>-access.yaml`) is written too, with
 your client entry commented out: network access is arranged, but stays
@@ -183,10 +195,11 @@ database and log) and adds no entry. A relative `--dir`, or an empty
 one (the current directory), is written into its files as absolute
 paths too, and so is a relative `config-file:` of an imr instance's
 entry (`imr2 config mwe`), which names its file. A `.mwe` left by an
-earlier run is replaced, and kept when the run fails. Under an instance's command word
-(`signer`, an instance of auth) it is not run: it names the command
-word of the instance's role instead (`tdns-cli auth config mwe`, with
-`--config` when the run had one and `--dir` as typed when given).
+earlier run is replaced, and kept when the run fails. Under an
+instance's command word (`signer`, an instance of auth) it is not run:
+it names the command word of the instance's role instead (`tdns-cli
+auth config mwe`, with `--config` when the run had one and `--dir` as
+typed when given).
 
 ## Commands for a daemon
 
