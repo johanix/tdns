@@ -1,11 +1,12 @@
 /*
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  *
- * `tdns-cli auth config mwe` — generate a Minimal Working Example config for
- * tdns-auth: a single self-contained YAML, a self-signed cert/key pair, and
- * two example primary zones (one signed, one unsigned) with generated zone
- * files, plus a commented-out secondary. Everything is generated so the
- * resulting tree passes `tdns-cli auth config check` and the daemon starts.
+ * The tdns-auth MWE generator (`tdns-cli config mwe --role auth`, and the
+ * per-entry `tdns-cli auth config mwe`): a single self-contained YAML, a
+ * self-signed cert/key pair, and two example primary zones (one signed, one
+ * unsigned) with generated zone files, plus a commented-out secondary.
+ * Everything is generated so the resulting tree passes `tdns-cli auth config
+ * check` and the daemon starts.
  */
 package cli
 
@@ -21,6 +22,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,21 +31,106 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 )
 
-// newConfigMweCmd builds the `config mwe` subcommand for the given role.
-// auth and agent generate different trees — see runConfigMwe /
-// runAgentConfigMwe — because tdns-agent serves no primary zones and never
-// signs, so it has no zone files or dnssec: block to generate.
+// MwePorts are the ports a generated daemon listens on.
+type MwePorts struct {
+	// API is the port of the TCP management API (apiserver.addresses).
+	API int
+	// DNS is the port of the DNS listeners (listeners.addresses).
+	DNS int
+}
+
+// MweFile is one file a generator wrote, or found there and kept.
+type MweFile struct {
+	// What the file is: "config", "certificate", "key", "zone".
+	What string
+	Path string
+	// Kept: the file was there already and was left as it was.
+	Kept bool
+}
+
+// MweGenerator generates the Minimal Working Example of one role's daemon.
+// A tool passes one for each role that has one to NewCliConfigCmd, which
+// then has `config mwe`. A tool that passes none has no `config mwe`.
+type MweGenerator struct {
+	// Role is the role the generator is for, as --role names it. It must
+	// be one of the tool's roles.
+	Role string
+	// Ports are the role's default ports, which --api-port and
+	// --dns-port replace.
+	Ports MwePorts
+	// Generate writes the daemon config at path and its supporting files,
+	// named after the config's stem (MweFilesFor), and returns the files
+	// it wrote or kept, the config first. name is the entry's name as
+	// --name gave it, "" without --name; the config's comments name the
+	// commands with it. Generate checks nothing: config mwe has checked
+	// everything before it is called.
+	Generate func(role, name, path string, ports MwePorts) ([]MweFile, error)
+}
+
+// MweFiles are the supporting files of the daemon config at a path, all
+// named after the config file's stem, so that two MWEs in one directory
+// share no file: with one certificate two daemons would have one pin, and
+// one zone file would be written by two daemons.
+type MweFiles struct {
+	// Stem is the config file's name without ".yaml" (and without the
+	// ".mwe" that the per-entry `config mwe` adds next to an existing
+	// config): tdns-auth-test.
+	Stem string
+	// Dir is the config file's directory.
+	Dir string
+	// CertFile and KeyFile are the daemon's certificate and key, for its
+	// API and its encrypted DNS transports: <dir>/certs/<stem>.crt, .key.
+	CertFile, KeyFile string
+	// ZonesDir holds the daemon's zone files: <dir>/zones/<stem>.
+	ZonesDir string
+	// DBFile and LogFile are <dir>/<stem>.db and <dir>/<stem>.log.
+	DBFile, LogFile string
+}
+
+// MweFilesFor is the supporting files of the daemon config at path.
+func MweFilesFor(path string) MweFiles {
+	dir := filepath.Dir(path)
+	base := strings.TrimSuffix(filepath.Base(path), ".mwe")
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	certs := filepath.Join(dir, "certs")
+	return MweFiles{
+		Stem:     stem,
+		Dir:      dir,
+		CertFile: filepath.Join(certs, stem+".crt"),
+		KeyFile:  filepath.Join(certs, stem+".key"),
+		ZonesDir: filepath.Join(dir, "zones", stem),
+		DBFile:   filepath.Join(dir, stem+".db"),
+		LogFile:  filepath.Join(dir, stem+".log"),
+	}
+}
+
+// mweGeneratedBy is the command line that generates the MWE of role with
+// name ("" for none), as the config's comments name it.
+func mweGeneratedBy(role, name string) string {
+	c := ToolName + " config mwe --role " + role
+	if name != "" {
+		c += " --name " + name
+	}
+	return c
+}
+
+// newConfigMweCmd builds the per-entry `<entry> config mwe` subcommand for
+// the given role. auth and agent generate different trees (see
+// generateAuthMwe and generateAgentMwe) because tdns-agent serves no
+// primary zones and never signs, so it has no zone files or dnssec: block
+// to generate. The top-level `config mwe --role R` (config_mwe_top.go)
+// replaces it.
 func newConfigMweCmd(role string) *cobra.Command {
 	var dir string
 
-	generates := `  - a self-signed cert/key pair under <dir>/certs (for the API server and the
-    encrypted DNS transports)
+	generates := `  - a self-signed cert/key pair, <dir>/certs/tdns-` + role + `.crt and .key (for
+    the API server and the encrypted DNS transports)
   - two example primary zones — one unsigned, one signed — using two different
-    zone templates, with generated zone files under <dir>/zones
+    zone templates, with generated zone files under <dir>/zones/tdns-` + role + `/
   - a commented-out secondary zone using a third template`
 	if role == "agent" {
-		generates = `  - a self-signed cert/key pair under <dir>/certs (for the API server and the
-    encrypted DNS transports)
+		generates = `  - a self-signed cert/key pair, <dir>/certs/tdns-` + role + `.crt and .key (for
+    the API server and the encrypted DNS transports)
   - two secondary zone templates and a commented-out secondary zone
 
 tdns-agent is secondary-only and never signs, so the generated config declares
@@ -64,13 +151,14 @@ clobbered). Also generates, unless already present:
 
 The DNS engine listens on IPv4 and IPv6 localhost; extra listen addresses are
 shown commented out. The generated tree is designed to pass
-` + "`tdns-cli " + role + " config check`" + `.`,
+` + "`" + ToolName + " " + role + " config check`" + `.
+
+"` + ToolName + ` config mwe --role ` + role + `" does this too, and adds the
+entry.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			switch role {
-			case "auth":
+			case "auth", "agent":
 				runConfigMwe(role, dir)
-			case "agent":
-				runAgentConfigMwe(role, dir)
 			default:
 				cliFatalf("config mwe is not implemented for %s", role)
 			}
@@ -80,6 +168,13 @@ shown commented out. The generated tree is designed to pass
 	return c
 }
 
+// AuthMweGenerator is tdns-auth's MWE: one self-contained config, a
+// self-signed certificate, and two example primary zones (one signed, one
+// unsigned) with their zone files, plus a commented-out secondary.
+func AuthMweGenerator() MweGenerator {
+	return MweGenerator{Role: "auth", Ports: MwePorts{API: 8989, DNS: 5354}, Generate: generateAuthMwe}
+}
+
 // mweZone describes one example zone the MWE generates.
 type mweZone struct {
 	name     string
@@ -87,6 +182,62 @@ type mweZone struct {
 	signed   bool
 }
 
+// generateAuthMwe writes tdns-auth's MWE at path, with its supporting
+// files named after the config's stem (MweFilesFor). A certificate pair
+// and zone files that are there already are kept.
+func generateAuthMwe(role, name, path string, ports MwePorts) ([]MweFile, error) {
+	f := MweFilesFor(path)
+	for _, d := range []string{f.Dir, f.ZonesDir, filepath.Dir(f.CertFile)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, fmt.Errorf("could not create directory %s: %w", d, err)
+		}
+	}
+	files := []MweFile{{What: "config", Path: path}}
+	certFiles, err := mweCert(f)
+	if err != nil {
+		return nil, err
+	}
+	files = append(files, certFiles...)
+
+	// Example zones: two primaries (different templates), one secondary
+	// (third template, emitted commented-out below).
+	zones := []mweZone{
+		{name: "signed.example.", template: "signed-primary", signed: true},
+		{name: "unsigned.example.", template: "unsigned-primary", signed: false},
+	}
+	for _, z := range zones {
+		zf := filepath.Join(f.ZonesDir, strings.TrimSuffix(z.name, ".")+".zone")
+		if _, err := os.Stat(zf); err == nil {
+			files = append(files, MweFile{What: "zone", Path: zf, Kept: true})
+			continue
+		}
+		if err := os.WriteFile(zf, []byte(mweZoneFileContent(z.name)), 0o644); err != nil {
+			return nil, fmt.Errorf("could not write zone file %s: %w", zf, err)
+		}
+		files = append(files, MweFile{What: "zone", Path: zf})
+	}
+
+	content := newMweTemplate(role, name, path, ports).render(mweConfigTemplate)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return nil, fmt.Errorf("could not write config %s: %w", path, err)
+	}
+	return files, nil
+}
+
+// mweCert makes the MWE's self-signed certificate and key, f.CertFile and
+// f.KeyFile, or keeps the pair that is there.
+func mweCert(f MweFiles) ([]MweFile, error) {
+	created, err := ensureSelfSignedCert(f.CertFile, f.KeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("could not generate certificate: %w", err)
+	}
+	return []MweFile{{What: "certificate", Path: f.CertFile, Kept: !created},
+		{What: "key", Path: f.KeyFile, Kept: !created}}, nil
+}
+
+// runConfigMwe is the per-entry `<entry> config mwe` of auth and agent:
+// the MWE in dir, at tdns-<role>.yaml, or beside it (.mwe) when that
+// exists.
 func runConfigMwe(role, dir string) {
 	dir = filepath.Clean(dir)
 	cfgPath := filepath.Join(dir, "tdns-"+role+".yaml")
@@ -95,67 +246,29 @@ func runConfigMwe(role, dir string) {
 		fmt.Printf("Config %s already exists; writing MWE to %s instead.\n",
 			filepath.Join(dir, "tdns-"+role+".yaml"), cfgPath)
 	}
-
-	zonesDir := filepath.Join(dir, "zones")
-	certsDir := filepath.Join(dir, "certs")
-	for _, d := range []string{dir, zonesDir, certsDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			cliFatalf("could not create directory %s: %v", d, err)
-		}
+	gen := AuthMweGenerator()
+	if role == "agent" {
+		gen = AgentMweGenerator()
 	}
-
-	// Certificate/key pair (shared by apiserver and the encrypted DNS
-	// transports). Reused if already present.
-	certFile := filepath.Join(certsDir, "localhost.crt")
-	keyFile := filepath.Join(certsDir, "localhost.key")
-	certCreated, err := ensureSelfSignedCert(certFile, keyFile)
+	files, err := gen.Generate(role, "", cfgPath, gen.Ports)
 	if err != nil {
-		cliFatalf("could not generate certificate: %v", err)
+		cliFatalf("%v", err)
 	}
-
-	// Example zones: two primaries (different templates), one secondary
-	// (third template, emitted commented-out below).
-	zones := []mweZone{
-		{name: "signed.example.", template: "signed-primary", signed: true},
-		{name: "unsigned.example.", template: "unsigned-primary", signed: false},
-	}
-	var zoneFilesCreated, zoneFilesKept []string
-	for _, z := range zones {
-		zf := filepath.Join(zonesDir, strings.TrimSuffix(z.name, ".")+".zone")
-		if _, err := os.Stat(zf); err == nil {
-			zoneFilesKept = append(zoneFilesKept, zf)
-			continue
-		}
-		if err := os.WriteFile(zf, []byte(mweZoneFileContent(z.name)), 0o644); err != nil {
-			cliFatalf("could not write zone file %s: %v", zf, err)
-		}
-		zoneFilesCreated = append(zoneFilesCreated, zf)
-	}
-
-	apiPort := "8989"
-	dnsPort := "5354"
-	content := renderMweConfig(role, dir, zonesDir, certFile, keyFile, apiPort, dnsPort)
-	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
-		cliFatalf("could not write config %s: %v", cfgPath, err)
-	}
-
-	// Summary.
-	fmt.Printf("\nWrote MWE config:  %s\n", cfgPath)
-	if certCreated {
-		fmt.Printf("Generated cert:    %s\n", certFile)
-		fmt.Printf("Generated key:     %s\n", keyFile)
-	} else {
-		fmt.Printf("Reused cert/key:   %s , %s\n", certFile, keyFile)
-	}
-	for _, zf := range zoneFilesCreated {
-		fmt.Printf("Generated zone:    %s\n", zf)
-	}
-	for _, zf := range zoneFilesKept {
-		fmt.Printf("Kept zone file:    %s\n", zf)
-	}
-
+	printMweFiles(files)
 	printMweNextSteps(role, role, cfgPath)
 	fmt.Println(commandLines(ToolName+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
+}
+
+// printMweFiles is the per-entry `config mwe`'s summary of what it wrote.
+func printMweFiles(files []MweFile) {
+	fmt.Println()
+	for _, f := range files {
+		verb := "Wrote"
+		if f.Kept {
+			verb = "Kept"
+		}
+		fmt.Printf("%-18s %s\n", verb+" "+f.What+":", f.Path)
+	}
 }
 
 // printMweNextSteps says how to start the MWE daemon of the given type
@@ -177,27 +290,58 @@ func printMweNextSteps(daemonType, name, cfgPath string) {
 // Config rendering
 // ---------------------------------------------------------------------------
 
-func renderMweConfig(role, dir, zonesDir, certFile, keyFile, apiPort, dnsPort string) string {
-	r := strings.NewReplacer(
-		"{{ROLE}}", role,
-		"{{DIR}}", dir,
-		"{{ZONESDIR}}", zonesDir,
-		"{{CERT}}", certFile,
-		"{{KEY}}", keyFile,
-		"{{APIPORT}}", apiPort,
-		"{{DNSPORT}}", dnsPort,
-	)
-	return r.Replace(mweConfigTemplate)
+// mweTemplate is what the MWE templates' {{...}} placeholders stand for.
+type mweTemplate struct {
+	role      string // {{ROLE}}
+	generated string // {{GENERATED}}: the command that generates it
+	check     string // {{CHECK}}: the command that checks it
+	files     MweFiles
+	ports     MwePorts
+}
+
+// newMweTemplate is the placeholders of role's MWE at path, generated
+// with name ("" without --name).
+func newMweTemplate(role, name, path string, ports MwePorts) mweTemplate {
+	entry := name
+	if entry == "" {
+		entry = role
+	}
+	return mweTemplate{
+		role:      role,
+		generated: mweGeneratedBy(role, name),
+		check:     ToolName + " " + entry + " config check --serverconfig <this file>",
+		files:     MweFilesFor(path),
+		ports:     ports,
+	}
+}
+
+// render substitutes the placeholders in tmpl. Placeholders in {{...}}
+// form avoid fmt verb collisions with the %s zone pattern shown in a
+// comment.
+func (t mweTemplate) render(tmpl string) string {
+	return strings.NewReplacer(
+		"{{ROLE}}", t.role,
+		"{{GENERATED}}", t.generated,
+		"{{CHECK}}", t.check,
+		"{{DIR}}", t.files.Dir,
+		"{{ZONESDIR}}", t.files.ZonesDir,
+		"{{CERT}}", t.files.CertFile,
+		"{{KEY}}", t.files.KeyFile,
+		"{{DB}}", t.files.DBFile,
+		"{{LOG}}", t.files.LogFile,
+		"{{APIPORT}}", strconv.Itoa(t.ports.API),
+		"{{DNSPORT}}", strconv.Itoa(t.ports.DNS),
+	).Replace(tmpl)
 }
 
 // mweConfigTemplate is the single-file MWE. Placeholders in {{...}} form are
-// substituted by renderMweConfig (avoids fmt verb collisions with the %s zone
-// pattern shown in a comment below).
+// substituted by mweTemplate.render.
 const mweConfigTemplate = `# Minimal Working Example — tdns-{{ROLE}}
 #
-# Generated by ` + "`tdns-cli {{ROLE}} config mwe`" + `. Self-contained: one file, a
+# Generated by ` + "`{{GENERATED}}`" + `. Self-contained: one file, a
 # self-signed cert, and two example primary zones with generated zone files.
-# Validate it any time with:  tdns-cli {{ROLE}} config check --serverconfig <this file>
+# Validate it any time with:
+#   {{CHECK}}
 
 service:
    name:  TDNS-AUTH
@@ -225,10 +369,10 @@ apiserver:
    keyfile:    {{KEY}}
 
 db:
-   file:  {{DIR}}/tdns-{{ROLE}}.db
+   file:  {{DB}}
 
 log:
-   file:   {{DIR}}/tdns-{{ROLE}}.log
+   file:   {{LOG}}
    level:  info
 
 # One DNSSEC policy, referenced by the signed zone below. ED25519 for both

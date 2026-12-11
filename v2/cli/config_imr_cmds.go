@@ -420,14 +420,18 @@ func newImrConfigMweCmd(role string) *cobra.Command {
 Writes a single self-contained YAML to <dir>/tdns-imr.yaml, or, for an extra
 instance, to the config-file: of its apiservers entry. If that file already
 exists the MWE goes to <file>.mwe instead. A self-signed
-cert/key pair is generated under <dir>/certs unless one is already there. The
+cert/key pair, named after the config file (<dir>/certs/tdns-imr.crt and
+.key), is generated unless one is already there. The
 resolver listens on IPv4 and IPv6 localhost; DNSSEC validation is disabled so it
 resolves out of the box (the config shows, commented, how to turn it into a
-validating resolver). The generated tree passes ` + "`tdns-cli imr config check`" + `.
+validating resolver). The generated tree passes ` + "`" + ToolName + " imr config check`" + `.
 
 An extra instance (` + ToolName + ` imr2 config mwe) needs a config-file: on its entry,
 or --dir: without either the only name there is to write is the canonical
-resolver's tdns-imr.yaml.`,
+resolver's tdns-imr.yaml.
+
+"` + ToolName + ` config mwe --role imr [--name N]" does this too, and adds
+the entry.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfgPath, err := imrMwePath(role, dir, cmd.Flags().Changed("dir"))
 			if err != nil {
@@ -466,46 +470,55 @@ func imrMwePath(role, dir string, dirGiven bool) (string, error) {
 	return filepath.Join(filepath.Clean(dir), "tdns-imr.yaml"), nil
 }
 
+// ImrMweGenerator is tdns-imr's MWE: one self-contained config and a
+// self-signed certificate. The resolver listens on IPv4 and IPv6 localhost,
+// and DNSSEC validation is not enforced, so it resolves out of the box.
+func ImrMweGenerator() MweGenerator {
+	return MweGenerator{Role: "imr", Ports: MwePorts{API: 8080, DNS: 5353}, Generate: generateImrMwe}
+}
+
+// generateImrMwe writes tdns-imr's MWE at path, with its certificate pair
+// named after the config's stem (MweFilesFor), kept when it is there.
+func generateImrMwe(role, name, path string, ports MwePorts) ([]MweFile, error) {
+	f := MweFilesFor(path)
+	for _, d := range []string{f.Dir, filepath.Dir(f.CertFile)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, fmt.Errorf("could not create directory %s: %w", d, err)
+		}
+	}
+	certFiles, err := mweCert(f)
+	if err != nil {
+		return nil, err
+	}
+	content := newMweTemplate(role, name, path, ports).render(imrMweConfigTemplate)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return nil, fmt.Errorf("could not write config %s: %w", path, err)
+	}
+	return append([]MweFile{{What: "config", Path: path}}, certFiles...), nil
+}
+
+// runImrConfigMwe is the per-entry `<entry> config mwe` of an imr entry
+// (role): the MWE at cfgPath, or beside it (.mwe) when that exists.
 func runImrConfigMwe(role, cfgPath string) {
-	dir := filepath.Dir(cfgPath)
 	existing := ""
 	if _, err := os.Stat(cfgPath); err == nil {
 		existing = cfgPath
 		cfgPath += ".mwe"
 		fmt.Printf("Config %s already exists; writing MWE to %s instead.\n", existing, cfgPath)
 	}
-
-	certsDir := filepath.Join(dir, "certs")
-	for _, d := range []string{dir, certsDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			cliFatalf("could not create directory %s: %v", d, err)
-		}
+	gen := ImrMweGenerator()
+	name := ""
+	if role != "imr" {
+		name = role
 	}
-
-	certFile := filepath.Join(certsDir, "localhost.crt")
-	keyFile := filepath.Join(certsDir, "localhost.key")
-	certCreated, err := ensureSelfSignedCert(certFile, keyFile)
+	files, err := gen.Generate("imr", name, cfgPath, gen.Ports)
 	if err != nil {
-		cliFatalf("could not generate certificate: %v", err)
+		cliFatalf("%v", err)
 	}
-
-	apiPort := "8080"
-	dnsPort := "5353"
-	content := renderImrMweConfig(dir, certFile, keyFile, apiPort, dnsPort)
-	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
-		cliFatalf("could not write config %s: %v", cfgPath, err)
-	}
-
-	fmt.Printf("\nWrote MWE config:  %s\n", cfgPath)
-	if certCreated {
-		fmt.Printf("Generated cert:    %s\n", certFile)
-		fmt.Printf("Generated key:     %s\n", keyFile)
-	} else {
-		fmt.Printf("Reused cert/key:   %s , %s\n", certFile, keyFile)
-	}
+	printMweFiles(files)
 
 	if role != "imr" {
-		fmt.Printf("\nThe MWE uses API port %s and DNS port %s. A second resolver on the same\nhost needs ports of its own: change them before starting it.\n", apiPort, dnsPort)
+		fmt.Printf("\nThe MWE uses API port %d and DNS port %d. A second resolver on the same\nhost needs ports of its own: change them before starting it.\n", gen.Ports.API, gen.Ports.DNS)
 	}
 	if existing != "" {
 		fmt.Printf("\n%s is left as it was. If you move the MWE over it, use that path instead.\n", existing)
@@ -516,22 +529,11 @@ func runImrConfigMwe(role, cfgPath string) {
 	fmt.Println(commandLines(ToolName+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
-func renderImrMweConfig(dir, certFile, keyFile, apiPort, dnsPort string) string {
-	r := strings.NewReplacer(
-		"{{DIR}}", dir,
-		"{{CERT}}", certFile,
-		"{{KEY}}", keyFile,
-		"{{APIPORT}}", apiPort,
-		"{{DNSPORT}}", dnsPort,
-	)
-	return r.Replace(imrMweConfigTemplate)
-}
-
 const imrMweConfigTemplate = `# Minimal Working Example — tdns-imr
 #
-# Generated by ` + "`tdns-cli imr config mwe`" + `. Self-contained: one file plus a
+# Generated by ` + "`{{GENERATED}}`" + `. Self-contained: one file plus a
 # self-signed cert. Validate it any time with:
-#   tdns-cli imr config check --serverconfig <this file>
+#   {{CHECK}}
 
 listeners:
    # Listen on IPv4 and IPv6 localhost. Port {{DNSPORT}} is used so the resolver
@@ -572,6 +574,6 @@ apiserver:
    keyfile:    {{KEY}}
 
 log:
-   file:   {{DIR}}/tdns-imr.log
+   file:   {{LOG}}
    level:  info
 `
