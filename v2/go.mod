@@ -58,9 +58,7 @@ require (
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 )
 
-// Pinned at johanix/dns commit 868eeca2 (v1.1.72-johanix.6 plus SIG(0)
-// SignResponse/VerifyResponse), by pseudo-version until it is tagged
-// v1.1.72-johanix.7. The fork provides the pluggable
+// Pinned at johanix/dns v1.1.72-johanix.7. The fork provides the pluggable
 // Algorithm interface and the registered oots SvcParamKey (12) /
 // dns.SVCBOots. The algorithms it does not implement are registered
 // through that interface: ED448 and ML-DSA-44 by v2/algorithms in every
@@ -79,11 +77,11 @@ require (
 // in zone text), so a node that re-packs
 // a _dns SVCB serves the bytes it was signed as; ignoring other tokens and
 // clamping weights are svcbOotsToRawMap's job (tdns #1043, section 8).
-// 868eeca2 over .6: (*SIG).SignResponse and (*SIG).VerifyResponse sign
+// .7 over .6: (*SIG).SignResponse and (*SIG).VerifyResponse sign
 // and verify a SIG(0) response over the request as well (RFC 2931
 // §3.1), which the UPDATE Receiver's response signatures need
 // (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Mutual
 // Authentication").
 // Every module that requires miekg/dns carries this same replace, which
 // TestEveryLiveModuleUsesTheDNSFork (v2) checks.
-replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6.0.20261210064518-868eeca28b64
+replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.7

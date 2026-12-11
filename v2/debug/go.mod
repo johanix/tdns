@@ -11,7 +11,7 @@ replace (
 	github.com/johanix/tdns/v2/imr => ../imr
 )
 
-replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6.0.20261210064518-868eeca28b64
+replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.7
 
 require (
 	github.com/johanix/tdns/v2 v2.0.0-00010101000000-000000000000
