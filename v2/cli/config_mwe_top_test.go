@@ -437,9 +437,9 @@ func uncommentClient(s string) string {
 }
 
 // The access file loads as the daemon loads it, with no client, and with
-// the operator's entry uncommented it has that one client: named as config
-// add names the operator, with the pin of the client certificate, made
-// when there was none.
+// the operator's entry uncommented it has that one client: named
+// operator (Johan's ruling on Q6), with the pin of the client
+// certificate, made when there was none.
 func TestConfigMweAccessFile(t *testing.T) {
 	f := newMweFixture(t)
 	r := f.run(t, "auth", "", nil)
@@ -1167,5 +1167,188 @@ func TestEnsureSelfSignedCertExclusive(t *testing.T) {
 	}
 	if _, err := os.Lstat(key2); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the key stays: %v", err)
+	}
+}
+
+// A CLI config whose apiservers: list is in cli.localconfig, or in an
+// include: file: the entry goes into that file, found before anything is
+// written, and the config add printed when it cannot be added names it
+// with --file. A list the entry cannot go into is refused before
+// anything is written.
+func TestConfigMweListInAnotherFile(t *testing.T) {
+	client := func(f *mweFixture) string {
+		return "client:\n   cert: " + f.certPath + "\n   key: " + f.keyPath + "\n"
+	}
+	other := "apiservers:\n   - name:  other\n     baseurl:  https://192.0.2.1:8000/api/v1\n"
+	for _, tc := range []struct {
+		what string
+		set  func(f *mweFixture) string // writes the CLI config; the file that holds the list
+	}{
+		{"cli.localconfig", func(f *mweFixture) string {
+			local := filepath.Join(f.base, "local.yaml")
+			writeFile(t, f.cli, client(f)+"cli:\n   localconfig: "+local+"\napiservers:\n")
+			writeFile(t, local, other)
+			return local
+		}},
+		{"include", func(f *mweFixture) string {
+			inc := filepath.Join(f.base, "servers.yaml")
+			writeFile(t, f.cli, client(f)+"include:\n   - servers.yaml\n")
+			writeFile(t, inc, other)
+			return inc
+		}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			f := newMweFixture(t)
+			list := tc.set(f)
+			cliBefore, _ := os.ReadFile(f.cli)
+			r := f.run(t, "agent", "", nil)
+			if r.Added == nil || r.Added.File != list {
+				t.Fatalf("added %+v; want the entry in %s", r.Added, list)
+			}
+			if got := mustEntries(t, f.cli); len(got) != 2 || got[1].Name != "agent" {
+				t.Errorf("entries %+v", got)
+			}
+			if after, _ := os.ReadFile(f.cli); string(after) != string(cliBefore) {
+				t.Errorf("the CLI config itself was edited:\n%s", after)
+			}
+
+			// With the lock held, the command printed names the file.
+			unlock, err := lockCliConfigs(context.Background(), f.cli)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			r, err = RunConfigMwe(f.opts("auth", "", func(o *mweOptions) { o.Ctx = ctx }))
+			unlock()
+			if err != nil || r.AddErr == nil {
+				t.Fatalf("%+v, %v; want the add to fail", r, err)
+			}
+			want := cliFor(f.cli) + " config add --name auth --file " + list + " " + r.Path
+			if r.AddCmd != want {
+				t.Errorf("printed %q, want %q", r.AddCmd, want)
+			}
+			// It works as printed.
+			res, err := AddDaemonConfig(AddOptions{CliConfig: f.cli, DaemonConfig: r.Path, Name: "auth", TargetFile: list})
+			if err != nil || res.Entry.Name != "auth" {
+				t.Errorf("%s: %+v, %v", want, res, err)
+			}
+		})
+	}
+
+	// The list is inline in cli.localconfig: no file takes the entry.
+	f := newMweFixture(t)
+	local := filepath.Join(f.base, "local.yaml")
+	writeFile(t, f.cli, client(f)+"cli:\n   localconfig: "+local+"\n")
+	writeFile(t, local, "apiservers: []\n")
+	before := f.snapshot(t)
+	_, err := RunConfigMwe(f.opts("agent", "", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), local+": apiservers: is written inline (flow style)") ||
+		!strings.Contains(flat(err.Error()), "nothing was written") {
+		t.Fatalf("got %v; want the refusal, nothing written", err)
+	}
+	if !reflect.DeepEqual(before, f.snapshot(t)) {
+		t.Error("the refused run changed files")
+	}
+}
+
+// A --name whose MWE exists, as when one command is run twice, is refused
+// with the command that takes a free --name (Johan's ruling on Q1).
+func TestConfigMweNameFileExistsOffersFreeName(t *testing.T) {
+	f := newMweFixture(t)
+	f.run(t, "auth", "auth2", nil)
+	_, err := RunConfigMwe(f.opts("auth", "auth2", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), "tdns-auth-auth2.yaml exists") {
+		t.Fatalf("got %v; want the file's refusal", err)
+	}
+	if r := f.runOffered(t, err); r.Name != "auth3" {
+		t.Errorf("the offer took %q, want auth3", r.Name)
+	}
+}
+
+// A database of the stem that is there already is noted: the daemon
+// starts with what it holds.
+func TestConfigMweNotesLeftoverDatabase(t *testing.T) {
+	f := newMweFixture(t)
+	os.MkdirAll(f.dir, 0o755)
+	db := filepath.Join(f.dir, "tdns-agent.db")
+	writeFile(t, db, "old")
+	r := f.run(t, "agent", "", nil)
+	if len(r.Notes) != 1 || !strings.Contains(r.Notes[0], "the database "+db+" was there already") {
+		t.Errorf("notes %q", r.Notes)
+	}
+	if r = f.run(t, "imr", "", nil); len(r.Notes) != 0 {
+		t.Errorf("imr names no database: notes %q", r.Notes)
+	}
+}
+
+// A directory that can be stat'ed but not listed is not counted as looked
+// in for the ports.
+func TestMweUsedPortsUnlistableDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root lists every directory")
+	}
+	f := newMweFixture(t)
+	d := filepath.Join(f.base, "closed")
+	os.MkdirAll(d, 0o755)
+	if err := os.Chmod(d, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(d, 0o755) })
+	if _, _, scanned := mweUsedPorts(f.opts("auth", "", nil), nil, []string{d, f.base}); !reflect.DeepEqual(scanned, []string{f.base}) {
+		t.Errorf("scanned %q, want only %s", scanned, f.base)
+	}
+}
+
+// The per-entry config mwe puts back the earlier .mwe when its generator
+// fails, and replaces it when it does not.
+func TestPerEntryMweKeepsOldMweOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tdns-auth.yaml.mwe")
+	writeFile(t, path, "earlier")
+	restore, drop, err := setAsideOldMwe(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("not set aside: %v", err)
+	}
+	restore()
+	drop()
+	if b, _ := os.ReadFile(path); string(b) != "earlier" {
+		t.Errorf("restored %q", b)
+	}
+	restore, drop, _ = setAsideOldMwe(path)
+	writeFile(t, path, "new")
+	drop()
+	restore = nil
+	if b, _ := os.ReadFile(path); string(b) != "new" {
+		t.Errorf("after drop %q", b)
+	}
+	if _, err := os.Lstat(path + ".old"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the earlier one stays: %v", err)
+	}
+	if r, d, err := setAsideOldMwe(filepath.Join(dir, "none.mwe")); err != nil || r == nil || d == nil {
+		t.Errorf("none there: %v", err)
+	}
+}
+
+// On an instance's tree, the per-entry config mwe's help names the
+// flavour's daemon, and the command is refused with the one to use.
+func TestPerEntryMweHelpOnInstanceTree(t *testing.T) {
+	withCleanRoleRegistry(t)
+	withMweTopRoles(t)
+	c, _, err := NewAuthTree("signer", "signer").Find([]string{"config", "mwe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := flat(c.Long)
+	if strings.Contains(l, "tdns-signer") || !strings.Contains(l, "<dir>/tdns-auth.yaml") ||
+		!strings.Contains(l, `signer is an instance of auth: config mwe is not run under it. Use "`+ToolName+` auth config mwe".`) {
+		t.Errorf("help:\n%s", c.Long)
+	}
+	c, _, _ = NewAgentTree("frob", "frob").Find([]string{"config", "mwe"})
+	if l := flat(c.Long); strings.Contains(l, "primary zones") || !strings.Contains(l, "tdns-agent is secondary-only") {
+		t.Errorf("agent instance help:\n%s", c.Long)
 	}
 }

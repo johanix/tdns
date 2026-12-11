@@ -85,6 +85,9 @@ type MweGenerator struct {
 	// Zones: Generate writes zone files in the stem's zone directory
 	// (MweFiles.ZonesDir), which config mwe then checks can be made.
 	Zones bool
+	// DB: the config names a database, the stem's (MweFiles.DBFile), which
+	// config mwe notes when one is there already.
+	DB bool
 	// Generate writes the daemon config at p.Path and its supporting
 	// files, named after the config's stem (MweFilesFor), and returns the
 	// files it wrote or kept, the config first. The config is created
@@ -151,13 +154,16 @@ func mweCommand(tool, role, name string) string {
 func newConfigMweCmd(role, flavour string) *cobra.Command {
 	var dir string
 
-	generates := `  - a self-signed cert/key pair, <dir>/certs/tdns-` + role + `.crt and .key (for
+	// The help names flavour's daemon: an instance (signer, of auth) has
+	// no daemon of its own name, and its config mwe is not run.
+	daemon := "tdns-" + flavour
+	generates := `  - a self-signed cert/key pair, <dir>/certs/` + daemon + `.crt and .key (for
     the API server and the encrypted DNS transports)
   - two example primary zones — one unsigned, one signed — using two different
-    zone templates, with generated zone files under <dir>/zones/tdns-` + role + `/
+    zone templates, with generated zone files under <dir>/zones/` + daemon + `/
   - a commented-out secondary zone using a third template`
-	if role == "agent" {
-		generates = `  - a self-signed cert/key pair, <dir>/certs/tdns-` + role + `.crt and .key (for
+	if flavour == "agent" {
+		generates = `  - a self-signed cert/key pair, <dir>/certs/` + daemon + `.crt and .key (for
     the API server and the encrypted DNS transports)
   - two secondary zone templates and a commented-out secondary zone
 
@@ -165,24 +171,31 @@ tdns-agent is secondary-only and never signs, so the generated config declares
 no zones and no dnssec: block; the agent starts clean and you add secondaries
 by uncommenting the example.`
 	}
+	instance := role != flavour && (flavour == "auth" || flavour == "agent")
+	ownTree := ToolName + " " + roleEntryName(flavour) + " config mwe"
 
-	long := `Generate a Minimal Working Example configuration for tdns-` + role + `.
+	long := `Generate a Minimal Working Example configuration for ` + daemon + `.
 
-Writes a single self-contained YAML to <dir>/tdns-` + role + `.yaml (or, if that
-file already exists, to <dir>/tdns-` + role + `.yaml.mwe so nothing is
+Writes a single self-contained YAML to <dir>/` + daemon + `.yaml (or, if that
+file already exists, to <dir>/` + daemon + `.yaml.mwe so nothing is
 clobbered). Also generates, unless already present:
 
 ` + generates + `
 
 The DNS engine listens on IPv4 and IPv6 localhost; extra listen addresses are
 shown commented out. The generated tree is designed to pass
-` + "`" + ToolName + " " + role + " config check`" + `.`
+` + "`" + ToolName + " " + roleEntryName(flavour) + " config check`" + `.`
+	if instance {
+		long += "\n\n" + textAfter("", fmt.Sprintf("%s is an instance of %s: config mwe is not run under it. Use %q.", role, flavour, ownTree))
+	}
 	c := &cobra.Command{
 		Use:   "mwe",
-		Short: "Generate a minimal working example config (+ certs, zones) for tdns-" + role,
+		Short: "Generate a minimal working example config (+ certs, zones) for " + daemon,
 		Run: func(cmd *cobra.Command, args []string) {
-			switch role {
-			case "auth", "agent":
+			switch {
+			case instance:
+				cliFatalf("%s is an instance of %s: config mwe is not run under it; use %q", role, flavour, ownTree)
+			case role == "auth" || role == "agent":
 				runConfigMwe(role, dir, mweTreeCommand(cmd, dir))
 			default:
 				cliFatalf("config mwe is not implemented for %s", role)
@@ -220,7 +233,7 @@ func mweTopNote(flavour string) string {
 // self-signed certificate, and two example primary zones (one signed, one
 // unsigned) with their zone files, plus a commented-out secondary.
 func AuthMweGenerator() MweGenerator {
-	return MweGenerator{Role: "auth", Ports: MwePorts{API: 8989, DNS: 5354}, Zones: true, Generate: generateAuthMwe}
+	return MweGenerator{Role: "auth", Ports: MwePorts{API: 8989, DNS: 5354}, Zones: true, DB: true, Generate: generateAuthMwe}
 }
 
 // mweZone describes one example zone the MWE generates.
@@ -299,11 +312,12 @@ func mweCert(f MweFiles) ([]MweFile, error) {
 func runConfigMwe(role, dir, ran string) {
 	dir = filepath.Clean(dir)
 	cfgPath := filepath.Join(dir, "tdns-"+role+".yaml")
+	restore, drop := func() {}, func() {}
 	if _, err := os.Stat(cfgPath); err == nil {
 		cfgPath += ".mwe"
 		fmt.Printf("Config %s already exists; writing MWE to %s instead.\n",
 			filepath.Join(dir, "tdns-"+role+".yaml"), cfgPath)
-		if err := removeOldMwe(cfgPath); err != nil {
+		if restore, drop, err = setAsideOldMwe(cfgPath); err != nil {
 			cliFatalf("%v", err)
 		}
 	}
@@ -314,21 +328,29 @@ func runConfigMwe(role, dir, ran string) {
 	files, err := gen.Generate(MweParams{Role: role, Path: cfgPath, Ports: gen.Ports,
 		CliConfig: thisRunCliConfig(), Command: ran})
 	if err != nil {
+		restore()
 		cliFatalf("%v", err)
 	}
+	drop()
 	printMweFiles(files)
 	printMweNextSteps(role, role, cfgPath)
 	fmt.Println(commandLines(cliForThisRun()+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
-// removeOldMwe removes the .mwe that an earlier per-entry config mwe left
-// at path, which this one replaces: the generators create the config
-// exclusively.
-func removeOldMwe(path string) error {
-	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("could not replace the earlier MWE %s: %w", path, err)
+// setAsideOldMwe moves aside (to <path>.old) the .mwe that an earlier
+// per-entry config mwe left at path, which this one replaces: the
+// generators create the config exclusively. restore puts it back, for a
+// run whose generator failed; drop removes it once the new one is
+// written. With none at path, both do nothing.
+func setAsideOldMwe(path string) (restore, drop func(), err error) {
+	old := path + ".old"
+	nothing := func() {}
+	if err := os.Rename(path, old); errors.Is(err, fs.ErrNotExist) {
+		return nothing, nothing, nil
+	} else if err != nil {
+		return nil, nil, fmt.Errorf("could not replace the earlier MWE %s: %w", path, err)
 	}
-	return nil
+	return func() { os.Rename(old, path) }, func() { os.Remove(old) }, nil
 }
 
 // printMweFiles is the per-entry `config mwe`'s summary of what it wrote.

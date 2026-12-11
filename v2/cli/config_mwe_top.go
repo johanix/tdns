@@ -203,12 +203,13 @@ end in -access or cli (its file would read as an access file or a CLI
 config); the daemon config does not exist yet; an access file of its
 stem that is there loads as one; <dir>, the directories of the daemon's
 certificate and zones, and that of your client certificate can be made;
-the CLI config's directory exists and its apiservers: list is not
-written inline (flow style), which config add does not edit; and no
-daemon config of the CLI config, or in <dir>, uses the ports. A CLI
-config you may not read is replaced, for the ports, by the daemon
-configs in its directory and in /etc/tdns. A refusal prints the command
-that works: a free name, and free ports.
+the CLI config's directory exists, the CLI config is not a symbolic
+link to nothing, and the entry can be added to the file that holds its
+apiservers: list (not one written inline, in flow style); and no daemon
+config of the CLI config, or in <dir>, uses the ports. A CLI config you
+may not read is replaced, for the ports, by the daemon configs in its
+directory and in /etc/tdns. A refusal prints the command that works: a
+free name, and free ports.
 
 The daemon's access file is written with your client entry commented
 out, named operator and with the pin of your client certificate, which
@@ -216,10 +217,11 @@ is made if you have none: network access is arranged, but off until you
 enrol. An access file that is there already is kept, and the output
 says what clients it lets in.
 
-The entry is added as "config add --name" adds it. When the CLI config
-cannot be written (as a user other than root, say, or while another
-edit holds its lock), the files stay and the config add command that
-completes the setup is printed.
+The entry is added as "config add --name" adds it, to the CLI config,
+or to the include: file or cli.localconfig that holds its list. When
+the CLI config cannot be written (as a user other than root, say, or
+while another edit holds its lock), the files stay and the config add
+command that completes the setup is printed.
 
 Default ports (--api-port and --dns-port choose others):
    role       API    DNS
@@ -378,9 +380,22 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	if err := mweCheckPorts(o, g, ports, used); err != nil {
 		return nil, err
 	}
+	// The file the entry goes into: the CLI config, or the include: file
+	// or cli.localconfig that holds its list. One this user may not read
+	// is root's to add to.
+	target := o.CliConfig
+	if !unreadable {
+		entry, err := mweEntry(o, o.Name, path, existing)
+		if err != nil {
+			return nil, err
+		}
+		if target, err = mweAddTarget(o.CliConfig, entry, existing); err != nil {
+			return nil, err
+		}
+	}
 	f := MweFilesFor(path)
 	if err := checkPair(f.CertFile, f.KeyFile, "the daemon's certificate"); err != nil {
-		return nil, err
+		return nil, errors.New(textAfter("Error: ", err.Error()+"."))
 	}
 	var cc CliClientConf
 	if !unreadable {
@@ -392,7 +407,7 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	}
 	certPath, keyPath := clientCertPaths(cc)
 	if err := checkClientPair(certPath, keyPath); err != nil {
-		return nil, fmt.Errorf("%v; nothing was written", err)
+		return nil, errors.New(textAfter("Error: ", fmt.Sprintf("%v; nothing was written.", err)))
 	}
 	// The directories the files go to can be made: a bad HOME (that of
 	// the client certificate) or --dir is refused before anything is
@@ -411,7 +426,7 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	}
 	for _, d := range dirs {
 		if err := checkDirCreatable(d.dir, d.what); err != nil {
-			return nil, fmt.Errorf("%v; nothing was written", err)
+			return nil, errors.New(textAfter("Error: ", fmt.Sprintf("%v; nothing was written.", err)))
 		}
 	}
 	if r.AccessKept, err = mweCheckAccess(r.Access, path); err != nil {
@@ -420,9 +435,23 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	if r.AccessKept {
 		r.Notes = append(r.Notes, mweKeptAccessNote(r.Access, o.CliConfig, r.Name))
 	}
+	// A database of the stem, left by an earlier daemon, is the new one's:
+	// it starts with the zones and keys the database holds.
+	if g.DB {
+		if _, err := os.Lstat(f.DBFile); err == nil {
+			r.Notes = append(r.Notes, fmt.Sprintf("the database %s was there already, from an earlier daemon of the same stem, and is kept: the daemon starts with the zones and keys it holds. Remove it before you start the daemon for a clean start.", f.DBFile))
+		}
+	}
 
 	// Written from here on.
-	r.AddCmd = cliFor(o.CliConfig) + " config add --name " + shellQuote(r.Name) + " " + shellQuote(path)
+	add := AddOptions{Ctx: o.Ctx, CliConfig: o.CliConfig, DaemonConfig: path, Name: o.Name, Role: o.Role,
+		CommandWordTaken: o.CommandWordTaken, CommandExists: o.CommandExists}
+	r.AddCmd = cliFor(o.CliConfig) + " config add --name " + shellQuote(r.Name)
+	if resolvedPath(target) != resolvedPath(o.CliConfig) {
+		add.TargetFile = target
+		r.AddCmd += " --file " + shellQuote(target)
+	}
+	r.AddCmd += " " + shellQuote(path)
 	p := MweParams{Role: o.Role, Name: o.Name, Path: path, Ports: ports, CliConfig: o.CliConfig,
 		Command: mweOfferCommand(o, g, o.Name, ports, nil)}
 	if r.Files, err = g.Generate(p); err != nil {
@@ -446,8 +475,6 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 		}
 	}
 
-	add := AddOptions{Ctx: o.Ctx, CliConfig: o.CliConfig, DaemonConfig: path, Name: o.Name, Role: o.Role,
-		CommandWordTaken: o.CommandWordTaken, CommandExists: o.CommandExists}
 	if unreadable {
 		r.AddErr = fmt.Errorf("cannot read the CLI config %s: %w", o.CliConfig, pathCause(cliReadErr))
 	} else if r.Added, r.AddErr = AddDaemonConfig(add); r.AddErr != nil {
@@ -462,10 +489,10 @@ var mweGeteuid = os.Geteuid
 
 // mweCheckAddable refuses, before anything is written, a CLI config cfg
 // that config add would refuse to add the MWE's entry to for a cause that
-// root has too: a symbolic link to nothing, a directory that does not
-// exist (its lock file goes beside it), and an apiservers: list written
-// inline (flow style), which config add does not edit. One this user may
-// not read is root's to add to, and not looked into.
+// root has too: a symbolic link to nothing, and a directory that does not
+// exist (its lock file goes beside it). Whether the entry can go into the
+// file that holds the apiservers: list is mweAddTarget's to say, once the
+// entry's name is known.
 func mweCheckAddable(cfg string) error {
 	if err := danglingSymlink(cfg); err != nil {
 		return fmt.Errorf("the CLI config %v; nothing was written", err)
@@ -476,16 +503,86 @@ func mweCheckAddable(cfg string) error {
 			"the directory of the CLI config %s, %s, does not exist, so the entry could not be added to it. Make the directory, or choose another --config; nothing was written.",
 			cfg, d)))
 	}
-	src, err := os.ReadFile(cfg)
-	if err != nil {
-		return nil // not there yet (config add creates it), or root's to read
-	}
-	if _, err := findApiserversKey(strings.Split(string(src), "\n")); errors.Is(err, errFlowApiservers) {
-		return errors.New(textAfter("Error: ", fmt.Sprintf(
-			"%s: %v, so the entry could not be added to it. Make the list block style (one \"- name:\" item per entry), then run this again; nothing was written.",
-			cfg, err)))
-	}
 	return nil
+}
+
+// mweAddTarget is the file config add is to add the entry to, found before
+// anything is written by adding entry there without writing (as renderAdd
+// does: the edited file laid over the real one, and the CLI config loaded
+// as the CLI loads it): the CLI config, or the file that holds the
+// effective apiservers: list when that is an include: file or
+// cli.localconfig (config add's --file). A CLI config that is not there
+// yet is config add's to create. One the entry goes into none of is
+// refused: a list written inline (flow style), which config add does not
+// edit, or one that would not load as its old entries plus the new one.
+func mweAddTarget(cfg string, entry ApiDetails, existing []ApiDetails) (string, error) {
+	if _, err := os.Stat(cfg); err != nil {
+		return cfg, nil // not there yet (config add creates it), or root's to read
+	}
+	want := append(append([]ApiDetails(nil), existing...), entry)
+	files := mweListFiles(cfg)
+	flow := "" // the file whose list is inline
+	for _, target := range files {
+		src, err := os.ReadFile(target)
+		if err != nil {
+			continue
+		}
+		out, _, err := spliceApiserver(src, entry)
+		if errors.Is(err, errFlowApiservers) && flow == "" {
+			flow = target
+		}
+		if err == nil && loadsAs(cfg, target, out, want) == nil {
+			return target, nil
+		}
+	}
+	if flow != "" {
+		return "", errors.New(textAfter("Error: ", fmt.Sprintf(
+			"%s: %v, so the entry could not be added to it. Make the list block style (one \"- name:\" item per entry), then run this again; nothing was written.",
+			flow, errFlowApiservers)))
+	}
+	return "", errors.New(textAfter("Error: ", fmt.Sprintf(
+		"the entry could not be added to the CLI config %s: with it in %s, the CLI config would not load as its entries plus the new one. Fix the CLI config, then run this again; nothing was written.",
+		cfg, orList(files))))
+}
+
+// mweListFiles are the files of the CLI config cfg that may hold its
+// apiservers: list, in the order mweAddTarget tries them: cfg, its
+// include: files, and cli.localconfig, each when it is there.
+func mweListFiles(cfg string) []string {
+	files := []string{cfg}
+	have := func(p string) bool {
+		if p == "" || slices.ContainsFunc(files, func(f string) bool { return resolvedPath(f) == resolvedPath(p) }) {
+			return false
+		}
+		fi, err := os.Stat(p)
+		return err == nil && fi.Mode().IsRegular()
+	}
+	v := viper.New()
+	v.SetConfigFile(cfg)
+	if v.ReadInConfig() == nil {
+		incs, _ := v.Get("include").([]interface{})
+		for _, inc := range incs {
+			var p string
+			switch e := inc.(type) {
+			case string:
+				p = e
+			case map[string]interface{}:
+				p, _ = e["file"].(string)
+			}
+			if p != "" && !filepath.IsAbs(p) {
+				p = filepath.Join(filepath.Dir(cfg), p)
+			}
+			if have(p) {
+				files = append(files, filepath.Clean(p))
+			}
+		}
+	}
+	if lv, _, err := loadCliViper(cfg, nil); err == nil {
+		if local := lv.GetString("cli.localconfig"); have(local) {
+			files = append(files, local)
+		}
+	}
+	return files
 }
 
 // mweCheckRole is the generator for o.Role: the role is one of the tool's,
@@ -551,13 +648,21 @@ func mwePortsOf(o mweOptions, g *MweGenerator) (MwePorts, error) {
 // ("" for none), by the rules config add applies to existing
 // (chooseEntryName), or the refusal.
 func mweNameCheck(o mweOptions, name, path string, existing []ApiDetails) (string, error) {
-	var entry ApiDetails
+	entry, err := mweEntry(o, name, path, existing)
+	return entry.Name, err
+}
+
+// mweEntry is the entry config add adds for the MWE at path, whose daemon
+// is stopped (config-file: only), with --name name ("" for none), or
+// config add's refusal of the name.
+func mweEntry(o mweOptions, name, path string, existing []ApiDetails) (ApiDetails, error) {
+	entry := ApiDetails{ConfigFile: path}
 	add := AddOptions{CliConfig: o.CliConfig, DaemonConfig: path, Name: name, Role: o.Role,
 		CommandWordTaken: o.CommandWordTaken, CommandExists: o.CommandExists}
 	if err := chooseEntryName(&entry, &AddResult{}, o.Role, existing, add); err != nil {
-		return "", err
+		return ApiDetails{}, err
 	}
-	return entry.Name, nil
+	return entry, nil
 }
 
 // mweEntryName is the entry's name: --name, else the role. A name that is
@@ -688,7 +793,11 @@ func mweDirFlag(o mweOptions) string {
 func mweExistsRefusal(o mweOptions, g *MweGenerator, path string, ports MwePorts, existing []ApiDetails, used map[int]portUser, unreadable bool) error {
 	msg := fmt.Sprintf("%s exists. config mwe does not write over a daemon config, nor an MWE beside it.", path)
 	if o.Name != "" {
-		return errors.New(textAfter("Error: ", msg+" Choose another --name or --dir, or remove the file."))
+		// A --name whose file exists is held as a name an entry holds is
+		// (Johan's ruling on Q1): refused with the command that takes a
+		// free one.
+		return errors.New(textAfter("Error: ", msg+" Choose another --name or --dir, or remove the file. For another daemon of the role:") +
+			"\n" + commandLines(mweOfferCommand(o, g, mweFreeName(o, path, existing), ports, used), 3))
 	}
 	named := false
 	for _, e := range existing {
@@ -760,7 +869,9 @@ func mweUsedPorts(o mweOptions, existing []ApiDetails, dirs []string) (used map[
 			continue
 		}
 		dirSeen[resolvedPath(d)] = true
-		if _, err := os.Stat(d); err != nil {
+		// Looked in only when it can be listed: /etc/tdns of mode 0700,
+		// say, can be stat'ed and not read.
+		if _, err := os.ReadDir(d); err != nil {
 			continue
 		}
 		scanned = append(scanned, d)

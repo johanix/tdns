@@ -499,11 +499,12 @@ func generateImrMwe(p MweParams) ([]MweFile, error) {
 // the command as it ran, for the config's header.
 func runImrConfigMwe(role, cfgPath, ran string) {
 	existing := ""
+	restore, drop := func() {}, func() {}
 	if _, err := os.Stat(cfgPath); err == nil {
 		existing = cfgPath
 		cfgPath += ".mwe"
 		fmt.Printf("Config %s already exists; writing MWE to %s instead.\n", existing, cfgPath)
-		if err := removeOldMwe(cfgPath); err != nil {
+		if restore, drop, err = setAsideOldMwe(cfgPath); err != nil {
 			cliFatalf("%v", err)
 		}
 	}
@@ -515,8 +516,10 @@ func runImrConfigMwe(role, cfgPath, ran string) {
 	files, err := gen.Generate(MweParams{Role: "imr", Name: name, Path: cfgPath, Ports: gen.Ports,
 		CliConfig: thisRunCliConfig(), Command: ran})
 	if err != nil {
+		restore()
 		cliFatalf("%v", err)
 	}
+	drop()
 	printMweFiles(files)
 
 	if role != "imr" {

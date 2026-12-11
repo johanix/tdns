@@ -199,7 +199,7 @@ func checkAgentZoneOptions(cfg *tdns.Config, rep *ccReport) {
 // result is a zone-less agent that starts clean; two secondary templates and
 // a commented-out secondary zone show how to add one.
 func AgentMweGenerator() MweGenerator {
-	return MweGenerator{Role: "agent", Ports: MwePorts{API: 8987, DNS: 5356}, Generate: generateAgentMwe}
+	return MweGenerator{Role: "agent", Ports: MwePorts{API: 8987, DNS: 5356}, DB: true, Generate: generateAgentMwe}
 }
 
 // generateAgentMwe writes tdns-agent's MWE at path, with its certificate
