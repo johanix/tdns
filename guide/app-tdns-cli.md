@@ -40,6 +40,73 @@ check` checks every entry and prints the fix for each one it cannot use, and
 [Driving several instances of one daemon](multi-instance-cli.md) for all of
 it, also with one daemon of each type.
 
+To start from nothing, `tdns-cli config mwe --role auth` (or `agent`, or
+`imr`) generates a Minimal Working Example of a daemon and adds its entry:
+see [Generating a minimal working example](#generating-a-minimal-working-example)
+below.
+
+## Generating a minimal working example
+
+`tdns-cli config mwe --role R [--name N] [--dir D] [--api-port P]
+[--dns-port P]` writes a config for one daemon of role R (`auth`, `agent`
+or `imr`) that passes `config check` and starts, and adds its entry to the
+CLI config, as `config add --name` adds it:
+
+| Command | File | Entry |
+|---|---|---|
+| `config mwe --role auth` | `/etc/tdns/tdns-auth.yaml` | `auth` |
+| `config mwe --role auth --name test` | `/etc/tdns/tdns-auth-test.yaml` | `test` |
+| `config mwe --role imr --dir /var/tmp/lab` | `/var/tmp/lab/tdns-imr.yaml` | `imr` |
+
+Everything the daemon config names is named after the file's stem
+(`tdns-auth-test`): its certificate and key `D/certs/<stem>.crt` and
+`.key`, its zone files in `D/zones/<stem>/`, its database `D/<stem>.db`
+and its log `D/<stem>.log`. Two MWEs in one directory share no file, so
+each daemon has its own certificate and pin.
+
+Nothing is written unless all of these hold:
+
+- the tool has a generator for the role (the scanner has none);
+- the entry's name, `--name` or else the role, is valid and is not an
+  entry's, a role's or a command's. Without `--name`, a role's name that
+  is taken is refused with the command that takes a free one
+  (`--name auth2`);
+- the daemon config does not exist yet: no MWE is written over a config,
+  or beside it;
+- the ports are free: no daemon config that an entry of the CLI config
+  names, and no `tdns-*.yaml` in the directory, uses them. A second MWE
+  of a role takes other ports with `--api-port` and `--dns-port`. The
+  defaults are 8989/5354 for auth, 8987/5356 for agent and 8080/5353 for
+  imr.
+
+The daemon's access file (`D/<stem>-access.yaml`) is written too, with
+your client entry commented out: network access is arranged, but stays
+off until you enrol. The entry is named as `config add` names you
+(`user-host`) and has the pin of your client certificate, which is made if
+you have none:
+
+```yaml
+clients:
+#   - name:  <user>-<host>
+#     pin:   <SPKI pin of your client certificate>
+#     role:  read-write
+```
+
+The daemon does not run yet, so the entry has `config-file:` only. The
+command ends with the next steps: start the daemon (its binary with
+`--config <file>`), then `tdns-cli config update <name> --cert`, which
+enrols your certificate and gives the entry the daemon's address and pins,
+then `tdns-cli <name> config check`.
+
+As a user who cannot write the CLI config, `config mwe --dir` still
+generates the files in a directory of your own. The entry is then not
+added, and the command prints the `config add --name` command that adds
+it, to run as root.
+
+`tdns-cli <entry> config mwe`, under a daemon's own command word, is the
+older form. It writes `tdns-<role>.yaml` in `--dir` (or `<file>.mwe` beside
+an existing one) and adds no entry.
+
 ## Commands for a daemon
 
 Under `auth`, and the parts that apply under `agent`:
