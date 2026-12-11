@@ -68,11 +68,13 @@ Nothing is written unless all of these hold:
 
 - the tool has a generator for the role (the scanner has none);
 - the entry's name, `--name` or else the role, is valid and is not an
-  entry's, a role's or a command's. Without `--name`, a role's name that
-  is taken is refused with the command that takes a free one
-  (`--name auth2`). A name ending in `-access` or in `cli` is refused
-  too: `tdns-auth-access.yaml` is the access file of `tdns-auth.yaml`,
-  and a `*cli.yaml` is taken for a CLI config;
+  entry's, a role's or a command's. A name that is taken, whether given
+  with `--name` or the role's, is refused with the same command and a
+  free `--name`: the `N` of a file named `tdns-<role>-N.yaml` when that
+  is free, else the role with a digit (`--name auth2`). A name ending in
+  `-access` or in `cli` is refused too: `tdns-auth-access.yaml` is the
+  access file of `tdns-auth.yaml`, and a `*cli.yaml` is taken for a CLI
+  config;
 - the daemon config does not exist yet: no MWE is written over a config,
   or beside it. Without `--name` the refusal offers a name for another
   daemon of the role and, when no entry names the file, the `config add`
@@ -86,7 +88,11 @@ Nothing is written unless all of these hold:
   and the output says that the entries were not checked;
 - an access file of the stem that is there already, left by another
   daemon, loads as the daemon loads it. It is then kept, and the output
-  says which clients it lets in at once.
+  says which clients it lets in at once (with none, the `config update
+  --cert` that enrols you);
+- the directory `D`, and that of your client certificate when it is
+  still to be made, can be made and written: a `HOME` you cannot write
+  in is refused here, before any file is written.
 
 A refusal prints the command that passes these checks: with `--name` for
 a free name, and with `--api-port` and `--dns-port` when the ports it
@@ -95,13 +101,13 @@ names the same CLI config as the run, with `--config` when one was given.
 
 The daemon's access file (`D/<stem>-access.yaml`) is written too, with
 your client entry commented out: network access is arranged, but stays
-off until you enrol. The entry is named as `config add` names you
-(`user-host`) and has the pin of your client certificate, which is made if
-you have none:
+off until you enrol. The entry is named `operator` and has the pin of
+your client certificate, which is made if you have none (named as
+`config add` names you, `user-host`):
 
 ```yaml
 clients:
-#   - name:  <user>-<host>
+#   - name:  operator
 #     pin:   <SPKI pin of your client certificate>
 #     role:  read-write
 ```
@@ -115,7 +121,13 @@ then `tdns-cli <name> config check`.
 As a user who cannot write the CLI config, `config mwe --dir` still
 generates the files in a directory of your own. The entry is then not
 added, and the command prints the `config add --name` command that adds
-it, to run as root.
+it, to run as root. When another edit of the CLI config holds its lock
+and the wait for it ends (Ctrl-C), the files stay too, and the same
+command is printed, to retry once that edit is done.
+
+The daemon config names, in its first lines, the command that generated
+it and the `config check` of its entry, each with `--config` when the
+run read another CLI config than the default.
 
 `tdns-cli <entry> config mwe`, under a daemon's own command word, is the
 older form. It writes `tdns-<role>.yaml` in `--dir` (or `<file>.mwe` beside
