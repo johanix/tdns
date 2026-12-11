@@ -78,7 +78,7 @@ func TestConfigCheckAcceptsASocketOnlyApiServer(t *testing.T) {
 			cfg.ApiServer.Socket = tc.socket
 			cfg.ApiServer.Addresses = tc.addrs
 			rep := newCCReport()
-			checkApiServer(cfg, "", rep)
+			checkApiServer(cfg, "", rep, "")
 			var addrFail, certFail, sockWarn bool
 			for _, r := range rep.byGroup["API server"] {
 				switch {

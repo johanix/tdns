@@ -78,6 +78,14 @@ refuse its own secondaries until you say otherwise. See
 Zones are usually kept in a separate file and pulled in with `include:`; see
 [`auth-zones.sample.yaml`](../cmdv2/auth/auth-zones.sample.yaml).
 
+**Generating one.** `tdns-cli config mwe --role auth` writes a complete
+config of this kind to `/etc/tdns/tdns-auth.yaml`, with a certificate, a
+signed and an unsigned example zone and their zone files, and adds the
+daemon's entry to the CLI config. `--name test` writes
+`tdns-auth-test.yaml` instead, for a second tdns-auth (with `--api-port`
+and `--dns-port`), and `--dir` another directory. See
+[Generating a minimal working example](app-tdns-cli.md#generating-a-minimal-working-example).
+
 If zones come from *more than one* file — a hand-written set plus a generated
 one, say — note that an ordinary include **replaces** the `zones:` list rather
 than adding to it. Use `- {file: ..., merge: true}` to combine them; see

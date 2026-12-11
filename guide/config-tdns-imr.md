@@ -30,6 +30,11 @@ log:
    level:  info
 ```
 
+`tdns-cli config mwe --role imr` writes such a config, with an API
+listener and its certificate, and adds the resolver's entry to the CLI
+config; see
+[Generating a minimal working example](app-tdns-cli.md#generating-a-minimal-working-example).
+
 Everything else defaults. Two caveats:
 
 **`apiserver.addresses` is optional.** Omit it and the management API does

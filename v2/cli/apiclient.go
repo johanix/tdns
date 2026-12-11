@@ -449,11 +449,15 @@ func (r clientRefusal) Error() string {
 // cliForThisRun is the ToolName command for the CLI config this run read:
 // with --config <that file> when it is not the default (#1205).
 func cliForThisRun() string {
-	cfg := ""
+	return cliFor(thisRunCliConfig())
+}
+
+// thisRunCliConfig is the CLI config this run read, "" when it read none.
+func thisRunCliConfig() string {
 	if apiConfig != nil {
-		cfg = apiConfig.File
+		return apiConfig.File
 	}
-	return cliFor(cfg)
+	return ""
 }
 
 // updateFix is the config update command that fixes entry e, in the CLI

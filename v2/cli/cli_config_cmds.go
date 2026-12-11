@@ -64,11 +64,15 @@ func NoCliConfigNeeded(cmd *cobra.Command, cliConfig string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
-// NewCliConfigCmd builds `config`, with `add`, `update`, `list` and `check`.
+// NewCliConfigCmd builds `config`, with `add`, `update`, `list` and `check`,
+// and `mwe` when the tool passes generators: one for each of its roles that
+// has a Minimal Working Example (tdns-cli passes AuthMweGenerator,
+// AgentMweGenerator and ImrMweGenerator). A tool that passes none has no
+// `config mwe`.
 //
 // Not to be confused with `<daemon> config check`, which checks a DAEMON's
 // config. This is about the CLI's own: which daemons it addresses.
-func NewCliConfigCmd() *cobra.Command {
+func NewCliConfigCmd(gens ...MweGenerator) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "config",
 		Short: "Maintain the CLI's own list of daemons and instances",
@@ -79,6 +83,13 @@ This is not "<daemon> config check", which checks a daemon's config.`,
 		Annotations: map[string]string{cliConfigAnnotation: "1"},
 	}
 	c.AddCommand(newConfigAddCmd(), newConfigUpdateCmd(), newConfigListCmd(), newConfigCheckCliCmd())
+	// Recorded for the texts that name the top-level config mwe of a role
+	// (the per-entry config mwe, config check): only a role the tool has a
+	// generator for is named so.
+	setMweTopRoles(mweRoles(gens))
+	if len(gens) > 0 {
+		c.AddCommand(newConfigMweTopCmd(slices.Clone(gens)))
+	}
 	return c
 }
 
@@ -443,23 +454,7 @@ func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []
 			oldHolder = e.Name
 		}
 	}
-	taken := func(n string) bool {
-		if used[n] || n == ShowCmdsName || n == "help" || n == "completion" {
-			return true
-		}
-		if _, ok := roleToClientKey[n]; ok {
-			return true
-		}
-		for _, ck := range roleToClientKey {
-			if ck == n {
-				return true
-			}
-		}
-		if _, old := oldEntryNames[n]; old {
-			return true
-		}
-		return o.CommandWordTaken != nil && o.CommandWordTaken(n)
-	}
+	taken := func(n string) bool { return entryNameTaken(n, existing, o.CommandWordTaken) }
 
 	// An entry with the old name holds this role's entry until it is
 	// renamed: a second one for it would be one daemon too many.
@@ -545,6 +540,32 @@ func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []
 		return asInstance(o.Name)
 	}
 	return nil
+}
+
+// entryNameTaken says whether the name n is taken for a new entry: an
+// entry of existing has it, or a role, a role's entry, an old entry name,
+// a reserved word or a command (wordTaken, nil for none) does.
+func entryNameTaken(n string, existing []ApiDetails, wordTaken func(string) bool) bool {
+	for _, e := range existing {
+		if e.Name == n {
+			return true
+		}
+	}
+	if n == ShowCmdsName || n == "help" || n == "completion" {
+		return true
+	}
+	if _, ok := roleToClientKey[n]; ok {
+		return true
+	}
+	for _, ck := range roleToClientKey {
+		if ck == n {
+			return true
+		}
+	}
+	if _, old := oldEntryNames[n]; old {
+		return true
+	}
+	return wordTaken != nil && wordTaken(n)
 }
 
 func sameEntries(a, b []ApiDetails) bool {
@@ -1626,7 +1647,16 @@ func warningText(msg string) string {
 // tool's name and ": ").
 func textAfter(lead, msg string) string {
 	lines := wrapText(lead+msg, 72)
-	lines[0] = strings.TrimPrefix(lines[0], lead)
+	if len(lines) == 0 {
+		return ""
+	}
+	// A first word too long to share a line leaves lead alone on the
+	// first line, without its trailing space.
+	if len(lines) > 1 && lines[0] == strings.TrimSpace(lead) {
+		lines = lines[1:]
+	} else {
+		lines[0] = strings.TrimPrefix(lines[0], lead)
+	}
 	return strings.Join(lines, "\n")
 }
 

@@ -79,7 +79,7 @@ plan a parentsync zone does and reads the same setting. With `schemes:`
 empty, every transport is skipped — and the zone is not quarantined. It loads,
 serves, and forwards nothing, so the only symptom is silence.
 `tdns-cli agent config check` fails on exactly this, and the config written by
-`tdns-cli agent config mwe` sets the block for you.
+`tdns-cli config mwe --role agent` sets the block for you.
 
 `{ZONENAME}` substitution and the `childsync.*` subtree are documented with the
 parent side, in [tdns-auth configuration](config-tdns-auth.md) and
