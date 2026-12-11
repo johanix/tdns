@@ -14,16 +14,20 @@ database and its log are named after the file's stem (tdns-auth-test),
 so two MWEs in one directory share no file.
 
 Nothing is written unless all of these hold: the role has a generator;
-the entry's name (--name, else the role) is valid and free; the daemon
-config does not exist yet; and no daemon config of the CLI config, or
-in <dir>, uses the ports. A CLI config you may not read is replaced, for
-the ports, by the daemon configs in its directory and in /etc/tdns. A
-refusal prints the command that works: a free name, and free ports.
+the entry's name (--name, else the role) is valid and free, and does not
+end in -access or cli (its file would read as an access file or a CLI
+config); the daemon config does not exist yet; an access file of its
+stem that is there loads as one; and no daemon config of the CLI
+config, or in <dir>, uses the ports. A CLI config you may not read is
+replaced, for the ports, by the daemon configs in its directory and in
+/etc/tdns. A refusal prints the command that works: a free name, and
+free ports.
 
 The daemon's access file is written with your client entry commented
 out, under the name config add gives you (user-host) and with the pin
 of your client certificate, which is made if you have none: network
-access is arranged, but off until you enrol.
+access is arranged, but off until you enrol. An access file that is
+there already is kept, and the output says what clients it lets in.
 
 The entry is added as "config add --name" adds it. When the CLI config
 cannot be written (as a user other than root, say), the files stay and

@@ -49,8 +49,8 @@ below.
 
 `tdns-cli config mwe --role R [--name N] [--dir D] [--api-port P]
 [--dns-port P]` writes a config for one daemon of role R (`auth`, `agent`
-or `imr`) that passes `config check` and starts, and adds its entry to the
-CLI config, as `config add --name` adds it:
+or `imr`) that passes `config check`, and adds its entry to the CLI
+config, as `config add --name` adds it:
 
 | Command | File | Entry |
 |---|---|---|
@@ -70,7 +70,9 @@ Nothing is written unless all of these hold:
 - the entry's name, `--name` or else the role, is valid and is not an
   entry's, a role's or a command's. Without `--name`, a role's name that
   is taken is refused with the command that takes a free one
-  (`--name auth2`);
+  (`--name auth2`). A name ending in `-access` or in `cli` is refused
+  too: `tdns-auth-access.yaml` is the access file of `tdns-auth.yaml`,
+  and a `*cli.yaml` is taken for a CLI config;
 - the daemon config does not exist yet: no MWE is written over a config,
   or beside it. Without `--name` the refusal offers a name for another
   daemon of the role and, when no entry names the file, the `config add`
@@ -81,11 +83,15 @@ Nothing is written unless all of these hold:
   defaults are 8989/5354 for auth, 8987/5356 for agent and 8080/5353 for
   imr. When you may not read the CLI config, the `tdns-*.yaml` in its
   directory and in `/etc/tdns` stand in for the configs its entries name,
-  and the output says that the entries were not checked.
+  and the output says that the entries were not checked;
+- an access file of the stem that is there already, left by another
+  daemon, loads as the daemon loads it. It is then kept, and the output
+  says which clients it lets in at once.
 
 A refusal prints the command that passes these checks: with `--name` for
 a free name, and with `--api-port` and `--dns-port` when the ports it
-would take are in use, as they are for a second daemon of a role.
+would take are in use, as they are for a second daemon of a role. It
+names the same CLI config as the run, with `--config` when one was given.
 
 The daemon's access file (`D/<stem>-access.yaml`) is written too, with
 your client entry commented out: network access is arranged, but stays
@@ -113,7 +119,8 @@ it, to run as root.
 
 `tdns-cli <entry> config mwe`, under a daemon's own command word, is the
 older form. It writes `tdns-<role>.yaml` in `--dir` (or `<file>.mwe` beside
-an existing one) and adds no entry.
+an existing one, which then shares that config's certificate, zones,
+database and log) and adds no entry.
 
 ## Commands for a daemon
 
