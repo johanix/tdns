@@ -5,7 +5,7 @@ Generate a minimal working example of a daemon, and add its entry
 ### Synopsis
 
 Generate a Minimal Working Example of one daemon, and add its entry to
-the CLI config. Roles with an MWE: auth, agent or imr.
+the CLI config. Roles with an MWE: auth, agent and imr.
 
 The daemon config goes to <dir>/tdns-<role>-<name>.yaml with --name,
 else to <dir>/tdns-<role>.yaml. Its certificate and key
@@ -17,21 +17,22 @@ Nothing is written unless all of these hold: the role has a generator;
 the entry's name (--name, else the role) is valid and free, and does not
 end in -access or cli (its file would read as an access file or a CLI
 config); the daemon config does not exist yet; an access file of its
-stem that is there loads as one; and no daemon config of the CLI
-config, or in <dir>, uses the ports. A CLI config you may not read is
-replaced, for the ports, by the daemon configs in its directory and in
-/etc/tdns. A refusal prints the command that works: a free name, and
-free ports.
+stem that is there loads as one; <dir> and the directory of your client
+certificate can be made; and no daemon config of the CLI config, or in
+<dir>, uses the ports. A CLI config you may not read is replaced, for
+the ports, by the daemon configs in its directory and in /etc/tdns. A
+refusal prints the command that works: a free name, and free ports.
 
 The daemon's access file is written with your client entry commented
-out, under the name config add gives you (user-host) and with the pin
-of your client certificate, which is made if you have none: network
-access is arranged, but off until you enrol. An access file that is
-there already is kept, and the output says what clients it lets in.
+out, named operator and with the pin of your client certificate, which
+is made if you have none: network access is arranged, but off until you
+enrol. An access file that is there already is kept, and the output
+says what clients it lets in.
 
 The entry is added as "config add --name" adds it. When the CLI config
-cannot be written (as a user other than root, say), the files stay and
-the config add command that completes the setup is printed.
+cannot be written (as a user other than root, say, or while another
+edit holds its lock), the files stay and the config add command that
+completes the setup is printed.
 
 Default ports (--api-port and --dns-port choose others):
    role       API    DNS

@@ -20,8 +20,8 @@ The DNS engine listens on IPv4 and IPv6 localhost; extra listen addresses are
 shown commented out. The generated tree is designed to pass
 `tdns-cli auth config check`.
 
-"tdns-cli config mwe --role auth" does this too, and adds the
-entry.
+"tdns-cli config mwe --role auth [--name N]" does this too, and adds
+the entry.
 
 ```
 tdns-cli auth config mwe [flags]

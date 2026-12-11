@@ -22,8 +22,8 @@ The DNS engine listens on IPv4 and IPv6 localhost; extra listen addresses are
 shown commented out. The generated tree is designed to pass
 `tdns-cli agent config check`.
 
-"tdns-cli config mwe --role agent" does this too, and adds the
-entry.
+"tdns-cli config mwe --role agent [--name N]" does this too, and adds
+the entry.
 
 ```
 tdns-cli agent config mwe [flags]
