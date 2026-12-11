@@ -32,8 +32,10 @@ func cliConfigLockPath(path string) string {
 
 // resolvedPath is the absolute path p names with every symlink resolved:
 // the one name of a file, whatever alias reaches it. A file that does not
-// exist yet (config add is about to create it) has its directory resolved
-// instead, so two aliases of a symlinked directory still give one name.
+// exist yet (config add is about to create it, or config mwe a directory
+// above it) has its nearest existing ancestor resolved instead, and the
+// rest joined to it, so two aliases of a symlinked directory still give
+// one name however deep below it the file is.
 //
 // It is the path a rename onto p would replace, not the file's identity: two
 // hard links are two names, and a rename onto one leaves the other reading
@@ -42,13 +44,19 @@ func resolvedPath(p string) string {
 	if abs, err := filepath.Abs(p); err == nil {
 		p = abs
 	}
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		return real
+	p = filepath.Clean(p)
+	rest := ""
+	for q := p; ; {
+		if real, err := filepath.EvalSymlinks(q); err == nil {
+			return filepath.Join(real, rest)
+		}
+		up := filepath.Dir(q)
+		if up == q {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(q), rest)
+		q = up
 	}
-	if dir, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
-		return filepath.Join(dir, filepath.Base(p))
-	}
-	return filepath.Clean(p)
 }
 
 // lockCliConfigs takes the lock of each of paths (lockCliConfig), each lock

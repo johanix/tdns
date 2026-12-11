@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -789,7 +790,7 @@ func TestConfigMweNameReadsAsOtherFile(t *testing.T) {
 	}
 	// A free name offered is never one of those.
 	for _, n := range []string{"ncli", "x-access"} {
-		if got := f.state(t, f.opts("auth", n, nil)).mweFreeName(); got == "" || mweNameReadsAs(got) != "" {
+		if got, _ := f.state(t, f.opts("auth", n, nil)).mweFreeName(); got == "" || mweNameReadsAs(got) != "" {
 			t.Errorf("offered %q", got)
 		}
 	}
@@ -1513,7 +1514,7 @@ func TestConfigMweOfferSkipsConfigAnEntryNames(t *testing.T) {
 			if tc.set != nil {
 				tc.set(f)
 			}
-			if _, err := RunConfigMwe(f.opts("auth", "auth2", nil)); err == nil || !strings.Contains(err.Error(), `entry "foo" already names`) {
+			if _, err := RunConfigMwe(f.opts("auth", "auth2", nil)); err == nil || !strings.Contains(flat(err.Error()), `entry "foo" already names`) {
 				t.Fatalf("--name auth2: %v; want it refused", err)
 			}
 			_, err := RunConfigMwe(f.opts("auth", tc.name, nil))
@@ -1623,10 +1624,9 @@ func TestConfigMweRefusesForAnyNameBeforeOffering(t *testing.T) {
 	}
 }
 
-// A refusal offers no command when no name is free: past
-// mweFreeNameTries names, what keeps them from being free is not the
-// name. Here the certificate directory, which every name's certificate
-// goes to, is not writable.
+// A refusal offers no command when no name is free, and says why when no
+// name would change that. Here the certificate directory, which every
+// name's certificate goes to, is not writable.
 func TestConfigMweNoFreeNameNoOffer(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root writes every directory")
@@ -1642,8 +1642,9 @@ func TestConfigMweNoFreeNameNoOffer(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(certs, 0o755) })
 	_, err := RunConfigMwe(f.opts("auth", "Bad_Name", nil))
 	if err == nil || !strings.Contains(flat(err.Error()), "is not usable") || strings.Contains(err.Error(), " config mwe ") ||
-		!strings.HasSuffix(flat(err.Error()), "Choose another with --name.") {
-		t.Fatalf("got %v; want the refusal with no command", err)
+		!strings.Contains(flat(err.Error()), "No other --name would do: cannot write in the MWEs' certificate directory, "+certs) ||
+		strings.Contains(err.Error(), "Choose another") {
+		t.Fatalf("got %v; want the refusal with no command, and why", err)
 	}
 	if _, err := RunConfigMwe(f.opts("auth", "", nil)); err == nil || !strings.Contains(flat(err.Error()), "the MWE's certificate directory") {
 		t.Errorf("without --name: %v; want the certificate directory refused", err)
@@ -1672,5 +1673,280 @@ func TestConfigMwePortsOfferWorks(t *testing.T) {
 	}
 	if r := g.runOffered(t, err); r.Ports.API != 65534 {
 		t.Errorf("the offered command took %+v", r.Ports)
+	}
+}
+
+// resolvedPath resolves the symbolic links above a path whose directories
+// do not exist yet, through its nearest existing ancestor: two aliases of
+// a directory give one name however deep below it the file is.
+func TestResolvedPathMissingBelowSymlink(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "etc")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("etc", filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, rest := range []string{"x.yaml", "new/x.yaml", "new/deeper/x.yaml"} {
+		viaLink := resolvedPath(filepath.Join(base, "link", rest))
+		if direct := resolvedPath(filepath.Join(real, rest)); viaLink != direct {
+			t.Errorf("%s: through the link %s, directly %s", rest, viaLink, direct)
+		}
+	}
+	if got := resolvedPath(filepath.Join(base, "link", "new", "..", "x.yaml")); got != resolvedPath(filepath.Join(real, "x.yaml")) {
+		t.Errorf("with ..: %s", got)
+	}
+}
+
+// The free --name offered is never one whose config an entry names
+// through a symbolic link above a directory that does not exist yet: run
+// as printed, the entry would not be added, and the other entry would
+// silently name the new config. A --name typed is refused the same way.
+func TestConfigMweOfferSkipsConfigNamedThroughSymlink(t *testing.T) {
+	f := newMweFixture(t)
+	os.MkdirAll(f.dir, 0o755)
+	if err := os.Symlink("etc", filepath.Join(f.base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	foo := filepath.Join(f.dir, "new", "tdns-auth-auth2.yaml")
+	writeFile(t, f.cli, f.mweClient()+"apiservers:\n   - name: foo\n     role: auth\n     config-file: "+foo+"\n")
+	t.Chdir(f.base)
+	viaLink := func(o *mweOptions) { o.Dir = "link/new" }
+	if _, err := RunConfigMwe(f.opts("auth", "auth2", viaLink)); err == nil || !strings.Contains(flat(err.Error()), `entry "foo" already names`) {
+		t.Fatalf("--name auth2: %v; want it refused", err)
+	}
+	_, err := RunConfigMwe(f.opts("auth", "config", viaLink))
+	if err == nil {
+		t.Fatal("--name config is not refused")
+	}
+	if o := f.offered(t, err); o.Name != "auth3" || o.Dir != "link/new" {
+		t.Fatalf("offered --name %q --dir %q, want auth3 and link/new: %v", o.Name, o.Dir, err)
+	}
+	r := f.runOffered(t, err)
+	if r.Added == nil || r.Added.AlreadyKnown != "" || r.Added.Entry.Name != "auth3" {
+		t.Fatalf("the offered command added %+v", r.Added)
+	}
+	existing, _, err := cliEntries(f.cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range existing {
+		if e.Name == "foo" && e.ConfigFile != foo {
+			t.Errorf("foo names %s now", e.ConfigFile)
+		}
+	}
+	if !slices.ContainsFunc(existing, func(e ApiDetails) bool { return e.Name == "auth3" }) {
+		t.Errorf("no entry auth3: %+v", existing)
+	}
+}
+
+// offeredAdd is the config add command that the refusal err offers, as
+// the options that run it, nil when it offers none.
+func (f *mweFixture) offeredAdd(t *testing.T, err error) *AddOptions {
+	t.Helper()
+	for _, l := range strings.Split(unwrapCommands(err.Error()), "\n") {
+		lead := "   " + cliFor(f.cli) + " config add "
+		if !strings.HasPrefix(l, lead) {
+			continue
+		}
+		i := len(lead) - len(" config add ")
+		o := &AddOptions{CliConfig: f.cli}
+		o.CommandWordTaken, o.CommandExists = treeLookups(f.root)
+		words := strings.Fields(l[i+len(" config add "):])
+		for len(words) > 1 {
+			switch words[0] {
+			case "--file":
+				o.TargetFile = words[1]
+			case "--name":
+				o.Name = words[1]
+			default:
+				t.Fatalf("config add offered with %q: %v", words, err)
+			}
+			words = words[2:]
+		}
+		if len(words) != 1 {
+			t.Fatalf("config add offered with no daemon config: %v", err)
+		}
+		o.DaemonConfig = words[0]
+		return o
+	}
+	return nil
+}
+
+// The refusal of a daemon config that exists offers the config add of it
+// only when config add takes it, and the command offered works as
+// printed. One config add would refuse is said so, with its reason: a
+// file that is not YAML, an API address that an entry uses.
+func TestConfigMweExistsOffersOnlyAWorkingConfigAdd(t *testing.T) {
+	for _, tc := range []struct {
+		what string
+		set  func(f *mweFixture)
+		want string // in the refusal; "" when config add is offered
+	}{
+		{"a daemon config of its own", func(f *mweFixture) {
+			os.MkdirAll(f.dir, 0o755)
+			writeFile(t, filepath.Join(f.dir, "tdns-auth.yaml"), "service:\n   name: TDNS-AUTH\napiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
+		}, ""},
+		{"an API address an entry uses", func(f *mweFixture) {
+			f.run(t, "auth", "", nil) // the earlier run, whose entry is gone
+			writeFile(t, f.cli, f.mweClient()+"apiservers:\n   - name: x\n     role: agent\n     config-file: "+
+				filepath.Join(f.base, "other", "tdns-agent.yaml")+"\n     baseurl: https://127.0.0.1:8989/api/v1\n")
+		}, "two daemons cannot listen on one address"},
+		{"a file that is not YAML", func(f *mweFixture) {
+			os.MkdirAll(f.dir, 0o755)
+			writeFile(t, filepath.Join(f.dir, "tdns-auth.yaml"), "service: [\n")
+		}, "yaml"},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			f := newMweFixture(t)
+			tc.set(f)
+			before := f.snapshot(t)
+			_, err := RunConfigMwe(f.opts("auth", "", nil))
+			if err == nil || !strings.Contains(flat(err.Error()), "tdns-auth.yaml exists") {
+				t.Fatalf("got %v; want the file refused", err)
+			}
+			if !reflect.DeepEqual(before, f.snapshot(t)) {
+				t.Error("the refused run changed files")
+			}
+			add := f.offeredAdd(t, err)
+			if tc.want != "" {
+				if add != nil || !strings.Contains(flat(err.Error()), "config add would not add it") || !strings.Contains(flat(err.Error()), tc.want) {
+					t.Errorf("got %v; want no config add, and its reason %q", err, tc.want)
+				}
+			} else {
+				if add == nil {
+					t.Fatalf("no config add offered: %v", err)
+				}
+				if res, aerr := AddDaemonConfig(*add); aerr != nil || !res.Wrote {
+					t.Errorf("the config add offered (%+v): %+v, %v", add, res, aerr)
+				}
+			}
+			// The offered config mwe works too, in a state of its own.
+			g := newMweFixture(t)
+			tc.set(g)
+			_, err = RunConfigMwe(g.opts("auth", "", nil))
+			if r := g.runOffered(t, err); r.Name != "auth2" {
+				t.Errorf("the offered config mwe made %q", r.Name)
+			}
+		})
+	}
+}
+
+// The free --name offered has no leftover of its stem when such a name is
+// free, and never an access file kept that lets clients in: the CLI, not
+// the operator, would have chosen to let them reach the new daemon.
+func TestConfigMweOfferPrefersCleanName(t *testing.T) {
+	f := newMweFixture(t)
+	os.MkdirAll(f.dir, 0o755)
+	pin, _, err := ensureClientCert(filepath.Join(f.base, "o", "o.crt"), filepath.Join(f.base, "o", "o.key"), "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := filepath.Join(f.dir, "tdns-auth-auth2-access.yaml")
+	writeFile(t, access, "clients:\n   - name: other\n     pin: "+pin+"\n     role: read-write\n")
+	os.Chmod(access, 0o644)
+	writeFile(t, filepath.Join(f.dir, "tdns-auth-auth3.db"), "old")
+	s := f.state(t, f.opts("auth", "Bad_Name", nil))
+	if clean, lets := s.leftovers(mwePath(f.dir, "auth", "auth2")); clean || !lets {
+		t.Errorf("auth2: clean %v, lets %v", clean, lets)
+	}
+	if clean, lets := s.leftovers(mwePath(f.dir, "auth", "auth3")); clean || lets {
+		t.Errorf("auth3: clean %v, lets %v", clean, lets)
+	}
+	_, err = RunConfigMwe(f.opts("auth", "Bad_Name", nil))
+	if err == nil {
+		t.Fatal("not refused")
+	}
+	if o := f.offered(t, err); o.Name != "auth4" {
+		t.Errorf("offered --name %q, want auth4: %v", o.Name, err)
+	}
+	if r := f.runOffered(t, err); len(r.Notes) != 0 {
+		t.Errorf("the offered command has notes %q", r.Notes)
+	}
+}
+
+// When the directory of every new name's zone directory cannot be made, no
+// name is offered, and the refusal says why rather than to choose another.
+func TestConfigMweNoFreeNameZonesAFile(t *testing.T) {
+	f := newMweFixture(t)
+	os.MkdirAll(f.dir, 0o755)
+	zones := filepath.Join(f.dir, "zones")
+	writeFile(t, zones, "x")
+	_, err := RunConfigMwe(f.opts("auth", "config", nil))
+	if err == nil || strings.Contains(err.Error(), " config mwe ") || strings.Contains(err.Error(), "Choose another") ||
+		!strings.Contains(flat(err.Error()), "No other --name would do: the directory of the MWEs' zone directories, "+zones+", cannot be made") {
+		t.Fatalf("got %v; want why no name is free", err)
+	}
+	// imr has no zones: the same directory keeps no name from it.
+	if _, err := RunConfigMwe(f.opts("imr", "config", nil)); err == nil || !strings.Contains(flat(err.Error()), "--name imr2") {
+		t.Errorf("imr: %v; want --name imr2 offered", err)
+	}
+}
+
+// The per-entry config mwe takes an empty --dir as the current directory,
+// and writes it into its files as an absolute path, as it does a relative
+// --dir: the paths the config names, and the command in its header.
+func TestPerEntryMweEmptyDirIsAbsolute(t *testing.T) {
+	withCleanRoleRegistry(t)
+	withMweTopRoles(t)
+	savedCfg := apiConfig
+	t.Cleanup(func() { apiConfig = savedCfg })
+	for _, word := range []string{"auth", "imr"} {
+		t.Run(word, func(t *testing.T) {
+			base := t.TempDir()
+			t.Chdir(base)
+			apiConfig = &CliConf{File: "cli.yaml"}
+			trees := map[string]*cobra.Command{"auth": NewAuthTree("auth", "auth"), "imr": NewImrTree("imr", "imr")}
+			root := &cobra.Command{Use: ToolName}
+			root.AddCommand(trees[word])
+			root.SetArgs([]string{word, "config", "mwe", "--dir", ""})
+			captureStdout(t, func() {
+				if err := root.Execute(); err != nil {
+					t.Errorf("%s config mwe --dir '': %v", word, err)
+				}
+			})
+			path := filepath.Join(base, "tdns-"+word+".yaml")
+			cfg, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := " " + word + " config mwe --dir " + base + "`"; !strings.Contains(string(cfg), want) {
+				t.Errorf("the header lacks %q:\n%s", want, cfg)
+			}
+			for _, p := range mweConfigFiles(t, path) {
+				if !filepath.IsAbs(p) || !strings.HasPrefix(p, base+"/") {
+					t.Errorf("the config names %s, not an absolute path in %s", p, base)
+				}
+			}
+		})
+	}
+	t.Chdir(t.TempDir())
+	cwd, _ := os.Getwd()
+	if got, err := imrMwePath("imr", "", true); err != nil || got != filepath.Join(cwd, "tdns-imr.yaml") {
+		t.Errorf("imrMwePath(imr, '', true) = %q, %v", got, err)
+	}
+}
+
+// Paths that YAML would misread plain (": " makes a mapping, " #" a
+// comment) are quoted in the daemon config: it loads, names its files in
+// full, and config add takes it.
+func TestConfigMweQuotesPathsYamlWouldMisread(t *testing.T) {
+	for _, d := range []string{"a: b", "x #y"} {
+		t.Run(d, func(t *testing.T) {
+			f := newMweFixture(t)
+			dir := filepath.Join(f.base, d, "etc")
+			for _, role := range []string{"auth", "agent", "imr"} {
+				r := f.run(t, role, "", func(o *mweOptions) { o.Dir = dir })
+				if r.Added == nil {
+					t.Fatalf("%s: not added", role)
+				}
+				for _, p := range mweConfigFiles(t, r.Path) {
+					if !strings.HasPrefix(p, dir+"/") {
+						t.Errorf("%s: the config names %q, not a file in %s", role, p, dir)
+					}
+				}
+			}
+		})
 	}
 }

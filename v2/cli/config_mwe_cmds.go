@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -232,20 +233,33 @@ func mweInstanceRefusal(role, flavour, run string) string {
 // mweTreeCommand is the per-entry config mwe cmd as it runs, as the
 // config's header names it: the tool, with --config when this run reads
 // another CLI config than the default, the command's words, and --dir
-// dir when it was given. The CLI config and dir are absolute (mweAbs).
+// dir when it was given. The CLI config and dir are absolute (mweAbs,
+// mweDirAbs).
 func mweTreeCommand(cmd *cobra.Command, dir string) string {
 	c := cliFor(mweAbs(thisRunCliConfig())) + " " + strings.TrimPrefix(cmd.CommandPath(), cmd.Root().Name()+" ")
 	if cmd.Flags().Changed("dir") {
-		c += " --dir " + shellQuote(mweAbs(dir))
+		c += " --dir " + shellQuote(mweDirAbs(dir))
 	}
 	return c
 }
 
-// mweAbs is the path p made absolute, for the commands an MWE writes into
-// its files: a relative --config or --dir, as typed, names another file
-// once the command is run from another directory. "" (the tool's default
-// CLI config) stays "", and so does p when it cannot be made absolute.
-// What is printed on the terminal names them as typed.
+// mweDirAbs is the per-entry config mwe's --dir made absolute, for the
+// paths and the command its files name: "" is the current directory, as
+// it always was for the files, so that an empty --dir writes no
+// relative path into them either. mweAbs keeps "" for the CLI config, whose "" is the
+// tool's default.
+func mweDirAbs(dir string) string {
+	if a, err := filepath.Abs(dir); err == nil {
+		return a
+	}
+	return dir
+}
+
+// mweAbs is the CLI config p made absolute, for the commands an MWE writes
+// into its files: a relative --config, as typed, names another file once
+// the command is run from another directory. "" (the tool's default CLI
+// config) stays "", and so does p when it cannot be made absolute. What
+// is printed on the terminal names it as typed. --dir has mweDirAbs.
 func mweAbs(p string) string {
 	if p == "" {
 		return ""
@@ -348,7 +362,7 @@ func mweCert(f MweFiles) ([]MweFile, error) {
 // the MWE in dir, at tdns-<role>.yaml, or beside it (.mwe) when that
 // exists. ran is the command as it ran, for the config's header.
 func runConfigMwe(role, dir, ran string) {
-	dir = mweAbs(dir) // the config names its files with it
+	dir = mweDirAbs(dir) // the config names its files with it
 	cfgPath := filepath.Join(dir, "tdns-"+role+".yaml")
 	restore, drop := func() {}, func() {}
 	if _, err := os.Stat(cfgPath); err == nil {
@@ -455,22 +469,33 @@ func newMweTemplate(p MweParams) mweTemplate {
 
 // render substitutes the placeholders in tmpl. Placeholders in {{...}}
 // form avoid fmt verb collisions with the %s zone pattern shown in a
-// comment.
+// comment. The paths in YAML values ({{CERT}}, {{KEY}}, {{DB}}, {{LOG}},
+// and {{ZONEFILE:<name>}}, the zone file <name> in the zone directory)
+// are YAML scalars, quoted when YAML would misread them plain
+// (yamlScalar): a --dir with ": " or " #" in it would otherwise make the
+// config invalid, or cut the path at a comment.
+// {{ZONESDIR}} is the zone directory as is, for the comments.
 func (t mweTemplate) render(tmpl string) string {
+	tmpl = mweZonefile.ReplaceAllStringFunc(tmpl, func(m string) string {
+		return yamlScalar(filepath.Join(t.files.ZonesDir, mweZonefile.FindStringSubmatch(m)[1]))
+	})
 	return strings.NewReplacer(
 		"{{ROLE}}", t.role,
 		"{{GENERATED}}", t.generated,
 		"{{CHECK}}", t.check,
 		"{{DIR}}", t.files.Dir,
 		"{{ZONESDIR}}", t.files.ZonesDir,
-		"{{CERT}}", t.files.CertFile,
-		"{{KEY}}", t.files.KeyFile,
-		"{{DB}}", t.files.DBFile,
-		"{{LOG}}", t.files.LogFile,
+		"{{CERT}}", yamlScalar(t.files.CertFile),
+		"{{KEY}}", yamlScalar(t.files.KeyFile),
+		"{{DB}}", yamlScalar(t.files.DBFile),
+		"{{LOG}}", yamlScalar(t.files.LogFile),
 		"{{APIPORT}}", strconv.Itoa(t.ports.API),
 		"{{DNSPORT}}", strconv.Itoa(t.ports.DNS),
 	).Replace(tmpl)
 }
+
+// mweZonefile is the {{ZONEFILE:<name>}} placeholder of the MWE templates.
+var mweZonefile = regexp.MustCompile(`\{\{ZONEFILE:([^}]+)\}\}`)
 
 // mweConfigTemplate is the single-file MWE. Placeholders in {{...}} form are
 // substituted by mweTemplate.render.
@@ -603,7 +628,7 @@ templates:
 zones:
    # Unsigned primary (template: unsigned-primary).
    - name:      unsigned.example.
-     zonefile:  {{ZONESDIR}}/unsigned.example.zone
+     zonefile:  {{ZONEFILE:unsigned.example.zone}}
      template:  unsigned-primary
      downstreams:
         - { prefix: "127.0.0.0/8", key: NOKEY }
@@ -611,7 +636,7 @@ zones:
 
    # Signed primary (template: signed-primary -> online-signing + dnssecpolicy).
    - name:      signed.example.
-     zonefile:  {{ZONESDIR}}/signed.example.zone
+     zonefile:  {{ZONEFILE:signed.example.zone}}
      template:  signed-primary
      downstreams:
         - { prefix: "127.0.0.0/8", key: NOKEY }

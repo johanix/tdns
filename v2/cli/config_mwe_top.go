@@ -377,7 +377,8 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 		return nil, err
 	}
 	if e := mweNamedBy(path, existing); e != nil {
-		return nil, fmt.Errorf("entry %q already names %s, which does not exist; remove that entry, or choose another --name or --dir", e.Name, path)
+		return nil, errors.New(textAfter("Error: ", fmt.Sprintf(
+			"entry %q already names %s, which does not exist; remove that entry, or choose another --name or --dir.", e.Name, path)))
 	}
 	if r.Name, err = s.entryName(path); err != nil {
 		return nil, err
@@ -463,7 +464,13 @@ func mweCheckAddable(cfg string) error {
 	if err := danglingSymlink(cfg); err != nil {
 		return fmt.Errorf("the CLI config %v; nothing was written", err)
 	}
-	d := filepath.Dir(resolvedPath(cfg))
+	// Named as given: resolvedPath would name a directory that does not
+	// exist by its nearest existing ancestor's real name. A symbolic link
+	// (to a file, as checked above) has its lock beside the file.
+	d := filepath.Dir(cfg)
+	if fi, err := os.Lstat(cfg); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		d = filepath.Dir(resolvedPath(cfg))
+	}
 	if fi, err := os.Stat(d); errors.Is(err, fs.ErrNotExist) || err == nil && !fi.IsDir() {
 		return errors.New(textAfter("Error: ", fmt.Sprintf(
 			"the directory of the CLI config %s, %s, does not exist, so the entry could not be added to it. Make the directory, or choose another --config; nothing was written.",
@@ -691,9 +698,7 @@ func (s *mweState) checkCommon(path string) (certPath, keyPath string, err error
 	// name. Tried with an entry of a name no entry has; the entry's own
 	// name is tried once it is known (checkPath).
 	if !s.unreadable {
-		probe := ApiDetails{Name: freeName("mwe-probe", func(n string) bool {
-			return slices.ContainsFunc(s.existing, func(e ApiDetails) bool { return e.Name == n })
-		}), Role: s.o.Role, ConfigFile: path}
+		probe := ApiDetails{Name: s.probeName(), Role: s.o.Role, ConfigFile: path}
 		if _, err := mweAddTarget(s.o.CliConfig, probe, s.existing); err != nil {
 			return "", "", err
 		}
@@ -811,20 +816,24 @@ func (s *mweState) checkNameShape() error {
 // (mweOfferCommand), as design section 10 has it for a name that is not
 // valid, reserved or held.
 func (s *mweState) nameRefusal(why string) error {
-	return s.refusal(why+" Choose another with --name", ":", ".")
+	return s.refusal(why, "Choose another with --name", ":")
 }
 
-// refusal is the error msg, wrapped at 72, and the config mwe command with
-// a free --name and free ports on the lines after it: msg ends in lead
-// when a name is free, in none when none is (mweFreeName), and the command
-// is left out.
-func (s *mweState) refusal(msg, lead, none string) error {
-	name := s.mweFreeName()
-	if name == "" {
-		return errors.New(textAfter("Error: ", msg+none))
+// refusal is the error msg, wrapped at 72, followed by choose and lead
+// and, on the lines after it, the config mwe command with a free --name
+// and free ports. With no name free, the command is left out: msg is
+// followed by why none is when no name would change that (mweFreeName),
+// else by choose.
+func (s *mweState) refusal(msg, choose, lead string) error {
+	name, why := s.mweFreeName()
+	switch {
+	case name != "":
+		return errors.New(textAfter("Error: ", msg+" "+choose+lead) + "\n" +
+			commandLines(mweOfferCommand(s.o, s.g, name, s.ports, s.used), 3))
+	case why != nil:
+		return errors.New(textAfter("Error: ", msg+" No other --name would do: "+why.Error()+"."))
 	}
-	return errors.New(textAfter("Error: ", msg+lead) + "\n" +
-		commandLines(mweOfferCommand(s.o, s.g, name, s.ports, s.used), 3))
+	return errors.New(textAfter("Error: ", msg+" "+choose+"."))
 }
 
 // mweNameHeld says whether --name is held: by an entry, or as a word
@@ -840,8 +849,7 @@ func mweNameHeld(o mweOptions, existing []ApiDetails) bool {
 }
 
 // mweFreeNameTries bounds the names mweFreeName tries: past it, what keeps
-// them from being free is not their name (a certificate directory that
-// cannot be made, say), and no name is offered.
+// them from being free is not their name, and no name is offered.
 const mweFreeNameTries = 1000
 
 // mweFreeName is the name config mwe offers for an MWE in s.dir when the
@@ -849,17 +857,30 @@ const mweFreeNameTries = 1000
 // section 10; Johan's ruling): the role with a digit (auth2). Free means
 // that the command with it works as printed: config add would take the
 // name (mweNameCheck), its MWE's config does not exist yet, no entry names
-// that config, and the checks of its files pass (checkPath). "" when none
-// of mweFreeNameTries names is free.
+// that config, and the checks of its files pass (checkPath).
+//
+// Of the free names, the first with no leftover of its stem is offered:
+// no access file, certificate or key, zone directory, database or log of
+// an earlier daemon. With none such, the first whose leftovers let no
+// client in: one whose access file is kept and lists clients is never
+// offered, since the CLI, not the operator, would have chosen to let them
+// reach the new daemon.
+//
+// "" when none of mweFreeNameTries names is free. why is then the reason
+// when it is one no name changes: the directory that every new name's
+// certificate, or zone directory, goes into cannot be made.
 //
 // Q1 also offers the part after "tdns-<role>-" of the file's name. The
 // file config mwe writes is named after --name (mwePath), so that part
 // is --name itself: the name refused, never a free one. It is not tried.
-func (s *mweState) mweFreeName() string {
+func (s *mweState) mweFreeName() (name string, why error) {
+	if why := s.sharedDirsErr(); why != nil {
+		return "", why
+	}
 	free := func(n string) bool {
 		// A defence against a future change to the free-name rule: the
-		// role with a digit never reads as an access file or a CLI
-		// config today, whatever a role's entry name is.
+		// role with a digit, the only name offered today, never reads as
+		// an access file or a CLI config.
 		if mweNameReadsAs(n) != "" {
 			return false
 		}
@@ -885,12 +906,57 @@ func (s *mweState) mweFreeName() string {
 	if stem == "" {
 		stem = base
 	}
+	fallback := ""
 	for i := 2; i < 2+mweFreeNameTries; i++ {
-		if n := stem + strconv.Itoa(i); n != base && free(n) {
-			return n
+		n := stem + strconv.Itoa(i)
+		if n == base {
+			continue
+		}
+		clean, lets := s.leftovers(mwePath(s.dir, s.o.Role, n))
+		switch {
+		case clean && free(n):
+			return n, nil
+		case !clean && !lets && fallback == "" && free(n):
+			fallback = n
 		}
 	}
-	return ""
+	return fallback, nil
+}
+
+// leftovers says what an earlier daemon of the stem of the MWE at path
+// left: clean, nothing (no access file, certificate or key, zone
+// directory, database or log); lets, an access file that loads and lists
+// clients, who would reach the new daemon.
+func (s *mweState) leftovers(path string) (clean, lets bool) {
+	f := MweFilesFor(path)
+	clean = true
+	for _, p := range []string{tdns.ApiAccessFilePath("", path), f.CertFile, f.KeyFile, f.ZonesDir, f.DBFile, f.LogFile} {
+		if _, err := os.Lstat(p); err == nil {
+			clean = false
+		}
+	}
+	if af, err := tdns.LoadAccessFile(tdns.ApiAccessFilePath("", path)); err == nil && len(af.Clients) > 0 {
+		lets = true
+	}
+	return clean, lets
+}
+
+// sharedDirsErr is why no new name is free whatever it is, nil when that
+// is not known: the directory every new name's certificate goes into, or
+// that of every new name's zone directory, cannot be made. checkPath
+// refuses each name for it.
+func (s *mweState) sharedDirsErr() error {
+	f := MweFilesFor(mwePath(s.dir, s.o.Role, "x"))
+	dirs := []dirToMake{{filepath.Dir(f.CertFile), "the MWEs' certificate directory"}}
+	if s.g.Zones {
+		dirs = append(dirs, dirToMake{filepath.Dir(f.ZonesDir), "the directory of the MWEs' zone directories"})
+	}
+	for _, d := range dirs {
+		if err := checkDirCreatable(d.dir, d.what); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // mweOfferCommand is the config mwe command a refusal offers: run with the
@@ -949,26 +1015,71 @@ func mweDirFlag(o mweOptions) string {
 // existsRefusal is the refusal for a daemon config that exists: config
 // mwe writes over none, and none beside it. Without --name it offers the
 // command for another daemon of the role and, when no entry names the
-// file, the config add that adds its entry.
+// file, the config add that adds its entry if config add takes it
+// (addExisting), else config add's refusal.
 func (s *mweState) existsRefusal(path string) error {
 	msg := fmt.Sprintf("%s exists. config mwe does not write over a daemon config, nor an MWE beside it.", path)
 	if s.o.Name != "" {
 		// A --name whose file exists is held as a name an entry holds is
 		// (Johan's ruling on Q1): refused with the command that takes a
 		// free one.
-		return s.refusal(msg+" Choose another --name or --dir, or remove the file", ". For another daemon of the role:", ".")
+		return s.refusal(msg, "Choose another --name or --dir, or remove the file", ". For another daemon of the role:")
 	}
 	var b strings.Builder
 	b.WriteString(textAfter("Error: ", msg))
 	if mweNamedBy(path, s.existing) == nil && !s.unreadable {
-		b.WriteString("\nNo entry names it. If it is a daemon to keep, add its entry:\n")
-		b.WriteString(commandLines(cliFor(s.o.CliConfig)+" config add "+shellQuote(path), 3))
+		switch add, err := s.addExisting(path); {
+		case err != nil:
+			b.WriteString("\nNo entry names it, and config add would not add it:\n")
+			b.WriteString(indentLines(wrapLong(err.Error(), 69), 3))
+		case add != "":
+			b.WriteString("\nNo entry names it. If it is a daemon to keep, add its entry:\n")
+			b.WriteString(commandLines(add, 3))
+		}
 	}
-	if name := s.mweFreeName(); name != "" {
+	switch name, why := s.mweFreeName(); {
+	case name != "":
 		b.WriteString("\nFor another daemon of the role, give it a name:\n")
 		b.WriteString(commandLines(mweOfferCommand(s.o, s.g, name, s.ports, s.used), 3))
+	case why != nil:
+		b.WriteString("\n" + textAfter("", "For another daemon of the role, no --name would do: "+why.Error()+"."))
 	}
 	return errors.New(b.String())
+}
+
+// addExisting is the config add that adds the entry of the daemon config
+// at path, which exists and which no entry names, as existsRefusal prints
+// it: with --file when the CLI config's list is in another file, as
+// RunConfigMwe's AddCmd has it. It is tried first as config add's dry
+// run, which writes nothing, so that the command printed is one config
+// add takes: the error is its refusal (a file that is no daemon config,
+// an address an entry uses). "" when config add would find an entry for
+// the daemon already.
+func (s *mweState) addExisting(path string) (string, error) {
+	add := AddOptions{Ctx: s.o.Ctx, CliConfig: s.o.CliConfig, DaemonConfig: path, DryRun: true,
+		CommandWordTaken: s.o.CommandWordTaken, CommandExists: s.o.CommandExists}
+	cmd := cliFor(s.o.CliConfig) + " config add"
+	probe := ApiDetails{Name: s.probeName(), Role: s.o.Role, ConfigFile: path}
+	if target, err := mweAddTarget(s.o.CliConfig, probe, s.existing); err == nil && resolvedPath(target) != resolvedPath(s.o.CliConfig) {
+		add.TargetFile = target
+		cmd += " --file " + shellQuote(target)
+	}
+	res, err := AddDaemonConfig(add)
+	switch {
+	case err != nil:
+		return "", err
+	case res.AlreadyKnown != "":
+		return "", nil
+	}
+	return cmd + " " + shellQuote(path), nil
+}
+
+// probeName is a name no entry has, for an entry added without writing
+// to find the file that takes it (mweAddTarget).
+func (s *mweState) probeName() string {
+	return freeName("mwe-probe", func(n string) bool {
+		return slices.ContainsFunc(s.existing, func(e ApiDetails) bool { return e.Name == n })
+	})
 }
 
 // mweSystemConfigDir is the system's directory of daemon configs, which
@@ -1317,6 +1428,20 @@ func mweDaemonName(role string) string {
 		return daemonName(d.DefaultConfig)
 	}
 	return "tdns-" + role
+}
+
+// wrapLong is s with each line longer than n wrapped at n, but for one
+// that starts with a space: a command, which commandLines laid out.
+func wrapLong(s string, n int) string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		if len(l) <= n || strings.HasPrefix(l, " ") {
+			out = append(out, l)
+			continue
+		}
+		out = append(out, wrapText(l, n)...)
+	}
+	return strings.Join(out, "\n")
 }
 
 // indentLines is s with every line indented by n spaces.

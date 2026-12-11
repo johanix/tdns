@@ -335,7 +335,7 @@ templates:
 zones: []
    # - name:      secondary.example.
    #   template:  basic-secondary
-   #   zonefile:  {{ZONESDIR}}/secondary.example.zone
+   #   zonefile:  {{ZONEFILE:secondary.example.zone}}
    #   primaries:
    #      - { addr: "192.0.2.1:53", key: NOKEY }
    #   allow-notify:
