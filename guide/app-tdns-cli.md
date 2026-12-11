@@ -109,10 +109,18 @@ Nothing is written unless all of these hold:
   loads the CLI config as the CLI does. A list written inline (flow
   style, `apiservers: []`), which `config add` does not edit, is refused.
 
-A refusal prints the command that passes these checks: with `--name` for
-a free name, and with `--api-port` and `--dns-port` when the ports it
-would take are in use, as they are for a second daemon of a role. It
-names the same CLI config as the run, with `--config` when one was given.
+A refusal prints the command that passes these checks, and every other
+check of the run, so that it works as printed: with `--name` for a free
+name, and with `--api-port` and `--dns-port` when the ports it would
+take are in use, as they are for a second daemon of a role. A free name
+is one whose files are free too: no entry names its config, and no
+leftover of its stem (half a certificate pair, an access file that does
+not load) is in the way. It names the same CLI config as the run, with
+`--config` when one was given, and `--dir` as typed. What no other name
+or port would change, such as a client certificate that is not usable,
+a `--dir` that cannot be made or a list written inline, is refused
+first, with no command. When no free name is found, a refused name gets
+no command either.
 
 The daemon's access file (`D/<stem>-access.yaml`) is written too, with
 your client entry commented out: network access is arranged, but stays
@@ -147,18 +155,20 @@ the reason is a permission root has and the run lacks.
 The daemon config names, in its first lines, the command that generated
 it and the `config check` of its entry, each with `--config` when the
 run read another CLI config than the default. A relative `--config` or
-`--dir` is written there, and in the access file's `config update`, as
-an absolute path, so that the commands run from any directory. The
-commands printed on the terminal keep `--config` as you typed it.
+`--dir` is written there as an absolute path, and so is a relative
+`--config` in the access file's `config update` (which has no `--dir`),
+so that the commands run from any directory. The commands printed on
+the terminal keep `--config` and `--dir` as you typed them.
 
 `tdns-cli <entry> config mwe`, under a daemon's own command word, is the
 older form. It writes `tdns-<role>.yaml` in `--dir` (or `<file>.mwe` beside
 an existing one, which then shares that config's certificate, zones,
-database and log) and adds no entry. A `.mwe` left by an earlier run is
+database and log) and adds no entry. A relative `--dir` is written into
+its files as absolute paths too. A `.mwe` left by an earlier run is
 replaced, and kept when the run fails. Under an instance's command word
 (`signer`, an instance of auth) it is not run: it names the command
 word of the instance's role instead (`tdns-cli auth config mwe`, with
-`--config` when the run had one).
+`--config` when the run had one and `--dir` as typed when given).
 
 ## Commands for a daemon
 
