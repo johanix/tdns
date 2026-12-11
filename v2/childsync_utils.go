@@ -24,6 +24,12 @@ type UpdateResult struct {
 	EDESender    string
 	Rcode        int
 	TargetStatus map[string]TargetUpdateStatus
+	// Authenticated: the answer carried a SIG(0) by the UPDATE Receiver's
+	// key that verified, over the UPDATE and the answer, and the child
+	// trusts that key (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+	// §"Mutual Authentication"; update_response_auth.go). Only a child
+	// UPDATE sent to a receiver known by name (sendChildUpdate) can be.
+	Authenticated bool
 }
 
 type TargetUpdateStatus struct {
@@ -119,6 +125,32 @@ func SendUpdate(ctx context.Context, msg *dns.Msg, zonename string, addrs []stri
 // rejection rcode, and the cancellation handling in exchangeCancellable -- is
 // subtle and hard-won, and a second copy of it would drift.
 func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []string, provider dns.TsigProvider) (int, UpdateResult, error) {
+	return sendUpdateTo(ctx, msg, zonename, addrs, provider, nil)
+}
+
+// sendChildUpdate sends a child's signed UPDATE to the parent's UPDATE
+// Receiver rcv, with SendUpdate's transport and return contract, and
+// authenticates each answer (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Mutual Authentication", updateReceiver.authenticate). An answer the child
+// disregards -- the receiver's key is trusted and the answer is not signed by
+// it -- counts as no answer from that address. If every address answered
+// only that way, or not at all, the error is ErrUpdateUnreachable, as for a
+// timeout, and the caller's retry engine retries. ur.Authenticated says
+// whether the answer returned was authenticated.
+//
+// Every child UPDATE goes through here: delegation sync, DS delivery,
+// bootstrap, rollover and the null UPDATE.
+func sendChildUpdate(ctx context.Context, msg *dns.Msg, zonename string, rcv *updateReceiver) (int, UpdateResult, error) {
+	if rcv == nil {
+		return 0, UpdateResult{}, fmt.Errorf("UPDATE to %s: no UPDATE Receiver to send it to", zonename)
+	}
+	return sendUpdateTo(ctx, msg, zonename, rcv.addresses(), nil, rcv)
+}
+
+// sendUpdateTo is sendUpdateVia, and sendChildUpdate when rcv is set: then the
+// UPDATE is sent as packed once here and each answer is read as received, so
+// that the receiver's SIG(0), which covers both, can be checked.
+func sendUpdateTo(ctx context.Context, msg *dns.Msg, zonename string, addrs []string, provider dns.TsigProvider, rcv *updateReceiver) (int, UpdateResult, error) {
 	if zonename == "" {
 		lgDns.Error("SendUpdate: zone name not specified")
 		return 0, UpdateResult{}, fmt.Errorf("zone name not specified")
@@ -171,6 +203,18 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 	var lastEDEFound bool
 	var lastEDECode uint16
 	var lastEDEMessage, lastEDESender string
+	var lastAuthenticated bool
+	var lastDisregarded error
+
+	// The UPDATE as it goes on the wire, for the receiver's SIG(0) on the
+	// answer, which covers it (RFC 2931 §3.1).
+	var query []byte
+	if rcv != nil {
+		var err error
+		if query, err = msg.Pack(); err != nil {
+			return 0, ur, fmt.Errorf("UPDATE to %s: packing it: %v", zonename, err)
+		}
+	}
 
 	for _, dst := range addrs {
 		lgDns.Debug("sending DNS UPDATE", "zone", zonename, "dst", dst,
@@ -182,7 +226,14 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 		if cerr := ctx.Err(); cerr != nil {
 			return 0, UpdateResult{}, fmt.Errorf("UPDATE to %s abandoned: %w", zonename, cerr)
 		}
-		res, _, err := exchangeCancellable(ctx, client, msg, dst)
+		var res *dns.Msg
+		var resWire []byte
+		var err error
+		if rcv != nil {
+			res, resWire, err = exchangeRawCancellable(ctx, client, query, msg.Id, dst)
+		} else {
+			res, _, err = exchangeCancellable(ctx, client, msg, dst)
+		}
 		if err != nil {
 			// A cancel DURING the exchange arrives here as an ordinary error,
 			// and must not be filed as one. Falling through would record a
@@ -232,6 +283,26 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 			continue
 		}
 
+		authenticated := false
+		if rcv != nil {
+			auth, aerr := rcv.authenticate(ctx, query, resWire, res)
+			if aerr != nil {
+				// As if no answer had come from dst: the next address is
+				// tried, and with none left the caller retries as for a
+				// timeout.
+				lgDns.Warn("disregarding the UPDATE Receiver's answer, as if none had come",
+					"zone", zonename, "receiver", rcv.name(), "dst", dst, "rcode", rcodeName(res.Rcode), "err", aerr)
+				ur.TargetStatus[dst] = TargetUpdateStatus{
+					Error:    true,
+					ErrorMsg: disregardedSummary(aerr),
+					Sender:   dst,
+				}
+				lastDisregarded = aerr
+				continue
+			}
+			authenticated = auth
+		}
+
 		edeFound, edeCode, edeMessage = edns0.ExtractEDEFromMsg(res)
 		lgDns.Debug("ExtractEDEFromMsg result", "edeFound", edeFound, "edeCode", edeCode, "edeMessage", edeMessage)
 		edeSender := ""
@@ -247,7 +318,7 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 			Sender:     edeSender,
 		}
 
-		lastRcode, gotResponse = res.Rcode, true
+		lastRcode, gotResponse, lastAuthenticated = res.Rcode, true, authenticated
 		lastEDEFound, lastEDECode, lastEDEMessage, lastEDESender = edeFound, edeCode, edeMessage, edeSender
 
 		if res.Rcode != dns.RcodeSuccess {
@@ -258,6 +329,7 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 			lgDns.Debug("got rcode NOERROR", "response", res.String())
 			ur.Rcode = res.Rcode
 			ur.EDEFound, ur.EDECode, ur.EDEMessage, ur.EDESender = edeFound, edeCode, edeMessage, edeSender
+			ur.Authenticated = authenticated
 			return res.Rcode, ur, nil
 		}
 	}
@@ -271,7 +343,15 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 			"addresses", addrs, "rcode", dns.RcodeToString[lastRcode], "ede", lastEDECode, "edeMsg", lastEDEMessage)
 		ur.Rcode = lastRcode
 		ur.EDEFound, ur.EDECode, ur.EDEMessage, ur.EDESender = lastEDEFound, lastEDECode, lastEDEMessage, lastEDESender
+		ur.Authenticated = lastAuthenticated
 		return lastRcode, ur, nil
+	}
+
+	// Answers that were disregarded are no answers
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Mutual
+	// Authentication"): the same as a timeout to the caller, which retries.
+	if lastDisregarded != nil {
+		return 0, ur, fmt.Errorf("%w: %v: %w", ErrUpdateUnreachable, addrs, lastDisregarded)
 	}
 
 	// No address produced a DNS response at all — a genuine transport failure.

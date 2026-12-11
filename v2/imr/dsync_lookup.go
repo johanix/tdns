@@ -27,9 +27,10 @@ type DsyncResult struct {
 	// The API scheme consults it, and it is not optional there: the DSYNC
 	// record names the target whose URI says where a BEARER credential gets
 	// sent, so an unvalidated chain is an attacker's endpoint. The UPDATE
-	// scheme consults it for the responses it ACTS ON (keystate_verify.go):
-	// the target is the UPDATE Receiver's identity, whose published KEY the
-	// child trusts to authenticate KeyState responses and whose SVCB
+	// scheme consults it for the responses it ACTS ON
+	// (update_response_auth.go in package tdns): the target is the UPDATE
+	// Receiver's identity, whose published KEY the child trusts to
+	// authenticate the receiver's answers to UPDATEs and whose SVCB
 	// advertisement steers bootstrap, so an unvalidated DSYNC would let a
 	// forged target choose that identity. Sending the UPDATE itself needs no
 	// gate -- a misdirected SIG(0)-signed message leaks nothing -- which is

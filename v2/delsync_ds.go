@@ -610,12 +610,14 @@ func (zd *ZoneData) sendDSViaUpdate(ctx context.Context, kdb *KeyDB, imr *Imr, s
 		return out, fmt.Errorf("sendDSViaUpdate: %w", err)
 	}
 
-	rcode, ur, err := SendUpdate(ctx, smsg, parent, target.Addresses)
+	rcode, ur, err := sendChildUpdate(ctx, smsg, parent, newUpdateReceiver(kdb, Globals.Imr(), target))
 	out.Rcode = rcode
 	out.UpdateResult = ur
 	if err != nil {
-		// A network-layer failure: timeout, no route, connection refused.
-		// The parent's own refusals come back as an rcode without an error.
+		// A network-layer failure: timeout, no route, connection refused,
+		// or only answers the child disregards (the receiver's key is
+		// trusted and they are not signed by it). The parent's own refusals
+		// come back as an rcode without an error.
 		out.Category = SoftfailTransport
 		return out, err
 	}

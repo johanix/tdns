@@ -113,6 +113,46 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 - **Integration**: 
   - ER option extraction in `ExtractFlagsAndEDNS0Options()`
   - Error channel query handling in `DefaultQueryHandler()` for reporter app type
+- **Report-Channel in a child's UPDATEs** (§6.1): with
+  `parentsync.update.report-channel` set, every UPDATE a child sends its
+  parent (delegation sync, DS delivery, bootstrap, key roll, null UPDATE)
+  carries the option naming that agent domain, inside the OPT and so covered
+  by the SIG(0) (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Sending the
+  UPDATE"; `signChildUpdate`, `tdns/v2/childsync_null_update.go`)
+
+---
+
+## DNS UPDATE and SIG(0)
+
+### RFC 2931 - DNS Request and Transaction Signatures (SIG(0))
+**Status**: ✅ Supported  
+**Implementation**: `tdns/v2/sign.go`, `tdns/v2/sig0_validate.go`, `tdns/v2/update_response_auth.go`, and `SignResponse`/`VerifyResponse` in the johanix/dns fork  
+**Notes**: 
+- **Request signatures**: a child signs its UPDATEs with its SIG(0) key; the
+  UPDATE Receiver verifies the signature over the request as received, not
+  over a re-pack (`requestWire`)
+- **Response signatures (§3.1)**: an UPDATE Receiver that publishes a KEY at
+  its DSYNC UPDATE target signs every answer to a delegation-management
+  UPDATE with it, whatever the RCODE, signer name = the target. The signature
+  covers the request as received, SIG(0) included, and then the response, so
+  an answer cannot be replayed as the answer to another UPDATE. An answer to
+  a TSIG-signed UPDATE is TSIG-signed instead
+- **Response verification**: the child verifies the answer over the bytes it
+  sent and the bytes it received. With a trusted receiver key (DNSSEC-secure
+  KEY and DSYNC RRsets, or trusted in the truststore) an answer that does not
+  verify is disregarded and the UPDATE retried, after one fresh lookup of the
+  KEY; with none the answer is acted on unauthenticated
+
+### draft-ietf-dnsop-delegation-mgmt-via-ddns-03 - Delegation Management via SIG(0)-signed DNS UPDATE
+**Status**: ✅ Implemented (Internet-Draft, version -03)  
+**Implementation**: `tdns/v2/updateresponder.go` (UPDATE Receiver), `tdns/v2/childsync_utils.go`, `tdns/v2/delsync_*.go`, `tdns/v2/ops_key.go` (child)  
+**Notes**: 
+- Bootstrap by a self-signed UPDATE, validation by at-apex, via-ns,
+  unsigned or manual, key rollover, and the null UPDATE by which the child
+  learns what the parent holds about its key
+- Mutual authentication (§"Mutual Authentication"), as RFC 2931 above
+- The KeyState EDNS(0) option of earlier versions is neither sent nor
+  answered
 
 ---
 
@@ -370,7 +410,8 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
   (`edns0.BadVersResponse()`). tdns-auth does not check the version yet.
 - Custom EDNS(0) options:
   - OTS (Option Code 65001) - Transport Signaling
-  - KeyState (Option Code 65002) - SIG(0) key state communication
+  - KeyState (Option Code 65002) - SIG(0) key state communication; the
+    codec only, the option is neither sent nor answered (see below)
   - Report (Option Code 65003) - Error reporting
   - PRIVACY (Option Code 65007) - transport privacy request (query) and
     status (response), one octet
@@ -404,12 +445,16 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 - Alternative to SVCB for transport discovery
 
 ### KeyState EDNS(0) Option
-**Status**: ✅ Implemented (Proprietary)  
+**Status**: Codec only (Proprietary)  
 **Implementation**: `tdns/v2/edns0/edns0_keystate.go`  
 **Notes**: 
 - Custom EDNS(0) option for SIG(0) key state communication
-- Enables child-to-parent key validation status exchange
-- Used in key bootstrapping process
+- No longer on the wire: under draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+  the child learns what the parent holds about its key from the RCODE of a
+  null UPDATE, and a query carrying the option gets the answer it would get
+  without it
+- The type, its constants and `KeyStateToString` remain: the child reports
+  the parent's answer to a null UPDATE as a KeyState code
 
 ---
 

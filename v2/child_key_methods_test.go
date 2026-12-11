@@ -331,8 +331,8 @@ func TestSilenceNeverRecordsAFailure(t *testing.T) {
 	if sk == nil || sk.Trusted || sk.ValidationFailed {
 		t.Fatalf("after silence: %+v, want the key known, neither trusted nor failed", sk)
 	}
-	if ks, _ := kdb.GetKeyStatus(vfChild, keyid); ks.KeyState != edns0.KeyStateBootstrapAutoOngoing {
-		t.Errorf("KeyState %d, want %d (in progress)", ks.KeyState, edns0.KeyStateBootstrapAutoOngoing)
+	if ede := knownUntrustedKeyEDE(sk, false); ede != edns0.EDESig0KeyKnownButNotTrusted {
+		t.Errorf("a null UPDATE would be answered EDE %d, want %d (known, not yet trusted)", ede, edns0.EDESig0KeyKnownButNotTrusted)
 	}
 }
 

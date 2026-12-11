@@ -30,7 +30,7 @@ import (
 
 // parentSyncStatusTimeout bounds the whole report. It makes up to four kinds
 // of network query -- the DSYNC discovery, a target address lookup per scheme,
-// the parent-vs-zone comparison and (child role) a KeyState inquiry -- and an
+// the parent-vs-zone comparison and (child role) a null UPDATE -- and an
 // operator command must not hang on a parent that does not answer.
 const parentSyncStatusTimeout = 15 * time.Second
 

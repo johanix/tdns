@@ -80,7 +80,7 @@ func fakeNullUpdateParent(t *testing.T, rcode int, err error) *nullUpdateParent 
 	nullUpdateTarget = func(context.Context, *Imr, string) (string, *DsyncTarget, error) {
 		return "example.", &DsyncTarget{Name: "updates.example.", Addresses: []string{"192.0.2.53:53"}}, nil
 	}
-	nullUpdateSend = func(ctx context.Context, m *dns.Msg, zone string, addrs []string) (int, UpdateResult, error) {
+	nullUpdateSend = func(ctx context.Context, m *dns.Msg, zone string, rcv *updateReceiver) (int, UpdateResult, error) {
 		p.sent = append(p.sent, m.Copy())
 		if p.err != nil {
 			return 0, UpdateResult{}, p.err
@@ -322,7 +322,7 @@ func TestADelegationUpdateIsSignedAnewForEachAttempt(t *testing.T) {
 
 	m := new(dns.Msg)
 	m.SetUpdate("example.")
-	rcode, _, err := zd.sendUpdateAttempts(context.Background(), kdb, m, "example.", []string{addr}, 5, time.Millisecond)
+	rcode, _, err := zd.sendUpdateAttempts(context.Background(), kdb, m, "example.", addressReceiver([]string{addr}), 5, time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
 	if err != nil || rcode != dns.RcodeSuccess {

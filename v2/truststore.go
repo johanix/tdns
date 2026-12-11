@@ -423,9 +423,9 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 	case "validation-failed":
 		// The parent's automatic verification of this child key exhausted its
 		// attempts (TriggerChildKeyVerification). Recorded on the row so the
-		// KeyState inquiry reports KEY_VALIDATION_FAILED(8) rather than
-		// "in progress", and the UPDATE-response EDE says KEY-VALIDATION-FAILED
-		// -- across a restart. Never marks a trusted key (the WHERE clause):
+		// UPDATE-response EDE, a null UPDATE's included, says
+		// KEY-VALIDATION-FAILED rather than "in progress" -- across a
+		// restart. Never marks a trusted key (the WHERE clause):
 		// an operator's trust decision outranks an automatic failure.
 		res, err = tx.Exec(childsig0keyfailedsql, tp.ValidationError, time.Now().UTC().Format(time.RFC3339),
 			tp.Keyname, tp.Keyid)
@@ -723,9 +723,8 @@ func (zd *ZoneData) FindSig0TrustedKey(signer string, keyid uint16) (*Sig0Key, e
 }
 
 // FindSig0TrustedKey is the KeyDB-level lookup behind ZoneData.FindSig0TrustedKey,
-// for callers that have no zone in hand -- the child verifying a parent's
-// KeyState response looks up the UPDATE Receiver's key here (keystate_verify.go).
-// The record's Trusted flag is returned, not enforced; callers decide.
+// for callers that have no zone in hand. The record's Trusted flag is
+// returned, not enforced; callers decide.
 func (kdb *KeyDB) FindSig0TrustedKey(signer string, keyid uint16) (*Sig0Key, error) {
 	mapkey := fmt.Sprintf("%s::%d", signer, keyid)
 

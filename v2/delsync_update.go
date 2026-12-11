@@ -46,7 +46,7 @@ func (zd *ZoneData) sendDelegationUpdate(ctx context.Context, kdb *KeyDB,
 		"zone", zd.ZoneName, "target", target.Name, "addresses", target.Addresses, "port", target.Port,
 		"mode", mode, "update", strings.Join(ZoneUpdateActionsSummary(m.Ns), "; "))
 
-	rcode, ur, err := zd.sendUpdateAttempts(ctx, kdb, m, parent, target.Addresses, attempts, initialDelay)
+	rcode, ur, err := zd.sendUpdateAttempts(ctx, kdb, m, parent, newUpdateReceiver(kdb, Globals.Imr(), target), attempts, initialDelay)
 	if err != nil {
 		return "", 0, ur, err
 	}

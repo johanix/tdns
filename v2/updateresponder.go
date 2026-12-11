@@ -132,7 +132,11 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 	// it gets, whenever that is written: see syncLogUpdateWriter. Updates that
 	// turn out not to be a child's are not recorded.
 	slw := &syncLogUpdateWriter{ResponseWriter: dur.ResponseWriter}
-	w := dns.ResponseWriter(slw)
+	// The UPDATE Receiver signs its answers with its own SIG(0) key
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Mutual
+	// Authentication"); see receiverSigningWriter for which.
+	rsw := &receiverSigningWriter{ResponseWriter: slw, req: dur.Msg, wire: dur.Wire, status: dur.Status}
+	w := dns.ResponseWriter(rsw)
 	r := dur.Msg
 	qname := dur.Qname
 	if dur.Status != nil && dur.Status.SourceAddr == "" && dur.ResponseWriter != nil {
@@ -189,8 +193,10 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 	}
 	// From here on the zone being updated is the one found. It differs from
 	// the zone section when that names a name inside a served zone, and the
-	// updater looks the zone up by this name.
+	// updater looks the zone up by this name. Its UPDATE Receiver signs the
+	// answers.
 	zone = zd.ZoneName
+	rsw.zd = zd
 
 	// RFC 2136 §3.4.1.3: every record in the update section must be in the
 	// zone being updated. Nothing else enforces it: the classifiers look only

@@ -556,12 +556,10 @@ func (zd *ZoneData) TrustUpdate(r *dns.Msg, us *UpdateStatus) error {
 
 // knownUntrustedKeyEDE picks the draft-ietf-dnsop-delegation-mgmt-via-ddns-03
 // §"Interpretation of the Response" EDE for an UPDATE signed by a key the
-// receiver knows but does not trust,
-// with the same precedence childKeyState gives the KeyState codes 10/8/9:
-// under a manual policy the actionable state is "manual bootstrap required"
-// whatever automatic verification did; otherwise a recorded verification
-// failure says waiting will not help; otherwise bootstrap is still in
-// progress ("known, but not yet trusted").
+// receiver knows but does not trust. Under a manual policy the actionable
+// state is "manual bootstrap required" whatever automatic verification did;
+// otherwise a recorded verification failure says waiting will not help;
+// otherwise bootstrap is still in progress ("known, but not yet trusted").
 func knownUntrustedKeyEDE(key *Sig0Key, manual bool) uint16 {
 	if manual {
 		return edns0.EDESig0ManualBootstrapRequired

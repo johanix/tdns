@@ -147,7 +147,15 @@ to print.`,
 	inquire := &cobra.Command{
 		Use:   "inquire",
 		Short: "Ask the parent about the SIG(0) key (null UPDATE)",
-		Run:   inquireRun,
+		Long: `Send the parent a null UPDATE signed with the zone's active SIG(0)
+key, and print what the parent holds that key as: trusted, unknown,
+or known and not yet trusted.
+
+"authenticated": the answer carried a valid SIG(0) by the parent's
+UPDATE Receiver, whose key this server trusts. "not authenticated":
+it trusts no key for the receiver, and acted on the answer as it
+came.`,
+		Run: inquireRun,
 	}
 	// The retired agent subtree spelled this "inquire update", with "inquire"
 	// as a bare prefix. Kept as a hidden child so that spelling still runs,

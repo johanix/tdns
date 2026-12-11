@@ -55,7 +55,7 @@ type rolloverParent struct {
 	during  func(m *dns.Msg)
 }
 
-func (fp *rolloverParent) send(ctx context.Context, m *dns.Msg, zone string, addrs []string) (int, UpdateResult, error) {
+func (fp *rolloverParent) send(ctx context.Context, m *dns.Msg, zone string, rcv *updateReceiver) (int, UpdateResult, error) {
 	tx, err := fp.kdb.Begin("fake parent")
 	if err != nil {
 		fp.t.Errorf("keystore transaction held across UPDATE %d: %v", len(fp.sent)+1, err)

@@ -30,4 +30,4 @@ require (
 )
 
 // The same replace as every module that requires miekg/dns (see v2/go.mod).
-replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6
+replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.7

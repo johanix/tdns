@@ -49,36 +49,12 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 
 	lgHandler.Debug("query received", "qname", qname, "opcode", dns.OpcodeToString[r.Opcode], "opcodeNum", r.Opcode, "DO", msgoptions.DO, "qtype", dns.TypeToString[qtype], "from", w.RemoteAddr())
 
-	// If the query contains a KeyState EDNS(0) option and we are a parent zone,
-	// process the KeyState request and wrap the ResponseWriter to attach the
-	// response option to whatever DNS reply is sent. Per draft-berra-dnsop-keystate-03,
-	// the response is also signed with the UPDATE Receiver's SIG(0) key.
-	if msgoptions.KeyState != nil && kdb != nil {
-		if zd := keyStateInquiryZone(qname); zd != nil && zd.Option(OptChildSync) {
-			lgHandler.Debug("processing KeyState option from query", "qname", qname, "keyid", msgoptions.KeyState.KeyID, "state", msgoptions.KeyState.KeyState)
-			ksResponse, err := kdb.ProcessKeyState(msgoptions.KeyState, qname)
-			if err != nil {
-				lgHandler.Error("failed to process KeyState option", "err", err)
-			} else {
-				ksWriter := &keyStateResponseWriter{
-					ResponseWriter:   w,
-					keyStateResponse: ksResponse,
-				}
-				// Look up the parent's UPDATE Receiver SIG(0) key for signing
-				signerName := DsyncUpdateTargetName(zd.ZoneName)
-				if signerName != "" {
-					sak, err := kdb.GetSig0Keys(signerName, Sig0StateActive)
-					if err != nil {
-						lgHandler.Debug("no SIG(0) key for KeyState response signing", "signer", signerName, "err", err)
-					} else {
-						ksWriter.sig0Signer = signerName
-						ksWriter.sig0Keys = sak
-					}
-				}
-				w = ksWriter
-			}
-		}
-	}
+	// A KeyState EDNS(0) option on a query is not answered: it is ignored,
+	// and the query gets the answer it would get without it
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Bootstrapping the
+	// Child's Key": the child learns what the parent holds its key as from
+	// the answer to a null UPDATE, not from a query option). RFC 6891 §6.1.2:
+	// an unknown option is ignored.
 
 	// Check if this is a reporter app handling error channel queries (RFC9567)
 	if Globals.App.Type == AppTypeReporter {
@@ -186,7 +162,7 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 	lgHandler.Debug("query refers to zone", "qname", qname, "zone", zd.ZoneName)
 
 	lgHandler.Debug("app mode check", "appMode", AppTypeToString[Globals.App.Type])
-	if Globals.App.Type == AppTypeAgent && !agentAnswersKeyStateInquiry(zd, qtype, msgoptions) {
+	if Globals.App.Type == AppTypeAgent {
 		lgHandler.Debug("agent mode, refusing ordinary query", "qname", qname)
 		replyRcode(w, r, msgoptions, dns.RcodeRefused)
 		return nil
@@ -247,51 +223,6 @@ func replyRcode(w dns.ResponseWriter, r *dns.Msg, msgoptions *edns0.MsgOptions, 
 	m.SetRcode(r, rcode)
 	respondEDNS(m, r, msgoptions)
 	w.WriteMsg(m)
-}
-
-// keyStateInquiryZone is the zone whose UPDATE Receiver answers a KeyState
-// inquiry for qname, or nil when this server hosts none.
-//
-// The inquiry names the child: qname is the name of the key it asks about.
-// What it asks about is held on the parent side of that name, as a DS is, and
-// the reply is signed by the parent's UPDATE Receiver. So the zone is the
-// nearest hosted zone strictly above qname (FindParentZone, as for a DS query
-// and for a NOTIFY(CDS/CSYNC)), and not the longest match for qname.
-//
-// The longest match was used here, and it is the child itself on a server
-// that hosts the child zone as well as its parent: the owner's primary of a
-// zone that is also the primary of that zone's parent. The child zone offers
-// no childsync, so the inquiry was answered as an ordinary KEY query, with no
-// KeyState option and no signature, and the child could never learn what the
-// parent holds its key as. For a name that is not the apex of a hosted zone
-// the two lookups find the same zone.
-func keyStateInquiryZone(qname string) *ZoneData {
-	return FindParentZone(qname)
-}
-
-// agentAnswersKeyStateInquiry is the one carve-out from "an agent answers no
-// ordinary query".
-//
-// A child verifying its SIG(0) key with its parent sends a KEY query carrying
-// the KeyState EDNS(0) option to the parent's DSYNC UPDATE target
-// (queryKeyState), and treats any rcode but NOERROR as failure. When a
-// tdns-agent is that target -- a childsync parent it fronts as a secondary --
-// the blanket refusal sat BELOW the KeyState wrapper installed at the top of
-// DefaultQueryHandler, so the inquiry got a REFUSED reply with the option
-// attached, and the channel was dead against every agent.
-//
-// The carve-out is exactly the inquiry, as newKeyStateInquiryMsg builds it:
-// a KEY query carrying a KeyState option in the inquiry state, for a name in
-// a zone that offers childsync. Then the query falls through to
-// QueryResponder as it does on tdns-auth, which for a delegation point is a
-// referral. Everything else the agent is asked stays refused: the agent is
-// not in the NS set and must not look like it is, and a KeyState option
-// stapled to some other query must not open it up.
-func agentAnswersKeyStateInquiry(zd *ZoneData, qtype uint16, opts *edns0.MsgOptions) bool {
-	if zd == nil || opts == nil || opts.KeyState == nil || !zd.Option(OptChildSync) {
-		return false
-	}
-	return qtype == dns.TypeKEY && opts.KeyState.KeyState == edns0.KeyStateInquiryKey
 }
 
 // RegisterDefaultQueryHandlers registers the default zone-based query handler.
