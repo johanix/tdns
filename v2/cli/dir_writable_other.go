@@ -10,3 +10,9 @@ package cli
 func dirWritable(p string) error {
 	return nil
 }
+
+// fileWritable is not checked where there is no access(2), as dirWritable
+// is not.
+func fileWritable(p string) error {
+	return nil
+}

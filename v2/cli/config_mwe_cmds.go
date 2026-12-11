@@ -245,9 +245,9 @@ func mweTreeCommand(cmd *cobra.Command, dir string) string {
 
 // mweDirAbs is the per-entry config mwe's --dir made absolute, for the
 // paths and the command its files name: "" is the current directory, as
-// it always was for the files, so that an empty --dir writes no
-// relative path into them either. mweAbs keeps "" for the CLI config, whose "" is the
-// tool's default.
+// it always was for the files, so that an empty --dir writes no relative
+// path into them either. mweAbs keeps "" for the CLI config, whose "" is
+// the tool's default.
 func mweDirAbs(dir string) string {
 	if a, err := filepath.Abs(dir); err == nil {
 		return a
@@ -467,35 +467,45 @@ func newMweTemplate(p MweParams) mweTemplate {
 	}
 }
 
-// render substitutes the placeholders in tmpl. Placeholders in {{...}}
-// form avoid fmt verb collisions with the %s zone pattern shown in a
-// comment. The paths in YAML values ({{CERT}}, {{KEY}}, {{DB}}, {{LOG}},
-// and {{ZONEFILE:<name>}}, the zone file <name> in the zone directory)
-// are YAML scalars, quoted when YAML would misread them plain
-// (yamlScalar): a --dir with ": " or " #" in it would otherwise make the
-// config invalid, or cut the path at a comment.
-// {{ZONESDIR}} is the zone directory as is, for the comments.
+// render substitutes the placeholders in tmpl, all in one pass, so that
+// no value substituted (a path with "{{ROLE}}" in it, say) is read again
+// as a placeholder. Placeholders in {{...}} form avoid fmt verb collisions
+// with the %s zone pattern shown in a comment. The paths in YAML values
+// ({{CERT}}, {{KEY}}, {{DB}}, {{LOG}}, and {{ZONEFILE:<name>}}, the zone
+// file <name> in the zone directory) are YAML scalars, quoted when YAML
+// would misread them plain (yamlScalar): a --dir with ": " or " #" in it
+// would otherwise make the config invalid, or cut the path at a comment.
+// {{ZONESDIR}} is the zone directory as is, for the comments. A
+// placeholder render does not know is left as it is.
 func (t mweTemplate) render(tmpl string) string {
-	tmpl = mweZonefile.ReplaceAllStringFunc(tmpl, func(m string) string {
-		return yamlScalar(filepath.Join(t.files.ZonesDir, mweZonefile.FindStringSubmatch(m)[1]))
+	vals := map[string]string{
+		"ROLE":      t.role,
+		"GENERATED": t.generated,
+		"CHECK":     t.check,
+		"DIR":       t.files.Dir,
+		"ZONESDIR":  t.files.ZonesDir,
+		"CERT":      yamlScalar(t.files.CertFile),
+		"KEY":       yamlScalar(t.files.KeyFile),
+		"DB":        yamlScalar(t.files.DBFile),
+		"LOG":       yamlScalar(t.files.LogFile),
+		"APIPORT":   strconv.Itoa(t.ports.API),
+		"DNSPORT":   strconv.Itoa(t.ports.DNS),
+	}
+	return mwePlaceholder.ReplaceAllStringFunc(tmpl, func(m string) string {
+		sm := mwePlaceholder.FindStringSubmatch(m)
+		switch v, ok := vals[sm[1]]; {
+		case sm[1] == "ZONEFILE" && sm[2] != "":
+			return yamlScalar(filepath.Join(t.files.ZonesDir, sm[2][1:]))
+		case ok && sm[2] == "":
+			return v
+		}
+		return m
 	})
-	return strings.NewReplacer(
-		"{{ROLE}}", t.role,
-		"{{GENERATED}}", t.generated,
-		"{{CHECK}}", t.check,
-		"{{DIR}}", t.files.Dir,
-		"{{ZONESDIR}}", t.files.ZonesDir,
-		"{{CERT}}", yamlScalar(t.files.CertFile),
-		"{{KEY}}", yamlScalar(t.files.KeyFile),
-		"{{DB}}", yamlScalar(t.files.DBFile),
-		"{{LOG}}", yamlScalar(t.files.LogFile),
-		"{{APIPORT}}", strconv.Itoa(t.ports.API),
-		"{{DNSPORT}}", strconv.Itoa(t.ports.DNS),
-	).Replace(tmpl)
 }
 
-// mweZonefile is the {{ZONEFILE:<name>}} placeholder of the MWE templates.
-var mweZonefile = regexp.MustCompile(`\{\{ZONEFILE:([^}]+)\}\}`)
+// mwePlaceholder is a placeholder of the MWE templates: {{NAME}}, or
+// {{ZONEFILE:<name>}}.
+var mwePlaceholder = regexp.MustCompile(`\{\{([A-Z]+)(:[^}]+)?\}\}`)
 
 // mweConfigTemplate is the single-file MWE. Placeholders in {{...}} form are
 // substituted by mweTemplate.render.

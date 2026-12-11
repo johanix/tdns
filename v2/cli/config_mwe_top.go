@@ -650,6 +650,9 @@ type mweState struct {
 	existing   []ApiDetails
 	unreadable bool
 	used       map[int]portUser // the ports other daemons use
+	// reserved are names a command printed beside the free name offered
+	// takes: the free name is none of them (mweFreeName).
+	reserved []string
 }
 
 // dirToMake is a directory a file of the MWE goes to, as a refusal names
@@ -857,7 +860,9 @@ const mweFreeNameTries = 1000
 // section 10; Johan's ruling): the role with a digit (auth2). Free means
 // that the command with it works as printed: config add would take the
 // name (mweNameCheck), its MWE's config does not exist yet, no entry names
-// that config, and the checks of its files pass (checkPath).
+// that config (through a symbolic link too, to nothing yet or not:
+// resolvedPath), the checks of its files pass (checkPath), and no command
+// printed beside the offer takes it (s.reserved).
 //
 // Of the free names, the first with no leftover of its stem is offered:
 // no access file, certificate or key, zone directory, database or log of
@@ -882,6 +887,10 @@ func (s *mweState) mweFreeName() (name string, why error) {
 		// role with a digit, the only name offered today, never reads as
 		// an access file or a CLI config.
 		if mweNameReadsAs(n) != "" {
+			return false
+		}
+		// The name a command printed beside the offer takes.
+		if slices.Contains(s.reserved, n) {
 			return false
 		}
 		path := mwePath(s.dir, s.o.Role, n)
@@ -1016,7 +1025,9 @@ func mweDirFlag(o mweOptions) string {
 // mwe writes over none, and none beside it. Without --name it offers the
 // command for another daemon of the role and, when no entry names the
 // file, the config add that adds its entry if config add takes it
-// (addExisting), else config add's refusal.
+// (addExisting), else config add's refusal. The two commands work as
+// printed in either order: the name config add would give the entry is
+// not the free name offered.
 func (s *mweState) existsRefusal(path string) error {
 	msg := fmt.Sprintf("%s exists. config mwe does not write over a daemon config, nor an MWE beside it.", path)
 	if s.o.Name != "" {
@@ -1028,13 +1039,23 @@ func (s *mweState) existsRefusal(path string) error {
 	var b strings.Builder
 	b.WriteString(textAfter("Error: ", msg))
 	if mweNamedBy(path, s.existing) == nil && !s.unreadable {
-		switch add, err := s.addExisting(path); {
+		add, err := s.addExisting(path)
+		switch {
 		case err != nil:
 			b.WriteString("\nNo entry names it, and config add would not add it:\n")
 			b.WriteString(indentLines(wrapLong(err.Error(), 69), 3))
-		case add != "":
+		case add.known != "":
+			b.WriteString("\n" + textAfter("", fmt.Sprintf(
+				"No entry names it by config-file:, but the entry %q reaches its daemon already, by its address.", add.known)))
+		case add.asRoot:
+			b.WriteString("\nNo entry names it. If it is a daemon to keep, add its entry, as root:\n")
+			b.WriteString(commandLines(add.cmd, 3))
+		default:
 			b.WriteString("\nNo entry names it. If it is a daemon to keep, add its entry:\n")
-			b.WriteString(commandLines(add, 3))
+			b.WriteString(commandLines(add.cmd, 3))
+		}
+		if add.name != "" {
+			s.reserved = append(s.reserved, add.name)
 		}
 	}
 	switch name, why := s.mweFreeName(); {
@@ -1047,31 +1068,72 @@ func (s *mweState) existsRefusal(path string) error {
 	return errors.New(b.String())
 }
 
+// existingAdd is the config add of a daemon config that exists, as the
+// exists refusal offers it (addExisting).
+type existingAdd struct {
+	cmd string // the command, "" when known
+	// known is the entry that reaches the daemon already, by its address.
+	known string
+	// name is the name config add gives the entry: a free name offered
+	// beside the command is another.
+	name string
+	// asRoot: this user may not edit the CLI config, and root may.
+	asRoot bool
+}
+
 // addExisting is the config add that adds the entry of the daemon config
 // at path, which exists and which no entry names, as existsRefusal prints
 // it: with --file when the CLI config's list is in another file, as
 // RunConfigMwe's AddCmd has it. It is tried first as config add's dry
 // run, which writes nothing, so that the command printed is one config
 // add takes: the error is its refusal (a file that is no daemon config,
-// an address an entry uses). "" when config add would find an entry for
-// the daemon already.
-func (s *mweState) addExisting(path string) (string, error) {
+// an address an entry uses). The dry run neither locks nor writes the CLI
+// config, so whether this user may is checked apart (mweEditDenied): one
+// who may not is told to run it as root.
+func (s *mweState) addExisting(path string) (existingAdd, error) {
 	add := AddOptions{Ctx: s.o.Ctx, CliConfig: s.o.CliConfig, DaemonConfig: path, DryRun: true,
 		CommandWordTaken: s.o.CommandWordTaken, CommandExists: s.o.CommandExists}
 	cmd := cliFor(s.o.CliConfig) + " config add"
+	target := s.o.CliConfig
 	probe := ApiDetails{Name: s.probeName(), Role: s.o.Role, ConfigFile: path}
-	if target, err := mweAddTarget(s.o.CliConfig, probe, s.existing); err == nil && resolvedPath(target) != resolvedPath(s.o.CliConfig) {
-		add.TargetFile = target
-		cmd += " --file " + shellQuote(target)
+	if t, err := mweAddTarget(s.o.CliConfig, probe, s.existing); err == nil && resolvedPath(t) != resolvedPath(s.o.CliConfig) {
+		add.TargetFile, target = t, t
+		cmd += " --file " + shellQuote(t)
 	}
 	res, err := AddDaemonConfig(add)
 	switch {
 	case err != nil:
-		return "", err
+		return existingAdd{}, err
 	case res.AlreadyKnown != "":
-		return "", nil
+		return existingAdd{known: res.AlreadyKnown}, nil
 	}
-	return cmd + " " + shellQuote(path), nil
+	out := existingAdd{cmd: cmd + " " + shellQuote(path), name: res.Entry.Name}
+	if err := mweEditDenied(s.o.CliConfig, target); err != nil {
+		if !errors.Is(err, fs.ErrPermission) || mweGeteuid() == 0 {
+			return existingAdd{}, err
+		}
+		out.asRoot = true
+	}
+	return out, nil
+}
+
+// mweEditDenied is why this user may not make the edit config add makes
+// to target, the file of the CLI config cfg that takes the entry, nil when
+// they may. config add takes the lock of each (a file beside it, opened
+// for writing and made when it is not there) and replaces target (a new
+// file made in its directory and renamed over it). It writes nothing.
+func mweEditDenied(cfg, target string) error {
+	for _, p := range []string{cfg, target} {
+		lp := cliConfigLockPath(p)
+		if _, err := os.Lstat(lp); err == nil {
+			if err := fileWritable(lp); err != nil {
+				return err
+			}
+		} else if err := dirWritable(filepath.Dir(lp)); err != nil {
+			return err
+		}
+	}
+	return dirWritable(filepath.Dir(resolvedPath(target)))
 }
 
 // probeName is a name no entry has, for an entry added without writing
@@ -1274,7 +1336,9 @@ func checkPair(cert, key, what string) error {
 // checkDirCreatable checks, writing nothing, that files can be made in the
 // directory d (what it is, for the refusal): it is a directory this user
 // may write in, or the nearest one above it that exists is, so that
-// MkdirAll can make it.
+// MkdirAll can make it. A component that is a symbolic link to nothing is
+// refused: Stat says it does not exist, and MkdirAll then fails on it
+// with "file exists", after other files are written.
 func checkDirCreatable(d, what string) error {
 	d = filepath.Clean(d)
 	for p := d; ; p = filepath.Dir(p) {
@@ -1292,6 +1356,9 @@ func checkDirCreatable(d, what string) error {
 			return nil
 		case !errors.Is(err, fs.ErrNotExist):
 			return fmt.Errorf("%s, %s: %v", what, d, err)
+		}
+		if li, err := os.Lstat(p); err == nil && li.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%s, %s, cannot be made: %s is a symbolic link to nothing", what, d, p)
 		}
 		if filepath.Dir(p) == p {
 			return nil

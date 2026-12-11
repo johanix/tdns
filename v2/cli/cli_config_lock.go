@@ -8,6 +8,8 @@ package cli
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"sort"
 )
@@ -35,7 +37,10 @@ func cliConfigLockPath(path string) string {
 // exist yet (config add is about to create it, or config mwe a directory
 // above it) has its nearest existing ancestor resolved instead, and the
 // rest joined to it, so two aliases of a symlinked directory still give
-// one name however deep below it the file is.
+// one name however deep below it the file is. A symbolic link to nothing
+// yet, of the file or of a directory above it, is followed to what it
+// names (Readlink): once that is made, the link reaches it, so the link
+// and the name it points at are one name already.
 //
 // It is the path a rename onto p would replace, not the file's identity: two
 // hard links are two names, and a rename onto one leaves the other reading
@@ -46,18 +51,36 @@ func resolvedPath(p string) string {
 	}
 	p = filepath.Clean(p)
 	rest := ""
-	for q := p; ; {
+	for q, hops := p, 0; ; {
 		if real, err := filepath.EvalSymlinks(q); err == nil {
 			return filepath.Join(real, rest)
 		}
+		// A link to nothing: follow it, from its own directory, which
+		// exists (Lstat found the link in it). A loop of links is bounded
+		// and then taken as a name.
+		if fi, err := os.Lstat(q); err == nil && fi.Mode()&fs.ModeSymlink != 0 && hops < maxLinkHops {
+			to, err := os.Readlink(q)
+			parent, perr := filepath.EvalSymlinks(filepath.Dir(q))
+			if err == nil && perr == nil {
+				if !filepath.IsAbs(to) {
+					to = filepath.Join(parent, to)
+				}
+				q, hops = filepath.Clean(to), hops+1
+				continue
+			}
+		}
 		up := filepath.Dir(q)
 		if up == q {
-			return p
+			return filepath.Join(q, rest)
 		}
 		rest = filepath.Join(filepath.Base(q), rest)
 		q = up
 	}
 }
+
+// maxLinkHops bounds the links resolvedPath follows to nothing: past it, a
+// loop of links is taken as a name.
+const maxLinkHops = 255
 
 // lockCliConfigs takes the lock of each of paths (lockCliConfig), each lock
 // once and all in one order, so two adds that need the same two locks cannot

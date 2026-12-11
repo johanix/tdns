@@ -18,3 +18,12 @@ func dirWritable(p string) error {
 	}
 	return nil
 }
+
+// fileWritable says whether this user may open the file p for writing
+// (access(2), W_OK), writing nothing.
+func fileWritable(p string) error {
+	if err := syscall.Access(p, 0x2); err != nil {
+		return fmt.Errorf("%s is not writable: %w", p, err)
+	}
+	return nil
+}
