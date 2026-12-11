@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -84,6 +85,11 @@ func mweCheckAccess(access, path string) (kept bool, err error) {
 		return false, nil
 	case err != nil:
 		return false, fmt.Errorf("%v; nothing was written", err)
+	}
+	if linkToNothing(access) {
+		return false, errors.New(textAfter("Error: ", fmt.Sprintf(
+			"%s, the access file of %s, is a symbolic link to nothing. Remove the link, or choose another --name or --dir; nothing was written",
+			access, path)))
 	}
 	if _, err := tdns.LoadAccessFile(access); err != nil {
 		why := strings.TrimPrefix(err.Error(), access+": ")
@@ -200,16 +206,18 @@ so two MWEs in one directory share no file.
 Nothing is written unless all of these hold: the role has a generator;
 the entry's name (--name, else the role) is valid and free, and does not
 end in -access or cli (its file would read as an access file or a CLI
-config); the daemon config does not exist yet; an access file of its
-stem that is there loads as one; <dir>, the directories of the daemon's
-certificate and zones, and that of your client certificate can be made;
-the CLI config's directory exists, the CLI config is not a symbolic
-link to nothing, and the entry can be added to the file that holds its
-apiservers: list (not one written inline, in flow style); and no daemon
-config of the CLI config, or in <dir>, uses the ports. A CLI config you
-may not read is replaced, for the ports, by the daemon configs in its
-directory and in /etc/tdns. A refusal prints the command that works: a
-free name, and free ports.
+config); the daemon config does not exist yet, and neither it nor its
+access file is the CLI config; an access file of its stem that is there
+loads as one; <dir>, the directories of the daemon's certificate and
+zones, and that of your client certificate can be made; no certificate
+or key, the daemon's or yours, and no zone file is a symbolic link to
+nothing; the CLI config's directory exists, the CLI config is not a
+symbolic link to nothing, and the entry can be added to the file that
+holds its apiservers: list (not one written inline, in flow style); and
+no daemon config of the CLI config, or in <dir>, uses the ports. A CLI
+config you may not read is replaced, for the ports, by the daemon
+configs in its directory and in /etc/tdns. A refusal prints the command
+that works: a free name, and free ports.
 
 The daemon's access file is written with your client entry commented
 out, named operator and with the pin of your client certificate, which
@@ -369,6 +377,9 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	// A --name of the wrong shape is refused as a held one is: with the
 	// command that takes a free name and free ports (design section 10).
 	if err := s.checkNameShape(); err != nil {
+		return nil, err
+	}
+	if err := s.checkCliClash(path); err != nil {
 		return nil, err
 	}
 	if _, err := os.Lstat(path); err == nil {
@@ -713,11 +724,47 @@ func (s *mweState) checkCommon(path string) (certPath, keyPath string, err error
 // when none is.
 func mweNamedBy(path string, existing []ApiDetails) *ApiDetails {
 	for i, e := range existing {
-		if e.ConfigFile != "" && resolvedPath(e.ConfigFile) == resolvedPath(path) {
+		if e.ConfigFile != "" && samePath(e.ConfigFile, path) {
 			return &existing[i]
 		}
 	}
 	return nil
+}
+
+// samePath says whether a and b name one file: os.SameFile when both are
+// there, else their resolvedPath, compared without case on darwin and
+// windows, whose file systems ignore it by default: there an entry naming
+// TDNS-AUTH-AUTH2.yaml names tdns-auth-auth2.yaml.
+func samePath(a, b string) bool {
+	if ai, err := os.Stat(a); err == nil {
+		if bi, err := os.Stat(b); err == nil {
+			return os.SameFile(ai, bi)
+		}
+	}
+	ra, rb := resolvedPath(a), resolvedPath(b)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.EqualFold(ra, rb)
+	}
+	return ra == rb
+}
+
+// linkToNothing says whether p is a symbolic link that Stat cannot follow:
+// to nothing, or in a loop. Lstat and O_EXCL take it for a file, Stat for
+// none, so a check that takes it for either passes a run that then fails
+// after other files are written.
+func linkToNothing(p string) bool {
+	li, err := os.Lstat(p)
+	if err != nil || li.Mode()&fs.ModeSymlink == 0 {
+		return false
+	}
+	_, err = os.Stat(p)
+	return err != nil
+}
+
+// linkToNothingErr is the refusal of p, a symbolic link to nothing, as
+// what (the file that could not be written).
+func linkToNothingErr(p, what string) error {
+	return fmt.Errorf("%s is a symbolic link to nothing, so %s could not be written. Remove the link, or put the file it points at in place", p, what)
 }
 
 // checkPath runs the checks of the MWE at path, with --name name, that
@@ -731,6 +778,13 @@ func (s *mweState) checkPath(path, name string) (target string, kept bool, err e
 	f := MweFilesFor(path)
 	if err := checkPair(f.CertFile, f.KeyFile, "the daemon's certificate"); err != nil {
 		return "", false, errors.New(textAfter("Error: ", err.Error()+"."))
+	}
+	// A zone file that is a link to nothing: the generator would take it
+	// for no file, and write through it, or fail to.
+	for _, z := range s.g.ZoneFiles {
+		if p := filepath.Join(f.ZonesDir, z); linkToNothing(p) {
+			return "", false, errors.New(textAfter("Error: ", linkToNothingErr(p, "the zone file").Error()+"; nothing was written."))
+		}
 	}
 	var dirs []dirToMake
 	if s.g.Zones {
@@ -814,6 +868,31 @@ func (s *mweState) checkNameShape() error {
 	return nil
 }
 
+// mweCliClash is the file of the MWE at path that is the CLI config cfg,
+// with what it is (its daemon config, its access file), "" when neither
+// is. config mwe would write it where the CLI config goes, when that is
+// not there yet, and config add then add the entry to the file it wrote.
+func mweCliClash(path, cfg string) (file, what string) {
+	if samePath(path, cfg) {
+		return path, "the daemon config"
+	}
+	if access := tdns.ApiAccessFilePath("", path); samePath(access, cfg) {
+		return access, "the access file"
+	}
+	return "", ""
+}
+
+// checkCliClash refuses an MWE at path one of whose files is the CLI
+// config (mweCliClash), with the command that takes a free name.
+func (s *mweState) checkCliClash(path string) error {
+	file, what := mweCliClash(path, s.o.CliConfig)
+	if file == "" {
+		return nil
+	}
+	return s.refusal(fmt.Sprintf("%s, %s of the MWE, is the CLI config (--config). config mwe does not write a daemon's file where the CLI config goes.", file, what),
+		"Choose another --name or --dir, or another --config", ":")
+}
+
 // nameRefusal is the refusal of the entry's name for why, followed by the
 // same command with a free --name (mweFreeName) and free ports
 // (mweOfferCommand), as design section 10 has it for a name that is not
@@ -860,8 +939,10 @@ const mweFreeNameTries = 1000
 // section 10; Johan's ruling): the role with a digit (auth2). Free means
 // that the command with it works as printed: config add would take the
 // name (mweNameCheck), its MWE's config does not exist yet, no entry names
-// that config (through a symbolic link too, to nothing yet or not:
-// resolvedPath), the checks of its files pass (checkPath), and no command
+// that config (through a symbolic link too, to nothing yet or not, or in
+// other letter case where the file system ignores case: samePath),
+// neither that config nor its access file is the CLI config
+// (mweCliClash), the checks of its files pass (checkPath), and no command
 // printed beside the offer takes it (s.reserved).
 //
 // Of the free names, the first with no leftover of its stem is offered:
@@ -902,6 +983,10 @@ func (s *mweState) mweFreeName() (name string, why error) {
 			return false
 		}
 		if mweNamedBy(path, s.existing) != nil {
+			return false
+		}
+		// Its daemon config or access file is not the CLI config.
+		if file, _ := mweCliClash(path, s.o.CliConfig); file != "" {
 			return false
 		}
 		_, _, err = s.checkPath(path, n)
@@ -1027,18 +1112,27 @@ func mweDirFlag(o mweOptions) string {
 // file, the config add that adds its entry if config add takes it
 // (addExisting), else config add's refusal. The two commands work as
 // printed in either order: the name config add would give the entry is
-// not the free name offered.
+// not the free name offered. A symbolic link to nothing at path is said
+// to be one, and no config add is offered for it.
 func (s *mweState) existsRefusal(path string) error {
 	msg := fmt.Sprintf("%s exists. config mwe does not write over a daemon config, nor an MWE beside it.", path)
+	remove := "remove the file"
+	// A link to nothing is no daemon config to add, and none to write
+	// through: what it names may be made later, by whoever made the link.
+	dangling := linkToNothing(path)
+	if dangling {
+		msg = fmt.Sprintf("%s is a symbolic link to nothing. config mwe does not write a daemon config through a link, nor over one.", path)
+		remove = "remove the link"
+	}
 	if s.o.Name != "" {
 		// A --name whose file exists is held as a name an entry holds is
 		// (Johan's ruling on Q1): refused with the command that takes a
 		// free one.
-		return s.refusal(msg, "Choose another --name or --dir, or remove the file", ". For another daemon of the role:")
+		return s.refusal(msg, "Choose another --name or --dir, or "+remove, ". For another daemon of the role:")
 	}
 	var b strings.Builder
 	b.WriteString(textAfter("Error: ", msg))
-	if mweNamedBy(path, s.existing) == nil && !s.unreadable {
+	if mweNamedBy(path, s.existing) == nil && !s.unreadable && !dangling {
 		add, err := s.addExisting(path)
 		switch {
 		case err != nil:
@@ -1319,8 +1413,14 @@ func loopbackPort(baseURL string) int {
 
 // checkPair refuses a certificate and key of which only one is there:
 // the generators write a pair only when neither is, and reuse one when
-// both are.
+// both are. One that is a symbolic link to nothing is refused too: the
+// generator would take it for no file, and its exclusive create fail.
 func checkPair(cert, key, what string) error {
+	for _, p := range []string{cert, key} {
+		if linkToNothing(p) {
+			return fmt.Errorf("%v; nothing was written", linkToNothingErr(p, what))
+		}
+	}
 	_, cerr := os.Lstat(cert)
 	_, kerr := os.Lstat(key)
 	if (cerr == nil) != (kerr == nil) {
@@ -1368,8 +1468,14 @@ func checkDirCreatable(d, what string) error {
 
 // checkClientPair refuses the operator's client pair when ensureClientCert
 // would: a certificate that is not a usable pair with its key, or a key
-// without its certificate. It writes nothing.
+// without its certificate, or either a symbolic link to nothing, which it
+// would take for no file and then fail to create. It writes nothing.
 func checkClientPair(certPath, keyPath string) error {
+	for _, p := range []string{certPath, keyPath} {
+		if linkToNothing(p) {
+			return linkToNothingErr(p, "your client certificate")
+		}
+	}
 	data, err := os.ReadFile(certPath)
 	if err == nil {
 		if _, err := pemCertPin(data); err != nil {

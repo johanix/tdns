@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -2214,5 +2215,191 @@ func TestMweRenderOnePass(t *testing.T) {
 		if !strings.HasPrefix(p, dir+"/") {
 			t.Errorf("the config names %q, not a file in %s", p, dir)
 		}
+	}
+}
+
+// A CLI config that is not there yet, at the path of the MWE's daemon
+// config or of its access file, is refused before anything is written:
+// config mwe would write the daemon's file there, and config add then add
+// the entry to it. The free --name offered is never one whose file is the
+// CLI config; the command offered works as printed, and the entry it adds
+// names the daemon config it wrote, which is not the CLI config. The
+// printed config check is run as printed in cmdv2/cli
+// (TestConfigMweCliConfigClashRunsAsPrinted).
+func TestConfigMweCliConfigIsItsFile(t *testing.T) {
+	for _, tc := range []struct {
+		what, cli, name string
+		// before makes what is there before the run, with the fixture's
+		// own CLI config.
+		before    func(t *testing.T, f *mweFixture)
+		want, got string // in the refusal; the name offered
+	}{
+		{what: "the daemon config", cli: "tdns-auth.yaml",
+			want: "tdns-auth.yaml, the daemon config of the MWE, is the CLI config", got: "auth2"},
+		{what: "the access file", cli: "tdns-auth-access.yaml",
+			want: "tdns-auth-access.yaml, the access file of the MWE, is the CLI config", got: "auth2"},
+		{what: "the daemon config, with --name", cli: "tdns-auth-x.yaml", name: "x",
+			want: "tdns-auth-x.yaml, the daemon config of the MWE, is the CLI config", got: "auth2"},
+		{what: "the offered name's daemon config", cli: "tdns-auth-auth2.yaml",
+			before: func(t *testing.T, f *mweFixture) { f.run(t, "auth", "", nil) },
+			want:   "tdns-auth.yaml exists", got: "auth3"},
+		{what: "the offered name's access file", cli: "tdns-auth-auth2-access.yaml",
+			before: func(t *testing.T, f *mweFixture) { f.run(t, "auth", "", nil) },
+			want:   "tdns-auth.yaml exists", got: "auth3"},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			f := newMweFixture(t)
+			t.Setenv("HOME", filepath.Join(f.base, "home"))
+			os.MkdirAll(f.dir, 0o755)
+			if tc.before != nil {
+				tc.before(t, f)
+			}
+			f.cli = filepath.Join(f.dir, tc.cli)
+			before := f.snapshot(t)
+			_, err := RunConfigMwe(f.opts("auth", tc.name, nil))
+			if err == nil || !strings.Contains(flat(err.Error()), tc.want) {
+				t.Fatalf("got %v; want an error with %q", err, tc.want)
+			}
+			if !reflect.DeepEqual(before, f.snapshot(t)) {
+				t.Fatal("the refused run changed files")
+			}
+			if o := f.offered(t, err); o.Name != tc.got {
+				t.Fatalf("offered --name %q, want %s: %v", o.Name, tc.got, err)
+			}
+			r := f.runOffered(t, err)
+			if samePath(r.Path, f.cli) || samePath(r.Access, f.cli) {
+				t.Fatalf("the offered command wrote %s or %s, the CLI config", r.Path, r.Access)
+			}
+			want := []ApiDetails{{Name: tc.got, Role: "auth", ConfigFile: r.Path}}
+			if got := mustEntries(t, f.cli); !reflect.DeepEqual(got, want) {
+				t.Errorf("entries %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// A file of the MWE that is a symbolic link to nothing is refused before
+// anything is written: a certificate or key, yours or the daemon's, would
+// fail its exclusive create after the daemon config is written, and a
+// zone file be written through the link, or fail to be.
+func TestConfigMweFileLinkToNothing(t *testing.T) {
+	for _, tc := range []struct {
+		what string
+		link func(f *mweFixture) string // the link's path
+	}{
+		{"your client certificate", func(f *mweFixture) string { return f.certPath }},
+		{"your client key", func(f *mweFixture) string { return f.keyPath }},
+		{"the daemon's certificate", func(f *mweFixture) string { return filepath.Join(f.dir, "certs", "tdns-auth.crt") }},
+		{"the daemon's key", func(f *mweFixture) string { return filepath.Join(f.dir, "certs", "tdns-auth.key") }},
+		{"a zone file", func(f *mweFixture) string {
+			return filepath.Join(f.dir, "zones", "tdns-auth", "signed.example.zone")
+		}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			f := newMweFixture(t)
+			link := tc.link(f)
+			os.MkdirAll(filepath.Dir(link), 0o755)
+			if err := os.Symlink(filepath.Join(f.base, "nowhere", "x"), link); err != nil {
+				t.Fatal(err)
+			}
+			before := f.snapshot(t)
+			_, err := RunConfigMwe(f.opts("auth", "", nil))
+			if err == nil || !strings.Contains(flat(err.Error()), link+" is a symbolic link to nothing") {
+				t.Errorf("got %v; want the link refused", err)
+			}
+			if !reflect.DeepEqual(before, f.snapshot(t)) {
+				t.Error("the refused run changed files")
+			}
+		})
+	}
+}
+
+// A daemon config, or an access file, that is a symbolic link to nothing
+// is said to be one, not to exist. No config add is offered for the
+// daemon config: there is no daemon to add. The free name offered works.
+func TestConfigMweConfigLinkToNothing(t *testing.T) {
+	f := newMweFixture(t)
+	os.MkdirAll(f.dir, 0o755)
+	cfg := filepath.Join(f.dir, "tdns-auth.yaml")
+	if err := os.Symlink("gone.yaml", cfg); err != nil {
+		t.Fatal(err)
+	}
+	access := filepath.Join(f.dir, "tdns-auth-x-access.yaml")
+	if err := os.Symlink("gone-access.yaml", access); err != nil {
+		t.Fatal(err)
+	}
+	before := f.snapshot(t)
+	_, err := RunConfigMwe(f.opts("auth", "x", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), access+", the access file of") ||
+		!strings.Contains(flat(err.Error()), "is a symbolic link to nothing") {
+		t.Errorf("--name x: %v; want its access file named a link to nothing", err)
+	}
+	_, err = RunConfigMwe(f.opts("auth", "", nil))
+	switch s := flat(err.Error()); {
+	case !strings.Contains(s, cfg+" is a symbolic link to nothing"):
+		t.Errorf("got %v; want the link named one", err)
+	case strings.Contains(s, " exists"), strings.Contains(s, "config add"):
+		t.Errorf("got %v; want no \"exists\" and no config add", err)
+	}
+	if !reflect.DeepEqual(before, f.snapshot(t)) {
+		t.Fatal("a refused run changed files")
+	}
+	if r := f.runOffered(t, err); r.Name != "auth2" {
+		t.Errorf("the offered command made %s", r.Name)
+	}
+}
+
+// Where the file system ignores case (the macOS default), a path that
+// differs from another only in case names the same file: an entry naming
+// TDNS-AUTH-AUTH2.yaml, which is not there, holds --name auth2, and the
+// free name offered skips it; a CLI config TDNS-AUTH.yaml, there or not,
+// is the daemon config tdns-auth.yaml.
+func TestConfigMweCaseInsensitivePaths(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("case is ignored by default on darwin")
+	}
+	probe := t.TempDir()
+	writeFile(t, filepath.Join(probe, "probe"), "")
+	if _, err := os.Stat(filepath.Join(probe, "PROBE")); err != nil {
+		t.Skip("this file system does not ignore case")
+	}
+
+	t.Run("an entry's config-file", func(t *testing.T) {
+		f := newMweFixture(t)
+		os.MkdirAll(f.dir, 0o755)
+		writeFile(t, f.cli, f.mweClient()+"apiservers:\n   - name: foo\n     role: auth\n     config-file: "+
+			filepath.Join(f.dir, "TDNS-AUTH-AUTH2.yaml")+"\n")
+		if _, err := RunConfigMwe(f.opts("auth", "auth2", nil)); err == nil || !strings.Contains(flat(err.Error()), `entry "foo" already names`) {
+			t.Fatalf("--name auth2: %v; want it refused", err)
+		}
+		_, err := RunConfigMwe(f.opts("auth", "Bad", nil))
+		if err == nil {
+			t.Fatal("--name Bad is not refused")
+		}
+		if r := f.runOffered(t, err); r.Name != "auth3" {
+			t.Errorf("the offered command made %s, want auth3", r.Name)
+		}
+	})
+	for _, there := range []bool{false, true} {
+		t.Run("the CLI config, there "+strconv.FormatBool(there), func(t *testing.T) {
+			f := newMweFixture(t)
+			t.Setenv("HOME", filepath.Join(f.base, "home"))
+			os.MkdirAll(f.dir, 0o755)
+			f.cli = filepath.Join(f.dir, "TDNS-AUTH.yaml")
+			if there {
+				writeFile(t, f.cli, f.mweClient())
+			}
+			before := f.snapshot(t)
+			_, err := RunConfigMwe(f.opts("auth", "", nil))
+			if err == nil || !strings.Contains(flat(err.Error()), "the daemon config of the MWE, is the CLI config") {
+				t.Fatalf("got %v; want the clash refused", err)
+			}
+			if !reflect.DeepEqual(before, f.snapshot(t)) {
+				t.Fatal("the refused run changed files")
+			}
+			if r := f.runOffered(t, err); r.Name != "auth2" {
+				t.Errorf("the offered command made %s, want auth2", r.Name)
+			}
+		})
 	}
 }

@@ -87,6 +87,10 @@ type MweGenerator struct {
 	// Zones: Generate writes zone files in the stem's zone directory
 	// (MweFiles.ZonesDir), which config mwe then checks can be made.
 	Zones bool
+	// ZoneFiles are the names of the zone files Generate writes in the
+	// stem's zone directory, or keeps when they are there. config mwe
+	// refuses one that is a symbolic link to nothing.
+	ZoneFiles []string
 	// DB: the config names a database, the stem's (MweFiles.DBFile), which
 	// config mwe notes when one is there already.
 	DB bool
@@ -285,7 +289,12 @@ func mweTopNote(flavour string) string {
 // self-signed certificate, and two example primary zones (one signed, one
 // unsigned) with their zone files, plus a commented-out secondary.
 func AuthMweGenerator() MweGenerator {
-	return MweGenerator{Role: "auth", Ports: MwePorts{API: 8989, DNS: 5354}, Zones: true, DB: true, Generate: generateAuthMwe}
+	var zoneFiles []string
+	for _, z := range mweAuthZones {
+		zoneFiles = append(zoneFiles, z.fileName())
+	}
+	return MweGenerator{Role: "auth", Ports: MwePorts{API: 8989, DNS: 5354}, Zones: true, ZoneFiles: zoneFiles,
+		DB: true, Generate: generateAuthMwe}
 }
 
 // mweZone describes one example zone the MWE generates.
@@ -293,6 +302,19 @@ type mweZone struct {
 	name     string
 	template string
 	signed   bool
+}
+
+// fileName is the name of z's zone file in the MWE's zone directory.
+func (z mweZone) fileName() string {
+	return strings.TrimSuffix(z.name, ".") + ".zone"
+}
+
+// mweAuthZones are tdns-auth's example zones: two primaries (different
+// templates). A secondary (a third template) is in the config, commented
+// out.
+var mweAuthZones = []mweZone{
+	{name: "signed.example.", template: "signed-primary", signed: true},
+	{name: "unsigned.example.", template: "unsigned-primary", signed: false},
 }
 
 // generateAuthMwe writes tdns-auth's MWE at path, with its supporting
@@ -312,14 +334,8 @@ func generateAuthMwe(p MweParams) ([]MweFile, error) {
 	}
 	files = append(files, certFiles...)
 
-	// Example zones: two primaries (different templates), one secondary
-	// (third template, emitted commented-out below).
-	zones := []mweZone{
-		{name: "signed.example.", template: "signed-primary", signed: true},
-		{name: "unsigned.example.", template: "unsigned-primary", signed: false},
-	}
-	for _, z := range zones {
-		zf := filepath.Join(f.ZonesDir, strings.TrimSuffix(z.name, ".")+".zone")
+	for _, z := range mweAuthZones {
+		zf := filepath.Join(f.ZonesDir, z.fileName())
 		if _, err := os.Stat(zf); err == nil {
 			files = append(files, MweFile{What: "zone", Path: zf, Kept: true})
 			continue
