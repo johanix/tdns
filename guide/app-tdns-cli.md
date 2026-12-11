@@ -84,9 +84,13 @@ Nothing is written unless all of these hold:
   the role, also when the run had `--name` (the same command run twice).
   Without `--name`, and when no entry names the file, it also offers the
   `config add` that adds its entry, when `config add` takes the file
-  (tried first without writing); when it would not, as for a file that
+  (tried first without writing), to run as root when you may read the
+  CLI config but not write it; when it would not, as for a file that
   is not a daemon config or one whose API address an entry uses, it
-  gives `config add`'s reason instead;
+  gives `config add`'s reason instead, and when an entry reaches the
+  file's daemon already by its address, it names that entry. The
+  `--name` offered beside `config add` is not the name `config add`
+  gives the entry, so the two commands work in either order;
 - the ports are free: no daemon config that an entry of the CLI config
   names, and no `tdns-*.yaml` in the directory, uses them. A second MWE
   of a role takes other ports with `--api-port` and `--dns-port`. The
@@ -100,8 +104,9 @@ Nothing is written unless all of these hold:
   --cert` that enrols you);
 - the directory `D`, those of the daemon's certificate and zone files,
   and that of your client certificate when it is still to be made, can
-  be made and written: a `HOME` you cannot write in is refused here,
-  before any file is written;
+  be made and written: a `HOME` you cannot write in, or a directory on
+  the way that is a symbolic link to nothing, is refused here, before
+  any file is written;
 - `config add` could add the entry, as far as running it as root does
   not change that: the CLI config's directory exists (its lock file goes
   beside it), the CLI config is not a symbolic link to nothing, and the
@@ -117,7 +122,8 @@ check of the run, so that it works as printed: with `--name` for a free
 name, and with `--api-port` and `--dns-port` when the ports it would
 take are in use, as they are for a second daemon of a role. A free name
 is one whose files are free too: no entry names its config (also
-through a symbolic link above a directory still to be made), and no
+through a symbolic link, to the file or a directory above it, whether
+what it points at is there yet or not), and no
 leftover of its stem (half a certificate pair, an access file that does
 not load) is in the way. Of the free names, one with no leftover of its
 stem at all is offered first, and one whose kept access file lets
@@ -175,8 +181,9 @@ older form. It writes `tdns-<role>.yaml` in `--dir` (or `<file>.mwe` beside
 an existing one, which then shares that config's certificate, zones,
 database and log) and adds no entry. A relative `--dir`, or an empty
 one (the current directory), is written into its files as absolute
-paths too. A `.mwe` left by an earlier run is
-replaced, and kept when the run fails. Under an instance's command word
+paths too, and so is a relative `config-file:` of an imr instance's
+entry (`imr2 config mwe`), which names its file. A `.mwe` left by an
+earlier run is replaced, and kept when the run fails. Under an instance's command word
 (`signer`, an instance of auth) it is not run: it names the command
 word of the instance's role instead (`tdns-cli auth config mwe`, with
 `--config` when the run had one and `--dir` as typed when given).
