@@ -77,7 +77,8 @@ Nothing is written unless all of these hold:
   refusal says how, with `--name auth` as without it. A name ending in
   `-access` or in `cli` is refused too: `tdns-auth-access.yaml` is the
   access file of `tdns-auth.yaml`, and a `*cli.yaml` is taken for a CLI
-  config;
+  config. That refusal, and that of a `--name` that is not valid, also
+  offer the same command with a free `--name`;
 - the daemon config does not exist yet: no MWE is written over a config,
   or beside it. The refusal offers a free `--name` for another daemon of
   the role, also when the run had `--name` (the same command run twice).
@@ -145,7 +146,10 @@ the reason is a permission root has and the run lacks.
 
 The daemon config names, in its first lines, the command that generated
 it and the `config check` of its entry, each with `--config` when the
-run read another CLI config than the default.
+run read another CLI config than the default. A relative `--config` or
+`--dir` is written there, and in the access file's `config update`, as
+an absolute path, so that the commands run from any directory. The
+commands printed on the terminal keep `--config` as you typed it.
 
 `tdns-cli <entry> config mwe`, under a daemon's own command word, is the
 older form. It writes `tdns-<role>.yaml` in `--dir` (or `<file>.mwe` beside
@@ -153,7 +157,8 @@ an existing one, which then shares that config's certificate, zones,
 database and log) and adds no entry. A `.mwe` left by an earlier run is
 replaced, and kept when the run fails. Under an instance's command word
 (`signer`, an instance of auth) it is not run: it names the command
-word of the instance's role instead (`tdns-cli auth config mwe`).
+word of the instance's role instead (`tdns-cli auth config mwe`, with
+`--config` when the run had one).
 
 ## Commands for a daemon
 
