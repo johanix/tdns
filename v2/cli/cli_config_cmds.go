@@ -1633,7 +1633,16 @@ func warningText(msg string) string {
 // tool's name and ": ").
 func textAfter(lead, msg string) string {
 	lines := wrapText(lead+msg, 72)
-	lines[0] = strings.TrimPrefix(lines[0], lead)
+	if len(lines) == 0 {
+		return ""
+	}
+	// A first word too long to share a line leaves lead alone on the
+	// first line, without its trailing space.
+	if len(lines) > 1 && lines[0] == strings.TrimSpace(lead) {
+		lines = lines[1:]
+	} else {
+		lines[0] = strings.TrimPrefix(lines[0], lead)
+	}
 	return strings.Join(lines, "\n")
 }
 

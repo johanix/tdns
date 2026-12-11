@@ -86,7 +86,9 @@ so two MWEs in one directory share no file.
 Nothing is written unless all of these hold: the role has a generator;
 the entry's name (--name, else the role) is valid and free; the daemon
 config does not exist yet; and no daemon config of the CLI config, or
-in <dir>, uses the ports.
+in <dir>, uses the ports. A CLI config you may not read is replaced, for
+the ports, by the daemon configs in its directory and in /etc/tdns. A
+refusal prints the command that works: a free name, and free ports.
 
 The daemon's access file is written with your client entry commented
 out, under the name config add gives you (user-host) and with the pin
@@ -113,10 +115,10 @@ Default ports (--api-port and --dns-port choose others):
 		},
 	}
 	c.Flags().StringVar(&o.Role, "role", "", "the daemon's role: "+orList(mweRoles(gens)))
-	c.Flags().StringVar(&o.Name, "name", "", "the entry's name (default: the role); the file is tdns-<role>-<name>.yaml")
-	c.Flags().StringVar(&o.Dir, "dir", "/etc/tdns", "directory for the daemon config and its files")
-	c.Flags().IntVar(&o.ApiPort, "api-port", 0, "port of the daemon's TCP management API (default: the role's)")
-	c.Flags().IntVar(&o.DnsPort, "dns-port", 0, "port of the daemon's DNS listeners (default: the role's)")
+	c.Flags().StringVar(&o.Name, "name", "", "the entry's name (default: the role)")
+	c.Flags().StringVar(&o.Dir, "dir", "", "directory of the files (default: /etc/tdns)")
+	c.Flags().IntVar(&o.ApiPort, "api-port", 0, "the daemon's API port (default: the role's)")
+	c.Flags().IntVar(&o.DnsPort, "dns-port", 0, "the daemon's DNS port (default: the role's)")
 	return c
 }
 
@@ -205,13 +207,27 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	switch {
 	case unreadable:
 		existing = nil
-		r.Notes = append(r.Notes, fmt.Sprintf("cannot read the CLI config %s (%v): the name is checked against it when config add runs", o.CliConfig, pathCause(err)))
 	case err != nil:
 		return nil, fmt.Errorf("%v; fix it first, nothing was written", err)
 	}
+	// The ports other daemons use. Without the CLI config's entries, the
+	// daemon configs in its directory and in the system's stand in for
+	// the configs those entries would name.
+	scan := []string{dir}
+	if unreadable {
+		scan = append(scan, filepath.Dir(o.CliConfig), mweSystemConfigDir)
+	}
+	used, unread, scanned := mweUsedPorts(o, existing, scan)
+	if unreadable {
+		r.Notes = append(r.Notes, fmt.Sprintf("cannot read the CLI config %s (%v): the name was not checked against its entries, nor the ports against their daemons; the ports were checked against the daemon configs in %s only. config add checks the name when it runs.",
+			o.CliConfig, pathCause(err), andList(scanned)))
+	}
+	for _, cfg := range unread {
+		r.Notes = append(r.Notes, fmt.Sprintf("cannot read the daemon config %s: the ports were not checked against it.", cfg))
+	}
 
 	if _, err := os.Lstat(path); err == nil {
-		return nil, mweExistsRefusal(o, path, existing)
+		return nil, mweExistsRefusal(o, g, path, ports, existing, used, unreadable)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
@@ -220,10 +236,10 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 			return nil, fmt.Errorf("entry %q already names %s, which does not exist; remove that entry, or choose another --name or --dir", e.Name, path)
 		}
 	}
-	if r.Name, err = mweEntryName(o, path, existing); err != nil {
+	if r.Name, err = mweEntryName(o, g, path, ports, existing, used); err != nil {
 		return nil, err
 	}
-	if err := mweCheckPorts(o, ports, path, existing); err != nil {
+	if err := mweCheckPorts(o, g, ports, used); err != nil {
 		return nil, err
 	}
 	f := MweFilesFor(path)
@@ -244,12 +260,18 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	}
 
 	// Written from here on.
+	r.AddCmd = cliFor(o.CliConfig) + " config add --name " + shellQuote(r.Name) + " " + shellQuote(path)
 	if r.Files, err = g.Generate(o.Role, o.Name, path, ports); err != nil {
 		return nil, fmt.Errorf("generating the %s MWE: %w", o.Role, err)
 	}
+	// Past the daemon config, a failure leaves an MWE that a run again
+	// refuses (its config exists): say how to complete it instead.
+	stay := func(err error, what string) error {
+		return fmt.Errorf("%v; %s. Once that is fixed, add the entry:\n%s", err, what, commandLines(r.AddCmd, 3))
+	}
 	pin, made, err := ensureClientCert(certPath, keyPath, r.ClientName)
 	if err != nil {
-		return nil, fmt.Errorf("%v; the files of the MWE stay, but its access file is not written", err)
+		return nil, stay(err, "the files of the MWE stay, but its access file is not written")
 	}
 	r.ClientCert, r.ClientMade = certPath, made
 	switch _, err := os.Lstat(r.Access); {
@@ -257,13 +279,12 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 		r.AccessKept = true
 	case errors.Is(err, fs.ErrNotExist):
 		if err := createNewFile(r.Access, []byte(mweAccessFile(path, r.ClientName, pin, r.Name, o.CliConfig)), 0o644); err != nil {
-			return nil, fmt.Errorf("writing the access file: %w; the other files of the MWE stay", err)
+			return nil, stay(fmt.Errorf("writing the access file: %w", err), "the other files of the MWE stay")
 		}
 	default:
-		return nil, err
+		return nil, stay(err, "the other files of the MWE stay")
 	}
 
-	r.AddCmd = cliFor(o.CliConfig) + " config add --name " + shellQuote(r.Name) + " " + shellQuote(path)
 	add := AddOptions{Ctx: o.Ctx, CliConfig: o.CliConfig, DaemonConfig: path, Name: o.Name,
 		CommandWordTaken: o.CommandWordTaken, CommandExists: o.CommandExists}
 	if unreadable {
@@ -336,8 +357,9 @@ func mweNameCheck(o mweOptions, name, path string, existing []ApiDetails) (strin
 
 // mweEntryName is the entry's name: --name, else the role. Without --name
 // a role's name that is taken is refused, with the command that takes a
-// free name (mweFreeName); the name is never chosen silently.
-func mweEntryName(o mweOptions, path string, existing []ApiDetails) (string, error) {
+// free name and free ports (mweOfferCommand); the name is never chosen
+// silently.
+func mweEntryName(o mweOptions, g *MweGenerator, path string, ports MwePorts, existing []ApiDetails, used map[int]portUser) (string, error) {
 	got, err := mweNameCheck(o, o.Name, path, existing)
 	if err != nil {
 		return "", err
@@ -349,15 +371,25 @@ func mweEntryName(o mweOptions, path string, existing []ApiDetails) (string, err
 	if got == want {
 		return got, nil
 	}
+	by := "a role or a command"
+	for _, e := range existing {
+		if e.Name == want {
+			by = "the entry " + strconv.Quote(e.Name)
+			if e.ConfigFile != "" {
+				by += " (config-file: " + e.ConfigFile + ")"
+			}
+			break
+		}
+	}
 	return "", errors.New(textAfter("Error: ", fmt.Sprintf(
-		"the name %s is taken (by an entry, a role or a command). Choose another with --name:", want)) +
-		"\n" + commandLines(mweGeneratedBy(o.Role, mweFreeName(o, path, existing))+mweDirFlag(o), 3))
+		"the name %s is taken by %s. Choose another with --name:", want, by)) +
+		"\n" + commandLines(mweOfferCommand(o, g, mweFreeName(o, path, existing), ports, used), 3))
 }
 
 // mweFreeName is the name config mwe offers when the role's name is
-// taken (design 2026-12-11, Q1, proposed): the part after
-// "tdns-<role>-" of the file's name when the file is named so and the
-// name is free, else the role with a digit (auth2). Free means that
+// taken, or its file exists (design 2026-12-11, Q1, proposed): the part
+// after "tdns-<role>-" of the file's name when the file is named so and
+// the name is free, else the role with a digit (auth2). Free means that
 // config add would take it (mweNameCheck) and its MWE's config does not
 // exist yet.
 func mweFreeName(o mweOptions, path string, existing []ApiDetails) string {
@@ -373,7 +405,44 @@ func mweFreeName(o mweOptions, path string, existing []ApiDetails) string {
 	if rest, ok := strings.CutPrefix(stem, "tdns-"+o.Role+"-"); ok && validInstanceName(rest) && free(rest) {
 		return rest
 	}
-	return freeName(roleEntryName(o.Role), func(n string) bool { return !free(n) })
+	// The role itself is never offered: its file is tdns-<role>.yaml, and
+	// --name <role> would make it tdns-<role>-<role>.yaml.
+	base := roleEntryName(o.Role)
+	return freeName(base, func(n string) bool { return n == base || !free(n) })
+}
+
+// mweOfferCommand is the config mwe command a refusal offers: name ("" for
+// none), --dir as given, and the ports p, each moved up to the next free
+// one when used takes it (mweOfferPorts). A port is in the command when it
+// is not the role's default. Every check that depends on these is then
+// one the offered command passes.
+func mweOfferCommand(o mweOptions, g *MweGenerator, name string, p MwePorts, used map[int]portUser) string {
+	q := mweOfferPorts(p, used)
+	c := mweGeneratedBy(o.Role, name) + mweDirFlag(o)
+	if q.API != g.Ports.API {
+		c += " --api-port " + strconv.Itoa(q.API)
+	}
+	if q.DNS != g.Ports.DNS {
+		c += " --dns-port " + strconv.Itoa(q.DNS)
+	}
+	return c
+}
+
+// mweOfferPorts is p with each port that used takes moved up to the next
+// port that neither used takes nor the other port is. A port with none
+// free above it stays.
+func mweOfferPorts(p MwePorts, used map[int]portUser) MwePorts {
+	next := func(port, other int) int {
+		for n := port; n <= 65535; n++ {
+			if _, taken := used[n]; !taken && n != other {
+				return n
+			}
+		}
+		return port
+	}
+	p.API = next(p.API, p.DNS)
+	p.DNS = next(p.DNS, p.API)
+	return p
 }
 
 // mweDirFlag is --dir as the printed commands repeat it: only when given.
@@ -385,38 +454,67 @@ func mweDirFlag(o mweOptions) string {
 }
 
 // mweExistsRefusal is the refusal for a daemon config that exists: config
-// mwe writes over none, and none beside it.
-func mweExistsRefusal(o mweOptions, path string, existing []ApiDetails) error {
+// mwe writes over none, and none beside it. Without --name it offers the
+// command for another daemon of the role and, when no entry names the
+// file, the config add that adds its entry.
+func mweExistsRefusal(o mweOptions, g *MweGenerator, path string, ports MwePorts, existing []ApiDetails, used map[int]portUser, unreadable bool) error {
 	msg := fmt.Sprintf("%s exists. config mwe does not write over a daemon config, nor an MWE beside it.", path)
 	if o.Name != "" {
 		return errors.New(textAfter("Error: ", msg+" Choose another --name or --dir, or remove the file."))
 	}
-	return errors.New(textAfter("Error: ", msg+" For another daemon of the role, give it a name:") +
-		"\n" + commandLines(mweGeneratedBy(o.Role, mweFreeName(o, path, existing))+mweDirFlag(o), 3))
-}
-
-// mweCheckPorts refuses ports that another daemon uses (design
-// 2026-12-11, Q6, proposed): one whose config an entry of the CLI config
-// names, one that an entry's loopback address names, and one whose config
-// is a tdns-*.yaml in the MWE's directory (an MWE whose entry could not be
-// added). Ports are compared whatever the address: these daemons listen on
-// loopback.
-func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails) error {
-	type user struct{ who, key string }
-	used := map[int]user{}
-	note := func(port int, who, key string) {
-		if _, ok := used[port]; !ok {
-			used[port] = user{who, key}
+	named := false
+	for _, e := range existing {
+		if e.ConfigFile != "" && resolvedPath(e.ConfigFile) == resolvedPath(path) {
+			named = true
 		}
 	}
-	seen := map[string]bool{resolvedPath(path): true, resolvedPath(o.CliConfig): true}
+	var b strings.Builder
+	b.WriteString(textAfter("Error: ", msg))
+	if !named && !unreadable {
+		b.WriteString("\nNo entry names it. If it is a daemon to keep, add its entry:\n")
+		b.WriteString(commandLines(cliFor(o.CliConfig)+" config add "+shellQuote(path), 3))
+	}
+	b.WriteString("\nFor another daemon of the role, give it a name:\n")
+	b.WriteString(commandLines(mweOfferCommand(o, g, mweFreeName(o, path, existing), ports, used), 3))
+	return errors.New(b.String())
+}
+
+// mweSystemConfigDir is the system's directory of daemon configs, which
+// config mwe also looks in for the ports in use when it cannot read the
+// CLI config. A variable, so that tests can point it elsewhere.
+var mweSystemConfigDir = "/etc/tdns"
+
+// portUser is who uses a port, as a refusal names it: a daemon config or
+// an entry, and the key that names the port.
+type portUser struct{ who, key string }
+
+// mweUsedPorts are the ports other daemons use (design 2026-12-11, Q6,
+// proposed): one whose config an entry of existing names, one that an
+// entry's loopback address names, and one whose config is a tdns-*.yaml in
+// one of the directories dirs (in the MWE's directory, an MWE whose entry
+// could not be added). Ports are compared whatever the address: these
+// daemons listen on loopback. unread are the daemon configs this user may
+// not read, whose ports are not in used; scanned are the directories of
+// dirs that exist, as looked in.
+func mweUsedPorts(o mweOptions, existing []ApiDetails, dirs []string) (used map[int]portUser, unread, scanned []string) {
+	used = map[int]portUser{}
+	note := func(port int, who, key string) {
+		if _, ok := used[port]; !ok {
+			used[port] = portUser{who, key}
+		}
+	}
+	seen := map[string]bool{resolvedPath(o.CliConfig): true}
 	fromConfig := func(cfg string) {
 		rp := resolvedPath(cfg)
 		if seen[rp] {
 			return
 		}
 		seen[rp] = true
-		for port, key := range daemonPorts(cfg) {
+		ports, err := daemonPorts(cfg)
+		if errors.Is(err, fs.ErrPermission) {
+			unread = append(unread, cfg)
+		}
+		for port, key := range ports {
 			note(port, cfg, key)
 		}
 	}
@@ -428,41 +526,83 @@ func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails)
 			note(port, "entry "+strconv.Quote(e.Name), "baseurl")
 		}
 	}
-	others, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "tdns-*.yaml"))
-	slices.Sort(others)
-	for _, cfg := range others {
-		if !strings.HasSuffix(cfg, "-access.yaml") {
-			fromConfig(cfg)
+	dirSeen := map[string]bool{}
+	for _, d := range dirs {
+		if dirSeen[resolvedPath(d)] {
+			continue
+		}
+		dirSeen[resolvedPath(d)] = true
+		if _, err := os.Stat(d); err != nil {
+			continue
+		}
+		scanned = append(scanned, d)
+		others, _ := filepath.Glob(filepath.Join(d, "tdns-*.yaml"))
+		slices.Sort(others)
+		for _, cfg := range others {
+			// Access files and CLI configs (tdns-cli.yaml, tdns-ncli.yaml)
+			// are no daemon's config.
+			if !strings.HasSuffix(cfg, "-access.yaml") && !strings.HasSuffix(cfg, "cli.yaml") {
+				fromConfig(cfg)
+			}
 		}
 	}
+	return used, unread, scanned
+}
+
+// mweCheckPorts refuses ports that used takes, both in one refusal, with
+// the command that takes free ones.
+func mweCheckPorts(o mweOptions, g *MweGenerator, p MwePorts, used map[int]portUser) error {
+	var taken, flags []string
 	for _, c := range []struct {
 		flag string
 		port int
 	}{{"--api-port", p.API}, {"--dns-port", p.DNS}} {
 		if u, ok := used[c.port]; ok {
-			return errors.New(textAfter("Error: ", fmt.Sprintf(
-				"port %d is taken: %s uses it (%s). Choose another with %s.", c.port, u.who, u.key, c.flag)))
+			taken = append(taken, fmt.Sprintf("port %d is taken: %s uses it (%s)", c.port, u.who, u.key))
+			flags = append(flags, c.flag)
 		}
 	}
-	return nil
+	if len(taken) == 0 {
+		return nil
+	}
+	choose := "Choose another with " + flags[0]
+	if len(flags) == 2 {
+		choose = "Choose others with " + flags[0] + " and " + flags[1]
+	}
+	return errors.New(textAfter("Error: ", strings.Join(taken, "; ")+". "+choose+", for instance:") +
+		"\n" + commandLines(mweOfferCommand(o, g, o.Name, p, used), 3))
+}
+
+// andList joins words as prose: "a", "a and b", "a, b and c".
+func andList(words []string) string {
+	switch len(words) {
+	case 0:
+		return ""
+	case 1:
+		return words[0]
+	}
+	return strings.Join(words[:len(words)-1], ", ") + " and " + words[len(words)-1]
 }
 
 // daemonPorts are the ports the daemon config cfg listens on, each with
 // the key that names it: apiserver.addresses, listeners.addresses and
-// listeners.ports. A config that cannot be read has none: whoever cannot
-// read it is told so by config add, which reads it too.
-func daemonPorts(cfg string) map[int]string {
+// listeners.ports. A config that cannot be read has none, and the error
+// says why (fs.ErrPermission for one this user may not read).
+func daemonPorts(cfg string) (map[int]string, error) {
 	abs, err := filepath.Abs(cfg)
 	if err != nil {
-		return nil
+		return nil, err
+	}
+	if _, err := os.ReadFile(abs); err != nil {
+		return nil, err
 	}
 	v, err := readDaemonConfig(abs)
 	if err != nil {
 		if v, err = readDaemonViper(abs); err != nil {
-			return nil
+			return nil, err
 		}
 	}
-	return portsOf(v)
+	return portsOf(v), nil
 }
 
 // portsOf is daemonPorts of the config v.
@@ -563,7 +703,7 @@ func mweAccessFile(path, client, pin, name, cliConfig string) string {
 		"# Your client entry is below, commented out. Once the daemon runs,\n" +
 		"#    " + cliFor(cliConfig) + " config update " + shellQuote(name) + " --cert\n" +
 		"# enrols it: the daemon writes this file again, with the entry. Or\n" +
-		"# uncomment the four lines by hand.\n" +
+		"# uncomment the three lines by hand.\n" +
 		"clients:\n" +
 		"#   - name:  " + client + "\n" +
 		"#     pin:   " + pin + "\n" +
@@ -586,7 +726,11 @@ func mweStartCommand(role, path string) string {
 // printMweResult says what config mwe did, verdict first, and the next
 // steps.
 func printMweResult(w io.Writer, r *mweResult) {
-	fmt.Fprintf(w, "Generated a %s MWE for the entry %q:\n", mweDaemonName(r.Role), r.Name)
+	if r.Added == nil {
+		fmt.Fprintf(w, "Generated a %s MWE, but did not add its entry %q:\n", mweDaemonName(r.Role), r.Name)
+	} else {
+		fmt.Fprintf(w, "Generated a %s MWE for the entry %q:\n", mweDaemonName(r.Role), r.Name)
+	}
 	files := append([]MweFile(nil), r.Files...)
 	files = append(files, MweFile{What: "access file", Path: r.Access, Kept: r.AccessKept})
 	for _, f := range files {
