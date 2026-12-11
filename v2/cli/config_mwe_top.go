@@ -311,13 +311,6 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if o.Name != "" && !validInstanceName(o.Name) {
-		return nil, fmt.Errorf("--name %q is not usable: lower-case letters, digits and hyphens, starting with a letter, at most 32 characters", o.Name)
-	}
-	if as := mweNameReadsAs(o.Name); as != "" {
-		return nil, errors.New(textAfter("Error: ", fmt.Sprintf("--name %q is not usable: its file, %s, would read as %s. Choose another --name.",
-			o.Name, filepath.Base(mwePath("", o.Role, o.Name)), as)))
-	}
 	if o.Dir == "" {
 		o.Dir = "/etc/tdns"
 	}
@@ -362,6 +355,11 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	}
 	for _, cfg := range unread {
 		r.Notes = append(r.Notes, fmt.Sprintf("cannot read the daemon config %s: the ports were not checked against it.", cfg))
+	}
+	// A --name of the wrong shape is refused as a held one is: with the
+	// command that takes a free name and free ports (design section 10).
+	if err := mweCheckNameShape(o, g, dir, ports, existing, used); err != nil {
+		return nil, err
 	}
 
 	if _, err := os.Lstat(path); err == nil {
@@ -452,8 +450,12 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 		r.AddCmd += " --file " + shellQuote(target)
 	}
 	r.AddCmd += " " + shellQuote(path)
+	// The commands written into the files name the CLI config and --dir
+	// by their absolute paths (mweAbs); those printed, as typed.
+	inFiles := o
+	inFiles.CliConfig, inFiles.Dir = mweAbs(o.CliConfig), dir
 	p := MweParams{Role: o.Role, Name: o.Name, Path: path, Ports: ports, CliConfig: o.CliConfig,
-		Command: mweOfferCommand(o, g, o.Name, ports, nil)}
+		Command: mweOfferCommand(inFiles, g, o.Name, ports, nil)}
 	if r.Files, err = g.Generate(p); err != nil {
 		return nil, fmt.Errorf("generating the %s MWE: %w", o.Role, err)
 	}
@@ -698,9 +700,35 @@ func mweEntryName(o mweOptions, g *MweGenerator, path string, ports MwePorts, ex
 			break
 		}
 	}
-	return "", errors.New(textAfter("Error: ", fmt.Sprintf(
-		"the name %s is taken by %s. Choose another with --name:", want, by)) +
-		"\n" + commandLines(mweOfferCommand(o, g, mweFreeName(o, path, existing), ports, used), 3))
+	return "", mweNameRefusal(o, g, filepath.Dir(path), ports, existing, used,
+		fmt.Sprintf("the name %s is taken by %s.", want, by))
+}
+
+// mweCheckNameShape refuses a --name of the wrong shape: not valid, or
+// one whose file would read as an access file or a CLI config
+// (mweNameReadsAs), with the command that takes a free name.
+func mweCheckNameShape(o mweOptions, g *MweGenerator, dir string, ports MwePorts, existing []ApiDetails, used map[int]portUser) error {
+	switch {
+	case o.Name == "":
+		return nil
+	case !validInstanceName(o.Name):
+		return mweNameRefusal(o, g, dir, ports, existing, used, fmt.Sprintf(
+			"--name %q is not usable: lower-case letters, digits and hyphens, starting with a letter, at most 32 characters.", o.Name))
+	}
+	if as := mweNameReadsAs(o.Name); as != "" {
+		return mweNameRefusal(o, g, dir, ports, existing, used, fmt.Sprintf(
+			"--name %q is not usable: its file, %s, would read as %s.", o.Name, filepath.Base(mwePath("", o.Role, o.Name)), as))
+	}
+	return nil
+}
+
+// mweNameRefusal is the refusal of the entry's name for why, followed by
+// the same command with a free --name (mweFreeName) and free ports
+// (mweOfferCommand), as design section 10 has it for a name that is not
+// valid, reserved or held.
+func mweNameRefusal(o mweOptions, g *MweGenerator, dir string, ports MwePorts, existing []ApiDetails, used map[int]portUser, why string) error {
+	return errors.New(textAfter("Error: ", why+" Choose another with --name:") +
+		"\n" + commandLines(mweOfferCommand(o, g, mweFreeName(o, dir, existing), ports, used), 3))
 }
 
 // mweNameHeld says whether --name is held: by an entry, or as a word
@@ -715,27 +743,30 @@ func mweNameHeld(o mweOptions, existing []ApiDetails) bool {
 	return entryNameTaken(o.Name, existing, o.CommandWordTaken)
 }
 
-// mweFreeName is the name config mwe offers when the name is taken, or
-// the file exists (design 2026-12-11, Q1; Johan's ruling): the part
-// after "tdns-<role>-" of the file's name when the file is named so and
-// the name is free, else the role with a digit (auth2). Free means that
-// config add would take it (mweNameCheck) and its MWE's config does not
-// exist yet.
-func mweFreeName(o mweOptions, path string, existing []ApiDetails) string {
+// mweFreeName is the name config mwe offers for an MWE in dir when the
+// name cannot be used, or the file exists (design 2026-12-11, Q1 and
+// section 10; Johan's ruling): the role with a digit (auth2). Free means
+// that config add would take it (mweNameCheck) and its MWE's config does
+// not exist yet.
+//
+// Q1 also offers the part after "tdns-<role>-" of the file's name. The
+// file config mwe writes is named after --name (mwePath), so that part
+// is --name itself: the name refused, never a free one. It is not tried.
+func mweFreeName(o mweOptions, dir string, existing []ApiDetails) string {
 	free := func(n string) bool {
+		// The role with a digit never reads as an access file or a CLI
+		// config. Kept so that the name offered passes every check of
+		// --name, whatever a role's entry name is.
 		if mweNameReadsAs(n) != "" {
 			return false
 		}
+		path := mwePath(dir, o.Role, n)
 		got, err := mweNameCheck(o, n, path, existing)
 		if err != nil || got != n {
 			return false
 		}
-		_, err = os.Lstat(mwePath(filepath.Dir(path), o.Role, n))
+		_, err = os.Lstat(path)
 		return errors.Is(err, fs.ErrNotExist)
-	}
-	stem := MweFilesFor(path).Stem
-	if rest, ok := strings.CutPrefix(stem, "tdns-"+o.Role+"-"); ok && validInstanceName(rest) && free(rest) {
-		return rest
 	}
 	// The role itself is never offered: its file is tdns-<role>.yaml, and
 	// --name <role> would make it tdns-<role>-<role>.yaml.
@@ -797,7 +828,7 @@ func mweExistsRefusal(o mweOptions, g *MweGenerator, path string, ports MwePorts
 		// (Johan's ruling on Q1): refused with the command that takes a
 		// free one.
 		return errors.New(textAfter("Error: ", msg+" Choose another --name or --dir, or remove the file. For another daemon of the role:") +
-			"\n" + commandLines(mweOfferCommand(o, g, mweFreeName(o, path, existing), ports, used), 3))
+			"\n" + commandLines(mweOfferCommand(o, g, mweFreeName(o, filepath.Dir(path), existing), ports, used), 3))
 	}
 	named := false
 	for _, e := range existing {
@@ -812,7 +843,7 @@ func mweExistsRefusal(o mweOptions, g *MweGenerator, path string, ports MwePorts
 		b.WriteString(commandLines(cliFor(o.CliConfig)+" config add "+shellQuote(path), 3))
 	}
 	b.WriteString("\nFor another daemon of the role, give it a name:\n")
-	b.WriteString(commandLines(mweOfferCommand(o, g, mweFreeName(o, path, existing), ports, used), 3))
+	b.WriteString(commandLines(mweOfferCommand(o, g, mweFreeName(o, filepath.Dir(path), existing), ports, used), 3))
 	return errors.New(b.String())
 }
 
@@ -1068,7 +1099,7 @@ func mweAccessFile(path, client, pin, name, cliConfig string) string {
 		"# daemon's TCP API.\n" +
 		"#\n" +
 		"# Your client entry is below, commented out. Once the daemon runs,\n" +
-		"#    " + cliFor(cliConfig) + " config update " + shellQuote(name) + " --cert\n" +
+		"#    " + cliFor(mweAbs(cliConfig)) + " config update " + shellQuote(name) + " --cert\n" +
 		"# enrols it: the daemon writes this file again, with the entry. Or\n" +
 		"# uncomment the three lines by hand.\n" +
 		"clients:\n" +

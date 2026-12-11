@@ -448,6 +448,8 @@ resolver's tdns-imr.yaml.`
 // what `imr config mwe` has always written, tdns-imr.yaml in dir, whatever its
 // entry's config-file: says: tdns-cli runs this same command.
 //
+// A relative --dir is made absolute: the config names its files with it.
+//
 // An extra instance with neither a config-file: nor --dir is refused: the
 // fallback name is the canonical resolver's file, so writing it would create
 // the wrong daemon's config (in /etc/tdns, next to the real one).
@@ -461,11 +463,11 @@ func imrMwePath(role, dir string, dirGiven bool) (string, error) {
 		if !dirGiven {
 			return filepath.Clean(cf), nil
 		}
-		return filepath.Join(filepath.Clean(dir), filepath.Base(cf)), nil
+		return filepath.Join(mweAbs(dir), filepath.Base(cf)), nil
 	case role != "imr" && !dirGiven:
 		return "", fmt.Errorf("%s has no config-file: in the CLI config, so config mwe does not know where its config goes; set config-file: on its apiservers entry, or give --dir", role)
 	}
-	return filepath.Join(filepath.Clean(dir), "tdns-imr.yaml"), nil
+	return filepath.Join(mweAbs(dir), "tdns-imr.yaml"), nil
 }
 
 // ImrMweGenerator is tdns-imr's MWE: one self-contained config and a

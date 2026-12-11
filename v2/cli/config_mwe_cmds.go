@@ -68,7 +68,8 @@ type MweParams struct {
 	// is not the default (cliFor).
 	CliConfig string
 	// Command is the command line that generated the MWE, as the config's
-	// header names it. "" is the top-level config mwe of Role and Name.
+	// header names it, with the CLI config and --dir absolute (mweAbs).
+	// "" is the top-level config mwe of Role and Name.
 	Command string
 }
 
@@ -194,7 +195,10 @@ shown commented out. The generated tree is designed to pass
 		Run: func(cmd *cobra.Command, args []string) {
 			switch {
 			case instance:
-				cliFatalf("%s is an instance of %s: config mwe is not run under it; use %q", role, flavour, ownTree)
+				// Run as this run was, with --config when it had one;
+				// the help cannot know the CLI config, and names ToolName.
+				cliFatalf("%s is an instance of %s: config mwe is not run under it; use %q",
+					role, flavour, cliForThisRun()+" "+roleEntryName(flavour)+" config mwe")
 			case role == "auth" || role == "agent":
 				runConfigMwe(role, dir, mweTreeCommand(cmd, dir))
 			default:
@@ -207,15 +211,31 @@ shown commented out. The generated tree is designed to pass
 	return c
 }
 
-// mweTreeCommand is the per-entry config mwe cmd as it runs: the tool,
-// with --config when this run reads another CLI config than the default,
-// the command's words, and --dir dir when it was given.
+// mweTreeCommand is the per-entry config mwe cmd as it runs, as the
+// config's header names it: the tool, with --config when this run reads
+// another CLI config than the default, the command's words, and --dir
+// dir when it was given. The CLI config and dir are absolute (mweAbs).
 func mweTreeCommand(cmd *cobra.Command, dir string) string {
-	c := cliForThisRun() + " " + strings.TrimPrefix(cmd.CommandPath(), cmd.Root().Name()+" ")
+	c := cliFor(mweAbs(thisRunCliConfig())) + " " + strings.TrimPrefix(cmd.CommandPath(), cmd.Root().Name()+" ")
 	if cmd.Flags().Changed("dir") {
-		c += " --dir " + shellQuote(dir)
+		c += " --dir " + shellQuote(mweAbs(dir))
 	}
 	return c
+}
+
+// mweAbs is the path p made absolute, for the commands an MWE writes into
+// its files: a relative --config or --dir, as typed, names another file
+// once the command is run from another directory. "" (the tool's default
+// CLI config) stays "", and so does p when it cannot be made absolute.
+// What is printed on the terminal names them as typed.
+func mweAbs(p string) string {
+	if p == "" {
+		return ""
+	}
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
 }
 
 // mweTopNote is the per-entry config mwe's pointer to the top-level one
@@ -310,7 +330,7 @@ func mweCert(f MweFiles) ([]MweFile, error) {
 // the MWE in dir, at tdns-<role>.yaml, or beside it (.mwe) when that
 // exists. ran is the command as it ran, for the config's header.
 func runConfigMwe(role, dir, ran string) {
-	dir = filepath.Clean(dir)
+	dir = mweAbs(dir) // the config names its files with it
 	cfgPath := filepath.Join(dir, "tdns-"+role+".yaml")
 	restore, drop := func() {}, func() {}
 	if _, err := os.Stat(cfgPath); err == nil {
@@ -394,20 +414,22 @@ type mweTemplate struct {
 	ports     MwePorts
 }
 
-// newMweTemplate is the placeholders of the MWE p.
+// newMweTemplate is the placeholders of the MWE p. The commands name the
+// CLI config by its absolute path (mweAbs).
 func newMweTemplate(p MweParams) mweTemplate {
 	entry := p.Name
 	if entry == "" {
 		entry = p.Role
 	}
+	tool := cliFor(mweAbs(p.CliConfig))
 	generated := p.Command
 	if generated == "" {
-		generated = mweCommand(cliFor(p.CliConfig), p.Role, p.Name)
+		generated = mweCommand(tool, p.Role, p.Name)
 	}
 	return mweTemplate{
 		role:      p.Role,
 		generated: generated,
-		check:     cliFor(p.CliConfig) + " " + entry + " config check --serverconfig <this file>",
+		check:     tool + " " + entry + " config check --serverconfig <this file>",
 		files:     MweFilesFor(p.Path),
 		ports:     p.Ports,
 	}
