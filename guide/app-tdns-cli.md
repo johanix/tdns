@@ -70,8 +70,9 @@ Nothing is written unless all of these hold:
 - the entry's name, `--name` or else the role, is valid and is not an
   entry's, a role's or a command's. A name that is taken, whether given
   with `--name` or the role's, is refused with the same command and a
-  free `--name`: the `N` of a file named `tdns-<role>-N.yaml` when that
-  is free, else the role with a digit (`--name auth2`). A name ending in
+  free `--name`, the role with a digit (`--name auth2`). An entry under
+  the role's old name (`tdns-auth`) is to be renamed instead, and the
+  refusal says how, with `--name auth` as without it. A name ending in
   `-access` or in `cli` is refused too: `tdns-auth-access.yaml` is the
   access file of `tdns-auth.yaml`, and a `*cli.yaml` is taken for a CLI
   config;
@@ -90,9 +91,15 @@ Nothing is written unless all of these hold:
   daemon, loads as the daemon loads it. It is then kept, and the output
   says which clients it lets in at once (with none, the `config update
   --cert` that enrols you);
-- the directory `D`, and that of your client certificate when it is
-  still to be made, can be made and written: a `HOME` you cannot write
-  in is refused here, before any file is written.
+- the directory `D`, those of the daemon's certificate and zone files,
+  and that of your client certificate when it is still to be made, can
+  be made and written: a `HOME` you cannot write in is refused here,
+  before any file is written;
+- `config add` could add the entry to the CLI config, as far as running
+  it as root does not change that: the CLI config's directory exists
+  (its lock file goes beside it), the CLI config is not a symbolic link
+  to nothing, and its `apiservers:` list is not written inline (flow
+  style, `apiservers: []`), which `config add` does not edit.
 
 A refusal prints the command that passes these checks: with `--name` for
 a free name, and with `--api-port` and `--dns-port` when the ports it
@@ -123,7 +130,10 @@ generates the files in a directory of your own. The entry is then not
 added, and the command prints the `config add --name` command that adds
 it, to run as root. When another edit of the CLI config holds its lock
 and the wait for it ends (Ctrl-C), the files stay too, and the same
-command is printed, to retry once that edit is done.
+command is printed, to retry once that edit is done. When the add fails
+for another reason, the output gives `config add`'s reason and the same
+command, to run once that is fixed; it says to run it as root only when
+the reason is a permission root has and the run lacks.
 
 The daemon config names, in its first lines, the command that generated
 it and the `config check` of its entry, each with `--config` when the
