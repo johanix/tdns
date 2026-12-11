@@ -95,8 +95,10 @@ func mweCheckAccess(access, path string) (kept bool, err error) {
 }
 
 // mweKeptAccessNote is the note on an access file that was there and is
-// kept: the clients it lists reach the daemon as soon as it runs.
-func mweKeptAccessNote(access string) string {
+// kept: the clients it lists reach the daemon as soon as it runs. With
+// none, it names the config update that enrols the operator in the entry
+// name, run with the CLI config cliConfig.
+func mweKeptAccessNote(access, cliConfig, name string) string {
 	af, err := tdns.LoadAccessFile(access)
 	n := 0
 	if err == nil {
@@ -104,11 +106,55 @@ func mweKeptAccessNote(access string) string {
 	}
 	switch n {
 	case 0:
-		return fmt.Sprintf("the access file %s was there, with no client: it is kept, and your client entry is not in it. config update --cert enrols you.", access)
+		return fmt.Sprintf("the access file %s was there, with no client: it is kept, and your client entry is not in it. Once the daemon runs, %s enrols you.",
+			access, cliFor(cliConfig)+" config update "+shellQuote(name)+" --cert")
 	case 1:
 		return fmt.Sprintf("the access file %s was there, and is kept. Its one client reaches the daemon as soon as it runs; remove the file before you start the daemon if that client is not to.", access)
 	}
 	return fmt.Sprintf("the access file %s was there, and is kept. Its %d clients reach the daemon as soon as it runs; remove the file before you start the daemon if they are not to.", access, n)
+}
+
+// mweClientName is the name of the operator's client entry, commented out,
+// in the access file config mwe writes (Johan's ruling on Q6, 2026-12-11):
+// one name for every operator, which config update --cert replaces with
+// the real entry. config add's own default (--client-name) stays
+// user-host.
+const mweClientName = "operator"
+
+// mweTopRoles are the roles of the generators the tool passed to
+// NewCliConfigCmd: those its top-level config mwe takes. Nil for a tool
+// that passed none, or never built the command.
+var mweTopRoles []string
+
+// mweTopHelps set the help texts that name the top-level config mwe. A
+// per-entry config mwe built before NewCliConfigCmd (in an init(), say)
+// has its help set again when NewCliConfigCmd records mweTopRoles.
+var mweTopHelps []func()
+
+// setMweTopRoles records the roles of the tool's top-level config mwe, and
+// sets again the help texts that name it.
+func setMweTopRoles(roles []string) {
+	mweTopRoles = roles
+	for _, set := range mweTopHelps {
+		set()
+	}
+}
+
+// onMweTopRoles runs set, which sets a help text that names the top-level
+// config mwe, now and whenever NewCliConfigCmd records its roles.
+func onMweTopRoles(set func()) {
+	set()
+	mweTopHelps = append(mweTopHelps, set)
+}
+
+// mweTopCommand is the top-level config mwe command that makes an MWE of
+// role (a role, never an instance's name), run as tool: "" when the tool's
+// config mwe has no generator for role, or the tool has no config mwe.
+func mweTopCommand(tool, role string) string {
+	if !slices.Contains(mweTopRoles, role) {
+		return ""
+	}
+	return mweCommand(tool, role, "")
 }
 
 // mweGenerator is the generator for role among gens, or nil.
@@ -143,7 +189,7 @@ func newConfigMweTopCmd(gens []MweGenerator) *cobra.Command {
 		Use:   "mwe --role <role> [--name <name>]",
 		Short: "Generate a minimal working example of a daemon, and add its entry",
 		Long: `Generate a Minimal Working Example of one daemon, and add its entry to
-the CLI config. Roles with an MWE: ` + orList(mweRoles(gens)) + `.
+the CLI config. Roles with an MWE: ` + andList(mweRoles(gens)) + `.
 
 The daemon config goes to <dir>/tdns-<role>-<name>.yaml with --name,
 else to <dir>/tdns-<role>.yaml. Its certificate and key
@@ -155,21 +201,22 @@ Nothing is written unless all of these hold: the role has a generator;
 the entry's name (--name, else the role) is valid and free, and does not
 end in -access or cli (its file would read as an access file or a CLI
 config); the daemon config does not exist yet; an access file of its
-stem that is there loads as one; and no daemon config of the CLI
-config, or in <dir>, uses the ports. A CLI config you may not read is
-replaced, for the ports, by the daemon configs in its directory and in
-/etc/tdns. A refusal prints the command that works: a free name, and
-free ports.
+stem that is there loads as one; <dir> and the directory of your client
+certificate can be made; and no daemon config of the CLI config, or in
+<dir>, uses the ports. A CLI config you may not read is replaced, for
+the ports, by the daemon configs in its directory and in /etc/tdns. A
+refusal prints the command that works: a free name, and free ports.
 
 The daemon's access file is written with your client entry commented
-out, under the name config add gives you (user-host) and with the pin
-of your client certificate, which is made if you have none: network
-access is arranged, but off until you enrol. An access file that is
-there already is kept, and the output says what clients it lets in.
+out, named operator and with the pin of your client certificate, which
+is made if you have none: network access is arranged, but off until you
+enrol. An access file that is there already is kept, and the output
+says what clients it lets in.
 
 The entry is added as "config add --name" adds it. When the CLI config
-cannot be written (as a user other than root, say), the files stay and
-the config add command that completes the setup is printed.
+cannot be written (as a user other than root, say, or while another
+edit holds its lock), the files stay and the config add command that
+completes the setup is printed.
 
 Default ports (--api-port and --dns-port choose others):
    role       API    DNS
@@ -231,8 +278,8 @@ type mweResult struct {
 	// AddErr then says why.
 	Added  *AddResult
 	AddErr error
-	// AddCmd is the config add command that adds the entry, to run as
-	// root when AddErr is set.
+	// AddCmd is the config add command that adds the entry, to run when
+	// AddErr is set: as root, or once the CLI config's lock is free.
 	AddCmd string
 	// CliConfig is the CLI config, as the printed commands name it.
 	CliConfig string
@@ -272,7 +319,7 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	}
 	path := mwePath(dir, o.Role, o.Name)
 	r := &mweResult{Role: o.Role, Path: path, Ports: ports, CliConfig: o.CliConfig,
-		Access: tdns.ApiAccessFilePath("", path), ClientName: defaultClientName()}
+		Access: tdns.ApiAccessFilePath("", path), ClientName: mweClientName}
 
 	// The CLI config: its entries, for the name and the ports. One that
 	// this user may not read is not one this run can add to either; the
@@ -334,16 +381,32 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	if err := checkClientPair(certPath, keyPath); err != nil {
 		return nil, fmt.Errorf("%v; nothing was written", err)
 	}
+	// The directories the files go to can be made: a bad HOME (that of
+	// the client certificate) or --dir is refused before anything is
+	// written, not after the daemon config is.
+	type dirToMake struct{ dir, what string }
+	dirs := []dirToMake{{dir, "the MWE's directory"}}
+	if _, err := os.Stat(certPath); err != nil {
+		dirs = append(dirs, dirToMake{filepath.Dir(certPath), "the directory of your client certificate"},
+			dirToMake{filepath.Dir(keyPath), "the directory of your client key"})
+	}
+	for _, d := range dirs {
+		if err := checkDirCreatable(d.dir, d.what); err != nil {
+			return nil, fmt.Errorf("%v; nothing was written", err)
+		}
+	}
 	if r.AccessKept, err = mweCheckAccess(r.Access, path); err != nil {
 		return nil, err
 	}
 	if r.AccessKept {
-		r.Notes = append(r.Notes, mweKeptAccessNote(r.Access))
+		r.Notes = append(r.Notes, mweKeptAccessNote(r.Access, o.CliConfig, r.Name))
 	}
 
 	// Written from here on.
 	r.AddCmd = cliFor(o.CliConfig) + " config add --name " + shellQuote(r.Name) + " " + shellQuote(path)
-	if r.Files, err = g.Generate(o.Role, o.Name, path, ports); err != nil {
+	p := MweParams{Role: o.Role, Name: o.Name, Path: path, Ports: ports, CliConfig: o.CliConfig,
+		Command: mweOfferCommand(o, g, o.Name, ports, nil)}
+	if r.Files, err = g.Generate(p); err != nil {
 		return nil, fmt.Errorf("generating the %s MWE: %w", o.Role, err)
 	}
 	// Past the daemon config, a failure leaves an MWE that a run again
@@ -351,7 +414,9 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	stay := func(err error, what string) error {
 		return fmt.Errorf("%v; %s. Once that is fixed, add the entry:\n%s", err, what, commandLines(r.AddCmd, 3))
 	}
-	pin, made, err := ensureClientCert(certPath, keyPath, r.ClientName)
+	// The certificate's name is config add's default for you (user-host);
+	// only the access file's entry is named operator.
+	pin, made, err := ensureClientCert(certPath, keyPath, defaultClientName())
 	if err != nil {
 		return nil, stay(err, "the files of the MWE stay, but its access file is not written")
 	}
@@ -386,7 +451,21 @@ func mweCheckRole(o mweOptions) (*MweGenerator, error) {
 	case g == nil && drives(o.Role):
 		return nil, fmt.Errorf("%s has no MWE for role %s; it makes one for %s", ToolName, o.Role, have)
 	case g == nil:
-		return nil, fmt.Errorf("%s is not a role of %s; config mwe makes an MWE for %s", o.Role, ToolName, have)
+		msg := fmt.Sprintf("%s is not a role of %s; config mwe makes an MWE for %s.", o.Role, ToolName, have)
+		var others []string
+		for _, r := range toolRoles() {
+			if mweGenerator(o.Gens, r) == nil {
+				others = append(others, r)
+			}
+		}
+		switch len(others) {
+		case 0:
+		case 1:
+			msg += fmt.Sprintf(" Its other role, %s, has no MWE.", others[0])
+		default:
+			msg += fmt.Sprintf(" Its other roles, %s, have no MWE.", andList(others))
+		}
+		return nil, errors.New(textAfter("Error: ", msg))
 	case !drives(o.Role):
 		return nil, fmt.Errorf("%s does not drive role %s (it drives %s)", ToolName, o.Role, toolRoleList())
 	case g.Generate == nil:
@@ -432,14 +511,19 @@ func mweNameCheck(o mweOptions, name, path string, existing []ApiDetails) (strin
 	return entry.Name, nil
 }
 
-// mweEntryName is the entry's name: --name, else the role. Without --name
-// a role's name that is taken is refused, with the command that takes a
+// mweEntryName is the entry's name: --name, else the role. A name that is
+// taken, --name or the role's, is refused with the command that takes a
 // free name and free ports (mweOfferCommand); the name is never chosen
 // silently.
 func mweEntryName(o mweOptions, g *MweGenerator, path string, ports MwePorts, existing []ApiDetails, used map[int]portUser) (string, error) {
 	got, err := mweNameCheck(o, o.Name, path, existing)
 	if err != nil {
-		return "", err
+		// A --name that is held is refused as the role's name is: with
+		// the command that takes a free one (Johan's ruling on Q1).
+		if o.Name == "" || !entryNameTaken(o.Name, existing, o.CommandWordTaken) {
+			return "", err
+		}
+		got = ""
 	}
 	want := o.Name
 	if want == "" {
@@ -463,8 +547,8 @@ func mweEntryName(o mweOptions, g *MweGenerator, path string, ports MwePorts, ex
 		"\n" + commandLines(mweOfferCommand(o, g, mweFreeName(o, path, existing), ports, used), 3))
 }
 
-// mweFreeName is the name config mwe offers when the role's name is
-// taken, or its file exists (design 2026-12-11, Q1, proposed): the part
+// mweFreeName is the name config mwe offers when the name is taken, or
+// the file exists (design 2026-12-11, Q1; Johan's ruling): the part
 // after "tdns-<role>-" of the file's name when the file is named so and
 // the name is free, else the role with a digit (auth2). Free means that
 // config add would take it (mweNameCheck) and its MWE's config does not
@@ -746,6 +830,34 @@ func checkPair(cert, key, what string) error {
 	return nil
 }
 
+// checkDirCreatable checks, writing nothing, that files can be made in the
+// directory d (what it is, for the refusal): it is a directory this user
+// may write in, or the nearest one above it that exists is, so that
+// MkdirAll can make it.
+func checkDirCreatable(d, what string) error {
+	d = filepath.Clean(d)
+	for p := d; ; p = filepath.Dir(p) {
+		fi, err := os.Stat(p)
+		switch {
+		case err == nil && !fi.IsDir():
+			return fmt.Errorf("%s, %s, cannot be made: %s is not a directory", what, d, p)
+		case err == nil:
+			if err := dirWritable(p); err != nil {
+				if p == d {
+					return fmt.Errorf("cannot write in %s, %s: %v", what, d, err)
+				}
+				return fmt.Errorf("%s, %s, cannot be made in %s: %v", what, d, p, err)
+			}
+			return nil
+		case !errors.Is(err, fs.ErrNotExist):
+			return fmt.Errorf("%s, %s: %v", what, d, err)
+		}
+		if filepath.Dir(p) == p {
+			return nil
+		}
+	}
+}
+
 // checkClientPair refuses the operator's client pair when ensureClientCert
 // would: a certificate that is not a usable pair with its key, or a key
 // without its certificate. It writes nothing.
@@ -768,11 +880,11 @@ func checkClientPair(certPath, keyPath string) error {
 
 // mweAccessFile is the access file of the MWE at path: network access is
 // arranged, and stays off until the operator acts (design 2026-12-11,
-// Q6, proposed). The operator's client entry is there commented out,
-// under the name config add gives it (client) and with the pin of the
-// operator's client certificate. config update --cert later has the
-// daemon write the file again with the real entry; the daemon keeps no
-// comments, so there is no duplicate. Uncommented by hand instead, the
+// Q6; Johan's ruling). The operator's client entry is there commented
+// out, named operator (mweClientName) and with the pin of the operator's
+// client certificate. config update --cert later has the daemon write the
+// file again with the real entry; the daemon keeps no comments, so there
+// is no duplicate. Uncommented by hand instead, the
 // entry is one --cert finds and reuses.
 func mweAccessFile(path, client, pin, name, cliConfig string) string {
 	return "# The network clients of the daemon whose config is\n" +
@@ -839,6 +951,9 @@ func printMweResult(w io.Writer, r *mweResult) {
 		}
 		fmt.Fprintln(w, lead)
 		notes = append(notes, r.Added.Notes...)
+	case errors.Is(r.AddErr, errLockHeld):
+		fmt.Fprintf(w, "\nThe entry was not added: the CLI config is locked by another edit.\n%s\nThe files stay. Once that edit is done, retry the add:\n%s\n",
+			indentLines(r.AddErr.Error(), 3), commandLines(r.AddCmd, 3))
 	default:
 		fmt.Fprintf(w, "\nThe entry was not added:\n%s\nThe files stay. To add the entry, run as root:\n%s\n",
 			indentLines(r.AddErr.Error(), 3), commandLines(r.AddCmd, 3))

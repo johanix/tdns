@@ -46,7 +46,7 @@ func lockCliConfig(ctx context.Context, path string) (func(), error) {
 		select {
 		case <-ctx.Done():
 			f.Close()
-			return nil, fmt.Errorf("waiting for the lock on %s: %w", path, ctx.Err())
+			return nil, fmt.Errorf("waiting for the lock on %s: %w (%w)", path, ctx.Err(), errLockHeld)
 		case <-time.After(50 * time.Millisecond):
 		}
 	}

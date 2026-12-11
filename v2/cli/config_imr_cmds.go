@@ -412,10 +412,7 @@ func correlateImrApiServer(cfg *tdns.Config, status tdns.ConfigResponse, rep *cc
 
 func newImrConfigMweCmd(role string) *cobra.Command {
 	var dir string
-	c := &cobra.Command{
-		Use:   "mwe",
-		Short: "Generate a minimal working example config (+ cert) for tdns-imr",
-		Long: `Generate a Minimal Working Example configuration for tdns-imr.
+	long := `Generate a Minimal Working Example configuration for tdns-imr.
 
 Writes a single self-contained YAML to <dir>/tdns-imr.yaml, or, for an extra
 instance, to the config-file: of its apiservers entry. If that file already
@@ -428,18 +425,19 @@ validating resolver). The generated tree passes ` + "`" + ToolName + " imr confi
 
 An extra instance (` + ToolName + ` imr2 config mwe) needs a config-file: on its entry,
 or --dir: without either the only name there is to write is the canonical
-resolver's tdns-imr.yaml.
-
-"` + ToolName + ` config mwe --role imr [--name N]" does this too, and adds
-the entry.`,
+resolver's tdns-imr.yaml.`
+	c := &cobra.Command{
+		Use:   "mwe",
+		Short: "Generate a minimal working example config (+ cert) for tdns-imr",
 		Run: func(cmd *cobra.Command, args []string) {
 			cfgPath, err := imrMwePath(role, dir, cmd.Flags().Changed("dir"))
 			if err != nil {
 				cliFatalf("%v", err)
 			}
-			runImrConfigMwe(role, cfgPath)
+			runImrConfigMwe(role, cfgPath, mweTreeCommand(cmd, dir))
 		},
 	}
+	onMweTopRoles(func() { c.Long = long + mweTopNote("imr") })
 	c.Flags().StringVar(&dir, "dir", "/etc/tdns", "base directory for the generated config and cert (for an extra instance the default is the directory of its config-file:)")
 	return c
 }
@@ -479,8 +477,8 @@ func ImrMweGenerator() MweGenerator {
 
 // generateImrMwe writes tdns-imr's MWE at path, with its certificate pair
 // named after the config's stem (MweFilesFor), kept when it is there.
-func generateImrMwe(role, name, path string, ports MwePorts) ([]MweFile, error) {
-	f := MweFilesFor(path)
+func generateImrMwe(p MweParams) ([]MweFile, error) {
+	f := MweFilesFor(p.Path)
 	for _, d := range []string{f.Dir, filepath.Dir(f.CertFile)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, fmt.Errorf("could not create directory %s: %w", d, err)
@@ -490,28 +488,32 @@ func generateImrMwe(role, name, path string, ports MwePorts) ([]MweFile, error) 
 	if err != nil {
 		return nil, err
 	}
-	content := newMweTemplate(role, name, path, ports).render(imrMweConfigTemplate)
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return nil, fmt.Errorf("could not write config %s: %w", path, err)
+	if err := writeMweConfig(p, imrMweConfigTemplate); err != nil {
+		return nil, err
 	}
-	return append([]MweFile{{What: "config", Path: path}}, certFiles...), nil
+	return append([]MweFile{{What: "config", Path: p.Path}}, certFiles...), nil
 }
 
 // runImrConfigMwe is the per-entry `<entry> config mwe` of an imr entry
-// (role): the MWE at cfgPath, or beside it (.mwe) when that exists.
-func runImrConfigMwe(role, cfgPath string) {
+// (role): the MWE at cfgPath, or beside it (.mwe) when that exists. ran is
+// the command as it ran, for the config's header.
+func runImrConfigMwe(role, cfgPath, ran string) {
 	existing := ""
 	if _, err := os.Stat(cfgPath); err == nil {
 		existing = cfgPath
 		cfgPath += ".mwe"
 		fmt.Printf("Config %s already exists; writing MWE to %s instead.\n", existing, cfgPath)
+		if err := removeOldMwe(cfgPath); err != nil {
+			cliFatalf("%v", err)
+		}
 	}
 	gen := ImrMweGenerator()
 	name := ""
 	if role != "imr" {
 		name = role
 	}
-	files, err := gen.Generate("imr", name, cfgPath, gen.Ports)
+	files, err := gen.Generate(MweParams{Role: "imr", Name: name, Path: cfgPath, Ports: gen.Ports,
+		CliConfig: thisRunCliConfig(), Command: ran})
 	if err != nil {
 		cliFatalf("%v", err)
 	}

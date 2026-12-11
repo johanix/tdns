@@ -17,7 +17,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math/big"
 	"net"
 	"os"
@@ -48,6 +50,28 @@ type MweFile struct {
 	Kept bool
 }
 
+// MweParams is what a generator writes: the daemon config of Role at Path,
+// listening on Ports, and the commands its comments name.
+type MweParams struct {
+	// Role is the daemon's role, as --role names it.
+	Role string
+	// Name is the entry's name as --name gave it, "" without --name (the
+	// role's own entry). The config's comments name the entry's commands
+	// with it.
+	Name string
+	// Path is the daemon config. Its supporting files are named after its
+	// stem (MweFilesFor).
+	Path  string
+	Ports MwePorts
+	// CliConfig is the CLI config of the run, "" for the tool's default.
+	// The commands in the config's comments name it with --config when it
+	// is not the default (cliFor).
+	CliConfig string
+	// Command is the command line that generated the MWE, as the config's
+	// header names it. "" is the top-level config mwe of Role and Name.
+	Command string
+}
+
 // MweGenerator generates the Minimal Working Example of one role's daemon.
 // A tool passes one for each role that has one to NewCliConfigCmd, which
 // then has `config mwe`. A tool that passes none has no `config mwe`.
@@ -58,13 +82,13 @@ type MweGenerator struct {
 	// Ports are the role's default ports, which --api-port and
 	// --dns-port replace.
 	Ports MwePorts
-	// Generate writes the daemon config at path and its supporting files,
-	// named after the config's stem (MweFilesFor), and returns the files
-	// it wrote or kept, the config first. name is the entry's name as
-	// --name gave it, "" without --name; the config's comments name the
-	// commands with it. Generate checks nothing: config mwe has checked
-	// everything before it is called.
-	Generate func(role, name, path string, ports MwePorts) ([]MweFile, error)
+	// Generate writes the daemon config at p.Path and its supporting
+	// files, named after the config's stem (MweFilesFor), and returns the
+	// files it wrote or kept, the config first. The config is created
+	// exclusively: one that is there is an error, not overwritten.
+	// Generate checks nothing else: config mwe has checked everything
+	// before it is called.
+	Generate func(p MweParams) ([]MweFile, error)
 }
 
 // MweFiles are the supporting files of the daemon config at a path, all
@@ -104,12 +128,6 @@ func MweFilesFor(path string) MweFiles {
 	}
 }
 
-// mweGeneratedBy is the command line that generates the MWE of role with
-// name ("" for none), as the config's comments name it.
-func mweGeneratedBy(role, name string) string {
-	return mweCommand(ToolName, role, name)
-}
-
 // mweCommand is the config mwe command of role with name ("" for none),
 // run as tool: ToolName, or cliFor of the CLI config it is to use.
 func mweCommand(tool, role, name string) string {
@@ -121,12 +139,13 @@ func mweCommand(tool, role, name string) string {
 }
 
 // newConfigMweCmd builds the per-entry `<entry> config mwe` subcommand for
-// the given role. auth and agent generate different trees (see
+// role, the entry's name, whose daemon is flavour's (auth for an instance
+// of tdns-auth). auth and agent generate different trees (see
 // generateAuthMwe and generateAgentMwe) because tdns-agent serves no
 // primary zones and never signs, so it has no zone files or dnssec: block
 // to generate. The top-level `config mwe --role R` (config_mwe_top.go)
 // replaces it.
-func newConfigMweCmd(role string) *cobra.Command {
+func newConfigMweCmd(role, flavour string) *cobra.Command {
 	var dir string
 
 	generates := `  - a self-signed cert/key pair, <dir>/certs/tdns-` + role + `.crt and .key (for
@@ -144,10 +163,7 @@ no zones and no dnssec: block; the agent starts clean and you add secondaries
 by uncommenting the example.`
 	}
 
-	c := &cobra.Command{
-		Use:   "mwe",
-		Short: "Generate a minimal working example config (+ certs, zones) for tdns-" + role,
-		Long: `Generate a Minimal Working Example configuration for tdns-` + role + `.
+	long := `Generate a Minimal Working Example configuration for tdns-` + role + `.
 
 Writes a single self-contained YAML to <dir>/tdns-` + role + `.yaml (or, if that
 file already exists, to <dir>/tdns-` + role + `.yaml.mwe so nothing is
@@ -157,21 +173,44 @@ clobbered). Also generates, unless already present:
 
 The DNS engine listens on IPv4 and IPv6 localhost; extra listen addresses are
 shown commented out. The generated tree is designed to pass
-` + "`" + ToolName + " " + role + " config check`" + `.
-
-"` + ToolName + ` config mwe --role ` + role + `" does this too, and adds the
-entry.`,
+` + "`" + ToolName + " " + role + " config check`" + `.`
+	c := &cobra.Command{
+		Use:   "mwe",
+		Short: "Generate a minimal working example config (+ certs, zones) for tdns-" + role,
 		Run: func(cmd *cobra.Command, args []string) {
 			switch role {
 			case "auth", "agent":
-				runConfigMwe(role, dir)
+				runConfigMwe(role, dir, mweTreeCommand(cmd, dir))
 			default:
 				cliFatalf("config mwe is not implemented for %s", role)
 			}
 		},
 	}
+	onMweTopRoles(func() { c.Long = long + mweTopNote(flavour) })
 	c.Flags().StringVar(&dir, "dir", "/etc/tdns", "base directory for the generated config, certs and zones")
 	return c
+}
+
+// mweTreeCommand is the per-entry config mwe cmd as it runs: the tool,
+// with --config when this run reads another CLI config than the default,
+// the command's words, and --dir dir when it was given.
+func mweTreeCommand(cmd *cobra.Command, dir string) string {
+	c := cliForThisRun() + " " + strings.TrimPrefix(cmd.CommandPath(), cmd.Root().Name()+" ")
+	if cmd.Flags().Changed("dir") {
+		c += " --dir " + shellQuote(dir)
+	}
+	return c
+}
+
+// mweTopNote is the per-entry config mwe's pointer to the top-level one
+// for flavour's daemon, "" when the tool's config mwe has no generator
+// for it (or the tool has no config mwe).
+func mweTopNote(flavour string) string {
+	cmd := mweTopCommand(ToolName, flavour)
+	if cmd == "" {
+		return ""
+	}
+	return "\n\n\"" + cmd + " [--name N]\" does this too, and adds\nthe entry."
 }
 
 // AuthMweGenerator is tdns-auth's MWE: one self-contained config, a
@@ -191,14 +230,14 @@ type mweZone struct {
 // generateAuthMwe writes tdns-auth's MWE at path, with its supporting
 // files named after the config's stem (MweFilesFor). A certificate pair
 // and zone files that are there already are kept.
-func generateAuthMwe(role, name, path string, ports MwePorts) ([]MweFile, error) {
-	f := MweFilesFor(path)
+func generateAuthMwe(p MweParams) ([]MweFile, error) {
+	f := MweFilesFor(p.Path)
 	for _, d := range []string{f.Dir, f.ZonesDir, filepath.Dir(f.CertFile)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, fmt.Errorf("could not create directory %s: %w", d, err)
 		}
 	}
-	files := []MweFile{{What: "config", Path: path}}
+	files := []MweFile{{What: "config", Path: p.Path}}
 	certFiles, err := mweCert(f)
 	if err != nil {
 		return nil, err
@@ -223,11 +262,21 @@ func generateAuthMwe(role, name, path string, ports MwePorts) ([]MweFile, error)
 		files = append(files, MweFile{What: "zone", Path: zf})
 	}
 
-	content := newMweTemplate(role, name, path, ports).render(mweConfigTemplate)
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return nil, fmt.Errorf("could not write config %s: %w", path, err)
+	if err := writeMweConfig(p, mweConfigTemplate); err != nil {
+		return nil, err
 	}
 	return files, nil
+}
+
+// writeMweConfig writes the daemon config p.Path from tmpl. It is created
+// exclusively (O_EXCL): of two runs at once, the second fails instead of
+// writing over the first one's config.
+func writeMweConfig(p MweParams, tmpl string) error {
+	content := newMweTemplate(p).render(tmpl)
+	if err := createNewFile(p.Path, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("could not write config %s: %w", p.Path, err)
+	}
+	return nil
 }
 
 // mweCert makes the MWE's self-signed certificate and key, f.CertFile and
@@ -243,26 +292,40 @@ func mweCert(f MweFiles) ([]MweFile, error) {
 
 // runConfigMwe is the per-entry `<entry> config mwe` of auth and agent:
 // the MWE in dir, at tdns-<role>.yaml, or beside it (.mwe) when that
-// exists.
-func runConfigMwe(role, dir string) {
+// exists. ran is the command as it ran, for the config's header.
+func runConfigMwe(role, dir, ran string) {
 	dir = filepath.Clean(dir)
 	cfgPath := filepath.Join(dir, "tdns-"+role+".yaml")
 	if _, err := os.Stat(cfgPath); err == nil {
 		cfgPath += ".mwe"
 		fmt.Printf("Config %s already exists; writing MWE to %s instead.\n",
 			filepath.Join(dir, "tdns-"+role+".yaml"), cfgPath)
+		if err := removeOldMwe(cfgPath); err != nil {
+			cliFatalf("%v", err)
+		}
 	}
 	gen := AuthMweGenerator()
 	if role == "agent" {
 		gen = AgentMweGenerator()
 	}
-	files, err := gen.Generate(role, "", cfgPath, gen.Ports)
+	files, err := gen.Generate(MweParams{Role: role, Path: cfgPath, Ports: gen.Ports,
+		CliConfig: thisRunCliConfig(), Command: ran})
 	if err != nil {
 		cliFatalf("%v", err)
 	}
 	printMweFiles(files)
 	printMweNextSteps(role, role, cfgPath)
 	fmt.Println(commandLines(ToolName+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
+}
+
+// removeOldMwe removes the .mwe that an earlier per-entry config mwe left
+// at path, which this one replaces: the generators create the config
+// exclusively.
+func removeOldMwe(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("could not replace the earlier MWE %s: %w", path, err)
+	}
+	return nil
 }
 
 // printMweFiles is the per-entry `config mwe`'s summary of what it wrote.
@@ -305,19 +368,22 @@ type mweTemplate struct {
 	ports     MwePorts
 }
 
-// newMweTemplate is the placeholders of role's MWE at path, generated
-// with name ("" without --name).
-func newMweTemplate(role, name, path string, ports MwePorts) mweTemplate {
-	entry := name
+// newMweTemplate is the placeholders of the MWE p.
+func newMweTemplate(p MweParams) mweTemplate {
+	entry := p.Name
 	if entry == "" {
-		entry = role
+		entry = p.Role
+	}
+	generated := p.Command
+	if generated == "" {
+		generated = mweCommand(cliFor(p.CliConfig), p.Role, p.Name)
 	}
 	return mweTemplate{
-		role:      role,
-		generated: mweGeneratedBy(role, name),
-		check:     ToolName + " " + entry + " config check --serverconfig <this file>",
-		files:     MweFilesFor(path),
-		ports:     ports,
+		role:      p.Role,
+		generated: generated,
+		check:     cliFor(p.CliConfig) + " " + entry + " config check --serverconfig <this file>",
+		files:     MweFilesFor(p.Path),
+		ports:     p.Ports,
 	}
 }
 

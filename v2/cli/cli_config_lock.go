@@ -7,9 +7,14 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sort"
 )
+
+// errLockHeld is in the error of a wait for a CLI config's lock that ended
+// (its context did) while another edit held the lock.
+var errLockHeld = errors.New("another edit holds it")
 
 // cliConfigLockPath is the lock file for the CLI config file path: a file of
 // its own beside it, ".<name>.lock", named after the file the path resolves

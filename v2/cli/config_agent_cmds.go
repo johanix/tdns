@@ -204,8 +204,8 @@ func AgentMweGenerator() MweGenerator {
 
 // generateAgentMwe writes tdns-agent's MWE at path, with its certificate
 // pair named after the config's stem (MweFilesFor), kept when it is there.
-func generateAgentMwe(role, name, path string, ports MwePorts) ([]MweFile, error) {
-	f := MweFilesFor(path)
+func generateAgentMwe(p MweParams) ([]MweFile, error) {
+	f := MweFilesFor(p.Path)
 	for _, d := range []string{f.Dir, filepath.Dir(f.CertFile)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, fmt.Errorf("could not create directory %s: %w", d, err)
@@ -215,11 +215,10 @@ func generateAgentMwe(role, name, path string, ports MwePorts) ([]MweFile, error
 	if err != nil {
 		return nil, err
 	}
-	content := newMweTemplate(role, name, path, ports).render(agentMweConfigTemplate)
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return nil, fmt.Errorf("could not write config %s: %w", path, err)
+	if err := writeMweConfig(p, agentMweConfigTemplate); err != nil {
+		return nil, err
 	}
-	return append([]MweFile{{What: "config", Path: path}}, certFiles...), nil
+	return append([]MweFile{{What: "config", Path: p.Path}}, certFiles...), nil
 }
 
 // agentMweConfigTemplate is the single-file agent MWE. Placeholders in {{...}}

@@ -28,7 +28,7 @@ func TestMweConfigsUseCurrentDelegationSyncSchema(t *testing.T) {
 	}{
 		{
 			role: "auth",
-			body: newMweTemplate("auth", "", filepath.Join(dir, "tdns-auth.yaml"), ports).render(mweConfigTemplate),
+			body: newMweTemplate(MweParams{Role: "auth", Path: filepath.Join(dir, "tdns-auth.yaml"), Ports: ports}).render(mweConfigTemplate),
 			check: func(t *testing.T, cfg *tdns.Config) {
 				if len(cfg.ChildSync.Schemes) == 0 {
 					t.Error("childsync.schemes decoded empty")
@@ -40,7 +40,7 @@ func TestMweConfigsUseCurrentDelegationSyncSchema(t *testing.T) {
 		},
 		{
 			role: "agent",
-			body: newMweTemplate("agent", "", filepath.Join(dir, "tdns-agent.yaml"), ports).render(agentMweConfigTemplate),
+			body: newMweTemplate(MweParams{Role: "agent", Path: filepath.Join(dir, "tdns-agent.yaml"), Ports: ports}).render(agentMweConfigTemplate),
 			check: func(t *testing.T, cfg *tdns.Config) {
 				if len(cfg.ParentSync.Schemes) == 0 {
 					t.Error("parentsync.schemes decoded empty")
