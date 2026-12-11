@@ -195,10 +195,7 @@ shown commented out. The generated tree is designed to pass
 		Run: func(cmd *cobra.Command, args []string) {
 			switch {
 			case instance:
-				// Run as this run was, with --config when it had one;
-				// the help cannot know the CLI config, and names ToolName.
-				cliFatalf("%s is an instance of %s: config mwe is not run under it; use %q",
-					role, flavour, cliForThisRun()+" "+roleEntryName(flavour)+" config mwe")
+				fatalf("%s", mweInstanceRefusal(role, flavour, mweInstanceRun(cmd, flavour, dir)))
 			case role == "auth" || role == "agent":
 				runConfigMwe(role, dir, mweTreeCommand(cmd, dir))
 			default:
@@ -209,6 +206,27 @@ shown commented out. The generated tree is designed to pass
 	onMweTopRoles(func() { c.Long = long + mweTopNote(flavour) })
 	c.Flags().StringVar(&dir, "dir", "/etc/tdns", "base directory for the generated config, certs and zones")
 	return c
+}
+
+// mweInstanceRun is the config mwe that the per-entry cmd under an
+// instance of flavour names instead: under flavour's command word, run as
+// this run was, with --config when it had one and --dir dir as typed when
+// it was given. The help cannot know either, and names ToolName.
+func mweInstanceRun(cmd *cobra.Command, flavour, dir string) string {
+	run := cliForThisRun() + " " + roleEntryName(flavour) + " config mwe"
+	if cmd.Flags().Changed("dir") {
+		run += " --dir " + shellQuote(dir)
+	}
+	return run
+}
+
+// mweInstanceRefusal is the refusal of the per-entry config mwe under
+// role, an instance of flavour, printed after "Error: " as the other
+// refusals are: the sentence wrapped at 72, and run, the command to use,
+// on the lines after it.
+func mweInstanceRefusal(role, flavour, run string) string {
+	return textAfter("Error: ", fmt.Sprintf("%s is an instance of %s: config mwe is not run under it. Use:", role, flavour)) +
+		"\n" + commandLines(run, 3)
 }
 
 // mweTreeCommand is the per-entry config mwe cmd as it runs, as the

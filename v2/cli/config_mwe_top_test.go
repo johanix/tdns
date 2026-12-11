@@ -311,6 +311,22 @@ func (f *mweFixture) offered(t *testing.T, err error) mweOptions {
 	return o
 }
 
+// state is what RunConfigMwe finds for o before its checks: the CLI
+// config's entries and the ports in use in the fixture's directory.
+func (f *mweFixture) state(t *testing.T, o mweOptions) *mweState {
+	t.Helper()
+	existing, _, err := cliEntries(o.CliConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := mweGenerator(o.Gens, o.Role)
+	if g == nil {
+		t.Fatalf("no generator for %s", o.Role)
+	}
+	used, _, _ := mweUsedPorts(o, existing, []string{f.dir})
+	return &mweState{o: o, g: g, dir: f.dir, ports: g.Ports, existing: existing, used: used}
+}
+
 // runOffered runs the command the refusal err offers; it must work.
 func (f *mweFixture) runOffered(t *testing.T, err error) *mweResult {
 	t.Helper()
@@ -406,13 +422,15 @@ func TestConfigMwePortsTaken(t *testing.T) {
 	}
 }
 
-// A port with none free above it stays where it is.
+// A port taken moves up to the next free one, or, with none free above
+// it, down to the next free one below: the offered command's ports are
+// free.
 func TestMweOfferPorts(t *testing.T) {
-	used := map[int]portUser{8989: {}, 8990: {}, 5354: {}, 65535: {}}
+	used := map[int]portUser{8989: {}, 8990: {}, 5354: {}, 65535: {}, 65534: {}}
 	if got := mweOfferPorts(MwePorts{API: 8989, DNS: 8991}, used); got != (MwePorts{API: 8992, DNS: 8991}) {
 		t.Errorf("got %+v", got)
 	}
-	if got := mweOfferPorts(MwePorts{API: 65535, DNS: 5354}, used); got != (MwePorts{API: 65535, DNS: 5355}) {
+	if got := mweOfferPorts(MwePorts{API: 65535, DNS: 65533}, used); got != (MwePorts{API: 65532, DNS: 65533}) {
 		t.Errorf("got %+v", got)
 	}
 }
@@ -771,7 +789,7 @@ func TestConfigMweNameReadsAsOtherFile(t *testing.T) {
 	}
 	// A free name offered is never one of those.
 	for _, n := range []string{"ncli", "x-access"} {
-		if got := mweFreeName(f.opts("auth", n, nil), f.dir, nil); mweNameReadsAs(got) != "" {
+		if got := f.state(t, f.opts("auth", n, nil)).mweFreeName(); got == "" || mweNameReadsAs(got) != "" {
 			t.Errorf("offered %q", got)
 		}
 	}
@@ -1438,8 +1456,221 @@ func TestPerEntryMweHelpOnInstanceTree(t *testing.T) {
 		!strings.Contains(l, `signer is an instance of auth: config mwe is not run under it. Use "`+ToolName+` auth config mwe".`) {
 		t.Errorf("help:\n%s", c.Long)
 	}
+	// The refusal: the sentence wrapped at 72, the command on its own
+	// line, with --dir as typed when it was given.
+	if run := mweInstanceRun(c, "auth", "rel/etc"); strings.Contains(run, "--dir") {
+		t.Errorf("--dir not given, but named: %q", run)
+	}
+	if err := c.Flags().Set("dir", "rel/etc"); err != nil {
+		t.Fatal(err)
+	}
+	run := mweInstanceRun(c, "auth", "rel/etc")
+	if !strings.HasSuffix(run, " auth config mwe --dir rel/etc") {
+		t.Errorf("run %q", run)
+	}
+	msg := mweInstanceRefusal("signer", "auth", run)
+	if !strings.HasSuffix(msg, "\n"+commandLines(run, 3)) || strings.Contains(msg, `"`) ||
+		!strings.Contains(flat(msg), "signer is an instance of auth: config mwe is not run under it. Use:") {
+		t.Errorf("refusal:\n%s", msg)
+	}
+	for i, l := range strings.Split("Error: "+msg, "\n") {
+		if len(l) > 72 {
+			t.Errorf("line %d over 72: %q", i, l)
+		}
+	}
 	c, _, _ = NewAgentTree("frob", "frob").Find([]string{"config", "mwe"})
 	if l := flat(c.Long); strings.Contains(l, "primary zones") || !strings.Contains(l, "tdns-agent is secondary-only") {
 		t.Errorf("agent instance help:\n%s", c.Long)
+	}
+}
+
+// mweClient is the fixture's client: block, to start a CLI config with.
+func (f *mweFixture) mweClient() string {
+	return "client:\n   cert: " + f.certPath + "\n   key: " + f.keyPath + "\n"
+}
+
+// The free --name offered is never one whose config an entry names,
+// though the file does not exist: that command would be refused ("entry
+// foo already names ..."). So for the offers of a name of the wrong shape,
+// a held name and a name whose file exists alike; the command offered
+// works as printed.
+func TestConfigMweOfferSkipsConfigAnEntryNames(t *testing.T) {
+	for _, tc := range []struct {
+		what, name string
+		set        func(f *mweFixture)
+	}{
+		{"a name of the wrong shape", "Bad_Name", nil},
+		{"a held name", "config", nil},
+		{"a name whose file exists", "x", func(f *mweFixture) {
+			writeFile(t, filepath.Join(f.dir, "tdns-auth-x.yaml"), "apiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
+		}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			f := newMweFixture(t)
+			os.MkdirAll(f.dir, 0o755)
+			writeFile(t, f.cli, f.mweClient()+"apiservers:\n   - name: foo\n     role: auth\n     config-file: "+
+				filepath.Join(f.dir, "tdns-auth-auth2.yaml")+"\n")
+			if tc.set != nil {
+				tc.set(f)
+			}
+			if _, err := RunConfigMwe(f.opts("auth", "auth2", nil)); err == nil || !strings.Contains(err.Error(), `entry "foo" already names`) {
+				t.Fatalf("--name auth2: %v; want it refused", err)
+			}
+			_, err := RunConfigMwe(f.opts("auth", tc.name, nil))
+			if err == nil {
+				t.Fatal("not refused")
+			}
+			if o := f.offered(t, err); o.Name != "auth3" {
+				t.Errorf("offered --name %q, want auth3: %v", o.Name, err)
+			}
+			if r := f.runOffered(t, err); r.Name != "auth3" {
+				t.Errorf("the offered command made %q", r.Name)
+			}
+		})
+	}
+}
+
+// The free --name offered is never one whose files, named after its
+// config's stem, a run with it would refuse: half a certificate pair, an
+// access file that does not load, a zone directory that is a file. The
+// command offered works as printed.
+func TestConfigMweOfferSkipsStemLeftovers(t *testing.T) {
+	for _, tc := range []struct {
+		what string
+		set  func(f *mweFixture)
+	}{
+		{"half a certificate pair", func(f *mweFixture) {
+			os.MkdirAll(filepath.Join(f.dir, "certs"), 0o755)
+			writeFile(t, filepath.Join(f.dir, "certs", "tdns-auth-auth2.crt"), "x")
+		}},
+		{"an access file that does not load", func(f *mweFixture) {
+			access := filepath.Join(f.dir, "tdns-auth-auth2-access.yaml")
+			writeFile(t, access, "service:\n   name: TDNS-AUTH\n")
+			os.Chmod(access, 0o644)
+		}},
+		{"a zone directory that is a file", func(f *mweFixture) {
+			os.MkdirAll(filepath.Join(f.dir, "zones"), 0o755)
+			writeFile(t, filepath.Join(f.dir, "zones", "tdns-auth-auth2"), "x")
+		}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			f := newMweFixture(t)
+			os.MkdirAll(f.dir, 0o755)
+			tc.set(f)
+			if _, err := RunConfigMwe(f.opts("auth", "auth2", nil)); err == nil {
+				t.Fatal("--name auth2 is not refused")
+			}
+			_, err := RunConfigMwe(f.opts("auth", "Bad_Name", nil))
+			if err == nil {
+				t.Fatal("not refused")
+			}
+			if o := f.offered(t, err); o.Name != "auth3" {
+				t.Errorf("offered --name %q, want auth3: %v", o.Name, err)
+			}
+			if r := f.runOffered(t, err); r.Name != "auth3" {
+				t.Errorf("the offered command made %q", r.Name)
+			}
+		})
+	}
+}
+
+// What every --name meets is refused before a refusal that would offer a
+// command with another name, which would meet it too: a client pair that
+// is not one, a client certificate directory or --dir that cannot be
+// made, an apiservers: list in flow style.
+func TestConfigMweRefusesForAnyNameBeforeOffering(t *testing.T) {
+	for _, tc := range []struct {
+		what string
+		set  func(f *mweFixture) func(*mweOptions)
+		want string
+	}{
+		{"a client key without its certificate", func(f *mweFixture) func(*mweOptions) {
+			os.MkdirAll(filepath.Dir(f.keyPath), 0o755)
+			writeFile(t, f.keyPath, "x")
+			return nil
+		}, "exists without its certificate"},
+		{"a client certificate directory that cannot be made", func(f *mweFixture) func(*mweOptions) {
+			file := filepath.Join(f.base, "afile")
+			writeFile(t, file, "x")
+			writeFile(t, f.cli, "client:\n   cert: "+filepath.Join(file, "client.crt")+"\n   key: "+filepath.Join(file, "client.key")+"\n")
+			return nil
+		}, "the directory of your client certificate, " + "BASE/afile, cannot be made"},
+		{"a --dir that cannot be made", func(f *mweFixture) func(*mweOptions) {
+			file := filepath.Join(f.base, "afile")
+			writeFile(t, file, "x")
+			return func(o *mweOptions) { o.Dir = file }
+		}, "the MWE's directory, BASE/afile, cannot be made"},
+		{"a list in flow style", func(f *mweFixture) func(*mweOptions) {
+			writeFile(t, f.cli, f.mweClient()+"apiservers: []\n")
+			return nil
+		}, "apiservers: is written inline (flow style)"},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			f := newMweFixture(t)
+			mod := tc.set(f)
+			want := strings.ReplaceAll(tc.want, "BASE", f.base)
+			for _, name := range []string{"Bad_Name", "config"} {
+				before := f.snapshot(t)
+				_, err := RunConfigMwe(f.opts("auth", name, mod))
+				if err == nil || !strings.Contains(flat(err.Error()), want) || strings.Contains(err.Error(), " config mwe ") {
+					t.Errorf("--name %s: %v; want %q and no command offered", name, err, want)
+				}
+				if !reflect.DeepEqual(before, f.snapshot(t)) {
+					t.Errorf("--name %s: the refused run changed files", name)
+				}
+			}
+		})
+	}
+}
+
+// A refusal offers no command when no name is free: past
+// mweFreeNameTries names, what keeps them from being free is not the
+// name. Here the certificate directory, which every name's certificate
+// goes to, is not writable.
+func TestConfigMweNoFreeNameNoOffer(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes every directory")
+	}
+	f := newMweFixture(t)
+	certs := filepath.Join(f.dir, "certs")
+	if err := os.MkdirAll(certs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(certs, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(certs, 0o755) })
+	_, err := RunConfigMwe(f.opts("auth", "Bad_Name", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), "is not usable") || strings.Contains(err.Error(), " config mwe ") ||
+		!strings.HasSuffix(flat(err.Error()), "Choose another with --name.") {
+		t.Fatalf("got %v; want the refusal with no command", err)
+	}
+	if _, err := RunConfigMwe(f.opts("auth", "", nil)); err == nil || !strings.Contains(flat(err.Error()), "the MWE's certificate directory") {
+		t.Errorf("without --name: %v; want the certificate directory refused", err)
+	}
+}
+
+// The ports refusal keeps --name, and comes after every other check: a
+// name whose certificate pair is half there is refused for that, not
+// offered with other ports. A port with none free above it is offered
+// one below, and the command works.
+func TestConfigMwePortsOfferWorks(t *testing.T) {
+	f := newMweFixture(t)
+	f.run(t, "auth", "", nil) // 8989/5354
+	os.MkdirAll(filepath.Join(f.dir, "certs"), 0o755)
+	writeFile(t, filepath.Join(f.dir, "certs", "tdns-auth-half.crt"), "x")
+	if _, err := RunConfigMwe(f.opts("auth", "half", nil)); err == nil || !strings.Contains(flat(err.Error()), "half there") ||
+		strings.Contains(err.Error(), " config mwe ") {
+		t.Errorf("half a pair and ports taken: %v; want the pair refused", err)
+	}
+
+	g := newMweFixture(t)
+	writeFile(t, g.cli, g.mweClient()+"apiservers:\n   - name: top\n     role: agent\n     baseurl: https://127.0.0.1:65535/api/v1\n")
+	_, err := RunConfigMwe(g.opts("agent", "", func(o *mweOptions) { o.ApiPort = 65535 }))
+	if err == nil || !strings.Contains(flat(err.Error()), "--api-port 65534") {
+		t.Fatalf("got %v; want --api-port 65534 offered", err)
+	}
+	if r := g.runOffered(t, err); r.Ports.API != 65534 {
+		t.Errorf("the offered command took %+v", r.Ports)
 	}
 }
