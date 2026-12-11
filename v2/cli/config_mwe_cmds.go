@@ -82,6 +82,9 @@ type MweGenerator struct {
 	// Ports are the role's default ports, which --api-port and
 	// --dns-port replace.
 	Ports MwePorts
+	// Zones: Generate writes zone files in the stem's zone directory
+	// (MweFiles.ZonesDir), which config mwe then checks can be made.
+	Zones bool
 	// Generate writes the daemon config at p.Path and its supporting
 	// files, named after the config's stem (MweFilesFor), and returns the
 	// files it wrote or kept, the config first. The config is created
@@ -217,7 +220,7 @@ func mweTopNote(flavour string) string {
 // self-signed certificate, and two example primary zones (one signed, one
 // unsigned) with their zone files, plus a commented-out secondary.
 func AuthMweGenerator() MweGenerator {
-	return MweGenerator{Role: "auth", Ports: MwePorts{API: 8989, DNS: 5354}, Generate: generateAuthMwe}
+	return MweGenerator{Role: "auth", Ports: MwePorts{API: 8989, DNS: 5354}, Zones: true, Generate: generateAuthMwe}
 }
 
 // mweZone describes one example zone the MWE generates.
@@ -315,7 +318,7 @@ func runConfigMwe(role, dir, ran string) {
 	}
 	printMweFiles(files)
 	printMweNextSteps(role, role, cfgPath)
-	fmt.Println(commandLines(ToolName+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
+	fmt.Println(commandLines(cliForThisRun()+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
 // removeOldMwe removes the .mwe that an earlier per-entry config mwe left
@@ -345,9 +348,10 @@ func printMweFiles(files []MweFile) {
 // an entry for it named name.
 func printMweNextSteps(daemonType, name, cfgPath string) {
 	access := tdns.ApiAccessFilePath("", cfgPath)
-	add := ToolName + " config add " + shellQuote(cfgPath)
+	tool := cliForThisRun() // with --config, when this run read another CLI config
+	add := tool + " config add " + shellQuote(cfgPath)
 	if name != daemonType {
-		add = ToolName + " config add --name " + shellQuote(name) + " " + shellQuote(cfgPath)
+		add = tool + " config add --name " + shellQuote(name) + " " + shellQuote(cfgPath)
 	}
 	fmt.Printf("\nNext steps: start the daemon,\n%s\n", commandLines("tdns-"+daemonType+" --config "+shellQuote(cfgPath), 3))
 	fmt.Printf("create its access file, so that it takes TLS clients,\n%s\n", commandLines("touch "+shellQuote(access), 3))
@@ -581,8 +585,8 @@ func mweZoneFileContent(zone string) string {
 // ---------------------------------------------------------------------------
 
 // ensureSelfSignedCert writes a self-signed ECDSA P-256 cert/key pair for
-// localhost to certFile/keyFile unless BOTH already exist. Returns whether a
-// new pair was created.
+// localhost to certFile/keyFile unless BOTH already exist, writing over
+// neither. Returns whether a new pair was created.
 func ensureSelfSignedCert(certFile, keyFile string) (bool, error) {
 	_, cerr := os.Stat(certFile)
 	_, kerr := os.Stat(keyFile)
@@ -628,10 +632,16 @@ func ensureSelfSignedCert(certFile, keyFile string) (bool, error) {
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
-	if err := os.WriteFile(certFile, certPEM, 0o644); err != nil {
+	// Both are created exclusively (O_EXCL), the key first: of two runs
+	// that make the pair at once, only the one that created the key goes
+	// on to the certificate, so no pair is one run's certificate and the
+	// other's key. A certificate that cannot be created takes this run's
+	// key with it.
+	if err := createNewFile(keyFile, keyPEM, 0o600); err != nil {
 		return false, err
 	}
-	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
+	if err := createNewFile(certFile, certPEM, 0o644); err != nil {
+		os.Remove(keyFile)
 		return false, err
 	}
 	return true, nil

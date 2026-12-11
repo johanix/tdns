@@ -8,6 +8,7 @@ package cli
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -107,6 +108,11 @@ func (f *mweFixture) snapshot(t *testing.T) map[string]string {
 		if d.IsDir() {
 			out[p+"/"] = ""
 			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			to, err := os.Readlink(p)
+			out[p+" ->"] = to
+			return err
 		}
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -934,11 +940,20 @@ func TestMweTextsNameOnlyTheToolsCommands(t *testing.T) {
 		root := &cobra.Command{Use: ToolName}
 		root.AddCommand(trees()[word])
 		root.SetArgs([]string{word, "config", "mwe", "--dir", dir})
-		captureStdout(t, func() {
+		out := unwrapCommands(captureStdout(t, func() {
 			if err := root.Execute(); err != nil {
 				t.Errorf("%s config mwe: %v", word, err)
 			}
-		})
+		}))
+		// The next steps run with the CLI config this run read.
+		for _, want := range []string{
+			"tdns-mpcli --config /x/cli.yaml config add",
+			"tdns-mpcli --config /x/cli.yaml " + word + " config check --serverconfig",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s config mwe: the output lacks %q:\n%s", word, want, out)
+			}
+		}
 		cfg, err := os.ReadFile(filepath.Join(dir, "tdns-"+word+".yaml"))
 		if err != nil {
 			t.Fatal(err)
@@ -1003,5 +1018,154 @@ func TestMweGeneratorsCreateConfigExclusively(t *testing.T) {
 		if b, _ := os.ReadFile(path); string(b) != "# another run's\n" {
 			t.Errorf("%s: the existing config was written over:\n%s", g.Role, b)
 		}
+	}
+}
+
+// What config add would refuse for a cause root has too is refused before
+// anything is written: an apiservers: list in flow style, a CLI config in
+// a directory that does not exist (its lock goes beside it), and a link to
+// nothing.
+func TestConfigMweRefusesWhatConfigAddWould(t *testing.T) {
+	f := newMweFixture(t)
+	for _, tc := range []struct {
+		what string
+		set  func() string // the CLI config to use
+		want string
+	}{
+		{"flow style", func() string {
+			writeFile(t, f.cli, "client:\n   cert: "+f.certPath+"\n   key: "+f.keyPath+"\napiservers: []\n")
+			return f.cli
+		}, "apiservers: is written inline (flow style)"},
+		{"no directory", func() string {
+			return filepath.Join(f.base, "missing", "cli.yaml")
+		}, "the directory of the CLI config " + filepath.Join(f.base, "missing", "cli.yaml") + ", " + filepath.Join(f.base, "missing") + ", does not exist"},
+		{"a link to nothing", func() string {
+			l := filepath.Join(f.base, "link.yaml")
+			if err := os.Symlink(filepath.Join(f.base, "gone.yaml"), l); err != nil {
+				t.Fatal(err)
+			}
+			return l
+		}, "is a symbolic link to a file that does not exist"},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			cli := tc.set()
+			before := f.snapshot(t)
+			_, err := RunConfigMwe(f.opts("agent", "", func(o *mweOptions) { o.CliConfig = cli }))
+			if err == nil || !strings.Contains(flat(err.Error()), tc.want) || !strings.Contains(flat(err.Error()), "nothing was written") {
+				t.Fatalf("got %v; want %q, nothing written", err, tc.want)
+			}
+			if !reflect.DeepEqual(before, f.snapshot(t)) {
+				t.Error("the refused run changed files")
+			}
+		})
+	}
+}
+
+// When the entry is not added, the output says to run config add as root
+// only for a permission root has and this run lacks; otherwise it names
+// the cause and the config add to run once it is fixed. An interrupted
+// run says so.
+func TestPrintMweResultAddFallback(t *testing.T) {
+	perm := &fs.PathError{Op: "open", Path: "/x/.cli.yaml.lock", Err: fs.ErrPermission}
+	r := func(err error, asRoot bool) string {
+		var sb strings.Builder
+		printMweResult(&sb, &mweResult{Role: "agent", Name: "agent", Path: "/x/tdns-agent.yaml",
+			AddErr: err, AddAsRoot: asRoot, AddCmd: "tdns-cli config add --name agent /x/tdns-agent.yaml"})
+		return sb.String()
+	}
+	if out := r(perm, true); !strings.Contains(out, "To add the entry, run as root:\n   tdns-cli config add") {
+		t.Errorf("permission, not root:\n%s", out)
+	}
+	for what, err := range map[string]error{
+		"a permission, as root": perm,
+		"another cause":         errors.New("open /x/missing/.cli.yaml.lock: no such file or directory"),
+	} {
+		out := r(err, false)
+		if strings.Contains(out, "as root") || !strings.Contains(out, "config add said:\n   "+err.Error()) ||
+			!strings.Contains(out, "Once that is fixed, add the entry:\n   tdns-cli config add") {
+			t.Errorf("%s:\n%s", what, out)
+		}
+	}
+	out := r(context.Canceled, false)
+	if strings.Contains(out, "as root") || !strings.Contains(out, "the run was interrupted") {
+		t.Errorf("interrupted:\n%s", out)
+	}
+}
+
+// AddAsRoot is set for a permission error only, and not when the run is
+// root already.
+func TestConfigMweAddAsRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	for _, euid := range []int{1000, 0} {
+		f := newMweFixture(t)
+		t.Setenv("HOME", filepath.Join(f.base, "home"))
+		saved := mweGeteuid
+		mweGeteuid = func() int { return euid }
+		t.Cleanup(func() { mweGeteuid = saved })
+		if err := os.Chmod(f.cli, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(f.cli, 0o600) })
+		r, err := RunConfigMwe(f.opts("imr", "", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(r.AddErr, fs.ErrPermission) || r.AddAsRoot != (euid != 0) {
+			t.Errorf("euid %d: add error %v, as root %v", euid, r.AddErr, r.AddAsRoot)
+		}
+	}
+}
+
+// --name <role> with an entry under the role's old name gets config add's
+// refusal, which says to rename that entry, as the run without --name
+// does: the role's name is not held by a word, only by an entry.
+func TestConfigMweRoleNameWithOldEntry(t *testing.T) {
+	f := newMweFixture(t)
+	writeFile(t, f.cli, "client:\n   cert: "+f.certPath+"\n   key: "+f.keyPath+
+		"\napiservers:\n   - name: tdns-auth\n     role: auth\n     config-file: /nowhere/tdns-auth.yaml\n")
+	for _, name := range []string{"", "auth"} {
+		_, err := RunConfigMwe(f.opts("auth", name, nil))
+		if err == nil || !strings.Contains(flat(err.Error()), `the old name "tdns-auth"`) || strings.Contains(err.Error(), "is taken by") {
+			t.Errorf("--name %q: %v; want the rename refusal", name, err)
+		}
+	}
+}
+
+// The MWE's certificate directory can be made: <dir>/certs that is a file
+// is refused before anything is written.
+func TestConfigMweCertsDirNotCreatable(t *testing.T) {
+	f := newMweFixture(t)
+	os.MkdirAll(f.dir, 0o755)
+	writeFile(t, filepath.Join(f.dir, "certs"), "not a directory\n")
+	before := f.snapshot(t)
+	_, err := RunConfigMwe(f.opts("auth", "", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), "the MWE's certificate directory, "+filepath.Join(f.dir, "certs")+", cannot be made") {
+		t.Fatalf("got %v; want the certificate directory refused", err)
+	}
+	if !reflect.DeepEqual(before, f.snapshot(t)) {
+		t.Error("the refused run changed files")
+	}
+}
+
+// ensureSelfSignedCert makes a pair, and leaves no half of one: a
+// certificate that cannot be created takes the key with it.
+func TestEnsureSelfSignedCertExclusive(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "a.crt"), filepath.Join(dir, "a.key")
+	if made, err := ensureSelfSignedCert(cert, key); err != nil || !made {
+		t.Fatalf("made %v, %v", made, err)
+	}
+	if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
+		t.Errorf("not a pair: %v", err)
+	}
+	// The certificate cannot be created: the key this run made is removed.
+	cert2, key2 := filepath.Join(dir, "nodir", "b.crt"), filepath.Join(dir, "b.key")
+	if _, err := ensureSelfSignedCert(cert2, key2); err == nil {
+		t.Fatal("no error for a certificate that cannot be created")
+	}
+	if _, err := os.Lstat(key2); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the key stays: %v", err)
 	}
 }

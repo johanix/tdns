@@ -201,11 +201,14 @@ Nothing is written unless all of these hold: the role has a generator;
 the entry's name (--name, else the role) is valid and free, and does not
 end in -access or cli (its file would read as an access file or a CLI
 config); the daemon config does not exist yet; an access file of its
-stem that is there loads as one; <dir> and the directory of your client
-certificate can be made; and no daemon config of the CLI config, or in
-<dir>, uses the ports. A CLI config you may not read is replaced, for
-the ports, by the daemon configs in its directory and in /etc/tdns. A
-refusal prints the command that works: a free name, and free ports.
+stem that is there loads as one; <dir>, the directories of the daemon's
+certificate and zones, and that of your client certificate can be made;
+the CLI config's directory exists and its apiservers: list is not
+written inline (flow style), which config add does not edit; and no
+daemon config of the CLI config, or in <dir>, uses the ports. A CLI
+config you may not read is replaced, for the ports, by the daemon
+configs in its directory and in /etc/tdns. A refusal prints the command
+that works: a free name, and free ports.
 
 The daemon's access file is written with your client entry commented
 out, named operator and with the pin of your client certificate, which
@@ -279,8 +282,11 @@ type mweResult struct {
 	Added  *AddResult
 	AddErr error
 	// AddCmd is the config add command that adds the entry, to run when
-	// AddErr is set: as root, or once the CLI config's lock is free.
+	// AddErr is set: as root (AddAsRoot), once the CLI config's lock is
+	// free, or once the cause is fixed.
 	AddCmd string
+	// AddAsRoot: AddErr is a permission this run lacks and root has.
+	AddAsRoot bool
 	// CliConfig is the CLI config, as the printed commands name it.
 	CliConfig string
 	// Notes are things the operator should know.
@@ -321,12 +327,19 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	r := &mweResult{Role: o.Role, Path: path, Ports: ports, CliConfig: o.CliConfig,
 		Access: tdns.ApiAccessFilePath("", path), ClientName: mweClientName}
 
+	// What config add would refuse for a cause that running it as root
+	// does not remove is refused here, before anything is written: the
+	// entry could not be added after the files are.
+	if err := mweCheckAddable(o.CliConfig); err != nil {
+		return nil, err
+	}
 	// The CLI config: its entries, for the name and the ports. One that
 	// this user may not read is not one this run can add to either; the
 	// files can still be generated, and config add checks the name when
 	// root runs it.
 	existing, _, err := cliEntries(o.CliConfig)
 	unreadable := errors.Is(err, fs.ErrPermission)
+	cliReadErr := err
 	switch {
 	case unreadable:
 		existing = nil
@@ -386,6 +399,12 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	// written, not after the daemon config is.
 	type dirToMake struct{ dir, what string }
 	dirs := []dirToMake{{dir, "the MWE's directory"}}
+	if g.Zones {
+		dirs = append(dirs, dirToMake{f.ZonesDir, "the MWE's zone directory"})
+	}
+	if _, err := os.Stat(f.CertFile); err != nil {
+		dirs = append(dirs, dirToMake{filepath.Dir(f.CertFile), "the MWE's certificate directory"})
+	}
 	if _, err := os.Stat(certPath); err != nil {
 		dirs = append(dirs, dirToMake{filepath.Dir(certPath), "the directory of your client certificate"},
 			dirToMake{filepath.Dir(keyPath), "the directory of your client key"})
@@ -430,13 +449,43 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	add := AddOptions{Ctx: o.Ctx, CliConfig: o.CliConfig, DaemonConfig: path, Name: o.Name, Role: o.Role,
 		CommandWordTaken: o.CommandWordTaken, CommandExists: o.CommandExists}
 	if unreadable {
-		r.AddErr = fmt.Errorf("cannot read the CLI config %s", o.CliConfig)
-		return r, nil
-	}
-	if r.Added, r.AddErr = AddDaemonConfig(add); r.AddErr != nil {
+		r.AddErr = fmt.Errorf("cannot read the CLI config %s: %w", o.CliConfig, pathCause(cliReadErr))
+	} else if r.Added, r.AddErr = AddDaemonConfig(add); r.AddErr != nil {
 		r.Added = nil
 	}
+	r.AddAsRoot = errors.Is(r.AddErr, fs.ErrPermission) && mweGeteuid() != 0
 	return r, nil
+}
+
+// mweGeteuid is os.Geteuid, a variable so that tests can run as root.
+var mweGeteuid = os.Geteuid
+
+// mweCheckAddable refuses, before anything is written, a CLI config cfg
+// that config add would refuse to add the MWE's entry to for a cause that
+// root has too: a symbolic link to nothing, a directory that does not
+// exist (its lock file goes beside it), and an apiservers: list written
+// inline (flow style), which config add does not edit. One this user may
+// not read is root's to add to, and not looked into.
+func mweCheckAddable(cfg string) error {
+	if err := danglingSymlink(cfg); err != nil {
+		return fmt.Errorf("the CLI config %v; nothing was written", err)
+	}
+	d := filepath.Dir(resolvedPath(cfg))
+	if fi, err := os.Stat(d); errors.Is(err, fs.ErrNotExist) || err == nil && !fi.IsDir() {
+		return errors.New(textAfter("Error: ", fmt.Sprintf(
+			"the directory of the CLI config %s, %s, does not exist, so the entry could not be added to it. Make the directory, or choose another --config; nothing was written.",
+			cfg, d)))
+	}
+	src, err := os.ReadFile(cfg)
+	if err != nil {
+		return nil // not there yet (config add creates it), or root's to read
+	}
+	if _, err := findApiserversKey(strings.Split(string(src), "\n")); errors.Is(err, errFlowApiservers) {
+		return errors.New(textAfter("Error: ", fmt.Sprintf(
+			"%s: %v, so the entry could not be added to it. Make the list block style (one \"- name:\" item per entry), then run this again; nothing was written.",
+			cfg, err)))
+	}
+	return nil
 }
 
 // mweCheckRole is the generator for o.Role: the role is one of the tool's,
@@ -520,7 +569,9 @@ func mweEntryName(o mweOptions, g *MweGenerator, path string, ports MwePorts, ex
 	if err != nil {
 		// A --name that is held is refused as the role's name is: with
 		// the command that takes a free one (Johan's ruling on Q1).
-		if o.Name == "" || !entryNameTaken(o.Name, existing, o.CommandWordTaken) {
+		// Any other refusal is config add's own: an entry under the
+		// role's old name, say, is renamed rather than worked around.
+		if o.Name == "" || !mweNameHeld(o, existing) {
 			return "", err
 		}
 		got = ""
@@ -545,6 +596,18 @@ func mweEntryName(o mweOptions, g *MweGenerator, path string, ports MwePorts, ex
 	return "", errors.New(textAfter("Error: ", fmt.Sprintf(
 		"the name %s is taken by %s. Choose another with --name:", want, by)) +
 		"\n" + commandLines(mweOfferCommand(o, g, mweFreeName(o, path, existing), ports, used), 3))
+}
+
+// mweNameHeld says whether --name is held: by an entry, or as a word
+// the CLI uses otherwise (another role's, a command's). The role's own
+// name is held only by an entry of that name: as a word it is this
+// role's, and config add says what keeps it from being used (an entry
+// under the role's old name, which is to be renamed to it).
+func mweNameHeld(o mweOptions, existing []ApiDetails) bool {
+	if o.Name == roleEntryName(o.Role) {
+		return slices.ContainsFunc(existing, func(e ApiDetails) bool { return e.Name == o.Name })
+	}
+	return entryNameTaken(o.Name, existing, o.CommandWordTaken)
 }
 
 // mweFreeName is the name config mwe offers when the name is taken, or
@@ -954,8 +1017,14 @@ func printMweResult(w io.Writer, r *mweResult) {
 	case errors.Is(r.AddErr, errLockHeld):
 		fmt.Fprintf(w, "\nThe entry was not added: the CLI config is locked by another edit.\n%s\nThe files stay. Once that edit is done, retry the add:\n%s\n",
 			indentLines(r.AddErr.Error(), 3), commandLines(r.AddCmd, 3))
-	default:
+	case errors.Is(r.AddErr, context.Canceled) || errors.Is(r.AddErr, context.DeadlineExceeded):
+		fmt.Fprintf(w, "\nThe entry was not added: the run was interrupted.\nThe files stay. To add the entry, run:\n%s\n",
+			commandLines(r.AddCmd, 3))
+	case r.AddAsRoot:
 		fmt.Fprintf(w, "\nThe entry was not added:\n%s\nThe files stay. To add the entry, run as root:\n%s\n",
+			indentLines(r.AddErr.Error(), 3), commandLines(r.AddCmd, 3))
+	default:
+		fmt.Fprintf(w, "\nThe entry was not added; config add said:\n%s\nThe files stay. Once that is fixed, add the entry:\n%s\n",
 			indentLines(r.AddErr.Error(), 3), commandLines(r.AddCmd, 3))
 	}
 	if len(notes) > 0 {

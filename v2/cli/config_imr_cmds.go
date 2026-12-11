@@ -528,7 +528,7 @@ func runImrConfigMwe(role, cfgPath, ran string) {
 	// An instance is checked through its own entry: `imr config check` would
 	// compare the file with the first resolver's port.
 	printMweNextSteps("imr", role, cfgPath)
-	fmt.Println(commandLines(ToolName+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
+	fmt.Println(commandLines(cliForThisRun()+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
 const imrMweConfigTemplate = `# Minimal Working Example — tdns-imr
