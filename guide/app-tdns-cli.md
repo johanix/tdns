@@ -72,12 +72,20 @@ Nothing is written unless all of these hold:
   is taken is refused with the command that takes a free one
   (`--name auth2`);
 - the daemon config does not exist yet: no MWE is written over a config,
-  or beside it;
+  or beside it. Without `--name` the refusal offers a name for another
+  daemon of the role and, when no entry names the file, the `config add`
+  that adds its entry;
 - the ports are free: no daemon config that an entry of the CLI config
   names, and no `tdns-*.yaml` in the directory, uses them. A second MWE
   of a role takes other ports with `--api-port` and `--dns-port`. The
   defaults are 8989/5354 for auth, 8987/5356 for agent and 8080/5353 for
-  imr.
+  imr. When you may not read the CLI config, the `tdns-*.yaml` in its
+  directory and in `/etc/tdns` stand in for the configs its entries name,
+  and the output says that the entries were not checked.
+
+A refusal prints the command that passes these checks: with `--name` for
+a free name, and with `--api-port` and `--dns-port` when the ports it
+would take are in use, as they are for a second daemon of a role.
 
 The daemon's access file (`D/<stem>-access.yaml`) is written too, with
 your client entry commented out: network access is arranged, but stays

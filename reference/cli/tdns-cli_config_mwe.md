@@ -16,7 +16,9 @@ so two MWEs in one directory share no file.
 Nothing is written unless all of these hold: the role has a generator;
 the entry's name (--name, else the role) is valid and free; the daemon
 config does not exist yet; and no daemon config of the CLI config, or
-in <dir>, uses the ports.
+in <dir>, uses the ports. A CLI config you may not read is replaced, for
+the ports, by the daemon configs in its directory and in /etc/tdns. A
+refusal prints the command that works: a free name, and free ports.
 
 The daemon's access file is written with your client entry commented
 out, under the name config add gives you (user-host) and with the pin
@@ -40,11 +42,11 @@ tdns-cli config mwe --role <role> [--name <name>] [flags]
 ### Options
 
 ```
-      --api-port int   port of the daemon's TCP management API (default: the role's)
-      --dir string     directory for the daemon config and its files (default "/etc/tdns")
-      --dns-port int   port of the daemon's DNS listeners (default: the role's)
+      --api-port int   the daemon's API port (default: the role's)
+      --dir string     directory of the files (default: /etc/tdns)
+      --dns-port int   the daemon's DNS port (default: the role's)
   -h, --help           help for mwe
-      --name string    the entry's name (default: the role); the file is tdns-<role>-<name>.yaml
+      --name string    the entry's name (default: the role)
       --role string    the daemon's role: auth, agent or imr
 ```
 
