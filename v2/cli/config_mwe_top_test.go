@@ -247,13 +247,28 @@ func TestConfigMweRefusesBeforeWriting(t *testing.T) {
 func (f *mweFixture) offered(t *testing.T, err error) mweOptions {
 	t.Helper()
 	s := flat(err.Error())
-	lead := ToolName + " config mwe "
-	i := strings.LastIndex(s, lead)
-	if i < 0 {
+	i := strings.LastIndex(s, " config mwe ")
+	start := -1
+	if i >= 0 {
+		start = strings.LastIndex(s[:i], ToolName+" ")
+	}
+	if start < 0 {
 		t.Fatalf("no config mwe command offered: %v", err)
 	}
-	o := f.opts("", "", func(o *mweOptions) { o.Dir = "" })
-	words := strings.Fields(s[i+len(lead):])
+	// The CLI config it runs with is the one it names, else the system's:
+	// never the fixture's unless it says so.
+	o := f.opts("", "", func(o *mweOptions) { o.Dir, o.CliConfig = "", DefaultCliConfigFile })
+	global := strings.Fields(s[start+len(ToolName) : i])
+	for j := 0; j < len(global); j += 2 {
+		if global[j] != "--config" || j+1 == len(global) {
+			t.Fatalf("offered command has %q before config mwe: %v", global[j:], err)
+		}
+		o.CliConfig = global[j+1]
+	}
+	if o.CliConfig != f.cli {
+		t.Fatalf("offered command runs with the CLI config %s, not %s: %v", o.CliConfig, f.cli, err)
+	}
+	words := strings.Fields(s[i+len(" config mwe "):])
 	for j := 0; j+1 < len(words); j += 2 {
 		port := func() int {
 			n, err := strconv.Atoi(words[j+1])
@@ -310,7 +325,7 @@ func TestConfigMweRoleNameTaken(t *testing.T) {
 		"\napiservers:\n   - name: auth\n     role: auth\n     config-file: "+other+"\n")
 	before := f.snapshot(t)
 	_, err := RunConfigMwe(f.opts("auth", "", nil))
-	if err == nil || !strings.Contains(flat(err.Error()), mweGeneratedBy("auth", "auth2")+" --dir "+f.dir+" --api-port 8990") {
+	if err == nil || !strings.Contains(flat(err.Error()), mweCommand(cliFor(f.cli), "auth", "auth2")+" --dir "+f.dir+" --api-port 8990") {
 		t.Fatalf("got %v; want the refusal with --name auth2 and a free API port", err)
 	}
 	if !strings.Contains(flat(err.Error()), `the entry "auth" (config-file: `+other+`)`) {
@@ -686,5 +701,91 @@ func TestTextAfterLongFirstWord(t *testing.T) {
 	}
 	if got := textAfter("Error: ", "short"); got != "short" {
 		t.Errorf("got %q", got)
+	}
+}
+
+// A name whose file another file's name would read as something else is
+// refused before anything is written: one ending in -access names the
+// access file of another daemon config, one ending in cli a CLI config,
+// which the scan for the ports in use skips. Each would make two MWEs
+// share a file, or a later MWE miss the ports of this one.
+func TestConfigMweNameReadsAsOtherFile(t *testing.T) {
+	f := newMweFixture(t)
+	f.run(t, "auth", "", nil)
+	for _, tc := range []struct{ name, want string }{
+		{"access", "tdns-imr-access.yaml, would read as an access file"},
+		{"x-access", "tdns-imr-x-access.yaml, would read as an access file"},
+		{"cli", "tdns-imr-cli.yaml, would read as a CLI config"},
+		{"ncli", "tdns-imr-ncli.yaml, would read as a CLI config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := f.snapshot(t)
+			_, err := RunConfigMwe(f.opts("imr", tc.name, func(o *mweOptions) { o.ApiPort, o.DnsPort = 9500, 9501 }))
+			if err == nil || !strings.Contains(flat(err.Error()), tc.want) {
+				t.Fatalf("got %v; want a refusal with %q", err, tc.want)
+			}
+			if !reflect.DeepEqual(before, f.snapshot(t)) {
+				t.Error("a refused run changed files")
+			}
+		})
+	}
+	// Names that only contain the words are daemon configs.
+	for _, n := range []string{"xaccess", "access-x", "clix", "client"} {
+		if as := mweNameReadsAs(n); as != "" {
+			t.Errorf("%s reads as %s", n, as)
+		}
+	}
+	// A free name offered is never one of those.
+	for _, n := range []string{"ncli", "x-access"} {
+		if got := mweFreeName(f.opts("auth", n, nil), mwePath(f.dir, "auth", n), nil); mweNameReadsAs(got) != "" {
+			t.Errorf("offered %q", got)
+		}
+	}
+}
+
+// An access file that is there before its daemon config is kept only when
+// it loads as the daemon loads it, with a note on what it grants; one that
+// does not load (here: another daemon's config) is refused before
+// anything is written.
+func TestConfigMweExistingAccessFile(t *testing.T) {
+	f := newMweFixture(t)
+	os.MkdirAll(f.dir, 0o755)
+	access := filepath.Join(f.dir, "tdns-auth-access.yaml")
+	writeFile(t, access, "service:\n   name: TDNS-AUTH\napiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
+	os.Chmod(access, 0o644)
+	before := f.snapshot(t)
+	_, err := RunConfigMwe(f.opts("auth", "", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), "exists but does not load as an access file") {
+		t.Fatalf("an access file that is a daemon config: %v", err)
+	}
+	if !reflect.DeepEqual(before, f.snapshot(t)) {
+		t.Error("the refused run changed files")
+	}
+
+	// An access file left with one client is kept, and the note says that
+	// the client reaches the daemon at once.
+	cert := filepath.Join(f.base, "other.crt")
+	if _, err := ensureSelfSignedCert(cert, filepath.Join(f.base, "other.key")); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(cert)
+	pin, err := pemCertPin(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, access, "clients:\n   - name: left\n     pin: "+pin+"\n     role: read-only\n")
+	os.Chmod(access, 0o644)
+	r := f.run(t, "auth", "", nil)
+	if !r.AccessKept {
+		t.Fatal("the access file was not kept")
+	}
+	if got, _ := os.ReadFile(access); !strings.Contains(string(got), "name: left") {
+		t.Errorf("the kept access file changed:\n%s", got)
+	}
+	var sb strings.Builder
+	printMweResult(&sb, r)
+	out := flat(sb.String())
+	if !strings.Contains(out, "Its one client reaches the daemon as soon as it runs") || strings.Contains(out, "commented out") {
+		t.Errorf("printed:\n%s", sb.String())
 	}
 }

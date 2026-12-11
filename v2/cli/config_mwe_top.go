@@ -43,6 +43,74 @@ func mwePath(dir, role, name string) string {
 	return filepath.Join(dir, "tdns-"+role+"-"+name+".yaml")
 }
 
+// mweFileReadsAs is what the file named base is taken for when it is not
+// a daemon config, "" when it is one: an access file (*-access.yaml) or a
+// CLI config (*cli.yaml: tdns-cli.yaml, tdns-ncli.yaml). The scan of a
+// directory for the ports in use (mweUsedPorts) skips those files, and
+// the access file of the daemon config tdns-x.yaml is tdns-x-access.yaml.
+func mweFileReadsAs(base string) string {
+	switch {
+	case strings.HasSuffix(base, "-access.yaml"):
+		return "an access file"
+	case strings.HasSuffix(base, "cli.yaml"):
+		return "a CLI config"
+	}
+	return ""
+}
+
+// mweNameReadsAs is what the daemon config of --name name is taken for,
+// "" for a daemon config. A name ending in -access (access, x-access)
+// names the access file of another daemon config, and one ending in cli
+// a CLI config, which the scan for the ports in use skips: config mwe
+// refuses both, so that two MWEs in one directory share no file and
+// each sees the other's ports.
+func mweNameReadsAs(name string) string {
+	if name == "" {
+		return ""
+	}
+	return mweFileReadsAs(filepath.Base(mwePath("", "role", name)))
+}
+
+// mweCheckAccess checks the access file of the MWE at path before
+// anything is written. None is the usual case: config mwe writes it. One
+// that is there was left by another daemon of the same stem, since the
+// MWE's config does not exist; it is kept when it loads as the daemon
+// loads it (tdns.LoadAccessFile), and refused otherwise: a file that does
+// not load would stop the daemon's config check, and one that is another
+// file altogether would be shared.
+func mweCheckAccess(access, path string) (kept bool, err error) {
+	switch _, err := os.Lstat(access); {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("%v; nothing was written", err)
+	}
+	if _, err := tdns.LoadAccessFile(access); err != nil {
+		why := strings.TrimPrefix(err.Error(), access+": ")
+		return false, errors.New(textAfter("Error: ", fmt.Sprintf(
+			"%s, the access file of %s, exists but does not load as an access file: %s. Remove it or fix it, or choose another --name or --dir; nothing was written",
+			access, path, why)))
+	}
+	return true, nil
+}
+
+// mweKeptAccessNote is the note on an access file that was there and is
+// kept: the clients it lists reach the daemon as soon as it runs.
+func mweKeptAccessNote(access string) string {
+	af, err := tdns.LoadAccessFile(access)
+	n := 0
+	if err == nil {
+		n = len(af.Clients)
+	}
+	switch n {
+	case 0:
+		return fmt.Sprintf("the access file %s was there, with no client: it is kept, and your client entry is not in it. config update --cert enrols you.", access)
+	case 1:
+		return fmt.Sprintf("the access file %s was there, and is kept. Its one client reaches the daemon as soon as it runs; remove the file before you start the daemon if that client is not to.", access)
+	}
+	return fmt.Sprintf("the access file %s was there, and is kept. Its %d clients reach the daemon as soon as it runs; remove the file before you start the daemon if they are not to.", access, n)
+}
+
 // mweGenerator is the generator for role among gens, or nil.
 func mweGenerator(gens []MweGenerator, role string) *MweGenerator {
 	for i := range gens {
@@ -84,16 +152,20 @@ database and its log are named after the file's stem (tdns-auth-test),
 so two MWEs in one directory share no file.
 
 Nothing is written unless all of these hold: the role has a generator;
-the entry's name (--name, else the role) is valid and free; the daemon
-config does not exist yet; and no daemon config of the CLI config, or
-in <dir>, uses the ports. A CLI config you may not read is replaced, for
-the ports, by the daemon configs in its directory and in /etc/tdns. A
-refusal prints the command that works: a free name, and free ports.
+the entry's name (--name, else the role) is valid and free, and does not
+end in -access or cli (its file would read as an access file or a CLI
+config); the daemon config does not exist yet; an access file of its
+stem that is there loads as one; and no daemon config of the CLI
+config, or in <dir>, uses the ports. A CLI config you may not read is
+replaced, for the ports, by the daemon configs in its directory and in
+/etc/tdns. A refusal prints the command that works: a free name, and
+free ports.
 
 The daemon's access file is written with your client entry commented
 out, under the name config add gives you (user-host) and with the pin
 of your client certificate, which is made if you have none: network
-access is arranged, but off until you enrol.
+access is arranged, but off until you enrol. An access file that is
+there already is kept, and the output says what clients it lets in.
 
 The entry is added as "config add --name" adds it. When the CLI config
 cannot be written (as a user other than root, say), the files stay and
@@ -187,6 +259,10 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	if o.Name != "" && !validInstanceName(o.Name) {
 		return nil, fmt.Errorf("--name %q is not usable: lower-case letters, digits and hyphens, starting with a letter, at most 32 characters", o.Name)
 	}
+	if as := mweNameReadsAs(o.Name); as != "" {
+		return nil, errors.New(textAfter("Error: ", fmt.Sprintf("--name %q is not usable: its file, %s, would read as %s. Choose another --name.",
+			o.Name, filepath.Base(mwePath("", o.Role, o.Name)), as)))
+	}
 	if o.Dir == "" {
 		o.Dir = "/etc/tdns"
 	}
@@ -258,6 +334,12 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	if err := checkClientPair(certPath, keyPath); err != nil {
 		return nil, fmt.Errorf("%v; nothing was written", err)
 	}
+	if r.AccessKept, err = mweCheckAccess(r.Access, path); err != nil {
+		return nil, err
+	}
+	if r.AccessKept {
+		r.Notes = append(r.Notes, mweKeptAccessNote(r.Access))
+	}
 
 	// Written from here on.
 	r.AddCmd = cliFor(o.CliConfig) + " config add --name " + shellQuote(r.Name) + " " + shellQuote(path)
@@ -274,18 +356,13 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 		return nil, stay(err, "the files of the MWE stay, but its access file is not written")
 	}
 	r.ClientCert, r.ClientMade = certPath, made
-	switch _, err := os.Lstat(r.Access); {
-	case err == nil:
-		r.AccessKept = true
-	case errors.Is(err, fs.ErrNotExist):
+	if !r.AccessKept {
 		if err := createNewFile(r.Access, []byte(mweAccessFile(path, r.ClientName, pin, r.Name, o.CliConfig)), 0o644); err != nil {
 			return nil, stay(fmt.Errorf("writing the access file: %w", err), "the other files of the MWE stay")
 		}
-	default:
-		return nil, stay(err, "the other files of the MWE stay")
 	}
 
-	add := AddOptions{Ctx: o.Ctx, CliConfig: o.CliConfig, DaemonConfig: path, Name: o.Name,
+	add := AddOptions{Ctx: o.Ctx, CliConfig: o.CliConfig, DaemonConfig: path, Name: o.Name, Role: o.Role,
 		CommandWordTaken: o.CommandWordTaken, CommandExists: o.CommandExists}
 	if unreadable {
 		r.AddErr = fmt.Errorf("cannot read the CLI config %s", o.CliConfig)
@@ -347,7 +424,7 @@ func mwePortsOf(o mweOptions, g *MweGenerator) (MwePorts, error) {
 // (chooseEntryName), or the refusal.
 func mweNameCheck(o mweOptions, name, path string, existing []ApiDetails) (string, error) {
 	var entry ApiDetails
-	add := AddOptions{CliConfig: o.CliConfig, DaemonConfig: path, Name: name,
+	add := AddOptions{CliConfig: o.CliConfig, DaemonConfig: path, Name: name, Role: o.Role,
 		CommandWordTaken: o.CommandWordTaken, CommandExists: o.CommandExists}
 	if err := chooseEntryName(&entry, &AddResult{}, o.Role, existing, add); err != nil {
 		return "", err
@@ -394,6 +471,9 @@ func mweEntryName(o mweOptions, g *MweGenerator, path string, ports MwePorts, ex
 // exist yet.
 func mweFreeName(o mweOptions, path string, existing []ApiDetails) string {
 	free := func(n string) bool {
+		if mweNameReadsAs(n) != "" {
+			return false
+		}
 		got, err := mweNameCheck(o, n, path, existing)
 		if err != nil || got != n {
 			return false
@@ -411,14 +491,15 @@ func mweFreeName(o mweOptions, path string, existing []ApiDetails) string {
 	return freeName(base, func(n string) bool { return n == base || !free(n) })
 }
 
-// mweOfferCommand is the config mwe command a refusal offers: name ("" for
-// none), --dir as given, and the ports p, each moved up to the next free
+// mweOfferCommand is the config mwe command a refusal offers: run with the
+// CLI config of this run (cliFor), name ("" for none), --dir as given, and
+// the ports p, each moved up to the next free
 // one when used takes it (mweOfferPorts). A port is in the command when it
 // is not the role's default. Every check that depends on these is then
 // one the offered command passes.
 func mweOfferCommand(o mweOptions, g *MweGenerator, name string, p MwePorts, used map[int]portUser) string {
 	q := mweOfferPorts(p, used)
-	c := mweGeneratedBy(o.Role, name) + mweDirFlag(o)
+	c := mweCommand(cliFor(o.CliConfig), o.Role, name) + mweDirFlag(o)
 	if q.API != g.Ports.API {
 		c += " --api-port " + strconv.Itoa(q.API)
 	}
@@ -541,7 +622,7 @@ func mweUsedPorts(o mweOptions, existing []ApiDetails, dirs []string) (used map[
 		for _, cfg := range others {
 			// Access files and CLI configs (tdns-cli.yaml, tdns-ncli.yaml)
 			// are no daemon's config.
-			if !strings.HasSuffix(cfg, "-access.yaml") && !strings.HasSuffix(cfg, "cli.yaml") {
+			if mweFileReadsAs(filepath.Base(cfg)) == "" {
 				fromConfig(cfg)
 			}
 		}
@@ -766,10 +847,17 @@ func printMweResult(w io.Writer, r *mweResult) {
 		printStepsNotes(w, nil, notes, false)
 	}
 	tool := cliFor(r.CliConfig)
+	name := r.Name
+	if r.Added != nil {
+		name = r.Added.Entry.Name
+		if r.Added.AlreadyKnown != "" {
+			name = r.Added.AlreadyKnown
+		}
+	}
 	fmt.Fprintf(w, "\nNext steps. Start the daemon:\n%s\n", commandLines(mweStartCommand(r.Role, r.Path), 3))
 	fmt.Fprintf(w, "Once it runs, give the entry its address and your certificate:\n%s\n",
-		commandLines(tool+" config update "+shellQuote(r.Name)+" --cert", 3))
-	fmt.Fprintf(w, "Then check the daemon's config:\n%s\n", commandLines(tool+" "+shellQuote(r.Name)+" config check", 3))
+		commandLines(tool+" config update "+shellQuote(name)+" --cert", 3))
+	fmt.Fprintf(w, "Then check the daemon's config:\n%s\n", commandLines(tool+" "+shellQuote(name)+" config check", 3))
 }
 
 // mweDaemonName is role's daemon as the summary names it: tdns-auth.
