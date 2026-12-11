@@ -181,10 +181,11 @@ func init() {
 	// auth-daemon concern (RFC 9432 catalog zones served by tdns-auth).
 	cli.AuthCmd.AddCommand(cli.CatalogCmd)
 
-	// "config add|update|list|check": maintain the CLI config's apiservers:
-	// list. Attached here, before wireInstances runs, so an instance named
-	// "config" is refused as the collision it is.
-	rootCmd.AddCommand(cli.NewCliConfigCmd())
+	// "config add|update|list|check|mwe": maintain the CLI config's
+	// apiservers: list, and generate a Minimal Working Example of a daemon
+	// of each role with a generator. Attached here, before wireInstances
+	// runs, so an instance named "config" is refused as the collision it is.
+	rootCmd.AddCommand(cli.NewCliConfigCmd(cli.AuthMweGenerator(), cli.AgentMweGenerator(), cli.ImrMweGenerator()))
 
 	// "client init": the operator's own certificate. And each daemon's
 	// "client ..." subtree, which has the daemon change its access file

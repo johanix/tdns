@@ -64,11 +64,15 @@ func NoCliConfigNeeded(cmd *cobra.Command, cliConfig string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
-// NewCliConfigCmd builds `config`, with `add`, `update`, `list` and `check`.
+// NewCliConfigCmd builds `config`, with `add`, `update`, `list` and `check`,
+// and `mwe` when the tool passes generators: one for each of its roles that
+// has a Minimal Working Example (tdns-cli passes AuthMweGenerator,
+// AgentMweGenerator and ImrMweGenerator). A tool that passes none has no
+// `config mwe`.
 //
 // Not to be confused with `<daemon> config check`, which checks a DAEMON's
 // config. This is about the CLI's own: which daemons it addresses.
-func NewCliConfigCmd() *cobra.Command {
+func NewCliConfigCmd(gens ...MweGenerator) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "config",
 		Short: "Maintain the CLI's own list of daemons and instances",
@@ -79,6 +83,9 @@ This is not "<daemon> config check", which checks a daemon's config.`,
 		Annotations: map[string]string{cliConfigAnnotation: "1"},
 	}
 	c.AddCommand(newConfigAddCmd(), newConfigUpdateCmd(), newConfigListCmd(), newConfigCheckCliCmd())
+	if len(gens) > 0 {
+		c.AddCommand(newConfigMweTopCmd(slices.Clone(gens)))
+	}
 	return c
 }
 
