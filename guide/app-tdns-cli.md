@@ -62,7 +62,9 @@ Everything the daemon config names is named after the file's stem
 (`tdns-auth-test`): its certificate and key `D/certs/<stem>.crt` and
 `.key`, its zone files in `D/zones/<stem>/`, its database `D/<stem>.db`
 and its log `D/<stem>.log`. Two MWEs in one directory share no file, so
-each daemon has its own certificate and pin.
+each daemon has its own certificate and pin. A database of the stem that
+an earlier daemon left is kept, and the output says so: the daemon
+starts with the zones and keys it holds.
 
 Nothing is written unless all of these hold:
 
@@ -77,9 +79,10 @@ Nothing is written unless all of these hold:
   access file of `tdns-auth.yaml`, and a `*cli.yaml` is taken for a CLI
   config;
 - the daemon config does not exist yet: no MWE is written over a config,
-  or beside it. Without `--name` the refusal offers a name for another
-  daemon of the role and, when no entry names the file, the `config add`
-  that adds its entry;
+  or beside it. The refusal offers a free `--name` for another daemon of
+  the role, also when the run had `--name` (the same command run twice).
+  Without `--name`, and when no entry names the file, it also offers the
+  `config add` that adds its entry;
 - the ports are free: no daemon config that an entry of the CLI config
   names, and no `tdns-*.yaml` in the directory, uses them. A second MWE
   of a role takes other ports with `--api-port` and `--dns-port`. The
@@ -95,11 +98,15 @@ Nothing is written unless all of these hold:
   and that of your client certificate when it is still to be made, can
   be made and written: a `HOME` you cannot write in is refused here,
   before any file is written;
-- `config add` could add the entry to the CLI config, as far as running
-  it as root does not change that: the CLI config's directory exists
-  (its lock file goes beside it), the CLI config is not a symbolic link
-  to nothing, and its `apiservers:` list is not written inline (flow
-  style, `apiservers: []`), which `config add` does not edit.
+- `config add` could add the entry, as far as running it as root does
+  not change that: the CLI config's directory exists (its lock file goes
+  beside it), the CLI config is not a symbolic link to nothing, and the
+  entry goes into the file that holds the effective `apiservers:` list.
+  That is the CLI config, or the `include:` file or `cli.localconfig`
+  that holds the list, which the entry then goes into (as `config add
+  --file` adds it). The check adds the entry there without writing and
+  loads the CLI config as the CLI does. A list written inline (flow
+  style, `apiservers: []`), which `config add` does not edit, is refused.
 
 A refusal prints the command that passes these checks: with `--name` for
 a free name, and with `--api-port` and `--dns-port` when the ports it
@@ -128,7 +135,8 @@ then `tdns-cli <name> config check`.
 As a user who cannot write the CLI config, `config mwe --dir` still
 generates the files in a directory of your own. The entry is then not
 added, and the command prints the `config add --name` command that adds
-it, to run as root. When another edit of the CLI config holds its lock
+it, to run as root, with `--file` when the list is in another file than
+the CLI config. When another edit of the CLI config holds its lock
 and the wait for it ends (Ctrl-C), the files stay too, and the same
 command is printed, to retry once that edit is done. When the add fails
 for another reason, the output gives `config add`'s reason and the same
@@ -142,7 +150,10 @@ run read another CLI config than the default.
 `tdns-cli <entry> config mwe`, under a daemon's own command word, is the
 older form. It writes `tdns-<role>.yaml` in `--dir` (or `<file>.mwe` beside
 an existing one, which then shares that config's certificate, zones,
-database and log) and adds no entry.
+database and log) and adds no entry. A `.mwe` left by an earlier run is
+replaced, and kept when the run fails. Under an instance's command word
+(`signer`, an instance of auth) it is not run: it names the command
+word of the instance's role instead (`tdns-cli auth config mwe`).
 
 ## Commands for a daemon
 
