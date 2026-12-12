@@ -436,6 +436,7 @@ func addressNotListed(e ApiDetails) (string, []string) {
 // fix (updateRefusal for a role with no daemon record), why says it all.
 type clientRefusal struct {
 	entry, why, fix string
+	table           string // optional short CHECK cell text
 }
 
 func (r clientRefusal) Error() string {
@@ -767,6 +768,11 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 		e.BaseURL = "unix://" + sock
 	}
 	switch {
+	case ForceTCP && e.BaseURL == "":
+		const why = "--tcp needs a TCP address (no baseurl)"
+		refusal := updateRefusal(e, why+"; update this entry once the daemon listens on TCP", "--cert")
+		refusal.table = why
+		return nil, "", refusal
 	case e.BaseURL == "" && sockNote != "":
 		return nil, "", errors.New(sockNote)
 	case e.BaseURL == "":

@@ -348,6 +348,33 @@ func asToolRun(t *testing.T) {
 	DefaultCliConfigFile = tdns.DefaultCliCfgFile
 }
 
+func TestForceTCPWithNoBaseURL(t *testing.T) {
+	asToolRun(t)
+	savedForceTCP, savedConfig := ForceTCP, apiConfig
+	t.Cleanup(func() { ForceTCP, apiConfig = savedForceTCP, savedConfig })
+	apiConfig = &CliConf{File: "/tmp/custom cli.yaml"}
+	e := ApiDetails{Name: "imr", ConfigFile: "/etc/tdns/tdns-imr.yaml"}
+
+	ForceTCP = true
+	_, _, err := newApiClientFor(e, CliClientConf{})
+	var r clientRefusal
+	if !errors.As(err, &r) || !strings.Contains(r.why, "--tcp") || !strings.Contains(r.why, "once the daemon listens on TCP") {
+		t.Fatalf("forced TCP: got %v, want refusal with reason and recovery", err)
+	}
+	wantFix := ToolName + " --config '/tmp/custom cli.yaml' config update imr --cert"
+	if r.fix != wantFix {
+		t.Errorf("fix = %q, want %q", r.fix, wantFix)
+	}
+	if check := pingEntry(e, CliClientConf{}, time.Second); check != "FAIL: --tcp needs a TCP address (no baseurl)" {
+		t.Errorf("CHECK should show a short refusal without an unrelated config command, got %q", check)
+	}
+
+	ForceTCP = false
+	if _, _, err := buildApiClient(e, CliClientConf{}, "", ""); err == nil || !strings.Contains(err.Error(), "local admin socket") {
+		t.Errorf("without --tcp: got %v, want existing socket diagnosis", err)
+	}
+}
+
 func TestPinRefusal(t *testing.T) {
 	asToolRun(t)
 	err := fmt.Errorf("wrapped: %w", pinRefusal(ApiDetails{Name: "auth", ConfigFile: "/etc/tdns/tdns-auth.yaml"}, "its entry has no pin"))
