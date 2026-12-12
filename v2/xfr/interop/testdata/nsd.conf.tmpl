@@ -1,0 +1,33 @@
+# NSD secondary of the xfr interop rig. Every file is under {{.Dir}}; it listens
+# on 127.0.0.1 only.
+server:
+	ip-address: 127.0.0.1@{{.Port}}
+	port: {{.Port}}
+	username: ""
+	chroot: ""
+	zonesdir: "{{.Dir}}"
+	database: ""
+	pidfile: "{{.Dir}}/nsd.pid"
+	xfrdfile: "{{.Dir}}/xfrd.state"
+	zonelistfile: "{{.Dir}}/zone.list"
+	xfrdir: "{{.Dir}}"
+	cookie-secret-file: "{{.Dir}}/cookiesecrets.txt"
+	logfile: "{{.LogPath}}"
+	verbosity: 3
+	server-count: 1
+
+remote-control:
+	control-enable: no
+{{range .Keys}}
+key:
+	name: "{{.Name}}"
+	algorithm: {{.Alg}}
+	secret: "{{.Secret}}"
+{{end}}{{range .Zones}}
+zone:
+	name: "{{.Name}}"
+	zonefile: "{{.File}}"
+	request-xfr: {{if .UDP}}UDP {{end}}{{.Addr}}@{{.Port}} {{or .Key.Name "NOKEY"}}
+	allow-notify: {{.Addr}} {{or .Key.Name "NOKEY"}}
+	provide-xfr: 127.0.0.1 NOKEY
+{{end}}

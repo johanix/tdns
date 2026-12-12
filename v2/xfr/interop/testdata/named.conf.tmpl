@@ -1,0 +1,27 @@
+// BIND 9 secondary of the xfr interop rig. Every file is under {{.Dir}}; it
+// listens on 127.0.0.1 only, does not recurse and NOTIFYs nobody.
+options {
+	directory "{{.Dir}}";
+	pid-file "{{.Dir}}/named.pid";
+	session-keyfile "{{.Dir}}/session.key";
+	managed-keys-directory "{{.Dir}}";
+	listen-on port {{.Port}} { 127.0.0.1; };
+	listen-on-v6 { none; };
+	recursion no;
+	dnssec-validation no;
+	empty-zones-enable no;
+	notify no;
+};
+
+controls { };
+
+{{range .Keys}}
+key "{{.Name}}" { algorithm {{.Alg}}; secret "{{.Secret}}"; };
+{{end}}{{range .Zones}}
+zone "{{.Name}}" {
+	type secondary;
+	primaries { {{.Addr}} port {{.Port}}{{with .Key.Name}} key "{{.}}"{{end}}; };
+	file "{{.File}}";
+	allow-transfer { 127.0.0.1; };
+};
+{{end}}
