@@ -29,8 +29,6 @@ Every case compares an AXFR from the secondary with what was published.
 
 ## Expected failures
 
-- `TestDuplicateSpellingLostByIXFR/with_IXFR`: the same record published in two
-  spellings, then in one, is deleted from the secondary.
 - `TestRRsetPast64000Bytes`: a zone with an RRset over 64000 bytes is accepted
   by Publish and can never be transferred.
 

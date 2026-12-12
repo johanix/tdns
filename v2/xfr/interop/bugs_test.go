@@ -10,7 +10,8 @@ import (
 	"github.com/miekg/dns"
 )
 
-// The tests in this file fail on library bugs; see README.md.
+// Reproductions of library faults the rig found; README.md lists those still
+// failing.
 
 // The same record given twice to Publish in two spellings is one record to DNS.
 // When the next version has it once, the IXFR delta deletes the other spelling
