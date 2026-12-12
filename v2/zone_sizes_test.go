@@ -960,3 +960,276 @@ func TestZoneSizesStatsAPI(t *testing.T) {
 		t.Errorf("JSON %s", raw)
 	}
 }
+
+// ------------------------------------------------------------ the cap on the result
+
+// ixfrRefreshRig is a tdns primary serving example. as ixApplyZone with 20
+// more records, 25 in all, and a secondary holding the same, refreshed the
+// way the engine refreshes it (SOA probe, then IXFR). publish changes the
+// primary and grows its chain. 25 records, so that a cap near the zone's size
+// is far above the size of a delta (a one-record change is 5 records on the
+// wire), and the IXFRs below stay deltas.
+type ixfrRefreshRig struct {
+	t    *testing.T
+	pzd  *ZoneData
+	zd   *ZoneData
+	addr string
+}
+
+const rigRecords = 25
+
+func newIxfrRefreshRig(t *testing.T) *ixfrRefreshRig {
+	t.Helper()
+	var b strings.Builder
+	b.WriteString(ixApplyZone)
+	for i := range rigRecords - 5 {
+		fmt.Fprintf(&b, "fill%d.example.\t3600\tIN\tA\t10.2.0.%d\n", i, i+1)
+	}
+	pzd, addr, stop := ixfrTestPrimary(t, b.String())
+	t.Cleanup(stop)
+	return &ixfrRefreshRig{t: t, pzd: pzd, zd: ixfrTestSecondary(t, b.String(), addr, nil), addr: addr}
+}
+
+// wantDelta fails unless the primary answers the secondary's next IXFR with a
+// difference sequence the stream cap lets through, so what follows is the
+// delta path and not an AXFR fallback.
+func (r *ixfrRefreshRig) wantDelta() {
+	r.t.Helper()
+	outcome, _, err := r.zd.ixfrTransferIn(context.Background(), r.zd.Upstreams[0], r.zd.IncomingSerial, &Config{})
+	if err != nil || outcome != ixfrDelta {
+		r.t.Fatalf("the primary answers %v (%v), want a delta under the cap", outcome, err)
+	}
+}
+
+// publish changes the primary. Registered only while it publishes:
+// publishWorkingSetLocked drops a publish for a zone not in Zones, and the
+// secondary has the same name, so it goes back afterwards.
+func (r *ixfrRefreshRig) publish(stage func(*ZoneData)) uint32 {
+	r.t.Helper()
+	Zones.Set("example.", r.pzd)
+	stageAndPublish(r.t, r.pzd, stage)
+	Zones.Set("example.", r.zd)
+	return r.pzd.publishedSnapshot().Serial
+}
+
+func (r *ixfrRefreshRig) refresh() error {
+	_, err := r.zd.Refresh(context.Background(), false, false, false, &Config{})
+	return err
+}
+
+func (r *ixfrRefreshRig) served() uint32 { return r.zd.publishedSnapshot().Serial }
+
+func deleteRRset(owner string, rrtype uint16) func(*ZoneData) {
+	return func(p *ZoneData) { p.stageDeleteLocked(owner, rrtype) }
+}
+
+// wantResultRefusal fails unless err is the refusal of an IXFR whose result
+// would have records records, more than max.
+func wantResultRefusal(t *testing.T, err error, records int64, max int) {
+	t.Helper()
+	var capErr *transferCapError
+	if !errors.As(err, &capErr) || !capErr.result || !capErr.delta {
+		t.Fatalf("err %v, want an IXFR refused for the zone it would leave", err)
+	}
+	if capErr.records != records || capErr.max != max {
+		t.Errorf("refused at %d records, max %d; want %d and %d", capErr.records, capErr.max, records, max)
+	}
+	if !strings.Contains(err.Error(), "service.maxtransferrecords") || !strings.Contains(err.Error(), "would have") {
+		t.Errorf("%q does not name service.maxtransferrecords and the zone it would leave", err)
+	}
+	if refreshErrorKind(err) != refreshKindCap {
+		t.Errorf("kind %q, want %q", refreshErrorKind(err), refreshKindCap)
+	}
+}
+
+// IXFRs each well under the cap grow the zone to exactly the cap, which
+// passes; the one that would take it past is refused like an oversized AXFR:
+// no AXFR after it, the old copy served, the refusal recorded and said once,
+// the serial held. A newer serial that shrinks the zone back is adopted.
+func TestTransferCapCoversTheIxfrResult(t *testing.T) {
+	authApp(t)
+	withTransferCap(t, rigRecords+2)
+	warns := captureCapWarnings(t)
+	r := newIxfrRefreshRig(t)
+	wantCount(t, r.zd, rigRecords)
+
+	r.publish(stageAddA(t, r.pzd, "one.example.", "10.1.0.1"))
+	r.wantDelta()
+	if err := r.refresh(); err != nil {
+		t.Fatalf("to cap-1 records: %v", err)
+	}
+	wantCount(t, r.zd, rigRecords+1)
+	r.publish(stageAddA(t, r.pzd, "two.example.", "10.1.0.2"))
+	r.wantDelta()
+	if err := r.refresh(); err != nil {
+		t.Fatalf("to exactly the cap: %v", err)
+	}
+	wantCount(t, r.zd, rigRecords+2)
+	atCap := r.served()
+
+	refused := r.publish(stageAddA(t, r.pzd, "three.example.", "10.1.0.3"))
+	r.wantDelta()
+	err := r.refresh()
+	wantResultRefusal(t, err, rigRecords+3, rigRecords+2)
+	if r.served() != atCap || r.zd.IncomingSerial != atCap {
+		t.Fatalf("serving %d (incoming %d), want the copy at %d", r.served(), r.zd.IncomingSerial, atCap)
+	}
+	wantCount(t, r.zd, rigRecords+2)
+	if owner, _ := r.zd.GetOwner("three.example."); owner != nil {
+		t.Error("the refused IXFR's record is served")
+	}
+	rec := r.zd.xfrCapRefusal.Load()
+	if rec == nil || !rec.Waiting || rec.Serial != refused || rec.Records != rigRecords+3 ||
+		rec.Max != rigRecords+2 || rec.Upstream != r.addr {
+		t.Fatalf("refusal %+v; want serial %d from %s, %d records, max %d, waiting",
+			rec, refused, r.addr, rigRecords+3, rigRecords+2)
+	}
+	if rep := zoneSizesReport([]string{"example."}); len(rep.Zones) != 1 || rep.Zones[0].Refused == nil ||
+		rep.Zones[0].Refused.Records != rigRecords+3 {
+		t.Errorf("zone-sizes report %+v, want the refusal", rep)
+	}
+	warns.mu.Lock()
+	n := len(warns.recs)
+	warns.mu.Unlock()
+	if n != 1 {
+		t.Errorf("%d refusal WARNs, want 1", n)
+	}
+
+	var held *transferCapHeldError
+	if err := r.refresh(); !errors.As(err, &held) {
+		t.Fatalf("refresh at the refused serial: err %v, want it held", err)
+	}
+
+	r.publish(func(p *ZoneData) {
+		p.stageDeleteLocked("one.example.", dns.TypeA)
+		p.stageDeleteLocked("www.example.", dns.TypeAAAA)
+	})
+	r.wantDelta()
+	if err := r.refresh(); err != nil {
+		t.Fatalf("a newer serial that shrinks the zone back: %v", err)
+	}
+	wantCount(t, r.zd, rigRecords+1) // the cap, +three, -one, -www AAAA
+	if owner, _ := r.zd.GetOwner("three.example."); owner == nil {
+		t.Error("the adopted IXFR's record is not served")
+	}
+	if rec := r.zd.xfrCapRefusal.Load(); rec == nil || rec.Waiting {
+		t.Errorf("refusal %+v, want it reported and no longer waiting", rec)
+	}
+}
+
+// A cap lowered below a zone's size refuses its next IXFR unless that leaves
+// the zone within the new cap: one that shrinks it, but not enough, is
+// refused too. The zone serves what it has meanwhile.
+func TestTransferCapLoweredBelowTheZone(t *testing.T) {
+	authApp(t)
+	withTransferCap(t, 0)
+	r := newIxfrRefreshRig(t)
+	wantCount(t, r.zd, rigRecords)
+	before := r.served()
+	setTransferCap(rigRecords - 2)
+
+	r.publish(deleteRRset("www.example.", dns.TypeAAAA))
+	r.wantDelta()
+	wantResultRefusal(t, r.refresh(), rigRecords-1, rigRecords-2)
+	if r.served() != before {
+		t.Fatalf("serving %d, want the copy at %d", r.served(), before)
+	}
+	wantCount(t, r.zd, rigRecords)
+
+	r.publish(deleteRRset("www.example.", dns.TypeA))
+	r.wantDelta()
+	if err := r.refresh(); err != nil {
+		t.Fatalf("an IXFR that leaves the zone at the new cap: %v", err)
+	}
+	wantCount(t, r.zd, rigRecords-2)
+}
+
+// The check is on what the zone would serve, the same number for an AXFR as
+// for an IXFR: a transfer of exactly the cap that the dynamic records would
+// take past it is refused, and adopted without them. A new zone refused this
+// way stays without data, and its first load is still to come.
+func TestTransferCapCountsWhatTheZoneWouldServe(t *testing.T) {
+	authApp(t)
+	withTransferCap(t, 5)
+	p := &scriptedPrimary{}
+	p.set(20, scriptZone(t, 20, 2), nil) // 5 records
+	addr := startScriptedPrimary(t, p)
+	dynamic := []*core.RRset{{Name: "example.", Class: dns.ClassINET, RRtype: dns.TypeTXT,
+		RRs: []dns.RR{mustRR(t, `example. 3600 IN TXT "ours"`)}}}
+
+	t.Run("a zone that has a copy", func(t *testing.T) {
+		zd := ixfrTestSecondary(t, ixApplyZone, addr, map[ZoneOption]bool{OptNoRequestIxfr: true})
+		_, err := zd.FetchFromUpstream(context.Background(), false, false, false, dynamic, &Config{})
+		var capErr *transferCapError
+		if !errors.As(err, &capErr) || !capErr.result || capErr.delta || capErr.records != 6 || capErr.upstream != addr {
+			t.Fatalf("err %v, want the AXFR refused for the 6 records it would leave", err)
+		}
+		if snap := zd.publishedSnapshot(); snap == nil || snap.Serial != 7 {
+			t.Fatal("the zone no longer serves serial 7")
+		}
+		wantCount(t, zd, 5)
+		if _, err := zd.FetchFromUpstream(context.Background(), false, false, false, nil, &Config{}); err != nil {
+			t.Fatalf("the same zone, exactly the cap: %v", err)
+		}
+		wantCount(t, zd, 5)
+		if zd.IncomingSerial != 20 {
+			t.Errorf("serial %d, want 20", zd.IncomingSerial)
+		}
+	})
+	t.Run("a new zone", func(t *testing.T) {
+		zd := &ZoneData{ZoneName: "example.", ZoneStore: MapZone, ZoneType: Secondary, Logger: discardLogger(),
+			Options: map[ZoneOption]bool{}, Upstreams: []PeerConf{{Addr: addr}}, FirstZoneLoad: true}
+		registerZones(t, zd)
+		t.Cleanup(zd.stopPublisher)
+		_, err := zd.FetchFromUpstream(context.Background(), false, false, false, dynamic, &Config{})
+		var capErr *transferCapError
+		if !errors.As(err, &capErr) || !capErr.result {
+			t.Fatalf("err %v, want the AXFR refused for the zone it would leave", err)
+		}
+		if zd.publishedSnapshot() != nil || !zd.FirstZoneLoad || zd.IncomingSerial != 0 {
+			t.Errorf("refused new zone: published %v, first load %v, serial %d; want nothing, true, 0",
+				zd.publishedSnapshot() != nil, zd.FirstZoneLoad, zd.IncomingSerial)
+		}
+	})
+}
+
+// With a cap, a zone whose count nobody took asks for an AXFR, which counts
+// it, rather than an IXFR whose result could not be measured.
+func TestIxfrNeedsACountUnderACap(t *testing.T) {
+	authApp(t)
+	withTransferCap(t, 0)
+	p := &scriptedPrimary{}
+	p.set(20, scriptZone(t, 20, 2), nil)
+	addr := startScriptedPrimary(t, p)
+
+	zd := &ZoneData{ZoneName: "example.", ZoneStore: MapZone, ZoneType: Secondary, Logger: discardLogger(),
+		Options: map[ZoneOption]bool{}, Upstreams: []PeerConf{{Addr: addr}}}
+	if _, _, err := zd.ReadZoneData(ixApplyZone, true); err != nil {
+		t.Fatalf("ReadZoneData: %v", err)
+	}
+	zd.inRecords = recordCount{} // as content that reached it some other way
+	zd.InstallInitialSnapshot()
+	registerZones(t, zd)
+	t.Cleanup(zd.stopPublisher)
+	if _, known := keptCount(zd); known {
+		t.Fatal("precondition: the zone has a count")
+	}
+
+	if !zd.shouldRequestIxfr(false) {
+		t.Error("no cap: an uncounted zone does not ask for an IXFR")
+	}
+	setTransferCap(100)
+	if zd.shouldRequestIxfr(false) {
+		t.Error("a cap: an uncounted zone still asks for an IXFR")
+	}
+	if _, err := zd.FetchFromUpstream(context.Background(), false, false, false, nil, &Config{}); err != nil {
+		t.Fatalf("FetchFromUpstream: %v", err)
+	}
+	if p.axfrs.Load() != 1 || p.ixfrs.Load() != 0 {
+		t.Errorf("%d AXFRs and %d IXFRs, want the AXFR alone", p.axfrs.Load(), p.ixfrs.Load())
+	}
+	wantCount(t, zd, 5)
+	if !zd.shouldRequestIxfr(false) {
+		t.Error("counted now, and still not asking for an IXFR")
+	}
+}

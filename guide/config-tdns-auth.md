@@ -1388,23 +1388,32 @@ tdns secondary, signer and resolver runs this version or later.
 
 A secondary loads what its primary sends, into the memory of the process
 that serves every other zone. `service.maxtransferrecords` caps the records
-one incoming transfer (AXFR, or IXFR) may bring in, for every zone:
+a zone may be given by its incoming transfers, AXFR and IXFR alike, for every
+zone:
 
 ```yaml
 service:
    maxtransferrecords: 2000000   # 0, the default, is no cap
 ```
 
-A transfer that passes the cap is stopped at once, and the zone keeps the
-copy it serves, at its serial; a zone with no copy yet stays without data.
+A transfer that passes the cap is stopped at once. One that came in under it
+is refused all the same if the zone it would leave has more records than the
+cap: an IXFR that grows the zone past it, or a transfer that the records the
+server carries over (its own keys, say) would take past it. Either way the
+zone keeps the copy it serves, at its serial; a zone with no copy yet stays
+without data. Lowering the cap below a zone's size refuses its next
+transfer, until the primary sends a zone that fits.
+
 The refusal is the zone's refresh error, and a WARN names the zone, the
 upstream, the serial and the count reached. That serial is not transferred
 again: a refresh or a NOTIFY that finds the primary still at it does nothing,
 until the primary has a newer serial or the cap is raised above the one that
 refused. An IXFR answered with a difference sequence over the cap is followed
 by an AXFR, as any unusable delta is, since a delta measures a change and not
-the zone. A reload changes the cap for the next transfer. Refusals are kept in
-memory and forgotten at a restart.
+the zone; an IXFR whose result is over the cap is not, as the AXFR would leave
+the same zone. While there is a cap, a zone with no count asks for an AXFR
+rather than an IXFR, which counts it. A reload changes the cap for the next
+transfer. Refusals are kept in memory and forgotten at a restart.
 
 `tdns-cli auth stats zone-sizes` lists each zone's serial and record count,
 largest first, and the transfers the cap refused (`--json` for the report as

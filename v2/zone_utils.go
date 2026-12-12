@@ -1196,7 +1196,8 @@ func (zd *ZoneData) shouldRequestIxfr(force bool) bool {
 		zd.IncomingSerial != 0 &&
 		zd.publishedSnapshot() != nil &&
 		!zd.relayCopyUnconfirmed.Load() &&
-		!force
+		!force &&
+		zd.ixfrCountable()
 }
 
 // transferFromUpstream is one upstream's worth of transfer: a delta when the
@@ -1340,6 +1341,7 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 
 	var new_zd ZoneData
 	transferred := false
+	var from string // the upstream that transferred it
 	var lastErr error
 	var failures []upstreamFailure // each upstream's own error; lastErr keeps one
 	// zd.Upstreams is mutated in place under zd.mu by the refresh engine, so
@@ -1422,12 +1424,8 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 			return false, nil
 		}
 		transferred = true
+		from = upstream
 		break
-	}
-	if transferred {
-		// A transfer completed under the cap: a serial the cap refused
-		// earlier no longer holds the zone back.
-		zd.endTransferCapHold()
 	}
 	if !transferred {
 		// Counted from the snapshot copied above, not from zd.Upstreams: the
@@ -1516,6 +1514,16 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 		// status goes back too (a refresh refused by an open transaction is
 		// not an error of the zone, and is retried shortly).
 		zd.SetStatus(prevStatus)
+		var capErr *transferCapError
+		if errors.As(err, &capErr) {
+			// The zone this transfer would leave is over the cap: refused
+			// as a transfer the cap stopped is, and its serial held the same
+			// way. No other upstream is asked; each serves the same zone.
+			capErr.upstream = from
+			zd.noteTransferCapRefusal(capErr)
+			return false, &upstreamsFailedError{stage: refreshStageTransfer,
+				failures: []upstreamFailure{newUpstreamFailure(from, err)}, err: err}
+		}
 		if refreshDeferred(err) {
 			lg.Info("the refreshed zone was not applied; retrying shortly", "zone", zd.ZoneName, "reason", err)
 		} else {
@@ -1537,6 +1545,9 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 		zd.postRefreshOwed = true
 	}
 	zd.mu.Unlock()
+	// A transfer was adopted under the cap: a serial the cap refused earlier
+	// no longer holds the zone back.
+	zd.endTransferCapHold()
 
 	// Post-refresh callbacks: queue sends and notifications that need the live
 	// zone pointer. Deferred on a first load; see runPostRefreshCallbacks.

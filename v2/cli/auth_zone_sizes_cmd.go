@@ -36,10 +36,11 @@ it, an incremental one moves it, and a refresh adds the records it carries
 over. Records this server adds itself (its own signatures) and changes made by
 DNS UPDATE are not in it. A zone whose content came some other way shows "-".
 
-A transfer that passes the cap is stopped, and the zone keeps serving the
-copy it has. The serial it offered is not transferred again until the primary
-has a newer one, or the cap is raised. The record of refusals is in memory and
-starts again when the server restarts.
+A transfer that passes the cap is stopped, and one that would leave the zone
+with more records than the cap (an IXFR that grows it, say) is refused; the
+zone keeps serving the copy it has. The serial it offered is not transferred
+again until the primary has a newer one, or the cap is raised. The record of
+refusals is in memory and starts again when the server restarts.
 
 Zones are listed largest first. -z selects zones, and may be given more than
 once.`,

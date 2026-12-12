@@ -14,8 +14,11 @@ import (
 )
 
 // A record count per zone, the stats command zone-sizes, and a cap on the
-// records one incoming transfer may bring in (service.maxtransferrecords,
-// tdns#1321).
+// records a zone may be given by its incoming transfers
+// (service.maxtransferrecords, tdns#1321). The cap covers AXFR and IXFR
+// alike: a transfer is stopped as soon as it passes the cap, and a transfer
+// that came in under it is still refused if the zone it would leave is over
+// it -- an IXFR that grows the zone past the cap, say.
 //
 // A secondary loads whatever its primary sends, into memory, in the process
 // that serves every other zone. One zone of tens of millions of records, by
@@ -76,7 +79,9 @@ func transferOverCap(n, limit int) bool {
 	return limit > 0 && n > limit+1
 }
 
-// transferCapError is a transfer stopped because it passed the cap.
+// transferCapError is a transfer refused because of the cap: stopped while
+// it streamed in, or, with result, refused once it was in because of the
+// zone it would leave.
 type transferCapError struct {
 	zone     string
 	upstream string
@@ -85,9 +90,14 @@ type transferCapError struct {
 	max      int    // the cap that stopped it
 	// delta: an IXFR answer that was a difference sequence. Its size is the
 	// size of a change, not of the zone -- a zone that shrinks by most of its
-	// records sends a delta far bigger than itself -- so the AXFR fallback,
-	// which the cap governs too, is still tried.
+	// records sends a delta far bigger than itself -- so when the stream is
+	// stopped, the AXFR fallback, which the cap governs too, is still tried.
 	delta bool
+	// result: the transfer came in under the cap, but the zone it would
+	// leave has more records than the cap allows, records of them
+	// (applyRefreshReplacementLocked). No AXFR follows: it would leave the
+	// same zone.
+	result bool
 }
 
 func (e *transferCapError) Error() string {
@@ -95,8 +105,25 @@ func (e *transferCapError) Error() string {
 	if e.delta {
 		what = "incremental transfer"
 	}
+	if e.result {
+		return fmt.Sprintf("%s of %s serial %d from %s refused: the zone would have %d records,"+
+			" more than %d (service.maxtransferrecords)", what, e.zone, e.serial, e.upstream, e.records, e.max)
+	}
 	return fmt.Sprintf("%s of %s serial %d from %s stopped: more than %d records (service.maxtransferrecords)",
 		what, e.zone, e.serial, e.upstream, e.max)
+}
+
+// ixfrCountable reports whether an IXFR can be held to the cap. The cap
+// applies to the zone a delta leaves, which is the count the delta is applied
+// to moved by the delta; a zone that has no count (its content reached it
+// some way that does not count) asks for a full transfer instead while there
+// is a cap, which counts it, rather than take a delta nobody can measure.
+func (zd *ZoneData) ixfrCountable() bool {
+	if maxTransferRecords() == 0 {
+		return true
+	}
+	snap := zd.publishedSnapshot()
+	return snap != nil && snap.records.known
 }
 
 // TransferCapRefusal is the last transfer of a zone that the cap refused.
@@ -108,7 +135,7 @@ type TransferCapRefusal struct {
 	Max      int       `json:"max"`      // service.maxtransferrecords at the time
 	// Waiting: the zone is not transferred again until its upstream has a
 	// serial newer than Serial, or the cap is raised above Max or turned off.
-	// Cleared by the first transfer that completes; the refusal is still
+	// Cleared by the first transfer adopted after it; the refusal is still
 	// reported after that.
 	Waiting bool `json:"waiting"`
 }
@@ -174,7 +201,7 @@ func (zd *ZoneData) transferCapHold(upstreamSerial uint32, usableSOA bool) error
 }
 
 // endTransferCapHold lets the zone be transferred freely again: a transfer has
-// completed under the cap. The refusal itself is still reported.
+// been adopted under the cap. The refusal itself is still reported.
 func (zd *ZoneData) endTransferCapHold() {
 	for {
 		r := zd.xfrCapRefusal.Load()
@@ -184,7 +211,7 @@ func (zd *ZoneData) endTransferCapHold() {
 		ended := *r
 		ended.Waiting = false
 		if zd.xfrCapRefusal.CompareAndSwap(r, &ended) {
-			lg.Info("transfer cap: a transfer completed under the cap; the refused serial no longer holds the zone",
+			lg.Info("transfer cap: a transfer was adopted under the cap; the refused serial no longer holds the zone",
 				"zone", zd.ZoneName, "refused_serial", r.Serial)
 			return
 		}
