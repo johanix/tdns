@@ -225,11 +225,10 @@ func (bs *batchState) flushBatch() bool {
 	if len(*bs.rrs) == 0 {
 		return true
 	}
-	actualSize := estimateEnvelopeSize(*bs.rrs)
 	*bs.totalSent += *bs.count
 	if bs.verbose {
-		bs.logger.Printf("XfrOut: Zone %s: Sending batch #%d: %d RRs, %d bytes (estimated: %d)",
-			bs.zone, *bs.batchNum, *bs.count, actualSize, *bs.estimatedSize)
+		bs.logger.Printf("XfrOut: Zone %s: Sending batch #%d: %d RRs, %d bytes",
+			bs.zone, *bs.batchNum, *bs.count, dnsHeaderSize+*bs.estimatedSize)
 	}
 	if !bs.sendEnvelope(*bs.rrs) {
 		return false
@@ -241,23 +240,18 @@ func (bs *batchState) flushBatch() bool {
 	return true
 }
 
-// maybeFlushBatch flushes the current batch when adding newRRSize would exceed
-// SafeMessageSize, or on periodic accurate checks near the limit.
-func maybeFlushBatch(bs *batchState, newRRSize int, isPeriodicCheck bool) bool {
-	if len(*bs.rrs) == 0 {
+// dnsHeaderSize is what a message takes before its first record.
+const dnsHeaderSize = 12
+
+// maybeFlushBatch sends the current batch if newRRSize more bytes would take
+// the message to SafeMessageSize. It goes by the running total of record
+// lengths: packing the batch to measure it, for every RRset, costs hundreds of
+// times what sending it does.
+func maybeFlushBatch(bs *batchState, newRRSize int) bool {
+	if len(*bs.rrs) == 0 || dnsHeaderSize+*bs.estimatedSize+newRRSize < SafeMessageSize {
 		return true
 	}
-	currentSize := estimateEnvelopeSize(*bs.rrs)
-	if newRRSize > 0 && currentSize+newRRSize >= SafeMessageSize {
-		return bs.flushBatch()
-	}
-	if isPeriodicCheck && currentSize >= SafeMessageSize {
-		return bs.flushBatch()
-	}
-	if isPeriodicCheck && currentSize > 0 {
-		*bs.estimatedSize = currentSize
-	}
-	return true
+	return bs.flushBatch()
 }
 
 func appendRRset(bs *batchState, rrset core.RRset) bool {
@@ -280,36 +274,25 @@ func appendRRset(bs *batchState, rrset core.RRset) bool {
 			dns.Fqdn(bs.zone), owner, rrtype, newRRSize)
 		return false
 	}
-	if !maybeFlushBatch(bs, newRRSize, false) {
+	if !maybeFlushBatch(bs, newRRSize) {
 		return false
 	}
 	*bs.rrs = append(*bs.rrs, rrset.RRs...)
 	*bs.rrs = append(*bs.rrs, rrset.RRSIGs...)
 	*bs.count += len(rrset.RRs) + len(rrset.RRSIGs)
 	*bs.estimatedSize += newRRSize
-	return maybeFlushBatch(bs, 0, len(*bs.rrs)%50 == 0 && *bs.estimatedSize >= 55000)
+	return true
 }
 
-// estimateRRSize estimates the size of a single RR by packing it individually
-// This gives us an approximate size without packing the entire message
+// estimateRRSize is the size of rr in a message that is not compressed, as
+// outbound transfers are not. It may be a few bytes over (base64 padding), and
+// is not under.
 func estimateRRSize(rr dns.RR) int {
-	msg := new(dns.Msg)
-	msg.Answer = []dns.RR{rr}
-	packed, err := msg.Pack()
-	if err != nil {
-		// Conservative fallback estimate
-		return 200 // Overestimate to be safe
-	}
-	// Subtract DNS message header size (~12 bytes) to get just the RR size
-	// This is approximate but good enough for our purposes
-	if len(packed) > 12 {
-		return len(packed) - 12
-	}
-	return len(packed)
+	return dns.Len(rr)
 }
 
-// estimateEnvelopeSize estimates the size of a DNS envelope by serializing it
-// This is used for accurate checks when we're close to the limit
+// estimateEnvelopeSize estimates the size of a DNS envelope by serializing it.
+// It is used on the last message of a transfer only.
 func estimateEnvelopeSize(rrs []dns.RR) int {
 	if len(rrs) == 0 {
 		return 0
@@ -331,7 +314,7 @@ func estimateEnvelopeSize(rrs []dns.RR) int {
 func finishTransferWithTrailingSOA(bs *batchState, trailingSOA *dns.SOA) (int, error) {
 	zone := dns.Fqdn(bs.zone)
 	trailingSize := estimateRRSize(trailingSOA)
-	if !maybeFlushBatch(bs, trailingSize, false) {
+	if !maybeFlushBatch(bs, trailingSize) {
 		return 0, nil
 	}
 	*bs.rrs = append(*bs.rrs, trailingSOA)
