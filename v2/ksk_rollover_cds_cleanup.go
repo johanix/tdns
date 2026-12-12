@@ -77,30 +77,31 @@ func (kdb *KeyDB) releaseRolloverCDS(ctx context.Context, zd *ZoneData) error {
 	return nil
 }
 
-// expectedCdsTuplesForRange recomputes the CDS tuples from the KSK
-// rows whose rollover_index is within [low, high]. Mirrors
-// ComputeTargetCDSSetForZone but filtered by index range and
-// returning tuples instead of RRs.
+// expectedCdsTuplesForRange recomputes the CDS tuples from the keys of the
+// DS target whose rollover_index is within [low, high]. Mirrors
+// ComputeTargetCDSSetForZone but filtered by index range and returning
+// tuples instead of RRs.
 func expectedCdsTuplesForRange(kdb *KeyDB, zone string, low, high int) (map[cdsTuple]struct{}, error) {
 	if kdb == nil {
 		return nil, fmt.Errorf("nil kdb")
 	}
-	rows, _, _, _, err := loadTargetKSKsForRollover(kdb, zone)
+	target, err := LoadDSTarget(kdb, zone)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[cdsTuple]struct{}, len(rows))
-	for _, row := range rows {
-		if !row.ri.Valid {
+	idx, err := rolloverKeyIndexes(kdb, zone)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[cdsTuple]struct{}, len(target.Keys))
+	for _, k := range target.Keys {
+		i, ok := idx[k.KeyID]
+		if !ok || i < low || i > high {
 			continue
 		}
-		idx := int(row.ri.Int64)
-		if idx < low || idx > high {
-			continue
-		}
-		rr, err := dns.NewRR(row.keyrr)
+		rr, err := dns.NewRR(k.KeyRR)
 		if err != nil {
-			return nil, fmt.Errorf("parse DNSKEY keyid=%d: %w", row.keyid, err)
+			return nil, fmt.Errorf("parse DNSKEY keyid=%d: %w", k.KeyID, err)
 		}
 		dk, ok := rr.(*dns.DNSKEY)
 		if !ok {

@@ -302,6 +302,29 @@ func (tdnsKeyLifecycle) ZoneLoaded(ctx context.Context, zd *ZoneData) {
 	go ObserveParentDSTTL(ctx, zd, zd.DnssecPolicy)
 }
 
+func (tdnsKeyLifecycle) KeyIndexes(kdb *KeyDB, zone string) (map[uint16]int, error) {
+	return rolloverKeyIndexes(kdb, zone)
+}
+
+// rolloverKeyIndexes is the rollover_index of each of the zone's keys that
+// has a RolloverKeyState row.
+func rolloverKeyIndexes(kdb *KeyDB, zone string) (map[uint16]int, error) {
+	rows, err := kdb.Query(`SELECT keyid, rollover_index FROM RolloverKeyState WHERE zone = ?`, dns.Fqdn(zone))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[uint16]int)
+	for rows.Next() {
+		var keyid, idx int
+		if err := rows.Scan(&keyid, &idx); err != nil {
+			return nil, err
+		}
+		out[uint16(keyid)] = idx
+	}
+	return out, rows.Err()
+}
+
 func (tdnsKeyLifecycle) CDSPublished(kdb *KeyDB, zone string, low, high int, known bool) error {
 	if known {
 		return setPublishedCdsRange(kdb, zone, low, high)

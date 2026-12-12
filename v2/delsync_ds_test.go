@@ -169,7 +169,7 @@ func TestSendDSViaUpdateReplacesTheWholeDSSet(t *testing.T) {
 	}
 	a := seedKeyWithIndex(t, kdb, zd.ZoneName, DnskeyStateActive, pubA, 3)
 	b := seedKeyWithIndex(t, kdb, zd.ZoneName, DnskeyStateStandby, pubB, 4)
-	snap, err := loadRolloverTargetSnapshot(kdb, zd.ZoneName)
+	snap, err := LoadDSTarget(kdb, zd.ZoneName)
 	if err != nil {
 		t.Fatalf("target snapshot: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestSendDSViaUpdateReportsTheParentsRcode(t *testing.T) {
 		t.Fatalf("generate the SIG(0) key: %v", err)
 	}
 	seedKeyWithIndex(t, kdb, zd.ZoneName, DnskeyStateActive, pubA, 0)
-	snap, err := loadRolloverTargetSnapshot(kdb, zd.ZoneName)
+	snap, err := LoadDSTarget(kdb, zd.ZoneName)
 	if err != nil {
 		t.Fatalf("target snapshot: %v", err)
 	}
@@ -283,9 +283,9 @@ func TestRequestDSSyncForRolloverGoesThroughTheSyncher(t *testing.T) {
 	if seen.DSSync.Policy != pol || seen.DSSync.Deadline.IsZero() {
 		t.Errorf("the request carries policy %p deadline %v, want the engine's policy and deadline", seen.DSSync.Policy, seen.DSSync.Deadline)
 	}
-	snap := seen.DSSync.Snapshot
-	if snap == nil || len(snap.Rows) != 1 || snap.Rows[0].keyid != keyid || !snap.IndexRangeKnown || snap.IndexLow != 2 {
-		t.Errorf("the request's snapshot is %+v, want the one target key with index 2", snap)
+	snap := seen.DSSync.Target
+	if snap == nil || len(snap.Keys) != 1 || snap.Keys[0].KeyID != keyid || !snap.IndexRangeKnown || snap.IndexLow != 2 {
+		t.Errorf("the request's target is %+v, want the one target key with index 2", snap)
 	}
 
 	t.Run("no syncher", func(t *testing.T) {
@@ -405,7 +405,7 @@ func TestTheApiDSSetCarriesThePolicyTTL(t *testing.T) {
 	zd := dsSyncTestZone(t)
 	zd.KeyDB = kdb
 	seedKeyWithIndex(t, kdb, zd.ZoneName, DnskeyStateActive, pubA, 0)
-	snap, err := loadRolloverTargetSnapshot(kdb, zd.ZoneName)
+	snap, err := LoadDSTarget(kdb, zd.ZoneName)
 	if err != nil {
 		t.Fatalf("target snapshot: %v", err)
 	}
@@ -413,19 +413,19 @@ func TestTheApiDSSetCarriesThePolicyTTL(t *testing.T) {
 	pol.TTLS.DS = 300
 	child := dns.Fqdn(zd.ZoneName)
 	for _, p := range []*DnssecPolicy{pol, nil} {
-		set, err := dsSetFromSnapshot(snap, child, uint8(dns.SHA256), p)
+		set, err := snap.DSSet(child, uint8(dns.SHA256), p)
 		if err != nil || len(set) != 1 || set[0].Header().Ttl != 3600 {
 			t.Errorf("policy %v: DS set %v err %v, want one DS with the record's TTL 3600", p != nil, set, err)
 		}
 	}
 
-	bare := &RolloverTargetKeySnapshot{Rows: []kskForDSRow{{keyid: 1, flags: 257,
-		keyrr: child + " 0 IN DNSKEY 257 3 15 " + pubA}}}
-	set, err := dsSetFromSnapshot(bare, child, uint8(dns.SHA256), pol)
+	bare := &DSTarget{Keys: []DSTargetKey{{KeyID: 1,
+		KeyRR: child + " 0 IN DNSKEY 257 3 15 " + pubA}}}
+	set, err := bare.DSSet(child, uint8(dns.SHA256), pol)
 	if err != nil || len(set) != 1 || set[0].Header().Ttl != 300 {
 		t.Errorf("no TTL on the record, with the policy: DS set %v err %v, want one DS with the policy's 300", set, err)
 	}
-	set, err = dsSetFromSnapshot(bare, child, uint8(dns.SHA256), nil)
+	set, err = bare.DSSet(child, uint8(dns.SHA256), nil)
 	if err != nil || len(set) != 1 || set[0].Header().Ttl != 0 {
 		t.Errorf("no TTL on the record, no policy: DS set %v err %v, want one DS with TTL 0", set, err)
 	}

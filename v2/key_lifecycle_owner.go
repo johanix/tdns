@@ -99,9 +99,15 @@ type KeyLifecycle interface {
 	// ZoneLoaded: zd was loaded for the first time.
 	ZoneLoaded(ctx context.Context, zd *ZoneData)
 
-	// What the DS delivery reports. low and high are the rollover index range
-	// of the target keys it worked from; known is false when not every one of
-	// them has an index.
+	// KeyIndexes is the lifecycle's index of each of the zone's keys that
+	// has one: the order the keys entered its pipeline. The DS target is in
+	// this order, and its range of indexes is the lifecycle's claim on a CDS
+	// published for it (LoadDSTarget).
+	KeyIndexes(kdb *KeyDB, zone string) (map[uint16]int, error)
+
+	// What the DS delivery reports. low and high are the index range of the
+	// DS target it worked from; known is false when not every one of its
+	// keys has an index.
 
 	// CDSPublished: the DS engine published the rollover target's CDS.
 	CDSPublished(kdb *KeyDB, zone string, low, high int, known bool) error

@@ -1,6 +1,6 @@
 # The key lifecycle as a package of its own
 
-**Date:** 2026-12-12. **Issue:** #1324. **Status:** step 1 of 4.
+**Date:** 2026-12-12. **Issue:** #1324. **Status:** step 2 of 4.
 
 ## Why
 
@@ -56,6 +56,7 @@ and delegation sync into the lifecycle:
 | `KSKBootstrapped` | `EnsureActiveDnssecKeys` | `RegisterBootstrapActiveKSK` |
 | `ZSKActivatedTx` | `RolloverKey`, inside its transaction | `nextZskActiveSeqTx`, `setZskActiveSeqTx` |
 | `ZoneLoaded` | a zone's first load | `EvaluateRolloverPolicyInvariants`, `ObserveParentDSTTL` |
+| `KeyIndexes` | the DS target (`LoadDSTarget`), for its order and index range | the `RolloverKeyState` join in `loadTargetKSKsForRollover` |
 | `CDSPublished` | the DS engine | `setPublishedCdsRange`, `clearPublishedCdsRange` |
 | `ReleaseCDS` | the DS engine | `releaseRolloverCDS` |
 | `DSSubmitted` | the DS delivery, UPDATE and API | `saveLastDSSubmittedRange`, `clearLastDSSubmittedRange` |
@@ -66,6 +67,32 @@ The request to release the lifecycle's CDS claim (`cleanupCdsAfterConfirm`,
 `releaseRolloverCDSClaim`) is a request to the DS engine, so it lives beside
 the DS engine; the work it asks for is the lifecycle's (`ReleaseCDS`).
 
+## The DS target
+
+The DS set the parent should hold is the DS side's to work out:
+`LoadDSTarget` (`ds_target.go`) reads the keystore's `ds` column, which the
+state machine that owns a zone writes at its transitions. It keeps what the
+rollover's reader (`loadTargetKSKsForRollover`) did, except for an unset
+`ds`:
+
+- one key per KSK whose `ds` is 1;
+- a KSK whose `ds` is unset is one nobody has decided yet. The rollover's
+  reader left it out, but a push replaces the parent's whole DS set, so that
+  could remove a DS nobody decided to remove. `LoadDSTarget` runs the fill
+  once (`FillDsForZone`, which touches only unset rows) and reads again; a
+  key still unset then makes it decline, and the caller tries again later.
+  `DSIntentForZone` already declined; the fill first means a row written
+  offline does not hold a rollover's push until the next restart;
+- the old-algorithm head of an in-flight KSK algorithm roll is dropped, from
+  `KSKRoll`, and the read fails closed when the rollover state cannot be read;
+- the keys come in the lifecycle's order, and the range of their indexes
+  (`KeyIndexes`) is the claim the DS engine records for a CDS it publishes,
+  and the one CDS cleanup compares against.
+
+`DSTarget.DSSet` and `DSTarget.CDSSet` derive the two RRsets from it; the
+DS delivery and the DS engine take a `DSTarget` where they took the
+rollover's snapshot.
+
 The change-policy gates moved behind `PolicyChangeWait` as they were. One
 thing an operator can see changed: on the config path an algorithm roll in
 flight used to be logged at debug and is now logged at info, the way a KSK
@@ -73,14 +100,14 @@ rollover in flight always was ("not applying the config DNSSEC policy yet").
 
 ## Steps
 
-1. **The slot and the interface** (this document), inside the root package,
+1. **The slot and the interface**, inside the root package,
    no files moved. tdns's engine is registered as the default.
 2. **Misfiled declarations go back to the root**: policy parsing
    (`FinishDnssecPolicy`, `parseExtendedDuration`, `StandbyCount`), signing's
    bookkeeping (`triggerResign`, `UpdateSigValidityFloor`,
    `UpsertZoneSigningMaxTTL`) and the CDS record helpers (`cdsTupleSetsEqual`,
    `currentCdsTuples`, `newCdsTuple`). The DS side works out its own DS set
-   from the keystore's `ds` column.
+   from the keystore's `ds` column (`LoadDSTarget`, above).
 3. **The files move to `v2/keylifecycle/`.** The package imports the root;
    the root reaches it only through the registered interfaces. It registers
    its own rollover API routes.

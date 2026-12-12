@@ -30,7 +30,7 @@ const (
 	// follows the keystore's DS-bearing keys (DSIntentForZone).
 	DSModelNone DSModel = iota
 	// DSModelMultiDS keeps a pipeline of pre-published DS at the parent. The
-	// target is the rollover engine's (loadTargetKSKsForRollover).
+	// target is the keys whose ds the rollover engine set (LoadDSTarget).
 	DSModelMultiDS
 	// DSModelDoubleSignature publishes the new DNSKEY and signs with both keys
 	// before the DS is swapped. The policy parser accepts it; the rollover engine
@@ -88,10 +88,10 @@ const (
 // DSEngineRequest is one request to the DS engine. Requests are built inside
 // tdns only; the type is exported because KeyDB.DSEngineQ is.
 type DSEngineRequest struct {
-	cmd      dsEngineCmd
-	zd       *ZoneData
-	snapshot *RolloverTargetKeySnapshot
-	resp     chan dsEngineResult
+	cmd    dsEngineCmd
+	zd     *ZoneData
+	target *DSTarget
+	resp   chan dsEngineResult
 	// ctx is cancelled when the requester stops waiting. The engine skips a
 	// request whose requester has already given up; once it has started on one
 	// it finishes under its own context, so a CDS publish is never separated from
@@ -268,7 +268,7 @@ func (kdb *KeyDB) serveDSEngineRequest(ctx context.Context, req DSEngineRequest)
 	}
 	switch req.cmd {
 	case dsCmdPublishRolloverCDS:
-		return kdb.publishRolloverCDS(ctx, req.zd, req.snapshot, false)
+		return kdb.publishRolloverCDS(ctx, req.zd, req.target, false)
 	case dsCmdReleaseRolloverCDS:
 		return dsEngineResult{err: currentKeyLifecycle().ReleaseCDS(ctx, req.zd, kdb)}
 	case dsCmdEnsureCDS:
@@ -281,26 +281,24 @@ func (kdb *KeyDB) serveDSEngineRequest(ctx context.Context, req DSEngineRequest)
 // until the zone serves it, and records the target's index range as the
 // rollover engine's claim on it, which its cleanup triggers compare against.
 //
-// snap is the rollover's own snapshot of its target keys, so that a NOTIFY push
-// describes the same set as the UPDATE push running beside it; nil recomputes it.
+// target is the DS target the rollover took, so that a NOTIFY push describes
+// the same set as the UPDATE push running beside it; nil loads it.
 //
 // requireRange refuses a target with keys that have no rollover index. The
 // rollover itself publishes such a target anyway and records no claim, as it
 // always has; published on delegation sync's behalf it would be a CDS nothing
 // ever removes.
-func (kdb *KeyDB) publishRolloverCDS(ctx context.Context, zd *ZoneData, snap *RolloverTargetKeySnapshot, requireRange bool) dsEngineResult {
+func (kdb *KeyDB) publishRolloverCDS(ctx context.Context, zd *ZoneData, target *DSTarget, requireRange bool) dsEngineResult {
 	child := dns.Fqdn(zd.ZoneName)
-	var (
-		cds       []dns.RR
-		low, high int
-		idxOK     bool
-		err       error
-	)
-	if snap != nil {
-		cds, low, high, idxOK, err = cdsSetFromSnapshot(snap, child)
-	} else {
-		cds, low, high, idxOK, err = ComputeTargetCDSSetForZone(kdb, child)
+	if target == nil {
+		t, err := LoadDSTarget(kdb, child)
+		if err != nil {
+			return dsEngineResult{err: err}
+		}
+		target = t
 	}
+	low, high, idxOK := target.IndexLow, target.IndexHigh, target.IndexRangeKnown
+	cds, err := target.CDSSet(child)
 	if err != nil {
 		return dsEngineResult{err: err}
 	}

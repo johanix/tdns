@@ -33,10 +33,10 @@ import (
 // DSSyncRequest is what a SYNC-DS carries: the keys whose DS the parent
 // should hold, and the policy that chooses the scheme and the timings.
 type DSSyncRequest struct {
-	// Snapshot is the rollover target, taken by the engine when it decided to
-	// push, so that every transport describes the same key set. nil loads it
-	// from the keystore.
-	Snapshot *RolloverTargetKeySnapshot
+	// Target is the DS target, taken by the engine when it decided to push,
+	// so that every transport describes the same key set. nil loads it from
+	// the keystore.
+	Target *DSTarget
 	// Policy is the zone's DNSSEC policy: dsync-scheme-preference, the DS TTL
 	// and the NOTIFY timeout. nil sends over UPDATE alone, which is what the
 	// CLI's offline ds-push asks for.
@@ -128,9 +128,9 @@ func (zd *ZoneData) SyncDSWithParent(ctx context.Context, kdb *KeyDB, notifyq ch
 		return KSKDSPushResult{Category: SoftfailChildConfigLocalError}, fmt.Errorf("SyncDSWithParent: nil argument")
 	}
 	child := dns.Fqdn(zd.ZoneName)
-	snap := req.Snapshot
+	snap := req.Target
 	if snap == nil {
-		s, err := loadRolloverTargetSnapshot(kdb, child)
+		s, err := LoadDSTarget(kdb, child)
 		if err != nil {
 			return KSKDSPushResult{Category: SoftfailChildConfigLocalError}, fmt.Errorf("SyncDSWithParent: %w", err)
 		}
@@ -569,7 +569,7 @@ func mergeFailureCategory(a, b string) string {
 // the rollover engine, not a retry loop, decides what a refusal means.
 //
 // On NOERROR the submitted index range is recorded for status output.
-func (zd *ZoneData) sendDSViaUpdate(ctx context.Context, kdb *KeyDB, imr *Imr, snap *RolloverTargetKeySnapshot,
+func (zd *ZoneData) sendDSViaUpdate(ctx context.Context, kdb *KeyDB, imr *Imr, snap *DSTarget,
 	pol *DnssecPolicy, target *DsyncTarget) (KSKDSPushResult, error) {
 
 	var out KSKDSPushResult
@@ -589,7 +589,7 @@ func (zd *ZoneData) sendDSViaUpdate(ctx context.Context, kdb *KeyDB, imr *Imr, s
 	}
 	parent = dns.Fqdn(parent)
 
-	dsSet, err := dsSetFromSnapshot(snap, child, uint8(dns.SHA256), pol)
+	dsSet, err := snap.DSSet(child, uint8(dns.SHA256), pol)
 	if err != nil {
 		out.Category = SoftfailChildConfigLocalError
 		return out, err
@@ -642,7 +642,7 @@ func (zd *ZoneData) sendDSViaUpdate(ctx context.Context, kdb *KeyDB, imr *Imr, s
 // On a NOTIFY failure the CDS is left published: the next attempt derives the
 // same set, the publish is a no-op, and the NOTIFY is sent again. No churn.
 func (zd *ZoneData) sendDSViaNotify(ctx context.Context, kdb *KeyDB, notifyq chan NotifyRequest,
-	snap *RolloverTargetKeySnapshot, pol *DnssecPolicy, target *DsyncTarget) (KSKDSPushResult, error) {
+	snap *DSTarget, pol *DnssecPolicy, target *DsyncTarget) (KSKDSPushResult, error) {
 
 	var out KSKDSPushResult
 	if zd == nil || kdb == nil {
@@ -660,9 +660,9 @@ func (zd *ZoneData) sendDSViaNotify(ctx context.Context, kdb *KeyDB, notifyq cha
 	child := dns.Fqdn(zd.ZoneName)
 
 	pub := kdb.askDSEngine(ctx, DSEngineRequest{
-		cmd:      dsCmdPublishRolloverCDS,
-		zd:       zd,
-		snapshot: snap,
+		cmd:    dsCmdPublishRolloverCDS,
+		zd:     zd,
+		target: snap,
 	})
 	if pub.err != nil {
 		out.Category = SoftfailChildConfigLocalError
@@ -784,7 +784,7 @@ func notifyTimeoutFromPolicy(pol *DnssecPolicy) time.Duration {
 // The target is the one the plan resolved; nothing is rediscovered. An API
 // target carries no addresses by design: the URI published at it names the
 // host that resolves.
-func (zd *ZoneData) sendDSViaApi(ctx context.Context, kdb *KeyDB, imr *Imr, snap *RolloverTargetKeySnapshot, pol *DnssecPolicy,
+func (zd *ZoneData) sendDSViaApi(ctx context.Context, kdb *KeyDB, imr *Imr, snap *DSTarget, pol *DnssecPolicy,
 	target *DsyncTarget) (KSKDSPushResult, error) {
 
 	var out KSKDSPushResult
@@ -807,7 +807,7 @@ func (zd *ZoneData) sendDSViaApi(ctx context.Context, kdb *KeyDB, imr *Imr, snap
 	// the same TTL (the policy's ttls.ds), so the transports never disagree
 	// about what is being published: the parent stores the RRset as sent,
 	// TTL included, and reads nothing back of it.
-	dsSet, err := dsSetFromSnapshot(snap, child, uint8(dns.SHA256), pol)
+	dsSet, err := snap.DSSet(child, uint8(dns.SHA256), pol)
 	if err != nil {
 		out.Category = SoftfailChildConfigLocalError
 		return out, err
@@ -877,7 +877,7 @@ func classifyDsyncApiPushFailure(err error) string {
 
 // recordDSSubmitted tells the key lifecycle that the parent accepted the DS
 // set of the snapshot's keys.
-func recordDSSubmitted(kdb *KeyDB, zone string, snap *RolloverTargetKeySnapshot) error {
+func recordDSSubmitted(kdb *KeyDB, zone string, snap *DSTarget) error {
 	return currentKeyLifecycle().DSSubmitted(kdb, zone, snap.IndexLow, snap.IndexHigh, snap.IndexRangeKnown)
 }
 

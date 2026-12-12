@@ -9,8 +9,6 @@ package tdns
 import (
 	"context"
 	"fmt"
-
-	"github.com/miekg/dns"
 )
 
 // requestDSSyncForRollover is the rollover engine's DS push. It takes the
@@ -35,13 +33,13 @@ func requestDSSyncForRollover(ctx context.Context, deps RolloverEngineDeps) (KSK
 		return KSKDSPushResult{Category: SoftfailChildConfigLocalError},
 			fmt.Errorf("requestDSSyncForRollover: no delegation syncher to send the DS for %s", zd.ZoneName)
 	}
-	snap, err := loadRolloverTargetSnapshot(deps.KDB, dns.Fqdn(zd.ZoneName))
+	target, err := LoadDSTarget(deps.KDB, zd.ZoneName)
 	if err != nil {
 		return KSKDSPushResult{Category: SoftfailChildConfigLocalError},
 			fmt.Errorf("requestDSSyncForRollover: %w", err)
 	}
 
-	req := DSSyncRequest{Snapshot: snap, Policy: deps.Policy}
+	req := DSSyncRequest{Target: target, Policy: deps.Policy}
 	if d, ok := ctx.Deadline(); ok {
 		req.Deadline = d
 	}
