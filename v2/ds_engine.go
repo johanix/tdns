@@ -30,7 +30,7 @@ const (
 	// follows the keystore's DS-bearing keys (DSIntentForZone).
 	DSModelNone DSModel = iota
 	// DSModelMultiDS keeps a pipeline of pre-published DS at the parent. The
-	// target is the rollover engine's (loadTargetKSKsForRollover).
+	// target is the keys whose ds the rollover engine set (LoadDSTarget).
 	DSModelMultiDS
 	// DSModelDoubleSignature publishes the new DNSKEY and signs with both keys
 	// before the DS is swapped. The policy parser accepts it; the rollover engine
@@ -88,10 +88,10 @@ const (
 // DSEngineRequest is one request to the DS engine. Requests are built inside
 // tdns only; the type is exported because KeyDB.DSEngineQ is.
 type DSEngineRequest struct {
-	cmd      dsEngineCmd
-	zd       *ZoneData
-	snapshot *RolloverTargetKeySnapshot
-	resp     chan dsEngineResult
+	cmd    dsEngineCmd
+	zd     *ZoneData
+	target *DSTarget
+	resp   chan dsEngineResult
 	// ctx is cancelled when the requester stops waiting. The engine skips a
 	// request whose requester has already given up; once it has started on one
 	// it finishes under its own context, so a CDS publish is never separated from
@@ -268,9 +268,9 @@ func (kdb *KeyDB) serveDSEngineRequest(ctx context.Context, req DSEngineRequest)
 	}
 	switch req.cmd {
 	case dsCmdPublishRolloverCDS:
-		return kdb.publishRolloverCDS(ctx, req.zd, req.snapshot, false)
+		return kdb.publishRolloverCDS(ctx, req.zd, req.target, false)
 	case dsCmdReleaseRolloverCDS:
-		return dsEngineResult{err: kdb.releaseRolloverCDS(ctx, req.zd)}
+		return dsEngineResult{err: currentKeyLifecycle().ReleaseCDS(ctx, req.zd, kdb)}
 	case dsCmdEnsureCDS:
 		return kdb.ensureCDS(ctx, req.zd)
 	}
@@ -281,26 +281,24 @@ func (kdb *KeyDB) serveDSEngineRequest(ctx context.Context, req DSEngineRequest)
 // until the zone serves it, and records the target's index range as the
 // rollover engine's claim on it, which its cleanup triggers compare against.
 //
-// snap is the rollover's own snapshot of its target keys, so that a NOTIFY push
-// describes the same set as the UPDATE push running beside it; nil recomputes it.
+// target is the DS target the rollover took, so that a NOTIFY push describes
+// the same set as the UPDATE push running beside it; nil loads it.
 //
 // requireRange refuses a target with keys that have no rollover index. The
 // rollover itself publishes such a target anyway and records no claim, as it
 // always has; published on delegation sync's behalf it would be a CDS nothing
 // ever removes.
-func (kdb *KeyDB) publishRolloverCDS(ctx context.Context, zd *ZoneData, snap *RolloverTargetKeySnapshot, requireRange bool) dsEngineResult {
+func (kdb *KeyDB) publishRolloverCDS(ctx context.Context, zd *ZoneData, target *DSTarget, requireRange bool) dsEngineResult {
 	child := dns.Fqdn(zd.ZoneName)
-	var (
-		cds       []dns.RR
-		low, high int
-		idxOK     bool
-		err       error
-	)
-	if snap != nil {
-		cds, low, high, idxOK, err = cdsSetFromSnapshot(snap, child)
-	} else {
-		cds, low, high, idxOK, err = ComputeTargetCDSSetForZone(kdb, child)
+	if target == nil {
+		t, err := LoadDSTarget(kdb, child)
+		if err != nil {
+			return dsEngineResult{err: err}
+		}
+		target = t
 	}
+	low, high, idxOK := target.IndexLow, target.IndexHigh, target.IndexRangeKnown
+	cds, err := target.CDSSet(child)
 	if err != nil {
 		return dsEngineResult{err: err}
 	}
@@ -320,15 +318,57 @@ func (kdb *KeyDB) publishRolloverCDS(ctx context.Context, zd *ZoneData, snap *Ro
 	// would ever remove it. A CDS whose claim cannot be recorded is taken back
 	// down instead, for the same reason.
 	if idxOK {
-		if err := setPublishedCdsRange(kdb, child, low, high); err != nil {
+		if err := currentKeyLifecycle().CDSPublished(kdb, child, low, high, true); err != nil {
 			return dsEngineResult{err: zd.withdrawUnclaimedCDS(ctx, kdb, fmt.Errorf("persist CDS range: %w", err))}
 		}
-	} else if err := clearPublishedCdsRange(kdb, child); err != nil {
+	} else if err := currentKeyLifecycle().CDSPublished(kdb, child, 0, 0, false); err != nil {
 		return dsEngineResult{err: fmt.Errorf("clear CDS range: %w", err)}
 	}
 	lgDSEngine.Debug("published the rollover target's CDS", "zone", child, "keyids", cdsKeyids(cds),
 		"index_low", low, "index_high", high, "index_known", idxOK)
 	return dsEngineResult{cds: cds, low: low, high: high, rangeKnown: idxOK}
+}
+
+// cleanupCdsAfterConfirm releases the rollover engine's CDS-RRset
+// ownership on the child zone, with compare-on-cleanup to avoid
+// unpublishing CDS that another caller (general delegation-sync) has
+// taken over. Called from three trigger sites:
+//
+//  1. confirmed observation in pending-parent-observe — primary path
+//     for steady-state NOTIFY-pushed rollovers (publish, observe,
+//     confirm, clean up).
+//  2. start of any push attempt that won't republish CDS — handles
+//     parent-side scheme transitions mid-rollover (NOTIFY→UPDATE-only
+//     flips, DSYNC withdrawn, ...) so CDS doesn't sit orphaned for
+//     the duration of an outage.
+//  3. terminal hardfail — to be wired when the rollover state machine
+//     adds a terminal-hardfail site. Today the post-overhaul model is
+//     indefinite softfail; no such site exists yet.
+//
+// The DS engine owns the CDS RRset, so this is a request to it; the work
+// is the key lifecycle's (KeyLifecycle.ReleaseCDS), on the engine's
+// goroutine.
+//
+// All three triggers are best-effort: on any error, log WARN and
+// return without escalating. CDS RRset is not on any rollover-critical
+// path; an orphaned CDS will eventually be replaced by the general
+// delegation-sync path or by another rollover attempt.
+func cleanupCdsAfterConfirm(ctx context.Context, zd *ZoneData, kdb *KeyDB) {
+	if err := releaseRolloverCDSClaim(ctx, zd, kdb); err != nil {
+		lgSigner.Warn("rollover: cleanupCdsAfterConfirm", "zone", dns.Fqdn(zd.ZoneName), "err", err)
+	}
+}
+
+// releaseRolloverCDSClaim is cleanupCdsAfterConfirm for a caller that must
+// know whether the release happened: the spawn of an algorithm roll from
+// the first DS publication does not go ahead while the old KSK's CDS may
+// still be served. nil means the claim is gone -- the CDS withdrawn, or
+// found to be someone else's and left to them.
+func releaseRolloverCDSClaim(ctx context.Context, zd *ZoneData, kdb *KeyDB) error {
+	if zd == nil || kdb == nil {
+		return nil
+	}
+	return kdb.askDSEngine(ctx, DSEngineRequest{cmd: dsCmdReleaseRolloverCDS, zd: zd}).err
 }
 
 // withdrawUnclaimedCDS takes down a CDS just published whose claim could not be

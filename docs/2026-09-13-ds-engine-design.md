@@ -50,7 +50,7 @@ keys:
 | Model | Source | Target DS set |
 |---|---|---|
 | `none` | no automated rollover (`rollover.method: none` or no policy) | `DSIntentForZone`: KSKs from `ds-published` to `active`. An `mpdist` KSK gets no DS; a `foreign` or `mpremove` KSK makes the intent unknown: a foreign key's DS is not this zone's decision, and `mpremove` is tdns-mp's state, which tdns does not act on |
-| `multi-ds` | `rollover.method: multi-ds` | the rollover target (`loadTargetKSKsForRollover`: `created` to `retired`), a pipeline of pre-published DS |
+| `multi-ds` | `rollover.method: multi-ds` | the DS target (`LoadDSTarget`: the keys whose `ds` the rollover set, `created` to `retired`), a pipeline of pre-published DS |
 | `double-signature` | `rollover.method: double-signature` | the new key is published and signs alongside the old one before the DS is swapped; accepted by the policy parser, not implemented by the rollover engine |
 | `multi-provider` | zone option `multi-provider` | not this zone's decision: the served DNSKEY RRset carries the zone's own `mpdist` keys, which get no DS until promoted, and other providers' `foreign` keys, whose DS is theirs to decide; the multi-provider agent coordinates the DS set |
 

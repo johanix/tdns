@@ -502,42 +502,18 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 		return nil
 	}
 
-	// Branch 1b — in-flight ZSK algorithm roll: do not clobber with config apply.
-	st, ierr := zskAlgRollInFlight(kdb, zd.ZoneName, appliedPol.ZSKAlgorithm)
-	if ierr != nil {
-		return fmt.Errorf("check ZSK algorithm rollover for zone %s: %w", zd.ZoneName, ierr)
+	// Branch 1b — a rollover in flight: do not rebind under it. The key
+	// lifecycle owns the keys of the role it rolls, and for a KSK the parent
+	// DS set, until the roll completes.
+	wait, _, err := currentKeyLifecycle().PolicyChangeWait(kdb, zd, appliedPol, intentPol, PolicyApplySourceConfig)
+	if err != nil {
+		return err
 	}
-	if st.InFlight {
-		lgEngine.Debug("skipping config DNSSEC policy apply; ZSK algorithm roll in flight",
-			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName)
-		return nil
-	}
-	// Branch 1c — in-flight KSK algorithm roll: likewise. The engine owns
-	// both KSKs and the parent DS set until the roll completes; a config
-	// apply that rebinds mid-roll could only confuse it.
-	kst, kerr := kskAlgRollInFlight(kdb, zd.ZoneName, appliedPol.KSKAlgorithm)
-	if kerr != nil {
-		return fmt.Errorf("check KSK algorithm rollover for zone %s: %w", zd.ZoneName, kerr)
-	}
-	if kst.InFlight {
-		lgEngine.Debug("skipping config DNSSEC policy apply; KSK algorithm roll in flight",
-			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName)
-		return nil
-	}
-	// ... and an ordinary KSK rollover owns the KSK and the parent DS set
-	// just the same. The command path checks this (changeZonePolicy); the
-	// config path must not be the one that rebinds under it. The first DS
-	// publication to a parent that holds no DS is not such a rollover and
-	// does not hold the apply back (kskRolloverPolicyChangeBlock).
-	row, rerr := LoadRolloverZoneRow(kdb, zd.ZoneName)
-	if rerr != nil {
-		return fmt.Errorf("check KSK rollover for zone %s: %w", zd.ZoneName, rerr)
-	}
-	if block := kskRolloverPolicyChangeBlock(zd.ZoneName, row); block != "" {
+	if wait != "" {
 		// Info, not Debug: a config change that does not take effect needs
 		// saying, and this runs once per config reload, not per refresh.
 		lgEngine.Info("not applying the config DNSSEC policy yet; reload again once the engine is done",
-			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName, "waiting_for", block)
+			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName, "waiting_for", wait)
 		return nil
 	}
 

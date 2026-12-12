@@ -1019,6 +1019,11 @@ func (conf *Config) KaspPropagationDelay() time.Duration {
 	return d
 }
 
+const (
+	defaultStandbyZskCount = 1
+	defaultStandbyKskCount = 0
+)
+
 // kaspStandbyCount is the global standby count for a role (sep true for the
 // KSK): kasp's standby-zsk-count or standby-ksk-count when positive, else
 // the default of one ZSK and no KSK.

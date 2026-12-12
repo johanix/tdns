@@ -1977,19 +1977,12 @@ func (kdb *KeyDB) RolloverKey(zonename string, keytype string, tx *Tx) (uint16, 
 		return 0, 0, fmt.Errorf("standby→active transition failed: %w", txErr)
 	}
 
-	// Stamp the ZSK active_seq counter (operator-facing "n-th active ZSK")
-	// in the same transaction as active_at, so a roll visibly increments it.
-	// KSK active_seq lives in RolloverKeyState (stamped by AtomicRollover),
-	// not here — RolloverKey is the ZSK roll path.
+	// Tell the key lifecycle in the same transaction as active_at. Only a
+	// ZSK: RolloverKey is the ZSK roll path.
 	if keytype == "ZSK" {
-		seq, serr := nextZskActiveSeqTx(tx, zonename)
-		if serr != nil {
+		if serr := currentKeyLifecycle().ZSKActivatedTx(tx, zonename, standbyKey.KeyTag); serr != nil {
 			txErr = serr
-			return 0, 0, fmt.Errorf("zsk active_seq: %w", serr)
-		}
-		if serr := setZskActiveSeqTx(tx, zonename, standbyKey.KeyTag, seq); serr != nil {
-			txErr = serr
-			return 0, 0, fmt.Errorf("stamp zsk active_seq: %w", serr)
+			return 0, 0, serr
 		}
 	}
 
