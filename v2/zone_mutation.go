@@ -897,6 +897,16 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 	// could not sign leaves the content unsigned. Set before the store: the
 	// snapshot carries it from then on.
 	snap.signed = sm != nil && (fullPass || scoped || (oldSnap != nil && oldSnap.signed))
+	// The record count (zone_sizes.go): a replacement's own, staged with it,
+	// unknown if nothing counted it, since the previous count no longer
+	// describes the content. Any other publish changes the zone in place and
+	// carries the count it had.
+	switch {
+	case zd.wsFromReplacement:
+		snap.records = zd.wsRecords
+	case oldSnap != nil:
+		snap.records = oldSnap.records
+	}
 	zd.snapshot.Store(snap)
 	if len(journaledSignalOwners) > 0 {
 		zd.noteSignalsJournaled(journaledSignalOwners, snap, serial)
@@ -904,6 +914,7 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 
 	zd.workingSet = nil
 	zd.wsFromReplacement = false
+	zd.wsRecords = recordCount{}
 	zd.wsSignalSynth = nil
 	zd.publishQueued = false
 	zd.publishUrgent = false
@@ -1336,11 +1347,18 @@ func (zd *ZoneData) applyRefreshReplacementLocked(new_zd *ZoneData, dynamicRRs [
 	if zd.Option(OptDontPublishKey) {
 		dynamicRRs = withoutCollectedSig0Key(dynamicRRs)
 	}
-	zd.repopulateWorkingSetLocked(dynamicRRs)
+	dynamicAdded := zd.repopulateWorkingSetLocked(dynamicRRs)
+	// The record count this replacement publishes with (zone_sizes.go): what
+	// arrived, what the overlay added or removed, and the dynamic records the
+	// refresh put back. An IXFR's count already holds both of the latter, as
+	// its base did: the overlay is not applied to it, and the dynamic records
+	// it still has are merged, not added.
+	zd.wsRecords = new_zd.inRecords.plus(overlay.recordDelta()).plus(dynamicAdded)
 	if refuseIfChanged && overlay == nil {
 		if old := zd.snapshot.Load(); old != nil &&
 			!authoredContentEqual(zd.ZoneName, old.Data, zd.workingSet, zd.contentTerms()) {
 			zd.workingSet, zd.wsFromReplacement, zd.wsSignalSynth = nil, false, nil
+			zd.wsRecords = recordCount{}
 			zd.fileSerial, zd.fileDigest, zd.IncomingSerial, zd.deltasReplayed, zd.CurrentSerial =
 				prevFileSerial, prevFileDigest, prevIncoming, prevReplayed, prevServed
 			zd.ApexLen, zd.ZoneStore, zd.ZoneType = prevApexLen, prevStore, prevType
@@ -1851,6 +1869,9 @@ func (zd *ZoneData) InstallInitialSnapshot() {
 	zd.IxfrChain = nil
 	snap := zd.buildSnapshotLocked(zd.CurrentSerial, data, nil)
 	snap.prepareDenialIndex()
+	// Counted if zd.Data came from the zone parser (CreateAutoZone reads its
+	// template that way); content built any other way is not counted.
+	snap.records = zd.inRecords
 	zd.snapshot.Store(snap)
 	zd.markReadyIfServableLocked(snap)
 }

@@ -15,10 +15,10 @@ import (
 
 // StatsPost is a request to tdns-auth's /stats (tdns#1228).
 type StatsPost struct {
-	Command string   // client-transports | notify-received
+	Command string   // client-transports | notify-received | zone-sizes
 	Clients []string `json:"clients,omitempty"` // client-transports: addresses or prefixes to show; none: all
 	Reset   bool     `json:"reset,omitempty"`   // client-transports: clear ALL counters after the snapshot
-	Zones   []string `json:"zones,omitempty"`   // notify-received: the zones (FQDNs) to show; none: all
+	Zones   []string `json:"zones,omitempty"`   // notify-received, zone-sizes: the zones (FQDNs) to show; none: all
 }
 
 // StatsResponse is /stats's answer.
@@ -31,6 +31,8 @@ type StatsResponse struct {
 	ClientTransports *AuthQueryStatsReport `json:"client_transports,omitempty"`
 	// NotifyReceived is the notify-received report (notify_received.go).
 	NotifyReceived *NotifyReceivedReport `json:"notify_received,omitempty"`
+	// ZoneSizes is the zone-sizes report (zone_sizes.go).
+	ZoneSizes *ZoneSizesReport `json:"zone_sizes,omitempty"`
 }
 
 // APIstats serves tdns-auth's query counters. client-transports is the
@@ -40,8 +42,14 @@ type StatsResponse struct {
 //
 // notify-received is the NOTIFY record: per zone, the last NOTIFY(SOA) it
 // accepted and the ones it refused, by source. "zones" only filters the zones
-// returned. An unknown command stays an error, so that a client can tell a
-// daemon that does not have a command from one with nothing to report.
+// returned.
+//
+// zone-sizes is, per zone, the serial it serves, the record count of that
+// version, and the last transfer service.maxtransferrecords refused. "zones"
+// only filters the zones returned, as for notify-received.
+//
+// An unknown command stays an error, so that a client can tell a daemon that
+// does not have a command from one with nothing to report.
 func APIstats(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		resp := StatsResponse{AppName: Globals.App.Name, Time: time.Now()}
@@ -82,19 +90,37 @@ func APIstats(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 			resp.ClientTransports = &rep
 
 		case "notify-received":
-			for _, z := range sp.Zones {
-				if _, ok := dns.IsDomainName(z); !ok || z == "" {
-					resp.Error = true
-					resp.ErrorMsg = fmt.Sprintf("invalid zone name %q", z)
-					return
-				}
+			if msg := invalidStatsZone(sp.Zones); msg != "" {
+				resp.Error = true
+				resp.ErrorMsg = msg
+				return
 			}
 			rep := notifyRecv().report(sp.Zones)
 			resp.NotifyReceived = &rep
+
+		case "zone-sizes":
+			if msg := invalidStatsZone(sp.Zones); msg != "" {
+				resp.Error = true
+				resp.ErrorMsg = msg
+				return
+			}
+			rep := zoneSizesReport(sp.Zones)
+			resp.ZoneSizes = &rep
 
 		default:
 			resp.Error = true
 			resp.ErrorMsg = "unknown stats command: " + sp.Command
 		}
 	}
+}
+
+// invalidStatsZone is the refusal of a zone filter naming something that is
+// not a domain name, or "" when every name is one.
+func invalidStatsZone(zones []string) string {
+	for _, z := range zones {
+		if _, ok := dns.IsDomainName(z); !ok || z == "" {
+			return fmt.Sprintf("invalid zone name %q", z)
+		}
+	}
+	return ""
 }

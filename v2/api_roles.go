@@ -48,6 +48,7 @@ var apiRouteRoles = map[string]map[string]ApiRole{
 		// --reset clears counters, as imr-client-stats's does: read-only, as there.
 		"client-transports": RoleReadOnly,
 		"notify-received":   RoleReadOnly, // the NOTIFY record; changes nothing
+		"zone-sizes":        RoleReadOnly, // record counts and refused transfers; changes nothing
 	},
 	"/api/v1/debug": {
 		"rrset":           RoleReadOnly,

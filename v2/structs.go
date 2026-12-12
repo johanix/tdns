@@ -483,6 +483,23 @@ type ZoneData struct {
 	// ixfrBase is the snapshot the delta was built on, kept by the IXFR apply
 	// for applyRefreshReplacementLocked (ixfrScopedPassHolds). Never written.
 	ixfrBase *zoneSnapshot
+	// inRecords is the record count of the content this ZoneData was filled
+	// with (zone_sizes.go): set on a transfer scratch zone by the AXFR receive
+	// loop, the IXFR apply or a full-zone IXFR answer, and on any ZoneData by
+	// the zone file parser. Read by applyRefreshReplacementLocked, which stages
+	// it for the publish, and by InstallInitialSnapshot.
+	inRecords recordCount
+	// wsRecords is the record count staged with a replacement working set
+	// (wsFromReplacement): the incoming content's, plus the dynamic records the
+	// refresh added back. The publish of that working set puts it on the
+	// snapshot; every other publish carries the previous snapshot's count.
+	// Guarded by mu.
+	wsRecords recordCount
+	// xfrCapRefusal is the last transfer of this zone that
+	// service.maxtransferrecords refused, and whether the zone is waiting for
+	// a newer serial because of it (zone_sizes.go). Stored values are never
+	// changed. In memory only: a restart forgets it.
+	xfrCapRefusal atomic.Pointer[TransferCapRefusal]
 
 	// wsIxfrEpochReset marks the next publish as a new IXFR epoch (wholesale
 	// zone replacement): updateIxfrChainLocked clears the delta history

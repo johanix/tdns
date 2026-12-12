@@ -33,6 +33,12 @@ service:
    # probetimeout:    5        # seconds, one SOA probe against one upstream
    # transfertimeout: 300      # seconds, one inbound transfer from one upstream
 
+   # The most records one incoming transfer may bring in, for every zone.
+   # A transfer that passes it is stopped, the zone keeps the copy it
+   # serves, and that serial is not transferred again until the primary
+   # has a newer one. 0, the default, is no cap. A reload changes it.
+   # maxtransferrecords: 0
+
 # Same listeners: schema as every tdns app (#446). The agent's embedded
 # resolver is internal and binds NO service listeners; imr-debug-address
 # opens a loopback-only window into its cache.

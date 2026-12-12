@@ -15,14 +15,16 @@ import (
 )
 
 // NewAuthStatsCmd is tdns-auth's `stats`: the daemon's query counters
-// (tdns#1228) and its NOTIFY record. Bare, it lists its subcommands.
+// (tdns#1228), its NOTIFY record and its zones' sizes (tdns#1321). Bare, it
+// lists its subcommands.
 func NewAuthStatsCmd(role string) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "stats",
-		Short: "Show the query counters and NOTIFY record of tdns-" + role,
+		Short: "Show the query counters, NOTIFY record and zone sizes of tdns-" + role,
 	}
 	c.AddCommand(newAuthClientTransportsCmd(role))
 	c.AddCommand(newAuthNotifyReceivedCmd(role))
+	c.AddCommand(newAuthZoneSizesCmd(role))
 	return c
 }
 
