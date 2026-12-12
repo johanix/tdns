@@ -239,6 +239,12 @@ type ServiceConf struct {
 	PprofAddress string        `yaml:"pprof-address" mapstructure:"pprof-address"`
 	Identities   []string      // this is a strawman attempt at deciding on what name to publish the ALPN
 	Transport    TransportConf `yaml:"transport"`
+	// MaxTransferRecords is the most records one incoming transfer may bring
+	// in, for every zone; 0, the default, is no cap (tdns#1321). Declared here
+	// so the decoder knows the key; what the transfers read is the runtime
+	// config's copy (RuntimeConfig.MaxTransferRecords), which a reload
+	// replaces.
+	MaxTransferRecords int `yaml:"maxtransferrecords" mapstructure:"maxtransferrecords"`
 }
 
 type TransportConf struct {

@@ -87,10 +87,16 @@ func (e *xfrRcodeError) Error() string {
 // johanix/dns fork was rejected -- every fork line is re-applied on every
 // upstream sync -- which is why cancellation is handled here rather than in the
 // library.)
+//
+// limit is service.maxtransferrecords, 0 for none. A stream that passes it is
+// stopped the same way, as soon as it passes (transferOverCap), and returns a
+// *transferCapError. The count returned is every record received, both SOAs
+// included.
 func (zd *ZoneData) drainTransferEnvelopes(ctx context.Context, answerChan <-chan *dns.Envelope,
-	upstream string, firstSoaSeen bool, abort func()) (int, error) {
+	upstream string, firstSoaSeen bool, abort func(), limit int) (int, error) {
 
 	count := 0
+	var serial uint32 // the opening SOA's, for a stream the cap stops
 	for {
 		select {
 		case <-ctx.Done():
@@ -128,6 +134,27 @@ func (zd *ZoneData) drainTransferEnvelopes(ctx context.Context, answerChan <-cha
 			}
 			for _, rr := range envelope.RR {
 				count++
+				if count == 1 {
+					if soa, ok := rr.(*dns.SOA); ok {
+						serial = soa.Serial
+					}
+				}
+				if transferOverCap(count, limit) {
+					// Stopped exactly as a cancelled transfer is, and for the
+					// same reason: walking away from the stream parks the
+					// library's reader on its next send, goroutine and socket
+					// both, for the life of the process. Nothing received goes
+					// anywhere but the scratch zone, which the caller drops.
+					if abort != nil {
+						abort()
+					}
+					if !drainRemainder(answerChan, transferDrainGrace) {
+						lg.Warn("ZoneTransferIn: transfer reader did not exit after the record cap; goroutine may be retained",
+							"zone", zd.ZoneName, "upstream", upstream, "grace", transferDrainGrace)
+					}
+					return count, &transferCapError{zone: zd.ZoneName, upstream: upstream, serial: serial,
+						records: int64(count - 1), max: limit}
+				}
 				firstSoaSeen = zd.SortFunc(rr, firstSoaSeen)
 			}
 		}
@@ -268,12 +295,16 @@ func (zd *ZoneData) ZoneTransferIn(ctx context.Context, up PeerConf, serial uint
 		return 0, err
 	}
 
-	// count was previously computed and discarded; log it rather than drop it.
-	count, err := zd.drainTransferEnvelopes(ctx, answerChan, upstream, false, func() { _ = transfer.Close() })
+	count, err := zd.drainTransferEnvelopes(ctx, answerChan, upstream, false, func() { _ = transfer.Close() },
+		maxTransferRecords())
 	if err != nil {
 		return 0, err
 	}
 	lg.Debug("ZoneTransferIn: stream drained", "zone", zd.ZoneName, "upstream", upstream, "rrs", count)
+	// The zone's record count (zone_sizes.go): every record received, less
+	// the closing SOA. dns.Transfer.In reports a stream that ends without one
+	// as an error, handled above.
+	zd.inRecords = countedRecords(int64(count - 1))
 
 	// A completed transfer always carries the apex SOA -- for AXFR the closing
 	// SOA is what ends the stream, and dns.Transfer.In reports a stream that
@@ -819,6 +850,8 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 	default:
 		return false, 0, fmt.Errorf("ParseZoneFromReader: zone store %d not supported", zd.ZoneStore)
 	}
+	// Whatever was counted before describes data that has just been dropped.
+	zd.inRecords = recordCount{}
 
 	// The origin starts at the zone's own name, as in BIND, NSD and Knot: "@"
 	// and every relative name before a $ORIGIN line are relative to the zone.
@@ -936,6 +969,11 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 	// The journal anchors to the FILE, not to whatever the serial becomes
 	// after load-time signing and republication. See ZoneData.fileSerial.
 	zd.fileSerial = soa.Serial
+	// The zone's record count, as parsed (zone_sizes.go): every record the
+	// file holds, out-of-zone ones that SortFunc drops included. This is how a
+	// secondary's copy adopted from disk at first bind is counted, and a
+	// primary's file.
+	zd.inRecords = countedRecords(int64(parsed))
 
 	// And its ZONEMD digest, taken HERE for the same reason: this is the last
 	// moment at which the in-memory zone is what the file says and nothing

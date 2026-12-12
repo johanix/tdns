@@ -897,6 +897,16 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 	// could not sign leaves the content unsigned. Set before the store: the
 	// snapshot carries it from then on.
 	snap.signed = sm != nil && (fullPass || scoped || (oldSnap != nil && oldSnap.signed))
+	// The record count (zone_sizes.go): a replacement's own, staged with it,
+	// unknown if nothing counted it, since the previous count no longer
+	// describes the content. Any other publish changes the zone in place and
+	// carries the count it had.
+	switch {
+	case zd.wsFromReplacement:
+		snap.records = zd.wsRecords
+	case oldSnap != nil:
+		snap.records = oldSnap.records
+	}
 	zd.snapshot.Store(snap)
 	if len(journaledSignalOwners) > 0 {
 		zd.noteSignalsJournaled(journaledSignalOwners, snap, serial)
@@ -904,6 +914,7 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 
 	zd.workingSet = nil
 	zd.wsFromReplacement = false
+	zd.wsRecords = recordCount{}
 	zd.wsSignalSynth = nil
 	zd.publishQueued = false
 	zd.publishUrgent = false
@@ -1145,6 +1156,17 @@ func (zd *ZoneData) applyRefreshReplacementLocked(new_zd *ZoneData, dynamicRRs [
 	prevFileSerial, prevFileDigest, prevIncoming, prevReplayed, prevServed :=
 		zd.fileSerial, zd.fileDigest, zd.IncomingSerial, zd.deltasReplayed, zd.CurrentSerial
 	prevApexLen, prevStore, prevType := zd.ApexLen, zd.ZoneStore, zd.ZoneType
+	prevFirstZoneLoad := zd.FirstZoneLoad
+	// undo puts back what this function changed before a refusal below: the
+	// zone goes on serving, and refreshing, exactly as it did.
+	undo := func() {
+		zd.workingSet, zd.wsFromReplacement, zd.wsSignalSynth = nil, false, nil
+		zd.wsRecords = recordCount{}
+		zd.fileSerial, zd.fileDigest, zd.IncomingSerial, zd.deltasReplayed, zd.CurrentSerial =
+			prevFileSerial, prevFileDigest, prevIncoming, prevReplayed, prevServed
+		zd.ApexLen, zd.ZoneStore, zd.ZoneType = prevApexLen, prevStore, prevType
+		zd.FirstZoneLoad = prevFirstZoneLoad
+	}
 	// The zone has just been re-read; whatever was replayed on top of the
 	// PREVIOUS file no longer applies to this one, so a replay for the new file
 	// is due again.
@@ -1336,14 +1358,32 @@ func (zd *ZoneData) applyRefreshReplacementLocked(new_zd *ZoneData, dynamicRRs [
 	if zd.Option(OptDontPublishKey) {
 		dynamicRRs = withoutCollectedSig0Key(dynamicRRs)
 	}
-	zd.repopulateWorkingSetLocked(dynamicRRs)
+	dynamicAdded := zd.repopulateWorkingSetLocked(dynamicRRs)
+	// The record count this replacement publishes with (zone_sizes.go): what
+	// arrived, what the overlay added or removed, and the dynamic records the
+	// refresh put back. An IXFR's count already holds both of the latter, as
+	// its base did: the overlay is not applied to it, and the dynamic records
+	// it still has are merged, not added.
+	zd.wsRecords = new_zd.inRecords.plus(overlay.recordDelta()).plus(dynamicAdded)
+	// service.maxtransferrecords covers what a transfer leaves the zone
+	// serving, not only what one transfer carries: an IXFR whose result
+	// passes the cap is refused as an AXFR that passes it is, and so is any
+	// transfer that the records carried over would take past it. Checked on
+	// the number this snapshot would carry, so that an AXFR and an IXFR of the
+	// same content get the same answer. Not for a zone file: the cap is on
+	// incoming transfers. fetchFromUpstream records the refusal.
+	if !fromZoneFile {
+		if limit := maxTransferRecords(); limit > 0 && zd.wsRecords.known && zd.wsRecords.n > int64(limit) {
+			capErr := &transferCapError{zone: zd.ZoneName, serial: new_zd.IncomingSerial,
+				records: zd.wsRecords.n, max: limit, delta: new_zd.ixfrDerived, result: true}
+			undo()
+			return capErr
+		}
+	}
 	if refuseIfChanged && overlay == nil {
 		if old := zd.snapshot.Load(); old != nil &&
 			!authoredContentEqual(zd.ZoneName, old.Data, zd.workingSet, zd.contentTerms()) {
-			zd.workingSet, zd.wsFromReplacement, zd.wsSignalSynth = nil, false, nil
-			zd.fileSerial, zd.fileDigest, zd.IncomingSerial, zd.deltasReplayed, zd.CurrentSerial =
-				prevFileSerial, prevFileDigest, prevIncoming, prevReplayed, prevServed
-			zd.ApexLen, zd.ZoneStore, zd.ZoneType = prevApexLen, prevStore, prevType
+			undo()
 			return fmt.Errorf("zone %s: serial %d: %w", zd.ZoneName, old.Serial, ErrSignedFileChangedUnderServedSerial)
 		}
 	}
@@ -1851,6 +1891,9 @@ func (zd *ZoneData) InstallInitialSnapshot() {
 	zd.IxfrChain = nil
 	snap := zd.buildSnapshotLocked(zd.CurrentSerial, data, nil)
 	snap.prepareDenialIndex()
+	// Counted if zd.Data came from the zone parser (CreateAutoZone reads its
+	// template that way); content built any other way is not counted.
+	snap.records = zd.inRecords
 	zd.snapshot.Store(snap)
 	zd.markReadyIfServableLocked(snap)
 }

@@ -256,6 +256,13 @@ func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, con
 		}
 
 		if do_transfer || force {
+			// The cap refused this serial already: nothing to do until the
+			// upstream has a newer one. Returned as an error, so the zone
+			// keeps its RefreshError (noteRefreshFailure says no more than
+			// that the zone is still waiting).
+			if herr := zd.transferCapHold(upstream_serial, usableSOA); herr != nil {
+				return false, herr
+			}
 			if do_transfer {
 				lg.Info("upstream serial has increased", "zone", zd.ZoneName, "old", zd.IncomingSerial, "new", upstream_serial)
 			} else if force {
@@ -1189,7 +1196,8 @@ func (zd *ZoneData) shouldRequestIxfr(force bool) bool {
 		zd.IncomingSerial != 0 &&
 		zd.publishedSnapshot() != nil &&
 		!zd.relayCopyUnconfirmed.Load() &&
-		!force
+		!force &&
+		zd.ixfrCountable()
 }
 
 // transferFromUpstream is one upstream's worth of transfer: a delta when the
@@ -1211,7 +1219,15 @@ func (zd *ZoneData) transferFromUpstream(ctx context.Context, up PeerConf, newZd
 
 	if useIxfr {
 		outcome, rrs, err := zd.ixfrTransferIn(ctx, up, zd.IncomingSerial, conf)
+		var capErr *transferCapError
 		switch {
+		case errors.As(err, &capErr) && !capErr.delta:
+			// A whole zone in answer, over the cap: that is the zone's size,
+			// and an AXFR would bring the same zone up to the cap again.
+			// Refused here, as the AXFR would be. (A difference sequence over
+			// the cap measures a change, not the zone, and falls back below.)
+			return false, err
+
 		case err != nil:
 			lg.Info("ixfr: transfer failed, falling back to AXFR on the same upstream",
 				"zone", zd.ZoneName, "upstream", upstream, "err", err)
@@ -1325,6 +1341,7 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 
 	var new_zd ZoneData
 	transferred := false
+	var from string // the upstream that transferred it
 	var lastErr error
 	var failures []upstreamFailure // each upstream's own error; lastErr keeps one
 	// zd.Upstreams is mutated in place under zd.mu by the refresh engine, so
@@ -1374,6 +1391,20 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 		upToDate, err := zd.transferFromUpstream(xfrCtx, up, &new_zd, useIxfr, conf)
 		cancelXfr()
 		gate.release()
+		var capErr *transferCapError
+		if errors.As(err, &capErr) {
+			// The zone at this serial has more records than the cap allows.
+			// Not a fault of this upstream, so the walk stops here: every
+			// sibling serves the same zone, and asking each would pull it in
+			// up to the cap once per primary. The zone keeps serving what it
+			// has (the transfer only filled new_zd), and the serial is
+			// remembered so that no refresh transfers it again
+			// (transferCapHold).
+			zd.noteTransferCapRefusal(capErr)
+			zd.SetStatus(prevStatus)
+			return false, &upstreamsFailedError{stage: refreshStageTransfer,
+				failures: append(failures, newUpstreamFailure(upstream, err)), err: err}
+		}
 		if err != nil {
 			lg.Warn("FetchFromUpstream: transfer from upstream failed, trying next", "zone", zd.ZoneName, "upstream", upstream, "err", err)
 			lastErr = err
@@ -1393,6 +1424,7 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 			return false, nil
 		}
 		transferred = true
+		from = upstream
 		break
 	}
 	if !transferred {
@@ -1482,6 +1514,16 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 		// status goes back too (a refresh refused by an open transaction is
 		// not an error of the zone, and is retried shortly).
 		zd.SetStatus(prevStatus)
+		var capErr *transferCapError
+		if errors.As(err, &capErr) {
+			// The zone this transfer would leave is over the cap: refused
+			// as a transfer the cap stopped is, and its serial held the same
+			// way. No other upstream is asked; each serves the same zone.
+			capErr.upstream = from
+			zd.noteTransferCapRefusal(capErr)
+			return false, &upstreamsFailedError{stage: refreshStageTransfer,
+				failures: []upstreamFailure{newUpstreamFailure(from, err)}, err: err}
+		}
 		if refreshDeferred(err) {
 			lg.Info("the refreshed zone was not applied; retrying shortly", "zone", zd.ZoneName, "reason", err)
 		} else {
@@ -1503,6 +1545,9 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 		zd.postRefreshOwed = true
 	}
 	zd.mu.Unlock()
+	// A transfer was adopted under the cap: a serial the cap refused earlier
+	// no longer holds the zone back.
+	zd.endTransferCapHold()
 
 	// Post-refresh callbacks: queue sends and notifications that need the live
 	// zone pointer. Deferred on a first load; see runPostRefreshCallbacks.
@@ -2589,11 +2634,17 @@ func (zd *ZoneData) signalCarryNowLocked(dynamicRRs []*core.RRset) []*core.RRset
 
 // repopulateWorkingSetLocked merges dynamic RRsets into the working set.
 // Caller must hold zd.mu and have initialized zd.workingSet.
-func (zd *ZoneData) repopulateWorkingSetLocked(dynamicRRs []*core.RRset) {
+//
+// Reports how many records that added, signatures included, for the zone's
+// record count (zone_sizes.go): a record the working set already holds is not
+// added again, and a carried RRSIG list replaces the one there.
+func (zd *ZoneData) repopulateWorkingSetLocked(dynamicRRs []*core.RRset) int64 {
 	dynamicRRs = zd.signalCarryNowLocked(dynamicRRs)
 	if len(dynamicRRs) == 0 {
-		return
+		return 0
 	}
+
+	var added int64
 
 	for _, rrset := range dynamicRRs {
 		if rrset == nil || len(rrset.RRs) == 0 {
@@ -2637,14 +2688,17 @@ func (zd *ZoneData) repopulateWorkingSetLocked(dynamicRRs []*core.RRset) {
 				}
 				if !present {
 					merged = append(merged, newRR)
+					added++
 				}
 			}
 			existing.RRs = merged
 			if len(rrset.RRSIGs) > 0 {
+				added += int64(len(rrset.RRSIGs) - len(existing.RRSIGs))
 				existing.RRSIGs = rrset.RRSIGs
 			}
 			zd.stageRRsetLocked(rrset.Name, existing)
 		} else {
+			added += int64(len(rrset.RRs) + len(rrset.RRSIGs))
 			zd.stageRRsetLocked(rrset.Name, cloneRRset(*rrset))
 		}
 	}
@@ -2659,6 +2713,7 @@ func (zd *ZoneData) repopulateWorkingSetLocked(dynamicRRs []*core.RRset) {
 	}
 	lgRollover.Debug("post-refresh apex CDS observation",
 		"zone", zd.ZoneName, "apex_cds_rrs", apexCdsRRs)
+	return added
 }
 
 // RepopulateDynamicRRs repopulates dynamically generated RRsets and publishes.
@@ -2673,6 +2728,8 @@ func (zd *ZoneData) RepopulateDynamicRRs(dynamicRRs []*core.RRset) {
 	defer zd.mu.Unlock()
 	bare := zd.workingSet == nil
 	zd.ensureWorkingSet()
+	// Not added to the zone's record count: a change in place, like a DNS
+	// UPDATE, which the count does not follow either (zone_sizes.go).
 	zd.repopulateWorkingSetLocked(dynamicRRs)
 	if !bare {
 		zd.publishOrQueueLocked(zd.generation.Load(), false)

@@ -728,7 +728,8 @@ func (zd *ZoneData) ixfrTransferIn(ctx context.Context, up PeerConf, serial uint
 		return ixfrUpToDate, nil, err
 	}
 
-	rrs, err := collectTransferEnvelopes(ctx, zd.ZoneName, up.Addr, answerChan, func() { _ = transfer.Close() })
+	rrs, err := collectTransferEnvelopes(ctx, zd.ZoneName, up.Addr, answerChan, func() { _ = transfer.Close() },
+		maxTransferRecords())
 	if err != nil {
 		return ixfrUpToDate, nil, err
 	}
@@ -757,8 +758,15 @@ func (zd *ZoneData) ixfrTransferIn(ctx context.Context, up PeerConf, serial uint
 // stopping receiving parks it forever and leaks the goroutine and its socket.
 // Close the connection first, then drain until the reader has sent its final
 // envelope and closed.
+//
+// limit is service.maxtransferrecords, 0 for none, and an answer that passes
+// it is stopped the same way, as soon as it passes (transferOverCap), with a
+// *transferCapError. Whether the answer was a whole zone or a difference
+// sequence is known by then -- the cap is at least one record, so at least
+// three have arrived -- and the error says which: only a whole zone measures
+// the zone.
 func collectTransferEnvelopes(ctx context.Context, zoneName, upstream string,
-	answerChan <-chan *dns.Envelope, abort func()) ([]dns.RR, error) {
+	answerChan <-chan *dns.Envelope, abort func(), limit int) ([]dns.RR, error) {
 
 	var out []dns.RR
 	for {
@@ -780,7 +788,28 @@ func collectTransferEnvelopes(ctx context.Context, zoneName, upstream string,
 			if envelope.Error != nil {
 				return nil, clarifyXfrError(zoneName, upstream, envelope.Error)
 			}
-			out = append(out, envelope.RR...)
+			for _, rr := range envelope.RR {
+				out = append(out, rr)
+				if !transferOverCap(len(out), limit) {
+					continue
+				}
+				// Stopped the way cancellation stops it; the response cap
+				// below says why returning alone would leak.
+				if abort != nil {
+					abort()
+				}
+				if !drainRemainder(answerChan, transferDrainGrace) {
+					lg.Warn("ixfr: transfer reader did not exit after the record cap; goroutine may be retained",
+						"zone", zoneName, "upstream", upstream, "grace", transferDrainGrace)
+				}
+				capErr := &transferCapError{zone: zoneName, upstream: upstream,
+					records: int64(len(out) - 1), max: limit}
+				if soa, ok := out[0].(*dns.SOA); ok {
+					capErr.serial = soa.Serial
+				}
+				capErr.delta = IsIxfr(out) // as ixfrTransferIn classifies it
+				return nil, capErr
+			}
 			// Unlike AXFR, this path has to buffer: the difference between a
 			// delta and a whole zone is not knowable until the second record.
 			// So an upstream that never stops sending is an upstream we
@@ -867,6 +896,12 @@ func (zd *ZoneData) applyIxfrToScratch(newZd *ZoneData, rrs []dns.RR) error {
 	newZd.fileSerial = target
 
 	removed, added := countIxfrRRs(steps)
+	// The record count (zone_sizes.go): the base's, less what the delta
+	// removed, plus what it added. Those are the real changes: applyIxfrSteps
+	// refused a delete of a record the base lacks and an add of one it holds,
+	// and the bracket SOAs replace the apex SOA rather than add to it. A base
+	// nobody counted gives a delta nobody can count.
+	newZd.inRecords = snap.records.plus(int64(added - removed))
 	lg.Info("ixfr: delta applied", "zone", zd.ZoneName, "from", steps[0].from,
 		"to", target, "sequences", len(steps), "removed", removed, "added", added)
 	return nil
@@ -887,6 +922,8 @@ func (zd *ZoneData) adoptFullZoneRRs(newZd *ZoneData, rrs []dns.RR) error {
 	newZd.IncomingSerial = soa.Serial
 	newZd.CurrentSerial = soa.Serial
 	newZd.fileSerial = soa.Serial
+	// Counted as an AXFR is: every record, less the closing SOA.
+	newZd.inRecords = countedRecords(int64(len(rrs) - 1))
 	lg.Info("ixfr: primary answered with a full zone", "zone", zd.ZoneName,
 		"serial", soa.Serial, "rrs", len(rrs))
 	return nil

@@ -119,6 +119,18 @@ func noteRefreshFailure(zd *ZoneData, zone string, err error, msg string) bool {
 		return false
 	}
 	endRefreshDeferral(zd, zone)
+	var held *transferCapHeldError
+	if errors.As(err, &held) {
+		// The upstream still offers the serial service.maxtransferrecords
+		// refused, so nothing was transferred (transferCapHold). That refusal
+		// logged its WARN and its ERROR when it happened; this is the same
+		// failure, not a new one, and is neither logged again nor counted. The
+		// RefreshError stays, saying what the zone waits for.
+		lgEngine.Debug("zone refresh: the upstream still offers the serial the transfer cap refused; not transferring",
+			"zone", zone, "serial", held.refusal.Serial, "upstream", held.refusal.Upstream)
+		zd.SetError(RefreshError, "refresh error: %v", err)
+		return true
+	}
 	attempts, since := zd.refreshRun.noteFailed(time.Now())
 	lgEngine.Error(msg, refreshFailureAttrs(zone, err, attempts, since)...)
 	zd.SetError(RefreshError, "refresh error: %v", err)

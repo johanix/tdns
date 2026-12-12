@@ -43,6 +43,7 @@ const (
 const (
 	refreshKindConfig = "config" // the peer's TLS or TSIG config could not be resolved
 	refreshKindMixed  = "mixed"  // the upstreams failed in different ways
+	refreshKindCap    = "cap"    // the zone has more records than service.maxtransferrecords allows
 )
 
 // upstreamFailure is one upstream's part in a refresh that failed on all of
@@ -123,9 +124,9 @@ func (e *upstreamsFailedError) upstreamErrors() string {
 }
 
 // refreshErrorKind names what kind of failure err is, from its type and never
-// from its text: config, timeout, connrefused, unreachable, closed, reset,
-// eof, tls, tsig, the rcode an upstream answered a transfer with in lower case
-// (servfail, refused, notauth, ...), and other.
+// from its text: config, cap, timeout, connrefused, unreachable, closed,
+// reset, eof, tls, tsig, the rcode an upstream answered a transfer with in
+// lower case (servfail, refused, notauth, ...), and other.
 //
 // No mapping of a closed connection to a timeout: exchangeCancellable closes
 // the connection when a probe's deadline passes, so some timeouts read as
@@ -134,9 +135,13 @@ func refreshErrorKind(err error) string {
 	var cfgErr *peerConfigError
 	var rcErr *xfrRcodeError
 	var netErr net.Error
+	var capErr *transferCapError
+	var heldErr *transferCapHeldError
 	switch {
 	case errors.As(err, &cfgErr):
 		return refreshKindConfig
+	case errors.As(err, &capErr), errors.As(err, &heldErr):
+		return refreshKindCap
 	case errors.As(err, &rcErr):
 		if name := dns.RcodeToString[rcErr.rcode]; name != "" {
 			return strings.ToLower(name)
