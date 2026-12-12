@@ -15,27 +15,13 @@ package tdns
 import (
 	"context"
 	"crypto/subtle"
-	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"net/netip"
 	"strings"
 
 	imrcore "github.com/johanix/tdns/v2/imr"
 
 	"github.com/miekg/dns"
-)
-
-// Transfer-auth mechanism classes, weakest to strongest. Each tls-* class
-// escalates ON TOP of the matched entry's address/TSIG requirements — it
-// never replaces them.
-const (
-	MechPrefix  = "prefix"   // address match alone (entry key was NOKEY)
-	MechTsig    = "tsig"     // address match + valid TSIG
-	MechTLSPin  = "tls-pin"  // + client cert SPKI in the entry's pins
-	MechTLSPkix = "tls-pkix" // + client cert chains to the entry's CA (+ SAN name)
-	MechTLSDane = "tls-dane" // + client cert matches the name's validated TLSA
-	MechAny     = "any"      // sentinel: unrestricted (template override)
 )
 
 var validMechanisms = map[string]bool{
@@ -48,137 +34,6 @@ var validMechanisms = map[string]bool{
 // tls-dane: the secondary publishes the TLSA record for its own DoT service
 // port, which is what tdns-cli cert init emits.
 const daneClientTLSAPort = "853"
-
-// authorizeTransfer is the complete inbound AXFR/IXFR authorization gate:
-// the downstreams ACL (address + TSIG, semantics unchanged from matchACL /
-// checkInboundTSIG) plus the per-zone downstream-auth mechanism ladder.
-// Returns nil when the transfer is authorized. imr may be nil; it is only
-// needed for the tls-dane mechanism (which fails closed without it).
-func (zd *ZoneData) authorizeTransfer(ctx context.Context, w dns.ResponseWriter, r *dns.Msg, imr *Imr) error {
-	src, ok := peerIP(w.RemoteAddr().String())
-	if !ok {
-		return fmt.Errorf("unparseable source %q", w.RemoteAddr())
-	}
-
-	// BLOCKED supersedes any allow entry, wherever it appears.
-	for _, e := range zd.Downstreams {
-		if e.Key == BLOCKED && ipSpecMatch(e.Prefix, src) {
-			return fmt.Errorf("source %s is BLOCKED by the downstreams ACL", src)
-		}
-	}
-
-	// Collect the matched entries: prefix match + the entry's TSIG
-	// requirement satisfied (NOKEY = unsigned accepted; a named key needs a
-	// verified TSIG with that name — the dual-key overlap accepts any
-	// matching entry).
-	matched := matchedDownstreams(zd.Downstreams, src, w, r)
-	if len(matched) == 0 {
-		return fmt.Errorf("source %s not permitted by the downstreams ACL (no entry matched address+TSIG)", src)
-	}
-
-	allowed := zd.DownstreamAuth
-	if len(allowed) == 0 {
-		return nil // no ladder configured: any matched entry authorizes (pre-ladder behavior)
-	}
-	allowedSet := map[string]bool{}
-	for _, m := range allowed {
-		if m == MechAny {
-			return nil // explicit "unrestricted" (template override)
-		}
-		allowedSet[m] = true
-	}
-
-	// The TLS mechanisms need the connection's client certificate (which the
-	// listener requested but did NOT verify — verification happens here,
-	// per matched entry).
-	cs := connectionState(w)
-	var leaf *x509.Certificate
-	var presented []*x509.Certificate
-	if cs != nil && len(cs.PeerCertificates) > 0 {
-		leaf = cs.PeerCertificates[0]
-		presented = cs.PeerCertificates[1:]
-	}
-
-	var tried []string
-	for _, e := range matched {
-		base := MechTsig
-		if e.Key == NOKEY || e.Key == "" {
-			base = MechPrefix
-		}
-		if allowedSet[base] {
-			return nil
-		}
-		tried = append(tried, base)
-
-		ti := e.TLSIdentity
-		if ti == nil || leaf == nil {
-			continue
-		}
-		if allowedSet[MechTLSPin] && len(ti.Pins) > 0 {
-			if pinMatches(leaf, ti.Pins) {
-				return nil
-			}
-			tried = append(tried, "tls-pin(no match)")
-		}
-		if allowedSet[MechTLSPkix] && ti.CAFile != "" {
-			if err := verifyClientCertPKIX(leaf, presented, ti.CAFile, ti.Name); err == nil {
-				return nil
-			} else {
-				tried = append(tried, fmt.Sprintf("tls-pkix(%v)", err))
-			}
-		}
-		if allowedSet[MechTLSDane] && ti.Dane && ti.Name != "" {
-			if err := verifyClientCertDANE(ctx, leaf, ti.Name, imr); err == nil {
-				return nil
-			} else {
-				tried = append(tried, fmt.Sprintf("tls-dane(%v)", err))
-			}
-		}
-	}
-	return fmt.Errorf("no matched downstreams entry satisfies downstream-auth %v (evaluated: %v; client cert present: %v)",
-		allowed, tried, leaf != nil)
-}
-
-// matchedDownstreams returns every non-BLOCKED entry whose prefix matches
-// src AND whose TSIG requirement the request satisfies.
-func matchedDownstreams(acl []AclEntry, src netip.Addr, w dns.ResponseWriter, r *dns.Msg) []AclEntry {
-	ts := r.IsTsig()
-	tsigOK := ts != nil && w.TsigStatus() == nil
-	var out []AclEntry
-	for _, e := range acl {
-		if e.Key == BLOCKED || !ipSpecMatch(e.Prefix, src) {
-			continue
-		}
-		if e.Key == NOKEY || e.Key == "" {
-			out = append(out, e)
-			continue
-		}
-		if tsigOK && dns.CanonicalName(ts.Hdr.Name) == dns.CanonicalName(e.Key) {
-			out = append(out, e)
-		}
-	}
-	return out
-}
-
-// connectionState extracts the TLS state via the miekg ConnectionStater
-// interface (implemented by the fork's response writer for tcp-tls
-// listeners). Response-writer WRAPPERS (tsigSignResponseWriter in
-// production, recording writers in tests) hide the method — embedding the
-// dns.ResponseWriter interface only promotes its own methods — so wrappers
-// implement Unwrap() and this walks the chain. nil on non-TLS transports.
-func connectionState(w dns.ResponseWriter) *tls.ConnectionState {
-	for w != nil {
-		if cs, ok := w.(interface{ ConnectionState() *tls.ConnectionState }); ok {
-			return cs.ConnectionState()
-		}
-		u, ok := w.(interface{ Unwrap() dns.ResponseWriter })
-		if !ok {
-			return nil
-		}
-		w = u.Unwrap()
-	}
-	return nil
-}
 
 // pinMatches reports whether the leaf's SPKI SHA-256 matches any pin
 // (constant-time per comparison).

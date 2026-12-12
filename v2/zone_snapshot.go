@@ -7,6 +7,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -21,10 +22,9 @@ var DefaultPublishCadence = 5 * time.Second
 // boundary. Published snapshots are never mutated in place. The type is
 // unexported so callers cannot mutate served data without going through publish.
 type zoneSnapshot struct {
-	Serial uint32
-	SOA    *dns.SOA
-	Apex   *OwnerData
-	Data   map[string]*OwnerData
+	// Snapshot is what a transfer is served from: Serial, SOA, Apex, Data and
+	// IxfrChain.
+	xfr.Snapshot
 	// signalSynth holds synthesized transport-signal RRsets for owner names
 	// that have no authoritative home on this server (Case A: an out-of-bailiwick
 	// identity nameserver whose own zone we do not host). Keyed by "_dns.<ns>".
@@ -35,7 +35,6 @@ type zoneSnapshot struct {
 	// only into an identity's home zone, where it signs (the maintainer's
 	// ruling on plan step S2, 2026-11-15). The TSYNC path still may.
 	signalSynth map[string]*core.RRset
-	IxfrChain   []Ixfr
 	// signed: every owner of this snapshot carries signatures of ours. Set by
 	// publishWorkingSetLocked before the snapshot is stored, and never changed:
 	// a reader that has the snapshot has this beside it, with no lock. False
@@ -329,30 +328,6 @@ type publishCadenceError struct{ msg string }
 
 func (e *publishCadenceError) Error() string { return e.msg }
 
-// cloneRRset returns a fresh RRset with copied RRs and RRSIGs. Whole-RRset
-// replace and append paths must use this when rs may alias published snapshot
-// memory (e.g. built from a GetOwner handle).
-func cloneRRset(rs core.RRset) core.RRset {
-	out := rs
-	if len(rs.RRs) > 0 {
-		out.RRs = make([]dns.RR, len(rs.RRs))
-		for i, rr := range rs.RRs {
-			out.RRs[i] = dns.Copy(rr)
-		}
-	} else {
-		out.RRs = nil
-	}
-	if len(rs.RRSIGs) > 0 {
-		out.RRSIGs = make([]dns.RR, len(rs.RRSIGs))
-		for i, rr := range rs.RRSIGs {
-			out.RRSIGs[i] = dns.Copy(rr)
-		}
-	} else {
-		out.RRSIGs = nil
-	}
-	return out
-}
-
 func cloneSignalSynth(m map[string]*core.RRset) map[string]*core.RRset {
 	if len(m) == 0 {
 		return nil
@@ -364,32 +339,6 @@ func cloneSignalSynth(m map[string]*core.RRset) map[string]*core.RRset {
 		}
 		cloned := cloneRRset(*v)
 		out[k] = &cloned
-	}
-	return out
-}
-
-// snapshotMapFromData builds the snapshot's owner map from a source store.
-//
-// IMMUTABILITY INVARIANT (copy-strategy-A, per the snapshot-correctness design):
-// each entry is a FRESH *OwnerData, but its RRtypes (*RRTypeStore) pointer is
-// SHARED with the source by design — deliberately, so large PQ signature bytes
-// are not re-copied on every publish. The immutability guarantee therefore rests
-// on the source store being FROZEN once snapshotted: callers must never mutate
-// `data` (zd.Data, or a discarded new_zd.Data) in place afterwards. Post-B3 all
-// writers stage into a fresh workingSet and publish; the CI grep gate forbids
-// direct RRtypes.Set/Data.Set on the live path. A future direct writer to a
-// snapshotted store would silently reintroduce the serial-tearing bug — keep
-// this invariant loud.
-func snapshotMapFromData(data *core.NameMap[OwnerData]) map[string]*OwnerData {
-	if data == nil || data.IsEmpty() {
-		return map[string]*OwnerData{}
-	}
-	out := make(map[string]*OwnerData, data.Count())
-	for _, name := range data.Keys() {
-		if od, ok := data.Get(name); ok {
-			odCopy := od
-			out[name] = &odCopy
-		}
 	}
 	return out
 }

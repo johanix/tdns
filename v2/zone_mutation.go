@@ -210,23 +210,6 @@ func ownerTypesChanged(a, b *OwnerData) []uint16 {
 	return changed
 }
 
-func rrsetEqual(a, b core.RRset) bool {
-	if len(a.RRs) != len(b.RRs) || len(a.RRSIGs) != len(b.RRSIGs) {
-		return false
-	}
-	for i := range a.RRs {
-		if a.RRs[i].String() != b.RRs[i].String() {
-			return false
-		}
-	}
-	for i := range a.RRSIGs {
-		if a.RRSIGs[i].String() != b.RRSIGs[i].String() {
-			return false
-		}
-	}
-	return true
-}
-
 func (zd *ZoneData) stagedOwner(name string) *OwnerData {
 	zd.ensureWorkingSet()
 	return zd.workingSet[core.CanonicalizeName(name)]
@@ -965,7 +948,7 @@ func (zd *ZoneData) notifyIfServableLocked(snap *zoneSnapshot) {
 		// tells the tracker to forget the zone's targets (and to resend to
 		// none). Only when it holds some, so a zone that never had a
 		// downstream costs nothing here.
-		if t := Conf.Internal.NotifyTracker; t != nil && t.tracksDownstreams(zd.ZoneName) {
+		if t := Conf.Internal.NotifyTracker; t != nil && t.TracksDownstreams(zd.ZoneName) {
 			t.Mark(NotifyRequest{ZoneName: zd.ZoneName, ZoneData: zd, RRtype: dns.TypeSOA, Downstream: true})
 		}
 		return

@@ -1,0 +1,192 @@
+package xfr
+
+import (
+	"context"
+	"net"
+	"testing"
+
+	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
+)
+
+const testZone = "example."
+
+func testRRs(t testing.TB, text ...string) []dns.RR {
+	t.Helper()
+	var out []dns.RR
+	for _, s := range text {
+		rr, err := dns.NewRR(s)
+		if err != nil {
+			t.Fatalf("%q: %v", s, err)
+		}
+		out = append(out, rr)
+	}
+	return out
+}
+
+func testSOA(serial uint32) string {
+	rr := &dns.SOA{Hdr: dns.RR_Header{Name: testZone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 300},
+		Ns: "ns.example.", Mbox: "host.example.", Serial: serial, Refresh: 3600, Retry: 600, Expire: 86400, Minttl: 300}
+	return rr.String()
+}
+
+func testData(t testing.TB, rrs []dns.RR) *core.NameMap[OwnerData] {
+	t.Helper()
+	z := &Zone{ZoneName: testZone, ZoneStore: MapZone, Data: core.NewNameMap[OwnerData]()}
+	seen := false
+	for _, rr := range rrs {
+		seen = z.SortFunc(rr, seen)
+	}
+	return z.Data
+}
+
+func testSnapshot(t testing.TB, serial uint32, text ...string) *Snapshot {
+	t.Helper()
+	data := SnapshotData(testData(t, testRRs(t, append([]string{testSOA(serial)}, text...)...)))
+	apex := data[testZone]
+	return &Snapshot{Serial: serial, SOA: SOAFromApex(serial, apex), Apex: apex, Data: data}
+}
+
+// The transfer out sends an RRset's records before its signatures, so a delta
+// that takes away the last of both must not lose the signatures to the first.
+func TestApplyIxfrRemovesSignedRRsetsInEitherOrder(t *testing.T) {
+	const (
+		ns      = "example. 60 IN NS ns.example."
+		a       = "www.example. 60 IN A 192.0.2.1"
+		sigA    = "www.example. 60 IN RRSIG A 13 2 60 20270101000000 20260101000000 1 example. AAAA"
+		txt     = `www.example. 60 IN TXT "stays"`
+		goneA   = "gone.example. 60 IN A 192.0.2.2"
+		goneSig = "gone.example. 60 IN RRSIG A 13 2 60 20270101000000 20260101000000 1 example. BBBB"
+		nsec    = "gone.example. 60 IN NSEC www.example. A RRSIG NSEC"
+		nsecSig = "gone.example. 60 IN RRSIG NSEC 13 2 60 20270101000000 20260101000000 1 example. CCCC"
+	)
+	base := testSnapshot(t, 7, ns, a, sigA, txt, goneA, goneSig, nsec, nsecSig)
+	for what, removed := range map[string][]string{
+		"records first":    {a, sigA, goneA, goneSig, nsec, nsecSig},
+		"signatures first": {sigA, a, goneSig, goneA, nsecSig, nsec},
+		"NSEC goes last":   {a, sigA, nsec, nsecSig, goneA, goneSig},
+		"NSEC before its signature, sets in order": {sigA, a, goneSig, goneA, nsec, nsecSig},
+	} {
+		t.Run(what, func(t *testing.T) {
+			stream := append([]string{testSOA(8), testSOA(7)}, removed...)
+			stream = append(stream, testSOA(8), testSOA(8))
+			delta, err := ApplyIxfr(testZone, base, testRRs(t, stream...), 7)
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if _, ok := delta.Data.Get("gone.example."); ok {
+				t.Error("gone.example. is still there")
+			}
+			www, ok := delta.Data.Get("www.example.")
+			if !ok {
+				t.Fatal("www.example. is gone")
+			}
+			if _, ok := www.RRtypes.Get(dns.TypeA); ok {
+				t.Error("the emptied A RRset is still there")
+			}
+			if _, ok := www.RRtypes.Get(dns.TypeTXT); !ok {
+				t.Error("the TXT RRset is gone")
+			}
+		})
+	}
+
+	// A delete that matches nothing is still refused, the RRset emptied or not.
+	other := "www.example. 60 IN RRSIG A 13 2 60 20270101000000 20260101000000 2 example. DDDD"
+	stream := testRRs(t, testSOA(8), testSOA(7), a, other, testSOA(8), testSOA(8))
+	if _, err := ApplyIxfr(testZone, base, stream, 7); err == nil {
+		t.Error("a delete of a signature we do not hold was applied")
+	}
+}
+
+// The new version's SOA TTL is the bookend's, as after an AXFR; the owner keeps
+// the spelling held.
+func TestApplyIxfrKeepsTheTransferredSOATTL(t *testing.T) {
+	base := testSnapshot(t, 7, "example. 60 IN NS ns.example.")
+	bookend := testRRs(t, testSOA(8))[0]
+	bookend.Header().Ttl = 600
+	bookend.Header().Name = "EXAMPLE."
+	stream := []dns.RR{bookend, testRRs(t, testSOA(7))[0], bookend, bookend}
+	delta, err := ApplyIxfr(testZone, base, stream, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apex, _ := delta.Data.Get(testZone)
+	soa := apex.RRtypes.GetOnlyRRSet(dns.TypeSOA).RRs[0].(*dns.SOA)
+	if soa.Serial != 8 || soa.Hdr.Ttl != 600 || soa.Hdr.Name != testZone {
+		t.Errorf("apex SOA %s %d serial %d, want %s 600 serial 8", soa.Hdr.Name, soa.Hdr.Ttl, soa.Serial, testZone)
+	}
+}
+
+// A serial that two retained versions had does not say which of them the client
+// holds.
+func TestDeltaStepsRefusesAnAmbiguousStart(t *testing.T) {
+	serials := []uint32{0, 1610612736, 3221225472, 0, 1}
+	soa := func(serial uint32) *dns.SOA { return testRRs(t, testSOA(serial))[0].(*dns.SOA) }
+	snap := &Snapshot{Serial: 1}
+	for i := 1; i < len(serials); i++ {
+		snap.IxfrChain = append(snap.IxfrChain, Ixfr{FromSerial: serials[i-1], ToSerial: serials[i],
+			FromSOA: soa(serials[i-1]), ToSOA: soa(serials[i])})
+	}
+	if steps, ok := DeltaSteps(snap, 0); ok {
+		t.Errorf("serial 0, held by two versions, got %d steps", len(steps))
+	}
+	if steps, ok := DeltaSteps(snap, 1610612736); !ok || len(steps) != 3 {
+		t.Errorf("a serial held once: %d steps, %v; want 3", len(steps), ok)
+	}
+}
+
+// tcpUpstream serves h over TCP, as a primary.
+func tcpUpstream(t *testing.T, h dns.HandlerFunc) PeerConf {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	srv := &dns.Server{Listener: l, Handler: h, NotifyStartedFunc: func() { close(started) }}
+	go func() { _ = srv.ActivateAndServe() }()
+	<-started
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return PeerConf{Addr: l.Addr().String(), Key: NOKEY}
+}
+
+// ixfrAnswer asks a primary that answers with msgs for the changes since serial.
+func ixfrAnswer(t *testing.T, serial uint32, msgs ...[]dns.RR) (IxfrOutcome, []dns.RR, error) {
+	t.Helper()
+	up := tcpUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		for _, rrs := range msgs {
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Answer = rrs
+			_ = w.WriteMsg(m)
+		}
+	})
+	return (&Zone{ZoneName: testZone}).IxfrIn(context.Background(), up, serial, Inbound{})
+}
+
+// Across a serial wrap the library stops after the first message: an opening SOA
+// alone is not "up to date" when its serial is newer.
+func TestIxfrInASingleNewerSOAIsNotUpToDate(t *testing.T) {
+	if outcome, _, err := ixfrAnswer(t, 4294967295, testRRs(t, testSOA(0))); err == nil {
+		t.Errorf("serial 0 after 4294967295: %s", outcome)
+	}
+	for _, serial := range []uint32{7, 6} {
+		if outcome, _, err := ixfrAnswer(t, 7, testRRs(t, testSOA(serial))); err != nil || outcome != IxfrUpToDate {
+			t.Errorf("serial %d when we hold 7: %s, %v; want up to date", serial, outcome, err)
+		}
+	}
+}
+
+// Across a serial wrap the library stops after the first message of a whole
+// zone, without an error: what came is not the zone.
+func TestIxfrInATruncatedFullZoneIsRefused(t *testing.T) {
+	soa := testRRs(t, testSOA(0))[0]
+	first := []dns.RR{soa, testRRs(t, "example. 60 IN NS ns.example.")[0]}
+	rest := []dns.RR{testRRs(t, "www.example. 60 IN A 192.0.2.1")[0], soa}
+	if outcome, rrs, err := ixfrAnswer(t, 4294967295, first, rest); err == nil {
+		t.Errorf("a truncated transfer was taken: %s, %d RRs", outcome, len(rrs))
+	}
+	if outcome, _, err := ixfrAnswer(t, 4294967295, append(append([]dns.RR(nil), first...), rest...)); err != nil || outcome != IxfrFullZone {
+		t.Errorf("a whole zone in one message: %s, %v", outcome, err)
+	}
+}
