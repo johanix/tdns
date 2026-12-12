@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,9 +20,15 @@ import (
 const (
 	zone    = "example."
 	keyName = "xfr-test."
+	secret  = "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0"
 )
 
-var keys = xfr.Keys{keyName: {Algorithm: dns.HmacSHA256, Secret: "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0"}}
+var (
+	testKey = xfr.Key{Algorithm: dns.HmacSHA256, Secret: secret}
+	keys    = new(xfr.Keys) // holds keyName
+)
+
+func init() { keys.Set(keyName, testKey) }
 
 // sockets is one address listening on both UDP and TCP.
 type sockets struct {
@@ -148,10 +155,12 @@ func axfrRecords(addr, secret string) int {
 	return n
 }
 
-// A Server given no Tsig must not take a signature on trust.
+// A Server given no Tsig, and a Security that is not *Keys, must not take a
+// signature on trust.
 func TestServerWithoutTsigRejectsSignedRequests(t *testing.T) {
 	sock := listen(t)
-	s := xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)})
+	own := struct{ xfr.Security }{keys}
+	s := xfr.NewServer(xfr.ServerConfig{Security: own, Logger: log.New(io.Discard, "", 0)})
 	z, err := s.AddZone(xfr.ZoneConfig{Name: zone, Downstreams: []xfr.AclEntry{{Prefix: "127.0.0.1/32", Key: keyName}}})
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +169,7 @@ func TestServerWithoutTsigRejectsSignedRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	serve(t, sock, s, nil)
-	if n := axfrRecords(sock.addr, keys[keyName].Secret); n != 0 {
+	if n := axfrRecords(sock.addr, secret); n != 0 {
 		t.Errorf("a signed AXFR got %d records", n)
 	}
 
@@ -175,7 +184,7 @@ func TestPrimaryAndSecondary(t *testing.T) {
 	acl := []xfr.AclEntry{{Prefix: "127.0.0.1/32", Key: keyName}}
 	store := xfr.FileSerials{Dir: t.TempDir()}
 
-	primary := xfr.NewServer(xfr.ServerConfig{Security: keys, Tsig: keys.Provider(), Serials: store, Logger: quiet})
+	primary := xfr.NewServer(xfr.ServerConfig{Security: keys, Serials: store, Logger: quiet})
 	pz, err := primary.AddZone(xfr.ZoneConfig{
 		Name:        zone,
 		Notify:      []xfr.PeerConf{{Addr: secondarySock.addr, Key: keyName}},
@@ -186,7 +195,7 @@ func TestPrimaryAndSecondary(t *testing.T) {
 	}
 
 	updates := make(chan update, 4)
-	secondary := xfr.NewServer(xfr.ServerConfig{Security: keys, Tsig: keys.Provider(), Logger: quiet})
+	secondary := xfr.NewServer(xfr.ServerConfig{Security: keys, Logger: quiet})
 	sz, err := secondary.AddZone(xfr.ZoneConfig{
 		Name:        zone,
 		Upstreams:   []xfr.PeerConf{{Addr: primarySock.addr, Key: keyName}},
@@ -410,7 +419,7 @@ func TestAddAndRemoveWhileRunning(t *testing.T) {
 			t.Errorf("NOTIFY state left after removal: %+v", s)
 		}
 	}
-	if n := axfrRecords(primarySock.addr, keys[keyName].Secret); n != 0 {
+	if n := axfrRecords(primarySock.addr, secret); n != 0 {
 		t.Errorf("an AXFR of the removed zone got %d records", n)
 	}
 	// The saved serial stays: the zone added again moves on from it. Nobody to
@@ -523,5 +532,68 @@ func TestRemoveZoneAbandonsATransfer(t *testing.T) {
 				t.Errorf("%d AXFR requests, want 1", n)
 			}
 		})
+	}
+}
+
+// Servers running with no keys take them later, and a zone added then can use
+// them.
+func TestKeySetWhileRunning(t *testing.T) {
+	quiet := log.New(io.Discard, "", 0)
+	primarySock := listen(t)
+	primaryKeys, secondaryKeys := new(xfr.Keys), new(xfr.Keys)
+	primary := xfr.NewServer(xfr.ServerConfig{Security: primaryKeys, Logger: quiet})
+	secondary := xfr.NewServer(xfr.ServerConfig{Security: secondaryKeys, Logger: quiet})
+	serve(t, primarySock, primary, nil)
+	run(t, primary)
+	run(t, secondary)
+
+	primaryZone := xfr.ZoneConfig{Name: zone, Downstreams: []xfr.AclEntry{{Prefix: "127.0.0.1/32", Key: keyName}}}
+	if _, err := primary.AddZone(primaryZone); err == nil {
+		t.Fatal("a zone naming a key not yet set was added")
+	}
+	primaryKeys.Set(keyName, testKey)
+	secondaryKeys.Set(keyName, testKey)
+	pz, err := primary.AddZone(primaryZone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pz.Publish(rrs(t, "example. 3600 IN SOA ns.example. host.example. 100 3600 600 86400 300")); err != nil {
+		t.Fatal(err)
+	}
+	updates := make(chan update, 1)
+	if _, err := secondary.AddZone(xfr.ZoneConfig{
+		Name:      zone,
+		Upstreams: []xfr.PeerConf{{Addr: primarySock.addr, Key: keyName}},
+		OnUpdate:  func(s *xfr.Snapshot, incremental bool) { updates <- update{s, incremental} },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, updates, "the copy signed with the new key")
+
+	primaryKeys.Delete(keyName)
+	if n := axfrRecords(primarySock.addr, secret); n != 0 {
+		t.Errorf("an AXFR signed with a deleted key got %d records", n)
+	}
+}
+
+func TestAddZoneChecksKeyNames(t *testing.T) {
+	s := xfr.NewServer(xfr.ServerConfig{Security: keys, Logger: log.New(io.Discard, "", 0)})
+	peer := []xfr.PeerConf{{Addr: "192.0.2.1", Key: "mistyped."}}
+	acl := []xfr.AclEntry{{Prefix: "192.0.2.1/32", Key: "mistyped."}}
+	for what, conf := range map[string]xfr.ZoneConfig{
+		"upstream":     {Name: zone, Upstreams: peer},
+		"notify":       {Name: zone, Notify: peer},
+		"allow-notify": {Name: zone, AllowNotify: acl},
+		"downstream":   {Name: zone, Downstreams: acl},
+	} {
+		if _, err := s.AddZone(conf); err == nil || !strings.Contains(err.Error(), "mistyped.") {
+			t.Errorf("%s: %v, want an error naming the key", what, err)
+		}
+	}
+	// NOKEY and BLOCKED are not the names of keys.
+	if _, err := s.AddZone(xfr.ZoneConfig{Name: zone, Downstreams: []xfr.AclEntry{
+		{Prefix: "192.0.2.1/32", Key: xfr.NOKEY}, {Prefix: "192.0.2.2/32", Key: xfr.BLOCKED},
+	}}); err != nil {
+		t.Error(err)
 	}
 }

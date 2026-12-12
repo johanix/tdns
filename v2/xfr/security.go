@@ -12,21 +12,24 @@ import (
 	"fmt"
 	"hash"
 	"net/netip"
+	"sync"
 	"time"
 
+	core "github.com/johanix/tdns/v2/core"
 	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
 // Security supplies what a connection to a peer needs: TLS settings and TSIG.
-// tdns.Config implements it from the server's configuration; Keys is the plain
+// tdns.Config implements it from the server's configuration; *Keys is the plain
 // implementation for a program that holds its own secrets.
 type Security interface {
 	// ClientTLSConfigForPeer returns the TLS settings for a connection to
 	// peer. nil means plain TCP or UDP.
 	ClientTLSConfigForPeer(peer PeerConf) (*tls.Config, error)
 	// TsigForPeer returns what signs a message under keyName and the key's
-	// algorithm. A nil provider means: send unsigned (NOKEY or "").
+	// algorithm. A nil provider with no error means: send unsigned (NOKEY or
+	// ""). A name it has no key for is an error.
 	TsigForPeer(keyName string) (dns.TsigProvider, string, error)
 }
 
@@ -47,30 +50,53 @@ type Key struct {
 	Secret    string // base64
 }
 
-// Keys is a Security over a fixed set of TSIG secrets, by key name. It does not
-// do XoT: a peer configured for DoT is an error.
-type Keys map[string]Key
-
-func (k Keys) lookup(name string) (string, string, bool) {
-	for n, key := range k {
-		if dns.CanonicalName(n) == dns.CanonicalName(name) {
-			return key.Algorithm, key.Secret, true
-		}
-	}
-	return "", "", false
+// Keys is a Security over TSIG secrets held in memory, by key name. The zero
+// value holds none and is ready to use, and keys may be set and deleted while a
+// Server uses them. It does not do XoT: a peer configured for DoT is an error.
+type Keys struct {
+	mu     sync.RWMutex
+	byName map[string]Key // by keyID
 }
 
-// Provider verifies and signs with these keys. Give it to dns.Server.TsigProvider.
-func (k Keys) Provider() dns.TsigProvider { return HmacProvider{Lookup: k.lookup} }
+// keyID is the form a key name is stored under: fully qualified, case folded.
+func keyID(name string) string { return core.CanonicalizeName(dns.Fqdn(name)) }
 
-func (k Keys) ClientTLSConfigForPeer(peer PeerConf) (*tls.Config, error) {
+// Set adds a key, or replaces the one of that name.
+func (k *Keys) Set(name string, key Key) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.byName == nil {
+		k.byName = map[string]Key{}
+	}
+	k.byName[keyID(name)] = key
+}
+
+// Delete removes a key. Zones that name it still do: nothing more is signed with
+// it, and what a peer signs with it is rejected.
+func (k *Keys) Delete(name string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.byName, keyID(name))
+}
+
+func (k *Keys) lookup(name string) (string, string, bool) {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	key, ok := k.byName[keyID(name)]
+	return key.Algorithm, key.Secret, ok
+}
+
+// Provider verifies and signs with the keys k holds at the time.
+func (k *Keys) Provider() dns.TsigProvider { return HmacProvider{Lookup: k.lookup} }
+
+func (k *Keys) ClientTLSConfigForPeer(peer PeerConf) (*tls.Config, error) {
 	if PeerUsesDoT(peer) {
 		return nil, fmt.Errorf("xfr: peer %s: transport dot needs a Security that provides TLS settings", peer.Addr)
 	}
 	return nil, nil
 }
 
-func (k Keys) TsigForPeer(keyName string) (dns.TsigProvider, string, error) {
+func (k *Keys) TsigForPeer(keyName string) (dns.TsigProvider, string, error) {
 	if keyName == "" || keyName == NOKEY {
 		return nil, "", nil
 	}

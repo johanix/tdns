@@ -244,7 +244,7 @@ func TestNotifyDispatchIsBounded(t *testing.T) {
 	zd := &fakeZone{ZoneName: "example.test."}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	n := &notifier{ctx: ctx, sec: Keys{}, tracker: NewNotifyTracker(), results: make(chan notifyResult, notifyMaxInFlight)}
+	n := &notifier{ctx: ctx, sec: &Keys{}, tracker: NewNotifyTracker(), results: make(chan notifyResult, notifyMaxInFlight)}
 
 	const burst = notifyMaxInFlight + 24
 	for i := 0; i < burst; i++ {
@@ -279,7 +279,7 @@ func TestNotifyLastDownstreamRemovedRetiresTheTargets(t *testing.T) {
 	key := soaKey("a.example.", "192.0.2.1:53")
 	tr.begin(key, zd, true)
 	tr.done(key, NotifyAttempt{Err: errNoAnswer}, 5, time.Minute, time.Now())
-	n := &notifier{ctx: context.Background(), sec: Keys{}, tracker: tr, results: make(chan notifyResult, 1)}
+	n := &notifier{ctx: context.Background(), sec: &Keys{}, tracker: tr, results: make(chan notifyResult, 1)}
 	n.handle(NotifyRequest{ZoneName: zd.ZoneName, ZoneData: zd, RRtype: dns.TypeSOA}, true)
 	if st := tr.Status("a.example."); len(st) != 0 {
 		t.Errorf("after the last downstream was removed: %+v", st)
@@ -321,7 +321,7 @@ func TestNotifyQueuedJobForARetiredTargetIsDropped(t *testing.T) {
 	key := soaKey("a.example.", "192.0.2.2:53")
 	tr.begin(key, zd, true)
 	tr.retire("a.example.", dns.TypeSOA, nil)
-	n := &notifier{ctx: context.Background(), sec: Keys{}, tracker: tr, results: make(chan notifyResult, 1)}
+	n := &notifier{ctx: context.Background(), sec: &Keys{}, tracker: tr, results: make(chan notifyResult, 1)}
 	if !n.dropStale(notifyJob{zd: zd, rrtype: dns.TypeSOA, target: key.target}) {
 		t.Fatal("a queued job for a retired target was not dropped")
 	}
@@ -338,7 +338,7 @@ func TestNotifyJobForAGoneCallerIsDropped(t *testing.T) {
 	zd := &fakeZone{ZoneName: "a.example."}
 	resp := make(chan NotifyResponse, 1)
 	b := &notifyBatch{req: NotifyRequest{ZoneName: zd.ZoneName, ZoneData: zd, RRtype: dns.TypeCDS, Targets: []string{"192.0.2.1:53"}, Response: resp, Ctx: ctx}, left: 1}
-	n := &notifier{ctx: context.Background(), sec: Keys{}, tracker: NewNotifyTracker(), results: make(chan notifyResult, 1)}
+	n := &notifier{ctx: context.Background(), sec: &Keys{}, tracker: NewNotifyTracker(), results: make(chan notifyResult, 1)}
 	n.launch(notifyJob{zd: zd, rrtype: dns.TypeCDS, target: "192.0.2.1:53", batch: b})
 	if n.running != 0 {
 		t.Errorf("a job for a gone caller was sent")

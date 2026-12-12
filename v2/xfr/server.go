@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,9 +20,11 @@ import (
 
 // ServerConfig is what a Server gets from the program around it.
 type ServerConfig struct {
-	Security Security // TLS and TSIG for the connections the Server opens
-	// Tsig verifies signed requests and signs the replies (Keys.Provider). nil:
-	// every signed request is rejected.
+	// Security gives TLS and TSIG for the connections the Server opens, and
+	// holds the key names zones may use; *Keys will do. nil: no keys.
+	Security Security
+	// Tsig verifies signed requests and signs the replies. nil: with the keys of
+	// Security when that is a *Keys; otherwise every signed request is rejected.
 	Tsig    dns.TsigProvider
 	Serials SerialStore // where outbound serials are saved; nil: they are not
 	Certs   CertCheck   // for the tls-* downstream-auth mechanisms; nil fails closed
@@ -92,10 +95,14 @@ func NewServer(cfg ServerConfig) *Server {
 		cfg.Logger = log.Default()
 	}
 	if cfg.Security == nil {
-		cfg.Security = Keys{}
+		cfg.Security = &Keys{}
 	}
 	if cfg.Tsig == nil {
-		cfg.Tsig = Keys{}.Provider()
+		keys, ok := cfg.Security.(*Keys)
+		if !ok {
+			keys = &Keys{} // none: every signed request is rejected
+		}
+		cfg.Tsig = keys.Provider()
 	}
 	return &Server{cfg: cfg, tracker: NewNotifyTracker(), zones: map[string]*Served{}}
 }
@@ -103,12 +110,13 @@ func NewServer(cfg ServerConfig) *Server {
 // AddZone adds a zone, before Run or while it runs. A secondary added while Run
 // runs is pulled at once. A zone's configuration cannot be changed: remove it and
 // add it again, which transfers a secondary anew and loses a primary's history
-// for IXFR.
+// for IXFR. The TSIG keys it names must be ones Security has already.
 func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 	name := core.CanonicalizeName(dns.Fqdn(conf.Name))
 	if _, ok := dns.IsDomainName(name); !ok || conf.Name == "" {
 		return nil, fmt.Errorf("xfr: bad zone name %q", conf.Name)
 	}
+	var keyNames []string
 	for _, acl := range [][]AclEntry{conf.AllowNotify, conf.Downstreams} {
 		for _, e := range acl {
 			if err := ValidateIPSpec(e.Prefix); err != nil {
@@ -118,6 +126,17 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 			if e.Key == "" {
 				return nil, fmt.Errorf("xfr: zone %s: ACL entry %s has no key; write NOKEY to accept unsigned", name, e.Prefix)
 			}
+			if e.Key != BLOCKED {
+				keyNames = append(keyNames, e.Key)
+			}
+		}
+	}
+	for _, p := range slices.Concat(conf.Upstreams, conf.Notify) {
+		keyNames = append(keyNames, p.Key)
+	}
+	for _, key := range keyNames {
+		if _, _, err := s.cfg.Security.TsigForPeer(key); err != nil {
+			return nil, fmt.Errorf("xfr: zone %s: %w", name, err)
 		}
 	}
 	withPort := func(peers []PeerConf, port func(PeerConf) string) []PeerConf {
