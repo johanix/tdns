@@ -252,7 +252,7 @@ func (zd *Zone) SortFunc(rr dns.RR, firstSoaSeen bool) bool {
 	// unreachable afterwards by any spelling. dns.IsSubDomain folds case as DNS
 	// requires and is true for the apex itself.
 	if !dns.IsSubDomain(zd.ZoneName, rr.Header().Name) {
-		zd.Logger.Printf("*** SortFunc: zone %s: RR %s is not in zone. Ignored.", zd.ZoneName, rr.String())
+		loggerOr(zd.Logger).Printf("*** SortFunc: zone %s: RR %s is not in zone. Ignored.", zd.ZoneName, rr.String())
 		return firstSoaSeen
 	}
 

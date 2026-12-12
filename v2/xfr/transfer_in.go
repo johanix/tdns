@@ -110,7 +110,7 @@ func (zd *Zone) DrainTransferEnvelopes(ctx context.Context, answerChan <-chan *d
 				return count, nil // channel closed: the transfer finished normally
 			}
 			if envelope.Error != nil {
-				zd.Logger.Printf("ZoneTransfer: zone %s error: %v", zd.ZoneName, envelope.Error)
+				loggerOr(zd.Logger).Printf("ZoneTransfer: zone %s error: %v", zd.ZoneName, envelope.Error)
 				return count, ClarifyError(zd.ZoneName, upstream, envelope.Error)
 			}
 			for _, rr := range envelope.RR {
@@ -159,6 +159,9 @@ func DrainRemainder(ch <-chan *dns.Envelope, grace time.Duration) bool {
 func (zd *Zone) OpenTransferStream(ctx context.Context, up PeerConf, msg *dns.Msg, in Inbound) (<-chan *dns.Envelope, *dns.Transfer, error) {
 	upstream := up.Addr
 	transfer := new(dns.Transfer)
+	if in.Security == nil {
+		in.Security = &Keys{} // no keys and no TLS
+	}
 	// XoT: a DoT peer gets a verifying TLS config (pin/dane/pkix) and the
 	// fork's Transfer.In dials tcp-tls with it. nil => plain TCP (Do53).
 	tlsCfg, terr := in.Security.ClientTLSConfigForPeer(up)
@@ -210,7 +213,7 @@ func (zd *Zone) OpenTransferStream(ctx context.Context, up PeerConf, msg *dns.Ms
 
 	answerChan, err := transfer.In(msg, upstream)
 	if err != nil {
-		zd.Logger.Printf("Error from transfer.In: %v\n", err)
+		loggerOr(zd.Logger).Printf("Error from transfer.In: %v\n", err)
 		return nil, nil, ClarifyError(zd.ZoneName, upstream, err)
 	}
 	return answerChan, transfer, nil
@@ -230,12 +233,19 @@ func (zd *Zone) AxfrIn(ctx context.Context, up PeerConf, in Inbound) (uint32, er
 		return 0, fmt.Errorf("AxfrIn %s: upstream not set", zd.ZoneName)
 	}
 
+	// A Zone that says nothing keeps what it receives.
+	if zd.ZoneStore == 0 {
+		zd.ZoneStore = MapZone
+	}
+	if zd.ZoneStore != MapZone {
+		return 0, fmt.Errorf("AxfrIn %s: a %s keeps no records to receive into; use MapZone",
+			zd.ZoneName, ZoneStoreToString[zd.ZoneStore])
+	}
+
 	msg := new(dns.Msg)
 	msg.SetAxfr(zd.ZoneName)
 
-	if zd.ZoneStore == MapZone {
-		zd.Data = core.NewNameMap[OwnerData]()
-	}
+	zd.Data = core.NewNameMap[OwnerData]()
 	lgDns.Info("ZoneTransferIn", "zone", zd.ZoneName, "store", ZoneStoreToString[zd.ZoneStore], "transport", TransportLabel(up))
 
 	answerChan, transfer, err := zd.OpenTransferStream(ctx, up, msg, in)
@@ -270,7 +280,7 @@ func (zd *Zone) AxfrIn(ctx context.Context, up PeerConf, in Inbound) (uint32, er
 	zd.CurrentSerial = soa.Serial
 	zd.IncomingSerial = soa.Serial
 
-	zd.Logger.Printf("*** Zone %s transferred from upstream %s. No errors.", zd.ZoneName, upstream)
+	loggerOr(zd.Logger).Printf("*** Zone %s transferred from upstream %s. No errors.", zd.ZoneName, upstream)
 
 	return soa.Serial, nil
 }

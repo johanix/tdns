@@ -275,6 +275,10 @@ func TestPrimaryAndSecondary(t *testing.T) {
 	if s := sz.Snapshot(); s == nil || s.Serial != second {
 		t.Error("the secondary is not serving the new version")
 	}
+	// Nobody may transfer from the secondary, so it keeps no IXFR history.
+	if n := len(u.snap.IxfrChain); n != 0 {
+		t.Errorf("the secondary kept %d links of IXFR history", n)
+	}
 
 	// The saved serial survives a restart of the primary.
 	if last, ok, err := store.Load(zone); err != nil || !ok || last != second {
@@ -595,5 +599,38 @@ func TestAddZoneChecksKeyNames(t *testing.T) {
 		{Prefix: "192.0.2.1/32", Key: xfr.NOKEY}, {Prefix: "192.0.2.2/32", Key: xfr.BLOCKED},
 	}}); err != nil {
 		t.Error(err)
+	}
+}
+
+// The one-shot AxfrIn needs neither a Logger, a ZoneStore nor a Security, and
+// what it cannot do is an error.
+func TestAxfrInOnABareZone(t *testing.T) {
+	sock := listen(t)
+	s := xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)})
+	z, err := s.AddZone(xfr.ZoneConfig{Name: zone, Downstreams: []xfr.AclEntry{{Prefix: "127.0.0.1/32", Key: xfr.NOKEY}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := z.Publish(rrs(t, "example. 3600 IN SOA ns.example. host.example. 100 3600 600 86400 300")); err != nil {
+		t.Fatal(err)
+	}
+	serve(t, sock, s, nil)
+
+	ctx := context.Background()
+	up := xfr.PeerConf{Addr: sock.addr}
+	if serial, err := (&xfr.Zone{ZoneName: zone}).AxfrIn(ctx, up, xfr.Inbound{}); err != nil || serial != 100 {
+		t.Errorf("a bare Zone: serial %d, %v", serial, err)
+	}
+	for what, c := range map[string]struct {
+		zone xfr.Zone
+		up   xfr.PeerConf
+	}{
+		"a store that keeps no records": {xfr.Zone{ZoneName: zone, ZoneStore: xfr.XfrZone}, up},
+		"a refused transfer":            {xfr.Zone{ZoneName: "other."}, up},
+		"nothing listening":             {xfr.Zone{ZoneName: zone}, xfr.PeerConf{Addr: "127.0.0.1:1"}},
+	} {
+		if _, err := c.zone.AxfrIn(ctx, c.up, xfr.Inbound{}); err == nil {
+			t.Errorf("%s: no error", what)
+		}
 	}
 }

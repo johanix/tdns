@@ -23,7 +23,7 @@ func Refuse(w dns.ResponseWriter, r *dns.Msg, zoneName string, logger *log.Logge
 	m.SetRcode(r, dns.RcodeRefused)
 	SignResponseLikeRequest(w, r, m)
 	if err := w.WriteMsg(m); err != nil {
-		logger.Printf("ZoneTransferOut: %s: WriteMsg on REFUSED failed: %v", dns.Fqdn(zoneName), err)
+		loggerOr(logger).Printf("ZoneTransferOut: %s: WriteMsg on REFUSED failed: %v", dns.Fqdn(zoneName), err)
 		return 0, err
 	}
 	return 0, nil
@@ -43,6 +43,7 @@ type Outbound struct {
 // zone otherwise. It does not authorize: that is AuthorizeTransfer's job.
 func SendZone(w dns.ResponseWriter, r *dns.Msg, out Outbound) (int, error) {
 	zone := dns.Fqdn(out.ZoneName)
+	out.Logger = loggerOr(out.Logger)
 	snap := out.Snapshot
 	apex := snap.Owner(out.ZoneName)
 	if apex == nil || apex.RRtypes == nil {

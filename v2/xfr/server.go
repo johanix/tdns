@@ -44,7 +44,8 @@ type ZoneConfig struct {
 	Sources        []string // addresses to send from, one per family
 
 	// IxfrChainMaxBytes bounds the history kept for outbound IXFR: 0 is
-	// DefaultIxfrChainMaxBytes, negative keeps none.
+	// DefaultIxfrChainMaxBytes, negative keeps none. A zone with no Downstreams
+	// keeps none whatever this says: building it costs seconds on a large zone.
 	IxfrChainMaxBytes int
 	// OnUpdate is called with each new version of a secondary zone.
 	// incremental: it was built from an IXFR delta.
@@ -280,7 +281,10 @@ func (z *Served) install(data *core.NameMap[OwnerData], serial uint32) *Snapshot
 	apex := byName[z.ZoneName]
 	next := &Snapshot{Serial: serial, SOA: SOAFromApex(serial, apex), Apex: apex, Data: byName}
 	budget := z.conf.IxfrChainMaxBytes
-	if budget == 0 {
+	switch {
+	case len(z.Downstreams) == 0:
+		budget = -1 // nobody may transfer the zone
+	case budget == 0:
 		budget = DefaultIxfrChainMaxBytes
 	}
 	var chain []Ixfr

@@ -7,6 +7,8 @@
 // tdns/v2 does not use them.
 package xfr
 
+import "log"
+
 import "log/slog"
 
 var (
@@ -20,4 +22,13 @@ var (
 // Call it before using the package.
 func SetLoggers(general, dnsLog, config *slog.Logger) {
 	lg, lgDns, lgConfig = general, dnsLog, config
+}
+
+// loggerOr is l, or the standard logger when l is nil: who calls the one-shot
+// functions need not set one.
+func loggerOr(l *log.Logger) *log.Logger {
+	if l == nil {
+		return log.Default()
+	}
+	return l
 }
