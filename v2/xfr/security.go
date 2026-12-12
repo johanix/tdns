@@ -36,6 +36,9 @@ type Security interface {
 // SignForPeer stamps msg with keyName's TSIG and returns the provider the
 // exchange must use. NOKEY or "" leaves msg unsigned and returns nil.
 func SignForPeer(msg *dns.Msg, keyName string, sec Security) (dns.TsigProvider, error) {
+	if sec == nil {
+		sec = &Keys{} // no keys: only an unsigned message goes through
+	}
 	provider, algorithm, err := sec.TsigForPeer(keyName)
 	if err != nil || provider == nil {
 		return nil, err
@@ -61,14 +64,21 @@ type Keys struct {
 // keyID is the form a key name is stored under: fully qualified, case folded.
 func keyID(name string) string { return core.CanonicalizeName(dns.Fqdn(name)) }
 
-// Set adds a key, or replaces the one of that name.
-func (k *Keys) Set(name string, key Key) {
+// Set adds a key, or replaces the one of that name. A key that cannot sign (no
+// secret, not base64, an algorithm not supported) is an error, and changes
+// nothing.
+func (k *Keys) Set(name string, key Key) error {
+	it := HmacProvider{Lookup: func(string) (string, string, bool) { return key.Algorithm, key.Secret, true }}
+	if _, err := it.hmac(&dns.TSIG{Algorithm: key.Algorithm}); err != nil {
+		return fmt.Errorf("xfr: TSIG key %q: %w", name, err)
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.byName == nil {
 		k.byName = map[string]Key{}
 	}
 	k.byName[keyID(name)] = key
+	return nil
 }
 
 // Delete removes a key. Zones that name it still do: nothing more is signed with
@@ -129,6 +139,10 @@ func (p HmacProvider) hmac(t *dns.TSIG) (hash.Hash, error) {
 	rawsecret, err := base64.StdEncoding.DecodeString(secret)
 	if err != nil {
 		return nil, err
+	}
+	// An HMAC over an empty key proves nothing about who made it.
+	if len(rawsecret) == 0 {
+		return nil, dns.ErrSecret
 	}
 	switch dns.CanonicalName(algorithm) {
 	case dns.HmacSHA1:

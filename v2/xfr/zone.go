@@ -335,11 +335,16 @@ func (zd *Zone) TransferredApexSOA(upstream string) (*dns.SOA, error) {
 	return soa, nil
 }
 
-// NotifyKeyFor returns the TSIG key name to sign an outbound NOTIFY to target,
-// found by matching target's IP against the zone's notify peers (IP-only — the
-// configured and actual ports may differ). NOKEY when no peer matches (e.g. a
-// parent NOTIFY for CSYNC/CDS, which has no notify: entry).
+// NotifyKeyFor returns the TSIG key name to sign an outbound NOTIFY to target:
+// that of the notify peer configured with this address, else of one with
+// target's IP (the configured and actual ports may differ). NOKEY when no peer
+// matches (e.g. a parent NOTIFY for CSYNC/CDS, which has no notify: entry).
 func (zd *Zone) NotifyKeyFor(target string) string {
+	for _, p := range zd.Notify {
+		if p.Addr == target { // the only way to find a peer configured by name
+			return p.Key
+		}
+	}
 	tip, ok := PeerIP(target)
 	if !ok {
 		return NOKEY

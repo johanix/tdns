@@ -54,3 +54,31 @@ func TestKeysChangeWhileInUse(t *testing.T) {
 	}
 	<-done
 }
+
+// An empty secret would let a key name stand for no secret at all. What cannot
+// sign does not replace a key that can.
+func TestUnusableTsigSecretsAreRefused(t *testing.T) {
+	good := Key{Algorithm: dns.HmacSHA256, Secret: "MTIzNDU2Nzg5MDEyMzQ1Ng=="}
+	var keys Keys
+	if err := keys.Set("k.", good); err != nil {
+		t.Fatal(err)
+	}
+	for what, bad := range map[string]Key{
+		"no secret":            {Algorithm: dns.HmacSHA256},
+		"an empty secret":      {Algorithm: dns.HmacSHA256, Secret: "\n"},
+		"not base64":           {Algorithm: dns.HmacSHA256, Secret: "!!"},
+		"an unknown algorithm": {Algorithm: "hmac-none.", Secret: good.Secret},
+	} {
+		if err := keys.Set("k.", bad); err == nil {
+			t.Errorf("%s: Set took it", what)
+		}
+		if algorithm, secret, _ := keys.lookup("k."); algorithm != good.Algorithm || secret != good.Secret {
+			t.Errorf("%s: replaced the key", what)
+			keys.Set("k.", good)
+		}
+		p := HmacProvider{Lookup: func(string) (string, string, bool) { return bad.Algorithm, bad.Secret, true }}
+		if _, err := p.Generate([]byte("message"), &dns.TSIG{Algorithm: bad.Algorithm}); err == nil {
+			t.Errorf("%s: signed with it", what)
+		}
+	}
+}
