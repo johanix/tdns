@@ -218,7 +218,7 @@ func TestPrimaryAndSecondary(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done; <-done })
 
 	// The secondary's first look finds nothing published; from then on only a
-	// NOTIFY would make it look again within the minute.
+	// NOTIFY would make it look again soon.
 	for deadline := time.Now().Add(5 * time.Second); atPrimary.soa.Load() == 0; {
 		if time.Now().After(deadline) {
 			t.Fatal("the secondary never asked for the SOA")
@@ -513,7 +513,7 @@ func TestRemoveZoneAbandonsATransfer(t *testing.T) {
 			serve(t, sock, xfr.NewServer(xfr.ServerConfig{Logger: quiet}), func(dns.Handler) dns.Handler { return upstream })
 			t.Cleanup(func() { close(release) }) // runs before the shutdowns, which wait for the handler
 
-			s := xfr.NewServer(xfr.ServerConfig{Logger: quiet})
+			s := xfr.NewServer(xfr.ServerConfig{Logger: quiet, Timing: xfr.Timing{MinRefresh: 1}})
 			run(t, s)
 			if _, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: sock.addr}}}); err != nil {
 				t.Fatal(err)
@@ -638,8 +638,9 @@ func TestAxfrInOnABareZone(t *testing.T) {
 // A secondary says why it has no copy, that it has one, that the copy expired and
 // that it is back.
 func TestZoneStatusAndExpiry(t *testing.T) {
-	// RETRY is past EXPIRE: the expiry is reported without waiting for a round.
-	const soa = "example. 3600 IN SOA ns.example. host.example. 100 1 10 3 300"
+	// EXPIRE falls between two retries: it is reported without waiting for the
+	// next one.
+	const soa = "example. 3600 IN SOA ns.example. host.example. 100 1 4 7 300"
 	quiet := log.New(io.Discard, "", 0)
 	sock := listen(t)
 	primary := xfr.NewServer(xfr.ServerConfig{Logger: quiet})
@@ -647,7 +648,7 @@ func TestZoneStatusAndExpiry(t *testing.T) {
 	serve(t, sock, primary, nil)
 
 	events := make(chan xfr.ZoneStatus, 16)
-	secondary := xfr.NewServer(xfr.ServerConfig{Logger: quiet})
+	secondary := xfr.NewServer(xfr.ServerConfig{Logger: quiet, Timing: xfr.Timing{MinRefresh: 1}})
 	z, err := secondary.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: sock.addr}},
 		OnStatus: func(st xfr.ZoneStatus) { events <- st }})
 	if err != nil {
@@ -698,7 +699,7 @@ func TestZoneStatusAndExpiry(t *testing.T) {
 	publish()
 	wake()
 	loaded := next("loaded", xfr.ZoneCurrent, "")
-	if loaded.Serial != 100 || loaded.Expires.Sub(loaded.Confirmed) != 3*time.Second || !loaded.Next.After(loaded.Checked) {
+	if loaded.Serial != 100 || loaded.Expires.Sub(loaded.Confirmed) != 7*time.Second || !loaded.Next.After(loaded.Checked) {
 		t.Errorf("loaded: %+v", loaded)
 	}
 
@@ -722,4 +723,55 @@ func TestZoneStatusAndExpiry(t *testing.T) {
 		t.Errorf("an event with nothing changed: %+v", st)
 	case <-time.After(2500 * time.Millisecond):
 	}
+}
+
+// A transfer that does not end is cut off at TransferTimeout, and a zone never
+// loaded is tried again after FirstRetry.
+func TestTransferDeadlineAndFirstRetry(t *testing.T) {
+	soa := rrs(t, "example. 3600 IN SOA ns.example. host.example. 100 3600 600 86400 300")[0]
+	stalled, release := make(chan struct{}, 8), make(chan struct{})
+	upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Answer = []dns.RR{soa}
+		_ = w.WriteMsg(m)
+		if r.Question[0].Qtype == dns.TypeAXFR { // a start, and no end
+			stalled <- struct{}{}
+			<-release
+		}
+	})
+	quiet := log.New(io.Discard, "", 0)
+	sock := listen(t)
+	serve(t, sock, xfr.NewServer(xfr.ServerConfig{Logger: quiet}), func(dns.Handler) dns.Handler { return upstream })
+	t.Cleanup(func() { close(release) }) // runs before the shutdowns, which wait for the handler
+
+	s := xfr.NewServer(xfr.ServerConfig{Logger: quiet,
+		Timing: xfr.Timing{TransferTimeout: 300 * time.Millisecond, FirstRetry: time.Second}})
+	failed := make(chan xfr.ZoneStatus, 8)
+	run(t, s)
+	if _, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: sock.addr}},
+		OnStatus: func(st xfr.ZoneStatus) { failed <- st }}); err != nil {
+		t.Fatal(err)
+	}
+	wait := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatal(what)
+		}
+	}
+
+	wait(stalled, "the transfer never started")
+	start := time.Now()
+	select {
+	case st := <-failed:
+		// Well under the 2s the transfer's own read timeout would take.
+		if took := time.Since(start); took > 1500*time.Millisecond || st.Err == nil || st.State != xfr.ZoneUnloaded {
+			t.Errorf("after %v: state %s, err %v", took, st.State, st.Err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the transfer was not cut off")
+	}
+	wait(stalled, "not tried again after FirstRetry")
 }

@@ -309,8 +309,8 @@ func firstUpstreamAddr(upstreams []PeerConf) string {
 // at first load, is spent on the refresh engine's own goroutine with every
 // other zone waiting behind it. That was the 2026-09-04 outage.
 const (
-	defaultProbeTimeout    = 5 * time.Second
-	defaultTransferTimeout = 300 * time.Second
+	defaultProbeTimeout    = xfr.DefaultProbeTimeout
+	defaultTransferTimeout = xfr.DefaultTransferTimeout
 )
 
 // probeTimeout bounds ONE SOA probe against ONE upstream. Signed-int read with

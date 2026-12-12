@@ -61,9 +61,11 @@ func (z *Served) Status() ZoneStatus {
 		return st
 	}
 	st.Confirmed = time.Unix(0, z.confirmed.Load())
-	st.Expires = st.Confirmed.Add(time.Duration(snap.SOA.Expire) * time.Second)
-	if time.Now().After(st.Expires) {
-		st.State = ZoneExpired
+	if at, ok := z.expiresAt(snap); ok {
+		st.Expires = at
+		if time.Now().After(at) {
+			st.State = ZoneExpired
+		}
 	}
 	return st
 }
@@ -96,7 +98,7 @@ func (z *Served) sleep(ctx context.Context, next time.Time, told *reported) bool
 	due := time.NewTimer(time.Until(next))
 	defer due.Stop()
 	var expiry <-chan time.Time
-	if st := z.Status(); st.State == ZoneCurrent {
+	if st := z.Status(); st.State == ZoneCurrent && !st.Expires.IsZero() {
 		t := time.NewTimer(time.Until(st.Expires) + time.Millisecond)
 		defer t.Stop()
 		expiry = t.C

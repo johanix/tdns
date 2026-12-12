@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"sync"
@@ -28,6 +29,7 @@ type ServerConfig struct {
 	Tsig    dns.TsigProvider
 	Serials SerialStore // where outbound serials are saved; nil: they are not
 	Certs   CertCheck   // for the tls-* downstream-auth mechanisms; nil fails closed
+	Timing  Timing      // when secondaries are refreshed
 	Logger  *log.Logger // nil: log.Default()
 }
 
@@ -88,14 +90,11 @@ type Served struct {
 	// confirmed: when an upstream last showed the secondary's copy current.
 	confirmed atomic.Int64
 	last      atomic.Pointer[round]
+	failed    bool // never loaded, and a round has failed; refresh loop only
 }
 
-// How long a secondary with no copy yet waits before asking again, and the
-// shortest wait an SOA can ask for.
-const (
-	unloadedRetry  = time.Minute
-	minimumRefresh = time.Second
-)
+// The shortest wait between two rounds, whatever Timing says.
+const minimumRefresh = time.Second
 
 func NewServer(cfg ServerConfig) *Server {
 	if cfg.Logger == nil {
@@ -104,6 +103,7 @@ func NewServer(cfg ServerConfig) *Server {
 	if cfg.Security == nil {
 		cfg.Security = &Keys{}
 	}
+	cfg.Timing = cfg.Timing.withDefaults()
 	if cfg.Tsig == nil {
 		keys, ok := cfg.Security.(*Keys)
 		if !ok {
@@ -268,16 +268,26 @@ func (z *Served) NotifyStatus() []NotifyTargetStatus {
 // --- versions ---
 
 // Snapshot returns the version being served, or nil: nothing loaded yet, or a
-// secondary past SOA EXPIRE.
+// secondary past SOA EXPIRE (EffectiveExpire).
 func (z *Served) Snapshot() *Snapshot {
 	snap := z.snap.Load()
-	if snap == nil || len(z.Upstreams) == 0 {
-		return snap
+	if snap == nil {
+		return nil
 	}
-	if expire := time.Duration(snap.SOA.Expire) * time.Second; time.Since(time.Unix(0, z.confirmed.Load())) > expire {
+	if at, ok := z.expiresAt(snap); ok && time.Now().After(at) {
 		return nil
 	}
 	return snap
+}
+
+// expiresAt is when snap stops being served unless an upstream confirms it
+// before. false: it does not expire.
+func (z *Served) expiresAt(snap *Snapshot) (time.Time, bool) {
+	expire := EffectiveExpire(snap.SOA)
+	if len(z.Upstreams) == 0 || expire <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, z.confirmed.Load()).Add(expire), true
 }
 
 // install makes data the served version. The caller holds z.mu.
@@ -398,18 +408,24 @@ func (z *Served) refreshLoop(ctx context.Context) {
 // refresh asks the upstreams for the serial, transfers if they are ahead, and
 // returns how long to wait before asking again, and why the round failed.
 func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
+	timing := z.server.cfg.Timing
 	have := z.snap.Load()
-	retry := unloadedRetry
+	// How long to wait if this round fails.
+	retry := timing.FirstRetry
+	if z.failed {
+		retry = timing.UnloadedRetry
+	}
 	var serial uint32
 	if have != nil {
-		retry = time.Duration(have.SOA.Retry) * time.Second
+		retry = timing.interval(have.SOA.Retry)
 		serial = have.Serial
 	}
+	z.failed = have == nil // a round that loads the zone clears it below
 
 	res, err := ProbeSOA(ctx, Probe{
 		Zone: z.ZoneName, Upstreams: z.Upstreams, Security: z.server.cfg.Security,
-		Sources: z.conf.Sources, SourceTier: "zone", Timeout: 5 * time.Second,
-		Retries: 1, Delay: func() time.Duration { return time.Second },
+		Sources: z.conf.Sources, SourceTier: "zone", Timeout: DefaultProbeTimeout,
+		Retries: 1, Delay: func() time.Duration { return time.Second + rand.N(time.Second) },
 		IncomingSerial: serial, CurrentSerial: serial,
 	})
 	if err != nil {
@@ -420,7 +436,7 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 	}
 	if have != nil && !SerialNewer(res.SOA.Serial, have.Serial) {
 		z.confirmed.Store(time.Now().UnixNano())
-		return time.Duration(have.SOA.Refresh) * time.Second, nil
+		return timing.interval(have.SOA.Refresh), nil
 	}
 
 	next, incremental, err := z.pull(ctx, res.Peer, have)
@@ -431,20 +447,31 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		return retry, fmt.Errorf("transfer from %s: %w", res.Peer.Addr, err)
 	}
 	z.confirmed.Store(time.Now().UnixNano())
+	first := have == nil
 	if next != nil {
+		z.failed = false
 		if z.conf.OnUpdate != nil {
 			z.conf.OnUpdate(next, incremental)
 		}
 		z.notify()
 		have = next
 	}
-	return time.Duration(have.SOA.Refresh) * time.Second, nil
+	if have == nil {
+		return retry, nil // nothing held and nothing transferred
+	}
+	wait := timing.interval(have.SOA.Refresh)
+	if first {
+		wait = time.Duration(FirstRefresh(uint32(wait/time.Second), rand.Int64N)) * time.Second
+	}
+	return wait, nil
 }
 
 // pull transfers from up: by IXFR when there is a copy to apply a delta to, by
 // AXFR otherwise or when the delta cannot be used. A nil snapshot with no error
 // means there was nothing newer.
 func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapshot, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, z.server.cfg.Timing.TransferTimeout)
+	defer cancel()
 	in := Inbound{Security: z.server.cfg.Security, Sources: z.conf.Sources, SourceTier: "zone"}
 	// A fresh Zone to receive into: the one being served is never written to.
 	scratch := &Zone{ZoneName: z.ZoneName, ZoneStore: MapZone, Logger: z.Logger}
