@@ -990,6 +990,31 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 	return serialChanged, soa.Serial, nil
 }
 
+// addOnce appends rr unless rrs holds it already. An RRset has a record once
+// (RFC 2181 section 5), however the copies are spelled and whatever their TTLs:
+// a second copy, dropped in a later version, would delete the record from a
+// downstream that applies the difference.
+func addOnce(rrs []dns.RR, rr dns.RR) []dns.RR {
+	if containsRR(rrs, rr) {
+		return rrs
+	}
+	return append(rrs, rr)
+}
+
+// onceEach is rs with each record and signature once (addOnce): a caller's
+// RRset may merge sources that spell a record differently.
+func onceEach(rs core.RRset) core.RRset {
+	var rrs, sigs []dns.RR
+	for _, rr := range rs.RRs {
+		rrs = addOnce(rrs, rr)
+	}
+	for _, sig := range rs.RRSIGs {
+		sigs = addOnce(sigs, sig)
+	}
+	rs.RRs, rs.RRSIGs = rrs, sigs
+	return rs
+}
+
 func (zd *ZoneData) SortFunc(rr dns.RR, firstSoaSeen bool) bool {
 	// The owner keeps the spelling it arrived with. zd.Data folds the key, so
 	// the name is found however it is later asked for, while OwnerData.Name and
@@ -1049,7 +1074,7 @@ func (zd *ZoneData) SortFunc(rr dns.RR, firstSoaSeen bool) bool {
 		switch ztype {
 		case MapZone:
 			omap.NSEC.Name, omap.NSEC.RRtype, omap.NSEC.Class = owner, dns.TypeNSEC, dns.ClassINET
-			omap.NSEC.RRs = append(omap.NSEC.RRs, rr)
+			omap.NSEC.RRs = addOnce(omap.NSEC.RRs, rr)
 		}
 
 	case *dns.RRSIG:
@@ -1060,11 +1085,11 @@ func (zd *ZoneData) SortFunc(rr dns.RR, firstSoaSeen bool) bool {
 				// Follows its NSEC into the property rather than into
 				// RRtypes[NSEC], which no longer exists.
 				omap.NSEC.Name, omap.NSEC.RRtype, omap.NSEC.Class = owner, dns.TypeNSEC, dns.ClassINET
-				omap.NSEC.RRSIGs = append(omap.NSEC.RRSIGs, rr)
+				omap.NSEC.RRSIGs = addOnce(omap.NSEC.RRSIGs, rr)
 				break
 			}
 			tmp = omap.RRtypes.GetOnlyRRSet(rrt)
-			tmp.RRSIGs = append(tmp.RRSIGs, rr)
+			tmp.RRSIGs = addOnce(tmp.RRSIGs, rr)
 			omap.RRtypes.Set(rrt, tmp) // mutator-ok: SortFunc: an RRSIG, into a zone being built and not yet published
 		}
 
@@ -1072,7 +1097,7 @@ func (zd *ZoneData) SortFunc(rr dns.RR, firstSoaSeen bool) bool {
 		switch ztype {
 		case MapZone:
 			tmp = omap.RRtypes.GetOnlyRRSet(rrtype)
-			tmp.RRs = append(tmp.RRs, rr)
+			tmp.RRs = addOnce(tmp.RRs, rr)
 			omap.RRtypes.Set(rrtype, tmp) // mutator-ok: SortFunc: an RRset, into a zone being built and not yet published
 		}
 	}
