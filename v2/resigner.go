@@ -378,3 +378,53 @@ func earlierResignWake(nextWake, now time.Time, floor time.Duration) (time.Time,
 	}
 	return nextWake, false
 }
+
+// triggerResign asks the resigner to bring a zone's signatures into line with
+// its active keys after a key-state change. Every caller is one -- rollovers,
+// the key-state worker, the keystore API -- so the reason is fixed here rather
+// than passed in.
+func triggerResign(conf *Config, zoneName string) {
+	zd, exists := Zones.Get(zoneName)
+	// A key state change may have moved a KSK's ds column, which the served
+	// DNSKEY RRset does not show; the DS engine decides whether the CDS
+	// follows (#752). Owners reach this through TriggerResign.
+	if exists {
+		conf.Internal.KeyDB.KeysChanged(zd)
+	}
+	if conf.Internal.ResignQ == nil {
+		return
+	}
+
+	if !exists {
+		lgSigner.Warn("KeyStateWorker: zone not found for re-sign trigger", "zone", zoneName)
+		return
+	}
+
+	// Marked BEFORE the send, not only on the drop. The request can also be
+	// delivered and then fail inside the resigner, and both outcomes leave the
+	// zone serving signatures by keys that are no longer active. The resigner
+	// clears this only when a replace has actually succeeded.
+	zd.markResignPending()
+
+	// A key-row write that changes the served keys asks from the write path
+	// (#918), and most callers ask again after it. One queued request covers
+	// both: it is taken after both commits.
+	if !zd.resignQueued.CompareAndSwap(false, true) {
+		lgSigner.Debug("KeyStateWorker: re-sign already queued", "zone", zoneName)
+		return
+	}
+
+	select {
+	case conf.Internal.ResignQ <- ResignRequest{Zd: zd, Reason: ResignKeyStateChanged}:
+		lgSigner.Debug("KeyStateWorker: triggered re-sign", "zone", zoneName)
+	default:
+		zd.resignQueued.Store(false)
+		// Dropping used to lose the request outright. The log said it would
+		// happen on the next cycle; that stopped being true when the ticker
+		// moved from a full rebuild to renewal, because renewal only looks at
+		// signature AGE and a post-rollover RRSIG by a retired key is not old.
+		// The flag above is what the next cycle now finds.
+		lgSigner.Warn("KeyStateWorker: ResignQ full, re-sign deferred to the next resigner pass",
+			"zone", zoneName)
+	}
+}

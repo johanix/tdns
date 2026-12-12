@@ -1,7 +1,5 @@
 package tdns
 
-import "time"
-
 // RolloverFailureCategory enumerates the four kinds of failure the
 // rollover engine distinguishes when recording a softfail event.
 // Operator action depends on category, so the enum value is exposed
@@ -50,10 +48,3 @@ const (
 	SoftfailChildConfigWaitingForParent = "child-config:waiting-for-parent"
 	SoftfailChildConfigLocalError       = "child-config:local-error"
 )
-
-// waitingForParentBackoffCap is the upper bound on softfail-delay
-// when category is SoftfailChildConfigWaitingForParent. The 1h cap
-// matches the natural IMR DSYNC re-fetch cadence (typical parent
-// DSYNC TTL); the probe IS the poll. No separate slow-tick
-// infrastructure needed.
-const waitingForParentBackoffCap = time.Hour

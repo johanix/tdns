@@ -891,3 +891,33 @@ func ResolveDnssecPolicyAlgNames(path string) (map[string]PolicyAlgNames, error)
 	}
 	return out, nil
 }
+
+// configuredServedDnskeyTTL returns the served DNSKEY TTL derivable
+// from policy alone (no runtime keystore observation). Used by E5
+// at config-load time. Resolution order matches the wire-shape spec
+// in §4.8 / E13:
+//
+//   - both ttls.dnskey and ttls.max-served set → min of the two
+//   - only one set → that one
+//   - neither set → 0 (caller treats as "skip")
+//
+// effectiveServedDnskeyTTL (in ksk_rollover_automated.go) is the
+// runtime variant: same resolution + LoadZoneSigningMaxTTL fallback.
+// They share intent; we keep two helpers because the runtime caller
+// has a kdb and zone, the config-time caller doesn't.
+func configuredServedDnskeyTTL(pol *DnssecPolicy) time.Duration {
+	dnskey := pol.TTLS.DNSKEY
+	maxServed := pol.TTLS.MaxServed
+	switch {
+	case dnskey > 0 && maxServed > 0:
+		if dnskey < maxServed {
+			return time.Duration(dnskey) * time.Second
+		}
+		return time.Duration(maxServed) * time.Second
+	case dnskey > 0:
+		return time.Duration(dnskey) * time.Second
+	case maxServed > 0:
+		return time.Duration(maxServed) * time.Second
+	}
+	return 0
+}

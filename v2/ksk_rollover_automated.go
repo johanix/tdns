@@ -2572,3 +2572,10 @@ func transitionDsPublishedForManualRollover(deps RolloverEngineDeps, dsPubs []*D
 		"t_publish", tPublish.UTC().Format(time.RFC3339))
 	triggerResign(deps.Conf, zoneName)
 }
+
+// waitingForParentBackoffCap is the upper bound on softfail-delay
+// when category is SoftfailChildConfigWaitingForParent. The 1h cap
+// matches the natural IMR DSYNC re-fetch cadence (typical parent
+// DSYNC TTL); the probe IS the poll. No separate slow-tick
+// infrastructure needed.
+const waitingForParentBackoffCap = time.Hour
