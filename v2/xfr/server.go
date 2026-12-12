@@ -1,0 +1,509 @@
+package xfr
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
+)
+
+// This file is for a program that has no nameserver of its own: it serves
+// zones it publishes, keeps copies of zones it pulls, and nothing else.
+// tdns/v2 does not use it; it has its own responders and refresh engine.
+
+// ServerConfig is what a Server gets from the program around it.
+type ServerConfig struct {
+	Security Security // TLS and TSIG for the connections the Server opens
+	// Tsig verifies signed requests and signs the replies (Keys.Provider). nil:
+	// every signed request is rejected.
+	Tsig    dns.TsigProvider
+	Serials SerialStore // where outbound serials are saved; nil: they are not
+	Certs   CertCheck   // for the tls-* downstream-auth mechanisms; nil fails closed
+	Logger  *log.Logger // nil: log.Default()
+}
+
+// ZoneConfig describes one zone. A zone with Upstreams is pulled from them
+// (secondary); one without is published by the program (primary).
+type ZoneConfig struct {
+	Name      string
+	Upstreams []PeerConf // secondary: where to pull from
+	// AllowNotify: who may NOTIFY a secondary. Empty: its upstreams, unsigned.
+	AllowNotify    []AclEntry
+	Notify         []PeerConf // whom to NOTIFY of a new version
+	Downstreams    []AclEntry // who may transfer the zone from us; empty: nobody
+	DownstreamAuth []string
+	Sources        []string // addresses to send from, one per family
+
+	// IxfrChainMaxBytes bounds the history kept for outbound IXFR: 0 is
+	// DefaultIxfrChainMaxBytes, negative keeps none.
+	IxfrChainMaxBytes int
+	// OnUpdate is called with each new version of a secondary zone.
+	// incremental: it was built from an IXFR delta.
+	OnUpdate func(snap *Snapshot, incremental bool)
+}
+
+// Server holds a set of zones. The program owns the sockets: it calls Install on
+// each of its own dns.Servers, and Run.
+type Server struct {
+	cfg     ServerConfig
+	tracker *NotifyTracker
+
+	mu    sync.RWMutex
+	zones map[string]*Served
+}
+
+// Served is one zone of a Server.
+type Served struct {
+	Zone // configuration only; fixed once added
+
+	server *Server
+	conf   ZoneConfig
+	snap   atomic.Pointer[Snapshot]
+	mu     sync.Mutex // serializes publishing
+	wake   chan struct{}
+	// confirmed: when an upstream last showed the secondary's copy current.
+	confirmed atomic.Int64
+}
+
+// How long a secondary with no copy yet waits before asking again, and the
+// shortest wait an SOA can ask for.
+const (
+	unloadedRetry  = time.Minute
+	minimumRefresh = time.Second
+)
+
+func NewServer(cfg ServerConfig) *Server {
+	if cfg.Logger == nil {
+		cfg.Logger = log.Default()
+	}
+	if cfg.Security == nil {
+		cfg.Security = Keys{}
+	}
+	if cfg.Tsig == nil {
+		cfg.Tsig = Keys{}.Provider()
+	}
+	return &Server{cfg: cfg, tracker: NewNotifyTracker(), zones: map[string]*Served{}}
+}
+
+// AddZone adds a zone. Add all zones before Run.
+func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
+	name := core.CanonicalizeName(dns.Fqdn(conf.Name))
+	if _, ok := dns.IsDomainName(name); !ok || conf.Name == "" {
+		return nil, fmt.Errorf("xfr: bad zone name %q", conf.Name)
+	}
+	for _, acl := range [][]AclEntry{conf.AllowNotify, conf.Downstreams} {
+		for _, e := range acl {
+			if err := ValidateIPSpec(e.Prefix); err != nil {
+				return nil, fmt.Errorf("xfr: zone %s: %w", name, err)
+			}
+			// The ACL reads "" as NOKEY; make accepting unsigned a choice.
+			if e.Key == "" {
+				return nil, fmt.Errorf("xfr: zone %s: ACL entry %s has no key; write NOKEY to accept unsigned", name, e.Prefix)
+			}
+		}
+	}
+	withPort := func(peers []PeerConf, port func(PeerConf) string) []PeerConf {
+		out := append([]PeerConf(nil), peers...)
+		for i, p := range out {
+			if _, _, err := net.SplitHostPort(p.Addr); err != nil {
+				out[i].Addr = net.JoinHostPort(p.Addr, port(p))
+			}
+		}
+		return out
+	}
+	upstreams := withPort(conf.Upstreams, DefaultPortForPeer)
+	notify := withPort(conf.Notify, func(PeerConf) string { return "53" })
+	z := &Served{
+		Zone: Zone{
+			ZoneName: name, ZoneStore: MapZone, Logger: s.cfg.Logger,
+			Upstreams: upstreams, Notify: notify, AllowNotify: conf.AllowNotify,
+			Downstreams: conf.Downstreams, DownstreamAuth: conf.DownstreamAuth,
+		},
+		server: s,
+		conf:   conf,
+		wake:   make(chan struct{}, 1),
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.zones[name] != nil {
+		return nil, fmt.Errorf("xfr: zone %s added twice", name)
+	}
+	s.zones[name] = z
+	return z, nil
+}
+
+func (s *Server) zone(name string) *Served {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.zones[core.CanonicalizeName(dns.Fqdn(name))]
+}
+
+// Run sends NOTIFYs and keeps the secondary zones refreshed until ctx ends.
+func (s *Server) Run(ctx context.Context) error {
+	var wg sync.WaitGroup
+	s.mu.RLock()
+	for _, z := range s.zones {
+		if len(z.Upstreams) == 0 {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			z.refreshLoop(ctx)
+		}()
+	}
+	s.mu.RUnlock()
+	err := RunNotifier(ctx, NotifierConfig{
+		Tracker:  s.tracker,
+		Security: s.cfg.Security,
+		Current: func(name string) (NotifyZone, bool) {
+			z := s.zone(name)
+			if z == nil {
+				return nil, false
+			}
+			return z, true
+		},
+	}, nil)
+	wg.Wait()
+	return err
+}
+
+// NotifyStatus is the delivery state of the zone's NOTIFYs.
+func (z *Served) NotifyStatus() []NotifyTargetStatus {
+	return z.server.tracker.Status(z.ZoneName)
+}
+
+// --- versions ---
+
+// Snapshot returns the version being served, or nil: nothing loaded yet, or a
+// secondary past SOA EXPIRE.
+func (z *Served) Snapshot() *Snapshot {
+	snap := z.snap.Load()
+	if snap == nil || len(z.Upstreams) == 0 {
+		return snap
+	}
+	if expire := time.Duration(snap.SOA.Expire) * time.Second; time.Since(time.Unix(0, z.confirmed.Load())) > expire {
+		return nil
+	}
+	return snap
+}
+
+// install makes data the served version. The caller holds z.mu.
+func (z *Served) install(data *core.NameMap[OwnerData], serial uint32) *Snapshot {
+	old := z.snap.Load()
+	byName := SnapshotData(data)
+	apex := byName[z.ZoneName]
+	next := &Snapshot{Serial: serial, SOA: SOAFromApex(serial, apex), Apex: apex, Data: byName}
+	budget := z.conf.IxfrChainMaxBytes
+	if budget == 0 {
+		budget = DefaultIxfrChainMaxBytes
+	}
+	var chain []Ixfr
+	if old != nil {
+		chain = old.IxfrChain
+	}
+	next.IxfrChain = NextChain(z.ZoneName, chain, old, serial, byName, budget)
+	z.confirmed.Store(time.Now().UnixNano()) // before the Store: never served as expired
+	z.snap.Store(next)
+	return next
+}
+
+func (z *Served) notify() {
+	if len(z.Notify) == 0 {
+		return
+	}
+	z.server.tracker.Mark(NotifyRequest{ZoneName: z.ZoneName, ZoneData: z, RRtype: dns.TypeSOA,
+		Targets: z.NotifyDownstreams(), Downstream: true})
+}
+
+// Publish makes records, one of them the apex SOA, the zone's new version: the
+// serial moves past every serial published before, the difference is kept for
+// IXFR, and the downstreams are notified. It returns the serial used.
+func (z *Served) Publish(records []dns.RR) (uint32, error) {
+	if len(z.Upstreams) > 0 {
+		return 0, fmt.Errorf("xfr: zone %s is a secondary; it has nothing to publish", z.ZoneName)
+	}
+	build := &Zone{ZoneName: z.ZoneName, ZoneStore: MapZone, Logger: z.Logger, Data: core.NewNameMap[OwnerData]()}
+	var soa *dns.SOA
+	seen := false
+	for _, rr := range records {
+		if !dns.IsSubDomain(z.ZoneName, rr.Header().Name) {
+			return 0, fmt.Errorf("xfr: zone %s: %s is not in the zone", z.ZoneName, rr.Header().Name)
+		}
+		if s, ok := rr.(*dns.SOA); ok {
+			if soa != nil || core.CanonicalizeName(s.Hdr.Name) != z.ZoneName {
+				return 0, fmt.Errorf("xfr: zone %s: want exactly one SOA, at the apex", z.ZoneName)
+			}
+			soa = dns.Copy(s).(*dns.SOA)
+			rr = soa
+		} else {
+			rr = dns.Copy(rr)
+		}
+		seen = build.SortFunc(rr, seen)
+	}
+	if soa == nil {
+		return 0, fmt.Errorf("xfr: zone %s: no apex SOA", z.ZoneName)
+	}
+
+	z.mu.Lock()
+	defer z.mu.Unlock()
+
+	serial := soa.Serial
+	after := func(last uint32) {
+		if !SerialNewer(serial, last) {
+			serial = last + 1
+		}
+	}
+	if store := z.server.cfg.Serials; store != nil {
+		last, ok, err := store.Load(z.ZoneName)
+		if err != nil {
+			return 0, fmt.Errorf("xfr: zone %s: reading the saved serial: %w", z.ZoneName, err)
+		}
+		if ok {
+			after(last)
+		}
+	}
+	if old := z.snap.Load(); old != nil {
+		after(old.Serial)
+	}
+	// Saved before it is served: a serial that went out must never be reused.
+	if store := z.server.cfg.Serials; store != nil {
+		if err := store.Save(z.ZoneName, serial); err != nil {
+			return 0, fmt.Errorf("xfr: zone %s: saving serial %d: %w", z.ZoneName, serial, err)
+		}
+	}
+	soa.Serial = serial // the record SortFunc put at the apex
+	z.install(build.Data, serial)
+	z.notify()
+	return serial, nil
+}
+
+// --- refresh ---
+
+func (z *Served) refreshLoop(ctx context.Context) {
+	for {
+		wait := z.refresh(ctx)
+		timer := time.NewTimer(max(wait, minimumRefresh))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-z.wake:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+// refresh asks the upstreams for the serial, transfers if they are ahead, and
+// returns how long to wait before asking again.
+func (z *Served) refresh(ctx context.Context) time.Duration {
+	have := z.snap.Load()
+	retry := unloadedRetry
+	var serial uint32
+	if have != nil {
+		retry = time.Duration(have.SOA.Retry) * time.Second
+		serial = have.Serial
+	}
+
+	res, err := ProbeSOA(ctx, Probe{
+		Zone: z.ZoneName, Upstreams: z.Upstreams, Security: z.server.cfg.Security,
+		Sources: z.conf.Sources, SourceTier: "zone", Timeout: 5 * time.Second,
+		Retries: 1, Delay: func() time.Duration { return time.Second },
+		IncomingSerial: serial, CurrentSerial: serial,
+	})
+	if err != nil || res.SOA == nil {
+		return retry
+	}
+	if have != nil && !SerialNewer(res.SOA.Serial, have.Serial) {
+		z.confirmed.Store(time.Now().UnixNano())
+		return time.Duration(have.SOA.Refresh) * time.Second
+	}
+
+	next, incremental, err := z.pull(ctx, res.Peer, have)
+	if err != nil {
+		lg.Error("xfr: transfer failed", "zone", z.ZoneName, "upstream", res.Peer.Addr, "err", err)
+		return retry
+	}
+	z.confirmed.Store(time.Now().UnixNano())
+	if next != nil {
+		if z.conf.OnUpdate != nil {
+			z.conf.OnUpdate(next, incremental)
+		}
+		z.notify()
+		have = next
+	}
+	return time.Duration(have.SOA.Refresh) * time.Second
+}
+
+// pull transfers from up: by IXFR when there is a copy to apply a delta to, by
+// AXFR otherwise or when the delta cannot be used. A nil snapshot with no error
+// means there was nothing newer.
+func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapshot, bool, error) {
+	in := Inbound{Security: z.server.cfg.Security, Sources: z.conf.Sources, SourceTier: "zone"}
+	// A fresh Zone to receive into: the one being served is never written to.
+	scratch := &Zone{ZoneName: z.ZoneName, ZoneStore: MapZone, Logger: z.Logger}
+
+	z.mu.Lock()
+	defer z.mu.Unlock()
+
+	if have != nil {
+		next, incremental, err := z.pullIxfr(ctx, scratch, up, have, in)
+		if err == nil {
+			return next, incremental, nil
+		}
+		lg.Warn("xfr: IXFR failed; asking for the whole zone", "zone", z.ZoneName, "upstream", up.Addr, "err", err)
+	}
+	serial, err := scratch.AxfrIn(ctx, up, in)
+	if err != nil {
+		return nil, false, err
+	}
+	return z.install(scratch.Data, serial), false, nil
+}
+
+func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have *Snapshot, in Inbound) (*Snapshot, bool, error) {
+	outcome, rrs, err := scratch.IxfrIn(ctx, up, have.Serial, in)
+	if err != nil {
+		return nil, false, err
+	}
+	switch outcome {
+	case IxfrDelta:
+		delta, err := ApplyIxfr(z.ZoneName, have, rrs, have.Serial)
+		if err != nil {
+			return nil, false, err
+		}
+		return z.install(delta.Data, delta.Serial), true, nil
+	case IxfrFullZone:
+		scratch.Data = core.NewNameMap[OwnerData]()
+		seen := false
+		for _, rr := range rrs {
+			seen = scratch.SortFunc(rr, seen)
+		}
+		soa, err := scratch.TransferredApexSOA(up.Addr)
+		if err != nil {
+			return nil, false, err
+		}
+		return z.install(scratch.Data, soa.Serial), false, nil
+	default:
+		return nil, false, nil
+	}
+}
+
+// --- NotifyZone ---
+
+func (z *Served) NotifyName() string { return z.ZoneName }
+
+func (z *Served) NotifySOA() dns.RR {
+	snap := z.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	return dns.Copy(snap.SOA)
+}
+
+func (z *Served) NotifySources() ([]string, string)  { return z.conf.Sources, "zone" }
+func (z *Served) NotifyRetry() (*int, time.Duration) { return nil, 0 }
+
+func (z *Served) NotifyPrecheck(_ uint16, targets []string) (int, error) {
+	if len(targets) == 0 {
+		return dns.RcodeServerFailure, fmt.Errorf("zone %q: no downstreams", z.ZoneName)
+	}
+	return dns.RcodeSuccess, nil
+}
+
+func (z *Served) NotifyDownstreams() []string {
+	out := make([]string, 0, len(z.Notify))
+	for _, p := range z.Notify {
+		out = append(out, p.Addr)
+	}
+	return out
+}
+
+// --- incoming ---
+
+// Install sets srv's Handler and TsigProvider: NOTIFY(SOA) and SOA, AXFR and
+// IXFR queries for the Server's zones are answered, everything else is refused.
+// The two go together: miekg reports a signed request on a dns.Server without a
+// TsigProvider as verified.
+func (s *Server) Install(srv *dns.Server) {
+	srv.Handler = dns.HandlerFunc(TsigSigningHandler(s.serveDNS))
+	srv.TsigProvider = s.cfg.Tsig
+}
+
+func reply(w dns.ResponseWriter, r *dns.Msg, rcode int, answer ...dns.RR) {
+	m := new(dns.Msg)
+	m.SetRcode(r, rcode)
+	m.Authoritative = rcode == dns.RcodeSuccess
+	m.Answer = answer
+	if err := w.WriteMsg(m); err != nil {
+		lgDns.Warn("xfr: writing the reply failed", "to", w.RemoteAddr(), "err", err)
+	}
+}
+
+func (s *Server) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
+	if len(r.Question) != 1 || r.Question[0].Qclass != dns.ClassINET {
+		reply(w, r, dns.RcodeRefused)
+		return
+	}
+	q := r.Question[0]
+	z := s.zone(q.Name)
+	if z == nil {
+		reply(w, r, dns.RcodeRefused)
+		return
+	}
+	switch {
+	case r.Opcode == dns.OpcodeNotify && q.Qtype == dns.TypeSOA && len(z.Upstreams) > 0:
+		ok, rcode, ede, reason := AuthorizeNotify(w, r, z.AllowNotify, z.Upstreams)
+		if !ok {
+			lgDns.Warn("xfr: refusing NOTIFY", "zone", z.ZoneName, "from", w.RemoteAddr(), "reason", reason, "ede", ede)
+			reply(w, r, rcode)
+			return
+		}
+		reply(w, r, dns.RcodeSuccess)
+		select {
+		case z.wake <- struct{}{}:
+		default:
+		}
+
+	case r.Opcode != dns.OpcodeQuery:
+		reply(w, r, dns.RcodeRefused)
+
+	case q.Qtype == dns.TypeSOA:
+		snap := z.Snapshot()
+		if snap == nil {
+			reply(w, r, dns.RcodeServerFailure)
+			return
+		}
+		reply(w, r, dns.RcodeSuccess, dns.Copy(snap.SOA))
+
+	case q.Qtype == dns.TypeAXFR || q.Qtype == dns.TypeIXFR:
+		if err := AuthorizeTransfer(context.Background(), w, r, z.Downstreams, z.DownstreamAuth, s.cfg.Certs); err != nil {
+			z.Logger.Printf("ZoneTransferOut: %s: refusing transfer to %s: %v", z.ZoneName, w.RemoteAddr(), err)
+			Refuse(w, r, z.ZoneName, z.Logger)
+			return
+		}
+		snap := z.Snapshot()
+		switch {
+		case snap == nil:
+			Refuse(w, r, z.ZoneName, z.Logger)
+		case isUDPTransport(w) && q.Qtype == dns.TypeAXFR:
+			Refuse(w, r, z.ZoneName, z.Logger)
+		case isUDPTransport(w):
+			// A single SOA tells the client to come back over TCP.
+			reply(w, r, dns.RcodeSuccess, dns.Copy(snap.SOA))
+		default:
+			if _, err := SendZone(w, r, Outbound{ZoneName: z.ZoneName, Snapshot: snap, Logger: z.Logger}); err != nil {
+				z.Logger.Printf("ZoneTransferOut: %s: %v", z.ZoneName, err)
+			}
+		}
+
+	default:
+		reply(w, r, dns.RcodeRefused)
+	}
+}

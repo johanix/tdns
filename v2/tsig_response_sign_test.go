@@ -46,7 +46,7 @@ func TestTsigSignResponseWriter(t *testing.T) {
 	}
 	for _, c := range cases {
 		frw := &fakeTsigRW{tsigStatus: c.status}
-		w := &tsigSignResponseWriter{ResponseWriter: frw, reqTsig: c.reqTsig}
+		w := &tsigSignResponseWriter{ResponseWriter: frw, ReqTsig: c.reqTsig}
 		if err := w.WriteMsg(mk()); err != nil {
 			t.Fatalf("%s: WriteMsg: %v", c.name, err)
 		}

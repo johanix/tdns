@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -93,9 +94,9 @@ type notifySrcCase struct {
 
 func runNotifySrcCases(t *testing.T, from <-chan string, send func(*ZoneData) notifyAttempt, cases []notifySrcCase) {
 	t.Helper()
-	prev := notifyTimeout
-	notifyTimeout = 2 * time.Second
-	t.Cleanup(func() { notifyTimeout = prev })
+	prev := xfr.NotifyTimeout
+	xfr.NotifyTimeout = 2 * time.Second
+	t.Cleanup(func() { xfr.NotifyTimeout = prev })
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -103,26 +104,26 @@ func runNotifySrcCases(t *testing.T, from <-chan string, send func(*ZoneData) no
 				<-from
 			}
 			a := send(notifySrcZone(tc.zone, tc.global))
-			if a.setupErr != nil {
-				t.Fatalf("setup failed, nothing was sent: %v", a.setupErr)
+			if a.SetupErr != nil {
+				t.Fatalf("setup failed, nothing was sent: %v", a.SetupErr)
 			}
 			if tc.wantFrom == "" {
-				if a.err == nil {
+				if a.Err == nil {
 					t.Fatal("NOTIFY with a source the host lacks was answered; the source is not being bound")
 				}
-				if !errors.Is(a.err, syscall.EADDRNOTAVAIL) {
-					t.Errorf("NOTIFY failed, but not on the bind: %v", a.err)
+				if !errors.Is(a.Err, syscall.EADDRNOTAVAIL) {
+					t.Errorf("NOTIFY failed, but not on the bind: %v", a.Err)
 				}
 				if len(from) != 0 {
 					t.Errorf("the receiver saw a NOTIFY from %s", <-from)
 				}
 				return
 			}
-			if a.err != nil {
-				t.Fatalf("NOTIFY failed: %v", a.err)
+			if a.Err != nil {
+				t.Fatalf("NOTIFY failed: %v", a.Err)
 			}
-			if a.rcode != dns.RcodeSuccess {
-				t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[a.rcode])
+			if a.Rcode != dns.RcodeSuccess {
+				t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[a.Rcode])
 			}
 			select {
 			case got := <-from:
@@ -186,9 +187,9 @@ func TestNotifyOverTCPBindsTransferSrc(t *testing.T) {
 // bindNotifySrc, the detector flags the read.
 func TestNotifyReadsTransferSrcUnderZoneLock(t *testing.T) {
 	addr, _ := startNotifySrcSink(t, "udp", "127.0.0.1")
-	prev := notifyTimeout
-	notifyTimeout = 2 * time.Second
-	t.Cleanup(func() { notifyTimeout = prev })
+	prev := xfr.NotifyTimeout
+	xfr.NotifyTimeout = 2 * time.Second
+	t.Cleanup(func() { xfr.NotifyTimeout = prev })
 
 	zd := notifySrcZone([]string{"127.0.0.1"}, nil)
 	stop, done := make(chan struct{}), make(chan struct{})
@@ -208,10 +209,10 @@ func TestNotifyReadsTransferSrcUnderZoneLock(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 20; i++ {
-		if a := zd.notifyOne(context.Background(), &Config{}, dns.TypeSOA, addr); a.err != nil || a.setupErr != nil {
+		if a := zd.notifyOne(context.Background(), &Config{}, dns.TypeSOA, addr); a.Err != nil || a.SetupErr != nil {
 			close(stop)
 			<-done
-			t.Fatalf("NOTIFY %d failed: err=%v setupErr=%v", i, a.err, a.setupErr)
+			t.Fatalf("NOTIFY %d failed: err=%v setupErr=%v", i, a.Err, a.SetupErr)
 		}
 	}
 	close(stop)
@@ -227,15 +228,15 @@ func TestNotifyTCPFallbackKeepsTransferSrc(t *testing.T) {
 	} else {
 		pc.Close()
 	}
-	prev := notifyTimeout
-	notifyTimeout = 2 * time.Second
-	t.Cleanup(func() { notifyTimeout = prev })
+	prev := xfr.NotifyTimeout
+	xfr.NotifyTimeout = 2 * time.Second
+	t.Cleanup(func() { xfr.NotifyTimeout = prev })
 
 	a := notifySrcZone([]string{"127.0.0.1"}, nil).notifyOne(context.Background(), &Config{}, dns.TypeSOA, addr)
-	if a.err != nil || a.setupErr != nil {
-		t.Fatalf("NOTIFY failed: err=%v setupErr=%v", a.err, a.setupErr)
+	if a.Err != nil || a.SetupErr != nil {
+		t.Fatalf("NOTIFY failed: err=%v setupErr=%v", a.Err, a.SetupErr)
 	}
-	if !a.overTCP {
+	if !a.OverTCP {
 		t.Error("the NOTIFY was not retried over TCP")
 	}
 	select {

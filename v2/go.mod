@@ -1,6 +1,6 @@
 module github.com/johanix/tdns/v2
 
-go 1.25.2
+go 1.27
 
 replace (
 	github.com/johanix/tdns/v2/algorithms => ./algorithms
@@ -38,6 +38,7 @@ require (
 	github.com/go-playground/universal-translator v0.18.1 // indirect
 	github.com/gookit/color v1.5.4 // indirect
 	github.com/hashicorp/hcl v1.0.0 // indirect
+	github.com/johanix/tdns/v2/xfr v0.0.0-00010101000000-000000000000
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/pelletier/go-toml/v2 v2.0.8 // indirect
@@ -80,3 +81,5 @@ require (
 // Every module that requires miekg/dns carries this same replace, which
 // TestEveryLiveModuleUsesTheDNSFork (v2) checks.
 replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6
+
+replace github.com/johanix/tdns/v2/xfr => ./xfr

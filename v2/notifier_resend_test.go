@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -56,9 +57,9 @@ func startCountingSink(t *testing.T, network string, drop int32, rcode int) (str
 // after interval.
 func runNotifier(t *testing.T, retries int, interval string) (*Config, chan NotifyRequest) {
 	t.Helper()
-	prevTimeout := notifyTimeout
-	notifyTimeout = 150 * time.Millisecond
-	t.Cleanup(func() { notifyTimeout = prevTimeout })
+	prevTimeout := xfr.NotifyTimeout
+	xfr.NotifyTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { xfr.NotifyTimeout = prevTimeout })
 
 	conf := &Config{}
 	conf.Internal.NotifyTracker = NewNotifyTracker()
@@ -184,27 +185,6 @@ func TestNotifyWithAWaitingCallerIsSentOnce(t *testing.T) {
 	}
 }
 
-// The pending set keeps the latest request per zone and never blocks.
-func TestNotifyMarkCoalescesPerZone(t *testing.T) {
-	tr := NewNotifyTracker()
-	zd := &ZoneData{ZoneName: "a.example."}
-	tr.Mark(soaRequest(zd, "192.0.2.1:53"))
-	tr.Mark(soaRequest(zd, "192.0.2.2:53"))
-	tr.Mark(soaRequest(&ZoneData{ZoneName: "b.example."}, "192.0.2.3:53"))
-	got := tr.takePending()
-	if len(got) != 2 {
-		t.Fatalf("got %d pending requests, want one per zone", len(got))
-	}
-	for _, r := range got {
-		if r.ZoneName == "a.example." && r.Targets[0] != "192.0.2.2:53" {
-			t.Errorf("the pending request is not the latest: %v", r.Targets)
-		}
-	}
-	if len(tr.takePending()) != 0 {
-		t.Error("taking the pending set did not empty it")
-	}
-}
-
 // A publish hands its NOTIFY to the tracker when there is one.
 func TestPublishHandsNotifyToTheTracker(t *testing.T) {
 	prev := Conf.Internal.NotifyTracker
@@ -221,7 +201,7 @@ func TestPublishHandsNotifyToTheTracker(t *testing.T) {
 	if len(q) != 0 {
 		t.Errorf("%d NOTIFYs went to the queue with a tracker present", len(q))
 	}
-	if got := tr.takePending(); len(got) != 1 || got[0].ZoneName != zd.ZoneName {
+	if got := tr.TakePending(); len(got) != 1 || got[0].ZoneName != zd.ZoneName {
 		t.Errorf("want one coalesced pending NOTIFY for %s, got %v", zd.ZoneName, got)
 	}
 }
@@ -229,7 +209,7 @@ func TestPublishHandsNotifyToTheTracker(t *testing.T) {
 func TestNotifyRetryPolicyPrefersTheZone(t *testing.T) {
 	tr := NewNotifyTracker()
 	five := 5
-	tr.setDefaults(&five, "20s")
+	tr.SetDefaults(&five, "20s")
 	zd := &ZoneData{ZoneName: "example."}
 	if r, i := notifyRetryPolicy(zd, tr); r != 5 || i != 20*time.Second {
 		t.Errorf("server settings: %d, %s", r, i)

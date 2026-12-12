@@ -1,6 +1,6 @@
 module tdns-debug
 
-go 1.25.2
+go 1.27
 
 replace (
 	github.com/johanix/tdns/v2 => ../../v2
@@ -43,6 +43,7 @@ require (
 	github.com/johanix/tdns/v2/cache v0.0.0-20251209183459-2d9962c12f9f // indirect
 	github.com/johanix/tdns/v2/edns0 v0.0.0-00010101000000-000000000000 // indirect
 	github.com/johanix/tdns/v2/imr v0.0.0-00010101000000-000000000000 // indirect
+	github.com/johanix/tdns/v2/xfr v0.0.0-00010101000000-000000000000
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/mattn/go-colorable v0.1.12 // indirect
@@ -78,3 +79,5 @@ require (
 	zgo.at/runewidth v0.1.0 // indirect
 	zgo.at/termtext v1.5.0 // indirect
 )
+
+replace github.com/johanix/tdns/v2/xfr => ../../v2/xfr

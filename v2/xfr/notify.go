@@ -1,7 +1,4 @@
-/*
- * Copyright (c) Johan Stenstam, johani@johani.org
- */
-package tdns
+package xfr
 
 import (
 	"context"
@@ -13,9 +10,40 @@ import (
 	"github.com/miekg/dns"
 )
 
+// NotifyZone is a zone as the NOTIFY sender sees it.
+type NotifyZone interface {
+	// NotifyName is the canonical apex name.
+	NotifyName() string
+	// NotifySOA is a copy of the SOA being served, or nil when there is none.
+	NotifySOA() dns.RR
+	// NotifyKeyFor is the TSIG key name for a NOTIFY to target.
+	NotifyKeyFor(target string) string
+	// NotifySources are the addresses to send from, and where they come from.
+	NotifySources() (addrs []string, tier string)
+	// NotifyRetry are the zone's own resend settings; nil and 0 mean unset.
+	NotifyRetry() (retries *int, interval time.Duration)
+	// NotifyPrecheck refuses a request that cannot be sent at all.
+	NotifyPrecheck(ntype uint16, targets []string) (rcode int, err error)
+	// NotifyDownstreams are the zone's downstream NOTIFY targets.
+	NotifyDownstreams() []string
+}
+
+// NotifierConfig is what RunNotifier needs beside the queue.
+type NotifierConfig struct {
+	Tracker  *NotifyTracker // nil: resend, but no pending set and no state to show
+	Security Security
+	// Retries and RetryInterval are the server-wide resend settings; nil and ""
+	// keep the defaults.
+	Retries       *int
+	RetryInterval string
+	// Current looks up the zone now served under a name. nil: never prune.
+	Current func(zone string) (NotifyZone, bool)
+}
+
+// NotifyRequest asks the Notifier to NOTIFY a set of targets about a zone.
 type NotifyRequest struct {
 	ZoneName string
-	ZoneData *ZoneData
+	ZoneData NotifyZone
 	RRtype   uint16
 	Targets  []string // []addr:port
 	Urgent   bool
@@ -45,9 +73,9 @@ type NotifyResponse struct {
 	EDE []dns.EDNS0_EDE
 }
 
-// notifyTimeout bounds one NOTIFY exchange. A variable so a test can shorten
+// NotifyTimeout bounds one NOTIFY exchange. A variable so a test can shorten
 // it; nothing else changes it.
-var notifyTimeout = 5 * time.Second
+var NotifyTimeout = 5 * time.Second
 
 // notifyMaxInFlight bounds the NOTIFY exchanges on the wire at once.
 const notifyMaxInFlight = 16
@@ -60,11 +88,8 @@ const notifyPruneInterval = 10 * time.Minute
 // stopped listening; after that it is dropped.
 var notifyResponseWait = time.Minute
 
-// Notifier drains the NOTIFY queue and sends outbound NOTIFYs, signing each with
-// the matching notify-peer's TSIG key (Improvement 2). conf is threaded for the
-// key store. NOTE: tdns-mp pins a published tdns/v2 and calls Notifier at four
-// sites (start_signer/agent/auditor/combiner) — when it bumps the dependency,
-// pass its conf.Config: Notifier(ctx, conf.Config, conf.Config.Internal.NotifyQ).
+// RunNotifier drains the NOTIFY queue and sends outbound NOTIFYs, signing each
+// with the key its zone names for the target.
 //
 // It resends a NOTIFY that gets no answer (#1007, RFC 1996 §3.6), with a
 // growing interval and a bounded number of tries, per target. The sends run
@@ -83,19 +108,19 @@ var notifyResponseWait = time.Minute
 // own schedule, so resending here as well would retry twice and outlive the
 // caller's deadline. A request without one has nobody to retry it, and is
 // resent here.
-func Notifier(ctx context.Context, conf *Config, notifyreqQ chan NotifyRequest) error {
+func RunNotifier(ctx context.Context, cfg NotifierConfig, notifyreqQ <-chan NotifyRequest) error {
 
 	lgDns.Info("NotifierEngine: starting")
-	tracker := conf.Internal.NotifyTracker
+	tracker := cfg.Tracker
 	if tracker == nil {
-		// A daemon that did not create one still resends; it only has no
+		// A program that did not create one still resends; it only has no
 		// pending set (its publishes use the queue) and no state to show.
 		tracker = NewNotifyTracker()
 	}
-	tracker.setDefaults(conf.AuthEngine.NotifyRetries, conf.AuthEngine.NotifyRetryInterval)
+	tracker.setDefaults(cfg.Retries, cfg.RetryInterval)
 	n := &notifier{
 		ctx:     ctx,
-		conf:    conf,
+		sec:     cfg.Security,
 		tracker: tracker,
 		results: make(chan notifyResult, notifyMaxInFlight),
 	}
@@ -116,7 +141,7 @@ func Notifier(ctx context.Context, conf *Config, notifyreqQ chan NotifyRequest) 
 			}
 			n.handle(nr, nr.Downstream)
 		case <-tracker.wake:
-			for _, nr := range tracker.takePending() {
+			for _, nr := range tracker.TakePending() {
 				n.handle(nr, true)
 			}
 		case r := <-n.results:
@@ -124,7 +149,10 @@ func Notifier(ctx context.Context, conf *Config, notifyreqQ chan NotifyRequest) 
 		case <-timer.C:
 			n.resendDue()
 		case <-prune.C:
-			if gone := tracker.prune(Zones.Get, zoneDownstreams); gone > 0 {
+			if cfg.Current == nil {
+				break
+			}
+			if gone := tracker.prune(cfg.Current); gone > 0 {
 				lgDns.Debug("NotifierEngine: released the NOTIFY state of zones no longer served", "targets", gone)
 			}
 		}
@@ -136,7 +164,7 @@ func Notifier(ctx context.Context, conf *Config, notifyreqQ chan NotifyRequest) 
 // it; the tracker it points at has its own lock.
 type notifier struct {
 	ctx     context.Context
-	conf    *Config
+	sec     Security
 	tracker *NotifyTracker
 	results chan notifyResult
 	// running counts the sends on the wire. The rest wait in the two queues,
@@ -153,7 +181,7 @@ type notifier struct {
 // notifyJob is one NOTIFY to one target. batch is set for a request whose
 // caller waits for the aggregate answer; nil for a tracked, resent one.
 type notifyJob struct {
-	zd     *ZoneData
+	zd     NotifyZone
 	rrtype uint16
 	target string
 	batch  *notifyBatch
@@ -161,7 +189,7 @@ type notifyJob struct {
 
 type notifyResult struct {
 	job     notifyJob
-	attempt notifyAttempt
+	attempt NotifyAttempt
 }
 
 // notifyBatch collects the per-target outcomes of one request whose caller is
@@ -184,18 +212,18 @@ func (n *notifier) handle(nr NotifyRequest, downstream bool) {
 	// set -- the last downstream removed -- retires them all, and there is
 	// nothing to send.
 	if downstream {
-		n.tracker.retire(zd.ZoneName, nr.RRtype, nr.Targets)
+		n.tracker.retire(zd.NotifyName(), nr.RRtype, nr.Targets)
 		if len(nr.Targets) == 0 {
 			return
 		}
 	}
-	lgDns.Info("NotifierEngine: will notify", "zone", zd.ZoneName, "type", dns.TypeToString[nr.RRtype], "targets", len(nr.Targets))
+	lgDns.Info("NotifierEngine: will notify", "zone", zd.NotifyName(), "type", dns.TypeToString[nr.RRtype], "targets", len(nr.Targets))
 
-	if rcode, err := zd.notifyPrecheck(nr.RRtype, nr.Targets); err != nil {
+	if rcode, err := zd.NotifyPrecheck(nr.RRtype, nr.Targets); err != nil {
 		if nr.Response != nil {
 			n.respond(nr, rcode, nil, err)
 		} else {
-			lgDns.Warn("NotifierEngine: not sending", "zone", zd.ZoneName, "err", err)
+			lgDns.Warn("NotifierEngine: not sending", "zone", zd.NotifyName(), "err", err)
 		}
 		return
 	}
@@ -205,7 +233,7 @@ func (n *notifier) handle(nr NotifyRequest, downstream bool) {
 		if b.left == 0 {
 			// No target, so no job will finish the batch: answer now, as
 			// SendNotify does, rather than leave the caller to its deadline.
-			rcode, ede, err := b.agg.result(zd.ZoneName, nr.RRtype, 0)
+			rcode, ede, err := b.agg.result(zd.NotifyName(), nr.RRtype, 0)
 			n.respond(nr, rcode, ede, err)
 			return
 		}
@@ -215,7 +243,7 @@ func (n *notifier) handle(nr NotifyRequest, downstream bool) {
 		return
 	}
 	for _, dst := range nr.Targets {
-		if n.tracker.begin(notifyKey{zone: zd.ZoneName, target: dst, rrtype: nr.RRtype}, zd, downstream) {
+		if n.tracker.begin(notifyKey{zone: zd.NotifyName(), target: dst, rrtype: nr.RRtype}, zd, downstream) {
 			n.launch(notifyJob{zd: zd, rrtype: nr.RRtype, target: dst})
 		}
 	}
@@ -249,8 +277,8 @@ func (n *notifier) pump() {
 		}
 		n.running++
 		go func() {
-			lgDns.Debug("NOTIFY: sending", "type", dns.TypeToString[job.rrtype], "zone", job.zd.ZoneName, "target", job.target)
-			a := job.zd.notifyOne(n.ctx, n.conf, job.rrtype, job.target)
+			lgDns.Debug("NOTIFY: sending", "type", dns.TypeToString[job.rrtype], "zone", job.zd.NotifyName(), "target", job.target)
+			a := NotifyOne(n.ctx, job.zd, n.sec, job.rrtype, job.target)
 			select {
 			case n.results <- notifyResult{job: job, attempt: a}:
 			case <-n.ctx.Done():
@@ -269,10 +297,10 @@ func (n *notifier) dropStale(job notifyJob) bool {
 		if ctx == nil || ctx.Err() == nil {
 			return false
 		}
-		n.settle(job, notifyAttempt{err: fmt.Errorf("not sent: the caller stopped waiting: %w", ctx.Err())})
+		n.settle(job, NotifyAttempt{Err: fmt.Errorf("not sent: the caller stopped waiting: %w", ctx.Err())})
 		return true
 	}
-	return n.tracker.dropIfRetired(notifyKey{zone: job.zd.ZoneName, target: job.target, rrtype: job.rrtype})
+	return n.tracker.dropIfRetired(notifyKey{zone: job.zd.NotifyName(), target: job.target, rrtype: job.rrtype})
 }
 
 func (n *notifier) finish(r notifyResult) {
@@ -282,18 +310,18 @@ func (n *notifier) finish(r notifyResult) {
 }
 
 // settle records one job's outcome: in its batch, or in the tracker.
-func (n *notifier) settle(job notifyJob, attempt notifyAttempt) {
+func (n *notifier) settle(job notifyJob, attempt NotifyAttempt) {
 	if b := job.batch; b != nil {
-		b.agg.add(job.zd.ZoneName, job.target, job.rrtype, attempt)
+		b.agg.add(job.zd.NotifyName(), job.target, job.rrtype, attempt)
 		b.left--
 		if b.left == 0 {
-			rcode, ede, err := b.agg.result(job.zd.ZoneName, job.rrtype, len(b.req.Targets))
+			rcode, ede, err := b.agg.result(job.zd.NotifyName(), job.rrtype, len(b.req.Targets))
 			n.respond(b.req, rcode, ede, err)
 		}
 		return
 	}
-	retries, interval := notifyRetryPolicy(job.zd, n.tracker)
-	key := notifyKey{zone: job.zd.ZoneName, target: job.target, rrtype: job.rrtype}
+	retries, interval := n.tracker.Policy(job.zd)
+	key := notifyKey{zone: job.zd.NotifyName(), target: job.target, rrtype: job.rrtype}
 	// The newer version goes out with the ZoneData it came with, not the one
 	// this send used: the zone may have been replaced in between.
 	if again, zd := n.tracker.done(key, attempt, retries, interval, time.Now()); again {
@@ -349,38 +377,6 @@ func (n *notifier) armTimer(timer *time.Timer) {
 	}
 }
 
-// notifyPrecheck refuses a request that cannot be sent at all, with the rcode
-// and error SendNotify has always returned for it.
-func (zd *ZoneData) notifyPrecheck(ntype uint16, targets []string) (int, error) {
-	if zd.ZoneName == "." {
-		return dns.RcodeServerFailure, fmt.Errorf("zone %q: error: zone name not specified. Ignoring notify request", zd.ZoneName)
-	}
-
-	switch ntype {
-	case dns.TypeSOA:
-		// We send to the targets passed in by the caller (derived from the
-		// zone's notify peers), so validate that slice — not zd.Notify, which
-		// can diverge from the actual targets for this request.
-		if len(targets) == 0 {
-			return dns.RcodeServerFailure, fmt.Errorf("zone %q: error: no downstreams. Ignoring notify request", zd.ZoneName)
-		}
-
-	case dns.TypeCSYNC, dns.TypeCDS:
-		// Here we need the parent notify receiver addresses
-		if _, err := zd.ResolveParent(); err != nil {
-			return dns.RcodeServerFailure, fmt.Errorf("zone %q: error: failure locating parent zone name (%v). Ignoring notify request", zd.ZoneName, err)
-		}
-
-	case dns.TypeDNSKEY:
-	//		lookupzone = zonename
-	//		lookupserver = childpri
-
-	default:
-		lgDns.Error("unsupported notify type", "type", dns.TypeToString[ntype])
-	}
-	return dns.RcodeSuccess, nil
-}
-
 // SendNotify sends NOTIFY to every target and aggregates with
 // any-success-wins semantics. On a successful overall outcome (at
 // least one target NOERROR), the returned rcode is NOERROR and EDE
@@ -409,8 +405,8 @@ func (zd *ZoneData) notifyPrecheck(ntype uint16, targets []string) (int, error) 
 // Bounded and short, so it is a known cost rather than a hang. Interrupting it
 // would mean closing the connection on cancellation, as SendUpdate does via
 // exchangeCancellable in childsync_utils.go.
-func (zd *ZoneData) SendNotify(ctx context.Context, conf *Config, ntype uint16, targets []string) (int, []dns.EDNS0_EDE, error) {
-	if rcode, err := zd.notifyPrecheck(ntype, targets); err != nil {
+func SendNotify(ctx context.Context, zd NotifyZone, sec Security, ntype uint16, targets []string) (int, []dns.EDNS0_EDE, error) {
+	if rcode, err := zd.NotifyPrecheck(ntype, targets); err != nil {
 		return rcode, nil, err
 	}
 
@@ -419,69 +415,69 @@ func (zd *ZoneData) SendNotify(ctx context.Context, conf *Config, ntype uint16, 
 		// Honor cancellation between targets so daemon shutdown
 		// doesn't block for len(targets)*Timeout.
 		if err := ctx.Err(); err != nil {
-			lgDns.Warn("NOTIFY: context cancelled, aborting remaining targets", "zone", zd.ZoneName, "remaining", len(targets)-i, "err", err)
+			lgDns.Warn("NOTIFY: context cancelled, aborting remaining targets", "zone", zd.NotifyName(), "remaining", len(targets)-i, "err", err)
 			break
 		}
-		lgDns.Info("NOTIFY: sending", "type", dns.TypeToString[ntype], "zone", zd.ZoneName, "target", dst)
-		agg.add(zd.ZoneName, dst, ntype, zd.notifyOne(ctx, conf, ntype, dst))
+		lgDns.Info("NOTIFY: sending", "type", dns.TypeToString[ntype], "zone", zd.NotifyName(), "target", dst)
+		agg.add(zd.NotifyName(), dst, ntype, NotifyOne(ctx, zd, sec, ntype, dst))
 	}
-	return agg.result(zd.ZoneName, ntype, len(targets))
+	return agg.result(zd.NotifyName(), ntype, len(targets))
 }
 
-// notifyAttempt is the outcome of one NOTIFY to one target.
-type notifyAttempt struct {
-	rcode int
-	ede   []dns.EDNS0_EDE
-	// err: no usable reply -- a timeout or a network error. Worth resending.
-	err error
-	// setupErr: the message could not be signed, so nothing was sent. A
+// NotifyAttempt is the outcome of one NOTIFY to one target.
+type NotifyAttempt struct {
+	Rcode int
+	EDE   []dns.EDNS0_EDE
+	// Err: no usable reply -- a timeout or a network error. Worth resending.
+	Err error
+	// SetupErr: the message could not be signed, so nothing was sent. A
 	// configuration error; resending changes nothing.
-	setupErr error
-	overTCP  bool
+	SetupErr error
+	OverTCP  bool
 }
 
-// notifyOne sends one NOTIFY to one target. An ICMP port unreachable on UDP
+// NotifyOne sends one NOTIFY to one target. An ICMP port unreachable on UDP
 // (ECONNREFUSED on the connected socket) is answered with one immediate try over
 // TCP, as BIND does: the receiver may listen on TCP alone, and a refusal is not
 // a lost packet that waiting would cure.
-func (zd *ZoneData) notifyOne(ctx context.Context, conf *Config, ntype uint16, dst string) notifyAttempt {
-	a := zd.notifyOneOver(ctx, conf, ntype, dst, "udp")
-	if a.err != nil && errors.Is(a.err, syscall.ECONNREFUSED) {
-		lgDns.Debug("NOTIFY: refused over UDP; retrying over TCP", "zone", zd.ZoneName, "target", dst)
-		a = zd.notifyOneOver(ctx, conf, ntype, dst, "tcp")
-		a.overTCP = true
+func NotifyOne(ctx context.Context, zd NotifyZone, sec Security, ntype uint16, dst string) NotifyAttempt {
+	a := NotifyOneOver(ctx, zd, sec, ntype, dst, "udp")
+	if a.Err != nil && errors.Is(a.Err, syscall.ECONNREFUSED) {
+		lgDns.Debug("NOTIFY: refused over UDP; retrying over TCP", "zone", zd.NotifyName(), "target", dst)
+		a = NotifyOneOver(ctx, zd, sec, ntype, dst, "tcp")
+		a.OverTCP = true
 	}
 	return a
 }
 
-// notifyOneOver builds, signs and sends one NOTIFY over network. Built afresh
+// NotifyOneOver builds, signs and sends one NOTIFY over network. Built afresh
 // for every attempt: a resend needs a new TSIG time stamp (a reused one goes
 // stale and is refused as BADTIME) and the SOA as served now.
-func (zd *ZoneData) notifyOneOver(ctx context.Context, conf *Config, ntype uint16, dst, network string) notifyAttempt {
-	m := zd.notifyMsg(ntype)
+func NotifyOneOver(ctx context.Context, zd NotifyZone, sec Security, ntype uint16, dst, network string) NotifyAttempt {
+	m := NotifyMsg(zd, ntype)
 
 	// Sign the NOTIFY with the matching notify-peer's key (NOKEY => unsigned).
-	provider, serr := SignForPeer(m, zd.notifyKeyFor(dst), conf)
+	provider, serr := SignForPeer(m, zd.NotifyKeyFor(dst), sec)
 	if serr != nil {
-		return notifyAttempt{setupErr: serr}
+		return NotifyAttempt{SetupErr: serr}
 	}
 	if network == "udp" {
-		dropOversizedNotifySOA(m, zd.ZoneName)
+		DropOversizedNotifySOA(m, zd.NotifyName())
 	}
-	c := &dns.Client{Net: network, Timeout: notifyTimeout, TsigProvider: provider}
-	zd.bindNotifySrc(ctx, c, dst)
+	c := &dns.Client{Net: network, Timeout: NotifyTimeout, TsigProvider: provider}
+	bindNotifySrc(ctx, zd, c, dst)
 
 	lgDns.Debug("sending NOTIFY message", "msg", m.String())
 
 	res, _, err := c.ExchangeContext(ctx, m, dst)
 	if err != nil {
-		return notifyAttempt{err: err}
+		return NotifyAttempt{Err: err}
 	}
-	return notifyAttempt{rcode: res.Rcode, ede: extractEDEFromMsg(res)}
+	return NotifyAttempt{Rcode: res.Rcode, EDE: extractEDEFromMsg(res)}
 }
 
-// bindNotifySrc makes c send from the zone's effective transfer source: the
-// zone's transfer-src, else authengine.transfer-src (#1062). AXFR and the SOA
+// bindNotifySrc makes c send from the zone's notify sources, its effective
+// transfer source (#1062). AXFR and the SOA
 // probe bind it since #409; NOTIFY did not, so on a host with more than one
 // address it left from whichever address the kernel chose, and a downstream
 // whose allow-notify names the published address refused it. The downstream
@@ -490,24 +486,18 @@ func (zd *ZoneData) notifyOneOver(ctx context.Context, conf *Config, ntype uint1
 // The pick is bindClientSrc's, so it is the probe's: per address family, UDP
 // or TCP as c.Net already says, and a family with no configured source leaves
 // c unbound. No transfer-src at all leaves c as it was.
-func (zd *ZoneData) bindNotifySrc(ctx context.Context, c *dns.Client, dst string) {
-	// A config-update refresh replaces zd.TransferSrc under zd.mu, and NOTIFY
-	// runs on the Notifier's worker goroutines, so copy the list under the lock.
-	// The lookup below runs outside it. No NOTIFY caller holds zd.mu.
-	zd.mu.Lock()
-	srcs, tier := zd.EffectiveTransferSrcWithSource()
-	srcs = append([]string(nil), srcs...)
-	zd.mu.Unlock()
+func bindNotifySrc(ctx context.Context, zd NotifyZone, c *dns.Client, dst string) {
+	srcs, tier := zd.NotifySources()
 	if len(srcs) == 0 {
 		return
 	}
 	// A hostname target is resolved to learn its family. Bound that lookup by
 	// the exchange's own budget, so a slow resolver cannot hold the send longer
 	// than an unanswered NOTIFY would.
-	bctx, cancel := context.WithTimeout(ctx, notifyTimeout)
+	bctx, cancel := context.WithTimeout(ctx, NotifyTimeout)
 	defer cancel()
-	if src := bindClientSrc(bctx, c, dst, srcs); src != nil {
-		lgDns.Debug("NOTIFY: binding source address", "zone", zd.ZoneName, "target", dst,
+	if src := BindClientSrc(bctx, c, dst, srcs); src != nil {
+		lgDns.Debug("NOTIFY: binding source address", "zone", zd.NotifyName(), "target", dst,
 			"src", src.String(), "net", c.Net, "from", tier)
 		return
 	}
@@ -515,7 +505,7 @@ func (zd *ZoneData) bindNotifySrc(ctx context.Context, c *dns.Client, dst string
 	// other. But the NOTIFY then leaves from the kernel's choice, which is what
 	// transfer-src is there to prevent, so say so.
 	lgDns.Warn("NOTIFY: no configured transfer-src matches this target's family; sending unbound",
-		"zone", zd.ZoneName, "target", dst, "configured", srcs, "from", tier)
+		"zone", zd.NotifyName(), "target", dst, "configured", srcs, "from", tier)
 }
 
 // notifyAggregate folds per-target outcomes into SendNotify's any-success-wins
@@ -530,28 +520,28 @@ type notifyAggregate struct {
 	attemptedTargets  int
 }
 
-func (g *notifyAggregate) add(zone, dst string, ntype uint16, a notifyAttempt) {
+func (g *notifyAggregate) add(zone, dst string, ntype uint16, a NotifyAttempt) {
 	switch {
-	case a.setupErr != nil:
-		lgDns.Error("NOTIFY: TSIG sign setup failed, skipping target", "zone", zone, "target", dst, "err", a.setupErr)
-		g.lastSetupErr = a.setupErr
+	case a.SetupErr != nil:
+		lgDns.Error("NOTIFY: TSIG sign setup failed, skipping target", "zone", zone, "target", dst, "err", a.SetupErr)
+		g.lastSetupErr = a.SetupErr
 		return
-	case a.err != nil:
+	case a.Err != nil:
 		g.attemptedTargets++
-		lgDns.Warn("NOTIFY: dns.Exchange failed, trying next target", "target", dst, "type", dns.TypeToString[ntype], "err", a.err)
+		lgDns.Warn("NOTIFY: dns.Exchange failed, trying next target", "target", dst, "type", dns.TypeToString[ntype], "err", a.Err)
 		return
 	}
 	g.attemptedTargets++
-	if a.rcode != dns.RcodeSuccess {
-		lgDns.Warn("NOTIFY: bad rcode from target", "target", dst, "rcode", dns.RcodeToString[a.rcode])
-		g.lastFailRcode = a.rcode
-		g.lastFailEDE = a.ede
+	if a.Rcode != dns.RcodeSuccess {
+		lgDns.Warn("NOTIFY: bad rcode from target", "target", dst, "rcode", dns.RcodeToString[a.Rcode])
+		g.lastFailRcode = a.Rcode
+		g.lastFailEDE = a.EDE
 		g.haveLastFailRcode = true
 		return
 	}
 	lgDns.Debug("NOTIFY: got NOERROR back", "target", dst)
 	if g.successCount == 0 {
-		g.firstSuccessEDE = a.ede
+		g.firstSuccessEDE = a.EDE
 	}
 	g.successCount++
 }
@@ -583,17 +573,7 @@ func (g *notifyAggregate) result(zone string, ntype uint16, total int) (int, []d
 	return dns.RcodeSuccess, g.firstSuccessEDE, nil
 }
 
-// notifySOA returns a copy of the SOA the zone is serving, or nil when nothing
-// is published. A copy, because the snapshot's SOA is shared with every reader.
-func (zd *ZoneData) notifySOA() dns.RR {
-	snap := zd.publishedSnapshot()
-	if snap == nil || snap.SOA == nil {
-		return nil
-	}
-	return dns.Copy(snap.SOA)
-}
-
-// notifyMsg builds the NOTIFY for ntype, unsigned.
+// NotifyMsg builds the NOTIFY for ntype, unsigned.
 //
 // A NOTIFY(SOA) carries the SOA being served (RFC 1996 §3.7). It is optional
 // in the RFC and required here: without it the receiver cannot tell whether it
@@ -601,37 +581,37 @@ func (zd *ZoneData) notifySOA() dns.RR {
 // serial" for every NOTIFY. It is a copy (notifySOA), and goes in before the
 // TSIG stamp, so the signature covers it. The other NOTIFY types carry
 // nothing: their receiver fetches and validates the RRset itself.
-func (zd *ZoneData) notifyMsg(ntype uint16) *dns.Msg {
+func NotifyMsg(zd NotifyZone, ntype uint16) *dns.Msg {
 	m := new(dns.Msg)
-	m.SetNotify(zd.ZoneName)
-	m.Question = []dns.Question{{Name: zd.ZoneName, Qtype: ntype, Qclass: dns.ClassINET}}
+	m.SetNotify(zd.NotifyName())
+	m.Question = []dns.Question{{Name: zd.NotifyName(), Qtype: ntype, Qclass: dns.ClassINET}}
 	if ntype == dns.TypeSOA {
-		if soa := zd.notifySOA(); soa != nil {
+		if soa := zd.NotifySOA(); soa != nil {
 			m.Answer = []dns.RR{soa}
 		} else {
-			lgDns.Debug("NOTIFY: no published SOA to include", "zone", zd.ZoneName)
+			lgDns.Debug("NOTIFY: no published SOA to include", "zone", zd.NotifyName())
 		}
 	}
 	return m
 }
 
-// notifyTsigMACRoom is the room left for a TSIG MAC when sizing a signed
+// NotifyTsigMACRoom is the room left for a TSIG MAC when sizing a signed
 // NOTIFY: the TSIG record is attached before sending but its MAC is computed
 // as the message is packed, and SHA-512's is the largest.
-const notifyTsigMACRoom = 64
+const NotifyTsigMACRoom = 64
 
-// dropOversizedNotifySOA leaves the SOA out of a NOTIFY that would not fit in
+// DropOversizedNotifySOA leaves the SOA out of a NOTIFY that would not fit in
 // the 512 octets a UDP message without EDNS may use (RFC 1035 §4.2.1). The SOA
 // is only a hint, and a NOTIFY without it is still a NOTIFY. Called after the
 // TSIG record is attached, so its size is counted; room for its MAC is added
 // only when there is one.
-func dropOversizedNotifySOA(m *dns.Msg, zone string) {
+func DropOversizedNotifySOA(m *dns.Msg, zone string) {
 	if len(m.Answer) == 0 {
 		return
 	}
 	size := m.Len()
 	if m.IsTsig() != nil {
-		size += notifyTsigMACRoom
+		size += NotifyTsigMACRoom
 	}
 	if size > dns.MinMsgSize {
 		lgDns.Info("NOTIFY: leaving out the SOA, which would take the message past 512 octets",
@@ -658,12 +638,4 @@ func extractEDEFromMsg(msg *dns.Msg) []dns.EDNS0_EDE {
 		}
 	}
 	return out
-}
-
-// zoneDownstreams returns the zone's downstream NOTIFY targets, as a publish
-// computes them.
-func zoneDownstreams(zd *ZoneData) []string {
-	zd.mu.Lock()
-	defer zd.mu.Unlock()
-	return peerAddrs(zd.Notify)
 }

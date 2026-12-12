@@ -21,6 +21,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -244,10 +245,10 @@ func TestParseIxfrDeltas(t *testing.T) {
 			}
 			// Boundary SOAs are delimiters: nothing in a section is an SOA.
 			for _, st := range steps {
-				for _, rr := range append(append([]dns.RR{}, st.removed...), st.added...) {
+				for _, rr := range append(append([]dns.RR{}, st.Removed...), st.Added...) {
 					if _, isSOA := rr.(*dns.SOA); isSOA {
 						t.Errorf("step %d→%d carries an SOA inside a section; boundary SOAs are delimiters",
-							st.from, st.to)
+							st.From, st.To)
 					}
 				}
 			}
@@ -278,10 +279,10 @@ func TestParseIxfrDeltasChainsToTheBookend(t *testing.T) {
 	}
 	prev := uint32(7)
 	for _, st := range steps {
-		if st.from != prev {
-			t.Errorf("step starts at %d, previous ended at %d", st.from, prev)
+		if st.From != prev {
+			t.Errorf("step starts at %d, previous ended at %d", st.From, prev)
 		}
-		prev = st.to
+		prev = st.To
 	}
 	if removed, added := countIxfrRRs(steps); removed != 3 || added != 3 {
 		t.Errorf("counted %d removed / %d added, want 3 / 3", removed, added)
@@ -440,7 +441,7 @@ func TestApplyIxfrRefusesUnsignedLeftovers(t *testing.T) {
 	}
 
 	// A step that removes the signature and leaves the A RRset in place.
-	steps := []ixfrStep{{from: 7, to: 8, removed: []dns.RR{sigRR}}}
+	steps := []ixfrStep{{From: 7, To: 8, Removed: []dns.RR{sigRR}}}
 	if err := applyIxfrSteps("example.", data, signed, steps); err == nil {
 		t.Error("apply accepted a delta that leaves www.example. A unsigned; " +
 			"it would publish and fail validation at resolvers, with nothing " +
@@ -449,7 +450,7 @@ func TestApplyIxfrRefusesUnsignedLeftovers(t *testing.T) {
 
 	// The same removal is fine when the RRset goes with it.
 	data2, signed2 := materializeForIxfr(zd.publishedSnapshot(), nil)
-	steps2 := []ixfrStep{{from: 7, to: 8, removed: []dns.RR{
+	steps2 := []ixfrStep{{From: 7, To: 8, Removed: []dns.RR{
 		sigRR, ixA(t, "www.example.", "10.0.0.3"),
 	}}}
 	if err := applyIxfrSteps("example.", data2, signed2, steps2); err != nil {
@@ -462,7 +463,7 @@ func TestApplyIxfrRefusesUnsignedLeftovers(t *testing.T) {
 func TestApplyIxfrAbortsOnUnmatchedDelete(t *testing.T) {
 	zd := ixBase(t, ixApplyZone)
 	data, signed := materializeForIxfr(zd.publishedSnapshot(), nil)
-	steps := []ixfrStep{{from: 7, to: 8, removed: []dns.RR{
+	steps := []ixfrStep{{From: 7, To: 8, Removed: []dns.RR{
 		ixA(t, "www.example.", "192.0.2.99"), // never in the zone
 	}}}
 	if err := applyIxfrSteps("example.", data, signed, steps); err == nil {
@@ -526,7 +527,7 @@ func TestApplyIxfrEndToEnd(t *testing.T) {
 func TestApplyIxfrRemovesEmptiedOwners(t *testing.T) {
 	zd := ixBase(t, ixApplyZone)
 	data, signed := materializeForIxfr(zd.publishedSnapshot(), nil)
-	steps := []ixfrStep{{from: 7, to: 8, removed: []dns.RR{
+	steps := []ixfrStep{{From: 7, To: 8, Removed: []dns.RR{
 		ixA(t, "www.example.", "10.0.0.3"),
 		mustRR(t, "www.example.\t3600\tIN\tAAAA\t2001:db8::3"),
 	}}}
@@ -1167,14 +1168,14 @@ func TestApplyIxfrRefusesDuplicateAdds(t *testing.T) {
 	data, signed := materializeForIxfr(zd.publishedSnapshot(), nil)
 
 	// www.example. already holds 10.0.0.3 in the base zone.
-	steps := []ixfrStep{{from: 7, to: 8, added: []dns.RR{ixA(t, "www.example.", "10.0.0.3")}}}
+	steps := []ixfrStep{{From: 7, To: 8, Added: []dns.RR{ixA(t, "www.example.", "10.0.0.3")}}}
 	if err := applyIxfrSteps("example.", data, signed, steps); err == nil {
 		t.Error("apply accepted an add of a record already present; the zone would " +
 			"hold the same RR twice")
 	}
 	// The same record at a different value is an ordinary add.
 	data2, signed2 := materializeForIxfr(zd.publishedSnapshot(), nil)
-	steps2 := []ixfrStep{{from: 7, to: 8, added: []dns.RR{ixA(t, "www.example.", "10.0.0.99")}}}
+	steps2 := []ixfrStep{{From: 7, To: 8, Added: []dns.RR{ixA(t, "www.example.", "10.0.0.99")}}}
 	if err := applyIxfrSteps("example.", data2, signed2, steps2); err != nil {
 		t.Errorf("apply refused a genuine add: %v", err)
 	}
@@ -1190,11 +1191,11 @@ func TestApplyIxfrRefusesStrippedNSECSignature(t *testing.T) {
 	zd := ixBase(t, ixApplyZone+nsec+"\n"+nsig+"\n")
 
 	data, signed := materializeForIxfr(zd.publishedSnapshot(), nil)
-	if !signed[signedKey{owner: "example.", rrtype: dns.TypeNSEC}] {
+	if !signed[signedKey{Owner: "example.", Type: dns.TypeNSEC}] {
 		t.Fatal("the NSEC's signature was not recorded; the check below cannot fire")
 	}
 
-	steps := []ixfrStep{{from: 7, to: 8, removed: []dns.RR{mustRR(t, nsig)}}}
+	steps := []ixfrStep{{From: 7, To: 8, Removed: []dns.RR{mustRR(t, nsig)}}}
 	if err := applyIxfrSteps("example.", data, signed, steps); err == nil {
 		t.Error("apply accepted a delta that strips an NSEC's signature while " +
 			"leaving the NSEC in place")
@@ -1202,7 +1203,7 @@ func TestApplyIxfrRefusesStrippedNSECSignature(t *testing.T) {
 
 	// Removing the NSEC together with its signature is fine.
 	data2, signed2 := materializeForIxfr(zd.publishedSnapshot(), nil)
-	steps2 := []ixfrStep{{from: 7, to: 8, removed: []dns.RR{mustRR(t, nsig), mustRR(t, nsec)}}}
+	steps2 := []ixfrStep{{From: 7, To: 8, Removed: []dns.RR{mustRR(t, nsig), mustRR(t, nsec)}}}
 	if err := applyIxfrSteps("example.", data2, signed2, steps2); err != nil {
 		t.Errorf("apply refused removing an NSEC and its signature together: %v", err)
 	}
@@ -1416,9 +1417,9 @@ capped.example.	3600	IN	A	10.6.6.6
 	addr, stop := startBadIxfrPrimary(t, newer, bad)
 	defer stop()
 
-	prev := maxIxfrResponseRRs
-	maxIxfrResponseRRs = 2
-	t.Cleanup(func() { maxIxfrResponseRRs = prev })
+	prev := xfr.MaxIxfrResponseRRs
+	xfr.MaxIxfrResponseRRs = 2
+	t.Cleanup(func() { xfr.MaxIxfrResponseRRs = prev })
 
 	zd := ixfrTestSecondary(t, ixApplyZone, addr, nil)
 	zd.IncomingSerial = 7
@@ -1504,10 +1505,10 @@ healed.example.	3600	IN	A	10.8.8.8
 func ixCowSteps(t testing.TB) []ixfrStep {
 	t.Helper()
 	return []ixfrStep{{
-		from:    7,
-		to:      8,
-		removed: []dns.RR{ixA(t, "www.example.", "10.0.0.3")},
-		added:   []dns.RR{ixA(t, "www.example.", "10.0.0.9")},
+		From:    7,
+		To:      8,
+		Removed: []dns.RR{ixA(t, "www.example.", "10.0.0.3")},
+		Added:   []dns.RR{ixA(t, "www.example.", "10.0.0.9")},
 	}}
 }
 
@@ -1624,7 +1625,7 @@ func TestApplyDoesNotDisturbThePublishedSnapshot(t *testing.T) {
 func TestIxfrTouchedOwnersIncludesTheApex(t *testing.T) {
 	steps := ixCowSteps(t)
 	for _, st := range steps {
-		for _, rr := range append(append([]dns.RR{}, st.removed...), st.added...) {
+		for _, rr := range append(append([]dns.RR{}, st.Removed...), st.Added...) {
 			if core.CanonicalizeName(rr.Header().Name) == "example." {
 				t.Fatal("precondition: this delta must not mention the apex, " +
 					"or it cannot show that the apex is added unconditionally")
@@ -1667,13 +1668,13 @@ func TestDeltaThroughSharedOwnersMatchesTheApply(t *testing.T) {
 		return out
 	}
 	gotRem, gotAdd := flat(removed), flat(added)
-	if len(gotRem) != 1 || gotRem[0] != steps[0].removed[0].String() {
+	if len(gotRem) != 1 || gotRem[0] != steps[0].Removed[0].String() {
 		t.Errorf("delta removed %v; the applied change removed %s",
-			gotRem, steps[0].removed[0].String())
+			gotRem, steps[0].Removed[0].String())
 	}
-	if len(gotAdd) != 1 || gotAdd[0] != steps[0].added[0].String() {
+	if len(gotAdd) != 1 || gotAdd[0] != steps[0].Added[0].String() {
 		t.Errorf("delta added %v; the applied change added %s",
-			gotAdd, steps[0].added[0].String())
+			gotAdd, steps[0].Added[0].String())
 	}
 }
 

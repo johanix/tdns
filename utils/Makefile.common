@@ -225,8 +225,18 @@ check-names:
 	@cd $(TDNS_ROOT)/tools/namecheck && go build -o /tmp/tdns-namecheck .
 	@cd $(TDNS_ROOT) && /tmp/tdns-namecheck v2 cmdv2
 
+# v2/xfr is what a program embeds to do zone transfer without the rest of tdns,
+# so it may use v2/core and v2/edns0 and nothing else of ours.
+check-xfr-deps:
+	@deps=$$(cd $(TDNS_ROOT)/v2/xfr && go list -deps .) || exit 1; \
+	bad=$$(printf '%s\n' "$$deps" | grep '^github.com/johanix/tdns/' \
+		| grep -vE '^github.com/johanix/tdns/v2/(xfr|core|edns0)(/|$$)' || true); \
+	if [ -n "$$bad" ]; then \
+		echo "v2/xfr must not depend on:"; echo "$$bad"; exit 1; \
+	fi
+
 # Every gate, in one target. Cheap enough to run before every commit.
-check: check-no-mutators check-names
+check: check-no-mutators check-names check-xfr-deps
 
 test:
 	$(ALGS_ENV) $(GO) test -v -cover

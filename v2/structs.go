@@ -6,27 +6,15 @@ package tdns
 import (
 	"crypto"
 	"database/sql"
-	"log"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
 	edns0 "github.com/johanix/tdns/v2/edns0"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
-
-type ZoneStore uint8
-
-const (
-	XfrZone ZoneStore = iota + 1
-	MapZone
-)
-
-var ZoneStoreToString = map[ZoneStore]string{
-	XfrZone: "XfrZone",
-	MapZone: "MapZone",
-}
 
 // zoneStoreToConfigToken maps a ZoneStore to its CANONICAL config-file token
 // ("map"/"slice"/"xfr") — the form parseZoneStore reads. This is deliberately
@@ -103,6 +91,10 @@ type ZoneRefreshAnalysis struct {
 }
 
 type ZoneData struct {
+	// Zone is the part transfer needs (name, data, serials, peers and ACLs),
+	// shared with programs that embed only v2/xfr. It has no lock of its own:
+	// mu guards it.
+	xfr.Zone
 	mu sync.Mutex
 	// policyApplyMu serializes a full DNSSEC-policy apply (rebind → re-sign →
 	// persist → revert) for this zone. It is the OUTERMOST lock of that
@@ -126,12 +118,7 @@ type ZoneData struct {
 	// drops the persist if the live generation no longer matches — closing the
 	// resurrection race where a mid-flight refresh re-writes a deleted zone.
 	generation atomic.Uint64
-	ZoneName   string
-	ZoneStore  ZoneStore // 1 = "xfr", 2 = "map". An xfr zone only supports xfr related ops
 	ZoneType   ZoneType
-	ApexLen    int
-	//	RRs            RRArray
-	Data *core.NameMap[OwnerData]
 	// 20260415 johani: MP    *ZoneMPExtension // Multi-provider state; nil for non-MP zones
 	Ready bool // true if zd.Data has been populated (from file or upstream)
 	// Status is the positive-lifecycle state (pending -> loading -> ready),
@@ -140,10 +127,7 @@ type ZoneData struct {
 	// FirstZoneLoad without rewriting their consumers.
 	Status ZoneStatus
 
-	Logger *log.Logger
 	// ZoneFile           string // TODO: Remove this
-	IncomingSerial uint32 // SOA serial that we got from upstream
-	CurrentSerial  uint32 // SOA serial after local bumping
 	// OutboundSoaSerial is the PER-ZONE outbound serial mode (keep | unixtime
 	// | persist), sourced from the zone's config (possibly via its template).
 	// Empty means "inherit the server-global authengine.outbound-soa-serial".
@@ -163,15 +147,9 @@ type ZoneData struct {
 	// a globally-configured source is reported as coming from the zone.
 	TransferSrcTier string
 	FirstZoneLoad   bool // true until first zone data has been loaded
-	Verbose         bool
 	Debug           bool
 	IxfrChain       []Ixfr
 	PrimariesConf   []PeerConf // as-written primaries; persisted; re-resolved each load (P3)
-	Upstreams       []PeerConf // resolved addr:port tuples; runtime-only; used for transfer
-	Notify          []PeerConf // downstream secondaries that we notify (addr + key)
-	AllowNotify     []AclEntry // secondary: who may NOTIFY us; empty => accept from resolved primaries
-	Downstreams     []AclEntry // primary: who may AXFR from us (provide-xfr ACL); empty => deny
-	DownstreamAuth  []string   // acceptable transfer-auth mechanism classes (empty => unrestricted); see authorizeTransfer
 	Zonefile        string
 	// Template names the config template an API-provisioned zone was expanded
 	// from (zone add --template). Persisted in the dynamic config entry so a
@@ -712,39 +690,6 @@ type ZoneData struct {
 func (zd *ZoneData) Lock()   { zd.mu.Lock() }
 func (zd *ZoneData) Unlock() { zd.mu.Unlock() }
 
-// NOKEY is the built-in sentinel key name meaning "no TSIG, unauthenticated".
-// Every PeerConf carries a key name; NOKEY makes the no-TSIG choice explicit.
-// It is a reserved name: a keys.tsig[] entry named NOKEY is rejected at parse.
-const NOKEY = "NOKEY"
-
-// PeerConf is a replication peer reference: an address plus a TSIG key name.
-// Used for the upstream primary (secondary zones) and downstream notify peers
-// (primary zones). Key is mandatory and explicit; NOKEY means unauthenticated.
-// The Legacy field is set by stringToPeerConfHook when a bare-string value is
-// found in config (pre-migration shape); a non-empty Legacy quarantines the
-// zone to ERROR at validation rather than aborting the whole-file decode.
-type PeerConf struct {
-	Addr   string `yaml:"addr" mapstructure:"addr"`
-	Key    string `yaml:"key" mapstructure:"key"`
-	Legacy string `yaml:"-" mapstructure:"-"` // bare-string marker; not config
-
-	// PeersRef holds the ids of a `- peers: [ id, ... ]` reference entry
-	// (see the peers: block, v2/peers.go). Consumed (and cleared) by
-	// expandPeerList at parse time; post-expansion lists never contain
-	// reference entries.
-	PeersRef []string `yaml:"peers" mapstructure:"peers"`
-
-	// XoT (XFR-over-TLS, RFC 9103) fields. All optional; an empty Transport
-	// means Do53 and preserves pre-XoT behavior exactly. TSIG (Key) remains
-	// orthogonal: RFC 9103 allows TSIG and TLS together, so a peer may have
-	// both a TLS auth mode and a TSIG key. Validated by validatePeerXoT.
-	Transport string   `yaml:"transport" mapstructure:"transport"` // "" | do53 | dot
-	TLSAuth   string   `yaml:"tls-auth" mapstructure:"tls-auth"`   // pin | dane | pkix (required for dot)
-	TLSName   string   `yaml:"tls-name" mapstructure:"tls-name"`   // SNI + DANE base name; defaults to the Addr hostname
-	Pins      []string `yaml:"pins" mapstructure:"pins"`           // base64 SPKI SHA-256 pins (tls-auth: pin)
-	CAFile    string   `yaml:"ca-file" mapstructure:"ca-file"`     // PEM bundle (tls-auth: pkix); empty = system roots
-}
-
 // ZoneConf represents the external config for a zone; it contains no zone data
 type ZoneConf struct {
 	Name              string `validate:"required"`
@@ -1248,48 +1193,6 @@ type DnssecPolicyTTLS struct {
 	// expressed a TTL. Zero means no fallback (TTL may remain 0 until set
 	// elsewhere). Bounds sigvalidity.ds at config-load time.
 	DS uint32
-}
-
-type Ixfr struct {
-	FromSerial uint32
-	ToSerial   uint32
-	// FromSOA/ToSOA are the bracketing SOA RRs for this difference sequence,
-	// stored as full RRs because SOA RDATA (timers/MNAME) may change between
-	// serials — rewriting the current SOA's serial would not reproduce them.
-	FromSOA *dns.SOA
-	ToSOA   *dns.SOA
-	Removed []core.RRset
-	Added   []core.RRset
-	// EstBytes is the estimated wire size of this link (RRs + bracket SOAs),
-	// used for the byte-bounded chain trim.
-	EstBytes int
-}
-
-type OwnerData struct {
-	Name    string
-	RRtypes *RRTypeStore
-
-	// NSEC holds this owner's denial-of-existence record and its signature,
-	// as a property rather than as an RRset inside RRtypes.
-	//
-	// It is derived data: the signer computes it from the shape of the zone,
-	// and nothing outside the signer may author it. RRSIGs are already held
-	// this way -- as a field on the RRset they cover -- and the placement is
-	// what keeps two whole classes of bug unrepresentable:
-	//
-	//   - a name whose last real RRset is deleted has nothing left in RRtypes,
-	//     so it stops existing, instead of lingering for ever with only its own
-	//     NSEC to keep it alive and the chain asserting that it exists;
-	//
-	//   - the delta journal flattens rrset.RRs from the owner's RRtypes, so a
-	//     regenerated NSEC cannot be recorded there as though an operator had
-	//     written it, and cannot then be replayed or reported as a conflict
-	//     against a zone file.
-	//
-	// It is emitted to the wire like any other record: zone file, AXFR, IXFR
-	// and the ZONEMD digest all include it. See
-	// docs/2026-08-22-nsec-chain-correctness.md §3.
-	NSEC core.RRset
 }
 
 type ChildDelegationData struct {
