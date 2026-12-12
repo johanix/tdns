@@ -89,6 +89,10 @@ type NotifyTracker struct {
 	pending map[string]NotifyRequest
 	wake    chan struct{}
 
+	// dispatch is held while the Notifier turns pending requests into target
+	// state, and by forget: in between, a request is in neither.
+	dispatch sync.Mutex
+
 	// The server-wide resend settings (authengine), resolved when the
 	// Notifier starts. A zone's own settings override them.
 	retries  int
@@ -167,6 +171,8 @@ func (t *NotifyTracker) Mark(req NotifyRequest) {
 // added since under the same name.
 func (t *NotifyTracker) forget(zd NotifyZone) {
 	name := zd.NotifyName()
+	t.dispatch.Lock()
+	defer t.dispatch.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if req, ok := t.pending[name]; ok && req.ZoneData == zd {
@@ -612,19 +618,13 @@ func (t *NotifyTracker) Policy(z NotifyZone) (int, time.Duration) {
 	retries, interval := t.retries, t.interval
 	t.mu.Unlock()
 	own, ownInterval := z.NotifyRetry()
-	if own != nil {
+	if own != nil && *own >= 0 { // negative is unset, as ValidNotifyRetries has it
 		retries = *own
 	}
 	if ownInterval > 0 {
 		interval = ownInterval
 	}
 	return retries, interval
-}
-
-// Track records a NOTIFY the caller sends itself, so that it shows in Status
-// and is retired and pruned like any other.
-func (t *NotifyTracker) Track(zone, target string, rrtype uint16, z NotifyZone, downstream bool) bool {
-	return t.begin(notifyKey{zone: zone, target: target, rrtype: rrtype}, z, downstream)
 }
 
 // SetDefaults sets the server-wide resend settings. RunNotifier does this from

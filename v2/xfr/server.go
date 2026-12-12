@@ -13,6 +13,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -71,6 +72,7 @@ type Server struct {
 	// run is Run's context, nil when Run is not running: a zone added while it
 	// runs gets its refresh loop from AddZone.
 	run   context.Context
+	ran   bool           // Run has been called
 	loops sync.WaitGroup // the refresh loops
 }
 
@@ -80,7 +82,7 @@ type Served struct {
 
 	server *Server
 	conf   ZoneConfig
-	snap   atomic.Pointer[Snapshot]
+	cur    atomic.Pointer[held]
 	mu     sync.Mutex // serializes publishing
 	wake   chan struct{}
 	// stop ends the refresh loop, and stopped is closed when it has ended; both
@@ -88,10 +90,35 @@ type Served struct {
 	stop    context.CancelFunc
 	stopped chan struct{}
 	removed bool // guarded by mu
-	// confirmed: when an upstream last showed the secondary's copy current.
-	confirmed atomic.Int64
-	last      atomic.Pointer[round]
-	failed    bool // never loaded, and a round has failed; refresh loop only
+	// removing: RemoveZone is under way. Guarded by server.mu.
+	removing bool
+	last     atomic.Pointer[round]
+	failed   bool // never loaded, and a round has failed; refresh loop only
+}
+
+// held is the version a zone has and when that was last shown current, as one
+// value: a reader never takes one version with another's time.
+type held struct {
+	snap *Snapshot
+	// confirmed: when an upstream last showed the secondary's copy current, in
+	// Unix nanoseconds.
+	confirmed int64
+}
+
+// current is the version the zone has, served or not; zero with none.
+func (z *Served) current() held {
+	if h := z.cur.Load(); h != nil {
+		return *h
+	}
+	return held{}
+}
+
+// confirm records that an upstream has just shown the copy current. For a
+// secondary, whose versions its refresh loop alone installs.
+func (z *Served) confirm() {
+	if snap := z.current().snap; snap != nil {
+		z.cur.Store(&held{snap: snap, confirmed: time.Now().UnixNano()})
+	}
 }
 
 // The shortest wait between two rounds, whatever Timing says.
@@ -124,6 +151,9 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 	if _, ok := dns.IsDomainName(name); !ok || conf.Name == "" {
 		return nil, fmt.Errorf("xfr: bad zone name %q", conf.Name)
 	}
+	// The Server's own: the caller may do as it likes with its slices afterwards.
+	conf.AllowNotify, conf.Downstreams = cloneACL(conf.AllowNotify), cloneACL(conf.Downstreams)
+	conf.DownstreamAuth = slices.Clone(conf.DownstreamAuth)
 	var keyNames []string
 	for _, acl := range [][]AclEntry{conf.AllowNotify, conf.Downstreams} {
 		for _, e := range acl {
@@ -170,20 +200,46 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.zones[name] != nil {
+	if old := s.zones[name]; old != nil {
+		if old.removing {
+			return nil, fmt.Errorf("xfr: zone %s is still being removed", name)
+		}
 		return nil, fmt.Errorf("xfr: zone %s added twice", name)
 	}
 	s.zones[name] = z
+	if len(conf.AllowNotify) == 0 {
+		for _, p := range upstreams {
+			if _, ok := PeerIP(p.Addr); !ok {
+				s.cfg.Logger.Printf("xfr: zone %s: WARNING: upstream %s is a name and AllowNotify is empty: its NOTIFY will be refused",
+					name, p.Addr)
+			}
+		}
+	}
 	if s.run != nil {
 		s.startRefresh(z)
 	}
 	return z, nil
 }
 
+// cloneACL copies an ACL, what its entries point at included.
+func cloneACL(acl []AclEntry) []AclEntry {
+	out := slices.Clone(acl)
+	for i := range out {
+		out[i].PeersRef = slices.Clone(out[i].PeersRef)
+		if id := out[i].TLSIdentity; id != nil {
+			own := *id
+			own.Pins = slices.Clone(id.Pins)
+			out[i].TLSIdentity = &own
+		}
+	}
+	return out
+}
+
 // RemoveZone takes a zone out of the Server: it is no longer answered for, its
 // refresh loop ends and what was still to be NOTIFYed is dropped. A saved serial
 // stays (ServerConfig.Serials), so the zone added again continues from it.
-// Transfers out already under way finish.
+// Transfers out already under way finish. Until it has returned the name is
+// taken: AddZone refuses it.
 //
 // Once it has returned, OnUpdate and OnStatus are not running for the zone and
 // are not called for it again. It waits for a call under way, so do not call it
@@ -192,11 +248,11 @@ func (s *Server) RemoveZone(name string) error {
 	name = core.CanonicalizeName(dns.Fqdn(name))
 	s.mu.Lock()
 	z := s.zones[name]
-	if z == nil {
+	if z == nil || z.removing {
 		s.mu.Unlock()
 		return fmt.Errorf("xfr: no zone %s", name)
 	}
-	delete(s.zones, name)
+	z.removing = true // no longer answered for
 	stop, stopped := z.stop, z.stopped
 	s.mu.Unlock()
 
@@ -208,6 +264,11 @@ func (s *Server) RemoveZone(name string) error {
 	z.removed = true
 	z.mu.Unlock()
 	s.tracker.forget(z)
+	// Only now: a zone added under this name would share the saved serial with a
+	// Publish still under way here.
+	s.mu.Lock()
+	delete(s.zones, name)
+	s.mu.Unlock()
 	return nil
 }
 
@@ -232,15 +293,25 @@ func (s *Server) startRefresh(z *Served) {
 func (s *Server) zone(name string) *Served {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.zones[core.CanonicalizeName(dns.Fqdn(name))]
+	if z := s.zones[core.CanonicalizeName(dns.Fqdn(name))]; z != nil && !z.removing {
+		return z
+	}
+	return nil
 }
 
-// Run sends NOTIFYs and keeps the secondary zones refreshed until ctx ends.
+// Run sends NOTIFYs and keeps the secondary zones refreshed until ctx ends. A
+// Server runs once: a second call is an error.
 func (s *Server) Run(ctx context.Context) error {
 	s.mu.Lock()
-	s.run = ctx
+	if s.ran {
+		s.mu.Unlock()
+		return errors.New("xfr: Run may be called only once")
+	}
+	s.ran, s.run = true, ctx
 	for _, z := range s.zones {
-		s.startRefresh(z)
+		if !z.removing {
+			s.startRefresh(z)
+		}
 	}
 	s.mu.Unlock()
 	err := RunNotifier(ctx, NotifierConfig{
@@ -271,29 +342,29 @@ func (z *Served) NotifyStatus() []NotifyTargetStatus {
 // Snapshot returns the version being served, or nil: nothing loaded yet, or a
 // secondary past SOA EXPIRE (EffectiveExpire).
 func (z *Served) Snapshot() *Snapshot {
-	snap := z.snap.Load()
-	if snap == nil {
+	cur := z.current()
+	if cur.snap == nil {
 		return nil
 	}
-	if at, ok := z.expiresAt(snap); ok && time.Now().After(at) {
+	if at, ok := z.expiresAt(cur); ok && time.Now().After(at) {
 		return nil
 	}
-	return snap
+	return cur.snap
 }
 
-// expiresAt is when snap stops being served unless an upstream confirms it
-// before. false: it does not expire.
-func (z *Served) expiresAt(snap *Snapshot) (time.Time, bool) {
-	expire := EffectiveExpire(snap.SOA)
+// expiresAt is when the version stops being served unless an upstream confirms
+// it before. false: it does not expire.
+func (z *Served) expiresAt(cur held) (time.Time, bool) {
+	expire := EffectiveExpire(cur.snap.SOA)
 	if len(z.Upstreams) == 0 || expire <= 0 {
 		return time.Time{}, false
 	}
-	return time.Unix(0, z.confirmed.Load()).Add(expire), true
+	return time.Unix(0, cur.confirmed).Add(expire), true
 }
 
 // install makes data the served version. The caller holds z.mu.
 func (z *Served) install(data *core.NameMap[OwnerData], serial uint32) *Snapshot {
-	old := z.snap.Load()
+	old := z.current().snap
 	byName := SnapshotData(data)
 	apex := byName[z.ZoneName]
 	next := &Snapshot{Serial: serial, SOA: SOAFromApex(serial, apex), Apex: apex, Data: byName}
@@ -309,8 +380,7 @@ func (z *Served) install(data *core.NameMap[OwnerData], serial uint32) *Snapshot
 		chain = old.IxfrChain
 	}
 	next.IxfrChain = NextChain(z.ZoneName, chain, old, serial, byName, budget)
-	z.confirmed.Store(time.Now().UnixNano()) // before the Store: never served as expired
-	z.snap.Store(next)
+	z.cur.Store(&held{snap: next, confirmed: time.Now().UnixNano()})
 	return next
 }
 
@@ -324,7 +394,8 @@ func (z *Served) notify() {
 
 // Publish makes records, one of them the apex SOA, the zone's new version: the
 // serial moves past every serial published before, the difference is kept for
-// IXFR, and the downstreams are notified. It returns the serial used.
+// IXFR, and the downstreams are notified. It returns the serial used. A signed
+// SOA keeps its serial: one that is not newer is an error.
 func (z *Served) Publish(records []dns.RR) (uint32, error) {
 	if len(z.Upstreams) > 0 {
 		return 0, fmt.Errorf("xfr: zone %s is a secondary; it has nothing to publish", z.ZoneName)
@@ -372,8 +443,15 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 			after(last)
 		}
 	}
-	if old := z.snap.Load(); old != nil {
+	if old := z.current().snap; old != nil {
 		after(old.Serial)
+	}
+	// A signature over the SOA covers the serial, and nothing here can sign.
+	if serial != soa.Serial {
+		if apex, ok := build.Data.Get(z.ZoneName); ok && len(apex.RRtypes.GetOnlyRRSet(dns.TypeSOA).RRSIGs) > 0 {
+			return 0, fmt.Errorf("xfr: zone %s: serial %d is not newer than what has been published, and the SOA is signed: it cannot be given %d; sign a newer one",
+				z.ZoneName, soa.Serial, serial)
+		}
 	}
 	// Saved before it is served: a serial that went out must never be reused.
 	if store := z.server.cfg.Serials; store != nil {
@@ -410,7 +488,7 @@ func (z *Served) refreshLoop(ctx context.Context) {
 // returns how long to wait before asking again, and why the round failed.
 func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 	timing := z.server.cfg.Timing
-	have := z.snap.Load()
+	have := z.current().snap
 	// How long to wait if this round fails.
 	retry := timing.FirstRetry
 	if z.failed {
@@ -436,7 +514,7 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		return retry, probeError(res)
 	}
 	if have != nil && !SerialNewer(res.SOA.Serial, have.Serial) {
-		z.confirmed.Store(time.Now().UnixNano())
+		z.confirm()
 		return timing.interval(have.SOA.Refresh), nil
 	}
 
@@ -447,7 +525,7 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		}
 		return retry, fmt.Errorf("transfer from %s: %w", res.Peer.Addr, err)
 	}
-	z.confirmed.Store(time.Now().UnixNano())
+	z.confirm()
 	first := have == nil
 	if next != nil {
 		z.failed = false
@@ -552,7 +630,7 @@ func stepsBack(have *Snapshot, serial uint32) error {
 func (z *Served) NotifyName() string { return z.ZoneName }
 
 func (z *Served) NotifySOA() dns.RR {
-	snap := z.snap.Load()
+	snap := z.Snapshot()
 	if snap == nil {
 		return nil
 	}
@@ -614,7 +692,14 @@ func (s *Server) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		ok, rcode, ede, reason := AuthorizeNotify(w, r, z.AllowNotify, z.Upstreams)
 		if !ok {
 			lgDns.Warn("xfr: refusing NOTIFY", "zone", z.ZoneName, "from", w.RemoteAddr(), "reason", reason, "ede", ede)
-			reply(w, r, rcode)
+			refusal := new(dns.Msg)
+			refusal.SetRcode(r, rcode)
+			if r.IsEdns0() != nil {
+				edns0.AttachEDEToResponseWithText(refusal, ede, reason, false)
+			}
+			if err := w.WriteMsg(refusal); err != nil {
+				lgDns.Warn("xfr: writing the reply failed", "to", w.RemoteAddr(), "err", err)
+			}
 			return
 		}
 		reply(w, r, dns.RcodeSuccess)

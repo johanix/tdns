@@ -417,3 +417,65 @@ func TestNotifyForgetDropsOnlyThatZonesState(t *testing.T) {
 		t.Errorf("forgetting the old zone took the added zone's NOTIFY: %v", got)
 	}
 }
+
+// blockingZone stops in NotifyPrecheck: the Notifier has then taken its request
+// and not yet registered the targets.
+type blockingZone struct {
+	fakeZone
+	entered, release chan struct{}
+}
+
+func (z *blockingZone) NotifyPrecheck(uint16, []string) (int, error) {
+	close(z.entered)
+	<-z.release
+	return dns.RcodeSuccess, nil
+}
+
+// forget must not run in that gap: it would find nothing of the request, which
+// would then be sent for a zone that is gone.
+func TestNotifyForgetWaitsForADispatchUnderWay(t *testing.T) {
+	addr, _ := startCountingSink(t, "udp", 0, dns.RcodeSuccess)
+	tracker := NewNotifyTracker()
+	z := &blockingZone{fakeZone{ZoneName: "example.", downstreams: []string{addr}}, make(chan struct{}), make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = RunNotifier(ctx, NotifierConfig{Tracker: tracker, Security: &Keys{}}, nil)
+	}()
+	defer func() { cancel(); <-done }()
+
+	tracker.Mark(NotifyRequest{ZoneName: z.ZoneName, ZoneData: z, RRtype: dns.TypeSOA, Targets: []string{addr}, Downstream: true})
+	<-z.entered
+	forgot := make(chan struct{})
+	go func() { tracker.forget(z); close(forgot) }()
+	select {
+	case <-forgot:
+		t.Error("forget returned while the zone's request was on its way in")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(z.release)
+	<-forgot
+	for _, s := range tracker.Status(z.ZoneName) {
+		if s.State != "sending" {
+			t.Errorf("NOTIFY state left after forget: %+v", s)
+		}
+	}
+}
+
+type retryZone struct {
+	fakeZone
+	retries int
+}
+
+func (z *retryZone) NotifyRetry() (*int, time.Duration) { return &z.retries, 0 }
+
+// A negative override is no setting; zero is one.
+func TestNotifyPolicyIgnoresNegativeRetries(t *testing.T) {
+	tracker := NewNotifyTracker()
+	for own, want := range map[int]int{-1: DefaultNotifyRetries, 0: 0, 2: 2} {
+		if got, _ := tracker.Policy(&retryZone{retries: own}); got != want {
+			t.Errorf("own setting %d: %d retries, want %d", own, got, want)
+		}
+	}
+}

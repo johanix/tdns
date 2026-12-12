@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
 
@@ -28,7 +29,7 @@ type Probe struct {
 	// they came from, for the log.
 	Sources    []string
 	SourceTier string
-	Timeout    time.Duration // one attempt
+	Timeout    time.Duration // one attempt; 0: DefaultProbeTimeout
 	// Retries is how many extra passes go over the upstreams that did not
 	// answer; Delay says how long to wait before each.
 	Retries int
@@ -83,6 +84,12 @@ func probeTimedOut(network string, err error, budgetSpent bool) bool {
 // usable one. The error is non-nil only when ctx ended.
 func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 	var res ProbeResult
+	if pr.Security == nil {
+		pr.Security = &Keys{} // no keys and no TLS
+	}
+	if pr.Timeout <= 0 {
+		pr.Timeout = DefaultProbeTimeout
+	}
 	unansweredFn := pr.Unanswered
 	if unansweredFn == nil {
 		unansweredFn = probeTimedOut
@@ -158,15 +165,15 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 			p := &plans[i]
 			up, upstream := p.up, p.upstream
 
+			// Nobody is waiting for this result any more; stop walking upstreams.
+			if cerr := ctx.Err(); cerr != nil {
+				return res, cerr
+			}
 			if p.err != nil {
 				lg.Error("DoTransfer: peer config setup failed, trying next upstream", "zone", pr.Zone, "upstream", upstream, "key", up.Key, "err", p.err)
 				res.LastErr = fmt.Errorf("%s: %w", upstream, p.err)
 				res.Failures = append(res.Failures, ProbeFailure{Addr: upstream, Err: p.err})
 				continue
-			}
-			// Nobody is waiting for this result any more; stop walking upstreams.
-			if cerr := ctx.Err(); cerr != nil {
-				return res, cerr
 			}
 
 			// Fresh message per attempt: TSIG signing adds an RR with a per-attempt
@@ -180,11 +187,16 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 			if p.keyName != "" {
 				StampTsigForPeer(m, p.keyName, p.tsigAlgo)
 			}
-			c := p.client
+			// A copy: binding the source changes the client, and a retry starts
+			// from the one planned.
+			c := new(dns.Client)
+			*c = *p.client
+			// Bound THIS attempt, not the walk: the lookup for the source included.
+			probeCtx, cancelProbe := context.WithTimeout(ctx, pr.Timeout)
 			// Bind the source here, in phase 2, and not in the snapshot above: for
 			// a hostname upstream the pick has to resolve it, and phase 1 does no
 			// network I/O by design.
-			if src := BindClientSrc(ctx, c, upstream, pr.Sources); src != nil {
+			if src := BindClientSrc(probeCtx, c, upstream, pr.Sources); src != nil {
 				lg.Debug("DoTransfer: SOA probe binding source address",
 					"zone", pr.Zone, "upstream", upstream, "src", src.String(),
 					"net", c.Net, "from", pr.SourceTier)
@@ -197,8 +209,6 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 				lg.Warn("DoTransfer: no configured transfer-src matches this upstream's family; probing unbound",
 					"zone", pr.Zone, "upstream", upstream, "configured", pr.Sources, "from", pr.SourceTier)
 			}
-			// Bound THIS attempt, not the walk.
-			probeCtx, cancelProbe := context.WithTimeout(ctx, pr.Timeout)
 			// ExchangeCancellable, not ExchangeContext: the latter never watches
 			// ctx.Done(), so a read already in flight runs to the probe budget
 			// no matter what the caller does (#409).
@@ -240,13 +250,14 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 					res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: errors.New("NOERROR with an empty answer")})
 					continue
 				}
-				if soa, ok := r.Answer[0].(*dns.SOA); ok {
+				if soa, ok := r.Answer[0].(*dns.SOA); ok && core.EqualNames(soa.Hdr.Name, dns.Fqdn(pr.Zone)) {
 					lg.Info("DoTransfer: serial check", "zone", pr.Zone, "upstream", upstream, "notify_serial", soa.Serial, "incoming_serial", pr.IncomingSerial, "current_serial", pr.CurrentSerial)
 					res.SOA, res.Peer = soa, up
+					res.Peer.Addr = upstream // with the port: what answered, and can be dialled
 					return res, nil
 				}
-				// NOERROR but the first answer is not a SOA — try the next sibling.
-				res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: errors.New("the answer is not a SOA")})
+				// NOERROR but the first answer is not the zone's SOA — try the next sibling.
+				res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: errors.New("the answer is not the zone's SOA")})
 				continue
 			default:
 				// REFUSED / SERVFAIL / NXDOMAIN / etc. This primary will not give a
@@ -277,7 +288,7 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 		}
 		pending = unanswered
 	}
-	return res, nil
+	return res, ctx.Err()
 }
 
 // ExchangeCancellable performs a DNS exchange that a cancelled context actually

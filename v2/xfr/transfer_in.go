@@ -213,6 +213,11 @@ func (zd *Zone) OpenTransferStream(ctx context.Context, up PeerConf, msg *dns.Ms
 
 	answerChan, err := transfer.In(msg, upstream)
 	if err != nil {
+		// In leaves open what it could not write the request to, and started no
+		// reader that would close it.
+		if transfer.Conn != nil {
+			_ = transfer.Close()
+		}
 		loggerOr(zd.Logger).Printf("Error from transfer.In: %v\n", err)
 		return nil, nil, ClarifyError(zd.ZoneName, upstream, err)
 	}

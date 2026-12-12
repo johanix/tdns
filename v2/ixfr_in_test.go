@@ -1399,6 +1399,9 @@ func TestShouldRequestIxfr(t *testing.T) {
 // other test in the binary and moves under -race, which is a flake rather than
 // a check. What this does assert is that hitting the cap is survivable and the
 // zone still converges -- and if abort/drain ever deadlocked, this test hangs.
+//
+// The delta applies, and the zone it makes differs from the one the AXFR
+// serves, so which of the two is installed says whether the cap fired.
 func TestIxfrResponseCapFallsBackToAxfr(t *testing.T) {
 	authApp(t)
 	newer := `example.	3600	IN	SOA	ns.example. hostmaster.example. 20 7200 1800 604800 7200
@@ -1407,32 +1410,46 @@ ns.example.	3600	IN	A	10.0.0.1
 www.example.	3600	IN	A	10.0.0.3
 capped.example.	3600	IN	A	10.6.6.6
 `
-	// Any well-formed delta will do; the cap fires before it is ever parsed.
-	bad := []dns.RR{
+	delta := []dns.RR{
 		ixSOA(t, 20),
-		ixSOA(t, 7), ixA(t, "a.example.", "10.0.0.1"),
-		ixSOA(t, 20), ixA(t, "b.example.", "10.0.0.2"),
+		ixSOA(t, 7), ixA(t, "www.example.", "10.0.0.3"),
+		ixSOA(t, 20), ixA(t, "delta.example.", "10.7.7.7"),
 		ixSOA(t, 20),
 	}
-	addr, stop := startBadIxfrPrimary(t, newer, bad)
-	defer stop()
 
-	prev := xfr.MaxIxfrResponseRRs
-	xfr.MaxIxfrResponseRRs = 2
-	t.Cleanup(func() { xfr.MaxIxfrResponseRRs = prev })
+	for _, c := range []struct {
+		what         string
+		cap          int
+		holds, lacks string
+	}{
+		{"within the cap the delta is applied", xfr.MaxIxfrResponseRRs, "delta.example.", "capped.example."},
+		{"past the cap the zone is transferred whole", 2, "capped.example.", "delta.example."},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			addr, stop := startBadIxfrPrimary(t, newer, delta)
+			defer stop()
 
-	zd := ixfrTestSecondary(t, ixApplyZone, addr, nil)
-	zd.IncomingSerial = 7
-	zd.CurrentSerial = 7
+			prev := xfr.MaxIxfrResponseRRs
+			xfr.MaxIxfrResponseRRs = c.cap
+			t.Cleanup(func() { xfr.MaxIxfrResponseRRs = prev })
 
-	if _, err := zd.FetchFromUpstream(context.Background(), false, false, false, nil, &Config{}); err != nil {
-		t.Fatalf("FetchFromUpstream after a capped IXFR: %v", err)
-	}
-	if zd.IncomingSerial != 20 {
-		t.Errorf("serial %d, want 20 from the AXFR fallback", zd.IncomingSerial)
-	}
-	if owner, _ := zd.GetOwner("capped.example."); owner == nil {
-		t.Error("the zone did not converge after the response cap fired")
+			zd := ixfrTestSecondary(t, ixApplyZone, addr, nil)
+			zd.IncomingSerial = 7
+			zd.CurrentSerial = 7
+
+			if _, err := zd.FetchFromUpstream(context.Background(), false, false, false, nil, &Config{}); err != nil {
+				t.Fatalf("FetchFromUpstream: %v", err)
+			}
+			if zd.IncomingSerial != 20 {
+				t.Errorf("serial %d, want 20", zd.IncomingSerial)
+			}
+			if owner, _ := zd.GetOwner(c.holds); owner == nil {
+				t.Errorf("%s is not there", c.holds)
+			}
+			if owner, _ := zd.GetOwner(c.lacks); owner != nil {
+				t.Errorf("%s is there", c.lacks)
+			}
+		})
 	}
 }
 

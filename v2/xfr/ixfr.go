@@ -378,8 +378,12 @@ func DeltaSteps(snap *Snapshot, clientSerial uint32) (steps []Ixfr, ok bool) {
 	start := -1
 	for i := range chain {
 		if chain[i].FromSerial == clientSerial {
+			// Two retained versions had this serial (it went round): which of
+			// them the client holds is not known.
+			if start >= 0 {
+				return nil, false
+			}
 			start = i
-			break
 		}
 	}
 	if start < 0 {

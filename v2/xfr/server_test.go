@@ -1,6 +1,7 @@
 package xfr_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
@@ -378,6 +380,13 @@ func TestAddAndRemoveWhileRunning(t *testing.T) {
 	case <-removed:
 		t.Fatal("RemoveZone returned while OnUpdate was running")
 	case <-time.After(200 * time.Millisecond):
+	}
+	// The name stays taken until the removal is over, and is not answered for.
+	if _, err := secondary.AddZone(secondaryZone); err == nil {
+		t.Error("the zone was added again while it was being removed")
+	}
+	if rcode := soaRcode(t, secondarySock.addr); rcode != dns.RcodeRefused {
+		t.Errorf("SOA of a zone being removed: %s, want REFUSED", dns.RcodeToString[rcode])
 	}
 	close(release)
 	select {
@@ -841,5 +850,135 @@ func TestSecondaryDoesNotStepBack(t *testing.T) {
 				t.Errorf("%d AXFR requests, want only the first copy", n)
 			}
 		})
+	}
+}
+
+// NOTIFY from a primary known only by name is refused unless AllowNotify says
+// who it comes from: said when the zone is added.
+func TestAddZoneWarnsOfAnUpstreamByName(t *testing.T) {
+	var logged bytes.Buffer
+	s := xfr.NewServer(xfr.ServerConfig{Logger: log.New(&logged, "", 0)})
+	allow := []xfr.AclEntry{{Prefix: "192.0.2.1/32", Key: xfr.NOKEY}}
+	for name, c := range map[string]struct {
+		upstream string
+		allow    []xfr.AclEntry
+		warns    bool
+	}{
+		"byname.":      {"ns.example.", nil, true},
+		"byname-port.": {"ns.example.:5353", nil, true},
+		"allowed.":     {"ns.example.", allow, false},
+		"address.":     {"192.0.2.1", nil, false},
+		"address6.":    {"2001:db8::1", nil, false},
+	} {
+		logged.Reset()
+		if _, err := s.AddZone(xfr.ZoneConfig{Name: name, Upstreams: []xfr.PeerConf{{Addr: c.upstream}}, AllowNotify: c.allow}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(logged.String(), "AllowNotify"); got != c.warns {
+			t.Errorf("%s: warned %v, want %v: %q", name, got, c.warns, logged.String())
+		}
+	}
+}
+
+func TestRunOnlyOnce(t *testing.T) {
+	s := xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Run(ctx); err == nil {
+		t.Error("a second Run was not an error")
+	}
+}
+
+// What the caller does with its slices afterwards changes no zone's ACL.
+func TestAddZoneCopiesItsACLs(t *testing.T) {
+	s := xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)})
+	allow := []xfr.AclEntry{{Prefix: "192.0.2.1/32", Key: xfr.NOKEY}}
+	identity := &xfr.TLSIdentity{Name: "a.", Pins: []string{"pin"}}
+	downstreams := []xfr.AclEntry{{Prefix: "192.0.2.2/32", Key: xfr.NOKEY, TLSIdentity: identity}}
+	mechs := []string{xfr.MechPrefix}
+	z, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: "192.0.2.9"}},
+		AllowNotify: allow, Downstreams: downstreams, DownstreamAuth: mechs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow[0].Key = xfr.BLOCKED
+	downstreams[0].Prefix = "0.0.0.0/0"
+	identity.Name, identity.Pins[0] = "b.", "other"
+	mechs[0] = xfr.MechAny
+	if z.AllowNotify[0].Key != xfr.NOKEY || z.Downstreams[0].Prefix != "192.0.2.2/32" || z.DownstreamAuth[0] != xfr.MechPrefix {
+		t.Errorf("the zone's ACLs changed: %v %v %v", z.AllowNotify, z.Downstreams, z.DownstreamAuth)
+	}
+	if id := z.Downstreams[0].TLSIdentity; id.Name != "a." || id.Pins[0] != "pin" {
+		t.Errorf("the zone's TLS identity changed: %+v", id)
+	}
+}
+
+// A signed SOA cannot be given another serial: the signature is over the old one.
+func TestPublishRefusesToRewriteASignedSOA(t *testing.T) {
+	store := xfr.FileSerials{Dir: t.TempDir()}
+	s := xfr.NewServer(xfr.ServerConfig{Serials: store, Logger: log.New(io.Discard, "", 0)})
+	z, err := s.AddZone(xfr.ZoneConfig{Name: zone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := func(serial int) []dns.RR {
+		return rrs(t, "example. 3600 IN RRSIG SOA 13 1 3600 20270101000000 20260101000000 1 example. AAAA",
+			fmt.Sprintf("example. 3600 IN SOA ns.example. host.example. %d 3600 600 86400 300", serial))
+	}
+	if serial, err := z.Publish(signed(100)); err != nil || serial != 100 {
+		t.Fatalf("serial %d, %v", serial, err)
+	}
+	for _, serial := range []int{100, 99} {
+		if got, err := z.Publish(signed(serial)); err == nil {
+			t.Errorf("published signed SOA %d as %d", serial, got)
+		}
+	}
+	if last, _, err := store.Load(zone); err != nil || last != 100 || z.Snapshot().Serial != 100 {
+		t.Errorf("after the refusals: saved %d (%v), served %d", last, err, z.Snapshot().Serial)
+	}
+	if serial, err := z.Publish(signed(101)); err != nil || serial != 101 {
+		t.Errorf("a newer signed SOA: serial %d, %v", serial, err)
+	}
+}
+
+// A refused NOTIFY says why to a sender that speaks EDNS.
+func TestRefusedNotifyCarriesItsReason(t *testing.T) {
+	s := xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)})
+	if _, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: "192.0.2.1"}},
+		AllowNotify: []xfr.AclEntry{{Prefix: "127.0.0.1/32", Key: xfr.BLOCKED}}}); err != nil {
+		t.Fatal(err)
+	}
+	sock := listen(t)
+	serve(t, sock, s, nil)
+	for _, withEdns := range []bool{true, false} {
+		notify := new(dns.Msg)
+		notify.SetNotify(zone)
+		if withEdns {
+			notify.SetEdns0(1232, false)
+		}
+		resp, err := dns.Exchange(notify, sock.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var codes []uint16
+		if opt := resp.IsEdns0(); opt != nil {
+			for _, o := range opt.Option {
+				if e, ok := o.(*dns.EDNS0_EDE); ok {
+					codes = append(codes, e.InfoCode)
+				}
+			}
+		}
+		if resp.Rcode != dns.RcodeRefused {
+			t.Errorf("rcode %s", dns.RcodeToString[resp.Rcode])
+		}
+		if withEdns && (len(codes) != 1 || codes[0] != edns0.EDENotifyNotPermitted) {
+			t.Errorf("EDE codes %v, want %d", codes, edns0.EDENotifyNotPermitted)
+		}
+		if !withEdns && resp.IsEdns0() != nil {
+			t.Error("an OPT in the reply to a request without one")
+		}
 	}
 }

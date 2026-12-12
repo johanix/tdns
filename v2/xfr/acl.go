@@ -82,7 +82,8 @@ func IPSpecMatch(spec string, ip netip.Addr) bool {
 	if err != nil || !ip.IsValid() {
 		return false
 	}
-	a := ip.Unmap()
+	// A link-local peer carries its zone (fe80::1%eth0); specs name addresses.
+	a := ip.Unmap().WithZone("")
 	if isRange {
 		// Same-family comparison only; a v4 addr never falls in a v6 range.
 		if a.Is4() != lo.Is4() {
@@ -112,6 +113,14 @@ func parseIPSpec(spec string) (pfx netip.Prefix, lo, hi netip.Addr, isRange bool
 		if e != nil {
 			return pfx, lo, hi, false, fmt.Errorf("bad CIDR %q: %w", spec, e)
 		}
+		// An IPv4-mapped prefix means the IPv4 one, sources being matched
+		// unmapped. One reaching outside the mapped space would match nothing.
+		if a := p.Addr(); a.Is4In6() {
+			if p.Bits() < 96 {
+				return pfx, lo, hi, false, fmt.Errorf("bad CIDR %q: an IPv4-mapped prefix shorter than /96", spec)
+			}
+			p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
+		}
 		return p.Masked(), lo, hi, false, nil
 
 	case strings.Contains(spec, "&"): // mask: ip&netmask
@@ -121,10 +130,13 @@ func parseIPSpec(spec string) (pfx netip.Prefix, lo, hi netip.Addr, isRange bool
 		if e1 != nil || e2 != nil {
 			return pfx, lo, hi, false, fmt.Errorf("bad masked spec %q", spec)
 		}
+		// Unmapped first: the family, the mask length and the prefix are then all
+		// those of the IPv4 address.
+		base, maskAddr = base.Unmap(), maskAddr.Unmap()
 		// Reject a family mismatch before building the prefix: a v6 base with a v4
 		// mask (or vice versa) would otherwise silently produce a wrong-scope prefix
 		// (e.g. 2001:db8::&255.255.255.0 -> a /24 of the v6 address).
-		if base.Unmap().Is4() != maskAddr.Unmap().Is4() {
+		if base.Is4() != maskAddr.Is4() {
 			return pfx, lo, hi, false, fmt.Errorf("masked spec %q mixes IPv4 and IPv6", spec)
 		}
 		// Size returns (0, 0) for a non-canonical (non-contiguous) mask.
@@ -145,7 +157,7 @@ func parseIPSpec(spec string) (pfx netip.Prefix, lo, hi netip.Addr, isRange bool
 		if e1 != nil || e2 != nil {
 			return pfx, lo, hi, false, fmt.Errorf("bad range %q", spec)
 		}
-		loA, hiA = loA.Unmap(), hiA.Unmap()
+		loA, hiA = loA.Unmap().WithZone(""), hiA.Unmap().WithZone("")
 		if loA.Is4() != hiA.Is4() {
 			return pfx, lo, hi, false, fmt.Errorf("range %q mixes IPv4 and IPv6", spec)
 		}
