@@ -1,0 +1,128 @@
+package xfr
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// ZoneState says whether a zone of a Server has a version to serve.
+type ZoneState int
+
+const (
+	ZoneUnloaded ZoneState = iota // no copy yet; a primary: nothing published
+	ZoneCurrent                   // serving a version
+	ZoneExpired                   // a secondary past SOA EXPIRE: the copy is not served
+)
+
+func (s ZoneState) String() string {
+	switch s {
+	case ZoneCurrent:
+		return "current"
+	case ZoneExpired:
+		return "expired"
+	}
+	return "unloaded"
+}
+
+// ZoneStatus is where a zone stands. Of a primary only Zone, State and Serial say
+// anything; the rest is about pulling a secondary.
+type ZoneStatus struct {
+	Zone      string
+	State     ZoneState
+	Serial    uint32    // of the copy held, 0 with none
+	Checked   time.Time // when the upstreams were last asked
+	Confirmed time.Time // when an upstream last showed the copy current
+	Next      time.Time // when they are asked again, unless a NOTIFY comes first
+	Expires   time.Time // when the copy stops being served, unless confirmed before
+	Err       error     // why the last round failed, nil when it did not
+}
+
+// round is what the last round of the refresh loop left behind.
+type round struct {
+	checked, next time.Time
+	err           error
+}
+
+// Status is safe to call at any time; it does not wait for a transfer.
+func (z *Served) Status() ZoneStatus {
+	st := ZoneStatus{Zone: z.ZoneName}
+	if r := z.last.Load(); r != nil {
+		st.Checked, st.Next, st.Err = r.checked, r.next, r.err
+	}
+	snap := z.snap.Load()
+	if snap == nil {
+		return st
+	}
+	st.State, st.Serial = ZoneCurrent, snap.Serial
+	if len(z.Upstreams) == 0 {
+		return st
+	}
+	st.Confirmed = time.Unix(0, z.confirmed.Load())
+	st.Expires = st.Confirmed.Add(time.Duration(snap.SOA.Expire) * time.Second)
+	if time.Now().After(st.Expires) {
+		st.State = ZoneExpired
+	}
+	return st
+}
+
+// reported is what OnStatus was last told.
+type reported struct {
+	state   ZoneState
+	failing bool
+}
+
+// report calls OnStatus when the state has changed, or the zone has started or
+// stopped failing. The text of the error is not compared: it carries port numbers
+// that differ on every attempt. Called from the zone's refresh loop only.
+func (z *Served) report(told *reported) {
+	if z.conf.OnStatus == nil {
+		return
+	}
+	st := z.Status()
+	now := reported{state: st.State, failing: st.Err != nil}
+	if now == *told {
+		return
+	}
+	*told = now
+	z.conf.OnStatus(st)
+}
+
+// sleep waits for the next round or a NOTIFY, and reports the copy expiring on
+// the way. false: ctx ended.
+func (z *Served) sleep(ctx context.Context, next time.Time, told *reported) bool {
+	due := time.NewTimer(time.Until(next))
+	defer due.Stop()
+	var expiry <-chan time.Time
+	if st := z.Status(); st.State == ZoneCurrent {
+		t := time.NewTimer(time.Until(st.Expires) + time.Millisecond)
+		defer t.Stop()
+		expiry = t.C
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-z.wake:
+			return true
+		case <-due.C:
+			return true
+		case <-expiry:
+			z.report(told)
+		}
+	}
+}
+
+// probeError says why no upstream gave an SOA.
+func probeError(res ProbeResult) error {
+	var errs []error
+	for _, f := range slices.Concat(res.Failures, res.Unusable) {
+		errs = append(errs, fmt.Errorf("%s: %w", f.Addr, f.Err))
+	}
+	if len(errs) == 0 {
+		return errors.New("no upstream gave an SOA")
+	}
+	return errors.Join(errs...)
+}

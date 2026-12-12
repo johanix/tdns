@@ -53,6 +53,8 @@ type ProbeResult struct {
 	Answered bool     // some upstream answered, usably or not
 	Tried    []string // the addresses probed
 	Failures []ProbeFailure
+	// Unusable are the upstreams that answered without a usable SOA.
+	Unusable []ProbeFailure
 	LastErr  error
 }
 
@@ -66,12 +68,15 @@ func setProbeFailure(failures []ProbeFailure, f ProbeFailure) []ProbeFailure {
 	return append(failures, f)
 }
 
-func probeTimedOut(network string, err error, _ bool) bool {
+// budgetSpent: the attempt's deadline had passed. ExchangeCancellable closes the
+// connection then, so a timeout often reads as "closed connection".
+func probeTimedOut(network string, err error, budgetSpent bool) bool {
 	if network != "" && !strings.HasPrefix(network, "udp") {
 		return false
 	}
 	var ne net.Error
-	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) ||
+		(budgetSpent && errors.Is(err, net.ErrClosed))
 }
 
 // ProbeSOA asks the upstreams in turn for the zone's SOA and stops at the first
@@ -232,6 +237,7 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 			case dns.RcodeSuccess:
 				if len(r.Answer) == 0 {
 					lg.Debug("DoTransfer: NOERROR but empty answer section, trying next upstream", "zone", pr.Zone, "upstream", upstream)
+					res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: errors.New("NOERROR with an empty answer")})
 					continue
 				}
 				if soa, ok := r.Answer[0].(*dns.SOA); ok {
@@ -240,11 +246,13 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 					return res, nil
 				}
 				// NOERROR but the first answer is not a SOA — try the next sibling.
+				res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: errors.New("the answer is not a SOA")})
 				continue
 			default:
 				// REFUSED / SERVFAIL / NXDOMAIN / etc. This primary will not give a
 				// usable SOA, but a sibling may (e.g. differing per-primary ACLs).
 				lg.Debug("DoTransfer: non-usable SOA rcode, trying next upstream", "zone", pr.Zone, "upstream", upstream, "rcode", dns.RcodeToString[r.MsgHdr.Rcode])
+				res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: fmt.Errorf("answered %s", dns.RcodeToString[r.MsgHdr.Rcode])})
 				continue
 			}
 		}

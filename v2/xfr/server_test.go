@@ -634,3 +634,92 @@ func TestAxfrInOnABareZone(t *testing.T) {
 		}
 	}
 }
+
+// A secondary says why it has no copy, that it has one, that the copy expired and
+// that it is back.
+func TestZoneStatusAndExpiry(t *testing.T) {
+	// RETRY is past EXPIRE: the expiry is reported without waiting for a round.
+	const soa = "example. 3600 IN SOA ns.example. host.example. 100 1 10 3 300"
+	quiet := log.New(io.Discard, "", 0)
+	sock := listen(t)
+	primary := xfr.NewServer(xfr.ServerConfig{Logger: quiet})
+	conf := xfr.ZoneConfig{Name: zone, Downstreams: []xfr.AclEntry{{Prefix: "127.0.0.1/32", Key: xfr.NOKEY}}}
+	serve(t, sock, primary, nil)
+
+	events := make(chan xfr.ZoneStatus, 16)
+	secondary := xfr.NewServer(xfr.ServerConfig{Logger: quiet})
+	z, err := secondary.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: sock.addr}},
+		OnStatus: func(st xfr.ZoneStatus) { events <- st }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := z.Status(); st.State != xfr.ZoneUnloaded || st.Err != nil || st.Zone != zone {
+		t.Errorf("before Run: %+v", st)
+	}
+	next := func(what string, state xfr.ZoneState, errText string) xfr.ZoneStatus {
+		t.Helper()
+		select {
+		case st := <-events:
+			if st.State != state || (errText == "") != (st.Err == nil) || (errText != "" && !strings.Contains(st.Err.Error(), errText)) {
+				t.Fatalf("%s: state %s, err %v", what, st.State, st.Err)
+			}
+			return st
+		case <-time.After(10 * time.Second):
+			t.Fatalf("no event: %s", what)
+			return xfr.ZoneStatus{}
+		}
+	}
+
+	// The primary has no such zone yet.
+	run(t, secondary)
+	next("refused", xfr.ZoneUnloaded, "REFUSED")
+
+	publish := func() {
+		t.Helper()
+		p, err := primary.AddZone(conf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.Publish(rrs(t, soa)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Do not sit out the wait before the next round.
+	nsock := listen(t)
+	serve(t, nsock, secondary, nil)
+	wake := func() {
+		t.Helper()
+		notify := new(dns.Msg)
+		notify.SetNotify(zone)
+		if _, _, err := new(dns.Client).Exchange(notify, nsock.addr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish()
+	wake()
+	loaded := next("loaded", xfr.ZoneCurrent, "")
+	if loaded.Serial != 100 || loaded.Expires.Sub(loaded.Confirmed) != 3*time.Second || !loaded.Next.After(loaded.Checked) {
+		t.Errorf("loaded: %+v", loaded)
+	}
+
+	if err := primary.RemoveZone(zone); err != nil {
+		t.Fatal(err)
+	}
+	next("failing", xfr.ZoneCurrent, "REFUSED")
+	gone := next("expired", xfr.ZoneExpired, "REFUSED")
+	if late := time.Since(gone.Expires); z.Snapshot() != nil || late < 0 || late > time.Second {
+		t.Errorf("expired: snapshot %v, expires %v", z.Snapshot(), gone.Expires)
+	}
+
+	publish()
+	wake()
+	next("back", xfr.ZoneCurrent, "")
+	if z.Snapshot() == nil {
+		t.Error("back, but no snapshot")
+	}
+	select {
+	case st := <-events:
+		t.Errorf("an event with nothing changed: %+v", st)
+	case <-time.After(2500 * time.Millisecond):
+	}
+}

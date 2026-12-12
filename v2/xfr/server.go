@@ -50,6 +50,11 @@ type ZoneConfig struct {
 	// OnUpdate is called with each new version of a secondary zone.
 	// incremental: it was built from an IXFR delta.
 	OnUpdate func(snap *Snapshot, incremental bool)
+	// OnStatus is called for a secondary when its state changes (loaded,
+	// expired, back) and when it starts or stops failing; Served.Status has the
+	// same at any time. It is called from the zone's refresh loop, between
+	// rounds, after OnUpdate.
+	OnStatus func(ZoneStatus)
 }
 
 // Server holds a set of zones. The program owns the sockets: it calls Install on
@@ -82,6 +87,7 @@ type Served struct {
 	removed bool // guarded by mu
 	// confirmed: when an upstream last showed the secondary's copy current.
 	confirmed atomic.Int64
+	last      atomic.Pointer[round]
 }
 
 // How long a secondary with no copy yet waits before asking again, and the
@@ -178,9 +184,9 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 // stays (ServerConfig.Serials), so the zone added again continues from it.
 // Transfers out already under way finish.
 //
-// Once it has returned, OnUpdate is not running for the zone and is not called
-// for it again. It waits for a call under way, so do not call it from the
-// OnUpdate of the zone being removed: that never returns.
+// Once it has returned, OnUpdate and OnStatus are not running for the zone and
+// are not called for it again. It waits for a call under way, so do not call it
+// from either callback of the zone being removed: that never returns.
 func (s *Server) RemoveZone(name string) error {
 	name = core.CanonicalizeName(dns.Fqdn(name))
 	s.mu.Lock()
@@ -373,23 +379,25 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 // --- refresh ---
 
 func (z *Served) refreshLoop(ctx context.Context) {
+	var told reported
 	for {
-		wait := z.refresh(ctx)
-		timer := time.NewTimer(max(wait, minimumRefresh))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		wait, err := z.refresh(ctx)
+		if ctx.Err() != nil {
+			return // a round cut short says nothing about the zone
+		}
+		now := time.Now()
+		next := now.Add(max(wait, minimumRefresh))
+		z.last.Store(&round{checked: now, next: next, err: err})
+		z.report(&told)
+		if !z.sleep(ctx, next, &told) {
 			return
-		case <-z.wake:
-			timer.Stop()
-		case <-timer.C:
 		}
 	}
 }
 
 // refresh asks the upstreams for the serial, transfers if they are ahead, and
-// returns how long to wait before asking again.
-func (z *Served) refresh(ctx context.Context) time.Duration {
+// returns how long to wait before asking again, and why the round failed.
+func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 	have := z.snap.Load()
 	retry := unloadedRetry
 	var serial uint32
@@ -404,12 +412,15 @@ func (z *Served) refresh(ctx context.Context) time.Duration {
 		Retries: 1, Delay: func() time.Duration { return time.Second },
 		IncomingSerial: serial, CurrentSerial: serial,
 	})
-	if err != nil || res.SOA == nil {
-		return retry
+	if err != nil {
+		return retry, err // ctx ended
+	}
+	if res.SOA == nil {
+		return retry, probeError(res)
 	}
 	if have != nil && !SerialNewer(res.SOA.Serial, have.Serial) {
 		z.confirmed.Store(time.Now().UnixNano())
-		return time.Duration(have.SOA.Refresh) * time.Second
+		return time.Duration(have.SOA.Refresh) * time.Second, nil
 	}
 
 	next, incremental, err := z.pull(ctx, res.Peer, have)
@@ -417,7 +428,7 @@ func (z *Served) refresh(ctx context.Context) time.Duration {
 		if ctx.Err() == nil {
 			lg.Error("xfr: transfer failed", "zone", z.ZoneName, "upstream", res.Peer.Addr, "err", err)
 		}
-		return retry
+		return retry, fmt.Errorf("transfer from %s: %w", res.Peer.Addr, err)
 	}
 	z.confirmed.Store(time.Now().UnixNano())
 	if next != nil {
@@ -427,7 +438,7 @@ func (z *Served) refresh(ctx context.Context) time.Duration {
 		z.notify()
 		have = next
 	}
-	return time.Duration(have.SOA.Refresh) * time.Second
+	return time.Duration(have.SOA.Refresh) * time.Second, nil
 }
 
 // pull transfers from up: by IXFR when there is a copy to apply a delta to, by
