@@ -338,9 +338,14 @@ func RemoveExact(rrs []dns.RR, victim dns.RR) ([]dns.RR, bool) {
 func ApplyIxfrSteps(zoneName string, data *core.NameMap[OwnerData], signed map[SignedKey]bool, steps []IxfrStep) error {
 	for _, st := range steps {
 		for _, rr := range st.Removed {
-			if err := ApplyIxfrRemove(data, rr); err != nil {
+			if err := removeIxfrRR(data, rr); err != nil {
 				return fmt.Errorf("ixfr %s: sequence %d→%d: %w", zoneName, st.From, st.To, err)
 			}
+		}
+		// Only now: an RRset or owner the section emptied still takes the deletes
+		// of its signatures, which come after their records.
+		for _, rr := range st.Removed {
+			dropEmptied(data, rr)
 		}
 		for _, rr := range st.Added {
 			if err := ApplyIxfrAdd(data, rr); err != nil {
@@ -358,7 +363,16 @@ func ApplyIxfrSteps(zoneName string, data *core.NameMap[OwnerData], signed map[S
 	return nil
 }
 
+// ApplyIxfrRemove removes one record, and the RRset and owner it leaves empty.
 func ApplyIxfrRemove(data *core.NameMap[OwnerData], rr dns.RR) error {
+	if err := removeIxfrRR(data, rr); err != nil {
+		return err
+	}
+	dropEmptied(data, rr)
+	return nil
+}
+
+func removeIxfrRR(data *core.NameMap[OwnerData], rr dns.RR) error {
 	owner := rr.Header().Name
 	nod, ok := data.Get(owner)
 	if !ok {
@@ -406,23 +420,30 @@ func ApplyIxfrRemove(data *core.NameMap[OwnerData], rr dns.RR) error {
 			return fmt.Errorf("delete of %s: not present", rr.String())
 		}
 		rs.RRs = out
-		if len(rs.RRs) == 0 {
-			// The RRset is gone, and so are the signatures over it. Dropping
-			// the type is what keeps a name from lingering with nothing but
-			// its own signatures.
-			nod.RRtypes.Delete(rrtype) // mutator-ok: a delta name: a touched owner's deep copy, or the fresh store of an owner an earlier delta added
-		} else {
-			nod.RRtypes.Set(rrtype, rs) // mutator-ok: a delta name: a touched owner's deep copy, or the fresh store of an owner an earlier delta added
-		}
+		nod.RRtypes.Set(rrtype, rs) // mutator-ok: a delta name: a touched owner's deep copy, or the fresh store of an owner an earlier delta added
 	}
 
+	data.Set(owner, nod)
+	return nil
+}
+
+// dropEmptied takes away what deleting rr left empty: its RRset, and the owner.
+func dropEmptied(data *core.NameMap[OwnerData], rr dns.RR) {
+	owner := rr.Header().Name
+	nod, ok := data.Get(owner)
+	if !ok {
+		return
+	}
+	// The RRset is gone, and so are the signatures over it. Dropping the type is
+	// what keeps a name from lingering with nothing but its own signatures.
+	rrtype := rr.Header().Rrtype
+	if rs, ok := nod.RRtypes.Get(rrtype); ok && len(rs.RRs) == 0 {
+		nod.RRtypes.Delete(rrtype) // mutator-ok: a delta name: a touched owner's deep copy, or the fresh store of an owner an earlier delta added
+	}
 	// An owner with no RRsets and no denial record has stopped existing.
 	if nod.RRtypes.Count() == 0 && len(nod.NSEC.RRs) == 0 {
 		data.Remove(owner)
-		return nil
 	}
-	data.Set(owner, nod)
-	return nil
 }
 
 // ContainsRR reports whether the slice already holds this exact record.
@@ -573,10 +594,10 @@ func ReplaceApexSOA(zoneName string, data *core.NameMap[OwnerData], bookend *dns
 		return fmt.Errorf("ixfr %s: no apex SOA in the copy after applying the delta", zoneName)
 	}
 	soa := dns.Copy(bookend).(*dns.SOA)
-	// Keep the owner spelling and TTL the zone already uses: the delta's
-	// bookend is the primary's spelling of the apex, and only its RDATA is
-	// being adopted here.
-	soa.Hdr = *rs.RRs[0].Header()
+	// Keep the owner spelling the zone already uses: the delta's bookend is the
+	// primary's spelling of the apex. The TTL is the new version's, as after an
+	// AXFR.
+	soa.Hdr.Name = rs.RRs[0].Header().Name
 	rs.RRs = []dns.RR{soa}
 	nod.RRtypes.Set(dns.TypeSOA, rs) // mutator-ok: the apex, which IxfrTouchedOwners always includes
 	data.Set(zoneName, nod)
@@ -654,7 +675,14 @@ func (zd *Zone) IxfrIn(ctx context.Context, up PeerConf, serial uint32, in Inbou
 
 	// Classification, in the order the shapes can be told apart.
 	if len(rrs) == 1 {
-		if _, ok := rrs[0].(*dns.SOA); ok {
+		if soa, ok := rrs[0].(*dns.SOA); ok {
+			// The library compares serials as numbers, and stops after the first
+			// message when ours is not the smaller one. Across a serial wrap that
+			// is the opening SOA of a newer version, not "you are current".
+			if SerialNewer(soa.Serial, serial) {
+				return IxfrUpToDate, nil, fmt.Errorf("ixfr %s from %s: an SOA alone, but its serial %d is newer than ours, %d",
+					zd.ZoneName, up.Addr, soa.Serial, serial)
+			}
 			return IxfrUpToDate, rrs, nil
 		}
 		return IxfrUpToDate, nil, fmt.Errorf("ixfr %s from %s: single non-SOA record in response",
@@ -662,6 +690,15 @@ func (zd *Zone) IxfrIn(ctx context.Context, up PeerConf, serial uint32, in Inbou
 	}
 	if IsIxfr(rrs) {
 		return IxfrDelta, rrs, nil
+	}
+	// A whole zone ends with the apex SOA it opened with. The library does not
+	// see to that (above): a transfer cut short would be taken for the zone.
+	first, ok1 := rrs[0].(*dns.SOA)
+	last, ok2 := rrs[len(rrs)-1].(*dns.SOA)
+	if !ok1 || !ok2 || first.Serial != last.Serial ||
+		!core.EqualNames(first.Hdr.Name, zd.ZoneName) || !core.EqualNames(last.Hdr.Name, zd.ZoneName) {
+		return IxfrUpToDate, nil, fmt.Errorf("ixfr %s from %s: full-zone answer of %d records without its closing SOA",
+			zd.ZoneName, up.Addr, len(rrs))
 	}
 	return IxfrFullZone, rrs, nil
 }
