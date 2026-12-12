@@ -726,8 +726,8 @@ func accessFileMissing(path, daemon, owner, retry string) error {
 
 // commandLines is cmd as printed for the operator to run, indented by
 // indent: on one line when it fits in 72 columns, indent included; else
-// broken between flags, with a trailing backslash, so that it still runs as
-// pasted.
+// broken before flags or around the --config value, with a trailing
+// backslash, so that it still runs as pasted.
 func commandLines(cmd string, indent int) string {
 	pad := strings.Repeat(" ", indent)
 	if indent+len(cmd) <= 72 {
@@ -737,12 +737,17 @@ func commandLines(cmd string, indent int) string {
 	// The first flag stays with the program: a line of the program's name
 	// alone says nothing.
 	if len(parts) > 1 {
-		parts = append([]string{parts[0] + " --" + parts[1]}, parts[2:]...)
+		// A long config path before a subcommand may need a line of its own.
+		if cfg, ok := strings.CutPrefix(parts[1], "--config "); ok && len(parts) > 2 {
+			parts[0] += " --config"
+			parts[1] = cfg
+		} else {
+			parts = append([]string{parts[0] + " " + parts[1]}, parts[2:]...)
+		}
 	}
 	lines := []string{pad + parts[0]}
 	cont := pad + "   "
-	for _, p := range parts[1:] {
-		w := "--" + p
+	for _, w := range parts[1:] {
 		last := &lines[len(lines)-1]
 		if len(*last)+1+len(w)+2 <= 72 {
 			*last += " " + w
@@ -754,10 +759,9 @@ func commandLines(cmd string, indent int) string {
 	return strings.Join(lines, "\n")
 }
 
-// splitAtFlags is strings.Split(cmd, " --") at the breaks between shell
-// words only: a " --" inside a single-quoted word (shellQuote) is part of
-// that word, and a break there would put the line's backslash, newline and
-// indent into it.
+// splitAtFlags keeps each flag with its value, but lets a subcommand
+// following --config start a new line. Break only between shell words:
+// a space inside a single-quoted word (shellQuote) is part of that word.
 func splitAtFlags(cmd string) []string {
 	var parts []string
 	start, quoted := 0, false
@@ -767,10 +771,10 @@ func splitAtFlags(cmd string) []string {
 			i++ // the next byte is literal
 		case cmd[i] == '\'':
 			quoted = !quoted
-		case !quoted && strings.HasPrefix(cmd[i:], " --"):
+		case !quoted && cmd[i] == ' ' && (strings.HasPrefix(cmd[i:], " --") ||
+			strings.HasPrefix(cmd[start:i], "--config ")):
 			parts = append(parts, cmd[start:i])
-			start = i + 3
-			i += 2
+			start = i + 1
 		}
 	}
 	return append(parts, cmd[start:])

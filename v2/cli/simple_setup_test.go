@@ -159,8 +159,8 @@ func TestRefusalsPrintCommandsThatExist(t *testing.T) {
 }
 
 // A command stays on one line when it fits in 72 columns, indent included;
-// one that does not is broken between flags only, with a trailing
-// backslash, so it runs as pasted.
+// one that does not can break before flags or around the --config value,
+// with a trailing backslash, so it runs as pasted.
 func TestCommandLines(t *testing.T) {
 	short := ToolName + " imr config reload --daemon-config /etc/tdns/tdns-imr.yaml"
 	if got := commandLines(short, 3); got != "   "+short {
@@ -181,12 +181,39 @@ func TestCommandLines(t *testing.T) {
 		if i < len(lines)-1 && !strings.HasSuffix(l, " \\") {
 			t.Errorf("line %d does not end in a backslash: %q", i, l)
 		}
-		if i > 0 && !strings.HasPrefix(strings.TrimSpace(l), "--") {
+		if i == 1 && !strings.HasPrefix(strings.TrimSpace(l), "config update auth2") {
+			t.Errorf("line %d does not start with the subcommand: %q", i, l)
+		}
+		if i > 1 && !strings.HasPrefix(strings.TrimSpace(l), "--") {
 			t.Errorf("line %d does not start with a flag: %q", i, l)
 		}
 	}
 	if unwrapCommands(got) != "   "+long {
 		t.Errorf("joined again it is not the command:\n%s", unwrapCommands(got))
+	}
+}
+
+// The value of --config can fit with the program but not the subcommand.
+// Keep quoted paths intact, even when they contain what looks like a flag.
+func TestCommandLinesLongConfig(t *testing.T) {
+	for _, cfg := range []string{
+		"/tmp/tdns-cli-configs/production/cli.yaml",
+		"/tmp/ops' --team config update/cli.yaml",
+	} {
+		cmd := cliFor(cfg) + " config update imr --cert"
+		want := "   " + cliFor(cfg) + " \\\n      config update imr --cert"
+		if got := commandLines(cmd, 3); got != want {
+			t.Errorf("got:\n%s\nwant:\n%s", got, want)
+		}
+	}
+}
+
+func TestCommandLinesConfigOnItsOwnLine(t *testing.T) {
+	cfg := "/tmp/a --b/" + strings.Repeat("x", 36) + "/cli.yaml"
+	cmd := cliFor(cfg) + " config update imr --cert"
+	want := "   " + ToolName + " --config \\\n      " + shellQuote(cfg) + " \\\n      config update imr --cert"
+	if got := commandLines(cmd, 3); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
