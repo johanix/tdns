@@ -383,3 +383,37 @@ func TestNegativeServerNotifyRetriesAreIgnored(t *testing.T) {
 		t.Errorf("server-wide -1 gave %d retries, want the default", tr.retries)
 	}
 }
+
+func TestNotifyForgetDropsOnlyThatZonesState(t *testing.T) {
+	old := &fakeZone{ZoneName: "example."}
+	added := &fakeZone{ZoneName: "example."} // the same name, added again
+	tracker := NewNotifyTracker()
+	now := time.Now()
+
+	tracker.begin(soaKey("example.", "192.0.2.1:53"), old, true) // waiting for a resend
+	tracker.done(soaKey("example.", "192.0.2.1:53"), NotifyAttempt{Err: errNoAnswer}, 5, time.Second, now)
+	tracker.begin(soaKey("example.", "192.0.2.2:53"), old, true) // on the wire
+	tracker.begin(soaKey("example.", "192.0.2.3:53"), added, true)
+	tracker.Mark(soaRequest(old, "192.0.2.1:53"))
+
+	tracker.forget(old)
+
+	if got := tracker.TakePending(); len(got) != 0 {
+		t.Errorf("still pending: %v", got)
+	}
+	if due := tracker.due(now.Add(time.Hour)); len(due) != 0 {
+		t.Errorf("still to be resent: %v", due)
+	}
+	if !tracker.dropIfRetired(soaKey("example.", "192.0.2.2:53")) {
+		t.Error("the send on the wire was not retired")
+	}
+	if got := tracker.Status("example."); len(got) != 1 || got[0].Target != "192.0.2.3:53" {
+		t.Errorf("left: %v, want the added zone's target alone", got)
+	}
+
+	tracker.Mark(soaRequest(added, "192.0.2.3:53"))
+	tracker.forget(old)
+	if got := tracker.TakePending(); len(got) != 1 {
+		t.Errorf("forgetting the old zone took the added zone's NOTIFY: %v", got)
+	}
+}

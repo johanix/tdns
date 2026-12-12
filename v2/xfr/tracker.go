@@ -161,6 +161,28 @@ func (t *NotifyTracker) Mark(req NotifyRequest) {
 	}
 }
 
+// forget drops what is held for a zone that is no longer served: the NOTIFY not
+// yet taken and the delivery state. A target with a send on the wire goes when
+// that send returns. Only what came with zd goes, not what belongs to a zone
+// added since under the same name.
+func (t *NotifyTracker) forget(zd NotifyZone) {
+	name := zd.NotifyName()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if req, ok := t.pending[name]; ok && req.ZoneData == zd {
+		delete(t.pending, name)
+	}
+	for key := range t.byZone[core.CanonicalizeName(name)] {
+		switch st := t.targets[key]; {
+		case st.zd != zd:
+		case st.inFlight:
+			st.retired = true
+		default:
+			t.deleteLocked(key)
+		}
+	}
+}
+
 // TakePending empties the pending set and returns it.
 func (t *NotifyTracker) TakePending() []NotifyRequest {
 	t.mu.Lock()

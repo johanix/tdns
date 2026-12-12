@@ -287,3 +287,241 @@ func TestPrimaryAndSecondary(t *testing.T) {
 		t.Errorf("an A query: %v, %v; want REFUSED", resp, err)
 	}
 }
+
+// run runs server until the test ends.
+func run(t *testing.T, server *xfr.Server) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = server.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("Run did not return")
+		}
+	})
+}
+
+func soaRcode(t *testing.T, addr string) int {
+	t.Helper()
+	q := new(dns.Msg)
+	q.SetQuestion(zone, dns.TypeSOA)
+	resp, err := dns.Exchange(q, addr)
+	if err != nil {
+		t.Fatalf("SOA query to %s: %v", addr, err)
+	}
+	return resp.Rcode
+}
+
+func TestAddAndRemoveWhileRunning(t *testing.T) {
+	quiet := log.New(io.Discard, "", 0)
+	primarySock, secondarySock := listen(t), listen(t)
+	acl := []xfr.AclEntry{{Prefix: "127.0.0.1/32", Key: keyName}}
+	primary := xfr.NewServer(xfr.ServerConfig{Security: keys, Tsig: keys.Provider(), Serials: xfr.FileSerials{Dir: t.TempDir()}, Logger: quiet})
+	secondary := xfr.NewServer(xfr.ServerConfig{Security: keys, Tsig: keys.Provider(), Logger: quiet})
+	serve(t, primarySock, primary, nil)
+	serve(t, secondarySock, secondary, nil)
+	run(t, primary)
+	run(t, secondary)
+
+	primaryZone := xfr.ZoneConfig{Name: zone, Notify: []xfr.PeerConf{{Addr: secondarySock.addr, Key: keyName}}, Downstreams: acl}
+	pz, err := primary.AddZone(primaryZone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := rrs(t, "example. 3600 IN SOA ns.example. host.example. 100 3600 600 86400 300",
+		"example. 3600 IN NS ns.example.", "a.example. 60 IN A 192.0.2.1")
+	first, err := pz.Publish(version)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// OnUpdate of the first copy stays until released.
+	updates := make(chan update, 8)
+	release := make(chan struct{})
+	secondaryZone := xfr.ZoneConfig{
+		Name:        zone,
+		Upstreams:   []xfr.PeerConf{{Addr: primarySock.addr, Key: keyName}},
+		AllowNotify: acl,
+		OnUpdate: func(s *xfr.Snapshot, incremental bool) {
+			updates <- update{s, incremental}
+			<-release
+		},
+	}
+	// Added while Run runs, and pulled with no NOTIFY to prompt it.
+	if _, err := secondary.AddZone(secondaryZone); err != nil {
+		t.Fatal(err)
+	}
+	if u := wait(t, updates, "the added zone's first copy"); u.snap.Serial != first {
+		t.Errorf("first copy at %d, want %d", u.snap.Serial, first)
+	}
+
+	removed := make(chan error, 1)
+	go func() { removed <- secondary.RemoveZone("EXAMPLE") }()
+	select {
+	case <-removed:
+		t.Fatal("RemoveZone returned while OnUpdate was running")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RemoveZone did not return")
+	}
+	if rcode := soaRcode(t, secondarySock.addr); rcode != dns.RcodeRefused {
+		t.Errorf("SOA of the removed zone: %s, want REFUSED", dns.RcodeToString[rcode])
+	}
+	if err := secondary.RemoveZone(zone); err == nil {
+		t.Error("removing a zone twice was not an error")
+	}
+	second, err := pz.Publish(version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case u := <-updates:
+		t.Errorf("an update for a removed zone, serial %d", u.snap.Serial)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Added again, it starts from nothing.
+	if _, err := secondary.AddZone(secondaryZone); err != nil {
+		t.Fatal(err)
+	}
+	if u := wait(t, updates, "the copy of the zone added again"); u.incremental || u.snap.Serial != second {
+		t.Errorf("added again: incremental=%v serial=%d, want a full transfer at %d", u.incremental, u.snap.Serial, second)
+	}
+
+	if err := primary.RemoveZone(zone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pz.Publish(version); err == nil {
+		t.Error("a removed zone accepted a new version")
+	}
+	// Only a send still on the wire may be listed.
+	for _, s := range pz.NotifyStatus() {
+		if s.State != "sending" {
+			t.Errorf("NOTIFY state left after removal: %+v", s)
+		}
+	}
+	if n := axfrRecords(primarySock.addr, keys[keyName].Secret); n != 0 {
+		t.Errorf("an AXFR of the removed zone got %d records", n)
+	}
+	// The saved serial stays: the zone added again moves on from it. Nobody to
+	// NOTIFY, so that no send outlives the test.
+	primaryZone.Notify = nil
+	again, err := primary.AddZone(primaryZone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	third, err := again.Publish(version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third != second+1 {
+		t.Errorf("serial after adding again %d, want %d", third, second+1)
+	}
+}
+
+// An upstream that never answers must not hold RemoveZone for the probe's five
+// seconds.
+func TestRemoveZoneAbandonsWhatIsUnderWay(t *testing.T) {
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+
+	s := xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)})
+	run(t, s)
+	if _, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: silent.LocalAddr().String()}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := silent.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := silent.ReadFrom(make([]byte, 512)); err != nil {
+		t.Fatalf("the zone never asked its upstream: %v", err)
+	}
+
+	start := time.Now()
+	if err := s.RemoveZone(zone); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("RemoveZone took %v", took)
+	}
+}
+
+// A transfer that stalls is abandoned by RemoveZone, and not tried again another
+// way.
+func TestRemoveZoneAbandonsATransfer(t *testing.T) {
+	for _, stallOn := range []uint16{dns.TypeAXFR, dns.TypeIXFR} {
+		t.Run(dns.TypeToString[stallOn], func(t *testing.T) {
+			// REFRESH 1: the second look needs no NOTIFY.
+			older := rrs(t, "example. 3600 IN SOA ns.example. host.example. 100 1 1 86400 300", "example. 3600 IN NS ns.example.")
+			newer := rrs(t, "example. 3600 IN SOA ns.example. host.example. 101 1 1 86400 300")[0]
+			stalled, release := make(chan struct{}, 1), make(chan struct{})
+			var copied atomic.Bool
+			var axfrs atomic.Int32
+			upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+				qtype := r.Question[0].Qtype
+				if qtype == dns.TypeAXFR {
+					axfrs.Add(1)
+				}
+				m := new(dns.Msg)
+				m.SetReply(r)
+				switch {
+				case qtype == stallOn:
+					m.Answer = []dns.RR{newer, older[1]} // a start, and no end
+					_ = w.WriteMsg(m)
+					stalled <- struct{}{}
+					<-release
+					return
+				case qtype == dns.TypeAXFR:
+					m.Answer = []dns.RR{older[0], older[1], older[0]}
+					copied.Store(true)
+				case copied.Load():
+					m.Answer = []dns.RR{newer}
+				default:
+					m.Answer = older[:1]
+				}
+				_ = w.WriteMsg(m)
+			})
+
+			quiet := log.New(io.Discard, "", 0)
+			sock := listen(t)
+			serve(t, sock, xfr.NewServer(xfr.ServerConfig{Logger: quiet}), func(dns.Handler) dns.Handler { return upstream })
+			t.Cleanup(func() { close(release) }) // runs before the shutdowns, which wait for the handler
+
+			s := xfr.NewServer(xfr.ServerConfig{Logger: quiet})
+			run(t, s)
+			if _, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: sock.addr}}}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-stalled:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the transfer never started")
+			}
+
+			start := time.Now()
+			if err := s.RemoveZone(zone); err != nil {
+				t.Fatal(err)
+			}
+			if took := time.Since(start); took > time.Second {
+				t.Errorf("RemoveZone took %v", took)
+			}
+			time.Sleep(200 * time.Millisecond) // long enough for another request to arrive
+			if n := axfrs.Load(); n != 1 {
+				t.Errorf("%d AXFR requests, want 1", n)
+			}
+		})
+	}
+}

@@ -56,6 +56,10 @@ type Server struct {
 
 	mu    sync.RWMutex
 	zones map[string]*Served
+	// run is Run's context, nil when Run is not running: a zone added while it
+	// runs gets its refresh loop from AddZone.
+	run   context.Context
+	loops sync.WaitGroup // the refresh loops
 }
 
 // Served is one zone of a Server.
@@ -67,6 +71,11 @@ type Served struct {
 	snap   atomic.Pointer[Snapshot]
 	mu     sync.Mutex // serializes publishing
 	wake   chan struct{}
+	// stop ends the refresh loop, and stopped is closed when it has ended; both
+	// nil without one. Guarded by server.mu.
+	stop    context.CancelFunc
+	stopped chan struct{}
+	removed bool // guarded by mu
 	// confirmed: when an upstream last showed the secondary's copy current.
 	confirmed atomic.Int64
 }
@@ -91,7 +100,10 @@ func NewServer(cfg ServerConfig) *Server {
 	return &Server{cfg: cfg, tracker: NewNotifyTracker(), zones: map[string]*Served{}}
 }
 
-// AddZone adds a zone. Add all zones before Run.
+// AddZone adds a zone, before Run or while it runs. A secondary added while Run
+// runs is pulled at once. A zone's configuration cannot be changed: remove it and
+// add it again, which transfers a secondary anew and loses a primary's history
+// for IXFR.
 func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 	name := core.CanonicalizeName(dns.Fqdn(conf.Name))
 	if _, ok := dns.IsDomainName(name); !ok || conf.Name == "" {
@@ -135,7 +147,59 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 		return nil, fmt.Errorf("xfr: zone %s added twice", name)
 	}
 	s.zones[name] = z
+	if s.run != nil {
+		s.startRefresh(z)
+	}
 	return z, nil
+}
+
+// RemoveZone takes a zone out of the Server: it is no longer answered for, its
+// refresh loop ends and what was still to be NOTIFYed is dropped. A saved serial
+// stays (ServerConfig.Serials), so the zone added again continues from it.
+// Transfers out already under way finish.
+//
+// Once it has returned, OnUpdate is not running for the zone and is not called
+// for it again. It waits for a call under way, so do not call it from the
+// OnUpdate of the zone being removed: that never returns.
+func (s *Server) RemoveZone(name string) error {
+	name = core.CanonicalizeName(dns.Fqdn(name))
+	s.mu.Lock()
+	z := s.zones[name]
+	if z == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("xfr: no zone %s", name)
+	}
+	delete(s.zones, name)
+	stop, stopped := z.stop, z.stopped
+	s.mu.Unlock()
+
+	if stop != nil {
+		stop()
+		<-stopped
+	}
+	z.mu.Lock() // a Publish under way finishes first
+	z.removed = true
+	z.mu.Unlock()
+	s.tracker.forget(z)
+	return nil
+}
+
+// startRefresh gives a secondary its refresh loop. The caller holds s.mu, and Run
+// is running.
+func (s *Server) startRefresh(z *Served) {
+	if len(z.Upstreams) == 0 {
+		return
+	}
+	ctx, stop := context.WithCancel(s.run)
+	stopped := make(chan struct{})
+	z.stop, z.stopped = stop, stopped
+	s.loops.Add(1)
+	go func() {
+		defer s.loops.Done()
+		defer close(stopped)
+		defer stop()
+		z.refreshLoop(ctx)
+	}()
 }
 
 func (s *Server) zone(name string) *Served {
@@ -146,19 +210,12 @@ func (s *Server) zone(name string) *Served {
 
 // Run sends NOTIFYs and keeps the secondary zones refreshed until ctx ends.
 func (s *Server) Run(ctx context.Context) error {
-	var wg sync.WaitGroup
-	s.mu.RLock()
+	s.mu.Lock()
+	s.run = ctx
 	for _, z := range s.zones {
-		if len(z.Upstreams) == 0 {
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			z.refreshLoop(ctx)
-		}()
+		s.startRefresh(z)
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 	err := RunNotifier(ctx, NotifierConfig{
 		Tracker:  s.tracker,
 		Security: s.cfg.Security,
@@ -170,7 +227,10 @@ func (s *Server) Run(ctx context.Context) error {
 			return z, true
 		},
 	}, nil)
-	wg.Wait()
+	s.mu.Lock()
+	s.run = nil // no more loops from AddZone, so Wait sees them all
+	s.mu.Unlock()
+	s.loops.Wait()
 	return err
 }
 
@@ -253,6 +313,9 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 
 	z.mu.Lock()
 	defer z.mu.Unlock()
+	if z.removed {
+		return 0, fmt.Errorf("xfr: zone %s has been removed", z.ZoneName)
+	}
 
 	serial := soa.Serial
 	after := func(last uint32) {
@@ -328,7 +391,9 @@ func (z *Served) refresh(ctx context.Context) time.Duration {
 
 	next, incremental, err := z.pull(ctx, res.Peer, have)
 	if err != nil {
-		lg.Error("xfr: transfer failed", "zone", z.ZoneName, "upstream", res.Peer.Addr, "err", err)
+		if ctx.Err() == nil {
+			lg.Error("xfr: transfer failed", "zone", z.ZoneName, "upstream", res.Peer.Addr, "err", err)
+		}
 		return retry
 	}
 	z.confirmed.Store(time.Now().UnixNano())
@@ -355,8 +420,8 @@ func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapsh
 
 	if have != nil {
 		next, incremental, err := z.pullIxfr(ctx, scratch, up, have, in)
-		if err == nil {
-			return next, incremental, nil
+		if err == nil || ctx.Err() != nil {
+			return next, incremental, err
 		}
 		lg.Warn("xfr: IXFR failed; asking for the whole zone", "zone", z.ZoneName, "upstream", up.Addr, "err", err)
 	}
