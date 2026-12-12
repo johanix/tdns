@@ -1,7 +1,6 @@
 package tdns
 
 import (
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,62 +58,6 @@ func (c *ClampParams) CeilingTTL() uint32 {
 		return ^uint32(0)
 	}
 	return uint32(secs)
-}
-
-// tNextRoll returns the time of the next scheduled KSK rollover for the
-// zone. Returns ok=false when clamping should be inactive (no policy, no
-// active KSK, mid-rollover, or KSK.Lifetime == 0).
-//
-// Same source-of-truth as rolloverDue and ComputeEarliestRollover.
-func tNextRoll(kdb *KeyDB, zone string, pol *DnssecPolicy) (time.Time, bool, error) {
-	if pol == nil || pol.Rollover.Method == RolloverMethodNone {
-		return time.Time{}, false, nil
-	}
-	row, err := LoadRolloverZoneRow(kdb, zone)
-	if err != nil {
-		return time.Time{}, false, err
-	}
-	if row != nil && row.RolloverInProgress {
-		// Mid-rollover: clamp inactive.
-		return time.Time{}, false, nil
-	}
-
-	// Manual-ASAP takes precedence (operator action honored).
-	if row != nil && row.ManualRolloverEarliest.Valid {
-		s := strings.TrimSpace(row.ManualRolloverEarliest.String)
-		if s != "" {
-			if t, e := time.Parse(time.RFC3339, s); e == nil {
-				return t, true, nil
-			}
-		}
-	}
-
-	// Scheduled. An unset lifetime, and "forever", both mean never expires.
-	if !lifetimeSchedulesRoll(pol.KSK.Lifetime) {
-		return time.Time{}, false, nil
-	}
-	active, err := GetDnssecKeysByState(kdb, zone, DnskeyStateActive)
-	if err != nil {
-		return time.Time{}, false, err
-	}
-	var activeKid uint16
-	for i := range active {
-		if active[i].Flags&dns.SEP != 0 {
-			activeKid = active[i].KeyTag
-			break
-		}
-	}
-	if activeKid == 0 {
-		return time.Time{}, false, nil
-	}
-	at, err := RolloverKeyActiveAt(kdb, zone, activeKid)
-	if err != nil {
-		return time.Time{}, false, err
-	}
-	if at == nil {
-		return time.Time{}, false, nil
-	}
-	return at.Add(time.Duration(pol.KSK.Lifetime) * time.Second), true, nil
 }
 
 // kMaxForPolicy returns K_max = ksk.lifetime / margin. Returns 0 when
@@ -180,7 +123,7 @@ func ClampParamsForZone(kdb *KeyDB, zone string, pol *DnssecPolicy, now time.Tim
 	var margin time.Duration
 	var tRoll time.Time
 	if pol.Clamping.Enabled && pol.Clamping.Margin > 0 {
-		t, ok, err := tNextRoll(kdb, zone, pol)
+		t, ok, err := currentKeyLifecycle().NextKSKRoll(kdb, zone, pol)
 		if err != nil {
 			return nil, err
 		}
@@ -209,7 +152,7 @@ func ClampParamsForZone(kdb *KeyDB, zone string, pol *DnssecPolicy, now time.Tim
 
 // clampLastK persists the last-observed K per zone in memory. Used by the
 // K-step scheduler to detect step boundaries (current K decreased since
-// last tick) and trigger SOA bumps. Restart re-derives from tNextRoll on
+// last tick) and trigger SOA bumps. Restart re-derives from nextKSKRoll on
 // first observation; the first observation does not bump SOA (we don't
 // know if it's steady-state K_max or a re-start mid-clamp).
 var clampLastK sync.Map // map[zone]int
@@ -235,9 +178,9 @@ func kStepScheduler(zd *ZoneData, kdb *KeyDB, pol *DnssecPolicy, now time.Time) 
 	if zd == nil || pol == nil || !pol.Clamping.Enabled {
 		return false
 	}
-	tRoll, ok, err := tNextRoll(kdb, zd.ZoneName, pol)
+	tRoll, ok, err := currentKeyLifecycle().NextKSKRoll(kdb, zd.ZoneName, pol)
 	if err != nil {
-		lgSigner.Warn("clamp: tNextRoll failed", "zone", zd.ZoneName, "err", err)
+		lgSigner.Warn("clamp: nextKSKRoll failed", "zone", zd.ZoneName, "err", err)
 		return false
 	}
 	if !ok {
