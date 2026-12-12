@@ -5,6 +5,7 @@
 package tdns
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -21,6 +22,21 @@ func TestNegativeNotifyRetriesAreIgnored(t *testing.T) {
 	if retries != nil {
 		t.Errorf("a zone's -1 was kept as %d", *retries)
 	}
+}
+
+// notified has a Notifier take req on, so that tr holds state for it.
+func notified(t *testing.T, tr *NotifyTracker, req NotifyRequest) {
+	t.Helper()
+	conf := &Config{}
+	conf.Internal.NotifyTracker = tr
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := make(chan NotifyRequest)
+	done := make(chan struct{})
+	go func() { _ = Notifier(ctx, conf, q); close(done) }()
+	q <- req
+	close(q) // it returns once it has handled what it took
+	<-done
 }
 
 // A request whose caller waits gets an answer even with no target, rather than
@@ -53,12 +69,16 @@ func TestPublishWithNoDownstreamsTellsTheTracker(t *testing.T) {
 	if got := tr.TakePending(); len(got) != 0 {
 		t.Fatalf("a zone the tracker does not know marked %d requests", len(got))
 	}
-	tr.Track(zd.ZoneName, "192.0.2.53:53", dns.TypeCDS, zd, false)
+	zd.parent = "test." // a CDS NOTIFY needs one
+	notified(t, tr, NotifyRequest{ZoneName: zd.ZoneName, ZoneData: zd, RRtype: dns.TypeCDS, Targets: []string{"192.0.2.53:53"}})
+	if len(tr.Status(zd.ZoneName)) != 1 {
+		t.Fatal("precondition: the tracker holds no CDS state")
+	}
 	stageAndPublish(t, zd, stageAddA(t, zd, "parent.example.test.", "192.0.2.13"))
 	if got := tr.TakePending(); len(got) != 0 {
 		t.Fatalf("state from a CDS NOTIFY to the parent marked %d requests", len(got))
 	}
-	tr.Track(zd.ZoneName, aDownstream, dns.TypeSOA, zd, true)
+	notified(t, tr, NotifyRequest{ZoneName: zd.ZoneName, ZoneData: zd, RRtype: dns.TypeSOA, Targets: []string{aDownstream}, Downstream: true})
 	stageAndPublish(t, zd, stageAddA(t, zd, "two.example.test.", "192.0.2.12"))
 	got := tr.TakePending()
 	if len(got) != 1 || len(got[0].Targets) != 0 {

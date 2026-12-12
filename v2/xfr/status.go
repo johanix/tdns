@@ -52,16 +52,16 @@ func (z *Served) Status() ZoneStatus {
 	if r := z.last.Load(); r != nil {
 		st.Checked, st.Next, st.Err = r.checked, r.next, r.err
 	}
-	snap := z.snap.Load()
-	if snap == nil {
+	cur := z.current()
+	if cur.snap == nil {
 		return st
 	}
-	st.State, st.Serial = ZoneCurrent, snap.Serial
+	st.State, st.Serial = ZoneCurrent, cur.snap.Serial
 	if len(z.Upstreams) == 0 {
 		return st
 	}
-	st.Confirmed = time.Unix(0, z.confirmed.Load())
-	if at, ok := z.expiresAt(snap); ok {
+	st.Confirmed = time.Unix(0, cur.confirmed)
+	if at, ok := z.expiresAt(cur); ok {
 		st.Expires = at
 		if time.Now().After(at) {
 			st.State = ZoneExpired
@@ -98,7 +98,8 @@ func (z *Served) sleep(ctx context.Context, next time.Time, told *reported) bool
 	due := time.NewTimer(time.Until(next))
 	defer due.Stop()
 	var expiry <-chan time.Time
-	if st := z.Status(); st.State == ZoneCurrent && !st.Expires.IsZero() {
+	// Armed for a copy already expired too: the last report may have outlasted it.
+	if st := z.Status(); !st.Expires.IsZero() {
 		t := time.NewTimer(time.Until(st.Expires) + time.Millisecond)
 		defer t.Stop()
 		expiry = t.C
@@ -108,8 +109,10 @@ func (z *Served) sleep(ctx context.Context, next time.Time, told *reported) bool
 		case <-ctx.Done():
 			return false
 		case <-z.wake:
+			z.report(told) // the round may confirm the copy again
 			return true
 		case <-due.C:
+			z.report(told)
 			return true
 		case <-expiry:
 			z.report(told)

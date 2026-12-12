@@ -10,7 +10,9 @@ import (
 	"github.com/miekg/dns"
 )
 
-// NotifyZone is a zone as the NOTIFY sender sees it.
+// NotifyZone is a zone as the NOTIFY sender sees it. An implementation must be
+// comparable, a pointer for instance: the tracker tells one zone's state from
+// another's with ==, and keys maps by it.
 type NotifyZone interface {
 	// NotifyName is the canonical apex name.
 	NotifyName() string
@@ -141,9 +143,11 @@ func RunNotifier(ctx context.Context, cfg NotifierConfig, notifyreqQ <-chan Noti
 			}
 			n.handle(nr, nr.Downstream)
 		case <-tracker.wake:
+			tracker.dispatch.Lock() // see forget
 			for _, nr := range tracker.TakePending() {
 				n.handle(nr, true)
 			}
+			tracker.dispatch.Unlock()
 		case r := <-n.results:
 			n.finish(r)
 		case <-timer.C:
