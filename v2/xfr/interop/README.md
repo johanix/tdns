@@ -19,7 +19,7 @@ Every case compares an AXFR from the secondary with what was published.
 
 | file | cases |
 |---|---|
-| `cases_test.go` | first load, IXFR deltas, removals, the same serial again, large changes, IXFR asked over UDP |
+| `cases_test.go` | first load, IXFR deltas, removals, the same serial again, large changes, IXFR asked over UDP, NOTIFY keys of two targets on one address |
 | `refused_test.go` | wrong and unknown TSIG keys, unsigned, sources outside the ACL, hmac-sha512 |
 | `history_test.go` | a secondary behind the IXFR history, the byte budget, the 512-version cap |
 | `runtime_test.go` | restart of either side, AddZone and RemoveZone while running, bursts |
@@ -33,8 +33,6 @@ Every case compares an AXFR from the secondary with what was published.
   spellings, then in one, is deleted from the secondary.
 - `TestRRsetPast64000Bytes`: a zone with an RRset over 64000 bytes is accepted
   by Publish and can never be transferred.
-- `TestNotifyKeyOfTwoTargetsOnOneAddress`: two NOTIFY targets on one address
-  with different keys are both signed with the first key.
 
 ## Large zones
 

@@ -275,3 +275,42 @@ func TestIXFRAskedOverUDP(t *testing.T) {
 		t.Errorf("want one SOA over UDP and then a delta, got %v", got)
 	}
 }
+
+// Two NOTIFY targets on one address with different keys are each signed with
+// their own.
+func TestNotifyKeyOfTwoTargetsOnOneAddress(t *testing.T) {
+	requireRig(t)
+	const zone = "twokeys.test."
+	bindKey, nsdKey := newKey("bind-key.", "hmac-sha256"), newKey("nsd-key.", "hmac-sha256")
+	p := newPrimary(t, "", "bind", "nsd")
+	p.setKey(bindKey)
+	p.setKey(nsdKey)
+	bind := newBIND(t, "bind", p.secZone("bind", zone, bindKey))
+	nsd := newNSD(t, "nsd", p.secZone("nsd", zone, nsdKey))
+	z := p.addZone(xfr.ZoneConfig{
+		Name:        zone,
+		Notify:      append(notifyList(bindKey, bind), notifyList(nsdKey, nsd)...),
+		Downstreams: downstreams(bindKey, nsdKey),
+	})
+	lines := baseZone(zone)
+	serial := publish(t, z, records(t, zone, lines))
+	bind.start()
+	nsd.start()
+	for _, s := range []*secondary{bind, nsd} {
+		mustServe(t, s, zone, serial, records(t, zone, lines))
+	}
+	lines = with(lines, "v2.twokeys.test. 300 IN A 192.0.2.2")
+	serial = publish(t, z, records(t, zone, lines))
+	// Within 10s: only the NOTIFY drives these secondaries.
+	for _, s := range []*secondary{bind, nsd} {
+		if _, ok := waitSerial(t, s, zone, serial, 10*time.Second); ok {
+			sameContent(t, s.Label, s.addr(), zone, serial, records(t, zone, lines))
+		}
+	}
+	for _, st := range z.NotifyStatus() {
+		t.Logf("NOTIFY to %s: %s %s", st.Target, st.State, st.LastError)
+	}
+	for _, line := range firstLines(nsd.grep(0, `bad tsig|tsig error`), 2) {
+		t.Logf("nsd log: %s", line)
+	}
+}

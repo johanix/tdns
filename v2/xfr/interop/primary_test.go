@@ -278,7 +278,12 @@ func (p *primary) stop() {
 	p.cancel = nil
 }
 
-func (p *primary) setKey(k tsigKey) { p.keys.Set(k.Name, k.xfrKey()) }
+func (p *primary) setKey(k tsigKey) {
+	p.t.Helper()
+	if err := p.keys.Set(k.Name, k.xfrKey()); err != nil {
+		p.t.Fatal(err)
+	}
+}
 
 // secZone is zone as the secondary behind listener label is configured with it.
 func (p *primary) secZone(label, zone string, key tsigKey) secZone {
