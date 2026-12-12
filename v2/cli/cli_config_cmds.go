@@ -1502,6 +1502,10 @@ func CheckEntries(entries []ApiDetails, cc CliClientConf, timeout time.Duration)
 func pingEntry(e ApiDetails, cc CliClientConf, timeout time.Duration) string {
 	api, warn, err := newApiClientFor(e, cc)
 	if err != nil {
+		var refusal clientRefusal
+		if errors.As(err, &refusal) && refusal.table != "" {
+			return "FAIL: " + refusal.table
+		}
 		return "FAIL: " + err.Error()
 	}
 	// What every other command would say when it uses this entry: the check
