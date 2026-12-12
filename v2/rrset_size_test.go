@@ -1,0 +1,201 @@
+package tdns
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/miekg/dns"
+)
+
+const sizeApex = "size.test. 300 IN SOA ns.size.test. host.size.test. 1 3600 600 86400 300\n" +
+	"size.test. 300 IN NS ns.size.test.\nns.size.test. 300 IN A 192.0.2.53\n"
+
+// bigTXT is n records of a little over 200 bytes each at big.size.test.
+func bigTXT(n int) []string {
+	lines := make([]string, n)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("big.size.test. 300 IN TXT \"%0200d\"", i)
+	}
+	return lines
+}
+
+// fitting is how many of them make the largest RRset that still fits.
+func fitting(t *testing.T) int {
+	return (safeMessageSize - 1) / dns.Len(mustRR(t, bigTXT(1)[0]))
+}
+
+func sizeZone(zonetype ZoneType, text string) (*ZoneData, error) {
+	zd := &ZoneData{ZoneName: "size.test.", ZoneStore: MapZone, ZoneType: zonetype,
+		Logger: discardLogger(), Ready: true, Status: ZoneStatusReady}
+	_, _, err := zd.ReadZoneData(text, true)
+	return zd, err
+}
+
+func TestZoneLoadRefusesAnRRsetTooLargeToServe(t *testing.T) {
+	n := fitting(t)
+	fits := sizeApex + strings.Join(bigTXT(n), "\n") + "\n"
+	over := sizeApex + strings.Join(bigTXT(n+1), "\n") + "\n"
+
+	if _, err := sizeZone(Primary, fits); err != nil {
+		t.Errorf("%d records, which fit: %v", n, err)
+	}
+	if _, err := sizeZone(Primary, over); err == nil || !strings.Contains(err.Error(), "big.size.test. TXT") {
+		t.Errorf("%d records: err = %v, want a refusal naming the RRset", n+1, err)
+	}
+	// A secondary serves what its primary sent.
+	if _, err := sizeZone(Secondary, over); err != nil {
+		t.Errorf("a secondary refused its primary's zone: %v", err)
+	}
+	// In a signed zone the signatures take room too, also for a set the file
+	// does not sign: what the apex SOA carries is counted.
+	sig := "size.test. 300 IN RRSIG SOA 13 2 300 20270101000000 20261201000000 12345 size.test. " +
+		strings.Repeat("AAAA", 500) + "\n"
+	if _, err := sizeZone(Primary, fits+sig); err == nil {
+		t.Errorf("a set that leaves no room for the zone's signatures was accepted")
+	}
+}
+
+// updatableZone holds n of the TXT records, published.
+func updatableZone(t *testing.T, n int) (*ZoneData, *KeyDB) {
+	t.Helper()
+	zd, err := sizeZone(Primary, sizeApex+strings.Join(bigTXT(n), "\n")+"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zd.InstallInitialSnapshot()
+	t.Cleanup(zd.stopPublisher)
+	kdb := newTestKeyDB(t)
+	registerZones(t, zd) // a publish of a zone that is not live drops its changes
+	zd.KeyDB = kdb
+	zd.Options = map[ZoneOption]bool{OptAllowUpdates: true, OptAllowApiUpdates: true}
+	zd.UpdatePolicy = policyAllowing(dns.TypeTXT)
+	zd.UpdatePolicy.Child = UpdatePolicyDetail{Type: "selfsub", RRtypes: map[uint16]bool{dns.TypeNS: true}, TTL: 300}
+	return zd, kdb
+}
+
+func TestUpdateRefusedThatWouldGrowAnRRsetPastServing(t *testing.T) {
+	n := fitting(t)
+	more := bigTXT(n + 1)[n]
+	apply := func(zd *ZoneData, kdb *KeyDB, replay bool, actions ...dns.RR) error {
+		_, err := zd.ApplyZoneUpdateToZoneData(UpdateRequest{Cmd: "ZONE-UPDATE", ZoneName: zd.ZoneName,
+			PreAuthorized: true, Replay: replay, Actions: actions}, kdb)
+		if _, perr := zd.Publish(); perr != nil {
+			t.Fatalf("Publish: %v", perr)
+		}
+		return err
+	}
+	held := func(zd *ZoneData, name string, rrtype uint16) int {
+		od := getOwnerFrom(zd.publishedSnapshot(), name)
+		if od == nil {
+			return 0
+		}
+		return len(od.RRtypes.GetOnlyRRSet(rrtype).RRs)
+	}
+
+	t.Run("refused whole", func(t *testing.T) {
+		zd, kdb := updatableZone(t, n)
+		other := mustRR(t, `other.size.test. 300 IN TXT "x"`)
+		err := apply(zd, kdb, false, other, mustRR(t, more))
+		if err == nil || !strings.Contains(err.Error(), "big.size.test. TXT") {
+			t.Fatalf("err = %v, want a refusal naming the RRset", err)
+		}
+		if got := held(zd, "big.size.test.", dns.TypeTXT); got != n {
+			t.Errorf("holds %d records, want %d", got, n)
+		}
+		if held(zd, "other.size.test.", dns.TypeTXT) != 0 {
+			t.Errorf("another action of the refused update was applied")
+		}
+		if zd.workingSet != nil {
+			t.Errorf("the refused update left a working set")
+		}
+	})
+	t.Run("a record it already holds", func(t *testing.T) {
+		zd, kdb := updatableZone(t, n)
+		if err := apply(zd, kdb, false, mustRR(t, bigTXT(1)[0])); err != nil {
+			t.Errorf("adding a record again: %v", err)
+		}
+	})
+	t.Run("replacing within the limit", func(t *testing.T) {
+		zd, kdb := updatableZone(t, n)
+		gone := mustRR(t, bigTXT(1)[0])
+		gone.Header().Class = dns.ClassNONE
+		if err := apply(zd, kdb, false, gone, mustRR(t, more)); err != nil {
+			t.Errorf("one record out and one in: %v", err)
+		}
+	})
+	t.Run("a replayed change", func(t *testing.T) {
+		zd, kdb := updatableZone(t, n)
+		if err := apply(zd, kdb, true, mustRR(t, more)); err != nil {
+			t.Errorf("replay: %v", err)
+		}
+		if got := held(zd, "big.size.test.", dns.TypeTXT); got != n+1 {
+			t.Errorf("holds %d records, want %d", got, n+1)
+		}
+		// Taking records out of a set that is too large is how it is repaired.
+		gone := mustRR(t, bigTXT(1)[0])
+		gone.Header().Class = dns.ClassNONE
+		if err := apply(zd, kdb, false, gone); err != nil {
+			t.Errorf("removing from an oversize set: %v", err)
+		}
+	})
+	t.Run("a child update", func(t *testing.T) {
+		zd, kdb := updatableZone(t, 1)
+		var actions []dns.RR
+		size := 0
+		for i := 0; size < safeMessageSize; i++ {
+			rr := mustRR(t, fmt.Sprintf("child.size.test. 300 IN NS ns%05d.%s.example.", i, strings.Repeat("a", 60)))
+			actions, size = append(actions, rr), size+dns.Len(rr)
+		}
+		_, err := zd.ApplyChildUpdateToZoneData(UpdateRequest{Cmd: "CHILD-UPDATE",
+			ZoneName: zd.ZoneName, Actions: actions}, kdb)
+		if err == nil || !strings.Contains(err.Error(), "child.size.test. NS") {
+			t.Fatalf("err = %v, want a refusal naming the RRset", err)
+		}
+		if held(zd, "child.size.test.", dns.TypeNS) != 0 {
+			t.Errorf("part of the refused child update was applied")
+		}
+	})
+}
+
+// In a zone signed here the signatures' room is kept too.
+func TestUpdateCountsTheSignaturesOfASignedZone(t *testing.T) {
+	zd, kdb := signedTestZone(t, "size.test.", sizeApex, false)
+	zd.Options[OptAllowUpdates] = true
+	zd.UpdatePolicy = policyAllowing(dns.TypeTXT)
+	update := func(actions ...dns.RR) error {
+		_, err := zd.ApplyZoneUpdateToZoneData(UpdateRequest{Cmd: "ZONE-UPDATE", ZoneName: zd.ZoneName,
+			PreAuthorized: true, Actions: actions}, kdb)
+		if _, perr := zd.Publish(); perr != nil {
+			t.Fatalf("Publish: %v", perr)
+		}
+		return err
+	}
+	// An ordinary update first, so the apex is as an update leaves it.
+	if err := update(mustRR(t, `www.size.test. 300 IN TXT "x"`)); err != nil {
+		t.Fatal(err)
+	}
+	sigs := recordsSize(getOwnerFrom(zd.publishedSnapshot(), "size.test.").RRtypes.GetOnlyRRSet(dns.TypeSOA).RRSIGs)
+	if sigs == 0 {
+		t.Fatal("no signatures on the apex SOA")
+	}
+
+	// Records that fit on their own by half of what the signatures take.
+	target := safeMessageSize - sigs/2
+	var actions []dns.RR
+	size := 0
+	for _, line := range bigTXT(fitting(t) - 2) {
+		rr := mustRR(t, line)
+		actions, size = append(actions, rr), size+dns.Len(rr)
+	}
+	empty := dns.Len(mustRR(t, `big.size.test. 300 IN TXT "" ""`))
+	k := target - size - empty
+	last := mustRR(t, fmt.Sprintf("big.size.test. 300 IN TXT %q %q", strings.Repeat("y", k/2), strings.Repeat("z", k-k/2)))
+	actions, size = append(actions, last), size+dns.Len(last)
+	if size != target {
+		t.Fatalf("made %d bytes of records, want %d", size, target)
+	}
+	if err := update(actions...); err == nil || !strings.Contains(err.Error(), "big.size.test. TXT") {
+		t.Errorf("err = %v, want a refusal: %d bytes of records and %d of signatures", err, size, sigs)
+	}
+}
