@@ -25,44 +25,12 @@ import (
 	"github.com/miekg/dns"
 )
 
-// PeerConf.Transport values.
-const (
-	TransportDo53 = "do53"
-	TransportDoT  = "dot"
-)
-
 // PeerConf.TLSAuth values (how the peer's certificate is authenticated).
 const (
 	TLSAuthPin  = "pin"  // static SPKI SHA-256 pin(s)
 	TLSAuthDANE = "dane" // TLSA at _<port>._tcp.<tls-name>, DNSSEC-validated
 	TLSAuthPKIX = "pkix" // CA chain (ca-file, or system roots if empty)
 )
-
-// defaultPortForPeer returns the default port implied by the peer's transport:
-// 853 for DoT (RFC 7858/9103), 53 otherwise.
-func defaultPortForPeer(p PeerConf) string {
-	if peerUsesDoT(p) {
-		return "853"
-	}
-	return "53"
-}
-
-// peerUsesDoT reports whether this peer is configured for XFR-over-TLS.
-// validatePeerXoT lowercases Transport on the static config path, but
-// PeerConfs built programmatically (API/dynamic zones) may not have been
-// normalized — so compare case-insensitively rather than assume. Getting
-// this wrong silently downgrades an intended DoT pull to plaintext Do53.
-func peerUsesDoT(p PeerConf) bool {
-	return strings.EqualFold(strings.TrimSpace(p.Transport), TransportDoT)
-}
-
-// transportLabel names the peer's transport for logging.
-func transportLabel(p PeerConf) string {
-	if peerUsesDoT(p) {
-		return TransportDoT
-	}
-	return TransportDo53
-}
 
 // peerHostIsIPLiteral reports whether the host part of p.Addr is an IP
 // literal (as opposed to a DNS name).

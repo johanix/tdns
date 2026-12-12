@@ -1,4 +1,4 @@
-package tdns
+package xfr
 
 import (
 	"fmt"
@@ -33,9 +33,9 @@ func TestTransferMessagesAreFilledWithoutRepacking(t *testing.T) {
 	var count, total, size int
 	batch := 1
 	rrs := []dns.RR{}
-	zd := &ZoneData{ZoneName: "send.test.", Logger: log.New(io.Discard, "", 0)}
 	bs := &batchState{rrs: &rrs, count: &count, estimatedSize: &size, batchNum: &batch,
-		totalSent: &total, outbound: out, done: done, zd: zd}
+		totalSent: &total, outbound: out, done: done,
+		zone: "send.test.", logger: log.New(io.Discard, "", 0)}
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -44,7 +44,7 @@ func TestTransferMessagesAreFilledWithoutRepacking(t *testing.T) {
 			t.Fatal("transfer aborted")
 		}
 	}
-	sent, err := zd.finishTransferWithTrailingSOA(bs, soa)
+	sent, err := finishTransferWithTrailingSOA(bs, soa)
 	runtime.ReadMemStats(&after)
 	if err != nil {
 		t.Fatal(err)
@@ -66,10 +66,10 @@ func TestTransferMessagesAreFilledWithoutRepacking(t *testing.T) {
 		messages++
 		records += len(env.RR)
 		last = env.RR
-		if len(wire) >= safeMessageSize {
+		if len(wire) >= SafeMessageSize {
 			t.Errorf("message %d is %d bytes", messages, len(wire))
 		}
-		if messages < batch && len(wire) < safeMessageSize*9/10 {
+		if messages < batch && len(wire) < SafeMessageSize*9/10 {
 			t.Errorf("message %d is only %d bytes", messages, len(wire))
 		}
 	}
@@ -79,4 +79,13 @@ func TestTransferMessagesAreFilledWithoutRepacking(t *testing.T) {
 	if last[len(last)-1] != dns.RR(soa) {
 		t.Errorf("the transfer does not end with the SOA")
 	}
+}
+
+func mustRR(t *testing.T, s string) dns.RR {
+	t.Helper()
+	rr, err := dns.NewRR(s)
+	if err != nil {
+		t.Fatalf("%q: %v", s, err)
+	}
+	return rr
 }

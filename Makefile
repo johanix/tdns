@@ -47,7 +47,7 @@ namecheck:
 # writes them first. generate needs the dnssec-algorithms checkout recorded in
 # cmdv2/algs-env.mk, as building the app does.
 TESTAPPS = cmdv2/cli cmdv2/oldcli
-TESTMODS = v2 v2/core v2/cache v2/cli v2/debug v2/edns0 v2/algorithms v2/imr tools/namecheck $(TESTAPPS)
+TESTMODS = v2 v2/xfr v2/core v2/cache v2/cli v2/debug v2/edns0 v2/algorithms v2/imr tools/namecheck $(TESTAPPS)
 
 check-all:
 	@rc=0; \

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -278,13 +279,8 @@ func (zd *ZoneData) servedSerial(fallback uint32) uint32 {
 // otherwise fine should not stop answering over it.
 func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 	published := time.Duration(soa.Expire) * time.Second
-	// Summed in a wider type on purpose. Both fields are uint32, and a primary
-	// publishing two large values would wrap the sum into a tiny floor -- which
-	// this function would then apply as the zone's expire interval, taking a
-	// zone dark on a schedule derived from an overflow. Two maxed uint32s are
-	// ~8.6e9 seconds, which still fits a time.Duration.
-	floor := time.Duration(uint64(soa.Refresh)+uint64(soa.Retry)) * time.Second
-	if published >= floor && published > 0 {
+	effective := xfr.EffectiveExpire(soa)
+	if effective == published && published > 0 {
 		return published
 	}
 
@@ -298,9 +294,9 @@ func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 	if first {
 		lg.Warn("SOA EXPIRE is below refresh+retry; clamping",
 			"zone", zd.ZoneName, "serial", soa.Serial,
-			"published", published, "refresh+retry", floor, "using", floor)
+			"published", published, "refresh+retry", effective, "using", effective)
 	}
-	return floor
+	return effective
 }
 
 // HasExpired reports whether this zone has gone past its SOA EXPIRE and must

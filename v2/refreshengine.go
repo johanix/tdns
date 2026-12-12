@@ -14,6 +14,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 )
 
 // zoneStillLive reports whether zd is still the live, unchanged entry for its
@@ -881,9 +882,9 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 							if _, exists := refreshCounters.Get(zone); !exists {
 								refreshCounters.Set(zone, &RefreshCounter{
 									Name:       zone,
-									SOARefresh: 300,                   // 5 min fallback
-									SOARetry:   300,                   // no SOA to read a real RETRY from
-									CurRefresh: firstLoadRetrySeconds, // retry sooner on initial failure
+									SOARefresh: uint32(xfr.DefaultUnloadedRetry / time.Second),
+									SOARetry:   uint32(xfr.DefaultUnloadedRetry / time.Second), // no SOA to read a real RETRY from
+									CurRefresh: firstLoadRetrySeconds,                          // retry sooner on initial failure
 								})
 							}
 
@@ -1495,12 +1496,9 @@ var (
 // fallback because they are waiting for a first successful transfer, and pushing
 // one out by up to a full refresh interval is the opposite of what it needs.
 func jitteredFirstRefresh(refresh uint32) uint32 {
-	if refresh <= 1 {
-		return refresh
-	}
 	refreshJitterMu.Lock()
 	defer refreshJitterMu.Unlock()
-	return 1 + uint32(refreshJitter.Int63n(int64(refresh)))
+	return xfr.FirstRefresh(refresh, refreshJitter.Int63n)
 }
 
 // refreshCounterRetry is a counter's retry interval, falling back to its refresh
@@ -1524,7 +1522,7 @@ func nextRefreshAfterFailure(rc *RefreshCounter, err error) uint32 {
 // firstLoadRetrySeconds is how soon the ticker retries a pre-registered zone
 // whose first load failed. A variable only so that a test does not have to
 // wait thirty seconds.
-var firstLoadRetrySeconds uint32 = 30
+var firstLoadRetrySeconds = uint32(xfr.DefaultFirstRetry / time.Second)
 
 func refreshCounterRetry(rc *RefreshCounter) uint32 {
 	if rc.SOARetry > 0 {
@@ -1533,14 +1531,13 @@ func refreshCounterRetry(rc *RefreshCounter) uint32 {
 	return rc.SOARefresh
 }
 
-// Compile-time bounds applied when service.minrefresh / service.maxrefresh
-// are not configured. They protect against pathological SOA Refresh values
-// (e.g. a 1-second refresh from a misconfigured upstream, or a 30-day SOA
-// that effectively disables secondary refreshes).
-const (
-	defaultMinRefresh uint32 = 60       // 1 minute
-	defaultMaxRefresh uint32 = 8 * 3600 // 8 hours
-)
+// clampRefresh holds an SOA REFRESH or RETRY within service.minrefresh and
+// service.maxrefresh, or xfr's defaults. A negative value in the config reads as
+// unset rather than wrapping to ~4 billion seconds.
+func clampRefresh(secs uint32) uint32 {
+	cfg := ConfLive()
+	return xfr.ClampInterval(secs, uint32(max(cfg.MinRefresh, 0)), uint32(max(cfg.MaxRefresh, 0)))
+}
 
 // FindSoaRetry returns how long to wait before retrying a FAILED refresh.
 //
@@ -1574,24 +1571,7 @@ func FindSoaRetry(zd *ZoneData) (uint32, error) {
 		}
 		return 0, fmt.Errorf("FindSoaRetry: zone %s: %w", zd.ZoneName, err)
 	}
-	retry := soa.Retry
-
-	maxrefresh := defaultMaxRefresh
-	if cfg := ConfLive().MaxRefresh; cfg > 0 {
-		maxrefresh = uint32(cfg)
-	}
-	if maxrefresh < retry {
-		retry = maxrefresh
-	}
-
-	minrefresh := defaultMinRefresh
-	if cfg := ConfLive().MinRefresh; cfg > 0 {
-		minrefresh = uint32(cfg)
-	}
-	if minrefresh > retry {
-		retry = minrefresh
-	}
-	return retry, nil
+	return clampRefresh(soa.Retry), nil
 }
 
 func FindSoaRefresh(zd *ZoneData) (uint32, error) {
@@ -1607,25 +1587,7 @@ func FindSoaRefresh(zd *ZoneData) (uint32, error) {
 		return 86400, nil
 	}
 
-	// Use signed-int reads + a positive-value gate so a negative
-	// value in the config falls back to the default rather than
-	// wrapping to ~4 billion seconds via the uint32 cast.
-	maxrefresh := defaultMaxRefresh
-	if cfg := ConfLive().MaxRefresh; cfg > 0 {
-		maxrefresh = uint32(cfg)
-	}
-	if maxrefresh < refresh {
-		refresh = maxrefresh
-	}
-
-	minrefresh := defaultMinRefresh
-	if cfg := ConfLive().MinRefresh; cfg > 0 {
-		minrefresh = uint32(cfg)
-	}
-	if minrefresh > refresh {
-		refresh = minrefresh
-	}
-	return refresh, nil
+	return clampRefresh(refresh), nil
 }
 
 // refreshCounterTick performs the ticker's guarded decrement and reports
