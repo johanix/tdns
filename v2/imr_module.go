@@ -192,6 +192,7 @@ const (
 	ErrSubPort                     = imrcore.ErrSubPort
 	ImrOptAllowLoopbackNameservers = imrcore.OptAllowLoopbackNameservers
 	ImrOptQnameMinimisation        = imrcore.OptQnameMinimisation
+	ImrOptPreferDoHH3              = imrcore.OptPreferDoHH3
 	ImrOptAlwaysQueryForTransport  = imrcore.OptAlwaysQueryForTransport
 	ImrOptQueryForTransport        = imrcore.OptQueryForTransport
 	ImrOptQueryForTransportTLSA    = imrcore.OptQueryForTransportTLSA

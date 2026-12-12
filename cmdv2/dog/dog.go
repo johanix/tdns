@@ -22,6 +22,7 @@ import (
 	dogtransport "dog/internal/transport"
 	"github.com/johanix/tdns/v2"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/core/doh3"
 	edns0 "github.com/johanix/tdns/v2/edns0"
 
 	"github.com/miekg/dns"
@@ -107,6 +108,7 @@ Transport:
   +tcp                    force Do53 over TCP
   +tls, +dot              DoT (default port 853)
   +https, +doh            DoH (default port 443, path /dns-query)
+  +h3                     DoH over HTTP/3: QUIC, on UDP at the DoH port
   +quic, +doq             DoQ (default port 853)
 
 Address family:
@@ -631,6 +633,9 @@ See guide/app-dog.md for the long form.
 				// -4/-6, likewise applied again to the TCP retry below.
 				clientOpts = append(clientOpts, familyOptions(options)...)
 				clientOpts = append(clientOpts, dohPathOptions(options)...)
+				if options["h3"] == "true" {
+					clientOpts = append(clientOpts, doh3.WithHTTP3())
+				}
 				// The DoH path and Host of the endpoint +discover chose.
 				// +discover is refused next to a URL, so it never meets a
 				// URL's path.
@@ -1474,6 +1479,14 @@ func ProcessOptions(options map[string]string, ucarg, arg string) (map[string]st
 			return nil, fmt.Errorf("Error: multiple transport options specified (%s and DoQ)", transport)
 		}
 		options["transport"] = "DoQ"
+		return options, nil
+	case "+H3":
+		// DoH over HTTP/3. Implies DoH, beside +doh or an https:// URL.
+		if transport, exists := options["transport"]; exists && transport != "Do53" && transport != "DoH" {
+			return nil, fmt.Errorf("Error: +h3 is DoH over HTTP/3; not with %s", transport)
+		}
+		options["transport"] = "DoH"
+		options["h3"] = "true"
 		return options, nil
 	default:
 		// Cannot match on "+OPCODE=", as the string would be "+OPCODE=QUERY", etc.
