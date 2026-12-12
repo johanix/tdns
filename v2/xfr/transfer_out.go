@@ -41,7 +41,7 @@ type Outbound struct {
 // SendZone answers an AXFR or IXFR request from one pinned snapshot: a delta
 // when the request is an IXFR and the history reaches back far enough, the whole
 // zone otherwise. It does not authorize: that is AuthorizeTransfer's job.
-func SendZone(w dns.ResponseWriter, r *dns.Msg, out Outbound) (int, error) {
+func SendZone(w dns.ResponseWriter, r *dns.Msg, out Outbound) (sent int, err error) {
 	zone := dns.Fqdn(out.ZoneName)
 	out.Logger = loggerOr(out.Logger)
 	snap := out.Snapshot
@@ -106,18 +106,13 @@ func SendZone(w dns.ResponseWriter, r *dns.Msg, out Outbound) (int, error) {
 	tr := new(dns.Transfer)
 	var wg sync.WaitGroup
 	wg.Add(1)
+	var writeErr error // the writer's, to be read after wg.Wait
 	go func() {
 		defer wg.Done()
-		if err := tr.Out(w, r, outbound_xfr); err != nil {
-			out.Logger.Printf("Error from transfer.Out(): %v", err)
+		if writeErr = tr.Out(w, r, outbound_xfr); writeErr != nil {
+			out.Logger.Printf("Error from transfer.Out(): %v", writeErr)
 			close(done)
 		}
-	}()
-
-	defer func() {
-		closeOutbound()
-		wg.Wait()
-		w.Close()
 	}()
 
 	totalSent := 0
@@ -138,6 +133,20 @@ func SendZone(w dns.ResponseWriter, r *dns.Msg, out Outbound) (int, error) {
 		logger:        out.Logger,
 		verbose:       out.Verbose,
 	}
+
+	defer func() {
+		closeOutbound()
+		wg.Wait()
+		w.Close()
+		// Success is every envelope written. An emission that stopped short
+		// returns no error of its own.
+		switch {
+		case writeErr != nil:
+			sent, err = 0, fmt.Errorf("ZoneTransferOut: %s: writing the transfer: %w", zone, writeErr)
+		case bs.err != nil:
+			sent, err = 0, bs.err
+		}
+	}()
 
 	if ixfrSteps != nil {
 		return emitIxfrDelta(bs, dns.Copy(snap.SOA).(*dns.SOA), ixfrSteps)
@@ -200,6 +209,7 @@ type batchState struct {
 	zone          string
 	logger        *log.Logger
 	verbose       bool
+	err           error // why the emission stopped, when the records are why
 }
 
 func (bs *batchState) sendEnvelope(rrs []dns.RR) bool {
@@ -266,6 +276,8 @@ func appendRRset(bs *batchState, rrset core.RRset) bool {
 		}
 		bs.logger.Printf("ZoneTransferOut: %s: aborting transfer, oversize RRset owner=%s type=%s size~=%d",
 			bs.zone, owner, rrtype, newRRSize)
+		bs.err = fmt.Errorf("ZoneTransferOut: %s: oversize RRset owner=%s type=%s (~%d bytes)",
+			dns.Fqdn(bs.zone), owner, rrtype, newRRSize)
 		return false
 	}
 	if !maybeFlushBatch(bs, newRRSize, false) {
