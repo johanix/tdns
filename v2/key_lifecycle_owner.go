@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -45,6 +46,105 @@ type KeyLifecycleOwner interface {
 	// DSIntent is the owner's answer to "which DS should the parent hold" for
 	// a zone it owns (§4). Known false leaves the parent alone.
 	DSIntent(zd *ZoneData, digest uint8) (DSIntent, error)
+}
+
+// KeyLifecycle is tdns's own key lifecycle (the key state worker and the
+// rollover engine) as the rest of tdns sees it: what signing, the keystore,
+// the API, the DS engine and delegation sync ask of it or tell it. It runs
+// the key lifecycle of every zone that no KeyLifecycleOwner claims.
+//
+// It sits in a slot of its own, the default, beside the claiming owner's, so
+// that tdns's engine and an owner are registered together. An owner does not
+// implement it: tdns asks it nothing of this kind, since tdns runs none of
+// its own lifecycle paths for a zone it claims. The ownership guards
+// (zoneOwned and the others) ask the claimer only.
+type KeyLifecycle interface {
+	// Run runs the lifecycle until ctx ends.
+	Run(ctx context.Context, conf *Config) error
+
+	// HoldZone keeps the lifecycle from moving the zone's keys until release
+	// is called: what a policy change holds from reading the zone's binding
+	// to the end of its bind.
+	HoldZone(zone string) (release func())
+
+	// PolicyChangeWait says what key work in hand a rebind of zd's DNSSEC
+	// policy from 'from' to 'to' has to wait for, as a sentence for the
+	// operator, or "" when there is none. note is what the operator should be
+	// told about a change that goes ahead. source is who asks: the command
+	// waits only for work that the change of a role's algorithm would cut
+	// across, the config for any rollover in flight.
+	PolicyChangeWait(kdb *KeyDB, zd *ZoneData, from, to *DnssecPolicy, source PolicyApplySource) (wait, note string, err error)
+
+	// KSKRoll is the zone's KSK rollover as signing and the keystore read it.
+	KSKRoll(kdb *KeyDB, zone string) (KSKRollInfo, error)
+
+	// NextKSKRoll is when the zone's next KSK rollover is due, for the
+	// signature clamp. ok is false when none is scheduled: no policy or one
+	// without a rollover method, no active KSK, a rollover in progress, or a
+	// KSK lifetime that never ends.
+	NextKSKRoll(kdb *KeyDB, zone string, pol *DnssecPolicy) (at time.Time, ok bool, err error)
+
+	// OwnsDS reports whether the lifecycle has zd's DS RRset in hand, so that
+	// delegation sync leaves it alone.
+	OwnsDS(zd *ZoneData) bool
+
+	// KSKBootstrapped: the zone's first KSK, keyid, was made straight into
+	// active under pol.
+	KSKBootstrapped(kdb *KeyDB, zone string, keyid uint16, pol *DnssecPolicy) error
+
+	// ZSKActivatedTx: inside tx, the ZSK keyid was made active by a roll by
+	// hand.
+	ZSKActivatedTx(tx *Tx, zone string, keyid uint16) error
+
+	// ZoneLoaded: zd was loaded for the first time.
+	ZoneLoaded(ctx context.Context, zd *ZoneData)
+
+	// What the DS delivery reports. low and high are the rollover index range
+	// of the target keys it worked from; known is false when not every one of
+	// them has an index.
+
+	// CDSPublished: the DS engine published the rollover target's CDS.
+	CDSPublished(kdb *KeyDB, zone string, low, high int, known bool) error
+	// ReleaseCDS is the DS engine's work on a release of the lifecycle's
+	// claim on the CDS (cleanupCdsAfterConfirm), run on the engine's
+	// goroutine.
+	ReleaseCDS(ctx context.Context, zd *ZoneData, kdb *KeyDB) error
+	// DSSubmitted: the parent accepted the target's DS set, by UPDATE or API.
+	DSSubmitted(kdb *KeyDB, zone string, low, high int, known bool) error
+	// CDSNotified: the parent acknowledged a NOTIFY for the CDS of keyids.
+	CDSNotified(kdb *KeyDB, zone string, keyids []uint16, at time.Time) error
+	// ParentDsyncSeen: the parent's DSYNC RRset offers UPDATE, NOTIFY.
+	ParentDsyncSeen(kdb *KeyDB, zone string, update, notify bool) error
+}
+
+// KSKRollInfo is a zone's KSK rollover as signing and the keystore read it.
+type KSKRollInfo struct {
+	// InProgress: a KSK rollover is in progress.
+	InProgress bool
+	// AlgFrom is the algorithm that an in-flight KSK algorithm rollover
+	// drains, and AlgOldHead that roll's old-algorithm head KSK. Both are 0
+	// when no algorithm rollover is in flight.
+	AlgFrom    uint8
+	AlgOldHead uint16
+}
+
+var (
+	keyLifecycleMu sync.RWMutex
+	keyLifecycle   KeyLifecycle = tdnsKeyLifecycle{}
+)
+
+// RegisterKeyLifecycle installs l as the default key lifecycle, replacing
+// whatever was registered before. Register before MainInit.
+func RegisterKeyLifecycle(l KeyLifecycle) {
+	keyLifecycleMu.Lock()
+	defer keyLifecycleMu.Unlock()
+	keyLifecycle = l
+}
+
+func currentKeyLifecycle() KeyLifecycle {
+	keyLifecycleMu.RLock()
+	defer keyLifecycleMu.RUnlock()
+	return keyLifecycle
 }
 
 // ErrZoneOwned is in every refusal of a lifecycle verb on an owned zone.

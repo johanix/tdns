@@ -48,7 +48,7 @@ func GenerateKskRolloverCreated(kdb *KeyDB, zone, creator string, alg uint8, met
 // RolloverKeyState, assigning it the next rollover_index for the zone and
 // stamping active_at = now. Without this, rolloverDue cannot fire scheduled
 // rollovers (active_at is unset) and the K-step clamp scheduler refuses to
-// run (tNextRoll returns ok=false).
+// run (nextKSKRoll returns ok=false).
 //
 // Idempotent: if a row already exists for (zone, keyid), only active_at is
 // updated. Skips when method == RolloverMethodNone (zone has no rollover

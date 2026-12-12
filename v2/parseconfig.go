@@ -1960,19 +1960,12 @@ func (conf *Config) ParseZones(ctx context.Context, reload bool) ([]string, []st
 			}
 		}
 
-		// Rollover policy validation: requires loaded zone data. Only
-		// registered on first load; the ObserveParentDSTTL goroutine it
-		// spawns is long-running and re-spawning on reload would leak.
-		// (See follow-up: make rollover setup reload-safe.)
+		// The key lifecycle hears of the zone's first load, which it needs
+		// for its own validation; only the first, since what it starts is
+		// long-running. (See follow-up: make rollover setup reload-safe.)
 		if zdp.FirstZoneLoad {
 			zdp.OnFirstLoad = append(zdp.OnFirstLoad, func(zd *ZoneData) {
-				if zd.DnssecPolicy == nil || zd.DnssecPolicy.Rollover.Method == RolloverMethodNone {
-					return
-				}
-				EvaluateRolloverPolicyInvariants(zd, zd.DnssecPolicy)
-				// Use the ParseZones ctx so the parent-DS observation
-				// goroutine cancels on daemon shutdown.
-				go ObserveParentDSTTL(ctx, zd, zd.DnssecPolicy)
+				currentKeyLifecycle().ZoneLoaded(ctx, zd)
 			})
 		}
 

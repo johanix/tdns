@@ -342,15 +342,9 @@ func (zd *ZoneData) reconcileActiveKeyAlgorithms(kdb *KeyDB, dak *DnssecKeys) (b
 
 	relaxed := Conf.Internal.Completeness == CompletenessRelaxed
 
-	rolloverInProgress := false
-	var algRoll *KskAlgRollState
-	if row, err := LoadRolloverZoneRow(kdb, zd.ZoneName); err != nil {
+	roll, err := currentKeyLifecycle().KSKRoll(kdb, zd.ZoneName)
+	if err != nil {
 		return false, err
-	} else if row != nil {
-		rolloverInProgress = row.RolloverInProgress
-		if algRoll, err = kskAlgRollFromRow(row); err != nil {
-			return false, err
-		}
 	}
 
 	// KSK algorithm mismatch: never the legacy synchronous retire, which
@@ -365,7 +359,7 @@ func (zd *ZoneData) reconcileActiveKeyAlgorithms(kdb *KeyDB, dak *DnssecKeys) (b
 		if ksk.DnskeyRR.Algorithm == zd.DnssecPolicy.KSKAlgorithm {
 			continue
 		}
-		if algRoll != nil && ksk.DnskeyRR.Algorithm == algRoll.FromAlg {
+		if roll.AlgFrom != 0 && ksk.DnskeyRR.Algorithm == roll.AlgFrom {
 			continue
 		}
 		if zd.DnssecPolicy.Rollover.Method == RolloverMethodNone {
@@ -427,7 +421,7 @@ func (zd *ZoneData) reconcileActiveKeyAlgorithms(kdb *KeyDB, dak *DnssecKeys) (b
 				// Legitimate old-alg FIFO member during a relaxed roll.
 				continue
 			}
-			if role == "KSK" && (rolloverInProgress || (algRoll != nil && k.Algorithm == algRoll.FromAlg)) {
+			if role == "KSK" && (roll.InProgress || (roll.AlgFrom != 0 && k.Algorithm == roll.AlgFrom)) {
 				// The engine owns every KSK while a rollover is in flight,
 				// and the old-algorithm FIFO in particular during an
 				// algorithm roll (its spawn already froze the pipeline).
@@ -626,10 +620,9 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 			return nil, fmt.Errorf("EnsureActiveDnssecKeys: failed to generate KSK for zone %s: %v", zd.ZoneName, err)
 		}
 		lgSigner.Info("generated KSK", "msg", msg)
-		// Bootstrap KSK landed straight in active. Register in
-		// RolloverKeyState so rolloverDue and the K-step clamp scheduler
-		// can find an active_at timestamp. No-op for non-rollover zones.
-		if err := RegisterBootstrapActiveKSK(kdb, zd.ZoneName, pkc.KeyId, zd.DnssecPolicy.Rollover.Method, zd.DnssecPolicy.KSKAlgorithm); err != nil {
+		// Bootstrap KSK landed straight in active. Tell the key lifecycle,
+		// whose schedule starts from when the KSK became active.
+		if err := currentKeyLifecycle().KSKBootstrapped(kdb, zd.ZoneName, pkc.KeyId, zd.DnssecPolicy); err != nil {
 			return nil, fmt.Errorf("EnsureActiveDnssecKeys: register bootstrap KSK for zone %s keyid %d: %w", zd.ZoneName, pkc.KeyId, err)
 		}
 		// Invalidate cache and re-fetch active keys after KSK generation

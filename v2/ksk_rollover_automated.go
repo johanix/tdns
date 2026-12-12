@@ -142,7 +142,7 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 	// EnsureActiveDnssecKeys before RegisterBootstrapActiveKSK was wired
 	// in (or before active_at existed in the schema), the
 	// RolloverKeyState row may be missing or have no active_at. Without
-	// active_at, rolloverDue and tNextRoll both fail. Stamp it now using
+	// active_at, rolloverDue and nextKSKRoll both fail. Stamp it now using
 	// "first observation" semantics — not perfectly accurate (the key may
 	// have been active for hours/days already) but recoverable: a
 	// scheduled rollover from today is better than no rollover ever.
@@ -2413,7 +2413,7 @@ func completeRolloverWithdraw(conf *Config, kdb *KeyDB, zone string) error {
 
 // healBootstrapActiveAt is a self-heal pass: if the zone has an active SEP
 // KSK with no RolloverKeyState row, no active_at timestamp, OR no active_seq,
-// register/backfill it now so rolloverDue, tNextRoll, and the operator-
+// register/backfill it now so rolloverDue, nextKSKRoll, and the operator-
 // facing active_seq counter all work. Best-effort — silent on errors.
 //
 // active_seq backfill is necessary for active SEP keys promoted by an older
