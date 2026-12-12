@@ -2,6 +2,7 @@ package xfr_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -774,4 +775,71 @@ func TestTransferDeadlineAndFirstRetry(t *testing.T) {
 		t.Fatal("the transfer was not cut off")
 	}
 	wait(stalled, "not tried again after FirstRetry")
+}
+
+// The probe sees a newer serial and the transfer brings an older one (two
+// servers behind one address, say): the copy held stays.
+func TestSecondaryDoesNotStepBack(t *testing.T) {
+	soa := func(serial int) dns.RR {
+		return rrs(t, fmt.Sprintf("example. 3600 IN SOA ns.example. host.example. %d 1 1 86400 300", serial))[0]
+	}
+	ns := rrs(t, "example. 3600 IN NS ns.example.")[0]
+	held, older, newer := soa(100), soa(99), soa(101)
+	for what, ixfrAnswer := range map[string][]dns.RR{
+		"a whole zone": {older, ns, older},
+		"up to date":   {older},
+	} {
+		t.Run(what, func(t *testing.T) {
+			var copied atomic.Bool
+			var axfrs atomic.Int32
+			upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				switch qtype := r.Question[0].Qtype; {
+				case qtype == dns.TypeIXFR:
+					m.Answer = ixfrAnswer
+				case qtype == dns.TypeAXFR && !copied.Load():
+					axfrs.Add(1)
+					m.Answer = []dns.RR{held, ns, held}
+					copied.Store(true)
+				case qtype == dns.TypeAXFR:
+					axfrs.Add(1)
+					m.Answer = []dns.RR{older, ns, older}
+				case copied.Load():
+					m.Answer = []dns.RR{newer}
+				default:
+					m.Answer = []dns.RR{held}
+				}
+				_ = w.WriteMsg(m)
+			})
+			quiet := log.New(io.Discard, "", 0)
+			sock := listen(t)
+			serve(t, sock, xfr.NewServer(xfr.ServerConfig{Logger: quiet}), func(dns.Handler) dns.Handler { return upstream })
+
+			s := xfr.NewServer(xfr.ServerConfig{Logger: quiet, Timing: xfr.Timing{MinRefresh: 1}})
+			events := make(chan xfr.ZoneStatus, 8)
+			run(t, s)
+			z, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: sock.addr}},
+				OnStatus: func(st xfr.ZoneStatus) { events <- st }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, failing := range []bool{false, true} {
+				select {
+				case st := <-events:
+					if st.Serial != 100 || (st.Err != nil) != failing {
+						t.Fatalf("serial %d, err %v", st.Serial, st.Err)
+					}
+					if failing && !strings.Contains(st.Err.Error(), "older") {
+						t.Errorf("err %v", st.Err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("no event; the zone is at serial %d", z.Status().Serial)
+				}
+			}
+			if n := axfrs.Load(); n != 1 {
+				t.Errorf("%d AXFR requests, want only the first copy", n)
+			}
+		})
+	}
 }

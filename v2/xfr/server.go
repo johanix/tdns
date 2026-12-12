@@ -2,6 +2,7 @@ package xfr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -481,12 +482,15 @@ func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapsh
 
 	if have != nil {
 		next, incremental, err := z.pullIxfr(ctx, scratch, up, have, in)
-		if err == nil || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil || errors.Is(err, errStepsBack) {
 			return next, incremental, err
 		}
 		lg.Warn("xfr: IXFR failed; asking for the whole zone", "zone", z.ZoneName, "upstream", up.Addr, "err", err)
 	}
 	serial, err := scratch.AxfrIn(ctx, up, in)
+	if err == nil {
+		err = stepsBack(have, serial)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -501,6 +505,9 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 	switch outcome {
 	case IxfrDelta:
 		delta, err := ApplyIxfr(z.ZoneName, have, rrs, have.Serial)
+		if err == nil {
+			err = stepsBack(have, delta.Serial)
+		}
 		if err != nil {
 			return nil, false, err
 		}
@@ -512,13 +519,32 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 			seen = scratch.SortFunc(rr, seen)
 		}
 		soa, err := scratch.TransferredApexSOA(up.Addr)
+		if err == nil {
+			err = stepsBack(have, soa.Serial)
+		}
 		if err != nil {
 			return nil, false, err
 		}
 		return z.install(scratch.Data, soa.Serial), false, nil
-	default:
+	default: // up to date: its answer is one SOA
+		if len(rrs) > 0 {
+			if soa, ok := rrs[0].(*dns.SOA); ok {
+				return nil, false, stepsBack(have, soa.Serial)
+			}
+		}
 		return nil, false, nil
 	}
+}
+
+var errStepsBack = errors.New("older than the copy held")
+
+// stepsBack refuses a transfer older than the copy held: what answered it is not
+// what the probe saw.
+func stepsBack(have *Snapshot, serial uint32) error {
+	if have != nil && SerialNewer(have.Serial, serial) {
+		return fmt.Errorf("serial %d is %w, %d", serial, errStepsBack, have.Serial)
+	}
+	return nil
 }
 
 // --- NotifyZone ---
