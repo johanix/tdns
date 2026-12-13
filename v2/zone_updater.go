@@ -955,7 +955,8 @@ func (zd *ZoneData) absentChildDeletesLocked(actions []dns.RR) []dns.RR {
 			continue
 		}
 		held := false
-		if owner := zd.stagedOwner(rr.Header().Name); owner != nil {
+		// Not stagedOwner: an update refused after this must leave no working set.
+		if owner := zd.ownerForNextChange(rr.Header().Name); owner != nil {
 			if rrset, exists := owner.RRtypes.Get(rr.Header().Rrtype); exists {
 				want := dns.Copy(rr)
 				want.Header().Class = dns.ClassINET

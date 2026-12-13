@@ -51,7 +51,7 @@ func TestZoneLoadRefusesAnRRsetTooLargeToServe(t *testing.T) {
 	// does not sign: what the apex SOA carries is counted.
 	sig := "size.test. 300 IN RRSIG SOA 13 2 300 20270101000000 20261201000000 12345 size.test. " +
 		strings.Repeat("AAAA", 500) + "\n"
-	if _, err := sizeZone(Primary, fits+sig); err == nil {
+	if _, err := sizeZone(Primary, fits+sig); err == nil || !strings.Contains(err.Error(), "big.size.test. TXT") {
 		t.Errorf("a set that leaves no room for the zone's signatures was accepted")
 	}
 }
@@ -141,18 +141,37 @@ func TestUpdateRefusedThatWouldGrowAnRRsetPastServing(t *testing.T) {
 	})
 	t.Run("a child update", func(t *testing.T) {
 		zd, kdb := updatableZone(t, 1)
-		var actions []dns.RR
+		update := func(actions ...dns.RR) error {
+			_, err := zd.ApplyChildUpdateToZoneData(UpdateRequest{Cmd: "CHILD-UPDATE",
+				ZoneName: zd.ZoneName, Actions: actions}, kdb)
+			return err
+		}
+		have := mustRR(t, "child.size.test. 300 IN NS ns.example.")
+		if err := update(dns.Copy(have)); err != nil {
+			t.Fatal(err)
+		}
+		if _, perr := zd.Publish(); perr != nil {
+			t.Fatalf("Publish: %v", perr)
+		}
+		// Its delete is looked up before the size is checked.
+		gone := dns.Copy(have)
+		gone.Header().Class, gone.Header().Ttl = dns.ClassNONE, 0
+		actions := []dns.RR{gone}
 		size := 0
 		for i := 0; size <= maxRRsetSize; i++ {
 			rr := mustRR(t, fmt.Sprintf("child.size.test. 300 IN NS ns%05d.%s.example.", i, strings.Repeat("a", 60)))
 			actions, size = append(actions, rr), size+dns.Len(rr)
 		}
-		_, err := zd.ApplyChildUpdateToZoneData(UpdateRequest{Cmd: "CHILD-UPDATE",
-			ZoneName: zd.ZoneName, Actions: actions}, kdb)
-		if err == nil || !strings.Contains(err.Error(), "child.size.test. NS") {
+		if err := update(actions...); err == nil || !strings.Contains(err.Error(), "child.size.test. NS") {
 			t.Fatalf("err = %v, want a refusal naming the RRset", err)
 		}
-		if held(zd, "child.size.test.", dns.TypeNS) != 0 {
+		if zd.workingSet != nil {
+			t.Errorf("the refused child update left a working set")
+		}
+		if _, perr := zd.Publish(); perr != nil {
+			t.Fatalf("Publish: %v", perr)
+		}
+		if held(zd, "child.size.test.", dns.TypeNS) != 1 {
 			t.Errorf("part of the refused child update was applied")
 		}
 	})
@@ -289,5 +308,42 @@ func TestDNSKEYRRsetIsNotSizeChecked(t *testing.T) {
 	if _, err := zd.ApplyZoneUpdateToZoneData(UpdateRequest{Cmd: "ZONE-UPDATE", ZoneName: zd.ZoneName,
 		PreAuthorized: true, Actions: []dns.RR{mustRR(t, key(70))}}, kdb); err != nil {
 		t.Errorf("update: %v", err)
+	}
+}
+
+// The signatures of a set carry its owner's name, so a set under a long name
+// has less room than the apex SOA's signatures alone suggest.
+func TestSignatureRoomCountsTheOwnerName(t *testing.T) {
+	label := strings.Repeat("a", 63)
+	owner := label + "." + label + "." + label + ".size.test."
+	sig := "size.test. 300 IN RRSIG SOA 13 2 300 20270101000000 20261201000000 12345 size.test. " +
+		strings.Repeat("AAAA", 500)
+	// Records that leave the apex SOA's signature room, but not the room of
+	// that signature under the long name.
+	target := maxRRsetSize - dns.Len(mustRR(t, sig)) - 90
+	record := func(data ...string) string {
+		return owner + ` 300 IN TXT "` + strings.Join(data, `" "`) + `"`
+	}
+	text := sizeApex
+	size := 0
+	for i := 0; ; i++ {
+		line := record(fmt.Sprintf("%0200d", i))
+		n := dns.Len(mustRR(t, line))
+		if size+2*n > target {
+			break
+		}
+		text, size = text+line+"\n", size+n
+	}
+	k := target - size - dns.Len(mustRR(t, record("", "", "", "")))
+	last := record(strings.Repeat("w", k/4), strings.Repeat("x", k/4), strings.Repeat("y", k/4), strings.Repeat("z", k-3*(k/4)))
+	text, size = text+last+"\n", size+dns.Len(mustRR(t, last))
+	if size != target {
+		t.Fatalf("made %d bytes of records, want %d", size, target)
+	}
+	if _, err := sizeZone(Primary, text); err != nil {
+		t.Errorf("unsigned: %v", err)
+	}
+	if _, err := sizeZone(Primary, text+sig+"\n"); err == nil || !strings.Contains(err.Error(), owner+" TXT") {
+		t.Errorf("signed: err = %v, want a refusal", err)
 	}
 }

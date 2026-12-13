@@ -29,9 +29,27 @@ func recordsSize(rrs []dns.RR) int {
 	return size
 }
 
+// nameLen is what a name takes in a message that is not compressed. It is not
+// under, for a name written with escapes.
+func nameLen(name string) int {
+	if name == "." {
+		return 1
+	}
+	return len(name) + 1
+}
+
+// signatureRoom is what the zone's keys add to an RRset at owner: the
+// signatures on the apex SOA, each under owner's name instead of the apex.
+func signatureRoom(apexSigs []dns.RR, apex string) func(owner string) int {
+	size := recordsSize(apexSigs)
+	return func(owner string) int {
+		return size + len(apexSigs)*(nameLen(owner)-nameLen(apex))
+	}
+}
+
 // servedSize is what rs takes with its signatures. zoneSigs is what the zone's
-// keys add to an RRset, the size of the apex SOA's signatures, and stands in
-// for the signatures of a set that does not carry them yet. As in the transfer
+// keys add to it (signatureRoom), and stands in for the signatures of a set
+// that does not carry them yet. As in the transfer
 // out, a set the estimate calls too large is measured.
 func servedSize(rs core.RRset, zoneSigs int) int {
 	size := recordsSize(rs.RRs) + max(recordsSize(rs.RRSIGs), zoneSigs)
@@ -43,17 +61,18 @@ func servedSize(rs core.RRset, zoneSigs int) int {
 
 // oversizeRRsets names the RRsets in data that are too large to serve.
 func oversizeRRsets(data *core.NameMap[OwnerData], apex string) []string {
-	zoneSigs := 0
+	var apexSigs []dns.RR
 	if od, ok := data.Get(apex); ok {
-		zoneSigs = recordsSize(od.RRtypes.GetOnlyRRSet(dns.TypeSOA).RRSIGs)
+		apexSigs = od.RRtypes.GetOnlyRRSet(dns.TypeSOA).RRSIGs
 	}
+	zoneSigs := signatureRoom(apexSigs, apex)
 	var big []string
 	data.IterCb(func(name string, od OwnerData) {
 		for _, rrtype := range od.RRtypes.Keys() {
 			if rrtype == dns.TypeDNSKEY {
 				continue
 			}
-			if size := servedSize(od.RRtypes.GetOnlyRRSet(rrtype), zoneSigs); size > maxRRsetSize {
+			if size := servedSize(od.RRtypes.GetOnlyRRSet(rrtype), zoneSigs(name)); size > maxRRsetSize {
 				big = append(big, oversizeText(name, rrtype, size))
 			}
 		}
@@ -64,7 +83,7 @@ func oversizeRRsets(data *core.NameMap[OwnerData], apex string) []string {
 
 func oversizeText(owner string, rrtype uint16, size int) string {
 	return fmt.Sprintf("the %s %s RRset would take %d bytes, more than one DNS message carries",
-		owner, dns.TypeToString[rrtype], size)
+		owner, dns.Type(rrtype), size)
 }
 
 // ownerForNextChange is the owner as the next change would find it: staged if
@@ -166,15 +185,16 @@ func (zd *ZoneData) refuseOversizeUpdateLocked(ur UpdateRequest, child bool) err
 
 	// From the published apex: a change being built may have dropped the SOA's
 	// signatures until it is signed.
-	zoneSigs := 0
+	var apexSigs []dns.RR
 	if apex := getOwnerFrom(zd.publishedSnapshot(), zd.ZoneName); apex != nil {
-		zoneSigs = recordsSize(apex.RRtypes.GetOnlyRRSet(dns.TypeSOA).RRSIGs)
+		apexSigs = apex.RRtypes.GetOnlyRRSet(dns.TypeSOA).RRSIGs
 	}
+	zoneSigs := signatureRoom(apexSigs, zd.ZoneName)
 	for k, rrs := range sets {
 		if !added[k] || k.rrtype == dns.TypeDNSKEY {
 			continue
 		}
-		if size := servedSize(core.RRset{RRs: rrs}, zoneSigs); size > maxRRsetSize {
+		if size := servedSize(core.RRset{RRs: rrs}, zoneSigs(k.owner)); size > maxRRsetSize {
 			return fmt.Errorf("zone %s: update refused: %s", zd.ZoneName, oversizeText(k.owner, k.rrtype, size))
 		}
 	}
