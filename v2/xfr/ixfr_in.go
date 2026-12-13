@@ -186,9 +186,10 @@ func IxfrTargetSerial(steps []IxfrStep) uint32 {
 	return steps[len(steps)-1].To
 }
 
-// CountIxfrRRs reports how many records the steps move, for logging: a delta
-// that turns out to be most of the zone is worth seeing in a log next to the
-// AXFR it saved.
+// CountIxfrRRs reports how many records the steps move: for a log, where a
+// delta that turns out to be most of the zone is worth seeing next to the AXFR
+// it saved, and, once the steps are applied, for the record count of the
+// version they make (Delta.Removed and Delta.Added).
 func CountIxfrRRs(steps []IxfrStep) (removed, added int) {
 	for _, st := range steps {
 		removed += len(st.Removed)
@@ -822,6 +823,12 @@ type Delta struct {
 	Touched map[string]bool          // owners the delta reached; the rest share storage with the base
 	Steps   []IxfrStep
 	Serial  uint32
+	// Removed and Added are the records the delta took out of the base and
+	// put in: the new version has Added-Removed records more than the base
+	// (count.go). Those are the real changes, since ApplyIxfrSteps refuses a
+	// delete of a record the base lacks and an add of one it holds, and the
+	// bracket SOAs are in neither: the new SOA replaces the old.
+	Removed, Added int
 }
 
 // ApplyIxfr applies the answer to an IXFR for serial have onto a copy of base.
@@ -847,5 +854,7 @@ func ApplyIxfr(zone string, base *Snapshot, rrs []dns.RR, have uint32) (Delta, e
 	if err := ReplaceApexSOA(zone, data, bookend); err != nil {
 		return Delta{}, err
 	}
-	return Delta{Data: data, Touched: touched, Steps: steps, Serial: IxfrTargetSerial(steps)}, nil
+	removed, added := CountIxfrRRs(steps)
+	return Delta{Data: data, Touched: touched, Steps: steps, Serial: IxfrTargetSerial(steps),
+		Removed: removed, Added: added}, nil
 }

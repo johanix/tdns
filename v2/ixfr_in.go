@@ -130,6 +130,7 @@ func (zd *ZoneData) applyIxfrToScratch(newZd *ZoneData, rrs []dns.RR) error {
 		return err
 	}
 	data, touched, steps, target := delta.Data, delta.Touched, delta.Steps, delta.Serial
+	removed, added := delta.Removed, delta.Added
 
 	newZd.Data = data
 	// The snapshot this delta was built on, kept for the adoption: what it may
@@ -151,11 +152,8 @@ func (zd *ZoneData) applyIxfrToScratch(newZd *ZoneData, rrs []dns.RR) error {
 	// load-time signing, exactly as the AXFR path records it.
 	newZd.fileSerial = target
 
-	removed, added := countIxfrRRs(steps)
 	// The record count (zone_sizes.go): the base's, less what the delta
-	// removed, plus what it added. Those are the real changes: applyIxfrSteps
-	// refused a delete of a record the base lacks and an add of one it holds,
-	// and the bracket SOAs replace the apex SOA rather than add to it. A base
+	// removed, plus what it added, as xfr.ApplyIxfr counted them. A base
 	// nobody counted gives a delta nobody can count.
 	newZd.inRecords = snap.records.plus(int64(added - removed))
 	lg.Info("ixfr: delta applied", "zone", zd.ZoneName, "from", steps[0].From,
