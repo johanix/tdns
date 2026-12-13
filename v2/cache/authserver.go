@@ -573,6 +573,20 @@ func (as *AuthServer) IncrementTransportCounter(t core.Transport) {
 // class says whose query it was: a client's, by the PRIVACY level it carried,
 // or the resolver's own.
 func (as *AuthServer) IncrementUsedCounter(t core.Transport, class TrafficClass) {
+	as.incrementUsed(t, class, false)
+}
+
+// IncrementUsedOverH3 records one DoH answer carried over HTTP/3, for a
+// query of class: a DoH answer, as IncrementUsedCounter counts it, and one
+// over HTTP/3 beside it, both under one lock. A reset (TakeTransportStats)
+// then never falls between the two, which would leave a period with the
+// HTTP/3 answer and not the DoH answer it is part of. Thread-safe.
+func (as *AuthServer) IncrementUsedOverH3(class TrafficClass) {
+	as.incrementUsed(core.TransportDoH, class, true)
+}
+
+// incrementUsed is IncrementUsedCounter, and with h3 IncrementUsedOverH3.
+func (as *AuthServer) incrementUsed(t core.Transport, class TrafficClass, h3 bool) {
 	if as == nil {
 		return
 	}
@@ -583,7 +597,7 @@ func (as *AuthServer) IncrementUsedCounter(t core.Transport, class TrafficClass)
 	as.mu.Lock()
 	defer as.mu.Unlock()
 	if as.foldedInto != nil {
-		as.foldedInto.IncrementUsedCounter(t, class)
+		as.foldedInto.incrementUsed(t, class, h3)
 		return
 	}
 	if as.UsedCounters == nil {
@@ -596,6 +610,9 @@ func (as *AuthServer) IncrementUsedCounter(t core.Transport, class TrafficClass)
 		as.UsedByClass[class] = make(map[core.Transport]uint64)
 	}
 	as.UsedByClass[class][t]++
+	if h3 {
+		as.H3UsedByClass[class]++
+	}
 }
 
 // IncrementFailedCounter records a failed attempt over transport t (e.g. an
@@ -615,25 +632,6 @@ func (as *AuthServer) IncrementFailedCounter(t core.Transport) {
 		as.FailedCounters = make(map[core.Transport]uint64)
 	}
 	as.FailedCounters[t]++
-}
-
-// IncrementH3Used records one DoH answer carried over HTTP/3, for a query of
-// class: counted beside IncrementUsedCounter's DoH, not in place of it.
-// Thread-safe.
-func (as *AuthServer) IncrementH3Used(class TrafficClass) {
-	if as == nil {
-		return
-	}
-	if class >= NumTrafficClasses {
-		class = ClassInternal
-	}
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	if as.foldedInto != nil {
-		as.foldedInto.IncrementH3Used(class)
-		return
-	}
-	as.H3UsedByClass[class]++
 }
 
 // IncrementH3Failed records one DoH attempt over HTTP/3 that failed,

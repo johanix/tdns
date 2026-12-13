@@ -317,7 +317,7 @@ func ootsTestRows() []tdns.ImrAuthTransportsRow {
 // one, and the ignored records counted.
 func TestOOTSCell(t *testing.T) {
 	rows := ootsTestRows()
-	into := redirectsInto(rows)
+	into, rowed := redirectsInto(rows), targetRows(rows)
 	want := map[string]string{
 		"kakapo.example.":     "REDIRECT: doh.example.",
 		"doh.example.":        "TARGET: doh:100 path:/kakapo.example/dns-query{?dns} http:h2,h3",
@@ -337,13 +337,41 @@ func TestOOTSCell(t *testing.T) {
 		if !ok {
 			continue
 		}
-		if got := ootsCell(r, into); got != w {
+		if got := ootsCell(r, into, rowed); got != w {
 			t.Errorf("%s: OOTS %q, want %q", r.Server, got, w)
 		}
 	}
 	// A target's row has no "(target)" by its name: its OOTS says so.
 	if got := authServerLabel(rows[1]); got != "doh.example." {
 		t.Errorf("target label %q", got)
+	}
+}
+
+// A report without the target's row (a zone's report, or a -s that selects
+// only the nameserver) keeps what is sent there on the nameserver's row, in
+// parentheses after the host; a host that has its row keeps the split.
+func TestOOTSCellWithoutTheTargetRow(t *testing.T) {
+	var rows []tdns.ImrAuthTransportsRow
+	for _, r := range ootsTestRows() {
+		if !r.Target || r.Server == "dot.prov.example." {
+			rows = append(rows, r)
+		}
+	}
+	into, rowed := redirectsInto(rows), targetRows(rows)
+	want := map[string]string{
+		"kakapo.example.":     "REDIRECT: doh.example. (doh:100 path:/kakapo.example/dns-query{?dns} http:h2,h3)",
+		"ns2.prov.example.":   "udp:10 tcp:10 doq:50 + REDIRECT: dot.prov.example.",
+		"ns1.odd.example.":    "REDIRECT: dot2.prov.example. (dot:30)",
+		"ns2.vanity.example.": "ALIAS: ns2.prov-a.example. (dot:30) + REDIRECT: doq.prov-a.example. (doq:60)",
+	}
+	for _, r := range rows {
+		w, ok := want[r.Server]
+		if !ok {
+			continue
+		}
+		if got := ootsCell(r, into, rowed); got != w {
+			t.Errorf("%s: OOTS %q, want %q", r.Server, got, w)
+		}
 	}
 }
 
@@ -521,9 +549,9 @@ func TestFormatAuthTransportsSortStubAndCase(t *testing.T) {
 // advertisesOOTS is the OOTS column's "none", seen from the row.
 func TestAdvertisesOOTSMatchesTheColumn(t *testing.T) {
 	rows := append(sortTestRows(), ootsTestRows()...)
-	into := redirectsInto(rows)
+	into, rowed := redirectsInto(rows), targetRows(rows)
 	for _, r := range rows {
-		col := ootsCell(r, into)
+		col := ootsCell(r, into, rowed)
 		if got, want := advertisesOOTS(r), col != "none"; got != want {
 			t.Errorf("%s: advertisesOOTS = %v, but the OOTS column says %q", r.Server, got, col)
 		}
@@ -617,5 +645,15 @@ func TestFormatAuthTransportsH3Column(t *testing.T) {
 	out = formatAuthTransports(rep, "name", false, true)
 	if got := cells(out, "ns1.example.net.  "); strings.Join(got["ns1.example.net.  "], " ") != "2 7/2" {
 		t.Errorf("--privacy, ns1's none row DOH/2, DOH/3 %q, want 2 and 7/2:\n%s", got, out)
+	}
+
+	// With --pct the answers are shares, and the failed HTTP/3 attempts
+	// stay a count after the slash.
+	out = formatAuthTransports(rep, "name", true, false)
+	got = cells(out, "ns1.example.net.  ", "TOTAL")
+	for _, p := range []string{"ns1.example.net.  ", "TOTAL"} {
+		if c := got[p]; len(c) != 2 || !strings.HasSuffix(c[1], "%/2") {
+			t.Errorf("--pct, %s DOH/3 %q, want a share and /2:\n%s", p, c, out)
+		}
 	}
 }

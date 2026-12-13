@@ -5,8 +5,15 @@
 package imr
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
@@ -152,6 +159,73 @@ func TestDoHClientFor(t *testing.T) {
 	}
 }
 
+// The DoH clients per endpoint are bounded: a nameserver that keeps giving
+// new dohpath values does not add a client for each, for good. An endpoint
+// still in use keeps its client while the others come and go.
+func TestDoHClientForIsBounded(t *testing.T) {
+	base := core.NewDNSClient(core.TransportDoH, "443", nil)
+	hot := endpointDial{addr: "192.0.2.80", dohHost: dohFront, dohPath: "/hot{?dns}"}
+	kept := dohClientFor(base, hot)
+	for i := range maxDoHEndpointClients + 50 {
+		dohClientFor(base, endpointDial{addr: "192.0.2.80", dohHost: dohFront, dohPath: fmt.Sprintf("/p%d{?dns}", i)})
+		if c := dohClientFor(base, hot); c != kept {
+			t.Fatalf("after %d other endpoints, the endpoint in use got a new client", i+1)
+		}
+	}
+	if n := dohEndpointClients.len(); n > maxDoHEndpointClients {
+		t.Errorf("%d DoH endpoint clients held, want at most %d", n, maxDoHEndpointClients)
+	}
+}
+
+// A client dropped from the cache has its idle connections closed, and the
+// next attempt to its endpoint gets a new client.
+func TestDoHClientCacheClosesTheDroppedClient(t *testing.T) {
+	closed := make(chan struct{}, 4)
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, err := io.ReadAll(req.Body)
+		q := new(dns.Msg)
+		if err != nil || q.Unpack(body) != nil {
+			http.Error(w, "bad query", http.StatusBadRequest)
+			return
+		}
+		r := new(dns.Msg)
+		r.SetReply(q)
+		out, _ := r.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(out)
+	}))
+	ts.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateClosed {
+			closed <- struct{}{}
+		}
+	}
+	ts.StartTLS()
+	defer ts.Close()
+	addr := strings.TrimPrefix(ts.URL, "https://")
+
+	base := core.NewDNSClient(core.TransportDoH, "443", nil)
+	cc := newDoHClientCache(1)
+	keyA := dohClientKey{base: base, path: "/a{?dns}"}
+	a := cc.get(keyA, func() *core.DNSClient { return base.ForDoHEndpoint("", "", "/a{?dns}") })
+	m := new(dns.Msg)
+	m.SetQuestion("test.example.", dns.TypeA)
+	if _, _, err := a.Exchange(m, addr, false); err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+	cc.get(dohClientKey{base: base, path: "/b{?dns}"}, func() *core.DNSClient { return base.ForDoHEndpoint("", "", "/b{?dns}") })
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Error("the dropped client's idle connection was not closed")
+	}
+	if n := cc.len(); n != 1 {
+		t.Errorf("%d clients held, want 1", n)
+	}
+	if again := cc.get(keyA, func() *core.DNSClient { return base.ForDoHEndpoint("", "", "/a{?dns}") }); again == a {
+		t.Error("the dropped client was handed out again")
+	}
+}
+
 // A malformed record (a mandatory list naming mandatory itself) rejects its
 // whole RRset, as RFC 9460 section 2.2 has it: no signal from the valid
 // record beside it, and no alias followed from an AliasMode record beside
@@ -176,5 +250,70 @@ func TestMalformedRecordRejectsTheRRset(t *testing.T) {
 	set.add(bad)
 	if set.alias || aliasTargetOf(set.rrs) != "" || hasAliasMode(set.rrs) {
 		t.Errorf("an alias beside a malformed record would be followed: alias %v, target %q", set.alias, aliasTargetOf(set.rrs))
+	}
+}
+
+// The stub probe reaches a DoH endpoint as a query does: it names the
+// service and POSTs to the signal's dohpath (dohClientFor), not to the base
+// client's /dns-query.
+func TestProbeStubServersUsesTheDoHPath(t *testing.T) {
+	const zone = "stubdoh.example."
+	paths := make(chan string, 4)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		paths <- req.URL.Path
+		body, err := io.ReadAll(req.Body)
+		q := new(dns.Msg)
+		if err != nil || q.Unpack(body) != nil {
+			http.Error(w, "bad query", http.StatusBadRequest)
+			return
+		}
+		r := new(dns.Msg)
+		r.SetReply(q)
+		r.Authoritative = true
+		out, _ := r.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(out)
+	}))
+	defer ts.Close()
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(ts.URL, "https://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	imr := newTestImr(t)
+	for tr := range imr.Cache.DNSClient {
+		delete(imr.Cache.DNSClient, tr)
+	}
+	imr.Cache.DNSClient[core.TransportDoH] = core.NewDNSClient(core.TransportDoH, "443", nil)
+	if err := imr.Cache.AddStub(zone, []cache.AuthServer{{Name: pathNS, Addrs: []string{host}}}); err != nil {
+		t.Fatalf("AddStub: %v", err)
+	}
+	imr.setZoneTable(nil, []string{zone}, nil)
+	servers := imr.stubServers(zone)
+	if len(servers) != 1 {
+		t.Fatalf("stub servers %v", servers)
+	}
+	set := &svcbSignalSet{}
+	set.add(mustRR(t, pathOwner+` 300 IN SVCB 1 . oots="doh:100" port=`+port+` dohpath="/probe{?dns}"`).(*dns.SVCB))
+	set.via = cache.SignalViaLookup
+	set.path = []cache.SignalHop{{Owner: pathOwner, State: cache.ValidationStateSecure}}
+	if !imr.installSVCBSignal(servers[0], set, notConfigured).installed {
+		t.Fatal("no signal installed on the stub's server")
+	}
+
+	results, err := imr.ProbeStubServers(context.Background(), zone)
+	if err != nil || len(results) != 1 {
+		t.Fatalf("ProbeStubServers: %v %+v", err, results)
+	}
+	if res := results[0]; !res.OK || res.Addr != net.JoinHostPort(host, port) {
+		t.Errorf("probe %+v, want OK at %s", res, net.JoinHostPort(host, port))
+	}
+	select {
+	case p := <-paths:
+		if p != "/probe" {
+			t.Errorf("the probe POSTed to %q, want /probe", p)
+		}
+	default:
+		t.Error("the DoH server saw no request")
 	}
 }

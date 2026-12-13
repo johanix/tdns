@@ -56,8 +56,12 @@ type ForwardUpstream struct {
 	// built from it so the config identity of an upstream can be compared
 	// without reaching into the client's TLS config.
 	TLSServerName string
-	Label         string // "addr:port/transport", for logs and hooks
-	Client        core.DNSClienter
+	// DoHH3 says the client speaks DoH over HTTP/3 (doh-h3), kept as
+	// TLSServerName is: a reload that turns it on or off builds a new
+	// client (upstreamKey).
+	DoHH3  bool
+	Label  string // "addr:port/transport", for logs and hooks
+	Client core.DNSClienter
 	// caPool is the client's ca-file pool (nil: no ca-file), kept as
 	// TLSServerName is. LoadCAPool gives a new or rewritten file a new pool.
 	caPool *x509.CertPool
@@ -496,6 +500,7 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 		Transport:     transport,
 		Insecure:      u.Insecure,
 		TLSServerName: u.TLSServerName,
+		DoHH3:         u.DoHH3,
 		Label:         label,
 		Client:        core.NewDNSClient(transport, port, tlsConfig, opts...),
 		caPool:        caPool,

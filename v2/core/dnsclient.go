@@ -650,12 +650,9 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 	req.Header.Set("Accept", "application/dns-message")
 
 	// Send request
+	// HTTP/3 reports its QUIC connection to the trace as well (GotConn),
+	// so remote stays empty for an HTTP/3 dial that failed, as for TCP.
 	resp, err := c.HTTPClient.Do(req)
-	if remote == "" && c.HTTP3 {
-		// HTTP/3 reports no connection to the trace: the address is the one
-		// the URL names, which an exchange is given as an address.
-		remote = hostPort
-	}
 	if err != nil {
 		return nil, 0, remote, fmt.Errorf("HTTP request failed: %v", urlErrCause(err))
 	}
