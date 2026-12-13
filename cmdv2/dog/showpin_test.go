@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -64,7 +65,7 @@ func TestPinDial(t *testing.T) {
 
 // The TLSA record +showpin prints is owned by the service it reached: _udp
 // over QUIC, where a DoQ client looks for _853._udp.<server>, and _tcp
-// otherwise. The pin itself does not change with the owner.
+// otherwise. +tlsa looks it up there. The pin does not change with the owner.
 func TestShowpinTLSAOwner(t *testing.T) {
 	leaf, err := x509.ParseCertificate(showpinTestCert(t).Certificate[0])
 	if err != nil {
@@ -81,12 +82,16 @@ func TestShowpinTLSAOwner(t *testing.T) {
 		{"DoH", "", 443, "_443._tcp.ns.example."},
 		{"DoH", "true", 443, "_443._udp.ns.example."},
 	} {
-		rr, err := showpinTLSA(map[string]string{"transport": c.transport, "h3": c.h3}, "ns.example", c.port, leaf)
+		options := map[string]string{"transport": c.transport, "h3": c.h3}
+		rr, err := showpinTLSA(options, "ns.example", c.port, leaf)
 		if err != nil {
 			t.Fatalf("%s h3=%q: %v", c.transport, c.h3, err)
 		}
 		if rr.Hdr.Name != c.owner {
 			t.Errorf("%s h3=%q: owner %s, want %s", c.transport, c.h3, rr.Hdr.Name, c.owner)
+		}
+		if owner := daneTLSAOwner(options, "ns.example", strconv.Itoa(int(c.port))); owner != c.owner {
+			t.Errorf("%s h3=%q: +tlsa looks up %s, want %s", c.transport, c.h3, owner, c.owner)
 		}
 		if data == "" {
 			data = rr.Certificate

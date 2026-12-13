@@ -1164,7 +1164,8 @@ func dogServerVerifyConfig(options map[string]string) (*tls.Config, error) {
 
 // dogDaneTLSConfig implements +tlsa: fetch and chain-validate (from the root
 // trust anchors, via the system resolver) the TLSA RRset at
-// _<port>._tcp.<server>, then pin the TLS handshake to it. Fails closed when
+// _<port>._<proto>.<server> (daneTLSAOwner: _udp for +doq and +h3, _tcp
+// otherwise), then pin the TLS handshake to it. Fails closed when
 // the chain is not provably secure. The lookup goes through the system
 // resolver rather than @server because @server is typically the
 // authoritative primary being transferred from, not a recursive.
@@ -1184,7 +1185,7 @@ func dogDaneTLSConfig(server, port string, options map[string]string) (*tls.Conf
 	dss, taSource := loadChaserAnchors()
 	chaser := tdns.NewChaser(client, resolver, dss)
 	chaser.TrustAnchorSource = taSource
-	owner := fmt.Sprintf("_%s._tcp.%s", port, dns.Fqdn(server))
+	owner := daneTLSAOwner(options, server, port)
 	res, err := chaser.Chase(owner, dns.TypeTLSA)
 	if err != nil {
 		return nil, fmt.Errorf("+tlsa: TLSA chase for %s failed: %v", owner, err)
@@ -1254,14 +1255,26 @@ func showServerPin(options map[string]string) {
 }
 
 // showpinTLSA is the TLSA 3-1-1 record for leaf at the service +showpin
-// reached: under _udp where it went over QUIC (pinDial), as a DoQ client
-// looks up _853._udp.<server>, and under _tcp otherwise.
+// reached, under the owner +tlsa looks up (tlsaProto).
 func showpinTLSA(options map[string]string, server string, port uint16, leaf *x509.Certificate) (*dns.TLSA, error) {
-	proto := "tcp"
+	return tdns.NewTlsaRRProto(dns.Fqdn(server), port, tlsaProto(options), leaf)
+}
+
+// tlsaProto is the protocol label of the TLSA owner for the service the
+// transport in options reaches: "udp" over QUIC (DoQ, and DoH over HTTP/3:
+// pinDial), as a DoQ client looks up _853._udp.<server>, and "tcp"
+// otherwise. +showpin prints the record there, and +tlsa looks it up there.
+func tlsaProto(options map[string]string) string {
 	if overQUIC, _ := pinDial(options); overQUIC {
-		proto = "udp"
+		return "udp"
 	}
-	return tdns.NewTlsaRRProto(dns.Fqdn(server), port, proto, leaf)
+	return "tcp"
+}
+
+// daneTLSAOwner is the owner +tlsa looks up for server and port:
+// _<port>._<tlsaProto>.<server>.
+func daneTLSAOwner(options map[string]string, server, port string) string {
+	return fmt.Sprintf("_%s._%s.%s", port, tlsaProto(options), dns.Fqdn(server))
 }
 
 // pinDial is how +showpin reaches the server: over QUIC or TCP, and with

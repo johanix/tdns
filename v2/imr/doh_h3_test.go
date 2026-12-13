@@ -528,6 +528,33 @@ func TestH3WrongReplyFallsBackToH2(t *testing.T) {
 	}
 }
 
+// When h2 fails after an h3 reply to some other question, the exchange fails
+// with h2's error, but the host did answer: the family tracker counts it as
+// reached (hostReached). An h3 that failed outright before h2 did is no
+// such evidence.
+func TestH3WrongReplyThenH2FailureReachedTheHost(t *testing.T) {
+	bad := core.NewFakeDNSClient(core.TransportDoH)
+	bad.Set("example.", h3Addr, core.FakeResponse{Msg: wrongReply(h3Query())})
+	h2 := fakeDoH(true)
+	fc := &h3FirstClient{h3: bad, h2: h2, server: cache.NewAuthServer("ns.example."), addr: h3Addr}
+	r, _, _, err := fc.ExchangeContextWithResult(context.Background(), h3Query(), h3Addr, false)
+	if err == nil {
+		t.Fatalf("a failing h2 answered: %v", r)
+	}
+	_, _, _, h2err := h2.ExchangeWithResult(h3Query(), h3Addr, false)
+	if err.Error() != h2err.Error() {
+		t.Errorf("error %q, want h2's %q", err, h2err)
+	}
+	if !hostReached(r, err) {
+		t.Error("h2 failing after h3's reply booked the host as unreached")
+	}
+	fc.h3 = fakeDoH(true)
+	r, _, _, err = fc.ExchangeContextWithResult(context.Background(), h3Query(), h3Addr, false)
+	if err == nil || hostReached(r, err) {
+		t.Errorf("h3 and h2 both failing reached the host: %v, %v", r, err)
+	}
+}
+
 // pastDeadline is a context whose deadline has passed and whose timer has
 // not yet marked it done: Err is still nil.
 type pastDeadline struct{ context.Context }

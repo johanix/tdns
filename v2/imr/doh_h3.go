@@ -148,6 +148,7 @@ func (c *h3FirstClient) ExchangeContextWithResult(ctx context.Context, msg *dns.
 	}
 	r, rtt, xres, err := core.ExchangeCtxWithResult(ctx3, c.h3, msg, server, debug)
 	cancel()
+	answered := false // h3 replied, to another question
 	if err == nil {
 		var qerr error
 		if r != nil {
@@ -168,7 +169,7 @@ func (c *h3FirstClient) ExchangeContextWithResult(ctx context.Context, msg *dns.
 			return r, rtt, xres, nil
 		}
 		// h3's failure whatever the caller's deadline: the reply came.
-		err = qerr
+		err, answered = qerr, true
 	} else if ctxEnded(ctx, time.Now()) {
 		// The query was given up, not h3: nothing to book against it. The
 		// caller's deadline is read from the clock too (ctxEnded), as
@@ -184,8 +185,22 @@ func (c *h3FirstClient) ExchangeContextWithResult(ctx context.Context, msg *dns.
 		return r, rtt, xres, err
 	}
 	r2, rtt2, xres2, err2 := core.ExchangeCtxWithResult(ctxAll, c.h2, msg, server, debug)
+	if err2 != nil && answered {
+		// h2's failure is the exchange's error, but the host answered over
+		// h3: the family tracker must not count it as unreached (hostReached).
+		err2 = hostAnsweredError{err2}
+	}
 	return r2, rtt + rtt2, xres2, err2
 }
+
+// hostAnsweredError is an exchange's error where the host had answered
+// first, with a reply that was no answer: h3's reply to another question,
+// before h2 failed. It reads as the error it wraps, and says the host was
+// reached (hostReached).
+type hostAnsweredError struct{ err error }
+
+func (e hostAnsweredError) Error() string { return e.err.Error() }
+func (e hostAnsweredError) Unwrap() error { return e.err }
 
 // failingClient fails every exchange with err, sending nothing.
 type failingClient struct {

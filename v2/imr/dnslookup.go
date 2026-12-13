@@ -3010,7 +3010,7 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// probing must not lengthen it (orBackoffProbe). Unless it is the suspect
 	// family's probe as well (attemptSelection.probe): that one is recorded
 	// as the family's probes are.
-	if reached := (err == nil && r != nil) || isConnRefused(err); reached || !probing || sel.probe {
+	if reached := hostReached(r, err); reached || !probing || sel.probe {
 		imr.FamilyTracker.RecordResult(ep.addr, reached)
 	}
 	if err != nil {
@@ -4864,6 +4864,16 @@ func (imr *Imr) ServersFor(qname string, qtype uint16) (map[string]*cache.AuthSe
 		servers, _ = imr.Cache.ServerMapCopy(".")
 	}
 	return servers, len(servers) > 0
+}
+
+// hostReached says whether an exchange that gave r and err reached the host,
+// as the family tracker counts it: a reply, a refused connection
+// (isConnRefused), or a failure after the host had answered with a reply
+// that was no answer (hostAnsweredError: h3's reply to another question,
+// before h2 failed).
+func hostReached(r *dns.Msg, err error) bool {
+	var answered hostAnsweredError
+	return (err == nil && r != nil) || isConnRefused(err) || errors.As(err, &answered)
 }
 
 // isConnRefused reports whether err is a refused connection: TCP RST, or ICMP
