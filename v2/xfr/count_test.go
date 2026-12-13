@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -171,5 +172,116 @@ func TestCapErrorText(t *testing.T) {
 		if got := c.err.Error(); got != c.want {
 			t.Errorf("%q, want %q", got, c.want)
 		}
+	}
+}
+
+// axfrUpstream answers any transfer with rrs, two records a message.
+func axfrUpstream(t *testing.T, rrs []dns.RR) PeerConf {
+	t.Helper()
+	return tcpUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		for i := 0; i < len(rrs); i += 2 {
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Answer = rrs[i:min(i+2, len(rrs))]
+			if w.WriteMsg(m) != nil {
+				return
+			}
+		}
+	})
+}
+
+// transferReaders is how many goroutines are inside the DNS library's
+// transfer reader right now.
+func transferReaders() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	count := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "dns.(*Transfer).inAxfr") || strings.Contains(g, "dns.(*Transfer).inIxfr") {
+			count++
+		}
+	}
+	return count
+}
+
+// noReaderLeft fails unless the transfer readers are back to before within a
+// few seconds: a transfer stopped by the cap left none behind.
+func noReaderLeft(t *testing.T, before int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for transferReaders() > before {
+		if time.Now().After(deadline) {
+			t.Errorf("%d transfer reader goroutines left behind (%d before the transfer)", transferReaders()-before, before)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A program with nothing but xfr transfers a zone under a cap and learns its
+// size, or that it is too big: then the stream is stopped there, and its
+// reader let go.
+func TestAxfrInUnderACap(t *testing.T) {
+	ctx := context.Background()
+	z := &Zone{ZoneName: testZone}
+	serial, records, err := z.AxfrIn(ctx, axfrUpstream(t, zoneStream(t, 20, 4)), Inbound{MaxRecords: 7})
+	if err != nil || serial != 20 || records != 7 {
+		t.Errorf("a zone of 7 under a cap of 7: serial %d, %d records, %v", serial, records, err)
+	}
+	if _, ok := z.Data.Get("h3.example."); !ok {
+		t.Error("the zone that fits was not kept")
+	}
+
+	before := transferReaders()
+	up := axfrUpstream(t, zoneStream(t, 20, 200))
+	_, _, err = (&Zone{ZoneName: testZone}).AxfrIn(ctx, up, Inbound{MaxRecords: 7})
+	var capErr *CapError
+	if !errors.As(err, &capErr) || capErr.Serial != 20 || capErr.Records != 8 || capErr.Max != 7 ||
+		capErr.Upstream != up.Addr || capErr.Delta {
+		t.Errorf("a zone of 203 under a cap of 7: %v; want serial 20 stopped at 8 records", err)
+	}
+	noReaderLeft(t, before)
+}
+
+// An IXFR answered with the whole zone is held to the same cap, and says it
+// was the zone, not a change.
+func TestIxfrInUnderACap(t *testing.T) {
+	before := transferReaders()
+	up := axfrUpstream(t, zoneStream(t, 20, 200))
+	_, _, err := (&Zone{ZoneName: testZone}).IxfrIn(context.Background(), up, 7, Inbound{MaxRecords: 7})
+	var capErr *CapError
+	if !errors.As(err, &capErr) || capErr.Delta || capErr.Serial != 20 {
+		t.Errorf("a whole zone of 203 in answer, under a cap of 7: %v", err)
+	}
+	noReaderLeft(t, before)
+}
+
+// AxfrCount sizes a zone without keeping it, under the same cap.
+func TestAxfrCount(t *testing.T) {
+	ctx := context.Background()
+	if serial, records, err := AxfrCount(ctx, "example", axfrUpstream(t, zoneStream(t, 20, 4)), Inbound{}); err != nil ||
+		serial != 20 || records != 7 {
+		t.Errorf("no cap: serial %d, %d records, %v; want 20 and 7", serial, records, err)
+	}
+
+	before := transferReaders()
+	_, _, err := AxfrCount(ctx, testZone, axfrUpstream(t, zoneStream(t, 20, 200)), Inbound{MaxRecords: 7})
+	var capErr *CapError
+	if !errors.As(err, &capErr) || capErr.Serial != 20 || capErr.Records != 8 {
+		t.Errorf("a zone of 203 under a cap of 7: %v; want serial 20 stopped at 8 records", err)
+	}
+	noReaderLeft(t, before)
+
+	other := testRRs(t, "other. 300 IN SOA ns.other. host.other. 20 3600 600 86400 300",
+		"other. 300 IN SOA ns.other. host.other. 20 3600 600 86400 300")
+	if _, _, err := AxfrCount(ctx, testZone, axfrUpstream(t, other), Inbound{}); err == nil {
+		t.Error("another zone's transfer was counted as this one")
 	}
 }

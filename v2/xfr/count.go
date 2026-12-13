@@ -1,6 +1,12 @@
 package xfr
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+
+	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
+)
 
 // Counting what a transfer brings, and a cap on it.
 //
@@ -61,4 +67,31 @@ func (e *CapError) Error() string {
 	}
 	return fmt.Sprintf("%s of %s serial %d from %s stopped: more than %d records",
 		what, e.Zone, e.Serial, e.Upstream, e.Max)
+}
+
+// AxfrCount transfers zone from up by AXFR and counts its records, keeping
+// none of them: for a program that wants to know how big a zone is -- before
+// it takes the zone on, say -- without holding it. It returns the serial and
+// the count AxfrIn would. in.MaxRecords stops it as it stops AxfrIn, with a
+// *CapError, so a zone too big is found so without reading it to the end.
+func AxfrCount(ctx context.Context, zone string, up PeerConf, in Inbound) (uint32, int64, error) {
+	if up.Addr == "" {
+		return 0, 0, fmt.Errorf("AxfrCount %s: upstream not set", zone)
+	}
+	// An XfrZone keeps nothing: SortFunc only checks each record is the zone's.
+	zd := &Zone{ZoneName: dns.Fqdn(zone), ZoneStore: XfrZone}
+	msg := new(dns.Msg)
+	msg.SetAxfr(zd.ZoneName)
+	answerChan, transfer, err := zd.OpenTransferStream(ctx, up, msg, in)
+	if err != nil {
+		return 0, 0, err
+	}
+	count, soa, err := zd.drainTransfer(ctx, answerChan, up.Addr, false, func() { _ = transfer.Close() }, in.MaxRecords)
+	if err != nil {
+		return 0, 0, err
+	}
+	if soa == nil || !core.EqualNames(soa.Hdr.Name, zd.ZoneName) {
+		return 0, 0, fmt.Errorf("AxfrCount %s: the transfer from %s does not open with the zone's SOA", zd.ZoneName, up.Addr)
+	}
+	return soa.Serial, int64(count - 1), nil
 }

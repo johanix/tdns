@@ -86,9 +86,17 @@ func ClarifyError(zone, upstream string, err error) error {
 // included.
 func (zd *Zone) DrainTransferEnvelopes(ctx context.Context, answerChan <-chan *dns.Envelope,
 	upstream string, firstSoaSeen bool, abort func(), limit int) (int, error) {
+	count, _, err := zd.drainTransfer(ctx, answerChan, upstream, firstSoaSeen, abort, limit)
+	return count, err
+}
+
+// drainTransfer is DrainTransferEnvelopes, and also returns the stream's
+// opening SOA, nil if it did not open with one.
+func (zd *Zone) drainTransfer(ctx context.Context, answerChan <-chan *dns.Envelope,
+	upstream string, firstSoaSeen bool, abort func(), limit int) (int, *dns.SOA, error) {
 
 	count := 0
-	var serial uint32 // the opening SOA's, for a stream the cap stops
+	var opening *dns.SOA
 	for {
 		select {
 		case <-ctx.Done():
@@ -114,22 +122,20 @@ func (zd *Zone) DrainTransferEnvelopes(ctx context.Context, answerChan <-chan *d
 				lg.Warn("ZoneTransferIn: transfer reader did not exit after cancellation; goroutine may be retained",
 					"zone", zd.ZoneName, "upstream", upstream, "grace", transferDrainGrace)
 			}
-			return count, fmt.Errorf("ZoneTransferIn %s from %s: %w", zd.ZoneName, upstream, ctx.Err())
+			return count, opening, fmt.Errorf("ZoneTransferIn %s from %s: %w", zd.ZoneName, upstream, ctx.Err())
 
 		case envelope, ok := <-answerChan:
 			if !ok {
-				return count, nil // channel closed: the transfer finished normally
+				return count, opening, nil // channel closed: the transfer finished normally
 			}
 			if envelope.Error != nil {
 				loggerOr(zd.Logger).Printf("ZoneTransfer: zone %s error: %v", zd.ZoneName, envelope.Error)
-				return count, ClarifyError(zd.ZoneName, upstream, envelope.Error)
+				return count, opening, ClarifyError(zd.ZoneName, upstream, envelope.Error)
 			}
 			for _, rr := range envelope.RR {
 				count++
 				if count == 1 {
-					if soa, ok := rr.(*dns.SOA); ok {
-						serial = soa.Serial
-					}
+					opening, _ = rr.(*dns.SOA)
 				}
 				if overCap(count, limit) {
 					// Stopped exactly as a cancelled transfer is, and for the
@@ -144,8 +150,11 @@ func (zd *Zone) DrainTransferEnvelopes(ctx context.Context, answerChan <-chan *d
 						lg.Warn("ZoneTransferIn: transfer reader did not exit after the record cap; goroutine may be retained",
 							"zone", zd.ZoneName, "upstream", upstream, "grace", transferDrainGrace)
 					}
-					return count, &CapError{Zone: zd.ZoneName, Upstream: upstream, Serial: serial,
-						Records: int64(count - 1), Max: limit}
+					capErr := &CapError{Zone: zd.ZoneName, Upstream: upstream, Records: int64(count - 1), Max: limit}
+					if opening != nil {
+						capErr.Serial = opening.Serial
+					}
+					return count, opening, capErr
 				}
 				firstSoaSeen = zd.SortFunc(rr, firstSoaSeen)
 			}
