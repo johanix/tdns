@@ -475,8 +475,8 @@ type ZoneData struct {
 	wsRecords recordCount
 	// xfrCapRefusal is the last transfer of this zone that
 	// service.maxtransferrecords refused, and whether the zone is waiting for
-	// a newer serial because of it (zone_sizes.go). Stored values are never
-	// changed. In memory only: a restart forgets it.
+	// a newer serial because of it (zone_refresh_state.go). Stored values are
+	// never changed. In memory only: a restart forgets it.
 	xfrCapRefusal atomic.Pointer[TransferCapRefusal]
 
 	// wsIxfrEpochReset marks the next publish as a new IXFR epoch (wholesale
