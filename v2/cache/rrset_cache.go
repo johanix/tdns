@@ -1323,11 +1323,24 @@ func (rrcache *RRsetCacheT) ServerMapCopy(zone string) (map[string]*AuthServer, 
 	return cp, true
 }
 
+// nsRRsetLapsed reports whether zone's cached NS RRset has expired, so that its
+// server map describes a delegation past its TTL. A configured stub keeps its
+// map whatever its NS RRset says, and a zone with no NS RRset cached is not
+// lapsed: its map is all there is to go on.
+func (rrcache *RRsetCacheT) nsRRsetLapsed(zone string) bool {
+	if rrcache.keepsServerMap(zone) {
+		return false
+	}
+	ns := rrcache.Peek(zone, dns.TypeNS)
+	return ns != nil && ns.Expiration.Before(Now())
+}
+
 func (rrcache *RRsetCacheT) FindClosestKnownZone(qname string) (string, map[string]*AuthServer, error) {
 	// Iterate through known zone names and return the longest match.
 	var bestmatch string
 	// var servers []string
 	var servers map[string]*AuthServer
+	var lapsed []string
 	if rrcache.Debug {
 		rrcache.Logger.Printf("FindClosestKnownZone: checking qname %q against %d zones with data in cache", qname, rrcache.ServerMap.Count())
 	}
@@ -1339,9 +1352,20 @@ func (rrcache *RRsetCacheT) FindClosestKnownZone(qname string) (string, map[stri
 		// mis-cased names and matched across a label boundary, so a cached
 		// "ample." could be picked as the closest known zone for "example.".
 		if dns.IsSubDomain(z, qname) && len(z) > len(bestmatch) {
+			// A zone whose NS RRset has expired is not known: its delegation
+			// is past its TTL. It is released below, once the iteration is over.
+			if rrcache.nsRRsetLapsed(z) {
+				lapsed = append(lapsed, z)
+				continue
+			}
 			bestmatch = z
 			servers = ss
 		}
+	}
+	// Release the maps of the zones whose NS RRset lapsed, as a Get of the
+	// expired RRset does; a zone the operator configured keeps its map.
+	for _, z := range lapsed {
+		rrcache.Get(z, dns.TypeNS)
 	}
 
 	// Return a shallow copy of the map so concurrent callers don't race
