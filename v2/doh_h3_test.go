@@ -12,6 +12,8 @@ package tdns
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +24,7 @@ import (
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -129,49 +132,123 @@ func TestPublishedDoHRecordListsH3(t *testing.T) {
 func TestDoHH3PortClash(t *testing.T) {
 	base := ListenersConf{Addresses: []string{"127.0.0.1:53", "[::1]:53"}, Transports: []string{"do53", "doh", "doq"},
 		Ports: ListenerPortsConf{DoH: []uint16{443, 8443}, DoQ: []uint16{853}, DoHH3: []uint16{443}}}
-	if err := validateDoHH3(base); err != nil {
+	if err := validateDoHH3(base, AppTypeAuth); err != nil {
 		t.Errorf("no clash: %v", err)
 	}
 	c := base
 	c.Ports.DoHH3 = []uint16{9443}
-	if err := validateDoHH3(c); err == nil || !strings.Contains(err.Error(), "not a DoH port") {
+	if err := validateDoHH3(c, AppTypeAuth); err == nil || !strings.Contains(err.Error(), "not a DoH port") {
 		t.Errorf("h3 on a port that is no DoH port: %v", err)
 	}
 	c = base
 	c.Ports.DoQ = []uint16{443}
-	if err := validateDoHH3(c); err == nil || !strings.Contains(err.Error(), "DoQ") {
+	if err := validateDoHH3(c, AppTypeAuth); err == nil || !strings.Contains(err.Error(), "DoQ") {
 		t.Errorf("DoQ on the h3 port: %v", err)
 	}
 	c = base
 	c.Ports.DoQ = []uint16{8443} // a DoH port without h3: no clash
-	if err := validateDoHH3(c); err != nil {
+	if err := validateDoHH3(c, AppTypeAuth); err != nil {
 		t.Errorf("DoQ on a DoH port without h3: %v", err)
 	}
 	c = base
 	c.Addresses = []string{"127.0.0.1:443"}
-	if err := validateDoHH3(c); err == nil || !strings.Contains(err.Error(), "Do53") {
+	if err := validateDoHH3(c, AppTypeAuth); err == nil || !strings.Contains(err.Error(), "Do53") {
 		t.Errorf("Do53 on the h3 port: %v", err)
 	}
 	c = base
 	c.Ports = ListenerPortsConf{DoQ: []uint16{443}}
-	if err := validateDoHH3(c); err != nil {
+	if err := validateDoHH3(c, AppTypeAuth); err != nil {
 		t.Errorf("no h3 port: %v", err)
 	}
 	c = base
 	c.Ports.DoQ, c.Transports = []uint16{443}, []string{"do53", "doq"}
-	if err := validateDoHH3(c); err != nil {
+	if err := validateDoHH3(c, AppTypeAuth); err != nil {
 		t.Errorf("DoH not served: %v", err)
 	}
 	// The default ports count: h3 on DoH's default 443 is a DoH port, and
 	// h3 on 853 beside DoQ's default 853 clashes.
 	c = base
 	c.Ports = ListenerPortsConf{DoHH3: []uint16{443}}
-	if err := validateDoHH3(c); err != nil {
+	if err := validateDoHH3(c, AppTypeAuth); err != nil {
 		t.Errorf("h3 on the default DoH port: %v", err)
 	}
 	c.Ports = ListenerPortsConf{DoH: []uint16{853}, DoHH3: []uint16{853}}
-	if err := validateDoHH3(c); err == nil {
+	if err := validateDoHH3(c, AppTypeAuth); err == nil {
 		t.Error("h3 on 853 beside DoQ's default 853 was not refused")
+	}
+}
+
+// Do53 takes a UDP socket at an address's port only where the daemon serves
+// Do53 there: tdns-imr only with do53 in its transports, every other daemon
+// always. The port is compared as a number, so 08443 is 8443.
+func TestDoHH3Do53Clash(t *testing.T) {
+	l := ListenersConf{Addresses: []string{"127.0.0.1:8443"}, Transports: []string{"doh"},
+		Ports: ListenerPortsConf{DoH: []uint16{8443}, DoHH3: []uint16{8443}}}
+	if err := validateDoHH3(l, AppTypeImr); err != nil {
+		t.Errorf("tdns-imr without do53: %v", err)
+	}
+	for _, app := range []AppType{AppTypeAuth, AppTypeAgent} {
+		if err := validateDoHH3(l, app); err == nil || !strings.Contains(err.Error(), "Do53") {
+			t.Errorf("%v, which serves Do53 unlisted: %v", app, err)
+		}
+	}
+	l.Transports = []string{"do53", "doh"}
+	if err := validateDoHH3(l, AppTypeImr); err == nil || !strings.Contains(err.Error(), "Do53") {
+		t.Errorf("tdns-imr with do53: %v", err)
+	}
+	for _, a := range []string{"127.0.0.1:08443", "[::1]:008443"} {
+		l.Addresses = []string{a}
+		if err := validateDoHH3(l, AppTypeImr); err == nil || !strings.Contains(err.Error(), "Do53") {
+			t.Errorf("Do53 at %s: %v", a, err)
+		}
+	}
+}
+
+// An HTTP/3 request stream that sends only part of its HEADERS frame is
+// reset with H3_REQUEST_INCOMPLETE once dohH3HeaderTimeout has passed,
+// though the client keeps the connection alive. http3.Server stops the
+// connection's idle timer when the stream opens, so nothing else ends it.
+func TestDoHH3BoundsTheRequestHeaders(t *testing.T) {
+	old := dohH3HeaderTimeout
+	dohH3HeaderTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { dohH3HeaderTimeout = old })
+	conf := &Config{}
+	conf.Listeners.Ports.DoHH3 = []uint16{0} // the test port, set by startTestDoHEngineConf
+	e := startTestDoHEngineConf(t, "", conf)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tlsConf := e.tls.Clone()
+	tlsConf.NextProtos = []string{http3.NextProtoH3}
+	before := dohEngineGoroutines()
+	conn, err := quic.DialAddr(ctx, strings.TrimPrefix(e.base, "https://"), tlsConf,
+		&quic.Config{KeepAlivePeriod: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("QUIC dial: %v", err)
+	}
+	defer conn.CloseWithError(0, "")
+	str, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	// A HEADERS frame (type 0x01) of 64 bytes, of which 3 are sent.
+	start := time.Now()
+	if _, err := str.Write([]byte{0x01, 0x40, 0x40, 0, 0, 0}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = str.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, err = str.Read(make([]byte, 1))
+	var se *quic.StreamError
+	if !errors.As(err, &se) || se.ErrorCode != quic.StreamErrorCode(http3.ErrCodeRequestIncomplete) {
+		t.Fatalf("read on a stream whose headers never came: %v, want a reset with H3_REQUEST_INCOMPLETE", err)
+	}
+	if d := time.Since(start); d < 250*time.Millisecond {
+		t.Errorf("reset after %v, before the %v the headers have", d, dohH3HeaderTimeout)
+	}
+	// The connection's goroutines are counted by the shutdown check: they
+	// are found by their creators' names, which this proves still match.
+	if dohEngineGoroutines() <= before {
+		t.Errorf("no goroutines counted for the HTTP/3 connection; the shutdown check would miss them")
 	}
 }
 

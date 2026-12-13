@@ -56,12 +56,20 @@ func dohH3Ports(conf *Config, ports []string) map[string]bool {
 	return out
 }
 
+// servesDo53 says whether app serves Do53 at listeners.addresses: tdns-imr
+// only with do53 in listeners.transports (StartImrEngineListeners), every
+// other daemon always, listed or not (DnsEngine).
+func (l ListenersConf) servesDo53(app AppType) bool {
+	return app != AppTypeImr || CaseFoldContains(l.Transports, "do53")
+}
+
 // validateDoHH3 refuses listeners.ports.doh-h3 when a port in it is not a
 // DoH port, and, with DoH served, when its UDP socket would clash with
-// another listener's: DoQ at the same port, or Do53 at an address's port.
-// Each listener binds every one of listeners.addresses, so a shared port
-// number is a shared socket.
-func validateDoHH3(l ListenersConf) error {
+// another listener's of app: DoQ at the same port, or Do53 at an address's
+// port, where app serves Do53. Each listener binds every one of
+// listeners.addresses, so a shared port number is a shared socket, however
+// the address writes it.
+func validateDoHH3(l ListenersConf, app AppType) error {
 	for _, p := range l.Ports.DoHH3 {
 		if !slices.Contains(l.dohPorts(), p) {
 			return fmt.Errorf("listeners.ports.doh-h3: port %d is not a DoH port; add it to listeners.ports.doh (DoH ports now: %v)", p, l.dohPorts())
@@ -72,11 +80,28 @@ func validateDoHH3(l ListenersConf) error {
 		if CaseFoldContains(l.Transports, "doq") && slices.Contains(l.doqPorts(), p) {
 			return fmt.Errorf("listeners.ports.doh-h3: DoH over HTTP/3 and DoQ both want UDP port %d; give one of them another port", p)
 		}
+		if !l.servesDo53(app) {
+			continue
+		}
 		for _, a := range l.Addresses {
-			if _, ps, err := net.SplitHostPort(a); err == nil && ps == strconv.Itoa(int(p)) {
+			if addressPort(a) == p {
 				return fmt.Errorf("listeners.ports.doh-h3: DoH over HTTP/3 and Do53 at %s both want UDP port %d; give one of them another port", a, p)
 			}
 		}
 	}
 	return nil
+}
+
+// addressPort is the port of a listeners.addresses entry, read as a number,
+// so "08443" is 8443; 0 when it has none that parses.
+func addressPort(a string) uint16 {
+	_, ps, err := net.SplitHostPort(a)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.ParseUint(ps, 10, 16)
+	if err != nil {
+		return 0
+	}
+	return uint16(n)
 }

@@ -217,8 +217,8 @@ func ValidateConfig(v *viper.Viper, cfgfile string) error {
 		return fmt.Errorf("ValidateConfig: %v", err)
 	}
 	// listeners.ports.doh-h3: DoH ports only, and their UDP sockets must not
-	// clash with DoQ's or Do53's.
-	if err := validateDoHH3(config.Listeners); err != nil {
+	// clash with DoQ's, or with Do53's where this daemon serves Do53.
+	if err := validateDoHH3(config.Listeners, Globals.App.Type); err != nil {
 		return fmt.Errorf("ValidateConfig: %v", err)
 	}
 
