@@ -75,6 +75,18 @@ type journalOverlay struct {
 	// unreadable: a row did not parse. Compacting would drop it, so the
 	// journal is left as it is.
 	unreadable bool
+	// added and removed count the records the overlay put into the transfer
+	// and took out of it, for the zone's record count (zone_sizes.go).
+	added, removed int64
+}
+
+// recordDelta is what the overlay did to the transfer's record count. Nil-safe:
+// a zone with no overlay changed nothing.
+func (ov *journalOverlay) recordDelta() int64 {
+	if ov == nil {
+		return 0
+	}
+	return ov.added - ov.removed
 }
 
 // netOverlay reduces the journal to the net effect of the zone's own records
@@ -139,9 +151,12 @@ func (zd *ZoneData) applyJournalOverlayLocked(new_zd *ZoneData) *journalOverlay 
 		var aerr error
 		switch {
 		case rec.add && !rec.inTransfer:
-			aerr = applyIxfrAdd(new_zd.Data, rec.rr)
+			if aerr = applyIxfrAdd(new_zd.Data, rec.rr); aerr == nil {
+				ov.added++
+			}
 		case !rec.add && rec.inTransfer:
 			if aerr = applyIxfrRemove(new_zd.Data, rec.rr); aerr == nil {
+				ov.removed++
 				replaced = append(replaced, rec.rr.String())
 			}
 		}

@@ -36,6 +36,11 @@ type RuntimeConfig struct {
 	ResignerInterval int  // resignerengine.interval
 	ServiceDebug     bool // service.debug
 
+	// MaxTransferRecords is service.maxtransferrecords: the most records one
+	// incoming transfer may bring in, 0 (or less) for no cap. Read per
+	// transfer, so a reload changes it for the next one (zone_sizes.go).
+	MaxTransferRecords int
+
 	// The scanner's poll settings, read by ScannerEngine on every tick
 	// (scanner_poll.go).
 	ScannerPollEnabled     bool // scanner.poll.enabled
@@ -117,6 +122,8 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 		TransferTimeout:  viper.GetInt("service.transfertimeout"),
 		ResignerInterval: viper.GetInt("resignerengine.interval"),
 		ServiceDebug:     viper.GetBool("service.debug"),
+
+		MaxTransferRecords: viper.GetInt("service.maxtransferrecords"),
 
 		ScannerPollEnabled:     viper.GetBool("scanner.poll.enabled"),
 		ScannerPollBootstrap:   viper.GetBool("scanner.poll.bootstrap"),

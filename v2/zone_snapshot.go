@@ -35,6 +35,11 @@ type zoneSnapshot struct {
 	// only into an identity's home zone, where it signs (the maintainer's
 	// ruling on plan step S2, 2026-11-15). The TSYNC path still may.
 	signalSynth map[string]*core.RRset
+	// records is the record count of this version (zone_sizes.go), beside the
+	// serial it belongs to: set by the publish of a replacement (a transfer, a
+	// zone file) and carried unchanged by every other publish. Like the rest of
+	// the snapshot, never changed once published.
+	records recordCount
 	// signed: every owner of this snapshot carries signatures of ours. Set by
 	// publishWorkingSetLocked before the snapshot is stored, and never changed:
 	// a reader that has the snapshot has this beside it, with no lock. False

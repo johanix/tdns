@@ -653,6 +653,11 @@ func (o IxfrOutcome) String() string {
 // IxfrIn asks up for the changes since serial and returns the whole answer
 // with its shape: already current, a difference sequence (apply it with
 // ApplyIxfrSteps) or the whole zone.
+//
+// An answer of more than in.MaxRecords records, both SOAs included, is
+// stopped as soon as it passes the cap (count.go), with a *CapError whose
+// Delta says whether it was a difference sequence: only a whole zone measures
+// the zone.
 func (zd *Zone) IxfrIn(ctx context.Context, up PeerConf, serial uint32, in Inbound) (IxfrOutcome, []dns.RR, error) {
 	msg := new(dns.Msg)
 	// Root MNAME/RNAME: SetIxfr("", "") packs zero bytes for the empty names,
@@ -665,7 +670,8 @@ func (zd *Zone) IxfrIn(ctx context.Context, up PeerConf, serial uint32, in Inbou
 		return IxfrUpToDate, nil, err
 	}
 
-	rrs, err := collectTransferEnvelopes(ctx, zd.ZoneName, up.Addr, answerChan, func() { _ = transfer.Close() })
+	rrs, err := collectTransferEnvelopes(ctx, zd.ZoneName, up.Addr, answerChan, func() { _ = transfer.Close() },
+		in.MaxRecords)
 	if err != nil {
 		return IxfrUpToDate, nil, err
 	}
@@ -710,8 +716,15 @@ func (zd *Zone) IxfrIn(ctx context.Context, up PeerConf, serial uint32, in Inbou
 // stopping receiving parks it forever and leaks the goroutine and its socket.
 // Close the connection first, then drain until the reader has sent its final
 // envelope and closed.
+//
+// limit is the record cap (Inbound.MaxRecords), 0 for none, and an answer
+// that passes it is stopped the same way, as soon as it passes (overCap),
+// with a *CapError. Whether the answer was a whole zone or a difference
+// sequence is known by then -- the cap is at least one record, so at least
+// three have arrived -- and the error says which: only a whole zone measures
+// the zone.
 func collectTransferEnvelopes(ctx context.Context, zoneName, upstream string,
-	answerChan <-chan *dns.Envelope, abort func()) ([]dns.RR, error) {
+	answerChan <-chan *dns.Envelope, abort func(), limit int) ([]dns.RR, error) {
 
 	var out []dns.RR
 	for {
@@ -733,7 +746,27 @@ func collectTransferEnvelopes(ctx context.Context, zoneName, upstream string,
 			if envelope.Error != nil {
 				return nil, ClarifyError(zoneName, upstream, envelope.Error)
 			}
-			out = append(out, envelope.RR...)
+			for _, rr := range envelope.RR {
+				out = append(out, rr)
+				if !overCap(len(out), limit) {
+					continue
+				}
+				// Stopped the way cancellation stops it; the response cap
+				// below says why returning alone would leak.
+				if abort != nil {
+					abort()
+				}
+				if !DrainRemainder(answerChan, transferDrainGrace) {
+					lg.Warn("ixfr: transfer reader did not exit after the record cap; goroutine may be retained",
+						"zone", zoneName, "upstream", upstream, "grace", transferDrainGrace)
+				}
+				capErr := &CapError{Zone: zoneName, Upstream: upstream, Records: int64(len(out) - 1), Max: limit}
+				if soa, ok := out[0].(*dns.SOA); ok {
+					capErr.Serial = soa.Serial
+				}
+				capErr.Delta = IsIxfr(out) // as IxfrIn classifies it
+				return nil, capErr
+			}
 			// Unlike AXFR, this path has to buffer: the difference between a
 			// delta and a whole zone is not knowable until the second record.
 			// So an upstream that never stops sending is an upstream we

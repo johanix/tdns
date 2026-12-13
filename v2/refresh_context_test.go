@@ -62,7 +62,7 @@ func TestDrainStopsOnCancellation(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := zd.drainTransferEnvelopes(ctx, answerChan, "192.0.2.1:53", false, func() { close(answerChan) })
+		_, err := zd.drainTransferEnvelopes(ctx, answerChan, "192.0.2.1:53", false, func() { close(answerChan) }, 0)
 		done <- err
 	}()
 
@@ -96,7 +96,7 @@ func TestDrainStopsWhenCancelledMidStream(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := zd.drainTransferEnvelopes(ctx, answerChan, "192.0.2.1:53", false, func() { close(aborted) })
+		_, err := zd.drainTransferEnvelopes(ctx, answerChan, "192.0.2.1:53", false, func() { close(aborted) }, 0)
 		done <- err
 	}()
 
@@ -121,7 +121,7 @@ func TestDrainCompletesNormally(t *testing.T) {
 	answerChan <- &dns.Envelope{RR: []dns.RR{soa, txt}}
 	close(answerChan)
 
-	count, err := zd.drainTransferEnvelopes(context.Background(), answerChan, "192.0.2.1:53", false, nil)
+	count, err := zd.drainTransferEnvelopes(context.Background(), answerChan, "192.0.2.1:53", false, nil, 0)
 	if err != nil {
 		t.Fatalf("normal drain returned an error: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestDrainPropagatesEnvelopeError(t *testing.T) {
 	answerChan <- &dns.Envelope{Error: errors.New("bad TSIG")}
 	close(answerChan)
 
-	_, err := zd.drainTransferEnvelopes(context.Background(), answerChan, "192.0.2.1:53", false, nil)
+	_, err := zd.drainTransferEnvelopes(context.Background(), answerChan, "192.0.2.1:53", false, nil, 0)
 	if err == nil {
 		t.Fatal("an envelope error must surface")
 	}
@@ -180,7 +180,7 @@ func TestDrainReleasesReaderOnCancellation(t *testing.T) {
 	cancel()
 
 	_, err := zd.drainTransferEnvelopes(ctx, answerChan, "192.0.2.1:53", false,
-		func() { close(connClosed) })
+		func() { close(connClosed) }, 0)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("drain returned %v, want a wrapped context.Canceled", err)
 	}

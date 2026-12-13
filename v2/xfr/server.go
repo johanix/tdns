@@ -566,7 +566,7 @@ func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapsh
 		}
 		lg.Warn("xfr: IXFR failed; asking for the whole zone", "zone", z.ZoneName, "upstream", up.Addr, "err", err)
 	}
-	serial, err := scratch.AxfrIn(ctx, up, in)
+	serial, _, err := scratch.AxfrIn(ctx, up, in)
 	if err == nil {
 		err = stepsBack(have, serial)
 	}
