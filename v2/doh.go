@@ -272,18 +272,41 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 		// Use bounded shutdown context to avoid hanging forever
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		for _, s := range servers {
-			if err := s.Shutdown(shutdownCtx); err != nil {
-				lgDns.Error("DnsDoHEngine: error during shutdown", "addr", s.Addr, "err", err)
-			}
-		}
-		for _, s := range h3Servers {
-			if err := s.shutdown(shutdownCtx); err != nil {
-				lgDns.Error("DnsDoHEngine: error during HTTP/3 shutdown", "addr", s.Addr, "err", err)
-			}
-		}
+		shutdownDoH(shutdownCtx, servers, h3Servers)
 	}()
 	return bound, boundH3, nil
+}
+
+// shutdownDoH stops the DoH listeners, all under the one deadline in ctx.
+// No listener admits a request while another drains: every HTTP/3 listener
+// stops accepting first, and then all of them drain together, each TCP
+// listener's Shutdown closing its listener as it starts. One after another,
+// a listener not yet reached would go on accepting requests while the ones
+// before it drained, and then have its new requests cut off at the deadline.
+func shutdownDoH(ctx context.Context, servers []*http.Server, h3Servers []*dohH3Server) {
+	for _, s := range h3Servers {
+		_ = s.stopAccepting()
+	}
+	var wg sync.WaitGroup
+	for _, s := range servers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Shutdown(ctx); err != nil {
+				lgDns.Error("DnsDoHEngine: error during shutdown", "addr", s.Addr, "err", err)
+			}
+		}()
+	}
+	for _, s := range h3Servers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.shutdown(ctx); err != nil {
+				lgDns.Error("DnsDoHEngine: error during HTTP/3 shutdown", "addr", s.Addr, "err", err)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // dohAltSvcMaxAge is how long a client may remember that HTTP/3 is offered,
@@ -319,8 +342,11 @@ type dohH3Server struct {
 	ln   *quic.EarlyListener
 	pc   net.PacketConn
 
-	ctx  context.Context // cancelled by shutdown: nothing new is accepted
+	ctx  context.Context // cancelled by stopAccepting: nothing new is accepted
 	stop context.CancelFunc
+
+	stopOnce sync.Once
+	stopErr  error // closing ln, by stopAccepting
 
 	mu    sync.Mutex
 	live  map[*quic.Conn]struct{} // the connections being served
@@ -478,14 +504,26 @@ func (s *dohH3Server) serveRequest(raw *http3.RawServerConn, str *quic.Stream) {
 	raw.HandleRequestStream(str)
 }
 
+// stopAccepting ends s's admission: no new connection, and no new request
+// on the connections it has. The requests being handled go on; shutdown
+// waits for them. shutdown begins with it, and shutdownDoH calls it first
+// for every HTTP/3 listener, so that none admits a request while the TCP
+// listeners drain.
+func (s *dohH3Server) stopAccepting() error {
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.stop()
+		s.mu.Unlock()
+		s.stopErr = s.ln.Close()
+	})
+	return s.stopErr
+}
+
 // shutdown stops s: no new connection or request is accepted, the requests
 // being handled get until ctx is done to finish, and then every connection
 // is closed, and the socket.
 func (s *dohH3Server) shutdown(ctx context.Context) error {
-	s.mu.Lock()
-	s.stop()
-	s.mu.Unlock()
-	err := s.ln.Close()
+	err := s.stopAccepting()
 	done := make(chan struct{})
 	go func() {
 		s.reqs.Wait()

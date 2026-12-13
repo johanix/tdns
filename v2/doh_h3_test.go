@@ -4,8 +4,8 @@
  * HTTP/3 on the DoH listeners (the DoH design of 2026-12-09, section 6),
  * per port (listeners.ports.doh-h3): served on UDP at the same port as
  * HTTP/2, announced by Alt-Svc, listed in the DDR record and in tdns-auth's
- * signal, and refused at a port that is no DoH port or where its socket
- * would clash with another listener's.
+ * signal, and refused at port 0, at a port that is no DoH port, or where its
+ * socket would clash with another listener's.
  */
 
 package tdns
@@ -13,12 +13,15 @@ package tdns
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -176,6 +179,12 @@ func TestDoHH3PortClash(t *testing.T) {
 	if err := validateDoHH3(c, AppTypeAuth); err == nil {
 		t.Error("h3 on 853 beside DoQ's default 853 was not refused")
 	}
+	// Port 0 is refused though DoH lists it too: TCP and UDP would each be
+	// given a free port of their own.
+	c.Ports = ListenerPortsConf{DoH: []uint16{0}, DoHH3: []uint16{0}}
+	if err := validateDoHH3(c, AppTypeAuth); err == nil || !strings.Contains(err.Error(), "port 0") {
+		t.Errorf("h3 on port 0: %v", err)
+	}
 }
 
 // Do53 takes a UDP socket at an address's port only where the daemon serves
@@ -201,6 +210,21 @@ func TestDoHH3Do53Clash(t *testing.T) {
 		if err := validateDoHH3(l, AppTypeImr); err == nil || !strings.Contains(err.Error(), "Do53") {
 			t.Errorf("Do53 at %s: %v", a, err)
 		}
+	}
+	// A service name is the port it resolves to, as Do53's bind resolves it.
+	if p, err := net.LookupPort("udp", "domain"); err != nil || p != 53 {
+		t.Logf("no udp service \"domain\" at 53 here (%d, %v): service name case skipped", p, err)
+	} else {
+		named := ListenersConf{Addresses: []string{"127.0.0.1:domain"}, Transports: []string{"do53", "doh"},
+			Ports: ListenerPortsConf{DoH: []uint16{53}, DoHH3: []uint16{53}}}
+		if err := validateDoHH3(named, AppTypeAuth); err == nil || !strings.Contains(err.Error(), "Do53") {
+			t.Errorf("Do53 at 127.0.0.1:domain, h3 on 53: %v", err)
+		}
+	}
+	// An address whose port does not resolve binds nothing to clash with.
+	l.Addresses = []string{"127.0.0.1:no-such-service-here"}
+	if err := validateDoHH3(l, AppTypeImr); err != nil {
+		t.Errorf("Do53 at an unresolvable port: %v", err)
 	}
 }
 
@@ -263,5 +287,105 @@ func TestDoHH3PortsOnlyThoseListed(t *testing.T) {
 	}
 	if !conf.Listeners.dohH3On(443) || conf.Listeners.dohH3On(8443) {
 		t.Error("dohH3On does not follow listeners.ports.doh-h3")
+	}
+	conf.Listeners.Ports = ListenerPortsConf{DoH: []uint16{0}, DoHH3: []uint16{0}}
+	if got := dohH3Ports(conf, []string{"0"}); len(got) != 0 {
+		t.Errorf("h3 ports %v on port 0, want none", got)
+	}
+}
+
+// At shutdown no DoH listener admits a request while another drains: with a
+// request in flight on a TCP listener, an HTTP/3 listener beside it takes no
+// new connection once the TCP listener has stopped accepting, and the TCP
+// request still finishes. Shut down one after another, the HTTP/3 listener
+// would serve until the TCP one had drained, and then cut off what it took.
+func TestDoHShutdownStopsHTTP3BeforeTCPDrains(t *testing.T) {
+	cert, pool := newUpstreamTestCert(t)
+	clientTLS := &tls.Config{RootCAs: pool, ServerName: "dns.test.example"}
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		_, _ = io.WriteString(w, "tcp")
+	})}
+	go func() { _ = srv.Serve(ln) }()
+
+	s3, ok := serveDoHH3(context.Background(), &Config{}, "127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "h3")
+	}), cert)
+	if !ok {
+		t.Fatal("HTTP/3 listener did not start")
+	}
+	h3URL := "https://" + s3.pc.LocalAddr().String() + "/"
+	h3Get := func() error {
+		tr := &http3.Transport{TLSClientConfig: clientTLS}
+		defer tr.Close()
+		resp, err := (&http.Client{Timeout: time.Second, Transport: tr}).Get(h3URL)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		return nil
+	}
+	if err := h3Get(); err != nil {
+		t.Fatalf("HTTP/3 before shutdown: %v", err)
+	}
+
+	tcpDone := make(chan error, 1)
+	go func() {
+		resp, err := (&http.Client{Timeout: 10 * time.Second}).Get("http://" + ln.Addr().String() + "/")
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if string(body) != "tcp" {
+				err = fmt.Errorf("body %q", body)
+			}
+		}
+		tcpDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the TCP request never reached its handler")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	shut := make(chan struct{})
+	go func() {
+		shutdownDoH(ctx, []*http.Server{srv}, []*dohH3Server{s3})
+		close(shut)
+	}()
+	// The TCP listener stops accepting as its drain begins.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		c, err := net.DialTimeout("tcp", ln.Addr().String(), 200*time.Millisecond)
+		if err != nil {
+			break
+		}
+		c.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("the TCP listener still accepts 5s into shutdown")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := h3Get(); err == nil {
+		t.Error("HTTP/3 took a request while the TCP listener drained")
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	if err := <-tcpDone; err != nil {
+		t.Errorf("the TCP request in flight at shutdown: %v", err)
+	}
+	select {
+	case <-shut:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdownDoH did not return once the TCP request was done")
 	}
 }
