@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"runtime"
 	"strings"
@@ -91,6 +92,8 @@ func TestOverCap(t *testing.T) {
 		{5, 3, true},          // a 4th record, or the closing SOA of a zone of 4
 		{2, 1, false},         // a zone that is its SOA alone
 		{3, 1, true},
+		{4, math.MaxInt, false}, // limit+1 would wrap and refuse it
+		{math.MaxInt, math.MaxInt, false},
 	} {
 		if got := overCap(c.n, c.limit); got != c.over {
 			t.Errorf("overCap(%d, %d) = %v, want %v", c.n, c.limit, got, c.over)

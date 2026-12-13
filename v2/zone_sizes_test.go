@@ -22,7 +22,6 @@ import (
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 	"github.com/mitchellh/mapstructure"
-	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
 )
 
@@ -106,14 +105,22 @@ func scriptZone(t *testing.T, serial uint32, extra int) []dns.RR {
 }
 
 // scriptedPrimary answers from a script rather than a zone: the SOA probe
-// with serial, an AXFR with axfr, an IXFR with ixfr, or with axfr when ixfr is
-// nil (a whole zone in answer, as RFC 1995 allows). It counts the transfers it
-// is asked for, which a test of a transfer that must NOT happen needs.
+// with serial (or REFUSED, with refuseSOA), an AXFR with axfr, an IXFR with
+// ixfr, or with axfr when ixfr is nil (a whole zone in answer, as RFC 1995
+// allows). It counts the transfers it is asked for, which a test of a
+// transfer that must NOT happen needs.
 type scriptedPrimary struct {
 	mu           sync.Mutex
 	serial       uint32
 	axfr, ixfr   []dns.RR
+	refuseSOA    bool
 	axfrs, ixfrs atomic.Int32
+}
+
+func (p *scriptedPrimary) setRefuseSOA(refuse bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.refuseSOA = refuse
 }
 
 func (p *scriptedPrimary) set(serial uint32, axfr, ixfr []dns.RR) {
@@ -130,7 +137,7 @@ func startScriptedPrimary(t *testing.T, p *scriptedPrimary) string {
 	mux := dns.NewServeMux()
 	mux.HandleFunc("example.", func(w dns.ResponseWriter, r *dns.Msg) {
 		p.mu.Lock()
-		serial, axfr, ixfr := p.serial, p.axfr, p.ixfr
+		serial, axfr, ixfr, refuseSOA := p.serial, p.axfr, p.ixfr, p.refuseSOA
 		p.mu.Unlock()
 		if len(r.Question) == 1 && (r.Question[0].Qtype == dns.TypeAXFR || r.Question[0].Qtype == dns.TypeIXFR) {
 			body := axfr
@@ -155,6 +162,11 @@ func startScriptedPrimary(t *testing.T, p *scriptedPrimary) string {
 			return
 		}
 		m := new(dns.Msg)
+		if refuseSOA {
+			m.SetRcode(r, dns.RcodeRefused)
+			_ = w.WriteMsg(m)
+			return
+		}
 		m.SetReply(r)
 		m.Authoritative = true
 		m.Answer = append(m.Answer, ixSOA(t, serial))
@@ -237,6 +249,57 @@ func TestRecordCountPlus(t *testing.T) {
 
 // A zone file is counted as it is parsed, and a zone installed from it starts
 // with that count.
+// A journalled delete of the last record of an RRset the transfer signed
+// takes the RRset's signatures with it (applyIxfrRemove drops the RRset
+// whole), and the overlay's count loses them too. A delete that leaves the
+// RRset standing leaves its signatures.
+func TestJournalOverlayCountsTheSignaturesItRemoves(t *testing.T) {
+	cds1, cds2 := ovCDS(t, 1), ovCDS(t, 2)
+	sig := mustRR(t, "example. 3600 IN RRSIG CDS 15 1 3600 20270101000000 20261201000000 12345 example. dGVzdA==")
+	count := func(data *core.NameMap[OwnerData]) int64 {
+		var n int64
+		for _, od := range data.Items() {
+			for _, rrtype := range od.RRtypes.Keys() {
+				rs := od.RRtypes.GetOnlyRRSet(rrtype)
+				n += int64(len(rs.RRs) + len(rs.RRSIGs))
+			}
+			n += int64(len(od.NSEC.RRs) + len(od.NSEC.RRSIGs))
+		}
+		return n
+	}
+	for _, c := range []struct {
+		name  string
+		data  []dns.RR
+		delta int64
+	}{
+		{"the last CDS", []dns.RR{cds1, sig}, -2},
+		{"one CDS of two", []dns.RR{cds1, cds2, sig}, -1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			zd := &ZoneData{ZoneName: ovZone, KeyDB: newTestKeyDB(t)}
+			if err := zd.KeyDB.PersistZoneDelta(ovZone, 1, 2, []core.RRset{{RRs: []dns.RR{cds1}}}, nil); err != nil {
+				t.Fatalf("PersistZoneDelta: %v", err)
+			}
+			incoming := &ZoneData{ZoneName: ovZone, Data: core.NewNameMap[OwnerData]()}
+			for _, rr := range c.data {
+				if err := applyIxfrAdd(incoming.Data, rr); err != nil {
+					t.Fatalf("building the transferred zone: %v", err)
+				}
+			}
+			before := count(incoming.Data)
+			zd.mu.Lock()
+			ov := zd.applyJournalOverlayLocked(incoming)
+			zd.mu.Unlock()
+			if got := ov.recordDelta(); got != c.delta {
+				t.Errorf("overlay delta %d, want %d", got, c.delta)
+			}
+			if moved := count(incoming.Data) - before; moved != ov.recordDelta() {
+				t.Errorf("the overlay moved the zone by %d records but counted %d", moved, ov.recordDelta())
+			}
+		})
+	}
+}
+
 func TestRecordCountFromZoneFile(t *testing.T) {
 	zd := &ZoneData{ZoneName: "example.", ZoneStore: MapZone, ZoneType: Primary, Logger: discardLogger()}
 	if _, _, err := zd.ReadZoneData(ixApplyZone, true); err != nil {
@@ -623,6 +686,16 @@ func TestTransferCapHoldsTheRefusedSerial(t *testing.T) {
 		t.Errorf("RefreshError %q does not say what the zone waits for", refreshErr)
 	}
 
+	// The primary REFUSES the probe: no usable SOA, so no newer serial and
+	// no transfer, and the zone is still held, not refreshed.
+	p.setRefuseSOA(true)
+	_, err = zd.Refresh(context.Background(), false, false, false, &Config{})
+	var held *transferCapHeldError
+	if !errors.As(err, &held) || p.transfers() != 1 {
+		t.Fatalf("refresh with the probe refused: err %v after %d transfers, want it held", err, p.transfers())
+	}
+	p.setRefuseSOA(false)
+
 	// The primary moves on: transferred, and refused again.
 	p.set(21, scriptZone(t, 21, 50), nil)
 	if _, err := zd.Refresh(context.Background(), false, false, false, &Config{}); !errors.As(err, &capErr) || p.transfers() != 2 {
@@ -712,6 +785,38 @@ func TestTransferCapHoldRules(t *testing.T) {
 	}
 }
 
+// A cap refusal after an upstream that failed some other way is kind cap,
+// with both upstreams still listed; upstreams that failed differently, with
+// no cap among them, are still mixed.
+func TestTransferCapKindAfterAnotherFailure(t *testing.T) {
+	kindOf := func(err error) any {
+		attrs := refreshFailureAttrs("example.", err, 1, time.Now())
+		for i := 0; i+1 < len(attrs); i += 2 {
+			if attrs[i] == "kind" {
+				return attrs[i+1]
+			}
+		}
+		return nil
+	}
+	timedOut := upstreamFailure{addr: "192.0.2.1:53", err: context.DeadlineExceeded, kind: "timeout"}
+	refused := upstreamFailure{addr: "192.0.2.2:53", err: errors.New("REFUSED"), kind: "refused"}
+	capErr := &transferCapError{Zone: "example.", Upstream: "192.0.2.3:53", Serial: 20, Records: 7, Max: 6}
+	capped := newUpstreamFailure("192.0.2.3:53", capErr)
+
+	uf := &upstreamsFailedError{stage: refreshStageTransfer, failures: []upstreamFailure{timedOut, capped}, err: capErr}
+	if k := kindOf(uf); k != refreshKindCap {
+		t.Errorf("a timeout, then the cap: kind %v, want %q", k, refreshKindCap)
+	}
+	if got := uf.upstreams(); got != "192.0.2.1:53=timeout,192.0.2.3:53=cap" {
+		t.Errorf("upstreams %q, want both, each with its own kind", got)
+	}
+	mixed := &upstreamsFailedError{stage: refreshStageTransfer, failures: []upstreamFailure{timedOut, refused},
+		err: refused.err}
+	if k := kindOf(mixed); k != refreshKindMixed {
+		t.Errorf("a timeout and a refusal: kind %v, want %q", k, refreshKindMixed)
+	}
+}
+
 // ------------------------------------------------------------ the config
 
 // service.maxtransferrecords is a key the decoder knows, a reload that takes
@@ -741,9 +846,8 @@ func TestMaxTransferRecordsConfig(t *testing.T) {
 		t.Errorf("after the key is removed: %d, want 0", conf.Service.MaxTransferRecords)
 	}
 
-	viper.Set("service.maxtransferrecords", 250000)
-	t.Cleanup(func() { viper.Set("service.maxtransferrecords", 0) })
-	if rc := (&Config{}).buildRuntimeConfig(); rc.MaxTransferRecords != 250000 {
+	conf.Service.MaxTransferRecords = 250000
+	if rc := conf.buildRuntimeConfig(); rc.MaxTransferRecords != 250000 {
 		t.Errorf("runtime config carries %d, want 250000", rc.MaxTransferRecords)
 	}
 	prev := ConfLive()
@@ -753,6 +857,35 @@ func TestMaxTransferRecordsConfig(t *testing.T) {
 		if got := maxTransferRecords(); got != c.want {
 			t.Errorf("maxtransferrecords %d: cap %d, want %d", c.set, got, c.want)
 		}
+	}
+}
+
+// A full reload that decodes a new cap and is then refused leaves the
+// running one in conf.Service, and the next publish of the runtime config (a
+// single-zone reload publishes one) keeps it. The snapshot used to be built
+// from viper, which a reload loads before checks that can still refuse it,
+// and which nothing puts back: a refused cap of 0 went into force at the next
+// single-zone reload.
+func TestARefusedReloadKeepsTheTransferCap(t *testing.T) {
+	keepLiveConfig(t)
+	conf := &Config{}
+	conf.Internal.KeyDB = newTestKeyDB(t)
+	conf.Service.MaxTransferRecords = 1000
+	conf.publishRuntimeConfig()
+	// The cap is decoded; the debug address is then refused (it must be
+	// loopback), after the decode.
+	conf.Internal.CfgFile = writeCfg(t, "service:\n   maxtransferrecords: 0\n"+
+		"listeners:\n   imr-debug-address: \"192.0.2.1:5353\"\n")
+
+	if _, err := conf.ReloadConfig(); err == nil || !strings.Contains(err.Error(), "imr-debug-address") {
+		t.Fatalf("the reload was not refused for its debug address: %v", err)
+	}
+	if conf.Service.MaxTransferRecords != 1000 {
+		t.Errorf("the refused reload left service.maxtransferrecords %d", conf.Service.MaxTransferRecords)
+	}
+	conf.publishRuntimeConfig()
+	if got := maxTransferRecords(); got != 1000 {
+		t.Errorf("after a refused reload and a later publish the cap is %d, want 1000", got)
 	}
 }
 

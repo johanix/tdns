@@ -29,9 +29,10 @@ import (
 // the closing SOA, and that cannot be told from the opening one until the
 // stream ends; so a stream is over only once even the last record so far, were
 // it the closing SOA, leaves more than limit. A zone of exactly limit records
-// is let through. A limit of 0, or less, is no cap.
+// is let through. A limit of 0, or less, is no cap. n-1, not limit+1: a cap of
+// MaxInt would wrap, and refuse every transfer at its first record.
 func overCap(n, limit int) bool {
-	return limit > 0 && n > limit+1
+	return limit > 0 && n-1 > limit
 }
 
 // CapError is a transfer refused because of a record cap: stopped while it

@@ -126,7 +126,7 @@ func formatZoneSizes(rep tdns.ZoneSizesReport, filtered bool) string {
 	for _, z := range rep.Zones {
 		if z.Refused != nil {
 			refused = append(refused, z)
-			if z.Refused.Waiting {
+			if capHolds(z.Refused, rep.MaxTransferRecords) {
 				waiting++
 			}
 		}
@@ -162,7 +162,8 @@ func formatZoneSizes(rep tdns.ZoneSizesReport, filtered bool) string {
 
 	// The refusals: the zones still waiting first, then by name.
 	sort.SliceStable(refused, func(i, j int) bool {
-		wi, wj := refused[i].Refused.Waiting, refused[j].Refused.Waiting
+		wi := capHolds(refused[i].Refused, rep.MaxTransferRecords)
+		wj := capHolds(refused[j].Refused, rep.MaxTransferRecords)
 		if wi != wj {
 			return wi
 		}
@@ -170,7 +171,7 @@ func formatZoneSizes(rep tdns.ZoneSizesReport, filtered bool) string {
 	})
 	for _, z := range refused {
 		b.WriteString("\n")
-		writeZoneRefusal(&b, z)
+		writeZoneRefusal(&b, z, rep.MaxTransferRecords)
 	}
 
 	b.WriteString("\n")
@@ -178,14 +179,29 @@ func formatZoneSizes(rep tdns.ZoneSizesReport, filtered bool) string {
 	return b.String()
 }
 
-// writeZoneRefusal renders the last transfer of z that the cap refused.
-func writeZoneRefusal(b *strings.Builder, z tdns.ZoneSizeRecord) {
+// capHolds reports whether the refusal r still holds its zone under the cap
+// now in force, as the server's transferCapHold decides: it waits, and the
+// cap has been neither turned off nor raised above the one that refused it.
+func capHolds(r *tdns.TransferCapRefusal, capNow int) bool {
+	return r.Waiting && capNow > 0 && capNow <= r.Max
+}
+
+// writeZoneRefusal renders the last transfer of z that the cap refused, and
+// whether it still holds the zone under capNow, the cap now in force.
+func writeZoneRefusal(b *strings.Builder, z tdns.ZoneSizeRecord, capNow int) {
 	const lead, indent = "  ", "    "
 	r := z.Refused
 	b.WriteString(z.Zone + "\n")
-	state := "no longer waiting: a transfer has completed since"
-	if r.Waiting {
+	var state string
+	switch {
+	case !r.Waiting:
+		state = "no longer waiting: a transfer has completed since"
+	case capHolds(r, capNow):
 		state = "waiting for a newer serial"
+	case capNow <= 0:
+		state = "no longer held: the cap has been turned off since"
+	default:
+		state = "no longer held: the cap has been raised since"
 	}
 	phrases := [][]string{
 		{"refused", fmt.Sprintf("serial %d", r.Serial), "from " + r.Upstream,
