@@ -149,23 +149,33 @@ func (c *h3FirstClient) ExchangeContextWithResult(ctx context.Context, msg *dns.
 	r, rtt, xres, err := core.ExchangeCtxWithResult(ctx3, c.h3, msg, server, debug)
 	cancel()
 	if err == nil {
-		// The answer is counted by tryServer, with its query's class
-		// (xres.HTTP3). A reply to some other question is no answer:
-		// tryServer books it as h3's failure (replyMatchesQuery), so it
-		// must not clear h3's backoff here first, or consecutive bad
-		// replies would never back off further than the first.
-		if r != nil && replyMatchesQuery(r, msg) == nil {
-			c.server.RecordEndpointAddrSuccess(c.addr, c.port, core.TransportDoH3)
+		var qerr error
+		if r != nil {
+			qerr = replyMatchesQuery(r, msg)
 		}
-		return r, rtt, xres, nil
-	}
-	// The query was given up, not h3: nothing to book against it. The
-	// caller's deadline is read from the clock too (ctxEnded), as
-	// core.DNSClient's exchange reads it: an exchange can end at the
-	// deadline before ctx's timer has marked it done. ctx is the caller's
-	// and not ctx3: h3 running out of its own half of the budget, while
-	// the query goes on, is h3's failure.
-	if ctxEnded(ctx, time.Now()) {
+		// The answer is counted by tryServer, with its query's class
+		// (xres.HTTP3). A reply to some other question is no answer, and
+		// must not clear h3's backoff, or consecutive bad replies would
+		// never back off further than the first. Where h2 is offered too
+		// it is an h3 failure like any other, and h2 is tried after it
+		// (below). Over h3 alone it goes back to tryServer, which discards
+		// it and books it against h3 (replyMatchesQuery, xres.HTTP3): the
+		// host answered, and the family tracker counts it as reached.
+		if qerr == nil || c.h2 == nil {
+			if r != nil && qerr == nil {
+				c.server.RecordEndpointAddrSuccess(c.addr, c.port, core.TransportDoH3)
+			}
+			return r, rtt, xres, nil
+		}
+		// h3's failure whatever the caller's deadline: the reply came.
+		err = qerr
+	} else if ctxEnded(ctx, time.Now()) {
+		// The query was given up, not h3: nothing to book against it. The
+		// caller's deadline is read from the clock too (ctxEnded), as
+		// core.DNSClient's exchange reads it: an exchange can end at the
+		// deadline before ctx's timer has marked it done. ctx is the
+		// caller's and not ctx3: h3 running out of its own half of the
+		// budget, while the query goes on, is h3's failure.
 		return r, rtt, xres, err
 	}
 	c.server.RecordEndpointAddrFailure(c.addr, c.port, core.TransportDoH3, err)

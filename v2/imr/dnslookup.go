@@ -3062,7 +3062,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			ep.server.IncrementFailedCounter(xres.WireTransport)
 			if xres.HTTP3 {
 				// And an h3 failure, as h3FirstClient counts the h3
-				// attempts that fail outright: h3's own counters.
+				// attempts that fail outright: h3's own counters. Such a
+				// reply comes here over h3 alone; where h2 is offered too,
+				// h3FirstClient books it and asks h2.
 				ep.server.IncrementH3Failed()
 			}
 			return nil, rtt, eff, ep, qerr

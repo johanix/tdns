@@ -501,6 +501,33 @@ func TestH3WrongReplyKeepsTheBackoff(t *testing.T) {
 	}
 }
 
+// An h3 reply to some other question, where h2 is offered too, is h3's
+// failure like any other: booked against h3, counted in H3Failed, and h2
+// answers in the same exchange.
+func TestH3WrongReplyFallsBackToH2(t *testing.T) {
+	server := cache.NewAuthServer("ns.example.")
+	bad := core.NewFakeDNSClient(core.TransportDoH)
+	bad.Set("example.", h3Addr, core.FakeResponse{Msg: wrongReply(h3Query())})
+	fc := &h3FirstClient{h3: bad, h2: fakeDoH(false), server: server, addr: h3Addr}
+	q := h3Query()
+	r, _, _, err := fc.ExchangeContextWithResult(context.Background(), q, h3Addr, false)
+	if err != nil || r == nil {
+		t.Fatalf("h2 did not answer after a wrong h3 reply: %v, %v", r, err)
+	}
+	if qerr := replyMatchesQuery(r, q); qerr != nil {
+		t.Errorf("the reply does not answer the query: %v", qerr)
+	}
+	if server.IsEndpointAddrAvailable(h3Addr, 0, core.TransportDoH3) {
+		t.Error("the wrong h3 reply was not booked against h3")
+	}
+	if !server.IsEndpointAddrAvailable(h3Addr, 0, core.TransportDoH) {
+		t.Error("the wrong h3 reply was booked against h2")
+	}
+	if n := server.SnapshotTransportStats().H3Failed; n != 1 {
+		t.Errorf("h3 failed %d, want 1", n)
+	}
+}
+
 // pastDeadline is a context whose deadline has passed and whose timer has
 // not yet marked it done: Err is still nil.
 type pastDeadline struct{ context.Context }

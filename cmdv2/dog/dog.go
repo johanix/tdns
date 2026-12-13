@@ -1247,10 +1247,21 @@ func showServerPin(options map[string]string) {
 	fmt.Printf(";; subject: %s\n", leaf.Subject)
 	fmt.Printf(";; SPKI pin (for pins: / +pin=): %s\n", tdns.SPKISHA256(leaf))
 	if portNum, perr := strconv.ParseUint(port, 10, 16); perr == nil {
-		if tlsa, terr := tdns.NewTlsaRR(dns.Fqdn(server), uint16(portNum), leaf); terr == nil {
+		if tlsa, terr := showpinTLSA(options, server, uint16(portNum), leaf); terr == nil {
 			fmt.Printf(";; TLSA:    %s\n", tlsa.String())
 		}
 	}
+}
+
+// showpinTLSA is the TLSA 3-1-1 record for leaf at the service +showpin
+// reached: under _udp where it went over QUIC (pinDial), as a DoQ client
+// looks up _853._udp.<server>, and under _tcp otherwise.
+func showpinTLSA(options map[string]string, server string, port uint16, leaf *x509.Certificate) (*dns.TLSA, error) {
+	proto := "tcp"
+	if overQUIC, _ := pinDial(options); overQUIC {
+		proto = "udp"
+	}
+	return tdns.NewTlsaRRProto(dns.Fqdn(server), port, proto, leaf)
 }
 
 // pinDial is how +showpin reaches the server: over QUIC or TCP, and with

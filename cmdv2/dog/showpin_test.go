@@ -62,6 +62,40 @@ func TestPinDial(t *testing.T) {
 	}
 }
 
+// The TLSA record +showpin prints is owned by the service it reached: _udp
+// over QUIC, where a DoQ client looks for _853._udp.<server>, and _tcp
+// otherwise. The pin itself does not change with the owner.
+func TestShowpinTLSAOwner(t *testing.T) {
+	leaf, err := x509.ParseCertificate(showpinTestCert(t).Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data string
+	for _, c := range []struct {
+		transport, h3 string
+		port          uint16
+		owner         string
+	}{
+		{"DoT", "", 853, "_853._tcp.ns.example."},
+		{"DoQ", "", 853, "_853._udp.ns.example."},
+		{"DoH", "", 443, "_443._tcp.ns.example."},
+		{"DoH", "true", 443, "_443._udp.ns.example."},
+	} {
+		rr, err := showpinTLSA(map[string]string{"transport": c.transport, "h3": c.h3}, "ns.example", c.port, leaf)
+		if err != nil {
+			t.Fatalf("%s h3=%q: %v", c.transport, c.h3, err)
+		}
+		if rr.Hdr.Name != c.owner {
+			t.Errorf("%s h3=%q: owner %s, want %s", c.transport, c.h3, rr.Hdr.Name, c.owner)
+		}
+		if data == "" {
+			data = rr.Certificate
+		} else if rr.Certificate != data {
+			t.Errorf("%s h3=%q: association data %s, want %s", c.transport, c.h3, rr.Certificate, data)
+		}
+	}
+}
+
 // +h3 +showpin fetches the certificate of a DoH service on UDP alone, over
 // QUIC with ALPN h3, and +showpin on DoH over TCP gets past a listener that
 // offers h2 and http/1.1 only, as Go's does: offered dot, it refuses.
