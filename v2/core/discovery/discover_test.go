@@ -1167,3 +1167,71 @@ func TestDiscoverList(t *testing.T) {
 		t.Errorf("resolver in List mode: %+v, summary %q", d, d.Summary())
 	}
 }
+
+// A list of a signal that leaves udp alone still says what it listed.
+func TestDiscoverListUDPOnly(t *testing.T) {
+	a := "_dns.authoritative.arpa."
+	f := &fakeServer{
+		rcodes:  map[string]int{"_dns.resolver.arpa.": dns.RcodeRefused},
+		answers: map[string][]string{a: {a + ` 60 IN SVCB 1 . oots="udp:100"`}},
+	}
+	cfg := f.target(t)
+	cfg.List = true
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if !d.UDPOnly || d.Summary() != "listed: 1 endpoint" {
+		t.Errorf("udp only %v, summary %q, want \"listed: 1 endpoint\"",
+			d.UDPOnly, d.Summary())
+	}
+	cfg.List = false
+	if d = mustDiscover(t, "127.0.0.1", cfg); d.Summary() != "signal: udp only" {
+		t.Errorf("summary %q outside List mode, want \"signal: udp only\"",
+			d.Summary())
+	}
+}
+
+// A list looks nothing up: an endpoint named by a target the answer gave no
+// address for is not listed, and its record is.
+func TestDiscoverListLooksNothingUp(t *testing.T) {
+	r := "_dns.resolver.arpa."
+	f := &fakeServer{ra: true, answers: map[string][]string{r: {
+		r + ` 300 IN SVCB 1 res.example.test. alpn="dot"`,
+		r + ` 300 IN SVCB 2 res.example.test. alpn="h2" ipv4hint=127.0.0.1 dohpath="/dns-query{?dns}"`}}}
+	cfg := f.target(t)
+	cfg.List = true
+	cfg.LookupIP = func(_ context.Context, name string) ([]net.IP, error) {
+		t.Errorf("looked up %s in List mode", name)
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	}
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	if got := epsString(d); strings.Contains(got, "dot@") || !strings.Contains(got, "doh@127.0.0.1") {
+		t.Errorf("endpoints %s, want doh only", got)
+	}
+	if strings.Join(d.Ignored, "|") != "dot: res.example.test not looked up" {
+		t.Errorf("ignored %q", d.Ignored)
+	}
+	if len(d.Records) != 2 {
+		t.Errorf("records %q, want the 2 of the answer", d.Records)
+	}
+}
+
+// The report makes the blanks between a record's fields one space and keeps
+// those inside a quoted value, and every escaped character.
+func TestReportKeepsQuotedBlanks(t *testing.T) {
+	d := &Result{Target: "127.0.0.1", Type: Auth, Why: "RA clear",
+		cfg: Config{List: true},
+		Records: []string{
+			"t.example.\t60\tIN\tTXT\t\"a  b\" \"c\\\"  d\"",
+			"a\\ b.example.\t60\tIN\tSVCB\t1 .  alpn=\"h2\"\t",
+		}}
+	lines := report(t, d)
+	want := []string{
+		`    t.example. 60 IN TXT "a  b" "c\"  d"`,
+		`    a\ b.example. 60 IN SVCB 1 . alpn="h2"`,
+	}
+	got := strings.Join(lines, "\n")
+	for _, w := range want {
+		if !strings.Contains(got, w+"\n") && !strings.HasSuffix(got, w) {
+			t.Errorf("report:\n%s\nwant the line %q", got, w)
+		}
+	}
+}

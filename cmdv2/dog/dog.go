@@ -63,16 +63,7 @@ dig's as possible; arguments are case-insensitive and may appear in any order.
   dog [-4 | -6] [@server] [name | -x addr] [type] [+option ...]
 
 @server takes @host, @host:port, @[ipv6], @[ipv6]:port, or a URL form that
-selects the transport directly: dns:// udp:// tcp:// tls://   +discover=udp|dot|doq|doh|h3
-                          the same, but send the query over that transport;
-                          doh is DoH over HTTP/2, h3 DoH over HTTP/3 (the
-                          endpoint must offer h3)
-  +discover=list          ask @server only, list what it says about itself
-                          and its records, and send no query: a resolver
-                          through _dns.resolver.arpa, an auth server by
-                          address through _dns.authoritative.arpa, by name
-                          through _dns.<name>; no PTR, no handshakes
-:// https://
+selects the transport directly: dns:// udp:// tcp:// tls:// dot:// https://
 doh:// quic:// doq://. udp:// is dns://, UDP with a TCP retry after truncation:
 the oots tokens udp and tcp name the two cleartext transports. Queries are
 always class IN.
@@ -344,11 +335,12 @@ See guide/app-dog.md for the long form.
 			os.Exit(1)
 		}
 		if discover {
-			if err := runDiscover(cmd.Context(), options, len(cleanArgs) > 0); err != nil {
+			// A query is a name or an -x address.
+			if err := runDiscover(cmd.Context(), options, len(queries) > 0); err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				os.Exit(1)
 			}
-			if len(cleanArgs) == 0 {
+			if len(queries) == 0 {
 				return
 			}
 		}

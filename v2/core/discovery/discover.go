@@ -78,9 +78,10 @@ type Config struct {
 	// NoNameHint ends the report of an auth server given as an address that
 	// has no PTR, such as "give --server-name"; "" adds nothing.
 	NoNameHint string
-	// List asks the target only: no PTR, no system resolver, and no verdict
-	// handshakes. The report then lists what the target said about itself,
-	// with the records of the answer used.
+	// List asks the target only: no PTR, no system resolver, no address
+	// lookup of a named endpoint, and no verdict handshakes. The report
+	// then lists what the target said about itself, with the records of
+	// the answer used.
 	List bool
 
 	// Prepare, when set, is called on each query discovery builds, before
@@ -742,10 +743,17 @@ func (d *run) use(ctx context.Context, got reply) {
 			!dns.IsSubDomain(authoritativeArpa, ep.target)
 		// The addresses of the family asked for: from the additional
 		// section, else from the hints, else, for a named target, looked
-		// up.
+		// up. A list asks the target only: it looks up nothing, and an
+		// endpoint the answer gave no address for is not listed (its
+		// record is).
 		ok := family(ep.extra)
 		if len(ok) == 0 {
 			ok = family(ep.hints)
+		}
+		if len(ok) == 0 && named && d.cfg.List {
+			res.Ignored = append(res.Ignored, ep.kind+": "+
+				strings.TrimSuffix(ep.target, ".")+" not looked up")
+			continue
 		}
 		if len(ok) == 0 && named {
 			ips, _ := d.cfg.lookupIP(ctx, ep.target)

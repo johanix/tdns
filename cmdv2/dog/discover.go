@@ -105,7 +105,7 @@ func runDiscover(ctx context.Context, options map[string]string, sendQuery bool)
 		List:       options["discover"] == discoverList,
 	}
 	if cfg.List && sendQuery {
-		return fmt.Errorf("+discover=list sends no query; leave out the name")
+		return fmt.Errorf("+discover=list sends no query; leave out the name and -x")
 	}
 	// +time= bounds each answer and each verdict handshake alike.
 	if n, err := strconv.Atoi(options["timeout"]); err == nil && n > 0 {
