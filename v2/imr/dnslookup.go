@@ -372,7 +372,8 @@ func (imr *Imr) selectServerTuples(ctx context.Context, qname string, qtype uint
 				// known is looked up from here, so that the default
 				// endpoint's backoff does not keep it from being found.
 				d, ok := imr.attemptKey(ctx, server, zone, addr, t, true)
-				if !ok || !d.server.IsEndpointAddrAvailable(d.addr, d.keyPort, t) {
+				if !ok || !d.server.IsEndpointAddrAvailable(d.addr, d.keyPort, t) ||
+					(t == core.TransportDoH && !dohUsable(d)) {
 					if imr.Debug {
 						imr.lgDns().Debug("prioritizeServers: skipping (addr,transport) due to server backoff",
 							"addr", addr, "dial", cache.JoinDialAddr(d.addr, d.keyPort), "transport", core.TransportToString[t], "ns", nsname)
@@ -2889,6 +2890,8 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			eerr = errEndpointSuspectFamily{server: server.Name, target: target, transport: eff}
 		case !usable:
 			eerr = errEndpointUnavailable{server: server.Name, target: target, transport: eff}
+		case eff == core.TransportDoH && !dohUsable(ep):
+			eerr = errDoHH3Unavailable
 		case !dnskeyBypass && sel.tried[passTuple{ep.server, ep.addr, ep.keyPort, eff}]:
 			eerr = errEndpointTried{server: server.Name, target: target, transport: eff}
 		}
@@ -2971,6 +2974,13 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	start := time.Now()
 	r, _, xres, err := core.ExchangeCtxWithResult(ctx, c, m, dial, imr.Debug)
 	rtt := time.Since(start)
+	// DoH with no HTTP version to go over sent nothing (failingClient): no
+	// result about the network, the address family or the endpoint, and a
+	// probe claim is given back as for an attempt not made.
+	if errors.Is(err, errDoHH3Unavailable) {
+		exchanged = false
+		return nil, rtt, eff, endpointDial{}, err
+	}
 	// A TC=1 truncation upgrade is a size-driven fact about this exchange (not a
 	// failure); record it regardless of the subsequent TCP outcome.
 	if xres.Truncated {
@@ -3013,7 +3023,10 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			"transport", core.TransportToString[eff],
 			"probe-in-backoff", probing,
 			"error", err)
-		if !probing {
+		// An attempt over h3 alone was booked against h3 by h3FirstClient:
+		// doh's backoff is h2's (dohH3Only). A failed h2 after a failed h3
+		// is h2's, and booked here.
+		if !probing && !dohH3Only(eff, ep) {
 			ep.server.RecordEndpointAddrFailure(ep.addr, ep.keyPort, eff, err)
 		}
 		// Stats: key failed on the ACTUAL wire transport (symmetric with used on
@@ -3039,7 +3052,13 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 				"transport", core.TransportToString[eff],
 				"error", qerr)
 			if !probing {
-				ep.server.RecordEndpointAddrFailure(ep.addr, ep.keyPort, eff, qerr)
+				// A reply that came over h3 is h3's to answer for, not
+				// h2's (dohH3Only).
+				bt := eff
+				if eff == core.TransportDoH && xres.HTTP3 {
+					bt = core.TransportDoH3
+				}
+				ep.server.RecordEndpointAddrFailure(ep.addr, ep.keyPort, bt, qerr)
 			}
 			ep.server.IncrementFailedCounter(xres.WireTransport)
 			return nil, rtt, eff, ep, qerr
@@ -3125,9 +3144,10 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 				zone.RecordZoneEndpointSuccess(ep.addr, ep.keyPort, eff)
 			}
 		}
-		ep.server.IncrementUsedCounter(xres.WireTransport, class)
 		if xres.HTTP3 {
-			ep.server.IncrementH3Used(class)
+			ep.server.IncrementUsedOverH3(class)
+		} else {
+			ep.server.IncrementUsedCounter(xres.WireTransport, class)
 		}
 		if ep.redirect {
 			server.IncrementRedirectedCounter(xres.WireTransport)

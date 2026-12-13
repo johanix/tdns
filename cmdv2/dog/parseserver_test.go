@@ -3,7 +3,11 @@
  */
 package main
 
-import "testing"
+import (
+	"testing"
+
+	core "github.com/johanix/tdns/v2/core"
+)
 
 // TestParseServerAddressForms pins down what @<server> means for every form
 // dig and kdig accept. The bare-IPv6 rows are #441: url.URL.Port() splits at
@@ -124,5 +128,33 @@ func TestH3Option(t *testing.T) {
 	}
 	if _, err := ProcessOptions(map[string]string{"transport": "DoT"}, "+H3", "+h3"); err == nil {
 		t.Error("+dot +h3 was accepted")
+	}
+	// In either order: +h3 then +doh is DoH over HTTP/3 too, and +h3 then
+	// another transport is refused.
+	opts, err = ProcessOptions(map[string]string{}, "+H3", "+h3")
+	if err == nil {
+		opts, err = ProcessOptions(opts, "+DOH", "+doh")
+	}
+	if err != nil || opts["transport"] != "DoH" || opts["h3"] != "true" {
+		t.Errorf("+h3 +doh: %v, %v", opts, err)
+	}
+	opts, _ = ProcessOptions(map[string]string{}, "+H3", "+h3")
+	if _, err := ProcessOptions(opts, "+DOT", "+dot"); err == nil {
+		t.Error("+h3 +dot was accepted")
+	}
+}
+
+// +sigchase's client takes +h3 as the query's does: a chase over DoH with
+// +h3 goes over HTTP/3.
+func TestChaserOptionsTakeH3(t *testing.T) {
+	for _, h3 := range []bool{false, true} {
+		options := map[string]string{"transport": "DoH"}
+		if h3 {
+			options["h3"] = "true"
+		}
+		c := core.NewDNSClient(core.TransportDoH, "443", nil, chaserOptions(options)...)
+		if c.HTTP3 != h3 {
+			t.Errorf("+h3 %v: the chaser's client speaks HTTP/3: %v", h3, c.HTTP3)
+		}
 	}
 }

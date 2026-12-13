@@ -402,14 +402,21 @@ func (imr *Imr) ProbeStubServers(ctx context.Context, zoneFilter string) ([]Stub
 					// port the server's signal assigned to this transport,
 					// or an address of the target it sent the transport
 					// to, once those are known, and DoH there names the
-					// service and goes to its dohpath (dohClientFor). It
-					// starts no lookup.
+					// service, goes to its dohpath (dohClientFor) and over
+					// the HTTP version a query would take, h3 first where
+					// the signal offers it (dohProbeClient), booking
+					// nothing. It starts no lookup.
 					dialAddr, dialErr := addr, ""
 					if ep, err := imr.resolveEndpoint(server, nil, addr, transport, false); err != nil {
 						dialErr = err.Error()
 					} else {
 						dialAddr = cache.JoinDialAddr(ep.addr, ep.port)
-						client = dohClientFor(client, ep)
+						if transport == core.TransportDoH {
+							client = imr.dohProbeClient(client, ep)
+							if fc, ok := client.(failingClient); ok {
+								dialErr = fc.err.Error()
+							}
+						}
 					}
 					go func(zone, serverName, dialAddr, dialErr string, transport core.Transport, client core.DNSClienter) {
 						defer wg.Done()

@@ -107,10 +107,11 @@ func TestDoHOverHTTP3(t *testing.T) {
 		t.Errorf("result %+v, want %s over doh", xres, addr)
 	}
 
-	// The family is enforced on the QUIC dial too.
+	// The family is enforced on the QUIC dial too, and a dial that failed
+	// reports no address: none was reached.
 	v6 := core.NewDNSClient(core.TransportDoH, "443", insecure, WithHTTP3(), core.WithAddrFamily(core.FamilyIPv6), core.WithTimeout(1e9))
-	if _, _, err := v6.Exchange(m, addr, false); err == nil {
-		t.Error("an IPv6-only HTTP/3 client reached an IPv4 address")
+	if _, _, xres, err := v6.ExchangeWithResult(m, addr, false); err == nil || xres.RemoteAddr != "" {
+		t.Errorf("an IPv6-only HTTP/3 client to an IPv4 address: %v, reached %q", err, xres.RemoteAddr)
 	}
 
 	// ForDoHEndpoint passes it on.

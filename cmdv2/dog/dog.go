@@ -374,9 +374,7 @@ See guide/app-dog.md for the long form.
 				//
 				// -4/-6 reaches it for the same reason: every query of the
 				// walk goes through this one client.
-				chaserOpts := append(timeoutOptions(options), familyOptions(options)...)
-				chaserOpts = append(chaserOpts, dohPathOptions(options)...)
-				chaserClient := core.NewDNSClient(chaserTransport, options["port"], nil, chaserOpts...)
+				chaserClient := core.NewDNSClient(chaserTransport, options["port"], nil, chaserOptions(options)...)
 				dss, taSource := loadChaserAnchors()
 				chaser := tdns.NewChaser(chaserClient, options["server"], dss)
 				chaser.TrustAnchorSource = taSource
@@ -633,9 +631,7 @@ See guide/app-dog.md for the long form.
 				// -4/-6, likewise applied again to the TCP retry below.
 				clientOpts = append(clientOpts, familyOptions(options)...)
 				clientOpts = append(clientOpts, dohPathOptions(options)...)
-				if options["h3"] == "true" {
-					clientOpts = append(clientOpts, doh3.WithHTTP3())
-				}
+				clientOpts = append(clientOpts, h3Options(options)...)
 				// The DoH path and Host of the endpoint +discover chose.
 				// +discover is refused next to a URL, so it never meets a
 				// URL's path.
@@ -984,6 +980,26 @@ func dohPathOptions(options map[string]string) []core.DNSClientOption {
 		return nil
 	}
 	return []core.DNSClientOption{core.WithDoHPath(options["path"])}
+}
+
+// h3Options makes a DoH client speak HTTP/3 when +h3 asks for it (or
+// +discover=h3 chose it): the query's client and the chaser's alike. Only
+// DoH reads it.
+func h3Options(options map[string]string) []core.DNSClientOption {
+	if options["h3"] != "true" {
+		return nil
+	}
+	return []core.DNSClientOption{doh3.WithHTTP3()}
+}
+
+// chaserOptions is the options of the +sigchase client: +time=, -4/-6, the
+// DoH path, and +h3, as the query's client takes them. A chase that
+// silently went over HTTP/2 where +h3 asked for HTTP/3 would test another
+// path than the one asked about.
+func chaserOptions(options map[string]string) []core.DNSClientOption {
+	opts := append(timeoutOptions(options), familyOptions(options)...)
+	opts = append(opts, dohPathOptions(options)...)
+	return append(opts, h3Options(options)...)
 }
 
 // timeoutOptions returns the client options implied by +time=, or nil.
@@ -1469,7 +1485,8 @@ func ProcessOptions(options map[string]string, ucarg, arg string) (map[string]st
 		options["transport"] = "DoT"
 		return options, nil
 	case "+HTTPS", "+DOH":
-		if transport, exists := options["transport"]; exists && transport != "Do53" {
+		// DoH again is no conflict: +h3 before +doh has set it already.
+		if transport, exists := options["transport"]; exists && transport != "Do53" && transport != "DoH" {
 			return nil, fmt.Errorf("Error: multiple transport options specified (%s and DoH)", transport)
 		}
 		options["transport"] = "DoH"

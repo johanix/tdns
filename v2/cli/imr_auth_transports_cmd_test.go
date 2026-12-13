@@ -646,4 +646,14 @@ func TestFormatAuthTransportsH3Column(t *testing.T) {
 	if got := cells(out, "ns1.example.net.  "); strings.Join(got["ns1.example.net.  "], " ") != "2 7/2" {
 		t.Errorf("--privacy, ns1's none row DOH/2, DOH/3 %q, want 2 and 7/2:\n%s", got, out)
 	}
+
+	// With --pct the answers are shares, and the failed HTTP/3 attempts
+	// stay a count after the slash.
+	out = formatAuthTransports(rep, "name", true, false)
+	got = cells(out, "ns1.example.net.  ", "TOTAL")
+	for _, p := range []string{"ns1.example.net.  ", "TOTAL"} {
+		if c := got[p]; len(c) != 2 || !strings.HasSuffix(c[1], "%/2") {
+			t.Errorf("--pct, %s DOH/3 %q, want a share and /2:\n%s", p, c, out)
+		}
+	}
 }

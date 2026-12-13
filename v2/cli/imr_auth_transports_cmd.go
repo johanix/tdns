@@ -45,7 +45,7 @@ answered -- next to the transport signal the server gave (OOTS), so that the
 two can be compared. DOH/3, after DOH/2 and shown when some server was asked
 over HTTP/3, is how many DoH answers came over HTTP/3 (DOH/2 counts the rest),
 and after a slash how many HTTP/3 attempts failed (HTTP/2 may have answered
-those).
+those), a count with --pct too: "3%/2".
 
 OOTS is the signal as the server gave it: only the transports it named, with
 their weights. "none" means it gave none. "alpn:" is an SVCB with an ALPN list
@@ -326,7 +326,9 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 				cols = append(cols, privacyLabel(cr.level))
 			}
 			cells := transportCells(keys, cr.counts, cr.total, pct)
-			if showH3 && first && !pct && r.H3Failed > 0 {
+			// The failed HTTP/3 attempts stay a count with --pct: they
+			// are no share of the row's answers.
+			if showH3 && first && r.H3Failed > 0 {
 				cells[len(cells)-1] += fmt.Sprintf("/%d", r.H3Failed)
 			}
 			cols = append(cols, cells...)
@@ -367,7 +369,7 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 			cols = append(cols, privacyLabel(cr.level))
 		}
 		cells := transportCells(keys, cr.counts, cr.total, pct)
-		if showH3 && i == 0 && !pct && h3Failed > 0 {
+		if showH3 && i == 0 && h3Failed > 0 {
 			cells[len(cells)-1] += fmt.Sprintf("/%d", h3Failed)
 		}
 		cols = append(cols, cells...)

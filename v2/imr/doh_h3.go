@@ -25,20 +25,41 @@ import (
 //     the configured backoff policy and never holds h2 back. While it is in
 //     backoff, h2 is used.
 //   - When h3 fails and the server offers h2, the same attempt goes on over
-//     h2. A server that offers h3 alone has no usable DoH while h3 fails or
-//     is backed off, and the attempt fails, so that selection moves on.
+//     h2. A server that offers h3 alone has no usable DoH while h3 is backed
+//     off: selection leaves it out, and no attempt is made (dohUsable). Its
+//     failures over h3 are booked against h3 only (dohH3Only).
 //
 // h2 and h3 share the record's port (R7): the HTTP/3 client dials UDP at the
 // port the TCP one dials.
 
-// h3FirstTimeout bounds an h3 attempt that h2 may follow, leaving the rest
-// of the exchange's time to h2: a QUIC handshake toward a path that drops UDP
-// would otherwise take all of it.
-var h3FirstTimeout = core.DefaultClientTimeout / 2
+// An attempt over h3 and h2 is one exchange, with one client timeout for
+// both (h3FirstClient.timeout): an h3 attempt that h2 may follow gets half of
+// it, and h2 what is left. A QUIC handshake toward a path that drops UDP
+// would otherwise take all of it, and h2 after it its own full timeout: an
+// exchange half as long again as the client timeout, which leaves the
+// query's budget too little for another server.
 
 // errDoHH3Unavailable is a DoH attempt to a server that offers DoH over h3
 // alone while h3 is backed off.
 var errDoHH3Unavailable = errors.New("DoH is offered over HTTP/3 alone, and HTTP/3 to this endpoint is backed off")
+
+// dohUsable says whether a DoH attempt to d has an HTTP version to go over:
+// any but h3 offered alone while h3 is backed off at the endpoint. Selection
+// leaves such an endpoint out, and tryServer makes no attempt there: nothing
+// would be sent, so nothing is booked against the server, its address
+// family or its DoH (HTTP/2) backoff.
+func dohUsable(d endpointDial) bool {
+	return !d.dohNoH2 || d.server.IsEndpointAddrAvailable(d.addr, d.keyPort, core.TransportDoH3)
+}
+
+// dohH3Only says whether a DoH attempt to d goes over HTTP/3 alone, the
+// signal offering DoH over h3 and not h2. Its failures are h3's, booked by
+// h3FirstClient against h3 at the endpoint (core.TransportDoH3), and not
+// against doh, whose backoff is h2's: a later signal that offers h2 as well
+// then finds h2 free.
+func dohH3Only(t core.Transport, d endpointDial) bool {
+	return t == core.TransportDoH && d.dohNoH2
+}
 
 // preferDoHH3 says whether h3 is tried first where h2 is offered too.
 func (imr *Imr) preferDoHH3() bool {
@@ -50,11 +71,32 @@ func (imr *Imr) preferDoHH3() bool {
 // attempt goes through over h2 (dohClientFor), base the resolver's DoH
 // client that the HTTP/3 one is made from.
 func (imr *Imr) dohVersionClient(base, h2 core.DNSClienter, d endpointDial) core.DNSClienter {
+	return imr.dohVersionClientBooking(base, h2, d, true)
+}
+
+// dohProbeClient is the client the stub probe reaches a DoH endpoint d
+// through: the one a query would take (dohVersionClient), h3 first where the
+// signal offers it and h2 after it, but one that books nothing on the
+// server, h3's backoff and counters included. The probe only reports.
+// failingClient (errDoHH3Unavailable) where a query would send nothing.
+func (imr *Imr) dohProbeClient(base core.DNSClienter, d endpointDial) core.DNSClienter {
+	return imr.dohVersionClientBooking(base, dohClientFor(base, d), d, false)
+}
+
+// dohVersionClientBooking is dohVersionClient; with book false, the client
+// it gives records nothing on d.server.
+func (imr *Imr) dohVersionClientBooking(base, h2 core.DNSClienter, d endpointDial, book bool) core.DNSClienter {
 	useH3 := d.dohH3 && (d.dohNoH2 || imr.preferDoHH3()) &&
 		d.server.IsEndpointAddrAvailable(d.addr, d.keyPort, core.TransportDoH3)
 	if useH3 {
 		if h3 := dohH3ClientFor(base, d); h3 != nil {
-			c := &h3FirstClient{h3: h3, server: d.server, addr: d.addr, port: d.keyPort}
+			c := &h3FirstClient{h3: h3, addr: d.addr, port: d.keyPort}
+			if book {
+				c.server = d.server
+			}
+			if bc, ok := base.(*core.DNSClient); ok {
+				c.timeout = bc.Timeout
+			}
 			if !d.dohNoH2 {
 				c.h2 = h2
 			}
@@ -71,10 +113,13 @@ func (imr *Imr) dohVersionClient(base, h2 core.DNSClienter, d endpointDial) core
 // failure against h3 at the endpoint and, if the server offers h2, sends it
 // again over h2.
 type h3FirstClient struct {
-	h3, h2 core.DNSClienter // h2 is nil when the server offers h3 alone
-	server *cache.AuthServer
+	h3, h2 core.DNSClienter  // h2 is nil when the server offers h3 alone
+	server *cache.AuthServer // nil: nothing is booked (the stub probe)
 	addr   string
 	port   uint16
+	// timeout bounds the whole exchange, h3 and h2 after it: the resolver
+	// DoH client's timeout, core.DefaultClientTimeout when it gives none.
+	timeout time.Duration
 }
 
 func (c *h3FirstClient) TransportKind() core.Transport { return core.TransportDoH }
@@ -89,9 +134,17 @@ func (c *h3FirstClient) ExchangeWithResult(msg *dns.Msg, server string, debug bo
 }
 
 func (c *h3FirstClient) ExchangeContextWithResult(ctx context.Context, msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, core.ExchangeResult, error) {
-	ctx3, cancel := ctx, context.CancelFunc(func() {})
+	budget := c.timeout
+	if budget <= 0 {
+		budget = core.DefaultClientTimeout
+	}
+	// One deadline for the whole exchange: http.Client.Timeout bounds each
+	// request alone, so h2 after a slow h3 would get its full timeout again.
+	ctxAll, cancelAll := context.WithTimeout(ctx, budget)
+	defer cancelAll()
+	ctx3, cancel := ctxAll, context.CancelFunc(func() {})
 	if c.h2 != nil {
-		ctx3, cancel = context.WithTimeout(ctx, h3FirstTimeout)
+		ctx3, cancel = context.WithTimeout(ctxAll, budget/2)
 	}
 	r, rtt, xres, err := core.ExchangeCtxWithResult(ctx3, c.h3, msg, server, debug)
 	cancel()
@@ -110,7 +163,7 @@ func (c *h3FirstClient) ExchangeContextWithResult(ctx context.Context, msg *dns.
 	if c.h2 == nil {
 		return r, rtt, xres, err
 	}
-	r2, rtt2, xres2, err2 := core.ExchangeCtxWithResult(ctx, c.h2, msg, server, debug)
+	r2, rtt2, xres2, err2 := core.ExchangeCtxWithResult(ctxAll, c.h2, msg, server, debug)
 	return r2, rtt + rtt2, xres2, err2
 }
 
