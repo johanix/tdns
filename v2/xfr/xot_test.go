@@ -12,6 +12,8 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"io"
+	"log"
 	"math/big"
 	"net"
 	"os"
@@ -106,7 +108,7 @@ func pinPeer(addr string, pins ...string) PeerConf {
 	return p
 }
 
-var noPin = base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
+var unmatchedPin = base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
 
 func tlsaOf(cert *x509.Certificate) *core.RRset {
 	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
@@ -166,8 +168,8 @@ func TestClientTLSConfigPin(t *testing.T) {
 		ok   bool
 	}{
 		"the pin":           {[]string{SPKISHA256(leaf)}, true},
-		"the second of two": {[]string{noPin, SPKISHA256(leaf)}, true},
-		"another pin":       {[]string{noPin}, false},
+		"the second of two": {[]string{unmatchedPin, SPKISHA256(leaf)}, true},
+		"another pin":       {[]string{unmatchedPin}, false},
 		"no pin":            {nil, false},
 	} {
 		cfg, err := ClientTLSConfig(pinPeer(addr, c.pins...), nil, nil, nil)
@@ -298,7 +300,7 @@ func TestKeysWithoutXoT(t *testing.T) {
 	if cfg != nil || err != nil {
 		t.Errorf("do53: (%v, %v), want (nil, nil)", cfg, err)
 	}
-	cfg, err = k.ClientTLSConfigForPeer(pinPeer("192.0.2.1:853", noPin))
+	cfg, err = k.ClientTLSConfigForPeer(pinPeer("192.0.2.1:853", unmatchedPin))
 	if cfg != nil {
 		t.Errorf("dot: a TLS config, want none")
 	}
@@ -389,10 +391,26 @@ func TestKeysXoTProbe(t *testing.T) {
 	if res.SOA == nil {
 		t.Errorf("no SOA: %v", res.LastErr)
 	}
-	res = probe(t, Probe{Zone: testZone, Upstreams: []PeerConf{pinPeer(l.Addr().String(), noPin)},
+	res = probe(t, Probe{Zone: testZone, Upstreams: []PeerConf{pinPeer(l.Addr().String(), unmatchedPin)},
 		Security: sec, Timeout: time.Second})
 	if res.SOA != nil {
 		t.Error("an SOA from a peer whose certificate matches no pin")
 	}
 	wantError(t, "another pin", res.LastErr, "matches none of the")
+}
+
+// TLS settings on an upstream that is not reached over TLS are refused: the
+// zone would be pulled in the clear.
+func TestAddZoneRefusesTLSSettingsWithoutDoT(t *testing.T) {
+	for what, peer := range map[string]PeerConf{
+		"no transport": {Addr: "192.0.2.1", TLSAuth: TLSAuthPin, Pins: []string{unmatchedPin}},
+		"do53":         {Addr: "192.0.2.1", Transport: TransportDo53, TLSName: "ns.example."},
+		"no tls-auth":  {Addr: "192.0.2.1", Transport: TransportDoT},
+	} {
+		s := NewServer(ServerConfig{Logger: log.New(io.Discard, "", 0)})
+		_, err := s.AddZone(ZoneConfig{Name: testZone, Upstreams: []PeerConf{peer}})
+		if err == nil || !strings.Contains(err.Error(), "upstream 192.0.2.1") {
+			t.Errorf("%s: %v, want the upstream refused", what, err)
+		}
+	}
 }
