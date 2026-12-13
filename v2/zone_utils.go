@@ -255,14 +255,17 @@ func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, con
 			force = true
 		}
 
+		// The cap refused this serial already: nothing to do until the
+		// upstream has a newer one. Returned as an error, so the zone keeps
+		// its RefreshError (noteRefreshFailure says no more than that the
+		// zone is still waiting). Before the transfer decision, not inside
+		// it: a probe that got no usable SOA (every primary REFUSED, say)
+		// decides on no transfer and no error, and would otherwise clear the
+		// RefreshError of a zone that is still held.
+		if herr := zd.transferCapHold(upstream_serial, usableSOA); herr != nil {
+			return false, herr
+		}
 		if do_transfer || force {
-			// The cap refused this serial already: nothing to do until the
-			// upstream has a newer one. Returned as an error, so the zone
-			// keeps its RefreshError (noteRefreshFailure says no more than
-			// that the zone is still waiting).
-			if herr := zd.transferCapHold(upstream_serial, usableSOA); herr != nil {
-				return false, herr
-			}
 			if do_transfer {
 				lg.Info("upstream serial has increased", "zone", zd.ZoneName, "old", zd.IncomingSerial, "new", upstream_serial)
 			} else if force {

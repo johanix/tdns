@@ -74,9 +74,10 @@ func maxTransferRecords() int {
 // ones less the closing SOA, and that cannot be told from the opening one
 // until the stream ends; so a stream is over only once even the last record
 // so far, were it the closing SOA, leaves more than limit. A zone of exactly
-// limit records is let through.
+// limit records is let through. n-1, not limit+1: a cap of MaxInt would
+// wrap, and refuse every transfer at its first record.
 func transferOverCap(n, limit int) bool {
-	return limit > 0 && n > limit+1
+	return limit > 0 && n-1 > limit
 }
 
 // transferCapError is a transfer refused because of the cap: stopped while

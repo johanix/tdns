@@ -89,8 +89,15 @@ type peerConfigError struct{ err error }
 func (e *peerConfigError) Error() string { return e.err.Error() }
 func (e *peerConfigError) Unwrap() error { return e.err }
 
-// kind is the upstreams' common kind, or mixed.
+// kind is the upstreams' common kind, or mixed. A cap refusal is cap whatever
+// the upstreams before it did: it refuses the zone, not an upstream, and ends
+// the walk (fetchFromUpstream); the earlier failures stay in upstreams.
 func (e *upstreamsFailedError) kind() string {
+	for _, f := range e.failures {
+		if f.kind == refreshKindCap {
+			return refreshKindCap
+		}
+	}
 	kind := ""
 	for _, f := range e.failures {
 		switch kind {

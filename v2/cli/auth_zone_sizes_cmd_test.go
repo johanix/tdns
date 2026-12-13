@@ -185,4 +185,25 @@ func TestFormatZoneSizesVerdicts(t *testing.T) {
 	if !strings.HasPrefix(out, "2 zones are waiting for a newer serial: the cap refused their transfers\n") {
 		t.Errorf("two waiting: %q", out)
 	}
+
+	// A refusal still marked waiting, but the cap has been turned off or
+	// raised past it since: the server no longer holds the zone, and no
+	// transfer has completed either.
+	for _, c := range []struct {
+		capNow int
+		state  string
+	}{
+		{0, "no longer held: the cap has been turned off since\n"},
+		{3, "no longer held: the cap has been raised since\n"},
+	} {
+		out = formatZoneSizes(tdns.ZoneSizesReport{MaxTransferRecords: c.capNow, Zones: []tdns.ZoneSizeRecord{two}}, false)
+		if !strings.HasPrefix(out, "No zone is waiting; the cap refused a transfer of 1 zone earlier\n") {
+			t.Errorf("cap %d, a released refusal: %q", c.capNow, out)
+		}
+		if !strings.Contains(out, c.state) || strings.Contains(out, "waiting for a newer serial") ||
+			strings.Contains(out, "a transfer has completed") {
+			t.Errorf("cap %d: the refusal does not say the cap released it:\n%s", c.capNow, out)
+		}
+		checkZoneSizesWidth(t, out)
+	}
 }

@@ -155,8 +155,9 @@ func (zd *ZoneData) applyJournalOverlayLocked(new_zd *ZoneData) *journalOverlay 
 				ov.added++
 			}
 		case !rec.add && rec.inTransfer:
+			sigs := sigsGoneWith(new_zd.Data, rec.rr)
 			if aerr = applyIxfrRemove(new_zd.Data, rec.rr); aerr == nil {
-				ov.removed++
+				ov.removed += 1 + sigs
 				replaced = append(replaced, rec.rr.String())
 			}
 		}
@@ -173,6 +174,22 @@ func (zd *ZoneData) applyJournalOverlayLocked(new_zd *ZoneData) *journalOverlay 
 			"zone", zd.ZoneName, "removed", replaced)
 	}
 	return ov
+}
+
+// sigsGoneWith is how many signatures a delete of rr, which data holds, takes
+// with it: those over its RRset when rr is the RRset's last record, since
+// applyIxfrRemove then drops the RRset whole. For the record count; only
+// that RRset is looked at. The overlay's types are never NSEC or RRSIG.
+func sigsGoneWith(data *core.NameMap[OwnerData], rr dns.RR) int64 {
+	nod, ok := data.Get(rr.Header().Name)
+	if !ok {
+		return 0
+	}
+	rs, ok := nod.RRtypes.Get(rr.Header().Rrtype)
+	if !ok || len(rs.RRs) != 1 {
+		return 0
+	}
+	return int64(len(rs.RRSIGs))
 }
 
 // dataHasRR reports whether data holds rr, TTL aside.
