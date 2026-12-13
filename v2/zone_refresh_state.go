@@ -381,8 +381,9 @@ type transferCapHeldError struct {
 func (e *transferCapHeldError) Error() string {
 	r := e.refusal
 	return fmt.Sprintf("the transfer of %s serial %d from %s was refused at %s: more than %d records"+
-		" (service.maxtransferrecords); not transferring again until the upstream has a newer serial",
-		e.zone, r.Serial, r.Upstream, r.Time.UTC().Format(time.RFC3339), r.Max)
+		" (service.maxtransferrecords); not transferring again until the upstream has a newer serial,"+
+		" or the cap is raised above %d or turned off",
+		e.zone, r.Serial, r.Upstream, r.Time.UTC().Format(time.RFC3339), r.Max, r.Max)
 }
 
 // noteTransferCapRefusal records a transfer the cap refused, and says so once:

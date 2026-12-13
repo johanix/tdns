@@ -655,10 +655,10 @@ func (o IxfrOutcome) String() string {
 // with its shape: already current, a difference sequence (apply it with
 // ApplyIxfrSteps) or the whole zone.
 //
-// An answer of more than in.MaxRecords records, both SOAs included, is
-// stopped as soon as it passes the cap (count.go), with a *CapError whose
-// Delta says whether it was a difference sequence: only a whole zone measures
-// the zone.
+// An answer whose records, less the closing SOA, are more than in.MaxRecords
+// is stopped as soon as it passes the cap (overCap, count.go), with a
+// *CapError whose Delta says whether it was a difference sequence: only a
+// whole zone measures the zone.
 func (zd *Zone) IxfrIn(ctx context.Context, up PeerConf, serial uint32, in Inbound) (IxfrOutcome, []dns.RR, error) {
 	msg := new(dns.Msg)
 	// Root MNAME/RNAME: SetIxfr("", "") packs zero bytes for the empty names,

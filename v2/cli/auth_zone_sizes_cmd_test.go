@@ -117,7 +117,7 @@ func TestFormatZoneSizes(t *testing.T) {
 	out := formatZoneSizes(rep, false)
 	checkZoneSizesWidth(t, out)
 	lines := strings.Split(out, "\n")
-	if lines[0] != "1 zone is waiting for a newer serial: the cap refused its transfer" {
+	if lines[0] != "1 zone is held: the cap refused its transfer" {
 		t.Errorf("verdict %q", lines[0])
 	}
 	if lines[1] != "5 zones, 250079 records counted, 2 not counted" {
@@ -182,8 +182,22 @@ func TestFormatZoneSizesVerdicts(t *testing.T) {
 	two := tdns.ZoneSizeRecord{Zone: "example.net.", Refused: &tdns.TransferCapRefusal{Serial: 9, Max: 2, Waiting: true}}
 	three := tdns.ZoneSizeRecord{Zone: "example.org.", Refused: &tdns.TransferCapRefusal{Serial: 9, Max: 2, Waiting: true}}
 	out = formatZoneSizes(tdns.ZoneSizesReport{MaxTransferRecords: 2, Zones: []tdns.ZoneSizeRecord{one, two, three}}, false)
-	if !strings.HasPrefix(out, "2 zones are waiting for a newer serial: the cap refused their transfers\n") {
+	if !strings.HasPrefix(out, "2 zones are held: the cap refused their transfers\n") {
 		t.Errorf("two waiting: %q", out)
+	}
+
+	// The verdicts stay within the width for a large count: 100,000 zones
+	// held, and 100,000 refused earlier with none held now.
+	many := make([]tdns.ZoneSizeRecord, 100000)
+	for i := range many {
+		many[i] = tdns.ZoneSizeRecord{Zone: "example.net.", Refused: &tdns.TransferCapRefusal{Serial: 9, Max: 2, Waiting: true}}
+	}
+	for _, capNow := range []int{2, 0} {
+		out = formatZoneSizes(tdns.ZoneSizesReport{MaxTransferRecords: capNow, Zones: many}, false)
+		verdict, _, _ := strings.Cut(out, "\n")
+		if len(verdict) > zoneSizesWidth {
+			t.Errorf("cap %d: verdict of %d columns (max %d): %q", capNow, len(verdict), zoneSizesWidth, verdict)
+		}
 	}
 
 	// A refusal still marked waiting, but the cap has been turned off or
