@@ -111,7 +111,9 @@ func TestTransferSendsRRsetThatOnlyLooksTooLarge(t *testing.T) {
 	if size >= safeMessageSize/2 {
 		t.Errorf("the message is counted as %d bytes, want the record's measured size", size)
 	}
-	if appendRRset(bs, txt(260, strings.Repeat("a", 250))) {
+	two := txt(140, strings.Repeat("a", 250))
+	two.RRs = append(two.RRs, txt(140, strings.Repeat("b", 250)).RRs...)
+	if appendRRset(bs, two) {
 		t.Error("a set too large for a message was accepted")
 	}
 }

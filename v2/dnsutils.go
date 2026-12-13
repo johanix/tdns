@@ -390,10 +390,12 @@ func appendRRset(bs *batchState, rrset core.RRset) bool {
 	for _, sig := range rrset.RRSIGs {
 		newRRSize += estimateRRSize(sig)
 	}
+	// A set larger than safeMessageSize goes in a message of its own; one
+	// larger than a message carries cannot go at all.
 	if newRRSize >= safeMessageSize {
 		newRRSize = packedSize(rrset.RRs) + packedSize(rrset.RRSIGs)
 	}
-	if newRRSize >= safeMessageSize {
+	if newRRSize > dns.MaxMsgSize-dnsHeaderSize {
 		owner, rrtype := oversizeRRsetOwner(append([]dns.RR(nil), rrset.RRs...))
 		if owner == "" && len(rrset.RRs) > 0 {
 			owner = rrset.RRs[0].Header().Name
@@ -716,7 +718,7 @@ func (zd *ZoneData) finishTransferWithTrailingSOA(bs *batchState, trailingSOA *d
 			finalSize = estimateEnvelopeSize(*bs.rrs)
 		}
 	}
-	if finalSize >= safeMessageSize {
+	if finalSize > dns.MaxMsgSize {
 		owner, rrtype := oversizeRRsetOwner(*bs.rrs)
 		zd.Logger.Printf("ZoneTransferOut: %s: aborting transfer, oversize RRset owner=%s type=%s size=%d",
 			zone, owner, rrtype, finalSize)

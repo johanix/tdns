@@ -22,7 +22,7 @@ func bigTXT(n int) []string {
 
 // fitting is how many of them make the largest RRset that still fits.
 func fitting(t *testing.T) int {
-	return (safeMessageSize - 1) / dns.Len(mustRR(t, bigTXT(1)[0]))
+	return maxRRsetSize / dns.Len(mustRR(t, bigTXT(1)[0]))
 }
 
 func sizeZone(zonetype ZoneType, text string) (*ZoneData, error) {
@@ -143,7 +143,7 @@ func TestUpdateRefusedThatWouldGrowAnRRsetPastServing(t *testing.T) {
 		zd, kdb := updatableZone(t, 1)
 		var actions []dns.RR
 		size := 0
-		for i := 0; size < safeMessageSize; i++ {
+		for i := 0; size <= maxRRsetSize; i++ {
 			rr := mustRR(t, fmt.Sprintf("child.size.test. 300 IN NS ns%05d.%s.example.", i, strings.Repeat("a", 60)))
 			actions, size = append(actions, rr), size+dns.Len(rr)
 		}
@@ -181,16 +181,17 @@ func TestUpdateCountsTheSignaturesOfASignedZone(t *testing.T) {
 	}
 
 	// Records that fit on their own by half of what the signatures take.
-	target := safeMessageSize - sigs/2
+	target := maxRRsetSize - sigs/2
 	var actions []dns.RR
 	size := 0
 	for _, line := range bigTXT(fitting(t) - 2) {
 		rr := mustRR(t, line)
 		actions, size = append(actions, rr), size+dns.Len(rr)
 	}
-	empty := dns.Len(mustRR(t, `big.size.test. 300 IN TXT "" ""`))
+	empty := dns.Len(mustRR(t, `big.size.test. 300 IN TXT "" "" ""`))
 	k := target - size - empty
-	last := mustRR(t, fmt.Sprintf("big.size.test. 300 IN TXT %q %q", strings.Repeat("y", k/2), strings.Repeat("z", k-k/2)))
+	last := mustRR(t, fmt.Sprintf("big.size.test. 300 IN TXT %q %q %q",
+		strings.Repeat("x", k/3), strings.Repeat("y", k/3), strings.Repeat("z", k-2*(k/3))))
 	actions, size = append(actions, last), size+dns.Len(last)
 	if size != target {
 		t.Fatalf("made %d bytes of records, want %d", size, target)
@@ -213,6 +214,80 @@ func TestAnRRsetThatOnlyLooksTooLargeIsAccepted(t *testing.T) {
 	zd, kdb := updatableZone(t, 0)
 	if _, err := zd.ApplyZoneUpdateToZoneData(UpdateRequest{Cmd: "ZONE-UPDATE", ZoneName: zd.ZoneName,
 		PreAuthorized: true, Actions: []dns.RR{mustRR(t, record)}}, kdb); err != nil {
+		t.Errorf("update: %v", err)
+	}
+}
+
+// longNS is n NS records of about 200 bytes each at the apex.
+func longNS(n int) []string {
+	label := strings.Repeat("n", 60)
+	lines := make([]string, n)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("size.test. 300 IN NS ns%05d.%s.%s.%s.size.test.", i, label, label, label)
+	}
+	return lines
+}
+
+// Delete-everything at the apex keeps the NS set, so what an update then adds
+// to it is added to what is there.
+func TestUpdateCountsTheApexSetsADeleteLeaves(t *testing.T) {
+	n := maxRRsetSize / dns.Len(mustRR(t, longNS(1)[0]))
+	// The zone's own NS record is among them, and is small.
+	zd, err := sizeZone(Primary, sizeApex+strings.Join(longNS(n), "\n")+"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zd.InstallInitialSnapshot()
+	t.Cleanup(zd.stopPublisher)
+	kdb := newTestKeyDB(t)
+	registerZones(t, zd)
+	zd.KeyDB = kdb
+	zd.Options = map[ZoneOption]bool{OptAllowUpdates: true}
+	zd.UpdatePolicy = policyAllowing(dns.TypeNS)
+
+	all := mustRR(t, `size.test. 300 IN TXT "x"`)
+	all.Header().Class, all.Header().Rrtype = dns.ClassANY, dns.TypeANY
+	wipe := &dns.ANY{Hdr: *all.Header()}
+	set := &dns.ANY{Hdr: dns.RR_Header{Name: "size.test.", Rrtype: dns.TypeNS, Class: dns.ClassANY}}
+	more := longNS(n + 2)[n:]
+	for _, actions := range [][]dns.RR{
+		{wipe, mustRR(t, more[0]), mustRR(t, more[1])},
+		// A lone delete of the apex NS is not applied either.
+		{mustRR(t, more[0]), mustRR(t, more[1]), set},
+	} {
+		_, err := zd.ApplyZoneUpdateToZoneData(UpdateRequest{Cmd: "ZONE-UPDATE", ZoneName: zd.ZoneName,
+			PreAuthorized: true, Actions: actions}, kdb)
+		if err == nil || !strings.Contains(err.Error(), "size.test. NS") {
+			t.Errorf("%d actions: err = %v, want a refusal of the apex NS set", len(actions), err)
+		}
+	}
+}
+
+// A DNSKEY RRset is accepted whatever its size.
+func TestDNSKEYRRsetIsNotSizeChecked(t *testing.T) {
+	key := func(i int) string {
+		return fmt.Sprintf("size.test. 300 IN DNSKEY 256 3 8 %04d%s", 1000+i, strings.Repeat("ABCD", 333))
+	}
+	var lines []string
+	for i := range 70 {
+		lines = append(lines, key(i))
+	}
+	if total := recordsSize([]dns.RR{mustRR(t, key(0))}) * len(lines); total <= maxRRsetSize {
+		t.Fatalf("the set is %d bytes, so this tests nothing", total)
+	}
+	zd, err := sizeZone(Primary, sizeApex+strings.Join(lines, "\n")+"\n")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	zd.InstallInitialSnapshot()
+	t.Cleanup(zd.stopPublisher)
+	kdb := newTestKeyDB(t)
+	registerZones(t, zd)
+	zd.KeyDB = kdb
+	zd.Options = map[ZoneOption]bool{OptAllowUpdates: true}
+	zd.UpdatePolicy = policyAllowing(dns.TypeDNSKEY)
+	if _, err := zd.ApplyZoneUpdateToZoneData(UpdateRequest{Cmd: "ZONE-UPDATE", ZoneName: zd.ZoneName,
+		PreAuthorized: true, Actions: []dns.RR{mustRR(t, key(70))}}, kdb); err != nil {
 		t.Errorf("update: %v", err)
 	}
 }

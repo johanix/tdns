@@ -10,8 +10,14 @@ import (
 
 // An RRset that does not fit in one message cannot be served: a query for it
 // cannot be answered, and every full transfer of the zone is cut off at it. So
-// it is refused where it enters the zone. "Fits" is what the transfer out
-// asks: records and signatures under safeMessageSize.
+// it is refused where it enters the zone. A DNSKEY RRset is the exception and
+// is accepted at any size: one close to the limit may be fitted to a response
+// with more care than this check has.
+
+// maxRRsetSize is what an RRset and its signatures may take: a DNS message less
+// room for its header, question, OPT and TSIG. It is not safeMessageSize, which
+// is how full a transfer message is made with many sets.
+const maxRRsetSize = dns.MaxMsgSize - 512
 
 // recordsSize estimates what rrs take in a message that is not compressed. It
 // is not under.
@@ -29,7 +35,7 @@ func recordsSize(rrs []dns.RR) int {
 // out, a set the estimate calls too large is measured.
 func servedSize(rs core.RRset, zoneSigs int) int {
 	size := recordsSize(rs.RRs) + max(recordsSize(rs.RRSIGs), zoneSigs)
-	if size >= safeMessageSize {
+	if size > maxRRsetSize {
 		size = packedSize(rs.RRs) + max(packedSize(rs.RRSIGs), zoneSigs)
 	}
 	return size
@@ -44,7 +50,10 @@ func oversizeRRsets(data *core.NameMap[OwnerData], apex string) []string {
 	var big []string
 	data.IterCb(func(name string, od OwnerData) {
 		for _, rrtype := range od.RRtypes.Keys() {
-			if size := servedSize(od.RRtypes.GetOnlyRRSet(rrtype), zoneSigs); size >= safeMessageSize {
+			if rrtype == dns.TypeDNSKEY {
+				continue
+			}
+			if size := servedSize(od.RRtypes.GetOnlyRRSet(rrtype), zoneSigs); size > maxRRsetSize {
 				big = append(big, oversizeText(name, rrtype, size))
 			}
 		}
@@ -81,9 +90,11 @@ func (zd *ZoneData) ownerForNextChange(name string) *OwnerData {
 // RRset they touch, as the appliers do (RFC 2136: class ANY deletes a set,
 // class NONE one record, class IN adds one), and refuses the update if it
 // would add to a set that is then too large to serve. One that only takes
-// records out is not refused, so that such a set can be repaired. Nothing is
-// staged by this; the caller holds zd.mu.
-func (zd *ZoneData) refuseOversizeUpdateLocked(actions []dns.RR) error {
+// records out is not refused, so that such a set can be repaired. An applier
+// leaves out what the update policy does not allow, and keeps some sets at the
+// apex: so does this, or a set that stays would be counted as gone. child says
+// which applier. Nothing is staged by this; the caller holds zd.mu.
+func (zd *ZoneData) refuseOversizeUpdateLocked(ur UpdateRequest, child bool) error {
 	type setKey struct {
 		owner  string
 		rrtype uint16
@@ -100,22 +111,47 @@ func (zd *ZoneData) refuseOversizeUpdateLocked(actions []dns.RR) error {
 		}
 		return rrs
 	}
-	for _, rr := range actions {
+	allowed := func(owner string, rrtype uint16) bool {
+		if child {
+			_, ok := zd.UpdatePolicy.Child.RRtypes[rrtype]
+			return ok
+		}
+		return ur.typeAllowed(zd, owner, rrtype)
+	}
+	for i, rr := range ur.Actions {
 		h := rr.Header()
 		k := setKey{core.CanonicalizeName(h.Name), h.Rrtype}
+		apex := core.EqualNames(h.Name, zd.ZoneName)
 		switch {
 		case h.Class == dns.ClassANY && h.Rrtype == dns.TypeANY:
+			// Delete everything at the name. The child applier does nothing
+			// with it.
+			if child {
+				continue
+			}
+			var types []uint16
 			if od := zd.ownerForNextChange(k.owner); od != nil {
-				for _, rrtype := range od.RRtypes.Keys() {
-					sets[setKey{k.owner, rrtype}] = nil
-				}
+				types = od.RRtypes.Keys()
 			}
 			for other := range sets {
 				if other.owner == k.owner {
-					sets[other], added[other] = nil, false
+					types = append(types, other.rrtype)
 				}
 			}
+			for _, rrtype := range types {
+				kept := apex && (apexRetainedOnDelname(rrtype) || rrtype == dns.TypeZONEMD && zd.zoneManagesZonemd())
+				if !kept && allowed(h.Name, rrtype) {
+					gone := setKey{k.owner, rrtype}
+					sets[gone], added[gone] = nil, false
+				}
+			}
+		case !allowed(h.Name, h.Rrtype):
 		case h.Class == dns.ClassANY:
+			// The apex SOA stays, and the apex NS unless the update replaces it.
+			if apex && (h.Rrtype == dns.TypeSOA ||
+				h.Rrtype == dns.TypeNS && !updateReplacesRRset(ur.Actions[i+1:], h.Name, h.Rrtype)) {
+				continue
+			}
 			sets[k], added[k] = nil, false
 		case h.Class == dns.ClassNONE:
 			want := dns.Copy(rr)
@@ -135,10 +171,10 @@ func (zd *ZoneData) refuseOversizeUpdateLocked(actions []dns.RR) error {
 		zoneSigs = recordsSize(apex.RRtypes.GetOnlyRRSet(dns.TypeSOA).RRSIGs)
 	}
 	for k, rrs := range sets {
-		if !added[k] {
+		if !added[k] || k.rrtype == dns.TypeDNSKEY {
 			continue
 		}
-		if size := servedSize(core.RRset{RRs: rrs}, zoneSigs); size >= safeMessageSize {
+		if size := servedSize(core.RRset{RRs: rrs}, zoneSigs); size > maxRRsetSize {
 			return fmt.Errorf("zone %s: update refused: %s", zd.ZoneName, oversizeText(k.owner, k.rrtype, size))
 		}
 	}

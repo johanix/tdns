@@ -871,7 +871,7 @@ func (zd *ZoneData) applyChildUpdate(ur UpdateRequest, kdb *KeyDB, after func())
 		if absent = zd.absentChildDeletesLocked(ur.Actions); len(absent) > 0 {
 			return false
 		}
-		if oversize = zd.refuseOversizeUpdateLocked(ur.Actions); oversize != nil {
+		if oversize = zd.refuseOversizeUpdateLocked(ur, true); oversize != nil {
 			return false
 		}
 		return zd.stageChildUpdateLocked(ur, dak, clamp)
@@ -1225,7 +1225,7 @@ func (zd *ZoneData) applyZoneUpdate(ur UpdateRequest, kdb *KeyDB, after func()) 
 	}
 	// Likewise one that would grow an RRset past what can be served. A replayed
 	// change was accepted before, and refusing it would lose it.
-	if err := zd.refuseOversizeUpdateLocked(ur.Actions); err != nil {
+	if err := zd.refuseOversizeUpdateLocked(ur, false); err != nil {
 		if !ur.Replay {
 			return false, false, err
 		}
