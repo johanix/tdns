@@ -51,6 +51,16 @@ type ZoneConfig struct {
 	// DefaultIxfrChainMaxBytes, negative keeps none. A zone with no Downstreams
 	// keeps none whatever this says: building it costs seconds on a large zone.
 	IxfrChainMaxBytes int
+	// MaxRecords caps the records a transfer may leave a secondary with: data,
+	// RRSIG, NSEC, the SOA once (count.go). 0, or less, is no cap. A transfer
+	// that passes it is stopped as soon as it does, and one whose result would
+	// pass it -- an IXFR that grows the zone -- is not installed. Either way
+	// the zone keeps the copy it has, and the serial refused is not transferred
+	// again until the upstream has a newer one, or the cap is raised above it
+	// or turned off (Served.SetMaxRecords). Status reports the refusal
+	// (ZoneStatus.Refused) and the round's error is a *CapError, then a
+	// *CapHeldError while the zone waits (server_cap.go).
+	MaxRecords int
 	// OnUpdate is called with each new version of a secondary zone.
 	// incremental: it was built from an IXFR delta.
 	OnUpdate func(snap *Snapshot, incremental bool)
@@ -94,6 +104,11 @@ type Served struct {
 	removing bool
 	last     atomic.Pointer[round]
 	failed   bool // never loaded, and a round has failed; refresh loop only
+	// maxRecords is the record cap, 0 for none: ZoneConfig.MaxRecords until
+	// SetMaxRecords. refusal is the last transfer it refused, nil if none;
+	// written by the refresh loop only (server_cap.go).
+	maxRecords atomic.Int64
+	refusal    atomic.Pointer[CapRefusal]
 }
 
 // held is the version a zone has and when that was last shown current, as one
@@ -198,6 +213,7 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 		conf:   conf,
 		wake:   make(chan struct{}, 1),
 	}
+	z.maxRecords.Store(int64(max(conf.MaxRecords, 0)))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old := s.zones[name]; old != nil {
@@ -363,12 +379,13 @@ func (z *Served) expiresAt(cur held) (time.Time, bool) {
 	return time.Unix(0, cur.confirmed).Add(expire), true
 }
 
-// install makes data the served version. The caller holds z.mu.
-func (z *Served) install(data *core.NameMap[OwnerData], serial uint32) *Snapshot {
+// install makes data the served version, of records records (Snapshot.Records).
+// The caller holds z.mu.
+func (z *Served) install(data *core.NameMap[OwnerData], serial uint32, records int64) *Snapshot {
 	old := z.current().snap
 	byName := SnapshotData(data)
 	apex := byName[z.ZoneName]
-	next := &Snapshot{Serial: serial, SOA: SOAFromApex(serial, apex), Apex: apex, Data: byName}
+	next := &Snapshot{Serial: serial, SOA: SOAFromApex(serial, apex), Apex: apex, Data: byName, Records: records}
 	budget := z.conf.IxfrChainMaxBytes
 	switch {
 	case len(z.Downstreams) == 0:
@@ -461,7 +478,9 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 		}
 	}
 	soa.Serial = serial // the record SortFunc put at the apex
-	z.install(build.Data, serial)
+	// What it was given, as tdns/v2 counts a zone file: not capped, since
+	// MaxRecords bounds what a transfer brings in.
+	z.install(build.Data, serial, int64(len(records)))
 	z.notify()
 	return serial, nil
 }
@@ -518,10 +537,21 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		z.confirm()
 		return timing.interval(have.SOA.Refresh), nil
 	}
+	// The cap refused this serial already: nothing to do until the upstream
+	// has a newer one. The copy held is not confirmed, since the upstream has
+	// moved past it, and expires as any copy left behind does.
+	if err := z.capHold(res.SOA.Serial); err != nil {
+		return retry, err
+	}
 
 	next, incremental, err := z.pull(ctx, res.Peer, have)
 	if err != nil {
-		if ctx.Err() == nil {
+		var capErr *CapError
+		switch {
+		case ctx.Err() != nil:
+		case errors.As(err, &capErr):
+			z.noteRefusal(capErr)
+		default:
 			lg.Error("xfr: transfer failed", "zone", z.ZoneName, "upstream", res.Peer.Addr, "err", err)
 		}
 		return retry, fmt.Errorf("transfer from %s: %w", res.Peer.Addr, err)
@@ -529,6 +559,7 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 	z.confirm()
 	first := have == nil
 	if next != nil {
+		z.endCapHold()
 		z.failed = false
 		if z.conf.OnUpdate != nil {
 			z.conf.OnUpdate(next, incremental)
@@ -549,10 +580,18 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 // pull transfers from up: by IXFR when there is a copy to apply a delta to, by
 // AXFR otherwise or when the delta cannot be used. A nil snapshot with no error
 // means there was nothing newer.
+//
+// The zone's record cap stops either, with a *CapError. An IXFR answer over
+// the cap that is a difference sequence measures a change, not the zone -- one
+// that shrinks the zone by most of its records is bigger than the zone -- so
+// the whole zone is asked for, under the same cap. One that is the whole zone,
+// or whose result is over the cap, measures the zone: an AXFR would bring the
+// same zone, and is not asked for.
 func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapshot, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, z.server.cfg.Timing.TransferTimeout)
 	defer cancel()
-	in := Inbound{Security: z.server.cfg.Security, Sources: z.conf.Sources, SourceTier: "zone"}
+	in := Inbound{Security: z.server.cfg.Security, Sources: z.conf.Sources, SourceTier: "zone",
+		MaxRecords: z.MaxRecords()}
 	// A fresh Zone to receive into: the one being served is never written to.
 	scratch := &Zone{ZoneName: z.ZoneName, ZoneStore: MapZone, Logger: z.Logger}
 
@@ -561,19 +600,21 @@ func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapsh
 
 	if have != nil {
 		next, incremental, err := z.pullIxfr(ctx, scratch, up, have, in)
-		if err == nil || ctx.Err() != nil || errors.Is(err, errStepsBack) {
+		var capErr *CapError
+		if err == nil || ctx.Err() != nil || errors.Is(err, errStepsBack) ||
+			(errors.As(err, &capErr) && (!capErr.Delta || capErr.Result)) {
 			return next, incremental, err
 		}
 		lg.Warn("xfr: IXFR failed; asking for the whole zone", "zone", z.ZoneName, "upstream", up.Addr, "err", err)
 	}
-	serial, _, err := scratch.AxfrIn(ctx, up, in)
+	serial, records, err := scratch.AxfrIn(ctx, up, in)
 	if err == nil {
 		err = stepsBack(have, serial)
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	return z.install(scratch.Data, serial), false, nil
+	return z.install(scratch.Data, serial, records), false, nil
 }
 
 func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have *Snapshot, in Inbound) (*Snapshot, bool, error) {
@@ -587,10 +628,16 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 		if err == nil {
 			err = stepsBack(have, delta.Serial)
 		}
+		// Kept, not recounted: the copy's count moved by what the delta
+		// changed.
+		records := have.Records - int64(delta.Removed) + int64(delta.Added)
+		if err == nil {
+			err = resultOverCap(z.ZoneName, up.Addr, delta.Serial, records, in.MaxRecords)
+		}
 		if err != nil {
 			return nil, false, err
 		}
-		return z.install(delta.Data, delta.Serial), true, nil
+		return z.install(delta.Data, delta.Serial, records), true, nil
 	case IxfrFullZone:
 		scratch.Data = core.NewNameMap[OwnerData]()
 		seen := false
@@ -604,7 +651,9 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 		if err != nil {
 			return nil, false, err
 		}
-		return z.install(scratch.Data, soa.Serial), false, nil
+		// Everything received less the closing SOA, as for an AXFR; the
+		// stream was held to the cap as it came in.
+		return z.install(scratch.Data, soa.Serial, int64(len(rrs)-1)), false, nil
 	default: // up to date: its answer is one SOA
 		if len(rrs) > 0 {
 			if soa, ok := rrs[0].(*dns.SOA); ok {

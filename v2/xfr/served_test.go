@@ -24,7 +24,7 @@ func shortLived(t *testing.T, serial uint32) *core.NameMap[OwnerData] {
 func installVersion(z *Served, data *core.NameMap[OwnerData], serial uint32) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	z.install(data, serial)
+	z.install(data, serial, 0)
 }
 
 // age makes the copy z holds as old as if d had passed since it was confirmed.

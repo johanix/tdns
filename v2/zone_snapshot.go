@@ -38,7 +38,9 @@ type zoneSnapshot struct {
 	// records is the record count of this version (zone_sizes.go), beside the
 	// serial it belongs to: set by the publish of a replacement (a transfer, a
 	// zone file) and carried unchanged by every other publish. Like the rest of
-	// the snapshot, never changed once published.
+	// the snapshot, never changed once published. Not the embedded
+	// xfr.Snapshot's Records, which is xfr.Server's and stays 0 here: this one
+	// also says whether anything counted.
 	records recordCount
 	// signed: every owner of this snapshot carries signatures of ours. Set by
 	// publishWorkingSetLocked before the snapshot is stored, and never changed:

@@ -21,8 +21,9 @@ import (
 // SortFunc drops, is counted too; a sound transfer has none.
 //
 // What the program does about a refusal -- keep the copy it serves, remember
-// the serial so as not to pull it again, report it -- is its own business: xfr
-// only stops the stream and says why.
+// the serial so as not to pull it again, report it -- is its own business: the
+// loops here only stop the stream and say why. A Server does all of it for its
+// secondaries (ZoneConfig.MaxRecords, server_cap.go).
 
 // overCap reports whether a transfer that has received n records, both SOAs
 // included, has passed limit. The zone's records are the received ones less
