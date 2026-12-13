@@ -5,6 +5,7 @@
 package imr
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"net"
@@ -209,13 +210,76 @@ func targetDial(target *cache.AuthServer, addr string, ep cache.Endpoint, t core
 	return d
 }
 
+// maxDoHEndpointClients bounds dohEndpointClients. The names and paths a
+// client is made for come from the signals nameservers give, unvalidated
+// ones included, so without a bound a nameserver that keeps giving new
+// dohpath values would add a client each time, for the life of the process.
+const maxDoHEndpointClients = 256
+
 // dohEndpointClients holds the DoH clients dohClientFor made, so that the
 // attempts to one DoH endpoint share a client and its connections.
-var dohEndpointClients sync.Map // dohClientKey -> *core.DNSClient
+var dohEndpointClients = newDoHClientCache(maxDoHEndpointClients)
 
 type dohClientKey struct {
 	base                         *core.DNSClient
 	serverName, hostHeader, path string
+}
+
+// dohClientCache is the DoH clients made per endpoint (dohClientKey), at most
+// limit of them: when a new one would make more, the one used longest ago is
+// dropped and its idle connections closed. A request it has in flight is not
+// cut off, and an attempt that still holds the dropped client can go on using
+// it; the next attempt to that endpoint gets a new client.
+type dohClientCache struct {
+	mu      sync.Mutex
+	limit   int
+	entries map[dohClientKey]*list.Element // of *dohClientEntry
+	lru     *list.List                     // most recently used first
+}
+
+type dohClientEntry struct {
+	key    dohClientKey
+	client *core.DNSClient
+}
+
+func newDoHClientCache(limit int) *dohClientCache {
+	return &dohClientCache{limit: limit, entries: map[dohClientKey]*list.Element{}, lru: list.New()}
+}
+
+// get is the client for key: the one held, or else the one mk makes, which is
+// then held. mk makes no connection, so it is called under the lock.
+func (cc *dohClientCache) get(key dohClientKey, mk func() *core.DNSClient) *core.DNSClient {
+	cc.mu.Lock()
+	if e, ok := cc.entries[key]; ok {
+		cc.lru.MoveToFront(e)
+		c := e.Value.(*dohClientEntry).client
+		cc.mu.Unlock()
+		return c
+	}
+	c := mk()
+	cc.entries[key] = cc.lru.PushFront(&dohClientEntry{key: key, client: c})
+	var dropped []*core.DNSClient
+	for cc.lru.Len() > cc.limit {
+		e := cc.lru.Back()
+		ent := e.Value.(*dohClientEntry)
+		cc.lru.Remove(e)
+		delete(cc.entries, ent.key)
+		dropped = append(dropped, ent.client)
+	}
+	cc.mu.Unlock()
+	for _, d := range dropped {
+		if d != nil && d.HTTPClient != nil {
+			d.HTTPClient.CloseIdleConnections()
+		}
+	}
+	return c
+}
+
+// len is how many clients the cache holds.
+func (cc *dohClientCache) len() int {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return cc.lru.Len()
 }
 
 // dohClientFor is the client a DoH attempt to d goes through: base when d
@@ -234,11 +298,9 @@ func dohClientFor(base core.DNSClienter, d endpointDial) core.DNSClienter {
 		host = net.JoinHostPort(name, strconv.Itoa(int(d.port)))
 	}
 	key := dohClientKey{base: bc, serverName: name, hostHeader: host, path: d.dohPath}
-	if c, ok := dohEndpointClients.Load(key); ok {
-		return c.(*core.DNSClient)
-	}
-	c, _ := dohEndpointClients.LoadOrStore(key, bc.ForDoHEndpoint(name, host, d.dohPath))
-	return c.(*core.DNSClient)
+	return dohEndpointClients.get(key, func() *core.DNSClient {
+		return bc.ForDoHEndpoint(name, host, d.dohPath)
+	})
 }
 
 // signalledEndpoint is the endpoint the signal gives t at server, with a port

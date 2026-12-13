@@ -62,10 +62,13 @@ The OOTS column is laid out as webby's. A transport the signal sends to
 another host (an SVCB record's target) is not in the nameserver's cell: the
 cell ends "REDIRECT: <host>", and that host's own row says "TARGET:" and what
 is sent there, with weights, ports and paths, once when the nameservers that
-send there agree and else each "(from <nameserver>)". The answers sent there
-are counted in that host's row. A signal read through an alias (_dns.<ns>
-SVCB 0 <owner>) starts "ALIAS:" and the names it led to; the "." in the
-records there is the last one's host, so what they send is on its TARGET row.
+send there agree and else each "(from <nameserver>)". When the report has no
+row for that host (a zone's report, or a -s that leaves it out), what is
+sent there follows it in parentheses: "REDIRECT: <host> (doh:100 path:...)".
+The answers sent there are counted in that host's row. A signal read
+through an alias (_dns.<ns> SVCB 0 <owner>) starts "ALIAS:" and the names it
+led to; the "." in the records there is the last one's host, so what they
+send is on its TARGET row, or in parentheses after it when it has none.
 "IGNORED: N unvalidated redirects" counts the records with a target left out
 because the path to them did not validate Secure, each time the signal was
 read.
@@ -322,9 +325,9 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 			fmt.Fprintln(tw, joinCells(cols, len(header)))
 		}
 	}
-	into := redirectsInto(rows)
+	into, rowed := redirectsInto(rows), targetRows(rows)
 	for _, r := range rows {
-		group(r, authServerLabel(r), fmt.Sprint(len(r.Zones)), ootsCell(r, into))
+		group(r, authServerLabel(r), fmt.Sprint(len(r.Zones)), ootsCell(r, into, rowed))
 	}
 	// The evicted servers' counts, folded together, under the servers' rows
 	// and in the TOTAL, as client-transports shows its evicted clients'.
@@ -438,7 +441,13 @@ func ootsPart(t string, w uint8, port uint16, dohPath string, dohHTTP []string) 
 // Records whose target was left out for want of a Secure path end the cell,
 // "IGNORED: N unvalidated redirects": the resolver counts them each time it
 // reads the signal, and keeps no names.
-func ootsCell(r tdns.ImrAuthTransportsRow, into map[string]string) string {
+//
+// rowed holds the hosts that have a TARGET row in the report (targetRows). A
+// host without one (a zone's report, or a -s that selects the nameserver and
+// not the host) has what this nameserver sends there in parentheses after
+// it, so that the cell still shows it: "REDIRECT: doh.example. (doh:100
+// path:/q{?dns})". The same goes for the last host of an alias.
+func ootsCell(r tdns.ImrAuthTransportsRow, into map[string]string, rowed map[string]bool) string {
 	if r.Target {
 		if s := into[nameKey(r.Server)]; s != "" {
 			return "TARGET: " + s
@@ -446,6 +455,15 @@ func ootsCell(r tdns.ImrAuthTransportsRow, into map[string]string) string {
 		return "TARGET" // no nameserver in the report sends anything here now
 	}
 	own, hosts := splitRedirects(r)
+	sent := sentTo(r)
+	// withSent is host, followed by what r sends there when the report has
+	// no TARGET row for it.
+	withSent := func(host string) string {
+		if s := sent[nameKey(host)]; s != "" && !rowed[nameKey(host)] {
+			return host + " (" + s + ")"
+		}
+		return host
+	}
 	var alias []string
 	for _, owner := range r.SignalAlias {
 		alias = append(alias, withoutDNSLabel(owner))
@@ -454,8 +472,10 @@ func ootsCell(r tdns.ImrAuthTransportsRow, into map[string]string) string {
 		hosts = slices.DeleteFunc(hosts, func(h string) bool { return sameName(h, alias[n-1]) })
 	}
 	var parts []string
-	if len(alias) > 0 {
-		parts = append(parts, "ALIAS: "+strings.Join(alias, " -> "))
+	if n := len(alias); n > 0 {
+		last := slices.Clone(alias)
+		last[n-1] = withSent(last[n-1])
+		parts = append(parts, "ALIAS: "+strings.Join(last, " -> "))
 	}
 	switch {
 	case len(own) > 0:
@@ -468,7 +488,11 @@ func ootsCell(r tdns.ImrAuthTransportsRow, into map[string]string) string {
 		}
 	}
 	if len(hosts) > 0 {
-		parts = append(parts, "REDIRECT: "+strings.Join(hosts, ", "))
+		shown := make([]string, len(hosts))
+		for i, h := range hosts {
+			shown[i] = withSent(h)
+		}
+		parts = append(parts, "REDIRECT: "+strings.Join(shown, ", "))
 	}
 	switch n := r.IgnoredRedirects; {
 	case n == 1:
@@ -508,21 +532,8 @@ func redirectsInto(rows []tdns.ImrAuthTransportsRow) map[string]string {
 		if r.Target {
 			continue
 		}
-		parts := map[string][]string{}
-		var order []string
-		for _, t := range orderedTransports(r.Signal) {
-			h := r.SignalTargets[t]
-			if h == "" || sameName(h, r.Server) {
-				continue
-			}
-			k := nameKey(h)
-			if _, seen := parts[k]; !seen {
-				order = append(order, k)
-			}
-			parts[k] = append(parts[k], ootsPart(t, r.Signal[t], r.SignalPorts[t], r.SignalDoHPath, r.SignalDoHHTTP))
-		}
-		for _, k := range order {
-			byTarget[k] = append(byTarget[k], from{text: strings.Join(parts[k], " "), server: r.Server})
+		for k, text := range sentTo(r) {
+			byTarget[k] = append(byTarget[k], from{text: text, server: r.Server})
 		}
 	}
 	out := map[string]string{}
@@ -541,6 +552,40 @@ func redirectsInto(rows []tdns.ImrAuthTransportsRow) map[string]string {
 			l = append(l, f.text+" (from "+strings.TrimSuffix(f.server, ".")+")")
 		}
 		out[k] = strings.Join(l, "; ")
+	}
+	return out
+}
+
+// sentTo is, per host r's signal sends transports to (nameKey), those
+// transports with their weights, ports and paths (ootsPart), in the order of
+// the table's columns. None for a target's row.
+func sentTo(r tdns.ImrAuthTransportsRow) map[string]string {
+	if r.Target {
+		return nil
+	}
+	parts := map[string][]string{}
+	for _, t := range orderedTransports(r.Signal) {
+		h := r.SignalTargets[t]
+		if h == "" || sameName(h, r.Server) {
+			continue
+		}
+		k := nameKey(h)
+		parts[k] = append(parts[k], ootsPart(t, r.Signal[t], r.SignalPorts[t], r.SignalDoHPath, r.SignalDoHHTTP))
+	}
+	out := make(map[string]string, len(parts))
+	for k, p := range parts {
+		out[k] = strings.Join(p, " ")
+	}
+	return out
+}
+
+// targetRows is the hosts (nameKey) that have a TARGET row in rows.
+func targetRows(rows []tdns.ImrAuthTransportsRow) map[string]bool {
+	out := map[string]bool{}
+	for _, r := range rows {
+		if r.Target {
+			out[nameKey(r.Server)] = true
+		}
 	}
 	return out
 }
