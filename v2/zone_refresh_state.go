@@ -149,6 +149,7 @@ func (zd *ZoneData) noteSuccessfulRefresh(serial uint32) {
 
 	zd.mu.Lock()
 	zd.LatestRefresh = now
+	zd.confirmedBounds = liveRefreshBounds()
 	zd.mu.Unlock()
 
 	if zd.KeyDB == nil {
@@ -281,6 +282,11 @@ const expireMargin = 5 * time.Second
 // of 30 we still probe every 60 s, and a copy held for 45 s would be dropped
 // between probes. The SOA that is served is not changed.
 //
+// The bounds are those in force when the copy was last confirmed. A reload
+// that lowers them does not move the next probe, so it must not shorten what
+// the copy is held for either: the new bounds count from the next
+// confirmation.
+//
 // An SOA with EXPIRE, REFRESH and RETRY all 0 yields no interval at all, and
 // is not enforced: 0.
 //
@@ -291,8 +297,14 @@ func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 		return 0
 	}
 	published := time.Duration(soa.Expire) * time.Second
+	zd.mu.Lock()
+	bounds := zd.confirmedBounds
+	zd.mu.Unlock()
+	if bounds == (refreshBounds{}) {
+		bounds = liveRefreshBounds()
+	}
 	// Summed in a wider type: two large uint32s would wrap into a tiny floor.
-	floor := time.Duration(uint64(clampRefresh(soa.Refresh))+uint64(clampRefresh(soa.Retry)))*time.Second + expireMargin
+	floor := time.Duration(uint64(bounds.clamp(soa.Refresh))+uint64(bounds.clamp(soa.Retry)))*time.Second + expireMargin
 	if published >= floor {
 		return published
 	}

@@ -1542,20 +1542,31 @@ const (
 	defaultMaxRefresh uint32 = 8 * 3600 // 8 hours
 )
 
-// clampRefresh holds an SOA REFRESH or RETRY within service.minrefresh and
-// service.maxrefresh, or the bounds above: the interval actually used. The
-// lower bound wins when the two cross. A negative value in the config reads as
+// refreshBounds are what an SOA REFRESH or RETRY is held within.
+type refreshBounds struct{ least, most uint32 }
+
+// liveRefreshBounds are service.minrefresh and service.maxrefresh as
+// configured now, or the bounds above. A negative value in the config reads as
 // unset rather than wrapping to ~4 billion seconds.
-func clampRefresh(secs uint32) uint32 {
-	most := defaultMaxRefresh
-	if cfg := ConfLive().MaxRefresh; cfg > 0 {
-		most = uint32(cfg)
-	}
-	least := defaultMinRefresh
+func liveRefreshBounds() refreshBounds {
+	b := refreshBounds{least: defaultMinRefresh, most: defaultMaxRefresh}
 	if cfg := ConfLive().MinRefresh; cfg > 0 {
-		least = uint32(cfg)
+		b.least = uint32(cfg)
 	}
-	return max(min(secs, most), least)
+	if cfg := ConfLive().MaxRefresh; cfg > 0 {
+		b.most = uint32(cfg)
+	}
+	return b
+}
+
+// clamp is the interval actually used for an SOA value. The lower bound wins
+// when the two cross.
+func (b refreshBounds) clamp(secs uint32) uint32 {
+	return max(min(secs, b.most), b.least)
+}
+
+func clampRefresh(secs uint32) uint32 {
+	return liveRefreshBounds().clamp(secs)
 }
 
 // FindSoaRetry returns how long to wait before retrying a FAILED refresh.
