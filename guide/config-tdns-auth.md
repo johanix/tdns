@@ -1401,9 +1401,10 @@ its own signal:
 _dns.authoritative.arpa. 10800 IN SVCB 1 . alpn="h2" port="8443" dohpath="/dns-query{?dns}" oots="doh:5"
 ```
 
-`authoritative.arpa` is served locally, before any zone: every other name
-and type under it gets NODATA. The answer is authoritative, has RA clear,
-and is never signed, so a client takes it as a hint. Without
+`authoritative.arpa` is served locally, before any zone, also by a server
+that serves no zones: every other name and type under it gets NODATA. The
+answer is authoritative, has RA clear, and is never signed, not even when
+the query carries a KeyState option, so a client takes it as a hint. Without
 `type: svcb` the answer is NODATA. This is an experiment: no client
 verifies an endpoint found this way, and no special-use name is
 registered. `authoritative-arpa: false` turns it off, and those names are

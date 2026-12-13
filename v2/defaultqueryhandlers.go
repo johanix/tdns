@@ -49,6 +49,15 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 
 	lgHandler.Debug("query received", "qname", qname, "opcode", dns.OpcodeToString[r.Opcode], "opcodeNum", r.Opcode, "DO", msgoptions.DO, "qtype", dns.TypeToString[qtype], "from", w.RemoteAddr())
 
+	// authoritative.arpa is served locally, before anything else: before any
+	// zone, hosted root included, and before a KeyState option is looked at,
+	// so the answer never carries one and is never signed
+	// (authoritative_arpa.go).
+	if conf.answersAuthoritativeArpa(qname) {
+		conf.answerAuthoritativeArpa(w, r, msgoptions)
+		return nil
+	}
+
 	// If the query contains a KeyState EDNS(0) option and we are a parent zone,
 	// process the KeyState request and wrap the ResponseWriter to attach the
 	// response option to whatever DNS reply is sent. Per draft-berra-dnsop-keystate-03,
@@ -90,13 +99,6 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 		}
 		lgHandler.Warn("bad error channel query format, expected '_er.' prefix", "qname", qname)
 		replyRcode(w, r, msgoptions, dns.RcodeRefused)
-		return nil
-	}
-
-	// authoritative.arpa is served locally, before any zone, hosted root
-	// included (authoritative_arpa.go).
-	if conf.answersAuthoritativeArpa(qname) {
-		conf.answerAuthoritativeArpa(w, r, msgoptions)
 		return nil
 	}
 
@@ -307,7 +309,8 @@ func agentAnswersKeyStateInquiry(zd *ZoneData, qtype uint16, opts *edns0.MsgOpti
 // (b) app type is Agent (agent gets an autozone from SetupAgent, needed for
 // SOA/AXFR), or (c) dynamic zones can appear at runtime (persisted dynamic
 // config, or API zone-adds allowed) — a zone-less server that mints its first
-// zone via `zone add` must not REFUSE its queries.
+// zone via `zone add` must not REFUSE its queries. A tdns-auth that gets
+// none of these gets AuthoritativeArpaQueryHandler instead (queryHandlerFor).
 // Apps that need .server. query support should register ServerQueryHandler themselves.
 func RegisterDefaultQueryHandlers(conf *Config) error {
 	// Register default query handler if we will have zones to serve:
@@ -315,16 +318,31 @@ func RegisterDefaultQueryHandlers(conf *Config) error {
 	// - agent (autozone is created later in SetupAgent; handler will serve SOA/AXFR at query time)
 	// - dynamic zones possible: persisted dynamic zones load at startup
 	//   (LoadDynamicZoneFiles) and API adds create zones at runtime
+	h := queryHandlerFor(conf)
+	if h == nil {
+		lgHandler.Debug("no zones configured and not agent, skipping default query handler registration")
+		return nil
+	}
+	if err := RegisterQueryHandler(0, h); err != nil {
+		return err
+	}
+	lgHandler.Debug("registered default query handler")
+	return nil
+}
+
+// queryHandlerFor is the catch-all query handler conf's daemon gets:
+// DefaultQueryHandler where it will have zones to serve (see
+// RegisterDefaultQueryHandlers), else, for tdns-auth,
+// AuthoritativeArpaQueryHandler, so a server with no zones answers
+// authoritative.arpa too; else none.
+func queryHandlerFor(conf *Config) QueryHandlerFunc {
 	needDefault := conf != nil && (len(conf.Zones) > 0 || Globals.App.Type == AppTypeAgent ||
 		conf.DynamicZones.ConfigFile != "" || len(conf.DynamicZones.Dynamic.Allowed) > 0)
-	if needDefault {
-		if err := RegisterQueryHandler(0, DefaultQueryHandler); err != nil {
-			return err
-		}
-		lgHandler.Debug("registered default zone-based query handler")
-	} else {
-		lgHandler.Debug("no zones configured and not agent, skipping default query handler registration")
+	switch {
+	case needDefault:
+		return DefaultQueryHandler
+	case Globals.App.Type == AppTypeAuth:
+		return AuthoritativeArpaQueryHandler
 	}
-
 	return nil
 }

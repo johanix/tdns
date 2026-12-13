@@ -1,10 +1,12 @@
 package tdns
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
 
+	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 	"github.com/mitchellh/mapstructure"
 	"gopkg.in/yaml.v3"
@@ -235,5 +237,108 @@ func TestAuthoritativeArpaOptionDecodes(t *testing.T) {
 		if slices.ContainsFunc(md.Unused, func(u string) bool { return strings.Contains(strings.ToLower(u), "authoritative-arpa") }) {
 			t.Errorf("%q: the key is reported unused: %v", tc.line, md.Unused)
 		}
+	}
+}
+
+// An identity whose _dns owner is in a hosted root zone is at home here: the
+// root is the zone for every name no other hosted zone holds (FindZoneOrRoot),
+// so its records are the answer, not the signal laid out from
+// service.transport.
+func TestAuthoritativeArpaFindsTheIdentityInAHostedRoot(t *testing.T) {
+	root := testZone(t, ".", `.	3600	IN	SOA	a.root.test. hostmaster.root.test. 1 7200 1800 604800 7200
+.	3600	IN	NS	a.root.test.
+a.root.test.	3600	IN	A	127.0.0.1
+_dns.ns1.root.test.	300	IN	SVCB	1 . oots="dot:30"
+`)
+	registerZones(t, root)
+	arpaServer(t, func(c *Config) {
+		c.Service.Identities = []string{"ns1.root.test."}
+		c.Service.Transport = TransportConf{Type: "svcb", Signal: "doh:50"}
+	})
+
+	m := askArpa(t, authoritativeArpaOwner, dns.TypeSVCB)
+	checkLocal(t, m)
+	if len(m.Answer) != 1 || !strings.Contains(m.Answer[0].String(), `1 . oots="dot:30"`) {
+		t.Fatalf("answer %v, want the root zone's record for the identity", m.Answer)
+	}
+}
+
+// A query for authoritative.arpa that carries a KeyState option is answered
+// locally, before the option is looked at: no KeyState option is attached
+// and nothing is signed, although a childsync zone hosted here, with an
+// UPDATE Receiver key to sign with, is a parent of the name.
+func TestAuthoritativeArpaIgnoresKeyState(t *testing.T) {
+	prevKdb := Conf.Internal.KeyDB
+	t.Cleanup(func() { Conf.Internal.KeyDB = prevKdb })
+	kdb := newTestKeyDB(t)
+	Conf.Internal.KeyDB = kdb
+	arpa := testZone(t, "arpa.", `arpa.	3600	IN	SOA	ns.arpa. hostmaster.arpa. 1 7200 1800 604800 7200
+arpa.	3600	IN	NS	ns.arpa.
+ns.arpa.	3600	IN	A	127.0.0.1
+`)
+	registerZones(t, arpa)
+	arpa.KeyDB = kdb
+	arpa.Options = map[ZoneOption]bool{OptChildSync: true}
+	// With the UPDATE Receiver's key the KeyState option would be attached
+	// and signed: without one it is left off (fail closed), and the test
+	// would pass whether the option was looked at or not.
+	keyStateReceiver(t, kdb, arpa.ZoneName)
+	arpaServer(t, func(c *Config) {
+		c.Service.Transport = TransportConf{Type: "svcb", Signal: "dot:10"}
+	})
+
+	m := askKeyStateFor(t, authoritativeArpaOwner, dns.TypeSVCB, 4711)
+	checkLocal(t, m)
+	if len(m.Answer) == 0 {
+		t.Fatalf("answer %v, want the signal", m.Answer)
+	}
+	if _, found := edns0.ExtractKeyStateOption(m.IsEdns0()); found {
+		t.Errorf("the local answer carries a KeyState option")
+	}
+	if keyStateSig0(m) != nil {
+		t.Errorf("the local answer is SIG(0)-signed")
+	}
+}
+
+// A tdns-auth with no zones has no DefaultQueryHandler, and gets
+// AuthoritativeArpaQueryHandler in its place: it answers authoritative.arpa
+// and passes every other query on, and these too with the option off, so
+// they go as they went before.
+func TestAuthoritativeArpaOnAZonelessAuth(t *testing.T) {
+	arpaServer(t, func(c *Config) {
+		c.Service.Transport = TransportConf{Type: "svcb", Signal: "dot:10"}
+	})
+	zoneless := &Config{}
+	h := queryHandlerFor(zoneless)
+	if h == nil {
+		t.Fatal("a zone-less tdns-auth gets no query handler")
+	}
+	ask := func(qname string) (*fakeRW, error) {
+		req := new(dns.Msg)
+		req.SetQuestion(qname, dns.TypeSVCB)
+		rw := &fakeRW{remote: udpAddr("127.0.0.1")}
+		err := h(context.Background(), &DnsQueryRequest{ResponseWriter: rw, Msg: req, Qname: qname, Qtype: dns.TypeSVCB})
+		return rw, err
+	}
+	rw, err := ask(authoritativeArpaOwner)
+	if err != nil || rw.written == nil || len(rw.written.Answer) == 0 {
+		t.Fatalf("authoritative.arpa: err %v, reply %v; want the signal", err, rw.written)
+	}
+	checkLocal(t, rw.written)
+	if rw, err := ask("_dns.ns1.example."); err != ErrNotHandled || rw.written != nil {
+		t.Errorf("another name: err %v, reply %v; want it passed on", err, rw.written)
+	}
+	off := false
+	Conf.Service.Transport.AuthoritativeArpa = &off
+	Conf.publishRuntimeConfig()
+	if rw, err := ask(authoritativeArpaOwner); err != ErrNotHandled || rw.written != nil {
+		t.Errorf("option off: err %v, reply %v; want it passed on", err, rw.written)
+	}
+
+	// Only tdns-auth: another zone-less app gets no handler, and one with
+	// zones gets DefaultQueryHandler, which answers it itself.
+	Globals.App.Type = AppTypeImr
+	if queryHandlerFor(zoneless) != nil {
+		t.Errorf("a zone-less tdns-imr gets a query handler")
 	}
 }

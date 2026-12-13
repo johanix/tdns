@@ -5,6 +5,7 @@
 package tdns
 
 import (
+	"context"
 	"strings"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -22,9 +23,11 @@ import (
 // the owner the client asked about. It is unsigned, and only a hint: no
 // verification is built, nor a PTR step.
 //
-// authoritative.arpa is served locally, before any zone, as RFC 9462 section
-// 6.4 has a resolver serve resolver.arpa: every other name and type at or
-// under it is NODATA. The answer is AA, RA clear, with no DNSSEC records.
+// authoritative.arpa is served locally, before any zone and before a KeyState
+// option is looked at, as RFC 9462 section 6.4 has a resolver serve
+// resolver.arpa: every other name and type at or under it is NODATA. The
+// answer is AA, RA clear, with no DNSSEC records. A tdns-auth with no zones
+// answers it too (AuthoritativeArpaQueryHandler).
 // service.transport.authoritative-arpa: false turns it off, and the server
 // then answers these names as before, from its zones or REFUSED.
 
@@ -48,6 +51,20 @@ func (conf *Config) answersAuthoritativeArpa(qname string) bool {
 		return false
 	}
 	return conf.transportSignalConfig().Service.Transport.authoritativeArpaOn()
+}
+
+// AuthoritativeArpaQueryHandler is the catch-all query handler of a tdns-auth
+// that serves no zones and so has no DefaultQueryHandler (queryHandlerFor):
+// it answers authoritative.arpa, as DefaultQueryHandler does, and passes
+// every other query on, and these too with the option off, so they go as
+// they went before.
+func AuthoritativeArpaQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
+	conf := &Conf
+	if !conf.answersAuthoritativeArpa(req.Qname) {
+		return ErrNotHandled
+	}
+	conf.answerAuthoritativeArpa(req.ResponseWriter, req.Msg, req.Options)
+	return nil
 }
 
 // answerAuthoritativeArpa answers a query at or under authoritative.arpa
@@ -106,11 +123,12 @@ func authoritativeArpaRecords(c *Config, owner string) []dns.RR {
 }
 
 // servedSVCBAt is the SVCB RRset at name as this server serves it: from the
-// most specific zone it hosts that holds name, while that zone answers
+// most specific zone it hosts that holds name, a hosted root holding every
+// name no other zone does (FindZoneOrRoot), while that zone answers
 // queries (servesQueries), from its servable snapshot, and not below a zone
 // cut. Nil when there is none.
 func servedSVCBAt(name string) []dns.RR {
-	home := FindZone(name)
+	home := FindZoneOrRoot(name)
 	if home == nil || !home.servesQueries() {
 		return nil
 	}
