@@ -104,8 +104,8 @@ func postAuthZoneSizes(api *tdns.ApiClient, zones []string) (tdns.ZoneSizesRepor
 	return *resp.ZoneSizes, nil
 }
 
-// formatZoneSizes renders the report, verdict first: the zones waiting for a
-// newer serial because the cap refused their transfer, then the totals and
+// formatZoneSizes renders the report, verdict first: the zones the cap holds
+// because it refused their transfer, then the totals and
 // the cap, then each refusal, then a table of every zone, largest first. No
 // line is wider than zoneSizesWidth, except a zone name or address too long
 // for it. filtered says the zones were asked for by name.
@@ -139,7 +139,7 @@ func formatZoneSizes(rep tdns.ZoneSizesReport, filtered bool) string {
 
 	switch {
 	case waiting > 0:
-		fmt.Fprintf(&b, "%d %s waiting for a newer serial: the cap refused %s\n",
+		fmt.Fprintf(&b, "%d %s held: the cap refused %s\n",
 			waiting, plural(waiting, "zone is", "zones are"),
 			plural(waiting, "its transfer", "their transfers"))
 	case len(refused) > 0:
