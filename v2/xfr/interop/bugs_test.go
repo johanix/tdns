@@ -57,8 +57,8 @@ func TestDuplicateSpellingLostByIXFR(t *testing.T) {
 }
 
 // An RRset of 64 to 65 KB can be served in one TCP response and may be spread
-// over several messages of a transfer. Publish accepts it; the transfer out
-// gives up on it, and no secondary ever gets the zone.
+// over several messages of a transfer. Publish accepts it, and the transfer out
+// sends it in a message of its own.
 func TestRRsetPast64000Bytes(t *testing.T) {
 	requireRig(t)
 	const under, over = "under.test.", "over.test."
