@@ -71,7 +71,7 @@ type PeerConf struct {
 	// XoT (XFR-over-TLS, RFC 9103) fields. All optional; an empty Transport
 	// means Do53 and preserves pre-XoT behavior exactly. TSIG (Key) remains
 	// orthogonal: RFC 9103 allows TSIG and TLS together, so a peer may have
-	// both a TLS auth mode and a TSIG key. Validated by validatePeerXoT.
+	// both a TLS auth mode and a TSIG key. Validated by ValidatePeerXoT.
 	Transport string   `yaml:"transport" mapstructure:"transport"` // "" | do53 | dot
 	TLSAuth   string   `yaml:"tls-auth" mapstructure:"tls-auth"`   // pin | dane | pkix (required for dot)
 	TLSName   string   `yaml:"tls-name" mapstructure:"tls-name"`   // SNI + DANE base name; defaults to the Addr hostname
@@ -242,7 +242,7 @@ func DefaultPortForPeer(p PeerConf) string {
 }
 
 // PeerUsesDoT reports whether this peer is configured for XFR-over-TLS.
-// validatePeerXoT lowercases Transport on the static config path, but
+// ValidatePeerXoT lowercases Transport on the static config path, but
 // PeerConfs built programmatically (API/dynamic zones) may not have been
 // normalized — so compare case-insensitively rather than assume. Getting
 // this wrong silently downgrades an intended DoT pull to plaintext Do53.

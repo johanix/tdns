@@ -48,6 +48,10 @@ const (
 	TransportDo53 = xfr.TransportDo53
 	TransportDoT  = xfr.TransportDoT
 
+	TLSAuthPin  = xfr.TLSAuthPin
+	TLSAuthDANE = xfr.TLSAuthDANE
+	TLSAuthPKIX = xfr.TLSAuthPKIX
+
 	MechPrefix  = xfr.MechPrefix
 	MechTsig    = xfr.MechTsig
 	MechTLSPin  = xfr.MechTLSPin
@@ -78,6 +82,11 @@ var (
 	TsigSigningHandler = xfr.TsigSigningHandler
 	StampTsigForPeer   = xfr.StampTsigForPeer
 	IsIxfr             = xfr.IsIxfr
+
+	SPKISHA256              = xfr.SPKISHA256
+	VerifyCertAgainstTlsaRR = xfr.VerifyCertAgainstTlsaRR
+	validatePeerXoT         = xfr.ValidatePeerXoT
+	checkPEMCertFile        = xfr.CheckPEMCertFile
 
 	matchACL                = xfr.MatchACL
 	ipSpecMatch             = xfr.IPSpecMatch

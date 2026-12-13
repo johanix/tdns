@@ -467,7 +467,7 @@ send early data with such a ticket, so Knot is at fault. tdns is nevertheless
 the party that breaks, and cannot fix it in Knot.
 
 **Candidate mitigation, untested.** Setting `SessionTicketsDisabled: true` in
-`ServerTLSConfigForDoT` (`v2/xot.go:299`, shared by the auth and agent
+`ServerTLSConfigForDoT` (`v2/xot.go`, shared by the auth and agent
 listeners) would stop tdns from issuing tickets at all, so
 Knot would never attempt resumption and every connection would be a full
 handshake — which succeeds today, as the alternating pattern shows. The cost is
@@ -482,7 +482,7 @@ that offers 0-RTT talking to a Go TLS server, so it appears only with Knot
 *downstream* of tdns. tdns as the client cannot produce it:
 
 - tdns never sets `ClientSessionCache` on its XoT client config
-  (`v2/xot.go:182`; the field appears nowhere in `v2/`), and Go's client only
+  (`ClientTLSConfig`, `v2/xfr/xot.go`; the field appears nowhere in `v2/`), and Go's client only
   attempts resumption when that cache is non-nil
   (`crypto/tls/handshake_client.go:354`). Every outbound XoT connection tdns
   makes is therefore a full handshake.
@@ -523,7 +523,7 @@ secondary had any difficulty with it — all three followed the increase.
 
 - **DANE / TLSA.** Not attempted here: this testbed is the wrong shape for it.
   Scoped for a later session in §9.
-  The lookup goes strictly through the built-in IMR (`v2/xot.go:353`) with no
+  The lookup goes strictly through the built-in IMR (`v2/xot.go`) with no
   forwarder fallback, so the IMR must iteratively resolve `_853._tcp.<name>`
   and DNSSEC-validate the answer. On a Mac on a private network that means
   synthesising a chain locally, and stub auth servers are addressed as bare IPs
@@ -602,7 +602,7 @@ less: the interesting direction is tdns validating somebody else's certificate.
 
 ### What the setup requires
 
-The lookup runs strictly through the built-in IMR (`v2/xot.go:353`,
+The lookup runs strictly through the built-in IMR (`v2/xot.go`,
 `lookupTLSAValidatedIMR`) with no forwarder fallback, and fails closed — no
 IMR, a failed lookup, or a not-provably-secure RRset all abort the transfer.
 That shapes the requirements:

@@ -55,8 +55,13 @@ type Key struct {
 
 // Keys is a Security over TSIG secrets held in memory, by key name. The zero
 // value holds none and is ready to use, and keys may be set and deleted while a
-// Server uses them. It does not do XoT: a peer configured for DoT is an error.
+// Server uses them. It does XoT when XoT is set: without it a peer configured
+// for DoT is an error.
 type Keys struct {
+	// XoT, when set, is what Keys brings to a connection over TLS. Set it
+	// before the first connection.
+	XoT *XoTSettings
+
 	mu     sync.RWMutex
 	byName map[string]Key // by keyID
 }
@@ -100,10 +105,13 @@ func (k *Keys) lookup(name string) (string, string, bool) {
 func (k *Keys) Provider() dns.TsigProvider { return HmacProvider{Lookup: k.lookup} }
 
 func (k *Keys) ClientTLSConfigForPeer(peer PeerConf) (*tls.Config, error) {
-	if PeerUsesDoT(peer) {
+	if !PeerUsesDoT(peer) {
+		return nil, nil
+	}
+	if k.XoT == nil {
 		return nil, fmt.Errorf("xfr: peer %s: transport dot needs a Security that provides TLS settings", peer.Addr)
 	}
-	return nil, nil
+	return ClientTLSConfig(peer, k.XoT.Certificate, validatedOnly(k.XoT.LookupTLSA), nil)
 }
 
 func (k *Keys) TsigForPeer(keyName string) (dns.TsigProvider, string, error) {
