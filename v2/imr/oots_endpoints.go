@@ -196,7 +196,7 @@ func (imr *Imr) resolveEndpoint(server *cache.AuthServer, zone *cache.Zone, addr
 	if !known {
 		return own, nil
 	}
-	pick := imr.chooseEndpointAddr(target, zone, addrs, ep.Port, t)
+	pick := imr.chooseEndpointAddr(target, zone, addrs, ep.Port, t, t == core.TransportDoH && ep.NoH2)
 	if fallsBackToPort53(t) && (pick == "" || (imr.FamilyTracker.IsSuspect(cache.FamilyOf(pick)) && imr.healthyEndpoint(server, zone, addr, t))) {
 		return own, nil
 	}
@@ -236,10 +236,10 @@ type dohClientKey struct {
 
 // dohClientCache is the DoH clients made per endpoint (dohClientKey), over
 // HTTP/2 and HTTP/3 alike, at most limit of them: when a new one would make
-// more, the one used longest ago is dropped and its idle connections (TCP or
-// QUIC) closed. A request it has in flight is not
-// cut off, and an attempt that still holds the dropped client can go on using
-// it; the next attempt to that endpoint gets a new client.
+// more, the one used longest ago is dropped and its connections (TCP or QUIC)
+// closed once no exchange is going through it (dohCachedClient). An attempt
+// that still holds the dropped client can go on using it; the next attempt to
+// that endpoint gets a new client.
 type dohClientCache struct {
 	mu      sync.Mutex
 	limit   int
@@ -250,7 +250,83 @@ type dohClientCache struct {
 type dohClientEntry struct {
 	key    dohClientKey
 	client *core.DNSClient
+	handle *dohCachedClient // what get gives out for it, one per entry
+
+	mu      sync.Mutex // inUse and dropped, and closing client's connections
+	inUse   int        // exchanges going through client now
+	dropped bool       // out of the cache: closed when inUse is 0
 }
+
+// dohCachedClient is a client of the cache, as an attempt gets it. Each
+// exchange through it holds the client until it returns, the response read
+// in full, so that a drop from the cache does not close the connection a
+// response is still arriving on. On HTTP/3 it would: quic-go releases a
+// connection once RoundTrip has the response headers, before the body is
+// read, and CloseIdleConnections then closes the QUIC connection under it.
+// The exchange that ends last closes the dropped client's connections, which
+// nothing else would close before QUIC's idle timeout. HTTP/2 and HTTP/1.1
+// keep a connection with a response body open out of CloseIdleConnections'
+// reach, and net/http closes an HTTP/1.1 connection that goes idle after it.
+type dohCachedClient struct {
+	ent *dohClientEntry
+}
+
+func (c *dohCachedClient) hold() {
+	c.ent.mu.Lock()
+	c.ent.inUse++
+	c.ent.mu.Unlock()
+}
+
+func (c *dohCachedClient) release() {
+	c.ent.mu.Lock()
+	defer c.ent.mu.Unlock()
+	c.ent.inUse--
+	if c.ent.dropped && c.ent.inUse == 0 {
+		c.ent.closeConns()
+	}
+}
+
+// drop marks e out of the cache, and closes its client's connections unless
+// an exchange is going through it: the last one to end closes them.
+func (e *dohClientEntry) drop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.dropped = true
+	if e.inUse == 0 {
+		e.closeConns()
+	}
+}
+
+// closeConns closes the client's connections, all idle: called under e.mu
+// with no exchange going through it, and none can start until it returns.
+func (e *dohClientEntry) closeConns() {
+	if e.client != nil && e.client.HTTPClient != nil {
+		e.client.HTTPClient.CloseIdleConnections()
+	}
+}
+
+func (c *dohCachedClient) TransportKind() core.Transport { return c.ent.client.TransportKind() }
+
+func (c *dohCachedClient) Exchange(msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, error) {
+	c.hold()
+	defer c.release()
+	return c.ent.client.Exchange(msg, server, debug)
+}
+
+func (c *dohCachedClient) ExchangeWithResult(msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, core.ExchangeResult, error) {
+	c.hold()
+	defer c.release()
+	return c.ent.client.ExchangeWithResult(msg, server, debug)
+}
+
+func (c *dohCachedClient) ExchangeContextWithResult(ctx context.Context, msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, core.ExchangeResult, error) {
+	c.hold()
+	defer c.release()
+	return c.ent.client.ExchangeContextWithResult(ctx, msg, server, debug)
+}
+
+// client is the *core.DNSClient c goes through.
+func (c *dohCachedClient) client() *core.DNSClient { return c.ent.client }
 
 func newDoHClientCache(limit int) *dohClientCache {
 	return &dohClientCache{limit: limit, entries: map[dohClientKey]*list.Element{}, lru: list.New()}
@@ -258,31 +334,30 @@ func newDoHClientCache(limit int) *dohClientCache {
 
 // get is the client for key: the one held, or else the one mk makes, which is
 // then held. mk makes no connection, so it is called under the lock.
-func (cc *dohClientCache) get(key dohClientKey, mk func() *core.DNSClient) *core.DNSClient {
+func (cc *dohClientCache) get(key dohClientKey, mk func() *core.DNSClient) *dohCachedClient {
 	cc.mu.Lock()
 	if e, ok := cc.entries[key]; ok {
 		cc.lru.MoveToFront(e)
-		c := e.Value.(*dohClientEntry).client
+		ent := e.Value.(*dohClientEntry)
 		cc.mu.Unlock()
-		return c
+		return ent.handle
 	}
-	c := mk()
-	cc.entries[key] = cc.lru.PushFront(&dohClientEntry{key: key, client: c})
-	var dropped []*core.DNSClient
+	ent := &dohClientEntry{key: key, client: mk()}
+	ent.handle = &dohCachedClient{ent: ent}
+	cc.entries[key] = cc.lru.PushFront(ent)
+	var dropped []*dohClientEntry
 	for cc.lru.Len() > cc.limit {
 		e := cc.lru.Back()
-		ent := e.Value.(*dohClientEntry)
+		old := e.Value.(*dohClientEntry)
 		cc.lru.Remove(e)
-		delete(cc.entries, ent.key)
-		dropped = append(dropped, ent.client)
+		delete(cc.entries, old.key)
+		dropped = append(dropped, old)
 	}
 	cc.mu.Unlock()
 	for _, d := range dropped {
-		if d != nil && d.HTTPClient != nil {
-			d.HTTPClient.CloseIdleConnections()
-		}
+		d.drop()
 	}
-	return c
+	return ent.handle
 }
 
 // len is how many clients the cache holds.
@@ -465,7 +540,14 @@ func (imr *Imr) clientDefaultPort(t core.Transport) uint16 {
 // address, and tryServer dials it only for a tuple that holds that probe. A
 // udp or tcp endpoint gives way to the nameserver's own healthy port 53
 // instead (resolveEndpoint). "" when none is left.
-func (imr *Imr) chooseEndpointAddr(target *cache.AuthServer, zone *cache.Zone, addrs []string, port uint16, t core.Transport) string {
+//
+// h3Only is DoH that the signal offers over HTTP/3 alone (dohH3Only): then
+// an address whose h3 is backed off is left out too, as dohUsable would
+// refuse it. Ranked with the rest, its RTT from before h3 failed could put
+// it ahead of a healthy address, and the attempt would then be dropped
+// rather than sent to the healthy one. With h2 offered as well, h2 carries
+// the attempt where h3 is backed off, so the address stays in.
+func (imr *Imr) chooseEndpointAddr(target *cache.AuthServer, zone *cache.Zone, addrs []string, port uint16, t core.Transport, h3Only bool) string {
 	allowHostLocal := imr.allowHostLocalServers()
 	type cand struct {
 		addr    string
@@ -478,6 +560,9 @@ func (imr *Imr) chooseEndpointAddr(target *cache.AuthServer, zone *cache.Zone, a
 			continue
 		}
 		if !endpointUsable(target, zone, a, port, t) {
+			continue
+		}
+		if h3Only && !target.IsEndpointAddrAvailable(a, port, core.TransportDoH3) {
 			continue
 		}
 		rtt, ok := target.GetEndpointAddrRTT(a, port, t)

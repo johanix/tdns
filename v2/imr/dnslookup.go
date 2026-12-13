@@ -2890,10 +2890,23 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 			eerr = errEndpointSuspectFamily{server: server.Name, target: target, transport: eff}
 		case !usable:
 			eerr = errEndpointUnavailable{server: server.Name, target: target, transport: eff}
-		case eff == core.TransportDoH && !dohUsable(ep):
-			eerr = errDoHH3Unavailable
 		case !dnskeyBypass && sel.tried[passTuple{ep.server, ep.addr, ep.keyPort, eff}]:
 			eerr = errEndpointTried{server: server.Name, target: target, transport: eff}
+		}
+	}
+	// DoH to a service the signal named goes by that name and to the path it
+	// gave (dohClientFor), and over the HTTP version it offers, h3 first where
+	// it is (dohVersionClient); otherwise c as it is. The version is chosen
+	// once, here, before the attempt is counted, and that choice is the check
+	// that DoH has a version to go over (dohUsable, as selection had it): h3
+	// offered alone may have been backed off since selection, by another
+	// query's h3 failure. Then nothing is sent (failingClient), and nothing
+	// is counted or booked. A check apart from the choice would leave a
+	// window between the two for h3 to be backed off in.
+	if eerr == nil && eff == core.TransportDoH {
+		c = imr.dohVersionClient(c, dohClientFor(c, ep), ep)
+		if fc, ok := c.(failingClient); ok {
+			eerr = fc.err
 		}
 	}
 	if eerr != nil {
@@ -2964,23 +2977,9 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	// what we actually care about for prioritization.
 	ep.backoffProbe = probing
 	exchanged = true
-	// DoH to a service the signal named goes by that name and to the path
-	// it gave (dohClientFor); otherwise c as it is.
-	if eff == core.TransportDoH {
-		// And over the HTTP version the signal offers, h3 first where it
-		// is (dohVersionClient).
-		c = imr.dohVersionClient(c, dohClientFor(c, ep), ep)
-	}
 	start := time.Now()
 	r, _, xres, err := core.ExchangeCtxWithResult(ctx, c, m, dial, imr.Debug)
 	rtt := time.Since(start)
-	// DoH with no HTTP version to go over sent nothing (failingClient): no
-	// result about the network, the address family or the endpoint, and a
-	// probe claim is given back as for an attempt not made.
-	if errors.Is(err, errDoHH3Unavailable) {
-		exchanged = false
-		return nil, rtt, eff, endpointDial{}, err
-	}
 	// A TC=1 truncation upgrade is a size-driven fact about this exchange (not a
 	// failure); record it regardless of the subsequent TCP outcome.
 	if xres.Truncated {
@@ -3061,6 +3060,11 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 				ep.server.RecordEndpointAddrFailure(ep.addr, ep.keyPort, bt, qerr)
 			}
 			ep.server.IncrementFailedCounter(xres.WireTransport)
+			if xres.HTTP3 {
+				// And an h3 failure, as h3FirstClient counts the h3
+				// attempts that fail outright: h3's own counters.
+				ep.server.IncrementH3Failed()
+			}
 			return nil, rtt, eff, ep, qerr
 		}
 		// lame: the answer to a probe is lameness (rcodeIsLame) that the

@@ -343,17 +343,17 @@ func TestChooseEndpointAddr(t *testing.T) {
 	server.RecordEndpointAddrFailure("192.0.2.12", 853, core.TransportDoT, nil)
 
 	imr.Options[OptAllowLoopbackNameservers] = "false"
-	if got := imr.chooseEndpointAddr(server, nil, addrs, 853, core.TransportDoT); got != "192.0.2.11" {
+	if got := imr.chooseEndpointAddr(server, nil, addrs, 853, core.TransportDoT, false); got != "192.0.2.11" {
 		t.Errorf("chose %q, want 192.0.2.11", got)
 	}
 	imr.Options[OptAllowLoopbackNameservers] = "true"
-	if got := imr.chooseEndpointAddr(server, nil, addrs, 853, core.TransportDoT); got != "127.0.0.1" {
+	if got := imr.chooseEndpointAddr(server, nil, addrs, 853, core.TransportDoT, false); got != "127.0.0.1" {
 		t.Errorf("with loopback allowed chose %q, want 127.0.0.1", got)
 	}
-	if got := imr.chooseEndpointAddr(server, nil, []string{"192.0.2.12"}, 853, core.TransportDoT); got != "" {
+	if got := imr.chooseEndpointAddr(server, nil, []string{"192.0.2.12"}, 853, core.TransportDoT, false); got != "" {
 		t.Errorf("only a backed-off address: chose %q", got)
 	}
-	if got := imr.chooseEndpointAddr(server, nil, []string{"192.0.2.12"}, 1234, core.TransportDoT); got != "192.0.2.12" {
+	if got := imr.chooseEndpointAddr(server, nil, []string{"192.0.2.12"}, 1234, core.TransportDoT, false); got != "192.0.2.12" {
 		t.Errorf("another port is not backed off: chose %q", got)
 	}
 }
@@ -745,5 +745,27 @@ func TestEndpointFallsBackToPort53(t *testing.T) {
 	self.RecordEndpointAddrFailure("192.0.2.1", 5353, core.TransportDo53, nil)
 	if d, _ := imr.endpointFor(ctx, self, nil, "192.0.2.1", core.TransportDo53); d.port != 0 || d.keyPort != 0 {
 		t.Errorf("udp endpoint backed off: %+v, want port 53", d)
+	}
+}
+
+// For DoH offered over HTTP/3 alone, an address whose h3 is backed off is
+// left out before the addresses are ranked: its RTT from before h3 failed
+// does not put it ahead of a healthy address, to be dropped by tryServer
+// rather than the healthy one dialed. With h2 offered too it stays in: h2
+// carries the attempt there.
+func TestChooseEndpointAddrH3Only(t *testing.T) {
+	imr := newTestImr(t)
+	target := cache.NewAuthServer(pathNS)
+	a, b := "192.0.2.21", "192.0.2.22"
+	target.RecordEndpointAddrRTT(a, 8443, core.TransportDoH, time.Millisecond)
+	target.RecordEndpointAddrFailure(a, 8443, core.TransportDoH3, nil)
+	if got := imr.chooseEndpointAddr(target, nil, []string{a, b}, 8443, core.TransportDoH, true); got != b {
+		t.Errorf("h3 alone: chose %q, want %s, whose h3 is not backed off", got, b)
+	}
+	if got := imr.chooseEndpointAddr(target, nil, []string{a, b}, 8443, core.TransportDoH, false); got != a {
+		t.Errorf("h2 too: chose %q, want %s, the lowest RTT", got, a)
+	}
+	if got := imr.chooseEndpointAddr(target, nil, []string{a}, 8443, core.TransportDoH, true); got != "" {
+		t.Errorf("h3 alone, its only address backed off: chose %q", got)
 	}
 }

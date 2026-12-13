@@ -150,12 +150,22 @@ func (c *h3FirstClient) ExchangeContextWithResult(ctx context.Context, msg *dns.
 	cancel()
 	if err == nil {
 		// The answer is counted by tryServer, with its query's class
-		// (xres.HTTP3).
-		c.server.RecordEndpointAddrSuccess(c.addr, c.port, core.TransportDoH3)
+		// (xres.HTTP3). A reply to some other question is no answer:
+		// tryServer books it as h3's failure (replyMatchesQuery), so it
+		// must not clear h3's backoff here first, or consecutive bad
+		// replies would never back off further than the first.
+		if r != nil && replyMatchesQuery(r, msg) == nil {
+			c.server.RecordEndpointAddrSuccess(c.addr, c.port, core.TransportDoH3)
+		}
 		return r, rtt, xres, nil
 	}
-	if ctx.Err() != nil {
-		// The query was given up, not h3: nothing to book against it.
+	// The query was given up, not h3: nothing to book against it. The
+	// caller's deadline is read from the clock too (ctxEnded), as
+	// core.DNSClient's exchange reads it: an exchange can end at the
+	// deadline before ctx's timer has marked it done. ctx is the caller's
+	// and not ctx3: h3 running out of its own half of the budget, while
+	// the query goes on, is h3's failure.
+	if ctxEnded(ctx, time.Now()) {
 		return r, rtt, xres, err
 	}
 	c.server.RecordEndpointAddrFailure(c.addr, c.port, core.TransportDoH3, err)

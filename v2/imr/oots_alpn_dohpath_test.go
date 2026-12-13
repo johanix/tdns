@@ -6,18 +6,23 @@ package imr
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/core/doh3"
 	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 const dohFront = "doh.front.test."
@@ -139,18 +144,19 @@ func TestDoHClientFor(t *testing.T) {
 		t.Error("an attempt that names no DoH service got another client")
 	}
 	d := endpointDial{addr: "192.0.2.80", dohHost: dohFront, dohPath: "/q{?dns}"}
-	c, ok := dohClientFor(base, d).(*core.DNSClient)
-	if !ok || c == base {
+	cached, ok := dohClientFor(base, d).(*dohCachedClient)
+	if !ok || cached.client() == base {
 		t.Fatal("no client of its own for a named DoH service")
 	}
+	c := cached.client()
 	if c.DoHHost != "doh.front.test" || c.TLSConfig.ServerName != "doh.front.test" || c.DoHPath != "/q" {
 		t.Errorf("client host %q server name %q path %q", c.DoHHost, c.TLSConfig.ServerName, c.DoHPath)
 	}
-	if again := dohClientFor(base, d); again != core.DNSClienter(c) {
+	if again := dohClientFor(base, d); again != core.DNSClienter(cached) {
 		t.Error("a second attempt to the same service got a new client")
 	}
 	d.port = 8443
-	if c, _ := dohClientFor(base, d).(*core.DNSClient); c == nil || c.DoHHost != "doh.front.test:8443" {
+	if c, _ := dohClientFor(base, d).(*dohCachedClient); c == nil || c.client().DoHHost != "doh.front.test:8443" {
 		t.Errorf("at port 8443: client %+v", c)
 	}
 	fake := core.NewFakeDNSClient(core.TransportDoH)
@@ -315,5 +321,85 @@ func TestProbeStubServersUsesTheDoHPath(t *testing.T) {
 		}
 	default:
 		t.Error("the DoH server saw no request")
+	}
+}
+
+// dohReplyAfter is a DoH handler that sends the response headers, signals
+// headers, and sends the body only once release is closed: an exchange
+// reading its response in the meantime.
+func dohReplyAfter(headers chan<- struct{}, release <-chan struct{}) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		body, err := io.ReadAll(req.Body)
+		q := new(dns.Msg)
+		if err != nil || q.Unpack(body) != nil {
+			http.Error(w, "bad query", http.StatusBadRequest)
+			return
+		}
+		out, _ := new(dns.Msg).SetReply(q).Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		headers <- struct{}{}
+		<-release
+		_, _ = w.Write(out)
+	}
+}
+
+// A client dropped from the cache while an exchange reads its response over
+// HTTP/3 is not closed under it. quic-go releases the connection once it has
+// the response headers, before the body is read, so CloseIdleConnections at
+// the drop would close the QUIC connection and fail the exchange. Once the
+// exchange ends, the connection is closed: nothing else would close it
+// before QUIC's idle timeout.
+func TestDoHClientCacheKeepsAnH3ExchangeInFlight(t *testing.T) {
+	cert, _ := newUpstreamTestCert(t)
+	headers, release := make(chan struct{}, 1), make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conns := make(chan *quic.Conn, 4)
+	srv := &http3.Server{Handler: dohReplyAfter(headers, release),
+		TLSConfig: http3.ConfigureTLSConfig(&tls.Config{Certificates: []tls.Certificate{cert}}),
+		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
+			conns <- c
+			return ctx
+		}}
+	go func() { _ = srv.Serve(pc) }()
+	t.Cleanup(func() { _ = srv.Close(); _ = pc.Close() })
+
+	base := core.NewDNSClient(core.TransportDoH, "443", &tls.Config{InsecureSkipVerify: true}, core.WithTimeout(10*time.Second))
+	cc := newDoHClientCache(1)
+	mk := func(path string) func() *core.DNSClient {
+		return func() *core.DNSClient { return base.ForDoHEndpoint("", "", path, doh3.WithHTTP3()) }
+	}
+	a := cc.get(dohClientKey{base: base, path: "/a{?dns}", h3: true}, mk("/a{?dns}"))
+	done := make(chan error, 1)
+	go func() {
+		m := new(dns.Msg)
+		m.SetQuestion("test.example.", dns.TypeA)
+		_, _, err := a.Exchange(m, pc.LocalAddr().String(), false)
+		done <- err
+	}()
+	select {
+	case <-headers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the HTTP/3 request never reached the server")
+	}
+	// Time for the client to take the headers and release the connection,
+	// as quic-go does before the body is read.
+	time.Sleep(200 * time.Millisecond)
+	cc.get(dohClientKey{base: base, path: "/b{?dns}", h3: true}, mk("/b{?dns}"))
+	once.Do(func() { close(release) })
+	if err := <-done; err != nil {
+		t.Fatalf("the exchange in flight when its client was dropped: %v", err)
+	}
+	conn := <-conns
+	select {
+	case <-conn.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Error("the dropped client's QUIC connection was left open after its last exchange")
 	}
 }

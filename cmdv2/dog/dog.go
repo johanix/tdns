@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"crypto/tls"
+	"crypto/x509"
 
 	dogopts "dog/internal/options"
 	dogtransport "dog/internal/transport"
@@ -26,6 +27,8 @@ import (
 	edns0 "github.com/johanix/tdns/v2/edns0"
 
 	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"github.com/spf13/cobra"
 )
 
@@ -1220,7 +1223,8 @@ func dogDaneTLSConfig(server, port string, options map[string]string) (*tls.Conf
 // showServerPin implements +showpin: connect over TLS (unverified — this IS
 // the bootstrap step), print the server certificate's SPKI SHA-256 pin and
 // the equivalent TLSA 3-1-1 record, then move on. A plain-Do53 transport
-// implies DoT on port 853.
+// implies DoT on port 853. The connection is the one the transport makes
+// (pinDial): QUIC for DoQ and for DoH over HTTP/3, TCP otherwise.
 func showServerPin(options map[string]string) {
 	server := options["server"]
 	port := options["port"]
@@ -1229,15 +1233,11 @@ func showServerPin(options map[string]string) {
 		fmt.Fprintf(os.Stderr, ";; +showpin: assuming DoT on port %s (use +dot with -p to override)\n", port)
 	}
 	addr := net.JoinHostPort(server, port)
-	// "tcp4" / "tcp6" under -4 / -6, "tcp" otherwise.
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, addrFamilyFromOptions(options).Network("tcp"), addr,
-		&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, NextProtos: []string{"dot"}})
+	certs, err := fetchServerCerts(options, server, addr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: cannot fetch server certificate from %s: %v\n", addr, err)
 		os.Exit(1)
 	}
-	defer conn.Close()
-	certs := conn.ConnectionState().PeerCertificates
 	if len(certs) == 0 {
 		fmt.Fprintf(os.Stderr, "Error: %s presented no certificate\n", addr)
 		os.Exit(1)
@@ -1251,6 +1251,63 @@ func showServerPin(options map[string]string) {
 			fmt.Printf(";; TLSA:    %s\n", tlsa.String())
 		}
 	}
+}
+
+// pinDial is how +showpin reaches the server: over QUIC or TCP, and with
+// the ALPN the transport's listener expects. A server whose listener offers
+// other protocols refuses the handshake (Go's does), so DoH is offered h2
+// and http/1.1, not dot, and DoQ and DoH over HTTP/3 (+h3) go over QUIC: a
+// service on UDP alone has no TCP listener to fetch the certificate from.
+func pinDial(options map[string]string) (overQUIC bool, alpn []string) {
+	t, _ := core.StringToTransport(options["transport"])
+	switch {
+	case t == core.TransportDoH && options["h3"] == "true":
+		return true, []string{http3.NextProtoH3}
+	case t == core.TransportDoQ:
+		return true, []string{"doq"}
+	case t == core.TransportDoH:
+		return false, []string{"h2", "http/1.1"}
+	}
+	return false, []string{"dot"}
+}
+
+// fetchServerCerts is the certificates server presents at addr, reached as
+// pinDial says, under -4/-6 when given. Unverified: +showpin is the step
+// that learns what to pin.
+func fetchServerCerts(options map[string]string, server, addr string) ([]*x509.Certificate, error) {
+	overQUIC, alpn := pinDial(options)
+	fam := addrFamilyFromOptions(options)
+	if !overQUIC {
+		// "tcp4" / "tcp6" under -4 / -6, "tcp" otherwise.
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, fam.Network("tcp"), addr,
+			&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, NextProtos: alpn})
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		return conn.ConnectionState().PeerCertificates, nil
+	}
+	network := fam.Network("udp")
+	raddr, err := net.ResolveUDPAddr(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := net.ListenUDP(network, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer pc.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// QUIC is TLS 1.3 only. ServerName as tls.Dial would set it from addr:
+	// the name, for SNI, and nothing sent for an address.
+	conn, err := quic.Dial(ctx, pc, raddr, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13,
+		NextProtos: alpn, ServerName: server}, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.CloseWithError(0, "")
+	return conn.ConnectionState().TLS.PeerCertificates, nil
 }
 
 // privacyLevel returns the PRIVACY level +PR put in the options map, and

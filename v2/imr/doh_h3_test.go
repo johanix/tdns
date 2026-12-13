@@ -426,3 +426,99 @@ func TestProbeStubServersOverH3BooksNothing(t *testing.T) {
 		t.Errorf("h3 alone and backed off: %+v, want %q", res, errDoHH3Unavailable)
 	}
 }
+
+// h3WrongReplyDoH answers every query, as over HTTP/3, with a reply to
+// another question.
+type h3WrongReplyDoH struct{}
+
+func (h3WrongReplyDoH) TransportKind() core.Transport { return core.TransportDoH }
+
+func (c h3WrongReplyDoH) Exchange(m *dns.Msg, s string, d bool) (*dns.Msg, time.Duration, error) {
+	r, rtt, _, err := c.ExchangeWithResult(m, s, d)
+	return r, rtt, err
+}
+
+func (h3WrongReplyDoH) ExchangeWithResult(m *dns.Msg, _ string, _ bool) (*dns.Msg, time.Duration, core.ExchangeResult, error) {
+	return wrongReply(m), time.Millisecond, core.ExchangeResult{WireTransport: core.TransportDoH, HTTP3: true}, nil
+}
+
+// wrongReply is a reply to another question than q's, with q's id.
+func wrongReply(q *dns.Msg) *dns.Msg {
+	other := new(dns.Msg)
+	other.SetQuestion("other.example.", dns.TypeA)
+	r := new(dns.Msg).SetReply(other)
+	r.Id = q.Id
+	return r
+}
+
+// A reply over HTTP/3 to some other question is an h3 failure in h3's own
+// counters too, not only in doh's failed count: it is booked against h3,
+// and counted in H3Failed.
+func TestWrongReplyOverH3CountsAsAnH3Failure(t *testing.T) {
+	imr := newTestImr(t)
+	imr.Cache.DNSClient[core.TransportDoH] = h3WrongReplyDoH{}
+	server, ok := installSignal(t, pathOwner+` 300 IN SVCB 1 . oots="doh:100"`)
+	if !ok {
+		t.Fatal("no signal installed")
+	}
+	server.SetAddrs([]string{h3Addr})
+	_, _, _, _, err := imr.tryServer(context.Background(), server, nil, h3Addr, core.TransportDoH, h3Query(),
+		"example.", dns.TypeA, false, cache.ClassNone, attemptSelection{})
+	if err == nil {
+		t.Fatal("a reply to another question was taken")
+	}
+	ts := server.SnapshotTransportStats()
+	if ts.H3Failed != 1 || ts.Failed[core.TransportDoH] != 1 {
+		t.Errorf("h3 failed %d, doh failed %d; want 1 and 1", ts.H3Failed, ts.Failed[core.TransportDoH])
+	}
+	if server.IsEndpointAddrAvailable(h3Addr, 0, core.TransportDoH3) || !server.IsEndpointAddrAvailable(h3Addr, 0, core.TransportDoH) {
+		t.Error("the bad reply over h3 was not booked against h3 alone")
+	}
+}
+
+// An h3 reply to some other question does not clear h3's backoff before
+// tryServer books it: consecutive bad replies would otherwise each start the
+// backoff afresh, and never back off further than the first. A reply that
+// answers the query clears it.
+func TestH3WrongReplyKeepsTheBackoff(t *testing.T) {
+	server := cache.NewAuthServer("ns.example.")
+	server.RecordEndpointAddrFailure(h3Addr, 0, core.TransportDoH3, errors.New("an earlier h3 failure"))
+	bad := core.NewFakeDNSClient(core.TransportDoH)
+	bad.Set("example.", h3Addr, core.FakeResponse{Msg: wrongReply(h3Query())})
+	fc := &h3FirstClient{h3: bad, server: server, addr: h3Addr}
+	if r, _, _, err := fc.ExchangeContextWithResult(context.Background(), h3Query(), h3Addr, false); err != nil || r == nil {
+		t.Fatalf("exchange: %v, %v", r, err)
+	}
+	if server.IsEndpointAddrAvailable(h3Addr, 0, core.TransportDoH3) {
+		t.Error("a reply to another question cleared h3's backoff")
+	}
+	fc.h3 = fakeDoH(false)
+	if _, _, _, err := fc.ExchangeContextWithResult(context.Background(), h3Query(), h3Addr, false); err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+	if !server.IsEndpointAddrAvailable(h3Addr, 0, core.TransportDoH3) {
+		t.Error("a reply that answers the query did not clear h3's backoff")
+	}
+}
+
+// pastDeadline is a context whose deadline has passed and whose timer has
+// not yet marked it done: Err is still nil.
+type pastDeadline struct{ context.Context }
+
+func (pastDeadline) Deadline() (time.Time, bool) { return time.Now().Add(-time.Millisecond), true }
+
+// An h3 failure at the caller's deadline is the query given up, not h3, even
+// before ctx's timer has fired (ctxEnded): nothing is booked against h3.
+func TestH3FailureAtTheCallersDeadlineBooksNothing(t *testing.T) {
+	server := cache.NewAuthServer("ns.example.")
+	fc := &h3FirstClient{h3: fakeDoH(true), server: server, addr: h3Addr}
+	if _, _, _, err := fc.ExchangeContextWithResult(pastDeadline{context.Background()}, h3Query(), h3Addr, false); err == nil {
+		t.Fatal("a failing h3 answered")
+	}
+	if !server.IsEndpointAddrAvailable(h3Addr, 0, core.TransportDoH3) {
+		t.Error("an h3 failure at the caller's deadline was booked against h3")
+	}
+	if n := server.SnapshotTransportStats().H3Failed; n != 0 {
+		t.Errorf("h3 failed %d at the caller's deadline, want 0", n)
+	}
+}
