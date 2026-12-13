@@ -44,6 +44,9 @@ func dohEngineGoroutines() int {
 	creators := []string{
 		"created by " + runtime.FuncForPC(reflect.ValueOf(dnsDoHEngine).Pointer()).Name() + " in goroutine ",
 		"created by " + runtime.FuncForPC(reflect.ValueOf(serveDoHH3).Pointer()).Name() + " in goroutine ",
+		"created by " + runtime.FuncForPC(reflect.ValueOf((*dohH3Server).serve).Pointer()).Name() + " in goroutine ",
+		"created by " + runtime.FuncForPC(reflect.ValueOf((*dohH3Server).serveConn).Pointer()).Name() + " in goroutine ",
+		"created by " + runtime.FuncForPC(reflect.ValueOf((*dohH3Server).serveUniStreams).Pointer()).Name() + " in goroutine ",
 	}
 	buf := make([]byte, 1<<20)
 	for {
