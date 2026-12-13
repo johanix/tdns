@@ -391,6 +391,9 @@ func appendRRset(bs *batchState, rrset core.RRset) bool {
 		newRRSize += estimateRRSize(sig)
 	}
 	if newRRSize >= safeMessageSize {
+		newRRSize = packedSize(rrset.RRs) + packedSize(rrset.RRSIGs)
+	}
+	if newRRSize >= safeMessageSize {
 		owner, rrtype := oversizeRRsetOwner(append([]dns.RR(nil), rrset.RRs...))
 		if owner == "" && len(rrset.RRs) > 0 {
 			owner = rrset.RRs[0].Header().Name
@@ -411,10 +414,26 @@ func appendRRset(bs *batchState, rrset core.RRset) bool {
 }
 
 // estimateRRSize is the size of rr in a message that is not compressed, as
-// outbound transfers are not. It may be a few bytes over (base64 padding), and
-// is not under.
+// outbound transfers are not. It is not under, and may be over: by a few bytes
+// for base64 padding, and up to four times for text data with escaped bytes.
 func estimateRRSize(rr dns.RR) int {
 	return dns.Len(rr)
+}
+
+// packedSize is what rrs take in such a message, measured by packing each.
+// It is what decides that a set is too large: the estimate alone can refuse one
+// that fits.
+func packedSize(rrs []dns.RR) int {
+	size := 0
+	for _, rr := range rrs {
+		buf := make([]byte, dns.Len(rr)+1)
+		n, err := dns.PackRR(rr, buf, 0, nil, false)
+		if err != nil {
+			n = len(buf)
+		}
+		size += n
+	}
+	return size
 }
 
 // estimateEnvelopeSize estimates the size of a DNS envelope by serializing it.

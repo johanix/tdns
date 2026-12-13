@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"runtime"
+	"strings"
 	"testing"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -78,5 +79,39 @@ func TestTransferMessagesAreFilledWithoutRepacking(t *testing.T) {
 	}
 	if last[len(last)-1] != dns.RR(soa) {
 		t.Errorf("the transfer does not end with the SOA")
+	}
+}
+
+// dns.Len counts an escaped byte of text data as it is written, so such a
+// record can look four times its size. It is measured before it is refused,
+// and a set that really is too large still is.
+func TestTransferSendsRRsetThatOnlyLooksTooLarge(t *testing.T) {
+	txt := func(strs int, chunk string) core.RRset {
+		rr := &dns.TXT{Hdr: dns.RR_Header{Name: "x.send.test.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 300}}
+		for range strs {
+			rr.Txt = append(rr.Txt, chunk)
+		}
+		return core.RRset{Name: rr.Hdr.Name, RRtype: dns.TypeTXT, RRs: []dns.RR{rr}}
+	}
+	out := make(chan *dns.Envelope, 8) // never blocks
+	var count, total, size int
+	batch := 1
+	rrs := []dns.RR{}
+	zd := &ZoneData{ZoneName: "send.test.", Logger: log.New(io.Discard, "", 0)}
+	bs := &batchState{rrs: &rrs, count: &count, estimatedSize: &size, batchNum: &batch,
+		totalSent: &total, outbound: out, done: make(chan struct{}), zd: zd}
+
+	escaped := txt(64, strings.Repeat(`\000`, 250))
+	if got := dns.Len(escaped.RRs[0]); got < safeMessageSize {
+		t.Fatalf("dns.Len no longer overestimates the record (%d), so this tests nothing", got)
+	}
+	if !appendRRset(bs, escaped) {
+		t.Fatal("a record of 16 kB was refused")
+	}
+	if size >= safeMessageSize/2 {
+		t.Errorf("the message is counted as %d bytes, want the record's measured size", size)
+	}
+	if appendRRset(bs, txt(260, strings.Repeat("a", 250))) {
+		t.Error("a set too large for a message was accepted")
 	}
 }
