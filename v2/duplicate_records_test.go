@@ -1,6 +1,7 @@
 package tdns
 
 import (
+	"strings"
 	"testing"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -140,6 +141,47 @@ func TestStagedRRsetHoldsARecordOnce(t *testing.T) {
 			}
 			if records, _ := held(t, zd, dns.TypeCNAME); records != 1 {
 				t.Errorf("holds %d records, want 1", records)
+			}
+		})
+	}
+}
+
+// The copy kept is the first one, with its spelling and its TTL.
+func TestZoneLoadKeepsTheFirstCopy(t *testing.T) {
+	const sig = " 20300101000000 20200101000000 1 dup.test. AAAA"
+	for name, c := range map[string]struct {
+		records string
+		rrtype  uint16
+		owner   string
+		ttl     uint32
+		rdata   string
+	}{
+		"TTL":               {"www 300 IN A 192.0.2.1\nwww 600 IN A 192.0.2.1\n", dns.TypeA, "www.dup.test.", 300, "192.0.2.1"},
+		"owner case":        {"WWW IN CNAME t.\nwww IN CNAME t.\n", dns.TypeCNAME, "WWW.dup.test.", 300, "t."},
+		"name in the RDATA": {"www IN MX 10 MAIL\nwww IN MX 10 mail\n", dns.TypeMX, "www.dup.test.", 300, "10 MAIL.dup.test."},
+		"signature":         {"www IN A 192.0.2.1\nWWW 600 IN RRSIG A 15 3 300" + sig + "\nwww IN RRSIG A 15 3 300" + sig + "\n", dns.TypeRRSIG, "WWW.dup.test.", 600, ""},
+		"NSEC":              {"WWW 600 IN NSEC dup.test. A\nwww IN NSEC DUP.test. A\n", dns.TypeNSEC, "WWW.dup.test.", 600, "dup.test. A"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			od := dupZone(t, c.records).publishedSnapshot().Data["www.dup.test."]
+			var rrs []dns.RR
+			switch c.rrtype {
+			case dns.TypeRRSIG:
+				rrs = od.RRtypes.GetOnlyRRSet(dns.TypeA).RRSIGs
+			case dns.TypeNSEC:
+				rrs = od.NSEC.RRs
+			default:
+				rrs = od.RRtypes.GetOnlyRRSet(c.rrtype).RRs
+			}
+			if len(rrs) != 1 {
+				t.Fatalf("holds %d, want 1", len(rrs))
+			}
+			h := rrs[0].Header()
+			if h.Name != c.owner || h.Ttl != c.ttl {
+				t.Errorf("kept %s with TTL %d, want %s with TTL %d", h.Name, h.Ttl, c.owner, c.ttl)
+			}
+			if rdata := strings.TrimPrefix(rrs[0].String(), h.String()); c.rdata != "" && rdata != c.rdata {
+				t.Errorf("kept %q, want %q", rdata, c.rdata)
 			}
 		})
 	}
