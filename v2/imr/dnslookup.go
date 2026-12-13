@@ -3380,8 +3380,11 @@ func (imr *Imr) installTransportRRset(walk aliasWalk, qname string, rrset *core.
 		case dns.TypeSVCB:
 			// The TLSA SvcParam follows the same rule as the signal: only
 			// from a record the resolver acts on, and from none in an RRset
-			// that holds an AliasMode record.
-			if owners := tlsaOwnersForServer(base, server); len(owners) > 0 && !set.alias {
+			// that holds an AliasMode record or a malformed record, which
+			// rejects the whole RRset (RFC 9460 section 2.2). set.alias is
+			// false for an alias beside a malformed record, so it is not
+			// the test here.
+			if owners := tlsaOwnersForServer(base, server); len(owners) > 0 && !set.aliasSeen && !set.malformed {
 				for _, rr := range rrset.RRs {
 					if svcb, ok := rr.(*dns.SVCB); ok && svcbUsable(svcb) {
 						imr.storeTLSAFromSVCB(base, owners, svcb, vstate)
