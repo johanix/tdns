@@ -57,12 +57,22 @@ func ClampInterval(secs, least, most uint32) uint32 {
 	return max(min(secs, most), least)
 }
 
-// EffectiveExpire is the SOA EXPIRE a secondary is held to: at least
-// REFRESH+RETRY, so that a primary publishing less, or 0, cannot take the zone
-// dark before it could be refreshed. 0: it does not expire.
-func EffectiveExpire(soa *dns.SOA) time.Duration {
-	floor := uint64(soa.Refresh) + uint64(soa.Retry) // two uint32 would wrap
-	return time.Duration(max(uint64(soa.Expire), floor)) * time.Second
+// ExpireMargin is what a secondary's copy is given beyond one refresh and one
+// retry, for the exchange with the primary itself.
+const ExpireMargin = 5 * time.Second
+
+// EffectiveExpire is the SOA EXPIRE a secondary is held to: room for at least
+// one refresh and one retry as it runs them, held within [least, most] seconds
+// as ClampInterval does, plus ExpireMargin. So a primary publishing less, or 0,
+// cannot take the zone dark before it could be refreshed. With the primary's
+// own values a REFRESH below least would drop the copy between probes. 0, only
+// for an SOA with all three 0: it does not expire.
+func EffectiveExpire(soa *dns.SOA, least, most uint32) time.Duration {
+	if soa.Expire == 0 && soa.Refresh == 0 && soa.Retry == 0 {
+		return 0
+	}
+	floor := uint64(ClampInterval(soa.Refresh, least, most)) + uint64(ClampInterval(soa.Retry, least, most)) // two uint32 would wrap
+	return max(time.Duration(soa.Expire)*time.Second, time.Duration(floor)*time.Second+ExpireMargin)
 }
 
 // FirstRefresh spreads a zone's first refresh after loading over [1, refresh]

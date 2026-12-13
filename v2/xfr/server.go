@@ -355,7 +355,8 @@ func (z *Served) Snapshot() *Snapshot {
 // expiresAt is when the version stops being served unless an upstream confirms
 // it before. false: it does not expire.
 func (z *Served) expiresAt(cur held) (time.Time, bool) {
-	expire := EffectiveExpire(cur.snap.SOA)
+	timing := z.server.cfg.Timing
+	expire := EffectiveExpire(cur.snap.SOA, timing.MinRefresh, timing.MaxRefresh)
 	if len(z.Upstreams) == 0 || expire <= 0 {
 		return time.Time{}, false
 	}

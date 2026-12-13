@@ -271,30 +271,32 @@ func (zd *ZoneData) servedSerial(fallback uint32) uint32 {
 // Nothing in the protocol stops a primary publishing an EXPIRE of 0, or one
 // below its own REFRESH. Taken literally, either expires the secondary before
 // it can ever refresh: the zone goes dark on a schedule, driven by data
-// somebody else controls. BIND warns about exactly this shape. So an EXPIRE
-// below refresh+retry is clamped up to that sum, which is the smallest value
-// that leaves room for one refresh and one retry.
+// somebody else controls. BIND warns about exactly this shape. So
+// xfr.EffectiveExpire raises it to what leaves room for one refresh and one
+// retry as this server runs them, held within service.minrefresh and
+// maxrefresh. The SOA that is served is not changed.
 //
 // Not a ConfigError. The value belongs to the primary, and a zone that is
 // otherwise fine should not stop answering over it.
 func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 	published := time.Duration(soa.Expire) * time.Second
-	effective := xfr.EffectiveExpire(soa)
-	if effective == published && published > 0 {
-		return published
+	cfg := ConfLive()
+	effective := xfr.EffectiveExpire(soa, uint32(max(cfg.MinRefresh, 0)), uint32(max(cfg.MaxRefresh, 0)))
+	if effective == 0 || effective == published {
+		return effective
 	}
 
 	// Once per zone per load: keyed on the serial of the copy being served, so
-	// a zone whose primary keeps publishing a bad EXPIRE says so on each new
+	// a zone whose primary keeps publishing a short EXPIRE says so on each new
 	// copy and not on every query.
 	zd.mu.Lock()
 	first := zd.expireClampLoggedSerial != soa.Serial
 	zd.expireClampLoggedSerial = soa.Serial
 	zd.mu.Unlock()
 	if first {
-		lg.Warn("SOA EXPIRE is below refresh+retry; clamping",
+		lg.Warn("SOA EXPIRE is shorter than our refresh and retry; keeping the copy longer",
 			"zone", zd.ZoneName, "serial", soa.Serial,
-			"published", published, "refresh+retry", effective, "using", effective)
+			"published", published, "using", effective)
 	}
 	return effective
 }

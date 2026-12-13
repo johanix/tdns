@@ -365,7 +365,6 @@ func hugeTXT(name string, total int) *dns.TXT {
 
 func TestZoneTransferOut_OversizeRRsetAborts(t *testing.T) {
 	zd := loadTestTransferZone(t, basicZone)
-	txt := hugeTXT("big.example.test.", 65000)
 	od := OwnerData{
 		Name:    "big.example.test.",
 		RRtypes: NewRRTypeStore(),
@@ -374,7 +373,7 @@ func TestZoneTransferOut_OversizeRRsetAborts(t *testing.T) {
 		Name:   "big.example.test.",
 		Class:  dns.ClassINET,
 		RRtype: dns.TypeTXT,
-		RRs:    []dns.RR{txt},
+		RRs:    []dns.RR{hugeTXT("big.example.test.", 35000), hugeTXT("big.example.test.", 35001)},
 	})
 	zd.Data.Set("big.example.test.", od)
 	// Re-publish so the transfer (which reads the published snapshot) sees the
@@ -536,4 +535,33 @@ func TestZoneTransferOut_TSIGRoundTrip(t *testing.T) {
 	if len(rrs) < 4 {
 		t.Fatalf("expected at least 4 RRs, got %d", len(rrs))
 	}
+}
+
+// safeMessageSize is how full a message is made with many sets, not how large
+// one set may be: a set between the two goes in a message of its own.
+func TestZoneTransferOut_RRsetAboveTheFillLevelIsSent(t *testing.T) {
+	zd := loadTestTransferZone(t, basicZone)
+	txt := hugeTXT("big.example.test.", 65000)
+	if got := dns.Len(txt); got <= safeMessageSize {
+		t.Fatalf("the record is %d bytes, so this tests nothing", got)
+	}
+	od := OwnerData{Name: "big.example.test.", RRtypes: NewRRTypeStore()}
+	od.RRtypes.Set(dns.TypeTXT, core.RRset{Name: "big.example.test.", Class: dns.ClassINET,
+		RRtype: dns.TypeTXT, RRs: []dns.RR{txt}})
+	zd.Data.Set("big.example.test.", od)
+	zd.InstallInitialSnapshot()
+
+	srv := startTestAXFRServer(t, zd)
+	defer srv.shutdown()
+
+	rrs, err := axfrClient(t, srv.addr, zd.ZoneName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rr := range rrs {
+		if rr.Header().Name == "big.example.test." {
+			return
+		}
+	}
+	t.Error("the large record was not transferred")
 }

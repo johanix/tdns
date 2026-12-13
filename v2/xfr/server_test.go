@@ -650,7 +650,7 @@ func TestAxfrInOnABareZone(t *testing.T) {
 func TestZoneStatusAndExpiry(t *testing.T) {
 	// EXPIRE falls between two retries: it is reported without waiting for the
 	// next one.
-	const soa = "example. 3600 IN SOA ns.example. host.example. 100 1 4 7 300"
+	const soa = "example. 3600 IN SOA ns.example. host.example. 100 1 4 10 300"
 	quiet := log.New(io.Discard, "", 0)
 	sock := listen(t)
 	primary := xfr.NewServer(xfr.ServerConfig{Logger: quiet})
@@ -675,7 +675,7 @@ func TestZoneStatusAndExpiry(t *testing.T) {
 				t.Fatalf("%s: state %s, err %v", what, st.State, st.Err)
 			}
 			return st
-		case <-time.After(10 * time.Second):
+		case <-time.After(15 * time.Second):
 			t.Fatalf("no event: %s", what)
 			return xfr.ZoneStatus{}
 		}
@@ -709,7 +709,7 @@ func TestZoneStatusAndExpiry(t *testing.T) {
 	publish()
 	wake()
 	loaded := next("loaded", xfr.ZoneCurrent, "")
-	if loaded.Serial != 100 || loaded.Expires.Sub(loaded.Confirmed) != 7*time.Second || !loaded.Next.After(loaded.Checked) {
+	if loaded.Serial != 100 || loaded.Expires.Sub(loaded.Confirmed) != 10*time.Second || !loaded.Next.After(loaded.Checked) {
 		t.Errorf("loaded: %+v", loaded)
 	}
 

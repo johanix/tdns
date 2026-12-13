@@ -108,3 +108,13 @@ func TestSendZoneSendsRRsetThatOnlyLooksTooLarge(t *testing.T) {
 		t.Errorf("a record of 16 kB: sent %d, %v", sent, err)
 	}
 }
+
+// SafeMessageSize is how full a message is made with many sets, not how large
+// one set may be: a set between the two goes in a message of its own.
+func TestSendZoneSendsRRsetAboveTheFillLevel(t *testing.T) {
+	record := "big.example. 60 IN TXT" + strings.Repeat(` "`+strings.Repeat("x", 250)+`"`, 259)
+	sent, err := sendZone(t, client{}, testSnapshot(t, 1, record))
+	if sent == 0 || err != nil {
+		t.Errorf("a record of 65 kB: sent %d, %v", sent, err)
+	}
+}
