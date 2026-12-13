@@ -13,7 +13,8 @@ import (
 // it is refused where it enters the zone. "Fits" is what the transfer out
 // asks: records and signatures under safeMessageSize.
 
-// recordsSize is what rrs take in a message that is not compressed.
+// recordsSize estimates what rrs take in a message that is not compressed. It
+// is not under.
 func recordsSize(rrs []dns.RR) int {
 	size := 0
 	for _, rr := range rrs {
@@ -24,9 +25,14 @@ func recordsSize(rrs []dns.RR) int {
 
 // servedSize is what rs takes with its signatures. zoneSigs is what the zone's
 // keys add to an RRset, the size of the apex SOA's signatures, and stands in
-// for the signatures of a set that does not carry them yet.
+// for the signatures of a set that does not carry them yet. As in the transfer
+// out, a set the estimate calls too large is measured.
 func servedSize(rs core.RRset, zoneSigs int) int {
-	return recordsSize(rs.RRs) + max(recordsSize(rs.RRSIGs), zoneSigs)
+	size := recordsSize(rs.RRs) + max(recordsSize(rs.RRSIGs), zoneSigs)
+	if size >= safeMessageSize {
+		size = packedSize(rs.RRs) + max(packedSize(rs.RRSIGs), zoneSigs)
+	}
+	return size
 }
 
 // oversizeRRsets names the RRsets in data that are too large to serve.
@@ -129,7 +135,10 @@ func (zd *ZoneData) refuseOversizeUpdateLocked(actions []dns.RR) error {
 		zoneSigs = recordsSize(apex.RRtypes.GetOnlyRRSet(dns.TypeSOA).RRSIGs)
 	}
 	for k, rrs := range sets {
-		if size := recordsSize(rrs) + zoneSigs; added[k] && size >= safeMessageSize {
+		if !added[k] {
+			continue
+		}
+		if size := servedSize(core.RRset{RRs: rrs}, zoneSigs); size >= safeMessageSize {
 			return fmt.Errorf("zone %s: update refused: %s", zd.ZoneName, oversizeText(k.owner, k.rrtype, size))
 		}
 	}

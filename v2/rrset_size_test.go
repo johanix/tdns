@@ -199,3 +199,20 @@ func TestUpdateCountsTheSignaturesOfASignedZone(t *testing.T) {
 		t.Errorf("err = %v, want a refusal: %d bytes of records and %d of signatures", err, size, sigs)
 	}
 }
+
+// dns.Len counts an escaped byte of text data as it is written, so such a
+// record can look four times its size. It loads, and an update may add it.
+func TestAnRRsetThatOnlyLooksTooLargeIsAccepted(t *testing.T) {
+	record := "big.size.test. 300 IN TXT" + strings.Repeat(` "`+strings.Repeat(`\000`, 250)+`"`, 64)
+	if got := dns.Len(mustRR(t, record)); got < safeMessageSize {
+		t.Fatalf("dns.Len no longer overestimates the record (%d), so this tests nothing", got)
+	}
+	if _, err := sizeZone(Primary, sizeApex+record+"\n"); err != nil {
+		t.Errorf("load: %v", err)
+	}
+	zd, kdb := updatableZone(t, 0)
+	if _, err := zd.ApplyZoneUpdateToZoneData(UpdateRequest{Cmd: "ZONE-UPDATE", ZoneName: zd.ZoneName,
+		PreAuthorized: true, Actions: []dns.RR{mustRR(t, record)}}, kdb); err != nil {
+		t.Errorf("update: %v", err)
+	}
+}
