@@ -968,3 +968,22 @@ www.example.	3600	IN	A	10.0.0.3
 		})
 	}
 }
+
+// A REFRESH below service.minrefresh is not what this server probes at, so the
+// copy is held for what it does probe at: 60 s, one retry and a margin.
+func TestExpireIsRaisedToTheIntervalsActuallyUsed(t *testing.T) {
+	authApp(t)
+	zd := testSnapshotZone(t, "example.", `example.	3600	IN	SOA	ns.example. hostmaster.example. 7 30 10 45 7200
+example.	3600	IN	NS	ns.example.
+`)
+	zd.ZoneType = Secondary
+
+	zd.LatestRefresh = time.Now().Add(-90 * time.Second)
+	if zd.HasExpired() {
+		t.Errorf("expired after 90s, before one refresh and one retry at our 60s minimum")
+	}
+	zd.LatestRefresh = time.Now().Add(-3 * time.Minute)
+	if !zd.HasExpired() {
+		t.Errorf("not expired after 3m")
+	}
+}

@@ -264,6 +264,10 @@ func (zd *ZoneData) servedSerial(fallback uint32) uint32 {
 	return fallback
 }
 
+// expireMargin is what a secondary's copy is given beyond one refresh and one
+// retry, for the exchange with the primary itself.
+const expireMargin = 5 * time.Second
+
 // effectiveExpire is the SOA EXPIRE this zone is actually held to, which is not
 // always the one the primary published.
 //
@@ -271,34 +275,39 @@ func (zd *ZoneData) servedSerial(fallback uint32) uint32 {
 // below its own REFRESH. Taken literally, either expires the secondary before
 // it can ever refresh: the zone goes dark on a schedule, driven by data
 // somebody else controls. BIND warns about exactly this shape. So an EXPIRE
-// below refresh+retry is clamped up to that sum, which is the smallest value
-// that leaves room for one refresh and one retry.
+// is raised to what leaves room for one refresh and one retry, plus
+// expireMargin. The refresh and retry are the ones this server runs on, held
+// within service.minrefresh and maxrefresh, not the primary's: with a REFRESH
+// of 30 we still probe every 60 s, and a copy held for 45 s would be dropped
+// between probes. The SOA that is served is not changed.
+//
+// An SOA with EXPIRE, REFRESH and RETRY all 0 yields no interval at all, and
+// is not enforced: 0.
 //
 // Not a ConfigError. The value belongs to the primary, and a zone that is
 // otherwise fine should not stop answering over it.
 func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
+	if soa.Expire == 0 && soa.Refresh == 0 && soa.Retry == 0 {
+		return 0
+	}
 	published := time.Duration(soa.Expire) * time.Second
-	// Summed in a wider type on purpose. Both fields are uint32, and a primary
-	// publishing two large values would wrap the sum into a tiny floor -- which
-	// this function would then apply as the zone's expire interval, taking a
-	// zone dark on a schedule derived from an overflow. Two maxed uint32s are
-	// ~8.6e9 seconds, which still fits a time.Duration.
-	floor := time.Duration(uint64(soa.Refresh)+uint64(soa.Retry)) * time.Second
-	if published >= floor && published > 0 {
+	// Summed in a wider type: two large uint32s would wrap into a tiny floor.
+	floor := time.Duration(uint64(clampRefresh(soa.Refresh))+uint64(clampRefresh(soa.Retry)))*time.Second + expireMargin
+	if published >= floor {
 		return published
 	}
 
 	// Once per zone per load: keyed on the serial of the copy being served, so
-	// a zone whose primary keeps publishing a bad EXPIRE says so on each new
+	// a zone whose primary keeps publishing a short EXPIRE says so on each new
 	// copy and not on every query.
 	zd.mu.Lock()
 	first := zd.expireClampLoggedSerial != soa.Serial
 	zd.expireClampLoggedSerial = soa.Serial
 	zd.mu.Unlock()
 	if first {
-		lg.Warn("SOA EXPIRE is below refresh+retry; clamping",
+		lg.Warn("SOA EXPIRE is shorter than our refresh and retry; keeping the copy longer",
 			"zone", zd.ZoneName, "serial", soa.Serial,
-			"published", published, "refresh+retry", floor, "using", floor)
+			"published", published, "using", floor)
 	}
 	return floor
 }

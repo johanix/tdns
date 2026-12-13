@@ -1542,6 +1542,22 @@ const (
 	defaultMaxRefresh uint32 = 8 * 3600 // 8 hours
 )
 
+// clampRefresh holds an SOA REFRESH or RETRY within service.minrefresh and
+// service.maxrefresh, or the bounds above: the interval actually used. The
+// lower bound wins when the two cross. A negative value in the config reads as
+// unset rather than wrapping to ~4 billion seconds.
+func clampRefresh(secs uint32) uint32 {
+	most := defaultMaxRefresh
+	if cfg := ConfLive().MaxRefresh; cfg > 0 {
+		most = uint32(cfg)
+	}
+	least := defaultMinRefresh
+	if cfg := ConfLive().MinRefresh; cfg > 0 {
+		least = uint32(cfg)
+	}
+	return max(min(secs, most), least)
+}
+
 // FindSoaRetry returns how long to wait before retrying a FAILED refresh.
 //
 // Not FindSoaRefresh with one field swapped. The primary case is the reason:
@@ -1574,24 +1590,7 @@ func FindSoaRetry(zd *ZoneData) (uint32, error) {
 		}
 		return 0, fmt.Errorf("FindSoaRetry: zone %s: %w", zd.ZoneName, err)
 	}
-	retry := soa.Retry
-
-	maxrefresh := defaultMaxRefresh
-	if cfg := ConfLive().MaxRefresh; cfg > 0 {
-		maxrefresh = uint32(cfg)
-	}
-	if maxrefresh < retry {
-		retry = maxrefresh
-	}
-
-	minrefresh := defaultMinRefresh
-	if cfg := ConfLive().MinRefresh; cfg > 0 {
-		minrefresh = uint32(cfg)
-	}
-	if minrefresh > retry {
-		retry = minrefresh
-	}
-	return retry, nil
+	return clampRefresh(soa.Retry), nil
 }
 
 func FindSoaRefresh(zd *ZoneData) (uint32, error) {
@@ -1607,25 +1606,7 @@ func FindSoaRefresh(zd *ZoneData) (uint32, error) {
 		return 86400, nil
 	}
 
-	// Use signed-int reads + a positive-value gate so a negative
-	// value in the config falls back to the default rather than
-	// wrapping to ~4 billion seconds via the uint32 cast.
-	maxrefresh := defaultMaxRefresh
-	if cfg := ConfLive().MaxRefresh; cfg > 0 {
-		maxrefresh = uint32(cfg)
-	}
-	if maxrefresh < refresh {
-		refresh = maxrefresh
-	}
-
-	minrefresh := defaultMinRefresh
-	if cfg := ConfLive().MinRefresh; cfg > 0 {
-		minrefresh = uint32(cfg)
-	}
-	if minrefresh > refresh {
-		refresh = minrefresh
-	}
-	return refresh, nil
+	return clampRefresh(refresh), nil
 }
 
 // refreshCounterTick performs the ticker's guarded decrement and reports
