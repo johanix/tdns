@@ -204,6 +204,7 @@ func (zd *ZoneData) restoreRefreshStateAtFirstBind() {
 	fallback := func(why string) {
 		zd.mu.Lock()
 		zd.LatestRefresh = time.Now()
+		zd.confirmedBounds = liveRefreshBounds() // as the first probe is scheduled
 		zd.mu.Unlock()
 		lg.Info("no usable refresh confirmation on record; expire budget restarts from now",
 			"zone", zd.ZoneName, "reason", why, "serial", zd.IncomingSerial)
@@ -229,6 +230,7 @@ func (zd *ZoneData) restoreRefreshStateAtFirstBind() {
 
 	zd.mu.Lock()
 	zd.LatestRefresh = st.LastConfirmed
+	zd.confirmedBounds = liveRefreshBounds() // as the first probe is scheduled
 	zd.mu.Unlock()
 	lg.Info("restored refresh confirmation for the loaded copy",
 		"zone", zd.ZoneName, "serial", st.Serial, "lastConfirmed", st.LastConfirmed.UTC().Format(time.RFC3339))

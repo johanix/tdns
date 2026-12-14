@@ -252,6 +252,33 @@ func TestPublishDelta(t *testing.T) {
 	}
 }
 
+// halfMessage is a TXT record of about 35 kB: one fits in a message, two do not.
+func halfMessage(owner, fill string) dns.RR {
+	txt := &dns.TXT{Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60}}
+	for range 140 {
+		txt.Txt = append(txt.Txt, strings.Repeat(fill, 250))
+	}
+	return txt
+}
+
+// An RRset that fits in no message cannot be transferred, so a version that
+// holds one is not published.
+func TestPublishRefusesAnRRsetTooLargeToServe(t *testing.T) {
+	z := published(t, xfr.ZoneConfig{Downstreams: mayTransfer}, xfr.ServerConfig{})
+	before := z.Snapshot()
+	records := append(rrs(t, append([]string{deltaSOA}, deltaBase...)...),
+		halfMessage("big.example.", "x"), halfMessage("big.example.", "y"))
+	if serial, err := z.Publish(records); err == nil || !strings.Contains(err.Error(), "one DNS message") {
+		t.Errorf("serial %d, error %v; want a refusal", serial, err)
+	}
+	if z.Snapshot() != before {
+		t.Error("there is a new version")
+	}
+	if _, err := z.Publish(records[:len(records)-1]); err != nil {
+		t.Errorf("a set that fits: %v", err)
+	}
+}
+
 func TestPublishDeltaRefuses(t *testing.T) {
 	good := "b.example. 60 IN A 192.0.2.20"
 	for _, c := range []struct {
@@ -276,6 +303,10 @@ func TestPublishDeltaRefuses(t *testing.T) {
 		{"a relative name", func(c *xfr.Changes) {
 			c.AddRR(&dns.TXT{Hdr: dns.RR_Header{Name: "example", Rrtype: dns.TypeTXT, Class: dns.ClassINET}, Txt: []string{"x"}})
 		}, "fully qualified"},
+		{"an RRset too large to serve", func(c *xfr.Changes) {
+			c.AddRR(halfMessage("big.example.", "x"))
+			c.AddRR(halfMessage("big.example.", "y"))
+		}, "one DNS message"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			z := published(t, xfr.ZoneConfig{Downstreams: mayTransfer}, xfr.ServerConfig{})

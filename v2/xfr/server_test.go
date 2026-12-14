@@ -875,6 +875,120 @@ func TestSecondaryDoesNotStepBack(t *testing.T) {
 	}
 }
 
+// soaPrimary answers SOA and AXFR with the serial it is set to, and counts the
+// SOA queries.
+func soaPrimary(t *testing.T, expire int, serial, asked *atomic.Int32) xfr.PeerConf {
+	t.Helper()
+	ns := rrs(t, "example. 3600 IN NS ns.example.")[0]
+	h := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		soa, err := dns.NewRR(fmt.Sprintf("example. 3600 IN SOA ns.example. host.example. %d 1 1 %d 300", serial.Load(), expire))
+		if err != nil {
+			panic(err)
+		}
+		m := new(dns.Msg)
+		m.SetReply(r)
+		if r.Question[0].Qtype == dns.TypeAXFR {
+			m.Answer = []dns.RR{soa, ns, soa}
+		} else {
+			m.Answer = []dns.RR{soa}
+			asked.Add(1)
+		}
+		_ = w.WriteMsg(m)
+	})
+	sock := listen(t)
+	serve(t, sock, xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)}), func(dns.Handler) dns.Handler { return h })
+	return xfr.PeerConf{Addr: sock.addr}
+}
+
+// secondaryOf runs a secondary of the upstreams. next returns its next status
+// event.
+func secondaryOf(t *testing.T, upstreams ...xfr.PeerConf) (z *xfr.Served, next func(what string) xfr.ZoneStatus) {
+	t.Helper()
+	s := xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0), Timing: xfr.Timing{MinRefresh: 1}})
+	events := make(chan xfr.ZoneStatus, 16)
+	run(t, s)
+	z, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: upstreams,
+		OnStatus: func(st xfr.ZoneStatus) { events <- st }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return z, func(what string) xfr.ZoneStatus {
+		t.Helper()
+		select {
+		case st := <-events:
+			return st
+		case <-time.After(10 * time.Second):
+			t.Fatalf("no event: %s", what)
+			return xfr.ZoneStatus{}
+		}
+	}
+}
+
+// Only the serial held, or a newer one, confirms a copy. An upstream that has
+// gone back does not renew it, and the next one is asked.
+func TestSecondaryIsNotConfirmedByAnOlderSerial(t *testing.T) {
+	for what, second := range map[string]bool{"alone": false, "before a current one": true} {
+		t.Run(what, func(t *testing.T) {
+			var first, current, asked, askedCurrent atomic.Int32
+			first.Store(100)
+			current.Store(100)
+			upstreams := []xfr.PeerConf{soaPrimary(t, 86400, &first, &asked)}
+			if second {
+				upstreams = append(upstreams, soaPrimary(t, 86400, &current, &askedCurrent))
+			}
+			z, next := secondaryOf(t, upstreams...)
+			if st := next("loaded"); st.Serial != 100 || st.Err != nil {
+				t.Fatalf("serial %d, err %v", st.Serial, st.Err)
+			}
+			first.Store(99)
+
+			if !second {
+				if st := next("a round with an older serial"); st.Err == nil || !strings.Contains(st.Err.Error(), "older") {
+					t.Errorf("err %v", st.Err)
+				}
+				return
+			}
+			confirmed := z.Status().Confirmed
+			for end := time.Now().Add(10 * time.Second); askedCurrent.Load() == 0 || !z.Status().Confirmed.After(confirmed); time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("not confirmed by the current upstream, asked %d times", askedCurrent.Load())
+				}
+			}
+			if st := z.Status(); st.Err != nil {
+				t.Errorf("err %v", st.Err)
+			}
+		})
+	}
+}
+
+// Past EXPIRE the copy stands for nothing, so what an upstream has then is
+// taken, older or not: a primary restored from a backup does not leave its
+// secondaries dark.
+func TestExpiredCopyIsReplacedByAnOlderSerial(t *testing.T) {
+	var serial, asked atomic.Int32
+	serial.Store(100)
+	z, next := secondaryOf(t, soaPrimary(t, 4, &serial, &asked))
+	next("loaded")
+	serial.Store(99)
+
+	expired := false
+	for {
+		st := next("the older zone")
+		if st.State == xfr.ZoneExpired {
+			expired = true
+		}
+		if st.Serial == 99 {
+			break
+		}
+	}
+	if !expired {
+		t.Error("the older zone was taken before the copy expired")
+	}
+	if snap := z.Snapshot(); snap == nil || snap.Serial != 99 {
+		t.Errorf("serving %v, want serial 99", snap)
+	}
+}
+
 // NOTIFY from a primary known only by name is refused unless AllowNotify says
 // who it comes from: said when the zone is added.
 func TestAddZoneWarnsOfAnUpstreamByName(t *testing.T) {

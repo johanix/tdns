@@ -224,6 +224,9 @@ type Ixfr struct {
 	// Records is how many records Removed and Added hold, signatures included:
 	// what IxfrLimits.Records bounds.
 	Records int
+	// Moved is how far the serial had moved since the history began when it
+	// was FromSerial, the links trimmed since included. appendDelta sets it.
+	Moved uint64
 }
 
 // PeerConf.Transport values.

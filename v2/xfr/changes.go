@@ -133,6 +133,10 @@ func (z *Served) PublishDelta(changes Changes) (uint32, error) {
 		if cnameConflict(touched[name]) {
 			return 0, fmt.Errorf("xfr: zone %s: %s would hold a CNAME beside other records", z.ZoneName, name)
 		}
+		// No signatures to make room for: a signed zone was refused above.
+		if big := oversizeAt(name, touched[name], 0); len(big) > 0 {
+			return 0, fmt.Errorf("xfr: zone %s: %s", z.ZoneName, big[0])
+		}
 	}
 	if apex := touched[z.ZoneName]; apex != nil &&
 		len(old.Apex.RRtypes.GetOnlyRRSet(dns.TypeNS).RRs) > 0 && len(apex.RRtypes.GetOnlyRRSet(dns.TypeNS).RRs) == 0 {

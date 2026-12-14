@@ -184,7 +184,10 @@ snapshot pinned, apex/SOA present, signed-zone fail-closed). Then, for
    clientSerial`, verify contiguity through the tail AND tail `ToSerial ==
    snap.Serial`. Found → emit the delta stream. Not found / any
    inconsistency → log + fall through to the existing full-transfer code
-   (RFC 1995 §4 fallback).
+   (RFC 1995 §4 fallback). So too for a `clientSerial` that two retained
+   versions had, or one found after the serial has gone all the way round
+   since the history began (`Ixfr.Moved`): a version trimmed from the history
+   may have had it.
 
 Delta emission reuses the Project-A machinery exactly (same tr.Out goroutine,
 `batchState`, size caps, oversize abort, TSIG-per-envelope, done-channel

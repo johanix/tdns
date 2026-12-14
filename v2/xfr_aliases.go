@@ -67,11 +67,16 @@ const (
 	notifyTsigMACRoom = xfr.NotifyTsigMACRoom
 	tsigFudge         = xfr.TsigFudge
 	dnsMaxMessageSize = dns.MaxMsgSize
+	maxRRsetSize      = xfr.MaxRRsetSize
 )
 
 var (
-	packedSize         = xfr.PackedSize
 	nameLen            = xfr.NameLen
+	recordsSize        = xfr.RecordsSize
+	signatureRoom      = xfr.SignatureRoom
+	servedSize         = xfr.ServedSize
+	oversizeRRsets     = xfr.OversizeRRsets
+	oversizeText       = xfr.OversizeText
 	messageOverhead    = xfr.MessageOverhead
 	ZoneStoreToString  = xfr.ZoneStoreToString
 	NewRRTypeStore     = xfr.NewRRTypeStore

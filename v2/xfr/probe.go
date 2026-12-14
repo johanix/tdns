@@ -37,6 +37,9 @@ type Probe struct {
 	// Unanswered reports whether a failed probe is one a second try can cure.
 	// nil means: a timeout over UDP.
 	Unanswered func(network string, err error, budgetSpent bool) bool
+	// Refuse, if set, passes over an upstream whose SOA it returns an error
+	// for, as one that answered without a usable SOA.
+	Refuse func(*dns.SOA) error
 	// Serials, for the log line of the serial check only.
 	IncomingSerial, CurrentSerial uint32
 }
@@ -251,6 +254,13 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 					continue
 				}
 				if soa, ok := r.Answer[0].(*dns.SOA); ok && core.EqualNames(soa.Hdr.Name, dns.Fqdn(pr.Zone)) {
+					if pr.Refuse != nil {
+						if err := pr.Refuse(soa); err != nil {
+							lg.Info("DoTransfer: SOA refused, trying next upstream", "zone", pr.Zone, "upstream", upstream, "err", err)
+							res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: err})
+							continue
+						}
+					}
 					lg.Info("DoTransfer: serial check", "zone", pr.Zone, "upstream", upstream, "notify_serial", soa.Serial, "incoming_serial", pr.IncomingSerial, "current_serial", pr.CurrentSerial)
 					res.SOA, res.Peer = soa, up
 					res.Peer.Addr = upstream // with the port: what answered, and can be dialled

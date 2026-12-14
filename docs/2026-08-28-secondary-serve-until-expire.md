@@ -242,10 +242,11 @@ leaves no room for one refresh and one retry is nonsensical (BIND warns about
 exactly this shape), so raise it to that sum plus 5 s, serve, and log it once
 per zone per load. The refresh and retry in the sum are the ones this server
 runs on, held within `service.minrefresh` / `maxrefresh` as they were when the
-copy was last confirmed (a reload that lowers them does not move the next
-probe; the next successful one takes the new bounds, for EXPIRE and for the
-probe after it): with the primary's own values, a REFRESH below the minimum
-dropped the copy between probes. An EXPIRE of 0 is the same case and takes the
+copy was last confirmed, or restored at first bind (a reload that lowers them
+does not move the next probe; the next confirmation takes the new bounds, for
+EXPIRE and for the probe or retry after it, also when the transfer that follows
+fails): with the primary's own values, a REFRESH below the minimum dropped the
+copy between probes. An EXPIRE of 0 is the same case and takes the
 same floor. Do not treat a bad EXPIRE as a `ConfigError` — the value is the
 primary's, and a zone that is otherwise fine should not stop answering over it.
 

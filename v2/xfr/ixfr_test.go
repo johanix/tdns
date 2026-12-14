@@ -135,6 +135,25 @@ func TestDeltaStepsRefusesAnAmbiguousStart(t *testing.T) {
 	}
 }
 
+// Trimming the history must not make a serial that was used before look as if
+// it had been used once.
+func TestTrimmedHistoryDoesNotServeAReusedSerial(t *testing.T) {
+	serials := []uint32{0, 1610612736, 3221225472, 0, 1}
+	soa := func(serial uint32) *dns.SOA { return testRRs(t, testSOA(serial))[0].(*dns.SOA) }
+	var chain []Ixfr
+	for i := 1; i < len(serials); i++ {
+		chain = appendDelta(testZone, chain, Ixfr{FromSerial: serials[i-1], ToSerial: serials[i],
+			FromSOA: soa(serials[i-1]), ToSOA: soa(serials[i])}, IxfrLimits{Records: 100, Deltas: 3})
+	}
+	snap := &Snapshot{Serial: 1, IxfrChain: chain}
+	if steps, ok := DeltaSteps(snap, 0); ok {
+		t.Errorf("serial 0, whose first version is no longer kept, got %d steps", len(steps))
+	}
+	if steps, ok := DeltaSteps(snap, 1610612736); !ok || len(steps) != 3 {
+		t.Errorf("a serial used once: %d steps, %v; want 3", len(steps), ok)
+	}
+}
+
 // tcpUpstream serves h over TCP, as a primary.
 func tcpUpstream(t *testing.T, h dns.HandlerFunc) PeerConf {
 	t.Helper()

@@ -1419,17 +1419,8 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 		case out := <-pool.Done():
 			inflight.Remove(out.Zone)
 			if rc, ok := refreshCounters.Get(out.Zone); ok {
-				// Reset at COMPLETION, not at dispatch. Reset-at-dispatch would
-				// double the effective interval for exactly the slow zones that
-				// can least afford it: skipped while in flight, then made to
-				// wait a full interval again.
-				if out.Err != nil {
-					rc.CurRefresh = nextRefreshAfterFailure(rc, out.Err)
-				} else if zd, ok := Zones.Get(out.Zone); ok && zd != nil {
-					rc.CurRefresh = nextRefreshAfterSuccess(rc, zd)
-				} else {
-					rc.CurRefresh = rc.SOARefresh
-				}
+				zd, _ := Zones.Get(out.Zone)
+				reschedule(rc, zd, out.Err)
 			}
 
 		case bd, ok := <-bumpch:
@@ -1511,6 +1502,25 @@ func jitteredFirstRefresh(refresh uint32) uint32 {
 // transaction is tried again: well inside the hold's limit, where the SOA
 // retry would be minutes.
 var refreshHeldRetrySeconds uint32 = 5
+
+// reschedule sets when the zone is next due, from how its refresh came out.
+// The counter is reset at COMPLETION, not at dispatch. Reset-at-dispatch would
+// double the effective interval for exactly the slow zones that can least
+// afford it: skipped while in flight, then made to wait a full interval again.
+// zd is nil for a zone that is gone.
+func reschedule(rc *RefreshCounter, zd *ZoneData, err error) {
+	// A round that failed may still have confirmed the copy, and its expiry
+	// then counts by the bounds of that confirmation. So the counter takes its
+	// intervals from the copy held however the round came out.
+	next := rc.SOARefresh
+	if zd != nil {
+		next = nextRefreshAfterSuccess(rc, zd)
+	}
+	if err != nil {
+		next = nextRefreshAfterFailure(rc, err)
+	}
+	rc.CurRefresh = next
+}
 
 // nextRefreshAfterFailure is when the next attempt comes after a refresh
 // that failed: the SOA retry, or soon after a hold refused it.

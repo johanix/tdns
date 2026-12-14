@@ -161,6 +161,9 @@ func appendDelta(zone string, chain []Ixfr, link Ixfr, limits IxfrLimits) []Ixfr
 		return nil
 	}
 
+	if n := len(chain); n > 0 {
+		link.Moved = chain[n-1].Moved + uint64(chain[n-1].ToSerial-chain[n-1].FromSerial)
+	}
 	chain = append(chain, link)
 	total := 0
 	for i := range chain {
@@ -423,7 +426,9 @@ func DeltaSteps(snap *Snapshot, clientSerial uint32) (steps []Ixfr, ok bool) {
 			start = i
 		}
 	}
-	if start < 0 {
+	// Moved: the serial has been all the way round since the history began, so
+	// a version trimmed from it may have had this one too.
+	if start < 0 || chain[start].Moved >= 1<<32 {
 		return nil, false
 	}
 	for i := start; i < len(chain); i++ {

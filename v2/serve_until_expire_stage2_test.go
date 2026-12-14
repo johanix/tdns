@@ -1045,3 +1045,59 @@ example.	3600	IN	NS	ns.example.
 		t.Errorf("expired when the next probe was due")
 	}
 }
+
+// A round can confirm the copy and then fail at the transfer. The confirmation
+// brought the bounds in force to the expiry, so the retry follows them too.
+func TestRetryAfterAFailureFollowsTheBoundsOfTheConfirmation(t *testing.T) {
+	authApp(t)
+	old := liveConfig.Load()
+	t.Cleanup(func() { liveConfig.Store(old) })
+	liveConfig.Store(&RuntimeConfig{})
+	zd := testSnapshotZone(t, "example.", `example.	3600	IN	SOA	ns.example. hostmaster.example. 7 3600 600 45 7200
+example.	3600	IN	NS	ns.example.
+`)
+	zd.ZoneType = Secondary
+	rc := &RefreshCounter{Name: "example.", SOARefresh: 3600, SOARetry: 600}
+
+	liveConfig.Store(&RuntimeConfig{MaxRefresh: 60})
+	zd.noteSuccessfulRefresh(7) // the SOA of the round whose transfer fails
+	reschedule(rc, zd, errors.New("transfer failed"))
+	if rc.CurRefresh != 60 || rc.SOARetry != 60 {
+		t.Errorf("next attempt in %d (retry %d), want 60", rc.CurRefresh, rc.SOARetry)
+	}
+	zd.LatestRefresh = time.Now().Add(-time.Duration(rc.CurRefresh) * time.Second)
+	if zd.HasExpired() {
+		t.Errorf("expired when the retry was due")
+	}
+}
+
+// A copy taken from disk at first bind has its first probe scheduled by the
+// bounds in force then, and is held by them until an upstream confirms it.
+func TestRestoredCopyKeepsTheBoundsItWasScheduledBy(t *testing.T) {
+	for what, recorded := range map[string]bool{"a recorded confirmation": true, "none recorded": false} {
+		t.Run(what, func(t *testing.T) {
+			authApp(t)
+			old := liveConfig.Load()
+			t.Cleanup(func() { liveConfig.Store(old) })
+			liveConfig.Store(&RuntimeConfig{MinRefresh: 3600})
+			zd := testSnapshotZone(t, "example.", `example.	3600	IN	SOA	ns.example. hostmaster.example. 7 30 10 45 7200
+example.	3600	IN	NS	ns.example.
+`)
+			zd.ZoneType = Secondary
+			zd.IncomingSerial = 7
+			zd.KeyDB = newTestKeyDB(t)
+			if recorded {
+				if err := zd.KeyDB.SetZoneRefreshState("example.", zd.servedSerial(7), time.Now()); err != nil {
+					t.Fatalf("seed: %v", err)
+				}
+			}
+			zd.restoreRefreshStateAtFirstBind()
+			liveConfig.Store(&RuntimeConfig{MinRefresh: 60})
+
+			zd.LatestRefresh = time.Now().Add(-30 * time.Minute)
+			if zd.HasExpired() {
+				t.Errorf("expired before the probe that was scheduled an hour out")
+			}
+		})
+	}
+}

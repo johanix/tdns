@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -416,8 +417,8 @@ func (z *Served) notify() {
 // serial moves past every serial published before, the difference is kept for
 // IXFR, and the downstreams are notified. It returns the serial used. A signed
 // SOA keeps its serial: one that is not newer is an error. So is a name with a
-// CNAME beside other records. PublishDelta changes part of a zone at far less
-// cost.
+// CNAME beside other records, and an RRset too large for one message.
+// PublishDelta changes part of a zone at far less cost.
 func (z *Served) Publish(records []dns.RR) (uint32, error) {
 	if len(z.Upstreams) > 0 {
 		return 0, fmt.Errorf("xfr: zone %s is a secondary; it has nothing to publish", z.ZoneName)
@@ -451,6 +452,9 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 	})
 	if conflict != "" {
 		return 0, fmt.Errorf("xfr: zone %s: %s holds a CNAME beside other records", z.ZoneName, conflict)
+	}
+	if big := OversizeRRsets(build.Data, z.ZoneName); len(big) > 0 {
+		return 0, fmt.Errorf("xfr: zone %s: %s", z.ZoneName, strings.Join(big, "; "))
 	}
 
 	z.mu.Lock()
@@ -545,12 +549,22 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		serial = have.Serial
 	}
 	z.failed = have == nil // a round that loads the zone clears it below
+	// Past EXPIRE the copy stands for nothing: what an upstream has then is
+	// taken, older or not.
+	expired := have != nil && z.Snapshot() == nil
 
 	res, err := ProbeSOA(ctx, Probe{
 		Zone: z.ZoneName, Upstreams: z.Upstreams, Security: z.server.cfg.Security,
 		Sources: z.conf.Sources, SourceTier: "zone", Timeout: DefaultProbeTimeout,
 		Retries: 1, Delay: func() time.Duration { return time.Second + rand.N(time.Second) },
 		IncomingSerial: serial, CurrentSerial: serial,
+		// An upstream behind the copy held does not show it current.
+		Refuse: func(soa *dns.SOA) error {
+			if have == nil || expired || soa.Serial == have.Serial || SerialNewer(soa.Serial, have.Serial) {
+				return nil
+			}
+			return fmt.Errorf("serial %d is %w, %d", soa.Serial, errStepsBack, have.Serial)
+		},
 	})
 	if err != nil {
 		return retry, err // ctx ended
@@ -558,9 +572,12 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 	if res.SOA == nil {
 		return retry, probeError(res)
 	}
-	if have != nil && !SerialNewer(res.SOA.Serial, have.Serial) {
+	if have != nil && res.SOA.Serial == have.Serial {
 		z.confirm()
 		return timing.interval(have.SOA.Refresh), nil
+	}
+	if expired && !SerialNewer(res.SOA.Serial, have.Serial) {
+		have = nil // gone back: the whole zone is taken, as if never loaded
 	}
 
 	next, incremental, err := z.pull(ctx, res.Peer, have)
