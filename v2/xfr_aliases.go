@@ -63,12 +63,16 @@ const (
 	ixfrFullZone = xfr.IxfrFullZone
 
 	safeMessageSize   = xfr.SafeMessageSize
+	dnsHeaderSize     = xfr.DNSHeaderSize
 	notifyTsigMACRoom = xfr.NotifyTsigMACRoom
 	tsigFudge         = xfr.TsigFudge
 	dnsMaxMessageSize = dns.MaxMsgSize
 )
 
 var (
+	packedSize         = xfr.PackedSize
+	nameLen            = xfr.NameLen
+	messageOverhead    = xfr.MessageOverhead
 	ZoneStoreToString  = xfr.ZoneStoreToString
 	NewRRTypeStore     = xfr.NewRRTypeStore
 	NewOwnerData       = xfr.NewOwnerData
