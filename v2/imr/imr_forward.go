@@ -19,6 +19,7 @@ import (
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/core/doh3"
 	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
@@ -55,8 +56,12 @@ type ForwardUpstream struct {
 	// built from it so the config identity of an upstream can be compared
 	// without reaching into the client's TLS config.
 	TLSServerName string
-	Label         string // "addr:port/transport", for logs and hooks
-	Client        core.DNSClienter
+	// DoHH3 says the client speaks DoH over HTTP/3 (doh-h3), kept as
+	// TLSServerName is: a reload that turns it on or off builds a new
+	// client (upstreamKey).
+	DoHH3  bool
+	Label  string // "addr:port/transport", for logs and hooks
+	Client core.DNSClienter
 	// caPool is the client's ca-file pool (nil: no ca-file), kept as
 	// TLSServerName is. LoadCAPool gives a new or rewritten file a new pool.
 	caPool *x509.CertPool
@@ -479,6 +484,15 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 	} else if u.TLSServerName != "" || u.Insecure || u.CAFile != "" {
 		return nil, fmt.Errorf("forward zone %s: upstream %s: tls-server-name/insecure/ca-file are only meaningful for dot, doh or doq", zone, u.Addr)
 	}
+	opts := []core.DNSClientOption{core.WithLogger(lg)}
+	label := fmt.Sprintf("%s/%s", net.JoinHostPort(u.Addr, port), core.TransportToString[transport])
+	switch {
+	case u.DoHH3 && transport != core.TransportDoH:
+		return nil, fmt.Errorf("forward zone %s: upstream %s: doh-h3 is only meaningful for doh", zone, u.Addr)
+	case u.DoHH3:
+		opts = append(opts, doh3.WithHTTP3())
+		label += "-h3"
+	}
 
 	return &ForwardUpstream{
 		Addr:          u.Addr,
@@ -486,8 +500,9 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 		Transport:     transport,
 		Insecure:      u.Insecure,
 		TLSServerName: u.TLSServerName,
-		Label:         fmt.Sprintf("%s/%s", net.JoinHostPort(u.Addr, port), core.TransportToString[transport]),
-		Client:        core.NewDNSClient(transport, port, tlsConfig, core.WithLogger(lg)),
+		DoHH3:         u.DoHH3,
+		Label:         label,
+		Client:        core.NewDNSClient(transport, port, tlsConfig, opts...),
 		caPool:        caPool,
 	}, nil
 }
