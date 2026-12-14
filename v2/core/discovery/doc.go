@@ -14,6 +14,11 @@
 // them (TransportPool, the rule tdns-imr draws by). Which kind of server it
 // is, is decided from its answer: the RA bit, and the data.
 //
+// The signal itself is read by ReadSignal, on the generic SVCB layer
+// ReadSVCB: discovery, and so dog and tdns-traffic, read signals through it,
+// and tdns-imr is to move onto it, so that they all read a signal the same
+// way.
+//
 // The package is light on purpose. It imports only v2/core and the dns
 // library, so that a tool built with CGO_ENABLED=0 (tdns-traffic) can use it,
 // as can dog. It asks over plain DNS, and handshakes with a resolver's
