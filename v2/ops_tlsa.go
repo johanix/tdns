@@ -94,9 +94,15 @@ func tlsaDeleteRR(owner string) dns.RR {
 }
 
 // NewTlsaRR builds a DANE-EE / SPKI / SHA-256 ("3 1 1") TLSA record for the
-// given service name and port. The certificate association data is the SHA-256
-// digest of the SubjectPublicKeyInfo, per the advertised Selector.
+// given service name and port over TCP. The certificate association data is
+// the SHA-256 digest of the SubjectPublicKeyInfo, per the advertised Selector.
 func NewTlsaRR(name string, port uint16, cert *x509.Certificate) (*dns.TLSA, error) {
+	return NewTlsaRRProto(name, port, "tcp", cert)
+}
+
+// NewTlsaRRProto is NewTlsaRR for a service over proto, "tcp" or "udp": the
+// owner is _<port>._<proto>.<name>. A DoQ service's is _853._udp.<name>.
+func NewTlsaRRProto(name string, port uint16, proto string, cert *x509.Certificate) (*dns.TLSA, error) {
 	data, err := tlsaSelectorBytes(cert, 1)
 	if err != nil {
 		return nil, err
@@ -110,7 +116,7 @@ func NewTlsaRR(name string, port uint16, cert *x509.Certificate) (*dns.TLSA, err
 		Certificate:  hex.EncodeToString(hash[:]),
 	}
 	tlsa.Hdr = dns.RR_Header{
-		Name:   fmt.Sprintf("_%d._tcp.%s", port, name),
+		Name:   fmt.Sprintf("_%d._%s.%s", port, proto, name),
 		Rrtype: dns.TypeTLSA,
 		Class:  dns.ClassINET,
 		Ttl:    120,

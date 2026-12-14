@@ -369,6 +369,7 @@ type upstreamKey struct {
 	TLSServerName string
 	Transport     core.Transport
 	Insecure      bool
+	DoHH3         bool           // DoH over HTTP/3 (doh-h3): a client of its own
 	CAPool        *x509.CertPool // the ca-file's pool: a new or rewritten file gives a new one
 }
 
@@ -379,6 +380,7 @@ func (up *ForwardUpstream) key() upstreamKey {
 		TLSServerName: up.TLSServerName,
 		Transport:     up.Transport,
 		Insecure:      up.Insecure,
+		DoHH3:         up.DoHH3,
 		CAPool:        up.caPool,
 	}
 }
