@@ -39,7 +39,6 @@ require (
 	github.com/johanix/tdns/v2/core v0.0.0-20251215204415-08e1f7d4ef39 // indirect
 	github.com/johanix/tdns/v2/edns0 v0.0.0-00010101000000-000000000000 // indirect
 	github.com/johanix/tdns/v2/imr v0.0.0-00010101000000-000000000000 // indirect
-	github.com/johanix/tdns/v2/xfr v0.0.0-00010101000000-000000000000 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/mattn/go-colorable v0.1.12 // indirect
@@ -79,5 +78,3 @@ require (
 )
 
 replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6
-
-replace github.com/johanix/tdns/v2/xfr => ../../v2/xfr

@@ -37,7 +37,6 @@ require (
 	github.com/johanix/tdns/v2/algorithms v0.0.0-00010101000000-000000000000 // indirect
 	github.com/johanix/tdns/v2/cache v0.0.0-20251209183459-2d9962c12f9f // indirect
 	github.com/johanix/tdns/v2/imr v0.0.0-00010101000000-000000000000 // indirect
-	github.com/johanix/tdns/v2/xfr v0.0.0-00010101000000-000000000000 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/mattn/go-sqlite3 v1.14.52 // indirect
@@ -65,5 +64,3 @@ require (
 )
 
 replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6
-
-replace github.com/johanix/tdns/v2/xfr => ../../v2/xfr

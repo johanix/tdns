@@ -21,7 +21,6 @@ require (
 	github.com/johanix/tdns/v2/core v0.0.0-00010101000000-000000000000
 	github.com/johanix/tdns/v2/edns0 v0.0.0-00010101000000-000000000000
 	github.com/johanix/tdns/v2/imr v0.0.0-00010101000000-000000000000
-	github.com/johanix/tdns/v2/xfr v0.0.0-00010101000000-000000000000
 	github.com/mattn/go-sqlite3 v1.14.52
 	github.com/miekg/dns v1.1.70
 	github.com/mitchellh/mapstructure v1.5.0
@@ -82,5 +81,3 @@ require (
 // Every module that requires miekg/dns carries this same replace, which
 // TestEveryLiveModuleUsesTheDNSFork (v2) checks.
 replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6
-
-replace github.com/johanix/tdns/v2/xfr => ./xfr
