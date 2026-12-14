@@ -423,24 +423,15 @@ func TestEndpointAddrTrackerPrunes(t *testing.T) {
 	}
 }
 
-// A record with a target gives the ALPN order only the tokens it may carry:
-// do53 comes from a record with TargetName "." alone.
-func TestAlpnOrderTargetCarriesNoDo53(t *testing.T) {
+// In a record without oots only the RFC ALPNs name transports (D2 of the
+// reader's evaluation): do53 in alpn names nothing, at a target or at ".",
+// and dot at a target goes there.
+func TestAlpnDo53IsNoTransport(t *testing.T) {
 	targeted := ootsRecord{alpn: []string{"do53", "dot"}, target: dotTarget, priority: 1}
 	self := ootsRecord{alpn: []string{"do53"}, priority: 2}
-	if got := alpnOrder([]ootsRecord{targeted}); !reflect.DeepEqual(got, []string{"dot"}) {
-		t.Errorf("targeted record alone: %v, want [dot]", got)
-	}
-	if got := alpnOrder([]ootsRecord{targeted, self}); !reflect.DeepEqual(got, []string{"dot", "do53"}) {
-		t.Errorf("with a \".\" record: %v, want [dot do53]", got)
-	}
-
-	server := cache.NewAuthServer(pathNS)
-	_, ports, targets := combineOOTSEndpoints([]ootsRecord{targeted})
-	installAlpnSignal(server, alpnOrder([]ootsRecord{targeted}), ports, targets, cache.SignalViaLookup,
-		[]cache.SignalHop{{Owner: pathOwner, State: cache.ValidationStateSecure}}, notConfigured)
-	if w, ok := server.GetReceivedSignal().Weights[core.TransportDo53]; ok {
-		t.Errorf("the targeted record's do53 reached the signal, weight %d", w)
+	raw, _, targets := combineOOTSEndpoints([]ootsRecord{targeted, self})
+	if !reflect.DeepEqual(raw, map[string]uint8{"dot": 100}) || targets[core.TransportDoT] != dotTarget {
+		t.Errorf("weights %v targets %v, want dot:100 at %s alone", raw, targets, dotTarget)
 	}
 }
 

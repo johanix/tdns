@@ -12,17 +12,6 @@ import (
 	"github.com/miekg/dns"
 )
 
-func TestSignalPortRefused(t *testing.T) {
-	for p, want := range map[uint16]bool{
-		0: false, 53: false, 443: false, 853: false, 1234: false, 5353: false, 8853: false,
-		1: true, 22: true, 25: true, 587: true, 6667: true, 10080: true,
-	} {
-		if got := signalPortRefused(p); got != want {
-			t.Errorf("port %d: refused %v, want %v", p, got, want)
-		}
-	}
-}
-
 // A port on the bad-port list sends the record's transports to the
 // nameserver itself on their default port, on every path, with a target or
 // without; any other port, the transports' default ports included, is used as

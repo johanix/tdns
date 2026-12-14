@@ -5,11 +5,14 @@
 package imr
 
 import (
+	"container/list"
 	"context"
 	"fmt"
+	"net"
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,34 +40,6 @@ import (
 // back only itself. A target is a server of its own (endpointTarget): the
 // server backoff and RTT of the attempts sent to it are kept on its
 // instance, not on the nameserver that redirected them.
-
-// honouredRecords is recs without the records whose target the set's path does
-// not allow: all of them unless the path validated Secure (R1, R5). Their
-// records with TargetName "." stay, whatever the state (R2, R4). Each record
-// ignored is logged and counted on server. undecided reports that one was
-// ignored while the path was undecided: the verifying lookup may give it. A
-// record left whose port is on the bad-port list goes to the nameserver
-// itself on the default port (withoutBadPorts).
-func (imr *Imr) honouredRecords(server *cache.AuthServer, set *svcbSignalSet, recs []ootsRecord) (honoured []ootsRecord, undecided bool) {
-	state := cache.SignalPathState(set.path)
-	if state == cache.ValidationStateSecure {
-		return imr.withoutBadPorts(server, recs), false
-	}
-	out := make([]ootsRecord, 0, len(recs))
-	ignored := 0
-	for _, rec := range recs {
-		if rec.target == "" {
-			out = append(out, rec)
-			continue
-		}
-		ignored++
-		imr.lgDns().Debug("transport signal: a redirect ignored for want of validation",
-			"servername", server.Name, "target", rec.target, "port", rec.port, "transports", MarshalTransport(rec.raw),
-			"state", cache.SignalStateString(state), "via", set.via, "path", cache.FormatSignalPath(set.path))
-	}
-	server.AddIgnoredRedirects(ignored)
-	return imr.withoutBadPorts(server, out), ignored > 0 && state == cache.SignalStateUnknown
-}
 
 // defaultEndpointsKey marks a context whose queries go to every server's
 // default endpoints: the lookups of an endpoint's addresses. A target may be
@@ -98,6 +73,15 @@ type endpointDial struct {
 	// under: the port dialed, at the server's own address and at a target's
 	// alike (AddrXport).
 	keyPort uint16
+	// dohHost and dohPath are, for doh, the name the DoH service is reached
+	// by and the dohpath URI template the signal gave (RFC 9461 section 5):
+	// the TLS server name and Host the attempt sends, and the path it POSTs
+	// to (dohClientFor). dohHost is the target at a target, and the
+	// nameserver's own name at its own address when the signal gave a
+	// dohpath. "" for the client's defaults: no server name, the address as
+	// Host, /dns-query.
+	dohHost string
+	dohPath string
 	// backoffProbe is set on the endpoint tryServer returns when it dialed
 	// it in backoff, as the probe a query claimed (orBackoffProbe):
 	// tryServer booked the answer before the response hooks ran, lameness
@@ -192,7 +176,11 @@ func (imr *Imr) resolveEndpoint(server *cache.AuthServer, zone *cache.Zone, addr
 		if ep.Port != 0 && fallsBackToPort53(t) && !endpointUsable(server, zone, addr, ep.Port, t) {
 			return own, nil
 		}
-		return endpointDial{server: server, addr: addr, port: ep.Port, keyPort: ep.Port}, nil
+		d := endpointDial{server: server, addr: addr, port: ep.Port, keyPort: ep.Port, dohPath: ep.DoHPath}
+		if ep.DoHPath != "" {
+			d.dohHost = server.Name
+		}
+		return d, nil
 	}
 	target, addrs, known, stale := imr.endpointAddrs.get(ep.Target, time.Now())
 	if lookup && (!known || stale) {
@@ -208,7 +196,111 @@ func (imr *Imr) resolveEndpoint(server *cache.AuthServer, zone *cache.Zone, addr
 	if pick == "" {
 		return endpointDial{}, errEndpointUnavailable{server: server.Name, target: ep.Target, transport: t}
 	}
-	return endpointDial{server: target, addr: pick, port: ep.Port, redirect: true, keyPort: ep.Port}, nil
+	return targetDial(target, pick, ep, t), nil
+}
+
+// targetDial is an attempt over t at addr, an address of target, the
+// instance of the target ep sends t to. DoH there names the target (dohHost)
+// and goes to ep's dohpath.
+func targetDial(target *cache.AuthServer, addr string, ep cache.Endpoint, t core.Transport) endpointDial {
+	d := endpointDial{server: target, addr: addr, port: ep.Port, redirect: true, keyPort: ep.Port}
+	if t == core.TransportDoH {
+		d.dohHost, d.dohPath = ep.Target, ep.DoHPath
+	}
+	return d
+}
+
+// maxDoHEndpointClients bounds dohEndpointClients. The names and paths a
+// client is made for come from the signals nameservers give, unvalidated
+// ones included, so without a bound a nameserver that keeps giving new
+// dohpath values would add a client each time, for the life of the process.
+const maxDoHEndpointClients = 256
+
+// dohEndpointClients holds the DoH clients dohClientFor made, so that the
+// attempts to one DoH endpoint share a client and its connections.
+var dohEndpointClients = newDoHClientCache(maxDoHEndpointClients)
+
+type dohClientKey struct {
+	base                         *core.DNSClient
+	serverName, hostHeader, path string
+}
+
+// dohClientCache is the DoH clients made per endpoint (dohClientKey), at most
+// limit of them: when a new one would make more, the one used longest ago is
+// dropped and its idle connections closed. A request it has in flight is not
+// cut off, and an attempt that still holds the dropped client can go on using
+// it; the next attempt to that endpoint gets a new client.
+type dohClientCache struct {
+	mu      sync.Mutex
+	limit   int
+	entries map[dohClientKey]*list.Element // of *dohClientEntry
+	lru     *list.List                     // most recently used first
+}
+
+type dohClientEntry struct {
+	key    dohClientKey
+	client *core.DNSClient
+}
+
+func newDoHClientCache(limit int) *dohClientCache {
+	return &dohClientCache{limit: limit, entries: map[dohClientKey]*list.Element{}, lru: list.New()}
+}
+
+// get is the client for key: the one held, or else the one mk makes, which is
+// then held. mk makes no connection, so it is called under the lock.
+func (cc *dohClientCache) get(key dohClientKey, mk func() *core.DNSClient) *core.DNSClient {
+	cc.mu.Lock()
+	if e, ok := cc.entries[key]; ok {
+		cc.lru.MoveToFront(e)
+		c := e.Value.(*dohClientEntry).client
+		cc.mu.Unlock()
+		return c
+	}
+	c := mk()
+	cc.entries[key] = cc.lru.PushFront(&dohClientEntry{key: key, client: c})
+	var dropped []*core.DNSClient
+	for cc.lru.Len() > cc.limit {
+		e := cc.lru.Back()
+		ent := e.Value.(*dohClientEntry)
+		cc.lru.Remove(e)
+		delete(cc.entries, ent.key)
+		dropped = append(dropped, ent.client)
+	}
+	cc.mu.Unlock()
+	for _, d := range dropped {
+		if d != nil && d.HTTPClient != nil {
+			d.HTTPClient.CloseIdleConnections()
+		}
+	}
+	return c
+}
+
+// len is how many clients the cache holds.
+func (cc *dohClientCache) len() int {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return cc.lru.Len()
+}
+
+// dohClientFor is the client a DoH attempt to d goes through: base when d
+// names no DoH service (dohHost and dohPath empty), and otherwise a client
+// like base that sends dohHost as the TLS server name and as Host (with the
+// port when it is not the default) and POSTs to the path dohPath expands to
+// (core.DNSClient.ForDoHEndpoint).
+func dohClientFor(base core.DNSClienter, d endpointDial) core.DNSClienter {
+	bc, ok := base.(*core.DNSClient)
+	if !ok || bc == nil || bc.Transport != core.TransportDoH || (d.dohHost == "" && d.dohPath == "") {
+		return base
+	}
+	name := strings.TrimSuffix(d.dohHost, ".")
+	host := name
+	if host != "" && d.port != 0 {
+		host = net.JoinHostPort(name, strconv.Itoa(int(d.port)))
+	}
+	key := dohClientKey{base: bc, serverName: name, hostHeader: host, path: d.dohPath}
+	return dohEndpointClients.get(key, func() *core.DNSClient {
+		return bc.ForDoHEndpoint(name, host, d.dohPath)
+	})
 }
 
 // signalledEndpoint is the endpoint the signal gives t at server, with a port
@@ -250,7 +342,7 @@ func (imr *Imr) targetProbeEndpoints(server *cache.AuthServer, t core.Transport)
 	var out []endpointDial
 	for _, a := range addrs {
 		if targetAddrAllowed(target, a, allowHostLocal) {
-			out = append(out, endpointDial{server: target, addr: a, port: ep.Port, redirect: true, keyPort: ep.Port})
+			out = append(out, targetDial(target, a, ep, t))
 		}
 	}
 	return out
