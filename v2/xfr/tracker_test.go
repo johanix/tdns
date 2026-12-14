@@ -234,6 +234,35 @@ func TestNotifyStatusStates(t *testing.T) {
 	}
 }
 
+// A send cut off by the end of a Notifier run is due again, whatever the try
+// before it found.
+func TestNotifyReleasedAfterASetupFailureIsRetrying(t *testing.T) {
+	tr := NewNotifyTracker()
+	zd := &fakeZone{ZoneName: "a.example."}
+	key := soaKey("a.example.", "192.0.2.1:53")
+	tr.begin(key, zd, true)
+	tr.done(key, NotifyAttempt{SetupErr: errors.New("no such key")}, 5, time.Second, time.Now())
+	tr.begin(key, zd, true)
+	tr.release()
+	if s := tr.Status("a.example.")[0]; s.State != "retrying" || s.NextAttempt.IsZero() {
+		t.Errorf("state %q, next %v", s.State, s.NextAttempt)
+	}
+}
+
+// Requests are held per zone, also when the caller names it only by ZoneData.
+func TestNotifyMarkKeepsZonesApart(t *testing.T) {
+	tr := NewNotifyTracker()
+	zones := []string{"a.example.", "b.example."}
+	for _, zone := range zones {
+		tr.Mark(NotifyRequest{ZoneData: &fakeZone{ZoneName: zone}, RRtype: dns.TypeSOA, Downstream: true})
+	}
+	for _, zone := range zones {
+		if !tr.TracksDownstreams(zone) {
+			t.Errorf("the request for %s is gone", zone)
+		}
+	}
+}
+
 // A burst waits as queued jobs, not goroutines: no more than notifyMaxInFlight
 // sends run at once, and a job a caller waits on goes ahead of the rest.
 func TestNotifyDispatchIsBounded(t *testing.T) {

@@ -239,7 +239,8 @@ below its own REFRESH. Taken literally, either makes the secondary expire
 before it can ever refresh — the zone goes dark on a schedule, from data the
 primary controls. Decide the floor here rather than in review: an EXPIRE that
 leaves no room for one refresh and one retry is nonsensical (BIND warns about
-exactly this shape), so raise it to that sum plus 5 s, serve, and log it once
+exactly this shape), so raise it to that sum plus 30 s (a round that finds two
+primaries silent takes 22 s before its retry is scheduled), serve, and log it once
 per zone per load. The refresh and retry in the sum are the ones this server
 runs on, held within `service.minrefresh` / `maxrefresh` as they were when the
 copy was last confirmed, or restored at first bind (a reload that lowers them

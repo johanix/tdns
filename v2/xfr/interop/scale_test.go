@@ -39,12 +39,13 @@ func scaleSizes(t *testing.T) []int {
 		if err != nil {
 			t.Fatalf("XFR_INTEROP_SIZES: %v", err)
 		}
-		if n > 0 {
-			if n < minScaleSize {
-				t.Fatalf("XFR_INTEROP_SIZES: %d records is too few; the smallest is %d", n, minScaleSize)
-			}
-			out = append(out, n)
+		if n == 0 {
+			continue
 		}
+		if n < minScaleSize {
+			t.Fatalf("XFR_INTEROP_SIZES: %d records is too few; the smallest is %d", n, minScaleSize)
+		}
+		out = append(out, n)
 	}
 	return out
 }
@@ -130,15 +131,21 @@ func digestOf(records []dns.RR, serial uint32) digest {
 
 func digestAXFR(addr string) (digest, error) {
 	var d digest
+	var opening, last dns.RR
 	soas := 0
 	err := axfrEach(addr, scaleZone, func(rr dns.RR) {
+		last = rr
 		if rr.Header().Rrtype == dns.TypeSOA {
 			if soas++; soas > 1 {
-				return // the closing SOA
+				return // the closing SOA, compared below
 			}
+			opening = rr
 		}
 		d.add(rr)
 	})
+	if err == nil && (soas != 2 || canon(last) != canon(opening)) {
+		err = fmt.Errorf("the transfer opened with %v and closed with %v", opening, last)
+	}
 	return d, err
 }
 

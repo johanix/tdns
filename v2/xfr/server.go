@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
-	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -184,9 +183,7 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 	withPort := func(peers []PeerConf, port func(PeerConf) string) []PeerConf {
 		out := append([]PeerConf(nil), peers...)
 		for i, p := range out {
-			if _, _, err := net.SplitHostPort(p.Addr); err != nil {
-				out[i].Addr = net.JoinHostPort(p.Addr, port(p))
-			}
+			out[i].Addr = withDefaultPort(p.Addr, port(p))
 		}
 		return out
 	}
@@ -519,7 +516,7 @@ func (z *Served) saveSerial(serial uint32) error {
 func (z *Served) refreshLoop(ctx context.Context) {
 	var told reported
 	for {
-		wait, err := z.refresh(ctx)
+		wait, err := z.refresh(ctx, &told)
 		if ctx.Err() != nil {
 			return // a round cut short says nothing about the zone
 		}
@@ -535,8 +532,9 @@ func (z *Served) refreshLoop(ctx context.Context) {
 
 // refresh asks the upstreams for the serial, transfers if they are ahead, and
 // returns how long to wait before asking again, and why the round failed.
-func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
+func (z *Served) refresh(ctx context.Context, told *reported) (time.Duration, error) {
 	timing := z.server.cfg.Timing
+	before := z.Status()
 	have := z.current().snap
 	// How long to wait if this round fails.
 	retry := timing.FirstRetry
@@ -575,6 +573,7 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 	}
 	if have != nil && res.SOA.Serial == have.Serial {
 		z.confirm()
+		z.lapsed(before, told)
 		return timing.interval(have.SOA.Refresh), nil
 	}
 	if expired && !SerialNewer(res.SOA.Serial, have.Serial) {
@@ -589,6 +588,7 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		return retry, fmt.Errorf("transfer from %s: %w", res.Peer.Addr, err)
 	}
 	z.confirm()
+	z.lapsed(before, told) // before OnUpdate: the new copy comes after the gap
 	first := have == nil
 	if next != nil {
 		z.failed = false

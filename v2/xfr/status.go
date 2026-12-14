@@ -92,6 +92,20 @@ func (z *Served) report(told *reported) {
 	z.conf.OnStatus(st)
 }
 
+// lapsed reports a copy that expired while a round ran which has just confirmed
+// or replaced it: the status read from now on does not show that the zone went
+// unserved. before is the status as the round began. Called from the zone's
+// refresh loop only.
+func (z *Served) lapsed(before ZoneStatus, told *reported) {
+	if z.conf.OnStatus == nil || before.Expires.IsZero() || told.state == ZoneExpired ||
+		!z.Status().Confirmed.After(before.Expires) {
+		return
+	}
+	before.State = ZoneExpired
+	told.state = ZoneExpired
+	z.conf.OnStatus(before)
+}
+
 // sleep waits for the next round or a NOTIFY, and reports the copy expiring on
 // the way. false: ctx ended.
 func (z *Served) sleep(ctx context.Context, next time.Time, told *reported) bool {

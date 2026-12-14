@@ -244,9 +244,9 @@ func TestPrimaryAndSecondary(t *testing.T) {
 
 	// The secondary's first look finds nothing published; from then on only a
 	// NOTIFY would make it look again soon.
-	for deadline := time.Now().Add(5 * time.Second); atPrimary.soa.Load() == 0; {
+	for deadline := time.Now().Add(5 * time.Second); sz.Status().Err == nil; {
 		if time.Now().After(deadline) {
-			t.Fatal("the secondary never asked for the SOA")
+			t.Fatal("the secondary's first look did not fail")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -398,17 +398,24 @@ func TestAddAndRemoveWhileRunning(t *testing.T) {
 
 	removed := make(chan error, 1)
 	go func() { removed <- secondary.RemoveZone("EXAMPLE") }()
+	// The removal has begun once the zone is no longer answered for.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		rcode := soaRcode(t, secondarySock.addr)
+		if rcode == dns.RcodeRefused {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("SOA of a zone being removed: %s, want REFUSED", dns.RcodeToString[rcode])
+		}
+	}
 	select {
 	case <-removed:
 		t.Fatal("RemoveZone returned while OnUpdate was running")
 	case <-time.After(200 * time.Millisecond):
 	}
-	// The name stays taken until the removal is over, and is not answered for.
+	// The name stays taken until the removal is over.
 	if _, err := secondary.AddZone(secondaryZone); err == nil {
 		t.Error("the zone was added again while it was being removed")
-	}
-	if rcode := soaRcode(t, secondarySock.addr); rcode != dns.RcodeRefused {
-		t.Errorf("SOA of a zone being removed: %s, want REFUSED", dns.RcodeToString[rcode])
 	}
 	close(release)
 	select {
@@ -670,6 +677,7 @@ func TestAxfrInOnABareZone(t *testing.T) {
 // A secondary says why it has no copy, that it has one, that the copy expired and
 // that it is back.
 func TestZoneStatusAndExpiry(t *testing.T) {
+	xfr.ShortenExpireMargin(t, 5*time.Second)
 	// EXPIRE falls between two retries: it is reported without waiting for the
 	// next one.
 	const soa = "example. 3600 IN SOA ns.example. host.example. 100 1 4 10 300"
@@ -965,6 +973,7 @@ func TestSecondaryIsNotConfirmedByAnOlderSerial(t *testing.T) {
 // taken, older or not: a primary restored from a backup does not leave its
 // secondaries dark.
 func TestExpiredCopyIsReplacedByAnOlderSerial(t *testing.T) {
+	xfr.ShortenExpireMargin(t, 5*time.Second)
 	var serial, asked atomic.Int32
 	serial.Store(100)
 	z, next := secondaryOf(t, soaPrimary(t, 4, &serial, &asked))
@@ -986,6 +995,35 @@ func TestExpiredCopyIsReplacedByAnOlderSerial(t *testing.T) {
 	}
 	if snap := z.Snapshot(); snap == nil || snap.Serial != 99 {
 		t.Errorf("serving %v, want serial 99", snap)
+	}
+}
+
+// A copy that expires while a round is on, and that the round then confirms, is
+// reported expired and back: the zone did not answer in between.
+func TestExpiryDuringARoundIsReported(t *testing.T) {
+	xfr.ShortenExpireMargin(t, time.Second)
+	soa := rrs(t, "example. 3600 IN SOA ns.example. host.example. 100 1 1 1 300")[0]
+	ns := rrs(t, "example. 3600 IN NS ns.example.")[0]
+	var probes atomic.Int32
+	upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Answer = []dns.RR{soa}
+		if r.Question[0].Qtype != dns.TypeSOA {
+			m.Answer = []dns.RR{soa, ns, soa}
+		} else if probes.Add(1) == 2 {
+			time.Sleep(3500 * time.Millisecond) // past the expiry, within the probe's budget
+		}
+		_ = w.WriteMsg(m)
+	})
+	sock := listen(t)
+	serve(t, sock, xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)}), func(dns.Handler) dns.Handler { return upstream })
+
+	_, next := secondaryOf(t, xfr.PeerConf{Addr: sock.addr})
+	for _, want := range []xfr.ZoneState{xfr.ZoneCurrent, xfr.ZoneExpired, xfr.ZoneCurrent} {
+		if st := next(want.String()); st.State != want {
+			t.Fatalf("state %s, want %s", st.State, want)
+		}
 	}
 }
 

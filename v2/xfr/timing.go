@@ -58,8 +58,13 @@ func ClampInterval(secs, least, most uint32) uint32 {
 }
 
 // ExpireMargin is what a secondary's copy is given beyond one refresh and one
-// retry, for the exchange with the primary itself.
-const ExpireMargin = 5 * time.Second
+// retry, for the exchanges with the primaries: a round that finds two of them
+// silent takes 22 s at the default probe budget, and the retry is only
+// scheduled when it is over.
+const ExpireMargin = 30 * time.Second
+
+// expireMargin is ExpireMargin, but for a test that waits for a copy to expire.
+var expireMargin = ExpireMargin
 
 // EffectiveExpire is the SOA EXPIRE a secondary is held to: room for at least
 // one refresh and one retry as it runs them, held within [least, most] seconds
@@ -72,7 +77,7 @@ func EffectiveExpire(soa *dns.SOA, least, most uint32) time.Duration {
 		return 0
 	}
 	floor := uint64(ClampInterval(soa.Refresh, least, most)) + uint64(ClampInterval(soa.Retry, least, most)) // two uint32 would wrap
-	return max(time.Duration(soa.Expire)*time.Second, time.Duration(floor)*time.Second+ExpireMargin)
+	return max(time.Duration(soa.Expire)*time.Second, time.Duration(floor)*time.Second+expireMargin)
 }
 
 // FirstRefresh spreads a zone's first refresh after loading over [1, refresh]

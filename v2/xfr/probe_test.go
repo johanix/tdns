@@ -227,3 +227,29 @@ func TestDoTPeerIsNotReachedInPlaintext(t *testing.T) {
 		t.Error("transferred in plaintext")
 	}
 }
+
+// An IPv6 address without a port may be written in brackets.
+func TestBracketedAddressGetsTheDefaultPort(t *testing.T) {
+	res := probe(t, Probe{Zone: testZone, Upstreams: []PeerConf{{Addr: "[2001:db8::1]"}}, Timeout: 100 * time.Millisecond})
+	if len(res.Tried) != 1 || res.Tried[0] != "[2001:db8::1]:53" {
+		t.Errorf("probed %q", res.Tried)
+	}
+	z, err := NewServer(ServerConfig{}).AddZone(ZoneConfig{Name: testZone,
+		Upstreams: []PeerConf{{Addr: "[2001:db8::1]"}}, Notify: []PeerConf{{Addr: "[2001:db8::2]"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up, down := z.Upstreams[0].Addr, z.Notify[0].Addr; up != "[2001:db8::1]:53" || down != "[2001:db8::2]:53" {
+		t.Errorf("upstream %q, downstream %q", up, down)
+	}
+}
+
+// Binding a client a second time leaves it a network the library can dial.
+func TestBindClientSrcTwice(t *testing.T) {
+	c := &dns.Client{Net: "tcp-tls"}
+	for range 2 {
+		if src := BindClientSrc(context.Background(), c, "192.0.2.1:853", []string{"127.0.0.1"}); src == nil || c.Net != "tcp4-tls" {
+			t.Fatalf("source %v, network %q", src, c.Net)
+		}
+	}
+}

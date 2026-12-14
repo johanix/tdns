@@ -117,9 +117,8 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 
 	for _, up := range pr.Upstreams {
 		p := probePlan{up: up, upstream: up.Addr}
-		if _, _, err := net.SplitHostPort(p.upstream); err != nil {
-			// If error, assume no port was specified
-			p.upstream = net.JoinHostPort(p.upstream, DefaultPortForPeer(up))
+		if full := withDefaultPort(p.upstream, DefaultPortForPeer(up)); full != p.upstream {
+			p.upstream = full
 			lg.Debug("DoTransfer: no port specified for upstream, using transport default", "zone", pr.Zone, "upstream", p.upstream)
 		}
 		p.client = new(dns.Client)
@@ -463,7 +462,7 @@ func BindClientSrc(ctx context.Context, c *dns.Client, upstream string, srcs []s
 
 	switch transport := c.Net; {
 	case strings.HasSuffix(transport, "-tls"):
-		c.Net = strings.TrimSuffix(transport, "-tls") + fam + "-tls"
+		c.Net = "tcp" + fam + "-tls" // XoT, however much of that c.Net already says
 		d.LocalAddr = &net.TCPAddr{IP: src}
 	case strings.HasPrefix(transport, "tcp"):
 		c.Net = "tcp" + fam
@@ -523,4 +522,13 @@ func DialTransferConn(parent context.Context, upstream string, tlsCfg *tls.Confi
 		return nil, false, err
 	}
 	return &dns.Conn{Conn: c}, src != nil, nil
+}
+
+// withDefaultPort is addr, with port added when it names none. An IPv6 address
+// without a port may be written in brackets.
+func withDefaultPort(addr, port string) string {
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+	return net.JoinHostPort(strings.Trim(addr, "[]"), port)
 }
