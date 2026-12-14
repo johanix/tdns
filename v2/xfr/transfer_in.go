@@ -23,6 +23,12 @@ type Inbound struct {
 	// stopped as soon as it does, the way a cancelled one is, and returns a
 	// *CapError.
 	MaxRecords int
+	// DialTimeout bounds the connect and, over TLS, the handshake, which
+	// takes in the certificate check and any DANE lookup it makes.
+	// ReadTimeout bounds the wait for each message of the answer. 0 for
+	// either is 2 seconds, the DNS library's default.
+	DialTimeout time.Duration
+	ReadTimeout time.Duration
 }
 
 // RcodeError is a transfer the upstream answered with an rcode instead of the
@@ -199,7 +205,7 @@ func DrainRemainder(ch <-chan *dns.Envelope, grace time.Duration) bool {
 // it rather than let it run to completion against an engine that is going away.
 func (zd *Zone) OpenTransferStream(ctx context.Context, up PeerConf, msg *dns.Msg, in Inbound) (<-chan *dns.Envelope, *dns.Transfer, error) {
 	upstream := up.Addr
-	transfer := new(dns.Transfer)
+	transfer := &dns.Transfer{DialTimeout: in.DialTimeout, ReadTimeout: in.ReadTimeout}
 	if in.Security == nil {
 		in.Security = &Keys{} // no keys and no TLS
 	}

@@ -288,3 +288,44 @@ func TestAxfrCount(t *testing.T) {
 		t.Error("another zone's transfer was counted as this one")
 	}
 }
+
+// Inbound's timeouts reach the transfer. A primary that pauses longer than
+// ReadTimeout between messages fails it, and one that pauses less does not:
+// a caller can give a slow primary more than the library's 2 seconds.
+func TestInboundTimeouts(t *testing.T) {
+	ctx := context.Background()
+	rrs := zoneStream(t, 20, 4)
+	paused := tcpUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		for i := 0; i < len(rrs); i += 2 {
+			if i > 0 {
+				time.Sleep(300 * time.Millisecond)
+			}
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Answer = rrs[i:min(i+2, len(rrs))]
+			if w.WriteMsg(m) != nil {
+				return
+			}
+		}
+	})
+	if _, _, err := AxfrCount(ctx, testZone, paused, Inbound{ReadTimeout: 100 * time.Millisecond}); err == nil {
+		t.Error("a pause of 300 ms passed a read timeout of 100 ms")
+	}
+	if _, records, err := AxfrCount(ctx, testZone, paused, Inbound{ReadTimeout: time.Second}); err != nil || records != 7 {
+		t.Errorf("a pause of 300 ms under a read timeout of 1 s: %d records, %v", records, err)
+	}
+
+	msg := new(dns.Msg)
+	msg.SetAxfr(testZone)
+	ch, tr, err := (&Zone{ZoneName: testZone}).OpenTransferStream(ctx, axfrUpstream(t, rrs), msg,
+		Inbound{DialTimeout: 3 * time.Second, ReadTimeout: 7 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range ch {
+	}
+	_ = tr.Close()
+	if tr.DialTimeout != 3*time.Second || tr.ReadTimeout != 7*time.Second {
+		t.Errorf("the transfer's timeouts: dial %s, read %s; want 3s and 7s", tr.DialTimeout, tr.ReadTimeout)
+	}
+}
