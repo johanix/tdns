@@ -338,6 +338,7 @@ type batchState struct {
 	outbound      chan<- *dns.Envelope
 	done          <-chan struct{}
 	zd            *ZoneData
+	overhead      int // what each message takes besides header and records
 }
 
 func (bs *batchState) sendEnvelope(rrs []dns.RR) bool {
@@ -371,6 +372,17 @@ func (bs *batchState) flushBatch() bool {
 // dnsHeaderSize is what a message takes before its first record.
 const dnsHeaderSize = 12
 
+// messageOverhead is what each message of the transfer that answers r takes
+// besides its header and its records: the question and, for a signed request, a
+// TSIG the size of the request's.
+func messageOverhead(r *dns.Msg) int {
+	size := nameLen(r.Question[0].Name) + 4
+	if t := r.IsTsig(); t != nil {
+		size += dns.Len(t)
+	}
+	return size
+}
+
 // maybeFlushBatch sends the current batch if newRRSize more bytes would take
 // the message to safeMessageSize. It goes by the running total of record
 // lengths: packing the batch to measure it, for every RRset, costs hundreds of
@@ -390,10 +402,12 @@ func appendRRset(bs *batchState, rrset core.RRset) bool {
 	for _, sig := range rrset.RRSIGs {
 		newRRSize += estimateRRSize(sig)
 	}
+	// A set larger than safeMessageSize goes in a message of its own; one
+	// larger than a message carries cannot go at all.
 	if newRRSize >= safeMessageSize {
 		newRRSize = packedSize(rrset.RRs) + packedSize(rrset.RRSIGs)
 	}
-	if newRRSize >= safeMessageSize {
+	if newRRSize > dns.MaxMsgSize-dnsHeaderSize-bs.overhead {
 		owner, rrtype := oversizeRRsetOwner(append([]dns.RR(nil), rrset.RRs...))
 		if owner == "" && len(rrset.RRs) > 0 {
 			owner = rrset.RRs[0].Header().Name
@@ -636,6 +650,7 @@ func (zd *ZoneData) ZoneTransferOut(ctx context.Context, w dns.ResponseWriter, r
 		outbound:      outbound_xfr,
 		done:          done,
 		zd:            zd,
+		overhead:      messageOverhead(r),
 	}
 
 	if ixfrSteps != nil {
@@ -716,7 +731,7 @@ func (zd *ZoneData) finishTransferWithTrailingSOA(bs *batchState, trailingSOA *d
 			finalSize = estimateEnvelopeSize(*bs.rrs)
 		}
 	}
-	if finalSize >= safeMessageSize {
+	if finalSize > dns.MaxMsgSize-bs.overhead {
 		owner, rrtype := oversizeRRsetOwner(*bs.rrs)
 		zd.Logger.Printf("ZoneTransferOut: %s: aborting transfer, oversize RRset owner=%s type=%s size=%d",
 			zone, owner, rrtype, finalSize)
@@ -975,6 +990,15 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 				"as the primary sent it; a client ignores the ServiceMode ones (RFC 9460 section 2.4.1)",
 				"zone", zd.ZoneName, "owner", name)
 		}
+	}
+	// An RRset too large to serve, likewise: refused in a zone this server
+	// authors, and warned about in a secondary's copy of its primary's.
+	for _, big := range oversizeRRsets(zd.Data, zd.ZoneName) {
+		if zd.ZoneType != Secondary {
+			return false, 0, fmt.Errorf("zone %s: %s", zd.ZoneName, big)
+		}
+		lgDns.Warn("zone load: "+big+", as the primary sent it; full transfers of this zone will fail",
+			"zone", zd.ZoneName)
 	}
 	// A transport signal the operator wrote is served as written; what a
 	// resolver will read differently from what it says is warned about.

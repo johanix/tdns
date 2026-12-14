@@ -863,7 +863,7 @@ func (zd *ZoneData) applyChildUpdate(ur UpdateRequest, kdb *KeyDB, after func())
 	// stageAndPublishLocked. Without that they would be served but not
 	// recorded, and would silently roll back at the next restart while every
 	// other kind of change survived.
-	var persistErr error
+	var persistErr, oversize error
 	var absent []dns.RR
 	updated, deferred, persistErr, err = zd.stageAndPublishLocked(ur, func() bool {
 		// Before anything is staged: a refused update applies none of its
@@ -871,10 +871,16 @@ func (zd *ZoneData) applyChildUpdate(ur UpdateRequest, kdb *KeyDB, after func())
 		if absent = zd.absentChildDeletesLocked(ur.Actions); len(absent) > 0 {
 			return false
 		}
+		if oversize = zd.refuseOversizeUpdateLocked(ur, true); oversize != nil {
+			return false
+		}
 		return zd.stageChildUpdateLocked(ur, dak, clamp)
 	}, zd.followsPublish(ur, after))
 	if len(absent) > 0 {
 		err = &ChildDeleteNotInZoneError{Zone: zd.ZoneName, Records: absent}
+	}
+	if oversize != nil {
+		err = oversize
 	}
 	if persistErr != nil {
 		// An error, not just updated=false: the direct backend, this
@@ -949,7 +955,8 @@ func (zd *ZoneData) absentChildDeletesLocked(actions []dns.RR) []dns.RR {
 			continue
 		}
 		held := false
-		if owner := zd.stagedOwner(rr.Header().Name); owner != nil {
+		// Not stagedOwner: an update refused after this must leave no working set.
+		if owner := zd.ownerForNextChange(rr.Header().Name); owner != nil {
 			if rrset, exists := owner.RRtypes.Get(rr.Header().Rrtype); exists {
 				want := dns.Copy(rr)
 				want.Header().Class = dns.ClassINET
@@ -1216,6 +1223,14 @@ func (zd *ZoneData) applyZoneUpdate(ur UpdateRequest, kdb *KeyDB, after func()) 
 	// records (RFC 9460 section 2.4.1), as the zone load refuses such a file.
 	if err := zd.refuseMixedSvcbUpdateLocked(ur.Actions); err != nil {
 		return false, false, err
+	}
+	// Likewise one that would grow an RRset past what can be served. A replayed
+	// change was accepted before, and refusing it would lose it.
+	if err := zd.refuseOversizeUpdateLocked(ur, false); err != nil {
+		if !ur.Replay {
+			return false, false, err
+		}
+		lg.Warn("ApplyZoneUpdateToZoneData: replaying a change to an RRset too large to serve", "error", err)
 	}
 	var persistErr error
 	updated, deferred, persistErr, err = zd.stageAndPublishLocked(ur, func() bool { return zd.stageZoneUpdateLocked(ur, dak, clamp) },
