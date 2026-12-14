@@ -696,7 +696,8 @@ type ZoneData struct {
 	// relayCopyUnconfirmed: a tdns-agent relay serves a copy no installed
 	// transfer has replaced yet (relayCopyNeedsTransfer): the one it adopted
 	// at first bind, or the one it wrote itself before an options change ended
-	// its origination. Atomic: the refresh engine sets it on that change
+	// its origination. Also set for the copy a tdns-auth signing secondary
+	// adopted at first bind. Atomic: the refresh engine sets it on that change
 	// while a refresh of the zone may be reading it.
 	relayCopyUnconfirmed atomic.Bool
 	// relayCopyMarks counts the marks markRelayCopyUnconfirmedLocked made. A

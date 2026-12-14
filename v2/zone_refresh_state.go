@@ -118,7 +118,9 @@ func (kdb *KeyDB) DeleteZoneRefreshState(zone string) error {
 	return nil
 }
 
-// noteSuccessfulRefresh records that a primary answered with a usable SOA.
+// noteSuccessfulRefresh records that a primary answered with a usable SOA: one
+// with the serial we hold, or a newer one. An older one is no confirmation of
+// our copy (see doTransfer).
 //
 // "Usable SOA", not "Refresh returned a nil error". DoTransfer returns
 // (false, 0, nil) when at least one primary answered but none gave a usable
@@ -322,7 +324,8 @@ func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 // by the refresh ticker, which skips the zones on it -- an expired zone would
 // then have no way back. Instead the zone keeps being refreshed, and the next
 // usable SOA moves LatestRefresh forward and un-expires it with no further
-// machinery.
+// machinery. Primaries that only have an older serial are the exception: their
+// zone replaces the expired copy (refresh).
 func (zd *ZoneData) HasExpired() bool {
 	if zd == nil || zd.ZoneType != Secondary || Globals.App.Type != AppTypeAuth {
 		return false

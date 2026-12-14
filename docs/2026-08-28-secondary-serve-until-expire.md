@@ -207,6 +207,14 @@ returns an error). A usable SOA is the RFC proof the primary is alive, even
 if the AXFR that follows then fails. First-bind file load with no subsequent
 usable SOA is Option 3, not a stamp.
 
+Usable means the serial held or a newer one (RFC 1982). An older serial
+confirms nothing: the primary lags, or has gone back, and it is passed over for
+the next one. When no primary does better, the copy is kept and ages toward
+EXPIRE; once expired it is replaced by a forced transfer of what a primary has,
+so that a primary restored from a backup does not leave the zone dark. A copy
+adopted from disk whose serial need not be the primary's (a relay copy, a
+signing secondary's) is replaced the same way at the first answer.
+
 **(c) That timestamp has to survive a restart, which first requires the held
 copy to be in memory.** See §4 and Stage 2 step 1.
 
