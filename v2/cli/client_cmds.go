@@ -11,8 +11,6 @@
 package cli
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -100,15 +98,21 @@ func NewClientTopCmd() *cobra.Command {
 	return c
 }
 
+// defaultClientCertAlg is the key algorithm of a client pair that client init
+// (without --algorithm) or config update --cert makes.
+const defaultClientCertAlg = tdns.CertAlgECDSAP384
+
 func newClientInitCmd() *cobra.Command {
-	var certPath, keyPath, name string
+	var certPath, keyPath, name, alg string
 	c := &cobra.Command{
 		Use:   "init",
 		Short: "Create your client certificate (once) and print its pin",
 		Long: `Create the key pair a daemon knows you by: a self-signed certificate (ECDSA
-P-256) and its key (mode 0600). The default location is ~/.config/tdns/certs/
-(for root: ` + rootClientCert + ` and .key). An existing pair is never
-overwritten; its pin is printed again.
+P-384 unless --algorithm names another) and its key (mode 0600). The default
+location is ~/.config/tdns/certs/ (for root: ` + rootClientCert + ` and .key).
+An existing pair is never overwritten, whatever its algorithm; its pin is
+printed again. An ml-dsa-* pair works only with daemons built with Go 1.27
+or later, and needs a tdns-cli built with Go 1.27 or later.
 
 The pin is public. Give it to whoever runs the daemon (or run the printed line
 on the daemon's host yourself). If this is the daemon's host, config update
@@ -127,7 +131,7 @@ address and pins. It enrols this host's pair, so not from another host.`,
 			if name == "" {
 				name = defaultClientName()
 			}
-			pin, created, err := ensureClientCert(certPath, keyPath, name)
+			pin, created, err := ensureClientCert(certPath, keyPath, name, tdns.CertAlgorithm(alg))
 			if err != nil {
 				fatalf("%v", err)
 			}
@@ -152,6 +156,7 @@ address and pins. It enrols this host's pair, so not from another host.`,
 	c.Flags().StringVar(&certPath, "cert", "", "certificate file (default: see above)")
 	c.Flags().StringVar(&keyPath, "key", "", "key file (default: see above)")
 	c.Flags().StringVar(&name, "name", "", "the name to suggest for you in access files (default: user-host)")
+	c.Flags().StringVar(&alg, "algorithm", string(defaultClientCertAlg), "key algorithm of a new pair: "+tdns.CertAlgorithmList(" | "))
 	return c
 }
 
@@ -175,9 +180,9 @@ func defaultClientName() string {
 	return strings.Trim(sb.String(), "-")
 }
 
-// ensureClientCert creates the key pair if the certificate does not exist and
-// returns its pin. It never overwrites.
-func ensureClientCert(certPath, keyPath, cn string) (pin string, created bool, err error) {
+// ensureClientCert creates the key pair, with a key of algorithm alg, if the
+// certificate does not exist and returns its pin. It never overwrites.
+func ensureClientCert(certPath, keyPath, cn string, alg tdns.CertAlgorithm) (pin string, created bool, err error) {
 	if data, err := os.ReadFile(certPath); err == nil {
 		p, perr := pemCertPin(data)
 		if perr != nil {
@@ -200,7 +205,7 @@ func ensureClientCert(certPath, keyPath, cn string) (pin string, created bool, e
 			return "", false, err
 		}
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := tdns.GenerateCertKey(alg)
 	if err != nil {
 		return "", false, err
 	}
@@ -217,7 +222,7 @@ func ensureClientCert(certPath, keyPath, cn string) (pin string, created bool, e
 		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if err != nil {
 		return "", false, err
 	}

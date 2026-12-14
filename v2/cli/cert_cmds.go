@@ -46,8 +46,21 @@ Typical flows:
                tdns-auth, written to the paths its config already names.
   cert ca / cert leaf — mint the CA and individual certs by hand.
   cert csr / cert sign — split provisioning: the remote side generates the
-               key+CSR locally (key never travels), the CA side signs.`,
+               key+CSR locally (key never travels), the CA side signs.
+  cert selfsign — a self-signed cert, no CA: for peers that verify it by
+               its pin (or a TLSA record), not by a CA.
+
+` + certAlgorithmHelp,
 }
+
+// certAlgorithmHelp is the --algorithm part of cert's help.
+const certAlgorithmHelp = `Key algorithms (--algorithm on ca, leaf, csr and selfsign): ed25519 (the
+default), ecdsa-p256, ecdsa-p384, rsa2048, ml-dsa-65 and ml-dsa-87.
+
+ML-DSA (post-quantum) certificates work only between TLS 1.3 peers built
+with Go 1.27 or later. NSD, BIND and Unbound do not take them, so for XoT
+with those, ecdsa-p384 is the strong choice. A tdns-cli built with an older
+Go refuses ml-dsa-*.`
 
 var (
 	certName       string
@@ -108,6 +121,37 @@ var certLeafCmd = &cobra.Command{
 		base := filepath.Join(certOutDirDefaultCwd(), safeFileName(certName))
 		writeCertAndKey(base, leaf, 0o755)
 		appendIssuedLog(filepath.Dir(certCAFile), "leaf", leaf.Cert)
+		fmt.Printf("certificate: %s.crt\nprivate key: %s.key\n", base, base)
+		emitPinAndTlsa(leaf.Cert)
+	},
+}
+
+var certSelfsignCmd = &cobra.Command{
+	Use:   "selfsign",
+	Short: "Generate a key and a self-signed end-entity certificate (no CA)",
+	Long: `Generate a key and a self-signed end-entity certificate: no CA, and so
+no issued.log. A peer trusts it by its pin (--emit-pin prints it) or by a
+TLSA record (--emit-tlsa), or by the certificate itself as its CA file.
+
+Writes <name>.crt (0644) and <name>.key (0600) in --out-dir (default: the
+current directory), and never overwrites either without --force.
+
+` + certAlgorithmHelp,
+	Run: func(cmd *cobra.Command, args []string) {
+		leaf, err := tdns.CreateSelfSignedLeaf(tdns.LeafOptions{
+			Name:     certName,
+			DNSNames: certDNSNames,
+			IPs:      parseIPFlags(),
+			Server:   certServer,
+			Client:   certClient,
+			Validity: time.Duration(certValidity) * 24 * time.Hour,
+			Alg:      tdns.CertAlgorithm(certAlgorithm),
+		})
+		if err != nil {
+			cliFatalf("cert selfsign: %v", err)
+		}
+		base := filepath.Join(certOutDirDefaultCwd(), safeFileName(certName))
+		writeCertAndKey(base, leaf, 0o755)
 		fmt.Printf("certificate: %s.crt\nprivate key: %s.key\n", base, base)
 		emitPinAndTlsa(leaf.Cert)
 	},
@@ -304,10 +348,19 @@ func writeFileSafe(path string, data []byte, mode os.FileMode) {
 
 // writeCertAndKey writes <base>.crt (0644) and <base>.key (0600), ensuring
 // the containing directory exists with dirMode (0700 for the CA home).
+// Without --force it refuses before writing either if one is there: a new
+// certificate next to an old key would not be a pair.
 func writeCertAndKey(base string, pc *tdns.PKICert, dirMode os.FileMode) {
 	dir := filepath.Dir(base)
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		cliFatalf("cert: mkdir %s: %v", dir, err)
+	}
+	if !certForce {
+		for _, p := range []string{base + ".crt", base + ".key"} {
+			if _, err := os.Stat(p); err == nil {
+				cliFatalf("cert: %s already exists (use --force to overwrite)", p)
+			}
+		}
 	}
 	writeFileSafe(base+".crt", pc.CertPEM, 0o644)
 	writeFileSafe(base+".key", pc.KeyPEM, 0o600)
@@ -400,31 +453,38 @@ func emitPinAndTlsa(cert *x509.Certificate) {
 func addCommonLeafFlags(c *cobra.Command) {
 	c.Flags().StringVar(&certCAFile, "ca", "", "path to the CA certificate (PEM)")
 	c.Flags().StringVar(&certCAKeyFile, "ca-key", "", "path to the CA signing key (PEM)")
+	addLeafUsageFlags(c)
+	_ = c.MarkFlagRequired("ca")
+	_ = c.MarkFlagRequired("ca-key")
+}
+
+// addLeafUsageFlags are the flags of a leaf certificate that do not name a
+// CA: leaf and sign have them with --ca and --ca-key, selfsign without.
+func addLeafUsageFlags(c *cobra.Command) {
 	c.Flags().BoolVar(&certServer, "server", true, "include serverAuth EKU (default true; use --server=false for a client-only cert)")
 	c.Flags().BoolVar(&certClient, "client", false, "include clientAuth EKU (a mutual-XoT downstream wants both)")
 	c.Flags().IntVar(&certValidity, "validity", 397, "validity in days")
 	c.Flags().BoolVar(&certEmitPin, "emit-pin", false, "print the SPKI pin after issuing")
 	c.Flags().StringVar(&certEmitTlsa, "emit-tlsa", "", "print a TLSA 3-1-1 RR for this owner name after issuing")
 	c.Flags().Uint16Var(&certTlsaPort, "tlsa-port", 853, "port for the --emit-tlsa owner name")
-	_ = c.MarkFlagRequired("ca")
-	_ = c.MarkFlagRequired("ca-key")
 }
 
 func init() {
-	CertCmd.AddCommand(certCaCmd, certLeafCmd, certCsrCmd, certSignCmd, certPinCmd, certShowCmd, certInitCmd)
+	CertCmd.AddCommand(certCaCmd, certLeafCmd, certSelfsignCmd, certCsrCmd, certSignCmd, certPinCmd, certShowCmd, certInitCmd)
 
-	for _, c := range []*cobra.Command{certCaCmd, certLeafCmd, certCsrCmd, certSignCmd} {
+	for _, c := range []*cobra.Command{certCaCmd, certLeafCmd, certSelfsignCmd, certCsrCmd, certSignCmd} {
 		c.Flags().StringVar(&certOutDir, "out-dir", "", "output directory (default: cwd; cert ca as root: "+DefaultCADir+")")
-		c.Flags().StringVar(&certAlgorithm, "algorithm", "ed25519", "key algorithm: ed25519 | ecdsa-p256 | rsa2048")
+		c.Flags().StringVar(&certAlgorithm, "algorithm", "ed25519", "key algorithm: "+tdns.CertAlgorithmList(" | ")+" (ml-dsa-*: Go 1.27 TLS 1.3 peers only; see cert --help)")
 		c.Flags().BoolVar(&certForce, "force", false, "overwrite existing files")
 	}
-	for _, c := range []*cobra.Command{certCaCmd, certLeafCmd, certCsrCmd} {
+	for _, c := range []*cobra.Command{certCaCmd, certLeafCmd, certSelfsignCmd, certCsrCmd} {
 		c.Flags().StringVar(&certName, "name", "", "subject CN (and default file base name)")
 	}
 	// csr may take its name from --from-cert instead (validated in Run).
 	_ = certCaCmd.MarkFlagRequired("name")
 	_ = certLeafCmd.MarkFlagRequired("name")
-	for _, c := range []*cobra.Command{certLeafCmd, certCsrCmd} {
+	_ = certSelfsignCmd.MarkFlagRequired("name")
+	for _, c := range []*cobra.Command{certLeafCmd, certSelfsignCmd, certCsrCmd} {
 		c.Flags().StringSliceVar(&certDNSNames, "dns", nil, "DNS SANs (comma-separated or repeated)")
 		c.Flags().StringSliceVar(&certIPs, "ip", nil, "IP SANs (comma-separated or repeated)")
 	}
@@ -437,6 +497,7 @@ func init() {
 
 	addCommonLeafFlags(certLeafCmd)
 	addCommonLeafFlags(certSignCmd)
+	addLeafUsageFlags(certSelfsignCmd)
 	certSignCmd.Flags().StringVar(&certCSRFile, "csr", "", "path to the CSR (PEM) to sign")
 	_ = certSignCmd.MarkFlagRequired("csr")
 }
