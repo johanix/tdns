@@ -1217,6 +1217,9 @@ func (zd *ZoneData) transferFromUpstream(ctx context.Context, up PeerConf, newZd
 				"zone", zd.ZoneName, "upstream", upstream, "err", err)
 
 		case outcome == ixfrUpToDate:
+			// The primary's serial, which may be behind ours: the caller
+			// judges it.
+			newZd.IncomingSerial = rrs[0].(*dns.SOA).Serial
 			return true, nil
 
 		case outcome == ixfrFullZone:
@@ -1374,6 +1377,14 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 		upToDate, err := zd.transferFromUpstream(xfrCtx, up, &new_zd, useIxfr, conf)
 		cancelXfr()
 		gate.release()
+		// Only a forced transfer goes back to an older serial. A primary that
+		// is behind us is not what the probe saw (another one answered it, or
+		// this one has changed since), so it is passed over like one that
+		// failed.
+		if err == nil && !force && zd.publishedSnapshot() != nil && serialNewer(zd.IncomingSerial, new_zd.IncomingSerial) {
+			err = fmt.Errorf("transfer of %s from %s: serial %d is older than %d, which we hold",
+				zd.ZoneName, upstream, new_zd.IncomingSerial, zd.IncomingSerial)
+		}
 		if err != nil {
 			lg.Warn("FetchFromUpstream: transfer from upstream failed, trying next", "zone", zd.ZoneName, "upstream", upstream, "err", err)
 			lastErr = err
