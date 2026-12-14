@@ -313,7 +313,7 @@ type ZoneData struct {
 	LatestRefresh time.Time // when a usable SOA was last seen; what SOA EXPIRE is measured from
 	// confirmedBounds are the refresh bounds in force at LatestRefresh, which
 	// is what the next probe was scheduled by; zero if this process has not
-	// seen a usable SOA. See effectiveExpire.
+	// seen a usable SOA. See effectiveExpire and nextRefreshAfterSuccess.
 	confirmedBounds refreshBounds
 	// refreshRun counts the zone's failed and deferred refreshes in a row, for
 	// the one line each logs (refresh_failure.go).

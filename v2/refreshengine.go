@@ -1424,6 +1424,8 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 				// wait a full interval again.
 				if out.Err != nil {
 					rc.CurRefresh = nextRefreshAfterFailure(rc, out.Err)
+				} else if zd, ok := Zones.Get(out.Zone); ok && zd != nil {
+					rc.CurRefresh = nextRefreshAfterSuccess(rc, zd)
 				} else {
 					rc.CurRefresh = rc.SOARefresh
 				}
@@ -1568,6 +1570,23 @@ func (b refreshBounds) clamp(secs uint32) uint32 {
 
 func clampRefresh(secs uint32) uint32 {
 	return liveRefreshBounds().clamp(secs)
+}
+
+// nextRefreshAfterSuccess is when the next probe of a copy just confirmed
+// comes. A secondary's counter takes its intervals from the copy now held,
+// within the bounds of that confirmation: effectiveExpire counts on those, and
+// a reload may have changed them since the counter was set.
+func nextRefreshAfterSuccess(rc *RefreshCounter, zd *ZoneData) uint32 {
+	if zd.ZoneType != Secondary {
+		return rc.SOARefresh
+	}
+	soa, err := zd.GetSOA()
+	if err != nil || soa == nil {
+		return rc.SOARefresh
+	}
+	b := zd.boundsInForce()
+	rc.SOARefresh, rc.SOARetry = b.clamp(soa.Refresh), b.clamp(soa.Retry)
+	return rc.SOARefresh
 }
 
 // FindSoaRetry returns how long to wait before retrying a FAILED refresh.

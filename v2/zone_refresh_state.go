@@ -285,7 +285,7 @@ const expireMargin = 5 * time.Second
 // The bounds are those in force when the copy was last confirmed. A reload
 // that lowers them does not move the next probe, so it must not shorten what
 // the copy is held for either: the new bounds count from the next
-// confirmation.
+// confirmation, when the probe is rescheduled by them too.
 //
 // An SOA with EXPIRE, REFRESH and RETRY all 0 yields no interval at all, and
 // is not enforced: 0.
@@ -297,12 +297,7 @@ func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 		return 0
 	}
 	published := time.Duration(soa.Expire) * time.Second
-	zd.mu.Lock()
-	bounds := zd.confirmedBounds
-	zd.mu.Unlock()
-	if bounds == (refreshBounds{}) {
-		bounds = liveRefreshBounds()
-	}
+	bounds := zd.boundsInForce()
 	// Summed in a wider type: two large uint32s would wrap into a tiny floor.
 	floor := time.Duration(uint64(bounds.clamp(soa.Refresh))+uint64(bounds.clamp(soa.Retry)))*time.Second + expireMargin
 	if published >= floor {
@@ -322,6 +317,18 @@ func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 			"published", published, "using", floor)
 	}
 	return floor
+}
+
+// boundsInForce are the refresh bounds of the last confirmation, or those
+// configured now when this process has seen none.
+func (zd *ZoneData) boundsInForce() refreshBounds {
+	zd.mu.Lock()
+	b := zd.confirmedBounds
+	zd.mu.Unlock()
+	if b == (refreshBounds{}) {
+		return liveRefreshBounds()
+	}
+	return b
 }
 
 // HasExpired reports whether this zone has gone past its SOA EXPIRE and must
