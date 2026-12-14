@@ -227,7 +227,7 @@ func (bs *batchState) flushBatch() bool {
 	}
 	*bs.totalSent += *bs.count
 	if bs.verbose {
-		bs.logger.Printf("XfrOut: Zone %s: Sending batch #%d: %d RRs, %d bytes",
+		bs.logger.Printf("XfrOut: Zone %s: Sending batch #%d: %d RRs, about %d bytes",
 			bs.zone, *bs.batchNum, *bs.count, dnsHeaderSize+*bs.estimatedSize)
 	}
 	if !bs.sendEnvelope(*bs.rrs) {

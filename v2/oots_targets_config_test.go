@@ -44,7 +44,7 @@ func TestTransportSignalLayoutWithTargets(t *testing.T) {
 			[]string{
 				o + `1 . oots="dot:10"`,
 				o + `1 doq.provider.example. oots="doq:20"`,
-				o + `1 . port=8443 oots="doh:5"`,
+				o + `1 . alpn=h2 port=8443 dohpath=/dns-query{?dns} oots="doh:5"`,
 			}},
 		{"\".\" is the nameserver itself: absent", "doq:20,dot:10", nil, map[string]string{"dot": "."},
 			[]string{o + `1 . oots="doq:20,dot:10"`}},
@@ -116,7 +116,7 @@ func TestTransportSignalTargetChecks(t *testing.T) {
 		{"a dot target", TransportConf{Type: "svcb", Signal: "dot:10", Targets: tg("dot", "dot.provider.example.")}, "", 0},
 		{"a doq target without the final dot", TransportConf{Type: "svcb", Signal: "doq:10", Targets: tg("doq", "doq.provider.example")}, "", 0},
 		{"\".\" is absent", TransportConf{Type: "svcb", Signal: "dot:10", Targets: tg("dot", ".")}, "", 0},
-		{"a doh target is refused", TransportConf{Type: "svcb", Signal: "doh:10", Targets: tg("doh", "doh.provider.example.")}, "needs a path", 0},
+		{"a doh target is refused", TransportConf{Type: "svcb", Signal: "doh:10", Targets: tg("doh", "doh.provider.example.")}, "needs that host's path", 0},
 		{"do53 takes no target", TransportConf{Type: "svcb", Signal: "dot:10", Targets: tg("do53", "ns.provider.example.")}, "targets.do53", 0},
 		{"udp and tcp take a target without a weight", TransportConf{Type: "svcb", Signal: "dot:10", Targets: tg("udp", "dns.provider.example.", "tcp", "dns.provider.example.")}, "", 0},
 		{"dot on tcp's port at the same other host", TransportConf{Type: "svcb", Signal: "dot:10", Ports: map[string]uint16{"dot": 53}, Targets: tg("dot", "x.provider.example.", "tcp", "x.provider.example.")}, "at x.provider.example.", 0},

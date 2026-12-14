@@ -48,8 +48,10 @@ func newAuthClientTransportsCmd(role string) *cobra.Command {
 		Use:     "client-transports",
 		Aliases: []string{"client-stats"},
 		Short:   "Show which transports clients use to reach this auth server",
-		Long: `Show how many queries arrived over each transport (Do53 over UDP and
-TCP, DoT, DoQ, DoH), since the server started or the counters were last reset.
+		Long: `Show how many queries arrived over each transport (53/UDP and 53/TCP
+for Do53, DOT, DOQ, and DOH/2 for DoH over HTTP/2), since the server started
+or the counters were last reset. DOH/3, after DOH/2 and shown when some query
+came over HTTP/3, is the DoH queries over HTTP/3 (DOH/2 counts the rest).
 Queries only: NOTIFY and UPDATE are not counted; zone transfers are.
 
 The totals per transport are always counted. Per client address there are rows
@@ -146,7 +148,8 @@ func formatAuthQueryStats(rep tdns.AuthQueryStatsReport, sortBy string, pct, pri
 		if rep.MaxClients == 0 {
 			label = "(all clients)"
 		}
-		tail = &clientTableTail{label: label, counts: rep.Others, byPrivacy: rep.OthersByPrivacy, last: lastOver(rep.OthersLastSeen)}
+		tail = &clientTableTail{label: label, counts: rep.Others, byPrivacy: rep.OthersByPrivacy,
+			h3: rep.OthersH3Used, h3ByPrivacy: rep.OthersH3ByPrivacy, last: lastOver(rep.OthersLastSeen)}
 	}
 	table, _ := clientTable(rep.Rows, tail, sortBy, pct, privacy)
 	b.WriteString(table)
