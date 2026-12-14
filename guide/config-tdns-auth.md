@@ -17,6 +17,7 @@ apply to every TDNS application (config file location, `include:`, the
 - [Zone templates](#zone-templates)
 - [The listeners and authengine blocks](#the-listeners-and-authengine-blocks)
 - [The transport signal: service.transport](#the-transport-signal-servicetransport)
+- [Zone sizes and a cap on incoming transfers](#zone-sizes-and-a-cap-on-incoming-transfers)
 - [DNSSEC policies](#dnssec-policies)
 
 ## Minimal working example
@@ -1382,6 +1383,45 @@ weight above 100 (resolvers read it as 100).
 the lossless `oots` codec (the dns fork's `v1.1.72-johanix.6`) drops them when
 it re-packs the record, which breaks its RRSIG. Publish them only where every
 tdns secondary, signer and resolver runs this version or later.
+
+## Zone sizes and a cap on incoming transfers
+
+A secondary loads what its primary sends, into the memory of the process
+that serves every other zone. `service.maxtransferrecords` caps the records
+a zone may be given by its incoming transfers, AXFR and IXFR alike, for every
+zone:
+
+```yaml
+service:
+   maxtransferrecords: 2000000   # 0, the default, is no cap
+```
+
+A transfer that passes the cap is stopped at once. One that came in under it
+is refused all the same if the zone it would leave has more records than the
+cap: an IXFR that grows the zone past it, or a transfer that the records the
+server carries over (its own keys, say) would take past it. Either way the
+zone keeps the copy it serves, at its serial; a zone with no copy yet stays
+without data. Lowering the cap below a zone's size refuses its next
+transfer, until the primary sends a zone that fits.
+
+The refusal is the zone's refresh error, and a WARN names the zone, the
+upstream, the serial and the count reached. That serial is not transferred
+again: a refresh or a NOTIFY that finds the primary still at it does nothing,
+until the primary has a newer serial or the cap is raised above the one that
+refused. An IXFR answered with a difference sequence over the cap is followed
+by an AXFR, as any unusable delta is, since a delta measures a change and not
+the zone; an IXFR whose result is over the cap is not, as the AXFR would leave
+the same zone. While there is a cap, a zone with no count asks for an AXFR
+rather than an IXFR, which counts it. A reload changes the cap for the next
+transfer. Refusals are kept in memory and forgotten at a restart.
+
+`tdns-cli auth stats zone-sizes` lists each zone's serial and record count,
+largest first, and the transfers the cap refused (`--json` for the report as
+the API gives it). The count is of what arrived, every record including
+signatures and the SOA, from a transfer, an IXFR's changes, the zone file,
+and the records a refresh carries over. It is kept as the records arrive,
+never recounted; signatures this server makes and changes made by DNS UPDATE
+are not in it.
 
 ## DNSSEC policies
 

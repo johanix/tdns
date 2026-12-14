@@ -36,6 +36,7 @@ type (
 	peerConfigError        = xfr.PeerConfigError
 	tsigSignResponseWriter = xfr.TsigSignResponseWriter
 	xfrRcodeError          = xfr.RcodeError
+	transferCapError       = xfr.CapError
 )
 
 const (

@@ -14,7 +14,8 @@ import (
 	core "github.com/johanix/tdns/v2/core"
 )
 
-// The SOA of a version that expires one second after it was confirmed.
+// The SOA of a version with the shortest EXPIRE there is: held for 125 s, one
+// refresh and one retry at the 60 s minimum and the margin.
 func shortLived(t *testing.T, serial uint32) *core.NameMap[OwnerData] {
 	t.Helper()
 	return testData(t, testRRs(t, fmt.Sprintf("example. 60 IN SOA ns.example. host.example. %d 0 0 1 60", serial)))
@@ -23,7 +24,14 @@ func shortLived(t *testing.T, serial uint32) *core.NameMap[OwnerData] {
 func installVersion(z *Served, data *core.NameMap[OwnerData], serial uint32) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	z.install(data, serial)
+	z.install(data, serial, 0)
+}
+
+// age makes the copy z holds as old as if d had passed since it was confirmed.
+func age(z *Served, d time.Duration) {
+	cur := z.current()
+	cur.confirmed -= int64(d)
+	z.cur.Store(&cur)
 }
 
 // heldSecondary is a secondary holding such a version.
@@ -45,7 +53,9 @@ func TestSnapshotWhileASuccessorIsInstalled(t *testing.T) {
 	for i := range zones {
 		zones[i] = heldSecondary(t, nil)
 	}
-	time.Sleep(1100 * time.Millisecond)
+	for _, z := range zones {
+		age(z, 3*time.Minute)
+	}
 
 	var stale atomic.Int32
 	for _, z := range zones {
@@ -79,7 +89,7 @@ func TestNoNotifySOAFromAnExpiredCopy(t *testing.T) {
 	if z.NotifySOA() == nil {
 		t.Fatal("no SOA from a current copy")
 	}
-	time.Sleep(1100 * time.Millisecond)
+	age(z, 3*time.Minute)
 	if soa := z.NotifySOA(); soa != nil {
 		t.Errorf("an expired copy is still announced: %s", soa)
 	}
@@ -90,7 +100,7 @@ func TestNoNotifySOAFromAnExpiredCopy(t *testing.T) {
 func TestSleepReportsACopyAlreadyExpired(t *testing.T) {
 	events := make(chan ZoneStatus, 100)
 	z := heldSecondary(t, func(st ZoneStatus) { events <- st })
-	time.Sleep(1100 * time.Millisecond)
+	age(z, 3*time.Minute)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

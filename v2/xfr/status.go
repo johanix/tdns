@@ -38,6 +38,10 @@ type ZoneStatus struct {
 	Next      time.Time // when they are asked again, unless a NOTIFY comes first
 	Expires   time.Time // when the copy stops being served, unless confirmed before
 	Err       error     // why the last round failed, nil when it did not
+	Records   int64     // of the copy held, 0 with none (Snapshot.Records)
+	// Refused is the last transfer the record cap refused, nil if none
+	// (ZoneConfig.MaxRecords); Waiting while the zone is held back by it.
+	Refused *CapRefusal
 }
 
 // round is what the last round of the refresh loop left behind.
@@ -52,11 +56,16 @@ func (z *Served) Status() ZoneStatus {
 	if r := z.last.Load(); r != nil {
 		st.Checked, st.Next, st.Err = r.checked, r.next, r.err
 	}
+	// Before the copy: a zone the cap refused at its first transfer has none.
+	if r := z.refusal.Load(); r != nil {
+		own := *r
+		st.Refused = &own
+	}
 	cur := z.current()
 	if cur.snap == nil {
 		return st
 	}
-	st.State, st.Serial = ZoneCurrent, cur.snap.Serial
+	st.State, st.Serial, st.Records = ZoneCurrent, cur.snap.Serial, cur.snap.Records
 	if len(z.Upstreams) == 0 {
 		return st
 	}

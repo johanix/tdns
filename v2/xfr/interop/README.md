@@ -27,11 +27,6 @@ Every case compares an AXFR from the secondary with what was published.
 | `scale_test.go` | time and memory on large zones |
 | `bugs_test.go` | reproductions of library bugs (fail until fixed) |
 
-## Expected failures
-
-- `TestRRsetPast64000Bytes`: a zone with an RRset over 64000 bytes is accepted
-  by Publish and can never be transferred.
-
 ## Large zones
 
 `XFR_INTEROP_SIZES` is a comma separated list of zone sizes in records, default

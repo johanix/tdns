@@ -18,6 +18,11 @@ type Inbound struct {
 	// they came from, for the log.
 	Sources    []string
 	SourceTier string
+	// MaxRecords is the most records the zone a transfer brings may have, the
+	// SOA once (count.go); 0, or less, is no cap. A transfer that passes it is
+	// stopped as soon as it does, the way a cancelled one is, and returns a
+	// *CapError.
+	MaxRecords int
 }
 
 // RcodeError is a transfer the upstream answered with an rcode instead of the
@@ -74,10 +79,24 @@ func ClarifyError(zone, upstream string, err error) error {
 // johanix/dns fork was rejected -- every fork line is re-applied on every
 // upstream sync -- which is why cancellation is handled here rather than in the
 // library.)
+//
+// limit is the record cap (Inbound.MaxRecords), 0 for none. A stream that
+// passes it is stopped the same way, as soon as it passes (overCap), and
+// returns a *CapError. The count returned is every record received, both SOAs
+// included.
 func (zd *Zone) DrainTransferEnvelopes(ctx context.Context, answerChan <-chan *dns.Envelope,
-	upstream string, firstSoaSeen bool, abort func()) (int, error) {
+	upstream string, firstSoaSeen bool, abort func(), limit int) (int, error) {
+	count, _, err := zd.drainTransfer(ctx, answerChan, upstream, firstSoaSeen, abort, limit)
+	return count, err
+}
+
+// drainTransfer is DrainTransferEnvelopes, and also returns the stream's
+// opening SOA, nil if it did not open with one.
+func (zd *Zone) drainTransfer(ctx context.Context, answerChan <-chan *dns.Envelope,
+	upstream string, firstSoaSeen bool, abort func(), limit int) (int, *dns.SOA, error) {
 
 	count := 0
+	var opening *dns.SOA
 	for {
 		select {
 		case <-ctx.Done():
@@ -103,18 +122,40 @@ func (zd *Zone) DrainTransferEnvelopes(ctx context.Context, answerChan <-chan *d
 				lg.Warn("ZoneTransferIn: transfer reader did not exit after cancellation; goroutine may be retained",
 					"zone", zd.ZoneName, "upstream", upstream, "grace", transferDrainGrace)
 			}
-			return count, fmt.Errorf("ZoneTransferIn %s from %s: %w", zd.ZoneName, upstream, ctx.Err())
+			return count, opening, fmt.Errorf("ZoneTransferIn %s from %s: %w", zd.ZoneName, upstream, ctx.Err())
 
 		case envelope, ok := <-answerChan:
 			if !ok {
-				return count, nil // channel closed: the transfer finished normally
+				return count, opening, nil // channel closed: the transfer finished normally
 			}
 			if envelope.Error != nil {
 				loggerOr(zd.Logger).Printf("ZoneTransfer: zone %s error: %v", zd.ZoneName, envelope.Error)
-				return count, ClarifyError(zd.ZoneName, upstream, envelope.Error)
+				return count, opening, ClarifyError(zd.ZoneName, upstream, envelope.Error)
 			}
 			for _, rr := range envelope.RR {
 				count++
+				if count == 1 {
+					opening, _ = rr.(*dns.SOA)
+				}
+				if overCap(count, limit) {
+					// Stopped exactly as a cancelled transfer is, and for the
+					// same reason: walking away from the stream parks the
+					// library's reader on its next send, goroutine and socket
+					// both, for the life of the process. Nothing received goes
+					// anywhere but this Zone, which the caller drops.
+					if abort != nil {
+						abort()
+					}
+					if !DrainRemainder(answerChan, transferDrainGrace) {
+						lg.Warn("ZoneTransferIn: transfer reader did not exit after the record cap; goroutine may be retained",
+							"zone", zd.ZoneName, "upstream", upstream, "grace", transferDrainGrace)
+					}
+					capErr := &CapError{Zone: zd.ZoneName, Upstream: upstream, Records: int64(count - 1), Max: limit}
+					if opening != nil {
+						capErr.Serial = opening.Serial
+					}
+					return count, opening, capErr
+				}
 				firstSoaSeen = zd.SortFunc(rr, firstSoaSeen)
 			}
 		}
@@ -232,10 +273,15 @@ func (zd *Zone) OpenTransferStream(ctx context.Context, up PeerConf, msg *dns.Ms
 // Zone nobody else is reading. An incremental transfer goes through IxfrIn,
 // which has to buffer: whether a reply is a difference sequence or a whole zone
 // is not knowable until the second record.
-func (zd *Zone) AxfrIn(ctx context.Context, up PeerConf, in Inbound) (uint32, error) {
+//
+// It returns the serial, and the zone's record count: every record received
+// less the closing SOA (count.go). A zone of more than in.MaxRecords is
+// stopped as soon as it passes the cap, with a *CapError; what was received
+// is in zd.Data, which the caller drops.
+func (zd *Zone) AxfrIn(ctx context.Context, up PeerConf, in Inbound) (uint32, int64, error) {
 	upstream := up.Addr
 	if upstream == "" {
-		return 0, fmt.Errorf("AxfrIn %s: upstream not set", zd.ZoneName)
+		return 0, 0, fmt.Errorf("AxfrIn %s: upstream not set", zd.ZoneName)
 	}
 
 	// A Zone that says nothing keeps what it receives.
@@ -243,7 +289,7 @@ func (zd *Zone) AxfrIn(ctx context.Context, up PeerConf, in Inbound) (uint32, er
 		zd.ZoneStore = MapZone
 	}
 	if zd.ZoneStore != MapZone {
-		return 0, fmt.Errorf("AxfrIn %s: a %s keeps no records to receive into; use MapZone",
+		return 0, 0, fmt.Errorf("AxfrIn %s: a %s keeps no records to receive into; use MapZone",
 			zd.ZoneName, ZoneStoreToString[zd.ZoneStore])
 	}
 
@@ -255,13 +301,13 @@ func (zd *Zone) AxfrIn(ctx context.Context, up PeerConf, in Inbound) (uint32, er
 
 	answerChan, transfer, err := zd.OpenTransferStream(ctx, up, msg, in)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
-	// count was previously computed and discarded; log it rather than drop it.
-	count, err := zd.DrainTransferEnvelopes(ctx, answerChan, upstream, false, func() { _ = transfer.Close() })
+	count, err := zd.DrainTransferEnvelopes(ctx, answerChan, upstream, false, func() { _ = transfer.Close() },
+		in.MaxRecords)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	lg.Debug("ZoneTransferIn: stream drained", "zone", zd.ZoneName, "upstream", upstream, "rrs", count)
 
@@ -279,7 +325,7 @@ func (zd *Zone) AxfrIn(ctx context.Context, up PeerConf, in Inbound) (uint32, er
 	// deliver a zone deserves.
 	soa, serr := zd.TransferredApexSOA(upstream)
 	if serr != nil {
-		return 0, serr
+		return 0, 0, serr
 	}
 
 	zd.CurrentSerial = soa.Serial
@@ -287,5 +333,8 @@ func (zd *Zone) AxfrIn(ctx context.Context, up PeerConf, in Inbound) (uint32, er
 
 	loggerOr(zd.Logger).Printf("*** Zone %s transferred from upstream %s. No errors.", zd.ZoneName, upstream)
 
-	return soa.Serial, nil
+	// The zone's records: everything received, less the closing SOA.
+	// dns.Transfer.In reports a stream that ends without one as an error,
+	// handled above.
+	return soa.Serial, int64(count - 1), nil
 }

@@ -98,3 +98,23 @@ func TestSendZoneReportsAnOversizeRRset(t *testing.T) {
 		t.Errorf("sent %d, %v", sent, err)
 	}
 }
+
+// dns.Len counts an escaped byte of text data as it is written, so such a
+// record can look four times its size. It is measured before it is refused.
+func TestSendZoneSendsRRsetThatOnlyLooksTooLarge(t *testing.T) {
+	record := "big.example. 60 IN TXT" + strings.Repeat(` "`+strings.Repeat(`\000`, 250)+`"`, 64)
+	sent, err := sendZone(t, client{}, testSnapshot(t, 1, record))
+	if sent == 0 || err != nil {
+		t.Errorf("a record of 16 kB: sent %d, %v", sent, err)
+	}
+}
+
+// SafeMessageSize is how full a message is made with many sets, not how large
+// one set may be: a set between the two goes in a message of its own.
+func TestSendZoneSendsRRsetAboveTheFillLevel(t *testing.T) {
+	record := "big.example. 60 IN TXT" + strings.Repeat(` "`+strings.Repeat("x", 250)+`"`, 259)
+	sent, err := sendZone(t, client{}, testSnapshot(t, 1, record))
+	if sent == 0 || err != nil {
+		t.Errorf("a record of 65 kB: sent %d, %v", sent, err)
+	}
+}

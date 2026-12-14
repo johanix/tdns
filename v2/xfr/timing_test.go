@@ -22,18 +22,22 @@ func TestClampInterval(t *testing.T) {
 }
 
 func TestEffectiveExpire(t *testing.T) {
+	const top = 1<<32 - 1
 	for _, c := range []struct {
-		refresh, retry, expire uint32
-		want                   time.Duration
+		refresh, retry, expire, most uint32
+		want                         time.Duration
 	}{
-		{3600, 600, 86400, 86400 * time.Second},
-		{3600, 600, 0, 4200 * time.Second},
-		{0, 0, 0, 0},
-		{1<<32 - 1, 1<<32 - 1, 1, 2 * (1<<32 - 1) * time.Second},
+		{3600, 600, 86400, 0, 86400 * time.Second},
+		{3600, 600, 0, 0, 4205 * time.Second},
+		// Probed every 60 s, whatever the primary says.
+		{30, 10, 45, 0, 125 * time.Second},
+		{0, 0, 0, 0, 0},
+		{top, top, 1, 0, (2*8*3600 + 5) * time.Second},
+		{top, top, 1, top, (2*top + 5) * time.Second},
 	} {
 		soa := &dns.SOA{Refresh: c.refresh, Retry: c.retry, Expire: c.expire}
-		if got := EffectiveExpire(soa); got != c.want {
-			t.Errorf("EffectiveExpire(%d, %d, %d) = %s, want %s", c.refresh, c.retry, c.expire, got, c.want)
+		if got := EffectiveExpire(soa, 0, c.most); got != c.want {
+			t.Errorf("EffectiveExpire(%d, %d, %d, most %d) = %s, want %s", c.refresh, c.retry, c.expire, c.most, got, c.want)
 		}
 	}
 }

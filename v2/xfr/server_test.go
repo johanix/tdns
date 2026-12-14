@@ -628,8 +628,8 @@ func TestAxfrInOnABareZone(t *testing.T) {
 
 	ctx := context.Background()
 	up := xfr.PeerConf{Addr: sock.addr}
-	if serial, err := (&xfr.Zone{ZoneName: zone}).AxfrIn(ctx, up, xfr.Inbound{}); err != nil || serial != 100 {
-		t.Errorf("a bare Zone: serial %d, %v", serial, err)
+	if serial, records, err := (&xfr.Zone{ZoneName: zone}).AxfrIn(ctx, up, xfr.Inbound{}); err != nil || serial != 100 || records != 1 {
+		t.Errorf("a bare Zone: serial %d, %d records, %v; want serial 100, its SOA alone", serial, records, err)
 	}
 	for what, c := range map[string]struct {
 		zone xfr.Zone
@@ -639,7 +639,7 @@ func TestAxfrInOnABareZone(t *testing.T) {
 		"a refused transfer":            {xfr.Zone{ZoneName: "other."}, up},
 		"nothing listening":             {xfr.Zone{ZoneName: zone}, xfr.PeerConf{Addr: "127.0.0.1:1"}},
 	} {
-		if _, err := c.zone.AxfrIn(ctx, c.up, xfr.Inbound{}); err == nil {
+		if _, _, err := c.zone.AxfrIn(ctx, c.up, xfr.Inbound{}); err == nil {
 			t.Errorf("%s: no error", what)
 		}
 	}
@@ -650,7 +650,7 @@ func TestAxfrInOnABareZone(t *testing.T) {
 func TestZoneStatusAndExpiry(t *testing.T) {
 	// EXPIRE falls between two retries: it is reported without waiting for the
 	// next one.
-	const soa = "example. 3600 IN SOA ns.example. host.example. 100 1 4 7 300"
+	const soa = "example. 3600 IN SOA ns.example. host.example. 100 1 4 10 300"
 	quiet := log.New(io.Discard, "", 0)
 	sock := listen(t)
 	primary := xfr.NewServer(xfr.ServerConfig{Logger: quiet})
@@ -675,7 +675,7 @@ func TestZoneStatusAndExpiry(t *testing.T) {
 				t.Fatalf("%s: state %s, err %v", what, st.State, st.Err)
 			}
 			return st
-		case <-time.After(10 * time.Second):
+		case <-time.After(15 * time.Second):
 			t.Fatalf("no event: %s", what)
 			return xfr.ZoneStatus{}
 		}
@@ -709,7 +709,7 @@ func TestZoneStatusAndExpiry(t *testing.T) {
 	publish()
 	wake()
 	loaded := next("loaded", xfr.ZoneCurrent, "")
-	if loaded.Serial != 100 || loaded.Expires.Sub(loaded.Confirmed) != 7*time.Second || !loaded.Next.After(loaded.Checked) {
+	if loaded.Serial != 100 || loaded.Expires.Sub(loaded.Confirmed) != 10*time.Second || !loaded.Next.After(loaded.Checked) {
 		t.Errorf("loaded: %+v", loaded)
 	}
 

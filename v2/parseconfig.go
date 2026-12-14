@@ -272,6 +272,8 @@ func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstru
 	// service.transport as a whole: a signal, or a key of ports, that the new
 	// file removes would otherwise stay published.
 	conf.Service.Transport = TransportConf{}
+	// service.maxtransferrecords, which the operator may take out again.
+	conf.Service.MaxTransferRecords = 0
 	// apiserver: as a whole, for the same reason: an access-file: or socket:
 	// line the operator took out would otherwise stay set, so a reload
 	// would go on enforcing an access file the config no longer names, and

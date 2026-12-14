@@ -186,9 +186,10 @@ func IxfrTargetSerial(steps []IxfrStep) uint32 {
 	return steps[len(steps)-1].To
 }
 
-// CountIxfrRRs reports how many records the steps move, for logging: a delta
-// that turns out to be most of the zone is worth seeing in a log next to the
-// AXFR it saved.
+// CountIxfrRRs reports how many records the steps move: for a log, where a
+// delta that turns out to be most of the zone is worth seeing next to the AXFR
+// it saved, and, once the steps are applied, for the record count of the
+// version they make (Delta.Removed and Delta.Added).
 func CountIxfrRRs(steps []IxfrStep) (removed, added int) {
 	for _, st := range steps {
 		removed += len(st.Removed)
@@ -653,6 +654,11 @@ func (o IxfrOutcome) String() string {
 // IxfrIn asks up for the changes since serial and returns the whole answer
 // with its shape: already current, a difference sequence (apply it with
 // ApplyIxfrSteps) or the whole zone.
+//
+// An answer whose records, less the closing SOA, are more than in.MaxRecords
+// is stopped as soon as it passes the cap (overCap, count.go), with a
+// *CapError whose Delta says whether it was a difference sequence: only a
+// whole zone measures the zone.
 func (zd *Zone) IxfrIn(ctx context.Context, up PeerConf, serial uint32, in Inbound) (IxfrOutcome, []dns.RR, error) {
 	msg := new(dns.Msg)
 	// Root MNAME/RNAME: SetIxfr("", "") packs zero bytes for the empty names,
@@ -665,7 +671,8 @@ func (zd *Zone) IxfrIn(ctx context.Context, up PeerConf, serial uint32, in Inbou
 		return IxfrUpToDate, nil, err
 	}
 
-	rrs, err := collectTransferEnvelopes(ctx, zd.ZoneName, up.Addr, answerChan, func() { _ = transfer.Close() })
+	rrs, err := collectTransferEnvelopes(ctx, zd.ZoneName, up.Addr, answerChan, func() { _ = transfer.Close() },
+		in.MaxRecords)
 	if err != nil {
 		return IxfrUpToDate, nil, err
 	}
@@ -710,8 +717,15 @@ func (zd *Zone) IxfrIn(ctx context.Context, up PeerConf, serial uint32, in Inbou
 // stopping receiving parks it forever and leaks the goroutine and its socket.
 // Close the connection first, then drain until the reader has sent its final
 // envelope and closed.
+//
+// limit is the record cap (Inbound.MaxRecords), 0 for none, and an answer
+// that passes it is stopped the same way, as soon as it passes (overCap),
+// with a *CapError. Whether the answer was a whole zone or a difference
+// sequence is known by then -- the cap is at least one record, so at least
+// three have arrived -- and the error says which: only a whole zone measures
+// the zone.
 func collectTransferEnvelopes(ctx context.Context, zoneName, upstream string,
-	answerChan <-chan *dns.Envelope, abort func()) ([]dns.RR, error) {
+	answerChan <-chan *dns.Envelope, abort func(), limit int) ([]dns.RR, error) {
 
 	var out []dns.RR
 	for {
@@ -733,7 +747,27 @@ func collectTransferEnvelopes(ctx context.Context, zoneName, upstream string,
 			if envelope.Error != nil {
 				return nil, ClarifyError(zoneName, upstream, envelope.Error)
 			}
-			out = append(out, envelope.RR...)
+			for _, rr := range envelope.RR {
+				out = append(out, rr)
+				if !overCap(len(out), limit) {
+					continue
+				}
+				// Stopped the way cancellation stops it; the response cap
+				// below says why returning alone would leak.
+				if abort != nil {
+					abort()
+				}
+				if !DrainRemainder(answerChan, transferDrainGrace) {
+					lg.Warn("ixfr: transfer reader did not exit after the record cap; goroutine may be retained",
+						"zone", zoneName, "upstream", upstream, "grace", transferDrainGrace)
+				}
+				capErr := &CapError{Zone: zoneName, Upstream: upstream, Records: int64(len(out) - 1), Max: limit}
+				if soa, ok := out[0].(*dns.SOA); ok {
+					capErr.Serial = soa.Serial
+				}
+				capErr.Delta = IsIxfr(out) // as IxfrIn classifies it
+				return nil, capErr
+			}
 			// Unlike AXFR, this path has to buffer: the difference between a
 			// delta and a whole zone is not knowable until the second record.
 			// So an upstream that never stops sending is an upstream we
@@ -789,6 +823,12 @@ type Delta struct {
 	Touched map[string]bool          // owners the delta reached; the rest share storage with the base
 	Steps   []IxfrStep
 	Serial  uint32
+	// Removed and Added are the records the delta took out of the base and
+	// put in: the new version has Added-Removed records more than the base
+	// (count.go). Those are the real changes, since ApplyIxfrSteps refuses a
+	// delete of a record the base lacks and an add of one it holds, and the
+	// bracket SOAs are in neither: the new SOA replaces the old.
+	Removed, Added int
 }
 
 // ApplyIxfr applies the answer to an IXFR for serial have onto a copy of base.
@@ -814,5 +854,7 @@ func ApplyIxfr(zone string, base *Snapshot, rrs []dns.RR, have uint32) (Delta, e
 	if err := ReplaceApexSOA(zone, data, bookend); err != nil {
 		return Delta{}, err
 	}
-	return Delta{Data: data, Touched: touched, Steps: steps, Serial: IxfrTargetSerial(steps)}, nil
+	removed, added := CountIxfrRRs(steps)
+	return Delta{Data: data, Touched: touched, Steps: steps, Serial: IxfrTargetSerial(steps),
+		Removed: removed, Added: added}, nil
 }

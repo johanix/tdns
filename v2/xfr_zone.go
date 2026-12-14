@@ -19,9 +19,12 @@ import (
 
 // --- transfer in ---
 
+// inbound is what an inbound transfer of this zone needs: the keys, the
+// source addresses, and service.maxtransferrecords as it is now
+// (zone_sizes.go), so a reload changes the cap for the next transfer.
 func (zd *ZoneData) inbound(conf *Config) xfr.Inbound {
 	srcs, tier := zd.EffectiveTransferSrcWithSource()
-	return xfr.Inbound{Security: conf, Sources: srcs, SourceTier: tier}
+	return xfr.Inbound{Security: conf, Sources: srcs, SourceTier: tier, MaxRecords: maxTransferRecords()}
 }
 
 // ZoneTransferIn pulls a whole zone from the upstream primary described by up:
@@ -42,13 +45,16 @@ func (zd *ZoneData) ZoneTransferIn(ctx context.Context, up PeerConf, serial uint
 			"which parses difference sequences; this path would apply deletes as additions", zd.ZoneName)
 	}
 
-	soaSerial, err := zd.AxfrIn(ctx, up, zd.inbound(conf))
+	soaSerial, records, err := zd.AxfrIn(ctx, up, zd.inbound(conf))
 	if err != nil {
 		return 0, err
 	}
 	// The journal anchors to the FILE, not to whatever the serial becomes
 	// after load-time signing and republication. See ZoneData.fileSerial.
 	zd.fileSerial = soaSerial
+	// The zone's record count (zone_sizes.go), as xfr counted it: every
+	// record received, less the closing SOA.
+	zd.inRecords = countedRecords(records)
 	return soaSerial, nil
 }
 
@@ -61,8 +67,8 @@ func (zd *ZoneData) openTransferStream(ctx context.Context, up PeerConf, msg *dn
 }
 
 func (zd *ZoneData) drainTransferEnvelopes(ctx context.Context, answerChan <-chan *dns.Envelope,
-	upstream string, firstSoaSeen bool, abort func()) (int, error) {
-	return zd.DrainTransferEnvelopes(ctx, answerChan, upstream, firstSoaSeen, abort)
+	upstream string, firstSoaSeen bool, abort func(), limit int) (int, error) {
+	return zd.DrainTransferEnvelopes(ctx, answerChan, upstream, firstSoaSeen, abort, limit)
 }
 
 func materializeForIxfr(snap *zoneSnapshot, touched map[string]bool) (*core.NameMap[OwnerData], map[signedKey]bool) {

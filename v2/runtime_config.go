@@ -36,6 +36,17 @@ type RuntimeConfig struct {
 	ResignerInterval int  // resignerengine.interval
 	ServiceDebug     bool // service.debug
 
+	// MaxTransferRecords is service.maxtransferrecords: the most records one
+	// incoming transfer may bring in, 0 (or less) for no cap. Read per
+	// transfer, so a reload changes it for the next one (zone_sizes.go).
+	//
+	// Built from conf.Service, not from viper, as JournalOff is from
+	// conf.Journal: a full reload loads the file into viper before checks
+	// that can still refuse it, and nothing puts viper back, so the next
+	// publish (a single-zone reload) would put a refused cap in force.
+	// reloadConfig puts the running conf.Service value back on a refusal.
+	MaxTransferRecords int
+
 	// The scanner's poll settings, read by ScannerEngine on every tick
 	// (scanner_poll.go).
 	ScannerPollEnabled     bool // scanner.poll.enabled
@@ -117,6 +128,8 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 		TransferTimeout:  viper.GetInt("service.transfertimeout"),
 		ResignerInterval: viper.GetInt("resignerengine.interval"),
 		ServiceDebug:     viper.GetBool("service.debug"),
+
+		MaxTransferRecords: conf.Service.MaxTransferRecords,
 
 		ScannerPollEnabled:     viper.GetBool("scanner.poll.enabled"),
 		ScannerPollBootstrap:   viper.GetBool("scanner.poll.bootstrap"),
