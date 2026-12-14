@@ -59,7 +59,6 @@ const (
 	MechTLSDane = xfr.MechTLSDane
 	MechAny     = xfr.MechAny
 
-	DefaultIxfrChainMaxBytes   = xfr.DefaultIxfrChainMaxBytes
 	DefaultNotifyRetries       = xfr.DefaultNotifyRetries
 	DefaultNotifyRetryInterval = xfr.DefaultNotifyRetryInterval
 
@@ -68,12 +67,21 @@ const (
 	ixfrFullZone = xfr.IxfrFullZone
 
 	safeMessageSize   = xfr.SafeMessageSize
+	dnsHeaderSize     = xfr.DNSHeaderSize
 	notifyTsigMACRoom = xfr.NotifyTsigMACRoom
 	tsigFudge         = xfr.TsigFudge
 	dnsMaxMessageSize = dns.MaxMsgSize
+	maxRRsetSize      = xfr.MaxRRsetSize
 )
 
 var (
+	nameLen            = xfr.NameLen
+	recordsSize        = xfr.RecordsSize
+	signatureRoom      = xfr.SignatureRoom
+	servedSize         = xfr.ServedSize
+	oversizeRRsets     = xfr.OversizeRRsets
+	oversizeText       = xfr.OversizeText
+	messageOverhead    = xfr.MessageOverhead
 	ZoneStoreToString  = xfr.ZoneStoreToString
 	NewRRTypeStore     = xfr.NewRRTypeStore
 	NewOwnerData       = xfr.NewOwnerData

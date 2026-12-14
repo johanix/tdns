@@ -455,7 +455,8 @@ func (zd *ZoneData) doTransfer(ctx context.Context, conf *Config) (bool, uint32,
 	probeSrcs, probeSrcTier := zd.EffectiveTransferSrcWithSource()
 
 	// The probe reads each upstream's TLS and TSIG material in one pass before
-	// any network I/O, and NOT under confMu. This runs on the refresh engine's
+	// any network I/O (and a key's algorithm again when it signs), and NOT under
+	// confMu. This runs on the refresh engine's
 	// goroutine at a zone's first load, and that goroutine is the only one that
 	// drains RefreshZoneCh, which a reload fills while it holds confMu. An
 	// engine waiting here for the read lock leaves the reload waiting for the

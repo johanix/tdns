@@ -216,6 +216,11 @@ func ValidateConfig(v *viper.Viper, cfgfile string) error {
 	if err := validateDoHPath(config.Listeners.DoHPath); err != nil {
 		return fmt.Errorf("ValidateConfig: %v", err)
 	}
+	// listeners.ports.doh-h3: DoH ports only, and their UDP sockets must not
+	// clash with DoQ's, or with Do53's where this daemon serves Do53.
+	if err := validateDoHH3(config.Listeners, Globals.App.Type); err != nil {
+		return fmt.Errorf("ValidateConfig: %v", err)
+	}
 
 	// The log rotation keys, refused as SetupLogging refuses them (#974).
 	if err := config.Log.Validate(); err != nil {

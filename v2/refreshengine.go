@@ -1419,15 +1419,8 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 		case out := <-pool.Done():
 			inflight.Remove(out.Zone)
 			if rc, ok := refreshCounters.Get(out.Zone); ok {
-				// Reset at COMPLETION, not at dispatch. Reset-at-dispatch would
-				// double the effective interval for exactly the slow zones that
-				// can least afford it: skipped while in flight, then made to
-				// wait a full interval again.
-				if out.Err != nil {
-					rc.CurRefresh = nextRefreshAfterFailure(rc, out.Err)
-				} else {
-					rc.CurRefresh = rc.SOARefresh
-				}
+				zd, _ := Zones.Get(out.Zone)
+				reschedule(rc, zd, out.Err)
 			}
 
 		case bd, ok := <-bumpch:
@@ -1510,6 +1503,25 @@ func jitteredFirstRefresh(refresh uint32) uint32 {
 // retry would be minutes.
 var refreshHeldRetrySeconds uint32 = 5
 
+// reschedule sets when the zone is next due, from how its refresh came out.
+// The counter is reset at COMPLETION, not at dispatch. Reset-at-dispatch would
+// double the effective interval for exactly the slow zones that can least
+// afford it: skipped while in flight, then made to wait a full interval again.
+// zd is nil for a zone that is gone.
+func reschedule(rc *RefreshCounter, zd *ZoneData, err error) {
+	// A round that failed may still have confirmed the copy, and its expiry
+	// then counts by the bounds of that confirmation. So the counter takes its
+	// intervals from the copy held however the round came out.
+	next := rc.SOARefresh
+	if zd != nil {
+		next = nextRefreshAfterSuccess(rc, zd)
+	}
+	if err != nil {
+		next = nextRefreshAfterFailure(rc, err)
+	}
+	rc.CurRefresh = next
+}
+
 // nextRefreshAfterFailure is when the next attempt comes after a refresh
 // that failed: the SOA retry, or soon after a hold refused it.
 func nextRefreshAfterFailure(rc *RefreshCounter, err error) uint32 {
@@ -1531,12 +1543,49 @@ func refreshCounterRetry(rc *RefreshCounter) uint32 {
 	return rc.SOARefresh
 }
 
-// clampRefresh holds an SOA REFRESH or RETRY within service.minrefresh and
-// service.maxrefresh, or xfr's defaults. A negative value in the config reads as
+// refreshBounds are what an SOA REFRESH or RETRY is held within.
+type refreshBounds struct{ least, most uint32 }
+
+// liveRefreshBounds are service.minrefresh and service.maxrefresh as
+// configured now, or xfr's defaults. A negative value in the config reads as
 // unset rather than wrapping to ~4 billion seconds.
+func liveRefreshBounds() refreshBounds {
+	b := refreshBounds{least: xfr.DefaultMinRefresh, most: xfr.DefaultMaxRefresh}
+	live := ConfLive() // once, so both come from the same configuration
+	if cfg := live.MinRefresh; cfg > 0 {
+		b.least = uint32(cfg)
+	}
+	if cfg := live.MaxRefresh; cfg > 0 {
+		b.most = uint32(cfg)
+	}
+	return b
+}
+
+// clamp is the interval actually used for an SOA value. The lower bound wins
+// when the two cross.
+func (b refreshBounds) clamp(secs uint32) uint32 {
+	return xfr.ClampInterval(secs, b.least, b.most)
+}
+
 func clampRefresh(secs uint32) uint32 {
-	cfg := ConfLive()
-	return xfr.ClampInterval(secs, uint32(max(cfg.MinRefresh, 0)), uint32(max(cfg.MaxRefresh, 0)))
+	return liveRefreshBounds().clamp(secs)
+}
+
+// nextRefreshAfterSuccess is when the next probe of a copy just confirmed
+// comes. A secondary's counter takes its intervals from the copy now held,
+// within the bounds of that confirmation: effectiveExpire counts on those, and
+// a reload may have changed them since the counter was set.
+func nextRefreshAfterSuccess(rc *RefreshCounter, zd *ZoneData) uint32 {
+	if zd.ZoneType != Secondary {
+		return rc.SOARefresh
+	}
+	soa, err := zd.GetSOA()
+	if err != nil || soa == nil {
+		return rc.SOARefresh
+	}
+	b := zd.boundsInForce()
+	rc.SOARefresh, rc.SOARetry = b.clamp(soa.Refresh), b.clamp(soa.Retry)
+	return rc.SOARefresh
 }
 
 // FindSoaRetry returns how long to wait before retrying a FAILED refresh.

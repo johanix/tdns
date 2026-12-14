@@ -225,12 +225,17 @@ check-names:
 	@cd $(TDNS_ROOT)/tools/namecheck && go build -o /tmp/tdns-namecheck .
 	@cd $(TDNS_ROOT) && /tmp/tdns-namecheck v2 cmdv2
 
-# v2/xfr is what a program embeds to do zone transfer without the rest of tdns,
-# so it may use v2/core and v2/edns0 and nothing else of ours.
+# v2/xfr is what a program embeds to do zone transfer without the rest of tdns.
+# Of ours it may use v2/core and v2/edns0 and nothing else, however indirectly,
+# and it may itself import nothing from outside the standard library but the DNS
+# library. It is a package of the v2 module, so no go.mod holds it to that.
 check-xfr-deps:
-	@deps=$$(cd $(TDNS_ROOT)/v2/xfr && go list -deps .) || exit 1; \
-	bad=$$(printf '%s\n' "$$deps" | grep '^github.com/johanix/tdns/' \
-		| grep -vE '^github.com/johanix/tdns/v2/(xfr|core|edns0)(/|$$)' || true); \
+	@deps=$$(cd $(TDNS_ROOT)/v2 && go list -deps ./xfr) || exit 1; \
+	direct=$$(cd $(TDNS_ROOT)/v2 && go list -f '{{join .Imports "\n"}}' ./xfr) || exit 1; \
+	bad=$$({ printf '%s\n' "$$deps" | grep '^github.com/johanix/tdns/'; \
+		printf '%s\n' "$$direct" | grep -E '^[^/]+\.[^/]+/'; } \
+		| grep -vE '^(github.com/johanix/tdns/v2/(xfr|core|edns0)(/.*)?|github.com/miekg/dns)$$' \
+		| sort -u); \
 	if [ -n "$$bad" ]; then \
 		echo "v2/xfr must not depend on:"; echo "$$bad"; exit 1; \
 	fi

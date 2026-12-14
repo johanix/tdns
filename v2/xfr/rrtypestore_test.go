@@ -20,10 +20,9 @@ func TestRRTypeStore(t *testing.T) {
 	s.Set(dns.TypeDS, core.RRset{Name: "y.test.", RRtype: dns.TypeDS})
 	s.Delete(dns.TypeNS)
 	s.Delete(dns.TypeTXT) // not there
-	keys := s.Keys()
-	slices.Sort(keys)
-	if !slices.Equal(keys, []uint16{dns.TypeA, dns.TypeDS}) || s.Count() != 2 {
-		t.Errorf("holds %v (count %d), want A and DS", keys, s.Count())
+	// In the order first set: replacing DS does not move it.
+	if keys := s.Keys(); !slices.Equal(keys, []uint16{dns.TypeDS, dns.TypeA}) || s.Count() != 2 {
+		t.Errorf("holds %v (count %d), want DS then A", keys, s.Count())
 	}
 	if rs, ok := s.Get(dns.TypeDS); !ok || rs.Name != "y.test." {
 		t.Errorf("DS = %+v, %v, want the replacing RRset", rs, ok)

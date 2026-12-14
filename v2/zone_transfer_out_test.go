@@ -565,3 +565,66 @@ func TestZoneTransferOut_RRsetAboveTheFillLevelIsSent(t *testing.T) {
 	}
 	t.Error("the large record was not transferred")
 }
+
+// What a signed transfer can carry is a message less its header, the question
+// and the TSIG. The sender takes a set of exactly that, and refuses one a byte
+// longer itself instead of failing to write it.
+func TestZoneTransferOut_SignedTransferLeavesRoomForQuestionAndTSIG(t *testing.T) {
+	conf := testXfrConf(t)
+	// The request as the server reads it, its MAC filled in.
+	q := new(dns.Msg)
+	q.SetAxfr("example.test.")
+	provider, err := SignForPeer(q, "tkey", conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, _, err := dns.TsigGenerateWithProvider(q, provider, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	received := new(dns.Msg)
+	if err := received.Unpack(wire); err != nil {
+		t.Fatal(err)
+	}
+	limit := dns.MaxMsgSize - dnsHeaderSize - messageOverhead(received)
+
+	const owner = "big.example.test."
+	for _, size := range []int{limit, limit + 1} {
+		txt := hugeTXT(owner, size-300)
+		for n := size - 300; dns.Len(txt) < size; n++ {
+			txt = hugeTXT(owner, n)
+		}
+		if got := dns.Len(txt); got != size {
+			t.Fatalf("made a record of %d bytes, want %d", got, size)
+		}
+
+		var logged syncBuffer
+		zd := loadTestTransferZone(t, basicZone)
+		zd.Logger = log.New(&logged, "", 0)
+		zd.Downstreams = []AclEntry{{Prefix: "127.0.0.0/8", Key: "tkey"}}
+		od := OwnerData{Name: owner, RRtypes: NewRRTypeStore()}
+		od.RRtypes.Set(dns.TypeTXT, core.RRset{Name: owner, Class: dns.ClassINET,
+			RRtype: dns.TypeTXT, RRs: []dns.RR{txt}})
+		zd.Data.Set(owner, od)
+		zd.InstallInitialSnapshot()
+
+		srv := startTestAXFRServerTSIG(t, zd, conf)
+		rrs, err := axfrClientTSIG(t, conf, srv.addr, zd.ZoneName, "tkey")
+		srv.shutdown()
+
+		sent := false
+		for _, rr := range rrs {
+			sent = sent || rr.Header().Name == owner
+		}
+		out := logged.String()
+		if strings.Contains(out, "Error from transfer.Out") {
+			t.Errorf("%d bytes: the sender wrote a message that does not fit: %s", size, out)
+		}
+		if size == limit && (err != nil || !sent) {
+			t.Errorf("%d bytes, which fit, were not transferred: %v\n%s", size, err, out)
+		}
+		if size > limit && (sent || !strings.Contains(out, "oversize RRset")) {
+			t.Errorf("%d bytes: sent=%v, want the sender's refusal\n%s", size, sent, out)
+		}
+	}
+}

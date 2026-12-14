@@ -31,11 +31,11 @@ type silentPair struct {
 	serial uint32
 }
 
-func newSilentPair(t *testing.T, zone string, budget int) *silentPair {
+func newSilentPair(t *testing.T, zone string, limits xfr.IxfrLimits) *silentPair {
 	t.Helper()
 	r := &silentPair{pair: newPair(t, zone, "", func(c *xfr.ZoneConfig) {
 		c.Notify = nil
-		c.IxfrChainMaxBytes = budget
+		c.IxfrLimits = limits
 	}), lines: baseZone(zone)}
 	r.serial = r.publish(r.lines)
 	r.start()
@@ -79,10 +79,10 @@ func (r *silentPair) catchUp(kind string, steps int) {
 
 // A secondary behind by less than the history gets the steps; one further behind
 // gets the whole zone, and deltas again after that.
-func TestHistorySmallBudget(t *testing.T) {
-	r := newSilentPair(t, "hist.test.", 2000)
+func TestHistoryRecordLimit(t *testing.T) {
+	r := newSilentPair(t, "hist.test.", xfr.IxfrLimits{Records: 20})
 
-	t.Log("two versions behind, inside 2000 bytes of history")
+	t.Log("two versions behind, inside 20 records of history")
 	r.addNames(2, 1)
 	r.catchUp("delta", 2)
 
@@ -108,21 +108,27 @@ func TestHistorySmallBudget(t *testing.T) {
 	r.catchUp("delta", 1)
 }
 
-// The history is also capped at 512 versions, whatever their size.
-func TestHistoryLinkCap(t *testing.T) {
-	r := newSilentPair(t, "cap.test.", 0)
+// The history is also limited in versions, whatever their size, and the limit can
+// be changed while the zone is served.
+func TestHistoryDeltaLimit(t *testing.T) {
+	r := newSilentPair(t, "cap.test.", xfr.IxfrLimits{})
 
-	t.Log("512 versions behind: the whole cap")
-	r.addNames(512, 1)
-	r.catchUp("delta", 512)
+	t.Log("50 versions behind: the whole default")
+	r.addNames(50, 1)
+	r.catchUp("delta", 50)
 
-	t.Log("513 versions behind: one past it")
-	r.addNames(513, 1)
+	t.Log("51 versions behind: one past it")
+	r.addNames(51, 1)
 	r.catchUp("full", 0)
+
+	t.Log("120 versions behind, with room for 200")
+	r.zone.SetIxfrLimits(xfr.IxfrLimits{Deltas: 200})
+	r.addNames(120, 1)
+	r.catchUp("delta", 120)
 }
 
-func TestHistoryNegativeBudget(t *testing.T) {
-	r := newSilentPair(t, "nohist.test.", -1)
+func TestHistoryNegativeLimit(t *testing.T) {
+	r := newSilentPair(t, "nohist.test.", xfr.IxfrLimits{Records: -1})
 	for range 3 {
 		r.addNames(1, 1)
 		r.catchUp("full", 0)

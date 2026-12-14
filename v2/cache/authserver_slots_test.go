@@ -523,3 +523,48 @@ func TestAuthServerSlotsNeverHandOutAnEvictedInstance(t *testing.T) {
 		t.Error("the instance handed out is not the one the registry holds")
 	}
 }
+
+// A DoH answer over HTTP/3 is counted as a DoH answer and as one over
+// HTTP/3 in one step: a reset never falls between the two, so no period
+// has more HTTP/3 answers than DoH answers. An evicted instance counts both
+// in the evicted total.
+func TestUsedOverH3CountsBothAtOnce(t *testing.T) {
+	as := NewAuthServer("ns.h3.example.")
+	const n = 20000
+	done := make(chan struct{})
+	var periods []TransportStats
+	go func() {
+		defer close(done)
+		for i := 0; i < n/10; i++ {
+			periods = append(periods, as.TakeTransportStats())
+		}
+	}()
+	for i := 0; i < n; i++ {
+		as.IncrementUsedOverH3(ClassNone)
+	}
+	<-done
+	periods = append(periods, as.TakeTransportStats())
+	var doh, h3 uint64
+	for i, p := range periods {
+		if p.H3Used() > p.Used[core.TransportDoH] {
+			t.Fatalf("period %d: %d HTTP/3 answers and %d DoH answers", i, p.H3Used(), p.Used[core.TransportDoH])
+		}
+		doh += p.Used[core.TransportDoH]
+		h3 += p.H3Used()
+	}
+	if doh != n || h3 != n {
+		t.Errorf("counted %d DoH and %d HTTP/3 answers, want %d of each", doh, h3, n)
+	}
+
+	rc := newSlotsTestCache(1)
+	old := rc.GetOrCreateAuthServer("old.example.")
+	rc.GetOrCreateAuthServer("new.example.")
+	if rc.AuthServerMap.Has("old.example.") {
+		t.Fatal("the least recently used instance was not evicted")
+	}
+	old.IncrementUsedOverH3(ClassStrict)
+	_, _, ev := rc.AuthServerStats(false)
+	if ev.Used[core.TransportDoH] != 1 || ev.H3UsedByClass[ClassStrict] != 1 {
+		t.Errorf("evicted total %+v / %v, want the DoH answer and its HTTP/3", ev.Used, ev.H3UsedByClass)
+	}
+}

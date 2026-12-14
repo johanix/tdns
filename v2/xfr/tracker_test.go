@@ -234,6 +234,70 @@ func TestNotifyStatusStates(t *testing.T) {
 	}
 }
 
+// A send cut off by the end of a Notifier run is due again, whatever the try
+// before it found.
+func TestNotifyReleasedAfterASetupFailureIsRetrying(t *testing.T) {
+	tr := NewNotifyTracker()
+	zd := &fakeZone{ZoneName: "a.example."}
+	key := soaKey("a.example.", "192.0.2.1:53")
+	tr.begin(key, zd, true)
+	tr.done(key, NotifyAttempt{SetupErr: errors.New("no such key")}, 5, time.Second, time.Now())
+	tr.begin(key, zd, true)
+	tr.release()
+	if s := tr.Status("a.example.")[0]; s.State != "retrying" || s.NextAttempt.IsZero() {
+		t.Errorf("state %q, next %v", s.State, s.NextAttempt)
+	}
+}
+
+// Requests are held per zone, also when the caller names it only by ZoneData.
+func TestNotifyMarkKeepsZonesApart(t *testing.T) {
+	tr := NewNotifyTracker()
+	zones := []string{"a.example.", "b.example."}
+	for _, zone := range zones {
+		tr.Mark(NotifyRequest{ZoneData: &fakeZone{ZoneName: zone}, RRtype: dns.TypeSOA, Downstream: true})
+	}
+	for _, zone := range zones {
+		if !tr.TracksDownstreams(zone) {
+			t.Errorf("the request for %s is gone", zone)
+		}
+	}
+}
+
+// heldZone holds a send up where it reads the zone's notify sources.
+type heldZone struct {
+	fakeZone
+	entered, release chan struct{}
+}
+
+func (z *heldZone) NotifySources() ([]string, string) {
+	z.entered <- struct{}{}
+	<-z.release
+	return nil, ""
+}
+
+// What a run hands back to the tracker is no longer being sent: the next run
+// would send it beside the old worker.
+func TestRunNotifierWaitsForItsSends(t *testing.T) {
+	zd := &heldZone{fakeZone: fakeZone{ZoneName: "a.example."}, entered: make(chan struct{}, 4), release: make(chan struct{})}
+	addr, _ := startCountingSink(t, "udp", 0, dns.RcodeSuccess)
+	q := make(chan NotifyRequest)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = RunNotifier(context.Background(), NotifierConfig{Security: &Keys{}}, q)
+	}()
+	q <- NotifyRequest{ZoneName: zd.ZoneName, ZoneData: zd, RRtype: dns.TypeSOA, Targets: []string{addr}}
+	<-zd.entered
+	close(q)
+	select {
+	case <-done:
+		t.Error("returned with a send under way")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(zd.release)
+	<-done
+}
+
 // A burst waits as queued jobs, not goroutines: no more than notifyMaxInFlight
 // sends run at once, and a job a caller waits on goes ahead of the rest.
 func TestNotifyDispatchIsBounded(t *testing.T) {
@@ -322,11 +386,35 @@ func TestNotifyQueuedJobForARetiredTargetIsDropped(t *testing.T) {
 	tr.begin(key, zd, true)
 	tr.retire("a.example.", dns.TypeSOA, nil)
 	n := &notifier{ctx: context.Background(), sec: &Keys{}, tracker: tr, results: make(chan notifyResult, 1)}
-	if !n.dropStale(notifyJob{zd: zd, rrtype: dns.TypeSOA, target: key.target}) {
+	if !n.dropStale(&notifyJob{zd: zd, rrtype: dns.TypeSOA, target: key.target}) {
 		t.Fatal("a queued job for a retired target was not dropped")
 	}
 	if len(tr.Status("a.example.")) != 0 {
 		t.Error("the retired target's state was kept")
+	}
+}
+
+// A zone removed while its job waited, and another added under its name before
+// the job's turn: what is sent is the added zone's NOTIFY, never the removed's.
+func TestNotifyQueuedJobOfARemovedZoneGoesOutForTheAddedOne(t *testing.T) {
+	tr := NewNotifyTracker()
+	old := &fakeZone{ZoneName: "a.example."}
+	added := &fakeZone{ZoneName: "a.example."}
+	key := soaKey("a.example.", "192.0.2.2:53")
+	if !tr.begin(key, old, true) {
+		t.Fatal("setup: no job for the first zone")
+	}
+	job := notifyJob{zd: old, rrtype: dns.TypeSOA, target: key.target}
+	tr.forget(old)
+	if tr.begin(key, added, true) {
+		t.Fatal("setup: the queued job should stand for the added zone's send")
+	}
+	n := &notifier{ctx: context.Background(), sec: &Keys{}, tracker: tr, results: make(chan notifyResult, 1)}
+	if n.dropStale(&job) {
+		t.Fatal("the added zone's NOTIFY was dropped with the removed zone's job")
+	}
+	if job.zd != added {
+		t.Error("the job still sends the removed zone's NOTIFY")
 	}
 }
 
@@ -404,7 +492,7 @@ func TestNotifyForgetDropsOnlyThatZonesState(t *testing.T) {
 	if due := tracker.due(now.Add(time.Hour)); len(due) != 0 {
 		t.Errorf("still to be resent: %v", due)
 	}
-	if !tracker.dropIfRetired(soaKey("example.", "192.0.2.2:53")) {
+	if _, dropped := tracker.dropIfRetired(soaKey("example.", "192.0.2.2:53")); !dropped {
 		t.Error("the send on the wire was not retired")
 	}
 	if got := tracker.Status("example."); len(got) != 1 || got[0].Target != "192.0.2.3:53" {
@@ -461,6 +549,89 @@ func TestNotifyForgetWaitsForADispatchUnderWay(t *testing.T) {
 			t.Errorf("NOTIFY state left after forget: %+v", s)
 		}
 	}
+}
+
+// uncomparableZone is a NotifyZone that == panics on: a value holding a slice.
+type uncomparableZone struct {
+	*fakeZone
+	_ []byte
+}
+
+// Such a zone would panic in the tracker, so it is not taken into it.
+func TestNotifyUncomparableZoneIsNotTracked(t *testing.T) {
+	n := &notifier{ctx: context.Background(), sec: &Keys{}, tracker: NewNotifyTracker(), results: make(chan notifyResult, 1)}
+	z := uncomparableZone{fakeZone: &fakeZone{ZoneName: "example."}}
+	n.handle(NotifyRequest{ZoneName: z.ZoneName, ZoneData: z, RRtype: dns.TypeSOA, Targets: []string{"192.0.2.1:53"}}, true)
+	n.tracker.prune(func(string) (NotifyZone, bool) { return z, true })
+	if s := n.tracker.Status(z.ZoneName); len(s) != 0 || n.running != 0 {
+		t.Errorf("tracked a zone that cannot be compared: %+v, %d on the wire", s, n.running)
+	}
+}
+
+// What a run held when it ended is due again: the newer version that was
+// waiting for it too, but not a target retired meanwhile.
+func TestNotifyReleaseHandsBackWhatTheRunHeld(t *testing.T) {
+	tr := NewNotifyTracker()
+	zd := &fakeZone{ZoneName: "a.example."}
+	cut := soaKey(zd.ZoneName, "192.0.2.1:53")
+	superseded := soaKey(zd.ZoneName, "192.0.2.2:53")
+	removed := soaKey(zd.ZoneName, "192.0.2.3:53")
+	for _, key := range []notifyKey{cut, superseded, removed} {
+		tr.begin(key, zd, true)
+	}
+	tr.begin(superseded, zd, true)
+	tr.retire(zd.ZoneName, dns.TypeSOA, []string{cut.target, superseded.target})
+
+	tr.release()
+
+	got := tr.due(time.Now())
+	if len(got) != 2 {
+		t.Fatalf("due after release = %v, want the two targets still downstream", got)
+	}
+	for _, job := range got {
+		if n := tr.targets[job.key].attempts; n != 1 {
+			t.Errorf("%s: attempt %d, want 1: the cut-off send is not a try", job.key.target, n)
+		}
+	}
+	if _, ok := tr.targets[removed]; ok {
+		t.Error("a retired target outlived the run")
+	}
+}
+
+// A tracker outlives a run of the Notifier: what was on the wire when one ended
+// is sent by the next, without waiting for a new version.
+func TestNotifyNextRunSendsWhatTheLastOneHeld(t *testing.T) {
+	addr, seen := startCountingSink(t, "udp", 1, dns.RcodeSuccess)
+	tracker := NewNotifyTracker()
+	z := &fakeZone{ZoneName: "example.", downstreams: []string{addr}}
+	run := func() (stop func()) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = RunNotifier(ctx, NotifierConfig{Tracker: tracker, Security: &Keys{}}, nil)
+		}()
+		return func() { cancel(); <-done }
+	}
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(3 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("timed out waiting until %s: %+v", what, tracker.Status(z.ZoneName))
+			}
+		}
+	}
+
+	stop := run()
+	tracker.Mark(NotifyRequest{ZoneName: z.ZoneName, ZoneData: z, RRtype: dns.TypeSOA, Targets: []string{addr}, Downstream: true})
+	until("the sink has the first NOTIFY", func() bool { return seen.Load() == 1 })
+	stop()
+
+	defer run()()
+	until("the NOTIFY is answered", func() bool {
+		s := tracker.Status(z.ZoneName)
+		return len(s) == 1 && s[0].State == "ok"
+	})
 }
 
 type retryZone struct {

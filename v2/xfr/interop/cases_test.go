@@ -3,6 +3,7 @@ package interop
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -175,14 +176,23 @@ func TestLifecycle(t *testing.T) {
 		for _, s := range r.secondaries() {
 			logShows(t, s, 0, notifyLogged(s, zone, r.key))
 		}
-		for _, st := range r.zone.NotifyStatus() {
+		// A secondary can have the zone before its answer is recorded.
+		unacked := func(st xfr.NotifyTargetStatus) bool { return st.State != "ok" || st.LastSuccess.IsZero() }
+		var status []xfr.NotifyTargetStatus
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			status = r.zone.NotifyStatus()
+			if len(status) == 2 && !slices.ContainsFunc(status, unacked) || time.Now().After(end) {
+				break
+			}
+		}
+		for _, st := range status {
 			t.Logf("NOTIFY %+v", st)
-			if st.State != "ok" || st.LastSuccess.IsZero() {
+			if unacked(st) {
 				t.Errorf("NOTIFY to %s not acknowledged: %+v", st.Target, st)
 			}
 		}
-		if len(r.zone.NotifyStatus()) != 2 {
-			t.Errorf("NOTIFY status of %d targets, want 2", len(r.zone.NotifyStatus()))
+		if len(status) != 2 {
+			t.Errorf("NOTIFY status of %d targets, want 2", len(status))
 		}
 	})
 
@@ -232,6 +242,7 @@ func TestLifecycle(t *testing.T) {
 	})
 
 	step("large change past the history: 30000 names added", func(t *testing.T) {
+		r.zone.SetIxfrLimits(xfr.IxfrLimits{Records: 30000})
 		change(t, with(lines, hosts(zone, "huge", 30000)...), "full")
 	})
 

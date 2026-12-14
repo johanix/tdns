@@ -3,6 +3,7 @@ package xfr
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -135,6 +136,25 @@ func TestDeltaStepsRefusesAnAmbiguousStart(t *testing.T) {
 	}
 }
 
+// Trimming the history must not make a serial that was used before look as if
+// it had been used once.
+func TestTrimmedHistoryDoesNotServeAReusedSerial(t *testing.T) {
+	serials := []uint32{0, 1610612736, 3221225472, 0, 1}
+	soa := func(serial uint32) *dns.SOA { return testRRs(t, testSOA(serial))[0].(*dns.SOA) }
+	var chain []Ixfr
+	for i := 1; i < len(serials); i++ {
+		chain = appendDelta(testZone, chain, Ixfr{FromSerial: serials[i-1], ToSerial: serials[i],
+			FromSOA: soa(serials[i-1]), ToSOA: soa(serials[i])}, IxfrLimits{Records: 100, Deltas: 3})
+	}
+	snap := &Snapshot{Serial: 1, IxfrChain: chain}
+	if steps, ok := DeltaSteps(snap, 0); ok {
+		t.Errorf("serial 0, whose first version is no longer kept, got %d steps", len(steps))
+	}
+	if steps, ok := DeltaSteps(snap, 1610612736); !ok || len(steps) != 3 {
+		t.Errorf("a serial used once: %d steps, %v; want 3", len(steps), ok)
+	}
+}
+
 // tcpUpstream serves h over TCP, as a primary.
 func tcpUpstream(t *testing.T, h dns.HandlerFunc) PeerConf {
 	t.Helper()
@@ -164,6 +184,59 @@ func ixfrAnswer(t *testing.T, serial uint32, msgs ...[]dns.RR) (IxfrOutcome, []d
 	return (&Zone{ZoneName: testZone}).IxfrIn(context.Background(), up, serial, Inbound{})
 }
 
+// The library ends an AXFR at any SOA: a stream that does not close with the SOA
+// it opened with is not the zone.
+func TestAxfrInChecksTheClosingSOA(t *testing.T) {
+	axfr := func(msgs ...[]dns.RR) error {
+		up := tcpUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			for _, rrs := range msgs {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				m.Answer = rrs
+				_ = w.WriteMsg(m)
+			}
+		})
+		_, err := (&Zone{ZoneName: testZone}).AxfrIn(context.Background(), up, Inbound{})
+		return err
+	}
+	const ns = "example. 60 IN NS ns.example."
+	opening := testRRs(t, testSOA(10), ns)
+	for _, msgs := range [][][]dns.RR{
+		{testRRs(t, testSOA(10), ns, testSOA(10))},
+		{opening, testRRs(t, testSOA(10))},
+	} {
+		if err := axfr(msgs...); err != nil {
+			t.Errorf("a whole zone in %d messages: %v", len(msgs), err)
+		}
+	}
+	for _, msgs := range [][][]dns.RR{
+		{testRRs(t, testSOA(10), ns, testSOA(11))},
+		{opening, testRRs(t, testSOA(11))},
+	} {
+		if err := axfr(msgs...); err == nil || !strings.Contains(err.Error(), "closing SOA") {
+			t.Errorf("another serial at the end, in %d messages: %v", len(msgs), err)
+		}
+	}
+	other := strings.Replace(testSOA(10), "host.example.", "other.example.", 1)
+	if err := axfr(testRRs(t, testSOA(10), ns, other)); err == nil || !strings.Contains(err.Error(), "closing SOA") {
+		t.Errorf("the same serial with other data at the end: %v", err)
+	}
+}
+
+// The SOA that closes an IXFR reply, a whole zone or differences, is the one
+// that opened it.
+func TestIxfrInChecksTheClosingSOA(t *testing.T) {
+	const ns = "example. 60 IN NS ns.example."
+	other := strings.Replace(testSOA(10), "host.example.", "other.example.", 1)
+	if outcome, _, err := ixfrAnswer(t, 9, testRRs(t, testSOA(10), ns, other)); err == nil || !strings.Contains(err.Error(), "closing SOA") {
+		t.Errorf("a whole zone with other data at the end: %s, %v", outcome, err)
+	}
+	stream := testRRs(t, testSOA(10), testSOA(9), testSOA(10), other)
+	if _, err := ApplyIxfr(testZone, testSnapshot(t, 9, ns), stream, 9); err == nil {
+		t.Error("differences with other data in the closing SOA were applied")
+	}
+}
+
 // Across a serial wrap the library stops after the first message: an opening SOA
 // alone is not "up to date" when its serial is newer.
 func TestIxfrInASingleNewerSOAIsNotUpToDate(t *testing.T) {
@@ -183,10 +256,80 @@ func TestIxfrInATruncatedFullZoneIsRefused(t *testing.T) {
 	soa := testRRs(t, testSOA(0))[0]
 	first := []dns.RR{soa, testRRs(t, "example. 60 IN NS ns.example.")[0]}
 	rest := []dns.RR{testRRs(t, "www.example. 60 IN A 192.0.2.1")[0], soa}
-	if outcome, rrs, err := ixfrAnswer(t, 4294967295, first, rest); err == nil {
+	up := tcpUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Answer = first
+		_ = w.WriteMsg(m)
+		_ = w.Close() // the rest never comes
+	})
+	if outcome, rrs, err := (&Zone{ZoneName: testZone}).IxfrIn(context.Background(), up, 4294967295, Inbound{}); err == nil {
 		t.Errorf("a truncated transfer was taken: %s, %d RRs", outcome, len(rrs))
 	}
 	if outcome, _, err := ixfrAnswer(t, 4294967295, append(append([]dns.RR(nil), first...), rest...)); err != nil || outcome != IxfrFullZone {
 		t.Errorf("a whole zone in one message: %s, %v", outcome, err)
+	}
+}
+
+// With a list of changed names only those are compared; without one, all are.
+func TestComputeChangedDelta(t *testing.T) {
+	const (
+		ns   = "example. 60 IN NS ns.example."
+		kept = "kept.example. 60 IN A 192.0.2.1"
+		old  = "a.example. 60 IN A 192.0.2.2"
+		now  = "a.example. 60 IN A 192.0.2.3"
+		gone = "gone.example. 60 IN A 192.0.2.4"
+		born = "born.example. 60 IN A 192.0.2.5"
+	)
+	before := testSnapshot(t, 7, ns, kept, old, gone).Data
+	after := testSnapshot(t, 8, ns, kept, now, born).Data
+	count := func(changed map[string]bool) (int, int, int) {
+		removed, added, records, complete := ComputeChangedDelta(testZone, before, after, changed, -1)
+		if !complete {
+			t.Fatal("not complete without a limit")
+		}
+		return len(removed), len(added), records
+	}
+	check := func(what string, changed map[string]bool, removed, added, records int) {
+		t.Helper()
+		if r, a, n := count(changed); r != removed || a != added || n != records {
+			t.Errorf("%s: %d removed, %d added, %d records; want %d, %d, %d", what, r, a, n, removed, added, records)
+		}
+	}
+	check("no list", nil, 2, 2, 4)
+	check("the names that differ", map[string]bool{"a.example.": true, "gone.example.": true, "born.example.": true}, 2, 2, 4)
+	// A name listed for nothing, or in neither version, adds nothing; a name
+	// left off the list is not looked at.
+	check("one name of three, and two that do not differ",
+		map[string]bool{"gone.example.": true, "kept.example.": true, "nowhere.example.": true}, 1, 0, 1)
+	check("an empty list", map[string]bool{}, 0, 0, 0)
+
+	if _, _, _, complete := ComputeChangedDelta(testZone, before, after,
+		map[string]bool{"a.example.": true, "gone.example.": true, "born.example.": true}, 3); complete {
+		t.Error("4 records are within a limit of 3")
+	}
+}
+
+// The SOA is part of the version: changed under the same serial, the history that
+// ends in the old one cannot be served.
+func TestSOAChangeAtTheSameSerialDropsTheHistory(t *testing.T) {
+	const ns = "example. 60 IN NS ns.example."
+	old := testSnapshot(t, 8, ns)
+	chain := []Ixfr{{FromSerial: 7, ToSerial: 8}}
+	limits := IxfrLimits{Records: 100, Deltas: 3}
+	if got := NextChain(testZone, chain, old, 8, old.Data, nil, limits); len(got) != 1 {
+		t.Errorf("nothing changed: %d deltas, want the one", len(got))
+	}
+	soa := testRRs(t, testSOA(8))[0].(*dns.SOA)
+	soa.Retry = 900
+	data := SnapshotData(testData(t, append([]dns.RR{soa}, testRRs(t, ns)...)))
+	if got := NextChain(testZone, chain, old, 8, data, nil, limits); got != nil {
+		t.Errorf("another SOA at serial 8: %d deltas kept", len(got))
+	}
+}
+
+func TestSOAFromAnApexWithNoRecords(t *testing.T) {
+	if soa := SOAFromApex(7, &OwnerData{}); soa != nil {
+		t.Errorf("got %v", soa)
 	}
 }

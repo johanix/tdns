@@ -466,6 +466,8 @@ A zone is one entry in the top-level `zones:` list.
 | `multisigner` | string | names an entry in `multisigner:` |
 | `updatepolicy` | block | DNS UPDATE authorization |
 | `delegationbackend` | string | required if the zone accepts child updates |
+| `ixfr-chain-max-records` | int | IXFR history: records, default 100000; see below |
+| `ixfr-chain-max-deltas` | int | IXFR history: deltas, default 50; see below |
 
 Note the spellings: **`dnssecpolicy`**, **`delegationpolicy`** and
 **`multisigner`**, each one word. `dnssec_policy`, `dnssec-policy` and
@@ -485,6 +487,25 @@ The two policy references look alike and fail differently, deliberately:
 a template, and names the template rather than only the zones it poisoned. See
 [Delegation sync](special-features.md#1-automatic-delegation-synchronization) for what a
 delegation policy contains.
+
+### IXFR history
+
+A primary keeps the differences between its recent versions, so that a
+downstream that is a little behind gets an IXFR (RFC 1995) instead of the whole
+zone. Two settings of the zone bound what is kept:
+
+- `ixfr-chain-max-records` — the records removed or added, all deltas together.
+  A changed record counts twice: once removed, once added.
+- `ixfr-chain-max-deltas` — the deltas, one for each serial.
+
+**0 or unset takes the default; negative in either keeps no history.** The
+oldest deltas are dropped first. A single delta with more records than the limit
+leaves no history at all, and every downstream then gets a full transfer until it
+builds up again. A config reload changes the limits from the zone's next version
+on. A record held costs roughly 200 bytes of memory, per zone.
+
+A zone with many small changes reaches the delta limit long before the record
+limit: a zone published once a minute keeps 50 minutes of history by default.
 
 ### store
 
@@ -651,7 +672,7 @@ and it is what `wire-cache-max-bytes` bounds:
         wire-cache-max-bytes: 67108864   # 0/unset = 64 MiB, negative = off
 ```
 
-Same convention as `ixfr-chain-max-bytes`: **0 or unset takes the default,
+Same convention as `ixfr-chain-max-records`: **0 or unset takes the default,
 negative disables caching entirely.**
 
 The budget exists because the saving and the memory cost both scale with zone
@@ -1076,14 +1097,15 @@ authengine:
 | `listeners.ports.dot` | `853` | listen ports for DoT (numbers, not strings) |
 | `listeners.ports.doh` | `443` | listen ports for DoH |
 | `listeners.ports.doq` | `853` | listen ports for DoQ (only 853 is truly supported) |
-| `listeners.doh-path` | `/dns-query` | the one HTTP path the DoH listeners answer on, matched exactly; every other path gets 404. It starts with `/` and has no query, fragment, percent-encoding, or empty or dot segments; an invalid path stops the daemon at startup. tdns does not advertise the path (#674), so clients need the full URI template, e.g. `https://ns.example/dns-query{?dns}`. Changing it needs a restart |
+| `listeners.ports.doh-h3` | — | the DoH ports that also answer HTTP/3 on UDP at the same port number. Their HTTP/2 responses carry `Alt-Svc`, and the transport signal lists `h3` beside `h2` when the published `doh` port is among them. Each must be a `doh` port, and not one DoQ or Do53 uses. The signal follows this list, as it follows the rest of the configuration, not whether the UDP socket bound: a port that fails to bind is recorded as a port error and gets no `Alt-Svc`, and a client that fails HTTP/3 there falls back to HTTP/2. Changing it needs a restart, and the signal's `h3` changes with that restart, not with a reload. None by default |
+| `listeners.doh-path` | `/dns-query` | the one HTTP path the DoH listeners answer on, matched exactly; every other path gets 404. It starts with `/` and has no query, fragment, percent-encoding, or empty or dot segments; an invalid path stops the daemon at startup. The record of the transport signal that carries doh publishes it as its `dohpath` (with `{?dns}`); a client given only a host and no signal needs the full URI template, e.g. `https://ns.example/dns-query{?dns}`. Changing it needs a restart, and the published `dohpath` changes with that restart, not with a reload |
 | `listeners.udp-sockets` | `1` | how many UDP sockets to open per Do53 address, so the kernel can spread datagrams across that many readers. Only useful where the kernel load-balances (below); elsewhere it falls back to one socket and logs why |
 | `listeners.imr-debug-address` | — | loopback-only DNS window into the embedded resolver's cache; non-loopback is a hard error |
 | `authengine.outbound-soa-serial` | `keep` | `keep`, `unixtime` or `persist` |
 | `authengine.notify-retries` | `5` | how many times an unanswered NOTIFY is sent again (RFC 1996 §3.6). `0` sends once. Any reply ends the tries, REFUSED included. A zone's own `notify-retries` overrides it. Read at startup |
 | `authengine.notify-retry-interval` | `10s` | the wait before the first resend; each later one waits twice as long (10s, 20s, 40s, 80s, 160s). A zone's own `notify-retry-interval` overrides it |
 | `authengine.options` | — | server-wide options, below |
-| `authengine.client-stats.enabled` | `false` | per-client rows in the query counters (`tdns-cli auth stats client-transports`). The totals per transport (Do53 over UDP and TCP, DoT, DoQ, DoH) are counted either way. Queries only: NOTIFY and UPDATE are not counted; zone transfers are. For demonstrations, not production: the rows record client addresses. Read at startup |
+| `authengine.client-stats.enabled` | `false` | per-client rows in the query counters (`tdns-cli auth stats client-transports`). The totals per transport (Do53 over UDP and TCP, DoT, DoQ, DoH, with the DoH queries over HTTP/3 also counted apart) are counted either way. Queries only: NOTIFY and UPDATE are not counted; zone transfers are. For demonstrations, not production: the rows record client addresses. Read at startup |
 | `authengine.tuning.client-stats-slots` | `8` | how many rows: one each for the first that many client addresses seen, at most 64, never replaced until a `--reset`. Later clients count under "other clients". The same knob as `imrengine.tuning.client-stats-slots` (default 128 there) |
 
 `ports.do53` does not exist. Do53 always listens on the ports embedded in
@@ -1182,6 +1204,7 @@ service:
 | `signal` | — | comma-separated `transport:weight` pairs, from `udp`, `tcp`, `dot`, `doq` and `doh`, weights 0 to 100. An absent `udp` or `tcp` is 100 and an absent encrypted transport 0. `do53:N` is accepted as the shorthand for `udp:N` and `tcp:N`, and an explicit `udp` or `tcp` wins over it |
 | `ports` | — | the port published for a transport that is not on its standard port (53 for `udp` and `tcp`, 853 for `dot` and `doq`, 443 for `doh`). Only with `type: svcb` |
 | `targets` | — | the host that serves a transport, when it is not the nameserver itself: `udp`, `tcp`, `dot` and `doq`. Only with `type: svcb` |
+| `authoritative-arpa` | `true` | answer `_dns.authoritative.arpa SVCB` with the signal, for a client that knows the server only by its address. See *The signal for a client with only an address*, below. `false` answers those names as before |
 
 `udp` is cleartext DNS over UDP, retried over TCP after truncation; `tcp` is
 cleartext DNS over TCP. The `tcp` weight caps only the TCP a resolver would
@@ -1382,6 +1405,31 @@ weight above 100 (resolvers read it as 100).
 the lossless `oots` codec (the dns fork's `v1.1.72-johanix.6`) drops them when
 it re-packs the record, which breaks its RRSIG. Publish them only where every
 tdns secondary, signer and resolver runs this version or later.
+
+**The signal for a client with only an address.** A client that knows the
+server only by its address has no name to ask `_dns.<name>` under. It can
+ask the server itself for `_dns.authoritative.arpa SVCB`, as RFC 9462 has a
+client ask a resolver for `_dns.resolver.arpa SVCB`. tdns-auth answers with
+its own signal:
+
+- the records it serves at `_dns.<identity>`, for the first name in
+  `service.identities` whose `_dns` owner is in a zone it serves, provisioned
+  or synthesized, with the owner changed and nothing else;
+- otherwise the records laid out from `service.transport`, as above, with
+  the DoH path and h3 the listeners started with.
+
+```
+_dns.authoritative.arpa. 10800 IN SVCB 1 . alpn="h2" port="8443" dohpath="/dns-query{?dns}" oots="doh:5"
+```
+
+`authoritative.arpa` is served locally, before any zone, also by a server
+that serves no zones: every other name and type under it gets NODATA. The
+answer is authoritative, has RA clear, and is never signed, not even when
+the query carries a KeyState option, so a client takes it as a hint. Without
+`type: svcb` the answer is NODATA. This is an experiment: no client
+verifies an endpoint found this way, and no special-use name is
+registered. `authoritative-arpa: false` turns it off, and those names are
+then answered as before.
 
 ## DNSSEC policies
 

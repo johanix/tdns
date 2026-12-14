@@ -25,12 +25,30 @@ import (
 // implementation for a program that holds its own secrets.
 type Security interface {
 	// ClientTLSConfigForPeer returns the TLS settings for a connection to
-	// peer. nil means plain TCP or UDP.
+	// peer. nil means plain TCP or UDP, and is an error for a DoT peer.
 	ClientTLSConfigForPeer(peer PeerConf) (*tls.Config, error)
 	// TsigForPeer returns what signs a message under keyName and the key's
 	// algorithm. A nil provider with no error means: send unsigned (NOKEY or
 	// ""). A name it has no key for is an error.
 	TsigForPeer(keyName string) (dns.TsigProvider, string, error)
+}
+
+// clientTLS is sec's TLS settings for a connection to peer, nil for plain DNS.
+// A DoT peer without any is an error, never a reason to use plaintext.
+func clientTLS(sec Security, peer PeerConf) (*tls.Config, error) {
+	cfg, err := sec.ClientTLSConfigForPeer(peer)
+	if err == nil && cfg == nil && PeerUsesDoT(peer) {
+		err = fmt.Errorf("peer %s: transport dot, and no TLS settings for it", peer.Addr)
+	}
+	return cfg, err
+}
+
+// signedWith reports whether r carries a TSIG under the key and algorithm
+// named. The exchange has verified whatever TSIG a reply does carry, and accepts
+// one that carries none.
+func signedWith(r *dns.Msg, keyName, algorithm string) bool {
+	t := r.IsTsig()
+	return t != nil && core.EqualNames(t.Hdr.Name, dns.Fqdn(keyName)) && core.EqualNames(t.Algorithm, dns.Fqdn(algorithm))
 }
 
 // SignForPeer stamps msg with keyName's TSIG and returns the provider the

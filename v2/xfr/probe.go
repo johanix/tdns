@@ -37,6 +37,9 @@ type Probe struct {
 	// Unanswered reports whether a failed probe is one a second try can cure.
 	// nil means: a timeout over UDP.
 	Unanswered func(network string, err error, budgetSpent bool) bool
+	// Refuse, if set, passes over an upstream whose SOA it returns an error
+	// for, as one that answered without a usable SOA.
+	Refuse func(*dns.SOA) error
 	// Serials, for the log line of the serial check only.
 	IncomingSerial, CurrentSerial uint32
 }
@@ -99,7 +102,9 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 	// network I/O. Each upstream's TLS and TSIG material is resolved together,
 	// here, and the probes below use what this pass resolved: resolving it
 	// inside the probe loop would hand an upstream material from whatever the
-	// program holds when its turn comes, a probe or two of blocking later.
+	// program holds when its turn comes, a probe or two of blocking later. The
+	// exception is a TSIG key's algorithm, read again when a message is signed:
+	// the secret is read then in any case, and the two belong together.
 	//
 	// tdns.Config's implementation takes no lock here: see #1149.
 	type probePlan struct {
@@ -114,9 +119,8 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 
 	for _, up := range pr.Upstreams {
 		p := probePlan{up: up, upstream: up.Addr}
-		if _, _, err := net.SplitHostPort(p.upstream); err != nil {
-			// If error, assume no port was specified
-			p.upstream = net.JoinHostPort(p.upstream, DefaultPortForPeer(up))
+		if full := withDefaultPort(p.upstream, DefaultPortForPeer(up)); full != p.upstream {
+			p.upstream = full
 			lg.Debug("DoTransfer: no port specified for upstream, using transport default", "zone", pr.Zone, "upstream", p.upstream)
 		}
 		p.client = new(dns.Client)
@@ -128,7 +132,7 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 		p.client.Timeout = pr.Timeout
 		// XoT peer: probe the SOA over the same verified-TLS channel the
 		// transfer itself will use (same pin/dane/pkix gate).
-		if tlsCfg, terr := pr.Security.ClientTLSConfigForPeer(up); terr != nil {
+		if tlsCfg, terr := clientTLS(pr.Security, up); terr != nil {
 			p.err = &PeerConfigError{Err: terr}
 			plans = append(plans, p)
 			continue
@@ -185,6 +189,11 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 			m := new(dns.Msg)
 			m.SetQuestion(pr.Zone, dns.TypeSOA)
 			if p.keyName != "" {
+				// The provider reads the secret when it signs, so the algorithm
+				// is read now too. A key that is gone fails at the signing.
+				if _, algo, err := pr.Security.TsigForPeer(p.keyName); err == nil {
+					p.tsigAlgo = algo
+				}
 				StampTsigForPeer(m, p.keyName, p.tsigAlgo)
 			}
 			// A copy: binding the source changes the client, and a retry starts
@@ -216,6 +225,9 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 			// Read before cancelProbe, which ends the context whatever happened.
 			budgetSpent := errors.Is(probeCtx.Err(), context.DeadlineExceeded)
 			cancelProbe()
+			if err == nil && p.keyName != "" && r.Rcode == dns.RcodeSuccess && !signedWith(r, p.keyName, p.tsigAlgo) {
+				err = fmt.Errorf("the reply to a query signed with %s is not signed with it", p.keyName)
+			}
 			// Once per upstream, not once per attempt: it is the list of who was
 			// asked, in the error an operator reads.
 			if pass == 0 {
@@ -251,6 +263,13 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 					continue
 				}
 				if soa, ok := r.Answer[0].(*dns.SOA); ok && core.EqualNames(soa.Hdr.Name, dns.Fqdn(pr.Zone)) {
+					if pr.Refuse != nil {
+						if err := pr.Refuse(soa); err != nil {
+							lg.Info("DoTransfer: SOA refused, trying next upstream", "zone", pr.Zone, "upstream", upstream, "err", err)
+							res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: err})
+							continue
+						}
+					}
 					lg.Info("DoTransfer: serial check", "zone", pr.Zone, "upstream", upstream, "notify_serial", soa.Serial, "incoming_serial", pr.IncomingSerial, "current_serial", pr.CurrentSerial)
 					res.SOA, res.Peer = soa, up
 					res.Peer.Addr = upstream // with the port: what answered, and can be dialled
@@ -450,7 +469,7 @@ func BindClientSrc(ctx context.Context, c *dns.Client, upstream string, srcs []s
 
 	switch transport := c.Net; {
 	case strings.HasSuffix(transport, "-tls"):
-		c.Net = strings.TrimSuffix(transport, "-tls") + fam + "-tls"
+		c.Net = "tcp" + fam + "-tls" // XoT, however much of that c.Net already says
 		d.LocalAddr = &net.TCPAddr{IP: src}
 	case strings.HasPrefix(transport, "tcp"):
 		c.Net = "tcp" + fam
@@ -463,23 +482,25 @@ func BindClientSrc(ctx context.Context, c *dns.Client, upstream string, srcs []s
 	return src
 }
 
-// DialTransferConn dials upstream with the source address bound, returning a
-// *dns.Conn ready to hand to dns.Transfer. tlsCfg non-nil selects XoT.
+// DialTransferConn dials upstream under parent and returns a *dns.Conn ready to
+// hand to dns.Transfer, whose own dial takes no context. It sends from the first
+// of srcs that matches the upstream's family, and bound says whether one did.
+// tlsCfg non-nil selects XoT.
 //
-// The network is pinned to the source's family. Dialling "tcp" with a v4
-// LocalAddr and letting the resolver hand back a v6 destination (or the
-// reverse) is a guaranteed failure, and for a dual-stack hostname upstream that
-// is not a hypothetical. The hostname is still what gets dialled, so SNI and
-// certificate verification on the XoT path are unchanged.
-func DialTransferConn(parent context.Context, upstream string, tlsCfg *tls.Config, srcs []string, timeout time.Duration) (*dns.Conn, error) {
+// With a source, the network is pinned to the source's family. Dialling "tcp"
+// with a v4 LocalAddr and letting the resolver hand back a v6 destination (or
+// the reverse) is a guaranteed failure, and for a dual-stack hostname upstream
+// that is not a hypothetical. The hostname is still what gets dialled, so SNI
+// and certificate verification on the XoT path are unchanged.
+func DialTransferConn(parent context.Context, upstream string, tlsCfg *tls.Config, srcs []string, timeout time.Duration) (conn *dns.Conn, bound bool, err error) {
 	if timeout == 0 {
 		timeout = 2 * time.Second
 	}
 	if parent == nil {
 		parent = context.Background()
 	}
-	// Derive from the caller's context, so a shutdown landing in a bound-source
-	// dial returns immediately instead of waiting out the full dial timeout.
+	// Derive from the caller's context, so a shutdown landing in the dial
+	// returns immediately instead of waiting out the full dial timeout.
 	//
 	// The ctx has to reach the CONNECT, not just the lookup: for an IP-literal
 	// upstream -- the common case -- PickTransferSrc does no resolution at all,
@@ -489,23 +510,32 @@ func DialTransferConn(parent context.Context, upstream string, tlsCfg *tls.Confi
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
+	d := &net.Dialer{Timeout: timeout}
 	src, network := PickTransferSrc(ctx, nil, upstream, srcs)
 	if src == nil {
-		return nil, nil // no matching family; caller leaves Conn nil and In() dials
+		network = "tcp" // no source, or none of the upstream's family
+	} else {
+		d.LocalAddr = &net.TCPAddr{IP: src}
 	}
-	d := &net.Dialer{Timeout: timeout, LocalAddr: &net.TCPAddr{IP: src}}
 
+	var c net.Conn
 	if tlsCfg != nil {
 		td := &tls.Dialer{NetDialer: d, Config: tlsCfg}
-		c, err := td.DialContext(ctx, network, upstream)
-		if err != nil {
-			return nil, err
-		}
-		return &dns.Conn{Conn: c}, nil
+		c, err = td.DialContext(ctx, network, upstream)
+	} else {
+		c, err = d.DialContext(ctx, network, upstream)
 	}
-	c, err := d.DialContext(ctx, network, upstream)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &dns.Conn{Conn: c}, nil
+	return &dns.Conn{Conn: c}, src != nil, nil
+}
+
+// withDefaultPort is addr, with port added when it names none. An IPv6 address
+// without a port may be written in brackets.
+func withDefaultPort(addr, port string) string {
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+	return net.JoinHostPort(strings.Trim(addr, "[]"), port)
 }

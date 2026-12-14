@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,29 @@ func TestTransferStreamClosesWhatItCannotWriteTo(t *testing.T) {
 	}
 }
 
+// The dial of a transfer is under the caller's context, with a source address to
+// bind or without one: the library's own dial would connect whatever ctx says.
+func TestTransferStreamDialsUnderTheContext(t *testing.T) {
+	for what, sources := range map[string][]string{"no source": nil, "a source": {"127.0.0.1"}} {
+		t.Run(what, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			msg := new(dns.Msg)
+			msg.SetAxfr(testZone)
+			_, _, err = (&Zone{ZoneName: testZone}).OpenTransferStream(ctx,
+				PeerConf{Addr: l.Addr().String(), Key: NOKEY}, msg, Inbound{Sources: sources})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("with a cancelled context: %v", err)
+			}
+		})
+	}
+}
+
 // client is a ResponseWriter whose writes fail with err.
 type client struct{ err error }
 
@@ -70,6 +94,32 @@ func (client) Close() error                { return nil }
 func (client) TsigStatus() error           { return nil }
 func (client) TsigTimersOnly(bool)         {}
 func (client) Hijack()                     {}
+
+// recorder packs and keeps what is written to it.
+type recorder struct {
+	client
+	sent [][]dns.RR
+}
+
+func (r *recorder) WriteMsg(m *dns.Msg) error {
+	if _, err := m.Pack(); err != nil {
+		return err
+	}
+	r.sent = append(r.sent, slices.Clone(m.Answer))
+	return nil
+}
+
+// withTXT is the records of the message that carried a TXT record.
+func (r *recorder) withTXT() []dns.RR {
+	for _, records := range r.sent {
+		for _, rr := range records {
+			if rr.Header().Rrtype == dns.TypeTXT {
+				return records
+			}
+		}
+	}
+	return nil
+}
 
 func sendZone(t *testing.T, w dns.ResponseWriter, snap *Snapshot) (int, error) {
 	t.Helper()
@@ -103,8 +153,9 @@ func TestSendZoneReportsAnOversizeRRset(t *testing.T) {
 // record can look four times its size. It is measured before it is refused.
 func TestSendZoneSendsRRsetThatOnlyLooksTooLarge(t *testing.T) {
 	record := "big.example. 60 IN TXT" + strings.Repeat(` "`+strings.Repeat(`\000`, 250)+`"`, 64)
-	sent, err := sendZone(t, client{}, testSnapshot(t, 1, record))
-	if sent == 0 || err != nil {
+	w := &recorder{}
+	sent, err := sendZone(t, w, testSnapshot(t, 1, record))
+	if err != nil || w.withTXT() == nil {
 		t.Errorf("a record of 16 kB: sent %d, %v", sent, err)
 	}
 }
@@ -113,8 +164,9 @@ func TestSendZoneSendsRRsetThatOnlyLooksTooLarge(t *testing.T) {
 // one set may be: a set between the two goes in a message of its own.
 func TestSendZoneSendsRRsetAboveTheFillLevel(t *testing.T) {
 	record := "big.example. 60 IN TXT" + strings.Repeat(` "`+strings.Repeat("x", 250)+`"`, 259)
-	sent, err := sendZone(t, client{}, testSnapshot(t, 1, record))
-	if sent == 0 || err != nil {
-		t.Errorf("a record of 65 kB: sent %d, %v", sent, err)
+	w := &recorder{}
+	sent, err := sendZone(t, w, testSnapshot(t, 1, record))
+	if in := w.withTXT(); err != nil || len(in) != 1 {
+		t.Errorf("a record of 65 kB: sent %d, in a message of %d, %v", sent, len(in), err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -132,6 +133,7 @@ func SendZone(w dns.ResponseWriter, r *dns.Msg, out Outbound) (sent int, err err
 		zone:          out.ZoneName,
 		logger:        out.Logger,
 		verbose:       out.Verbose,
+		overhead:      MessageOverhead(r),
 	}
 
 	defer func() {
@@ -210,6 +212,7 @@ type batchState struct {
 	logger        *log.Logger
 	verbose       bool
 	err           error // why the emission stopped, when the records are why
+	overhead      int   // what each message takes besides header and records
 }
 
 func (bs *batchState) sendEnvelope(rrs []dns.RR) bool {
@@ -227,8 +230,8 @@ func (bs *batchState) flushBatch() bool {
 	}
 	*bs.totalSent += *bs.count
 	if bs.verbose {
-		bs.logger.Printf("XfrOut: Zone %s: Sending batch #%d: %d RRs, %d bytes",
-			bs.zone, *bs.batchNum, *bs.count, dnsHeaderSize+*bs.estimatedSize)
+		bs.logger.Printf("XfrOut: Zone %s: Sending batch #%d: %d RRs, about %d bytes",
+			bs.zone, *bs.batchNum, *bs.count, DNSHeaderSize+*bs.estimatedSize)
 	}
 	if !bs.sendEnvelope(*bs.rrs) {
 		return false
@@ -240,15 +243,44 @@ func (bs *batchState) flushBatch() bool {
 	return true
 }
 
-// dnsHeaderSize is what a message takes before its first record.
-const dnsHeaderSize = 12
+// DNSHeaderSize is what a message takes before its first record.
+const DNSHeaderSize = 12
+
+// NameLen is what a name takes in a message that is not compressed, however it
+// is written: an escape such as \. or \105 is one byte there.
+func NameLen(name string) int {
+	if name == "." {
+		return 1
+	}
+	if strings.Contains(name, `\`) {
+		var buf [256]byte
+		if n, err := dns.PackDomainName(name, buf[:], 0, nil, false); err == nil {
+			return n
+		}
+	}
+	return len(name) + 1
+}
+
+// MessageOverhead is what each message of the transfer that answers r takes
+// besides its header and its records: the question and, for a signed request, a
+// TSIG the size of the request's.
+func MessageOverhead(r *dns.Msg) int {
+	size := 0
+	if len(r.Question) > 0 {
+		size = NameLen(r.Question[0].Name) + 4
+	}
+	if t := r.IsTsig(); t != nil {
+		size += dns.Len(t)
+	}
+	return size
+}
 
 // maybeFlushBatch sends the current batch if newRRSize more bytes would take
 // the message to SafeMessageSize. It goes by the running total of record
 // lengths: packing the batch to measure it, for every RRset, costs hundreds of
 // times what sending it does.
 func maybeFlushBatch(bs *batchState, newRRSize int) bool {
-	if len(*bs.rrs) == 0 || dnsHeaderSize+*bs.estimatedSize+newRRSize < SafeMessageSize {
+	if len(*bs.rrs) == 0 || DNSHeaderSize+*bs.estimatedSize+newRRSize < SafeMessageSize {
 		return true
 	}
 	return bs.flushBatch()
@@ -265,9 +297,9 @@ func appendRRset(bs *batchState, rrset core.RRset) bool {
 	// A set larger than SafeMessageSize goes in a message of its own; one
 	// larger than a message carries cannot go at all.
 	if newRRSize >= SafeMessageSize {
-		newRRSize = packedSize(rrset.RRs) + packedSize(rrset.RRSIGs)
+		newRRSize = PackedSize(rrset.RRs) + PackedSize(rrset.RRSIGs)
 	}
-	if newRRSize > dns.MaxMsgSize-dnsHeaderSize {
+	if newRRSize > dns.MaxMsgSize-DNSHeaderSize-bs.overhead {
 		owner, rrtype := oversizeRRsetOwner(append([]dns.RR(nil), rrset.RRs...))
 		if owner == "" && len(rrset.RRs) > 0 {
 			owner = rrset.RRs[0].Header().Name
@@ -296,10 +328,10 @@ func estimateRRSize(rr dns.RR) int {
 	return dns.Len(rr)
 }
 
-// packedSize is what rrs take in such a message, measured by packing each.
+// PackedSize is what rrs take in such a message, measured by packing each.
 // It is what decides that a set is too large: the estimate alone can refuse one
 // that fits.
-func packedSize(rrs []dns.RR) int {
+func PackedSize(rrs []dns.RR) int {
 	size := 0
 	for _, rr := range rrs {
 		buf := make([]byte, dns.Len(rr)+1)
@@ -358,7 +390,7 @@ func finishTransferWithTrailingSOA(bs *batchState, trailingSOA *dns.SOA) (int, e
 			finalSize = estimateEnvelopeSize(*bs.rrs)
 		}
 	}
-	if finalSize > dns.MaxMsgSize {
+	if finalSize > dns.MaxMsgSize-bs.overhead {
 		owner, rrtype := oversizeRRsetOwner(*bs.rrs)
 		bs.logger.Printf("ZoneTransferOut: %s: aborting transfer, oversize RRset owner=%s type=%s size=%d",
 			zone, owner, rrtype, finalSize)

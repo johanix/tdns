@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	core "github.com/johanix/tdns/v2/core"
 	edns0 "github.com/johanix/tdns/v2/edns0"
@@ -289,6 +290,11 @@ type ZoneData struct {
 	// docs/2026-08-28-secondary-serve-until-expire.md.
 	RefreshCount  int       // times initialLoadZone loaded the zone (0 or 1), reported over the API
 	LatestRefresh time.Time // when a usable SOA was last seen; what SOA EXPIRE is measured from
+	// confirmedBounds are the refresh bounds in force when LatestRefresh was
+	// set, by a usable SOA or for a copy restored at first bind, which the next
+	// probe is scheduled by; zero if it never was. See effectiveExpire and
+	// nextRefreshAfterSuccess.
+	confirmedBounds refreshBounds
 	// refreshRun counts the zone's failed and deferred refreshes in a row, for
 	// the one line each logs (refresh_failure.go).
 	refreshRun refreshRunState
@@ -518,6 +524,12 @@ type ZoneData struct {
 	// See recordPublishedSerialLocked. Guarded by mu.
 	serialRecordFailed      bool
 	serialRecordPrevWarning map[ErrorType]ZoneError
+	// wsBase is the snapshot the working set was copied from, and wsChanged the
+	// names staged since: a publish over that snapshot compares those names for
+	// IXFR and the journal, not the whole zone (changedNamesLocked). Weak, so
+	// that it does not keep a replaced snapshot alive.
+	wsBase    weak.Pointer[zoneSnapshot]
+	wsChanged map[string]bool
 	// wsFromReplacement marks a working set built from a replacement -- a
 	// transfer, or a reload of the zone's file -- that has not been published
 	// yet: its publish was refused (it could not be signed, or its chain could
@@ -567,22 +579,23 @@ type ZoneData struct {
 	// next restart is worse than not serving it -- and this is how the applier
 	// learns to report that rather than claim success.
 	wsPersistErr error
-	// ixfrChainMaxBytes bounds the retained IXFR delta history (estimated
-	// wire bytes). 0 => DefaultIxfrChainMaxBytes; negative => retention
-	// disabled (IXFR queries are answered with full transfers). From zone
-	// config ixfr-chain-max-bytes; written at parse time under zd.mu.
-	ixfrChainMaxBytes int
+	// ixfrLimits bounds the retained IXFR delta history, by records and by
+	// deltas. 0 => the default; negative => retention disabled (IXFR queries
+	// are answered with full transfers). From zone config
+	// ixfr-chain-max-records and ixfr-chain-max-deltas; written at parse time
+	// under zd.mu.
+	ixfrLimits xfr.IxfrLimits
 	// notifyRetries and notifyRetryInterval are the zone's own NOTIFY resend
 	// settings (#1007): nil and 0 inherit authengine's, then the defaults
 	// (notifier_tracker.go). From zone config notify-retries and
 	// notify-retry-interval; written at parse time under zd.mu, like
-	// ixfrChainMaxBytes above.
+	// ixfrLimits above.
 	notifyRetries       *int
 	notifyRetryInterval time.Duration
 	// zonemdAlgs and zonemdScheme are the resolved RFC 8976 parameters for
 	// this zone's published ZONEMD, from the zone config's `zonemd` block.
 	// Meaningful only when OptPublishZonemd is set. Written at parse time
-	// under zd.mu, like ixfrChainMaxBytes above.
+	// under zd.mu, like ixfrLimits above.
 	zonemdAlgs   []uint8
 	zonemdScheme uint8
 	// zonemdOnVerifyFailure is the resolved ZonemdConf.OnVerifyFailure,
@@ -592,7 +605,7 @@ type ZoneData struct {
 	// zonemdWireCacheMaxBytes bounds the canonical-wire cache the publish path
 	// keeps so it re-renders only what changed. 0/unset =>
 	// DefaultZonemdWireCacheBytes; negative => caching disabled. Same sentinel
-	// convention as ixfrChainMaxBytes above, deliberately.
+	// convention as ixfrLimits above, deliberately.
 	zonemdWireCacheMaxBytes int
 	// zonemdCache holds one rendered block per owner name, tagged with the
 	// *OwnerData it came from -- pointer identity is the validity check. Read
@@ -824,10 +837,13 @@ type ZoneConf struct {
 	// replay, the operator's bump and an urgent transaction commit publish
 	// regardless (docs/2026-09-17-publish-gate-and-transactions.md).
 	PublishCadence string `yaml:"publish-cadence" mapstructure:"publish-cadence"`
-	// IxfrChainMaxBytes bounds the retained outbound-IXFR delta history for
-	// this zone (estimated wire bytes). 0/unset => 1 MiB default; negative =>
-	// disable retention (IXFR clients always get a full transfer).
-	IxfrChainMaxBytes int `yaml:"ixfr-chain-max-bytes" mapstructure:"ixfr-chain-max-bytes"`
+	// IxfrChainMaxRecords and IxfrChainMaxDeltas bound the retained
+	// outbound-IXFR delta history for this zone: the records removed or added,
+	// and the deltas (one for each serial). 0/unset => the default (100000
+	// records, 50 deltas); negative in either => disable retention (IXFR
+	// clients always get a full transfer). Changed by a config reload.
+	IxfrChainMaxRecords int `yaml:"ixfr-chain-max-records" mapstructure:"ixfr-chain-max-records"`
+	IxfrChainMaxDeltas  int `yaml:"ixfr-chain-max-deltas" mapstructure:"ixfr-chain-max-deltas"`
 	// NotifyRetries is how many times an unanswered NOTIFY is sent again
 	// (#1007, RFC 1996 §3.6). Unset inherits authengine.notify-retries, then 5;
 	// 0 sends once.

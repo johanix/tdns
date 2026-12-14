@@ -343,17 +343,17 @@ func TestChooseEndpointAddr(t *testing.T) {
 	server.RecordEndpointAddrFailure("192.0.2.12", 853, core.TransportDoT, nil)
 
 	imr.Options[OptAllowLoopbackNameservers] = "false"
-	if got := imr.chooseEndpointAddr(server, nil, addrs, 853, core.TransportDoT); got != "192.0.2.11" {
+	if got := imr.chooseEndpointAddr(server, nil, addrs, 853, core.TransportDoT, false); got != "192.0.2.11" {
 		t.Errorf("chose %q, want 192.0.2.11", got)
 	}
 	imr.Options[OptAllowLoopbackNameservers] = "true"
-	if got := imr.chooseEndpointAddr(server, nil, addrs, 853, core.TransportDoT); got != "127.0.0.1" {
+	if got := imr.chooseEndpointAddr(server, nil, addrs, 853, core.TransportDoT, false); got != "127.0.0.1" {
 		t.Errorf("with loopback allowed chose %q, want 127.0.0.1", got)
 	}
-	if got := imr.chooseEndpointAddr(server, nil, []string{"192.0.2.12"}, 853, core.TransportDoT); got != "" {
+	if got := imr.chooseEndpointAddr(server, nil, []string{"192.0.2.12"}, 853, core.TransportDoT, false); got != "" {
 		t.Errorf("only a backed-off address: chose %q", got)
 	}
-	if got := imr.chooseEndpointAddr(server, nil, []string{"192.0.2.12"}, 1234, core.TransportDoT); got != "192.0.2.12" {
+	if got := imr.chooseEndpointAddr(server, nil, []string{"192.0.2.12"}, 1234, core.TransportDoT, false); got != "192.0.2.12" {
 		t.Errorf("another port is not backed off: chose %q", got)
 	}
 }
@@ -423,24 +423,15 @@ func TestEndpointAddrTrackerPrunes(t *testing.T) {
 	}
 }
 
-// A record with a target gives the ALPN order only the tokens it may carry:
-// do53 comes from a record with TargetName "." alone.
-func TestAlpnOrderTargetCarriesNoDo53(t *testing.T) {
+// In a record without oots only the RFC ALPNs name transports (D2 of the
+// reader's evaluation): do53 in alpn names nothing, at a target or at ".",
+// and dot at a target goes there.
+func TestAlpnDo53IsNoTransport(t *testing.T) {
 	targeted := ootsRecord{alpn: []string{"do53", "dot"}, target: dotTarget, priority: 1}
 	self := ootsRecord{alpn: []string{"do53"}, priority: 2}
-	if got := alpnOrder([]ootsRecord{targeted}); !reflect.DeepEqual(got, []string{"dot"}) {
-		t.Errorf("targeted record alone: %v, want [dot]", got)
-	}
-	if got := alpnOrder([]ootsRecord{targeted, self}); !reflect.DeepEqual(got, []string{"dot", "do53"}) {
-		t.Errorf("with a \".\" record: %v, want [dot do53]", got)
-	}
-
-	server := cache.NewAuthServer(pathNS)
-	_, ports, targets := combineOOTSEndpoints([]ootsRecord{targeted})
-	installAlpnSignal(server, alpnOrder([]ootsRecord{targeted}), ports, targets, cache.SignalViaLookup,
-		[]cache.SignalHop{{Owner: pathOwner, State: cache.ValidationStateSecure}}, notConfigured)
-	if w, ok := server.GetReceivedSignal().Weights[core.TransportDo53]; ok {
-		t.Errorf("the targeted record's do53 reached the signal, weight %d", w)
+	raw, _, targets := combineOOTSEndpoints([]ootsRecord{targeted, self})
+	if !reflect.DeepEqual(raw, map[string]uint8{"dot": 100}) || targets[core.TransportDoT] != dotTarget {
+		t.Errorf("weights %v targets %v, want dot:100 at %s alone", raw, targets, dotTarget)
 	}
 }
 
@@ -754,5 +745,27 @@ func TestEndpointFallsBackToPort53(t *testing.T) {
 	self.RecordEndpointAddrFailure("192.0.2.1", 5353, core.TransportDo53, nil)
 	if d, _ := imr.endpointFor(ctx, self, nil, "192.0.2.1", core.TransportDo53); d.port != 0 || d.keyPort != 0 {
 		t.Errorf("udp endpoint backed off: %+v, want port 53", d)
+	}
+}
+
+// For DoH offered over HTTP/3 alone, an address whose h3 is backed off is
+// left out before the addresses are ranked: its RTT from before h3 failed
+// does not put it ahead of a healthy address, to be dropped by tryServer
+// rather than the healthy one dialed. With h2 offered too it stays in: h2
+// carries the attempt there.
+func TestChooseEndpointAddrH3Only(t *testing.T) {
+	imr := newTestImr(t)
+	target := cache.NewAuthServer(pathNS)
+	a, b := "192.0.2.21", "192.0.2.22"
+	target.RecordEndpointAddrRTT(a, 8443, core.TransportDoH, time.Millisecond)
+	target.RecordEndpointAddrFailure(a, 8443, core.TransportDoH3, nil)
+	if got := imr.chooseEndpointAddr(target, nil, []string{a, b}, 8443, core.TransportDoH, true); got != b {
+		t.Errorf("h3 alone: chose %q, want %s, whose h3 is not backed off", got, b)
+	}
+	if got := imr.chooseEndpointAddr(target, nil, []string{a, b}, 8443, core.TransportDoH, false); got != a {
+		t.Errorf("h2 too: chose %q, want %s, the lowest RTT", got, a)
+	}
+	if got := imr.chooseEndpointAddr(target, nil, []string{a}, 8443, core.TransportDoH, true); got != "" {
+		t.Errorf("h3 alone, its only address backed off: chose %q", got)
 	}
 }

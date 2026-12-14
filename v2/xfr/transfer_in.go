@@ -78,6 +78,9 @@ func (zd *Zone) DrainTransferEnvelopes(ctx context.Context, answerChan <-chan *d
 	upstream string, firstSoaSeen bool, abort func()) (int, error) {
 
 	count := 0
+	// The stream's first and last records, to compare when it has ended.
+	var opening *dns.SOA
+	var last dns.RR
 	for {
 		select {
 		case <-ctx.Done():
@@ -107,13 +110,23 @@ func (zd *Zone) DrainTransferEnvelopes(ctx context.Context, answerChan <-chan *d
 
 		case envelope, ok := <-answerChan:
 			if !ok {
-				return count, nil // channel closed: the transfer finished normally
+				// Channel closed: the stream finished. The library ends an AXFR
+				// at any SOA, the zone's version or another.
+				if closing, isSOA := last.(*dns.SOA); isSOA && opening != nil && !dns.IsDuplicate(opening, closing) {
+					return count, fmt.Errorf("ZoneTransferIn %s from %s: the closing SOA, serial %d, does not match the opening one, serial %d",
+						zd.ZoneName, upstream, closing.Serial, opening.Serial)
+				}
+				return count, nil
 			}
 			if envelope.Error != nil {
 				loggerOr(zd.Logger).Printf("ZoneTransfer: zone %s error: %v", zd.ZoneName, envelope.Error)
 				return count, ClarifyError(zd.ZoneName, upstream, envelope.Error)
 			}
 			for _, rr := range envelope.RR {
+				if count == 0 && !firstSoaSeen {
+					opening, _ = rr.(*dns.SOA)
+				}
+				last = rr
 				count++
 				firstSoaSeen = zd.SortFunc(rr, firstSoaSeen)
 			}
@@ -162,9 +175,9 @@ func (zd *Zone) OpenTransferStream(ctx context.Context, up PeerConf, msg *dns.Ms
 	if in.Security == nil {
 		in.Security = &Keys{} // no keys and no TLS
 	}
-	// XoT: a DoT peer gets a verifying TLS config (pin/dane/pkix) and the
-	// fork's Transfer.In dials tcp-tls with it. nil => plain TCP (Do53).
-	tlsCfg, terr := in.Security.ClientTLSConfigForPeer(up)
+	// XoT: a DoT peer gets a verifying TLS config (pin/dane/pkix), and the dial
+	// below is tcp-tls with it. nil => plain TCP (Do53).
+	tlsCfg, terr := clientTLS(in.Security, up)
 	if terr != nil {
 		return nil, nil, &PeerConfigError{Err: fmt.Errorf("ZoneTransferIn %s: TLS setup for %s: %w", zd.ZoneName, upstream, terr)}
 	}
@@ -183,30 +196,27 @@ func (zd *Zone) OpenTransferStream(ctx context.Context, up PeerConf, msg *dns.Ms
 	// multi-homed server is generally not the address we advertise as our
 	// identity -- so an ACL naming that address refuses us.
 	//
-	// dns.Transfer.In only dials when Conn is nil, and the library documents
-	// pre-dialling for exactly this purpose, so no fork change is needed.
+	// dns.Transfer.In only dials when Conn is nil, and its dial takes no
+	// context. So the connection is made here, bound or not: cancelling ctx
+	// then ends a connect that hangs, and no fork change is needed.
 	//
 	// Logged either way. Whether a source was bound is invisible from the
 	// outside until an upstream ACL refuses the transfer, and then the only
 	// evidence is in the far end's log -- which is where an afternoon goes.
 	src, tier := in.Sources, in.SourceTier
-	if len(src) > 0 {
-		conn, derr := DialTransferConn(ctx, upstream, tlsCfg, src, transfer.DialTimeout)
-		if derr != nil {
-			return nil, nil, fmt.Errorf("ZoneTransferIn %s: dial %s: %w", zd.ZoneName, upstream, derr)
-		}
-		// nil means no configured source matched this upstream's family; leave
-		// Conn unset so In() dials normally rather than relying on a typed-nil
-		// pointer comparing equal to nil.
-		if conn != nil {
-			transfer.Conn = conn
-			lgDns.Info("ZoneTransferIn: bound source address", "zone", zd.ZoneName,
-				"upstream", upstream, "src", conn.LocalAddr().String(), "from", tier)
-		} else {
-			lgDns.Warn("ZoneTransferIn: no configured transfer-src matches this upstream's family; dialling unbound",
-				"zone", zd.ZoneName, "upstream", upstream, "configured", src, "from", tier)
-		}
-	} else {
+	conn, bound, derr := DialTransferConn(ctx, upstream, tlsCfg, src, transfer.DialTimeout)
+	if derr != nil {
+		return nil, nil, fmt.Errorf("ZoneTransferIn %s: dial %s: %w", zd.ZoneName, upstream, derr)
+	}
+	transfer.Conn = conn
+	switch {
+	case bound:
+		lgDns.Info("ZoneTransferIn: bound source address", "zone", zd.ZoneName,
+			"upstream", upstream, "src", conn.LocalAddr().String(), "from", tier)
+	case len(src) > 0:
+		lgDns.Warn("ZoneTransferIn: no configured transfer-src matches this upstream's family; dialling unbound",
+			"zone", zd.ZoneName, "upstream", upstream, "configured", src, "from", tier)
+	default:
 		lgDns.Debug("ZoneTransferIn: no transfer-src configured; dialling unbound",
 			"zone", zd.ZoneName, "upstream", upstream)
 	}
@@ -215,9 +225,7 @@ func (zd *Zone) OpenTransferStream(ctx context.Context, up PeerConf, msg *dns.Ms
 	if err != nil {
 		// In leaves open what it could not write the request to, and started no
 		// reader that would close it.
-		if transfer.Conn != nil {
-			_ = transfer.Close()
-		}
+		_ = transfer.Close()
 		loggerOr(zd.Logger).Printf("Error from transfer.In: %v\n", err)
 		return nil, nil, ClarifyError(zd.ZoneName, upstream, err)
 	}

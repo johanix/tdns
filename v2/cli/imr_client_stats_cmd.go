@@ -37,8 +37,10 @@ var imrStatsClientStatsCmd = &cobra.Command{
 	Aliases: []string{"client-stats"},
 	Short:   "Show which transports clients use to reach this resolver",
 	Long: `Show, per client address, how many queries arrived over each transport
-(Do53 over UDP and TCP, DoT, DoQ, DoH) and when each was last used, since the
-resolver started or the counters were last reset.
+(53/UDP and 53/TCP for Do53, DOT, DOQ, and DOH/2 for DoH over HTTP/2) and when
+each was last used, since the resolver started or the counters were last
+reset. DOH/3, after DOH/2 and shown when some query came over HTTP/3, is the
+DoH queries over HTTP/3 (DOH/2 counts the rest).
 
 --pct shows each transport's share of the row's queries instead of a count.
 --privacy shows one row per PRIVACY level a client's queries carried: "none"
@@ -114,9 +116,11 @@ func formatClientStats(rep tdns.ImrClientStatsReport, sortBy string, pct, privac
 	var tail *clientTableTail
 	if rep.EvictedClients > 0 {
 		tail = &clientTableTail{
-			label:     fmt.Sprintf("(%d evicted)", rep.EvictedClients),
-			counts:    rep.EvictedCounts,
-			byPrivacy: rep.EvictedByPrivacy,
+			label:       fmt.Sprintf("(%d evicted)", rep.EvictedClients),
+			counts:      rep.EvictedCounts,
+			byPrivacy:   rep.EvictedByPrivacy,
+			h3:          rep.EvictedH3Used,
+			h3ByPrivacy: rep.EvictedH3ByPrivacy,
 		}
 	}
 	table, unsplit := clientTable(rep.Rows, tail, sortBy, pct, privacy)
@@ -134,16 +138,19 @@ func formatClientStats(rep tdns.ImrClientStatsReport, sortBy string, pct, privac
 // clientTableTail is a group under the clients' rows: the counts of the
 // clients evicted (tdns-imr), or of the clients without a row (tdns-auth).
 type clientTableTail struct {
-	label     string
-	counts    map[string]uint64
-	byPrivacy map[string]map[string]uint64
-	last      string
+	label       string
+	counts      map[string]uint64
+	byPrivacy   map[string]map[string]uint64
+	h3          uint64            // DoH over HTTP/3, in counts as doh too
+	h3ByPrivacy map[string]uint64 // h3 by PRIVACY level
+	last        string
 }
 
 // clientTable is the table of a client-transports report: the clients' rows,
 // sorted by address, total or last seen, then tail when it is not nil, then
-// the TOTAL rows. unsplit says that under privacy a group with counts had no
-// split by privacy level.
+// the TOTAL rows. DoH is split by HTTP version (transportColumns): DOH/2, and
+// DOH/3 when some query came over HTTP/3. unsplit says that under privacy a
+// group with counts had no split by privacy level.
 func clientTable(in []tdns.ImrClientStatsRow, tail *clientTableTail, sortBy string, pct, privacy bool) (table string, unsplit bool) {
 	rows := append([]tdns.ImrClientStatsRow(nil), in...)
 	switch sortBy {
@@ -159,18 +166,26 @@ func clientTable(in []tdns.ImrClientStatsRow, tail *clientTableTail, sortBy stri
 	if privacy {
 		header = append(header, "PRIVACY")
 	}
-	for _, t := range tdns.ImrClientTransports {
-		header = append(header, strings.ToUpper(t))
+	showH3 := tail != nil && tail.h3 > 0
+	for _, r := range rows {
+		showH3 = showH3 || r.H3Used > 0
 	}
+	keys, names := transportColumns(showH3)
+	header = append(header, names...)
 	header = append(header, "TOTAL", "LAST SEEN")
 	fmt.Fprintln(tw, strings.Join(header, "\t"))
 
 	totals := newLevelTotals()
-	group := func(label string, counts map[string]uint64, total uint64, byPrivacy map[string]map[string]uint64, last string) {
+	group := func(label string, counts map[string]uint64, total uint64, byPrivacy map[string]map[string]uint64, h3 uint64, h3ByPrivacy map[string]uint64, last string) {
 		if privacy && total > 0 && byPrivacy == nil {
 			unsplit = true
 		}
 		for i, cr := range countRows(counts, total, byPrivacy, privacy) {
+			n := h3
+			if cr.level != "" && cr.level != "-" {
+				n = h3ByPrivacy[cr.level]
+			}
+			cr.counts = splitH3(cr.counts, n)
 			totals.add(cr)
 			cols := []string{""}
 			if i == 0 {
@@ -179,7 +194,7 @@ func clientTable(in []tdns.ImrClientStatsRow, tail *clientTableTail, sortBy stri
 			if privacy {
 				cols = append(cols, privacyLabel(cr.level))
 			}
-			cols = append(cols, transportCells(cr.counts, cr.total, pct)...)
+			cols = append(cols, transportCells(keys, cr.counts, cr.total, pct)...)
 			cols = append(cols, fmt.Sprint(cr.total))
 			if i == 0 {
 				cols = append(cols, last)
@@ -188,14 +203,14 @@ func clientTable(in []tdns.ImrClientStatsRow, tail *clientTableTail, sortBy stri
 		}
 	}
 	for _, r := range rows {
-		group(r.Client, r.Counts, r.Total, r.ByPrivacy, lastSeen(r))
+		group(r.Client, r.Counts, r.Total, r.ByPrivacy, r.H3Used, r.H3ByPrivacy, lastSeen(r))
 	}
 	if tail != nil {
 		var n uint64
 		for _, c := range tail.counts {
 			n += c
 		}
-		group(tail.label, tail.counts, n, tail.byPrivacy, tail.last)
+		group(tail.label, tail.counts, n, tail.byPrivacy, tail.h3, tail.h3ByPrivacy, tail.last)
 	}
 	for i, cr := range totals.rows() {
 		cols := []string{""}
@@ -205,7 +220,7 @@ func clientTable(in []tdns.ImrClientStatsRow, tail *clientTableTail, sortBy stri
 		if privacy {
 			cols = append(cols, privacyLabel(cr.level))
 		}
-		cols = append(cols, transportCells(cr.counts, cr.total, pct)...)
+		cols = append(cols, transportCells(keys, cr.counts, cr.total, pct)...)
 		cols = append(cols, fmt.Sprint(cr.total))
 		fmt.Fprintln(tw, joinCells(cols, len(header)))
 	}
