@@ -155,7 +155,17 @@ func (zd *ZoneData) applyIxfrToScratch(newZd *ZoneData, rrs []dns.RR) error {
 	// The record count (zone_sizes.go): the base's, less what the delta
 	// removed, plus what it added, as xfr.ApplyIxfr counted them. A base
 	// nobody counted gives a delta nobody can count.
-	newZd.inRecords = snap.records.plus(int64(added - removed))
+	//
+	// Less only what the count held, though. The signatures the apply
+	// dropped with an RRset or owner the delta emptied (delta.Dropped) are in
+	// it only if they arrived, and a base that may hold our own -- the zone
+	// signs its content, or signed this snapshot -- keeps them in the count.
+	// That errs high, to a refusal under a cap, never low.
+	counted := removed
+	if zd.signsItsOwnContent() || snap.signed {
+		counted -= delta.Dropped
+	}
+	newZd.inRecords = snap.records.plus(int64(added - counted))
 	lg.Info("ixfr: delta applied", "zone", zd.ZoneName, "from", steps[0].From,
 		"to", target, "sequences", len(steps), "removed", removed, "added", added)
 	return nil

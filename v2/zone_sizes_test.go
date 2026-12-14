@@ -1294,3 +1294,49 @@ func TestTheSignalPassMovesTheRecordCount(t *testing.T) {
 	}
 	wantCount(t, zd, base)
 }
+
+// An IXFR moves the count by what arrived. Deleting an RRset outright takes the
+// signatures over it away too (xfr's Delta.Dropped), and those come off the
+// count only if they arrived with the zone: a signing secondary's are its own,
+// which the count never held. Both zones below are one A deleted and two added
+// from 7 counted records and, for the plain secondary, the signature over that
+// A, which arrived and was counted.
+func TestAnIxfrTakesOffOnlySignaturesThatArrived(t *testing.T) {
+	delta := func(t *testing.T) []dns.RR {
+		return ixDeltaStream(t, 7, 8,
+			[]dns.RR{ixA(t, "aaa.example.", "10.0.0.7")},
+			[]dns.RR{ixA(t, "new.example.", "10.0.0.11"), ixA(t, "new.example.", "10.0.0.12")})
+	}
+	counted := func(t *testing.T, zd *ZoneData, want int64) {
+		t.Helper()
+		n, known := keptCount(zd)
+		if !known || n != want {
+			t.Fatalf("kept count %d (known %v), want %d", n, known, want)
+		}
+	}
+
+	t.Run("a signing secondary", func(t *testing.T) {
+		zd := ixSigningSecondary(t, ixResignZone)
+		counted(t, zd, 7)
+		aaa := getOwnerFrom(zd.publishedSnapshot(), "aaa.example.")
+		if aaa == nil || len(aaa.RRtypes.GetOnlyRRSet(dns.TypeA).RRSIGs) == 0 {
+			t.Fatal("precondition: aaa.example. A is not signed by the secondary")
+		}
+		applyIxfrAndPublish(t, zd, delta(t))
+		counted(t, zd, 7-1+2)
+	})
+
+	t.Run("a secondary that does not sign", func(t *testing.T) {
+		zd := ixBase(t, ixResignZone+
+			"aaa.example.\t3600\tIN\tRRSIG\tA 13 2 3600 20270101000000 20261201000000 12345 example. AAAA\n")
+		zd.IncomingSerial = 7
+		counted(t, zd, 8)
+		newZd := &ZoneData{ZoneName: zd.ZoneName, ZoneStore: MapZone, Logger: discardLogger()}
+		if err := zd.applyIxfrToScratch(newZd, delta(t)); err != nil {
+			t.Fatal(err)
+		}
+		if want := countedRecords(8 - 2 + 2); newZd.inRecords != want {
+			t.Errorf("the delta's count is %+v, want %+v", newZd.inRecords, want)
+		}
+	})
+}

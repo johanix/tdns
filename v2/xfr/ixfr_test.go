@@ -340,8 +340,9 @@ func TestApplyIxfrCountsTheSignaturesItDrops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if delta.Removed != 4 || delta.Added != 0 {
-		t.Errorf("removed %d, added %d; want 4 (two records, two signatures) and 0", delta.Removed, delta.Added)
+	if delta.Removed != 4 || delta.Added != 0 || delta.Dropped != 2 {
+		t.Errorf("removed %d, added %d, dropped %d; want 4 (two records, two signatures), 0 and 2 (the signatures)",
+			delta.Removed, delta.Added, delta.Dropped)
 	}
 	if got, want := recordsIn(delta.Data), 6-delta.Removed+delta.Added; got != want {
 		t.Errorf("the new version holds %d records, the base's 6 moved by the delta is %d", got, want)

@@ -849,6 +849,11 @@ type Delta struct {
 	// holds the signatures that went with an RRset or an owner the delta
 	// emptied without deleting them itself.
 	Removed, Added int
+	// Dropped is how many of Removed were those signatures. A base count that
+	// holds every record of the base takes all of Removed off; one that left
+	// some signatures out -- a server's own, made after the transfer -- takes
+	// off only the dropped ones it counted.
+	Dropped int
 }
 
 // ApplyIxfr applies the answer to an IXFR for serial have onto a copy of base.
@@ -877,5 +882,5 @@ func ApplyIxfr(zone string, base *Snapshot, rrs []dns.RR, have uint32) (Delta, e
 	}
 	removed, added := CountIxfrRRs(steps)
 	return Delta{Data: data, Touched: touched, Steps: steps, Serial: IxfrTargetSerial(steps),
-		Removed: removed + dropped, Added: added}, nil
+		Removed: removed + dropped, Added: added, Dropped: dropped}, nil
 }
