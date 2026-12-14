@@ -127,10 +127,10 @@ func TestAuthQueryStatsFirstClientsOnly(t *testing.T) {
 	s := newAuthQueryStats(3)
 	now := time.Now()
 	for i := 1; i <= 5; i++ {
-		s.record(udpFrom(fmt.Sprintf("192.0.2.%d", i)), ctDo53UDP, edns0.PrivacyNone, now)
+		s.record(udpFrom(fmt.Sprintf("192.0.2.%d", i)), ctDo53UDP, false, edns0.PrivacyNone, now)
 	}
-	s.record(tcpFrom("::ffff:192.0.2.1"), ctDoT, edns0.PrivacyNone, now)
-	s.record(udpFrom("192.0.2.5"), ctDoQ, edns0.PrivacyNone, now)
+	s.record(tcpFrom("::ffff:192.0.2.1"), ctDoT, false, edns0.PrivacyNone, now)
+	s.record(udpFrom("192.0.2.5"), ctDoQ, false, edns0.PrivacyNone, now)
 
 	rep := s.Snapshot(nil, false)
 	if rep.MaxClients != 3 || rep.Clients != 3 || len(rep.Rows) != 3 {
@@ -154,8 +154,8 @@ func TestAuthQueryStatsFirstClientsOnly(t *testing.T) {
 // transport are always there.
 func TestAuthQueryStatsWithoutSlots(t *testing.T) {
 	s := newAuthQueryStats(0)
-	s.record(udpFrom("192.0.2.1"), ctDo53UDP, edns0.PrivacyNone, time.Now())
-	s.record(tcpFrom("192.0.2.2"), ctDoT, edns0.PrivacyNone, time.Now())
+	s.record(udpFrom("192.0.2.1"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
+	s.record(tcpFrom("192.0.2.2"), ctDoT, false, edns0.PrivacyNone, time.Now())
 	rep := s.Snapshot(nil, false)
 	if rep.MaxClients != 0 || len(rep.Rows) != 0 || rep.Others["do53/udp"] != 1 || rep.Others["dot"] != 1 {
 		t.Errorf("report %+v, want no rows and both queries under the others", rep)
@@ -165,9 +165,9 @@ func TestAuthQueryStatsWithoutSlots(t *testing.T) {
 // A reset starts a new period with every row free, whatever the filter.
 func TestAuthQueryStatsReset(t *testing.T) {
 	s := newAuthQueryStats(2)
-	s.record(udpFrom("192.0.2.1"), ctDo53UDP, edns0.PrivacyNone, time.Now())
-	s.record(udpFrom("192.0.2.2"), ctDo53UDP, edns0.PrivacyNone, time.Now())
-	s.record(udpFrom("192.0.2.3"), ctDo53UDP, edns0.PrivacyNone, time.Now())
+	s.record(udpFrom("192.0.2.1"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
+	s.record(udpFrom("192.0.2.2"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
+	s.record(udpFrom("192.0.2.3"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
 
 	if all := s.Snapshot(nil, false); all.Others["do53/udp"] != 1 {
 		t.Errorf("the third client is not under the others: %+v", all)
@@ -177,7 +177,7 @@ func TestAuthQueryStatsReset(t *testing.T) {
 	if !rep.Reset || rep.Clients != 2 || len(rep.Rows) != 1 || rep.Others != nil {
 		t.Errorf("snapshot %+v, want one of the two rows shown, no others (a filter cannot select them), reset", rep)
 	}
-	s.record(udpFrom("192.0.2.3"), ctDoT, edns0.PrivacyNone, time.Now())
+	s.record(udpFrom("192.0.2.3"), ctDoT, false, edns0.PrivacyNone, time.Now())
 	after := s.Snapshot(nil, false)
 	if after.Clients != 1 || len(after.Others) != 0 || !after.Since.After(rep.Since) {
 		t.Errorf("after reset %+v, want the third client in a freed row and nothing else", after)
@@ -205,7 +205,7 @@ func TestAuthQueryStatsConcurrent(t *testing.T) {
 				if i >= 100 {
 					addr = fmt.Sprintf("10.%d.%d.%d", g, (i/250)%250, i%250)
 				}
-				s.record(udpFrom(addr), clientTransport(i%int(numClientTransports)), edns0.PrivacyNone, time.Now())
+				s.record(udpFrom(addr), clientTransport(i%int(numClientTransports)), false, edns0.PrivacyNone, time.Now())
 				if i%500 == 0 {
 					s.Snapshot(nil, false)
 				}
@@ -260,7 +260,7 @@ func TestAuthQueryStatsResetUnderLoad(t *testing.T) {
 	}()
 	const n = 20000
 	for i := 0; i < n; i++ {
-		s.record(udpFrom(fmt.Sprintf("192.0.2.%d", i%10)), ctDo53UDP, edns0.PrivacyNone, time.Now())
+		s.record(udpFrom(fmt.Sprintf("192.0.2.%d", i%10)), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
 	}
 	close(stop)
 	wg.Wait()
@@ -352,8 +352,8 @@ func TestAuthStatsAPI(t *testing.T) {
 
 	s := newAuthQueryStats(8)
 	conf.Internal.authQueryStats.Store(s)
-	s.record(udpFrom("192.0.2.1"), ctDoT, edns0.PrivacyNone, time.Now())
-	s.record(udpFrom("198.51.100.1"), ctDo53UDP, edns0.PrivacyNone, time.Now())
+	s.record(udpFrom("192.0.2.1"), ctDoT, false, edns0.PrivacyNone, time.Now())
+	s.record(udpFrom("198.51.100.1"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
 
 	resp := call(StatsPost{Command: "client-transports", Clients: []string{"192.0.2.0/24"}, Reset: true})
 	if resp.Error || resp.ClientTransports == nil {

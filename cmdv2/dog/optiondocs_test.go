@@ -41,7 +41,7 @@ var dogOptions = []struct {
 
 	{arg: "+tcp"},
 	{arg: "+tls"}, {arg: "+dot"},
-	{arg: "+https"}, {arg: "+doh"},
+	{arg: "+https"}, {arg: "+doh"}, {arg: "+h3"},
 	{arg: "+quic"}, {arg: "+doq"},
 
 	{arg: "+time=5", doc: "+time="}, {arg: "+timeout=5", doc: "+timeout="},

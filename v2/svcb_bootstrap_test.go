@@ -216,7 +216,8 @@ func TestReadBootstrapSVCB(t *testing.T) {
 // alpn, port and dohpath follow the listeners: one port for all the alpn
 // values, so all transports on their default ports publish no port, all on
 // one other port publish that port, and otherwise only the transports on
-// their default ports are announced.
+// their default ports are announced. h3 follows when the DoH port announced
+// is in listeners.ports.doh-h3.
 func TestDeriveUpdateReceiverTransports(t *testing.T) {
 	listeners := func(transports []string, ports ListenerPortsConf, dohPath string) ListenersConf {
 		return ListenersConf{
@@ -270,6 +271,18 @@ func TestDeriveUpdateReceiverTransports(t *testing.T) {
 			ListenerPortsConf{DoT: []uint16{8853}, DoH: []uint16{443}}, "/q"),
 			updateReceiverTransports{Alpn: []string{"h2"}, DoHPath: "/q{?dns}"}},
 		{"transport names in any case", listeners([]string{"DoT"}, ListenerPortsConf{}, ""),
+			updateReceiverTransports{Alpn: []string{"dot"}}},
+		{"DoH/3 on 443", listeners([]string{"doh"}, ListenerPortsConf{DoHH3: []uint16{443}}, ""),
+			updateReceiverTransports{Alpn: []string{"h2", "h3"}, DoHPath: dohPath}},
+		{"DoH/3 after the rest", listeners([]string{"dot", "doh"}, ListenerPortsConf{DoH: []uint16{443}, DoHH3: []uint16{443}}, ""),
+			updateReceiverTransports{Alpn: []string{"dot", "h2", "h3"}, DoHPath: dohPath}},
+		{"DoH/3 on the shared other port", listeners([]string{"dot", "doh"},
+			ListenerPortsConf{DoT: []uint16{8443}, DoH: []uint16{8443}, DoHH3: []uint16{8443}}, ""),
+			updateReceiverTransports{Alpn: []string{"dot", "h2", "h3"}, Port: 8443, DoHPath: dohPath}},
+		{"DoH/3 on a DoH port not announced: no h3", listeners([]string{"doh"},
+			ListenerPortsConf{DoH: []uint16{443, 8443}, DoHH3: []uint16{8443}}, ""),
+			updateReceiverTransports{Alpn: []string{"h2"}, DoHPath: dohPath}},
+		{"doh-h3 without DoH served: no h3", listeners([]string{"dot"}, ListenerPortsConf{DoHH3: []uint16{443}}, ""),
 			updateReceiverTransports{Alpn: []string{"dot"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
