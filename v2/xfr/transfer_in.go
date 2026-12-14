@@ -23,8 +23,10 @@ type Inbound struct {
 	// stopped as soon as it does, the way a cancelled one is, and returns a
 	// *CapError.
 	MaxRecords int
-	// DialTimeout bounds the connect and, over TLS, the handshake, which
-	// takes in the certificate check and any DANE lookup it makes.
+	// DialTimeout bounds the connect and, over TLS, the handshake. A lookup
+	// the certificate check makes inside the handshake is not cut short by
+	// it: a DANE peer's TLSA lookup has a bound of its own (5 seconds in
+	// tdns/v2), and the dial can return up to that much later.
 	// ReadTimeout bounds the wait for each message of the answer. 0 for
 	// either is 2 seconds, the DNS library's default.
 	DialTimeout time.Duration

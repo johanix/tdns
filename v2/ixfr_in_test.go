@@ -545,6 +545,13 @@ func TestApplyIxfrRemovesEmptiedOwners(t *testing.T) {
 // and its address, so a test can bump it to build an outbound IXFR chain.
 func ixfrTestPrimary(t *testing.T, zoneStr string) (*ZoneData, string, func()) {
 	t.Helper()
+	return ixfrTestPrimaryWith(t, zoneStr, nil)
+}
+
+// ixfrTestPrimaryWith is ixfrTestPrimary that tells seen of every transfer it
+// is asked for (serveTestPrimaryWith).
+func ixfrTestPrimaryWith(t *testing.T, zoneStr string, seen func(qtype uint16)) (*ZoneData, string, func()) {
+	t.Helper()
 	pzd := &ZoneData{
 		ZoneName:    "example.",
 		ZoneStore:   MapZone,
@@ -559,7 +566,7 @@ func ixfrTestPrimary(t *testing.T, zoneStr string) (*ZoneData, string, func()) {
 	}
 	pzd.InstallInitialSnapshot()
 	t.Cleanup(pzd.stopPublisher)
-	addr, stop := serveTestPrimary(t, pzd)
+	addr, stop := serveTestPrimaryWith(t, pzd, "127.0.0.1:0", seen)
 	return pzd, addr, stop
 }
 

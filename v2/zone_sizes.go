@@ -34,7 +34,10 @@ import (
 // What it counts is what arrived, not what the zone holds after this server is
 // done with it: an inline-signing secondary's own signatures are not in it,
 // and neither is a change made by DNS UPDATE, nor what a pre-refresh callback
-// writes into the incoming zone.
+// writes into the incoming zone. The dynamic records a refresh puts back are
+// in it, and so the transport signal, which the signal pass also writes in
+// place, is followed there too (stageSignalLocked): an IXFR, whose base holds
+// the signal already, then leaves the count an AXFR of the same content does.
 //
 // What happens to a transfer stream lives in v2/xfr (count.go there): the
 // AXFR count, stopping an AXFR or an IXFR answer that passes the cap, and the

@@ -986,6 +986,8 @@ type ixfrRefreshRig struct {
 	pzd  *ZoneData
 	zd   *ZoneData
 	addr string
+	// The transfers the primary was asked for, wantDelta's own included.
+	axfrs, ixfrs atomic.Int32
 }
 
 const rigRecords = 25
@@ -997,9 +999,17 @@ func newIxfrRefreshRig(t *testing.T) *ixfrRefreshRig {
 	for i := range rigRecords - 5 {
 		fmt.Fprintf(&b, "fill%d.example.\t3600\tIN\tA\t10.2.0.%d\n", i, i+1)
 	}
-	pzd, addr, stop := ixfrTestPrimary(t, b.String())
+	r := &ixfrRefreshRig{t: t}
+	pzd, addr, stop := ixfrTestPrimaryWith(t, b.String(), func(qtype uint16) {
+		if qtype == dns.TypeAXFR {
+			r.axfrs.Add(1)
+		} else {
+			r.ixfrs.Add(1)
+		}
+	})
 	t.Cleanup(stop)
-	return &ixfrRefreshRig{t: t, pzd: pzd, zd: ixfrTestSecondary(t, b.String(), addr, nil), addr: addr}
+	r.pzd, r.addr, r.zd = pzd, addr, ixfrTestSecondary(t, b.String(), addr, nil)
+	return r
 }
 
 // wantDelta fails unless the primary answers the secondary's next IXFR with a
@@ -1081,8 +1091,12 @@ func TestTransferCapCoversTheIxfrResult(t *testing.T) {
 
 	refused := r.publish(stageAddA(t, r.pzd, "three.example.", "10.1.0.3"))
 	r.wantDelta()
+	axfrs, ixfrs := r.axfrs.Load(), r.ixfrs.Load()
 	err := r.refresh()
 	wantResultRefusal(t, err, rigRecords+3, rigRecords+2)
+	if a, i := r.axfrs.Load()-axfrs, r.ixfrs.Load()-ixfrs; a != 0 || i != 1 {
+		t.Errorf("the refused refresh asked for %d IXFRs and %d AXFRs, want 1 and none", i, a)
+	}
 	if r.served() != atCap || r.zd.IncomingSerial != atCap {
 		t.Fatalf("serving %d (incoming %d), want the copy at %d", r.served(), r.zd.IncomingSerial, atCap)
 	}
@@ -1244,4 +1258,39 @@ func TestIxfrNeedsACountUnderACap(t *testing.T) {
 	if !zd.shouldRequestIxfr(false) {
 		t.Error("counted now, and still not asking for an IXFR")
 	}
+}
+
+// The transport signal is written in place, and the count follows it, since a
+// refresh that carries the signal counts it: an IXFR, whose base holds the
+// signal, then leaves the count an AXFR of the same content does. Storing the
+// signal adds its records; withdrawing it takes them away.
+func TestTheSignalPassMovesTheRecordCount(t *testing.T) {
+	const z = "count.sig.example."
+	const owner = "_dns.ns1." + z
+	body := z + strings.ReplaceAll(readErrZoneBody, "%[1]s", z)
+	zd, conf := signalTestZone(t, z, body, "127.0.0.1:53")
+	zd.KeyDB = newTestKeyDB(t)
+	conf.Service.Identities = []string{"ns1." + z}
+	conf.Service.Transport.Signal = "dot:50"
+	base, known := keptCount(zd)
+	if !known {
+		t.Fatal("the zone loaded from text has no count")
+	}
+
+	if err := zd.CreateTransportSignalRRs(conf); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(svcbRecords(zd, owner)); n != 1 {
+		t.Fatalf("the pass stored %d SVCB records, want 1", n)
+	}
+	wantCount(t, zd, base+1)
+
+	conf.Service.Identities = nil
+	if err := zd.CreateTransportSignalRRs(conf); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(svcbRecords(zd, owner)); n != 0 {
+		t.Fatalf("the signal of a name no longer an identity is still served (%d records)", n)
+	}
+	wantCount(t, zd, base)
 }

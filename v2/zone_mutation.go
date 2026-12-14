@@ -19,6 +19,7 @@ func (zd *ZoneData) ensureWorkingSet() {
 		return
 	}
 	zd.wsFromReplacement = false
+	zd.wsRecordShift = 0
 	snap := zd.snapshot.Load()
 	zd.wsBase, zd.wsChanged = weak.Pointer[zoneSnapshot]{}, nil
 	if snap == nil {
@@ -916,12 +917,13 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 	// The record count (zone_sizes.go): a replacement's own, staged with it,
 	// unknown if nothing counted it, since the previous count no longer
 	// describes the content. Any other publish changes the zone in place and
-	// carries the count it had.
+	// carries the count it had. Either moves by what the transport-signal
+	// pass staged (wsRecordShift).
 	switch {
 	case zd.wsFromReplacement:
-		snap.records = zd.wsRecords
+		snap.records = zd.wsRecords.plus(zd.wsRecordShift)
 	case oldSnap != nil:
-		snap.records = oldSnap.records
+		snap.records = oldSnap.records.plus(zd.wsRecordShift)
 	}
 	zd.snapshot.Store(snap)
 	if len(journaledSignalOwners) > 0 {
@@ -932,6 +934,7 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 	zd.wsChanged = nil
 	zd.wsFromReplacement = false
 	zd.wsRecords = recordCount{}
+	zd.wsRecordShift = 0
 	zd.wsSignalSynth = nil
 	zd.publishQueued = false
 	zd.publishUrgent = false
@@ -1352,6 +1355,7 @@ func (zd *ZoneData) applyRefreshReplacementLocked(new_zd *ZoneData, dynamicRRs [
 	zd.workingSet = snapshotMapFromData(new_zd.Data)
 	zd.wsBase, zd.wsChanged = weak.Pointer[zoneSnapshot]{}, nil
 	zd.wsFromReplacement = true
+	zd.wsRecordShift = 0
 	// Whatever was staged before is gone with the working set it was staged
 	// in, and so is its claim to be journalled: an update refused at signing
 	// leaves wsPersistDelta set, and this publish would otherwise record the
@@ -2415,12 +2419,14 @@ func (s *batchStager) DeleteOwner(name string) {
 type stagingSave struct {
 	workingSet    map[string]*OwnerData
 	wsSignalSynth map[string]*core.RRset
+	wsRecordShift int64
 }
 
 // saveStagingLocked records what the working set holds now. The caller holds
 // zd.mu.
 func (zd *ZoneData) saveStagingLocked() stagingSave {
-	return stagingSave{workingSet: maps.Clone(zd.workingSet), wsSignalSynth: zd.wsSignalSynth}
+	return stagingSave{workingSet: maps.Clone(zd.workingSet), wsSignalSynth: zd.wsSignalSynth,
+		wsRecordShift: zd.wsRecordShift}
 }
 
 // restoreStagingLocked puts the working set back as saveStagingLocked found it.
@@ -2428,6 +2434,7 @@ func (zd *ZoneData) saveStagingLocked() stagingSave {
 func (zd *ZoneData) restoreStagingLocked(s stagingSave) {
 	zd.workingSet = s.workingSet
 	zd.wsSignalSynth = s.wsSignalSynth
+	zd.wsRecordShift = s.wsRecordShift
 }
 
 // StageBatch runs fn with zd.mu held and publishes once, through the same

@@ -191,8 +191,9 @@ func IxfrTargetSerial(steps []IxfrStep) uint32 {
 
 // CountIxfrRRs reports how many records the steps move: for a log, where a
 // delta that turns out to be most of the zone is worth seeing next to the AXFR
-// it saved, and, once the steps are applied, for the record count of the
-// version they make (Delta.Removed and Delta.Added).
+// it saved, and, once the steps are applied, with the signatures the apply
+// dropped beside them, for the record count of the version they make
+// (Delta.Removed and Delta.Added).
 func CountIxfrRRs(steps []IxfrStep) (removed, added int) {
 	for _, st := range steps {
 		removed += len(st.Removed)
@@ -340,20 +341,28 @@ func RemoveExact(rrs []dns.RR, victim dns.RR) ([]dns.RR, bool) {
 // Any delete that does not match is a divergence signal: our base is not the
 // base the delta was computed against. Abort, and let the caller re-pull.
 func ApplyIxfrSteps(zoneName string, data *core.NameMap[OwnerData], signed map[SignedKey]bool, steps []IxfrStep) error {
+	_, err := applyIxfrSteps(zoneName, data, signed, steps)
+	return err
+}
+
+// applyIxfrSteps is ApplyIxfrSteps that also reports the records it dropped
+// with what the deletes emptied, which the steps do not list (dropEmptied).
+func applyIxfrSteps(zoneName string, data *core.NameMap[OwnerData], signed map[SignedKey]bool, steps []IxfrStep) (int, error) {
+	dropped := 0
 	for _, st := range steps {
 		for _, rr := range st.Removed {
 			if err := removeIxfrRR(data, rr); err != nil {
-				return fmt.Errorf("ixfr %s: sequence %d→%d: %w", zoneName, st.From, st.To, err)
+				return 0, fmt.Errorf("ixfr %s: sequence %d→%d: %w", zoneName, st.From, st.To, err)
 			}
 		}
 		// Only now: an RRset or owner the section emptied still takes the deletes
 		// of its signatures, which come after their records.
 		for _, rr := range st.Removed {
-			dropEmptied(data, rr)
+			dropped += dropEmptied(data, rr)
 		}
 		for _, rr := range st.Added {
 			if err := ApplyIxfrAdd(data, rr); err != nil {
-				return fmt.Errorf("ixfr %s: sequence %d→%d: %w", zoneName, st.From, st.To, err)
+				return 0, fmt.Errorf("ixfr %s: sequence %d→%d: %w", zoneName, st.From, st.To, err)
 			}
 		}
 		// Per step, not once at the end: a later step may legitimately delete
@@ -361,10 +370,10 @@ func ApplyIxfrSteps(zoneName string, data *core.NameMap[OwnerData], signed map[S
 		// nothing to complain about any more. Checking as we go catches the
 		// window the served zone would actually have been published in.
 		if err := CheckSignaturesIntact(data, signed, touchedByRemovals(st.Removed)); err != nil {
-			return fmt.Errorf("ixfr %s: sequence %d→%d: %w", zoneName, st.From, st.To, err)
+			return 0, fmt.Errorf("ixfr %s: sequence %d→%d: %w", zoneName, st.From, st.To, err)
 		}
 	}
-	return nil
+	return dropped, nil
 }
 
 // ApplyIxfrRemove removes one record, and the RRset and owner it leaves empty.
@@ -432,22 +441,28 @@ func removeIxfrRR(data *core.NameMap[OwnerData], rr dns.RR) error {
 }
 
 // dropEmptied takes away what deleting rr left empty: its RRset, and the owner.
-func dropEmptied(data *core.NameMap[OwnerData], rr dns.RR) {
+// It reports the records that went with them although the delta did not delete
+// them: the signatures over the RRset, and over the NSEC of the owner.
+func dropEmptied(data *core.NameMap[OwnerData], rr dns.RR) int {
 	owner := rr.Header().Name
 	nod, ok := data.Get(owner)
 	if !ok {
-		return
+		return 0
 	}
+	dropped := 0
 	// The RRset is gone, and so are the signatures over it. Dropping the type is
 	// what keeps a name from lingering with nothing but its own signatures.
 	rrtype := rr.Header().Rrtype
 	if rs, ok := nod.RRtypes.Get(rrtype); ok && len(rs.RRs) == 0 {
+		dropped += len(rs.RRSIGs)
 		nod.RRtypes.Delete(rrtype) // mutator-ok: a delta name: a touched owner's deep copy, or the fresh store of an owner an earlier delta added
 	}
 	// An owner with no RRsets and no denial record has stopped existing.
 	if nod.RRtypes.Count() == 0 && len(nod.NSEC.RRs) == 0 {
+		dropped += len(nod.NSEC.RRSIGs)
 		data.Remove(owner)
 	}
+	return dropped
 }
 
 // ContainsRR reports whether the slice already holds this exact record.
@@ -830,7 +845,9 @@ type Delta struct {
 	// put in: the new version has Added-Removed records more than the base
 	// (count.go). Those are the real changes, since ApplyIxfrSteps refuses a
 	// delete of a record the base lacks and an add of one it holds, and the
-	// bracket SOAs are in neither: the new SOA replaces the old.
+	// bracket SOAs are in neither: the new SOA replaces the old. Removed also
+	// holds the signatures that went with an RRset or an owner the delta
+	// emptied without deleting them itself.
 	Removed, Added int
 }
 
@@ -844,7 +861,8 @@ func ApplyIxfr(zone string, base *Snapshot, rrs []dns.RR, have uint32) (Delta, e
 
 	touched := IxfrTouchedOwners(zone, steps)
 	data, signed := MaterializeForIxfr(base, touched)
-	if err := ApplyIxfrSteps(zone, data, signed, steps); err != nil {
+	dropped, err := applyIxfrSteps(zone, data, signed, steps)
+	if err != nil {
 		return Delta{}, err
 	}
 
@@ -859,5 +877,5 @@ func ApplyIxfr(zone string, base *Snapshot, rrs []dns.RR, have uint32) (Delta, e
 	}
 	removed, added := CountIxfrRRs(steps)
 	return Delta{Data: data, Touched: touched, Steps: steps, Serial: IxfrTargetSerial(steps),
-		Removed: removed, Added: added}, nil
+		Removed: removed + dropped, Added: added}, nil
 }

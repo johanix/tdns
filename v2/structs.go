@@ -479,6 +479,11 @@ type ZoneData struct {
 	// snapshot; every other publish carries the previous snapshot's count.
 	// Guarded by mu.
 	wsRecords recordCount
+	// wsRecordShift is what the transport-signal pass changed in this working
+	// set, in records: the one change in place the count follows
+	// (zone_sizes.go). The publish moves the count it puts on the snapshot by
+	// it. Zero when a working set is begun. Guarded by mu.
+	wsRecordShift int64
 	// xfrCapRefusal is the last transfer of this zone that
 	// service.maxtransferrecords refused, and whether the zone is waiting for
 	// a newer serial because of it (zone_refresh_state.go). Stored values are
