@@ -80,6 +80,11 @@ service:
       #                            # Resolvers honour a target only from a
       #                            # signed signal: a warning in an unsigned
       #                            # zone. Only type svcb carries targets.
+      # authoritative-arpa: true   # answer _dns.authoritative.arpa SVCB with
+      #                            # this signal, for a client that knows the
+      #                            # server only by its address (an
+      #                            # experiment: unsigned, a hint). Default
+      #                            # true; false answers it as before.
 
 # The listeners: block is the SAME schema in every tdns app (#446): where
 # this daemon's DNS service listens. Authoritative-serving BEHAVIOR lives
