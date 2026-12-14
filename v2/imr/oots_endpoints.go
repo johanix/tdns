@@ -5,16 +5,20 @@
 package imr
 
 import (
+	"container/list"
 	"context"
 	"fmt"
+	"net"
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/core/doh3"
 	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
@@ -37,34 +41,6 @@ import (
 // back only itself. A target is a server of its own (endpointTarget): the
 // server backoff and RTT of the attempts sent to it are kept on its
 // instance, not on the nameserver that redirected them.
-
-// honouredRecords is recs without the records whose target the set's path does
-// not allow: all of them unless the path validated Secure (R1, R5). Their
-// records with TargetName "." stay, whatever the state (R2, R4). Each record
-// ignored is logged and counted on server. undecided reports that one was
-// ignored while the path was undecided: the verifying lookup may give it. A
-// record left whose port is on the bad-port list goes to the nameserver
-// itself on the default port (withoutBadPorts).
-func (imr *Imr) honouredRecords(server *cache.AuthServer, set *svcbSignalSet, recs []ootsRecord) (honoured []ootsRecord, undecided bool) {
-	state := cache.SignalPathState(set.path)
-	if state == cache.ValidationStateSecure {
-		return imr.withoutBadPorts(server, recs), false
-	}
-	out := make([]ootsRecord, 0, len(recs))
-	ignored := 0
-	for _, rec := range recs {
-		if rec.target == "" {
-			out = append(out, rec)
-			continue
-		}
-		ignored++
-		imr.lgDns().Debug("transport signal: a redirect ignored for want of validation",
-			"servername", server.Name, "target", rec.target, "port", rec.port, "transports", MarshalTransport(rec.raw),
-			"state", cache.SignalStateString(state), "via", set.via, "path", cache.FormatSignalPath(set.path))
-	}
-	server.AddIgnoredRedirects(ignored)
-	return imr.withoutBadPorts(server, out), ignored > 0 && state == cache.SignalStateUnknown
-}
 
 // defaultEndpointsKey marks a context whose queries go to every server's
 // default endpoints: the lookups of an endpoint's addresses. A target may be
@@ -98,6 +74,20 @@ type endpointDial struct {
 	// under: the port dialed, at the server's own address and at a target's
 	// alike (AddrXport).
 	keyPort uint16
+	// dohHost and dohPath are, for doh, the name the DoH service is reached
+	// by and the dohpath URI template the signal gave (RFC 9461 section 5):
+	// the TLS server name and Host the attempt sends, and the path it POSTs
+	// to (dohClientFor). dohHost is the target at a target, and the
+	// nameserver's own name at its own address when the signal gave a
+	// dohpath. "" for the client's defaults: no server name, the address as
+	// Host, /dns-query.
+	dohHost string
+	dohPath string
+	// dohH3 and dohNoH2 are, for doh, the HTTP versions the signal offers it
+	// over (cache.Endpoint.H3, NoH2): h3 among them, h2 not. Their zero value
+	// is h2 alone.
+	dohH3   bool
+	dohNoH2 bool
 	// backoffProbe is set on the endpoint tryServer returns when it dialed
 	// it in backoff, as the probe a query claimed (orBackoffProbe):
 	// tryServer booked the answer before the response hooks ran, lameness
@@ -192,7 +182,12 @@ func (imr *Imr) resolveEndpoint(server *cache.AuthServer, zone *cache.Zone, addr
 		if ep.Port != 0 && fallsBackToPort53(t) && !endpointUsable(server, zone, addr, ep.Port, t) {
 			return own, nil
 		}
-		return endpointDial{server: server, addr: addr, port: ep.Port, keyPort: ep.Port}, nil
+		d := endpointDial{server: server, addr: addr, port: ep.Port, keyPort: ep.Port, dohPath: ep.DoHPath,
+			dohH3: ep.H3, dohNoH2: ep.NoH2}
+		if ep.DoHPath != "" {
+			d.dohHost = server.Name
+		}
+		return d, nil
 	}
 	target, addrs, known, stale := imr.endpointAddrs.get(ep.Target, time.Now())
 	if lookup && (!known || stale) {
@@ -201,14 +196,216 @@ func (imr *Imr) resolveEndpoint(server *cache.AuthServer, zone *cache.Zone, addr
 	if !known {
 		return own, nil
 	}
-	pick := imr.chooseEndpointAddr(target, zone, addrs, ep.Port, t)
+	pick := imr.chooseEndpointAddr(target, zone, addrs, ep.Port, t, t == core.TransportDoH && ep.NoH2)
 	if fallsBackToPort53(t) && (pick == "" || (imr.FamilyTracker.IsSuspect(cache.FamilyOf(pick)) && imr.healthyEndpoint(server, zone, addr, t))) {
 		return own, nil
 	}
 	if pick == "" {
 		return endpointDial{}, errEndpointUnavailable{server: server.Name, target: ep.Target, transport: t}
 	}
-	return endpointDial{server: target, addr: pick, port: ep.Port, redirect: true, keyPort: ep.Port}, nil
+	return targetDial(target, pick, ep, t), nil
+}
+
+// targetDial is an attempt over t at addr, an address of target, the
+// instance of the target ep sends t to. DoH there names the target (dohHost)
+// and goes to ep's dohpath.
+func targetDial(target *cache.AuthServer, addr string, ep cache.Endpoint, t core.Transport) endpointDial {
+	d := endpointDial{server: target, addr: addr, port: ep.Port, redirect: true, keyPort: ep.Port}
+	if t == core.TransportDoH {
+		d.dohHost, d.dohPath = ep.Target, ep.DoHPath
+		d.dohH3, d.dohNoH2 = ep.H3, ep.NoH2
+	}
+	return d
+}
+
+// maxDoHEndpointClients bounds dohEndpointClients. The names and paths a
+// client is made for come from the signals nameservers give, unvalidated
+// ones included, so without a bound a nameserver that keeps giving new
+// dohpath values would add a client each time, for the life of the process.
+const maxDoHEndpointClients = 256
+
+// dohEndpointClients holds the DoH clients dohClientFor made, so that the
+// attempts to one DoH endpoint share a client and its connections.
+var dohEndpointClients = newDoHClientCache(maxDoHEndpointClients)
+
+type dohClientKey struct {
+	base                         *core.DNSClient
+	serverName, hostHeader, path string
+	h3                           bool
+}
+
+// dohClientCache is the DoH clients made per endpoint (dohClientKey), over
+// HTTP/2 and HTTP/3 alike, at most limit of them: when a new one would make
+// more, the one used longest ago is dropped and its connections (TCP or QUIC)
+// closed once no exchange is going through it (dohCachedClient). An attempt
+// that still holds the dropped client can go on using it; the next attempt to
+// that endpoint gets a new client.
+type dohClientCache struct {
+	mu      sync.Mutex
+	limit   int
+	entries map[dohClientKey]*list.Element // of *dohClientEntry
+	lru     *list.List                     // most recently used first
+}
+
+type dohClientEntry struct {
+	key    dohClientKey
+	client *core.DNSClient
+	handle *dohCachedClient // what get gives out for it, one per entry
+
+	mu      sync.Mutex // inUse and dropped, and closing client's connections
+	inUse   int        // exchanges going through client now
+	dropped bool       // out of the cache: closed when inUse is 0
+}
+
+// dohCachedClient is a client of the cache, as an attempt gets it. Each
+// exchange through it holds the client until it returns, the response read
+// in full, so that a drop from the cache does not close the connection a
+// response is still arriving on. On HTTP/3 it would: quic-go releases a
+// connection once RoundTrip has the response headers, before the body is
+// read, and CloseIdleConnections then closes the QUIC connection under it.
+// The exchange that ends last closes the dropped client's connections, which
+// nothing else would close before QUIC's idle timeout. HTTP/2 and HTTP/1.1
+// keep a connection with a response body open out of CloseIdleConnections'
+// reach, and net/http closes an HTTP/1.1 connection that goes idle after it.
+type dohCachedClient struct {
+	ent *dohClientEntry
+}
+
+func (c *dohCachedClient) hold() {
+	c.ent.mu.Lock()
+	c.ent.inUse++
+	c.ent.mu.Unlock()
+}
+
+func (c *dohCachedClient) release() {
+	c.ent.mu.Lock()
+	defer c.ent.mu.Unlock()
+	c.ent.inUse--
+	if c.ent.dropped && c.ent.inUse == 0 {
+		c.ent.closeConns()
+	}
+}
+
+// drop marks e out of the cache, and closes its client's connections unless
+// an exchange is going through it: the last one to end closes them.
+func (e *dohClientEntry) drop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.dropped = true
+	if e.inUse == 0 {
+		e.closeConns()
+	}
+}
+
+// closeConns closes the client's connections, all idle: called under e.mu
+// with no exchange going through it, and none can start until it returns.
+func (e *dohClientEntry) closeConns() {
+	if e.client != nil && e.client.HTTPClient != nil {
+		e.client.HTTPClient.CloseIdleConnections()
+	}
+}
+
+func (c *dohCachedClient) TransportKind() core.Transport { return c.ent.client.TransportKind() }
+
+func (c *dohCachedClient) Exchange(msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, error) {
+	c.hold()
+	defer c.release()
+	return c.ent.client.Exchange(msg, server, debug)
+}
+
+func (c *dohCachedClient) ExchangeWithResult(msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, core.ExchangeResult, error) {
+	c.hold()
+	defer c.release()
+	return c.ent.client.ExchangeWithResult(msg, server, debug)
+}
+
+func (c *dohCachedClient) ExchangeContextWithResult(ctx context.Context, msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, core.ExchangeResult, error) {
+	c.hold()
+	defer c.release()
+	return c.ent.client.ExchangeContextWithResult(ctx, msg, server, debug)
+}
+
+// client is the *core.DNSClient c goes through.
+func (c *dohCachedClient) client() *core.DNSClient { return c.ent.client }
+
+func newDoHClientCache(limit int) *dohClientCache {
+	return &dohClientCache{limit: limit, entries: map[dohClientKey]*list.Element{}, lru: list.New()}
+}
+
+// get is the client for key: the one held, or else the one mk makes, which is
+// then held. mk makes no connection, so it is called under the lock.
+func (cc *dohClientCache) get(key dohClientKey, mk func() *core.DNSClient) *dohCachedClient {
+	cc.mu.Lock()
+	if e, ok := cc.entries[key]; ok {
+		cc.lru.MoveToFront(e)
+		ent := e.Value.(*dohClientEntry)
+		cc.mu.Unlock()
+		return ent.handle
+	}
+	ent := &dohClientEntry{key: key, client: mk()}
+	ent.handle = &dohCachedClient{ent: ent}
+	cc.entries[key] = cc.lru.PushFront(ent)
+	var dropped []*dohClientEntry
+	for cc.lru.Len() > cc.limit {
+		e := cc.lru.Back()
+		old := e.Value.(*dohClientEntry)
+		cc.lru.Remove(e)
+		delete(cc.entries, old.key)
+		dropped = append(dropped, old)
+	}
+	cc.mu.Unlock()
+	for _, d := range dropped {
+		d.drop()
+	}
+	return ent.handle
+}
+
+// len is how many clients the cache holds.
+func (cc *dohClientCache) len() int {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return cc.lru.Len()
+}
+
+// dohClientFor is the client a DoH attempt to d goes through: base when d
+// names no DoH service (dohHost and dohPath empty), and otherwise a client
+// like base that sends dohHost as the TLS server name and as Host (with the
+// port when it is not the default) and POSTs to the path dohPath expands to
+// (core.DNSClient.ForDoHEndpoint).
+func dohClientFor(base core.DNSClienter, d endpointDial) core.DNSClienter {
+	bc, ok := base.(*core.DNSClient)
+	if !ok || bc == nil || bc.Transport != core.TransportDoH || (d.dohHost == "" && d.dohPath == "") {
+		return base
+	}
+	name := strings.TrimSuffix(d.dohHost, ".")
+	host := name
+	if host != "" && d.port != 0 {
+		host = net.JoinHostPort(name, strconv.Itoa(int(d.port)))
+	}
+	key := dohClientKey{base: bc, serverName: name, hostHeader: host, path: d.dohPath}
+	return dohEndpointClients.get(key, func() *core.DNSClient {
+		return bc.ForDoHEndpoint(name, host, d.dohPath)
+	})
+}
+
+// dohH3ClientFor is the HTTP/3 client a DoH attempt to d goes through when
+// it takes h3: like dohClientFor's, with the same name, Host and path, over
+// HTTP/3 (doh3.WithHTTP3). One per DoH service, shared by its attempts and
+// their QUIC connections. nil when base is not a DoH *core.DNSClient.
+func dohH3ClientFor(base core.DNSClienter, d endpointDial) core.DNSClienter {
+	bc, ok := base.(*core.DNSClient)
+	if !ok || bc == nil || bc.Transport != core.TransportDoH {
+		return nil
+	}
+	name := strings.TrimSuffix(d.dohHost, ".")
+	host := name
+	if host != "" && d.port != 0 {
+		host = net.JoinHostPort(name, strconv.Itoa(int(d.port)))
+	}
+	key := dohClientKey{base: bc, serverName: name, hostHeader: host, path: d.dohPath, h3: true}
+	return dohEndpointClients.get(key, func() *core.DNSClient {
+		return bc.ForDoHEndpoint(name, host, d.dohPath, doh3.WithHTTP3())
+	})
 }
 
 // signalledEndpoint is the endpoint the signal gives t at server, with a port
@@ -250,7 +447,7 @@ func (imr *Imr) targetProbeEndpoints(server *cache.AuthServer, t core.Transport)
 	var out []endpointDial
 	for _, a := range addrs {
 		if targetAddrAllowed(target, a, allowHostLocal) {
-			out = append(out, endpointDial{server: target, addr: a, port: ep.Port, redirect: true, keyPort: ep.Port})
+			out = append(out, targetDial(target, a, ep, t))
 		}
 	}
 	return out
@@ -343,7 +540,14 @@ func (imr *Imr) clientDefaultPort(t core.Transport) uint16 {
 // address, and tryServer dials it only for a tuple that holds that probe. A
 // udp or tcp endpoint gives way to the nameserver's own healthy port 53
 // instead (resolveEndpoint). "" when none is left.
-func (imr *Imr) chooseEndpointAddr(target *cache.AuthServer, zone *cache.Zone, addrs []string, port uint16, t core.Transport) string {
+//
+// h3Only is DoH that the signal offers over HTTP/3 alone (dohH3Only): then
+// an address whose h3 is backed off is left out too, as dohUsable would
+// refuse it. Ranked with the rest, its RTT from before h3 failed could put
+// it ahead of a healthy address, and the attempt would then be dropped
+// rather than sent to the healthy one. With h2 offered as well, h2 carries
+// the attempt where h3 is backed off, so the address stays in.
+func (imr *Imr) chooseEndpointAddr(target *cache.AuthServer, zone *cache.Zone, addrs []string, port uint16, t core.Transport, h3Only bool) string {
 	allowHostLocal := imr.allowHostLocalServers()
 	type cand struct {
 		addr    string
@@ -356,6 +560,9 @@ func (imr *Imr) chooseEndpointAddr(target *cache.AuthServer, zone *cache.Zone, a
 			continue
 		}
 		if !endpointUsable(target, zone, a, port, t) {
+			continue
+		}
+		if h3Only && !target.IsEndpointAddrAvailable(a, port, core.TransportDoH3) {
 			continue
 		}
 		rtt, ok := target.GetEndpointAddrRTT(a, port, t)

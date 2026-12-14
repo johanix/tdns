@@ -236,7 +236,8 @@ type updateReceiverTransports struct {
 
 // updateReceiverAlpn is the ALPN of each encrypted transport, in the order
 // they are announced (RFC 9461 §4.1 for DoT and DoH, RFC 9250 §4.1 for DoQ).
-// The DoH listeners speak HTTP/2; there is no DoH/3 listener, so no "h3".
+// DoH is named by its HTTP version: h2 always, and h3 after the rest when the
+// DoH port announced serves HTTP/3 too (deriveUpdateReceiverTransports).
 var updateReceiverAlpn = []struct{ transport, alpn string }{
 	{"dot", "dot"},
 	{"doq", "doq"},
@@ -262,6 +263,12 @@ var updateReceiverAlpn = []struct{ transport, alpn string }{
 // A transport with no ports listed listens on its default port, as the
 // engines do. Without a certificate and key the encrypted listeners do not
 // start, so nothing is announced.
+//
+// With DoH announced, h3 joins the alpn when listeners.ports.doh-h3 lists the
+// DoH port the record names (its port, or 443), as in the transport signal
+// (withDoHKeys): the HTTP/3 listener there serves the same handler, UPDATE
+// included. It comes from the configuration, not from whether the UDP socket
+// bound; a client that fails HTTP/3 falls back to the h2 beside it.
 func deriveUpdateReceiverTransports(l ListenersConf) updateReceiverTransports {
 	if l.CertFile == "" || l.KeyFile == "" {
 		return updateReceiverTransports{}
@@ -303,9 +310,11 @@ func deriveUpdateReceiverTransports(l ListenersConf) updateReceiverTransports {
 	}
 
 	var tr updateReceiverTransports
+	doh := false
 	for _, o := range chosen {
 		tr.Alpn = append(tr.Alpn, o.alpn)
 		if o.transport == "doh" {
+			doh = true
 			// RFC 9461 §5: a URI template relative to the endpoint, with the
 			// "dns" variable. The listener answers on one literal path.
 			path := l.DoHPath
@@ -313,6 +322,15 @@ func deriveUpdateReceiverTransports(l ListenersConf) updateReceiverTransports {
 				path = DefaultDoHPath
 			}
 			tr.DoHPath = path + "{?dns}"
+		}
+	}
+	if doh {
+		dohPort := port
+		if dohPort == 0 {
+			dohPort = signalStandardPorts["doh"]
+		}
+		if l.dohH3On(dohPort) {
+			tr.Alpn = append(tr.Alpn, "h3")
 		}
 	}
 	if len(tr.Alpn) > 0 {
