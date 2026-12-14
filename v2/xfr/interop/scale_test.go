@@ -346,7 +346,7 @@ func scale(t *testing.T, n int) {
 	if err := p.srv.RemoveZone(scaleZone); err != nil {
 		t.Fatal(err)
 	}
-	z = p.addZone(xfr.ZoneConfig{Name: scaleZone, Downstreams: acl, IxfrChainMaxBytes: -1})
+	z = p.addZone(xfr.ZoneConfig{Name: scaleZone, Downstreams: acl, IxfrLimits: xfr.IxfrLimits{Records: -1}})
 	publishTimed(z, v1, "history off, first version")
 	publishTimed(z, v2, "history off, 15 records changed")
 }

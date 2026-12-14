@@ -112,12 +112,13 @@ new snapshot's copied chain always ends exactly at the new snapshot's serial.
   (serial regression/wrap anomaly).
 * else: compute the delta, append
   `Ixfr{FromSerial: old.Serial, ToSerial: newSerial, FromSOA, ToSOA, Removed,
-  Added, EstBytes}`; an EMPTY delta still appends a link (serial-only advance,
+  Added, Records}`; an EMPTY delta still appends a link (serial-only advance,
   e.g. outbound-soa-serial=unixtime — the empty step keeps the chain
   contiguous and is legal RFC 1995 wire: `SOA(from) SOA(to)`).
-* trim: while total `EstBytes` exceeds the budget (or link count > hard cap),
-  drop the OLDEST link; if the newest link alone exceeds the budget →
-  chain = nil (history cannot be retained at this budget).
+* trim: while total `Records` exceeds `ixfr-chain-max-records` (or the link
+  count exceeds `ixfr-chain-max-deltas`), drop the OLDEST link; if the newest
+  link alone exceeds the record limit → chain = nil (history cannot be retained
+  within it).
 
 Delta computation (`computeZoneDelta(oldData, newData)`):
 
@@ -133,21 +134,26 @@ Delta computation (`computeZoneDelta(oldData, newData)`):
   serials — reconstructing brackets by rewriting the current SOA's serial
   would be wrong.
 * Removed/Added hold REFERENCES to snapshot-owned RRs (no dns.Copy): snapshot
-  data is immutable by the B invariant, and the chain budget bounds retained
-  bytes. Emission only reads them.
+  data is immutable by the B invariant, and the chain's record limit bounds
+  what is retained. Emission only reads them.
 
-`Ixfr` struct: gains `FromSOA, ToSOA *dns.SOA` and `EstBytes int` — additive;
+`Ixfr` struct: gains `FromSOA, ToSOA *dns.SOA` and `Records int` — additive;
 the struct is declared-but-unused on main so this breaks nobody.
 
 Epoch resets: `applyRefreshReplacementLocked` (flag as above) and
 `InstallInitialSnapshot` (unconditional chain = nil: it re-baselines from
 `zd.Data` outside the publish path).
 
-Config: `ixfr-chain-max-bytes` (per-zone in ZoneConf, template-gap-filled like
-every other field; parsed next to publish-cadence). 0/unset → default
-1 MiB; negative → retention disabled (zone serves only fallback AXFR). Link
-count is secondarily capped (512) as a defensive bound. Default-ON: retention
-is cheap, additive, and AXFR remains available regardless.
+Config: `ixfr-chain-max-records` (default 100,000; every record removed or added
+counts, signatures included) and `ixfr-chain-max-deltas` (default 50), per zone
+in ZoneConf, template-gap-filled like every other field; parsed next to
+publish-cadence. 0/unset → the default; negative in either → retention disabled
+(zone serves only fallback AXFR). Default-ON: retention is cheap, additive, and
+AXFR remains available regardless.
+
+These replace `ixfr-chain-max-bytes` (a 1 MiB estimate of wire bytes) and the
+fixed cap of 512 links. An operator thinks of a zone's churn in records, and a
+record held costs roughly 200 bytes of memory whatever its wire size.
 
 ### 4.2 Serving (ZoneTransferOut)
 
@@ -203,7 +209,7 @@ refresh logic recovers). Table-tested including wrap.
 Retention: publish appends exact delta (adds/removes/brackets/serials); apex
 SOA excluded, SOA RRSIG churn included; epoch reset on refresh-replacement and
 InstallInitialSnapshot; same-serial content change resets; serial-only publish
-appends empty link; byte budget trims oldest / nukes on oversize link;
+appends empty link; either limit trims oldest / nukes on oversize link;
 disabled (negative) keeps chain empty.
 
 Serving (loopback DNS server + fork Transfer.In, per Project A):
@@ -225,7 +231,7 @@ gmake (GOROOT=/opt/local/lib/go).
   and stepwise apply via publish. Nothing in this PR blocks it; retention
   gives it the serial bookkeeping it will need.
 * **Downstream tracker** (POP §4): prune-by-lowest-downstream-serial is an
-  optimization on top of the byte budget; the budget alone bounds memory and
+  optimization on top of the record limit; the limit alone bounds memory and
   the fallback covers pruned-too-far clients. Add when a real deployment
   shows chain churn.
 * **Condensation**; **XfrType field wiring** (still dead — wire or delete in a

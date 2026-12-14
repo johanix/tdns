@@ -23,6 +23,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/miekg/dns"
 	"github.com/mitchellh/mapstructure"
@@ -1862,7 +1863,7 @@ func (conf *Config) ParseZones(ctx context.Context, reload bool) ([]string, []st
 		zdp.setOptionsLocked(zdp.withRuntimeOptionsLocked(newOpts))
 		zdp.markRelayCopyIfOriginationEnded(wasOriginating)
 		zdp.publishCadence = publishCadence
-		zdp.ixfrChainMaxBytes = zconf.IxfrChainMaxBytes
+		zdp.ixfrLimits = xfr.IxfrLimits{Records: zconf.IxfrChainMaxRecords, Deltas: zconf.IxfrChainMaxDeltas}
 		retries, retryInterval := zoneNotifyRetrySettings(zname, zconf)
 		zdp.notifyRetries, zdp.notifyRetryInterval = retries, retryInterval
 		zdp.zonemdScheme = zonemdSet.Scheme

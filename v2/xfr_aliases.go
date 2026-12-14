@@ -55,7 +55,6 @@ const (
 	MechTLSDane = xfr.MechTLSDane
 	MechAny     = xfr.MechAny
 
-	DefaultIxfrChainMaxBytes   = xfr.DefaultIxfrChainMaxBytes
 	DefaultNotifyRetries       = xfr.DefaultNotifyRetries
 	DefaultNotifyRetryInterval = xfr.DefaultNotifyRetryInterval
 

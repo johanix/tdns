@@ -466,6 +466,8 @@ A zone is one entry in the top-level `zones:` list.
 | `multisigner` | string | names an entry in `multisigner:` |
 | `updatepolicy` | block | DNS UPDATE authorization |
 | `delegationbackend` | string | required if the zone accepts child updates |
+| `ixfr-chain-max-records` | int | IXFR history: records, default 100000; see below |
+| `ixfr-chain-max-deltas` | int | IXFR history: deltas, default 50; see below |
 
 Note the spellings: **`dnssecpolicy`**, **`delegationpolicy`** and
 **`multisigner`**, each one word. `dnssec_policy`, `dnssec-policy` and
@@ -485,6 +487,25 @@ The two policy references look alike and fail differently, deliberately:
 a template, and names the template rather than only the zones it poisoned. See
 [Delegation sync](special-features.md#1-automatic-delegation-synchronization) for what a
 delegation policy contains.
+
+### IXFR history
+
+A primary keeps the differences between its recent versions, so that a
+downstream that is a little behind gets an IXFR (RFC 1995) instead of the whole
+zone. Two settings of the zone bound what is kept:
+
+- `ixfr-chain-max-records` — the records removed or added, all deltas together.
+  A changed record counts twice: once removed, once added.
+- `ixfr-chain-max-deltas` — the deltas, one for each serial.
+
+**0 or unset takes the default; negative in either keeps no history.** The
+oldest deltas are dropped first. A single delta with more records than the limit
+leaves no history at all, and every downstream then gets a full transfer until it
+builds up again. A config reload changes the limits from the zone's next version
+on. A record held costs roughly 200 bytes of memory, per zone.
+
+A zone with many small changes reaches the delta limit long before the record
+limit: a zone published once a minute keeps 50 minutes of history by default.
 
 ### store
 
@@ -651,7 +672,7 @@ and it is what `wire-cache-max-bytes` bounds:
         wire-cache-max-bytes: 67108864   # 0/unset = 64 MiB, negative = off
 ```
 
-Same convention as `ixfr-chain-max-bytes`: **0 or unset takes the default,
+Same convention as `ixfr-chain-max-records`: **0 or unset takes the default,
 negative disables caching entirely.**
 
 The budget exists because the saving and the memory cost both scale with zone

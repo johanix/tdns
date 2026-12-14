@@ -35,7 +35,7 @@ func TestDuplicateSpellingLostByIXFR(t *testing.T) {
 		kind   string
 	}{{"history off", -1, "full"}, {"with IXFR", 0, "delta"}} {
 		t.Run(c.name, func(t *testing.T) {
-			r := newPair(t, zone, "", func(z *xfr.ZoneConfig) { z.IxfrChainMaxBytes = c.budget })
+			r := newPair(t, zone, "", func(z *xfr.ZoneConfig) { z.IxfrLimits.Records = c.budget })
 			serial := r.publish(with(baseZone(zone), twice...))
 			r.start()
 			r.converged(serial, with(baseZone(zone), twice...))
