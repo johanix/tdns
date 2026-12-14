@@ -387,7 +387,7 @@ func (z *Served) install(data *core.NameMap[OwnerData], serial uint32) *Snapshot
 	if old != nil {
 		chain = old.IxfrChain
 	}
-	next.IxfrChain = NextChain(z.ZoneName, chain, old, serial, byName, z.ixfrLimits())
+	next.IxfrChain = NextChain(z.ZoneName, chain, old, serial, byName, nil, z.ixfrLimits())
 	z.cur.Store(&held{snap: next, confirmed: time.Now().UnixNano()})
 	return next
 }

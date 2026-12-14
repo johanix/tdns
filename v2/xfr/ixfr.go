@@ -86,8 +86,9 @@ func SerialNewer(a, b uint32) bool {
 
 // NextChain returns the IXFR history after publishing newData at newSerial over
 // old, trimmed to limits. A nil result means no history: every downstream gets a
-// full transfer until it builds up again. zone is the canonical apex name.
-func NextChain(zone string, chain []Ixfr, old *Snapshot, newSerial uint32, newData map[string]*OwnerData, limits IxfrLimits) []Ixfr {
+// full transfer until it builds up again. zone is the canonical apex name, and
+// changed is as for ComputeChangedDelta: the names to compare, or nil for all.
+func NextChain(zone string, chain []Ixfr, old *Snapshot, newSerial uint32, newData map[string]*OwnerData, changed map[string]bool, limits IxfrLimits) []Ixfr {
 	limits, keep := limits.resolved()
 	if !keep {
 		return nil // retention disabled for this zone
@@ -104,7 +105,7 @@ func NextChain(zone string, chain []Ixfr, old *Snapshot, newSerial uint32, newDa
 	// Bounded by the record limit: a replacement shares no storage with the
 	// snapshot it replaces, so its diff compares every owner, and a delta over
 	// the limit is thrown away anyway. Stop as soon as it is.
-	removed, added, records, complete := ComputeZoneDeltaBounded(zone, old.Data, newData, limits.Records)
+	removed, added, records, complete := ComputeChangedDelta(zone, old.Data, newData, changed, limits.Records)
 	if !complete {
 		if newSerial == old.Serial {
 			lg.Error("ixfr: zone content changed without a serial bump; resetting IXFR history",
@@ -227,21 +228,38 @@ func ComputeZoneDelta(zoneName string, oldData, newData map[string]*OwnerData) (
 // soon as the delta holds more than limit records and reports complete=false, with a partial
 // result the caller must not use. A negative limit means no limit.
 func ComputeZoneDeltaBounded(zoneName string, oldData, newData map[string]*OwnerData, limit int) (removed, added []core.RRset, records int, complete bool) {
+	return ComputeChangedDelta(zoneName, oldData, newData, nil, limit)
+}
+
+// ComputeChangedDelta is ComputeZoneDeltaBounded for a caller that knows where
+// the two maps can differ. With changed non-nil it compares those names and no
+// others, so the work grows with them and not with the zone: a listed name that
+// is the same in both adds nothing, and a name that differs but is not listed is
+// missing from the result. A nil changed compares every name.
+func ComputeChangedDelta(zoneName string, oldData, newData map[string]*OwnerData, changed map[string]bool, limit int) (removed, added []core.RRset, records int, complete bool) {
 	type ownerPair struct {
 		name     string
 		old, new *OwnerData
 	}
 	var pairs []ownerPair
-	for name, nod := range newData {
-		ood := oldData[name]
+	look := func(name string, ood, nod *OwnerData) {
 		if ood == nod || SharesOwnerStorage(ood, nod) {
-			continue // COW: shared storage == untouched owner
+			return // COW: shared storage == untouched owner
 		}
 		pairs = append(pairs, ownerPair{name, ood, nod})
 	}
-	for name, ood := range oldData {
-		if _, ok := newData[name]; !ok {
-			pairs = append(pairs, ownerPair{name, ood, nil})
+	if changed != nil {
+		for name := range changed {
+			look(name, oldData[name], newData[name])
+		}
+	} else {
+		for name, nod := range newData {
+			look(name, oldData[name], nod)
+		}
+		for name, ood := range oldData {
+			if _, ok := newData[name]; !ok {
+				look(name, ood, nil)
+			}
 		}
 	}
 	sort.Slice(pairs, func(i, j int) bool { return pairs[i].name < pairs[j].name })

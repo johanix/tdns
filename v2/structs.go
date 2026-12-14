@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	core "github.com/johanix/tdns/v2/core"
 	edns0 "github.com/johanix/tdns/v2/edns0"
@@ -522,6 +523,12 @@ type ZoneData struct {
 	// See recordPublishedSerialLocked. Guarded by mu.
 	serialRecordFailed      bool
 	serialRecordPrevWarning map[ErrorType]ZoneError
+	// wsBase is the snapshot the working set was copied from, and wsChanged the
+	// names staged since: a publish over that snapshot compares those names for
+	// IXFR and the journal, not the whole zone (changedNamesLocked). Weak, so
+	// that it does not keep a replaced snapshot alive.
+	wsBase    weak.Pointer[zoneSnapshot]
+	wsChanged map[string]bool
 	// wsFromReplacement marks a working set built from a replacement -- a
 	// transfer, or a reload of the zone's file -- that has not been published
 	// yet: its publish was refused (it could not be signed, or its chain could

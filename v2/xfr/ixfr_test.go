@@ -190,3 +190,42 @@ func TestIxfrInATruncatedFullZoneIsRefused(t *testing.T) {
 		t.Errorf("a whole zone in one message: %s, %v", outcome, err)
 	}
 }
+
+// With a list of changed names only those are compared; without one, all are.
+func TestComputeChangedDelta(t *testing.T) {
+	const (
+		ns   = "example. 60 IN NS ns.example."
+		kept = "kept.example. 60 IN A 192.0.2.1"
+		old  = "a.example. 60 IN A 192.0.2.2"
+		now  = "a.example. 60 IN A 192.0.2.3"
+		gone = "gone.example. 60 IN A 192.0.2.4"
+		born = "born.example. 60 IN A 192.0.2.5"
+	)
+	before := testSnapshot(t, 7, ns, kept, old, gone).Data
+	after := testSnapshot(t, 8, ns, kept, now, born).Data
+	count := func(changed map[string]bool) (int, int, int) {
+		removed, added, records, complete := ComputeChangedDelta(testZone, before, after, changed, -1)
+		if !complete {
+			t.Fatal("not complete without a limit")
+		}
+		return len(removed), len(added), records
+	}
+	check := func(what string, changed map[string]bool, removed, added, records int) {
+		t.Helper()
+		if r, a, n := count(changed); r != removed || a != added || n != records {
+			t.Errorf("%s: %d removed, %d added, %d records; want %d, %d, %d", what, r, a, n, removed, added, records)
+		}
+	}
+	check("no list", nil, 2, 2, 4)
+	check("the names that differ", map[string]bool{"a.example.": true, "gone.example.": true, "born.example.": true}, 2, 2, 4)
+	// A name listed for nothing, or in neither version, adds nothing; a name
+	// left off the list is not looked at.
+	check("one name of three, and two that do not differ",
+		map[string]bool{"gone.example.": true, "kept.example.": true, "nowhere.example.": true}, 1, 0, 1)
+	check("an empty list", map[string]bool{}, 0, 0, 0)
+
+	if _, _, _, complete := ComputeChangedDelta(testZone, before, after,
+		map[string]bool{"a.example.": true, "gone.example.": true, "born.example.": true}, 3); complete {
+		t.Error("4 records are within a limit of 3")
+	}
+}

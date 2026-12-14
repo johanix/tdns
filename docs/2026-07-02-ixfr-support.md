@@ -122,6 +122,14 @@ new snapshot's copied chain always ends exactly at the new snapshot's serial.
 
 Delta computation (`computeZoneDelta(oldData, newData)`):
 
+* **Only the names staged are compared.** `ensureWorkingSet` remembers the
+  snapshot it copied (`wsBase`), and `cloneOwner`, `stageOwnerReplace(Locked)`
+  and `stageOwnerDeleteLocked` list the names they write (`wsChanged`). A
+  publish over that snapshot compares the listed names only, for the IXFR link
+  and for the journal (`ComputeChangedDelta`). Every name is compared when the
+  list says nothing: after a replacement (reload, AXFR in), or when the served
+  snapshot is no longer the one copied. Anything new that writes a working-set
+  entry has to list the name, or the change is left out of both.
 * Pointer-diff owners first (the COW property); RRset-level comparison
   (`rrsetEqual`, exists on main) only for owners whose pointer changed;
   RR-level string-keyed set difference only for RRsets that differ. TTL or

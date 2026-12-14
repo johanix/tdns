@@ -226,7 +226,7 @@ func (zd *ZoneData) updateIxfrChainLocked(old *zoneSnapshot, newSerial uint32, n
 	if old != nil {
 		prev = &old.Snapshot
 	}
-	zd.IxfrChain = xfr.NextChain(zd.ZoneName, zd.IxfrChain, prev, newSerial, newData, zd.ixfrLimits)
+	zd.IxfrChain = xfr.NextChain(zd.ZoneName, zd.IxfrChain, prev, newSerial, newData, zd.changedNamesLocked(old), zd.ixfrLimits)
 }
 
 func ixfrDeltaSteps(snap *zoneSnapshot, clientSerial uint32) ([]Ixfr, bool) {
