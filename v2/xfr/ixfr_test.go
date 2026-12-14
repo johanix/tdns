@@ -223,6 +223,20 @@ func TestAxfrInChecksTheClosingSOA(t *testing.T) {
 	}
 }
 
+// The SOA that closes an IXFR reply, a whole zone or differences, is the one
+// that opened it.
+func TestIxfrInChecksTheClosingSOA(t *testing.T) {
+	const ns = "example. 60 IN NS ns.example."
+	other := strings.Replace(testSOA(10), "host.example.", "other.example.", 1)
+	if outcome, _, err := ixfrAnswer(t, 9, testRRs(t, testSOA(10), ns, other)); err == nil || !strings.Contains(err.Error(), "closing SOA") {
+		t.Errorf("a whole zone with other data at the end: %s, %v", outcome, err)
+	}
+	stream := testRRs(t, testSOA(10), testSOA(9), testSOA(10), other)
+	if _, err := ApplyIxfr(testZone, testSnapshot(t, 9, ns), stream, 9); err == nil {
+		t.Error("differences with other data in the closing SOA were applied")
+	}
+}
+
 // Across a serial wrap the library stops after the first message: an opening SOA
 // alone is not "up to date" when its serial is newer.
 func TestIxfrInASingleNewerSOAIsNotUpToDate(t *testing.T) {
