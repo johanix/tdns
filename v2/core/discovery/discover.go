@@ -693,6 +693,7 @@ func (d *run) use(ctx context.Context, got reply) {
 	res := d.res
 	res.Records = got.records
 	ddr := dns.IsSubDomain(resolverArpa, got.qname)
+	arpa := dns.IsSubDomain(authoritativeArpa, got.qname)
 	if res.Type == Resolver && !d.cfg.List {
 		res.JudgedBy = ByName
 		if ddr {
@@ -775,6 +776,14 @@ func (d *run) use(ctx context.Context, got reply) {
 		sni := strings.TrimSuffix(ep.target, ".")
 		if !named || (res.Type == Resolver && !ddr) {
 			sni = res.Name
+		}
+		if !named && arpa {
+			// The server itself, asked by address under authoritative.arpa:
+			// that address is its name, for TLS and as the DoH host. Hints
+			// say where to dial, never what to check: the answer is
+			// unsigned, and a hint taken as the name would let whoever gave
+			// it name the address its own certificate covers.
+			sni = res.Addrs[0].String()
 		}
 		httpHost := sni
 		if ddr {

@@ -1105,16 +1105,48 @@ func TestDiscoverAuthByAddressArpa(t *testing.T) {
 		}
 	}
 	for _, e := range d.Endpoints {
-		if e.SNI != "" {
-			t.Errorf("%s: TLS name %q, want the address", e.Transport, e.SNI)
+		if e.SNI != "127.0.0.1" {
+			t.Errorf("%s: TLS name %q, want the address asked", e.Transport, e.SNI)
 		}
 		if e.Transport == KindDoH && (e.DoHPath != "/dns-query{?dns}" ||
-			strings.Join(e.HTTP, ",") != "h2,h3") {
-			t.Errorf("doh: path %q, HTTP %v", e.DoHPath, e.HTTP)
+			strings.Join(e.HTTP, ",") != "h2,h3" || e.HTTPHost != "127.0.0.1") {
+			t.Errorf("doh: path %q, HTTP %v, host %q", e.DoHPath, e.HTTP, e.HTTPHost)
 		}
 	}
 	if len(d.Records) != 3 {
 		t.Errorf("records %q, want the 3 of the answer", d.Records)
+	}
+}
+
+// An auth server asked by address keeps that address as its name, for TLS
+// and as the DoH host, when its authoritative.arpa answer's hints send the
+// queries to another address: the hint says where to dial, not what the
+// certificate must cover.
+func TestDiscoverAuthByAddressArpaHintIsNotTheName(t *testing.T) {
+	a := "_dns.authoritative.arpa."
+	f := &fakeServer{
+		rcodes: map[string]int{"_dns.resolver.arpa.": dns.RcodeRefused},
+		answers: map[string][]string{a: {
+			a + ` 60 IN SVCB 1 . alpn="h2" port=8443 dohpath="/dns-query{?dns}" oots="doh:40" ipv4hint=192.0.2.99`,
+		}},
+	}
+	cfg := f.target(t)
+	cfg.LookupPTR = func(context.Context, net.IP) string { return "" }
+	d := mustDiscover(t, "127.0.0.1", cfg)
+	var doh *Endpoint
+	for i := range d.Endpoints {
+		if d.Endpoints[i].Transport == KindDoH {
+			doh = &d.Endpoints[i]
+		}
+	}
+	if doh == nil {
+		t.Fatalf("no doh endpoint: %s", epsString(d))
+	}
+	if !doh.IP.Equal(net.ParseIP("192.0.2.99")) {
+		t.Errorf("doh dials %s, want the hint 192.0.2.99", doh.IP)
+	}
+	if doh.SNI != "127.0.0.1" || doh.HTTPHost != "127.0.0.1" {
+		t.Errorf("doh TLS name %q, host %q; want the address asked, 127.0.0.1", doh.SNI, doh.HTTPHost)
 	}
 }
 

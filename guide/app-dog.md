@@ -191,8 +191,9 @@ of server is decided by its answer, not by how it was written:
   SvcParam, or, in an RRset where no record has oots, alpn as a resolver's is
   read, each transport at weight 100 (an "alpn signal"). One given by address
   is asked `_dns.authoritative.arpa. SVCB` first, and its answer, the
-  server's own signal, is used as such, with the address as the TLS name;
-  failing that, it is named by its PTR. `_dns.authoritative.arpa` is an
+  server's own signal, is used as such, with the address asked as the TLS
+  name and DoH host, even where the answer's hints send the queries to
+  another address; failing that, it is named by its PTR. `_dns.authoritative.arpa` is an
   experiment that tdns-auth answers, not a standard. NOTAUTH or REFUSED has the system resolver asked the
   same question. Its endpoints get the shares a tdns resolver would give
   them: each encrypted transport with a weight above 1 has that weight as its
