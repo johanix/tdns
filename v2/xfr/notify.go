@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sync"
 	"syscall"
 	"time"
 
@@ -122,6 +123,7 @@ func RunNotifier(ctx context.Context, cfg NotifierConfig, notifyreqQ <-chan Noti
 		tracker = NewNotifyTracker()
 	}
 	tracker.setDefaults(cfg.Retries, cfg.RetryInterval)
+	ctx, cancel := context.WithCancel(ctx)
 	n := &notifier{
 		ctx:     ctx,
 		sec:     cfg.Security,
@@ -135,6 +137,13 @@ func RunNotifier(ctx context.Context, cfg NotifierConfig, notifyreqQ <-chan Noti
 	// What this run holds when it ends goes back to the tracker, and what an
 	// earlier run handed back is due already.
 	defer tracker.release()
+	// Before that, the sends under way are waited for: the next run would send
+	// them beside the old worker. Cancelling does not interrupt one on the wire
+	// (see SendNotify), so this can take NotifyTimeout.
+	defer func() {
+		cancel()
+		n.workers.Wait()
+	}()
 	n.armTimer(timer)
 
 	for {
@@ -184,6 +193,7 @@ type notifier struct {
 	// has at most one job queued or running (begin and due see to that), so
 	// waiting never holds more jobs than there are targets.
 	running int
+	workers sync.WaitGroup
 	urgent  []notifyJob
 	waiting []notifyJob
 }
@@ -294,7 +304,9 @@ func (n *notifier) pump() {
 			continue
 		}
 		n.running++
+		n.workers.Add(1)
 		go func() {
+			defer n.workers.Done()
 			lgDns.Debug("NOTIFY: sending", "type", dns.TypeToString[job.rrtype], "zone", job.zd.NotifyName(), "target", job.target)
 			a := NotifyOne(n.ctx, job.zd, n.sec, job.rrtype, job.target)
 			select {

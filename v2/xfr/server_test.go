@@ -1,7 +1,6 @@
 package xfr_test
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -244,9 +243,9 @@ func TestPrimaryAndSecondary(t *testing.T) {
 
 	// The secondary's first look finds nothing published; from then on only a
 	// NOTIFY would make it look again soon.
-	for deadline := time.Now().Add(5 * time.Second); atPrimary.soa.Load() == 0; {
+	for deadline := time.Now().Add(5 * time.Second); sz.Status().Err == nil; {
 		if time.Now().After(deadline) {
-			t.Fatal("the secondary never asked for the SOA")
+			t.Fatal("the secondary's first look did not fail")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -398,17 +397,24 @@ func TestAddAndRemoveWhileRunning(t *testing.T) {
 
 	removed := make(chan error, 1)
 	go func() { removed <- secondary.RemoveZone("EXAMPLE") }()
+	// The removal has begun once the zone is no longer answered for.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		rcode := soaRcode(t, secondarySock.addr)
+		if rcode == dns.RcodeRefused {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("SOA of a zone being removed: %s, want REFUSED", dns.RcodeToString[rcode])
+		}
+	}
 	select {
 	case <-removed:
 		t.Fatal("RemoveZone returned while OnUpdate was running")
 	case <-time.After(200 * time.Millisecond):
 	}
-	// The name stays taken until the removal is over, and is not answered for.
+	// The name stays taken until the removal is over.
 	if _, err := secondary.AddZone(secondaryZone); err == nil {
 		t.Error("the zone was added again while it was being removed")
-	}
-	if rcode := soaRcode(t, secondarySock.addr); rcode != dns.RcodeRefused {
-		t.Errorf("SOA of a zone being removed: %s, want REFUSED", dns.RcodeToString[rcode])
 	}
 	close(release)
 	select {
@@ -670,6 +676,7 @@ func TestAxfrInOnABareZone(t *testing.T) {
 // A secondary says why it has no copy, that it has one, that the copy expired and
 // that it is back.
 func TestZoneStatusAndExpiry(t *testing.T) {
+	xfr.ShortenExpireMargin(t, 5*time.Second)
 	// EXPIRE falls between two retries: it is reported without waiting for the
 	// next one.
 	const soa = "example. 3600 IN SOA ns.example. host.example. 100 1 4 10 300"
@@ -965,6 +972,7 @@ func TestSecondaryIsNotConfirmedByAnOlderSerial(t *testing.T) {
 // taken, older or not: a primary restored from a backup does not leave its
 // secondaries dark.
 func TestExpiredCopyIsReplacedByAnOlderSerial(t *testing.T) {
+	xfr.ShortenExpireMargin(t, 5*time.Second)
 	var serial, asked atomic.Int32
 	serial.Store(100)
 	z, next := secondaryOf(t, soaPrimary(t, 4, &serial, &asked))
@@ -989,29 +997,122 @@ func TestExpiredCopyIsReplacedByAnOlderSerial(t *testing.T) {
 	}
 }
 
-// NOTIFY from a primary known only by name is refused unless AllowNotify says
-// who it comes from: said when the zone is added.
-func TestAddZoneWarnsOfAnUpstreamByName(t *testing.T) {
-	var logged bytes.Buffer
-	s := xfr.NewServer(xfr.ServerConfig{Logger: log.New(&logged, "", 0)})
-	allow := []xfr.AclEntry{{Prefix: "192.0.2.1/32", Key: xfr.NOKEY}}
-	for name, c := range map[string]struct {
-		upstream string
-		allow    []xfr.AclEntry
-		warns    bool
-	}{
-		"byname.":      {"ns.example.", nil, true},
-		"byname-port.": {"ns.example.:5353", nil, true},
-		"allowed.":     {"ns.example.", allow, false},
-		"address.":     {"192.0.2.1", nil, false},
-		"address6.":    {"2001:db8::1", nil, false},
-	} {
-		logged.Reset()
-		if _, err := s.AddZone(xfr.ZoneConfig{Name: name, Upstreams: []xfr.PeerConf{{Addr: c.upstream}}, AllowNotify: c.allow}); err != nil {
-			t.Fatal(err)
+// A copy that expires while a round is on, and that the round then confirms, is
+// reported expired and back: the zone did not answer in between.
+func TestExpiryDuringARoundIsReported(t *testing.T) {
+	xfr.ShortenExpireMargin(t, time.Second)
+	soa := rrs(t, "example. 3600 IN SOA ns.example. host.example. 100 1 1 1 300")[0]
+	ns := rrs(t, "example. 3600 IN NS ns.example.")[0]
+	var probes atomic.Int32
+	upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Answer = []dns.RR{soa}
+		if r.Question[0].Qtype != dns.TypeSOA {
+			m.Answer = []dns.RR{soa, ns, soa}
+		} else if probes.Add(1) == 2 {
+			time.Sleep(3500 * time.Millisecond) // past the expiry, within the probe's budget
 		}
-		if got := strings.Contains(logged.String(), "AllowNotify"); got != c.warns {
-			t.Errorf("%s: warned %v, want %v: %q", name, got, c.warns, logged.String())
+		_ = w.WriteMsg(m)
+	})
+	sock := listen(t)
+	serve(t, sock, xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)}), func(dns.Handler) dns.Handler { return upstream })
+
+	_, next := secondaryOf(t, xfr.PeerConf{Addr: sock.addr})
+	for _, want := range []xfr.ZoneState{xfr.ZoneCurrent, xfr.ZoneExpired, xfr.ZoneCurrent} {
+		if st := next(want.String()); st.State != want {
+			t.Fatalf("state %s, want %s", st.State, want)
+		}
+	}
+}
+
+// A transfer that does not go past the copy held leaves that copy in place,
+// whatever serial the probe saw.
+func TestTransferAtTheHeldSerialKeepsTheCopy(t *testing.T) {
+	soa := func(serial int) dns.RR {
+		return rrs(t, fmt.Sprintf("example. 3600 IN SOA ns.example. host.example. %d 1 1 86400 300", serial))[0]
+	}
+	held, newer := soa(100), soa(101)
+	ns := rrs(t, "example. 3600 IN NS ns.example.")[0]
+	first, other := rrs(t, "www.example. 60 IN A 192.0.2.1")[0], rrs(t, "www.example. 60 IN A 192.0.2.2")[0]
+	for what, refuseIxfr := range map[string]bool{"a whole zone to IXFR": false, "AXFR": true} {
+		t.Run(what, func(t *testing.T) {
+			var copied atomic.Bool
+			var pulls, updates atomic.Int32
+			upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				switch qtype := r.Question[0].Qtype; {
+				case qtype == dns.TypeAXFR && !copied.Load():
+					m.Answer = []dns.RR{held, ns, first, held}
+					copied.Store(true)
+				case qtype == dns.TypeIXFR && refuseIxfr:
+					pulls.Add(1)
+					m.Rcode = dns.RcodeRefused
+				case qtype == dns.TypeIXFR, qtype == dns.TypeAXFR:
+					pulls.Add(1)
+					m.Answer = []dns.RR{held, ns, other, held}
+				case copied.Load():
+					m.Answer = []dns.RR{newer}
+				default:
+					m.Answer = []dns.RR{held}
+				}
+				_ = w.WriteMsg(m)
+			})
+			quiet := log.New(io.Discard, "", 0)
+			sock := listen(t)
+			serve(t, sock, xfr.NewServer(xfr.ServerConfig{Logger: quiet}), func(dns.Handler) dns.Handler { return upstream })
+
+			s := xfr.NewServer(xfr.ServerConfig{Logger: quiet, Timing: xfr.Timing{MinRefresh: 1}})
+			run(t, s)
+			z, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: sock.addr}},
+				OnUpdate: func(*xfr.Snapshot, bool) { updates.Add(1) }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The third pull means a whole round has gone by.
+			for end := time.Now().Add(15 * time.Second); pulls.Load() < 3; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("%d pulls", pulls.Load())
+				}
+			}
+			if got := addresses(z.Snapshot(), "www.example."); len(got) != 1 || got[0] != "192.0.2.1" {
+				t.Errorf("www.example. is %v under the held serial, want the first copy's", got)
+			}
+			if n := updates.Load(); n != 1 {
+				t.Errorf("%d updates, want the first copy only", n)
+			}
+		})
+	}
+}
+
+// An upstream given by name may NOTIFY from the addresses it resolves to, with
+// AllowNotify left empty.
+func TestNotifyFromAnUpstreamGivenByName(t *testing.T) {
+	var serial, asked atomic.Int32
+	serial.Store(100)
+	up := soaPrimary(t, 86400, &serial, &asked)
+	_, port, err := net.SplitHostPort(up.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondary := xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)})
+	if _, err := secondary.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: "localhost:" + port}}}); err != nil {
+		t.Fatal(err)
+	}
+	nsock := listen(t)
+	serve(t, nsock, secondary, nil)
+	run(t, secondary)
+
+	notify := new(dns.Msg)
+	notify.SetNotify(zone)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		r, _, err := new(dns.Client).Exchange(notify, nsock.addr)
+		if err == nil && r.Rcode == dns.RcodeSuccess {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("NOTIFY from the upstream's address: %v, %v", r, err)
 		}
 	}
 }

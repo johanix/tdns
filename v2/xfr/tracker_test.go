@@ -234,6 +234,70 @@ func TestNotifyStatusStates(t *testing.T) {
 	}
 }
 
+// A send cut off by the end of a Notifier run is due again, whatever the try
+// before it found.
+func TestNotifyReleasedAfterASetupFailureIsRetrying(t *testing.T) {
+	tr := NewNotifyTracker()
+	zd := &fakeZone{ZoneName: "a.example."}
+	key := soaKey("a.example.", "192.0.2.1:53")
+	tr.begin(key, zd, true)
+	tr.done(key, NotifyAttempt{SetupErr: errors.New("no such key")}, 5, time.Second, time.Now())
+	tr.begin(key, zd, true)
+	tr.release()
+	if s := tr.Status("a.example.")[0]; s.State != "retrying" || s.NextAttempt.IsZero() {
+		t.Errorf("state %q, next %v", s.State, s.NextAttempt)
+	}
+}
+
+// Requests are held per zone, also when the caller names it only by ZoneData.
+func TestNotifyMarkKeepsZonesApart(t *testing.T) {
+	tr := NewNotifyTracker()
+	zones := []string{"a.example.", "b.example."}
+	for _, zone := range zones {
+		tr.Mark(NotifyRequest{ZoneData: &fakeZone{ZoneName: zone}, RRtype: dns.TypeSOA, Downstream: true})
+	}
+	for _, zone := range zones {
+		if !tr.TracksDownstreams(zone) {
+			t.Errorf("the request for %s is gone", zone)
+		}
+	}
+}
+
+// heldZone holds a send up where it reads the zone's notify sources.
+type heldZone struct {
+	fakeZone
+	entered, release chan struct{}
+}
+
+func (z *heldZone) NotifySources() ([]string, string) {
+	z.entered <- struct{}{}
+	<-z.release
+	return nil, ""
+}
+
+// What a run hands back to the tracker is no longer being sent: the next run
+// would send it beside the old worker.
+func TestRunNotifierWaitsForItsSends(t *testing.T) {
+	zd := &heldZone{fakeZone: fakeZone{ZoneName: "a.example."}, entered: make(chan struct{}, 4), release: make(chan struct{})}
+	addr, _ := startCountingSink(t, "udp", 0, dns.RcodeSuccess)
+	q := make(chan NotifyRequest)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = RunNotifier(context.Background(), NotifierConfig{Security: &Keys{}}, q)
+	}()
+	q <- NotifyRequest{ZoneName: zd.ZoneName, ZoneData: zd, RRtype: dns.TypeSOA, Targets: []string{addr}}
+	<-zd.entered
+	close(q)
+	select {
+	case <-done:
+		t.Error("returned with a send under way")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(zd.release)
+	<-done
+}
+
 // A burst waits as queued jobs, not goroutines: no more than notifyMaxInFlight
 // sends run at once, and a job a caller waits on goes ahead of the rest.
 func TestNotifyDispatchIsBounded(t *testing.T) {

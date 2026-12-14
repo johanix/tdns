@@ -117,9 +117,8 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 
 	for _, up := range pr.Upstreams {
 		p := probePlan{up: up, upstream: up.Addr}
-		if _, _, err := net.SplitHostPort(p.upstream); err != nil {
-			// If error, assume no port was specified
-			p.upstream = net.JoinHostPort(p.upstream, DefaultPortForPeer(up))
+		if full := withDefaultPort(p.upstream, DefaultPortForPeer(up)); full != p.upstream {
+			p.upstream = full
 			lg.Debug("DoTransfer: no port specified for upstream, using transport default", "zone", pr.Zone, "upstream", p.upstream)
 		}
 		p.client = new(dns.Client)
@@ -131,7 +130,7 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 		p.client.Timeout = pr.Timeout
 		// XoT peer: probe the SOA over the same verified-TLS channel the
 		// transfer itself will use (same pin/dane/pkix gate).
-		if tlsCfg, terr := pr.Security.ClientTLSConfigForPeer(up); terr != nil {
+		if tlsCfg, terr := clientTLS(pr.Security, up); terr != nil {
 			p.err = &PeerConfigError{Err: terr}
 			plans = append(plans, p)
 			continue
@@ -188,6 +187,11 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 			m := new(dns.Msg)
 			m.SetQuestion(pr.Zone, dns.TypeSOA)
 			if p.keyName != "" {
+				// The provider reads the secret when it signs, so the algorithm
+				// is read now too. A key that is gone fails at the signing.
+				if _, algo, err := pr.Security.TsigForPeer(p.keyName); err == nil {
+					p.tsigAlgo = algo
+				}
 				StampTsigForPeer(m, p.keyName, p.tsigAlgo)
 			}
 			// A copy: binding the source changes the client, and a retry starts
@@ -219,6 +223,9 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 			// Read before cancelProbe, which ends the context whatever happened.
 			budgetSpent := errors.Is(probeCtx.Err(), context.DeadlineExceeded)
 			cancelProbe()
+			if err == nil && p.keyName != "" && r.Rcode == dns.RcodeSuccess && !signedWith(r, p.keyName, p.tsigAlgo) {
+				err = fmt.Errorf("the reply to a query signed with %s is not signed with it", p.keyName)
+			}
 			// Once per upstream, not once per attempt: it is the list of who was
 			// asked, in the error an operator reads.
 			if pass == 0 {
@@ -460,7 +467,7 @@ func BindClientSrc(ctx context.Context, c *dns.Client, upstream string, srcs []s
 
 	switch transport := c.Net; {
 	case strings.HasSuffix(transport, "-tls"):
-		c.Net = strings.TrimSuffix(transport, "-tls") + fam + "-tls"
+		c.Net = "tcp" + fam + "-tls" // XoT, however much of that c.Net already says
 		d.LocalAddr = &net.TCPAddr{IP: src}
 	case strings.HasPrefix(transport, "tcp"):
 		c.Net = "tcp" + fam
@@ -520,4 +527,13 @@ func DialTransferConn(parent context.Context, upstream string, tlsCfg *tls.Confi
 		return nil, false, err
 	}
 	return &dns.Conn{Conn: c}, src != nil, nil
+}
+
+// withDefaultPort is addr, with port added when it names none. An IPv6 address
+// without a port may be written in brackets.
+func withDefaultPort(addr, port string) string {
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+	return net.JoinHostPort(strings.Trim(addr, "[]"), port)
 }

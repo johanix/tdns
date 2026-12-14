@@ -59,10 +59,7 @@ func (l IxfrLimits) resolved() (IxfrLimits, bool) {
 
 // SOAFromApex returns a copy of the apex SOA carrying serial, or nil.
 func SOAFromApex(serial uint32, apex *OwnerData) *dns.SOA {
-	if apex == nil {
-		return nil
-	}
-	rs := apex.RRtypes.GetOnlyRRSet(dns.TypeSOA)
+	rs := OwnerRRset(apex, dns.TypeSOA)
 	if len(rs.RRs) == 0 {
 		return nil
 	}
@@ -121,7 +118,8 @@ func NextChain(zone string, chain []Ixfr, old *Snapshot, newSerial uint32, newDa
 	}
 
 	if newSerial == old.Serial {
-		if len(removed) == 0 && len(added) == 0 {
+		// The delta leaves the SOA out, so it is compared here.
+		if len(removed) == 0 && len(added) == 0 && old.SOA.String() == newSOA.String() {
 			return chain // nothing changed (e.g. signalSynth-only publish): keep history
 		}
 		// Content changed under an unchanged serial: "serial N" is now

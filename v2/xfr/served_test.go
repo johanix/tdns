@@ -2,6 +2,7 @@ package xfr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,7 +15,7 @@ import (
 	core "github.com/johanix/tdns/v2/core"
 )
 
-// The SOA of a version with the shortest EXPIRE there is: held for 125 s, one
+// The SOA of a version with the shortest EXPIRE there is: held for 150 s, one
 // refresh and one retry at the 60 s minimum and the margin.
 func shortLived(t *testing.T, serial uint32) *core.NameMap[OwnerData] {
 	t.Helper()
@@ -24,7 +25,7 @@ func shortLived(t *testing.T, serial uint32) *core.NameMap[OwnerData] {
 func installVersion(z *Served, data *core.NameMap[OwnerData], serial uint32) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	z.install(data, serial, 0)
+	_, _ = z.install(context.Background(), data, serial, 0)
 }
 
 // age makes the copy z holds as old as if d had passed since it was confirmed.
@@ -127,5 +128,22 @@ func TestSleepReportsACopyAlreadyExpired(t *testing.T) {
 		if told.state != ZoneExpired {
 			t.Fatal("a round was started with the expiry not told")
 		}
+	}
+}
+
+// A version received after the attempt's time has run out is not served.
+func TestNothingIsInstalledPastTheDeadline(t *testing.T) {
+	z, err := NewServer(ServerConfig{Logger: log.New(io.Discard, "", 0)}).AddZone(
+		ZoneConfig{Name: testZone, Upstreams: []PeerConf{{Addr: "192.0.2.1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := z.install(ctx, shortLived(t, 1), 1, 0); !errors.Is(err, context.Canceled) || z.Snapshot() != nil {
+		t.Errorf("past the deadline: %v, serving %v", err, z.Snapshot() != nil)
+	}
+	if _, err := z.install(context.Background(), shortLived(t, 1), 1, 0); err != nil || z.Snapshot() == nil {
+		t.Errorf("within it: %v", err)
 	}
 }

@@ -102,7 +102,9 @@ func (zd *Zone) drainTransfer(ctx context.Context, answerChan <-chan *dns.Envelo
 	upstream string, firstSoaSeen bool, abort func(), limit int) (int, *dns.SOA, error) {
 
 	count := 0
+	// The stream's first and last records, to compare when it has ended.
 	var opening *dns.SOA
+	var last dns.RR
 	for {
 		select {
 		case <-ctx.Done():
@@ -132,17 +134,25 @@ func (zd *Zone) drainTransfer(ctx context.Context, answerChan <-chan *dns.Envelo
 
 		case envelope, ok := <-answerChan:
 			if !ok {
-				return count, opening, nil // channel closed: the transfer finished normally
+				// Channel closed: the stream finished. The library ends an AXFR
+				// at any SOA, the zone's version or another.
+				if closing, isSOA := last.(*dns.SOA); isSOA && opening != nil &&
+					(closing.Serial != opening.Serial || !core.EqualNames(closing.Hdr.Name, opening.Hdr.Name)) {
+					return count, opening, fmt.Errorf("ZoneTransferIn %s from %s: the closing SOA, serial %d, does not match the opening one, serial %d",
+						zd.ZoneName, upstream, closing.Serial, opening.Serial)
+				}
+				return count, opening, nil
 			}
 			if envelope.Error != nil {
 				loggerOr(zd.Logger).Printf("ZoneTransfer: zone %s error: %v", zd.ZoneName, envelope.Error)
 				return count, opening, ClarifyError(zd.ZoneName, upstream, envelope.Error)
 			}
 			for _, rr := range envelope.RR {
-				count++
-				if count == 1 {
+				if count == 0 && !firstSoaSeen {
 					opening, _ = rr.(*dns.SOA)
 				}
+				last = rr
+				count++
 				if overCap(count, limit) {
 					// Stopped exactly as a cancelled transfer is, and for the
 					// same reason: walking away from the stream parks the
@@ -211,7 +221,7 @@ func (zd *Zone) OpenTransferStream(ctx context.Context, up PeerConf, msg *dns.Ms
 	}
 	// XoT: a DoT peer gets a verifying TLS config (pin/dane/pkix), and the dial
 	// below is tcp-tls with it. nil => plain TCP (Do53).
-	tlsCfg, terr := in.Security.ClientTLSConfigForPeer(up)
+	tlsCfg, terr := clientTLS(in.Security, up)
 	if terr != nil {
 		return nil, nil, &PeerConfigError{Err: fmt.Errorf("ZoneTransferIn %s: TLS setup for %s: %w", zd.ZoneName, upstream, terr)}
 	}

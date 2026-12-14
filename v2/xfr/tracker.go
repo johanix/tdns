@@ -156,8 +156,13 @@ func ParseNotifyRetryInterval(where, s string) (time.Duration, bool) {
 // of the queue -- a full queue used to drop the NOTIFY, and a dropped NOTIFY is
 // one that is never resent.
 func (t *NotifyTracker) Mark(req NotifyRequest) {
+	// The zone's own name where there is one: ZoneName may be left unset.
+	name := req.ZoneName
+	if req.ZoneData != nil {
+		name = req.ZoneData.NotifyName()
+	}
 	t.mu.Lock()
-	t.pending[req.ZoneName] = req
+	t.pending[name] = req
 	t.mu.Unlock()
 	select {
 	case t.wake <- struct{}{}:
@@ -613,14 +618,15 @@ func (t *NotifyTracker) Status(zone string) []NotifyTargetStatus {
 			LastError:   st.lastError,
 		}
 		// A retry scheduled for a new version outranks giving up on an old
-		// one: the latch is for the log, and stays set until an answer comes.
+		// one, or failing to sign it: the latch is for the log, and stays set
+		// until an answer comes.
 		switch {
 		case st.inFlight:
 			s.State = "sending"
-		case st.setupFailed:
-			s.State = "cannot sign"
 		case !st.due.IsZero():
 			s.State = "retrying"
+		case st.setupFailed:
+			s.State = "cannot sign"
 		case st.givenUp:
 			s.State = "given up"
 		case !st.lastSuccess.IsZero() && st.lastRcode != dns.RcodeSuccess:

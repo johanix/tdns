@@ -39,12 +39,13 @@ func scaleSizes(t *testing.T) []int {
 		if err != nil {
 			t.Fatalf("XFR_INTEROP_SIZES: %v", err)
 		}
-		if n > 0 {
-			if n < minScaleSize {
-				t.Fatalf("XFR_INTEROP_SIZES: %d records is too few; the smallest is %d", n, minScaleSize)
-			}
-			out = append(out, n)
+		if n == 0 {
+			continue
 		}
+		if n < minScaleSize {
+			t.Fatalf("XFR_INTEROP_SIZES: %d records is too few; the smallest is %d", n, minScaleSize)
+		}
+		out = append(out, n)
 	}
 	return out
 }
@@ -130,15 +131,21 @@ func digestOf(records []dns.RR, serial uint32) digest {
 
 func digestAXFR(addr string) (digest, error) {
 	var d digest
+	var opening, last dns.RR
 	soas := 0
 	err := axfrEach(addr, scaleZone, func(rr dns.RR) {
+		last = rr
 		if rr.Header().Rrtype == dns.TypeSOA {
 			if soas++; soas > 1 {
-				return // the closing SOA
+				return // the closing SOA, compared below
 			}
+			opening = rr
 		}
 		d.add(rr)
 	})
+	if err == nil && (soas != 2 || canon(last) != canon(opening)) {
+		err = fmt.Errorf("the transfer opened with %v and closed with %v", opening, last)
+	}
 	return d, err
 }
 
@@ -176,10 +183,14 @@ func watchMemory() func() (objects, mapped uint64) {
 			}
 		}
 	}()
+	// Safe to call again: a phase that fails leaves the stop to a defer.
+	var once sync.Once
 	return func() (uint64, uint64) {
-		close(stop)
-		wg.Wait()
-		sample()
+		once.Do(func() {
+			close(stop)
+			wg.Wait()
+			sample()
+		})
 		return peakObjects, peakMapped
 	}
 }
@@ -295,6 +306,7 @@ func scale(t *testing.T, n int) {
 		t.Helper()
 		before := liveHeap()
 		stop := watchMemory()
+		defer stop()
 		began := time.Now()
 		serial := publish(t, z, records)
 		took := time.Since(began)
@@ -314,6 +326,7 @@ func scale(t *testing.T, n int) {
 	mark := p.rec.mark()
 	serial, began := publishTimed(z, v1, "first version")
 	stop := watchMemory()
+	defer stop()
 	convergence(t, began, serial, bind, nsd)
 	objects, mapped := stop()
 	transfers(mark)
@@ -330,12 +343,7 @@ func scale(t *testing.T, n int) {
 	mark = p.rec.mark()
 	serial, began = publishTimed(z, v2, "15 records changed")
 	convergence(t, began, serial, bind, nsd)
-	transfers(mark)
-	for _, q := range p.rec.since(mark, "") {
-		if q.Kind() != "delta" {
-			t.Errorf("want a delta, got %s", q)
-		}
-	}
+	sent(t, p, mark, "delta", bind, nsd) // one from each
 	want := digestOf(v2, serial)
 	for _, s := range []*secondary{bind, nsd} {
 		have, err := digestAXFR(s.addr())

@@ -7,6 +7,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -111,6 +112,12 @@ type Served struct {
 	// written by the refresh loop only (server_cap.go).
 	maxRecords atomic.Int64
 	refusal    atomic.Pointer[CapRefusal]
+
+	// gate is the upstreams as the NOTIFY gate takes them, set when one is given
+	// by name; named holds what each such name last resolved to, refresh loop
+	// only.
+	gate  atomic.Pointer[[]PeerConf]
+	named map[string][]netip.Addr
 }
 
 // held is the version a zone has and when that was last shown current, as one
@@ -199,9 +206,7 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 	withPort := func(peers []PeerConf, port func(PeerConf) string) []PeerConf {
 		out := append([]PeerConf(nil), peers...)
 		for i, p := range out {
-			if _, _, err := net.SplitHostPort(p.Addr); err != nil {
-				out[i].Addr = net.JoinHostPort(p.Addr, port(p))
-			}
+			out[i].Addr = withDefaultPort(p.Addr, port(p))
 		}
 		return out
 	}
@@ -228,14 +233,6 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 		return nil, fmt.Errorf("xfr: zone %s added twice", name)
 	}
 	s.zones[name] = z
-	if len(conf.AllowNotify) == 0 {
-		for _, p := range upstreams {
-			if _, ok := PeerIP(p.Addr); !ok {
-				s.cfg.Logger.Printf("xfr: zone %s: WARNING: upstream %s is a name and AllowNotify is empty: its NOTIFY will be refused",
-					name, p.Addr)
-			}
-		}
-	}
 	if s.run != nil {
 		s.startRefresh(z)
 	}
@@ -408,7 +405,7 @@ func (z *Served) ixfrLimits() IxfrLimits {
 
 // install makes data the served version, of records records (Snapshot.Records).
 // The caller holds z.mu.
-func (z *Served) install(data *core.NameMap[OwnerData], serial uint32, records int64) *Snapshot {
+func (z *Served) install(ctx context.Context, data *core.NameMap[OwnerData], serial uint32, records int64) (*Snapshot, error) {
 	old := z.current().snap
 	byName := SnapshotData(data)
 	apex := byName[z.ZoneName]
@@ -418,8 +415,13 @@ func (z *Served) install(data *core.NameMap[OwnerData], serial uint32, records i
 		chain = old.IxfrChain
 	}
 	next.IxfrChain = NextChain(z.ZoneName, chain, old, serial, byName, nil, z.ixfrLimits())
+	// Checked at the last moment: a stream that ends as the deadline passes is
+	// read as whole, and building the version takes time of its own.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	z.cur.Store(&held{snap: next, confirmed: time.Now().UnixNano()})
-	return next
+	return next, nil
 }
 
 func (z *Served) notify() {
@@ -444,6 +446,8 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 	var soa *dns.SOA
 	seen := false
 	for _, rr := range records {
+		rr = dns.Copy(rr)
+		rr.Header().Name = oneSpelling(rr.Header().Name)
 		if !dns.IsSubDomain(z.ZoneName, rr.Header().Name) {
 			return 0, fmt.Errorf("xfr: zone %s: %s is not in the zone", z.ZoneName, rr.Header().Name)
 		}
@@ -451,10 +455,7 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 			if soa != nil || core.CanonicalizeName(s.Hdr.Name) != z.ZoneName {
 				return 0, fmt.Errorf("xfr: zone %s: want exactly one SOA, at the apex", z.ZoneName)
 			}
-			soa = dns.Copy(s).(*dns.SOA)
-			rr = soa
-		} else {
-			rr = dns.Copy(rr)
+			soa = s
 		}
 		seen = build.SortFunc(rr, seen)
 	}
@@ -500,7 +501,9 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 	soa.Serial = serial // the record SortFunc put at the apex
 	// What it was given, as tdns/v2 counts a zone file: not capped, since
 	// MaxRecords bounds what a transfer brings in.
-	z.install(build.Data, serial, int64(len(records)))
+	if _, err := z.install(context.Background(), build.Data, serial, int64(len(records))); err != nil {
+		return 0, err
+	}
 	z.notify()
 	return serial, nil
 }
@@ -538,7 +541,7 @@ func (z *Served) saveSerial(serial uint32) error {
 func (z *Served) refreshLoop(ctx context.Context) {
 	var told reported
 	for {
-		wait, err := z.refresh(ctx)
+		wait, err := z.refresh(ctx, &told)
 		if ctx.Err() != nil {
 			return // a round cut short says nothing about the zone
 		}
@@ -554,8 +557,10 @@ func (z *Served) refreshLoop(ctx context.Context) {
 
 // refresh asks the upstreams for the serial, transfers if they are ahead, and
 // returns how long to wait before asking again, and why the round failed.
-func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
+func (z *Served) refresh(ctx context.Context, told *reported) (time.Duration, error) {
 	timing := z.server.cfg.Timing
+	before := z.Status()
+	z.resolveUpstreams(ctx)
 	have := z.current().snap
 	// How long to wait if this round fails.
 	retry := timing.FirstRetry
@@ -579,10 +584,11 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		IncomingSerial: serial, CurrentSerial: serial,
 		// An upstream behind the copy held does not show it current.
 		Refuse: func(soa *dns.SOA) error {
-			if have == nil || expired || soa.Serial == have.Serial || SerialNewer(soa.Serial, have.Serial) {
+			if expired {
 				return nil
 			}
-			return fmt.Errorf("serial %d is %w, %d", soa.Serial, errStepsBack, have.Serial)
+			_, err := goesPast(have, soa.Serial)
+			return err
 		},
 	})
 	if err != nil {
@@ -593,6 +599,7 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 	}
 	if have != nil && res.SOA.Serial == have.Serial {
 		z.confirm()
+		z.lapsed(before, told)
 		return timing.interval(have.SOA.Refresh), nil
 	}
 	// The cap refused this serial already: nothing to do until the upstream
@@ -618,6 +625,7 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		return retry, fmt.Errorf("transfer from %s: %w", res.Peer.Addr, err)
 	}
 	z.confirm()
+	z.lapsed(before, told) // before OnUpdate: the new copy comes after the gap
 	first := have == nil
 	if next != nil {
 		z.endCapHold()
@@ -636,6 +644,56 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		wait = time.Duration(FirstRefresh(uint32(wait/time.Second), rand.Int64N)) * time.Second
 	}
 	return wait, nil
+}
+
+// gatePeers is the upstreams as the NOTIFY gate takes them.
+func (z *Served) gatePeers() []PeerConf {
+	if peers := z.gate.Load(); peers != nil {
+		return *peers
+	}
+	return z.Upstreams
+}
+
+// resolveUpstreams looks up the upstreams given by name, whose addresses may
+// NOTIFY when AllowNotify is empty. A name that does not resolve keeps the
+// addresses it had. Called from the refresh loop only.
+func (z *Served) resolveUpstreams(ctx context.Context) {
+	if len(z.AllowNotify) > 0 {
+		return
+	}
+	var peers []PeerConf
+	byName := false
+	for _, up := range z.Upstreams {
+		if _, ok := PeerIP(up.Addr); ok {
+			peers = append(peers, up)
+			continue
+		}
+		byName = true
+		host, port, err := net.SplitHostPort(up.Addr)
+		if err != nil {
+			continue
+		}
+		lookup, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
+		addrs, err := net.DefaultResolver.LookupNetIP(lookup, "ip", host)
+		cancel()
+		switch {
+		case err == nil:
+			if z.named == nil {
+				z.named = map[string][]netip.Addr{}
+			}
+			z.named[host] = addrs
+		case len(z.named[host]) == 0 && ctx.Err() == nil:
+			lg.Warn("xfr: an upstream does not resolve; its NOTIFY will be refused", "zone", z.ZoneName, "upstream", up.Addr, "err", err)
+		}
+		for _, a := range z.named[host] {
+			peer := up
+			peer.Addr = net.JoinHostPort(a.Unmap().String(), port)
+			peers = append(peers, peer)
+		}
+	}
+	if byName {
+		z.gate.Store(&peers)
+	}
 }
 
 // pull transfers from up: by IXFR when there is a copy to apply a delta to, by
@@ -669,13 +727,14 @@ func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapsh
 		lg.Warn("xfr: IXFR failed; asking for the whole zone", "zone", z.ZoneName, "upstream", up.Addr, "err", err)
 	}
 	serial, records, err := scratch.AxfrIn(ctx, up, in)
-	if err == nil {
-		err = stepsBack(have, serial)
-	}
 	if err != nil {
 		return nil, false, err
 	}
-	return z.install(scratch.Data, serial, records), false, nil
+	if past, err := goesPast(have, serial); !past {
+		return nil, false, err
+	}
+	next, err := z.install(ctx, scratch.Data, serial, records)
+	return next, false, err
 }
 
 func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have *Snapshot, in Inbound) (*Snapshot, bool, error) {
@@ -686,19 +745,20 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 	switch outcome {
 	case IxfrDelta:
 		delta, err := ApplyIxfr(z.ZoneName, have, rrs, have.Serial)
-		if err == nil {
-			err = stepsBack(have, delta.Serial)
+		if err != nil {
+			return nil, false, err
+		}
+		if past, err := goesPast(have, delta.Serial); !past {
+			return nil, false, err
 		}
 		// Kept, not recounted: the copy's count moved by what the delta
 		// changed.
 		records := have.Records - int64(delta.Removed) + int64(delta.Added)
-		if err == nil {
-			err = resultOverCap(z.ZoneName, up.Addr, delta.Serial, records, in.MaxRecords)
-		}
-		if err != nil {
+		if err := resultOverCap(z.ZoneName, up.Addr, delta.Serial, records, in.MaxRecords); err != nil {
 			return nil, false, err
 		}
-		return z.install(delta.Data, delta.Serial, records), true, nil
+		next, err := z.install(ctx, delta.Data, delta.Serial, records)
+		return next, true, err
 	case IxfrFullZone:
 		scratch.Data = core.NewNameMap[OwnerData]()
 		seen := false
@@ -706,19 +766,21 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 			seen = scratch.SortFunc(rr, seen)
 		}
 		soa, err := scratch.TransferredApexSOA(up.Addr)
-		if err == nil {
-			err = stepsBack(have, soa.Serial)
-		}
 		if err != nil {
+			return nil, false, err
+		}
+		if past, err := goesPast(have, soa.Serial); !past {
 			return nil, false, err
 		}
 		// Everything received less the closing SOA, as for an AXFR; the
 		// stream was held to the cap as it came in.
-		return z.install(scratch.Data, soa.Serial, int64(len(rrs)-1)), false, nil
+		next, err := z.install(ctx, scratch.Data, soa.Serial, int64(len(rrs)-1))
+		return next, false, err
 	default: // up to date: its answer is one SOA
 		if len(rrs) > 0 {
 			if soa, ok := rrs[0].(*dns.SOA); ok {
-				return nil, false, stepsBack(have, soa.Serial)
+				_, err := goesPast(have, soa.Serial)
+				return nil, false, err
 			}
 		}
 		return nil, false, nil
@@ -727,13 +789,18 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 
 var errStepsBack = errors.New("older than the copy held")
 
-// stepsBack refuses a transfer older than the copy held: what answered it is not
+// goesPast reports whether a version at serial is to replace the copy held. One
+// at the same serial is not, whatever its records: a downstream at that serial
+// would never fetch them. An older one is an error as well: what answered is not
 // what the probe saw.
-func stepsBack(have *Snapshot, serial uint32) error {
-	if have != nil && SerialNewer(have.Serial, serial) {
-		return fmt.Errorf("serial %d is %w, %d", serial, errStepsBack, have.Serial)
+func goesPast(have *Snapshot, serial uint32) (bool, error) {
+	switch {
+	case have == nil || SerialNewer(serial, have.Serial):
+		return true, nil
+	case serial == have.Serial:
+		return false, nil
 	}
-	return nil
+	return false, fmt.Errorf("serial %d is %w, %d", serial, errStepsBack, have.Serial)
 }
 
 // --- NotifyZone ---
@@ -800,7 +867,7 @@ func (s *Server) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 	switch {
 	case r.Opcode == dns.OpcodeNotify && q.Qtype == dns.TypeSOA && len(z.Upstreams) > 0:
-		ok, rcode, ede, reason := AuthorizeNotify(w, r, z.AllowNotify, z.Upstreams)
+		ok, rcode, ede, reason := AuthorizeNotify(w, r, z.AllowNotify, z.gatePeers())
 		if !ok {
 			lgDns.Warn("xfr: refusing NOTIFY", "zone", z.ZoneName, "from", w.RemoteAddr(), "reason", reason, "ede", ede)
 			refusal := new(dns.Msg)
