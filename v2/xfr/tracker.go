@@ -445,16 +445,46 @@ func (t *NotifyTracker) retire(zone string, rrtype uint16, targets []string) {
 }
 
 // dropIfRetired reports whether a queued job's target was retired while the
-// job waited, and if so drops the target's state: the job is not sent.
-func (t *NotifyTracker) dropIfRetired(key notifyKey) bool {
+// job waited, and if so drops the target's state: the job is not sent. When it
+// is to be sent, zd is the zone the target was last told about, which is not the
+// job's own if that zone was removed and another added under its name while the
+// job waited. zd is nil when nothing is held for the target.
+func (t *NotifyTracker) dropIfRetired(key notifyKey) (zd NotifyZone, dropped bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st := t.targets[key]
-	if st == nil || !st.retired {
-		return false
+	switch {
+	case st == nil:
+		return nil, false
+	case st.retired:
+		t.deleteLocked(key)
+		return nil, true
 	}
-	t.deleteLocked(key)
-	return true
+	return st.zd, false
+}
+
+// release hands back what the Notifier held when its run ended: the sends queued
+// or on the wire. No outcome of theirs will be recorded, so they are due at
+// once, for the next run to send; one retired meanwhile is dropped. A send cut
+// off like this does not count as a try.
+func (t *NotifyTracker) release() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for key, st := range t.targets {
+		switch {
+		case !st.inFlight:
+		case st.retired:
+			t.deleteLocked(key)
+		default:
+			st.inFlight = false
+			if st.again {
+				st.again, st.attempts = false, 0
+			} else {
+				st.attempts--
+			}
+			t.scheduleLocked(key, st, time.Now())
+		}
+	}
 }
 
 // TracksDownstreams reports whether the tracker holds state from the zone's

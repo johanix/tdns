@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,10 +48,10 @@ type ZoneConfig struct {
 	DownstreamAuth []string
 	Sources        []string // addresses to send from, one per family
 
-	// IxfrChainMaxBytes bounds the history kept for outbound IXFR: 0 is
-	// DefaultIxfrChainMaxBytes, negative keeps none. A zone with no Downstreams
-	// keeps none whatever this says: building it costs seconds on a large zone.
-	IxfrChainMaxBytes int
+	// IxfrLimits bounds the history kept for outbound IXFR, until
+	// Served.SetIxfrLimits changes it. A zone with no Downstreams keeps none
+	// whatever this says: building it costs seconds on a large zone.
+	IxfrLimits IxfrLimits
 	// MaxRecords caps the records a transfer may leave a secondary with: data,
 	// RRSIG, NSEC, the SOA once (count.go). 0, or less, is no cap. A transfer
 	// that passes it is stopped as soon as it does, and one whose result would
@@ -93,6 +94,7 @@ type Served struct {
 	server *Server
 	conf   ZoneConfig
 	cur    atomic.Pointer[held]
+	limits atomic.Pointer[IxfrLimits]
 	mu     sync.Mutex // serializes publishing
 	wake   chan struct{}
 	// stop ends the refresh loop, and stopped is closed when it has ended; both
@@ -169,6 +171,8 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 	// The Server's own: the caller may do as it likes with its slices afterwards.
 	conf.AllowNotify, conf.Downstreams = cloneACL(conf.AllowNotify), cloneACL(conf.Downstreams)
 	conf.DownstreamAuth = slices.Clone(conf.DownstreamAuth)
+	conf.Upstreams, conf.Notify = clonePeers(conf.Upstreams), clonePeers(conf.Notify)
+	conf.Sources = slices.Clone(conf.Sources)
 	var keyNames []string
 	for _, acl := range [][]AclEntry{conf.AllowNotify, conf.Downstreams} {
 		for _, e := range acl {
@@ -214,6 +218,7 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 		wake:   make(chan struct{}, 1),
 	}
 	z.maxRecords.Store(int64(max(conf.MaxRecords, 0)))
+	z.SetIxfrLimits(conf.IxfrLimits)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old := s.zones[name]; old != nil {
@@ -247,6 +252,16 @@ func cloneACL(acl []AclEntry) []AclEntry {
 			own.Pins = slices.Clone(id.Pins)
 			out[i].TLSIdentity = &own
 		}
+	}
+	return out
+}
+
+// clonePeers copies a peer list, what its entries point at included.
+func clonePeers(peers []PeerConf) []PeerConf {
+	out := slices.Clone(peers)
+	for i := range out {
+		out[i].PeersRef = slices.Clone(out[i].PeersRef)
+		out[i].Pins = slices.Clone(out[i].Pins)
 	}
 	return out
 }
@@ -379,6 +394,18 @@ func (z *Served) expiresAt(cur held) (time.Time, bool) {
 	return time.Unix(0, cur.confirmed).Add(expire), true
 }
 
+// SetIxfrLimits changes how much IXFR history the zone keeps, from its next
+// version on. It may be called at any time.
+func (z *Served) SetIxfrLimits(limits IxfrLimits) { z.limits.Store(&limits) }
+
+// ixfrLimits is what bounds the history of this zone.
+func (z *Served) ixfrLimits() IxfrLimits {
+	if len(z.Downstreams) == 0 {
+		return IxfrLimits{Records: -1} // nobody may transfer the zone
+	}
+	return *z.limits.Load()
+}
+
 // install makes data the served version, of records records (Snapshot.Records).
 // The caller holds z.mu.
 func (z *Served) install(data *core.NameMap[OwnerData], serial uint32, records int64) *Snapshot {
@@ -386,18 +413,11 @@ func (z *Served) install(data *core.NameMap[OwnerData], serial uint32, records i
 	byName := SnapshotData(data)
 	apex := byName[z.ZoneName]
 	next := &Snapshot{Serial: serial, SOA: SOAFromApex(serial, apex), Apex: apex, Data: byName, Records: records}
-	budget := z.conf.IxfrChainMaxBytes
-	switch {
-	case len(z.Downstreams) == 0:
-		budget = -1 // nobody may transfer the zone
-	case budget == 0:
-		budget = DefaultIxfrChainMaxBytes
-	}
 	var chain []Ixfr
 	if old != nil {
 		chain = old.IxfrChain
 	}
-	next.IxfrChain = NextChain(z.ZoneName, chain, old, serial, byName, budget)
+	next.IxfrChain = NextChain(z.ZoneName, chain, old, serial, byName, nil, z.ixfrLimits())
 	z.cur.Store(&held{snap: next, confirmed: time.Now().UnixNano()})
 	return next
 }
@@ -413,7 +433,9 @@ func (z *Served) notify() {
 // Publish makes records, one of them the apex SOA, the zone's new version: the
 // serial moves past every serial published before, the difference is kept for
 // IXFR, and the downstreams are notified. It returns the serial used. A signed
-// SOA keeps its serial: one that is not newer is an error.
+// SOA keeps its serial: one that is not newer is an error. So is a name with a
+// CNAME beside other records, and an RRset too large for one message.
+// PublishDelta changes part of a zone at far less cost.
 func (z *Served) Publish(records []dns.RR) (uint32, error) {
 	if len(z.Upstreams) > 0 {
 		return 0, fmt.Errorf("xfr: zone %s is a secondary; it has nothing to publish", z.ZoneName)
@@ -439,6 +461,18 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 	if soa == nil {
 		return 0, fmt.Errorf("xfr: zone %s: no apex SOA", z.ZoneName)
 	}
+	conflict := ""
+	build.Data.IterCb(func(name string, od OwnerData) {
+		if cnameConflict(&od) {
+			conflict = name
+		}
+	})
+	if conflict != "" {
+		return 0, fmt.Errorf("xfr: zone %s: %s holds a CNAME beside other records", z.ZoneName, conflict)
+	}
+	if big := OversizeRRsets(build.Data, z.ZoneName); len(big) > 0 {
+		return 0, fmt.Errorf("xfr: zone %s: %s", z.ZoneName, strings.Join(big, "; "))
+	}
 
 	z.mu.Lock()
 	defer z.mu.Unlock()
@@ -446,23 +480,12 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 		return 0, fmt.Errorf("xfr: zone %s has been removed", z.ZoneName)
 	}
 
-	serial := soa.Serial
-	after := func(last uint32) {
-		if !SerialNewer(serial, last) {
-			serial = last + 1
-		}
+	serial, err := z.pastSaved(soa.Serial)
+	if err != nil {
+		return 0, err
 	}
-	if store := z.server.cfg.Serials; store != nil {
-		last, ok, err := store.Load(z.ZoneName)
-		if err != nil {
-			return 0, fmt.Errorf("xfr: zone %s: reading the saved serial: %w", z.ZoneName, err)
-		}
-		if ok {
-			after(last)
-		}
-	}
-	if old := z.current().snap; old != nil {
-		after(old.Serial)
+	if old := z.current().snap; old != nil && !SerialNewer(serial, old.Serial) {
+		serial = old.Serial + 1
 	}
 	// A signature over the SOA covers the serial, and nothing here can sign.
 	if serial != soa.Serial {
@@ -471,11 +494,8 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 				z.ZoneName, soa.Serial, serial)
 		}
 	}
-	// Saved before it is served: a serial that went out must never be reused.
-	if store := z.server.cfg.Serials; store != nil {
-		if err := store.Save(z.ZoneName, serial); err != nil {
-			return 0, fmt.Errorf("xfr: zone %s: saving serial %d: %w", z.ZoneName, serial, err)
-		}
+	if err := z.saveSerial(serial); err != nil {
+		return 0, err
 	}
 	soa.Serial = serial // the record SortFunc put at the apex
 	// What it was given, as tdns/v2 counts a zone file: not capped, since
@@ -483,6 +503,34 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 	z.install(build.Data, serial, int64(len(records)))
 	z.notify()
 	return serial, nil
+}
+
+// pastSaved is serial, or the one after the saved serial when serial is not
+// newer than that.
+func (z *Served) pastSaved(serial uint32) (uint32, error) {
+	store := z.server.cfg.Serials
+	if store == nil {
+		return serial, nil
+	}
+	last, ok, err := store.Load(z.ZoneName)
+	if err != nil {
+		return 0, fmt.Errorf("xfr: zone %s: reading the saved serial: %w", z.ZoneName, err)
+	}
+	if ok && !SerialNewer(serial, last) {
+		serial = last + 1
+	}
+	return serial, nil
+}
+
+// saveSerial is called before a version is served: a serial that went out must
+// never be reused.
+func (z *Served) saveSerial(serial uint32) error {
+	if store := z.server.cfg.Serials; store != nil {
+		if err := store.Save(z.ZoneName, serial); err != nil {
+			return fmt.Errorf("xfr: zone %s: saving serial %d: %w", z.ZoneName, serial, err)
+		}
+	}
+	return nil
 }
 
 // --- refresh ---
@@ -520,12 +568,22 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		serial = have.Serial
 	}
 	z.failed = have == nil // a round that loads the zone clears it below
+	// Past EXPIRE the copy stands for nothing: what an upstream has then is
+	// taken, older or not.
+	expired := have != nil && z.Snapshot() == nil
 
 	res, err := ProbeSOA(ctx, Probe{
 		Zone: z.ZoneName, Upstreams: z.Upstreams, Security: z.server.cfg.Security,
 		Sources: z.conf.Sources, SourceTier: "zone", Timeout: DefaultProbeTimeout,
 		Retries: 1, Delay: func() time.Duration { return time.Second + rand.N(time.Second) },
 		IncomingSerial: serial, CurrentSerial: serial,
+		// An upstream behind the copy held does not show it current.
+		Refuse: func(soa *dns.SOA) error {
+			if have == nil || expired || soa.Serial == have.Serial || SerialNewer(soa.Serial, have.Serial) {
+				return nil
+			}
+			return fmt.Errorf("serial %d is %w, %d", soa.Serial, errStepsBack, have.Serial)
+		},
 	})
 	if err != nil {
 		return retry, err // ctx ended
@@ -533,7 +591,7 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 	if res.SOA == nil {
 		return retry, probeError(res)
 	}
-	if have != nil && !SerialNewer(res.SOA.Serial, have.Serial) {
+	if have != nil && res.SOA.Serial == have.Serial {
 		z.confirm()
 		return timing.interval(have.SOA.Refresh), nil
 	}
@@ -542,6 +600,9 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 	// moved past it, and expires as any copy left behind does.
 	if err := z.capHold(res.SOA.Serial); err != nil {
 		return retry, err
+	}
+	if expired && !SerialNewer(res.SOA.Serial, have.Serial) {
+		have = nil // gone back: the whole zone is taken, as if never loaded
 	}
 
 	next, incremental, err := z.pull(ctx, res.Peer, have)

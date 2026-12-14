@@ -15,7 +15,7 @@ import (
 // Invariants (tdns/docs/2026-07-02-ixfr-support.md):
 //   - IXFR is never a correctness dependency: any doubt (unknown serial,
 //     non-contiguous chain, same-serial content change, serial regression,
-//     over-budget history, UDP) degrades to the full-transfer path or a
+//     history past its limits, UDP) degrades to the full-transfer path or a
 //     single-SOA answer. The worst case is a wasteful transfer, never a
 //     wrong delta.
 //   - Serving reads ONLY the pinned snapshot (IxfrChain / SOA / Data), so a
@@ -28,13 +28,34 @@ import (
 //     ordinary diff content.
 
 const (
-	// DefaultIxfrChainMaxBytes bounds the per-zone retained delta history
-	// (estimated wire bytes) when the holder sets none.
-	DefaultIxfrChainMaxBytes = 1 << 20 // 1 MiB
-	// ixfrChainMaxLinks is a defensive secondary cap on chain length.
-	ixfrChainMaxLinks = 512
-	year68            = 1 << 31 // For RFC1982 (Serial Arithmetic) calculations in 32 bits
+	// DefaultIxfrChainMaxRecords and DefaultIxfrChainMaxDeltas bound the IXFR
+	// history of a zone whose holder sets no limits.
+	DefaultIxfrChainMaxRecords = 100000
+	DefaultIxfrChainMaxDeltas  = 50
+	year68                     = 1 << 31 // For RFC1982 (Serial Arithmetic) calculations in 32 bits
 )
+
+// IxfrLimits bounds the IXFR history of a zone: the records it holds, each one
+// removed or added counting, and the deltas, one for each version. 0 takes the
+// default; a negative value in either keeps no history.
+type IxfrLimits struct {
+	Records int
+	Deltas  int
+}
+
+// resolved fills in the defaults; false: no history is kept.
+func (l IxfrLimits) resolved() (IxfrLimits, bool) {
+	if l.Records < 0 || l.Deltas < 0 {
+		return l, false
+	}
+	if l.Records == 0 {
+		l.Records = DefaultIxfrChainMaxRecords
+	}
+	if l.Deltas == 0 {
+		l.Deltas = DefaultIxfrChainMaxDeltas
+	}
+	return l, true
+}
 
 // SOAFromApex returns a copy of the apex SOA carrying serial, or nil.
 func SOAFromApex(serial uint32, apex *OwnerData) *dns.SOA {
@@ -64,10 +85,12 @@ func SerialNewer(a, b uint32) bool {
 }
 
 // NextChain returns the IXFR history after publishing newData at newSerial over
-// old, trimmed to budget bytes. A nil result means no history: every downstream
-// gets a full transfer until it builds up again. zone is the canonical apex name.
-func NextChain(zone string, chain []Ixfr, old *Snapshot, newSerial uint32, newData map[string]*OwnerData, budget int) []Ixfr {
-	if budget < 0 {
+// old, trimmed to limits. A nil result means no history: every downstream gets a
+// full transfer until it builds up again. zone is the canonical apex name, and
+// changed is as for ComputeChangedDelta: the names to compare, or nil for all.
+func NextChain(zone string, chain []Ixfr, old *Snapshot, newSerial uint32, newData map[string]*OwnerData, changed map[string]bool, limits IxfrLimits) []Ixfr {
+	limits, keep := limits.resolved()
+	if !keep {
 		return nil // retention disabled for this zone
 	}
 	if old == nil || old.SOA == nil {
@@ -79,10 +102,10 @@ func NextChain(zone string, chain []Ixfr, old *Snapshot, newSerial uint32, newDa
 		return nil
 	}
 
-	// Bounded by the budget: a replacement shares no storage with the snapshot
-	// it replaces, so its diff compares every owner, and a delta bigger than
-	// the budget is thrown away below anyway. Stop as soon as it is.
-	removed, added, est, complete := ComputeZoneDeltaBounded(zone, old.Data, newData, budget)
+	// Bounded by the record limit: a replacement shares no storage with the
+	// snapshot it replaces, so its diff compares every owner, and a delta over
+	// the limit is thrown away anyway. Stop as soon as it is.
+	removed, added, records, complete := ComputeChangedDelta(zone, old.Data, newData, changed, limits.Records)
 	if !complete {
 		if newSerial == old.Serial {
 			lg.Error("ixfr: zone content changed without a serial bump; resetting IXFR history",
@@ -91,8 +114,8 @@ func NextChain(zone string, chain []Ixfr, old *Snapshot, newSerial uint32, newDa
 			lg.Error("ixfr: outbound serial did not advance (RFC 1982); resetting IXFR history",
 				"zone", zone, "old", old.Serial, "new", newSerial)
 		} else {
-			lg.Warn("ixfr: single delta exceeds ixfr-chain-max-bytes; resetting IXFR history",
-				"zone", zone, "delta_bytes_at_least", est, "budget", budget)
+			lg.Warn("ixfr: single delta exceeds ixfr-chain-max-records; resetting IXFR history",
+				"zone", zone, "delta_records_at_least", records, "max_records", limits.Records)
 		}
 		return nil
 	}
@@ -117,29 +140,38 @@ func NextChain(zone string, chain []Ixfr, old *Snapshot, newSerial uint32, newDa
 	// An empty delta still appends a link: a serial-only advance (e.g.
 	// outbound-soa-serial=unixtime) is a legal empty difference sequence and
 	// keeps the chain contiguous.
-	link := Ixfr{
+	return appendDelta(zone, chain, Ixfr{
 		FromSerial: old.Serial,
 		ToSerial:   newSerial,
 		FromSOA:    old.SOA, // snapshot-owned; immutable
 		ToSOA:      newSOA,  // fresh copy from SOAFromApex
 		Removed:    removed,
 		Added:      added,
-		EstBytes:   est + estimateRRSize(old.SOA) + estimateRRSize(newSOA),
-	}
-	if link.EstBytes > budget {
-		lg.Warn("ixfr: single delta exceeds ixfr-chain-max-bytes; resetting IXFR history",
-			"zone", zone, "delta_bytes", link.EstBytes, "budget", budget)
+		Records:    records,
+	}, limits)
+}
+
+// appendDelta adds link to the history and drops the oldest deltas until it is
+// within limits, which are resolved. A delta over the record limit leaves no
+// history.
+func appendDelta(zone string, chain []Ixfr, link Ixfr, limits IxfrLimits) []Ixfr {
+	if link.Records > limits.Records {
+		lg.Warn("ixfr: single delta exceeds ixfr-chain-max-records; resetting IXFR history",
+			"zone", zone, "delta_records", link.Records, "max_records", limits.Records)
 		return nil
 	}
 
+	if n := len(chain); n > 0 {
+		link.Moved = chain[n-1].Moved + uint64(chain[n-1].ToSerial-chain[n-1].FromSerial)
+	}
 	chain = append(chain, link)
 	total := 0
 	for i := range chain {
-		total += chain[i].EstBytes
+		total += chain[i].Records
 	}
 	start := 0
-	for total > budget || len(chain)-start > ixfrChainMaxLinks {
-		total -= chain[start].EstBytes
+	for total > limits.Records || len(chain)-start > limits.Deltas {
+		total -= chain[start].Records
 		start++
 	}
 	if start > 0 {
@@ -184,50 +216,67 @@ func sameRRSlice(a, b []dns.RR) bool {
 }
 
 // ComputeZoneDelta returns the RR-level difference between two snapshot owner
-// maps plus an estimated wire size. It leans on the copy-on-write publish
+// maps and the number of records in it. It leans on the copy-on-write publish
 // discipline: an owner that still carries the storage it had before was not
 // touched by any stager, so only changed owners are content-compared (see
 // SharesOwnerStorage for the two levels that check has). The apex SOA
 // RRs are excluded (the IXFR brackets carry the SOA change); apex SOA RRSIGs
 // are included. Output is sorted by owner name then type for determinism.
-func ComputeZoneDelta(zoneName string, oldData, newData map[string]*OwnerData) (removed, added []core.RRset, est int) {
-	removed, added, est, _ = ComputeZoneDeltaBounded(zoneName, oldData, newData, -1)
-	return removed, added, est
+func ComputeZoneDelta(zoneName string, oldData, newData map[string]*OwnerData) (removed, added []core.RRset, records int) {
+	removed, added, records, _ = ComputeZoneDeltaBounded(zoneName, oldData, newData, -1)
+	return removed, added, records
 }
 
 // ComputeZoneDeltaBounded is ComputeZoneDelta with a size limit: it stops as
-// soon as the estimate passes limit and reports complete=false, with a partial
+// soon as the delta holds more than limit records and reports complete=false, with a partial
 // result the caller must not use. A negative limit means no limit.
-func ComputeZoneDeltaBounded(zoneName string, oldData, newData map[string]*OwnerData, limit int) (removed, added []core.RRset, est int, complete bool) {
+func ComputeZoneDeltaBounded(zoneName string, oldData, newData map[string]*OwnerData, limit int) (removed, added []core.RRset, records int, complete bool) {
+	return ComputeChangedDelta(zoneName, oldData, newData, nil, limit)
+}
+
+// ComputeChangedDelta is ComputeZoneDeltaBounded for a caller that knows where
+// the two maps can differ. With changed non-nil it compares those names and no
+// others, so the work grows with them and not with the zone: a listed name that
+// is the same in both adds nothing, and a name that differs but is not listed is
+// missing from the result. A nil changed compares every name.
+func ComputeChangedDelta(zoneName string, oldData, newData map[string]*OwnerData, changed map[string]bool, limit int) (removed, added []core.RRset, records int, complete bool) {
 	type ownerPair struct {
 		name     string
 		old, new *OwnerData
 	}
 	var pairs []ownerPair
-	for name, nod := range newData {
-		ood := oldData[name]
+	look := func(name string, ood, nod *OwnerData) {
 		if ood == nod || SharesOwnerStorage(ood, nod) {
-			continue // COW: shared storage == untouched owner
+			return // COW: shared storage == untouched owner
 		}
 		pairs = append(pairs, ownerPair{name, ood, nod})
 	}
-	for name, ood := range oldData {
-		if _, ok := newData[name]; !ok {
-			pairs = append(pairs, ownerPair{name, ood, nil})
+	if changed != nil {
+		for name := range changed {
+			look(name, oldData[name], newData[name])
+		}
+	} else {
+		for name, nod := range newData {
+			look(name, oldData[name], nod)
+		}
+		for name, ood := range oldData {
+			if _, ok := newData[name]; !ok {
+				look(name, ood, nil)
+			}
 		}
 	}
 	sort.Slice(pairs, func(i, j int) bool { return pairs[i].name < pairs[j].name })
 
 	for _, p := range pairs {
-		rem, add, sz := diffOwner(zoneName, p.name, p.old, p.new)
+		rem, add, n := diffOwner(zoneName, p.name, p.old, p.new)
 		removed = append(removed, rem...)
 		added = append(added, add...)
-		est += sz
-		if limit >= 0 && est > limit {
-			return nil, nil, est, false
+		records += n
+		if limit >= 0 && records > limit {
+			return nil, nil, records, false
 		}
 	}
-	return removed, added, est, true
+	return removed, added, records, true
 }
 
 func OwnerTypes(od *OwnerData) []uint16 {
@@ -255,7 +304,7 @@ func OwnerRRset(od *OwnerData, t uint16) core.RRset {
 
 // diffOwner computes per-RRset removed/added RRs for one owner name. Either
 // side may be nil (owner added or deleted).
-func diffOwner(zoneName, name string, old, new *OwnerData) (removed, added []core.RRset, est int) {
+func diffOwner(zoneName, name string, old, new *OwnerData) (removed, added []core.RRset, records int) {
 	types := map[uint16]bool{}
 	for _, t := range OwnerTypes(old) {
 		types[t] = true
@@ -281,12 +330,12 @@ func diffOwner(zoneName, name string, old, new *OwnerData) (removed, added []cor
 	if len(nsecRem) > 0 || len(nsecSigRem) > 0 {
 		rs := core.RRset{Name: name, Class: dns.ClassINET, RRtype: dns.TypeNSEC, RRs: nsecRem, RRSIGs: nsecSigRem}
 		removed = append(removed, rs)
-		est += rrsetWireEstimate(rs)
+		records += rrsetRecords(rs)
 	}
 	if len(nsecAdd) > 0 || len(nsecSigAdd) > 0 {
 		rs := core.RRset{Name: name, Class: dns.ClassINET, RRtype: dns.TypeNSEC, RRs: nsecAdd, RRSIGs: nsecSigAdd}
 		added = append(added, rs)
-		est += rrsetWireEstimate(rs)
+		records += rrsetRecords(rs)
 	}
 
 	apexSOA := name == zoneName
@@ -306,15 +355,15 @@ func diffOwner(zoneName, name string, old, new *OwnerData) (removed, added []cor
 		if len(remRRs) > 0 || len(remSigs) > 0 {
 			rs := core.RRset{Name: name, Class: dns.ClassINET, RRtype: t, RRs: remRRs, RRSIGs: remSigs}
 			removed = append(removed, rs)
-			est += rrsetWireEstimate(rs)
+			records += rrsetRecords(rs)
 		}
 		if len(addRRs) > 0 || len(addSigs) > 0 {
 			rs := core.RRset{Name: name, Class: dns.ClassINET, RRtype: t, RRs: addRRs, RRSIGs: addSigs}
 			added = append(added, rs)
-			est += rrsetWireEstimate(rs)
+			records += rrsetRecords(rs)
 		}
 	}
-	return removed, added, est
+	return removed, added, records
 }
 
 // RRDiff returns the string-keyed set difference between two RR slices:
@@ -342,16 +391,7 @@ func RRDiff(a, b []dns.RR) (onlyA, onlyB []dns.RR) {
 	return onlyA, onlyB
 }
 
-func rrsetWireEstimate(rs core.RRset) int {
-	sz := 0
-	for _, rr := range rs.RRs {
-		sz += estimateRRSize(rr)
-	}
-	for _, rr := range rs.RRSIGs {
-		sz += estimateRRSize(rr)
-	}
-	return sz
-}
+func rrsetRecords(rs core.RRset) int { return len(rs.RRs) + len(rs.RRSIGs) }
 
 // ixfrQuerySOA returns the SOA the client presented in the IXFR query's
 // authority section (the serial it currently holds), or nil.
@@ -386,7 +426,9 @@ func DeltaSteps(snap *Snapshot, clientSerial uint32) (steps []Ixfr, ok bool) {
 			start = i
 		}
 	}
-	if start < 0 {
+	// Moved: the serial has been all the way round since the history began, so
+	// a version trimmed from it may have had this one too.
+	if start < 0 || chain[start].Moved >= 1<<32 {
 		return nil, false
 	}
 	for i := start; i < len(chain); i++ {

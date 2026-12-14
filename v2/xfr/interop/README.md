@@ -21,7 +21,8 @@ Every case compares an AXFR from the secondary with what was published.
 |---|---|
 | `cases_test.go` | first load, IXFR deltas, removals, the same serial again, large changes, IXFR asked over UDP, NOTIFY keys of two targets on one address |
 | `refused_test.go` | wrong and unknown TSIG keys, unsigned, sources outside the ACL, hmac-sha512 |
-| `history_test.go` | a secondary behind the IXFR history, the byte budget, the 512-version cap |
+| `history_test.go` | a secondary behind the IXFR history, the record and delta limits |
+| `delta_test.go` | a zone changed with `PublishDelta` |
 | `runtime_test.go` | restart of either side, AddZone and RemoveZone while running, bursts |
 | `names_test.go` | uncommon names and RR types |
 | `scale_test.go` | time and memory on large zones |
@@ -30,7 +31,8 @@ Every case compares an AXFR from the secondary with what was published.
 ## Large zones
 
 `XFR_INTEROP_SIZES` is a comma separated list of zone sizes in records, default
-`100000`; `0` runs none. 1M records takes about 4 minutes and 9 GB:
+`100000`; `0` runs none, and the smallest size is `100`. 1M records takes about
+4 minutes and 9 GB:
 
 ```
 XFR_INTEROP=1 XFR_INTEROP_SIZES=1000000 go test -count=1 -v -timeout 40m -run TestScale ./interop/

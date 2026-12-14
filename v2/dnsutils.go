@@ -244,6 +244,15 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 				"zone", zd.ZoneName, "owner", name)
 		}
 	}
+	// An RRset too large to serve, likewise: refused in a zone this server
+	// authors, and warned about in a secondary's copy of its primary's.
+	for _, big := range oversizeRRsets(zd.Data, zd.ZoneName) {
+		if zd.ZoneType != Secondary {
+			return false, 0, fmt.Errorf("zone %s: %s", zd.ZoneName, big)
+		}
+		lgDns.Warn("zone load: "+big+", as the primary sent it; full transfers of this zone will fail",
+			"zone", zd.ZoneName)
+	}
 	// A transport signal the operator wrote is served as written; what a
 	// resolver will read differently from what it says is warned about.
 	for name, od := range zd.Data.Items() {

@@ -99,17 +99,34 @@ func (r request) String() string {
 type recorder struct {
 	mu   sync.Mutex
 	reqs []request
+	open int // transfers whose handler has not returned: not in reqs yet
+	// hold, when set, keeps a transfer that starts after its first message,
+	// until the channel is closed.
+	hold chan struct{}
+}
+
+// lockSettled locks rec.mu once no transfer is under way. A request is recorded
+// when its handler returns, which can be after the secondary has the zone. One
+// still running after the wait is left out.
+func (rec *recorder) lockSettled() {
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
+		rec.mu.Lock()
+		if rec.open == 0 || time.Now().After(end) {
+			return
+		}
+		rec.mu.Unlock()
+	}
 }
 
 func (rec *recorder) mark() int {
-	rec.mu.Lock()
+	rec.lockSettled()
 	defer rec.mu.Unlock()
 	return len(rec.reqs)
 }
 
 // since returns the requests of label (all with "") recorded after mark.
 func (rec *recorder) since(mark int, label string) []request {
-	rec.mu.Lock()
+	rec.lockSettled()
 	defer rec.mu.Unlock()
 	var out []request
 	for _, r := range rec.reqs[mark:] {
@@ -123,7 +140,8 @@ func (rec *recorder) since(mark int, label string) []request {
 // recWriter counts what goes back to one transfer request.
 type recWriter struct {
 	dns.ResponseWriter
-	req *request
+	req  *request
+	hold chan struct{}
 }
 
 func (w *recWriter) Unwrap() dns.ResponseWriter { return w.ResponseWriter }
@@ -137,7 +155,11 @@ func (w *recWriter) WriteMsg(m *dns.Msg) error {
 			w.req.SOAs++
 		}
 	}
-	return w.ResponseWriter.WriteMsg(m)
+	err := w.ResponseWriter.WriteMsg(m)
+	if w.req.Msgs == 1 && w.hold != nil {
+		<-w.hold
+	}
+	return err
 }
 
 func (w *recWriter) Write(b []byte) (int, error) {
@@ -166,11 +188,16 @@ func (rec *recorder) wrap(label string, h dns.Handler) dns.Handler {
 		if t := r.IsTsig(); t != nil {
 			req.Tsig = t.Hdr.Name
 		}
+		rec.mu.Lock()
+		rec.open++
+		hold := rec.hold
+		rec.mu.Unlock()
 		began := time.Now()
-		h.ServeDNS(&recWriter{ResponseWriter: w, req: &req}, r)
+		h.ServeDNS(&recWriter{ResponseWriter: w, req: &req, hold: hold}, r)
 		req.Took = time.Since(began)
 		rec.mu.Lock()
 		rec.reqs = append(rec.reqs, req)
+		rec.open--
 		rec.mu.Unlock()
 	})
 }

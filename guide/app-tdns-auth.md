@@ -8,7 +8,8 @@ feature set:
 1. Inbound and outbound NOTIFY support. Inbound and outbound AXFR
    and IXFR (RFC 1995) support, optionally TSIG-authenticated.
    Outbound, deltas are served from a per-zone chain retained across
-   publishes and bounded by `ixfr-chain-max-bytes`; inbound, a
+   publishes and bounded by `ixfr-chain-max-records` and
+   `ixfr-chain-max-deltas`; inbound, a
    secondary asks for a delta by default (the `request-ixfr` zone
    option). Neither direction is a correctness dependency: any doubt
    about the delta degrades to a full transfer. A secondary zone may

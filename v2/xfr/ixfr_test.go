@@ -135,6 +135,25 @@ func TestDeltaStepsRefusesAnAmbiguousStart(t *testing.T) {
 	}
 }
 
+// Trimming the history must not make a serial that was used before look as if
+// it had been used once.
+func TestTrimmedHistoryDoesNotServeAReusedSerial(t *testing.T) {
+	serials := []uint32{0, 1610612736, 3221225472, 0, 1}
+	soa := func(serial uint32) *dns.SOA { return testRRs(t, testSOA(serial))[0].(*dns.SOA) }
+	var chain []Ixfr
+	for i := 1; i < len(serials); i++ {
+		chain = appendDelta(testZone, chain, Ixfr{FromSerial: serials[i-1], ToSerial: serials[i],
+			FromSOA: soa(serials[i-1]), ToSOA: soa(serials[i])}, IxfrLimits{Records: 100, Deltas: 3})
+	}
+	snap := &Snapshot{Serial: 1, IxfrChain: chain}
+	if steps, ok := DeltaSteps(snap, 0); ok {
+		t.Errorf("serial 0, whose first version is no longer kept, got %d steps", len(steps))
+	}
+	if steps, ok := DeltaSteps(snap, 1610612736); !ok || len(steps) != 3 {
+		t.Errorf("a serial used once: %d steps, %v; want 3", len(steps), ok)
+	}
+}
+
 // tcpUpstream serves h over TCP, as a primary.
 func tcpUpstream(t *testing.T, h dns.HandlerFunc) PeerConf {
 	t.Helper()
@@ -230,5 +249,44 @@ func TestApplyIxfrCountsTheChange(t *testing.T) {
 	}
 	if got, want := recordsIn(delta.Data), 3-delta.Removed+delta.Added; got != want {
 		t.Errorf("the new version holds %d records, the base's 3 moved by the delta is %d", got, want)
+	}
+}
+
+// With a list of changed names only those are compared; without one, all are.
+func TestComputeChangedDelta(t *testing.T) {
+	const (
+		ns   = "example. 60 IN NS ns.example."
+		kept = "kept.example. 60 IN A 192.0.2.1"
+		old  = "a.example. 60 IN A 192.0.2.2"
+		now  = "a.example. 60 IN A 192.0.2.3"
+		gone = "gone.example. 60 IN A 192.0.2.4"
+		born = "born.example. 60 IN A 192.0.2.5"
+	)
+	before := testSnapshot(t, 7, ns, kept, old, gone).Data
+	after := testSnapshot(t, 8, ns, kept, now, born).Data
+	count := func(changed map[string]bool) (int, int, int) {
+		removed, added, records, complete := ComputeChangedDelta(testZone, before, after, changed, -1)
+		if !complete {
+			t.Fatal("not complete without a limit")
+		}
+		return len(removed), len(added), records
+	}
+	check := func(what string, changed map[string]bool, removed, added, records int) {
+		t.Helper()
+		if r, a, n := count(changed); r != removed || a != added || n != records {
+			t.Errorf("%s: %d removed, %d added, %d records; want %d, %d, %d", what, r, a, n, removed, added, records)
+		}
+	}
+	check("no list", nil, 2, 2, 4)
+	check("the names that differ", map[string]bool{"a.example.": true, "gone.example.": true, "born.example.": true}, 2, 2, 4)
+	// A name listed for nothing, or in neither version, adds nothing; a name
+	// left off the list is not looked at.
+	check("one name of three, and two that do not differ",
+		map[string]bool{"gone.example.": true, "kept.example.": true, "nowhere.example.": true}, 1, 0, 1)
+	check("an empty list", map[string]bool{}, 0, 0, 0)
+
+	if _, _, _, complete := ComputeChangedDelta(testZone, before, after,
+		map[string]bool{"a.example.": true, "gone.example.": true, "born.example.": true}, 3); complete {
+		t.Error("4 records are within a limit of 3")
 	}
 }

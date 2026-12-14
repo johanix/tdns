@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"syscall"
 	"time"
 
@@ -12,7 +13,8 @@ import (
 
 // NotifyZone is a zone as the NOTIFY sender sees it. An implementation must be
 // comparable, a pointer for instance: the tracker tells one zone's state from
-// another's with ==, and keys maps by it.
+// another's with ==, and keys maps by it. RunNotifier sends nothing it would
+// have to track for one that is not.
 type NotifyZone interface {
 	// NotifyName is the canonical apex name.
 	NotifyName() string
@@ -130,6 +132,10 @@ func RunNotifier(ctx context.Context, cfg NotifierConfig, notifyreqQ <-chan Noti
 	timer.Stop()
 	prune := time.NewTicker(notifyPruneInterval)
 	defer prune.Stop()
+	// What this run holds when it ends goes back to the tracker, and what an
+	// earlier run handed back is due already.
+	defer tracker.release()
+	n.armTimer(timer)
 
 	for {
 		select {
@@ -246,6 +252,14 @@ func (n *notifier) handle(nr NotifyRequest, downstream bool) {
 		}
 		return
 	}
+	// The tracker compares zones with == and keys maps by them. One that cannot
+	// be compared would panic there, in the loop every zone's NOTIFY goes
+	// through.
+	if !reflect.ValueOf(zd).Comparable() {
+		lgDns.Error("NotifierEngine: not sending: the NotifyZone is not comparable",
+			"zone", zd.NotifyName(), "type", fmt.Sprintf("%T", zd))
+		return
+	}
 	for _, dst := range nr.Targets {
 		if n.tracker.begin(notifyKey{zone: zd.NotifyName(), target: dst, rrtype: nr.RRtype}, zd, downstream) {
 			n.launch(notifyJob{zd: zd, rrtype: nr.RRtype, target: dst})
@@ -276,7 +290,7 @@ func (n *notifier) pump() {
 		default:
 			return
 		}
-		if n.dropStale(job) {
+		if n.dropStale(&job) {
 			continue
 		}
 		n.running++
@@ -294,17 +308,22 @@ func (n *notifier) pump() {
 // dropStale reports whether a queued job is no longer wanted, and settles it:
 // a tracked target retired while its job waited (its state is dropped), or a
 // waiting caller that has gone (its slot in the batch counts as failed, so the
-// batch still completes).
-func (n *notifier) dropStale(job notifyJob) bool {
+// batch still completes). A tracked job still wanted is given the zone its
+// target was last told about.
+func (n *notifier) dropStale(job *notifyJob) bool {
 	if b := job.batch; b != nil {
 		ctx := b.req.Ctx
 		if ctx == nil || ctx.Err() == nil {
 			return false
 		}
-		n.settle(job, NotifyAttempt{Err: fmt.Errorf("not sent: the caller stopped waiting: %w", ctx.Err())})
+		n.settle(*job, NotifyAttempt{Err: fmt.Errorf("not sent: the caller stopped waiting: %w", ctx.Err())})
 		return true
 	}
-	return n.tracker.dropIfRetired(notifyKey{zone: job.zd.NotifyName(), target: job.target, rrtype: job.rrtype})
+	zd, dropped := n.tracker.dropIfRetired(notifyKey{zone: job.zd.NotifyName(), target: job.target, rrtype: job.rrtype})
+	if zd != nil {
+		job.zd = zd
+	}
+	return dropped
 }
 
 func (n *notifier) finish(r notifyResult) {

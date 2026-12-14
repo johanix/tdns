@@ -220,12 +220,11 @@ func (zd *ZoneData) updateIxfrChainLocked(old *zoneSnapshot, newSerial uint32, n
 	epochReset := zd.wsIxfrEpochReset
 	zd.wsIxfrEpochReset = false
 
-	budget := zd.ixfrBudget()
 	// A wholesale replace (refresh/reload/AXFR-in) of a zone without
 	// ixfr-from-differences starts a new epoch. With the option a replace is
 	// diffed like any other publish: the guards in NextChain cover what can go
 	// wrong across it (#1006).
-	if budget >= 0 && epochReset {
+	if epochReset {
 		zd.IxfrChain = nil
 		return
 	}
@@ -233,7 +232,7 @@ func (zd *ZoneData) updateIxfrChainLocked(old *zoneSnapshot, newSerial uint32, n
 	if old != nil {
 		prev = &old.Snapshot
 	}
-	zd.IxfrChain = xfr.NextChain(zd.ZoneName, zd.IxfrChain, prev, newSerial, newData, budget)
+	zd.IxfrChain = xfr.NextChain(zd.ZoneName, zd.IxfrChain, prev, newSerial, newData, zd.changedNamesLocked(old), zd.ixfrLimits)
 }
 
 func ixfrDeltaSteps(snap *zoneSnapshot, clientSerial uint32) ([]Ixfr, bool) {

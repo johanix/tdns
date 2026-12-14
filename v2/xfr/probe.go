@@ -37,6 +37,9 @@ type Probe struct {
 	// Unanswered reports whether a failed probe is one a second try can cure.
 	// nil means: a timeout over UDP.
 	Unanswered func(network string, err error, budgetSpent bool) bool
+	// Refuse, if set, passes over an upstream whose SOA it returns an error
+	// for, as one that answered without a usable SOA.
+	Refuse func(*dns.SOA) error
 	// Serials, for the log line of the serial check only.
 	IncomingSerial, CurrentSerial uint32
 }
@@ -251,6 +254,13 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 					continue
 				}
 				if soa, ok := r.Answer[0].(*dns.SOA); ok && core.EqualNames(soa.Hdr.Name, dns.Fqdn(pr.Zone)) {
+					if pr.Refuse != nil {
+						if err := pr.Refuse(soa); err != nil {
+							lg.Info("DoTransfer: SOA refused, trying next upstream", "zone", pr.Zone, "upstream", upstream, "err", err)
+							res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: err})
+							continue
+						}
+					}
 					lg.Info("DoTransfer: serial check", "zone", pr.Zone, "upstream", upstream, "notify_serial", soa.Serial, "incoming_serial", pr.IncomingSerial, "current_serial", pr.CurrentSerial)
 					res.SOA, res.Peer = soa, up
 					res.Peer.Addr = upstream // with the port: what answered, and can be dialled
@@ -463,23 +473,25 @@ func BindClientSrc(ctx context.Context, c *dns.Client, upstream string, srcs []s
 	return src
 }
 
-// DialTransferConn dials upstream with the source address bound, returning a
-// *dns.Conn ready to hand to dns.Transfer. tlsCfg non-nil selects XoT.
+// DialTransferConn dials upstream under parent and returns a *dns.Conn ready to
+// hand to dns.Transfer, whose own dial takes no context. It sends from the first
+// of srcs that matches the upstream's family, and bound says whether one did.
+// tlsCfg non-nil selects XoT.
 //
-// The network is pinned to the source's family. Dialling "tcp" with a v4
-// LocalAddr and letting the resolver hand back a v6 destination (or the
-// reverse) is a guaranteed failure, and for a dual-stack hostname upstream that
-// is not a hypothetical. The hostname is still what gets dialled, so SNI and
-// certificate verification on the XoT path are unchanged.
-func DialTransferConn(parent context.Context, upstream string, tlsCfg *tls.Config, srcs []string, timeout time.Duration) (*dns.Conn, error) {
+// With a source, the network is pinned to the source's family. Dialling "tcp"
+// with a v4 LocalAddr and letting the resolver hand back a v6 destination (or
+// the reverse) is a guaranteed failure, and for a dual-stack hostname upstream
+// that is not a hypothetical. The hostname is still what gets dialled, so SNI
+// and certificate verification on the XoT path are unchanged.
+func DialTransferConn(parent context.Context, upstream string, tlsCfg *tls.Config, srcs []string, timeout time.Duration) (conn *dns.Conn, bound bool, err error) {
 	if timeout == 0 {
 		timeout = 2 * time.Second
 	}
 	if parent == nil {
 		parent = context.Background()
 	}
-	// Derive from the caller's context, so a shutdown landing in a bound-source
-	// dial returns immediately instead of waiting out the full dial timeout.
+	// Derive from the caller's context, so a shutdown landing in the dial
+	// returns immediately instead of waiting out the full dial timeout.
 	//
 	// The ctx has to reach the CONNECT, not just the lookup: for an IP-literal
 	// upstream -- the common case -- PickTransferSrc does no resolution at all,
@@ -489,23 +501,23 @@ func DialTransferConn(parent context.Context, upstream string, tlsCfg *tls.Confi
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
+	d := &net.Dialer{Timeout: timeout}
 	src, network := PickTransferSrc(ctx, nil, upstream, srcs)
 	if src == nil {
-		return nil, nil // no matching family; caller leaves Conn nil and In() dials
+		network = "tcp" // no source, or none of the upstream's family
+	} else {
+		d.LocalAddr = &net.TCPAddr{IP: src}
 	}
-	d := &net.Dialer{Timeout: timeout, LocalAddr: &net.TCPAddr{IP: src}}
 
+	var c net.Conn
 	if tlsCfg != nil {
 		td := &tls.Dialer{NetDialer: d, Config: tlsCfg}
-		c, err := td.DialContext(ctx, network, upstream)
-		if err != nil {
-			return nil, err
-		}
-		return &dns.Conn{Conn: c}, nil
+		c, err = td.DialContext(ctx, network, upstream)
+	} else {
+		c, err = d.DialContext(ctx, network, upstream)
 	}
-	c, err := d.DialContext(ctx, network, upstream)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &dns.Conn{Conn: c}, nil
+	return &dns.Conn{Conn: c}, src != nil, nil
 }

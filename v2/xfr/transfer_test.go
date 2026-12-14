@@ -57,6 +57,29 @@ func TestTransferStreamClosesWhatItCannotWriteTo(t *testing.T) {
 	}
 }
 
+// The dial of a transfer is under the caller's context, with a source address to
+// bind or without one: the library's own dial would connect whatever ctx says.
+func TestTransferStreamDialsUnderTheContext(t *testing.T) {
+	for what, sources := range map[string][]string{"no source": nil, "a source": {"127.0.0.1"}} {
+		t.Run(what, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			msg := new(dns.Msg)
+			msg.SetAxfr(testZone)
+			_, _, err = (&Zone{ZoneName: testZone}).OpenTransferStream(ctx,
+				PeerConf{Addr: l.Addr().String(), Key: NOKEY}, msg, Inbound{Sources: sources})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("with a cancelled context: %v", err)
+			}
+		})
+	}
+}
+
 // client is a ResponseWriter whose writes fail with err.
 type client struct{ err error }
 

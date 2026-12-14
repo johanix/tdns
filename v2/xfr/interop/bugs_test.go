@@ -35,7 +35,7 @@ func TestDuplicateSpellingLostByIXFR(t *testing.T) {
 		kind   string
 	}{{"history off", -1, "full"}, {"with IXFR", 0, "delta"}} {
 		t.Run(c.name, func(t *testing.T) {
-			r := newPair(t, zone, "", func(z *xfr.ZoneConfig) { z.IxfrChainMaxBytes = c.budget })
+			r := newPair(t, zone, "", func(z *xfr.ZoneConfig) { z.IxfrLimits.Records = c.budget })
 			serial := r.publish(with(baseZone(zone), twice...))
 			r.start()
 			r.converged(serial, with(baseZone(zone), twice...))
@@ -56,16 +56,16 @@ func TestDuplicateSpellingLostByIXFR(t *testing.T) {
 	}
 }
 
-// An RRset of 64 to 65 KB can be served in one TCP response and may be spread
-// over several messages of a transfer. Publish accepts it, and the transfer out
-// sends it in a message of its own.
+// An RRset between 64000 bytes and xfr.MaxRRsetSize is larger than the transfer
+// out fills a message to. Publish accepts it, and the transfer out sends it in a
+// message of its own.
 func TestRRsetPast64000Bytes(t *testing.T) {
 	requireRig(t)
 	const under, over = "under.test.", "over.test."
 	rrset := func(zone string, n int) []string {
 		var out []string
 		for i := range n {
-			chunk := `"` + fmt.Sprintf("%03d", i) + strings.Repeat("x", 242) + `"`
+			chunk := `"` + fmt.Sprintf("%03d", i) + strings.Repeat("x", 241) + `"`
 			out = append(out, fmt.Sprintf("big.%s 300 IN TXT %s %s %s %s", zone, chunk, chunk, chunk, chunk))
 		}
 		return out
@@ -77,7 +77,7 @@ func TestRRsetPast64000Bytes(t *testing.T) {
 	nsd := newNSD(t, "nsd", p.secZone("nsd", under, key), p.secZone("nsd", over, key))
 	content := map[string][]string{
 		under: with(baseZone(under), rrset(under, 60)...), // 60 KB: the control
-		over:  with(baseZone(over), rrset(over, 64)...),   // 65 KB
+		over:  with(baseZone(over), rrset(over, 64)...),   // 64.3 KB
 	}
 	serial := map[string]uint32{}
 	for name, lines := range content {

@@ -232,6 +232,7 @@ func TestLifecycle(t *testing.T) {
 	})
 
 	step("large change past the history: 30000 names added", func(t *testing.T) {
+		r.zone.SetIxfrLimits(xfr.IxfrLimits{Records: 30000})
 		change(t, with(lines, hosts(zone, "huge", 30000)...), "full")
 	})
 
