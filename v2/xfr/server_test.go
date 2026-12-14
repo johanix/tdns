@@ -1,7 +1,6 @@
 package xfr_test
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -1087,29 +1086,33 @@ func TestTransferAtTheHeldSerialKeepsTheCopy(t *testing.T) {
 	}
 }
 
-// NOTIFY from a primary known only by name is refused unless AllowNotify says
-// who it comes from: said when the zone is added.
-func TestAddZoneWarnsOfAnUpstreamByName(t *testing.T) {
-	var logged bytes.Buffer
-	s := xfr.NewServer(xfr.ServerConfig{Logger: log.New(&logged, "", 0)})
-	allow := []xfr.AclEntry{{Prefix: "192.0.2.1/32", Key: xfr.NOKEY}}
-	for name, c := range map[string]struct {
-		upstream string
-		allow    []xfr.AclEntry
-		warns    bool
-	}{
-		"byname.":      {"ns.example.", nil, true},
-		"byname-port.": {"ns.example.:5353", nil, true},
-		"allowed.":     {"ns.example.", allow, false},
-		"address.":     {"192.0.2.1", nil, false},
-		"address6.":    {"2001:db8::1", nil, false},
-	} {
-		logged.Reset()
-		if _, err := s.AddZone(xfr.ZoneConfig{Name: name, Upstreams: []xfr.PeerConf{{Addr: c.upstream}}, AllowNotify: c.allow}); err != nil {
-			t.Fatal(err)
+// An upstream given by name may NOTIFY from the addresses it resolves to, with
+// AllowNotify left empty.
+func TestNotifyFromAnUpstreamGivenByName(t *testing.T) {
+	var serial, asked atomic.Int32
+	serial.Store(100)
+	up := soaPrimary(t, 86400, &serial, &asked)
+	_, port, err := net.SplitHostPort(up.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondary := xfr.NewServer(xfr.ServerConfig{Logger: log.New(io.Discard, "", 0)})
+	if _, err := secondary.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: "localhost:" + port}}}); err != nil {
+		t.Fatal(err)
+	}
+	nsock := listen(t)
+	serve(t, nsock, secondary, nil)
+	run(t, secondary)
+
+	notify := new(dns.Msg)
+	notify.SetNotify(zone)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		r, _, err := new(dns.Client).Exchange(notify, nsock.addr)
+		if err == nil && r.Rcode == dns.RcodeSuccess {
+			return
 		}
-		if got := strings.Contains(logged.String(), "AllowNotify"); got != c.warns {
-			t.Errorf("%s: warned %v, want %v: %q", name, got, c.warns, logged.String())
+		if time.Now().After(end) {
+			t.Fatalf("NOTIFY from the upstream's address: %v, %v", r, err)
 		}
 	}
 }

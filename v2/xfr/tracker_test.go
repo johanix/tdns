@@ -263,6 +263,41 @@ func TestNotifyMarkKeepsZonesApart(t *testing.T) {
 	}
 }
 
+// heldZone holds a send up where it reads the zone's notify sources.
+type heldZone struct {
+	fakeZone
+	entered, release chan struct{}
+}
+
+func (z *heldZone) NotifySources() ([]string, string) {
+	z.entered <- struct{}{}
+	<-z.release
+	return nil, ""
+}
+
+// What a run hands back to the tracker is no longer being sent: the next run
+// would send it beside the old worker.
+func TestRunNotifierWaitsForItsSends(t *testing.T) {
+	zd := &heldZone{fakeZone: fakeZone{ZoneName: "a.example."}, entered: make(chan struct{}, 4), release: make(chan struct{})}
+	addr, _ := startCountingSink(t, "udp", 0, dns.RcodeSuccess)
+	q := make(chan NotifyRequest)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = RunNotifier(context.Background(), NotifierConfig{Security: &Keys{}}, q)
+	}()
+	q <- NotifyRequest{ZoneName: zd.ZoneName, ZoneData: zd, RRtype: dns.TypeSOA, Targets: []string{addr}}
+	<-zd.entered
+	close(q)
+	select {
+	case <-done:
+		t.Error("returned with a send under way")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(zd.release)
+	<-done
+}
+
 // A burst waits as queued jobs, not goroutines: no more than notifyMaxInFlight
 // sends run at once, and a job a caller waits on goes ahead of the rest.
 func TestNotifyDispatchIsBounded(t *testing.T) {

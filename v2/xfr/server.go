@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -95,6 +97,11 @@ type Served struct {
 	removing bool
 	last     atomic.Pointer[round]
 	failed   bool // never loaded, and a round has failed; refresh loop only
+	// gate is the upstreams as the NOTIFY gate takes them, set when one is given
+	// by name; named holds what each such name last resolved to, refresh loop
+	// only.
+	gate  atomic.Pointer[[]PeerConf]
+	named map[string][]netip.Addr
 }
 
 // held is the version a zone has and when that was last shown current, as one
@@ -209,14 +216,6 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 		return nil, fmt.Errorf("xfr: zone %s added twice", name)
 	}
 	s.zones[name] = z
-	if len(conf.AllowNotify) == 0 {
-		for _, p := range upstreams {
-			if _, ok := PeerIP(p.Addr); !ok {
-				s.cfg.Logger.Printf("xfr: zone %s: WARNING: upstream %s is a name and AllowNotify is empty: its NOTIFY will be refused",
-					name, p.Addr)
-			}
-		}
-	}
 	if s.run != nil {
 		s.startRefresh(z)
 	}
@@ -388,7 +387,7 @@ func (z *Served) ixfrLimits() IxfrLimits {
 }
 
 // install makes data the served version. The caller holds z.mu.
-func (z *Served) install(data *core.NameMap[OwnerData], serial uint32) *Snapshot {
+func (z *Served) install(ctx context.Context, data *core.NameMap[OwnerData], serial uint32) (*Snapshot, error) {
 	old := z.current().snap
 	byName := SnapshotData(data)
 	apex := byName[z.ZoneName]
@@ -398,8 +397,13 @@ func (z *Served) install(data *core.NameMap[OwnerData], serial uint32) *Snapshot
 		chain = old.IxfrChain
 	}
 	next.IxfrChain = NextChain(z.ZoneName, chain, old, serial, byName, nil, z.ixfrLimits())
+	// Checked at the last moment: a stream that ends as the deadline passes is
+	// read as whole, and building the version takes time of its own.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	z.cur.Store(&held{snap: next, confirmed: time.Now().UnixNano()})
-	return next
+	return next, nil
 }
 
 func (z *Served) notify() {
@@ -424,6 +428,8 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 	var soa *dns.SOA
 	seen := false
 	for _, rr := range records {
+		rr = dns.Copy(rr)
+		rr.Header().Name = oneSpelling(rr.Header().Name)
 		if !dns.IsSubDomain(z.ZoneName, rr.Header().Name) {
 			return 0, fmt.Errorf("xfr: zone %s: %s is not in the zone", z.ZoneName, rr.Header().Name)
 		}
@@ -431,10 +437,7 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 			if soa != nil || core.CanonicalizeName(s.Hdr.Name) != z.ZoneName {
 				return 0, fmt.Errorf("xfr: zone %s: want exactly one SOA, at the apex", z.ZoneName)
 			}
-			soa = dns.Copy(s).(*dns.SOA)
-			rr = soa
-		} else {
-			rr = dns.Copy(rr)
+			soa = s
 		}
 		seen = build.SortFunc(rr, seen)
 	}
@@ -478,7 +481,9 @@ func (z *Served) Publish(records []dns.RR) (uint32, error) {
 		return 0, err
 	}
 	soa.Serial = serial // the record SortFunc put at the apex
-	z.install(build.Data, serial)
+	if _, err := z.install(context.Background(), build.Data, serial); err != nil {
+		return 0, err
+	}
 	z.notify()
 	return serial, nil
 }
@@ -535,6 +540,7 @@ func (z *Served) refreshLoop(ctx context.Context) {
 func (z *Served) refresh(ctx context.Context, told *reported) (time.Duration, error) {
 	timing := z.server.cfg.Timing
 	before := z.Status()
+	z.resolveUpstreams(ctx)
 	have := z.current().snap
 	// How long to wait if this round fails.
 	retry := timing.FirstRetry
@@ -608,6 +614,56 @@ func (z *Served) refresh(ctx context.Context, told *reported) (time.Duration, er
 	return wait, nil
 }
 
+// gatePeers is the upstreams as the NOTIFY gate takes them.
+func (z *Served) gatePeers() []PeerConf {
+	if peers := z.gate.Load(); peers != nil {
+		return *peers
+	}
+	return z.Upstreams
+}
+
+// resolveUpstreams looks up the upstreams given by name, whose addresses may
+// NOTIFY when AllowNotify is empty. A name that does not resolve keeps the
+// addresses it had. Called from the refresh loop only.
+func (z *Served) resolveUpstreams(ctx context.Context) {
+	if len(z.AllowNotify) > 0 {
+		return
+	}
+	var peers []PeerConf
+	byName := false
+	for _, up := range z.Upstreams {
+		if _, ok := PeerIP(up.Addr); ok {
+			peers = append(peers, up)
+			continue
+		}
+		byName = true
+		host, port, err := net.SplitHostPort(up.Addr)
+		if err != nil {
+			continue
+		}
+		lookup, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
+		addrs, err := net.DefaultResolver.LookupNetIP(lookup, "ip", host)
+		cancel()
+		switch {
+		case err == nil:
+			if z.named == nil {
+				z.named = map[string][]netip.Addr{}
+			}
+			z.named[host] = addrs
+		case len(z.named[host]) == 0 && ctx.Err() == nil:
+			lg.Warn("xfr: an upstream does not resolve; its NOTIFY will be refused", "zone", z.ZoneName, "upstream", up.Addr, "err", err)
+		}
+		for _, a := range z.named[host] {
+			peer := up
+			peer.Addr = net.JoinHostPort(a.Unmap().String(), port)
+			peers = append(peers, peer)
+		}
+	}
+	if byName {
+		z.gate.Store(&peers)
+	}
+}
+
 // pull transfers from up: by IXFR when there is a copy to apply a delta to, by
 // AXFR otherwise or when the delta cannot be used. A nil snapshot with no error
 // means there was nothing newer.
@@ -635,7 +691,8 @@ func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapsh
 	if past, err := goesPast(have, serial); !past {
 		return nil, false, err
 	}
-	return z.install(scratch.Data, serial), false, nil
+	next, err := z.install(ctx, scratch.Data, serial)
+	return next, false, err
 }
 
 func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have *Snapshot, in Inbound) (*Snapshot, bool, error) {
@@ -652,7 +709,8 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 		if past, err := goesPast(have, delta.Serial); !past {
 			return nil, false, err
 		}
-		return z.install(delta.Data, delta.Serial), true, nil
+		next, err := z.install(ctx, delta.Data, delta.Serial)
+		return next, true, err
 	case IxfrFullZone:
 		scratch.Data = core.NewNameMap[OwnerData]()
 		seen := false
@@ -666,7 +724,8 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 		if past, err := goesPast(have, soa.Serial); !past {
 			return nil, false, err
 		}
-		return z.install(scratch.Data, soa.Serial), false, nil
+		next, err := z.install(ctx, scratch.Data, soa.Serial)
+		return next, false, err
 	default: // up to date: its answer is one SOA
 		if len(rrs) > 0 {
 			if soa, ok := rrs[0].(*dns.SOA); ok {
@@ -758,7 +817,7 @@ func (s *Server) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 	switch {
 	case r.Opcode == dns.OpcodeNotify && q.Qtype == dns.TypeSOA && len(z.Upstreams) > 0:
-		ok, rcode, ede, reason := AuthorizeNotify(w, r, z.AllowNotify, z.Upstreams)
+		ok, rcode, ede, reason := AuthorizeNotify(w, r, z.AllowNotify, z.gatePeers())
 		if !ok {
 			lgDns.Warn("xfr: refusing NOTIFY", "zone", z.ZoneName, "from", w.RemoteAddr(), "reason", reason, "ede", ede)
 			refusal := new(dns.Msg)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -43,24 +44,44 @@ func (c *Changes) DeleteRR(rr dns.RR) { c.record(deleteRR, rr) }
 
 // DeleteRRset deletes every record of one type at name.
 func (c *Changes) DeleteRRset(name string, rrtype uint16) {
-	c.list = append(c.list, change{kind: deleteRRset, name: name, rrtype: rrtype})
+	c.list = append(c.list, change{kind: deleteRRset, name: oneSpelling(name), rrtype: rrtype})
 }
 
 // DeleteName deletes every record at name, and none below it. The apex keeps its
 // SOA and NS.
 func (c *Changes) DeleteName(name string) {
-	c.list = append(c.list, change{kind: deleteName, name: name})
+	c.list = append(c.list, change{kind: deleteName, name: oneSpelling(name)})
 }
 
 func (c *Changes) record(kind changeKind, rr dns.RR) {
 	ch := change{kind: kind}
 	if rr != nil {
 		ch.rr = dns.Copy(rr)
+		ch.rr.Header().Name = oneSpelling(ch.rr.Header().Name)
 	}
 	if ch.rr != nil {
 		ch.name, ch.rrtype = ch.rr.Header().Name, ch.rr.Header().Rrtype
 	}
 	c.list = append(c.list, ch)
+}
+
+// oneSpelling is name as it reads off the wire. A name written with escapes is
+// the same owner as the plain one (\097 is a), and a zone is keyed by text. A
+// name that is not fully qualified, or not a name, is left for check to refuse.
+func oneSpelling(name string) string {
+	if !strings.Contains(name, `\`) || !dns.IsFqdn(name) {
+		return name
+	}
+	var wire [256]byte
+	n, err := dns.PackDomainName(name, wire[:], 0, nil, false)
+	if err != nil {
+		return name
+	}
+	plain, _, err := dns.UnpackDomainName(wire[:n], 0)
+	if err != nil {
+		return name
+	}
+	return plain
 }
 
 // check refuses a change that cannot be made to a zone.

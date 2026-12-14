@@ -373,6 +373,40 @@ func TestPublishRefusesCNAMEBesideOtherRecords(t *testing.T) {
 }
 
 // deltaSerials are the serials the history of the zone goes back to.
+// A name is the same owner however it is written: \097 is a, \098 is b.
+func TestOwnersAreFoundHoweverTheyAreWritten(t *testing.T) {
+	z := published(t, xfr.ZoneConfig{}, xfr.ServerConfig{})
+	var add xfr.Changes
+	add.AddRR(rr(t, `\098.example. 60 IN A 192.0.2.20`))
+	if _, err := z.PublishDelta(add); err != nil {
+		t.Fatal(err)
+	}
+	if got := addresses(z.Snapshot(), "b.example."); len(got) != 1 {
+		t.Errorf("b.example. is %v", got)
+	}
+	var gone xfr.Changes
+	gone.DeleteName(`\097.example.`)
+	if _, err := z.PublishDelta(gone); err != nil {
+		t.Fatal(err)
+	}
+	if got := addresses(z.Snapshot(), "a.example."); got != nil {
+		t.Errorf("a.example. is still there: %v", got)
+	}
+	// A CNAME under another spelling meets what the name already holds.
+	var alias xfr.Changes
+	alias.AddRR(rr(t, `\110s.example. 60 IN CNAME elsewhere.`))
+	if _, err := z.PublishDelta(alias); err == nil {
+		t.Error("a CNAME beside ns.example.'s address was accepted")
+	}
+	// And as published whole.
+	if _, err := z.Publish(rrs(t, deltaSOA, "example. 3600 IN NS ns.example.", `\100.example. 60 IN A 192.0.2.21`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := addresses(z.Snapshot(), "d.example."); len(got) != 1 {
+		t.Errorf("d.example. is %v", got)
+	}
+}
+
 func deltaSerials(z *xfr.Served) []uint32 {
 	var out []uint32
 	for _, link := range z.Snapshot().IxfrChain {

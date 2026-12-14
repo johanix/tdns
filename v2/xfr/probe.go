@@ -187,6 +187,11 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 			m := new(dns.Msg)
 			m.SetQuestion(pr.Zone, dns.TypeSOA)
 			if p.keyName != "" {
+				// The provider reads the secret when it signs, so the algorithm
+				// is read now too. A key that is gone fails at the signing.
+				if _, algo, err := pr.Security.TsigForPeer(p.keyName); err == nil {
+					p.tsigAlgo = algo
+				}
 				StampTsigForPeer(m, p.keyName, p.tsigAlgo)
 			}
 			// A copy: binding the source changes the client, and a retry starts

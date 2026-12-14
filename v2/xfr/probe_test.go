@@ -253,3 +253,45 @@ func TestBindClientSrcTwice(t *testing.T) {
 		}
 	}
 }
+
+// A key whose algorithm changes while an earlier upstream is waited for is used
+// as it is when the message is signed.
+func TestProbeSignsWithTheKeyAsItIs(t *testing.T) {
+	const name, secret = "probe-test.", "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U="
+	keys := new(Keys)
+	if err := keys.Set(name, Key{Algorithm: dns.HmacSHA256, Secret: secret}); err != nil {
+		t.Fatal(err)
+	}
+	soa := testRRs(t, testSOA(1))[0]
+	primary := func(h dns.HandlerFunc) PeerConf {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := make(chan struct{})
+		srv := &dns.Server{PacketConn: pc, NotifyStartedFunc: func() { close(started) },
+			Handler: h, TsigSecret: map[string]string{name: secret}}
+		go func() { _ = srv.ActivateAndServe() }()
+		<-started
+		t.Cleanup(func() { _ = srv.Shutdown() })
+		return PeerConf{Addr: pc.LocalAddr().String(), Key: name}
+	}
+	silent := primary(func(dns.ResponseWriter, *dns.Msg) {
+		if err := keys.Set(name, Key{Algorithm: dns.HmacSHA512, Secret: secret}); err != nil {
+			t.Error(err)
+		}
+	})
+	signing := primary(func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Answer = []dns.RR{soa}
+		if tsig := r.IsTsig(); tsig != nil {
+			m.SetTsig(tsig.Hdr.Name, tsig.Algorithm, TsigFudge, time.Now().Unix())
+		}
+		_ = w.WriteMsg(m)
+	})
+	res := probe(t, Probe{Zone: testZone, Upstreams: []PeerConf{silent, signing}, Security: keys, Timeout: 300 * time.Millisecond})
+	if res.SOA == nil {
+		t.Errorf("no SOA: %v", res.LastErr)
+	}
+}
