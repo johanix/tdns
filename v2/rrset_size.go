@@ -76,6 +76,10 @@ func oversizeRRsets(data *core.NameMap[OwnerData], apex string) []string {
 				big = append(big, oversizeText(name, rrtype, size))
 			}
 		}
+		// The NSEC set is held apart from RRtypes, and is served like any set.
+		if size := servedSize(od.NSEC, zoneSigs(name)); size > maxRRsetSize {
+			big = append(big, oversizeText(name, dns.TypeNSEC, size))
+		}
 	})
 	slices.Sort(big)
 	return big

@@ -56,6 +56,18 @@ func TestZoneLoadRefusesAnRRsetTooLargeToServe(t *testing.T) {
 	}
 }
 
+// The NSEC set is held apart from an owner's other sets, and is measured too.
+func TestZoneLoadRefusesAnNSECSetTooLargeToServe(t *testing.T) {
+	var zone strings.Builder
+	zone.WriteString(sizeApex)
+	for i := range 800 {
+		fmt.Fprintf(&zone, "big.size.test. 300 IN NSEC n%03d.%s.size.test. A\n", i, strings.Repeat("a", 60))
+	}
+	if _, err := sizeZone(Primary, zone.String()); err == nil || !strings.Contains(err.Error(), "big.size.test. NSEC") {
+		t.Errorf("err = %v, want a refusal naming the NSEC set", err)
+	}
+}
+
 // updatableZone holds n of the TXT records, published.
 func updatableZone(t *testing.T, n int) (*ZoneData, *KeyDB) {
 	t.Helper()
