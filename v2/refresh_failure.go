@@ -80,14 +80,6 @@ type refreshStageError struct {
 func (e *refreshStageError) Error() string { return e.err.Error() }
 func (e *refreshStageError) Unwrap() error { return e.err }
 
-// peerConfigError is a peer whose TLS or TSIG configuration could not be
-// resolved, at the probe or at the transfer. Same text and chain as err; the
-// type is what makes its kind config.
-type peerConfigError struct{ err error }
-
-func (e *peerConfigError) Error() string { return e.err.Error() }
-func (e *peerConfigError) Unwrap() error { return e.err }
-
 // kind is the upstreams' common kind, or mixed.
 func (e *upstreamsFailedError) kind() string {
 	kind := ""
@@ -138,7 +130,7 @@ func refreshErrorKind(err error) string {
 	case errors.As(err, &cfgErr):
 		return refreshKindConfig
 	case errors.As(err, &rcErr):
-		if name := dns.RcodeToString[rcErr.rcode]; name != "" {
+		if name := dns.RcodeToString[rcErr.Rcode]; name != "" {
 			return strings.ToLower(name)
 		}
 		return "rcode"
