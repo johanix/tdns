@@ -217,6 +217,10 @@ func TestAxfrInChecksTheClosingSOA(t *testing.T) {
 			t.Errorf("another serial at the end, in %d messages: %v", len(msgs), err)
 		}
 	}
+	other := strings.Replace(testSOA(10), "host.example.", "other.example.", 1)
+	if err := axfr(testRRs(t, testSOA(10), ns, other)); err == nil || !strings.Contains(err.Error(), "closing SOA") {
+		t.Errorf("the same serial with other data at the end: %v", err)
+	}
 }
 
 // Across a serial wrap the library stops after the first message: an opening SOA

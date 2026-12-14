@@ -112,8 +112,7 @@ func (zd *Zone) DrainTransferEnvelopes(ctx context.Context, answerChan <-chan *d
 			if !ok {
 				// Channel closed: the stream finished. The library ends an AXFR
 				// at any SOA, the zone's version or another.
-				if closing, isSOA := last.(*dns.SOA); isSOA && opening != nil &&
-					(closing.Serial != opening.Serial || !core.EqualNames(closing.Hdr.Name, opening.Hdr.Name)) {
+				if closing, isSOA := last.(*dns.SOA); isSOA && opening != nil && !dns.IsDuplicate(opening, closing) {
 					return count, fmt.Errorf("ZoneTransferIn %s from %s: the closing SOA, serial %d, does not match the opening one, serial %d",
 						zd.ZoneName, upstream, closing.Serial, opening.Serial)
 				}
