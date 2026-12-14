@@ -289,6 +289,10 @@ type ZoneData struct {
 	// docs/2026-08-28-secondary-serve-until-expire.md.
 	RefreshCount  int       // times initialLoadZone loaded the zone (0 or 1), reported over the API
 	LatestRefresh time.Time // when a usable SOA was last seen; what SOA EXPIRE is measured from
+	// confirmedBounds are the refresh bounds in force at LatestRefresh, which
+	// the next probe is scheduled by; zero if this process has not seen a
+	// usable SOA. See effectiveExpire and nextRefreshAfterSuccess.
+	confirmedBounds refreshBounds
 	// refreshRun counts the zone's failed and deferred refreshes in a row, for
 	// the one line each logs (refresh_failure.go).
 	refreshRun refreshRunState

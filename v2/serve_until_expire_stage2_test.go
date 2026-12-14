@@ -978,12 +978,70 @@ example.	3600	IN	NS	ns.example.
 `)
 	zd.ZoneType = Secondary
 
-	zd.LatestRefresh = time.Now().Add(-90 * time.Second)
+	// Past one refresh and one retry, within the margin.
+	zd.LatestRefresh = time.Now().Add(-(2*time.Minute + time.Second))
 	if zd.HasExpired() {
-		t.Errorf("expired after 90s, before one refresh and one retry at our 60s minimum")
+		t.Errorf("expired after 121s, within the margin on one refresh and one retry at our 60s minimum")
 	}
 	zd.LatestRefresh = time.Now().Add(-3 * time.Minute)
 	if !zd.HasExpired() {
 		t.Errorf("not expired after 3m")
+	}
+}
+
+// A reload that lowers the refresh bounds does not shorten what a confirmed
+// copy is held for: the next probe is still where the old bounds put it.
+func TestLoweredRefreshBoundsCountFromTheNextConfirmation(t *testing.T) {
+	authApp(t)
+	old := liveConfig.Load()
+	t.Cleanup(func() { liveConfig.Store(old) })
+	liveConfig.Store(&RuntimeConfig{MinRefresh: 3600})
+	zd := testSnapshotZone(t, "example.", `example.	3600	IN	SOA	ns.example. hostmaster.example. 7 30 10 45 7200
+example.	3600	IN	NS	ns.example.
+`)
+	zd.ZoneType = Secondary
+	zd.noteSuccessfulRefresh(7)
+	liveConfig.Store(&RuntimeConfig{MinRefresh: 60})
+
+	zd.LatestRefresh = time.Now().Add(-30 * time.Minute)
+	if zd.HasExpired() {
+		t.Errorf("expired before the probe that was scheduled an hour out")
+	}
+	zd.noteSuccessfulRefresh(7)
+	zd.LatestRefresh = time.Now().Add(-3 * time.Minute)
+	if !zd.HasExpired() {
+		t.Errorf("the lowered bounds do not count after a new confirmation")
+	}
+}
+
+// The next confirmation brings the lowered bounds to the expiry, so it has to
+// bring them to the probe interval too: a counter left on the old one would
+// find the copy expired long before it was due.
+func TestProbeIntervalFollowsTheBoundsOfTheConfirmation(t *testing.T) {
+	authApp(t)
+	old := liveConfig.Load()
+	t.Cleanup(func() { liveConfig.Store(old) })
+	liveConfig.Store(&RuntimeConfig{})
+	zd := testSnapshotZone(t, "example.", `example.	3600	IN	SOA	ns.example. hostmaster.example. 7 3600 600 45 7200
+example.	3600	IN	NS	ns.example.
+`)
+	zd.ZoneType = Secondary
+	rc := &RefreshCounter{Name: "example.", SOARefresh: 3600, SOARetry: 600}
+	zd.noteSuccessfulRefresh(7)
+
+	liveConfig.Store(&RuntimeConfig{MaxRefresh: 60})
+	zd.LatestRefresh = time.Now().Add(-200 * time.Second)
+	if zd.HasExpired() {
+		t.Errorf("expired before the probe that was scheduled an hour out")
+	}
+
+	zd.noteSuccessfulRefresh(7)
+	next := nextRefreshAfterSuccess(rc, zd)
+	if next != 60 || rc.SOARefresh != 60 || rc.SOARetry != 60 {
+		t.Errorf("next probe in %d (refresh %d, retry %d), want 60 throughout", next, rc.SOARefresh, rc.SOARetry)
+	}
+	zd.LatestRefresh = time.Now().Add(-time.Duration(next) * time.Second)
+	if zd.HasExpired() {
+		t.Errorf("expired when the next probe was due")
 	}
 }

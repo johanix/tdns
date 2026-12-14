@@ -150,6 +150,7 @@ func (zd *ZoneData) noteSuccessfulRefresh(serial uint32) {
 
 	zd.mu.Lock()
 	zd.LatestRefresh = now
+	zd.confirmedBounds = liveRefreshBounds()
 	zd.mu.Unlock()
 
 	if zd.KeyDB == nil {
@@ -276,12 +277,17 @@ func (zd *ZoneData) servedSerial(fallback uint32) uint32 {
 // retry as this server runs them, held within service.minrefresh and
 // maxrefresh. The SOA that is served is not changed.
 //
+// The bounds are those in force when the copy was last confirmed. A reload
+// that lowers them does not move the next probe, so it must not shorten what
+// the copy is held for either: the new bounds count from the next
+// confirmation, when the probe is rescheduled by them too.
+//
 // Not a ConfigError. The value belongs to the primary, and a zone that is
 // otherwise fine should not stop answering over it.
 func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 	published := time.Duration(soa.Expire) * time.Second
-	cfg := ConfLive()
-	effective := xfr.EffectiveExpire(soa, uint32(max(cfg.MinRefresh, 0)), uint32(max(cfg.MaxRefresh, 0)))
+	bounds := zd.boundsInForce()
+	effective := xfr.EffectiveExpire(soa, bounds.least, bounds.most)
 	if effective == 0 || effective == published {
 		return effective
 	}
@@ -299,6 +305,18 @@ func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 			"published", published, "using", effective)
 	}
 	return effective
+}
+
+// boundsInForce are the refresh bounds of the last confirmation, or those
+// configured now when this process has seen none.
+func (zd *ZoneData) boundsInForce() refreshBounds {
+	zd.mu.Lock()
+	b := zd.confirmedBounds
+	zd.mu.Unlock()
+	if b == (refreshBounds{}) {
+		return liveRefreshBounds()
+	}
+	return b
 }
 
 // HasExpired reports whether this zone has gone past its SOA EXPIRE and must
