@@ -69,7 +69,7 @@ func transportSignalPreview(conf *Config, name string) ([]TransportSignalPreview
 		if err != nil {
 			return nil, err
 		}
-		rs, err := signalRRsetFor(t, n)
+		rs, err := signalRRsetFor(t, conf.Listeners.DoHPath, n)
 		if err != nil {
 			return nil, fmt.Errorf("service.transport: %w", err)
 		}

@@ -65,7 +65,10 @@ suite_published() {
 	else
 		portless='1 . oots="do53:100,doq:20"'
 	fi
-	want_b=$(printf '%s\n' "$portless" '1 . port="1234" oots="dot:10"' '1 . port="8443" oots="doh:5"' | sort)
+	# The doh record also carries the HTTP versions the listener serves (alpn)
+	# and the path it serves DoH at (dohpath, listeners.doh-path's default).
+	want_b=$(printf '%s\n' "$portless" '1 . port="1234" oots="dot:10"' \
+		'1 . alpn="h2" port="8443" dohpath="/dns-query{?dns}" oots="doh:5"' | sort)
 	check K1 "ports dot 1234, doh 8443: one record per ported transport, the rest in one ($portless)" [ "$b" = "$want_b" ]
 	check K1 "every transport in exactly one record" _pub_each_once "$b"
 	check K1 "a standard port (dot 853) publishes what no port does" [ -n "$a" -a "$c" = "$a" ]

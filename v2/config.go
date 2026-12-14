@@ -256,8 +256,9 @@ type TransportConf struct {
 	// and the transport's port, if it has one, beside it
 	// (transportSignalLayout). A resolver honours a target only from a
 	// validated signal, so a target in a zone whose signal is not signed is
-	// warned about. DoH on another host needs a path, which the signal does
-	// not carry, so a doh target is refused. "." is the nameserver itself
+	// warned about. DoH on another host needs that host's path, which this
+	// server does not know (the dohpath it publishes is its own listeners'),
+	// so a doh target is refused. "." is the nameserver itself
 	// and counts as absent. Only type svcb carries targets.
 	Targets map[string]string `yaml:"targets"`
 }
@@ -309,9 +310,11 @@ type ListenersConf struct {
 	Ports      ListenerPortsConf `yaml:"ports" mapstructure:"ports"`
 	// DoHPath is the one HTTP path the doh listeners answer on (#666);
 	// every other path is 404. Empty is DefaultDoHPath, /dns-query, which
-	// is what DoH clients assume when given only a host. Nothing advertises
-	// another path, so each client needs the full URI template. A literal
-	// path, matched exactly: see validateDoHPath for what it may contain.
+	// is what DoH clients assume when given only a host. tdns-auth's
+	// transport signal and tdns-imr's DDR answer advertise it as the
+	// dohpath; a client given only a host needs the full URI template. A
+	// literal path, matched exactly: see validateDoHPath for what it may
+	// contain.
 	// Like the rest of this block, a change needs a restart.
 	DoHPath string `yaml:"doh-path,omitempty" mapstructure:"doh-path"`
 	// NOTE: there is deliberately NO listener-level client-cert policy here.

@@ -251,7 +251,9 @@ func svcbHasAlias(rrset core.RRset) bool {
 //   - a transport named in two ServiceMode records of the set: one endpoint
 //     per transport, so a resolver uses it from one record only (the lowest
 //     SvcPriority, then the lowest RDATA) and ignores it in the others
-//     (design 2026-11-14 section 2).
+//     (design 2026-11-14 section 2);
+//   - at a _dns owner, a record whose SvcParams contradict each other
+//     (svcbKeysContradict): a resolver ignores it as a whole.
 //
 // AliasMode records carry no signal and are not counted.
 func svcbSignalWarnings(rs core.RRset) []string {
@@ -262,6 +264,11 @@ func svcbSignalWarnings(rs core.RRset) []string {
 		svcb, ok := rr.(*dns.SVCB)
 		if !ok || svcb.Priority == 0 {
 			continue
+		}
+		if strings.HasPrefix(core.CanonicalizeName(svcb.Hdr.Name), "_dns.") {
+			if why := svcbKeysContradict(svcb); why != "" {
+				warns = append(warns, why)
+			}
 		}
 		inRecord := map[string]bool{}
 		for _, kv := range svcb.Value {
@@ -318,7 +325,7 @@ func (zd *ZoneData) buildServerSVCB(conf *Config, nsName string, ipv4s, ipv6s []
 	if Globals.ServerSVCB == nil {
 		return nil, fmt.Errorf("buildServerSVCB: no server SVCB configured")
 	}
-	rs, err := signalRRsetFor(conf.Service.Transport, nsName)
+	rs, err := signalRRsetFor(conf.Service.Transport, conf.Listeners.DoHPath, nsName)
 	if err != nil {
 		return nil, fmt.Errorf("buildServerSVCB: %w", err)
 	}
@@ -327,9 +334,10 @@ func (zd *ZoneData) buildServerSVCB(conf *Config, nsName string, ipv4s, ipv6s []
 
 // signalRRsetFor is the SVCB RRset at _dns.<name> that service.transport
 // gives: what the start-up pass writes, and what tdns-cli's "config
-// transport-signal" prints for an operator to provision instead.
-func signalRRsetFor(t TransportConf, nsName string) (*core.RRset, error) {
-	recs, err := transportSignalLayout(t)
+// transport-signal" prints for an operator to provision instead. dohPath is
+// the DoH listeners' path (listeners.doh-path), "" for DefaultDoHPath.
+func signalRRsetFor(t TransportConf, dohPath, nsName string) (*core.RRset, error) {
+	recs, err := transportSignalLayout(t, dohPath)
 	if err != nil {
 		return nil, err
 	}
@@ -343,19 +351,81 @@ func signalRRsetFor(t TransportConf, nsName string) (*core.RRset, error) {
 
 // signalRecord is one SVCB of the published signal: the weights it states,
 // its port key (0 for none) and its TargetName ("" for the nameserver
-// itself, ".").
+// itself, "."). The record that carries doh also has an alpn and a dohpath
+// (withDoHKeys).
 type signalRecord struct {
 	weights map[string]uint8
 	port    uint16
 	target  string
+	alpn    []string
+	dohPath string
 }
 
 // svcb is the record as the shared SVCB builder takes it, the builder of
-// tdns-imr's DDR answer too (imrcore.SVCBRecord). Its SvcParams are port (3)
-// and oots (12): a zero port is omitted, and so is oots when no weight is left
-// to state. Hints, alpn and tlsa are not added.
+// tdns-imr's DDR answer too (imrcore.SVCBRecord). Its SvcParams are alpn (1),
+// port (3), dohpath (7) and oots (12): a zero port is omitted, alpn and
+// dohpath are only on the record that carries doh, and oots is omitted when
+// no weight is left to state. Hints and tlsa are not added.
 func (r signalRecord) svcb() imrcore.SVCBRecord {
-	return imrcore.SVCBRecord{Priority: 1, Target: r.target, Port: r.port, Oots: svcbOotsFromWeights(r.weights)}
+	return imrcore.SVCBRecord{Priority: 1, Target: r.target, Alpn: r.alpn, Port: r.port,
+		DoHPath: r.dohPath, Oots: svcbOotsFromWeights(r.weights)}
+}
+
+// signalALPN are the alpn values of the encrypted transports a published
+// record carries, in the order they are listed: DoH is named by its HTTP
+// version.
+var signalALPN = []struct{ token, alpn string }{
+	{"dot", "dot"}, {"doq", "doq"}, {"doh", "h2"},
+}
+
+// withDoHKeys gives the record that carries doh an alpn and a dohpath, so
+// that a resolver that reads only RFC 9461 finds the DoH service too (the DoH
+// design of 2026-12-09, P1). The alpn lists every encrypted transport the
+// record carries, not only DoH's HTTP version: such a resolver would
+// otherwise take the record for DoH alone. The dohpath is the listeners'
+// path with the dns variable, which RFC 9461 section 5 requires. doh is in at
+// most one record (P2), so h2 and later h3 share its port. A record that
+// does not carry doh is left as it is.
+func withDoHKeys(recs []signalRecord, dohPath string) []signalRecord {
+	if dohPath == "" {
+		dohPath = DefaultDoHPath
+	}
+	for i, rec := range recs {
+		if rec.weights["doh"] == 0 {
+			continue
+		}
+		for _, a := range signalALPN {
+			if rec.weights[a.token] > 0 {
+				recs[i].alpn = append(recs[i].alpn, a.alpn)
+			}
+		}
+		recs[i].dohPath = dohPath + "{?dns}"
+	}
+	return recs
+}
+
+// svcbKeysContradict says why an SVCB record's SvcParams contradict each
+// other, as RFC 9461 has them for DNS, "" when they do not: an alpn that
+// names an HTTP version and no dohpath (RFC 9461 section 5: dohpath MUST be
+// present). A client rejects such a record as a whole (RFC 9460 section
+// 2.4.3), whatever else it offers, so tdns never publishes one (P3).
+func svcbKeysContradict(rr *dns.SVCB) string {
+	var alpn []string
+	hasPath := false
+	for _, kv := range rr.Value {
+		switch v := kv.(type) {
+		case *dns.SVCBAlpn:
+			alpn = v.Alpn
+		case *dns.SVCBDoHPath:
+			hasPath = v.Template != ""
+		}
+	}
+	for _, a := range alpn {
+		if (a == "h2" || a == "h3") && !hasPath {
+			return fmt.Sprintf("alpn %s without a dohpath; a resolver ignores the whole record (RFC 9460 section 2.4.3, RFC 9461 section 5)", a)
+		}
+	}
+	return ""
 }
 
 // publishedSignalTarget is the TargetName published for transport t: the
@@ -433,7 +503,10 @@ func publishedSignalPort(ports map[string]uint16, t string) uint16 {
 //     at most one record, so a resolver never meets one named twice, and a
 //     record's endpoint applies to every transport it names (design
 //     2026-11-14 section 2).
-func transportSignalLayout(t TransportConf) ([]signalRecord, error) {
+//
+// The record that carries doh gets an alpn and a dohpath (withDoHKeys);
+// dohPath is the DoH listeners' path, "" for DefaultDoHPath.
+func transportSignalLayout(t TransportConf, dohPath string) ([]signalRecord, error) {
 	weights := map[string]uint8{}
 	if t.Signal != "" {
 		var err error
@@ -462,9 +535,9 @@ func transportSignalLayout(t TransportConf) ([]signalRecord, error) {
 		return []signalRecord{{}}, nil
 	}
 	if len(ported) > 0 && svcbOotsFromWeights(weights) == nil {
-		return ported, nil
+		return withDoHKeys(ported, dohPath), nil
 	}
-	return append([]signalRecord{{weights: weights}}, ported...), nil
+	return withDoHKeys(append([]signalRecord{{weights: weights}}, ported...), dohPath), nil
 }
 
 // transportSignalToSVCBOots builds a dns.SVCBOots from a config signal string,
