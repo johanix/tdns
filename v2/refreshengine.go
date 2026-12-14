@@ -1550,10 +1550,11 @@ type refreshBounds struct{ least, most uint32 }
 // unset rather than wrapping to ~4 billion seconds.
 func liveRefreshBounds() refreshBounds {
 	b := refreshBounds{least: defaultMinRefresh, most: defaultMaxRefresh}
-	if cfg := ConfLive().MinRefresh; cfg > 0 {
+	live := ConfLive() // once, so both come from the same configuration
+	if cfg := live.MinRefresh; cfg > 0 {
 		b.least = uint32(cfg)
 	}
-	if cfg := ConfLive().MaxRefresh; cfg > 0 {
+	if cfg := live.MaxRefresh; cfg > 0 {
 		b.most = uint32(cfg)
 	}
 	return b
