@@ -79,6 +79,13 @@ type ImrAuthTransportsRow struct {
 	Failed      map[string]uint64           `json:"failed,omitempty"` // attempts that errored, by actual wire transport
 	FailedTotal uint64                      `json:"failed_total"`
 	Truncated   uint64                      `json:"truncated"` // Do53/UDP answers TC=1, retried over TCP
+	// H3Used counts the DoH answers carried over HTTP/3 (in Counts as doh
+	// too), H3ByPrivacy splits it as ByPrivacy splits Counts, and H3Failed
+	// counts the DoH attempts over HTTP/3 that failed, whether HTTP/2 then
+	// answered or not.
+	H3Used      uint64            `json:"doh_h3_used,omitempty"`
+	H3ByPrivacy map[string]uint64 `json:"doh_h3_by_privacy,omitempty"`
+	H3Failed    uint64            `json:"doh_h3_failed,omitempty"`
 	// SignalPath, SignalRecords and SignalRecordsMissing are present only
 	// with imrengine.tuning.detailed-transport-stats, and only for a server
 	// with a received signal (authTransportsDetails).
@@ -267,7 +274,7 @@ func imrSignalRecord(svcb *dns.SVCB) ImrSignalRecord {
 
 // hasTransportCounts reports whether ts counted anything.
 func hasTransportCounts(ts cache.TransportStats) bool {
-	return len(ts.Attempted)+len(ts.Used)+len(ts.Failed)+len(ts.Redirected) > 0 || ts.Truncated+ts.IgnoredRedirects > 0
+	return len(ts.Attempted)+len(ts.Used)+len(ts.Failed)+len(ts.Redirected) > 0 || ts.Truncated+ts.IgnoredRedirects+ts.H3Failed > 0
 }
 
 // authTransportsRow is the report's row for one instance's counters.
@@ -280,6 +287,8 @@ func authTransportsRow(s cache.AuthServerStats) ImrAuthTransportsRow {
 		Counts:    map[string]uint64{},
 		LastUsed:  map[string]time.Time{},
 		Truncated: s.Truncated,
+		H3Used:    s.H3Used(),
+		H3Failed:  s.H3Failed,
 		Expected:  map[string]map[string]uint8{},
 	}
 	if s.Received != nil {
@@ -321,6 +330,15 @@ func authTransportsRow(s cache.AuthServerStats) ImrAuthTransportsRow {
 			counts[authTransportColumn(t)] += c
 		}
 		row.ByPrivacy[cache.TrafficClass(class).String()] = counts
+	}
+	for class, n := range s.H3UsedByClass {
+		if n == 0 {
+			continue
+		}
+		if row.H3ByPrivacy == nil {
+			row.H3ByPrivacy = map[string]uint64{}
+		}
+		row.H3ByPrivacy[cache.TrafficClass(class).String()] = n
 	}
 	for t, at := range s.LastUsed {
 		row.LastUsed[authTransportColumn(t)] = at
