@@ -17,14 +17,18 @@ import (
 	"time"
 
 	"crypto/tls"
+	"crypto/x509"
 
 	dogopts "dog/internal/options"
 	dogtransport "dog/internal/transport"
 	"github.com/johanix/tdns/v2"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/core/doh3"
 	edns0 "github.com/johanix/tdns/v2/edns0"
 
 	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"github.com/spf13/cobra"
 )
 
@@ -107,6 +111,7 @@ Transport:
   +tcp                    force Do53 over TCP
   +tls, +dot              DoT (default port 853)
   +https, +doh            DoH (default port 443, path /dns-query)
+  +h3                     DoH over HTTP/3: QUIC, on UDP at the DoH port
   +quic, +doq             DoQ (default port 853)
 
 Address family:
@@ -372,9 +377,7 @@ See guide/app-dog.md for the long form.
 				//
 				// -4/-6 reaches it for the same reason: every query of the
 				// walk goes through this one client.
-				chaserOpts := append(timeoutOptions(options), familyOptions(options)...)
-				chaserOpts = append(chaserOpts, dohPathOptions(options)...)
-				chaserClient := core.NewDNSClient(chaserTransport, options["port"], nil, chaserOpts...)
+				chaserClient := core.NewDNSClient(chaserTransport, options["port"], nil, chaserOptions(options)...)
 				dss, taSource := loadChaserAnchors()
 				chaser := tdns.NewChaser(chaserClient, options["server"], dss)
 				chaser.TrustAnchorSource = taSource
@@ -631,6 +634,7 @@ See guide/app-dog.md for the long form.
 				// -4/-6, likewise applied again to the TCP retry below.
 				clientOpts = append(clientOpts, familyOptions(options)...)
 				clientOpts = append(clientOpts, dohPathOptions(options)...)
+				clientOpts = append(clientOpts, h3Options(options)...)
 				// The DoH path and Host of the endpoint +discover chose.
 				// +discover is refused next to a URL, so it never meets a
 				// URL's path.
@@ -981,6 +985,26 @@ func dohPathOptions(options map[string]string) []core.DNSClientOption {
 	return []core.DNSClientOption{core.WithDoHPath(options["path"])}
 }
 
+// h3Options makes a DoH client speak HTTP/3 when +h3 asks for it (or
+// +discover=h3 chose it): the query's client and the chaser's alike. Only
+// DoH reads it.
+func h3Options(options map[string]string) []core.DNSClientOption {
+	if options["h3"] != "true" {
+		return nil
+	}
+	return []core.DNSClientOption{doh3.WithHTTP3()}
+}
+
+// chaserOptions is the options of the +sigchase client: +time=, -4/-6, the
+// DoH path, and +h3, as the query's client takes them. A chase that
+// silently went over HTTP/2 where +h3 asked for HTTP/3 would test another
+// path than the one asked about.
+func chaserOptions(options map[string]string) []core.DNSClientOption {
+	opts := append(timeoutOptions(options), familyOptions(options)...)
+	opts = append(opts, dohPathOptions(options)...)
+	return append(opts, h3Options(options)...)
+}
+
 // timeoutOptions returns the client options implied by +time=, or nil.
 //
 // Shared because dog builds TWO clients: the one that sends the query, and the
@@ -1140,7 +1164,8 @@ func dogServerVerifyConfig(options map[string]string) (*tls.Config, error) {
 
 // dogDaneTLSConfig implements +tlsa: fetch and chain-validate (from the root
 // trust anchors, via the system resolver) the TLSA RRset at
-// _<port>._tcp.<server>, then pin the TLS handshake to it. Fails closed when
+// _<port>._<proto>.<server> (daneTLSAOwner: _udp for +doq and +h3, _tcp
+// otherwise), then pin the TLS handshake to it. Fails closed when
 // the chain is not provably secure. The lookup goes through the system
 // resolver rather than @server because @server is typically the
 // authoritative primary being transferred from, not a recursive.
@@ -1160,7 +1185,7 @@ func dogDaneTLSConfig(server, port string, options map[string]string) (*tls.Conf
 	dss, taSource := loadChaserAnchors()
 	chaser := tdns.NewChaser(client, resolver, dss)
 	chaser.TrustAnchorSource = taSource
-	owner := fmt.Sprintf("_%s._tcp.%s", port, dns.Fqdn(server))
+	owner := daneTLSAOwner(options, server, port)
 	res, err := chaser.Chase(owner, dns.TypeTLSA)
 	if err != nil {
 		return nil, fmt.Errorf("+tlsa: TLSA chase for %s failed: %v", owner, err)
@@ -1199,7 +1224,8 @@ func dogDaneTLSConfig(server, port string, options map[string]string) (*tls.Conf
 // showServerPin implements +showpin: connect over TLS (unverified — this IS
 // the bootstrap step), print the server certificate's SPKI SHA-256 pin and
 // the equivalent TLSA 3-1-1 record, then move on. A plain-Do53 transport
-// implies DoT on port 853.
+// implies DoT on port 853. The connection is the one the transport makes
+// (pinDial): QUIC for DoQ and for DoH over HTTP/3, TCP otherwise.
 func showServerPin(options map[string]string) {
 	server := options["server"]
 	port := options["port"]
@@ -1208,15 +1234,11 @@ func showServerPin(options map[string]string) {
 		fmt.Fprintf(os.Stderr, ";; +showpin: assuming DoT on port %s (use +dot with -p to override)\n", port)
 	}
 	addr := net.JoinHostPort(server, port)
-	// "tcp4" / "tcp6" under -4 / -6, "tcp" otherwise.
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, addrFamilyFromOptions(options).Network("tcp"), addr,
-		&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, NextProtos: []string{"dot"}})
+	certs, err := fetchServerCerts(options, server, addr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: cannot fetch server certificate from %s: %v\n", addr, err)
 		os.Exit(1)
 	}
-	defer conn.Close()
-	certs := conn.ConnectionState().PeerCertificates
 	if len(certs) == 0 {
 		fmt.Fprintf(os.Stderr, "Error: %s presented no certificate\n", addr)
 		os.Exit(1)
@@ -1226,10 +1248,90 @@ func showServerPin(options map[string]string) {
 	fmt.Printf(";; subject: %s\n", leaf.Subject)
 	fmt.Printf(";; SPKI pin (for pins: / +pin=): %s\n", tdns.SPKISHA256(leaf))
 	if portNum, perr := strconv.ParseUint(port, 10, 16); perr == nil {
-		if tlsa, terr := tdns.NewTlsaRR(dns.Fqdn(server), uint16(portNum), leaf); terr == nil {
+		if tlsa, terr := showpinTLSA(options, server, uint16(portNum), leaf); terr == nil {
 			fmt.Printf(";; TLSA:    %s\n", tlsa.String())
 		}
 	}
+}
+
+// showpinTLSA is the TLSA 3-1-1 record for leaf at the service +showpin
+// reached, under the owner +tlsa looks up (tlsaProto).
+func showpinTLSA(options map[string]string, server string, port uint16, leaf *x509.Certificate) (*dns.TLSA, error) {
+	return tdns.NewTlsaRRProto(dns.Fqdn(server), port, tlsaProto(options), leaf)
+}
+
+// tlsaProto is the protocol label of the TLSA owner for the service the
+// transport in options reaches: "udp" over QUIC (DoQ, and DoH over HTTP/3:
+// pinDial), as a DoQ client looks up _853._udp.<server>, and "tcp"
+// otherwise. +showpin prints the record there, and +tlsa looks it up there.
+func tlsaProto(options map[string]string) string {
+	if overQUIC, _ := pinDial(options); overQUIC {
+		return "udp"
+	}
+	return "tcp"
+}
+
+// daneTLSAOwner is the owner +tlsa looks up for server and port:
+// _<port>._<tlsaProto>.<server>.
+func daneTLSAOwner(options map[string]string, server, port string) string {
+	return fmt.Sprintf("_%s._%s.%s", port, tlsaProto(options), dns.Fqdn(server))
+}
+
+// pinDial is how +showpin reaches the server: over QUIC or TCP, and with
+// the ALPN the transport's listener expects. A server whose listener offers
+// other protocols refuses the handshake (Go's does), so DoH is offered h2
+// and http/1.1, not dot, and DoQ and DoH over HTTP/3 (+h3) go over QUIC: a
+// service on UDP alone has no TCP listener to fetch the certificate from.
+func pinDial(options map[string]string) (overQUIC bool, alpn []string) {
+	t, _ := core.StringToTransport(options["transport"])
+	switch {
+	case t == core.TransportDoH && options["h3"] == "true":
+		return true, []string{http3.NextProtoH3}
+	case t == core.TransportDoQ:
+		return true, []string{"doq"}
+	case t == core.TransportDoH:
+		return false, []string{"h2", "http/1.1"}
+	}
+	return false, []string{"dot"}
+}
+
+// fetchServerCerts is the certificates server presents at addr, reached as
+// pinDial says, under -4/-6 when given. Unverified: +showpin is the step
+// that learns what to pin.
+func fetchServerCerts(options map[string]string, server, addr string) ([]*x509.Certificate, error) {
+	overQUIC, alpn := pinDial(options)
+	fam := addrFamilyFromOptions(options)
+	if !overQUIC {
+		// "tcp4" / "tcp6" under -4 / -6, "tcp" otherwise.
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, fam.Network("tcp"), addr,
+			&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, NextProtos: alpn})
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		return conn.ConnectionState().PeerCertificates, nil
+	}
+	network := fam.Network("udp")
+	raddr, err := net.ResolveUDPAddr(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := net.ListenUDP(network, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer pc.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// QUIC is TLS 1.3 only. ServerName as tls.Dial would set it from addr:
+	// the name, for SNI, and nothing sent for an address.
+	conn, err := quic.Dial(ctx, pc, raddr, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13,
+		NextProtos: alpn, ServerName: server}, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.CloseWithError(0, "")
+	return conn.ConnectionState().TLS.PeerCertificates, nil
 }
 
 // privacyLevel returns the PRIVACY level +PR put in the options map, and
@@ -1464,7 +1566,8 @@ func ProcessOptions(options map[string]string, ucarg, arg string) (map[string]st
 		options["transport"] = "DoT"
 		return options, nil
 	case "+HTTPS", "+DOH":
-		if transport, exists := options["transport"]; exists && transport != "Do53" {
+		// DoH again is no conflict: +h3 before +doh has set it already.
+		if transport, exists := options["transport"]; exists && transport != "Do53" && transport != "DoH" {
 			return nil, fmt.Errorf("Error: multiple transport options specified (%s and DoH)", transport)
 		}
 		options["transport"] = "DoH"
@@ -1474,6 +1577,14 @@ func ProcessOptions(options map[string]string, ucarg, arg string) (map[string]st
 			return nil, fmt.Errorf("Error: multiple transport options specified (%s and DoQ)", transport)
 		}
 		options["transport"] = "DoQ"
+		return options, nil
+	case "+H3":
+		// DoH over HTTP/3. Implies DoH, beside +doh or an https:// URL.
+		if transport, exists := options["transport"]; exists && transport != "Do53" && transport != "DoH" {
+			return nil, fmt.Errorf("Error: +h3 is DoH over HTTP/3; not with %s", transport)
+		}
+		options["transport"] = "DoH"
+		options["h3"] = "true"
 		return options, nil
 	default:
 		// Cannot match on "+OPCODE=", as the string would be "+OPCODE=QUERY", etc.

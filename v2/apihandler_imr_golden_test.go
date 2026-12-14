@@ -83,8 +83,8 @@ func goldenImr(t *testing.T) *Imr {
 	}
 
 	imr.ClientStats = newImrClientStats(10)
-	imr.ClientStats.record(udpFrom("192.0.2.1"), ctDo53UDP, edns0.PrivacyNone, time.Now())
-	imr.ClientStats.record(udpFrom("198.51.100.1"), ctDo53UDP, edns0.PrivacyNone, time.Now())
+	imr.ClientStats.record(udpFrom("192.0.2.1"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
+	imr.ClientStats.record(udpFrom("198.51.100.1"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
 	return imr
 }
 

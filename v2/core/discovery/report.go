@@ -112,7 +112,8 @@ func fitPair(w io.Writer, first, rest, indent string) {
 
 // Print writes what was found: the type and the summary first, then a line
 // per question asked, a line per endpoint with its share of the target's
-// queries, what was left out, and the warning if the target stays with udp.
+// queries (and for doh its path and HTTP versions), what was left out, and
+// the warning if the target stays with udp.
 // All within 72 columns: a line that is wider still, which takes a long
 // name, is broken (wrap72).
 func (r *Result) Print(w io.Writer) {
@@ -169,7 +170,7 @@ func (r *Result) print(w io.Writer) {
 		}
 		var more []string
 		if e.Transport != KindUDP && e.Transport != KindTCP {
-			more = append(more, e.SNI, e.DoHPath)
+			more = append(more, e.SNI, e.DoHPath, strings.Join(e.HTTP, ","))
 		}
 		for _, m := range more {
 			if m == "" {

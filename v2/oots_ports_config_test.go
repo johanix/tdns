@@ -76,11 +76,11 @@ func TestTransportSignalLayout(t *testing.T) {
 			[]string{
 				o + `1 . port=1234 oots="dot:10"`,
 				o + `1 . port=1235 oots="doq:20"`,
-				o + `1 . port=8443 oots="doh:5"`,
+				o + `1 . alpn=h2 port=8443 dohpath=/dns-query{?dns} oots="doh:5"`,
 			}},
 		{"DoH on a port", "doh:20", map[string]uint16{"doh": 8443},
 			[]string{
-				o + `1 . port=8443 oots="doh:20"`,
+				o + `1 . alpn=h2 port=8443 dohpath=/dns-query{?dns} oots="doh:20"`,
 			}},
 		{"the operator's do53 weight, as udp and tcp", "do53:0,dot:10,doq:20", map[string]uint16{"dot": 1234},
 			[]string{
@@ -122,7 +122,8 @@ func TestTransportSignalLayout(t *testing.T) {
 // A configuration without ports publishes one SVCB 1 . with only oots, as
 // before #994, built here by that recipe (transportSignalToSVCBOots),
 // independently of transportSignalLayout. From S5 on the oots states no
-// cleartext default (publishedSignalWeights).
+// cleartext default (publishedSignalWeights). A record that carries doh has
+// an alpn and a dohpath too (P1, TestPublishedDoHRecordHasALPNAndDohpath).
 func TestDefaultTransportSignalIsByteIdentical(t *testing.T) {
 	for _, signal := range []string{"doq:20,dot:10", "dot:10,do53:0", "doh:5", ""} {
 		got := buildSignalRRs(t, TransportConf{Type: "svcb", Signal: signal})
@@ -141,6 +142,10 @@ func TestDefaultTransportSignalIsByteIdentical(t *testing.T) {
 			}
 			if oots != nil {
 				before.Value = []dns.SVCBKeyValue{oots}
+			}
+			if strings.Contains(signal, "doh") {
+				before.Value = []dns.SVCBKeyValue{&dns.SVCBAlpn{Alpn: []string{"h2"}},
+					&dns.SVCBDoHPath{Template: "/dns-query{?dns}"}, oots}
 			}
 		}
 		if !bytes.Equal(rrWire(t, got[0]), rrWire(t, before)) {
