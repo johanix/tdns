@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"syscall"
 	"time"
 
@@ -12,7 +13,8 @@ import (
 
 // NotifyZone is a zone as the NOTIFY sender sees it. An implementation must be
 // comparable, a pointer for instance: the tracker tells one zone's state from
-// another's with ==, and keys maps by it.
+// another's with ==, and keys maps by it. RunNotifier sends nothing it would
+// have to track for one that is not.
 type NotifyZone interface {
 	// NotifyName is the canonical apex name.
 	NotifyName() string
@@ -130,6 +132,10 @@ func RunNotifier(ctx context.Context, cfg NotifierConfig, notifyreqQ <-chan Noti
 	timer.Stop()
 	prune := time.NewTicker(notifyPruneInterval)
 	defer prune.Stop()
+	// What this run holds when it ends goes back to the tracker, and what an
+	// earlier run handed back is due already.
+	defer tracker.release()
+	n.armTimer(timer)
 
 	for {
 		select {
@@ -244,6 +250,14 @@ func (n *notifier) handle(nr NotifyRequest, downstream bool) {
 		for _, dst := range nr.Targets {
 			n.launch(notifyJob{zd: zd, rrtype: nr.RRtype, target: dst, batch: b})
 		}
+		return
+	}
+	// The tracker compares zones with == and keys maps by them. One that cannot
+	// be compared would panic there, in the loop every zone's NOTIFY goes
+	// through.
+	if !reflect.ValueOf(zd).Comparable() {
+		lgDns.Error("NotifierEngine: not sending: the NotifyZone is not comparable",
+			"zone", zd.NotifyName(), "type", fmt.Sprintf("%T", zd))
 		return
 	}
 	for _, dst := range nr.Targets {

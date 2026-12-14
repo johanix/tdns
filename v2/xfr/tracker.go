@@ -457,6 +457,30 @@ func (t *NotifyTracker) dropIfRetired(key notifyKey) bool {
 	return true
 }
 
+// release hands back what the Notifier held when its run ended: the sends queued
+// or on the wire. No outcome of theirs will be recorded, so they are due at
+// once, for the next run to send; one retired meanwhile is dropped. A send cut
+// off like this does not count as a try.
+func (t *NotifyTracker) release() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for key, st := range t.targets {
+		switch {
+		case !st.inFlight:
+		case st.retired:
+			t.deleteLocked(key)
+		default:
+			st.inFlight = false
+			if st.again {
+				st.again, st.attempts = false, 0
+			} else {
+				st.attempts--
+			}
+			t.scheduleLocked(key, st, time.Now())
+		}
+	}
+}
+
 // TracksDownstreams reports whether the tracker holds state from the zone's
 // downstream NOTIFYs, or a request for them the Notifier has not taken yet: one
 // marked just before the last downstream was removed would otherwise still be
