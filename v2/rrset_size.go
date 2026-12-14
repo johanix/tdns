@@ -3,6 +3,7 @@ package tdns
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -15,9 +16,11 @@ import (
 // with more care than this check has.
 
 // maxRRsetSize is what an RRset and its signatures may take: a DNS message less
-// room for its header, question, OPT and TSIG. It is not safeMessageSize, which
-// is how full a transfer message is made with many sets.
-const maxRRsetSize = dns.MaxMsgSize - 512
+// room for its header, question, OPT and TSIG. The room holds the longest names
+// a zone and a key can have, so a set admitted here fits any transfer of it. It
+// is not safeMessageSize, which is how full a transfer message is made with many
+// sets.
+const maxRRsetSize = dns.MaxMsgSize - 1024
 
 // recordsSize estimates what rrs take in a message that is not compressed. It
 // is not under.
@@ -29,11 +32,17 @@ func recordsSize(rrs []dns.RR) int {
 	return size
 }
 
-// nameLen is what a name takes in a message that is not compressed. It is not
-// under, for a name written with escapes.
+// nameLen is what a name takes in a message that is not compressed, however it
+// is written: an escape such as \. or \105 is one byte there.
 func nameLen(name string) int {
 	if name == "." {
 		return 1
+	}
+	if strings.Contains(name, `\`) {
+		var buf [256]byte
+		if n, err := dns.PackDomainName(name, buf[:], 0, nil, false); err == nil {
+			return n
+		}
 	}
 	return len(name) + 1
 }

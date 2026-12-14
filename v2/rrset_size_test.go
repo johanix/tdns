@@ -359,3 +359,33 @@ func TestSignatureRoomCountsTheOwnerName(t *testing.T) {
 		t.Errorf("signed: err = %v, want a refusal", err)
 	}
 }
+
+// The apex may be written with escapes where an owner under it is not: the room
+// goes by what the names take on the wire.
+func TestSignatureRoomGoesByWireLength(t *testing.T) {
+	sig := mustRR(t, "size.test. 300 IN RRSIG SOA 13 2 300 20270101000000 20261201000000 12345 size.test. AAAA")
+	room := signatureRoom([]dns.RR{sig}, `s\105ze.test.`)
+	if got, want := room("big.size.test."), dns.Len(sig)+4; got != want {
+		t.Errorf("room = %d, want %d: the signature and the label big", got, want)
+	}
+	if got := nameLen(`a\.b.size.test.`); got != 15 {
+		t.Errorf("nameLen of a name with an escaped dot = %d, want 15", got)
+	}
+}
+
+// A set admitted by a load or an update fits a transfer whatever the zone and
+// the key are called.
+func TestAdmittedRRsetFitsAnyTransfer(t *testing.T) {
+	label := strings.Repeat("a", 63) + "."
+	longest := label + label + label + strings.Repeat("a", 61) + "."
+	if got := nameLen(longest); got != 255 {
+		t.Fatalf("the name takes %d bytes, want the longest there is", got)
+	}
+	r := new(dns.Msg)
+	r.SetAxfr(longest)
+	r.Extra = []dns.RR{&dns.TSIG{Hdr: dns.RR_Header{Name: longest, Rrtype: dns.TypeTSIG, Class: dns.ClassANY},
+		Algorithm: dns.HmacSHA512, MACSize: 64, MAC: strings.Repeat("ab", 64)}}
+	if room := dns.MaxMsgSize - dnsHeaderSize - messageOverhead(r); maxRRsetSize > room {
+		t.Errorf("a set of %d bytes is admitted, and a message has room for %d", maxRRsetSize, room)
+	}
+}
