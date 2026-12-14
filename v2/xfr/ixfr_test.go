@@ -3,6 +3,7 @@ package xfr
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -181,6 +182,41 @@ func ixfrAnswer(t *testing.T, serial uint32, msgs ...[]dns.RR) (IxfrOutcome, []d
 		}
 	})
 	return (&Zone{ZoneName: testZone}).IxfrIn(context.Background(), up, serial, Inbound{})
+}
+
+// The library ends an AXFR at any SOA: a stream that does not close with the SOA
+// it opened with is not the zone.
+func TestAxfrInChecksTheClosingSOA(t *testing.T) {
+	axfr := func(msgs ...[]dns.RR) error {
+		up := tcpUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			for _, rrs := range msgs {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				m.Answer = rrs
+				_ = w.WriteMsg(m)
+			}
+		})
+		_, err := (&Zone{ZoneName: testZone}).AxfrIn(context.Background(), up, Inbound{})
+		return err
+	}
+	const ns = "example. 60 IN NS ns.example."
+	opening := testRRs(t, testSOA(10), ns)
+	for _, msgs := range [][][]dns.RR{
+		{testRRs(t, testSOA(10), ns, testSOA(10))},
+		{opening, testRRs(t, testSOA(10))},
+	} {
+		if err := axfr(msgs...); err != nil {
+			t.Errorf("a whole zone in %d messages: %v", len(msgs), err)
+		}
+	}
+	for _, msgs := range [][][]dns.RR{
+		{testRRs(t, testSOA(10), ns, testSOA(11))},
+		{opening, testRRs(t, testSOA(11))},
+	} {
+		if err := axfr(msgs...); err == nil || !strings.Contains(err.Error(), "closing SOA") {
+			t.Errorf("another serial at the end, in %d messages: %v", len(msgs), err)
+		}
+	}
 }
 
 // Across a serial wrap the library stops after the first message: an opening SOA

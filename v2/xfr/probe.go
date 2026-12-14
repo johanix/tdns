@@ -131,7 +131,7 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 		p.client.Timeout = pr.Timeout
 		// XoT peer: probe the SOA over the same verified-TLS channel the
 		// transfer itself will use (same pin/dane/pkix gate).
-		if tlsCfg, terr := pr.Security.ClientTLSConfigForPeer(up); terr != nil {
+		if tlsCfg, terr := clientTLS(pr.Security, up); terr != nil {
 			p.err = &PeerConfigError{Err: terr}
 			plans = append(plans, p)
 			continue
@@ -219,6 +219,9 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 			// Read before cancelProbe, which ends the context whatever happened.
 			budgetSpent := errors.Is(probeCtx.Err(), context.DeadlineExceeded)
 			cancelProbe()
+			if err == nil && p.keyName != "" && r.Rcode == dns.RcodeSuccess && !signedWith(r, p.keyName, p.tsigAlgo) {
+				err = fmt.Errorf("the reply to a query signed with %s is not signed with it", p.keyName)
+			}
 			// Once per upstream, not once per attempt: it is the list of who was
 			// asked, in the error an operator reads.
 			if pass == 0 {

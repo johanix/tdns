@@ -560,10 +560,11 @@ func (z *Served) refresh(ctx context.Context) (time.Duration, error) {
 		IncomingSerial: serial, CurrentSerial: serial,
 		// An upstream behind the copy held does not show it current.
 		Refuse: func(soa *dns.SOA) error {
-			if have == nil || expired || soa.Serial == have.Serial || SerialNewer(soa.Serial, have.Serial) {
+			if expired {
 				return nil
 			}
-			return fmt.Errorf("serial %d is %w, %d", soa.Serial, errStepsBack, have.Serial)
+			_, err := goesPast(have, soa.Serial)
+			return err
 		},
 	})
 	if err != nil {
@@ -628,10 +629,10 @@ func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapsh
 		lg.Warn("xfr: IXFR failed; asking for the whole zone", "zone", z.ZoneName, "upstream", up.Addr, "err", err)
 	}
 	serial, err := scratch.AxfrIn(ctx, up, in)
-	if err == nil {
-		err = stepsBack(have, serial)
-	}
 	if err != nil {
+		return nil, false, err
+	}
+	if past, err := goesPast(have, serial); !past {
 		return nil, false, err
 	}
 	return z.install(scratch.Data, serial), false, nil
@@ -645,10 +646,10 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 	switch outcome {
 	case IxfrDelta:
 		delta, err := ApplyIxfr(z.ZoneName, have, rrs, have.Serial)
-		if err == nil {
-			err = stepsBack(have, delta.Serial)
-		}
 		if err != nil {
+			return nil, false, err
+		}
+		if past, err := goesPast(have, delta.Serial); !past {
 			return nil, false, err
 		}
 		return z.install(delta.Data, delta.Serial), true, nil
@@ -659,17 +660,18 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 			seen = scratch.SortFunc(rr, seen)
 		}
 		soa, err := scratch.TransferredApexSOA(up.Addr)
-		if err == nil {
-			err = stepsBack(have, soa.Serial)
-		}
 		if err != nil {
+			return nil, false, err
+		}
+		if past, err := goesPast(have, soa.Serial); !past {
 			return nil, false, err
 		}
 		return z.install(scratch.Data, soa.Serial), false, nil
 	default: // up to date: its answer is one SOA
 		if len(rrs) > 0 {
 			if soa, ok := rrs[0].(*dns.SOA); ok {
-				return nil, false, stepsBack(have, soa.Serial)
+				_, err := goesPast(have, soa.Serial)
+				return nil, false, err
 			}
 		}
 		return nil, false, nil
@@ -678,13 +680,18 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 
 var errStepsBack = errors.New("older than the copy held")
 
-// stepsBack refuses a transfer older than the copy held: what answered it is not
+// goesPast reports whether a version at serial is to replace the copy held. One
+// at the same serial is not, whatever its records: a downstream at that serial
+// would never fetch them. An older one is an error as well: what answered is not
 // what the probe saw.
-func stepsBack(have *Snapshot, serial uint32) error {
-	if have != nil && SerialNewer(have.Serial, serial) {
-		return fmt.Errorf("serial %d is %w, %d", serial, errStepsBack, have.Serial)
+func goesPast(have *Snapshot, serial uint32) (bool, error) {
+	switch {
+	case have == nil || SerialNewer(serial, have.Serial):
+		return true, nil
+	case serial == have.Serial:
+		return false, nil
 	}
-	return nil
+	return false, fmt.Errorf("serial %d is %w, %d", serial, errStepsBack, have.Serial)
 }
 
 // --- NotifyZone ---

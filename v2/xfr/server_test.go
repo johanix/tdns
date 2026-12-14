@@ -989,6 +989,66 @@ func TestExpiredCopyIsReplacedByAnOlderSerial(t *testing.T) {
 	}
 }
 
+// A transfer that does not go past the copy held leaves that copy in place,
+// whatever serial the probe saw.
+func TestTransferAtTheHeldSerialKeepsTheCopy(t *testing.T) {
+	soa := func(serial int) dns.RR {
+		return rrs(t, fmt.Sprintf("example. 3600 IN SOA ns.example. host.example. %d 1 1 86400 300", serial))[0]
+	}
+	held, newer := soa(100), soa(101)
+	ns := rrs(t, "example. 3600 IN NS ns.example.")[0]
+	first, other := rrs(t, "www.example. 60 IN A 192.0.2.1")[0], rrs(t, "www.example. 60 IN A 192.0.2.2")[0]
+	for what, refuseIxfr := range map[string]bool{"a whole zone to IXFR": false, "AXFR": true} {
+		t.Run(what, func(t *testing.T) {
+			var copied atomic.Bool
+			var pulls, updates atomic.Int32
+			upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				switch qtype := r.Question[0].Qtype; {
+				case qtype == dns.TypeAXFR && !copied.Load():
+					m.Answer = []dns.RR{held, ns, first, held}
+					copied.Store(true)
+				case qtype == dns.TypeIXFR && refuseIxfr:
+					pulls.Add(1)
+					m.Rcode = dns.RcodeRefused
+				case qtype == dns.TypeIXFR, qtype == dns.TypeAXFR:
+					pulls.Add(1)
+					m.Answer = []dns.RR{held, ns, other, held}
+				case copied.Load():
+					m.Answer = []dns.RR{newer}
+				default:
+					m.Answer = []dns.RR{held}
+				}
+				_ = w.WriteMsg(m)
+			})
+			quiet := log.New(io.Discard, "", 0)
+			sock := listen(t)
+			serve(t, sock, xfr.NewServer(xfr.ServerConfig{Logger: quiet}), func(dns.Handler) dns.Handler { return upstream })
+
+			s := xfr.NewServer(xfr.ServerConfig{Logger: quiet, Timing: xfr.Timing{MinRefresh: 1}})
+			run(t, s)
+			z, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: sock.addr}},
+				OnUpdate: func(*xfr.Snapshot, bool) { updates.Add(1) }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The third pull means a whole round has gone by.
+			for end := time.Now().Add(15 * time.Second); pulls.Load() < 3; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("%d pulls", pulls.Load())
+				}
+			}
+			if got := addresses(z.Snapshot(), "www.example."); len(got) != 1 || got[0] != "192.0.2.1" {
+				t.Errorf("www.example. is %v under the held serial, want the first copy's", got)
+			}
+			if n := updates.Load(); n != 1 {
+				t.Errorf("%d updates, want the first copy only", n)
+			}
+		})
+	}
+}
+
 // NOTIFY from a primary known only by name is refused unless AllowNotify says
 // who it comes from: said when the zone is added.
 func TestAddZoneWarnsOfAnUpstreamByName(t *testing.T) {

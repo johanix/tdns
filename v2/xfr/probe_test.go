@@ -153,3 +153,77 @@ func TestProbeSourceLookupIsWithinTheTimeout(t *testing.T) {
 		t.Errorf("an attempt with a timeout of 200ms took %v", took)
 	}
 }
+
+// The reply to a signed query says nothing unless it is signed with the key
+// asked for.
+func TestProbeRequiresASignedReply(t *testing.T) {
+	const name = "probe-test."
+	key := Key{Algorithm: dns.HmacSHA256, Secret: "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U="}
+	keys := new(Keys)
+	if err := keys.Set(name, key); err != nil {
+		t.Fatal(err)
+	}
+	soa := testRRs(t, testSOA(1))[0]
+	primary := func(signs bool) PeerConf {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := make(chan struct{})
+		srv := &dns.Server{PacketConn: pc, NotifyStartedFunc: func() { close(started) },
+			Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+				m := new(dns.Msg)
+				m.SetReply(r)
+				m.Answer = []dns.RR{soa}
+				if tsig := r.IsTsig(); signs && tsig != nil {
+					m.SetTsig(tsig.Hdr.Name, tsig.Algorithm, TsigFudge, time.Now().Unix())
+				}
+				_ = w.WriteMsg(m)
+			})}
+		if signs {
+			srv.TsigSecret = map[string]string{name: key.Secret}
+		}
+		go func() { _ = srv.ActivateAndServe() }()
+		<-started
+		t.Cleanup(func() { _ = srv.Shutdown() })
+		return PeerConf{Addr: pc.LocalAddr().String(), Key: name}
+	}
+	silent, signing := primary(false), primary(true)
+
+	res := probe(t, Probe{Zone: testZone, Upstreams: []PeerConf{silent}, Security: keys, Timeout: time.Second})
+	if res.SOA != nil || res.Answered || len(res.Failures) != 1 {
+		t.Errorf("an unsigned reply: SOA %v, answered %v, failures %v", res.SOA, res.Answered, res.Failures)
+	}
+	res = probe(t, Probe{Zone: testZone, Upstreams: []PeerConf{silent, signing}, Security: keys, Timeout: time.Second})
+	if res.SOA == nil || res.Peer.Addr != signing.Addr {
+		t.Errorf("the signed reply: SOA %v from %q, err %v", res.SOA, res.Peer.Addr, res.LastErr)
+	}
+}
+
+// noTLS is a Security with no TLS settings for anybody.
+type noTLS struct{ *Keys }
+
+func (noTLS) ClientTLSConfigForPeer(PeerConf) (*tls.Config, error) { return nil, nil }
+
+// A DoT peer is reached over TLS or not at all.
+func TestDoTPeerIsNotReachedInPlaintext(t *testing.T) {
+	security := noTLS{new(Keys)}
+	up := soaUpstream(t, testZone) // plain UDP
+	up.Transport = TransportDoT
+	res := probe(t, Probe{Zone: testZone, Upstreams: []PeerConf{up}, Security: security, Timeout: time.Second})
+	if res.SOA != nil || len(res.Failures) != 1 {
+		t.Errorf("probed in plaintext: SOA %v, failures %v", res.SOA, res.Failures)
+	}
+
+	zone := testRRs(t, testSOA(1), "example. 60 IN NS ns.example.", testSOA(1))
+	up = tcpUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) { // plain TCP
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Answer = zone
+		_ = w.WriteMsg(m)
+	})
+	up.Transport = TransportDoT
+	if _, err := (&Zone{ZoneName: testZone}).AxfrIn(context.Background(), up, Inbound{Security: security}); err == nil {
+		t.Error("transferred in plaintext")
+	}
+}
