@@ -85,6 +85,9 @@ func ParseIxfrDeltas(zoneName string, rrs []dns.RR, clientSerial uint32) ([]Ixfr
 		return nil, fmt.Errorf("ixfr %s: bookend serials disagree: leading %d, trailing %d",
 			zoneName, target, last.Serial)
 	}
+	if !dns.IsDuplicate(first, last) {
+		return nil, fmt.Errorf("ixfr %s: the closing SOA, serial %d, does not match the opening one", zoneName, target)
+	}
 
 	// Collect the run of non-SOA RRs starting at i, stopping at the next SOA.
 	// The trailing bookend guarantees a terminator exists, so this cannot run
@@ -702,7 +705,7 @@ func (zd *Zone) IxfrIn(ctx context.Context, up PeerConf, serial uint32, in Inbou
 	// see to that (above): a transfer cut short would be taken for the zone.
 	first, ok1 := rrs[0].(*dns.SOA)
 	last, ok2 := rrs[len(rrs)-1].(*dns.SOA)
-	if !ok1 || !ok2 || first.Serial != last.Serial ||
+	if !ok1 || !ok2 || !dns.IsDuplicate(first, last) ||
 		!core.EqualNames(first.Hdr.Name, zd.ZoneName) || !core.EqualNames(last.Hdr.Name, zd.ZoneName) {
 		return IxfrUpToDate, nil, fmt.Errorf("ixfr %s from %s: full-zone answer of %d records without its closing SOA",
 			zd.ZoneName, up.Addr, len(rrs))

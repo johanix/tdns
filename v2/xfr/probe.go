@@ -102,7 +102,9 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 	// network I/O. Each upstream's TLS and TSIG material is resolved together,
 	// here, and the probes below use what this pass resolved: resolving it
 	// inside the probe loop would hand an upstream material from whatever the
-	// program holds when its turn comes, a probe or two of blocking later.
+	// program holds when its turn comes, a probe or two of blocking later. The
+	// exception is a TSIG key's algorithm, read again when a message is signed:
+	// the secret is read then in any case, and the two belong together.
 	//
 	// tdns.Config's implementation takes no lock here: see #1149.
 	type probePlan struct {
