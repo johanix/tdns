@@ -155,6 +155,8 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 	// The Server's own: the caller may do as it likes with its slices afterwards.
 	conf.AllowNotify, conf.Downstreams = cloneACL(conf.AllowNotify), cloneACL(conf.Downstreams)
 	conf.DownstreamAuth = slices.Clone(conf.DownstreamAuth)
+	conf.Upstreams, conf.Notify = clonePeers(conf.Upstreams), clonePeers(conf.Notify)
+	conf.Sources = slices.Clone(conf.Sources)
 	var keyNames []string
 	for _, acl := range [][]AclEntry{conf.AllowNotify, conf.Downstreams} {
 		for _, e := range acl {
@@ -233,6 +235,16 @@ func cloneACL(acl []AclEntry) []AclEntry {
 			own.Pins = slices.Clone(id.Pins)
 			out[i].TLSIdentity = &own
 		}
+	}
+	return out
+}
+
+// clonePeers copies a peer list, what its entries point at included.
+func clonePeers(peers []PeerConf) []PeerConf {
+	out := slices.Clone(peers)
+	for i := range out {
+		out[i].PeersRef = slices.Clone(out[i].PeersRef)
+		out[i].Pins = slices.Clone(out[i].Pins)
 	}
 	return out
 }

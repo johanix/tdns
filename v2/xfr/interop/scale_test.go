@@ -20,10 +20,14 @@ import (
 	"github.com/miekg/dns"
 )
 
-const scaleZone = "scale.test."
+const (
+	scaleZone    = "scale.test."
+	minScaleSize = 100
+)
 
 // scaleSizes are the zone sizes in records: XFR_INTEROP_SIZES, a comma
-// separated list, or 100000. "0" runs none.
+// separated list, or 100000. "0" runs none. The smallest size is
+// minScaleSize: below it the changes made to the zone would reach its apex.
 func scaleSizes(t *testing.T) []int {
 	list := os.Getenv("XFR_INTEROP_SIZES")
 	if list == "" {
@@ -36,6 +40,9 @@ func scaleSizes(t *testing.T) []int {
 			t.Fatalf("XFR_INTEROP_SIZES: %v", err)
 		}
 		if n > 0 {
+			if n < minScaleSize {
+				t.Fatalf("XFR_INTEROP_SIZES: %d records is too few; the smallest is %d", n, minScaleSize)
+			}
 			out = append(out, n)
 		}
 	}

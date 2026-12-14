@@ -2,6 +2,7 @@ package interop
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -201,13 +202,21 @@ func TestTransferPinnedAcrossPublishAndRemove(t *testing.T) {
 	want := recordSet(records(t, zone, lines), serial)
 	next := records(t, zone, baseZone(zone))
 
+	// The primary waits after its first message until the zone has been
+	// published and removed, so the transfer is under way for both.
+	release := make(chan struct{})
+	free := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(free) // a failed test must not leave the server waiting
+	p.rec.mu.Lock()
+	p.rec.hold = release
+	p.rec.mu.Unlock()
+
 	m := new(dns.Msg)
 	m.SetAxfr(zone)
 	ch, err := (&dns.Transfer{ReadTimeout: time.Minute}).In(m, p.addrs["client"])
 	if err != nil {
 		t.Fatal(err)
 	}
-	mark := p.rec.mark()
 	got := map[string]bool{}
 	messages := 0
 	for env := range ch {
@@ -218,14 +227,15 @@ func TestTransferPinnedAcrossPublishAndRemove(t *testing.T) {
 			got[canon(rr)] = true
 		}
 		if messages++; messages == 1 {
-			if n := len(p.rec.since(mark, "")); n != 0 {
-				t.Fatal("the transfer had already ended; the zone is too small for this test")
-			}
 			publish(t, z, next)
 			if err := p.srv.RemoveZone(zone); err != nil {
 				t.Fatal(err)
 			}
+			free()
 		}
+	}
+	if messages < 2 {
+		t.Fatalf("%d messages; the zone is too small for this test", messages)
 	}
 	missing, extra := differences(want, got)
 	if len(missing)+len(extra) > 0 {

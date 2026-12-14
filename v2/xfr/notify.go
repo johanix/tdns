@@ -290,7 +290,7 @@ func (n *notifier) pump() {
 		default:
 			return
 		}
-		if n.dropStale(job) {
+		if n.dropStale(&job) {
 			continue
 		}
 		n.running++
@@ -308,17 +308,22 @@ func (n *notifier) pump() {
 // dropStale reports whether a queued job is no longer wanted, and settles it:
 // a tracked target retired while its job waited (its state is dropped), or a
 // waiting caller that has gone (its slot in the batch counts as failed, so the
-// batch still completes).
-func (n *notifier) dropStale(job notifyJob) bool {
+// batch still completes). A tracked job still wanted is given the zone its
+// target was last told about.
+func (n *notifier) dropStale(job *notifyJob) bool {
 	if b := job.batch; b != nil {
 		ctx := b.req.Ctx
 		if ctx == nil || ctx.Err() == nil {
 			return false
 		}
-		n.settle(job, NotifyAttempt{Err: fmt.Errorf("not sent: the caller stopped waiting: %w", ctx.Err())})
+		n.settle(*job, NotifyAttempt{Err: fmt.Errorf("not sent: the caller stopped waiting: %w", ctx.Err())})
 		return true
 	}
-	return n.tracker.dropIfRetired(notifyKey{zone: job.zd.NotifyName(), target: job.target, rrtype: job.rrtype})
+	zd, dropped := n.tracker.dropIfRetired(notifyKey{zone: job.zd.NotifyName(), target: job.target, rrtype: job.rrtype})
+	if zd != nil {
+		job.zd = zd
+	}
+	return dropped
 }
 
 func (n *notifier) finish(r notifyResult) {

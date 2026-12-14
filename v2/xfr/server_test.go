@@ -158,6 +158,28 @@ func axfrRecords(addr, secret string) int {
 	return n
 }
 
+// The Server keeps copies of its own: a caller may reuse its slices for the next
+// zone without changing one it has added.
+func TestAddZoneCopiesPeersAndSources(t *testing.T) {
+	const pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	s := xfr.NewServer(xfr.ServerConfig{Security: keys, Logger: log.New(io.Discard, "", 0)})
+	peers := []xfr.PeerConf{{Addr: "192.0.2.1", Key: xfr.NOKEY, Transport: "dot", TLSAuth: "pin", Pins: []string{pin}}}
+	sources := []string{"192.0.2.10"}
+	z, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: peers, Notify: peers, Sources: sources})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers[0].Pins[0], sources[0] = "changed", "192.0.2.99"
+	for what, got := range map[string]string{"upstream": z.Upstreams[0].Pins[0], "notify target": z.Notify[0].Pins[0]} {
+		if got != pin {
+			t.Errorf("the %s's pin changed with the caller's: %q", what, got)
+		}
+	}
+	if got, _ := z.NotifySources(); len(got) != 1 || got[0] != "192.0.2.10" {
+		t.Errorf("the source addresses changed with the caller's: %v", got)
+	}
+}
+
 // A Server given no Tsig, and a Security that is not *Keys, must not take a
 // signature on trust.
 func TestServerWithoutTsigRejectsSignedRequests(t *testing.T) {

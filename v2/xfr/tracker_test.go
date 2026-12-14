@@ -322,11 +322,35 @@ func TestNotifyQueuedJobForARetiredTargetIsDropped(t *testing.T) {
 	tr.begin(key, zd, true)
 	tr.retire("a.example.", dns.TypeSOA, nil)
 	n := &notifier{ctx: context.Background(), sec: &Keys{}, tracker: tr, results: make(chan notifyResult, 1)}
-	if !n.dropStale(notifyJob{zd: zd, rrtype: dns.TypeSOA, target: key.target}) {
+	if !n.dropStale(&notifyJob{zd: zd, rrtype: dns.TypeSOA, target: key.target}) {
 		t.Fatal("a queued job for a retired target was not dropped")
 	}
 	if len(tr.Status("a.example.")) != 0 {
 		t.Error("the retired target's state was kept")
+	}
+}
+
+// A zone removed while its job waited, and another added under its name before
+// the job's turn: what is sent is the added zone's NOTIFY, never the removed's.
+func TestNotifyQueuedJobOfARemovedZoneGoesOutForTheAddedOne(t *testing.T) {
+	tr := NewNotifyTracker()
+	old := &fakeZone{ZoneName: "a.example."}
+	added := &fakeZone{ZoneName: "a.example."}
+	key := soaKey("a.example.", "192.0.2.2:53")
+	if !tr.begin(key, old, true) {
+		t.Fatal("setup: no job for the first zone")
+	}
+	job := notifyJob{zd: old, rrtype: dns.TypeSOA, target: key.target}
+	tr.forget(old)
+	if tr.begin(key, added, true) {
+		t.Fatal("setup: the queued job should stand for the added zone's send")
+	}
+	n := &notifier{ctx: context.Background(), sec: &Keys{}, tracker: tr, results: make(chan notifyResult, 1)}
+	if n.dropStale(&job) {
+		t.Fatal("the added zone's NOTIFY was dropped with the removed zone's job")
+	}
+	if job.zd != added {
+		t.Error("the job still sends the removed zone's NOTIFY")
 	}
 }
 
@@ -404,7 +428,7 @@ func TestNotifyForgetDropsOnlyThatZonesState(t *testing.T) {
 	if due := tracker.due(now.Add(time.Hour)); len(due) != 0 {
 		t.Errorf("still to be resent: %v", due)
 	}
-	if !tracker.dropIfRetired(soaKey("example.", "192.0.2.2:53")) {
+	if _, dropped := tracker.dropIfRetired(soaKey("example.", "192.0.2.2:53")); !dropped {
 		t.Error("the send on the wire was not retired")
 	}
 	if got := tracker.Status("example."); len(got) != 1 || got[0].Target != "192.0.2.3:53" {

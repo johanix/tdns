@@ -31,7 +31,8 @@ Every case compares an AXFR from the secondary with what was published.
 ## Large zones
 
 `XFR_INTEROP_SIZES` is a comma separated list of zone sizes in records, default
-`100000`; `0` runs none. 1M records takes about 4 minutes and 9 GB:
+`100000`; `0` runs none, and the smallest size is `100`. 1M records takes about
+4 minutes and 9 GB:
 
 ```
 XFR_INTEROP=1 XFR_INTEROP_SIZES=1000000 go test -count=1 -v -timeout 40m -run TestScale ./interop/
