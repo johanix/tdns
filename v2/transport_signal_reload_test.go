@@ -177,3 +177,55 @@ ns1.`+z+`	3600	IN	A	127.0.0.1
 		t.Fatalf("the first-load pass stored %v, want one record with %s", got, want)
 	}
 }
+
+// The record that carries doh lists h3 in its alpn when the DoH listeners
+// started with its port in listeners.ports.doh-h3, on both paths a reader
+// takes, a zone's first-load pass and the preview. A reload that adds or
+// drops h3 changes neither the listeners nor the signal: the HTTP/3
+// listener and h3 in the signal come and go together, at a restart.
+func TestTheSignalReadersSeeTheH3TheListenersStartedWith(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		start, reload []uint16 // listeners.ports.doh-h3
+		want          string   // the alpn, with the space after it
+	}{
+		{"h3 at start, dropped by a reload", []uint16{8443}, nil, `alpn="h2,h3" `},
+		{"no h3 at start, added by a reload", nil, []uint16{8443}, `alpn="h2" `},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keepLiveConfig(t)
+			const z = "dohh3.sig.example."
+			const owner = "_dns.ns1." + z
+			zd, conf := signalTestZone(t, z, z+`	3600	IN	NS	ns1.`+z+`
+ns1.`+z+`	3600	IN	A	127.0.0.1
+`, "127.0.0.1:53")
+			conf.Service.Identities = []string{"ns1." + z}
+			conf.Service.Transport = TransportConf{Type: "svcb", Signal: "doh:50", Ports: map[string]uint16{"doh": 8443}}
+			conf.Listeners.Ports.DoH = []uint16{8443}
+			conf.Listeners.Ports.DoHH3 = tc.start
+			conf.publishRuntimeConfig()
+			// What the reload decodes, and the snapshot it then publishes.
+			conf.Listeners.Ports.DoHH3 = tc.reload
+			conf.publishRuntimeConfig()
+
+			check := func(where string, recs []string) {
+				t.Helper()
+				text := strings.Join(recs, "\n")
+				if len(recs) != 1 || !strings.Contains(text, tc.want) {
+					t.Fatalf("%s: %v, want one record with %s", where, recs, tc.want)
+				}
+			}
+			resp := configAPI(t, conf, ConfigPost{Command: "transport-signal"})
+			if resp.Error || len(resp.TransportSignal) != 1 {
+				t.Fatalf("the preview: %+v", resp)
+			}
+			check("the preview", resp.TransportSignal[0].Records)
+			runTransportSignalPass(zd, conf)
+			var stored []string
+			for _, rr := range svcbRecords(zd, owner) {
+				stored = append(stored, rr.String())
+			}
+			check("the first-load pass", stored)
+		})
+	}
+}

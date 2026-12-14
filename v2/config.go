@@ -343,6 +343,10 @@ type ListenerPortsConf struct {
 	DoT []uint16 `yaml:"dot" mapstructure:"dot"`
 	DoH []uint16 `yaml:"doh" mapstructure:"doh"`
 	DoQ []uint16 `yaml:"doq" mapstructure:"doq"`
+	// DoHH3 lists the DoH ports that also answer HTTP/3 on UDP at the same
+	// port number (doh_h3_conf.go). Each must be one of DoH's. None by
+	// default. Like the rest of this block, a change needs a restart.
+	DoHH3 []uint16 `yaml:"doh-h3,omitempty" mapstructure:"doh-h3"`
 }
 
 // Strings renders a port list for the transport engines (net.JoinHostPort

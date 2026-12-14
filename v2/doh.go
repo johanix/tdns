@@ -16,10 +16,13 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 // DefaultDoHPath is the path the DoH listeners answer on when
@@ -72,19 +75,23 @@ func isDoHPathByte(c byte) bool {
 
 func DnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, path, certFile, keyFile string,
 	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) error {
-	_, err := dnsDoHEngine(ctx, conf, dohaddrs, ports, path, certFile, keyFile, ourDNSHandler)
+	_, _, err := dnsDoHEngine(ctx, conf, dohaddrs, ports, path, certFile, keyFile, ourDNSHandler)
 	return err
 }
 
-// dnsDoHEngine is DnsDoHEngine, returning the addresses its listeners bound
-// (the IMR's DDR answer lists them).
+// dnsDoHEngine is DnsDoHEngine, returning the addresses its TCP listeners
+// bound and those of them that also serve HTTP/3 on UDP (the IMR's DDR answer
+// lists them). HTTP/3 is served at the same port number as HTTP/2, with the
+// same path and certificate, on the ports listeners.ports.doh-h3 lists
+// (dohH3Ports), and an Alt-Svc header on the HTTP/2 and HTTP/1.1 responses
+// there announces it (the DoH design of 2026-12-09, section 6).
 func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, path, certFile, keyFile string,
-	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) ([]netip.AddrPort, error) {
+	ourDNSHandler func(w dns.ResponseWriter, r *dns.Msg)) ([]netip.AddrPort, []netip.AddrPort, error) {
 
 	// path comes from the caller's listeners: block, like ports. The config
 	// loader has already refused a bad one; this is for any other caller.
 	if err := validateDoHPath(path); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if path == "" {
 		path = DefaultDoHPath
@@ -95,7 +102,7 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	// DoH reported as started (debug-do53-queries-refused counts on it).
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, fmt.Errorf("DnsDoHEngine: loading certfile/keyfile: %w", err)
+		return nil, nil, fmt.Errorf("DnsDoHEngine: loading certfile/keyfile: %w", err)
 	}
 	lgDns.Info("DnsEngine: DoH addresses", "addrs", dohaddrs, "path", path)
 	// The closure captures ourDNSHandler (a function parameter) and conf (a pointer).
@@ -184,10 +191,12 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	if len(ports) == 0 {
 		ports = []string{"443"}
 	}
+	h3Ports := dohH3Ports(conf, ports)
 	// Each listener binds here, before the engine returns, as in
 	// DnsDoTEngine: a caller learns whether DoH came up.
 	var servers []*http.Server
-	var bound []netip.AddrPort
+	var h3Servers []*dohH3Server
+	var bound, boundH3 []netip.AddrPort
 	for _, addr := range dohaddrs {
 		for _, port := range ports {
 			hostport := net.JoinHostPort(addr, port)
@@ -199,12 +208,23 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 				}
 				continue
 			}
-			if ap, ok := listenerAddrPort(ln.Addr()); ok {
+			ap, apOK := listenerAddrPort(ln.Addr())
+			if apOK {
 				bound = append(bound, ap)
+			}
+			tcpHandler := http.Handler(handler)
+			if h3Ports[port] {
+				if s3, ok := serveDoHH3(ctx, conf, hostport, handler, cert); ok {
+					h3Servers = append(h3Servers, s3)
+					tcpHandler = withAltSvc(handler, port)
+					if apOK {
+						boundH3 = append(boundH3, ap)
+					}
+				}
 			}
 			srv := &http.Server{
 				Addr:    hostport,
-				Handler: handler,
+				Handler: tcpHandler,
 				TLSConfig: &tls.Config{
 					MinVersion:   tls.VersionTLS13,
 					Certificates: []tls.Certificate{cert},
@@ -241,7 +261,10 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	}
 	// Every listener failed, each with its own error recorded above.
 	if len(servers) == 0 {
-		return nil, fmt.Errorf("DnsDoHEngine: no DoH listener could be set up on %v, ports %v", dohaddrs, ports)
+		for _, s3 := range h3Servers {
+			_ = s3.shutdown(context.Background())
+		}
+		return nil, nil, fmt.Errorf("DnsDoHEngine: no DoH listener could be set up on %v, ports %v", dohaddrs, ports)
 	}
 	go func() {
 		<-ctx.Done()
@@ -249,13 +272,280 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 		// Use bounded shutdown context to avoid hanging forever
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		for _, s := range servers {
-			if err := s.Shutdown(shutdownCtx); err != nil {
+		shutdownDoH(shutdownCtx, servers, h3Servers)
+	}()
+	return bound, boundH3, nil
+}
+
+// shutdownDoH stops the DoH listeners, all under the one deadline in ctx.
+// No listener admits a request while another drains: every HTTP/3 listener
+// stops accepting first, and then all of them drain together, each TCP
+// listener's Shutdown closing its listener as it starts. One after another,
+// a listener not yet reached would go on accepting requests while the ones
+// before it drained, and then have its new requests cut off at the deadline.
+func shutdownDoH(ctx context.Context, servers []*http.Server, h3Servers []*dohH3Server) {
+	for _, s := range h3Servers {
+		_ = s.stopAccepting()
+	}
+	var wg sync.WaitGroup
+	for _, s := range servers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Shutdown(ctx); err != nil {
 				lgDns.Error("DnsDoHEngine: error during shutdown", "addr", s.Addr, "err", err)
 			}
+		}()
+	}
+	for _, s := range h3Servers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.shutdown(ctx); err != nil {
+				lgDns.Error("DnsDoHEngine: error during HTTP/3 shutdown", "addr", s.Addr, "err", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// dohAltSvcMaxAge is how long a client may remember that HTTP/3 is offered,
+// in seconds: a day.
+const dohAltSvcMaxAge = 86400
+
+// withAltSvc is h with an Alt-Svc header on every response, announcing
+// HTTP/3 at port, the same port number on UDP (RFC 9114 section 3.1.1).
+func withAltSvc(h http.Handler, port string) http.Handler {
+	alt := fmt.Sprintf(`h3=":%s"; ma=%d`, port, dohAltSvcMaxAge)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Alt-Svc", alt)
+		h.ServeHTTP(w, r)
+	})
+}
+
+// dohH3HeaderTimeout is how long an HTTP/3 request stream has to deliver
+// its request headers, as ReadHeaderTimeout bounds them on the TCP listener.
+// http3.Server has no such bound: it stops the connection's idle timer when a
+// request stream opens, before the headers are read, so a client that sends
+// part of a HEADERS frame and keeps the QUIC connection alive would hold the
+// stream and its goroutine for as long as it liked. A var for the tests.
+var dohH3HeaderTimeout = 10 * time.Second
+
+// dohH3Server is one HTTP/3 listener on a UDP socket of its own. It accepts
+// the connections and their streams itself and hands each to http3's
+// RawServerConn, rather than leaving it all to http3.Server.Serve, for the one
+// thing Serve cannot do: put a deadline on a request stream's headers
+// (dohH3HeaderTimeout).
+type dohH3Server struct {
+	Addr string
+	h3   *http3.Server // each connection's handler and idle timeout
+	ln   *quic.EarlyListener
+	pc   net.PacketConn
+
+	ctx  context.Context // cancelled by stopAccepting: nothing new is accepted
+	stop context.CancelFunc
+
+	stopOnce sync.Once
+	stopErr  error // closing ln, by stopAccepting
+
+	mu    sync.Mutex
+	live  map[*quic.Conn]struct{} // the connections being served
+	conns sync.WaitGroup          // serveConn, one per connection
+	reqs  sync.WaitGroup          // serveRequest, one per request
+}
+
+// serveDoHH3 serves HTTP/3 on UDP at hostport with handler and cert, the
+// same handler and certificate as the TCP listener there. A port that does
+// not bind is recorded as the TCP one's would be, and HTTP/2 there carries
+// on without it: ok is false, and no Alt-Svc announces it.
+func serveDoHH3(ctx context.Context, conf *Config, hostport string, handler http.Handler, cert tls.Certificate) (*dohH3Server, bool) {
+	failed := func(err error) (*dohH3Server, bool) {
+		lgDns.Error("failed to setup DoH HTTP/3 listener", "hostport", hostport, "err", err)
+		if ctx.Err() == nil {
+			conf.Internal.ServerErrors.SetTransportPortError("doh h3 "+hostport, err)
 		}
+		return nil, false
+	}
+	pc, err := net.ListenPacket("udp", hostport)
+	if err != nil {
+		return failed(err)
+	}
+	tlsConf := http3.ConfigureTLSConfig(&tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+	})
+	// The QUIC settings http3.Server.Serve uses when given none.
+	ln, err := quic.ListenEarly(pc, tlsConf, &quic.Config{Allow0RTT: true})
+	if err != nil {
+		pc.Close()
+		return failed(err)
+	}
+	sctx, stop := context.WithCancel(context.Background())
+	s := &dohH3Server{
+		Addr: hostport,
+		h3: &http3.Server{
+			Handler: h3HeadersRead(handler),
+			// As the TCP listener's IdleTimeout: a parked QUIC connection
+			// holds state, if not a file descriptor.
+			IdleTimeout: 120 * time.Second,
+		},
+		ln:   ln,
+		pc:   pc,
+		ctx:  sctx,
+		stop: stop,
+		live: map[*quic.Conn]struct{}{},
+	}
+	go s.serve(ctx, conf)
+	return s, true
+}
+
+// h3HeadersRead is h with the deadline serveConn puts on a request stream's
+// reads lifted: a handler runs only once the headers are in, and a POST body
+// has a deadline of its own (serveQuery).
+func h3HeadersRead(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+		h.ServeHTTP(w, r)
+	})
+}
+
+// serve accepts connections until shutdown, each served by serveConn.
+func (s *dohH3Server) serve(ctx context.Context, conf *Config) {
+	lgDns.Info("DnsEngine: serving on DoH over HTTP/3", "hostport", s.Addr)
+	for {
+		conn, err := s.ln.Accept(s.ctx)
+		if err != nil {
+			if s.ctx.Err() == nil && !errors.Is(err, quic.ErrServerClosed) {
+				lgDns.Error("DoH HTTP/3 server stopped", "hostport", s.Addr, "err", err)
+				if ctx.Err() == nil {
+					conf.Internal.ServerErrors.SetTransportPortError("doh h3 "+s.Addr, err)
+				}
+			}
+			break
+		}
+		if !s.begin(&s.conns, conn) {
+			_ = conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+			break
+		}
+		go s.serveConn(conn)
+	}
+	lgDns.Info("DnsEngine: done serving DoH over HTTP/3", "hostport", s.Addr)
+}
+
+// begin adds one to wg, and conn, if not nil, to the live connections,
+// unless shutdown has begun: then it does neither and says false. Both happen
+// under s.mu, which shutdown holds while it stops s, so nothing is added to
+// a WaitGroup that shutdown is waiting on.
+func (s *dohH3Server) begin(wg *sync.WaitGroup, conn *quic.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return false
+	}
+	wg.Add(1)
+	if conn != nil {
+		s.live[conn] = struct{}{}
+	}
+	return true
+}
+
+// serveConn serves one connection: its control and QPACK streams, and each
+// request stream, which gets dohH3HeaderTimeout to deliver its headers. It
+// returns once the connection is closed, by the client, by the idle timeout
+// or by shutdown.
+func (s *dohH3Server) serveConn(conn *quic.Conn) {
+	defer s.conns.Done()
+	defer func() {
+		s.mu.Lock()
+		delete(s.live, conn)
+		s.mu.Unlock()
 	}()
-	return bound, nil
+	raw, err := s.h3.NewRawServerConn(conn)
+	if err != nil {
+		lgDns.Debug("DoH HTTP/3: connection not served", "hostport", s.Addr, "err", err)
+		_ = conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeInternalError), "")
+	} else {
+		go s.serveUniStreams(conn, raw)
+		for {
+			str, err := conn.AcceptStream(s.ctx)
+			if err != nil {
+				break
+			}
+			if !s.begin(&s.reqs, nil) {
+				str.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestRejected))
+				str.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestRejected))
+				break
+			}
+			_ = str.SetReadDeadline(time.Now().Add(dohH3HeaderTimeout))
+			go s.serveRequest(raw, str)
+		}
+	}
+	// At shutdown the loop ends with the connection still open: shutdown
+	// closes it once the requests are done.
+	<-conn.Context().Done()
+}
+
+// serveUniStreams hands the connection's unidirectional streams, the
+// client's control and QPACK streams, to raw, until the connection closes.
+func (s *dohH3Server) serveUniStreams(conn *quic.Conn, raw *http3.RawServerConn) {
+	for {
+		str, err := conn.AcceptUniStream(context.Background())
+		if err != nil {
+			return
+		}
+		go raw.HandleUnidirectionalStream(str)
+	}
+}
+
+// serveRequest handles one request stream. A stream whose headers miss their
+// deadline is reset by raw with H3_REQUEST_INCOMPLETE.
+func (s *dohH3Server) serveRequest(raw *http3.RawServerConn, str *quic.Stream) {
+	defer s.reqs.Done()
+	raw.HandleRequestStream(str)
+}
+
+// stopAccepting ends s's admission: no new connection, and no new request
+// on the connections it has. The requests being handled go on; shutdown
+// waits for them. shutdown begins with it, and shutdownDoH calls it first
+// for every HTTP/3 listener, so that none admits a request while the TCP
+// listeners drain.
+func (s *dohH3Server) stopAccepting() error {
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.stop()
+		s.mu.Unlock()
+		s.stopErr = s.ln.Close()
+	})
+	return s.stopErr
+}
+
+// shutdown stops s: no new connection or request is accepted, the requests
+// being handled get until ctx is done to finish, and then every connection
+// is closed, and the socket.
+func (s *dohH3Server) shutdown(ctx context.Context) error {
+	err := s.stopAccepting()
+	done := make(chan struct{})
+	go func() {
+		s.reqs.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		if err == nil {
+			err = ctx.Err()
+		}
+	}
+	s.mu.Lock()
+	for c := range s.live {
+		_ = c.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+	}
+	s.mu.Unlock()
+	s.conns.Wait()
+	if cerr := s.pc.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // dohResponseWriter answers one DoH request. It is not a miekg dns.Server

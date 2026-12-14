@@ -84,7 +84,9 @@ type transportSignalConf struct {
 // listeners serve, and a change shows in it at the restart that puts it in
 // force, as in tdns-imr's DDR answer.
 type dohListenerConf struct {
-	Path string // listeners.doh-path
+	Path    string   // listeners.doh-path
+	Ports   []uint16 // listeners.ports.doh
+	H3Ports []uint16 // listeners.ports.doh-h3
 }
 
 // clone is a copy that shares no map or slice with t.
@@ -100,7 +102,10 @@ func (t transportSignalConf) clone() transportSignalConf {
 
 // clone is a copy that shares no slice with d.
 func (d dohListenerConf) clone() dohListenerConf {
-	return d
+	c := d
+	c.Ports = slices.Clone(d.Ports)
+	c.H3Ports = slices.Clone(d.H3Ports)
+	return c
 }
 
 // liveConfig holds the current published snapshot. Seeded with an empty snapshot
@@ -127,7 +132,8 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 	for k, v := range conf.MultiSigner {
 		ms[k] = v
 	}
-	doh := dohListenerConf{Path: conf.Listeners.DoHPath}
+	doh := dohListenerConf{Path: conf.Listeners.DoHPath,
+		Ports: conf.Listeners.Ports.DoH, H3Ports: conf.Listeners.Ports.DoHH3}
 	if prev := ConfLive(); prev.src == conf {
 		doh = prev.TransportSignal.DoH.clone()
 	}
@@ -161,8 +167,9 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 // the pass at a zone's first load (runTransportSignalPass), the preview and
 // release API, and config status. It holds service.transport,
 // service.identities and listeners.addresses as last accepted, and
-// listeners.doh-path as the DoH listeners started with (dohListenerConf),
-// from the published runtime-config snapshot, and nothing else.
+// listeners.doh-path and the DoH and doh-h3 ports as the DoH listeners
+// started with (dohListenerConf), from the published runtime-config
+// snapshot, and nothing else.
 //
 // Not conf itself: a reload decodes those fields into conf in place, under
 // confMu, clearing service.transport first, and puts the running values back
@@ -187,6 +194,8 @@ func (conf *Config) transportSignalConfig() *Config {
 	c.Service.Identities = t.Identities
 	c.Listeners.Addresses = t.ListenerAddresses
 	c.Listeners.DoHPath = t.DoH.Path
+	c.Listeners.Ports.DoH = t.DoH.Ports
+	c.Listeners.Ports.DoHH3 = t.DoH.H3Ports
 	return c
 }
 
