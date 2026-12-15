@@ -146,6 +146,27 @@ func TestStagedRRsetHoldsARecordOnce(t *testing.T) {
 	}
 }
 
+// once compares a record only with those whose RDATA folds to the same bytes,
+// so the folding must not part two spellings of one record, nor be taken for
+// the match itself.
+func TestOnceMatchesByRecordNotByFoldedBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		want                int
+	}{
+		{"case of a name in RDATA", "www.dup.test. 300 IN MX 10 mail.dup.test.",
+			"WWW.dup.test. 60 IN MX 10 MAIL.dup.test.", 1},
+		{"case of a hex digest", "www.dup.test. 300 IN DS 1 13 2 " + dupDigestLower,
+			"www.dup.test. 300 IN DS 1 13 2 " + dupDigestUpper, 1},
+		{"case of a text", `www.dup.test. 300 IN TXT "a"`, `www.dup.test. 300 IN TXT "A"`, 2},
+	} {
+		got := once([]dns.RR{mustRR(t, tc.first), mustRR(t, tc.second)})
+		if len(got) != tc.want || got[0].String() != mustRR(t, tc.first).String() {
+			t.Errorf("%s: got %v, want %d records, the first copy first", tc.name, got, tc.want)
+		}
+	}
+}
+
 // The copy kept is the first one, with its spelling and its TTL.
 func TestZoneLoadKeepsTheFirstCopy(t *testing.T) {
 	const sig = " 20300101000000 20200101000000 1 dup.test. AAAA"

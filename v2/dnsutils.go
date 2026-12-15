@@ -6,6 +6,7 @@ package tdns
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -262,29 +263,52 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 	return serialChanged, soa.Serial, nil
 }
 
-// addOnce appends rr unless rrs holds it already. An RRset has a record once
-// (RFC 2181 section 5), however the copies are spelled and whatever their TTLs:
-// a second copy, dropped in a later version, would delete the record from a
-// downstream that applies the difference.
-func addOnce(rrs []dns.RR, rr dns.RR) []dns.RR {
-	if containsRR(rrs, rr) {
-		return rrs
-	}
-	return append(rrs, rr)
+// onceEach is rs with each record and signature once: a caller's RRset may
+// merge sources that spell a record differently.
+func onceEach(rs core.RRset) core.RRset {
+	rs.RRs, rs.RRSIGs = once(rs.RRs), once(rs.RRSIGs)
+	return rs
 }
 
-// onceEach is rs with each record and signature once (addOnce): a caller's
-// RRset may merge sources that spell a record differently.
-func onceEach(rs core.RRset) core.RRset {
-	var rrs, sigs []dns.RR
-	for _, rr := range rs.RRs {
-		rrs = addOnce(rrs, rr)
+// once is a copy of rrs with each record once, the first copy kept. An RRset
+// has a record once (RFC 2181 section 5), however the copies are spelled and
+// whatever their TTLs: a second copy, dropped in a later version, would delete
+// the record from a downstream that applies the difference.
+//
+// It runs under zd.mu in StageBatch, so a record is compared only with those
+// whose RDATA folds to the same bytes, not with the whole set.
+func once(rrs []dns.RR) []dns.RR {
+	if len(rrs) < 2 {
+		return append([]dns.RR(nil), rrs...)
 	}
-	for _, sig := range rs.RRSIGs {
-		sigs = addOnce(sigs, sig)
+	var out []dns.RR
+	seen := make(map[string][]dns.RR, len(rrs))
+	for _, rr := range rrs {
+		key := foldedRdata(rr)
+		if containsRR(seen[key], rr) {
+			continue
+		}
+		seen[key] = append(seen[key], rr)
+		out = append(out, rr)
 	}
-	rs.RRs, rs.RRSIGs = rrs, sigs
-	return rs
+	return out
+}
+
+// foldedRdata is rr's RDATA in wire form with the ASCII letters lower-cased.
+// Records that core.IsDuplicate matches have the same. So may records that it
+// tells apart: this picks whom to compare with and decides nothing.
+func foldedRdata(rr dns.RR) string {
+	u := new(dns.RFC3597)
+	if u.ToRFC3597(rr) != nil {
+		return ""
+	}
+	wire, _ := hex.DecodeString(u.Rdata)
+	for i, c := range wire {
+		if 'A' <= c && c <= 'Z' {
+			wire[i] = c + 'a' - 'A'
+		}
+	}
+	return string(wire)
 }
 
 func (zd *ZoneData) WriteTmpFile(lg *log.Logger) (string, error) {
