@@ -5,8 +5,6 @@ package tdns
 
 import (
 	"crypto/sha256"
-	"crypto/sha512"
-	"crypto/subtle"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -94,14 +92,16 @@ func tlsaDeleteRR(owner string) dns.RR {
 }
 
 // NewTlsaRR builds a DANE-EE / SPKI / SHA-256 ("3 1 1") TLSA record for the
-// given service name and port. The certificate association data is the SHA-256
-// digest of the SubjectPublicKeyInfo, per the advertised Selector.
+// given service name and port over TCP. The certificate association data is
+// the SHA-256 digest of the SubjectPublicKeyInfo, per the advertised Selector.
 func NewTlsaRR(name string, port uint16, cert *x509.Certificate) (*dns.TLSA, error) {
-	data, err := tlsaSelectorBytes(cert, 1)
-	if err != nil {
-		return nil, err
-	}
-	hash := sha256.Sum256(data)
+	return NewTlsaRRProto(name, port, "tcp", cert)
+}
+
+// NewTlsaRRProto is NewTlsaRR for a service over proto, "tcp" or "udp": the
+// owner is _<port>._<proto>.<name>. A DoQ service's is _853._udp.<name>.
+func NewTlsaRRProto(name string, port uint16, proto string, cert *x509.Certificate) (*dns.TLSA, error) {
+	hash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 
 	tlsa := &dns.TLSA{
 		Usage:        3, // DANE-EE
@@ -110,7 +110,7 @@ func NewTlsaRR(name string, port uint16, cert *x509.Certificate) (*dns.TLSA, err
 		Certificate:  hex.EncodeToString(hash[:]),
 	}
 	tlsa.Hdr = dns.RR_Header{
-		Name:   fmt.Sprintf("_%d._tcp.%s", port, name),
+		Name:   fmt.Sprintf("_%d._%s.%s", port, proto, name),
 		Rrtype: dns.TypeTLSA,
 		Class:  dns.ClassINET,
 		Ttl:    120,
@@ -132,19 +132,6 @@ func parseCertificate(certPEM string) (*x509.Certificate, error) {
 		return nil, fmt.Errorf("failed to parse certificate: %v", err)
 	}
 	return cert, nil
-}
-
-// tlsaSelectorBytes returns the certificate bytes that a TLSA record's
-// Selector field says the association data is computed over.
-func tlsaSelectorBytes(cert *x509.Certificate, selector uint8) ([]byte, error) {
-	switch selector {
-	case 0: // full certificate
-		return cert.Raw, nil
-	case 1: // SubjectPublicKeyInfo
-		return cert.RawSubjectPublicKeyInfo, nil
-	default:
-		return nil, fmt.Errorf("unsupported TLSA selector: %d", selector)
-	}
 }
 
 func (zd *ZoneData) UnpublishTlsaRR(port uint16) error {
@@ -188,38 +175,4 @@ func LookupTlsaRR(name string) (*core.RRset, error) {
 		return nil, fmt.Errorf("no %s TLSA records found", name)
 	}
 	return rrset, nil
-}
-
-// VerifyCertAgainstTlsaRR checks a presented certificate against one TLSA
-// record. Only usage 3 (DANE-EE) is supported. The Selector field decides
-// which certificate bytes the association data is computed over (0 = full
-// cert, 1 = SPKI); taking the parsed certificate (rather than raw bytes)
-// ensures the caller cannot hash the wrong form.
-func VerifyCertAgainstTlsaRR(tlsarr *dns.TLSA, cert *x509.Certificate) error {
-	decodedCert, err := hex.DecodeString(tlsarr.Certificate)
-	if err != nil {
-		return fmt.Errorf("failed to decode TLSA certificate: %v", err)
-	}
-	if tlsarr.Usage != 3 {
-		return fmt.Errorf("only TLSA usage 3 is supported (this TLSA has usage %d)", tlsarr.Usage)
-	}
-	data, err := tlsaSelectorBytes(cert, tlsarr.Selector)
-	if err != nil {
-		return err
-	}
-	switch tlsarr.MatchingType {
-	case 1: // SHA-256
-		hash := sha256.Sum256(data)
-		if subtle.ConstantTimeCompare(hash[:], decodedCert) == 1 {
-			return nil
-		}
-	case 2: // SHA-512
-		hash := sha512.Sum512(data)
-		if subtle.ConstantTimeCompare(hash[:], decodedCert) == 1 {
-			return nil
-		}
-	default:
-		return fmt.Errorf("unsupported TLSA matching type: %d", tlsarr.MatchingType)
-	}
-	return fmt.Errorf("TLSA RR %s did not match cert", tlsarr.String())
 }

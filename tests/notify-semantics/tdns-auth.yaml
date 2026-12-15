@@ -55,6 +55,11 @@ dnssec:
             default:  14d
             dnskey:   30d
             ds:       14d
+         # No standby key and no CDS: the SUT would publish both on the key
+         # state worker's first tick, a minute after start, and the rig would
+         # count that publish as part of whichever round it lands in.
+         standby-zsks: 0
+         cds: false
 
 zones:
    - name:      relay.test.

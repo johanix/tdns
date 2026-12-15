@@ -184,6 +184,34 @@ func (zd *ZoneData) CreateTransportSignalRRs(conf *Config) error {
 	}
 }
 
+// stageSignalLocked stages a signal RRset the pass built at owner, in place of
+// the RRset of its type there, and moves the working set's record count by the
+// difference (wsRecordShift). The count follows the signal although it follows
+// no other change in place (zone_sizes.go): a refresh carries the signal and
+// counts it, so a count that missed it here would leave an IXFR, whose base
+// holds the signal already, a few records short of an AXFR of the same
+// content.
+func (zd *ZoneData) stageSignalLocked(owner string, rs core.RRset) {
+	rrtype := rs.RRtype
+	if rrtype == 0 && len(rs.RRs) > 0 {
+		rrtype = rs.RRs[0].Header().Rrtype
+	}
+	before := zd.stagedRecordsOf(owner, rrtype)
+	zd.stageRRsetLocked(owner, rs)
+	zd.wsRecordShift += int64(len(rs.RRs)+len(rs.RRSIGs)) - before
+}
+
+// stagedRecordsOf is the records of the RRset of rrtype at owner in the working
+// set, signatures included.
+func (zd *ZoneData) stagedRecordsOf(owner string, rrtype uint16) int64 {
+	od := zd.stagedOwner(owner)
+	if od == nil {
+		return 0
+	}
+	rs := od.RRtypes.GetOnlyRRSet(rrtype)
+	return int64(len(rs.RRs) + len(rs.RRSIGs))
+}
+
 // commitTransportSignalLocked stages a signal owner RRset and/or records a
 // synthesized fallback, then publishes.
 //
@@ -205,7 +233,7 @@ func (zd *ZoneData) CreateTransportSignalRRs(conf *Config) error {
 // that publish's serial.
 func (zd *ZoneData) commitTransportSignalLocked(bare bool, storedOwner string, stored core.RRset, synthName string, synth *core.RRset) {
 	if storedOwner != "" && len(stored.RRs) > 0 {
-		zd.stageRRsetLocked(storedOwner, stored)
+		zd.stageSignalLocked(storedOwner, stored)
 	}
 	var m map[string]*core.RRset
 	if synthName != "" && synth != nil {
@@ -251,7 +279,9 @@ func svcbHasAlias(rrset core.RRset) bool {
 //   - a transport named in two ServiceMode records of the set: one endpoint
 //     per transport, so a resolver uses it from one record only (the lowest
 //     SvcPriority, then the lowest RDATA) and ignores it in the others
-//     (design 2026-11-14 section 2).
+//     (design 2026-11-14 section 2);
+//   - at a _dns owner, a record whose SvcParams contradict each other
+//     (svcbKeysContradict): a resolver ignores it as a whole.
 //
 // AliasMode records carry no signal and are not counted.
 func svcbSignalWarnings(rs core.RRset) []string {
@@ -262,6 +292,11 @@ func svcbSignalWarnings(rs core.RRset) []string {
 		svcb, ok := rr.(*dns.SVCB)
 		if !ok || svcb.Priority == 0 {
 			continue
+		}
+		if strings.HasPrefix(core.CanonicalizeName(svcb.Hdr.Name), "_dns.") {
+			if why := svcbKeysContradict(svcb); why != "" {
+				warns = append(warns, why)
+			}
 		}
 		inRecord := map[string]bool{}
 		for _, kv := range svcb.Value {
@@ -318,7 +353,7 @@ func (zd *ZoneData) buildServerSVCB(conf *Config, nsName string, ipv4s, ipv6s []
 	if Globals.ServerSVCB == nil {
 		return nil, fmt.Errorf("buildServerSVCB: no server SVCB configured")
 	}
-	rs, err := signalRRsetFor(conf.Service.Transport, nsName)
+	rs, err := signalRRsetFor(conf.Service.Transport, conf.Listeners, nsName)
 	if err != nil {
 		return nil, fmt.Errorf("buildServerSVCB: %w", err)
 	}
@@ -327,9 +362,10 @@ func (zd *ZoneData) buildServerSVCB(conf *Config, nsName string, ipv4s, ipv6s []
 
 // signalRRsetFor is the SVCB RRset at _dns.<name> that service.transport
 // gives: what the start-up pass writes, and what tdns-cli's "config
-// transport-signal" prints for an operator to provision instead.
-func signalRRsetFor(t TransportConf, nsName string) (*core.RRset, error) {
-	recs, err := transportSignalLayout(t)
+// transport-signal" prints for an operator to provision instead. l is the
+// listeners: block, whose DoH path and HTTP/3 the doh record names.
+func signalRRsetFor(t TransportConf, l ListenersConf, nsName string) (*core.RRset, error) {
+	recs, err := transportSignalLayout(t, l)
 	if err != nil {
 		return nil, err
 	}
@@ -343,19 +379,100 @@ func signalRRsetFor(t TransportConf, nsName string) (*core.RRset, error) {
 
 // signalRecord is one SVCB of the published signal: the weights it states,
 // its port key (0 for none) and its TargetName ("" for the nameserver
-// itself, ".").
+// itself, "."). The record that carries doh also has an alpn and a dohpath
+// (withDoHKeys).
 type signalRecord struct {
 	weights map[string]uint8
 	port    uint16
 	target  string
+	alpn    []string
+	dohPath string
 }
 
 // svcb is the record as the shared SVCB builder takes it, the builder of
-// tdns-imr's DDR answer too (imrcore.SVCBRecord). Its SvcParams are port (3)
-// and oots (12): a zero port is omitted, and so is oots when no weight is left
-// to state. Hints, alpn and tlsa are not added.
+// tdns-imr's DDR answer too (imrcore.SVCBRecord). Its SvcParams are alpn (1),
+// port (3), dohpath (7) and oots (12): a zero port is omitted, alpn and
+// dohpath are only on the record that carries doh, and oots is omitted when
+// no weight is left to state. Hints and tlsa are not added.
 func (r signalRecord) svcb() imrcore.SVCBRecord {
-	return imrcore.SVCBRecord{Priority: 1, Target: r.target, Port: r.port, Oots: svcbOotsFromWeights(r.weights)}
+	return imrcore.SVCBRecord{Priority: 1, Target: r.target, Alpn: r.alpn, Port: r.port,
+		DoHPath: r.dohPath, Oots: svcbOotsFromWeights(r.weights)}
+}
+
+// signalALPN are the alpn values of the encrypted transports a published
+// record carries, in the order they are listed: DoH is named by its HTTP
+// version.
+var signalALPN = []struct{ token, alpn string }{
+	{"dot", "dot"}, {"doq", "doq"}, {"doh", "h2"},
+}
+
+// withDoHKeys gives the record that carries doh an alpn and a dohpath, so
+// that a resolver that reads only RFC 9461 finds the DoH service too (the DoH
+// design of 2026-12-09, P1). The alpn lists every encrypted transport the
+// record carries, not only DoH's HTTP version: such a resolver would
+// otherwise take the record for DoH alone. The dohpath is the listeners'
+// path with the dns variable, which RFC 9461 section 5 requires. doh is in at
+// most one record (P2), so h2 and h3 share its port: h3 joins the alpn when
+// listeners.ports.doh-h3 lists that port (ListenersConf.dohH3On), the
+// record's port or 443. A record that does not carry doh is left as it is.
+//
+// h3 comes from the configuration, as every transport, port and weight in
+// the signal does, not from whether its UDP socket bound: the signal states
+// what the operator offers. It is the configuration the DoH listeners
+// started with, as the dohpath is (dohListenerConf): a reload that adds or
+// drops h3 changes neither the listeners nor the signal, and a restart
+// changes both. A doh-h3 port that fails to bind (or whose
+// HTTP/3 server stops later) is recorded as a port error, and only Alt-Svc
+// and DDR, which the listener sets up itself, wait for the bind. A client
+// that fails HTTP/3 there falls back to the h2 in the same alpn.
+func withDoHKeys(recs []signalRecord, l ListenersConf) []signalRecord {
+	dohPath := l.DoHPath
+	if dohPath == "" {
+		dohPath = DefaultDoHPath
+	}
+	for i, rec := range recs {
+		if rec.weights["doh"] == 0 {
+			continue
+		}
+		for _, a := range signalALPN {
+			if rec.weights[a.token] > 0 {
+				recs[i].alpn = append(recs[i].alpn, a.alpn)
+			}
+		}
+		port := rec.port
+		if port == 0 {
+			port = signalStandardPorts["doh"]
+		}
+		if l.dohH3On(port) {
+			recs[i].alpn = append(recs[i].alpn, "h3")
+		}
+		recs[i].dohPath = dohPath + "{?dns}"
+	}
+	return recs
+}
+
+// svcbKeysContradict says why an SVCB record's SvcParams contradict each
+// other, as RFC 9461 has them for DNS, "" when they do not: an alpn that
+// names an HTTP version and no dohpath (RFC 9461 section 5: dohpath MUST be
+// present). A client rejects such a record as a whole (RFC 9460 section
+// 2.4.3), whatever else it offers, so tdns never publishes one (P3).
+func svcbKeysContradict(rr *dns.SVCB) string {
+	var alpn []string
+	hasPath := false
+	for _, kv := range rr.Value {
+		switch v := kv.(type) {
+		case *dns.SVCBAlpn:
+			alpn = v.Alpn
+		case *dns.SVCBDoHPath:
+			hasPath = v.Template != ""
+		}
+	}
+	for _, a := range alpn {
+		if (a == "h2" || a == "h3") && !hasPath {
+			return fmt.Sprintf("alpn %s without a dohpath; a resolver ignores the whole record (RFC 9460 section 2.4.3, RFC 9461 section 5)", a)
+		}
+	}
+	return ""
 }
 
 // publishedSignalTarget is the TargetName published for transport t: the
@@ -433,7 +550,10 @@ func publishedSignalPort(ports map[string]uint16, t string) uint16 {
 //     at most one record, so a resolver never meets one named twice, and a
 //     record's endpoint applies to every transport it names (design
 //     2026-11-14 section 2).
-func transportSignalLayout(t TransportConf) ([]signalRecord, error) {
+//
+// The record that carries doh gets an alpn and a dohpath (withDoHKeys), from
+// the listeners: block l.
+func transportSignalLayout(t TransportConf, l ListenersConf) ([]signalRecord, error) {
 	weights := map[string]uint8{}
 	if t.Signal != "" {
 		var err error
@@ -462,9 +582,9 @@ func transportSignalLayout(t TransportConf) ([]signalRecord, error) {
 		return []signalRecord{{}}, nil
 	}
 	if len(ported) > 0 && svcbOotsFromWeights(weights) == nil {
-		return ported, nil
+		return withDoHKeys(ported, l), nil
 	}
-	return append([]signalRecord{{weights: weights}}, ported...), nil
+	return withDoHKeys(append([]signalRecord{{weights: weights}}, ported...), l), nil
 }
 
 // transportSignalToSVCBOots builds a dns.SVCBOots from a config signal string,
@@ -659,7 +779,7 @@ func (zd *ZoneData) createTransportSignalSVCB(conf *Config, dak *DnssecKeys, bar
 		}
 		lgDns.Debug("createTransportSignalSVCB: stored synthesized server SVCB",
 			"zone", zd.ZoneName, "identity", id, "owner", owner)
-		zd.stageRRsetLocked(owner, *stored)
+		zd.stageSignalLocked(owner, *stored)
 		zd.noteSignalStoredOver(owner, stored.RRs, replaced)
 		unsignedTarget = unsignedTarget || (dak == nil && svcbHasTarget(stored))
 		changed++
@@ -770,6 +890,7 @@ func (zd *ZoneData) withdrawStaleSignalsLocked(want map[string]bool) (withdrawn,
 				continue
 			}
 			if own {
+				zd.wsRecordShift -= zd.stagedRecordsOf(owner, dns.TypeSVCB)
 				zd.stageDeleteLocked(owner, dns.TypeSVCB)
 				if o := zd.stagedOwner(owner); o != nil && o.RRtypes.Count() == 0 {
 					zd.stageOwnerDeleteLocked(owner)

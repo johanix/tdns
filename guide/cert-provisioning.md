@@ -53,8 +53,41 @@ tdns-cli cert ca --name tdns-ca --out-dir /etc/tdns/ca
 
 produces `/etc/tdns/ca/tdns-ca.crt` (the trust anchor) and
 `/etc/tdns/ca/tdns-ca.key` (the signing key). Default validity 3650 days,
-default algorithm ed25519 (`--algorithm ecdsa-p256|rsa2048` for interop
-with older peers).
+default algorithm ed25519 (see [Key algorithms](#key-algorithms) for the
+others).
+
+## Key algorithms
+
+`--algorithm` on `cert ca`, `leaf`, `csr` and `selfsign`:
+
+| Algorithm | Notes |
+|---|---|
+| `ed25519` | the default; small and fast, fine for TLS 1.3 |
+| `ecdsa-p256` | for older peers |
+| `ecdsa-p384` | the strong choice that NSD, BIND and Unbound take |
+| `rsa2048` | for peers that take nothing else |
+| `ml-dsa-65`, `ml-dsa-87` | post-quantum (FIPS 204); see below |
+
+ML-DSA certificates work only between TLS 1.3 peers built with Go 1.27 or
+later, such as tdns daemons and tdns-cli built with it. NSD, BIND and
+Unbound do not take them, so for XoT with those, use `ecdsa-p384`. A
+tdns-cli built with an older Go refuses `ml-dsa-*`, saying so.
+
+A CA can sign leaves of another algorithm than its own: `cert sign` takes
+whatever key the CSR carries.
+
+## A self-signed cert, no CA
+
+```
+tdns-cli cert selfsign --name api.example.net --dns api.example.net \
+    --algorithm ecdsa-p384 --out-dir /etc/tdns/certs --emit-pin
+```
+
+writes `api.example.net.crt` (0644) and `.key` (0600), and prints the pin.
+For a peer that verifies the cert by its pin (or by a TLSA record, with
+`--emit-tlsa`), a CA adds nothing. It takes `cert leaf`'s flags without
+`--ca` and `--ca-key`, writes no `issued.log`, and never overwrites
+without `--force`.
 
 ## Upgrading a LOCAL self-signed cert to a CA-signed cert
 

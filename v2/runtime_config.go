@@ -36,6 +36,17 @@ type RuntimeConfig struct {
 	ResignerInterval int  // resignerengine.interval
 	ServiceDebug     bool // service.debug
 
+	// MaxTransferRecords is service.maxtransferrecords: the most records one
+	// incoming transfer may bring in, 0 (or less) for no cap. Read per
+	// transfer, so a reload changes it for the next one (zone_sizes.go).
+	//
+	// Built from conf.Service, not from viper, as JournalOff is from
+	// conf.Journal: a full reload loads the file into viper before checks
+	// that can still refuse it, and nothing puts viper back, so the next
+	// publish (a single-zone reload) would put a refused cap in force.
+	// reloadConfig puts the running conf.Service value back on a refusal.
+	MaxTransferRecords int
+
 	// The scanner's poll settings, read by ScannerEngine on every tick
 	// (scanner_poll.go).
 	ScannerPollEnabled     bool // scanner.poll.enabled
@@ -72,6 +83,21 @@ type transportSignalConf struct {
 	Transport         TransportConf
 	Identities        []string
 	ListenerAddresses []string
+	// DoH is what the DoH listeners started with (dohListenerConf).
+	DoH dohListenerConf
+}
+
+// dohListenerConf is the part of the listeners: block that the record that
+// carries doh publishes (withDoHKeys), as the DoH listeners started with.
+// The listeners take it only when the daemon starts, and a reload does not
+// restart them, so the snapshot keeps the values of the first one built
+// from a Config (buildRuntimeConfig): the signal then says what the running
+// listeners serve, and a change shows in it at the restart that puts it in
+// force, as in tdns-imr's DDR answer.
+type dohListenerConf struct {
+	Path    string   // listeners.doh-path
+	Ports   []uint16 // listeners.ports.doh
+	H3Ports []uint16 // listeners.ports.doh-h3
 }
 
 // clone is a copy that shares no map or slice with t.
@@ -81,6 +107,15 @@ func (t transportSignalConf) clone() transportSignalConf {
 	c.Transport.Targets = maps.Clone(t.Transport.Targets)
 	c.Identities = slices.Clone(t.Identities)
 	c.ListenerAddresses = slices.Clone(t.ListenerAddresses)
+	c.DoH = t.DoH.clone()
+	return c
+}
+
+// clone is a copy that shares no slice with d.
+func (d dohListenerConf) clone() dohListenerConf {
+	c := d
+	c.Ports = slices.Clone(d.Ports)
+	c.H3Ports = slices.Clone(d.H3Ports)
 	return c
 }
 
@@ -108,6 +143,11 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 	for k, v := range conf.MultiSigner {
 		ms[k] = v
 	}
+	doh := dohListenerConf{Path: conf.Listeners.DoHPath,
+		Ports: conf.Listeners.Ports.DoH, H3Ports: conf.Listeners.Ports.DoHH3}
+	if prev := ConfLive(); prev.src == conf {
+		doh = prev.TransportSignal.DoH.clone()
+	}
 	return &RuntimeConfig{
 		DnssecPolicies:   pols,
 		MultiSigner:      ms,
@@ -117,6 +157,8 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 		TransferTimeout:  viper.GetInt("service.transfertimeout"),
 		ResignerInterval: viper.GetInt("resignerengine.interval"),
 		ServiceDebug:     viper.GetBool("service.debug"),
+
+		MaxTransferRecords: conf.Service.MaxTransferRecords,
 
 		ScannerPollEnabled:     viper.GetBool("scanner.poll.enabled"),
 		ScannerPollBootstrap:   viper.GetBool("scanner.poll.bootstrap"),
@@ -128,6 +170,7 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 			Transport:         conf.Service.Transport,
 			Identities:        conf.Service.Identities,
 			ListenerAddresses: conf.Listeners.Addresses,
+			DoH:               doh,
 		}.clone(),
 		src: conf,
 	}
@@ -136,8 +179,10 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 // transportSignalConfig is the Config the transport signal's readers use:
 // the pass at a zone's first load (runTransportSignalPass), the preview and
 // release API, and config status. It holds service.transport,
-// service.identities and listeners.addresses as last accepted, from the
-// published runtime-config snapshot, and nothing else.
+// service.identities and listeners.addresses as last accepted, and
+// listeners.doh-path and the DoH and doh-h3 ports as the DoH listeners
+// started with (dohListenerConf), from the published runtime-config
+// snapshot, and nothing else.
 //
 // Not conf itself: a reload decodes those fields into conf in place, under
 // confMu, clearing service.transport first, and puts the running values back
@@ -161,6 +206,9 @@ func (conf *Config) transportSignalConfig() *Config {
 	c.Service.Transport = t.Transport
 	c.Service.Identities = t.Identities
 	c.Listeners.Addresses = t.ListenerAddresses
+	c.Listeners.DoHPath = t.DoH.Path
+	c.Listeners.Ports.DoH = t.DoH.Ports
+	c.Listeners.Ports.DoHH3 = t.DoH.H3Ports
 	return c
 }
 

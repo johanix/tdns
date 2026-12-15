@@ -16,6 +16,17 @@ func (r *Result) Summary() string {
 	if r.Outcome != "" {
 		return r.Outcome
 	}
+	total := fmt.Sprintf("%d endpoints", len(r.Endpoints))
+	if len(r.Endpoints) == 1 {
+		total = "1 endpoint"
+	}
+	// A list says what it listed, a signal for udp alone too.
+	if r.cfg.List {
+		if r.Type == Resolver {
+			return "listed: " + total + ", not judged"
+		}
+		return "listed: " + total
+	}
 	if r.UDPOnly {
 		return "signal: udp only"
 	}
@@ -24,10 +35,6 @@ func (r *Result) Summary() string {
 		if e.Verdict == Unverified {
 			n++
 		}
-	}
-	total := fmt.Sprintf("%d endpoints", len(r.Endpoints))
-	if len(r.Endpoints) == 1 {
-		total = "1 endpoint"
 	}
 	switch {
 	case n == 0:
@@ -111,8 +118,9 @@ func fitPair(w io.Writer, first, rest, indent string) {
 }
 
 // Print writes what was found: the type and the summary first, then a line
-// per question asked, a line per endpoint with its share of the target's
-// queries, what was left out, and the warning if the target stays with udp.
+// per question asked, in List mode the answer records, a line per endpoint with its share of the target's
+// queries (and for doh its path and HTTP versions), what was left out, and
+// the warning if the target stays with udp.
 // All within 72 columns: a line that is wider still, which takes a long
 // name, is broken (wrap72).
 func (r *Result) Print(w io.Writer) {
@@ -158,6 +166,12 @@ func (r *Result) print(w io.Writer) {
 		q, outcome, _ := strings.Cut(a, ": ")
 		fitPair(w, "  "+q+":", outcome, "      ")
 	}
+	if r.cfg.List && len(r.Records) > 0 {
+		fmt.Fprintln(w, "  records:")
+		for _, rec := range r.Records {
+			fmt.Fprintln(w, "    "+oneSpace(rec))
+		}
+	}
 	pct := r.Percent()
 	for i, e := range r.Endpoints {
 		line := fmt.Sprintf("  %s %s %d%%", e.Transport, e.Addr(), pct[i])
@@ -169,7 +183,7 @@ func (r *Result) print(w io.Writer) {
 		}
 		var more []string
 		if e.Transport != KindUDP && e.Transport != KindTCP {
-			more = append(more, e.SNI, e.DoHPath)
+			more = append(more, e.SNI, e.DoHPath, strings.Join(e.HTTP, ","))
 		}
 		for _, m := range more {
 			if m == "" {
@@ -207,4 +221,33 @@ func (r *Result) print(w io.Writer) {
 	if wl := r.Warning(); wl != "" {
 		fit(w, wl, "  ", "; ", ", ")
 	}
+}
+
+// oneSpace is rec, a record as text, with each run of blanks between its
+// fields made one space. Blanks inside a quoted value are its data and are
+// kept, as is an escaped character (\" or \ ) anywhere.
+func oneSpace(rec string) string {
+	var b strings.Builder
+	quoted, blank := false, false
+	for i := 0; i < len(rec); i++ {
+		c := rec[i]
+		if !quoted && (c == ' ' || c == '\t') {
+			blank = true
+			continue
+		}
+		if blank && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		blank = false
+		switch {
+		case c == '\\' && i+1 < len(rec):
+			b.WriteByte(c)
+			i++
+			c = rec[i]
+		case c == '"':
+			quoted = !quoted
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }

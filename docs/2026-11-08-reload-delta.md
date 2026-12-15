@@ -45,9 +45,9 @@ Taken with the maintainer on 2026-11-08:
 `wsIxfrEpochReset`, and `updateIxfrChainLocked` diffs it like any publish. Its
 existing guards cover what can go wrong across a replacement: a serial that does
 not advance in RFC 1982 order, content that changed under an unchanged serial,
-and a delta over `ixfr-chain-max-bytes`. A replacement shares no storage with
+and a delta over `ixfr-chain-max-records`. A replacement shares no storage with
 the snapshot it replaces, so its diff compares every owner;
-`computeZoneDeltaBounded` stops as soon as the estimate passes the budget,
+`computeZoneDeltaBounded` stops as soon as the delta passes the record limit,
 instead of comparing the rest of the zone only to throw the result away.
 
 **B. No publish for no change.** A reload whose file serial is not ahead of the

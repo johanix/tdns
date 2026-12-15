@@ -180,6 +180,7 @@ func TestSoaProbeBindsSourceV6(t *testing.T) {
 	mux.HandleFunc(zone, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		m.Answer = append(m.Answer, &dns.SOA{
 			Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60},
 			Ns:  "ns." + zone, Mbox: "hostmaster." + zone, Serial: 7,

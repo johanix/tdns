@@ -155,6 +155,7 @@ func startRefusingPrimary(t *testing.T, zone string, serial uint32) string {
 	mux.HandleFunc(zone, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		if r.Question[0].Qtype == dns.TypeAXFR || r.Question[0].Qtype == dns.TypeIXFR {
 			m.Rcode = dns.RcodeRefused
 		} else {
@@ -894,12 +895,12 @@ func TestRefreshErrorKind(t *testing.T) {
 		{fmt.Errorf("x: %w", context.DeadlineExceeded), "timeout"},
 		{fmt.Errorf("x: %w", &net.OpError{Op: "read", Net: "udp", Err: net.ErrClosed}), "closed"},
 		{fmt.Errorf("x: %w", io.EOF), "eof"},
-		{&xfrRcodeError{zone: "z.", upstream: "u", rcode: dns.RcodeServerFailure}, "servfail"},
-		{&xfrRcodeError{zone: "z.", upstream: "u", rcode: dns.RcodeRefused}, "refused"},
-		{&xfrRcodeError{zone: "z.", upstream: "u", rcode: dns.RcodeNotAuth}, "notauth"},
+		{&xfrRcodeError{Zone: "z.", Upstream: "u", Rcode: dns.RcodeServerFailure}, "servfail"},
+		{&xfrRcodeError{Zone: "z.", Upstream: "u", Rcode: dns.RcodeRefused}, "refused"},
+		{&xfrRcodeError{Zone: "z.", Upstream: "u", Rcode: dns.RcodeNotAuth}, "notauth"},
 		{fmt.Errorf("x: %w", dns.ErrSig), "tsig"},
 		{fmt.Errorf("x: %w", dns.ErrTime), "tsig"},
-		{fmt.Errorf("x: %w", &peerConfigError{err: fmt.Errorf("TLS setup: %w", &os.PathError{Op: "open", Path: "/ca.pem", Err: syscall.ENOENT})}), "config"},
+		{fmt.Errorf("x: %w", &peerConfigError{Err: fmt.Errorf("TLS setup: %w", &os.PathError{Op: "open", Path: "/ca.pem", Err: syscall.ENOENT})}), "config"},
 		{errors.New("something else"), "other"},
 	} {
 		if got := refreshErrorKind(c.err); got != c.want {
@@ -915,7 +916,7 @@ func TestClarifyXfrErrorKeepsItsText(t *testing.T) {
 		t.Errorf("text %q, want %q", got, want)
 	}
 	var rc *xfrRcodeError
-	if !errors.As(err, &rc) || rc.rcode != dns.RcodeRefused {
+	if !errors.As(err, &rc) || rc.Rcode != dns.RcodeRefused {
 		t.Errorf("not typed with its rcode: %#v", err)
 	}
 }

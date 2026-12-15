@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"time"
+	"weak"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -16,15 +19,20 @@ func (zd *ZoneData) ensureWorkingSet() {
 		return
 	}
 	zd.wsFromReplacement = false
+	zd.wsRecordShift = 0
 	snap := zd.snapshot.Load()
+	zd.wsBase, zd.wsChanged = weak.Pointer[zoneSnapshot]{}, nil
 	if snap == nil {
 		zd.workingSet = snapshotMapFromData(zd.Data)
 		return
 	}
-	zd.workingSet = make(map[string]*OwnerData, len(snap.Data))
-	for k, v := range snap.Data {
-		zd.workingSet[k] = v
+	// maps.Clone copies the map's storage as it stands, far faster than inserting
+	// every name again.
+	zd.workingSet = maps.Clone(snap.Data)
+	if zd.workingSet == nil {
+		zd.workingSet = map[string]*OwnerData{}
 	}
+	zd.wsBase, zd.wsChanged = weak.Make(snap), map[string]bool{}
 	if zd.wsSignalSynth == nil {
 		zd.wsSignalSynth = cloneSignalSynth(snap.signalSynth)
 	}
@@ -95,7 +103,27 @@ func (zd *ZoneData) cloneOwner(name string) *OwnerData {
 		nod.NSEC = cloneRRset(src.NSEC)
 	}
 	zd.workingSet[key] = nod
+	zd.noteChangedLocked(key)
 	return nod
+}
+
+// noteChangedLocked records that the working set's entry for key, a canonical
+// name, is no longer its base snapshot's. Whatever writes a single entry calls
+// it: a name left out is left out of the IXFR delta and the journal.
+func (zd *ZoneData) noteChangedLocked(key string) {
+	if zd.wsChanged != nil {
+		zd.wsChanged[key] = true
+	}
+}
+
+// changedNamesLocked is the names at which the working set can differ from old,
+// or nil when that is not known and the two have to be compared whole: after a
+// replacement, or when old is not the snapshot the working set was copied from.
+func (zd *ZoneData) changedNamesLocked(old *zoneSnapshot) map[string]bool {
+	if old == nil || zd.wsBase.Value() != old {
+		return nil
+	}
+	return zd.wsChanged
 }
 
 func (zd *ZoneData) stageRRset(name string, rs core.RRset) {
@@ -110,7 +138,9 @@ func (zd *ZoneData) stageDelete(name string, rrtype uint16) {
 
 func (zd *ZoneData) stageOwnerReplace(name string, od *OwnerData) {
 	zd.ensureWorkingSet()
-	zd.workingSet[core.CanonicalizeName(name)] = od
+	key := core.CanonicalizeName(name)
+	zd.workingSet[key] = od
+	zd.noteChangedLocked(key)
 }
 
 func (zd *ZoneData) pendingChanges() *PendingChanges {
@@ -208,23 +238,6 @@ func ownerTypesChanged(a, b *OwnerData) []uint16 {
 		changed = append(changed, t)
 	}
 	return changed
-}
-
-func rrsetEqual(a, b core.RRset) bool {
-	if len(a.RRs) != len(b.RRs) || len(a.RRSIGs) != len(b.RRSIGs) {
-		return false
-	}
-	for i := range a.RRs {
-		if a.RRs[i].String() != b.RRs[i].String() {
-			return false
-		}
-	}
-	for i := range a.RRSIGs {
-		if a.RRSIGs[i].String() != b.RRSIGs[i].String() {
-			return false
-		}
-	}
-	return true
 }
 
 func (zd *ZoneData) stagedOwner(name string) *OwnerData {
@@ -483,12 +496,16 @@ func (zd *ZoneData) stageDeleteLocked(name string, rrtype uint16) {
 
 func (zd *ZoneData) stageOwnerReplaceLocked(name string, od *OwnerData) {
 	zd.ensureWorkingSet()
-	zd.workingSet[core.CanonicalizeName(name)] = od
+	key := core.CanonicalizeName(name)
+	zd.workingSet[key] = od
+	zd.noteChangedLocked(key)
 }
 
 func (zd *ZoneData) stageOwnerDeleteLocked(name string) {
 	zd.ensureWorkingSet()
-	delete(zd.workingSet, core.CanonicalizeName(name))
+	key := core.CanonicalizeName(name)
+	delete(zd.workingSet, key)
+	zd.noteChangedLocked(key)
 }
 
 func (zd *ZoneData) publishLocked(gen uint64) {
@@ -786,7 +803,7 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 				" this change will NOT survive a restart",
 				"zone", zd.ZoneName, "serial", serial)
 		} else if oldSnap != nil && zd.KeyDB != nil {
-			removed, added, _ := computeZoneDelta(zd.ZoneName, oldSnap.Data, data)
+			removed, added, _, _ := xfr.ComputeChangedDelta(zd.ZoneName, oldSnap.Data, data, zd.changedNamesLocked(oldSnap), -1)
 			// The journal carries authored data only. NSEC is derived -- this
 			// publish just regenerated it -- and the same delta computation
 			// feeds the IXFR chain, where secondaries DO need it.
@@ -897,13 +914,27 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 	// could not sign leaves the content unsigned. Set before the store: the
 	// snapshot carries it from then on.
 	snap.signed = sm != nil && (fullPass || scoped || (oldSnap != nil && oldSnap.signed))
+	// The record count (zone_sizes.go): a replacement's own, staged with it,
+	// unknown if nothing counted it, since the previous count no longer
+	// describes the content. Any other publish changes the zone in place and
+	// carries the count it had. Either moves by what the transport-signal
+	// pass staged (wsRecordShift).
+	switch {
+	case zd.wsFromReplacement:
+		snap.records = zd.wsRecords.plus(zd.wsRecordShift)
+	case oldSnap != nil:
+		snap.records = oldSnap.records.plus(zd.wsRecordShift)
+	}
 	zd.snapshot.Store(snap)
 	if len(journaledSignalOwners) > 0 {
 		zd.noteSignalsJournaled(journaledSignalOwners, snap, serial)
 	}
 
 	zd.workingSet = nil
+	zd.wsChanged = nil
 	zd.wsFromReplacement = false
+	zd.wsRecords = recordCount{}
+	zd.wsRecordShift = 0
 	zd.wsSignalSynth = nil
 	zd.publishQueued = false
 	zd.publishUrgent = false
@@ -965,7 +996,7 @@ func (zd *ZoneData) notifyIfServableLocked(snap *zoneSnapshot) {
 		// tells the tracker to forget the zone's targets (and to resend to
 		// none). Only when it holds some, so a zone that never had a
 		// downstream costs nothing here.
-		if t := Conf.Internal.NotifyTracker; t != nil && t.tracksDownstreams(zd.ZoneName) {
+		if t := Conf.Internal.NotifyTracker; t != nil && t.TracksDownstreams(zd.ZoneName) {
 			t.Mark(NotifyRequest{ZoneName: zd.ZoneName, ZoneData: zd, RRtype: dns.TypeSOA, Downstream: true})
 		}
 		return
@@ -1145,6 +1176,17 @@ func (zd *ZoneData) applyRefreshReplacementLocked(new_zd *ZoneData, dynamicRRs [
 	prevFileSerial, prevFileDigest, prevIncoming, prevReplayed, prevServed :=
 		zd.fileSerial, zd.fileDigest, zd.IncomingSerial, zd.deltasReplayed, zd.CurrentSerial
 	prevApexLen, prevStore, prevType := zd.ApexLen, zd.ZoneStore, zd.ZoneType
+	prevFirstZoneLoad := zd.FirstZoneLoad
+	// undo puts back what this function changed before a refusal below: the
+	// zone goes on serving, and refreshing, exactly as it did.
+	undo := func() {
+		zd.workingSet, zd.wsFromReplacement, zd.wsSignalSynth = nil, false, nil
+		zd.wsRecords = recordCount{}
+		zd.fileSerial, zd.fileDigest, zd.IncomingSerial, zd.deltasReplayed, zd.CurrentSerial =
+			prevFileSerial, prevFileDigest, prevIncoming, prevReplayed, prevServed
+		zd.ApexLen, zd.ZoneStore, zd.ZoneType = prevApexLen, prevStore, prevType
+		zd.FirstZoneLoad = prevFirstZoneLoad
+	}
 	// The zone has just been re-read; whatever was replayed on top of the
 	// PREVIOUS file no longer applies to this one, so a replay for the new file
 	// is due again.
@@ -1311,7 +1353,9 @@ func (zd *ZoneData) applyRefreshReplacementLocked(new_zd *ZoneData, dynamicRRs [
 	}
 
 	zd.workingSet = snapshotMapFromData(new_zd.Data)
+	zd.wsBase, zd.wsChanged = weak.Pointer[zoneSnapshot]{}, nil
 	zd.wsFromReplacement = true
+	zd.wsRecordShift = 0
 	// Whatever was staged before is gone with the working set it was staged
 	// in, and so is its claim to be journalled: an update refused at signing
 	// leaves wsPersistDelta set, and this publish would otherwise record the
@@ -1336,14 +1380,32 @@ func (zd *ZoneData) applyRefreshReplacementLocked(new_zd *ZoneData, dynamicRRs [
 	if zd.Option(OptDontPublishKey) {
 		dynamicRRs = withoutCollectedSig0Key(dynamicRRs)
 	}
-	zd.repopulateWorkingSetLocked(dynamicRRs)
+	dynamicAdded := zd.repopulateWorkingSetLocked(dynamicRRs)
+	// The record count this replacement publishes with (zone_sizes.go): what
+	// arrived, what the overlay added or removed, and the dynamic records the
+	// refresh put back. An IXFR's count already holds both of the latter, as
+	// its base did: the overlay is not applied to it, and the dynamic records
+	// it still has are merged, not added.
+	zd.wsRecords = new_zd.inRecords.plus(overlay.recordDelta()).plus(dynamicAdded)
+	// service.maxtransferrecords covers what a transfer leaves the zone
+	// serving, not only what one transfer carries: an IXFR whose result
+	// passes the cap is refused as an AXFR that passes it is, and so is any
+	// transfer that the records carried over would take past it. Checked on
+	// the number this snapshot would carry, so that an AXFR and an IXFR of the
+	// same content get the same answer. Not for a zone file: the cap is on
+	// incoming transfers. fetchFromUpstream records the refusal.
+	if !fromZoneFile {
+		if limit := maxTransferRecords(); limit > 0 && zd.wsRecords.known && zd.wsRecords.n > int64(limit) {
+			capErr := &transferCapError{Zone: zd.ZoneName, Serial: new_zd.IncomingSerial,
+				Records: zd.wsRecords.n, Max: limit, Delta: new_zd.ixfrDerived, Result: true}
+			undo()
+			return capErr
+		}
+	}
 	if refuseIfChanged && overlay == nil {
 		if old := zd.snapshot.Load(); old != nil &&
 			!authoredContentEqual(zd.ZoneName, old.Data, zd.workingSet, zd.contentTerms()) {
-			zd.workingSet, zd.wsFromReplacement, zd.wsSignalSynth = nil, false, nil
-			zd.fileSerial, zd.fileDigest, zd.IncomingSerial, zd.deltasReplayed, zd.CurrentSerial =
-				prevFileSerial, prevFileDigest, prevIncoming, prevReplayed, prevServed
-			zd.ApexLen, zd.ZoneStore, zd.ZoneType = prevApexLen, prevStore, prevType
+			undo()
 			return fmt.Errorf("zone %s: serial %d: %w", zd.ZoneName, old.Serial, ErrSignedFileChangedUnderServedSerial)
 		}
 	}
@@ -1851,6 +1913,9 @@ func (zd *ZoneData) InstallInitialSnapshot() {
 	zd.IxfrChain = nil
 	snap := zd.buildSnapshotLocked(zd.CurrentSerial, data, nil)
 	snap.prepareDenialIndex()
+	// Counted if zd.Data came from the zone parser (CreateAutoZone reads its
+	// template that way); content built any other way is not counted.
+	snap.records = zd.inRecords
 	zd.snapshot.Store(snap)
 	zd.markReadyIfServableLocked(snap)
 }
@@ -2154,6 +2219,7 @@ func (zd *ZoneData) stageDraftOwnerDeleteLocked(name string) {
 // must publish exactly once belongs in StageBatch, where a refresh of the same
 // zone cannot interleave between two of its writes.
 func (zd *ZoneData) StageRRset(name string, rs core.RRset) {
+	rs = onceEach(rs)
 	zd.mu.Lock()
 	defer zd.mu.Unlock()
 	if zd.isDraftLocked() {
@@ -2319,6 +2385,7 @@ func (s *batchStager) Types(name string) []uint16 {
 }
 
 func (s *batchStager) SetRRset(name string, rs core.RRset) {
+	rs = onceEach(rs)
 	if s.draft {
 		s.zd.stageDraftRRsetLocked(name, rs)
 		return
@@ -2354,19 +2421,14 @@ func (s *batchStager) DeleteOwner(name string) {
 type stagingSave struct {
 	workingSet    map[string]*OwnerData
 	wsSignalSynth map[string]*core.RRset
+	wsRecordShift int64
 }
 
 // saveStagingLocked records what the working set holds now. The caller holds
 // zd.mu.
 func (zd *ZoneData) saveStagingLocked() stagingSave {
-	s := stagingSave{wsSignalSynth: zd.wsSignalSynth}
-	if zd.workingSet != nil {
-		s.workingSet = make(map[string]*OwnerData, len(zd.workingSet))
-		for k, v := range zd.workingSet {
-			s.workingSet[k] = v
-		}
-	}
-	return s
+	return stagingSave{workingSet: maps.Clone(zd.workingSet), wsSignalSynth: zd.wsSignalSynth,
+		wsRecordShift: zd.wsRecordShift}
 }
 
 // restoreStagingLocked puts the working set back as saveStagingLocked found it.
@@ -2374,6 +2436,7 @@ func (zd *ZoneData) saveStagingLocked() stagingSave {
 func (zd *ZoneData) restoreStagingLocked(s stagingSave) {
 	zd.workingSet = s.workingSet
 	zd.wsSignalSynth = s.wsSignalSynth
+	zd.wsRecordShift = s.wsRecordShift
 }
 
 // StageBatch runs fn with zd.mu held and publishes once, through the same

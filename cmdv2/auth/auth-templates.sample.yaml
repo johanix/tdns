@@ -208,7 +208,7 @@
 #
 #   wire-cache-max-bytes bounds the canonical-wire cache that lets a publish
 #   re-render only the owner names it changed. Same sentinels as
-#   ixfr-chain-max-bytes. It is a PER-ZONE figure: a server with many large
+#   ixfr-chain-max-records. It is a PER-ZONE figure: a server with many large
 #   zones multiplies it, so it does not bound the host's memory on its own.
 #   `tdns-cli auth zone zonemd status` reports what the cache holds and what
 #   the last digest cost, so it can be sized from measurements.
@@ -270,6 +270,17 @@
 #                           compares the whole zone on every replacement.
 #                           Without it a replacement starts a new IXFR history
 #                           and downstreams get a full transfer.
+#
+#   The history itself is bounded by two settings of the zone (not options),
+#   both changed by a config reload from the zone's next version on:
+#
+#       ixfr-chain-max-records: 100000  # records removed or added, all deltas
+#       ixfr-chain-max-deltas:  50      # deltas, one for each serial
+#
+#   0 or unset takes the default shown; negative in either keeps no history.
+#   The oldest deltas are dropped first, and a single delta with more records
+#   than the limit leaves no history: downstreams then get a full transfer.
+#   A record held costs roughly 200 bytes of memory.
 #
 # MULTI-PROVIDER OPTIONS:
 #   multi-provider:          Zone is served by several providers (RFC 8901).
@@ -436,6 +447,8 @@ templates:
           key:  NOKEY
      # notify-retries:        5           # resends of an unanswered NOTIFY (default
      # notify-retry-interval: 10s         # authengine's, then 5 and 10s, doubling)
+     # ixfr-chain-max-records: 100000     # IXFR history kept for the downstreams:
+     # ixfr-chain-max-deltas:  50         # records, and deltas (see above)
      downstreams:                        # ...and let them transfer
         - prefix: "192.0.2.1/32"         # single host — explicit mask required
           key:    NOKEY

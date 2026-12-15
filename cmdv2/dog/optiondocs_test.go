@@ -41,7 +41,7 @@ var dogOptions = []struct {
 
 	{arg: "+tcp"},
 	{arg: "+tls"}, {arg: "+dot"},
-	{arg: "+https"}, {arg: "+doh"},
+	{arg: "+https"}, {arg: "+doh"}, {arg: "+h3"},
 	{arg: "+quic"}, {arg: "+doq"},
 
 	{arg: "+time=5", doc: "+time="}, {arg: "+timeout=5", doc: "+timeout="},
@@ -197,6 +197,7 @@ func TestDocumentedValuesAreAccepted(t *testing.T) {
 		"+time=1", "+time=65535", "+tries=1", "+retry=0",
 		"+bufsize=512", "+bufsize=4096", "+bufsiz=1232",
 		"+discover=udp", "+discover=dot", "+discover=doq", "+discover=doh",
+		"+discover=h3", "+discover=list",
 	} {
 		t.Run(arg, func(t *testing.T) {
 			if _, err := ProcessOptions(map[string]string{}, strings.ToUpper(arg), arg); err != nil {

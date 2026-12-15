@@ -247,7 +247,7 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	if r.Files, err = g.Generate(o.Role, o.Name, path, ports); err != nil {
 		return nil, fmt.Errorf("generating the %s MWE: %w", o.Role, err)
 	}
-	pin, made, err := ensureClientCert(certPath, keyPath, r.ClientName)
+	pin, made, err := ensureClientCert(certPath, keyPath, r.ClientName, defaultClientCertAlg)
 	if err != nil {
 		return nil, fmt.Errorf("%v; the files of the MWE stay, but its access file is not written", err)
 	}

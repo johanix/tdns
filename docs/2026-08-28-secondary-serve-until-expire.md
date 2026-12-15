@@ -207,6 +207,14 @@ returns an error). A usable SOA is the RFC proof the primary is alive, even
 if the AXFR that follows then fails. First-bind file load with no subsequent
 usable SOA is Option 3, not a stamp.
 
+Usable means the serial held or a newer one (RFC 1982). An older serial
+confirms nothing: the primary lags, or has gone back, and it is passed over for
+the next one. When no primary does better, the copy is kept and ages toward
+EXPIRE; once expired it is replaced by a forced transfer of what a primary has,
+so that a primary restored from a backup does not leave the zone dark. A copy
+adopted from disk whose serial need not be the primary's (a relay copy, a
+signing secondary's) is replaced the same way at the first answer.
+
 **(c) That timestamp has to survive a restart, which first requires the held
 copy to be in memory.** See §4 and Stage 2 step 1.
 
@@ -237,12 +245,19 @@ unchanged-serial SOA check, un-expires the zone.
 Nothing in the protocol stops a primary publishing an EXPIRE of 0, or one
 below its own REFRESH. Taken literally, either makes the secondary expire
 before it can ever refresh — the zone goes dark on a schedule, from data the
-primary controls. Decide the floor here rather than in review: an EXPIRE below
-`refresh + retry` is nonsensical (BIND warns about exactly this shape), so
-clamp to that sum, serve, and log the clamp once per zone per load. An EXPIRE
-of 0 is the same case and takes the same clamp. Do not treat a bad EXPIRE as a
-`ConfigError` — the value is the primary's, and a zone that is otherwise fine
-should not stop answering over it.
+primary controls. Decide the floor here rather than in review: an EXPIRE that
+leaves no room for one refresh and one retry is nonsensical (BIND warns about
+exactly this shape), so raise it to that sum plus 30 s (a round that finds two
+primaries silent takes 22 s before its retry is scheduled), serve, and log it once
+per zone per load. The refresh and retry in the sum are the ones this server
+runs on, held within `service.minrefresh` / `maxrefresh` as they were when the
+copy was last confirmed, or restored at first bind (a reload that lowers them
+does not move the next probe; the next confirmation takes the new bounds, for
+EXPIRE and for the probe or retry after it, also when the transfer that follows
+fails): with the primary's own values, a REFRESH below the minimum dropped the
+copy between probes. An EXPIRE of 0 is the same case and takes the
+same floor. Do not treat a bad EXPIRE as a `ConfigError` — the value is the
+primary's, and a zone that is otherwise fine should not stop answering over it.
 
 ## 4. The decision: where does the confirmation timestamp live?
 
