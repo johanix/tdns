@@ -206,3 +206,37 @@ func TestVerifySignersFailureDoesNotDowngradeEarlierSuccess(t *testing.T) {
 		t.Errorf("us.SignerName = %q, want %q", us.SignerName, "child.example.")
 	}
 }
+
+// A trusted key whose signature verified decides before anything is read as
+// a bootstrap, whatever the order of the SIG RRs. A rollover signed by the old
+// key and the new one, while the new one is queued for validation, is a
+// rollover; with the new key's SIG first it was answered as a re-sent
+// bootstrap: NOERROR, and nothing applied.
+func TestTrustUpdatePrefersATrustedSignerToABootstrap(t *testing.T) {
+	zd := &ZoneData{}
+	queued := Sig0UpdateSigner{Name: "child.example.", KeyId: 111, Validated: true, BootstrapQueued: true,
+		Sig0Key: &Sig0Key{Name: "child.example.", Keyid: 111, Source: "child-key-upload"}}
+	upload := Sig0UpdateSigner{Name: "child.example.", KeyId: 333, Validated: true,
+		Sig0Key: &Sig0Key{Name: "child.example.", Keyid: 333, Source: "child-key-upload"}}
+	trusted := Sig0UpdateSigner{Name: "child.example.", KeyId: 222, Validated: true,
+		Sig0Key: &Sig0Key{Name: "child.example.", Keyid: 222, Trusted: true}}
+
+	for _, tc := range []struct {
+		name    string
+		signers []Sig0UpdateSigner
+	}{
+		{"a key queued for validation signs first", []Sig0UpdateSigner{queued, trusted}},
+		{"a self-signed upload signs first", []Sig0UpdateSigner{upload, trusted}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			us := &UpdateStatus{Validated: true, ValidationRcode: dns.RcodeSuccess, Signers: tc.signers}
+			if err := zd.TrustUpdate(nil, us); err != nil {
+				t.Fatalf("TrustUpdate: %v", err)
+			}
+			if us.SignatureType != "by-trusted" || !us.ValidatedByTrustedKey || us.BootstrapQueued {
+				t.Errorf("SignatureType=%q ValidatedByTrustedKey=%v BootstrapQueued=%v, want by-trusted",
+					us.SignatureType, us.ValidatedByTrustedKey, us.BootstrapQueued)
+			}
+		})
+	}
+}

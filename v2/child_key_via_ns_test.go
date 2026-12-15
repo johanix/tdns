@@ -232,9 +232,6 @@ func TestViaNsVerdicts(t *testing.T) {
 		{"one nameserver serves another KEY RRset at the apex", func(w *keyWorld) {
 			w.apex[wOtherIP] = insecureApex(vdOtherKey)
 		}, nil, "is not the one at the signaling names"},
-		{"one nameserver does not answer at the apex", func(w *keyWorld) {
-			w.apex[wOtherIP] = apexAnswer{silent: true}
-		}, errChildKeySilent, "did not answer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			installParent(t, twoProviderParent(t))

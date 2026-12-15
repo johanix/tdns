@@ -1654,8 +1654,15 @@ type Sig0UpdateSigner struct {
 	ReBootstrapTooSoon time.Duration
 	// BootstrapQueued: this signer's update is a bootstrap UPDATE re-sent
 	// for a key that is already queued for validation (reBootstrapDecision).
-	// It is answered NOERROR and changes nothing.
+	// It is answered NOERROR. It neither replaces the stored key nor starts
+	// another verification; its signature's inception is recorded as the
+	// key's last accepted one, and a DEL ANY KEY it carries is kept
+	// (BootstrapQueuedDel).
 	BootstrapQueued bool
+	// BootstrapQueuedDel: that re-sent bootstrap UPDATE carries the DEL ANY
+	// KEY of the ceremony, which the responder keeps on the queued key's row
+	// for its promotion (KeyDB.keepQueuedKeyDel).
+	BootstrapQueuedDel bool
 }
 
 // The UpdateStatus is used to track the evolving status of
@@ -1711,7 +1718,8 @@ type UpdateStatus struct {
 	SourceAddr string
 	// BootstrapQueued: a bootstrap UPDATE for a key that is already queued
 	// for validation (Sig0UpdateSigner.BootstrapQueued). The responder
-	// answers it NOERROR itself and hands nothing to the ZoneUpdater.
+	// answers it NOERROR itself and hands nothing to the ZoneUpdater; it
+	// records the signature's inception and keeps a DEL ANY KEY.
 	BootstrapQueued bool
 	Msg             string
 	Error           bool
