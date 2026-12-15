@@ -156,21 +156,36 @@ func (zd *ZoneData) applyIxfrToScratch(newZd *ZoneData, rrs []dns.RR) error {
 	// removed, plus what it added, as xfr.ApplyIxfr counted them. A base
 	// nobody counted gives a delta nobody can count.
 	//
-	// Less only what the count held, though. The signatures the apply
-	// dropped with an RRset or owner the delta emptied (delta.Dropped) are in
-	// it only if they arrived, and a base that may hold our own
-	// (recordCount.ownSigs) keeps them in the count. The zone's signing role
-	// now, or whether the base is signed throughout, does not say: a zone
-	// that stopped signing still serves the signatures it made. This errs
-	// high, to a refusal under a cap, never low.
+	// Less only what the count held, though. A signature is in it only if it
+	// arrived, and a base that may hold our own (recordCount.ownSigs) keeps
+	// every signature the delta took away in the count: the ones the apply
+	// dropped with an RRset or owner the delta emptied (delta.Dropped), and
+	// the ones the delta deleted itself, which an upstream can name once it
+	// has read ours off the wire. Which of them arrived is not known. The
+	// zone's signing role now, or whether the base is signed throughout, does
+	// not say either: a zone that stopped signing still serves the signatures
+	// it made. This errs high, to a refusal under a cap, never low.
 	counted := removed
 	if snap.records.ownSigs {
-		counted -= delta.Dropped
+		counted -= delta.Dropped + signaturesDeleted(steps)
 	}
 	newZd.inRecords = snap.records.plus(int64(added - counted))
 	lg.Info("ixfr: delta applied", "zone", zd.ZoneName, "from", steps[0].From,
 		"to", target, "sequences", len(steps), "removed", removed, "added", added)
 	return nil
+}
+
+// signaturesDeleted is how many RRSIGs the steps' delete sections name.
+func signaturesDeleted(steps []xfr.IxfrStep) int {
+	n := 0
+	for _, st := range steps {
+		for _, rr := range st.Removed {
+			if rr.Header().Rrtype == dns.TypeRRSIG {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // adoptFullZoneRRs applies an RFC 1995 §4 full-zone answer to an IXFR request,
