@@ -259,3 +259,55 @@ func TestTriggerChildKeyVerificationRunsOnePerKey(t *testing.T) {
 		t.Error("the key is still marked as being verified after its verifier exited")
 	}
 }
+
+// A re-send for a key already queued makes the receiver store and verify
+// nothing, so it takes no bootstrap UPDATE token: with the source's allowance
+// spent it is still answered NOERROR, not refused as rate-limited.
+func TestAQueuedResendUsesNoBootstrapToken(t *testing.T) {
+	zd, kdb := r03Parent(t)
+	stubSig0Verify(t)
+	key := r03ChildKey(t)
+	clearChildKeyCooldown(t, key.Hdr.Name, key.KeyTag())
+	r03StoreKey(t, kdb, key, false)
+	id := childKeyVerificationID(key.Hdr.Name, key.KeyTag())
+	childKeyVerifications.Store(id, struct{}{})
+	t.Cleanup(func() { childKeyVerifications.Delete(id) })
+	now := time.Now()
+	for bootstrapUpdates.allow(bootstrapSourceKey("127.0.0.1"), now) {
+	}
+
+	ans, ur, _ := r03Respond(t, zd, r03Signed(t, zd.ZoneName, key, -time.Minute, 4*time.Minute, ceremonyActions(key)...))
+	r03WantAnswer(t, "re-sent bootstrap UPDATE with the source's allowance spent", ans, dns.RcodeSuccess, 0)
+	if ur != nil {
+		t.Error("a re-sent bootstrap UPDATE reached the ZoneUpdater")
+	}
+}
+
+// A key queued from a plain ADD, re-sent as the ceremony with DEL ANY KEY:
+// the DEL is kept on the key's row, to take effect at its promotion. A later
+// re-send without it takes nothing back.
+func TestAQueuedResendKeepsItsDelAnyKey(t *testing.T) {
+	zd, kdb := r03Parent(t)
+	stubSig0Verify(t)
+	key := r03ChildKey(t)
+	clearChildKeyCooldown(t, key.Hdr.Name, key.KeyTag())
+	r03StoreKey(t, kdb, key, false)
+	if replacesOthers(t, kdb, key) {
+		t.Fatal("a plain ADD stored a DEL ANY KEY")
+	}
+	id := childKeyVerificationID(key.Hdr.Name, key.KeyTag())
+	childKeyVerifications.Store(id, struct{}{})
+	t.Cleanup(func() { childKeyVerifications.Delete(id) })
+
+	ans, _, _ := r03Respond(t, zd, r03Signed(t, zd.ZoneName, key, -time.Minute, 4*time.Minute, ceremonyActions(key)...))
+	r03WantAnswer(t, "re-sent bootstrap UPDATE with DEL ANY KEY", ans, dns.RcodeSuccess, 0)
+	if !replacesOthers(t, kdb, key) {
+		t.Error("the DEL ANY KEY of the re-sent bootstrap UPDATE was dropped")
+	}
+
+	ans, _, _ = r03Respond(t, zd, r03Signed(t, zd.ZoneName, key, -30*time.Second, 4*time.Minute, dns.Copy(key)))
+	r03WantAnswer(t, "re-sent plain ADD", ans, dns.RcodeSuccess, 0)
+	if !replacesOthers(t, kdb, key) {
+		t.Error("a re-send without DEL ANY KEY took back the one sent earlier")
+	}
+}

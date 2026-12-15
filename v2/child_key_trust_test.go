@@ -49,7 +49,7 @@ func TestAValidatingMethodIsSufficientForTrust(t *testing.T) {
 			keyid, _ := addVfChildKey(t, kdb, false)
 			pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex", "via-ns", "unsigned"},
 				RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
-			ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
+			ok := kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), pol,
 				func(context.Context) (string, error) { return tc.method, nil })
 			if !ok {
 				t.Fatal("a key the method validated was not promoted")
@@ -127,8 +127,9 @@ func TestTheDiscoveredKeyVerifierExitsOnShutdown(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	returned := make(chan bool, 1)
+	cand := vfCandidate(t, 4711)
 	go func() {
-		returned <- kdb.runChildKeyVerification(ctx, "child.example.", 4711, pol, verify)
+		returned <- kdb.runChildKeyVerification(ctx, cand, pol, verify)
 	}()
 
 	select {

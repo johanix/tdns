@@ -57,8 +57,9 @@ func (kdb *KeyDB) ChildKeySweeper(ctx context.Context) error {
 }
 
 // childKeySweepResult counts what one sweep did: verifications started, keys
-// evicted for their age, rows given a known_since, verifications left for the
-// next sweep by childKeySweepBatch.
+// evicted for their age, rows given a known_since, keys left for the next
+// sweep (by childKeySweepBatch, or because their delegating zone is not
+// available yet).
 type childKeySweepResult struct {
 	started, evicted, stamped, deferred int
 }
@@ -83,6 +84,15 @@ func (kdb *KeyDB) sweepChildKeysOnce(ctx context.Context, now time.Time, trigger
 			continue
 		}
 		pol, parent := childKeyPolicy(k.name, "")
+		// Its delegating zone not held here yet, or not loaded yet (a
+		// secondary still waiting for its first transfer): there is no
+		// policy to go by, nor a delegation to verify against. Left for a
+		// later sweep, neither verified nor aged out under the compiled
+		// default policy in its place.
+		if pzd, ok := Zones.Get(parent); parent == "" || !ok || !pzd.Ready {
+			res.deferred++
+			continue
+		}
 		if k.knownSince.IsZero() {
 			// Stored before known_since was recorded: its lifetime starts now.
 			if err := kdb.stampKnownSince(k.name, k.keyid, now); err != nil {

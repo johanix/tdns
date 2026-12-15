@@ -6,6 +6,8 @@ package tdns
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -297,5 +299,34 @@ func TestDeriveUpdateReceiverTransports(t *testing.T) {
 	noCert.KeyFile = ""
 	if got := deriveUpdateReceiverTransports(noCert); !reflect.DeepEqual(got, updateReceiverTransports{}) {
 		t.Fatalf("no key file: got %+v, want nothing announced", got)
+	}
+}
+
+// A certfile or keyfile that is named but missing starts no encrypted
+// listener (DnsEngine), so the bootstrap SVCB announces no transport for it.
+func TestUpdateReceiverTransportsNotAnnouncedWithMissingCertFiles(t *testing.T) {
+	dir := t.TempDir()
+	conf := &Config{}
+	conf.Internal.ServerErrors = NewServerErrorRegistry()
+	conf.Listeners = ListenersConf{
+		Addresses:  []string{"192.0.2.1:53"},
+		CertFile:   filepath.Join(dir, "server.crt"),
+		KeyFile:    filepath.Join(dir, "server.key"),
+		Transports: []string{"do53", "dot"},
+	}
+	conf.validateListenerCerts()
+	if got := updateReceiverTransportsFor(conf); !reflect.DeepEqual(got, updateReceiverTransports{}) {
+		t.Fatalf("cert and key files missing: got %+v, want nothing announced", got)
+	}
+
+	for _, f := range []string{conf.Listeners.CertFile, conf.Listeners.KeyFile} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conf.validateListenerCerts()
+	want := updateReceiverTransports{Alpn: []string{"dot"}}
+	if got := updateReceiverTransportsFor(conf); !reflect.DeepEqual(got, want) {
+		t.Fatalf("cert and key files present: got %+v, want %+v", got, want)
 	}
 }

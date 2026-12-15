@@ -6,7 +6,9 @@ package tdns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 
@@ -31,21 +33,30 @@ type keyWorld struct {
 	// that address so far, from 1.
 	apexAt func(ip string, n int) apexAnswer
 
+	// addrFail makes the lookup of one family of a nameserver's addresses
+	// fail: "ns.provider.net./AAAA".
+	addrFail map[string]bool
+
 	askedSignals []string
 	askedApex    []string
 	apexCalls    map[string]int
+	transports   map[string][]string // IP -> the transports it was asked over
+	lookedUp     []string            // "ns/A", "ns/AAAA": the address lookups made
 	states       map[*core.RRset]cache.ValidationState
 }
 
 // apexAnswer is what one nameserver address serves for the KEY at the child's
 // apex: the KEY records (any owner, re-owned onto the child), what validating
 // them gives, and who signed them ("" is the child). silent: it does not
-// answer at all.
+// answer at all, over either transport. udpSilent: it does not answer over
+// UDP. udpTruncated: its answer over UDP is truncated.
 type apexAnswer struct {
-	keys   []string
-	state  cache.ValidationState
-	signer string
-	silent bool
+	keys         []string
+	state        cache.ValidationState
+	signer       string
+	silent       bool
+	udpSilent    bool
+	udpTruncated bool
 }
 
 func secureApex(keys ...string) apexAnswer {
@@ -59,12 +70,14 @@ func insecureApex(keys ...string) apexAnswer {
 func newKeyWorld(t *testing.T) *keyWorld {
 	t.Helper()
 	w := &keyWorld{
-		t:         t,
-		signals:   map[string]keyAnswer{},
-		addrs:     map[string][]string{},
-		apex:      map[string]apexAnswer{},
-		apexCalls: map[string]int{},
-		states:    map[*core.RRset]cache.ValidationState{},
+		t:          t,
+		signals:    map[string]keyAnswer{},
+		addrs:      map[string][]string{},
+		apex:       map[string]apexAnswer{},
+		apexCalls:  map[string]int{},
+		transports: map[string][]string{},
+		addrFail:   map[string]bool{},
+		states:     map[*core.RRset]cache.ValidationState{},
 	}
 	origQuery, origAsk, origAddrs, origValidate := childKeyQuery, childKeyAsk, childKeyAddresses, childKeyValidate
 	t.Cleanup(func() {
@@ -88,33 +101,62 @@ func (w *keyWorld) query(ctx context.Context, imr *Imr, name string) (*ImrRespon
 	return a.response(w.t, name)
 }
 
-func (w *keyWorld) addresses(ctx context.Context, imr *Imr, ns string) ([]string, error) {
+// addresses gives the addresses of ns of the family qtype asks for, from
+// w.addrs.
+func (w *keyWorld) addresses(ctx context.Context, imr *Imr, ns string, qtype uint16) ([]string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	family := dns.TypeToString[qtype]
+	w.lookedUp = append(w.lookedUp, ns+"/"+family)
+	if w.addrFail[ns+"/"+family] {
+		return nil, errors.New("SERVFAIL")
+	}
 	addrs, ok := w.addrs[ns]
 	if !ok {
 		return nil, errors.New("no such host")
 	}
-	return addrs, nil
+	var out []string
+	for _, ip := range addrs {
+		if strings.Contains(ip, ":") == (qtype == dns.TypeAAAA) {
+			out = append(out, ip)
+		}
+	}
+	return out, nil
 }
 
-func (w *keyWorld) ask(ctx context.Context, addr, qname string) (*core.RRset, []*core.RRset, error) {
+// ask answers one question to one address over one transport. A question
+// over TCP counts as the next question to the address (apexAt's n), and so
+// does one over UDP that is answered; a UDP question that gets no answer,
+// or a truncated one, does not, being asked again over TCP.
+func (w *keyWorld) ask(ctx context.Context, addr, qname, transport string) (*core.RRset, []*core.RRset, error) {
 	ip, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		w.t.Errorf("childKeyAsk: address %q has no port: %v", addr, err)
 		return nil, nil, err
 	}
 	w.mu.Lock()
-	w.askedApex = append(w.askedApex, ip)
-	w.apexCalls[ip]++
-	n := w.apexCalls[ip]
+	w.transports[ip] = append(w.transports[ip], transport)
+	n := w.apexCalls[ip] + 1
 	a, ok := w.apex[ip]
 	if w.apexAt != nil {
 		a, ok = w.apexAt(ip, n), true
 	}
+	if transport == "udp" && (a.udpSilent || a.udpTruncated) && !a.silent {
+		w.mu.Unlock()
+		if a.udpTruncated {
+			return nil, nil, errChildKeyTruncated
+		}
+		return nil, nil, fmt.Errorf("%w over udp: i/o timeout", errChildKeyNoResponse)
+	}
+	if transport == "udp" && (!ok || a.silent) {
+		w.mu.Unlock()
+		return nil, nil, fmt.Errorf("%w over udp: i/o timeout", errChildKeyNoResponse)
+	}
+	w.askedApex = append(w.askedApex, ip)
+	w.apexCalls[ip] = n
 	w.mu.Unlock()
 	if !ok || a.silent {
-		return nil, nil, errors.New("i/o timeout")
+		return nil, nil, fmt.Errorf("%w over %s: i/o timeout", errChildKeyNoResponse, transport)
 	}
 	rrset := &core.RRset{Name: qname, Class: dns.ClassINET, RRtype: dns.TypeKEY}
 	for _, k := range a.keys {
