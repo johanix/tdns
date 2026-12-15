@@ -1264,9 +1264,9 @@ func (kdb *KeyDB) promoteVerifiedChildKey(cand childKeyCandidate, method string)
 //
 // On a final verdict, or when the attempts run out on an answer that was not
 // good enough, it RECORDS the failure on the truststore row (K-4 code 8):
-// from then on the KeyState inquiry reports KEY_VALIDATION_FAILED rather than
-// "in progress", and a signed UPDATE is refused with EDE
-// KEY-VALIDATION-FAILED. The reason names every lookup. The child's remedy is
+// from then on an UPDATE signed by the key, a null UPDATE's included, is
+// refused with EDE KEY-VALIDATION-FAILED rather than "known, but not yet
+// trusted". The reason names every lookup. The child's remedy is
 // to re-bootstrap, which starts verification over (reBootstrapOfKnownKey),
 // once the cooldown has passed.
 //

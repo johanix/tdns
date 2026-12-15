@@ -7,9 +7,10 @@ import (
 	"github.com/miekg/dns"
 )
 
-// D-8: the three bootstrap-state EDEs of ddns-02 §"Communication in Case of
-// Errors", all on REFUSED for an UPDATE signed by a known-but-untrusted key,
-// with the same precedence as the KeyState codes 10/8/9.
+// The three bootstrap-state EDEs of draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Interpretation of the Response", all on REFUSED for an UPDATE signed by a
+// known-but-untrusted key: manual bootstrap required first, then a recorded
+// validation failure, then "known, but not yet trusted".
 func TestKnownUntrustedKeyEDE(t *testing.T) {
 	failed := &Sig0Key{ValidationFailed: true}
 	plain := &Sig0Key{}

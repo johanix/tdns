@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
@@ -248,6 +249,49 @@ func TestSendDSViaUpdateReportsTheParentsRcode(t *testing.T) {
 	}
 	if sink.count() != 1 {
 		t.Errorf("the parent received %d UPDATEs, want exactly one: no retry loop here", sink.count())
+	}
+}
+
+// The UPDATE Receiver's KEY is looked up through the resolver the caller
+// hands in, not the daemon's: with no daemon resolver, the signed answer is
+// authenticated with the secure KEY the given resolver holds.
+func TestSendDSViaUpdateAuthenticatesWithTheGivenResolver(t *testing.T) {
+	prev := Globals.Imr()
+	Globals.setImr(nil)
+	t.Cleanup(func() { Globals.setImr(prev) })
+
+	key, other := receiverKeyPair(t)
+	fr := startFakeReceiver(t, key, other)
+	fr.set(answerSigned)
+	imr := newTestImr(t)
+	keyRR := key.KeyRR
+	keyRR.Hdr.Ttl = 300
+	imr.Cache.Set(authReceiver, dns.TypeKEY, &cache.CachedRRset{
+		Name: authReceiver, RRtype: dns.TypeKEY,
+		RRset:   &core.RRset{Name: authReceiver, RRtype: dns.TypeKEY, RRs: []dns.RR{&keyRR}},
+		Context: cache.ContextAnswer,
+		State:   cache.ValidationStateSecure,
+	})
+
+	kdb := newTestKeyDB(t)
+	zd := dsSyncTestZone(t)
+	zd.KeyDB = kdb
+	if _, err := kdb.Sig0KeyMgmt(nil, KeystorePost{
+		Command: "sig0-mgmt", SubCommand: "generate", Zone: zd.ZoneName, Keyname: zd.ZoneName,
+		Algorithm: dns.ED25519, State: Sig0StateActive, Creator: "test",
+	}); err != nil {
+		t.Fatalf("generate the SIG(0) key: %v", err)
+	}
+	seedKeyWithIndex(t, kdb, zd.ZoneName, DnskeyStateActive, pubA, 0)
+	snap, err := loadRolloverTargetSnapshot(kdb, zd.ZoneName)
+	if err != nil {
+		t.Fatalf("target snapshot: %v", err)
+	}
+	res, err := zd.sendDSViaUpdate(context.Background(), kdb, imr, snap, nil,
+		&DsyncTarget{Name: authReceiver, Addresses: []string{fr.addr}, Validated: true})
+	if err != nil || res.Rcode != dns.RcodeSuccess || !res.UpdateResult.Authenticated {
+		t.Errorf("rcode=%s authenticated=%v err=%v, want NOERROR authenticated",
+			dns.RcodeToString[res.Rcode], res.UpdateResult.Authenticated, err)
 	}
 }
 

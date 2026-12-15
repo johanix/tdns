@@ -203,10 +203,14 @@ type ParentSyncUpdateConf struct {
 	// A lab convenience. Never a production setting.
 	//
 	// It has nothing to do with the UPDATE Receiver's answers to UPDATEs,
-	// null UPDATEs included. Those are not authenticated yet: the child acts
-	// on them by their RCODE, whatever this says
-	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Authenticating
-	// Responses"; QueryParentKeyState).
+	// null UPDATEs included. Those are held to the receiver's SIG(0) when
+	// the child trusts a KEY of the receiver, acted on unauthenticated when
+	// the KEY lookup settles that there is none it could verify with -- the
+	// draft's "subject to local policy", tdns's policy -- and disregarded
+	// when the lookup settles nothing
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Mutual
+	// Authentication", §"Authenticating Responses"; update_response_auth.go),
+	// whatever this says.
 	AllowInsecure bool `yaml:"allow-insecure" mapstructure:"allow-insecure"`
 
 	// ReportChannel is the agent domain of an RFC 9567 error-reporting

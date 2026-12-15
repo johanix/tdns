@@ -420,6 +420,10 @@ func TestAChildBootstrapsWithAManualOnlyParent(t *testing.T) {
 	imr := cacheOnlyImr(t, map[string][]string{"manual._dsync." + parent: {"ANY UPDATE " + port + " " + updTarget}},
 		map[string]string{updTarget: "127.0.0.1"})
 	seedSVCB(imr, updTarget, mustBootstrapSVCB(t, updTarget, updateReceiverTransports{}, "manual"))
+	// The receiver publishes no KEY: a settled answer, and its NOERROR is
+	// acted on unauthenticated.
+	imr.Cache.Set(updTarget, dns.TypeKEY, &cache.CachedRRset{Name: updTarget, RRtype: dns.TypeKEY,
+		Context: cache.ContextNoErrNoAns, State: cache.ValidationStateSecure, Ttl: 3600, Expiration: time.Now().Add(time.Hour)})
 	prev := Globals.ImrEngine
 	Globals.ImrEngine = imr
 	t.Cleanup(func() { Globals.ImrEngine = prev })

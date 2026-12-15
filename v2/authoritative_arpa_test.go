@@ -264,9 +264,9 @@ _dns.ns1.root.test.	300	IN	SVCB	1 . oots="dot:30"
 }
 
 // A query for authoritative.arpa that carries a KeyState option is answered
-// locally, before the option is looked at: no KeyState option is attached
-// and nothing is signed, although a childsync zone hosted here, with an
-// UPDATE Receiver key to sign with, is a parent of the name.
+// locally, as without it: no KeyState option is attached and nothing is
+// signed, although a childsync zone hosted here, with an UPDATE Receiver key
+// to sign with, is a parent of the name.
 func TestAuthoritativeArpaIgnoresKeyState(t *testing.T) {
 	prevKdb := Conf.Internal.KeyDB
 	t.Cleanup(func() { Conf.Internal.KeyDB = prevKdb })
@@ -279,9 +279,8 @@ ns.arpa.	3600	IN	A	127.0.0.1
 	registerZones(t, arpa)
 	arpa.KeyDB = kdb
 	arpa.Options = map[ZoneOption]bool{OptChildSync: true}
-	// With the UPDATE Receiver's key the KeyState option would be attached
-	// and signed: without one it is left off (fail closed), and the test
-	// would pass whether the option was looked at or not.
+	// The UPDATE Receiver's key is there, so a server that still answered the
+	// KeyState option would attach it and sign the answer.
 	keyStateReceiver(t, kdb, arpa.ZoneName)
 	arpaServer(t, func(c *Config) {
 		c.Service.Transport = TransportConf{Type: "svcb", Signal: "dot:10"}
@@ -295,7 +294,7 @@ ns.arpa.	3600	IN	A	127.0.0.1
 	if _, found := edns0.ExtractKeyStateOption(m.IsEdns0()); found {
 		t.Errorf("the local answer carries a KeyState option")
 	}
-	if keyStateSig0(m) != nil {
+	if responseSig0(m) != nil {
 		t.Errorf("the local answer is SIG(0)-signed")
 	}
 }

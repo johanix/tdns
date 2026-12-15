@@ -91,7 +91,7 @@ func TestTheCeremonyReportsARefusalAsAnError(t *testing.T) {
 			} else {
 				addr = startRcodeResponder(t, tc.rcode)
 			}
-			_, ur, err := zd.sendSig0BootstrapCeremony(context.Background(), sak, []string{addr})
+			_, ur, err := zd.sendSig0BootstrapCeremony(context.Background(), sak, addressReceiver([]string{addr}))
 			if err == nil {
 				t.Fatalf("the parent answered %s and the ceremony reported no error", dns.RcodeToString[tc.rcode])
 			}
@@ -120,7 +120,7 @@ func TestTheCeremonyReportsARefusalAsAnError(t *testing.T) {
 		}
 		dead := ln.Addr().String()
 		ln.Close()
-		_, _, err = zd.sendSig0BootstrapCeremony(context.Background(), sak, []string{dead})
+		_, _, err = zd.sendSig0BootstrapCeremony(context.Background(), sak, addressReceiver([]string{dead}))
 		if !errors.Is(err, errBootstrapTransient) {
 			t.Errorf("error %v, want one that is not final", err)
 		}
@@ -129,7 +129,7 @@ func TestTheCeremonyReportsARefusalAsAnError(t *testing.T) {
 	t.Run("NOERROR", func(t *testing.T) {
 		zd, sak := ceremonyChild(t)
 		if _, _, err := zd.sendSig0BootstrapCeremony(context.Background(), sak,
-			[]string{startRcodeResponder(t, dns.RcodeSuccess)}); err != nil {
+			addressReceiver([]string{startRcodeResponder(t, dns.RcodeSuccess)})); err != nil {
 			t.Errorf("an accepted ceremony reported %v", err)
 		}
 	})
@@ -157,7 +157,7 @@ func TestARefusedBootstrapWaitsForTheNextRound(t *testing.T) {
 		record: func(uint8) {},
 		bootstrap: func(ctx context.Context) error {
 			sentAt = append(sentAt, clock.Sub(start))
-			_, _, err := zd.sendSig0BootstrapCeremony(ctx, sak, []string{parent})
+			_, _, err := zd.sendSig0BootstrapCeremony(ctx, sak, addressReceiver([]string{parent}))
 			return err
 		},
 		pollDelay: delegationSyncInitialDelay,
@@ -234,7 +234,7 @@ func TestABADKEYReBootstrapThatIsRefusedEndsTheUpdate(t *testing.T) {
 		func() (int, UpdateResult, error) { sends++; return dns.RcodeBadKey, UpdateResult{}, nil },
 		func() error {
 			reboots++
-			_, _, err := zd.sendSig0BootstrapCeremony(context.Background(), sak, []string{parent})
+			_, _, err := zd.sendSig0BootstrapCeremony(context.Background(), sak, addressReceiver([]string{parent}))
 			return err
 		})
 	if !errors.Is(err, errBootstrapRefused) {
@@ -274,7 +274,7 @@ func TestABADKEYReBootstrapThatIsNotFinalIsRetried(t *testing.T) {
 				func(ctx context.Context) error {
 					parent := parents[min(reboots, len(parents)-1)]
 					reboots++
-					_, _, err := zd.sendSig0BootstrapCeremony(ctx, sak, []string{parent})
+					_, _, err := zd.sendSig0BootstrapCeremony(ctx, sak, addressReceiver([]string{parent}))
 					return err
 				})
 		})

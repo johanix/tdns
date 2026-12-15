@@ -23,11 +23,10 @@ import (
 // the owner the client asked about. It is unsigned, and only a hint: no
 // verification is built, nor a PTR step.
 //
-// authoritative.arpa is served locally, before any zone and before a KeyState
-// option is looked at, as RFC 9462 section 6.4 has a resolver serve
-// resolver.arpa: every other name and type at or under it is NODATA. The
-// answer is AA, RA clear, with no DNSSEC records. A tdns-auth with no zones
-// answers it too (AuthoritativeArpaQueryHandler).
+// authoritative.arpa is served locally, before any zone, as RFC 9462 section
+// 6.4 has a resolver serve resolver.arpa: every other name and type at or
+// under it is NODATA. The answer is AA, RA clear, with no DNSSEC records. A
+// tdns-auth with no zones answers it too (AuthoritativeArpaQueryHandler).
 // service.transport.authoritative-arpa: false turns it off, and the server
 // then answers these names as before, from its zones or REFUSED.
 

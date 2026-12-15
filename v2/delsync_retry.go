@@ -187,13 +187,18 @@ func sendUpdateWithRetry(ctx context.Context, maxRetries int, initialDelay time.
 // with a later inception, and so that a retry after a BADKEY recovery that
 // changed the key is signed with the new one. A SIG(0) that msg carries is
 // dropped.
+//
+// addrs alone do not name the UPDATE Receiver, so its answers cannot be
+// authenticated here (§"Mutual Authentication") and are acted on as they
+// come; the delegation sync itself sends through SendDelegationUpdate, which
+// has the DSYNC target.
 func (zd *ZoneData) SendUpdateWithRetry(ctx context.Context, msg *dns.Msg, parent string, addrs []string) (int, UpdateResult, error) {
-	return zd.sendUpdateAttempts(ctx, zd.KeyDB, msg, parent, addrs, delegationSyncMaxRetries, delegationSyncInitialDelay)
+	return zd.sendUpdateAttempts(ctx, zd.KeyDB, msg, parent, addressReceiver(addrs), delegationSyncMaxRetries, delegationSyncInitialDelay)
 }
 
-// sendUpdateAttempts is SendUpdateWithRetry with the keystore and the budget
-// chosen by the caller.
-func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, kdb *KeyDB, msg *dns.Msg, parent string, addrs []string,
+// sendUpdateAttempts is SendUpdateWithRetry with the keystore, the UPDATE
+// Receiver and the budget chosen by the caller.
+func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, kdb *KeyDB, msg *dns.Msg, parent string, rcv *updateReceiver,
 	attempts int, initialDelay time.Duration) (int, UpdateResult, error) {
 	return sendUpdateWithRetry(ctx, attempts, initialDelay,
 		func() (int, UpdateResult, error) {
@@ -201,7 +206,7 @@ func (zd *ZoneData) sendUpdateAttempts(ctx context.Context, kdb *KeyDB, msg *dns
 			if err != nil {
 				return 0, UpdateResult{}, err
 			}
-			return SendUpdate(ctx, smsg, parent, addrs)
+			return sendChildUpdate(ctx, smsg, parent, rcv)
 		},
 		func() error {
 			// The caller's context, not a fresh Background one: a re-bootstrap
@@ -267,7 +272,7 @@ func (zd *ZoneData) nullUpdateKeyState(ctx context.Context, pkc *PrivateKeyCache
 	if err != nil {
 		return nil, err
 	}
-	rcode, ur, err := sendNullUpdate(ctx, zd.ZoneName, pkc, parent, target.Addresses)
+	rcode, ur, err := sendNullUpdate(ctx, zd.ZoneName, pkc, parent, newUpdateReceiver(zd.KeyDB, Globals.Imr(), target))
 	if err != nil {
 		return nil, err
 	}

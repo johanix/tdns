@@ -90,12 +90,14 @@ func newNullUpdate(parent string) *dns.Msg {
 
 // nullUpdateSend sends one signed null UPDATE. A test replaces it to play the
 // parent.
-var nullUpdateSend = SendUpdate
+var nullUpdateSend = sendChildUpdate
 
 // sendNullUpdate signs a null UPDATE for parent with pkc alone, under signer,
-// and sends it to addrs, once. The answer comes back as SendUpdate returns
-// it: a rejection is an rcode, only no answer at all is an error.
-func sendNullUpdate(ctx context.Context, signer string, pkc *PrivateKeyCache, parent string, addrs []string) (int, UpdateResult, error) {
+// and sends it to the UPDATE Receiver rcv, once. The answer comes back as
+// sendChildUpdate returns it: a rejection is an rcode, only no answer at all
+// (or only answers the child disregards) is an error, and ur.Authenticated
+// says whether the answer was authenticated.
+func sendNullUpdate(ctx context.Context, signer string, pkc *PrivateKeyCache, parent string, rcv *updateReceiver) (int, UpdateResult, error) {
 	if pkc == nil {
 		return 0, UpdateResult{}, fmt.Errorf("%w: no key", errChildUpdateSign)
 	}
@@ -103,7 +105,7 @@ func sendNullUpdate(ctx context.Context, signer string, pkc *PrivateKeyCache, pa
 	if err != nil {
 		return 0, UpdateResult{}, err
 	}
-	return nullUpdateSend(ctx, sm, dns.Fqdn(parent), addrs)
+	return nullUpdateSend(ctx, sm, dns.Fqdn(parent), rcv)
 }
 
 // keyStateFromNullUpdate reads the parent's answer to a null UPDATE signed by
@@ -201,12 +203,15 @@ var nullUpdateTarget = func(ctx context.Context, imr *Imr, child string) (string
 // KeyStateUnknown or KeyStateBootstrapAutoOngoing, with the parent's EDE, if
 // any, in ExtraText. Any other answer, and no answer, is an error.
 //
-// authenticated says whether the answer was authenticated. It is always
-// false for now: the receiver's SIG(0) on a response to an UPDATE, which
-// would authenticate it (§"Mutual Authentication"), is checked by a later
-// change. Until then the answer is acted on the way the answer to every other
-// UPDATE is, by its RCODE; the worst a forged one can do is a needless
-// bootstrap or a poll that stops early (§"Authenticating Responses").
+// authenticated says whether the answer was authenticated: it carried a
+// SIG(0) by the UPDATE Receiver's key, over the null UPDATE and the answer,
+// and the child trusts that key (§"Mutual Authentication";
+// updateReceiver.authenticate). An answer that is not authenticated is acted
+// on only when the child has no trusted key for the receiver; with one, an
+// unsigned or badly signed answer is disregarded, and with no other answer
+// this returns an error, as for no answer. The worst an unauthenticated
+// answer can do is a needless bootstrap or a poll that stops early
+// (§"Authenticating Responses").
 //
 // The signature and the exported shape are kept for the callers outside this
 // module.
@@ -224,16 +229,17 @@ func QueryParentKeyState(ctx context.Context, kdb *KeyDB, imr *Imr, keyName stri
 	if err != nil {
 		return nil, false, err
 	}
-	rcode, ur, err := sendNullUpdate(ctx, keyName, pkc, parent, target.Addresses)
+	rcode, ur, err := sendNullUpdate(ctx, keyName, pkc, parent, newUpdateReceiver(kdb, imr, target))
 	if err != nil {
 		return nil, false, fmt.Errorf("null UPDATE for key %d to %s: %w", keyid, parent, err)
 	}
 	ks, err := keyStateFromNullUpdate(keyid, rcode, ur)
 	if err != nil {
-		return nil, false, err
+		return nil, ur.Authenticated, err
 	}
 	lgElect.Debug("QueryParentKeyState: the parent answered the null UPDATE",
 		"zone", keyName, "keyid", keyid, "keystate", state, "rcode", rcodeName(rcode),
-		"parentstate", edns0.KeyStateToString(ks.KeyState), "detail", ks.ExtraText)
-	return ks, false, nil
+		"parentstate", edns0.KeyStateToString(ks.KeyState), "detail", ks.ExtraText,
+		"authenticated", ur.Authenticated)
+	return ks, ur.Authenticated, nil
 }

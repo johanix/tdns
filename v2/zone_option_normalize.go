@@ -21,9 +21,8 @@ import (
 //   - allow-updates / allow-child-updates: DDNS and child-delegation writes.
 //   - add-transport-signal: synthesizes SVCB/TSYNC signal records into the zone.
 //   - childsync: publishes the _dsync DSYNC RRset and the receiver SIG(0) key it
-//     advertises (and, as an intended consequence, gates KeyState EDNS(0)
-//     processing — a secondary can never hold that receiver key, so leaving it on
-//     would emit UNSIGNED KeyState responses, worse than not answering).
+//     advertises, which signs the UPDATE Receiver's answers — a secondary can
+//     never hold that receiver key, so it could not sign them.
 //   - parentsync: publishes the zone's own apex SIG(0) KEY (Sig0KeyPreparation
 //     via DelegationSyncSetup) and then tells the parent what this zone's
 //     delegation should be. Added 2026-09-07 with #538. It was excluded before,

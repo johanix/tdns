@@ -205,8 +205,9 @@ func TestEDEHelpersDoNotCreateAnOPT(t *testing.T) {
 	}
 }
 
-// The three ddns-02 bootstrap-state EDEs must all render, since the
-// UPDATE responder puts the string on the wire as EXTRA-TEXT.
+// The three draft-ietf-dnsop-delegation-mgmt-via-ddns-03 bootstrap-state
+// EDEs must all render, since the UPDATE responder puts the string on the
+// wire as EXTRA-TEXT.
 func TestBootstrapStateEDEStrings(t *testing.T) {
 	for _, code := range []uint16{EDESig0KeyKnownButNotTrusted, EDESig0KeyValidationFailed, EDESig0ManualBootstrapRequired} {
 		if s, ok := EDECodeToString[code]; !ok || s == "" {

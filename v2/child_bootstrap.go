@@ -228,6 +228,13 @@ func classifyAdvertisementLookup(target string, resp *ImrResponse, err error) ([
 	return resp.RRset.RRs, nil
 }
 
+// allowInsecureKnob is the setting that lets the child act on an SVCB
+// bootstrap advertisement that is not DNSSEC-secure. It is the only thing the
+// setting does: answers to UPDATEs are authenticated, or acted on
+// unauthenticated, by whether the UPDATE Receiver's key is trusted
+// (update_response_auth.go), whatever it says.
+const allowInsecureKnob = "parentsync.update.allow-insecure"
+
 // bootstrapAdvertisementUsable is the authentication gate on the SVCB bootstrap
 // advertisement: both the DSYNC that named the target and the SVCB itself must
 // have DNSSEC-validated, unless the operator has opted into insecure input.

@@ -122,8 +122,8 @@ func TestRunChildKeyVerificationStopsAtAFinalVerdict(t *testing.T) {
 		!strings.Contains(sk.ValidationError, "DNSSEC-bogus") {
 		t.Errorf("recorded failed=%v %q, want the failure with its reason", sk.ValidationFailed, sk.ValidationError)
 	}
-	if ks, _ := kdb.GetKeyStatus(vfChild, keyid); ks.KeyState != edns0.KeyStateValidationFail {
-		t.Errorf("KeyState %d, want %d", ks.KeyState, edns0.KeyStateValidationFail)
+	if ede := knownUntrustedKeyEDE(sk, false); ede != edns0.EDESig0KeyValidationFailed {
+		t.Errorf("a null UPDATE would be answered EDE %d, want %d", ede, edns0.EDESig0KeyValidationFailed)
 	}
 }
 

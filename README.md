@@ -22,7 +22,11 @@ the libraries in this repository.
 - Modern DNS transports: DoT, DoH, DoQ (in addition to Do53)
 - DNS transport signaling between auth servers and resolvers
 - DNS Catalog Zones (RFC 9432)
-- SIG(0) key management with KeyState EDNS(0) bootstrapping
+- SIG(0) key management for delegation UPDATEs
+  (draft-ietf-dnsop-delegation-mgmt-via-ddns-03): bootstrap by a
+  self-signed UPDATE, key state by null UPDATE, and mutual
+  authentication, with the parent's UPDATE Receiver signing its
+  answers (RFC 2931 §3.1)
 
 ## Documentation
 

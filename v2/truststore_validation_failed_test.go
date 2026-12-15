@@ -198,12 +198,8 @@ func TestRunChildKeyVerificationRecordsExhaustion(t *testing.T) {
 			t.Errorf("ValidationError %q lacks %q", sk.ValidationError, want)
 		}
 	}
-	ks, err := kdb.GetKeyStatus(vfChild, keyid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ks.KeyState != edns0.KeyStateValidationFail || !strings.Contains(ks.ExtraText, "3 attempts") || ks.KeyData != 0 {
-		t.Fatalf("KeyState after exhaustion: %+v, want 8 with the reason and KEY-DATA 0", ks)
+	if ede := knownUntrustedKeyEDE(sk, false); ede != edns0.EDESig0KeyValidationFailed {
+		t.Fatalf("after exhaustion a null UPDATE would be answered EDE %d, want %d", ede, edns0.EDESig0KeyValidationFailed)
 	}
 
 	// The operator republishes the key; the next verification succeeds.
@@ -222,9 +218,6 @@ func TestRunChildKeyVerificationRecordsExhaustion(t *testing.T) {
 	sk = lookupChildKey(t, kdb, keyid)
 	if sk.ValidationFailed || sk.ValidationError != "" || !sk.Trusted || !sk.Validated || !sk.DnssecValidated {
 		t.Fatalf("after success: %+v", sk)
-	}
-	if ks, _ := kdb.GetKeyStatus(vfChild, keyid); ks.KeyState != edns0.KeyStateTrusted {
-		t.Fatalf("KeyState after success = %d, want 4", ks.KeyState)
 	}
 }
 
@@ -251,8 +244,8 @@ func TestRunChildKeyVerificationCancelledOnLastAttemptRecordsNothing(t *testing.
 	if sk := lookupChildKey(t, kdb, keyid); sk.ValidationFailed {
 		t.Fatalf("a cancel during the last attempt must not record a failure: %+v", sk)
 	}
-	if ks, _ := kdb.GetKeyStatus(vfChild, keyid); ks.KeyState != edns0.KeyStateBootstrapAutoOngoing {
-		t.Fatalf("KeyState after cancel = %d, want 9", ks.KeyState)
+	if ede := knownUntrustedKeyEDE(lookupChildKey(t, kdb, keyid), false); ede != edns0.EDESig0KeyKnownButNotTrusted {
+		t.Fatalf("after cancel a null UPDATE would be answered EDE %d, want %d (in progress)", ede, edns0.EDESig0KeyKnownButNotTrusted)
 	}
 }
 
@@ -303,7 +296,7 @@ func TestRunChildKeyVerificationCancelledRecordsNothing(t *testing.T) {
 	if sk := lookupChildKey(t, kdb, keyid); sk.ValidationFailed {
 		t.Fatal("a cancelled verification must not record a failure")
 	}
-	if ks, _ := kdb.GetKeyStatus(vfChild, keyid); ks.KeyState != edns0.KeyStateBootstrapAutoOngoing {
-		t.Fatalf("KeyState after cancel = %d, want 9", ks.KeyState)
+	if ede := knownUntrustedKeyEDE(lookupChildKey(t, kdb, keyid), false); ede != edns0.EDESig0KeyKnownButNotTrusted {
+		t.Fatalf("after cancel a null UPDATE would be answered EDE %d, want %d (in progress)", ede, edns0.EDESig0KeyKnownButNotTrusted)
 	}
 }
