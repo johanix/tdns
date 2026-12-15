@@ -84,7 +84,7 @@ func TestUpdateCertSwitchesAKeyEntry(t *testing.T) {
 	if got, _ := os.ReadFile(d.cli); string(got) != want {
 		t.Errorf("the CLI config is\n%s\nwant\n%s", got, want)
 	}
-	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x")
+	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x", defaultClientCertAlg)
 	if clients, _ := d.state(); err != nil || clients["tester"] != pin || d.commands() != "list add" {
 		t.Errorf("the daemon was asked %q, enrolled %v (pin %s, %v)", d.commands(), clients, pin, err)
 	}
@@ -263,7 +263,7 @@ func TestUpdateRepin(t *testing.T) {
 	d.mu.Lock()
 	d.clients["tester"] = "" // enrolled below, with the pair config update uses
 	d.mu.Unlock()
-	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "tester")
+	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "tester", defaultClientCertAlg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +451,7 @@ func TestPinRefusalWorksForATdnsCliConfig(t *testing.T) {
 	// As tdns-cli has it: its own sections, a key entry, a stale pin.
 	cfg := filepath.Join(filepath.Dir(d.cli), "tdns-cli.yaml")
 	// The client pair the CLI config names, enrolled with the daemon.
-	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "tester")
+	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "tester", defaultClientCertAlg)
 	if err != nil {
 		t.Fatal(err)
 	}

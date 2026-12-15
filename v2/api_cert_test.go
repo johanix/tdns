@@ -1,6 +1,8 @@
 package tdns
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -12,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 )
@@ -183,6 +186,12 @@ func TestEnsureDefaultApiCert(t *testing.T) {
 	}
 	if !slices.ContainsFunc(leaf.IPAddresses, net.ParseIP("192.0.2.1").Equal) {
 		t.Errorf("SANs %v lack the listen address", leaf.IPAddresses)
+	}
+	if pub, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P384() {
+		t.Errorf("key %T, want an ECDSA P-384 key", leaf.PublicKey)
+	}
+	if d := time.Until(leaf.NotAfter); d > apiCertValidity || d < apiCertValidity-time.Hour {
+		t.Errorf("valid for %v more, want five years", d)
 	}
 	before, _ := os.ReadFile(key)
 	if pin, created, err := EnsureDefaultApiCert(cfg, nil); err != nil || created || pin != "" {

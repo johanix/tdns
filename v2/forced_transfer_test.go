@@ -29,7 +29,8 @@ func TestForcedTransferReappliesEqualSerial(t *testing.T) {
 		// The migration case: upstream is BEHIND us because our serial was
 		// inflated before the mirror fix. A forced retransfer is the operator's
 		// only remedy, so it must never be discarded.
-		{"unforced, upstream behind: apply", 42, 5000, false, false},
+		// The walk over the primaries refuses this before it gets here.
+		{"unforced, upstream behind: not an unchanged serial", 42, 5000, false, false},
 		{"FORCED, upstream behind: apply (the migration remedy)", 42, 5000, true, false},
 	}
 

@@ -13,6 +13,7 @@ import (
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/johanix/tdns/v2/edns0"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -128,23 +129,11 @@ func NotifyHandler(ctx context.Context, conf *Config) error {
 // (do53.go) has already verified the MAC; this only checks that the source is
 // permitted and that the named key the ACL requires is the one on the wire.
 func (zd *ZoneData) authorizeInboundNotify(w dns.ResponseWriter, r *dns.Msg) (ok bool, rcode int, ede uint16, reason string) {
-	src, parsed := peerIP(w.RemoteAddr().String())
-	if !parsed {
-		return false, dns.RcodeRefused, edns0.EDENotifyNotPermitted, "unparseable source address"
-	}
-	allowed, approvedKeys := zd.allowNotifyDecision(src)
-	if !allowed {
-		return false, dns.RcodeRefused, edns0.EDENotifyNotPermitted,
-			fmt.Sprintf("source %s not permitted by allow-notify", src)
-	}
-	if err := checkInboundTSIG(w, r, approvedKeys); err != nil {
-		ede := edns0.EDETsigValidationFailure
-		if r.IsTsig() == nil {
-			ede = edns0.EDETsigRequired
-		}
-		return false, dns.RcodeNotAuth, ede, err.Error()
-	}
-	return true, dns.RcodeSuccess, 0, ""
+	zd.mu.Lock()
+	acl := zd.allowNotifyACLLocked()
+	upstreams := zd.Upstreams
+	zd.mu.Unlock()
+	return xfr.AuthorizeNotify(w, r, acl, upstreams)
 }
 
 // writeNotifyReply signs the reply to mirror a verified request TSIG (RFC 8945,
