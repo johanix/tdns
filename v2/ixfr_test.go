@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -193,8 +194,8 @@ func TestIxfrChain_PublishAppendsDelta(t *testing.T) {
 			}
 		}
 	}
-	if link.EstBytes <= 0 {
-		t.Fatalf("EstBytes = %d, want > 0", link.EstBytes)
+	if link.Records != 2 { // one removed, one added
+		t.Fatalf("Records = %d, want 2", link.Records)
 	}
 }
 
@@ -346,45 +347,59 @@ func TestIxfrChain_InstallInitialSnapshotResets(t *testing.T) {
 	}
 }
 
-func TestIxfrChain_ByteBudgetTrimsOldest(t *testing.T) {
-	zd := loadIxfrTestZone(t, basicZone)
-	// Budget fits roughly one small link (two bracket SOAs ~ 2x86B + one A
-	// ~ 205B estimated) but not two.
-	zd.ixfrChainMaxBytes = 300
+func TestIxfrChain_LimitsTrimOldest(t *testing.T) {
+	// Each publish adds one record, so either limit at one keeps one delta.
+	for name, limits := range map[string]xfr.IxfrLimits{
+		"records": {Records: 1},
+		"deltas":  {Deltas: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			zd := loadIxfrTestZone(t, basicZone)
+			zd.ixfrLimits = limits
 
-	stageAndPublish(t, zd, stageAddA(t, zd, "one.example.test.", "192.0.2.11"))
-	first := chainOf(zd)
-	if len(first) != 1 {
-		t.Fatalf("expected 1 link within budget, got %d", len(first))
-	}
-	stageAndPublish(t, zd, stageAddA(t, zd, "two.example.test.", "192.0.2.12"))
+			stageAndPublish(t, zd, stageAddA(t, zd, "one.example.test.", "192.0.2.11"))
+			if first := chainOf(zd); len(first) != 1 {
+				t.Fatalf("expected 1 link within the limit, got %d", len(first))
+			}
+			stageAndPublish(t, zd, stageAddA(t, zd, "two.example.test.", "192.0.2.12"))
 
-	chain := chainOf(zd)
-	if len(chain) != 1 {
-		t.Fatalf("expected budget to trim to 1 link, got %d", len(chain))
-	}
-	if chain[0].FromSerial != 2 || chain[0].ToSerial != 3 {
-		t.Fatalf("surviving link = %d->%d, want the newest (2->3)", chain[0].FromSerial, chain[0].ToSerial)
+			chain := chainOf(zd)
+			if len(chain) != 1 {
+				t.Fatalf("expected the limit to trim to 1 link, got %d", len(chain))
+			}
+			if chain[0].FromSerial != 2 || chain[0].ToSerial != 3 {
+				t.Fatalf("surviving link = %d->%d, want the newest (2->3)", chain[0].FromSerial, chain[0].ToSerial)
+			}
+		})
 	}
 }
 
 func TestIxfrChain_OversizeSingleDeltaResets(t *testing.T) {
 	zd := loadIxfrTestZone(t, basicZone)
-	zd.ixfrChainMaxBytes = 50 // smaller than even the two bracket SOAs
+	zd.ixfrLimits = xfr.IxfrLimits{Records: 1}
 
-	stageAndPublish(t, zd, stageAddA(t, zd, "one.example.test.", "192.0.2.11"))
+	one := stageAddA(t, zd, "one.example.test.", "192.0.2.11")
+	two := stageAddA(t, zd, "two.example.test.", "192.0.2.12")
+	stageAndPublish(t, zd, func(zd *ZoneData) { one(zd); two(zd) })
 	if got := chainOf(zd); len(got) != 0 {
 		t.Fatalf("oversize single delta must reset the chain, got %d links", len(got))
 	}
 }
 
-func TestIxfrChain_NegativeBudgetDisablesRetention(t *testing.T) {
-	zd := loadIxfrTestZone(t, basicZone)
-	zd.ixfrChainMaxBytes = -1
+func TestIxfrChain_NegativeLimitDisablesRetention(t *testing.T) {
+	for name, limits := range map[string]xfr.IxfrLimits{
+		"records": {Records: -1},
+		"deltas":  {Deltas: -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			zd := loadIxfrTestZone(t, basicZone)
+			zd.ixfrLimits = limits
 
-	stageAndPublish(t, zd, stageAddA(t, zd, "one.example.test.", "192.0.2.11"))
-	if got := chainOf(zd); len(got) != 0 {
-		t.Fatalf("negative budget must disable retention, got %d links", len(got))
+			stageAndPublish(t, zd, stageAddA(t, zd, "one.example.test.", "192.0.2.11"))
+			if got := chainOf(zd); len(got) != 0 {
+				t.Fatalf("a negative limit must disable retention, got %d links", len(got))
+			}
+		})
 	}
 }
 

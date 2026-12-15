@@ -1,4 +1,4 @@
-package tdns
+package xfr
 
 import (
 	"runtime"

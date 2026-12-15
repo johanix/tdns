@@ -183,9 +183,10 @@ AXFR") until C. Not a blocker.
 
 ## 3. Won't do
 - **(c) Intra-RRset splitting** — an RRset >64K is unanswerable to any ordinary
-  query anyway (TCP is also capped at 65535; RFC 5936 keeps RRsets whole), so the
-  zone is unserveable regardless. Handle via (e)'s clean abort + a **loud log
-  naming the owner+type**.
+  query anyway (TCP is also capped at 65535), so the zone is unserveable
+  regardless. Handle via (e)'s clean abort + a **loud log naming the
+  owner+type**. Added 2026-12: such a set is also refused where it enters a zone
+  (zone file load and UPDATE, `v2/rrset_size.go`), so the abort is a backstop.
 - **Shelf / bin-packing** — over-engineering; `safe`→64000 captures the win.
 
 ---

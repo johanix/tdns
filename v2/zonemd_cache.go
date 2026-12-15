@@ -88,7 +88,7 @@ type ZonemdCacheStats struct {
 // zonemdCacheBudget returns the effective budget for the zone:
 // 0/unset => default; negative => caching disabled.
 //
-// Deliberately the same shape as ixfrBudget, down to the sentinel, because it
+// Deliberately the same sentinels as ixfr-chain-max-records, because it
 // answers the same kind of question and an operator should not have to learn a
 // second convention. Caller must hold zd.mu.
 func (zd *ZoneData) zonemdCacheBudget() int {
