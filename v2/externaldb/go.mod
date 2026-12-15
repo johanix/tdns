@@ -1,6 +1,6 @@
 module github.com/johanix/tdns/v2/externaldb
 
-go 1.26.0
+go 1.27
 
 replace (
 	github.com/johanix/tdns/v2 => ../

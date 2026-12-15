@@ -33,7 +33,7 @@ func pinOf(seed string) string {
 func TestEnsureClientCert(t *testing.T) {
 	dir := t.TempDir()
 	cert, key := filepath.Join(dir, "sub", "c.crt"), filepath.Join(dir, "sub", "c.key")
-	pin, created, err := ensureClientCert(cert, key, "anna")
+	pin, created, err := ensureClientCert(cert, key, "anna", defaultClientCertAlg)
 	if err != nil || !created || len(pin) != 44 {
 		t.Fatalf("first: %q %v %v", pin, created, err)
 	}
@@ -47,7 +47,7 @@ func TestEnsureClientCert(t *testing.T) {
 		t.Errorf("the pair does not load: %v", err)
 	}
 	// Never overwritten: the same pin again.
-	pin2, created, err := ensureClientCert(cert, key, "anna")
+	pin2, created, err := ensureClientCert(cert, key, "anna", defaultClientCertAlg)
 	if err != nil || created || pin2 != pin {
 		t.Errorf("second: %q %v %v, want %q unchanged", pin2, created, err, pin)
 	}
@@ -55,13 +55,13 @@ func TestEnsureClientCert(t *testing.T) {
 	// pin, and neither file touched.
 	goodKey, _ := os.ReadFile(key)
 	other := filepath.Join(dir, "other")
-	if _, _, err := ensureClientCert(filepath.Join(other, "o.crt"), filepath.Join(other, "o.key"), "otto"); err != nil {
+	if _, _, err := ensureClientCert(filepath.Join(other, "o.crt"), filepath.Join(other, "o.key"), "otto", defaultClientCertAlg); err != nil {
 		t.Fatal(err)
 	}
 	otherKey, _ := os.ReadFile(filepath.Join(other, "o.key"))
 	certBefore, _ := os.ReadFile(cert)
 	os.WriteFile(key, otherKey, 0o600)
-	if _, _, err := ensureClientCert(cert, key, "anna"); err == nil || !strings.Contains(err.Error(), "not a usable pair") {
+	if _, _, err := ensureClientCert(cert, key, "anna", defaultClientCertAlg); err == nil || !strings.Contains(err.Error(), "not a usable pair") {
 		t.Errorf("mismatched key: err = %v", err)
 	}
 	if k, _ := os.ReadFile(key); string(k) != string(otherKey) {
@@ -71,14 +71,14 @@ func TestEnsureClientCert(t *testing.T) {
 		t.Error("the certificate was overwritten")
 	}
 	os.Remove(key)
-	if _, _, err := ensureClientCert(cert, key, "anna"); err == nil || !strings.Contains(err.Error(), "not a usable pair") {
+	if _, _, err := ensureClientCert(cert, key, "anna", defaultClientCertAlg); err == nil || !strings.Contains(err.Error(), "not a usable pair") {
 		t.Errorf("missing key: err = %v", err)
 	}
 	os.WriteFile(key, goodKey, 0o600)
 
 	// A key without its certificate is not replaced.
 	os.Remove(cert)
-	if _, _, err := ensureClientCert(cert, key, "anna"); err == nil || !strings.Contains(err.Error(), "not overwriting") {
+	if _, _, err := ensureClientCert(cert, key, "anna", defaultClientCertAlg); err == nil || !strings.Contains(err.Error(), "not overwriting") {
 		t.Errorf("key without cert: err = %v", err)
 	}
 }
@@ -104,7 +104,7 @@ func testClientPair(t *testing.T) CliClientConf {
 	t.Helper()
 	dir := t.TempDir()
 	cc := CliClientConf{Cert: filepath.Join(dir, "c.crt"), Key: filepath.Join(dir, "c.key")}
-	if _, _, err := ensureClientCert(cc.Cert, cc.Key, "test"); err != nil {
+	if _, _, err := ensureClientCert(cc.Cert, cc.Key, "test", defaultClientCertAlg); err != nil {
 		t.Fatal(err)
 	}
 	return cc

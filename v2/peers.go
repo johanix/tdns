@@ -21,28 +21,6 @@ import (
 	"strings"
 )
 
-// TLSIdentity describes how WE verify a peer's CLIENT certificate when it
-// connects to us (the downstream role). Data-driven: whichever credentials
-// are present determine which downstream-auth mechanisms this peer CAN
-// satisfy (pins -> tls-pin, ca-file -> tls-pkix, dane -> tls-dane); which of
-// those SUFFICE is the zone's downstream-auth decision.
-type TLSIdentity struct {
-	// Name is the identity pin: the tls-pkix mechanism requires the client
-	// leaf to carry this DNS SAN, and tls-dane uses it as the TLSA base.
-	// Defaults to the host part of the peer's addr. Chain-only semantics
-	// (any member of the CA) apply only when no name exists at all.
-	Name string `yaml:"name" mapstructure:"name"`
-	// Pins are base64 SPKI SHA-256 digests (any match satisfies tls-pin).
-	Pins []string `yaml:"pins" mapstructure:"pins"`
-	// CAFile holds TRUST ANCHORS ONLY — root cert(s), concatenated PEM;
-	// never intermediates (those arrive in the client's presented chain),
-	// never the leaf.
-	CAFile string `yaml:"ca-file" mapstructure:"ca-file"`
-	// Dane enables the tls-dane mechanism: the presented client cert must
-	// match Name's DNSSEC-validated TLSA RRset.
-	Dane bool `yaml:"dane" mapstructure:"dane"`
-}
-
 // PeerDef is one entry in the top-level peers: block: one declaration per
 // remote server, carrying both directions. The TLS identity/trust material
 // (tls-name/pins/ca-file/dane) is SHARED — the same fields describe how we

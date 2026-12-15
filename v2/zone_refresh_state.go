@@ -9,6 +9,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -118,7 +119,9 @@ func (kdb *KeyDB) DeleteZoneRefreshState(zone string) error {
 	return nil
 }
 
-// noteSuccessfulRefresh records that a primary answered with a usable SOA.
+// noteSuccessfulRefresh records that a primary answered with a usable SOA: one
+// with the serial we hold, or a newer one. An older one is no confirmation of
+// our copy (see doTransfer).
 //
 // "Usable SOA", not "Refresh returned a nil error". DoTransfer returns
 // (false, 0, nil) when at least one primary answered but none gave a usable
@@ -149,6 +152,7 @@ func (zd *ZoneData) noteSuccessfulRefresh(serial uint32) {
 
 	zd.mu.Lock()
 	zd.LatestRefresh = now
+	zd.confirmedBounds = liveRefreshBounds()
 	zd.mu.Unlock()
 
 	if zd.KeyDB == nil {
@@ -202,6 +206,7 @@ func (zd *ZoneData) restoreRefreshStateAtFirstBind() {
 	fallback := func(why string) {
 		zd.mu.Lock()
 		zd.LatestRefresh = time.Now()
+		zd.confirmedBounds = liveRefreshBounds() // as the first probe is scheduled
 		zd.mu.Unlock()
 		lg.Info("no usable refresh confirmation on record; expire budget restarts from now",
 			"zone", zd.ZoneName, "reason", why, "serial", zd.IncomingSerial)
@@ -227,6 +232,7 @@ func (zd *ZoneData) restoreRefreshStateAtFirstBind() {
 
 	zd.mu.Lock()
 	zd.LatestRefresh = st.LastConfirmed
+	zd.confirmedBounds = liveRefreshBounds() // as the first probe is scheduled
 	zd.mu.Unlock()
 	lg.Info("restored refresh confirmation for the loaded copy",
 		"zone", zd.ZoneName, "serial", st.Serial, "lastConfirmed", st.LastConfirmed.UTC().Format(time.RFC3339))
@@ -270,37 +276,51 @@ func (zd *ZoneData) servedSerial(fallback uint32) uint32 {
 // Nothing in the protocol stops a primary publishing an EXPIRE of 0, or one
 // below its own REFRESH. Taken literally, either expires the secondary before
 // it can ever refresh: the zone goes dark on a schedule, driven by data
-// somebody else controls. BIND warns about exactly this shape. So an EXPIRE
-// below refresh+retry is clamped up to that sum, which is the smallest value
-// that leaves room for one refresh and one retry.
+// somebody else controls. BIND warns about exactly this shape. So
+// xfr.EffectiveExpire raises it to what leaves room for one refresh and one
+// retry as this server runs them, held within service.minrefresh and
+// maxrefresh. The SOA that is served is not changed.
+//
+// The bounds are those in force when the copy was last confirmed. A reload
+// that lowers them does not move the next probe, so it must not shorten what
+// the copy is held for either: the new bounds count from the next
+// confirmation, when the probe is rescheduled by them too.
 //
 // Not a ConfigError. The value belongs to the primary, and a zone that is
 // otherwise fine should not stop answering over it.
 func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 	published := time.Duration(soa.Expire) * time.Second
-	// Summed in a wider type on purpose. Both fields are uint32, and a primary
-	// publishing two large values would wrap the sum into a tiny floor -- which
-	// this function would then apply as the zone's expire interval, taking a
-	// zone dark on a schedule derived from an overflow. Two maxed uint32s are
-	// ~8.6e9 seconds, which still fits a time.Duration.
-	floor := time.Duration(uint64(soa.Refresh)+uint64(soa.Retry)) * time.Second
-	if published >= floor && published > 0 {
-		return published
+	bounds := zd.boundsInForce()
+	effective := xfr.EffectiveExpire(soa, bounds.least, bounds.most)
+	if effective == 0 || effective == published {
+		return effective
 	}
 
 	// Once per zone per load: keyed on the serial of the copy being served, so
-	// a zone whose primary keeps publishing a bad EXPIRE says so on each new
+	// a zone whose primary keeps publishing a short EXPIRE says so on each new
 	// copy and not on every query.
 	zd.mu.Lock()
 	first := zd.expireClampLoggedSerial != soa.Serial
 	zd.expireClampLoggedSerial = soa.Serial
 	zd.mu.Unlock()
 	if first {
-		lg.Warn("SOA EXPIRE is below refresh+retry; clamping",
+		lg.Warn("SOA EXPIRE is shorter than our refresh and retry; keeping the copy longer",
 			"zone", zd.ZoneName, "serial", soa.Serial,
-			"published", published, "refresh+retry", floor, "using", floor)
+			"published", published, "using", effective)
 	}
-	return floor
+	return effective
+}
+
+// boundsInForce are the refresh bounds of the last confirmation, or those
+// configured now when this process has seen none.
+func (zd *ZoneData) boundsInForce() refreshBounds {
+	zd.mu.Lock()
+	b := zd.confirmedBounds
+	zd.mu.Unlock()
+	if b == (refreshBounds{}) {
+		return liveRefreshBounds()
+	}
+	return b
 }
 
 // HasExpired reports whether this zone has gone past its SOA EXPIRE and must
@@ -322,7 +342,8 @@ func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 // by the refresh ticker, which skips the zones on it -- an expired zone would
 // then have no way back. Instead the zone keeps being refreshed, and the next
 // usable SOA moves LatestRefresh forward and un-expires it with no further
-// machinery.
+// machinery. Primaries that only have an older serial are the exception: their
+// zone replaces the expired copy (refresh).
 func (zd *ZoneData) HasExpired() bool {
 	if zd == nil || zd.ZoneType != Secondary || Globals.App.Type != AppTypeAuth {
 		return false
@@ -349,4 +370,105 @@ func (zd *ZoneData) HasExpired() bool {
 	}
 
 	return time.Now().After(last.Add(expire))
+}
+
+// --- the transfer cap's refused serial (tdns#1321)
+//
+// A transfer that service.maxtransferrecords refused is remembered, so that
+// the zone is not pulled in up to the cap again at every retry. In memory
+// only, unlike the confirmation above: a restart forgets it. The cap itself,
+// the count and the report are in zone_sizes.go; the stream is stopped by
+// xfr.
+
+// TransferCapRefusal is the last transfer of a zone that the cap refused.
+type TransferCapRefusal struct {
+	Time     time.Time `json:"time"`
+	Serial   uint32    `json:"serial"`   // the serial the upstream offered
+	Upstream string    `json:"upstream"` // the upstream that offered it
+	Records  int64     `json:"records"`  // the records counted when it was stopped
+	Max      int       `json:"max"`      // service.maxtransferrecords at the time
+	// Waiting: the zone is not transferred again until its upstream has a
+	// serial newer than Serial, or the cap is raised above Max or turned off.
+	// Cleared by the first transfer adopted after it; the refusal is still
+	// reported after that.
+	Waiting bool `json:"waiting"`
+}
+
+// transferCapHeldError is a refresh that did not transfer because the serial
+// the upstream offers is one the cap has already refused.
+type transferCapHeldError struct {
+	zone    string
+	refusal TransferCapRefusal
+}
+
+func (e *transferCapHeldError) Error() string {
+	r := e.refusal
+	return fmt.Sprintf("the transfer of %s serial %d from %s was refused at %s: more than %d records"+
+		" (service.maxtransferrecords); not transferring again until the upstream has a newer serial,"+
+		" or the cap is raised above %d or turned off",
+		e.zone, r.Serial, r.Upstream, r.Time.UTC().Format(time.RFC3339), r.Max, r.Max)
+}
+
+// noteTransferCapRefusal records a transfer the cap refused, and says so once:
+// a WARN, zone first, then the upstream, the serial and the count. The ERROR
+// of the refresh that failed follows from noteRefreshFailure, as for any
+// failed transfer.
+func (zd *ZoneData) noteTransferCapRefusal(e *transferCapError) {
+	zd.xfrCapRefusal.Store(&TransferCapRefusal{
+		Time:     time.Now(),
+		Serial:   e.Serial,
+		Upstream: e.Upstream,
+		Records:  e.Records,
+		Max:      e.Max,
+		Waiting:  true,
+	})
+	lg.Warn("transfer refused: the zone has more records than service.maxtransferrecords allows;"+
+		" the copy it serves is kept, and this serial is not transferred again",
+		"zone", zd.ZoneName, "upstream", e.Upstream, "serial", e.Serial, "records", e.Records, "max", e.Max)
+}
+
+// transferCapHold returns why the zone must not be transferred now, or nil.
+//
+// A refused serial is remembered (noteTransferCapRefusal), and a refresh or a
+// NOTIFY that finds the upstream still at it does nothing: without this, every
+// retry would pull in records up to the cap again, at every SOA RETRY, for as
+// long as the primary keeps that serial. It holds until the upstream has a
+// serial newer than the refused one, in serial arithmetic. A probe that gave
+// no usable SOA has no serial to compare, so the zone keeps waiting.
+//
+// Not when the cap has been raised past the one that refused, or turned off,
+// since: the refused serial may fit now, and an operator who raised the cap
+// should not have to wait for the primary as well. Not by a forced refresh
+// either: the retry of a first load that failed is forced, and a new zone over
+// the cap would be transferred at every one of them.
+func (zd *ZoneData) transferCapHold(upstreamSerial uint32, usableSOA bool) error {
+	r := zd.xfrCapRefusal.Load()
+	if r == nil || !r.Waiting {
+		return nil
+	}
+	if limit := maxTransferRecords(); limit == 0 || limit > r.Max {
+		return nil
+	}
+	if usableSOA && serialNewer(upstreamSerial, r.Serial) {
+		return nil
+	}
+	return &transferCapHeldError{zone: zd.ZoneName, refusal: *r}
+}
+
+// endTransferCapHold lets the zone be transferred freely again: a transfer has
+// been adopted under the cap. The refusal itself is still reported.
+func (zd *ZoneData) endTransferCapHold() {
+	for {
+		r := zd.xfrCapRefusal.Load()
+		if r == nil || !r.Waiting {
+			return
+		}
+		ended := *r
+		ended.Waiting = false
+		if zd.xfrCapRefusal.CompareAndSwap(r, &ended) {
+			lg.Info("transfer cap: a transfer was adopted under the cap; the refused serial no longer holds the zone",
+				"zone", zd.ZoneName, "refused_serial", r.Serial)
+			return
+		}
+	}
 }

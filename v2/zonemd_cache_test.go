@@ -81,7 +81,7 @@ func TestWireCacheReusesUntouchedOwners(t *testing.T) {
 }
 
 // A budget of zero means the default; a negative budget means off. Same
-// sentinel convention as ixfr-chain-max-bytes.
+// sentinel convention as ixfr-chain-max-records.
 func TestWireCacheBudgetSentinels(t *testing.T) {
 	t.Run("unset means the default", func(t *testing.T) {
 		zd := cacheTestZone(t, 20, 0)
