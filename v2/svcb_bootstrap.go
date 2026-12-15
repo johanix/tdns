@@ -376,10 +376,9 @@ func commonListenerPort(on []encryptedListener) uint16 {
 //
 // Not covered: a file that is there but that the engine cannot read (its own
 // permissions) or load as a certificate and key, and a listener that fails
-// to bind. The
-// record then names a transport that is not open; a child that cannot reach
-// it uses TCP (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Publishing
-// Supported Bootstrap Methods").
+// to bind. The record then names a transport that is not open; a child that
+// cannot reach it uses TCP (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Publishing Supported Bootstrap Methods").
 func updateReceiverTransportsFor(conf *Config) updateReceiverTransports {
 	for _, e := range conf.Internal.ServerErrors.List() {
 		if e.Category == ErrCatConfig && e.Subtype == ErrSubCertMissing {
