@@ -7,8 +7,6 @@
 package cli
 
 import (
-	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"net"
 	"net/url"
@@ -141,15 +139,13 @@ func apiCertPin(info *DaemonApi) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("reading the API certificate of %s: %w", info.ConfigFile, err)
 	}
-	block, _ := pem.Decode(data)
-	if block == nil || block.Type != "CERTIFICATE" {
-		return "", fmt.Errorf("%s, the API certificate of %s, holds no PEM certificate", info.CertFile, info.ConfigFile)
-	}
-	cert, err := x509.ParseCertificate(block.Bytes)
+	// The first certificate in the file, as the daemon loads it, also
+	// after a key block.
+	pin, err := pemCertPin(data)
 	if err != nil {
 		return "", fmt.Errorf("%s, the API certificate of %s: %w", info.CertFile, info.ConfigFile, err)
 	}
-	return tdns.SPKISHA256(cert), nil
+	return pin, nil
 }
 
 func readDaemonViper(abs string) (*viper.Viper, error) {

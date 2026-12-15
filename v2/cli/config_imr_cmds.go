@@ -430,8 +430,8 @@ An extra instance (` + ToolName + ` imr2 config mwe) needs a config-file: on its
 or --dir: without either the only name there is to write is the canonical
 resolver's tdns-imr.yaml.
 
-"` + ToolName + ` config mwe --role imr [--name N]" does this too, and adds
-the entry.`,
+"` + ToolName + ` config mwe --role imr" does this too, for the canonical
+resolver, and adds the entry.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfgPath, err := imrMwePath(role, dir, cmd.Flags().Changed("dir"))
 			if err != nil {
