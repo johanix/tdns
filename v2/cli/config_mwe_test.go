@@ -9,6 +9,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/johanix/tdns/v2"
@@ -84,6 +85,33 @@ func TestMweFilesFor(t *testing.T) {
 			ZonesDir: "/etc/tdns/zones/tdns-auth-test", DBFile: "/etc/tdns/tdns-auth-test.db", LogFile: "/etc/tdns/tdns-auth-test.log"}
 		if got != want {
 			t.Errorf("MweFilesFor(%s) = %+v", path, got)
+		}
+	}
+}
+
+// A relative --dir is made absolute before the daemon config names its
+// files with it: the daemon starts from another directory.
+func TestMweRelativeDirIsAbsolute(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+	runConfigMwe("auth", "lab")
+	abs := filepath.Join(base, "lab")
+	data, err := os.ReadFile(filepath.Join(abs, "tdns-auth.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := MweFilesFor(filepath.Join(abs, "tdns-auth.yaml"))
+	for _, p := range []string{f.CertFile, f.KeyFile, f.DBFile} {
+		if !strings.Contains(string(data), p) {
+			t.Errorf("the config does not name %s:\n%s", p, data)
+		}
+	}
+	for _, tc := range []struct{ role, dir, want string }{
+		{"imr", "lab", filepath.Join(abs, "tdns-imr.yaml")},
+		{"imr", abs, filepath.Join(abs, "tdns-imr.yaml")},
+	} {
+		if got, err := imrMwePath(tc.role, tc.dir, true); err != nil || got != tc.want {
+			t.Errorf("imrMwePath(%s, %s) = %s, %v; want %s", tc.role, tc.dir, got, err, tc.want)
 		}
 	}
 }

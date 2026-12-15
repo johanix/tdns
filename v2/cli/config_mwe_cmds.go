@@ -235,11 +235,27 @@ func mweCert(f MweFiles) ([]MweFile, error) {
 		{What: "key", Path: f.KeyFile, Kept: !created}}, nil
 }
 
+// mweAbs is the path p made absolute, for the paths and commands an MWE
+// writes into its files: a relative --config or --dir, as typed, names
+// another file once the daemon or the command runs from another
+// directory. "" (the tool's default CLI config) stays "", and so does p
+// when it cannot be made absolute. What is printed on the terminal names
+// them as typed.
+func mweAbs(p string) string {
+	if p == "" {
+		return ""
+	}
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
+}
+
 // runConfigMwe is the per-entry `<entry> config mwe` of auth and agent:
 // the MWE in dir, at tdns-<role>.yaml, or beside it (.mwe) when that
 // exists.
 func runConfigMwe(role, dir string) {
-	dir = filepath.Clean(dir)
+	dir = mweAbs(dir) // the daemon config names its files with it
 	cfgPath := filepath.Join(dir, "tdns-"+role+".yaml")
 	if _, err := os.Stat(cfgPath); err == nil {
 		cfgPath += ".mwe"

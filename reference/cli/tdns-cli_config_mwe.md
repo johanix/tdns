@@ -7,25 +7,28 @@ Generate a minimal working example of a daemon, and add its entry
 Generate a Minimal Working Example of one daemon, and add its entry to
 the CLI config. Roles with an MWE: auth, agent or imr.
 
-The daemon config goes to <dir>/tdns-<role>-<name>.yaml with --name,
-else to <dir>/tdns-<role>.yaml. Its certificate and key
-(<dir>/certs/<stem>.crt and .key), its zones (<dir>/zones/<stem>/), its
-database and its log are named after the file's stem (tdns-auth-test),
-so two MWEs in one directory share no file.
+The daemon config goes to <dir>/tdns-<role>.yaml. Its certificate and
+key (<dir>/certs/<stem>.crt and .key), its zones (<dir>/zones/<stem>/),
+its database and its log are named after the file's stem (tdns-auth),
+so the MWEs of two roles in one directory share no file.
 
 Nothing is written unless all of these hold: the role has a generator;
-the entry's name (--name, else the role) is valid and free; the daemon
-config does not exist yet; and no daemon config of the CLI config, or
-in <dir>, uses the ports.
+the CLI config has no entry named after the role; the daemon config
+does not exist yet; and no daemon config of the CLI config, or in
+<dir>, uses the ports.
+
+The entry is named after the role, and is complete although the daemon
+does not run yet: its config file, its role, the command that starts
+it, its TCP API's address and the pin of its certificate.
 
 The daemon's access file is written with your client entry commented
-out, under the name config add gives you (user-host) and with the pin
-of your client certificate, which is made if you have none: network
-access is arranged, but off until you enrol.
+out, named operator and with the pin of your client certificate, which
+is made if you have none: network access is arranged, but off until you
+enrol.
 
-The entry is added as "config add --name" adds it. When the CLI config
-cannot be written (as a user other than root, say), the files stay and
-the config add command that completes the setup is printed.
+When the CLI config cannot be written (as a user other than root, say),
+the files stay and the config add command that adds the entry is
+printed.
 
 Default ports (--api-port and --dns-port choose others):
    role       API    DNS
@@ -34,7 +37,7 @@ Default ports (--api-port and --dns-port choose others):
    imr       8080   5353
 
 ```
-tdns-cli config mwe --role <role> [--name <name>] [flags]
+tdns-cli config mwe --role <role> [flags]
 ```
 
 ### Options
@@ -44,7 +47,6 @@ tdns-cli config mwe --role <role> [--name <name>] [flags]
       --dir string     directory for the daemon config and its files (default "/etc/tdns")
       --dns-port int   port of the daemon's DNS listeners (default: the role's)
   -h, --help           help for mwe
-      --name string    the entry's name (default: the role); the file is tdns-<role>-<name>.yaml
       --role string    the daemon's role: auth, agent or imr
 ```
 

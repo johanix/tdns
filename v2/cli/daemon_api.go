@@ -7,9 +7,12 @@
 package cli
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -37,6 +40,9 @@ type DaemonApi struct {
 	// the default next to its config (tdns.ApiAccessFilePath), as the
 	// daemon reads it.
 	AccessFile string
+	// CertFile is apiserver.certfile, the certificate the TCP API serves,
+	// verbatim, or "".
+	CertFile string
 	// Warnings are things worth telling the operator that did not stop the
 	// read.
 	Warnings []string
@@ -93,6 +99,7 @@ func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 	// after its config file (tdns.ApiSocketPath, which the daemon uses too).
 	out.Socket = tdns.ApiSocketPath(v.GetString("apiserver.socket"), abs)
 	out.AccessFile = tdns.ApiAccessFilePath(v.GetString("apiserver.access-file"), abs)
+	out.CertFile = v.GetString("apiserver.certfile")
 	if out.Socket != "" {
 		// The daemon serves no socket on a path it refuses, so there is
 		// nothing there to address.
@@ -120,6 +127,29 @@ func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 	}
 	out.Role = role
 	return out, nil
+}
+
+// apiCertPin is the pin of the certificate the TCP API of the daemon of
+// info serves, read from its file (apiserver.certfile) and not asked of
+// the daemon, which need not run: the first certificate in the file, the
+// one it serves.
+func apiCertPin(info *DaemonApi) (string, error) {
+	if info.CertFile == "" {
+		return "", fmt.Errorf("%s names no apiserver.certfile, so the pin of its API certificate cannot be read before it runs", info.ConfigFile)
+	}
+	data, err := os.ReadFile(info.CertFile)
+	if err != nil {
+		return "", fmt.Errorf("reading the API certificate of %s: %w", info.ConfigFile, err)
+	}
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return "", fmt.Errorf("%s, the API certificate of %s, holds no PEM certificate", info.CertFile, info.ConfigFile)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return "", fmt.Errorf("%s, the API certificate of %s: %w", info.CertFile, info.ConfigFile, err)
+	}
+	return tdns.SPKISHA256(cert), nil
 }
 
 func readDaemonViper(abs string) (*viper.Viper, error) {
