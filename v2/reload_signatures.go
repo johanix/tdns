@@ -17,8 +17,8 @@ import (
 // its own content used to sign every RRset afresh and rebuild the whole NSEC
 // chain. Correct, but every RRSIG and every NSEC in the zone then changed under
 // the new serial, so the IXFR link for the reload held the whole zone twice: it
-// passed the IXFR budget and the downstream got a full transfer anyway. It also
-// re-signed a zone of any size for a one-record edit.
+// passed the IXFR record limit and the downstream got a full transfer anyway. It
+// also re-signed a zone of any size for a one-record edit.
 //
 // So the reloaded working set starts from what the published snapshot already
 // holds wherever nothing changed: an RRset whose records are exactly the ones it

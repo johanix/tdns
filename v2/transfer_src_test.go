@@ -515,14 +515,14 @@ func TestDialTransferConnBindsSource(t *testing.T) {
 				}
 			}()
 
-			conn, derr := dialTransferConn(context.Background(), ln.Addr().String(), nil, []string{tc.src}, 2*time.Second)
+			conn, bound, derr := dialTransferConn(context.Background(), ln.Addr().String(), nil, []string{tc.src}, 2*time.Second)
 			if derr != nil {
 				t.Fatalf("dial %s: %v", ln.Addr(), derr)
 			}
-			if conn == nil {
-				t.Fatalf("no connection returned; the %s source did not match the upstream family", tc.name)
-			}
 			defer conn.Close()
+			if !bound {
+				t.Fatalf("the %s source did not match the upstream family", tc.name)
+			}
 
 			host, _, serr := net.SplitHostPort(conn.LocalAddr().String())
 			if serr != nil {
@@ -560,7 +560,7 @@ func TestDialTransferConnBindsSource(t *testing.T) {
 			}
 			defer ln.Close()
 
-			conn, derr := dialTransferConn(context.Background(), ln.Addr().String(), nil, []string{tc.absent}, 2*time.Second)
+			conn, _, derr := dialTransferConn(context.Background(), ln.Addr().String(), nil, []string{tc.absent}, 2*time.Second)
 			if conn != nil {
 				conn.Close()
 			}
@@ -579,13 +579,13 @@ func TestDialTransferConnBindsSource(t *testing.T) {
 		}
 		defer ln.Close()
 
-		conn, derr := dialTransferConn(context.Background(), ln.Addr().String(), nil, []string{"::1"}, 2*time.Second)
+		conn, bound, derr := dialTransferConn(context.Background(), ln.Addr().String(), nil, []string{"::1"}, 2*time.Second)
 		if derr != nil {
 			t.Fatalf("unexpected error: %v", derr)
 		}
-		if conn != nil {
-			conn.Close()
-			t.Error("expected no connection (caller then dials unbound), got one")
+		defer conn.Close()
+		if bound {
+			t.Error("a source of the other family is reported as bound")
 		}
 	})
 }

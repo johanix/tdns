@@ -9,6 +9,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -149,6 +150,7 @@ func (zd *ZoneData) noteSuccessfulRefresh(serial uint32) {
 
 	zd.mu.Lock()
 	zd.LatestRefresh = now
+	zd.confirmedBounds = liveRefreshBounds()
 	zd.mu.Unlock()
 
 	if zd.KeyDB == nil {
@@ -202,6 +204,7 @@ func (zd *ZoneData) restoreRefreshStateAtFirstBind() {
 	fallback := func(why string) {
 		zd.mu.Lock()
 		zd.LatestRefresh = time.Now()
+		zd.confirmedBounds = liveRefreshBounds() // as the first probe is scheduled
 		zd.mu.Unlock()
 		lg.Info("no usable refresh confirmation on record; expire budget restarts from now",
 			"zone", zd.ZoneName, "reason", why, "serial", zd.IncomingSerial)
@@ -227,6 +230,7 @@ func (zd *ZoneData) restoreRefreshStateAtFirstBind() {
 
 	zd.mu.Lock()
 	zd.LatestRefresh = st.LastConfirmed
+	zd.confirmedBounds = liveRefreshBounds() // as the first probe is scheduled
 	zd.mu.Unlock()
 	lg.Info("restored refresh confirmation for the loaded copy",
 		"zone", zd.ZoneName, "serial", st.Serial, "lastConfirmed", st.LastConfirmed.UTC().Format(time.RFC3339))
@@ -270,37 +274,51 @@ func (zd *ZoneData) servedSerial(fallback uint32) uint32 {
 // Nothing in the protocol stops a primary publishing an EXPIRE of 0, or one
 // below its own REFRESH. Taken literally, either expires the secondary before
 // it can ever refresh: the zone goes dark on a schedule, driven by data
-// somebody else controls. BIND warns about exactly this shape. So an EXPIRE
-// below refresh+retry is clamped up to that sum, which is the smallest value
-// that leaves room for one refresh and one retry.
+// somebody else controls. BIND warns about exactly this shape. So
+// xfr.EffectiveExpire raises it to what leaves room for one refresh and one
+// retry as this server runs them, held within service.minrefresh and
+// maxrefresh. The SOA that is served is not changed.
+//
+// The bounds are those in force when the copy was last confirmed. A reload
+// that lowers them does not move the next probe, so it must not shorten what
+// the copy is held for either: the new bounds count from the next
+// confirmation, when the probe is rescheduled by them too.
 //
 // Not a ConfigError. The value belongs to the primary, and a zone that is
 // otherwise fine should not stop answering over it.
 func (zd *ZoneData) effectiveExpire(soa *dns.SOA) time.Duration {
 	published := time.Duration(soa.Expire) * time.Second
-	// Summed in a wider type on purpose. Both fields are uint32, and a primary
-	// publishing two large values would wrap the sum into a tiny floor -- which
-	// this function would then apply as the zone's expire interval, taking a
-	// zone dark on a schedule derived from an overflow. Two maxed uint32s are
-	// ~8.6e9 seconds, which still fits a time.Duration.
-	floor := time.Duration(uint64(soa.Refresh)+uint64(soa.Retry)) * time.Second
-	if published >= floor && published > 0 {
-		return published
+	bounds := zd.boundsInForce()
+	effective := xfr.EffectiveExpire(soa, bounds.least, bounds.most)
+	if effective == 0 || effective == published {
+		return effective
 	}
 
 	// Once per zone per load: keyed on the serial of the copy being served, so
-	// a zone whose primary keeps publishing a bad EXPIRE says so on each new
+	// a zone whose primary keeps publishing a short EXPIRE says so on each new
 	// copy and not on every query.
 	zd.mu.Lock()
 	first := zd.expireClampLoggedSerial != soa.Serial
 	zd.expireClampLoggedSerial = soa.Serial
 	zd.mu.Unlock()
 	if first {
-		lg.Warn("SOA EXPIRE is below refresh+retry; clamping",
+		lg.Warn("SOA EXPIRE is shorter than our refresh and retry; keeping the copy longer",
 			"zone", zd.ZoneName, "serial", soa.Serial,
-			"published", published, "refresh+retry", floor, "using", floor)
+			"published", published, "using", effective)
 	}
-	return floor
+	return effective
+}
+
+// boundsInForce are the refresh bounds of the last confirmation, or those
+// configured now when this process has seen none.
+func (zd *ZoneData) boundsInForce() refreshBounds {
+	zd.mu.Lock()
+	b := zd.confirmedBounds
+	zd.mu.Unlock()
+	if b == (refreshBounds{}) {
+		return liveRefreshBounds()
+	}
+	return b
 }
 
 // HasExpired reports whether this zone has gone past its SOA EXPIRE and must

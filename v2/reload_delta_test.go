@@ -329,8 +329,8 @@ func TestComputeZoneDeltaBoundedStopsEarly(t *testing.T) {
 		return snapshotMapFromData(zd.Data)
 	}
 	oldData, newData := build(a.String()), build(b.String())
-	if _, _, est, complete := computeZoneDeltaBounded("example.", oldData, newData, 500); complete || est <= 500 || est > 1000 {
-		t.Errorf("bounded diff: complete=%v est=%d, want an early stop just past 500", complete, est)
+	if _, _, records, complete := computeZoneDeltaBounded("example.", oldData, newData, 100); complete || records != 102 {
+		t.Errorf("bounded diff: complete=%v records=%d, want a stop at 102, the first owner past 100", complete, records)
 	}
 	rem, add, _, complete := computeZoneDeltaBounded("example.", oldData, newData, -1)
 	if !complete || len(rem) != 200 || len(add) != 200 {
