@@ -14,6 +14,7 @@ package cli
 import (
 	"crypto"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -334,15 +335,32 @@ func writeFileSafe(path string, data []byte, mode os.FileMode) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		cliFatalf("cert: mkdir %s: %v", filepath.Dir(path), err)
 	}
-	if _, err := os.Stat(path); err == nil && !certForce {
-		cliFatalf("cert: %s already exists (use --force to overwrite)", path)
-	}
+	refuseExisting(path)
 	if err := os.WriteFile(path, data, mode); err != nil {
 		cliFatalf("cert: write %s: %v", path, err)
 	}
 	// os.WriteFile does not chmod an existing file; enforce the mode.
 	if err := os.Chmod(path, mode); err != nil {
 		cliFatalf("cert: chmod %s: %v", path, err)
+	}
+}
+
+// refuseExisting stops before anything is written when one of paths is
+// there, unless --force was given. A symlink is there even when what it
+// points at is not (os.Stat would follow it and find nothing), and a path
+// that cannot be checked stops it too: it is not known to be free.
+func refuseExisting(paths ...string) {
+	if certForce {
+		return
+	}
+	for _, p := range paths {
+		_, err := os.Lstat(p)
+		switch {
+		case err == nil:
+			cliFatalf("cert: %s already exists (use --force to overwrite)", p)
+		case !errors.Is(err, os.ErrNotExist):
+			cliFatalf("cert: %s: %v", p, err)
+		}
 	}
 }
 
@@ -355,13 +373,7 @@ func writeCertAndKey(base string, pc *tdns.PKICert, dirMode os.FileMode) {
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		cliFatalf("cert: mkdir %s: %v", dir, err)
 	}
-	if !certForce {
-		for _, p := range []string{base + ".crt", base + ".key"} {
-			if _, err := os.Stat(p); err == nil {
-				cliFatalf("cert: %s already exists (use --force to overwrite)", p)
-			}
-		}
-	}
+	refuseExisting(base+".crt", base+".key")
 	writeFileSafe(base+".crt", pc.CertPEM, 0o644)
 	writeFileSafe(base+".key", pc.KeyPEM, 0o600)
 }

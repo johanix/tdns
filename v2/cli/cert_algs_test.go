@@ -139,6 +139,18 @@ func TestCertSelfsign(t *testing.T) {
 	if _, err := os.Stat(crt); err == nil {
 		t.Error("a certificate was written next to a key that is not its own")
 	}
+	// A dangling symlink where the key goes is there too: refused before a
+	// certificate is written, where os.Stat would follow it and find nothing.
+	dcrt, dkey := filepath.Join(dir, "dangling.test.crt"), filepath.Join(dir, "dangling.test.key")
+	if err := os.Symlink(filepath.Join(dir, "missing", "dangling.test.key"), dkey); err != nil {
+		t.Fatal(err)
+	}
+	if out, rc := runCert(t, "selfsign", "--name", "dangling.test", "--out-dir", dir); rc == 0 || !strings.Contains(out, dkey+" already exists") {
+		t.Errorf("selfsign over a dangling key symlink: exit %d:\n%s", rc, out)
+	}
+	if _, err := os.Lstat(dcrt); err == nil {
+		t.Error("a certificate was written next to a dangling key symlink")
+	}
 	// With --force: a new pair.
 	if out, rc := runCert(t, "selfsign", "--name", "api.test", "--out-dir", dir, "--force"); rc != 0 {
 		t.Fatalf("selfsign --force: exit %d:\n%s", rc, out)
