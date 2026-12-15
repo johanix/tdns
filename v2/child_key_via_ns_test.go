@@ -94,7 +94,7 @@ func sortedNames(names []string) []string {
 
 // viaNsWorld is cuParentZone's child as via-ns validates it: the offered key
 // at the provider's signaling name, DNSSEC-validated, and the same KEY RRset
-// at the apex from every address of every nameserver.
+// at the apex from every nameserver.
 func viaNsWorld(t *testing.T) *keyWorld {
 	t.Helper()
 	w := newKeyWorld(t)
@@ -105,8 +105,8 @@ func viaNsWorld(t *testing.T) *keyWorld {
 
 // The names asked come from the parent's delegation. The nameserver inside
 // the child has no signaling name and is not asked at one, but it is asked at
-// the apex like every other: every address of every nameserver, the glue the
-// parent holds and what the IMR finds for the rest.
+// the apex like every other: every nameserver, once, at the first of its
+// addresses that answers (the glue the parent holds comes first).
 func TestViaNsAsksTheSignalNamesOfTheParentsDelegation(t *testing.T) {
 	installParent(t, cuParentZone(t))
 	w := viaNsWorld(t)
@@ -119,8 +119,8 @@ func TestViaNsAsksTheSignalNamesOfTheParentsDelegation(t *testing.T) {
 		t.Errorf("via-ns asked %q, want only the provider's signal name %q: the nameserver"+
 			" inside the child has no signaling name", got, viaNsProviderName)
 	}
-	if want := []string{wInChildV4, wInChildV6, wProviderIP}; strings.Join(sortedNames(apex), " ") != strings.Join(sortedNames(want), " ") {
-		t.Errorf("asked %v at the apex, want every address of every nameserver %v", apex, want)
+	if want := []string{wInChildV4, wProviderIP}; strings.Join(sortedNames(apex), " ") != strings.Join(sortedNames(want), " ") {
+		t.Errorf("asked %v at the apex, want each nameserver once, at its first address %v", apex, want)
 	}
 	if method != sig0MethodViaNs || reason != nil {
 		t.Errorf("method %q reason %v, want via-ns and accepted", method, reason)

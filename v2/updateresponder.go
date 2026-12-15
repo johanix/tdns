@@ -514,8 +514,11 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 	// bootstrap UPDATE that would make the receiver store a key and verify it
 	// counts, and before anything is stored. A re-send for a key already
 	// queued makes the receiver neither store nor verify anything, and is not
-	// counted.
-	if dur.Status.Type == updateTypeTruststore && dur.Status.SignatureType == "self-signed" && !dur.Status.BootstrapQueued &&
+	// counted. Every key upload not signed by a trusted key is such a
+	// bootstrap, whatever its signature type says: the re-upload of a key
+	// whose row kept DnssecValidated is "by-dnssec-validated", and is stored
+	// untrusted and verified all the same.
+	if dur.Status.Type == updateTypeTruststore && !dur.Status.ValidatedByTrustedKey && !dur.Status.BootstrapQueued &&
 		!bootstrapUpdates.allow(bootstrapSourceKey(dur.Status.SourceAddr), time.Now()) {
 		return zd.refuseRateLimitedBootstrap(w, m, dur.Status)
 	}

@@ -175,22 +175,30 @@ parent's own zone data shows it:
 
 - the parent holds a DS for the child: **at-apex**. The KEY
   RRset at the child's apex is fetched, with DNSSEC
-  validation, from every address of every nameserver in the
-  delegation; every answer must be secure, all must be
-  identical, and they must contain the offered key.
+  validation, from every nameserver in the delegation;
+  every answer must be secure, all must be identical, and
+  they must contain the offered key.
 - no DS, and the child's nameservers publish signaling
   records: **via-ns**, RFC 9615
   §4.2 with KEY at `_sig0key.<child>._signal.<ns>`. Every
   signaling name must hold a DNSSEC-validated copy, and the
-  apex KEY RRset from every address of every nameserver must
-  equal it. One validated KEY in one place is not enough.
+  apex KEY RRset from every nameserver must equal it. One
+  validated KEY in one place is not enough.
 - neither: **unsigned**, if the policy allows it, and only
   when every signaling name gives a secure denial or an
   insecure answer (a lookup failure rules it out). The apex
-  KEY RRset is fetched over TCP from every address of every
-  nameserver, several rounds apart, and must be the same
-  every time. NOT RECOMMENDED; a key it validates never
-  supersedes one trusted another way.
+  KEY RRset is fetched over TCP from every nameserver,
+  several rounds apart, and must be the same every time.
+  NOT RECOMMENDED; a key it validates never supersedes one
+  trusted another way.
+
+"Every nameserver" is every NS name, not every address of
+every NS name: a nameserver's addresses are asked in turn,
+glue first, until one answers, and that answer is the
+nameserver's. When the lookup of one address family fails,
+the other is tried. at-apex and via-ns ask over UDP, and
+again over TCP; a nameserver that answers over neither at
+any address is skipped, as long as one nameserver answers.
 
 A method the policy does not enable is not replaced by a
 weaker one. The settings:
