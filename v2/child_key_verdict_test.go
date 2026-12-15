@@ -289,6 +289,61 @@ func TestAVerificationDoesNotPromoteOnceThePolicyIsManual(t *testing.T) {
 	}
 }
 
+// A KEY validated insecure while the parent holds a DS may be the resolver's
+// verdict from before the DS was published, and the resolver looks at an
+// insecure zone again only after cache.ZoneStateRecheck. When the attempts
+// run out on that before then, one more is made after it: the default
+// attempts end in about 20 s, the default recheck is 30 s.
+func TestAnInsecureKeyWithADSIsAskedAgainAfterTheResolversRecheck(t *testing.T) {
+	const recheck = 50 * time.Millisecond
+	cache.SetZoneStateRecheck(recheck)
+	t.Cleanup(func() { cache.SetZoneStateRecheck(0) })
+	insecure := func() error {
+		issues := &childKeyIssues{}
+		issues.insecureWithDSf("the KEY from ns.provider.net. at 198.51.100.7:53 is insecure, although example. holds a DS for child.example.")
+		return issues.err()
+	}
+	for _, tc := range []struct {
+		name                    string
+		then                    func() (string, error)
+		wantTrusted, wantFailed bool
+	}{
+		{"secure once the resolver rechecked", func() (string, error) { return sig0MethodAtApex, nil }, true, false},
+		{"still insecure: recorded, no further attempt", func() (string, error) { return "", insecure() }, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kdb := newTestKeyDB(t)
+			zd := cuParentZone(t)
+			zd.KeyDB = kdb
+			registerZones(t, zd)
+			keyid, _ := addVfChildKey(t, kdb, false)
+			pol := DelegationPolicy{Name: "auto", Mechanisms: []string{"at-apex"}, RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
+			zd.DelegationPolicy = &pol
+
+			calls := 0
+			start := time.Now()
+			kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), pol,
+				func(context.Context) (string, error) {
+					calls++
+					if calls == 1 {
+						return "", insecure()
+					}
+					return tc.then()
+				})
+			if calls != 2 {
+				t.Fatalf("%d attempts, want 2: the one the policy allows and one after the recheck", calls)
+			}
+			if took := time.Since(start); took < recheck {
+				t.Errorf("the second attempt came %s after the first, before the resolver's recheck (%s)", took, recheck)
+			}
+			if sk := lookupChildKey(t, kdb, keyid); sk.Trusted != tc.wantTrusted || sk.ValidationFailed != tc.wantFailed {
+				t.Errorf("key after the verification: trusted=%v failed=%v, want trusted=%v failed=%v",
+					sk.Trusted, sk.ValidationFailed, tc.wantTrusted, tc.wantFailed)
+			}
+		})
+	}
+}
+
 // A verification that fails after a reload changed the methods the policy
 // enables records no failure: the failure is not the verdict of the policy in
 // force, and a failed key is never verified again. The key stays known for

@@ -227,7 +227,22 @@ var errChildKeyNoImr = errors.New("IMR engine not yet available")
 var (
 	errChildKeyFinal  = errors.New("a further attempt cannot change this verdict")
 	errChildKeySilent = errors.New("not every nameserver or lookup answered")
+	// errChildKeyInsecureWithDS marks a not-yet verdict that holds a KEY
+	// validated insecure while the parent holds a DS for the child: perhaps
+	// the resolver's verdict from before the DS was published
+	// (runChildKeyVerification asks again once the resolver rechecks).
+	errChildKeyInsecureWithDS = errors.New("a KEY validated insecure while the parent holds a DS")
 )
+
+type childKeyNotYetError struct {
+	msg            string
+	insecureWithDS bool
+}
+
+func (e *childKeyNotYetError) Error() string { return e.msg }
+func (e *childKeyNotYetError) Is(target error) bool {
+	return e.insecureWithDS && target == errChildKeyInsecureWithDS
+}
 
 type childKeyFinalError struct{ msg string }
 
@@ -243,6 +258,7 @@ func (e *childKeySilentError) Is(target error) bool { return target == errChildK
 // kind, so that the reason names every one.
 type childKeyIssues struct {
 	final, notYet, silent []string
+	insecureWithDS        bool
 }
 
 func (c *childKeyIssues) finalf(format string, args ...any) {
@@ -255,6 +271,13 @@ func (c *childKeyIssues) silentf(format string, args ...any) {
 	c.silent = append(c.silent, fmt.Sprintf(format, args...))
 }
 
+// insecureWithDSf is notYetf for a KEY validated insecure while the parent
+// holds a DS (errChildKeyInsecureWithDS).
+func (c *childKeyIssues) insecureWithDSf(format string, args ...any) {
+	c.notYetf(format, args...)
+	c.insecureWithDS = true
+}
+
 // err sums the issues up, nil when there are none. A final issue makes the
 // whole verdict final. Otherwise an answer that was not good enough outranks
 // silence: what a nameserver did say is evidence, and the attempts run out on
@@ -265,7 +288,7 @@ func (c *childKeyIssues) err() error {
 	case len(c.final) > 0:
 		return &childKeyFinalError{msg: all}
 	case len(c.notYet) > 0:
-		return errors.New(all)
+		return &childKeyNotYetError{msg: all, insecureWithDS: c.insecureWithDS}
 	case len(c.silent) > 0:
 		return &childKeySilentError{msg: all}
 	}
@@ -762,9 +785,10 @@ func (r *childKeyRequest) agreeAndContain(answers []addrAnswer, issues *childKey
 // A KEY RRset that is bogus is final: another attempt validates it the same
 // way. One that is insecure while the parent holds a DS is not yet: the
 // resolver may still hold the child as insecure from before the DS was
-// published, and a later attempt can find it secure; when the attempts run
-// out it is recorded as a failure. Secure means signed by the child itself,
-// not just a chain that holds.
+// published, and a later attempt can find it secure (runChildKeyVerification
+// makes sure one comes after the resolver rechecks the zone); when the
+// attempts run out it is recorded as a failure. Secure means signed by the
+// child itself, not just a chain that holds.
 //
 // "All IP addresses of each nameserver" is, for tdns, each nameserver at
 // the first of its addresses that answers; a nameserver that answers at no
@@ -788,7 +812,7 @@ func (r *childKeyRequest) atApex(ctx context.Context, d *childDelegation) error 
 		case state == cache.ValidationStateBogus:
 			issues.finalf("the KEY from %s at %s is DNSSEC-bogus", a.ns, a.addr)
 		case state == cache.ValidationStateInsecure:
-			issues.notYetf("the KEY from %s at %s is insecure, although %s holds a DS for %s", a.ns, a.addr, d.parent, d.child)
+			issues.insecureWithDSf("the KEY from %s at %s is insecure, although %s holds a DS for %s", a.ns, a.addr, d.parent, d.child)
 		case state == cache.ValidationStateSecure:
 			issues.finalf("the KEY from %s at %s is not signed by %s", a.ns, a.addr, d.child)
 		case err != nil:
@@ -1261,7 +1285,14 @@ func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, cand childKeyCand
 	var lastReason error
 	attempts := 0
 
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	// extra is one attempt more, made once, when the attempts run out on a
+	// KEY validated insecure while the parent holds a DS: the resolver may
+	// hold the child as insecure from before the DS was published, and looks
+	// at an insecure zone again only once cache.ZoneStateRecheck has passed.
+	// Attempts that all came before that asked the same cached question.
+	extra := 0
+	var insecureSince time.Time
+	for attempt := 1; attempt <= maxAttempts+extra; attempt++ {
 		attempts = attempt
 		lgSigner.Info("verifying child key via DNS",
 			"zone", childZone, "keyid", keyid, "attempt", attempt, "max", maxAttempts)
@@ -1314,14 +1345,27 @@ func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, cand childKeyCand
 				"zone", childZone, "keyid", keyid, "reason", reason)
 			break
 		}
-		if attempt < maxAttempts {
+		insecureWithDS := errors.Is(reason, errChildKeyInsecureWithDS)
+		if insecureWithDS && insecureSince.IsZero() {
+			insecureSince = time.Now()
+		}
+		delay := retryInterval
+		if attempt >= maxAttempts+extra {
+			if extra > 0 || !insecureWithDS {
+				break
+			}
+			extra = 1
+			delay = max(retryInterval, cache.ZoneStateRecheck()-time.Since(insecureSince)+time.Second)
+			lgSigner.Info("child key insecure although the parent holds a DS; one more attempt once the resolver rechecks the zone",
+				"zone", childZone, "keyid", keyid, "reason", reason, "delay", delay)
+		} else {
 			lgSigner.Info("child key not yet verifiable, will retry",
 				"zone", childZone, "keyid", keyid, "reason", reason, "delay", retryInterval)
-			if !waitOrDone(ctx, retryInterval) {
-				lgSigner.Info("TriggerChildKeyVerification: shutting down, abandoning verification",
-					"zone", childZone, "keyid", keyid)
-				return false
-			}
+		}
+		if !waitOrDone(ctx, delay) {
+			lgSigner.Info("TriggerChildKeyVerification: shutting down, abandoning verification",
+				"zone", childZone, "keyid", keyid)
+			return false
 		}
 	}
 
