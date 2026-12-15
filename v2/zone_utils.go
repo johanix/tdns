@@ -126,7 +126,10 @@ func (zd *ZoneData) adoptPersistedCopyAtFirstBind(ctx context.Context, verbose, 
 	}
 	lg.Info("adopted persisted zone copy at first bind",
 		"zone", zd.ZoneName, "file", fname, "serial", zd.IncomingSerial)
-	zd.relayCopyUnconfirmed.Store(Globals.App.Type == AppTypeAgent && !zoneMayOriginateContent(zd))
+	// Also a signing secondary's: its file carries the serial it served, not
+	// the primary's.
+	zd.relayCopyUnconfirmed.Store(Globals.App.Type == AppTypeAgent && !zoneMayOriginateContent(zd) ||
+		Globals.App.Type == AppTypeAuth && zoneMayOriginateContent(zd))
 
 	// The copy is in memory, so its serial is known and the recorded
 	// confirmation can be matched against it. Only on this path: a copy that
@@ -154,6 +157,10 @@ func (zd *ZoneData) adoptPersistedCopyAtFirstBind(ctx context.Context, verbose, 
 // copy that did carry the upstream's serial: nothing in a copy says which
 // agent wrote it. The caller asks only after a usable SOA: the placeholder 0
 // that comes without one is no serial, and forces nothing.
+//
+// The same holds for a tdns-auth signing secondary's saved copy, whose serial
+// is the one it served. Its first load is forced anyway, so this matters when
+// that transfer failed.
 func (zd *ZoneData) relayCopyNeedsTransfer() bool {
 	return zd.relayCopyUnconfirmed.Load()
 }
@@ -251,7 +258,14 @@ func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, con
 			return false, err
 		}
 		if usableSOA && !force && zd.relayCopyNeedsTransfer() {
-			lg.Info("relayed zone: replacing an unconfirmed copy with a full transfer",
+			lg.Info("replacing an unconfirmed saved copy with a full transfer",
+				"zone", zd.ZoneName, "incoming_serial", zd.IncomingSerial, "upstream_serial", upstream_serial)
+			force = true
+		}
+		// A usable SOA that left the copy expired is an older serial from the
+		// primaries (doTransfer): take their zone.
+		if usableSOA && !force && zd.HasExpired() {
+			lg.Warn("zone has expired and no upstream has a newer copy, taking theirs",
 				"zone", zd.ZoneName, "incoming_serial", zd.IncomingSerial, "upstream_serial", upstream_serial)
 			force = true
 		}
@@ -272,6 +286,11 @@ func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, con
 			} else if force {
 				lg.Debug("forced retransfer regardless of SOA serial", "zone", zd.ZoneName)
 			}
+			// The primaries only had an older serial (doTransfer), so the
+			// probe confirmed nothing, and the copy this refresh started
+			// from: see the re-stamp below.
+			olderOnly := usableSOA && serialNewer(zd.IncomingSerial, upstream_serial)
+			held := zd.publishedSnapshot()
 			updated, err = zd.fetchFromUpstream(ctx, verbose, debug, force, dynamicRRs, conf, gate, marks)
 			if err != nil {
 				// DEBUG: the caller's noteRefreshFailure logs the one ERROR
@@ -287,6 +306,16 @@ func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, con
 			// exists, and the identity check at the next first bind would
 			// discard a perfectly good confirmation and restart the whole
 			// expire budget from load time.
+			//
+			// An older serial confirms only once its zone has replaced the
+			// copy. A publish refused at signing keeps the old copy served
+			// (the replacement stays staged), and the stamp would name that
+			// copy's serial (servedSerial): it must keep expiring instead.
+			if olderOnly && zd.publishedSnapshot() == held {
+				lg.Warn("the older serial's zone was not published, so the copy served stays unconfirmed",
+					"zone", zd.ZoneName, "upstream_serial", upstream_serial)
+				return updated, nil
+			}
 			zd.noteSuccessfulRefresh(zd.IncomingSerial)
 			return updated, nil // zone updated, no error
 		}
@@ -421,9 +450,13 @@ func soaProbeUnanswered(network string, err error, budgetSpent bool) bool {
 // non-usable rcode (REFUSED/SERVFAIL/NXDOMAIN/empty). Different primaries are
 // independent servers that may answer differently (e.g. per-primary ACLs), so
 // one primary refusing does not mean the zone is unavailable from a sibling.
-// A usable NOERROR+SOA from any primary is honoured (transfer decided on
-// serial). If every primary answered but none gave a usable SOA, we back off
-// quietly (no transfer, no error); only all-unreachable is a hard error.
+// A usable NOERROR+SOA with the serial we hold or a newer one is honoured
+// (transfer decided on serial). One with an older serial is passed over for the
+// next primary; it counts only when no primary does better and the copy gives
+// way (it has expired, or its serial is not the primaries'), and then refresh()
+// forces the transfer. If every primary answered but none gave a usable SOA, we
+// back off quietly (no transfer, no error); only all-unreachable is a hard
+// error.
 //
 // A pass that ends with no usable SOA, and with some upstream whose probe got no
 // answer over UDP, is followed by a second pass over just those upstreams (see
@@ -437,7 +470,8 @@ func (zd *ZoneData) DoTransfer(ctx context.Context, conf *Config) (bool, uint32,
 // doTransfer is DoTransfer that also reports whether a primary gave a usable
 // SOA. Without one the serial is a placeholder 0, not a serial: every primary
 // answering with an unusable rcode returns (false, 0, false, nil), and a
-// genuine SOA can carry serial 0.
+// genuine SOA can carry serial 0. When the primaries only have an older serial
+// it is returned, but counts as usable only for a copy that gives way to it.
 func (zd *ZoneData) doTransfer(ctx context.Context, conf *Config) (bool, uint32, bool, error) {
 	if zd == nil {
 		panic("DoTransfer: zd == nil")
@@ -464,6 +498,21 @@ func (zd *ZoneData) doTransfer(ctx context.Context, conf *Config) (bool, uint32,
 	// the zone then never transfers at all. See #409.
 	probeSrcs, probeSrcTier := zd.EffectiveTransferSrcWithSource()
 
+	// The serial of a primary that is behind the copy we hold. An older one
+	// confirms nothing: the primary lags its siblings, or has gone back
+	// (restored from a backup, say). Renewing on it would keep our copy served
+	// for good, and never ask a sibling for a current one. So Refuse passes it
+	// over for the next primary, and it counts only when none does better.
+	var olderSerial uint32
+	sawOlder := false
+	refuseOlder := func(soa *dns.SOA) error {
+		if soa.Serial == zd.IncomingSerial || serialNewer(soa.Serial, zd.IncomingSerial) {
+			return nil
+		}
+		olderSerial, sawOlder = soa.Serial, true
+		return fmt.Errorf("upstream serial %d is older than %d, which we hold", soa.Serial, zd.IncomingSerial)
+	}
+
 	// The probe reads each upstream's TLS and TSIG material in one pass before
 	// any network I/O (and a key's algorithm again when it signs), and NOT under
 	// confMu. This runs on the refresh engine's
@@ -484,6 +533,7 @@ func (zd *ZoneData) doTransfer(ctx context.Context, conf *Config) (bool, uint32,
 		Retries:        retry.retries,
 		Delay:          retry.wait,
 		Unanswered:     soaProbeUnanswered,
+		Refuse:         refuseOlder,
 		IncomingSerial: zd.IncomingSerial,
 		CurrentSerial:  zd.CurrentSerial,
 	})
@@ -493,8 +543,9 @@ func (zd *ZoneData) doTransfer(ctx context.Context, conf *Config) (bool, uint32,
 	}
 
 	if soa := res.SOA; soa != nil {
-		// A usable SOA: this is the RFC's proof the primary is alive, and the
-		// only thing that advances the expire clock. The serial-unchanged arm
+		// The serial we hold, or a newer one (Refuse passed over the older
+		// ones): this is the RFC's proof the primary is alive, and the only
+		// thing that advances the expire clock. The serial-unchanged arm
 		// matters most -- it is the case that confirms without transferring
 		// anything, and the one a nil-error test cannot tell apart from
 		// all-primaries-REFUSED.
@@ -502,6 +553,18 @@ func (zd *ZoneData) doTransfer(ctx context.Context, conf *Config) (bool, uint32,
 		// serialNewer, not `>`: SOA serials are mod-2^32 and wrap (RFC 1982).
 		zd.noteSuccessfulRefresh(zd.IncomingSerial)
 		return serialNewer(soa.Serial, zd.IncomingSerial), soa.Serial, true, nil
+	}
+	if sawOlder {
+		// No primary is current. A copy that has expired, or whose serial is
+		// not the primaries' (relayCopyNeedsTransfer), gives way to what they
+		// have, so that the zone is not left dark: that is reported as a usable
+		// SOA, and refresh() forces the transfer.
+		giveWay := zd.HasExpired() || zd.relayCopyNeedsTransfer()
+		if !giveWay {
+			lg.Warn("DoTransfer: no upstream has our serial or a newer one, keeping the copy until it expires",
+				"zone", zd.ZoneName, "upstream_serial", olderSerial, "incoming_serial", zd.IncomingSerial)
+		}
+		return false, olderSerial, giveWay, nil
 	}
 	if res.Answered {
 		// At least one primary answered, but none gave a usable SOA (e.g. all
@@ -1023,6 +1086,9 @@ func (zd *ZoneData) transferFromUpstream(ctx context.Context, up PeerConf, newZd
 				"zone", zd.ZoneName, "upstream", upstream, "err", err)
 
 		case outcome == ixfrUpToDate:
+			// The primary's serial, which may be behind ours: the caller
+			// judges it.
+			newZd.IncomingSerial = rrs[0].(*dns.SOA).Serial
 			return true, nil
 
 		case outcome == ixfrFullZone:
@@ -1195,6 +1261,14 @@ func (zd *ZoneData) fetchFromUpstream(ctx context.Context, verbose, debug, force
 			err = namingTheCap(err)
 			return false, &upstreamsFailedError{stage: refreshStageTransfer,
 				failures: append(failures, newUpstreamFailure(upstream, err)), err: err}
+		}
+		// Only a forced transfer goes back to an older serial. A primary that
+		// is behind us is not what the probe saw (another one answered it, or
+		// this one has changed since), so it is passed over like one that
+		// failed.
+		if err == nil && !force && zd.publishedSnapshot() != nil && serialNewer(zd.IncomingSerial, new_zd.IncomingSerial) {
+			err = fmt.Errorf("transfer of %s from %s: serial %d is older than %d, which we hold",
+				zd.ZoneName, upstream, new_zd.IncomingSerial, zd.IncomingSerial)
 		}
 		if err != nil {
 			lg.Warn("FetchFromUpstream: transfer from upstream failed, trying next", "zone", zd.ZoneName, "upstream", upstream, "err", err)
