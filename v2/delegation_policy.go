@@ -43,7 +43,7 @@ type DelegationRetryConf struct {
 }
 
 // DelegationUnsignedConf is how the unsigned method looks: rounds of queries
-// to every address of every nameserver, interval apart
+// to every nameserver, interval apart
 // (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"When Child Zone Is
 // Unsigned", modelled on RFC 8078 §3.3 "Accept after Delay").
 type DelegationUnsignedConf struct {
@@ -198,6 +198,20 @@ func compileDelegationPolicy(name string, conf DelegationPolicyConf) (Delegation
 // rule.
 func (p DelegationPolicy) allowsUnsigned() bool {
 	return p.hasMechanism("unsigned") && !p.RequireDnssec
+}
+
+// sameMethods reports whether p and o enable the same validation methods,
+// and are both manual or both not.
+func (p DelegationPolicy) sameMethods(o DelegationPolicy) bool {
+	if p.Manual != o.Manual {
+		return false
+	}
+	for _, m := range []string{sig0MethodAtApex, sig0MethodViaNs, sig0MethodUnsigned} {
+		if p.usesMethod(m) != o.usesMethod(m) {
+			return false
+		}
+	}
+	return true
 }
 
 // usesMethod reports whether the policy enables validation method m, one of

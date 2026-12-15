@@ -282,15 +282,17 @@ func (kdb *KeyDB) keepQueuedKeyDel(child string, keyid uint16, key *dns.KEY) err
 	return tx.Commit()
 }
 
-// strongerTrustedChildKey reports a trusted key of child other than keyid
-// that did not come by the unsigned method. A key whose method was not
-// recorded (trusted before the column existed) counts: nothing says it was
-// weaker.
+// strongerTrustedChildKey reports a trusted key of child, other than the row
+// of keyid under child as spelled, that did not come by the unsigned method.
+// A key whose method was not recorded (trusted before the column existed)
+// counts: nothing says it was weaker. The name matches as DNS names do,
+// whatever the case, as deleteOtherChildKeys deletes: names are stored as the
+// UPDATE spelled them (#1356).
 func strongerTrustedChildKey(q sig0Querier, child string, keyid uint16) (uint16, string, bool, error) {
 	var other int
 	var method string
-	err := q.QueryRow(`SELECT keyid, method FROM Sig0TrustStore WHERE zonename=? AND keyid!=? AND trusted=1 AND method!=? LIMIT 1`,
-		child, keyid, sig0MethodUnsigned).Scan(&other, &method)
+	err := q.QueryRow(`SELECT keyid, method FROM Sig0TrustStore WHERE zonename=? COLLATE NOCASE AND NOT (zonename=? AND keyid=?) AND trusted=1 AND method!=? LIMIT 1`,
+		child, child, keyid, sig0MethodUnsigned).Scan(&other, &method)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", false, nil
 	}
@@ -344,7 +346,10 @@ func (kdb *KeyDB) evictOldestKnownChildKeys(tx *Tx, parentZone string, limit int
 			return 0, err
 		}
 		r.keyid = uint16(id)
-		if r.keyid == keyid && core.EqualNames(r.name, child) {
+		// The row the upsert replaces, by the table's own identity
+		// (UNIQUE zonename, keyid: the name as spelled). A case variant is
+		// another row, and counts.
+		if r.keyid == keyid && r.name == child {
 			continue
 		}
 		if knownChildKeyOf(r.name, parentZone) {
