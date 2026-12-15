@@ -126,11 +126,16 @@ func TestDefaultHandler(t *testing.T) {
 	m = query("a.example.", dns.TypeA)()
 	m.SetTsig(keyName, dns.HmacSHA256, 300, time.Now().Unix())
 	before = got.Load()
-	resp, _, _ = forged.Exchange(m, addr)
+	// The client cannot verify the reply's signature either, so err is set
+	// whatever the reply; there must be one.
+	resp, _, err = forged.Exchange(m, addr)
 	if got.Load() != before {
 		t.Error("a query with a bad signature reached the default handler")
 	}
-	if resp != nil && resp.Rcode != dns.RcodeNotAuth {
+	switch {
+	case resp == nil:
+		t.Errorf("a query with a bad signature got no reply (%v), want NOTAUTH", err)
+	case resp.Rcode != dns.RcodeNotAuth:
 		t.Errorf("a query with a bad signature: %s, want NOTAUTH", dns.RcodeToString[resp.Rcode])
 	}
 
