@@ -75,6 +75,18 @@ type journalOverlay struct {
 	// unreadable: a row did not parse. Compacting would drop it, so the
 	// journal is left as it is.
 	unreadable bool
+	// added and removed count the records the overlay put into the transfer
+	// and took out of it, for the zone's record count (zone_sizes.go).
+	added, removed int64
+}
+
+// recordDelta is what the overlay did to the transfer's record count. Nil-safe:
+// a zone with no overlay changed nothing.
+func (ov *journalOverlay) recordDelta() int64 {
+	if ov == nil {
+		return 0
+	}
+	return ov.added - ov.removed
 }
 
 // netOverlay reduces the journal to the net effect of the zone's own records
@@ -139,9 +151,13 @@ func (zd *ZoneData) applyJournalOverlayLocked(new_zd *ZoneData) *journalOverlay 
 		var aerr error
 		switch {
 		case rec.add && !rec.inTransfer:
-			aerr = applyIxfrAdd(new_zd.Data, rec.rr)
+			if aerr = applyIxfrAdd(new_zd.Data, rec.rr); aerr == nil {
+				ov.added++
+			}
 		case !rec.add && rec.inTransfer:
+			sigs := sigsGoneWith(new_zd.Data, rec.rr)
 			if aerr = applyIxfrRemove(new_zd.Data, rec.rr); aerr == nil {
+				ov.removed += 1 + sigs
 				replaced = append(replaced, rec.rr.String())
 			}
 		}
@@ -158,6 +174,22 @@ func (zd *ZoneData) applyJournalOverlayLocked(new_zd *ZoneData) *journalOverlay 
 			"zone", zd.ZoneName, "removed", replaced)
 	}
 	return ov
+}
+
+// sigsGoneWith is how many signatures a delete of rr, which data holds, takes
+// with it: those over its RRset when rr is the RRset's last record, since
+// applyIxfrRemove then drops the RRset whole. For the record count; only
+// that RRset is looked at. The overlay's types are never NSEC or RRSIG.
+func sigsGoneWith(data *core.NameMap[OwnerData], rr dns.RR) int64 {
+	nod, ok := data.Get(rr.Header().Name)
+	if !ok {
+		return 0
+	}
+	rs, ok := nod.RRtypes.Get(rr.Header().Rrtype)
+	if !ok || len(rs.RRs) != 1 {
+		return 0
+	}
+	return int64(len(rs.RRSIGs))
 }
 
 // dataHasRR reports whether data holds rr, TTL aside.

@@ -490,7 +490,7 @@ refresh by the pre-refresh callbacks.
 | R6 | **Locking.** A deferred publish runs in the publisher's goroutine: signing, the journal write and the waiters' answers all under `zd.mu` there. This tree has deadlocked before on paths that re-enter zone locking from a publish (`PublishDnskeyRRs`) | Medium | The deferred publish is the code `runPublisher` runs today for `parseconfig.go`. Waiters are answered with the non-blocking send `respond` already uses. `-race` on every step |
 | R7 | **A signing pass no longer means "published" when it returns**, on a Ready zone that is busy. A caller that reads the snapshot straight after `SignZone` sees the previous one | Low to medium; needs a read of each caller | Not Ready and idle zones publish in the caller, which is every start-up and first-sign path. The rollover and resign callers are the ones to read |
 | R8 | **tdns-mp re-pins onto the gate without the transaction** (see above) | High, and easy to do by accident | Order of work below: the transaction ships first, and tdns-mp adopts it before the gate reaches updates |
-| R9 | One delta per publish is larger than one per change. The IXFR chain holds fewer, bigger links | Low | `ixfr-chain-max-bytes` already bounds it, with AXFR as the fallback |
+| R9 | One delta per publish is larger than one per change. The IXFR chain holds fewer, bigger links | Low | `ixfr-chain-max-records` already bounds it, with AXFR as the fallback |
 
 ## Size and order of work
 

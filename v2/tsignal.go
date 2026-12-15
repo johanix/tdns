@@ -184,6 +184,34 @@ func (zd *ZoneData) CreateTransportSignalRRs(conf *Config) error {
 	}
 }
 
+// stageSignalLocked stages a signal RRset the pass built at owner, in place of
+// the RRset of its type there, and moves the working set's record count by the
+// difference (wsRecordShift). The count follows the signal although it follows
+// no other change in place (zone_sizes.go): a refresh carries the signal and
+// counts it, so a count that missed it here would leave an IXFR, whose base
+// holds the signal already, a few records short of an AXFR of the same
+// content.
+func (zd *ZoneData) stageSignalLocked(owner string, rs core.RRset) {
+	rrtype := rs.RRtype
+	if rrtype == 0 && len(rs.RRs) > 0 {
+		rrtype = rs.RRs[0].Header().Rrtype
+	}
+	before := zd.stagedRecordsOf(owner, rrtype)
+	zd.stageRRsetLocked(owner, rs)
+	zd.wsRecordShift += int64(len(rs.RRs)+len(rs.RRSIGs)) - before
+}
+
+// stagedRecordsOf is the records of the RRset of rrtype at owner in the working
+// set, signatures included.
+func (zd *ZoneData) stagedRecordsOf(owner string, rrtype uint16) int64 {
+	od := zd.stagedOwner(owner)
+	if od == nil {
+		return 0
+	}
+	rs := od.RRtypes.GetOnlyRRSet(rrtype)
+	return int64(len(rs.RRs) + len(rs.RRSIGs))
+}
+
 // commitTransportSignalLocked stages a signal owner RRset and/or records a
 // synthesized fallback, then publishes.
 //
@@ -205,7 +233,7 @@ func (zd *ZoneData) CreateTransportSignalRRs(conf *Config) error {
 // that publish's serial.
 func (zd *ZoneData) commitTransportSignalLocked(bare bool, storedOwner string, stored core.RRset, synthName string, synth *core.RRset) {
 	if storedOwner != "" && len(stored.RRs) > 0 {
-		zd.stageRRsetLocked(storedOwner, stored)
+		zd.stageSignalLocked(storedOwner, stored)
 	}
 	var m map[string]*core.RRset
 	if synthName != "" && synth != nil {
@@ -751,7 +779,7 @@ func (zd *ZoneData) createTransportSignalSVCB(conf *Config, dak *DnssecKeys, bar
 		}
 		lgDns.Debug("createTransportSignalSVCB: stored synthesized server SVCB",
 			"zone", zd.ZoneName, "identity", id, "owner", owner)
-		zd.stageRRsetLocked(owner, *stored)
+		zd.stageSignalLocked(owner, *stored)
 		zd.noteSignalStoredOver(owner, stored.RRs, replaced)
 		unsignedTarget = unsignedTarget || (dak == nil && svcbHasTarget(stored))
 		changed++
@@ -862,6 +890,7 @@ func (zd *ZoneData) withdrawStaleSignalsLocked(want map[string]bool) (withdrawn,
 				continue
 			}
 			if own {
+				zd.wsRecordShift -= zd.stagedRecordsOf(owner, dns.TypeSVCB)
 				zd.stageDeleteLocked(owner, dns.TypeSVCB)
 				if o := zd.stagedOwner(owner); o != nil && o.RRtypes.Count() == 0 {
 					zd.stageOwnerDeleteLocked(owner)
