@@ -99,3 +99,53 @@ func TestRemoveRRReportsRemoval(t *testing.T) {
 		t.Errorf("%d RRs left, want 0", len(rrset.RRs))
 	}
 }
+
+// A, AAAA, NS, CNAME, PTR and MX hold nothing that dns.IsDuplicate compares as
+// presentation text, so two records that differ are not encoded to settle it.
+func TestIsDuplicateNamesAndAddressesNeedNoEncoding(t *testing.T) {
+	for _, tc := range []struct{ base, same, other string }{
+		{"h.example. 3600 IN A 192.0.2.1", "H.Example. 60 IN A 192.0.2.1", "h.example. 3600 IN A 192.0.2.2"},
+		{"h.example. 3600 IN AAAA 2001:db8::1", "h.example. 3600 IN AAAA 2001:0DB8:0::0001", "h.example. 3600 IN AAAA 2001:db8::2"},
+		{"example. 3600 IN NS ns1.example.", "example. 3600 IN NS NS1.Example.", "example. 3600 IN NS ns2.example."},
+		{"w.example. 3600 IN CNAME h.example.", "w.example. 3600 IN CNAME H.Example.", "w.example. 3600 IN CNAME i.example."},
+		{"p.example. 3600 IN PTR h.example.", "p.example. 3600 IN PTR H.Example.", "p.example. 3600 IN PTR i.example."},
+		{"example. 3600 IN MX 10 mx.example.", "example. 3600 IN MX 10 MX.Example.", "example. 3600 IN MX 20 mx.example."},
+	} {
+		base, same, other := mustRR(t, tc.base), mustRR(t, tc.same), mustRR(t, tc.other)
+		generic := new(dns.RFC3597)
+		if err := generic.ToRFC3597(dns.Copy(base)); err != nil {
+			t.Fatalf("ToRFC3597 %s: %v", tc.base, err)
+		}
+		for _, dup := range []dns.RR{same, generic} {
+			if !IsDuplicate(base, dup) || !IsDuplicate(dup, base) {
+				t.Errorf("%s does not match %s (%T)", tc.base, dup, dup)
+			}
+		}
+		if IsDuplicate(base, other) {
+			t.Errorf("%s matches %s", tc.base, tc.other)
+		}
+		if n := testing.AllocsPerRun(100, func() { IsDuplicate(base, other) }); n != 0 {
+			t.Errorf("%s against %s: %v allocations, want 0", tc.base, tc.other, n)
+		}
+	}
+}
+
+// A name in the RDATA can be written in a zone file otherwise than the wire
+// gives it back. Such a record still matches itself.
+func TestIsDuplicateNameSpellingsInRdata(t *testing.T) {
+	plain := mustRR(t, "example. 3600 IN NS ns.example.")
+	escaped := mustRR(t, `example. 3600 IN NS ns.exa\109ple.`)
+	if !IsDuplicate(plain, escaped) || !IsDuplicate(escaped, plain) {
+		t.Errorf("%s does not match %s", plain, escaped)
+	}
+	for _, s := range []string{
+		"example. 3600 IN NS ns.å.example.",
+		"example. 3600 IN CNAME a@b.example.",
+	} {
+		text := mustRR(t, s)
+		wire := fromWire(t, text)
+		if !IsDuplicate(text, wire) || !IsDuplicate(wire, text) {
+			t.Errorf("%s does not match its wire form %s", text, wire)
+		}
+	}
+}
