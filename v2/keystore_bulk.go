@@ -486,7 +486,7 @@ func (kdb *KeyDB) BulkImportDnssec(tx *Tx, keys []BulkDnssecKey, force bool) (di
 				out = append(out, BulkKeyDisposition{Name: zone, Keyid: k.Keyid,
 					Status: BulkStatusConflict, Detail: strings.Join(diffs, ", ")})
 			default:
-				stateFlags, ok := keyFlagsForState(k.State)
+				stateFlags, ok := KeyFlagsForState(k.State)
 				if !ok {
 					return nil, fmt.Errorf("replacing DNSSEC key %s keyid %d: state %q has no flags in the flag table", zone, k.Keyid, k.State)
 				}

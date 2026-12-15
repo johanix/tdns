@@ -29,7 +29,7 @@ import (
 // as CDS-only: local policy, not RFC 9975.
 
 // cdnskeyOf is the CDNSKEY record for key at zone's apex, with the TTL tdns gives
-// every CDS it publishes, 120 (cdsFromDS).
+// every CDS it publishes, 120 (CdsFromDS).
 func cdnskeyOf(zone string, key *dns.DNSKEY) dns.RR {
 	c := &dns.CDNSKEY{DNSKEY: *key}
 	c.Hdr = dns.RR_Header{
@@ -263,7 +263,7 @@ func cdnskeyAgreesWithCDS(cds, cdnskey []dns.RR) (bool, string) {
 	}
 	if !CdsTupleSetsEqual(fromCDS, fromCDNSKEY) {
 		return false, fmt.Sprintf("the SHA-256 CDS records name keys %v and the CDNSKEY keys %v",
-			tupleKeyids(fromCDS), tupleKeyids(fromCDNSKEY))
+			TupleKeyids(fromCDS), TupleKeyids(fromCDNSKEY))
 	}
 	return true, ""
 }

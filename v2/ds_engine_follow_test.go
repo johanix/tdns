@@ -78,7 +78,7 @@ func cdsOfKeys(zone string, keys ...*dns.DNSKEY) []dns.RR {
 	for _, k := range keys {
 		ds = append(ds, k.ToDS(dns.SHA256))
 	}
-	return cdsFromDS(zone, ds)
+	return CdsFromDS(zone, ds)
 }
 
 func keyTags(keys ...*dns.DNSKEY) []uint16 {
@@ -97,7 +97,7 @@ func waitForCDS(t *testing.T, zd *ZoneData, keys ...*dns.DNSKEY) {
 	for !CdsTupleSetsEqual(servedCDS(t, zd), want) {
 		if time.Now().After(deadline) {
 			t.Fatalf("served CDS keyids %v after two seconds, want %v",
-				tupleKeyids(servedCDS(t, zd)), keyTags(keys...))
+				TupleKeyids(servedCDS(t, zd)), keyTags(keys...))
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -107,7 +107,7 @@ func assertServedCDS(t *testing.T, zd *ZoneData, keys ...*dns.DNSKEY) {
 	t.Helper()
 	want := cdsTuplesOf(cdsOfKeys(zd.ZoneName, keys...))
 	if got := servedCDS(t, zd); !CdsTupleSetsEqual(got, want) {
-		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(got), keyTags(keys...))
+		t.Errorf("served CDS keyids %v, want %v", TupleKeyids(got), keyTags(keys...))
 	}
 }
 
@@ -193,7 +193,7 @@ func TestZonesTheEngineDoesNotPublishACdsFor(t *testing.T) {
 		r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("a zone this server does not sign got a CDS: keyids %v", tupleKeyids(got))
+			t.Errorf("a zone this server does not sign got a CDS: keyids %v", TupleKeyids(got))
 		}
 	})
 	t.Run("multi-DS", func(t *testing.T) {
@@ -203,7 +203,7 @@ func TestZonesTheEngineDoesNotPublishACdsFor(t *testing.T) {
 		r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("a multi-DS zone got a CDS from the follow path: keyids %v", tupleKeyids(got))
+			t.Errorf("a multi-DS zone got a CDS from the follow path: keyids %v", TupleKeyids(got))
 		}
 	})
 }
@@ -218,7 +218,7 @@ func TestCdsFalseOnlyStopsTheFirstPublish(t *testing.T) {
 		r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("cds: false, and the zone got a CDS: keyids %v", tupleKeyids(got))
+			t.Errorf("cds: false, and the zone got a CDS: keyids %v", TupleKeyids(got))
 		}
 	})
 	t.Run("a served CDS still follows a manual roll", func(t *testing.T) {
@@ -366,7 +366,7 @@ func TestAWithdrawalTellsTheParentNothing(t *testing.T) {
 	r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Errorf("the CDS was not withdrawn: keyids %v", tupleKeyids(got))
+		t.Errorf("the CDS was not withdrawn: keyids %v", TupleKeyids(got))
 	}
 	if n := queuedSyncs(t, r.zd); n != 0 {
 		t.Errorf("%d explicit syncs queued for a withdrawal, want none", n)

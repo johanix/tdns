@@ -118,7 +118,7 @@ type KskAlgRollState struct {
 // kskAlgRollFromRow projects the alg_roll_* columns of an already-loaded
 // row. nil when no algorithm roll is in flight. Callers that hold a row
 // use this instead of LoadKskAlgRollState so the predicate costs no
-// extra query on hot paths (reconcileActiveKeyAlgorithms already loads
+// extra query on hot paths (ReconcileActiveKeyAlgorithms already loads
 // the row).
 func kskAlgRollFromRow(row *RolloverZoneRow) (*KskAlgRollState, error) {
 	if row == nil || !row.AlgRollFromAlg.Valid {

@@ -101,7 +101,7 @@ func (r *ndRig) expectKeyState(step string, keyid uint16, want string) {
 }
 
 func (r *ndRig) changePolicy(name string) (string, error) {
-	return changeZonePolicy(context.Background(), r.zd, r.kdb, name)
+	return ChangeZonePolicy(context.Background(), r.zd, r.kdb, name)
 }
 
 // dsOfActiveKSK is the DS of the zone's active KSK as the parent would serve
@@ -626,7 +626,7 @@ func TestSecureAlgRollIgnoresAnEmptyParentAnswer(t *testing.T) {
 func TestConfigReloadAppliesDuringFirstDSPublication(t *testing.T) {
 	syncFromConfig := func(t *testing.T, r *ndRig) string {
 		t.Helper()
-		if err := syncZoneDnssecPolicyFromConfig(context.Background(), r.zd, r.kdb, &Config{}, "newalg"); err != nil {
+		if err := SyncZoneDnssecPolicyFromConfig(context.Background(), r.zd, r.kdb, &Config{}, "newalg"); err != nil {
 			t.Fatalf("sync: %v", err)
 		}
 		name, _, ok, err := GetZoneAppliedPolicy(r.kdb, ktAlgZone)
@@ -693,7 +693,7 @@ func TestSpawnReleasesTheFirstDSPublicationCDSFirst(t *testing.T) {
 	}
 	claim("first DS publication")
 	if got := servedCDS(t, r.zd); len(got) != 1 {
-		t.Fatalf("test premise: served CDS keyids %v", tupleKeyids(got))
+		t.Fatalf("test premise: served CDS keyids %v", TupleKeyids(got))
 	}
 
 	if _, err := r.changePolicy("newalg"); err != nil {
@@ -704,14 +704,14 @@ func TestSpawnReleasesTheFirstDSPublicationCDSFirst(t *testing.T) {
 		t.Fatal("no roll spawned")
 	}
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Fatalf("the old KSK's CDS is still served after the spawn: keyids %v", tupleKeyids(got))
+		t.Fatalf("the old KSK's CDS is still served after the spawn: keyids %v", TupleKeyids(got))
 	}
 	if row := r.row("spawn"); row.LastPublishedCdsIndexLow.Valid || row.LastPublishedCdsIndexHigh.Valid {
 		t.Fatalf("the CDS claim was not released: %+v", row)
 	}
 
 	// Why before: the same CDS and claim, released after the spawn.
-	cds := cdsFromDS(ktAlgZone, r.dsOfOldHead(t))
+	cds := CdsFromDS(ktAlgZone, r.dsOfOldHead(t))
 	stageCDS(t, r.zd, cds)
 	idx, ok, err := RolloverIndexForKey(r.kdb, ktAlgZone, r.a)
 	if err != nil || !ok {
@@ -722,7 +722,7 @@ func TestSpawnReleasesTheFirstDSPublicationCDSFirst(t *testing.T) {
 	}
 	CleanupCdsAfterConfirm(context.Background(), r.zd, r.kdb)
 	if got := servedCDS(t, r.zd); len(got) != 1 {
-		t.Fatalf("released after the spawn, the CDS was withdrawn after all (keyids %v); the ordering comment is stale", tupleKeyids(got))
+		t.Fatalf("released after the spawn, the CDS was withdrawn after all (keyids %v); the ordering comment is stale", TupleKeyids(got))
 	}
 }
 
@@ -883,7 +883,7 @@ func TestSpawnHoldsWhileTheFirstDSPublicationCDSCannotBeReleased(t *testing.T) {
 		t.Fatalf("release fails: want the first DS publication and its claim untouched: %+v", row)
 	}
 	if got := servedCDS(t, r.zd); len(got) != 1 {
-		t.Fatalf("release fails: served CDS keyids %v, want the old KSK's", tupleKeyids(got))
+		t.Fatalf("release fails: served CDS keyids %v, want the old KSK's", TupleKeyids(got))
 	}
 	if seps := ktActiveSEPs(t, r.kdb, ktAlgZone); len(seps) != 1 {
 		t.Fatalf("release fails: %d active SEP keys, want 1", len(seps))
@@ -895,7 +895,7 @@ func TestSpawnHoldsWhileTheFirstDSPublicationCDSCannotBeReleased(t *testing.T) {
 		t.Fatalf("release succeeds: no insecure roll: %+v", st)
 	}
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Fatalf("release succeeds: the old KSK's CDS is still served: keyids %v", tupleKeyids(got))
+		t.Fatalf("release succeeds: the old KSK's CDS is still served: keyids %v", TupleKeyids(got))
 	}
 }
 

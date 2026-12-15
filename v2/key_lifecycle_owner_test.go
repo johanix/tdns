@@ -318,11 +318,11 @@ func lifecycleVerbs() []lifecycleVerb {
 			return err
 		}},
 		{"zone policy-change", "policy-change", func(t *testing.T, kdb *KeyDB, zd *ZoneData) error {
-			_, err := changeZonePolicy(ctx, zd, kdb, "other")
+			_, err := ChangeZonePolicy(ctx, zd, kdb, "other")
 			return err
 		}},
 		{"zone policy-reset", "policy-reset", func(t *testing.T, kdb *KeyDB, zd *ZoneData) error {
-			_, err := resetZonePolicy(ctx, zd, kdb, true)
+			_, err := ResetZonePolicy(ctx, zd, kdb, true)
 			return err
 		}},
 	}
@@ -421,7 +421,7 @@ func TestKeyWritersAreOwnershipChecked(t *testing.T) {
 		"RolloverAutomatedTick":                   "skips an owned zone",
 		"SpawnKskAlgRollover":                     "refuses an owned zone (alg-rollover)",
 		"ZoneData.EnsureActiveDnssecKeys":         "returns an owned zone's active set untouched",
-		"ZoneData.reconcileActiveKeyAlgorithms":   "reached from EnsureActiveDnssecKeys only",
+		"ZoneData.ReconcileActiveKeyAlgorithms":   "reached from EnsureActiveDnssecKeys only",
 		"advanceCreatedKeysInRangeTx":             "reached from the tick's confirm only",
 		"capStandbyZsksByCount":                   "reached from maintainStandbyKeys, which skips an owned zone",
 		"freezeNonActiveSEPKeysTx":                "reached from SpawnKskAlgRollover only",

@@ -325,7 +325,7 @@ zsk-alg.example.	3600	IN	NS	ns.zsk-alg.example.
 
 	// ZSK-only flip: keep KSK (algA), drop+regen ZSK (→ algC). The force op only
 	// mutates keys now; the strip happens after via stripStaleRRSIGsForKeySet
-	// (mirroring resetZonePolicy: strip post-commit, before the re-sign).
+	// (mirroring ResetZonePolicy: strip post-commit, before the re-sign).
 	surviving, err := kdb.forceZoneKeysToPolicyRoles(zd, splitPol(algA, algC), false, true)
 	if err != nil {
 		t.Fatalf("forceZoneKeysToPolicyRoles: %v", err)

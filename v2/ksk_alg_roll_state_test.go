@@ -121,7 +121,7 @@ func TestKskAlgRollStateRoundTrip(t *testing.T) {
 }
 
 // An existing database created before the columns existed gains them on
-// upgrade via dbMigrateSchema, and reads as "not rolling".
+// upgrade via DBMigrateSchema, and reads as "not rolling".
 func TestKskAlgRollStateMigration(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	if _, err := kdb.DB.Exec(`DROP TABLE RolloverZoneState`); err != nil {
@@ -144,7 +144,7 @@ func TestKskAlgRollStateMigration(t *testing.T) {
 		t.Fatalf("insert: %v", err)
 	}
 
-	dbMigrateSchema(kdb.DB)
+	DBMigrateSchema(kdb.DB)
 
 	row, err := LoadRolloverZoneRow(kdb, ktStateZone)
 	if err != nil {

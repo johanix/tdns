@@ -38,13 +38,13 @@ func seedKey(t *testing.T, kdb *KeyDB, zone, state string, flags uint16, pubkey 
 		Zone: zone, State: state, Keyid: keyid, Flags: flags,
 		Algorithm: dns.AlgorithmToString[dns.ED25519], Creator: "test", KeyRR: key.String(),
 	}
-	if f, known := keyFlagsForState(state); known {
-		if _, loaded := dsModelForKeyWrite(zone); !loaded {
+	if f, known := KeyFlagsForState(state); known {
+		if _, loaded := DSModelForKeyWrite(zone); !loaded {
 			// The zone is not loaded with a policy, so the writer cannot
 			// resolve ds from its DS model; the test writes it the way a zone
 			// without automated rollover gets it (design §3.4). A loaded zone
 			// gets ds from the writer, per its model.
-			f.DS = dsFlagFor(DSModelNone, state, flags&dns.SEP != 0)
+			f.DS = DSFlagFor(DSModelNone, state, flags&dns.SEP != 0)
 		}
 		row.RowFlags = &f
 	} else {

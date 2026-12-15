@@ -16,14 +16,14 @@ import (
 // "database is locked", where newTestKeyDB's waits out the busy timeout first.
 func impatientTestKeyDB(t *testing.T) *KeyDB {
 	t.Helper()
-	wait := fmt.Sprintf("_busy_timeout=%d", keystoreBusyTimeoutMs)
-	dsn := keystoreDSN("/tdns-keystore-impatient-"+t.Name()) + "&vfs=memdb"
+	wait := fmt.Sprintf("_busy_timeout=%d", KeystoreBusyTimeoutMs)
+	dsn := KeystoreDSN("/tdns-keystore-impatient-"+t.Name()) + "&vfs=memdb"
 	if !strings.Contains(dsn, wait) {
 		t.Fatalf("the keystore DSN %q sets no %s", dsn, wait)
 	}
-	kdb, err := newKeyDBInMemoryDSN(strings.Replace(dsn, wait, "_busy_timeout=0", 1))
+	kdb, err := NewKeyDBInMemoryDSN(strings.Replace(dsn, wait, "_busy_timeout=0", 1))
 	if err != nil {
-		t.Fatalf("newKeyDBInMemoryDSN: %v", err)
+		t.Fatalf("NewKeyDBInMemoryDSN: %v", err)
 	}
 	t.Cleanup(func() { kdb.Close() })
 	return kdb

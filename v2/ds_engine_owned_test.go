@@ -36,7 +36,7 @@ func TestOwnedZoneCDSIsRestoredAfterATransfer(t *testing.T) {
 		return nil
 	}
 	if got, want := cdsTuplesOf(collected()), cdsTuplesOf(cdsFor("example.", pubA)); !CdsTupleSetsEqual(got, want) {
-		t.Errorf("the collector's CDS keyids %v, want the owner's DS set %v", tupleKeyids(got), tupleKeyids(want))
+		t.Errorf("the collector's CDS keyids %v, want the owner's DS set %v", TupleKeyids(got), TupleKeyids(want))
 	}
 	owner.intent["example."] = DSIntent{Known: false}
 	if got := collected(); len(got) != 0 {
@@ -66,7 +66,7 @@ func TestOwnedZoneCDSFollowsTheOwnersDSSet(t *testing.T) {
 
 	r.kdb.followKeysWithCDS(context.Background(), r.zd)
 	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubA)); !CdsTupleSetsEqual(got, want) {
-		t.Errorf("on the signer, served CDS keyids %v, want the owner's %v", tupleKeyids(got), tupleKeyids(want))
+		t.Errorf("on the signer, served CDS keyids %v, want the owner's %v", TupleKeyids(got), TupleKeyids(want))
 	}
 	if res := r.kdb.ensureCDS(context.Background(), r.zd); res.err != nil || !CdsTupleSetsEqual(cdsTuplesOf(res.cds), cdsTuplesOf(cdsFor("example.", pubA))) {
 		t.Errorf("ensureCDS on the signer: err=%v cds %v, want the owner's set", res.err, cdsKeyids(res.cds))
@@ -78,7 +78,7 @@ func TestOwnedZoneCDSFollowsTheOwnersDSSet(t *testing.T) {
 	before := len(r.log.events)
 	r.kdb.followKeysWithCDS(context.Background(), r.zd)
 	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubB)); !CdsTupleSetsEqual(got, want) {
-		t.Errorf("on the agent, served CDS keyids %v changed, want %v left alone (T5.6)", tupleKeyids(got), tupleKeyids(want))
+		t.Errorf("on the agent, served CDS keyids %v changed, want %v left alone (T5.6)", TupleKeyids(got), TupleKeyids(want))
 	}
 	if res := r.kdb.ensureCDS(context.Background(), r.zd); res.err != nil || !CdsTupleSetsEqual(cdsTuplesOf(res.cds), cdsTuplesOf(cdsFor("example.", pubB))) {
 		t.Errorf("ensureCDS on the agent: err=%v cds %v, want the served CDS", res.err, cdsKeyids(res.cds))
@@ -98,7 +98,7 @@ func TestOwnedZoneDSChangesReachTheEngine(t *testing.T) {
 	owner := &testOwner{owns: map[string]bool{"example.": true}, intent: map[string]DSIntent{"example.": {Set: dsFor("example.", pubA), Known: true}}}
 	installOwner(t, owner)
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Fatalf("CDS served before anything happened: %v", tupleKeyids(got))
+		t.Fatalf("CDS served before anything happened: %v", TupleKeyids(got))
 	}
 	r.kdb.KeysChanged(r.zd)
 	waitFor := func(step string, want []string) {
@@ -107,7 +107,7 @@ func TestOwnedZoneDSChangesReachTheEngine(t *testing.T) {
 		deadline := time.Now().Add(2 * time.Second)
 		for !CdsTupleSetsEqual(servedCDS(t, r.zd), wantSet) {
 			if time.Now().After(deadline) {
-				t.Fatalf("%s: served CDS keyids %v two seconds later, want %v", step, tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(wantSet))
+				t.Fatalf("%s: served CDS keyids %v two seconds later, want %v", step, TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(wantSet))
 			}
 			time.Sleep(5 * time.Millisecond)
 		}

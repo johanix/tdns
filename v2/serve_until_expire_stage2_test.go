@@ -192,7 +192,7 @@ func TestSetZoneFileStateDoesNotClobberTheStamp(t *testing.T) {
 }
 
 // TestZoneRefreshStateSurvivesReopen covers the migration claim in §4: a new
-// table needs no dbMigrateSchema entry, because dbSetupTables runs
+// table needs no DBMigrateSchema entry, because dbSetupTables runs
 // CREATE TABLE IF NOT EXISTS over DefaultTables at every open. Dropping the
 // table and reopening stands in for a database written by an older tdns.
 func TestZoneRefreshStateSurvivesReopen(t *testing.T) {

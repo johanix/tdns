@@ -381,7 +381,7 @@ func keepBindingOrQuarantineForBadIntent(zd *ZoneData, intentName, keepMsg, quar
 	zd.mu.Unlock()
 }
 
-// syncZoneDnssecPolicyFromConfig is the refresh-engine policy path (plan §6.2):
+// SyncZoneDnssecPolicyFromConfig is the refresh-engine policy path (plan §6.2):
 // resolve applied vs intent → Branch 0 backfill/first-apply → classify →
 // cheap rebind / skip-in-flight / transactional apply / refuse. Config source
 // only — never writes a CLI override.
@@ -393,9 +393,9 @@ func keepBindingOrQuarantineForBadIntent(zd *ZoneData, intentName, keepMsg, quar
 // §5.6: when appliedOK but appliedPol is nil (YAML deleted the applied name):
 // keep an existing in-memory binding + DnssecPolicyWarning; on first-bind with
 // no binding yet, proceed toward intent when resolvable, else quarantine.
-func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyDB, conf *Config, configPolicyName string) error {
+func SyncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyDB, conf *Config, configPolicyName string) error {
 	if zd == nil || kdb == nil {
-		return fmt.Errorf("syncZoneDnssecPolicyFromConfig: nil zone or keydb")
+		return fmt.Errorf("SyncZoneDnssecPolicyFromConfig: nil zone or keydb")
 	}
 	if !zd.SignsHere() {
 		return nil

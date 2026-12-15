@@ -11,14 +11,14 @@
  * invisible to it: applied and intent both resolve to the *new* FOO, classify
  * returns None, and the zone is silently rebound WITHOUT a re-sign or key roll.
  * The mismatch only surfaces later, at the next sign, where
- * reconcileActiveKeyAlgorithms (sign.go) REFUSES (no automatic KSK/ZSK-algorithm
+ * ReconcileActiveKeyAlgorithms (sign.go) REFUSES (no automatic KSK/ZSK-algorithm
  * rollover exists) — the zone keeps serving its now-frozen signatures until they
  * expire, then goes BOGUS. This is the Finding-A blind spot.
  *
  * This guardrail closes it at the reload HANDLER: before any live config is
  * mutated it dry-parses the incoming DNSSEC policies into a throwaway Config and
  * correlates them against the running signed zones' ACTIVE keys — the same
- * comparison reconcileActiveKeyAlgorithms makes, run as a read-only dry-run. When
+ * comparison ReconcileActiveKeyAlgorithms makes, run as a read-only dry-run. When
  * a would-strand algorithm change is found it refuses the WHOLE reload atomically
  * (nothing is mutated) unless the operator passes confirm=true. Governing axiom:
  * "YAML is truth; converge, not refuse — behind an explicit confirm gate." The
@@ -45,7 +45,7 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Pure dry-run of reconcileActiveKeyAlgorithms
+// Pure dry-run of ReconcileActiveKeyAlgorithms
 // ---------------------------------------------------------------------------
 
 // policyRoleAlgs is the algorithm set a DNSSEC policy requires, by role. Codepoints
@@ -74,7 +74,7 @@ type policyAlgMiss struct {
 	have    []uint8
 }
 
-// policyAlgStrandsActiveKeys is the pure dry-run of reconcileActiveKeyAlgorithms
+// policyAlgStrandsActiveKeys is the pure dry-run of ReconcileActiveKeyAlgorithms
 // (sign.go): it reports the roles whose NEW policy algorithm the zone's current
 // ACTIVE keys cannot provide, i.e. the roles a reload would strand (the signer
 // then refuses to re-sign and the zone eventually goes bogus).

@@ -666,7 +666,7 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 		} else {
 			if txSuccess && needsRepublish {
 				// External tx (APIkeystore): caller must republish after Commit (R1).
-				lgSigner.Debug("DnssecKeyMgmt: external tx; APIkeystore must republishSigningKeysForZone post-commit",
+				lgSigner.Debug("DnssecKeyMgmt: external tx; APIkeystore must RepublishSigningKeysForZone post-commit",
 					"zone", kp.Zone)
 			}
 			// External tx: the caller finishes the strip after its commit and
@@ -923,7 +923,7 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 				resp.ErrorMsg = fmt.Sprintf("invalid dnssec state %q", kp.State)
 				return &resp, fmt.Errorf("invalid dnssec state %q", kp.State)
 			}
-			stateFlags, _ = keyFlagsForState(kp.State)
+			stateFlags, _ = KeyFlagsForState(kp.State)
 		}
 		if _, err := setKeyRowTx(tx, kp.Keyname, kp.Keyid, kp.State, stateFlags, ""); err != nil {
 			if errors.Is(err, errKeyRowNotFound) {
@@ -1016,7 +1016,7 @@ SELECT zonename, state, keyid, flags, algorithm, privatekey, keyrr FROM DnssecKe
 		targetState := DnskeyStateRemoved
 
 		// On the existing tx (UpdateDnssecKeyState would Begin a second one).
-		removedFlags, _ := keyFlagsForState(targetState)
+		removedFlags, _ := KeyFlagsForState(targetState)
 		if _, err := setKeyRowTx(tx, kp.Zone, kp.Keyid, targetState, removedFlags, ""); err != nil {
 			lgSigner.Error("failed to transition DNSKEY for delete", "err", err)
 			return &resp, err
@@ -1597,7 +1597,7 @@ func (kdb *KeyDB) GetDnssecKeys(zonename, state string) (*DnssecKeys, error) {
 }
 
 func (kdb *KeyDB) PromoteDnssecKey(zonename string, keyid uint16, oldstate, newstate string) (err error) {
-	f, ok := keyFlagsForState(newstate)
+	f, ok := KeyFlagsForState(newstate)
 	if !ok {
 		return fmt.Errorf("key state %q has no flags in the flag table", newstate)
 	}
@@ -1865,7 +1865,7 @@ func UpdateDnssecKeyState(kdb *KeyDB, zonename string, keyid uint16, newstate st
 // RepublishSigningKeysForZone after their Commit (R1). Callers today:
 // DnssecKeyMgmt (policy-cleanup; R2 defer), AtomicRollover, KSK observe-advance.
 func UpdateDnssecKeyStateTx(tx *Tx, kdb *KeyDB, zonename string, keyid uint16, newstate string) error {
-	f, ok := keyFlagsForState(newstate)
+	f, ok := KeyFlagsForState(newstate)
 	if !ok {
 		return fmt.Errorf("key state %q has no flags in the flag table (zone %s, keyid %d); register it with RegisterKeyStateFlags", newstate, zonename, keyid)
 	}
@@ -1972,7 +1972,7 @@ func (kdb *KeyDB) RolloverKey(zonename string, keytype string, tx *Tx) (uint16, 
 	}
 
 	// standby → active
-	activeFlags, _ := keyFlagsForState(DnskeyStateActive)
+	activeFlags, _ := KeyFlagsForState(DnskeyStateActive)
 	if _, txErr = setKeyRowTx(tx, zonename, standbyKey.KeyTag, DnskeyStateActive, activeFlags, DnskeyStateStandby); txErr != nil {
 		return 0, 0, fmt.Errorf("standby→active transition failed: %w", txErr)
 	}
@@ -1987,7 +1987,7 @@ func (kdb *KeyDB) RolloverKey(zonename string, keytype string, tx *Tx) (uint16, 
 	}
 
 	// active → retired (setKeyRowTx stamps retired_at)
-	retiredFlags, _ := keyFlagsForState(DnskeyStateRetired)
+	retiredFlags, _ := KeyFlagsForState(DnskeyStateRetired)
 	if _, txErr = setKeyRowTx(tx, zonename, activeKey.KeyTag, DnskeyStateRetired, retiredFlags, DnskeyStateActive); txErr != nil {
 		return 0, 0, fmt.Errorf("active→retired transition failed: %w", txErr)
 	}

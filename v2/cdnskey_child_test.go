@@ -153,7 +153,7 @@ func TestEveryCdsWriterPublishesTheMatchingCdnskey(t *testing.T) {
 
 		CleanupCdsAfterConfirm(ctx, r.zd, r.kdb)
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("the cleanup left CDS keyids %v", tupleKeyids(got))
+			t.Errorf("the cleanup left CDS keyids %v", TupleKeyids(got))
 		}
 		assertNoCdnskey(t, r.zd)
 	})
@@ -216,7 +216,7 @@ func TestWithdrawingTheCdsWithdrawsTheCdnskey(t *testing.T) {
 			t.Fatalf("UnpublishCDSAndWait: %v", err)
 		}
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("CDS keyids %v left", tupleKeyids(got))
+			t.Errorf("CDS keyids %v left", TupleKeyids(got))
 		}
 		assertNoCdnskey(t, r.zd)
 	})
@@ -230,7 +230,7 @@ func TestWithdrawingTheCdsWithdrawsTheCdnskey(t *testing.T) {
 		}
 		r.kdb.followKeysWithCDS(ctx, r.zd)
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("CDS keyids %v left", tupleKeyids(got))
+			t.Errorf("CDS keyids %v left", TupleKeyids(got))
 		}
 		assertNoCdnskey(t, r.zd)
 	})
@@ -373,7 +373,7 @@ func TestACdsNamingAKeyWithNoRowIsPublishedAlone(t *testing.T) {
 	r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubA, pubB)); !CdsTupleSetsEqual(got, want) {
-		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(got), tupleKeyids(want))
+		t.Errorf("served CDS keyids %v, want %v", TupleKeyids(got), TupleKeyids(want))
 	}
 	assertNoCdnskey(t, r.zd)
 	missing := testKSK("example.", pubB).KeyTag()

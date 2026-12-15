@@ -100,7 +100,7 @@ func TestT1RelaxedReconcileDoesNotRetireActiveZSK(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetDnssecKeys: %v", err)
 	}
-	changed, err := zd.reconcileActiveKeyAlgorithms(kdb, dak)
+	changed, err := zd.ReconcileActiveKeyAlgorithms(kdb, dak)
 	if err != nil {
 		t.Fatalf("relaxed reconcile must not error: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestT9RelaxedReconcileIdempotentMidRoll(t *testing.T) {
 
 	for i := 0; i < 3; i++ {
 		dak, _ := kdb.GetDnssecKeys(algZone, DnskeyStateActive)
-		if changed, err := zd.reconcileActiveKeyAlgorithms(kdb, dak); err != nil || changed {
+		if changed, err := zd.ReconcileActiveKeyAlgorithms(kdb, dak); err != nil || changed {
 			t.Fatalf("reload %d: changed=%v err=%v (want no-op)", i, changed, err)
 		}
 	}
@@ -427,7 +427,7 @@ func TestT2StrictModeZskAlgChangeRefused(t *testing.T) {
 	withPolicies(t, map[string]DnssecPolicy{
 		"target": {Mode: DnssecPolicyModeKSKZSK, KSKAlgorithm: dns.ED25519, ZSKAlgorithm: dns.RSASHA256},
 	})
-	_, err := changeZonePolicy(context.Background(), zd, kdb, "target")
+	_, err := ChangeZonePolicy(context.Background(), zd, kdb, "target")
 	if err == nil {
 		t.Fatal("strict-mode ZSK alg change must be refused")
 	}
@@ -447,7 +447,7 @@ func TestT2bKskAndCskAlgChangeRefused(t *testing.T) {
 	withPolicies(t, map[string]DnssecPolicy{
 		"kskroll": {Mode: DnssecPolicyModeKSKZSK, KSKAlgorithm: dns.RSASHA256, ZSKAlgorithm: dns.RSASHA256},
 	})
-	if _, err := changeZonePolicy(context.Background(), zd, kdb, "kskroll"); err == nil {
+	if _, err := ChangeZonePolicy(context.Background(), zd, kdb, "kskroll"); err == nil {
 		t.Fatal("KSK-only alg change must be refused")
 	}
 	if _, ok, _ := GetZonePolicyOverride(kdb, algZone); ok {
@@ -459,7 +459,7 @@ func TestT2bKskAndCskAlgChangeRefused(t *testing.T) {
 	withPolicies(t, map[string]DnssecPolicy{
 		"csk": {Mode: DnssecPolicyModeCSK, Algorithm: dns.RSASHA256, KSKAlgorithm: dns.RSASHA256, ZSKAlgorithm: dns.RSASHA256},
 	})
-	if _, err := changeZonePolicy(context.Background(), zdCsk, kdb, "csk"); err == nil {
+	if _, err := ChangeZonePolicy(context.Background(), zdCsk, kdb, "csk"); err == nil {
 		t.Fatal("CSK alg change must be refused")
 	}
 }
@@ -472,7 +472,7 @@ func TestT2cBothRoleChangeRejected(t *testing.T) {
 	withPolicies(t, map[string]DnssecPolicy{
 		"both": {Mode: DnssecPolicyModeKSKZSK, KSKAlgorithm: dns.RSASHA256, ZSKAlgorithm: dns.RSASHA256},
 	})
-	_, err := changeZonePolicy(context.Background(), zd, kdb, "both")
+	_, err := ChangeZonePolicy(context.Background(), zd, kdb, "both")
 	if err == nil {
 		t.Fatal("both-role alg change must be rejected")
 	}
@@ -499,7 +499,7 @@ func TestT2dReentrancyRefused(t *testing.T) {
 		withPolicies(t, map[string]DnssecPolicy{
 			"target": {Mode: DnssecPolicyModeKSKZSK, KSKAlgorithm: dns.ED25519, ZSKAlgorithm: dns.RSASHA256},
 		})
-		if _, err := changeZonePolicy(context.Background(), zd, kdb, "target"); err == nil {
+		if _, err := ChangeZonePolicy(context.Background(), zd, kdb, "target"); err == nil {
 			t.Fatal("re-entrant change-policy (pre-promotion) must be refused")
 		}
 	})
@@ -518,7 +518,7 @@ func TestT2dReentrancyRefused(t *testing.T) {
 		withPolicies(t, map[string]DnssecPolicy{
 			"target": {Mode: DnssecPolicyModeKSKZSK, KSKAlgorithm: dns.ED25519, ZSKAlgorithm: dns.RSASHA256},
 		})
-		if _, err := changeZonePolicy(context.Background(), zd, kdb, "target"); err == nil {
+		if _, err := ChangeZonePolicy(context.Background(), zd, kdb, "target"); err == nil {
 			t.Fatal("re-entrant change-policy (drain window) must be refused")
 		}
 	})
@@ -578,7 +578,7 @@ func TestReentrancyFreshZoneNotInFlight(t *testing.T) {
 	}
 }
 
-// Regression (end-to-end): changeZonePolicy on a fresh same-alg zone must get
+// Regression (end-to-end): ChangeZonePolicy on a fresh same-alg zone must get
 // PAST the re-entrancy guard (it may fail later in SignZone for lack of real
 // zone data, but it must NOT be refused as "already in progress").
 func TestChangePolicyFreshZonePassesReentrancyGuard(t *testing.T) {
@@ -592,7 +592,7 @@ func TestChangePolicyFreshZonePassesReentrancyGuard(t *testing.T) {
 	withPolicies(t, map[string]DnssecPolicy{
 		"mayoish": {Mode: DnssecPolicyModeKSKZSK, KSKAlgorithm: dns.ED25519, ZSKAlgorithm: dns.RSASHA256},
 	})
-	_, err := changeZonePolicy(context.Background(), zd, kdb, "mayoish")
+	_, err := ChangeZonePolicy(context.Background(), zd, kdb, "mayoish")
 	// It will likely error in SignZone (no real zone data), but NOT with the
 	// re-entrancy refusal.
 	if err != nil && strings.Contains(err.Error(), "already in progress") {
@@ -667,7 +667,7 @@ func TestT8NoMaintainedDoubleSignature(t *testing.T) {
 	oldRetired := genZSK(t, kdb, DnskeyStateRetired, dns.ED25519)
 
 	dak, _ := kdb.GetDnssecKeys(algZone, DnskeyStateActive)
-	if changed, err := zd.reconcileActiveKeyAlgorithms(kdb, dak); err != nil || changed {
+	if changed, err := zd.ReconcileActiveKeyAlgorithms(kdb, dak); err != nil || changed {
 		t.Fatalf("reconcile changed=%v err=%v (want no-op; new-alg active matches policy)", changed, err)
 	}
 	// The old-alg key is still retired (not promoted back to active).

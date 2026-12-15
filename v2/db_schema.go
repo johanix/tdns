@@ -124,7 +124,7 @@ UNIQUE (keyname)
 	// OutgoingSerials persists the outgoing SOA serial per zone.
 	// Prevents serial regression on restart (which causes signers to ignore NOTIFYs).
 	// content_digest (#1006) is the digest of the content published at serial,
-	// NULL when not known; dbMigrateSchema adds it to an existing database.
+	// NULL when not known; DBMigrateSchema adds it to an existing database.
 	"OutgoingSerials": `CREATE TABLE IF NOT EXISTS 'OutgoingSerials' (
 		zone           TEXT NOT NULL PRIMARY KEY,
 		serial         INTEGER NOT NULL,
@@ -225,7 +225,7 @@ UNIQUE (keyname)
 	// record (P0-2 / Plan B): the policy the zone was last successfully SIGNED
 	// under, so intent vs reality is always comparable on reload and restart.
 	// applied_source is 'config' | 'command'. These three columns are added by
-	// dbMigrateSchema (ALTER TABLE), not this CREATE, so an existing database
+	// DBMigrateSchema (ALTER TABLE), not this CREATE, so an existing database
 	// gains them on upgrade; they are nullable and filled by the CLI-row data
 	// migration (dbMigrateData) and the refresh-engine runtime backfill. A row
 	// may therefore have applied_* set with an empty `policy` (config-only
@@ -316,7 +316,7 @@ UNIQUE (keyname)
 	// budget across a restart; see zone_refresh_state.go for why this is not
 	// a column on ZoneFileState.
 	//
-	// A new table needs no dbMigrateSchema entry -- dbSetupTables runs
+	// A new table needs no DBMigrateSchema entry -- dbSetupTables runs
 	// CREATE TABLE IF NOT EXISTS over this map at every startup, so an
 	// existing database picks it up on the first run of the new binary.
 	"ZoneRefreshState": `CREATE TABLE IF NOT EXISTS 'ZoneRefreshState' (
@@ -372,7 +372,7 @@ UNIQUE (keyname)
 
 	// Certificate credentials for the DSYNC API scheme. A separate table
 	// rather than added columns on DsyncApiCredential -- not because columns
-	// cannot be added (dbMigrateSchema does exactly that, see the
+	// cannot be added (DBMigrateSchema does exactly that, see the
 	// ZonePolicyOverride note above), but because that table's constraints are
 	// what make it correct for a BEARER credential: keyhash NOT NULL and
 	// UNIQUE (parentzone, username). A certificate credential has neither a key

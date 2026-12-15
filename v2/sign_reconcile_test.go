@@ -146,7 +146,7 @@ func TestReconcileActiveZSKWrongAlgStrictRefuses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetDnssecKeys: %v", err)
 	}
-	retired, err := zd.reconcileActiveKeyAlgorithms(kdb, dak)
+	retired, err := zd.ReconcileActiveKeyAlgorithms(kdb, dak)
 	if err == nil {
 		t.Fatal("strict-mode ZSK alg mismatch should be refused with an error")
 	}
@@ -202,7 +202,7 @@ func TestReconcileActiveKSKWrongAlgRefuses(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetDnssecKeys: %v", err)
 			}
-			removed, err := zd.reconcileActiveKeyAlgorithms(kdb, dak)
+			removed, err := zd.ReconcileActiveKeyAlgorithms(kdb, dak)
 			if err == nil {
 				t.Fatal("KSK alg mismatch must be refused with an error (both modes)")
 			}
@@ -249,7 +249,7 @@ func TestReconcileActiveKeysSameAlgNoop(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetDnssecKeys: %v", err)
 			}
-			changed, err := zd.reconcileActiveKeyAlgorithms(kdb, dak)
+			changed, err := zd.ReconcileActiveKeyAlgorithms(kdb, dak)
 			if err != nil {
 				t.Fatalf("reconcile: %v", err)
 			}
@@ -304,7 +304,7 @@ func TestReconcileRemovesNonActiveWrongAlgKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetDnssecKeys: %v", err)
 	}
-	if _, err := zd.reconcileActiveKeyAlgorithms(kdb, dak); err != nil {
+	if _, err := zd.ReconcileActiveKeyAlgorithms(kdb, dak); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 

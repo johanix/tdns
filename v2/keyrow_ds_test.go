@@ -37,16 +37,16 @@ var tdnsKeyStates = []string{DnskeyStateCreated, DnskeyStateDsPublished, DnskeyS
 func TestDsTableFollowsTheDesign(t *testing.T) {
 	for model, states := range wantDs {
 		for state, want := range states {
-			got := dsFlagFor(model, state, true)
+			got := DSFlagFor(model, state, true)
 			if !got.Valid || got.Bool != want {
 				t.Errorf("%s KSK %s: ds=%v (valid=%v), want %v", model, state, got.Bool, got.Valid, want)
 			}
-			if z := dsFlagFor(model, state, false); !z.Valid || z.Bool {
+			if z := DSFlagFor(model, state, false); !z.Valid || z.Bool {
 				t.Errorf("%s ZSK %s: ds=%v (valid=%v), want 0", model, state, z.Bool, z.Valid)
 			}
 		}
 		for _, mp := range []string{ownerStateMpdist, ownerStateForeign, ownerStateMpremove} {
-			if v := dsFlagFor(model, mp, true); v.Valid {
+			if v := DSFlagFor(model, mp, true); v.Valid {
 				t.Errorf("%s %s: tdns wrote ds=%v; the owner's states must stay unknown", model, mp, v.Bool)
 			}
 		}
@@ -224,7 +224,7 @@ func TestFixturesGetDsFromTheOneTimePass(t *testing.T) {
 				}
 				return
 			}
-			model := dsModelForZone(zd)
+			model := DSModelForZone(zd)
 			var oldHead uint16
 			if st, _ := LoadKskAlgRollState(kdb, fx.zone); st != nil {
 				oldHead = st.OldHeadKeyID
@@ -280,7 +280,7 @@ func TestUnsetDsMeansUnknown(t *testing.T) {
 	before := servedCDS(t, zd)
 	kdb.followKeysWithCDS(context.Background(), zd)
 	if after := servedCDS(t, zd); !CdsTupleSetsEqual(before, after) {
-		t.Errorf("the DS engine changed a CDS while a ds was unset: %v -> %v", tupleKeyids(before), tupleKeyids(after))
+		t.Errorf("the DS engine changed a CDS while a ds was unset: %v -> %v", TupleKeyids(before), TupleKeyids(after))
 	}
 	// And a ds of 0 on every SEP row is a known, empty answer: withdraw.
 	if _, err := kdb.DB.Exec(`UPDATE DnssecKeyStore SET ds=0 WHERE zonename=? AND keyid IN (?, ?)`, zd.ZoneName, ksk, standby); err != nil {

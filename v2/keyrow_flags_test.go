@@ -25,7 +25,7 @@ var wantKeyFlags = map[string]struct{ pub, sign bool }{
 
 func TestKeyFlagsTableFollowsTheDesign(t *testing.T) {
 	for state, want := range wantKeyFlags {
-		f, ok := keyFlagsForState(state)
+		f, ok := KeyFlagsForState(state)
 		if !ok {
 			t.Errorf("state %q: not in the flag table", state)
 			continue
@@ -37,7 +37,7 @@ func TestKeyFlagsTableFollowsTheDesign(t *testing.T) {
 			t.Errorf("state %q: ds is set (%v); S1a leaves it unset", state, f.DS.Bool)
 		}
 	}
-	if _, ok := keyFlagsForState("no-such-state"); ok {
+	if _, ok := KeyFlagsForState("no-such-state"); ok {
 		t.Error("an unknown state is in the flag table")
 	}
 }
@@ -81,7 +81,7 @@ func TestStateWriteSetsTheNewStatesFlags(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f, _ := keyFlagsForState(next)
+		f, _ := KeyFlagsForState(next)
 		if _, err := setKeyRowTx(tx, zone, keyid, next, f, ""); err != nil {
 			tx.Rollback()
 			t.Fatalf("to %s: %v", next, err)
@@ -107,7 +107,7 @@ func TestStateWriteRefusesAStaleExpectation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, _ := keyFlagsForState(DnskeyStateActive)
+	f, _ := KeyFlagsForState(DnskeyStateActive)
 	if _, err := setKeyRowTx(tx, zone, keyid, DnskeyStateActive, f, DnskeyStatePublished); err == nil {
 		t.Error("a write expecting the wrong old state succeeded")
 	}
@@ -135,7 +135,7 @@ func TestSameStateWriteKeepsAnExistingTimestamp(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f, _ := keyFlagsForState(state)
+		f, _ := KeyFlagsForState(state)
 		if _, err := setKeyRowTx(tx, zone, keyid, state, f, ""); err != nil {
 			tx.Rollback()
 			t.Fatalf("to %s: %v", state, err)

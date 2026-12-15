@@ -164,7 +164,7 @@ func cdsFor(zone string, pubkeys ...string) []dns.RR {
 	for _, pk := range pubkeys {
 		ds = append(ds, testKSK(zone, pk).ToDS(dns.SHA256))
 	}
-	return cdsFromDS(zone, ds)
+	return CdsFromDS(zone, ds)
 }
 
 func servedCDS(t *testing.T, zd *ZoneData) map[CdsTuple]struct{} {
@@ -229,7 +229,7 @@ func TestDSModelForZone(t *testing.T) {
 		{"double-signature", &ZoneData{DnssecPolicy: policy(RolloverMethodDoubleSignature)}, DSModelDoubleSignature},
 	}
 	for _, tc := range cases {
-		if got := dsModelForZone(tc.zd); got != tc.want {
+		if got := DSModelForZone(tc.zd); got != tc.want {
 			t.Errorf("%s: model = %s, want %s", tc.name, got, tc.want)
 		}
 	}
@@ -261,7 +261,7 @@ func TestNotifySchemePublishesTheCdsBeforeTheNotify(t *testing.T) {
 		t.Fatalf("events = %v; the parent must be told to read a CDS only once it is published", events)
 	}
 	if want := cdsTuplesOf(cdsFor("example.", pubA)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
-		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
+		t.Errorf("served CDS keyids %v, want %v", TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(want))
 	}
 }
 
@@ -307,7 +307,7 @@ func TestNotifySchemeSendsNothingItCannotBackWithACds(t *testing.T) {
 				t.Errorf("%d NOTIFY(s) went out from a candidate that could not back its NOTIFY(CDS)", n)
 			}
 			if got := servedCDS(t, r.zd); len(got) != 0 {
-				t.Errorf("a CDS was published (keyids %v)", tupleKeyids(got))
+				t.Errorf("a CDS was published (keyids %v)", TupleKeyids(got))
 			}
 		})
 	}
@@ -355,7 +355,7 @@ func TestNotifySchemeNotifiesForACdsSomeoneElsePublished(t *testing.T) {
 				}
 			}
 			if want := cdsTuplesOf(cdsFor("example.", pubB)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
-				t.Errorf("served CDS keyids %v, want the publisher's %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
+				t.Errorf("served CDS keyids %v, want the publisher's %v", TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(want))
 			}
 		})
 	}
@@ -382,7 +382,7 @@ func TestNotifySchemeLeavesTheDSToABusyRollover(t *testing.T) {
 		t.Errorf("%d NOTIFY(s) sent for a DS the rollover engine is pushing", n)
 	}
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Errorf("published a CDS (keyids %v) while the rollover engine owns the DS", tupleKeyids(got))
+		t.Errorf("published a CDS (keyids %v) while the rollover engine owns the DS", TupleKeyids(got))
 	}
 }
 
@@ -406,7 +406,7 @@ func TestEnsureCDSUnderMultiDSLeavesTheRolloverAbleToCleanUp(t *testing.T) {
 		}
 		// The multi-DS target includes the pre-published created key.
 		if want := cdsTuplesOf(cdsFor("example.", pubA, pubB)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
-			t.Fatalf("served CDS keyids %v, want %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
+			t.Fatalf("served CDS keyids %v, want %v", TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(want))
 		}
 		row, err := LoadRolloverZoneRow(r.kdb, "example.")
 		if err != nil || row == nil {
@@ -419,7 +419,7 @@ func TestEnsureCDSUnderMultiDSLeavesTheRolloverAbleToCleanUp(t *testing.T) {
 
 		CleanupCdsAfterConfirm(ctx, r.zd, r.kdb)
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("the rollover's cleanup left the CDS in place (keyids %v)", tupleKeyids(got))
+			t.Errorf("the rollover's cleanup left the CDS in place (keyids %v)", TupleKeyids(got))
 		}
 		row, err = LoadRolloverZoneRow(r.kdb, "example.")
 		if err != nil || row == nil {
@@ -440,7 +440,7 @@ func TestEnsureCDSUnderMultiDSLeavesTheRolloverAbleToCleanUp(t *testing.T) {
 			t.Fatalf("err = %v, want a refusal naming the missing rollover index", res.err)
 		}
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("a CDS nothing could remove was published (keyids %v)", tupleKeyids(got))
+			t.Errorf("a CDS nothing could remove was published (keyids %v)", TupleKeyids(got))
 		}
 	})
 }
@@ -471,7 +471,7 @@ func TestRolloverCDSWhoseClaimCannotBeRecordedIsWithdrawn(t *testing.T) {
 		t.Fatalf("err = %v, want the failure to record the claim", res.err)
 	}
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Errorf("a CDS without a claim was left published (keyids %v)", tupleKeyids(got))
+		t.Errorf("a CDS without a claim was left published (keyids %v)", TupleKeyids(got))
 	}
 }
 
@@ -491,7 +491,7 @@ func TestRolloverCDSIsNotPublishedWhenRolloverStateCannotBeRead(t *testing.T) {
 		t.Fatalf("err = %v, want a refusal naming the unreadable rollover state", res.err)
 	}
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Errorf("a CDS was published although the rollover state could not be read (keyids %v)", tupleKeyids(got))
+		t.Errorf("a CDS was published although the rollover state could not be read (keyids %v)", TupleKeyids(got))
 	}
 }
 
@@ -526,7 +526,7 @@ func TestRolloverCleanupKeepsItsClaimWhenItCannotCompare(t *testing.T) {
 		t.Error("the claim was cleared although the cleanup could not compare; nothing can remove the CDS now")
 	}
 	if got := servedCDS(t, r.zd); len(got) != 1 {
-		t.Errorf("served CDS keyids %v; a cleanup that could not compare must not withdraw it", tupleKeyids(got))
+		t.Errorf("served CDS keyids %v; a cleanup that could not compare must not withdraw it", TupleKeyids(got))
 	}
 }
 
@@ -557,7 +557,7 @@ func TestRolloverNotifyPushWaitsUntilTheCdsIsServed(t *testing.T) {
 		t.Fatalf("events = %v; NOTIFY(CDS) went out before the CDS was served", events)
 	}
 	if want := cdsTuplesOf(cdsFor("example.", pubA)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
-		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
+		t.Errorf("served CDS keyids %v, want %v", TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(want))
 	}
 	row, err := LoadRolloverZoneRow(r.kdb, "example.")
 	if err != nil || row == nil {
@@ -612,7 +612,7 @@ func TestAPublishedCdsFollowsTheKeys(t *testing.T) {
 
 			want := cdsTuplesOf(cdsFor("example.", tc.want...))
 			if got := servedCDS(t, r.zd); !CdsTupleSetsEqual(got, want) {
-				t.Errorf("served CDS keyids %v, want %v", tupleKeyids(got), tupleKeyids(want))
+				t.Errorf("served CDS keyids %v, want %v", TupleKeyids(got), TupleKeyids(want))
 			}
 		})
 	}
@@ -632,7 +632,7 @@ func TestKeyChangesReachTheEngine(t *testing.T) {
 	for !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
 		if time.Now().After(deadline) {
 			t.Fatalf("served CDS keyids %v two seconds after the key change, want %v",
-				tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
+				TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(want))
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -754,7 +754,7 @@ func TestTheEngineSkipsARequestItsRequesterAbandoned(t *testing.T) {
 		t.Fatalf("release: %v", res.err)
 	}
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Errorf("the abandoned request was served: CDS keyids %v published", tupleKeyids(got))
+		t.Errorf("the abandoned request was served: CDS keyids %v published", TupleKeyids(got))
 	}
 }
 

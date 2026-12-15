@@ -47,11 +47,11 @@ var tdnsOwnKeyStates = map[string]bool{
 	DnskeyStateRemoved: true,
 }
 
-// dsFlagFor is the ds column of a tdns zone's key by DS model, state and SEP
+// DSFlagFor is the ds column of a tdns zone's key by DS model, state and SEP
 // bit. Not Valid means tdns has no say: a state an owner stages. A
-// multi-provider zone never reaches it; dsModelForKeyWrite answers "not
+// multi-provider zone never reaches it; DSModelForKeyWrite answers "not
 // known" for one, and the pass over existing rows skips it.
-func dsFlagFor(model DSModel, state string, sep bool) sql.NullBool {
+func DSFlagFor(model DSModel, state string, sep bool) sql.NullBool {
 	if !tdnsOwnKeyStates[state] {
 		return sql.NullBool{}
 	}
@@ -69,10 +69,10 @@ func dsFlagFor(model DSModel, state string, sep bool) sql.NullBool {
 	return sql.NullBool{Bool: ds, Valid: true}
 }
 
-// dsModelForKeyWrite is the model a writer resolves ds with. Known for a
+// DSModelForKeyWrite is the model a writer resolves ds with. Known for a
 // loaded zone with a policy bound. Not known for a multi-provider zone: its
 // ds is its owner's to write (§3.5), so tdns's writers leave it unset.
-func dsModelForKeyWrite(zone string) (DSModel, bool) {
+func DSModelForKeyWrite(zone string) (DSModel, bool) {
 	zd, ok := Zones.Get(dns.Fqdn(zone))
 	if !ok || zd == nil {
 		return DSModelNone, false
@@ -83,7 +83,7 @@ func dsModelForKeyWrite(zone string) (DSModel, bool) {
 	if zd.DnssecPolicy == nil {
 		return DSModelNone, false
 	}
-	return dsModelForZone(zd), true
+	return DSModelForZone(zd), true
 }
 
 // algRollOldHeadTx is the old head of an in-flight KSK algorithm rollover,
@@ -104,16 +104,16 @@ func algRollOldHeadTx(tx *Tx, zone string) (uint16, error) {
 }
 
 // dsForKeyTx resolves ds for one row on the caller's transaction: the zone's
-// model and the key's SEP bit through dsFlagFor, and 0 for the old head of
+// model and the key's SEP bit through DSFlagFor, and 0 for the old head of
 // an in-flight algorithm rollover. Not Valid when tdns has no say, or when
 // the zone is not loaded with a policy yet; the one-time pass fills it then.
 // The two write functions call it for every row whose caller left ds open.
 func dsForKeyTx(tx *Tx, zone string, keyid uint16, state string, flags uint16) (sql.NullBool, error) {
-	model, known := dsModelForKeyWrite(zone)
+	model, known := DSModelForKeyWrite(zone)
 	if !known {
 		return sql.NullBool{}, nil
 	}
-	ds := dsFlagFor(model, state, flags&dns.SEP != 0)
+	ds := DSFlagFor(model, state, flags&dns.SEP != 0)
 	if !ds.Valid || !ds.Bool {
 		return ds, nil
 	}
@@ -136,7 +136,7 @@ func RefreshKeyRowFlagsTx(tx *Tx, zone string, keyid uint16) error {
 	if err := tx.QueryRow(`SELECT state FROM DnssecKeyStore WHERE zonename=? AND keyid=?`, zone, keyid).Scan(&state); err != nil {
 		return fmt.Errorf("read key %d of %s: %w", keyid, zone, err)
 	}
-	f, ok := keyFlagsForState(state)
+	f, ok := KeyFlagsForState(state)
 	if !ok {
 		return fmt.Errorf("key %d of %s is in state %q, which has no flags", keyid, zone, state)
 	}
@@ -165,7 +165,7 @@ func (kdb *KeyDB) fillDsForZone(zd *ZoneData, force bool) (DsFillReport, error) 
 	if zd.Option(OptMultiProvider) || zd.DnssecPolicy == nil {
 		return rep, nil
 	}
-	model := dsModelForZone(zd)
+	model := DSModelForZone(zd)
 	zone := dns.Fqdn(zd.ZoneName)
 	roll, err := currentKeyLifecycle().KSKRoll(kdb, zone)
 	if err != nil {
@@ -192,7 +192,7 @@ func (kdb *KeyDB) fillDsForZone(zd *ZoneData, force bool) (DsFillReport, error) 
 			return rep, err
 		}
 		sep := flags&int(dns.SEP) != 0
-		ds := dsFlagFor(model, state, sep)
+		ds := DSFlagFor(model, state, sep)
 		if ds.Valid && ds.Bool && uint16(keyid) == oldHead {
 			ds.Bool = false
 		}
@@ -273,9 +273,9 @@ func reconcileDsAfterBind(kdb *KeyDB, zd *ZoneData, oldPol *DnssecPolicy) {
 	}
 	if changed {
 		lgSigner.Info("ds column: the DS model changed with the policy; rows re-resolved",
-			"zone", zd.ZoneName, "from", dsModelOfPolicy(oldPol).String(), "to", dsModelForZone(zd).String(), "changed", rep.Changed, "filled", rep.Filled)
+			"zone", zd.ZoneName, "from", dsModelOfPolicy(oldPol).String(), "to", DSModelForZone(zd).String(), "changed", rep.Changed, "filled", rep.Filled)
 	} else if rep.Filled > 0 {
-		lgSigner.Info("ds column: filled from the zone's DS model", "zone", zd.ZoneName, "rows", rep.Filled, "model", dsModelForZone(zd).String())
+		lgSigner.Info("ds column: filled from the zone's DS model", "zone", zd.ZoneName, "rows", rep.Filled, "model", DSModelForZone(zd).String())
 	}
 }
 

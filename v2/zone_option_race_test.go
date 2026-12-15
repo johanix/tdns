@@ -36,8 +36,8 @@ import (
 // optionReaders are read paths that look at a zone's options holding no lock.
 // Only paths that read options and nothing else a writer here changes.
 var optionReaders = map[string]func(zd *ZoneData) bool{
-	"zoneOwned":           ZoneOwned,
-	"signsHere":           (*ZoneData).SignsHere,
+	"ZoneOwned":           ZoneOwned,
+	"SignsHere":           (*ZoneData).SignsHere,
 	"zoneUpdatesAdmitted": func(zd *ZoneData) bool { return zoneUpdatesAdmitted(zd, false) },
 	"modifiedDownstream":  (*ZoneData).modifiedDownstream,
 	"zoneManagesZonemd":   (*ZoneData).zoneManagesZonemd,
@@ -422,7 +422,7 @@ func TestSignsHereReadsBothSigningOptionsFromOneMap(t *testing.T) {
 		map[ZoneOption]bool{OptInlineSigning: true},
 		true, true, zd.SignsHere)
 	if torn != 0 {
-		t.Errorf("signsHere said the zone does not sign %d times in %d reads, while every map the zone had signs", torn, reads)
+		t.Errorf("SignsHere said the zone does not sign %d times in %d reads, while every map the zone had signs", torn, reads)
 	}
 }
 

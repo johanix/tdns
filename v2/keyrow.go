@@ -89,9 +89,9 @@ func RegisterKeyStateFlags(table map[string]KeyRowFlags) {
 	}
 }
 
-// keyFlagsForState is the flag table lookup: the owner's entry first, then
+// KeyFlagsForState is the flag table lookup: the owner's entry first, then
 // tdns's. ok is false for a state neither knows.
-func keyFlagsForState(state string) (KeyRowFlags, bool) {
+func KeyFlagsForState(state string) (KeyRowFlags, bool) {
 	ownerKeyStateFlagsMu.RLock()
 	f, ok := ownerKeyStateFlags[state]
 	ownerKeyStateFlagsMu.RUnlock()
@@ -236,7 +236,7 @@ func insertKeyRowTx(tx *Tx, row KeyRow) error {
 		f = *row.RowFlags
 	} else {
 		var ok bool
-		if f, ok = keyFlagsForState(row.State); !ok {
+		if f, ok = KeyFlagsForState(row.State); !ok {
 			return fmt.Errorf("insertKeyRowTx: no flags known for key state %q (zone %s, keyid %d); register the state with RegisterKeyStateFlags or pass the flags", row.State, row.Zone, row.Keyid)
 		}
 	}
@@ -287,7 +287,7 @@ func InsertKeyRowTx(tx *Tx, row KeyRow) error { return insertKeyRowTx(tx, row) }
 func keyFlagBackfillSql() string {
 	var pub, sign strings.Builder
 	for _, state := range knownKeyStates() {
-		f, _ := keyFlagsForState(state)
+		f, _ := KeyFlagsForState(state)
 		fmt.Fprintf(&pub, " WHEN '%s' THEN %d", state, boolInt(f.Pub))
 		fmt.Fprintf(&sign, " WHEN '%s' THEN %d", state, boolInt(f.Sign))
 	}
@@ -343,7 +343,7 @@ func keystoreZones(q rowsQuerier) ([]string, error) {
 // publisher would read nothing.
 func (kdb *KeyDB) checkKeyColumnsAtOpen() error {
 	for _, col := range []string{"pub", "sign", "ds"} {
-		if !dbColumnExists(kdb.DB, "DnssecKeyStore", col) {
+		if !DBColumnExists(kdb.DB, "DnssecKeyStore", col) {
 			return fmt.Errorf("keystore: DnssecKeyStore has no %q column; the schema migration failed", col)
 		}
 	}

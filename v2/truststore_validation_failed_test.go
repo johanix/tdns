@@ -131,7 +131,7 @@ func TestValidationFailedClearedByVerifyAndByReupload(t *testing.T) {
 	}
 }
 
-// An existing database gains the three columns through dbMigrateSchema.
+// An existing database gains the three columns through DBMigrateSchema.
 func TestSig0TrustStoreMigrationAddsValidationColumns(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "old.db")
 	db, err := sql.Open("sqlite3", f)
@@ -148,9 +148,9 @@ UNIQUE (zonename, keyid))`); err != nil {
 	if _, err := db.Exec(`INSERT INTO Sig0TrustStore (zonename, keyid, source, keyrr) VALUES ('old.example.', 1, 'file', 'x')`); err != nil {
 		t.Fatal(err)
 	}
-	dbMigrateSchema(db)
+	DBMigrateSchema(db)
 	for _, col := range []string{"validation_failed", "validation_error", "validation_failed_at"} {
-		if !dbColumnExists(db, "Sig0TrustStore", col) {
+		if !DBColumnExists(db, "Sig0TrustStore", col) {
 			t.Errorf("column %s missing after migration", col)
 		}
 	}

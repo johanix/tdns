@@ -231,7 +231,7 @@ func readySignedApexZone(t *testing.T, name string, sigAlg uint8) *ZoneData {
 
 // TestApplyZonePolicyTransactionalRevertOnSignFailure asserts the transactional
 // contract: when SignZone fails (here via an incompatible KSK algorithm change,
-// which reconcileActiveKeyAlgorithms refuses), the in-memory binding is reverted
+// which ReconcileActiveKeyAlgorithms refuses), the in-memory binding is reverted
 // to the prior policy and NOTHING is persisted (no applied record, no override).
 func TestApplyZonePolicyTransactionalRevertOnSignFailure(t *testing.T) {
 	kdb := newTestKeyDB(t)

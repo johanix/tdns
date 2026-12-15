@@ -140,7 +140,7 @@ func TestAProxysDelegationAnalysisComparesTheParentsDSWithTheCds(t *testing.T) {
 	ksk1 := mustRR(t, ddcngKSK1).(*dns.DNSKEY)
 	ksk2 := mustRR(t, ddcngKSK2).(*dns.DNSKEY)
 	stageApexRRset(t, zd, dns.TypeDNSKEY, []dns.RR{ksk1, ksk2}, nil)
-	stageCDS(t, zd, cdsFromDS(zd.ZoneName, []dns.RR{ksk2.ToDS(dns.SHA256)}))
+	stageCDS(t, zd, CdsFromDS(zd.ZoneName, []dns.RR{ksk2.ToDS(dns.SHA256)}))
 	fakeParent(t, zd, []string{ddcngNS1, ddcngNS2, ddcngNSOut, ddcngNS1A, ddcngNS1AAAA, ddcngNS2A,
 		ksk1.ToDS(dns.SHA256).String()})
 

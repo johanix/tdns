@@ -211,14 +211,14 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			}
 
 		case "change-policy":
-			resp.Msg, err = changeZonePolicy(r.Context(), zd, kdb, zp.Policy)
+			resp.Msg, err = ChangeZonePolicy(r.Context(), zd, kdb, zp.Policy)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
 			}
 
 		case "policy-reset":
-			resp.Msg, err = resetZonePolicy(r.Context(), zd, kdb, zp.Force)
+			resp.Msg, err = ResetZonePolicy(r.Context(), zd, kdb, zp.Force)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
@@ -768,7 +768,7 @@ func setZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName str
 	return b.String(), nil
 }
 
-// changeZonePolicy binds a zone toward a new DNSSEC policy for a gradual,
+// ChangeZonePolicy binds a zone toward a new DNSSEC policy for a gradual,
 // relaxed-mode ZSK ALGORITHM rollover. Unlike set-policy (which refuses an
 // abrupt algorithm change: the reconcile backstop rejects the synchronous swap),
 // change-policy only sets the algorithm of FUTURE-generated keys: it writes the
@@ -791,7 +791,7 @@ func setZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName str
 //     does not block (firstDSPublicationWithoutParentDS).
 //   - KSK-only alg target / strict mode: deferred to the reconcile, which
 //     refuses (defensive backstop) — but we surface a clean error here too.
-func changeZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName string) (string, error) {
+func ChangeZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName string) (string, error) {
 	if ZoneOwned(zd) {
 		return "", OwnedRefusal(zd, "policy-change")
 	}
@@ -966,7 +966,7 @@ func kskAlgRollBindWarning(ctx context.Context, zd *ZoneData, pol *DnssecPolicy)
 	return ""
 }
 
-// resetZonePolicy is the `zone dnssec policy-reset` escape hatch (test/lab). An
+// ResetZonePolicy is the `zone dnssec policy-reset` escape hatch (test/lab). An
 // abrupt policy switch that changes a zone's KSK/ZSK ALGORITHM has gradual,
 // safe paths — policy-change rolls a ZSK algorithm in relaxed completeness
 // mode and hands a KSK algorithm change to the auto-rollover engine — but
@@ -998,7 +998,7 @@ func boundPolicyMode(zd *ZoneData) string {
 	return zd.DnssecPolicy.Mode
 }
 
-func resetZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, confirm bool) (string, error) {
+func ResetZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, confirm bool) (string, error) {
 	if ZoneOwned(zd) {
 		return "", OwnedRefusal(zd, "policy-reset")
 	}

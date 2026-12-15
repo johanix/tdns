@@ -52,7 +52,7 @@ func TestNoCodeAsksForTheTwoSigningOptionsWithOneLookEach(t *testing.T) {
 				continue
 			}
 			if twoLooks.MatchString(text) {
-				t.Errorf("%s:%d asks for online-signing and inline-signing in two looks at the zone's options; use zd.signsHere() (or signsFrom on the map already read): %s",
+				t.Errorf("%s:%d asks for online-signing and inline-signing in two looks at the zone's options; use zd.SignsHere() (or signsFrom on the map already read): %s",
 					name, line, strings.TrimSpace(text))
 			}
 		}

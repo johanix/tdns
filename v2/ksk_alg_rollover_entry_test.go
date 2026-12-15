@@ -14,7 +14,7 @@ import (
 // double-signature itself (KT-16), and the YAML routing predicate.
 
 // ktWithLivePolicies publishes a runtime-config snapshot carrying exactly
-// these policies, which is where changeZonePolicy resolves names from.
+// these policies, which is where ChangeZonePolicy resolves names from.
 func ktWithLivePolicies(t *testing.T, policies map[string]DnssecPolicy) {
 	t.Helper()
 	prev := liveConfig.Load()
@@ -60,7 +60,7 @@ func TestKT1ReconcileHandsKskMismatchToEngine(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetDnssecKeys: %v", err)
 			}
-			changed, err := zd.reconcileActiveKeyAlgorithms(kdb, dak)
+			changed, err := zd.ReconcileActiveKeyAlgorithms(kdb, dak)
 			if err != nil {
 				t.Fatalf("reconcile must hand the mismatch to the engine, not refuse: %v", err)
 			}
@@ -102,7 +102,7 @@ func TestKskOnlyAlgChangeWithEngine(t *testing.T) {
 // KT-3 proper: change-policy binds, the next tick spawns.
 func TestKT3ChangePolicyThenTickSpawns(t *testing.T) {
 	zd, kdb, a := ktBoundFixture(t)
-	msg, err := changeZonePolicy(context.Background(), zd, kdb, "newalg")
+	msg, err := ChangeZonePolicy(context.Background(), zd, kdb, "newalg")
 	if err != nil {
 		t.Fatalf("change-policy: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestKT3ChangePolicyThenTickSpawns(t *testing.T) {
 func TestKT2dChangePolicyReentrancy(t *testing.T) {
 	refused := func(t *testing.T, zd *ZoneData, kdb *KeyDB, pol, want string) {
 		t.Helper()
-		_, err := changeZonePolicy(context.Background(), zd, kdb, pol)
+		_, err := ChangeZonePolicy(context.Background(), zd, kdb, pol)
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("change-policy %q: err=%v, want refusal containing %q", pol, err, want)
 		}
@@ -142,7 +142,7 @@ func TestKT2dChangePolicyReentrancy(t *testing.T) {
 
 	t.Run("i-mid-DS-dance", func(t *testing.T) {
 		zd, kdb, _ := ktBoundFixture(t)
-		if _, err := changeZonePolicy(context.Background(), zd, kdb, "newalg"); err != nil {
+		if _, err := ChangeZonePolicy(context.Background(), zd, kdb, "newalg"); err != nil {
 			t.Fatalf("first change-policy: %v", err)
 		}
 		ktTick(t, zd, kdb, time.Now()) // spawn: rollover_in_progress, pending-child-publish
@@ -152,7 +152,7 @@ func TestKT2dChangePolicyReentrancy(t *testing.T) {
 
 	t.Run("ii-mid-drain", func(t *testing.T) {
 		zd, kdb, a := ktBoundFixture(t)
-		if _, err := changeZonePolicy(context.Background(), zd, kdb, "newalg"); err != nil {
+		if _, err := ChangeZonePolicy(context.Background(), zd, kdb, "newalg"); err != nil {
 			t.Fatalf("first change-policy: %v", err)
 		}
 		ktTick(t, zd, kdb, time.Now())
@@ -190,7 +190,7 @@ func TestKT2dChangePolicyReentrancy(t *testing.T) {
 
 	t.Run("iv-zsk-change-while-ksk-drains", func(t *testing.T) {
 		zd, kdb, _ := ktBoundFixture(t)
-		if _, err := changeZonePolicy(context.Background(), zd, kdb, "newalg"); err != nil {
+		if _, err := ChangeZonePolicy(context.Background(), zd, kdb, "newalg"); err != nil {
 			t.Fatalf("first change-policy: %v", err)
 		}
 		ktTick(t, zd, kdb, time.Now())
@@ -216,7 +216,7 @@ func TestKT2dChangePolicyReentrancy(t *testing.T) {
 // old-algorithm active KSK nor clears the roll state.
 func TestKT9ReloadMidRollKeepsOldHead(t *testing.T) {
 	zd, kdb, a := ktBoundFixture(t)
-	if _, err := changeZonePolicy(context.Background(), zd, kdb, "newalg"); err != nil {
+	if _, err := ChangeZonePolicy(context.Background(), zd, kdb, "newalg"); err != nil {
 		t.Fatalf("change-policy: %v", err)
 	}
 	ktTick(t, zd, kdb, time.Now())
@@ -226,7 +226,7 @@ func TestKT9ReloadMidRollKeepsOldHead(t *testing.T) {
 			t.Fatalf("re-sign %d mid-roll: %v", i, err)
 		}
 		dak, _ := kdb.GetDnssecKeys(ktAlgZone, DnskeyStateActive)
-		if changed, err := zd.reconcileActiveKeyAlgorithms(kdb, dak); err != nil || changed {
+		if changed, err := zd.ReconcileActiveKeyAlgorithms(kdb, dak); err != nil || changed {
 			t.Fatalf("reconcile %d mid-roll: changed=%v err=%v", i, changed, err)
 		}
 	}
@@ -243,7 +243,7 @@ func TestKT9ReloadMidRollKeepsOldHead(t *testing.T) {
 // two RRSIGs, one per algorithm, and no other RRset gained a second.
 func TestKT16SignerDoubleSignsDNSKEYOnly(t *testing.T) {
 	zd, kdb, a := ktBoundFixture(t)
-	if _, err := changeZonePolicy(context.Background(), zd, kdb, "newalg"); err != nil {
+	if _, err := ChangeZonePolicy(context.Background(), zd, kdb, "newalg"); err != nil {
 		t.Fatalf("change-policy: %v", err)
 	}
 	ktTick(t, zd, kdb, time.Now())

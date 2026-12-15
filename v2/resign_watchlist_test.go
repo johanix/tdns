@@ -228,7 +228,7 @@ func TestAReloadThatTurnsOnSigningPutsTheZoneOnTheWatchlist(t *testing.T) {
 	// The reload: signing on in the zone's options, then the policy sync the
 	// config-bearing refresh of an existing zone runs (refreshengine.go).
 	zd.Options = map[ZoneOption]bool{OptOnlineSigning: true}
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, &Config{}, "base"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, &Config{}, "base"); err != nil {
 		t.Fatalf("policy sync: %v", err)
 	}
 	if zd.DnssecPolicyName != "base" {
@@ -321,7 +321,7 @@ func TestASyncThatRebindsAModifiedZonePutsItOnTheWatchlist(t *testing.T) {
 	loadAsTransferred(t, old)
 	old.KeyDB = kdb
 	// Signed under "base" before the modify, which writes the applied row.
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), old, kdb, conf, "base"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), old, kdb, conf, "base"); err != nil {
 		t.Fatalf("policy sync before the modify: %v", err)
 	}
 
@@ -341,7 +341,7 @@ func TestASyncThatRebindsAModifiedZonePutsItOnTheWatchlist(t *testing.T) {
 	loadAsTransferred(t, repl)
 	repl.KeyDB = kdb
 
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), repl, kdb, conf, "base"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), repl, kdb, conf, "base"); err != nil {
 		t.Fatalf("policy sync after the modify: %v", err)
 	}
 	if repl.DnssecPolicyName != "base" {
@@ -372,7 +372,7 @@ func TestAReloadThatBackfillsPutsTheZoneOnTheWatchlist(t *testing.T) {
 	genZSK(t, kdb, DnskeyStateActive, dns.ED25519)
 	registerZones(t, zd)
 
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, &Config{}, "base"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, &Config{}, "base"); err != nil {
 		t.Fatalf("policy sync: %v", err)
 	}
 	if name, _, ok, err := GetZoneAppliedPolicy(kdb, algZone); err != nil || !ok || name != "base" {

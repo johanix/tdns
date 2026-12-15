@@ -25,7 +25,7 @@ func TestForeverNeverSchedulesARoll(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := LifetimeSchedulesRoll(tc.secs); got != tc.want {
-				t.Errorf("lifetimeSchedulesRoll(%d) = %v, want %v", tc.secs, got, tc.want)
+				t.Errorf("LifetimeSchedulesRoll(%d) = %v, want %v", tc.secs, got, tc.want)
 			}
 		})
 	}
