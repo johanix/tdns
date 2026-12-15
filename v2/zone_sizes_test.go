@@ -1366,6 +1366,24 @@ func TestAnIxfrTakesOffOnlySignaturesThatArrived(t *testing.T) {
 		counted(t, zd, 7-1+2)
 	})
 
+	// Nor does the NSEC chain the signing built, deleted by name with the rest
+	// of the owner.
+	t.Run("a signing secondary, its NSEC deleted by name", func(t *testing.T) {
+		zd := ixSigningSecondary(t, ixResignZone)
+		counted(t, zd, 7)
+		aaa := getOwnerFrom(zd.publishedSnapshot(), "aaa.example.")
+		if aaa == nil || len(aaa.NSEC.RRs) == 0 {
+			t.Fatal("precondition: aaa.example. has no NSEC of the secondary's")
+		}
+		removed := []dns.RR{ixA(t, "aaa.example.", "10.0.0.7")}
+		removed = append(removed, aaa.RRtypes.GetOnlyRRSet(dns.TypeA).RRSIGs...)
+		removed = append(removed, aaa.NSEC.RRs...)
+		removed = append(removed, aaa.NSEC.RRSIGs...)
+		applyIxfrAndPublish(t, zd, ixDeltaStream(t, 7, 8, removed,
+			[]dns.RR{ixA(t, "new.example.", "10.0.0.11"), ixA(t, "new.example.", "10.0.0.12")}))
+		counted(t, zd, 7-1+2)
+	})
+
 	t.Run("a secondary that does not sign", func(t *testing.T) {
 		zd := ixBase(t, ixResignZone+
 			"aaa.example.\t3600\tIN\tRRSIG\tA 13 2 3600 20270101000000 20261201000000 12345 example. AAAA\n")

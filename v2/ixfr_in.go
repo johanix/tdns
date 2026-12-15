@@ -156,18 +156,19 @@ func (zd *ZoneData) applyIxfrToScratch(newZd *ZoneData, rrs []dns.RR) error {
 	// removed, plus what it added, as xfr.ApplyIxfr counted them. A base
 	// nobody counted gives a delta nobody can count.
 	//
-	// Less only what the count held, though. A signature is in it only if it
-	// arrived, and a base that may hold our own (recordCount.ownSigs) keeps
-	// every signature the delta took away in the count: the ones the apply
-	// dropped with an RRset or owner the delta emptied (delta.Dropped), and
-	// the ones the delta deleted itself, which an upstream can name once it
-	// has read ours off the wire. Which of them arrived is not known. The
-	// zone's signing role now, or whether the base is signed throughout, does
-	// not say either: a zone that stopped signing still serves the signatures
-	// it made. This errs high, to a refusal under a cap, never low.
+	// Less only what the count held, though. What the signing makes -- the
+	// signatures and the NSEC chain -- is in it only if it arrived, and a base
+	// that may hold our own (recordCount.ownSigs) keeps every such record the
+	// delta took away in the count: the signatures the apply dropped with an
+	// RRset or owner the delta emptied (delta.Dropped), and whatever of those
+	// types the delta deleted itself, which an upstream can name once it has
+	// read ours off the wire. Which of them arrived is not known. The zone's
+	// signing role now, or whether the base is signed throughout, does not say
+	// either: a zone that stopped signing still serves what it made. This errs
+	// high, to a refusal under a cap, never low.
 	counted := removed
 	if snap.records.ownSigs {
-		counted -= delta.Dropped + signaturesDeleted(steps)
+		counted -= delta.Dropped + signingRecordsDeleted(steps)
 	}
 	newZd.inRecords = snap.records.plus(int64(added - counted))
 	lg.Info("ixfr: delta applied", "zone", zd.ZoneName, "from", steps[0].From,
@@ -175,12 +176,16 @@ func (zd *ZoneData) applyIxfrToScratch(newZd *ZoneData, rrs []dns.RR) error {
 	return nil
 }
 
-// signaturesDeleted is how many RRSIGs the steps' delete sections name.
-func signaturesDeleted(steps []xfr.IxfrStep) int {
+// signingRecordsDeleted is how many records of the types a signer makes the
+// steps' delete sections name: RRSIG, and the denial chain. This signer builds
+// NSEC and no NSEC3 yet; NSEC3 and NSEC3PARAM are in the list so the rule does
+// not hang on which chain it builds.
+func signingRecordsDeleted(steps []xfr.IxfrStep) int {
 	n := 0
 	for _, st := range steps {
 		for _, rr := range st.Removed {
-			if rr.Header().Rrtype == dns.TypeRRSIG {
+			switch rr.Header().Rrtype {
+			case dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
 				n++
 			}
 		}
