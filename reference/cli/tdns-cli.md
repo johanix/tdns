@@ -25,6 +25,7 @@ tdns-cli [flags]
 * [tdns-cli auth](tdns-cli_auth.md)	 - Interact with tdns-auth (authoritative) via API
 * [tdns-cli cert](tdns-cli_cert.md)	 - Minimal internal PKI for XoT/TLS provisioning (private trust domains only)
 * [tdns-cli completion](tdns-cli_completion.md)	 - Generate the autocompletion script for the specified shell
+* [tdns-cli config](tdns-cli_config.md)	 - Maintain the CLI's own list of daemons and instances
 * [tdns-cli imr](tdns-cli_imr.md)	 - Interact with tdns-imr via API
 * [tdns-cli scanner](tdns-cli_scanner.md)	 - Interact with tdns-scanner via API
 * [tdns-cli show-cmds](tdns-cli_show-cmds.md)	 - List the whole command tree below this command, one line per command

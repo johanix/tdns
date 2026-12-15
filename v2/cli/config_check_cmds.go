@@ -451,7 +451,7 @@ func runConfigCheck(role, explicitPath string, offline bool) {
 
 	checkListeners(&cfg, rep)
 	checkDo53QueriesRefused(&cfg, rep, effectiveRole(role) == "agent")
-	checkApiServer(&cfg, cfgPath, rep)
+	checkApiServer(&cfg, cfgPath, rep, effectiveRole(role))
 	checkObsoleteApiKeys(v, rep)
 	checkDnssecPolicies(v, rep, online, role)
 	checkZones(&cfg, rep, online, role)
@@ -703,7 +703,7 @@ func applyDaemonDefaults(v *viper.Viper, cfg *tdns.Config, cfgPath string) {
 // (tdns.CheckApiSocketPath).
 const socketPathHint = "make apiserver.socket an absolute path of at most 100 bytes, e.g. /var/run/tdns/etc_tdns_tdns-auth.yaml.sock, or leave it out for that default"
 
-func checkApiServer(cfg *tdns.Config, cfgPath string, rep *ccReport) {
+func checkApiServer(cfg *tdns.Config, cfgPath string, rep *ccReport, role string) {
 	const g = "API server"
 	checkApiAccessFile(cfg, rep)
 	tcp := len(cfg.ApiServer.Addresses) > 0
@@ -739,11 +739,22 @@ func checkApiServer(cfg *tdns.Config, cfgPath string, rep *ccReport) {
 		rep.info(g, "cert", fmt.Sprintf("no apiserver.certfile/keyfile: the daemon writes a self-signed pair at %s (and .key) when it first starts", cert))
 	} else if cfg.ApiServer.CertFile == "" || cfg.ApiServer.KeyFile == "" {
 		rep.fail(g, "cert", "apiserver.certfile and keyfile go together: set both, or neither for the default pair",
-			"generate a cert/key pair (see `tdns-cli auth config mwe`) and point certfile/keyfile at it")
+			certPairFix(role))
 	} else {
 		checkFileExists(rep, g, "certfile", cfg.ApiServer.CertFile)
 		checkFileExists(rep, g, "keyfile", cfg.ApiServer.KeyFile)
 	}
+}
+
+// certPairFix is the fix for a certfile without its keyfile, or the other
+// way round, in the config of role's daemon: the top-level config mwe of
+// the role names a pair that works when the tool has one for the role
+// (mweTopCommand), and no command is named when it has none.
+func certPairFix(role string) string {
+	if c := mweTopCommand(cliForThisRun(), role); c != "" {
+		return "generate a cert/key pair (see `" + c + "`) and point certfile/keyfile at it"
+	}
+	return "generate a cert/key pair and point certfile/keyfile at it"
 }
 
 // checkDnssecPolicies validates every DNSSEC policy the same way the daemon
