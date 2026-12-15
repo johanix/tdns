@@ -764,6 +764,7 @@ func serveTestPrimaryWith(t *testing.T, pzd *ZoneData, addr string, seen func(qt
 		}
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		if soa, err := pzd.GetSOA(); err == nil && soa != nil {
 			m.Answer = append(m.Answer, soa)
 		}

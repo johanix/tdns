@@ -534,6 +534,7 @@ func TestRemoveZoneAbandonsATransfer(t *testing.T) {
 				}
 				m := new(dns.Msg)
 				m.SetReply(r)
+				m.Authoritative = true
 				switch {
 				case qtype == stallOn:
 					m.Answer = []dns.RR{newer, older[1]} // a start, and no end
@@ -778,6 +779,7 @@ func TestTransferDeadlineAndFirstRetry(t *testing.T) {
 	upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		m.Answer = []dns.RR{soa}
 		_ = w.WriteMsg(m)
 		if r.Question[0].Qtype == dns.TypeAXFR { // a start, and no end
@@ -839,6 +841,7 @@ func TestSecondaryDoesNotStepBack(t *testing.T) {
 			upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 				m := new(dns.Msg)
 				m.SetReply(r)
+				m.Authoritative = true
 				switch qtype := r.Question[0].Qtype; {
 				case qtype == dns.TypeIXFR:
 					m.Answer = ixfrAnswer
@@ -900,6 +903,7 @@ func soaPrimary(t *testing.T, expire int, serial, asked *atomic.Int32) xfr.PeerC
 		}
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		if r.Question[0].Qtype == dns.TypeAXFR {
 			m.Answer = []dns.RR{soa, ns, soa}
 		} else {
@@ -1013,6 +1017,7 @@ func TestExpiryDuringARoundIsReported(t *testing.T) {
 	upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		m.Answer = []dns.RR{soa}
 		if r.Question[0].Qtype != dns.TypeSOA {
 			m.Answer = []dns.RR{soa, ns, soa}
@@ -1048,6 +1053,7 @@ func TestTransferAtTheHeldSerialKeepsTheCopy(t *testing.T) {
 			upstream := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 				m := new(dns.Msg)
 				m.SetReply(r)
+				m.Authoritative = true
 				switch qtype := r.Question[0].Qtype; {
 				case qtype == dns.TypeAXFR && !copied.Load():
 					m.Answer = []dns.RR{held, ns, first, held}

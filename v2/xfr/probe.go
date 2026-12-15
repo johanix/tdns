@@ -44,6 +44,10 @@ type Probe struct {
 	IncomingSerial, CurrentSerial uint32
 }
 
+// errNotAuthoritative is a NOERROR answer without the AA bit: not an answer
+// from a server that holds the zone.
+var errNotAuthoritative = errors.New("NOERROR without AA: not authoritative for the zone")
+
 // ProbeFailure is one upstream that could not be asked, or did not answer.
 type ProbeFailure struct {
 	Addr string
@@ -257,6 +261,16 @@ func ProbeSOA(ctx context.Context, pr Probe) (ProbeResult, error) {
 			res.Answered = true
 			switch r.MsgHdr.Rcode {
 			case dns.RcodeSuccess:
+				// Only the zone's own servers answer for it with AA. An SOA
+				// without it came from a cache or from a server that no
+				// longer holds the zone (a resolver, or a primary that lost
+				// it), and says nothing about the primary: taken as one it
+				// would confirm our copy, and the copy would never expire.
+				if !r.Authoritative {
+					lg.Info("DoTransfer: answer without AA, trying next upstream", "zone", pr.Zone, "upstream", upstream)
+					res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: errNotAuthoritative})
+					continue
+				}
 				if len(r.Answer) == 0 {
 					lg.Debug("DoTransfer: NOERROR but empty answer section, trying next upstream", "zone", pr.Zone, "upstream", upstream)
 					res.Unusable = append(res.Unusable, ProbeFailure{Addr: upstream, Err: errors.New("NOERROR with an empty answer")})

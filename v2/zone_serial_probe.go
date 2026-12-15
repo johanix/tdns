@@ -165,6 +165,9 @@ func (zd *ZoneData) ProbeUpstreamSerials(ctx context.Context, conf *Config) []Up
 			p.res.Err = err.Error()
 		case r.MsgHdr.Rcode != dns.RcodeSuccess:
 			p.res.Err = dns.RcodeToString[r.MsgHdr.Rcode]
+		case !r.Authoritative:
+			// As in xfr.ProbeSOA: an SOA without AA is not the primary's.
+			p.res.Err = "NOERROR without AA: not authoritative for the zone"
 		case len(r.Answer) == 0:
 			p.res.Err = "NOERROR but empty answer section"
 		default:

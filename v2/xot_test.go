@@ -111,6 +111,7 @@ func startTestAXFRServerTLSConfigIMR(t *testing.T, zd *ZoneData, tsigProvider dn
 			if len(req.Question) == 1 && req.Question[0].Qtype == dns.TypeSOA {
 				m := new(dns.Msg)
 				m.SetReply(req)
+				m.Authoritative = true
 				if apex, ok := zd.Data.Get(zd.ZoneName); ok {
 					m.Answer = append(m.Answer, apex.RRtypes.GetOnlyRRSet(dns.TypeSOA).RRs...)
 				}

@@ -185,6 +185,7 @@ func axfrUpstream(t *testing.T, rrs []dns.RR) PeerConf {
 		for i := 0; i < len(rrs); i += 2 {
 			m := new(dns.Msg)
 			m.SetReply(r)
+			m.Authoritative = true
 			m.Answer = rrs[i:min(i+2, len(rrs))]
 			if w.WriteMsg(m) != nil {
 				return
@@ -302,6 +303,7 @@ func TestInboundTimeouts(t *testing.T) {
 			}
 			m := new(dns.Msg)
 			m.SetReply(r)
+			m.Authoritative = true
 			m.Answer = rrs[i:min(i+2, len(rrs))]
 			if w.WriteMsg(m) != nil {
 				return

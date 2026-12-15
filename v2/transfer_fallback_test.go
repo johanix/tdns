@@ -15,6 +15,14 @@ import (
 // shutdown func.
 func startTestSOAServer(t *testing.T, zone string, serial uint32, rcode int) (string, func()) {
 	t.Helper()
+	return startTestSOAServerAA(t, zone, serial, rcode, true)
+}
+
+// startTestSOAServerAA is startTestSOAServer with the AA bit as given: false
+// stands in for a server that answers from a cache, or no longer holds the
+// zone.
+func startTestSOAServerAA(t *testing.T, zone string, serial uint32, rcode int, aa bool) (string, func()) {
+	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -25,6 +33,7 @@ func startTestSOAServer(t *testing.T, zone string, serial uint32, rcode int) (st
 	mux.HandleFunc(zone, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = aa
 		m.Rcode = rcode
 		if rcode == dns.RcodeSuccess {
 			m.Answer = append(m.Answer, &dns.SOA{
@@ -67,6 +76,7 @@ func startTestSOAServerTSIG(t *testing.T, zone string, serial uint32, keyName, s
 	mux.HandleFunc(zone, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		ts := r.IsTsig()
 		if ts == nil || w.TsigStatus() != nil { // require a valid TSIG
 			m.Rcode = dns.RcodeNotAuth

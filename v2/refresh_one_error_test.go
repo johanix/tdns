@@ -155,6 +155,7 @@ func startRefusingPrimary(t *testing.T, zone string, serial uint32) string {
 	mux.HandleFunc(zone, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		if r.Question[0].Qtype == dns.TypeAXFR || r.Question[0].Qtype == dns.TypeIXFR {
 			m.Rcode = dns.RcodeRefused
 		} else {

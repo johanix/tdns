@@ -39,6 +39,7 @@ func (p *scripted) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	p.mu.Unlock()
 	m := new(dns.Msg)
 	m.SetReply(r)
+	m.Authoritative = true
 	switch r.Question[0].Qtype {
 	case dns.TypeAXFR:
 		p.axfrs.Add(1)
