@@ -539,7 +539,7 @@ func ackUpdates(t *testing.T, q chan UpdateRequest, res ZoneUpdateResult) *[]Upd
 	return &seen
 }
 
-// D-6: when the child selects at-ns, its keystore KEY is published at
+// D-6: when the child selects via-ns, its keystore KEY is published at
 // _sig0key.<child>._signal.<ns> for every NS whose signal name is in a local
 // primary zone. The source is the keystore key, not the apex RRset, so this
 // works before the asynchronous apex publication has landed.
@@ -599,7 +599,7 @@ func TestPublishSig0KeyAtSignalNames(t *testing.T) {
 }
 
 // A confirmed publish counts only an APPLIED update: a refused apply, or an
-// updater that never answers, is "not published" -- the at-ns bootstrap then
+// updater that never answers, is "not published" -- the via-ns bootstrap then
 // errors instead of sending a ceremony the parent cannot verify.
 func TestPublishSig0KeyAtSignalNamesRequiresApply(t *testing.T) {
 	key := mustRR(t, "child.example. 3600 IN KEY 256 3 15 dGVzdGtleQ==")
@@ -628,7 +628,7 @@ func TestPublishSig0KeyAtSignalNamesRequiresApply(t *testing.T) {
 	t.Run("nil ctx only enqueues", func(t *testing.T) {
 		child, q := signalTarget("child.example.", nil)
 		registerZones(t, child)
-		if n, err := child.publishAtSignalNames(nil, "test", signalSourceAtNs, signalPrefixSig0Key, []uint16{dns.TypeKEY}, []dns.RR{key}, child.apexNSNames(), nil); n != 1 || err != nil {
+		if n, err := child.publishAtSignalNames(nil, "test", signalSourceViaNs, signalPrefixSig0Key, []uint16{dns.TypeKEY}, []dns.RR{key}, child.apexNSNames(), nil); n != 1 || err != nil {
 			t.Fatalf("fire-and-forget satisfied = %d (err %v), want 1", n, err)
 		}
 		urs := drainUpdateQ(q)
@@ -665,7 +665,7 @@ func TestRefreshSig0KeyAtSignalNamesFollowsTheLedger(t *testing.T) {
 	for owner, ns := range map[string]string{kept: "ns.child.example.", gone: "ns2.child.example."} {
 		if err := kdb.RecordSignalPublication(SignalPublication{
 			Target: "child.example.", Owner: owner, Zone: "child.example.",
-			NS: ns, Prefix: signalPrefixSig0Key, Source: signalSourceAtNs,
+			NS: ns, Prefix: signalPrefixSig0Key, Source: signalSourceViaNs,
 		}); err != nil {
 			t.Fatalf("RecordSignalPublication: %v", err)
 		}
@@ -719,7 +719,7 @@ func TestRefreshSig0KeyAtSignalNamesReportsAnUnreadableLedger(t *testing.T) {
 	registerZones(t, child)
 	if err := kdb.RecordSignalPublication(SignalPublication{
 		Target: "child.example.", Owner: owner, Zone: "child.example.",
-		NS: "ns.child.example.", Prefix: signalPrefixSig0Key, Source: signalSourceAtNs,
+		NS: "ns.child.example.", Prefix: signalPrefixSig0Key, Source: signalSourceViaNs,
 	}); err != nil {
 		t.Fatalf("RecordSignalPublication: %v", err)
 	}
@@ -762,7 +762,7 @@ func TestRefreshSig0KeyAtSignalNamesReportsAFailedPublish(t *testing.T) {
 		for owner, ns := range map[string]string{applied: "ns.child.example.", refused: "ns2.child.example."} {
 			if err := kdb.RecordSignalPublication(SignalPublication{
 				Target: "child.example.", Owner: owner, Zone: "child.example.",
-				NS: ns, Prefix: signalPrefixSig0Key, Source: signalSourceAtNs,
+				NS: ns, Prefix: signalPrefixSig0Key, Source: signalSourceViaNs,
 			}); err != nil {
 				t.Fatalf("RecordSignalPublication: %v", err)
 			}
@@ -843,7 +843,7 @@ func TestRefreshSig0KeyAtSignalNamesStaysInTheRecordedZone(t *testing.T) {
 		t.Helper()
 		if err := kdb.RecordSignalPublication(SignalPublication{
 			Target: target, Owner: owner, Zone: "child.example.",
-			NS: "ns.child.example.", Prefix: signalPrefixSig0Key, Source: signalSourceAtNs,
+			NS: "ns.child.example.", Prefix: signalPrefixSig0Key, Source: signalSourceViaNs,
 		}); err != nil {
 			t.Fatalf("RecordSignalPublication: %v", err)
 		}

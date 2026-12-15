@@ -56,7 +56,7 @@ parentsync:
       keygen:
          algorithm: ED25519
       bootstrap:
-         methods: [ at-apex, at-ns ]
+         methods: [ at-apex, via-ns ]
       # allow-insecure: true   # lab only; see below
 ```
 
@@ -64,11 +64,11 @@ parentsync:
 |-----|---------|
 | `parentsync.schemes` | which transports to try: `notify`, `update`, `api`. **Empty means nothing is ever forwarded** |
 | `parentsync.update.keygen.algorithm` | algorithm for the SIG(0) keypair the agent signs UPDATEs with |
-| `parentsync.update.bootstrap.methods` | SIG(0) bootstrap methods this agent will let a parent use; intersected with the parent's advertisement. Omitted means `[ at-apex, at-ns ]` |
+| `parentsync.update.bootstrap.methods` | SIG(0) bootstrap methods this agent will let a parent use; intersected with the parent's advertisement; a parent advertising `manual` alone still gets the bootstrap UPDATE. Omitted means `[ at-apex, via-ns ]`; `at-ns`, the old name of `via-ns`, is refused |
 | `parentsync.update.allow-insecure` | act on parent-derived input that cannot be authenticated (an unsigned KeyState response, an unvalidated SVCB advertisement). **Lab only.** Never waives a *bogus* DNSSEC verdict |
 | `parentsync.api.*` | credentials for the HTTPS API scheme, one per parent |
 
-`at-ns` is in the omitted default but is filtered out for every zone this agent
+`via-ns` is in the omitted default but is filtered out for every zone this agent
 proxies for: it needs the child's KEY at `_sig0key.<child>._signal.<ns>`, and
 those names live in the nameserver's zone. Listing it therefore costs a proxy
 zone nothing.

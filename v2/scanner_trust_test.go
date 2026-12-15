@@ -233,7 +233,7 @@ func (b *trustBackend) ListChildren(string) ([]string, error) { return nil, nil 
 func (b *trustBackend) Name() string                          { return "trust-test" }
 
 func trustStrict() DelegationPolicy {
-	return DelegationPolicy{Name: "strict", Mechanisms: []string{"at-apex", "at-ns"}, RequireDnssec: true}
+	return DelegationPolicy{Name: "strict", Mechanisms: []string{"at-apex", "via-ns"}, RequireDnssec: true}
 }
 
 func trustLax() DelegationPolicy {
@@ -473,7 +473,7 @@ func TestScanCSYNCWithoutRequireDnssecIsAppliedAndSaysUnvalidated(t *testing.T) 
 
 func TestScanCDSFollowsTheDelegationPolicy(t *testing.T) {
 	const oldDigest = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-	atNSOnly := DelegationPolicy{Name: "ns-only", Mechanisms: []string{"at-ns"}, RequireDnssec: true}
+	viaNSOnly := DelegationPolicy{Name: "ns-only", Mechanisms: []string{"via-ns"}, RequireDnssec: true}
 	atApexStrict := DelegationPolicy{Name: "apex-strict", Mechanisms: []string{"at-apex"}, RequireDnssec: true}
 	lockedDown := DelegationPolicy{Name: "locked", Mechanisms: []string{}, RequireDnssec: true}
 
@@ -503,10 +503,10 @@ func TestScanCDSFollowsTheDelegationPolicy(t *testing.T) {
 			want: ScanRefused, wantReason: "CDS is insecure", wantValidated: 1},
 		{name: "with a DS, lax: a secure CDS is applied, validated", pol: trustLax(), hasDS: true,
 			cdsVerdict: cache.ValidationStateSecure, want: ScanValidated, wantReason: "through the child's DS", wantValidated: 2},
-		{name: "bootstrap under at-ns only: at-apex in scanner.options is not taken", pol: atNSOnly, inBailiwick: true,
+		{name: "bootstrap under via-ns only: at-apex in scanner.options is not taken", pol: viaNSOnly, inBailiwick: true,
 			cdsVerdict: cache.ValidationStateSecure, options: []string{"at-apex", "no-dnssec-validation"},
 			want: ScanRefused, wantReason: "no bootstrap mechanism"},
-		{name: "bootstrap under at-ns: no signaling names can be asked", pol: atNSOnly,
+		{name: "bootstrap under via-ns: no signaling names can be asked", pol: viaNSOnly,
 			want: ScanRefused, wantReason: "RFC 9615"},
 		{name: "bootstrap at-apex, strict: an insecure CDS is refused", pol: atApexStrict,
 			want: ScanRefused, wantReason: "CDS is insecure", wantValidated: 1},

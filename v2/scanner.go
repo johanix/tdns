@@ -1616,7 +1616,7 @@ func (scanner *Scanner) queryCDSAtSignalingNames(ctx context.Context, childZone 
 //     dns.IsDuplicate compares Class, Rrtype and the OWNER NAME before it looks
 //     at the RDATA. Left un-normalised, a signaling CDS never matches the apex
 //     CDS however identical the key tag, algorithm and digest, so the check was
-//     unsatisfiable and no at-ns bootstrap could complete (#688).
+//     unsatisfiable and no via-ns bootstrap could complete (#688).
 //   - the CDS -> DS conversion copies cds.Hdr.Name into the DS, which would put
 //     the child's DS at the signaling name.
 //

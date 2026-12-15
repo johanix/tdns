@@ -28,7 +28,7 @@ func revalidateNow(t *testing.T, kdb *KeyDB, keyid uint16, trigger childKeyVerif
 func TestRevalidateAFailedKey(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	keyid, keyRR := addVfChildKey(t, kdb, false)
-	recordFailure(t, kdb, keyid, "at-ns: no KEY at the signal name")
+	recordFailure(t, kdb, keyid, "via-ns: no KEY at the signal name")
 	clearChildKeyCooldown(t, vfChild, keyid)
 	noteChildKeyVerificationEnded(vfChild, keyid, time.Now) // the re-bootstrap cooldown does not apply
 
@@ -137,7 +137,7 @@ func TestRevalidateRefusals(t *testing.T) {
 func TestRevalidateThatStartsNothingKeepsTheFailure(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	keyid, _ := addVfChildKey(t, kdb, false)
-	recordFailure(t, kdb, keyid, "at-ns: no KEY at the signal name")
+	recordFailure(t, kdb, keyid, "via-ns: no KEY at the signal name")
 	clearChildKeyCooldown(t, vfChild, keyid)
 	before := lookupChildKey(t, kdb, keyid)
 	if !before.ValidationFailed {

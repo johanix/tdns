@@ -201,7 +201,7 @@ func TestWithdraw_HsyncparamRemovedEntirely(t *testing.T) {
 }
 
 // A flag that survives but whose apex RRset is gone asks us to mirror nothing.
-// Leaving the record would advertise, to a parent verifying via at-ns, a key
+// Leaving the record would advertise, to a parent verifying via via-ns, a key
 // the child no longer publishes.
 func TestWithdraw_ApexSourceRRsetEmptied(t *testing.T) {
 	f := pubkeyFixture(t)
@@ -345,9 +345,9 @@ func TestWithdraw_ZoneRemovalIsPrompt(t *testing.T) {
 	assertWithdrawn(t, f, sigOwnerFoo, dns.TypeKEY)
 }
 
-// Case 4: parentsync turned off for a zone whose at-ns bootstrap put a
+// Case 4: parentsync turned off for a zone whose via-ns bootstrap put a
 // KEY at a signal name. Here the published-for zone and the target are the same
-// zone -- the nameserver is in bailiwick, which is the case at-ns exists for.
+// zone -- the nameserver is in bailiwick, which is the case via-ns exists for.
 func TestWithdraw_DelegationSyncTurnedOff(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	zd, q := signalTarget("child.example.", map[string][]dns.RR{
@@ -361,16 +361,16 @@ func TestWithdraw_DelegationSyncTurnedOff(t *testing.T) {
 
 	if err := kdb.RecordSignalPublication(SignalPublication{
 		Target: "child.example.", Owner: sigOwnerInBai, Zone: "child.example.",
-		NS: "ns.child.example.", Prefix: signalPrefixSig0Key, Source: signalSourceAtNs,
+		NS: "ns.child.example.", Prefix: signalPrefixSig0Key, Source: signalSourceViaNs,
 	}); err != nil {
 		t.Fatalf("RecordSignalPublication: %v", err)
 	}
 
-	// With parentsync on, the at-ns publication is retained untouched --
+	// With parentsync on, the via-ns publication is retained untouched --
 	// and in particular the reconciler does not start republishing it.
 	zd.ReconcileSignalPublications()
 	if urs := drainUpdateQ(q); len(urs) != 0 {
-		t.Fatalf("an at-ns publication with parentsync on must be left alone: %+v", urs)
+		t.Fatalf("a via-ns publication with parentsync on must be left alone: %+v", urs)
 	}
 	assertLedgerRow(t, kdb, "child.example.", sigOwnerInBai)
 
@@ -434,9 +434,9 @@ func TestWithdraw_AMultiProviderZoneWithdrawsItsDsbootCDS(t *testing.T) {
 
 // A secondary can carry both use-hsyncparam and parentsync, and then both
 // publish at the same _sig0key name, which has one ledger row: the last
-// writer's. When that is the zone's own at-ns bootstrap, a multi-provider
+// writer's. When that is the zone's own via-ns bootstrap, a multi-provider
 // zone keeps it: use-hsyncparam neither withdraws it nor writes over it.
-func TestWithdraw_AMultiProviderZoneWithBothOptionsKeepsItsAtNsRow(t *testing.T) {
+func TestWithdraw_AMultiProviderZoneWithBothOptionsKeepsItsViaNsRow(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	target, q := signalTarget("foobar.com.", map[string][]dns.RR{
 		sigOwnerFoo: {mustRR(t, sigOwnerFoo+" 3600 IN KEY "+sigKeyRdata)},
@@ -456,7 +456,7 @@ func TestWithdraw_AMultiProviderZoneWithBothOptionsKeepsItsAtNsRow(t *testing.T)
 	registerZones(t, child, target)
 	if err := kdb.RecordSignalPublication(SignalPublication{
 		Target: "foobar.com.", Owner: sigOwnerFoo, Zone: "example.",
-		NS: "ns.foobar.com.", Prefix: signalPrefixSig0Key, Source: signalSourceAtNs,
+		NS: "ns.foobar.com.", Prefix: signalPrefixSig0Key, Source: signalSourceViaNs,
 	}); err != nil {
 		t.Fatalf("RecordSignalPublication: %v", err)
 	}
@@ -470,7 +470,7 @@ func TestWithdraw_AMultiProviderZoneWithBothOptionsKeepsItsAtNsRow(t *testing.T)
 }
 
 // A multi-provider zone's own bootstrap is not use-hsyncparam's: a zone
-// primary here, with parentsync, keeps the _sig0key its at-ns bootstrap
+// primary here, with parentsync, keeps the _sig0key its via-ns bootstrap
 // published.
 func TestWithdraw_AMultiProviderZoneKeepsItsOwnBootstrap(t *testing.T) {
 	kdb := newTestKeyDB(t)
@@ -487,7 +487,7 @@ func TestWithdraw_AMultiProviderZoneKeepsItsOwnBootstrap(t *testing.T) {
 	registerZones(t, zd)
 	if err := kdb.RecordSignalPublication(SignalPublication{
 		Target: "child.example.", Owner: sigOwnerInBai, Zone: "child.example.",
-		NS: "ns.child.example.", Prefix: signalPrefixSig0Key, Source: signalSourceAtNs,
+		NS: "ns.child.example.", Prefix: signalPrefixSig0Key, Source: signalSourceViaNs,
 	}); err != nil {
 		t.Fatalf("RecordSignalPublication: %v", err)
 	}
@@ -495,7 +495,7 @@ func TestWithdraw_AMultiProviderZoneKeepsItsOwnBootstrap(t *testing.T) {
 	zd.ReconcileSignalPublications()
 
 	if urs := drainUpdateQ(q); len(urs) != 0 {
-		t.Fatalf("the zone's own at-ns publication must be left alone: %+v", urs)
+		t.Fatalf("the zone's own via-ns publication must be left alone: %+v", urs)
 	}
 	assertLedgerRow(t, kdb, "child.example.", sigOwnerInBai)
 }
@@ -524,7 +524,7 @@ func TestBothOptions_TheBootstrapKeepsItsSig0Key(t *testing.T) {
 	registerZones(t, child, target)
 	if err := kdb.RecordSignalPublication(SignalPublication{
 		Target: "foobar.com.", Owner: sigOwnerFoo, Zone: "example.",
-		NS: "ns.foobar.com.", Prefix: signalPrefixSig0Key, Source: signalSourceAtNs,
+		NS: "ns.foobar.com.", Prefix: signalPrefixSig0Key, Source: signalSourceViaNs,
 	}); err != nil {
 		t.Fatalf("RecordSignalPublication: %v", err)
 	}
@@ -548,7 +548,7 @@ func TestBothOptions_TheBootstrapKeepsItsSig0Key(t *testing.T) {
 		t.Fatalf("SignalPublicationsForTarget: %v", err)
 	}
 	for _, p := range rows {
-		if p.Owner == sigOwnerFoo && p.Source != signalSourceAtNs {
+		if p.Owner == sigOwnerFoo && p.Source != signalSourceViaNs {
 			t.Errorf("the ledger row at %s is now %q's, want the bootstrap's", sigOwnerFoo, p.Source)
 		}
 	}
@@ -630,7 +630,7 @@ func TestABootstrapPublishIsQueuedBehindAPendingWithdrawal(t *testing.T) {
 			source = p.Source
 		}
 	}
-	if source != signalSourceAtNs {
+	if source != signalSourceViaNs {
 		t.Fatalf("the ledger row at %s is %q's, want the bootstrap's", sigOwnerFoo, source)
 	}
 }

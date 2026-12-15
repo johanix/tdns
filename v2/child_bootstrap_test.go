@@ -3,12 +3,17 @@ package tdns
 import (
 	"context"
 	"errors"
+	"io"
+	"log"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -23,14 +28,14 @@ func TestSelectChildBootstrapMethod(t *testing.T) {
 	}{
 		{
 			name:    "no SVCB falls back to child strongest",
-			willing: []string{"at-apex", "at-ns"},
+			willing: []string{"at-apex", "via-ns"},
 			want:    "at-apex",
 		},
 		{
 			name:    "unsigned parent vs default child is empty",
 			adv:     []string{"unsigned", "manual"},
 			present: true,
-			willing: []string{"at-apex", "at-ns"},
+			willing: []string{"at-apex", "via-ns"},
 			wantErr: "no overlapping",
 		},
 		{
@@ -41,10 +46,10 @@ func TestSelectChildBootstrapMethod(t *testing.T) {
 			want:    "unsigned",
 		},
 		{
-			name:    "prefer at-apex over at-ns over unsigned",
-			adv:     []string{"unsigned", "at-ns", "at-apex"},
+			name:    "prefer at-apex over via-ns over unsigned",
+			adv:     []string{"unsigned", "via-ns", "at-apex"},
 			present: true,
-			willing: []string{"unsigned", "at-ns", "at-apex"},
+			willing: []string{"unsigned", "via-ns", "at-apex"},
 			want:    "at-apex",
 		},
 		{
@@ -53,6 +58,22 @@ func TestSelectChildBootstrapMethod(t *testing.T) {
 			present: true,
 			willing: []string{"at-apex", "manual"},
 			want:    "manual",
+		},
+		{
+			// The child's part of manual is the bootstrap UPDATE alone, so a
+			// parent that advertises nothing else gets it.
+			name:    "manual only, child list leaves manual out",
+			adv:     []string{"manual"},
+			present: true,
+			willing: []string{"at-apex", "via-ns"},
+			want:    "manual",
+		},
+		{
+			name:    "manual only, empty child list still refuses",
+			adv:     []string{"manual"},
+			present: true,
+			willing: []string{},
+			wantErr: "no overlapping",
 		},
 		{
 			name:    "empty child list refuses",
@@ -86,15 +107,15 @@ func TestSelectChildBootstrapMethod(t *testing.T) {
 	}
 }
 
-func TestChildBootstrapMethodsProxyDropsAtNs(t *testing.T) {
+func TestChildBootstrapMethodsProxyDropsViaNs(t *testing.T) {
 	var ps ParentSyncConf
-	ps.Update.Bootstrap.Methods = []string{"at-apex", "at-ns", "unsigned"}
+	ps.Update.Bootstrap.Methods = []string{"at-apex", "via-ns", "unsigned"}
 	if err := SetDelegationSyncConfig(ChildSyncConf{}, ps); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = SetDelegationSyncConfig(ChildSyncConf{}, ParentSyncConf{}) })
 
-	if got := childBootstrapMethods(false, true); !reflect.DeepEqual(got, []string{"at-apex", "at-ns", "unsigned"}) {
+	if got := childBootstrapMethods(false, true); !reflect.DeepEqual(got, []string{"at-apex", "via-ns", "unsigned"}) {
 		t.Fatalf("auth with a signal target: %v", got)
 	}
 	if got := childBootstrapMethods(false, false); !reflect.DeepEqual(got, []string{"at-apex", "unsigned"}) {
@@ -107,30 +128,30 @@ func TestChildBootstrapMethodsProxyDropsAtNs(t *testing.T) {
 
 func TestZoneChildBootstrapMethodsUsesProxyOption(t *testing.T) {
 	var ps ParentSyncConf
-	ps.Update.Bootstrap.Methods = []string{"at-apex", "at-ns"}
+	ps.Update.Bootstrap.Methods = []string{"at-apex", "via-ns"}
 	if err := SetDelegationSyncConfig(ChildSyncConf{}, ps); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = SetDelegationSyncConfig(ChildSyncConf{}, ParentSyncConf{}) })
 
 	// signalTarget gives the zone an in-bailiwick NS (ns.<zone>), so the
-	// zone itself -- primary here -- owns the _signal name: at-ns is satisfiable.
+	// zone itself -- primary here -- owns the _signal name: via-ns is satisfiable.
 	auth, _ := signalTarget("auth.example.", nil)
 	auth.Options[OptParentSync] = true
 	proxy, _ := signalTarget("proxy.example.", nil)
 	proxy.Options[OptParentSyncProxy] = true
 	registerZones(t, auth, proxy)
 
-	if got := auth.zoneChildBootstrapMethods(); !reflect.DeepEqual(got, []string{"at-apex", "at-ns"}) {
+	if got := auth.zoneChildBootstrapMethods(); !reflect.DeepEqual(got, []string{"at-apex", "via-ns"}) {
 		t.Fatalf("auth zone: %v", got)
 	}
-	// A proxy never offers at-ns, even when the signal name would be local.
+	// A proxy never offers via-ns, even when the signal name would be local.
 	if got := proxy.zoneChildBootstrapMethods(); !reflect.DeepEqual(got, []string{"at-apex"}) {
 		t.Fatalf("proxy zone: %v", got)
 	}
 }
 
-// at-ns is in the omit-default, but a zone only offers it when this server
+// via-ns is in the omit-default, but a zone only offers it when this server
 // can publish the KEY at one of its NS signal names (D-6).
 func TestZoneChildBootstrapMethodsRequiresSignalTarget(t *testing.T) {
 	if err := SetDelegationSyncConfig(ChildSyncConf{}, ParentSyncConf{}); err != nil { // omit -> default list
@@ -149,11 +170,11 @@ func TestZoneChildBootstrapMethodsRequiresSignalTarget(t *testing.T) {
 	away.Options[OptParentSync] = true
 	registerZones(t, local, away)
 
-	if got := local.zoneChildBootstrapMethods(); !reflect.DeepEqual(got, []string{"at-apex", "at-ns"}) {
+	if got := local.zoneChildBootstrapMethods(); !reflect.DeepEqual(got, []string{"at-apex", "via-ns"}) {
 		t.Fatalf("local signal target: %v", got)
 	}
 	if got := away.zoneChildBootstrapMethods(); !reflect.DeepEqual(got, []string{"at-apex"}) {
-		t.Fatalf("no local signal target: %v (at-ns must be dropped)", got)
+		t.Fatalf("no local signal target: %v (via-ns must be dropped)", got)
 	}
 }
 
@@ -161,7 +182,7 @@ func TestZoneChildBootstrapMethodsRequiresSignalTarget(t *testing.T) {
 // (retryable), an empty answer -- the IMR's NXDOMAIN/NODATA shape -- is "nothing
 // published", which is the case for most parents today and must not fail.
 func TestClassifyAdvertisementLookup(t *testing.T) {
-	svcb := newBootstrapSVCB("updates.example.", "at-apex", 300)
+	svcb := mustBootstrapSVCB(t, "updates.example.", updateReceiverTransports{}, "at-apex")
 	cases := []struct {
 		name    string
 		resp    *ImrResponse
@@ -220,7 +241,7 @@ func TestBootstrapAdvertisementUsable(t *testing.T) {
 func TestAdvertisedBootstrapMethodsRequiresAuthentication(t *testing.T) {
 	const target = "updates.parent.example."
 	imr := newTestImr(t)
-	svcb := newBootstrapSVCB(target, "at-apex,manual", 300)
+	svcb := mustBootstrapSVCB(t, target, updateReceiverTransports{}, "at-apex", "manual")
 	imr.Cache.Set(target, dns.TypeSVCB, &cache.CachedRRset{
 		Name: target, RRtype: dns.TypeSVCB,
 		RRset:   &core.RRset{Name: target, RRtype: dns.TypeSVCB, RRs: []dns.RR{svcb}},
@@ -247,7 +268,7 @@ func TestAdvertisedBootstrapMethodsRequiresAuthentication(t *testing.T) {
 	// The SVCB itself unvalidated (an unsigned parent zone), DSYNC validated:
 	// ignored in strict mode, honoured under allow-insecure. The validator
 	// answers from the seeded cache entry, so this runs without a network.
-	unsigned := newBootstrapSVCB(target, "unsigned,manual", 300)
+	unsigned := mustBootstrapSVCB(t, target, updateReceiverTransports{}, "unsigned", "manual")
 	imr.Cache.Set(target, dns.TypeSVCB, &cache.CachedRRset{
 		Name: target, RRtype: dns.TypeSVCB,
 		RRset:   &core.RRset{Name: target, RRtype: dns.TypeSVCB, RRs: []dns.RR{unsigned}},
@@ -281,5 +302,166 @@ func TestAdvertisedBootstrapMethodsRequiresAuthentication(t *testing.T) {
 	})
 	if _, present, err := advertisedBootstrapMethods(ctx, imr, &DsyncTarget{Name: target, Validated: false, Bogus: true}, true); present || err != nil {
 		t.Fatalf("bogus DSYNC under allow-insecure: advertisement must be ignored, not failed (present=%v err=%v)", present, err)
+	}
+}
+
+// seedSVCB puts rrs in imr's cache as the SVCB RRset at target, DNSSEC-secure.
+func seedSVCB(imr *Imr, target string, rrs ...dns.RR) {
+	imr.Cache.Set(target, dns.TypeSVCB, &cache.CachedRRset{
+		Name: target, RRtype: dns.TypeSVCB,
+		RRset:      &core.RRset{Name: target, Class: dns.ClassINET, RRtype: dns.TypeSVCB, RRs: rrs},
+		Context:    cache.ContextAnswer,
+		State:      cache.ValidationStateSecure,
+		Ttl:        3600,
+		Expiration: time.Now().Add(time.Hour),
+	})
+}
+
+// The child reads the advertisement only from a record in ServiceMode with
+// TargetName "." (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Publishing
+// Supported Bootstrap Methods"). One in AliasMode, or with another
+// TargetName, is ignored: with nothing else there, the child falls back to
+// its own list, as for a parent that publishes no SVCB. A malformed RRset is
+// rejected the same way, and methods the child does not know are dropped.
+func TestAdvertisedBootstrapMethodsReadsOnlyServiceModeAtTheTarget(t *testing.T) {
+	const target = "updates.parent.example."
+	ctx := context.Background()
+	dsync := &DsyncTarget{Name: target, Validated: true}
+
+	for _, tc := range []struct {
+		name    string
+		rrs     []dns.RR
+		want    []string
+		present bool
+	}{
+		{"AliasMode is ignored", []dns.RR{svcbRR(target, 0, ".", []byte{4})}, nil, false},
+		{"another TargetName is ignored", []dns.RR{svcbRR(target, 1, "receiver.example.net.", []byte{4})}, nil, false},
+		{"ServiceMode beside them is read", []dns.RR{
+			svcbRR(target, 0, ".", []byte{4}),
+			svcbRR(target, 1, ".", []byte{1, 2}),
+			svcbRR(target, 1, "receiver.example.net.", []byte{3}),
+		}, []string{"at-apex", "via-ns"}, true},
+		{"a malformed RRset is rejected", []dns.RR{svcbRR(target, 1, ".", []byte{1, 1})}, nil, false},
+		{"the old ASCII encoding is rejected", []dns.RR{svcbRR(target, 1, ".", []byte("at-apex,at-ns"))}, nil, false},
+		{"no bootstrap SvcParam announces no methods",
+			[]dns.RR{svcbRR(target, 1, ".", nil, &dns.SVCBAlpn{Alpn: []string{"dot"}})}, nil, false},
+		{"unknown methods are ignored", []dns.RR{svcbRR(target, 1, ".", []byte{77, 4, 200},
+			&dns.SVCBAlpn{Alpn: []string{"dot", "doq"}}, &dns.SVCBPort{Port: 8853})}, []string{"manual"}, true},
+		{"only unknown methods: present, nothing to act on", []dns.RR{svcbRR(target, 1, ".", []byte{77})}, []string{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr := newTestImr(t)
+			seedSVCB(imr, target, tc.rrs...)
+			got, present, err := advertisedBootstrapMethods(ctx, imr, dsync, false)
+			if err != nil {
+				t.Fatalf("err = %v; what is published is never a lookup failure", err)
+			}
+			if present != tc.present || (tc.present && !reflect.DeepEqual(got, tc.want)) {
+				t.Fatalf("got %v present=%v, want %v present=%v", got, present, tc.want, tc.present)
+			}
+		})
+	}
+}
+
+// startUpdateRecorder is a parent's UPDATE Receiver that answers every
+// message with rcode and hands it to the test.
+func startUpdateRecorder(t *testing.T, rcode int) (string, <-chan *dns.Msg) {
+	t.Helper()
+	got := make(chan *dns.Msg, 4)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	srv := &dns.Server{
+		Listener:      ln,
+		Net:           "tcp",
+		MsgAcceptFunc: MsgAcceptFunc,
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+			select {
+			case got <- r.Copy():
+			default:
+			}
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Rcode = rcode
+			edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
+			_ = w.WriteMsg(m)
+		}),
+	}
+	started := make(chan struct{})
+	srv.NotifyStartedFunc = func() { close(started) }
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	<-started
+	return ln.Addr().String(), got
+}
+
+// A parent whose policy is manual advertises manual alone. The child still
+// sends the bootstrap UPDATE -- it is what puts the key in the parent's
+// queue for its operator to trust (§"Bootstrapping the Child's Key", §"Manual
+// Bootstrap") -- even when its own list leaves manual out, and the parent's
+// NOERROR ends the bootstrap like any other.
+func TestAChildBootstrapsWithAManualOnlyParent(t *testing.T) {
+	const child, parent = "manual.parent.example.", "parent.example."
+	const updTarget = "upd." + parent
+	kdb := newTestKeyDB(t)
+	zd := &ZoneData{ZoneName: child, KeyDB: kdb, Logger: log.New(io.Discard, "", 0)}
+	zd.SetParent(parent)
+	if _, err := kdb.Sig0KeyMgmt(nil, KeystorePost{Command: "sig0-mgmt", SubCommand: "generate", Zone: child,
+		Keyname: child, Algorithm: dns.ED25519, State: Sig0StateActive, Creator: "test"}); err != nil {
+		t.Fatalf("the zone's SIG(0) key: %v", err)
+	}
+
+	addr, received := startUpdateRecorder(t, dns.RcodeSuccess)
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imr := cacheOnlyImr(t, map[string][]string{"manual._dsync." + parent: {"ANY UPDATE " + port + " " + updTarget}},
+		map[string]string{updTarget: "127.0.0.1"})
+	seedSVCB(imr, updTarget, mustBootstrapSVCB(t, updTarget, updateReceiverTransports{}, "manual"))
+	prev := Globals.ImrEngine
+	Globals.ImrEngine = imr
+	t.Cleanup(func() { Globals.ImrEngine = prev })
+
+	_, ur, err := zd.bootstrapSig0KeyWithParent(context.Background(), dns.ED25519, []string{"at-apex", "via-ns"}, false)
+	if err != nil {
+		t.Fatalf("the bootstrap returned %v; against a manual-only parent it must still be sent", err)
+	}
+	if ur.Rcode != dns.RcodeSuccess || !bootstrapAccepted(ur, err) {
+		t.Fatalf("rcode %s, want the parent's NOERROR", dns.RcodeToString[ur.Rcode])
+	}
+	var msg *dns.Msg
+	select {
+	case msg = <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the parent received no bootstrap UPDATE")
+	}
+	if msg.Opcode != dns.OpcodeUpdate {
+		t.Fatalf("opcode %s, want UPDATE", dns.OpcodeToString[msg.Opcode])
+	}
+	var del, add bool
+	for _, rr := range msg.Ns {
+		if rr.Header().Rrtype != dns.TypeKEY && !(rr.Header().Rrtype == dns.TypeANY && rr.Header().Class == dns.ClassANY) {
+			continue
+		}
+		switch rr.Header().Class {
+		case dns.ClassANY:
+			del = true
+		case dns.ClassINET:
+			add = true
+		}
+	}
+	if !del || !add {
+		t.Fatalf("the UPDATE is not the bootstrap ceremony (DEL ANY KEY + ADD KEY): %v", msg.Ns)
+	}
+	var signed bool
+	for _, rr := range msg.Extra {
+		if _, ok := rr.(*dns.SIG); ok {
+			signed = true
+		}
+	}
+	if !signed {
+		t.Fatal("the bootstrap UPDATE is not SIG(0)-signed")
 	}
 }

@@ -76,7 +76,7 @@ func (childZD *ZoneData) recordSignalPublication(tgt signalPublishTarget, source
 // use-hsyncparam removed, a pubkey/pubcds flag dropped from the apex
 // HSYNCPARAM, a nameserver dropped from the apex NS RRset, HSYNC3 appearing in
 // the zone's copy (its agents publish for it now), parentsync turned off for a
-// zone whose at-ns bootstrap published a _sig0key, and parentsync turned on
+// zone whose via-ns bootstrap published a _sig0key, and parentsync turned on
 // for a zone whose use-hsyncparam published one (the bootstrap owns those
 // names then) -- because all six are the same question asked of current state.
 func (zd *ZoneData) withdrawUnwarrantedSignalPublications() {
@@ -116,15 +116,15 @@ func (zd *ZoneData) withdrawUnwarrantedSignalPublications() {
 		return
 	}
 
-	keepHsync, keepAtNs := zd.warrantedSignalOwners(nsNames)
+	keepHsync, keepViaNs := zd.warrantedSignalOwners(nsNames)
 	for _, p := range rows {
 		switch p.Source {
 		case signalSourceHsyncparam:
 			if keepHsync[p.Owner] {
 				continue
 			}
-		case signalSourceAtNs:
-			if keepAtNs[p.Owner] {
+		case signalSourceViaNs:
+			if keepViaNs[p.Owner] {
 				continue
 			}
 		default:
@@ -147,17 +147,17 @@ func (zd *ZoneData) withdrawUnwarrantedSignalPublications() {
 // a use-hsyncparam row at one is withdrawn: its RRset holds the apex KEY, which
 // need not be the key the bootstrap signs with.
 //
-// The at-ns set is a RETENTION set, not a publication set. Putting a _sig0key
+// The via-ns set is a RETENTION set, not a publication set. Putting a _sig0key
 // at a signal name for our own zone is the bootstrap ceremony's decision
 // (publishSig0KeyAtSignalNames); the reconciler never starts doing it, it only
 // keeps or withdraws what the ceremony recorded.
-func (zd *ZoneData) warrantedSignalOwners(nsNames []string) (keepHsync, keepAtNs map[string]bool) {
+func (zd *ZoneData) warrantedSignalOwners(nsNames []string) (keepHsync, keepViaNs map[string]bool) {
 	keepHsync = map[string]bool{}
-	keepAtNs = map[string]bool{}
+	keepViaNs = map[string]bool{}
 	useHsyncparam, delSyncChild := zd.signalOptions()
 
 	// A multi-provider zone warrants nothing under use-hsyncparam: its agents
-	// publish for it (multiProviderCopy). The at-ns half below is the zone's
+	// publish for it (multiProviderCopy). The via-ns half below is the zone's
 	// own bootstrap, and stays.
 	if useHsyncparam && !zd.multiProviderCopy() {
 		if hp := zd.apexHsyncparam(); hp != nil {
@@ -167,7 +167,7 @@ func (zd *ZoneData) warrantedSignalOwners(nsNames []string) (keepHsync, keepAtNs
 				}
 				// A flag whose apex RRset is empty asks us to mirror nothing.
 				// The republisher warns and publishes nothing; a record left
-				// at the signal name would advertise, to a parent doing at-ns
+				// at the signal name would advertise, to a parent doing via-ns
 				// verification, a key the child no longer publishes.
 				if len(zd.apexRRsFor(spec.rrtypes)) == 0 {
 					continue
@@ -181,10 +181,10 @@ func (zd *ZoneData) warrantedSignalOwners(nsNames []string) (keepHsync, keepAtNs
 
 	if delSyncChild {
 		for _, tgt := range zd.signalPublishTargets(signalPrefixSig0Key, nsNames) {
-			keepAtNs[tgt.Owner] = true
+			keepViaNs[tgt.Owner] = true
 		}
 	}
-	return keepHsync, keepAtNs
+	return keepHsync, keepViaNs
 }
 
 // signalOptions reads the two options every decision in this file turns on,

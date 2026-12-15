@@ -130,7 +130,7 @@ func (conf *Config) FoldDeprecatedDelegationSync() error {
 //
 // DeepEqual also distinguishes a nil slice from an explicitly empty one, which
 // is load bearing here: compileChildBootstrapMethods reads nil as "the default
-// pair, at-apex + at-ns" and a non-nil empty slice as "no methods at all", so
+// pair, at-apex + via-ns" and a non-nil empty slice as "no methods at all", so
 // `len(...) > 0` silently erased an operator's `bootstrap.methods: []`.
 //
 // The derived fields are zeroed first. They are never decoded, and the fold runs

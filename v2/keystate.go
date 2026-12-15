@@ -176,7 +176,7 @@ func (kdb *KeyDB) GetKeyStatus(zonename string, keyID uint16) (*edns0.KeyStateOp
 // collapsed into one another:
 //
 //   - validated is a TECHNICAL fact: the child has demonstrably published /
-//     controls this key (proven via at-apex / at-ns / DNSSEC lookup).
+//     controls this key (proven via at-apex / via-ns / DNSSEC lookup).
 //   - trusted is a POLICY decision the parent layers on top of validation.
 //     The parent MAY withhold trust even after a key is validated, pending an
 //     out-of-band step (e.g. the child operator confirming in person).

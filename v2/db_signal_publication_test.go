@@ -100,13 +100,13 @@ func TestSignalPublicationIsOnePerName(t *testing.T) {
 
 	// The other publisher republishing the same name takes the row over rather
 	// than adding a second one.
-	p.Source = signalSourceAtNs
+	p.Source = signalSourceViaNs
 	if err := kdb.RecordSignalPublication(p); err != nil {
 		t.Fatalf("RecordSignalPublication (other source): %v", err)
 	}
 	rows, _ = kdb.SignalPublicationsForZone("example.")
-	if len(rows) != 1 || rows[0].Source != signalSourceAtNs {
-		t.Fatalf("rows = %+v, want one row now sourced at-ns", rows)
+	if len(rows) != 1 || rows[0].Source != signalSourceViaNs {
+		t.Fatalf("rows = %+v, want one row now sourced via-ns", rows)
 	}
 }
 
@@ -130,5 +130,54 @@ func TestSignalLedgerEmptyFlag(t *testing.T) {
 	}
 	if !signalLedgerEmpty.Load() {
 		t.Fatal("flag not restored after the last publication was forgotten")
+	}
+}
+
+// A ledger row an older tdns wrote names the bootstrap method by its old
+// name, at-ns. Opening the keystore renames it to via-ns, so that withdrawal
+// and the rollover refresh count it as the bootstrap's; the rename is
+// idempotent and leaves the other publisher's rows alone.
+func TestSignalPublicationSourceAtNsIsMigrated(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	old := samplePublication()
+	old.Source = signalSourceViaNs
+	if err := kdb.RecordSignalPublication(old); err != nil {
+		t.Fatalf("RecordSignalPublication: %v", err)
+	}
+	other := samplePublication()
+	other.Owner, other.NS = "_sig0key.example._signal.ns2.foobar.com.", "ns2.foobar.com."
+	other.Source = signalSourceHsyncparam
+	if err := kdb.RecordSignalPublication(other); err != nil {
+		t.Fatalf("RecordSignalPublication: %v", err)
+	}
+	// What an older binary wrote.
+	if _, err := kdb.DB.Exec(`UPDATE SignalPublication SET source = 'at-ns' WHERE owner = ?`, old.Owner); err != nil {
+		t.Fatalf("write an old row: %v", err)
+	}
+
+	sources := func() map[string]string {
+		t.Helper()
+		rows, err := kdb.SignalPublicationsForZone(old.Zone)
+		if err != nil {
+			t.Fatalf("SignalPublicationsForZone: %v", err)
+		}
+		m := map[string]string{}
+		for _, r := range rows {
+			m[r.Owner] = r.Source
+		}
+		return m
+	}
+	for round := 1; round <= 2; round++ {
+		dbMigrateData(kdb.DB)
+		got := sources()
+		if got[old.Owner] != "via-ns" {
+			t.Fatalf("round %d: the old row's source is %q, want via-ns", round, got[old.Owner])
+		}
+		if got[other.Owner] != signalSourceHsyncparam {
+			t.Fatalf("round %d: the hsyncparam row's source is %q", round, got[other.Owner])
+		}
+	}
+	if n, err := migrateSignalPublicationSource(kdb.DB); err != nil || n != 0 {
+		t.Fatalf("a second migration renamed %d rows (err %v), want none", n, err)
 	}
 }

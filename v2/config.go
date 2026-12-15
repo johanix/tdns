@@ -321,10 +321,10 @@ type ListenersConf struct {
 	// DoHPath is the one HTTP path the doh listeners answer on (#666);
 	// every other path is 404. Empty is DefaultDoHPath, /dns-query, which
 	// is what DoH clients assume when given only a host. tdns-auth's
-	// transport signal and tdns-imr's DDR answer advertise it as the
-	// dohpath; a client given only a host needs the full URI template. A
-	// literal path, matched exactly: see validateDoHPath for what it may
-	// contain.
+	// transport signal, tdns-imr's DDR answer and the bootstrap SVCB at a
+	// DSYNC UPDATE target advertise it as the dohpath; a client given only
+	// a host needs the full URI template. A literal path, matched exactly:
+	// see validateDoHPath for what it may contain.
 	// Like the rest of this block, a change needs a restart.
 	DoHPath string `yaml:"doh-path,omitempty" mapstructure:"doh-path"`
 	// NOTE: there is deliberately NO listener-level client-cert policy here.

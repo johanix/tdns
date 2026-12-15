@@ -10,13 +10,14 @@ import (
 	"github.com/miekg/dns"
 )
 
-var childBootstrapPreference = []string{"at-apex", "at-ns", "unsigned", "manual"}
+var childBootstrapPreference = []string{"at-apex", "via-ns", "unsigned", "manual"}
 
 // childBootstrapMethods is the child's willing list, filtered to what this
-// zone can actually satisfy. at-ns needs the child's KEY published at
-// _sig0key.<child>._signal.<ns> (draft §"When Child Nameserver Is In A
-// DNSSEC-signed Zone"), which is possible only when canSignal: this server is
-// primary for a zone one of the child's NS signal names falls in. A proxy
+// zone can actually satisfy. via-ns needs the child's KEY published at
+// _sig0key.<child>._signal.<ns> (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"When Child Nameservers Are In DNSSEC-signed Zones"), which is possible
+// only when canSignal: this server is primary for a zone one of the child's
+// NS signal names falls in. A proxy
 // never can -- _signal lives in the nameserver's zone, which a secondary
 // proxying for a clueless primary does not control -- so proxy implies
 // !canSignal on every path, BADKEY recovery included.
@@ -27,7 +28,7 @@ func childBootstrapMethods(proxy, canSignal bool) []string {
 	}
 	out := make([]string, 0, len(methods))
 	for _, m := range methods {
-		if m != "at-ns" {
+		if m != "via-ns" {
 			out = append(out, m)
 		}
 	}
@@ -41,7 +42,7 @@ func configuredChildBootstrapMethods() []string {
 	if methods := ParentSyncConfig().CompiledMethods; methods != nil {
 		return methods
 	}
-	return []string{"at-apex", "at-ns"}
+	return []string{"at-apex", "via-ns"}
 }
 
 func (zd *ZoneData) zoneChildBootstrapMethods() []string {
@@ -50,8 +51,8 @@ func (zd *ZoneData) zoneChildBootstrapMethods() []string {
 	methods := childBootstrapMethods(proxy, canSignal)
 	if zd != nil && !proxy && !canSignal {
 		for _, m := range configuredChildBootstrapMethods() {
-			if m == "at-ns" {
-				lgHandler.Info("at-ns dropped from the SIG(0) bootstrap willing list: no NS of the zone has its _sig0key._signal name in a zone this server is primary for",
+			if m == "via-ns" {
+				lgHandler.Info("via-ns dropped from the SIG(0) bootstrap willing list: no NS of the zone has its _sig0key._signal name in a zone this server is primary for",
 					"zone", zd.ZoneName, "willing", methods)
 				break
 			}
@@ -89,27 +90,40 @@ func strongestBootstrapMethod(methods []string) string {
 	return ""
 }
 
-func splitBootstrapMethods(data string) []string {
-	if data == "" {
-		return []string{}
+// advertisesOnlyManual reports whether manual is the one method in
+// advertised (the methods the child recognizes; bootstrapMethodNames).
+func advertisesOnlyManual(advertised []string) bool {
+	if len(advertised) == 0 {
+		return false
 	}
-	var out []string
-	for _, p := range strings.Split(data, ",") {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
+	for _, m := range advertised {
+		if m != "manual" {
+			return false
 		}
 	}
-	return out
+	return true
 }
 
 // selectChildBootstrapMethod picks the strongest method the child can satisfy.
 // When advertisedPresent is false (no SVCB), it falls back to the child's
 // configured methods.
+//
+// A parent that advertises manual and no other method the child knows is
+// taken up even when the child's list leaves manual out. The child's part of
+// manual bootstrap is the bootstrap UPDATE alone, which starts every method
+// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Bootstrapping the Child's
+// Key": "In both cases, it is initiated by the child issuing a self-signed
+// DNS UPDATE"): it publishes nothing and lowers nothing, and without it the
+// parent never holds the key its operator is to trust. An automatic method
+// the child declined is not overridden that way, and an empty list still
+// refuses every method.
 func selectChildBootstrapMethod(advertised []string, advertisedPresent bool, willing []string) (string, error) {
 	pool := willing
 	if advertisedPresent {
 		pool = intersectBootstrapMethods(advertised, willing)
+		if len(pool) == 0 && len(willing) > 0 && advertisesOnlyManual(advertised) {
+			pool = []string{"manual"}
+		}
 	}
 	m := strongestBootstrapMethod(pool)
 	if m == "" {
@@ -123,15 +137,18 @@ func selectChildBootstrapMethod(advertised []string, advertisedPresent bool, wil
 }
 
 // advertisedBootstrapMethods returns the parent's SVCB bootstrap advertisement
-// at the DSYNC UPDATE target. present=false means there is no advertisement
-// the child may act on: none is published, or the advertisement is
-// unauthenticated -- the DSYNC lookup that named the target or the SVCB
-// lookup itself did not DNSSEC-validate -- and allow-insecure is off. An
-// unauthenticated advertisement is ignored, not honoured, so a forged
-// SVCB can neither talk the child out of bootstrapping (an empty or
-// manual-only set refuses) nor into a method it did not choose; the caller
-// then falls back to the child's own configured list, exactly as for a parent
-// that publishes no advertisement.
+// at the DSYNC UPDATE target (readBootstrapSVCB): the mnemonics of the
+// methods it lists that this version knows, the others ignored.
+// present=false means there is no advertisement the child may act on: none is
+// published (no ServiceMode record with TargetName "." carries a `bootstrap`
+// SvcParam), the RRset is malformed and so rejected (RFC 9460 §2.2), or the
+// advertisement is unauthenticated -- the DSYNC lookup that named the target
+// or the SVCB lookup itself did not DNSSEC-validate -- and allow-insecure is
+// off. An unauthenticated advertisement is ignored, not honoured, so a
+// forged SVCB can neither talk the child out of bootstrapping (a set that
+// does not intersect the child's list refuses) nor into a method it did not
+// choose; the caller then falls back to the child's own configured list,
+// exactly as for a parent that publishes no advertisement.
 //
 // The third result separates "the parent publishes no advertisement" from
 // "the lookup failed": the former falls back to the child's list, the latter
@@ -148,23 +165,45 @@ func advertisedBootstrapMethods(ctx context.Context, imr *Imr, target *DsyncTarg
 	if lerr != nil {
 		return nil, false, lerr
 	}
-	data, count := publishedBootstrapSVCBData(rrs)
-	if count == 0 {
+	adv, found, ignored, merr := readBootstrapSVCB(rrs)
+	if ignored > 0 {
+		lgHandler.Info("ignoring SVCB records at the DSYNC UPDATE target that are not in ServiceMode with TargetName \".\"",
+			"target", target.Name, "ignored", ignored)
+	}
+	if merr != nil {
+		lgHandler.Warn("ignoring the SVCB RRset at the DSYNC UPDATE target: a record in it is malformed; falling back to the configured bootstrap methods",
+			"target", target.Name, "err", merr)
 		return nil, false, nil
 	}
+	if !found {
+		return nil, false, nil
+	}
+	advertised := formatBootstrapMethods(adv.Methods)
 	// A bogus verdict, on the SVCB or on the DSYNC that named the target, is
 	// a failed chain of trust: ignored whatever allow-insecure says.
 	if target.Bogus || resp.ValidationState == cache.ValidationStateBogus {
 		lgHandler.Warn("ignoring SVCB bootstrap advertisement: DNSSEC validation FAILED (bogus), which no setting waives; falling back to the configured bootstrap methods",
-			"target", target.Name, "advertised", data, "dsyncBogus", target.Bogus, "svcbBogus", resp.ValidationState == cache.ValidationStateBogus)
+			"target", target.Name, "advertised", advertised, "dsyncBogus", target.Bogus, "svcbBogus", resp.ValidationState == cache.ValidationStateBogus)
 		return nil, false, nil
 	}
 	if !bootstrapAdvertisementUsable(target.Validated, resp.Validated, allowInsecure) {
 		lgHandler.Warn("ignoring unauthenticated SVCB bootstrap advertisement; falling back to the configured bootstrap methods (set "+allowInsecureKnob+" to act on it)",
-			"target", target.Name, "advertised", data, "dsyncValidated", target.Validated, "svcbValidated", resp.Validated)
+			"target", target.Name, "advertised", advertised, "dsyncValidated", target.Validated, "svcbValidated", resp.Validated)
 		return nil, false, nil
 	}
-	return splitBootstrapMethods(data), true, nil
+	if len(adv.Alpn) > 0 {
+		// Sending over DoT, DoQ or DoH is not implemented yet. TCP to the
+		// DSYNC target and port always reaches the receiver (§"Publishing
+		// Supported Bootstrap Methods"), so the announcement changes nothing.
+		lgHandler.Info("the UPDATE Receiver also takes UPDATEs over encrypted transports; this child sends over TCP",
+			"target", target.Name, "alpn", strings.Join(adv.Alpn, ","), "port", adv.Port, "dohpath", adv.DoHPath)
+	}
+	known := bootstrapMethodNames(adv.Methods)
+	if len(known) < len(adv.Methods) {
+		lgHandler.Info("ignoring bootstrap methods this version does not recognize",
+			"target", target.Name, "advertised", advertised, "recognized", strings.Join(known, ","))
+	}
+	return known, true, nil
 }
 
 // errBootstrapAdvertisementLookup marks a failed (not merely empty) SVCB

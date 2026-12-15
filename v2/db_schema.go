@@ -402,7 +402,7 @@ UNIQUE (keyname)
 	// so the two queries this table exists for -- everything published FOR a
 	// zone, everything published INTO a target -- are column reads.
 	//
-	// source is "hsyncparam" (the transfer-driven republisher) or "at-ns" (the
+	// source is "hsyncparam" (the transfer-driven republisher) or "via-ns" (the
 	// child's own SIG(0) bootstrap ceremony); withdrawal asks different
 	// questions of the two. They cannot collide in practice -- the republisher
 	// acts on a zone we are secondary for, the ceremony on our own -- so a

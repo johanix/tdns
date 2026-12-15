@@ -162,11 +162,13 @@ it once at the primary.
    once per zone, before the first proxied UPDATE, and then starts proxying.
 
 **READY means "the agent can sign", not "the parent trusts it".** The ceremony
-is a separate step and can be refused: the parent may require manual bootstrap,
-or its advertised bootstrap methods may not intersect the agent's
-`parentsync.update.bootstrap.methods` (a proxy drops `at-ns` from that
-set, since RFC 9615 `_signal` names live in the nameserver's zone). Either way
-the UPDATE scheme is skipped and the log says which; NOTIFY may still apply.
+is a separate step and can be refused: the parent's advertised bootstrap
+methods may not intersect the agent's `parentsync.update.bootstrap.methods`
+(a proxy drops `via-ns` from that set, since RFC 9615 `_signal` names live in
+the nameserver's zone). The UPDATE scheme is then skipped and the log says
+why; NOTIFY may still apply. A parent that advertises `manual` alone does get
+the ceremony: its operator then has to trust the key before the parent takes
+the agent's UPDATEs.
 Once the parent does trust the key, a later `BADKEY` re-runs the ceremony
 automatically, with no operator action.
 

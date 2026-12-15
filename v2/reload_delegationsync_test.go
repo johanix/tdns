@@ -15,7 +15,7 @@ delegationsync:
   policies:
     default:
       bootstrap:
-        mechanisms: [at-ns]
+        mechanisms: [via-ns]
         retry:
           max-attempts: 2
           interval: 7s
@@ -35,7 +35,7 @@ delegationsync:
 		t.Fatal(err)
 	}
 	p, ok := lookupDelegationPolicy("default")
-	if !ok || len(p.Mechanisms) != 1 || p.Mechanisms[0] != "at-ns" {
+	if !ok || len(p.Mechanisms) != 1 || p.Mechanisms[0] != "via-ns" {
 		t.Fatalf("reloaded policy: %+v", p)
 	}
 	if p.RetryInterval != 7*time.Second || p.RetryMaxAttempts != 2 {
@@ -56,7 +56,7 @@ delegationsync:
 		t.Fatal("unknown mechanism must fail the reload")
 	}
 	p, _ = lookupDelegationPolicy("default")
-	if len(p.Mechanisms) != 1 || p.Mechanisms[0] != "at-ns" {
+	if len(p.Mechanisms) != 1 || p.Mechanisms[0] != "via-ns" {
 		t.Fatalf("failed reload must keep previous policy, got %+v", p)
 	}
 }

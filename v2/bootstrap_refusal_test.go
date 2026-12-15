@@ -9,9 +9,9 @@ import (
 )
 
 // #569: the two verification mechanisms fetch the same key under different
-// owner names -- at-ns deliberately re-owns the child's apex KEY to the RFC 9615
+// owner names -- via-ns deliberately re-owns the child's apex KEY to the RFC 9615
 // signal name, because that re-owning IS the mechanism. Comparing rendered RRs
-// therefore never matched, so at-ns could not verify a key in any configuration
+// therefore never matched, so via-ns could not verify a key in any configuration
 // and the log reported "key not found" about a record that was present and
 // validating.
 func TestMatchKeyRRComparesTheKeyNotTheRecordCarryingIt(t *testing.T) {
@@ -30,7 +30,7 @@ func TestMatchKeyRRComparesTheKeyNotTheRecordCarryingIt(t *testing.T) {
 		have []dns.RR
 	}{
 		{"the child's own apex copy", []dns.RR{apex}},
-		{"re-owned to the signal name (at-ns)", []dns.RR{signal}},
+		{"re-owned to the signal name (via-ns)", []dns.RR{signal}},
 		{"served from a warm cache with a decremented TTL", []dns.RR{aged}},
 		{"among other records", []dns.RR{aged, signal}},
 	} {

@@ -56,7 +56,7 @@ func TestScanCDSOnlyAnExactDeleteDeletes(t *testing.T) {
 	realCDS := func(child string) string {
 		return child + " 3600 IN CDS 12345 13 2 3f8a1f4c7b0d6c9e8a2b5d4f3e1c0b9a8d7c6e5f4a3b2c1d0e9f8a7b6c5d4e3f"
 	}
-	atNS := DelegationPolicy{Name: "ns-only", Mechanisms: []string{"at-ns"}, RequireDnssec: true}
+	viaNS := DelegationPolicy{Name: "ns-only", Mechanisms: []string{"via-ns"}, RequireDnssec: true}
 
 	for i, tc := range []struct {
 		name       string
@@ -79,7 +79,7 @@ func TestScanCDSOnlyAnExactDeleteDeletes(t *testing.T) {
 			served: func(c string) []string { return []string{c + " 3600 IN CDS 0 0 0 01"} }},
 		{name: "two delete records", pol: trustLax(), hasDS: true,
 			served: func(c string) []string { return []string{c + deleteCDS, c + deleteCDS} }},
-		{name: "under at-ns (RFC 9615), without a DS: refused before the signaling names", pol: atNS,
+		{name: "under via-ns (RFC 9615), without a DS: refused before the signaling names", pol: viaNS,
 			served: func(c string) []string { return []string{c + deleteCDS, realCDS(c)} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -102,7 +102,7 @@ func TestScanCDSOnlyAnExactDeleteDeletes(t *testing.T) {
 				return
 			}
 			assertRefused(t, resp, "RFC 8078")
-			if tc.pol.Name == atNS.Name && len(n.validated) != 0 {
+			if tc.pol.Name == viaNS.Name && len(n.validated) != 0 {
 				t.Errorf("validated %v for a set refused on its shape", n.validated)
 			}
 		})
