@@ -1525,7 +1525,7 @@ func (zd *ZoneData) stageZoneUpdateLocked(ur UpdateRequest, dak *DnssecKeys, cla
 
 		dup := false
 		for _, oldrr := range rrset.RRs {
-			if dns.IsDuplicate(oldrr, rrcopy) {
+			if core.IsDuplicate(oldrr, rrcopy) {
 				lg.Debug("ApplyZoneUpdateToZoneData: not adding duplicate", "rrtype", rrtypestr, "rr", rrcopy.String())
 				dup = true
 				break
@@ -1542,7 +1542,7 @@ func (zd *ZoneData) stageZoneUpdateLocked(ur UpdateRequest, dak *DnssecKeys, cla
 		// RR's TTL wins: over DDNS that is the update-policy TTL (the parent
 		// decides how long child data is cached), on the API and internal
 		// channels it is the TTL the caller chose deliberately. Also applied
-		// when the add was a duplicate: dns.IsDuplicate ignores the TTL, so
+		// when the add was a duplicate: core.IsDuplicate ignores the TTL, so
 		// re-adding an existing RR is how a mixed-TTL RRset gets repaired.
 		// The RRs are safe to mutate: cloneRRset above deep-copies them. #767
 		if setRRsetTTL(&rrset, rrcopy.Header().Ttl) {

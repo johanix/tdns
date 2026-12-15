@@ -17,6 +17,7 @@ apply to every TDNS application (config file location, `include:`, the
 - [Zone templates](#zone-templates)
 - [The listeners and authengine blocks](#the-listeners-and-authengine-blocks)
 - [The transport signal: service.transport](#the-transport-signal-servicetransport)
+- [Zone sizes and a cap on incoming transfers](#zone-sizes-and-a-cap-on-incoming-transfers)
 - [DNSSEC policies](#dnssec-policies)
 
 ## Minimal working example
@@ -466,6 +467,8 @@ A zone is one entry in the top-level `zones:` list.
 | `multisigner` | string | names an entry in `multisigner:` |
 | `updatepolicy` | block | DNS UPDATE authorization |
 | `delegationbackend` | string | required if the zone accepts child updates |
+| `ixfr-chain-max-records` | int | IXFR history: records, default 100000; see below |
+| `ixfr-chain-max-deltas` | int | IXFR history: deltas, default 50; see below |
 
 Note the spellings: **`dnssecpolicy`**, **`delegationpolicy`** and
 **`multisigner`**, each one word. `dnssec_policy`, `dnssec-policy` and
@@ -485,6 +488,25 @@ The two policy references look alike and fail differently, deliberately:
 a template, and names the template rather than only the zones it poisoned. See
 [Delegation sync](special-features.md#1-automatic-delegation-synchronization) for what a
 delegation policy contains.
+
+### IXFR history
+
+A primary keeps the differences between its recent versions, so that a
+downstream that is a little behind gets an IXFR (RFC 1995) instead of the whole
+zone. Two settings of the zone bound what is kept:
+
+- `ixfr-chain-max-records` — the records removed or added, all deltas together.
+  A changed record counts twice: once removed, once added.
+- `ixfr-chain-max-deltas` — the deltas, one for each serial.
+
+**0 or unset takes the default; negative in either keeps no history.** The
+oldest deltas are dropped first. A single delta with more records than the limit
+leaves no history at all, and every downstream then gets a full transfer until it
+builds up again. A config reload changes the limits from the zone's next version
+on. A record held costs roughly 200 bytes of memory, per zone.
+
+A zone with many small changes reaches the delta limit long before the record
+limit: a zone published once a minute keeps 50 minutes of history by default.
 
 ### store
 
@@ -651,7 +673,7 @@ and it is what `wire-cache-max-bytes` bounds:
         wire-cache-max-bytes: 67108864   # 0/unset = 64 MiB, negative = off
 ```
 
-Same convention as `ixfr-chain-max-bytes`: **0 or unset takes the default,
+Same convention as `ixfr-chain-max-records`: **0 or unset takes the default,
 negative disables caching entirely.**
 
 The budget exists because the saving and the memory cost both scale with zone
@@ -1409,6 +1431,45 @@ the query carries a KeyState option, so a client takes it as a hint. Without
 verifies an endpoint found this way, and no special-use name is
 registered. `authoritative-arpa: false` turns it off, and those names are
 then answered as before.
+
+## Zone sizes and a cap on incoming transfers
+
+A secondary loads what its primary sends, into the memory of the process
+that serves every other zone. `service.maxtransferrecords` caps the records
+a zone may be given by its incoming transfers, AXFR and IXFR alike, for every
+zone:
+
+```yaml
+service:
+   maxtransferrecords: 2000000   # 0, the default, is no cap
+```
+
+A transfer that passes the cap is stopped at once. One that came in under it
+is refused all the same if the zone it would leave has more records than the
+cap: an IXFR that grows the zone past it, or a transfer that the records the
+server carries over (its own keys, say) would take past it. Either way the
+zone keeps the copy it serves, at its serial; a zone with no copy yet stays
+without data. Lowering the cap below a zone's size refuses its next
+transfer, until the primary sends a zone that fits.
+
+The refusal is the zone's refresh error, and a WARN names the zone, the
+upstream, the serial and the count reached. That serial is not transferred
+again: a refresh or a NOTIFY that finds the primary still at it does nothing,
+until the primary has a newer serial or the cap is raised above the one that
+refused. An IXFR answered with a difference sequence over the cap is followed
+by an AXFR, as any unusable delta is, since a delta measures a change and not
+the zone; an IXFR whose result is over the cap is not, as the AXFR would leave
+the same zone. While there is a cap, a zone with no count asks for an AXFR
+rather than an IXFR, which counts it. A reload changes the cap for the next
+transfer. Refusals are kept in memory and forgotten at a restart.
+
+`tdns-cli auth stats zone-sizes` lists each zone's serial and record count,
+largest first, and the transfers the cap refused (`--json` for the report as
+the API gives it). The count is of what arrived, every record including
+signatures and the SOA, from a transfer, an IXFR's changes, the zone file,
+and the records a refresh carries over. It is kept as the records arrive,
+never recounted; signatures this server makes and changes made by DNS UPDATE
+are not in it.
 
 ## DNSSEC policies
 

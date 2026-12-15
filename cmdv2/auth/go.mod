@@ -1,6 +1,6 @@
 module tdns-auth
 
-go 1.25.2
+go 1.27
 
 replace (
 	github.com/johanix/tdns/v2 => ../../v2

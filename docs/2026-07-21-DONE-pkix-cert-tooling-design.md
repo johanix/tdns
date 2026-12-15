@@ -28,7 +28,7 @@ PKIX is already implemented in both directions; this section exists so the "loos
 ends" are understood as a delta, not a rebuild.
 
 - **Secondary → primary (Strict TLS).** `ClientTLSConfigForPeer`
-  (`v2/xot.go`, `case TLSAuthPKIX`) loads `ca-file` into `RootCAs` (or falls back
+  (`v2/xfr/xot.go`, `ClientTLSConfig`, `case TLSAuthPKIX`) loads `ca-file` into `RootCAs` (or falls back
   to system roots), sets `ServerName` from `tls-name`/addr, and relies on
   crypto/tls's standard chain + hostname/IP-SAN verification. This is the
   equivalent of BIND 9's Strict TLS with `ca-file` + `remote-hostname`
@@ -46,8 +46,8 @@ ends" are understood as a delta, not a rebuild.
   `tdns.ClientTLSConfigForPeer` for both queries and transfers
   (`cmdv2/dog/dog.go`, `buildDogTLSConfig`).
 - **Config validation.** `ca-file` is checked for readability and at least one
-  CERTIFICATE PEM block at load (`v2/xot.go`, `checkPEMCertFile`, called from
-  `validatePeerXoT`).
+  CERTIFICATE PEM block at load (`v2/xfr/xot.go`, `CheckPEMCertFile`, called from
+  `ValidatePeerXoT`).
 
 ### 1.2 Loose ends
 
@@ -239,7 +239,7 @@ All stdlib, no new dependencies:
 - Output: PEM for cert (`CERTIFICATE`) and key (`PRIVATE KEY`, PKCS#8 via
   `x509.MarshalPKCS8PrivateKey`). **Key files written `0600`; refuse to overwrite
   an existing key without `--force`.**
-- Reuse: `SPKISHA256` (`v2/xot.go`) and `NewTlsaRR` (`v2/ops_tlsa.go`) already
+- Reuse: `SPKISHA256` (`v2/xfr/xot.go`) and `NewTlsaRR` (`v2/ops_tlsa.go`) already
   exist and produce exactly the values pin/DANE modes consume — the CLI must not
   reimplement hashing.
 

@@ -239,6 +239,12 @@ type ServiceConf struct {
 	PprofAddress string        `yaml:"pprof-address" mapstructure:"pprof-address"`
 	Identities   []string      // this is a strawman attempt at deciding on what name to publish the ALPN
 	Transport    TransportConf `yaml:"transport"`
+	// MaxTransferRecords is the most records one incoming transfer may bring
+	// in, for every zone; 0, the default, is no cap (tdns#1321). What the
+	// transfers read is the runtime config's copy
+	// (RuntimeConfig.MaxTransferRecords), built from this field, which a
+	// refused reload puts back as it was.
+	MaxTransferRecords int `yaml:"maxtransferrecords" mapstructure:"maxtransferrecords"`
 }
 
 type TransportConf struct {
@@ -1140,6 +1146,9 @@ func (conf *Config) reloadConfig(confirm bool) (string, error) {
 	// admin again, from a config that was refused.
 	runningApiServer := conf.ApiServer
 	runningApiServer.Addresses = slices.Clone(conf.ApiServer.Addresses)
+	// service.maxtransferrecords, for the same reason as the journal: the
+	// runtime-config snapshot is built from it.
+	runningMaxTransferRecords := conf.Service.MaxTransferRecords
 	err := conf.ParseConfig(true) // true: reload, not initial parsing
 	if err != nil {
 		lgConfig.Error("error parsing config", "err", err)
@@ -1149,6 +1158,7 @@ func (conf *Config) reloadConfig(confirm bool) (string, error) {
 		Templates, conf.Templates = runningTemplates, runningTemplateList
 		conf.Journal = runningJournal
 		conf.ApiServer = runningApiServer
+		conf.Service.MaxTransferRecords = runningMaxTransferRecords
 	}
 	// Rebuild the TSIG store ONLY after a successful parse. With KeyDB, reconcile
 	// config keys in place (§6).
