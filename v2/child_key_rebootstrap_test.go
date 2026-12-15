@@ -5,6 +5,7 @@ package tdns
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -309,5 +310,50 @@ func TestAQueuedResendKeepsItsDelAnyKey(t *testing.T) {
 	r03WantAnswer(t, "re-sent plain ADD", ans, dns.RcodeSuccess, 0)
 	if !replacesOthers(t, kdb, key) {
 		t.Error("a re-send without DEL ANY KEY took back the one sent earlier")
+	}
+}
+
+// A queued key promoted, replaced or removed between the classification of a
+// re-sent bootstrap UPDATE and the recording of its DEL ANY KEY: the DEL is
+// not recorded, and errQueuedKeyChanged has the responder answer SERVFAIL,
+// so the child sends the UPDATE again instead of being told NOERROR while its
+// other keys stay trusted.
+func TestAQueuedKeyThatChangedRefusesTheResentDel(t *testing.T) {
+	other := numberedKey(t, cuChild, 7)
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, kdb *KeyDB, key *dns.KEY)
+	}{
+		{"promoted", func(t *testing.T, kdb *KeyDB, key *dns.KEY) {
+			if _, err := kdb.Exec(`UPDATE Sig0TrustStore SET trusted=1 WHERE zonename=? AND keyid=?`,
+				key.Hdr.Name, key.KeyTag()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"replaced by another key", func(t *testing.T, kdb *KeyDB, key *dns.KEY) {
+			if _, err := kdb.Exec(`UPDATE Sig0TrustStore SET keyrr=? WHERE zonename=? AND keyid=?`,
+				other.String(), key.Hdr.Name, key.KeyTag()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"removed", func(t *testing.T, kdb *KeyDB, key *dns.KEY) {
+			if _, err := kdb.Exec(`DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`,
+				key.Hdr.Name, key.KeyTag()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kdb := newTestKeyDB(t)
+			key := numberedKey(t, cuChild, 1)
+			r03StoreKey(t, kdb, key, false)
+			tc.change(t, kdb, key)
+			if err := kdb.keepQueuedKeyDel(key.Hdr.Name, key.KeyTag(), key); !errors.Is(err, errQueuedKeyChanged) {
+				t.Fatalf("keepQueuedKeyDel: %v, want errQueuedKeyChanged", err)
+			}
+			if tc.name != "removed" && replacesOthers(t, kdb, key) {
+				t.Error("the DEL ANY KEY was recorded on a row that no longer holds the queued key")
+			}
+		})
 	}
 }
