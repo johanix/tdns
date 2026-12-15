@@ -274,6 +274,11 @@ func (zd *ZoneData) nullUpdateKeyState(ctx context.Context, pkc *PrivateKeyCache
 	return keyStateFromNullUpdate(pkc.KeyRR.KeyTag(), rcode, ur)
 }
 
+// settleClaimed runs once settlePendingRolloverAfterBADKEY holds the roll
+// claim, before it reads the keys again. A test replaces it to finish a roll
+// in between.
+var settleClaimed = func() {}
+
 // settlePendingRolloverAfterBADKEY looks, after a BADKEY for the zone's active
 // key, for a roll whose answer was lost (pendingRolloverKeys), and asks the
 // parent about each pending key, newest first. settled: the parent trusts one,
@@ -281,9 +286,16 @@ func (zd *ZoneData) nullUpdateKeyState(ctx context.Context, pkc *PrivateKeyCache
 // the old one retired, and the UPDATE's retry signs with it. Not settled, nil
 // error: no pending key explains the BADKEY (none, or the parent knows none of
 // them), and the caller re-uploads the active key. An error: an answer that
-// cannot be acted on yet (errBootstrapTransient, the retry asks again), or a
-// parent that holds a pending key without trusting it, which leaves the roll
-// to an operator.
+// cannot be acted on yet (errBootstrapTransient, the retry asks again). That
+// includes REFUSED for a pending key: the parent holds it without trusting it,
+// or refused for a reason of the moment, such as its null UPDATE rate limit
+// (§"Interpretation of the Response": a single REFUSED is not a signal to
+// stop). Either way the active key is not bootstrapped over it.
+//
+// The pending keys and the active key that are acted on are read under the
+// roll claim, so that a roll finished just before cannot leave a key read as
+// pending that is the active key by now. A look without the claim comes
+// first, so that a BADKEY with no roll pending does not wait for the claim.
 func (zd *ZoneData) settlePendingRolloverAfterBADKEY(ctx context.Context,
 	ask func(context.Context, *PrivateKeyCache) (*edns0.KeyStateOption, error)) (settled bool, err error) {
 	if zd == nil || zd.KeyDB == nil {
@@ -301,6 +313,13 @@ func (zd *ZoneData) settlePendingRolloverAfterBADKEY(ctx context.Context,
 		return false, fmt.Errorf("%w: %v", errBootstrapTransient, err)
 	}
 	defer release()
+	settleClaimed()
+	if pending, err = zd.pendingRolloverKeys(); err != nil {
+		return false, fmt.Errorf("%w: looking for an unfinished SIG(0) roll: %v", errBootstrapTransient, err)
+	}
+	if len(pending) == 0 {
+		return false, nil
+	}
 	sak, err := zd.KeyDB.GetSig0Keys(zd.ZoneName, Sig0StateActive)
 	if err != nil {
 		return false, fmt.Errorf("%w: %v", errBootstrapTransient, err)
@@ -311,6 +330,10 @@ func (zd *ZoneData) settlePendingRolloverAfterBADKEY(ctx context.Context,
 	oldkey := sak.Keys[0]
 	for _, pkc := range pending {
 		keyid := pkc.KeyRR.KeyTag()
+		if keyid == oldkey.KeyRR.KeyTag() {
+			// Finishing a roll to the active key would retire it.
+			continue
+		}
 		ks, kerr := ask(ctx, pkc)
 		if kerr != nil {
 			return false, fmt.Errorf("%w: asking the parent about key %d of an unfinished roll: %v", errBootstrapTransient, keyid, kerr)
@@ -326,9 +349,9 @@ func (zd *ZoneData) settlePendingRolloverAfterBADKEY(ctx context.Context,
 		case edns0.KeyStateUnknown:
 			continue
 		default:
-			return false, fmt.Errorf("the parent does not know the zone's active SIG(0) key %d and holds key %d of an unfinished roll without trusting it%s; "+
-				"not bootstrapping key %d over it. Run roll-key to settle the roll",
-				oldkey.KeyRR.KeyTag(), keyid, edeSuffix(ks.ExtraText), oldkey.KeyRR.KeyTag())
+			return false, fmt.Errorf("%w: the parent does not know the zone's active SIG(0) key %d and answered REFUSED about key %d of an unfinished roll%s; "+
+				"not bootstrapping key %d over it. If it stays so, run roll-key to settle the roll",
+				errBootstrapTransient, oldkey.KeyRR.KeyTag(), keyid, edeSuffix(ks.ExtraText), oldkey.KeyRR.KeyTag())
 		}
 	}
 	return false, nil

@@ -375,10 +375,10 @@ var rolloverRetryDelay = delegationSyncInitialDelay
 // Response"). Only no answer, SERVFAIL and BADTIME are retried; any other
 // answer is the parent's word on the roll and is returned at once, for the
 // caller to act on by its RCODE. A parent that answered only SERVFAIL or
-// BADTIME has its last answer returned. unanswered says some attempt got no
-// answer, so an earlier attempt may have been applied whatever the last
-// answer says. err is no answer at all after every attempt, or an UPDATE that
-// could not be signed.
+// BADTIME has its last answer returned. unanswered says some attempt, or some
+// address of an attempt that another address answered, got no answer, so the
+// UPDATE may have been applied there whatever the answer says. err is no
+// answer at all after every attempt, or an UPDATE that could not be signed.
 func (zd *ZoneData) sendRolloverUpdate(ctx context.Context, m *dns.Msg, sak *Sig0ActiveKeys, addrs []string) (rcode int, ur UpdateResult, unanswered bool, err error) {
 	answered := false
 	err = retryWithBackoff(ctx, delegationSyncMaxRetries, rolloverRetryDelay, func(attempt int) (bool, error) {
@@ -394,6 +394,13 @@ func (zd *ZoneData) sendRolloverUpdate(ctx context.Context, m *dns.Msg, sak *Sig
 			return false, serr
 		}
 		rcode, ur, answered = r, u, true
+		if dst := unansweredAddress(u); dst != "" {
+			// SendUpdate tries the next address after one that does not
+			// answer, and returns what the next one said.
+			unanswered = true
+			lgHandler.Warn("RolloverSig0KeyWithParent: one of the parent's addresses did not answer; another did",
+				"zone", zd.ZoneName, "attempt", attempt, "unanswered", dst, "rcode", rcodeName(r))
+		}
 		switch rcode {
 		case dns.RcodeServerFailure:
 			lgHandler.Warn("RolloverSig0KeyWithParent: the parent answered SERVFAIL, will retry",
@@ -413,6 +420,18 @@ func (zd *ZoneData) sendRolloverUpdate(ctx context.Context, m *dns.Msg, sak *Sig
 		return rcode, ur, unanswered, nil
 	}
 	return 0, ur, unanswered, err
+}
+
+// unansweredAddress is an address of ur's target that gave no DNS answer at
+// all (TargetStatus: an error, and no RCODE), or "" when every address tried
+// answered.
+func unansweredAddress(ur UpdateResult) string {
+	for dst, ts := range ur.TargetStatus {
+		if ts.Error && ts.Rcode == dns.RcodeSuccess {
+			return dst
+		}
+	}
+	return ""
 }
 
 // beginSig0Rollover claims zone for one SIG(0) rollover, and the func it
@@ -440,6 +459,12 @@ func (kdb *KeyDB) beginSig0Rollover(zone string) (func(), error) {
 // sig0RolloverCreator marks the keys a SIG(0) rollover makes. One left in
 // state created is a roll whose outcome at the parent is not known yet.
 const sig0RolloverCreator = "rollover-sig0"
+
+// sig0RolloverAddCreator marks the keys action "add" makes. The parent holds
+// such a key beside the old one, so it is no unfinished roll: a later roll
+// must not finish it (pendingRolloverKeys), or the zone would switch to it
+// and leave the old key trusted at the parent.
+const sig0RolloverAddCreator = "rollover-sig0-add"
 
 // RolloverSig0KeyWithParent rolls the zone's SIG(0) key at the parent in the
 // shape of draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Rolling the SIG(0)
@@ -518,13 +543,17 @@ func (zd *ZoneData) RolloverSig0KeyWithParent(ctx context.Context, alg uint8, ac
 	// 4. Generate a new key. With a nil tx Sig0KeyMgmt commits it in a short
 	// transaction of its own. The key is taken from the result: a query for
 	// created keys can find an older one.
+	creator := sig0RolloverCreator
+	if action == "add" {
+		creator = sig0RolloverAddCreator
+	}
 	kpresp, err := zd.KeyDB.Sig0KeyMgmt(nil, KeystorePost{
 		Command:    "sig0-mgmt",
 		SubCommand: "generate",
 		Zone:       zd.ZoneName,
 		Algorithm:  alg,
 		State:      Sig0StateCreated,
-		Creator:    sig0RolloverCreator,
+		Creator:    creator,
 	})
 	if err != nil {
 		return "", 0, 0, UpdateResult{}, fmt.Errorf("zone %s: failed to generate keypair: %v", zd.ZoneName, err)
@@ -674,9 +703,10 @@ func (zd *ZoneData) rolloverAfterBADKEY(ctx context.Context, pkc, oldkey *Privat
 }
 
 // finishSig0Rollover makes the new key pkc active and retires oldkey, here,
-// once the parent trusts the new key, and publishes it: at the apex, and
-// wherever a via-ns bootstrap put the old one. note says how the roll was
-// learnt to be applied, when not by its own NOERROR.
+// once the parent trusts the new key, and publishes it: at the apex (unless
+// the zone says dont-publish-key), and wherever a via-ns bootstrap put the
+// old one. note says how the roll was learnt to be applied, when not by its
+// own NOERROR.
 func (zd *ZoneData) finishSig0Rollover(ctx context.Context, pkc, oldkey *PrivateKeyCache, ur UpdateResult, note string) (string, uint16, uint16, UpdateResult, error) {
 	oldkeyid, newkeyid := oldkey.KeyRR.KeyTag(), pkc.KeyRR.KeyTag()
 	if err := zd.activateRolledSig0Key(pkc, oldkey); err != nil {
@@ -691,7 +721,12 @@ func (zd *ZoneData) finishSig0Rollover(ctx context.Context, pkc, oldkey *Private
 	}
 
 	newSak := &Sig0ActiveKeys{Keys: []*PrivateKeyCache{pkc}}
-	if err := zd.PublishKeyRRs(newSak); err != nil {
+	if zd.Option(OptDontPublishKey) {
+		// The zone's choice, as in Sig0KeyPreparation: not a failure, and
+		// not a reason to skip the rest (a re-bootstrap may follow).
+		lgHandler.Info("RolloverSig0KeyWithParent: dont-publish-key is set, the new key is not published at the apex",
+			"zone", zd.ZoneName, "newKeyid", newkeyid)
+	} else if err := zd.PublishKeyRRs(newSak); err != nil {
 		msg := fmt.Sprintf("zone %s: failed to publish new key: %v", zd.ZoneName, err)
 		zd.Logger.Print(msg)
 		return "", oldkeyid, newkeyid, ur, errors.New(msg)

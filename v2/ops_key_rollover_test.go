@@ -31,6 +31,7 @@ ns.other.example.	3600	IN	A	192.0.2.2
 type rolloverAnswer struct {
 	rcode int
 	err   error
+	ur    UpdateResult // what SendUpdate returns beside the rcode
 }
 
 // unansweredRoll is what a parent that never answers gives a rollover UPDATE:
@@ -71,7 +72,7 @@ func (fp *rolloverParent) send(ctx context.Context, m *dns.Msg, zone string, add
 	}
 	a := fp.answers[0]
 	fp.answers = fp.answers[1:]
-	return a.rcode, UpdateResult{}, a.err
+	return a.rcode, a.ur, a.err
 }
 
 // newRolloverZone builds a zone with one active SIG(0) key in a real keystore
@@ -498,6 +499,7 @@ func TestRolloverResumesAnUnfinishedRoll(t *testing.T) {
 			zd, kdb, fp := newRolloverZone(t, tc.answers...)
 			oldid := activeSig0KeyTag(t, kdb, zd.ZoneName)
 			pending := generateRolloverKey(t, kdb, zd.ZoneName)
+			pendingKey := sig0KeyRDATA(t, kdb, zd.ZoneName, pending)
 
 			_, _, gotNew, _, err := zd.RolloverSig0KeyWithParent(context.Background(), dns.ED25519, "complete")
 			if err != nil {
@@ -514,14 +516,58 @@ func TestRolloverResumesAnUnfinishedRoll(t *testing.T) {
 				}
 				return
 			}
-			if _, present := states[pending]; present {
+			// Key material, not key tags: the fresh key may be given the tag
+			// of the pending key it replaces, which is free once that is gone.
+			if zoneHoldsSig0Key(t, kdb, zd.ZoneName, pendingKey) {
 				t.Errorf("the pending key %d the parent does not know is still in the keystore: %v", pending, states)
 			}
-			if gotNew == pending || states[gotNew] != Sig0StateActive || states[oldid] != Sig0StateRetired {
+			if len(fp.sent) < 2 {
+				t.Fatalf("UPDATEs sent = %d, want the null UPDATE and the roll", len(fp.sent))
+			}
+			rollShape(t, fp.sent[1], zd.ZoneName)
+			if added := fp.sent[1].Ns[1].(*dns.KEY); added.PublicKey == pendingKey {
+				t.Errorf("the roll adds the pending key %d again, want a fresh key", pending)
+			}
+			if states[gotNew] != Sig0StateActive || states[oldid] != Sig0StateRetired {
 				t.Errorf("new key %d, states %v; want a fresh key active and %d retired", gotNew, states, oldid)
 			}
 		})
 	}
+}
+
+// sig0KeyRDATA is the public key of zone's SIG(0) key keyid.
+func sig0KeyRDATA(t *testing.T, kdb *KeyDB, zone string, keyid uint16) string {
+	t.Helper()
+	pkc, _, _, found, err := kdb.GetSig0KeyByKeyid(zone, keyid)
+	if err != nil || !found {
+		t.Fatalf("SIG(0) key %d of %s: found=%v err=%v", keyid, zone, found, err)
+	}
+	return pkc.KeyRR.PublicKey
+}
+
+// zoneHoldsSig0Key reports whether the keystore holds a SIG(0) key of zone
+// with public key pub, in any state.
+func zoneHoldsSig0Key(t *testing.T, kdb *KeyDB, zone, pub string) bool {
+	t.Helper()
+	rows, err := kdb.Query("SELECT keyrr FROM Sig0KeyStore WHERE zonename=?", zone)
+	if err != nil {
+		t.Fatalf("query Sig0KeyStore: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var keyrr string
+		if err := rows.Scan(&keyrr); err != nil {
+			t.Fatalf("scan Sig0KeyStore: %v", err)
+		}
+		rr, err := dns.NewRR(keyrr)
+		if err != nil {
+			t.Fatalf("parse %q: %v", keyrr, err)
+		}
+		if k, ok := rr.(*dns.KEY); ok && k.PublicKey == pub {
+			return true
+		}
+	}
+	return false
 }
 
 // generateRolloverKey adds a key in state created, made by a roll: one whose
@@ -556,7 +602,9 @@ func TestABADKEYWithARollPendingFinishesTheRollInsteadOfUploadingTheOldKey(t *te
 	}{
 		{"the parent trusts the pending key", edns0.KeyStateTrusted, true, false},
 		{"the parent does not know the pending key", edns0.KeyStateUnknown, false, false},
-		{"the parent holds the pending key untrusted", edns0.KeyStateBootstrapAutoOngoing, false, true},
+		// REFUSED: not trusted, or a refusal of the moment (a rate limit).
+		// Not final: the UPDATE's next attempt asks again.
+		{"the parent answers REFUSED about the pending key", edns0.KeyStateBootstrapAutoOngoing, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			zd, kdb, _ := newRolloverZone(t)
@@ -570,6 +618,9 @@ func TestABADKEYWithARollPendingFinishesTheRollInsteadOfUploadingTheOldKey(t *te
 				})
 			if settled != tc.wantSettled || (err != nil) != tc.wantErr {
 				t.Fatalf("settled=%v err=%v, want settled=%v and an error: %v", settled, err, tc.wantSettled, tc.wantErr)
+			}
+			if err != nil && !errors.Is(err, errBootstrapTransient) {
+				t.Errorf("err = %v, want errBootstrapTransient: a single REFUSED is not final", err)
 			}
 			if len(asked) != 1 || asked[0] != pending {
 				t.Errorf("asked the parent about %v, want the pending key %d", asked, pending)
@@ -598,6 +649,154 @@ func TestABADKEYWithARollPendingFinishesTheRollInsteadOfUploadingTheOldKey(t *te
 		})
 	if settled || err != nil {
 		t.Errorf("no roll pending: settled=%v err=%v, want neither", settled, err)
+	}
+}
+
+// A roll another call finishes between the first look for pending keys and
+// the claim: the key read as pending is the active key by the time the claim
+// is held. The keys are read again under the claim, so the BADKEY recovery
+// does not finish a roll to the active key, which would retire it and leave
+// the zone no key to sign with.
+func TestABADKEYRecoveryReadsThePendingKeysUnderTheRollClaim(t *testing.T) {
+	zd, kdb, _ := newRolloverZone(t)
+	oldid := activeSig0KeyTag(t, kdb, zd.ZoneName)
+	pending := generateRolloverKey(t, kdb, zd.ZoneName)
+	prev := settleClaimed
+	t.Cleanup(func() { settleClaimed = prev })
+	settleClaimed = func() {
+		// What a roll-key that finished the pending roll leaves behind.
+		pkc, _, _, _, err := kdb.GetSig0KeyByKeyid(zd.ZoneName, pending)
+		if err != nil {
+			t.Fatalf("read the pending key: %v", err)
+		}
+		sak, err := kdb.GetSig0Keys(zd.ZoneName, Sig0StateActive)
+		if err != nil || len(sak.Keys) == 0 {
+			t.Fatalf("read the active key: %v", err)
+		}
+		if err := zd.activateRolledSig0Key(pkc, sak.Keys[0]); err != nil {
+			t.Fatalf("finish the roll: %v", err)
+		}
+	}
+	settled, err := zd.settlePendingRolloverAfterBADKEY(context.Background(),
+		func(_ context.Context, pkc *PrivateKeyCache) (*edns0.KeyStateOption, error) {
+			return &edns0.KeyStateOption{KeyID: pkc.KeyRR.KeyTag(), KeyState: edns0.KeyStateTrusted}, nil
+		})
+	if settled || err != nil {
+		t.Errorf("settled=%v err=%v, want nothing left to settle", settled, err)
+	}
+	states := rolloverKeyStates(t, kdb, zd.ZoneName)
+	if states[pending] != Sig0StateActive || states[oldid] != Sig0StateRetired {
+		t.Errorf("states = %v, want %d active and %d retired, as the other roll left them", states, pending, oldid)
+	}
+	assertRolloverReleased(t, kdb, zd.ZoneName)
+}
+
+// One of the parent's addresses did not answer the roll and another refused
+// it. The first may have applied it, so the new key is asked about before it
+// is thrown away: trusted, the roll is finished. A BADKEY for it, from
+// whichever address answers, is the parent's word that the roll was not
+// applied, and the key goes.
+func TestARollRefusedAfterAnAddressDidNotAnswerAsksAboutTheNewKey(t *testing.T) {
+	partly := UpdateResult{TargetStatus: map[string]TargetUpdateStatus{
+		"192.0.2.53:53": {Sender: "192.0.2.53:53", Error: true, ErrorMsg: "i/o timeout"},
+		"192.0.2.54:53": {Rcode: dns.RcodeRefused},
+	}}
+	for _, tc := range []struct {
+		name     string
+		probe    rolloverAnswer
+		newState string // "" = the new key is gone
+		wantErr  bool
+	}{
+		{"the parent trusts the new key", rolloverAnswer{rcode: dns.RcodeSuccess}, Sig0StateActive, false},
+		{"the parent does not know the new key", rolloverAnswer{rcode: dns.RcodeBadKey}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			zd, kdb, fp := newRolloverZone(t, rolloverAnswer{rcode: dns.RcodeRefused, ur: partly}, tc.probe)
+			_, _, gotNew, _, err := zd.RolloverSig0KeyWithParent(context.Background(), dns.ED25519, "complete")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("RolloverSig0KeyWithParent: err = %v, want an error: %v", err, tc.wantErr)
+			}
+			if len(fp.sent) != 2 {
+				t.Fatalf("UPDATEs sent = %d, want the roll and a null UPDATE about the new key", len(fp.sent))
+			}
+			if signer := nullUpdateSigner(t, fp.sent[1], "example."); signer != gotNew {
+				t.Errorf("the null UPDATE is signed by %d, want the new key %d", signer, gotNew)
+			}
+			states := rolloverKeyStates(t, kdb, zd.ZoneName)
+			if got, present := states[gotNew]; tc.newState == "" && present {
+				t.Errorf("new key %d is still in the keystore as %q", gotNew, got)
+			} else if tc.newState != "" && got != tc.newState {
+				t.Errorf("new key %d is %q, want %q", gotNew, got, tc.newState)
+			}
+		})
+	}
+}
+
+// A zone that does not publish its KEY (dont-publish-key) rolls all the same:
+// not publishing the new key at the apex is the zone's choice, not a failure.
+// When the parent knows neither key, the new key is bootstrapped.
+func TestARollOfAZoneThatDoesNotPublishItsKey(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		answers    []rolloverAnswer
+		bootstraps int
+	}{
+		{"the parent takes the roll", []rolloverAnswer{{rcode: dns.RcodeSuccess}}, 0},
+		{"the parent knows neither key", []rolloverAnswer{{rcode: dns.RcodeBadKey}, {rcode: dns.RcodeBadKey}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			zd, kdb, _ := newRolloverZone(t, tc.answers...)
+			zd.SetOption(OptDontPublishKey, true)
+			oldid := activeSig0KeyTag(t, kdb, zd.ZoneName)
+			bootstraps := 0
+			rolloverReBootstrap = func(context.Context, *ZoneData) error {
+				bootstraps++
+				return nil
+			}
+			_, _, gotNew, _, err := zd.RolloverSig0KeyWithParent(context.Background(), dns.ED25519, "complete")
+			if err != nil {
+				t.Fatalf("RolloverSig0KeyWithParent: %v", err)
+			}
+			if bootstraps != tc.bootstraps {
+				t.Errorf("%d bootstraps, want %d", bootstraps, tc.bootstraps)
+			}
+			if keys := keyRRsFor(kdb.UpdateQ, zd.ZoneName); len(keys) != 0 {
+				t.Errorf("published %d KEYs at the apex of a zone that says dont-publish-key", len(keys))
+			}
+			states := rolloverKeyStates(t, kdb, zd.ZoneName)
+			if states[gotNew] != Sig0StateActive || states[oldid] != Sig0StateRetired {
+				t.Errorf("states = %v, want %d active and %d retired", states, gotNew, oldid)
+			}
+		})
+	}
+}
+
+// A key made by action "add" is held by the parent beside the old one. It is
+// no unfinished roll: the next roll makes a fresh key and sends the roll,
+// rather than switch to the added key and leave the old key trusted at the
+// parent.
+func TestAKeyAddedByAddIsNotTakenForAnUnfinishedRoll(t *testing.T) {
+	ok := rolloverAnswer{rcode: dns.RcodeSuccess}
+	zd, kdb, fp := newRolloverZone(t, ok, ok)
+	oldid := activeSig0KeyTag(t, kdb, zd.ZoneName)
+	_, _, added, _, err := zd.RolloverSig0KeyWithParent(context.Background(), dns.ED25519, "add")
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	_, _, gotNew, _, err := zd.RolloverSig0KeyWithParent(context.Background(), dns.ED25519, "complete")
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if len(fp.sent) != 2 {
+		t.Fatalf("UPDATEs sent = %d, want the add and the roll", len(fp.sent))
+	}
+	if newid, signer, _ := rollShape(t, fp.sent[1], zd.ZoneName); newid != gotNew || signer != oldid {
+		t.Errorf("the roll adds key %d signed by %d, want the fresh key %d signed by the old key %d", newid, signer, gotNew, oldid)
+	}
+	states := rolloverKeyStates(t, kdb, zd.ZoneName)
+	if gotNew == added || states[gotNew] != Sig0StateActive || states[oldid] != Sig0StateRetired || states[added] != Sig0StateCreated {
+		t.Errorf("states = %v after the roll to %d; want it active, %d retired, and the added key %d still created",
+			states, gotNew, oldid, added)
 	}
 }
 

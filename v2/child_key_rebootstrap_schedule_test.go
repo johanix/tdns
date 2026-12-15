@@ -307,3 +307,110 @@ func TestAPollEndsOnABootstrapTheParentRejects(t *testing.T) {
 		t.Errorf("poll ended with %v after %d bootstraps, want errBootstrapRejected after 1", err, kp.bootstraps)
 	}
 }
+
+// A single REFUSED is not acted on: REFUSED may be transient, a rate limit
+// among others (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Interpretation of the Response"). The poll re-sends the bootstrap only
+// when the answer has been REFUSED a whole round. A REFUSED that comes after
+// a round of BADKEY and no answers starts that round rather than ending it,
+// and a BADKEY between two REFUSEDs starts it over.
+func TestASingleREFUSEDDoesNotReSendTheBootstrap(t *testing.T) {
+	kp := &keyStateParent{t: t, waitOK: true, limit: 6 * time.Hour}
+	poll := kp.poll()
+	poll.bootstrapped = true
+	round := childReBootstrapDelay(0)
+	var refusedAt []time.Duration
+	asked := 0
+	poll.query = func(ctx context.Context) (*edns0.KeyStateOption, bool, error) {
+		asked++
+		switch {
+		case kp.bootstraps > 0:
+			return &edns0.KeyStateOption{KeyState: edns0.KeyStateTrusted}, false, nil
+		case asked == 2:
+			return &edns0.KeyStateOption{KeyState: edns0.KeyStateUnknown}, false, nil
+		case asked > 2 && kp.clock < round:
+			return nil, false, errors.New("no answer")
+		}
+		refusedAt = append(refusedAt, kp.clock)
+		return &edns0.KeyStateOption{KeyState: edns0.KeyStateBootstrapAutoOngoing}, false, nil
+	}
+	if err := (&Config{}).pollParentKeyState(context.Background(), poll); err != nil {
+		t.Fatalf("poll ended with %v, want the key trusted", err)
+	}
+	if kp.bootstraps != 1 || len(refusedAt) < 2 {
+		t.Fatalf("%d re-sends after REFUSED at %v, want 1", kp.bootstraps, refusedAt)
+	}
+	// refusedAt[0] came before the BADKEY; the run starts at refusedAt[1].
+	run := refusedAt[1:]
+	if gap := kp.sentAt[0] - run[0]; gap < round {
+		t.Errorf("re-sent the bootstrap %v after the first REFUSED of the run, within the round of %v (REFUSED at %v)",
+			gap, round, refusedAt)
+	}
+	if len(run) < 2 {
+		t.Errorf("re-sent the bootstrap after %d REFUSED, want at least two", len(run))
+	}
+}
+
+const polledZone = `polled.example.	3600	IN	SOA	ns.polled.example. hostmaster.polled.example. 1 7200 1800 604800 7200
+polled.example.	3600	IN	NS	ns.polled.example.
+ns.polled.example.	3600	IN	A	192.0.2.3
+`
+
+// The tdns-auth child's poll does not give up on its own, so a zone that is
+// removed, or no longer syncs its delegation (parentsync off), ends it. The
+// zone is looked up by name: a reload, which replaces its ZoneData, does not
+// end it.
+func TestTheAuthPollEndsWhenTheZoneIsRemovedOrStopsSyncing(t *testing.T) {
+	const zone = "polled.example."
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, zd *ZoneData)
+		ends   bool
+	}{
+		{"the zone is removed", func(*testing.T, *ZoneData) { Zones.Remove(zone) }, true},
+		{"parentsync is turned off", func(_ *testing.T, zd *ZoneData) { zd.SetOption(OptParentSync, false) }, true},
+		{"the zone is reloaded", func(t *testing.T, zd *ZoneData) {
+			reloaded := testZone(t, zone, polledZone)
+			reloaded.SetOption(OptParentSync, true)
+			reloaded.KeyDB = zd.KeyDB
+			Zones.Set(zone, reloaded)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			zd := testZone(t, zone, polledZone)
+			zd.SetOption(OptParentSync, true)
+			kdb := newTestKeyDB(t)
+			zd.KeyDB = kdb
+			keyid := generateSig0Key(t, kdb, zone, Sig0StateActive)
+			Zones.Set(zone, zd)
+			t.Cleanup(func() { Zones.Remove(zone) })
+
+			kp := &keyStateParent{t: t, waitOK: true, limit: 6 * time.Hour,
+				answers: [][]uint8{{edns0.KeyStateBootstrapAutoOngoing}}}
+			parent := kp.poll()
+			poll := authKeyStatePoll(kdb, nil, zone, keyid, dns.ED25519)
+			poll.query, poll.record, poll.bootstrap, poll.now = parent.query, parent.record, parent.bootstrap, parent.now
+			waits := 0
+			poll.wait = func(ctx context.Context, d time.Duration) bool {
+				waits++
+				if waits == 3 {
+					tc.change(t, zd)
+				}
+				return parent.wait(ctx, d)
+			}
+			err := (&Config{}).pollParentKeyState(context.Background(), poll)
+			if !tc.ends {
+				if err == nil || !strings.Contains(err.Error(), "shut down") {
+					t.Errorf("the poll ended with %v, want it still polling at the end", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("the poll ended with %v, want a quiet end", err)
+			}
+			if kp.asked != 3 {
+				t.Errorf("%d null UPDATEs, want 3: none once the zone no longer syncs", kp.asked)
+			}
+		})
+	}
+}
