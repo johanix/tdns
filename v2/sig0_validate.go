@@ -175,8 +175,9 @@ func (zd *ZoneData) ValidateUpdate(ctx context.Context, r *dns.Msg, wire []byte,
 			}
 			// Known, untrusted, and uploading itself again: a re-bootstrap,
 			// which starts verification over exactly as a first upload does,
-			// unless the key is still queued, which is answered NOERROR and
-			// changes nothing.
+			// unless the key is still queued. That is answered NOERROR, and
+			// neither replaces the key nor starts another verification: only
+			// the signature's inception is recorded, and a DEL ANY KEY kept.
 			reupload, tooSoon, queued := reBootstrapDecision(r.Ns, sig, sig0key, time.Now())
 			if queued {
 				lgDns.Info("ValidateUpdate: bootstrap UPDATE re-sent for a key already queued for validation",
@@ -519,8 +520,9 @@ func (zd *ZoneData) TrustUpdate(r *dns.Msg, us *UpdateStatus) error {
 			continue
 		}
 		// A bootstrap UPDATE re-sent for a key already queued: the
-		// self-signature of a bootstrap, answered NOERROR by the responder
-		// without storing anything (reBootstrapDecision).
+		// self-signature of a bootstrap, answered NOERROR by the responder,
+		// which leaves the stored key and its verification as they are
+		// (reBootstrapDecision).
 		if key.BootstrapQueued {
 			us.SignatureType = "self-signed"
 			us.BootstrapQueued = true

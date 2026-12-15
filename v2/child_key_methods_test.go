@@ -1087,3 +1087,72 @@ func TestTheBootstrapLimiterSweepIsAmortised(t *testing.T) {
 		t.Errorf("%d buckets after the sweep, want only the new source's: every other one is full again", len(l.buckets))
 	}
 }
+
+// No nameserver address answering is silence, by via-ns and by unsigned
+// alike: never a not-yet that the attempts run out on and record against the
+// key.
+func TestNoAnswerAtTheApexIsSilence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pol  DelegationPolicy
+	}{
+		{"via-ns", atNsOnly()},
+		{"unsigned", unsignedPolicy()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registerZones(t, cuParentZone(t))
+			w := newKeyWorld(t)
+			if tc.name == "via-ns" {
+				w.signals[atNsProviderName] = keyAnswer{key: atNsTestKey, state: cache.ValidationStateSecure}
+			}
+			w.servesEverywhere(apexAnswer{silent: true})
+
+			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, tc.pol)
+			if method != "" {
+				t.Fatalf("accepted by %s", method)
+			}
+			wantKind(t, reason, errChildKeySilent)
+		})
+	}
+}
+
+// A verification goes by the policy of the zone it was started for, also
+// when it re-reads the policy at the end. That zone made manual meanwhile
+// does not have its verification promote the key because another zone held
+// here, enclosing the child more closely, is automatic.
+func TestTheLivePolicyIsTheReceivingZones(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	const child = "c.sub.example."
+	auto := DelegationPolicy{Name: "auto", Mechanisms: []string{"at-apex", "at-ns"}, RequireDnssec: true,
+		RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
+	manual := auto
+	manual.Name, manual.Manual = "manual", true
+
+	receiving := newMapZone("example.", Primary, map[string][]dns.RR{
+		"example.": {
+			mustRR(t, "example. 3600 IN SOA ns.example. h.example. 1 3600 600 604800 300"),
+			mustRR(t, "example. 3600 IN NS ns.example."),
+		},
+		child: {mustRR(t, child+" 3600 IN NS ns.provider.net.")},
+	})
+	receiving.DelegationPolicy = &manual
+	enclosing := newMapZone("sub.example.", Primary, map[string][]dns.RR{
+		"sub.example.": {
+			mustRR(t, "sub.example. 3600 IN SOA ns.example. h.example. 1 3600 600 604800 300"),
+			mustRR(t, "sub.example. 3600 IN NS ns.example."),
+		},
+	})
+	enclosing.DelegationPolicy = &auto
+	registerZones(t, receiving, enclosing)
+
+	key := numberedKey(t, child, 1)
+	addKnownChildKey(t, kdb, child, int(key.KeyTag()), key.String(), false)
+	cand := childKeyCandidate{child: child, parent: "example.", keyid: key.KeyTag(), keyRR: key.String()}
+	if kdb.runChildKeyVerification(context.Background(), cand, auto,
+		func(context.Context) (string, error) { return sig0MethodAtApex, nil }) {
+		t.Error("promoted under the policy of a zone the verification was not started for")
+	}
+	if k, _ := trustStoreEntry(t, kdb, child, key.KeyTag()); k.Trusted {
+		t.Error("the key is trusted, although the receiving zone is manual now")
+	}
+}

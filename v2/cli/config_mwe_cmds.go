@@ -272,7 +272,10 @@ childsync:
                interval:     10s
       # No automatic validation: the key stays known until an operator
       # trusts it ("truststore sig0 trust"). This is what the shipped
-      # parent zone templates use.
+      # parent zone templates use. A known key is still bounded by
+      # known-keys: aged out after known-keys.lifetime, or evicted by a newer
+      # one beyond known-keys.max, if the operator has not trusted it by
+      # then. The child must then upload it again.
       manual:
          bootstrap:
             mechanisms:      [ at-apex, at-ns ]

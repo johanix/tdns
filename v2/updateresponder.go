@@ -632,8 +632,8 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 
 	// A bootstrap UPDATE re-sent for a key that is already queued for
 	// validation: NOERROR, and nothing is handed to the ZoneUpdater, so the
-	// row and the verification already under way are left alone
-	// (reBootstrapDecision).
+	// stored key and the verification already under way are left alone
+	// (reBootstrapDecision). Its signature's inception was recorded above.
 	if dur.Status.BootstrapQueued {
 		// One thing a re-send can add: the DEL ANY KEY of the ceremony, when
 		// the upload that queued the key was a plain ADD. It is kept on the
@@ -650,7 +650,7 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 				return err
 			}
 		}
-		lgHandler.Info("bootstrap UPDATE re-sent for a key already queued for validation; answering NOERROR, nothing changed",
+		lgHandler.Info("bootstrap UPDATE re-sent for a key already queued for validation; answering NOERROR, key and verification left as they are",
 			"zone", zd.ZoneName, "child", dur.Status.ChildZone, "signer", dur.Status.SignerName)
 		setUpdateRcode(m, dns.RcodeSuccess)
 		w.WriteMsg(m)

@@ -713,8 +713,11 @@ func (r *childKeyRequest) viaNs(ctx context.Context, d *childDelegation, survey 
 	}
 
 	answers := r.askEveryAddress(ctx, d, issues)
-	if len(answers) == 0 {
-		issues.notYetf("no nameserver of %s answered", d.child)
+	// No address answered: askEveryAddress has recorded the silence, which is
+	// what it is. A not-yet issue on top would outrank it, and silence would
+	// be recorded against the key when the attempts ran out.
+	if len(answers) == 0 && issues.err() == nil {
+		issues.silentf("no nameserver of %s answered", d.child)
 	}
 	for _, a := range answers {
 		if !sameKeySet(signaled.RRs, a.rrset.RRs) {
@@ -783,8 +786,9 @@ func (r *childKeyRequest) unsigned(ctx context.Context, d *childDelegation) erro
 		}
 		issues := &childKeyIssues{}
 		answers := r.askEveryAddress(ctx, d, issues)
-		if len(answers) == 0 {
-			issues.notYetf("no nameserver of %s answered", d.child)
+		// As for via-ns: no answer is silence, not not yet.
+		if len(answers) == 0 && issues.err() == nil {
+			issues.silentf("no nameserver of %s answered", d.child)
 		}
 		for _, a := range answers {
 			if len(a.rrset.RRs) == 0 {
@@ -917,7 +921,7 @@ func (kdb *KeyDB) TriggerChildKeyVerification(ctx context.Context, childZone, pa
 		// so a re-bootstrap never finds the key neither verifying nor cooling
 		// down (childKeyCoolingDown).
 		defer noteChildKeyVerificationEnded(childZone, keyid, time.Now)
-		kdb.runChildKeyVerification(ctx, childKeyCandidate{child: childZone, keyid: keyid, keyRR: keyRR}, pol,
+		kdb.runChildKeyVerification(ctx, childKeyCandidate{child: childZone, parent: parentZone, keyid: keyid, keyRR: keyRR}, pol,
 			kdb.imrChildKeyVerifier(childZone, parentZone, keyid, keyRR, pol))
 	}()
 	return done
@@ -980,17 +984,30 @@ func (kdb *KeyDB) childKeyRequest(childZone, parentZone string, keyid uint16, ke
 // hold another key by the time the verification ends: the first one evicted,
 // and another stored under the same 16-bit tag. What the verification
 // concludes is therefore written only while the row still holds keyRR.
+//
+// parent is the delegating zone the verification was started for, whose
+// policy it goes by; empty when the caller did not know it.
 type childKeyCandidate struct {
-	child string
-	keyid uint16
-	keyRR string
+	child  string
+	parent string
+	keyid  uint16
+	keyRR  string
 }
 
 // livePolicy is the delegation policy in force now for the verification of
 // cand, started under started: a reload may have changed it since. It is the
-// policy of the zone delegating cand.child; when no such zone is held here,
-// started stands.
+// policy of the zone the verification was started for (cand.parent), not of
+// whichever zone encloses the child most closely: the two differ when the
+// receiving zone delegates a name below another zone held here. When that
+// zone is no longer held, or none was named and no zone delegating the child
+// is held, started stands.
 func (cand childKeyCandidate) livePolicy(started DelegationPolicy) DelegationPolicy {
+	if cand.parent != "" {
+		if pzd, ok := Zones.Get(cand.parent); ok {
+			return pzd.boundDelegationPolicy()
+		}
+		return started
+	}
 	if pzd := FindParentZone(cand.child); pzd != nil {
 		return pzd.boundDelegationPolicy()
 	}
