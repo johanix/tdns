@@ -183,8 +183,9 @@ func (zd *ZoneData) ValidateUpdate(ctx context.Context, r *dns.Msg, wire []byte,
 					"signer", signername, "keyid", keyid)
 				copied := *sig0key
 				copied.Source = "child-key-upload"
+				_, hasDel, _ := bootstrapCeremony(r.Ns)
 				us.Signers = append(us.Signers, Sig0UpdateSigner{Name: signername, KeyId: keyid, Sig: sig, Sig0Key: &copied,
-					BootstrapQueued: true})
+					BootstrapQueued: true, BootstrapQueuedDel: hasDel})
 				us.Data = "key"
 				us.Type = "TRUSTSTORE-UPDATE"
 				continue
@@ -507,6 +508,15 @@ func (zd *ZoneData) TrustUpdate(r *dns.Msg, us *UpdateStatus) error {
 			us.SignatureType = "by-trusted"
 			us.ValidatedByTrustedKey = true
 			return nil
+		}
+	}
+	// No trusted key's signature verified. Only then is the UPDATE read as a
+	// bootstrap: a trusted key that signed it decides, whatever the order of
+	// the SIG RRs, or a rollover signed by the old key and the new one would
+	// be taken for the new key's bootstrap when the new key's SIG came first.
+	for _, key := range us.Signers {
+		if !key.Validated {
+			continue
 		}
 		// A bootstrap UPDATE re-sent for a key already queued: the
 		// self-signature of a bootstrap, answered NOERROR by the responder

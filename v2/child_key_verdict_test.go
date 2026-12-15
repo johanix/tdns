@@ -109,7 +109,7 @@ func TestRunChildKeyVerificationStopsAtAFinalVerdict(t *testing.T) {
 		RetryMaxAttempts: 3, RetryInterval: time.Millisecond}
 
 	calls := 0
-	ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
+	ok := kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), pol,
 		func(context.Context) (string, error) {
 			calls++
 			return "", &childKeyFinalError{msg: "via-ns: the KEY at x is DNSSEC-bogus"}
@@ -136,7 +136,7 @@ func TestRunChildKeyVerificationSpacesAttemptsEvenly(t *testing.T) {
 		RetryMaxAttempts: 3, RetryInterval: interval}
 
 	var at []time.Time
-	kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
+	kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), pol,
 		func(context.Context) (string, error) {
 			at = append(at, time.Now())
 			return "", errors.New("no KEY yet")
@@ -279,10 +279,34 @@ func TestAVerificationDoesNotPromoteOnceThePolicyIsManual(t *testing.T) {
 	started := DelegationPolicy{Name: "auto", Mechanisms: []string{"at-apex"}, RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
 	zd.DelegationPolicy = &DelegationPolicy{Name: "now-manual", Mechanisms: []string{"at-apex"}, Manual: true}
 
-	ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, started,
+	ok := kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), started,
 		func(context.Context) (string, error) { return sig0MethodAtApex, nil })
 	if ok {
 		t.Error("the key was promoted under a manual policy")
+	}
+	if sk := lookupChildKey(t, kdb, keyid); sk.Trusted || sk.ValidationFailed {
+		t.Errorf("key after the verification: trusted=%v failed=%v, want known, untrusted, no failure", sk.Trusted, sk.ValidationFailed)
+	}
+}
+
+// A verification that succeeds by a method the policy no longer enables (a
+// reload took it out while the verification ran) does not promote the key: it
+// stays known, with no failure recorded, and the next verification goes by
+// the policy as it is.
+func TestAVerificationDoesNotPromoteByAMethodThePolicyNoLongerEnables(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	zd := cuParentZone(t)
+	zd.KeyDB = kdb
+	registerZones(t, zd)
+	keyid, _ := addVfChildKey(t, kdb, false)
+	started := DelegationPolicy{Name: "with-unsigned", Mechanisms: []string{"at-apex", "at-ns", "unsigned"},
+		RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
+	zd.DelegationPolicy = &DelegationPolicy{Name: "without-unsigned", Mechanisms: []string{"at-apex", "at-ns"}, RequireDnssec: true}
+
+	ok := kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), started,
+		func(context.Context) (string, error) { return sig0MethodUnsigned, nil })
+	if ok {
+		t.Error("the key was promoted by a method the policy no longer enables")
 	}
 	if sk := lookupChildKey(t, kdb, keyid); sk.Trusted || sk.ValidationFailed {
 		t.Errorf("key after the verification: trusted=%v failed=%v, want known, untrusted, no failure", sk.Trusted, sk.ValidationFailed)

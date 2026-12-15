@@ -319,7 +319,7 @@ func TestSilenceNeverRecordsAFailure(t *testing.T) {
 	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex"}, RetryMaxAttempts: 3, RetryInterval: time.Millisecond}
 
 	calls := 0
-	ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
+	ok := kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), pol,
 		func(context.Context) (string, error) {
 			calls++
 			return "", fmt.Errorf("at-apex: %w", &childKeySilentError{msg: "ns1 at 192.0.2.1:53 did not answer"})
@@ -347,7 +347,7 @@ func TestAnUnsignedPromotionBesideAStrongerKeyIsRecorded(t *testing.T) {
 	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"unsigned"}, RetryMaxAttempts: 3, RetryInterval: time.Millisecond}
 
 	calls := 0
-	ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
+	ok := kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), pol,
 		func(context.Context) (string, error) { calls++; return sig0MethodUnsigned, nil })
 	if ok || calls != 1 {
 		t.Fatalf("ok=%v calls=%d, want false and 1", ok, calls)
@@ -363,7 +363,7 @@ func TestAnUnsignedPromotionBesideAStrongerKeyIsRecorded(t *testing.T) {
 func TestAValidatedKeyNoLongerHeldIsNotPromoted(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex"}, RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
-	if kdb.runChildKeyVerification(context.Background(), vfChild, 4711, pol,
+	if kdb.runChildKeyVerification(context.Background(), vfCandidate(t, 4711), pol,
 		func(context.Context) (string, error) { return sig0MethodAtApex, nil }) {
 		t.Error("a key that is not held was reported promoted")
 	}
@@ -836,5 +836,254 @@ UNIQUE (zonename, keyid))`); err != nil {
 	}
 	if method != "" || replaces != 0 || since != 0 {
 		t.Errorf("pre-existing row: method=%q replaces_others=%d known_since=%d, want empty, 0, 0", method, replaces, since)
+	}
+}
+
+// sameTagKeys is two different KEYs for owner under one key tag. The tag is
+// a 16-bit sum over the RDATA, which swapping two 16-bit words of the public
+// key leaves as it is.
+func sameTagKeys(t *testing.T, owner string) (*dns.KEY, *dns.KEY) {
+	t.Helper()
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(7*i + 1)
+	}
+	a := mustRR(t, fmt.Sprintf("%s 3600 IN KEY 256 3 15 %s", owner, base64.StdEncoding.EncodeToString(raw))).(*dns.KEY)
+	raw[0], raw[1], raw[2], raw[3] = raw[2], raw[3], raw[0], raw[1]
+	b := mustRR(t, fmt.Sprintf("%s 3600 IN KEY 256 3 15 %s", owner, base64.StdEncoding.EncodeToString(raw))).(*dns.KEY)
+	if a.KeyTag() != b.KeyTag() || a.PublicKey == b.PublicKey {
+		t.Fatalf("keys %d and %d: want two keys under one tag", a.KeyTag(), b.KeyTag())
+	}
+	return a, b
+}
+
+// A verification's verdict is about the key it validated. The row is found by
+// tag and can hold another key by the time the verdict is in: the first one
+// evicted (anyone can fill the bound on known keys) and another bootstrapped
+// under the same tag. That other key is neither promoted nor marked failed,
+// and its DEL ANY KEY is not applied.
+func TestAVerdictIsAboutTheKeyThatWasVerified(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		verdict func() (string, error)
+	}{
+		{"validated", func() (string, error) { return sig0MethodAtApex, nil }},
+		{"failed", func() (string, error) {
+			return "", &childKeyFinalError{msg: "at-apex: the KEY is DNSSEC-bogus"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kdb := newTestKeyDB(t)
+			verified, other := sameTagKeys(t, vfChild)
+			trusted := numberedKey(t, vfChild, 3)
+			addChildKey(t, kdb, vfChild, int(trusted.KeyTag()), trusted.String(), true, true)
+			addKnownChildKey(t, kdb, vfChild, int(verified.KeyTag()), verified.String(), false)
+			pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex"}, RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
+
+			cand := childKeyCandidate{child: vfChild, keyid: verified.KeyTag(), keyRR: verified.String()}
+			ok := kdb.runChildKeyVerification(context.Background(), cand, pol, func(context.Context) (string, error) {
+				addKnownChildKey(t, kdb, vfChild, int(other.KeyTag()), other.String(), true)
+				return tc.verdict()
+			})
+			if ok {
+				t.Error("the verification reported the key promoted")
+			}
+			k, held := trustStoreEntry(t, kdb, vfChild, other.KeyTag())
+			if !held || k.Trusted || k.ValidationFailed {
+				t.Errorf("the key stored under the same tag meanwhile: held=%v trusted=%v failed=%v, want it known, untouched",
+					held, k.Trusted, k.ValidationFailed)
+			}
+			if !replacesOthers(t, kdb, other) {
+				t.Error("the DEL ANY KEY of the key stored meanwhile was used up")
+			}
+			if _, ok := trustStoreEntry(t, kdb, vfChild, trusted.KeyTag()); !ok {
+				t.Error("the DEL ANY KEY of the key stored meanwhile removed the child's trusted key")
+			}
+		})
+	}
+}
+
+// cuParentZoneDelegating is cuParentZone with child.example.'s owner holding
+// rrs instead.
+func cuParentZoneDelegating(t *testing.T, rrs ...string) *ZoneData {
+	t.Helper()
+	var child []dns.RR
+	for _, s := range rrs {
+		child = append(child, mustRR(t, s))
+	}
+	return newMapZone(cuParent, Primary, map[string][]dns.RR{
+		cuParent: {
+			mustRR(t, "example. 3600 IN SOA ns.example. h.example. 1 3600 600 604800 300"),
+			mustRR(t, "example. 3600 IN NS ns.example."),
+		},
+		cuChild: child,
+		"ns1.child.example.": {
+			mustRR(t, "ns1.child.example. 3600 IN A 192.0.2.1"),
+			mustRR(t, "ns1.child.example. 3600 IN AAAA 2001:db8::1"),
+		},
+	})
+}
+
+// The unsigned method's rounds are about the delegation it was selected for,
+// and they run for hours. A DS published meanwhile makes the method at-apex;
+// another NS set makes the rounds ask nameservers that are no longer the
+// child's. Either ends the attempt as not yet, and the next attempt selects
+// the method again.
+func TestUnsignedRoundsEndWhenTheDelegationChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		now  []string
+		says string
+	}{
+		{"a DS is published", []string{
+			"child.example. 3600 IN NS ns1.child.example.",
+			"child.example. 3600 IN NS ns.provider.net.",
+			"child.example. 3600 IN DS 12345 15 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		}, "now holds a DS"},
+		{"the NS set changes", []string{
+			"child.example. 3600 IN NS ns1.child.example.",
+			"child.example. 3600 IN NS ns.other.net.",
+		}, "changed since the first round"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registerZones(t, cuParentZone(t))
+			changed := cuParentZoneDelegating(t, tc.now...)
+			w := newKeyWorld(t)
+			w.servesEverywhere(insecureApex(atNsTestKey))
+			var once sync.Once
+			w.apexAt = func(ip string, n int) apexAnswer {
+				// During the first round, after its delegation was read.
+				once.Do(func() { Zones.Set(cuParent, changed) })
+				return insecureApex(atNsTestKey)
+			}
+
+			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, unsignedPolicy())
+			if method != "" {
+				t.Fatalf("accepted by %s", method)
+			}
+			wantKind(t, reason, nil)
+			if !strings.Contains(reason.Error(), tc.says) || !strings.Contains(reason.Error(), "round 2 of 3") {
+				t.Errorf("reason %q does not say %q in round 2", reason, tc.says)
+			}
+		})
+	}
+}
+
+// The rollover's DEL ANY KEY takes the child's other keys whatever the case
+// of the name they were stored under: names compare without case (RFC 4343),
+// and a key the DEL left in place stayed authorised while the child was
+// answered NOERROR.
+func TestTheRolloverDeletesTheOtherKeysWhateverTheirCase(t *testing.T) {
+	zd, kdb := sweepParent(t, compiledDefaultDelegationPolicy())
+	old := numberedKey(t, cuChild, 1)
+	addChildKey(t, kdb, cuChild, int(old.KeyTag()), old.String(), true, true)
+	nu := numberedKey(t, "Child.Example.", 2)
+
+	res := runTruststoreUpdate(t, kdb, UpdateRequest{Cmd: "TRUSTSTORE-UPDATE", ZoneName: zd.ZoneName,
+		Actions: ceremonyActions(nu), Validated: true, Trusted: true})
+	if !res.Applied {
+		t.Fatalf("rollover not applied: %v", res.Err)
+	}
+	if _, ok := trustStoreEntry(t, kdb, cuChild, old.KeyTag()); ok {
+		t.Error("the rollover's DEL ANY KEY left the old key, stored under another spelling of the name, in place")
+	}
+}
+
+// A key whose delegating zone is not held here yet, or not loaded yet (a
+// secondary waiting for its first transfer), is left for a later sweep:
+// there is no policy to go by and no delegation to read. It used to be
+// verified with no delegating zone, under the compiled default policy, and
+// recorded as failed when the attempts ran out; and aged out under that
+// policy's lifetime rather than its own.
+func TestTheChildKeySweepWaitsForTheDelegatingZone(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	now := time.Now()
+	sweepKey(t, kdb, "fresh.example.", 1, now.Add(-10*time.Minute))
+	sweepKey(t, kdb, "aged.example.", 2, now.Add(-30*24*time.Hour))
+
+	sweep := func(what string, started, evicted, deferred int) {
+		t.Helper()
+		rt := &recordingTrigger{}
+		res, err := kdb.sweepChildKeysOnce(context.Background(), now, rt.trigger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rt.started) != started || res.evicted != evicted || res.deferred != deferred {
+			t.Errorf("%s: started %v, sweep %+v; want %d started, %d evicted, %d deferred",
+				what, rt.started, res, started, evicted, deferred)
+		}
+	}
+	sweep("no delegating zone held", 0, 0, 2)
+
+	zd := cuParentZone(t)
+	zd.Ready = false
+	registerZones(t, zd)
+	sweep("the delegating zone not loaded", 0, 0, 2)
+
+	zd.Ready = true
+	sweep("the delegating zone loaded", 1, 1, 0)
+}
+
+// A delegating zone that is missing says nothing about the child: silence,
+// never recorded against its key. A delegating zone that holds no delegation
+// for the child is not yet.
+func TestAMissingDelegatingZoneIsSilence(t *testing.T) {
+	notLoaded := cuParentZone(t)
+	notLoaded.Ready = false
+	for _, tc := range []struct {
+		name   string
+		parent string
+		zone   *ZoneData
+		want   error
+		says   string
+	}{
+		{"none known", "", nil, errChildKeySilent, "no delegating zone"},
+		{"not held here", "elsewhere.test.", nil, errChildKeySilent, "not authoritative"},
+		{"not loaded", cuParent, notLoaded, errChildKeySilent, "not yet ready"},
+		{"no delegation for the child", cuParent, cuParentZoneDelegating(t), nil, "holds no NS delegation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.zone != nil {
+				Zones.Set(tc.parent, tc.zone)
+				t.Cleanup(func() { Zones.Remove(tc.parent) })
+			}
+			w := newKeyWorld(t)
+			w.servesEverywhere(secureApex(atNsTestKey))
+
+			method, reason := VerifyChildKey(context.Background(), cuChild, tc.parent, atNsTestKey, nil, strictBothMechanisms())
+			if method != "" {
+				t.Fatalf("accepted by %s", method)
+			}
+			wantKind(t, reason, tc.want)
+			if !strings.Contains(reason.Error(), tc.says) {
+				t.Errorf("reason %q does not say %q", reason, tc.says)
+			}
+		})
+	}
+}
+
+// The limiter's sweep visits every bucket. While none is full (one request
+// each from many sources, inside the refill) it removes nothing, and sweeping
+// again at every new source made the work quadratic, under the limiter's
+// lock. The next sweep waits until the buckets have doubled, and still drops
+// the buckets that are full again.
+func TestTheBootstrapLimiterSweepIsAmortised(t *testing.T) {
+	l := &updateRateLimiter{buckets: map[string]*nullUpdateBucket{},
+		burst: bootstrapUpdateBurst, refill: bootstrapUpdateRefill}
+	now := time.Now()
+	n := 4 * nullUpdateBucketsSwept
+	for i := 0; i < n; i++ {
+		if !l.allow(fmt.Sprintf("192.0.%d.%d", i/256, i%256), now) {
+			t.Fatalf("source %d refused its first bootstrap UPDATE", i)
+		}
+	}
+	if l.sweeps > 2 {
+		t.Errorf("%d sweeps for %d sources, none of whose buckets is full; want at most 2", l.sweeps, n)
+	}
+	if !l.allow("198.51.100.1", now.Add(bootstrapUpdateRefill+time.Second)) {
+		t.Fatal("a new source refused")
+	}
+	if len(l.buckets) != 1 {
+		t.Errorf("%d buckets after the sweep, want only the new source's: every other one is full again", len(l.buckets))
 	}
 }

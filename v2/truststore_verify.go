@@ -224,41 +224,56 @@ type childDelegation struct {
 // every attempt rather than once, so a delegation update that lands after the
 // key upload is seen by the next attempt. An error means there is nothing to
 // ask yet, which another attempt may change.
+//
+// When the delegating zone itself is what is missing (none known, not held
+// here, not loaded yet) the error is silence (errChildKeySilent): that says
+// nothing about the child, and is never recorded against its key. A
+// delegating zone that holds no delegation for the child is not yet.
+//
+// The NS set, the DS and the glue are read from one published snapshot of
+// the delegating zone, so that a publish between two reads cannot pair the NS
+// set of one state of the zone with the DS of another.
 func readChildDelegation(parentZone, childZone string) (*childDelegation, error) {
 	if parentZone == "" {
-		return nil, fmt.Errorf("no delegating zone known for %s", childZone)
+		return nil, &childKeySilentError{msg: fmt.Sprintf("no delegating zone known for %s", childZone)}
 	}
 	if core.EqualNames(parentZone, childZone) {
 		return nil, fmt.Errorf("%s cannot be its own delegating zone", childZone)
 	}
 	pzd, ok := Zones.Get(parentZone)
 	if !ok {
-		return nil, fmt.Errorf("this server is not authoritative for %s, the zone delegating %s", parentZone, childZone)
+		return nil, &childKeySilentError{msg: fmt.Sprintf("this server is not authoritative for %s, the zone delegating %s", parentZone, childZone)}
+	}
+	if !pzd.Ready || pzd.ZoneStore != MapZone {
+		return nil, &childKeySilentError{msg: fmt.Sprintf("cannot read the delegation of %s from %s: %v", childZone, parentZone, ErrZoneNotReady)}
+	}
+	snap := pzd.publishedSnapshot()
+	if snap == nil {
+		return nil, &childKeySilentError{msg: fmt.Sprintf("cannot read the delegation of %s from %s: nothing published yet", childZone, parentZone)}
 	}
 	child := dns.Fqdn(childZone)
-	nsRRset, err := pzd.GetRRset(child, dns.TypeNS)
-	if err != nil {
-		return nil, fmt.Errorf("cannot read the delegation of %s from %s: %v", childZone, parentZone, err)
+	var nsRRset, dsRRset core.RRset
+	if owner := getOwnerFrom(snap, child); owner != nil && owner.RRtypes != nil {
+		nsRRset = owner.RRtypes.GetOnlyRRSet(dns.TypeNS)
+		dsRRset = owner.RRtypes.GetOnlyRRSet(dns.TypeDS)
 	}
-	if nsRRset == nil || len(nsRRset.RRs) == 0 {
+	if len(nsRRset.RRs) == 0 {
 		return nil, fmt.Errorf("%s holds no NS delegation for %s", parentZone, childZone)
-	}
-	dsRRset, err := pzd.GetRRset(child, dns.TypeDS)
-	if err != nil {
-		return nil, fmt.Errorf("cannot read the DS of %s from %s: %v", childZone, parentZone, err)
 	}
 	d := &childDelegation{
 		child:   child,
 		parent:  parentZone,
-		nsRRset: nsRRset,
-		hasDS:   dsRRset != nil && len(dsRRset.RRs) > 0,
+		nsRRset: &nsRRset,
+		hasDS:   len(dsRRset.RRs) > 0,
 		glue:    map[string][]string{},
 	}
-	glue := pzd.currentGlueLookup()
 	for _, ns := range d.nameservers() {
+		owner := getOwnerFrom(snap, ns)
+		if owner == nil || owner.RRtypes == nil {
+			continue
+		}
 		for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
-			rrs, _ := glue(ns, qtype)
-			for _, rr := range rrs {
+			for _, rr := range owner.RRtypes.GetOnlyRRSet(qtype).RRs {
 				switch rr := rr.(type) {
 				case *dns.A:
 					d.glue[ns] = append(d.glue[ns], rr.A.String())
@@ -279,6 +294,27 @@ func (d *childDelegation) nameservers() []string {
 		}
 	}
 	return out
+}
+
+// sameNameservers reports whether d and o delegate to the same nameservers.
+func (d *childDelegation) sameNameservers(o *childDelegation) bool {
+	set := func(names []string) map[string]bool {
+		m := map[string]bool{}
+		for _, n := range names {
+			m[core.CanonicalizeName(n)] = true
+		}
+		return m
+	}
+	a, b := set(d.nameservers()), set(o.nameservers())
+	if len(a) != len(b) {
+		return false
+	}
+	for n := range a {
+		if !b[n] {
+			return false
+		}
+	}
+	return true
 }
 
 // childKeyRequest is one verification of a child's bootstrapped key: the key
@@ -701,6 +737,13 @@ func (r *childKeyRequest) viaNs(ctx context.Context, d *childDelegation, survey 
 // authenticates only whoever answers for the child's nameservers. A key it
 // validates never supersedes one trusted another way (checked before the
 // rounds, so they are not spent in vain, and again at promotion).
+//
+// The rounds are about the delegation the method was selected for, and they
+// run for hours. Each round after the first reads the delegation again: if a
+// DS has been published meanwhile, or the NS set is another, the method may
+// no longer be the one that applies (at-apex for a child with a DS), and the
+// rounds would be asking nameservers that are no longer the child's. That is
+// not yet: the next attempt selects the method again.
 func (r *childKeyRequest) unsigned(ctx context.Context, d *childDelegation) error {
 	if r.strongerKey != nil {
 		other, method, found, err := r.strongerKey()
@@ -724,6 +767,19 @@ func (r *childKeyRequest) unsigned(ctx context.Context, d *childDelegation) erro
 			if !waitOrDone(ctx, r.pol.UnsignedInterval) {
 				return ctx.Err()
 			}
+			now, err := readChildDelegation(d.parent, d.child)
+			if err != nil {
+				return fmt.Errorf("round %d of %d: %w", round, rounds, err)
+			}
+			switch {
+			case now.hasDS:
+				return fmt.Errorf("round %d of %d: %s now holds a DS for %s, which the unsigned method may not be used for",
+					round, rounds, d.parent, d.child)
+			case !now.sameNameservers(d):
+				return fmt.Errorf("round %d of %d: the delegation of %s changed since the first round, from %s to %s",
+					round, rounds, d.child, strings.Join(d.nameservers(), " "), strings.Join(now.nameservers(), " "))
+			}
+			d = now
 		}
 		issues := &childKeyIssues{}
 		answers := r.askEveryAddress(ctx, d, issues)
@@ -861,7 +917,8 @@ func (kdb *KeyDB) TriggerChildKeyVerification(ctx context.Context, childZone, pa
 		// so a re-bootstrap never finds the key neither verifying nor cooling
 		// down (childKeyCoolingDown).
 		defer noteChildKeyVerificationEnded(childZone, keyid, time.Now)
-		kdb.runChildKeyVerification(ctx, childZone, keyid, pol, kdb.imrChildKeyVerifier(childZone, parentZone, keyid, keyRR, pol))
+		kdb.runChildKeyVerification(ctx, childKeyCandidate{child: childZone, keyid: keyid, keyRR: keyRR}, pol,
+			kdb.imrChildKeyVerifier(childZone, parentZone, keyid, keyRR, pol))
 	}()
 	return done
 }
@@ -918,14 +975,41 @@ func (kdb *KeyDB) childKeyRequest(childZone, parentZone string, keyid uint16, ke
 		}}
 }
 
-// promoteVerifiedChildKey promotes child's key keyid as validated by method,
-// in a transaction of its own (promoteChildKey).
-func (kdb *KeyDB) promoteVerifiedChildKey(child string, keyid uint16, method string) (bool, error) {
+// childKeyCandidate is the child key a verification is about: the row it was
+// started for (child, keyid) and the key it validates (keyRR). The row can
+// hold another key by the time the verification ends: the first one evicted,
+// and another stored under the same 16-bit tag. What the verification
+// concludes is therefore written only while the row still holds keyRR.
+type childKeyCandidate struct {
+	child string
+	keyid uint16
+	keyRR string
+}
+
+// livePolicy is the delegation policy in force now for the verification of
+// cand, started under started: a reload may have changed it since. It is the
+// policy of the zone delegating cand.child; when no such zone is held here,
+// started stands.
+func (cand childKeyCandidate) livePolicy(started DelegationPolicy) DelegationPolicy {
+	if pzd := FindParentZone(cand.child); pzd != nil {
+		return pzd.boundDelegationPolicy()
+	}
+	return started
+}
+
+// promoteVerifiedChildKey promotes cand as validated by method, in a
+// transaction of its own (promoteChildKey), provided its row still holds the
+// key that was validated.
+func (kdb *KeyDB) promoteVerifiedChildKey(cand childKeyCandidate, method string) (bool, error) {
+	verified, err := parseSig0KeyRR(cand.keyRR)
+	if err != nil {
+		return false, fmt.Errorf("the validated key %d of %s does not parse: %v", cand.keyid, cand.child, err)
+	}
 	tx, err := kdb.Begin("VerifyChildKey")
 	if err != nil {
 		return false, err
 	}
-	promoted, err := kdb.promoteChildKey(tx, child, keyid, method, method != sig0MethodUnsigned)
+	promoted, err := kdb.promoteChildKey(tx, cand.child, cand.keyid, verified, method, method != sig0MethodUnsigned)
 	if err != nil {
 		tx.Rollback()
 		return false, err
@@ -961,7 +1045,12 @@ func (kdb *KeyDB) promoteVerifiedChildKey(child string, keyid uint16, method str
 // against the key (§"When Child Zone Is DNSSEC-signed"). The key stays
 // known, and the child key sweep starts the next verification. A shutdown
 // mid-way records nothing either.
-func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, childZone string, keyid uint16, pol DelegationPolicy, verify childKeyVerifier) bool {
+//
+// Either verdict is about the key in cand.keyRR: neither the promotion nor the
+// failure is written to a row that holds another key by then
+// (childKeyCandidate).
+func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, cand childKeyCandidate, pol DelegationPolicy, verify childKeyVerifier) bool {
+	childZone, keyid := cand.child, cand.keyid
 	maxAttempts, retryInterval := pol.RetryMaxAttempts, pol.RetryInterval
 	var lastReason error
 	attempts := 0
@@ -973,17 +1062,26 @@ func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, childZone string,
 
 		method, reason := verify(ctx)
 		if method != "" {
-			// The policy may have turned manual (a reload) while this
-			// verification ran. Under manual only an operator trusts a child
-			// key, so the key is not promoted: it stays known and untrusted,
-			// with no failure recorded, as any key under a manual policy,
-			// for the operator to trust.
-			if now, _ := childKeyPolicy(childZone, ""); now.Manual {
+			// The policy may have changed (a reload) while this verification
+			// ran. Under manual only an operator trusts a child key, so the
+			// key is not promoted: it stays known and untrusted, with no
+			// failure recorded, as any key under a manual policy, for the
+			// operator to trust. A policy that no longer enables the method
+			// that validated the key does not take its verdict either; the
+			// key stays known, with no failure recorded, and the next
+			// verification goes by the policy as it is.
+			now := cand.livePolicy(pol)
+			if now.Manual {
 				lgSigner.Info("child key verified, but the delegation policy is now manual; leaving it for the operator to trust",
 					"zone", childZone, "keyid", keyid, "method", method, "policy", now.Name)
 				return false
 			}
-			promoted, err := kdb.promoteVerifiedChildKey(childZone, keyid, method)
+			if !now.usesMethod(method) {
+				lgSigner.Info("child key verified, but the delegation policy no longer enables the method; not promoting it",
+					"zone", childZone, "keyid", keyid, "method", method, "policy", now.Name, "mechanisms", now.Mechanisms)
+				return false
+			}
+			promoted, err := kdb.promoteVerifiedChildKey(cand, method)
 			if errors.Is(err, errUnsignedSupersedes) {
 				lastReason = err
 				break
@@ -993,7 +1091,7 @@ func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, childZone string,
 				return false
 			}
 			if !promoted {
-				lgSigner.Info("child key validated, but there is no known key to promote: it was evicted, deleted or trusted meanwhile",
+				lgSigner.Info("child key validated, but there is no known key to promote: it was evicted, deleted, trusted or replaced by another key meanwhile",
 					"zone", childZone, "keyid", keyid, "method", method)
 				return false
 			}
@@ -1045,6 +1143,7 @@ func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, childZone string,
 		SubCommand:      "validation-failed",
 		Keyname:         childZone,
 		Keyid:           int(keyid),
+		KeyRR:           cand.keyRR,
 		ValidationError: why,
 	}); err != nil {
 		lgSigner.Error("TriggerChildKeyVerification: failed to record validation failure",

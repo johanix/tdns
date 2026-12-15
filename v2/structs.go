@@ -1656,6 +1656,10 @@ type Sig0UpdateSigner struct {
 	// for a key that is already queued for validation (reBootstrapDecision).
 	// It is answered NOERROR and changes nothing.
 	BootstrapQueued bool
+	// BootstrapQueuedDel: that re-sent bootstrap UPDATE carries the DEL ANY
+	// KEY of the ceremony, which the responder keeps on the queued key's row
+	// for its promotion (KeyDB.keepQueuedKeyDel).
+	BootstrapQueuedDel bool
 }
 
 // The UpdateStatus is used to track the evolving status of

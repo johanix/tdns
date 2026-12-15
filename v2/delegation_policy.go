@@ -184,6 +184,20 @@ func (p DelegationPolicy) allowsUnsigned() bool {
 	return p.hasMechanism("unsigned") && !p.RequireDnssec
 }
 
+// usesMethod reports whether the policy enables validation method m, one of
+// at-apex, via-ns (mechanism at-ns) and unsigned.
+func (p DelegationPolicy) usesMethod(m string) bool {
+	switch m {
+	case sig0MethodAtApex:
+		return p.hasMechanism("at-apex")
+	case sig0MethodViaNs:
+		return p.hasMechanism("at-ns")
+	case sig0MethodUnsigned:
+		return p.allowsUnsigned()
+	}
+	return false
+}
+
 // automaticBootstrap reports whether a child key is ever promoted to trusted
 // without an operator: some method is enabled and manual is not set.
 func (p DelegationPolicy) automaticBootstrap() bool {
