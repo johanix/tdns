@@ -13,9 +13,11 @@
 package imr
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	cache "github.com/johanix/tdns/v2/cache"
 	"github.com/miekg/dns"
 )
 
@@ -147,5 +149,177 @@ func TestParseOwnerNameStripsThePrefixItMatched(t *testing.T) {
 				t.Errorf("parseOwnerName(%q) originalOwner = %q, want the input", tc.owner, orig)
 			}
 		})
+	}
+}
+
+// mixed spells name in alternating case, PaReNt.ExAmPlE. for parent.example.,
+// as a server that keeps the case of its zone file, or echoes a 0x20 query,
+// may send it.
+func mixed(name string) string {
+	b := []byte(name)
+	up := true
+	for i, c := range b {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+			if up {
+				b[i] = c &^ 0x20
+			} else {
+				b[i] = c | 0x20
+			}
+			up = !up
+		}
+	}
+	return string(b)
+}
+
+// respelled is section with the owner of each record that which picks spelled
+// mixed; the rest, and the RDATA of all, as they were. An RRSIG's own owner is
+// not part of what it signs, so a signature stays valid when it is respelled.
+func respelled(section []dns.RR, which func(dns.RR) bool) []dns.RR {
+	out := make([]dns.RR, 0, len(section))
+	for _, rr := range section {
+		rr = dns.Copy(rr)
+		if which != nil && which(rr) {
+			rr.Header().Name = mixed(rr.Header().Name)
+		}
+		out = append(out, rr)
+	}
+	return out
+}
+
+// sigOver picks the RRSIGs that cover rrtype; recOf the records of rrtype.
+func sigOver(rrtype uint16) func(dns.RR) bool {
+	return func(rr dns.RR) bool { s, ok := rr.(*dns.RRSIG); return ok && s.TypeCovered == rrtype }
+}
+
+func recOf(rrtype uint16) func(dns.RR) bool {
+	return func(rr dns.RR) bool { return rr.Header().Rrtype == rrtype }
+}
+
+func everyOwner(dns.RR) bool { return true }
+
+// caseSOA is the SOA of sec.example., the zone of the denials below.
+func caseSOA(t *testing.T) dns.RR {
+	t.Helper()
+	return fwdSecRR(t, fwdSecParent+" 300 IN SOA ns."+fwdSecParent+" hostmaster."+fwdSecParent+" 1 7200 1800 604800 300")
+}
+
+// An RRSIG pairs with the RRset it covers whatever the case of either owner:
+// the RRSIG(SOA) owned by SeC.eXaMpLe. covers the SOA owned by sec.example.
+// AuthorityRRsets keyed its groups on the owner as spelled, so such a section
+// gave two SOA RRsets, the record without its signature and the signature
+// without its record, and the denial they carried could not be validated
+// (johanix/tdns-mp#438). A group is named by the first spelling of its owner
+// it sees; the records and signatures keep their own.
+func TestAuthorityRRsetsPairsAcrossOwnerCase(t *testing.T) {
+	zone := newFwdSecKey(t, fwdSecParent)
+	soa := zone.sign(t, caseSOA(t))
+	nsec := zone.sign(t, fwdSecRR(t, n3WWW+" 300 IN NSEC zz."+fwdSecParent+" A RRSIG NSEC"))
+	soaSig := respelled(soa[1:], everyOwner)[0]
+	nsecSig := respelled(nsec[1:], everyOwner)[0]
+
+	for _, tc := range []struct {
+		what              string
+		section           []dns.RR
+		soaName, nsecName string
+	}{
+		{"records first", []dns.RR{soa[0], soaSig, nsec[0], nsecSig}, fwdSecParent, n3WWW},
+		{"signatures first", []dns.RR{soaSig, soa[0], nsecSig, nsec[0]}, mixed(fwdSecParent), mixed(n3WWW)},
+		{"interleaved", []dns.RR{soa[0], nsecSig, nsec[0], soaSig}, fwdSecParent, mixed(n3WWW)},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			sets := AuthorityRRsets(tc.section)
+			if len(sets) != 2 {
+				var got []string
+				for _, s := range sets {
+					got = append(got, fmt.Sprintf("%s %s (%d records, %d signatures)",
+						s.Name, dns.TypeToString[s.RRtype], len(s.RRs), len(s.RRSIGs)))
+				}
+				t.Fatalf("%d RRsets, want the SOA and the NSEC, each with its signature: %s",
+					len(sets), strings.Join(got, "; "))
+			}
+			for i, want := range []struct {
+				rrtype                   uint16
+				name, recOwner, sigOwner string
+			}{
+				{dns.TypeSOA, tc.soaName, fwdSecParent, mixed(fwdSecParent)},
+				{dns.TypeNSEC, tc.nsecName, n3WWW, mixed(n3WWW)},
+			} {
+				set := sets[i]
+				what := dns.TypeToString[want.rrtype]
+				if set.RRtype != want.rrtype || set.Name != want.name {
+					t.Fatalf("RRset %d is %s %s, want %s %s", i, set.Name, dns.TypeToString[set.RRtype], want.name, what)
+				}
+				if len(set.RRs) != 1 || len(set.RRSIGs) != 1 {
+					t.Fatalf("the %s RRset has %d records and %d signatures, want 1 and 1", what, len(set.RRs), len(set.RRSIGs))
+				}
+				if got := set.RRs[0].Header().Name; got != want.recOwner {
+					t.Errorf("the %s record is owned by %q, want %q as it arrived", what, got, want.recOwner)
+				}
+				if got := set.RRSIGs[0].Header().Name; got != want.sigOwner {
+					t.Errorf("the RRSIG(%s) is owned by %q, want %q as it arrived", what, got, want.sigOwner)
+				}
+			}
+		})
+	}
+}
+
+// A denial validates alike whatever the case of its owners: with the SOA's or
+// an NSEC's signature owned by a name spelled otherwise than the records it
+// covers, or the records spelled otherwise than their signature, as with every
+// owner spelled alike. Paired by the owner as spelled, the signatures were
+// kept apart from their records, and the denial was Bogus: SERVFAIL.
+func TestADenialValidatesWhateverTheCaseOfItsOwners(t *testing.T) {
+	denials := []struct {
+		what  string
+		qname string
+		qtype uint16
+		rcode int
+		nsec  []string
+	}{
+		{"no data", n3WWW, dns.TypeMX, dns.RcodeSuccess, []string{
+			n3WWW + " 300 IN NSEC zz." + fwdSecParent + " A RRSIG NSEC",
+		}},
+		{"name error", n3NX, dns.TypeA, dns.RcodeNameError, []string{
+			fwdSecParent + " 300 IN NSEC a." + fwdSecParent + " NS SOA RRSIG NSEC DNSKEY",
+			"mm." + fwdSecParent + " 300 IN NSEC zz." + fwdSecParent + " A RRSIG NSEC",
+		}},
+	}
+	spellings := []struct {
+		what  string
+		which func(dns.RR) bool
+	}{
+		{"every owner as asked", nil},
+		{"every owner in another case", everyOwner},
+		{"the RRSIG(SOA) in another case", sigOver(dns.TypeSOA)},
+		{"the SOA in another case", recOf(dns.TypeSOA)},
+		{"the RRSIG(NSEC) in another case", sigOver(dns.TypeNSEC)},
+		{"the NSEC in another case", recOf(dns.TypeNSEC)},
+	}
+	for _, d := range denials {
+		for _, sp := range spellings {
+			t.Run(d.what+", "+sp.what, func(t *testing.T) {
+				imr := n3Rig(t, func(z *fwdSecKey) map[string]*dns.Msg {
+					ns := z.sign(t, caseSOA(t))
+					for _, s := range d.nsec {
+						ns = append(ns, z.sign(t, fwdSecRR(t, s))...)
+					}
+					return map[string]*dns.Msg{d.qname + " " + dns.TypeToString[d.qtype]: {
+						MsgHdr: dns.MsgHdr{Rcode: d.rcode}, Ns: respelled(ns, sp.which)}}
+				})
+				for _, from := range []string{"fresh", "cached"} {
+					m := n3Ask(t, imr, d.qname, d.qtype, true, false)
+					if m.Rcode != d.rcode || !m.AuthenticatedData || edeOf(m) != 0 {
+						t.Fatalf("%s: %s AD=%v EDE %d, want %s with AD", from, dns.RcodeToString[m.Rcode],
+							m.AuthenticatedData, edeOf(m), dns.RcodeToString[d.rcode])
+					}
+					if got, want := countType(m.Ns, dns.TypeRRSIG), 1+len(d.nsec); got != want {
+						t.Errorf("%s: %d RRSIGs in the authority section, want %d: the SOA's and each NSEC's", from, got, want)
+					}
+				}
+				if c := imr.Cache.Get(d.qname, d.qtype); c == nil || c.State != cache.ValidationStateSecure {
+					t.Errorf("the denial is not cached Secure")
+				}
+			})
+		}
 	}
 }

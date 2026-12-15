@@ -4387,11 +4387,19 @@ func classifyResponse(qname string, qtype uint16, r *dns.Msg) responseKind {
 // the order each owner and type first appears, each with the RRSIGs that cover
 // it. A negative answer's proof is read this way: the SOA, the NSEC or NSEC3
 // records, and their signatures, as cache.ValidateNegativeResponse takes them.
+//
+// Owners are grouped as DNS names are compared, without regard to case (RFC
+// 4343): an RRSIG owned by PaReNt.ExAmPlE. covers the SOA owned by
+// parent.example. Grouped by the owner as spelled, the two were two RRsets, the
+// SOA without its signature and the signature without its SOA, and the denial
+// could not be validated. An RRset is named by the first spelling of its owner
+// seen. Its records and signatures keep their own: verification puts owner
+// names in canonical form.
 func AuthorityRRsets(rrs []dns.RR) []*core.RRset {
 	sets := make(map[string]*core.RRset)
 	var out []*core.RRset
 	setFor := func(name string, rrtype uint16) *core.RRset {
-		key := fmt.Sprintf("%s::%d", name, rrtype)
+		key := fmt.Sprintf("%s::%d", core.CanonicalizeName(name), rrtype)
 		if rs, ok := sets[key]; ok {
 			return rs
 		}
