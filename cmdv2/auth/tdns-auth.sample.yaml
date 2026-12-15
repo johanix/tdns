@@ -347,17 +347,19 @@ childsync:
                lifetime:     168h           # evicted when held longer
       # Faithful mapping of the old template `keybootstrap: [manual, dnssec-validated, consistent-lookup]`:
       # no automatic validation; the key stays known until an operator trusts
-      # it ("truststore sig0 trust"). The bootstrap SVCB still advertises
-      # at-apex and at-ns. Do not use `locked-down` for parent templates: that
-      # advertises nothing automatic and would refuse a child's default
-      # methods `[at-apex]` at intersection.
+      # it ("truststore sig0 trust"). With manual: true the bootstrap SVCB
+      # advertises "manual" only, whatever mechanisms are listed: a child
+      # bootstraps against it only with manual among its methods
+      # (parentsync.update.bootstrap.methods). `locked-down` advertises the
+      # same and lists no mechanisms at all.
       manual:
          bootstrap:
             mechanisms:      [ at-apex, at-ns ]
             require-dnssec:  true
             manual:          true
-      # Advertises unsigned too. With manual: true nothing is promoted
-      # automatically; drop it to let the methods, unsigned included, do so.
+      # With manual: true this advertises "manual" only and promotes nothing
+      # automatically; drop it to advertise and use the methods, unsigned
+      # included.
       permissive:
          bootstrap:
             mechanisms:      [ at-apex, at-ns, unsigned ]
@@ -417,9 +419,9 @@ parentsync:
          # this server is primary for (a proxy never can). An empty list
          # refuses every method. `unsigned` and `manual` must be opted
          # into. A parent template bound to the `manual` policy advertises
-         # `at-apex,at-ns,manual`; intersection with this default is
-         # `at-apex`. Absent SVCB falls back to this list; a FAILED SVCB
-         # lookup is retried, not treated as absent.
+         # `manual` only, which this default refuses; list manual to
+         # bootstrap against it. Absent SVCB falls back to this list; a
+         # FAILED SVCB lookup is retried, not treated as absent.
          methods: [ at-apex, at-ns ]
 
       # Mutual authentication (draft-ietf-dnsop-delegation-mgmt-via-ddns-02

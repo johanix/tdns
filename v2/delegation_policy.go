@@ -333,7 +333,15 @@ func parentDelegationPolicy(childZone string) DelegationPolicy {
 // DNSSEC methods whatever require-dnssec says, and unsigned only when it is
 // listed (allowsUnsigned), so the either-or advertised a method it would not
 // use and left out ones it would.
+//
+// With manual set only "manual" is advertised: no automatic validation runs
+// under it (TriggerChildKeyVerification), so a key is trusted only by an
+// operator, whatever mechanisms are listed beside it. Advertising them too
+// would have a child wait for a validation that never comes.
 func (p DelegationPolicy) BootstrapSVCBMethods() []string {
+	if p.Manual {
+		return []string{"manual"}
+	}
 	var out []string
 	for _, m := range []string{"at-apex", "at-ns"} {
 		if p.hasMechanism(m) {
@@ -342,9 +350,6 @@ func (p DelegationPolicy) BootstrapSVCBMethods() []string {
 	}
 	if p.allowsUnsigned() {
 		out = append(out, "unsigned")
-	}
-	if p.Manual {
-		out = append(out, "manual")
 	}
 	return out
 }

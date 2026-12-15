@@ -33,7 +33,11 @@ func TestBootstrapSVCBMethods(t *testing.T) {
 		{"default", DefaultDelegationPolicy(), []string{"at-apex", "at-ns"}},
 		// Every method the policy enables. It used to be "unsigned" instead of
 		// the DNSSEC methods whenever require-dnssec was off.
-		{"permissive", DelegationPolicy{Mechanisms: []string{"at-apex", "at-ns"}, Manual: true}, []string{"at-apex", "at-ns", "manual"}},
+		{"permissive", DelegationPolicy{Mechanisms: []string{"at-apex", "at-ns"}}, []string{"at-apex", "at-ns"}},
+		// manual: no automatic validation runs, so only "manual" is
+		// advertised, whatever mechanisms are listed beside it.
+		{"manual", DelegationPolicy{Mechanisms: []string{"at-apex", "at-ns"}, RequireDnssec: true, Manual: true}, []string{"manual"}},
+		{"manual, unsigned listed", DelegationPolicy{Mechanisms: []string{"at-apex", "unsigned"}, Manual: true}, []string{"manual"}},
 		{"unsigned listed", DelegationPolicy{Mechanisms: []string{"unsigned", "at-ns", "at-apex"}}, []string{"at-apex", "at-ns", "unsigned"}},
 		{"unsigned listed, DNSSEC required", DelegationPolicy{Mechanisms: []string{"at-apex", "unsigned"}, RequireDnssec: true}, []string{"at-apex"}},
 		{"locked-down", DelegationPolicy{Mechanisms: []string{}, RequireDnssec: true, Manual: true}, []string{"manual"}},

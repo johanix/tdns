@@ -45,25 +45,29 @@ var childKeyQuery = func(ctx context.Context, imr *Imr, name string) (*ImrRespon
 }
 
 // childKeyAsk asks the nameserver at addr (host:port) for the KEY RRset at
-// qname, over TCP with the DO bit set, and returns it with the RRSIGs that
-// came with it and, when there is no KEY, the authority section. Any failure
-// to get an authoritative NOERROR answer is an error: that address did not
-// answer.
+// qname, over transport ("udp" or "tcp") with the DO bit set, and returns it
+// with the RRSIGs that came with it and, when there is no KEY, the authority
+// section. Any failure to get an authoritative NOERROR answer is an error:
+// errChildKeyNoResponse when nothing came back, errChildKeyTruncated for a
+// truncated UDP answer, and another error for an answer that is not good
+// enough (an error rcode, not authoritative), which the address did send.
 //
-// TCP for every method: the unsigned method requires it (§"When Child Zone
-// Is Unsigned": "The lookups MUST use TCP"), and the others lose nothing by
-// it. It asks directly, not through the scanner's AuthQueryEngine, which
-// serves one query at a time: key verification must not hold up the scanner,
-// and must stop when its context does.
-var childKeyAsk = func(ctx context.Context, addr, qname string) (*core.RRset, []*core.RRset, error) {
+// Which transports are used is childKeyAskAddress's business. It asks
+// directly, not through the scanner's AuthQueryEngine, which serves one query
+// at a time: key verification must not hold up the scanner, and must stop
+// when its context does.
+var childKeyAsk = func(ctx context.Context, addr, qname, transport string) (*core.RRset, []*core.RRset, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(qname, dns.TypeKEY)
 	m.RecursionDesired = false
 	m.SetEdns0(dns.DefaultMsgSize, true)
-	c := &dns.Client{Net: "tcp", Timeout: childKeyQueryTimeout}
+	c := &dns.Client{Net: transport, Timeout: childKeyQueryTimeout}
 	res, _, err := c.ExchangeContext(ctx, m, addr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w over %s: %v", errChildKeyNoResponse, transport, err)
+	}
+	if res.Truncated {
+		return nil, nil, errChildKeyTruncated
 	}
 	if res.Rcode != dns.RcodeSuccess {
 		return nil, nil, fmt.Errorf("rcode %s", dns.RcodeToString[res.Rcode])
@@ -92,34 +96,96 @@ var childKeyAsk = func(ctx context.Context, addr, qname string) (*core.RRset, []
 	return rrset, authority, nil
 }
 
-// childKeyAddresses returns the IP addresses of nameserver ns, for one the
-// parent holds no glue for.
-var childKeyAddresses = func(ctx context.Context, imr *Imr, ns string) ([]string, error) {
+var (
+	// errChildKeyNoResponse: nothing came back from the address over the
+	// transport asked (a timeout, a refused connection).
+	errChildKeyNoResponse = errors.New("no response")
+	// errChildKeyTruncated: the answer over UDP came back truncated.
+	errChildKeyTruncated = errors.New("the answer over UDP is truncated")
+	// errChildKeyUnreachable: the address answered neither over UDP nor over
+	// TCP (childKeyAskAddress).
+	errChildKeyUnreachable = errors.New("no response over UDP or TCP")
+)
+
+// childKeyTransports says how the addresses of the child's nameservers are
+// asked.
+type childKeyTransports int
+
+const (
+	// childKeyUDPThenTCP: over UDP, and again over TCP when UDP brings no
+	// response or a truncated one. An address that answers neither is
+	// unreachable, and skipped (askEveryAddress). at-apex and via-ns.
+	childKeyUDPThenTCP childKeyTransports = iota
+	// childKeyTCPOnly: over TCP only, and an address that does not answer is
+	// silence, never skipped. The unsigned method (§"When Child Zone Is
+	// Unsigned": "The lookups MUST use TCP").
+	childKeyTCPOnly
+)
+
+// childKeyAskAddress asks the nameserver at addr for the KEY RRset at qname,
+// as how says (childKeyTransports). Under childKeyUDPThenTCP an address that
+// sent no response over either transport gives errChildKeyUnreachable; one
+// that answered over UDP, even truncated, is never unreachable.
+func childKeyAskAddress(ctx context.Context, addr, qname string, how childKeyTransports) (*core.RRset, []*core.RRset, error) {
+	if how == childKeyTCPOnly {
+		return childKeyAsk(ctx, addr, qname, "tcp")
+	}
+	rrset, authority, err := childKeyAsk(ctx, addr, qname, "udp")
+	switch {
+	case err == nil:
+		return rrset, authority, nil
+	case errors.Is(err, errChildKeyTruncated):
+		return childKeyAsk(ctx, addr, qname, "tcp")
+	case errors.Is(err, errChildKeyNoResponse):
+		rrset, authority, terr := childKeyAsk(ctx, addr, qname, "tcp")
+		if errors.Is(terr, errChildKeyNoResponse) {
+			return nil, nil, fmt.Errorf("%w (%v; %v)", errChildKeyUnreachable, err, terr)
+		}
+		return rrset, authority, terr
+	default:
+		return nil, nil, err
+	}
+}
+
+// childKeyAddresses returns the addresses of nameserver ns of one family
+// (qtype A or AAAA), for a family the parent holds no glue in.
+var childKeyAddresses = func(ctx context.Context, imr *Imr, ns string, qtype uint16) ([]string, error) {
 	if imr == nil {
 		return nil, errChildKeyNoImr
 	}
-	var out []string
-	var failures []string
-	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
-		resp, err := imr.ImrQuery(ctx, ns, qtype, dns.ClassINET)
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", dns.TypeToString[qtype], err))
-			continue
-		}
-		if resp == nil || resp.RRset == nil {
-			continue
-		}
-		for _, rr := range resp.RRset.RRs {
-			switch rr := rr.(type) {
-			case *dns.A:
-				out = append(out, rr.A.String())
-			case *dns.AAAA:
-				out = append(out, rr.AAAA.String())
-			}
-		}
+	resp, err := imr.ImrQuery(ctx, ns, qtype, dns.ClassINET)
+	return childKeyAddressesFrom(resp, err)
+}
+
+// childKeyAddressesFrom reads the addresses out of what the IMR answered for
+// a nameserver's A or AAAA RRset. A response that carries an error is a
+// failed lookup, like an error returned: it has no addresses to give. A
+// denial is no addresses, and no failure.
+func childKeyAddressesFrom(resp *ImrResponse, err error) ([]string, error) {
+	if err != nil {
+		return nil, err
 	}
-	if len(out) == 0 && len(failures) > 0 {
-		return nil, errors.New(strings.Join(failures, "; "))
+	if resp == nil {
+		return nil, nil
+	}
+	if resp.Error {
+		msg := resp.ErrorMsg
+		if msg == "" {
+			msg = "the lookup failed"
+		}
+		return nil, errors.New(msg)
+	}
+	if resp.RRset == nil {
+		return nil, nil
+	}
+	var out []string
+	for _, rr := range resp.RRset.RRs {
+		switch rr := rr.(type) {
+		case *dns.A:
+			out = append(out, rr.A.String())
+		case *dns.AAAA:
+			out = append(out, rr.AAAA.String())
+		}
 	}
 	return out, nil
 }
@@ -137,9 +203,10 @@ const (
 	// childKeyQueryTimeout bounds one query to one nameserver address.
 	childKeyQueryTimeout = 5 * time.Second
 	// childKeyMaxAddressesPerNS bounds how many addresses of one nameserver
-	// are asked: "all IP addresses of each nameserver" (§"When Child Zone Is
-	// DNSSEC-signed"), within reason, since the child decides how many there
-	// are.
+	// are asked. The draft asks for "all IP addresses of each nameserver"
+	// (§"When Child Zone Is DNSSEC-signed") and sets no bound; this one is
+	// tdns's own, since the child decides how many addresses there are.
+	// Addresses past it are not asked, and askEveryAddress logs that.
 	childKeyMaxAddressesPerNS = 16
 )
 
@@ -526,34 +593,48 @@ type addrAnswer struct {
 }
 
 // askEveryAddress asks every address of every nameserver of the delegation
-// for the KEY RRset at the child's apex, and returns the answers. An address
-// that does not answer, and a nameserver with no address to ask, go into
-// issues as silence.
+// for the KEY RRset at the child's apex, as how says (childKeyTransports), and
+// returns the answers. A nameserver with no address to ask goes into issues
+// as silence, and so does an address that does not answer, but for one that
+// is unreachable under childKeyUDPThenTCP: it answered neither over UDP nor
+// over TCP, and is skipped. At least one address must answer: when none did,
+// that is silence too. An address that answers, whatever it answers, is never
+// skipped: an answer that is not good enough stays silence, and one with
+// another KEY RRset fails the check, as the method decides.
 //
-// The addresses are the glue the parent holds, else what the IMR finds.
-func (r *childKeyRequest) askEveryAddress(ctx context.Context, d *childDelegation, issues *childKeyIssues) []addrAnswer {
+// The addresses are the glue the parent holds and, for an address family it
+// holds no glue in, what the IMR finds (nameserverAddresses).
+func (r *childKeyRequest) askEveryAddress(ctx context.Context, d *childDelegation, issues *childKeyIssues, how childKeyTransports) []addrAnswer {
 	var answers []addrAnswer
+	var unreachable []string
 	for _, ns := range d.nameservers() {
-		addrs := d.glue[ns]
+		addrs, failed := r.nameserverAddresses(ctx, d, ns)
 		if len(addrs) == 0 {
-			found, err := childKeyAddresses(ctx, r.imr, ns)
-			if err != nil {
-				issues.silentf("%s: no address to ask: %v", ns, err)
-				continue
+			if failed != "" {
+				issues.silentf("%s: no address to ask: %s", ns, failed)
+			} else {
+				issues.silentf("%s: no address to ask", ns)
 			}
-			addrs = found
-		}
-		if len(addrs) == 0 {
-			issues.silentf("%s: no address to ask", ns)
 			continue
 		}
 		if len(addrs) > childKeyMaxAddressesPerNS {
+			lgSigner.Info("VerifyChildKey: nameserver has more addresses than tdns asks; the rest are not asked",
+				"zone", d.child, "ns", ns, "addresses", len(addrs), "asked", childKeyMaxAddressesPerNS,
+				"not asked", addrs[childKeyMaxAddressesPerNS:])
 			addrs = addrs[:childKeyMaxAddressesPerNS]
 		}
 		for _, ip := range addrs {
 			addr := net.JoinHostPort(ip, "53")
-			rrset, authority, err := childKeyAsk(ctx, addr, d.child)
+			rrset, authority, err := childKeyAskAddress(ctx, addr, d.child, how)
 			if err != nil {
+				// Not skipped on shutdown: the other addresses would go
+				// unasked, and the ones that answered before would decide.
+				if errors.Is(err, errChildKeyUnreachable) && ctx.Err() == nil {
+					lgSigner.Info("VerifyChildKey: address unreachable over UDP and TCP; skipped",
+						"zone", d.child, "ns", ns, "addr", addr, "err", err)
+					unreachable = append(unreachable, fmt.Sprintf("%s at %s", ns, addr))
+					continue
+				}
 				issues.silentf("%s at %s did not answer: %v", ns, addr, err)
 				continue
 			}
@@ -563,7 +644,46 @@ func (r *childKeyRequest) askEveryAddress(ctx context.Context, d *childDelegatio
 			answers = append(answers, addrAnswer{ns: ns, addr: addr, rrset: rrset, authority: authority})
 		}
 	}
+	if len(answers) == 0 && len(unreachable) > 0 {
+		issues.silentf("no address of a nameserver of %s answered over UDP or TCP: %s", d.child, strings.Join(unreachable, ", "))
+	}
 	return answers
+}
+
+// nameserverAddresses returns the addresses of ns to ask: the glue the parent
+// holds, and for each address family it holds no glue in (A, AAAA), what the
+// IMR finds. A lookup that fails adds no addresses for its family and is
+// logged; it does not fail the check while the other family has addresses.
+// failed says what failed, for when no address is found at all.
+func (r *childKeyRequest) nameserverAddresses(ctx context.Context, d *childDelegation, ns string) (addrs []string, failed string) {
+	glue := d.glue[ns]
+	var have4, have6 bool
+	for _, ip := range glue {
+		if strings.Contains(ip, ":") {
+			have6 = true
+		} else {
+			have4 = true
+		}
+	}
+	addrs = append(addrs, glue...)
+	var failures []string
+	for _, family := range []struct {
+		qtype uint16
+		glued bool
+	}{{dns.TypeA, have4}, {dns.TypeAAAA, have6}} {
+		if family.glued {
+			continue
+		}
+		found, err := childKeyAddresses(ctx, r.imr, ns, family.qtype)
+		if err != nil {
+			lgSigner.Info("VerifyChildKey: address lookup failed; no addresses of that family to ask",
+				"zone", d.child, "ns", ns, "qtype", dns.TypeToString[family.qtype], "err", err)
+			failures = append(failures, fmt.Sprintf("%s: %v", dns.TypeToString[family.qtype], err))
+			continue
+		}
+		addrs = append(addrs, found...)
+	}
+	return addrs, strings.Join(failures, "; ")
 }
 
 // sameKeySet reports whether a and b hold the same KEY records, by RDATA:
@@ -621,9 +741,13 @@ func (r *childKeyRequest) agreeAndContain(answers []addrAnswer, issues *childKey
 // A KEY RRset that is bogus, or insecure while the parent holds a DS, is
 // final: another attempt validates it the same way. Secure means signed by
 // the child itself, not just a chain that holds.
+//
+// An address that answers neither over UDP nor over TCP is skipped, and at
+// least one address must answer (askEveryAddress): the rule tdns applies to
+// "all IP addresses", as via-ns does.
 func (r *childKeyRequest) atApex(ctx context.Context, d *childDelegation) error {
 	issues := &childKeyIssues{}
-	answers := r.askEveryAddress(ctx, d, issues)
+	answers := r.askEveryAddress(ctx, d, issues, childKeyUDPThenTCP)
 	var good []addrAnswer
 	for _, a := range answers {
 		if len(a.rrset.RRs) == 0 {
@@ -712,7 +836,7 @@ func (r *childKeyRequest) viaNs(ctx context.Context, d *childDelegation, survey 
 		return issues.err()
 	}
 
-	answers := r.askEveryAddress(ctx, d, issues)
+	answers := r.askEveryAddress(ctx, d, issues, childKeyUDPThenTCP)
 	// No address answered: askEveryAddress has recorded the silence, which is
 	// what it is. A not-yet issue on top would outrank it, and silence would
 	// be recorded against the key when the attempts ran out.
@@ -785,7 +909,7 @@ func (r *childKeyRequest) unsigned(ctx context.Context, d *childDelegation) erro
 			d = now
 		}
 		issues := &childKeyIssues{}
-		answers := r.askEveryAddress(ctx, d, issues)
+		answers := r.askEveryAddress(ctx, d, issues, childKeyTCPOnly)
 		// As for via-ns: no answer is silence, not not yet.
 		if len(answers) == 0 && issues.err() == nil {
 			issues.silentf("no nameserver of %s answered", d.child)

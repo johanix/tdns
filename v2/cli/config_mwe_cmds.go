@@ -272,17 +272,20 @@ childsync:
                interval:     10s
       # No automatic validation: the key stays known until an operator
       # trusts it ("truststore sig0 trust"). This is what the shipped
-      # parent zone templates use. A known key is still bounded by
-      # known-keys: aged out after known-keys.lifetime, or evicted by a newer
-      # one beyond known-keys.max, if the operator has not trusted it by
-      # then. The child must then upload it again.
+      # parent zone templates use. It advertises "manual" only: a child
+      # bootstraps against it only with manual among its methods. A known
+      # key is still bounded by known-keys: aged out after
+      # known-keys.lifetime, or evicted by a newer one beyond known-keys.max,
+      # if the operator has not trusted it by then. The child must then
+      # upload it again.
       manual:
          bootstrap:
             mechanisms:      [ at-apex, at-ns ]
             require-dnssec:  true
             manual:          true
-      # Nothing automatic at all: advertises "manual" only. A child running
-      # the default methods will refuse to bootstrap against this.
+      # Nothing automatic at all, and no mechanisms: advertises "manual"
+      # only, as manual does. A child running the default methods will
+      # refuse to bootstrap against this.
       locked-down:
          bootstrap:
             mechanisms:      [ ]
