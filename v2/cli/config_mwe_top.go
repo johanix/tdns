@@ -23,7 +23,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -398,11 +397,14 @@ func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails)
 			note(port, "entry "+strconv.Quote(e.Name), "baseurl")
 		}
 	}
-	others, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "tdns-*.yaml"))
-	slices.Sort(others)
-	for _, cfg := range others {
-		if !strings.HasSuffix(cfg, "-access.yaml") {
-			fromConfig(cfg)
+	// The directory is read as it is named: a glob would take brackets in
+	// its name for a pattern. ReadDir sorts by name.
+	dir := filepath.Dir(path)
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		n := e.Name()
+		if !e.IsDir() && strings.HasPrefix(n, "tdns-") && strings.HasSuffix(n, ".yaml") && !strings.HasSuffix(n, "-access.yaml") {
+			fromConfig(filepath.Join(dir, n))
 		}
 	}
 	for _, c := range []struct {
@@ -491,6 +493,13 @@ func checkPair(cert, key, what string) error {
 			there, gone = key, cert
 		}
 		return fmt.Errorf("%s is half there: %s exists, %s does not. Remove it, or put its other half back; nothing was written", what, there, gone)
+	}
+	// Both there: the MWE keeps them, and the entry pins the certificate,
+	// so they must be a pair the daemon can serve with.
+	if cerr == nil {
+		if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
+			return fmt.Errorf("%s is not a usable pair: %s and %s (%v). Remove both, or put the right pair back; nothing was written", what, cert, key, err)
+		}
 	}
 	return nil
 }

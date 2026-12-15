@@ -104,14 +104,15 @@ func MweFilesFor(path string) MweFiles {
 	}
 }
 
-// mweGeneratedBy is the command line that generates the MWE of role with
-// name ("" for none), as the config's comments name it.
+// mweGeneratedBy is the command line that generates the MWE of role, as
+// the config's comments name it: config mwe --role, or for an instance
+// (name, "" for none) its own <name> config mwe, as config mwe has no
+// --name.
 func mweGeneratedBy(role, name string) string {
-	c := ToolName + " config mwe --role " + role
 	if name != "" {
-		c += " --name " + name
+		return ToolName + " " + name + " config mwe"
 	}
-	return c
+	return ToolName + " config mwe --role " + role
 }
 
 // newConfigMweCmd builds the per-entry `<entry> config mwe` subcommand for

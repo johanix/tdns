@@ -19,8 +19,8 @@ An extra instance (tdns-cli imr2 config mwe) needs a config-file: on its entry,
 or --dir: without either the only name there is to write is the canonical
 resolver's tdns-imr.yaml.
 
-"tdns-cli config mwe --role imr [--name N]" does this too, and adds
-the entry.
+"tdns-cli config mwe --role imr" does this too, for the canonical
+resolver, and adds the entry.
 
 ```
 tdns-cli imr config mwe [flags]

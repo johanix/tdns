@@ -565,3 +565,101 @@ func TestConfigMweRelativeCliConfig(t *testing.T) {
 		t.Errorf("printed add command %q; want it to start %q", r.AddCmd, want)
 	}
 }
+
+// An instance's MWE names the command that made it, <name> config mwe:
+// config mwe has no --name (CodeRabbit on #1357).
+func TestMweGeneratedByInstance(t *testing.T) {
+	if got, want := mweGeneratedBy("imr", "imr2"), ToolName+" imr2 config mwe"; got != want {
+		t.Errorf("instance: %q, want %q", got, want)
+	}
+	if got, want := mweGeneratedBy("imr", ""), ToolName+" config mwe --role imr"; got != want {
+		t.Errorf("role: %q, want %q", got, want)
+	}
+}
+
+// The port check reads the daemon configs in a directory whose name holds
+// brackets, which a glob would take for a pattern (CodeRabbit on #1357).
+func TestConfigMwePortsInABracketedDir(t *testing.T) {
+	f := newMweFixture(t)
+	f.dir = filepath.Join(f.base, "dns[1]")
+	os.MkdirAll(f.dir, 0o755)
+	writeFile(t, filepath.Join(f.dir, "tdns-agent-lost.yaml"), "apiserver:\n   addresses: [ 127.0.0.1:9100 ]\n")
+	_, err := RunConfigMwe(f.opts("agent", func(o *mweOptions) { o.ApiPort = 9100 }))
+	if err == nil || !strings.Contains(flat(err.Error()), "tdns-agent-lost.yaml uses it") {
+		t.Errorf("got %v; want the port refused", err)
+	}
+}
+
+// A daemon certificate and key that are both there but not one pair are
+// refused before anything is written: the entry would pin a certificate
+// the daemon cannot serve. A real pair is kept (CodeRabbit on #1357).
+func TestConfigMweRefusesAMismatchedDaemonPair(t *testing.T) {
+	f := newMweFixture(t)
+	other := filepath.Join(f.base, "other")
+	os.MkdirAll(other, 0o755)
+	if _, err := ensureSelfSignedCert(filepath.Join(other, "a.crt"), filepath.Join(other, "a.key")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureSelfSignedCert(filepath.Join(other, "b.crt"), filepath.Join(other, "b.key")); err != nil {
+		t.Fatal(err)
+	}
+	mf := MweFilesFor(mwePath(f.dir, "agent"))
+	os.MkdirAll(filepath.Dir(mf.CertFile), 0o755)
+	copyFile := func(from, to string) {
+		data, err := os.ReadFile(from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, to, string(data))
+	}
+	copyFile(filepath.Join(other, "a.crt"), mf.CertFile)
+	copyFile(filepath.Join(other, "b.key"), mf.KeyFile)
+	before := f.snapshot(t)
+	if _, err := RunConfigMwe(f.opts("agent", nil)); err == nil || !strings.Contains(flat(err.Error()), "is not a usable pair") {
+		t.Errorf("mismatched pair: %v", err)
+	}
+	if !reflect.DeepEqual(before, f.snapshot(t)) {
+		t.Error("the refused run changed files")
+	}
+	copyFile(filepath.Join(other, "a.key"), mf.KeyFile)
+	r := f.run(t, "agent", nil)
+	if got := mustEntries(t, f.cli); len(got) != 1 || got[0].Pins[0] != apiCertPinOfFile(t, filepath.Join(other, "a.crt")) {
+		t.Errorf("the kept pair's pin: %+v (%s)", got, r.Path)
+	}
+}
+
+// apiCertPin takes the first certificate in the file, also after a key
+// block, as the daemon loads it (CodeRabbit on #1357).
+func TestApiCertPinSkipsAKeyBlock(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "a.crt"), filepath.Join(dir, "a.key")
+	if _, err := ensureSelfSignedCert(cert, key); err != nil {
+		t.Fatal(err)
+	}
+	k, _ := os.ReadFile(key)
+	c, _ := os.ReadFile(cert)
+	both := filepath.Join(dir, "both.pem")
+	writeFile(t, both, string(k)+string(c))
+	pin, err := apiCertPin(&DaemonApi{ConfigFile: filepath.Join(dir, "tdns-auth.yaml"), CertFile: both})
+	if err != nil || pin != apiCertPinOfFile(t, cert) {
+		t.Errorf("got %q, %v; want the certificate's pin", pin, err)
+	}
+	writeFile(t, both, string(k))
+	if _, err := apiCertPin(&DaemonApi{ConfigFile: filepath.Join(dir, "tdns-auth.yaml"), CertFile: both}); err == nil {
+		t.Error("a file with no certificate was accepted")
+	}
+}
+
+// apiCertPinOfFile is the pin of the PEM certificate in file.
+func apiCertPinOfFile(t *testing.T, file string) string {
+	t.Helper()
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := pemCertPin(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pin
+}
