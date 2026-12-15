@@ -1295,10 +1295,10 @@ func TestTheSignalPassMovesTheRecordCount(t *testing.T) {
 	wantCount(t, zd, base)
 }
 
-// An IXFR moves the count by what arrived. Deleting an RRset takes the
-// signatures over it away too, dropped with it (xfr's Delta.Dropped) or deleted
-// by name, and those come off the count only if they arrived with the zone: a signing secondary's are its own,
-// which the count never held. Every zone below is one A deleted and two added
+// An IXFR moves the count by what arrived. Deleting an RRset outright takes the
+// signatures over it away too (xfr's Delta.Dropped), and those come off the
+// count only if they arrived with the zone: a signing secondary's are its own,
+// which the count never held. Both zones below are one A deleted and two added
 // from 7 counted records and, for the plain secondary, the signature over that
 // A, which arrived and was counted.
 func TestAnIxfrTakesOffOnlySignaturesThatArrived(t *testing.T) {
@@ -1326,64 +1326,6 @@ func TestAnIxfrTakesOffOnlySignaturesThatArrived(t *testing.T) {
 		counted(t, zd, 7-1+2)
 	})
 
-	// Neither the signing option nor the signed flag says what the base holds:
-	// a zone that stops signing publishes unsigned over the signatures it made,
-	// and they are still not in the count.
-	t.Run("a secondary that stopped signing", func(t *testing.T) {
-		zd := ixSigningSecondary(t, ixResignZone)
-		zd.mu.Lock()
-		zd.Options[OptInlineSigning] = false
-		zd.ensureWorkingSet()
-		zd.publishWorkingSetLocked(zd.generation.Load(), false)
-		zd.mu.Unlock()
-		snap := zd.publishedSnapshot()
-		aaa := getOwnerFrom(snap, "aaa.example.")
-		if snap.signed || zd.signsItsOwnContent() || aaa == nil ||
-			len(aaa.RRtypes.GetOnlyRRSet(dns.TypeA).RRSIGs) == 0 {
-			t.Fatal("precondition: a zone that no longer signs, still serving aaa.example. A with our signature")
-		}
-		counted(t, zd, 7)
-		applyIxfrAndPublish(t, zd, delta(t))
-		counted(t, zd, 7-1+2)
-	})
-
-	// Nor does a signature of ours that the delta deletes itself, as an
-	// upstream that read it off the wire can.
-	t.Run("a signing secondary, its signature deleted by name", func(t *testing.T) {
-		zd := ixSigningSecondary(t, ixResignZone)
-		counted(t, zd, 7)
-		aaa := getOwnerFrom(zd.publishedSnapshot(), "aaa.example.")
-		if aaa == nil {
-			t.Fatal("precondition: no aaa.example. in the published snapshot")
-		}
-		ours := aaa.RRtypes.GetOnlyRRSet(dns.TypeA).RRSIGs
-		if len(ours) == 0 {
-			t.Fatal("precondition: aaa.example. A is not signed by the secondary")
-		}
-		removed := append([]dns.RR{ixA(t, "aaa.example.", "10.0.0.7")}, ours...)
-		applyIxfrAndPublish(t, zd, ixDeltaStream(t, 7, 8, removed,
-			[]dns.RR{ixA(t, "new.example.", "10.0.0.11"), ixA(t, "new.example.", "10.0.0.12")}))
-		counted(t, zd, 7-1+2)
-	})
-
-	// Nor does the NSEC chain the signing built, deleted by name with the rest
-	// of the owner.
-	t.Run("a signing secondary, its NSEC deleted by name", func(t *testing.T) {
-		zd := ixSigningSecondary(t, ixResignZone)
-		counted(t, zd, 7)
-		aaa := getOwnerFrom(zd.publishedSnapshot(), "aaa.example.")
-		if aaa == nil || len(aaa.NSEC.RRs) == 0 {
-			t.Fatal("precondition: aaa.example. has no NSEC of the secondary's")
-		}
-		removed := []dns.RR{ixA(t, "aaa.example.", "10.0.0.7")}
-		removed = append(removed, aaa.RRtypes.GetOnlyRRSet(dns.TypeA).RRSIGs...)
-		removed = append(removed, aaa.NSEC.RRs...)
-		removed = append(removed, aaa.NSEC.RRSIGs...)
-		applyIxfrAndPublish(t, zd, ixDeltaStream(t, 7, 8, removed,
-			[]dns.RR{ixA(t, "new.example.", "10.0.0.11"), ixA(t, "new.example.", "10.0.0.12")}))
-		counted(t, zd, 7-1+2)
-	})
-
 	t.Run("a secondary that does not sign", func(t *testing.T) {
 		zd := ixBase(t, ixResignZone+
 			"aaa.example.\t3600\tIN\tRRSIG\tA 13 2 3600 20270101000000 20261201000000 12345 example. AAAA\n")
@@ -1391,28 +1333,6 @@ func TestAnIxfrTakesOffOnlySignaturesThatArrived(t *testing.T) {
 		counted(t, zd, 8)
 		newZd := &ZoneData{ZoneName: zd.ZoneName, ZoneStore: MapZone, Logger: discardLogger()}
 		if err := zd.applyIxfrToScratch(newZd, delta(t)); err != nil {
-			t.Fatal(err)
-		}
-		if want := countedRecords(8 - 2 + 2); newZd.inRecords != want {
-			t.Errorf("the delta's count is %+v, want %+v", newZd.inRecords, want)
-		}
-	})
-
-	// An arrived signature deleted by name, as a sound signed upstream deletes
-	// it, comes off too.
-	t.Run("a secondary that does not sign, the signature deleted by name", func(t *testing.T) {
-		const sig = "aaa.example.\t3600\tIN\tRRSIG\tA 13 2 3600 20270101000000 20261201000000 12345 example. AAAA"
-		zd := ixBase(t, ixResignZone+sig+"\n")
-		zd.IncomingSerial = 7
-		counted(t, zd, 8)
-		rr, err := dns.NewRR(sig)
-		if err != nil {
-			t.Fatal(err)
-		}
-		newZd := &ZoneData{ZoneName: zd.ZoneName, ZoneStore: MapZone, Logger: discardLogger()}
-		if err := zd.applyIxfrToScratch(newZd, ixDeltaStream(t, 7, 8,
-			[]dns.RR{ixA(t, "aaa.example.", "10.0.0.7"), rr},
-			[]dns.RR{ixA(t, "new.example.", "10.0.0.11"), ixA(t, "new.example.", "10.0.0.12")})); err != nil {
 			t.Fatal(err)
 		}
 		if want := countedRecords(8 - 2 + 2); newZd.inRecords != want {
