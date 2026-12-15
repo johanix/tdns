@@ -111,9 +111,11 @@ func TestAtApexVerdicts(t *testing.T) {
 		{"one address serves it bogus", func(w *keyWorld) {
 			w.apex[wProviderIP] = apexAnswer{keys: []string{atNsTestKey}, state: cache.ValidationStateBogus}
 		}, errChildKeyFinal, "DNSSEC-bogus"},
+		// Not final: the resolver may still hold the child as insecure
+		// from before its DS was published.
 		{"one address serves it insecure", func(w *keyWorld) {
 			w.apex[wProviderIP] = insecureApex(atNsTestKey)
-		}, errChildKeyFinal, "insecure, although"},
+		}, nil, "insecure, although"},
 		{"one address serves it signed by another zone", func(w *keyWorld) {
 			w.apex[wProviderIP] = apexAnswer{keys: []string{atNsTestKey}, state: cache.ValidationStateSecure, signer: "provider.net."}
 		}, errChildKeyFinal, "not signed by"},
@@ -228,6 +230,9 @@ func TestUnsignedAsksEveryNameserverInEveryRound(t *testing.T) {
 	for _, ip := range []string{wInChildV4, wProviderIP} {
 		if w.apexCalls[ip] != 3 {
 			t.Errorf("%s asked %d times, want once in each of 3 rounds", ip, w.apexCalls[ip])
+		}
+		if got := strings.Join(w.transports[ip], " "); got != "tcp tcp tcp" {
+			t.Errorf("%s asked over %q, want tcp in each of 3 rounds", ip, got)
 		}
 	}
 	if n := w.apexCalls[wInChildV6]; n != 0 {
@@ -399,12 +404,23 @@ func TestAManualPolicyStartsNoVerification(t *testing.T) {
 // sweep.
 func sweepParent(t *testing.T, pol DelegationPolicy) (*ZoneData, *KeyDB) {
 	t.Helper()
+	resetChildKeySweepNext()
+	t.Cleanup(resetChildKeySweepNext)
 	kdb := newTestKeyDB(t)
 	zd := cuParentZone(t)
 	zd.KeyDB = kdb
 	zd.DelegationPolicy = &pol
 	registerZones(t, zd)
 	return zd, kdb
+}
+
+// resetChildKeySweepNext forgets where the last sweep left off: the cursor
+// is the package's, and one test's sweep must not decide where another's
+// starts.
+func resetChildKeySweepNext() {
+	childKeySweepNext.Lock()
+	childKeySweepNext.id = ""
+	childKeySweepNext.Unlock()
 }
 
 // sweepKey stores a known key for child, first seen at since (zero: not
@@ -544,6 +560,36 @@ func TestTheChildKeySweepStartsABatchAtATime(t *testing.T) {
 	}
 }
 
+// The next sweep starts where the last one's batch ended: the keys it
+// deferred go first. Otherwise the same oldest keys, silent, would take every
+// batch, and a later key would never be tried.
+func TestTheNextChildKeySweepStartsWithTheKeysTheLastDeferred(t *testing.T) {
+	_, kdb := sweepParent(t, compiledDefaultDelegationPolicy())
+	now := time.Now()
+	var deferred []string
+	for i := 0; i < childKeySweepBatch+5; i++ {
+		child := fmt.Sprintf("c%d.example.", i)
+		sweepKey(t, kdb, child, i+1, now.Add(-time.Minute))
+		if i >= childKeySweepBatch {
+			deferred = append(deferred, child)
+		}
+	}
+	if _, err := kdb.sweepChildKeysOnce(context.Background(), now, (&recordingTrigger{}).trigger); err != nil {
+		t.Fatal(err)
+	}
+	rt := &recordingTrigger{}
+	res, err := kdb.sweepChildKeysOnce(context.Background(), now, rt.trigger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.started != childKeySweepBatch {
+		t.Fatalf("second sweep %+v, want %d started", res, childKeySweepBatch)
+	}
+	if got, want := strings.Join(rt.started[:len(deferred)], " "), strings.Join(deferred, " "); got != want {
+		t.Errorf("the second sweep started %q first, want the keys the first one deferred: %q", got, want)
+	}
+}
+
 func TestTheChildKeySweeperStopsWithItsContext(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -606,6 +652,63 @@ func TestKnownKeysAreBoundedPerParentZone(t *testing.T) {
 		if _, ok := trustStoreEntry(t, kdb, k.Hdr.Name, k.KeyTag()); !ok {
 			t.Errorf("re-uploading k3 evicted %s", k.Hdr.Name)
 		}
+	}
+}
+
+// A key stored under another spelling of the child's name is another row
+// (UNIQUE zonename, keyid is case-sensitive), and counts against the bound:
+// excluding it as "the row the upsert replaces" let case variants of one key
+// pile up past it.
+func TestACaseVariantCountsAgainstTheKnownKeyBound(t *testing.T) {
+	registerZones(t, cuParentZone(t))
+	kdb := newTestKeyDB(t)
+	key := numberedKey(t, "child.example.", 1)
+	for _, name := range []string{"CHILD.example.", "child.example."} {
+		if _, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
+			Command: "child-sig0-mgmt", SubCommand: "add", Src: "child-update",
+			Keyname: name, Keyid: int(key.KeyTag()), KeyRR: key.String(), Validated: true,
+			KnownKeysMax: 1, ParentZone: cuParent,
+		}); err != nil {
+			t.Fatalf("add %s: %v", name, err)
+		}
+	}
+	var n int
+	if err := kdb.QueryRow(`SELECT COUNT(*) FROM Sig0TrustStore WHERE source='child-update' AND trusted=0`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("%d known keys held, want 1: the bound is 1", n)
+	}
+}
+
+// A key trusted another way stops an unsigned promotion whatever the case of
+// the name it was stored under, as the rollover's deletion finds it: a key
+// stored as Child.Example. was missed, and the promotion of an unsigned key
+// for child.example. then deleted it. A row of another spelling with the same
+// key tag is another row, and counts too.
+func TestAStrongerKeyIsFoundWhateverTheCaseOfItsName(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		keyid func(stored *dns.KEY) uint16
+	}{
+		{"another key tag", func(*dns.KEY) uint16 { return 1 }},
+		{"the same key tag", func(stored *dns.KEY) uint16 { return stored.KeyTag() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kdb := newTestKeyDB(t)
+			stored := numberedKey(t, "Child.Example.", 2)
+			addChildKey(t, kdb, "Child.Example.", int(stored.KeyTag()), stored.String(), true, true)
+			if _, err := kdb.Exec(`UPDATE Sig0TrustStore SET method=? WHERE zonename=?`, sig0MethodAtApex, "Child.Example."); err != nil {
+				t.Fatal(err)
+			}
+			other, method, found, err := strongerTrustedChildKey(kdb, "child.example.", tc.keyid(stored))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !found || other != stored.KeyTag() || method != sig0MethodAtApex {
+				t.Errorf("found=%v keyid %d method %q, want key %d trusted by %s", found, other, method, stored.KeyTag(), sig0MethodAtApex)
+			}
+		})
 	}
 }
 
@@ -996,6 +1099,65 @@ func TestUnsignedSeesADSPublishedDuringTheLastRound(t *testing.T) {
 	wantKind(t, reason, nil)
 	if !strings.Contains(reason.Error(), "now holds a DS") || !strings.Contains(reason.Error(), "after round 1 of 1") {
 		t.Errorf("reason %q does not say that a DS was published after round 1", reason)
+	}
+}
+
+// The parent's glue is part of the delegation the rounds are about: glue
+// that changed while they ran, the NS names the same, means answers from
+// addresses that are no longer the child's. Not yet. The same glue in
+// another order is the same delegation.
+func TestUnsignedSeesTheGlueChangeDuringTheRounds(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		glue   []string
+		accept bool
+	}{
+		{"another address", []string{"ns1.child.example. 3600 IN A 192.0.2.99", "ns1.child.example. 3600 IN AAAA 2001:db8::1"}, false},
+		{"the same addresses, reordered", []string{"ns1.child.example. 3600 IN AAAA 2001:db8::1", "ns1.child.example. 3600 IN A 192.0.2.1"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registerZones(t, cuParentZone(t))
+			var glue []dns.RR
+			for _, rr := range tc.glue {
+				glue = append(glue, mustRR(t, rr))
+			}
+			changed := newMapZone(cuParent, Primary, map[string][]dns.RR{
+				cuParent: {
+					mustRR(t, "example. 3600 IN SOA ns.example. h.example. 1 3600 600 604800 300"),
+					mustRR(t, "example. 3600 IN NS ns.example."),
+				},
+				cuChild: {
+					mustRR(t, "child.example. 3600 IN NS ns1.child.example."),
+					mustRR(t, "child.example. 3600 IN NS ns.provider.net."),
+				},
+				"ns1.child.example.": glue,
+			})
+			w := newKeyWorld(t)
+			w.servesEverywhere(insecureApex(atNsTestKey))
+			w.apex["192.0.2.99"] = insecureApex(atNsTestKey)
+			var once sync.Once
+			w.apexAt = func(ip string, n int) apexAnswer {
+				once.Do(func() { Zones.Set(cuParent, changed) })
+				return insecureApex(atNsTestKey)
+			}
+			pol := unsignedPolicy()
+			pol.UnsignedRounds = 1
+
+			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, pol)
+			if tc.accept {
+				if method != sig0MethodUnsigned || reason != nil {
+					t.Fatalf("method %q reason %v, want unsigned and accepted", method, reason)
+				}
+				return
+			}
+			if method != "" {
+				t.Fatalf("accepted by %s", method)
+			}
+			wantKind(t, reason, nil)
+			if !strings.Contains(reason.Error(), "glue") {
+				t.Errorf("reason %q does not say that the glue changed", reason)
+			}
+		})
 	}
 }
 

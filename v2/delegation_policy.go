@@ -186,6 +186,20 @@ func (p DelegationPolicy) allowsUnsigned() bool {
 
 // usesMethod reports whether the policy enables validation method m, one of
 // at-apex, via-ns (mechanism at-ns) and unsigned.
+// sameMethods reports whether p and o enable the same validation methods,
+// and are both manual or both not.
+func (p DelegationPolicy) sameMethods(o DelegationPolicy) bool {
+	if p.Manual != o.Manual {
+		return false
+	}
+	for _, m := range []string{sig0MethodAtApex, sig0MethodViaNs, sig0MethodUnsigned} {
+		if p.usesMethod(m) != o.usesMethod(m) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p DelegationPolicy) usesMethod(m string) bool {
 	switch m {
 	case sig0MethodAtApex:

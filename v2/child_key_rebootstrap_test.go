@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -281,6 +282,31 @@ func TestAQueuedResendUsesNoBootstrapToken(t *testing.T) {
 	r03WantAnswer(t, "re-sent bootstrap UPDATE with the source's allowance spent", ans, dns.RcodeSuccess, 0)
 	if ur != nil {
 		t.Error("a re-sent bootstrap UPDATE reached the ZoneUpdater")
+	}
+}
+
+// The re-upload of a key whose row kept DnssecValidated (an operator
+// untrusted a key at-apex had validated) is stored untrusted and verified
+// like any bootstrap, and takes a token like one: its signature type,
+// "by-dnssec-validated", let it past the source's limit.
+func TestAReuploadThatKeptDnssecValidatedTakesABootstrapToken(t *testing.T) {
+	zd, kdb := r03Parent(t)
+	stubSig0Verify(t)
+	key := r03ChildKey(t)
+	clearChildKeyCooldown(t, key.Hdr.Name, key.KeyTag())
+	r03StoreKey(t, kdb, key, false)
+	if _, err := kdb.Exec(`UPDATE Sig0TrustStore SET dnssecvalidated=1, validation_failed=1 WHERE zonename=? AND keyid=?`,
+		key.Hdr.Name, key.KeyTag()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for bootstrapUpdates.allow(bootstrapSourceKey("127.0.0.1"), now) {
+	}
+
+	ans, ur, _ := r03Respond(t, zd, r03Signed(t, zd.ZoneName, key, -time.Minute, 4*time.Minute, ceremonyActions(key)...))
+	r03WantAnswer(t, "re-upload of a DNSSEC-validated key with the source's allowance spent", ans, dns.RcodeRefused, edns0.EDEBootstrapRateLimited)
+	if ur != nil {
+		t.Error("a rate-limited re-upload reached the ZoneUpdater")
 	}
 }
 

@@ -15,7 +15,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -757,9 +759,12 @@ func (r *childKeyRequest) agreeAndContain(answers []addrAnswer, issues *childKey
 // the key received in the bootstrap UPDATE. A secure KEY RRset from a single
 // nameserver is not sufficient".
 //
-// A KEY RRset that is bogus, or insecure while the parent holds a DS, is
-// final: another attempt validates it the same way. Secure means signed by
-// the child itself, not just a chain that holds.
+// A KEY RRset that is bogus is final: another attempt validates it the same
+// way. One that is insecure while the parent holds a DS is not yet: the
+// resolver may still hold the child as insecure from before the DS was
+// published, and a later attempt can find it secure; when the attempts run
+// out it is recorded as a failure. Secure means signed by the child itself,
+// not just a chain that holds.
 //
 // "All IP addresses of each nameserver" is, for tdns, each nameserver at
 // the first of its addresses that answers; a nameserver that answers at no
@@ -783,7 +788,7 @@ func (r *childKeyRequest) atApex(ctx context.Context, d *childDelegation) error 
 		case state == cache.ValidationStateBogus:
 			issues.finalf("the KEY from %s at %s is DNSSEC-bogus", a.ns, a.addr)
 		case state == cache.ValidationStateInsecure:
-			issues.finalf("the KEY from %s at %s is insecure, although %s holds a DS for %s", a.ns, a.addr, d.parent, d.child)
+			issues.notYetf("the KEY from %s at %s is insecure, although %s holds a DS for %s", a.ns, a.addr, d.parent, d.child)
 		case state == cache.ValidationStateSecure:
 			issues.finalf("the KEY from %s at %s is not signed by %s", a.ns, a.addr, d.child)
 		case err != nil:
@@ -889,9 +894,10 @@ func (r *childKeyRequest) viaNs(ctx context.Context, d *childDelegation, survey 
 //
 // The rounds are about the delegation the method was selected for, and they
 // run for hours. Each round after the first reads the delegation again: if a
-// DS has been published meanwhile, or the NS set is another, the method may
-// no longer be the one that applies (at-apex for a child with a DS), and the
-// rounds would be asking nameservers that are no longer the child's. That is
+// DS has been published meanwhile, or the NS set or the parent's glue is
+// another, the method may no longer be the one that applies (at-apex for a
+// child with a DS), and the rounds would be asking nameservers, or addresses,
+// that are no longer the child's. That is
 // not yet: the next attempt selects the method again. The delegation is read
 // once more after the last round's queries, which take seconds, so a DS
 // published during them is seen before the promotion that follows.
@@ -969,8 +975,29 @@ func unsignedDelegationStill(d *childDelegation) (*childDelegation, error) {
 	case !now.sameNameservers(d):
 		return nil, fmt.Errorf("the delegation of %s changed since the first round, from %s to %s",
 			d.child, strings.Join(d.nameservers(), " "), strings.Join(now.nameservers(), " "))
+	case !now.sameGlue(d):
+		return nil, fmt.Errorf("the glue %s holds for the nameservers of %s changed since the first round",
+			d.parent, d.child)
 	}
 	return now, nil
+}
+
+// sameGlue reports whether d and o hold the same glue addresses for each
+// nameserver, in any order.
+func (d *childDelegation) sameGlue(o *childDelegation) bool {
+	norm := func(glue map[string][]string) map[string]string {
+		m := map[string]string{}
+		for ns, addrs := range glue {
+			if len(addrs) == 0 {
+				continue
+			}
+			sorted := slices.Clone(addrs)
+			slices.Sort(sorted)
+			m[core.CanonicalizeName(ns)] = strings.Join(slices.Compact(sorted), " ")
+		}
+		return m
+	}
+	return maps.Equal(norm(d.glue), norm(o.glue))
 }
 
 // matchKeyRR reports whether any of rrs carries the same KEY as keyRR: "a
@@ -1311,6 +1338,16 @@ func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, cand childKeyCand
 	if errors.Is(lastReason, errChildKeySilent) && !errors.Is(lastReason, errChildKeyFinal) {
 		lgSigner.Info("child key verification ended with a nameserver or lookup not answering; the key stays known and is tried again later",
 			"zone", childZone, "keyid", keyid, "reason", lastReason)
+		return false
+	}
+	// The policy may have changed (a reload) while this verification ran. A
+	// failure under methods the policy no longer enables, or under a policy
+	// that is now manual, is not the verdict of the policy in force: the key
+	// stays known, with no failure recorded, and the next verification (the
+	// child key sweep's) goes by the policy as it is.
+	if now := cand.livePolicy(pol); !now.sameMethods(pol) {
+		lgSigner.Info("child key verification failed, but the delegation policy changed meanwhile; not recording the failure",
+			"zone", childZone, "keyid", keyid, "reason", lastReason, "policy", now.Name, "mechanisms", now.Mechanisms, "manual", now.Manual)
 		return false
 	}
 

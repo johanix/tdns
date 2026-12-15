@@ -289,6 +289,42 @@ func TestAVerificationDoesNotPromoteOnceThePolicyIsManual(t *testing.T) {
 	}
 }
 
+// A verification that fails after a reload changed the methods the policy
+// enables records no failure: the failure is not the verdict of the policy in
+// force, and a failed key is never verified again. The key stays known for
+// the next verification. Under the same methods, a failure is recorded.
+func TestAFailureUnderAPolicyThatChangedIsNotRecorded(t *testing.T) {
+	started := DelegationPolicy{Name: "with-unsigned", Mechanisms: []string{"at-apex", "at-ns", "unsigned"},
+		RetryMaxAttempts: 1, RetryInterval: time.Millisecond}
+	for _, tc := range []struct {
+		name       string
+		now        DelegationPolicy
+		wantFailed bool
+	}{
+		{"unsigned taken out", DelegationPolicy{Name: "without-unsigned", Mechanisms: []string{"at-apex", "at-ns"}, RequireDnssec: true}, false},
+		{"now manual", DelegationPolicy{Name: "manual", Mechanisms: []string{"at-apex", "at-ns", "unsigned"}, Manual: true}, false},
+		{"renamed, the same methods", DelegationPolicy{Name: "renamed", Mechanisms: []string{"unsigned", "at-ns", "at-apex"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kdb := newTestKeyDB(t)
+			zd := cuParentZone(t)
+			zd.KeyDB = kdb
+			registerZones(t, zd)
+			keyid, _ := addVfChildKey(t, kdb, false)
+			now := tc.now
+			zd.DelegationPolicy = &now
+
+			kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), started,
+				func(context.Context) (string, error) {
+					return "", errors.New("round 1 of 3: the KEY RRsets differ")
+				})
+			if sk := lookupChildKey(t, kdb, keyid); sk.Trusted || sk.ValidationFailed != tc.wantFailed {
+				t.Errorf("key after the verification: trusted=%v failed=%v, want untrusted, failed=%v", sk.Trusted, sk.ValidationFailed, tc.wantFailed)
+			}
+		})
+	}
+}
+
 // A verification that succeeds by a method the policy no longer enables (a
 // reload took it out while the verification ran) does not promote the key: it
 // stays known, with no failure recorded, and the next verification goes by
