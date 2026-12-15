@@ -158,11 +158,13 @@ func (zd *ZoneData) applyIxfrToScratch(newZd *ZoneData, rrs []dns.RR) error {
 	//
 	// Less only what the count held, though. The signatures the apply
 	// dropped with an RRset or owner the delta emptied (delta.Dropped) are in
-	// it only if they arrived, and a base that may hold our own -- the zone
-	// signs its content, or signed this snapshot -- keeps them in the count.
-	// That errs high, to a refusal under a cap, never low.
+	// it only if they arrived, and a base that may hold our own
+	// (recordCount.ownSigs) keeps them in the count. The zone's signing role
+	// now, or whether the base is signed throughout, does not say: a zone
+	// that stopped signing still serves the signatures it made. This errs
+	// high, to a refusal under a cap, never low.
 	counted := removed
-	if zd.signsItsOwnContent() || snap.signed {
+	if snap.records.ownSigs {
 		counted -= delta.Dropped
 	}
 	newZd.inRecords = snap.records.plus(int64(added - counted))

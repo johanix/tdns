@@ -51,9 +51,16 @@ import (
 // whether anything counted it. Every record counts: data, RRSIG, NSEC, NSEC3,
 // the SOA once. The zero value is "not counted", which is what content that
 // reached the zone any other way has: a zone built through the API, say.
+//
+// ownSigs says the content may hold signatures of this server's, which n
+// leaves out because they did not arrive. A publish that could sign sets it,
+// and it is kept as the count is: every publish that carries content from
+// before carries it, an IXFR's count inherits it from its base, and a count
+// taken afresh, of an AXFR or a zone file, starts without it.
 type recordCount struct {
-	n     int64
-	known bool
+	n       int64
+	known   bool
+	ownSigs bool
 }
 
 // countedRecords is a count of n.

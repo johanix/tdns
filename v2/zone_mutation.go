@@ -925,6 +925,11 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 	case oldSnap != nil:
 		snap.records = oldSnap.records.plus(zd.wsRecordShift)
 	}
+	// Our signatures go in where this publish could sign, or where a writer
+	// of a zone that signs staged them, and the count leaves them out.
+	if sm != nil || zd.signsItsOwnContent() {
+		snap.records.ownSigs = true
+	}
 	zd.snapshot.Store(snap)
 	if len(journaledSignalOwners) > 0 {
 		zd.noteSignalsJournaled(journaledSignalOwners, snap, serial)

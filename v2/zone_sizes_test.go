@@ -1298,8 +1298,8 @@ func TestTheSignalPassMovesTheRecordCount(t *testing.T) {
 // An IXFR moves the count by what arrived. Deleting an RRset outright takes the
 // signatures over it away too (xfr's Delta.Dropped), and those come off the
 // count only if they arrived with the zone: a signing secondary's are its own,
-// which the count never held. Both zones below are one A deleted and two added
-// from 7 counted records and, for the plain secondary, the signature over that
+// which the count never held. All three zones below are one A deleted and two
+// added from 7 counted records and, for the plain secondary, the signature over that
 // A, which arrived and was counted.
 func TestAnIxfrTakesOffOnlySignaturesThatArrived(t *testing.T) {
 	delta := func(t *testing.T) []dns.RR {
@@ -1322,6 +1322,27 @@ func TestAnIxfrTakesOffOnlySignaturesThatArrived(t *testing.T) {
 		if aaa == nil || len(aaa.RRtypes.GetOnlyRRSet(dns.TypeA).RRSIGs) == 0 {
 			t.Fatal("precondition: aaa.example. A is not signed by the secondary")
 		}
+		applyIxfrAndPublish(t, zd, delta(t))
+		counted(t, zd, 7-1+2)
+	})
+
+	// Neither the signing option nor the signed flag says what the base holds:
+	// a zone that stops signing publishes unsigned over the signatures it made,
+	// and they are still not in the count.
+	t.Run("a secondary that stopped signing", func(t *testing.T) {
+		zd := ixSigningSecondary(t, ixResignZone)
+		zd.mu.Lock()
+		zd.Options[OptInlineSigning] = false
+		zd.ensureWorkingSet()
+		zd.publishWorkingSetLocked(zd.generation.Load(), false)
+		zd.mu.Unlock()
+		snap := zd.publishedSnapshot()
+		aaa := getOwnerFrom(snap, "aaa.example.")
+		if snap.signed || zd.signsItsOwnContent() || aaa == nil ||
+			len(aaa.RRtypes.GetOnlyRRSet(dns.TypeA).RRSIGs) == 0 {
+			t.Fatal("precondition: a zone that no longer signs, still serving aaa.example. A with our signature")
+		}
+		counted(t, zd, 7)
 		applyIxfrAndPublish(t, zd, delta(t))
 		counted(t, zd, 7-1+2)
 	})
