@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"runtime"
+	"strings"
 	"time"
 )
 
@@ -33,8 +35,30 @@ type CertAlgorithm string
 const (
 	CertAlgEd25519   CertAlgorithm = "ed25519" // default: smallest/fastest, fine for TLS 1.3
 	CertAlgECDSAP256 CertAlgorithm = "ecdsa-p256"
+	CertAlgECDSAP384 CertAlgorithm = "ecdsa-p384" // the strong choice that NSD, BIND and Unbound take
 	CertAlgRSA2048   CertAlgorithm = "rsa2048"
+	// ML-DSA (FIPS 204) needs a binary built with Go 1.27 or later, and its
+	// certificates work only between Go 1.27 TLS 1.3 peers.
+	CertAlgMLDSA65 CertAlgorithm = "ml-dsa-65"
+	CertAlgMLDSA87 CertAlgorithm = "ml-dsa-87"
 )
+
+// CertAlgorithms lists every algorithm generateKey knows, in the order help
+// text names them.
+var CertAlgorithms = []CertAlgorithm{
+	CertAlgEd25519, CertAlgECDSAP256, CertAlgECDSAP384, CertAlgRSA2048,
+	CertAlgMLDSA65, CertAlgMLDSA87,
+}
+
+// CertAlgorithmList is CertAlgorithms joined by sep, for help text and
+// errors.
+func CertAlgorithmList(sep string) string {
+	names := make([]string, len(CertAlgorithms))
+	for i, a := range CertAlgorithms {
+		names[i] = string(a)
+	}
+	return strings.Join(names, sep)
+}
 
 const (
 	// DefaultCAValidity: a private root can be long-lived.
@@ -131,6 +155,9 @@ func CreateSelfSignedLeaf(opts LeafOptions) (*PKICert, error) {
 	if !opts.Server && !opts.Client {
 		return nil, fmt.Errorf("pki: leaf needs Server and/or Client usage")
 	}
+	if opts.Validity == 0 {
+		opts.Validity = DefaultLeafValidity
+	}
 	key, err := generateKey(opts.Alg)
 	if err != nil {
 		return nil, err
@@ -179,7 +206,7 @@ func IssueLeaf(caCert *x509.Certificate, caKey crypto.Signer, opts LeafOptions) 
 	if err != nil {
 		return nil, err
 	}
-	tmpl, err := leafTemplate(opts.Name, opts.DNSNames, opts.IPs, opts.Server, opts.Client, opts.Validity)
+	tmpl, err := leafTemplate(key.Public(), opts.Name, opts.DNSNames, opts.IPs, opts.Server, opts.Client, opts.Validity)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +275,7 @@ func SignCSR(caCert *x509.Certificate, caKey crypto.Signer, csrPEM []byte, opts 
 	if opts.Validity == 0 {
 		opts.Validity = DefaultLeafValidity
 	}
-	tmpl, err := leafTemplate(csr.Subject.CommonName, csr.DNSNames, csr.IPAddresses, opts.Server, opts.Client, opts.Validity)
+	tmpl, err := leafTemplate(csr.PublicKey, csr.Subject.CommonName, csr.DNSNames, csr.IPAddresses, opts.Server, opts.Client, opts.Validity)
 	if err != nil {
 		return nil, err
 	}
@@ -306,10 +333,17 @@ func ParsePrivateKeyPEM(data []byte) (crypto.Signer, error) {
 	return nil, fmt.Errorf("pki: no private-key PEM block found")
 }
 
-func leafTemplate(name string, dnsNames []string, ips []net.IP, server, client bool, validity time.Duration) (*x509.Certificate, error) {
+// leafTemplate is a CA-signed end-entity certificate for the key pub.
+// keyEncipherment is for RSA keys only: TLS key transport is RSA's alone, and
+// RFC 9881 forbids it on an ML-DSA certificate.
+func leafTemplate(pub crypto.PublicKey, name string, dnsNames []string, ips []net.IP, server, client bool, validity time.Duration) (*x509.Certificate, error) {
 	serial, err := randomSerial()
 	if err != nil {
 		return nil, err
+	}
+	keyUsage := x509.KeyUsageDigitalSignature
+	if _, ok := pub.(*rsa.PublicKey); ok {
+		keyUsage |= x509.KeyUsageKeyEncipherment
 	}
 	var ekus []x509.ExtKeyUsage
 	if server {
@@ -325,11 +359,17 @@ func leafTemplate(name string, dnsNames []string, ips []net.IP, server, client b
 		NotAfter:              time.Now().Add(validity),
 		IsCA:                  false,
 		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		KeyUsage:              keyUsage,
 		ExtKeyUsage:           ekus,
 		DNSNames:              dnsNames,
 		IPAddresses:           ips,
 	}, nil
+}
+
+// GenerateCertKey makes a fresh private key of algorithm alg ("" is
+// ed25519), for a certificate made outside CreateCA, IssueLeaf and friends.
+func GenerateCertKey(alg CertAlgorithm) (crypto.Signer, error) {
+	return generateKey(alg)
 }
 
 func generateKey(alg CertAlgorithm) (crypto.Signer, error) {
@@ -339,11 +379,22 @@ func generateKey(alg CertAlgorithm) (crypto.Signer, error) {
 		return key, err
 	case CertAlgECDSAP256:
 		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	case CertAlgECDSAP384:
+		return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	case CertAlgRSA2048:
 		return rsa.GenerateKey(rand.Reader, 2048)
+	case CertAlgMLDSA65, CertAlgMLDSA87:
+		// pki_mldsa.go with Go 1.27, else pki_mldsa_go126.go's refusal.
+		return generateMLDSAKey(alg)
 	default:
-		return nil, fmt.Errorf("pki: unknown algorithm %q (supported: ed25519, ecdsa-p256, rsa2048)", alg)
+		return nil, fmt.Errorf("pki: unknown algorithm %q (supported: %s)", alg, CertAlgorithmList(", "))
 	}
+}
+
+// errMLDSANeedsGo127 is the refusal of an ML-DSA key by a binary built with a
+// Go older than 1.27, which has no crypto/mldsa.
+func errMLDSANeedsGo127(alg CertAlgorithm) error {
+	return fmt.Errorf("pki: %s needs a tdns-cli built with Go 1.27 or later; this one was built with %s", alg, runtime.Version())
 }
 
 // randomSerial returns a random 128-bit serial — the reason this CA needs no

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/miekg/dns"
 	"github.com/mitchellh/mapstructure"
@@ -272,6 +273,8 @@ func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstru
 	// service.transport as a whole: a signal, or a key of ports, that the new
 	// file removes would otherwise stay published.
 	conf.Service.Transport = TransportConf{}
+	// service.maxtransferrecords, which the operator may take out again.
+	conf.Service.MaxTransferRecords = 0
 	// apiserver: as a whole, for the same reason: an access-file: or socket:
 	// line the operator took out would otherwise stay set, so a reload
 	// would go on enforcing an access file the config no longer names, and
@@ -1020,8 +1023,8 @@ func (conf *Config) checkTransportSignal() error {
 //   - a port is 1-65535 (portMapRangeHook catches what does not fit a
 //     uint16), and a transport's standard port counts as absent;
 //   - each key of targets is udp, tcp, dot or doq, with the same rule for a
-//     weight. A doh target is refused: DoH on another host needs a path,
-//     which the signal does not carry;
+//     weight. A doh target is refused: DoH on another host needs that
+//     host's path, which this server does not know;
 //   - a target is a domain name, not an address; "." is the nameserver
 //     itself and counts as absent;
 //   - ports or targets with type tsync or none is refused: only SVCB carries
@@ -1146,7 +1149,7 @@ func signalTargetKeys() []string {
 func validateSignalTargets(targets map[string]string, weights map[string]uint8) error {
 	for _, k := range slices.Sorted(maps.Keys(targets)) {
 		if k == "doh" {
-			return fmt.Errorf("service.transport.targets.doh: DoH on another host needs a path, which the signal does not carry; a doh target is refused")
+			return fmt.Errorf("service.transport.targets.doh: DoH on another host needs that host's path, which this server does not know; a doh target is refused")
 		}
 		if !slices.Contains(signalTargetKeys(), k) {
 			return fmt.Errorf("service.transport.targets.%s: not a transport that takes a target (%s)", k, strings.Join(signalTargetKeys(), ", "))
@@ -1862,7 +1865,7 @@ func (conf *Config) ParseZones(ctx context.Context, reload bool) ([]string, []st
 		zdp.setOptionsLocked(zdp.withRuntimeOptionsLocked(newOpts))
 		zdp.markRelayCopyIfOriginationEnded(wasOriginating)
 		zdp.publishCadence = publishCadence
-		zdp.ixfrChainMaxBytes = zconf.IxfrChainMaxBytes
+		zdp.ixfrLimits = xfr.IxfrLimits{Records: zconf.IxfrChainMaxRecords, Deltas: zconf.IxfrChainMaxDeltas}
 		retries, retryInterval := zoneNotifyRetrySettings(zname, zconf)
 		zdp.notifyRetries, zdp.notifyRetryInterval = retries, retryInterval
 		zdp.zonemdScheme = zonemdSet.Scheme

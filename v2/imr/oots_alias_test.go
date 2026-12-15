@@ -562,6 +562,39 @@ func TestOOTSAliasDotIsTheTargetHost(t *testing.T) {
 	}
 }
 
+// A malformed record rejects its whole RRset (RFC 9460 section 2.2), and so
+// the TLSA SvcParam of a usable record beside it is not kept either, with or
+// without an AliasMode record in the RRset. The same record alone is.
+func TestOOTSMalformedRRsetKeepsNoTLSA(t *testing.T) {
+	const param = `key65281="3 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`
+	bad := &dns.SVCB{Hdr: dns.RR_Header{Name: pathOwner, Rrtype: dns.TypeSVCB, Class: dns.ClassINET, Ttl: 3600},
+		Priority: 2, Target: ".", Value: []dns.SVCBKeyValue{
+			&dns.SVCBMandatory{Code: []dns.SVCBKey{dns.SVCB_MANDATORY}},
+			&dns.SVCBOots{Oots: []dns.SVCBOotsEntry{{Proto: "doq", Weight: 20}}}}}
+	good := func() dns.RR { return mustRR(t, pathOwner+` 3600 IN SVCB 1 . oots="dot:30" `+param) }
+	for _, tc := range []struct {
+		name   string
+		answer []dns.RR
+		kept   bool
+	}{
+		{"usable record alone", []dns.RR{good()}, true},
+		{"beside a malformed record", []dns.RR{good(), dns.Copy(bad)}, false},
+		{"beside an alias and a malformed record",
+			[]dns.RR{mustRR(t, pathOwner+` 3600 IN SVCB 0 `+providerOwner), good(), dns.Copy(bad)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr := newTestImr(t)
+			server := cache.NewAuthServer(pathNS)
+			imr.Cache.ServerMap.Set(stateZone, map[string]*cache.AuthServer{cache.ServerKey(pathNS): server})
+			imr.applyTransportRRsetFromAnswer(pathOwner, &core.RRset{Name: pathOwner, RRtype: dns.TypeSVCB, RRs: tc.answer},
+				cache.ValidationStateSecure)
+			if kept := imr.Cache.LookupTLSAForServer(pathNS, "_853._tcp."+pathNS) != nil; kept != tc.kept {
+				t.Errorf("TLSA kept for %s: %v, want %v", pathNS, kept, tc.kept)
+			}
+		})
+	}
+}
+
 // The TLSA SvcParam of a "." record at an alias target is about the target's
 // host, not the nameserver the alias started from: it is not kept for that
 // nameserver. The same record at _dns.<ns> itself is.

@@ -1,6 +1,6 @@
 module github.com/johanix/tdns/v2/debug
 
-go 1.25.2
+go 1.27
 
 replace (
 	github.com/johanix/tdns/v2 => ../
@@ -41,6 +41,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.52 // indirect
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
 	github.com/pelletier/go-toml/v2 v2.0.8 // indirect
+	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/quic-go/quic-go v0.59.1 // indirect
 	github.com/spf13/afero v1.9.5 // indirect
 	github.com/spf13/cast v1.5.1 // indirect

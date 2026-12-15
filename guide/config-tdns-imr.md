@@ -119,6 +119,15 @@ server known to hold the name (RFC 9156). Absent, the resolver
 sends the query as asked. It is left unset in the sample: a copied config then
 matches the resolver tests, and an operator of a standalone tdns-imr opts in.
 
+`prefer-doh-h3` takes `false`, which turns off the preference for HTTP/3.
+By default a server whose transport signal offers DoH over both HTTP/2 and
+HTTP/3 (alpn `h2,h3`) gets HTTP/3 first, and HTTP/2 when HTTP/3 fails. A
+failed HTTP/3 is backed off on its own, under the backoff policy, by
+address, port and HTTP/3, and never holds HTTP/2 back. With
+`prefer-doh-h3:false` HTTP/2 is used wherever it is offered, and HTTP/3 only
+for a server that offers DoH over HTTP/3 alone. A forward upstream speaks
+DoH over HTTP/3 when it has `doh-h3: true`.
+
 Transport-signal *processing* is always on: signals
 that arrive in the Additional section are applied whether or not these options
 are set; the options control whether the resolver goes looking for them. A

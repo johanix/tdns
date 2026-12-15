@@ -72,7 +72,7 @@ func TestFormatAuthTransports(t *testing.T) {
 	for _, want := range []string{
 		"4 auth servers held, 3 shown, 0 evicted",
 		"counters since 2026-09-29 10:23:47",
-		"AUTH SERVER", "ZONES", "DO53/UDP", "DO53/TCP", "DOH", "FAIL", "TC", "LAST USED", "OOTS",
+		"AUTH SERVER", "ZONES", "53/UDP", "53/TCP", "DOH/2", "FAIL", "TC", "LAST USED", "OOTS",
 		"11:23:47 (dot)",
 		"ns1.example.net. (stub)",
 		"a new period starts now",
@@ -236,19 +236,19 @@ func TestFormatOOTSSignal(t *testing.T) {
 		// udp and tcp apart, cleartext first; a cleartext weight of 1 is
 		// not a share, so not marked.
 		{map[string]uint8{"udp": 100, "tcp": 1, "dot": 50}, "oots", "udp:100 tcp:1 dot:50"},
-		{map[string]uint8{"udp": 100, "tcp": 100, "doq": 100}, "alpn", "alpn:udp,tcp,doq"},
+		{map[string]uint8{"udp": 100, "tcp": 100, "doq": 100}, "alpn", "alpn: udp:100 tcp:100 doq:100"},
 		{map[string]uint8{"doq": 50, "doh": 30}, "oots", "doq:50 doh:30"},
-		{map[string]uint8{"doq": 100, "dot": 100}, "alpn", "alpn:dot,doq"},
+		{map[string]uint8{"doq": 100, "dot": 100}, "alpn", "alpn: dot:100 doq:100"},
 		{map[string]uint8{"dot": 50}, "operator", "set: dot:50"},
 	} {
-		if got := formatOOTSSignal(tc.signal, nil, tc.source); got != tc.want {
+		if got := formatOOTSSignal(tc.signal, nil, tc.source, "", nil); got != tc.want {
 			t.Errorf("formatOOTSSignal(%v, %q) = %q, want %q", tc.signal, tc.source, got, tc.want)
 		}
 	}
 	got := formatOOTSSignal(
 		map[string]uint8{"dot": 30, "doq": 20},
 		map[string]uint16{"dot": 1234, "doq": 1235},
-		"oots",
+		"oots", "", nil,
 	)
 	if got != "dot:30 port:1234 doq:20 port:1235" {
 		t.Errorf("formatOOTSSignal with ports = %q", got)
@@ -256,10 +256,122 @@ func TestFormatOOTSSignal(t *testing.T) {
 	got = formatOOTSSignal(
 		map[string]uint8{"dot": 100, "doh": 100},
 		map[string]uint16{"dot": 1234},
-		"alpn",
+		"alpn", "", []string{"h2"},
 	)
-	if got != "alpn:dot port:1234,doh" {
+	if got != "alpn: dot:100 port:1234 doh:100" {
 		t.Errorf("formatOOTSSignal alpn with ports = %q", got)
+	}
+	// alpn=h2 with a dohpath reads as doh at 100, the path beside it.
+	got = formatOOTSSignal(map[string]uint8{"doh": 100}, nil, "alpn", "/ns1.example.net/dns-query{?dns}", nil)
+	if got != "alpn: doh:100 path:/ns1.example.net/dns-query{?dns}" {
+		t.Errorf("formatOOTSSignal alpn h2 with a dohpath = %q", got)
+	}
+	// h3 beside h2 is shown; h2 alone is what DoH means and is not.
+	got = formatOOTSSignal(map[string]uint8{"doh": 40}, nil, "oots", "/q{?dns}", []string{"h2", "h3"})
+	if got != "doh:40 path:/q{?dns} http:h2,h3" {
+		t.Errorf("formatOOTSSignal doh over h2 and h3 = %q", got)
+	}
+}
+
+// ootsTestRows are nameservers whose signals send transports to other hosts
+// (SVCB targets), through an alias too, with records ignored, and the
+// targets' own rows.
+func ootsTestRows() []tdns.ImrAuthTransportsRow {
+	return []tdns.ImrAuthTransportsRow{
+		// All of its DoH at a front: no transport kept.
+		{Server: "kakapo.example.", Shared: true, Signal: map[string]uint8{"doh": 100}, SignalSource: "alpn",
+			SignalTargets: map[string]string{"doh": "doh.example."}, SignalDoHPath: "/kakapo.example/dns-query{?dns}",
+			SignalDoHHTTP: []string{"h2", "h3"}},
+		{Server: "doh.example.", Src: "target", Target: true},
+		// udp, tcp and doq kept, dot at a target with a port; a second
+		// nameserver sends the same there, a third something else.
+		{Server: "ns2.prov.example.", Shared: true, Signal: map[string]uint8{"udp": 10, "tcp": 10, "dot": 40, "doq": 50},
+			SignalSource: "oots", SignalTargets: map[string]string{"dot": "dot.prov.example."}, SignalPorts: map[string]uint16{"dot": 8853}},
+		{Server: "ns2.brand.example.", Shared: true, Signal: map[string]uint8{"dot": 40}, SignalSource: "oots",
+			SignalTargets: map[string]string{"dot": "DOT.prov.example"}, SignalPorts: map[string]uint16{"dot": 8853}},
+		{Server: "dot.prov.example.", Src: "target", Target: true},
+		{Server: "ns1.odd.example.", Shared: true, Signal: map[string]uint8{"dot": 30}, SignalSource: "oots",
+			SignalTargets: map[string]string{"dot": "dot2.prov.example."}},
+		{Server: "ns2.odd.example.", Shared: true, Signal: map[string]uint8{"dot": 20}, SignalSource: "oots",
+			SignalTargets: map[string]string{"dot": "dot2.prov.example."}},
+		{Server: "dot2.prov.example.", Src: "target", Target: true},
+		// Read through an alias: its "." records go to the alias host, a
+		// record of its own to another target.
+		{Server: "ns2.vanity.example.", Shared: true, Signal: map[string]uint8{"dot": 30, "doq": 60}, SignalSource: "oots",
+			SignalAlias:   []string{"_dns.ns2.prov-a.example."},
+			SignalTargets: map[string]string{"dot": "ns2.prov-a.example.", "doq": "doq.prov-a.example."}},
+		{Server: "ns2.prov-a.example.", Src: "target", Target: true},
+		{Server: "doq.prov-a.example.", Src: "target", Target: true},
+		// A target that its own nameserver names stays its own; one record
+		// ignored; and a signal of which every record was ignored.
+		{Server: "ns3.example.", Shared: true, Signal: map[string]uint8{"dot": 30}, SignalSource: "oots",
+			SignalTargets: map[string]string{"dot": "NS3.example."}, IgnoredRedirects: 1},
+		{Server: "ns4.example.", Shared: true, IgnoredRedirects: 3},
+		// A target that no nameserver in the report sends to now.
+		{Server: "old.example.", Src: "target", Target: true},
+	}
+}
+
+// The OOTS column as webby has it: REDIRECT on the nameserver, TARGET and
+// what is sent there on the target's row, ALIAS for a signal read through
+// one, and the ignored records counted.
+func TestOOTSCell(t *testing.T) {
+	rows := ootsTestRows()
+	into, rowed := redirectsInto(rows), targetRows(rows)
+	want := map[string]string{
+		"kakapo.example.":     "REDIRECT: doh.example.",
+		"doh.example.":        "TARGET: doh:100 path:/kakapo.example/dns-query{?dns} http:h2,h3",
+		"ns2.prov.example.":   "udp:10 tcp:10 doq:50 + REDIRECT: dot.prov.example.",
+		"ns2.brand.example.":  "REDIRECT: DOT.prov.example",
+		"dot.prov.example.":   "TARGET: dot:40 port:8853",
+		"dot2.prov.example.":  "TARGET: dot:30 (from ns1.odd.example); dot:20 (from ns2.odd.example)",
+		"ns2.vanity.example.": "ALIAS: ns2.prov-a.example. + REDIRECT: doq.prov-a.example.",
+		"ns2.prov-a.example.": "TARGET: dot:30",
+		"doq.prov-a.example.": "TARGET: doq:60",
+		"ns3.example.":        "dot:30 + IGNORED: 1 unvalidated redirect",
+		"ns4.example.":        "IGNORED: 3 unvalidated redirects",
+		"old.example.":        "TARGET",
+	}
+	for _, r := range rows {
+		w, ok := want[r.Server]
+		if !ok {
+			continue
+		}
+		if got := ootsCell(r, into, rowed); got != w {
+			t.Errorf("%s: OOTS %q, want %q", r.Server, got, w)
+		}
+	}
+	// A target's row has no "(target)" by its name: its OOTS says so.
+	if got := authServerLabel(rows[1]); got != "doh.example." {
+		t.Errorf("target label %q", got)
+	}
+}
+
+// A report without the target's row (a zone's report, or a -s that selects
+// only the nameserver) keeps what is sent there on the nameserver's row, in
+// parentheses after the host; a host that has its row keeps the split.
+func TestOOTSCellWithoutTheTargetRow(t *testing.T) {
+	var rows []tdns.ImrAuthTransportsRow
+	for _, r := range ootsTestRows() {
+		if !r.Target || r.Server == "dot.prov.example." {
+			rows = append(rows, r)
+		}
+	}
+	into, rowed := redirectsInto(rows), targetRows(rows)
+	want := map[string]string{
+		"kakapo.example.":     "REDIRECT: doh.example. (doh:100 path:/kakapo.example/dns-query{?dns} http:h2,h3)",
+		"ns2.prov.example.":   "udp:10 tcp:10 doq:50 + REDIRECT: dot.prov.example.",
+		"ns1.odd.example.":    "REDIRECT: dot2.prov.example. (dot:30)",
+		"ns2.vanity.example.": "ALIAS: ns2.prov-a.example. (dot:30) + REDIRECT: doq.prov-a.example. (doq:60)",
+	}
+	for _, r := range rows {
+		w, ok := want[r.Server]
+		if !ok {
+			continue
+		}
+		if got := ootsCell(r, into, rowed); got != w {
+			t.Errorf("%s: OOTS %q, want %q", r.Server, got, w)
+		}
 	}
 }
 
@@ -436,8 +548,10 @@ func TestFormatAuthTransportsSortStubAndCase(t *testing.T) {
 
 // advertisesOOTS is the OOTS column's "none", seen from the row.
 func TestAdvertisesOOTSMatchesTheColumn(t *testing.T) {
-	for _, r := range sortTestRows() {
-		col := formatOOTSSignal(r.Signal, r.SignalPorts, r.SignalSource)
+	rows := append(sortTestRows(), ootsTestRows()...)
+	into, rowed := redirectsInto(rows), targetRows(rows)
+	for _, r := range rows {
+		col := ootsCell(r, into, rowed)
 		if got, want := advertisesOOTS(r), col != "none"; got != want {
 			t.Errorf("%s: advertisesOOTS = %v, but the OOTS column says %q", r.Server, got, col)
 		}
@@ -475,4 +589,71 @@ func TestCheckAuthTransportsSort(t *testing.T) {
 // authTransportsSortFlagDefault is --sort's default as the command declares it.
 func authTransportsSortFlagDefault() string {
 	return imrStatsAuthTransportsCmd.Flags().Lookup("sort").DefValue
+}
+
+// DoH is split by HTTP version: DOH/2, and DOH/3 after it, before TOTAL,
+// only when some server was asked over HTTP/3. DOH/2 is the DoH answers less
+// those over HTTP/3; DOH/3 those, and after a slash on a server's first row
+// the HTTP/3 attempts that failed. The TOTAL row sums them, and --privacy
+// splits them by level as the other columns.
+func TestFormatAuthTransportsH3Column(t *testing.T) {
+	rep := authTransportsTestReport()
+	if out := formatAuthTransports(rep, "", false, false); strings.Contains(out, "DOH/3") || strings.Contains(out, " DOH ") {
+		t.Errorf("DOH/3 without HTTP/3 traffic, or the old DOH header:\n%s", out)
+	}
+	r0, r1 := &rep.Rows[0], &rep.Rows[1]
+	r0.Counts["doh"], r0.Total, r0.ByPrivacy["none"]["doh"] = 9, 367, 9
+	r0.H3Used, r0.H3ByPrivacy, r0.H3Failed = 7, map[string]uint64{"none": 7}, 2
+	r1.Counts["doh"], r1.Total, r1.ByPrivacy["none"]["doh"] = 3, 903, 3
+	r1.H3Used, r1.H3ByPrivacy = 3, map[string]uint64{"none": 3}
+
+	cells := func(out string, prefixes ...string) map[string][]string {
+		lines := strings.Split(out, "\n")
+		header := ""
+		for _, l := range lines {
+			if strings.HasPrefix(l, "AUTH SERVER") {
+				header = l
+			}
+		}
+		h2, h3, tot := strings.Index(header, "DOH/2"), strings.Index(header, "DOH/3"), strings.Index(header, "TOTAL")
+		if h2 < 0 || h3 < h2 || tot < h3 {
+			t.Fatalf("DOH/2 %d, DOH/3 %d, TOTAL %d: want them in that order:\n%s", h2, h3, tot, out)
+		}
+		got := map[string][]string{}
+		for _, p := range prefixes {
+			for _, l := range lines {
+				if strings.HasPrefix(l, p) && len(l) > h3 {
+					got[p] = []string{strings.Fields(l[h2:])[0], strings.Fields(l[h3:])[0]}
+					break
+				}
+			}
+		}
+		return got
+	}
+	out := formatAuthTransports(rep, "name", false, false)
+	got := cells(out, "ns1.example.net.  ", "ns2.example.net.", "TOTAL")
+	for p, want := range map[string][]string{
+		"ns1.example.net.  ": {"2", "7/2"},
+		"ns2.example.net.":   {"0", "3"},
+		"TOTAL":              {"2", "10/2"},
+	} {
+		if strings.Join(got[p], " ") != strings.Join(want, " ") {
+			t.Errorf("%s DOH/2, DOH/3 %q, want %q:\n%s", p, got[p], want, out)
+		}
+	}
+
+	out = formatAuthTransports(rep, "name", false, true)
+	if got := cells(out, "ns1.example.net.  "); strings.Join(got["ns1.example.net.  "], " ") != "2 7/2" {
+		t.Errorf("--privacy, ns1's none row DOH/2, DOH/3 %q, want 2 and 7/2:\n%s", got, out)
+	}
+
+	// With --pct the answers are shares, and the failed HTTP/3 attempts
+	// stay a count after the slash.
+	out = formatAuthTransports(rep, "name", true, false)
+	got = cells(out, "ns1.example.net.  ", "TOTAL")
+	for _, p := range []string{"ns1.example.net.  ", "TOTAL"} {
+		if c := got[p]; len(c) != 2 || !strings.HasSuffix(c[1], "%/2") {
+			t.Errorf("--pct, %s DOH/3 %q, want a share and /2:\n%s", p, c, out)
+		}
+	}
 }

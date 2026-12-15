@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/miekg/dns"
 )
@@ -52,6 +53,11 @@ func IsDuplicate(r1, r2 dns.RR) bool {
 	if h1.Rrtype != h2.Rrtype || h1.Class != h2.Class || !EqualNames(h1.Name, h2.Name) {
 		return false
 	}
+	// Where both hold only what dns.IsDuplicate compares in full, its no is
+	// final and nothing needs to be encoded.
+	if comparedInFull(r1) && comparedInFull(r2) {
+		return false
+	}
 	// Through RFC 3597 form: the RDATA is packed and read back as hex, and the
 	// records themselves are not written to (dns.PackRR sets Rdlength on its
 	// argument, and these may be records a published zone is serving).
@@ -60,6 +66,28 @@ func IsDuplicate(r1, r2 dns.RR) bool {
 		return false
 	}
 	return u1.Rdata == u2.Rdata
+}
+
+// comparedInFull reports whether dns.IsDuplicate sees all there is to see in
+// rr's RDATA: addresses, numbers, and names written without escapes. A name
+// with a backslash has other spellings, which only the wire form brings
+// together.
+func comparedInFull(rr dns.RR) bool {
+	var name string
+	switch r := rr.(type) {
+	case *dns.A, *dns.AAAA:
+	case *dns.NS:
+		name = r.Ns
+	case *dns.CNAME:
+		name = r.Target
+	case *dns.PTR:
+		name = r.Ptr
+	case *dns.MX:
+		name = r.Mx
+	default:
+		return false
+	}
+	return !strings.Contains(name, `\`)
 }
 
 // RRsetDiffer compares old and new DNS resource record slices for a given RR type in a zone, ignoring RRSIG records.

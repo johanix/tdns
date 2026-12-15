@@ -239,6 +239,12 @@ type ServiceConf struct {
 	PprofAddress string        `yaml:"pprof-address" mapstructure:"pprof-address"`
 	Identities   []string      // this is a strawman attempt at deciding on what name to publish the ALPN
 	Transport    TransportConf `yaml:"transport"`
+	// MaxTransferRecords is the most records one incoming transfer may bring
+	// in, for every zone; 0, the default, is no cap (tdns#1321). What the
+	// transfers read is the runtime config's copy
+	// (RuntimeConfig.MaxTransferRecords), built from this field, which a
+	// refused reload puts back as it was.
+	MaxTransferRecords int `yaml:"maxtransferrecords" mapstructure:"maxtransferrecords"`
 }
 
 type TransportConf struct {
@@ -256,10 +262,15 @@ type TransportConf struct {
 	// and the transport's port, if it has one, beside it
 	// (transportSignalLayout). A resolver honours a target only from a
 	// validated signal, so a target in a zone whose signal is not signed is
-	// warned about. DoH on another host needs a path, which the signal does
-	// not carry, so a doh target is refused. "." is the nameserver itself
+	// warned about. DoH on another host needs that host's path, which this
+	// server does not know (the dohpath it publishes is its own listeners'),
+	// so a doh target is refused. "." is the nameserver itself
 	// and counts as absent. Only type svcb carries targets.
 	Targets map[string]string `yaml:"targets"`
+	// AuthoritativeArpa, when false, turns off tdns-auth's answer to
+	// _dns.authoritative.arpa SVCB, the signal for a client that knows the
+	// server only by its address (authoritative_arpa.go). Absent is on.
+	AuthoritativeArpa *bool `yaml:"authoritative-arpa" mapstructure:"authoritative-arpa"`
 }
 
 // Validate refuses, at config load, a signal this server would publish (type
@@ -309,9 +320,11 @@ type ListenersConf struct {
 	Ports      ListenerPortsConf `yaml:"ports" mapstructure:"ports"`
 	// DoHPath is the one HTTP path the doh listeners answer on (#666);
 	// every other path is 404. Empty is DefaultDoHPath, /dns-query, which
-	// is what DoH clients assume when given only a host. Nothing advertises
-	// another path, so each client needs the full URI template. A literal
-	// path, matched exactly: see validateDoHPath for what it may contain.
+	// is what DoH clients assume when given only a host. tdns-auth's
+	// transport signal and tdns-imr's DDR answer advertise it as the
+	// dohpath; a client given only a host needs the full URI template. A
+	// literal path, matched exactly: see validateDoHPath for what it may
+	// contain.
 	// Like the rest of this block, a change needs a restart.
 	DoHPath string `yaml:"doh-path,omitempty" mapstructure:"doh-path"`
 	// NOTE: there is deliberately NO listener-level client-cert policy here.
@@ -340,6 +353,10 @@ type ListenerPortsConf struct {
 	DoT []uint16 `yaml:"dot" mapstructure:"dot"`
 	DoH []uint16 `yaml:"doh" mapstructure:"doh"`
 	DoQ []uint16 `yaml:"doq" mapstructure:"doq"`
+	// DoHH3 lists the DoH ports that also answer HTTP/3 on UDP at the same
+	// port number (doh_h3_conf.go). Each must be one of DoH's. None by
+	// default. Like the rest of this block, a change needs a restart.
+	DoHH3 []uint16 `yaml:"doh-h3,omitempty" mapstructure:"doh-h3"`
 }
 
 // Strings renders a port list for the transport engines (net.JoinHostPort
@@ -1134,6 +1151,9 @@ func (conf *Config) reloadConfig(confirm bool) (string, error) {
 	// admin again, from a config that was refused.
 	runningApiServer := conf.ApiServer
 	runningApiServer.Addresses = slices.Clone(conf.ApiServer.Addresses)
+	// service.maxtransferrecords, for the same reason as the journal: the
+	// runtime-config snapshot is built from it.
+	runningMaxTransferRecords := conf.Service.MaxTransferRecords
 	err := conf.ParseConfig(true) // true: reload, not initial parsing
 	if err != nil {
 		lgConfig.Error("error parsing config", "err", err)
@@ -1143,6 +1163,7 @@ func (conf *Config) reloadConfig(confirm bool) (string, error) {
 		Templates, conf.Templates = runningTemplates, runningTemplateList
 		conf.Journal = runningJournal
 		conf.ApiServer = runningApiServer
+		conf.Service.MaxTransferRecords = runningMaxTransferRecords
 	}
 	// Rebuild the TSIG store ONLY after a successful parse. With KeyDB, reconcile
 	// config keys in place (§6).

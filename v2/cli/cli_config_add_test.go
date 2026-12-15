@@ -233,7 +233,7 @@ func TestAddRunningDaemonWritesACertEntry(t *testing.T) {
 	if raw, _ := os.ReadFile(d.cli); strings.Contains(string(raw), "apikey") {
 		t.Errorf("the entry has a key:\n%s", raw)
 	}
-	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x")
+	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x", defaultClientCertAlg)
 	clients, posts := d.state()
 	if err != nil || clients["tester"] != pin || posts[1].Role != "read-write" || d.commands() != "list add" {
 		t.Errorf("the daemon was asked %q, enrolled %v (pin %s, %v)", d.commands(), clients, pin, err)
@@ -584,7 +584,7 @@ func TestAddUsesTheClientPairOfTheConfigWritten(t *testing.T) {
 	if err != nil || !res.Wrote || !res.Created {
 		t.Fatalf("%+v, %v; want the CLI config made", res, err)
 	}
-	pin, made, err := ensureClientCert(lcert, lkey, "x")
+	pin, made, err := ensureClientCert(lcert, lkey, "x", defaultClientCertAlg)
 	clients, _ := d.state()
 	if err != nil || made || clients["tester"] != pin {
 		t.Errorf("enrolled %v; want the local config's pair %s (pin %s, made %v, %v)", clients, lcert, pin, made, err)
@@ -636,7 +636,7 @@ func unwrapCommands(s string) string {
 // refused, with the command that enables it.
 func TestAddReusesAnEnrolledCertificate(t *testing.T) {
 	d := newAddDaemon(t, true)
-	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x")
+	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x", defaultClientCertAlg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,7 +674,7 @@ func TestAddReusesAnEnrolledCertificate(t *testing.T) {
 // tool's tree.
 func TestAddDisabledWithoutClientCommands(t *testing.T) {
 	d := newAddDaemon(t, true)
-	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x")
+	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x", defaultClientCertAlg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -773,7 +773,7 @@ func TestAddStopsWhenTheDaemonCannotWriteItsAccessFile(t *testing.T) {
 	}
 	d.unchanged(t, string(before))
 
-	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x")
+	pin, _, err := ensureClientCert(d.certPath, strings.TrimSuffix(d.certPath, ".crt")+".key", "x", defaultClientCertAlg)
 	if err != nil {
 		t.Fatal(err)
 	}
