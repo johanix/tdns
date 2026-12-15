@@ -20,7 +20,8 @@ import (
 )
 
 // This file is for a program that has no nameserver of its own: it serves
-// zones it publishes, keeps copies of zones it pulls, and nothing else.
+// zones it publishes and keeps copies of zones it pulls. Whatever else comes in
+// goes to the program's default handler, if it has one (SetDefaultHandler).
 // tdns/v2 does not use it; it has its own responders and refresh engine.
 
 // ServerConfig is what a Server gets from the program around it.
@@ -76,6 +77,8 @@ type Server struct {
 	run   context.Context
 	ran   bool           // Run has been called
 	loops sync.WaitGroup // the refresh loops
+	// deflt gets the requests the Server does not answer; nil: they are refused.
+	deflt atomic.Pointer[dns.Handler]
 }
 
 // Served is one zone of a Server.
@@ -786,12 +789,45 @@ func (z *Served) NotifyDownstreams() []string {
 // --- incoming ---
 
 // Install sets srv's Handler and TsigProvider: NOTIFY(SOA) and SOA, AXFR and
-// IXFR queries for the Server's zones are answered, everything else is refused.
-// The two go together: miekg reports a signed request on a dns.Server without a
-// TsigProvider as verified.
+// IXFR queries for the Server's zones are answered, and everything else goes to
+// the default handler, or is refused without one. The two go together: miekg
+// reports a signed request on a dns.Server without a TsigProvider as verified.
 func (s *Server) Install(srv *dns.Server) {
 	srv.Handler = dns.HandlerFunc(TsigSigningHandler(s.serveDNS))
 	srv.TsigProvider = s.cfg.Tsig
+}
+
+// SetDefaultHandler gives h the requests the Server does not answer itself,
+// which it refuses without one:
+//   - a request without exactly one question, or with a class other than IN;
+//   - a name that is not one of the Server's zones, names inside a zone included;
+//   - an opcode other than QUERY, except a NOTIFY(SOA) for a secondary;
+//   - a query at a zone's apex for a type other than SOA, AXFR and IXFR.
+//
+// The refusals that are the Server's own decisions stay its own: a NOTIFY or a
+// transfer that the zone's ACLs deny, a transfer of a zone it has no version
+// of, an AXFR over UDP. A request whose TSIG fails verification is answered
+// NOTAUTH and never reaches h, and h's reply to a signed request is signed.
+// miekg's default MsgAcceptFunc rejects other opcodes than QUERY and NOTIFY,
+// and a count of questions other than one, before any handler; a program that
+// wants those sets its own on the dns.Server.
+//
+// It may be called at any time. nil removes the handler.
+func (s *Server) SetDefaultHandler(h dns.Handler) {
+	if h == nil {
+		s.deflt.Store(nil)
+		return
+	}
+	s.deflt.Store(&h)
+}
+
+// notOurs hands r to the default handler, or refuses it without one.
+func (s *Server) notOurs(w dns.ResponseWriter, r *dns.Msg) {
+	if h := s.deflt.Load(); h != nil {
+		(*h).ServeDNS(w, r)
+		return
+	}
+	reply(w, r, dns.RcodeRefused)
 }
 
 func reply(w dns.ResponseWriter, r *dns.Msg, rcode int, answer ...dns.RR) {
@@ -806,13 +842,13 @@ func reply(w dns.ResponseWriter, r *dns.Msg, rcode int, answer ...dns.RR) {
 
 func (s *Server) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if len(r.Question) != 1 || r.Question[0].Qclass != dns.ClassINET {
-		reply(w, r, dns.RcodeRefused)
+		s.notOurs(w, r)
 		return
 	}
 	q := r.Question[0]
 	z := s.zone(q.Name)
 	if z == nil {
-		reply(w, r, dns.RcodeRefused)
+		s.notOurs(w, r)
 		return
 	}
 	switch {
@@ -837,7 +873,7 @@ func (s *Server) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		}
 
 	case r.Opcode != dns.OpcodeQuery:
-		reply(w, r, dns.RcodeRefused)
+		s.notOurs(w, r)
 
 	case q.Qtype == dns.TypeSOA:
 		snap := z.Snapshot()
@@ -869,6 +905,6 @@ func (s *Server) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		}
 
 	default:
-		reply(w, r, dns.RcodeRefused)
+		s.notOurs(w, r)
 	}
 }
