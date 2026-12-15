@@ -196,20 +196,51 @@ type ParentSyncUpdateConf struct {
 		Methods []string `yaml:"methods" mapstructure:"methods"`
 	} `yaml:"bootstrap" mapstructure:"bootstrap"`
 
-	// AllowInsecure permits acting on parent-derived input that cannot be
-	// authenticated: a KeyState response that is unsigned or signed with a
-	// receiver KEY that is neither DNSSEC-validated (together with the DSYNC
-	// lookup that named it) nor manually trusted in the truststore, and an
-	// SVCB bootstrap advertisement discovered without DNSSEC validation. It
-	// is the draft's "subject to local policy" escape for an unsigned parent
-	// zone with no manually bootstrapped receiver key (ddns-02 §"Authenticating
-	// Responses"), and mirrors ParentSyncApiConf.AllowInsecure: one switch,
-	// because the two inputs are the same protection seen from two sides.
+	// AllowInsecure permits acting on an SVCB bootstrap advertisement at the
+	// DSYNC UPDATE target that was discovered without DNSSEC validation (of
+	// the SVCB RRset, or of the DSYNC RRset that named the target). A bogus
+	// one is ignored regardless. It mirrors ParentSyncApiConf.AllowInsecure.
+	// A lab convenience. Never a production setting.
 	//
-	// It does NOT make a wrong signature acceptable: a response whose SIG(0)
-	// is present but fails to verify is rejected regardless. A lab
-	// convenience. Never a production setting.
+	// It has nothing to do with the UPDATE Receiver's answers to UPDATEs,
+	// null UPDATEs included. Those are not authenticated yet: the child acts
+	// on them by their RCODE, whatever this says
+	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Authenticating
+	// Responses"; QueryParentKeyState).
 	AllowInsecure bool `yaml:"allow-insecure" mapstructure:"allow-insecure"`
+
+	// ReportChannel is the agent domain of an RFC 9567 error-reporting
+	// agent. When set, every UPDATE the child sends its parent (bootstrap,
+	// delegation sync, null UPDATE, rollover) carries a Report-Channel EDNS
+	// option (RFC 9567 §6.1) naming it, inside the OPT and so covered by
+	// the SIG(0) (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Sending
+	// the UPDATE"). A receiver that accepts a change and later fails to
+	// apply it can then report the failure to that agent domain
+	// (§"Interpretation of the Response", NOERROR). Empty (the default)
+	// sends no option.
+	ReportChannel string `yaml:"report-channel" mapstructure:"report-channel"`
+}
+
+// compileReportChannel validates parentsync.update.report-channel and returns
+// it as a fully qualified name. Empty stays empty: no option is sent.
+func compileReportChannel(agentDomain string) (string, error) {
+	agentDomain = strings.TrimSpace(agentDomain)
+	if agentDomain == "" {
+		return "", nil
+	}
+	fqdn := dns.Fqdn(agentDomain)
+	if _, ok := dns.IsDomainName(fqdn); !ok || fqdn == "." {
+		return "", fmt.Errorf("parentsync.update.report-channel: %q is not a domain name", agentDomain)
+	}
+	// The option carries the name in wire format, at most 255 octets (RFC
+	// 9567 §6.1, RFC 1035 §3.1); IsDomainName lets 256 through. The same
+	// limit as edns0.AddEROption, or a name accepted here would fail every
+	// UPDATE the child signs.
+	buf := make([]byte, 255)
+	if _, err := dns.PackDomainName(fqdn, buf, 0, nil, false); err != nil {
+		return "", fmt.Errorf("parentsync.update.report-channel: %q: %v", agentDomain, err)
+	}
+	return fqdn, nil
 }
 
 // DsyncUpdateSchemeConf is the parent's UPDATE scheme: the DSYNC record keys
@@ -591,8 +622,13 @@ func SetDelegationSyncConfig(cs ChildSyncConf, ps ParentSyncConf) error {
 	if err != nil {
 		return err
 	}
+	reportChannel, err := compileReportChannel(ps.Update.ReportChannel)
+	if err != nil {
+		return err
+	}
 	cs.CompiledPolicies = compiled
 	ps.CompiledMethods = methods
+	ps.Update.ReportChannel = reportChannel
 	delegationSyncConf.Store(&delegationSyncRuntime{ChildSync: cs, ParentSync: ps})
 	installSyncLog(syncLogSize)
 	rebindLiveDelegationPolicies()

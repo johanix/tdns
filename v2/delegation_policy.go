@@ -268,6 +268,9 @@ func CompileDelegationSyncPolicies(cs ChildSyncConf, ps ParentSyncConf) (map[str
 	if err != nil {
 		return nil, nil, err
 	}
+	if _, err := compileReportChannel(ps.Update.ReportChannel); err != nil {
+		return nil, nil, err
+	}
 	return compiled, methods, nil
 }
 

@@ -275,62 +275,64 @@ func TestSendUpdateWithRetryDefersReBootstrapOnAdvertisementLookupFailure(t *tes
 	})
 }
 
-// A re-bootstrap that reports the parent requires MANUAL bootstrap is
-// terminal on the first attempt: retrying cannot help, and the error says
-// what the operator has to do.
-func TestSendUpdateWithRetryManualBootstrapIsTerminal(t *testing.T) {
-	sends, reboots := 0, 0
-	_, _, err := sendUpdateWithRetry(context.Background(), 5, time.Millisecond,
-		func() (int, UpdateResult, error) { sends++; return dns.RcodeBadKey, UpdateResult{}, nil },
-		func() error { reboots++; return fmt.Errorf("BootstrapSig0KeyWithParent: %w", errBootstrapManual) })
-	if !errors.Is(err, errBootstrapManual) {
-		t.Fatalf("err = %v, want errBootstrapManual", err)
-	}
-	if sends != 1 || reboots != 1 {
-		t.Errorf("sends=%d reboots=%d, want 1 and 1", sends, reboots)
+// The RCODE alone decides what the retry engine does
+// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Interpretation of the
+// Response"; RFC 8914 §6). The same EDE with different RCODEs gets different
+// handling; the same RCODE with different EDEs, or none, the same. The EDE is
+// still the parent's reason, and the error carries it.
+func TestSendUpdateWithRetryActsOnTheRcodeAlone(t *testing.T) {
+	const budget = 3
+	for _, rc := range []struct {
+		rcode     int
+		wantSends int
+		wantErr   bool
+	}{
+		{dns.RcodeSuccess, 1, false},
+		{dns.RcodeFormatError, 1, true}, // not sent again
+		{dns.RcodeRefused, budget, true},
+		{dns.RcodeServerFailure, budget, true},
+		{dns.RcodeBadTime, budget, true}, // each attempt signed anew
+		{dns.RcodeNotAuth, 1, true},
+	} {
+		for _, ede := range []uint16{0, edns0.EDESig0KeyKnownButNotTrusted, edns0.EDESig0KeyValidationFailed,
+			edns0.EDESig0ManualBootstrapRequired, edns0.EDESig0ReBootstrapTooSoon, edns0.EDESig0KeyRetired} {
+			name := fmt.Sprintf("%s/EDE %d", dns.RcodeToString[rc.rcode], ede)
+			t.Run(name, func(t *testing.T) {
+				ur := UpdateResult{Rcode: rc.rcode}
+				if ede != 0 {
+					ur.EDEFound, ur.EDECode, ur.EDEMessage = true, ede, edns0.EDECodeToString[ede]
+				}
+				sends := 0
+				_, _, err := sendUpdateWithRetry(context.Background(), budget, time.Millisecond,
+					func() (int, UpdateResult, error) { sends++; return rc.rcode, ur, nil },
+					func() error { t.Error("re-bootstrap without a BADKEY"); return nil })
+				if sends != rc.wantSends {
+					t.Errorf("sends = %d, want %d", sends, rc.wantSends)
+				}
+				if (err != nil) != rc.wantErr {
+					t.Errorf("err = %v, want an error: %v", err, rc.wantErr)
+				}
+				if err != nil && ede != 0 && !strings.Contains(err.Error(), fmt.Sprintf("EDE %d", ede)) {
+					t.Errorf("err = %v, without the parent's EDE %d", err, ede)
+				}
+				if rc.rcode == dns.RcodeBadTime && !strings.Contains(err.Error(), "clock") {
+					t.Errorf("err = %v; a BADTIME should point at the clock", err)
+				}
+			})
+		}
 	}
 }
 
-// REFUSED is a bounded retry only while the parent says bootstrap is in
-// progress (KEY-KNOWN-NOT-TRUSTED). KEY-VALIDATION-FAILED and
-// MANUAL-BOOTSTRAP-REQUIRED, like a re-bootstrap refused for the cooldown
-// (REBOOTSTRAP-TOO-SOON, which outlasts the retries),
-// mean waiting will not help here, and stop the
-// loop on the first answer with an error that names the reason.
-func TestSendUpdateWithRetryTerminalBootstrapEDEs(t *testing.T) {
-	fast := time.Millisecond
-	refusedWith := func(code uint16) func() (int, UpdateResult, error) {
-		return func() (int, UpdateResult, error) {
-			return dns.RcodeRefused, UpdateResult{Rcode: dns.RcodeRefused, EDEFound: true, EDECode: code, EDEMessage: edns0.EDECodeToString[code]}, nil
-		}
-	}
-	for _, c := range []struct {
-		code uint16
-		want string
-	}{
-		{edns0.EDESig0KeyValidationFailed, "validation of our SIG(0) key FAILED"},
-		{edns0.EDESig0ManualBootstrapRequired, "requires manual SIG(0) bootstrap"},
-		// The parent's cooldown outlasts the whole bounded retry (#1173 review F2).
-		{edns0.EDESig0ReBootstrapTooSoon, "ended too recently"},
-	} {
-		sends := 0
-		send := refusedWith(c.code)
-		_, _, err := sendUpdateWithRetry(context.Background(), 5, fast,
-			func() (int, UpdateResult, error) { sends++; return send() }, nil)
-		if err == nil || !strings.Contains(err.Error(), c.want) {
-			t.Fatalf("EDE %d: err = %v, want it to contain %q", c.code, err, c.want)
-		}
-		if sends != 1 {
-			t.Errorf("EDE %d: sends = %d, want 1 (terminal on the first answer)", c.code, sends)
-		}
-	}
-
-	// 514, "known but not yet trusted": bounded retry, as before.
+// An UPDATE that could not be signed is not retried: no attempt would sign it
+// any better, and it never reached the parent.
+func TestSendUpdateWithRetryStopsWhenTheUpdateCannotBeSigned(t *testing.T) {
 	sends := 0
-	send := refusedWith(edns0.EDESig0KeyKnownButNotTrusted)
-	_, _, err := sendUpdateWithRetry(context.Background(), 3, fast,
-		func() (int, UpdateResult, error) { sends++; return send() }, nil)
-	if err == nil || sends != 3 {
-		t.Fatalf("EDE 514: err=%v sends=%d, want exhaustion after 3 bounded retries", err, sends)
+	_, _, err := sendUpdateWithRetry(context.Background(), 5, time.Millisecond,
+		func() (int, UpdateResult, error) {
+			sends++
+			return 0, UpdateResult{}, fmt.Errorf("%w: no active SIG(0) key", errChildUpdateSign)
+		}, nil)
+	if !errors.Is(err, errChildUpdateSign) || sends != 1 {
+		t.Errorf("err = %v after %d sends, want errChildUpdateSign after 1", err, sends)
 	}
 }

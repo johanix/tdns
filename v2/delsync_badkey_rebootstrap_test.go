@@ -167,7 +167,7 @@ func TestBADKEYReBootstrapShutdownDuringTheLookSendsNothing(t *testing.T) {
 	}
 }
 
-// heldKeyPoll runs a real KeyState poll for zd's key, registered the way
+// heldKeyPoll runs a real null-UPDATE poll for zd's key, registered the way
 // startChildKeyStatePoll registers every poll. The parent answers "unknown"
 // until inquiry heldAt, which it holds until the test ends. It returns once
 // the poll is held, with how many bootstraps the poll had sent by then.
@@ -211,9 +211,8 @@ func heldKeyPoll(t *testing.T, zd *ZoneData, keyid uint16, bootstrapped bool, he
 }
 
 // A running poll for the key takes the upload only while it is still about to
-// send the key. Once it has sent it, a parent that does not know the key is
-// polled again by it, not sent the key again, so BADKEY's upload is this
-// path's (onParentKeyState).
+// send the key. Once it has sent it, it sends it again only when its round is
+// over, minutes away, so BADKEY's upload is this path's (onParentKeyState).
 func TestBADKEYReBootstrapLeavesTheUploadOnlyToAPollAboutToSendTheKey(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

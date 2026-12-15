@@ -58,6 +58,7 @@ parentsync:
       bootstrap:
          methods: [ at-apex, via-ns ]
       # allow-insecure: true   # lab only; see below
+      # report-channel: agent.example.net.
 ```
 
 | Key | Meaning |
@@ -65,7 +66,8 @@ parentsync:
 | `parentsync.schemes` | which transports to try: `notify`, `update`, `api`. **Empty means nothing is ever forwarded** |
 | `parentsync.update.keygen.algorithm` | algorithm for the SIG(0) keypair the agent signs UPDATEs with |
 | `parentsync.update.bootstrap.methods` | SIG(0) bootstrap methods this agent will let a parent use; intersected with the parent's advertisement; a parent advertising `manual` alone still gets the bootstrap UPDATE. Omitted means `[ at-apex, via-ns ]`; `at-ns`, the old name of `via-ns`, is refused |
-| `parentsync.update.allow-insecure` | act on parent-derived input that cannot be authenticated (an unsigned KeyState response, an unvalidated SVCB advertisement). **Lab only.** Never waives a *bogus* DNSSEC verdict |
+| `parentsync.update.allow-insecure` | act on a parent's SVCB bootstrap advertisement that is not DNSSEC-validated. **Lab only.** Never waives a *bogus* DNSSEC verdict |
+| `parentsync.update.report-channel` | agent domain of an RFC 9567 error-reporting agent. When set, every UPDATE to the parent carries a Report-Channel EDNS option naming it, covered by the SIG(0). Empty (the default) sends none |
 | `parentsync.api.*` | credentials for the HTTPS API scheme, one per parent |
 
 `via-ns` is in the omitted default but is filtered out for every zone this agent

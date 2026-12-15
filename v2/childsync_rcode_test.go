@@ -2,6 +2,7 @@ package tdns
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -65,7 +66,7 @@ func testUpdateMsg(t *testing.T) *dns.Msg {
 // error.
 //
 // This is the regression guard for a bug that made the entire delegation-sync
-// RCODE policy of draft-ietf-dnsop-delegation-mgmt-via-ddns-02 unreachable:
+// RCODE policy of draft-ietf-dnsop-delegation-mgmt-via-ddns-03 unreachable:
 // SendUpdate returned the rcode only on the NOERROR path and folded every
 // rejection into a generic "all target addresses responded with errors" error
 // carrying rcode 0. sendUpdateWithRetry short-circuits on a non-nil error, so
@@ -79,6 +80,8 @@ func TestSendUpdateReportsRejectionRcode(t *testing.T) {
 	}{
 		{"NOERROR", dns.RcodeSuccess},
 		{"BADKEY", dns.RcodeBadKey},
+		{"BADTIME", dns.RcodeBadTime},
+		{"FORMERR", dns.RcodeFormatError},
 		{"REFUSED", dns.RcodeRefused},
 		{"SERVFAIL", dns.RcodeServerFailure},
 		{"NOTAUTH", dns.RcodeNotAuth},
@@ -224,41 +227,33 @@ func TestSendUpdateReportsRejectionEDE(t *testing.T) {
 	}
 }
 
-// The whole join, through the real sender: a parent answering REFUSED with
-// KEY-VALIDATION-FAILED or MANUAL-BOOTSTRAP-REQUIRED stops the retry loop on
-// the first answer; KEY-KNOWN-NOT-TRUSTED keeps the bounded retry.
-func TestSendUpdateWithRetryStopsOnTerminalEDEOverTheWire(t *testing.T) {
+// The whole join, through the real sender: the RCODE decides, the EDE does
+// not. REFUSED is a bounded retry whatever EDE comes with it; FORMERR with the
+// same EDE is not sent again.
+func TestSendUpdateWithRetryIgnoresTheEDEOverTheWire(t *testing.T) {
 	msg := testUpdateMsg(t)
-	for _, c := range []struct {
-		ede  uint16
-		want string
-	}{
-		{edns0.EDESig0KeyValidationFailed, "validation of our SIG(0) key FAILED"},
-		{edns0.EDESig0ManualBootstrapRequired, "requires manual SIG(0) bootstrap"},
-	} {
-		addr := startRcodeEDEResponder(t, dns.RcodeRefused, c.ede)
+	run := func(rcode int, ede uint16) (int, error) {
+		addr := startRcodeEDEResponder(t, rcode, ede)
 		sends := 0
-		_, _, err := sendUpdateWithRetry(context.Background(), 5, time.Millisecond,
+		_, _, err := sendUpdateWithRetry(context.Background(), 3, time.Millisecond,
 			func() (int, UpdateResult, error) {
 				sends++
 				return SendUpdate(context.Background(), msg, "child.parent.example.", []string{addr})
 			}, nil)
-		if err == nil || !strings.Contains(err.Error(), c.want) {
-			t.Fatalf("EDE %d over the wire: err = %v, want %q", c.ede, err, c.want)
+		return sends, err
+	}
+	for _, ede := range []uint16{edns0.EDESig0KeyValidationFailed, edns0.EDESig0ManualBootstrapRequired,
+		edns0.EDESig0KeyKnownButNotTrusted, edns0.EDESig0ReBootstrapTooSoon} {
+		sends, err := run(dns.RcodeRefused, ede)
+		if err == nil || sends != 3 {
+			t.Errorf("REFUSED, EDE %d over the wire: err=%v sends=%d, want bounded retry to exhaustion", ede, err, sends)
 		}
-		if sends != 1 {
-			t.Errorf("EDE %d over the wire: sends = %d, want 1", c.ede, sends)
+		if err != nil && !strings.Contains(err.Error(), fmt.Sprintf("EDE %d", ede)) {
+			t.Errorf("REFUSED, EDE %d over the wire: err=%v, without the parent's reason", ede, err)
 		}
 	}
-
-	addr := startRcodeEDEResponder(t, dns.RcodeRefused, edns0.EDESig0KeyKnownButNotTrusted)
-	sends := 0
-	_, _, err := sendUpdateWithRetry(context.Background(), 3, time.Millisecond,
-		func() (int, UpdateResult, error) {
-			sends++
-			return SendUpdate(context.Background(), msg, "child.parent.example.", []string{addr})
-		}, nil)
-	if err == nil || sends != 3 {
-		t.Fatalf("EDE 514 over the wire: err=%v sends=%d, want bounded retry to exhaustion", err, sends)
+	sends, err := run(dns.RcodeFormatError, edns0.EDESig0KeyValidationFailed)
+	if err == nil || sends != 1 {
+		t.Errorf("FORMERR, EDE %d over the wire: err=%v sends=%d, want 1 send and an error", edns0.EDESig0KeyValidationFailed, err, sends)
 	}
 }

@@ -6,7 +6,9 @@ package tdns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/johanix/tdns/v2/edns0"
@@ -16,33 +18,44 @@ import (
 // TestTheParentsAnswerDecidesWhetherBootstrapRetries drives each answer over a
 // real socket through the real SendUpdate, then through bootstrapOutcome.
 //
-// The ceremony hands back the parent's rcode and EDE with a nil error, by
-// design, so its caller can apply per-rcode, per-EDE policy. DelegationSyncSetup
-// never applied it: every non-NOERROR answer was logged as "bootstrap complete"
-// and taken as done, so a parent that said "not yet" left the zone
-// unbootstrapped until the next reload. Going through SendUpdate rather than
-// hand-built UpdateResults tests the join too -- that the producer fills the
-// fields the classifier reads.
+// The ceremony hands back the parent's rcode with a nil error, by design, so
+// its caller can apply per-rcode policy. DelegationSyncSetup never applied it:
+// every non-NOERROR answer was logged as "bootstrap complete" and taken as
+// done, so a parent that said "not yet" left the zone unbootstrapped until the
+// next reload. Going through SendUpdate rather than hand-built UpdateResults
+// tests the join too -- that the producer fills the fields the classifier
+// reads.
+//
+// The RCODE alone decides (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
+// §"Interpretation of the Response"): the same EDE with different RCODEs gets
+// different outcomes, and the same RCODE with different EDEs the same one.
 func TestTheParentsAnswerDecidesWhetherBootstrapRetries(t *testing.T) {
+	const (
+		done = iota
+		transient
+		refused
+		final
+	)
+	outcome := map[int]string{done: "done", transient: "transient", refused: "refused", final: "final"}
 	for _, tc := range []struct {
-		name      string
-		rcode     int
-		ede       uint16 // 0 = no EDE
-		transient bool
-		manual    bool
-		// validationFailed: final now, and the setup arm re-bootstraps later.
-		validationFailed bool
+		name  string
+		rcode int
+		ede   uint16 // 0 = no EDE
+		want  int
 	}{
-		{name: "NOERROR is done", rcode: dns.RcodeSuccess},
-		{name: "SERVFAIL retries", rcode: dns.RcodeServerFailure, transient: true},
-		{name: "key known, not yet trusted, retries", rcode: dns.RcodeRefused,
-			ede: edns0.EDESig0KeyKnownButNotTrusted, transient: true},
-		{name: "manual bootstrap required waits for the operator", rcode: dns.RcodeRefused,
-			ede: edns0.EDESig0ManualBootstrapRequired, manual: true},
-		{name: "validation failed is final", rcode: dns.RcodeRefused,
-			ede: edns0.EDESig0KeyValidationFailed, validationFailed: true},
-		{name: "a bare REFUSED is final", rcode: dns.RcodeRefused},
-		{name: "NOTAUTH is final", rcode: dns.RcodeNotAuth},
+		{"NOERROR is done", dns.RcodeSuccess, 0, done},
+		{"SERVFAIL retries", dns.RcodeServerFailure, 0, transient},
+		{"BADTIME retries, signed anew", dns.RcodeBadTime, 0, transient},
+		{"a bare REFUSED re-bootstraps later", dns.RcodeRefused, 0, refused},
+		{"REFUSED, key known not trusted", dns.RcodeRefused, edns0.EDESig0KeyKnownButNotTrusted, refused},
+		{"REFUSED, manual bootstrap required", dns.RcodeRefused, edns0.EDESig0ManualBootstrapRequired, refused},
+		{"REFUSED, validation failed", dns.RcodeRefused, edns0.EDESig0KeyValidationFailed, refused},
+		{"REFUSED, re-bootstrap too soon", dns.RcodeRefused, edns0.EDESig0ReBootstrapTooSoon, refused},
+		{"REFUSED, key retired", dns.RcodeRefused, edns0.EDESig0KeyRetired, refused},
+		{"FORMERR is final", dns.RcodeFormatError, 0, final},
+		{"FORMERR with a not-yet-trusted EDE is final", dns.RcodeFormatError, edns0.EDESig0KeyKnownButNotTrusted, final},
+		{"SERVFAIL with a validation-failed EDE retries", dns.RcodeServerFailure, edns0.EDESig0KeyValidationFailed, transient},
+		{"NOTAUTH is final", dns.RcodeNotAuth, 0, final},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var addr string
@@ -53,37 +66,29 @@ func TestTheParentsAnswerDecidesWhetherBootstrapRetries(t *testing.T) {
 			}
 			_, ur, sendErr := SendUpdate(context.Background(), testUpdateMsg(t),
 				"child.parent.example.", []string{addr})
+			if ur.Rcode != tc.rcode {
+				t.Fatalf("fixture: SendUpdate reported rcode %s, the parent answered %s",
+					dns.RcodeToString[ur.Rcode], dns.RcodeToString[tc.rcode])
+			}
 
 			err := bootstrapOutcome(ur, sendErr)
 
+			got := final
 			switch {
-			case tc.rcode == dns.RcodeSuccess:
-				if err != nil {
-					t.Errorf("a NOERROR bootstrap was reported as %v", err)
-				}
-			case tc.transient:
-				if !errors.Is(err, errBootstrapTransient) {
-					t.Errorf("got %v, want errBootstrapTransient: this answer is not final, and"+
-						" treating it as done leaves the zone unbootstrapped until reload", err)
-				}
-			case tc.manual:
-				if !errors.Is(err, errBootstrapManual) {
-					t.Errorf("got %v, want errBootstrapManual: the operator has to act, and"+
-						" that is a wait, not a failure", err)
-				}
-			default:
-				if err == nil {
-					t.Error("a refusal was reported as success; it used to be logged as" +
-						" \"bootstrap complete\"")
-				}
-				if errors.Is(err, errBootstrapTransient) {
-					t.Errorf("a final refusal (%v) would be retried; it would only get the"+
-						" same answer", err)
-				}
-				if got := errors.Is(err, errBootstrapValidationFailed); got != tc.validationFailed {
-					t.Errorf("errBootstrapValidationFailed=%v for %v, want %v: the setup arm"+
-						" re-bootstraps on exactly this answer", got, err, tc.validationFailed)
-				}
+			case err == nil:
+				got = done
+			case errors.Is(err, errBootstrapTransient):
+				got = transient
+			case errors.Is(err, errBootstrapRefused):
+				got = refused
+			}
+			if got != tc.want {
+				t.Errorf("rcode %s, EDE %d: outcome %s (%v), want %s",
+					dns.RcodeToString[tc.rcode], tc.ede, outcome[got], err, outcome[tc.want])
+			}
+			// The EDE is the parent's reason, and it goes into the error.
+			if tc.ede != 0 && err != nil && !strings.Contains(err.Error(), fmt.Sprintf("EDE %d", tc.ede)) {
+				t.Errorf("the error %q does not carry the parent's EDE %d", err, tc.ede)
 			}
 		})
 	}
@@ -161,8 +166,8 @@ func TestSetupReportsTheParentsAnswerRatherThanCompletion(t *testing.T) {
 
 	ur, err = send(dns.RcodeRefused, edns0.EDESig0KeyValidationFailed)
 	if got := zd.finishDelegationSyncSetup("", ur, err); got == nil || errors.Is(got, errBootstrapTransient) ||
-		!errors.Is(got, errBootstrapValidationFailed) {
-		t.Errorf("a failed validation: setup returned %v, want a final errBootstrapValidationFailed", got)
+		!errors.Is(got, errBootstrapRefused) {
+		t.Errorf("REFUSED: setup returned %v, want a final errBootstrapRefused", got)
 	}
 
 	ur, err = send(dns.RcodeSuccess, 0)
