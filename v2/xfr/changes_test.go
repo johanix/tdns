@@ -199,6 +199,10 @@ func TestPublishDelta(t *testing.T) {
 			if got := contents(snap); !slices.Equal(got, want) {
 				t.Errorf("zone:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
+			// contents leaves out the SOA, which Records counts once.
+			if got, want := snap.Records, int64(len(contents(snap))+1); got != want {
+				t.Errorf("the version says it holds %d records, and holds %d", got, want)
+			}
 			if got, unchanged := contents(before), changed(t, nil, nil); !slices.Equal(got, unchanged) {
 				t.Errorf("the version served before was written to:\n%s", strings.Join(got, "\n"))
 			}

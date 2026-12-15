@@ -736,6 +736,14 @@ func listenTCPAndUDP(t *testing.T, addr string) (net.Listener, *net.UDPConn) {
 // starts it here afterwards.
 func serveTestPrimaryOn(t *testing.T, pzd *ZoneData, addr string) (string, func()) {
 	t.Helper()
+	return serveTestPrimaryWith(t, pzd, addr, nil)
+}
+
+// serveTestPrimaryWith is serveTestPrimaryOn that tells seen, when it is not
+// nil, of every transfer it is asked for, by its qtype: for a test of a
+// transfer that must not happen.
+func serveTestPrimaryWith(t *testing.T, pzd *ZoneData, addr string, seen func(qtype uint16)) (string, func()) {
+	t.Helper()
 	ln, pc := listenTCPAndUDP(t, addr)
 
 	// The test's own context: cancelled at cleanup, so a transfer still in
@@ -747,6 +755,9 @@ func serveTestPrimaryOn(t *testing.T, pzd *ZoneData, addr string) (string, func(
 		if len(r.Question) == 1 {
 			switch r.Question[0].Qtype {
 			case dns.TypeAXFR, dns.TypeIXFR:
+				if seen != nil {
+					seen(r.Question[0].Qtype)
+				}
 				_, _ = pzd.ZoneTransferOut(srvCtx, w, r, nil)
 				return
 			}

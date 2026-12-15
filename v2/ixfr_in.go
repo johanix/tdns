@@ -130,6 +130,7 @@ func (zd *ZoneData) applyIxfrToScratch(newZd *ZoneData, rrs []dns.RR) error {
 		return err
 	}
 	data, touched, steps, target := delta.Data, delta.Touched, delta.Steps, delta.Serial
+	removed, added := delta.Removed, delta.Added
 
 	newZd.Data = data
 	// The snapshot this delta was built on, kept for the adoption: what it may
@@ -151,7 +152,20 @@ func (zd *ZoneData) applyIxfrToScratch(newZd *ZoneData, rrs []dns.RR) error {
 	// load-time signing, exactly as the AXFR path records it.
 	newZd.fileSerial = target
 
-	removed, added := countIxfrRRs(steps)
+	// The record count (zone_sizes.go): the base's, less what the delta
+	// removed, plus what it added, as xfr.ApplyIxfr counted them. A base
+	// nobody counted gives a delta nobody can count.
+	//
+	// Less only what the count held, though. The signatures the apply
+	// dropped with an RRset or owner the delta emptied (delta.Dropped) are in
+	// it only if they arrived, and a base that may hold our own -- the zone
+	// signs its content, or signed this snapshot -- keeps them in the count.
+	// That errs high, to a refusal under a cap, never low.
+	counted := removed
+	if zd.signsItsOwnContent() || snap.signed {
+		counted -= delta.Dropped
+	}
+	newZd.inRecords = snap.records.plus(int64(added - counted))
 	lg.Info("ixfr: delta applied", "zone", zd.ZoneName, "from", steps[0].From,
 		"to", target, "sequences", len(steps), "removed", removed, "added", added)
 	return nil
@@ -172,6 +186,8 @@ func (zd *ZoneData) adoptFullZoneRRs(newZd *ZoneData, rrs []dns.RR) error {
 	newZd.IncomingSerial = soa.Serial
 	newZd.CurrentSerial = soa.Serial
 	newZd.fileSerial = soa.Serial
+	// Counted as an AXFR is: every record, less the closing SOA.
+	newZd.inRecords = countedRecords(int64(len(rrs) - 1))
 	lg.Info("ixfr: primary answered with a full zone", "zone", zd.ZoneName,
 		"serial", soa.Serial, "rrs", len(rrs))
 	return nil

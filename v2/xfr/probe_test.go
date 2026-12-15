@@ -223,7 +223,7 @@ func TestDoTPeerIsNotReachedInPlaintext(t *testing.T) {
 		_ = w.WriteMsg(m)
 	})
 	up.Transport = TransportDoT
-	if _, err := (&Zone{ZoneName: testZone}).AxfrIn(context.Background(), up, Inbound{Security: security}); err == nil {
+	if _, _, err := (&Zone{ZoneName: testZone}).AxfrIn(context.Background(), up, Inbound{Security: security}); err == nil {
 		t.Error("transferred in plaintext")
 	}
 }

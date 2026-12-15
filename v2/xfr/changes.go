@@ -197,7 +197,16 @@ func (z *Served) PublishDelta(changes Changes) (uint32, error) {
 	apex.RRtypes.Set(dns.TypeSOA, soaSet) // mutator-ok: PublishDelta: the apex of the version being built, its own copy
 	data[z.ZoneName] = apex
 
-	next := &Snapshot{Serial: serial, SOA: SOAFromApex(serial, apex), Apex: apex, Data: data}
+	// The count moves as an IXFR moves it (Snapshot.Records): the apex SOA is
+	// in neither list, and stays one record.
+	count := old.Records
+	for _, rs := range removed {
+		count -= int64(rrsetRecords(rs))
+	}
+	for _, rs := range added {
+		count += int64(rrsetRecords(rs))
+	}
+	next := &Snapshot{Serial: serial, SOA: SOAFromApex(serial, apex), Apex: apex, Data: data, Records: count}
 	if limits, keep := z.ixfrLimits().resolved(); keep {
 		next.IxfrChain = appendDelta(z.ZoneName, old.IxfrChain, Ixfr{
 			FromSerial: old.Serial,

@@ -43,6 +43,7 @@ const (
 const (
 	refreshKindConfig = "config" // the peer's TLS or TSIG config could not be resolved
 	refreshKindMixed  = "mixed"  // the upstreams failed in different ways
+	refreshKindCap    = "cap"    // the zone has more records than service.maxtransferrecords allows
 )
 
 // upstreamFailure is one upstream's part in a refresh that failed on all of
@@ -80,8 +81,15 @@ type refreshStageError struct {
 func (e *refreshStageError) Error() string { return e.err.Error() }
 func (e *refreshStageError) Unwrap() error { return e.err }
 
-// kind is the upstreams' common kind, or mixed.
+// kind is the upstreams' common kind, or mixed. A cap refusal is cap whatever
+// the upstreams before it did: it refuses the zone, not an upstream, and ends
+// the walk (fetchFromUpstream); the earlier failures stay in upstreams.
 func (e *upstreamsFailedError) kind() string {
+	for _, f := range e.failures {
+		if f.kind == refreshKindCap {
+			return refreshKindCap
+		}
+	}
 	kind := ""
 	for _, f := range e.failures {
 		switch kind {
@@ -115,9 +123,9 @@ func (e *upstreamsFailedError) upstreamErrors() string {
 }
 
 // refreshErrorKind names what kind of failure err is, from its type and never
-// from its text: config, timeout, connrefused, unreachable, closed, reset,
-// eof, tls, tsig, the rcode an upstream answered a transfer with in lower case
-// (servfail, refused, notauth, ...), and other.
+// from its text: config, cap, timeout, connrefused, unreachable, closed,
+// reset, eof, tls, tsig, the rcode an upstream answered a transfer with in
+// lower case (servfail, refused, notauth, ...), and other.
 //
 // No mapping of a closed connection to a timeout: exchangeCancellable closes
 // the connection when a probe's deadline passes, so some timeouts read as
@@ -126,9 +134,13 @@ func refreshErrorKind(err error) string {
 	var cfgErr *peerConfigError
 	var rcErr *xfrRcodeError
 	var netErr net.Error
+	var capErr *transferCapError
+	var heldErr *transferCapHeldError
 	switch {
 	case errors.As(err, &cfgErr):
 		return refreshKindConfig
+	case errors.As(err, &capErr), errors.As(err, &heldErr):
+		return refreshKindCap
 	case errors.As(err, &rcErr):
 		if name := dns.RcodeToString[rcErr.Rcode]; name != "" {
 			return strings.ToLower(name)

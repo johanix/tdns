@@ -14,6 +14,13 @@ type Snapshot struct {
 	Apex      *OwnerData
 	Data      map[string]*OwnerData // keyed by canonical owner name
 	IxfrChain []Ixfr
+	// Records is the record count of a Server's version: every record it
+	// arrived with -- data, RRSIG, NSEC, the SOA once -- as the transfer that
+	// brought it counted them (count.go), or the records Publish was given.
+	// Kept, never recounted: an IXFR moves it by what its delta removed and
+	// added. tdns/v2 keeps a count of its own beside it, which also says
+	// whether anything counted, and leaves this 0.
+	Records int64
 }
 
 // Owner returns the owner data for qname, or nil.

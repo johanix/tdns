@@ -83,6 +83,8 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 	default:
 		return false, 0, fmt.Errorf("ParseZoneFromReader: zone store %d not supported", zd.ZoneStore)
 	}
+	// Whatever was counted before describes data that has just been dropped.
+	zd.inRecords = recordCount{}
 
 	// The origin starts at the zone's own name, as in BIND, NSD and Knot: "@"
 	// and every relative name before a $ORIGIN line are relative to the zone.
@@ -200,6 +202,11 @@ func (zd *ZoneData) ParseZoneFromReader(ctx context.Context, r io.Reader, force 
 	// The journal anchors to the FILE, not to whatever the serial becomes
 	// after load-time signing and republication. See ZoneData.fileSerial.
 	zd.fileSerial = soa.Serial
+	// The zone's record count, as parsed (zone_sizes.go): every record the
+	// file holds, out-of-zone ones that SortFunc drops included. This is how a
+	// secondary's copy adopted from disk at first bind is counted, and a
+	// primary's file.
+	zd.inRecords = countedRecords(int64(parsed))
 
 	// And its ZONEMD digest, taken HERE for the same reason: this is the last
 	// moment at which the in-memory zone is what the file says and nothing

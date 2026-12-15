@@ -25,7 +25,7 @@ func shortLived(t *testing.T, serial uint32) *core.NameMap[OwnerData] {
 func installVersion(z *Served, data *core.NameMap[OwnerData], serial uint32) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	_, _ = z.install(context.Background(), data, serial)
+	_, _ = z.install(context.Background(), data, serial, 0)
 }
 
 // age makes the copy z holds as old as if d had passed since it was confirmed.
@@ -140,10 +140,10 @@ func TestNothingIsInstalledPastTheDeadline(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := z.install(ctx, shortLived(t, 1), 1); !errors.Is(err, context.Canceled) || z.Snapshot() != nil {
+	if _, err := z.install(ctx, shortLived(t, 1), 1, 0); !errors.Is(err, context.Canceled) || z.Snapshot() != nil {
 		t.Errorf("past the deadline: %v, serving %v", err, z.Snapshot() != nil)
 	}
-	if _, err := z.install(context.Background(), shortLived(t, 1), 1); err != nil || z.Snapshot() == nil {
+	if _, err := z.install(context.Background(), shortLived(t, 1), 1, 0); err != nil || z.Snapshot() == nil {
 		t.Errorf("within it: %v", err)
 	}
 }

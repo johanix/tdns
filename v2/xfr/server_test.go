@@ -656,8 +656,8 @@ func TestAxfrInOnABareZone(t *testing.T) {
 
 	ctx := context.Background()
 	up := xfr.PeerConf{Addr: sock.addr}
-	if serial, err := (&xfr.Zone{ZoneName: zone}).AxfrIn(ctx, up, xfr.Inbound{}); err != nil || serial != 100 {
-		t.Errorf("a bare Zone: serial %d, %v", serial, err)
+	if serial, records, err := (&xfr.Zone{ZoneName: zone}).AxfrIn(ctx, up, xfr.Inbound{}); err != nil || serial != 100 || records != 1 {
+		t.Errorf("a bare Zone: serial %d, %d records, %v; want serial 100, its SOA alone", serial, records, err)
 	}
 	for what, c := range map[string]struct {
 		zone xfr.Zone
@@ -667,7 +667,7 @@ func TestAxfrInOnABareZone(t *testing.T) {
 		"a refused transfer":            {xfr.Zone{ZoneName: "other."}, up},
 		"nothing listening":             {xfr.Zone{ZoneName: zone}, xfr.PeerConf{Addr: "127.0.0.1:1"}},
 	} {
-		if _, err := c.zone.AxfrIn(ctx, c.up, xfr.Inbound{}); err == nil {
+		if _, _, err := c.zone.AxfrIn(ctx, c.up, xfr.Inbound{}); err == nil {
 			t.Errorf("%s: no error", what)
 		}
 	}

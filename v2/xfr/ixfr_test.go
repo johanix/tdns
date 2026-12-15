@@ -196,7 +196,7 @@ func TestAxfrInChecksTheClosingSOA(t *testing.T) {
 				_ = w.WriteMsg(m)
 			}
 		})
-		_, err := (&Zone{ZoneName: testZone}).AxfrIn(context.Background(), up, Inbound{})
+		_, _, err := (&Zone{ZoneName: testZone}).AxfrIn(context.Background(), up, Inbound{})
 		return err
 	}
 	const ns = "example. 60 IN NS ns.example."
@@ -268,6 +268,84 @@ func TestIxfrInATruncatedFullZoneIsRefused(t *testing.T) {
 	}
 	if outcome, _, err := ixfrAnswer(t, 4294967295, append(append([]dns.RR(nil), first...), rest...)); err != nil || outcome != IxfrFullZone {
 		t.Errorf("a whole zone in one message: %s, %v", outcome, err)
+	}
+}
+
+// recordsIn counts every record of data the slow way: every RR, RRSIG and
+// NSEC of every owner.
+func recordsIn(data *core.NameMap[OwnerData]) int {
+	n := 0
+	data.IterCb(func(_ string, od OwnerData) {
+		for _, t := range od.RRtypes.Keys() {
+			rs := od.RRtypes.GetOnlyRRSet(t)
+			n += len(rs.RRs) + len(rs.RRSIGs)
+		}
+		n += len(od.NSEC.RRs) + len(od.NSEC.RRSIGs)
+	})
+	return n
+}
+
+// An applied delta says what it took out and put in, so a caller that knows
+// the base's record count knows the new version's without walking it: the
+// bracket SOAs are in neither, and a record replaced is one out and one in.
+func TestApplyIxfrCountsTheChange(t *testing.T) {
+	const (
+		ns  = "example. 60 IN NS ns.example."
+		a   = "www.example. 60 IN A 192.0.2.1"
+		b   = "www.example. 60 IN A 192.0.2.2"
+		txt = `www.example. 60 IN TXT "new"`
+	)
+	base := testSnapshot(t, 7, ns, a) // 3 records, the SOA included
+	// 7 to 8 replaces a with b; 8 to 9 adds txt.
+	stream := testRRs(t, testSOA(9),
+		testSOA(7), a, testSOA(8), b,
+		testSOA(8), testSOA(9), txt,
+		testSOA(9))
+	delta, err := ApplyIxfr(testZone, base, stream, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta.Removed != 1 || delta.Added != 2 {
+		t.Errorf("removed %d, added %d; want 1 and 2", delta.Removed, delta.Added)
+	}
+	if got, want := recordsIn(delta.Data), 3-delta.Removed+delta.Added; got != want {
+		t.Errorf("the new version holds %d records, the base's 3 moved by the delta is %d", got, want)
+	}
+}
+
+// A delete that empties an RRset, or an owner, takes the signatures over it
+// along even when the delta does not delete them, and the count says so: the
+// new version still holds the base's records moved by Removed and Added.
+func TestApplyIxfrCountsTheSignaturesItDrops(t *testing.T) {
+	const (
+		ns      = "example. 60 IN NS ns.example."
+		a       = "www.example. 60 IN A 192.0.2.1"
+		aSig    = "www.example. 60 IN RRSIG A 13 2 60 20270101000000 20261201000000 12345 example. AAAA"
+		nsec    = "gone.example. 60 IN NSEC www.example. NSEC RRSIG"
+		nsecSig = "gone.example. 60 IN RRSIG NSEC 13 2 60 20270101000000 20261201000000 12345 example. AAAA"
+	)
+	base := testSnapshot(t, 7, ns, a, aSig, nsec, nsecSig) // 6 records, the SOA included
+	held := core.NewNameMap[OwnerData]()
+	for name, od := range base.Data {
+		held.Set(name, *od)
+	}
+	if got := recordsIn(held); got != 6 {
+		t.Fatalf("the base holds %d records, want 6", got)
+	}
+	// 7 to 8 deletes the A and the NSEC, and neither signature.
+	stream := testRRs(t, testSOA(8),
+		testSOA(7), a, nsec, testSOA(8),
+		testSOA(8))
+	delta, err := ApplyIxfr(testZone, base, stream, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta.Removed != 4 || delta.Added != 0 || delta.Dropped != 2 {
+		t.Errorf("removed %d, added %d, dropped %d; want 4 (two records, two signatures), 0 and 2 (the signatures)",
+			delta.Removed, delta.Added, delta.Dropped)
+	}
+	if got, want := recordsIn(delta.Data), 6-delta.Removed+delta.Added; got != want {
+		t.Errorf("the new version holds %d records, the base's 6 moved by the delta is %d", got, want)
 	}
 }
 
