@@ -37,7 +37,7 @@ func EvaluateRolloverPolicyInvariants(zd *ZoneData, pol *DnssecPolicy) {
 	if zd == nil || pol == nil || pol.Rollover.Method == RolloverMethodNone {
 		return
 	}
-	if zoneOwned(zd) {
+	if ZoneOwned(zd) {
 		// The rollover policy is the owner's to validate; a verdict from
 		// before the owner took the zone no longer applies.
 		zd.ClearError(RolloverPolicyViolation)
@@ -162,7 +162,7 @@ func checkE5(pol *DnssecPolicy) InvariantResult {
 	if !pol.Clamping.Enabled || pol.Clamping.Margin <= 0 {
 		return InvariantResult{}
 	}
-	dnskeyTTL := configuredServedDnskeyTTL(pol)
+	dnskeyTTL := ConfiguredServedDnskeyTTL(pol)
 	sigVal := time.Duration(pol.SigValidity.DNSKEY) * time.Second
 	if dnskeyTTL == 0 && sigVal == 0 {
 		return InvariantResult{}

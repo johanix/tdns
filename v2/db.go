@@ -495,7 +495,7 @@ func NewKeyDB(dbfile string, force bool, options map[AuthOption]string) (*KeyDB,
 	// WAL: readers do not hold off a writer's commit, and a writer does not
 	// block readers. In the rollback journal a commit waits for every reader
 	// to finish, and every key-row write is followed by a keystore read
-	// (republishSigningKeysForZone). The mode is stored in the file, so it is
+	// (RepublishSigningKeysForZone). The mode is stored in the file, so it is
 	// set once here rather than in the DSN, where every new pooled connection
 	// would set it again; an older keystore switches on its first open. Recent
 	// commits live in the -wal file next to the keystore until a checkpoint

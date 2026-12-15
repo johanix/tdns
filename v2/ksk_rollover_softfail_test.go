@@ -18,7 +18,7 @@ func TestWaitingForParentDelay(t *testing.T) {
 		{
 			name: "nil policy -> default minimum (1h)",
 			pol:  nil,
-			want: defaultSoftfailDelayMinimum,
+			want: DefaultSoftfailDelayMinimum,
 		},
 		{
 			name: "explicit short delay -> uses it",

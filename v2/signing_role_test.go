@@ -813,7 +813,7 @@ func TestAnOwnedZoneStartsSigningOnlyWithItsOwnersKeys(t *testing.T) {
 	installOwner(t, &testOwner{owns: map[string]bool{ovZone: true}})
 	up := signedUpstream(t, 40)
 	z := startRoleZone(t, kdb, up, map[ZoneOption]bool{OptMultiProvider: true}, nil)
-	if !zoneOwned(z.zd) {
+	if !ZoneOwned(z.zd) {
 		t.Fatal("the zone is not owned; the test has lost its point")
 	}
 	if err := z.zd.BindPolicyWithoutSigning(); err != nil {

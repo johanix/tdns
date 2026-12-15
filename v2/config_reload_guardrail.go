@@ -174,10 +174,10 @@ func (conf *Config) detectStrandingPolicyChanges(newPolicies map[string]DnssecPo
 			continue
 		}
 		zd.mu.Lock()
-		signed := zd.signsHere()
+		signed := zd.SignsHere()
 		polName := zd.DnssecPolicyName
 		zd.mu.Unlock()
-		if !signed || polName == "" || zoneOwned(zd) {
+		if !signed || polName == "" || ZoneOwned(zd) {
 			continue // an owned zone's algorithms are the owner's to change
 		}
 

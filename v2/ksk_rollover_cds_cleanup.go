@@ -8,7 +8,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-// releaseRolloverCDS is cleanupCdsAfterConfirm's work, run by the DS
+// releaseRolloverCDS is CleanupCdsAfterConfirm's work, run by the DS
 // engine.
 //
 // Behavior:
@@ -25,7 +25,7 @@ import (
 //   - Unequal sets → another caller has taken ownership; log INFO,
 //     clear last_published_cds_index_low/high (so we don't retry next
 //     cycle), leave CDS on the wire untouched.
-func (kdb *KeyDB) releaseRolloverCDS(ctx context.Context, zd *ZoneData) error {
+func releaseRolloverCDS(ctx context.Context, kdb *KeyDB, zd *ZoneData) error {
 	zone := dns.Fqdn(zd.ZoneName)
 
 	row, err := LoadRolloverZoneRow(kdb, zone)
@@ -53,12 +53,12 @@ func (kdb *KeyDB) releaseRolloverCDS(ctx context.Context, zd *ZoneData) error {
 		return fmt.Errorf("re-derive expected CDS for index range [%d,%d]: %w", low, high, err)
 	}
 
-	current, err := currentCdsTuples(zd)
+	current, err := CurrentCdsTuples(zd)
 	if err != nil {
 		return fmt.Errorf("read current CDS: %w", err)
 	}
 
-	if !cdsTupleSetsEqual(expected, current) {
+	if !CdsTupleSetsEqual(expected, current) {
 		lgSigner.Info("rollover: CDS no longer matches last push, leaving in place",
 			"zone", zone, "expected_count", len(expected), "current_count", len(current))
 		return clearPublishedCdsRange(kdb, zone)
@@ -66,7 +66,7 @@ func (kdb *KeyDB) releaseRolloverCDS(ctx context.Context, zd *ZoneData) error {
 
 	// Equal — we still own this CDS RRset. Unpublish, and give up the
 	// claim only once the zone serves no CDS.
-	if err := zd.unpublishCDSAndWait(ctx, kdb); err != nil {
+	if err := zd.UnpublishCDSAndWait(ctx, kdb); err != nil {
 		// Don't clear the range yet — we'll retry on the next trigger.
 		return err
 	}
@@ -81,7 +81,7 @@ func (kdb *KeyDB) releaseRolloverCDS(ctx context.Context, zd *ZoneData) error {
 // DS target whose rollover_index is within [low, high]. Mirrors
 // ComputeTargetCDSSetForZone but filtered by index range and returning
 // tuples instead of RRs.
-func expectedCdsTuplesForRange(kdb *KeyDB, zone string, low, high int) (map[cdsTuple]struct{}, error) {
+func expectedCdsTuplesForRange(kdb *KeyDB, zone string, low, high int) (map[CdsTuple]struct{}, error) {
 	if kdb == nil {
 		return nil, fmt.Errorf("nil kdb")
 	}
@@ -93,7 +93,7 @@ func expectedCdsTuplesForRange(kdb *KeyDB, zone string, low, high int) (map[cdsT
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[cdsTuple]struct{}, len(target.Keys))
+	out := make(map[CdsTuple]struct{}, len(target.Keys))
 	for _, k := range target.Keys {
 		i, ok := idx[k.KeyID]
 		if !ok || i < low || i > high {
@@ -111,7 +111,7 @@ func expectedCdsTuplesForRange(kdb *KeyDB, zone string, low, high int) (map[cdsT
 		if ds == nil {
 			continue
 		}
-		out[newCdsTuple(ds.KeyTag, ds.Algorithm, ds.DigestType, ds.Digest)] = struct{}{}
+		out[NewCdsTuple(ds.KeyTag, ds.Algorithm, ds.DigestType, ds.Digest)] = struct{}{}
 	}
 	return out, nil
 }
@@ -125,5 +125,5 @@ func expectedCdsTuplesForRange(kdb *KeyDB, zone string, low, high int) (map[cdsT
 //
 //nolint:unused // wired by the future terminal-hardfail commit.
 func cleanupCdsAfterHardfail(ctx context.Context, zd *ZoneData, kdb *KeyDB, _ time.Time) {
-	cleanupCdsAfterConfirm(ctx, zd, kdb)
+	CleanupCdsAfterConfirm(ctx, zd, kdb)
 }

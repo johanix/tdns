@@ -187,7 +187,7 @@ func (zd *ZoneData) ZoneTransferOut(ctx context.Context, w dns.ResponseWriter, r
 	// would serve BOGUS. Catches both a persistent sign failure and the reload
 	// re-sign window. (Surfacing WHY is deferred to the DnssecError redesign.)
 	soaRRset := apex.RRtypes.GetOnlyRRSet(dns.TypeSOA)
-	if len(soaRRset.RRs) != 0 && zd.signsHere() && len(soaRRset.RRSIGs) == 0 {
+	if len(soaRRset.RRs) != 0 && zd.SignsHere() && len(soaRRset.RRSIGs) == 0 {
 		zd.Logger.Printf("ZoneTransferOut: %s: refusing transfer, zone is configured to be signed but the SOA has no RRSIG (unsigned/broken)", zone)
 		return zd.refuseTransfer(w, r)
 	}

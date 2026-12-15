@@ -156,7 +156,7 @@ func TestPolicyCleanupStripsEveryRetiredKeyInOnePublish(t *testing.T) {
 		}
 		retired[pkc.KeyId] = 0
 	}
-	if err := republishSigningKeysForZone(kdb, zd.ZoneName); err != nil {
+	if err := RepublishSigningKeysForZone(kdb, zd.ZoneName); err != nil {
 		t.Fatalf("republish the signing keys: %v", err)
 	}
 	if _, err := zd.SignZone(context.Background(), kdb, true); err != nil {
@@ -233,7 +233,7 @@ func TestARefusedPublishAfterTheCommitLeavesTheStripStaged(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if err := republishSigningKeysForZone(kdb, zd.ZoneName); err != nil {
+	if err := RepublishSigningKeysForZone(kdb, zd.ZoneName); err != nil {
 		t.Fatal(err)
 	}
 	resp.stagedStrip.finish(true)

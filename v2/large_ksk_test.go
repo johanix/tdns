@@ -129,7 +129,7 @@ func TestDnssecPolicyToInfo(t *testing.T) {
 		KSKAlgorithm: dns.RSASHA512,
 		ZSKAlgorithm: dns.ED25519,
 		Mode:         DnssecPolicyModeKSKZSK,
-		KSK:          KeyLifetime{Lifetime: foreverLifetimeSecs},
+		KSK:          KeyLifetime{Lifetime: ForeverLifetimeSecs},
 		CSK:          KeyLifetime{Lifetime: 0},
 		ZSK:          KeyLifetime{Lifetime: 3600},
 		Rollover:     RolloverPolicy{Method: RolloverMethodMultiDS},

@@ -52,8 +52,8 @@ func KeyStateWorker(ctx context.Context, conf *Config) error {
 	}
 
 	// The global counts; a zone's policy may set its own (maintainStandbyKeys).
-	standbyZskCount := conf.kaspStandbyCount(false)
-	standbyKskCount := conf.kaspStandbyCount(true)
+	standbyZskCount := conf.KaspStandbyCount(false)
+	standbyKskCount := conf.KaspStandbyCount(true)
 
 	kdb := conf.Internal.KeyDB
 	if kdb == nil {
@@ -105,7 +105,7 @@ func checkAndTransitionKeys(ctx context.Context, conf *Config, kdb *KeyDB, propa
 
 	// Rows whose ds is still unset get it from their zone's DS model, before
 	// anything below reads it (keyrow_ds.go).
-	fillDsForPolicyZones(ctx, kdb)
+	FillDsForPolicyZones(ctx, kdb)
 
 	rolloverAutomatedForAllZones(ctx, conf, kdb, propagationDelay, now)
 	TransitionRolloverKskDsPublishedToPublished(ctx, conf, kdb, now, propagationDelay)
@@ -121,7 +121,7 @@ func checkAndTransitionKeys(ctx context.Context, conf *Config, kdb *KeyDB, propa
 	maintainStandbyKeys(ctx, kdb, propagationDelay, standbyZskCount, standbyKskCount)
 
 	// Last, so the backstop sees every transition this tick made.
-	markZonesForDSEngine(ctx, kdb)
+	MarkZonesForDSEngine(ctx, kdb)
 }
 
 // transitionPublishedToStandby transitions keys that have been in "published"
@@ -143,7 +143,7 @@ func transitionPublishedToStandby(kdb *KeyDB, now time.Time, propagationDelay ti
 		lgSigner.Error("KeyStateWorker: error getting published keys", "err", err)
 		return
 	}
-	keys = keysOfUnownedZones(keys)
+	keys = KeysOfUnownedZones(keys)
 
 	type servedTTL struct {
 		ttl   time.Duration
@@ -226,7 +226,7 @@ func transitionRetiredToRemoved(ctx context.Context, kdb *KeyDB, now time.Time, 
 		lgSigner.Error("KeyStateWorker: error getting retired keys", "err", err)
 		return
 	}
-	keys = keysOfUnownedZones(keys)
+	keys = KeysOfUnownedZones(keys)
 
 	for _, key := range keys {
 		// 4B guard: SEP keys in rollover-managed zones are owned by the
@@ -308,7 +308,7 @@ func transitionRetiredToRemoved(ctx context.Context, kdb *KeyDB, now time.Time, 
 // passed in. If a zone has fewer standby keys than required and no keys are
 // in the published pipeline, new keys are generated.
 // Every signing zone whose keys tdns's own machine runs; a zone whose key
-// lifecycle an owner runs is the owner's (zoneOwned).
+// lifecycle an owner runs is the owner's (ZoneOwned).
 //
 // propagationDelay is the tick's: with the served DNSKEY TTL it is the
 // window a published key takes to reach standby, and a zone that keeps no
@@ -325,10 +325,10 @@ func maintainStandbyKeys(ctx context.Context, kdb *KeyDB, propagationDelay time.
 			lgSigner.Info("KeyStateWorker: stopping standby-key maintenance on context cancellation")
 			return
 		}
-		if !zd.signsHere() {
+		if !zd.SignsHere() {
 			continue
 		}
-		if zoneOwned(zd) {
+		if ZoneOwned(zd) {
 			continue // the owner keeps its own standby keys
 		}
 
@@ -336,8 +336,8 @@ func maintainStandbyKeys(ctx context.Context, kdb *KeyDB, propagationDelay time.
 			continue
 		}
 
-		zskCount := standbyKeyCount(zd.DnssecPolicy, false, standbyZskCount)
-		kskCount := standbyKeyCount(zd.DnssecPolicy, true, standbyKskCount)
+		zskCount := StandbyKeyCountOf(zd.DnssecPolicy, false, standbyZskCount)
+		kskCount := StandbyKeyCountOf(zd.DnssecPolicy, true, standbyKskCount)
 
 		// RELAXED completeness counts standby ZSKs by ROLE only (algorithm-
 		// agnostic): N old-alg standbys satisfy the count, so an algorithm

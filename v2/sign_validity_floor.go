@@ -41,7 +41,7 @@ func checkSigValidityFloorBand(validity, servedTTL, propagationDelay time.Durati
 func configuredServedTTLForSigValidity(pol *DnssecPolicy, which string) time.Duration {
 	switch which {
 	case "dnskey":
-		return configuredServedDnskeyTTL(pol)
+		return ConfiguredServedDnskeyTTL(pol)
 	case "ds":
 		if pol.TTLS.DS == 0 {
 			return 0
@@ -67,7 +67,7 @@ func UpdateSigValidityFloor(zd *ZoneData, pol *DnssecPolicy, propagationDelay ti
 	if zd == nil || pol == nil {
 		return
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return
 	}
 

@@ -159,7 +159,7 @@ func (zd *ZoneData) SyncDSWithParent(ctx context.Context, kdb *KeyDB, notifyq ch
 		// A CDS the rollover still owns cannot be consumed by a parent that
 		// cannot be discovered; take it down rather than leave it orphaned
 		// for the duration of the outage.
-		cleanupCdsAfterConfirm(ctx, zd, kdb)
+		CleanupCdsAfterConfirm(ctx, zd, kdb)
 		return KSKDSPushResult{Category: SoftfailChildConfigLocalError, Detail: "parent sync plan: " + err.Error()},
 			fmt.Errorf("SyncDSWithParent: %w", err)
 	}
@@ -170,7 +170,7 @@ func (zd *ZoneData) SyncDSWithParent(ctx context.Context, kdb *KeyDB, notifyq ch
 	// been sent over it yet". Best-effort.
 	_ = currentKeyLifecycle().ParentDsyncSeen(kdb, zd.ZoneName, updateAdv, notifyAdv)
 	if err != nil {
-		cleanupCdsAfterConfirm(ctx, zd, kdb)
+		CleanupCdsAfterConfirm(ctx, zd, kdb)
 		// Two error shapes: errNoUsableScheme (the parent offers nothing the
 		// policy accepts, or a force-X the parent does not offer) is
 		// waiting-for-parent, a softfail with a 1h cap that never hardfails
@@ -200,7 +200,7 @@ func (zd *ZoneData) SyncDSWithParent(ctx context.Context, kdb *KeyDB, notifyq ch
 	// is chosen this attempt, take the CDS down before sending so it does not
 	// sit stale through the rollover.
 	if !schemesContainNotify(choices) {
-		cleanupCdsAfterConfirm(ctx, zd, kdb)
+		CleanupCdsAfterConfirm(ctx, zd, kdb)
 	}
 
 	send := func(ch schemeChoice) pathResultLite {
@@ -637,7 +637,7 @@ func (zd *ZoneData) sendDSViaUpdate(ctx context.Context, kdb *KeyDB, imr *Imr, s
 //
 // The DS engine records the published index range (the rollover's claim on
 // the CDS, which its cleanup triggers compare against) before the NOTIFY goes
-// out. The CDS stays published until cleanupCdsAfterConfirm runs.
+// out. The CDS stays published until CleanupCdsAfterConfirm runs.
 //
 // On a NOTIFY failure the CDS is left published: the next attempt derives the
 // same set, the publish is a no-op, and the NOTIFY is sent again. No churn.

@@ -35,7 +35,7 @@ func TestOwnedZoneCDSIsRestoredAfterATransfer(t *testing.T) {
 		}
 		return nil
 	}
-	if got, want := cdsTuplesOf(collected()), cdsTuplesOf(cdsFor("example.", pubA)); !cdsTupleSetsEqual(got, want) {
+	if got, want := cdsTuplesOf(collected()), cdsTuplesOf(cdsFor("example.", pubA)); !CdsTupleSetsEqual(got, want) {
 		t.Errorf("the collector's CDS keyids %v, want the owner's DS set %v", tupleKeyids(got), tupleKeyids(want))
 	}
 	owner.intent["example."] = DSIntent{Known: false}
@@ -65,10 +65,10 @@ func TestOwnedZoneCDSFollowsTheOwnersDSSet(t *testing.T) {
 	installOwner(t, owner)
 
 	r.kdb.followKeysWithCDS(context.Background(), r.zd)
-	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubA)); !cdsTupleSetsEqual(got, want) {
+	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubA)); !CdsTupleSetsEqual(got, want) {
 		t.Errorf("on the signer, served CDS keyids %v, want the owner's %v", tupleKeyids(got), tupleKeyids(want))
 	}
-	if res := r.kdb.ensureCDS(context.Background(), r.zd); res.err != nil || !cdsTupleSetsEqual(cdsTuplesOf(res.cds), cdsTuplesOf(cdsFor("example.", pubA))) {
+	if res := r.kdb.ensureCDS(context.Background(), r.zd); res.err != nil || !CdsTupleSetsEqual(cdsTuplesOf(res.cds), cdsTuplesOf(cdsFor("example.", pubA))) {
 		t.Errorf("ensureCDS on the signer: err=%v cds %v, want the owner's set", res.err, cdsKeyids(res.cds))
 	}
 
@@ -77,10 +77,10 @@ func TestOwnedZoneCDSFollowsTheOwnersDSSet(t *testing.T) {
 	r.zd.Options[OptInlineSigning] = false
 	before := len(r.log.events)
 	r.kdb.followKeysWithCDS(context.Background(), r.zd)
-	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubB)); !cdsTupleSetsEqual(got, want) {
+	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubB)); !CdsTupleSetsEqual(got, want) {
 		t.Errorf("on the agent, served CDS keyids %v changed, want %v left alone (T5.6)", tupleKeyids(got), tupleKeyids(want))
 	}
-	if res := r.kdb.ensureCDS(context.Background(), r.zd); res.err != nil || !cdsTupleSetsEqual(cdsTuplesOf(res.cds), cdsTuplesOf(cdsFor("example.", pubB))) {
+	if res := r.kdb.ensureCDS(context.Background(), r.zd); res.err != nil || !CdsTupleSetsEqual(cdsTuplesOf(res.cds), cdsTuplesOf(cdsFor("example.", pubB))) {
 		t.Errorf("ensureCDS on the agent: err=%v cds %v, want the served CDS", res.err, cdsKeyids(res.cds))
 	}
 	if len(r.log.events) != before {
@@ -105,7 +105,7 @@ func TestOwnedZoneDSChangesReachTheEngine(t *testing.T) {
 		t.Helper()
 		wantSet := cdsTuplesOf(cdsFor("example.", want...))
 		deadline := time.Now().Add(2 * time.Second)
-		for !cdsTupleSetsEqual(servedCDS(t, r.zd), wantSet) {
+		for !CdsTupleSetsEqual(servedCDS(t, r.zd), wantSet) {
 			if time.Now().After(deadline) {
 				t.Fatalf("%s: served CDS keyids %v two seconds later, want %v", step, tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(wantSet))
 			}

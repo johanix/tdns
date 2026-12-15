@@ -146,10 +146,10 @@ func cdnskeyForCDS(zone string, cds []dns.RR, keys []*dns.DNSKEY) (cdnskey []dns
 		if !ok {
 			continue
 		}
-		want := newCdsTuple(c.KeyTag, c.Algorithm, c.DigestType, c.Digest)
+		want := NewCdsTuple(c.KeyTag, c.Algorithm, c.DigestType, c.Digest)
 		var found *dns.DNSKEY
 		for _, k := range keys {
-			if ds := k.ToDS(c.DigestType); ds != nil && newCdsTuple(ds.KeyTag, ds.Algorithm, ds.DigestType, ds.Digest) == want {
+			if ds := k.ToDS(c.DigestType); ds != nil && NewCdsTuple(ds.KeyTag, ds.Algorithm, ds.DigestType, ds.Digest) == want {
 				found = k
 				break
 			}
@@ -240,13 +240,13 @@ func cdnskeyAgreesWithCDS(cds, cdnskey []dns.RR) (bool, string) {
 	case cdnskeyDelete:
 		return false, "the CDNSKEY is the RFC 8078 delete and the CDS is not"
 	}
-	fromCDS := map[cdsTuple]struct{}{}
+	fromCDS := map[CdsTuple]struct{}{}
 	for _, rr := range cds {
 		if c, ok := rr.(*dns.CDS); ok && c.DigestType == dns.SHA256 {
-			fromCDS[newCdsTuple(c.KeyTag, c.Algorithm, c.DigestType, c.Digest)] = struct{}{}
+			fromCDS[NewCdsTuple(c.KeyTag, c.Algorithm, c.DigestType, c.Digest)] = struct{}{}
 		}
 	}
-	fromCDNSKEY := map[cdsTuple]struct{}{}
+	fromCDNSKEY := map[CdsTuple]struct{}{}
 	for _, rr := range cdnskey {
 		k, ok := rr.(*dns.CDNSKEY)
 		if !ok {
@@ -259,9 +259,9 @@ func cdnskeyAgreesWithCDS(cds, cdnskey []dns.RR) (bool, string) {
 		if ds == nil {
 			return false, fmt.Sprintf("no DS can be computed for the CDNSKEY record with key tag %d", k.KeyTag())
 		}
-		fromCDNSKEY[newCdsTuple(ds.KeyTag, ds.Algorithm, ds.DigestType, ds.Digest)] = struct{}{}
+		fromCDNSKEY[NewCdsTuple(ds.KeyTag, ds.Algorithm, ds.DigestType, ds.Digest)] = struct{}{}
 	}
-	if !cdsTupleSetsEqual(fromCDS, fromCDNSKEY) {
+	if !CdsTupleSetsEqual(fromCDS, fromCDNSKEY) {
 		return false, fmt.Sprintf("the SHA-256 CDS records name keys %v and the CDNSKEY keys %v",
 			tupleKeyids(fromCDS), tupleKeyids(fromCDNSKEY))
 	}

@@ -22,8 +22,8 @@ import (
 // without a signature, a transport signal goes out unsigned, a signing pass
 // returns without signing.
 //
-// signsHere reads both from one map (TestSignsHereReadsBothSigningOptionsFromOneMap
-// holds it to that), so the way to ask is signsHere, or signsFrom on a map the
+// SignsHere reads both from one map (TestSignsHereReadsBothSigningOptionsFromOneMap
+// holds it to that), so the way to ask is SignsHere, or signsFrom on a map the
 // caller reads other options from too. This test keeps the two-looks form from
 // coming back: no line of the daemon's code asks for both options with a
 // Option call each. It reads the source because the window is a few

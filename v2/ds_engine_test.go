@@ -167,9 +167,9 @@ func cdsFor(zone string, pubkeys ...string) []dns.RR {
 	return cdsFromDS(zone, ds)
 }
 
-func servedCDS(t *testing.T, zd *ZoneData) map[cdsTuple]struct{} {
+func servedCDS(t *testing.T, zd *ZoneData) map[CdsTuple]struct{} {
 	t.Helper()
-	got, err := currentCdsTuples(zd)
+	got, err := CurrentCdsTuples(zd)
 	if err != nil {
 		t.Fatalf("read the served CDS: %v", err)
 	}
@@ -260,7 +260,7 @@ func TestNotifySchemePublishesTheCdsBeforeTheNotify(t *testing.T) {
 	if published < 0 || notified < 0 || published > notified {
 		t.Fatalf("events = %v; the parent must be told to read a CDS only once it is published", events)
 	}
-	if want := cdsTuplesOf(cdsFor("example.", pubA)); !cdsTupleSetsEqual(servedCDS(t, r.zd), want) {
+	if want := cdsTuplesOf(cdsFor("example.", pubA)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
 		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
 	}
 }
@@ -354,7 +354,7 @@ func TestNotifySchemeNotifiesForACdsSomeoneElsePublished(t *testing.T) {
 					t.Errorf("the DS engine wrote to a CDS it does not own: %q", e)
 				}
 			}
-			if want := cdsTuplesOf(cdsFor("example.", pubB)); !cdsTupleSetsEqual(servedCDS(t, r.zd), want) {
+			if want := cdsTuplesOf(cdsFor("example.", pubB)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
 				t.Errorf("served CDS keyids %v, want the publisher's %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
 			}
 		})
@@ -405,7 +405,7 @@ func TestEnsureCDSUnderMultiDSLeavesTheRolloverAbleToCleanUp(t *testing.T) {
 			t.Fatalf("ensure: err=%v deferred=%q", res.err, res.deferred)
 		}
 		// The multi-DS target includes the pre-published created key.
-		if want := cdsTuplesOf(cdsFor("example.", pubA, pubB)); !cdsTupleSetsEqual(servedCDS(t, r.zd), want) {
+		if want := cdsTuplesOf(cdsFor("example.", pubA, pubB)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
 			t.Fatalf("served CDS keyids %v, want %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
 		}
 		row, err := LoadRolloverZoneRow(r.kdb, "example.")
@@ -417,7 +417,7 @@ func TestEnsureCDSUnderMultiDSLeavesTheRolloverAbleToCleanUp(t *testing.T) {
 			t.Fatalf("claim = [%v, %v], want [3, 4]", row.LastPublishedCdsIndexLow, row.LastPublishedCdsIndexHigh)
 		}
 
-		cleanupCdsAfterConfirm(ctx, r.zd, r.kdb)
+		CleanupCdsAfterConfirm(ctx, r.zd, r.kdb)
 		if got := servedCDS(t, r.zd); len(got) != 0 {
 			t.Errorf("the rollover's cleanup left the CDS in place (keyids %v)", tupleKeyids(got))
 		}
@@ -516,7 +516,7 @@ func TestRolloverCleanupKeepsItsClaimWhenItCannotCompare(t *testing.T) {
 		t.Fatalf("setPublishedCdsRange: %v", err)
 	}
 
-	cleanupCdsAfterConfirm(context.Background(), r.zd, r.kdb)
+	CleanupCdsAfterConfirm(context.Background(), r.zd, r.kdb)
 
 	row, err := LoadRolloverZoneRow(r.kdb, "example.")
 	if err != nil || row == nil {
@@ -556,7 +556,7 @@ func TestRolloverNotifyPushWaitsUntilTheCdsIsServed(t *testing.T) {
 	if published < 0 || notified < 0 || published > notified {
 		t.Fatalf("events = %v; NOTIFY(CDS) went out before the CDS was served", events)
 	}
-	if want := cdsTuplesOf(cdsFor("example.", pubA)); !cdsTupleSetsEqual(servedCDS(t, r.zd), want) {
+	if want := cdsTuplesOf(cdsFor("example.", pubA)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
 		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
 	}
 	row, err := LoadRolloverZoneRow(r.kdb, "example.")
@@ -611,7 +611,7 @@ func TestAPublishedCdsFollowsTheKeys(t *testing.T) {
 			r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 			want := cdsTuplesOf(cdsFor("example.", tc.want...))
-			if got := servedCDS(t, r.zd); !cdsTupleSetsEqual(got, want) {
+			if got := servedCDS(t, r.zd); !CdsTupleSetsEqual(got, want) {
 				t.Errorf("served CDS keyids %v, want %v", tupleKeyids(got), tupleKeyids(want))
 			}
 		})
@@ -629,7 +629,7 @@ func TestKeyChangesReachTheEngine(t *testing.T) {
 
 	want := cdsTuplesOf(cdsFor("example.", pubA))
 	deadline := time.Now().Add(2 * time.Second)
-	for !cdsTupleSetsEqual(servedCDS(t, r.zd), want) {
+	for !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
 		if time.Now().After(deadline) {
 			t.Fatalf("served CDS keyids %v two seconds after the key change, want %v",
 				tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))

@@ -306,7 +306,7 @@ func (kdb *KeyDB) generateKeypair(owner, creator, state string, rrtype uint16, a
 	const addSig0KeySql = `
 INSERT INTO Sig0KeyStore (zonename, state, keyid, algorithm, creator, privatekey, keyrr) VALUES (?, ?, ?, ?, ?, ?, ?)`
 
-	// When tx != nil (external), the caller must republishSigningKeysForZone
+	// When tx != nil (external), the caller must RepublishSigningKeysForZone
 	// after their Commit if the active set may have changed (R1). When tx == nil
 	// we own the commit and republish for DNSKEY inserts.
 	localtx := false
@@ -405,7 +405,7 @@ INSERT INTO Sig0KeyStore (zonename, state, keyid, algorithm, creator, privatekey
 		}
 		committed = true
 		if rrtype == dns.TypeDNSKEY {
-			if rerr := republishSigningKeysForZone(kdb, owner); rerr != nil {
+			if rerr := RepublishSigningKeysForZone(kdb, owner); rerr != nil {
 				return pkc, msg, fmt.Errorf("GenerateKeypair: republish signing keys: %w", rerr)
 			}
 		}

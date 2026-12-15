@@ -293,7 +293,7 @@ func (zd *ZoneData) updateZonemdLocked(serial, prevSerial uint32, sm *signingMat
 		})
 	}
 
-	if zd.signsHere() {
+	if zd.SignsHere() {
 		// Resolved here with zdLocked=true and passed into SignRRset, so
 		// SignRRset does not reach its own EnsureActiveDnssecKeys -- that path
 		// gets to PublishDnskeyRRs and re-locks zd.mu. Same deadlock class as

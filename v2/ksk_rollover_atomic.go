@@ -35,8 +35,8 @@ import (
 // trigger has already fired and there is a usable standby. Returns an error
 // (no state change) if no standby SEP key exists.
 func AtomicRollover(conf *Config, kdb *KeyDB, zone string) (oldKid, newKid uint16, err error) {
-	if zd, owned := zoneOwnedByName(zone); owned {
-		return 0, 0, ownedRefusal(zd, "rollover")
+	if zd, owned := ZoneOwnedByName(zone); owned {
+		return 0, 0, OwnedRefusal(zd, "rollover")
 	}
 	zone = dns.Fqdn(strings.TrimSpace(zone))
 	if zone == "" {
@@ -142,7 +142,7 @@ func AtomicRollover(conf *Config, kdb *KeyDB, zone string) (oldKid, newKid uint1
 	commit = true
 
 	// Post-commit signing-keys republish (UpdateDnssecKeyStateTx is external-tx; R1).
-	if rerr := republishSigningKeysForZone(kdb, zone); rerr != nil {
+	if rerr := RepublishSigningKeysForZone(kdb, zone); rerr != nil {
 		return 0, 0, fmt.Errorf("AtomicRollover: republish signing keys: %w", rerr)
 	}
 
@@ -150,7 +150,7 @@ func AtomicRollover(conf *Config, kdb *KeyDB, zone string) (oldKid, newKid uint1
 		"zone", zone, "old_keyid", oldKid, "new_keyid", newKid,
 		"phase", rolloverPhasePendingChildPublish)
 
-	triggerResign(conf, zone)
+	TriggerResign(conf, zone)
 	return oldKid, newKid, nil
 }
 

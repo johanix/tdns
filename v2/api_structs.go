@@ -140,7 +140,7 @@ type KeystoreResponse struct {
 	TsigCacheDelta *TsigCacheDelta `json:"-"`
 	// NeedsSigningKeysRepublish is set by DnssecKeyMgmt when the operation can
 	// change the zone's active signing-key set. External-tx callers (APIkeystore)
-	// must call republishSigningKeysForZone after their Commit (R1).
+	// must call RepublishSigningKeysForZone after their Commit (R1).
 	NeedsSigningKeysRepublish bool `json:"-"`
 	// GeneratedSig0Key is the keypair a sig0-mgmt "generate" made, for an
 	// in-process caller that goes on to use it. Never on the wire: it holds the
@@ -148,7 +148,7 @@ type KeystoreResponse struct {
 	GeneratedSig0Key *PrivateKeyCache `json:"-"`
 	// stagedStrip is a strip of the zone's RRSIGs that DnssecKeyMgmt staged
 	// under an external tx (clear, policy-cleanup). The caller finishes it
-	// after its Commit and its republishSigningKeysForZone, or after its
+	// after its Commit and its RepublishSigningKeysForZone, or after its
 	// Rollback (#985), on a failure too. Left unfinished on a zone it holds,
 	// the hold runs out at txHoldLimit and the strip is published then; a
 	// zone that could not be held has no hold to run out, and its next
@@ -189,17 +189,17 @@ type DnssecPolicyInfo struct {
 	StandbyKSKs *int `json:"standbyksks,omitempty"`
 }
 
-// foreverLifetimeSecs is the seconds value GenKeyLifetime assigns to the
+// ForeverLifetimeSecs is the seconds value GenKeyLifetime assigns to the
 // "forever" keyword (10000h). Rendered back as "forever" for display.
-const foreverLifetimeSecs = uint32(10000 * 3600)
+const ForeverLifetimeSecs = uint32(10000 * 3600)
 
-// lifetimeSchedulesRoll reports whether a key lifetime should ever trigger an
+// LifetimeSchedulesRoll reports whether a key lifetime should ever trigger an
 // automatic rollover.
 //
 // Two values mean it should not, and only one of them used to be tested for.
 // Zero is "unset" (GenKeyLifetime maps both "" and "none" to it) and every
 // rollover path already treats it as never-expires. The "forever" keyword maps
-// to foreverLifetimeSecs, which is a large FINITE number chosen so renderLifetime
+// to ForeverLifetimeSecs, which is a large FINITE number chosen so RenderLifetime
 // can print it back as "forever" -- and to the rollover paths that was simply a
 // lifetime of about 417 days.
 //
@@ -211,17 +211,17 @@ const foreverLifetimeSecs = uint32(10000 * 3600)
 //
 // Every roll decision goes through here so the two spellings of "never" cannot
 // drift apart again.
-func lifetimeSchedulesRoll(secs uint32) bool {
-	return secs != 0 && secs != foreverLifetimeSecs
+func LifetimeSchedulesRoll(secs uint32) bool {
+	return secs != 0 && secs != ForeverLifetimeSecs
 }
 
-// renderLifetime turns a KeyLifetime's seconds into the operator-facing string:
+// RenderLifetime turns a KeyLifetime's seconds into the operator-facing string:
 // "none" for 0, "forever" for the forever sentinel, else a duration.
-func renderLifetime(secs uint32) string {
+func RenderLifetime(secs uint32) string {
 	switch secs {
 	case 0:
 		return "none"
-	case foreverLifetimeSecs:
+	case ForeverLifetimeSecs:
 		return "forever"
 	default:
 		return (time.Duration(secs) * time.Second).String()
@@ -251,8 +251,8 @@ func DnssecPolicyToInfo(p DnssecPolicy) DnssecPolicyInfo {
 		KSKAlgorithm:   algName(p.KSKAlgorithm),
 		ZSKAlgorithm:   algName(p.ZSKAlgorithm),
 		Mode:           p.Mode,
-		KSKLifetime:    renderLifetime(p.KSK.Lifetime),
-		ZSKLifetime:    renderLifetime(p.ZSK.Lifetime),
+		KSKLifetime:    RenderLifetime(p.KSK.Lifetime),
+		ZSKLifetime:    RenderLifetime(p.ZSK.Lifetime),
 		RolloverMethod: p.Rollover.Method.String(),
 		StandbyZSKs:    p.StandbyZSKs,
 		StandbyKSKs:    p.StandbyKSKs,

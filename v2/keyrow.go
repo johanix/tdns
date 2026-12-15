@@ -411,7 +411,7 @@ func UpdateKeyRowFrom(kdb *KeyDB, zonename string, keyid uint16, state, expectOl
 		return fmt.Errorf("commit failed: %w", err)
 	}
 	committed = true
-	if rerr := republishSigningKeysForZone(kdb, zonename); rerr != nil {
+	if rerr := RepublishSigningKeysForZone(kdb, zonename); rerr != nil {
 		return fmt.Errorf("UpdateKeyRow: republish signing keys: %w", rerr)
 	}
 	return nil

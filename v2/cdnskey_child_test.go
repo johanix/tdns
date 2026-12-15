@@ -151,7 +151,7 @@ func TestEveryCdsWriterPublishesTheMatchingCdnskey(t *testing.T) {
 		// DNSKEY is published: its CDNSKEY comes from the keystore row.
 		assertDSSignals(t, r.zd, testKSK("example.", pubA), testKSK("example.", pubB))
 
-		cleanupCdsAfterConfirm(ctx, r.zd, r.kdb)
+		CleanupCdsAfterConfirm(ctx, r.zd, r.kdb)
 		if got := servedCDS(t, r.zd); len(got) != 0 {
 			t.Errorf("the cleanup left CDS keyids %v", tupleKeyids(got))
 		}
@@ -372,7 +372,7 @@ func TestACdsNamingAKeyWithNoRowIsPublishedAlone(t *testing.T) {
 
 	r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
-	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubA, pubB)); !cdsTupleSetsEqual(got, want) {
+	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubA, pubB)); !CdsTupleSetsEqual(got, want) {
 		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(got), tupleKeyids(want))
 	}
 	assertNoCdnskey(t, r.zd)

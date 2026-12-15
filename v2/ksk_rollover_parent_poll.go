@@ -169,13 +169,13 @@ func PollParentDSUntilMatch(ctx context.Context, childZone string, expected []dn
 		return false, fmt.Errorf("PollParentDSUntilMatch: empty expected DS set")
 	}
 	if initialWait <= 0 {
-		initialWait = defaultConfirmInitialWait
+		initialWait = DefaultConfirmInitialWait
 	}
 	if pollMax <= 0 {
-		pollMax = defaultConfirmPollMax
+		pollMax = DefaultConfirmPollMax
 	}
 	if confirmTimeout <= 0 {
-		confirmTimeout = defaultConfirmTimeout
+		confirmTimeout = DefaultConfirmTimeout
 	}
 	deadline := time.Now().Add(confirmTimeout)
 	nextSleep := initialWait

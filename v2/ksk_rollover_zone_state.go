@@ -47,7 +47,7 @@ type RolloverZoneRow struct {
 	// at least one wire-level NOERROR). LastPublishedCdsIndexLow/High
 	// are engine-functional: a non-NULL pair asserts ownership of the
 	// current child-apex CDS RRset for compare-on-cleanup matching.
-	// Cleared when cleanupCdsAfterConfirm queues the unpublish.
+	// Cleared when CleanupCdsAfterConfirm queues the unpublish.
 	LastAttemptScheme         sql.NullString
 	LastPublishedCdsIndexLow  sql.NullInt64
 	LastPublishedCdsIndexHigh sql.NullInt64
@@ -727,8 +727,8 @@ func LoadLastRolloverError(kdb *KeyDB, zone string, keyid uint16) (string, error
 // ClearLastRolloverError zeroes last_rollover_error for one key. Used by the
 // `rollover reset` CLI to unstick a hard-failed key after operator action.
 func ClearLastRolloverError(kdb *KeyDB, zone string, keyid uint16) error {
-	if zd, owned := zoneOwnedByName(zone); owned {
-		return ownedRefusal(zd, "reset")
+	if zd, owned := ZoneOwnedByName(zone); owned {
+		return OwnedRefusal(zd, "reset")
 	}
 	res, err := kdb.DB.Exec(`UPDATE RolloverKeyState SET last_rollover_error = NULL WHERE zone = ? AND keyid = ?`, zone, int(keyid))
 	if err != nil {
@@ -762,8 +762,8 @@ func ClearLastRolloverError(kdb *KeyDB, zone string, keyid uint16) error {
 // down). Function-level locking would deadlock with composite
 // handlers like asap that need the lock around compute+set.
 func UnstickRollover(kdb *KeyDB, zone string) error {
-	if zd, owned := zoneOwnedByName(zone); owned {
-		return ownedRefusal(zd, "unstick")
+	if zd, owned := ZoneOwnedByName(zone); owned {
+		return OwnedRefusal(zd, "unstick")
 	}
 	zone = strings.TrimSpace(zone)
 	if zone == "" {
@@ -782,8 +782,8 @@ func UnstickRollover(kdb *KeyDB, zone string) error {
 // that request's requested_at: it is the same request, and both columns are
 // cleared when the roll fires or is cancelled.
 func SetManualRolloverRequest(kdb *KeyDB, zone string, requestedAt, earliest time.Time) error {
-	if zd, owned := zoneOwnedByName(zone); owned {
-		return ownedRefusal(zd, "asap")
+	if zd, owned := ZoneOwnedByName(zone); owned {
+		return OwnedRefusal(zd, "asap")
 	}
 	if err := EnsureRolloverZoneRow(kdb, zone); err != nil {
 		return err
@@ -801,8 +801,8 @@ WHERE zone = ?`,
 // ClearManualRolloverRequest nulls both manual_rollover_* columns. Called by
 // `rollover cancel` and after a manual-ASAP rollover fires.
 func ClearManualRolloverRequest(kdb *KeyDB, zone string) error {
-	if zd, owned := zoneOwnedByName(zone); owned {
-		return ownedRefusal(zd, "cancel")
+	if zd, owned := ZoneOwnedByName(zone); owned {
+		return OwnedRefusal(zd, "cancel")
 	}
 	_, err := kdb.DB.Exec(`UPDATE RolloverZoneState
 SET manual_rollover_requested_at = NULL,
@@ -989,7 +989,7 @@ func setLastAttemptScheme(kdb *KeyDB, zone, scheme string) error {
 // RRset by recording the rollover-index range of the keys that backed
 // the engine's most recent CDS publish. Set after a successful NOTIFY
 // publish-and-sign transaction. The range is read at cleanup time by
-// cleanupCdsAfterConfirm to verify that the on-wire CDS still matches
+// CleanupCdsAfterConfirm to verify that the on-wire CDS still matches
 // what we wrote (compare-on-cleanup), so that a third-party CDS write
 // in the interim is not unpublished by us.
 func setPublishedCdsRange(kdb *KeyDB, zone string, low, high int) error {
@@ -1004,7 +1004,7 @@ WHERE zone = ?`, low, high, zone)
 }
 
 // clearPublishedCdsRange releases the engine's CDS-ownership marker.
-// Called after cleanupCdsAfterConfirm has unpublished the CDS RRset
+// Called after CleanupCdsAfterConfirm has unpublished the CDS RRset
 // (or has decided not to because the on-wire CDS no longer matches).
 // NULL means "we own no CDS at the apex" or "another caller owns
 // whatever CDS is currently published."

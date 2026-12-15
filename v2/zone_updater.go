@@ -834,7 +834,7 @@ func (zd *ZoneData) applyChildUpdate(ur UpdateRequest, kdb *KeyDB, after func())
 	// modified delegation RRsets (notably DS, which is authoritative parent
 	// data and MUST carry a fresh RRSIG).
 	var dak *DnssecKeys
-	if zd.signsHere() {
+	if zd.SignsHere() {
 		var err error
 		dak, err = kdb.GetDnssecKeys(zd.ZoneName, DnskeyStateActive)
 		if err != nil || dak == nil || len(dak.ZSKs) == 0 {
@@ -906,7 +906,7 @@ func (zd *ZoneData) applyChildUpdate(ur UpdateRequest, kdb *KeyDB, after func())
 // under a policy that serves nothing for longer than five minutes, and its
 // withdrawal went unseen by them for as long.
 func (zd *ZoneData) updateClamp(kdb *KeyDB, dak *DnssecKeys) (*ClampParams, error) {
-	if !zd.signsHere() || dak == nil || zd.DnssecPolicy == nil {
+	if !zd.SignsHere() || dak == nil || zd.DnssecPolicy == nil {
 		return nil, nil
 	}
 	clamp, err := ClampParamsForZone(kdb, zd.ZoneName, zd.DnssecPolicy, time.Now())
@@ -1185,7 +1185,7 @@ func (zd *ZoneData) applyZoneUpdate(ur UpdateRequest, kdb *KeyDB, after func()) 
 	// the (nil,nil) "no error, no keys" case. Otherwise SignRRset is later called
 	// under zd.mu with a nil dak, reaches PublishDnskeyRRs, and self-deadlocks
 	// re-locking zd.mu.
-	if zd.signsHere() && (err != nil || dak == nil || len(dak.KSKs) == 0) {
+	if zd.SignsHere() && (err != nil || dak == nil || len(dak.KSKs) == 0) {
 		lg.Debug("ApplyZoneUpdateToZoneData: GetDnssecKeys failed, attempting to ensure keys exist", "zone", zd.ZoneName)
 		// Try to ensure active keys exist (will generate if needed)
 		dak, err = zd.EnsureActiveDnssecKeys(kdb, false)
@@ -1449,7 +1449,7 @@ func (zd *ZoneData) stageZoneUpdateLocked(ur UpdateRequest, dak *DnssecKeys, cla
 			removed := rrset.RemoveRR(rrcopy, Globals.Verbose, Globals.Debug) // Cannot remove rr, because it is in the wrong class.
 			if len(rrset.RRs) == 0 {
 				zd.stageDeleteLocked(ownerName, rrtype)
-			} else if zd.signsHere() && zd.signableLocked(ownerName, rrtype) {
+			} else if zd.SignsHere() && zd.signableLocked(ownerName, rrtype) {
 				_, err := zd.SignRRset(&rrset, ownerName, dak, true, clamp)
 				if err != nil {
 					lg.Error("ApplyZoneUpdateToZoneData: signing failed after RR removal", "rrtype", rrtypestr, "owner", ownerName, "error", err)
@@ -1555,7 +1555,7 @@ func (zd *ZoneData) stageZoneUpdateLocked(ur UpdateRequest, dak *DnssecKeys, cla
 			// rrset.RRSIGs = []dns.RR{} // XXX: The RRset changed, so any old RRSIGs are now invalid.
 			// An unsigned zone has nothing to sign with: asking SignRRset
 			// only logged an ERROR for every update to it.
-			if zd.signsHere() && zd.signableLocked(ownerName, rrtype) {
+			if zd.SignsHere() && zd.signableLocked(ownerName, rrtype) {
 				_, err := zd.SignRRset(&rrset, ownerName, dak, true, clamp)
 				if err != nil {
 					lg.Error("ApplyZoneUpdateToZoneData: signing failed after RR add", "rrtype", rrtypestr, "owner", ownerName, "error", err)
@@ -1856,7 +1856,7 @@ func (zd *ZoneData) reconcileDelegationChangesLocked(nsBefore map[string]bool, d
 				}
 				// Ours now. Sign only what is actually unsigned: everything
 				// else under the cut was already correct before it moved.
-				if !zd.signsHere() || dak == nil || len(rrset.RRs) == 0 || len(rrset.RRSIGs) > 0 {
+				if !zd.SignsHere() || dak == nil || len(rrset.RRs) == 0 || len(rrset.RRSIGs) > 0 {
 					continue
 				}
 				rrset.RRtype = rrt

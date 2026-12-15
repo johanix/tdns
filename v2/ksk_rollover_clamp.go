@@ -170,11 +170,11 @@ func storeLastK(zone string, k int) {
 	clampLastK.Store(zone, k)
 }
 
-// kStepScheduler is invoked from RolloverAutomatedTick on every clamping
+// KStepScheduler is invoked from RolloverAutomatedTick on every clamping
 // zone. It detects K-step boundaries (current K decreased since last
 // observed) and bumps the SOA serial to trigger AXFR. Returns true if a
 // SOA bump was performed.
-func kStepScheduler(zd *ZoneData, kdb *KeyDB, pol *DnssecPolicy, now time.Time) bool {
+func KStepScheduler(zd *ZoneData, kdb *KeyDB, pol *DnssecPolicy, now time.Time) bool {
 	if zd == nil || pol == nil || !pol.Clamping.Enabled {
 		return false
 	}

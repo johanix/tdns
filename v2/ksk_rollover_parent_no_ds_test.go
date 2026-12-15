@@ -38,7 +38,7 @@ func newNoDSRig(t *testing.T, numDS int) *ndRig {
 	base := ktSequencePolicy(RolloverMethodMultiDS)
 	base.Name = "base"
 	base.Rollover.NumDS = numDS
-	base.KSK.Lifetime = foreverLifetimeSecs
+	base.KSK.Lifetime = ForeverLifetimeSecs
 	// A clamping margin well below the TTLs, so the drain of an insecure
 	// roll is visibly the propagation-plus-TTL one.
 	base.Clamping.Margin = time.Minute
@@ -720,7 +720,7 @@ func TestSpawnReleasesTheFirstDSPublicationCDSFirst(t *testing.T) {
 	if err := setPublishedCdsRange(r.kdb, ktAlgZone, idx, idx); err != nil {
 		t.Fatalf("setPublishedCdsRange: %v", err)
 	}
-	cleanupCdsAfterConfirm(context.Background(), r.zd, r.kdb)
+	CleanupCdsAfterConfirm(context.Background(), r.zd, r.kdb)
 	if got := servedCDS(t, r.zd); len(got) != 1 {
 		t.Fatalf("released after the spawn, the CDS was withdrawn after all (keyids %v); the ordering comment is stale", tupleKeyids(got))
 	}

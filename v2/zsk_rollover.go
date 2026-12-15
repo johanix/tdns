@@ -34,7 +34,7 @@ func zskRollDue(now time.Time, activeAt *time.Time, lifetimeSec uint32, manualEa
 			lgSigner.Warn("zsk rollover: invalid manual_rollover_earliest", "value", manualEarliest, "err", err)
 		}
 	}
-	if !lifetimeSchedulesRoll(lifetimeSec) || activeAt == nil {
+	if !LifetimeSchedulesRoll(lifetimeSec) || activeAt == nil {
 		return false, false
 	}
 	lifetime := time.Duration(lifetimeSec) * time.Second
@@ -154,8 +154,8 @@ func EnsureZskRolloverRow(kdb *KeyDB, zone string) error {
 // request is pending keeps that request's requested_at: the request is the
 // same one, and it is cleared when the roll commits.
 func SetZskManualRolloverRequest(kdb *KeyDB, zone string, requestedAt, earliest time.Time) error {
-	if zd, owned := zoneOwnedByName(zone); owned {
-		return ownedRefusal(zd, "asap")
+	if zd, owned := ZoneOwnedByName(zone); owned {
+		return OwnedRefusal(zd, "asap")
 	}
 	if err := EnsureZskRolloverRow(kdb, zone); err != nil {
 		return err
@@ -173,8 +173,8 @@ WHERE zone = ?`,
 // ClearZskManualRolloverRequest nulls the manual-request columns. Called by
 // `cancel --zsk` and after a manual ZSK roll commits.
 func ClearZskManualRolloverRequest(kdb *KeyDB, zone string) error {
-	if zd, owned := zoneOwnedByName(zone); owned {
-		return ownedRefusal(zd, "cancel")
+	if zd, owned := ZoneOwnedByName(zone); owned {
+		return OwnedRefusal(zd, "cancel")
 	}
 	_, err := kdb.DB.Exec(`UPDATE ZskRolloverState
 SET manual_rollover_requested_at = NULL,
@@ -467,11 +467,11 @@ func ComputeZskRolloverWhen(kdb *KeyDB, zone string, pol *DnssecPolicy, now time
 	// reported a date that would never arrive -- an operator watching
 	// NextScheduled would wait for a rollover nothing was ever going to
 	// perform.
-	if lifetimeSchedulesRoll(pol.ZSK.Lifetime) && activeZSK.ActiveAt != nil {
+	if LifetimeSchedulesRoll(pol.ZSK.Lifetime) && activeZSK.ActiveAt != nil {
 		out.NextScheduled = activeZSK.ActiveAt.Add(time.Duration(pol.ZSK.Lifetime) * time.Second).UTC().Format(time.RFC3339)
 	} else if pol.ZSK.Lifetime == 0 {
 		out.Note = "ZSK.Lifetime is 0 (no scheduled ZSK rollover); roll manually with \"asap --zsk\""
-	} else if pol.ZSK.Lifetime == foreverLifetimeSecs {
+	} else if pol.ZSK.Lifetime == ForeverLifetimeSecs {
 		out.Note = "ZSK.Lifetime is forever (no scheduled ZSK rollover); roll manually with \"asap --zsk\""
 	}
 
@@ -519,7 +519,7 @@ func rolloverZsksForAllZones(ctx context.Context, conf *Config, kdb *KeyDB, prop
 		if ctx.Err() != nil {
 			return
 		}
-		if !zd.signsHere() {
+		if !zd.SignsHere() {
 			continue
 		}
 		if zd.Option(OptMultiProvider) {
@@ -645,7 +645,7 @@ func rolloverZskForZone(ctx context.Context, conf *Config, kdb *KeyDB, zd *ZoneD
 		// The lifetime and the elapsed time say WHY the roll is due, which is
 		// the question anyone reading this line asks next.
 		args := []any{"zone", zone, "active_keyid", activeZSK.KeyTag, "manual", isManual,
-			"zsk_lifetime", renderLifetime(pol.ZSK.Lifetime)}
+			"zsk_lifetime", RenderLifetime(pol.ZSK.Lifetime)}
 		if activeZSK.ActiveAt != nil {
 			args = append(args, "active_for", now.Sub(*activeZSK.ActiveAt).Truncate(time.Second).String())
 		}
@@ -669,6 +669,6 @@ func rolloverZskForZone(ctx context.Context, conf *Config, kdb *KeyDB, zd *ZoneD
 		}
 	}
 	lgSigner.Info("zsk rollover: completed", "zone", zone, "old_active", oldActive, "new_active", newActive, "manual", isManual)
-	triggerResign(conf, zd.ZoneName)
+	TriggerResign(conf, zd.ZoneName)
 	return nil
 }

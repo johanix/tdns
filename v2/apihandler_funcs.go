@@ -112,7 +112,7 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 						// localtx republish path never runs. Republish here after
 						// Commit, before triggerResign, so SignZone sees the new set.
 						if dnssecRepublishZone != "" {
-							if rerr := republishSigningKeysForZone(kdb, dnssecRepublishZone); rerr != nil {
+							if rerr := RepublishSigningKeysForZone(kdb, dnssecRepublishZone); rerr != nil {
 								lgApi.Error("APIkeystore: post-commit signing-keys republish failed",
 									"zone", dnssecRepublishZone, "err", rerr)
 							}
@@ -140,7 +140,7 @@ func (kdb *KeyDB) APIkeystore(conf *Config) func(w http.ResponseWriter, r *http.
 						// keeps the failure visible until the operator acts.
 						var republishFailed []string
 						for _, z := range dnssecBulkRepublishZones {
-							if rerr := republishSigningKeysForZone(kdb, z); rerr != nil {
+							if rerr := RepublishSigningKeysForZone(kdb, z); rerr != nil {
 								lgApi.Error("APIkeystore: post-commit signing-keys republish failed after bulk import",
 									"zone", z, "err", rerr,
 									"consequence", "NOT re-signing this zone; it keeps serving the pre-import key set")

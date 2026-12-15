@@ -139,7 +139,7 @@ func isDatabaseLocked(err error) bool {
 // on other connections of the same pool: transactions that read and then
 // write, begun on KeyDB.DB directly as a multi-provider owner does; plain
 // statement writes; and the keystore read that follows every key-row commit
-// (servedDnskeyRRs, via republishSigningKeysForZone).
+// (servedDnskeyRRs, via RepublishSigningKeysForZone).
 func TestKeystoreConcurrentKeyRowWritesAreNotLocked(t *testing.T) {
 	kdb := openKeystoreLikeDaemon(t, filepath.Join(t.TempDir(), "keys.db"))
 

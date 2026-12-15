@@ -124,8 +124,8 @@ func kskAlgRollNeeded(kdb *KeyDB, zone string, pol *DnssecPolicy) (fromAlg, toAl
 // Post-commit: republish the signing-keys snapshot and trigger the
 // re-sign that puts RRSIG(B) on the wire.
 func SpawnKskAlgRollover(conf *Config, kdb *KeyDB, zone string, fromAlg, toAlg uint8) (newKid uint16, err error) {
-	if zd, owned := zoneOwnedByName(zone); owned {
-		return 0, ownedRefusal(zd, "alg-rollover")
+	if zd, owned := ZoneOwnedByName(zone); owned {
+		return 0, OwnedRefusal(zd, "alg-rollover")
 	}
 	zone = dns.Fqdn(strings.TrimSpace(zone))
 	if zone == "." || zone == "" {
@@ -246,7 +246,7 @@ func SpawnKskAlgRollover(conf *Config, kdb *KeyDB, zone string, fromAlg, toAlg u
 	// The old head stays active and signs through the drain, but the parent
 	// must not hold its DS from here on (plan A4): with the roll recorded,
 	// its ds resolves to 0.
-	if err := refreshKeyRowFlagsTx(tx, zone, oldKid); err != nil {
+	if err := RefreshKeyRowFlagsTx(tx, zone, oldKid); err != nil {
 		return 0, fmt.Errorf("clear the old head's ds: %w", err)
 	}
 
@@ -257,7 +257,7 @@ func SpawnKskAlgRollover(conf *Config, kdb *KeyDB, zone string, fromAlg, toAlg u
 
 	// GenerateKeypair and UpdateDnssecKeyStateTx ran on an external TX; the
 	// signing-keys snapshot is republished here, after the commit (R1).
-	if rerr := republishSigningKeysForZone(kdb, zone); rerr != nil {
+	if rerr := RepublishSigningKeysForZone(kdb, zone); rerr != nil {
 		return newKid, fmt.Errorf("SpawnKskAlgRollover: republish signing keys: %w", rerr)
 	}
 
@@ -268,7 +268,7 @@ func SpawnKskAlgRollover(conf *Config, kdb *KeyDB, zone string, fromAlg, toAlg u
 		"frozen", frozen, "phase", rolloverPhasePendingChildPublish,
 		"parent_insecure", insecure, "ended_first_ds_publication", firstDS)
 
-	triggerResign(conf, zone)
+	TriggerResign(conf, zone)
 	return newKid, nil
 }
 
@@ -337,8 +337,8 @@ ORDER BY keyid ASC`, zone)
 //
 // Returns a one-line description of what was done for the operator.
 func AbortKskAlgRollover(ctx context.Context, conf *Config, kdb *KeyDB, zone string) (string, error) {
-	if zd, owned := zoneOwnedByName(zone); owned {
-		return "", ownedRefusal(zd, "cancel")
+	if zd, owned := ZoneOwnedByName(zone); owned {
+		return "", OwnedRefusal(zd, "cancel")
 	}
 	zone = dns.Fqdn(strings.TrimSpace(zone))
 	row, err := LoadRolloverZoneRow(kdb, zone)
@@ -398,7 +398,7 @@ func AbortKskAlgRollover(ctx context.Context, conf *Config, kdb *KeyDB, zone str
 		return "", fmt.Errorf("clear algorithm-roll state: %w", err)
 	}
 	// The old head is a plain active key again, with its DS.
-	if err := refreshKeyRowFlagsTx(tx, zone, algRoll.OldHeadKeyID); err != nil {
+	if err := RefreshKeyRowFlagsTx(tx, zone, algRoll.OldHeadKeyID); err != nil {
 		return "", fmt.Errorf("restore the old head's ds: %w", err)
 	}
 	if err := clearObserveScheduleTx(tx, zone); err != nil {
@@ -415,13 +415,13 @@ func AbortKskAlgRollover(ctx context.Context, conf *Config, kdb *KeyDB, zone str
 	}
 	commit = true
 
-	if rerr := republishSigningKeysForZone(kdb, zone); rerr != nil {
+	if rerr := RepublishSigningKeysForZone(kdb, zone); rerr != nil {
 		return "", fmt.Errorf("republish signing keys: %w", rerr)
 	}
 	lgRollover.Warn("rollover: KSK algorithm rollover ABORTED before DS confirmation",
 		"zone", zone, "from", dns.AlgorithmToString[algRoll.FromAlg], "to", dns.AlgorithmToString[algRoll.ToAlg],
 		"removed_new_head", algRoll.NewHeadKeyID, "kept_old_head", algRoll.OldHeadKeyID)
-	triggerResign(conf, zone)
+	TriggerResign(conf, zone)
 
 	detail := fmt.Sprintf("aborted the %s -> %s KSK algorithm rollover: removed the %s KSK %d, kept the %s KSK %d active; the zone is idle again",
 		dns.AlgorithmToString[algRoll.FromAlg], dns.AlgorithmToString[algRoll.ToAlg],

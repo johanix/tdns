@@ -54,7 +54,7 @@ func (zd *ZoneData) addWildcardProof(m *dns.Msg, snap *zoneSnapshot, apex *Owner
 		case len(nsec.RRSIGs) == 0:
 			gap = fmt.Sprintf("the NSEC at %s has no RRSIG", nsec.RRs[0].Header().Name)
 		}
-		if gap != "" && zd.signsHere() {
+		if gap != "" && zd.SignsHere() {
 			lgHandler.Error("the zone's own NSEC chain cannot prove a wildcard answer; serving SERVFAIL",
 				"zone", zd.ZoneName, "qname", qname, "reason", gap)
 			return errDenialUnproven

@@ -94,7 +94,7 @@ func waitForCDS(t *testing.T, zd *ZoneData, keys ...*dns.DNSKEY) {
 	t.Helper()
 	want := cdsTuplesOf(cdsOfKeys(zd.ZoneName, keys...))
 	deadline := time.Now().Add(2 * time.Second)
-	for !cdsTupleSetsEqual(servedCDS(t, zd), want) {
+	for !CdsTupleSetsEqual(servedCDS(t, zd), want) {
 		if time.Now().After(deadline) {
 			t.Fatalf("served CDS keyids %v after two seconds, want %v",
 				tupleKeyids(servedCDS(t, zd)), keyTags(keys...))
@@ -106,7 +106,7 @@ func waitForCDS(t *testing.T, zd *ZoneData, keys ...*dns.DNSKEY) {
 func assertServedCDS(t *testing.T, zd *ZoneData, keys ...*dns.DNSKEY) {
 	t.Helper()
 	want := cdsTuplesOf(cdsOfKeys(zd.ZoneName, keys...))
-	if got := servedCDS(t, zd); !cdsTupleSetsEqual(got, want) {
+	if got := servedCDS(t, zd); !CdsTupleSetsEqual(got, want) {
 		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(got), keyTags(keys...))
 	}
 }

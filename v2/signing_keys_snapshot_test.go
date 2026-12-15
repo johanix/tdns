@@ -333,7 +333,7 @@ func TestSigningKeysFreshnessDnssecKeyMgmtExternalTx(t *testing.T) {
 	}
 
 	// Production fix path (APIkeystore post-commit).
-	if err := republishSigningKeysForZone(kdb, algZone); err != nil {
+	if err := RepublishSigningKeysForZone(kdb, algZone); err != nil {
 		t.Fatalf("republishSigningKeysForZone: %v", err)
 	}
 	assertSnapMatchesDB(t, kdb, zd)

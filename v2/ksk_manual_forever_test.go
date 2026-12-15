@@ -97,7 +97,7 @@ func TestAManualRolloverOnAForeverZoneGetsItsSuccessorPublished(t *testing.T) {
 		name     string
 		lifetime uint32
 	}{
-		{"forever", foreverLifetimeSecs},
+		{"forever", ForeverLifetimeSecs},
 		{"unset", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,7 +122,7 @@ func TestAManualRolloverOnAForeverZoneGetsItsSuccessorPublished(t *testing.T) {
 // zone until they are needed. With no schedule and no request, nothing needs
 // one.
 func TestWithNoRequestAForeverZoneKeepsItsSuccessorOutOfTheZone(t *testing.T) {
-	zd, kdb, tag, deps := manualForeverZone(t, foreverLifetimeSecs)
+	zd, kdb, tag, deps := manualForeverZone(t, ForeverLifetimeSecs)
 
 	transitionDsPublishedToPublishedForZone(deps, dsPublishedKSKs(t, kdb, zd.ZoneName))
 
@@ -135,7 +135,7 @@ func TestWithNoRequestAForeverZoneKeepsItsSuccessorOutOfTheZone(t *testing.T) {
 // A request for a roll well in the future publishes nothing yet: the E12
 // margin applies to the manual T_roll exactly as to a scheduled one.
 func TestAManualRolloverScheduledLaterWaitsForItsPublishTime(t *testing.T) {
-	zd, kdb, tag, deps := manualForeverZone(t, foreverLifetimeSecs)
+	zd, kdb, tag, deps := manualForeverZone(t, ForeverLifetimeSecs)
 	later := time.Now().Add(30 * 24 * time.Hour)
 	if err := SetManualRolloverRequest(kdb, zd.ZoneName, time.Now(), later); err != nil {
 		t.Fatalf("SetManualRolloverRequest: %v", err)

@@ -213,7 +213,7 @@ func populateKskAlgRollWarnings(out *RolloverStatus, kdb *KeyDB, zone string, po
 	if waitingOnParent && !algRoll.StartedAt.IsZero() {
 		timeout := pol.Rollover.ConfirmTimeout
 		if timeout <= 0 {
-			timeout = defaultConfirmTimeout
+			timeout = DefaultConfirmTimeout
 		}
 		if elapsed := now.Sub(algRoll.StartedAt); elapsed > 2*timeout {
 			out.Warnings = append(out.Warnings,
@@ -257,7 +257,7 @@ func populateRolloverPolicyErrors(out *RolloverStatus, zone string) {
 }
 
 func isRolloverGatingError(t ErrorType) bool {
-	for _, g := range rolloverGatingErrors {
+	for _, g := range RolloverGatingErrors {
 		if t == g {
 			return true
 		}
@@ -267,9 +267,9 @@ func isRolloverGatingError(t ErrorType) bool {
 
 // isAutoRolloverImpactingError reports whether an error of this type
 // gates the automated rollover engine (and refuses asap). Subset of
-// rolloverGatingErrors that excludes RolloverPolicyWarning.
+// RolloverGatingErrors that excludes RolloverPolicyWarning.
 func isAutoRolloverImpactingError(t ErrorType) bool {
-	for _, g := range autoRolloverImpactingErrors {
+	for _, g := range AutoRolloverImpactingErrors {
 		if t == g {
 			return true
 		}

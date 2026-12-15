@@ -74,7 +74,7 @@ func kskIndexPushNeeded(row *RolloverZoneRow, low, high int, indexOK bool, haveD
 // builds deps for each, and calls this. deps.PropagationDelay is the
 // kasp.propagation-delay used by pending-child-publish.
 func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
-	if zoneOwned(deps.Zone) {
+	if ZoneOwned(deps.Zone) {
 		return nil // the owner runs the rollovers of this zone
 	}
 	zd := deps.Zone
@@ -151,7 +151,7 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 	// 4D K-step TTL clamp: detect step boundaries and bump SOA serial so
 	// secondaries pull AXFR with the new clamp ceiling. No-op for zones
 	// with clamping.enabled: false.
-	kStepScheduler(zd, kdb, pol, now)
+	KStepScheduler(zd, kdb, pol, now)
 
 	row, err := LoadRolloverZoneRow(kdb, zone)
 	if err != nil {
@@ -215,7 +215,7 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 			// serve only the new DS, and a NOTIFY push replaces the CDS
 			// RRset whole.
 			if row.LastPublishedCdsIndexLow.Valid && row.LastPublishedCdsIndexHigh.Valid {
-				if err := releaseRolloverCDSClaim(ctx, zd, kdb); err != nil {
+				if err := ReleaseRolloverCDSClaim(ctx, zd, kdb); err != nil {
 					if firstDS {
 						lgSigner.Warn("rollover: not starting the KSK algorithm rollover yet; the first DS publication's CDS could not be withdrawn, will retry next tick",
 							"zone", zone, "err", err)
@@ -437,7 +437,7 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 		// from now, then exponential backoff starting at confirm-initial-wait.
 		initial := pol.Rollover.ConfirmInitialWait
 		if initial <= 0 {
-			initial = defaultConfirmInitialWait
+			initial = DefaultConfirmInitialWait
 		}
 		nextPoll := now.Add(initial)
 		if err := setObserveSchedule(kdb, zone, now, nextPoll, int(initial.Seconds())); err != nil {
@@ -471,11 +471,11 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 		// past confirm-timeout.
 		timeout := pol.Rollover.ConfirmTimeout
 		if timeout <= 0 {
-			timeout = defaultConfirmTimeout
+			timeout = DefaultConfirmTimeout
 		}
 		pollMax := pol.Rollover.ConfirmPollMax
 		if pollMax <= 0 {
-			pollMax = defaultConfirmPollMax
+			pollMax = DefaultConfirmPollMax
 		}
 		if t, ok := parseOptionalTime(row.ObserveStartedAt); ok {
 			if now.Sub(t) >= timeout {
@@ -563,9 +563,9 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 		// Trigger 1 — confirmed observation: if NOTIFY-pushed CDS is
 		// still on the wire (last_published_cds_index_low/high
 		// non-NULL), unpublish it now per RFC 7344 §4.1. Best-effort.
-		cleanupCdsAfterConfirm(ctx, zd, kdb)
+		CleanupCdsAfterConfirm(ctx, zd, kdb)
 		if advanced > 0 {
-			triggerResign(conf, zone)
+			TriggerResign(conf, zone)
 		}
 		lgSigner.Info("rollover: parent DS observed, advanced created keys", "zone", zone, "advanced", advanced)
 	case rolloverPhasePushSoftfail:
@@ -594,7 +594,7 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 		}
 		pollMax := pol.Rollover.ConfirmPollMax
 		if pollMax <= 0 {
-			pollMax = derivedPollMax(pol.Rollover.DsPublishDelay)
+			pollMax = DerivedPollMax(pol.Rollover.DsPublishDelay)
 		}
 		// (a) Observe-poll, if scheduled.
 		pollDue := true
@@ -650,9 +650,9 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 				_ = clearLastSoftfail(kdb, zone)
 				_ = clearNextPushAt(kdb, zone)
 				// Trigger 1 — confirmed observation, softfail-recovery path.
-				cleanupCdsAfterConfirm(ctx, zd, kdb)
+				CleanupCdsAfterConfirm(ctx, zd, kdb)
 				if advanced > 0 {
-					triggerResign(conf, zone)
+					TriggerResign(conf, zone)
 				}
 				lgSigner.Info("rollover: parent recovered during softfail polling, advancing keys", "zone", zone, "advanced", advanced)
 				return nil
@@ -669,7 +669,7 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 		}
 		softfailDelay := pol.Rollover.SoftfailDelay
 		if softfailDelay <= 0 {
-			softfailDelay = derivedSoftfailDelay(pol.Rollover.DsPublishDelay)
+			softfailDelay = DerivedSoftfailDelay(pol.Rollover.DsPublishDelay)
 		}
 		nextPush := now.Add(softfailDelay).Add(jitterUpTo(5 * time.Minute))
 		if imr == nil {
@@ -718,7 +718,7 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 		// most recent softfail context.
 		initial := pol.Rollover.ConfirmInitialWait
 		if initial <= 0 {
-			initial = defaultConfirmInitialWait
+			initial = DefaultConfirmInitialWait
 		}
 		nextPoll := now.Add(initial)
 		_ = setObserveSchedule(kdb, zone, now, nextPoll, int(initial.Seconds()))
@@ -796,7 +796,7 @@ func RolloverAutomatedTick(ctx context.Context, deps RolloverEngineDeps) error {
 			advanced++
 		}
 		if advanced > 0 {
-			triggerResign(conf, zone)
+			TriggerResign(conf, zone)
 		}
 		if stillWaiting == 0 {
 			if err := completeRolloverWithdraw(conf, kdb, zone); err != nil {
@@ -1276,7 +1276,7 @@ func withdrawKskAlgRoll(ctx context.Context, deps RolloverEngineDeps, zone strin
 	}
 
 	if advanced > 0 {
-		triggerResign(conf, zone)
+		TriggerResign(conf, zone)
 	}
 	if stillWaiting == 0 {
 		return completeKskAlgRollWithdraw(conf, kdb, zone, algRoll)
@@ -1433,7 +1433,7 @@ func completeKskAlgRollWithdraw(conf *Config, kdb *KeyDB, zone string, algRoll *
 	lgRollover.Info("rollover: KSK algorithm rollover complete; the parent already serves only the new-algorithm DS",
 		"zone", zone, "from", dns.AlgorithmToString[algRoll.FromAlg], "to", dns.AlgorithmToString[algRoll.ToAlg],
 		"new_head", algRoll.NewHeadKeyID)
-	triggerResign(conf, zone)
+	TriggerResign(conf, zone)
 	return nil
 }
 
@@ -1458,7 +1458,7 @@ func completeKskAlgRollWithdraw(conf *Config, kdb *KeyDB, zone string, algRoll *
 // is lost; just slower recovery.
 func scheduleFastObservePoll(ctx context.Context, deps RolloverEngineDeps, initial time.Duration) {
 	if initial <= 0 {
-		initial = defaultConfirmInitialWait
+		initial = DefaultConfirmInitialWait
 	}
 	if deps.Zone == nil {
 		return
@@ -1526,10 +1526,10 @@ func waitingForParentDelay(pol *DnssecPolicy) time.Duration {
 	if pol != nil {
 		softfailDelay = pol.Rollover.SoftfailDelay
 		if softfailDelay <= 0 {
-			softfailDelay = derivedSoftfailDelay(pol.Rollover.DsPublishDelay)
+			softfailDelay = DerivedSoftfailDelay(pol.Rollover.DsPublishDelay)
 		}
 	} else {
-		softfailDelay = defaultSoftfailDelayMinimum
+		softfailDelay = DefaultSoftfailDelayMinimum
 	}
 	if softfailDelay > waitingForParentBackoffCap {
 		softfailDelay = waitingForParentBackoffCap
@@ -1579,7 +1579,7 @@ func handleAttemptFailed(kdb *KeyDB, zone string, pol *DnssecPolicy, category, d
 		lgSigner.Warn("rollover: increment hardfail_count failed", "zone", zone, "err", err)
 		return
 	}
-	maxAttempts := defaultMaxAttemptsBeforeBackoff
+	maxAttempts := DefaultMaxAttemptsBeforeBackoff
 	var softfailDelay time.Duration
 	if pol != nil {
 		if pol.Rollover.MaxAttemptsBeforeBackoff > 0 {
@@ -1587,10 +1587,10 @@ func handleAttemptFailed(kdb *KeyDB, zone string, pol *DnssecPolicy, category, d
 		}
 		softfailDelay = pol.Rollover.SoftfailDelay
 		if softfailDelay <= 0 {
-			softfailDelay = derivedSoftfailDelay(pol.Rollover.DsPublishDelay)
+			softfailDelay = DerivedSoftfailDelay(pol.Rollover.DsPublishDelay)
 		}
 	} else {
-		softfailDelay = defaultSoftfailDelayMinimum
+		softfailDelay = DefaultSoftfailDelayMinimum
 	}
 	if n >= maxAttempts {
 		nextPush := now.Add(softfailDelay).Add(jitterUpTo(5 * time.Minute))
@@ -1742,7 +1742,7 @@ func TransitionRolloverKskDsPublishedToPublished(ctx context.Context, conf *Conf
 			return
 		}
 		zd, ok := Zones.Get(zoneName)
-		if !ok || zd.DnssecPolicy == nil || zd.DnssecPolicy.Rollover.Method != RolloverMethodMultiDS || zoneOwned(zd) {
+		if !ok || zd.DnssecPolicy == nil || zd.DnssecPolicy.Rollover.Method != RolloverMethodMultiDS || ZoneOwned(zd) {
 			continue
 		}
 		pol := zd.DnssecPolicy
@@ -1791,7 +1791,7 @@ func transitionDsPublishedToPublishedForZone(deps RolloverEngineDeps, dsPubs []*
 	// No scheduled lifetime (unset, or forever) means no T_roll to publish
 	// towards, so the scheduled rule below cannot run. See
 	// transitionDsPublishedForManualRollover for what replaces it.
-	if !lifetimeSchedulesRoll(pol.KSK.Lifetime) {
+	if !LifetimeSchedulesRoll(pol.KSK.Lifetime) {
 		sortDsPublishedByPromotionOrder(kdb, zoneName, dsPubs)
 		transitionDsPublishedForManualRollover(deps, dsPubs, dnskeyTTL)
 		return
@@ -1919,7 +1919,7 @@ func transitionDsPublishedToPublishedForZone(deps RolloverEngineDeps, dsPubs []*
 		// One resign covers the whole batch — multiple per-key
 		// triggerResign calls would just enqueue duplicate sign
 		// jobs for the same zone state change.
-		triggerResign(deps.Conf, zoneName)
+		TriggerResign(deps.Conf, zoneName)
 	}
 }
 
@@ -1971,7 +1971,7 @@ func TransitionRolloverKskPublishedToStandby(ctx context.Context, conf *Config, 
 			return
 		}
 		zd, ok := Zones.Get(zoneName)
-		if !ok || zd.DnssecPolicy == nil || zd.DnssecPolicy.Rollover.Method != RolloverMethodMultiDS || zoneOwned(zd) {
+		if !ok || zd.DnssecPolicy == nil || zd.DnssecPolicy.Rollover.Method != RolloverMethodMultiDS || ZoneOwned(zd) {
 			continue
 		}
 		pol := zd.DnssecPolicy
@@ -2064,7 +2064,7 @@ func transitionPublishedToStandbyForZone(deps RolloverEngineDeps, pubs []*Dnssec
 		promoted = true
 	}
 	if promoted {
-		triggerResign(deps.Conf, zoneName)
+		TriggerResign(deps.Conf, zoneName)
 	}
 }
 
@@ -2154,7 +2154,7 @@ func effectiveServedDnskeyTTL(kdb *KeyDB, zone string, pol *DnssecPolicy) (time.
 
 // PromoteStandbyKskIfNoActive activates one standby KSK when the zone has none (bootstrap).
 func PromoteStandbyKskIfNoActive(conf *Config, kdb *KeyDB, zone string) {
-	if _, owned := zoneOwnedByName(zone); owned {
+	if _, owned := ZoneOwnedByName(zone); owned {
 		return
 	}
 	zone = dns.Fqdn(zone)
@@ -2210,14 +2210,14 @@ func PromoteStandbyKskIfNoActive(conf *Config, kdb *KeyDB, zone string) {
 		}
 	}
 	lgSigner.Info("rollover: promoted standby KSK to active (no active KSK)", "zone", zone, "keyid", best.KeyTag)
-	triggerResign(conf, zone)
+	TriggerResign(conf, zone)
 }
 
 func rolloverAutomatedForAllZones(ctx context.Context, conf *Config, kdb *KeyDB, propagationDelay time.Duration, now time.Time) {
 	imr := conf.Internal.ImrEngine
 	nowFn := func() time.Time { return now }
 	for _, zd := range Zones.Items() {
-		if !zd.signsHere() {
+		if !zd.SignsHere() {
 			continue
 		}
 		if zd.Option(OptMultiProvider) {
@@ -2301,7 +2301,7 @@ func rolloverDue(kdb *KeyDB, zone string, pol *DnssecPolicy, row *RolloverZoneRo
 	}
 
 	// Scheduled. An unset lifetime, and "forever", both mean never expires.
-	if !lifetimeSchedulesRoll(pol.KSK.Lifetime) {
+	if !LifetimeSchedulesRoll(pol.KSK.Lifetime) {
 		return false, false, nil
 	}
 	lifetime := time.Duration(pol.KSK.Lifetime) * time.Second
@@ -2407,7 +2407,7 @@ func completeRolloverWithdraw(conf *Config, kdb *KeyDB, zone string) error {
 	}
 	commit = true
 	lgSigner.Info("rollover: pending-child-withdraw complete; zone returned to idle", "zone", zone)
-	triggerResign(conf, zone)
+	TriggerResign(conf, zone)
 	return nil
 }
 
@@ -2451,7 +2451,7 @@ func healBootstrapActiveAt(kdb *KeyDB, zone string, pol *DnssecPolicy) {
 
 func promoteStandbyKskBootstrapAll(conf *Config, kdb *KeyDB) {
 	for zoneName, zd := range Zones.Items() {
-		if !zd.signsHere() {
+		if !zd.SignsHere() {
 			continue
 		}
 		if zd.Option(OptMultiProvider) || zd.DnssecPolicy == nil {
@@ -2570,7 +2570,7 @@ func transitionDsPublishedForManualRollover(deps RolloverEngineDeps, dsPubs []*D
 		"zone", zoneName, "keyid", k.KeyTag,
 		"manual_earliest", earliest.UTC().Format(time.RFC3339),
 		"t_publish", tPublish.UTC().Format(time.RFC3339))
-	triggerResign(deps.Conf, zoneName)
+	TriggerResign(deps.Conf, zoneName)
 }
 
 // waitingForParentBackoffCap is the upper bound on softfail-delay

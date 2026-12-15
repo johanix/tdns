@@ -127,11 +127,11 @@ func dsForKeyTx(tx *Tx, zone string, keyid uint16, state string, flags uint16) (
 	return ds, nil
 }
 
-// refreshKeyRowFlagsTx rewrites a row's flags from its state and the zone's
+// RefreshKeyRowFlagsTx rewrites a row's flags from its state and the zone's
 // model without changing the state. The algorithm rollover uses it on the
 // old head: once the roll is recorded ds resolves to 0, and once an abort
 // has cleared the roll, back to what the model says.
-func refreshKeyRowFlagsTx(tx *Tx, zone string, keyid uint16) error {
+func RefreshKeyRowFlagsTx(tx *Tx, zone string, keyid uint16) error {
 	var state string
 	if err := tx.QueryRow(`SELECT state FROM DnssecKeyStore WHERE zonename=? AND keyid=?`, zone, keyid).Scan(&state); err != nil {
 		return fmt.Errorf("read key %d of %s: %w", keyid, zone, err)
@@ -279,10 +279,10 @@ func reconcileDsAfterBind(kdb *KeyDB, zd *ZoneData, oldPol *DnssecPolicy) {
 	}
 }
 
-// fillDsForPolicyZones runs the one-time pass over every loaded zone with a
+// FillDsForPolicyZones runs the one-time pass over every loaded zone with a
 // policy bound. Cheap when there is nothing to do: one count per zone. Stops
 // between zones when the worker's context ends.
-func fillDsForPolicyZones(ctx context.Context, kdb *KeyDB) {
+func FillDsForPolicyZones(ctx context.Context, kdb *KeyDB) {
 	for _, zd := range Zones.Items() {
 		if ctx.Err() != nil {
 			return

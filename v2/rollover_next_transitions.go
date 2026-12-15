@@ -37,10 +37,10 @@ func populateNextTransitions(out *RolloverStatus, kdb *KeyDB, zone string, pol *
 	lifetime := time.Duration(pol.KSK.Lifetime) * time.Second
 	// "forever" is a large finite sentinel, not zero, so it gets past the
 	// guard above. The engine never schedules a roll on it
-	// (lifetimeSchedulesRoll): the lifetime-driven transitions below happen
+	// (LifetimeSchedulesRoll): the lifetime-driven transitions below happen
 	// only when an operator asks for one (asap). Timing them from the
 	// sentinel printed active_at + 10000h as if it were a real date.
-	scheduled := lifetimeSchedulesRoll(pol.KSK.Lifetime)
+	scheduled := LifetimeSchedulesRoll(pol.KSK.Lifetime)
 
 	// Anchor: active KSK's active_at. Without it we can't time any
 	// of the standby/active/retired transitions. During a KSK algorithm
@@ -455,7 +455,7 @@ func populateZskNextTransitions(out *RolloverStatus, kdb *KeyDB, zone string, po
 	lifetime := time.Duration(pol.ZSK.Lifetime) * time.Second
 	// "forever" gets past the guard above; the engine never rolls on it
 	// (zskRollDue), so a roll time from it would be a date nothing acts on.
-	scheduled := lifetimeSchedulesRoll(pol.ZSK.Lifetime)
+	scheduled := LifetimeSchedulesRoll(pol.ZSK.Lifetime)
 
 	var activeAt *time.Time
 	for i := range out.ZSKs {

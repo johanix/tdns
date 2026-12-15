@@ -709,14 +709,14 @@ func setZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName str
 	if pol.Error != "" {
 		return "", fmt.Errorf("policy-set: DNSSEC policy %q is broken: %s", policyName, pol.Error)
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return "", fmt.Errorf("policy-set: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 	// On an owned zone the algorithms, lifetimes, standby counts and the
 	// rollover method are the owner's (design Q1); a policy that keeps them
 	// and changes only the mechanism fields may still be set.
-	if zoneOwned(zd) && ownerPolicyFieldsDiffer(zd.DnssecPolicy, &pol) {
-		return "", ownedRefusal(zd, "policy-set")
+	if ZoneOwned(zd) && ownerPolicyFieldsDiffer(zd.DnssecPolicy, &pol) {
+		return "", OwnedRefusal(zd, "policy-set")
 	}
 
 	// Capture the current policy name + algorithms for the operator message
@@ -792,8 +792,8 @@ func setZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName str
 //   - KSK-only alg target / strict mode: deferred to the reconcile, which
 //     refuses (defensive backstop) — but we surface a clean error here too.
 func changeZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName string) (string, error) {
-	if zoneOwned(zd) {
-		return "", ownedRefusal(zd, "policy-change")
+	if ZoneOwned(zd) {
+		return "", OwnedRefusal(zd, "policy-change")
 	}
 	policyName = strings.TrimSpace(policyName)
 	if policyName == "" {
@@ -806,7 +806,7 @@ func changeZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName 
 	if pol.Error != "" {
 		return "", fmt.Errorf("change-policy: DNSSEC policy %q is broken: %s", policyName, pol.Error)
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return "", fmt.Errorf("change-policy: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 
@@ -999,8 +999,8 @@ func boundPolicyMode(zd *ZoneData) string {
 }
 
 func resetZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, confirm bool) (string, error) {
-	if zoneOwned(zd) {
-		return "", ownedRefusal(zd, "policy-reset")
+	if ZoneOwned(zd) {
+		return "", OwnedRefusal(zd, "policy-reset")
 	}
 	// Resolve the zone's CONFIG-base policy (its YAML dnssecpolicy) — what the
 	// zone falls back to once the override + applied records are cleared. Read
@@ -1032,7 +1032,7 @@ func resetZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, confirm bool
 	if pol.Error != "" {
 		return "", fmt.Errorf("policy-reset: config dnssecpolicy %q for zone %s is broken: %s", configName, zd.ZoneName, pol.Error)
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return "", fmt.Errorf("policy-reset: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 

@@ -279,7 +279,7 @@ func TestUnsetDsMeansUnknown(t *testing.T) {
 	stageCDS(t, zd, cds)
 	before := servedCDS(t, zd)
 	kdb.followKeysWithCDS(context.Background(), zd)
-	if after := servedCDS(t, zd); !cdsTupleSetsEqual(before, after) {
+	if after := servedCDS(t, zd); !CdsTupleSetsEqual(before, after) {
 		t.Errorf("the DS engine changed a CDS while a ds was unset: %v -> %v", tupleKeyids(before), tupleKeyids(after))
 	}
 	// And a ds of 0 on every SEP row is a known, empty answer: withdraw.

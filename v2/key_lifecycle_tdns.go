@@ -193,7 +193,7 @@ func nextKSKRoll(kdb *KeyDB, zone string, pol *DnssecPolicy) (time.Time, bool, e
 	}
 
 	// Scheduled. An unset lifetime, and "forever", both mean never expires.
-	if !lifetimeSchedulesRoll(pol.KSK.Lifetime) {
+	if !LifetimeSchedulesRoll(pol.KSK.Lifetime) {
 		return time.Time{}, false, nil
 	}
 	active, err := GetDnssecKeysByState(kdb, zone, DnskeyStateActive)
@@ -333,7 +333,7 @@ func (tdnsKeyLifecycle) CDSPublished(kdb *KeyDB, zone string, low, high int, kno
 }
 
 func (tdnsKeyLifecycle) ReleaseCDS(ctx context.Context, zd *ZoneData, kdb *KeyDB) error {
-	return kdb.releaseRolloverCDS(ctx, zd)
+	return releaseRolloverCDS(ctx, kdb, zd)
 }
 
 // DSSubmitted records which rollover index range the parent accepted, when

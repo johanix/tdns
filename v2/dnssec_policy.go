@@ -114,23 +114,23 @@ type ClampingPolicy struct {
 }
 
 const (
-	defaultConfirmInitialWait       = 2 * time.Second
-	defaultConfirmPollMax           = 60 * time.Second
-	defaultConfirmTimeout           = time.Hour
+	DefaultConfirmInitialWait       = 2 * time.Second
+	DefaultConfirmPollMax           = 60 * time.Second
+	DefaultConfirmTimeout           = time.Hour
 	defaultMultiDSNumDS             = 3
 	defaultClampingMargin           = 15 * time.Minute
 	defaultDsPublishDelay           = 5 * time.Minute
-	defaultMaxAttemptsBeforeBackoff = 5
-	defaultSoftfailDelayMinimum     = time.Hour
+	DefaultMaxAttemptsBeforeBackoff = 5
+	DefaultSoftfailDelayMinimum     = time.Hour
 	defaultParentCdsPollEstimate    = time.Minute
 	defaultStandbyTime              = time.Minute
 )
 
-// derivedPollMax returns clamp(dsDelay/10, 30s, 5m). Used as the
+// DerivedPollMax returns clamp(dsDelay/10, 30s, 5m). Used as the
 // default for ConfirmPollMax when YAML doesn't set it explicitly:
 // polling faster than dsDelay/10 brings no new information from a
 // parent that publishes on a slower cycle.
-func derivedPollMax(dsDelay time.Duration) time.Duration {
+func DerivedPollMax(dsDelay time.Duration) time.Duration {
 	if dsDelay <= 0 {
 		return 30 * time.Second
 	}
@@ -155,15 +155,15 @@ func derivedAttemptTimeout(dsDelay time.Duration) time.Duration {
 	return dsDelay * 12 / 10
 }
 
-// derivedSoftfailDelay returns max(1h, dsDelay). The long-term-mode
+// DerivedSoftfailDelay returns max(1h, dsDelay). The long-term-mode
 // probe interval should never be shorter than the parent's natural
 // publish cycle: probing more often than the parent can possibly
 // publish wastes UPDATEs.
-func derivedSoftfailDelay(dsDelay time.Duration) time.Duration {
-	if dsDelay > defaultSoftfailDelayMinimum {
+func DerivedSoftfailDelay(dsDelay time.Duration) time.Duration {
+	if dsDelay > DefaultSoftfailDelayMinimum {
 		return dsDelay
 	}
-	return defaultSoftfailDelayMinimum
+	return DefaultSoftfailDelayMinimum
 }
 
 // FinishDnssecPolicy fills Mode, Rollover, TTLS, and Clamping on out from conf and KSK/ZSK lifetimes.
@@ -475,16 +475,16 @@ func fillRolloverDurations(policyName string, conf *DnssecPolicyConf, out *Dnsse
 	if out.Rollover.DsPublishDelay, err = parseDur("ds-publish-delay", conf.Rollover.DsPublishDelay, defaultDsPublishDelay); err != nil {
 		return fmt.Errorf("dnssec policy %q: %w", policyName, err)
 	}
-	if out.Rollover.ConfirmInitialWait, err = parseDur("confirm-initial-wait", conf.Rollover.ConfirmInitialWait, defaultConfirmInitialWait); err != nil {
+	if out.Rollover.ConfirmInitialWait, err = parseDur("confirm-initial-wait", conf.Rollover.ConfirmInitialWait, DefaultConfirmInitialWait); err != nil {
 		return fmt.Errorf("dnssec policy %q: %w", policyName, err)
 	}
-	if out.Rollover.ConfirmPollMax, err = parseDur("confirm-poll-max", conf.Rollover.ConfirmPollMax, derivedPollMax(out.Rollover.DsPublishDelay)); err != nil {
+	if out.Rollover.ConfirmPollMax, err = parseDur("confirm-poll-max", conf.Rollover.ConfirmPollMax, DerivedPollMax(out.Rollover.DsPublishDelay)); err != nil {
 		return fmt.Errorf("dnssec policy %q: %w", policyName, err)
 	}
 	if out.Rollover.ConfirmTimeout, err = parseDur("confirm-timeout", conf.Rollover.ConfirmTimeout, derivedAttemptTimeout(out.Rollover.DsPublishDelay)); err != nil {
 		return fmt.Errorf("dnssec policy %q: %w", policyName, err)
 	}
-	if out.Rollover.SoftfailDelay, err = parseDur("softfail-delay", conf.Rollover.SoftfailDelay, derivedSoftfailDelay(out.Rollover.DsPublishDelay)); err != nil {
+	if out.Rollover.SoftfailDelay, err = parseDur("softfail-delay", conf.Rollover.SoftfailDelay, DerivedSoftfailDelay(out.Rollover.DsPublishDelay)); err != nil {
 		return fmt.Errorf("dnssec policy %q: %w", policyName, err)
 	}
 	if out.Rollover.ParentCdsPollEstimate, err = parseDur("parent-cds-poll-estimate", conf.Rollover.ParentCdsPollEstimate, defaultParentCdsPollEstimate); err != nil {
@@ -495,7 +495,7 @@ func fillRolloverDurations(policyName string, conf *DnssecPolicyConf, out *Dnsse
 	}
 	out.Rollover.MaxAttemptsBeforeBackoff = conf.Rollover.MaxAttemptsBeforeBackoff
 	if out.Rollover.MaxAttemptsBeforeBackoff == 0 {
-		out.Rollover.MaxAttemptsBeforeBackoff = defaultMaxAttemptsBeforeBackoff
+		out.Rollover.MaxAttemptsBeforeBackoff = DefaultMaxAttemptsBeforeBackoff
 	}
 
 	pref := strings.TrimSpace(strings.ToLower(conf.Rollover.DsyncSchemePreference))
@@ -892,7 +892,7 @@ func ResolveDnssecPolicyAlgNames(path string) (map[string]PolicyAlgNames, error)
 	return out, nil
 }
 
-// configuredServedDnskeyTTL returns the served DNSKEY TTL derivable
+// ConfiguredServedDnskeyTTL returns the served DNSKEY TTL derivable
 // from policy alone (no runtime keystore observation). Used by E5
 // at config-load time. Resolution order matches the wire-shape spec
 // in §4.8 / E13:
@@ -905,7 +905,7 @@ func ResolveDnssecPolicyAlgNames(path string) (map[string]PolicyAlgNames, error)
 // runtime variant: same resolution + LoadZoneSigningMaxTTL fallback.
 // They share intent; we keep two helpers because the runtime caller
 // has a kdb and zone, the config-time caller doesn't.
-func configuredServedDnskeyTTL(pol *DnssecPolicy) time.Duration {
+func ConfiguredServedDnskeyTTL(pol *DnssecPolicy) time.Duration {
 	dnskey := pol.TTLS.DNSKEY
 	maxServed := pol.TTLS.MaxServed
 	switch {

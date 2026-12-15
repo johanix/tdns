@@ -57,7 +57,7 @@ type KeyLifecycleOwner interface {
 // that tdns's engine and an owner are registered together. An owner does not
 // implement it: tdns asks it nothing of this kind, since tdns runs none of
 // its own lifecycle paths for a zone it claims. The ownership guards
-// (zoneOwned and the others) ask the claimer only.
+// (ZoneOwned and the others) ask the claimer only.
 type KeyLifecycle interface {
 	// Run runs the lifecycle until ctx ends.
 	Run(ctx context.Context, conf *Config) error
@@ -112,7 +112,7 @@ type KeyLifecycle interface {
 	// CDSPublished: the DS engine published the rollover target's CDS.
 	CDSPublished(kdb *KeyDB, zone string, low, high int, known bool) error
 	// ReleaseCDS is the DS engine's work on a release of the lifecycle's
-	// claim on the CDS (cleanupCdsAfterConfirm), run on the engine's
+	// claim on the CDS (CleanupCdsAfterConfirm), run on the engine's
 	// goroutine.
 	ReleaseCDS(ctx context.Context, zd *ZoneData, kdb *KeyDB) error
 	// DSSubmitted: the parent accepted the target's DS set, by UPDATE or API.
@@ -182,9 +182,9 @@ func currentKeyLifecycleOwner() KeyLifecycleOwner {
 	return keyLifecycleOwner
 }
 
-// zoneOwned is the ownership test: OptMultiProvider, an owner, and its
+// ZoneOwned is the ownership test: OptMultiProvider, an owner, and its
 // answer. Every lifecycle path and every refused verb asks it.
-func zoneOwned(zd *ZoneData) bool {
+func ZoneOwned(zd *ZoneData) bool {
 	if zd == nil || !zd.Option(OptMultiProvider) {
 		return false
 	}
@@ -192,7 +192,7 @@ func zoneOwned(zd *ZoneData) bool {
 	return o != nil && o.Owns(zd)
 }
 
-// zoneOwnedIn is zoneOwned with OptMultiProvider read from opts, the options
+// zoneOwnedIn is ZoneOwned with OptMultiProvider read from opts, the options
 // the caller took, so that it agrees with the caller's other reads of them.
 func zoneOwnedIn(zd *ZoneData, opts map[ZoneOption]bool) bool {
 	if zd == nil || !opts[OptMultiProvider] {
@@ -202,19 +202,19 @@ func zoneOwnedIn(zd *ZoneData, opts map[ZoneOption]bool) bool {
 	return o != nil && o.Owns(zd)
 }
 
-// zoneOwnedByName is zoneOwned for the keystore functions, which are keyed
+// ZoneOwnedByName is ZoneOwned for the keystore functions, which are keyed
 // by zone name; a zone that is not loaded is not owned.
-func zoneOwnedByName(zone string) (*ZoneData, bool) {
+func ZoneOwnedByName(zone string) (*ZoneData, bool) {
 	zd, ok := Zones.Get(dns.Fqdn(zone))
 	if !ok || zd == nil {
 		return nil, false
 	}
-	return zd, zoneOwned(zd)
+	return zd, ZoneOwned(zd)
 }
 
-// ownedRefusal is the error a lifecycle verb returns on an owned zone: it
+// OwnedRefusal is the error a lifecycle verb returns on an owned zone: it
 // names the owner and the owner's command for the verb.
-func ownedRefusal(zd *ZoneData, verb string) error {
+func OwnedRefusal(zd *ZoneData, verb string) error {
 	o := currentKeyLifecycleOwner()
 	name, cmd := "its owner", ""
 	if o != nil {
@@ -226,14 +226,14 @@ func ownedRefusal(zd *ZoneData, verb string) error {
 	return fmt.Errorf("%w: zone %s: %s runs its key lifecycle; use `%s`", ErrZoneOwned, zd.ZoneName, name, cmd)
 }
 
-// keysOfUnownedZones drops the keys of owned zones from a global walk's list.
-func keysOfUnownedZones(keys []DnssecKeyWithTimestamps) []DnssecKeyWithTimestamps {
+// KeysOfUnownedZones drops the keys of owned zones from a global walk's list.
+func KeysOfUnownedZones(keys []DnssecKeyWithTimestamps) []DnssecKeyWithTimestamps {
 	if currentKeyLifecycleOwner() == nil {
 		return keys
 	}
 	out := keys[:0]
 	for _, k := range keys {
-		if _, owned := zoneOwnedByName(k.ZoneName); !owned {
+		if _, owned := ZoneOwnedByName(k.ZoneName); !owned {
 			out = append(out, k)
 		}
 	}
@@ -296,7 +296,7 @@ func SetZonePolicyForOwner(ctx context.Context, zd *ZoneData, kdb *KeyDB, policy
 	if zd == nil {
 		return "", fmt.Errorf("owner policy-set: no zone")
 	}
-	if !zoneOwned(zd) {
+	if !ZoneOwned(zd) {
 		return "", fmt.Errorf("owner policy-set: zone %s: its key lifecycle is not owned; policy-set applies", zd.ZoneName)
 	}
 	policyName = strings.TrimSpace(policyName)
@@ -310,7 +310,7 @@ func SetZonePolicyForOwner(ctx context.Context, zd *ZoneData, kdb *KeyDB, policy
 	if pol.Error != "" {
 		return "", fmt.Errorf("owner policy-set: DNSSEC policy %q is broken: %s", policyName, pol.Error)
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return "", fmt.Errorf("owner policy-set: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 	zd.mu.Lock()
