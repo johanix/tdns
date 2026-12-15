@@ -262,7 +262,8 @@ var updateReceiverAlpn = []struct{ transport, alpn string }{
 //
 // A transport with no ports listed listens on its default port, as the
 // engines do. Without a certificate and key the encrypted listeners do not
-// start, so nothing is announced.
+// start, so nothing is announced; nor when the files are named but missing
+// (updateReceiverTransportsFor).
 //
 // With DoH announced, h3 joins the alpn when listeners.ports.doh-h3 lists the
 // DoH port the record names (its port, or 443), as in the transport signal
@@ -364,6 +365,28 @@ func commonListenerPort(on []encryptedListener) uint16 {
 		}
 	}
 	return best
+}
+
+// updateReceiverTransportsFor is what the bootstrap SVCB announces for the
+// listeners: block of conf: deriveUpdateReceiverTransports, or nothing when
+// the listener cert check (validateListenerCerts, run earlier in the same
+// parse) found the certfile or keyfile missing or out of reach (os.Stat
+// fails). The DNS engine then starts no encrypted listener, so there is none
+// to announce.
+//
+// Not covered: a file that is there but that the engine cannot read (its own
+// permissions) or load as a certificate and key, and a listener that fails
+// to bind. The
+// record then names a transport that is not open; a child that cannot reach
+// it uses TCP (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Publishing
+// Supported Bootstrap Methods").
+func updateReceiverTransportsFor(conf *Config) updateReceiverTransports {
+	for _, e := range conf.Internal.ServerErrors.List() {
+		if e.Category == ErrCatConfig && e.Subtype == ErrSubCertMissing {
+			return updateReceiverTransports{}
+		}
+	}
+	return deriveUpdateReceiverTransports(conf.Listeners)
 }
 
 // updateReceiverTransportsLive holds the encrypted transports the bootstrap
