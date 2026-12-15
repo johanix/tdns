@@ -5,6 +5,7 @@ package tdns
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
@@ -33,6 +34,33 @@ const (
 	// a restart with many keys known does not start them all at once.
 	childKeySweepBatch = 32
 )
+
+// childKeySweepNext is where the next sweep starts its verifications: the
+// first key the last sweep left for want of room in its batch, by
+// childKeyVerificationID; "" is the oldest key. Without it every sweep would
+// start the same oldest keys first, and while they stayed silent a later key
+// would never be tried.
+var childKeySweepNext struct {
+	sync.Mutex
+	id string
+}
+
+// fromSweepNext returns known rotated to start at childKeySweepNext, or as it
+// is when that key is gone.
+func fromSweepNext(known []knownChildKey) []knownChildKey {
+	childKeySweepNext.Lock()
+	next := childKeySweepNext.id
+	childKeySweepNext.Unlock()
+	if next == "" {
+		return known
+	}
+	for i, k := range known {
+		if childKeyVerificationID(k.name, k.keyid) == next {
+			return append(append([]knownChildKey(nil), known[i:]...), known[:i]...)
+		}
+	}
+	return known
+}
 
 // ChildKeySweeper runs the child key sweep until ctx is done: first shortly
 // after start, then every childKeySweepInterval.
@@ -75,7 +103,8 @@ func (kdb *KeyDB) sweepChildKeysOnce(ctx context.Context, now time.Time, trigger
 	if err != nil {
 		return res, err
 	}
-	for _, k := range known {
+	var next string
+	for _, k := range fromSweepNext(known) {
 		if ctx.Err() != nil {
 			return res, nil
 		}
@@ -120,6 +149,9 @@ func (kdb *KeyDB) sweepChildKeysOnce(ctx context.Context, now time.Time, trigger
 			continue
 		}
 		if res.started >= childKeySweepBatch {
+			if next == "" {
+				next = childKeyVerificationID(k.name, k.keyid)
+			}
 			res.deferred++
 			continue
 		}
@@ -127,5 +159,8 @@ func (kdb *KeyDB) sweepChildKeysOnce(ctx context.Context, now time.Time, trigger
 			res.started++
 		}
 	}
+	childKeySweepNext.Lock()
+	childKeySweepNext.id = next
+	childKeySweepNext.Unlock()
 	return res, nil
 }
