@@ -88,7 +88,9 @@ copies tdns-auth there too.
 | Scenario | Cases |
 |---|---|
 | With no access file, both daemons start; the daemon logs INFO (not ERROR), and TCP gets 403 with the `touch` line | S0 A0a A0b |
-| `config add` with no access file is refused with `touch <file>` and the command to run again. After the `touch`, it writes the entry `auth` (https, the daemon's pin, `config-file:`) and enrols root read-write. Root gets the socket, and TLS with `--tcp`. The same holds for tdns-imr (entry `imr`, TLS) | C1a–C1d I1a I1b |
+| `config add` with no access file is refused with `touch <file>` and the command to run again. After the `touch`, it writes the entry `auth` (https, the daemon's pin, `config-file:`; from #1358 `command:` too) and enrols root read-write. Root gets the socket, and TLS with `--tcp`. The same holds for tdns-imr (entry `imr`, TLS) | C1a–C1d I1a I1b |
+| #1358: `config add` with no `--name` and no terminal is refused, before anything else, and writes nothing. The command it prints gives `--name auth` while no entry has that name, and `--name <name>` once one has. With `--name auth2`, a second tdns-auth that is stopped gets the complete entry, its pin read from the certfile its config names | N1 N2a N2b |
+| A stopped daemon: tdns-imr after its first start, and a copy of its config that has never started (neither names a certfile). Before #1358 each gets an entry with `config-file:` only. From #1358 the first gets the complete entry, pinned to the default pair it wrote, and the second is refused with nothing written | C3a C3b |
 | Root gets admin over the socket (`config reload-tsig`, `daemon stop`), and `client add`/`disable` work over it | S1c S12 C2 |
 | The socket is 0600 root's in a 0700 directory, and its file is gone after a stop or SIGTERM | S2 S12b S12c |
 | A non-root user cannot open the socket: an error naming it, no fall-back to TCP, no request at the daemon | S3a S3b |
@@ -108,6 +110,33 @@ copies tdns-auth there too.
 | A1: a group-writable file, while a policy is in force: the policy stays, and the log and `config status` give `chmod go-w`. After `chmod go-w` it loads at the next request. Group-writable at start gives 503, cured the same way | A1a–A1d |
 | A3, the open question: a broken file with a policy in force. The next request keeps that policy (no 503), and the log says NOT loaded. A reload says "NOT reloaded" (R7), and the repaired file loads at the next request. With no policy before, a broken file gives 503 | A3a A3c A3d R7a R7b |
 | A2: with the file removed, the next request gets 403 with the `touch` line; an empty file gives 403 for an unknown pin; `config update auth --cert` enrols root again | A2a–A2c |
+
+### #1358, `config add` asks for the entry's name
+
+From #1358 `config add` writes complete entries and never makes up a name:
+without `--name` it asks at a terminal, and elsewhere refuses. The suites
+run it with no terminal, so every `config add` in them names its entry. A
+stopped daemon gets the complete entry (`role:`, `config-file:`,
+`command:`, `baseurl:`, `pins:`), its pin read from its certificate file;
+one that has never started and names no certfile is refused.
+
+`lib.sh` tells such a build by the help of `--name` (`askname`), and the
+cases whose outcome #1358 changes expect the new one there:
+
+- The simple suite (#1210 on) always gives `--name`, which every #1210
+  build takes. N1, N2a, N2b, C3a and C3b are above; C1a looks for the
+  command to run again with `--name auth` in it.
+- The socket and pins suites are of the API key era: before #1210 the
+  role's first entry is `tdns-auth`, and `--name auth` is refused. They
+  give `--name auth` (or `imr`) only on an askname build (`addname`), and
+  expect the entry `auth` there (`authentry`). On such a build a stopped
+  daemon's entry is complete (S7s, S15a, S15b), `config add` again names
+  `config update auth --repin` (S7c), a daemon before its first start is
+  refused and gets its entry once it has started (P11b, P11d), and a
+  certfile that is missing is refused (P11g). These suites expect API
+  keys, a plain-http tdns-imr and the entry names before #1210, so other
+  cases in them fail on any #1210 build, main included; that is not
+  addressed here.
 
 ## Shape
 

@@ -109,6 +109,27 @@ certupdate() { grep -q 'update <entry> (--cert | --repin)' "$BIN/tdns-cli"; }
 # config names an access file that is not there yet, and the list says so
 # and that client add creates it (config add goes on to that add).
 firstenrol() { grep -q 'which does not exist yet: client add creates it' "$BIN/tdns-auth"; }
+# askname: the build has #1358's config add, which writes complete entries
+# and never makes up a name. Without --name it asks at a terminal; with no
+# terminal (ncli.sh reads /dev/null) it refuses, prints the command with
+# --name and writes nothing. A stopped daemon gets the complete entry too
+# (role:, config-file:, command:, baseurl:, pins:), its pin read from its
+# certificate file: apiserver.certfile, or the default pair it wrote at its
+# first start. A daemon with neither (it has never started) is refused.
+# Asked of the help of config add's --name.
+askname() { grep -q 'asked for at a terminal' "$BIN/tdns-cli"; }
+# addname NAME: config add's --name NAME on an askname build, and nothing
+# on an older one. For the socket and pins suites, which are of the API key
+# era: before #1210 config add names tdns-auth's first entry tdns-auth, and
+# refuses --name auth. The simple suite (#1210 on) gives --name itself.
+addname() { if askname; then echo "--name $1"; fi; }
+# authentry: the name of tdns-auth's entry that the socket and pins suites
+# expect config add to write or name: auth on an askname build (--name
+# auth); before it, tdns-auth, the name before #1210.
+authentry() { if askname; then echo auth; else echo tdns-auth; fi; }
+# flatcmd FILE: FILE as one line, a command printed over lines (a trailing
+# backslash) joined again.
+flatcmd() { tr '\n' ' ' < "$1" | sed 's/\\ / /g' | tr -s ' '; }
 # ncli_bare OUT ARGS...: tdns-cli as root with no CLI config (from a directory
 # without one), its output and an RC= line in OUT.
 ncli_bare() { _o=$1; shift; { (cd /var/tmp && "$BIN/tdns-cli" "$@"); echo "RC=$?"; } > "$_o" 2>&1; }
