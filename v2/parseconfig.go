@@ -939,8 +939,10 @@ func (conf *Config) ParseConfig(reload bool) error {
 		// The encrypted transports the bootstrap SVCB announces (alpn, port,
 		// dohpath) are the listeners the DNS engine starts with. A changed
 		// listeners: block takes a restart, so a reload keeps the running set
-		// rather than announce listeners that are not open.
-		setUpdateReceiverTransports(deriveUpdateReceiverTransports(conf.Listeners))
+		// rather than announce listeners that are not open. Nor are they
+		// announced when the cert check above found the certfile or keyfile
+		// missing (updateReceiverTransportsFor).
+		setUpdateReceiverTransports(updateReceiverTransportsFor(conf))
 	}
 
 	// On first start: build the KeyDB. On reload: keep the existing

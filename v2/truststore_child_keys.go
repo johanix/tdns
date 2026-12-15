@@ -59,10 +59,18 @@ func (e *unsignedSupersedesError) Is(target error) bool {
 //
 // Under the unsigned method the promotion is refused when the child holds a
 // trusted key that came in any other way (errUnsignedSupersedes).
-func (kdb *KeyDB) promoteChildKey(tx *Tx, child string, keyid uint16, method string, dnssecValidated bool) (bool, error) {
+//
+// verified is the key a validation method validated, and the promotion
+// happens only while the row still holds it: the row is found by tag, and a
+// key validated while its row was evicted and another key stored under the
+// same tag says nothing about that other key. false, with no error, when the
+// row holds another key. nil: an operator's promotion over the API, of
+// whatever key the row holds.
+func (kdb *KeyDB) promoteChildKey(tx *Tx, child string, keyid uint16, verified *dns.KEY, method string, dnssecValidated bool) (bool, error) {
 	var trusted, replacesOthers bool
-	err := tx.QueryRow(`SELECT trusted, replaces_others FROM Sig0TrustStore WHERE zonename=? AND keyid=?`,
-		child, keyid).Scan(&trusted, &replacesOthers)
+	var keyrr string
+	err := tx.QueryRow(`SELECT trusted, replaces_others, keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=?`,
+		child, keyid).Scan(&trusted, &replacesOthers, &keyrr)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -70,6 +78,11 @@ func (kdb *KeyDB) promoteChildKey(tx *Tx, child string, keyid uint16, method str
 		return false, fmt.Errorf("read SIG(0) key %d for %s: %w", keyid, child, err)
 	}
 	if trusted {
+		return false, nil
+	}
+	if verified != nil && !storedKeyIs(keyrr, verified) {
+		lgSigner.Warn("not promoting a child SIG(0) key: its row now holds another key under the same keyid, not the one validated",
+			"zone", child, "keyid", keyid, "method", method)
 		return false, nil
 	}
 	if method == sig0MethodUnsigned {
@@ -149,31 +162,37 @@ func (kdb *KeyDB) trustChildKey(tx *Tx, child string, keyid uint16) (int64, erro
 }
 
 // deleteOtherChildKeys deletes every key of child but keyid, in tx, and
-// returns the tags it deleted.
+// returns the key ids it deleted.
 //
 // tombstone is the child's own word: the -03 rollover, an UPDATE signed by the
 // child's trusted key that deletes its other keys, retires them as a trusted
 // UPDATE deleting one key does (truststore_tombstone.go). A bootstrap's DEL
 // ANY KEY, taking effect at promotion, leaves none: the bootstrap UPDATE was
 // signed by a key nobody had validated when it was sent.
-func (kdb *KeyDB) deleteOtherChildKeys(tx *Tx, child string, keyid uint16, tombstone bool) ([]uint16, error) {
-	rows, err := tx.Query(`SELECT keyid, keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid!=?`, child, keyid)
+//
+// The child's rows are found whatever the case of their name (COLLATE NOCASE
+// folds A-Z only, as RFC 4343 does): an UPDATE may spell the child's name
+// otherwise than the row of a key stored earlier, and a DEL ANY KEY that left
+// such a key in place would leave it authorised. Each row is deleted by its
+// own name and id, as read: an id outside 0-65535 is not narrowed to the tag
+// of some other key.
+func (kdb *KeyDB) deleteOtherChildKeys(tx *Tx, child string, keyid uint16, tombstone bool) ([]int64, error) {
+	rows, err := tx.Query(`SELECT zonename, keyid, keyrr FROM Sig0TrustStore WHERE zonename=? COLLATE NOCASE AND keyid!=?`, child, keyid)
 	if err != nil {
 		return nil, fmt.Errorf("list the SIG(0) keys of %s: %w", child, err)
 	}
 	type other struct {
-		keyid uint16
+		zone  string
+		keyid int64
 		keyrr string
 	}
 	var others []other
 	for rows.Next() {
 		var o other
-		var id int
-		if err := rows.Scan(&id, &o.keyrr); err != nil {
+		if err := rows.Scan(&o.zone, &o.keyid, &o.keyrr); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		o.keyid = uint16(id)
 		others = append(others, o)
 	}
 	rows.Close()
@@ -181,25 +200,75 @@ func (kdb *KeyDB) deleteOtherChildKeys(tx *Tx, child string, keyid uint16, tombs
 		return nil, err
 	}
 
-	var deleted []uint16
+	var deleted []int64
 	for _, o := range others {
 		if tombstone {
 			key, perr := parseSig0KeyRR(o.keyrr)
 			if perr != nil {
 				return nil, fmt.Errorf("SIG(0) key %d of %s not deleted: its stored record does not parse, so no tombstone can be written: %v",
-					o.keyid, child, perr)
+					o.keyid, o.zone, perr)
 			}
-			if err := tombstoneSig0Key(tx, child, key, "child-update"); err != nil {
-				return nil, fmt.Errorf("SIG(0) key %d of %s not deleted: its tombstone could not be written: %v", o.keyid, child, err)
+			if err := tombstoneSig0Key(tx, o.zone, key, "child-update"); err != nil {
+				return nil, fmt.Errorf("SIG(0) key %d of %s not deleted: its tombstone could not be written: %v", o.keyid, o.zone, err)
 			}
 		}
-		if _, err := tx.Exec(`DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`, child, o.keyid); err != nil {
-			return nil, fmt.Errorf("delete SIG(0) key %d of %s: %w", o.keyid, child, err)
+		if _, err := tx.Exec(`DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`, o.zone, o.keyid); err != nil {
+			return nil, fmt.Errorf("delete SIG(0) key %d of %s: %w", o.keyid, o.zone, err)
 		}
-		kdb.dropSig0CacheEntry(tx, fmt.Sprintf("%s::%d", child, o.keyid))
+		kdb.dropSig0CacheEntry(tx, fmt.Sprintf("%s::%d", o.zone, o.keyid))
 		deleted = append(deleted, o.keyid)
 	}
 	return deleted, nil
+}
+
+// storedKeyIs reports whether keyrr, a key record as the truststore holds
+// it, is key: the same algorithm and public key (sameSig0Key). A record that
+// does not parse is no key.
+func storedKeyIs(keyrr string, key *dns.KEY) bool {
+	stored, err := parseSig0KeyRR(keyrr)
+	return err == nil && key != nil && sameSig0Key(stored, key)
+}
+
+// childKeyRowHolds reports whether child's row for keyid holds key; false,
+// with no error, when there is no such row.
+func childKeyRowHolds(q sig0Querier, child string, keyid uint16, key *dns.KEY) (bool, error) {
+	var keyrr string
+	err := q.QueryRow(`SELECT keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=?`, child, keyid).Scan(&keyrr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read SIG(0) key %d for %s: %w", keyid, child, err)
+	}
+	return storedKeyIs(keyrr, key), nil
+}
+
+// keepQueuedKeyDel records on child's known key keyid the DEL ANY KEY of a
+// bootstrap UPDATE re-sent while the key is queued for validation, so that it
+// takes effect at the promotion, as the DEL of the upload that queued the key
+// would have (replaces_others). Only while the row is untrusted and holds key:
+// one promoted meanwhile, or replaced by another key, is left as it is. A
+// re-send without the DEL never clears one an earlier upload made.
+func (kdb *KeyDB) keepQueuedKeyDel(child string, keyid uint16, key *dns.KEY) error {
+	tx, err := kdb.Begin("keepQueuedKeyDel")
+	if err != nil {
+		return err
+	}
+	var keyrr string
+	err = tx.QueryRow(`SELECT keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=? AND trusted=0`, child, keyid).Scan(&keyrr)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !storedKeyIs(keyrr, key)) {
+		tx.Rollback()
+		return nil
+	}
+	if err != nil {
+		tx.Rollback()
+		return fmt.Errorf("read SIG(0) key %d for %s: %w", keyid, child, err)
+	}
+	if _, err := tx.Exec(`UPDATE Sig0TrustStore SET replaces_others=1 WHERE zonename=? AND keyid=? AND trusted=0`, child, keyid); err != nil {
+		tx.Rollback()
+		return fmt.Errorf("record the DEL ANY KEY of SIG(0) key %d for %s: %w", keyid, child, err)
+	}
+	return tx.Commit()
 }
 
 // strongerTrustedChildKey reports a trusted key of child other than keyid

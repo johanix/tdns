@@ -107,6 +107,21 @@ func firstValidatedSigner(us *UpdateStatus) *Sig0UpdateSigner {
 	return nil
 }
 
+// queuedBootstrapSigner is the first signer whose own signature verified and
+// whose update is a bootstrap UPDATE re-sent for a key already queued for
+// validation, or nil.
+func queuedBootstrapSigner(us *UpdateStatus) *Sig0UpdateSigner {
+	if us == nil {
+		return nil
+	}
+	for i := range us.Signers {
+		if us.Signers[i].Validated && us.Signers[i].BootstrapQueued && us.Signers[i].Sig0Key != nil {
+			return &us.Signers[i]
+		}
+	}
+	return nil
+}
+
 // noteAcceptedSigner records that an UPDATE was accepted signed by s: the
 // inception of s's signature becomes the key's last accepted inception, which
 // verifySigners holds every later UPDATE signed by the key to
@@ -191,6 +206,14 @@ type updateRateLimiter struct {
 	buckets map[string]*nullUpdateBucket
 	burst   int
 	refill  time.Duration
+	// sweepAt is how many buckets there are when the next sweep runs: twice
+	// what the last sweep left, and at least nullUpdateBucketsSwept. A sweep
+	// visits every bucket, and while none of them is full yet (one request
+	// each from many sources) it removes nothing; sweeping again at the next
+	// new key would visit them all again, for every new key.
+	sweepAt int
+	// sweeps counts the sweeps, for tests.
+	sweeps int
 }
 
 // nullUpdates is the receiver's null UPDATE rate limit, per child. In memory
@@ -219,8 +242,9 @@ func (l *updateRateLimiter) allow(child string, now time.Time) bool {
 	defer l.mu.Unlock()
 	b := l.buckets[key]
 	if b == nil {
-		if len(l.buckets) >= nullUpdateBucketsSwept {
+		if len(l.buckets) >= max(l.sweepAt, nullUpdateBucketsSwept) {
 			l.sweepLocked(now)
+			l.sweepAt = max(2*len(l.buckets), nullUpdateBucketsSwept)
 		}
 		b = &nullUpdateBucket{tokens: burst, last: now}
 		l.buckets[key] = b
@@ -237,6 +261,7 @@ func (l *updateRateLimiter) allow(child string, now time.Time) bool {
 
 // sweepLocked drops the buckets that would be full at now. l.mu is held.
 func (l *updateRateLimiter) sweepLocked(now time.Time) {
+	l.sweeps++
 	burst, refill := l.limits()
 	for k, b := range l.buckets {
 		if b.tokens+float64(now.Sub(b.last))/float64(refill) >= burst {
@@ -250,6 +275,7 @@ func (l *updateRateLimiter) reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.buckets = map[string]*nullUpdateBucket{}
+	l.sweepAt, l.sweeps = 0, 0
 }
 
 // answerNullUpdate answers a null UPDATE whose signature verified (check 3)

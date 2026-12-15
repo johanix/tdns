@@ -81,6 +81,14 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 	var localtx = false
 	var err error
 
+	// A key id is a 16-bit key tag, and the subcommands below narrow it to
+	// one. Out of range it would name some other key (65537 is not key 1),
+	// so it is refused, for every subcommand alike.
+	if _, kerr := truststoreKeyid(tp.Keyid); kerr != nil {
+		err = fmt.Errorf("SIG(0) key %s: %w", tp.Keyname, kerr)
+		return &TruststoreResponse{Time: time.Now(), Error: true, ErrorMsg: err.Error()}, err
+	}
+
 	if tx == nil {
 		tx, err = kdb.Begin("Sig0TrustMgmt")
 		if err != nil {
@@ -388,15 +396,20 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 		// (§"Manual Bootstrap"). It promotes the key as a validation would,
 		// clearing any recorded automatic failure and applying the DEL ANY
 		// KEY of the bootstrap UPDATE that brought it (trustChildKey).
+		//
+		// A failure is returned, not only reported in resp: the promotion and
+		// the deletions it brings are several statements, and a caller that
+		// owns tx (APItruststoreWith) must roll back all of them, not commit
+		// the ones that went through.
 		var rows int64
 		rows, err = kdb.trustChildKey(tx, tp.Keyname, uint16(tp.Keyid))
 		if err != nil {
 			lgSigner.Error("failed to trust SIG(0) key", "err", err)
 			resp.Error = true
 			resp.ErrorMsg = err.Error()
-		} else {
-			resp.Msg = fmt.Sprintf("Updated %d rows", rows)
+			return &resp, err
 		}
+		resp.Msg = fmt.Sprintf("Updated %d rows", rows)
 
 	case "verify":
 		// Set the key validated and trusted. The verifier promotes through
@@ -404,21 +417,21 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 		// the API, an operator's decision like "trust", hence manual when no
 		// method is named. Unlike "trust" it promotes only a key that is not
 		// trusted yet, and under the unsigned method refuses beside a key
-		// trusted another way.
+		// trusted another way. A failure is returned, as for "trust".
 		method := tp.Method
 		if method == "" {
 			method = sig0MethodManual
 		}
 		var promoted bool
-		promoted, err = kdb.promoteChildKey(tx, tp.Keyname, uint16(tp.Keyid), method, tp.DnssecValidated)
+		promoted, err = kdb.promoteChildKey(tx, tp.Keyname, uint16(tp.Keyid), nil, method, tp.DnssecValidated)
 		if err != nil {
 			lgSigner.Error("failed to verify SIG(0) key", "err", err)
 			resp.Error = true
 			resp.ErrorMsg = err.Error()
-		} else {
-			resp.Msg = fmt.Sprintf("Key %s::%d verified and trusted (method %s): promoted=%v",
-				tp.Keyname, tp.Keyid, method, promoted)
+			return &resp, err
 		}
+		resp.Msg = fmt.Sprintf("Key %s::%d verified and trusted (method %s): promoted=%v",
+			tp.Keyname, tp.Keyid, method, promoted)
 
 	case "validation-failed":
 		// The parent's automatic verification of this child key exhausted its
@@ -427,6 +440,34 @@ DELETE FROM Sig0TrustStore WHERE zonename=? AND keyid=?`
 		// KEY-VALIDATION-FAILED rather than "in progress" -- across a
 		// restart. Never marks a trusted key (the WHERE clause):
 		// an operator's trust decision outranks an automatic failure.
+		//
+		// tp.KeyRR, when given, is the key the verification failed to
+		// validate, and the row is marked only while it holds that key: one
+		// that holds another key under the tag by now is that key's, and the
+		// verdict is not about it.
+		if tp.KeyRR != "" {
+			failedKey, perr := parseSig0KeyRR(tp.KeyRR)
+			if perr != nil {
+				err = fmt.Errorf("SIG(0) key %s keyid %d: %v", tp.Keyname, tp.Keyid, perr)
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return &resp, err
+			}
+			holds, herr := childKeyRowHolds(tx, tp.Keyname, uint16(tp.Keyid), failedKey)
+			if herr != nil {
+				err = herr
+				resp.Error = true
+				resp.ErrorMsg = err.Error()
+				return &resp, err
+			}
+			if !holds {
+				lgSigner.Info("not recording a validation failure: the row holds another key under the same keyid by now, or none",
+					"zone", tp.Keyname, "keyid", tp.Keyid)
+				resp.Msg = fmt.Sprintf("Key %s::%d: no validation failure recorded, the row no longer holds the key that failed",
+					tp.Keyname, tp.Keyid)
+				break
+			}
+		}
 		res, err = tx.Exec(childsig0keyfailedsql, tp.ValidationError, time.Now().UTC().Format(time.RFC3339),
 			tp.Keyname, tp.Keyid)
 		if err != nil {

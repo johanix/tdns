@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/johanix/tdns/v2/edns0"
+	"github.com/miekg/dns"
 	"gopkg.in/yaml.v3"
 )
 
@@ -159,5 +161,28 @@ func TestReportChannelConfigIsADomainName(t *testing.T) {
 	t.Cleanup(func() { _ = SetDelegationSyncConfig(ChildSyncConf{}, ParentSyncConf{}) })
 	if got := ParentSyncConfig().Update.ReportChannel; got != "agent.example." {
 		t.Errorf("installed report-channel = %q, want agent.example.", got)
+	}
+}
+
+// The limit is the 255 octets a name takes on the wire, the limit the
+// Report-Channel option is added with (edns0.AddEROption). Labels of
+// 63+63+63+61 octets take 255 and are taken, and the option can be added;
+// 63+63+63+62 take 256, which IsDomainName lets through, and are refused
+// here, not by every UPDATE the child signs.
+func TestReportChannelConfigTakesNamesUpTo255WireOctets(t *testing.T) {
+	name := func(last int) string {
+		return strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", last) + "."
+	}
+	got, err := compileReportChannel(name(61))
+	if err != nil {
+		t.Fatalf("compileReportChannel of a 255-octet name: %v", err)
+	}
+	m := new(dns.Msg)
+	m.SetEdns0(1232, true)
+	if err := edns0.AddEROption(m.IsEdns0(), got); err != nil {
+		t.Errorf("AddEROption refuses the name the config took: %v", err)
+	}
+	if got, err := compileReportChannel(name(62)); err == nil {
+		t.Errorf("compileReportChannel of a 256-octet name = %q, want an error", got)
 	}
 }

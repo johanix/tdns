@@ -33,11 +33,14 @@ func ExtractEdns0EROption(opt *dns.OPT) (string, bool) {
 }
 
 // erOptionDomain is the agent domain of option, when it is a well-formed
-// Report-Channel option in either form (see ExtractEdns0EROption).
+// Report-Channel option in either form (see ExtractEdns0EROption). The limit
+// is the name's wire length, 255 octets (RFC 1035 §3.1), not the length of
+// its presentation form: an escaped octet takes four characters there and
+// one on the wire. UnpackDomainName holds a name to that limit.
 func erOptionDomain(option dns.EDNS0) (string, bool) {
 	switch o := option.(type) {
 	case *dns.EDNS0_REPORTING:
-		if o.AgentDomain != "" && len(o.AgentDomain) <= 255 {
+		if o.AgentDomain != "" && fitsInWire(o.AgentDomain) {
 			return o.AgentDomain, true
 		}
 	case *dns.EDNS0_LOCAL:
@@ -45,11 +48,19 @@ func erOptionDomain(option dns.EDNS0) (string, bool) {
 			return "", false
 		}
 		domain, _, err := dns.UnpackDomainName(o.Data, 0)
-		if err == nil && domain != "" && len(domain) <= 255 {
+		if err == nil && domain != "" {
 			return domain, true
 		}
 	}
 	return "", false
+}
+
+// fitsInWire reports whether name packs into the 255 octets a domain name
+// may take on the wire.
+func fitsInWire(name string) bool {
+	buf := make([]byte, 255)
+	_, err := dns.PackDomainName(dns.Fqdn(name), buf, 0, nil, false)
+	return err == nil
 }
 
 // isEROption reports whether option is a Report-Channel option in either form,

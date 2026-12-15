@@ -108,3 +108,27 @@ func TestAMalformedReportChannelOptionIsNotRead(t *testing.T) {
 		}
 	}
 }
+
+// The limit on the agent domain is its wire length, 255 octets, not the
+// length of its presentation form, where an escaped octet takes four
+// characters. Two labels of 63 escaped octets take 129 octets on the wire
+// and 506 characters written out; they are read in either form. A name over
+// 255 octets on the wire is not.
+func TestTheReportChannelLimitIsTheWireLength(t *testing.T) {
+	escaped := strings.Repeat(strings.Repeat(`\001`, 63)+".", 2)
+	for _, tc := range []struct {
+		name string
+		opt  dns.EDNS0
+	}{
+		{"native", &dns.EDNS0_REPORTING{Code: dns.EDNS0REPORTING, AgentDomain: escaped}},
+		{"local", erLocal(t, escaped)},
+	} {
+		if agent, found := ExtractEdns0EROption(optWith(tc.opt)); !found || agent != escaped {
+			t.Errorf("%s: ExtractEdns0EROption = %q, %v; want the %d-character name", tc.name, agent, found, len(escaped))
+		}
+	}
+	long := strings.Repeat(strings.Repeat("a", 63)+".", 5)
+	if agent, found := ExtractEdns0EROption(optWith(&dns.EDNS0_REPORTING{Code: dns.EDNS0REPORTING, AgentDomain: long})); found {
+		t.Errorf("a name over 255 wire octets read as agent domain %q", agent)
+	}
+}

@@ -274,7 +274,10 @@ childsync:
       # trusts it ("truststore sig0 trust"), and the bootstrap SVCB
       # advertises "manual" only. A child still sends its bootstrap UPDATE,
       # which is what puts the key there to trust. This is what the shipped
-      # parent zone templates use.
+      # parent zone templates use. A known key is still bounded by
+      # known-keys: aged out after known-keys.lifetime, or evicted by a
+      # newer one beyond known-keys.max, if the operator has not trusted it
+      # by then. The child must then upload it again.
       manual:
          bootstrap:
             mechanisms:      [ at-apex, via-ns ]

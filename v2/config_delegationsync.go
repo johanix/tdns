@@ -202,10 +202,12 @@ type ParentSyncUpdateConf struct {
 	// one is ignored regardless. It mirrors ParentSyncApiConf.AllowInsecure.
 	// A lab convenience. Never a production setting.
 	//
-	// It has nothing to do with the UPDATE Receiver's answers to UPDATEs.
-	// Those are acted on unauthenticated when the child trusts no key of the
-	// receiver -- the draft's "subject to local policy", tdns's policy -- and
-	// held to the receiver's SIG(0) when it does
+	// It has nothing to do with the UPDATE Receiver's answers to UPDATEs,
+	// null UPDATEs included. Those are held to the receiver's SIG(0) when
+	// the child trusts a KEY of the receiver, acted on unauthenticated when
+	// the KEY lookup settles that there is none it could verify with -- the
+	// draft's "subject to local policy", tdns's policy -- and disregarded
+	// when the lookup settles nothing
 	// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Mutual
 	// Authentication", §"Authenticating Responses"; update_response_auth.go),
 	// whatever this says.
@@ -235,8 +237,10 @@ func compileReportChannel(agentDomain string) (string, error) {
 		return "", fmt.Errorf("parentsync.update.report-channel: %q is not a domain name", agentDomain)
 	}
 	// The option carries the name in wire format, at most 255 octets (RFC
-	// 9567 §6.1, RFC 1035 §3.1); IsDomainName does not check the total.
-	buf := make([]byte, 256)
+	// 9567 §6.1, RFC 1035 §3.1); IsDomainName lets 256 through. The same
+	// limit as edns0.AddEROption, or a name accepted here would fail every
+	// UPDATE the child signs.
+	buf := make([]byte, 255)
 	if _, err := dns.PackDomainName(fqdn, buf, 0, nil, false); err != nil {
 		return "", fmt.Errorf("parentsync.update.report-channel: %q: %v", agentDomain, err)
 	}

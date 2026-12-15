@@ -37,6 +37,13 @@ func addVfChildKey(t *testing.T, kdb *KeyDB, trusted bool) (uint16, string) {
 	return keyid, keyRR
 }
 
+// vfCandidate is vfChild's key keyid as a verification sees it, holding the
+// key addVfChildKey stores.
+func vfCandidate(t *testing.T, keyid uint16) childKeyCandidate {
+	t.Helper()
+	return childKeyCandidate{child: vfChild, keyid: keyid, keyRR: validChildKeyRR(t)}
+}
+
 func recordFailure(t *testing.T, kdb *KeyDB, keyid uint16, why string) {
 	t.Helper()
 	if _, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
@@ -174,7 +181,7 @@ func TestRunChildKeyVerificationRecordsExhaustion(t *testing.T) {
 		RetryMaxAttempts: 3, RetryInterval: time.Millisecond}
 
 	calls := 0
-	ok := kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
+	ok := kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), pol,
 		func(context.Context) (string, error) {
 			calls++
 			return "", errors.New("KEY found but not DNSSEC-validated, and require-dnssec is set")
@@ -197,7 +204,7 @@ func TestRunChildKeyVerificationRecordsExhaustion(t *testing.T) {
 
 	// The operator republishes the key; the next verification succeeds.
 	calls = 0
-	ok = kdb.runChildKeyVerification(context.Background(), vfChild, keyid, pol,
+	ok = kdb.runChildKeyVerification(context.Background(), vfCandidate(t, keyid), pol,
 		func(context.Context) (string, error) {
 			calls++
 			if calls == 1 {
@@ -222,7 +229,7 @@ func TestRunChildKeyVerificationCancelledOnLastAttemptRecordsNothing(t *testing.
 	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex"}, RetryMaxAttempts: 2, RetryInterval: time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
-	ok := kdb.runChildKeyVerification(ctx, vfChild, keyid, pol,
+	ok := kdb.runChildKeyVerification(ctx, vfCandidate(t, keyid), pol,
 		func(context.Context) (string, error) {
 			calls++
 			if calls == pol.RetryMaxAttempts {
@@ -278,7 +285,7 @@ func TestRunChildKeyVerificationCancelledRecordsNothing(t *testing.T) {
 	keyid, _ := addVfChildKey(t, kdb, false)
 	pol := DelegationPolicy{Name: "t", Mechanisms: []string{"at-apex"}, RetryMaxAttempts: 5, RetryInterval: time.Hour}
 	ctx, cancel := context.WithCancel(context.Background())
-	ok := kdb.runChildKeyVerification(ctx, vfChild, keyid, pol,
+	ok := kdb.runChildKeyVerification(ctx, vfCandidate(t, keyid), pol,
 		func(context.Context) (string, error) {
 			cancel() // shutdown arrives during the backoff that follows
 			return "", errors.New("not yet")

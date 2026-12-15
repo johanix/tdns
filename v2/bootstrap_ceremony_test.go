@@ -1,8 +1,13 @@
 package tdns
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -126,7 +131,7 @@ func TestBootstrapDelAnyKeyTakesEffectAtPromotion(t *testing.T) {
 		t.Fatalf("before promotion both keys must be held; have 111=%v 222=%v", keys[111], keys[222])
 	}
 
-	promoted, err := kdb.promoteVerifiedChildKey(child, 222, sig0MethodAtApex)
+	promoted, err := kdb.promoteVerifiedChildKey(childKeyCandidate{child: child, keyid: 222, keyRR: keyRR}, sig0MethodAtApex)
 	if err != nil || !promoted {
 		t.Fatalf("promoteVerifiedChildKey = %v, %v; want true, nil", promoted, err)
 	}
@@ -153,7 +158,7 @@ func TestPromotionWithoutDelAnyKeyKeepsOtherKeys(t *testing.T) {
 	addChildKey(t, kdb, child, 111, keyRR, true, true)
 	addKnownChildKey(t, kdb, child, 222, keyRR, false)
 
-	if promoted, err := kdb.promoteVerifiedChildKey(child, 222, sig0MethodViaNs); err != nil || !promoted {
+	if promoted, err := kdb.promoteVerifiedChildKey(childKeyCandidate{child: child, keyid: 222, keyRR: keyRR}, sig0MethodViaNs); err != nil || !promoted {
 		t.Fatalf("promoteVerifiedChildKey = %v, %v; want true, nil", promoted, err)
 	}
 	keys := listChildKeyids(t, kdb, child)
@@ -172,7 +177,7 @@ func TestPromotionMatchingNoKnownKeyAppliesNoReplacement(t *testing.T) {
 	addChildKey(t, kdb, child, 111, keyRR, true, true)
 	addKnownChildKey(t, kdb, child, 222, keyRR, true)
 
-	if promoted, err := kdb.promoteVerifiedChildKey(child, 333, sig0MethodAtApex); err != nil || promoted {
+	if promoted, err := kdb.promoteVerifiedChildKey(childKeyCandidate{child: child, keyid: 333, keyRR: keyRR}, sig0MethodAtApex); err != nil || promoted {
 		t.Fatalf("promoting a key that is not held = %v, %v; want false, nil", promoted, err)
 	}
 	if keys := listChildKeyids(t, kdb, child); !keys[111] || !keys[222] {
@@ -186,7 +191,7 @@ func TestPromotionMatchingNoKnownKeyAppliesNoReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	addChildKey(t, kdb, child, 444, keyRR, true, true)
-	if promoted, err := kdb.promoteVerifiedChildKey(child, 222, sig0MethodAtApex); err != nil || promoted {
+	if promoted, err := kdb.promoteVerifiedChildKey(childKeyCandidate{child: child, keyid: 222, keyRR: keyRR}, sig0MethodAtApex); err != nil || promoted {
 		t.Fatalf("promoting a key already trusted = %v, %v; want false, nil", promoted, err)
 	}
 	if keys := listChildKeyids(t, kdb, child); !keys[111] || !keys[444] {
@@ -229,7 +234,7 @@ func TestUnsignedNeverSupersedesAKeyTrustedAnotherWay(t *testing.T) {
 	}
 	addKnownChildKey(t, kdb, child, 222, keyRR, true)
 
-	promoted, err := kdb.promoteVerifiedChildKey(child, 222, sig0MethodUnsigned)
+	promoted, err := kdb.promoteVerifiedChildKey(childKeyCandidate{child: child, keyid: 222, keyRR: keyRR}, sig0MethodUnsigned)
 	if promoted || !errors.Is(err, errUnsignedSupersedes) || !errors.Is(err, errChildKeyFinal) {
 		t.Fatalf("unsigned promotion beside an at-apex key = %v, %v; want refused, final", promoted, err)
 	}
@@ -244,7 +249,7 @@ func TestUnsignedNeverSupersedesAKeyTrustedAnotherWay(t *testing.T) {
 	if _, err := kdb.Exec(`UPDATE Sig0TrustStore SET method=? WHERE zonename=? AND keyid=?`, sig0MethodUnsigned, child, 111); err != nil {
 		t.Fatal(err)
 	}
-	if promoted, err := kdb.promoteVerifiedChildKey(child, 222, sig0MethodUnsigned); err != nil || !promoted {
+	if promoted, err := kdb.promoteVerifiedChildKey(childKeyCandidate{child: child, keyid: 222, keyRR: keyRR}, sig0MethodUnsigned); err != nil || !promoted {
 		t.Fatalf("unsigned promotion beside an unsigned key = %v, %v; want true, nil", promoted, err)
 	}
 	if k, _ := trustStoreEntry(t, kdb, child, 222); k.Method != sig0MethodUnsigned || k.DnssecValidated {
@@ -271,5 +276,104 @@ func TestBootstrapCeremonyRejectsDelAnyKeyWithRdata(t *testing.T) {
 	del.Hdr.Rdlength = 4 // not a delete-RRset record any more
 	if _, _, ok := bootstrapCeremony([]dns.RR{del, addKey}); ok {
 		t.Error("a class-ANY KEY record carrying RDATA was accepted as a DEL-ANY-KEY")
+	}
+}
+
+// A key id is a 16-bit key tag, and an id outside 0-65535 is refused by every
+// subcommand. Narrowed to 16 bits it named another key: "trust" of 65536+222
+// trusted key 222.
+func TestAKeyIdOutOfRangeIsRefused(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addKnownChildKey(t, kdb, child, 222, keyRR, false)
+
+	for _, sub := range []string{"add", "trust", "verify", "untrust", "validation-failed", "delete"} {
+		resp, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
+			Command: "child-sig0-mgmt", SubCommand: sub, Src: "child-update",
+			Keyname: child, Keyid: 65536 + 222, KeyRR: keyRR, ValidationError: "gave up",
+		})
+		if err == nil || resp == nil || !resp.Error {
+			t.Errorf("%s of key id %d: err %v, want it refused", sub, 65536+222, err)
+		}
+	}
+	k, ok := trustStoreEntry(t, kdb, child, 222)
+	if !ok || k.Trusted || k.ValidationFailed {
+		t.Errorf("key 222 after requests for key id %d: held=%v trusted=%v failed=%v, want it untouched",
+			65536+222, ok, k.Trusted, k.ValidationFailed)
+	}
+	var n int
+	if err := kdb.QueryRow(`SELECT COUNT(*) FROM Sig0TrustStore WHERE keyid > 65535`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("rows with a key id above 65535: %d (%v), want none", n, err)
+	}
+}
+
+// The DEL ANY KEY deletes each of the child's other rows by its own key id.
+// A row whose id is outside 0-65535 (written before ids were checked) was
+// deleted by its id narrowed to 16 bits, which is another row's or none.
+func TestTheDelAnyKeyDeletesEachRowByItsOwnId(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	if _, err := kdb.Exec(`INSERT INTO Sig0TrustStore (zonename, keyid, trusted, source, keyrr) VALUES (?, ?, 1, 'child-update', ?)`,
+		child, 65537, keyRR); err != nil {
+		t.Fatal(err)
+	}
+	addKnownChildKey(t, kdb, child, 222, keyRR, true)
+
+	cand := childKeyCandidate{child: child, keyid: 222, keyRR: keyRR}
+	if promoted, err := kdb.promoteVerifiedChildKey(cand, sig0MethodAtApex); err != nil || !promoted {
+		t.Fatalf("promoteVerifiedChildKey = %v, %v; want true, nil", promoted, err)
+	}
+	var n int
+	if err := kdb.QueryRow(`SELECT COUNT(*) FROM Sig0TrustStore WHERE zonename=? AND keyid=?`, child, 65537).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Error("the DEL ANY KEY left the row with key id 65537 in place")
+	}
+}
+
+// A promotion that fails part way through the API is rolled back whole. The
+// API commits its transaction unless Sig0TrustMgmt returns an error, and
+// "trust" and "verify" reported a failure in the response alone: the key was
+// left trusted with its DEL ANY KEY dropped, and the old key kept.
+func TestAFailedPromotionThroughTheAPIIsRolledBack(t *testing.T) {
+	for _, sub := range []string{"trust", "verify"} {
+		t.Run(sub, func(t *testing.T) {
+			kdb := newTestKeyDB(t)
+			child := "child.example."
+			keyRR := validChildKeyRR(t)
+			addChildKey(t, kdb, child, 111, keyRR, true, true)
+			addKnownChildKey(t, kdb, child, 222, keyRR, true)
+			// The deletion the DEL ANY KEY brings fails, after the promotion
+			// has updated the key's row.
+			if _, err := kdb.Exec(`CREATE TRIGGER refuse_delete BEFORE DELETE ON Sig0TrustStore
+BEGIN SELECT RAISE(ABORT, 'refused by the test'); END`); err != nil {
+				t.Fatal(err)
+			}
+
+			body, err := json.Marshal(TruststorePost{Command: "child-sig0-mgmt", SubCommand: sub, Keyname: child, Keyid: 222})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			kdb.APItruststoreWith(context.Background())(rec, httptest.NewRequest(http.MethodPost, "/truststore", bytes.NewReader(body)))
+			var resp TruststoreResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("response: %v", err)
+			}
+			if !resp.Error {
+				t.Errorf("%s answered %q, want an error", sub, resp.Msg)
+			}
+			var trusted, replaces bool
+			if err := kdb.QueryRow(`SELECT trusted, replaces_others FROM Sig0TrustStore WHERE zonename=? AND keyid=222`, child).
+				Scan(&trusted, &replaces); err != nil {
+				t.Fatal(err)
+			}
+			if trusted || !replaces {
+				t.Errorf("key 222 after the failed %s: trusted=%v replaces_others=%v, want neither committed", sub, trusted, replaces)
+			}
+		})
 	}
 }
