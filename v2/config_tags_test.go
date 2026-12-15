@@ -3,14 +3,15 @@ package tdns
 import (
 	"fmt"
 
-	"github.com/spf13/viper"
-	"gopkg.in/yaml.v3"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/spf13/viper"
+	"gopkg.in/yaml.v3"
 )
 
 // walkConfigFields visits every struct field reachable from t, reporting each

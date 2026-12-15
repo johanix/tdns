@@ -379,8 +379,6 @@ func TestRequiredApiRole(t *testing.T) {
 		{"/api/v1/zone", "add", RoleReadWrite},
 		{"/api/v1/zone", "list-zones", RoleReadOnly},
 		{"/api/v1/keystore", "list", RoleAdmin},
-		{"/api/v1/rollover/status", "", RoleReadOnly},
-		{"/api/v1/rollover/asap", "", RoleReadWrite},
 		{"/api/v1/no-such-route", "", RoleAdmin},
 	} {
 		if got := RequiredApiRole(tc.route, tc.cmd); got != tc.want {

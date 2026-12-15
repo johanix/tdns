@@ -136,21 +136,33 @@ type KSKRollInfo struct {
 
 var (
 	keyLifecycleMu sync.RWMutex
-	keyLifecycle   KeyLifecycle = tdnsKeyLifecycle{}
+	keyLifecycle   KeyLifecycle
 )
 
 // RegisterKeyLifecycle installs l as the default key lifecycle, replacing
-// whatever was registered before. Register before MainInit.
+// whatever was registered before. Register before MainInit. tdns's own is
+// the keylifecycle package (keylifecycle.Register).
 func RegisterKeyLifecycle(l KeyLifecycle) {
 	keyLifecycleMu.Lock()
 	defer keyLifecycleMu.Unlock()
 	keyLifecycle = l
 }
 
+// currentKeyLifecycle is the registered default lifecycle, or one that does
+// nothing (noKeyLifecycle) while none is.
 func currentKeyLifecycle() KeyLifecycle {
 	keyLifecycleMu.RLock()
 	defer keyLifecycleMu.RUnlock()
+	if keyLifecycle == nil {
+		return noKeyLifecycle{}
+	}
 	return keyLifecycle
+}
+
+func keyLifecycleRegistered() bool {
+	keyLifecycleMu.RLock()
+	defer keyLifecycleMu.RUnlock()
+	return keyLifecycle != nil
 }
 
 // ErrZoneOwned is in every refusal of a lifecycle verb on an owned zone.

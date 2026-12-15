@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/johanix/tdns/v2"
+	keylifecycle "github.com/johanix/tdns/v2/keylifecycle"
 	"github.com/miekg/dns"
 	"github.com/ryanuber/columnize"
 	"github.com/spf13/cobra"
@@ -81,7 +82,7 @@ func formatTimeWithDeltaStr(s string) string {
 // prevent operators from racing the rollover tick with direct DB
 // writes when the daemon is actually still running.
 func refuseIfDaemonAlive(kdb *tdns.KeyDB, force bool) {
-	pid, appname, started, alive := tdns.LiveRolloverDaemon(kdb)
+	pid, appname, started, alive := keylifecycle.LiveRolloverDaemon(kdb)
 	if !alive {
 		return
 	}
@@ -305,11 +306,11 @@ or 2s / 60s / 1h when those are unset.
 			}
 
 			if once {
-				obs, err := tdns.QueryParentAgentDS(ctx, z, agent)
+				obs, err := keylifecycle.QueryParentAgentDS(ctx, z, agent)
 				if err != nil {
 					log.Fatalf("query: %v", err)
 				}
-				ok := tdns.ObservedDSSetMatchesExpected(obs, expected)
+				ok := keylifecycle.ObservedDSSetMatchesExpected(obs, expected)
 				fmt.Printf("match=%v (single query to %s)\n", ok, agent)
 				return
 			}
@@ -326,7 +327,7 @@ or 2s / 60s / 1h when those are unset.
 			if ct == 0 {
 				ct = time.Hour
 			}
-			ok, err := tdns.PollParentDSUntilMatch(ctx, z, expected, agent, iw, pm, ct)
+			ok, err := keylifecycle.PollParentDSUntilMatch(ctx, z, expected, agent, iw, pm, ct)
 			if err != nil {
 				log.Fatalf("poll: %v", err)
 			}
@@ -445,7 +446,7 @@ func runWhenOnline(cmd *cobra.Command, z, keytype string) {
 	if err != nil {
 		cliFatalf("error contacting daemon: %v", err)
 	}
-	var resp tdns.RolloverWhenResponse
+	var resp keylifecycle.RolloverWhenResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		cliFatalf("error parsing daemon response: %v", err)
 	}
@@ -461,11 +462,11 @@ func runWhenOffline(z, keytype string) {
 	}
 	defer kdb.DB.Close()
 
-	var resp *tdns.RolloverWhenResponse
+	var resp *keylifecycle.RolloverWhenResponse
 	if keytype == "ZSK" {
-		resp, err = tdns.ComputeZskRolloverWhen(kdb, z, pol, time.Now())
+		resp, err = keylifecycle.ComputeZskRolloverWhen(kdb, z, pol, time.Now())
 	} else {
-		resp, err = tdns.ComputeRolloverWhen(kdb, z, pol, time.Now())
+		resp, err = keylifecycle.ComputeRolloverWhen(kdb, z, pol, time.Now())
 	}
 	if err != nil {
 		cliFatalf("%s", err.Error())
@@ -518,7 +519,7 @@ func printRolloverPolicyWarnings(warns []string) bool {
 // permit. They share the same from→to keyids; the difference is the
 // time. During in-progress rollovers, both lines reflect projected
 // times for the rollover after the current one completes.
-func renderRolloverWhen(resp *tdns.RolloverWhenResponse) {
+func renderRolloverWhen(resp *keylifecycle.RolloverWhenResponse) {
 	role := resp.Role
 	if role == "" {
 		role = "KSK" // legacy daemon / unset
@@ -661,7 +662,7 @@ again after each promotion to drain the pipeline faster.`,
 				cliFatalf("error getting API client: %v", err)
 			}
 			status, body, err := api.RequestNG("POST", "/rollover/asap",
-				tdns.RolloverAsapRequest{Zone: z, KeyType: keytype}, true)
+				keylifecycle.RolloverAsapRequest{Zone: z, KeyType: keytype}, true)
 			if err != nil {
 				cliFatalf("error calling rollover/asap: %v", err)
 			}
@@ -671,7 +672,7 @@ again after each promotion to drain the pipeline faster.`,
 			if status != http.StatusOK {
 				cliFatalf("unexpected status %d from rollover/asap: %s", status, strings.TrimSpace(string(body)))
 			}
-			var resp tdns.RolloverAsapResponse
+			var resp keylifecycle.RolloverAsapResponse
 			if err := json.Unmarshal(body, &resp); err != nil {
 				cliFatalf("error parsing rollover/asap response: %v", err)
 			}
@@ -731,7 +732,7 @@ manual_rollover_* row isn't being read by anything).`,
 				cliFatalf("error getting API client: %v", err)
 			}
 			status, body, err := api.RequestNG("POST", "/rollover/cancel",
-				tdns.RolloverCancelRequest{Zone: z, KeyType: keytype, AlgRoll: autoRolloverFlags.algRoll}, true)
+				keylifecycle.RolloverCancelRequest{Zone: z, KeyType: keytype, AlgRoll: autoRolloverFlags.algRoll}, true)
 			if err != nil {
 				cliFatalf("error calling rollover/cancel: %v", err)
 			}
@@ -759,7 +760,7 @@ func cancelResponseMessage(body []byte, algRoll bool, keytype, zone string) (str
 	if !algRoll {
 		return fmt.Sprintf("cleared manual %s rollover request for zone %s", keytype, zone), nil
 	}
-	var resp tdns.RolloverCancelResponse
+	var resp keylifecycle.RolloverCancelResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return "", fmt.Errorf("error parsing rollover/cancel response: %v", err)
 	}
@@ -806,7 +807,7 @@ and the policy summary.`,
 			showKSK := !autoRolloverFlags.zskOnly
 			showZSK := !autoRolloverFlags.kskOnly
 
-			var s *tdns.RolloverStatus
+			var s *keylifecycle.RolloverStatus
 			if offline {
 				s = fetchRolloverStatusOffline(z)
 			} else {
@@ -825,7 +826,7 @@ and the policy summary.`,
 // fetchRolloverStatusOnline is the default path: GET
 // /api/v1/rollover/status via the configured API client. No daemon
 // config loaded on the CLI host.
-func fetchRolloverStatusOnline(cmd *cobra.Command, z string) *tdns.RolloverStatus {
+func fetchRolloverStatusOnline(cmd *cobra.Command, z string) *keylifecycle.RolloverStatus {
 	api, err := GetApiClientForCmd(cmd, true)
 	if err != nil {
 		cliFatalf("error getting API client: %v", err)
@@ -838,7 +839,7 @@ func fetchRolloverStatusOnline(cmd *cobra.Command, z string) *tdns.RolloverStatu
 	if status != http.StatusOK {
 		cliFatalf("unexpected status %d from rollover/status: %s", status, strings.TrimSpace(string(body)))
 	}
-	var s tdns.RolloverStatus
+	var s keylifecycle.RolloverStatus
 	if err := json.Unmarshal(body, &s); err != nil {
 		cliFatalf("error parsing rollover/status response: %v", err)
 	}
@@ -848,7 +849,7 @@ func fetchRolloverStatusOnline(cmd *cobra.Command, z string) *tdns.RolloverStatu
 // fetchRolloverStatusOffline preserves a direct-DB code path for
 // postmortem use. Reuses ComputeRolloverStatus so the renderer sees
 // the same struct shape as in online mode — output stays consistent.
-func fetchRolloverStatusOffline(z string) *tdns.RolloverStatus {
+func fetchRolloverStatusOffline(z string) *keylifecycle.RolloverStatus {
 	kdb, _, pol, err := openKeystoreForCli()
 	if err != nil {
 		cliFatalf("error: %v", err)
@@ -864,7 +865,7 @@ func fetchRolloverStatusOffline(z string) *tdns.RolloverStatus {
 	// renderer treats unknown propagation-delay as "skip the
 	// ds-published timing math" which is the right thing for
 	// postmortem use anyway.
-	s, err := tdns.ComputeRolloverStatus(kdb, z, pol, 0, 0, time.Now())
+	s, err := keylifecycle.ComputeRolloverStatus(kdb, z, pol, 0, 0, time.Now())
 	if err != nil {
 		cliFatalf("error: %v", err)
 	}
@@ -893,7 +894,7 @@ func dashKeyidsBracket(s string) string {
 // renderRolloverStatus prints a *RolloverStatus per the design spec
 // in 2026-04-29-rollover-overhaul.md. Same renderer regardless of
 // whether the struct came from the API or from local computation.
-func renderRolloverStatus(s *tdns.RolloverStatus, verbose, showKSK, showZSK bool) {
+func renderRolloverStatus(s *keylifecycle.RolloverStatus, verbose, showKSK, showZSK bool) {
 	if s == nil {
 		return
 	}
@@ -982,7 +983,7 @@ func renderRolloverStatus(s *tdns.RolloverStatus, verbose, showKSK, showZSK bool
 // In verbose mode the full policy detail (an expansion of the policy line) is
 // printed here too — the name already appears in the policy line above, so the
 // detail block drops it and lays the rest out compactly in columns.
-func printZoneGlobalHeader(s *tdns.RolloverStatus, verbose bool) {
+func printZoneGlobalHeader(s *keylifecycle.RolloverStatus, verbose bool) {
 	printed := false
 	if s.Policy != nil {
 		// Non-verbose: name + per-role algorithms on the one line. Verbose: the
@@ -1002,7 +1003,7 @@ func printZoneGlobalHeader(s *tdns.RolloverStatus, verbose bool) {
 	transitions := s.AlgTransitions
 	if len(transitions) == 0 && s.AlgTransition != nil {
 		// Older daemon: only the singular ZSK field.
-		transitions = []tdns.AlgTransitionInfo{*s.AlgTransition}
+		transitions = []keylifecycle.AlgTransitionInfo{*s.AlgTransition}
 	}
 	for _, t := range transitions {
 		// ASCII "->" (not the Unicode arrow); spell out "algorithm".
@@ -1062,7 +1063,7 @@ func printZoneGlobalHeader(s *tdns.RolloverStatus, verbose bool) {
 // omitted (it is already in the "Current policy:" line). Both per-role
 // algorithms are shown — a policy is a zone-wide description, not role-filtered,
 // so the KSK and ZSK algorithm both belong here even under --ksk / --zsk.
-func printPolicyDetail(p *tdns.PolicySummary) {
+func printPolicyDetail(p *keylifecycle.PolicySummary) {
 	kskAlg := p.KSKAlgorithm
 	zskAlg := p.ZSKAlgorithm
 	if kskAlg == "" && zskAlg == "" {
@@ -1121,7 +1122,7 @@ func printPolicyDetail(p *tdns.PolicySummary) {
 //
 // Falls back to the legacy single Algorithm field (CSK / older policies)
 // when per-role names are absent.
-func policyHeaderValue(p *tdns.PolicySummary) string {
+func policyHeaderValue(p *keylifecycle.PolicySummary) string {
 	name := p.Name
 	if name == "" {
 		name = "(unnamed)"
@@ -1141,7 +1142,7 @@ func policyHeaderValue(p *tdns.PolicySummary) string {
 // column tracks the current attempt; right column tracks history and
 // polling activity. Conditional fields collapse cleanly — empty
 // cells just leave that row's slot blank.
-func printStateTable(s *tdns.RolloverStatus) {
+func printStateTable(s *keylifecycle.RolloverStatus) {
 	type kv struct{ label, value string }
 	var left, right []kv
 
@@ -1348,7 +1349,7 @@ func printStateTable(s *tdns.RolloverStatus) {
 // the two-column state table: hint, last-failure detail, optional
 // rollover_index range in verbose mode, optional unstick suggestion
 // in SOFTFAIL.
-func printStateNotes(s *tdns.RolloverStatus, verbose bool) {
+func printStateNotes(s *keylifecycle.RolloverStatus, verbose bool) {
 	if s.Hint != "" {
 		fmt.Printf("  hint:             %s\n", s.Hint)
 		if s.Headline == "SOFTFAIL" && s.LastSoftfailCat != tdns.SoftfailChildConfigWaitingForParent {
@@ -1388,7 +1389,7 @@ func printStateNotes(s *tdns.RolloverStatus, verbose bool) {
 // any per-key error messages, one per line. Skipped entirely when
 // no key has an error. Replaces the per-row "last_error" column,
 // which was almost always empty and column-truncated when set.
-func printRolloverKeyErrors(s *tdns.RolloverStatus, showKSK, showZSK, verbose bool) {
+func printRolloverKeyErrors(s *keylifecycle.RolloverStatus, showKSK, showZSK, verbose bool) {
 	type entry struct {
 		section string
 		keyid   uint16
@@ -1426,7 +1427,7 @@ func printRolloverKeyErrors(s *tdns.RolloverStatus, showKSK, showZSK, verbose bo
 // printRolloverKeyTable prints KSK or ZSK rows via columnize. Header
 // row + separator row + data rows; columnize handles column-width
 // alignment so we don't have to maintain padding-format strings.
-func printRolloverKeyTable(keys []tdns.RolloverKeyEntry, verbose bool, kskTable bool) {
+func printRolloverKeyTable(keys []keylifecycle.RolloverKeyEntry, verbose bool, kskTable bool) {
 	if len(keys) == 0 {
 		return
 	}
@@ -1526,7 +1527,7 @@ func printRolloverKeyTable(keys []tdns.RolloverKeyEntry, verbose bool, kskTable 
 	}
 }
 
-func printZskRolloverSummary(s *tdns.RolloverStatus) {
+func printZskRolloverSummary(s *keylifecycle.RolloverStatus) {
 	if s.Policy == nil {
 		fmt.Println("  automated ZSK rollover: no policy attached")
 		return
@@ -1562,7 +1563,7 @@ func printZskRolloverSummary(s *tdns.RolloverStatus) {
 	}
 }
 
-func formatStateSinceCol(k tdns.RolloverKeyEntry) string {
+func formatStateSinceCol(k keylifecycle.RolloverKeyEntry) string {
 	if k.StateSince == "" {
 		return "-"
 	}
@@ -1572,7 +1573,7 @@ func formatStateSinceCol(k tdns.RolloverKeyEntry) string {
 	return "-"
 }
 
-func formatZskNextRollCol(k tdns.RolloverKeyEntry) string {
+func formatZskNextRollCol(k keylifecycle.RolloverKeyEntry) string {
 	// Show the engine's next-transition time for ANY state that has one
 	// (active→retired, standby→active-on-roll, published→standby,
 	// retired→removed) — not just the active key. The `state` column tells
@@ -1759,7 +1760,7 @@ stopped first).`,
 				}
 				defer kdb.DB.Close()
 				refuseIfDaemonAlive(kdb, force)
-				if err := tdns.ClearLastRolloverError(kdb, z, uint16(keyid)); err != nil {
+				if err := keylifecycle.ClearLastRolloverError(kdb, z, uint16(keyid)); err != nil {
 					cliFatalf("error: clear last_rollover_error: %v", err)
 				}
 				fmt.Printf("cleared last_rollover_error for zone %s keyid %d (offline)\n", z, keyid)
@@ -1771,7 +1772,7 @@ stopped first).`,
 				cliFatalf("error getting API client: %v", err)
 			}
 			status, body, err := api.RequestNG("POST", "/rollover/reset",
-				tdns.RolloverResetRequest{Zone: z, KeyID: uint16(keyid)}, true)
+				keylifecycle.RolloverResetRequest{Zone: z, KeyID: uint16(keyid)}, true)
 			if err != nil {
 				cliFatalf("error calling rollover/reset: %v", err)
 			}
@@ -1830,7 +1831,7 @@ Differs from 'reset' (which clears last_rollover_error for one keyid).`,
 				}
 				defer kdb.DB.Close()
 				refuseIfDaemonAlive(kdb, force)
-				if err := tdns.UnstickRollover(kdb, z); err != nil {
+				if err := keylifecycle.UnstickRollover(kdb, z); err != nil {
 					cliFatalf("error: unstick: %v", err)
 				}
 				fmt.Printf("unstuck zone %s (offline) — next tick will probe the parent (softfail-delay skipped)\n", z)
@@ -1842,7 +1843,7 @@ Differs from 'reset' (which clears last_rollover_error for one keyid).`,
 				cliFatalf("error getting API client: %v", err)
 			}
 			status, body, err := api.RequestNG("POST", "/rollover/unstick",
-				tdns.RolloverUnstickRequest{Zone: z}, true)
+				keylifecycle.RolloverUnstickRequest{Zone: z}, true)
 			if err != nil {
 				cliFatalf("error calling rollover/unstick: %v", err)
 			}

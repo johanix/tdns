@@ -1,6 +1,6 @@
 # The key lifecycle as a package of its own
 
-**Date:** 2026-12-12. **Issue:** #1324. **Status:** step 2 of 4.
+**Date:** 2026-12-12. **Issue:** #1324. **Status:** step 3 of 4.
 
 ## Why
 
@@ -24,7 +24,8 @@ Not along the rollover file names:
 
 So the lifecycle is `key_state_worker.go`, every `ksk_rollover_*.go` except
 the clamp, `zsk_rollover.go`, `rollover_*.go`, `messages_rollover.go` and
-`apihandler_rollover.go`.
+`apihandler_rollover.go`, with `key_lifecycle_tdns.go`, its side of the
+interface. Since step 3 they are in `v2/keylifecycle/`.
 
 ## Two slots
 
@@ -35,8 +36,8 @@ the clamp, `zsk_rollover.go`, `rollover_*.go`, `messages_rollover.go` and
 | claiming owner | `KeyLifecycleOwner` | tdns-mp | whether it owns a zone, its replacement for a refused verb, the DS a zone of its should have |
 | default lifecycle | `KeyLifecycle` | tdns's own engine | everything below, for every zone the owner does not claim |
 
-The ownership guards (`zoneOwned`, `zoneOwnedIn`, `zoneOwnedByName`,
-`ownedRefusal`) ask the claiming owner only. An owner need not implement
+The ownership guards (`ZoneOwned`, `zoneOwnedIn`, `ZoneOwnedByName`,
+`OwnedRefusal`) ask the claiming owner only. An owner need not implement
 `KeyLifecycle`: tdns asks it nothing of that kind, since it runs none of its
 own lifecycle paths for a claimed zone.
 
@@ -63,8 +64,8 @@ and delegation sync into the lifecycle:
 | `CDSNotified` | the DS delivery, NOTIFY | `setCdsPublication` |
 | `ParentDsyncSeen` | the DS delivery | `setParentDsyncAdvertised` |
 
-The request to release the lifecycle's CDS claim (`cleanupCdsAfterConfirm`,
-`releaseRolloverCDSClaim`) is a request to the DS engine, so it lives beside
+The request to release the lifecycle's CDS claim (`CleanupCdsAfterConfirm`,
+`ReleaseRolloverCDSClaim`) is a request to the DS engine, so it lives beside
 the DS engine; the work it asks for is the lifecycle's (`ReleaseCDS`).
 
 ## The DS target
@@ -98,6 +99,59 @@ thing an operator can see changed: on the config path an algorithm roll in
 flight used to be logged at debug and is now logged at info, the way a KSK
 rollover in flight always was ("not applying the config DNSSEC policy yet").
 
+## The package
+
+`v2/keylifecycle` imports the root package; the root does not import it and
+reaches it only through `KeyLifecycle`. An application that signs calls
+`keylifecycle.Register()` before `MainInit`, as `tdns-auth` and `tdns-signer`
+do. Register:
+
+- installs the package as the default lifecycle (`RegisterKeyLifecycle`);
+- gives the six `/api/v1/rollover/*` routes their roles
+  (`RegisterApiRouteRoles`): status and when read-only, asap, cancel, reset
+  and unstick read-write, as they were in the root's table;
+- adds the routes themselves (`RegisterAPIRoute`), which `SetupAPIRouter`
+  applies. As before, only the auth daemon hosts them.
+
+With nothing registered, the root asks a lifecycle that does nothing
+(`noKeyLifecycle`): no rollover is in progress, none is due, no key has an
+index, and what the DS side reports is dropped. `StartAuth` refuses to start
+that way, since an auth server whose keys never move is a misconfiguration,
+not a mode.
+
+The package has its own loggers, under the same subsystem names (`signer`,
+`rollover`, `api`, `dns`), so the log levels set for those apply to it as
+before.
+
+What the package uses from the root was exported for it, in two commits
+ahead of the move: the root's functions, constants and fields the lifecycle
+called, and the internals of the test helpers it shares with the root's
+tests. The root's names it already had wrappers for (`TriggerResign`,
+`ZoneData.UnpublishCDSAndWait`, `InsertKeyRowTx`) are used as they are.
+
+### Tests
+
+The lifecycle's tests moved with it, as internal tests of the package. Test
+helpers that the root's tests use too are copied into
+`keylifecycle/helpers_test.go`; the key fixtures moved to
+`keylifecycle/testdata/keyfixtures`. The package's `TestMain` registers it as
+the lifecycle, so the signing, keystore and DS paths its tests drive reach
+it.
+
+The root's tests cannot link the package (it imports the root), so they see a
+double of it (`key_lifecycle_double_test.go`): it records what the root
+reports to the lifecycle, answers `OwnsDS` for a zone a test hands it, reads
+key indexes from `RolloverKeyState`, and can be told to fail a read of the
+rollover state or a CDS claim. Tests that checked the root and the lifecycle
+in one go are split: the root's half checks what the root asks and reports,
+the package's half what the lifecycle does with it (the CDS cleanup:
+`TestRolloverCleanupWithdrawsItsCDSAndClearsTheClaim`).
+
+The source scans in the root's tests (state writes outside the one write
+function, key writers outside the ownership guards, two-look option reads,
+`Zones.Set` without hooks, viper reads of the delegationsync block) read the
+package's files too (`sourceFiles`).
+
 ## Steps
 
 1. **The slot and the interface**, inside the root package,
@@ -110,6 +164,6 @@ rollover in flight always was ("not applying the config DNSSEC policy yet").
    from the keystore's `ds` column (`LoadDSTarget`, above).
 3. **The files move to `v2/keylifecycle/`.** The package imports the root;
    the root reaches it only through the registered interfaces. It registers
-   its own rollover API routes.
+   its own rollover API routes (above).
 4. **tdns-mp registers the package**, which it needs because it starts the key
    state worker itself.

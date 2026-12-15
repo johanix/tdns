@@ -7,7 +7,6 @@ package tdns
 import (
 	"bufio"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -32,10 +31,7 @@ import (
 func TestNoCodeAsksForTheTwoSigningOptionsWithOneLookEach(t *testing.T) {
 	twoLooks := regexp.MustCompile(
 		`Option\(OptOnlineSigning\).*Option\(OptInlineSigning\)|Option\(OptInlineSigning\).*Option\(OptOnlineSigning\)`)
-	files, err := filepath.Glob("*.go")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no source files to read: %v", err)
-	}
+	files := sourceFiles(t)
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
 			continue

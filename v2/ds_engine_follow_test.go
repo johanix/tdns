@@ -262,11 +262,9 @@ func TestTheBackstopCatchesAnUnreportedKeyChange(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	assertServedCDS(t, r.zd, r.kskA) // nothing reported it
 
-	// Through the key state worker's tick, not the backstop alone: the tick
-	// is what runs it.
-	conf := &Config{}
-	conf.Internal.KeyDB = r.kdb
-	checkAndTransitionKeys(context.Background(), conf, r.kdb, time.Hour, 0, 0)
+	// The key state worker's tick runs the backstop last
+	// (keylifecycle.checkAndTransitionKeys).
+	MarkZonesForDSEngine(context.Background(), r.kdb)
 
 	waitForCDS(t, r.zd, r.kskA, kskB)
 }

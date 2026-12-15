@@ -5,7 +5,6 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -31,10 +30,7 @@ func TestKeystoreStateWritesLiveInTheOneWriteFunction(t *testing.T) {
 	updateRe := regexp.MustCompile(`(?i)UPDATE\s+DnssecKeyStore\s+SET\b`)
 	stateRe := regexp.MustCompile(`(?i)\bstate\s*=`)
 
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
+	files := sourceFiles(t)
 	var found int
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {

@@ -656,10 +656,7 @@ func TestPlanApiRequiresAValidatedDsyncLookup(t *testing.T) {
 // exception (the child keygen mode in sig0_utils.go) is not in this package's
 // delegation-sync planning code.
 func TestNoViperReadsOfTheDelegationsyncBlock(t *testing.T) {
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatalf("glob: %v", err)
-	}
+	files := sourceFiles(t)
 	// sig0_utils.go holds the one deliberate exception, documented in
 	// config_delegationsync.go: the child keygen MODE.
 	allowed := map[string]bool{"sig0_utils.go": true}

@@ -137,7 +137,9 @@ func TestEveryCdsWriterPublishesTheMatchingCdnskey(t *testing.T) {
 		waitForDSSignals(t, r.zd, kskB)
 	})
 
-	t.Run("the multi-DS rollover target, and its cleanup", func(t *testing.T) {
+	// Its cleanup is the key lifecycle's: keylifecycle's
+	// TestRolloverCleanupWithdrawsItsCDSAndClearsTheClaim.
+	t.Run("the multi-DS rollover target", func(t *testing.T) {
 		r := newDSEngineRig(t, 0, false)
 		r.zd.DnssecPolicy = &DnssecPolicy{Rollover: RolloverPolicy{Method: RolloverMethodMultiDS}}
 		seedKeyWithIndex(t, r.kdb, "example.", DnskeyStateActive, pubA, 3)
@@ -150,12 +152,6 @@ func TestEveryCdsWriterPublishesTheMatchingCdnskey(t *testing.T) {
 		// The target includes the key whose DS goes to the parent before its
 		// DNSKEY is published: its CDNSKEY comes from the keystore row.
 		assertDSSignals(t, r.zd, testKSK("example.", pubA), testKSK("example.", pubB))
-
-		CleanupCdsAfterConfirm(ctx, r.zd, r.kdb)
-		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("the cleanup left CDS keyids %v", TupleKeyids(got))
-		}
-		assertNoCdnskey(t, r.zd)
 	})
 
 	t.Run("an owned zone, and its restore after a transfer", func(t *testing.T) {

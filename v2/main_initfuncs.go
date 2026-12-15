@@ -363,6 +363,9 @@ func (conf *Config) StartScanner(ctx context.Context, apirouter *mux.Router) err
 
 // StartAuth starts subsystems for tdns-auth
 func (conf *Config) StartAuth(ctx context.Context, apirouter *mux.Router) error {
+	if !keyLifecycleRegistered() {
+		return fmt.Errorf("StartAuth: no key lifecycle registered (keylifecycle.Register)")
+	}
 	StartEngine(&Globals.App, "APIdispatcher", func() error { return APIdispatcher(conf, apirouter, conf.Internal.APIStopCh) })
 	// The DSYNC API listener, if the parent offers that scheme. Its own
 	// socket and its own auth, deliberately not a subtree of the management

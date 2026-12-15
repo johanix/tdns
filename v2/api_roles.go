@@ -119,12 +119,6 @@ var apiRouteRoles = map[string]map[string]ApiRole{
 		"notify-add":        RoleReadWrite,
 		"notify-remove":     RoleReadWrite,
 	},
-	"/api/v1/rollover/status":  {"": RoleReadOnly},
-	"/api/v1/rollover/when":    {"": RoleReadOnly},
-	"/api/v1/rollover/asap":    {"*": RoleReadWrite, "": RoleReadWrite},
-	"/api/v1/rollover/cancel":  {"*": RoleReadWrite, "": RoleReadWrite},
-	"/api/v1/rollover/reset":   {"*": RoleReadWrite, "": RoleReadWrite},
-	"/api/v1/rollover/unstick": {"*": RoleReadWrite, "": RoleReadWrite},
 	"/api/v1/scanner/poll": {
 		"":              RoleReadOnly, // an empty body is "status"
 		"status":        RoleReadOnly,

@@ -12,7 +12,6 @@ package tdns
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -157,10 +156,7 @@ func TestStandardRefreshHooksRegisteredExactlyOnce(t *testing.T) {
 // the dynamic-primary add -- so the exemption markers carry reasons rather
 // than just silencing it.
 func TestEveryZonesSetRegistersHooksOrSaysWhyNot(t *testing.T) {
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatalf("glob: %v", err)
-	}
+	files := sourceFiles(t)
 	// Budgeted in CODE lines, not raw lines: the registration and the
 	// Zones.Set it guards are routinely separated by a comment explaining
 	// one or the other, and a raw-line window would false-fail on a long one
