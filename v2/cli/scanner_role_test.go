@@ -30,8 +30,8 @@ import (
 
 // config add takes a scanner's daemon config, found by its service.name,
 // by its file name, or by --role scanner, and makes it the scanner entry:
-// a running daemon's with its address and pins, a stopped one's with
-// config-file: only.
+// a running daemon's with the pins it serves, a stopped one's with the
+// pin of its certificate file.
 func TestConfigAddMakesTheScannerEntry(t *testing.T) {
 	for _, tc := range []struct {
 		name, service, file, role string
@@ -48,6 +48,7 @@ func TestConfigAddMakesTheScannerEntry(t *testing.T) {
 			// serves its socket.
 			d.cfg = filepath.Join(filepath.Dir(d.cfg), tc.file)
 			writeFile(t, d.cfg, daemonYAML(tc.service, hostPort(d.url), "   socket: "+d.sock+"\n"))
+			withApiCert(t, d.cfg)
 			if tc.running {
 				d.start(t)
 			}
@@ -55,9 +56,10 @@ func TestConfigAddMakesTheScannerEntry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := ApiDetails{Name: "scanner", Role: "scanner", ConfigFile: d.cfg}
+			want := ApiDetails{Name: "scanner", Role: "scanner", BaseURL: d.url, ConfigFile: d.cfg,
+				Pins: []string{apiCertPinOf(t, d.cfg)}}
 			if tc.running {
-				want.BaseURL, want.Pins = d.url, []string{d.srvPin}
+				want.Pins = []string{d.srvPin}
 			}
 			if got := mustEntries(t, d.cli); len(got) != 1 || !reflect.DeepEqual(got[0], want) || !res.Canonical {
 				t.Errorf("entries = %+v, canonical %v\nwant      [%+v]", got, res.Canonical, want)
@@ -121,6 +123,7 @@ func TestConfigAddRefusesANamedScanner(t *testing.T) {
 	d := newAddDaemon(t, false)
 	d.cfg = filepath.Join(filepath.Dir(d.cfg), "tdns-scanner.yaml")
 	writeFile(t, d.cfg, daemonYAML("TDNS-SCANNER", hostPort(d.url), "   socket: "+d.sock+"\n"))
+	withApiCert(t, d.cfg)
 	before, _ := os.ReadFile(d.cli)
 	_, err := d.add(t, func(o *AddOptions) { o.Name = "west" })
 	words := ""

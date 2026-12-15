@@ -9,7 +9,9 @@ package cli
 import (
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -130,24 +132,30 @@ func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 }
 
 // apiCertPin is the pin of the certificate the TCP API of the daemon of
-// info serves, read from its file (apiserver.certfile) and not asked of
-// the daemon, which need not run: the first certificate in the file, the
-// one it serves.
+// info serves, read from its file and not asked of the daemon, which need
+// not run: apiserver.certfile, or the default pair (tdns.ApiCertPaths)
+// that a daemon with none writes when it first starts. The first
+// certificate in the file is the one it serves. A daemon that has not
+// started yet has no default pair, and so no pin: refused.
 func apiCertPin(info *DaemonApi) (string, error) {
-	if info.CertFile == "" {
-		return "", fmt.Errorf("%s names no apiserver.certfile, so the pin of its API certificate cannot be read before it runs", info.ConfigFile)
+	file := info.CertFile
+	if file == "" {
+		file, _ = tdns.ApiCertPaths(info.ConfigFile)
+		if _, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("the daemon of %s has no API certificate yet: it writes one,\n%s,\nwhen it first starts. Start it, then run this again; nothing was written", info.ConfigFile, file)
+		}
 	}
-	data, err := os.ReadFile(info.CertFile)
+	data, err := os.ReadFile(file)
 	if err != nil {
 		return "", fmt.Errorf("reading the API certificate of %s: %w", info.ConfigFile, err)
 	}
 	block, _ := pem.Decode(data)
 	if block == nil || block.Type != "CERTIFICATE" {
-		return "", fmt.Errorf("%s, the API certificate of %s, holds no PEM certificate", info.CertFile, info.ConfigFile)
+		return "", fmt.Errorf("%s, the API certificate of %s, holds no PEM certificate", file, info.ConfigFile)
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return "", fmt.Errorf("%s, the API certificate of %s: %w", info.CertFile, info.ConfigFile, err)
+		return "", fmt.Errorf("%s, the API certificate of %s: %w", file, info.ConfigFile, err)
 	}
 	return tdns.SPKISHA256(cert), nil
 }

@@ -24,13 +24,19 @@ A running daemon takes TLS clients once its access file is there:
 daemon never creates it; if it is missing, config add says how (touch).
 Your client certificate is made if you have none (as client init does),
 the daemon adds its pin to its access file as --client-name (read-write),
-and one request over TCP checks it. Only then is the entry written: the
-TCP address, the pins of the daemon's certificate and config-file:.
+and one request over TCP checks it. Only then is the entry written.
 
-A stopped daemon, or one with no TCP address, gets an entry with
-config-file: only, through which root reaches its local admin socket.
-Once a stopped daemon is up, "config update <entry> --cert" gives the
-entry its address and your certificate.
+The entry is always complete: its name, role:, config-file:, command:
+(the program daemon start runs), and for a daemon with a TCP address
+its baseurl: and pins:. A stopped daemon's pins are read from its
+certificate file (apiserver.certfile, or the pair the daemon wrote when
+it first started); once it is up, "config update <entry> --cert" enrols
+your client certificate. A daemon with no apiserver.certfile that has
+never started has no certificate yet: start it first.
+
+Without --name, config add asks for the entry's name, with the role's
+name as the default when no entry has it. It asks only at a terminal;
+elsewhere it refuses, and prints the command with --name.
 
 An entry for the daemon that is already there is left alone; "config
 update" changes it. The CLI config is created, mode 0600, if it does not
@@ -47,7 +53,7 @@ tdns-cli config add <daemon-config.yaml> [flags]
       --dry-run              show what would be done; enrol nothing, change nothing
       --file string          file to add the entry to, if the apiservers: list is not in the CLI config itself (an include or cli.localconfig)
   -h, --help                 help for add
-      --name string          name (and command word) for the entry (default: from the file name)
+      --name string          name (and command word) for the entry (default: asked for at a terminal)
       --role string          daemon type: auth, agent, imr or scanner (default: detect from the daemon config)
 ```
 

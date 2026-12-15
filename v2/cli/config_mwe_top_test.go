@@ -289,19 +289,47 @@ func TestConfigMweRoleNameTaken(t *testing.T) {
 	}
 }
 
-// config add's Complete, for a stopped daemon whose config names no API
-// certificate: refused, as the pin cannot be read, and nothing is written.
-func TestAddCompleteNeedsCertFile(t *testing.T) {
+// config add for a stopped daemon reads the pin from its certificate
+// file: apiserver.certfile, or the default pair a daemon with none writes
+// when it first starts. With neither there is no pin yet: refused, and
+// nothing is written.
+func TestAddStoppedDaemonPin(t *testing.T) {
 	f := newMweFixture(t)
 	cfg := filepath.Join(f.base, "tdns-auth.yaml")
 	writeFile(t, cfg, "service:\n   name: TDNS-AUTH\napiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
 	before := f.snapshot(t)
-	_, err := AddDaemonConfig(AddOptions{CliConfig: f.cli, DaemonConfig: cfg, Complete: true})
-	if err == nil || !strings.Contains(err.Error(), "names no apiserver.certfile") {
-		t.Errorf("got %v; want the refusal for the missing certfile", err)
+	_, err := AddDaemonConfig(AddOptions{CliConfig: f.cli, DaemonConfig: cfg, Name: "auth"})
+	if err == nil || !strings.Contains(err.Error(), "has no API certificate yet") {
+		t.Errorf("got %v; want the refusal for the missing certificate", err)
 	}
 	if !reflect.DeepEqual(before, f.snapshot(t)) {
 		t.Error("the refused add changed files")
+	}
+
+	// The default pair, as the daemon writes it when it first starts.
+	certFile, keyFile := tdns.ApiCertPaths(cfg)
+	if err := os.MkdirAll(filepath.Dir(certFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureSelfSignedCert(certFile, keyFile); err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := os.ReadFile(certFile)
+	pin, err := pemCertPin(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := AddDaemonConfig(AddOptions{CliConfig: f.cli, DaemonConfig: cfg, Name: "auth"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ApiDetails{Name: "auth", Role: "auth", BaseURL: "https://127.0.0.1:7000/api/v1", Pins: []string{pin},
+		ConfigFile: cfg, Command: "/usr/local/libexec/tdns-auth"}
+	if got := mustEntries(t, f.cli); !reflect.DeepEqual(got, []ApiDetails{want}) {
+		t.Errorf("entries:\n got %+v\nwant %+v", got, []ApiDetails{want})
+	}
+	if res.Update == "" {
+		t.Error("no config update --cert to enrol once the daemon runs")
 	}
 }
 

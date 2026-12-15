@@ -156,14 +156,13 @@ func TestUpdateRename(t *testing.T) {
 	d.unchanged(t, body)
 }
 
-// A stopped daemon's add gives the config-file:-only entry; --cert is
-// refused until the daemon runs, and then gives the entry its address,
-// the certificate and the pins: what config add gives a running daemon.
+// An entry with config-file: only, as config add wrote for a stopped
+// daemon before it wrote complete entries: --cert is refused until the
+// daemon runs, and then gives the entry its address, the certificate and
+// the pins: what config add gives a running daemon.
 func TestUpdateCertCompletesAConfigFileOnlyEntry(t *testing.T) {
 	d := newAddDaemon(t, false)
-	if _, err := d.add(t, nil); err != nil {
-		t.Fatal(err)
-	}
+	d.writeCli(t, "apiservers:\n   - name: auth\n     role: auth\n     config-file: "+d.cfg+"\n")
 	before, _ := os.ReadFile(d.cli)
 	if _, err := d.update(t, withCert); err == nil || !strings.Contains(err.Error(), "is not running") || !strings.Contains(err.Error(), "nothing was written") {
 		t.Errorf("stopped: %v", err)
