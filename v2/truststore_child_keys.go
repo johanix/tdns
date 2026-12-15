@@ -243,22 +243,33 @@ func childKeyRowHolds(q sig0Querier, child string, keyid uint16, key *dns.KEY) (
 	return storedKeyIs(keyrr, key), nil
 }
 
+// errQueuedKeyChanged: the row of a queued key changed between the
+// classification of a re-sent bootstrap UPDATE and the recording of its DEL
+// ANY KEY -- the key was promoted, replaced by another or removed. NOERROR
+// would tell the child that its DEL took effect, and it did not. The UPDATE
+// is answered SERVFAIL instead, so the child sends it again and it is
+// classified anew: signed by a key that is trusted now, its DEL ANY KEY
+// applies as a rollover's does.
+var errQueuedKeyChanged = errors.New("the queued key changed while the UPDATE was processed")
+
 // keepQueuedKeyDel records on child's known key keyid the DEL ANY KEY of a
 // bootstrap UPDATE re-sent while the key is queued for validation, so that it
 // takes effect at the promotion, as the DEL of the upload that queued the key
 // would have (replaces_others). Only while the row is untrusted and holds key:
-// one promoted meanwhile, or replaced by another key, is left as it is. A
-// re-send without the DEL never clears one an earlier upload made.
+// one promoted meanwhile, replaced by another key or removed is left as it
+// is, and errQueuedKeyChanged returned. A re-send without the DEL never
+// clears one an earlier upload made.
 func (kdb *KeyDB) keepQueuedKeyDel(child string, keyid uint16, key *dns.KEY) error {
 	tx, err := kdb.Begin("keepQueuedKeyDel")
 	if err != nil {
 		return err
 	}
 	var keyrr string
-	err = tx.QueryRow(`SELECT keyrr FROM Sig0TrustStore WHERE zonename=? AND keyid=? AND trusted=0`, child, keyid).Scan(&keyrr)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !storedKeyIs(keyrr, key)) {
+	var trusted int
+	err = tx.QueryRow(`SELECT keyrr, trusted FROM Sig0TrustStore WHERE zonename=? AND keyid=?`, child, keyid).Scan(&keyrr, &trusted)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (trusted != 0 || !storedKeyIs(keyrr, key))) {
 		tx.Rollback()
-		return nil
+		return errQueuedKeyChanged
 	}
 	if err != nil {
 		tx.Rollback()
