@@ -101,6 +101,7 @@ func startRelayUpstream(t *testing.T, serial uint32) *relayUpstream {
 		}
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		if soa, err := pzd.GetSOA(); err == nil && soa != nil {
 			m.Answer = append(m.Answer, soa)
 		}

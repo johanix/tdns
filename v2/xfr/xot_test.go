@@ -378,6 +378,7 @@ func TestKeysXoTProbe(t *testing.T) {
 		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 			m := new(dns.Msg)
 			m.SetReply(r)
+			m.Authoritative = true
 			m.Answer = []dns.RR{soa}
 			_ = w.WriteMsg(m)
 		})}

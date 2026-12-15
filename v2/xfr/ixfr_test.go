@@ -177,6 +177,7 @@ func ixfrAnswer(t *testing.T, serial uint32, msgs ...[]dns.RR) (IxfrOutcome, []d
 		for _, rrs := range msgs {
 			m := new(dns.Msg)
 			m.SetReply(r)
+			m.Authoritative = true
 			m.Answer = rrs
 			_ = w.WriteMsg(m)
 		}
@@ -192,6 +193,7 @@ func TestAxfrInChecksTheClosingSOA(t *testing.T) {
 			for _, rrs := range msgs {
 				m := new(dns.Msg)
 				m.SetReply(r)
+				m.Authoritative = true
 				m.Answer = rrs
 				_ = w.WriteMsg(m)
 			}
@@ -259,6 +261,7 @@ func TestIxfrInATruncatedFullZoneIsRefused(t *testing.T) {
 	up := tcpUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		m.Answer = first
 		_ = w.WriteMsg(m)
 		_ = w.Close() // the rest never comes

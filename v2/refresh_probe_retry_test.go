@@ -55,6 +55,7 @@ func startLossySOAServer(t *testing.T, zone string, serial uint32, drop int) (ad
 			}
 			m := new(dns.Msg)
 			m.SetReply(req)
+			m.Authoritative = true
 			m.Answer = append(m.Answer, &dns.SOA{
 				Hdr:     dns.RR_Header{Name: zone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60},
 				Ns:      "ns." + zone,

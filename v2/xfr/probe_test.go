@@ -35,8 +35,15 @@ func TestProbeTimedOut(t *testing.T) {
 	}
 }
 
-// soaUpstream answers every query over UDP with an SOA owned by owner.
+// soaUpstream answers every query over UDP with an SOA owned by owner, with
+// AA set, as a server that holds the zone does.
 func soaUpstream(t *testing.T, owner string) PeerConf {
+	t.Helper()
+	return soaUpstreamAA(t, owner, true)
+}
+
+// soaUpstreamAA is soaUpstream with the AA bit as given.
+func soaUpstreamAA(t *testing.T, owner string, aa bool) PeerConf {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -49,6 +56,7 @@ func soaUpstream(t *testing.T, owner string) PeerConf {
 		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 			m := new(dns.Msg)
 			m.SetReply(r)
+			m.Authoritative = aa
 			m.Answer = []dns.RR{soa}
 			_ = w.WriteMsg(m)
 		})}
@@ -90,6 +98,21 @@ func TestProbeChecksTheSOAOwner(t *testing.T) {
 	}
 	good := soaUpstream(t, "EXAMPLE.")
 	res = probe(t, Probe{Zone: testZone, Upstreams: []PeerConf{other, good}, Security: &Keys{}, Timeout: time.Second})
+	if res.SOA == nil || res.Peer.Addr != good.Addr {
+		t.Errorf("the next upstream was not asked: %v from %s", res.SOA, res.Peer.Addr)
+	}
+}
+
+// An SOA without AA is not from a server that holds the zone (a cache, or a
+// primary that lost it): it is passed over, and the next upstream is asked.
+func TestProbeRequiresAA(t *testing.T) {
+	cached := soaUpstreamAA(t, testZone, false)
+	res := probe(t, Probe{Zone: testZone, Upstreams: []PeerConf{cached}, Security: &Keys{}, Timeout: time.Second})
+	if res.SOA != nil || !res.Answered || len(res.Unusable) != 1 || !errors.Is(res.Unusable[0].Err, errNotAuthoritative) {
+		t.Errorf("SOA without AA: %v, answered %v, unusable %v", res.SOA, res.Answered, res.Unusable)
+	}
+	good := soaUpstream(t, testZone)
+	res = probe(t, Probe{Zone: testZone, Upstreams: []PeerConf{cached, good}, Security: &Keys{}, Timeout: time.Second})
 	if res.SOA == nil || res.Peer.Addr != good.Addr {
 		t.Errorf("the next upstream was not asked: %v from %s", res.SOA, res.Peer.Addr)
 	}
@@ -174,6 +197,7 @@ func TestProbeRequiresASignedReply(t *testing.T) {
 			Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 				m := new(dns.Msg)
 				m.SetReply(r)
+				m.Authoritative = true
 				m.Answer = []dns.RR{soa}
 				if tsig := r.IsTsig(); signs && tsig != nil {
 					m.SetTsig(tsig.Hdr.Name, tsig.Algorithm, TsigFudge, time.Now().Unix())
@@ -219,6 +243,7 @@ func TestDoTPeerIsNotReachedInPlaintext(t *testing.T) {
 	up = tcpUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) { // plain TCP
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		m.Answer = zone
 		_ = w.WriteMsg(m)
 	})
@@ -284,6 +309,7 @@ func TestProbeSignsWithTheKeyAsItIs(t *testing.T) {
 	signing := primary(func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		m.Answer = []dns.RR{soa}
 		if tsig := r.IsTsig(); tsig != nil {
 			m.SetTsig(tsig.Hdr.Name, tsig.Algorithm, TsigFudge, time.Now().Unix())

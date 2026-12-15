@@ -484,6 +484,7 @@ func startRRListAXFRServer(t *testing.T, zone string, rrs []dns.RR) (string, fun
 	mux.HandleFunc(zone, func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
 		m.SetReply(r)
+		m.Authoritative = true
 		if len(r.Question) == 1 && r.Question[0].Qtype == dns.TypeSOA {
 			m.Answer = []dns.RR{soa}
 			_ = w.WriteMsg(m)
