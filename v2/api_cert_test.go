@@ -1,6 +1,8 @@
 package tdns
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -183,6 +185,9 @@ func TestEnsureDefaultApiCert(t *testing.T) {
 	}
 	if !slices.ContainsFunc(leaf.IPAddresses, net.ParseIP("192.0.2.1").Equal) {
 		t.Errorf("SANs %v lack the listen address", leaf.IPAddresses)
+	}
+	if pub, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P384() {
+		t.Errorf("key %T, want an ECDSA P-384 key", leaf.PublicKey)
 	}
 	before, _ := os.ReadFile(key)
 	if pin, created, err := EnsureDefaultApiCert(cfg, nil); err != nil || created || pin != "" {

@@ -166,7 +166,7 @@ func apiCertLeaf(cert string, addresses []string) (*PKICert, error) {
 		IPs:      ips,
 		Server:   true,
 		Validity: apiCertValidity,
-		Alg:      CertAlgECDSAP256, // what every TLS client takes
+		Alg:      CertAlgECDSAP384, // strong, and every TLS client takes it
 	})
 }
 
