@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 // olderPrimary serves example. at serial, with a name that tells which serial
@@ -68,6 +70,49 @@ func TestAnOlderSerialDoesNotRenewTheCopy(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An older serial confirms the copy only once its zone has replaced it. A
+// signing secondary whose publish is refused keeps serving the copy it held,
+// and that copy must keep expiring: the forced transfer does not renew it.
+func TestAnOlderSerialThatIsNotPublishedDoesNotRenewTheCopy(t *testing.T) {
+	const held = 7
+	authApp(t)
+	up := olderPrimary(t, 5)
+	zd := ixfrTestSecondary(t, olderSerialZone(held, "held"), up.Addr, nil)
+	zd.IncomingSerial, zd.CurrentSerial = held, held
+	last := time.Now().Add(-8 * 24 * time.Hour)
+	zd.LatestRefresh = last
+
+	// A signing zone whose keys another owner holds and has not released: on
+	// a Ready zone every publish is refused (DnssecError), and the copy it
+	// held stays served.
+	zd.Options[OptInlineSigning] = true
+	zd.Options[OptMultiProvider] = true
+	zd.KeyDB = newTestKeyDB(t)
+	zd.DnssecPolicy = &DnssecPolicy{
+		Mode:         DnssecPolicyModeKSKZSK,
+		KSKAlgorithm: dns.ED25519,
+		ZSKAlgorithm: dns.ED25519,
+		SigValidity:  PolicySigValidity{Default: 14 * 86400, DNSKEY: 14 * 86400, DS: 14 * 86400},
+	}
+	installOwner(t, &testOwner{owns: map[string]bool{zd.ZoneName: true}})
+	zd.mu.Lock()
+	zd.Ready = true
+	zd.mu.Unlock()
+
+	if _, err := zd.Refresh(context.Background(), false, false, false, &Config{}); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if !zd.HasError(DnssecError) {
+		t.Fatal("precondition: the publish of the older serial's zone should have been refused")
+	}
+	if owner, err := zd.GetOwner("held.example."); err != nil || owner == nil {
+		t.Errorf("held.example. is not served any more (err %v)", err)
+	}
+	if zd.lastRefresh().After(last) {
+		t.Error("an older serial whose zone was not published renewed the expire clock")
 	}
 }
 

@@ -286,6 +286,11 @@ func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, con
 			} else if force {
 				lg.Debug("forced retransfer regardless of SOA serial", "zone", zd.ZoneName)
 			}
+			// The primaries only had an older serial (doTransfer), so the
+			// probe confirmed nothing, and the copy this refresh started
+			// from: see the re-stamp below.
+			olderOnly := usableSOA && serialNewer(zd.IncomingSerial, upstream_serial)
+			held := zd.publishedSnapshot()
 			updated, err = zd.fetchFromUpstream(ctx, verbose, debug, force, dynamicRRs, conf, gate, marks)
 			if err != nil {
 				// DEBUG: the caller's noteRefreshFailure logs the one ERROR
@@ -301,6 +306,16 @@ func (zd *ZoneData) refresh(ctx context.Context, verbose, debug, force bool, con
 			// exists, and the identity check at the next first bind would
 			// discard a perfectly good confirmation and restart the whole
 			// expire budget from load time.
+			//
+			// An older serial confirms only once its zone has replaced the
+			// copy. A publish refused at signing keeps the old copy served
+			// (the replacement stays staged), and the stamp would name that
+			// copy's serial (servedSerial): it must keep expiring instead.
+			if olderOnly && zd.publishedSnapshot() == held {
+				lg.Warn("the older serial's zone was not published, so the copy served stays unconfirmed",
+					"zone", zd.ZoneName, "upstream_serial", upstream_serial)
+				return updated, nil
+			}
 			zd.noteSuccessfulRefresh(zd.IncomingSerial)
 			return updated, nil // zone updated, no error
 		}
