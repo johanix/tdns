@@ -195,6 +195,13 @@ func (s *Server) AddZone(conf ZoneConfig) (*Served, error) {
 		return out
 	}
 	upstreams := withPort(conf.Upstreams, DefaultPortForPeer)
+	// TLS settings on an upstream that is not reached over TLS would be
+	// passed over, and the zone pulled in the clear.
+	for i := range upstreams {
+		if err := ValidatePeerXoT(&upstreams[i]); err != nil {
+			return nil, fmt.Errorf("xfr: zone %s: upstream %s: %w", name, upstreams[i].Addr, err)
+		}
+	}
 	notify := withPort(conf.Notify, func(PeerConf) string { return "53" })
 	z := &Served{
 		Zone: Zone{
