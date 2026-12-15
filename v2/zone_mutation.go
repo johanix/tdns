@@ -2172,6 +2172,7 @@ func (zd *ZoneData) stageDraftOwnerDeleteLocked(name string) {
 // must publish exactly once belongs in StageBatch, where a refresh of the same
 // zone cannot interleave between two of its writes.
 func (zd *ZoneData) StageRRset(name string, rs core.RRset) {
+	rs = onceEach(rs)
 	zd.mu.Lock()
 	defer zd.mu.Unlock()
 	if zd.isDraftLocked() {
@@ -2337,6 +2338,7 @@ func (s *batchStager) Types(name string) []uint16 {
 }
 
 func (s *batchStager) SetRRset(name string, rs core.RRset) {
+	rs = onceEach(rs)
 	if s.draft {
 		s.zd.stageDraftRRsetLocked(name, rs)
 		return
