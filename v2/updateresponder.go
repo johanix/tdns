@@ -646,12 +646,18 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 		// key's row, to take effect at the promotion as it would have.
 		if s := queuedBootstrapSigner(dur.Status); s != nil && s.BootstrapQueuedDel && zd.KeyDB != nil {
 			if err := zd.KeyDB.keepQueuedKeyDel(s.Name, s.KeyId, &s.Sig0Key.Key); err != nil {
-				lgHandler.Error("could not keep the DEL ANY KEY of a re-sent bootstrap UPDATE",
-					"zone", zd.ZoneName, "signer", s.Name, "keyid", s.KeyId, "err", err)
+				text := "the receiver could not record the DEL ANY KEY; retry"
+				if errors.Is(err, errQueuedKeyChanged) {
+					text = "the key's state changed while this UPDATE was processed; retry"
+					lgHandler.Info("the queued key changed under a re-sent bootstrap UPDATE; answering SERVFAIL for the child to retry",
+						"zone", zd.ZoneName, "signer", s.Name, "keyid", s.KeyId)
+				} else {
+					lgHandler.Error("could not keep the DEL ANY KEY of a re-sent bootstrap UPDATE",
+						"zone", zd.ZoneName, "signer", s.Name, "keyid", s.KeyId, "err", err)
+				}
 				dur.Status.Approved = false
 				setUpdateRcode(m, dns.RcodeServerFailure)
-				edns0.AttachEDEWithExtraText(m, edns0.EDEZoneUpdateNotApplied,
-					"the receiver could not record the DEL ANY KEY; retry")
+				edns0.AttachEDEWithExtraText(m, edns0.EDEZoneUpdateNotApplied, text)
 				w.WriteMsg(m)
 				return err
 			}

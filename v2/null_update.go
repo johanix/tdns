@@ -191,6 +191,11 @@ const (
 	// nullUpdateBucketsSwept is the number of buckets past which full ones
 	// (which say no more than an absent one) are dropped.
 	nullUpdateBucketsSwept = 4096
+	// updateRateLimitSources is the most buckets a limiter holds. Past it a
+	// new source is refused until a sweep makes room, and a sweep runs at
+	// most once a second while the limiter is full. The bootstrap limit is
+	// keyed by source address, which UDP lets anyone spoof.
+	updateRateLimitSources = 1 << 16
 )
 
 type nullUpdateBucket struct {
@@ -212,6 +217,10 @@ type updateRateLimiter struct {
 	// each from many sources) it removes nothing; sweeping again at the next
 	// new key would visit them all again, for every new key.
 	sweepAt int
+	// lastSweep is when the last sweep ran.
+	lastSweep time.Time
+	// maxBuckets is the most buckets held; zero is updateRateLimitSources.
+	maxBuckets int
 	// sweeps counts the sweeps, for tests.
 	sweeps int
 }
@@ -234,7 +243,8 @@ func (l *updateRateLimiter) limits() (float64, time.Duration) {
 
 // allow takes a token from the bucket of child (the null UPDATE limit's key;
 // any other limit's key is whatever it limits by) at now, and reports whether
-// there was one.
+// there was one. A key with no bucket while the limiter holds as many as it
+// may is refused; the buckets it holds keep their tokens.
 func (l *updateRateLimiter) allow(child string, now time.Time) bool {
 	key := core.CanonicalizeName(child)
 	burst, refill := l.limits()
@@ -242,9 +252,19 @@ func (l *updateRateLimiter) allow(child string, now time.Time) bool {
 	defer l.mu.Unlock()
 	b := l.buckets[key]
 	if b == nil {
-		if len(l.buckets) >= max(l.sweepAt, nullUpdateBucketsSwept) {
+		limit := l.maxBuckets
+		if limit <= 0 {
+			limit = updateRateLimitSources
+		}
+		n := len(l.buckets)
+		if n >= min(max(l.sweepAt, nullUpdateBucketsSwept), limit) &&
+			(n < limit || now.Sub(l.lastSweep) >= time.Second) {
 			l.sweepLocked(now)
+			l.lastSweep = now
 			l.sweepAt = max(2*len(l.buckets), nullUpdateBucketsSwept)
+		}
+		if len(l.buckets) >= limit {
+			return false
 		}
 		b = &nullUpdateBucket{tokens: burst, last: now}
 		l.buckets[key] = b
@@ -275,7 +295,7 @@ func (l *updateRateLimiter) reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.buckets = map[string]*nullUpdateBucket{}
-	l.sweepAt, l.sweeps = 0, 0
+	l.sweepAt, l.sweeps, l.lastSweep = 0, 0, time.Time{}
 }
 
 // answerNullUpdate answers a null UPDATE whose signature verified (check 3)

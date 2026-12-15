@@ -967,6 +967,34 @@ func TestUnsignedRoundsEndWhenTheDelegationChanges(t *testing.T) {
 	}
 }
 
+// A DS published during the last round's queries is seen before the key is
+// promoted: the delegation is read once more after the last round.
+func TestUnsignedSeesADSPublishedDuringTheLastRound(t *testing.T) {
+	registerZones(t, cuParentZone(t))
+	changed := cuParentZoneDelegating(t,
+		"child.example. 3600 IN NS ns1.child.example.",
+		"child.example. 3600 IN NS ns.provider.net.",
+		"child.example. 3600 IN DS 12345 15 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	w := newKeyWorld(t)
+	w.servesEverywhere(insecureApex(viaNsTestKey))
+	var once sync.Once
+	w.apexAt = func(ip string, n int) apexAnswer {
+		once.Do(func() { Zones.Set(cuParent, changed) })
+		return insecureApex(viaNsTestKey)
+	}
+	pol := unsignedPolicy()
+	pol.UnsignedRounds = 1
+
+	method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, viaNsTestKey, nil, pol)
+	if method != "" {
+		t.Fatalf("accepted by %s", method)
+	}
+	wantKind(t, reason, nil)
+	if !strings.Contains(reason.Error(), "now holds a DS") || !strings.Contains(reason.Error(), "after round 1 of 1") {
+		t.Errorf("reason %q does not say that a DS was published after round 1", reason)
+	}
+}
+
 // The rollover's DEL ANY KEY takes the child's other keys whatever the case
 // of the name they were stored under: names compare without case (RFC 4343),
 // and a key the DEL left in place stayed authorised while the child was
@@ -1083,6 +1111,43 @@ func TestTheBootstrapLimiterSweepIsAmortised(t *testing.T) {
 	}
 	if len(l.buckets) != 1 {
 		t.Errorf("%d buckets after the sweep, want only the new source's: every other one is full again", len(l.buckets))
+	}
+}
+
+// The limiter holds a bounded number of sources. Past the bound a new
+// source is refused and the sources held keep their allowance; at the bound
+// a sweep runs at most once a second, and makes room once buckets are full
+// again.
+func TestTheLimiterHoldsABoundedNumberOfSources(t *testing.T) {
+	l := &updateRateLimiter{buckets: map[string]*nullUpdateBucket{},
+		burst: 2, refill: time.Minute, maxBuckets: 8}
+	now := time.Now()
+	for i := 0; i < 8; i++ {
+		if !l.allow(fmt.Sprintf("192.0.2.%d", i), now) {
+			t.Fatalf("source %d refused below the bound", i)
+		}
+	}
+	if l.allow("198.51.100.1", now) {
+		t.Error("a new source past the bound was allowed")
+	}
+	if len(l.buckets) != 8 {
+		t.Errorf("%d buckets, want the bound, 8", len(l.buckets))
+	}
+	if !l.allow("192.0.2.0", now) {
+		t.Error("a source the limiter holds lost its allowance")
+	}
+	sweeps := l.sweeps
+	if l.allow("198.51.100.2", now.Add(500*time.Millisecond)) {
+		t.Error("a new source allowed while every bucket is in use")
+	}
+	if l.sweeps != sweeps {
+		t.Errorf("%d sweeps within a second at the bound, want none", l.sweeps-sweeps)
+	}
+	if !l.allow("198.51.100.1", now.Add(3*time.Minute)) {
+		t.Error("a new source refused once the buckets were full again")
+	}
+	if len(l.buckets) != 1 {
+		t.Errorf("%d buckets after the sweep, want only the new source's", len(l.buckets))
 	}
 }
 
