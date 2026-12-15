@@ -184,8 +184,6 @@ func (p DelegationPolicy) allowsUnsigned() bool {
 	return p.hasMechanism("unsigned") && !p.RequireDnssec
 }
 
-// usesMethod reports whether the policy enables validation method m, one of
-// at-apex, via-ns (mechanism at-ns) and unsigned.
 // sameMethods reports whether p and o enable the same validation methods,
 // and are both manual or both not.
 func (p DelegationPolicy) sameMethods(o DelegationPolicy) bool {
@@ -200,6 +198,8 @@ func (p DelegationPolicy) sameMethods(o DelegationPolicy) bool {
 	return true
 }
 
+// usesMethod reports whether the policy enables validation method m, one of
+// at-apex, via-ns (mechanism at-ns) and unsigned.
 func (p DelegationPolicy) usesMethod(m string) bool {
 	switch m {
 	case sig0MethodAtApex:
