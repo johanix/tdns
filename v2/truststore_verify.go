@@ -870,7 +870,9 @@ func (r *childKeyRequest) viaNs(ctx context.Context, d *childDelegation, survey 
 // DS has been published meanwhile, or the NS set is another, the method may
 // no longer be the one that applies (at-apex for a child with a DS), and the
 // rounds would be asking nameservers that are no longer the child's. That is
-// not yet: the next attempt selects the method again.
+// not yet: the next attempt selects the method again. The delegation is read
+// once more after the last round's queries, which take seconds, so a DS
+// published during them is seen before the promotion that follows.
 func (r *childKeyRequest) unsigned(ctx context.Context, d *childDelegation) error {
 	if r.strongerKey != nil {
 		other, method, found, err := r.strongerKey()
@@ -894,17 +896,9 @@ func (r *childKeyRequest) unsigned(ctx context.Context, d *childDelegation) erro
 			if !waitOrDone(ctx, r.pol.UnsignedInterval) {
 				return ctx.Err()
 			}
-			now, err := readChildDelegation(d.parent, d.child)
+			now, err := unsignedDelegationStill(d)
 			if err != nil {
 				return fmt.Errorf("round %d of %d: %w", round, rounds, err)
-			}
-			switch {
-			case now.hasDS:
-				return fmt.Errorf("round %d of %d: %s now holds a DS for %s, which the unsigned method may not be used for",
-					round, rounds, d.parent, d.child)
-			case !now.sameNameservers(d):
-				return fmt.Errorf("round %d of %d: the delegation of %s changed since the first round, from %s to %s",
-					round, rounds, d.child, strings.Join(d.nameservers(), " "), strings.Join(now.nameservers(), " "))
 			}
 			d = now
 		}
@@ -932,7 +926,29 @@ func (r *childKeyRequest) unsigned(ctx context.Context, d *childDelegation) erro
 			first = answers[0].rrset.RRs
 		}
 	}
+	if _, err := unsignedDelegationStill(d); err != nil {
+		return fmt.Errorf("after round %d of %d: %w", rounds, rounds, err)
+	}
 	return nil
+}
+
+// unsignedDelegationStill reads the delegation of d.child again and returns
+// it, or an error (not yet) when the parent now holds a DS for the child or
+// another NS set than d.
+func unsignedDelegationStill(d *childDelegation) (*childDelegation, error) {
+	now, err := readChildDelegation(d.parent, d.child)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case now.hasDS:
+		return nil, fmt.Errorf("%s now holds a DS for %s, which the unsigned method may not be used for",
+			d.parent, d.child)
+	case !now.sameNameservers(d):
+		return nil, fmt.Errorf("the delegation of %s changed since the first round, from %s to %s",
+			d.child, strings.Join(d.nameservers(), " "), strings.Join(now.nameservers(), " "))
+	}
+	return now, nil
 }
 
 // matchKeyRR reports whether any of rrs carries the same KEY as keyRR: "a
