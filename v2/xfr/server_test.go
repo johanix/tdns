@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -107,8 +108,8 @@ func rrs(t *testing.T, text ...string) []dns.RR {
 }
 
 type update struct {
-	snap        *xfr.Snapshot
-	incremental bool
+	snap    *xfr.Snapshot
+	changed []string
 }
 
 func addresses(snap *xfr.Snapshot, name string) []string {
@@ -224,7 +225,7 @@ func TestPrimaryAndSecondary(t *testing.T) {
 		Name:        zone,
 		Upstreams:   []xfr.PeerConf{{Addr: primarySock.addr, Key: keyName}},
 		AllowNotify: acl,
-		OnUpdate:    func(s *xfr.Snapshot, incremental bool) { updates <- update{s, incremental} },
+		OnUpdate:    func(s *xfr.Snapshot, changed []string) { updates <- update{s, changed} },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -261,8 +262,8 @@ func TestPrimaryAndSecondary(t *testing.T) {
 	}
 
 	u := wait(t, updates, "the first copy")
-	if u.incremental || u.snap.Serial != first {
-		t.Errorf("first copy: incremental=%v serial=%d, want a full transfer at %d", u.incremental, u.snap.Serial, first)
+	if u.changed != nil || u.snap.Serial != first {
+		t.Errorf("first copy: changed=%v serial=%d, want a full transfer at %d", u.changed, u.snap.Serial, first)
 	}
 	if got := addresses(u.snap, "a.example."); len(got) != 1 || got[0] != "192.0.2.1" {
 		t.Errorf("a.example. is %v", got)
@@ -281,8 +282,13 @@ func TestPrimaryAndSecondary(t *testing.T) {
 	}
 
 	u = wait(t, updates, "the change")
-	if !u.incremental || u.snap.Serial != second {
-		t.Errorf("change: incremental=%v serial=%d, want a delta at %d", u.incremental, u.snap.Serial, second)
+	if u.changed == nil || u.snap.Serial != second {
+		t.Errorf("change: changed=%v serial=%d, want a delta at %d", u.changed, u.snap.Serial, second)
+	}
+	// The owners the delta reached, the one it emptied included, and the apex
+	// for its SOA.
+	if want := []string{"a.example.", "example.", "gone.example.", "new.example."}; !slices.Equal(u.changed, want) {
+		t.Errorf("changed owners %v, want %v", u.changed, want)
 	}
 	if got := addresses(u.snap, "a.example."); len(got) != 1 || got[0] != "192.0.2.2" {
 		t.Errorf("a.example. is %v", got)
@@ -290,7 +296,7 @@ func TestPrimaryAndSecondary(t *testing.T) {
 	if got := addresses(u.snap, "new.example."); len(got) != 1 {
 		t.Errorf("new.example. is %v", got)
 	}
-	if owner := u.snap.Owner("gone.example."); owner != nil && len(owner.RRtypes.GetOnlyRRSet(dns.TypeA).RRs) > 0 {
+	if u.snap.Owner("gone.example.") != nil {
 		t.Error("gone.example. is still there")
 	}
 	if a, i := atPrimary.axfr.Load(), atPrimary.ixfr.Load(); a != 1 || i != 1 {
@@ -382,8 +388,8 @@ func TestAddAndRemoveWhileRunning(t *testing.T) {
 		Name:        zone,
 		Upstreams:   []xfr.PeerConf{{Addr: primarySock.addr, Key: keyName}},
 		AllowNotify: acl,
-		OnUpdate: func(s *xfr.Snapshot, incremental bool) {
-			updates <- update{s, incremental}
+		OnUpdate: func(s *xfr.Snapshot, changed []string) {
+			updates <- update{s, changed}
 			<-release
 		},
 	}
@@ -445,8 +451,8 @@ func TestAddAndRemoveWhileRunning(t *testing.T) {
 	if _, err := secondary.AddZone(secondaryZone); err != nil {
 		t.Fatal(err)
 	}
-	if u := wait(t, updates, "the copy of the zone added again"); u.incremental || u.snap.Serial != second {
-		t.Errorf("added again: incremental=%v serial=%d, want a full transfer at %d", u.incremental, u.snap.Serial, second)
+	if u := wait(t, updates, "the copy of the zone added again"); u.changed != nil || u.snap.Serial != second {
+		t.Errorf("added again: changed=%v serial=%d, want a full transfer at %d", u.changed, u.snap.Serial, second)
 	}
 
 	if err := primary.RemoveZone(zone); err != nil {
@@ -606,7 +612,7 @@ func TestKeySetWhileRunning(t *testing.T) {
 	if _, err := secondary.AddZone(xfr.ZoneConfig{
 		Name:      zone,
 		Upstreams: []xfr.PeerConf{{Addr: primarySock.addr, Key: keyName}},
-		OnUpdate:  func(s *xfr.Snapshot, incremental bool) { updates <- update{s, incremental} },
+		OnUpdate:  func(s *xfr.Snapshot, changed []string) { updates <- update{s, changed} },
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1066,7 +1072,7 @@ func TestTransferAtTheHeldSerialKeepsTheCopy(t *testing.T) {
 			s := xfr.NewServer(xfr.ServerConfig{Logger: quiet, Timing: xfr.Timing{MinRefresh: 1}})
 			run(t, s)
 			z, err := s.AddZone(xfr.ZoneConfig{Name: zone, Upstreams: []xfr.PeerConf{{Addr: sock.addr}},
-				OnUpdate: func(*xfr.Snapshot, bool) { updates.Add(1) }})
+				OnUpdate: func(*xfr.Snapshot, []string) { updates.Add(1) }})
 			if err != nil {
 				t.Fatal(err)
 			}

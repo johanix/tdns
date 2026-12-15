@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -63,9 +64,13 @@ type ZoneConfig struct {
 	// (ZoneStatus.Refused) and the round's error is a *CapError, then a
 	// *CapHeldError while the zone waits (server_cap.go).
 	MaxRecords int
-	// OnUpdate is called with each new version of a secondary zone.
-	// incremental: it was built from an IXFR delta.
-	OnUpdate func(snap *Snapshot, incremental bool)
+	// OnUpdate is called with each new version of a secondary zone. When the
+	// version was built from an IXFR delta, changed lists the owners where it
+	// may differ from the one before: the apex and each owner the delta added or
+	// removed a record at, in canonical form and sorted. An owner whose last
+	// record was removed is in changed and not in snap. changed is nil when the
+	// whole zone was transferred: then any owner may differ.
+	OnUpdate func(snap *Snapshot, changed []string)
 	// OnStatus is called for a secondary when its state changes (loaded,
 	// expired, back) and when it starts or stops failing; Served.Status has the
 	// same at any time. It is called from the zone's refresh loop, between
@@ -612,7 +617,7 @@ func (z *Served) refresh(ctx context.Context, told *reported) (time.Duration, er
 		have = nil // gone back: the whole zone is taken, as if never loaded
 	}
 
-	next, incremental, err := z.pull(ctx, res.Peer, have)
+	next, changed, err := z.pull(ctx, res.Peer, have)
 	if err != nil {
 		var capErr *CapError
 		switch {
@@ -631,7 +636,7 @@ func (z *Served) refresh(ctx context.Context, told *reported) (time.Duration, er
 		z.endCapHold()
 		z.failed = false
 		if z.conf.OnUpdate != nil {
-			z.conf.OnUpdate(next, incremental)
+			z.conf.OnUpdate(next, changed)
 		}
 		z.notify()
 		have = next
@@ -698,7 +703,7 @@ func (z *Served) resolveUpstreams(ctx context.Context) {
 
 // pull transfers from up: by IXFR when there is a copy to apply a delta to, by
 // AXFR otherwise or when the delta cannot be used. A nil snapshot with no error
-// means there was nothing newer.
+// means there was nothing newer. changed is as OnUpdate gets it.
 //
 // The zone's record cap stops either, with a *CapError. An IXFR answer over
 // the cap that is a difference sequence measures a change, not the zone -- one
@@ -706,7 +711,7 @@ func (z *Served) resolveUpstreams(ctx context.Context) {
 // the whole zone is asked for, under the same cap. One that is the whole zone,
 // or whose result is over the cap, measures the zone: an AXFR would bring the
 // same zone, and is not asked for.
-func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapshot, bool, error) {
+func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapshot, []string, error) {
 	ctx, cancel := context.WithTimeout(ctx, z.server.cfg.Timing.TransferTimeout)
 	defer cancel()
 	in := Inbound{Security: z.server.cfg.Security, Sources: z.conf.Sources, SourceTier: "zone",
@@ -718,47 +723,50 @@ func (z *Served) pull(ctx context.Context, up PeerConf, have *Snapshot) (*Snapsh
 	defer z.mu.Unlock()
 
 	if have != nil {
-		next, incremental, err := z.pullIxfr(ctx, scratch, up, have, in)
+		next, changed, err := z.pullIxfr(ctx, scratch, up, have, in)
 		var capErr *CapError
 		if err == nil || ctx.Err() != nil || errors.Is(err, errStepsBack) ||
 			(errors.As(err, &capErr) && (!capErr.Delta || capErr.Result)) {
-			return next, incremental, err
+			return next, changed, err
 		}
 		lg.Warn("xfr: IXFR failed; asking for the whole zone", "zone", z.ZoneName, "upstream", up.Addr, "err", err)
 	}
 	serial, records, err := scratch.AxfrIn(ctx, up, in)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	if past, err := goesPast(have, serial); !past {
-		return nil, false, err
+		return nil, nil, err
 	}
 	next, err := z.install(ctx, scratch.Data, serial, records)
-	return next, false, err
+	return next, nil, err
 }
 
-func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have *Snapshot, in Inbound) (*Snapshot, bool, error) {
+func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have *Snapshot, in Inbound) (*Snapshot, []string, error) {
 	outcome, rrs, err := scratch.IxfrIn(ctx, up, have.Serial, in)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	switch outcome {
 	case IxfrDelta:
 		delta, err := ApplyIxfr(z.ZoneName, have, rrs, have.Serial)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		if past, err := goesPast(have, delta.Serial); !past {
-			return nil, false, err
+			return nil, nil, err
 		}
 		// Kept, not recounted: the copy's count moved by what the delta
 		// changed.
 		records := have.Records - int64(delta.Removed) + int64(delta.Added)
 		if err := resultOverCap(z.ZoneName, up.Addr, delta.Serial, records, in.MaxRecords); err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		next, err := z.install(ctx, delta.Data, delta.Serial, records)
-		return next, true, err
+		if err != nil {
+			return nil, nil, err
+		}
+		return next, slices.Sorted(maps.Keys(delta.Touched)), nil
 	case IxfrFullZone:
 		scratch.Data = core.NewNameMap[OwnerData]()
 		seen := false
@@ -767,23 +775,23 @@ func (z *Served) pullIxfr(ctx context.Context, scratch *Zone, up PeerConf, have 
 		}
 		soa, err := scratch.TransferredApexSOA(up.Addr)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		if past, err := goesPast(have, soa.Serial); !past {
-			return nil, false, err
+			return nil, nil, err
 		}
 		// Everything received less the closing SOA, as for an AXFR; the
 		// stream was held to the cap as it came in.
 		next, err := z.install(ctx, scratch.Data, soa.Serial, int64(len(rrs)-1))
-		return next, false, err
+		return next, nil, err
 	default: // up to date: its answer is one SOA
 		if len(rrs) > 0 {
 			if soa, ok := rrs[0].(*dns.SOA); ok {
 				_, err := goesPast(have, soa.Serial)
-				return nil, false, err
+				return nil, nil, err
 			}
 		}
-		return nil, false, nil
+		return nil, nil, nil
 	}
 }
 
