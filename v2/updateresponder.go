@@ -135,6 +135,9 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 	w := dns.ResponseWriter(slw)
 	r := dur.Msg
 	qname := dur.Qname
+	if dur.Status != nil && dur.Status.SourceAddr == "" && dur.ResponseWriter != nil {
+		dur.Status.SourceAddr = remoteIP(dur.ResponseWriter.RemoteAddr())
+	}
 
 	m := new(dns.Msg)
 	m.SetReply(r)
@@ -500,6 +503,20 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 		return err
 	}
 
+	// The bootstrap UPDATE rate limit, per source address (§"Denial of
+	// Service"). Taken once the self-signature has verified, so that only a
+	// bootstrap UPDATE that would make the receiver store a key and verify it
+	// counts, and before anything is stored. A re-send for a key already
+	// queued makes the receiver neither store nor verify anything, and is not
+	// counted. Every key upload not signed by a trusted key is such a
+	// bootstrap, whatever its signature type says: the re-upload of a key
+	// whose row kept DnssecValidated is "by-dnssec-validated", and is stored
+	// untrusted and verified all the same.
+	if dur.Status.Type == updateTypeTruststore && !dur.Status.ValidatedByTrustedKey && !dur.Status.BootstrapQueued &&
+		!bootstrapUpdates.allow(bootstrapSourceKey(dur.Status.SourceAddr), time.Now()) {
+		return zd.refuseRateLimitedBootstrap(w, m, dur.Status)
+	}
+
 	lgHandler.Info("update status", "type", dur.Status.Type, "rcode", dur.Status.ValidationRcode, "validated", dur.Status.Validated, "trusted", dur.Status.ValidatedByTrustedKey, "signer", dur.Status.SignerName)
 
 	// Check 5 (authorization): a delegation-management UPDATE signed by a
@@ -614,6 +631,39 @@ func UpdateResponder(ctx context.Context, dur *DnsUpdateRequest, updateq chan Up
 			refuseUnrecordedUpdate(w, m, dur.Status)
 			return err
 		}
+	}
+
+	// A bootstrap UPDATE re-sent for a key that is already queued for
+	// validation: NOERROR, and nothing is handed to the ZoneUpdater, so the
+	// stored key and the verification already under way are left alone
+	// (reBootstrapDecision). Its signature's inception was recorded above.
+	if dur.Status.BootstrapQueued {
+		// One thing a re-send can add: the DEL ANY KEY of the ceremony, when
+		// the upload that queued the key was a plain ADD. It is kept on the
+		// key's row, to take effect at the promotion as it would have.
+		if s := queuedBootstrapSigner(dur.Status); s != nil && s.BootstrapQueuedDel && zd.KeyDB != nil {
+			if err := zd.KeyDB.keepQueuedKeyDel(s.Name, s.KeyId, &s.Sig0Key.Key); err != nil {
+				text := "the receiver could not record the DEL ANY KEY; retry"
+				if errors.Is(err, errQueuedKeyChanged) {
+					text = "the key's state changed while this UPDATE was processed; retry"
+					lgHandler.Info("the queued key changed under a re-sent bootstrap UPDATE; answering SERVFAIL for the child to retry",
+						"zone", zd.ZoneName, "signer", s.Name, "keyid", s.KeyId)
+				} else {
+					lgHandler.Error("could not keep the DEL ANY KEY of a re-sent bootstrap UPDATE",
+						"zone", zd.ZoneName, "signer", s.Name, "keyid", s.KeyId, "err", err)
+				}
+				dur.Status.Approved = false
+				setUpdateRcode(m, dns.RcodeServerFailure)
+				edns0.AttachEDEWithExtraText(m, edns0.EDEZoneUpdateNotApplied, text)
+				w.WriteMsg(m)
+				return err
+			}
+		}
+		lgHandler.Info("bootstrap UPDATE re-sent for a key already queued for validation; answering NOERROR, key and verification left as they are",
+			"zone", zd.ZoneName, "child", dur.Status.ChildZone, "signer", dur.Status.SignerName)
+		setUpdateRcode(m, dns.RcodeSuccess)
+		w.WriteMsg(m)
+		return nil
 	}
 
 	// dump.P(dur.Status)

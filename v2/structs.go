@@ -1491,6 +1491,13 @@ type Sig0Key struct {
 	// §"Replay"). Persisted in Sig0TrustStore.last_inception, so it survives
 	// a restart.
 	LastInception uint32 `json:",omitempty"`
+	// Method is how a trusted child key came to be trusted: at-apex, via-ns
+	// or unsigned (the bootstrap methods of
+	// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Bootstrapping the
+	// Child's Key"), manual (an operator), rollover (an UPDATE signed by the
+	// child's trusted key), file or keystore. Empty for a key that is not
+	// trusted yet, or trusted before the method was recorded.
+	Method string `json:",omitempty"`
 	// ApiOwner is set in keystore listings only: the API owner of the zone
 	// the key belongs to, or "-" when that zone is not served here.
 	ApiOwner string `json:",omitempty"`
@@ -1587,6 +1594,17 @@ type Sig0UpdateSigner struct {
 	// cooldown when this signer's update was a re-bootstrap refused for it
 	// alone (reBootstrapDecision); zero otherwise.
 	ReBootstrapTooSoon time.Duration
+	// BootstrapQueued: this signer's update is a bootstrap UPDATE re-sent
+	// for a key that is already queued for validation (reBootstrapDecision).
+	// It is answered NOERROR. It neither replaces the stored key nor starts
+	// another verification; its signature's inception is recorded as the
+	// key's last accepted one, and a DEL ANY KEY it carries is kept
+	// (BootstrapQueuedDel).
+	BootstrapQueued bool
+	// BootstrapQueuedDel: that re-sent bootstrap UPDATE carries the DEL ANY
+	// KEY of the ceremony, which the responder keeps on the queued key's row
+	// for its promotion (KeyDB.keepQueuedKeyDel).
+	BootstrapQueuedDel bool
 }
 
 // The UpdateStatus is used to track the evolving status of
@@ -1636,10 +1654,19 @@ type UpdateStatus struct {
 	// RejectionEDEText replaces the code's standard EXTRA-TEXT when it says
 	// more, such as how long to wait. Empty gives the standard text.
 	RejectionEDEText string
-	Msg              string
-	Error            bool
-	ErrorMsg         string
-	Status           bool
+	// SourceAddr is the IP address the UPDATE came from, without the port,
+	// for the per-source rate limit on bootstrap UPDATEs. Empty when the
+	// transport gives none.
+	SourceAddr string
+	// BootstrapQueued: a bootstrap UPDATE for a key that is already queued
+	// for validation (Sig0UpdateSigner.BootstrapQueued). The responder
+	// answers it NOERROR itself and hands nothing to the ZoneUpdater; it
+	// records the signature's inception and keeps a DEL ANY KEY.
+	BootstrapQueued bool
+	Msg             string
+	Error           bool
+	ErrorMsg        string
+	Status          bool
 }
 
 type NotifyStatus struct {

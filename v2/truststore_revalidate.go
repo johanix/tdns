@@ -137,7 +137,7 @@ func (kdb *KeyDB) revalidateChildKey(tx *Tx, child string, keyid uint16, trigger
 	case sk.ValidationFailed:
 		resp.Msg = fmt.Sprintf("SIG(0) key %d for %s still failed validation: %s", keyid, child, sk.ValidationError)
 	default:
-		resp.Msg = fmt.Sprintf("verification of SIG(0) key %d for %s ended without a verdict; see the log", keyid, child)
+		resp.Msg = fmt.Sprintf("verification of SIG(0) key %d for %s ended with no verdict recorded; the key stays known, see the log", keyid, child)
 	}
 	return resp, nil
 }

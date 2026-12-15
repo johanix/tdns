@@ -428,6 +428,18 @@ func dbMigrateSchema(db *sql.DB) {
 		// UPDATE with an earlier one is refused across a restart too. Zero is
 		// "none recorded yet", which is what every existing row has.
 		{"Sig0TrustStore", "last_inception", "ALTER TABLE Sig0TrustStore ADD COLUMN last_inception INTEGER NOT NULL DEFAULT 0"},
+		// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Bootstrapping the
+		// Child's Key". method: how the key came to be trusted (at-apex,
+		// via-ns, unsigned, manual, rollover, file, keystore); '' for a key
+		// not trusted yet, and for every existing row, whose method was not
+		// recorded. replaces_others: the key came in a bootstrap UPDATE whose
+		// DEL ANY KEY takes effect when the key is promoted. known_since: when
+		// a key became known, for the bounds on known keys; 0 on an existing
+		// row, which the child key sweep stamps with the time it first sees
+		// it.
+		{"Sig0TrustStore", "method", "ALTER TABLE Sig0TrustStore ADD COLUMN method TEXT NOT NULL DEFAULT ''"},
+		{"Sig0TrustStore", "replaces_others", "ALTER TABLE Sig0TrustStore ADD COLUMN replaces_others INTEGER NOT NULL DEFAULT 0"},
+		{"Sig0TrustStore", "known_since", "ALTER TABLE Sig0TrustStore ADD COLUMN known_since INTEGER NOT NULL DEFAULT 0"},
 	}
 
 	for _, m := range migrations {

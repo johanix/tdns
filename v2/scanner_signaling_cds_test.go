@@ -14,7 +14,7 @@ import (
 // owners. core.RRsetDiffer compares whole RRs, and dns.IsDuplicate compares the
 // owner name before the RDATA, so comparing them as they arrive can only ever
 // report a difference -- which made the at-ns CDS bootstrap impossible to
-// complete. cdsAtChildOwner re-owns the signaling copy first.
+// complete. signalCopyAtChildOwner re-owns the signaling copy first.
 //
 // A test written with equal owners passes with or without the fix, so the
 // owners here differ on purpose.
@@ -59,7 +59,7 @@ func TestCdsAtChildOwnerMatchesApexCDS(t *testing.T) {
 	}
 
 	// The fix: re-owned onto the child, the same RDATA matches.
-	norm := cdsAtChildOwner(sig, testSignalCDSChild)
+	norm := signalCopyAtChildOwner(sig, testSignalCDSChild)
 	if changed, adds, removes := core.RRsetDiffer(testSignalCDSChild, norm.RRs, apex,
 		dns.TypeCDS, lg, false, false); changed {
 		t.Fatalf("signaling CDS re-owned onto %s should match the apex CDS: adds=%d removes=%d",
@@ -74,7 +74,7 @@ func TestCdsAtChildOwnerStillDetectsDifferentRdata(t *testing.T) {
 	apex := []dns.RR{mustCDS(t, testSignalCDSChild, testSignalCDSRdata)}
 	sig := signalingRRset(t, testSignalCDSOwner, testSignalCDSOtherR)
 
-	norm := cdsAtChildOwner(sig, testSignalCDSChild)
+	norm := signalCopyAtChildOwner(sig, testSignalCDSChild)
 	if changed, _, _ := core.RRsetDiffer(testSignalCDSChild, norm.RRs, apex,
 		dns.TypeCDS, lg, false, false); !changed {
 		t.Fatal("a signaling CDS with different RDATA must still be reported as differing")
@@ -85,7 +85,7 @@ func TestCdsAtChildOwnerStillDetectsDifferentRdata(t *testing.T) {
 func TestCdsAtChildOwnerDoesNotMutateInput(t *testing.T) {
 	sig := signalingRRset(t, testSignalCDSOwner, testSignalCDSRdata)
 
-	norm := cdsAtChildOwner(sig, testSignalCDSChild)
+	norm := signalCopyAtChildOwner(sig, testSignalCDSChild)
 
 	if got := sig.RRs[0].Header().Name; got != testSignalCDSOwner {
 		t.Errorf("input RR owner was rewritten to %q; a cached RRset would be corrupted", got)
@@ -105,7 +105,7 @@ func TestCdsAtChildOwnerDoesNotMutateInput(t *testing.T) {
 }
 
 func TestCdsAtChildOwnerNil(t *testing.T) {
-	if got := cdsAtChildOwner(nil, testSignalCDSChild); got != nil {
-		t.Errorf("cdsAtChildOwner(nil) = %v, want nil", got)
+	if got := signalCopyAtChildOwner(nil, testSignalCDSChild); got != nil {
+		t.Errorf("signalCopyAtChildOwner(nil) = %v, want nil", got)
 	}
 }

@@ -174,8 +174,23 @@ func (zd *ZoneData) ValidateUpdate(ctx context.Context, r *dns.Msg, wire []byte,
 				continue
 			}
 			// Known, untrusted, and uploading itself again: a re-bootstrap,
-			// which starts verification over exactly as a first upload does.
-			reupload, tooSoon := reBootstrapDecision(r.Ns, sig, sig0key, time.Now())
+			// which starts verification over exactly as a first upload does,
+			// unless the key is still queued. That is answered NOERROR, and
+			// neither replaces the key nor starts another verification: only
+			// the signature's inception is recorded, and a DEL ANY KEY kept.
+			reupload, tooSoon, queued := reBootstrapDecision(r.Ns, sig, sig0key, time.Now())
+			if queued {
+				lgDns.Info("ValidateUpdate: bootstrap UPDATE re-sent for a key already queued for validation",
+					"signer", signername, "keyid", keyid)
+				copied := *sig0key
+				copied.Source = "child-key-upload"
+				_, hasDel, _ := bootstrapCeremony(r.Ns)
+				us.Signers = append(us.Signers, Sig0UpdateSigner{Name: signername, KeyId: keyid, Sig: sig, Sig0Key: &copied,
+					BootstrapQueued: true, BootstrapQueuedDel: hasDel})
+				us.Data = "key"
+				us.Type = "TRUSTSTORE-UPDATE"
+				continue
+			}
 			if reupload != nil {
 				lgDns.Info("ValidateUpdate: untrusted key re-uploaded through the bootstrap ceremony; verification starts over",
 					"signer", signername, "keyid", keyid, "validation_failed", sig0key.ValidationFailed)
@@ -493,6 +508,24 @@ func (zd *ZoneData) TrustUpdate(r *dns.Msg, us *UpdateStatus) error {
 			lgDns.Info("TrustUpdate: update signed by trusted SIG(0) key", "signer", key.Name, "keyid", key.KeyId)
 			us.SignatureType = "by-trusted"
 			us.ValidatedByTrustedKey = true
+			return nil
+		}
+	}
+	// No trusted key's signature verified. Only then is the UPDATE read as a
+	// bootstrap: a trusted key that signed it decides, whatever the order of
+	// the SIG RRs, or a rollover signed by the old key and the new one would
+	// be taken for the new key's bootstrap when the new key's SIG came first.
+	for _, key := range us.Signers {
+		if !key.Validated {
+			continue
+		}
+		// A bootstrap UPDATE re-sent for a key already queued: the
+		// self-signature of a bootstrap, answered NOERROR by the responder,
+		// which leaves the stored key and its verification as they are
+		// (reBootstrapDecision).
+		if key.BootstrapQueued {
+			us.SignatureType = "self-signed"
+			us.BootstrapQueued = true
 			return nil
 		}
 		if key.Sig0Key.DnssecValidated {
