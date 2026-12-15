@@ -620,7 +620,8 @@ with the `config update --cert` that gives it some, and so is a plain
 tdns-cli client init
 ```
 
-It writes a self-signed certificate and its key (mode 0600) to
+It writes a self-signed certificate (ECDSA P-384, unless `--algorithm`
+names another) and its key (mode 0600) to
 `~/.config/tdns/certs/client.crt` and `client.key` (for root,
 `/etc/tdns/certs/client.crt` and `.key`), and prints its pin and the line
 that enrolls it on a daemon (`config add` does both for a daemon on the same
