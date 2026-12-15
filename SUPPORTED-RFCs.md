@@ -209,7 +209,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
   method of draft-ietf-dnsop-delegation-mgmt-via-ddns-03, for a child with no
   DS, before its bootstrapped key is trusted. Every out-of-bailiwick NS's
   signaling name must hold a DNSSEC-validated copy, and the apex `KEY` RRset
-  from every address of every NS must equal it. That name belongs to `draft-ietf-dnsop-delegation-mgmt-via-ddns`, which
+  from every NS (at the first of its addresses that answers) must equal it. That name belongs to `draft-ietf-dnsop-delegation-mgmt-via-ddns`, which
   reuses the `_signal` label RFC 9615 registered in the "Underscored and
   Globally Scoped DNS Node Names" registry (RFC 8552).
 - **Producer** (`tdns/v2/signal_republish.go`): tdns publishes at these names for

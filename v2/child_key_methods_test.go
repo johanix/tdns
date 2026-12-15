@@ -62,11 +62,11 @@ func sortedApex(apex []string) string {
 	return strings.Join(out, " ")
 }
 
-// at-apex asks every address of every nameserver in the parent's delegation,
-// and accepts when every answer is DNSSEC-secure, signed by the child, the
-// same, and holds the offered key. A DS selects it; no signaling name is
-// asked.
-func TestAtApexAcceptsAKeyEveryAddressServesSecurely(t *testing.T) {
+// at-apex asks every nameserver in the parent's delegation, once, at the
+// first of its addresses that answers, and accepts when every answer is
+// DNSSEC-secure, signed by the child, the same, and holds the offered key. A
+// DS selects it; no signaling name is asked.
+func TestAtApexAcceptsAKeyEveryNameserverServesSecurely(t *testing.T) {
 	registerZones(t, dsParent(t))
 	w := newKeyWorld(t)
 	w.servesEverywhere(secureApex(atNsTestKey))
@@ -76,8 +76,8 @@ func TestAtApexAcceptsAKeyEveryAddressServesSecurely(t *testing.T) {
 		t.Fatalf("method %q reason %v, want at-apex and accepted", method, reason)
 	}
 	apex, signals := w.asked()
-	if got, want := sortedApex(apex), sortedApex([]string{wInChildV4, wInChildV6, wProviderIP}); got != want {
-		t.Errorf("asked %s at the apex, want every address of every nameserver: %s", got, want)
+	if got, want := sortedApex(apex), sortedApex([]string{wInChildV4, wProviderIP}); got != want {
+		t.Errorf("asked %s at the apex, want each nameserver once, at its first address: %s", got, want)
 	}
 	if len(signals) != 0 {
 		t.Errorf("asked signaling names %v for a child with a DS", signals)
@@ -214,8 +214,9 @@ func TestSignalingRecordsRuleOutUnsigned(t *testing.T) {
 	}
 }
 
-// unsigned asks every address of every nameserver, over TCP, in every round.
-func TestUnsignedAsksEveryAddressInEveryRound(t *testing.T) {
+// unsigned asks every nameserver, at the first of its addresses that
+// answers, over TCP, in every round.
+func TestUnsignedAsksEveryNameserverInEveryRound(t *testing.T) {
 	registerZones(t, cuParentZone(t))
 	w := newKeyWorld(t)
 	w.servesEverywhere(insecureApex(atNsTestKey))
@@ -224,10 +225,13 @@ func TestUnsignedAsksEveryAddressInEveryRound(t *testing.T) {
 	if method != sig0MethodUnsigned || reason != nil {
 		t.Fatalf("method %q reason %v, want unsigned and accepted", method, reason)
 	}
-	for _, ip := range []string{wInChildV4, wInChildV6, wProviderIP} {
+	for _, ip := range []string{wInChildV4, wProviderIP} {
 		if w.apexCalls[ip] != 3 {
 			t.Errorf("%s asked %d times, want once in each of 3 rounds", ip, w.apexCalls[ip])
 		}
+	}
+	if n := w.apexCalls[wInChildV6]; n != 0 {
+		t.Errorf("%s asked %d times, want never: the nameserver's first address answers", wInChildV6, n)
 	}
 }
 
@@ -1241,11 +1245,12 @@ func aOnlyGlueParent(t *testing.T) *ZoneData {
 	})
 }
 
-// The owner's rule for "all IP addresses" (2026-12-15), at-apex and via-ns:
+// The owner's rules for "all IP addresses" (2026-12-15), at-apex and via-ns:
 // each address is asked over UDP, and again over TCP when UDP brings no
 // response or a truncated one. An address that answers neither is
-// unreachable, and skipped; one that answers is held to what it answers. At
-// least one address must answer, or it is silence.
+// unreachable, and the nameserver's next address is asked; a nameserver
+// unreachable at every address is skipped. One that answers is held to what
+// it answers. At least one nameserver must answer, or it is silence.
 func TestTheAddressesAreAskedOverUDPThenTCP(t *testing.T) {
 	t.Run("an address silent over UDP answers over TCP, and counts", func(t *testing.T) {
 		registerZones(t, dsParent(t))
@@ -1308,18 +1313,38 @@ func TestTheAddressesAreAskedOverUDPThenTCP(t *testing.T) {
 			w.servesEverywhere(insecureApex(atNsTestKey))
 		}, sig0MethodViaNs},
 	} {
-		t.Run(m.name+": an address that answers neither is skipped while another answers", func(t *testing.T) {
+		t.Run(m.name+": an address that answers neither is passed over for the next", func(t *testing.T) {
 			registerZones(t, m.zone(t))
 			w := newKeyWorld(t)
 			m.world(w)
+			w.apex[wInChildV4] = apexAnswer{silent: true}
+
+			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, m.pol)
+			if method != m.want || reason != nil {
+				t.Fatalf("method %q reason %v, want %s and accepted", method, reason, m.want)
+			}
+			if got := strings.Join(w.transports[wInChildV4], " "); got != "udp tcp" {
+				t.Errorf("the unreachable address was asked over %q, want udp, then tcp", got)
+			}
+			if len(w.transports[wInChildV6]) == 0 {
+				t.Errorf("%s, the nameserver's next address, was not asked", wInChildV6)
+			}
+		})
+		t.Run(m.name+": a nameserver that answers at no address is skipped while another answers", func(t *testing.T) {
+			registerZones(t, m.zone(t))
+			w := newKeyWorld(t)
+			m.world(w)
+			w.apex[wInChildV4] = apexAnswer{silent: true}
 			w.apex[wInChildV6] = apexAnswer{silent: true}
 
 			method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, m.pol)
 			if method != m.want || reason != nil {
 				t.Fatalf("method %q reason %v, want %s and accepted", method, reason, m.want)
 			}
-			if got := strings.Join(w.transports[wInChildV6], " "); got != "udp tcp" {
-				t.Errorf("the unreachable address was asked over %q, want udp, then tcp", got)
+			for _, ip := range []string{wInChildV4, wInChildV6} {
+				if got := strings.Join(w.transports[ip], " "); got != "udp tcp" {
+					t.Errorf("%s was asked over %q, want udp, then tcp", ip, got)
+				}
 			}
 		})
 		t.Run(m.name+": nothing answering is silence", func(t *testing.T) {
@@ -1340,15 +1365,27 @@ func TestTheAddressesAreAskedOverUDPThenTCP(t *testing.T) {
 			}
 		})
 	}
-	t.Run("unsigned asks over TCP only, and does not skip", func(t *testing.T) {
+	t.Run("unsigned passes over a silent address for the next", func(t *testing.T) {
 		registerZones(t, cuParentZone(t))
 		w := newKeyWorld(t)
 		w.servesEverywhere(insecureApex(atNsTestKey))
+		w.apex[wInChildV4] = apexAnswer{silent: true}
+
+		method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, unsignedPolicy())
+		if method != sig0MethodUnsigned || reason != nil {
+			t.Fatalf("method %q reason %v, want unsigned and accepted", method, reason)
+		}
+	})
+	t.Run("unsigned asks over TCP only, and does not skip a silent nameserver", func(t *testing.T) {
+		registerZones(t, cuParentZone(t))
+		w := newKeyWorld(t)
+		w.servesEverywhere(insecureApex(atNsTestKey))
+		w.apex[wInChildV4] = apexAnswer{silent: true}
 		w.apex[wInChildV6] = apexAnswer{silent: true}
 
 		method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, unsignedPolicy())
 		if method != "" {
-			t.Fatalf("accepted by %s with an address silent", method)
+			t.Fatalf("accepted by %s with a nameserver silent", method)
 		}
 		wantKind(t, reason, errChildKeySilent)
 		for ip, transports := range w.transports {
@@ -1361,12 +1398,13 @@ func TestTheAddressesAreAskedOverUDPThenTCP(t *testing.T) {
 	})
 }
 
-// Glue in one address family does not stop the lookup of the other: the
-// parent's A glue for the nameserver inside the child, and the AAAA the IMR
-// finds for it, are all asked. A lookup that fails adds no addresses of its
-// family and does not fail the check.
-func TestGlueInOneFamilyStillLooksUpTheOther(t *testing.T) {
-	t.Run("A glue only: AAAA looked up and asked", func(t *testing.T) {
+// The owner's rules for a nameserver's addresses (2026-12-15): the glue the
+// parent holds is asked first, and an address family it holds no glue in is
+// looked up only when no address before has answered. When the lookup of one
+// family fails, the other is tried. There is no bound on how many addresses
+// of a nameserver are asked: they are asked until one answers.
+func TestANameserversAddressesAreAskedUntilOneAnswers(t *testing.T) {
+	t.Run("A glue answers: AAAA not looked up", func(t *testing.T) {
 		registerZones(t, aOnlyGlueParent(t))
 		w := newKeyWorld(t)
 		w.servesEverywhere(secureApex(atNsTestKey))
@@ -1375,8 +1413,24 @@ func TestGlueInOneFamilyStillLooksUpTheOther(t *testing.T) {
 		if method != sig0MethodAtApex || reason != nil {
 			t.Fatalf("method %q reason %v, want at-apex and accepted", method, reason)
 		}
+		for _, l := range w.lookedUp {
+			if strings.HasPrefix(l, "ns1.child.example./") {
+				t.Errorf("looked up %s, for a nameserver whose A glue answers", l)
+			}
+		}
+	})
+	t.Run("A glue silent: AAAA looked up and asked", func(t *testing.T) {
+		registerZones(t, aOnlyGlueParent(t))
+		w := newKeyWorld(t)
+		w.servesEverywhere(secureApex(atNsTestKey))
+		w.apex[wInChildV4] = apexAnswer{silent: true}
+
+		method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+		if method != sig0MethodAtApex || reason != nil {
+			t.Fatalf("method %q reason %v, want at-apex and accepted", method, reason)
+		}
 		if len(w.transports[wInChildV6]) == 0 {
-			t.Errorf("%s, the AAAA of a nameserver with A glue only, was not asked", wInChildV6)
+			t.Errorf("%s, the AAAA of a nameserver whose A glue is silent, was not asked", wInChildV6)
 		}
 		for _, l := range w.lookedUp {
 			if l == "ns1.child.example./A" {
@@ -1384,16 +1438,34 @@ func TestGlueInOneFamilyStillLooksUpTheOther(t *testing.T) {
 			}
 		}
 	})
-	t.Run("a failed lookup of one family", func(t *testing.T) {
-		registerZones(t, aOnlyGlueParent(t))
+	t.Run("a failed lookup of one family: the other is tried", func(t *testing.T) {
+		registerZones(t, dsParent(t))
 		w := newKeyWorld(t)
 		w.servesEverywhere(secureApex(atNsTestKey))
-		w.addrFail["ns1.child.example./AAAA"] = true
-		w.addrFail["ns.provider.net./AAAA"] = true
+		const providerV6 = "2001:db8::7"
+		w.addrs["ns.provider.net."] = []string{wProviderIP, providerV6}
+		w.apex[providerV6] = secureApex(atNsTestKey)
+		w.addrFail["ns.provider.net./A"] = true
 
 		method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
 		if method != sig0MethodAtApex || reason != nil {
-			t.Fatalf("method %q reason %v, want at-apex and accepted: the other family has addresses", method, reason)
+			t.Fatalf("method %q reason %v, want at-apex and accepted: the other family has an address", method, reason)
+		}
+		if len(w.transports[providerV6]) == 0 {
+			t.Errorf("%s, the provider's AAAA, was not asked after its A lookup failed", providerV6)
+		}
+	})
+	t.Run("a failed lookup and the other family unreachable: silence, not skipped", func(t *testing.T) {
+		registerZones(t, dsParent(t))
+		w := newKeyWorld(t)
+		w.servesEverywhere(secureApex(atNsTestKey))
+		w.addrFail["ns.provider.net./AAAA"] = true
+		w.apex[wProviderIP] = apexAnswer{silent: true}
+
+		_, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+		wantKind(t, reason, errChildKeySilent)
+		if !strings.Contains(reason.Error(), "ns.provider.net. did not answer at any address") {
+			t.Errorf("reason %q does not say the provider answered at no address", reason)
 		}
 	})
 	t.Run("both families fail", func(t *testing.T) {
@@ -1407,6 +1479,29 @@ func TestGlueInOneFamilyStillLooksUpTheOther(t *testing.T) {
 		wantKind(t, reason, errChildKeySilent)
 		if !strings.Contains(reason.Error(), "ns.provider.net.: no address to ask: A: SERVFAIL; AAAA: SERVFAIL") {
 			t.Errorf("reason %q does not say both lookups failed", reason)
+		}
+	})
+	t.Run("no bound: twenty silent addresses, then one that answers", func(t *testing.T) {
+		registerZones(t, dsParent(t))
+		w := newKeyWorld(t)
+		w.servesEverywhere(secureApex(atNsTestKey))
+		var addrs []string
+		for i := 1; i <= 20; i++ {
+			ip := fmt.Sprintf("198.51.100.%d", 100+i)
+			addrs = append(addrs, ip)
+			w.apex[ip] = apexAnswer{silent: true}
+		}
+		addrs = append(addrs, wProviderIP)
+		w.addrs["ns.provider.net."] = addrs
+
+		method, reason := VerifyChildKey(context.Background(), cuChild, cuParent, atNsTestKey, nil, strictBothMechanisms())
+		if method != sig0MethodAtApex || reason != nil {
+			t.Fatalf("method %q reason %v, want at-apex and accepted: the 21st address answers", method, reason)
+		}
+		for _, ip := range addrs {
+			if len(w.transports[ip]) == 0 {
+				t.Errorf("%s was not asked", ip)
+			}
 		}
 	})
 }
