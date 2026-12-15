@@ -50,7 +50,7 @@ func TestTransferredApexSOARejectsIncompleteTransfers(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			soa, err := tc.zd.transferredApexSOA("192.0.2.1:53")
+			soa, err := tc.zd.TransferredApexSOA("192.0.2.1:53")
 			if err == nil {
 				t.Fatalf("transferredApexSOA returned SOA %v, want error", soa)
 			}
@@ -77,7 +77,7 @@ func TestTransferredApexSOAReturnsSerial(t *testing.T) {
 	}})
 	zd.Data.Set(zone, od)
 
-	soa, err := zd.transferredApexSOA("192.0.2.1:53")
+	soa, err := zd.TransferredApexSOA("192.0.2.1:53")
 	if err != nil {
 		t.Fatalf("transferredApexSOA: %v", err)
 	}

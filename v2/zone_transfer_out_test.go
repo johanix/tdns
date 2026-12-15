@@ -365,7 +365,6 @@ func hugeTXT(name string, total int) *dns.TXT {
 
 func TestZoneTransferOut_OversizeRRsetAborts(t *testing.T) {
 	zd := loadTestTransferZone(t, basicZone)
-	txt := hugeTXT("big.example.test.", 65000)
 	od := OwnerData{
 		Name:    "big.example.test.",
 		RRtypes: NewRRTypeStore(),
@@ -374,7 +373,7 @@ func TestZoneTransferOut_OversizeRRsetAborts(t *testing.T) {
 		Name:   "big.example.test.",
 		Class:  dns.ClassINET,
 		RRtype: dns.TypeTXT,
-		RRs:    []dns.RR{txt},
+		RRs:    []dns.RR{hugeTXT("big.example.test.", 35000), hugeTXT("big.example.test.", 35001)},
 	})
 	zd.Data.Set("big.example.test.", od)
 	// Re-publish so the transfer (which reads the published snapshot) sees the
@@ -535,5 +534,97 @@ func TestZoneTransferOut_TSIGRoundTrip(t *testing.T) {
 	}
 	if len(rrs) < 4 {
 		t.Fatalf("expected at least 4 RRs, got %d", len(rrs))
+	}
+}
+
+// safeMessageSize is how full a message is made with many sets, not how large
+// one set may be: a set between the two goes in a message of its own.
+func TestZoneTransferOut_RRsetAboveTheFillLevelIsSent(t *testing.T) {
+	zd := loadTestTransferZone(t, basicZone)
+	txt := hugeTXT("big.example.test.", 65000)
+	if got := dns.Len(txt); got <= safeMessageSize {
+		t.Fatalf("the record is %d bytes, so this tests nothing", got)
+	}
+	od := OwnerData{Name: "big.example.test.", RRtypes: NewRRTypeStore()}
+	od.RRtypes.Set(dns.TypeTXT, core.RRset{Name: "big.example.test.", Class: dns.ClassINET,
+		RRtype: dns.TypeTXT, RRs: []dns.RR{txt}})
+	zd.Data.Set("big.example.test.", od)
+	zd.InstallInitialSnapshot()
+
+	srv := startTestAXFRServer(t, zd)
+	defer srv.shutdown()
+
+	rrs, err := axfrClient(t, srv.addr, zd.ZoneName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rr := range rrs {
+		if rr.Header().Name == "big.example.test." {
+			return
+		}
+	}
+	t.Error("the large record was not transferred")
+}
+
+// What a signed transfer can carry is a message less its header, the question
+// and the TSIG. The sender takes a set of exactly that, and refuses one a byte
+// longer itself instead of failing to write it.
+func TestZoneTransferOut_SignedTransferLeavesRoomForQuestionAndTSIG(t *testing.T) {
+	conf := testXfrConf(t)
+	// The request as the server reads it, its MAC filled in.
+	q := new(dns.Msg)
+	q.SetAxfr("example.test.")
+	provider, err := SignForPeer(q, "tkey", conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, _, err := dns.TsigGenerateWithProvider(q, provider, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	received := new(dns.Msg)
+	if err := received.Unpack(wire); err != nil {
+		t.Fatal(err)
+	}
+	limit := dns.MaxMsgSize - dnsHeaderSize - messageOverhead(received)
+
+	const owner = "big.example.test."
+	for _, size := range []int{limit, limit + 1} {
+		txt := hugeTXT(owner, size-300)
+		for n := size - 300; dns.Len(txt) < size; n++ {
+			txt = hugeTXT(owner, n)
+		}
+		if got := dns.Len(txt); got != size {
+			t.Fatalf("made a record of %d bytes, want %d", got, size)
+		}
+
+		var logged syncBuffer
+		zd := loadTestTransferZone(t, basicZone)
+		zd.Logger = log.New(&logged, "", 0)
+		zd.Downstreams = []AclEntry{{Prefix: "127.0.0.0/8", Key: "tkey"}}
+		od := OwnerData{Name: owner, RRtypes: NewRRTypeStore()}
+		od.RRtypes.Set(dns.TypeTXT, core.RRset{Name: owner, Class: dns.ClassINET,
+			RRtype: dns.TypeTXT, RRs: []dns.RR{txt}})
+		zd.Data.Set(owner, od)
+		zd.InstallInitialSnapshot()
+
+		srv := startTestAXFRServerTSIG(t, zd, conf)
+		rrs, err := axfrClientTSIG(t, conf, srv.addr, zd.ZoneName, "tkey")
+		srv.shutdown()
+
+		sent := false
+		for _, rr := range rrs {
+			sent = sent || rr.Header().Name == owner
+		}
+		out := logged.String()
+		if strings.Contains(out, "Error from transfer.Out") {
+			t.Errorf("%d bytes: the sender wrote a message that does not fit: %s", size, out)
+		}
+		if size == limit && (err != nil || !sent) {
+			t.Errorf("%d bytes, which fit, were not transferred: %v\n%s", size, err, out)
+		}
+		if size > limit && (sent || !strings.Contains(out, "oversize RRset")) {
+			t.Errorf("%d bytes: sent=%v, want the sender's refusal\n%s", size, sent, out)
+		}
 	}
 }

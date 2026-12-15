@@ -730,6 +730,11 @@ Current state, verified:
 the lower-serial case specifically, and fix the equal-serial no-op so that `force`
 genuinely re-fetches and re-applies.
 
+The other half of the contract: an unforced transfer never applies a lower serial.
+With several primaries the SOA probe may be answered by one and the transfer asked
+of another, so a primary that turns out to be behind the copy we hold is passed
+over and the next one tried.
+
 ## 10. Testing
 
 - **Fix A (mutation-verified):** non-signing secondary, upstream serial jumps N→M

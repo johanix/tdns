@@ -852,7 +852,7 @@ func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retr
 	if list.WriteProblem != "" && !pairEnrolled(certPath, list.Clients) {
 		return fmt.Errorf("%s\n%s", list.WriteProblem, fixThenRetry(list, cliFor(cfg), info.Role, retry))
 	}
-	pin, made, err := ensureClientCert(certPath, keyPath, client)
+	pin, made, err := ensureClientCert(certPath, keyPath, client, defaultClientCertAlg)
 	if err != nil {
 		return err
 	}

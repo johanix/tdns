@@ -299,7 +299,7 @@ func init() {
 	certInitCmd.Flags().StringVar(&certInitCAName, "ca-name", "tdns-ca", "CA name (CN and file base name)")
 	certInitCmd.Flags().StringVar(&certName, "name", "", "server cert CN and primary SAN (default: hostname)")
 	certInitCmd.Flags().IntVar(&certValidity, "validity", 397, "server cert validity in days")
-	certInitCmd.Flags().StringVar(&certAlgorithm, "algorithm", "ed25519", "key algorithm: ed25519 | ecdsa-p256 | rsa2048")
+	certInitCmd.Flags().StringVar(&certAlgorithm, "algorithm", "ed25519", "key algorithm: "+tdns.CertAlgorithmList(" | ")+" (ml-dsa-*: Go 1.27 TLS 1.3 peers only; see cert --help)")
 	certInitCmd.Flags().BoolVar(&certForce, "force", false, "overwrite existing cert/key files")
 }
 
