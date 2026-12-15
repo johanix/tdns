@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tdns "github.com/johanix/tdns/v2"
 )
@@ -271,6 +272,14 @@ func TestClientInitDefaultsToP384(t *testing.T) {
 	}
 	if ek, ok := k.(*ecdsa.PrivateKey); !ok || ek.Curve != elliptic.P384() {
 		t.Fatalf("client init made a %T key, want ECDSA P-384", k)
+	}
+	certData, _ := os.ReadFile(cert)
+	c, err := tdns.ParseCertPEM(certData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Now().AddDate(5, 0, 0); c.NotAfter.After(want) || c.NotAfter.Before(want.Add(-time.Hour)) {
+		t.Errorf("client init cert valid until %v, want five years from now", c.NotAfter)
 	}
 	if _, err := loadClientCert(CliClientConf{Cert: cert, Key: key}); err != nil {
 		t.Errorf("the P-384 pair does not load: %v", err)

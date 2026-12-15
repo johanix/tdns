@@ -217,8 +217,9 @@ func ensureClientCert(certPath, keyPath, cn string, alg tdns.CertAlgorithm) (pin
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: cn},
 		NotBefore:    time.Now().Add(-time.Hour),
-		// The pin, not the validity period, is what a daemon trusts.
-		NotAfter:    time.Now().AddDate(10, 0, 0),
+		// The pin, not the validity period, is what a daemon trusts, but one
+		// EC key should not be in use for longer than five years.
+		NotAfter:    time.Now().AddDate(5, 0, 0),
 		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}

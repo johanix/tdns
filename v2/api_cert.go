@@ -19,10 +19,11 @@ import (
 	"time"
 )
 
-// apiCertValidity is long: clients verify the daemon by the pin of its key,
-// not by the certificate's dates. A new key is a deliberate act (remove the
-// pair, restart, re-pin), not an expiry.
-const apiCertValidity = 10 * 365 * 24 * time.Hour
+// apiCertValidity is five years: clients verify the daemon by the pin of its
+// key, not by the certificate's dates, so it can be long, but not longer than
+// one EC key should be in use. A new key is a deliberate act (remove the pair,
+// restart, re-pin).
+const apiCertValidity = 5 * 365 * 24 * time.Hour
 
 // ApiCertPaths is the default API certificate and key of the daemon whose
 // config file is cfgfile: {confdir}/certs/{config name}-api.crt and .key, so
