@@ -31,6 +31,9 @@ ns.other.example.	3600	IN	A	192.0.2.2
 type rolloverAnswer struct {
 	rcode int
 	err   error
+	// disregarded: in the same send, another address's answer was
+	// disregarded before this one (UpdateResult.AnswerDisregarded).
+	disregarded bool
 }
 
 // unansweredRoll is what a parent that never answers gives a rollover UPDATE:
@@ -71,7 +74,7 @@ func (fp *rolloverParent) send(ctx context.Context, m *dns.Msg, zone string, rcv
 	}
 	a := fp.answers[0]
 	fp.answers = fp.answers[1:]
-	return a.rcode, UpdateResult{}, a.err
+	return a.rcode, UpdateResult{AnswerDisregarded: a.disregarded}, a.err
 }
 
 // newRolloverZone builds a zone with one active SIG(0) key in a real keystore
@@ -319,6 +322,7 @@ func TestRolloverSig0KeyParentFailures(t *testing.T) {
 	badtime := rolloverAnswer{rcode: dns.RcodeBadTime}
 	badkey := rolloverAnswer{rcode: dns.RcodeBadKey}
 	unanswered := rolloverAnswer{err: errors.New("no answer")}
+	refusedAfterDisregarded := rolloverAnswer{rcode: dns.RcodeRefused, disregarded: true}
 	cases := []struct {
 		name     string
 		answers  []rolloverAnswer
@@ -335,6 +339,12 @@ func TestRolloverSig0KeyParentFailures(t *testing.T) {
 			[]rolloverAnswer{unanswered, refused, badkey}, ""},
 		{"roll unanswered, then refused; the parent holds the new key untrusted",
 			[]rolloverAnswer{unanswered, refused, refused}, Sig0StateCreated},
+		// The same when the refusal follows, in the same send, another
+		// address's answer that was disregarded.
+		{"roll refused after a disregarded answer; the parent does not know the new key",
+			[]rolloverAnswer{refusedAfterDisregarded, badkey}, ""},
+		{"roll refused after a disregarded answer; the parent holds the new key untrusted",
+			[]rolloverAnswer{refusedAfterDisregarded, refused}, Sig0StateCreated},
 		{"roll BADKEY; the parent holds the new key untrusted", []rolloverAnswer{badkey, refused}, Sig0StateCreated},
 		{"roll BADKEY; the null UPDATE is unanswered", append([]rolloverAnswer{badkey}, unansweredRoll()...), Sig0StateCreated},
 	}

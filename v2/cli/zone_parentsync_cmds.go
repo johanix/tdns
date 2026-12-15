@@ -153,8 +153,10 @@ or known and not yet trusted.
 
 "authenticated": the answer carried a valid SIG(0) by the parent's
 UPDATE Receiver, whose key this server trusts. "not authenticated":
-it trusts no key for the receiver, and acted on the answer as it
-came.`,
+the receiver has no KEY this server could verify the answer with
+(none is published, or not under DNSSEC), and the answer was acted
+on as it came. When the receiver's KEY cannot be looked up, the
+answer is disregarded and the inquiry fails instead.`,
 		Run: inquireRun,
 	}
 	// The retired agent subtree spelled this "inquire update", with "inquire"

@@ -219,7 +219,8 @@ parentsync:
       # tdns-auth sample for the full description. Lab convenience only.
       # It does not touch the parent's answers to UPDATEs: those are held
       # to the parent receiver's SIG(0) when the child trusts its key, and
-      # acted on unauthenticated when it does not.
+      # acted on unauthenticated when its KEY lookup settles that it has
+      # none (a lookup that fails has them disregarded).
       allow-insecure: false
       # Agent domain of an RFC 9567 error-reporting agent. When set, every
       # UPDATE to the parent (bootstrap, delegation sync, null UPDATE, key

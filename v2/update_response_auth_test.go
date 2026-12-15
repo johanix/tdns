@@ -523,13 +523,111 @@ func TestTheChildFetchesTheKeyAgainBeforeDisregarding(t *testing.T) {
 	}
 }
 
-// With no key the child trusts, an unsigned answer is acted on,
-// unauthenticated: the DSYNC RRset or the KEY RRset is insecure, no KEY is
-// published, the KEY lookup fails, or there is no resolver to look it up
-// with. A key the operator
-// trusted in the truststore is trusted whatever the DNS says, and then an
-// unsigned answer is disregarded and a signed one authenticated. A bogus
-// DSYNC is not insecure: the answer is disregarded.
+// sendWithTrustedKeyThen sends a null UPDATE to a receiver that answers
+// unsigned, with the receiver's KEY trusted from the cached lookup (secure
+// KEY and DSYNC RRsets) and refetch as the fresh lookup.
+func sendWithTrustedKeyThen(t *testing.T, refetch receiverKeyFetcher) (int, UpdateResult, error) {
+	t.Helper()
+	key, other := receiverKeyPair(t)
+	fr := startFakeReceiver(t, key, other)
+	fr.set(answerUnsigned)
+	_, pkc := testSig0Key(t, "child.example.")
+	rcv := &updateReceiver{
+		target:  &DsyncTarget{Name: authReceiver, Addresses: []string{fr.addr}, Validated: true},
+		fetch:   fetchState([]dns.RR{&key.KeyRR}, cache.ValidationStateSecure, nil),
+		refetch: refetch,
+	}
+	return sendChildUpdate(context.Background(), childSigned(t, newNullUpdate("example."), pkc), "example.", rcv)
+}
+
+// A trusted receiver key is not given up on a fresh lookup that fails: the
+// unsigned answer is disregarded, not acted on.
+func TestATrustedKeyIsKeptWhenTheFreshLookupFails(t *testing.T) {
+	_, ur, err := sendWithTrustedKeyThen(t, fetchState(nil, 0, errors.New("i/o timeout")))
+	if !errors.Is(err, errResponseDisregarded) || ur.Authenticated {
+		t.Errorf("authenticated=%v err=%v, want the unsigned answer disregarded", ur.Authenticated, err)
+	}
+}
+
+// Nor on a fresh lookup whose answer is not DNSSEC-secure, with the KEY or
+// without it.
+func TestATrustedKeyIsKeptWhenTheFreshLookupIsNotSecure(t *testing.T) {
+	_, other := receiverKeyPair(t)
+	keys := []dns.RR{&other.KeyRR}
+	for _, c := range []struct {
+		name    string
+		refetch receiverKeyFetcher
+	}{
+		{"insecure KEY RRset", fetchState(keys, cache.ValidationStateInsecure, nil)},
+		{"indeterminate KEY RRset", fetchState(keys, cache.ValidationStateIndeterminate, nil)},
+		{"insecure denial of the KEY", fetchState(nil, cache.ValidationStateInsecure, nil)},
+	} {
+		_, ur, err := sendWithTrustedKeyThen(t, c.refetch)
+		if !errors.Is(err, errResponseDisregarded) || ur.Authenticated {
+			t.Errorf("%s: authenticated=%v err=%v, want the unsigned answer disregarded", c.name, ur.Authenticated, err)
+		}
+	}
+}
+
+// A DNSSEC-secure answer that the receiver publishes no KEY ends the trust:
+// the receiver has withdrawn its key, and the answer is acted on,
+// unauthenticated.
+func TestATrustedKeyEndsWithASecureDenialOfTheKey(t *testing.T) {
+	rcode, ur, err := sendWithTrustedKeyThen(t, fetchState(nil, cache.ValidationStateSecure, nil))
+	if err != nil || rcode != dns.RcodeSuccess || ur.Authenticated {
+		t.Errorf("rcode=%s authenticated=%v err=%v, want NOERROR acted on, unauthenticated",
+			dns.RcodeToString[rcode], ur.Authenticated, err)
+	}
+}
+
+// An answer disregarded in a send is reported with the answer that follows
+// from another address: that address got the UPDATE too and may have
+// applied it, so a refusal from the next one is not the whole story.
+func TestARefusalAfterADisregardedAnswerSaysSo(t *testing.T) {
+	key, other := receiverKeyPair(t)
+	unsigned := startFakeReceiver(t, key, other)
+	unsigned.set(answerUnsigned)
+	refuser := startTCPResponder(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeRefused)
+		m.SetEdns0(1232, false)
+		sm, err := signReceiverResponse(m, authReceiver, key, requestWire(w), time.Now())
+		if err != nil {
+			t.Errorf("sign: %v", err)
+			return
+		}
+		_ = w.WriteMsg(sm)
+	})
+	_, pkc := testSig0Key(t, "child.example.")
+	secure := fetchState([]dns.RR{&key.KeyRR}, cache.ValidationStateSecure, nil)
+	send := func(addrs ...string) (int, UpdateResult, error) {
+		rcv := &updateReceiver{
+			target: &DsyncTarget{Name: authReceiver, Addresses: addrs, Validated: true},
+			fetch:  secure, refetch: secure,
+		}
+		return sendChildUpdate(context.Background(), childSigned(t, newNullUpdate("example."), pkc), "example.", rcv)
+	}
+
+	rcode, ur, err := send(unsigned.addr, refuser)
+	if err != nil || rcode != dns.RcodeRefused || !ur.Authenticated {
+		t.Fatalf("rcode=%s authenticated=%v err=%v, want an authenticated REFUSED",
+			dns.RcodeToString[rcode], ur.Authenticated, err)
+	}
+	if !ur.AnswerDisregarded {
+		t.Error("the REFUSED does not say that the first address's answer was disregarded")
+	}
+	if _, ur, _ := send(refuser); ur.AnswerDisregarded {
+		t.Error("a REFUSED with no answer disregarded says one was")
+	}
+}
+
+// With no key the child trusts, and the lookup settled, an unsigned answer
+// is acted on, unauthenticated: the DSYNC RRset or the KEY RRset is
+// insecure, a secure or an insecure answer says no KEY is published, or
+// there is no resolver to look it up with. A key the operator trusted in the
+// truststore is trusted whatever the DNS says, and then an unsigned answer
+// is disregarded and a signed one authenticated. A bogus DSYNC is not
+// insecure: the answer is disregarded.
 func TestTheChildActsOnUnsignedAnswersWithoutATrustedKey(t *testing.T) {
 	key, other := receiverKeyPair(t)
 	fr := startFakeReceiver(t, key, other)
@@ -551,8 +649,8 @@ func TestTheChildActsOnUnsignedAnswersWithoutATrustedKey(t *testing.T) {
 			fetch: fetchState(keys, cache.ValidationStateInsecure, nil), refetch: fetchState(keys, cache.ValidationStateInsecure, nil)}},
 		{"no KEY published", &updateReceiver{target: &DsyncTarget{Name: authReceiver, Validated: true},
 			fetch: fetchState(nil, cache.ValidationStateSecure, nil), refetch: fetchState(nil, cache.ValidationStateSecure, nil)}},
-		{"KEY lookup fails", &updateReceiver{target: &DsyncTarget{Name: authReceiver, Validated: true},
-			fetch: fetchState(nil, 0, errors.New("no nameservers")), refetch: fetchState(nil, 0, errors.New("no nameservers"))}},
+		{"no KEY published, insecure", &updateReceiver{target: &DsyncTarget{Name: authReceiver, Validated: true},
+			fetch: fetchState(nil, cache.ValidationStateInsecure, nil), refetch: fetchState(nil, cache.ValidationStateInsecure, nil)}},
 		{"no resolver", newUpdateReceiver(nil, nil, &DsyncTarget{Name: authReceiver, Validated: true})},
 		{"no receiver name", addressReceiver(nil)},
 	}
@@ -589,6 +687,73 @@ func TestTheChildActsOnUnsignedAnswersWithoutATrustedKey(t *testing.T) {
 	fr.set(answerUnsigned)
 	if _, ur, err := send(newUpdateReceiver(untrusted, nil, &DsyncTarget{Name: authReceiver})); err != nil || ur.Authenticated {
 		t.Errorf("stored, untrusted key: authenticated=%v err=%v, want the unsigned answer acted on", ur.Authenticated, err)
+	}
+}
+
+// sendToUntrustedReceiver sends a null UPDATE to a receiver that answers
+// unsigned, with no key in the truststore, a secure DSYNC RRset, and fetch
+// and refetch as the cached and the fresh KEY lookups. refetched counts the
+// fresh lookups.
+func sendToUntrustedReceiver(t *testing.T, fetch, refetch receiverKeyFetcher, refetched *atomic.Int32) (int, UpdateResult, error) {
+	t.Helper()
+	key, other := receiverKeyPair(t)
+	fr := startFakeReceiver(t, key, other)
+	fr.set(answerUnsigned)
+	_, pkc := testSig0Key(t, "child.example.")
+	rcv := &updateReceiver{
+		target:  &DsyncTarget{Name: authReceiver, Addresses: []string{fr.addr}, Validated: true},
+		fetch:   fetch,
+		refetch: countingKeyFetcher(refetched, refetch),
+	}
+	return sendChildUpdate(context.Background(), childSigned(t, newNullUpdate("example."), pkc), "example.", rcv)
+}
+
+// The child acts on an answer only once its KEY lookup has settled whether
+// the receiver has a key. A receiver whose key was never trusted, whose KEY
+// lookup fails or is bogus, and whose fresh lookup fails too: the answer is
+// disregarded. A fresh lookup that does settle it has the answer acted on.
+func TestAnAnswerIsDisregardedWhenNoKeyLookupSettles(t *testing.T) {
+	_, other := receiverKeyPair(t)
+	keys := []dns.RR{&other.KeyRR}
+	lookupFails := fetchState(nil, 0, errors.New("i/o timeout"))
+	for _, c := range []struct {
+		name           string
+		fetch, refetch receiverKeyFetcher
+	}{
+		{"the lookup fails, and fails again", lookupFails, lookupFails},
+		{"the lookup is bogus, and the fresh one fails", fetchState(keys, cache.ValidationStateBogus, nil), lookupFails},
+		{"the lookup fails, and the fresh one has no DNSSEC verdict", lookupFails, fetchState(nil, cache.ValidationStateIndeterminate, nil)},
+	} {
+		var refetched atomic.Int32
+		_, ur, err := sendToUntrustedReceiver(t, c.fetch, c.refetch, &refetched)
+		if !errors.Is(err, ErrUpdateUnreachable) || !errors.Is(err, errResponseDisregarded) || ur.Authenticated {
+			t.Errorf("%s: authenticated=%v err=%v, want the unsigned answer disregarded as no answer", c.name, ur.Authenticated, err)
+		}
+		if n := refetched.Load(); n != 1 {
+			t.Errorf("%s: the KEY was fetched again %d times, want 1", c.name, n)
+		}
+	}
+
+	var refetched atomic.Int32
+	rcode, ur, err := sendToUntrustedReceiver(t, lookupFails, fetchState(nil, cache.ValidationStateSecure, nil), &refetched)
+	if err != nil || rcode != dns.RcodeSuccess || ur.Authenticated {
+		t.Errorf("the lookup fails, and the fresh one is a secure denial: rcode=%s authenticated=%v err=%v, want NOERROR acted on, unauthenticated",
+			dns.RcodeToString[rcode], ur.Authenticated, err)
+	}
+}
+
+// An insecure zone without a KEY at the receiver settles it: the answer is
+// acted on, unauthenticated, with no second lookup.
+func TestAnInsecureZoneWithoutAKeyIsActedOn(t *testing.T) {
+	var refetched atomic.Int32
+	insecureDenial := fetchState(nil, cache.ValidationStateInsecure, nil)
+	rcode, ur, err := sendToUntrustedReceiver(t, insecureDenial, insecureDenial, &refetched)
+	if err != nil || rcode != dns.RcodeSuccess || ur.Authenticated {
+		t.Errorf("rcode=%s authenticated=%v err=%v, want NOERROR acted on, unauthenticated",
+			dns.RcodeToString[rcode], ur.Authenticated, err)
+	}
+	if n := refetched.Load(); n != 0 {
+		t.Errorf("the KEY was fetched again %d times, want 0", n)
 	}
 }
 

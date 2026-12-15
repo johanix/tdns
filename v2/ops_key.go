@@ -376,9 +376,10 @@ var rolloverRetryDelay = delegationSyncInitialDelay
 // answer is the parent's word on the roll and is returned at once, for the
 // caller to act on by its RCODE. A parent that answered only SERVFAIL or
 // BADTIME has its last answer returned. unanswered says some attempt got no
-// answer, so an earlier attempt may have been applied whatever the last
-// answer says. err is no answer at all after every attempt, or an UPDATE that
-// could not be signed.
+// answer, or an answer that was disregarded (UpdateResult.AnswerDisregarded),
+// so an earlier attempt may have been applied whatever the last answer says.
+// err is no answer at all after every attempt, or an UPDATE that could not be
+// signed.
 func (zd *ZoneData) sendRolloverUpdate(ctx context.Context, m *dns.Msg, sak *Sig0ActiveKeys, rcv *updateReceiver) (rcode int, ur UpdateResult, unanswered bool, err error) {
 	answered := false
 	err = retryWithBackoff(ctx, delegationSyncMaxRetries, rolloverRetryDelay, func(attempt int) (bool, error) {
@@ -394,6 +395,11 @@ func (zd *ZoneData) sendRolloverUpdate(ctx context.Context, m *dns.Msg, sak *Sig
 			return false, serr
 		}
 		rcode, ur, answered = r, u, true
+		if u.AnswerDisregarded {
+			// Another address of the receiver got this attempt and its
+			// answer was disregarded: it may have applied it.
+			unanswered = true
+		}
 		switch rcode {
 		case dns.RcodeServerFailure:
 			lgHandler.Warn("RolloverSig0KeyWithParent: the parent answered SERVFAIL, will retry",

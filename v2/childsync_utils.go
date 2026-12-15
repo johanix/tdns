@@ -30,6 +30,10 @@ type UpdateResult struct {
 	// §"Mutual Authentication"; update_response_auth.go). Only a child
 	// UPDATE sent to a receiver known by name (sendChildUpdate) can be.
 	Authenticated bool
+	// AnswerDisregarded: in this send, an address answered and the answer
+	// was disregarded (updateReceiver.authenticate). That address got the
+	// UPDATE and may have applied it, whatever the answer returned says.
+	AnswerDisregarded bool
 }
 
 type TargetUpdateStatus struct {
@@ -133,7 +137,8 @@ func sendUpdateVia(ctx context.Context, msg *dns.Msg, zonename string, addrs []s
 // authenticates each answer (draft-ietf-dnsop-delegation-mgmt-via-ddns-03
 // §"Mutual Authentication", updateReceiver.authenticate). An answer the child
 // disregards -- the receiver's key is trusted and the answer is not signed by
-// it -- counts as no answer from that address. If every address answered
+// it, or the KEY lookup settled nothing -- counts as no answer from that
+// address. If every address answered
 // only that way, or not at all, the error is ErrUpdateUnreachable, as for a
 // timeout, and the caller's retry engine retries. ur.Authenticated says
 // whether the answer returned was authenticated.
@@ -298,6 +303,7 @@ func sendUpdateTo(ctx context.Context, msg *dns.Msg, zonename string, addrs []st
 					Sender:   dst,
 				}
 				lastDisregarded = aerr
+				ur.AnswerDisregarded = true
 				continue
 			}
 			authenticated = auth

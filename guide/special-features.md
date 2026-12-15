@@ -588,13 +588,16 @@ signed over this UPDATE is **disregarded**: it counts as no
 answer, and the UPDATE is retried as for a timeout. Before
 it disregards one, the child fetches the KEY RRset once
 more past its resolver's cache and checks again, so a
-receiver that has rolled its key is not cut off. With no
-trusted key (an unsigned parent, no KEY published, a KEY
-lookup that fails) the child acts on the answer
-unauthenticated, as local policy allows
-(§"Authenticating Responses"). A **bogus** DNSSEC verdict on
-the DSYNC or the KEY is not unsigned: the answer is
-disregarded unless the fresh lookup settles it.
+receiver that has rolled its key is not cut off. Only a
+DNSSEC-secure answer that no KEY is published ends the
+trust in a key. With no trusted key, once the lookup has
+settled that (an unsigned parent, or a secure or insecure
+answer that no KEY is published), the child acts on the
+answer unauthenticated, as local policy allows
+(§"Authenticating Responses"). A KEY lookup that fails, or a
+**bogus** DNSSEC verdict on the DSYNC or the KEY, settles
+nothing: the answer is disregarded unless the fresh lookup
+settles it.
 `parentsync.update.allow-insecure` plays no part here.
 
 `tdns-cli zone parentsync inquire` sends one null UPDATE

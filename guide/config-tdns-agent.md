@@ -77,8 +77,9 @@ when it trusts the parent UPDATE Receiver's key -- a DNSSEC-secure KEY RRset at
 the DSYNC UPDATE target, named by a secure DSYNC RRset, or a KEY the operator
 trusted with `truststore sig0 add --child <target>` and `trust` -- an answer
 not signed by that key counts as no answer and the UPDATE is retried. With no
-trusted key the answers are acted on unauthenticated. There is nothing to
-configure.
+trusted key, once the KEY lookup has settled that, the answers are acted on
+unauthenticated; a KEY lookup that fails leaves them disregarded. There is
+nothing to configure.
 
 As a parent (`childsync-proxy`) the agent signs its own answers to the
 children's UPDATEs with the receiver key the proxy publishes at the parent

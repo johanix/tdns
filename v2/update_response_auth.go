@@ -51,25 +51,28 @@ import (
 // retried as for a timeout. Before an answer is disregarded the KEY RRset at
 // the target is fetched once more, past the resolver's cache, and the
 // signature is checked against that: the receiver may have rolled its key.
+// The key stays trusted unless that second lookup shows, DNSSEC-secure, that
+// the receiver publishes no KEY. A second lookup that fails, or whose answer
+// is not DNSSEC-secure, says nothing about the key, and the answer is
+// disregarded.
 //
-// With no trusted key (the DSYNC RRset or the KEY RRset is insecure, or no
-// KEY is published at the target) the child acts on the answer, signed or
-// not, unauthenticated: tdns choice, the draft's "subject to local policy".
-// The worst a forged answer can then do is a needless bootstrap, a retry
-// that stops early, or an UPDATE given up on; it cannot change the parent
+// With no trusted key, settled by the lookup (the DSYNC RRset or the KEY
+// RRset is insecure, or a DNSSEC-secure or insecure answer says no KEY is
+// published at the target), the child acts on the answer, signed or not,
+// unauthenticated: tdns choice, the draft's "subject to local policy". The
+// worst a forged answer can then do is a needless bootstrap, a retry that
+// stops early, or an UPDATE given up on; it cannot change the parent
 // (§"Authenticating Responses").
 //
-// A KEY lookup that fails establishes no trust either, and the answer is
-// acted on, unauthenticated, with a warning: unauthenticated answers are not
-// fatal unless the child has a key to hold them to.
-//
-// A DNSSEC verdict of bogus, on the DSYNC RRset or on the KEY RRset, is
-// neither trusted nor untrusted: a chain of trust that exists and fails is
-// what an attack looks like, not an unsigned zone (the SVCB bootstrap
-// advertisement is ignored for the same reason, whatever allow-insecure
-// says). The answer is then checked against the fresh lookup, and
-// disregarded unless that establishes the key one way or the other (tdns
-// choice: the draft names only the secure and the insecure cases).
+// The child acts on an answer only once its KEY lookup has settled the
+// question (project owner, 2026-12-15). A KEY lookup that fails, or whose
+// answer has no DNSSEC verdict, settles nothing; nor does a DNSSEC verdict
+// of bogus, on the DSYNC RRset or on the KEY RRset: a chain of trust that
+// exists and fails is what an attack looks like, not an unsigned zone (the
+// SVCB bootstrap advertisement is ignored for the same reason, whatever
+// allow-insecure says). The answer is then checked against the fresh
+// lookup, and disregarded unless that settles it, whether a key was trusted
+// before or not.
 
 // receiverSigningWriter signs the UPDATE Receiver's answer to an UPDATE, as
 // the receiver's half of mutual authentication above describes.
@@ -221,7 +224,7 @@ func (zd *ZoneData) receiverSigningKey() (string, *PrivateKeyCache) {
 
 // errResponseDisregarded marks an answer from the UPDATE Receiver that the
 // child disregards: the receiver's key is trusted and the answer does not
-// carry a valid signature by it.
+// carry a valid signature by it, or the KEY lookup settled nothing.
 var errResponseDisregarded = errors.New("the UPDATE Receiver's answer is disregarded")
 
 // receiverKeyFetcher returns the KEY RRset published at the UPDATE
@@ -351,7 +354,7 @@ type receiverKeyVerdict int
 
 const (
 	// receiverKeyUntrusted: no key the child trusts. Answers are acted on,
-	// unauthenticated.
+	// unauthenticated, when the lookup settled it (receiverKeys.settled).
 	receiverKeyUntrusted receiverKeyVerdict = iota
 	// receiverKeyTrusted: the answers must be signed by one of the keys.
 	receiverKeyTrusted
@@ -365,7 +368,20 @@ type receiverKeys struct {
 	verdict receiverKeyVerdict
 	keys    []*dns.KEY
 	reason  string // why, for the log
-	failed  bool   // the KEY lookup failed: worth a warning, not a refusal
+	// settled: an untrusted verdict that the lookup established, with a
+	// DNSSEC verdict of secure or insecure, rather than one it failed to
+	// reach (an error, or no DNSSEC verdict).
+	settled bool
+	// denied: a DNSSEC-secure answer that no KEY is published at the
+	// receiver. The only untrusted verdict that ends the trust in a key
+	// the child held before.
+	denied bool
+}
+
+// settledState says whether state is a DNSSEC verdict the child can act on:
+// secure or insecure. Bogus, indeterminate and none settle nothing.
+func settledState(state cache.ValidationState) bool {
+	return state == cache.ValidationStateSecure || state == cache.ValidationStateInsecure
 }
 
 // keysVia establishes the receiver's key with fetch (the cached or the fresh
@@ -378,25 +394,32 @@ func (u *updateReceiver) keysVia(ctx context.Context, fetch receiverKeyFetcher) 
 		rk = receiverKeys{verdict: receiverKeyUnknown,
 			reason: "the DSYNC RRset that named the receiver failed DNSSEC validation (bogus)"}
 	case !u.target.Validated:
-		rk = receiverKeys{verdict: receiverKeyUntrusted,
+		rk = receiverKeys{verdict: receiverKeyUntrusted, settled: true,
 			reason: "the DSYNC RRset that named the receiver is not DNSSEC-secure"}
 	case fetch == nil:
-		rk = receiverKeys{verdict: receiverKeyUntrusted,
+		rk = receiverKeys{verdict: receiverKeyUntrusted, settled: true,
 			reason: "no resolver to look up the receiver's KEY with"}
 	default:
 		rrs, state, err := fetch(ctx, receiver)
 		keys := keysOwnedBy(rrs, receiver)
 		switch {
 		case err != nil:
-			rk = receiverKeys{verdict: receiverKeyUntrusted, reason: err.Error(), failed: true}
+			rk = receiverKeys{verdict: receiverKeyUntrusted, reason: err.Error()}
 		case state == cache.ValidationStateBogus:
 			rk = receiverKeys{verdict: receiverKeyUnknown,
 				reason: "the KEY RRset at the receiver failed DNSSEC validation (bogus)"}
+		case len(keys) == 0 && settledState(state):
+			rk = receiverKeys{verdict: receiverKeyUntrusted, reason: "no KEY is published at the receiver",
+				settled: true, denied: state == cache.ValidationStateSecure}
 		case len(keys) == 0:
-			rk = receiverKeys{verdict: receiverKeyUntrusted, reason: "no KEY is published at the receiver"}
+			rk = receiverKeys{verdict: receiverKeyUntrusted,
+				reason: "the answer that no KEY is published at the receiver has no DNSSEC verdict"}
+		case state == cache.ValidationStateInsecure:
+			rk = receiverKeys{verdict: receiverKeyUntrusted, settled: true,
+				reason: "the KEY RRset at the receiver is not DNSSEC-secure"}
 		case state != cache.ValidationStateSecure:
 			rk = receiverKeys{verdict: receiverKeyUntrusted,
-				reason: "the KEY RRset at the receiver is not DNSSEC-secure"}
+				reason: "the KEY RRset at the receiver has no DNSSEC verdict"}
 		default:
 			rk = receiverKeys{verdict: receiverKeyTrusted, keys: keys,
 				reason: "the KEY RRset at the receiver and the DSYNC RRset are DNSSEC-secure"}
@@ -432,8 +455,9 @@ func keysOwnedBy(rrs []dns.RR, owner string) []*dns.KEY {
 // authenticated: r's SIG(0) verified with a key of the receiver that the
 // child trusts. err (errResponseDisregarded): the child trusts the
 // receiver's key and r is not signed by it, also after a fresh look at the
-// KEY RRset; r is to be treated as no answer. Neither: r is acted on,
-// unauthenticated.
+// KEY RRset, or that fresh look failed or is not DNSSEC-secure; or neither
+// look settled whether the receiver has a key; r is to be treated as no
+// answer. Neither: r is acted on, unauthenticated.
 func (u *updateReceiver) authenticate(ctx context.Context, query, wire []byte, r *dns.Msg) (bool, error) {
 	receiver := u.name()
 	if receiver == "" {
@@ -445,14 +469,12 @@ func (u *updateReceiver) authenticate(ctx context.Context, query, wire []byte, r
 	var failure error
 	switch first.verdict {
 	case receiverKeyUntrusted:
-		if first.failed {
-			lgDns.Warn("acting on the UPDATE Receiver's answer unauthenticated: its KEY could not be looked up",
-				"receiver", receiver, "signed", sig != nil, "reason", first.reason)
-		} else {
+		if first.settled {
 			lgDns.Debug("acting on the UPDATE Receiver's answer unauthenticated: its key is not trusted",
 				"receiver", receiver, "signed", sig != nil, "reason", first.reason)
+			return false, nil
 		}
-		return false, nil
+		failure = errors.New(first.reason)
 	case receiverKeyTrusted:
 		if failure = verifyReceiverResponse(sig, first.keys, receiver, query, wire); failure == nil {
 			lgDns.Debug("the UPDATE Receiver's answer is authenticated", "receiver", receiver, "keyid", sig.KeyTag)
@@ -465,21 +487,29 @@ func (u *updateReceiver) authenticate(ctx context.Context, query, wire []byte, r
 	// §"Mutual Authentication": a child whose check against the trusted key
 	// fails fetches and validates the KEY RRset at the target again, and
 	// checks the signature against the result, before it disregards the
-	// answer.
+	// answer. A lookup that settled nothing gets the same second look.
 	fresh := u.keysVia(ctx, u.refetch)
 	switch fresh.verdict {
 	case receiverKeyTrusted:
 		err := verifyReceiverResponse(sig, fresh.keys, receiver, query, wire)
 		if err == nil {
-			lgDns.Info("the UPDATE Receiver's answer is authenticated by its KEY as fetched again; it has rolled its key",
+			lgDns.Info("the UPDATE Receiver's answer is authenticated by its KEY as fetched again",
 				"receiver", receiver, "keyid", sig.KeyTag)
 			return true, nil
 		}
 		failure = err
 	case receiverKeyUntrusted:
-		lgDns.Warn("the UPDATE Receiver's key is no longer trusted on a fresh lookup; acting on its answer unauthenticated",
-			"receiver", receiver, "reason", fresh.reason, "earlier", failure)
-		return false, nil
+		// A lookup that settled nothing leaves the answer disregarded. A
+		// trusted key is not given up on a lookup that is not DNSSEC-secure
+		// either: that is what an attack on the lookup looks like. Only a
+		// DNSSEC-secure answer that the receiver publishes no KEY ends the
+		// trust.
+		if fresh.settled && (first.verdict != receiverKeyTrusted || fresh.denied) {
+			lgDns.Warn("the fresh lookup settles that the UPDATE Receiver has no key the child trusts; acting on its answer unauthenticated",
+				"receiver", receiver, "reason", fresh.reason, "earlier", failure)
+			return false, nil
+		}
+		failure = fmt.Errorf("%v; fetched again: %s", failure, fresh.reason)
 	default:
 		failure = fmt.Errorf("%v; fetched again: %s", failure, fresh.reason)
 	}

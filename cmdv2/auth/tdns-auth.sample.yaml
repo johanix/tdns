@@ -453,8 +453,9 @@ parentsync:
       # <target> --src <file>", then "trust"). With a trusted key, an answer
       # that is unsigned or badly signed counts as no answer, and the UPDATE
       # is retried; the KEY is fetched once more first, in case the receiver
-      # has rolled it. With no trusted key, answers are acted on
-      # unauthenticated. Nothing to configure.
+      # has rolled it. With no trusted key, once the KEY lookup has settled
+      # that, answers are acted on unauthenticated; a KEY lookup that fails
+      # has them disregarded. Nothing to configure.
       #
       # allow-insecure: the parent's SVCB bootstrap advertisement is
       # ignored (the child falls back to `methods` above) unless it is

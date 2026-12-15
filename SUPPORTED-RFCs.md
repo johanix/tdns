@@ -141,7 +141,8 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
   sent and the bytes it received. With a trusted receiver key (DNSSEC-secure
   KEY and DSYNC RRsets, or trusted in the truststore) an answer that does not
   verify is disregarded and the UPDATE retried, after one fresh lookup of the
-  KEY; with none the answer is acted on unauthenticated
+  KEY; with none, once the KEY lookup has settled that, the answer is acted
+  on unauthenticated, and a KEY lookup that fails has it disregarded
 
 ### draft-ietf-dnsop-delegation-mgmt-via-ddns-03 - Delegation Management via SIG(0)-signed DNS UPDATE
 **Status**: ✅ Implemented (Internet-Draft, version -03)  
