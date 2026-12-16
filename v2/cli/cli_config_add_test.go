@@ -792,3 +792,23 @@ func TestAddStopsWhenTheDaemonCannotWriteItsAccessFile(t *testing.T) {
 		t.Errorf("%+v, %v (asked %q); want the enrolled pair used, no add sent", res, err, d.commands())
 	}
 }
+
+// config add with no --client-name and an "operator" with another pin in
+// the access file: refused before any add, with the same run again and the
+// run with a free --client-name; no entry written.
+func TestAddNameTaken(t *testing.T) {
+	d := newAddDaemon(t, true)
+	d.mu.Lock()
+	d.clients["operator"] = "old"
+	d.mu.Unlock()
+	before, _ := os.ReadFile(d.cli)
+	cli := cliFor(d.cli)
+	_, err := d.add(t, func(o *AddOptions) { o.ClientName = "" })
+	if err == nil || !strings.Contains(unwrapCommands(err.Error()), "and run this again:\n   "+cli+" config add --name auth "+d.cfg+"\nor add a client entry with a different name:\n   "+cli+" config add --name auth --client-name operator-2 "+d.cfg) {
+		t.Errorf("refusal: %v", err)
+	}
+	if d.commands() != "list" {
+		t.Errorf("the daemon was asked %q; want only list", d.commands())
+	}
+	d.unchanged(t, string(before))
+}

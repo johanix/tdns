@@ -23,7 +23,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -129,7 +128,7 @@ address and pins. It enrols this host's pair, so not from another host.`,
 				keyPath = defKey
 			}
 			if name == "" {
-				name = defaultClientName()
+				name = defaultClientName
 			}
 			pin, created, err := ensureClientCert(certPath, keyPath, name, tdns.CertAlgorithm(alg))
 			if err != nil {
@@ -155,30 +154,17 @@ address and pins. It enrols this host's pair, so not from another host.`,
 	}
 	c.Flags().StringVar(&certPath, "cert", "", "certificate file (default: see above)")
 	c.Flags().StringVar(&keyPath, "key", "", "key file (default: see above)")
-	c.Flags().StringVar(&name, "name", "", "the name to suggest for you in access files (default: user-host)")
+	c.Flags().StringVar(&name, "name", "", "the name to suggest for you in access files (default: "+defaultClientName+")")
 	c.Flags().StringVar(&alg, "algorithm", string(defaultClientCertAlg), "key algorithm of a new pair: "+tdns.CertAlgorithmList(" | "))
 	return c
 }
 
-// defaultClientName is "user-host", in the characters an access-file name
-// sensibly has.
-func defaultClientName() string {
-	u := "operator"
-	if cu, err := user.Current(); err == nil && cu.Username != "" {
-		u = cu.Username
-	}
-	h, _ := os.Hostname()
-	h, _, _ = strings.Cut(h, ".")
-	var sb strings.Builder
-	for _, r := range strings.ToLower(u + "-" + h) {
-		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' {
-			sb.WriteRune(r)
-		} else {
-			sb.WriteRune('-')
-		}
-	}
-	return strings.Trim(sb.String(), "-")
-}
+// defaultClientName is the operator's name in a daemon's access file, and
+// the name in the certificate made, when the operator names none: one name
+// for every operator (Johan, 2026-12-11 on Q6 and 2026-12-16). One client
+// per daemon is the usual case, so a name that is taken is refused, with
+// the ways out (nameTaken), rather than another name made up.
+const defaultClientName = "operator"
 
 // ensureClientCert creates the key pair, with a key of algorithm alg, if the
 // certificate does not exist and returns its pin. It never overwrites.

@@ -147,7 +147,7 @@ exist.`,
 	}
 	c.Flags().StringVar(&o.Role, "role", "", "daemon type: "+orList(toolRoles())+" (default: detect from the daemon config)")
 	c.Flags().StringVar(&o.Name, "name", "", "name (and command word) for the entry (default: asked for at a terminal)")
-	c.Flags().StringVar(&o.ClientName, "client-name", "", "your name in the daemon's access file (default: user-host, as client init)")
+	c.Flags().StringVar(&o.ClientName, "client-name", "", "your name in the daemon's access file (default: "+defaultClientName+")")
 	c.Flags().StringVar(&o.TargetFile, "file", "", "file to add the entry to, if the apiservers: list is not in the CLI config itself (an include or cli.localconfig)")
 	c.Flags().BoolVar(&o.DryRun, "dry-run", false, "show what would be done; enrol nothing, change nothing")
 	return c
@@ -398,7 +398,7 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	}
 	client := o.ClientName
 	if client == "" {
-		client = defaultClientName()
+		client = defaultClientName
 	}
 	// After the enrolment every failure says the pin stays enrolled: each
 	// step leaves a valid state, and the next run reuses the pin.
@@ -413,7 +413,7 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	case o.DryRun && cert:
 		res.Steps = enrolPlan(cc, client, tcpURL, list.Clients)
 	case cert:
-		if err := enrol(sock, o.CliConfig, cc, client, "config add", retryAdd(o, client), &entry, &res.Steps, list, info, o.CommandExists); err != nil {
+		if err := enrol(sock, o.CliConfig, cc, client, "config add", retryAdd(o, o.ClientName), func(n string) string { return retryAdd(o, n) }, &entry, &res.Steps, list, info, o.CommandExists); err != nil {
 			return nil, err
 		}
 		enrolled = true
@@ -443,7 +443,7 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	// The pin enrolled is this pair's; the entry is used with whatever pair
 	// the config written names: checked on that config, under the lock.
 	if enrolled {
-		if err := samePair(o.CliConfig, target, out, cc, client, "config add", retryAdd(o, client)); err != nil {
+		if err := samePair(o.CliConfig, target, out, cc, client, "config add", retryAdd(o, o.ClientName)); err != nil {
 			return nil, err
 		}
 	}
@@ -897,8 +897,12 @@ func usesCert(e ApiDetails) bool {
 // the daemon runs, which may have the certificate already.
 func enrolPlan(cc CliClientConf, client, url string, inForce []tdns.ApiAccessStatusClient) []string {
 	certPath, _ := clientCertPaths(cc)
+	taken := "stop: " + client + " is in the access file with another pin"
 	data, err := os.ReadFile(certPath)
 	if err != nil {
+		if clientNamed(inForce, client) != nil {
+			return []string{"make your client certificate " + certPath, taken}
+		}
 		return []string{"make your client certificate " + certPath,
 			"have the daemon add its pin as " + client + " (read-write)",
 			"check one request over TCP to " + url}
@@ -909,6 +913,9 @@ func enrolPlan(cc CliClientConf, client, url string, inForce []tdns.ApiAccessSta
 			return append(steps, "it is enrolled already, as "+c.Name+" ("+c.Role+")",
 				"check one request over TCP to "+url)
 		}
+	}
+	if clientNamed(inForce, client) != nil {
+		return append(steps, taken)
 	}
 	return append(steps, "have the daemon add its pin as "+client+" (read-write)",
 		"check one request over TCP to "+url)
@@ -922,6 +929,44 @@ func enrolledAs(inForce []tdns.ApiAccessStatusClient, pin string) *tdns.ApiAcces
 		}
 	}
 	return nil
+}
+
+// clientNamed is the client of inForce named name, or nil.
+func clientNamed(inForce []tdns.ApiAccessStatusClient, name string) *tdns.ApiAccessStatusClient {
+	for i := range inForce {
+		if inForce[i].Name == name {
+			return &inForce[i]
+		}
+	}
+	return nil
+}
+
+// freeClientName is name-2, name-3, ...: the first name no client of
+// inForce has.
+func freeClientName(inForce []tdns.ApiAccessStatusClient, name string) string {
+	for i := 2; ; i++ {
+		if n := fmt.Sprintf("%s-%d", name, i); clientNamed(inForce, n) == nil {
+			return n
+		}
+	}
+}
+
+// nameTaken is enrol's refusal when the daemon's access file (file) has a
+// client named name with another pin: the daemon keeps one pin per name,
+// and no name is made up for the operator, since one client per daemon is
+// the usual case. The two ways out: delete that entry and run retry again
+// (the daemon loads the file again at its next request), or add a client
+// entry under a free name (retryAs). notWritten says what the run left.
+func nameTaken(name, file, notWritten, retry string, retryAs func(string) string, inForce []tdns.ApiAccessStatusClient) error {
+	if file == "" {
+		file = "<the daemon's access file>"
+	}
+	// The error is printed after "Error: ": the first line is that much
+	// shorter.
+	lead := wrapText(fmt.Sprintf("Error: tried to add a client entry for user %q, but that name is already configured with another pin. %s", name, notWritten), 72)
+	lead[0] = strings.TrimPrefix(lead[0], "Error: ")
+	return fmt.Errorf("%s\nEither delete the entry for %q in\n   %s\nand run this again:\n%s\nor add a client entry with a different name:\n%s",
+		strings.Join(lead, "\n"), name, file, commandLines(retry, 3), commandLines(retryAs(freeClientName(inForce, name)), 3))
 }
 
 // retryAdd is o's config add, enrolling as client (if set), as the command
@@ -955,8 +1000,10 @@ func retryAdd(o AddOptions, client string) string {
 // cmd before anything is written. The pin stays enrolled after a failed
 // request; the next run reuses it. info is the daemon, for the command that
 // enables a disabled client (when exists, nil or not, says the CLI has it:
-// disabledClient); cfg is the CLI config the printed commands name.
-func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retry string, entry *ApiDetails, steps *[]string, list tdns.AccessResponse, info *DaemonApi, exists func(...string) bool) error {
+// disabledClient); cfg is the CLI config the printed commands name. retry
+// is cmd again as the operator gave it; retryAs is cmd with --client-name
+// set, for the way out of a name that is taken (nameTaken).
+func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retry string, retryAs func(string) string, entry *ApiDetails, steps *[]string, list tdns.AccessResponse, info *DaemonApi, exists func(...string) bool) error {
 	certPath, keyPath := clientCertPaths(cc)
 	// A daemon that cannot write its access file cannot enrol a pin: say
 	// so before a pair is made for it, unless the pair is in already.
@@ -986,6 +1033,9 @@ func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retr
 		}
 		*steps = append(*steps, ok)
 		return nil
+	}
+	if clientNamed(list.Clients, client) != nil {
+		return nameTaken(client, list.File, notWritten, retry, retryAs, list.Clients)
 	}
 	ans, err := accessOver(sock, tdns.AccessPost{Command: "add", Name: client, Pin: pin,
 		Role: "read-write", Comment: ToolName + " " + cmd})
