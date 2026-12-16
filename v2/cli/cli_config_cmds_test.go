@@ -3,12 +3,14 @@ package cli
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -535,12 +537,106 @@ func (e *addEnv) daemon(t *testing.T, file, service, addr string) string {
 	t.Helper()
 	p := filepath.Join(e.dir, file)
 	writeFile(t, p, daemonYAML(service, addr, ""))
+	withApiCert(t, p)
 	return p
+}
+
+// withApiCert gives the daemon config p the default API certificate pair
+// (tdns.ApiCertPaths), as the daemon writes it when it first starts:
+// config add reads a stopped daemon's pin from it.
+func withApiCert(t *testing.T, p string) {
+	t.Helper()
+	cert, key := tdns.ApiCertPaths(p)
+	if err := os.MkdirAll(filepath.Dir(cert), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureSelfSignedCert(cert, key); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// apiCertPinOf is the pin of the default API certificate of the daemon
+// config p (withApiCert).
+func apiCertPinOf(t *testing.T, p string) string {
+	t.Helper()
+	cert, _ := tdns.ApiCertPaths(p)
+	data, err := os.ReadFile(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := pemCertPin(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pin
+}
+
+// Without --name, config add asks for the name (Johan, 2026-12-15): the
+// role's name is the default while no entry has it. Without a terminal
+// (no AskName) it is a refusal that prints the command with --name, and
+// nothing is written.
+func TestAddAsksForTheName(t *testing.T) {
+	env := newAddEnv(t)
+	first := env.daemon(t, "tdns-auth.yaml", "TDNS-AUTH", "127.0.0.1:8989")
+	_, err := env.add(t, first, func(o *AddOptions) { o.AskName = nil })
+	if err == nil || !strings.Contains(err.Error(), "needs the entry's name") ||
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(env.cli)+" config add --name auth "+first) {
+		t.Errorf("no terminal, auth free: %v", err)
+	}
+	if _, err := os.Stat(env.cli); err == nil {
+		t.Error("the refused add wrote the CLI config")
+	}
+	if res, err := env.add(t, first, nil); err != nil || res.Entry.Name != "auth" {
+		t.Fatalf("the default taken: %+v, %v", res, err)
+	}
+	second := env.daemon(t, "tdns-auth2.yaml", "TDNS-AUTH", "127.0.0.1:8990")
+	_, err = env.add(t, second, func(o *AddOptions) { o.AskName = nil })
+	if err == nil || !strings.Contains(unwrapCommands(err.Error()), " config add --name <name> "+second) {
+		t.Errorf("no terminal, auth taken: %v", err)
+	}
+
+	// At a terminal: an empty line is the default; a refused answer is
+	// said and asked again; end of input with no answer is a refusal.
+	ok := func(n string) error {
+		if n == "bad" {
+			return errors.New("bad is taken")
+		}
+		return nil
+	}
+	for _, tc := range []struct{ in, def, want, wantErr, said string }{
+		{in: "\n", def: "auth", want: "auth"},
+		{in: "bad\nauth3\n", def: "", want: "auth3", said: "bad is taken"},
+		{in: "\nwest", def: "", want: "west"},
+		{in: "", def: "auth", wantErr: "no name given"},
+		{in: "bad", def: "", wantErr: "bad is taken"},
+	} {
+		var out strings.Builder
+		got, err := promptEntryName(strings.NewReader(tc.in), &out, "/etc/tdns/tdns-auth.yaml")(tc.def, ok)
+		switch {
+		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+			t.Errorf("%q: %q, %v; want the error %q", tc.in, got, err, tc.wantErr)
+		case tc.wantErr == "" && (err != nil || got != tc.want):
+			t.Errorf("%q: %q, %v; want %q", tc.in, got, err, tc.want)
+		case !strings.HasPrefix(out.String(), "Name for the entry of tdns-auth.yaml"):
+			t.Errorf("%q: asked %q", tc.in, out.String())
+		case !strings.Contains(out.String(), tc.said):
+			t.Errorf("%q: said %q, want %q in it", tc.in, out.String(), tc.said)
+		}
+	}
+}
+
+// answerDefault is config add's AskName for an operator at a terminal who
+// takes the default name.
+func answerDefault(def string, ok func(string) error) (string, error) {
+	if def == "" {
+		return "", errors.New("test: config add offered no default name")
+	}
+	return def, ok(def)
 }
 
 func (e *addEnv) add(t *testing.T, daemon string, mod func(*AddOptions)) (*AddResult, error) {
 	t.Helper()
-	o := AddOptions{CliConfig: e.cli, DaemonConfig: daemon}
+	o := AddOptions{CliConfig: e.cli, DaemonConfig: daemon, AskName: answerDefault}
 	if mod != nil {
 		mod(&o)
 	}
@@ -576,8 +672,9 @@ func TestAddTwoAuthDaemons(t *testing.T) {
 		t.Errorf("created file mode: %v, %v", fi, err)
 	}
 
-	// The second becomes an instance, named after its file, role: auth.
-	res, err = env.add(t, second, nil)
+	// The second is an instance, role: auth. The name auth is taken, so
+	// none is offered: --name auth2.
+	res, err = env.add(t, second, func(o *AddOptions) { o.Name = "auth2" })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -588,8 +685,10 @@ func TestAddTwoAuthDaemons(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("%d entries: %+v", len(got), got)
 	}
-	// Not running: config-file: only, and the command that completes it.
-	want := ApiDetails{Name: "auth2", Role: "auth", ConfigFile: second}
+	// Not running: complete all the same, the pin read from its
+	// certificate file, and the command that enrols you once it runs.
+	want := ApiDetails{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1",
+		Pins: []string{apiCertPinOf(t, second)}, ConfigFile: second}
 	if !reflect.DeepEqual(got[1], want) {
 		t.Errorf("entry = %+v\nwant    %+v", got[1], want)
 	}
@@ -604,7 +703,7 @@ func TestAddTwoAuthDaemons(t *testing.T) {
 	before, _ := os.ReadFile(env.cli)
 	for _, d := range []string{first, second} {
 		res, err = env.add(t, d, nil)
-		if err != nil || res.AlreadyKnown == "" || res.Wrote || !strings.HasSuffix(res.Update, " --cert") {
+		if err != nil || res.AlreadyKnown == "" || res.Wrote || !strings.HasSuffix(res.Update, " --repin") {
 			t.Errorf("re-add %s: %+v, %v", d, res, err)
 		}
 	}
@@ -627,7 +726,7 @@ func TestAddPreservesTheRestOfTheFile(t *testing.T) {
 	writeFile(t, env.cli, sampleCli)
 	d := env.daemon(t, "tdns-auth2.yaml", "TDNS-AUTH", "127.0.0.1:8990")
 	// tdns-auth exists in sampleCli, so this is an instance.
-	if _, err := env.add(t, d, nil); err != nil {
+	if _, err := env.add(t, d, func(o *AddOptions) { o.Name = "auth2" }); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := os.ReadFile(env.cli)
@@ -654,20 +753,34 @@ func TestAddNaming(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A file named like the canonical one, elsewhere: "auth" is a role word, so
-	// the derived name is taken and the next free one is used.
+	// A file named like the canonical one, elsewhere: the name auth is
+	// taken, so none is offered, and each answer is checked.
 	sub := filepath.Join(env.dir, "other")
 	if err := os.Mkdir(sub, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	p := filepath.Join(sub, "tdns-auth.yaml")
 	writeFile(t, p, daemonYAML("TDNS-AUTH", "127.0.0.1:8991", ""))
-	res, err := env.add(t, p, nil)
+	withApiCert(t, p)
+	var offered []string
+	var refused []string
+	res, err := env.add(t, p, func(o *AddOptions) {
+		o.AskName = func(def string, ok func(string) error) (string, error) {
+			offered = append(offered, def)
+			for _, a := range []string{"auth", "auth2"} {
+				if ok(a) == nil {
+					return a, nil
+				}
+				refused = append(refused, a)
+			}
+			return "", errors.New("no answer taken")
+		}
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Entry.Name != "auth2" {
-		t.Errorf("name = %q, want auth2", res.Entry.Name)
+	if res.Entry.Name != "auth2" || !slices.Equal(offered, []string{""}) || !slices.Equal(refused, []string{"auth"}) {
+		t.Errorf("name %q, offered %q, refused %q; want auth2, no default, auth refused", res.Entry.Name, offered, refused)
 	}
 
 	// --name: refused when it collides with anything.
@@ -696,6 +809,7 @@ func TestAddNaming(t *testing.T) {
 
 	// --name that is fine.
 	q := filepath.Join(env.dir, "q.yaml")
+	withApiCert(t, q)
 	res, err = env.add(t, q, func(o *AddOptions) { o.Name = "sectdns" })
 	if err != nil || res.Entry.Name != "sectdns" || res.Entry.Role != "auth" {
 		t.Errorf("--name sectdns: %+v, %v", res, err)
@@ -746,7 +860,7 @@ func TestAddDryRunChangesNothing(t *testing.T) {
 	env := newAddEnv(t)
 	writeFile(t, env.cli, sampleCli)
 	d := env.daemon(t, "tdns-auth2.yaml", "TDNS-AUTH", "127.0.0.1:8990")
-	res, err := env.add(t, d, func(o *AddOptions) { o.DryRun = true })
+	res, err := env.add(t, d, func(o *AddOptions) { o.DryRun, o.Name = true, "auth2" })
 	if err != nil || res.Wrote {
 		t.Fatalf("%+v, %v", res, err)
 	}
@@ -776,7 +890,7 @@ func TestAddRefusesWhenAnOverlayHidesTheEntry(t *testing.T) {
 
 	// --dry-run sees it coming: it loads the config with the edit in place,
 	// without writing it.
-	_, err := env.add(t, d, func(o *AddOptions) { o.DryRun = true })
+	_, err := env.add(t, d, func(o *AddOptions) { o.DryRun, o.Name = true, "auth2" })
 	if err == nil || !strings.Contains(err.Error(), "would not load") || !strings.Contains(err.Error(), "Nothing was written") {
 		t.Fatalf("dry run: err = %v", err)
 	}
@@ -784,7 +898,7 @@ func TestAddRefusesWhenAnOverlayHidesTheEntry(t *testing.T) {
 		t.Errorf("the dry run changed the main file:\n%s", b)
 	}
 	// And accepts the file that holds the winning list.
-	if res, err := env.add(t, d, func(o *AddOptions) { o.DryRun = true; o.TargetFile = local }); err != nil || res.Wrote {
+	if res, err := env.add(t, d, func(o *AddOptions) { o.DryRun, o.TargetFile, o.Name = true, local, "auth2" }); err != nil || res.Wrote {
 		t.Fatalf("dry run with --file: %+v, %v", res, err)
 	}
 	if b, _ := os.ReadFile(local); strings.Contains(string(b), "auth2") {
@@ -795,14 +909,14 @@ func TestAddRefusesWhenAnOverlayHidesTheEntry(t *testing.T) {
 	// link, so the preview must read the edit through it too.
 	link := filepath.Join(env.dir, "local-link.yaml")
 	if err := os.Symlink(local, link); err == nil {
-		if res, err := env.add(t, d, func(o *AddOptions) { o.DryRun = true; o.TargetFile = link }); err != nil || res.Wrote {
+		if res, err := env.add(t, d, func(o *AddOptions) { o.DryRun, o.TargetFile, o.Name = true, link, "auth2" }); err != nil || res.Wrote {
 			t.Errorf("dry run with --file a symlink to the local config: %+v, %v", res, err)
 		}
 		// And the other way round: cli.localconfig names the link, --file the
 		// file itself.
 		viaLink := strings.Replace(mainCfg, "localconfig: "+local, "localconfig: "+link, 1)
 		writeFile(t, env.cli, viaLink)
-		if res, err := env.add(t, d, func(o *AddOptions) { o.DryRun = true; o.TargetFile = local }); err != nil || res.Wrote {
+		if res, err := env.add(t, d, func(o *AddOptions) { o.DryRun, o.TargetFile, o.Name = true, local, "auth2" }); err != nil || res.Wrote {
 			t.Errorf("dry run with cli.localconfig a symlink to --file: %+v, %v", res, err)
 		}
 		writeFile(t, env.cli, mainCfg)
@@ -813,12 +927,12 @@ func TestAddRefusesWhenAnOverlayHidesTheEntry(t *testing.T) {
 	// The preview must say the same, not read the edit through both names.
 	hard := filepath.Join(env.dir, "local-hard.yaml")
 	if err := os.Link(local, hard); err == nil {
-		if _, err := env.add(t, d, func(o *AddOptions) { o.DryRun = true; o.TargetFile = hard }); err == nil || !strings.Contains(err.Error(), "would not load") {
+		if _, err := env.add(t, d, func(o *AddOptions) { o.DryRun, o.TargetFile, o.Name = true, hard, "auth2" }); err == nil || !strings.Contains(err.Error(), "would not load") {
 			t.Errorf("dry run with --file a hard link to the local config: err = %v, want the preview to fail as the add does", err)
 		}
 		// The add is refused before it writes: an undo after the rename could
 		// not join the two names again.
-		if _, err := env.add(t, d, func(o *AddOptions) { o.TargetFile = hard }); err == nil || !strings.Contains(err.Error(), "Nothing was written") {
+		if _, err := env.add(t, d, func(o *AddOptions) { o.TargetFile, o.Name = hard, "auth2" }); err == nil || !strings.Contains(err.Error(), "Nothing was written") {
 			t.Errorf("add with --file a hard link to the local config: err = %v, want it refused before writing", err)
 		}
 		if a, b := statOf(t, local), statOf(t, hard); !os.SameFile(a, b) {
@@ -827,7 +941,7 @@ func TestAddRefusesWhenAnOverlayHidesTheEntry(t *testing.T) {
 		os.Remove(hard)
 	}
 
-	_, err = env.add(t, d, nil)
+	_, err = env.add(t, d, func(o *AddOptions) { o.Name = "auth2" })
 	if err == nil || !strings.Contains(err.Error(), "--file") || !strings.Contains(err.Error(), "Nothing was written") {
 		t.Fatalf("err = %v", err)
 	}
@@ -836,7 +950,7 @@ func TestAddRefusesWhenAnOverlayHidesTheEntry(t *testing.T) {
 	}
 
 	// Naming the file that holds the winning list works.
-	res, err := env.add(t, d, func(o *AddOptions) { o.TargetFile = local })
+	res, err := env.add(t, d, func(o *AddOptions) { o.TargetFile, o.Name = local, "auth2" })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -853,7 +967,7 @@ func TestAddFollowsASymlink(t *testing.T) {
 		t.Skip("no symlinks here")
 	}
 	d := env.daemon(t, "tdns-auth2.yaml", "TDNS-AUTH", "127.0.0.1:8990")
-	if _, err := env.add(t, d, nil); err != nil {
+	if _, err := env.add(t, d, func(o *AddOptions) { o.Name = "auth2" }); err != nil {
 		t.Fatal(err)
 	}
 	if fi, err := os.Lstat(env.cli); err != nil || fi.Mode()&os.ModeSymlink == 0 {
@@ -883,13 +997,22 @@ func TestAddRefusesADanglingSymlink(t *testing.T) {
 	}
 }
 
+// A flow-style apiservers: list is not edited. An entry with no pins (a
+// daemon with only its local admin socket) is printed to add by hand; one
+// with pins is refused before anything is enrolled, with how to fix the
+// list.
 func TestAddFlowStyleTellsYouWhatToAdd(t *testing.T) {
 	env := newAddEnv(t)
 	writeFile(t, env.cli, "apiservers: []\n")
-	d := env.daemon(t, "tdns-auth2.yaml", "TDNS-AUTH", "127.0.0.1:8990")
+	d := env.daemon(t, "tdns-auth2.yaml", "TDNS-AUTH", "")
 	_, err := env.add(t, d, nil)
 	if err == nil || !strings.Contains(err.Error(), "by hand") || !strings.Contains(err.Error(), "- name:") {
-		t.Fatalf("err = %v", err)
+		t.Fatalf("socket only: err = %v", err)
+	}
+	d = env.daemon(t, "tdns-auth3.yaml", "TDNS-AUTH", "127.0.0.1:8990")
+	_, err = env.add(t, d, nil)
+	if err == nil || !strings.Contains(err.Error(), "flow style") || !strings.Contains(err.Error(), "Make the list block style") {
+		t.Fatalf("with pins: err = %v", err)
 	}
 }
 

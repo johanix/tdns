@@ -7,6 +7,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -64,11 +65,15 @@ func NoCliConfigNeeded(cmd *cobra.Command, cliConfig string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
-// NewCliConfigCmd builds `config`, with `add`, `update`, `list` and `check`.
+// NewCliConfigCmd builds `config`, with `add`, `update`, `list` and `check`,
+// and `mwe` when the tool passes generators: one for each of its roles that
+// has a Minimal Working Example (tdns-cli passes AuthMweGenerator,
+// AgentMweGenerator and ImrMweGenerator). A tool that passes none has no
+// `config mwe`.
 //
 // Not to be confused with `<daemon> config check`, which checks a DAEMON's
 // config. This is about the CLI's own: which daemons it addresses.
-func NewCliConfigCmd() *cobra.Command {
+func NewCliConfigCmd(gens ...MweGenerator) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "config",
 		Short: "Maintain the CLI's own list of daemons and instances",
@@ -79,6 +84,9 @@ This is not "<daemon> config check", which checks a daemon's config.`,
 		Annotations: map[string]string{cliConfigAnnotation: "1"},
 	}
 	c.AddCommand(newConfigAddCmd(), newConfigUpdateCmd(), newConfigListCmd(), newConfigCheckCliCmd())
+	if len(gens) > 0 {
+		c.AddCommand(newConfigMweTopCmd(slices.Clone(gens)))
+	}
 	return c
 }
 
@@ -110,13 +118,19 @@ A running daemon takes TLS clients once its access file is there:
 daemon never creates it; if it is missing, config add says how (touch).
 Your client certificate is made if you have none (as client init does),
 the daemon adds its pin to its access file as --client-name (read-write),
-and one request over TCP checks it. Only then is the entry written: the
-TCP address, the pins of the daemon's certificate and config-file:.
+and one request over TCP checks it. Only then is the entry written.
 
-A stopped daemon, or one with no TCP address, gets an entry with
-config-file: only, through which root reaches its local admin socket.
-Once a stopped daemon is up, "config update <entry> --cert" gives the
-entry its address and your certificate.
+The entry is always complete: its name, role:, config-file:, command:
+(the program daemon start runs), and for a daemon with a TCP address
+its baseurl: and pins:. A stopped daemon's pins are read from its
+certificate file (apiserver.certfile, or the pair the daemon wrote when
+it first started); once it is up, "config update <entry> --cert" enrols
+your client certificate. A daemon with no apiserver.certfile that has
+never started has no certificate yet: start it first.
+
+Without --name, config add asks for the entry's name, with the role's
+name as the default when no entry has it. It asks only at a terminal;
+elsewhere it refuses, and prints the command with --name.
 
 An entry for the daemon that is already there is left alone; "config
 update" changes it. The CLI config is created, mode 0600, if it does not
@@ -132,7 +146,7 @@ exist.`,
 		},
 	}
 	c.Flags().StringVar(&o.Role, "role", "", "daemon type: "+orList(toolRoles())+" (default: detect from the daemon config)")
-	c.Flags().StringVar(&o.Name, "name", "", "name (and command word) for the entry (default: from the file name)")
+	c.Flags().StringVar(&o.Name, "name", "", "name (and command word) for the entry (default: asked for at a terminal)")
 	c.Flags().StringVar(&o.ClientName, "client-name", "", "your name in the daemon's access file (default: user-host, as client init)")
 	c.Flags().StringVar(&o.TargetFile, "file", "", "file to add the entry to, if the apiservers: list is not in the CLI config itself (an include or cli.localconfig)")
 	c.Flags().BoolVar(&o.DryRun, "dry-run", false, "show what would be done; enrol nothing, change nothing")
@@ -159,6 +173,11 @@ type AddOptions struct {
 	ClientName string
 	// DryRun asks the daemon what it runs, and enrols and writes nothing.
 	DryRun bool
+	// AskName asks the operator for the entry's name when Name is "":
+	// with def ("" for none) as the answer to an empty line, and each
+	// answer checked with ok. nil, as without a terminal, makes a missing
+	// --name a refusal (askEntryName).
+	AskName func(def string, ok func(string) error) (string, error)
 	// CommandWordTaken reports whether a name is already a command of the CLI.
 	// Optional; without it only the names in the config and the registry count.
 	CommandWordTaken func(name string) bool
@@ -176,6 +195,9 @@ func (o *AddOptions) fromCommand(cmd *cobra.Command, args []string) {
 	o.DaemonConfig = args[0]
 	o.CliConfig = cliConfigPath(cmd)
 	o.CommandWordTaken, o.CommandExists = treeLookups(cmd.Root())
+	if stdinIsTTY() {
+		o.AskName = promptEntryName(os.Stdin, os.Stderr, o.DaemonConfig)
+	}
 }
 
 // treeLookups are the questions config add and update ask the command
@@ -264,8 +286,10 @@ func newCliConfigHeader() string {
 // o.DaemonConfig to the CLI config (design 2026-11-25 section 4). A running
 // daemon gets a certificate entry: the operator's pin enrolled over the
 // local admin socket and checked over TCP before anything is written. A
-// stopped one, or one with no TCP address, gets the config-file:-only
-// entry. An entry already there for the daemon is left alone.
+// stopped one gets the same complete entry, its pins read from its
+// certificate file (apiCertPin), and enrols the operator later (Update).
+// Without a name (o.Name) one is asked for (askEntryName), never made up.
+// An entry already there for the daemon is left alone.
 //
 // Each step leaves a state that is valid on its own, so nothing is undone:
 // the one leftover is an enrolled pin with no entry, which the next run
@@ -317,15 +341,26 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 		// Compared resolved, as the locks are: --config and --file may name
 		// the one (missing) CLI config through two aliases of its directory.
 		res.Created = missing && resolvedPath(target) == resolvedPath(o.CliConfig)
+		// Asked once: the name is o.Name from here on, also under the lock.
+		if o.Name == "" {
+			if o.Name, err = askEntryName(o, info.Role, existing); err != nil {
+				return nil, false, err
+			}
+		}
 		return existing, false, chooseEntryName(&entry, res, info.Role, existing, o)
 	}
 	existing, known, err := plan()
 	if err != nil || known {
 		return res, err
 	}
+	// The program daemon start runs for the entry, written out so that
+	// the entry says it.
+	if entry.Command, _, err = launchCommandWith(&entry, ""); err != nil {
+		return nil, err
+	}
 
 	// Running? Its socket answers /access list, naming its config.
-	// Stopped: the config-file:-only entry.
+	// Stopped: the pins of its certificate file.
 	sock, list, running, err := askAccess(info, "config add")
 	if err != nil {
 		return nil, err
@@ -342,6 +377,11 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 		if _, err := os.Stat(info.AccessFile); errors.Is(err, fs.ErrNotExist) {
 			res.AccessMissing = info.AccessFile
 		}
+		pin, err := apiCertPin(info)
+		if err != nil {
+			return nil, err
+		}
+		entry.BaseURL, entry.Pins = tcpURL, []string{pin}
 	}
 	// The pair is the one the CLI config will name once written: a
 	// cli.localconfig with its own client: block counts, also when the
@@ -545,6 +585,77 @@ func chooseEntryName(entry *ApiDetails, res *AddResult, role string, existing []
 		return asInstance(o.Name)
 	}
 	return nil
+}
+
+// askEntryName is the new entry's name when --name is not given (Johan,
+// 2026-12-15): asked of the operator (o.AskName), with the role's name as
+// the default when an entry may have it, and never made up. Without
+// AskName (no terminal) it is a refusal that prints the command with
+// --name. A role with no instance tree has one entry, named after the
+// role: "" leaves that to chooseEntryName.
+func askEntryName(o AddOptions, role string, existing []ApiDetails) (string, error) {
+	if _, ok := knownInstanceRoles[role]; !ok {
+		return "", nil
+	}
+	ok := func(n string) error {
+		var e ApiDetails
+		with := o
+		with.Name = n
+		return chooseEntryName(&e, &AddResult{}, role, existing, with)
+	}
+	def := roleEntryName(role)
+	if ok(def) != nil {
+		def = ""
+	}
+	if o.AskName != nil {
+		return o.AskName(def, ok)
+	}
+	with := o
+	with.Name = def
+	cmd := retryAdd(with, o.ClientName)
+	if def == "" {
+		cmd = strings.Replace(cmd, " config add", " config add --name <name>", 1)
+	}
+	return "", errors.New(textAfter("Error: ", "config add needs the entry's name, the command word that reaches it. It asks for one only at a terminal; give it with --name:") +
+		"\n" + commandLines(cmd, 3))
+}
+
+// promptEntryName is config add's AskName at a terminal: it asks on out
+// for the name of the entry for the daemon config cfg, and reads the
+// answer from in. An empty line is def, when there is one; an answer ok
+// refuses is said, and asked again. End of input with no answer is a
+// refusal.
+func promptEntryName(in io.Reader, out io.Writer, cfg string) func(def string, ok func(string) error) (string, error) {
+	r := bufio.NewReader(in)
+	return func(def string, ok func(string) error) (string, error) {
+		q := "Name for the entry of " + filepath.Base(cfg)
+		if def != "" {
+			q += " [" + def + "]"
+		}
+		for {
+			fmt.Fprint(out, q+": ")
+			line, rerr := r.ReadString('\n')
+			name := strings.TrimSpace(line)
+			if name == "" && rerr == nil {
+				name = def
+			}
+			if name == "" {
+				if rerr != nil {
+					fmt.Fprintln(out)
+					return "", errors.New("no name given for the entry; nothing was written")
+				}
+				continue
+			}
+			err := ok(name)
+			if err == nil {
+				return name, nil
+			}
+			fmt.Fprintln(out, err)
+			if rerr != nil {
+				return "", err
+			}
+		}
+	}
 }
 
 func sameEntries(a, b []ApiDetails) bool {
@@ -1261,7 +1372,7 @@ func printAddResult(w io.Writer, r *AddResult, dryRun bool, cfg string) {
 		if r.AccessMissing != "" {
 			fmt.Fprintf(w, "\nThe daemon's access file is missing, so it takes no remote\nclients. Create it (empty is fine):\n%s\n", commandLines("touch "+shellQuote(r.AccessMissing), 3))
 		}
-		fmt.Fprintf(w, "\nThe daemon is not running. Once it is up, this gives the\nentry its address and your client certificate:\n%s\n", commandLines(r.Update, 3))
+		fmt.Fprintf(w, "\nThe daemon is not running. Once it is up, this enrols your\nclient certificate with it:\n%s\n", commandLines(r.Update, 3))
 	}
 }
 
