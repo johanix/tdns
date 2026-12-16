@@ -75,3 +75,21 @@ func TestRootClientCertIgnoresToolName(t *testing.T) {
 		}
 	}
 }
+
+// ToolName is $0 as it was run, path and all, so that a renamed binary's
+// advice names it; gen-docs takes the base name (Johan, 2026-12-16).
+func TestToolNameIsDollarZero(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"/usr/local/bin/foobar", "config", "list"}, "/usr/local/bin/foobar"},
+		{[]string{"foobar"}, "foobar"},
+		{[]string{"./build/tdns-cli", "--config", "x.yaml", "gen-docs"}, "tdns-cli"},
+		{nil, "tdns-cli"},
+	} {
+		if got := toolName(c.args); got != c.want {
+			t.Errorf("toolName(%q) = %q, want %q", c.args, got, c.want)
+		}
+	}
+}

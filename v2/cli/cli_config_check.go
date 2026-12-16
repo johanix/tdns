@@ -14,12 +14,15 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 )
 
 func newConfigCheckCliCmd() *cobra.Command {
-	return &cobra.Command{
+	var name string
+	var timeout time.Duration
+	c := &cobra.Command{
 		Use:   "check",
 		Short: "Check that every entry of the CLI config can be used",
 		Long:  configCheckLong(),
@@ -37,6 +40,16 @@ func newConfigCheckCliCmd() *cobra.Command {
 			}
 			if err != nil {
 				fatalf("%v", err)
+			}
+			if cmd.Flags().Changed("name") {
+				failed, err := CheckCliEntry(os.Stdout, cmd.Root(), cfg, entries, name, ReadCliClientConf(cfg), timeout)
+				if err != nil {
+					fatalf("%v", err)
+				}
+				if failed {
+					os.Exit(1)
+				}
+				return
 			}
 			n := CheckCliConfig(os.Stdout, cmd.Root(), cfg, entries, obsoleteEntryKeysIn(cfg))
 			// Warnings, not problems: the entries can be used, but daemon
@@ -57,6 +70,9 @@ func newConfigCheckCliCmd() *cobra.Command {
 			}
 		},
 	}
+	c.Flags().StringVar(&name, "name", "", "only this entry, and ask its daemon: the details of its verdict")
+	c.Flags().DurationVar(&timeout, "timeout", 5*time.Second, "with --name: how long to wait for its daemon's answer")
+	return c
 }
 
 // configCheckLong is config check's help, its example of an old name taken
@@ -66,7 +82,7 @@ func configCheckLong() string {
 	if old, _ := oldNamesOf(toolRoles()); len(old) > 0 {
 		name += " such as " + old[0]
 	}
-	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. An entry whose daemon is on this host (its TCP address, or its daemon config or socket) gets a warning when daemon start could not start it: its launch binary (command:, else the role's default) is missing or not executable, or its config is another role's or is not there. Every entry, on this host or another, gets a warning when common.command, which it would have run before, no longer starts it. config list --check asks the daemons as well."
+	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. An entry whose daemon is on this host (its TCP address, or its daemon config or socket) gets a warning when daemon start could not start it: its launch binary (command:, else the role's default) is missing or not executable, or its config is another role's or is not there. Every entry, on this host or another, gets a warning when common.command, which it would have run before, no longer starts it. config list --check asks the daemons as well. With --name, config check checks that entry alone and asks its daemon too: the details behind its verdict in config list, and how to fix it."
 	return strings.Join(wrapText(text, 72), "\n")
 }
 
@@ -76,41 +92,16 @@ func configCheckLong() string {
 // the entry still has (obsoleteEntryKeysIn): notes, not problems, as the
 // CLI ignores them.
 func CheckCliConfig(w io.Writer, root *cobra.Command, cfg string, entries []ApiDetails, obsolete map[string][]string) int {
-	verdicts := checkInstanceEntries(commandsWithoutInstances(root), entries, builtinRoles())
-	type problem struct{ what, fix string }
-	var problems []problem
+	vs := entryVerdicts(root, cfg, entries)
+	var problems []entryVerdict
 	var notes []string
-	for i, e := range entries {
-		v := verdicts[i]
-		_, fix, err := entryFix(cfg, e)
-		lower := strings.ToLower(e.BaseURL)
-		switch {
-		case v.NotDriven != "":
-			// Not this tool's entry: its address and pins are not its
-			// business either.
-			notes = append(notes, fmt.Sprintf("%s is an entry for %s, which %s does not drive", e.Name, v.NotDriven, ToolName))
-		case err != nil && (v.Rename != "" || v.Canonical || v.Wire):
-			// An entry the CLI would use, or once renamed, whose role has
-			// no daemon record: what config list says too.
-			problems = append(problems, problem{fmt.Sprintf("%s: %v", e.Name, err), ""})
-		case v.Rename != "":
-			problems = append(problems, problem{fmt.Sprintf("%s: the old name of the %s entry; an entry's name is\nnow its command word. Rename it:", e.Name, v.Rename), fix})
-		case !v.Canonical && !v.Wire:
-			problems = append(problems, problem{trimEntryPrefixKeep(v.Why), ""})
-		case strings.HasPrefix(lower, "http://"):
-			problems = append(problems, problem{fmt.Sprintf("%s: plain http, and the management API is TLS only.\nAs root on the daemon's host:", e.Name), fix})
-		case lower != "" && !strings.HasPrefix(lower, "https://") && !strings.HasPrefix(lower, "unix://"):
-			// What buildApiClient refuses: neither https:// nor the local
-			// socket (empty, or unix://).
-			problems = append(problems, problem{fmt.Sprintf("%s: baseurl %s is neither https:// nor unix://,\nso the CLI refuses it. As root on the daemon's host:", e.Name, e.BaseURL), fix})
-		case strings.HasPrefix(lower, "https://") && len(e.Pins) == 0:
-			problems = append(problems, problem{fmt.Sprintf("%s: no pin of its daemon's certificate. As root on\nthe daemon's host:", e.Name), fix})
-		case v.Canonical && v.RoleEntry == "" && e.Role == "":
-			notes = append(notes, fmt.Sprintf("%s has no role: and no command tree in this CLI reaches it", e.Name))
+	for _, v := range vs {
+		if v.failed() {
+			problems = append(problems, v)
 		}
-		if keys := obsolete[e.Name]; len(keys) > 0 {
-			notes = append(notes, fmt.Sprintf("%s has %s: lines of the API key era, which the CLI ignores; the next config update of %s drops them",
-				e.Name, strings.Join(keys, ":, "), e.Name))
+		notes = append(notes, v.Notes...)
+		if n := obsoleteNote(v.Name, obsolete); n != "" {
+			notes = append(notes, n)
 		}
 	}
 
@@ -121,9 +112,9 @@ func CheckCliConfig(w io.Writer, root *cobra.Command, cfg string, entries []ApiD
 		fmt.Fprintf(w, "CLI config %s: %d problem%s.\n", cfg, n, plural(n, "", "s"))
 	}
 	for _, p := range problems {
-		fmt.Fprintf(w, "\n%s\n", p.what)
-		if p.fix != "" {
-			fmt.Fprintln(w, commandLines(p.fix, 3))
+		fmt.Fprintf(w, "\n%s\n", problemText(p))
+		if p.Fix != "" {
+			fmt.Fprintln(w, commandLines(p.Fix, 3))
 		}
 	}
 	for _, n := range notes {
@@ -133,6 +124,60 @@ func CheckCliConfig(w io.Writer, root *cobra.Command, cfg string, entries []ApiD
 		fmt.Fprintf(w, "\nWarning: %s\n", d)
 	}
 	return len(problems)
+}
+
+// problemText is a failed entry's verdict as config check prints it: its
+// name, why, and what to do before the fix, wrapped at 72.
+func problemText(v entryVerdict) string {
+	if v.FixIntro == "" {
+		// As it was given: it may hold its own line breaks.
+		return v.Name + ": " + v.Why
+	}
+	return strings.Join(wrapText(v.Name+": "+v.Why+". "+v.FixIntro, 72), "\n")
+}
+
+// obsoleteNote is config check's note on the keys of the API key era the
+// entry name still has (obsoleteEntryKeysIn), "" when it has none.
+func obsoleteNote(name string, obsolete map[string][]string) string {
+	keys := obsolete[name]
+	if len(keys) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s has %s: lines of the API key era, which the CLI ignores; the next config update of %s drops them",
+		name, strings.Join(keys, ":, "), name)
+}
+
+// CheckCliEntry writes config check --name's verdict on the entry name of
+// the CLI config cfg to w, asking its daemon too (askDaemon), as config
+// list --check does: the details behind that verdict, with the command
+// that fixes a failure, its notes, and the warnings daemon start and
+// restart would give. It says whether the entry fails, or the error that
+// there is no such entry.
+func CheckCliEntry(w io.Writer, root *cobra.Command, cfg string, entries []ApiDetails, name string, cc CliClientConf, timeout time.Duration) (bool, error) {
+	i := slices.IndexFunc(entries, func(e ApiDetails) bool { return e.Name == name })
+	if i < 0 {
+		return false, fmt.Errorf("the CLI config %s has no entry named %q.\nThis lists its entries:\n%s", cfg, name,
+			commandLines(cliFor(cfg)+" config list", 3))
+	}
+	v := entryVerdicts(root, cfg, entries)[i]
+	v = askDaemon(cfg, v, entries[i], cc, timeout)
+	if n := obsoleteNote(name, obsoleteEntryKeysIn(cfg)); n != "" {
+		v.Notes = append(v.Notes, n)
+	}
+	// What daemon start and restart would say of it: judged on the entry
+	// alone, as every other entry is another daemon's.
+	var others []string
+	if v.Verdict != verdictIgnored {
+		lv := launchWarnings(root, entries[i:i+1], commonCommandIn(cfg))
+		for _, x := range lv.warnings {
+			others = append(others, "Warning: "+x)
+		}
+		for _, x := range lv.notes() {
+			others = append(others, "Note: "+strings.Join(wrapText(x, 66), "\n      "))
+		}
+	}
+	printEntryDetails(w, v, others)
+	return v.failed(), nil
 }
 
 // launchVerdict is config check's verdict on whether daemon start and
@@ -314,19 +359,6 @@ func commonCommandIn(cfg string) string {
 		return ""
 	}
 	return v.GetString("common.command")
-}
-
-// trimEntryPrefixKeep is an instance refusal as config check prints it: the
-// entry's name first, without the quotes and the "apiservers entry" lead.
-func trimEntryPrefixKeep(why string) string {
-	const lead = `apiservers entry "`
-	if strings.HasPrefix(why, lead) {
-		if i := strings.Index(why[len(lead):], `": `); i >= 0 {
-			name := why[len(lead) : len(lead)+i]
-			return name + ": " + why[len(lead)+i+3:]
-		}
-	}
-	return why
 }
 
 func plural(n int, one, many string) string {

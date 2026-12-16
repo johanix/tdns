@@ -491,6 +491,15 @@ func updateRefusal(e ApiDetails, why, flag string) clientRefusal {
 	return clientRefusal{entry: e.Name, why: why, fix: fix}
 }
 
+// trimLonger is s without prefix when s is longer than it: a name that
+// already holds the prefix a file name adds.
+func trimLonger(s, prefix string) string {
+	if prefix != "" && len(s) > len(prefix) && strings.HasPrefix(s, prefix) {
+		return s[len(prefix):]
+	}
+	return s
+}
+
 // likelyDaemonConfig is the daemon config of an entry that names none, as a
 // command printed for the operator guesses it: a role's entry's default
 // (/etc/tdns/tdns-auth.yaml), else one named after the entry, as config add
@@ -530,15 +539,17 @@ func likelyDaemonConfig(e ApiDetails) (string, error) {
 // mpsigner2 give tdns-mpsigner2.yaml. A name that starts with the role's
 // entry name where the file has more (signer2) takes the file's part
 // (tdns-mpsigner2.yaml). A file name that does not hold its part as it
-// stands gives tdns-<name> beside def.
+// stands gives tdns-<name> beside def. A name that already starts with the
+// file's prefix (tdns-kdc) does not get it twice: tdns-kdc.yaml.
 func instanceConfigGuess(role, def, name string) string {
 	dir, ext := filepath.Dir(def), filepath.Ext(def)
 	base := strings.TrimSuffix(filepath.Base(def), ext)
 	part, key := deriveInstanceName(def), roleEntryName(role)
 	i := strings.LastIndex(base, part)
 	if part == "" || i < 0 {
-		return filepath.Join(dir, "tdns-"+name+ext)
+		return filepath.Join(dir, "tdns-"+trimLonger(name, "tdns-")+ext)
 	}
+	name = trimLonger(name, base[:i])
 	if part != key && strings.HasPrefix(name, key) && !strings.HasPrefix(name, part) {
 		name = part + strings.TrimPrefix(name, key)
 	}
