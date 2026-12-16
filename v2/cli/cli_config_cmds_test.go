@@ -1115,16 +1115,21 @@ func TestCollidingInstanceGetsNoClient(t *testing.T) {
 
 // ----------------------------------------------------------------- config list
 
-func TestBuildListRows(t *testing.T) {
+// config list's verdicts are config check's: every entry gets its kind,
+// the command word that reaches it, and the first problem config check
+// finds with it.
+func TestEntryVerdicts(t *testing.T) {
 	withCleanRoleRegistry(t)
 	root := &cobra.Command{Use: ToolName}
 	root.AddCommand(&cobra.Command{Use: "version"}, NewCliConfigCmd())
+	pin := []string{pinOf("d")}
 	entries := []ApiDetails{
-		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1"},
-		{Name: "tdns-reporter", BaseURL: "https://127.0.0.1:8991/api/v1"},
-		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", ConfigFile: "/etc/tdns/tdns-auth2.yaml"},
-		{Name: "config", Role: "auth", BaseURL: "https://127.0.0.1:8992/api/v1"},
-		{Name: "odd", Role: "combiner", BaseURL: "https://127.0.0.1:8993/api/v1"},
+		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: pin},
+		{Name: "tdns-reporter", BaseURL: "https://127.0.0.1:8991/api/v1", Pins: pin},
+		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-auth2.yaml"},
+		{Name: "config", Role: "auth", BaseURL: "https://127.0.0.1:8992/api/v1", Pins: pin},
+		{Name: "odd", Role: "combiner", BaseURL: "https://127.0.0.1:8993/api/v1", Pins: pin},
+		{Name: "tdns-kdc", BaseURL: "https://127.0.0.1:8994/api/v1"},
 	}
 	// Wire first, as the binary does, so the root already carries the instance
 	// tree: the list must not mistake that tree for a collision with itself.
@@ -1133,40 +1138,47 @@ func TestBuildListRows(t *testing.T) {
 		t.Fatal("setup: auth2 not wired")
 	}
 
-	rows := BuildListRows(root, entries)
-	if len(rows) != len(entries) {
-		t.Fatalf("%d rows", len(rows))
+	vs := entryVerdicts(root, "", entries)
+	if len(vs) != len(entries) {
+		t.Fatalf("%d verdicts", len(vs))
 	}
-	byName := map[string]ListRow{}
-	for _, r := range rows {
-		byName[r.Name] = r
+	byName := map[string]entryVerdict{}
+	for _, v := range vs {
+		byName[v.Name] = v
 	}
-
-	if r := byName["auth"]; r.Command != "auth" || r.Status != "ok" || !strings.HasSuffix(r.ConfigFile, "(default)") || !strings.Contains(r.ConfigFile, tdns.DefaultAuthCfgFile) {
-		t.Errorf("canonical: %+v", r)
+	if v := byName["auth"]; v.Command != "auth" || v.Verdict != verdictOK || v.DaemonConfig != tdns.DefaultAuthCfgFile || !v.DefaultConfig {
+		t.Errorf("canonical: %+v", v)
 	}
-	if r := byName["tdns-reporter"]; r.Command != "-" || !strings.Contains(r.Status, "no command tree") {
-		t.Errorf("no-tree: %+v", r)
+	if v := byName["tdns-reporter"]; v.Command != "" || v.Kind != "other" || v.Verdict != verdictOK || len(v.Notes) != 1 || !strings.Contains(v.Notes[0], "no command tree") {
+		t.Errorf("no-tree: %+v", v)
 	}
-	if r := byName["auth2"]; r.Command != "auth2" || r.Status != "ok" || r.Kind != "instance of auth" || r.ConfigFile != "/etc/tdns/tdns-auth2.yaml" {
-		t.Errorf("instance: %+v", r)
+	if v := byName["auth2"]; v.Command != "auth2" || v.Verdict != verdictOK || v.Kind != "instance of auth" || v.DaemonConfig != "/etc/tdns/tdns-auth2.yaml" || v.DefaultConfig {
+		t.Errorf("instance: %+v", v)
 	}
-	if r := byName["config"]; r.Command != "-" || !strings.HasPrefix(r.Status, "ignored:") || !strings.Contains(r.Status, "existing") {
-		t.Errorf("collision with the config command: %+v", r)
+	if v := byName["config"]; v.Command != "" || !v.failed() || !strings.Contains(v.Why, "existing") {
+		t.Errorf("collision with the config command: %+v", v)
 	}
-	if r := byName["odd"]; !strings.HasPrefix(r.Status, "ignored:") || !strings.Contains(r.Status, "no command tree") {
-		t.Errorf("unknown role: %+v", r)
+	if v := byName["odd"]; !v.failed() || !strings.Contains(v.Why, "no command tree") {
+		t.Errorf("unknown role: %+v", v)
+	}
+	// An entry with no pin fails, with the fix that names its daemon
+	// config, tdns- once (it was tdns-tdns-kdc.yaml).
+	if v := byName["tdns-kdc"]; !v.failed() || !strings.Contains(v.Why, "no pin") ||
+		!strings.HasSuffix(v.Fix, "config update tdns-kdc --cert --daemon-config /etc/tdns/tdns-kdc.yaml") {
+		t.Errorf("no pin: %+v", v)
 	}
 	// What the list says is what the wiring did.
-	for _, r := range rows {
-		wired := findChild(root, r.Name) != nil && r.Kind != "built-in auth"
-		if r.Kind == "instance of auth" && (r.Status == "ok") != wired && r.Name != "config" {
-			t.Errorf("%s: list says %q but wired=%v", r.Name, r.Status, wired)
+	for _, v := range vs {
+		wired := findChild(root, v.Name) != nil
+		if v.Kind == "instance of auth" && (v.Command != "") != wired && v.Name != "config" {
+			t.Errorf("%s: list says command %q but wired=%v", v.Name, v.Command, wired)
 		}
 	}
 }
 
-func TestCheckEntriesPingsEachAPI(t *testing.T) {
+// config list --check asks each daemon the static check finds no problem
+// with, with the client certificate; config check --name says the same.
+func TestAskDaemonsPingsEachAPI(t *testing.T) {
 	// The handler hands over what it saw on a channel: the HTTP answer is no
 	// synchronisation edge between the handler's goroutine and this one.
 	gotCert := make(chan bool, 8)
@@ -1191,11 +1203,14 @@ func TestCheckEntriesPingsEachAPI(t *testing.T) {
 		{Name: "wrongpin", BaseURL: srv.URL + "/api/v1", Pins: []string{pinOf("other")}},
 		{Name: "nopins", BaseURL: srv.URL + "/api/v1"},
 		{Name: "plain", BaseURL: "http://127.0.0.1:1/api/v1"},
+		{Name: "auth", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pin}},
 	}
-	res := CheckEntries(entries, testClientPair(t), 5*time.Second)
+	root := toolTree()
+	vs := entryVerdicts(root, "", entries)
+	askDaemons("", vs, entries, testClientPair(t), 5*time.Second)
 
-	if !strings.HasPrefix(res[0], "ok") || !strings.Contains(res[0], "v-test") || !strings.Contains(res[0], "up 1h30m") {
-		t.Errorf("up: %q", res[0])
+	if v := vs[0]; v.Verdict != verdictOK || !v.Asked || !strings.Contains(v.Why, "v-test") || !strings.Contains(v.Why, "up 1h30m") {
+		t.Errorf("up: %+v", v)
 	}
 	select {
 	case ok := <-gotCert:
@@ -1205,17 +1220,21 @@ func TestCheckEntriesPingsEachAPI(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("the server saw no ping")
 	}
-	if !strings.HasPrefix(res[1], "FAIL") {
-		t.Errorf("down: %q", res[1])
+	if v := vs[1]; !v.failed() || !v.Asked || !strings.Contains(v.Why, "connection refused") || v.Fix != "" {
+		t.Errorf("down, no command tree: %+v, want refused and no fix", v)
 	}
-	if !strings.HasPrefix(res[2], "FAIL") || !strings.Contains(res[2], "--repin") {
-		t.Errorf("wrongpin: %q, want FAIL naming --repin", res[2])
+	if v := vs[2]; !v.failed() || !strings.Contains(v.Fix, "--repin") {
+		t.Errorf("wrongpin: %+v, want the --repin fix", v)
 	}
-	if !strings.HasPrefix(res[3], "FAIL") || !strings.Contains(res[3], "--cert") {
-		t.Errorf("nopins: %q, want FAIL naming --cert", res[3])
+	if v := vs[3]; !v.failed() || v.Asked || !strings.Contains(v.Fix, "--cert") {
+		t.Errorf("nopins: %+v, want not asked, the --cert fix", v)
 	}
-	if !strings.HasPrefix(res[4], "FAIL") || !strings.Contains(res[4], "TLS only") {
-		t.Errorf("plain: %q, want FAIL: TLS only", res[4])
+	if v := vs[4]; !v.failed() || v.Asked || !strings.Contains(v.Why, "TLS only") {
+		t.Errorf("plain: %+v, want TLS only, not asked", v)
+	}
+	// A daemon a command tree reaches is started with it.
+	if v := vs[5]; !v.failed() || v.Fix != ToolName+" auth daemon start" {
+		t.Errorf("auth down: %+v, want the daemon start fix", v)
 	}
 }
 
@@ -1315,8 +1334,8 @@ func TestPrintedAdviceKeepsTheCliConfig(t *testing.T) {
 		t.Errorf("missing %q in:\n%s", want, sb.String())
 	}
 	sb.Reset()
-	printListRows(&sb, nil, false, cfg)
-	if want := ToolName + " --config '/tmp/lab config.yaml' config add <daemon-config.yaml>"; !strings.Contains(sb.String(), want) {
+	printEntryList(&sb, cfg, nil)
+	if want := ToolName + " --config '/tmp/lab config.yaml' config add <daemon-config.yaml>"; !strings.Contains(unwrapCommands(sb.String()), want) {
 		t.Errorf("missing %q in:\n%s", want, sb.String())
 	}
 	sb.Reset()

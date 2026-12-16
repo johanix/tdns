@@ -418,7 +418,7 @@ func TestReadCliClientConfMerges(t *testing.T) {
 }
 
 // config list --check pings a pinned entry with the client certificate.
-func TestCheckEntriesPingsAPinnedEntry(t *testing.T) {
+func TestAskEntryPingsAPinnedEntry(t *testing.T) {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(tdns.PingResponse{Msg: "pong", Pings: 1, Pongs: 1})
 	}))
@@ -426,8 +426,8 @@ func TestCheckEntriesPingsAPinnedEntry(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 	pinned := ApiDetails{Name: "p", BaseURL: srv.URL + "/api/v1", Pins: []string{tdns.SPKISHA256(srv.Certificate())}}
-	if res := CheckEntries([]ApiDetails{pinned}, testClientPair(t), 5*time.Second); !strings.HasPrefix(res[0], "ok") {
-		t.Errorf("pinned entry: %q, want it checked", res[0])
+	if r := askEntry(pinned, testClientPair(t), 5*time.Second); r.err != "" || r.how == "" {
+		t.Errorf("pinned entry: %+v, want it answered", r)
 	}
 }
 

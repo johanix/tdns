@@ -9,6 +9,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -28,10 +29,26 @@ var DefaultCliConfigFile = tdns.DefaultCliCfgFile
 
 // ToolName is the CLI binary's name as the advice the shared commands print
 // spells it: every command line printed for the operator to run starts with
-// it. One name, so that renaming the binary renames its advice. Not the
-// client certificate's path (DefaultClientCertPaths): root's pair belongs to
-// the host, whatever the tool is called.
-var ToolName = "tdns-cli"
+// it. It is $0, the command as it was run (Johan, 2026-12-16): a binary
+// renamed foobar, or run as /usr/local/bin/foobar, says so in its advice,
+// and the printed commands run as they stand. Not the client certificate's
+// path (DefaultClientCertPaths): root's pair belongs to the host, whatever
+// the tool is called.
+var ToolName = toolName(os.Args)
+
+// toolName is ToolName for the command line args: $0, or for gen-docs its
+// base name, so that the reference pages do not depend on the path the
+// binary was run from (the help texts are built, and wrapped, before any
+// command runs). With no $0, tdns-cli.
+func toolName(args []string) string {
+	if len(args) == 0 || args[0] == "" {
+		return "tdns-cli"
+	}
+	if slices.Contains(args[1:], "gen-docs") {
+		return filepath.Base(args[0])
+	}
+	return args[0]
+}
 
 // knownInstanceRoles are the roles an apiservers entry may ask to be wired as:
 // the ones with a NewXxxTree factory (auth and agent here; imr registers itself

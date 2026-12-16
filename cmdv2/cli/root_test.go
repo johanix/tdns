@@ -21,11 +21,14 @@ import (
 	cli "github.com/johanix/tdns/v2/cli"
 )
 
-// The advice the shared commands print names this binary: the root's name
-// and cli.ToolName must agree, or every printed command line names another
-// tool.
+// The advice the shared commands print names this binary as it was run
+// ($0), and the root, whose name the usage lines give, its base name: a
+// renamed binary is named so in both (Johan, 2026-12-16).
 func TestRootNameIsToolName(t *testing.T) {
-	if rootCmd.Name() != cli.ToolName {
+	if cli.ToolName != os.Args[0] {
+		t.Errorf("the advice names %q, not $0 (%q)", cli.ToolName, os.Args[0])
+	}
+	if rootCmd.Name() != filepath.Base(cli.ToolName) {
 		t.Errorf("root is %q but the advice names %q", rootCmd.Name(), cli.ToolName)
 	}
 }
@@ -34,9 +37,6 @@ func TestRootNameIsToolName(t *testing.T) {
 // file tdns-oldcli reads too, and the one its advice leaves --config out
 // for.
 func TestDefaultCliConfigIsTdnsCli(t *testing.T) {
-	if rootCmd.Name() != "tdns-cli" {
-		t.Errorf("root is %q, want tdns-cli", rootCmd.Name())
-	}
 	if cli.DefaultCliConfigFile != tdns.DefaultCliCfgFile {
 		t.Errorf("default CLI config %s, want %s", cli.DefaultCliConfigFile, tdns.DefaultCliCfgFile)
 	}
@@ -142,17 +142,19 @@ func TestUnknownSubcommandExitsOne(t *testing.T) {
 		os.Exit(0)
 	}
 	missing := filepath.Join(t.TempDir(), "no-such-cli-config.yaml")
+	// The root is named after the binary ($0): here the test binary.
+	root := rootCmd.Name()
 	for _, tc := range []struct {
 		args []string
 		code int
 		want string
 	}{
-		{[]string{"auth", "nosuch"}, 1, "Error: unknown command \"nosuch\" for \"tdns-cli auth\""},
-		{[]string{"auth", "zone", "nosuch"}, 1, "Error: unknown command \"nosuch\" for \"tdns-cli auth zone\""},
+		{[]string{"auth", "nosuch"}, 1, "Error: unknown command \"nosuch\" for \"" + root + " auth\""},
+		{[]string{"auth", "zone", "nosuch"}, 1, "Error: unknown command \"nosuch\" for \"" + root + " auth zone\""},
 		{[]string{"auth"}, 0, "Available Commands:"},
 		{[]string{"auth", "zone"}, 0, "Available Commands:"},
 		{[]string{"auth", "help"}, 0, "Available Commands:"},
-		{[]string{"auth", "help", "zone"}, 0, "tdns-cli auth zone [command]"},
+		{[]string{"auth", "help", "zone"}, 0, root + " auth zone [command]"},
 	} {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestUnknownSubcommandExitsOne$")
 		cmd.Env = append(os.Environ(), "UNKNOWN_TEST_ARGS="+strings.Join(append([]string{"--config", missing}, tc.args...), "\x1f"))

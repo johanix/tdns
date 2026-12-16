@@ -21,11 +21,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	"github.com/ryanuber/columnize"
 	"github.com/spf13/afero"
 	"github.com/spf13/cobra"
 
@@ -1432,12 +1430,10 @@ func newConfigListCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "list",
 		Short: "List the daemons and instances in the CLI config",
-		Long: `Lists every apiservers: entry of the CLI config: its name, the command word
-that reaches it, what kind of entry it is, its API address, the daemon config it
-refers to, and whether ` + ToolName + ` can use it. An entry that is ignored says why.
+		Long: strings.Join(wrapText("Lists every apiservers: entry of the CLI config, verdict first: its name, what kind of entry it is, and whether "+ToolName+" can use it. One it can use shows its API (its address, or the local socket) and its daemon config. One it cannot shows the command that says why, and how to fix it: config check --name <entry>.", 72), "\n") + `
 
-With --check each API is also pinged, and the exit status is non-zero if any
-of them does not answer.`,
+With --check each entry's daemon is asked as well, and the exit status is
+non-zero if any entry fails.`,
 		Args: cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cliConfigPath(cmd)
@@ -1448,105 +1444,22 @@ of them does not answer.`,
 			if err != nil {
 				fatalf("%v", err)
 			}
-			rows := BuildListRows(cmd.Root(), entries)
-			failed := false
+			vs := entryVerdicts(cmd.Root(), cfg, entries)
 			if check {
-				results := CheckEntries(entries, ReadCliClientConf(cfg), timeout)
-				for i := range rows {
-					rows[i].Check = results[i]
-					// An API that was not checked is not one that answered:
-					// --check succeeds only when every one of them did.
-					if strings.HasPrefix(results[i], "FAIL") || strings.HasPrefix(results[i], "not checked") {
-						failed = true
-					}
-				}
+				askDaemons(cfg, vs, entries, ReadCliClientConf(cfg), timeout)
 			}
-			fmt.Printf("CLI config: %s\n\n", cfg)
-			printListRows(os.Stdout, rows, check, cfg)
+			printEntryList(os.Stdout, cfg, vs)
 			for _, w := range duplicatePins(cfg, entries) {
 				fmt.Printf("\nWarning: %s\n", w)
 			}
-			if failed {
+			if check && slices.ContainsFunc(vs, entryVerdict.failed) {
 				os.Exit(1)
 			}
 		},
 	}
-	c.Flags().BoolVar(&check, "check", false, "ping each entry's API and report whether it answers")
+	c.Flags().BoolVar(&check, "check", false, "also ask each entry's daemon; exit non-zero if any entry fails")
 	c.Flags().DurationVar(&timeout, "timeout", 5*time.Second, "with --check: how long to wait for each answer")
 	return c
-}
-
-// ListRow is one apiservers entry as `config list` shows it.
-type ListRow struct {
-	Name       string
-	Command    string // the command word that reaches it, or "-"
-	Kind       string
-	BaseURL    string
-	ConfigFile string
-	Status     string
-	Check      string // with --check
-}
-
-// BuildListRows describes every entry, judging instance entries by the same
-// rules WireInstanceTrees applies, against the CLI as it was before any
-// instance was wired (root has instance trees on it by now).
-func BuildListRows(root *cobra.Command, entries []ApiDetails) []ListRow {
-	builtin := builtinRoles()
-	verdicts := checkInstanceEntries(commandsWithoutInstances(root), entries, builtin)
-
-	rows := make([]ListRow, 0, len(entries))
-	for i, e := range entries {
-		v := verdicts[i]
-		r := ListRow{Name: e.Name, BaseURL: e.BaseURL, ConfigFile: e.ConfigFile, Command: "-"}
-		if r.BaseURL == "" {
-			r.BaseURL = "(local socket only)" // found through config-file:
-		}
-		switch {
-		case v.Rename != "":
-			r.Kind, r.Status = "old name", "ignored: rename it to "+v.Rename
-			if r.ConfigFile == "" {
-				r.ConfigFile = "-"
-			}
-		case v.RoleEntry != "":
-			r.Command, r.Kind, r.Status = v.RoleEntry, v.RoleEntry, "ok"
-			if r.ConfigFile == "" {
-				if def, err := defaultDaemonConfig(v.RoleEntry); err != nil {
-					r.ConfigFile, r.Status = "-", "error: "+err.Error()
-				} else {
-					r.ConfigFile = def + " (default)"
-				}
-			}
-		case v.NotDriven != "":
-			r.Kind, r.Status = v.NotDriven, "ignored: "+ToolName+" does not drive "+v.NotDriven
-			if !v.Canonical {
-				r.Kind = "instance of " + e.Role
-			}
-			if r.ConfigFile == "" {
-				r.ConfigFile = "-"
-			}
-		case v.Canonical:
-			r.Kind, r.Status = "other", "no command tree in this CLI"
-		default:
-			r.Kind = "instance of " + e.Role
-			if e.Role == "" || roleEntryOf(e, builtin) != "" {
-				r.Kind = "duplicate"
-			}
-			if v.Wire {
-				r.Command, r.Status = e.Name, "ok"
-				// With no config-file:, its role's default config.
-				if _, err := roleDaemon(e.Role); err != nil && e.ConfigFile == "" {
-					r.Status = "error: " + err.Error()
-				}
-			} else {
-				r.Status = "ignored: " + trimEntryPrefix(v.Why)
-			}
-			if r.ConfigFile == "" {
-				r.ConfigFile = "-"
-			}
-		}
-		rows = append(rows, r)
-	}
-	return rows
 }
 
 // commandsWithoutInstances returns a stand-in for root that has root's
@@ -1570,86 +1483,6 @@ func trimEntryPrefix(why string) string {
 		return why[i+3:]
 	}
 	return why
-}
-
-func printListRows(w io.Writer, rows []ListRow, check bool, cfg string) {
-	head := "NAME|COMMAND|KIND|API|DAEMON CONFIG|STATUS"
-	if check {
-		head += "|CHECK"
-	}
-	lines := []string{head}
-	for _, r := range rows {
-		l := strings.Join([]string{r.Name, r.Command, r.Kind, r.BaseURL, r.ConfigFile, r.Status}, "|")
-		if check {
-			l += "|" + r.Check
-		}
-		lines = append(lines, l)
-	}
-	if len(rows) == 0 {
-		fmt.Fprintf(w, "No apiservers entries. Add one with: %s <daemon-config.yaml>\n", ConfigAddHint(cfg))
-		return
-	}
-	fmt.Fprintln(w, columnize.SimpleFormat(lines))
-}
-
-// CheckEntries pings each entry's API, concurrently, and returns one result
-// string per entry, in order: "ok ..." or "FAIL: ...".
-func CheckEntries(entries []ApiDetails, cc CliClientConf, timeout time.Duration) []string {
-	out := make([]string, len(entries))
-	var wg sync.WaitGroup
-	for i := range entries {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			out[i] = pingEntry(entries[i], cc, timeout)
-		}(i)
-	}
-	wg.Wait()
-	return out
-}
-
-// pingEntry pings one entry with the client every other command would use
-// (its pins, roots and credentials), so a pass here means the entry works.
-func pingEntry(e ApiDetails, cc CliClientConf, timeout time.Duration) string {
-	api, warn, err := newApiClientFor(e, cc)
-	if err != nil {
-		return "FAIL: " + err.Error()
-	}
-	// What every other command would say when it uses this entry: the check
-	// says it too, after its verdict, so the leading ok/FAIL that sets the
-	// exit status stays first.
-	suffix := ""
-	if warn != "" {
-		suffix = " (warning: " + warn + ")"
-	}
-
-	done := make(chan string, 1)
-	go func() {
-		pr, err := api.SendPing(1, false)
-		if err != nil {
-			msg := strings.ReplaceAll(err.Error(), "\n", " ")
-			if strings.Contains(msg, "connection refused") {
-				msg = "connection refused (daemon not running?)"
-			}
-			done <- "FAIL: " + msg
-			return
-		}
-		// How it was reached and as whom, as ping says it.
-		s := "ok (" + pingHow(api, pr) + ")"
-		if !pr.BootTime.IsZero() {
-			s += ", up " + shortDuration(time.Since(pr.BootTime))
-		}
-		if pr.Version != "" {
-			s += ", " + pr.Version
-		}
-		done <- s
-	}()
-	select {
-	case s := <-done:
-		return s + suffix
-	case <-time.After(timeout):
-		return fmt.Sprintf("FAIL: no answer within %s", timeout) + suffix
-	}
 }
 
 func shortDuration(d time.Duration) string {

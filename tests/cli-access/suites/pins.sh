@@ -33,8 +33,10 @@ suite_pins() {
 	judge P1d "tlsauth: pkix with the rig's CA: accepted" $? "$o"
 	o=$(out P1-noverify); ncli_remote pins authnoverify ping > "$o" 2>&1
 	if newcli; then
-		# #1202 names the CLI config in the fix when it is not the default.
-		[ "$(rc_of "$o")" = 1 ] && grep -q '^Error: not connecting to authnoverify:' "$o" && grep -q "Fix: tdns-cli config add\|Fix: tdns-cli config update authnoverify --repin\|Fix: tdns-cli --config $RIG/ncli/pins.yaml config update authnoverify --repin" "$o" && ! grep -q 'pongs:' "$o"
+		# #1202 names the CLI config in the fix when it is not the default;
+		# #1361 names the CLI as it was run ($0), here $RIG/bin/tdns-cli.
+		# The fix may be printed over lines: joined first.
+		[ "$(rc_of "$o")" = 1 ] && grep -q '^Error: not connecting to authnoverify:' "$o" && flat "$o" | sed 's/ \\ / /g' | grep -Eq "Fix: ([^ ]*/)?tdns-cli (--config $RIG/ncli/pins.yaml )?config (add|update authnoverify --repin)" && ! grep -q 'pongs:' "$o"
 	else
 		[ "$(rc_of "$o")" != 0 ] && grep -q 'does not verify the daemon' "$o" && ! grep -q 'pongs:' "$o"
 	fi

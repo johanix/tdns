@@ -146,9 +146,9 @@ func TestRoleWithoutRecordIsAHardError(t *testing.T) {
 	if msg := MissingCliConfig(ping, DefaultCliConfigFile); !strings.Contains(msg, `role "watcher"`) || strings.Contains(msg, "config add") {
 		t.Errorf("MissingCliConfig(watcher ping) = %q, want the record error and no config add", msg)
 	}
-	rows := BuildListRows(root, []ApiDetails{{Name: "watcher"}})
-	if rows[0].Status == "ok" || !strings.Contains(rows[0].Status, `role "watcher"`) || strings.Contains(rows[0].ConfigFile, "tdns-auth") {
-		t.Errorf("config list row = %+v, want the record error", rows[0])
+	vs := entryVerdicts(root, DefaultCliConfigFile, []ApiDetails{{Name: "watcher"}})
+	if !vs[0].failed() || !strings.Contains(vs[0].Why, `role "watcher"`) || strings.Contains(vs[0].DaemonConfig, "tdns-auth") {
+		t.Errorf("config list verdict = %+v, want the record error", vs[0])
 	}
 	_, err = likelyDaemonConfig(ApiDetails{Name: "watcher"})
 	isRecordError("likelyDaemonConfig(watcher)", err)
@@ -308,18 +308,18 @@ func TestToolRolesFilter(t *testing.T) {
 		t.Errorf("signer, signer2, tdns-mpsigner: %+v %+v %+v", v[3], v[4], v[5])
 	}
 
-	rows := BuildListRows(root, entries)
-	if rows[0].Status != "ignored: tdns-mpcli does not drive auth" || rows[0].Command != "-" {
-		t.Errorf("config list auth row = %+v", rows[0])
+	vs := entryVerdicts(root, DefaultCliConfigFile, entries)
+	if vs[0].Verdict != verdictIgnored || vs[0].Why != "tdns-mpcli does not drive auth" || vs[0].Command != "" {
+		t.Errorf("config list auth verdict = %+v", vs[0])
 	}
-	if rows[2].Status != "ignored: tdns-mpcli does not drive imr" || rows[2].Kind != "instance of imr" {
-		t.Errorf("config list imr2 row = %+v", rows[2])
+	if vs[2].Verdict != verdictIgnored || vs[2].Why != "tdns-mpcli does not drive imr" || vs[2].Kind != "instance of imr" {
+		t.Errorf("config list imr2 verdict = %+v", vs[2])
 	}
-	if rows[3].Status != "ok" || rows[3].ConfigFile != "/etc/tdns/tdns-mpsigner.yaml" {
-		t.Errorf("config list signer row = %+v", rows[3])
+	if vs[3].Verdict != verdictOK || vs[3].DaemonConfig != "/etc/tdns/tdns-mpsigner.yaml" {
+		t.Errorf("config list signer verdict = %+v", vs[3])
 	}
-	if got := BuildListRows(root, []ApiDetails{{Name: "combiner"}}); got[0].ConfigFile != "/etc/tdns/tdns-mpcombiner.yaml (default)" {
-		t.Errorf("combiner's default = %q, want its record's", got[0].ConfigFile)
+	if got := entryVerdicts(root, DefaultCliConfigFile, []ApiDetails{{Name: "combiner"}}); got[0].DaemonConfig != "/etc/tdns/tdns-mpcombiner.yaml" || !got[0].DefaultConfig {
+		t.Errorf("combiner's default = %q, want its record's", got[0].DaemonConfig)
 	}
 
 	var sb strings.Builder
@@ -498,6 +498,10 @@ func TestLikelyDaemonConfig(t *testing.T) {
 		{ApiDetails{Name: "auth2", Role: "auth"}, "/etc/tdns/tdns-auth2.yaml"},
 		{ApiDetails{Name: "west"}, "/etc/tdns/tdns-west.yaml"},
 		{ApiDetails{Name: "tdns-imr"}, tdns.DefaultImrCfgFile},
+		// A daemon this CLI has no tree for, named after its binary: its
+		// name already holds the tdns- (was /etc/tdns/tdns-tdns-kdc.yaml).
+		{ApiDetails{Name: "tdns-kdc"}, "/etc/tdns/tdns-kdc.yaml"},
+		{ApiDetails{Name: "tdns-reporter"}, "/etc/tdns/tdns-reporter.yaml"},
 	} {
 		if got, err := likelyDaemonConfig(tc.e); err != nil || got != tc.want {
 			t.Errorf("tdns-cli: likelyDaemonConfig(%+v) = %q, %v; want %q", tc.e, got, err, tc.want)
@@ -513,6 +517,7 @@ func TestLikelyDaemonConfig(t *testing.T) {
 		{ApiDetails{Name: "signer2", Role: "signer"}, "/etc/tdns/tdns-mpsigner2.yaml"},
 		{ApiDetails{Name: "west", Role: "agent"}, "/etc/tdns/tdns-west.yaml"},
 		{ApiDetails{Name: "west"}, "/etc/tdns/tdns-west.yaml"},
+		{ApiDetails{Name: "tdns-kdc"}, "/etc/tdns/tdns-kdc.yaml"},
 	} {
 		if got, err := likelyDaemonConfig(tc.e); err != nil || got != tc.want {
 			t.Errorf("tdns-mpcli: likelyDaemonConfig(%+v) = %q, %v; want %q", tc.e, got, err, tc.want)

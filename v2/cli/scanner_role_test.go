@@ -345,14 +345,13 @@ func TestScannerEntryInConfigListAndCheck(t *testing.T) {
 	for _, r := range []string{"auth", "scanner"} {
 		root.AddCommand(TagRole(&cobra.Command{Use: r}, r))
 	}
-	rows := BuildListRows(root, []ApiDetails{{Name: "scanner"}})
-	want := ListRow{Name: "scanner", Command: "scanner", Kind: "scanner", BaseURL: "(local socket only)",
-		ConfigFile: tdns.DefaultScannerCfgFile + " (default)", Status: "ok"}
-	if len(rows) != 1 || rows[0] != want {
-		t.Errorf("config list rows %+v\nwant [%+v]", rows, want)
+	vs := entryVerdicts(root, DefaultCliConfigFile, []ApiDetails{{Name: "scanner"}})
+	if len(vs) != 1 || vs[0].Command != "scanner" || vs[0].Kind != "scanner" || vs[0].API != "local socket" ||
+		vs[0].DaemonConfig != tdns.DefaultScannerCfgFile || !vs[0].DefaultConfig || vs[0].Verdict != verdictOK {
+		t.Errorf("config list verdicts %+v", vs)
 	}
 	var sb strings.Builder
-	printListRows(&sb, rows, false, DefaultCliConfigFile)
+	printEntryList(&sb, DefaultCliConfigFile, vs)
 	t.Logf("config list:\n%s", sb.String())
 
 	sb.Reset()
