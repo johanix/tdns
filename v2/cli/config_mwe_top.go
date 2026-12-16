@@ -189,7 +189,7 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	}
 	path := mwePath(dir, o.Role)
 	r := &mweResult{Role: o.Role, Path: path, Ports: ports, CliConfig: o.CliConfig,
-		Access: tdns.ApiAccessFilePath("", path), ClientName: mweClientName}
+		Access: tdns.ApiAccessFilePath("", path), ClientName: defaultClientName}
 
 	// The CLI config: its entries, for the name and the ports. One that
 	// this user may not read is not one this run can add to either; the
@@ -242,9 +242,7 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	if r.Files, err = g.Generate(o.Role, "", path, ports); err != nil {
 		return nil, fmt.Errorf("generating the %s MWE: %w", o.Role, err)
 	}
-	// The certificate's name is config add's default for you (user-host);
-	// only the access file's entry is named operator.
-	pin, made, err := ensureClientCert(certPath, keyPath, defaultClientName(), defaultClientCertAlg)
+	pin, made, err := ensureClientCert(certPath, keyPath, defaultClientName, defaultClientCertAlg)
 	if err != nil {
 		return nil, fmt.Errorf("%v; the files of the MWE stay, but its access file is not written", err)
 	}
@@ -524,17 +522,10 @@ func checkClientPair(certPath, keyPath string) error {
 	return nil
 }
 
-// mweClientName is the name of the operator's client entry, commented out,
-// in the access file config mwe writes (Johan's ruling on Q6, 2026-12-11):
-// one name for every operator, which config update --cert replaces with
-// the real entry. config add's own default (--client-name) stays
-// user-host.
-const mweClientName = "operator"
-
 // mweAccessFile is the access file of the MWE at path: network access is
 // arranged, and stays off until the operator acts (design 2026-12-11,
 // decision 5). The operator's client entry is there commented out, named
-// operator (mweClientName) and with the pin of the operator's client
+// operator (defaultClientName) and with the pin of the operator's client
 // certificate. config update --cert later has the
 // daemon write the file again with the real entry; the daemon keeps no
 // comments, so there is no duplicate. Uncommented by hand instead, the

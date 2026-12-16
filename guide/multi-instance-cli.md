@@ -98,7 +98,10 @@ gets an entry that uses your client certificate:
 1. your certificate is made if you have none, as `tdns-cli client init`
    does;
 2. the daemon adds its pin to its access file, as `--client-name` (default
-   `user-host`), read-write;
+   `operator`), read-write. If the access file has that name with another
+   pin, nothing is written, and the refusal gives both ways out: delete
+   that entry from the access file, or add yours under another
+   `--client-name`;
 3. one request over TCP, with the certificate and the pins of the
    certificate the daemon serves, checks that it works;
 4. only then is the entry written:

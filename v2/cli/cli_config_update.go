@@ -61,7 +61,7 @@ included, stays as it is.`,
 	c.Flags().BoolVar(&o.Repin, "repin", false, "replace the entry's pins with the ones the daemon serves now")
 	c.Flags().StringVar(&o.Rename, "rename", "", "the entry's new name (and command word)")
 	c.Flags().StringVar(&o.DaemonConfig, "daemon-config", "", "the entry's daemon config, for an entry without config-file:")
-	c.Flags().StringVar(&o.ClientName, "client-name", "", "with --cert: your name in the daemon's access file (default: user-host, as client init)")
+	c.Flags().StringVar(&o.ClientName, "client-name", "", "with --cert: your name in the daemon's access file (default: "+defaultClientName+")")
 	c.Flags().StringVar(&o.TargetFile, "file", "", "file that holds the entry, if the apiservers: list is not in the CLI config itself")
 	c.Flags().BoolVar(&o.DryRun, "dry-run", false, "show the entry as it would become; enrol nothing, change nothing")
 	return c
@@ -305,7 +305,7 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	}
 	client := o.ClientName
 	if client == "" {
-		client = defaultClientName()
+		client = defaultClientName
 	}
 	switch {
 	case o.DryRun && o.Cert:
@@ -313,7 +313,7 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	case o.DryRun:
 		res.Steps = []string{"check one request over TCP to " + up.BaseURL + " with these pins"}
 	case o.Cert:
-		if err := enrol(sock, o.CliConfig, cc, client, cmd, retryUpdate(o, client), &up, &res.Steps, list, info, o.CommandExists); err != nil {
+		if err := enrol(sock, o.CliConfig, cc, client, cmd, retryUpdate(o, o.ClientName), func(n string) string { return retryUpdate(o, n) }, &up, &res.Steps, list, info, o.CommandExists); err != nil {
 			return nil, err
 		}
 	default:
@@ -364,7 +364,7 @@ func writeUpdate(o UpdateOptions, target string, find func() ([]ApiDetails, int,
 		out, err = renderUpdate(o.CliConfig, target, existing, i, up)
 	}
 	if err == nil && cc != nil && o.Cert {
-		if err := samePair(o.CliConfig, target, out, *cc, client, cmd, retryUpdate(o, client)); err != nil {
+		if err := samePair(o.CliConfig, target, out, *cc, client, cmd, retryUpdate(o, o.ClientName)); err != nil {
 			return err // says what stays enrolled
 		}
 	}

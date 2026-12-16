@@ -40,7 +40,7 @@ tdns-cli config update <entry> (--cert | --repin | --rename <name>) [flags]
 
 ```
       --cert                   enrol your client certificate and take the daemon's address and pins
-      --client-name string     with --cert: your name in the daemon's access file (default: user-host, as client init)
+      --client-name string     with --cert: your name in the daemon's access file (default: operator)
       --daemon-config string   the entry's daemon config, for an entry without config-file:
       --dry-run                show the entry as it would become; enrol nothing, change nothing
       --file string            file that holds the entry, if the apiservers: list is not in the CLI config itself
