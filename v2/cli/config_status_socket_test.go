@@ -317,6 +317,12 @@ func TestConfigCheckHalfApiPairFix(t *testing.T) {
 			if strings.Contains(r.suggestion, "--role") || !strings.Contains(r.suggestion, cert) {
 				t.Errorf("the fix for a half pair: %q, want the default pair %s and no MWE", r.suggestion, cert)
 			}
+			// The daemon writes the default pair only when neither of its
+			// files is there (applyCertDefaults): a lone one is used as it
+			// is, and refused as half a pair.
+			if !strings.Contains(r.suggestion, "neither") {
+				t.Errorf("the fix for a half pair: %q, want it to say the pair is written only when neither file is there", r.suggestion)
+			}
 			return
 		}
 	}
