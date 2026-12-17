@@ -949,3 +949,32 @@ func TestAddStoppedDaemonHalfDefaultPair(t *testing.T) {
 		})
 	}
 }
+
+// TestDaemonPortsIncludes: an include: that is not there is told as one
+// that cannot be read is (the main file's ports, and an unreadPorts error
+// naming it), but one that reads and does not decode is an error, as the
+// main file's own is: its daemon may run on any port.
+func TestDaemonPortsIncludes(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "tdns-auth.yaml")
+	t.Run("missing", func(t *testing.T) {
+		writeFile(t, main, "include:\n   - gone.yaml\napiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+		ports, err := daemonPorts(main)
+		var u unreadPorts
+		if !errors.As(err, &u) || !u.include || ports[8990] == "" {
+			t.Fatalf("an include: that is not there: ports %v, err %v; want the main file's ports and an unreadPorts naming the include", ports, err)
+		}
+		if n := u.note(main); !strings.Contains(n, filepath.Join(dir, "gone.yaml")) {
+			t.Errorf("note %q does not name the include", n)
+		}
+	})
+	t.Run("does not decode", func(t *testing.T) {
+		writeFile(t, filepath.Join(dir, "bad.yaml"), "apiserver: [\n")
+		writeFile(t, main, "include:\n   - bad.yaml\napiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+		ports, err := daemonPorts(main)
+		var u unreadPorts
+		if err == nil || errors.As(err, &u) {
+			t.Fatalf("an include: that does not decode: ports %v, err %v; want an error, not a note", ports, err)
+		}
+	})
+}

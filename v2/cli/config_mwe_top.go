@@ -486,13 +486,13 @@ func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails)
 
 // daemonPorts are the ports the daemon config cfg listens on, each with
 // the key that names it: apiserver.addresses, listeners.addresses and
-// listeners.ports; those of the main file alone when its include: files
-// do not read (readDaemonView). A config that is not there has none. One
-// this user may not read, or an include: of it, is an unreadPorts error,
-// with the main file's ports when that reads: config mwe goes on, and
-// says which were not checked (Johan, 2026-12-17). Nothing else reads
-// those files for it: config add reads only the new config. One that
-// reads but does not decode is an error: its daemon may run on any port.
+// listeners.ports. A config that is not there has none. One this user
+// may not read is an unreadPorts error, and so is an include: of it that
+// this user may not read or that is not there, with the main file's
+// ports: config mwe goes on, and says which were not checked (Johan,
+// 2026-12-17). Nothing else reads those files for it: config add reads
+// only the new config. One that reads but does not decode, the main file
+// or an include: of it, is an error: its daemon may run on any port.
 func daemonPorts(cfg string) (map[int]string, error) {
 	abs, err := filepath.Abs(cfg)
 	if err != nil {
@@ -510,10 +510,10 @@ func daemonPorts(cfg string) (map[int]string, error) {
 		return nil, unreadPorts{err: merr}
 	case merr != nil:
 		return nil, merr
-	case errors.Is(err, fs.ErrPermission):
+	case errors.Is(err, fs.ErrPermission), errors.Is(err, fs.ErrNotExist):
 		return portsOf(main), unreadPorts{err: err, include: true}
 	}
-	return portsOf(main), nil
+	return nil, err
 }
 
 // unreadPorts is daemonPorts' error for a daemon config this user may not
