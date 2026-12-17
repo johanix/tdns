@@ -167,7 +167,7 @@ func (d *addDaemon) ping(w http.ResponseWriter, r *http.Request) {
 
 func (d *addDaemon) add(t *testing.T, mod func(*AddOptions)) (*AddResult, error) {
 	t.Helper()
-	o := AddOptions{CliConfig: d.cli, DaemonConfig: d.cfg, ClientName: "tester"}
+	o := AddOptions{CliConfig: d.cli, DaemonConfig: d.cfg, ClientName: "tester", AskName: answerDefault}
 	if mod != nil {
 		mod(&o)
 	}
@@ -280,7 +280,7 @@ func TestAddStopsWhenTheDaemonRefuses(t *testing.T) {
 	_, err := d.add(t, nil)
 	if err == nil || !strings.Contains(err.Error(), "access file /etc/tdns/tdns-auth-access.yaml is missing, so\ntdns-auth takes no TLS clients") ||
 		!strings.Contains(err.Error(), "\n   touch /etc/tdns/tdns-auth-access.yaml\nthen run this again:\n") ||
-		!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --name auth --client-name tester "+d.cfg) {
 		t.Errorf("no access file: %v, want the touch line and the command to run again", err)
 	}
 	if _, err := os.Stat(d.certPath); err == nil || d.commands() != "list" {
@@ -293,7 +293,7 @@ func TestAddStopsWhenTheDaemonRefuses(t *testing.T) {
 	d.mu.Unlock()
 	if _, err := d.add(t, nil); err == nil || !strings.Contains(err.Error(), d.refuseAdd) ||
 		!strings.Contains(err.Error(), "The CLI config was not written. Your new client\ncertificate "+d.certPath+" is kept,\nand the next run uses it.") ||
-		!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --name auth --client-name tester "+d.cfg) {
 		t.Errorf("refused add: %v", err)
 	}
 	d.unchanged(t, string(before))
@@ -312,7 +312,7 @@ func TestAddTCPCheckFailsThenARerunReusesThePin(t *testing.T) {
 	before, _ := os.ReadFile(d.cli)
 	d.refusePing = true
 	_, err := d.add(t, nil)
-	if err == nil || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(err.Error(), "The CLI config was not written") || !strings.Contains(unwrapCommands(err.Error()), "reuses it:\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403") || !strings.Contains(err.Error(), "The CLI config was not written") || !strings.Contains(unwrapCommands(err.Error()), "reuses it:\n   "+cliFor(d.cli)+" config add --name auth --client-name tester "+d.cfg) {
 		t.Fatalf("err = %v", err)
 	}
 	// What the daemon said stays (a disabled pin: "enable it").
@@ -340,16 +340,24 @@ func TestAddTCPCheckFailsThenARerunReusesThePin(t *testing.T) {
 	}
 }
 
-// A stopped daemon gets the config-file:-only entry, and the command that
-// completes it once the daemon is up. A dry run of a running daemon asks
-// what it runs, and enrols, makes and writes nothing.
+// A stopped daemon gets the complete entry, its pin read from its
+// certificate file, and the command that enrols the operator once the
+// daemon is up. A dry run of a running daemon asks what it runs, and
+// enrols, makes and writes nothing.
 func TestAddStoppedDaemonAndDryRun(t *testing.T) {
 	d := newAddDaemon(t, false)
+	withApiCert(t, d.cfg)
+	certFile, _ := tdns.ApiCertPaths(d.cfg)
+	cert, _ := os.ReadFile(certFile)
+	pin, err := pemCertPin(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
 	res, err := d.add(t, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := ApiDetails{Name: "auth", Role: "auth", ConfigFile: d.cfg}
+	want := ApiDetails{Name: "auth", Role: "auth", BaseURL: d.url, Pins: []string{pin}, ConfigFile: d.cfg}
 	if got := mustEntries(t, d.cli); len(got) != 1 || !reflect.DeepEqual(got[0], want) || res.Running {
 		t.Errorf("entries = %+v, running %v; want [%+v]", got, res.Running, want)
 	}
@@ -693,7 +701,7 @@ func TestAddDisabledWithoutClientCommands(t *testing.T) {
 		"   /etc/tdns/tdns-auth-access.yaml\n" +
 		`take "disabled: true" out of the entry for "johani" (the daemon loads` + "\n" +
 		"the file again at its next request), then run this again:\n" +
-		"   " + cliFor(d.cli) + " config add --client-name tester " + d.cfg
+		"   " + cliFor(d.cli) + " config add --name auth --client-name tester " + d.cfg
 	if err == nil || unwrapCommands(err.Error()) != want || d.commands() != "list" {
 		t.Fatalf("disabled: %v (asked %q)\nwant:\n%s", err, d.commands(), want)
 	}
@@ -765,7 +773,7 @@ func TestAddStopsWhenTheDaemonCannotWriteItsAccessFile(t *testing.T) {
 	_, err := d.add(t, nil)
 	reload := cliFor(d.cli) + " auth config reload --daemon-config " + d.cfg
 	if err == nil || !strings.HasPrefix(err.Error(), d.writeProblem+"\nthen reload the daemon's config and run this again:\n") ||
-		!strings.Contains(unwrapCommands(err.Error()), "\n   "+reload+"\n   "+cliFor(d.cli)+" config add --client-name tester "+d.cfg) {
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+reload+"\n   "+cliFor(d.cli)+" config add --name auth --client-name tester "+d.cfg) {
 		t.Errorf("err = %v, want the daemon's problem, the reload and the command to run again", err)
 	}
 	if _, err := os.Stat(d.certPath); err == nil || d.commands() != "list" {
@@ -783,4 +791,24 @@ func TestAddStopsWhenTheDaemonCannotWriteItsAccessFile(t *testing.T) {
 	if res, err := d.add(t, nil); err != nil || !res.Wrote || d.commands() != "list list" {
 		t.Errorf("%+v, %v (asked %q); want the enrolled pair used, no add sent", res, err, d.commands())
 	}
+}
+
+// config add with no --client-name and an "operator" with another pin in
+// the access file: refused before any add, with the same run again and the
+// run with a free --client-name; no entry written.
+func TestAddNameTaken(t *testing.T) {
+	d := newAddDaemon(t, true)
+	d.mu.Lock()
+	d.clients["operator"] = "old"
+	d.mu.Unlock()
+	before, _ := os.ReadFile(d.cli)
+	cli := cliFor(d.cli)
+	_, err := d.add(t, func(o *AddOptions) { o.ClientName = "" })
+	if err == nil || !strings.Contains(unwrapCommands(err.Error()), "and run this again:\n   "+cli+" config add --name auth "+d.cfg+"\nor add a client entry with a different name:\n   "+cli+" config add --name auth --client-name operator-2 "+d.cfg) {
+		t.Errorf("refusal: %v", err)
+	}
+	if d.commands() != "list" {
+		t.Errorf("the daemon was asked %q; want only list", d.commands())
+	}
+	d.unchanged(t, string(before))
 }

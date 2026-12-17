@@ -739,7 +739,7 @@ func checkApiServer(cfg *tdns.Config, cfgPath string, rep *ccReport) {
 		rep.info(g, "cert", fmt.Sprintf("no apiserver.certfile/keyfile: the daemon writes a self-signed pair at %s (and .key) when it first starts", cert))
 	} else if cfg.ApiServer.CertFile == "" || cfg.ApiServer.KeyFile == "" {
 		rep.fail(g, "cert", "apiserver.certfile and keyfile go together: set both, or neither for the default pair",
-			"generate a cert/key pair (see `tdns-cli auth config mwe`) and point certfile/keyfile at it")
+			"generate a cert/key pair (see `"+ToolName+" config mwe --role auth`) and point certfile/keyfile at it")
 	} else {
 		checkFileExists(rep, g, "certfile", cfg.ApiServer.CertFile)
 		checkFileExists(rep, g, "keyfile", cfg.ApiServer.KeyFile)

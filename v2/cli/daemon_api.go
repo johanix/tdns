@@ -7,9 +7,12 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -37,6 +40,9 @@ type DaemonApi struct {
 	// the default next to its config (tdns.ApiAccessFilePath), as the
 	// daemon reads it.
 	AccessFile string
+	// CertFile is apiserver.certfile, the certificate the TCP API serves,
+	// verbatim, or "".
+	CertFile string
 	// Warnings are things worth telling the operator that did not stop the
 	// read.
 	Warnings []string
@@ -93,6 +99,7 @@ func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 	// after its config file (tdns.ApiSocketPath, which the daemon uses too).
 	out.Socket = tdns.ApiSocketPath(v.GetString("apiserver.socket"), abs)
 	out.AccessFile = tdns.ApiAccessFilePath(v.GetString("apiserver.access-file"), abs)
+	out.CertFile = v.GetString("apiserver.certfile")
 	if out.Socket != "" {
 		// The daemon serves no socket on a path it refuses, so there is
 		// nothing there to address.
@@ -120,6 +127,33 @@ func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 	}
 	out.Role = role
 	return out, nil
+}
+
+// apiCertPin is the pin of the certificate the TCP API of the daemon of
+// info serves, read from its file and not asked of the daemon, which need
+// not run: apiserver.certfile, or the default pair (tdns.ApiCertPaths)
+// that a daemon with none writes when it first starts. The first
+// certificate in the file is the one it serves. A daemon that has not
+// started yet has no default pair, and so no pin: refused.
+func apiCertPin(info *DaemonApi) (string, error) {
+	file := info.CertFile
+	if file == "" {
+		file, _ = tdns.ApiCertPaths(info.ConfigFile)
+		if _, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("the daemon of %s has no API certificate yet: it writes one,\n%s,\nwhen it first starts. Start it, then run this again; nothing was written", info.ConfigFile, file)
+		}
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", fmt.Errorf("reading the API certificate of %s: %w", info.ConfigFile, err)
+	}
+	// The first certificate in the file, as the daemon loads it, also
+	// after a key block.
+	pin, err := pemCertPin(data)
+	if err != nil {
+		return "", fmt.Errorf("%s, the API certificate of %s: %w", file, info.ConfigFile, err)
+	}
+	return pin, nil
 }
 
 func readDaemonViper(abs string) (*viper.Viper, error) {

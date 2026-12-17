@@ -52,8 +52,8 @@ at the daemon's own config file, as root on the daemon's host, and it builds
 one entry for that daemon:
 
 ```bash
-tdns-cli config add /etc/tdns/tdns-auth.yaml     # the first tdns-auth
-tdns-cli config add /etc/tdns/tdns-auth2.yaml    # a second one
+tdns-cli config add /etc/tdns/tdns-auth.yaml                # the first tdns-auth
+tdns-cli config add --name auth2 /etc/tdns/tdns-auth2.yaml  # a second one
 ```
 
 For each file it:
@@ -67,13 +67,16 @@ For each file it:
   for `--role auth|agent|imr|scanner` rather than guessing. A `tdns-mp`
   daemon is refused (`service.name` decides over the file name here too);
 - names the entry. **An entry's name is the command word that reaches
-  it.** The first daemon of a type is named after the type, `auth`, `agent`,
-  `imr` or `scanner` (`tdns-cli auth ...`). Each further `auth`, `agent`
-  or `imr` daemon becomes an instance, named after its file:
-  `tdns-auth2.yaml` gives `auth2`, reached as `tdns-cli auth2 ...`.
-  `--name` chooses another; a name that is a role, an existing entry, or an
-  existing command is refused. A second scanner is refused: the scanner has
-  no instances (below). Every entry gets its `role:`;
+  it.** `--name` gives it. Without `--name`, `config add` asks for it at a
+  terminal, with the type's name, `auth`, `agent` or `imr`, as the default
+  while no entry has it (`tdns-cli auth ...`); it never makes a name up.
+  Without a terminal (a script) it refuses, and prints the command with
+  `--name`. A further `auth`, `agent` or `imr` daemon is an instance,
+  `--name auth2`, reached as `tdns-cli auth2 ...`. A name that is a role,
+  an existing entry, or an existing command is refused. The scanner has
+  one entry, named `scanner`, and is not asked about; a second scanner is
+  refused: the scanner has no instances (below). Every entry gets its
+  `role:`;
 - asks the daemon over its local admin socket whether it is running.
 
 **A running daemon** takes TLS clients once its **access file** is there:
@@ -95,7 +98,10 @@ gets an entry that uses your client certificate:
 1. your certificate is made if you have none, as `tdns-cli client init`
    does;
 2. the daemon adds its pin to its access file, as `--client-name` (default
-   `user-host`), read-write;
+   `operator`), read-write. If the access file has that name with another
+   pin, nothing is written, and the refusal gives both ways out: delete
+   that entry from the access file, or add yours under another
+   `--client-name`;
 3. one request over TCP, with the certificate and the pins of the
    certificate the daemon serves, checks that it works;
 4. only then is the entry written:
@@ -106,24 +112,34 @@ gets an entry that uses your client certificate:
      baseurl:     https://127.0.0.1:8989/api/v1
      pins:        [ "<the SPKI pin of the daemon's certificate>" ]
      config-file: /etc/tdns/tdns-auth.yaml
+     command:     /usr/local/libexec/tdns-auth
 ```
+
+`command:` is the program `daemon start` runs for the entry: the one it
+would pick without `command:` (below), written out.
 
 If the daemon refuses, or the request over TCP fails, nothing is written and
 the output says why, with the command to run again. A pin the daemon added
 before a failure stays (`client list` shows it); the next run reuses it.
 
-**A stopped daemon** gets an entry with `config-file:` only. Run as root,
-tdns-cli reaches the daemon's local admin socket through it once the
-daemon runs. The output names the command that completes the entry once the
-daemon is up, and the `touch` for its access file if that is missing:
+**A stopped daemon** gets the same complete entry. Its pin is read from
+its certificate file: `apiserver.certfile`, or the default pair
+(`<config dir>/certs/<config name>-api.crt`) that a daemon with none
+writes at its first start. Your client certificate is not enrolled yet:
+the output names the command that enrols it once the daemon is up, and the
+`touch` for its access file if that is missing:
 
 ```bash
 tdns-cli config update auth --cert
 ```
 
-A daemon with a socket and no TCP address gets the same `config-file:`-only
-entry, running or not. `config add` never makes the daemon's API
-certificate: the daemon makes it at its first start.
+A daemon that has never started, and names no `apiserver.certfile`, has no
+certificate yet: `config add` refuses it and writes nothing. Start the
+daemon, then run `config add` again. `config add` never makes the daemon's
+API certificate.
+
+A daemon with a socket and no TCP address gets an entry with no `baseurl:`
+and no `pins:`, running or not: root reaches it through `config-file:`.
 
 `config add` needs the daemon's local admin socket. A daemon config with
 `socket: none`, or a socket it cannot open (not root), is refused.

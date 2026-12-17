@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -156,14 +157,13 @@ func TestUpdateRename(t *testing.T) {
 	d.unchanged(t, body)
 }
 
-// A stopped daemon's add gives the config-file:-only entry; --cert is
-// refused until the daemon runs, and then gives the entry its address,
-// the certificate and the pins: what config add gives a running daemon.
+// An entry with config-file: only, as config add wrote for a stopped
+// daemon before it wrote complete entries: --cert is refused until the
+// daemon runs, and then gives the entry its address, the certificate and
+// the pins: what config add gives a running daemon.
 func TestUpdateCertCompletesAConfigFileOnlyEntry(t *testing.T) {
 	d := newAddDaemon(t, false)
-	if _, err := d.add(t, nil); err != nil {
-		t.Fatal(err)
-	}
+	d.writeCli(t, "apiservers:\n   - name: auth\n     role: auth\n     config-file: "+d.cfg+"\n")
 	before, _ := os.ReadFile(d.cli)
 	if _, err := d.update(t, withCert); err == nil || !strings.Contains(err.Error(), "is not running") || !strings.Contains(err.Error(), "nothing was written") {
 		t.Errorf("stopped: %v", err)
@@ -501,4 +501,81 @@ apiservers:
 	if raw, _ := os.ReadFile(cfg); !strings.HasPrefix(string(raw), "algorithms:\n   costsfile: /etc/tdns/algorithm-costs.yaml\nclient:\n") {
 		t.Errorf("tdns-cli's own section changed:\n%s", raw)
 	}
+}
+
+// --cert with no --client-name enrols as operator. An "operator" with
+// another pin in the access file is refused before the daemon is asked to
+// add anything, naming the access file and both ways out: the same run
+// again (once that entry is deleted), and the run with a free
+// --client-name (operator-2 is taken, so operator-3). Nothing is written.
+// A --client-name given is kept in both commands; a dry run says it would
+// stop.
+func TestUpdateCertNameTaken(t *testing.T) {
+	d := newAddDaemon(t, true)
+	body := d.writeCli(t, keyEntries)
+	d.mu.Lock()
+	d.clients["operator"], d.clients["operator-2"] = "old", "other"
+	d.mu.Unlock()
+	cli := cliFor(d.cli)
+	noName := func(o *UpdateOptions) { o.Cert, o.ClientName = true, "" }
+	if _, err := d.update(t, noName); err == nil || !strings.Contains(strings.Join(strings.Fields(err.Error()), " "),
+		`tried to add a client entry for user "operator", but that name is already configured with another pin. The CLI config was not written.`) {
+		t.Errorf("first run (a pair made): %v", err)
+	}
+	d.unchanged(t, body)
+
+	// The pair is there now: the whole refusal.
+	d.mu.Lock()
+	d.posts = nil
+	d.mu.Unlock()
+	_, err := d.update(t, noName)
+	want := `tried to add a client entry for user "operator", but that name is
+already configured with another pin. Nothing was written.
+Either delete the entry for "operator" in
+   /etc/tdns/tdns-auth-access.yaml
+and run this again:
+   ` + cli + ` config update auth --cert
+or add a client entry with a different name:
+   ` + cli + ` config update auth --cert --client-name operator-3`
+	if err == nil || unwrapCommands(err.Error()) != want {
+		t.Errorf("refusal:\n%v\nwant:\n%s", err, want)
+	}
+	for i, l := range strings.Split(err.Error(), "\n") {
+		if max := 72 - 7*b2i(i == 0); len(l) > max { // the first line follows "Error: "
+			t.Errorf("line %d is %d columns: %q", i+1, len(l), l)
+		}
+	}
+	if d.commands() != "list" {
+		t.Errorf("the daemon was asked %q; want only list", d.commands())
+	}
+	d.unchanged(t, body)
+
+	given := func(o *UpdateOptions) { o.Cert, o.ClientName = true, "operator-2" }
+	if _, err := d.update(t, given); err == nil || !strings.Contains(unwrapCommands(err.Error()), "run this again:\n   "+cli+" config update auth --cert --client-name operator-2\nor") ||
+		!strings.Contains(unwrapCommands(err.Error()), "name:\n   "+cli+" config update auth --cert --client-name operator-2-2") {
+		t.Errorf("--client-name operator-2: %v", err)
+	}
+	if res, err := d.update(t, func(o *UpdateOptions) { noName(o); o.DryRun = true }); err != nil || !slices.Contains(res.Steps, "stop: operator is in the access file with another pin") {
+		t.Errorf("dry run: %+v, %v", res, err)
+	}
+	d.unchanged(t, body)
+
+	// Not taken: enrolled as operator.
+	d.mu.Lock()
+	delete(d.clients, "operator")
+	d.posts = nil
+	d.mu.Unlock()
+	if _, err := d.update(t, noName); err != nil {
+		t.Fatal(err)
+	}
+	if clients, posts := d.state(); clients["operator"] == "" || posts[1].Name != "operator" {
+		t.Errorf("enrolled %v; posts %+v", clients, posts)
+	}
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
