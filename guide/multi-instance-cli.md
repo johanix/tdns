@@ -280,11 +280,14 @@ Every edit drops the entry's lines of the API key era (`apikey:`,
 the daemon's host, with the daemon running: they ask it over its local admin
 socket. The daemon is the entry's `config-file:`. An entry without one is
 incomplete, and refused as such, unless `--daemon-config <file>` names its
-daemon (the line is then written). The daemon is never guessed. If anything before the write fails, the
-entry is left as it was. Every other line of the file, comments included,
-stays as it is, and the file is checked to load with only that entry changed
-before it is written. `--dry-run` asks the daemon what it serves and shows
-the entry as it would become.
+daemon (the line is then written). The daemon is never guessed. An entry
+incomplete for anything else, a local entry with no `command:` among them,
+is refused by every edit before the daemon is asked, with what to add:
+config update never writes a broken entry. If anything before the write
+fails, the entry is left as it was. Every other line of the file, comments
+included, stays as it is, and the file is checked to load with only that
+entry changed before it is written. `--dry-run` asks the daemon what it
+serves and shows the entry as it would become.
 
 ### Checking: `config check`
 
@@ -301,8 +304,9 @@ now its command word. Rename it:
 ```
 
 It fails on an old name, on plain `http://` (the management API is TLS only),
-on an https entry without pins, on a local entry with no `config-file:` or
-no `command:` (incomplete: remove it, then `config add` it again), and on
+on an https entry without pins, on a local entry with no `config-file:`
+(incomplete: remove it, then `config add` it again) or no `command:`
+(incomplete: add its `command:` line, which it prints), and on
 one whose `command:` names a program that does not exist or is not an
 executable file. It notes lines of the API key era and two daemons with one
 certificate. A complete local entry whose daemon is on this host gets a
@@ -434,12 +438,13 @@ getting its own command word, and likewise `role: agent` for a second
 ### Starting a daemon
 
 `<entry> daemon start` and `daemon restart` run the entry's `command:`,
-with `--config <its config-file:>`, and nothing else. No program is
-picked for an entry: not where `make install` puts a role's binary, not
-by the name of its config file or its `service.name`, and not from the
-CLI config's `common.command`. `config add` writes `command:` from the
-daemon config's `service.binary` (see "Adding a daemon"), so an entry
-as `config add` writes it starts its daemon with nothing added:
+with `--config <its config-file:>` (and `--debug` and `-v`, when the CLI
+was given them). No other program is picked for an entry: not where
+`make install` puts a role's binary, not by the name of its config file
+or its `service.name`, and not from the CLI config's `common.command`.
+`config add` writes `command:` from the daemon config's `service.binary`
+(see "Adding a daemon"), so an entry as `config add` writes it starts
+its daemon with nothing added:
 
 ```yaml
    - name:              auth2

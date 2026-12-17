@@ -158,13 +158,13 @@ func TestUpdateRename(t *testing.T) {
 	d.unchanged(t, body)
 }
 
-// An entry with config-file: only, as config add wrote for a stopped
-// daemon before it wrote complete entries: --cert is refused until the
-// daemon runs, and then gives the entry its address, the certificate and
-// the pins: what config add gives a running daemon.
+// An entry with config-file: and command: only, as config add wrote for a
+// stopped daemon before it wrote complete entries: --cert is refused until
+// the daemon runs, and then gives the entry its address, the certificate
+// and the pins: what config add gives a running daemon.
 func TestUpdateCertCompletesAConfigFileOnlyEntry(t *testing.T) {
 	d := newAddDaemon(t, false)
-	d.writeCli(t, "apiservers:\n   - name: auth\n     role: auth\n     config-file: "+d.cfg+"\n")
+	d.writeCli(t, "apiservers:\n   - name: auth\n     role: auth\n     config-file: "+d.cfg+"\n     command: "+testDaemonCommand+"\n")
 	before, _ := os.ReadFile(d.cli)
 	if _, err := d.update(t, withCert); err == nil || !strings.Contains(err.Error(), "is not running") || !strings.Contains(err.Error(), "nothing was written") {
 		t.Errorf("stopped: %v", err)
@@ -175,7 +175,7 @@ func TestUpdateCertCompletesAConfigFileOnlyEntry(t *testing.T) {
 	if _, err := d.update(t, withCert); err != nil {
 		t.Fatal(err)
 	}
-	want := ApiDetails{Name: "auth", Role: "auth", BaseURL: d.url, Pins: []string{d.srvPin}, ConfigFile: d.cfg}
+	want := ApiDetails{Name: "auth", Role: "auth", BaseURL: d.url, Pins: []string{d.srvPin}, ConfigFile: d.cfg, Command: testDaemonCommand}
 	if got := mustEntries(t, d.cli); len(got) != 1 || !reflect.DeepEqual(got[0], want) {
 		t.Errorf("entries = %+v\nwant      [%+v]", got, want)
 	}
@@ -191,7 +191,7 @@ func TestUpdateCertCompletesAConfigFileOnlyEntry(t *testing.T) {
 // One that disagrees with the entry's config-file: is refused.
 func TestUpdateNeedsTheDaemonConfig(t *testing.T) {
 	d := newAddDaemon(t, true)
-	body := d.writeCli(t, "apiservers:\n   - name: auth\n     baseurl: @U@\n     apikey: k\n     authmethod: X-API-Key\n")
+	body := d.writeCli(t, "apiservers:\n   - name: auth\n     baseurl: @U@\n     command: "+testDaemonCommand+"\n     apikey: k\n     authmethod: X-API-Key\n")
 	if _, err := d.update(t, withCert); err == nil || !strings.HasPrefix(err.Error(), `entry "auth" is incomplete: it has no config-file:;`) ||
 		!strings.Contains(err.Error(), "\n   "+cliFor(d.cli)+" config add "+daemonConfigPlaceholder) ||
 		strings.Contains(err.Error(), "--daemon-config") || strings.Contains(err.Error(), tdns.DefaultAuthCfgFile) || d.commands() != "" {
@@ -281,6 +281,7 @@ func TestUpdateRepin(t *testing.T) {
         - "b2xk"
         - "b2xkZXI="
      config-file: @D@
+     command: ` + testDaemonCommand + `
 `
 	d.writeCli(t, old)
 	res, err := d.update(t, withRepin)
@@ -305,7 +306,7 @@ func TestUpdateRepin(t *testing.T) {
 	d.unchanged(t, want)
 
 	// Current pins but no config-file:: --daemon-config writes the line.
-	noCfg := "apiservers:\n   - name: auth\n     baseurl: @U@\n     pins: [ \"@P@\" ]\n"
+	noCfg := "apiservers:\n   - name: auth\n     baseurl: @U@\n     command: " + testDaemonCommand + "\n     pins: [ \"@P@\" ]\n"
 	d.writeCli(t, noCfg)
 	res, err = d.update(t, func(o *UpdateOptions) { o.Repin, o.DaemonConfig = true, d.cfg })
 	if err != nil || !res.Wrote || res.Current || res.Entry.ConfigFile != d.cfg {
@@ -472,6 +473,7 @@ apiservers:
      baseurl:           @U@
      pins:              [ "b2xk" ]
      config-file:       @D@
+     command:           `+testDaemonCommand+`
 `))
 	savedCfg, savedDef := apiConfig, DefaultCliConfigFile
 	t.Cleanup(func() { apiConfig, DefaultCliConfigFile = savedCfg, savedDef })
@@ -582,4 +584,36 @@ func b2i(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// An entry that is incomplete for what config update does not give it (a
+// local entry's command:) is refused before the daemon is asked or the
+// CLI config written, with the fix every command gives it: a broken entry
+// is never written (cubic on #1363). --cert, --repin and --rename alike.
+func TestUpdateRefusesAnIncompleteEntry(t *testing.T) {
+	d := newAddDaemon(t, true)
+	want := d.writeCli(t, `apiservers:
+   - name:        auth
+     baseurl:     @U@
+     pins:        [ "@P@" ]
+     config-file: @D@
+`)
+	for _, tc := range []struct {
+		name string
+		mod  func(*UpdateOptions)
+	}{
+		{"--cert", withCert},
+		{"--repin", withRepin},
+		{"--rename", func(o *UpdateOptions) { o.Rename = "auth2" }},
+	} {
+		res, err := d.update(t, tc.mod)
+		if err == nil || !strings.Contains(flat(err.Error()), `entry "auth" is incomplete: it has no command:`) ||
+			!strings.Contains(err.Error(), "command: ") || !strings.Contains(err.Error(), "Nothing was written.") {
+			t.Errorf("%s: %+v, %v; want the incomplete entry refused, with its fix", tc.name, res, err)
+		}
+		if c := d.commands(); c != "" {
+			t.Errorf("%s: the daemon was asked %q", tc.name, c)
+		}
+		d.unchanged(t, want)
+	}
 }

@@ -220,6 +220,19 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 				e.Name, flags)))
 		}
 	}
+	// An entry incomplete for what config update does not give it (a
+	// local entry's command:, a remote entry's parts) is refused before
+	// the daemon is asked or anything is written, with the fix every
+	// command gives it: a broken entry is never written (Johan,
+	// 2026-12-17). --daemon-config gives an entry without config-file:
+	// one; without that, it is refused below.
+	probe := e
+	if !probe.Remote && probe.ConfigFile == "" {
+		probe.ConfigFile = o.DaemonConfig
+	}
+	if err := entryIncomplete(probe); err != nil && (probe.Remote || probe.ConfigFile != "") {
+		return nil, fmt.Errorf("%v\nNothing was written.", incompleteRefusal(o.CliConfig, probe, err))
+	}
 	up := e
 	if o.Rename != "" {
 		if err := checkRename(o, existing, e); err != nil {

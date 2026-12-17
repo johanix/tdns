@@ -371,7 +371,7 @@ func TestScannerEntryInConfigListAndCheck(t *testing.T) {
 func TestScannerEntryKeepsItsName(t *testing.T) {
 	withCleanRoleRegistry(t)
 	cfg := filepath.Join(t.TempDir(), "tdns-cli.yaml")
-	body := "apiservers:\n   - name: scanner\n     role: scanner\n     config-file: " + tdns.DefaultScannerCfgFile + "\n"
+	body := "apiservers:\n   - name: scanner\n     role: scanner\n     config-file: " + tdns.DefaultScannerCfgFile + "\n     command: " + testDaemonCommand + "\n"
 	writeFile(t, cfg, body)
 	_, err := UpdateEntry(UpdateOptions{CliConfig: cfg, Entry: "scanner", Rename: "west"})
 	want := `--rename "west": ` + ToolName + ` has no command tree for a scanner entry of another name (it has one for: ` + knownRoleList() + `), so no command would reach it. The scanner entry keeps its name, scanner; nothing was written`
