@@ -105,7 +105,8 @@ func decodeConfigFile(cfgfile string, conf *Config) (mapstructure.Metadata, []st
 // the key-for-key migration in the error. Hard error by design — no
 // fallbacks, no aliases: a stale config fails loudly at load (daemon and
 // `config check` alike, since every decode path runs through
-// decodeConfigMap), never half-works. See
+// decodeConfigMap, and tdns-cli's ReadDaemonConfigView through
+// rejectOldSchema too), never half-works. See
 // docs/2026-08-31-config-schema-listeners-design.md.
 func rejectMovedConfigKeys(configMap map[string]interface{}) error {
 	var errs []string
@@ -163,6 +164,20 @@ func rejectStubAlpn(imrRaw interface{}) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// rejectOldSchema is the daemon's hard refusal of a config with keys that
+// moved (rejectMovedConfigKeys) or are gone (rejectStubAlpn), given the
+// config as read. One helper for decodeConfigMap and ReadDaemonConfigView,
+// so that tdns-cli does not pass a config the daemon will not load.
+func rejectOldSchema(configMap map[string]interface{}) error {
+	if err := rejectMovedConfigKeys(configMap); err != nil {
+		return err
+	}
+	if imrRaw, ok := foldLookup(configMap, "imrengine"); ok {
+		return rejectStubAlpn(imrRaw)
+	}
+	return nil
 }
 
 // foldLookup is m's value for key when m is a map read from the config file:
@@ -224,13 +239,8 @@ func configSectionsForApp(configMap map[string]interface{}) map[string]interface
 // sections the CLI reads (configSectionsForApp).
 func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstructure.Metadata) error {
 	configMap = configSectionsForApp(configMap)
-	if err := rejectMovedConfigKeys(configMap); err != nil {
+	if err := rejectOldSchema(configMap); err != nil {
 		return err
-	}
-	if imrRaw, ok := foldLookup(configMap, "imrengine"); ok {
-		if err := rejectStubAlpn(imrRaw); err != nil {
-			return err
-		}
 	}
 	decoderConfig := &mapstructure.DecoderConfig{
 		TagName: "yaml",

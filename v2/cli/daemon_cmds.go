@@ -319,7 +319,8 @@ func binaryProblem(path string) string {
 // cannot be read, or is a directory, or does not load as the daemon loads
 // it (tdns.ReadDaemonConfigView), with its include: files: one of them is
 // gone, or cannot be read, or its service:, apiserver: or listeners: block
-// holds a value the daemon would not decode; or it has no top-level log: block the daemon takes
+// holds a value the daemon would not decode, or it has a key the daemon
+// refuses as moved; or it has no top-level log: block the daemon takes
 // (tdns.CheckLogConf). nil when they name none (the daemon's own default)
 // or when it loads. start and restart ask it before anything is stopped or
 // started, as daemonBinaryProblem: a restart that stops the daemon and
@@ -359,22 +360,9 @@ func configFileProblem(entry string, args []string) error {
 				err = lerr
 				break
 			}
-			// The daemon's words, every line wrapped at 72, its
-			// indent kept.
-			var why []string
-			for _, l := range strings.Split(lerr.Error(), "\n") {
-				t := strings.TrimLeft(l, " ")
-				if t == "" {
-					why = append(why, "")
-					continue
-				}
-				for _, w := range wrapText(t, 72-(len(l)-len(t))) {
-					why = append(why, l[:len(l)-len(t)]+w)
-				}
-			}
 			return unreadConfig{fmt.Errorf("%s%s\n%s\nFix: correct the config file.", lead,
 				strings.Join(wrapText("does not set up the daemon's logging (from its own top-level log: block, read before any include: file):", 72), "\n"),
-				strings.Join(why, "\n")), lerr}
+				strings.Join(wrapDaemonError(lerr.Error()), "\n")), lerr}
 		case errors.As(lerr, &pe) && pe.Path != cfg:
 			// An include: file (or one it includes).
 			return unreadConfig{fmt.Errorf("%sincludes\n   %s\nwhich %s.\n%s", lead, pe.Path, pathProblem(lerr),
@@ -382,22 +370,40 @@ func configFileProblem(entry string, args []string) error {
 		case errors.As(lerr, &pe):
 			err = lerr
 		default:
-			// Its YAML, or an include: entry, or a merge: the daemon's
-			// own words, wrapped at 72 but for its indented lines (the
-			// YAML context it shows).
-			var why []string
-			for _, l := range strings.Split(lerr.Error(), "\n") {
-				if l == "" || strings.HasPrefix(l, " ") {
-					why = append(why, l)
-					continue
-				}
-				why = append(why, wrapText(l, 72)...)
-			}
-			return unreadConfig{fmt.Errorf("%sdoes not load as the daemon loads it:\n%s\nFix: correct the config file.", lead, strings.Join(why, "\n")), lerr}
+			// Its YAML, or an include: entry, or a merge, or a key the
+			// daemon refuses as moved: the daemon's own words.
+			return unreadConfig{fmt.Errorf("%sdoes not load as the daemon loads it:\n%s\nFix: correct the config file.", lead, strings.Join(wrapDaemonError(lerr.Error()), "\n")), lerr}
 		}
 	}
 	return unreadConfig{fmt.Errorf("%s%s.\n%s", lead, pathProblem(err),
 		strings.Join(wrapText("Fix: put the file back, or correct config-file: (or the --config of command:) in the entry.", 72), "\n")), err}
+}
+
+// wrapDaemonError is the daemon's error text s as configFileProblem prints
+// it: every line wrapped at 72, its indent kept, and a list item's ("- ")
+// further lines under its text.
+func wrapDaemonError(s string) []string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		t := strings.TrimLeft(l, " ")
+		if t == "" {
+			out = append(out, "")
+			continue
+		}
+		indent := l[:len(l)-len(t)]
+		hang := indent
+		if strings.HasPrefix(t, "- ") {
+			hang += "  "
+		}
+		for i, w := range wrapText(t, 72-len(hang)) {
+			if i == 0 {
+				out = append(out, indent+w)
+			} else {
+				out = append(out, hang+w)
+			}
+		}
+	}
+	return out
 }
 
 // pathProblem is why a file did not open or read, for configFileProblem:

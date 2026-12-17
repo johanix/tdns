@@ -107,3 +107,41 @@ multi-provider:
 		t.Errorf("main file only of a broken include: %+v, %v", v, err)
 	}
 }
+
+// A config the daemon refuses at load for a moved key (dnsengine:, an
+// imrengine: listener key, a stub server's alpn:) does not read here
+// either, with the daemon's words: restart checks the config with this
+// reader before it stops the running daemon (configFileProblem). In an
+// include: file too, and with mainOnly in the main file.
+func TestReadDaemonConfigViewRefusesMovedKeys(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	api := "apiserver:\n   addresses: [ 127.0.0.1:8989 ]\n"
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"dnsengine", api + "dnsengine:\n   addresses: [ 127.0.0.1:53 ]\n", "the dnsengine: block is gone"},
+		{"imr-listener", api + "imrengine:\n   addresses: [ 127.0.0.1:53 ]\n", "imrengine.addresses moved to listeners.addresses"},
+		{"stub-alpn", api + "IMRENGINE:\n   stubs:\n      - zone: example.\n        servers:\n           - name: ns.example.\n             alpn: [ dot ]\n", "alpn: is no longer supported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			main := write(tc.name+".yaml", tc.body)
+			for _, mainOnly := range []bool{false, true} {
+				if _, err := ReadDaemonConfigView(main, mainOnly); err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), main) {
+					t.Errorf("mainOnly %v: err = %v; want the daemon's refusal, naming %s", mainOnly, err, main)
+				}
+			}
+			inc := write(tc.name+"-inc.yaml", strings.TrimPrefix(tc.body, api))
+			top := write(tc.name+"-top.yaml", "include:\n   - "+inc+"\n"+api)
+			if _, err := ReadDaemonConfigView(top, false); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("in an include: file: err = %v; want the daemon's refusal", err)
+			}
+		})
+	}
+}

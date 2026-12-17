@@ -318,6 +318,10 @@ func TestConfigFileProblemLoadsAsTheDaemonDoes(t *testing.T) {
 		{"an include's include gone", cfg("b.yaml", "include:\n   - inc.yaml\n"),
 			lead("b.yaml") + "includes\n   " + filepath.Join(dir, "deeper.yaml") + "\nwhich does not exist.\n" + fixInclude},
 		{"bad YAML", cfg("c.yaml", "service: [\n"), lead("c.yaml") + "does not load as the daemon loads it:\n"},
+		// A key the daemon refuses as moved: refused before the stop,
+		// in the daemon's words.
+		{"a moved key", cfg("m.yaml", logBlock+"service:\n   name: TDNS-AUTH\ndnsengine:\n   addresses: [ 127.0.0.1:53 ]\n"),
+			lead("m.yaml") + "does not load as the daemon loads it:\n"},
 	} {
 		err := configFileProblem("auth", tc.args)
 		var u unreadConfig

@@ -33,7 +33,9 @@ type DaemonConfigView struct {
 // then a typed decode with the daemon's own tag and hooks
 // (configDecodeHook): no viper (Johan, 2026-12-17: viper goes from tdns),
 // and a value the daemon would not read as given does not read here
-// either. The other sections are not decoded: a fault in a zone or a
+// either, nor a config the daemon refuses for a key that moved
+// (rejectOldSchema): restart checks the config with this reader before it
+// stops the running daemon. The other sections are not decoded: a fault in a zone or a
 // policy is not this reader's to find (config check, and the daemon, find
 // it), and keys only another daemon's config type knows (a tdns-mp
 // daemon's) are not unknown here.
@@ -63,6 +65,9 @@ func ReadDaemonConfigView(cfgfile string, mainOnly bool) (*DaemonConfigView, err
 		if m, _, err = LoadRawConfigMap(cfgfile); err != nil {
 			return nil, err
 		}
+	}
+	if err := rejectOldSchema(m); err != nil {
+		return nil, fmt.Errorf("%s: %w", cfgfile, err)
 	}
 	view := &DaemonConfigView{}
 	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
