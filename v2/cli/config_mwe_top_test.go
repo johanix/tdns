@@ -764,3 +764,77 @@ func apiCertPinOfFile(t *testing.T, file string) string {
 	}
 	return pin
 }
+
+// A daemon config this user may not read, or a directory of them, does
+// not stop config mwe: its ports are not known, and a Note says which
+// were not checked (Johan, 2026-12-17, on cubic's finding on #1357). One
+// that reads but does not decode is still refused (above).
+func TestConfigMweNotesTheConfigsItCannotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	t.Run("file", func(t *testing.T) {
+		f := newMweFixture(t)
+		os.MkdirAll(f.dir, 0o755)
+		locked := filepath.Join(f.dir, "tdns-auth-locked.yaml")
+		writeFile(t, locked, "apiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+		if err := os.Chmod(locked, 0); err != nil {
+			t.Fatal(err)
+		}
+		r, err := RunConfigMwe(f.opts("agent", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasNote(r.Notes, "cannot read the daemon config "+locked+" (permission denied)") {
+			t.Errorf("notes %q; want one naming %s", r.Notes, locked)
+		}
+	})
+	t.Run("include", func(t *testing.T) {
+		f := newMweFixture(t)
+		os.MkdirAll(f.dir, 0o755)
+		inc := filepath.Join(f.dir, "locked-inc.yaml")
+		writeFile(t, inc, "listeners:\n   addresses: [ 127.0.0.1:5356 ]\n")
+		if err := os.Chmod(inc, 0); err != nil {
+			t.Fatal(err)
+		}
+		main := filepath.Join(f.dir, "tdns-auth-inc.yaml")
+		writeFile(t, main, "include:\n   - locked-inc.yaml\napiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+		// The main file's ports are still checked.
+		if _, err := RunConfigMwe(f.opts("agent", func(o *mweOptions) { o.ApiPort = 8990 })); err == nil || !strings.Contains(flat(err.Error()), "port 8990 is taken") {
+			t.Errorf("got %v; want the main file's port taken", err)
+		}
+		r, err := RunConfigMwe(f.opts("agent", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasNote(r.Notes, "cannot read "+inc+", an include: of the daemon config "+main+" (permission denied)") {
+			t.Errorf("notes %q; want one naming %s", r.Notes, inc)
+		}
+	})
+	t.Run("directory", func(t *testing.T) {
+		f := newMweFixture(t)
+		os.MkdirAll(f.dir, 0o755)
+		// Written to, but not listed: its daemon configs are not known.
+		if err := os.Chmod(f.dir, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(f.dir, 0o755) })
+		r, err := RunConfigMwe(f.opts("agent", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasNote(r.Notes, "cannot read the directory "+f.dir+" (permission denied)") {
+			t.Errorf("notes %q; want one naming %s", r.Notes, f.dir)
+		}
+	})
+}
+
+// hasNote says whether one of notes starts with lead.
+func hasNote(notes []string, lead string) bool {
+	for _, n := range notes {
+		if strings.HasPrefix(n, lead) {
+			return true
+		}
+	}
+	return false
+}

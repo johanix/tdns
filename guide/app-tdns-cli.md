@@ -79,7 +79,8 @@ Nothing is written unless all of these hold:
 - the ports are free: no daemon config that an entry of the CLI config
   names, and no `tdns-*.yaml` in the directory, uses them. The defaults
   are 8989/5354 for auth, 8987/5356 for agent and 8080/5353 for imr;
-  `--api-port` and `--dns-port` choose others.
+  `--api-port` and `--dns-port` choose others. A daemon config, or a
+  directory, that you may not read is not checked: a Note names it.
 
 The entry is complete, although the daemon does not run yet:
 

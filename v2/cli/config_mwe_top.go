@@ -233,9 +233,11 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	if r.Name, err = mweEntryName(o, path, existing); err != nil {
 		return nil, err
 	}
-	if err := mweCheckPorts(o, ports, path, existing); err != nil {
+	notes, err := mweCheckPorts(o, ports, path, existing)
+	if err != nil {
 		return nil, err
 	}
+	r.Notes = append(r.Notes, notes...)
 	f := MweFilesFor(path)
 	if err := checkPair(f.CertFile, f.KeyFile, "the daemon's certificate"); err != nil {
 		return nil, err
@@ -409,7 +411,7 @@ func mweExistsRefusal(path string) error {
 // is a tdns-*.yaml in the MWE's directory (an MWE whose entry could not be
 // added). Ports are compared whatever the address: these daemons listen on
 // loopback.
-func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails) error {
+func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails) (notes []string, err error) {
 	type user struct{ who, key string }
 	used := map[int]user{}
 	note := func(port int, who, key string) {
@@ -426,7 +428,11 @@ func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails)
 		}
 		seen[rp] = true
 		ports, err := daemonPorts(cfg)
-		if err != nil && unread == nil {
+		var u unreadPorts
+		switch {
+		case errors.As(err, &u):
+			notes = append(notes, u.note(cfg))
+		case err != nil && unread == nil:
 			unread = errors.New(textAfter("Error: ", fmt.Sprintf(
 				"%s does not read (%v), so the ports its daemon uses are not known. Fix it, then run this again; nothing was written.", cfg, err)))
 		}
@@ -444,8 +450,13 @@ func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails)
 	}
 	// The directory is read as it is named: a glob would take brackets in
 	// its name for a pattern. ReadDir sorts by name.
+	// One this user may not list keeps the configs in it from being
+	// read: config mwe goes on, and says so. One not there yet has none.
 	dir := filepath.Dir(path)
-	ents, _ := os.ReadDir(dir)
+	ents, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		notes = append(notes, fmt.Sprintf("cannot read the directory %s (%v): the ports of the daemon configs in it were not checked", dir, pathCause(err)))
+	}
 	for _, e := range ents {
 		n := e.Name()
 		if !e.IsDir() && strings.HasPrefix(n, "tdns-") && strings.HasSuffix(n, ".yaml") && !strings.HasSuffix(n, "-access.yaml") {
@@ -457,32 +468,65 @@ func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails)
 		port int
 	}{{"--api-port", p.API}, {"--dns-port", p.DNS}} {
 		if u, ok := used[c.port]; ok {
-			return errors.New(textAfter("Error: ", fmt.Sprintf(
+			return nil, errors.New(textAfter("Error: ", fmt.Sprintf(
 				"port %d is taken: %s uses it (%s). Choose another with %s.", c.port, u.who, u.key, c.flag)))
 		}
 	}
-	return unread
+	if unread != nil {
+		return nil, unread
+	}
+	return notes, nil
 }
 
 // daemonPorts are the ports the daemon config cfg listens on, each with
 // the key that names it: apiserver.addresses, listeners.addresses and
-// listeners.ports. A config that is not there has none, nor has one this
-// user may not read: whoever cannot read it is told so by config add,
-// which reads it too. One that reads but does not decode is an error: its
-// daemon may run on any port.
+// listeners.ports; those of the main file alone when its include: files
+// do not read (readDaemonView). A config that is not there has none. One
+// this user may not read, or an include: of it, is an unreadPorts error,
+// with the main file's ports when that reads: config mwe goes on, and
+// says which were not checked (Johan, 2026-12-17). Nothing else reads
+// those files for it: config add reads only the new config. One that
+// reads but does not decode is an error: its daemon may run on any port.
 func daemonPorts(cfg string) (map[int]string, error) {
 	abs, err := filepath.Abs(cfg)
 	if err != nil {
 		return nil, err
 	}
-	v, err := readDaemonView(abs)
-	switch {
-	case errors.Is(err, fs.ErrNotExist), errors.Is(err, fs.ErrPermission):
-		return nil, nil
-	case err != nil:
-		return nil, err
+	v, err := tdns.ReadDaemonConfigView(abs, false)
+	if err == nil {
+		return portsOf(v), nil
 	}
-	return portsOf(v), nil
+	main, merr := tdns.ReadDaemonConfigView(abs, true)
+	switch {
+	case errors.Is(merr, fs.ErrNotExist):
+		return nil, nil
+	case errors.Is(merr, fs.ErrPermission):
+		return nil, unreadPorts{err: merr}
+	case merr != nil:
+		return nil, merr
+	case errors.Is(err, fs.ErrPermission):
+		return portsOf(main), unreadPorts{err: err, include: true}
+	}
+	return portsOf(main), nil
+}
+
+// unreadPorts is daemonPorts' error for a daemon config this user may not
+// read (include: an include: file of it): the ports in it are not known.
+type unreadPorts struct {
+	err     error
+	include bool
+}
+
+func (u unreadPorts) Error() string { return u.err.Error() }
+func (u unreadPorts) Unwrap() error { return u.err }
+
+// note is config mwe's Note on u, for the daemon config cfg.
+func (u unreadPorts) note(cfg string) string {
+	var pe *fs.PathError
+	if u.include && errors.As(u.err, &pe) {
+		return fmt.Sprintf("cannot read %s, an include: of the daemon config %s (%v): the ports in it were not checked", pe.Path, cfg, pe.Err)
+	}
+	return fmt.Sprintf("cannot read the daemon config %s (%v): the ports its daemon uses were not checked", cfg, pathCause(u.err))
 }
 
 // portsOf is daemonPorts of the config v.
