@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -86,10 +87,54 @@ func TestToolNameIsDollarZero(t *testing.T) {
 		{[]string{"/usr/local/bin/foobar", "config", "list"}, "/usr/local/bin/foobar"},
 		{[]string{"foobar"}, "foobar"},
 		{[]string{"./build/tdns-cli", "--config", "x.yaml", "gen-docs"}, "tdns-cli"},
+		{[]string{"./build/tdns-cli", "-v", "gen-docs", "--dir", "d"}, "tdns-cli"},
+		{[]string{"./build/tdns-cli", "--config=x.yaml", "gen-docs"}, "tdns-cli"},
+		// A flag's value is not the gen-docs command: the advice keeps
+		// the path the binary was run as.
+		{[]string{"./build/foobar", "config", "check", "--name", "gen-docs"}, "./build/foobar"},
 		{nil, "tdns-cli"},
 	} {
 		if got := toolName(c.args); got != c.want {
 			t.Errorf("toolName(%q) = %q, want %q", c.args, got, c.want)
 		}
+	}
+}
+
+// ToolName is $0, which may be a path (./tdns-cli): the CLI config is
+// still written, its temporary file named after the base name.
+func TestWriteFileAtomicToolNamePath(t *testing.T) {
+	withToolName(t, "./build/tdns-cli")
+	p := filepath.Join(t.TempDir(), "tdns-cli.yaml")
+	writeFile(t, p, "old\n")
+	if err := writeFileAtomic(p, []byte("new\n")); err != nil {
+		t.Fatalf("writeFileAtomic as ./build/tdns-cli: %v", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "new\n" {
+		t.Errorf("%s holds %q", p, b)
+	}
+}
+
+// $0 with a space in its path is quoted where a command line is printed
+// for the operator to run, so that it runs as pasted; the prose that names
+// the tool keeps it as it is.
+func TestAdviceQuotesToolName(t *testing.T) {
+	asToolRun(t)
+	withToolName(t, "/tmp/tdns tools/foobar")
+	const q = "'/tmp/tdns tools/foobar'"
+	if got := cliFor(DefaultCliConfigFile); got != q {
+		t.Errorf("cliFor(default) = %q, want %s", got, q)
+	}
+	if got := cliFor("/tmp/lab.yaml"); got != q+" --config /tmp/lab.yaml" {
+		t.Errorf("cliFor(/tmp/lab.yaml) = %q", got)
+	}
+	if got := configUpdateIntro(); !strings.Contains(got, "\n  "+q+" config update ") {
+		t.Errorf("config update's examples:\n%s", got)
+	}
+	if h := newCliConfigHeader(); !strings.Contains(h, "`"+q+" config add ") || !strings.HasPrefix(h, "# /tmp/tdns tools/foobar configuration.") {
+		t.Errorf("header:\n%s", h)
+	}
+	out := captureStdout(t, func() { printMweNextSteps("auth", "auth", "/etc/tdns/tdns-auth.yaml") })
+	if !strings.Contains(out, "\n   "+q+" config add /etc/tdns/tdns-auth.yaml\n") {
+		t.Errorf("mwe next steps:\n%s", out)
 	}
 }

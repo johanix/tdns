@@ -152,32 +152,52 @@ func obsoleteNote(name string, obsolete map[string][]string) string {
 // list --check does: the details behind that verdict, with the command
 // that fixes a failure, its notes, and the warnings daemon start and
 // restart would give. It says whether the entry fails, or the error that
-// there is no such entry.
+// there is no such entry. Several entries with the name are a failure,
+// said first, as config list shows each of them: the details of each
+// follow, in order.
 func CheckCliEntry(w io.Writer, root *cobra.Command, cfg string, entries []ApiDetails, name string, cc CliClientConf, timeout time.Duration) (bool, error) {
-	i := slices.IndexFunc(entries, func(e ApiDetails) bool { return e.Name == name })
-	if i < 0 {
+	var named []int
+	for i, e := range entries {
+		if e.Name == name {
+			named = append(named, i)
+		}
+	}
+	if len(named) == 0 {
 		return false, fmt.Errorf("the CLI config %s has no entry named %q.\nThis lists its entries:\n%s", cfg, name,
 			commandLines(cliFor(cfg)+" config list", 3))
 	}
-	v := entryVerdicts(root, cfg, entries)[i]
-	v = askDaemon(cfg, v, entries[i], cc, timeout)
-	if n := obsoleteNote(name, obsoleteEntryKeysIn(cfg)); n != "" {
-		v.Notes = append(v.Notes, n)
-	}
-	// What daemon start and restart would say of it: judged on the entry
-	// alone, as every other entry is another daemon's.
-	var others []string
-	if v.Verdict != verdictIgnored {
-		lv := launchWarnings(root, entries[i:i+1], commonCommandIn(cfg))
-		for _, x := range lv.warnings {
-			others = append(others, "Warning: "+x)
+	defer adviceFor(cfg)()
+	vs := entryVerdicts(root, cfg, entries)
+	var details []string
+	failed := false
+	for k, i := range named {
+		v := askDaemon(cfg, vs[i], entries[i], cc, timeout)
+		if n := obsoleteNote(name, obsoleteEntryKeysIn(cfg)); n != "" && k == 0 {
+			v.Notes = append(v.Notes, n)
 		}
-		for _, x := range lv.notes() {
-			others = append(others, "Note: "+strings.Join(wrapText(x, 66), "\n      "))
+		// What daemon start and restart would say of it: judged on the
+		// entry alone, as every other entry is another daemon's.
+		var others []string
+		if v.Verdict != verdictIgnored {
+			lv := launchWarnings(root, entries[i:i+1], commonCommandIn(cfg))
+			for _, x := range lv.warnings {
+				others = append(others, "Warning: "+x)
+			}
+			for _, x := range lv.notes() {
+				others = append(others, "Note: "+strings.Join(wrapText(x, 66), "\n      "))
+			}
 		}
+		var sb strings.Builder
+		printEntryDetails(&sb, v, others)
+		details = append(details, sb.String())
+		failed = failed || v.failed()
 	}
-	printEntryDetails(w, v, others)
-	return v.failed(), nil
+	if len(named) > 1 && failed {
+		fmt.Fprintf(w, "%s\n\n", strings.Join(wrapText(fmt.Sprintf("%s: FAILURE: %d entries have this name; the CLI uses the first and ignores the others.",
+			name, len(named)), 72), "\n"))
+	}
+	fmt.Fprint(w, strings.Join(details, "\n"))
+	return failed, nil
 }
 
 // launchVerdict is config check's verdict on whether daemon start and

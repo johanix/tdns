@@ -522,6 +522,7 @@ type addEnv struct {
 func newAddEnv(t *testing.T) *addEnv {
 	t.Helper()
 	withCleanRoleRegistry(t)
+	withRunnableRoleBinaries(t)
 	sockDir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
@@ -688,7 +689,7 @@ func TestAddTwoAuthDaemons(t *testing.T) {
 	// Not running: complete all the same, the pin read from its
 	// certificate file, and the command that enrols you once it runs.
 	want := ApiDetails{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1",
-		Pins: []string{apiCertPinOf(t, second)}, ConfigFile: second}
+		Pins: []string{apiCertPinOf(t, second)}, ConfigFile: second, Command: roleCommand("auth")}
 	if !reflect.DeepEqual(got[1], want) {
 		t.Errorf("entry = %+v\nwant    %+v", got[1], want)
 	}
@@ -1124,11 +1125,11 @@ func TestEntryVerdicts(t *testing.T) {
 	root.AddCommand(&cobra.Command{Use: "version"}, NewCliConfigCmd())
 	pin := []string{pinOf("d")}
 	entries := []ApiDetails{
-		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: pin},
-		{Name: "tdns-reporter", BaseURL: "https://127.0.0.1:8991/api/v1", Pins: pin},
+		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: pin, ConfigFile: tdns.DefaultAuthCfgFile},
+		{Name: "tdns-reporter", BaseURL: "https://127.0.0.1:8991/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-reporter.yaml"},
 		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-auth2.yaml"},
-		{Name: "config", Role: "auth", BaseURL: "https://127.0.0.1:8992/api/v1", Pins: pin},
-		{Name: "odd", Role: "combiner", BaseURL: "https://127.0.0.1:8993/api/v1", Pins: pin},
+		{Name: "config", Role: "auth", BaseURL: "https://127.0.0.1:8992/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-config.yaml"},
+		{Name: "odd", Role: "combiner", BaseURL: "https://127.0.0.1:8993/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-odd.yaml"},
 		{Name: "tdns-kdc", BaseURL: "https://127.0.0.1:8994/api/v1"},
 	}
 	// Wire first, as the binary does, so the root already carries the instance
@@ -1146,13 +1147,13 @@ func TestEntryVerdicts(t *testing.T) {
 	for _, v := range vs {
 		byName[v.Name] = v
 	}
-	if v := byName["auth"]; v.Command != "auth" || v.Verdict != verdictOK || v.DaemonConfig != tdns.DefaultAuthCfgFile || !v.DefaultConfig {
+	if v := byName["auth"]; v.Command != "auth" || v.Verdict != verdictOK || v.DaemonConfig != tdns.DefaultAuthCfgFile {
 		t.Errorf("canonical: %+v", v)
 	}
 	if v := byName["tdns-reporter"]; v.Command != "" || v.Kind != "other" || v.Verdict != verdictOK || len(v.Notes) != 1 || !strings.Contains(v.Notes[0], "no command tree") {
 		t.Errorf("no-tree: %+v", v)
 	}
-	if v := byName["auth2"]; v.Command != "auth2" || v.Verdict != verdictOK || v.Kind != "instance of auth" || v.DaemonConfig != "/etc/tdns/tdns-auth2.yaml" || v.DefaultConfig {
+	if v := byName["auth2"]; v.Command != "auth2" || v.Verdict != verdictOK || v.Kind != "instance of auth" || v.DaemonConfig != "/etc/tdns/tdns-auth2.yaml" {
 		t.Errorf("instance: %+v", v)
 	}
 	if v := byName["config"]; v.Command != "" || !v.failed() || !strings.Contains(v.Why, "existing") {
@@ -1161,11 +1162,10 @@ func TestEntryVerdicts(t *testing.T) {
 	if v := byName["odd"]; !v.failed() || !strings.Contains(v.Why, "no command tree") {
 		t.Errorf("unknown role: %+v", v)
 	}
-	// An entry with no pin fails, with the fix that names its daemon
-	// config, tdns- once (it was tdns-tdns-kdc.yaml).
-	if v := byName["tdns-kdc"]; !v.failed() || !strings.Contains(v.Why, "no pin") ||
-		!strings.HasSuffix(v.Fix, "config update tdns-kdc --cert --daemon-config /etc/tdns/tdns-kdc.yaml") {
-		t.Errorf("no pin: %+v", v)
+	// An entry with no config-file: is incomplete, whatever else it
+	// lacks: removed and added again, no daemon config guessed for it.
+	if v := byName["tdns-kdc"]; !v.failed() || v.Why != errIncomplete.Error() || v.Fix != ToolName+" config add "+daemonConfigPlaceholder {
+		t.Errorf("no config-file: %+v", v)
 	}
 	// What the list says is what the wiring did.
 	for _, v := range vs {
@@ -1204,6 +1204,10 @@ func TestAskDaemonsPingsEachAPI(t *testing.T) {
 		{Name: "nopins", BaseURL: srv.URL + "/api/v1"},
 		{Name: "plain", BaseURL: "http://127.0.0.1:1/api/v1"},
 		{Name: "auth", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pin}},
+	}
+	for i := range entries {
+		// Complete entries, whose daemon configs are not on this host.
+		entries[i].ConfigFile = "/nonexistent/tdns-" + entries[i].Name + ".yaml"
 	}
 	root := toolTree()
 	vs := entryVerdicts(root, "", entries)

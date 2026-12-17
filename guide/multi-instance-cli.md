@@ -247,9 +247,9 @@ keeps that name.
 Every edit drops the entry's lines of the API key era (`apikey:`,
 `authmethod:`, `tlsauth:`, `rootca:`). `--cert` and `--repin` run as root on
 the daemon's host, with the daemon running: they ask it over its local admin
-socket. The daemon is the entry's `config-file:`; an older entry without one
-needs `--daemon-config <file>`, and the line is written. The daemon is never
-guessed from the entry's address. If anything before the write fails, the
+socket. The daemon is the entry's `config-file:`. An entry without one is
+incomplete, and refused as such, unless `--daemon-config <file>` names its
+daemon (the line is then written). The daemon is never guessed. If anything before the write fails, the
 entry is left as it was. Every other line of the file, comments included,
 stays as it is, and the file is checked to load with only that entry changed
 before it is written. `--dry-run` asks the daemon what it serves and shows
@@ -293,17 +293,20 @@ two use one check, so they always agree:
 
 ```console
 $ tdns-cli config check --name tdns-kdc
-tdns-kdc: FAILURE: no pin of its daemon's certificate, so the daemon
-cannot be verified; it was not asked.
+tdns-kdc: FAILURE: the entry is incomplete: it has no config-file:; it
+was not asked.
 
 API:            https://127.0.0.1:8990/api/v1
-Daemon config:  none named (no config-file:, and no role's default)
+Daemon config:  none
 Pins:           0
 
-As root on the daemon's host:
-   tdns-cli config update tdns-kdc --cert \
-      --daemon-config /etc/tdns/tdns-kdc.yaml
+Remove it from the CLI config, then add it again on the daemon's host:
+   tdns-cli config add <daemon-config.yaml>
 ```
+
+`config add` always writes `config-file:`, so an entry without one is
+incomplete, whatever else it has: it fails, and no daemon config is
+guessed for it.
 
 A daemon that does not answer gets `connection refused` and, for an
 entry a command tree reaches, the `daemon start` that starts it; one
@@ -330,9 +333,9 @@ tdns-kdc  other             FAILURE, for details:
 The verdict on the whole config comes first, then one line per entry: its
 name (the command word that reaches it, when one does), what kind of entry
 it is, and its verdict. Under an entry that can be used are the API it
-talks to (its address, or the local socket) and its daemon config (the
-role's default for a role's entry with no `config-file:`). Under one that
-cannot is the `config check --name` that says why, and how to fix it. An
+talks to (its address, or the local socket) and its daemon config. Under
+one that cannot is the `config check --name` that says why, and how to
+fix it. An
 entry of a role the tool does not drive is `ignored`, likewise. Without
 `--check` the verdicts are `config check`'s, from the config alone;
 `--check` asks every daemon as well, and exits non-zero if any entry fails.

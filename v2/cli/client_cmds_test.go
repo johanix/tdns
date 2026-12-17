@@ -125,7 +125,7 @@ func TestNewApiClientForVerification(t *testing.T) {
 	}{
 		{name: "https with no pins", e: ApiDetails{Name: "a", BaseURL: "https://127.0.0.1:1/api/v1"}, cc: cc, wantErr: "no pin of the daemon's certificate"},
 		{name: "the refusal says how to pin", e: ApiDetails{Name: "a", BaseURL: "https://127.0.0.1:1/api/v1", ConfigFile: "/etc/tdns/tdns-imr.yaml"}, cc: cc, wantErr: "fix: " + ToolName + " config update a --cert"},
-		{name: "no config-file: the likely daemon config", e: ApiDetails{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:1/api/v1"}, cc: cc, wantErr: "fix: " + ToolName + " config update auth2 --cert --daemon-config /etc/tdns/tdns-auth2.yaml"},
+		{name: "no config-file: incomplete, no fix", e: ApiDetails{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:1/api/v1"}, cc: cc, wantErr: "verified, and the entry is incomplete: it has no config-file:"},
 		{name: "pinned", e: ApiDetails{Name: "a", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pinOf("d")}}, cc: cc},
 		{name: "plain http", e: ApiDetails{Name: "a", BaseURL: "http://127.0.0.1:1/api/v1", ConfigFile: "/etc/tdns/tdns-auth.yaml"}, cc: cc, wantErr: "TLS only; fix: " + ToolName + " config update a --cert"},
 		{name: "neither https nor unix", e: ApiDetails{Name: "a", BaseURL: "ftp://127.0.0.1:1/"}, cc: cc, wantErr: "neither https:// nor unix://"},
@@ -358,8 +358,8 @@ func TestPinRefusal(t *testing.T) {
 	if !strings.Contains(err.Error(), "not connecting to auth: its entry has no pin; fix: "+ToolName+" config update") {
 		t.Errorf("one-line form: %v", err)
 	}
-	if r := pinRefusal(ApiDetails{Name: "old"}, "x"); r.fix != ToolName+" config update old --cert --daemon-config /etc/tdns/tdns-old.yaml" {
-		t.Errorf("no config-file: fix = %q", r.fix)
+	if r := pinRefusal(ApiDetails{Name: "old"}, "x"); r.fix != "" || !strings.Contains(r.Error(), errIncomplete.Error()) {
+		t.Errorf("no config-file: %+v, want it incomplete, no fix", r)
 	}
 	// Read from another CLI config, the fix names it.
 	defer func(was *CliConf) { apiConfig = was }(apiConfig)
@@ -382,8 +382,12 @@ func TestInitApiClientsRefusalNamesTheCliConfig(t *testing.T) {
 		tdns.Globals.ApiClients, tdns.Globals.Api, apiConfig = clients, api, was
 	})
 	apiConfig = &CliConf{File: "/x/old.yaml"}
+	// Over TCP now, not on first use over the socket.
+	savedTCP := ForceTCP
+	t.Cleanup(func() { ForceTCP = savedTCP })
+	ForceTCP = true
 	conf := &CliConf{File: "/x/my cli.yaml", ApiServers: []ApiDetails{
-		{Name: "auth", BaseURL: "https://127.0.0.1:1/api/v1"},
+		{Name: "auth", BaseURL: "https://127.0.0.1:1/api/v1", ConfigFile: "/nonexistent/tdns-auth.yaml"},
 	}}
 	if err := InitApiClients(conf); err != nil {
 		t.Fatal(err)
@@ -865,8 +869,8 @@ func TestSocketErrnoNotASocket(t *testing.T) {
 }
 
 // A plain-http entry is refused with the command that switches it to https
-// with pins, config update --cert (config add writes new entries only), with
-// --daemon-config when the entry has no config-file:.
+// with pins, config update --cert (config add writes new entries only). One
+// with no config-file: is incomplete: no fix.
 func TestPlainHttpRefusalNamesConfigUpdate(t *testing.T) {
 	asToolRun(t)
 	e := ApiDetails{Name: "remote", BaseURL: "http://192.0.2.1:8989/api/v1", ConfigFile: "/etc/tdns/tdns-auth.yaml"}
@@ -875,7 +879,7 @@ func TestPlainHttpRefusalNamesConfigUpdate(t *testing.T) {
 		t.Errorf("refusal %+v (%v)", r, err)
 	}
 	e.ConfigFile = ""
-	if _, _, err := buildApiClient(e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != ToolName+" config update remote --cert --daemon-config /etc/tdns/tdns-remote.yaml" {
+	if _, _, err := buildApiClient(e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != "" || !strings.Contains(r.why, errIncomplete.Error()) {
 		t.Errorf("no config-file: refusal %+v (%v)", r, err)
 	}
 }
