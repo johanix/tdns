@@ -358,7 +358,11 @@ suite_simple() {
 	judge R5 "read-write certificate: a body of 64 MiB + 1 gets 413; 1 KiB does not" $? "$o" "$o2"
 
 	# ---- a non-root operator on the daemon host (B18) ------------------------------------------------
-	o=$(out B18-init); ncli_user home/s-op client init > "$o" 2>&1
+	# client init names the pair: since #1362 the default name is operator
+	# for every operator, and root's config add (C1b) has enrolled
+	# operator already, so the printed client add would be refused as a
+	# taken name. A second operator on one daemon names itself.
+	o=$(out B18-init); ncli_user home/s-op client init --name op-user > "$o" 2>&1
 	upin=$(sed -n 's/^Pin: *//p' "$o" | head -1)
 	uname=$(sed -n 's/.*client add \([^ ]*\) --pin .*/\1/p' "$o" | head -1)
 	ls -l "$USERHOME/.config/tdns/certs/" >> "$o" 2>&1
