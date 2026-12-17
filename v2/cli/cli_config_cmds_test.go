@@ -1349,7 +1349,7 @@ func TestPrintedAdviceKeepsTheCliConfig(t *testing.T) {
 		t.Errorf("missing %q in:\n%s", want, sb.String())
 	}
 	sb.Reset()
-	printEntryList(&sb, cfg, nil)
+	printEntryList(&sb, cfg, nil, true)
 	if want := ToolName + " --config '/tmp/lab config.yaml' config add <daemon-config.yaml>"; !strings.Contains(unwrapCommands(sb.String()), want) {
 		t.Errorf("missing %q in:\n%s", want, sb.String())
 	}

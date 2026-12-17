@@ -1645,7 +1645,7 @@ func newConfigListCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "list",
 		Short: "List the daemons and instances in the CLI config",
-		Long: strings.Join(wrapText("Lists every apiservers: entry of the CLI config, verdict first: its name, what kind of entry it is, and whether "+ToolName+" can use it. One it can use shows its API (its address, or the local socket) and its daemon config. One it cannot shows the command that says why, and how to fix it: config check --name <entry>.", 72), "\n") + `
+		Long: strings.Join(wrapText("Lists every apiservers: entry of the CLI config, verdict first: its name, what kind of entry it is, and whether "+ToolName+" can use it. One line per entry; config check --name <entry> says why one is not ok, and how to fix it. With --verbose (-v) a second line under each entry shows its API (its address, or the local socket) and its daemon config, or for one that is not ok, the config check --name for it.", 72), "\n") + `
 
 With --check each entry's daemon is asked as well, and the exit status is
 non-zero if any entry fails.`,
@@ -1663,7 +1663,7 @@ non-zero if any entry fails.`,
 			if check {
 				askDaemons(cfg, vs, entries, ReadCliClientConf(cfg), timeout)
 			}
-			printEntryList(os.Stdout, cfg, vs)
+			printEntryList(os.Stdout, cfg, vs, tdns.Globals.Verbose)
 			for _, w := range duplicatePins(cfg, entries) {
 				fmt.Printf("\nWarning: %s\n", w)
 			}

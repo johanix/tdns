@@ -352,7 +352,7 @@ func TestScannerEntryInConfigListAndCheck(t *testing.T) {
 		t.Errorf("config list verdicts %+v", vs)
 	}
 	var sb strings.Builder
-	printEntryList(&sb, DefaultCliConfigFile, vs)
+	printEntryList(&sb, DefaultCliConfigFile, vs, true)
 	t.Logf("config list:\n%s", sb.String())
 
 	sb.Reset()

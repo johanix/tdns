@@ -74,7 +74,7 @@ func TestConfigListLayout(t *testing.T) {
 	}
 	vs := entryVerdicts(toolTree(), cfg, entries)
 	var sb strings.Builder
-	printEntryList(&sb, cfg, vs)
+	printEntryList(&sb, cfg, vs, true)
 	out := sb.String()
 	want := "CLI config " + cfg + ": 3 entries, 1 failure.\n\n" +
 		"NAME           KIND   VERDICT\n" +
@@ -82,12 +82,37 @@ func TestConfigListLayout(t *testing.T) {
 		"   local socket  /etc/tdns/tdns-imr.yaml\n" +
 		"up             other  ok\n" +
 		"   " + url + "  /nonexistent/tdns-up.yaml\n" +
-		"tdns-reporter  other  FAILURE, for details:\n" +
+		"tdns-reporter  other  fail, for details:\n" +
 		"   " + ToolName + " config check --name tdns-reporter\n"
 	if out != want {
 		t.Errorf("config list:\n%s\nwant:\n%s", out, want)
 	}
 	within72(t, "config list", strings.ReplaceAll(out, cfg, "/etc/tdns/tdns-cli.yaml"))
+
+	// Without --verbose: one line per entry, so the columns line up, and
+	// the config check --name for an entry that is not ok once, at the
+	// end (Johan, 2026-12-17).
+	sb.Reset()
+	printEntryList(&sb, cfg, vs, false)
+	out = sb.String()
+	want = "CLI config " + cfg + ": 3 entries, 1 failure.\n\n" +
+		"NAME           KIND   VERDICT\n" +
+		"imr            imr    ok\n" +
+		"up             other  ok\n" +
+		"tdns-reporter  other  fail\n" +
+		"\nWhy an entry is not ok, and how to fix it:\n" +
+		"   " + cliFor(cfg) + " config check --name <entry>\n"
+	if out != want {
+		t.Errorf("config list without --verbose:\n%s\nwant:\n%s", out, want)
+	}
+	within72(t, "config list without --verbose", strings.ReplaceAll(out, cfg, "/etc/tdns/tdns-cli.yaml"))
+
+	// All ok: no closing line.
+	sb.Reset()
+	printEntryList(&sb, cfg, vs[:2], false)
+	if out := sb.String(); strings.Contains(out, "config check --name") || !strings.HasSuffix(out, "up    other  ok\n") {
+		t.Errorf("config list, all ok, without --verbose:\n%s", out)
+	}
 
 	// With --check: the daemons are asked, and one that does not answer
 	// fails too.
@@ -95,9 +120,9 @@ func TestConfigListLayout(t *testing.T) {
 	vs = entryVerdicts(toolTree(), cfg, entries)
 	askDaemons(cfg, vs, entries, testClientPair(t), 5*time.Second)
 	sb.Reset()
-	printEntryList(&sb, cfg, vs)
+	printEntryList(&sb, cfg, vs, true)
 	if out := sb.String(); !strings.Contains(out, "up             other  ok\n") ||
-		!strings.Contains(out, "down           other  FAILURE, for details:\n   "+ToolName+" config check --name down\n") {
+		!strings.Contains(out, "down           other  fail, for details:\n   "+ToolName+" config check --name down\n") {
 		t.Errorf("config list --check:\n%s", out)
 	}
 }
@@ -221,8 +246,8 @@ func TestConfigCheckIncompleteEntry(t *testing.T) {
 	} {
 		entries := []ApiDetails{e}
 		var sb strings.Builder
-		printEntryList(&sb, cfg, entryVerdicts(toolTree(), cfg, entries))
-		if out := sb.String(); !strings.Contains(out, "  FAILURE, for details:\n   "+ToolName+" config check --name "+e.Name+"\n") {
+		printEntryList(&sb, cfg, entryVerdicts(toolTree(), cfg, entries), true)
+		if out := sb.String(); !strings.Contains(out, "  fail, for details:\n   "+ToolName+" config check --name "+e.Name+"\n") {
 			t.Errorf("%+v: config list:\n%s", e, out)
 		}
 		sb.Reset()

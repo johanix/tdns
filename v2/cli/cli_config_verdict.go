@@ -373,22 +373,37 @@ func checkNameCmd(cfg, name string) string {
 	return cliFor(cfg) + " config check --name " + shellQuote(name)
 }
 
+// listVerdict is v's verdict as config list's column shows it: "fail"
+// for a failure, in the style of "ok" (Johan, 2026-12-17); config check
+// --name says FAILURE.
+func listVerdict(v entryVerdict) string {
+	if v.failed() {
+		return "fail"
+	}
+	return v.Verdict
+}
+
 // printEntryList is config list's output: the verdict on the CLI config
-// cfg first, then one line per entry, its verdict last; under it, for one
-// that can be used, its API and daemon config, and for one that cannot,
-// the config check --name that says why and how to fix it. At most 72
-// columns, but for long paths.
-func printEntryList(w io.Writer, cfg string, vs []entryVerdict) {
+// cfg first, then one line per entry, its verdict last. verbose adds a
+// line under each entry: for one that can be used, its API and daemon
+// config, and for one that cannot, the config check --name that says why
+// and how to fix it. Without verbose, a list with an entry that is not ok
+// ends with that command, for any entry. At most 72 columns, but for long
+// paths.
+func printEntryList(w io.Writer, cfg string, vs []entryVerdict, verbose bool) {
 	if len(vs) == 0 {
 		fmt.Fprintf(w, "CLI config %s: no apiservers entries. Add one with:\n%s\n", cfg,
 			commandLines(ConfigAddHint(cfg)+" <daemon-config.yaml>", 3))
 		return
 	}
-	n := 0
+	n, notOK := 0, 0
 	nameW, kindW := len("NAME"), len("KIND")
 	for _, v := range vs {
 		if v.failed() {
 			n++
+		}
+		if v.Verdict != verdictOK {
+			notOK++
 		}
 		nameW, kindW = max(nameW, len(v.Name)), max(kindW, len(v.Kind))
 	}
@@ -400,7 +415,11 @@ func printEntryList(w io.Writer, cfg string, vs []entryVerdict) {
 	}
 	fmt.Fprintf(w, "\n%-*s  %-*s  %s\n", nameW, "NAME", kindW, "KIND", "VERDICT")
 	for _, v := range vs {
-		verdict := v.Verdict
+		verdict := listVerdict(v)
+		if !verbose {
+			fmt.Fprintf(w, "%-*s  %-*s  %s\n", nameW, v.Name, kindW, v.Kind, verdict)
+			continue
+		}
 		if v.Verdict != verdictOK {
 			verdict += ", for details:"
 		}
@@ -423,6 +442,10 @@ func printEntryList(w io.Writer, cfg string, vs []entryVerdict) {
 			where += "\n   " + daemonCfg
 		}
 		fmt.Fprintln(w, where)
+	}
+	if !verbose && notOK > 0 {
+		fmt.Fprintf(w, "\nWhy an entry is not ok, and how to fix it:\n%s\n",
+			commandLines(cliFor(cfg)+" config check --name <entry>", 3))
 	}
 }
 

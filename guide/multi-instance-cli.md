@@ -359,24 +359,35 @@ CLI config /etc/tdns/tdns-cli.yaml: 4 entries, 1 failure.
 
 NAME      KIND              VERDICT
 auth      auth              ok
-   https://127.0.0.1:8989/api/v1  /etc/tdns/tdns-auth.yaml
 auth2     instance of auth  ok
-   https://127.0.0.1:8990/api/v1  /etc/tdns/tdns-auth2.yaml
 imr       imr               ok
-   local socket  /etc/tdns/tdns-imr.yaml
-tdns-kdc  other             FAILURE, for details:
-   tdns-cli config check --name tdns-kdc
+tdns-kdc  other             fail
+
+Why an entry is not ok, and how to fix it:
+   tdns-cli config check --name <entry>
 ```
 
 The verdict on the whole config comes first, then one line per entry: its
 name (the command word that reaches it, when one does), what kind of entry
-it is, and its verdict. Under an entry that can be used are the API it
-talks to (its address, or the local socket) and its daemon config. Under
-one that cannot is the `config check --name` that says why, and how to
-fix it. An
-entry of a role the tool does not drive is `ignored`, likewise. Without
-`--check` the verdicts are `config check`'s, from the config alone;
-`--check` asks every daemon as well, and exits non-zero if any entry fails.
+it is, and its verdict. An entry of a role the tool does not drive is
+`ignored`. When an entry is not ok, the list ends with the
+`config check --name` that says why, and how to fix it. Without `--check`
+the verdicts are `config check`'s, from the config alone; `--check` asks
+every daemon as well, and exits non-zero if any entry fails.
+
+With `--verbose` (`-v`), a second line under each entry shows the API it
+talks to (its address, or the local socket) and its daemon config, or for
+an entry that is not ok, its own `config check --name`:
+
+```console
+$ tdns-cli config list -v
+...
+auth      auth              ok
+   https://127.0.0.1:8989/api/v1  /etc/tdns/tdns-auth.yaml
+...
+tdns-kdc  other             fail, for details:
+   tdns-cli config check --name tdns-kdc
+```
 
 (This is the CLI's own config. `tdns-cli auth config check` is the other
 `config`: it checks a *daemon's* config.)
@@ -804,8 +815,8 @@ refuse it by name: `daemon start` and `restart`, the `client` commands, and
 those that read the daemon's config (`auth config check` without a file).
 `daemon stop` goes to the daemon, which refuses it: stop needs admin, which
 only its local admin socket has, so no network client can stop it.
-`config list` shows it as `remote auth`, with its address and `remote` where a local
-entry shows its daemon config; `config check --name` pings it with its own
+`config list` shows it as a remote instance of its role; with `-v`, its
+address, and `remote` where a local entry shows its daemon config; `config check --name` pings it with its own
 pair. `config update` only renames it (`--rename`); its pins come from
 `config remote create` on the daemon's host.
 

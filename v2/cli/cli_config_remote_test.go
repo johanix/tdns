@@ -604,7 +604,7 @@ func TestRemoteEntryVerdicts(t *testing.T) {
 
 	b.Reset()
 	vs := entryVerdicts(root, cfg, entries)
-	printEntryList(&b, cfg, vs)
+	printEntryList(&b, cfg, vs, true)
 	if !strings.Contains(b.String(), "   "+d.url+"  remote\n") {
 		t.Errorf("config list: no remote row for auth:\n%s", b.String())
 	}
