@@ -755,7 +755,7 @@ func checkApiServer(cfg *tdns.Config, cfgPath string, rep *ccReport) {
 	} else if cfg.ApiServer.CertFile == "" || cfg.ApiServer.KeyFile == "" {
 		cert, _ := tdns.ApiCertPaths(cfgPath)
 		rep.fail(g, "cert", "apiserver.certfile and keyfile go together: set both, or neither for the default pair",
-			fmt.Sprintf("remove both lines, and the daemon writes a self-signed pair at %s (and .key) when it first starts; or set both, to a certificate and its key", cert))
+			fmt.Sprintf("remove both lines, and the daemon writes a self-signed pair at %s (and .key) when it first starts, if neither file is there (remove a lone one first); or set both, to a certificate and its key", cert))
 	} else {
 		checkFileExists(rep, g, "certfile", cfg.ApiServer.CertFile)
 		checkFileExists(rep, g, "keyfile", cfg.ApiServer.KeyFile)
