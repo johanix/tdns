@@ -536,13 +536,18 @@ func incompleteAdvice(cfg string, e ApiDetails) (how, fix string) {
 // design of 2026-12-16), or nil. A remote entry (remote: true) is
 // complete with role:, an https baseurl: outside loopback, pins: and a
 // client: pair whose files are there, and with no config-file: and no
-// command:. A local one has a config-file: and no client:. What else a
-// local entry lacks (a pin, an address) has its own verdict and fix.
+// command:. A local one has a config-file:, a command: and no client:.
+// The command: is explicit: no default path stands in for a missing one
+// (Johan, 2026-12-17: "Stuff should be explicit"), and config add always
+// writes one. What else a local entry lacks (a pin, an address) has its
+// own verdict and fix.
 func entryIncomplete(e ApiDetails) error {
 	if !e.Remote {
 		switch {
 		case e.ConfigFile == "":
 			return errIncomplete
+		case e.Command == "":
+			return incompleteEntry{why: "it has no command:"}
 		case e.Client != (CliClientConf{}):
 			return incompleteEntry{why: "it is a local entry, and has a client: block, which only a remote entry has"}
 		}

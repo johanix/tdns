@@ -203,14 +203,17 @@ func TestCheckCliConfig(t *testing.T) {
      apikey: k
      authmethod: X-API-Key
      config-file: /etc/tdns/tdns-auth.yaml
+     command: `+testDaemonCommand+`
    - name: imr
      baseurl: https://127.0.0.1:8080/api/v1
      pins: [ "`+pinOf("i")+`" ]
      rootca: insecure
      config-file: /etc/tdns/tdns-imr.yaml
+     command: `+testDaemonCommand+`
    - name: agent
      baseurl: http://127.0.0.1:8987/api/v1
      config-file: /etc/tdns/tdns-agent.yaml
+     command: `+testDaemonCommand+`
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -335,19 +338,6 @@ func TestRetriesKeepDryRun(t *testing.T) {
 	}
 }
 
-// A role's own entry without config-file: (as config update --rename
-// writes it, with role:) starts on the role's default config; an instance
-// without one is refused.
-func TestRoleEntryStartsWithoutConfigFile(t *testing.T) {
-	cmd := &cobra.Command{Use: "start"}
-	if _, err := daemonStartFlags(cmd, &ApiDetails{Name: "auth", Role: "auth"}); err != nil {
-		t.Errorf("auth refused: %v", err)
-	}
-	if _, err := daemonStartFlags(cmd, &ApiDetails{Name: "auth2", Role: "auth"}); err == nil {
-		t.Error("auth2 without config-file: was not refused")
-	}
-}
-
 // --rename refuses a command word, as wiring would, but takes the role's
 // own name.
 func TestRenameRefusesACommandWord(t *testing.T) {
@@ -383,7 +373,7 @@ func TestRenamedToFollowsAnExplicitRole(t *testing.T) {
 func TestCheckCliConfigRefusesOtherSchemes(t *testing.T) {
 	asToolRun(t)
 	cfg := filepath.Join(t.TempDir(), "tdns-cli.yaml")
-	if err := os.WriteFile(cfg, []byte("apiservers:\n   - name: auth\n     role: auth\n     baseurl: ftp://localhost/api/v1\n     config-file: /etc/tdns/tdns-auth.yaml\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfg, []byte("apiservers:\n   - name: auth\n     role: auth\n     baseurl: ftp://localhost/api/v1\n     config-file: /etc/tdns/tdns-auth.yaml\n     command: "+testDaemonCommand+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := ReadApiServers(cfg)

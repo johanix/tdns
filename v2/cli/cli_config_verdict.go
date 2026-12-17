@@ -148,6 +148,10 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 	case e.Remote:
 		// Complete under the remote rule (entryIncomplete): its address
 		// and pins are checked there, and nothing here is its daemon's.
+	case commandProblem(e) != "":
+		// A command: daemon start could not run: start and restart
+		// refuse it before anything is stopped (daemonBinaryProblem).
+		fail(commandProblem(e), "", "")
 	case strings.HasPrefix(lower, "http://"):
 		fail("plain http, and the management API is TLS only", asRoot, fix)
 	case lower != "" && !https && !isUnixURL(e.BaseURL):
@@ -160,6 +164,24 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 		v.Notes = append(v.Notes, fmt.Sprintf("%s has no role: and no command tree in this CLI reaches it", e.Name))
 	}
 	return v
+}
+
+// commandProblem is why the command: of e, a complete local entry, cannot
+// start its daemon, as start and restart check it: it cannot be split, it
+// names no program (blanks), or its program is not an executable file. ""
+// when it can.
+func commandProblem(e ApiDetails) string {
+	bin, _, err := daemonCommandLine(e.Command, nil)
+	if err != nil {
+		return err.Error()
+	}
+	if bin == "" {
+		return "its command: names no program"
+	}
+	if p := binaryProblem(bin); p != "" {
+		return "its command: " + bin + " " + p
+	}
+	return ""
 }
 
 // askDaemon is v, the verdict on e without asking, once its daemon is asked

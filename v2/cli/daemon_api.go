@@ -17,8 +17,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/spf13/viper"
-
 	tdns "github.com/johanix/tdns/v2"
 )
 
@@ -43,6 +41,10 @@ type DaemonApi struct {
 	// CertFile is apiserver.certfile, the certificate the TCP API serves,
 	// verbatim, or "".
 	CertFile string
+	// ServiceBinary is service.binary, the program that runs the daemon,
+	// verbatim, or "": config add writes it as the entry's command:
+	// (entryCommand, Johan 2026-12-17).
+	ServiceBinary string
 	// Warnings are things worth telling the operator that did not stop the
 	// read.
 	Warnings []string
@@ -51,8 +53,8 @@ type DaemonApi struct {
 // ReadDaemonApi reads the apiserver: block, and works out which kind of daemon
 // the config belongs to, from a daemon config file.
 //
-// It reads the file with the daemon's own loader (tdns.LoadRawConfigMap), so
-// an apiserver: block that lives in an included file is found, however deep
+// It reads the file typed, with the daemon's own loader and decoder
+// (tdns.ReadDaemonConfigView, no viper), so an apiserver: block that lives in an included file is found, however deep
 // the include: chain that brings it in. If the includes cannot be processed
 // the main file alone is used and a warning says so: the daemon would refuse
 // to start with that include, but that is the daemon's complaint to make, and
@@ -83,23 +85,25 @@ func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 
 	// The main file alone first, so a main file that does not parse is
 	// reported as itself and not as an include problem.
-	v, err := readDaemonViper(abs)
+	v, err := tdns.ReadDaemonConfigView(abs, true)
 	if err != nil {
 		return nil, err
 	}
-	if full, err := readDaemonConfig(abs); err != nil {
+	if full, err := tdns.ReadDaemonConfigView(abs, false); err != nil {
 		out.Warnings = append(out.Warnings, fmt.Sprintf(
 			"include: processing failed (%v); read the apiserver: block from the main file only", err))
 	} else {
 		v = full
 	}
 
-	out.Addresses = v.GetStringSlice("apiserver.addresses")
-	// The socket the daemon serves: apiserver.socket, or by default one named
-	// after its config file (tdns.ApiSocketPath, which the daemon uses too).
-	out.Socket = tdns.ApiSocketPath(v.GetString("apiserver.socket"), abs)
-	out.AccessFile = tdns.ApiAccessFilePath(v.GetString("apiserver.access-file"), abs)
-	out.CertFile = v.GetString("apiserver.certfile")
+	out.Addresses = v.ApiServer.Addresses
+	// The socket the daemon serves: apiserver.socket, or by default one
+	// named after its config file, and its access file: as the daemon
+	// works them out (ReadDaemonConfigView).
+	out.Socket = v.ApiServer.Socket
+	out.AccessFile = v.ApiServer.AccessFile
+	out.CertFile = v.ApiServer.CertFile
+	out.ServiceBinary = v.Service.Binary
 	if out.Socket != "" {
 		// The daemon serves no socket on a path it refuses, so there is
 		// nothing there to address.
@@ -117,8 +121,7 @@ func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 		out.Role = roleOverride
 		return out, nil
 	}
-	role, warn, err := detectDaemonRole(
-		v.GetString("service.name"), v.IsSet("service"), v.IsSet("imrengine"), abs)
+	role, warn, err := detectDaemonRole(v.Service.Name, v.HasImrEngine, abs)
 	if err != nil {
 		return fail(err)
 	}
@@ -156,13 +159,15 @@ func apiCertPin(info *DaemonApi) (string, error) {
 	return pin, nil
 }
 
-func readDaemonViper(abs string) (*viper.Viper, error) {
-	v := viper.New()
-	v.SetConfigFile(abs)
-	if err := v.ReadInConfig(); err != nil {
-		return nil, fmt.Errorf("reading %s: %w", abs, err)
+// readDaemonView is the daemon config abs as tdns-cli reads it
+// (tdns.ReadDaemonConfigView): with its include: files, or, when those
+// cannot be read, the main file alone, where the apiserver: block very
+// rarely is not. err is the main file's.
+func readDaemonView(abs string) (*tdns.DaemonConfigView, error) {
+	if v, err := tdns.ReadDaemonConfigView(abs, false); err == nil {
+		return v, nil
 	}
-	return v, nil
+	return tdns.ReadDaemonConfigView(abs, true)
 }
 
 // daemonSocket is the local admin socket the daemon on config file cfg
@@ -176,17 +181,15 @@ func daemonSocket(cfg string) (sock string, listen []string) {
 	if err != nil {
 		return "", nil
 	}
-	v, err := readDaemonConfig(abs)
+	v, err := readDaemonView(abs)
 	if err != nil {
-		if v, err = readDaemonViper(abs); err != nil {
-			return "", nil
-		}
+		return "", nil
 	}
-	sock = tdns.ApiSocketPath(v.GetString("apiserver.socket"), abs)
+	sock = v.ApiServer.Socket
 	if sock == "" || tdns.CheckApiSocketPath(sock) != nil {
 		return "", nil
 	}
-	return sock, v.GetStringSlice("apiserver.addresses")
+	return sock, v.ApiServer.Addresses
 }
 
 // listedAddress says whether hp, an entry's host:port, is one of the
@@ -223,22 +226,6 @@ func servesAddress(listen []string, hp string) bool {
 	return false
 }
 
-// readDaemonConfig loads a daemon config the way the daemon does: the main
-// file and its include: files, followed to any depth (MergeViperIncludes, the
-// CLI's own shim, follows one level only, and says it is not for server
-// configs). The result goes into a viper for its case-insensitive lookups.
-func readDaemonConfig(abs string) (*viper.Viper, error) {
-	m, _, err := tdns.LoadRawConfigMap(abs)
-	if err != nil {
-		return nil, err
-	}
-	v := viper.New()
-	if err := v.MergeConfigMap(m); err != nil {
-		return nil, err
-	}
-	return v, nil
-}
-
 // detectDaemonRole decides which daemon a config is for, among the roles
 // the running tool drives (toolRoles), by their daemon records' words.
 //
@@ -248,9 +235,10 @@ func readDaemonConfig(abs string) (*viper.Viper, error) {
 //  1. service.name, which every sample config sets (TDNS-AUTH, TDNS-AGENT;
 //     a tdns-mp daemon's TDNS-MPSIGNER). The digits some operators append,
 //     TDNS-AUTH2, are ignored.
-//  2. No service: block at all but an imrengine: block: that is tdns-imr,
-//     whose config has no service: section. The imr role's only while its
-//     record is tdns's (replacedImr).
+//  2. No service.name but an imrengine: block: that is tdns-imr, whose
+//     config needs no service.name. Its service: block, if it has one,
+//     holds service.binary only (config mwe writes that). The imr role's
+//     only while its record is tdns's (replacedImr).
 //  3. The file name (tdns-auth2.yaml, sec-tdns-auth.yaml), or the file
 //     being a driven role's default config, whatever it is called. Once
 //     the imr record is replaced, a config of tdns-imr's shape counts as
@@ -284,7 +272,7 @@ func readDaemonConfig(abs string) (*viper.Viper, error) {
 // --role, never a guess: a daemon filed under the wrong role gets the wrong
 // command tree pointed at it. A role the tool drives with no daemon record
 // is an error too.
-func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path string) (role, warning string, err error) {
+func detectDaemonRole(serviceName string, hasImrEngine bool, path string) (role, warning string, err error) {
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	driven := toolRoles()
 	for _, r := range driven {
@@ -325,14 +313,15 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 			path, what, s, r, d.name, ToolName, d.name, replacedWhy(d))
 	}
 	notImr := func(why string) (string, string, error) {
-		return "", "", fmt.Errorf("%s is a tdns-imr config (an imrengine: block,\nno service: block), which %s does not drive\n(%s)", path, ToolName, why)
+		return "", "", fmt.Errorf("%s is a tdns-imr config (an imrengine: block,\nno service.name), which %s does not drive\n(%s)", path, ToolName, why)
 	}
-	// The shape of a tdns-imr config (an imrengine: block and no service:
-	// block) is tdns-imr's, and decides imr only while the imr record is
-	// tdns's own. Once a downstream record replaces it, a config of that
+	// The shape of a tdns-imr config (an imrengine: block and no
+	// service.name; a service: block with service.binary alone is still
+	// tdns-imr's) is tdns-imr's, and decides imr only while the imr record
+	// is tdns's own. Once a downstream record replaces it, a config of that
 	// shape is the imr role's only when its file name says so (the
 	// replacement's words); else it is tdns-imr, refused by name.
-	imrShape, imrGone := !hasService && hasImrEngine, replacedImr()
+	imrShape, imrGone := serviceName == "" && hasImrEngine, replacedImr()
 	// The static tdns-mp words, less the mp daemons the tool drives: a
 	// tool that drives tdns-mpsigner takes TDNS-MPSIGNER, and still
 	// refuses TDNS-MP-AGENT when its agent is tdns's.
@@ -367,9 +356,7 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 		return ambiguous("service.name", serviceName, nameAll)
 	}
 	fileMp := mp(fileWords)
-	// The role service.name decides, as daemon start takes it too
-	// (roleLaunch, configRole): one decision, so the two cannot drift
-	// apart.
+	// The role service.name decides.
 	switch fromName := serviceNameRole(serviceName); {
 	case len(nameRoles) == 1 && replacedIn(nameWords) != nil:
 		return drivenAndReplaced("service.name", serviceName, nameRoles[0], *replacedIn(nameWords))
@@ -425,9 +412,7 @@ func detectDaemonRole(serviceName string, hasService, hasImrEngine bool, path st
 // tdns-mp daemon the tool does not drive, and no replaced daemon. "" when
 // the service.name does not decide (detectDaemonRole then goes on to
 // other evidence, or refuses). detectDaemonRole takes its answer, after
-// its refusals by name, and roleLaunch takes detectDaemonRole's
-// (configRole): config add and daemon start make one decision on a
-// config named for another role's program.
+// its refusals by name.
 func serviceNameRole(serviceName string) string {
 	words := daemonWords(serviceName)
 	driven := toolRoles()
@@ -442,7 +427,7 @@ func serviceNameRole(serviceName string) string {
 
 // replacedImr is tdns-imr when a downstream record for imr replaced tdns's
 // (imrReplaced), else nil: then the shape of a tdns-imr config (an
-// imrengine: block, no service: block) no longer names the imr role.
+// imrengine: block, no service.name) no longer names the imr role.
 func replacedImr() *replacedDaemon {
 	if imrReplaced == nil {
 		return nil

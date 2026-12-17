@@ -19,6 +19,12 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 )
 
+// testDaemonCommand is the command: of a complete local entry in a test
+// that is not about its command: a local entry needs one (entryIncomplete),
+// and config check fails one whose program is not an executable file
+// (commandProblem). It names a program every test host has; nothing runs it.
+const testDaemonCommand = "/bin/sh"
+
 // withCliConfig makes a CLI config of its own the default, so that the
 // printed commands carry no --config and what is read of it is the test's.
 func withCliConfig(t *testing.T, body string) string {
@@ -62,8 +68,8 @@ func TestConfigListLayout(t *testing.T) {
 	cfg := withCliConfig(t, "")
 	url, pin := pingServer(t)
 	entries := []ApiDetails{
-		{Name: "imr", Role: "imr", ConfigFile: "/etc/tdns/tdns-imr.yaml"},
-		{Name: "up", BaseURL: url, Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-up.yaml"},
+		{Name: "imr", Role: "imr", ConfigFile: "/etc/tdns/tdns-imr.yaml", Command: testDaemonCommand},
+		{Name: "up", BaseURL: url, Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-up.yaml", Command: testDaemonCommand},
 		{Name: "tdns-reporter", BaseURL: "https://127.0.0.1:8992/api/v1"},
 	}
 	vs := entryVerdicts(toolTree(), cfg, entries)
@@ -85,7 +91,7 @@ func TestConfigListLayout(t *testing.T) {
 
 	// With --check: the daemons are asked, and one that does not answer
 	// fails too.
-	entries = append(entries, ApiDetails{Name: "down", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-down.yaml"})
+	entries = append(entries, ApiDetails{Name: "down", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-down.yaml", Command: testDaemonCommand})
 	vs = entryVerdicts(toolTree(), cfg, entries)
 	askDaemons(cfg, vs, entries, testClientPair(t), 5*time.Second)
 	sb.Reset()
@@ -104,10 +110,10 @@ func TestConfigCheckName(t *testing.T) {
 	cfg := withCliConfig(t, "")
 	url, pin := pingServer(t)
 	entries := []ApiDetails{
-		{Name: "up", BaseURL: url, Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-up.yaml"},
-		{Name: "down", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-down.yaml"},
+		{Name: "up", BaseURL: url, Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-up.yaml", Command: testDaemonCommand},
+		{Name: "down", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-down.yaml", Command: testDaemonCommand},
 		{Name: "tdns-kdc", BaseURL: "https://127.0.0.1:8990/api/v1"},
-		{Name: "wrongpin", BaseURL: url, Pins: []string{pinOf("other")}, ConfigFile: "/nonexistent/tdns-wrongpin.yaml"},
+		{Name: "wrongpin", BaseURL: url, Pins: []string{pinOf("other")}, ConfigFile: "/nonexistent/tdns-wrongpin.yaml", Command: testDaemonCommand},
 	}
 	cc := testClientPair(t)
 	check := func(name string) (string, bool) {
@@ -186,8 +192,8 @@ func TestConfigCheckNameDuplicate(t *testing.T) {
 	cfg := withCliConfig(t, "")
 	url, pin := pingServer(t)
 	entries := []ApiDetails{
-		{Name: "up", BaseURL: url, Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-up.yaml"},
-		{Name: "up", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-up2.yaml"},
+		{Name: "up", BaseURL: url, Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-up.yaml", Command: testDaemonCommand},
+		{Name: "up", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-up2.yaml", Command: testDaemonCommand},
 	}
 	var sb strings.Builder
 	failed, err := CheckCliEntry(&sb, toolTree(), cfg, entries, "up", testClientPair(t), 5*time.Second)
@@ -233,6 +239,47 @@ func TestConfigCheckIncompleteEntry(t *testing.T) {
 	}
 }
 
+// A local entry needs an explicit command: (Johan, 2026-12-17): one with
+// config-file: and pins but no command: is incomplete, removed and added
+// again; one whose command: names a program that is not there fails, as
+// daemon start could not run it. With a program that is there it is ok.
+func TestEntryVerdictsLocalCommand(t *testing.T) {
+	withCleanRoleRegistry(t)
+	e := ApiDetails{Name: "auth", Role: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: []string{pinOf("d")},
+		ConfigFile: "/nonexistent/tdns-auth.yaml", Command: testDaemonCommand}
+	verdict := func(e ApiDetails) entryVerdict {
+		t.Helper()
+		vs := entryVerdicts(toolTree(), "", []ApiDetails{e})
+		if len(vs) != 1 {
+			t.Fatalf("%d verdicts", len(vs))
+		}
+		return vs[0]
+	}
+	if v := verdict(e); v.Verdict != verdictOK {
+		t.Errorf("with command: %s: %+v, want ok", e.Command, v)
+	}
+
+	none := e
+	none.Command = ""
+	if v := verdict(none); v.Verdict != verdictFailure || v.Why != "the entry is incomplete: it has no command:" ||
+		v.Fix != ToolName+" config add "+daemonConfigPlaceholder {
+		t.Errorf("no command: %+v, want incomplete, and config add again", v)
+	}
+
+	gone := e
+	gone.Command = filepath.Join(t.TempDir(), "tdns-auth") + " --debug"
+	if v := verdict(gone); v.Verdict != verdictFailure || !strings.HasPrefix(v.Why, "its command: ") ||
+		!strings.Contains(v.Why, "does not exist") {
+		t.Errorf("command: %s: %+v, want its program does not exist", gone.Command, v)
+	}
+
+	blanks := e
+	blanks.Command = "   "
+	if v := verdict(blanks); v.Verdict != verdictFailure || v.Why != "its command: names no program" {
+		t.Errorf("command: of blanks: %+v, want it names no program", v)
+	}
+}
+
 // An entry reached over its daemon's local admin socket alone, with
 // nothing listening there (a stopped daemon, as config add leaves it):
 // the fix is to start it, not config update, which needs it running.
@@ -241,7 +288,7 @@ func TestConfigCheckNameStoppedSocketDaemon(t *testing.T) {
 	cfg := withCliConfig(t, "")
 	daemonCfg := filepath.Join(t.TempDir(), "tdns-auth.yaml")
 	writeFile(t, daemonCfg, daemonYAML("TDNS-AUTH", "127.0.0.1:8989", "   socket: "+shortSocket(t)+"\n"))
-	entries := []ApiDetails{{Name: "auth", Role: "auth", ConfigFile: daemonCfg}}
+	entries := []ApiDetails{{Name: "auth", Role: "auth", ConfigFile: daemonCfg, Command: testDaemonCommand}}
 	var sb strings.Builder
 	failed, err := CheckCliEntry(&sb, toolTree(), cfg, entries, "auth", testClientPair(t), 5*time.Second)
 	out := sb.String()
@@ -261,8 +308,8 @@ func TestConfigCheckNameAdviceNamesCheckedConfig(t *testing.T) {
 	writeFile(t, lab, "")
 	url, pin := pingServer(t)
 	entries := []ApiDetails{
-		{Name: "wrongpin", BaseURL: url, Pins: []string{pinOf("other")}, ConfigFile: "/nonexistent/tdns-wrongpin.yaml"},
-		{Name: "nocert", BaseURL: url, Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-nocert.yaml"},
+		{Name: "wrongpin", BaseURL: url, Pins: []string{pinOf("other")}, ConfigFile: "/nonexistent/tdns-wrongpin.yaml", Command: testDaemonCommand},
+		{Name: "nocert", BaseURL: url, Pins: []string{pin}, ConfigFile: "/nonexistent/tdns-nocert.yaml", Command: testDaemonCommand},
 	}
 	check := func(name string, cc CliClientConf) string {
 		t.Helper()
@@ -333,7 +380,7 @@ func TestConfigCheckNameBadPingReply(t *testing.T) {
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
-	entries := []ApiDetails{{Name: "odd", BaseURL: srv.URL + "/api/v1", Pins: []string{tdns.SPKISHA256(srv.Certificate())}, ConfigFile: "/nonexistent/tdns-odd.yaml"}}
+	entries := []ApiDetails{{Name: "odd", BaseURL: srv.URL + "/api/v1", Pins: []string{tdns.SPKISHA256(srv.Certificate())}, ConfigFile: "/nonexistent/tdns-odd.yaml", Command: testDaemonCommand}}
 	var sb strings.Builder
 	failed, err := CheckCliEntry(&sb, toolTree(), cfg, entries, "odd", testClientPair(t), 5*time.Second)
 	if out := sb.String(); err != nil || !failed || !strings.HasPrefix(out, "odd: FAILURE: the reply to ping is not a ping response") {
@@ -363,7 +410,7 @@ func TestConfigCheckNameSocketShowsNoCertificate(t *testing.T) {
 	})}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
-	entries := []ApiDetails{{Name: "imr", Role: "imr", BaseURL: "https://127.0.0.1:8085/api/v1", Pins: []string{pinOf("x")}, ConfigFile: daemonCfg}}
+	entries := []ApiDetails{{Name: "imr", Role: "imr", BaseURL: "https://127.0.0.1:8085/api/v1", Pins: []string{pinOf("x")}, ConfigFile: daemonCfg, Command: testDaemonCommand}}
 	var sb strings.Builder
 	failed, err := CheckCliEntry(&sb, toolTree(), cfg, entries, "imr", testClientPair(t), 5*time.Second)
 	if out := sb.String(); err != nil || failed || !strings.HasPrefix(out, "imr: ok ("+sock+")") ||

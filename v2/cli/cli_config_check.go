@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -53,17 +54,17 @@ func newConfigCheckCliCmd() *cobra.Command {
 			}
 			n := CheckCliConfig(os.Stdout, cmd.Root(), cfg, entries, obsoleteEntryKeysIn(cfg))
 			// Warnings, not problems: the entries can be used, but daemon
-			// start and restart would refuse to start their daemons.
-			common := commonCommandIn(cfg)
-			lv := launchWarnings(cmd.Root(), entries, common)
+			// start and restart would refuse to start their daemons, or
+			// their daemon configs say another program runs them.
+			lv := launchWarnings(cmd.Root(), entries)
 			for _, w := range lv.warnings {
 				fmt.Printf("\nWarning: %s\n", w)
 			}
-			for _, n := range lv.notes() {
+			for _, n := range lv.allNotes() {
 				fmt.Printf("\nNote: %s\n", strings.Join(wrapText(n, 66), "\n      "))
 			}
-			if common != "" {
-				fmt.Printf("\nNote: %s\n", strings.Join(wrapText("common.command is deprecated: an entry with no command: runs its role's default binary, and common.command only when its role has none. An entry that needs common.command gets it, arguments and all, in its own command:.", 66), "\n      "))
+			if n := commonCommandNote(cfg); n != "" {
+				fmt.Printf("\nNote: %s\n", strings.Join(wrapText(n, 66), "\n      "))
 			}
 			if n > 0 {
 				os.Exit(1)
@@ -82,7 +83,7 @@ func configCheckLong() string {
 	if old, _ := oldNamesOf(toolRoles()); len(old) > 0 {
 		name += " such as " + old[0]
 	}
-	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. An entry whose daemon is on this host (its TCP address, or its daemon config or socket) gets a warning when daemon start could not start it: its launch binary (command:, else the role's default) is missing or not executable, or its config is another role's or is not there. Every entry, on this host or another, gets a warning when common.command, which it would have run before, no longer starts it. config list --check asks the daemons as well. With --name, config check checks that entry alone and asks its daemon too: the details behind its verdict in config list, and how to fix it."
+	text := "Checks every apiservers: entry of the CLI config without asking any daemon: its name (" + name + " must be renamed: an entry's name is now its command word), its role, its address (https, or the local socket through config-file:) and its pins. Each problem comes with the command that fixes it. The exit status is non-zero if there is any. A local entry needs a config-file: and a command:, and fails when the program its command: names is missing or not executable: daemon start runs that program and nothing else. A complete local entry whose daemon is on this host (its TCP address, or its daemon config or socket) also gets a warning when daemon start could not start it: its daemon config is not there or does not load. And it gets a note when that daemon config has no service.binary, the program that runs it, and a warning when its service.binary is another program than the entry's command:. A common.command in the CLI config gets a note: the CLI ignores it. config list --check asks the daemons as well. With --name, config check checks that entry alone and asks its daemon too: the details behind its verdict in config list, and how to fix it."
 	return strings.Join(wrapText(text, 72), "\n")
 }
 
@@ -179,11 +180,11 @@ func CheckCliEntry(w io.Writer, root *cobra.Command, cfg string, entries []ApiDe
 		// entry alone, as every other entry is another daemon's.
 		var others []string
 		if v.Verdict != verdictIgnored {
-			lv := launchWarnings(root, entries[i:i+1], commonCommandIn(cfg))
+			lv := launchWarnings(root, entries[i:i+1])
 			for _, x := range lv.warnings {
 				others = append(others, "Warning: "+x)
 			}
-			for _, x := range lv.notes() {
+			for _, x := range lv.allNotes() {
 				others = append(others, "Note: "+strings.Join(wrapText(x, 66), "\n      "))
 			}
 		}
@@ -201,135 +202,114 @@ func CheckCliEntry(w io.Writer, root *cobra.Command, cfg string, entries []ApiDe
 }
 
 // launchVerdict is config check's verdict on whether daemon start and
-// restart could start the daemons of a CLI config's entries
-// (launchWarnings).
+// restart could start the daemons of a CLI config's entries, and whether
+// their daemon configs agree with them on the program (launchWarnings).
 type launchVerdict struct {
-	// warnings are the refusals start and restart would give.
+	// warnings are the refusals start and restart would give, and the
+	// daemon configs whose service.binary is another program than the
+	// entry's command:.
 	warnings []string
+	// notes are the daemon configs that have no service.binary, one
+	// each, with the line to add.
+	notes []string
 	// elsewhere are the entries reached over a local socket whose daemons
 	// are not on this host: not judged.
 	elsewhere []string
 	// unread are the entries whose config files this user may not read,
 	// and that start would have to read: not judged.
 	unread []string
-	// commonElsewhere are the entries of other hosts whose binaries
-	// their configs pick, and which do not read here: whether
-	// common.command still starts them is not judged.
-	commonElsewhere []string
 }
 
-// notes are config check's notes on the entries it did not judge, one
-// line each for a few names.
-func (lv launchVerdict) notes() []string {
-	var out []string
+// allNotes are config check's notes: on the daemon configs with no
+// service.binary, then on the entries it did not judge, one line each for
+// a few names.
+func (lv launchVerdict) allNotes() []string {
+	out := slices.Clone(lv.notes)
 	if len(lv.elsewhere) > 0 {
 		out = append(out, "not on this host, so whether daemon start can start them is not judged: "+strings.Join(lv.elsewhere, ", ")+".")
 	}
 	if len(lv.unread) > 0 {
 		out = append(out, "config not readable, daemon start not judged (run as root): "+strings.Join(lv.unread, ", ")+".")
 	}
-	if len(lv.commonElsewhere) > 0 {
-		out = append(out, "not on this host, and the config that picks the binary does not read here, so the common.command change is not judged (run config check on their hosts): "+
-			strings.Join(lv.commonElsewhere, ", ")+".")
-	}
 	return out
 }
 
-// launchWarnings is config check's verdict on the entries whose daemons
-// daemon start and restart could not start on this host: each one that
-// the tool uses through a command tree and whose daemon is here
-// (daemonHere), that is an instance with no config-file: (as
-// daemonStartFlags refuses it), or with a launch command
-// (launchCommandWith, common as common.command) that resolves to no
-// binary, or to one that is not an executable file, or that is refused
-// (the config is another role's, or another program's by its
-// service.name, or cannot be read), or whose config file is not there
-// (configFileProblem). The refusal start and restart would give, before
-// they stop anything. An entry of another host is not judged: its binary
-// is there. Nor is one whose config file this user may not read, when
-// start would have to read it: it is noted. Nor a role-less entry that
-// no command tree reaches (CheckCliConfig notes it): there is no daemon
-// start to judge.
+// commonCommandNote is config check's note on the CLI config cfg when it
+// still has common.command, which nothing reads since 2026-12-17: daemon
+// start and restart run only each entry's command:. "" when it has none.
+func commonCommandNote(cfg string) string {
+	if commonCommandIn(cfg) == "" {
+		return ""
+	}
+	return "the CLI config has common.command, which the CLI ignores: daemon start and restart run only each entry's command:. Remove it."
+}
+
+// launchWarnings is config check's verdict on the complete local entries
+// whose daemons are on this host (daemonHere) and that the tool uses
+// through a command tree: the refusal daemon start and restart would give
+// before they stop anything, when the daemon config their command line
+// names (config-file:, or command:'s own --config) is not there or does
+// not load (configFileProblem); and, when it loads, what it says of the
+// program (Johan, 2026-12-17): a note when it has no service.binary, with
+// the line to add, and a warning when its service.binary is not an
+// absolute path, or is another program than the entry's command: (paths
+// resolved), naming both.
 //
-// And the warning start and restart give when common.command no longer
-// starts an entry's daemon (commonCommandUnused), for every entry, on
-// this host or another: one CLI config, and its common.command, may
-// serve several hosts. Not for an instance start refuses (no
-// config-file:), nor one whose launch command cannot be told here: on
-// this host start refuses it, and for another host's entry, whose config
-// does not read here, it is noted (run config check on its host).
-func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) launchVerdict {
+// An entry that is incomplete (entryIncomplete) or whose command: cannot
+// run (commandProblem) is not judged here: its verdict fails it, with
+// its fix. Nor a remote entry, nor one of another host: its daemon,
+// binary and config are on its own host (an entry reached over a local
+// socket is noted). Nor one whose config file this user may not read: it
+// is noted. Nor a role-less entry that no command tree reaches
+// (CheckCliConfig notes it): there is no daemon start to judge.
+func launchWarnings(root *cobra.Command, entries []ApiDetails) launchVerdict {
 	verdicts := checkInstanceEntries(commandsWithoutInstances(root), entries, builtinRoles())
 	var lv launchVerdict
 	for i, e := range entries {
 		v := verdicts[i]
-		// Nor a remote entry: daemon start and restart refuse it here,
-		// and its daemon, binary and config are on its own host.
 		if v.NotDriven != "" || v.Rename != "" || !(v.Canonical || v.Wire) || e.Remote {
 			continue
 		}
 		if v.Canonical && v.RoleEntry == "" && e.Role == "" {
 			continue
 		}
-		here := daemonHere(e)
-		if !here && (e.BaseURL == "" || isUnixURL(e.BaseURL)) {
-			lv.elsewhere = append(lv.elsewhere, e.Name)
+		if entryIncomplete(e) != nil || commandProblem(e) != "" {
+			continue
 		}
-		if err := instanceConfigRefusal(&e); err != nil {
-			// start refuses it before it picks a binary, and the
-			// config-file: that fixes it may pick another one.
-			if here {
-				// Printed after "Warning: ", wrapped at 72.
-				lv.warnings = append(lv.warnings, textAfter("Warning: ", err.Error()))
+		if !daemonHere(e) {
+			if e.BaseURL == "" || isUnixURL(e.BaseURL) {
+				lv.elsewhere = append(lv.elsewhere, e.Name)
 			}
 			continue
 		}
-		command, from, err := launchCommandWith(&e, common)
+		bin, args, err := daemonCommandLine(e.Command, []string{"--config", e.ConfigFile})
+		if err != nil {
+			continue // commandProblem says it
+		}
 		var unread unreadConfig
-		switch {
-		case err != nil && !here:
-			// Its config, which picks its binary, is on its own host.
-			if common != "" && errors.As(err, &unread) {
-				lv.commonElsewhere = append(lv.commonElsewhere, e.Name)
-			}
-			continue
-		case errors.As(err, &unread) && errors.Is(err, fs.ErrPermission):
-			lv.unread = append(lv.unread, e.Name)
-			continue
-		case err != nil:
-			// The config is another role's, or another program's by its
-			// service.name, or does not read: start would refuse it.
-			lv.warnings = append(lv.warnings, err.Error())
-			continue
-		}
-		// Every entry, on this host or another: the CLI config, and its
-		// common.command, are the same wherever it is read.
-		if w := commonCommandUnused(&e, common, command, from); w != nil {
-			lv.warnings = append(lv.warnings, w.Error())
-		}
-		if !here {
-			continue
-		}
-		var flags []string
-		if e.ConfigFile != "" {
-			flags = []string{"--config", e.ConfigFile}
-		}
-		bin, args, err := daemonCommandLine(command, flags)
-		if err == nil {
-			err = daemonBinaryProblem(e.Name, &e, from, bin)
-		} else {
-			// Printed after "Warning: ", wrapped at 72.
-			err = errors.New(textAfter("Warning: ", fmt.Sprintf("entry %q cannot start its daemon: %v", e.Name, err)))
-		}
-		if err == nil {
-			err = configFileProblem(e.Name, args)
+		if err := configFileProblem(e.Name, args); err != nil {
 			if errors.As(err, &unread) && errors.Is(err, fs.ErrPermission) {
 				lv.unread = append(lv.unread, e.Name)
-				continue
+			} else {
+				lv.warnings = append(lv.warnings, err.Error())
 			}
+			continue
 		}
-		if err != nil {
-			lv.warnings = append(lv.warnings, err.Error())
+		cfg, _ := configArg(args)
+		sb, err := configServiceBinary(cfg)
+		switch {
+		case err != nil:
+			// It loaded for configFileProblem: nothing to say.
+		case sb == "":
+			lv.notes = append(lv.notes, fmt.Sprintf("%s (entry %s) has no service.binary; add binary: %s under service:", cfg, e.Name, yamlScalar(bin)))
+		case !filepath.IsAbs(sb):
+			lv.warnings = append(lv.warnings, fmt.Sprintf("%s\n   %s\n%s",
+				textAfter("Warning: ", fmt.Sprintf("service.binary in %s (entry %s) is not an absolute path:", cfg, e.Name)), sb,
+				strings.Join(wrapText("Fix: make it the absolute path of the program that runs the daemon.", 72), "\n")))
+		case resolvedPath(sb) != resolvedPath(bin):
+			lv.warnings = append(lv.warnings, fmt.Sprintf("%s\n   command:         %s\n   service.binary:  %s\n%s",
+				textAfter("Warning: ", fmt.Sprintf("entry %s and its daemon config %s name two programs:", e.Name, cfg)), bin, sb,
+				strings.Join(wrapText("Fix: correct the one that is wrong. daemon start runs the entry's command:; the daemon warns at start when service.binary is not the program running.", 72), "\n")))
 		}
 	}
 	return lv
@@ -373,8 +353,9 @@ func present(path string) bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
-// commonCommandIn is the CLI config cfg's common.command (deprecated: see
-// launchCommandWith), "" when it has none or does not load.
+// commonCommandIn is the CLI config cfg's common.command, "" when it has
+// none or does not load: config check notes that the CLI ignores it
+// (commonCommandNote).
 func commonCommandIn(cfg string) string {
 	v, _, err := loadCliViper(cfg, nil)
 	if err != nil {

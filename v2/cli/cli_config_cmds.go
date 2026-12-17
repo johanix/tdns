@@ -121,7 +121,20 @@ and one request over TCP checks it. Only then is the entry written.
 
 The entry is always complete: its name, role:, config-file:, command:
 (the program daemon start runs), and for a daemon with a TCP address
-its baseurl: and pins:. A stopped daemon's pins are read from its
+its baseurl: and pins:.
+
+command: is the daemon config's service.binary, the absolute path of
+the program that runs it:
+
+   service:
+      binary: <path to the binary>
+
+A daemon config without one needs --command <path to the binary>, and
+config add then prints the lines to add to it; it never edits the
+daemon config. --command that names another program than service.binary
+is refused. Either way the program must be an executable file, or
+nothing is written: daemon start runs the entry's command: and nothing
+else. A stopped daemon's pins are read from its
 certificate file (apiserver.certfile, or the pair the daemon wrote when
 it first started); once it is up, "config update <entry> --cert" enrols
 your client certificate. A daemon with no apiserver.certfile that has
@@ -146,7 +159,7 @@ exist.`,
 	}
 	c.Flags().StringVar(&o.Role, "role", "", "daemon type: "+orList(toolRoles())+" (default: detect from the daemon config)")
 	c.Flags().StringVar(&o.Name, "name", "", "name (and command word) for the entry (default: asked for at a terminal)")
-	c.Flags().StringVar(&o.Command, "command", "", "the program daemon start runs for the entry (written as its command:)")
+	c.Flags().StringVar(&o.Command, "command", "", "the program daemon start runs for the entry (written as its command:), for a daemon config with no service.binary")
 	c.Flags().StringVar(&o.ClientName, "client-name", "", "your name in the daemon's access file (default: "+defaultClientName+")")
 	c.Flags().StringVar(&o.TargetFile, "file", "", "file to add the entry to, if the apiservers: list is not in the CLI config itself (an include or cli.localconfig)")
 	c.Flags().BoolVar(&o.DryRun, "dry-run", false, "show what would be done; enrol nothing, change nothing")
@@ -168,9 +181,10 @@ type AddOptions struct {
 	Role string
 	// Name overrides the derived entry name.
 	Name string
-	// Command is the entry's command:, the program daemon start runs for
-	// it, for a daemon whose config names another program than its
-	// role's (roleLaunch). Empty: the one launchCommandWith picks.
+	// Command is --command, the entry's command:, the program daemon
+	// start runs for it, for a daemon config with no service.binary, or
+	// one that names the same program (it may carry arguments). Empty:
+	// service.binary (entryCommand).
 	Command string
 	// ClientName is the operator's name in the daemon's access file; empty
 	// means defaultClientName.
@@ -254,6 +268,10 @@ type AddResult struct {
 	// AccessMissing is the access file of a stopped daemon that is not
 	// there: config update --cert needs it.
 	AccessMissing string
+	// AddBinary is the program of --command, for the daemon config, which
+	// has no service.binary: printed as the lines to add to it. config
+	// add never edits the daemon config.
+	AddBinary string
 }
 
 // configAddIntro is the start of config add's help, built from the roles
@@ -267,7 +285,7 @@ func configAddIntro() string {
 	intro := "Reads the config of a daemon " + ToolName + " drives (" + orList(roles) + ") and adds one apiservers: entry for that daemon to the CLI config. Run it as root on the daemon's host: it asks the daemon over its local admin socket."
 	how := "The daemon type comes from service.name"
 	if slices.Contains(roles, "imr") && replacedImr() == nil {
-		how += " (or, for tdns-imr, from having an imrengine: block and no service: block)"
+		how += " (or, for tdns-imr, from having an imrengine: block and no service.name)"
 	}
 	how += ", and failing that from the file name; --role overrides it. An entry's name is the command word that reaches it."
 	if len(roles) > 0 {
@@ -331,8 +349,7 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	// The entry for this daemon, if there is one, and the new one's name,
 	// from what is in the CLI config: before the daemon is asked anything,
 	// and again under the lock before the write.
-	entry := ApiDetails{ConfigFile: info.ConfigFile, Command: o.Command}
-	named := o.Name // as given: one asked for is asked for the role
+	entry := ApiDetails{ConfigFile: info.ConfigFile}
 	nNotes := len(res.Notes)
 	plan := func() (existing []ApiDetails, known bool, err error) {
 		existing, missing, err := cliEntries(o.CliConfig)
@@ -358,20 +375,13 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	if err != nil || known {
 		return res, err
 	}
-	// The program daemon start runs for the entry, written out so that
-	// the entry says it: for a role with no binary, the common.command
-	// of the CLI config edited, which this command does not load.
-	command, from, err := launchCommandWith(&entry, commonCommandIn(o.CliConfig))
+	// The program daemon start runs for the entry, the only one it runs:
+	// the daemon config's service.binary, or --command (entryCommand).
+	command, addBinary, err := entryCommand(o, info, entry)
 	if err != nil {
-		return nil, addLaunchRefusal(err, o, named)
-	}
-	if o.Command != "" {
-		from = "--command"
-	}
-	if err := addCommandProblem(o, entry, command, from); err != nil {
 		return nil, err
 	}
-	entry.Command = command
+	entry.Command, res.AddBinary = command, addBinary
 
 	// Running? Its socket answers /access list, naming its config.
 	// Stopped: the pins of its certificate file.
@@ -1025,7 +1035,7 @@ func retryAdd(o AddOptions, client string) string {
 }
 
 // placeholderOrQuote is shellQuote(s), but a placeholder for a path
-// ("<path to tdns-signer>", addLaunchRefusal) as it stands: the operator
+// ("<path to the binary>", entryCommand) as it stands: the operator
 // replaces it.
 func placeholderOrQuote(s string) string {
 	if strings.HasPrefix(s, "<path to ") && strings.HasSuffix(s, ">") {
@@ -1034,64 +1044,91 @@ func placeholderOrQuote(s string) string {
 	return shellQuote(s)
 }
 
-// addLaunchRefusal is roleLaunch's refusal (launchRefusal) of the entry
-// config add was to write, err, with config add's own fix: the same run
-// with --role for a config of another role's daemon (named, the --name
-// given: a name asked for was asked for this role), else with --command.
-// It names the program where roleLaunch would run it from only when that
-// is an executable file; else a placeholder: never a path not known to
-// exist (Johan, 2026-12-16). Any other error is err.
-func addLaunchRefusal(err error, o AddOptions, named string) error {
-	if u, ok := err.(unreadConfig); ok {
-		err = u.error
-	}
-	var lr launchRefusal
-	if !errors.As(err, &lr) {
-		return err
-	}
-	retry, fix := o, "give config add the program to run, with --command:"
-	switch {
-	case lr.role != "":
-		retry.Role, retry.Name = lr.role, named
-		fix = "add it under the " + lr.role + " role, with --role " + lr.role + ":"
-	case lr.program == "":
-		retry.Command = "<path to the binary>"
-		fix = "correct the config, or " + fix
-	case binaryProblem(lr.path) == "":
-		retry.Command = lr.path
-	default:
-		retry.Command = "<path to " + lr.program + ">"
-	}
-	return errors.New(lr.head + "\n" + addFix(fix, retry, o.ClientName))
-}
+// binaryPlaceholder stands for the program that runs a daemon, in a
+// refusal's lines and command: the operator's to say, never guessed.
+const binaryPlaceholder = "<path to the binary>"
 
-// addCommandProblem refuses command, the command: config add is to
-// write for entry (from --command, the role's binary or common.command:
-// from, as launchCommandWith says), when daemon start could not run it,
-// as start checks it (daemonCommandLine, daemonBinaryProblem): there is
-// none, or its program is not there, or is not an executable file. An
-// entry with a broken command: is never written (Johan, 2026-12-16).
-func addCommandProblem(o AddOptions, entry ApiDetails, command, from string) error {
-	bin, _, err := daemonCommandLine(command, []string{"--config", entry.ConfigFile})
-	if err == nil {
-		err = daemonBinaryProblem(entry.Name, &entry, from, bin)
-	} else {
-		err = errors.New(textAfter("Error: ", fmt.Sprintf("entry %q cannot start its daemon: %v", entry.Name, err)))
+// entryCommand is the command: config add writes for the entry of the
+// daemon of info (Johan, 2026-12-17), from the daemon config's
+// service.binary (info.ServiceBinary) and --command (o.Command):
+//
+//   - service.binary, no --command: service.binary, shell-quoted (command:
+//     is a command line);
+//   - both: --command, when its program is service.binary (resolved
+//     paths), so that it may carry arguments; else a refusal that names
+//     both;
+//   - no service.binary, no --command: a refusal, with the lines to add to
+//     the daemon config and the run with --command;
+//   - no service.binary, --command: --command, and its program as
+//     addBinary, which config add prints as the lines to add to the daemon
+//     config. config add never edits it.
+//
+// The command is refused, as start checks it (daemonCommandLine,
+// daemonBinaryProblem), when it does not split, names no program, or its
+// program is not there or is not an executable file; a service.binary that
+// is not an absolute path is refused too. An entry whose command: cannot
+// start its daemon is never written (Johan, 2026-12-16). Nothing is
+// guessed or defaulted: no role's binary, no common.command.
+func entryCommand(o AddOptions, info *DaemonApi, entry ApiDetails) (command, addBinary string, err error) {
+	cfg, sb := info.ConfigFile, info.ServiceBinary
+	if sb != "" && !filepath.IsAbs(sb) {
+		retry := o
+		return "", "", errors.New(textAfter("Error: ", "service.binary in "+cfg+" is not an absolute path; nothing was written:") +
+			"\n   " + sb + "\n" +
+			addFix("make it the absolute path of the program that runs the daemon, and run this again:", retry, o.ClientName))
 	}
-	if err == nil {
-		return nil
+	switch {
+	case sb == "" && o.Command == "":
+		retry := o
+		retry.Command = binaryPlaceholder
+		again := o
+		return "", "", errors.New(textAfter("Error: ", cfg+" has no service.binary, the program that runs its daemon, and no --command was given; nothing was written.") + "\n" +
+			"Fix: add the program to the daemon config:\n" +
+			"   service:\n" +
+			"      binary: " + binaryPlaceholder + "\n" +
+			"then run this again:\n" + commandLines(retryAdd(again, o.ClientName), 3) + "\n" +
+			"or give config add the program, with --command:\n" + commandLines(retryAdd(retry, o.ClientName), 3))
+	case o.Command == "":
+		command = shellQuote(sb)
+	default:
+		command = o.Command
 	}
-	// Start's own Fix: line, last, gives way to config add's.
-	head := err.Error()
-	if i := strings.LastIndex(head, "\nFix: "); i >= 0 {
-		head = head[:i]
+	bin, _, perr := daemonCommandLine(command, []string{"--config", entry.ConfigFile})
+	if perr != nil {
+		retry := o
+		retry.Command = binaryPlaceholder
+		return "", "", errors.New(textAfter("Error: ", fmt.Sprintf("entry %q cannot start its daemon: %v", entry.Name, perr)) + "\n" +
+			addFix("give config add the program to run, with --command:", retry, o.ClientName))
 	}
-	retry, program := o, "the binary"
-	if bin != "" {
-		program = filepath.Base(bin)
+	if sb != "" && o.Command != "" && bin != "" && resolvedPath(bin) != resolvedPath(sb) {
+		without := o
+		without.Command = ""
+		return "", "", fmt.Errorf("%s\n   --command:       %s\n   service.binary:  %s\n%s\n%s\n%s",
+			textAfter("Error: ", "--command and the service.binary of "+cfg+" name two programs; nothing was written:"),
+			bin, sb,
+			"Fix: run it without --command, to take service.binary:",
+			commandLines(retryAdd(without, o.ClientName), 3),
+			strings.Join(wrapText("or correct service.binary in the daemon config, and run this again.", 72), "\n"))
 	}
-	retry.Command = "<path to " + program + ">"
-	return errors.New(head + "\n" + addFix("give config add the program to run, with --command:", retry, o.ClientName))
+	if p := binaryProblem(bin); p != "" && o.Command == "" {
+		// From service.binary: that is what to correct.
+		return "", "", fmt.Errorf("%s\n   %s\n%s; nothing was written.\n%s\n%s",
+			textAfter("Error: ", "service.binary in "+cfg+", the program that runs the daemon,"), bin, p,
+			strings.Join(wrapText("Fix: install the daemon there, or correct service.binary in the daemon config; then run this again:", 72), "\n"),
+			commandLines(retryAdd(o, o.ClientName), 3))
+	}
+	if p := programProblem(entry.Name, bin); p != "" {
+		retry, program := o, "the binary"
+		if bin != "" {
+			program = filepath.Base(bin)
+		}
+		retry.Command = "<path to " + program + ">"
+		return "", "", errors.New(p + "\n" + addFix("give config add the program to run, with --command:", retry, o.ClientName))
+	}
+	if sb == "" {
+		addBinary = bin
+	}
+	return command, addBinary, nil
 }
 
 // addFix is a Fix: line of config add, fix, wrapped at 72, and the run
@@ -1523,6 +1560,9 @@ func printAddResult(w io.Writer, r *AddResult, dryRun bool, cfg string) {
 		}
 	}
 	printStepsNotes(w, steps, r.Notes, dryRun)
+	if r.AddBinary != "" {
+		fmt.Fprint(w, addBinaryNote(r.Entry.ConfigFile, r.AddBinary, len(r.Notes) == 0))
+	}
 	switch {
 	case r.AlreadyKnown != "" && r.Update != "":
 		fmt.Fprintf(w, "To change it:\n%s\n", commandLines(r.Update, 3))
@@ -1532,6 +1572,21 @@ func printAddResult(w io.Writer, r *AddResult, dryRun bool, cfg string) {
 		}
 		fmt.Fprintf(w, "\nThe daemon is not running. Once it is up, this enrols your\nclient certificate with it:\n%s\n", commandLines(r.Update, 3))
 	}
+}
+
+// addBinaryNote is config add's note that cfg, a daemon config, has no
+// service.binary, with the lines to add to it: program, the entry's
+// command: program (--command). first: no other note came before it.
+// config add does not edit the daemon config; the operator does.
+func addBinaryNote(cfg, program string, first bool) string {
+	lead := ""
+	if first {
+		lead = "\n"
+	}
+	text := wrapText(cfg+" has no service.binary. Add the entry's program to it, so that the two agree and the daemon checks it at start:", 66)
+	return lead + "Note: " + strings.Join(text, "\n      ") + "\n" +
+		"         service:\n" +
+		"            binary: " + yamlScalar(program) + "\n"
 }
 
 // printStepsNotes prints what was done (with dryRun, what would be), and
@@ -1738,11 +1793,15 @@ func textAfter(lead, msg string) string {
 // apiserver:, or "" when it names none (the default pair) or cannot be
 // read.
 func daemonCertFile(cfg string) string {
-	v, err := readDaemonViper(cfg)
+	abs, err := filepath.Abs(cfg)
 	if err != nil {
 		return ""
 	}
-	return v.GetString("apiserver.certfile")
+	v, err := readDaemonView(abs)
+	if err != nil {
+		return ""
+	}
+	return v.ApiServer.CertFile
 }
 
 // pinDaemon says which daemon an entry reaches, for duplicatePins: the

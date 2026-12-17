@@ -74,9 +74,19 @@ tdns-cli config add --role auth /etc/tdns/tdns-signer.yaml
 ```
 
 `--role auth` is needed because nothing in the signer's config says which
-daemon type it is (its `service.name` is `TDNS-SIGNER`). The entry is named
-after the file, `signer`, and gets the signer's TCP address and pins when the
-signer runs and its access file is there:
+daemon type it is (its `service.name` is `TDNS-SIGNER`). The signer's config
+names its program, which `config add` takes as the entry's `command:`:
+
+```yaml
+service:
+   name:    TDNS-SIGNER
+   binary:  /usr/local/libexec/tdns-signer
+```
+
+Without `service.binary`, `config add` needs `--command
+/usr/local/libexec/tdns-signer`. The entry is named after the file,
+`signer`, and gets the signer's TCP address and pins when the signer runs
+and its access file is there:
 
 ```yaml
    - name:        signer
@@ -84,6 +94,7 @@ signer runs and its access file is there:
      baseurl:     https://127.0.0.1:8990/api/v1
      pins:        [ "<the SPKI pin of the signer's certificate>" ]
      config-file: /etc/tdns/tdns-signer.yaml
+     command:     /usr/local/libexec/tdns-signer
 ```
 
 ```bash
@@ -91,21 +102,11 @@ tdns-cli signer zone list
 tdns-cli signer keystore dnssec list -z example.com.
 ```
 
-`tdns-cli signer daemon start` and `restart` run
-`/usr/local/libexec/tdns-signer --config /etc/tdns/tdns-signer.yaml`, not
-the auth role's `tdns-auth`: `tdns-signer` is the auth role's other
-program, and the config file is named for it (as `tdns-signer2.yaml`
-would be), so it runs, from the directory of the auth role's binary.
-`restart --update` installs a newer `$TMPDIR/tdns-signer` over it. Any
-other name does not pick `tdns-signer`. A signer config named
-`signer.yaml`, or `west-tdns-signer.yaml`, is refused by `daemon start`
-rather than run as `tdns-auth`: the first by its `service.name`, which
-says `TDNS-SIGNER`, the second by its name. Give such an entry the
-binary:
-
-```yaml
-     command:     /usr/local/libexec/tdns-signer
-```
+`tdns-cli signer daemon start` and `restart` run the entry's `command:`,
+`/usr/local/libexec/tdns-signer --config /etc/tdns/tdns-signer.yaml`, and
+nothing else: no program is picked by the name of the config file or by
+its `service.name`. `restart --update` installs a newer
+`$TMPDIR/tdns-signer` over it.
 
 `tdns-cli auth ...` stays the authoritative server and `tdns-cli signer ...`
 is the signer, from one CLI config and with no `--config`. Be deliberate

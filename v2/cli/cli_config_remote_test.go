@@ -531,7 +531,7 @@ func TestRemoteEntryCompleteness(t *testing.T) {
 	if err := entryIncomplete(remote); err != nil {
 		t.Errorf("complete remote entry: %v", err)
 	}
-	local := ApiDetails{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", ConfigFile: "/etc/tdns/tdns-auth.yaml", Pins: []string{pinOf("s")}}
+	local := ApiDetails{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", ConfigFile: "/etc/tdns/tdns-auth.yaml", Pins: []string{pinOf("s")}, Command: testDaemonCommand}
 	if err := entryIncomplete(local); err != nil {
 		t.Errorf("complete local entry: %v", err)
 	}
@@ -551,6 +551,7 @@ func TestRemoteEntryCompleteness(t *testing.T) {
 		{"remote without its pair", func(e *ApiDetails) { e.Client.Cert = "/nonexistent/remote-op.crt" }, remote, "its client pair is not there"},
 		{"local with client:", func(e *ApiDetails) { e.Client = pair }, local, "has a client: block"},
 		{"local with no config-file:", func(e *ApiDetails) { e.ConfigFile = "" }, local, "it has no config-file:"},
+		{"local with no command:", func(e *ApiDetails) { e.Command = "" }, local, "it has no command:"},
 	} {
 		e := tc.base
 		e.Pins = append([]string(nil), tc.base.Pins...)

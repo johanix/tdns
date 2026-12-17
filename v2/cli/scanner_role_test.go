@@ -57,7 +57,7 @@ func TestConfigAddMakesTheScannerEntry(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := ApiDetails{Name: "scanner", Role: "scanner", BaseURL: d.url, ConfigFile: d.cfg,
-				Pins: []string{apiCertPinOf(t, d.cfg)}, Command: roleCommand("scanner")}
+				Pins: []string{apiCertPinOf(t, d.cfg)}, Command: testEntryCommand()}
 			if tc.running {
 				want.Pins = []string{d.srvPin}
 			}
@@ -287,7 +287,7 @@ func TestScannerOldNamedEntrySaysRename(t *testing.T) {
 		}
 	}
 
-	old := ApiDetails{Name: "tdns-scanner", ConfigFile: tdns.DefaultScannerCfgFile}
+	old := ApiDetails{Name: "tdns-scanner", ConfigFile: tdns.DefaultScannerCfgFile, Command: testDaemonCommand}
 	root := &cobra.Command{Use: ToolName}
 	root.AddCommand(TagRole(&cobra.Command{Use: "scanner"}, "scanner"))
 	var sb strings.Builder
@@ -356,7 +356,7 @@ func TestScannerEntryInConfigListAndCheck(t *testing.T) {
 	t.Logf("config list:\n%s", sb.String())
 
 	sb.Reset()
-	entry := ApiDetails{Name: "scanner", Role: "scanner", ConfigFile: tdns.DefaultScannerCfgFile}
+	entry := ApiDetails{Name: "scanner", Role: "scanner", ConfigFile: tdns.DefaultScannerCfgFile, Command: testDaemonCommand}
 	if n := CheckCliConfig(&sb, root, DefaultCliConfigFile, []ApiDetails{entry}, nil); n != 0 ||
 		sb.String() != "CLI config "+DefaultCliConfigFile+": ok, 1 entry.\n" {
 		t.Errorf("config check: %d problems:\n%s", n, sb.String())

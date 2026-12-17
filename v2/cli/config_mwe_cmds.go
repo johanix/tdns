@@ -62,9 +62,12 @@ type MweGenerator struct {
 	// named after the config's stem (MweFilesFor), and returns the files
 	// it wrote or kept, the config first. name is the entry's name as
 	// --name gave it, "" without --name; the config's comments name the
-	// commands with it. Generate checks nothing: config mwe has checked
-	// everything before it is called.
-	Generate func(role, name, path string, ports MwePorts) ([]MweFile, error)
+	// commands with it. binary is --command, the absolute path of the
+	// program that runs the daemon, which the config gets as
+	// service.binary (Johan, 2026-12-17): config add writes that as the
+	// entry's command:. Generate checks nothing: config mwe has checked
+	// everything before it is called (mweBinaryProblem).
+	Generate func(role, name, path, binary string, ports MwePorts) ([]MweFile, error)
 }
 
 // MweFiles are the supporting files of the daemon config at a path, all
@@ -122,7 +125,7 @@ func mweGeneratedBy(role, name string) string {
 // to generate. The top-level `config mwe --role R` (config_mwe_top.go)
 // replaces it.
 func newConfigMweCmd(role string) *cobra.Command {
-	var dir string
+	var dir, command string
 
 	generates := `  - a self-signed cert/key pair, <dir>/certs/tdns-` + role + `.crt and .key (for
     the API server and the encrypted DNS transports)
@@ -154,18 +157,72 @@ The DNS engine listens on IPv4 and IPv6 localhost; extra listen addresses are
 shown commented out. The generated tree is designed to pass
 ` + "`" + ToolName + " " + role + " config check`" + `.
 
+--command is required: the absolute path of the program that runs the
+daemon. The config gets it as service.binary, which config add writes as
+the entry's command:. No path is guessed for it.
+
 "` + ToolName + ` config mwe --role ` + role + `" does this too, and adds the
 entry.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			switch role {
 			case "auth", "agent":
-				runConfigMwe(role, dir)
+				if p := mweBinaryProblem(role, command); p != "" {
+					fatalf("%s", mweBinaryRefusal(command, p, mweEntryRetry(role, dir, cmd.Flags().Changed("dir"))))
+				}
+				runConfigMwe(role, dir, command)
 			default:
 				cliFatalf("config mwe is not implemented for %s", role)
 			}
 		},
 	}
 	c.Flags().StringVar(&dir, "dir", "/etc/tdns", "base directory for the generated config, certs and zones")
+	c.Flags().StringVar(&command, "command", "", "the absolute path of the program that runs the daemon (required; written as service.binary)")
+	return c
+}
+
+// mweBinaryProblem is why command, config mwe's --command, cannot be the
+// service.binary of role's MWE, or "": it is missing, or it is not an
+// absolute path to an executable regular file (binaryProblem). No path is
+// guessed or defaulted for it, not even where make install puts the
+// daemon (Johan, 2026-12-17: "Stuff should be explicit"). config mwe asks
+// it before anything is written.
+func mweBinaryProblem(role, command string) string {
+	switch {
+	case command == "":
+		return "--command is required: the path of the binary that runs the " + role + " daemon"
+	case !filepath.IsAbs(command):
+		return fmt.Sprintf("--command %s is not an absolute path: give the path of the binary that runs the %s daemon", command, role)
+	}
+	if p := binaryProblem(command); p != "" {
+		return fmt.Sprintf("--command %s %s: give the path of the binary that runs the %s daemon", command, p, role)
+	}
+	return ""
+}
+
+// mweBinaryRefusal is config mwe's refusal of its --command, command
+// ("" when none was given), for why (mweBinaryProblem), printed after
+// "Error: ", with retry, the same run with --command <path to the
+// binary>, to run instead.
+func mweBinaryRefusal(command, why, retry string) string {
+	again := "Run it with --command:"
+	if command != "" {
+		again = "Run it again with the right --command:"
+	}
+	return textAfter("Error: ", why+". Nothing was written. "+again) + "\n" +
+		commandLines(retry+" --command "+mweBinaryPlaceholder, 3)
+}
+
+// mweBinaryPlaceholder stands for the binary in a refusal's command: the
+// operator's to say.
+const mweBinaryPlaceholder = "<path to the binary>"
+
+// mweEntryRetry is the per-entry config mwe of role again, with --dir when
+// it was given (dirGiven), for a refusal to complete with --command.
+func mweEntryRetry(role, dir string, dirGiven bool) string {
+	c := toolCmd() + " " + shellQuote(role) + " config mwe"
+	if dirGiven {
+		c += " --dir " + shellQuote(dir)
+	}
 	return c
 }
 
@@ -186,7 +243,7 @@ type mweZone struct {
 // generateAuthMwe writes tdns-auth's MWE at path, with its supporting
 // files named after the config's stem (MweFilesFor). A certificate pair
 // and zone files that are there already are kept.
-func generateAuthMwe(role, name, path string, ports MwePorts) ([]MweFile, error) {
+func generateAuthMwe(role, name, path, binary string, ports MwePorts) ([]MweFile, error) {
 	f := MweFilesFor(path)
 	for _, d := range []string{f.Dir, f.ZonesDir, filepath.Dir(f.CertFile)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -218,7 +275,7 @@ func generateAuthMwe(role, name, path string, ports MwePorts) ([]MweFile, error)
 		files = append(files, MweFile{What: "zone", Path: zf})
 	}
 
-	content := newMweTemplate(role, name, path, ports).render(mweConfigTemplate)
+	content := newMweTemplate(role, name, path, binary, ports).render(mweConfigTemplate)
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return nil, fmt.Errorf("could not write config %s: %w", path, err)
 	}
@@ -254,8 +311,8 @@ func mweAbs(p string) string {
 
 // runConfigMwe is the per-entry `<entry> config mwe` of auth and agent:
 // the MWE in dir, at tdns-<role>.yaml, or beside it (.mwe) when that
-// exists.
-func runConfigMwe(role, dir string) {
+// exists, run by binary (--command, checked: mweBinaryProblem).
+func runConfigMwe(role, dir, binary string) {
 	dir = mweAbs(dir) // the daemon config names its files with it
 	cfgPath := filepath.Join(dir, "tdns-"+role+".yaml")
 	if _, err := os.Stat(cfgPath); err == nil {
@@ -267,12 +324,12 @@ func runConfigMwe(role, dir string) {
 	if role == "agent" {
 		gen = AgentMweGenerator()
 	}
-	files, err := gen.Generate(role, "", cfgPath, gen.Ports)
+	files, err := gen.Generate(role, "", cfgPath, binary, gen.Ports)
 	if err != nil {
 		cliFatalf("%v", err)
 	}
 	printMweFiles(files)
-	printMweNextSteps(role, role, cfgPath)
+	printMweNextSteps(role, role, binary, cfgPath)
 	fmt.Println(commandLines(toolCmd()+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
@@ -289,15 +346,16 @@ func printMweFiles(files []MweFile) {
 }
 
 // printMweNextSteps says how to start the MWE daemon of the given type
-// whose config is cfgPath, let it take TLS clients, and give tdns-cli
-// an entry for it named name.
-func printMweNextSteps(daemonType, name, cfgPath string) {
+// whose config is cfgPath, run by binary (its service.binary), let it take
+// TLS clients, and give tdns-cli an entry for it named name: config add
+// takes the entry's command: from service.binary.
+func printMweNextSteps(daemonType, name, binary, cfgPath string) {
 	access := tdns.ApiAccessFilePath("", cfgPath)
 	add := toolCmd() + " config add " + shellQuote(cfgPath)
 	if name != daemonType {
 		add = toolCmd() + " config add --name " + shellQuote(name) + " " + shellQuote(cfgPath)
 	}
-	fmt.Printf("\nNext steps: start the daemon,\n%s\n", commandLines("tdns-"+daemonType+" --config "+shellQuote(cfgPath), 3))
+	fmt.Printf("\nNext steps: start the daemon,\n%s\n", commandLines(mweStartCommand(binary, cfgPath), 3))
 	fmt.Printf("create its access file, so that it takes TLS clients,\n%s\n", commandLines("touch "+shellQuote(access), 3))
 	fmt.Printf("and, as root, give %s an entry for it:\n%s\n", ToolName, commandLines(add, 3))
 	fmt.Printf("Validate the config any time with:\n")
@@ -310,6 +368,7 @@ func printMweNextSteps(daemonType, name, cfgPath string) {
 // mweTemplate is what the MWE templates' {{...}} placeholders stand for.
 type mweTemplate struct {
 	role      string // {{ROLE}}
+	binary    string // {{BINARY}}: service.binary, as a YAML scalar (yamlScalar)
 	generated string // {{GENERATED}}: the command that generates it
 	check     string // {{CHECK}}: the command that checks it
 	files     MweFiles
@@ -317,14 +376,15 @@ type mweTemplate struct {
 }
 
 // newMweTemplate is the placeholders of role's MWE at path, generated
-// with name ("" without --name).
-func newMweTemplate(role, name, path string, ports MwePorts) mweTemplate {
+// with name ("" without --name), run by binary.
+func newMweTemplate(role, name, path, binary string, ports MwePorts) mweTemplate {
 	entry := name
 	if entry == "" {
 		entry = role
 	}
 	return mweTemplate{
 		role:      role,
+		binary:    yamlScalar(binary),
 		generated: mweGeneratedBy(role, name),
 		check:     ToolName + " " + entry + " config check --serverconfig <this file>",
 		files:     MweFilesFor(path),
@@ -338,6 +398,7 @@ func newMweTemplate(role, name, path string, ports MwePorts) mweTemplate {
 func (t mweTemplate) render(tmpl string) string {
 	return strings.NewReplacer(
 		"{{ROLE}}", t.role,
+		"{{BINARY}}", t.binary,
 		"{{GENERATED}}", t.generated,
 		"{{CHECK}}", t.check,
 		"{{DIR}}", t.files.Dir,
@@ -361,7 +422,11 @@ const mweConfigTemplate = `# Minimal Working Example — tdns-{{ROLE}}
 #   {{CHECK}}
 
 service:
-   name:  TDNS-AUTH
+   name:    TDNS-AUTH
+   # The program that runs this config: config add writes it as the
+   # entry's command:, which daemon start runs, and the daemon warns at
+   # start when it is not the program running.
+   binary:  {{BINARY}}
 
 listeners:
    # Listen on IPv4 and IPv6 localhost. Port {{DNSPORT}} is used so the server

@@ -204,7 +204,7 @@ func AgentMweGenerator() MweGenerator {
 
 // generateAgentMwe writes tdns-agent's MWE at path, with its certificate
 // pair named after the config's stem (MweFilesFor), kept when it is there.
-func generateAgentMwe(role, name, path string, ports MwePorts) ([]MweFile, error) {
+func generateAgentMwe(role, name, path, binary string, ports MwePorts) ([]MweFile, error) {
 	f := MweFilesFor(path)
 	for _, d := range []string{f.Dir, filepath.Dir(f.CertFile)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -215,7 +215,7 @@ func generateAgentMwe(role, name, path string, ports MwePorts) ([]MweFile, error
 	if err != nil {
 		return nil, err
 	}
-	content := newMweTemplate(role, name, path, ports).render(agentMweConfigTemplate)
+	content := newMweTemplate(role, name, path, binary, ports).render(agentMweConfigTemplate)
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return nil, fmt.Errorf("could not write config %s: %w", path, err)
 	}
@@ -237,7 +237,11 @@ const agentMweConfigTemplate = `# Minimal Working Example — tdns-{{ROLE}}
 # or use tdns-mpagent (tdns-mp) for multi-provider roles.
 
 service:
-   name:  TDNS-AGENT
+   name:    TDNS-AGENT
+   # The program that runs this config: config add writes it as the
+   # entry's command:, which daemon start runs, and the daemon warns at
+   # start when it is not the program running.
+   binary:  {{BINARY}}
 
 listeners:
    # Listen on IPv4 and IPv6 localhost. Port {{DNSPORT}} is used so the server

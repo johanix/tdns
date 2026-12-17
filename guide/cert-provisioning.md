@@ -9,7 +9,7 @@ renewal automation and no certificate database. The only persistent state
 is plain PEM files plus a human-readable audit log.
 
 **Do you need it at all?** Not for kicking the tires. `tdns-cli config mwe
---role auth` generates a self-signed certificate, and both the `pin` and `dane`
+--role auth --command /usr/local/libexec/tdns-auth` generates a self-signed certificate, and both the `pin` and `dane`
 authentication modes (and `dog +showpin`) work fine against self-signed
 certs. Reach for the CA when you want `tls-auth: pkix` (one trusted file on
 every secondary instead of per-server pins), or mutual TLS.

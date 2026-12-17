@@ -245,20 +245,7 @@ func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstru
 		// still skipped, so runtime state in conf.Internal is untouched.
 		ZeroFields: true,
 		Metadata:   md,
-		DecodeHook: mapstructure.ComposeDecodeHookFunc(
-			// Durations written the way the config documents them: `8s`, `1h`.
-			// Without this the only shape that decodes into a time.Duration
-			// field is a raw nanosecond integer, so `query-budget: 8s` -- the
-			// form tdns-imr.sample.yaml shows -- fails the decode and the
-			// daemon does not start. The hook fires only for time.Duration
-			// targets, so it does not loosen the strictness that keeps a scalar
-			// out of a slice or a quoted integer out of a uint16.
-			mapstructure.StringToTimeDurationHookFunc(),
-			stringToPeerConfHook(),
-			stringToAclEntryHook(),
-			legacyDynamicAllowedHook(),
-			portMapRangeHook(),
-		),
+		DecodeHook: configDecodeHook(),
 	}
 	decoder, derr := mapstructure.NewDecoder(decoderConfig)
 	if derr != nil {
@@ -295,6 +282,26 @@ func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstru
 		return err
 	}
 	return nil
+}
+
+// configDecodeHook is the daemon's decode hooks, for every typed decode of a
+// daemon config (decodeConfigMap, ReadDaemonConfigView): a reader with other
+// hooks would read a value as the daemon does not.
+func configDecodeHook() mapstructure.DecodeHookFunc {
+	return mapstructure.ComposeDecodeHookFunc(
+		// Durations written the way the config documents them: `8s`, `1h`.
+		// Without this the only shape that decodes into a time.Duration
+		// field is a raw nanosecond integer, so `query-budget: 8s` -- the
+		// form tdns-imr.sample.yaml shows -- fails the decode and the
+		// daemon does not start. The hook fires only for time.Duration
+		// targets, so it does not loosen the strictness that keeps a scalar
+		// out of a slice or a quoted integer out of a uint16.
+		mapstructure.StringToTimeDurationHookFunc(),
+		stringToPeerConfHook(),
+		stringToAclEntryHook(),
+		legacyDynamicAllowedHook(),
+		portMapRangeHook(),
+	)
 }
 
 // processConfigFile reads one config file and folds in whatever it include:s.

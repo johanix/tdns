@@ -45,6 +45,7 @@ const keyEntries = `# The daemons.
 apiservers:
    - name:        auth   # the first
      baseurl:     @U@
+     command:     ` + testDaemonCommand + `
      apikey:      k
      authmethod:  X-API-Key   # the key, for now
      rootca:      insecure
@@ -389,7 +390,7 @@ func TestUpdateRefusalsAndDryRun(t *testing.T) {
 		}
 	}
 	d.unchanged(t, body)
-	body2 := d.writeCli(t, strings.Replace(keyEntries, "https://127.0.0.1:1/api/v1\n", "http://127.0.0.1:1/api/v1\n     config-file: /nonexistent/tdns-other.yaml\n", 1))
+	body2 := d.writeCli(t, strings.Replace(keyEntries, "https://127.0.0.1:1/api/v1\n", "http://127.0.0.1:1/api/v1\n     config-file: /nonexistent/tdns-other.yaml\n     command: "+testDaemonCommand+"\n", 1))
 	if _, err := d.update(t, func(o *UpdateOptions) { o.Repin, o.Entry = true, "other" }); err == nil || !strings.Contains(err.Error(), "no https address") {
 		t.Errorf("--repin, http: %v", err)
 	}
@@ -423,9 +424,9 @@ func TestUpdateRefusalsAndDryRun(t *testing.T) {
 func TestUpdateUsageListsTheEntries(t *testing.T) {
 	asToolRun(t)
 	err := updateUsage(tdns.DefaultCliCfgFile, []ApiDetails{
-		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: []string{pinOf("a")}, ConfigFile: "/etc/tdns/tdns-auth.yaml"},
-		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", ConfigFile: "/etc/tdns/tdns-auth2.yaml"},
-		{Name: "tdns-imr", ConfigFile: "/etc/tdns/tdns-imr.yaml"},
+		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: []string{pinOf("a")}, ConfigFile: "/etc/tdns/tdns-auth.yaml", Command: testDaemonCommand},
+		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", ConfigFile: "/etc/tdns/tdns-auth2.yaml", Command: testDaemonCommand},
+		{Name: "tdns-imr", ConfigFile: "/etc/tdns/tdns-imr.yaml", Command: testDaemonCommand},
 	}, "config update needs an entry and --cert, --repin or\n--rename.")
 	want := `config update needs an entry and --cert, --repin or
 --rename.

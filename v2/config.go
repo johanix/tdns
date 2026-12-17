@@ -233,7 +233,18 @@ type LogConf struct {
 }
 
 type ServiceConf struct {
-	Name         string `validate:"required"`
+	// Name is required of every daemon but tdns-imr, whose config needs
+	// no service: block (ValidateConfig validates the section for the
+	// other app types only): an imr config whose service: block holds
+	// only binary: is valid.
+	Name string `validate:"required"`
+	// Binary is the absolute path of the program that runs this config
+	// (Johan, 2026-12-17). The daemon does not run it: at start it only
+	// checks it against the program running (checkServiceBinary) and
+	// warns when the two differ. tdns-cli config add writes it as the
+	// entry's command:, the program daemon start and restart run; config
+	// mwe writes it from its --command.
+	Binary       string `yaml:"binary" mapstructure:"binary"`
 	Debug        *bool
 	Verbose      *bool
 	PprofAddress string        `yaml:"pprof-address" mapstructure:"pprof-address"`

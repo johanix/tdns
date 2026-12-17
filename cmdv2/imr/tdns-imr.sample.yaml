@@ -12,6 +12,14 @@
 # WHERE the resolver listens lives under `listeners:`, the same schema as
 # every tdns app (#446).
 
+# tdns-imr needs no service.name; its service: block holds only the
+# program that runs this config. tdns-cli config add writes it as the
+# entry's command:, which daemon start runs; the resolver warns at start
+# when it is not the program running. It has no default: this is where
+# make install puts tdns-imr.
+service:
+   binary:              /usr/local/bin/tdns-imr
+
 listeners:
    # REQUIRED. Addresses (with port) the resolver listens on for DNS queries.
    addresses:           [ 127.0.0.1:53, '[::1]:53' ]

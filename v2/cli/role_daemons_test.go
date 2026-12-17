@@ -135,7 +135,7 @@ func TestRoleWithoutRecordIsAHardError(t *testing.T) {
 	allEntries = savedEntries
 	_, err = AddDaemonConfig(AddOptions{Role: "watcher", DaemonConfig: "/nonexistent/tdns-watcher.yaml", CliConfig: t.TempDir() + "/cli.yaml"})
 	isRecordError("config add --role watcher", err)
-	_, _, err = detectDaemonRole("TDNS-MPSIGNER", true, false, "/etc/tdns/tdns-mpsigner.yaml")
+	_, _, err = detectDaemonRole("TDNS-MPSIGNER", false, "/etc/tdns/tdns-mpsigner.yaml")
 	isRecordError("detection", err)
 
 	root := &cobra.Command{Use: "tdns-mpcli"}
@@ -200,23 +200,22 @@ func TestDownstreamRecordReplacesAgent(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, service string
-		hasService    bool
 		hasImr        bool
 		path          string
 		want, errIn   string
 	}{
-		{name: "mpagent by service.name", service: "TDNS-MPAGENT", hasService: true, path: "/etc/tdns/tdns-mpagent.yaml", want: "agent"},
+		{name: "mpagent by service.name", service: "TDNS-MPAGENT", path: "/etc/tdns/tdns-mpagent.yaml", want: "agent"},
 		{name: "mpsigner by file name", path: "/etc/tdns/tdns-mpsigner2.yaml", want: "signer"},
-		{name: "tdns-agent refused by name", service: "TDNS-AGENT", hasService: true, path: "/etc/tdns/x.yaml", errIn: "names tdns-agent, which tdns-mpcli does not drive\n(its agent is tdns-mpagent)"},
+		{name: "tdns-agent refused by name", service: "TDNS-AGENT", path: "/etc/tdns/x.yaml", errIn: "names tdns-agent, which tdns-mpcli does not drive\n(its agent is tdns-mpagent)"},
 		{name: "tdns-agent file refused by name", path: "/etc/tdns/tdns-agent2.yaml", errIn: "names tdns-agent, which tdns-mpcli does not drive"},
-		{name: "tdns-auth refused by name", service: "TDNS-AUTH", hasService: true, path: "/etc/tdns/tdns-auth.yaml", errIn: "names the auth daemon, which tdns-mpcli does not drive\n(it drives signer, combiner, agent, auditor)"},
+		{name: "tdns-auth refused by name", service: "TDNS-AUTH", path: "/etc/tdns/tdns-auth.yaml", errIn: "names the auth daemon, which tdns-mpcli does not drive\n(it drives signer, combiner, agent, auditor)"},
 		{name: "tdns-auth file refused by name", path: "/etc/tdns/tdns-auth2.yaml", errIn: "names the auth daemon, which tdns-mpcli does not drive"},
-		{name: "tdns-scanner refused by name", service: "TDNS-SCANNER", hasService: true, path: "/etc/tdns/tdns-scanner.yaml", errIn: "names the scanner daemon, which tdns-mpcli does not drive"},
-		{name: "tdns-imr refused", hasImr: true, path: "/etc/tdns/x.yaml", errIn: "tdns-imr config (an imrengine: block,\nno service: block), which tdns-mpcli does not drive"},
-		{name: "two mp roles", service: "MPSIGNER-MPCOMBINER", hasService: true, path: "/etc/tdns/x.yaml", errIn: "more than one daemon type (signer, combiner)"},
+		{name: "tdns-scanner refused by name", service: "TDNS-SCANNER", path: "/etc/tdns/tdns-scanner.yaml", errIn: "names the scanner daemon, which tdns-mpcli does not drive"},
+		{name: "tdns-imr refused", hasImr: true, path: "/etc/tdns/x.yaml", errIn: "tdns-imr config (an imrengine: block,\nno service.name), which tdns-mpcli does not drive"},
+		{name: "two mp roles", service: "MPSIGNER-MPCOMBINER", path: "/etc/tdns/x.yaml", errIn: "more than one daemon type (signer, combiner)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _, err := detectDaemonRole(tc.service, tc.hasService, tc.hasImr, tc.path)
+			got, _, err := detectDaemonRole(tc.service, tc.hasImr, tc.path)
 			if tc.errIn != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.errIn) {
 					t.Fatalf("role %q, err = %v; want one with %q", got, err, tc.errIn)
@@ -250,7 +249,7 @@ func TestToolCliStillRefusesMpDaemons(t *testing.T) {
 		{"", "/etc/tdns/tdns-mp-combiner2.yaml"},
 		{"TDNS-MP-COMBINER2", "/etc/tdns/x.yaml"},
 	} {
-		_, _, err := detectDaemonRole(tc.service, tc.service != "", false, tc.path)
+		_, _, err := detectDaemonRole(tc.service, false, tc.path)
 		if err == nil || !strings.Contains(err.Error(), "looks like a tdns-mp daemon") ||
 			!strings.Contains(err.Error(), ToolName+" drives auth, agent, imr, scanner only") {
 			t.Errorf("%s %s: err = %v, want the tdns-mp refusal listing auth, agent, imr, scanner", tc.service, tc.path, err)
@@ -287,9 +286,9 @@ func TestToolRolesFilter(t *testing.T) {
 	entries := []ApiDetails{
 		{Name: "auth", BaseURL: "http://127.0.0.1:8989/api/v1"}, // tdns's role: not this tool's
 		{Name: "tdns-auth"}, // its old name: not this tool's either
-		{Name: "imr2", Role: "imr", ConfigFile: "/etc/tdns/tdns-imr2.yaml"},
-		{Name: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner.yaml"},
-		{Name: "signer2", Role: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner2.yaml"},
+		{Name: "imr2", Role: "imr", ConfigFile: "/etc/tdns/tdns-imr2.yaml", Command: testDaemonCommand},
+		{Name: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner.yaml", Command: testDaemonCommand},
+		{Name: "signer2", Role: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner2.yaml", Command: testDaemonCommand},
 		{Name: "tdns-mpsigner"},
 	}
 	v := checkInstanceEntries(root, entries, builtinRoles())
@@ -479,7 +478,7 @@ func TestUnsetToolRolesIsEveryRegisteredRole(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `tdns-cli has no daemon record for role "watcher"`) {
 		t.Errorf("config add --role watcher: %v", err)
 	}
-	if _, _, err := detectDaemonRole("TDNS-AUTH", true, false, "/etc/tdns/tdns-auth.yaml"); err == nil ||
+	if _, _, err := detectDaemonRole("TDNS-AUTH", false, "/etc/tdns/tdns-auth.yaml"); err == nil ||
 		!strings.Contains(err.Error(), `role "keeper"`) {
 		t.Errorf("detection: %v, want the record error", err)
 	}
@@ -674,22 +673,22 @@ func TestNameOfADrivenAndAnUndrivenDaemonIsAmbiguous(t *testing.T) {
 		{[]string{"agent"}, "", "/etc/tdns/tdns-agent-auth.yaml", `the file name "tdns-agent-auth.yaml" names more than one daemon type (agent, auth)`},
 	} {
 		ToolRoles = tc.tool
-		role, _, err := detectDaemonRole(tc.service, tc.service != "", false, tc.path)
+		role, _, err := detectDaemonRole(tc.service, false, tc.path)
 		if err == nil || !strings.Contains(err.Error(), tc.errIn) {
 			t.Errorf("ToolRoles %v, %q %s: role %q, err = %v; want %q", tc.tool, tc.service, tc.path, role, err, tc.errIn)
 		}
 	}
 	ToolRoles = []string{"agent"}
-	if role, _, err := detectDaemonRole("TDNS-AGENT", true, false, "/etc/tdns/tdns-agent-auth.yaml"); err != nil || role != "agent" {
+	if role, _, err := detectDaemonRole("TDNS-AGENT", false, "/etc/tdns/tdns-agent-auth.yaml"); err != nil || role != "agent" {
 		t.Errorf("service.name TDNS-AGENT: role %q, err = %v; want agent", role, err)
 	}
-	if role, _, err := detectDaemonRole("", false, false, "/etc/tdns/tdns-agent2.yaml"); err != nil || role != "agent" {
+	if role, _, err := detectDaemonRole("", false, "/etc/tdns/tdns-agent2.yaml"); err != nil || role != "agent" {
 		t.Errorf("tdns-agent2.yaml: role %q, err = %v; want agent", role, err)
 	}
 }
 
 // Once a downstream record replaces imr's, the shape of a tdns-imr config
-// (an imrengine: block, no service: block) no longer makes it the imr
+// (an imrengine: block, no service.name) no longer makes it the imr
 // role's: tdns-imr is refused by name, naming the replacement, and the
 // replacement's own config is still found by its words.
 func TestReplacedImrIsNotFoundByItsShape(t *testing.T) {
@@ -702,16 +701,16 @@ func TestReplacedImrIsNotFoundByItsShape(t *testing.T) {
 		name, service, path string
 		want, errIn         string
 	}{
-		{name: "shape only", path: "/etc/tdns/x.yaml", errIn: "x.yaml is a tdns-imr config (an imrengine: block,\nno service: block), which " + ToolName + " does not drive\n(its imr is newresolver)"},
+		{name: "shape only", path: "/etc/tdns/x.yaml", errIn: "x.yaml is a tdns-imr config (an imrengine: block,\nno service.name), which " + ToolName + " does not drive\n(its imr is newresolver)"},
 		{name: "tdns-imr file", path: "/etc/tdns/tdns-imr.yaml", errIn: "names tdns-imr, which " + ToolName + " does not drive\n(its imr is newresolver)"},
 		{name: "replacement's file", path: "/etc/tdns/newresolver2.yaml", want: "imr"},
 		{name: "replacement's service.name", service: "NEWRESOLVER", path: "/etc/tdns/x.yaml", want: "imr"},
 		// Another role's file name, or its default config, is not
 		// evidence against the shape: it is still tdns-imr.
-		{name: "auth's default config", path: "/etc/tdns/tdns-auth.yaml", errIn: "tdns-auth.yaml is a tdns-imr config (an imrengine: block,\nno service: block), which " + ToolName + " does not drive\n(its imr is newresolver)"},
+		{name: "auth's default config", path: "/etc/tdns/tdns-auth.yaml", errIn: "tdns-auth.yaml is a tdns-imr config (an imrengine: block,\nno service.name), which " + ToolName + " does not drive\n(its imr is newresolver)"},
 		{name: "auth's file name", path: "/srv/x/tdns-auth2.yaml", errIn: "tdns-auth2.yaml is a tdns-imr config"},
 	} {
-		role, _, err := detectDaemonRole(tc.service, tc.service != "", true, tc.path)
+		role, _, err := detectDaemonRole(tc.service, true, tc.path)
 		if tc.errIn != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.errIn) {
 				t.Errorf("%s: role %q, err = %v; want one with %q", tc.name, role, err, tc.errIn)
@@ -839,7 +838,7 @@ func TestImrShapeStaysOffAfterReplacement(t *testing.T) {
 	t.Run("same daemon, another path", func(t *testing.T) {
 		withCleanRoleDaemons(t)
 		RegisterRoleDaemon("imr", RoleDaemon{DefaultConfig: "/usr/local/etc/tdns/tdns-imr.yaml", Words: []string{"imr"}})
-		if role, _, err := detectDaemonRole("", false, true, "/etc/tdns/resolver.yaml"); err != nil || role != "imr" {
+		if role, _, err := detectDaemonRole("", true, "/etc/tdns/resolver.yaml"); err != nil || role != "imr" {
 			t.Errorf("shape only: role %q, err = %v; want imr", role, err)
 		}
 		if !strings.Contains(configAddIntro(), "imrengine") {
@@ -861,12 +860,12 @@ func TestImrShapeStaysOffAfterReplacement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			withCleanRoleDaemons(t)
 			tc.register()
-			role, _, err := detectDaemonRole("", false, true, "/etc/tdns/x.yaml")
+			role, _, err := detectDaemonRole("", true, "/etc/tdns/x.yaml")
 			if err == nil || !strings.Contains(err.Error(), "x.yaml is a tdns-imr config") ||
 				!strings.Contains(err.Error(), "(its imr is newresolver)") {
 				t.Errorf("shape only: role %q, err = %v; want the tdns-imr refusal", role, err)
 			}
-			if role, _, err := detectDaemonRole("NEWRESOLVER", true, true, "/etc/tdns/x.yaml"); err != nil || role != "imr" {
+			if role, _, err := detectDaemonRole("NEWRESOLVER", true, "/etc/tdns/x.yaml"); err != nil || role != "imr" {
 				t.Errorf("replacement's service.name: role %q, err = %v; want imr", role, err)
 			}
 			if strings.Contains(configAddIntro(), "imrengine") {
@@ -888,7 +887,7 @@ func TestMpCheckSparesOnlyTheDrivenMpDaemons(t *testing.T) {
 	check := func(t *testing.T, cases []detectCase) {
 		t.Helper()
 		for _, tc := range cases {
-			got, warn, err := detectDaemonRole(tc.service, tc.service != "", false, tc.path)
+			got, warn, err := detectDaemonRole(tc.service, false, tc.path)
 			if tc.errIn != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.errIn) {
 					t.Errorf("%s %s: role %q, err = %v; want %q", tc.service, tc.path, got, err, tc.errIn)
@@ -961,7 +960,7 @@ func TestServiceNameDecidesOneWay(t *testing.T) {
 			if got := serviceNameRole(tc.service); got != tc.want {
 				t.Errorf("serviceNameRole(%q) = %q, want %q", tc.service, got, tc.want)
 			}
-			got, _, err := detectDaemonRole(tc.service, true, false, "/etc/tdns/x.yaml")
+			got, _, err := detectDaemonRole(tc.service, false, "/etc/tdns/x.yaml")
 			switch {
 			case tc.want != "" && (err != nil || got != tc.want):
 				t.Errorf("detectDaemonRole(%q): role %q, err = %v; want %q", tc.service, got, err, tc.want)
@@ -1031,7 +1030,7 @@ func TestNameOfADrivenAndAReplacedDaemonIsRefused(t *testing.T) {
 		{"", "/etc/tdns/tdns-mpsigner-agent.yaml", `the file name "tdns-mpsigner-agent.yaml"`},
 		{"WEST", "/etc/tdns/tdns-mpsigner-agent2.yaml", `the file name "tdns-mpsigner-agent2.yaml"`},
 	} {
-		got, _, err := detectDaemonRole(tc.service, tc.service != "", false, tc.path)
+		got, _, err := detectDaemonRole(tc.service, false, tc.path)
 		if want := tc.path + ": " + tc.what + "\n" + two; err == nil || err.Error() != want {
 			t.Errorf("%s %s: role %q, err = %v; want\n%s", tc.service, tc.path, got, err, want)
 			continue
@@ -1052,7 +1051,7 @@ func TestNameOfADrivenAndAReplacedDaemonIsRefused(t *testing.T) {
 			"service.name says signer but the file name suggests combiner or tdns-agent; using signer"},
 		{"TDNS-MP-SIGNER", "/etc/tdns/tdns-mp-signer.yaml", ""},
 	} {
-		got, warn, err := detectDaemonRole(tc.service, true, false, tc.path)
+		got, warn, err := detectDaemonRole(tc.service, false, tc.path)
 		if err != nil || got != "signer" || warn != tc.warn {
 			t.Errorf("%s %s: role %q, warning %q, err = %v; want signer, warning %q", tc.service, tc.path, got, warn, err, tc.warn)
 		}

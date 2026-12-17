@@ -29,7 +29,8 @@ and one IPv6 address and serves a single zone as primary.
 
 ```yaml
 service:
-   name:  TDNS-AUTH               # required
+   name:    TDNS-AUTH                              # required
+   binary:  /usr/local/libexec/tdns-auth           # the program that runs this config
 
 listeners:
    addresses:   [ 127.0.0.1:5354, '[::1]:5354' ]   # required
@@ -79,7 +80,16 @@ refuse its own secondaries until you say otherwise. See
 Zones are usually kept in a separate file and pulled in with `include:`; see
 [`auth-zones.sample.yaml`](../cmdv2/auth/auth-zones.sample.yaml).
 
-**Generating one.** `tdns-cli config mwe --role auth` writes a complete
+**`service.binary` is the program that runs the config.** The daemon does
+not run it: at start it logs a warning when it is not the program running
+(or not an absolute path), and a note when it is not set; it never refuses
+to start over it. `tdns-cli config add` makes it the entry's `command:`,
+the program `daemon start` runs; without it, `config add` needs
+`--command`. See
+[Adding a daemon](multi-instance-cli.md#adding-a-daemon-config-add).
+
+**Generating one.** `tdns-cli config mwe --role auth --command
+/usr/local/libexec/tdns-auth` writes a complete
 config of this kind to `/etc/tdns/tdns-auth.yaml`, with a certificate, a
 signed and an unsigned example zone and their zone files, and adds the
 daemon's entry to the CLI config. `--name test` writes
