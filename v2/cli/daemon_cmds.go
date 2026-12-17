@@ -351,8 +351,8 @@ func roleLaunch(ad *ApiDetails, role, bin string) (path, from string, err error)
 	if p, exact, ok := programNamed(daemonName(ad.ConfigFile), progs); ok {
 		switch {
 		case p.role != role:
-			refusal := configRefusal(ad, fmt.Sprintf("is named for %s, a daemon of the %s role, but the entry's role is %s.",
-				p.name, p.role, role), otherRoleFix(p.role))
+			refusal := wrongRoleRefusal(ad, fmt.Sprintf("is named for %s, a daemon of the %s role, but the entry's role is %s.",
+				p.name, p.role, role), p.role)
 			filed, rerr := configRole(ad.ConfigFile)
 			switch {
 			case rerr != nil:
@@ -366,9 +366,8 @@ func roleLaunch(ad *ApiDetails, role, bin string) (path, from string, err error)
 		case exact:
 			return filepath.Join(filepath.Dir(bin), p.name), fromConfigName, nil
 		}
-		return "", "", configRefusal(ad, fmt.Sprintf("has %s in its name, but only a config named %s (or %s) picks that program; the %s role's binary is %s.",
-			p.name, p.name+filepath.Ext(ad.ConfigFile), p.name+"2"+filepath.Ext(ad.ConfigFile), role, own),
-			"set command: <path to "+p.name+"> in the entry.")
+		return "", "", programRefusal(ad, fmt.Sprintf("has %s in its name, but only a config named %s (or %s) picks that program; the %s role's binary is %s.",
+			p.name, p.name+filepath.Ext(ad.ConfigFile), p.name+"2"+filepath.Ext(ad.ConfigFile), role, own), p.name, bin)
 	}
 	name, rerr := configServiceName(ad.ConfigFile)
 	if rerr != nil {
@@ -380,11 +379,11 @@ func roleLaunch(ad *ApiDetails, role, bin string) (path, from string, err error)
 	case !ok || p.role == role && !p.alt:
 		return bin, def, nil
 	case p.role != role:
-		return "", "", configRefusal(ad, fmt.Sprintf("has service.name %s: it is %s's config, a daemon of the %s role, but the entry's role is %s.",
-			name, p.name, p.role, role), otherRoleFix(p.role))
+		return "", "", wrongRoleRefusal(ad, fmt.Sprintf("has service.name %s: it is %s's config, a daemon of the %s role, but the entry's role is %s.",
+			name, p.name, p.role, role), p.role)
 	}
-	return "", "", configRefusal(ad, fmt.Sprintf("has service.name %s: it is %s's config, and the %s role's binary is %s.",
-		name, p.name, role, own), "set command: <path to "+p.name+"> in the entry.")
+	return "", "", programRefusal(ad, fmt.Sprintf("has service.name %s: it is %s's config, and the %s role's binary is %s.",
+		name, p.name, role, own), p.name, bin)
 }
 
 // fromConfigName is the from of launchCommandWith for the program the
@@ -495,9 +494,38 @@ func otherRoleFix(role string) string {
 
 // configRefusal is a refusal of roleLaunch for the entry ad: its config
 // file on a line of its own, then why and the fix, wrapped at 72.
-func configRefusal(ad *ApiDetails, why, fix string) error {
-	return fmt.Errorf("entry %q cannot start its daemon: its config file\n   %s\n%s\n%s", ad.Name, ad.ConfigFile,
-		strings.Join(wrapText(why, 72), "\n"), strings.Join(wrapText("Fix: "+fix, 72), "\n"))
+func configRefusal(ad *ApiDetails, why, fix string) launchRefusal {
+	head := fmt.Sprintf("entry %q cannot start its daemon: its config file\n   %s\n%s", ad.Name, ad.ConfigFile,
+		strings.Join(wrapText(why, 72), "\n"))
+	return launchRefusal{error: errors.New(head + "\n" + strings.Join(wrapText("Fix: "+fix, 72), "\n")), head: head}
+}
+
+// wrongRoleRefusal is configRefusal for a config of a daemon of another
+// role, role.
+func wrongRoleRefusal(ad *ApiDetails, why, role string) launchRefusal {
+	r := configRefusal(ad, why, otherRoleFix(role))
+	r.role = role
+	return r
+}
+
+// programRefusal is configRefusal for a config of program, one of the
+// role's other programs; bin is the role's binary, next to which
+// roleLaunch looks for program.
+func programRefusal(ad *ApiDetails, why, program, bin string) launchRefusal {
+	r := configRefusal(ad, why, "set command: <path to "+program+"> in the entry.")
+	r.program, r.path = program, filepath.Join(filepath.Dir(bin), program)
+	return r
+}
+
+// launchRefusal is a refusal of roleLaunch: the text start and restart
+// print, and what config add needs to give its own fix instead
+// (addLaunchRefusal): head, the text less its Fix: line; the role the
+// config is a daemon of, for a config of another role's; else the
+// program that runs it, and path, where roleLaunch would run it from.
+// Neither for a config that could not be read.
+type launchRefusal struct {
+	error
+	head, role, program, path string
 }
 
 // unreadConfig is roleLaunch's refusal of an entry whose config file it
