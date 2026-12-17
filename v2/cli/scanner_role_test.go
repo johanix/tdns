@@ -57,7 +57,7 @@ func TestConfigAddMakesTheScannerEntry(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := ApiDetails{Name: "scanner", Role: "scanner", BaseURL: d.url, ConfigFile: d.cfg,
-				Pins: []string{apiCertPinOf(t, d.cfg)}}
+				Pins: []string{apiCertPinOf(t, d.cfg)}, Command: roleCommand("scanner")}
 			if tc.running {
 				want.Pins = []string{d.srvPin}
 			}

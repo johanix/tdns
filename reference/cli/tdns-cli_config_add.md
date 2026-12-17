@@ -9,15 +9,15 @@ scanner) and adds one apiservers: entry for that daemon to the CLI
 config. Run it as root on the daemon's host: it asks the daemon over its
 local admin socket.
 
-  tdns-cli config add /etc/tdns/tdns-auth2.yaml
+  tdns-cli config add --name auth2 /etc/tdns/tdns-auth2.yaml
 
 The daemon type comes from service.name (or, for tdns-imr, from having
 an imrengine: block and no service: block), and failing that from the
 file name; --role overrides it. An entry's name is the command word that
-reaches it. The first daemon of a type is named after the type ("auth",
-"agent", "imr", "scanner": tdns-cli auth ...). Any further one is named
-after the file (tdns-auth2.yaml -> auth2) unless --name says otherwise,
-reached as "tdns-cli auth2 ...".
+reaches it. The first daemon of a type is named after the type by
+default ("auth", "agent", "imr", "scanner": tdns-cli auth ...). Any
+further one needs a name of its own, given with --name or asked for
+(below): --name auth2 is reached as "tdns-cli auth2 ...".
 
 A running daemon takes TLS clients once its access file is there:
 <config dir>/<config name>-access.yaml, or apiserver.access-file. The
@@ -50,6 +50,7 @@ tdns-cli config add <daemon-config.yaml> [flags]
 
 ```
       --client-name string   your name in the daemon's access file (default: operator)
+      --command string       the program daemon start runs for the entry (written as its command:)
       --dry-run              show what would be done; enrol nothing, change nothing
       --file string          file to add the entry to, if the apiservers: list is not in the CLI config itself (an include or cli.localconfig)
   -h, --help                 help for add
