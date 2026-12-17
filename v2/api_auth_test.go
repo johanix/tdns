@@ -255,6 +255,26 @@ func TestApiAuthRoles(t *testing.T) {
 
 // A file that cannot be used at start-up closes the TCP API; DNS and the
 // socket are unaffected.
+// The refusal names the command as sent, trimmed, and "this request"
+// for a body whose command cannot be read: never the sentinel the
+// middleware uses for one, a NUL byte and all (cubic on #1363).
+func TestApiAuthRefusalNamesTheCommandSent(t *testing.T) {
+	certs, pins := clientCerts(t, "anna")
+	e := newAuthEnv(t, "clients:\n  - {name: anna, pin: "+pins["anna"]+", role: read-only}\n", certs)
+	e.rtr.HandleFunc("/api/v1/keystore", func(w http.ResponseWriter, r *http.Request) {}).Methods("POST")
+	for _, tc := range []struct {
+		name, path, body, want string
+	}{
+		{"malformed body", "/api/v1/t-rw", `{"Command":`, "this request needs admin, which"},
+		{"a subcommand alone", "/api/v1/keystore", `{"SubCommand":"list"}`, "list needs admin, which"},
+	} {
+		st, got := e.call(t, tc.path, "anna", tc.body)
+		if st != http.StatusForbidden || !strings.HasPrefix(got, tc.want) || strings.Contains(got, "\x00") {
+			t.Errorf("%s: %d %q; want 403 starting %q", tc.name, st, got, tc.want)
+		}
+	}
+}
+
 func TestApiAuthBrokenAccessFileAtStart(t *testing.T) {
 	e := newAuthEnv(t, "clients:\n  - {name: anna, pin: x, role: read-only}\n", nil)
 	if st, body := e.call(t, "/api/v1/t-ro", "", ""); st != 503 || !strings.Contains(body, "local admin socket") {

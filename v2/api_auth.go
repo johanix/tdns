@@ -297,9 +297,10 @@ func (conf *Config) apiAuthMiddleware() mux.MiddlewareFunc {
 				lgApi.Info("api request denied", "client", id.Name, "role", id.Role, "route", route, "command", what, "needs", need)
 				// The refusal names the command, not the route: the
 				// operator knows what they ran (Johan, 2026-12-17). The
-				// route is in the log line above.
-				named := what
-				if named == "" {
+				// route is in the log line above. A command that could
+				// not be read (unknownCommand) is not named.
+				named := strings.TrimSpace(what)
+				if named == "" || cmd == unknownCommand || sub == unknownCommand {
 					named = "this request"
 				}
 				if need == RoleAdmin {
