@@ -430,7 +430,7 @@ func TestRolesFileBecomesTheRolesEntry(t *testing.T) {
 // hard-coded auth's nor the tool's first role's default (Johan,
 // 2026-12-17: no guessing of paths), but the placeholder; also when the
 // tool drives no role.
-func TestAdviceNamesTheToolsFirstRole(t *testing.T) {
+func TestAdviceForAMissingCliConfigNamesThePlaceholder(t *testing.T) {
 	asDownstreamTool(t)
 	root := &cobra.Command{Use: "tdns-mpcli"}
 	cfgCmd := NewCliConfigCmd()

@@ -233,9 +233,9 @@ type LogConf struct {
 }
 
 type ServiceConf struct {
-	// Name is required of every daemon but tdns-imr, whose config needs
-	// no service: block (ValidateConfig validates the section for the
-	// other app types only): an imr config whose service: block holds
+	// Name is required where ValidateConfig validates the service:
+	// section: not for tdns-imr, tdns-reporter or the CLI, whose configs
+	// need no service: block. An imr config whose service: block holds
 	// only binary: is valid.
 	Name string `validate:"required"`
 	// Binary is the absolute path of the program that runs this config

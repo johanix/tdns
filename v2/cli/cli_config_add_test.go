@@ -433,6 +433,9 @@ func TestAddRefusesWhereARemoteEntryHasTheAddress(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `entry "west" is a remote entry for this daemon`) {
 		t.Errorf("got %+v, %v; want the add refused", res, err)
 	}
+	if c := d.commands(); c != "" {
+		t.Errorf("the daemon was asked %q", c)
+	}
 	d.unchanged(t, string(before))
 }
 
