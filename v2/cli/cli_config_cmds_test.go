@@ -508,6 +508,16 @@ func TestReadDaemonApi(t *testing.T) {
 		t.Errorf("failed include: err = %v, want it to name both the missing addresses and the include failure", err)
 	}
 
+	// An include that replaces a main-file value the daemon would not
+	// decode: read as the daemon reads it, with the include's value, and
+	// no warning (CodeRabbit on #1363).
+	writeFile(t, filepath.Join(dir, "listeners.yaml"), "listeners:\n   addresses: [ 127.0.0.1:53 ]\n   udp-sockets: 2\n")
+	p7 := filepath.Join(dir, "tdns-auth7.yaml")
+	writeFile(t, p7, daemonYAML("TDNS-AUTH", "127.0.0.1:9007", "listeners:\n   udp-sockets: many\ninclude:\n   - listeners.yaml\n"))
+	if got, err = ReadDaemonApi(p7, ""); err != nil || got.MainOnly != "" || len(got.Warnings) != 0 {
+		t.Errorf("an include replacing a main-file value: %+v, %v", got, err)
+	}
+
 	// Missing pieces are errors that say which.
 	p4 := filepath.Join(dir, "tdns-auth4.yaml")
 	writeFile(t, p4, "service:\n   name: TDNS-AUTH\n")
@@ -522,6 +532,27 @@ func TestReadDaemonApi(t *testing.T) {
 }
 
 // --------------------------------------------------------------- config add
+
+// A daemon config whose include: does not read is refused: from the main
+// file alone, the command: an entry keeps may be the program an include
+// replaces (CodeRabbit on #1363).
+func TestConfigAddRefusesAConfigReadWithoutItsInclude(t *testing.T) {
+	env := newAddEnv(t)
+	p := env.daemon(t, "tdns-auth.yaml", "TDNS-AUTH", "127.0.0.1:8989")
+	writeFile(t, filepath.Join(env.dir, "svc.yaml"), "service:\n   binary: [ /elsewhere\n")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, p, string(data)+"include:\n   - svc.yaml\n")
+	_, err = env.add(t, p, nil)
+	if err == nil || !strings.Contains(flat(err.Error()), "does not read with its include: files") {
+		t.Errorf("got %v; want the add refused", err)
+	}
+	if _, serr := os.Stat(env.cli); serr == nil {
+		t.Error("the refused add wrote the CLI config")
+	}
+}
 
 type addEnv struct {
 	dir, cli string

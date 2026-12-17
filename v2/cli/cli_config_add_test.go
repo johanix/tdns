@@ -116,7 +116,7 @@ func serviceBinaryLine() string {
 	if testDaemonBinary == "" {
 		return ""
 	}
-	return "   binary: " + testDaemonBinary + "\n"
+	return "   binary: " + yamlScalar(testDaemonBinary) + "\n"
 }
 
 // start serves the local admin socket: the daemon is up.
@@ -420,6 +420,63 @@ func TestAddRefusesACommandOtherThanServiceBinary(t *testing.T) {
 	d.unchanged(t, string(before))
 }
 
+// config add on the daemon's host, with a remote entry for its address in
+// the CLI config, is refused: the remote entry has no command:, so it is
+// no entry that starts or restarts the daemon (CodeRabbit on #1363).
+func TestAddRefusesWhereARemoteEntryHasTheAddress(t *testing.T) {
+	d := newAddDaemon(t, true)
+	cli := "apiservers:\n   - name: west\n     role: auth\n     remote: true\n     baseurl: " + d.url + "\n     pins: [ " + d.srvPin + " ]\n"
+	raw, _ := os.ReadFile(d.cli)
+	writeFile(t, d.cli, string(raw)+cli)
+	before, _ := os.ReadFile(d.cli)
+	res, err := d.add(t, func(o *AddOptions) { o.Name = "auth" })
+	if err == nil || !strings.Contains(err.Error(), `entry "west" is a remote entry for this daemon`) {
+		t.Errorf("got %+v, %v; want the add refused", res, err)
+	}
+	d.unchanged(t, string(before))
+}
+
+// --command with a program that is not an absolute path is refused: start
+// would look for a bare name in $PATH, and a check here in the current
+// directory, where a file of that name may be (CodeRabbit on #1363).
+func TestAddRefusesACommandThatIsNotAnAbsolutePath(t *testing.T) {
+	d := newAddDaemon(t, true)
+	d.withServiceBinary(t, "")
+	before, _ := os.ReadFile(d.cli)
+	here := t.TempDir()
+	executable(t, filepath.Join(here, "tdns-auth"), 0o755)
+	t.Chdir(here)
+	for _, cmd := range []string{"tdns-auth", "./tdns-auth --debug"} {
+		_, err := d.add(t, func(o *AddOptions) { o.Name, o.Command = "auth", cmd })
+		if err == nil || !strings.Contains(err.Error(), "is not an absolute path") {
+			t.Errorf("--command %q: %v; want it refused", cmd, err)
+		}
+	}
+	d.unchanged(t, string(before))
+}
+
+// --command and service.binary are one program when they open one file,
+// as the system follows the path: a symlink followed by ".." leads where
+// the link points, not back where it is (CodeRabbit on #1363).
+func TestAddComparesTheFilesTheProgramsOpen(t *testing.T) {
+	d := newAddDaemon(t, true)
+	before, _ := os.ReadFile(d.cli)
+	dir := filepath.Dir(testDaemonBinary)
+	other := filepath.Join(t.TempDir(), "other")
+	executable(t, filepath.Join(other, filepath.Base(testDaemonBinary)), 0o755)
+	os.MkdirAll(filepath.Join(other, "sub"), 0o755)
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(other, "sub"), link); err != nil {
+		t.Fatal(err)
+	}
+	cmd := link + "/../" + filepath.Base(testDaemonBinary)
+	_, err := d.add(t, func(o *AddOptions) { o.Name, o.Command = "auth", cmd })
+	if err == nil || !strings.Contains(err.Error(), "name two programs") {
+		t.Errorf("--command %s: %v; want it refused", cmd, err)
+	}
+	d.unchanged(t, string(before))
+}
+
 // A daemon config with no service.binary, and no --command: refused before
 // the daemon is asked anything, with the lines to add to the daemon config
 // and the run with --command; nothing is written. With --command the
@@ -432,7 +489,8 @@ func TestAddWithoutServiceBinary(t *testing.T) {
 	before, _ := os.ReadFile(d.cli)
 	_, err := d.add(t, func(o *AddOptions) { o.Name = "auth" })
 	want := textAfter("Error: ", d.cfg+" has no service.binary, the program that runs its daemon, and no --command was given; nothing was written.") + "\n" +
-		"Fix: add the program to the daemon config:\n" +
+		"Fix: add the program to the daemon config, as binary: under its service:\n" +
+		"block (make the block only if it has none):\n" +
 		"   service:\n" +
 		"      binary: <path to the binary>\n" +
 		"then run this again:\n"
@@ -463,8 +521,8 @@ func TestAddWithoutServiceBinary(t *testing.T) {
 	}
 	var sb strings.Builder
 	printAddResult(&sb, res, false, d.cli)
-	note := "Note: " + d.cfg + " has no service.binary."
-	lines := "\n         service:\n            binary: " + testDaemonBinary + "\n"
+	note := "Note: " + d.cfg + " has no service.binary. Add the entry's program to it, as binary: under its service: block (make the block only if it has none),"
+	lines := "\n         service:\n            binary: " + yamlScalar(testDaemonBinary) + "\n"
 	if out := sb.String(); !strings.Contains(strings.ReplaceAll(out, "\n      ", " "), note) || !strings.Contains(out, lines) {
 		t.Errorf("output:\n%s\nwant the note %q and the lines%s", out, note, lines)
 	}

@@ -537,12 +537,11 @@ cmdloop:
 // openUpdateKeyDB opens the key database `zone update create` signs from
 // (updateKeyDB picks it), and exits if it cannot be opened.
 func openUpdateKeyDB(role string) *tdns.KeyDB {
+	// A remote entry's daemon reports a path on its own host, which is no
+	// database here: it is not asked.
+	ad := apiDetailsForRole(role)
+	remote := ad != nil && ad.Remote
 	reported := func() string {
-		// A remote entry's daemon reports a path on its own host, which
-		// is no database here.
-		if ad := apiDetailsForRole(role); ad != nil && ad.Remote {
-			return ""
-		}
 		api, err := GetApiClient(role, false)
 		if err != nil {
 			return ""
@@ -553,19 +552,32 @@ func openUpdateKeyDB(role string) *tdns.KeyDB {
 		}
 		return resp.DBFile
 	}
-	dbFile, note := updateKeyDB(role, viper.GetString("db.file"), isInstanceRole(role), reported)
+	dbFile, note := updateKeyDB(role, viper.GetString("db.file"), isInstanceRole(role), remote, reported)
 	if note != "" && (tdns.Globals.Verbose || strings.HasPrefix(note, "Warning")) {
 		fmt.Println(note)
 	}
 	kdb, err := tdns.NewKeyDB(dbFile, false, nil)
 	if err != nil {
 		fmt.Printf("Error from NewKeyDB(): %v\n", err)
-		fmt.Printf("Hint: set 'db: file: <path>' in the CLI config, or ensure the configured\n")
-		fmt.Printf("      %s server's /config status returns a non-empty DBFile.\n", role)
-		fmt.Printf("      Or sign with a keyfile (--key), which needs no database.\n")
+		fmt.Print(keyDBHint(role, remote))
 		os.Exit(1)
 	}
 	return kdb
+}
+
+// keyDBHint is what to do when no key database opens for role's update:
+// for a remote entry, whose daemon is not asked, a database here or a
+// keyfile.
+func keyDBHint(role string, remote bool) string {
+	if remote {
+		return fmt.Sprintf("Hint: %s is a remote entry: its daemon's DB file is on its own host,\n", role) +
+			"      so it is not asked for. Set 'db: file: <path>' in the CLI config\n" +
+			"      to a key database on this host, or sign with a keyfile (--key),\n" +
+			"      which needs no database.\n"
+	}
+	return "Hint: set 'db: file: <path>' in the CLI config, or ensure the configured\n" +
+		fmt.Sprintf("      %s server's /config status returns a non-empty DBFile.\n", role) +
+		"      Or sign with a keyfile (--key), which needs no database.\n"
 }
 
 // updateKeyDB picks the key database `zone update create` signs from, and a
@@ -576,15 +588,22 @@ func openUpdateKeyDB(role string) *tdns.KeyDB {
 // wins, as it always has, and the server's reported DBFile is the fallback.
 // For a named instance (agent2) the instance's own reported DBFile comes
 // first: db.file would sign agent2's update with another daemon's keys. Only
-// when the instance cannot report one is db.file used, with a warning.
-func updateKeyDB(role, shared string, instance bool, reported func() string) (string, string) {
+// when the instance cannot report one is db.file used, with a warning. A
+// remote entry's daemon is not asked (remote): its DB file is on its own
+// host.
+func updateKeyDB(role, shared string, instance, remote bool, reported func() string) (string, string) {
 	if shared != "" && !instance {
 		return shared, ""
 	}
-	if f := reported(); f != "" {
-		return f, fmt.Sprintf("Using DB file from %s server config: %s", role, f)
+	if !remote {
+		if f := reported(); f != "" {
+			return f, fmt.Sprintf("Using DB file from %s server config: %s", role, f)
+		}
 	}
-	if instance && shared != "" {
+	switch {
+	case instance && shared != "" && remote:
+		return shared, fmt.Sprintf("Warning: %s is a remote entry, so its DB file is not asked for; using db.file from the CLI config (%s), which may be another daemon's", role, shared)
+	case instance && shared != "":
 		return shared, fmt.Sprintf("Warning: %s did not report its DB file; using db.file from the CLI config (%s), which may be another daemon's", role, shared)
 	}
 	return shared, ""

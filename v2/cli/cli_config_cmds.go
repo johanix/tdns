@@ -329,6 +329,14 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The entry keeps what it is given (its command:, from service.binary,
+	// and its address): from the main file alone that may be what an
+	// include replaces, and a later run would leave it as it is.
+	if info.MainOnly != "" {
+		return nil, errors.New(textAfter("Error: ", fmt.Sprintf(
+			"%s does not read with its include: files (%s), so what the daemon runs is not known; nothing was written. Fix the include, and run this again:",
+			info.ConfigFile, info.MainOnly)) + "\n" + commandLines(retryAdd(o, o.ClientName), 3))
+	}
 	if err := needSocket(info, "config add"); err != nil {
 		return nil, err
 	}
@@ -728,11 +736,12 @@ func knownEntry(o AddOptions, res *AddResult, existing []ApiDetails, info *Daemo
 		sameAddr := hp != "" && addrs[hp]
 		if e.Remote {
 			// A remote entry that reaches this daemon by one of its
-			// addresses is its entry: left alone, with nothing for
-			// config update to do (it takes only --rename for one).
+			// addresses is no local entry for it: it has no command:,
+			// so daemon start and restart cannot use it. Two entries
+			// for one daemon would confuse every other command.
 			if sameAddr {
-				res.AlreadyKnown = e.Name
-				return true, nil
+				return false, fmt.Errorf("entry %q is a remote entry for this daemon (%s), and a remote entry cannot start or restart it; nothing was written. To manage the daemon from its own host, remove that entry from the CLI config by hand, and run this again",
+					e.Name, e.BaseURL)
 			}
 			continue
 		}
@@ -1083,7 +1092,7 @@ func entryCommand(o AddOptions, info *DaemonApi, entry ApiDetails) (command, add
 		retry.Command = binaryPlaceholder
 		again := o
 		return "", "", errors.New(textAfter("Error: ", cfg+" has no service.binary, the program that runs its daemon, and no --command was given; nothing was written.") + "\n" +
-			"Fix: add the program to the daemon config:\n" +
+			strings.Join(wrapText("Fix: add the program to the daemon config, as binary: under its service: block (make the block only if it has none):", 72), "\n") + "\n" +
 			"   service:\n" +
 			"      binary: " + binaryPlaceholder + "\n" +
 			"then run this again:\n" + commandLines(retryAdd(again, o.ClientName), 3) + "\n" +
@@ -1100,7 +1109,7 @@ func entryCommand(o AddOptions, info *DaemonApi, entry ApiDetails) (command, add
 		return "", "", errors.New(textAfter("Error: ", fmt.Sprintf("entry %q cannot start its daemon: %v", entry.Name, perr)) + "\n" +
 			addFix("give config add the program to run, with --command:", retry, o.ClientName))
 	}
-	if sb != "" && o.Command != "" && bin != "" && resolvedPath(bin) != resolvedPath(sb) {
+	if sb != "" && o.Command != "" && bin != "" && !samePrograms(bin, sb) {
 		without := o
 		without.Command = ""
 		return "", "", fmt.Errorf("%s\n   --command:       %s\n   service.binary:  %s\n%s\n%s\n%s",
@@ -1583,7 +1592,7 @@ func addBinaryNote(cfg, program string, first bool) string {
 	if first {
 		lead = "\n"
 	}
-	text := wrapText(cfg+" has no service.binary. Add the entry's program to it, so that the two agree and the daemon checks it at start:", 66)
+	text := wrapText(cfg+" has no service.binary. Add the entry's program to it, as binary: under its service: block (make the block only if it has none), so that the two agree and the daemon checks it at start:", 66)
 	return lead + "Note: " + strings.Join(text, "\n      ") + "\n" +
 		"         service:\n" +
 		"            binary: " + yamlScalar(program) + "\n"

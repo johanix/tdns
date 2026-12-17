@@ -359,6 +359,10 @@ func remoteAddress(info *DaemonApi, o RemoteCreateOptions) (string, error) {
 		return "", errors.New(textAfter("Error: ", fmt.Sprintf("--host %s is loopback: on the CLI host that is the CLI host itself. Give an address of this host that the CLI host reaches, or a name for one:", o.Host)) +
 			"\n" + commandLines(withHost(hostPlaceholder), 3))
 	}
+	if isUnspecifiedHost(host) {
+		return "", errors.New(textAfter("Error: ", fmt.Sprintf("--host %s is every address of this host, not one the CLI host reaches. Give an address of this host that the CLI host reaches, or a name for one:", o.Host)) +
+			"\n" + commandLines(withHost(hostPlaceholder), 3))
+	}
 	for _, la := range specific {
 		if sameHost(host, la.host) {
 			return apiBaseURL(net.JoinHostPort(host, la.port))

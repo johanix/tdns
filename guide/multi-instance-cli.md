@@ -131,9 +131,9 @@ service:
 
 - `service.binary`, and no `--command`: `command:` is `service.binary`.
 - `service.binary` and `--command`: `--command` is written when its
-  program is the same file (symlinks resolved), so that it can carry
-  arguments. Another program is refused, naming both; nothing is
-  written.
+  program opens the same file (as the system follows the path, symlinks
+  and `..` included), so that it can carry arguments. Another program is
+  refused, naming both; nothing is written.
 - No `service.binary`, and no `--command`: refused, nothing written.
   The refusal prints the lines to add to the daemon config, and the same
   `config add` with `--command <path to the binary>`.
@@ -141,12 +141,13 @@ service:
   `--command`, and `config add` prints the lines to add to the daemon
   config, with that program. It never edits the daemon config itself.
 
-Either way the program must be an executable file, as `daemon start`
-checks it, or nothing is written. A `service.binary` that is not an
-absolute path is refused too. The daemon itself checks `service.binary`
-at start: it logs a warning when it is not the program running (or not
-an absolute path), and a note when it is not set. It never refuses to
-start over it.
+Either way the program must be the absolute path of an executable file,
+as `daemon start` checks it, or nothing is written: a bare name would be
+looked for in `$PATH`, wherever `daemon start` runs. A `service.binary`
+that is not an absolute path is refused too. The daemon itself checks
+`service.binary` at start: it logs a warning when it is not the program
+running (or not an absolute path), and a note when it is not set. It
+never refuses to start over it.
 
 If the daemon refuses, or the request over TCP fails, nothing is written and
 the output says why, with the command to run again. A pin the daemon added
@@ -454,12 +455,15 @@ instance (`tdns-auth` built as a second binary; see
 names `tdns-signer`.
 
 An entry with no `command:` is incomplete. Both commands refuse it
-before they ask, stop or start anything, the daemon running or not:
+before they ask, stop or start anything, the daemon running or not, and
+say what to add to the entry, which keeps its name and pins: the
+daemon config's `service.binary` when it has one, else a placeholder:
 
 ```
-Error: entry "auth2" is incomplete: it has no command:. Remove it from
-the CLI config, then add it again on the daemon's host:
-   tdns-cli config add <daemon-config.yaml>
+Error: entry "auth2" is incomplete: it has no command:. Add its command:
+to it in the CLI config, the program that runs its daemon; the entry
+keeps its name and pins:
+   command: <path to the binary>
 ```
 
 Both commands also check the program and the config file before they

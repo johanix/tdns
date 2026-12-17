@@ -206,11 +206,12 @@ func TestConfigMwePathsAndEntries(t *testing.T) {
 		}
 	}
 	// The ports given are the ports written; else the role's.
-	if got := daemonPorts(auth.Path); got[8990] != "apiserver.addresses" || got[5355] != "listeners.addresses" {
-		t.Errorf("tdns-auth.yaml ports: %v", got)
+	if got, err := daemonPorts(auth.Path); err != nil || got[8990] != "apiserver.addresses" || got[5355] != "listeners.addresses" {
+		t.Errorf("tdns-auth.yaml ports: %v, %v", got, err)
 	}
-	if p, got := ImrMweGenerator().Ports, daemonPorts(imr.Path); got[p.API] == "" || got[p.DNS] == "" {
-		t.Errorf("tdns-imr.yaml default ports: %v", got)
+	ip := ImrMweGenerator().Ports
+	if got, err := daemonPorts(imr.Path); err != nil || got[ip.API] == "" || got[ip.DNS] == "" {
+		t.Errorf("tdns-imr.yaml default ports: %v, %v", got, err)
 	}
 	for _, p := range []string{"zones/tdns-auth/signed.example.zone", "certs/tdns-auth.crt", "certs/tdns-imr.key"} {
 		if _, err := os.Stat(filepath.Join(f.dir, p)); err != nil {
@@ -660,6 +661,24 @@ func TestConfigMwePortsInABracketedDir(t *testing.T) {
 	_, err := RunConfigMwe(f.opts("agent", func(o *mweOptions) { o.ApiPort = 9100 }))
 	if err == nil || !strings.Contains(flat(err.Error()), "tdns-agent-lost.yaml uses it") {
 		t.Errorf("got %v; want the port refused", err)
+	}
+}
+
+// A daemon config beside it that reads but does not decode (here its
+// service.binary is a list) has ports no one knows: refused, not taken
+// for one with none (CodeRabbit on #1363).
+func TestConfigMweRefusesADaemonConfigThatDoesNotDecode(t *testing.T) {
+	f := newMweFixture(t)
+	os.MkdirAll(f.dir, 0o755)
+	writeFile(t, filepath.Join(f.dir, "tdns-auth-typo.yaml"),
+		"service:\n   binary: [ /usr/local/libexec/tdns-auth ]\nlisteners:\n   addresses: [ 127.0.0.1:5353 ]\n")
+	before := f.snapshot(t)
+	_, err := RunConfigMwe(f.opts("agent", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), "tdns-auth-typo.yaml does not read") {
+		t.Errorf("got %v; want the undecodable config refused", err)
+	}
+	if !reflect.DeepEqual(before, f.snapshot(t)) {
+		t.Error("the refused run changed files")
 	}
 }
 

@@ -306,7 +306,7 @@ func launchWarnings(root *cobra.Command, entries []ApiDetails) launchVerdict {
 			lv.warnings = append(lv.warnings, fmt.Sprintf("%s\n   %s\n%s",
 				textAfter("Warning: ", fmt.Sprintf("service.binary in %s (entry %s) is not an absolute path:", cfg, e.Name)), sb,
 				strings.Join(wrapText("Fix: make it the absolute path of the program that runs the daemon.", 72), "\n")))
-		case resolvedPath(sb) != resolvedPath(bin):
+		case !samePrograms(sb, bin):
 			lv.warnings = append(lv.warnings, fmt.Sprintf("%s\n   command:         %s\n   service.binary:  %s\n%s",
 				textAfter("Warning: ", fmt.Sprintf("entry %s and its daemon config %s name two programs:", e.Name, cfg)), bin, sb,
 				strings.Join(wrapText("Fix: correct the one that is wrong. daemon start runs the entry's command:; the daemon warns at start when service.binary is not the program running.", 72), "\n")))

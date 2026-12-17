@@ -418,13 +418,19 @@ func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails)
 		}
 	}
 	seen := map[string]bool{resolvedPath(path): true, resolvedPath(o.CliConfig): true}
+	var unread error
 	fromConfig := func(cfg string) {
 		rp := resolvedPath(cfg)
 		if seen[rp] {
 			return
 		}
 		seen[rp] = true
-		for port, key := range daemonPorts(cfg) {
+		ports, err := daemonPorts(cfg)
+		if err != nil && unread == nil {
+			unread = errors.New(textAfter("Error: ", fmt.Sprintf(
+				"%s does not read (%v), so the ports its daemon uses are not known. Fix it, then run this again; nothing was written.", cfg, err)))
+		}
+		for port, key := range ports {
 			note(port, cfg, key)
 		}
 	}
@@ -455,23 +461,28 @@ func mweCheckPorts(o mweOptions, p MwePorts, path string, existing []ApiDetails)
 				"port %d is taken: %s uses it (%s). Choose another with %s.", c.port, u.who, u.key, c.flag)))
 		}
 	}
-	return nil
+	return unread
 }
 
 // daemonPorts are the ports the daemon config cfg listens on, each with
 // the key that names it: apiserver.addresses, listeners.addresses and
-// listeners.ports. A config that cannot be read has none: whoever cannot
-// read it is told so by config add, which reads it too.
-func daemonPorts(cfg string) map[int]string {
+// listeners.ports. A config that is not there has none, nor has one this
+// user may not read: whoever cannot read it is told so by config add,
+// which reads it too. One that reads but does not decode is an error: its
+// daemon may run on any port.
+func daemonPorts(cfg string) (map[int]string, error) {
 	abs, err := filepath.Abs(cfg)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	v, err := readDaemonView(abs)
-	if err != nil {
-		return nil
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, fs.ErrPermission):
+		return nil, nil
+	case err != nil:
+		return nil, err
 	}
-	return portsOf(v)
+	return portsOf(v), nil
 }
 
 // portsOf is daemonPorts of the config v.

@@ -14,8 +14,10 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tdns "github.com/johanix/tdns/v2"
@@ -184,6 +186,25 @@ func renamedTo(e ApiDetails) string {
 var apiConfig *CliConf
 var allEntries []ApiDetails
 
+// adviceCliConfig is the CLI config a config command checks (adviceFor),
+// which the advice of client construction names; nil when none, and then
+// apiConfig's file. Atomic, and apart from apiConfig: a client built in the
+// background may outlive the check that set it (askEntry's timeout).
+var adviceCliConfig atomic.Pointer[string]
+
+// runCliConfig is the CLI config file the advice of this run names: the
+// one a config command checks, else the one InitApiClients read, else ""
+// (the default).
+func runCliConfig() string {
+	if p := adviceCliConfig.Load(); p != nil {
+		return *p
+	}
+	if c := apiConfig; c != nil {
+		return c.File
+	}
+	return ""
+}
+
 // InitApiClients creates a tdns.ApiClient for every entry in
 // c.ApiServers and stashes them in tdns.Globals.ApiClients. Also
 // parses TSIG keys from c.Keys and records c for later config
@@ -340,8 +361,8 @@ func resolvePending(name string) {
 // would add it.
 func missingEntry(role, clientKey string) error {
 	cfg := DefaultCliConfigFile
-	if apiConfig != nil && apiConfig.File != "" {
-		cfg = apiConfig.File
+	if f := runCliConfig(); f != "" {
+		cfg = f
 	}
 	// Before the rename: config update refuses an entry of a role the tool
 	// does not drive, the --rename too.
@@ -461,11 +482,7 @@ func (r clientRefusal) Error() string {
 // cliForThisRun is the ToolName command for the CLI config this run read:
 // with --config <that file> when it is not the default (#1205).
 func cliForThisRun() string {
-	cfg := ""
-	if apiConfig != nil {
-		cfg = apiConfig.File
-	}
-	return cliFor(cfg)
+	return cliFor(runCliConfig())
 }
 
 // updateFix is the config update command that fixes entry e, in the CLI
@@ -529,8 +546,22 @@ func incompleteAdvice(cfg string, e ApiDetails) (how, fix string) {
 	if e.Remote {
 		return incompleteRemoteHow, remotePrepCmd()
 	}
+	if e.ConfigFile != "" && e.Command == "" && e.Client == (CliClientConf{}) {
+		// Only its command: is missing: added in place, the entry keeps
+		// its name and pins. config add again would need --command
+		// where the daemon config has no service.binary.
+		program := binaryPlaceholder
+		if sb, err := configServiceBinary(e.ConfigFile); err == nil && filepath.IsAbs(sb) {
+			program = yamlScalar(sb)
+		}
+		return incompleteCommandHow, "command: " + program
+	}
 	return incompleteHow, incompleteFix(cfg)
 }
+
+// incompleteCommandHow is what to do with a local entry whose command: is
+// all it lacks, before the line to add.
+const incompleteCommandHow = "Add its command: to it in the CLI config, the program that runs its daemon; the entry keeps its name and pins:"
 
 // entryIncomplete is why e fits neither kind's rule (section 4 of the
 // design of 2026-12-16), or nil. A remote entry (remote: true) is
@@ -592,8 +623,21 @@ func remoteURLProblem(baseurl string) string {
 		return baseurl + " is not https"
 	case isLoopbackHost(u.Hostname()) && !loopbackIsRemote:
 		return baseurl + " is loopback, which is this host"
+	case isUnspecifiedHost(u.Hostname()):
+		return baseurl + " names no host (" + u.Hostname() + " is every address)"
+	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
+		// The requests append their path to the baseurl: after a query
+		// or a fragment it changes nothing.
+		return baseurl + " has a query or a fragment"
 	}
 	return ""
+}
+
+// isUnspecifiedHost says whether host is 0.0.0.0 or ::, which name every
+// address of a host when listened on, and no host to reach.
+func isUnspecifiedHost(host string) bool {
+	a, err := netip.ParseAddr(host)
+	return err == nil && a.WithZone("").Unmap().IsUnspecified()
 }
 
 // loopbackIsRemote lets a test's daemon, which listens on loopback, stand
@@ -614,11 +658,7 @@ func isLoopbackHost(host string) bool {
 // from entryIncomplete), with what to do and the command that starts it.
 // Printed after "Error: ".
 func incompleteRefusal(e ApiDetails, err error) error {
-	cfg := ""
-	if apiConfig != nil {
-		cfg = apiConfig.File
-	}
-	how, fix := incompleteAdvice(cfg, e)
+	how, fix := incompleteAdvice(runCliConfig(), e)
 	why := strings.TrimPrefix(err.Error(), "the entry is incomplete: ")
 	return errors.New(textAfter("Error: ", fmt.Sprintf("entry %q is incomplete: %s. %s", e.Name, why, how)) +
 		"\n" + commandLines(fix, 3))
@@ -934,7 +974,13 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 		}
 		cert, err := loadClientCert(cc)
 		if err != nil {
-			return nil, "", tcpRefusal(e, clientRefusal{entry: e.Name, why: err.Error(), fix: cliForThisRun() + " client init"})
+			// A remote entry's pair is its own: client init makes the
+			// CLI config's, and leaves this one as it is.
+			fix := cliForThisRun() + " client init"
+			if e.Remote {
+				fix = "mend the remote pair, or remove both files and make the entry again, starting with " + remotePrepCmd()
+			}
+			return nil, "", tcpRefusal(e, clientRefusal{entry: e.Name, why: err.Error(), fix: fix})
 		}
 		o.ClientCert = cert
 	case strings.HasPrefix(lower, "http://"):

@@ -563,8 +563,12 @@ func TestRemoteEntryCompleteness(t *testing.T) {
 		}
 		how, fix := incompleteAdvice("/etc/tdns/tdns-cli.yaml", e)
 		wantFix := ToolName + " config add " + daemonConfigPlaceholder
-		if e.Remote {
+		switch {
+		case e.Remote:
 			wantFix = ToolName + " config remote prep"
+		case e.ConfigFile != "" && e.Command == "" && e.Client == (CliClientConf{}):
+			// Its command: is all it lacks: added in place.
+			wantFix = "command: " + binaryPlaceholder
 		}
 		if !strings.HasSuffix(fix, wantFix) || how == "" {
 			t.Errorf("%s: advice %q, %q; want %q", tc.name, how, fix, wantFix)
@@ -714,5 +718,62 @@ func TestCommandLinesFirstFlag(t *testing.T) {
 	}
 	if got := commandLines("tdns-cli config add --name imr2 /etc/tdns/tdns-imr2.yaml", 3); got != "   tdns-cli config add --name imr2 /etc/tdns/tdns-imr2.yaml" {
 		t.Errorf("short: %q", got)
+	}
+}
+
+// --host 0.0.0.0 or :: is every address of the daemon's host, not one
+// the CLI host reaches: refused before anything is enrolled (CodeRabbit on
+// #1363).
+func TestRemoteCreateRefusesAnUnspecifiedHost(t *testing.T) {
+	for _, tc := range []struct{ addrs, host string }{
+		{"0.0.0.0:8989", "0.0.0.0"},
+		{"[::]:8989", "::"},
+		{"[::]:8989", "[::]"},
+	} {
+		info := &DaemonApi{ConfigFile: "/etc/tdns/tdns-auth.yaml", Addresses: []string{tc.addrs}}
+		got, err := remoteAddress(info, RemoteCreateOptions{DaemonConfig: info.ConfigFile, Pin: pinOf("x"), Host: tc.host})
+		if err == nil || !strings.Contains(err.Error(), "is every address of this host") {
+			t.Errorf("%s, --host %q: %q, %v; want it refused", tc.addrs, tc.host, got, err)
+		}
+	}
+}
+
+// A remote baseurl takes no query, no fragment and no unspecified host:
+// the requests append their path to it, and 0.0.0.0 reaches no daemon
+// (CodeRabbit on #1363).
+func TestRemoteURLProblemRefusesQueryFragmentAndNoHost(t *testing.T) {
+	for _, u := range []string{
+		"https://daemon.example:8989/api/v1/ping?ignored=",
+		"https://daemon.example:8989/api/v1?",
+		"https://daemon.example:8989/api/v1#x",
+		"https://0.0.0.0:8989/api/v1",
+		"https://[::]:8989/api/v1",
+	} {
+		if remoteURLProblem(u) == "" {
+			t.Errorf("%s: no problem; want one", u)
+		}
+	}
+	if p := remoteURLProblem("https://daemon.example:8989/api/v1"); p != "" {
+		t.Errorf("a plain baseurl: %q", p)
+	}
+}
+
+// A remote entry whose pair does not load is told to mend that pair, or
+// make the entry again; client init, which makes the CLI config's own
+// pair, would leave it as it is (CodeRabbit on #1363).
+func TestRemotePairThatDoesNotLoad(t *testing.T) {
+	dir := t.TempDir()
+	a := CliClientConf{Cert: filepath.Join(dir, "a.crt"), Key: filepath.Join(dir, "a.key")}
+	b := CliClientConf{Cert: filepath.Join(dir, "b.crt"), Key: filepath.Join(dir, "b.key")}
+	for _, cc := range []CliClientConf{a, b} {
+		if _, _, err := ensureClientCert(cc.Cert, cc.Key, remoteOpName, defaultClientCertAlg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := ApiDetails{Name: "west", Role: "auth", Remote: true, BaseURL: "https://192.0.2.10:8989/api/v1",
+		Pins: []string{pinOf("s")}, Client: CliClientConf{Cert: a.Cert, Key: b.Key}}
+	_, _, err := buildApiClient(e, CliClientConf{}, "", "")
+	if err == nil || !strings.Contains(err.Error(), remotePrepCmd()) || strings.Contains(err.Error(), "client init") {
+		t.Errorf("got %v; want the remote pair's fix", err)
 	}
 }

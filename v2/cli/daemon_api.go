@@ -48,6 +48,10 @@ type DaemonApi struct {
 	// Warnings are things worth telling the operator that did not stop the
 	// read.
 	Warnings []string
+	// MainOnly is why the config did not read with its include: files,
+	// when it did not: the rest was read from the main file alone, whose
+	// values an include may replace. "" when it read whole.
+	MainOnly string
 }
 
 // ReadDaemonApi reads the apiserver: block, and works out which kind of daemon
@@ -83,17 +87,19 @@ func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 		return nil, fmt.Errorf("%w (%s)", err, strings.Join(out.Warnings, "; "))
 	}
 
-	// The main file alone first, so a main file that does not parse is
-	// reported as itself and not as an include problem.
-	v, err := tdns.ReadDaemonConfigView(abs, true)
+	// The config as the daemon reads it, with its include: files, first:
+	// an include may replace a main-file value the daemon never decodes.
+	// When that does not read, the main file alone; a main file that does
+	// not read either is reported as itself, not as an include problem.
+	v, err := tdns.ReadDaemonConfigView(abs, false)
 	if err != nil {
-		return nil, err
-	}
-	if full, err := tdns.ReadDaemonConfigView(abs, false); err != nil {
+		main, merr := tdns.ReadDaemonConfigView(abs, true)
+		if merr != nil {
+			return nil, merr
+		}
+		v, out.MainOnly = main, err.Error()
 		out.Warnings = append(out.Warnings, fmt.Sprintf(
 			"include: processing failed (%v); read the apiserver: block from the main file only", err))
-	} else {
-		v = full
 	}
 
 	out.Addresses = v.ApiServer.Addresses

@@ -263,13 +263,15 @@ func TestRestartRefusesBeforeTheStop(t *testing.T) {
 // before the daemon is asked anything, running or not: nothing is
 // stopped, nothing started, and no other program stands in for the
 // missing command: (Johan, 2026-12-17). The refusal is the one every
-// command gives an incomplete entry: remove it, then config add it again.
+// command gives an incomplete entry: here, add its command: in place,
+// which keeps the entry's name and pins (CodeRabbit on #1363).
 func TestStartAndRestartRefuseAnEntryWithoutCommand(t *testing.T) {
 	dir := shortSockDir(t)
 	writeFile(t, filepath.Join(dir, "tdns-auth.yaml"), logBlock+"service:\n   name: TDNS-AUTH\n")
-	want := "Error: entry \"auth\" is incomplete: it has no command:. Remove it from\n" +
-		"the CLI config, then add it again on the daemon's host:\n" +
-		"   tdns-cli config add <daemon-config.yaml>\n"
+	want := "Error: entry \"auth\" is incomplete: it has no command:. Add its command:\n" +
+		"to it in the CLI config, the program that runs its daemon; the entry\n" +
+		"keeps its name and pins:\n" +
+		"   command: <path to the binary>\n"
 	for _, args := range []string{"start -W 1", "restart"} {
 		for _, running := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, running %v", args, running), func(t *testing.T) {

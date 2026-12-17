@@ -167,18 +167,23 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 }
 
 // commandProblem is why the command: of e, a complete local entry, cannot
-// start its daemon, as start and restart check it: it cannot be split, it
-// names no program (blanks), or its program is not an executable file. ""
-// when it can.
+// start its daemon, as start and restart check it, with its config-file:
+// as they give it: it cannot be split, its --config names another config
+// file, it names no program (blanks), or its program is not an absolute
+// path of an executable file. "" when it can.
 func commandProblem(e ApiDetails) string {
-	bin, _, err := daemonCommandLine(e.Command, nil)
+	var flags []string
+	if e.ConfigFile != "" {
+		flags = []string{"--config", e.ConfigFile}
+	}
+	bin, _, err := daemonCommandLine(e.Command, flags)
 	if err != nil {
 		return err.Error()
 	}
 	if bin == "" {
 		return "its command: names no program"
 	}
-	if p := binaryProblem(bin); p != "" {
+	if p := programPathProblem(bin); p != "" {
 		return "its command: " + bin + " " + p
 	}
 	return ""
@@ -234,16 +239,12 @@ func askDaemons(cfg string, vs []entryVerdict, entries []ApiDetails, cc CliClien
 // the commands that client construction advises name (cliForThisRun),
 // until the returned undo: the config commands read theirs themselves,
 // with no InitApiClients to record it, so they would name the default.
-// Set before any daemon is asked, and undone once they all are.
+// Set before any daemon is asked, and undone once they all are. apiConfig
+// is left as it is: a client still being built after a timeout reads the
+// advice atomically (adviceCliConfig), not a global being restored.
 func adviceFor(cfg string) func() {
-	saved := apiConfig
-	c := CliConf{}
-	if saved != nil {
-		c = *saved
-	}
-	c.File = cfg
-	apiConfig = &c
-	return func() { apiConfig = saved }
+	saved := adviceCliConfig.Swap(&cfg)
+	return func() { adviceCliConfig.Store(saved) }
 }
 
 // pingResult is how an entry's daemon answered a ping (askEntry).

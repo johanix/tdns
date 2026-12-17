@@ -287,8 +287,8 @@ func TestEntryVerdictsLocalCommand(t *testing.T) {
 	none := e
 	none.Command = ""
 	if v := verdict(none); v.Verdict != verdictFailure || v.Why != "the entry is incomplete: it has no command:" ||
-		v.Fix != ToolName+" config add "+daemonConfigPlaceholder {
-		t.Errorf("no command: %+v, want incomplete, and config add again", v)
+		v.Fix != "command: "+binaryPlaceholder {
+		t.Errorf("no command: %+v, want incomplete, and its command: to add", v)
 	}
 
 	gone := e
@@ -441,5 +441,75 @@ func TestConfigCheckNameSocketShowsNoCertificate(t *testing.T) {
 	if out := sb.String(); err != nil || failed || !strings.HasPrefix(out, "imr: ok ("+sock+")") ||
 		!strings.Contains(out, "\nPins:           1\n") {
 		t.Errorf("failed %v, err %v:\n%s", failed, err, out)
+	}
+}
+
+// A command: whose --config names another file than the entry's
+// config-file: fails the verdict, as start refuses it; one that names the
+// same file, or none, passes (CodeRabbit on #1363).
+func TestCommandProblemTakesTheConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "tdns-auth")
+	executable(t, bin, 0o755)
+	main := filepath.Join(dir, "main.yaml")
+	for _, tc := range []struct {
+		command string
+		bad     bool
+	}{
+		{bin + " --config " + filepath.Join(dir, "other.yaml"), true},
+		{bin + " --config " + main, false},
+		{bin, false},
+		{"tdns-auth", true},
+	} {
+		p := commandProblem(ApiDetails{Name: "auth", ConfigFile: main, Command: tc.command})
+		if (p != "") != tc.bad {
+			t.Errorf("command: %s: %q; want a problem %v", tc.command, p, tc.bad)
+		}
+	}
+}
+
+// adviceFor makes the advice name the checked CLI config, and its undo
+// the one before, without touching apiConfig: a client still being built
+// after askEntry's timeout reads the advice while the undo runs, and must
+// not race it (CodeRabbit on #1363; run with -race to see the race).
+func TestAdviceForLeavesApiConfigAlone(t *testing.T) {
+	saved := apiConfig
+	t.Cleanup(func() { apiConfig = saved })
+	apiConfig = nil
+	undo := adviceFor("/srv/cli/checked.yaml")
+	if apiConfig != nil {
+		t.Errorf("adviceFor set apiConfig to %+v", apiConfig)
+	}
+	if got := cliForThisRun(); !strings.Contains(got, "--config /srv/cli/checked.yaml") {
+		t.Errorf("advice during the check: %q", got)
+	}
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 1000; i++ {
+			_ = cliForThisRun()
+		}
+		close(done)
+	}()
+	undo()
+	<-done
+	if got := cliForThisRun(); got != cliFor("") {
+		t.Errorf("advice after the undo: %q, want %q", got, cliFor(""))
+	}
+}
+
+// A local entry whose command: is all it lacks is told to add it in
+// place, from its daemon config's service.binary, not to be removed and
+// added again (CodeRabbit on #1363).
+func TestIncompleteRefusalAddsTheCommandInPlace(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "tdns-auth.yaml")
+	writeFile(t, cfg, "service:\n   binary: /usr/local/libexec/tdns-auth\napiserver:\n   addresses: [ 127.0.0.1:1 ]\n")
+	e := ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg}
+	err := incompleteRefusal(e, entryIncomplete(e))
+	if s := err.Error(); !strings.Contains(s, "command: /usr/local/libexec/tdns-auth") || strings.Contains(s, "Remove it") {
+		t.Errorf("got:\n%s\nwant the command: line to add, and no removal", s)
+	}
+	writeFile(t, cfg, "apiserver:\n   addresses: [ 127.0.0.1:1 ]\n")
+	if s := incompleteRefusal(e, entryIncomplete(e)).Error(); !strings.Contains(s, "command: "+binaryPlaceholder) {
+		t.Errorf("no service.binary:\n%s\nwant the placeholder", s)
 	}
 }

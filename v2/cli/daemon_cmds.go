@@ -252,10 +252,35 @@ func programProblem(entry, bin string) string {
 	if bin == "" {
 		return textAfter("Error: ", fmt.Sprintf("entry %q cannot start its daemon: its command: names no program.", entry))
 	}
-	if p := binaryProblem(bin); p != "" {
+	if p := programPathProblem(bin); p != "" {
 		return fmt.Sprintf("%s\n   %s\n%s.", textAfter("Error: ", fmt.Sprintf("entry %q cannot start its daemon: the program of its command:", entry)), bin, p)
 	}
 	return ""
+}
+
+// programPathProblem is what keeps bin, the program of a command:, from
+// being the one start runs: a path that is not absolute (start would look
+// for a bare name in $PATH, and this check in the current directory, and
+// either depends on where it runs), or binaryProblem's. "" when nothing
+// does.
+func programPathProblem(bin string) string {
+	if !filepath.IsAbs(bin) {
+		return "is not an absolute path"
+	}
+	return binaryProblem(bin)
+}
+
+// samePrograms says whether a and b, two program paths, open one file:
+// each stat'ed as given, so a symlink followed by ".." is followed as the
+// system follows it. When either cannot be stat'ed, their resolved paths
+// are compared instead.
+func samePrograms(a, b string) bool {
+	fa, ea := os.Stat(a)
+	fb, eb := os.Stat(b)
+	if ea == nil && eb == nil {
+		return os.SameFile(fa, fb)
+	}
+	return resolvedPath(a) == resolvedPath(b)
 }
 
 // daemonBinaryProblem is programProblem with its fix, or nil. start and
@@ -479,8 +504,8 @@ func lifecycleSocketClient(role string, ad *ApiDetails, err error) (*tdns.ApiCli
 // its daemon is on another host (a remote entry), or when it is incomplete
 // (entryIncomplete): start and restart run the entry's command:, on its
 // config-file:, and nothing else (Johan, 2026-12-17). An entry with no
-// command: gets the refusal every command gives an incomplete entry: remove
-// it, then config add it again, which writes one.
+// command: gets the refusal every command gives an incomplete entry, which
+// says to add its command: (incompleteAdvice).
 func lifecycleCommandEntry(role string) *ApiDetails {
 	ad := lifecycleEntry(role)
 	if err := needDaemonHost(ad); err != nil {
