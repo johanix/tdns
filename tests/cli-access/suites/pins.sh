@@ -34,9 +34,12 @@ suite_pins() {
 	o=$(out P1-noverify); ncli_remote pins authnoverify ping > "$o" 2>&1
 	if newcli; then
 		# #1202 names the CLI config in the fix when it is not the default;
-		# #1361 names the CLI as it was run ($0), here $RIG/bin/tdns-cli.
-		# The fix may be printed over lines: joined first.
-		[ "$(rc_of "$o")" = 1 ] && grep -q '^Error: not connecting to authnoverify:' "$o" && flat "$o" | sed 's/ \\ / /g' | grep -Eq "Fix: ([^ ]*/)?tdns-cli (--config $RIG/ncli/pins.yaml )?config (add|update authnoverify --repin)" && ! grep -q 'pongs:' "$o"
+		# #1361 names the CLI as it was run ($0), here $RIG/bin/tdns-cli,
+		# which such a build's config add --help says too. An older build
+		# names tdns-cli. The fix may be printed over lines: joined first.
+		tool=tdns-cli
+		"$BIN/tdns-cli" config add --help 2>&1 | grep -q "$RIG/bin/tdns-cli" && tool=$RIG/bin/tdns-cli
+		[ "$(rc_of "$o")" = 1 ] && grep -q '^Error: not connecting to authnoverify:' "$o" && flat "$o" | sed 's/ \\ / /g' | grep -Eq "Fix: $tool (--config $RIG/ncli/pins.yaml )?config (add|update authnoverify --repin)" && ! grep -q 'pongs:' "$o"
 	else
 		[ "$(rc_of "$o")" != 0 ] && grep -q 'does not verify the daemon' "$o" && ! grep -q 'pongs:' "$o"
 	fi

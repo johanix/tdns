@@ -103,7 +103,7 @@ func MweFilesFor(path string) MweFiles {
 // mweGeneratedBy is the command line that generates the MWE of role, as
 // the config's comments name it.
 func mweGeneratedBy(role string) string {
-	return ToolName + " config mwe --role " + role
+	return toolCmd() + " config mwe --role " + role
 }
 
 // mweBinaryProblem is why command, config mwe's --command, cannot be the
@@ -246,7 +246,7 @@ func newMweTemplate(role, path, binary string, ports MwePorts) mweTemplate {
 		role:      role,
 		binary:    yamlScalar(binary),
 		generated: mweGeneratedBy(role),
-		check:     ToolName + " " + role + " config check --serverconfig <this file>",
+		check:     toolCmd() + " " + role + " config check --serverconfig <this file>",
 		files:     MweFilesFor(path),
 		ports:     ports,
 	}

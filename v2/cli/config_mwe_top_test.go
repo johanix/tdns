@@ -7,6 +7,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -352,6 +353,33 @@ func TestAddStoppedDaemonPin(t *testing.T) {
 	}
 	if res.Update == "" {
 		t.Error("no config update --cert to enrol once the daemon runs")
+	}
+
+	// apiserver.certfile: its pin, not the default pair's, which is there
+	// too (cubic on #1358).
+	ocert, okey := filepath.Join(f.base, "own", "api.crt"), filepath.Join(f.base, "own", "api.key")
+	if err := os.MkdirAll(filepath.Dir(ocert), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureSelfSignedCert(ocert, okey); err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := filepath.Join(f.base, "tdns-auth2.yaml")
+	writeFile(t, cfg2, "service:\n   name: TDNS-AUTH\n   binary: "+f.bins["auth"]+"\napiserver:\n   addresses: [ 127.0.0.1:7001 ]\n   certfile: "+ocert+"\n   keyfile: "+okey+"\n")
+	withApiCert(t, cfg2)
+	odata, _ := os.ReadFile(ocert)
+	opin, err := pemCertPin(odata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opin == apiCertPinOf(t, cfg2) {
+		t.Fatal("the two certificates have one pin")
+	}
+	if _, err := AddDaemonConfig(AddOptions{CliConfig: f.cli, DaemonConfig: cfg2, Name: "auth2"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustEntries(t, f.cli); len(got) != 2 || got[1].Name != "auth2" || !reflect.DeepEqual(got[1].Pins, []string{opin}) {
+		t.Errorf("entries %+v; want auth2 pinned to its certfile's %s", got, opin)
 	}
 }
 
@@ -837,4 +865,87 @@ func hasNote(notes []string, lead string) bool {
 		}
 	}
 	return false
+}
+
+// A client pair this user may not read is refused before anything is
+// written: it is not taken for a pair that is not there yet, which config
+// mwe would make once the MWE's files are written (cubic on #1357).
+func TestConfigMweRefusesAnUnreadableClientPair(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	f := newMweFixture(t)
+	me := filepath.Dir(f.certPath)
+	if err := os.MkdirAll(me, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(me, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(me, 0o700) })
+	_, err := RunConfigMwe(f.opts("auth", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), f.certPath) || !strings.Contains(flat(err.Error()), "nothing was written") {
+		t.Fatalf("an unreadable client pair: %v, want a refusal naming %s, with nothing written", err, f.certPath)
+	}
+	if _, serr := os.Lstat(mwePath(f.dir, "auth")); !errors.Is(serr, fs.ErrNotExist) {
+		t.Errorf("the daemon config was written (%v)", serr)
+	}
+}
+
+// A failure once the MWE's files are written says how to finish: config
+// mwe does not write over the files it wrote, so running it again is
+// refused, and the config add it would have run comes next (cubic on
+// #1357). Here the client certificate cannot be written.
+func TestConfigMweSaysHowToGoOnAfterItsFilesAreWritten(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into any directory")
+	}
+	f := newMweFixture(t)
+	me := filepath.Dir(f.certPath)
+	if err := os.MkdirAll(me, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(me, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(me, 0o700) })
+	path := mwePath(f.dir, "auth")
+	_, err := RunConfigMwe(f.opts("auth", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), " config add --name auth "+path) {
+		t.Fatalf("the client certificate cannot be written: %v, want the config add that finishes", err)
+	}
+	if _, serr := os.Lstat(path); serr != nil {
+		t.Errorf("the daemon config is not there (%v): the failure is meant to come after it is written", serr)
+	}
+}
+
+// One file of the default API pair is refused, as the daemon refuses it:
+// a key without its certificate is not a daemon that has not started yet,
+// and a certificate without its key is not one it serves (cubic on #1358).
+// Nothing is written.
+func TestAddStoppedDaemonHalfDefaultPair(t *testing.T) {
+	for _, keep := range []string{"cert", "key"} {
+		t.Run(keep, func(t *testing.T) {
+			f := newMweFixture(t)
+			cfg := filepath.Join(f.base, "tdns-auth.yaml")
+			writeFile(t, cfg, "service:\n   name: TDNS-AUTH\n   binary: "+f.bins["auth"]+"\napiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
+			withApiCert(t, cfg)
+			cert, key := tdns.ApiCertPaths(cfg)
+			gone := key
+			if keep == "key" {
+				gone = cert
+			}
+			if err := os.Remove(gone); err != nil {
+				t.Fatal(err)
+			}
+			before := f.snapshot(t)
+			_, err := AddDaemonConfig(AddOptions{CliConfig: f.cli, DaemonConfig: cfg, Name: "auth"})
+			if want := tdns.HalfApiCertPairError(cert, key, keep == "cert").Error(); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("only the %s of the default pair: %v, want %q", keep, err, want)
+			}
+			if !reflect.DeepEqual(before, f.snapshot(t)) {
+				t.Error("the refused add changed files")
+			}
+		})
+	}
 }

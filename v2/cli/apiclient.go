@@ -938,7 +938,13 @@ func buildApiClient(cfg string, e ApiDetails, cc CliClientConf, sock, sockNote s
 	case e.BaseURL == "" && sockNote != "":
 		return nil, "", errors.New(sockNote)
 	case e.BaseURL == "" && e.ConfigFile == "":
-		return nil, "", fmt.Errorf("entry %q is incomplete: it has neither config-file: nor baseurl", e.Name)
+		// The fix config list and config update give for it (incompleteFix),
+		// in the CLI config cfg.
+		if err := noConfigFile(e); !errors.Is(err, errIncomplete) {
+			return nil, "", fmt.Errorf("entry %q: %w", e.Name, err)
+		}
+		return nil, "", fmt.Errorf("entry %q is incomplete: it has neither config-file: nor baseurl.\n%s\n%s",
+			e.Name, incompleteHow, commandLines(incompleteFix(cfg), 3))
 	case e.BaseURL == "":
 		return nil, "", fmt.Errorf("entry %q has no baseurl, and the local admin socket of its daemon\n(config-file: %s) cannot be used: only root can open it, and\nthe daemon must be running", e.Name, e.ConfigFile)
 	case ForceTCP && strings.HasPrefix(e.BaseURL, "unix://"):
