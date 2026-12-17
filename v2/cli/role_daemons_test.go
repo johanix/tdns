@@ -156,14 +156,14 @@ func TestRoleWithoutRecordIsAHardError(t *testing.T) {
 	// The fixes printed for an entry with no config-file: give way to the
 	// record error.
 	pinned := ApiDetails{Name: "watcher", BaseURL: "https://127.0.0.1:8999/api/v1", Pins: []string{"b2xk"}}
-	r := pinRefusal(ApiDetails{Name: "watcher"}, "its entry has no pin")
+	r := pinRefusal("", ApiDetails{Name: "watcher"}, "its entry has no pin")
 	isRecordError("pinRefusal", r)
 	if r.fix != "" || strings.Contains(r.Error(), "config update") {
 		t.Errorf("pinRefusal = %+v, want no fix", r)
 	}
-	_, _, err = buildApiClient(pinned, CliClientConf{}, "", "")
+	_, _, err = buildApiClient("", pinned, CliClientConf{}, "", "")
 	isRecordError("buildApiClient (pinned)", err)
-	_, _, err = buildApiClient(ApiDetails{Name: "watcher", BaseURL: "http://127.0.0.1:8999/api/v1"}, CliClientConf{}, "", "")
+	_, _, err = buildApiClient("", ApiDetails{Name: "watcher", BaseURL: "http://127.0.0.1:8999/api/v1"}, CliClientConf{}, "", "")
 	isRecordError("buildApiClient (http)", err)
 	_, _, err = entryFix(DefaultCliConfigFile, pinned)
 	isRecordError("entryFix", err)
@@ -745,16 +745,16 @@ func TestNoRepairForARoleNotDriven(t *testing.T) {
 		{Name: "auth"},
 		{Name: "imr2", Role: "imr", ConfigFile: "/etc/tdns/tdns-imr2.yaml"},
 	} {
-		if fix, err := updateFix(e, "--repin"); err == nil || fix != "" {
+		if fix, err := updateFix("", e, "--repin"); err == nil || fix != "" {
 			t.Errorf("updateFix(%+v) = %q, %v; want no fix", e, fix, err)
 		}
-		r := pinRefusal(e, "its entry has no pin")
+		r := pinRefusal("", e, "its entry has no pin")
 		if r.fix != "" || strings.Contains(r.Error(), "config update") || !strings.Contains(r.Error(), "tdns-mpcli does not drive") {
 			t.Errorf("pinRefusal(%+v) = %+v, want no fix and the reason", e, r)
 		}
 	}
 	// A driven entry keeps its fix.
-	if r := pinRefusal(ApiDetails{Name: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner.yaml"}, "x"); r.fix != "tdns-mpcli config update signer --cert" {
+	if r := pinRefusal("", ApiDetails{Name: "signer", ConfigFile: "/etc/tdns/tdns-mpsigner.yaml"}, "x"); r.fix != "tdns-mpcli config update signer --cert" {
 		t.Errorf("pinRefusal(signer) = %+v", r)
 	}
 }
@@ -774,7 +774,7 @@ func TestUndrivenEntryGetsAClientWithoutARecord(t *testing.T) {
 		{Name: "watcher", BaseURL: "https://127.0.0.1:8999/api/v1", Pins: []string{pinOf("s")}},
 		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: []string{pinOf("a")}},
 	} {
-		ac, _, err := buildApiClient(e, cc, "", "")
+		ac, _, err := buildApiClient("", e, cc, "", "")
 		if err != nil || ac == nil || ac.BaseUrl != e.BaseURL {
 			t.Errorf("buildApiClient(%s) = %+v, %v; want its client", e.Name, ac, err)
 		}

@@ -512,7 +512,7 @@ func lifecycleCommandEntry(role string) *ApiDetails {
 		fatalf("%v", err)
 	}
 	if err := entryIncomplete(*ad); err != nil {
-		fatalf("%v", incompleteRefusal(*ad, err))
+		fatalf("%v", incompleteRefusal(runCliConfig(), *ad, err))
 	}
 	return ad
 }

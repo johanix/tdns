@@ -1180,7 +1180,7 @@ func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retr
 			return disabledClient(cfg, c.Name, info, list.File, retry, exists)
 		}
 		*steps = append(*steps, "Your client certificate is enrolled already, as "+c.Name+" ("+c.Role+")")
-		ok, err := tcpCheck(*entry, cc)
+		ok, err := tcpCheck(cfg, *entry, cc)
 		if err != nil {
 			return fmt.Errorf("your client certificate is enrolled as %q, but a request over TCP to\n%s failed: %v\nNothing was written. Once that is fixed, run this again:\n%s",
 				c.Name, entry.BaseURL, err, commandLines(retry, 3))
@@ -1207,7 +1207,7 @@ func enrol(sock *tdns.ApiClient, cfg string, cc CliClientConf, client, cmd, retr
 	if len(ans.ServerPins) > 0 {
 		entry.Pins = ans.ServerPins
 	}
-	ok, err := tcpCheck(*entry, cc)
+	ok, err := tcpCheck(cfg, *entry, cc)
 	if err != nil {
 		// What the daemon said stays: a pin there already but disabled is
 		// refused over TCP, and only its answer says to enable it.
@@ -1274,9 +1274,10 @@ func samePair(cfg, target string, out []byte, cc CliClientConf, client, cmd, ret
 }
 
 // tcpCheck makes one request (ping) over TCP to e's baseurl, as e says: its
-// pins, and the client certificate. It says how, as ping does.
-func tcpCheck(e ApiDetails, cc CliClientConf) (string, error) {
-	api, _, err := buildApiClient(e, cc, "", "")
+// pins, and the client certificate. It says how, as ping does. A refusal's
+// fix names the CLI config cfg.
+func tcpCheck(cfg string, e ApiDetails, cc CliClientConf) (string, error) {
+	api, _, err := buildApiClient(cfg, e, cc, "", "")
 	if err != nil {
 		return "", err
 	}

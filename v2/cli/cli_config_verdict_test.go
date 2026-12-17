@@ -388,7 +388,7 @@ func TestAskEntryTimeoutCoversSocket(t *testing.T) {
 	daemonCfg := filepath.Join(t.TempDir(), "tdns-imr.yaml")
 	writeFile(t, daemonCfg, daemonYAML("", "127.0.0.1:8085", "   socket: "+sock+"\n"))
 	start := time.Now()
-	r := askEntry(ApiDetails{Name: "imr", ConfigFile: daemonCfg}, CliClientConf{}, 200*time.Millisecond)
+	r := askEntry("", ApiDetails{Name: "imr", ConfigFile: daemonCfg}, CliClientConf{}, 200*time.Millisecond)
 	if took := time.Since(start); took > 2*time.Second || r.err != "no answer within 200ms" {
 		t.Errorf("took %s: %+v", took, r)
 	}
@@ -468,32 +468,86 @@ func TestCommandProblemTakesTheConfigFile(t *testing.T) {
 	}
 }
 
-// adviceFor makes the advice name the checked CLI config, and its undo
-// the one before, without touching apiConfig: a client still being built
-// after askEntry's timeout reads the advice while the undo runs, and must
-// not race it (CodeRabbit on #1363; run with -race to see the race).
-func TestAdviceForLeavesApiConfigAlone(t *testing.T) {
-	saved := apiConfig
-	t.Cleanup(func() { apiConfig = saved })
-	apiConfig = nil
-	undo := adviceFor("/srv/cli/checked.yaml")
-	if apiConfig != nil {
-		t.Errorf("adviceFor set apiConfig to %+v", apiConfig)
+// Two checks at once, of two CLI configs: each daemon's verdict names the
+// CLI config its own check read, though the other check runs while that
+// daemon's client is built. The checked config is passed to client
+// construction; no global is swapped for it (CodeRabbit on #1363).
+func TestConcurrentChecksNameTheirOwnConfig(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := cliForThisRun(); !strings.Contains(got, "--config /srv/cli/checked.yaml") {
-		t.Errorf("advice during the check: %q", got)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	savedDir, savedTCP := tdns.DefaultApiSocketDir, ForceTCP
+	t.Cleanup(func() { tdns.DefaultApiSocketDir, ForceTCP = savedDir, savedTCP })
+	tdns.DefaultApiSocketDir, ForceTCP = dir, false
+
+	// Each check's daemon holds the question of which config it runs
+	// until the test lets it answer: another daemon's. The entry is then
+	// built for TCP, where it has no pin: the refusal names the fix, a
+	// config update in the checked CLI config.
+	type check struct {
+		cli              string
+		e                ApiDetails
+		v                []entryVerdict
+		arrived, release chan struct{}
+		done             chan struct{}
 	}
-	done := make(chan struct{})
-	go func() {
-		for i := 0; i < 1000; i++ {
-			_ = cliForThisRun()
+	mk := func(name, port string) *check {
+		c := &check{
+			cli:     filepath.Join(dir, name+"-cli.yaml"),
+			v:       []entryVerdict{{Verdict: verdictOK}},
+			arrived: make(chan struct{}),
+			release: make(chan struct{}),
+			done:    make(chan struct{}),
 		}
-		close(done)
-	}()
-	undo()
-	<-done
-	if got := cliForThisRun(); got != cliFor("") {
-		t.Errorf("advice after the undo: %q, want %q", got, cliFor(""))
+		daemon := filepath.Join(dir, name+".yaml")
+		writeFile(t, daemon, daemonYAML("", "127.0.0.1:"+port, ""))
+		c.e = ApiDetails{Name: "imr", BaseURL: "https://127.0.0.1:" + port + "/api/v1", ConfigFile: daemon}
+		ln, err := net.Listen("unix", tdns.ApiSocketPath("", daemon))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var once sync.Once
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			once.Do(func() {
+				c.arrived <- struct{}{}
+				<-c.release
+			})
+			json.NewEncoder(w).Encode(tdns.ConfigResponse{ConfigFile: "/etc/tdns/other.yaml"})
+		})}
+		go srv.Serve(ln)
+		t.Cleanup(func() { srv.Close() })
+		return c
+	}
+	run := func(c *check) {
+		go func() {
+			askDaemons(c.cli, c.v, []ApiDetails{c.e}, CliClientConf{}, 10*time.Second)
+			close(c.done)
+		}()
+	}
+	wait := func(ch chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("no %s within 10s", what)
+		}
+	}
+	a, b := mk("a", "8085"), mk("b", "8086")
+	run(a)
+	wait(a.arrived, "question from a's check")
+	run(b)
+	wait(b.arrived, "question from b's check")
+	// a's client is built while b's check runs.
+	close(a.release)
+	wait(a.done, "end of a's check")
+	close(b.release)
+	wait(b.done, "end of b's check")
+	for _, c := range []*check{a, b} {
+		if got := c.v[0].Why; !strings.Contains(got, cliFor(c.cli)+" config update imr --cert") {
+			t.Errorf("check of %s: %q; want the fix in that CLI config", c.cli, got)
+		}
 	}
 }
 
@@ -504,12 +558,12 @@ func TestIncompleteRefusalAddsTheCommandInPlace(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "tdns-auth.yaml")
 	writeFile(t, cfg, "service:\n   binary: /usr/local/libexec/tdns-auth\napiserver:\n   addresses: [ 127.0.0.1:1 ]\n")
 	e := ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg}
-	err := incompleteRefusal(e, entryIncomplete(e))
+	err := incompleteRefusal("", e, entryIncomplete(e))
 	if s := err.Error(); !strings.Contains(s, "command: /usr/local/libexec/tdns-auth") || strings.Contains(s, "Remove it") {
 		t.Errorf("got:\n%s\nwant the command: line to add, and no removal", s)
 	}
 	writeFile(t, cfg, "apiserver:\n   addresses: [ 127.0.0.1:1 ]\n")
-	if s := incompleteRefusal(e, entryIncomplete(e)).Error(); !strings.Contains(s, "command: "+binaryPlaceholder) {
+	if s := incompleteRefusal("", e, entryIncomplete(e)).Error(); !strings.Contains(s, "command: "+binaryPlaceholder) {
 		t.Errorf("no service.binary:\n%s\nwant the placeholder", s)
 	}
 }

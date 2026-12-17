@@ -374,7 +374,7 @@ func TestRemoteAddWritesACompleteEntry(t *testing.T) {
 	}
 
 	// The client of the entry presents its own pair.
-	api, _, err := newApiClientFor(want, CliClientConf{Cert: d.certPath, Key: strings.TrimSuffix(d.certPath, ".crt") + ".key"})
+	api, _, err := newApiClientFor("", want, CliClientConf{Cert: d.certPath, Key: strings.TrimSuffix(d.certPath, ".crt") + ".key"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -772,7 +772,7 @@ func TestRemotePairThatDoesNotLoad(t *testing.T) {
 	}
 	e := ApiDetails{Name: "west", Role: "auth", Remote: true, BaseURL: "https://192.0.2.10:8989/api/v1",
 		Pins: []string{pinOf("s")}, Client: CliClientConf{Cert: a.Cert, Key: b.Key}}
-	_, _, err := buildApiClient(e, CliClientConf{}, "", "")
+	_, _, err := buildApiClient("", e, CliClientConf{}, "", "")
 	if err == nil || !strings.Contains(err.Error(), remotePrepCmd()) || strings.Contains(err.Error(), "client init") {
 		t.Errorf("got %v; want the remote pair's fix", err)
 	}

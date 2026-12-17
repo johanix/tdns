@@ -732,7 +732,7 @@ var rePinIn = regexp.MustCompile(`has pin (\S+), which is not one of`)
 // or a client the daemon does not take, with what to do and the command
 // that does it. Nothing is written after it.
 func remoteCheck(e ApiDetails, o RemoteAddOptions, pin string) (string, error) {
-	api, _, err := buildApiClient(e, CliClientConf{}, "", "")
+	api, _, err := buildApiClient(o.CliConfig, e, CliClientConf{}, "", "")
 	if err != nil {
 		return "", err
 	}

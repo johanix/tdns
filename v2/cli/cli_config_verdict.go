@@ -197,7 +197,7 @@ func askDaemon(cfg string, v entryVerdict, e ApiDetails, cc CliClientConf, timeo
 	if v.Verdict != verdictOK {
 		return v
 	}
-	r := askEntry(e, cc, timeout)
+	r := askEntry(cfg, e, cc, timeout)
 	v.Asked, v.Warning = true, r.warn
 	if r.err == "" {
 		v.Why, v.TLS = r.how, r.tls
@@ -220,9 +220,10 @@ func askDaemon(cfg string, v entryVerdict, e ApiDetails, cc CliClientConf, timeo
 }
 
 // askDaemons asks the daemons of vs (askDaemon) at once, each within
-// timeout.
+// timeout. cfg, the CLI config they are in, is passed to each client's
+// construction (askEntry): no global names it, so a client still built
+// after its timeout names cfg as well.
 func askDaemons(cfg string, vs []entryVerdict, entries []ApiDetails, cc CliClientConf, timeout time.Duration) {
-	defer adviceFor(cfg)()
 	done := make(chan struct{})
 	for i := range vs {
 		go func(i int) {
@@ -233,18 +234,6 @@ func askDaemons(cfg string, vs []entryVerdict, entries []ApiDetails, cc CliClien
 	for range vs {
 		<-done
 	}
-}
-
-// adviceFor makes cfg, the CLI config a config command checks, the one
-// the commands that client construction advises name (cliForThisRun),
-// until the returned undo: the config commands read theirs themselves,
-// with no InitApiClients to record it, so they would name the default.
-// Set before any daemon is asked, and undone once they all are. apiConfig
-// is left as it is: a client still being built after a timeout reads the
-// advice atomically (adviceCliConfig), not a global being restored.
-func adviceFor(cfg string) func() {
-	saved := adviceCliConfig.Swap(&cfg)
-	return func() { adviceCliConfig.Store(saved) }
 }
 
 // pingResult is how an entry's daemon answered a ping (askEntry).
@@ -264,8 +253,9 @@ type pingResult struct {
 
 // askEntry pings e's daemon, as every other command would reach it,
 // within timeout: building its client (which may ask the daemon on its
-// local admin socket which config it runs) and the ping together.
-func askEntry(e ApiDetails, cc CliClientConf, timeout time.Duration) pingResult {
+// local admin socket which config it runs) and the ping together. cfg is
+// the CLI config e is in, which the fixes of its refusals name.
+func askEntry(cfg string, e ApiDetails, cc CliClientConf, timeout time.Duration) pingResult {
 	deadline := time.After(timeout)
 	type built struct {
 		api  *tdns.ApiClient
@@ -275,7 +265,7 @@ func askEntry(e ApiDetails, cc CliClientConf, timeout time.Duration) pingResult 
 	}
 	bc := make(chan built, 1)
 	go func() {
-		api, warn, err := newApiClientFor(e, cc)
+		api, warn, err := newApiClientFor(cfg, e, cc)
 		bc <- built{api, warn, err, err != nil && socketDown(e)}
 	}()
 	var b built

@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	tdns "github.com/johanix/tdns/v2"
@@ -186,19 +185,11 @@ func renamedTo(e ApiDetails) string {
 var apiConfig *CliConf
 var allEntries []ApiDetails
 
-// adviceCliConfig is the CLI config a config command checks (adviceFor),
-// which the advice of client construction names; nil when none, and then
-// apiConfig's file. Atomic, and apart from apiConfig: a client built in the
-// background may outlive the check that set it (askEntry's timeout).
-var adviceCliConfig atomic.Pointer[string]
-
 // runCliConfig is the CLI config file the advice of this run names: the
-// one a config command checks, else the one InitApiClients read, else ""
-// (the default).
+// one InitApiClients read, else "" (the default). A config command reads
+// its CLI config itself, with no InitApiClients, and passes that file to
+// the client construction it does (newApiClientFor's cfg).
 func runCliConfig() string {
-	if p := adviceCliConfig.Load(); p != nil {
-		return *p
-	}
 	if c := apiConfig; c != nil {
 		return c.File
 	}
@@ -246,13 +237,13 @@ func InitApiClients(c *CliConf) error {
 			delete(apiClientWarnings, val.Name)
 			delete(tdns.Globals.ApiClients, val.Name)
 			if val.BaseURL != "" {
-				if ac, _, err := buildApiClient(val, c.Client, "", ""); err == nil {
+				if ac, _, err := buildApiClient(c.File, val, c.Client, "", ""); err == nil {
 					tdns.Globals.ApiClients[val.Name] = ac
 				}
 			}
 			continue
 		}
-		ac, warn, err := newApiClientFor(val, c.Client)
+		ac, warn, err := newApiClientFor(c.File, val, c.Client)
 		if err != nil {
 			apiClientErrors[val.Name] = err
 			delete(tdns.Globals.ApiClients, val.Name)
@@ -337,7 +328,7 @@ func resolvePending(name string) {
 	}
 	delete(socketPending, name)
 	delete(apiClientWarnings, name)
-	ac, warn, err := newApiClientFor(p.e, p.cc)
+	ac, warn, err := newApiClientFor(runCliConfig(), p.e, p.cc)
 	if err != nil {
 		apiClientErrors[name] = err
 		delete(tdns.Globals.ApiClients, name)
@@ -436,13 +427,13 @@ func socketCandidate(e ApiDetails) bool {
 // daemon listens on (a stale address), and the socket was not used (not
 // root, the daemon not running, or --tcp): then that is why, and config
 // update --repin is the fix. It takes the daemon's own address and pins,
-// and enrols nothing.
-func tcpRefusal(e ApiDetails, r clientRefusal) clientRefusal {
+// and enrols nothing. cfg is the CLI config the fix names (updateFix).
+func tcpRefusal(cfg string, e ApiDetails, r clientRefusal) clientRefusal {
 	hp, addrs := addressNotListed(e)
 	if hp == "" {
 		return r
 	}
-	return updateRefusal(e, fmt.Sprintf("its address %s is not one %s listens on (%s)",
+	return updateRefusal(cfg, e, fmt.Sprintf("its address %s is not one %s listens on (%s)",
 		hp, e.ConfigFile, strings.Join(addrs, ", ")), "--repin")
 }
 
@@ -486,11 +477,12 @@ func cliForThisRun() string {
 }
 
 // updateFix is the config update command that fixes entry e, in the CLI
-// config this run read: flag is --cert (your certificate enrolled, the
-// daemon's address and pins taken) or --repin (its new pins taken). An entry
-// without config-file: gets none: it is incomplete (noConfigFile). Nor does
-// an entry of a role the tool does not drive: config update refuses it.
-func updateFix(e ApiDetails, flag string) (string, error) {
+// config cfg ("" the default, cliFor): flag is --cert (your certificate
+// enrolled, the daemon's address and pins taken) or --repin (its new pins
+// taken). An entry without config-file: gets none: it is incomplete
+// (noConfigFile). Nor does an entry of a role the tool does not drive:
+// config update refuses it.
+func updateFix(cfg string, e ApiDetails, flag string) (string, error) {
 	if role := entryRole(e); notDriven(role) {
 		return "", fmt.Errorf("%s does not drive %s", ToolName, role)
 	}
@@ -501,7 +493,7 @@ func updateFix(e ApiDetails, flag string) (string, error) {
 	if e.ConfigFile == "" {
 		return "", noConfigFile(e)
 	}
-	return cliForThisRun() + " config update " + shellQuote(e.Name) + " " + flag, nil
+	return cliFor(cfg) + " config update " + shellQuote(e.Name) + " " + flag, nil
 }
 
 // incompleteEntry is an entry that fits neither the local rule nor the
@@ -655,10 +647,10 @@ func isLoopbackHost(host string) bool {
 }
 
 // incompleteRefusal is the refusal to use e, an incomplete entry (err,
-// from entryIncomplete), with what to do and the command that starts it.
-// Printed after "Error: ".
-func incompleteRefusal(e ApiDetails, err error) error {
-	how, fix := incompleteAdvice(runCliConfig(), e)
+// from entryIncomplete), with what to do and the command that starts it,
+// in the CLI config cfg. Printed after "Error: ".
+func incompleteRefusal(cfg string, e ApiDetails, err error) error {
+	how, fix := incompleteAdvice(cfg, e)
 	why := strings.TrimPrefix(err.Error(), "the entry is incomplete: ")
 	return errors.New(textAfter("Error: ", fmt.Sprintf("entry %q is incomplete: %s. %s", e.Name, why, how)) +
 		"\n" + commandLines(fix, 3))
@@ -694,11 +686,11 @@ func noConfigFile(e ApiDetails) error {
 }
 
 // updateRefusal refuses entry e for why, with the config update (flag) that
-// fixes it (updateFix). When there is no such command, as e's role has no
-// daemon record or is not the tool's, the refusal says so instead of
-// printing a fix.
-func updateRefusal(e ApiDetails, why, flag string) clientRefusal {
-	fix, err := updateFix(e, flag)
+// fixes it in the CLI config cfg (updateFix). When there is no such
+// command, as e's role has no daemon record or is not the tool's, the
+// refusal says so instead of printing a fix.
+func updateRefusal(cfg string, e ApiDetails, why, flag string) clientRefusal {
+	fix, err := updateFix(cfg, e, flag)
 	if err != nil {
 		return clientRefusal{entry: e.Name, why: why + ",\nand " + err.Error()}
 	}
@@ -707,9 +699,9 @@ func updateRefusal(e ApiDetails, why, flag string) clientRefusal {
 
 // pinRefusal refuses entry e for want of a pin: config update --cert gives
 // it the pins of the certificate its daemon serves, with the client
-// certificate enrolled.
-func pinRefusal(e ApiDetails, why string) clientRefusal {
-	return updateRefusal(e, why, "--cert")
+// certificate enrolled, in the CLI config cfg.
+func pinRefusal(cfg string, e ApiDetails, why string) clientRefusal {
+	return updateRefusal(cfg, e, why, "--cert")
 }
 
 // dieOn ends the process on err, which GetApiClient could not get past. A
@@ -750,7 +742,8 @@ var ForceTCP bool
 // comes from the config, but another daemon may hold it (one whose socket:
 // names it), and a command for one daemon must not run, as admin, on
 // another. Otherwise note says why a socket that answered was not used.
-func usableDaemonSocket(e ApiDetails) (sock, note string) {
+// The fix in note is a config update in the CLI config cfg.
+func usableDaemonSocket(cfg string, e ApiDetails) (sock, note string) {
 	if !socketCandidate(e) {
 		return "", ""
 	}
@@ -775,7 +768,7 @@ func usableDaemonSocket(e ApiDetails) (sock, note string) {
 			// e names its config (socketCandidate): the fix needs no
 			// daemon record. An entry of a role the tool does not
 			// drive has none (updateFix): the warning without it.
-			if fix, err := updateFix(e, "--repin"); err == nil {
+			if fix, err := updateFix(cfg, e, "--repin"); err == nil {
 				stale = strings.Join(wrapText(lead+" This fixes the entry:", 63), "\n") + "\n" + commandLines(fix, 3)
 			} else {
 				stale = strings.Join(wrapText(lead, 63), "\n")
@@ -897,8 +890,11 @@ func askIdentity(probe *tdns.ApiClient) (tdns.ConfigResponse, error) {
 // daemon's local admin socket when the entry names the daemon's config and
 // the socket answers (admin, no TLS), else over TCP with the daemon's pins
 // and the client certificate. The warning, if any, is for the operator when
-// the entry is used.
-func newApiClientFor(e ApiDetails, cc CliClientConf) (*tdns.ApiClient, string, error) {
+// the entry is used. cfg is the CLI config e is in, which the fixes in its
+// refusals and warnings name ("" the default): passed in, so that a check
+// of one CLI config, or a client still built after the check gave up on
+// it, names that config and no other.
+func newApiClientFor(cfg string, e ApiDetails, cc CliClientConf) (*tdns.ApiClient, string, error) {
 	// The client recognises the socket scheme only as "unix://"; spelled
 	// any other way it would be taken for TCP. The scheme is
 	// case-insensitive, the path is not.
@@ -908,20 +904,21 @@ func newApiClientFor(e ApiDetails, cc CliClientConf) (*tdns.ApiClient, string, e
 	// The daemon's local admin socket path is in the daemon config
 	// (tdns.ApiSocketPath), not in the CLI config, so the two cannot
 	// disagree.
-	sock, sockNote := usableDaemonSocket(e)
-	return buildApiClient(e, cc, sock, sockNote)
+	sock, sockNote := usableDaemonSocket(cfg, e)
+	return buildApiClient(cfg, e, cc, sock, sockNote)
 }
 
 // buildApiClient builds e's client, over sock when that is set (the daemon's
 // local admin socket, checked by usableDaemonSocket), else over e's own
 // baseurl: https, with the entry's pins and the client certificate. sockNote
-// says why a socket that answered was not used.
-func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdns.ApiClient, string, error) {
+// says why a socket that answered was not used. The fixes name the CLI
+// config cfg (newApiClientFor).
+func buildApiClient(cfg string, e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdns.ApiClient, string, error) {
 	if e.Remote {
 		// Its own pair, never the CLI config's (CliConf.Client), and only
 		// when it is complete: an incomplete remote entry is made again.
 		if err := entryIncomplete(e); err != nil {
-			return nil, "", incompleteRefusal(e, err)
+			return nil, "", incompleteRefusal(cfg, e, err)
 		}
 		cc, sock, sockNote = e.Client, "", ""
 	}
@@ -956,7 +953,7 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 		}
 	case strings.HasPrefix(lower, "https://"):
 		if len(e.Pins) == 0 {
-			return nil, "", tcpRefusal(e, pinRefusal(e, "its entry has no pin of the daemon's certificate,\nso the daemon cannot be verified"))
+			return nil, "", tcpRefusal(cfg, e, pinRefusal(cfg, e, "its entry has no pin of the daemon's certificate,\nso the daemon cannot be verified"))
 		}
 		o.Pins = e.Pins
 		// An entry of a role the tool does not drive gets its client
@@ -964,7 +961,7 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 		// config update refuses it, and its record is not needed. Nor
 		// does a remote entry: config update does not repin one.
 		if !notDriven(entryRole(e)) && !e.Remote {
-			fix, err := updateFix(e, "--repin")
+			fix, err := updateFix(cfg, e, "--repin")
 			if err != nil && !errors.Is(err, errIncomplete) {
 				// A role with no daemon record: a bug in the tool.
 				// An incomplete entry is used, with no fix to name.
@@ -976,15 +973,15 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 		if err != nil {
 			// A remote entry's pair is its own: client init makes the
 			// CLI config's, and leaves this one as it is.
-			fix := cliForThisRun() + " client init"
+			fix := cliFor(cfg) + " client init"
 			if e.Remote {
 				fix = "mend the remote pair, or remove both files and make the entry again, starting with " + remotePrepCmd()
 			}
-			return nil, "", tcpRefusal(e, clientRefusal{entry: e.Name, why: err.Error(), fix: fix})
+			return nil, "", tcpRefusal(cfg, e, clientRefusal{entry: e.Name, why: err.Error(), fix: fix})
 		}
 		o.ClientCert = cert
 	case strings.HasPrefix(lower, "http://"):
-		return nil, "", tcpRefusal(e, updateRefusal(e,
+		return nil, "", tcpRefusal(cfg, e, updateRefusal(cfg, e,
 			fmt.Sprintf("its baseurl %s is plain http, and the\nmanagement API is TLS only", e.BaseURL), "--cert"))
 	default:
 		return nil, "", fmt.Errorf("entry %q: baseurl %s is neither https:// nor unix://", e.Name, e.BaseURL)

@@ -167,7 +167,6 @@ func CheckCliEntry(w io.Writer, root *cobra.Command, cfg string, entries []ApiDe
 		return false, fmt.Errorf("the CLI config %s has no entry named %q.\nThis lists its entries:\n%s", cfg, name,
 			commandLines(cliFor(cfg)+" config list", 3))
 	}
-	defer adviceFor(cfg)()
 	vs := entryVerdicts(root, cfg, entries)
 	var details []string
 	failed := false

@@ -50,7 +50,7 @@ func runPing(role string, cmd *cobra.Command, args []string) {
 				if hp, addrs := addressNotListed(*e); hp != "" {
 					lead := fmt.Sprintf("Error: nothing answers at %s, the address of the entry %q; %s has the daemon on %s.",
 						hp, e.Name, e.ConfigFile, strings.Join(addrs, ", "))
-					fix, ferr := updateFix(*e, "--repin")
+					fix, ferr := updateFix(runCliConfig(), *e, "--repin")
 					if ferr != nil {
 						fatalf("%s\n%v", strings.TrimPrefix(lead, "Error: "), ferr)
 					}

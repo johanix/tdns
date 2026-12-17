@@ -134,7 +134,7 @@ func TestNewApiClientForVerification(t *testing.T) {
 			cc: CliClientConf{Cert: "/nonexistent/c.crt", Key: "/nonexistent/c.key"}, wantErr: "fix: " + ToolName + " client init"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			api, warn, err := newApiClientFor(tc.e, tc.cc)
+			api, warn, err := newApiClientFor("", tc.e, tc.cc)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tc.wantErr)
@@ -177,7 +177,7 @@ func TestEntryUsesTheDaemonSocket(t *testing.T) {
 	e := ApiDetails{Name: "imr", BaseURL: "https://127.0.0.1:8085/api/v1", Pins: []string{pinOf("x")}, ConfigFile: cfg}
 	socketOf := func(t *testing.T, e ApiDetails) string {
 		t.Helper()
-		c, _, err := newApiClientFor(e, cc)
+		c, _, err := newApiClientFor("", e, cc)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -210,7 +210,7 @@ func TestEntryUsesTheDaemonSocket(t *testing.T) {
 	}
 	// A command over the chosen socket names the entry's config, so that a
 	// daemon that took the socket since the check refuses it.
-	c, _, err := newApiClientFor(e, cc)
+	c, _, err := newApiClientFor("", e, cc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,10 +232,10 @@ func TestEntryUsesTheDaemonSocket(t *testing.T) {
 	mu.Lock()
 	runs = "/etc/tdns/other.yaml"
 	mu.Unlock()
-	if c, warn, err := newApiClientFor(e, cc); err != nil || c.Socket != "" || !strings.Contains(warn, "runs /etc/tdns/other.yaml") {
+	if c, warn, err := newApiClientFor("", e, cc); err != nil || c.Socket != "" || !strings.Contains(warn, "runs /etc/tdns/other.yaml") {
 		t.Errorf("another daemon on the socket: socket %q, warning %q, err %v; want TCP and a warning naming it", c.Socket, warn, err)
 	}
-	if _, _, err := newApiClientFor(ApiDetails{Name: "imr", ConfigFile: cfg}, cc); err == nil || !strings.Contains(err.Error(), "runs /etc/tdns/other.yaml") {
+	if _, _, err := newApiClientFor("", ApiDetails{Name: "imr", ConfigFile: cfg}, cc); err == nil || !strings.Contains(err.Error(), "runs /etc/tdns/other.yaml") {
 		t.Errorf("another daemon, socket-only entry: err = %v, want a refusal naming it", err)
 	}
 	mu.Lock()
@@ -244,12 +244,12 @@ func TestEntryUsesTheDaemonSocket(t *testing.T) {
 
 	// --tcp with an entry written as a socket entry: no TCP address to use.
 	ForceTCP = true
-	if _, _, err := newApiClientFor(ApiDetails{Name: "old", BaseURL: "unix://" + sock}, CliClientConf{}); err == nil || !strings.Contains(err.Error(), "no TCP address for --tcp") {
+	if _, _, err := newApiClientFor("", ApiDetails{Name: "old", BaseURL: "unix://" + sock}, CliClientConf{}); err == nil || !strings.Contains(err.Error(), "no TCP address for --tcp") {
 		t.Errorf("--tcp, socket entry: err = %v, want a refusal", err)
 	}
 	ForceTCP = false
 	// ping says which way it went: the socket is chosen at run time.
-	if c, _, err := newApiClientFor(e, cc); err != nil || pingHow(c, tdns.PingResponse{}) != sock {
+	if c, _, err := newApiClientFor("", e, cc); err != nil || pingHow(c, tdns.PingResponse{}) != sock {
 		t.Errorf("ping's parentheses: %v", err)
 	}
 	ForceTCP = true
@@ -282,7 +282,7 @@ func TestEntryUsesTheDaemonSocket(t *testing.T) {
 	}
 	// A socket-only entry (no baseurl) whose socket is off cannot be used.
 	sockOnly := ApiDetails{Name: "imr", ConfigFile: cfg}
-	if _, _, err := newApiClientFor(sockOnly, cc); err == nil || !strings.Contains(err.Error(), "no baseurl") {
+	if _, _, err := newApiClientFor("", sockOnly, cc); err == nil || !strings.Contains(err.Error(), "no baseurl") {
 		t.Errorf("socket-only entry, socket off: err = %v, want one saying it has no baseurl", err)
 	}
 }
@@ -350,7 +350,7 @@ func asToolRun(t *testing.T) {
 
 func TestPinRefusal(t *testing.T) {
 	asToolRun(t)
-	err := fmt.Errorf("wrapped: %w", pinRefusal(ApiDetails{Name: "auth", ConfigFile: "/etc/tdns/tdns-auth.yaml"}, "its entry has no pin"))
+	err := fmt.Errorf("wrapped: %w", pinRefusal("", ApiDetails{Name: "auth", ConfigFile: "/etc/tdns/tdns-auth.yaml"}, "its entry has no pin"))
 	var r clientRefusal
 	if !errors.As(err, &r) || r.entry != "auth" || r.fix != ToolName+" config update auth --cert" {
 		t.Errorf("refusal = %+v from %v", r, err)
@@ -358,13 +358,13 @@ func TestPinRefusal(t *testing.T) {
 	if !strings.Contains(err.Error(), "not connecting to auth: its entry has no pin; fix: "+ToolName+" config update") {
 		t.Errorf("one-line form: %v", err)
 	}
-	if r := pinRefusal(ApiDetails{Name: "old"}, "x"); r.fix != "" || !strings.Contains(r.Error(), errIncomplete.Error()) {
+	if r := pinRefusal("", ApiDetails{Name: "old"}, "x"); r.fix != "" || !strings.Contains(r.Error(), errIncomplete.Error()) {
 		t.Errorf("no config-file: %+v, want it incomplete, no fix", r)
 	}
 	// Read from another CLI config, the fix names it.
 	defer func(was *CliConf) { apiConfig = was }(apiConfig)
 	apiConfig = &CliConf{File: "/x/my cli.yaml"}
-	if r := pinRefusal(ApiDetails{Name: "a", ConfigFile: "/x/d.yaml"}, "x"); r.fix != ToolName+" --config '/x/my cli.yaml' config update a --cert" {
+	if r := pinRefusal(runCliConfig(), ApiDetails{Name: "a", ConfigFile: "/x/d.yaml"}, "x"); r.fix != ToolName+" --config '/x/my cli.yaml' config update a --cert" {
 		t.Errorf("another CLI config: fix = %q", r.fix)
 	}
 }
@@ -430,7 +430,7 @@ func TestAskEntryPingsAPinnedEntry(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 	pinned := ApiDetails{Name: "p", BaseURL: srv.URL + "/api/v1", Pins: []string{tdns.SPKISHA256(srv.Certificate())}}
-	if r := askEntry(pinned, testClientPair(t), 5*time.Second); r.err != "" || r.how == "" {
+	if r := askEntry("", pinned, testClientPair(t), 5*time.Second); r.err != "" || r.how == "" {
 		t.Errorf("pinned entry: %+v, want it answered", r)
 	}
 }
@@ -463,7 +463,7 @@ func TestClientInitNamesACustomPair(t *testing.T) {
 // knows only "unix://", and taking it for TCP would refuse it.
 func TestUnixSchemeAnyCase(t *testing.T) {
 	e := ApiDetails{Name: "s", BaseURL: "UNIX:///var/run/tdns/Admin.sock"}
-	api, _, err := newApiClientFor(e, CliClientConf{})
+	api, _, err := newApiClientFor("", e, CliClientConf{})
 	if err != nil {
 		t.Fatalf("UNIX:// entry: %v", err)
 	}
@@ -875,11 +875,11 @@ func TestPlainHttpRefusalNamesConfigUpdate(t *testing.T) {
 	asToolRun(t)
 	e := ApiDetails{Name: "remote", BaseURL: "http://192.0.2.1:8989/api/v1", ConfigFile: "/etc/tdns/tdns-auth.yaml"}
 	var r clientRefusal
-	if _, _, err := buildApiClient(e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != ToolName+" config update remote --cert" {
+	if _, _, err := buildApiClient("", e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != ToolName+" config update remote --cert" {
 		t.Errorf("refusal %+v (%v)", r, err)
 	}
 	e.ConfigFile = ""
-	if _, _, err := buildApiClient(e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != "" || !strings.Contains(r.why, errIncomplete.Error()) {
+	if _, _, err := buildApiClient("", e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != "" || !strings.Contains(r.why, errIncomplete.Error()) {
 		t.Errorf("no config-file: refusal %+v (%v)", r, err)
 	}
 }

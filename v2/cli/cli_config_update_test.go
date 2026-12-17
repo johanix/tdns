@@ -479,11 +479,11 @@ apiservers:
 
 	e := mustEntries(t, cfg)[0]
 	apiConfig = nil // the file not known: the default, so no --config
-	if fix, err := updateFix(e, "--repin"); err != nil || fix != ToolName+" config update auth --repin" {
+	if fix, err := updateFix(runCliConfig(), e, "--repin"); err != nil || fix != ToolName+" config update auth --repin" {
 		t.Errorf("no file known: fix = %q, %v", fix, err)
 	}
 	apiConfig = &CliConf{File: cfg} // as tdns-cli's root sets it
-	fix, err := updateFix(e, "--repin")
+	fix, err := updateFix(runCliConfig(), e, "--repin")
 	if want := ToolName + " --config " + cfg + " config update auth --repin"; err != nil || fix != want {
 		t.Fatalf("fix = %q, want %q", fix, want)
 	}
