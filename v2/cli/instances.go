@@ -44,10 +44,41 @@ func toolName(args []string) string {
 	if len(args) == 0 || args[0] == "" {
 		return "tdns-cli"
 	}
-	if slices.Contains(args[1:], "gen-docs") {
+	if runsGenDocs(args[1:]) {
 		return filepath.Base(args[0])
 	}
 	return args[0]
+}
+
+// runsGenDocs says whether args, the command line without $0, run the
+// root's gen-docs: it is the first word that is neither a flag nor a
+// flag's value (the word after a flag with no "=", as in --config x). A
+// flag's value that happens to be gen-docs (config check --name gen-docs)
+// is not it.
+func runsGenDocs(args []string) bool {
+	value := false
+	for _, a := range args {
+		switch {
+		case a == "gen-docs":
+			return true
+		case a == "--":
+			return false
+		case strings.HasPrefix(a, "-"):
+			value = !strings.Contains(a, "=")
+		case value:
+			value = false
+		default:
+			return false // another command
+		}
+	}
+	return false
+}
+
+// toolCmd is ToolName as the first word of a command line printed for the
+// operator to run: quoted when a shell would not take it as it stands ($0
+// with a space in its path).
+func toolCmd() string {
+	return shellQuote(ToolName)
 }
 
 // knownInstanceRoles are the roles an apiservers entry may ask to be wired as:

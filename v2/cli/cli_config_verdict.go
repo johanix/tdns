@@ -7,12 +7,18 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	tdns "github.com/johanix/tdns/v2"
 )
 
 // The verdicts on an entry.
@@ -35,12 +41,10 @@ type entryVerdict struct {
 	Kind    string
 	// API is the entry's baseurl, or "local socket".
 	API string
-	// DaemonConfig is the entry's config-file:, else its role's default
-	// (DefaultConfig), "" when neither says.
-	DaemonConfig  string
-	DefaultConfig bool
-	Pins          int
-	Verdict       string
+	// DaemonConfig is the entry's config-file:.
+	DaemonConfig string
+	Pins         int
+	Verdict      string
 	// Why says why the entry fails or is ignored, or, when its daemon
 	// answered, how.
 	Why string
@@ -50,9 +54,12 @@ type entryVerdict struct {
 	// Notes are config check's notes on the entry: not problems.
 	Notes []string
 	// Asked: its daemon was asked (askDaemon), and Warning is what the
-	// client said of how it reached it.
+	// client said of how it reached it. TLS: it answered over TLS, so
+	// its certificate is one of the pins (not over its local admin
+	// socket, which checks none).
 	Asked   bool
 	Warning string
+	TLS     bool
 }
 
 func (v entryVerdict) failed() bool { return v.Verdict == verdictFailure }
@@ -84,11 +91,6 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 		v.Kind = "old name"
 	case iv.RoleEntry != "":
 		v.Command, v.Kind = iv.RoleEntry, iv.RoleEntry
-		if e.ConfigFile == "" {
-			if def, err := defaultDaemonConfig(iv.RoleEntry); err == nil {
-				v.DaemonConfig, v.DefaultConfig = def, true
-			}
-		}
 	case iv.NotDriven != "":
 		v.Kind = iv.NotDriven
 		if !iv.Canonical {
@@ -119,10 +121,14 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 		// business either.
 		v.Verdict, v.Why = verdictIgnored, ToolName+" does not drive "+iv.NotDriven
 		v.Notes = append(v.Notes, fmt.Sprintf("%s is an entry for %s, which %s does not drive", e.Name, iv.NotDriven, ToolName))
-	case err != nil && (iv.Rename != "" || iv.Canonical || iv.Wire):
+	case err != nil && !errors.Is(err, errIncomplete) && (iv.Rename != "" || iv.Canonical || iv.Wire):
 		// An entry the CLI would use, or once renamed, whose role has no
 		// daemon record.
 		fail(err.Error(), "", "")
+	case e.ConfigFile == "":
+		// Whatever else it lacks: config add writes config-file: always,
+		// and an entry without one is not repaired in place.
+		fail(errIncomplete.Error(), incompleteHow, incompleteFix(cfg))
 	case iv.Rename != "":
 		fail(fmt.Sprintf("the old name of the %s entry; an entry's name is now its command word", iv.Rename), "Rename it:", fix)
 	case !iv.Canonical && !iv.Wire:
@@ -152,7 +158,7 @@ func askDaemon(cfg string, v entryVerdict, e ApiDetails, cc CliClientConf, timeo
 	r := askEntry(e, cc, timeout)
 	v.Asked, v.Warning = true, r.warn
 	if r.err == "" {
-		v.Why = r.how
+		v.Why, v.TLS = r.how, r.tls
 		return v
 	}
 	v.Verdict, v.Why = verdictFailure, r.err
@@ -172,6 +178,7 @@ func askDaemon(cfg string, v entryVerdict, e ApiDetails, cc CliClientConf, timeo
 // askDaemons asks the daemons of vs (askDaemon) at once, each within
 // timeout.
 func askDaemons(cfg string, vs []entryVerdict, entries []ApiDetails, cc CliClientConf, timeout time.Duration) {
+	defer adviceFor(cfg)()
 	done := make(chan struct{})
 	for i := range vs {
 		go func(i int) {
@@ -182,6 +189,22 @@ func askDaemons(cfg string, vs []entryVerdict, entries []ApiDetails, cc CliClien
 	for range vs {
 		<-done
 	}
+}
+
+// adviceFor makes cfg, the CLI config a config command checks, the one
+// the commands that client construction advises name (cliForThisRun),
+// until the returned undo: the config commands read theirs themselves,
+// with no InitApiClients to record it, so they would name the default.
+// Set before any daemon is asked, and undone once they all are.
+func adviceFor(cfg string) func() {
+	saved := apiConfig
+	c := CliConf{}
+	if saved != nil {
+		c = *saved
+	}
+	c.File = cfg
+	apiConfig = &c
+	return func() { apiConfig = saved }
 }
 
 // pingResult is how an entry's daemon answered a ping (askEntry).
@@ -195,14 +218,39 @@ type pingResult struct {
 	// certificate is not the one pinned. noClient: no client could be
 	// built for it (as the socket of a daemon root alone may use).
 	refused, pinMismatch, noClient bool
+	// tls: it answered over TLS, with its certificate one of the pins.
+	tls bool
 }
 
-// askEntry pings e's daemon, as every other command would reach it.
+// askEntry pings e's daemon, as every other command would reach it,
+// within timeout: building its client (which may ask the daemon on its
+// local admin socket which config it runs) and the ping together.
 func askEntry(e ApiDetails, cc CliClientConf, timeout time.Duration) pingResult {
-	api, warn, err := newApiClientFor(e, cc)
-	if err != nil {
-		return pingResult{err: trimEntryLead(oneLine(err.Error()), e.Name), noClient: true}
+	deadline := time.After(timeout)
+	type built struct {
+		api  *tdns.ApiClient
+		warn string
+		err  error
+		down bool
 	}
+	bc := make(chan built, 1)
+	go func() {
+		api, warn, err := newApiClientFor(e, cc)
+		bc <- built{api, warn, err, err != nil && socketDown(e)}
+	}()
+	var b built
+	select {
+	case b = <-bc:
+	case <-deadline:
+		return pingResult{err: fmt.Sprintf("no answer within %s", timeout)}
+	}
+	switch {
+	case b.down:
+		return pingResult{err: "nothing listens on its local admin socket; is the daemon running?", refused: true}
+	case b.err != nil:
+		return pingResult{err: trimEntryLead(oneLine(b.err.Error()), e.Name), noClient: true}
+	}
+	api, warn := b.api, b.warn
 	done := make(chan pingResult, 1)
 	go func() {
 		pr, err := api.SendPing(1, false)
@@ -213,8 +261,10 @@ func askEntry(e ApiDetails, cc CliClientConf, timeout time.Duration) pingResult 
 				r.err, r.refused = "connection refused; is the daemon running?", true
 			case strings.Contains(r.err, "which is not one of the"):
 				// verifyServerPin: the daemon's certificate is not
-				// the one this entry pins.
+				// the one this entry pins. Its fix is askDaemon's,
+				// once, not the client's as well.
 				r.pinMismatch = true
+				r.err, _, _ = strings.Cut(r.err, "; fix: ")
 			}
 			done <- r
 			return
@@ -227,14 +277,35 @@ func askEntry(e ApiDetails, cc CliClientConf, timeout time.Duration) pingResult 
 		if pr.Version != "" {
 			s += ", " + pr.Version
 		}
-		done <- pingResult{how: s, warn: warn}
+		tls := api.Socket == "" && strings.HasPrefix(strings.ToLower(api.BaseUrl), "https://")
+		done <- pingResult{how: s, warn: warn, tls: tls}
 	}()
 	select {
 	case r := <-done:
 		return r
-	case <-time.After(timeout):
+	case <-deadline:
 		return pingResult{err: fmt.Sprintf("no answer within %s", timeout), warn: warn}
 	}
+}
+
+// socketDown says whether nothing listens on the local admin socket of
+// e, an entry that reaches its daemon there alone (config-file:, no
+// baseurl): no socket, or one that refuses. Not one this user may not
+// open: that is another failure.
+func socketDown(e ApiDetails) bool {
+	if e.BaseURL != "" || !socketCandidate(e) {
+		return false
+	}
+	sock, _ := daemonSocket(e.ConfigFile)
+	if sock == "" {
+		return false
+	}
+	c, err := net.DialTimeout("unix", sock, time.Second)
+	if err == nil {
+		c.Close()
+		return false
+	}
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, fs.ErrNotExist)
 }
 
 // sentence is s ending as a sentence does: with a full stop unless it has
@@ -329,17 +400,14 @@ func printEntryDetails(w io.Writer, v entryVerdict, others []string) {
 	}
 	fmt.Fprintln(w, strings.Join(wrapText(sentence(first), 72), "\n"))
 	fmt.Fprintf(w, "\n%-16s%s\n", "API:", v.API)
-	switch {
-	case v.DaemonConfig == "":
-		fmt.Fprintf(w, "%-16s%s\n", "Daemon config:", "none named (no config-file:, and no role's default)")
-	case v.DefaultConfig:
-		fmt.Fprintf(w, "%-16s%s\n%-16s%s\n", "Daemon config:", v.DaemonConfig, "", "(its role's default; the entry names none)")
-	default:
-		fmt.Fprintf(w, "%-16s%s\n", "Daemon config:", v.DaemonConfig)
+	daemonCfg := v.DaemonConfig
+	if daemonCfg == "" {
+		daemonCfg = "none"
 	}
+	fmt.Fprintf(w, "%-16s%s\n", "Daemon config:", daemonCfg)
 	if strings.HasPrefix(strings.ToLower(v.API), "https://") {
 		pins := fmt.Sprint(v.Pins)
-		if v.Verdict == verdictOK && v.Asked {
+		if v.Verdict == verdictOK && v.Asked && v.TLS {
 			pins += ", the daemon's certificate matches"
 		}
 		fmt.Fprintf(w, "%-16s%s\n", "Pins:", pins)

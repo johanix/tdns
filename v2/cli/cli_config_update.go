@@ -76,12 +76,12 @@ func configUpdateIntro() string {
 		return text
 	}
 	entry := roleEntryName(roles[0])
-	text += "\n\n  " + ToolName + " config update " + entry + " --cert"
+	text += "\n\n  " + toolCmd() + " config update " + entry + " --cert"
 	if _, _, name, ok := instanceExample(); ok {
-		text += "\n  " + ToolName + " config update " + name + " --repin"
+		text += "\n  " + toolCmd() + " config update " + name + " --repin"
 	}
 	if old, now := oldNamesOf(roles[:1]); len(old) > 0 {
-		text += "\n  " + ToolName + " config update " + old[0] + " --rename " + now[0]
+		text += "\n  " + toolCmd() + " config update " + old[0] + " --rename " + now[0]
 	}
 	return text
 }
@@ -226,20 +226,16 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	https := strings.HasPrefix(strings.ToLower(e.BaseURL), "https://")
 	daemonCfg := e.ConfigFile
 	switch {
+	case daemonCfg == "" && o.DaemonConfig == "":
+		if err := noConfigFile(e); !errors.Is(err, errIncomplete) {
+			return nil, fmt.Errorf("entry %q: %w", e.Name, err)
+		}
+		return nil, fmt.Errorf("entry %q is incomplete: it has no config-file:;\nnothing was written. %s\n%s",
+			e.Name, incompleteHow, commandLines(incompleteFix(o.CliConfig), 3))
 	case o.Repin && !https:
 		return nil, fmt.Errorf("entry %q has no https address, so no pins to take.\nThis gives it the daemon's address and your certificate:\n%s",
 			e.Name, commandLines(retryUpdate(UpdateOptions{CliConfig: o.CliConfig, Entry: o.Entry, Cert: true, Rename: o.Rename,
 				DaemonConfig: o.DaemonConfig, TargetFile: o.TargetFile, DryRun: o.DryRun}, ""), 3))
-	case daemonCfg == "" && o.DaemonConfig == "":
-		with := o
-		with.DaemonConfig = daemonConfigPlaceholder // an entry with no role: says nothing
-		if role := entryRole(e); role != "" {
-			if with.DaemonConfig, err = defaultDaemonConfig(role); err != nil {
-				return nil, fmt.Errorf("entry %q names no daemon config (config-file:),\nand %w", e.Name, err)
-			}
-		}
-		return nil, fmt.Errorf("entry %q names no daemon config (config-file:), and the\ndaemon is never guessed from the address. If it runs %s:\n%s\nconfig update then writes the config-file: line",
-			e.Name, with.DaemonConfig, commandLines(retryUpdate(with, o.ClientName), 3))
 	case daemonCfg == "":
 		daemonCfg = o.DaemonConfig
 	case o.DaemonConfig != "" && resolvedPath(o.DaemonConfig) != resolvedPath(daemonCfg):
@@ -479,42 +475,33 @@ func updateUsage(cfg string, entries []ApiDetails, lead string) error {
 // entryFix says what state entry e of the CLI config cfg is in, and the
 // config update command for it: --rename for an old name, --repin for an
 // entry with pins, else --cert. An entry of a role the tool does not drive
-// has none. A fix that must name the daemon config of an entry that names
-// none, when its role has no daemon record, is that error
-// (likelyDaemonConfig).
+// has none. Nor has one with no config-file:: that is the error
+// (noConfigFile).
 func entryFix(cfg string, e ApiDetails) (state, fix string, err error) {
 	if role := entryRole(e); notDriven(role) {
 		return ToolName + " does not drive " + role, "", nil
+	}
+	if e.ConfigFile == "" {
+		return "incomplete", "", noConfigFile(e)
 	}
 	cmd := cliFor(cfg) + " config update " + shellQuote(e.Name)
 	rename := ""
 	if n := renamedTo(e); n != "" {
 		rename = " --rename " + shellQuote(n)
 	}
-	// withDaemon adds the daemon config an entry without config-file: needs.
-	withDaemon := func(state, c string) (string, string, error) {
-		if e.ConfigFile == "" {
-			daemonCfg, err := likelyDaemonConfig(e)
-			if err != nil {
-				return state, "", err
-			}
-			c += " --daemon-config " + shellQuote(daemonCfg)
-		}
-		return state, c, nil
-	}
 	switch {
 	case usesCert(e) && rename != "":
 		return "old name", cmd + rename, nil
 	case usesCert(e):
-		return withDaemon("pinned", cmd+" --repin")
+		return "pinned", cmd + " --repin", nil
 	case e.BaseURL == "" && rename != "":
 		return "old name", cmd + rename, nil
 	case e.BaseURL == "":
-		return withDaemon("socket only", cmd+" --cert")
+		return "socket only", cmd + " --cert", nil
 	case rename != "":
-		return withDaemon("old name", cmd+rename+" --cert")
+		return "old name", cmd + rename + " --cert", nil
 	}
-	return withDaemon("no pins", cmd+" --cert")
+	return "no pins", cmd + " --cert", nil
 }
 
 // retryUpdate is o's config update, enrolling as client (--cert, when

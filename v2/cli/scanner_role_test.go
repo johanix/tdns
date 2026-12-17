@@ -338,8 +338,8 @@ func TestScannerPingReachesItsDaemon(t *testing.T) {
 }
 
 // config list shows the scanner entry as the scanner's, reached as
-// "scanner", its config the scanner's default when the entry names none;
-// config check takes it.
+// "scanner"; with no config-file: it is incomplete, and no default config
+// stands in (Johan, 2026-12-16). config check takes one that names it.
 func TestScannerEntryInConfigListAndCheck(t *testing.T) {
 	root := &cobra.Command{Use: ToolName}
 	for _, r := range []string{"auth", "scanner"} {
@@ -347,7 +347,7 @@ func TestScannerEntryInConfigListAndCheck(t *testing.T) {
 	}
 	vs := entryVerdicts(root, DefaultCliConfigFile, []ApiDetails{{Name: "scanner"}})
 	if len(vs) != 1 || vs[0].Command != "scanner" || vs[0].Kind != "scanner" || vs[0].API != "local socket" ||
-		vs[0].DaemonConfig != tdns.DefaultScannerCfgFile || !vs[0].DefaultConfig || vs[0].Verdict != verdictOK {
+		vs[0].DaemonConfig != "" || !vs[0].failed() || vs[0].Why != errIncomplete.Error() {
 		t.Errorf("config list verdicts %+v", vs)
 	}
 	var sb strings.Builder

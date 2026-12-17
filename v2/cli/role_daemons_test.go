@@ -150,10 +150,8 @@ func TestRoleWithoutRecordIsAHardError(t *testing.T) {
 	if !vs[0].failed() || !strings.Contains(vs[0].Why, `role "watcher"`) || strings.Contains(vs[0].DaemonConfig, "tdns-auth") {
 		t.Errorf("config list verdict = %+v, want the record error", vs[0])
 	}
-	_, err = likelyDaemonConfig(ApiDetails{Name: "watcher"})
-	isRecordError("likelyDaemonConfig(watcher)", err)
-	_, err = likelyDaemonConfig(ApiDetails{Name: "watcher2", Role: "watcher"})
-	isRecordError("likelyDaemonConfig(watcher2)", err)
+	isRecordError("noConfigFile(watcher)", noConfigFile(ApiDetails{Name: "watcher"}))
+	isRecordError("noConfigFile(watcher2)", noConfigFile(ApiDetails{Name: "watcher2", Role: "watcher"}))
 
 	// The fixes printed for an entry with no config-file: give way to the
 	// record error.
@@ -318,8 +316,9 @@ func TestToolRolesFilter(t *testing.T) {
 	if vs[3].Verdict != verdictOK || vs[3].DaemonConfig != "/etc/tdns/tdns-mpsigner.yaml" {
 		t.Errorf("config list signer verdict = %+v", vs[3])
 	}
-	if got := entryVerdicts(root, DefaultCliConfigFile, []ApiDetails{{Name: "combiner"}}); got[0].DaemonConfig != "/etc/tdns/tdns-mpcombiner.yaml" || !got[0].DefaultConfig {
-		t.Errorf("combiner's default = %q, want its record's", got[0].DaemonConfig)
+	// No config-file:: incomplete, and no default config stands in.
+	if got := entryVerdicts(root, DefaultCliConfigFile, []ApiDetails{{Name: "combiner"}}); !got[0].failed() || got[0].Why != errIncomplete.Error() || got[0].DaemonConfig != "" {
+		t.Errorf("combiner with no config-file: %+v, want it incomplete", got[0])
 	}
 
 	var sb strings.Builder
@@ -456,9 +455,6 @@ func TestAdviceNamesTheToolsFirstRole(t *testing.T) {
 	if got := MissingCliConfig(cfgCmd, DefaultCliConfigFile); !strings.HasSuffix(got, "config add "+daemonConfigPlaceholder) {
 		t.Errorf("MissingCliConfig with no roles = %q, want the placeholder unquoted", got)
 	}
-	if got, err := likelyDaemonConfig(ApiDetails{Name: "west"}); err != nil || got != daemonConfigPlaceholder {
-		t.Errorf("likelyDaemonConfig(west) with no roles = %q, %v; want the placeholder", got, err)
-	}
 }
 
 // Unset, ToolRoles is every registered role: those with a daemon record
@@ -484,44 +480,6 @@ func TestUnsetToolRolesIsEveryRegisteredRole(t *testing.T) {
 	if _, _, err := detectDaemonRole("TDNS-AUTH", true, false, "/etc/tdns/tdns-auth.yaml"); err == nil ||
 		!strings.Contains(err.Error(), `role "keeper"`) {
 		t.Errorf("detection: %v, want the record error", err)
-	}
-}
-
-// A fix for an entry with no config-file: guesses its daemon config from
-// its role's default, as config add would name the file's entry.
-func TestLikelyDaemonConfig(t *testing.T) {
-	for _, tc := range []struct {
-		e    ApiDetails
-		want string
-	}{
-		{ApiDetails{Name: "auth"}, tdns.DefaultAuthCfgFile},
-		{ApiDetails{Name: "auth2", Role: "auth"}, "/etc/tdns/tdns-auth2.yaml"},
-		{ApiDetails{Name: "west"}, "/etc/tdns/tdns-west.yaml"},
-		{ApiDetails{Name: "tdns-imr"}, tdns.DefaultImrCfgFile},
-		// A daemon this CLI has no tree for, named after its binary: its
-		// name already holds the tdns- (was /etc/tdns/tdns-tdns-kdc.yaml).
-		{ApiDetails{Name: "tdns-kdc"}, "/etc/tdns/tdns-kdc.yaml"},
-		{ApiDetails{Name: "tdns-reporter"}, "/etc/tdns/tdns-reporter.yaml"},
-	} {
-		if got, err := likelyDaemonConfig(tc.e); err != nil || got != tc.want {
-			t.Errorf("tdns-cli: likelyDaemonConfig(%+v) = %q, %v; want %q", tc.e, got, err, tc.want)
-		}
-	}
-	asDownstreamTool(t)
-	for _, tc := range []struct {
-		e    ApiDetails
-		want string
-	}{
-		{ApiDetails{Name: "signer"}, "/etc/tdns/tdns-mpsigner.yaml"},
-		{ApiDetails{Name: "mpsigner2", Role: "signer"}, "/etc/tdns/tdns-mpsigner2.yaml"},
-		{ApiDetails{Name: "signer2", Role: "signer"}, "/etc/tdns/tdns-mpsigner2.yaml"},
-		{ApiDetails{Name: "west", Role: "agent"}, "/etc/tdns/tdns-west.yaml"},
-		{ApiDetails{Name: "west"}, "/etc/tdns/tdns-west.yaml"},
-		{ApiDetails{Name: "tdns-kdc"}, "/etc/tdns/tdns-kdc.yaml"},
-	} {
-		if got, err := likelyDaemonConfig(tc.e); err != nil || got != tc.want {
-			t.Errorf("tdns-mpcli: likelyDaemonConfig(%+v) = %q, %v; want %q", tc.e, got, err, tc.want)
-		}
 	}
 }
 

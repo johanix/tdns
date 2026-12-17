@@ -321,8 +321,11 @@ func (api *ApiClient) SendPing(pingcount int, dieOnError bool) (PingResponse, er
 	var pr PingResponse
 	err = json.Unmarshal(buf, &pr)
 	if err != nil {
-		lgConfig.Error("error parsing JSON for PingResponse", "raw", string(buf))
-		Fatal("error from json.Unmarshal PingResponse", "err", err)
+		if dieOnError {
+			lgConfig.Error("error parsing JSON for PingResponse", "raw", string(buf))
+			Fatal("error from json.Unmarshal PingResponse", "err", err)
+		}
+		return PingResponse{}, fmt.Errorf("the reply to ping is not a ping response: %w", err)
 	}
 	return pr, nil
 }

@@ -113,7 +113,7 @@ func TestRefusalsPrintCommandsThatExist(t *testing.T) {
 		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: []string{pinOf("a")}, ConfigFile: "/etc/tdns/tdns-auth.yaml"},
 		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", ConfigFile: "/etc/tdns/tdns-auth2.yaml"},
 		{Name: "tdns-imr", ConfigFile: "/etc/tdns/tdns-imr.yaml"},
-		{Name: "agent", BaseURL: "http://127.0.0.1:8987/api/v1"},
+		{Name: "agent", BaseURL: "http://127.0.0.1:8987/api/v1", ConfigFile: "/etc/tdns/tdns-agent.yaml"},
 	}
 	var refusals []string
 	refusals = append(refusals, updateUsage(cfg, entries, "lead").Error())
@@ -207,6 +207,7 @@ func TestCheckCliConfig(t *testing.T) {
      baseurl: https://127.0.0.1:8080/api/v1
      pins: [ "`+pinOf("i")+`" ]
      rootca: insecure
+     config-file: /etc/tdns/tdns-imr.yaml
    - name: agent
      baseurl: http://127.0.0.1:8987/api/v1
      config-file: /etc/tdns/tdns-agent.yaml

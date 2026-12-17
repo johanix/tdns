@@ -274,7 +274,7 @@ func configAddIntro() string {
 	}
 	example := ""
 	if _, file, name, ok := instanceExample(); ok {
-		example = "\n\n  " + ToolName + " config add --name " + name + " " + file
+		example = "\n\n  " + toolCmd() + " config add --name " + name + " " + file
 		how += " Any further one needs a name of its own, given with --name or asked for (below): --name " + name + " is reached as \"" + ToolName + " " + name + " ...\"."
 	}
 	return strings.Join(wrapText(intro, 72), "\n") + example + "\n\n" + strings.Join(wrapText(how, 72), "\n")
@@ -282,7 +282,7 @@ func configAddIntro() string {
 
 // newCliConfigHeader starts a CLI config that config add creates.
 func newCliConfigHeader() string {
-	return "# " + ToolName + " configuration.\n# apiservers: lists the daemons (and instances of a daemon) " + ToolName + " addresses;\n# `" + ToolName + " config add <daemon-config.yaml>` adds to it. An entry's name is\n# the command word that reaches it.\n\n"
+	return "# " + ToolName + " configuration.\n# apiservers: lists the daemons (and instances of a daemon) " + ToolName + " addresses;\n# `" + toolCmd() + " config add <daemon-config.yaml>` adds to it. An entry's name is\n# the command word that reaches it.\n\n"
 }
 
 // AddDaemonConfig adds one apiservers: entry for the daemon whose config is
@@ -1444,9 +1444,9 @@ func cliFor(cfg string) string {
 		cfg = DefaultCliConfigFile
 	}
 	if cfg == DefaultCliConfigFile {
-		return ToolName
+		return toolCmd()
 	}
-	return ToolName + " --config " + shellQuote(cfg)
+	return toolCmd() + " --config " + shellQuote(cfg)
 }
 
 // reShellSafe matches a word a POSIX shell takes as it stands: no expansion,

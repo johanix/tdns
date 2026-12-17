@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -459,24 +458,43 @@ func cliForThisRun() string {
 // updateFix is the config update command that fixes entry e, in the CLI
 // config this run read: flag is --cert (your certificate enrolled, the
 // daemon's address and pins taken) or --repin (its new pins taken). An entry
-// without config-file: needs the daemon config named: the one it most
-// likely is (likelyDaemonConfig), so that the command runs as printed. When
-// there is none to name, as e's role has no daemon record, that is the
-// error: no command is printed. An entry of a role the tool does not drive
-// has none either: config update refuses it.
+// without config-file: gets none: it is incomplete (noConfigFile). Nor does
+// an entry of a role the tool does not drive: config update refuses it.
 func updateFix(e ApiDetails, flag string) (string, error) {
 	if role := entryRole(e); notDriven(role) {
 		return "", fmt.Errorf("%s does not drive %s", ToolName, role)
 	}
-	fix := cliForThisRun() + " config update " + shellQuote(e.Name) + " " + flag
 	if e.ConfigFile == "" {
-		daemonCfg, err := likelyDaemonConfig(e)
-		if err != nil {
-			return "", err
-		}
-		fix += " --daemon-config " + shellQuote(daemonCfg)
+		return "", noConfigFile(e)
 	}
-	return fix, nil
+	return cliForThisRun() + " config update " + shellQuote(e.Name) + " " + flag, nil
+}
+
+// errIncomplete is what an entry with no config-file: is: config add
+// always writes one, and no path is guessed for one that lacks it (Johan,
+// 2026-12-16). It is removed and added again (incompleteFix).
+var errIncomplete = errors.New("the entry is incomplete: it has no config-file:")
+
+// incompleteHow is what to do with an incomplete entry, before
+// incompleteFix.
+const incompleteHow = "Remove it from the CLI config, then add it again on the daemon's host:"
+
+// incompleteFix is the config add that, after the incomplete entry is
+// removed from the CLI config cfg, adds it again from its daemon config.
+func incompleteFix(cfg string) string {
+	return ConfigAddHint(cfg) + " " + daemonConfigPlaceholder
+}
+
+// noConfigFile is why e, an entry with no config-file:, gets no fix:
+// errIncomplete, or first, that its role has no daemon record (a bug in
+// the tool, which no repair of the CLI config mends).
+func noConfigFile(e ApiDetails) error {
+	if role := entryRole(e); role != "" {
+		if _, err := defaultDaemonConfig(role); err != nil {
+			return err
+		}
+	}
+	return errIncomplete
 }
 
 // updateRefusal refuses entry e for why, with the config update (flag) that
@@ -489,71 +507,6 @@ func updateRefusal(e ApiDetails, why, flag string) clientRefusal {
 		return clientRefusal{entry: e.Name, why: why + ",\nand " + err.Error()}
 	}
 	return clientRefusal{entry: e.Name, why: why, fix: fix}
-}
-
-// trimLonger is s without prefix when s is longer than it: a name that
-// already holds the prefix a file name adds.
-func trimLonger(s, prefix string) string {
-	if prefix != "" && len(s) > len(prefix) && strings.HasPrefix(s, prefix) {
-		return s[len(prefix):]
-	}
-	return s
-}
-
-// likelyDaemonConfig is the daemon config of an entry that names none, as a
-// command printed for the operator guesses it: a role's entry's default
-// (/etc/tdns/tdns-auth.yaml), else one named after the entry, as config add
-// names an instance after its file (instanceConfigGuess: auth2,
-// /etc/tdns/tdns-auth2.yaml), from its role's default config (with no
-// role:, the tool's first role's). A role with no daemon record is an
-// error: no other daemon's config stands in for it. The placeholder only
-// for an entry with no role: in a tool that drives no role.
-func likelyDaemonConfig(e ApiDetails) (string, error) {
-	role := roleEntryOf(e, builtinRoles())
-	if role == "" && renamedTo(e) != "" {
-		role = entryRole(e)
-	}
-	if role != "" {
-		return defaultDaemonConfig(role)
-	}
-	role = e.Role
-	if role == "" {
-		roles := toolRoles()
-		if len(roles) == 0 {
-			return daemonConfigPlaceholder, nil
-		}
-		role = roles[0]
-	}
-	def, err := defaultDaemonConfig(role)
-	if err != nil {
-		return "", err
-	}
-	return instanceConfigGuess(role, def, e.Name), nil
-}
-
-// instanceConfigGuess is the config file of a further daemon of role, whose
-// default config is def, for the entry name: def with the role's part of
-// its file name (what config add derives from it, deriveInstanceName)
-// replaced by the name, so that config add would name the file's entry so.
-// tdns-auth.yaml and auth2 give tdns-auth2.yaml; tdns-mpsigner.yaml and
-// mpsigner2 give tdns-mpsigner2.yaml. A name that starts with the role's
-// entry name where the file has more (signer2) takes the file's part
-// (tdns-mpsigner2.yaml). A file name that does not hold its part as it
-// stands gives tdns-<name> beside def. A name that already starts with the
-// file's prefix (tdns-kdc) does not get it twice: tdns-kdc.yaml.
-func instanceConfigGuess(role, def, name string) string {
-	dir, ext := filepath.Dir(def), filepath.Ext(def)
-	base := strings.TrimSuffix(filepath.Base(def), ext)
-	part, key := deriveInstanceName(def), roleEntryName(role)
-	i := strings.LastIndex(base, part)
-	if part == "" || i < 0 {
-		return filepath.Join(dir, "tdns-"+trimLonger(name, "tdns-")+ext)
-	}
-	name = trimLonger(name, base[:i])
-	if part != key && strings.HasPrefix(name, key) && !strings.HasPrefix(name, part) {
-		name = part + strings.TrimPrefix(name, key)
-	}
-	return filepath.Join(dir, base[:i]+name+base[i+len(part):]+ext)
 }
 
 // pinRefusal refuses entry e for want of a pin: config update --cert gives
@@ -780,6 +733,8 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 	switch {
 	case e.BaseURL == "" && sockNote != "":
 		return nil, "", errors.New(sockNote)
+	case e.BaseURL == "" && e.ConfigFile == "":
+		return nil, "", fmt.Errorf("entry %q is incomplete: it has neither config-file: nor baseurl", e.Name)
 	case e.BaseURL == "":
 		return nil, "", fmt.Errorf("entry %q has no baseurl, and the local admin socket of its daemon\n(config-file: %s) cannot be used: only root can open it, and\nthe daemon must be running", e.Name, e.ConfigFile)
 	case ForceTCP && strings.HasPrefix(e.BaseURL, "unix://"):
@@ -805,10 +760,9 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 		// config update refuses it, and its record is not needed.
 		if !notDriven(entryRole(e)) {
 			fix, err := updateFix(e, "--repin")
-			if err != nil {
-				// The fix a changed pin names guesses the daemon
-				// config from the role's record, which it does not
-				// have.
+			if err != nil && !errors.Is(err, errIncomplete) {
+				// A role with no daemon record: a bug in the tool.
+				// An incomplete entry is used, with no fix to name.
 				return nil, "", clientRefusal{entry: e.Name, why: err.Error()}
 			}
 			o.PinFix = fix

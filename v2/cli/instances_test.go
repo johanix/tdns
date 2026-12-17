@@ -440,3 +440,24 @@ func TestReadCliClientConfTakesTheEnvironment(t *testing.T) {
 		t.Errorf("%+v; want the environment's cert and the file's key", cc)
 	}
 }
+
+// gen-docs is the root's command only as the command word: a flag's value
+// or a later word of another command is not it (CodeRabbit on #1361).
+func TestRunsGenDocs(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"gen-docs"}, true},
+		{[]string{"--config", "/etc/tdns/cli.yaml", "gen-docs"}, true},
+		{[]string{"--config=/etc/tdns/cli.yaml", "gen-docs"}, true},
+		{[]string{"config", "check", "--name", "gen-docs"}, false},
+		{[]string{"auth", "gen-docs"}, false},
+		{[]string{"--", "gen-docs"}, false},
+		{nil, false},
+	} {
+		if got := runsGenDocs(c.args); got != c.want {
+			t.Errorf("runsGenDocs(%q) = %v, want %v", c.args, got, c.want)
+		}
+	}
+}
