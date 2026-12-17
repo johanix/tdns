@@ -237,6 +237,9 @@ func TestRemoteCreateRefusals(t *testing.T) {
 		{"IPv6 --host, IPv4 wildcard", "0.0.0.0:8989", true, func(o *RemoteCreateOptions) { o.Host = "2001:db8::1" }, nil, "is not an address"},
 		{"no access file", "192.0.2.10:8989", true, nil, func(d *addDaemon) { d.noAccessFile = true }, "touch"},
 		{"cannot write", "192.0.2.10:8989", true, nil, func(d *addDaemon) { d.writeProblem = "read-only file system" }, "read-only file system"},
+		// Read from its main file alone, the daemon's access file and
+		// socket may not be the ones it uses: nothing is enrolled.
+		{"include does not read", "192.0.2.10:8989", true, nil, brokenInclude, "does not read with its include: files"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newAddDaemon(t, tc.running)
@@ -258,6 +261,14 @@ func TestRemoteCreateRefusals(t *testing.T) {
 			t.Logf("Error: %v", err)
 		})
 	}
+}
+
+// brokenInclude gives d's daemon config an include: file that does not
+// read: what it holds is not known.
+func brokenInclude(d *addDaemon) {
+	os.WriteFile(filepath.Join(filepath.Dir(d.cfg), "svc.yaml"), []byte("service:\n   binary: [ /elsewhere\n"), 0o644)
+	data, _ := os.ReadFile(d.cfg)
+	os.WriteFile(d.cfg, append(data, "include:\n   - svc.yaml\n"...), 0o644)
 }
 
 // The address the CLI host reaches the daemon by: the one outside
@@ -748,6 +759,7 @@ func TestRemoteURLProblemRefusesQueryFragmentAndNoHost(t *testing.T) {
 		"https://daemon.example:8989/api/v1#x",
 		"https://0.0.0.0:8989/api/v1",
 		"https://[::]:8989/api/v1",
+		"https://:8989/api/v1", // no host: dialled, it is this one
 	} {
 		if remoteURLProblem(u) == "" {
 			t.Errorf("%s: no problem; want one", u)

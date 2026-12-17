@@ -613,6 +613,9 @@ func remoteURLProblem(baseurl string) string {
 		return baseurl + " is not a URL"
 	case !strings.EqualFold(u.Scheme, "https"):
 		return baseurl + " is not https"
+	case u.Hostname() == "":
+		// Dialled, an empty host is this one.
+		return baseurl + " names no host"
 	case isLoopbackHost(u.Hostname()) && !loopbackIsRemote:
 		return baseurl + " is loopback, which is this host"
 	case isUnspecifiedHost(u.Hostname()):

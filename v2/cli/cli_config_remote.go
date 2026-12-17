@@ -209,6 +209,13 @@ func CreateRemoteClient(o RemoteCreateOptions) (*RemoteCreateResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if info.MainOnly != "" {
+		// Its main file alone may name another access file and socket
+		// than the daemon uses: nothing is enrolled (as config add).
+		return nil, errors.New(textAfter("Error: ", fmt.Sprintf(
+			"%s does not read with its include: files (%s), so what the daemon runs is not known; nothing was enrolled. Fix the include, and run this again:",
+			info.ConfigFile, info.MainOnly)) + "\n" + commandLines(retryCreate(o, o.User), 3))
+	}
 	if err := needSocket(info, cmd); err != nil {
 		return nil, err
 	}
