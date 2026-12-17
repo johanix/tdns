@@ -150,7 +150,7 @@ such a build by the help of `--command` (`needbin`):
 - The tdns-imr configs cannot: an older `config add` knows a tdns-imr
   config by its having no `service:` block. Their `config add` gets
   `--command` with the rig's tdns-imr on a needbin build (`addcmd`):
-  C3a, C3b, S7-add-root and S7g.
+  I1a, C3a, C3b, S7-add-root and S7g.
 - C3c, on a needbin build only, checks the refusal itself.
 
 ## Shape

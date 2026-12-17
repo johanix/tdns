@@ -162,7 +162,7 @@ suite_simple() {
 	judge S1c "root: an admin command (config reload-tsig) over the socket" $? "$o"
 
 	touch "$SIACC"
-	o=$(out I1a-add); sroot config add --name imr "$SI" > "$o"; cat "$RIG/ncli/s-root.yaml" >> "$o"
+	o=$(out I1a-add); sroot config add --name imr $(addcmd imr) "$SI" > "$o"; cat "$RIG/ncli/s-root.yaml" >> "$o"
 	[ "$(rc_of "$o")" = 0 ] && grep -q 'name: *imr$' "$RIG/ncli/s-root.yaml" \
 		&& grep -q "baseurl: *https://127.0.0.1:$IMR_API/api/v1" "$RIG/ncli/s-root.yaml"
 	judge I1a "config add tdns-imr: entry \"imr\" with an https address (TLS now, its own certificate)" $? "$o"

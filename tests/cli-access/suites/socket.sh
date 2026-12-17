@@ -12,12 +12,15 @@ variant() {
 sockline() { echo "s|^   socket: .*|   socket:     $1|"; }
 
 # complete_entry FILE CFG: FILE has #1358's complete entry for the stopped
-# tdns-auth of daemon config CFG: its TCP address, the pin of the certfile
-# CFG names (the rig's daemon certificate), config-file: and command:, and
-# no key.
+# tdns-auth of daemon config CFG: the name auth and role: auth, its TCP
+# address, the pin of the certfile CFG names (the rig's daemon
+# certificate), config-file: and command:, and no key. Nor authmethod: or
+# tlsauth:, which #1358's config add never writes (obsolete keys).
 complete_entry() {
-	grep -q "baseurl: *https://127.0.0.1:$AUTH_API/api/v1" "$1" && grep -q "$(pinof daemon)" "$1" \
-		&& grep -q "config-file: *$2" "$1" && grep -q '^ *command: ' "$1" && ! grep -qi 'apikey' "$1"
+	grep -q 'name: *auth$' "$1" && grep -q 'role: *auth$' "$1" \
+		&& grep -q "baseurl: *https://127.0.0.1:$AUTH_API/api/v1" "$1" && grep -q "$(pinof daemon)" "$1" \
+		&& grep -q "config-file: *$2" "$1" && grep -q '^ *command: ' "$1" && ! grep -qi 'apikey' "$1" \
+		&& ! grep -qi 'authmethod\|tlsauth' "$1"
 }
 
 # A server error about the socket, as config status -v shows it (over TCP,
