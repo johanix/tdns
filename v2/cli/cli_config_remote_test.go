@@ -789,3 +789,18 @@ func TestRemotePairThatDoesNotLoad(t *testing.T) {
 		t.Errorf("got %v; want the remote pair's fix", err)
 	}
 }
+
+// config remote's help shows the three steps as commands to paste, so
+// they start with toolCmd, $0 quoted when a shell would not take it as it
+// stands, not ToolName bare.
+func TestRemoteHelpQuotesTheTool(t *testing.T) {
+	saved := ToolName
+	t.Cleanup(func() { ToolName = saved })
+	ToolName = "/opt/my tools/tdns-cli"
+	long := newConfigRemoteCmd().Long
+	for _, step := range []string{"prep", "create", "add"} {
+		if want := "'/opt/my tools/tdns-cli' config remote " + step; !strings.Contains(long, want) {
+			t.Errorf("config remote's help does not show %q:\n%s", want, long)
+		}
+	}
+}

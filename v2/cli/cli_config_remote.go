@@ -62,11 +62,11 @@ func newConfigRemoteCmd() *cobra.Command {
 		Long: strings.Join(wrapText("An entry for a daemon on another host, in three steps. Each prints the next command, complete, to paste on the other host; only public data crosses: this host's client pin one way, the daemon's address and pins the other.", 72), "\n") + `
 
   On the CLI host:
-     ` + ToolName + ` config remote prep
+     ` + toolCmd() + ` config remote prep
   On the daemon's host, as root:
-     ` + ToolName + ` config remote create <daemon-config.yaml> --pin P
+     ` + toolCmd() + ` config remote create <daemon-config.yaml> --pin P
   On the CLI host:
-     ` + ToolName + ` config remote add --role R --baseurl URL --pin S
+     ` + toolCmd() + ` config remote add --role R --baseurl URL --pin S
 
 ` + strings.Join(wrapText("The entry has remote: true, its role:, baseurl: and pins:, and a client: block that names the remote-op pair prep made. It has neither config-file: nor command:. The commands that need the daemon's host (daemon start and restart, the client commands, and those that read the daemon's config) refuse it; the others go over TCP.", 72), "\n"),
 	}
