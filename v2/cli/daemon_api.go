@@ -134,12 +134,20 @@ func ReadDaemonApi(path, roleOverride string) (*DaemonApi, error) {
 // not run: apiserver.certfile, or the default pair (tdns.ApiCertPaths)
 // that a daemon with none writes when it first starts. The first
 // certificate in the file is the one it serves. A daemon that has not
-// started yet has no default pair, and so no pin: refused.
+// started yet has no default pair, and so no pin: refused. So is one file
+// of the default pair without the other, which the daemon refuses: it
+// neither serves that certificate nor writes one for that key.
 func apiCertPin(info *DaemonApi) (string, error) {
 	file := info.CertFile
 	if file == "" {
-		file, _ = tdns.ApiCertPaths(info.ConfigFile)
-		if _, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) {
+		var key string
+		file, key = tdns.ApiCertPaths(info.ConfigFile)
+		_, cerr := os.Stat(file)
+		_, kerr := os.Stat(key)
+		if half := (cerr == nil) != (kerr == nil); half && (errors.Is(cerr, fs.ErrNotExist) || errors.Is(kerr, fs.ErrNotExist)) {
+			return "", fmt.Errorf("%v.\nRemove it, and the daemon writes a new pair when it first starts; nothing was written", tdns.HalfApiCertPairError(file, key, cerr == nil))
+		}
+		if errors.Is(cerr, fs.ErrNotExist) {
 			return "", fmt.Errorf("the daemon of %s has no API certificate yet: it writes one,\n%s,\nwhen it first starts. Start it, then run this again; nothing was written", info.ConfigFile, file)
 		}
 	}

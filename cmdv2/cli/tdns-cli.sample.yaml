@@ -19,11 +19,13 @@
 #    tdns-cli config add /etc/tdns/tdns-auth.yaml
 #
 # writes the complete entry for a daemon: its name (asked for at a
-# terminal, unless --name gives it), role:, config-file:, through which root
-# reaches the daemon's local admin socket, command:, and its TCP address
-# and the pins of its certificate. A running daemon whose access file is
-# there enrols your client certificate at once; for a stopped one,
-# `tdns-cli config update <entry> --cert` does once it runs. A second
+# terminal, unless --name gives it; the scanner's is always scanner),
+# role:, config-file:, through which root reaches the daemon's local admin
+# socket, and command:. For a daemon with a TCP API, also its address and
+# the pins of its certificate: a running one whose access file is there
+# enrols your client certificate at once; for a stopped one,
+# `tdns-cli config update <entry> --cert` does once it runs. A daemon
+# with only the socket gets neither, and has no client to enrol. A second
 # daemon of a type gets an entry of its own name (--name auth2), and that
 # name is its command word (`tdns-cli auth2 ...`); see
 # guide/multi-instance-cli.md. `tdns-cli config check` checks
@@ -50,29 +52,34 @@ apiservers:
    - name:              auth
      role:              auth
      config-file:       /etc/tdns/tdns-auth.yaml
-     # Written by config add, from the daemon or its certificate file:
+     command:           /usr/local/libexec/tdns-auth
+     # For a daemon with a TCP API, written by config add from the daemon
+     # or its certificate file:
      # baseurl:         https://127.0.0.1:8989/api/v1
      # pins:            [ <the SPKI pin of the daemon's API certificate> ]
-     # command:         /usr/local/libexec/tdns-auth
 
    - name:              agent
      role:              agent
      config-file:       /etc/tdns/tdns-agent.yaml
+     command:           /usr/local/libexec/tdns-agent
 
    - name:              imr
      role:              imr
      config-file:       /etc/tdns/tdns-imr.yaml
+     command:           /usr/local/bin/tdns-imr
 
    # tdns-scanner, the scanner daemon (built from tdns-apps), on a host that
    # runs it: `tdns-cli config add /etc/tdns/tdns-scanner.yaml` writes this.
    # - name:            scanner
    #   role:            scanner
    #   config-file:     /etc/tdns/tdns-scanner.yaml
+   #   command:         /usr/local/libexec/tdns-scanner
 
    # A second tdns-auth: an instance, reached as `tdns-cli auth2 ...`.
    # - name:            auth2
    #   role:            auth
    #   config-file:     /etc/tdns/tdns-auth2.yaml
+   #   command:         /usr/local/libexec/tdns-auth
 
 # The client certificate presented over TCP. Unset, the default pair is used:
 # /etc/tdns/certs/client.{crt,key} for root, ~/.config/tdns/certs/ for
