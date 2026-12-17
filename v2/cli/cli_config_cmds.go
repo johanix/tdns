@@ -270,12 +270,12 @@ func configAddIntro() string {
 	}
 	how += ", and failing that from the file name; --role overrides it. An entry's name is the command word that reaches it."
 	if len(roles) > 0 {
-		how += " The first daemon of a type is named after the type by default (" + strings.Join(quoted, ", ") + ": " + ToolName + " " + roleEntryName(roles[0]) + " ...)."
+		how += " The first daemon of a type is named after the type by default (" + strings.Join(quoted, ", ") + ": " + toolCmd() + " " + roleEntryName(roles[0]) + " ...)."
 	}
 	example := ""
 	if _, file, name, ok := instanceExample(); ok {
 		example = "\n\n  " + toolCmd() + " config add --name " + name + " " + file
-		how += " Any further one needs a name of its own, given with --name or asked for (below): --name " + name + " is reached as \"" + ToolName + " " + name + " ...\"."
+		how += " Any further one needs a name of its own, given with --name or asked for (below): --name " + name + " is reached as \"" + toolCmd() + " " + name + " ...\"."
 	}
 	return strings.Join(wrapText(intro, 72), "\n") + example + "\n\n" + strings.Join(wrapText(how, 72), "\n")
 }

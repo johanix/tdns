@@ -52,26 +52,41 @@ func toolName(args []string) string {
 
 // runsGenDocs says whether args, the command line without $0, run the
 // root's gen-docs: it is the first word that is neither a flag nor a
-// flag's value (the word after a flag with no "=", as in --config x). A
-// flag's value that happens to be gen-docs (config check --name gen-docs)
-// is not it.
+// flag's value (the word after a flag with no "=", as in --config x,
+// unless the flag is one of rootBoolFlags). A flag's value that happens
+// to be gen-docs (--config gen-docs, config check --name gen-docs) is not
+// it.
 func runsGenDocs(args []string) bool {
 	value := false
 	for _, a := range args {
 		switch {
-		case a == "gen-docs":
-			return true
+		case value:
+			value = false // the flag's value, whatever it says
 		case a == "--":
 			return false
 		case strings.HasPrefix(a, "-"):
-			value = !strings.Contains(a, "=")
-		case value:
-			value = false
+			value = !strings.Contains(a, "=") && !rootBoolFlags[a]
+		case a == "gen-docs":
+			return true
 		default:
 			return false // another command
 		}
 	}
 	return false
+}
+
+// rootBoolFlags are the root flags that take no value, as the CLIs built
+// on this package define them. runsGenDocs runs before any flag is
+// parsed, so it cannot ask the root; it takes the word after any other
+// flag with no "=" for that flag's value. A flag missing here that takes
+// no value, given before gen-docs, makes runsGenDocs miss gen-docs: the
+// reference pages then name the binary by its path, which their diff
+// shows.
+var rootBoolFlags = map[string]bool{
+	"-d": true, "--debug": true,
+	"-v": true, "--verbose": true,
+	"-H": true, "--headers": true,
+	"--tcp": true, "--version": true,
 }
 
 // toolCmd is ToolName as the first word of a command line printed for the

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
 	tdns "github.com/johanix/tdns/v2"
@@ -881,5 +882,43 @@ func TestPlainHttpRefusalNamesConfigUpdate(t *testing.T) {
 	e.ConfigFile = ""
 	if _, _, err := buildApiClient(e, CliClientConf{}, "", ""); !errors.As(err, &r) || r.fix != "" || !strings.Contains(r.why, errIncomplete.Error()) {
 		t.Errorf("no config-file: refusal %+v (%v)", r, err)
+	}
+}
+
+// client init run with --config prints the config update for that CLI
+// config, not the default one: the command reads the file it names.
+func TestClientInitAdviceNamesTheCliConfig(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "me.crt"), filepath.Join(dir, "me.key")
+	cfg := filepath.Join(dir, "my-cli.yaml")
+	root := &cobra.Command{Use: "tdns-cli"}
+	root.PersistentFlags().String("config", "", "")
+	root.AddCommand(NewClientTopCmd())
+	root.SetArgs([]string{"--config", cfg, "client", "init", "--cert", cert, "--key", key, "--name", "me"})
+	out := captureStdout(t, func() {
+		if err := root.Execute(); err != nil {
+			t.Error(err)
+		}
+	})
+	if want := " --config " + cfg + " config update <entry> --cert"; !strings.Contains(out, want) {
+		t.Errorf("client init with --config does not print %q:\n%s", want, out)
+	}
+}
+
+// An entry with neither config-file: nor baseurl is refused with the fix
+// config list and config update give for it: remove it, and config add
+// it again, in the CLI config this run read.
+func TestIncompleteEntryRefusalGivesTheFix(t *testing.T) {
+	saved := apiConfig
+	t.Cleanup(func() { apiConfig = saved })
+	apiConfig = &CliConf{File: "/x/my-cli.yaml"}
+	_, _, err := buildApiClient(ApiDetails{Name: "auth"}, CliClientConf{}, "", "")
+	if err == nil {
+		t.Fatal("an entry with neither config-file: nor baseurl was not refused")
+	}
+	for _, want := range []string{"is incomplete", incompleteHow, "--config /x/my-cli.yaml config add"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal does not say %q:\n%v", want, err)
+		}
 	}
 }

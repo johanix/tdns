@@ -110,9 +110,9 @@ func MweFilesFor(path string) MweFiles {
 // --name.
 func mweGeneratedBy(role, name string) string {
 	if name != "" {
-		return ToolName + " " + name + " config mwe"
+		return toolCmd() + " " + name + " config mwe"
 	}
-	return ToolName + " config mwe --role " + role
+	return toolCmd() + " config mwe --role " + role
 }
 
 // newConfigMweCmd builds the per-entry `<entry> config mwe` subcommand for
@@ -326,7 +326,7 @@ func newMweTemplate(role, name, path string, ports MwePorts) mweTemplate {
 	return mweTemplate{
 		role:      role,
 		generated: mweGeneratedBy(role, name),
-		check:     ToolName + " " + entry + " config check --serverconfig <this file>",
+		check:     toolCmd() + " " + entry + " config check --serverconfig <this file>",
 		files:     MweFilesFor(path),
 		ports:     ports,
 	}

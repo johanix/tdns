@@ -149,7 +149,7 @@ address and pins. It enrols this host's pair, so not from another host.`,
 			if certPath != defCert || keyPath != defKey {
 				fmt.Printf("The pair is not in the default place, so name it first, at\nthe top level of the CLI config:\n\n   client:\n      cert: %s\n      key:  %s\n\n", yamlScalar(certPath), yamlScalar(keyPath))
 			}
-			fmt.Printf("If this is the daemon's host, this does that and gives the\nentry the daemon's address and pins:\n\n   %s config update <entry> --cert\n", toolCmd())
+			fmt.Printf("If this is the daemon's host, this does that and gives the\nentry the daemon's address and pins:\n\n   %s config update <entry> --cert\n", cliFor(cliConfigPath(cmd)))
 		},
 	}
 	c.Flags().StringVar(&certPath, "cert", "", "certificate file (default: see above)")
@@ -582,7 +582,7 @@ Roles are read-only and read-write. Admin is the local socket's alone.`, role, r
 			send(tdns.AccessPost{Command: "add", Name: args[0], Pin: p, Role: roleName, Comment: comment})
 		},
 	}
-	add.Flags().StringVar(&pin, "pin", "", "the SPKI pin of the client's certificate ("+ToolName+" client init prints it)")
+	add.Flags().StringVar(&pin, "pin", "", "the SPKI pin of the client's certificate ("+toolCmd()+" client init prints it)")
 	add.Flags().StringVar(&certFile, "cert", "", "the client's certificate (public); its pin is computed")
 	add.Flags().StringVar(&roleName, "role", "", "read-only or read-write")
 	add.Flags().StringVar(&comment, "comment", "", "a note kept with the entry")
