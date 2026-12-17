@@ -225,12 +225,21 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	if err := checkPair(f.CertFile, f.KeyFile, "the daemon's certificate"); err != nil {
 		return nil, err
 	}
+	// The pair the CLI will use once the entry is written. A CLI config not
+	// there yet is read as config add will make it (prospectiveClientConf),
+	// so a cli.localconfig from the environment with its own client: block
+	// counts here too.
 	var cc CliClientConf
 	if !unreadable {
-		if _, err := os.Stat(o.CliConfig); err == nil {
-			if cc, err = readCliClientConf(o.CliConfig, nil); err != nil {
-				return nil, fmt.Errorf("%v; fix it first, nothing was written", err)
-			}
+		var err error
+		switch _, serr := os.Stat(o.CliConfig); {
+		case serr == nil:
+			cc, err = readCliClientConf(o.CliConfig, nil)
+		case errors.Is(serr, fs.ErrNotExist):
+			cc, err = prospectiveClientConf(o.CliConfig, o.CliConfig, nil)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%v; fix it first, nothing was written", err)
 		}
 	}
 	certPath, keyPath := clientCertPaths(cc)
