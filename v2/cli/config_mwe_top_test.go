@@ -7,6 +7,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -713,4 +714,56 @@ func apiCertPinOfFile(t *testing.T, file string) string {
 		t.Fatal(err)
 	}
 	return pin
+}
+
+// A client pair this user may not read is refused before anything is
+// written: it is not taken for a pair that is not there yet, which config
+// mwe would make once the MWE's files are written (cubic on #1357).
+func TestConfigMweRefusesAnUnreadableClientPair(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	f := newMweFixture(t)
+	me := filepath.Dir(f.certPath)
+	if err := os.MkdirAll(me, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(me, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(me, 0o700) })
+	_, err := RunConfigMwe(f.opts("auth", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), f.certPath) || !strings.Contains(flat(err.Error()), "nothing was written") {
+		t.Fatalf("an unreadable client pair: %v, want a refusal naming %s, with nothing written", err, f.certPath)
+	}
+	if _, serr := os.Lstat(mwePath(f.dir, "auth")); !errors.Is(serr, fs.ErrNotExist) {
+		t.Errorf("the daemon config was written (%v)", serr)
+	}
+}
+
+// A failure once the MWE's files are written says how to finish: config
+// mwe does not write over the files it wrote, so running it again is
+// refused, and the config add it would have run comes next (cubic on
+// #1357). Here the client certificate cannot be written.
+func TestConfigMweSaysHowToGoOnAfterItsFilesAreWritten(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into any directory")
+	}
+	f := newMweFixture(t)
+	me := filepath.Dir(f.certPath)
+	if err := os.MkdirAll(me, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(me, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(me, 0o700) })
+	path := mwePath(f.dir, "auth")
+	_, err := RunConfigMwe(f.opts("auth", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), " config add --name auth "+path) {
+		t.Fatalf("the client certificate cannot be written: %v, want the config add that finishes", err)
+	}
+	if _, serr := os.Lstat(path); serr != nil {
+		t.Errorf("the daemon config is not there (%v): the failure is meant to come after it is written", serr)
+	}
 }

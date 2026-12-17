@@ -247,7 +247,14 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 		return nil, fmt.Errorf("%v; nothing was written", err)
 	}
 
-	// Written from here on.
+	// Written from here on. A failure after this says how to finish:
+	// config mwe does not write over the files it wrote, so running it
+	// again is refused; the config add it would run is what comes next,
+	// and that says what to do about a missing access file.
+	r.AddCmd = cliFor(o.CliConfig) + " config add --name " + shellQuote(r.Name) + " " + shellQuote(path)
+	finish := func(err error, what string) error {
+		return fmt.Errorf("%w; %s. Fix that, then add the entry with:\n%s", err, what, commandLines(r.AddCmd, 3))
+	}
 	if r.Files, err = g.Generate(o.Role, "", path, ports); err != nil {
 		return nil, fmt.Errorf("generating the %s MWE: %w", o.Role, err)
 	}
@@ -255,7 +262,7 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	// only the access file's entry is named operator.
 	pin, made, err := ensureClientCert(certPath, keyPath, defaultClientName(), defaultClientCertAlg)
 	if err != nil {
-		return nil, fmt.Errorf("%v; the files of the MWE stay, but its access file is not written", err)
+		return nil, finish(err, "the files of the MWE stay, but its access file is not written")
 	}
 	r.ClientCert, r.ClientMade = certPath, made
 	switch _, err := os.Lstat(r.Access); {
@@ -263,13 +270,12 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 		r.AccessKept = true
 	case errors.Is(err, fs.ErrNotExist):
 		if err := createNewFile(r.Access, []byte(mweAccessFile(path, r.ClientName, pin, r.Name, o.CliConfig)), 0o644); err != nil {
-			return nil, fmt.Errorf("writing the access file: %w; the other files of the MWE stay", err)
+			return nil, finish(fmt.Errorf("writing the access file: %w", err), "the other files of the MWE stay")
 		}
 	default:
-		return nil, err
+		return nil, finish(err, "the files of the MWE stay, but its access file is not written")
 	}
 
-	r.AddCmd = cliFor(o.CliConfig) + " config add --name " + shellQuote(r.Name) + " " + shellQuote(path)
 	add := AddOptions{Ctx: o.Ctx, CliConfig: o.CliConfig, DaemonConfig: path, Name: r.Name,
 		CommandWordTaken: o.CommandWordTaken, CommandExists: o.CommandExists}
 	if unreadable {
@@ -515,10 +521,13 @@ func checkPair(cert, key, what string) error {
 
 // checkClientPair refuses the operator's client pair when ensureClientCert
 // would: a certificate that is not a usable pair with its key, or a key
-// without its certificate. It writes nothing.
+// without its certificate. One that this user cannot read is refused too,
+// not taken for a pair that is not there yet: ensureClientCert, once the
+// MWE's files are written, could not make it. It writes nothing.
 func checkClientPair(certPath, keyPath string) error {
 	data, err := os.ReadFile(certPath)
-	if err == nil {
+	switch {
+	case err == nil:
 		if _, err := pemCertPin(data); err != nil {
 			return fmt.Errorf("your client certificate %s exists but %v", certPath, err)
 		}
@@ -526,9 +535,14 @@ func checkClientPair(certPath, keyPath string) error {
 			return fmt.Errorf("your client certificate %s and its key %s are not a usable pair (%v)", certPath, keyPath, err)
 		}
 		return nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("cannot read your client certificate %s (%v)", certPath, pathCause(err))
 	}
-	if _, err := os.Stat(keyPath); err == nil {
+	switch _, err := os.Stat(keyPath); {
+	case err == nil:
 		return fmt.Errorf("your client key %s exists without its certificate %s", keyPath, certPath)
+	case !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("cannot read your client key %s (%v)", keyPath, pathCause(err))
 	}
 	return nil
 }
