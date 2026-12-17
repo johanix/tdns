@@ -133,9 +133,4 @@ func TestAdviceQuotesToolName(t *testing.T) {
 	if h := newCliConfigHeader(); !strings.Contains(h, "`"+q+" config add ") || !strings.HasPrefix(h, "# /tmp/tdns tools/foobar configuration.") {
 		t.Errorf("header:\n%s", h)
 	}
-	out := captureStdout(t, func() { printMweNextSteps("auth", "auth", "/opt/tdns/libexec/tdns-auth", "/etc/tdns/tdns-auth.yaml") })
-	if !strings.Contains(out, "\n   "+q+" config add /etc/tdns/tdns-auth.yaml\n") ||
-		!strings.Contains(out, "\n   /opt/tdns/libexec/tdns-auth --config /etc/tdns/tdns-auth.yaml\n") {
-		t.Errorf("mwe next steps:\n%s", out)
-	}
 }

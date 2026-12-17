@@ -119,10 +119,9 @@ generates the files in a directory of your own. The entry is then not
 added, and the command prints the `config add --name` command that adds
 it, to run as root.
 
-`tdns-cli <entry> config mwe --command B`, under a daemon's own command
-word, is the older form. It requires `--command` too, writes
-`tdns-<role>.yaml` in `--dir` (or `<file>.mwe` beside an existing one)
-with `service.binary: B`, and adds no entry.
+There is no `config mwe` under a daemon's own command word
+(`tdns-cli auth config mwe`): it made a daemon config without an entry,
+and is gone (2026-12-17). `config mwe --role R` replaces it.
 
 ## Commands for a daemon
 

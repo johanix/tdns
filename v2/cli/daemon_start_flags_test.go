@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -44,39 +42,6 @@ func TestDaemonStartFlagsCarryTheInstanceConfig(t *testing.T) {
 	root.PersistentFlags().Set("debug", "true")
 	if got, want := daemonStartFlags(start, inst), []string{"--config", "/etc/tdns/tdns-imr2.yaml", "--debug"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("with the CLI's --config: %q, want %q", got, want)
-	}
-}
-
-// What `imr2 config mwe` tells the operator: config add for the file it
-// wrote and the start command uses (the .mwe when the config was already
-// there, run by its --command), its access file to create, and a check
-// through imr2's own entry.
-func TestImrConfigMweOutputForAnInstance(t *testing.T) {
-	dir := t.TempDir()
-	cfg := filepath.Join(dir, "tdns-imr2.yaml")
-	if err := os.WriteFile(cfg, []byte("# the existing config\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	bin := filepath.Join(dir, "bin", "tdns-imr")
-	executable(t, bin, 0o755)
-	out := captureStdout(t, func() { runImrConfigMwe("imr2", cfg, bin) })
-
-	mwe := cfg + ".mwe"
-	if !strings.Contains(unwrapCommands(out), ToolName+" config add --name imr2 "+mwe+"\n") {
-		t.Errorf("config add does not name imr2 and the written %s:\n%s", mwe, out)
-	}
-	if !strings.Contains(out, "touch "+filepath.Join(dir, "tdns-imr2.yaml-access.yaml")+"\n") {
-		t.Errorf("no touch line for the access file:\n%s", out)
-	}
-	if !strings.Contains(out, bin+" --config "+mwe) {
-		t.Errorf("the start command does not use %s:\n%s", mwe, out)
-	}
-	if !strings.Contains(unwrapCommands(out), ToolName+" imr2 config check --serverconfig "+mwe) {
-		t.Errorf("the check does not go through imr2's entry:\n%s", out)
-	}
-	if b, _ := os.ReadFile(cfg); string(b) != "# the existing config\n" {
-		t.Error("the existing config was changed")
 	}
 }
 
