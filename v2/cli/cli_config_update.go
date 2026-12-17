@@ -210,6 +210,16 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 		return nil, fmt.Errorf("entry %q is for %s, which %s does not drive\n(it drives %s); nothing was written",
 			e.Name, role, ToolName, toolRoleList())
 	}
+	if e.Remote {
+		// A remote entry changes only in the CLI config here: its name.
+		// Its address and pins come from config remote create on its
+		// daemon's host; none of these is for it (Johan, 2026-12-17).
+		if flags := remoteUpdateFlags(o); flags != "" {
+			return nil, errors.New(textAfter("Error: ", fmt.Sprintf(
+				"entry %q is remote: config update takes only --rename for it, not %s. Nothing was written.",
+				e.Name, flags)))
+		}
+	}
 	up := e
 	if o.Rename != "" {
 		if err := checkRename(o, existing, e); err != nil {
@@ -374,6 +384,22 @@ func writeUpdate(o UpdateOptions, target string, find func() ([]ApiDetails, int,
 	return nil
 }
 
+// remoteUpdateFlags names the flags of o that are not for a remote entry
+// ("--cert", "--repin or --daemon-config"), or "" when it has none.
+func remoteUpdateFlags(o UpdateOptions) string {
+	var given []string
+	if o.Cert {
+		given = append(given, "--cert")
+	}
+	if o.Repin {
+		given = append(given, "--repin")
+	}
+	if o.DaemonConfig != "" {
+		given = append(given, "--daemon-config")
+	}
+	return orList(given)
+}
+
 // checkRename refuses o.Rename for entry e of existing when it is no usable
 // name, is taken, or would make the entry another role's entry.
 func checkRename(o UpdateOptions, existing []ApiDetails, e ApiDetails) error {
@@ -475,14 +501,24 @@ func updateUsage(cfg string, entries []ApiDetails, lead string) error {
 // entryFix says what state entry e of the CLI config cfg is in, and the
 // config update command for it: --rename for an old name, --repin for an
 // entry with pins, else --cert. An entry of a role the tool does not drive
-// has none. Nor has one with no config-file:: that is the error
-// (noConfigFile).
+// has none. Nor has a remote entry: config update takes no --cert or
+// --repin for one. Nor has an incomplete one: that is the error
+// (noConfigFile, entryIncomplete).
 func entryFix(cfg string, e ApiDetails) (state, fix string, err error) {
 	if role := entryRole(e); notDriven(role) {
 		return ToolName + " does not drive " + role, "", nil
 	}
+	if e.Remote {
+		if err := entryIncomplete(e); err != nil {
+			return "incomplete", "", err
+		}
+		return "remote", "", nil
+	}
 	if e.ConfigFile == "" {
 		return "incomplete", "", noConfigFile(e)
+	}
+	if err := entryIncomplete(e); err != nil {
+		return "incomplete", "", err
 	}
 	cmd := cliFor(cfg) + " config update " + shellQuote(e.Name)
 	rename := ""

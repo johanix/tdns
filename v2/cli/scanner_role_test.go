@@ -170,15 +170,17 @@ func TestConfigAddRefusesANamedScanner(t *testing.T) {
 	}
 }
 
-// With no CLI config, a scanner command's advice is the config add of the
-// scanner's config; with no scanner entry, so is GetApiClient's refusal.
-func TestScannerAdviceNamesTheScannerConfig(t *testing.T) {
+// With no CLI config, a scanner command's advice is config add with the
+// placeholder for the daemon config, not the scanner's default config
+// (Johan, 2026-12-17: no guessing of paths); with no scanner entry, so is
+// GetApiClient's refusal.
+func TestScannerAdviceNamesNoPath(t *testing.T) {
 	saved, savedEntries := apiConfig, allEntries
 	t.Cleanup(func() { apiConfig, allEntries = saved, savedEntries })
 	apiConfig, allEntries = nil, nil
 	var r clientRefusal
 	if !errors.As(missingEntry("scanner", "scanner"), &r) ||
-		r.fix != ToolName+" config add "+tdns.DefaultScannerCfgFile ||
+		r.fix != ToolName+" config add "+daemonConfigPlaceholder ||
 		r.why != "the CLI config "+DefaultCliConfigFile+" has no entry\nnamed \"scanner\"" {
 		t.Errorf("missingEntry(scanner) = %#v", r)
 	}
@@ -189,7 +191,7 @@ func TestScannerAdviceNamesTheScannerConfig(t *testing.T) {
 	scanner.AddCommand(ping)
 	root.AddCommand(scanner)
 	want := "no CLI config " + DefaultCliConfigFile + ". Create it with:\n   " +
-		ToolName + " config add " + tdns.DefaultScannerCfgFile
+		ToolName + " config add " + daemonConfigPlaceholder
 	if got := MissingCliConfig(ping, DefaultCliConfigFile); got != want {
 		t.Errorf("MissingCliConfig(scanner ping) =\n%s\nwant\n%s", got, want)
 	}
@@ -224,13 +226,12 @@ func scannerCommands() [][]string {
 }
 
 // scannerNoEntryRefusal is the whole refusal for the scanner with no entry,
-// as the child prints it: the config add names the scanner record's
-// default config, which in the child is in dir (in tdns-cli it is
-// /etc/tdns/tdns-scanner.yaml: TestScannerAdviceNamesTheScannerConfig).
-func scannerNoEntryRefusal(dir string) string {
+// as the child prints it: the config add names the placeholder, not the
+// scanner record's default config (TestScannerAdviceNamesNoPath).
+func scannerNoEntryRefusal(string) string {
 	return "Error: not connecting to scanner: the CLI config " + DefaultCliConfigFile + "\n" +
 		"has no entry named \"scanner\".\nFix:\n   " + ToolName + " config add " +
-		filepath.Join(dir, "tdns-scanner.yaml") + "\n"
+		daemonConfigPlaceholder + "\n"
 }
 
 // No scanner entry: every command of the scanner tree that talks to the

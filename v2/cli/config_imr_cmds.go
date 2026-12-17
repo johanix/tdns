@@ -145,6 +145,13 @@ Exit status is non-zero if any check FAILs (WARNs do not fail the run).`,
 
 func runImrConfigCheck(role, explicitPath string, offline bool) {
 	tdns.SetSubsystemLevel("config", slog.LevelError)
+	// Without a path, the config checked is the entry's: for a remote
+	// entry that is on its daemon's host.
+	if explicitPath == "" {
+		if err := needDaemonHost(apiDetailsForRole(role)); err != nil {
+			fatalf("%v", err)
+		}
+	}
 	rep := newCCReport()
 
 	// imr has no /config/paths; the only online signal is /config status
@@ -458,6 +465,11 @@ resolver, and adds the entry.`,
 func imrMwePath(role, dir string, dirGiven bool) (string, error) {
 	cf := ""
 	if ad := apiDetailsForRole(role); ad != nil && role != "imr" {
+		// A remote instance's daemon, and its config, are on another
+		// host: its MWE is made there.
+		if err := needDaemonHost(ad); err != nil {
+			return "", err
+		}
 		cf = ad.ConfigFile
 	}
 	switch {

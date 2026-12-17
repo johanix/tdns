@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -48,8 +49,20 @@ type ApiDetails struct {
 	// Pins are the SPKI SHA-256 pins of the daemon's API certificate: its
 	// current one, and the next one during a change. Over TCP the CLI
 	// verifies the daemon by them and nothing else, and presents the client
-	// certificate (CliConf.Client).
+	// certificate (CliConf.Client, or a remote entry's own Client).
 	Pins []string `yaml:"pins,omitempty" mapstructure:"pins"`
+	// Remote marks an entry for a daemon on another host (config remote
+	// add, design 2026-12-16): it has no config-file: and no command:, and
+	// reaches its daemon over TCP alone, with its own client pair (Client).
+	// The marker says the kind; it is never inferred from the address.
+	//
+	// mapstructure as well as yaml, as for the fields above: viper.Unmarshal
+	// never consults yaml tags.
+	Remote bool `yaml:"remote,omitempty" mapstructure:"remote"`
+	// Client is a remote entry's own client pair, the remote-op pair that
+	// config remote prep makes. A local entry has none: it presents the CLI
+	// config's client: block (CliConf.Client).
+	Client CliClientConf `yaml:"client,omitempty" mapstructure:"client"`
 }
 
 // CliConf is the parsed CLI config. Each CLI binary's root.go populates
@@ -321,9 +334,10 @@ func resolvePending(name string) {
 
 // missingEntry is the refusal for a role whose entry (clientKey) the CLI
 // config does not have: an entry with the old name says to rename it, else
-// config add names the role's default daemon config. A role the tool does
-// not drive, or one with no daemon record, gets that error instead: no
-// config add of this tool would add it.
+// config add, with the placeholder for the daemon config: no path is
+// guessed (Johan, 2026-12-17). A role the tool does not drive, or one with
+// no daemon record, gets that error instead: no config add of this tool
+// would add it.
 func missingEntry(role, clientKey string) error {
 	cfg := DefaultCliConfigFile
 	if apiConfig != nil && apiConfig.File != "" {
@@ -338,8 +352,7 @@ func missingEntry(role, clientKey string) error {
 	}
 	// Before the rename too: a role with no daemon record is a bug in the
 	// tool, which no repair of the CLI config mends.
-	daemonCfg, err := defaultDaemonConfig(daemon)
-	if err != nil {
+	if _, err := defaultDaemonConfig(daemon); err != nil {
 		// Printed after "Error: " (dieOn), and the role may be a long
 		// instance name: wrapped, not broken at a fixed place.
 		return errors.New(textAfter("Error: ", fmt.Sprintf("the CLI config %s has no entry named %q, and %v", cfg, clientKey, err)))
@@ -353,7 +366,7 @@ func missingEntry(role, clientKey string) error {
 	}
 	return clientRefusal{entry: clientKey,
 		why: fmt.Sprintf("the CLI config %s has no entry\nnamed %q", cfg, clientKey),
-		fix: cliFor(cfg) + " config add " + shellQuote(daemonCfg)}
+		fix: ConfigAddHint(cfg) + " " + daemonConfigPlaceholder}
 }
 
 // roleEntry is role's apiservers entry, for a command that needs the entry
@@ -393,9 +406,9 @@ func isUnixURL(baseurl string) bool {
 
 // socketCandidate says whether e may reach its daemon over the daemon's local
 // admin socket: it names the daemon's config, it is not a socket entry, and
-// --tcp was not given.
+// --tcp was not given. Never a remote entry: its daemon is on another host.
 func socketCandidate(e ApiDetails) bool {
-	return !ForceTCP && e.ConfigFile != "" && !isUnixURL(e.BaseURL)
+	return !ForceTCP && !e.Remote && e.ConfigFile != "" && !isUnixURL(e.BaseURL)
 }
 
 // tcpRefusal is r, unless e's TCP address is on this host but not one its
@@ -464,25 +477,163 @@ func updateFix(e ApiDetails, flag string) (string, error) {
 	if role := entryRole(e); notDriven(role) {
 		return "", fmt.Errorf("%s does not drive %s", ToolName, role)
 	}
+	if e.Remote {
+		// config update takes no --cert or --repin for a remote entry.
+		return "", fmt.Errorf("%s is a remote entry, which config update %s does not change", e.Name, flag)
+	}
 	if e.ConfigFile == "" {
 		return "", noConfigFile(e)
 	}
 	return cliForThisRun() + " config update " + shellQuote(e.Name) + " " + flag, nil
 }
 
-// errIncomplete is what an entry with no config-file: is: config add
-// always writes one, and no path is guessed for one that lacks it (Johan,
-// 2026-12-16). It is removed and added again (incompleteFix).
-var errIncomplete = errors.New("the entry is incomplete: it has no config-file:")
+// incompleteEntry is an entry that fits neither the local rule nor the
+// remote one (design 2026-12-16 section 4): why says what it lacks, or
+// what it has that its kind does not use. Every incompleteEntry is
+// errIncomplete (errors.Is): one verdict, and one fix for each kind
+// (incompleteAdvice).
+type incompleteEntry struct{ why string }
 
-// incompleteHow is what to do with an incomplete entry, before
+func (e incompleteEntry) Error() string { return "the entry is incomplete: " + e.why }
+
+func (incompleteEntry) Is(target error) bool {
+	_, ok := target.(incompleteEntry)
+	return ok
+}
+
+// errIncomplete is what a local entry with no config-file: is: config add
+// always writes one, and no path is guessed for one that lacks it (Johan,
+// 2026-12-16). It is removed and added again (incompleteFix). Any other
+// incomplete entry (entryIncomplete) is errIncomplete too, for errors.Is.
+var errIncomplete error = incompleteEntry{why: "it has no config-file:"}
+
+// incompleteHow is what to do with an incomplete local entry, before
 // incompleteFix.
 const incompleteHow = "Remove it from the CLI config, then add it again on the daemon's host:"
+
+// incompleteRemoteHow is what to do with an incomplete remote entry,
+// before remotePrepCmd.
+const incompleteRemoteHow = "Remove it from the CLI config, then make it again, starting on this host:"
 
 // incompleteFix is the config add that, after the incomplete entry is
 // removed from the CLI config cfg, adds it again from its daemon config.
 func incompleteFix(cfg string) string {
 	return ConfigAddHint(cfg) + " " + daemonConfigPlaceholder
+}
+
+// incompleteAdvice is what to do with e, an incomplete entry of the CLI
+// config cfg, and the command that starts it: config add again for a
+// local entry, config remote prep again for a remote one (its marker
+// says which).
+func incompleteAdvice(cfg string, e ApiDetails) (how, fix string) {
+	if e.Remote {
+		return incompleteRemoteHow, remotePrepCmd()
+	}
+	return incompleteHow, incompleteFix(cfg)
+}
+
+// entryIncomplete is why e fits neither kind's rule (section 4 of the
+// design of 2026-12-16), or nil. A remote entry (remote: true) is
+// complete with role:, an https baseurl: outside loopback, pins: and a
+// client: pair whose files are there, and with no config-file: and no
+// command:. A local one has a config-file: and no client:. What else a
+// local entry lacks (a pin, an address) has its own verdict and fix.
+func entryIncomplete(e ApiDetails) error {
+	if !e.Remote {
+		switch {
+		case e.ConfigFile == "":
+			return errIncomplete
+		case e.Client != (CliClientConf{}):
+			return incompleteEntry{why: "it is a local entry, and has a client: block, which only a remote entry has"}
+		}
+		return nil
+	}
+	switch {
+	case e.ConfigFile != "":
+		return incompleteEntry{why: "it is remote: true, and has a config-file:, which only a local entry has"}
+	case e.Command != "":
+		return incompleteEntry{why: "it is remote: true, and has a command:, which only a local entry has"}
+	case e.Role == "":
+		return incompleteEntry{why: "it is remote: true, and has no role:"}
+	}
+	if why := remoteURLProblem(e.BaseURL); why != "" {
+		return incompleteEntry{why: "its baseurl: " + why}
+	}
+	switch {
+	case len(e.Pins) == 0:
+		return incompleteEntry{why: "it is remote: true, and has no pins:"}
+	case e.Client.Cert == "" || e.Client.Key == "":
+		return incompleteEntry{why: "it is remote: true, and its client: block does not name both cert: and key:"}
+	}
+	for _, f := range []string{e.Client.Cert, e.Client.Key} {
+		if _, err := os.Stat(f); err != nil {
+			return incompleteEntry{why: "its client pair is not there: " + f}
+		}
+	}
+	return nil
+}
+
+// remoteURLProblem is why baseurl is not one a remote entry can have, or
+// "": an https URL whose host is not loopback.
+func remoteURLProblem(baseurl string) string {
+	if baseurl == "" {
+		return "is missing"
+	}
+	u, err := url.Parse(baseurl)
+	switch {
+	case err != nil || u.Host == "":
+		return baseurl + " is not a URL"
+	case !strings.EqualFold(u.Scheme, "https"):
+		return baseurl + " is not https"
+	case isLoopbackHost(u.Hostname()) && !loopbackIsRemote:
+		return baseurl + " is loopback, which is this host"
+	}
+	return ""
+}
+
+// loopbackIsRemote lets a test's daemon, which listens on loopback, stand
+// for a remote one: remoteURLProblem takes its address. Only tests set it.
+var loopbackIsRemote bool
+
+// isLoopbackHost says whether host, an address or a name, is this host's
+// loopback: localhost, or a loopback address.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		return true
+	}
+	a, err := netip.ParseAddr(host)
+	return err == nil && a.WithZone("").Unmap().IsLoopback()
+}
+
+// incompleteRefusal is the refusal to use e, an incomplete entry (err,
+// from entryIncomplete), with what to do and the command that starts it.
+// Printed after "Error: ".
+func incompleteRefusal(e ApiDetails, err error) error {
+	cfg := ""
+	if apiConfig != nil {
+		cfg = apiConfig.File
+	}
+	how, fix := incompleteAdvice(cfg, e)
+	why := strings.TrimPrefix(err.Error(), "the entry is incomplete: ")
+	return errors.New(textAfter("Error: ", fmt.Sprintf("entry %q is incomplete: %s. %s", e.Name, why, how)) +
+		"\n" + commandLines(fix, 3))
+}
+
+// remoteRefusal is the refusal of a command that runs only on its daemon's
+// host (daemon start and restart, the client commands, and every one that
+// reads the daemon's config file) for e, a remote entry. The one helper,
+// so that every such command says it alike. Printed after "Error: ".
+func remoteRefusal(e ApiDetails) error {
+	return errors.New(textAfter("Error: ", e.Name+" is remote; run this on the daemon's host"))
+}
+
+// needDaemonHost is remoteRefusal for ad when it is a remote entry, else
+// nil (ad nil too).
+func needDaemonHost(ad *ApiDetails) error {
+	if ad != nil && ad.Remote {
+		return remoteRefusal(*ad)
+	}
+	return nil
 }
 
 // noConfigFile is why e, an entry with no config-file:, gets no fix:
@@ -721,6 +872,14 @@ func newApiClientFor(e ApiDetails, cc CliClientConf) (*tdns.ApiClient, string, e
 // baseurl: https, with the entry's pins and the client certificate. sockNote
 // says why a socket that answered was not used.
 func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdns.ApiClient, string, error) {
+	if e.Remote {
+		// Its own pair, never the CLI config's (CliConf.Client), and only
+		// when it is complete: an incomplete remote entry is made again.
+		if err := entryIncomplete(e); err != nil {
+			return nil, "", incompleteRefusal(e, err)
+		}
+		cc, sock, sockNote = e.Client, "", ""
+	}
 	if isUnixURL(e.BaseURL) {
 		e.BaseURL = "unix://" + e.BaseURL[7:]
 	}
@@ -757,8 +916,9 @@ func buildApiClient(e ApiDetails, cc CliClientConf, sock, sockNote string) (*tdn
 		o.Pins = e.Pins
 		// An entry of a role the tool does not drive gets its client
 		// all the same (ToolRoles), with no fix for a changed pin:
-		// config update refuses it, and its record is not needed.
-		if !notDriven(entryRole(e)) {
+		// config update refuses it, and its record is not needed. Nor
+		// does a remote entry: config update does not repin one.
+		if !notDriven(entryRole(e)) && !e.Remote {
 			fix, err := updateFix(e, "--repin")
 			if err != nil && !errors.Is(err, errIncomplete) {
 				// A role with no daemon record: a bug in the tool.

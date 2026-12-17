@@ -106,7 +106,7 @@ func TestImrConfigMweOutputForAnInstance(t *testing.T) {
 	if !strings.Contains(out, "tdns-imr --config "+mwe) {
 		t.Errorf("the start command does not use %s:\n%s", mwe, out)
 	}
-	if !strings.Contains(out, ToolName+" imr2 config check --serverconfig "+mwe) {
+	if !strings.Contains(unwrapCommands(out), ToolName+" imr2 config check --serverconfig "+mwe) {
 		t.Errorf("the check does not go through imr2's entry:\n%s", out)
 	}
 	if b, _ := os.ReadFile(cfg); string(b) != "# the existing config\n" {

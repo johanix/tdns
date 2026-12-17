@@ -297,7 +297,13 @@ func effectiveRole(role string) string {
 // role it behaves as (RegisterRoleDaemon). A role with no record is an
 // error: no other daemon's config stands in for it.
 func defaultCfgFileForRole(role string) (string, error) {
-	if ad := apiDetailsForRole(role); ad != nil && ad.ConfigFile != "" {
+	ad := apiDetailsForRole(role)
+	// A remote entry's daemon config is on its daemon's host, and no
+	// default here stands in for it.
+	if err := needDaemonHost(ad); err != nil {
+		return "", err
+	}
+	if ad != nil && ad.ConfigFile != "" {
 		return ad.ConfigFile, nil
 	}
 	return defaultDaemonConfig(effectiveRole(role))
@@ -350,6 +356,15 @@ func runConfigCheck(role, explicitPath string, offline bool) {
 	// tdns validators' per-section "validating config section" Info chatter
 	// (genuine config ERRORs still surface).
 	tdns.SetSubsystemLevel("config", slog.LevelError)
+
+	// Without a path, the config checked is the entry's daemon's: for a
+	// remote entry that is on its daemon's host (and the path the daemon
+	// reports is a path there).
+	if explicitPath == "" {
+		if err := needDaemonHost(apiDetailsForRole(role)); err != nil {
+			fatalf("%v", err)
+		}
+	}
 
 	rep := newCCReport()
 

@@ -263,7 +263,9 @@ func launchWarnings(root *cobra.Command, entries []ApiDetails, common string) la
 	var lv launchVerdict
 	for i, e := range entries {
 		v := verdicts[i]
-		if v.NotDriven != "" || v.Rename != "" || !(v.Canonical || v.Wire) {
+		// Nor a remote entry: daemon start and restart refuse it here,
+		// and its daemon, binary and config are on its own host.
+		if v.NotDriven != "" || v.Rename != "" || !(v.Canonical || v.Wire) || e.Remote {
 			continue
 		}
 		if v.Canonical && v.RoleEntry == "" && e.Role == "" {

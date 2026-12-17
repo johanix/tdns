@@ -282,12 +282,13 @@ func refused(t *testing.T, what string, r lifecycleRun, want ...string) {
 
 // noEntryRefusal is the whole refusal for auth with no entry, as the child
 // prints it for every command that talks to auth's daemon (GetApiClient's
-// missing entry): the config add names the auth record's default config in
-// dir.
-func noEntryRefusal(dir string) string {
+// missing entry): the config add names no file, not even the auth record's
+// default config in dir, but the placeholder (Johan, 2026-12-17: no
+// guessing of paths).
+func noEntryRefusal(string) string {
 	return "Error: not connecting to auth: the CLI config " + DefaultCliConfigFile + "\n" +
 		"has no entry named \"auth\".\nFix:\n   " + ToolName + " config add " +
-		filepath.Join(dir, "tdns-auth.yaml") + "\n"
+		daemonConfigPlaceholder + "\n"
 }
 
 // No entry for the role: start, stop and restart refuse as every command

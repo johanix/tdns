@@ -74,6 +74,11 @@ so).`,
 				// daemon's policy name takes precedence over an
 				// inferred-from-YAML lookup; explicit --policy still
 				// overrides both.
+				// The path is one on the daemon's host: a remote
+				// entry's daemon config is not here to read.
+				if err := needDaemonHost(apiDetailsForRole(RoleForCmd(cmd))); err != nil {
+					fatalf("%v", err)
+				}
 				api, err := GetApiClientForCmd(cmd, true)
 				if err != nil {
 					cliFatalf("error getting API client: %v", err)

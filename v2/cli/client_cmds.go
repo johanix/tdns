@@ -288,7 +288,12 @@ func daemonSocketClient(role, daemonCfg string) (*tdns.ApiClient, error) {
 		// that talks to role's daemon; no default daemon config stands in.
 		// --daemon-config is the explicit way to a daemon the CLI config
 		// has no entry for.
-		if _, err := roleEntry(role); err != nil {
+		ad, err := roleEntry(role)
+		if err != nil {
+			return nil, err
+		}
+		// A remote entry's daemon is on another host: its socket is there.
+		if err := needDaemonHost(ad); err != nil {
 			return nil, err
 		}
 		def, err := defaultCfgFileForRole(role)

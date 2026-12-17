@@ -63,7 +63,8 @@ func NoCliConfigNeeded(cmd *cobra.Command, cliConfig string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
-// NewCliConfigCmd builds `config`, with `add`, `update`, `list` and `check`,
+// NewCliConfigCmd builds `config`, with `add`, `update`, `list`, `check`
+// and `remote` (prep, create, add: an entry for a daemon on another host),
 // and `mwe` when the tool passes generators: one for each of its roles that
 // has a Minimal Working Example (tdns-cli passes AuthMweGenerator,
 // AgentMweGenerator and ImrMweGenerator). A tool that passes none has no
@@ -81,7 +82,7 @@ func NewCliConfigCmd(gens ...MweGenerator) *cobra.Command {
 This is not "<daemon> config check", which checks a daemon's config.`,
 		Annotations: map[string]string{cliConfigAnnotation: "1"},
 	}
-	c.AddCommand(newConfigAddCmd(), newConfigUpdateCmd(), newConfigListCmd(), newConfigCheckCliCmd())
+	c.AddCommand(newConfigAddCmd(), newConfigUpdateCmd(), newConfigListCmd(), newConfigCheckCliCmd(), newConfigRemoteCmd())
 	if len(gens) > 0 {
 		c.AddCommand(newConfigMweTopCmd(slices.Clone(gens)))
 	}
@@ -715,6 +716,16 @@ func knownEntry(o AddOptions, res *AddResult, existing []ApiDetails, info *Daemo
 		noTCP := e.BaseURL == "" || isUnixURL(e.BaseURL)
 		hp := hostPort(e.BaseURL)
 		sameAddr := hp != "" && addrs[hp]
+		if e.Remote {
+			// A remote entry that reaches this daemon by one of its
+			// addresses is its entry: left alone, with nothing for
+			// config update to do (it takes only --rename for one).
+			if sameAddr {
+				res.AlreadyKnown = e.Name
+				return true, nil
+			}
+			continue
+		}
 		switch {
 		case sameFile && (sameAddr || noTCP):
 		case sameFile:
@@ -862,8 +873,10 @@ func commandLines(cmd string, indent int) string {
 	}
 	parts := splitAtFlags(cmd)
 	// The first flag stays with the program: a line of the program's name
-	// alone says nothing.
-	if len(parts) > 1 {
+	// alone says nothing. Not with a command and its argument before it,
+	// when the two do not fit on one line: the break comes before the flag
+	// then, as before every other one.
+	if len(parts) > 1 && (!strings.Contains(parts[0], " ") || indent+len(parts[0])+3+len(parts[1])+2 <= 72) {
 		parts = append([]string{parts[0] + " --" + parts[1]}, parts[2:]...)
 	}
 	lines := []string{pad + parts[0]}

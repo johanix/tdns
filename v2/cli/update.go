@@ -538,6 +538,11 @@ cmdloop:
 // (updateKeyDB picks it), and exits if it cannot be opened.
 func openUpdateKeyDB(role string) *tdns.KeyDB {
 	reported := func() string {
+		// A remote entry's daemon reports a path on its own host, which
+		// is no database here.
+		if ad := apiDetailsForRole(role); ad != nil && ad.Remote {
+			return ""
+		}
 		api, err := GetApiClient(role, false)
 		if err != nil {
 			return ""

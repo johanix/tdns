@@ -845,7 +845,8 @@ func lifecycleClient(role string, ad *ApiDetails) *tdns.ApiClient {
 // with --tcp, which means no socket, and never without an entry (ad nil):
 // no entry, no communication.
 func lifecycleSocketClient(role string, ad *ApiDetails, err error) (*tdns.ApiClient, error) {
-	if ForceTCP || ad == nil {
+	// Nor for a remote entry: its daemon is on another host.
+	if ForceTCP || ad == nil || ad.Remote {
 		return nil, err
 	}
 	cfg := ad.ConfigFile
@@ -942,8 +943,12 @@ Right now this doesn't do much, but later on various services will be able to re
 			}
 
 			// The role's entry, or GetApiClient's refusal: no entry, no
-			// communication (lifecycleEntry).
+			// communication (lifecycleEntry). A remote entry's daemon is
+			// started on its own host.
 			ad := lifecycleEntry(role)
+			if err := needDaemonHost(ad); err != nil {
+				fatalf("%v", err)
+			}
 
 			// Flags to pass to the daemon: --config <the entry's config-file:>
 			// (or the CLI's --config, for a canonical entry without one),
@@ -1026,8 +1031,13 @@ Right now this doesn't do much, but later on various services will be able to re
 		Short: "Stop and then start the management daemon",
 		Run: func(cmd *cobra.Command, args []string) {
 			// The role's entry, or GetApiClient's refusal, before the stop:
-			// no entry, no communication (lifecycleEntry).
+			// no entry, no communication (lifecycleEntry). A remote
+			// entry's daemon is restarted on its own host: from here the
+			// stop would leave it down.
 			ad := lifecycleEntry(role)
+			if err := needDaemonHost(ad); err != nil {
+				fatalf("%v", err)
+			}
 			api := lifecycleClient(role, ad)
 
 			// The flags as for start, worked out before the stop, so that a

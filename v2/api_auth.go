@@ -295,10 +295,17 @@ func (conf *Config) apiAuthMiddleware() mux.MiddlewareFunc {
 			}
 			if id.Role < need {
 				lgApi.Info("api request denied", "client", id.Name, "role", id.Role, "route", route, "command", what, "needs", need)
+				// The refusal names the command, not the route: the
+				// operator knows what they ran (Johan, 2026-12-17). The
+				// route is in the log line above.
+				named := what
+				if named == "" {
+					named = "this request"
+				}
 				if need == RoleAdmin {
-					http.Error(w, fmt.Sprintf("%s %s needs admin, which is available only on the daemon's local admin socket", route, what), http.StatusForbidden)
+					http.Error(w, fmt.Sprintf("%s needs admin, which is available only on the daemon's local admin socket", named), http.StatusForbidden)
 				} else {
-					http.Error(w, fmt.Sprintf("%s %s needs %s; %s is %s", route, what, need, id.Name, id.Role), http.StatusForbidden)
+					http.Error(w, fmt.Sprintf("%s needs %s; %s is %s", named, need, id.Name, id.Role), http.StatusForbidden)
 				}
 				return
 			}

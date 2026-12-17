@@ -427,22 +427,24 @@ func TestRolesFileBecomesTheRolesEntry(t *testing.T) {
 	}
 }
 
-// The advice for a missing CLI config names the tool's first role, never a
-// hard-coded auth, or the placeholder when the tool drives no role.
+// The advice for a missing CLI config names no daemon config, neither a
+// hard-coded auth's nor the tool's first role's default (Johan,
+// 2026-12-17: no guessing of paths), but the placeholder; also when the
+// tool drives no role.
 func TestAdviceNamesTheToolsFirstRole(t *testing.T) {
 	asDownstreamTool(t)
 	root := &cobra.Command{Use: "tdns-mpcli"}
 	cfgCmd := NewCliConfigCmd()
 	root.AddCommand(cfgCmd)
-	if got := MissingCliConfig(cfgCmd, DefaultCliConfigFile); !strings.HasSuffix(got, "tdns-mpcli config add /etc/tdns/tdns-mpsigner.yaml") {
-		t.Errorf("MissingCliConfig = %q, want config add of the first role's default", got)
+	if got := MissingCliConfig(cfgCmd, DefaultCliConfigFile); !strings.HasSuffix(got, "tdns-mpcli config add "+daemonConfigPlaceholder) {
+		t.Errorf("MissingCliConfig = %q, want config add of the placeholder", got)
 	}
 	cfg := t.TempDir() + "/none.yaml"
 	_, err := UpdateEntry(UpdateOptions{CliConfig: cfg, Entry: "signer", Cert: true})
-	if err == nil || !strings.Contains(err.Error(), "config add /etc/tdns/tdns-mpsigner.yaml") || strings.Contains(err.Error(), "tdns-auth") {
+	if err == nil || !strings.Contains(err.Error(), "config add "+daemonConfigPlaceholder) || strings.Contains(err.Error(), "tdns-auth") || strings.Contains(err.Error(), "/etc/tdns/") {
 		t.Errorf("config update with no CLI config: %v", err)
 	}
-	if got := updateUsage(cfg, nil, "x"); !strings.Contains(got.Error(), "config add /etc/tdns/tdns-mpsigner.yaml") {
+	if got := updateUsage(cfg, nil, "x"); !strings.Contains(got.Error(), "config add "+daemonConfigPlaceholder) {
 		t.Errorf("updateUsage: %v", got)
 	}
 
@@ -599,7 +601,7 @@ func TestOldNameWarningAndRecordErrorFit72(t *testing.T) {
 		}
 		want := fmt.Sprintf("apiservers entry %q is the old name of the %s entry, and is ignored. Rename it: %s config update %s --rename %s",
 			old, r, ToolName, old, r)
-		if got := strings.Join(strings.Fields(warnings[0]), " "); got != want {
+		if got := strings.Join(strings.Fields(unwrapCommands(warnings[0])), " "); got != want {
 			t.Errorf("%s: warning\n%s\nwant (words)\n%s", old, warnings[0], want)
 		}
 		fits(old, ToolName+": ", warnings[0])
@@ -1057,11 +1059,12 @@ func TestNameOfADrivenAndAReplacedDaemonIsRefused(t *testing.T) {
 	}
 }
 
-// The config add that the advice for a missing entry names reaches the
-// role's entry also when the role's default config has none of its words
-// in its file name: detection takes a driven role's default config as
-// that role's, as config add then names its entry. Another file of the
-// same kind still needs --role.
+// The advice for a missing entry names the placeholder, not the role's
+// default config (Johan, 2026-12-17). The config add of that default,
+// when the operator names it, reaches the role's entry also when it has
+// none of the role's words in its file name: detection takes a driven
+// role's default config as that role's, as config add then names its
+// entry. Another file of the same kind still needs --role.
 func TestAdviceForAnUnnamedDefaultDetects(t *testing.T) {
 	asDownstreamTool(t)
 	def := filepath.Join(t.TempDir(), "mp", "combiner-main.yaml")
@@ -1075,11 +1078,10 @@ func TestAdviceForAnUnnamedDefaultDetects(t *testing.T) {
 	allEntries, apiConfig = nil, nil
 
 	var r clientRefusal
-	if err := missingEntry("combiner", "combiner"); !errors.As(err, &r) || !strings.HasSuffix(r.fix, " config add "+shellQuote(def)) {
-		t.Fatalf("missingEntry(combiner) = %v, want config add of %s", err, def)
+	if err := missingEntry("combiner", "combiner"); !errors.As(err, &r) || !strings.HasSuffix(r.fix, " config add "+daemonConfigPlaceholder) {
+		t.Fatalf("missingEntry(combiner) = %v, want config add of the placeholder", err)
 	}
-	f := strings.Fields(r.fix)
-	if got, err := ReadDaemonApi(f[len(f)-1], ""); err != nil || got.Role != "combiner" {
+	if got, err := ReadDaemonApi(def, ""); err != nil || got.Role != "combiner" {
 		t.Errorf("detection of the advice's file: %+v, %v; want combiner", got, err)
 	}
 	other := filepath.Join(filepath.Dir(def), "combiner-west.yaml")

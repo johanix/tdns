@@ -43,8 +43,12 @@ type entryVerdict struct {
 	API string
 	// DaemonConfig is the entry's config-file:.
 	DaemonConfig string
-	Pins         int
-	Verdict      string
+	// Remote: a remote entry (remote: true), whose daemon config is on its
+	// daemon's host; ClientCert is the certificate of its own pair.
+	Remote     bool
+	ClientCert string
+	Pins       int
+	Verdict    string
 	// Why says why the entry fails or is ignored, or, when its daemon
 	// answered, how.
 	Why string
@@ -82,8 +86,9 @@ func entryVerdicts(root *cobra.Command, cfg string, entries []ApiDetails) []entr
 // iv: what kind of entry it is, and the first problem config check finds
 // with it, with the command that fixes it.
 func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[string]string) entryVerdict {
-	v := entryVerdict{Name: e.Name, API: e.BaseURL, DaemonConfig: e.ConfigFile, Pins: len(e.Pins), Verdict: verdictOK}
-	if e.BaseURL == "" || isUnixURL(e.BaseURL) {
+	v := entryVerdict{Name: e.Name, API: e.BaseURL, DaemonConfig: e.ConfigFile, Pins: len(e.Pins), Verdict: verdictOK,
+		Remote: e.Remote, ClientCert: e.Client.Cert}
+	if (e.BaseURL == "" || isUnixURL(e.BaseURL)) && !e.Remote {
 		v.API = "local socket" // its daemon's, found through config-file:
 	}
 	switch {
@@ -107,6 +112,9 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 			v.Command = e.Name
 		}
 	}
+	if e.Remote {
+		v.Kind = "remote " + v.Kind
+	}
 
 	_, fix, err := entryFix(cfg, e)
 	lower := strings.ToLower(e.BaseURL)
@@ -125,14 +133,21 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 		// An entry the CLI would use, or once renamed, whose role has no
 		// daemon record.
 		fail(err.Error(), "", "")
-	case e.ConfigFile == "":
-		// Whatever else it lacks: config add writes config-file: always,
-		// and an entry without one is not repaired in place.
-		fail(errIncomplete.Error(), incompleteHow, incompleteFix(cfg))
+	case entryIncomplete(e) != nil:
+		// A local entry with no config-file:, whatever else it lacks:
+		// config add writes one always, and an entry without one is not
+		// repaired in place. Or a remote entry that lacks what config
+		// remote add writes, or either kind with what only the other has.
+		// The entry's kind (its remote: marker) says which fix.
+		how, fix := incompleteAdvice(cfg, e)
+		fail(entryIncomplete(e).Error(), how, fix)
 	case iv.Rename != "":
 		fail(fmt.Sprintf("the old name of the %s entry; an entry's name is now its command word", iv.Rename), "Rename it:", fix)
 	case !iv.Canonical && !iv.Wire:
 		fail(trimEntryPrefix(iv.Why), "", "")
+	case e.Remote:
+		// Complete under the remote rule (entryIncomplete): its address
+		// and pins are checked there, and nothing here is its daemon's.
 	case strings.HasPrefix(lower, "http://"):
 		fail("plain http, and the management API is TLS only", asRoot, fix)
 	case lower != "" && !https && !isUnixURL(e.BaseURL):
@@ -163,7 +178,9 @@ func askDaemon(cfg string, v entryVerdict, e ApiDetails, cc CliClientConf, timeo
 	}
 	v.Verdict, v.Why = verdictFailure, r.err
 	switch {
-	case r.refused && v.Command != "":
+	case r.refused && v.Command != "" && !e.Remote:
+		// Not for a remote entry: daemon start runs on the daemon's
+		// host, with its own entry there.
 		v.FixIntro, v.Fix = "To start it, on the daemon's host:", cliFor(cfg)+" "+shellQuote(v.Command)+" daemon start"
 	case r.pinMismatch, r.noClient && v.API == "local socket":
 		// A replaced certificate takes its new pin; a daemon root
@@ -371,12 +388,17 @@ func printEntryList(w io.Writer, cfg string, vs []entryVerdict) {
 			continue
 		}
 		where := "   " + v.API
+		// A remote entry's daemon config is on its daemon's host.
+		daemonCfg := v.DaemonConfig
+		if v.Remote {
+			daemonCfg = "remote"
+		}
 		switch {
-		case v.DaemonConfig == "":
-		case len(where)+2+len(v.DaemonConfig) <= 72:
-			where += "  " + v.DaemonConfig
+		case daemonCfg == "":
+		case len(where)+2+len(daemonCfg) <= 72:
+			where += "  " + daemonCfg
 		default:
-			where += "\n   " + v.DaemonConfig
+			where += "\n   " + daemonCfg
 		}
 		fmt.Fprintln(w, where)
 	}
@@ -401,10 +423,16 @@ func printEntryDetails(w io.Writer, v entryVerdict, others []string) {
 	fmt.Fprintln(w, strings.Join(wrapText(sentence(first), 72), "\n"))
 	fmt.Fprintf(w, "\n%-16s%s\n", "API:", v.API)
 	daemonCfg := v.DaemonConfig
-	if daemonCfg == "" {
+	switch {
+	case v.Remote && daemonCfg == "":
+		daemonCfg = "none here (remote)"
+	case daemonCfg == "":
 		daemonCfg = "none"
 	}
 	fmt.Fprintf(w, "%-16s%s\n", "Daemon config:", daemonCfg)
+	if v.Remote && v.ClientCert != "" {
+		fmt.Fprintf(w, "%-16s%s\n", "Client:", v.ClientCert)
+	}
 	if strings.HasPrefix(strings.ToLower(v.API), "https://") {
 		pins := fmt.Sprint(v.Pins)
 		if v.Verdict == verdictOK && v.Asked && v.TLS {

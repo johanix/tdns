@@ -241,16 +241,16 @@ func defaultDaemonConfig(role string) (string, error) {
 	return d.DefaultConfig, nil
 }
 
-// daemonConfigPlaceholder stands for a daemon config file in advice that
-// has no role to name one after: a tool that drives no role, or an entry
-// with neither role: nor config-file: (config update). Never for a role
-// with no daemon record: that is an error.
+// daemonConfigPlaceholder stands for a daemon config file in advice to
+// run config add: which file is the operator's to say, and no path is
+// guessed for it, not even a role's default (Johan, 2026-12-16 and
+// 2026-12-17). Never for a role with no daemon record: that is an error.
 const daemonConfigPlaceholder = "<daemon-config.yaml>"
 
 // adviceDaemonConfig is the daemon config that advice to run config add
-// names: role's default config, or with role "", that of the tool's first
-// role. The placeholder when the tool drives no role. A role with no daemon
-// record is an error.
+// names: the placeholder, always. A role with no daemon record (role, or
+// with role "" the tool's first) is an error: a bug in the tool, which no
+// config add mends.
 func adviceDaemonConfig(role string) (string, error) {
 	if role == "" {
 		roles := toolRoles()
@@ -259,7 +259,10 @@ func adviceDaemonConfig(role string) (string, error) {
 		}
 		role = roles[0]
 	}
-	return defaultDaemonConfig(role)
+	if _, err := defaultDaemonConfig(role); err != nil {
+		return "", err
+	}
+	return daemonConfigPlaceholder, nil
 }
 
 // toolRoleList is the tool's roles as a refusal or a usage line lists

@@ -723,6 +723,86 @@ identities. Two things are worth knowing:
   daemon its own default pair; `config list` warns about two daemons with one
   pin.
 
+## A daemon on another host: `config remote`
+
+An entry for a daemon on another host is made in three steps, each on the
+host it needs. Each prints the next command, complete, to paste on the other
+host; only public data crosses (this host's client pin one way, the daemon's
+address and pins the other).
+
+```console
+cli$ tdns-cli config remote prep
+Your remote client certificate: /etc/tdns/certs/remote-op.crt
+Pin: nV4owCuFUtfVLj2iaR5Hw+N6VSyISXJFGtiZiGc/Cw4=
+
+On the daemon's host, as root, run:
+   tdns-cli config remote create <daemon-config.yaml> \
+      --pin nV4owCuFUtfVLj2iaR5Hw+N6VSyISXJFGtiZiGc/Cw4=
+
+daemon# tdns-cli config remote create /etc/tdns/tdns-auth.yaml \
+      --pin nV4owCuFUtfVLj2iaR5Hw+N6VSyISXJFGtiZiGc/Cw4=
+Added remote-op (read-write) to /etc/tdns/tdns-auth-access.yaml.
+
+On the CLI host, run:
+   tdns-cli config remote add --role auth \
+      --baseurl https://192.0.2.10:8989/api/v1 \
+      --pin cxjUjSf63veTiF4QwhG2j6aIbxo/m/QvZg0qZJPtRPs=
+
+cli$ tdns-cli config remote add --role auth \
+      --baseurl https://192.0.2.10:8989/api/v1 \
+      --pin cxjUjSf63veTiF4QwhG2j6aIbxo/m/QvZg0qZJPtRPs=
+Name for the entry of 192.0.2.10:8989 [auth]:
+Created /etc/tdns/tdns-cli.yaml with the new entry "auth".
+Verify with:  tdns-cli auth ping
+```
+
+- `prep` makes this host's **remote-op pair**, `remote-op.crt` and
+  `remote-op.key`, next to your own client pair (`/etc/tdns/certs` for root,
+  `~/.config/tdns/certs` for anyone else): a second identity, kept apart from
+  the one your local daemons know. It never replaces the pair; run again, it
+  prints the pin again.
+- `create` needs the daemon running, and listening on an API address outside
+  loopback. With a wildcard address (`0.0.0.0`, `::`) or several, `--host`
+  names the address, or a name for it, that the CLI host reaches the daemon
+  by. The client is `remote-op`, read-write, unless `--user` names another;
+  a name another pin holds is refused, with the first free `remote-op-<n>`.
+  A pin that is enrolled already, under any name, is used as it is.
+- `add` makes one request over TLS with the remote-op pair and the pins,
+  and writes the entry only if that works. If not, it says why (no
+  connection, a pin that does not match, or a client the daemon does not
+  know) and writes nothing.
+
+The entry has a marker, and its own client pair; no `config-file:` and no
+`command:`:
+
+```yaml
+   - name:     auth
+     role:     auth
+     remote:   true
+     baseurl:  https://192.0.2.10:8989/api/v1
+     pins:     [ "cxjUjSf63veTiF4QwhG2j6aIbxo/m/QvZg0qZJPtRPs=" ]
+     client:
+        cert:  /etc/tdns/certs/remote-op.crt
+        key:   /etc/tdns/certs/remote-op.key
+```
+
+Every command that goes over the API works with it (`ping`, `daemon status`,
+`config reload`, the zone commands). The ones that need the daemon's host
+refuse it by name: `daemon start` and `restart`, the `client` commands, and
+those that read the daemon's config (`auth config check` without a file).
+`daemon stop` goes to the daemon, which refuses it: stop needs admin, which
+only its local admin socket has, so no network client can stop it.
+`config list` shows it as `remote auth`, with its address and `remote` where a local
+entry shows its daemon config; `config check --name` pings it with its own
+pair. `config update` only renames it (`--rename`); its pins come from
+`config remote create` on the daemon's host.
+
+A remote entry that lacks any of the above, or whose pair is not there, is
+incomplete; so is one with `remote: true` and a `config-file:`, or a local
+entry with a `client:` block. `config check` says so, with the fix of its
+kind: `config remote prep` (and the steps after it) for a remote entry,
+`config add <daemon-config.yaml>` for a local one.
+
 ## Downstream CLIs
 
 A CLI built on this package for its own daemons, such as tdns-mp's

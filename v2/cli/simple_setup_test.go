@@ -253,7 +253,7 @@ func TestMissingEntryRefusal(t *testing.T) {
 	if !errors.As(missingEntry("auth", "auth"), &r) || r.fix != ToolName+" config update tdns-auth --rename auth" {
 		t.Errorf("old name: %+v", r)
 	}
-	if !errors.As(missingEntry("imr", "imr"), &r) || r.fix != ToolName+" config add "+tdns.DefaultImrCfgFile {
+	if !errors.As(missingEntry("imr", "imr"), &r) || r.fix != ToolName+" config add "+daemonConfigPlaceholder {
 		t.Errorf("no entry: %+v", r)
 	}
 }
@@ -291,19 +291,20 @@ func TestAccessFileMissingQuotesThePath(t *testing.T) {
 }
 
 // A command that needs the CLI config, which is not there, says how to
-// create it for the daemon the command is for: imr ping names tdns-imr's
-// config, not tdns-auth's.
-func TestMissingCliConfigNamesTheCommandsDaemon(t *testing.T) {
+// create it, and names no daemon config: not the role's default, which
+// may not be the one (Johan, 2026-12-17: no guessing of paths), but the
+// placeholder. Before, imr ping named /etc/tdns/tdns-imr.yaml.
+func TestMissingCliConfigNamesNoPath(t *testing.T) {
 	asToolRun(t)
 	root := toolTree()
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
-		{[]string{"imr", "ping"}, tdns.DefaultImrCfgFile},
-		{[]string{"agent", "zone", "list"}, tdns.DefaultAgentCfgFile},
-		{[]string{"auth", "ping"}, tdns.DefaultAuthCfgFile},
-		{[]string{"client", "init"}, tdns.DefaultAuthCfgFile},
+		{[]string{"imr", "ping"}, daemonConfigPlaceholder},
+		{[]string{"agent", "zone", "list"}, daemonConfigPlaceholder},
+		{[]string{"auth", "ping"}, daemonConfigPlaceholder},
+		{[]string{"client", "init"}, daemonConfigPlaceholder},
 	} {
 		cmd, _, err := root.Find(tc.args)
 		if err != nil {

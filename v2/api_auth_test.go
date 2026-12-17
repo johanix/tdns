@@ -218,7 +218,7 @@ func TestApiAuthRoles(t *testing.T) {
 		wantBody string
 	}{
 		{"read-only client, read-only route", "/api/v1/t-ro", "anna", 200, "authenticated as anna (read-only) by certificate"},
-		{"read-only client, read-write route", "/api/v1/t-rw", "anna", 403, "needs read-write"},
+		{"read-only client, read-write route", "/api/v1/t-rw", "anna", 403, "this request needs read-write; anna is read-only"},
 		{"read-write client, read-write route", "/api/v1/t-rw", "bob", 200, "authenticated as bob (read-write) by certificate"},
 		{"read-write client, admin route", "/api/v1/t-admin", "bob", 403, "local admin socket"},
 		{"disabled client", "/api/v1/t-ro", "carol", 403, "not an\nenabled client"},
@@ -226,7 +226,7 @@ func TestApiAuthRoles(t *testing.T) {
 		{"no certificate", "/api/v1/t-ro", "", 403, "no client certificate"},
 		// Real routes go through the same table.
 		{"config status is read-only", "/api/v1/config", "anna", 200, ""},
-		{"reload-tsig is admin", "/api/v1/config", "bob", 403, "local admin socket"},
+		{"reload-tsig is admin", "/api/v1/config", "bob", 403, "reload-tsig needs admin, which is available only on the daemon's local admin socket"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := ""
@@ -239,6 +239,10 @@ func TestApiAuthRoles(t *testing.T) {
 			st, got := e.call(t, tc.path, tc.cert, body)
 			if st != tc.want || !strings.Contains(got, tc.wantBody) {
 				t.Errorf("%s: %d %q, want %d containing %q", tc.path, st, got, tc.want, tc.wantBody)
+			}
+			// A refusal names the command, never the route.
+			if strings.Contains(got, "/api/") {
+				t.Errorf("%s: refusal names the route: %q", tc.path, got)
 			}
 		})
 	}
