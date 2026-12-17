@@ -90,7 +90,7 @@ copies tdns-auth there too.
 | With no access file, both daemons start; the daemon logs INFO (not ERROR), and TCP gets 403 with the `touch` line | S0 A0a A0b |
 | `config add` with no access file is refused with `touch <file>` and the command to run again. After the `touch`, it writes the entry `auth` (https, the daemon's pin, `config-file:`; from #1358 `command:` too) and enrols root read-write. Root gets the socket, and TLS with `--tcp`. The same holds for tdns-imr (entry `imr`, TLS) | C1a–C1d I1a I1b |
 | #1358: `config add` with no `--name` and no terminal is refused, before anything else, and writes nothing. The command it prints gives `--name auth` while no entry has that name, and `--name <name>` once one has. With `--name auth2`, a second tdns-auth that is stopped gets the complete entry, its pin read from the certfile its config names | N1 N2a N2b |
-| A stopped daemon: tdns-imr after its first start, and a copy of its config that has never started (neither names a certfile). Before #1358 each gets an entry with `config-file:` only. From #1358 the first gets the complete entry, pinned to the default pair it wrote, and the second is refused with nothing written | C3a C3b |
+| A stopped daemon: tdns-imr after its first start, and a copy of its config that has never started (neither names a certfile). Before #1358 each gets an entry with `config-file:` only. From #1358 the first gets the complete entry, pinned to the default pair it wrote, and the second is refused with nothing written. From #1363 the tdns-imr config, which has no `service.binary`, is refused without `--command`, with nothing written | C3a C3b C3c |
 | Root gets admin over the socket (`config reload-tsig`, `daemon stop`), and `client add`/`disable` work over it | S1c S12 C2 |
 | The socket is 0600 root's in a 0700 directory, and its file is gone after a stop or SIGTERM | S2 S12b S12c |
 | A non-root user cannot open the socket: an error naming it, no fall-back to TCP, no request at the daemon | S3a S3b |
@@ -137,6 +137,21 @@ cases whose outcome #1358 changes expect the new one there:
   keys, a plain-http tdns-imr and the entry names before #1210, so other
   cases in them fail on any #1210 build, main included; that is not
   addressed here.
+
+From #1363 `config add` takes the entry's `command:` from the daemon
+config's `service.binary`, or from `--command` when it has none, and
+refuses a daemon config with neither, writing nothing. `lib.sh` tells
+such a build by the help of `--command` (`needbin`):
+
+- The tdns-auth configs (`tdns-auth.yaml`, `simple-auth.yaml`, and the
+  suites' variants of them) carry `service.binary`, the rig's program.
+  An older build ignores the key, with an unknown-key warning in the
+  daemon's log.
+- The tdns-imr configs cannot: an older `config add` knows a tdns-imr
+  config by its having no `service:` block. Their `config add` gets
+  `--command` with the rig's tdns-imr on a needbin build (`addcmd`):
+  C3a, C3b, S7-add-root and S7g.
+- C3c, on a needbin build only, checks the refusal itself.
 
 ## Shape
 

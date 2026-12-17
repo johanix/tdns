@@ -123,6 +123,16 @@ askname() { grep -q 'asked for at a terminal' "$BIN/tdns-cli"; }
 # era: before #1210 config add names tdns-auth's first entry tdns-auth, and
 # refuses --name auth. The simple suite (#1210 on) gives --name itself.
 addname() { if askname; then echo "--name $1"; fi; }
+# needbin: the build has #1363's config add, which takes the entry's
+# command: from the daemon config's service.binary, or from --command when
+# it has none, and refuses a daemon config with neither: nothing written.
+# Asked of the help of config add's --command. The tdns-auth configs carry
+# service.binary (an older build ignores it). The tdns-imr configs cannot:
+# an older config add knows tdns-imr by its having no service: block.
+needbin() { grep -q 'for a daemon config with no service.binary' "$BIN/tdns-cli"; }
+# addcmd DAEMON: config add's --command, the rig's program for that daemon,
+# on a needbin build, and nothing on an older one. For the tdns-imr configs.
+addcmd() { if needbin; then echo "--command $BIN/tdns-$1"; fi; }
 # authentry: the name of tdns-auth's entry that the socket and pins suites
 # expect config add to write or name: auth on an askname build (--name
 # auth); before it, tdns-auth, the name before #1210.

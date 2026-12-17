@@ -524,7 +524,7 @@ suite_simple() {
 	# that pair's, and the second is refused.
 	SICRT=$SD/imr/certs/tdns-imr-api.crt
 	f=$RIG/ncli/s-stopped.yaml; client_block "$f" "$SD/root-client.crt" "$SD/root-client.key"
-	o=$(out C3a-stopped); ncli_root s-stopped config add --name imr "$SI" > "$o"
+	o=$(out C3a-stopped); ncli_root s-stopped config add --name imr $(addcmd imr) "$SI" > "$o"
 	{ cat "$f"; ls -l "$SICRT"; } >> "$o" 2>&1
 	if askname; then
 		ipin=$(pin_of_cert "$SICRT")
@@ -539,7 +539,7 @@ suite_simple() {
 	fi
 	cp "$SI" "$SD/imr/v-fresh.yaml"; chmod 0644 "$SD/imr/v-fresh.yaml"
 	f=$RIG/ncli/s-fresh.yaml; client_block "$f" "$SD/root-client.crt" "$SD/root-client.key"
-	o=$(out C3b-fresh); ncli_root s-fresh config add --name imr "$SD/imr/v-fresh.yaml" > "$o"
+	o=$(out C3b-fresh); ncli_root s-fresh config add --name imr $(addcmd imr) "$SD/imr/v-fresh.yaml" > "$o"
 	{ cat "$f"; ls -l "$SD/imr/certs"; } >> "$o" 2>&1
 	if askname; then
 		[ "$(rc_of "$o")" != 0 ] && grep -q 'has no API certificate yet' "$o" && ! grep -q 'apiservers' "$f" \
@@ -551,6 +551,20 @@ suite_simple() {
 		judge C3b "config add, a daemon config that has never started: the entry with config-file: only, no pair made" $? "$o"
 	fi
 	rm -f "$RIG/ncli/s-stopped.yaml" "$f" "$SD/imr/v-fresh.yaml"
+	# From #1363 config add takes the entry's command: from the daemon
+	# config's service.binary, or from --command when it has none. The
+	# tdns-imr config has no service.binary: without --command it is
+	# refused, nothing written, and both fixes are named.
+	if needbin; then
+		f=$RIG/ncli/s-nobin.yaml; client_block "$f" "$SD/root-client.crt" "$SD/root-client.key"
+		o=$(out C3c-nobin); ncli_root s-nobin config add --name imr "$SI" > "$o"
+		cat "$f" >> "$o" 2>/dev/null
+		[ "$(rc_of "$o")" != 0 ] && flatcmd "$o" | grep -q 'has no service.binary' \
+			&& flatcmd "$o" | grep -q 'nothing was written' && grep -q -- '--command' "$o" \
+			&& grep -q 'binary:' "$o" && ! grep -q 'apiservers' "$f"
+		judge C3c "config add, a daemon config with no service.binary and no --command (#1363): refused, nothing written, both fixes named" $? "$o"
+		rm -f "$f"
+	fi
 
 	daemon_stop auth
 	daemon_start auth "$SA"

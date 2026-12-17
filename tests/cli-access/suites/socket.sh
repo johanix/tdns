@@ -132,7 +132,7 @@ suite_socket() {
 	if certadd; then config_add_cert; else
 		f=$RIG/ncli/add-root.yaml; rm -f "$f"
 		o=$(out S7-add-root); ncli_root add-root config add $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o"
-		ncli_root add-root config add $(addname imr) "$RIG/imr/tdns-imr.yaml" >> "$o"
+		ncli_root add-root config add $(addname imr) $(addcmd imr) "$RIG/imr/tdns-imr.yaml" >> "$o"
 		cat "$f" >> "$o" 2>/dev/null
 		if newcli; then
 			# #1168: the TCP entry with config-file:, whoever runs it; root reaches
@@ -440,7 +440,7 @@ config_add_cert() {
 	o=$(out S7-reload); ncli_bare "$o" auth config reload --daemon-config "$RIG/auth/tdns-auth.yaml"
 	[ "$(rc_of "$o")" = 0 ] || fail S7z "the reload that turns the access file on" "$o"
 	o=$(out S7-add-root); ncli_root add-root config add $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
-	o3=$(out S7g-add-root-imr); ncli_root add-root config add $(addname imr) "$RIG/imr/tdns-imr.yaml" > "$o3" 2>&1
+	o3=$(out S7g-add-root-imr); ncli_root add-root config add $(addname imr) $(addcmd imr) "$RIG/imr/tdns-imr.yaml" > "$o3" 2>&1
 	cat "$f" >> "$o" 2>/dev/null
 	cpin=$(pin_of_cert "$RIG/ncli/root-client.crt")
 	[ "$(rc_of "$o")" = 0 ] && grep -q "baseurl: *https://127.0.0.1:$AUTH_API" "$f" && grep -q 'authmethod: *certificate' "$f" \
