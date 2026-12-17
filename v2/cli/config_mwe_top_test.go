@@ -475,6 +475,48 @@ func TestConfigMweCliConfigUnreadable(t *testing.T) {
 	}
 }
 
+// No CLI config yet, and a cli.localconfig from the environment with its
+// own client: block: the pair made, and the pin in the access file, are the
+// local config's, the pair the CLI uses once config add has made the CLI
+// config (CodeRabbit on #1357).
+func TestConfigMweUsesTheLocalConfigsPair(t *testing.T) {
+	f := newMweFixture(t)
+	os.Remove(f.cli)
+	// The default pair, were it used, goes into a home of the test's.
+	t.Setenv("HOME", filepath.Join(f.base, "home"))
+	local := filepath.Join(f.base, "local.yaml")
+	lcert, lkey := filepath.Join(f.base, "local", "client.crt"), filepath.Join(f.base, "local", "client.key")
+	writeFile(t, local, "client:\n   cert: "+lcert+"\n   key: "+lkey+"\n")
+	t.Setenv("CLI.LOCALCONFIG", local)
+	r := f.run(t, "auth", nil)
+	if r.ClientCert != lcert || !r.ClientMade {
+		t.Fatalf("client certificate %s (made %v), want the local config's %s made", r.ClientCert, r.ClientMade, lcert)
+	}
+	if cc := ReadCliClientConf(f.cli); cc.Cert != lcert {
+		t.Fatalf("the CLI config made loads client %+v, want the local config's %s", cc, lcert)
+	}
+	cert, err := os.ReadFile(lcert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := pemCertPin(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(r.Access); !strings.Contains(string(data), "#     pin:   "+pin+"\n") {
+		t.Errorf("the access file lacks the local pair's pin %s:\n%s", pin, data)
+	}
+
+	// With no cli.localconfig, the default pair.
+	f = newMweFixture(t)
+	os.Remove(f.cli)
+	t.Setenv("HOME", filepath.Join(f.base, "home"))
+	r = f.run(t, "auth", nil)
+	if want := filepath.Join(f.base, "home", ".config", "tdns", "certs", "client.crt"); r.ClientCert != want || !r.ClientMade {
+		t.Errorf("no override: client certificate %s (made %v), want %s made", r.ClientCert, r.ClientMade, want)
+	}
+}
+
 // What config mwe prints: what it generated, the entry, and the next
 // steps: start, config update --cert, config check.
 func TestConfigMweOutput(t *testing.T) {

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 
 	tdns "github.com/johanix/tdns/v2"
 )
@@ -50,6 +51,7 @@ type addDaemon struct {
 func newAddDaemon(t *testing.T, running bool) *addDaemon {
 	t.Helper()
 	withCleanRoleRegistry(t)
+	withRunnableRoleBinaries(t)
 	// The fixture's own pair, whatever the caller's environment says: an
 	// empty value is no override (viper). A test of an override sets it
 	// after this.
@@ -81,6 +83,36 @@ func newAddDaemon(t *testing.T, running bool) *addDaemon {
 		d.start(t)
 	}
 	return d
+}
+
+// withRunnableRoleBinaries gives every role a binary for the test, named
+// and laid out as its own (initBinaries) under a directory of the test's:
+// an executable that does nothing, so that the command: config add
+// writes passes its check (addCommandProblem) and starts nothing.
+func withRunnableRoleBinaries(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	bins := map[string]string{}
+	for role, bin := range initBinaries {
+		if bin == "" {
+			continue
+		}
+		p := filepath.Join(dir, filepath.Base(filepath.Dir(bin)), filepath.Base(bin))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		bins[role] = p
+	}
+	withRoleBinaries(t, bins)
+}
+
+// roleCommand is the command: config add writes for an entry of role
+// whose config names no other program: the role's binary.
+func roleCommand(role string) string {
+	return shellQuote(roleBinary(role))
 }
 
 // start serves the local admin socket: the daemon is up.
@@ -226,7 +258,7 @@ func TestAddRunningDaemonWritesACertEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := ApiDetails{Name: "auth", Role: "auth", BaseURL: d.url, Pins: []string{d.srvPin}, ConfigFile: d.cfg}
+	want := ApiDetails{Name: "auth", Role: "auth", BaseURL: d.url, Pins: []string{d.srvPin}, ConfigFile: d.cfg, Command: roleCommand("auth")}
 	if got := mustEntries(t, d.cli); len(got) != 1 || !reflect.DeepEqual(got[0], want) {
 		t.Errorf("entries = %+v\nwant      [%+v]", got, want)
 	}
@@ -268,6 +300,190 @@ func TestAddRunningDaemonWritesACertEntry(t *testing.T) {
 		t.Errorf("again: the daemon was asked %q", d.commands())
 	}
 	d.unchanged(t, string(before))
+}
+
+// An entry of a role with no binary of its own gets as command: the
+// common.command daemon start runs for it, read from the CLI config
+// edited, which config add does not load: not this run's. Under
+// TestMain no role has a binary; the fixture's is taken away again.
+func TestAddWritesCommonCommandForARoleWithNoBinary(t *testing.T) {
+	d := newAddDaemon(t, true)
+	withRoleBinaries(t, map[string]string{"auth": ""})
+	bin := filepath.Join(filepath.Dir(d.cfg), "tdns-auth")
+	writeFile(t, bin, "#!/bin/sh\n")
+	os.Chmod(bin, 0o755)
+	common := bin + " --debug"
+	raw, _ := os.ReadFile(d.cli)
+	writeFile(t, d.cli, string(raw)+"common:\n   command: "+common+"\n")
+	saved := viper.GetString("common.command")
+	viper.Set("common.command", "/usr/local/bin/another-daemon")
+	t.Cleanup(func() { viper.Set("common.command", saved) })
+	if _, err := d.add(t, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustEntries(t, d.cli); len(got) != 1 || got[0].Command != common {
+		t.Errorf("entries = %+v; want command: %q", got, common)
+	}
+}
+
+// With no terminal and the role's name taken, the refusal prints config
+// add with --name <name> right after "config add", the CLI config's
+// path whole: one that has the words "config add" in it too.
+func TestAddNameRefusalKeepsTheCliConfigPath(t *testing.T) {
+	d := newAddDaemon(t, true)
+	raw, _ := os.ReadFile(d.cli)
+	d.cli = filepath.Join(filepath.Dir(d.cli), "my config add.yaml")
+	writeFile(t, d.cli, string(raw)+"apiservers:\n   - name: auth\n     role: auth\n     config-file: /etc/tdns/tdns-auth.yaml\n")
+	before, _ := os.ReadFile(d.cli)
+	_, err := d.add(t, func(o *AddOptions) { o.AskName = nil })
+	want := "\n   " + cliFor(d.cli) + " config add --name <name> --client-name tester " + d.cfg
+	if err == nil || !strings.Contains(unwrapCommands(err.Error()), want) {
+		t.Errorf("err = %v\nwant the command%s", err, want)
+	}
+	if c := d.commands(); c != "" {
+		t.Errorf("the daemon was asked %q", c)
+	}
+	d.unchanged(t, string(before))
+}
+
+// asOtherProgram makes the fixture daemon's config file, renamed file,
+// say service.name svc, and gives auth and imr binaries in the test's
+// directory: auth's in libexec, where roleLaunch looks for tdns-signer.
+// It returns that libexec.
+func (d *addDaemon) asOtherProgram(t *testing.T, file, svc string) string {
+	t.Helper()
+	dir := filepath.Dir(d.cfg)
+	libexec := filepath.Join(dir, "libexec")
+	withRoleBinaries(t, map[string]string{"auth": filepath.Join(libexec, "tdns-auth"), "imr": filepath.Join(dir, "bin", "tdns-imr")})
+	raw, err := os.ReadFile(d.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.cfg = filepath.Join(dir, file)
+	writeFile(t, d.cfg, strings.Replace(string(raw), "TDNS-AUTH", svc, 1))
+	return libexec
+}
+
+// A config of another of the role's programs (TDNS-SIGNER under --role
+// auth) is refused before the daemon is asked anything, with the same
+// run and --command (Johan, 2026-12-16): the program where roleLaunch
+// would run it from once it is there, a placeholder before. With
+// --command the entry is added with that command:, the daemon running
+// or not. A config of another role's daemon gets --role.
+func TestAddCommandForAnotherProgram(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		d := newAddDaemon(t, running)
+		libexec := d.asOtherProgram(t, "signer.yaml", "TDNS-SIGNER")
+		if !running {
+			withApiCert(t, d.cfg)
+		}
+		before, _ := os.ReadFile(d.cli)
+		auth := func(o *AddOptions) { o.Role, o.Name = "auth", "west" }
+		run := cliFor(d.cli) + " config add --role auth --name west --command "
+		_, err := d.add(t, auth)
+		if err == nil || !strings.Contains(err.Error(), "\nFix: give config add the program to run, with --command:\n") ||
+			!strings.Contains(unwrapCommands(err.Error()), "\n   "+run+"<path to tdns-signer> --client-name tester "+d.cfg) {
+			t.Errorf("running %v, no tdns-signer: %v", running, err)
+		}
+		signer := filepath.Join(libexec, "tdns-signer")
+		os.Mkdir(libexec, 0o755)
+		writeFile(t, signer, "#!/bin/sh\n")
+		os.Chmod(signer, 0o755)
+		if _, err = d.add(t, auth); err == nil || !strings.Contains(unwrapCommands(err.Error()), "\n   "+run+signer+" --client-name tester "+d.cfg) {
+			t.Errorf("running %v, tdns-signer there: %v", running, err)
+		}
+		if c := d.commands(); c != "" {
+			t.Errorf("running %v: the daemon was asked %q", running, c)
+		}
+		d.unchanged(t, string(before))
+
+		cmd := signer + " --debug"
+		if _, err := d.add(t, func(o *AddOptions) { auth(o); o.Command = cmd }); err != nil {
+			t.Fatalf("running %v, --command: %v", running, err)
+		}
+		if got := mustEntries(t, d.cli); len(got) != 1 || got[0].Command != cmd || got[0].Name != "west" {
+			t.Errorf("running %v, --command: entries %+v; want command: %q", running, got, cmd)
+		}
+	}
+
+	d := newAddDaemon(t, true)
+	d.asOtherProgram(t, "west.yaml", "TDNS-IMR")
+	_, err := d.add(t, func(o *AddOptions) { o.Role, o.Name = "auth", "west" })
+	if err == nil || !strings.Contains(err.Error(), "\nFix: add it under the imr role, with --role imr:\n") ||
+		!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --role imr --name west --client-name tester "+d.cfg) {
+		t.Errorf("an imr config under --role auth: %v", err)
+	}
+}
+
+// --command whose program is not there, or is not an executable file,
+// is refused as daemon start refuses it, before the daemon is asked
+// anything and before anything is written, with the run to try again.
+func TestAddRefusesACommandThatCannotRun(t *testing.T) {
+	d := newAddDaemon(t, true)
+	before, _ := os.ReadFile(d.cli)
+	notExec := filepath.Join(filepath.Dir(d.cfg), "tdns-signer")
+	writeFile(t, notExec, "#!/bin/sh\n")
+	for _, tc := range []struct{ cmd, bin, why string }{
+		{"/nonexistent/tdns-signer --debug", "/nonexistent/tdns-signer", "does not exist"},
+		{notExec, notExec, "is not an executable file"},
+	} {
+		_, err := d.add(t, func(o *AddOptions) { o.Name, o.Command = "west", tc.cmd })
+		want := "entry \"west\" cannot start its daemon: the binary\n   " + tc.bin + "\n(from --command) " + tc.why +
+			".\nFix: give config add the program to run, with --command:\n"
+		if err == nil || !strings.HasPrefix(err.Error(), want) ||
+			!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --name west --command <path to tdns-signer> --client-name tester "+d.cfg) {
+			t.Errorf("--command %s: %v\nwant it to start with\n%s", tc.cmd, err, want)
+		}
+	}
+	if c := d.commands(); c != "" {
+		t.Errorf("the daemon was asked %q", c)
+	}
+	d.unchanged(t, string(before))
+}
+
+// The command: config add would write without --command is checked as
+// daemon start checks it, too: the role's binary, or common.command for
+// a role with none, or none at all. A broken one is refused before the
+// daemon is asked anything, with --command and the program's name.
+func TestAddRefusesABrokenCommandFromTheRole(t *testing.T) {
+	for _, tc := range []struct{ name, bin, common, why, program string }{
+		{"role's binary missing", "/nonexistent/libexec/tdns-auth", "", "the binary\n   /nonexistent/libexec/tdns-auth\n(from the auth role's default) does not exist.", "tdns-auth"},
+		{"common.command missing", "", "/nonexistent/bin/tdns-auth --debug", "the binary\n   /nonexistent/bin/tdns-auth\n(from common.command) does not exist.", "tdns-auth"},
+		{"none", "", "", "it has no\ncommand:, and neither its role nor common.command names a\nbinary.", "the binary"},
+	} {
+		d := newAddDaemon(t, true)
+		withRoleBinaries(t, map[string]string{"auth": tc.bin})
+		if tc.common != "" {
+			raw, _ := os.ReadFile(d.cli)
+			writeFile(t, d.cli, string(raw)+"common:\n   command: "+tc.common+"\n")
+		}
+		before, _ := os.ReadFile(d.cli)
+		_, err := d.add(t, nil)
+		want := "entry \"auth\" cannot start its daemon: " + tc.why + "\nFix: give config add the program to run, with --command:\n"
+		if err == nil || !strings.HasPrefix(err.Error(), want) ||
+			!strings.Contains(unwrapCommands(err.Error()), "\n   "+cliFor(d.cli)+" config add --name auth --command <path to "+tc.program+"> --client-name tester "+d.cfg) {
+			t.Errorf("%s: %v\nwant it to start with\n%s", tc.name, err, want)
+		}
+		if c := d.commands(); c != "" {
+			t.Errorf("%s: the daemon was asked %q", tc.name, c)
+		}
+		d.unchanged(t, string(before))
+	}
+}
+
+// retryAdd, the run printed to try again, keeps --command; a placeholder
+// stands as it is, for the operator to replace.
+func TestRetryAddKeepsTheCommand(t *testing.T) {
+	o := AddOptions{CliConfig: DefaultCliConfigFile, DaemonConfig: "/etc/tdns/signer.yaml", Role: "auth", Name: "west",
+		Command: "/opt/tdns/libexec/tdns-signer --debug"}
+	want := ToolName + " config add --role auth --name west --command '/opt/tdns/libexec/tdns-signer --debug' --client-name me /etc/tdns/signer.yaml"
+	if got := retryAdd(o, "me"); got != want {
+		t.Errorf("retryAdd = %q\nwant         %q", got, want)
+	}
+	o.Command = "<path to tdns-signer>"
+	if got := retryAdd(o, ""); !strings.Contains(got, " --command <path to tdns-signer> /etc/") {
+		t.Errorf("retryAdd with a placeholder = %q", got)
+	}
 }
 
 // A refusal stops config add with the daemon's words, and nothing is
@@ -357,7 +573,7 @@ func TestAddStoppedDaemonAndDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := ApiDetails{Name: "auth", Role: "auth", BaseURL: d.url, Pins: []string{pin}, ConfigFile: d.cfg}
+	want := ApiDetails{Name: "auth", Role: "auth", BaseURL: d.url, Pins: []string{pin}, ConfigFile: d.cfg, Command: roleCommand("auth")}
 	if got := mustEntries(t, d.cli); len(got) != 1 || !reflect.DeepEqual(got[0], want) || res.Running {
 		t.Errorf("entries = %+v, running %v; want [%+v]", got, res.Running, want)
 	}

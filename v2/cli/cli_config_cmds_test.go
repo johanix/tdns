@@ -522,6 +522,7 @@ type addEnv struct {
 func newAddEnv(t *testing.T) *addEnv {
 	t.Helper()
 	withCleanRoleRegistry(t)
+	withRunnableRoleBinaries(t)
 	sockDir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
@@ -688,7 +689,7 @@ func TestAddTwoAuthDaemons(t *testing.T) {
 	// Not running: complete all the same, the pin read from its
 	// certificate file, and the command that enrols you once it runs.
 	want := ApiDetails{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1",
-		Pins: []string{apiCertPinOf(t, second)}, ConfigFile: second}
+		Pins: []string{apiCertPinOf(t, second)}, ConfigFile: second, Command: roleCommand("auth")}
 	if !reflect.DeepEqual(got[1], want) {
 		t.Errorf("entry = %+v\nwant    %+v", got[1], want)
 	}

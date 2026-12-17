@@ -147,6 +147,7 @@ exist.`,
 	}
 	c.Flags().StringVar(&o.Role, "role", "", "daemon type: "+orList(toolRoles())+" (default: detect from the daemon config)")
 	c.Flags().StringVar(&o.Name, "name", "", "name (and command word) for the entry (default: asked for at a terminal)")
+	c.Flags().StringVar(&o.Command, "command", "", "the program daemon start runs for the entry (written as its command:)")
 	c.Flags().StringVar(&o.ClientName, "client-name", "", "your name in the daemon's access file (default: "+defaultClientName+")")
 	c.Flags().StringVar(&o.TargetFile, "file", "", "file to add the entry to, if the apiservers: list is not in the CLI config itself (an include or cli.localconfig)")
 	c.Flags().BoolVar(&o.DryRun, "dry-run", false, "show what would be done; enrol nothing, change nothing")
@@ -168,6 +169,10 @@ type AddOptions struct {
 	Role string
 	// Name overrides the derived entry name.
 	Name string
+	// Command is the entry's command:, the program daemon start runs for
+	// it, for a daemon whose config names another program than its
+	// role's (roleLaunch). Empty: the one launchCommandWith picks.
+	Command string
 	// ClientName is the operator's name in the daemon's access file; empty
 	// means defaultClientName.
 	ClientName string
@@ -267,12 +272,12 @@ func configAddIntro() string {
 	}
 	how += ", and failing that from the file name; --role overrides it. An entry's name is the command word that reaches it."
 	if len(roles) > 0 {
-		how += " The first daemon of a type is named after the type (" + strings.Join(quoted, ", ") + ": " + ToolName + " " + roleEntryName(roles[0]) + " ...)."
+		how += " The first daemon of a type is named after the type by default (" + strings.Join(quoted, ", ") + ": " + ToolName + " " + roleEntryName(roles[0]) + " ...)."
 	}
 	example := ""
 	if _, file, name, ok := instanceExample(); ok {
-		example = "\n\n  " + ToolName + " config add " + file
-		how += " Any further one is named after the file (" + filepath.Base(file) + " -> " + name + ") unless --name says otherwise, reached as \"" + ToolName + " " + name + " ...\"."
+		example = "\n\n  " + ToolName + " config add --name " + name + " " + file
+		how += " Any further one needs a name of its own, given with --name or asked for (below): --name " + name + " is reached as \"" + ToolName + " " + name + " ...\"."
 	}
 	return strings.Join(wrapText(intro, 72), "\n") + example + "\n\n" + strings.Join(wrapText(how, 72), "\n")
 }
@@ -327,7 +332,8 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	// The entry for this daemon, if there is one, and the new one's name,
 	// from what is in the CLI config: before the daemon is asked anything,
 	// and again under the lock before the write.
-	entry := ApiDetails{ConfigFile: info.ConfigFile}
+	entry := ApiDetails{ConfigFile: info.ConfigFile, Command: o.Command}
+	named := o.Name // as given: one asked for is asked for the role
 	nNotes := len(res.Notes)
 	plan := func() (existing []ApiDetails, known bool, err error) {
 		existing, missing, err := cliEntries(o.CliConfig)
@@ -354,10 +360,19 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 		return res, err
 	}
 	// The program daemon start runs for the entry, written out so that
-	// the entry says it.
-	if entry.Command, _, err = launchCommandWith(&entry, ""); err != nil {
+	// the entry says it: for a role with no binary, the common.command
+	// of the CLI config edited, which this command does not load.
+	command, from, err := launchCommandWith(&entry, commonCommandIn(o.CliConfig))
+	if err != nil {
+		return nil, addLaunchRefusal(err, o, named)
+	}
+	if o.Command != "" {
+		from = "--command"
+	}
+	if err := addCommandProblem(o, entry, command, from); err != nil {
 		return nil, err
 	}
+	entry.Command = command
 
 	// Running? Its socket answers /access list, naming its config.
 	// Stopped: the pins of its certificate file.
@@ -614,7 +629,10 @@ func askEntryName(o AddOptions, role string, existing []ApiDetails) (string, err
 	with.Name = def
 	cmd := retryAdd(with, o.ClientName)
 	if def == "" {
-		cmd = strings.Replace(cmd, " config add", " config add --name <name>", 1)
+		// Right after "config add", where retryAdd starts: not searched
+		// for, as the CLI config's path may hold the words.
+		head := cliFor(o.CliConfig) + " config add"
+		cmd = head + " --name <name>" + strings.TrimPrefix(cmd, head)
 	}
 	return "", errors.New(textAfter("Error: ", "config add needs the entry's name, the command word that reaches it. It asks for one only at a terminal; give it with --name:") +
 		"\n" + commandLines(cmd, 3))
@@ -979,6 +997,9 @@ func retryAdd(o AddOptions, client string) string {
 	if o.Name != "" {
 		c += " --name " + shellQuote(o.Name)
 	}
+	if o.Command != "" {
+		c += " --command " + placeholderOrQuote(o.Command)
+	}
 	if o.TargetFile != "" {
 		c += " --file " + shellQuote(o.TargetFile)
 	}
@@ -990,6 +1011,82 @@ func retryAdd(o AddOptions, client string) string {
 		c += " --dry-run"
 	}
 	return c + " " + shellQuote(o.DaemonConfig)
+}
+
+// placeholderOrQuote is shellQuote(s), but a placeholder for a path
+// ("<path to tdns-signer>", addLaunchRefusal) as it stands: the operator
+// replaces it.
+func placeholderOrQuote(s string) string {
+	if strings.HasPrefix(s, "<path to ") && strings.HasSuffix(s, ">") {
+		return s
+	}
+	return shellQuote(s)
+}
+
+// addLaunchRefusal is roleLaunch's refusal (launchRefusal) of the entry
+// config add was to write, err, with config add's own fix: the same run
+// with --role for a config of another role's daemon (named, the --name
+// given: a name asked for was asked for this role), else with --command.
+// It names the program where roleLaunch would run it from only when that
+// is an executable file; else a placeholder: never a path not known to
+// exist (Johan, 2026-12-16). Any other error is err.
+func addLaunchRefusal(err error, o AddOptions, named string) error {
+	if u, ok := err.(unreadConfig); ok {
+		err = u.error
+	}
+	var lr launchRefusal
+	if !errors.As(err, &lr) {
+		return err
+	}
+	retry, fix := o, "give config add the program to run, with --command:"
+	switch {
+	case lr.role != "":
+		retry.Role, retry.Name = lr.role, named
+		fix = "add it under the " + lr.role + " role, with --role " + lr.role + ":"
+	case lr.program == "":
+		retry.Command = "<path to the binary>"
+		fix = "correct the config, or " + fix
+	case binaryProblem(lr.path) == "":
+		retry.Command = lr.path
+	default:
+		retry.Command = "<path to " + lr.program + ">"
+	}
+	return errors.New(lr.head + "\n" + addFix(fix, retry, o.ClientName))
+}
+
+// addCommandProblem refuses command, the command: config add is to
+// write for entry (from --command, the role's binary or common.command:
+// from, as launchCommandWith says), when daemon start could not run it,
+// as start checks it (daemonCommandLine, daemonBinaryProblem): there is
+// none, or its program is not there, or is not an executable file. An
+// entry with a broken command: is never written (Johan, 2026-12-16).
+func addCommandProblem(o AddOptions, entry ApiDetails, command, from string) error {
+	bin, _, err := daemonCommandLine(command, []string{"--config", entry.ConfigFile})
+	if err == nil {
+		err = daemonBinaryProblem(entry.Name, &entry, from, bin)
+	} else {
+		err = errors.New(textAfter("Error: ", fmt.Sprintf("entry %q cannot start its daemon: %v", entry.Name, err)))
+	}
+	if err == nil {
+		return nil
+	}
+	// Start's own Fix: line, last, gives way to config add's.
+	head := err.Error()
+	if i := strings.LastIndex(head, "\nFix: "); i >= 0 {
+		head = head[:i]
+	}
+	retry, program := o, "the binary"
+	if bin != "" {
+		program = filepath.Base(bin)
+	}
+	retry.Command = "<path to " + program + ">"
+	return errors.New(head + "\n" + addFix("give config add the program to run, with --command:", retry, o.ClientName))
+}
+
+// addFix is a Fix: line of config add, fix, wrapped at 72, and the run
+// retry, to run instead.
+func addFix(fix string, retry AddOptions, client string) string {
+	return strings.Join(wrapText("Fix: "+fix, 72), "\n") + "\n" + commandLines(retryAdd(retry, client), 3)
 }
 
 // enrol is steps 1 to 3 of a running daemon's certificate entry: the
