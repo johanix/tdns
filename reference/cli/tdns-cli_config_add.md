@@ -49,7 +49,7 @@ tdns-cli config add <daemon-config.yaml> [flags]
 ### Options
 
 ```
-      --client-name string   your name in the daemon's access file (default: user-host, as client init)
+      --client-name string   your name in the daemon's access file (default: operator)
       --command string       the program daemon start runs for the entry (written as its command:)
       --dry-run              show what would be done; enrol nothing, change nothing
       --file string          file to add the entry to, if the apiservers: list is not in the CLI config itself (an include or cli.localconfig)
