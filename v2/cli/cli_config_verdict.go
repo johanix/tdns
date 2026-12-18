@@ -204,7 +204,19 @@ func askDaemon(cfg string, v entryVerdict, e ApiDetails, cc CliClientConf, timeo
 		return v
 	}
 	v.Verdict, v.Why = verdictFailure, r.err
+	hp, listed := "", []string(nil)
+	if r.refused {
+		hp, listed = addressNotListed(e)
+	}
 	switch {
+	case hp != "":
+		// Refused at an address its daemon config does not list: the
+		// daemon may well run, on one it lists. The fix is the
+		// entry's, as ping says, not a start.
+		v.Why = fmt.Sprintf("nothing answers at %s; %s has the daemon on %s", hp, e.ConfigFile, strings.Join(listed, ", "))
+		if _, fix, err := entryFix(cfg, e); err == nil && fix != "" {
+			v.FixIntro, v.Fix = "As root on the daemon's host:", fix
+		}
 	case r.refused && v.Command != "" && !e.Remote:
 		// Not for a remote entry: daemon start runs on the daemon's
 		// host, with its own entry there.
@@ -289,6 +301,9 @@ func askEntry(cfg string, e ApiDetails, cc CliClientConf, timeout time.Duration)
 			switch {
 			case strings.Contains(r.err, "connection refused"):
 				r.err, r.refused = "connection refused; is the daemon running?", true
+			case api.Socket != "" && strings.Contains(r.err, "no such file or directory"):
+				// A socket its baseurl names, not there: as socketDown.
+				r.err, r.refused = "nothing listens on its local admin socket; is the daemon running?", true
 			case strings.Contains(r.err, "which is not one of the"):
 				// verifyServerPin: the daemon's certificate is not
 				// the one this entry pins. Its fix is askDaemon's,
@@ -483,7 +498,19 @@ func printEntryDetails(w io.Writer, v entryVerdict, others []string) {
 		fmt.Fprintf(w, "\nNote: %s\n", strings.Join(wrapText(n, 66), "\n      "))
 	}
 	if v.Warning != "" {
-		fmt.Fprintf(w, "\nWarning: %s\n", strings.Join(wrapText(oneLine(v.Warning), 63), "\n         "))
+		// A warning of more than one line is laid out already, the
+		// command that fixes it as commandLines lays one out: kept so.
+		warn := strings.Join(wrapText(oneLine(v.Warning), 63), "\n")
+		if strings.Contains(v.Warning, "\n") {
+			warn = v.Warning
+		}
+		lines := strings.Split(warn, "\n")
+		for i := 1; i < len(lines); i++ {
+			if !strings.HasPrefix(lines[i], " ") {
+				lines[i] = "         " + lines[i]
+			}
+		}
+		fmt.Fprintf(w, "\nWarning: %s\n", strings.Join(lines, "\n"))
 	}
 	for _, o := range others {
 		fmt.Fprintf(w, "\n%s\n", o)
