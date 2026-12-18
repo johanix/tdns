@@ -198,7 +198,7 @@ func APIRolloverAsap(conf *Config) func(w http.ResponseWriter, r *http.Request) 
 		// the roll. The max-ttl-expiry gate is anchored at the moment of the
 		// call, and a repeat used to move the roll later by the time between
 		// calls (#705). The pending time stays safe: TTL clamping steers
-		// toward the persisted manual_rollover_earliest (tNextRoll), and the
+		// toward the persisted manual_rollover_earliest (nextKSKRoll), and the
 		// retired KSK's removal waits max(margin, max_observed_ttl) whether
 		// or not the zone clamps (effectiveMarginForZone).
 		earliest := res.Earliest

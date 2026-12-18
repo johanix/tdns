@@ -168,7 +168,7 @@ func (zd *ZoneData) SyncDSWithParent(ctx context.Context, kdb *KeyDB, notifyq ch
 	// Persist what the parent's DSYNC RRset offered, so status output can
 	// tell "the parent does not advertise this scheme" from "nothing has
 	// been sent over it yet". Best-effort.
-	_ = setParentDsyncAdvertised(kdb, zd.ZoneName, updateAdv, notifyAdv)
+	_ = currentKeyLifecycle().ParentDsyncSeen(kdb, zd.ZoneName, updateAdv, notifyAdv)
 	if err != nil {
 		cleanupCdsAfterConfirm(ctx, zd, kdb)
 		// Two error shapes: errNoUsableScheme (the parent offers nothing the
@@ -714,7 +714,7 @@ func (zd *ZoneData) sendDSViaNotify(ctx context.Context, kdb *KeyDB, notifyq cha
 	// the operator's "CDS published" status line survives the cleanup that
 	// follows a confirmed rollover. Best-effort.
 	keyids := cdsKeyids(cdsSet)
-	if err := setCdsPublication(kdb, child, keyids, time.Now().UTC()); err != nil {
+	if err := currentKeyLifecycle().CDSNotified(kdb, child, keyids, time.Now().UTC()); err != nil {
 		lgDns.Warn("sendDSViaNotify: setCdsPublication failed", "zone", child, "err", err)
 	} else {
 		lgDns.Debug("sendDSViaNotify: CDS publication recorded", "zone", child, "keyids", keyids)
@@ -875,21 +875,10 @@ func classifyDsyncApiPushFailure(err error) string {
 	return SoftfailParentRejected
 }
 
-// recordDSSubmitted records which rollover index range the parent accepted,
-// when the snapshot's keys all have one; otherwise it clears a stale range
-// from an earlier submission rather than leave columns describing an older
-// one.
+// recordDSSubmitted tells the key lifecycle that the parent accepted the DS
+// set of the snapshot's keys.
 func recordDSSubmitted(kdb *KeyDB, zone string, snap *RolloverTargetKeySnapshot) error {
-	if snap.IndexRangeKnown {
-		if err := saveLastDSSubmittedRange(kdb, zone, snap.IndexLow, snap.IndexHigh); err != nil {
-			return fmt.Errorf("persist submitted range: %w", err)
-		}
-		return nil
-	}
-	if err := clearLastDSSubmittedRange(kdb, zone); err != nil {
-		return fmt.Errorf("clear stale submitted range: %w", err)
-	}
-	return nil
+	return currentKeyLifecycle().DSSubmitted(kdb, zone, snap.IndexLow, snap.IndexHigh, snap.IndexRangeKnown)
 }
 
 // rolloverBlockerText is the RolloverParentBlocker line of a DS delivery that

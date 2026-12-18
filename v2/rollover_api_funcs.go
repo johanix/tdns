@@ -417,7 +417,7 @@ func populateDSKeyidsForStatus(kdb *KeyDB, zone string, out *RolloverStatus) err
 }
 
 // ComputeRolloverWhen returns both the policy-driven scheduled rollover
-// time (active_at + KSK.Lifetime, via tNextRoll) and the gate-driven
+// time (active_at + KSK.Lifetime, via nextKSKRoll) and the gate-driven
 // earliest-possible time (max-ttl-expiry / ds-ready, via
 // ComputeEarliestRollover). The two answer different operator
 // questions: "when will the rollover fire" vs "if I needed to roll
@@ -531,7 +531,7 @@ func ComputeRolloverWhen(kdb *KeyDB, zone string, pol *DnssecPolicy, now time.Ti
 	}
 
 	// Next scheduled — policy-driven (active_at + KSK.Lifetime).
-	if t, ok, err := tNextRoll(kdb, zone, pol); err == nil && ok {
+	if t, ok, err := nextKSKRoll(kdb, zone, pol); err == nil && ok {
 		out.NextScheduled = t.UTC().Format(time.RFC3339)
 	}
 
