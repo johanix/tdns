@@ -473,6 +473,9 @@ func renderEntry(e ApiDetails, lay itemLayout) string {
 	if e.ConfigFile != "" {
 		kvs = append(kvs, kv{k: "config-file", v: e.ConfigFile})
 	}
+	if e.Command != "" {
+		kvs = append(kvs, kv{k: "command", v: e.Command})
+	}
 
 	var sb strings.Builder
 	for i, p := range kvs {

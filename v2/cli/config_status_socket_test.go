@@ -300,3 +300,31 @@ func TestConfigStatusListeningLine(t *testing.T) {
 		}
 	}
 }
+
+// A certfile without its keyfile, or the other way round, gets a fix that
+// holds for every role: remove both for the pair the daemon writes itself,
+// or set both. Not an MWE of another role (cubic on #1357).
+func TestConfigCheckHalfApiPairFix(t *testing.T) {
+	const cfgPath = "/etc/tdns/tdns-imr.yaml"
+	cfg := &tdns.Config{}
+	cfg.ApiServer.Addresses = []string{"127.0.0.1:8989"}
+	cfg.ApiServer.CertFile = "/etc/tdns/certs/api.crt"
+	rep := newCCReport()
+	checkApiServer(cfg, cfgPath, rep)
+	cert, _ := tdns.ApiCertPaths(cfgPath)
+	for _, r := range rep.byGroup["API server"] {
+		if r.check == "cert" && r.level == ccFAIL {
+			if strings.Contains(r.suggestion, "--role") || !strings.Contains(r.suggestion, cert) {
+				t.Errorf("the fix for a half pair: %q, want the default pair %s and no MWE", r.suggestion, cert)
+			}
+			// The daemon writes the default pair only when neither of its
+			// files is there (applyCertDefaults): a lone one is used as it
+			// is, and refused as half a pair.
+			if !strings.Contains(r.suggestion, "neither") {
+				t.Errorf("the fix for a half pair: %q, want it to say the pair is written only when neither file is there", r.suggestion)
+			}
+			return
+		}
+	}
+	t.Fatalf("a certfile without its keyfile is not a failure: %+v", rep.byGroup["API server"])
+}

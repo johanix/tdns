@@ -64,11 +64,15 @@ func NoCliConfigNeeded(cmd *cobra.Command, cliConfig string) bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
-// NewCliConfigCmd builds `config`, with `add`, `update`, `list` and `check`.
+// NewCliConfigCmd builds `config`, with `add`, `update`, `list` and `check`,
+// and `mwe` when the tool passes generators: one for each of its roles that
+// has a Minimal Working Example (tdns-cli passes AuthMweGenerator,
+// AgentMweGenerator and ImrMweGenerator). A tool that passes none has no
+// `config mwe`.
 //
 // Not to be confused with `<daemon> config check`, which checks a DAEMON's
 // config. This is about the CLI's own: which daemons it addresses.
-func NewCliConfigCmd() *cobra.Command {
+func NewCliConfigCmd(gens ...MweGenerator) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "config",
 		Short: "Maintain the CLI's own list of daemons and instances",
@@ -79,6 +83,9 @@ This is not "<daemon> config check", which checks a daemon's config.`,
 		Annotations: map[string]string{cliConfigAnnotation: "1"},
 	}
 	c.AddCommand(newConfigAddCmd(), newConfigUpdateCmd(), newConfigListCmd(), newConfigCheckCliCmd())
+	if len(gens) > 0 {
+		c.AddCommand(newConfigMweTopCmd(slices.Clone(gens)))
+	}
 	return c
 }
 
@@ -159,6 +166,13 @@ type AddOptions struct {
 	ClientName string
 	// DryRun asks the daemon what it runs, and enrols and writes nothing.
 	DryRun bool
+	// Complete writes a complete entry, also for a daemon that does not
+	// run: its role:, its command: (the one daemon start would run), and,
+	// for a stopped daemon with a TCP address, that address and the pin of
+	// the API certificate its config names (apiCertPin). Enrolling the
+	// operator still waits for the daemon (Update). config mwe sets it:
+	// the daemon it has just generated does not run yet.
+	Complete bool
 	// CommandWordTaken reports whether a name is already a command of the CLI.
 	// Optional; without it only the names in the config and the registry count.
 	CommandWordTaken func(name string) bool
@@ -265,7 +279,9 @@ func newCliConfigHeader() string {
 // daemon gets a certificate entry: the operator's pin enrolled over the
 // local admin socket and checked over TCP before anything is written. A
 // stopped one, or one with no TCP address, gets the config-file:-only
-// entry. An entry already there for the daemon is left alone.
+// entry, or with Complete (config mwe) the complete one, its pins read
+// from its certificate file. An entry already there for the daemon is
+// left alone.
 //
 // Each step leaves a state that is valid on its own, so nothing is undone:
 // the one leftover is an enrolled pin with no entry, which the next run
@@ -317,15 +333,27 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 		// Compared resolved, as the locks are: --config and --file may name
 		// the one (missing) CLI config through two aliases of its directory.
 		res.Created = missing && resolvedPath(target) == resolvedPath(o.CliConfig)
-		return existing, false, chooseEntryName(&entry, res, info.Role, existing, o)
+		if err := chooseEntryName(&entry, res, info.Role, existing, o); err != nil {
+			return existing, false, err
+		}
+		if o.Complete {
+			entry.Role = info.Role
+		}
+		return existing, false, nil
 	}
 	existing, known, err := plan()
 	if err != nil || known {
 		return res, err
 	}
+	if o.Complete {
+		if entry.Command, _, err = launchCommandWith(&entry, ""); err != nil {
+			return nil, err
+		}
+	}
 
 	// Running? Its socket answers /access list, naming its config.
-	// Stopped: the config-file:-only entry.
+	// Stopped: the config-file:-only entry, or with Complete the pins of
+	// its certificate file.
 	sock, list, running, err := askAccess(info, "config add")
 	if err != nil {
 		return nil, err
@@ -341,6 +369,13 @@ func AddDaemonConfig(o AddOptions) (*AddResult, error) {
 	if !res.Running && tcpURL != "" {
 		if _, err := os.Stat(info.AccessFile); errors.Is(err, fs.ErrNotExist) {
 			res.AccessMissing = info.AccessFile
+		}
+		if o.Complete {
+			pin, err := apiCertPin(info)
+			if err != nil {
+				return nil, err
+			}
+			entry.BaseURL, entry.Pins = tcpURL, []string{pin}
 		}
 	}
 	// The pair is the one the CLI config will name once written: a
