@@ -95,9 +95,8 @@ func do53QueryRefusal(r *dns.Msg) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetRcode(r, dns.RcodeRefused)
 	m.Authoritative = false
-	if opt := r.IsEdns0(); opt != nil {
-		edns0.AttachEDEToResponseWithText(m, dns.ExtendedErrorCodeProhibited, do53RefusedText, opt.Do())
-	}
+	edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
+	edns0.AttachEDEWithExtraText(m, dns.ExtendedErrorCodeProhibited, do53RefusedText)
 	return m
 }
 

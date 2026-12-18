@@ -318,8 +318,9 @@ func CheckDelegationNSCoherence(ctx context.Context, child string, currentNS []d
 			// Unverifiable, not incoherent. The parent asked and got answers;
 			// they conflicted, so there is no served set to compare the update
 			// against and no verdict to reach. The advice in the message --
-			// wait for them to agree -- is what EDE 544 says and what 543 does
-			// not: 543 tells a child its delegation is wrong, and here nothing
+			// wait for them to agree -- is what EDEDelegationUnverifiable says
+			// and what EDEDelegationIncoherent does not: that one tells a child
+			// its delegation is wrong, and here nothing
 			// has been established about the delegation at all.
 			return fmt.Errorf("the nameservers of %s do not agree on its NS RRset; retry once they are in sync: %w",
 				child, ErrDelegationUnverifiable)

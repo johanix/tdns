@@ -39,8 +39,11 @@ func TestTrustUpdateDefaultsRcodeWhenUnvalidated(t *testing.T) {
 		t.Error("ValidationRcode is still NOERROR while TrustUpdate returned an error; " +
 			"the responder would answer NOERROR for a rejected update")
 	}
-	if us.ValidationRcode != dns.RcodeBadSig {
-		t.Errorf("ValidationRcode = %d, want BADSIG(%d)", us.ValidationRcode, dns.RcodeBadSig)
+	// REFUSED: draft-ietf-dnsop-delegation-mgmt-via-ddns-03 answers a
+	// signature that does not verify with REFUSED (check 3). Never BADSIG,
+	// which under EDNS is BADVERS.
+	if us.ValidationRcode != dns.RcodeRefused {
+		t.Errorf("ValidationRcode = %d, want REFUSED(%d)", us.ValidationRcode, dns.RcodeRefused)
 	}
 	if us.RejectionEDE != edns0.EDESig0BadSignature {
 		t.Errorf("RejectionEDE = %d, want EDESig0BadSignature(%d)", us.RejectionEDE, edns0.EDESig0BadSignature)
@@ -49,7 +52,7 @@ func TestTrustUpdateDefaultsRcodeWhenUnvalidated(t *testing.T) {
 
 // TestTrustUpdatePreservesRecordedRcode is the counterpart: when ValidateUpdate
 // HAS recorded a specific failure (e.g. BADTIME for clock skew), the defensive
-// default must not overwrite it with the generic BADSIG.
+// default must not overwrite it with the generic REFUSED.
 func TestTrustUpdatePreservesRecordedRcode(t *testing.T) {
 	zd := &ZoneData{}
 	us := &UpdateStatus{
@@ -86,12 +89,16 @@ func TestApplyValidationFailureRelaysRecordedRcodeAndEDE(t *testing.T) {
 		{"unsigned/malformed -> FORMERR", dns.RcodeFormatError, edns0.EDESig0FormatError},
 		{"unknown key -> BADKEY", dns.RcodeBadKey, edns0.EDESig0KeyNotKnown},
 		{"known but untrusted -> REFUSED", dns.RcodeRefused, edns0.EDESig0KeyKnownButNotTrusted},
-		{"bad signature -> BADSIG", dns.RcodeBadSig, edns0.EDESig0BadSignature},
+		{"bad signature -> REFUSED", dns.RcodeRefused, edns0.EDESig0BadSignature},
 		{"clock skew -> BADTIME", dns.RcodeBadTime, edns0.EDESig0BadTime},
+		{"replayed -> BADTIME", dns.RcodeBadTime, edns0.EDESig0Replayed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := new(dns.Msg)
 			m.SetUpdate("example.")
+			// The OPT UpdateResponder mirrors from a request that had one;
+			// the EDE goes into it (RFC 6891 section 7).
+			m.SetEdns0(1232, false)
 
 			applyValidationFailure(m, &UpdateStatus{ValidationRcode: tc.rcode, RejectionEDE: tc.ede})
 
@@ -123,7 +130,7 @@ func TestApplyValidationFailureRelaysRecordedRcodeAndEDE(t *testing.T) {
 				t.Errorf("EDE info code = %d, want %d", got, tc.ede)
 			}
 
-			// The rejection must actually be sendable. BADSIG/BADKEY/BADTIME
+			// The rejection must actually be sendable. BADKEY/BADTIME
 			// are extended rcodes: Pack() refuses Rcode > 0xF without an OPT
 			// RR to carry the upper bits, and WriteMsg's error is discarded
 			// by both rejection paths — an unpackable reply reaches the child
@@ -145,18 +152,20 @@ func TestApplyValidationFailureRelaysRecordedRcodeAndEDE(t *testing.T) {
 
 // TestApplyValidationFailureZeroEDEStillPacks: an EDE of 0 means "none
 // recorded" and must not be attached as if it were a real extended error —
-// but an extended rcode (here BADSIG=16) must STILL produce a packable
-// message, which requires an OPT RR even without an EDE option in it. This
-// is the combination no current caller produces (every extended-rcode path
-// also records an EDE); the helper must not depend on that staying true.
+// but an extended rcode (here BADTIME=18) must STILL produce a packable
+// message, which the mirrored OPT RR makes possible even without an EDE
+// option in it. This is the combination no current caller produces (every
+// extended-rcode path also records an EDE); the helper must not depend on that
+// staying true.
 func TestApplyValidationFailureZeroEDEStillPacks(t *testing.T) {
 	m := new(dns.Msg)
 	m.SetUpdate("example.")
+	m.SetEdns0(1232, false) // mirrored from the request
 
-	applyValidationFailure(m, &UpdateStatus{ValidationRcode: dns.RcodeBadSig, RejectionEDE: 0})
+	applyValidationFailure(m, &UpdateStatus{ValidationRcode: dns.RcodeBadTime, RejectionEDE: 0})
 
-	if m.Rcode != dns.RcodeBadSig {
-		t.Errorf("response rcode = %d, want BADSIG(%d)", m.Rcode, dns.RcodeBadSig)
+	if m.Rcode != dns.RcodeBadTime {
+		t.Errorf("response rcode = %d, want BADTIME(%d)", m.Rcode, dns.RcodeBadTime)
 	}
 	if opt := m.IsEdns0(); opt != nil {
 		for _, o := range opt.Option {
@@ -167,14 +176,39 @@ func TestApplyValidationFailureZeroEDEStillPacks(t *testing.T) {
 	}
 	wire, err := m.Pack()
 	if err != nil {
-		t.Fatalf("BADSIG rejection without an EDE does not pack: %v", err)
+		t.Fatalf("BADTIME rejection without an EDE does not pack: %v", err)
 	}
 	var rt dns.Msg
 	if err := rt.Unpack(wire); err != nil {
 		t.Fatalf("packed rejection does not unpack: %v", err)
 	}
-	if rt.Rcode != dns.RcodeBadSig {
-		t.Errorf("rcode after wire round-trip = %d, want BADSIG(%d)", rt.Rcode, dns.RcodeBadSig)
+	if rt.Rcode != dns.RcodeBadTime {
+		t.Errorf("rcode after wire round-trip = %d, want BADTIME(%d)", rt.Rcode, dns.RcodeBadTime)
+	}
+}
+
+// A response carries an OPT only if the request did (RFC 6891 section 7). An
+// extended rcode cannot be sent without one, so a rejection that would be
+// BADKEY or BADTIME for a request without an OPT is answered REFUSED, which
+// fits the header, and no OPT is added for it. (A delegation-management
+// UPDATE without an OPT is FORMERR before this; only a plain RFC 2136 update
+// gets here.)
+func TestApplyValidationFailureWithoutAnOPTAddsNone(t *testing.T) {
+	for _, rcode := range []uint8{dns.RcodeBadKey, dns.RcodeBadTime} {
+		m := new(dns.Msg)
+		m.SetUpdate("example.")
+
+		applyValidationFailure(m, &UpdateStatus{ValidationRcode: rcode, RejectionEDE: edns0.EDESig0KeyNotKnown})
+
+		if m.IsEdns0() != nil {
+			t.Errorf("%s: an OPT was added to the response to a request without one", dns.RcodeToString[int(rcode)])
+		}
+		if m.Rcode != dns.RcodeRefused {
+			t.Errorf("%s: response rcode = %s, want REFUSED", dns.RcodeToString[int(rcode)], dns.RcodeToString[m.Rcode])
+		}
+		if _, err := m.Pack(); err != nil {
+			t.Errorf("%s: the response does not pack: %v", dns.RcodeToString[int(rcode)], err)
+		}
 	}
 }
 

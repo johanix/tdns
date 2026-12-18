@@ -87,6 +87,9 @@ func attachAnswerEDE(m, r *dns.Msg, state cache.ValidationState, ede uint16, tex
 			}
 		}
 	}
+	// The EDE goes into the OPT mirrored from the request (RFC 6891
+	// section 7); the helper no longer makes one of its own.
+	edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
 	edns0.AttachEDEToResponseWithText(m, ede, text, msgoptions != nil && msgoptions.DO)
 }
 
@@ -426,6 +429,9 @@ func attachBogusDenialEDE(ctx context.Context, m, r *dns.Msg) {
 	code, text, seen := b.code, b.text, b.seen
 	b.mu.Unlock()
 	if seen {
+		// The EDE goes into the OPT mirrored from the request (RFC 6891
+		// section 7); the helper no longer makes one of its own.
+		edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
 		edns0.AttachEDEToResponseWithText(m, code, text, opt.Do())
 	}
 }
@@ -443,6 +449,9 @@ func writeServfail(w dns.ResponseWriter, r, m *dns.Msg, ede uint16, text string)
 	m.Answer, m.Ns = nil, nil
 	m.SetRcode(r, dns.RcodeServerFailure)
 	if opt := r.IsEdns0(); ede != 0 && opt != nil {
+		// The EDE goes into the OPT mirrored from the request (RFC 6891
+		// section 7); the helper no longer makes one of its own.
+		edns0.EnsureResponseOPT(m, r, dns.DefaultMsgSize)
 		edns0.AttachEDEToResponseWithText(m, ede, text, opt.Do())
 	}
 	w.WriteMsg(m)

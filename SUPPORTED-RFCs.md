@@ -88,7 +88,7 @@ This document tracks DNS-related RFCs that are implemented (or partially impleme
 **Notes**: 
 - Full support for EDE codes in EDNS(0) options
 - Standard EDE codes from RFC 8914
-- Custom EDE codes (513+) for TDNS-specific errors:
+- Custom EDE codes in the RFC 8914 Private Use range (49152+) for TDNS-specific errors:
   - SIG(0) key management errors
   - Zone state errors
   - Delegation sync errors

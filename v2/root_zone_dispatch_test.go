@@ -83,10 +83,12 @@ func TestUpdateOfATLDDelegationFindsTheHostedRoot(t *testing.T) {
 		if found, code, _ := edns0.ExtractEDEFromMsg(cw.got); found && code == edns0.EDEZoneNotFound {
 			t.Fatalf("zone section %s: UPDATE of tld.'s delegation: zone not found, but the server hosts its parent, the root", zone)
 		}
-		// Found, it goes on to validation, which refuses the unsigned message as
-		// malformed: proof the root took it.
+		// Found, it goes on to the format check, which refuses a delegation
+		// UPDATE without an OPT record as malformed (check 1 of
+		// draft-ietf-dnsop-delegation-mgmt-via-ddns-03): proof the root took
+		// it.
 		if cw.got.Rcode != dns.RcodeFormatError {
-			t.Errorf("zone section %s: rcode %s, want FORMERR from validating the unsigned UPDATE", zone, dns.RcodeToString[cw.got.Rcode])
+			t.Errorf("zone section %s: rcode %s, want FORMERR from checking the UPDATE", zone, dns.RcodeToString[cw.got.Rcode])
 		}
 	}
 }
@@ -102,6 +104,7 @@ func TestNotifyCDSForATLDFindsTheHostedRoot(t *testing.T) {
 		m := new(dns.Msg)
 		m.SetNotify(qname)
 		m.Question[0].Qtype = dns.TypeCDS
+		m.SetEdns0(1232, false) // an EDE is returned only to a NOTIFY with an OPT (RFC 6891 section 7)
 		cw := &captureWriter{}
 		if err := NotifyResponder(context.Background(), &DnsNotifyRequest{
 			ResponseWriter: cw, Msg: m, Qname: qname, Options: &edns0.MsgOptions{}, Status: &NotifyStatus{},
