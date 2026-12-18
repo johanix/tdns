@@ -577,8 +577,8 @@ Right now this doesn't do much, but later on various services will be able to re
 		Short: "Start the tdns-" + role + " daemon",
 		Long: `Start the tdns-` + role + ` daemon: the entry's command:, with --config
 <its config-file:>. Nothing else is run: an entry with no command: is
-incomplete, and refused (remove it, then config add it again). If the
-daemon is already running, this is a no-op.`,
+incomplete, and refused; add its command: to it, in place, and it keeps
+its name and pins. If the daemon is already running, this is a no-op.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			maxwait := viper.GetInt("cli.maxwait")
 			if maxwait < MaxWait {

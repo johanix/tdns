@@ -123,6 +123,12 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 	fail := func(why, intro, fix string) {
 		v.Verdict, v.Why, v.FixIntro, v.Fix = verdictFailure, why, intro, fix
 	}
+	// Each asked once: the files they look at may change between a case
+	// and its message (CodeRabbit on #1363).
+	incomplete, cmdProblem := entryIncomplete(e), ""
+	if !e.Remote {
+		cmdProblem = commandProblem(e)
+	}
 	switch {
 	case iv.NotDriven != "":
 		// Not this tool's entry: its address and pins are not its
@@ -133,14 +139,14 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 		// An entry the CLI would use, or once renamed, whose role has no
 		// daemon record.
 		fail(err.Error(), "", "")
-	case entryIncomplete(e) != nil:
+	case incomplete != nil:
 		// A local entry with no config-file:, whatever else it lacks:
 		// config add writes one always, and an entry without one is not
 		// repaired in place. Or a remote entry that lacks what config
 		// remote add writes, or either kind with what only the other has.
 		// The entry's kind (its remote: marker) says which fix.
 		how, fix := incompleteAdvice(cfg, e)
-		fail(entryIncomplete(e).Error(), how, fix)
+		fail(incomplete.Error(), how, fix)
 	case iv.Rename != "":
 		fail(fmt.Sprintf("the old name of the %s entry; an entry's name is now its command word", iv.Rename), "Rename it:", fix)
 	case !iv.Canonical && !iv.Wire:
@@ -148,10 +154,10 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 	case e.Remote:
 		// Complete under the remote rule (entryIncomplete): its address
 		// and pins are checked there, and nothing here is its daemon's.
-	case commandProblem(e) != "":
+	case cmdProblem != "":
 		// A command: daemon start could not run: start and restart
 		// refuse it before anything is stopped (daemonBinaryProblem).
-		fail(commandProblem(e), "", "")
+		fail(cmdProblem, "", "")
 	case strings.HasPrefix(lower, "http://"):
 		fail("plain http, and the management API is TLS only", asRoot, fix)
 	case lower != "" && !https && !isUnixURL(e.BaseURL):

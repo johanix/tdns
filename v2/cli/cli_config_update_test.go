@@ -608,11 +608,31 @@ func TestUpdateRefusesAnIncompleteEntry(t *testing.T) {
 	} {
 		res, err := d.update(t, tc.mod)
 		if err == nil || !strings.Contains(flat(err.Error()), `entry "auth" is incomplete: it has no command:`) ||
-			!strings.Contains(err.Error(), "command: ") || !strings.Contains(err.Error(), "Nothing was written.") {
+			!strings.Contains(err.Error(), "\n   command: ") || !strings.Contains(err.Error(), "Nothing was written.") {
 			t.Errorf("%s: %+v, %v; want the incomplete entry refused, with its fix", tc.name, res, err)
 		}
 		if c := d.commands(); c != "" {
 			t.Errorf("%s: the daemon was asked %q", tc.name, c)
+		}
+		d.unchanged(t, want)
+	}
+}
+
+// CodeRabbit on #1363: --rename alone of a local entry with no
+// config-file: is refused too: renamed, it would still be incomplete,
+// and a broken entry is never written.
+func TestUpdateRenameRefusesNoConfigFile(t *testing.T) {
+	d := newAddDaemon(t, true)
+	want := d.writeCli(t, `apiservers:
+   - name:        auth
+     baseurl:     @U@
+     pins:        [ "@P@" ]
+     command:     `+testDaemonCommand+`
+`)
+	for _, dc := range []string{"", d.cfg} {
+		res, err := d.update(t, func(o *UpdateOptions) { o.Rename, o.DaemonConfig = "auth2", dc })
+		if err == nil || !strings.Contains(flat(err.Error()), "it has no config-file:") || !strings.Contains(strings.ToLower(flat(err.Error())), "nothing was written") {
+			t.Errorf("--daemon-config %q: %+v, %v; want the entry with no config-file: refused", dc, res, err)
 		}
 		d.unchanged(t, want)
 	}

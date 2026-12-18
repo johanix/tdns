@@ -530,7 +530,7 @@ func (u unreadPorts) Unwrap() error { return u.err }
 func (u unreadPorts) note(cfg string) string {
 	var pe *fs.PathError
 	if u.include && errors.As(u.err, &pe) {
-		return fmt.Sprintf("cannot read %s, an include: of the daemon config %s (%v): the ports in it were not checked", pe.Path, cfg, pe.Err)
+		return fmt.Sprintf("cannot read %s, an include: of the daemon config %s (%v): only the ports in %s itself were checked, none of its includes", pe.Path, cfg, pe.Err, cfg)
 	}
 	return fmt.Sprintf("cannot read the daemon config %s (%v): the ports its daemon uses were not checked", cfg, pathCause(u.err))
 }

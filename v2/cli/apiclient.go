@@ -544,7 +544,9 @@ func incompleteAdvice(cfg string, e ApiDetails) (how, fix string) {
 		// where the daemon config has no service.binary.
 		program := binaryPlaceholder
 		if sb, err := configServiceBinary(e.ConfigFile); err == nil && filepath.IsAbs(sb) {
-			program = yamlScalar(sb)
+			// Shell-quoted as config add writes it: command: is
+			// split into words (daemonCommandLine).
+			program = yamlScalar(shellQuote(sb))
 		}
 		return incompleteCommandHow, "command: " + program
 	}

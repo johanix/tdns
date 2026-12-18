@@ -1415,3 +1415,21 @@ func TestNoWiringNoInstanceClients(t *testing.T) {
 		t.Errorf("an instance nothing wired got a client: %+v", ac)
 	}
 }
+
+// CodeRabbit on #1363: the command: line config check and config update
+// suggest for a service.binary with a blank in it is shell-quoted, as
+// config add writes it, so that the entry starts the program it names.
+func TestIncompleteAdviceQuotesTheProgram(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "tdns-auth.yaml")
+	writeFile(t, cfg, "service:\n   binary: \"/opt/my tools/tdns-auth\"\napiserver:\n   addresses: [ 127.0.0.1:1 ]\n")
+	_, fix := incompleteAdvice("", ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg})
+	var got struct {
+		Command string `yaml:"command"`
+	}
+	if err := yaml.Unmarshal([]byte(fix), &got); err != nil {
+		t.Fatalf("%q: %v", fix, err)
+	}
+	if prog, _, err := daemonCommandLine(got.Command, nil); err != nil || prog != "/opt/my tools/tdns-auth" {
+		t.Errorf("%q runs %q (%v), want /opt/my tools/tdns-auth", fix, prog, err)
+	}
+}

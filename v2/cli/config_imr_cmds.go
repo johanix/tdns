@@ -39,7 +39,7 @@ func NewImrConfigCmd() *cobra.Command {
 func NewImrConfigCmdFor(role string) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "config",
-		Short: "Validate or generate a tdns-imr configuration",
+		Short: "Check, reload or show the status of a tdns-imr configuration",
 	}
 	c.AddCommand(newImrConfigCheckCmd(role))
 	c.AddCommand(newConfigReloadCmd(role))

@@ -242,6 +242,12 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	}
 	res := &UpdateResult{Was: e.Name, File: target}
 	if !o.Cert && !o.Repin {
+		if !e.Remote && e.ConfigFile == "" {
+			// --rename alone writes the entry as it is: with no
+			// config-file:, still incomplete. --daemon-config is for
+			// --cert and --repin, which write one.
+			return nil, noConfigFileRefusal(o.CliConfig, e)
+		}
 		res.Entry = up
 		return res, writeUpdate(o, target, find, e, up, res, nil, "")
 	}
@@ -250,11 +256,7 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	daemonCfg := e.ConfigFile
 	switch {
 	case daemonCfg == "" && o.DaemonConfig == "":
-		if err := noConfigFile(e); !errors.Is(err, errIncomplete) {
-			return nil, fmt.Errorf("entry %q: %w", e.Name, err)
-		}
-		return nil, fmt.Errorf("entry %q is incomplete: it has no config-file:;\nnothing was written. %s\n%s",
-			e.Name, incompleteHow, commandLines(incompleteFix(o.CliConfig), 3))
+		return nil, noConfigFileRefusal(o.CliConfig, e)
 	case o.Repin && !https:
 		return nil, fmt.Errorf("entry %q has no https address, so no pins to take.\nThis gives it the daemon's address and your certificate:\n%s",
 			e.Name, commandLines(retryUpdate(UpdateOptions{CliConfig: o.CliConfig, Entry: o.Entry, Cert: true, Rename: o.Rename,
@@ -683,4 +685,15 @@ func pinCheck(e ApiDetails, cc CliClientConf) (string, error) {
 		return "TCP check: the daemon's certificate has these pins; it does not\nknow your client certificate (config update " + e.Name + " --cert enrols it)", nil
 	}
 	return "", err
+}
+
+// noConfigFileRefusal is config update's refusal of e, a local entry of
+// the CLI config cfg with no config-file:, which nothing it was asked
+// for gives one.
+func noConfigFileRefusal(cfg string, e ApiDetails) error {
+	if err := noConfigFile(e); !errors.Is(err, errIncomplete) {
+		return fmt.Errorf("entry %q: %w", e.Name, err)
+	}
+	return fmt.Errorf("entry %q is incomplete: it has no config-file:;\nnothing was written. %s\n%s",
+		e.Name, incompleteHow, commandLines(incompleteFix(cfg), 3))
 }

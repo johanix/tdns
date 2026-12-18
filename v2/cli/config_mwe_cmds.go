@@ -100,10 +100,11 @@ func MweFilesFor(path string) MweFiles {
 	}
 }
 
-// mweGeneratedBy is the command line that generates the MWE of role, as
-// the config's comments name it.
-func mweGeneratedBy(role string) string {
-	return toolCmd() + " config mwe --role " + role
+// mweGeneratedBy is the command line that generates the MWE of role, run
+// by binary, as the config's comments name it: --command too, which
+// config mwe requires.
+func mweGeneratedBy(role, binary string) string {
+	return toolCmd() + " config mwe --role " + role + " --command " + shellQuote(binary)
 }
 
 // mweBinaryProblem is why command, config mwe's --command, cannot be the
@@ -245,7 +246,7 @@ func newMweTemplate(role, path, binary string, ports MwePorts) mweTemplate {
 	return mweTemplate{
 		role:      role,
 		binary:    yamlScalar(binary),
-		generated: mweGeneratedBy(role),
+		generated: mweGeneratedBy(role, binary),
 		check:     toolCmd() + " " + role + " config check --serverconfig <this file>",
 		files:     MweFilesFor(path),
 		ports:     ports,

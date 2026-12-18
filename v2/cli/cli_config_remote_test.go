@@ -542,7 +542,9 @@ func TestRemoteEntryCompleteness(t *testing.T) {
 	if err := entryIncomplete(remote); err != nil {
 		t.Errorf("complete remote entry: %v", err)
 	}
-	local := ApiDetails{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", ConfigFile: "/etc/tdns/tdns-auth.yaml", Pins: []string{pinOf("s")}, Command: testDaemonCommand}
+	// Not under /etc/tdns: a daemon config there with a service.binary
+	// would change the advice (CodeRabbit on #1363).
+	local := ApiDetails{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", ConfigFile: filepath.Join(t.TempDir(), "tdns-auth.yaml"), Pins: []string{pinOf("s")}, Command: testDaemonCommand}
 	if err := entryIncomplete(local); err != nil {
 		t.Errorf("complete local entry: %v", err)
 	}
