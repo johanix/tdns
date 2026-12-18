@@ -40,22 +40,28 @@ check` checks every entry and prints the fix for each one it cannot use, and
 [Driving several instances of one daemon](multi-instance-cli.md) for all of
 it, also with one daemon of each type.
 
-To start from nothing, `tdns-cli config mwe --role auth` (or `agent`, or
-`imr`) generates a Minimal Working Example of a daemon and adds its entry:
+To start from nothing, `tdns-cli config mwe --role auth --command
+/usr/local/libexec/tdns-auth` (or `agent`, or `imr`, each with the path of
+its own program) generates a Minimal Working Example of a daemon and adds its entry:
 see [Generating a minimal working example](#generating-a-minimal-working-example)
 below.
 
 ## Generating a minimal working example
 
-`tdns-cli config mwe --role R [--dir D] [--api-port P] [--dns-port P]`
+`tdns-cli config mwe --role R --command B [--dir D] [--api-port P] [--dns-port P]`
 writes a config for one daemon of role R (`auth`, `agent` or `imr`) that
 passes `config check` and starts, and adds its entry to the CLI config.
 The file is `D/tdns-<role>.yaml`, and the entry is named after the role:
 
 | Command | File | Entry |
 |---|---|---|
-| `config mwe --role auth` | `/etc/tdns/tdns-auth.yaml` | `auth` |
-| `config mwe --role imr --dir /var/tmp/lab` | `/var/tmp/lab/tdns-imr.yaml` | `imr` |
+| `config mwe --role auth --command /usr/local/libexec/tdns-auth` | `/etc/tdns/tdns-auth.yaml` | `auth` |
+| `config mwe --role imr --command /usr/local/bin/tdns-imr --dir /var/tmp/lab` | `/var/tmp/lab/tdns-imr.yaml` | `imr` |
+
+`--command` is required: the absolute path of the program B that runs the
+daemon. Nothing is guessed for it. The daemon config gets it as
+`service.binary` (in tdns-imr's config, alone in its `service:` block),
+and the entry gets it as `command:`, which `daemon start` runs.
 
 Everything the daemon config names is named after the file's stem
 (`tdns-auth`): its certificate and key `D/certs/<stem>.crt` and `.key`,
@@ -66,13 +72,17 @@ so each daemon has its own certificate and pin.
 Nothing is written unless all of these hold:
 
 - the tool has a generator for the role (the scanner has none);
+- `--command` is given, and is an absolute path to an executable file;
 - the CLI config has no entry named after the role: `config mwe` makes a
   role's first daemon, and never picks another name;
 - the daemon config does not exist yet: no MWE is written over a config;
 - the ports are free: no daemon config that an entry of the CLI config
   names, and no `tdns-*.yaml` in the directory, uses them. The defaults
   are 8989/5354 for auth, 8987/5356 for agent and 8080/5353 for imr;
-  `--api-port` and `--dns-port` choose others.
+  `--api-port` and `--dns-port` choose others. A daemon config, or a
+  directory, that you may not read is not checked: a Note names it, as
+  it names an include: file that is missing. A daemon config that does
+  not decode, or an include: of it that does not, is refused.
 
 The entry is complete, although the daemon does not run yet:
 
@@ -87,7 +97,8 @@ apiservers:
 ```
 
 The pin is read from the certificate the MWE made for the daemon, and
-`command:` is the binary `daemon start` runs.
+`command:` is `--command`, the program `daemon start` runs: `config add`
+takes it from the config's `service.binary`.
 
 The daemon's access file (`D/<stem>-access.yaml`) is written too, with
 your client entry commented out: network access is arranged, but stays
@@ -101,8 +112,8 @@ clients:
 #     role:  read-write
 ```
 
-The command ends with the next steps: start the daemon (its binary with
-`--config <file>`), then `tdns-cli config update <role> --cert`, which
+The command ends with the next steps: start the daemon (`--command`'s
+program with `--config <file>`), then `tdns-cli config update <role> --cert`, which
 enrols your certificate with the daemon, then `tdns-cli <role> config
 check`.
 
@@ -111,9 +122,9 @@ generates the files in a directory of your own. The entry is then not
 added, and the command prints the `config add --name` command that adds
 it, to run as root.
 
-`tdns-cli <entry> config mwe`, under a daemon's own command word, is the
-older form. It writes `tdns-<role>.yaml` in `--dir` (or `<file>.mwe` beside
-an existing one) and adds no entry.
+There is no `config mwe` under a daemon's own command word
+(`tdns-cli auth config mwe`): it made a daemon config without an entry,
+and is gone (2026-12-17). `config mwe --role R` replaces it.
 
 ## Commands for a daemon
 

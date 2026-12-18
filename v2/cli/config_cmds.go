@@ -78,7 +78,6 @@ overwrite all conflicts, or --interactive to prompt per conflict.`,
 		c.AddCommand(newConfigTransportSignalCmd(role))
 	}
 	c.AddCommand(newConfigCheckCmd(role))
-	c.AddCommand(newConfigMweCmd(role))
 	return c
 }
 

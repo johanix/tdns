@@ -196,6 +196,13 @@ func (conf *Config) MainInit(ctx context.Context, defaultcfg string) error {
 	if err != nil {
 		return fmt.Errorf("error parsing config %q: %w", conf.Internal.CfgFile, err)
 	}
+	// service.binary, the program that runs this config: said in the log
+	// when it is not the program running, never a reason not to start.
+	// Not for the CLI, which hands MainInit its own config, not a
+	// daemon's.
+	if Globals.App.Type != AppTypeCli {
+		logServiceBinary(conf.Service.Binary, conf.Internal.CfgFile)
+	}
 	// Publish the initial runtime-config snapshot before any engine starts, so
 	// the hot readers (RefreshEngine, signer) never Load() an unpopulated one.
 	conf.publishRuntimeConfig()

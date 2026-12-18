@@ -43,8 +43,12 @@ type entryVerdict struct {
 	API string
 	// DaemonConfig is the entry's config-file:.
 	DaemonConfig string
-	Pins         int
-	Verdict      string
+	// Remote: a remote entry (remote: true), whose daemon config is on its
+	// daemon's host; ClientCert is the certificate of its own pair.
+	Remote     bool
+	ClientCert string
+	Pins       int
+	Verdict    string
 	// Why says why the entry fails or is ignored, or, when its daemon
 	// answered, how.
 	Why string
@@ -82,8 +86,9 @@ func entryVerdicts(root *cobra.Command, cfg string, entries []ApiDetails) []entr
 // iv: what kind of entry it is, and the first problem config check finds
 // with it, with the command that fixes it.
 func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[string]string) entryVerdict {
-	v := entryVerdict{Name: e.Name, API: e.BaseURL, DaemonConfig: e.ConfigFile, Pins: len(e.Pins), Verdict: verdictOK}
-	if e.BaseURL == "" || isUnixURL(e.BaseURL) {
+	v := entryVerdict{Name: e.Name, API: e.BaseURL, DaemonConfig: e.ConfigFile, Pins: len(e.Pins), Verdict: verdictOK,
+		Remote: e.Remote, ClientCert: e.Client.Cert}
+	if (e.BaseURL == "" || isUnixURL(e.BaseURL)) && !e.Remote {
 		v.API = "local socket" // its daemon's, found through config-file:
 	}
 	switch {
@@ -107,6 +112,9 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 			v.Command = e.Name
 		}
 	}
+	if e.Remote {
+		v.Kind = "remote " + v.Kind
+	}
 
 	_, fix, err := entryFix(cfg, e)
 	lower := strings.ToLower(e.BaseURL)
@@ -114,6 +122,12 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 	const asRoot = "As root on the daemon's host:"
 	fail := func(why, intro, fix string) {
 		v.Verdict, v.Why, v.FixIntro, v.Fix = verdictFailure, why, intro, fix
+	}
+	// Each asked once: the files they look at may change between a case
+	// and its message (CodeRabbit on #1363).
+	incomplete, cmdProblem := entryIncomplete(e), ""
+	if !e.Remote {
+		cmdProblem = commandProblem(e)
 	}
 	switch {
 	case iv.NotDriven != "":
@@ -125,14 +139,25 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 		// An entry the CLI would use, or once renamed, whose role has no
 		// daemon record.
 		fail(err.Error(), "", "")
-	case e.ConfigFile == "":
-		// Whatever else it lacks: config add writes config-file: always,
-		// and an entry without one is not repaired in place.
-		fail(errIncomplete.Error(), incompleteHow, incompleteFix(cfg))
+	case incomplete != nil:
+		// A local entry with no config-file:, whatever else it lacks:
+		// config add writes one always, and an entry without one is not
+		// repaired in place. Or a remote entry that lacks what config
+		// remote add writes, or either kind with what only the other has.
+		// The entry's kind (its remote: marker) says which fix.
+		how, fix := incompleteAdvice(cfg, e)
+		fail(incomplete.Error(), how, fix)
 	case iv.Rename != "":
 		fail(fmt.Sprintf("the old name of the %s entry; an entry's name is now its command word", iv.Rename), "Rename it:", fix)
 	case !iv.Canonical && !iv.Wire:
 		fail(trimEntryPrefix(iv.Why), "", "")
+	case e.Remote:
+		// Complete under the remote rule (entryIncomplete): its address
+		// and pins are checked there, and nothing here is its daemon's.
+	case cmdProblem != "":
+		// A command: daemon start could not run: start and restart
+		// refuse it before anything is stopped (daemonBinaryProblem).
+		fail(cmdProblem, "", "")
 	case strings.HasPrefix(lower, "http://"):
 		fail("plain http, and the management API is TLS only", asRoot, fix)
 	case lower != "" && !https && !isUnixURL(e.BaseURL):
@@ -147,6 +172,29 @@ func staticVerdict(cfg string, e ApiDetails, iv instanceVerdict, builtin map[str
 	return v
 }
 
+// commandProblem is why the command: of e, a complete local entry, cannot
+// start its daemon, as start and restart check it, with its config-file:
+// as they give it: it cannot be split, its --config names another config
+// file, it names no program (blanks), or its program is not an absolute
+// path of an executable file. "" when it can.
+func commandProblem(e ApiDetails) string {
+	var flags []string
+	if e.ConfigFile != "" {
+		flags = []string{"--config", e.ConfigFile}
+	}
+	bin, _, err := daemonCommandLine(e.Command, flags)
+	if err != nil {
+		return err.Error()
+	}
+	if bin == "" {
+		return "its command: names no program"
+	}
+	if p := programPathProblem(bin); p != "" {
+		return "its command: " + bin + " " + p
+	}
+	return ""
+}
+
 // askDaemon is v, the verdict on e without asking, once its daemon is asked
 // as ping asks it: ok and how it answered, or the failure and, where one is
 // known, its fix. An entry that fails or is ignored without asking is not
@@ -155,7 +203,7 @@ func askDaemon(cfg string, v entryVerdict, e ApiDetails, cc CliClientConf, timeo
 	if v.Verdict != verdictOK {
 		return v
 	}
-	r := askEntry(e, cc, timeout)
+	r := askEntry(cfg, e, cc, timeout)
 	v.Asked, v.Warning = true, r.warn
 	if r.err == "" {
 		v.Why, v.TLS = r.how, r.tls
@@ -175,7 +223,9 @@ func askDaemon(cfg string, v entryVerdict, e ApiDetails, cc CliClientConf, timeo
 		if _, fix, err := entryFix(cfg, e); err == nil && fix != "" {
 			v.FixIntro, v.Fix = "As root on the daemon's host:", fix
 		}
-	case r.refused && v.Command != "":
+	case r.refused && v.Command != "" && !e.Remote:
+		// Not for a remote entry: daemon start runs on the daemon's
+		// host, with its own entry there.
 		v.FixIntro, v.Fix = "To start it, on the daemon's host:", cliFor(cfg)+" "+shellQuote(v.Command)+" daemon start"
 	case r.pinMismatch, r.noClient && v.API == "local socket":
 		// A replaced certificate takes its new pin; a daemon root
@@ -188,9 +238,10 @@ func askDaemon(cfg string, v entryVerdict, e ApiDetails, cc CliClientConf, timeo
 }
 
 // askDaemons asks the daemons of vs (askDaemon) at once, each within
-// timeout.
+// timeout. cfg, the CLI config they are in, is passed to each client's
+// construction (askEntry): no global names it, so a client still built
+// after its timeout names cfg as well.
 func askDaemons(cfg string, vs []entryVerdict, entries []ApiDetails, cc CliClientConf, timeout time.Duration) {
-	defer adviceFor(cfg)()
 	done := make(chan struct{})
 	for i := range vs {
 		go func(i int) {
@@ -201,22 +252,6 @@ func askDaemons(cfg string, vs []entryVerdict, entries []ApiDetails, cc CliClien
 	for range vs {
 		<-done
 	}
-}
-
-// adviceFor makes cfg, the CLI config a config command checks, the one
-// the commands that client construction advises name (cliForThisRun),
-// until the returned undo: the config commands read theirs themselves,
-// with no InitApiClients to record it, so they would name the default.
-// Set before any daemon is asked, and undone once they all are.
-func adviceFor(cfg string) func() {
-	saved := apiConfig
-	c := CliConf{}
-	if saved != nil {
-		c = *saved
-	}
-	c.File = cfg
-	apiConfig = &c
-	return func() { apiConfig = saved }
 }
 
 // pingResult is how an entry's daemon answered a ping (askEntry).
@@ -236,8 +271,9 @@ type pingResult struct {
 
 // askEntry pings e's daemon, as every other command would reach it,
 // within timeout: building its client (which may ask the daemon on its
-// local admin socket which config it runs) and the ping together.
-func askEntry(e ApiDetails, cc CliClientConf, timeout time.Duration) pingResult {
+// local admin socket which config it runs) and the ping together. cfg is
+// the CLI config e is in, which the fixes of its refusals name.
+func askEntry(cfg string, e ApiDetails, cc CliClientConf, timeout time.Duration) pingResult {
 	deadline := time.After(timeout)
 	type built struct {
 		api  *tdns.ApiClient
@@ -247,7 +283,7 @@ func askEntry(e ApiDetails, cc CliClientConf, timeout time.Duration) pingResult 
 	}
 	bc := make(chan built, 1)
 	go func() {
-		api, warn, err := newApiClientFor(e, cc)
+		api, warn, err := newApiClientFor(cfg, e, cc)
 		bc <- built{api, warn, err, err != nil && socketDown(e)}
 	}()
 	var b built
@@ -349,22 +385,37 @@ func checkNameCmd(cfg, name string) string {
 	return cliFor(cfg) + " config check --name " + shellQuote(name)
 }
 
+// listVerdict is v's verdict as config list's column shows it: "fail"
+// for a failure, in the style of "ok" (Johan, 2026-12-17); config check
+// --name says FAILURE.
+func listVerdict(v entryVerdict) string {
+	if v.failed() {
+		return "fail"
+	}
+	return v.Verdict
+}
+
 // printEntryList is config list's output: the verdict on the CLI config
-// cfg first, then one line per entry, its verdict last; under it, for one
-// that can be used, its API and daemon config, and for one that cannot,
-// the config check --name that says why and how to fix it. At most 72
-// columns, but for long paths.
-func printEntryList(w io.Writer, cfg string, vs []entryVerdict) {
+// cfg first, then one line per entry, its verdict last. verbose adds a
+// line under each entry: for one that can be used, its API and daemon
+// config, and for one that cannot, the config check --name that says why
+// and how to fix it. Without verbose, a list with an entry that is not ok
+// ends with that command, for any entry. At most 72 columns, but for long
+// paths.
+func printEntryList(w io.Writer, cfg string, vs []entryVerdict, verbose bool) {
 	if len(vs) == 0 {
 		fmt.Fprintf(w, "CLI config %s: no apiservers entries. Add one with:\n%s\n", cfg,
 			commandLines(ConfigAddHint(cfg)+" <daemon-config.yaml>", 3))
 		return
 	}
-	n := 0
+	n, notOK := 0, 0
 	nameW, kindW := len("NAME"), len("KIND")
 	for _, v := range vs {
 		if v.failed() {
 			n++
+		}
+		if v.Verdict != verdictOK {
+			notOK++
 		}
 		nameW, kindW = max(nameW, len(v.Name)), max(kindW, len(v.Kind))
 	}
@@ -376,7 +427,11 @@ func printEntryList(w io.Writer, cfg string, vs []entryVerdict) {
 	}
 	fmt.Fprintf(w, "\n%-*s  %-*s  %s\n", nameW, "NAME", kindW, "KIND", "VERDICT")
 	for _, v := range vs {
-		verdict := v.Verdict
+		verdict := listVerdict(v)
+		if !verbose {
+			fmt.Fprintf(w, "%-*s  %-*s  %s\n", nameW, v.Name, kindW, v.Kind, verdict)
+			continue
+		}
 		if v.Verdict != verdictOK {
 			verdict += ", for details:"
 		}
@@ -386,14 +441,23 @@ func printEntryList(w io.Writer, cfg string, vs []entryVerdict) {
 			continue
 		}
 		where := "   " + v.API
+		// A remote entry's daemon config is on its daemon's host.
+		daemonCfg := v.DaemonConfig
+		if v.Remote {
+			daemonCfg = "remote"
+		}
 		switch {
-		case v.DaemonConfig == "":
-		case len(where)+2+len(v.DaemonConfig) <= 72:
-			where += "  " + v.DaemonConfig
+		case daemonCfg == "":
+		case len(where)+2+len(daemonCfg) <= 72:
+			where += "  " + daemonCfg
 		default:
-			where += "\n   " + v.DaemonConfig
+			where += "\n   " + daemonCfg
 		}
 		fmt.Fprintln(w, where)
+	}
+	if !verbose && notOK > 0 {
+		fmt.Fprintf(w, "\nWhy an entry is not ok, and how to fix it:\n%s\n",
+			commandLines(cliFor(cfg)+" config check --name <entry>", 3))
 	}
 }
 
@@ -416,10 +480,16 @@ func printEntryDetails(w io.Writer, v entryVerdict, others []string) {
 	fmt.Fprintln(w, strings.Join(wrapText(sentence(first), 72), "\n"))
 	fmt.Fprintf(w, "\n%-16s%s\n", "API:", v.API)
 	daemonCfg := v.DaemonConfig
-	if daemonCfg == "" {
+	switch {
+	case v.Remote && daemonCfg == "":
+		daemonCfg = "none here (remote)"
+	case daemonCfg == "":
 		daemonCfg = "none"
 	}
 	fmt.Fprintf(w, "%-16s%s\n", "Daemon config:", daemonCfg)
+	if v.Remote && v.ClientCert != "" {
+		fmt.Fprintf(w, "%-16s%s\n", "Client:", v.ClientCert)
+	}
 	if strings.HasPrefix(strings.ToLower(v.API), "https://") {
 		pins := fmt.Sprint(v.Pins)
 		if v.Verdict == verdictOK && v.Asked && v.TLS {

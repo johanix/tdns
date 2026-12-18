@@ -27,14 +27,14 @@ import (
 type mweFixture struct {
 	base, dir, cli, certPath, keyPath string
 	root                              *cobra.Command
+	// bins are the programs config mwe gets as --command, per role:
+	// executables of the test's own that do nothing.
+	bins map[string]string
 }
 
 func newMweFixture(t *testing.T) *mweFixture {
 	t.Helper()
 	withCleanRoleRegistry(t)
-	// The binaries the entries' command: names (TestMain blanks them).
-	withRoleBinaries(t, map[string]string{"auth": "/usr/local/libexec/tdns-auth",
-		"agent": "/usr/local/libexec/tdns-agent", "imr": "/usr/local/bin/tdns-imr"})
 	for _, k := range []string{"CLIENT.CERT", "CLIENT.KEY", "CLI.LOCALCONFIG"} {
 		t.Setenv(k, "")
 	}
@@ -55,6 +55,13 @@ func newMweFixture(t *testing.T) *mweFixture {
 	// The operator's pair goes where the CLI config says, never into the
 	// home directory of whoever runs the tests.
 	writeFile(t, f.cli, "client:\n   cert: "+f.certPath+"\n   key: "+f.keyPath+"\n")
+	// The programs the MWEs name as service.binary, and their entries as
+	// command:.
+	f.bins = map[string]string{}
+	for _, role := range []string{"auth", "agent", "imr"} {
+		f.bins[role] = filepath.Join(base, "libexec", "tdns-"+role)
+		executable(t, f.bins[role], 0o755)
+	}
 	f.root = &cobra.Command{Use: ToolName}
 	f.root.AddCommand(NewCliConfigCmd(tdnsMweGenerators()...), &cobra.Command{Use: "cert"}, &cobra.Command{Use: "client"})
 	return f
@@ -65,7 +72,7 @@ func tdnsMweGenerators() []MweGenerator {
 }
 
 func (f *mweFixture) opts(role string, mod func(*mweOptions)) mweOptions {
-	o := mweOptions{CliConfig: f.cli, Role: role, Dir: f.dir, Gens: tdnsMweGenerators()}
+	o := mweOptions{CliConfig: f.cli, Role: role, Dir: f.dir, Gens: tdnsMweGenerators(), Command: f.bins[role]}
 	o.CommandWordTaken, o.CommandExists = treeLookups(f.root)
 	if mod != nil {
 		mod(&o)
@@ -86,8 +93,9 @@ func (f *mweFixture) run(t *testing.T, role string, mod func(*mweOptions)) *mweR
 }
 
 // mweEntry is the complete entry config mwe writes for the MWE at path of
-// role, with its API on port: the pin read from the certificate it made.
-func mweEntry(t *testing.T, role, path string, port int) ApiDetails {
+// role, with its API on port: the pin read from the certificate it made,
+// and as command: the MWE's service.binary, config mwe's --command.
+func (f *mweFixture) mweEntry(t *testing.T, role, path string, port int) ApiDetails {
 	t.Helper()
 	cert, err := os.ReadFile(MweFilesFor(path).CertFile)
 	if err != nil {
@@ -98,7 +106,7 @@ func mweEntry(t *testing.T, role, path string, port int) ApiDetails {
 		t.Fatal(err)
 	}
 	return ApiDetails{Name: role, Role: role, BaseURL: "https://127.0.0.1:" + strconv.Itoa(port) + "/api/v1",
-		Pins: []string{pin}, ConfigFile: path, Command: shellQuote(roleBinary(role))}
+		Pins: []string{pin}, ConfigFile: path, Command: shellQuote(f.bins[role])}
 }
 
 // snapshot is every file under the fixture with its content: what a
@@ -162,9 +170,9 @@ func TestConfigMwePathsAndEntries(t *testing.T) {
 	agent := f.run(t, "agent", nil)
 
 	want := []ApiDetails{
-		mweEntry(t, "auth", filepath.Join(f.dir, "tdns-auth.yaml"), 8990),
-		mweEntry(t, "imr", filepath.Join(f.dir, "tdns-imr.yaml"), ImrMweGenerator().Ports.API),
-		mweEntry(t, "agent", filepath.Join(f.dir, "tdns-agent.yaml"), AgentMweGenerator().Ports.API),
+		f.mweEntry(t, "auth", filepath.Join(f.dir, "tdns-auth.yaml"), 8990),
+		f.mweEntry(t, "imr", filepath.Join(f.dir, "tdns-imr.yaml"), ImrMweGenerator().Ports.API),
+		f.mweEntry(t, "agent", filepath.Join(f.dir, "tdns-agent.yaml"), AgentMweGenerator().Ports.API),
 	}
 	got := mustEntries(t, f.cli)
 	if !reflect.DeepEqual(got, want) {
@@ -174,11 +182,9 @@ func TestConfigMwePathsAndEntries(t *testing.T) {
 		if r.Path != want[i].ConfigFile || r.Name != want[i].Name {
 			t.Errorf("result %d: path %s, name %s; want %s, %s", i, r.Path, r.Name, want[i].ConfigFile, want[i].Name)
 		}
-		// daemon start runs what the entry says, and would without it.
-		e := got[i]
-		e.Command = ""
-		if c, _, err := launchCommandWith(&e, ""); err != nil || c != want[i].Command {
-			t.Errorf("%s: daemon start would run %q, %v; the entry says %q", r.Name, c, err, want[i].Command)
+		// The daemon config names the program the entry runs.
+		if sb, err := configServiceBinary(r.Path); err != nil || sb != f.bins[r.Role] || r.Binary != sb {
+			t.Errorf("%s: service.binary %q (%v), result %q; want %q", r.Name, sb, err, r.Binary, f.bins[r.Role])
 		}
 	}
 
@@ -201,11 +207,12 @@ func TestConfigMwePathsAndEntries(t *testing.T) {
 		}
 	}
 	// The ports given are the ports written; else the role's.
-	if got := daemonPorts(auth.Path); got[8990] != "apiserver.addresses" || got[5355] != "listeners.addresses" {
-		t.Errorf("tdns-auth.yaml ports: %v", got)
+	if got, err := daemonPorts(auth.Path); err != nil || got[8990] != "apiserver.addresses" || got[5355] != "listeners.addresses" {
+		t.Errorf("tdns-auth.yaml ports: %v, %v", got, err)
 	}
-	if p, got := ImrMweGenerator().Ports, daemonPorts(imr.Path); got[p.API] == "" || got[p.DNS] == "" {
-		t.Errorf("tdns-imr.yaml default ports: %v", got)
+	ip := ImrMweGenerator().Ports
+	if got, err := daemonPorts(imr.Path); err != nil || got[ip.API] == "" || got[ip.DNS] == "" {
+		t.Errorf("tdns-imr.yaml default ports: %v, %v", got, err)
 	}
 	for _, p := range []string{"zones/tdns-auth/signed.example.zone", "certs/tdns-auth.crt", "certs/tdns-imr.key"} {
 		if _, err := os.Stat(filepath.Join(f.dir, p)); err != nil {
@@ -223,6 +230,8 @@ func TestConfigMweRefusesBeforeWriting(t *testing.T) {
 	writeFile(t, filepath.Join(f.dir, "tdns-agent-lost.yaml"), "apiserver:\n   addresses: [ 127.0.0.1:9100 ]\n")
 	os.MkdirAll(filepath.Join(f.dir, "certs"), 0o755)
 	writeFile(t, filepath.Join(f.dir, "certs", "tdns-agent.crt"), "x")
+	plain := filepath.Join(f.base, "plain", "tdns-agent")
+	executable(t, plain, 0o644)
 
 	for _, tc := range []struct {
 		what, role string
@@ -230,6 +239,16 @@ func TestConfigMweRefusesBeforeWriting(t *testing.T) {
 		want       string
 	}{
 		{"no role", "", nil, "--role is required"},
+		// --command is required, and must run: no path is guessed for
+		// the program that runs the MWE (Johan, 2026-12-17).
+		{"no --command", "agent", func(o *mweOptions) { o.Command = "" },
+			"--command is required: the path of the binary that runs the agent daemon. Nothing was written. Run it with --command: " +
+				cliFor(f.cli) + " config mwe --role agent --dir " + f.dir + " --command <path to the binary>"},
+		{"a relative --command", "agent", func(o *mweOptions) { o.Command = "libexec/tdns-agent" }, "--command libexec/tdns-agent is not an absolute path"},
+		{"a --command that is not there", "agent", func(o *mweOptions) { o.Command = "/nonexistent/tdns-agent" },
+			"--command /nonexistent/tdns-agent does not exist: give the path of the binary that runs the agent daemon"},
+		{"a --command that is not executable", "agent", func(o *mweOptions) { o.Command = plain },
+			"--command " + plain + " is not an executable file"},
 		{"an unknown role", "nosuch", nil, "nosuch is not a role"},
 		{"the scanner, which has no generator", "scanner", nil, "no MWE for role scanner; it makes one for auth, agent or imr"},
 		{"an existing daemon config", "auth", nil, "exists"},
@@ -245,6 +264,9 @@ func TestConfigMweRefusesBeforeWriting(t *testing.T) {
 			r, err := RunConfigMwe(f.opts(tc.role, tc.mod))
 			if err == nil || !strings.Contains(flat(err.Error()), tc.want) {
 				t.Fatalf("got %+v, %v; want an error with %q", r, err, tc.want)
+			}
+			if strings.Contains(tc.what, "--command") {
+				checkWidthWith(t, "Error: "+err.Error(), f.base)
 			}
 			if after := f.snapshot(t); !reflect.DeepEqual(before, after) {
 				t.Errorf("a refused run changed files")
@@ -269,7 +291,7 @@ func TestConfigMweRoleNameTaken(t *testing.T) {
 	// directory is free, the name auth is not.
 	other := filepath.Join(f.base, "elsewhere", "tdns-auth.yaml")
 	os.MkdirAll(filepath.Dir(other), 0o755)
-	writeFile(t, other, "service:\n   name: TDNS-AUTH\napiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
+	writeFile(t, other, "service:\n   name: TDNS-AUTH\n   binary: "+f.bins["auth"]+"\napiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
 	writeFile(t, f.cli, "client:\n   cert: "+f.certPath+"\n   key: "+f.keyPath+
 		"\napiservers:\n   - name: auth\n     role: auth\n     config-file: "+other+"\n")
 	before := f.snapshot(t)
@@ -297,7 +319,7 @@ func TestConfigMweRoleNameTaken(t *testing.T) {
 func TestAddStoppedDaemonPin(t *testing.T) {
 	f := newMweFixture(t)
 	cfg := filepath.Join(f.base, "tdns-auth.yaml")
-	writeFile(t, cfg, "service:\n   name: TDNS-AUTH\napiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
+	writeFile(t, cfg, "service:\n   name: TDNS-AUTH\n   binary: "+f.bins["auth"]+"\napiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
 	before := f.snapshot(t)
 	_, err := AddDaemonConfig(AddOptions{CliConfig: f.cli, DaemonConfig: cfg, Name: "auth"})
 	if err == nil || !strings.Contains(err.Error(), "has no API certificate yet") {
@@ -325,7 +347,7 @@ func TestAddStoppedDaemonPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := ApiDetails{Name: "auth", Role: "auth", BaseURL: "https://127.0.0.1:7000/api/v1", Pins: []string{pin},
-		ConfigFile: cfg, Command: "/usr/local/libexec/tdns-auth"}
+		ConfigFile: cfg, Command: shellQuote(f.bins["auth"])}
 	if got := mustEntries(t, f.cli); !reflect.DeepEqual(got, []ApiDetails{want}) {
 		t.Errorf("entries:\n got %+v\nwant %+v", got, []ApiDetails{want})
 	}
@@ -343,7 +365,7 @@ func TestAddStoppedDaemonPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg2 := filepath.Join(f.base, "tdns-auth2.yaml")
-	writeFile(t, cfg2, "service:\n   name: TDNS-AUTH\napiserver:\n   addresses: [ 127.0.0.1:7001 ]\n   certfile: "+ocert+"\n   keyfile: "+okey+"\n")
+	writeFile(t, cfg2, "service:\n   name: TDNS-AUTH\n   binary: "+f.bins["auth"]+"\napiserver:\n   addresses: [ 127.0.0.1:7001 ]\n   certfile: "+ocert+"\n   keyfile: "+okey+"\n")
 	withApiCert(t, cfg2)
 	odata, _ := os.ReadFile(ocert)
 	opin, err := pemCertPin(odata)
@@ -569,7 +591,7 @@ func TestConfigMweOutput(t *testing.T) {
 		"   access file  " + r.Access + "\n",
 		"Made your client certificate " + f.certPath,
 		`Added the new entry "auth" to ` + f.cli + `.`,
-		"Start the daemon:\n   /usr/local/libexec/tdns-auth --config " + r.Path + "\n",
+		"Start the daemon:\n   " + f.bins["auth"] + " --config " + r.Path + "\n",
 		"enrol your client certificate with it:\n   " + tool + " config update auth --cert\n",
 		"\n   " + tool + " auth config check\n",
 	} {
@@ -584,7 +606,7 @@ func TestConfigMweOutput(t *testing.T) {
 	}
 	// The config names the command that generated it, and its entry's check.
 	cfg, _ := os.ReadFile(r.Path)
-	for _, want := range []string{"Generated by `" + mweGeneratedBy("auth", "") + "`", ToolName + " auth config check --serverconfig"} {
+	for _, want := range []string{"Generated by `" + mweGeneratedBy("auth", f.bins["auth"]) + "`", " --command ", ToolName + " auth config check --serverconfig"} {
 		if !strings.Contains(string(cfg), want) {
 			t.Errorf("the config lacks %q", want)
 		}
@@ -645,14 +667,24 @@ func TestConfigMweRelativeCliConfig(t *testing.T) {
 	}
 }
 
-// An instance's MWE names the command that made it, <name> config mwe:
-// config mwe has no --name (CodeRabbit on #1357).
-func TestMweGeneratedByInstance(t *testing.T) {
-	if got, want := mweGeneratedBy("imr", "imr2"), ToolName+" imr2 config mwe"; got != want {
-		t.Errorf("instance: %q, want %q", got, want)
+// A relative --dir is made absolute before the daemon config names its
+// files with it: the daemon starts from another directory.
+func TestConfigMweRelativeDirIsAbsolute(t *testing.T) {
+	f := newMweFixture(t)
+	t.Chdir(f.base)
+	r := f.run(t, "auth", func(o *mweOptions) { o.Dir = filepath.Base(f.dir) })
+	if want := filepath.Join(f.dir, "tdns-auth.yaml"); r.Path != want {
+		t.Errorf("config at %s, want %s", r.Path, want)
 	}
-	if got, want := mweGeneratedBy("imr", ""), ToolName+" config mwe --role imr"; got != want {
-		t.Errorf("role: %q, want %q", got, want)
+	data, err := os.ReadFile(r.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf := MweFilesFor(r.Path)
+	for _, p := range []string{mf.CertFile, mf.KeyFile, mf.DBFile} {
+		if !strings.Contains(string(data), p) {
+			t.Errorf("the config does not name %s:\n%s", p, data)
+		}
 	}
 }
 
@@ -666,6 +698,24 @@ func TestConfigMwePortsInABracketedDir(t *testing.T) {
 	_, err := RunConfigMwe(f.opts("agent", func(o *mweOptions) { o.ApiPort = 9100 }))
 	if err == nil || !strings.Contains(flat(err.Error()), "tdns-agent-lost.yaml uses it") {
 		t.Errorf("got %v; want the port refused", err)
+	}
+}
+
+// A daemon config beside it that reads but does not decode (here its
+// service.binary is a list) has ports no one knows: refused, not taken
+// for one with none (CodeRabbit on #1363).
+func TestConfigMweRefusesADaemonConfigThatDoesNotDecode(t *testing.T) {
+	f := newMweFixture(t)
+	os.MkdirAll(f.dir, 0o755)
+	writeFile(t, filepath.Join(f.dir, "tdns-auth-typo.yaml"),
+		"service:\n   binary: [ /usr/local/libexec/tdns-auth ]\nlisteners:\n   addresses: [ 127.0.0.1:5353 ]\n")
+	before := f.snapshot(t)
+	_, err := RunConfigMwe(f.opts("agent", nil))
+	if err == nil || !strings.Contains(flat(err.Error()), "tdns-auth-typo.yaml does not read") {
+		t.Errorf("got %v; want the undecodable config refused", err)
+	}
+	if !reflect.DeepEqual(before, f.snapshot(t)) {
+		t.Error("the refused run changed files")
 	}
 }
 
@@ -743,6 +793,80 @@ func apiCertPinOfFile(t *testing.T, file string) string {
 	return pin
 }
 
+// A daemon config this user may not read, or a directory of them, does
+// not stop config mwe: its ports are not known, and a Note says which
+// were not checked (Johan, 2026-12-17, on cubic's finding on #1357). One
+// that reads but does not decode is still refused (above).
+func TestConfigMweNotesTheConfigsItCannotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	t.Run("file", func(t *testing.T) {
+		f := newMweFixture(t)
+		os.MkdirAll(f.dir, 0o755)
+		locked := filepath.Join(f.dir, "tdns-auth-locked.yaml")
+		writeFile(t, locked, "apiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+		if err := os.Chmod(locked, 0); err != nil {
+			t.Fatal(err)
+		}
+		r, err := RunConfigMwe(f.opts("agent", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasNote(r.Notes, "cannot read the daemon config "+locked+" (permission denied)") {
+			t.Errorf("notes %q; want one naming %s", r.Notes, locked)
+		}
+	})
+	t.Run("include", func(t *testing.T) {
+		f := newMweFixture(t)
+		os.MkdirAll(f.dir, 0o755)
+		inc := filepath.Join(f.dir, "locked-inc.yaml")
+		writeFile(t, inc, "listeners:\n   addresses: [ 127.0.0.1:5356 ]\n")
+		if err := os.Chmod(inc, 0); err != nil {
+			t.Fatal(err)
+		}
+		main := filepath.Join(f.dir, "tdns-auth-inc.yaml")
+		writeFile(t, main, "include:\n   - locked-inc.yaml\napiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+		// The main file's ports are still checked.
+		if _, err := RunConfigMwe(f.opts("agent", func(o *mweOptions) { o.ApiPort = 8990 })); err == nil || !strings.Contains(flat(err.Error()), "port 8990 is taken") {
+			t.Errorf("got %v; want the main file's port taken", err)
+		}
+		r, err := RunConfigMwe(f.opts("agent", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasNote(r.Notes, "cannot read "+inc+", an include: of the daemon config "+main+" (permission denied)") {
+			t.Errorf("notes %q; want one naming %s", r.Notes, inc)
+		}
+	})
+	t.Run("directory", func(t *testing.T) {
+		f := newMweFixture(t)
+		os.MkdirAll(f.dir, 0o755)
+		// Written to, but not listed: its daemon configs are not known.
+		if err := os.Chmod(f.dir, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(f.dir, 0o755) })
+		r, err := RunConfigMwe(f.opts("agent", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasNote(r.Notes, "cannot read the directory "+f.dir+" (permission denied)") {
+			t.Errorf("notes %q; want one naming %s", r.Notes, f.dir)
+		}
+	})
+}
+
+// hasNote says whether one of notes starts with lead.
+func hasNote(notes []string, lead string) bool {
+	for _, n := range notes {
+		if strings.HasPrefix(n, lead) {
+			return true
+		}
+	}
+	return false
+}
+
 // A client pair this user may not read is refused before anything is
 // written: it is not taken for a pair that is not there yet, which config
 // mwe would make once the MWE's files are written (cubic on #1357).
@@ -804,7 +928,7 @@ func TestAddStoppedDaemonHalfDefaultPair(t *testing.T) {
 		t.Run(keep, func(t *testing.T) {
 			f := newMweFixture(t)
 			cfg := filepath.Join(f.base, "tdns-auth.yaml")
-			writeFile(t, cfg, "service:\n   name: TDNS-AUTH\napiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
+			writeFile(t, cfg, "service:\n   name: TDNS-AUTH\n   binary: "+f.bins["auth"]+"\napiserver:\n   addresses: [ 127.0.0.1:7000 ]\n")
 			withApiCert(t, cfg)
 			cert, key := tdns.ApiCertPaths(cfg)
 			gone := key
@@ -824,4 +948,33 @@ func TestAddStoppedDaemonHalfDefaultPair(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDaemonPortsIncludes: an include: that is not there is told as one
+// that cannot be read is (the main file's ports, and an unreadPorts error
+// naming it), but one that reads and does not decode is an error, as the
+// main file's own is: its daemon may run on any port.
+func TestDaemonPortsIncludes(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "tdns-auth.yaml")
+	t.Run("missing", func(t *testing.T) {
+		writeFile(t, main, "include:\n   - gone.yaml\napiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+		ports, err := daemonPorts(main)
+		var u unreadPorts
+		if !errors.As(err, &u) || !u.include || ports[8990] == "" {
+			t.Fatalf("an include: that is not there: ports %v, err %v; want the main file's ports and an unreadPorts naming the include", ports, err)
+		}
+		if n := u.note(main); !strings.Contains(n, filepath.Join(dir, "gone.yaml")) {
+			t.Errorf("note %q does not name the include", n)
+		}
+	})
+	t.Run("does not decode", func(t *testing.T) {
+		writeFile(t, filepath.Join(dir, "bad.yaml"), "apiserver: [\n")
+		writeFile(t, main, "include:\n   - bad.yaml\napiserver:\n   addresses: [ 127.0.0.1:8990 ]\n")
+		ports, err := daemonPorts(main)
+		var u unreadPorts
+		if err == nil || errors.As(err, &u) {
+			t.Fatalf("an include: that does not decode: ports %v, err %v; want an error, not a note", ports, err)
+		}
+	})
 }

@@ -37,17 +37,18 @@
 # file. There are no API keys. An entry with only config-file: works for
 # root on the daemon's host, over the socket.
 #
-# `<entry> daemon start` and `restart` run the daemon's binary where its
-# package and make install put it: /usr/local/libexec/tdns-auth,
-# tdns-agent and tdns-scanner, and /usr/local/bin/tdns-imr. An instance
-# runs its role's, with its own config-file:, unless that file is named
-# for one of the role's other programs: tdns-signer.yaml (tdns-auth's
-# second binary) runs tdns-signer, from the same directory. Any other
-# name, tdns-west.yaml too, runs the role's. config add writes that
-# program as command:; another layout names its own
-# (command: /opt/tdns/libexec/tdns-auth). common.command,
-# one command for every role, is deprecated: it is used only for a role
-# with no binary of its own.
+# `<entry> daemon start` and `restart` run the entry's command:, with
+# --config <its config-file:> (and --debug and -v, when the CLI was given
+# them). No other program: none is picked by role or by the config's
+# name, and common.command is not read. config add writes command: from
+# the daemon config's service.binary, the program that runs it:
+#
+#    service:
+#       binary: /usr/local/libexec/tdns-auth
+#
+# or, for a daemon config without one, from --command. A local entry with
+# no command: is incomplete: the CLI says so, with the command: line to
+# add to it; the entry keeps its name and pins.
 apiservers:
    - name:              auth
      role:              auth

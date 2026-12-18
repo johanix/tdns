@@ -218,7 +218,7 @@ func TestApiAuthRoles(t *testing.T) {
 		wantBody string
 	}{
 		{"read-only client, read-only route", "/api/v1/t-ro", "anna", 200, "authenticated as anna (read-only) by certificate"},
-		{"read-only client, read-write route", "/api/v1/t-rw", "anna", 403, "needs read-write"},
+		{"read-only client, read-write route", "/api/v1/t-rw", "anna", 403, "this request needs read-write; anna is read-only"},
 		{"read-write client, read-write route", "/api/v1/t-rw", "bob", 200, "authenticated as bob (read-write) by certificate"},
 		{"read-write client, admin route", "/api/v1/t-admin", "bob", 403, "local admin socket"},
 		{"disabled client", "/api/v1/t-ro", "carol", 403, "not an\nenabled client"},
@@ -226,7 +226,7 @@ func TestApiAuthRoles(t *testing.T) {
 		{"no certificate", "/api/v1/t-ro", "", 403, "no client certificate"},
 		// Real routes go through the same table.
 		{"config status is read-only", "/api/v1/config", "anna", 200, ""},
-		{"reload-tsig is admin", "/api/v1/config", "bob", 403, "local admin socket"},
+		{"reload-tsig is admin", "/api/v1/config", "bob", 403, "reload-tsig needs admin, which is available only on the daemon's local admin socket"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := ""
@@ -240,6 +240,10 @@ func TestApiAuthRoles(t *testing.T) {
 			if st != tc.want || !strings.Contains(got, tc.wantBody) {
 				t.Errorf("%s: %d %q, want %d containing %q", tc.path, st, got, tc.want, tc.wantBody)
 			}
+			// A refusal names the command, never the route.
+			if strings.Contains(got, "/api/") {
+				t.Errorf("%s: refusal names the route: %q", tc.path, got)
+			}
 		})
 	}
 
@@ -251,6 +255,26 @@ func TestApiAuthRoles(t *testing.T) {
 
 // A file that cannot be used at start-up closes the TCP API; DNS and the
 // socket are unaffected.
+// The refusal names the command as sent, trimmed, and "this request"
+// for a body whose command cannot be read: never the sentinel the
+// middleware uses for one, a NUL byte and all (cubic on #1363).
+func TestApiAuthRefusalNamesTheCommandSent(t *testing.T) {
+	certs, pins := clientCerts(t, "anna")
+	e := newAuthEnv(t, "clients:\n  - {name: anna, pin: "+pins["anna"]+", role: read-only}\n", certs)
+	e.rtr.HandleFunc("/api/v1/keystore", func(w http.ResponseWriter, r *http.Request) {}).Methods("POST")
+	for _, tc := range []struct {
+		name, path, body, want string
+	}{
+		{"malformed body", "/api/v1/t-rw", `{"Command":`, "this request needs admin, which"},
+		{"a subcommand alone", "/api/v1/keystore", `{"SubCommand":"list"}`, "list needs admin, which"},
+	} {
+		st, got := e.call(t, tc.path, "anna", tc.body)
+		if st != http.StatusForbidden || !strings.HasPrefix(got, tc.want) || strings.Contains(got, "\x00") {
+			t.Errorf("%s: %d %q; want 403 starting %q", tc.name, st, got, tc.want)
+		}
+	}
+}
+
 func TestApiAuthBrokenAccessFileAtStart(t *testing.T) {
 	e := newAuthEnv(t, "clients:\n  - {name: anna, pin: x, role: read-only}\n", nil)
 	if st, body := e.call(t, "/api/v1/t-ro", "", ""); st != 503 || !strings.Contains(body, "local admin socket") {

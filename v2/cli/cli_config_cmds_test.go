@@ -102,40 +102,39 @@ func TestDerivedNameIsValidated(t *testing.T) {
 
 func TestDetectDaemonRole(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		service    string
-		hasService bool
-		hasImr     bool
-		path       string
-		want       string
-		wantWarn   bool
-		wantErrIn  string
+		name      string
+		service   string
+		hasImr    bool
+		path      string
+		want      string
+		wantWarn  bool
+		wantErrIn string
 	}{
-		{name: "auth by service.name", service: "TDNS-AUTH", hasService: true, path: "/etc/tdns/x.yaml", want: "auth"},
-		{name: "auth with a digit", service: "TDNS-AUTH2", hasService: true, path: "/etc/tdns/x.yaml", want: "auth"},
-		{name: "agent by service.name", service: "TDNS-AGENT", hasService: true, hasImr: true, path: "/etc/tdns/x.yaml", want: "agent"},
+		{name: "auth by service.name", service: "TDNS-AUTH", path: "/etc/tdns/x.yaml", want: "auth"},
+		{name: "auth with a digit", service: "TDNS-AUTH2", path: "/etc/tdns/x.yaml", want: "auth"},
+		{name: "agent by service.name", service: "TDNS-AGENT", hasImr: true, path: "/etc/tdns/x.yaml", want: "agent"},
 		{name: "imr: no service block", hasImr: true, path: "/etc/tdns/x.yaml", want: "imr"},
-		{name: "auth: imrengine alone does not make it imr", service: "TDNS-AUTH", hasService: true, hasImr: true, path: "/etc/tdns/x.yaml", want: "auth"},
+		{name: "auth: imrengine alone does not make it imr", service: "TDNS-AUTH", hasImr: true, path: "/etc/tdns/x.yaml", want: "auth"},
 		{name: "falls back to the file name", path: "/etc/tdns/tdns-auth2.yaml", want: "auth"},
-		{name: "service.name wins over the file name", service: "TDNS-AGENT", hasService: true, path: "/etc/tdns/tdns-auth.yaml", want: "agent", wantWarn: true},
+		{name: "service.name wins over the file name", service: "TDNS-AGENT", path: "/etc/tdns/tdns-auth.yaml", want: "agent", wantWarn: true},
 		{name: "undecidable", path: "/etc/tdns/foo.yaml", wantErrIn: "use --role"},
-		{name: "mp daemon refused", service: "TDNS-MPAGENT", hasService: true, path: "/etc/tdns/tdns-mpagent.yaml", wantErrIn: "tdns-mp"},
+		{name: "mp daemon refused", service: "TDNS-MPAGENT", path: "/etc/tdns/tdns-mpagent.yaml", wantErrIn: "tdns-mp"},
 		// A hyphen splits "mp" off as a word of its own, which used to leave
 		// "agent" to be read as a tdns agent.
-		{name: "hyphenated mp service.name refused", service: "TDNS-MP-AGENT", hasService: true, path: "/etc/tdns/x.yaml", wantErrIn: "tdns-mp"},
+		{name: "hyphenated mp service.name refused", service: "TDNS-MP-AGENT", path: "/etc/tdns/x.yaml", wantErrIn: "tdns-mp"},
 		{name: "hyphenated mp file name refused", path: "/etc/tdns/tdns-mp-agent.yaml", wantErrIn: "tdns-mp"},
 		// The file name only decides when service.name does not: a tdns-auth
 		// whose file happens to carry "mp" is a tdns-auth, with a warning.
-		{name: "service.name wins over an mp file name", service: "TDNS-AUTH", hasService: true, path: "/etc/tdns/west-mp-auth.yaml", want: "auth", wantWarn: true},
-		{name: "an mp service.name is refused whatever the file", service: "TDNS-MPSIGNER", hasService: true, path: "/etc/tdns/tdns-auth.yaml", wantErrIn: "tdns-mp"},
+		{name: "service.name wins over an mp file name", service: "TDNS-AUTH", path: "/etc/tdns/west-mp-auth.yaml", want: "auth", wantWarn: true},
+		{name: "an mp service.name is refused whatever the file", service: "TDNS-MPSIGNER", path: "/etc/tdns/tdns-auth.yaml", wantErrIn: "tdns-mp"},
 		// A deciding name with two roles in it is no evidence for either.
-		{name: "file name with two roles", service: "WEST", hasService: true, path: "/etc/tdns/west-agent-auth.yaml", wantErrIn: "more than one daemon type"},
-		{name: "service.name with two roles", service: "AGENT-AUTH", hasService: true, path: "/etc/tdns/x.yaml", wantErrIn: "more than one daemon type"},
+		{name: "file name with two roles", service: "WEST", path: "/etc/tdns/west-agent-auth.yaml", wantErrIn: "more than one daemon type"},
+		{name: "service.name with two roles", service: "AGENT-AUTH", path: "/etc/tdns/x.yaml", wantErrIn: "more than one daemon type"},
 		{name: "the same role twice is one role", path: "/etc/tdns/auth-auth2.yaml", want: "auth"},
-		{name: "service.name decides over a two-role file name", service: "TDNS-AUTH", hasService: true, path: "/etc/tdns/west-agent-auth.yaml", want: "auth", wantWarn: true},
+		{name: "service.name decides over a two-role file name", service: "TDNS-AUTH", path: "/etc/tdns/west-agent-auth.yaml", want: "auth", wantWarn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, warn, err := detectDaemonRole(tc.service, tc.hasService, tc.hasImr, tc.path)
+			got, warn, err := detectDaemonRole(tc.service, tc.hasImr, tc.path)
 			if tc.wantErrIn != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErrIn) {
 					t.Fatalf("err = %v, want one mentioning %q", err, tc.wantErrIn)
@@ -431,8 +430,12 @@ func writeFile(t *testing.T, path, content string) {
 // daemonYAML is a daemon config with an apiserver: block.
 func daemonYAML(service, addr, extra string) string {
 	s := ""
-	if service != "" {
-		s += "service:\n   name: " + service + "\n"
+	switch {
+	case service != "":
+		s += "service:\n   name: " + service + "\n" + serviceBinaryLine()
+	case testDaemonBinary != "":
+		// service.binary alone: still a config with no service.name.
+		s += "service:\n" + serviceBinaryLine()
 	}
 	return s + "apiserver:\n   addresses: [ " + addr + " ]\n" + extra
 }
@@ -450,7 +453,7 @@ func TestReadDaemonApi(t *testing.T) {
 		t.Errorf("got %+v", got)
 	}
 
-	// An imrengine: block and no service: is tdns-imr; access-file: moves
+	// An imrengine: block and no service.name is tdns-imr; access-file: moves
 	// the access file.
 	p2 := filepath.Join(dir, "tdns-imr.yaml")
 	writeFile(t, p2, "imrengine:\n   x: 1\n"+daemonYAML("", "127.0.0.1:8080", "   access-file: /srv/imr-access.yaml\n"))
@@ -458,8 +461,15 @@ func TestReadDaemonApi(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Role != "imr" || got.AccessFile != "/srv/imr-access.yaml" {
+	if got.Role != "imr" || got.AccessFile != "/srv/imr-access.yaml" || got.ServiceBinary != "" {
 		t.Errorf("imr: %+v", got)
+	}
+	// A service: block with service.binary alone, as config mwe writes it,
+	// is tdns-imr's still: it has no service.name (Johan, 2026-12-17).
+	resolver := filepath.Join(dir, "resolver.yaml")
+	writeFile(t, resolver, "service:\n   binary: /usr/local/bin/tdns-imr\nimrengine:\n   x: 1\n"+daemonYAML("", "127.0.0.1:8081", ""))
+	if got, err = ReadDaemonApi(resolver, ""); err != nil || got.Role != "imr" || got.ServiceBinary != "/usr/local/bin/tdns-imr" {
+		t.Errorf("imr with service.binary: %+v, %v; want role imr and its service.binary", got, err)
 	}
 
 	// --role overrides detection.
@@ -498,6 +508,16 @@ func TestReadDaemonApi(t *testing.T) {
 		t.Errorf("failed include: err = %v, want it to name both the missing addresses and the include failure", err)
 	}
 
+	// An include that replaces a main-file value the daemon would not
+	// decode: read as the daemon reads it, with the include's value, and
+	// no warning (CodeRabbit on #1363).
+	writeFile(t, filepath.Join(dir, "listeners.yaml"), "listeners:\n   addresses: [ 127.0.0.1:53 ]\n   udp-sockets: 2\n")
+	p7 := filepath.Join(dir, "tdns-auth7.yaml")
+	writeFile(t, p7, daemonYAML("TDNS-AUTH", "127.0.0.1:9007", "listeners:\n   udp-sockets: many\ninclude:\n   - listeners.yaml\n"))
+	if got, err = ReadDaemonApi(p7, ""); err != nil || got.MainOnly != "" || len(got.Warnings) != 0 {
+		t.Errorf("an include replacing a main-file value: %+v, %v", got, err)
+	}
+
 	// Missing pieces are errors that say which.
 	p4 := filepath.Join(dir, "tdns-auth4.yaml")
 	writeFile(t, p4, "service:\n   name: TDNS-AUTH\n")
@@ -513,6 +533,27 @@ func TestReadDaemonApi(t *testing.T) {
 
 // --------------------------------------------------------------- config add
 
+// A daemon config whose include: does not read is refused: from the main
+// file alone, the command: an entry keeps may be the program an include
+// replaces (CodeRabbit on #1363).
+func TestConfigAddRefusesAConfigReadWithoutItsInclude(t *testing.T) {
+	env := newAddEnv(t)
+	p := env.daemon(t, "tdns-auth.yaml", "TDNS-AUTH", "127.0.0.1:8989")
+	writeFile(t, filepath.Join(env.dir, "svc.yaml"), "service:\n   binary: [ /elsewhere\n")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, p, string(data)+"include:\n   - svc.yaml\n")
+	_, err = env.add(t, p, nil)
+	if err == nil || !strings.Contains(flat(err.Error()), "does not read with its include: files") {
+		t.Errorf("got %v; want the add refused", err)
+	}
+	if _, serr := os.Stat(env.cli); serr == nil {
+		t.Error("the refused add wrote the CLI config")
+	}
+}
+
 type addEnv struct {
 	dir, cli string
 }
@@ -522,7 +563,7 @@ type addEnv struct {
 func newAddEnv(t *testing.T) *addEnv {
 	t.Helper()
 	withCleanRoleRegistry(t)
-	withRunnableRoleBinaries(t)
+	withTestDaemonBinary(t)
 	sockDir, err := os.MkdirTemp("/tmp", "cli") // short: a socket path has a limit
 	if err != nil {
 		t.Fatal(err)
@@ -689,7 +730,7 @@ func TestAddTwoAuthDaemons(t *testing.T) {
 	// Not running: complete all the same, the pin read from its
 	// certificate file, and the command that enrols you once it runs.
 	want := ApiDetails{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1",
-		Pins: []string{apiCertPinOf(t, second)}, ConfigFile: second, Command: roleCommand("auth")}
+		Pins: []string{apiCertPinOf(t, second)}, ConfigFile: second, Command: testEntryCommand()}
 	if !reflect.DeepEqual(got[1], want) {
 		t.Errorf("entry = %+v\nwant    %+v", got[1], want)
 	}
@@ -1125,11 +1166,11 @@ func TestEntryVerdicts(t *testing.T) {
 	root.AddCommand(&cobra.Command{Use: "version"}, NewCliConfigCmd())
 	pin := []string{pinOf("d")}
 	entries := []ApiDetails{
-		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: pin, ConfigFile: tdns.DefaultAuthCfgFile},
-		{Name: "tdns-reporter", BaseURL: "https://127.0.0.1:8991/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-reporter.yaml"},
-		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-auth2.yaml"},
-		{Name: "config", Role: "auth", BaseURL: "https://127.0.0.1:8992/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-config.yaml"},
-		{Name: "odd", Role: "combiner", BaseURL: "https://127.0.0.1:8993/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-odd.yaml"},
+		{Name: "auth", BaseURL: "https://127.0.0.1:8989/api/v1", Pins: pin, ConfigFile: tdns.DefaultAuthCfgFile, Command: testDaemonCommand},
+		{Name: "tdns-reporter", BaseURL: "https://127.0.0.1:8991/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-reporter.yaml", Command: testDaemonCommand},
+		{Name: "auth2", Role: "auth", BaseURL: "https://127.0.0.1:8990/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-auth2.yaml", Command: testDaemonCommand},
+		{Name: "config", Role: "auth", BaseURL: "https://127.0.0.1:8992/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-config.yaml", Command: testDaemonCommand},
+		{Name: "odd", Role: "combiner", BaseURL: "https://127.0.0.1:8993/api/v1", Pins: pin, ConfigFile: "/etc/tdns/tdns-odd.yaml", Command: testDaemonCommand},
 		{Name: "tdns-kdc", BaseURL: "https://127.0.0.1:8994/api/v1"},
 	}
 	// Wire first, as the binary does, so the root already carries the instance
@@ -1208,6 +1249,7 @@ func TestAskDaemonsPingsEachAPI(t *testing.T) {
 	for i := range entries {
 		// Complete entries, whose daemon configs are not on this host.
 		entries[i].ConfigFile = "/nonexistent/tdns-" + entries[i].Name + ".yaml"
+		entries[i].Command = testDaemonCommand
 	}
 	root := toolTree()
 	vs := entryVerdicts(root, "", entries)
@@ -1338,7 +1380,7 @@ func TestPrintedAdviceKeepsTheCliConfig(t *testing.T) {
 		t.Errorf("missing %q in:\n%s", want, sb.String())
 	}
 	sb.Reset()
-	printEntryList(&sb, cfg, nil)
+	printEntryList(&sb, cfg, nil, true)
 	if want := ToolName + " --config '/tmp/lab config.yaml' config add <daemon-config.yaml>"; !strings.Contains(unwrapCommands(sb.String()), want) {
 		t.Errorf("missing %q in:\n%s", want, sb.String())
 	}
@@ -1371,5 +1413,23 @@ func TestNoWiringNoInstanceClients(t *testing.T) {
 	}
 	if ac, ok := tdns.Globals.ApiClients["auth2"]; ok {
 		t.Errorf("an instance nothing wired got a client: %+v", ac)
+	}
+}
+
+// CodeRabbit on #1363: the command: line config check and config update
+// suggest for a service.binary with a blank in it is shell-quoted, as
+// config add writes it, so that the entry starts the program it names.
+func TestIncompleteAdviceQuotesTheProgram(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "tdns-auth.yaml")
+	writeFile(t, cfg, "service:\n   binary: \"/opt/my tools/tdns-auth\"\napiserver:\n   addresses: [ 127.0.0.1:1 ]\n")
+	_, fix := incompleteAdvice("", ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg})
+	var got struct {
+		Command string `yaml:"command"`
+	}
+	if err := yaml.Unmarshal([]byte(fix), &got); err != nil {
+		t.Fatalf("%q: %v", fix, err)
+	}
+	if prog, _, err := daemonCommandLine(got.Command, nil); err != nil || prog != "/opt/my tools/tdns-auth" {
+		t.Errorf("%q runs %q (%v), want /opt/my tools/tdns-auth", fix, prog, err)
 	}
 }

@@ -134,7 +134,7 @@ func TestUpdateKeyDBPrefersTheInstancesOwn(t *testing.T) {
 		{"instance, nothing anywhere: empty", "", true, "", "", false, false},
 	} {
 		asked = false
-		got, note := updateKeyDB("agent2", c.shared, c.instance, report(c.reported))
+		got, note := updateKeyDB("agent2", c.shared, c.instance, false, report(c.reported))
 		if got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
@@ -144,6 +144,27 @@ func TestUpdateKeyDBPrefersTheInstancesOwn(t *testing.T) {
 		if c.mustNotAsk && asked {
 			t.Errorf("%s: asked the server", c.name)
 		}
+	}
+}
+
+// A remote entry's daemon is not asked for its DB file (it is on its own
+// host), and the messages say so, not that it did not report one
+// (CodeRabbit on #1363).
+func TestUpdateKeyDBOfARemoteEntry(t *testing.T) {
+	asked := false
+	reported := func() string { asked = true; return "/srv/agent2.db" }
+	got, note := updateKeyDB("west", "/cli/agent.db", true, true, reported)
+	if got != "/cli/agent.db" || asked || !strings.Contains(note, "is a remote entry") || strings.Contains(note, "did not report") {
+		t.Errorf("instance with db.file: %q, %q, asked %v", got, note, asked)
+	}
+	if got, _ := updateKeyDB("west", "", true, true, reported); got != "" || asked {
+		t.Errorf("no db.file: %q, asked %v", got, asked)
+	}
+	if h := keyDBHint("west", true); !strings.Contains(h, "is a remote entry") || strings.Contains(h, "/config status") {
+		t.Errorf("remote hint:\n%s", h)
+	}
+	if h := keyDBHint("agent", false); !strings.Contains(h, "/config status") {
+		t.Errorf("local hint:\n%s", h)
 	}
 }
 

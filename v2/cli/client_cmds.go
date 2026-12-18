@@ -178,7 +178,7 @@ func ensureClientCert(certPath, keyPath, cn string, alg tdns.CertAlgorithm) (pin
 		// whose key is gone or another one would enrol a client that can
 		// never connect. Touch neither file.
 		if _, kerr := tls.LoadX509KeyPair(certPath, keyPath); kerr != nil {
-			return "", false, fmt.Errorf("%s exists, but it and %s are not a usable pair (%v); not touching either: fix the key, or remove both and run client init again",
+			return "", false, fmt.Errorf("%s exists, but it and %s are not a usable pair (%v); not touching either: fix the key, or remove both and run this again",
 				certPath, keyPath, kerr)
 		}
 		return p, false, nil
@@ -288,7 +288,12 @@ func daemonSocketClient(role, daemonCfg string) (*tdns.ApiClient, error) {
 		// that talks to role's daemon; no default daemon config stands in.
 		// --daemon-config is the explicit way to a daemon the CLI config
 		// has no entry for.
-		if _, err := roleEntry(role); err != nil {
+		ad, err := roleEntry(role)
+		if err != nil {
+			return nil, err
+		}
+		// A remote entry's daemon is on another host: its socket is there.
+		if err := needDaemonHost(ad); err != nil {
 			return nil, err
 		}
 		def, err := defaultCfgFileForRole(role)

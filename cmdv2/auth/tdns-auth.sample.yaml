@@ -34,6 +34,10 @@ include:
 
 service:
    name:              TDNS-AUTH
+   # The program that runs this config. tdns-cli config add writes it as
+   # the entry's command:, which daemon start runs; the daemon warns at
+   # start when it is not the program running.
+   binary:            /usr/local/libexec/tdns-auth
    identities:        [ ns1.example.net., ns2.example.org., ns.example.com. ]
    verbose:           true
    debug:             true     # writes processed zone to disk
@@ -900,10 +904,6 @@ log:
    #   dns:        debug
    #   zones:      debug
    #   conn-retry: info
-
-common:
-   # NOTE: only common.command is read. common.servername is not.
-   command:     /usr/local/libexec/tdns-auth
 
 # Registrars are declared here, including where they want notifications/updates.
 # There is a mapping from child zones (per parent zone) to these registrars and

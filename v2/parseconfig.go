@@ -105,7 +105,8 @@ func decodeConfigFile(cfgfile string, conf *Config) (mapstructure.Metadata, []st
 // the key-for-key migration in the error. Hard error by design — no
 // fallbacks, no aliases: a stale config fails loudly at load (daemon and
 // `config check` alike, since every decode path runs through
-// decodeConfigMap), never half-works. See
+// decodeConfigMap, and tdns-cli's ReadDaemonConfigView through
+// rejectOldSchema too), never half-works. See
 // docs/2026-08-31-config-schema-listeners-design.md.
 func rejectMovedConfigKeys(configMap map[string]interface{}) error {
 	var errs []string
@@ -163,6 +164,20 @@ func rejectStubAlpn(imrRaw interface{}) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// rejectOldSchema is the daemon's hard refusal of a config with keys that
+// moved (rejectMovedConfigKeys) or are gone (rejectStubAlpn), given the
+// config as read. One helper for decodeConfigMap and ReadDaemonConfigView,
+// so that tdns-cli does not pass a config the daemon will not load.
+func rejectOldSchema(configMap map[string]interface{}) error {
+	if err := rejectMovedConfigKeys(configMap); err != nil {
+		return err
+	}
+	if imrRaw, ok := foldLookup(configMap, "imrengine"); ok {
+		return rejectStubAlpn(imrRaw)
+	}
+	return nil
 }
 
 // foldLookup is m's value for key when m is a map read from the config file:
@@ -224,13 +239,8 @@ func configSectionsForApp(configMap map[string]interface{}) map[string]interface
 // sections the CLI reads (configSectionsForApp).
 func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstructure.Metadata) error {
 	configMap = configSectionsForApp(configMap)
-	if err := rejectMovedConfigKeys(configMap); err != nil {
+	if err := rejectOldSchema(configMap); err != nil {
 		return err
-	}
-	if imrRaw, ok := foldLookup(configMap, "imrengine"); ok {
-		if err := rejectStubAlpn(imrRaw); err != nil {
-			return err
-		}
 	}
 	decoderConfig := &mapstructure.DecoderConfig{
 		TagName: "yaml",
@@ -245,20 +255,7 @@ func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstru
 		// still skipped, so runtime state in conf.Internal is untouched.
 		ZeroFields: true,
 		Metadata:   md,
-		DecodeHook: mapstructure.ComposeDecodeHookFunc(
-			// Durations written the way the config documents them: `8s`, `1h`.
-			// Without this the only shape that decodes into a time.Duration
-			// field is a raw nanosecond integer, so `query-budget: 8s` -- the
-			// form tdns-imr.sample.yaml shows -- fails the decode and the
-			// daemon does not start. The hook fires only for time.Duration
-			// targets, so it does not loosen the strictness that keeps a scalar
-			// out of a slice or a quoted integer out of a uint16.
-			mapstructure.StringToTimeDurationHookFunc(),
-			stringToPeerConfHook(),
-			stringToAclEntryHook(),
-			legacyDynamicAllowedHook(),
-			portMapRangeHook(),
-		),
+		DecodeHook: configDecodeHook(),
 	}
 	decoder, derr := mapstructure.NewDecoder(decoderConfig)
 	if derr != nil {
@@ -295,6 +292,26 @@ func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstru
 		return err
 	}
 	return nil
+}
+
+// configDecodeHook is the daemon's decode hooks, for every typed decode of a
+// daemon config (decodeConfigMap, ReadDaemonConfigView): a reader with other
+// hooks would read a value as the daemon does not.
+func configDecodeHook() mapstructure.DecodeHookFunc {
+	return mapstructure.ComposeDecodeHookFunc(
+		// Durations written the way the config documents them: `8s`, `1h`.
+		// Without this the only shape that decodes into a time.Duration
+		// field is a raw nanosecond integer, so `query-budget: 8s` -- the
+		// form tdns-imr.sample.yaml shows -- fails the decode and the
+		// daemon does not start. The hook fires only for time.Duration
+		// targets, so it does not loosen the strictness that keeps a scalar
+		// out of a slice or a quoted integer out of a uint16.
+		mapstructure.StringToTimeDurationHookFunc(),
+		stringToPeerConfHook(),
+		stringToAclEntryHook(),
+		legacyDynamicAllowedHook(),
+		portMapRangeHook(),
+	)
 }
 
 // processConfigFile reads one config file and folds in whatever it include:s.

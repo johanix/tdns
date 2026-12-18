@@ -462,6 +462,9 @@ func renderEntry(e ApiDetails, lay itemLayout) string {
 	if e.Role != "" {
 		kvs = append(kvs, kv{k: "role", v: e.Role})
 	}
+	if e.Remote {
+		kvs = append(kvs, kv{k: "remote", v: "true", raw: true})
+	}
 	// No baseurl for a daemon with only the local admin socket, which
 	// tdns-cli finds through config-file:.
 	if e.BaseURL != "" {
@@ -494,6 +497,23 @@ func renderEntry(e ApiDetails, lay itemLayout) string {
 			val = p.v
 		}
 		sb.WriteString(key + strings.Repeat(" ", pad) + val + "\n")
+	}
+	// A remote entry's own client pair, a block under client:, its keys
+	// three in and their values in the column of the others.
+	if e.Client != (CliClientConf{}) {
+		col := lay.indent + 1 + lay.gap
+		sb.WriteString(strings.Repeat(" ", col) + "client:\n")
+		for _, p := range []kv{{k: "cert", v: e.Client.Cert}, {k: "key", v: e.Client.Key}} {
+			if p.v == "" {
+				continue
+			}
+			key := p.k + ":"
+			pad := 1
+			if lay.valueCol > 3 && lay.valueCol-3 > len(key) {
+				pad = lay.valueCol - 3 - len(key)
+			}
+			sb.WriteString(strings.Repeat(" ", col+3) + key + strings.Repeat(" ", pad) + yamlScalar(p.v) + "\n")
+		}
 	}
 	return sb.String()
 }

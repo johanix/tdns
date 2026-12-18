@@ -17,6 +17,10 @@ include:
 
 service:
    name:		TDNS-AGENT
+   # The program that runs this config. tdns-cli config add writes it as
+   # the entry's command:, which daemon start runs; the daemon warns at
+   # start when it is not the program running.
+   binary:		/usr/local/libexec/tdns-agent
    verbose:		true
    debug:		true   # writes processed zone to disk
    # Optional clamps on the SOA Refresh value used for secondary

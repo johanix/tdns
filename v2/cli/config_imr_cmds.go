@@ -1,8 +1,8 @@
 /*
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  *
- * `tdns-cli imr config check` and `tdns-cli imr config mwe` — the tdns-imr
- * counterparts of the auth config commands. Considerably simpler than auth:
+ * `tdns-cli imr config check` and tdns-imr's MWE (`tdns-cli config mwe
+ * --role imr`) — the tdns-imr counterparts of the auth config commands. Considerably simpler than auth:
  * tdns-imr has no zones, no DNSSEC policies, no keystore, and no
  * GET /config/paths endpoint, so validation is mostly static (imrengine +
  * apiserver + trust anchors) with a thin online correlation (reachability +
@@ -39,10 +39,9 @@ func NewImrConfigCmd() *cobra.Command {
 func NewImrConfigCmdFor(role string) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "config",
-		Short: "Validate or generate a tdns-imr configuration",
+		Short: "Check, reload or show the status of a tdns-imr configuration",
 	}
 	c.AddCommand(newImrConfigCheckCmd(role))
-	c.AddCommand(newImrConfigMweCmd(role))
 	c.AddCommand(newConfigReloadCmd(role))
 	c.AddCommand(newImrConfigStatusCmd(role))
 	return c
@@ -145,6 +144,13 @@ Exit status is non-zero if any check FAILs (WARNs do not fail the run).`,
 
 func runImrConfigCheck(role, explicitPath string, offline bool) {
 	tdns.SetSubsystemLevel("config", slog.LevelError)
+	// Without a path, the config checked is the entry's: for a remote
+	// entry that is on its daemon's host.
+	if explicitPath == "" {
+		if err := needDaemonHost(apiDetailsForRole(role)); err != nil {
+			fatalf("%v", err)
+		}
+	}
 	rep := newCCReport()
 
 	// imr has no /config/paths; the only online signal is /config status
@@ -406,72 +412,6 @@ func correlateImrApiServer(cfg *tdns.Config, status tdns.ConfigResponse, rep *cc
 	rep.pass(g, "apiserver", "correlated apiserver against the running daemon")
 }
 
-// ---------------------------------------------------------------------------
-// imr config mwe
-// ---------------------------------------------------------------------------
-
-func newImrConfigMweCmd(role string) *cobra.Command {
-	var dir string
-	c := &cobra.Command{
-		Use:   "mwe",
-		Short: "Generate a minimal working example config (+ cert) for tdns-imr",
-		Long: `Generate a Minimal Working Example configuration for tdns-imr.
-
-Writes a single self-contained YAML to <dir>/tdns-imr.yaml, or, for an extra
-instance, to the config-file: of its apiservers entry. If that file already
-exists the MWE goes to <file>.mwe instead. A self-signed
-cert/key pair, named after the config file (<dir>/certs/tdns-imr.crt and
-.key), is generated unless one is already there. The
-resolver listens on IPv4 and IPv6 localhost; DNSSEC validation is disabled so it
-resolves out of the box (the config shows, commented, how to turn it into a
-validating resolver). The generated tree passes ` + "`" + ToolName + " imr config check`" + `.
-
-An extra instance (` + ToolName + ` imr2 config mwe) needs a config-file: on its entry,
-or --dir: without either the only name there is to write is the canonical
-resolver's tdns-imr.yaml.
-
-"` + ToolName + ` config mwe --role imr" does this too, for the canonical
-resolver, and adds the entry.`,
-		Run: func(cmd *cobra.Command, args []string) {
-			cfgPath, err := imrMwePath(role, dir, cmd.Flags().Changed("dir"))
-			if err != nil {
-				cliFatalf("%v", err)
-			}
-			runImrConfigMwe(role, cfgPath)
-		},
-	}
-	c.Flags().StringVar(&dir, "dir", "/etc/tdns", "base directory for the generated config and cert (for an extra instance the default is the directory of its config-file:)")
-	return c
-}
-
-// imrMwePath is the file `config mwe` writes for role. For an extra instance
-// it is the entry's config-file: when there is one (with --dir moving it to
-// another directory), else tdns-imr.yaml in dir. The canonical resolver keeps
-// what `imr config mwe` has always written, tdns-imr.yaml in dir, whatever its
-// entry's config-file: says: tdns-cli runs this same command.
-//
-// An extra instance with neither a config-file: nor --dir is refused: the
-// fallback name is the canonical resolver's file, so writing it would create
-// the wrong daemon's config (in /etc/tdns, next to the real one).
-//
-// A relative --dir is made absolute: the config names its files with it.
-func imrMwePath(role, dir string, dirGiven bool) (string, error) {
-	cf := ""
-	if ad := apiDetailsForRole(role); ad != nil && role != "imr" {
-		cf = ad.ConfigFile
-	}
-	switch {
-	case cf != "":
-		if !dirGiven {
-			return filepath.Clean(cf), nil
-		}
-		return filepath.Join(mweAbs(dir), filepath.Base(cf)), nil
-	case role != "imr" && !dirGiven:
-		return "", fmt.Errorf("%s has no config-file: in the CLI config, so config mwe does not know where its config goes; set config-file: on its apiservers entry, or give --dir", role)
-	}
-	return filepath.Join(mweAbs(dir), "tdns-imr.yaml"), nil
-}
-
 // ImrMweGenerator is tdns-imr's MWE: one self-contained config and a
 // self-signed certificate. The resolver listens on IPv4 and IPv6 localhost,
 // and DNSSEC validation is not enforced, so it resolves out of the box.
@@ -481,7 +421,7 @@ func ImrMweGenerator() MweGenerator {
 
 // generateImrMwe writes tdns-imr's MWE at path, with its certificate pair
 // named after the config's stem (MweFilesFor), kept when it is there.
-func generateImrMwe(role, name, path string, ports MwePorts) ([]MweFile, error) {
+func generateImrMwe(role, path, binary string, ports MwePorts) ([]MweFile, error) {
 	f := MweFilesFor(path)
 	for _, d := range []string{f.Dir, filepath.Dir(f.CertFile)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -492,43 +432,11 @@ func generateImrMwe(role, name, path string, ports MwePorts) ([]MweFile, error) 
 	if err != nil {
 		return nil, err
 	}
-	content := newMweTemplate(role, name, path, ports).render(imrMweConfigTemplate)
+	content := newMweTemplate(role, path, binary, ports).render(imrMweConfigTemplate)
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return nil, fmt.Errorf("could not write config %s: %w", path, err)
 	}
 	return append([]MweFile{{What: "config", Path: path}}, certFiles...), nil
-}
-
-// runImrConfigMwe is the per-entry `<entry> config mwe` of an imr entry
-// (role): the MWE at cfgPath, or beside it (.mwe) when that exists.
-func runImrConfigMwe(role, cfgPath string) {
-	existing := ""
-	if _, err := os.Stat(cfgPath); err == nil {
-		existing = cfgPath
-		cfgPath += ".mwe"
-		fmt.Printf("Config %s already exists; writing MWE to %s instead.\n", existing, cfgPath)
-	}
-	gen := ImrMweGenerator()
-	name := ""
-	if role != "imr" {
-		name = role
-	}
-	files, err := gen.Generate("imr", name, cfgPath, gen.Ports)
-	if err != nil {
-		cliFatalf("%v", err)
-	}
-	printMweFiles(files)
-
-	if role != "imr" {
-		fmt.Printf("\nThe MWE uses API port %d and DNS port %d. A second resolver on the same\nhost needs ports of its own: change them before starting it.\n", gen.Ports.API, gen.Ports.DNS)
-	}
-	if existing != "" {
-		fmt.Printf("\n%s is left as it was. If you move the MWE over it, use that path instead.\n", existing)
-	}
-	// An instance is checked through its own entry: `imr config check` would
-	// compare the file with the first resolver's port.
-	printMweNextSteps("imr", role, cfgPath)
-	fmt.Println(commandLines(toolCmd()+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
 const imrMweConfigTemplate = `# Minimal Working Example — tdns-imr
@@ -536,6 +444,13 @@ const imrMweConfigTemplate = `# Minimal Working Example — tdns-imr
 # Generated by ` + "`{{GENERATED}}`" + `. Self-contained: one file plus a
 # self-signed cert. Validate it any time with:
 #   {{CHECK}}
+
+# tdns-imr needs no service.name: its service: block holds only the program
+# that runs this config. config add writes it as the entry's command:,
+# which daemon start runs, and the resolver warns at start when it is not
+# the program running.
+service:
+   binary:  {{BINARY}}
 
 listeners:
    # Listen on IPv4 and IPv6 localhost. Port {{DNSPORT}} is used so the resolver

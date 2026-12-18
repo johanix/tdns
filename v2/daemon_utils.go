@@ -16,8 +16,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/spf13/viper"
 )
 
 // daemonNotRunning says whether err, from a request to the daemon, means that
@@ -60,6 +58,27 @@ func seconds(d time.Duration) string {
 	return fmt.Sprintf("%.1f s", d.Seconds())
 }
 
+// wrap72 is text with each line wider than 72 columns, the most CLI output
+// takes, broken at the last space that fits. The rest goes on flush left,
+// as the CLI's refusals do. A word wider than 72 columns stays whole.
+func wrap72(text string) string {
+	var out []string
+	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		for len(line) > 72 {
+			cut := strings.LastIndex(line[:73], " ")
+			if cut <= 0 {
+				if cut = strings.Index(line, " "); cut <= 0 {
+					break
+				}
+			}
+			out = append(out, line[:cut])
+			line = line[cut+1:]
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
 // StopDaemon asks the daemon to stop. It returns nil when the daemon is
 // winding down or was not running (stop is then a no-op), and an error when
 // the daemon is running and did not agree to stop, for instance a 403
@@ -92,7 +111,7 @@ func (api *ApiClient) StopDaemonWait() (gone bool, err error) {
 			fmt.Printf("Daemon seems to not be running.\n")
 			return false, nil
 		}
-		fmt.Printf("Stop failed: %v\n", err)
+		fmt.Println(wrap72("Stop failed: " + err.Error()))
 		return false, err
 	}
 	// We got a response, so the daemon appears to be running.
@@ -136,8 +155,10 @@ func waitForExit(pid int, wait, poll time.Duration) bool {
 // problem is that connecting to stdout doesn't work well, it kills the
 // daemon after a while. So we only want to slurp when explicitly checking
 // for errors.
-// command is an optional parameter specifying the daemon binary path.
-// If empty, it falls back to viper.GetString("common.command") for backward compatibility.
+// command is the daemon binary's path: the program of the entry's command:
+// (tdns-cli daemon start and restart). There is no default: an empty one
+// is refused, and the CLI config's common.command is not read (Johan,
+// 2026-12-17: "Stuff should be explicit").
 // daemonFlags are additional command-line flags to pass to the daemon (e.g., --config, --debug, -v)
 func (api *ApiClient) StartDaemon(maxwait int, slurp bool, command string, daemonFlags []string) {
 	if maxwait == 0 {
@@ -154,16 +175,13 @@ func (api *ApiClient) StartDaemon(maxwait int, slurp bool, command string, daemo
 			fmt.Printf("Daemon not responding. Starting new daemon (timeout: %d seconds)\n", maxwait)
 
 			daemonbinary := command
-			if daemonbinary == "" {
-				daemonbinary = viper.GetString("common.command")
-			}
 			daemonname := api.Name
 			if daemonname == "" {
 				fmt.Printf("Name of server process not set (see api name in apiservers block in tdns-cli.yaml)\n")
 				daemonname = "undefined-server"
 			}
 			if daemonbinary == "" {
-				fmt.Printf("Error: no daemon binary to start: give the entry command: <path to the binary> (or set common.command)\n")
+				fmt.Printf("Error: no daemon binary to start: the entry has no command:\n")
 				os.Exit(1)
 			}
 			fi, err := os.Stat(daemonbinary)

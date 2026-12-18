@@ -123,12 +123,12 @@ func TestRefusalsPrintCommandsThatExist(t *testing.T) {
 	refusals = append(refusals, accessFileMissing("/etc/tdns/tdns-imr-access.yaml", "tdns-imr", "",
 		retryUpdate(UpdateOptions{CliConfig: cfg, Entry: "imr", Cert: true, DaemonConfig: "/etc/tdns/tdns-imr.yaml"}, "tester")).Error())
 	for _, e := range entries {
-		_, _, err := buildApiClient(e, CliClientConf{Cert: "/nonexistent/c.crt", Key: "/nonexistent/c.key"}, "", "")
+		_, _, err := buildApiClient("", e, CliClientConf{Cert: "/nonexistent/c.crt", Key: "/nonexistent/c.key"}, "", "")
 		var r clientRefusal
 		if errors.As(err, &r) {
 			refusals = append(refusals, "\n   "+r.fix)
 		}
-		fix, err := updateFix(e, "--repin")
+		fix, err := updateFix("", e, "--repin")
 		if err != nil {
 			t.Fatalf("updateFix(%s): %v", e.Name, err)
 		}
@@ -203,14 +203,17 @@ func TestCheckCliConfig(t *testing.T) {
      apikey: k
      authmethod: X-API-Key
      config-file: /etc/tdns/tdns-auth.yaml
+     command: `+testDaemonCommand+`
    - name: imr
      baseurl: https://127.0.0.1:8080/api/v1
      pins: [ "`+pinOf("i")+`" ]
      rootca: insecure
      config-file: /etc/tdns/tdns-imr.yaml
+     command: `+testDaemonCommand+`
    - name: agent
      baseurl: http://127.0.0.1:8987/api/v1
      config-file: /etc/tdns/tdns-agent.yaml
+     command: `+testDaemonCommand+`
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +256,7 @@ func TestMissingEntryRefusal(t *testing.T) {
 	if !errors.As(missingEntry("auth", "auth"), &r) || r.fix != ToolName+" config update tdns-auth --rename auth" {
 		t.Errorf("old name: %+v", r)
 	}
-	if !errors.As(missingEntry("imr", "imr"), &r) || r.fix != ToolName+" config add "+tdns.DefaultImrCfgFile {
+	if !errors.As(missingEntry("imr", "imr"), &r) || r.fix != ToolName+" config add "+daemonConfigPlaceholder {
 		t.Errorf("no entry: %+v", r)
 	}
 }
@@ -291,19 +294,20 @@ func TestAccessFileMissingQuotesThePath(t *testing.T) {
 }
 
 // A command that needs the CLI config, which is not there, says how to
-// create it for the daemon the command is for: imr ping names tdns-imr's
-// config, not tdns-auth's.
-func TestMissingCliConfigNamesTheCommandsDaemon(t *testing.T) {
+// create it, and names no daemon config: not the role's default, which
+// may not be the one (Johan, 2026-12-17: no guessing of paths), but the
+// placeholder. Before, imr ping named /etc/tdns/tdns-imr.yaml.
+func TestMissingCliConfigNamesNoPath(t *testing.T) {
 	asToolRun(t)
 	root := toolTree()
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
-		{[]string{"imr", "ping"}, tdns.DefaultImrCfgFile},
-		{[]string{"agent", "zone", "list"}, tdns.DefaultAgentCfgFile},
-		{[]string{"auth", "ping"}, tdns.DefaultAuthCfgFile},
-		{[]string{"client", "init"}, tdns.DefaultAuthCfgFile},
+		{[]string{"imr", "ping"}, daemonConfigPlaceholder},
+		{[]string{"agent", "zone", "list"}, daemonConfigPlaceholder},
+		{[]string{"auth", "ping"}, daemonConfigPlaceholder},
+		{[]string{"client", "init"}, daemonConfigPlaceholder},
 	} {
 		cmd, _, err := root.Find(tc.args)
 		if err != nil {
@@ -331,19 +335,6 @@ func TestRetriesKeepDryRun(t *testing.T) {
 	}
 	if c := retryAdd(AddOptions{DaemonConfig: "/etc/tdns/tdns-auth2.yaml"}, ""); strings.Contains(c, "--dry-run") {
 		t.Errorf("%q: --dry-run without a dry run", c)
-	}
-}
-
-// A role's own entry without config-file: (as config update --rename
-// writes it, with role:) starts on the role's default config; an instance
-// without one is refused.
-func TestRoleEntryStartsWithoutConfigFile(t *testing.T) {
-	cmd := &cobra.Command{Use: "start"}
-	if _, err := daemonStartFlags(cmd, &ApiDetails{Name: "auth", Role: "auth"}); err != nil {
-		t.Errorf("auth refused: %v", err)
-	}
-	if _, err := daemonStartFlags(cmd, &ApiDetails{Name: "auth2", Role: "auth"}); err == nil {
-		t.Error("auth2 without config-file: was not refused")
 	}
 }
 
@@ -382,7 +373,7 @@ func TestRenamedToFollowsAnExplicitRole(t *testing.T) {
 func TestCheckCliConfigRefusesOtherSchemes(t *testing.T) {
 	asToolRun(t)
 	cfg := filepath.Join(t.TempDir(), "tdns-cli.yaml")
-	if err := os.WriteFile(cfg, []byte("apiservers:\n   - name: auth\n     role: auth\n     baseurl: ftp://localhost/api/v1\n     config-file: /etc/tdns/tdns-auth.yaml\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfg, []byte("apiservers:\n   - name: auth\n     role: auth\n     baseurl: ftp://localhost/api/v1\n     config-file: /etc/tdns/tdns-auth.yaml\n     command: "+testDaemonCommand+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := ReadApiServers(cfg)
@@ -460,18 +451,18 @@ func TestTCPRefusalNamesTheAddress(t *testing.T) {
 	cfg := filepath.Join(dir, "tdns-auth.yaml")
 	writeFile(t, cfg, daemonYAML("TDNS-AUTH", "127.0.0.1:8989", "   socket: "+filepath.Join(dir, "a.sock")+"\n"))
 
-	_, _, err := buildApiClient(ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"}, CliClientConf{}, "", "")
+	_, _, err := buildApiClient("", ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"}, CliClientConf{}, "", "")
 	var r clientRefusal
 	if !errors.As(err, &r) || !strings.Contains(r.why, "127.0.0.1:8075 is not one") || r.fix != ToolName+" config update auth --repin" {
 		t.Errorf("refusal = %+v (%v)", r, err)
 	}
 	// Another host's address: that config may not be the daemon's there,
 	// so the refusal is the ordinary one.
-	_, _, err = buildApiClient(ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg, BaseURL: "https://192.0.2.1:8989/api/v1"}, CliClientConf{}, "", "")
+	_, _, err = buildApiClient("", ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg, BaseURL: "https://192.0.2.1:8989/api/v1"}, CliClientConf{}, "", "")
 	if !errors.As(err, &r) || strings.Contains(r.why, "is not one") {
 		t.Errorf("another host: %+v (%v)", r, err)
 	}
-	_, _, err = buildApiClient(ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8989/api/v1"}, CliClientConf{}, "", "")
+	_, _, err = buildApiClient("", ApiDetails{Name: "auth", Role: "auth", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8989/api/v1"}, CliClientConf{}, "", "")
 	if !errors.As(err, &r) || strings.Contains(r.why, "is not one") {
 		t.Errorf("its own address: %+v (%v)", r, err)
 	}
@@ -522,36 +513,36 @@ func TestStaleLocalAddressUsesTheSocket(t *testing.T) {
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 
-	got, note := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"})
+	got, note := usableDaemonSocket("", ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"})
 	if got != sock || !strings.Contains(note, "127.0.0.1:8075 is not one") || !strings.Contains(note, ToolName+" config update imr --repin") {
 		t.Errorf("stale local address: %q, note %q", got, note)
 	}
-	if got, note := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8084/api/v1"}); got != sock || note != "" {
+	if got, note := usableDaemonSocket("", ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8084/api/v1"}); got != sock || note != "" {
 		t.Errorf("its own address: %q, note %q", got, note)
 	}
 	// An entry of a role the tool does not drive: the warning, without a
 	// fix that config update would refuse.
 	withCleanRoleDaemons(t)
 	ToolRoles = []string{"auth", "agent"}
-	got, note = usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"})
+	got, note = usableDaemonSocket("", ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.1:8075/api/v1"})
 	if got != sock || !strings.Contains(note, "127.0.0.1:8075 is not one") || strings.Contains(note, "config update") || strings.Contains(note, "fixes") {
 		t.Errorf("stale local address, imr not driven: %q, note %q", got, note)
 	}
 	ToolRoles = nil
-	if got, _ := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://192.0.2.1:8084/api/v1"}); got != "" {
+	if got, _ := usableDaemonSocket("", ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://192.0.2.1:8084/api/v1"}); got != "" {
 		t.Errorf("another host's address used this host's socket %q", got)
 	}
 	// A wildcard listener: an address of this host on its port is not
 	// stale; another port is. Another host's address is never this host's
 	// daemon, on the wildcard's port too.
 	writeFile(t, cfg, daemonYAML("", "0.0.0.0:8084", "   socket: "+sock+"\n"))
-	if got, note := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.2:8084/api/v1"}); got != sock || note != "" {
+	if got, note := usableDaemonSocket("", ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.2:8084/api/v1"}); got != sock || note != "" {
 		t.Errorf("wildcard listener: %q, note %q", got, note)
 	}
-	if got, note := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.2:8075/api/v1"}); got != sock || !strings.Contains(note, "is not one") {
+	if got, note := usableDaemonSocket("", ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://127.0.0.2:8075/api/v1"}); got != sock || !strings.Contains(note, "is not one") {
 		t.Errorf("wildcard listener, another port: %q, note %q", got, note)
 	}
-	if got, _ := usableDaemonSocket(ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://192.0.2.1:8084/api/v1"}); got != "" {
+	if got, _ := usableDaemonSocket("", ApiDetails{Name: "imr", Role: "imr", ConfigFile: cfg, BaseURL: "https://192.0.2.1:8084/api/v1"}); got != "" {
 		t.Errorf("wildcard listener: another host's address used this host's socket %q", got)
 	}
 }

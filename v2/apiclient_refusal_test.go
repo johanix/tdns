@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-const adminOnly = "/api/v1/command stop needs admin, which is available only on the daemon's local admin socket"
+const adminOnly = "stop needs admin, which is available only on the daemon's local admin socket"
 
 // A refusal by the access check has a plain-text body. The client must hand
 // back the daemon's words as an error, not a body the caller then fails to
@@ -84,6 +84,22 @@ func TestStopDaemonReportsARefusal(t *testing.T) {
 	noSocket := NewClientWithOptions("local", "unix://"+filepath.Join(shortTempDir(t), "absent.sock"), ClientOptions{})
 	if err := noSocket.StopDaemon(); err != nil {
 		t.Errorf("StopDaemon with no socket file: %v (want nil: stop is a no-op)", err)
+	}
+}
+
+// The stop refusal is printed at most 72 columns wide, broken at spaces,
+// with nothing lost.
+func TestStopRefusalIsWrappedAt72(t *testing.T) {
+	text := "Stop failed: " + plainHTTPError(http.StatusForbidden, []byte(adminOnly+"\n")).Error()
+	got := wrap72(text)
+	want := "Stop failed: HTTP 403 from the daemon: stop needs admin, which is\n" +
+		"available only on the daemon's local admin socket"
+	if got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+	long := strings.Repeat("x", 80)
+	if got := wrap72("a " + long + " b"); got != "a\n"+long+"\nb" {
+		t.Errorf("a word over 72 columns: %q", got)
 	}
 }
 

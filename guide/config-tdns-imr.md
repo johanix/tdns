@@ -30,9 +30,12 @@ log:
    level:  info
 ```
 
-`tdns-cli config mwe --role imr` writes such a config, with an API
-listener and its certificate, and adds the resolver's entry to the CLI
-config; see
+`tdns-cli config mwe --role imr --command /usr/local/bin/tdns-imr` writes
+such a config, with an API listener and its certificate, and adds the
+resolver's entry to the CLI config. Its `service:` block holds only
+`binary:`, the program that runs the config (tdns-imr needs no
+`service.name`): `tdns-cli config add` makes it the entry's `command:`,
+and the resolver warns at start when it is not the program running. See
 [Generating a minimal working example](app-tdns-cli.md#generating-a-minimal-working-example).
 
 Everything else defaults. Two caveats:

@@ -210,6 +210,29 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 		return nil, fmt.Errorf("entry %q is for %s, which %s does not drive\n(it drives %s); nothing was written",
 			e.Name, role, ToolName, toolRoleList())
 	}
+	if e.Remote {
+		// A remote entry changes only in the CLI config here: its name.
+		// Its address and pins come from config remote create on its
+		// daemon's host; none of these is for it (Johan, 2026-12-17).
+		if flags := remoteUpdateFlags(o); flags != "" {
+			return nil, errors.New(textAfter("Error: ", fmt.Sprintf(
+				"entry %q is remote: config update takes only --rename for it, not %s. Nothing was written.",
+				e.Name, flags)))
+		}
+	}
+	// An entry incomplete for what config update does not give it (a
+	// local entry's command:, a remote entry's parts) is refused before
+	// the daemon is asked or anything is written, with the fix every
+	// command gives it: a broken entry is never written (Johan,
+	// 2026-12-17). --daemon-config gives an entry without config-file:
+	// one; without that, it is refused below.
+	probe := e
+	if !probe.Remote && probe.ConfigFile == "" {
+		probe.ConfigFile = o.DaemonConfig
+	}
+	if err := entryIncomplete(probe); err != nil && (probe.Remote || probe.ConfigFile != "") {
+		return nil, fmt.Errorf("%v\nNothing was written.", incompleteRefusal(o.CliConfig, probe, err))
+	}
 	up := e
 	if o.Rename != "" {
 		if err := checkRename(o, existing, e); err != nil {
@@ -219,6 +242,12 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	}
 	res := &UpdateResult{Was: e.Name, File: target}
 	if !o.Cert && !o.Repin {
+		if !e.Remote && e.ConfigFile == "" {
+			// --rename alone writes the entry as it is: with no
+			// config-file:, still incomplete. --daemon-config is for
+			// --cert and --repin, which write one.
+			return nil, noConfigFileRefusal(o.CliConfig, e)
+		}
 		res.Entry = up
 		return res, writeUpdate(o, target, find, e, up, res, nil, "")
 	}
@@ -227,11 +256,7 @@ func UpdateEntry(o UpdateOptions) (*UpdateResult, error) {
 	daemonCfg := e.ConfigFile
 	switch {
 	case daemonCfg == "" && o.DaemonConfig == "":
-		if err := noConfigFile(e); !errors.Is(err, errIncomplete) {
-			return nil, fmt.Errorf("entry %q: %w", e.Name, err)
-		}
-		return nil, fmt.Errorf("entry %q is incomplete: it has no config-file:;\nnothing was written. %s\n%s",
-			e.Name, incompleteHow, commandLines(incompleteFix(o.CliConfig), 3))
+		return nil, noConfigFileRefusal(o.CliConfig, e)
 	case o.Repin && !https:
 		return nil, fmt.Errorf("entry %q has no https address, so no pins to take.\nThis gives it the daemon's address and your certificate:\n%s",
 			e.Name, commandLines(retryUpdate(UpdateOptions{CliConfig: o.CliConfig, Entry: o.Entry, Cert: true, Rename: o.Rename,
@@ -374,6 +399,22 @@ func writeUpdate(o UpdateOptions, target string, find func() ([]ApiDetails, int,
 	return nil
 }
 
+// remoteUpdateFlags names the flags of o that are not for a remote entry
+// ("--cert", "--repin or --daemon-config"), or "" when it has none.
+func remoteUpdateFlags(o UpdateOptions) string {
+	var given []string
+	if o.Cert {
+		given = append(given, "--cert")
+	}
+	if o.Repin {
+		given = append(given, "--repin")
+	}
+	if o.DaemonConfig != "" {
+		given = append(given, "--daemon-config")
+	}
+	return orList(given)
+}
+
 // checkRename refuses o.Rename for entry e of existing when it is no usable
 // name, is taken, or would make the entry another role's entry.
 func checkRename(o UpdateOptions, existing []ApiDetails, e ApiDetails) error {
@@ -475,14 +516,24 @@ func updateUsage(cfg string, entries []ApiDetails, lead string) error {
 // entryFix says what state entry e of the CLI config cfg is in, and the
 // config update command for it: --rename for an old name, --repin for an
 // entry with pins, else --cert. An entry of a role the tool does not drive
-// has none. Nor has one with no config-file:: that is the error
-// (noConfigFile).
+// has none. Nor has a remote entry: config update takes no --cert or
+// --repin for one. Nor has an incomplete one: that is the error
+// (noConfigFile, entryIncomplete).
 func entryFix(cfg string, e ApiDetails) (state, fix string, err error) {
 	if role := entryRole(e); notDriven(role) {
 		return ToolName + " does not drive " + role, "", nil
 	}
+	if e.Remote {
+		if err := entryIncomplete(e); err != nil {
+			return "incomplete", "", err
+		}
+		return "remote", "", nil
+	}
 	if e.ConfigFile == "" {
 		return "incomplete", "", noConfigFile(e)
+	}
+	if err := entryIncomplete(e); err != nil {
+		return "incomplete", "", err
 	}
 	cmd := cliFor(cfg) + " config update " + shellQuote(e.Name)
 	rename := ""
@@ -634,4 +685,15 @@ func pinCheck(e ApiDetails, cc CliClientConf) (string, error) {
 		return "TCP check: the daemon's certificate has these pins; it does not\nknow your client certificate (config update " + e.Name + " --cert enrols it)", nil
 	}
 	return "", err
+}
+
+// noConfigFileRefusal is config update's refusal of e, a local entry of
+// the CLI config cfg with no config-file:, which nothing it was asked
+// for gives one.
+func noConfigFileRefusal(cfg string, e ApiDetails) error {
+	if err := noConfigFile(e); !errors.Is(err, errIncomplete) {
+		return fmt.Errorf("entry %q: %w", e.Name, err)
+	}
+	return fmt.Errorf("entry %q is incomplete: it has no config-file:;\nnothing was written. %s\n%s",
+		e.Name, incompleteHow, commandLines(incompleteFix(cfg), 3))
 }

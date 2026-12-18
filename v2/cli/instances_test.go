@@ -476,10 +476,10 @@ func TestPrintedCommandsQuoteTheTool(t *testing.T) {
 	t.Cleanup(func() { ToolName = saved })
 	ToolName = "/opt/my tools/tdns-cli"
 	const q = "'/opt/my tools/tdns-cli'"
-	if got, want := mweGeneratedBy("auth", ""), q+" config mwe --role auth"; got != want {
+	if got, want := mweGeneratedBy("auth", "/opt/my tools/tdns-auth"), q+" config mwe --role auth --command '/opt/my tools/tdns-auth'"; got != want {
 		t.Errorf("mweGeneratedBy = %q, want %q", got, want)
 	}
-	if got := newMweTemplate("auth", "", "/etc/tdns/tdns-auth.yaml", MwePorts{}).check; !strings.HasPrefix(got, q+" auth config check") {
+	if got := newMweTemplate("auth", "/etc/tdns/tdns-auth.yaml", "/usr/local/libexec/tdns-auth", MwePorts{}).check; !strings.HasPrefix(got, q+" auth config check") {
 		t.Errorf("the MWE's check command %q does not start with %s", got, q)
 	}
 }
