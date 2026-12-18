@@ -371,3 +371,55 @@ func TestConfigCheckNameSocketShowsNoCertificate(t *testing.T) {
 		t.Errorf("failed %v, err %v:\n%s", failed, err, out)
 	}
 }
+
+// CodeRabbit on #1361: an entry that names its daemon's socket in its
+// baseurl (unix://), with nothing there (a stopped daemon leaves no
+// socket): the fix is to start it, as for an entry with no baseurl.
+func TestConfigCheckNameStoppedUnixURL(t *testing.T) {
+	withCleanRoleRegistry(t)
+	cfg := withCliConfig(t, "")
+	sock := shortSocket(t)
+	daemonCfg := filepath.Join(t.TempDir(), "tdns-auth.yaml")
+	writeFile(t, daemonCfg, daemonYAML("TDNS-AUTH", "127.0.0.1:8989", "   socket: "+sock+"\n"))
+	entries := []ApiDetails{{Name: "auth", Role: "auth", BaseURL: "unix://" + sock, ConfigFile: daemonCfg}}
+	var sb strings.Builder
+	failed, err := CheckCliEntry(&sb, toolTree(), cfg, entries, "auth", testClientPair(t), 5*time.Second)
+	out := sb.String()
+	if err != nil || !failed || !strings.Contains(out, "is the daemon\nrunning?") ||
+		!strings.Contains(out, "\nTo start it, on the daemon's host:\n   "+ToolName+" auth daemon start\n") {
+		t.Errorf("failed %v, err %v:\n%s", failed, err, out)
+	}
+}
+
+// CodeRabbit on #1361: an entry refused at an address its daemon config
+// no longer lists: the daemon may well run, on the address its config
+// lists, so the fix is the entry's (--repin, as ping says), not a start.
+func TestConfigCheckNameStaleAddressRefused(t *testing.T) {
+	withCleanRoleRegistry(t)
+	cfg := withCliConfig(t, "")
+	daemonCfg := filepath.Join(t.TempDir(), "tdns-auth.yaml")
+	writeFile(t, daemonCfg, daemonYAML("TDNS-AUTH", "127.0.0.1:8989", "   socket: "+shortSocket(t)+"\n"))
+	entries := []ApiDetails{{Name: "auth", Role: "auth", BaseURL: "https://127.0.0.1:1/api/v1", Pins: []string{pinOf("auth")}, ConfigFile: daemonCfg}}
+	var sb strings.Builder
+	failed, err := CheckCliEntry(&sb, toolTree(), cfg, entries, "auth", testClientPair(t), 5*time.Second)
+	out := sb.String()
+	if err != nil || !failed || !strings.Contains(out, "127.0.0.1:1") || !strings.Contains(out, "127.0.0.1:8989") ||
+		!strings.Contains(out, "config update auth --repin") || strings.Contains(out, "daemon start") {
+		t.Errorf("failed %v, err %v:\n%s", failed, err, out)
+	}
+}
+
+// CodeRabbit on #1361: a warning that carries the command that fixes it
+// (a stale address, client construction's) keeps the command as
+// commandLines laid it out: not flattened and rewrapped as prose.
+func TestEntryDetailsWarningKeepsItsCommand(t *testing.T) {
+	fix := commandLines(ToolName+" --config '/tmp/lab  config.yaml' config update auth --repin", 3)
+	warn := strings.Join(wrapText("auth: its address 127.0.0.1:1 is not one /etc/tdns/tdns-auth.yaml lists (127.0.0.1:8989), so the local admin socket is used. This fixes the entry:", 63), "\n") + "\n" + fix
+	var sb strings.Builder
+	printEntryDetails(&sb, entryVerdict{Name: "auth", Verdict: verdictOK, Asked: true, Why: "(local socket)", Warning: warn}, nil)
+	out := sb.String()
+	if !strings.Contains(out, "\nWarning: auth: its address") || !strings.Contains(out, "\n"+fix+"\n") {
+		t.Errorf("want the fix as laid out:\n%s\ngot:\n%s", fix, out)
+	}
+	within72(t, "config check --name", out)
+}
