@@ -130,6 +130,10 @@ func init() { liveConfig.Store(&RuntimeConfig{}) }
 // ConfLive returns the current runtime-config snapshot. Never nil, lock-free.
 func ConfLive() *RuntimeConfig { return liveConfig.Load() }
 
+// SetConfLive publishes rc as the live runtime config, the way a reload
+// does: for harnesses outside this package.
+func SetConfLive(rc *RuntimeConfig) { liveConfig.Store(rc) }
+
 // buildRuntimeConfig snapshots the just-parsed config into a fresh immutable
 // RuntimeConfig. Copies the maps (small) so the snapshot does not alias the
 // parse-scratch conf fields. MUST be called single-threaded — the caller holds

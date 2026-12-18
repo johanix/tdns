@@ -35,7 +35,7 @@ func keystoreHasTable(t *testing.T, db *sql.DB, table string) bool {
 // it returns, so it does not keep the database alive.
 func memdbHasTable(t *testing.T, path, table string) bool {
 	t.Helper()
-	db, err := sql.Open("sqlite3", keystoreDSN(path)+"&vfs=memdb")
+	db, err := sql.Open("sqlite3", KeystoreDSN(path)+"&vfs=memdb")
 	if err != nil {
 		t.Fatal(err)
 	}

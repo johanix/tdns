@@ -262,7 +262,7 @@ func initialLoadZone(ctx context.Context, zd *ZoneData, zone string, zr ZoneRefr
 	// Note: the OnFirstLoad callbacks and SetupZoneSync are NOT run here.
 	// Those callbacks (registration for periodic re-signing, from ParseZones) are
 	// drained by completeFirstZonePolicyAndLoad AFTER InstallInitialSnapshot
-	// and syncZoneDnssecPolicyFromConfig so the served-SOA-RRSIG backfill GATE
+	// and SyncZoneDnssecPolicyFromConfig so the served-SOA-RRSIG backfill GATE
 	// and first-sign see a Ready zone with the correct binding (#286 deferral
 	// preserved; order moved post-Ready for PR-2).
 
@@ -342,7 +342,7 @@ func initialLoadZone(ctx context.Context, zd *ZoneData, zone string, zr ZoneRefr
 }
 
 // drainAndRunOnFirstLoad clears zd.OnFirstLoad and runs the callbacks. Called
-// AFTER InstallInitialSnapshot + syncZoneDnssecPolicyFromConfig on first-bind
+// AFTER InstallInitialSnapshot + SyncZoneDnssecPolicyFromConfig on first-bind
 // paths so the callbacks registered by ParseZones see a Ready zone with the
 // correct policy binding. Preserves the #286 one-shot deferral: callbacks
 // still run once, just post-Ready rather than mid-load.
@@ -402,7 +402,7 @@ func firstLoadPolicyName(zd *ZoneData, zr ZoneRefresher) string {
 }
 
 func finishFirstLoadPolicy(ctx context.Context, zd *ZoneData, conf *Config, configPolicyName string) error {
-	if err := syncZoneDnssecPolicyFromConfig(ctx, zd, conf.Internal.KeyDB, conf, configPolicyName); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(ctx, zd, conf.Internal.KeyDB, conf, configPolicyName); err != nil {
 		lgEngine.Warn("DNSSEC policy sync after first load failed", "zone", zd.ZoneName, "err", err)
 		return err
 	}
@@ -494,7 +494,7 @@ func completeFirstZonePolicyAndLoad(ctx context.Context, zd *ZoneData, conf *Con
 	// Bind the policy BEFORE replay signs anything. On failure OnFirstLoad is
 	// retained for a later retry, exactly as finishFirstLoadPolicy does -- and
 	// the deltas are left unreplayed rather than replayed with a nil policy.
-	if err := syncZoneDnssecPolicyFromConfig(ctx, zd, conf.Internal.KeyDB, conf, configPolicyName); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(ctx, zd, conf.Internal.KeyDB, conf, configPolicyName); err != nil {
 		lgEngine.Warn("DNSSEC policy sync after first load failed", "zone", zd.ZoneName, "err", err)
 		return err
 	}
@@ -836,7 +836,7 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 						// from the first attempt — must not overwrite with zeros.
 						if zd.ZoneType == 0 {
 							// Effective policy name is resolved later by
-							// syncZoneDnssecPolicyFromConfig (post-Ready). Do NOT
+							// SyncZoneDnssecPolicyFromConfig (post-Ready). Do NOT
 							// bind intent here — on restart that pre-bind hides
 							// applied≠intent (blocking ①). Quarantine for an
 							// unresolvable intent happens inside the sync helper.
@@ -876,7 +876,7 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 								zd.DelegationPolicy = zr.DelegationPolicy
 							}
 							// Record the config-base policy name only (no struct bind).
-							// syncZoneDnssecPolicyFromConfig binds post-Ready; this
+							// SyncZoneDnssecPolicyFromConfig binds post-Ready; this
 							// name survives a failed first load so ticker retry can
 							// still resolve intent.
 							zd.DnssecPolicyName = zr.DnssecPolicy
@@ -1056,7 +1056,7 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 							zd.ZoneType = zr.ZoneType
 						}
 						// Lookup MultiSigner from config. DNSSEC policy sync runs
-						// AFTER unlock via syncZoneDnssecPolicyFromConfig (applied
+						// AFTER unlock via SyncZoneDnssecPolicyFromConfig (applied
 						// vs intent; replaces applyReloadedPolicyLocked).
 						if zr.MultiSigner != "" {
 							if msc, exists := ConfLive().MultiSigner[zr.MultiSigner]; exists {
@@ -1073,8 +1073,8 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 						// resolve→backfill→classify→apply. First-load OnFirstLoad
 						// completion retries on the ticker (hasPendingOnFirstLoad),
 						// not here.
-						if zr.ConfigUpdate && (zr.DnssecPolicy != "" || zd.signsHere()) {
-							if err := syncZoneDnssecPolicyFromConfig(ctx, zd, conf.Internal.KeyDB, conf, zr.DnssecPolicy); err != nil {
+						if zr.ConfigUpdate && (zr.DnssecPolicy != "" || zd.SignsHere()) {
+							if err := SyncZoneDnssecPolicyFromConfig(ctx, zd, conf.Internal.KeyDB, conf, zr.DnssecPolicy); err != nil {
 								lgEngine.Warn("DNSSEC policy sync on reload failed", "zone", zone, "err", err)
 								if zr.Response != nil {
 									resp.Error = true

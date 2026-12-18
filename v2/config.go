@@ -1047,10 +1047,15 @@ func (conf *Config) KaspPropagationDelay() time.Duration {
 	return d
 }
 
-// kaspStandbyCount is the global standby count for a role (sep true for the
+const (
+	defaultStandbyZskCount = 1
+	defaultStandbyKskCount = 0
+)
+
+// KaspStandbyCount is the global standby count for a role (sep true for the
 // KSK): kasp's standby-zsk-count or standby-ksk-count when positive, else
 // the default of one ZSK and no KSK.
-func (conf *Config) kaspStandbyCount(sep bool) int {
+func (conf *Config) KaspStandbyCount(sep bool) int {
 	var kasp KaspConf
 	if conf != nil {
 		kasp = conf.Dnssec.Kasp
@@ -1073,12 +1078,12 @@ func (conf *Config) kaspStandbyCount(sep bool) int {
 // it for the zones tdns runs; a key lifecycle owner reads it for the zones
 // it runs, in place of the global.
 func (conf *Config) StandbyKeyCount(pol *DnssecPolicy, sep bool) int {
-	return standbyKeyCount(pol, sep, conf.kaspStandbyCount(sep))
+	return StandbyKeyCountOf(pol, sep, conf.KaspStandbyCount(sep))
 }
 
-// standbyKeyCount is StandbyKeyCount for a caller that resolved the global
-// count once, such as the worker's walk over every zone.
-func standbyKeyCount(pol *DnssecPolicy, sep bool, global int) int {
+// StandbyKeyCountOf is Config.StandbyKeyCount for a caller that resolved the
+// global count once, such as the worker's walk over every zone.
+func StandbyKeyCountOf(pol *DnssecPolicy, sep bool, global int) int {
 	if n, ok := pol.StandbyCount(sep); ok {
 		return n
 	}

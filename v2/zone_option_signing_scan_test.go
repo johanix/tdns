@@ -7,7 +7,6 @@ package tdns
 import (
 	"bufio"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -22,8 +21,8 @@ import (
 // without a signature, a transport signal goes out unsigned, a signing pass
 // returns without signing.
 //
-// signsHere reads both from one map (TestSignsHereReadsBothSigningOptionsFromOneMap
-// holds it to that), so the way to ask is signsHere, or signsFrom on a map the
+// SignsHere reads both from one map (TestSignsHereReadsBothSigningOptionsFromOneMap
+// holds it to that), so the way to ask is SignsHere, or signsFrom on a map the
 // caller reads other options from too. This test keeps the two-looks form from
 // coming back: no line of the daemon's code asks for both options with a
 // Option call each. It reads the source because the window is a few
@@ -32,10 +31,7 @@ import (
 func TestNoCodeAsksForTheTwoSigningOptionsWithOneLookEach(t *testing.T) {
 	twoLooks := regexp.MustCompile(
 		`Option\(OptOnlineSigning\).*Option\(OptInlineSigning\)|Option\(OptInlineSigning\).*Option\(OptOnlineSigning\)`)
-	files, err := filepath.Glob("*.go")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no source files to read: %v", err)
-	}
+	files := sourceFiles(t)
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
@@ -52,7 +48,7 @@ func TestNoCodeAsksForTheTwoSigningOptionsWithOneLookEach(t *testing.T) {
 				continue
 			}
 			if twoLooks.MatchString(text) {
-				t.Errorf("%s:%d asks for online-signing and inline-signing in two looks at the zone's options; use zd.signsHere() (or signsFrom on the map already read): %s",
+				t.Errorf("%s:%d asks for online-signing and inline-signing in two looks at the zone's options; use zd.SignsHere() (or signsFrom on the map already read): %s",
 					name, line, strings.TrimSpace(text))
 			}
 		}

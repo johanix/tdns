@@ -127,7 +127,7 @@ func (zd *ZoneData) CreateTransportSignalRRs(conf *Config) error {
 	// a nil dak can reach PublishDnskeyRRs, which locks zd.mu, so signing under
 	// the lock with an unresolved dak self-deadlocks during key bootstrap.
 	var dak *DnssecKeys
-	if zd.signsHere() {
+	if zd.SignsHere() {
 		var err error
 		if dak, err = zd.EnsureActiveDnssecKeys(zd.KeyDB, false); err != nil {
 			return err

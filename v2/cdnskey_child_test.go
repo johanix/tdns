@@ -137,7 +137,9 @@ func TestEveryCdsWriterPublishesTheMatchingCdnskey(t *testing.T) {
 		waitForDSSignals(t, r.zd, kskB)
 	})
 
-	t.Run("the multi-DS rollover target, and its cleanup", func(t *testing.T) {
+	// Its cleanup is the key lifecycle's: keylifecycle's
+	// TestRolloverCleanupWithdrawsItsCDSAndClearsTheClaim.
+	t.Run("the multi-DS rollover target", func(t *testing.T) {
 		r := newDSEngineRig(t, 0, false)
 		r.zd.DnssecPolicy = &DnssecPolicy{Rollover: RolloverPolicy{Method: RolloverMethodMultiDS}}
 		seedKeyWithIndex(t, r.kdb, "example.", DnskeyStateActive, pubA, 3)
@@ -150,12 +152,6 @@ func TestEveryCdsWriterPublishesTheMatchingCdnskey(t *testing.T) {
 		// The target includes the key whose DS goes to the parent before its
 		// DNSKEY is published: its CDNSKEY comes from the keystore row.
 		assertDSSignals(t, r.zd, testKSK("example.", pubA), testKSK("example.", pubB))
-
-		cleanupCdsAfterConfirm(ctx, r.zd, r.kdb)
-		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("the cleanup left CDS keyids %v", tupleKeyids(got))
-		}
-		assertNoCdnskey(t, r.zd)
 	})
 
 	t.Run("an owned zone, and its restore after a transfer", func(t *testing.T) {
@@ -216,7 +212,7 @@ func TestWithdrawingTheCdsWithdrawsTheCdnskey(t *testing.T) {
 			t.Fatalf("UnpublishCDSAndWait: %v", err)
 		}
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("CDS keyids %v left", tupleKeyids(got))
+			t.Errorf("CDS keyids %v left", TupleKeyids(got))
 		}
 		assertNoCdnskey(t, r.zd)
 	})
@@ -230,7 +226,7 @@ func TestWithdrawingTheCdsWithdrawsTheCdnskey(t *testing.T) {
 		}
 		r.kdb.followKeysWithCDS(ctx, r.zd)
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("CDS keyids %v left", tupleKeyids(got))
+			t.Errorf("CDS keyids %v left", TupleKeyids(got))
 		}
 		assertNoCdnskey(t, r.zd)
 	})
@@ -372,8 +368,8 @@ func TestACdsNamingAKeyWithNoRowIsPublishedAlone(t *testing.T) {
 
 	r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
-	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubA, pubB)); !cdsTupleSetsEqual(got, want) {
-		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(got), tupleKeyids(want))
+	if got, want := servedCDS(t, r.zd), cdsTuplesOf(cdsFor("example.", pubA, pubB)); !CdsTupleSetsEqual(got, want) {
+		t.Errorf("served CDS keyids %v, want %v", TupleKeyids(got), TupleKeyids(want))
 	}
 	assertNoCdnskey(t, r.zd)
 	missing := testKSK("example.", pubB).KeyTag()

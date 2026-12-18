@@ -78,7 +78,7 @@ func cdsOfKeys(zone string, keys ...*dns.DNSKEY) []dns.RR {
 	for _, k := range keys {
 		ds = append(ds, k.ToDS(dns.SHA256))
 	}
-	return cdsFromDS(zone, ds)
+	return CdsFromDS(zone, ds)
 }
 
 func keyTags(keys ...*dns.DNSKEY) []uint16 {
@@ -94,10 +94,10 @@ func waitForCDS(t *testing.T, zd *ZoneData, keys ...*dns.DNSKEY) {
 	t.Helper()
 	want := cdsTuplesOf(cdsOfKeys(zd.ZoneName, keys...))
 	deadline := time.Now().Add(2 * time.Second)
-	for !cdsTupleSetsEqual(servedCDS(t, zd), want) {
+	for !CdsTupleSetsEqual(servedCDS(t, zd), want) {
 		if time.Now().After(deadline) {
 			t.Fatalf("served CDS keyids %v after two seconds, want %v",
-				tupleKeyids(servedCDS(t, zd)), keyTags(keys...))
+				TupleKeyids(servedCDS(t, zd)), keyTags(keys...))
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -106,8 +106,8 @@ func waitForCDS(t *testing.T, zd *ZoneData, keys ...*dns.DNSKEY) {
 func assertServedCDS(t *testing.T, zd *ZoneData, keys ...*dns.DNSKEY) {
 	t.Helper()
 	want := cdsTuplesOf(cdsOfKeys(zd.ZoneName, keys...))
-	if got := servedCDS(t, zd); !cdsTupleSetsEqual(got, want) {
-		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(got), keyTags(keys...))
+	if got := servedCDS(t, zd); !CdsTupleSetsEqual(got, want) {
+		t.Errorf("served CDS keyids %v, want %v", TupleKeyids(got), keyTags(keys...))
 	}
 }
 
@@ -193,7 +193,7 @@ func TestZonesTheEngineDoesNotPublishACdsFor(t *testing.T) {
 		r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("a zone this server does not sign got a CDS: keyids %v", tupleKeyids(got))
+			t.Errorf("a zone this server does not sign got a CDS: keyids %v", TupleKeyids(got))
 		}
 	})
 	t.Run("multi-DS", func(t *testing.T) {
@@ -203,7 +203,7 @@ func TestZonesTheEngineDoesNotPublishACdsFor(t *testing.T) {
 		r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("a multi-DS zone got a CDS from the follow path: keyids %v", tupleKeyids(got))
+			t.Errorf("a multi-DS zone got a CDS from the follow path: keyids %v", TupleKeyids(got))
 		}
 	})
 }
@@ -218,7 +218,7 @@ func TestCdsFalseOnlyStopsTheFirstPublish(t *testing.T) {
 		r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("cds: false, and the zone got a CDS: keyids %v", tupleKeyids(got))
+			t.Errorf("cds: false, and the zone got a CDS: keyids %v", TupleKeyids(got))
 		}
 	})
 	t.Run("a served CDS still follows a manual roll", func(t *testing.T) {
@@ -262,11 +262,9 @@ func TestTheBackstopCatchesAnUnreportedKeyChange(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	assertServedCDS(t, r.zd, r.kskA) // nothing reported it
 
-	// Through the key state worker's tick, not the backstop alone: the tick
-	// is what runs it.
-	conf := &Config{}
-	conf.Internal.KeyDB = r.kdb
-	checkAndTransitionKeys(context.Background(), conf, r.kdb, time.Hour, 0, 0)
+	// The key state worker's tick runs the backstop last
+	// (keylifecycle.checkAndTransitionKeys).
+	MarkZonesForDSEngine(context.Background(), r.kdb)
 
 	waitForCDS(t, r.zd, r.kskA, kskB)
 }
@@ -366,7 +364,7 @@ func TestAWithdrawalTellsTheParentNothing(t *testing.T) {
 	r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Errorf("the CDS was not withdrawn: keyids %v", tupleKeyids(got))
+		t.Errorf("the CDS was not withdrawn: keyids %v", TupleKeyids(got))
 	}
 	if n := queuedSyncs(t, r.zd); n != 0 {
 		t.Errorf("%d explicit syncs queued for a withdrawal, want none", n)

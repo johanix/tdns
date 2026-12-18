@@ -523,22 +523,22 @@ var errorTypeReportOrder = []ErrorType{
 	ConfigWarning,
 }
 
-// rolloverGatingErrors are categories that the auto-rollover CLI
+// RolloverGatingErrors are categories that the auto-rollover CLI
 // surfaces in its status header. RolloverPolicyWarning is included so
 // operators see headroom warnings, but the engine keeps rolling for
-// warnings (see autoRolloverImpactingErrors).
-var rolloverGatingErrors = []ErrorType{
+// warnings (see AutoRolloverImpactingErrors).
+var RolloverGatingErrors = []ErrorType{
 	RolloverPolicyViolation,
 	RolloverParentBlocker,
 	RolloverPolicyWarning,
 }
 
-// autoRolloverImpactingErrors are categories that gate the automated
+// AutoRolloverImpactingErrors are categories that gate the automated
 // rollover engine itself: when present, RolloverAutomatedTick and
 // related per-zone state-machine entry points refuse to advance.
 // Excludes RolloverPolicyWarning — that's visibility-only and the
 // engine keeps rolling.
-var autoRolloverImpactingErrors = []ErrorType{
+var AutoRolloverImpactingErrors = []ErrorType{
 	RolloverPolicyViolation,
 	RolloverParentBlocker,
 }
@@ -779,7 +779,7 @@ func (zd *ZoneData) hasServiceImpactingErrorLocked() bool {
 func (zd *ZoneData) HasAutoRolloverImpactingError() bool {
 	zd.mu.Lock()
 	defer zd.mu.Unlock()
-	for _, t := range autoRolloverImpactingErrors {
+	for _, t := range AutoRolloverImpactingErrors {
 		if _, ok := zd.Errors[t]; ok {
 			return true
 		}

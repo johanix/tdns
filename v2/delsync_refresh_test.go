@@ -483,7 +483,7 @@ func TestDelegationAnalysisNoOpinionIsComplete(t *testing.T) {
 		{"a rollover owns the DS (its query would fail)", false, func(t *testing.T) *ZoneData {
 			zd := childZone(t, ddcngServedZone(), OptParentSync)
 			zd.KeyDB = gateTestKeyDB(t)
-			seedRolloverRow(t, zd.KeyDB, ddcngZoneName, 1)
+			lifecycleUnderTest(t).ownDS(ddcngZoneName)
 			fakeParent(t, zd, inStep, "deleg.example./DS")
 			return zd
 		}},

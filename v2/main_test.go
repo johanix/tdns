@@ -18,5 +18,8 @@ func TestMain(m *testing.M) {
 	DefaultPublishCadence = 0
 	// No default admin socket: a test that wants one sets apiserver.socket.
 	DefaultApiSocketDir = ""
+	// The key lifecycle is package keylifecycle's; this package's tests
+	// see a double of it (key_lifecycle_double_test.go).
+	RegisterKeyLifecycle(&lifecycleDouble{})
 	os.Exit(m.Run())
 }

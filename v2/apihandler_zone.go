@@ -211,14 +211,14 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			}
 
 		case "change-policy":
-			resp.Msg, err = changeZonePolicy(r.Context(), zd, kdb, zp.Policy)
+			resp.Msg, err = ChangeZonePolicy(r.Context(), zd, kdb, zp.Policy)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
 			}
 
 		case "policy-reset":
-			resp.Msg, err = resetZonePolicy(r.Context(), zd, kdb, zp.Force)
+			resp.Msg, err = ResetZonePolicy(r.Context(), zd, kdb, zp.Force)
 			if err != nil {
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
@@ -709,14 +709,14 @@ func setZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName str
 	if pol.Error != "" {
 		return "", fmt.Errorf("policy-set: DNSSEC policy %q is broken: %s", policyName, pol.Error)
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return "", fmt.Errorf("policy-set: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 	// On an owned zone the algorithms, lifetimes, standby counts and the
 	// rollover method are the owner's (design Q1); a policy that keeps them
 	// and changes only the mechanism fields may still be set.
-	if zoneOwned(zd) && ownerPolicyFieldsDiffer(zd.DnssecPolicy, &pol) {
-		return "", ownedRefusal(zd, "policy-set")
+	if ZoneOwned(zd) && ownerPolicyFieldsDiffer(zd.DnssecPolicy, &pol) {
+		return "", OwnedRefusal(zd, "policy-set")
 	}
 
 	// Capture the current policy name + algorithms for the operator message
@@ -768,7 +768,7 @@ func setZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName str
 	return b.String(), nil
 }
 
-// changeZonePolicy binds a zone toward a new DNSSEC policy for a gradual,
+// ChangeZonePolicy binds a zone toward a new DNSSEC policy for a gradual,
 // relaxed-mode ZSK ALGORITHM rollover. Unlike set-policy (which refuses an
 // abrupt algorithm change: the reconcile backstop rejects the synchronous swap),
 // change-policy only sets the algorithm of FUTURE-generated keys: it writes the
@@ -791,9 +791,9 @@ func setZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName str
 //     does not block (firstDSPublicationWithoutParentDS).
 //   - KSK-only alg target / strict mode: deferred to the reconcile, which
 //     refuses (defensive backstop) — but we surface a clean error here too.
-func changeZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName string) (string, error) {
-	if zoneOwned(zd) {
-		return "", ownedRefusal(zd, "policy-change")
+func ChangeZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName string) (string, error) {
+	if ZoneOwned(zd) {
+		return "", OwnedRefusal(zd, "policy-change")
 	}
 	policyName = strings.TrimSpace(policyName)
 	if policyName == "" {
@@ -806,23 +806,22 @@ func changeZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName 
 	if pol.Error != "" {
 		return "", fmt.Errorf("change-policy: DNSSEC policy %q is broken: %s", policyName, pol.Error)
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return "", fmt.Errorf("change-policy: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 
-	// The gates below read the current binding and the rollover engines'
-	// state, and the bind changes what those engines act on. Hold the
-	// per-zone rollover lock -- the one the KSK and ZSK rollover ticks
-	// take -- from reading the binding to the end of the bind, so that
-	// neither a tick nor a second change-policy can move the zone out of
-	// the state a gate admitted it in before the bind lands.
-	rolloverLock := AcquireRolloverLock(zd.ZoneName)
-	rolloverLock.Lock()
-	rolloverLocked := true
+	// The gates below read the current binding and the key lifecycle's
+	// state, and the bind changes what the lifecycle acts on. Hold the
+	// lifecycle still for the zone from reading the binding to the end of
+	// the bind, so that neither a rollover tick nor a second change-policy
+	// can move the zone out of the state a gate admitted it in before the
+	// bind lands.
+	releaseLifecycle := currentKeyLifecycle().HoldZone(zd.ZoneName)
+	lifecycleHeld := true
 	unlockRollover := func() {
-		if rolloverLocked {
-			rolloverLocked = false
-			rolloverLock.Unlock()
+		if lifecycleHeld {
+			lifecycleHeld = false
+			releaseLifecycle()
 		}
 	}
 	defer unlockRollover()
@@ -858,71 +857,21 @@ func changeZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName 
 
 	// KSK-only algorithm change: bound here, carried by the auto-rollover
 	// engine (double-signature ordering, whatever rollover.method says).
-	// This command binds and gates; the engine's next tick spawns the roll.
-	// Gates, in order: an engine must exist; no KSK rollover of any kind
-	// may be in flight (K-3, both the DS dance and the drain); no ZSK
-	// algorithm roll may be draining (D-11, the shared check below); and
-	// the zone must not carry an engine-blocking error.
-	//
-	// The engine's first DS publication to a parent that holds no DS is
-	// not "in flight" in that sense (firstDSPublicationWithoutParentDS):
-	// it never ends on its own, and nothing at the parent depends on it,
-	// so it does not block. The roll it gives way to is recorded as
-	// insecure (kskAlgRollStartsInsecure).
-	var parentNoDS *RolloverZoneRow
-	if kskChanged {
-		if pol.Rollover.Method == RolloverMethodNone {
-			return "", fmt.Errorf("change-policy: policy %q has no auto-rollover engine (rollover.method: none); a KSK algorithm change for zone %s (%s→%s) is parent-coordinated and needs rollover.method multi-ds or double-signature",
-				policyName, zd.ZoneName, dns.AlgorithmToString[curKSKAlg], dns.AlgorithmToString[pol.KSKAlgorithm])
-		}
-		row, err := LoadRolloverZoneRow(kdb, zd.ZoneName)
-		if err != nil {
-			return "", fmt.Errorf("change-policy: reading rollover state for zone %s: %w", zd.ZoneName, err)
-		}
-		if block := kskRolloverPolicyChangeBlock(zd.ZoneName, row); block != "" {
-			return "", fmt.Errorf("change-policy: cannot change the KSK algorithm yet: %s", block)
-		}
-		if kskAlgRollStartsInsecure(row) {
-			parentNoDS = row
-		}
-		if st, err := kskAlgRollInFlight(kdb, zd.ZoneName, curKSKAlg); err != nil {
-			return "", fmt.Errorf("change-policy: checking in-flight KSK algorithm roll for zone %s: %w", zd.ZoneName, err)
-		} else if st.InFlight {
-			return "", fmt.Errorf("change-policy: a KSK algorithm rollover is already in progress for zone %s (%s→%s); let it finish and then change policy again, or cancel it before the parent has confirmed the DS with \"auto-rollover cancel -z %s --ksk --alg-roll\"",
-				zd.ZoneName, dns.AlgorithmToString[st.FromAlg()], dns.AlgorithmToString[st.ToAlg], zd.ZoneName)
-		}
-		if zd.HasAutoRolloverImpactingError() {
-			errs, _ := collectRolloverGatingErrorMessages(zd.ZoneName)
-			return "", fmt.Errorf("change-policy: the auto-rollover engine is blocked for zone %s and cannot carry a KSK algorithm change: %s",
-				zd.ZoneName, strings.Join(errs, "; "))
-		}
+	// This command binds and gates; the engine's next tick spawns the roll,
+	// so an engine must exist.
+	if kskChanged && pol.Rollover.Method == RolloverMethodNone {
+		return "", fmt.Errorf("change-policy: policy %q has no auto-rollover engine (rollover.method: none); a KSK algorithm change for zone %s (%s→%s) is parent-coordinated and needs rollover.method multi-ds or double-signature",
+			policyName, zd.ZoneName, dns.AlgorithmToString[curKSKAlg], dns.AlgorithmToString[pol.KSKAlgorithm])
 	}
 
-	// Re-entrancy: refuse if a ZSK alg roll is already in flight. "In flight" is
-	// measured against the zone's CURRENTLY-BOUND ZSK algorithm (curZSKAlg), NOT
-	// the incoming target: before any roll, every ZSK is on the bound algorithm,
-	// so there is nothing in flight and this first change-policy proceeds. A
-	// genuine mid-roll has ZSKs of an algorithm other than the bound policy's
-	// (standby/active/retired) — that is what we refuse a second change-policy
-	// on. This also catches the back-to-original sub-case: mid fastroll→mayo1
-	// (bound=mayo1) the still-draining old ED25519 ZSKs are ≠ the bound MAYO1, so
-	// a change-policy back to ED25519 is correctly refused while they drain.
-	if inflight, err := zskAlgRollInFlight(kdb, zd.ZoneName, curZSKAlg); err != nil {
-		return "", fmt.Errorf("change-policy: checking in-flight roll for zone %s: %w", zd.ZoneName, err)
-	} else if inflight.InFlight {
-		return "", fmt.Errorf("change-policy: a ZSK algorithm rollover is already in progress for zone %s (%s→%s); wait for it to complete, or cancel it with \"auto-rollover cancel -z %s --zsk\" before changing course",
-			zd.ZoneName, dns.AlgorithmToString[inflight.FromAlg], dns.AlgorithmToString[inflight.ToAlg], zd.ZoneName)
+	// The rest is the key lifecycle's to say: no rollover in flight that
+	// the change would cut across, one role at a time.
+	wait, lifecycleNote, err := currentKeyLifecycle().PolicyChangeWait(kdb, zd, cur, &pol, PolicyApplySourceCommand)
+	if err != nil {
+		return "", fmt.Errorf("change-policy: %w", err)
 	}
-
-	// One role at a time, the other way round (D-11): a ZSK algorithm change
-	// while a KSK algorithm rollover is draining is refused.
-	if zskChanged {
-		if st, err := kskAlgRollInFlight(kdb, zd.ZoneName, curKSKAlg); err != nil {
-			return "", fmt.Errorf("change-policy: checking in-flight KSK algorithm roll for zone %s: %w", zd.ZoneName, err)
-		} else if st.InFlight {
-			return "", fmt.Errorf("change-policy: a KSK algorithm rollover is in progress for zone %s (%s→%s); roll one role at a time -- wait for it to complete before changing the ZSK algorithm",
-				zd.ZoneName, dns.AlgorithmToString[st.FromAlg()], dns.AlgorithmToString[st.ToAlg])
-		}
+	if wait != "" {
+		return "", fmt.Errorf("change-policy: %s", wait)
 	}
 
 	// Strict mode: a ZSK alg change is not implemented (the reconcile refuses).
@@ -959,11 +908,7 @@ func changeZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, policyName 
 		fmt.Fprintf(&b, "KSK algorithm will roll %s → %s via DOUBLE-SIGNATURE: the rollover engine mints a %s KSK straight into active, double-signs the DNSKEY RRset with both keys, waits propagation-delay plus the served DNSKEY TTL, replaces the DS at the parent with the %s DS (RFC 6781 §4.1.4), and removes the %s KSK once the parent has confirmed the swap and the drain window (parent DS TTL included) has elapsed.\n",
 			dns.AlgorithmToString[curKSKAlg], dns.AlgorithmToString[pol.KSKAlgorithm],
 			dns.AlgorithmToString[pol.KSKAlgorithm], dns.AlgorithmToString[pol.KSKAlgorithm], dns.AlgorithmToString[curKSKAlg])
-		if parentNoDS != nil {
-			fmt.Fprintf(&b, "The parent held no DS for zone %s at the engine's last poll (%s), so the roll will not wait for the parent: the new KSK's DS is still requested, a poll that still shows no DS ends the parent step, and the %s KSK is removed after propagation-delay plus the DNSKEY/RRSIG TTL drain. Should the parent be seen holding a DS meanwhile, the roll continues as an ordinary one. Afterwards the first DS publication resumes for the %s KSK.\n",
-				zd.ZoneName, strings.TrimSpace(parentNoDS.LastDsObservedAt.String),
-				dns.AlgorithmToString[curKSKAlg], dns.AlgorithmToString[pol.KSKAlgorithm])
-		}
+		b.WriteString(lifecycleNote)
 		fmt.Fprintf(&b, "This command does NOT perform the roll; the engine starts it on its next tick. Watch it with \"auto-rollover status -z %s --ksk\".\n", zd.ZoneName)
 		if warn := kskAlgRollBindWarning(ctx, zd, &pol); warn != "" {
 			fmt.Fprintf(&b, "WARNING: %s\n", warn)
@@ -1021,7 +966,7 @@ func kskAlgRollBindWarning(ctx context.Context, zd *ZoneData, pol *DnssecPolicy)
 	return ""
 }
 
-// resetZonePolicy is the `zone dnssec policy-reset` escape hatch (test/lab). An
+// ResetZonePolicy is the `zone dnssec policy-reset` escape hatch (test/lab). An
 // abrupt policy switch that changes a zone's KSK/ZSK ALGORITHM has gradual,
 // safe paths — policy-change rolls a ZSK algorithm in relaxed completeness
 // mode and hands a KSK algorithm change to the auto-rollover engine — but
@@ -1053,9 +998,9 @@ func boundPolicyMode(zd *ZoneData) string {
 	return zd.DnssecPolicy.Mode
 }
 
-func resetZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, confirm bool) (string, error) {
-	if zoneOwned(zd) {
-		return "", ownedRefusal(zd, "policy-reset")
+func ResetZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, confirm bool) (string, error) {
+	if ZoneOwned(zd) {
+		return "", OwnedRefusal(zd, "policy-reset")
 	}
 	// Resolve the zone's CONFIG-base policy (its YAML dnssecpolicy) — what the
 	// zone falls back to once the override + applied records are cleared. Read
@@ -1087,7 +1032,7 @@ func resetZonePolicy(ctx context.Context, zd *ZoneData, kdb *KeyDB, confirm bool
 	if pol.Error != "" {
 		return "", fmt.Errorf("policy-reset: config dnssecpolicy %q for zone %s is broken: %s", configName, zd.ZoneName, pol.Error)
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return "", fmt.Errorf("policy-reset: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 

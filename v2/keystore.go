@@ -639,7 +639,7 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 					return
 				}
 				if needsRepublish {
-					if rerr := republishSigningKeysForZone(kdb, kp.Zone); rerr != nil {
+					if rerr := RepublishSigningKeysForZone(kdb, kp.Zone); rerr != nil {
 						lgSigner.Error("DnssecKeyMgmt: post-commit signing-keys republish failed",
 							"zone", kp.Zone, "err", rerr)
 					}
@@ -653,7 +653,7 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 				// pending. resp.BulkRepublishZones carried the information out,
 				// but only APIkeystore ever read it.
 				for _, z := range bulkRepublishZones {
-					if rerr := republishSigningKeysForZone(kdb, z); rerr != nil {
+					if rerr := RepublishSigningKeysForZone(kdb, z); rerr != nil {
 						lgSigner.Error("DnssecKeyMgmt: post-commit signing-keys republish failed after bulk import",
 							"zone", z, "err", rerr)
 					}
@@ -666,7 +666,7 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 		} else {
 			if txSuccess && needsRepublish {
 				// External tx (APIkeystore): caller must republish after Commit (R1).
-				lgSigner.Debug("DnssecKeyMgmt: external tx; APIkeystore must republishSigningKeysForZone post-commit",
+				lgSigner.Debug("DnssecKeyMgmt: external tx; APIkeystore must RepublishSigningKeysForZone post-commit",
 					"zone", kp.Zone)
 			}
 			// External tx: the caller finishes the strip after its commit and
@@ -867,9 +867,9 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 		if genState == "" {
 			genState = DnskeyStateActive // GenerateKeypair's default, named once for both writes
 		}
-		if zd, owned := zoneOwnedByName(kp.Zone); owned {
+		if zd, owned := ZoneOwnedByName(kp.Zone); owned {
 			if kp.Pub == nil || kp.Sign == nil || kp.DS == nil {
-				err := fmt.Errorf("%w; generate on it names pub, sign and ds", ownedRefusal(zd, "generate"))
+				err := fmt.Errorf("%w; generate on it names pub, sign and ds", OwnedRefusal(zd, "generate"))
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
 				return &resp, err
@@ -902,12 +902,12 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 		// through setKeyRowTx like every other, and any state is the owner's
 		// to name.
 		var stateFlags KeyRowFlags
-		zd, owned := zoneOwnedByName(kp.Keyname)
+		zd, owned := ZoneOwnedByName(kp.Keyname)
 		if owned && kp.Pub != nil && kp.Sign != nil && kp.DS != nil {
 			stateFlags = KeyRowFlags{Pub: *kp.Pub, Sign: *kp.Sign, DS: sql.NullBool{Bool: *kp.DS, Valid: true}}
 		} else {
 			if owned {
-				err := fmt.Errorf("%w; setstate on it names pub, sign and ds", ownedRefusal(zd, "setstate"))
+				err := fmt.Errorf("%w; setstate on it names pub, sign and ds", OwnedRefusal(zd, "setstate"))
 				resp.Error = true
 				resp.ErrorMsg = err.Error()
 				return &resp, err
@@ -923,7 +923,7 @@ SELECT zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr FROM
 				resp.ErrorMsg = fmt.Sprintf("invalid dnssec state %q", kp.State)
 				return &resp, fmt.Errorf("invalid dnssec state %q", kp.State)
 			}
-			stateFlags, _ = keyFlagsForState(kp.State)
+			stateFlags, _ = KeyFlagsForState(kp.State)
 		}
 		if _, err := setKeyRowTx(tx, kp.Keyname, kp.Keyid, kp.State, stateFlags, ""); err != nil {
 			if errors.Is(err, errKeyRowNotFound) {
@@ -1016,7 +1016,7 @@ SELECT zonename, state, keyid, flags, algorithm, privatekey, keyrr FROM DnssecKe
 		targetState := DnskeyStateRemoved
 
 		// On the existing tx (UpdateDnssecKeyState would Begin a second one).
-		removedFlags, _ := keyFlagsForState(targetState)
+		removedFlags, _ := KeyFlagsForState(targetState)
 		if _, err := setKeyRowTx(tx, kp.Zone, kp.Keyid, targetState, removedFlags, ""); err != nil {
 			lgSigner.Error("failed to transition DNSKEY for delete", "err", err)
 			return &resp, err
@@ -1030,8 +1030,8 @@ SELECT zonename, state, keyid, flags, algorithm, privatekey, keyrr FROM DnssecKe
 			resp.ErrorMsg = "zone is required for clear"
 			return &resp, fmt.Errorf("zone is required for clear")
 		}
-		if zd, owned := zoneOwnedByName(kp.Zone); owned {
-			err := ownedRefusal(zd, "clear")
+		if zd, owned := ZoneOwnedByName(kp.Zone); owned {
+			err := OwnedRefusal(zd, "clear")
 			resp.Error = true
 			resp.ErrorMsg = err.Error()
 			return &resp, err
@@ -1121,8 +1121,8 @@ SELECT zonename, state, keyid, flags, algorithm, privatekey, keyrr FROM DnssecKe
 			resp.ErrorMsg = "zone is required for policy-cleanup"
 			return &resp, fmt.Errorf("zone is required for policy-cleanup")
 		}
-		if zd, owned := zoneOwnedByName(kp.Zone); owned {
-			err := ownedRefusal(zd, "policy-cleanup")
+		if zd, owned := ZoneOwnedByName(kp.Zone); owned {
+			err := OwnedRefusal(zd, "policy-cleanup")
 			resp.Error = true
 			resp.ErrorMsg = err.Error()
 			return &resp, err
@@ -1221,8 +1221,8 @@ SELECT zonename, state, keyid, flags, algorithm, privatekey, keyrr FROM DnssecKe
 // every key and regenerates one CSK (dropZSK is ignored). For a split policy the
 // SEP bit selects the role (KSK = flags&1==1, ZSK = flags&1==0).
 func (kdb *KeyDB) forceZoneKeysToPolicyRoles(zd *ZoneData, pol *DnssecPolicy, dropKSK, dropZSK bool) (map[uint16]bool, error) {
-	if zoneOwned(zd) {
-		return nil, ownedRefusal(zd, "policy-reset")
+	if ZoneOwned(zd) {
+		return nil, OwnedRefusal(zd, "policy-reset")
 	}
 	if pol == nil {
 		return nil, fmt.Errorf("forceZoneKeysToPolicyRoles: nil policy for zone %s", zd.ZoneName)
@@ -1597,7 +1597,7 @@ func (kdb *KeyDB) GetDnssecKeys(zonename, state string) (*DnssecKeys, error) {
 }
 
 func (kdb *KeyDB) PromoteDnssecKey(zonename string, keyid uint16, oldstate, newstate string) (err error) {
-	f, ok := keyFlagsForState(newstate)
+	f, ok := KeyFlagsForState(newstate)
 	if !ok {
 		return fmt.Errorf("key state %q has no flags in the flag table", newstate)
 	}
@@ -1624,7 +1624,7 @@ func (kdb *KeyDB) PromoteDnssecKey(zonename string, keyid uint16, oldstate, news
 	committed = true
 
 	// Post-commit signing-keys republish (own-tx; R1).
-	if rerr := republishSigningKeysForZone(kdb, zonename); rerr != nil {
+	if rerr := RepublishSigningKeysForZone(kdb, zonename); rerr != nil {
 		return fmt.Errorf("PromoteDnssecKey: republish signing keys: %w", rerr)
 	}
 	return nil
@@ -1633,8 +1633,8 @@ func (kdb *KeyDB) PromoteDnssecKey(zonename string, keyid uint16, oldstate, news
 // GenerateAndStageKey generates a new DNSSEC key and stages it: created →
 // published.
 func GenerateAndStageKey(kdb *KeyDB, zone, creator string, alg uint8, keytype string) (uint16, error) {
-	if zd, owned := zoneOwnedByName(zone); owned {
-		return 0, ownedRefusal(zd, "generate")
+	if zd, owned := ZoneOwnedByName(zone); owned {
+		return 0, OwnedRefusal(zd, "generate")
 	}
 	pkc, _, err := kdb.GenerateKeypair(zone, creator, DnskeyStateCreated, dns.TypeDNSKEY, alg, keytype, nil)
 	if err != nil {
@@ -1851,7 +1851,7 @@ func UpdateDnssecKeyState(kdb *KeyDB, zonename string, keyid uint16, newstate st
 		return fmt.Errorf("commit failed: %w", err)
 	}
 	committed = true
-	if rerr := republishSigningKeysForZone(kdb, zonename); rerr != nil {
+	if rerr := RepublishSigningKeysForZone(kdb, zonename); rerr != nil {
 		return fmt.Errorf("UpdateDnssecKeyState: republish signing keys: %w", rerr)
 	}
 	return nil
@@ -1862,10 +1862,10 @@ func UpdateDnssecKeyState(kdb *KeyDB, zonename string, keyid uint16, newstate st
 // rollover bookkeeping in a single TX (§9.4 two-store consistency).
 //
 // Does NOT republish the signing-keys snapshot — the caller must call
-// republishSigningKeysForZone after their Commit (R1). Callers today:
+// RepublishSigningKeysForZone after their Commit (R1). Callers today:
 // DnssecKeyMgmt (policy-cleanup; R2 defer), AtomicRollover, KSK observe-advance.
 func UpdateDnssecKeyStateTx(tx *Tx, kdb *KeyDB, zonename string, keyid uint16, newstate string) error {
-	f, ok := keyFlagsForState(newstate)
+	f, ok := KeyFlagsForState(newstate)
 	if !ok {
 		return fmt.Errorf("key state %q has no flags in the flag table (zone %s, keyid %d); register it with RegisterKeyStateFlags", newstate, zonename, keyid)
 	}
@@ -1882,8 +1882,8 @@ func UpdateDnssecKeyStateTx(tx *Tx, kdb *KeyDB, zonename string, keyid uint16, n
 // Returns the old active keyid and the new active keyid.
 // If tx is non-nil, uses the existing transaction; otherwise begins its own.
 func (kdb *KeyDB) RolloverKey(zonename string, keytype string, tx *Tx) (uint16, uint16, error) {
-	if zd, owned := zoneOwnedByName(zonename); owned {
-		return 0, 0, ownedRefusal(zd, "rollover")
+	if zd, owned := ZoneOwnedByName(zonename); owned {
+		return 0, 0, OwnedRefusal(zd, "rollover")
 	}
 	var expectedFlags uint16
 	switch keytype {
@@ -1897,7 +1897,7 @@ func (kdb *KeyDB) RolloverKey(zonename string, keytype string, tx *Tx) (uint16, 
 
 	// Use existing transaction or begin a new one. The keys are read through
 	// it, so that the roll acts on what the transaction holds (#986).
-	// When tx != nil (external), the caller must republishSigningKeysForZone
+	// When tx != nil (external), the caller must RepublishSigningKeysForZone
 	// after their Commit (R1). When tx == nil we own the commit and republish.
 	var err error
 	localtx := false
@@ -1972,29 +1972,22 @@ func (kdb *KeyDB) RolloverKey(zonename string, keytype string, tx *Tx) (uint16, 
 	}
 
 	// standby → active
-	activeFlags, _ := keyFlagsForState(DnskeyStateActive)
+	activeFlags, _ := KeyFlagsForState(DnskeyStateActive)
 	if _, txErr = setKeyRowTx(tx, zonename, standbyKey.KeyTag, DnskeyStateActive, activeFlags, DnskeyStateStandby); txErr != nil {
 		return 0, 0, fmt.Errorf("standby→active transition failed: %w", txErr)
 	}
 
-	// Stamp the ZSK active_seq counter (operator-facing "n-th active ZSK")
-	// in the same transaction as active_at, so a roll visibly increments it.
-	// KSK active_seq lives in RolloverKeyState (stamped by AtomicRollover),
-	// not here — RolloverKey is the ZSK roll path.
+	// Tell the key lifecycle in the same transaction as active_at. Only a
+	// ZSK: RolloverKey is the ZSK roll path.
 	if keytype == "ZSK" {
-		seq, serr := nextZskActiveSeqTx(tx, zonename)
-		if serr != nil {
+		if serr := currentKeyLifecycle().ZSKActivatedTx(tx, zonename, standbyKey.KeyTag); serr != nil {
 			txErr = serr
-			return 0, 0, fmt.Errorf("zsk active_seq: %w", serr)
-		}
-		if serr := setZskActiveSeqTx(tx, zonename, standbyKey.KeyTag, seq); serr != nil {
-			txErr = serr
-			return 0, 0, fmt.Errorf("stamp zsk active_seq: %w", serr)
+			return 0, 0, serr
 		}
 	}
 
 	// active → retired (setKeyRowTx stamps retired_at)
-	retiredFlags, _ := keyFlagsForState(DnskeyStateRetired)
+	retiredFlags, _ := KeyFlagsForState(DnskeyStateRetired)
 	if _, txErr = setKeyRowTx(tx, zonename, activeKey.KeyTag, DnskeyStateRetired, retiredFlags, DnskeyStateActive); txErr != nil {
 		return 0, 0, fmt.Errorf("active→retired transition failed: %w", txErr)
 	}
@@ -2005,7 +1998,7 @@ func (kdb *KeyDB) RolloverKey(zonename string, keytype string, tx *Tx) (uint16, 
 			return 0, 0, fmt.Errorf("commit failed: %w", err)
 		}
 		committed = true
-		if rerr := republishSigningKeysForZone(kdb, zonename); rerr != nil {
+		if rerr := RepublishSigningKeysForZone(kdb, zonename); rerr != nil {
 			return 0, 0, fmt.Errorf("RolloverKey: republish signing keys: %w", rerr)
 		}
 	}

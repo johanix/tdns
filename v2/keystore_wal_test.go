@@ -111,7 +111,7 @@ func TestKeystoreOpensAtAnAwkwardPath(t *testing.T) {
 	if len(names) != 1 || names[0] != "keys.db" {
 		t.Fatalf("files in the keystore directory: %q, want only keys.db", names)
 	}
-	raw, err := sql.Open("sqlite3", keystoreDSN(f))
+	raw, err := sql.Open("sqlite3", KeystoreDSN(f))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func isDatabaseLocked(err error) bool {
 // on other connections of the same pool: transactions that read and then
 // write, begun on KeyDB.DB directly as a multi-provider owner does; plain
 // statement writes; and the keystore read that follows every key-row commit
-// (servedDnskeyRRs, via republishSigningKeysForZone).
+// (servedDnskeyRRs, via RepublishSigningKeysForZone).
 func TestKeystoreConcurrentKeyRowWritesAreNotLocked(t *testing.T) {
 	kdb := openKeystoreLikeDaemon(t, filepath.Join(t.TempDir(), "keys.db"))
 
@@ -205,7 +205,7 @@ func TestKeystoreConcurrentKeyRowWritesAreNotLocked(t *testing.T) {
 			defer writers.Done()
 			for r := 0; r < rounds; r++ {
 				state := roundState(r)
-				flags, _ := keyFlagsForState(state)
+				flags, _ := KeyFlagsForState(state)
 				for i := w; i < len(keys); i += keyWriters {
 					keyTurns.Lock()
 					err := UpdateKeyRow(kdb, keys[i].zone, keys[i].keyid, state, flags)

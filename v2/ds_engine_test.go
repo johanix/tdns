@@ -6,6 +6,8 @@ package tdns
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -164,12 +166,12 @@ func cdsFor(zone string, pubkeys ...string) []dns.RR {
 	for _, pk := range pubkeys {
 		ds = append(ds, testKSK(zone, pk).ToDS(dns.SHA256))
 	}
-	return cdsFromDS(zone, ds)
+	return CdsFromDS(zone, ds)
 }
 
-func servedCDS(t *testing.T, zd *ZoneData) map[cdsTuple]struct{} {
+func servedCDS(t *testing.T, zd *ZoneData) map[CdsTuple]struct{} {
 	t.Helper()
-	got, err := currentCdsTuples(zd)
+	got, err := CurrentCdsTuples(zd)
 	if err != nil {
 		t.Fatalf("read the served CDS: %v", err)
 	}
@@ -229,7 +231,7 @@ func TestDSModelForZone(t *testing.T) {
 		{"double-signature", &ZoneData{DnssecPolicy: policy(RolloverMethodDoubleSignature)}, DSModelDoubleSignature},
 	}
 	for _, tc := range cases {
-		if got := dsModelForZone(tc.zd); got != tc.want {
+		if got := DSModelForZone(tc.zd); got != tc.want {
 			t.Errorf("%s: model = %s, want %s", tc.name, got, tc.want)
 		}
 	}
@@ -260,8 +262,8 @@ func TestNotifySchemePublishesTheCdsBeforeTheNotify(t *testing.T) {
 	if published < 0 || notified < 0 || published > notified {
 		t.Fatalf("events = %v; the parent must be told to read a CDS only once it is published", events)
 	}
-	if want := cdsTuplesOf(cdsFor("example.", pubA)); !cdsTupleSetsEqual(servedCDS(t, r.zd), want) {
-		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
+	if want := cdsTuplesOf(cdsFor("example.", pubA)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
+		t.Errorf("served CDS keyids %v, want %v", TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(want))
 	}
 }
 
@@ -307,7 +309,7 @@ func TestNotifySchemeSendsNothingItCannotBackWithACds(t *testing.T) {
 				t.Errorf("%d NOTIFY(s) went out from a candidate that could not back its NOTIFY(CDS)", n)
 			}
 			if got := servedCDS(t, r.zd); len(got) != 0 {
-				t.Errorf("a CDS was published (keyids %v)", tupleKeyids(got))
+				t.Errorf("a CDS was published (keyids %v)", TupleKeyids(got))
 			}
 		})
 	}
@@ -354,8 +356,8 @@ func TestNotifySchemeNotifiesForACdsSomeoneElsePublished(t *testing.T) {
 					t.Errorf("the DS engine wrote to a CDS it does not own: %q", e)
 				}
 			}
-			if want := cdsTuplesOf(cdsFor("example.", pubB)); !cdsTupleSetsEqual(servedCDS(t, r.zd), want) {
-				t.Errorf("served CDS keyids %v, want the publisher's %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
+			if want := cdsTuplesOf(cdsFor("example.", pubB)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
+				t.Errorf("served CDS keyids %v, want the publisher's %v", TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(want))
 			}
 		})
 	}
@@ -365,10 +367,10 @@ func TestNotifySchemeNotifiesForACdsSomeoneElsePublished(t *testing.T) {
 // flight is pushing the DS itself, with its own CDS. Delegation sync must neither
 // publish a CDS over it nor notify for it.
 func TestNotifySchemeLeavesTheDSToABusyRollover(t *testing.T) {
+	lifecycleUnderTest(t).ownDS("example.")
 	r := newDSEngineRig(t, 0, false)
 	r.zd.DnssecPolicy = &DnssecPolicy{Rollover: RolloverPolicy{Method: RolloverMethodMultiDS}}
 	seedKeyWithIndex(t, r.kdb, "example.", DnskeyStateActive, pubA, 0)
-	seedRolloverRowPhase(t, r.kdb, "example.", 0, rolloverPhasePendingParentPush)
 
 	_, rcode, err := r.zd.SyncZoneDelegationViaNotify(context.Background(), r.kdb, r.notifyq,
 		dsChangeFor("example.", pubA), testDsyncTarget)
@@ -382,7 +384,7 @@ func TestNotifySchemeLeavesTheDSToABusyRollover(t *testing.T) {
 		t.Errorf("%d NOTIFY(s) sent for a DS the rollover engine is pushing", n)
 	}
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Errorf("published a CDS (keyids %v) while the rollover engine owns the DS", tupleKeyids(got))
+		t.Errorf("published a CDS (keyids %v) while the rollover engine owns the DS", TupleKeyids(got))
 	}
 }
 
@@ -395,6 +397,7 @@ func TestEnsureCDSUnderMultiDSLeavesTheRolloverAbleToCleanUp(t *testing.T) {
 	multiDS := &DnssecPolicy{Rollover: RolloverPolicy{Method: RolloverMethodMultiDS}}
 
 	t.Run("claimed for the rollover and released by it", func(t *testing.T) {
+		lc := lifecycleUnderTest(t)
 		r := newDSEngineRig(t, 0, false)
 		r.zd.DnssecPolicy = multiDS
 		seedKeyWithIndex(t, r.kdb, "example.", DnskeyStateActive, pubA, 3)
@@ -405,28 +408,20 @@ func TestEnsureCDSUnderMultiDSLeavesTheRolloverAbleToCleanUp(t *testing.T) {
 			t.Fatalf("ensure: err=%v deferred=%q", res.err, res.deferred)
 		}
 		// The multi-DS target includes the pre-published created key.
-		if want := cdsTuplesOf(cdsFor("example.", pubA, pubB)); !cdsTupleSetsEqual(servedCDS(t, r.zd), want) {
-			t.Fatalf("served CDS keyids %v, want %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
+		if want := cdsTuplesOf(cdsFor("example.", pubA, pubB)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
+			t.Fatalf("served CDS keyids %v, want %v", TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(want))
 		}
-		row, err := LoadRolloverZoneRow(r.kdb, "example.")
-		if err != nil || row == nil {
-			t.Fatalf("LoadRolloverZoneRow: row=%v err=%v", row, err)
-		}
-		if !row.LastPublishedCdsIndexLow.Valid || row.LastPublishedCdsIndexLow.Int64 != 3 ||
-			!row.LastPublishedCdsIndexHigh.Valid || row.LastPublishedCdsIndexHigh.Int64 != 4 {
-			t.Fatalf("claim = [%v, %v], want [3, 4]", row.LastPublishedCdsIndexLow, row.LastPublishedCdsIndexHigh)
+		claimed := []string{"CDSPublished example. [3,4] known=true"}
+		if got := lc.reported(); !slices.Equal(got, claimed) {
+			t.Fatalf("reported to the key lifecycle %q, want the claim %q", got, claimed)
 		}
 
-		cleanupCdsAfterConfirm(ctx, r.zd, r.kdb)
-		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("the rollover's cleanup left the CDS in place (keyids %v)", tupleKeyids(got))
-		}
-		row, err = LoadRolloverZoneRow(r.kdb, "example.")
-		if err != nil || row == nil {
-			t.Fatalf("LoadRolloverZoneRow: row=%v err=%v", row, err)
-		}
-		if row.LastPublishedCdsIndexLow.Valid || row.LastPublishedCdsIndexHigh.Valid {
-			t.Errorf("the claim was not cleared after the CDS was withdrawn")
+		// What the lifecycle does with the release is its own (keylifecycle's
+		// TestRolloverCleanupWithdrawsItsCDSAndClearsTheClaim); here, that
+		// the release reaches it.
+		CleanupCdsAfterConfirm(ctx, r.zd, r.kdb)
+		if got, want := lc.reported(), append(claimed, "ReleaseCDS example."); !slices.Equal(got, want) {
+			t.Errorf("reported to the key lifecycle %q, want %q", got, want)
 		}
 	})
 
@@ -440,7 +435,7 @@ func TestEnsureCDSUnderMultiDSLeavesTheRolloverAbleToCleanUp(t *testing.T) {
 			t.Fatalf("err = %v, want a refusal naming the missing rollover index", res.err)
 		}
 		if got := servedCDS(t, r.zd); len(got) != 0 {
-			t.Errorf("a CDS nothing could remove was published (keyids %v)", tupleKeyids(got))
+			t.Errorf("a CDS nothing could remove was published (keyids %v)", TupleKeyids(got))
 		}
 	})
 }
@@ -449,29 +444,21 @@ func TestEnsureCDSUnderMultiDSLeavesTheRolloverAbleToCleanUp(t *testing.T) {
 // rollover's cleanup remove its CDS. A CDS published without one would stay on
 // the wire with nothing to ever take it down, so it is withdrawn instead.
 //
-// Only the claim WRITE is made to fail. The rollover state stays readable,
-// because the target set reads it too -- to leave an in-flight KSK algorithm
-// roll's old head out of the published set -- and refuses when that read fails
-// (TestRolloverCDSIsNotPublishedWhenRolloverStateCannotBeRead). Removing the
-// table would stop the publish before any claim is attempted.
+// Only the claim is made to fail. The rollover state stays readable, because
+// the target set reads it too -- to leave an in-flight KSK algorithm roll's
+// old head out of the published set -- and refuses when that read fails
+// (TestRolloverCDSIsNotPublishedWhenRolloverStateCannotBeRead).
 func TestRolloverCDSWhoseClaimCannotBeRecordedIsWithdrawn(t *testing.T) {
+	lifecycleUnderTest(t).claimErr = errors.New("claim write refused")
 	r := newDSEngineRig(t, 0, false)
 	seedKeyWithIndex(t, r.kdb, "example.", DnskeyStateActive, pubA, 0)
-	for _, trigger := range []string{
-		`CREATE TRIGGER refuse_claim_insert BEFORE INSERT ON RolloverZoneState BEGIN SELECT RAISE(ABORT, 'claim write refused'); END`,
-		`CREATE TRIGGER refuse_claim_update BEFORE UPDATE ON RolloverZoneState BEGIN SELECT RAISE(ABORT, 'claim write refused'); END`,
-	} {
-		if _, err := r.kdb.DB.Exec(trigger); err != nil {
-			t.Fatalf("make the claim write fail: %v", err)
-		}
-	}
 
 	res := r.kdb.askDSEngine(context.Background(), DSEngineRequest{cmd: dsCmdPublishRolloverCDS, zd: r.zd})
 	if res.err == nil || !strings.Contains(res.err.Error(), "persist CDS range") {
 		t.Fatalf("err = %v, want the failure to record the claim", res.err)
 	}
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Errorf("a CDS without a claim was left published (keyids %v)", tupleKeyids(got))
+		t.Errorf("a CDS without a claim was left published (keyids %v)", TupleKeyids(got))
 	}
 }
 
@@ -480,53 +467,16 @@ func TestRolloverCDSWhoseClaimCannotBeRecordedIsWithdrawn(t *testing.T) {
 // out. When that read fails it cannot tell, so it refuses rather than publish a
 // set that may still name the old algorithm -- and nothing is published.
 func TestRolloverCDSIsNotPublishedWhenRolloverStateCannotBeRead(t *testing.T) {
+	lifecycleUnderTest(t).kskRollErr = errors.New("no such table: RolloverZoneState")
 	r := newDSEngineRig(t, 0, false)
 	seedKeyWithIndex(t, r.kdb, "example.", DnskeyStateActive, pubA, 0)
-	if _, err := r.kdb.DB.Exec(`DROP TABLE RolloverZoneState`); err != nil {
-		t.Fatalf("drop RolloverZoneState: %v", err)
-	}
 
 	res := r.kdb.askDSEngine(context.Background(), DSEngineRequest{cmd: dsCmdPublishRolloverCDS, zd: r.zd})
 	if res.err == nil || !strings.Contains(res.err.Error(), "read rollover state") {
 		t.Fatalf("err = %v, want a refusal naming the unreadable rollover state", res.err)
 	}
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Errorf("a CDS was published although the rollover state could not be read (keyids %v)", tupleKeyids(got))
-	}
-}
-
-// TestRolloverCleanupKeepsItsClaimWhenItCannotCompare: failing to compare is not
-// a mismatch. Clearing the claim then would leave a CDS that may be the
-// rollover's with nothing to ever remove it; kept, the next trigger retries.
-func TestRolloverCleanupKeepsItsClaimWhenItCannotCompare(t *testing.T) {
-	r := newDSEngineRig(t, 0, false)
-	stageCDS(t, r.zd, cdsFor("example.", pubA))
-	// A key in the claimed range, with its DS at the parent, whose stored
-	// DNSKEY cannot be parsed. Raw: the one insert would not take the row
-	// either way, and the point is the row's shape, not the writer.
-	if _, err := r.kdb.DB.Exec(`INSERT INTO DnssecKeyStore (zonename, state, keyid, flags, algorithm, creator, privatekey, keyrr, pub, sign, ds)
-		VALUES ('example.', ?, 4711, 257, ?, 'test', '', 'not a DNSKEY', 1, 1, 1)`, DnskeyStateActive, dns.ED25519); err != nil {
-		t.Fatalf("seed unparseable key: %v", err)
-	}
-	if _, err := r.kdb.DB.Exec(`INSERT INTO RolloverKeyState (zone, keyid, rollover_index, rollover_method, rollover_state_at)
-		VALUES ('example.', 4711, 0, 'multi-ds', ?)`, time.Now().UTC().Format(time.RFC3339)); err != nil {
-		t.Fatalf("seed RolloverKeyState: %v", err)
-	}
-	if err := setPublishedCdsRange(r.kdb, "example.", 0, 0); err != nil {
-		t.Fatalf("setPublishedCdsRange: %v", err)
-	}
-
-	cleanupCdsAfterConfirm(context.Background(), r.zd, r.kdb)
-
-	row, err := LoadRolloverZoneRow(r.kdb, "example.")
-	if err != nil || row == nil {
-		t.Fatalf("LoadRolloverZoneRow: row=%v err=%v", row, err)
-	}
-	if !row.LastPublishedCdsIndexLow.Valid || !row.LastPublishedCdsIndexHigh.Valid {
-		t.Error("the claim was cleared although the cleanup could not compare; nothing can remove the CDS now")
-	}
-	if got := servedCDS(t, r.zd); len(got) != 1 {
-		t.Errorf("served CDS keyids %v; a cleanup that could not compare must not withdraw it", tupleKeyids(got))
+		t.Errorf("a CDS was published although the rollover state could not be read (keyids %v)", TupleKeyids(got))
 	}
 }
 
@@ -535,9 +485,10 @@ func TestRolloverCleanupKeepsItsClaimWhenItCannotCompare(t *testing.T) {
 // apply. The updater is slow on purpose. The push is the delegation syncher's
 // DS delivery now (sendDSViaNotify); what it does is unchanged.
 func TestRolloverNotifyPushWaitsUntilTheCdsIsServed(t *testing.T) {
+	lc := lifecycleUnderTest(t)
 	r := newDSEngineRig(t, 50*time.Millisecond, true)
 	keyid := seedKeyWithIndex(t, r.kdb, "example.", DnskeyStateActive, pubA, 0)
-	snap, err := loadRolloverTargetSnapshot(r.kdb, "example.")
+	snap, err := LoadDSTarget(r.kdb, "example.")
 	if err != nil {
 		t.Fatalf("target snapshot: %v", err)
 	}
@@ -556,19 +507,13 @@ func TestRolloverNotifyPushWaitsUntilTheCdsIsServed(t *testing.T) {
 	if published < 0 || notified < 0 || published > notified {
 		t.Fatalf("events = %v; NOTIFY(CDS) went out before the CDS was served", events)
 	}
-	if want := cdsTuplesOf(cdsFor("example.", pubA)); !cdsTupleSetsEqual(servedCDS(t, r.zd), want) {
-		t.Errorf("served CDS keyids %v, want %v", tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
+	if want := cdsTuplesOf(cdsFor("example.", pubA)); !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
+		t.Errorf("served CDS keyids %v, want %v", TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(want))
 	}
-	row, err := LoadRolloverZoneRow(r.kdb, "example.")
-	if err != nil || row == nil {
-		t.Fatalf("LoadRolloverZoneRow: row=%v err=%v", row, err)
-	}
-	if !row.LastPublishedCdsIndexLow.Valid || row.LastPublishedCdsIndexLow.Int64 != 0 {
-		t.Errorf("the rollover's claim on its CDS was not recorded: %v", row.LastPublishedCdsIndexLow)
-	}
-	keyids, _, err := loadCdsPublication(r.kdb, "example.")
-	if err != nil || len(keyids) != 1 || keyids[0] != keyid {
-		t.Errorf("recorded publication keyids = %v (err %v), want [%d]", keyids, err, keyid)
+	// The claim on the CDS, then the parent's acknowledgement of the NOTIFY.
+	want := []string{"CDSPublished example. [0,0] known=true", fmt.Sprintf("CDSNotified example. [%d]", keyid)}
+	if got := lc.reported(); !slices.Equal(got, want) {
+		t.Errorf("reported to the key lifecycle %q, want %q", got, want)
 	}
 }
 
@@ -611,8 +556,8 @@ func TestAPublishedCdsFollowsTheKeys(t *testing.T) {
 			r.kdb.followKeysWithCDS(context.Background(), r.zd)
 
 			want := cdsTuplesOf(cdsFor("example.", tc.want...))
-			if got := servedCDS(t, r.zd); !cdsTupleSetsEqual(got, want) {
-				t.Errorf("served CDS keyids %v, want %v", tupleKeyids(got), tupleKeyids(want))
+			if got := servedCDS(t, r.zd); !CdsTupleSetsEqual(got, want) {
+				t.Errorf("served CDS keyids %v, want %v", TupleKeyids(got), TupleKeyids(want))
 			}
 		})
 	}
@@ -629,10 +574,10 @@ func TestKeyChangesReachTheEngine(t *testing.T) {
 
 	want := cdsTuplesOf(cdsFor("example.", pubA))
 	deadline := time.Now().Add(2 * time.Second)
-	for !cdsTupleSetsEqual(servedCDS(t, r.zd), want) {
+	for !CdsTupleSetsEqual(servedCDS(t, r.zd), want) {
 		if time.Now().After(deadline) {
 			t.Fatalf("served CDS keyids %v two seconds after the key change, want %v",
-				tupleKeyids(servedCDS(t, r.zd)), tupleKeyids(want))
+				TupleKeyids(servedCDS(t, r.zd)), TupleKeyids(want))
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -754,7 +699,7 @@ func TestTheEngineSkipsARequestItsRequesterAbandoned(t *testing.T) {
 		t.Fatalf("release: %v", res.err)
 	}
 	if got := servedCDS(t, r.zd); len(got) != 0 {
-		t.Errorf("the abandoned request was served: CDS keyids %v published", tupleKeyids(got))
+		t.Errorf("the abandoned request was served: CDS keyids %v published", TupleKeyids(got))
 	}
 }
 

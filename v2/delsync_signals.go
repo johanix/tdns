@@ -108,7 +108,7 @@ func sameRecords(a, b []dns.RR) bool {
 
 // caselessDigest is rr with a DS-shaped digest in lower case: hex has no case,
 // and the DNS library prints it upper, so the same CDS read back from text
-// would otherwise differ from itself (newCdsTuple).
+// would otherwise differ from itself (NewCdsTuple).
 func caselessDigest(rr dns.RR) dns.RR {
 	switch v := rr.(type) {
 	case *dns.CDS:

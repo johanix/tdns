@@ -69,18 +69,18 @@ const (
 // than synthesize a proof that would hide the gap.
 var errDenialUnproven = errors.New("zone must be signed but its NSEC chain cannot prove the denial")
 
-// signsHere reports whether this server signs zd, the test signRRsetForZone
+// SignsHere reports whether this server signs zd, the test signRRsetForZone
 // applies as well.
 //
 // Both options come from one map. Two Option calls take the lock one after the
 // other, and a refresh or reload that replaces the whole map between them, with
 // one that flips the signing mode (inline to online, say), gives an answer that
 // neither map has: false, for a zone that signs.
-func (zd *ZoneData) signsHere() bool {
+func (zd *ZoneData) SignsHere() bool {
 	return signsFrom(zd.optionsMap())
 }
 
-// signsFrom is signsHere for a set of options already read.
+// signsFrom is SignsHere for a set of options already read.
 func signsFrom(opts map[ZoneOption]bool) bool {
 	return opts[OptOnlineSigning] || opts[OptInlineSigning]
 }
@@ -94,7 +94,7 @@ func signsFrom(opts map[ZoneOption]bool) bool {
 // black-lies on a zone that is not signed here changes nothing: there is no
 // key to sign a synthesized NSEC with.
 func (zd *ZoneData) denialSourceFor(apex *OwnerData) denialSource {
-	// One map for both questions, as in signsHere.
+	// One map for both questions, as in SignsHere.
 	opts := zd.optionsMap()
 	if signsFrom(opts) {
 		if opts[OptBlackLies] {
@@ -154,7 +154,7 @@ func (zd *ZoneData) addDenial(m *dns.Msg, snap *zoneSnapshot, apex *OwnerData, d
 		return nil
 	}
 	soaSigs := denialSOASigs(apex)
-	if zd.signsHere() && len(soaSigs) == 0 {
+	if zd.SignsHere() && len(soaSigs) == 0 {
 		// A zone signed here whose SOA carries no signature is broken, on
 		// every negative path, as it is on the positive one.
 		lgHandler.Error("must-be-signed zone has no signature over its SOA; serving SERVFAIL for a denial",
@@ -260,7 +260,7 @@ func (zd *ZoneData) addChainProof(m *dns.Msg, snap *zoneSnapshot, d denial) erro
 			noteGap("the NSEC at %s has no RRSIG", rs.RRs[0].Header().Name)
 		}
 	}
-	if gap != "" && zd.signsHere() {
+	if gap != "" && zd.SignsHere() {
 		lgHandler.Error("the zone's own NSEC chain cannot prove a denial; serving SERVFAIL",
 			"zone", zd.ZoneName, "qname", d.qname, "reason", gap)
 		return errDenialUnproven
@@ -295,7 +295,7 @@ func (zd *ZoneData) addReferralDenial(m *dns.Msg, snap *zoneSnapshot, cdd *Child
 		case len(cut.NSEC.RRSIGs) == 0:
 			gap = fmt.Sprintf("the NSEC at %s has no RRSIG", cdd.ChildName)
 		}
-		if gap != "" && zd.signsHere() {
+		if gap != "" && zd.SignsHere() {
 			lgHandler.Error("the zone's own NSEC chain cannot prove a delegation insecure; serving SERVFAIL",
 				"zone", zd.ZoneName, "child", cdd.ChildName, "reason", gap)
 			return errDenialUnproven

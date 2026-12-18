@@ -7,7 +7,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-// First-load / restart-survival coverage for syncZoneDnssecPolicyFromConfig
+// First-load / restart-survival coverage for SyncZoneDnssecPolicyFromConfig
 // (PR-2 sites b/c ordering: Ready → sync → first-sign).
 
 func TestSyncZonePolicy_SignedZonefilePrimaryBackfills(t *testing.T) {
@@ -25,7 +25,7 @@ func TestSyncZonePolicy_SignedZonefilePrimaryBackfills(t *testing.T) {
 	genZSK(t, kdb, DnskeyStateActive, dns.ED25519)
 
 	conf := &Config{}
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "base"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "base"); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	name, _, ok, err := GetZoneAppliedPolicy(kdb, algZone)
@@ -53,7 +53,7 @@ func TestSyncZonePolicy_OnlineSigningFromUnsignedPrimaryApplies(t *testing.T) {
 	// DnssecPolicy left unset — production first-load shape until post-Ready sync.
 
 	conf := &Config{}
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "base"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "base"); err != nil {
 		t.Fatalf("sync (first apply): %v", err)
 	}
 	name, source, ok, err := GetZoneAppliedPolicy(kdb, algZone)
@@ -82,7 +82,7 @@ func TestSyncZonePolicy_SecondaryInlineSigningBackfills(t *testing.T) {
 	genZSK(t, kdb, DnskeyStateActive, dns.ED25519)
 
 	conf := &Config{}
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "base"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "base"); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	name, _, ok, err := GetZoneAppliedPolicy(kdb, algZone)
@@ -102,7 +102,7 @@ func TestSyncZonePolicy_SecondaryWithoutSigningOptionsNoops(t *testing.T) {
 	zd.KeyDB = kdb
 
 	conf := &Config{}
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "base"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "base"); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	if _, _, ok, _ := GetZoneAppliedPolicy(kdb, algZone); ok {
@@ -127,7 +127,7 @@ func TestSyncZonePolicy_DeletedAppliedKeepBindingOnReload(t *testing.T) {
 	zd.DnssecPolicyName = "bound-kept"
 
 	conf := &Config{}
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "intent"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "intent"); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	if zd.DnssecPolicyName != "bound-kept" || zd.DnssecPolicy != &bound {
@@ -156,7 +156,7 @@ func TestSyncZonePolicy_DeletedAppliedFirstBindProceedsTowardIntent(t *testing.T
 	// DnssecPolicy left nil — first-bind §5.6
 
 	conf := &Config{}
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "intent"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "intent"); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	if zd.DnssecPolicyName != "intent" || zd.DnssecPolicy == nil {
@@ -180,7 +180,7 @@ func TestSyncZonePolicy_DeletedIntentKeepsHealthyBinding(t *testing.T) {
 	zd.DnssecPolicyName = "bound-kept"
 
 	conf := &Config{}
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "gone"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "gone"); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	if zd.DnssecPolicyName != "bound-kept" || zd.DnssecPolicy != &bound {
@@ -212,7 +212,7 @@ func TestSyncZonePolicy_DeletedIntentFirstBindQuarantines(t *testing.T) {
 	zd.DnssecPolicyName = ""
 
 	conf := &Config{}
-	if err := syncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "gone"); err != nil {
+	if err := SyncZoneDnssecPolicyFromConfig(context.Background(), zd, kdb, conf, "gone"); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	if !zd.HasError(DnssecError) {

@@ -36,8 +36,8 @@ import (
 // optionReaders are read paths that look at a zone's options holding no lock.
 // Only paths that read options and nothing else a writer here changes.
 var optionReaders = map[string]func(zd *ZoneData) bool{
-	"zoneOwned":           zoneOwned,
-	"signsHere":           (*ZoneData).signsHere,
+	"ZoneOwned":           ZoneOwned,
+	"SignsHere":           (*ZoneData).SignsHere,
 	"zoneUpdatesAdmitted": func(zd *ZoneData) bool { return zoneUpdatesAdmitted(zd, false) },
 	"modifiedDownstream":  (*ZoneData).modifiedDownstream,
 	"zoneManagesZonemd":   (*ZoneData).zoneManagesZonemd,
@@ -412,7 +412,7 @@ func flipOptions[T comparable](t *testing.T, zd *ZoneData, a, b map[ZoneOption]b
 	return torn, reads
 }
 
-// johanix/tdns#981 review: signsHere asked for the two signing options in two
+// johanix/tdns#981 review: SignsHere asked for the two signing options in two
 // reads. A map replaced between them, by one with the other signing mode, gave
 // false for a zone that signs in both.
 func TestSignsHereReadsBothSigningOptionsFromOneMap(t *testing.T) {
@@ -420,9 +420,9 @@ func TestSignsHereReadsBothSigningOptionsFromOneMap(t *testing.T) {
 	torn, reads := flipOptions(t, zd,
 		map[ZoneOption]bool{OptOnlineSigning: true},
 		map[ZoneOption]bool{OptInlineSigning: true},
-		true, true, zd.signsHere)
+		true, true, zd.SignsHere)
 	if torn != 0 {
-		t.Errorf("signsHere said the zone does not sign %d times in %d reads, while every map the zone had signs", torn, reads)
+		t.Errorf("SignsHere said the zone does not sign %d times in %d reads, while every map the zone had signs", torn, reads)
 	}
 }
 

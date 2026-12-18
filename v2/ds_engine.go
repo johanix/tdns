@@ -30,7 +30,7 @@ const (
 	// follows the keystore's DS-bearing keys (DSIntentForZone).
 	DSModelNone DSModel = iota
 	// DSModelMultiDS keeps a pipeline of pre-published DS at the parent. The
-	// target is the rollover engine's (loadTargetKSKsForRollover).
+	// target is the keys whose ds the rollover engine set (LoadDSTarget).
 	DSModelMultiDS
 	// DSModelDoubleSignature publishes the new DNSKEY and signs with both keys
 	// before the DS is swapped. The policy parser accepts it; the rollover engine
@@ -50,11 +50,11 @@ func (m DSModel) String() string {
 	return fmt.Sprintf("unknown(%d)", int(m))
 }
 
-// dsModelForZone reports a zone's DS model: the one its policy's rollover
+// DSModelForZone reports a zone's DS model: the one its policy's rollover
 // method implies. A multi-provider zone has no model of its own here: its DS
 // set is its owner's (key lifecycle ownership design §4), and every caller
-// asks about ownership (zoneOwned, ownedZoneSignedHere) before the model.
-func dsModelForZone(zd *ZoneData) DSModel {
+// asks about ownership (ZoneOwned, ownedZoneSignedHere) before the model.
+func DSModelForZone(zd *ZoneData) DSModel {
 	return dsModelOfPolicy(zd.DnssecPolicy)
 }
 
@@ -88,10 +88,10 @@ const (
 // DSEngineRequest is one request to the DS engine. Requests are built inside
 // tdns only; the type is exported because KeyDB.DSEngineQ is.
 type DSEngineRequest struct {
-	cmd      dsEngineCmd
-	zd       *ZoneData
-	snapshot *RolloverTargetKeySnapshot
-	resp     chan dsEngineResult
+	cmd    dsEngineCmd
+	zd     *ZoneData
+	target *DSTarget
+	resp   chan dsEngineResult
 	// ctx is cancelled when the requester stops waiting. The engine skips a
 	// request whose requester has already given up; once it has started on one
 	// it finishes under its own context, so a CDS publish is never separated from
@@ -118,7 +118,7 @@ type dsEngineResult struct {
 // In this first step it owns the CDS RRset. The KSK rollover engine asks it to
 // publish and to release the rollover target's CDS; delegation sync asks it for
 // the CDS a NOTIFY(CDS) points at. Zones whose keys may have changed are marked
-// -- by PublishDnskeyRRs, by every keystore change (republishSigningKeysForZone),
+// -- by PublishDnskeyRRs, by every keystore change (RepublishSigningKeysForZone),
 // by triggerResign, and by the key state worker's backstop every tick -- and the
 // engine brings their CDS in step with the keys (followKeysWithCDS).
 //
@@ -204,7 +204,7 @@ func (kdb *KeyDB) askDSEngine(ctx context.Context, req DSEngineRequest) dsEngine
 
 // KeysChanged tells the DS engine a zone's key rows changed in a way the
 // served DNSKEY RRset may not show: a key's ds column, which decides the
-// zone's DS intent. republishSigningKeysForZone and triggerResign call it
+// zone's DS intent. RepublishSigningKeysForZone and triggerResign call it
 // after every keystore change and key state transition, and an owner may
 // call it after a write of its own; the DNSKEY publish path does the same
 // for a SEP change. It never blocks.
@@ -268,9 +268,9 @@ func (kdb *KeyDB) serveDSEngineRequest(ctx context.Context, req DSEngineRequest)
 	}
 	switch req.cmd {
 	case dsCmdPublishRolloverCDS:
-		return kdb.publishRolloverCDS(ctx, req.zd, req.snapshot, false)
+		return kdb.publishRolloverCDS(ctx, req.zd, req.target, false)
 	case dsCmdReleaseRolloverCDS:
-		return dsEngineResult{err: kdb.releaseRolloverCDS(ctx, req.zd)}
+		return dsEngineResult{err: currentKeyLifecycle().ReleaseCDS(ctx, req.zd, kdb)}
 	case dsCmdEnsureCDS:
 		return kdb.ensureCDS(ctx, req.zd)
 	}
@@ -281,26 +281,24 @@ func (kdb *KeyDB) serveDSEngineRequest(ctx context.Context, req DSEngineRequest)
 // until the zone serves it, and records the target's index range as the
 // rollover engine's claim on it, which its cleanup triggers compare against.
 //
-// snap is the rollover's own snapshot of its target keys, so that a NOTIFY push
-// describes the same set as the UPDATE push running beside it; nil recomputes it.
+// target is the DS target the rollover took, so that a NOTIFY push describes
+// the same set as the UPDATE push running beside it; nil loads it.
 //
 // requireRange refuses a target with keys that have no rollover index. The
 // rollover itself publishes such a target anyway and records no claim, as it
 // always has; published on delegation sync's behalf it would be a CDS nothing
 // ever removes.
-func (kdb *KeyDB) publishRolloverCDS(ctx context.Context, zd *ZoneData, snap *RolloverTargetKeySnapshot, requireRange bool) dsEngineResult {
+func (kdb *KeyDB) publishRolloverCDS(ctx context.Context, zd *ZoneData, target *DSTarget, requireRange bool) dsEngineResult {
 	child := dns.Fqdn(zd.ZoneName)
-	var (
-		cds       []dns.RR
-		low, high int
-		idxOK     bool
-		err       error
-	)
-	if snap != nil {
-		cds, low, high, idxOK, err = cdsSetFromSnapshot(snap, child)
-	} else {
-		cds, low, high, idxOK, err = ComputeTargetCDSSetForZone(kdb, child)
+	if target == nil {
+		t, err := LoadDSTarget(kdb, child)
+		if err != nil {
+			return dsEngineResult{err: err}
+		}
+		target = t
 	}
+	low, high, idxOK := target.IndexLow, target.IndexHigh, target.IndexRangeKnown
+	cds, err := target.CDSSet(child)
 	if err != nil {
 		return dsEngineResult{err: err}
 	}
@@ -320,15 +318,57 @@ func (kdb *KeyDB) publishRolloverCDS(ctx context.Context, zd *ZoneData, snap *Ro
 	// would ever remove it. A CDS whose claim cannot be recorded is taken back
 	// down instead, for the same reason.
 	if idxOK {
-		if err := setPublishedCdsRange(kdb, child, low, high); err != nil {
+		if err := currentKeyLifecycle().CDSPublished(kdb, child, low, high, true); err != nil {
 			return dsEngineResult{err: zd.withdrawUnclaimedCDS(ctx, kdb, fmt.Errorf("persist CDS range: %w", err))}
 		}
-	} else if err := clearPublishedCdsRange(kdb, child); err != nil {
+	} else if err := currentKeyLifecycle().CDSPublished(kdb, child, 0, 0, false); err != nil {
 		return dsEngineResult{err: fmt.Errorf("clear CDS range: %w", err)}
 	}
 	lgDSEngine.Debug("published the rollover target's CDS", "zone", child, "keyids", cdsKeyids(cds),
 		"index_low", low, "index_high", high, "index_known", idxOK)
 	return dsEngineResult{cds: cds, low: low, high: high, rangeKnown: idxOK}
+}
+
+// CleanupCdsAfterConfirm releases the rollover engine's CDS-RRset
+// ownership on the child zone, with compare-on-cleanup to avoid
+// unpublishing CDS that another caller (general delegation-sync) has
+// taken over. Called from three trigger sites:
+//
+//  1. confirmed observation in pending-parent-observe — primary path
+//     for steady-state NOTIFY-pushed rollovers (publish, observe,
+//     confirm, clean up).
+//  2. start of any push attempt that won't republish CDS — handles
+//     parent-side scheme transitions mid-rollover (NOTIFY→UPDATE-only
+//     flips, DSYNC withdrawn, ...) so CDS doesn't sit orphaned for
+//     the duration of an outage.
+//  3. terminal hardfail — to be wired when the rollover state machine
+//     adds a terminal-hardfail site. Today the post-overhaul model is
+//     indefinite softfail; no such site exists yet.
+//
+// The DS engine owns the CDS RRset, so this is a request to it; the work
+// is the key lifecycle's (KeyLifecycle.ReleaseCDS), on the engine's
+// goroutine.
+//
+// All three triggers are best-effort: on any error, log WARN and
+// return without escalating. CDS RRset is not on any rollover-critical
+// path; an orphaned CDS will eventually be replaced by the general
+// delegation-sync path or by another rollover attempt.
+func CleanupCdsAfterConfirm(ctx context.Context, zd *ZoneData, kdb *KeyDB) {
+	if err := ReleaseRolloverCDSClaim(ctx, zd, kdb); err != nil {
+		lgSigner.Warn("rollover: CleanupCdsAfterConfirm", "zone", dns.Fqdn(zd.ZoneName), "err", err)
+	}
+}
+
+// ReleaseRolloverCDSClaim is CleanupCdsAfterConfirm for a caller that must
+// know whether the release happened: the spawn of an algorithm roll from
+// the first DS publication does not go ahead while the old KSK's CDS may
+// still be served. nil means the claim is gone -- the CDS withdrawn, or
+// found to be someone else's and left to them.
+func ReleaseRolloverCDSClaim(ctx context.Context, zd *ZoneData, kdb *KeyDB) error {
+	if zd == nil || kdb == nil {
+		return nil
+	}
+	return kdb.askDSEngine(ctx, DSEngineRequest{cmd: dsCmdReleaseRolloverCDS, zd: zd}).err
 }
 
 // withdrawUnclaimedCDS takes down a CDS just published whose claim could not be
@@ -347,7 +387,7 @@ func (zd *ZoneData) withdrawUnclaimedCDS(ctx context.Context, kdb *KeyDB, cause 
 // go out: a parent that scans and finds nothing concludes there is nothing to do,
 // both ends report success, and the plan never tries UPDATE or API.
 func (kdb *KeyDB) ensureCDS(ctx context.Context, zd *ZoneData) dsEngineResult {
-	model := dsModelForZone(zd)
+	model := DSModelForZone(zd)
 	var cds []dns.RR
 	switch {
 	case zd.Option(OptMultiProvider):
@@ -364,7 +404,7 @@ func (kdb *KeyDB) ensureCDS(ctx context.Context, zd *ZoneData) dsEngineResult {
 				return dsEngineResult{err: err}
 			}
 			if intent.Known {
-				cds = cdsFromDS(zd.ZoneName, intent.Set)
+				cds = CdsFromDS(zd.ZoneName, intent.Set)
 				break
 			}
 		}
@@ -405,7 +445,7 @@ func (kdb *KeyDB) ensureCDS(ctx context.Context, zd *ZoneData) dsEngineResult {
 			return dsEngineResult{err: fmt.Errorf("zone %s: tdns does not manage this zone's keys"+
 				" and the zone serves no CDS, so there is no CDS to point the parent at", zd.ZoneName)}
 		}
-		cds = cdsFromDS(zd.ZoneName, intent.Set)
+		cds = CdsFromDS(zd.ZoneName, intent.Set)
 	}
 	if len(cds) == 0 {
 		return dsEngineResult{err: fmt.Errorf("zone %s: no key warrants a DS; withdrawing the DS through CDS"+
@@ -416,7 +456,7 @@ func (kdb *KeyDB) ensureCDS(ctx context.Context, zd *ZoneData) dsEngineResult {
 	// another journal row. After a follow-keys change the parent is still
 	// behind, so every explicit sync that follows one would do exactly that.
 	// The CDNSKEY that goes with it counts too (#753).
-	if served, err := currentCdsTuples(zd); err == nil && cdsTupleSetsEqual(cdsTuplesOf(cds), served) {
+	if served, err := CurrentCdsTuples(zd); err == nil && CdsTupleSetsEqual(cdsTuplesOf(cds), served) {
 		if inStep, err := zd.cdnskeyInStep(kdb, cds); err == nil && inStep {
 			lgDSEngine.Debug("the CDS for delegation sync is already served", "zone", zd.ZoneName,
 				"keyids", cdsKeyids(cds))
@@ -451,10 +491,10 @@ func (kdb *KeyDB) ensureCDS(ctx context.Context, zd *ZoneData) dsEngineResult {
 // kdb.dsSyncPending.
 func (kdb *KeyDB) followKeysWithCDS(ctx context.Context, zd *ZoneData) {
 	owned := ownedZoneSignedHere(zd)
-	if !owned && (zd.Option(OptMultiProvider) || dsModelForZone(zd) != DSModelNone) {
+	if !owned && (zd.Option(OptMultiProvider) || DSModelForZone(zd) != DSModelNone) {
 		return
 	}
-	current, err := currentCdsTuples(zd)
+	current, err := CurrentCdsTuples(zd)
 	if errors.Is(err, ErrZoneNotReady) {
 		// A zone's first signing marks it before the zone is Ready. Not an
 		// error: the next hint, or the backstop a tick later, runs it again.
@@ -500,10 +540,10 @@ func (kdb *KeyDB) followKeysWithCDS(ctx context.Context, zd *ZoneData) {
 		lgDSEngine.Info("CDS withdrawn: no key warrants a DS any more", "zone", zd.ZoneName)
 		return
 	}
-	want := cdsFromDS(zd.ZoneName, intent.Set)
+	want := CdsFromDS(zd.ZoneName, intent.Set)
 	// The parent is told only when the CDS changed: a CDNSKEY brought in step
 	// with an unchanged CDS asks the parent for nothing new.
-	changed := !cdsTupleSetsEqual(cdsTuplesOf(want), current)
+	changed := !CdsTupleSetsEqual(cdsTuplesOf(want), current)
 	cdnskeyInStep, err := zd.cdnskeyInStep(kdb, want)
 	if err != nil {
 		lgDSEngine.Warn("could not read the published CDNSKEY", "zone", zd.ZoneName, "err", err)
@@ -516,7 +556,7 @@ func (kdb *KeyDB) followKeysWithCDS(ctx context.Context, zd *ZoneData) {
 		}
 		if changed {
 			lgDSEngine.Info("CDS brought in step with the keys", "zone", zd.ZoneName,
-				"was", tupleKeyids(current), "now", cdsKeyids(want))
+				"was", TupleKeyids(current), "now", cdsKeyids(want))
 		} else {
 			lgDSEngine.Info("CDNSKEY brought in step with the CDS", "zone", zd.ZoneName, "keyids", cdsKeyids(want))
 		}
@@ -538,7 +578,7 @@ func (kdb *KeyDB) followKeysWithCDS(ctx context.Context, zd *ZoneData) {
 func cdsAlwaysPublishedLocked(zd *ZoneData) (always, settingIgnored bool) {
 	// A multi-provider zone's CDS is its owner's DS set (ownedZoneCDS), not
 	// this rule's.
-	if !zd.signsHere() || zd.Option(OptMultiProvider) || dsModelForZone(zd) != DSModelNone {
+	if !zd.SignsHere() || zd.Option(OptMultiProvider) || DSModelForZone(zd) != DSModelNone {
 		return false, false
 	}
 	if zd.DnssecPolicy != nil && zd.DnssecPolicy.SuppressCDS {
@@ -616,14 +656,14 @@ func queueExplicitSync(zd *ZoneData) bool {
 	}
 }
 
-// markZonesForDSEngine is the DS engine's backstop (§1.2 (b)): at the end of
+// MarkZonesForDSEngine is the DS engine's backstop (§1.2 (b)): at the end of
 // every key state worker tick it marks every zone the engine follows, so a
 // change to a key row that no hint reported -- the DS reconciliation after a
 // policy bind, an owner's UpdateKeyRow, a purge, an edit made to the database
 // outside tdns -- reaches the CDS within a tick. It also retries a pending
 // send (tellParentIfDue). The marks coalesce, and the engine publishes only
 // when the CDS differs from the intent, so a tick costs a comparison per zone.
-func markZonesForDSEngine(ctx context.Context, kdb *KeyDB) {
+func MarkZonesForDSEngine(ctx context.Context, kdb *KeyDB) {
 	if kdb == nil {
 		return
 	}
@@ -640,7 +680,7 @@ func markZonesForDSEngine(ctx context.Context, kdb *KeyDB) {
 // dsEngineFollows reports whether followKeysWithCDS has anything to do for zd.
 func (zd *ZoneData) dsEngineFollows() bool {
 	zd.mu.Lock()
-	model := dsModelForZone(zd)
+	model := DSModelForZone(zd)
 	always, _ := cdsAlwaysPublishedLocked(zd)
 	zd.mu.Unlock()
 	switch {
@@ -691,13 +731,13 @@ func (zd *ZoneData) publishCDSAndWait(ctx context.Context, kdb *KeyDB, cds []dns
 	if err := kdb.applyInternalUpdateAndWait(ctx, zd, actions); err != nil {
 		return fmt.Errorf("publishing the CDS for %s: %w", zd.ZoneName, err)
 	}
-	got, err := currentCdsTuples(zd)
+	got, err := CurrentCdsTuples(zd)
 	if err != nil {
 		return fmt.Errorf("publishing the CDS for %s: reading it back: %w", zd.ZoneName, err)
 	}
-	if !cdsTupleSetsEqual(cdsTuplesOf(cds), got) {
+	if !CdsTupleSetsEqual(cdsTuplesOf(cds), got) {
 		return fmt.Errorf("publishing the CDS for %s: the update was accepted but the zone serves"+
-			" CDS for keyids %v, not the requested %v", zd.ZoneName, tupleKeyids(got), cdsKeyids(cds))
+			" CDS for keyids %v, not the requested %v", zd.ZoneName, TupleKeyids(got), cdsKeyids(cds))
 	}
 	served, err := servedCdnskeyRRs(zd)
 	if err != nil {
@@ -716,13 +756,13 @@ func (zd *ZoneData) unpublishCDSAndWait(ctx context.Context, kdb *KeyDB) error {
 	if err := kdb.applyInternalUpdateAndWait(ctx, zd, []dns.RR{cdsDeleteRR(zd.ZoneName), cdnskeyDeleteRR(zd.ZoneName)}); err != nil {
 		return fmt.Errorf("withdrawing the CDS for %s: %w", zd.ZoneName, err)
 	}
-	got, err := currentCdsTuples(zd)
+	got, err := CurrentCdsTuples(zd)
 	if err != nil {
 		return fmt.Errorf("withdrawing the CDS for %s: reading it back: %w", zd.ZoneName, err)
 	}
 	if len(got) != 0 {
 		return fmt.Errorf("withdrawing the CDS for %s: the update was accepted but the zone still serves"+
-			" CDS for keyids %v", zd.ZoneName, tupleKeyids(got))
+			" CDS for keyids %v", zd.ZoneName, TupleKeyids(got))
 	}
 	if served, err := servedCdnskeyRRs(zd); err != nil || len(served) != 0 {
 		return fmt.Errorf("withdrawing the CDS for %s: the zone still serves %d CDNSKEY records (%v)",
@@ -774,7 +814,7 @@ func cdsDeleteRR(zone string) dns.RR {
 	return anti
 }
 
-// cdsFromDS is the CDS RRset asking the parent for dsSet.
+// CdsFromDS is the CDS RRset asking the parent for dsSet.
 // ownedZoneSignedHere: a multi-provider zone whose key lifecycle is owned
 // and which this instance signs, so its served zone carries the CDS the
 // owner's DS set says (key lifecycle ownership design §4.1, arrow 1). The
@@ -819,10 +859,10 @@ func ownedZoneCDSIn(zd *ZoneData, opts map[ZoneOption]bool) []dns.RR {
 	if !intent.Known {
 		return nil
 	}
-	return cdsFromDS(zd.ZoneName, intent.Set)
+	return CdsFromDS(zd.ZoneName, intent.Set)
 }
 
-func cdsFromDS(zone string, dsSet []dns.RR) []dns.RR {
+func CdsFromDS(zone string, dsSet []dns.RR) []dns.RR {
 	out := make([]dns.RR, 0, len(dsSet))
 	for _, rr := range dsSet {
 		ds, ok := rr.(*dns.DS)
@@ -853,22 +893,22 @@ func servedCDSRRs(zd *ZoneData) ([]dns.RR, error) {
 	return apex.RRtypes.GetOnlyRRSet(dns.TypeCDS).RRs, nil
 }
 
-// cdsTuplesOf is the comparison set of a CDS RRset (see cdsTuple).
-func cdsTuplesOf(rrs []dns.RR) map[cdsTuple]struct{} {
-	out := make(map[cdsTuple]struct{}, len(rrs))
+// cdsTuplesOf is the comparison set of a CDS RRset (see CdsTuple).
+func cdsTuplesOf(rrs []dns.RR) map[CdsTuple]struct{} {
+	out := make(map[CdsTuple]struct{}, len(rrs))
 	for _, rr := range rrs {
 		c, ok := rr.(*dns.CDS)
 		if !ok {
 			continue
 		}
-		out[newCdsTuple(c.DS.KeyTag, c.DS.Algorithm, c.DS.DigestType, c.DS.Digest)] = struct{}{}
+		out[NewCdsTuple(c.DS.KeyTag, c.DS.Algorithm, c.DS.DigestType, c.DS.Digest)] = struct{}{}
 	}
 	return out
 }
 
-// tupleKeyids lists the key tags in a CDS comparison set, sorted, for logs and
+// TupleKeyids lists the key tags in a CDS comparison set, sorted, for logs and
 // errors.
-func tupleKeyids(set map[cdsTuple]struct{}) []uint16 {
+func TupleKeyids(set map[CdsTuple]struct{}) []uint16 {
 	out := make([]uint16, 0, len(set))
 	for t := range set {
 		out = append(out, t.KeyTag)

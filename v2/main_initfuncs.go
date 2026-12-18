@@ -370,6 +370,9 @@ func (conf *Config) StartScanner(ctx context.Context, apirouter *mux.Router) err
 
 // StartAuth starts subsystems for tdns-auth
 func (conf *Config) StartAuth(ctx context.Context, apirouter *mux.Router) error {
+	if !keyLifecycleRegistered() {
+		return fmt.Errorf("StartAuth: no key lifecycle registered (keylifecycle.Register)")
+	}
 	StartEngine(&Globals.App, "APIdispatcher", func() error { return APIdispatcher(conf, apirouter, conf.Internal.APIStopCh) })
 	// The DSYNC API listener, if the parent offers that scheme. Its own
 	// socket and its own auth, deliberately not a subtree of the management
@@ -405,7 +408,7 @@ func (conf *Config) StartAuth(ctx context.Context, apirouter *mux.Router) error 
 	StartEngine(&Globals.App, "NotifyHandler", func() error { return NotifyHandler(ctx, conf) })
 	StartEngine(&Globals.App, "DnsEngine", func() error { return DnsEngine(ctx, conf) })
 	StartEngineNoError(&Globals.App, "ResignerEngine", func() { ResignerEngine(ctx, conf.Internal.ResignQ) })
-	StartEngine(&Globals.App, "KeyStateWorker", func() error { return KeyStateWorker(ctx, conf) })
+	StartEngine(&Globals.App, "KeyStateWorker", func() error { return currentKeyLifecycle().Run(ctx, conf) })
 
 	// RefreshEngine is now running and draining RefreshZoneCh, so persisted
 	// dynamic zones can be loaded with a blocking enqueue (no drop).

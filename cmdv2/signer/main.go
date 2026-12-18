@@ -15,6 +15,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 
 	tdns "github.com/johanix/tdns/v2"
+	keylifecycle "github.com/johanix/tdns/v2/keylifecycle"
 )
 
 // tdns-signer is tdns-auth under a different name, so that a signer and an
@@ -91,6 +92,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// tdns's own key lifecycle: the key state worker, the rollover
+	// engine and its API routes.
+	keylifecycle.Register()
+
 	conf := &tdns.Conf
 	err := conf.MainInit(ctx, "") // Empty string means derive from Globals.App.Name
 	if err != nil {
@@ -107,10 +112,10 @@ func main() {
 		// --offline writers detect a live daemon and refuse to race
 		// the rollover tick. Failing to write it means that gate is
 		// silently disabled, so we treat it as a startup error.
-		if err := tdns.WriteRolloverDaemonSentinel(conf.Internal.KeyDB); err != nil {
+		if err := keylifecycle.WriteRolloverDaemonSentinel(conf.Internal.KeyDB); err != nil {
 			tdns.Shutdowner(conf, fmt.Sprintf("error writing rollover daemon sentinel: %v", err))
 		}
-		defer tdns.ClearRolloverDaemonSentinel(conf.Internal.KeyDB)
+		defer keylifecycle.ClearRolloverDaemonSentinel(conf.Internal.KeyDB)
 	}
 
 	apirouter, err := conf.SetupAPIRouter(ctx)

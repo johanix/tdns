@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -47,6 +48,123 @@ type KeyLifecycleOwner interface {
 	DSIntent(zd *ZoneData, digest uint8) (DSIntent, error)
 }
 
+// KeyLifecycle is tdns's own key lifecycle (the key state worker and the
+// rollover engine) as the rest of tdns sees it: what signing, the keystore,
+// the API, the DS engine and delegation sync ask of it or tell it. It runs
+// the key lifecycle of every zone that no KeyLifecycleOwner claims.
+//
+// It sits in a slot of its own, the default, beside the claiming owner's, so
+// that tdns's engine and an owner are registered together. An owner does not
+// implement it: tdns asks it nothing of this kind, since tdns runs none of
+// its own lifecycle paths for a zone it claims. The ownership guards
+// (ZoneOwned and the others) ask the claimer only.
+type KeyLifecycle interface {
+	// Run runs the lifecycle until ctx ends.
+	Run(ctx context.Context, conf *Config) error
+
+	// HoldZone keeps the lifecycle from moving the zone's keys until release
+	// is called: what a policy change holds from reading the zone's binding
+	// to the end of its bind.
+	HoldZone(zone string) (release func())
+
+	// PolicyChangeWait says what key work in hand a rebind of zd's DNSSEC
+	// policy from 'from' to 'to' has to wait for, as a sentence for the
+	// operator, or "" when there is none. note is what the operator should be
+	// told about a change that goes ahead. source is who asks: the command
+	// waits only for work that the change of a role's algorithm would cut
+	// across, the config for any rollover in flight.
+	PolicyChangeWait(kdb *KeyDB, zd *ZoneData, from, to *DnssecPolicy, source PolicyApplySource) (wait, note string, err error)
+
+	// KSKRoll is the zone's KSK rollover as signing and the keystore read it.
+	KSKRoll(kdb *KeyDB, zone string) (KSKRollInfo, error)
+
+	// NextKSKRoll is when the zone's next KSK rollover is due, for the
+	// signature clamp. ok is false when none is scheduled: no policy or one
+	// without a rollover method, no active KSK, a rollover in progress, or a
+	// KSK lifetime that never ends.
+	NextKSKRoll(kdb *KeyDB, zone string, pol *DnssecPolicy) (at time.Time, ok bool, err error)
+
+	// OwnsDS reports whether the lifecycle has zd's DS RRset in hand, so that
+	// delegation sync leaves it alone.
+	OwnsDS(zd *ZoneData) bool
+
+	// KSKBootstrapped: the zone's first KSK, keyid, was made straight into
+	// active under pol.
+	KSKBootstrapped(kdb *KeyDB, zone string, keyid uint16, pol *DnssecPolicy) error
+
+	// ZSKActivatedTx: inside tx, the ZSK keyid was made active by a roll by
+	// hand.
+	ZSKActivatedTx(tx *Tx, zone string, keyid uint16) error
+
+	// ZoneLoaded: zd was loaded for the first time.
+	ZoneLoaded(ctx context.Context, zd *ZoneData)
+
+	// KeyIndexes is the lifecycle's index of each of the zone's keys that
+	// has one: the order the keys entered its pipeline. The DS target is in
+	// this order, and its range of indexes is the lifecycle's claim on a CDS
+	// published for it (LoadDSTarget).
+	KeyIndexes(kdb *KeyDB, zone string) (map[uint16]int, error)
+
+	// What the DS delivery reports. low and high are the index range of the
+	// DS target it worked from; known is false when not every one of its
+	// keys has an index.
+
+	// CDSPublished: the DS engine published the rollover target's CDS.
+	CDSPublished(kdb *KeyDB, zone string, low, high int, known bool) error
+	// ReleaseCDS is the DS engine's work on a release of the lifecycle's
+	// claim on the CDS (CleanupCdsAfterConfirm), run on the engine's
+	// goroutine.
+	ReleaseCDS(ctx context.Context, zd *ZoneData, kdb *KeyDB) error
+	// DSSubmitted: the parent accepted the target's DS set, by UPDATE or API.
+	DSSubmitted(kdb *KeyDB, zone string, low, high int, known bool) error
+	// CDSNotified: the parent acknowledged a NOTIFY for the CDS of keyids.
+	CDSNotified(kdb *KeyDB, zone string, keyids []uint16, at time.Time) error
+	// ParentDsyncSeen: the parent's DSYNC RRset offers UPDATE, NOTIFY.
+	ParentDsyncSeen(kdb *KeyDB, zone string, update, notify bool) error
+}
+
+// KSKRollInfo is a zone's KSK rollover as signing and the keystore read it.
+type KSKRollInfo struct {
+	// InProgress: a KSK rollover is in progress.
+	InProgress bool
+	// AlgFrom is the algorithm that an in-flight KSK algorithm rollover
+	// drains, and AlgOldHead that roll's old-algorithm head KSK. Both are 0
+	// when no algorithm rollover is in flight.
+	AlgFrom    uint8
+	AlgOldHead uint16
+}
+
+var (
+	keyLifecycleMu sync.RWMutex
+	keyLifecycle   KeyLifecycle
+)
+
+// RegisterKeyLifecycle installs l as the default key lifecycle, replacing
+// whatever was registered before. Register before MainInit. tdns's own is
+// the keylifecycle package (keylifecycle.Register).
+func RegisterKeyLifecycle(l KeyLifecycle) {
+	keyLifecycleMu.Lock()
+	defer keyLifecycleMu.Unlock()
+	keyLifecycle = l
+}
+
+// currentKeyLifecycle is the registered default lifecycle, or one that does
+// nothing (noKeyLifecycle) while none is.
+func currentKeyLifecycle() KeyLifecycle {
+	keyLifecycleMu.RLock()
+	defer keyLifecycleMu.RUnlock()
+	if keyLifecycle == nil {
+		return noKeyLifecycle{}
+	}
+	return keyLifecycle
+}
+
+func keyLifecycleRegistered() bool {
+	keyLifecycleMu.RLock()
+	defer keyLifecycleMu.RUnlock()
+	return keyLifecycle != nil
+}
+
 // ErrZoneOwned is in every refusal of a lifecycle verb on an owned zone.
 var ErrZoneOwned = errors.New("the zone's key lifecycle is owned")
 
@@ -76,9 +194,9 @@ func currentKeyLifecycleOwner() KeyLifecycleOwner {
 	return keyLifecycleOwner
 }
 
-// zoneOwned is the ownership test: OptMultiProvider, an owner, and its
+// ZoneOwned is the ownership test: OptMultiProvider, an owner, and its
 // answer. Every lifecycle path and every refused verb asks it.
-func zoneOwned(zd *ZoneData) bool {
+func ZoneOwned(zd *ZoneData) bool {
 	if zd == nil || !zd.Option(OptMultiProvider) {
 		return false
 	}
@@ -86,7 +204,7 @@ func zoneOwned(zd *ZoneData) bool {
 	return o != nil && o.Owns(zd)
 }
 
-// zoneOwnedIn is zoneOwned with OptMultiProvider read from opts, the options
+// zoneOwnedIn is ZoneOwned with OptMultiProvider read from opts, the options
 // the caller took, so that it agrees with the caller's other reads of them.
 func zoneOwnedIn(zd *ZoneData, opts map[ZoneOption]bool) bool {
 	if zd == nil || !opts[OptMultiProvider] {
@@ -96,19 +214,19 @@ func zoneOwnedIn(zd *ZoneData, opts map[ZoneOption]bool) bool {
 	return o != nil && o.Owns(zd)
 }
 
-// zoneOwnedByName is zoneOwned for the keystore functions, which are keyed
+// ZoneOwnedByName is ZoneOwned for the keystore functions, which are keyed
 // by zone name; a zone that is not loaded is not owned.
-func zoneOwnedByName(zone string) (*ZoneData, bool) {
+func ZoneOwnedByName(zone string) (*ZoneData, bool) {
 	zd, ok := Zones.Get(dns.Fqdn(zone))
 	if !ok || zd == nil {
 		return nil, false
 	}
-	return zd, zoneOwned(zd)
+	return zd, ZoneOwned(zd)
 }
 
-// ownedRefusal is the error a lifecycle verb returns on an owned zone: it
+// OwnedRefusal is the error a lifecycle verb returns on an owned zone: it
 // names the owner and the owner's command for the verb.
-func ownedRefusal(zd *ZoneData, verb string) error {
+func OwnedRefusal(zd *ZoneData, verb string) error {
 	o := currentKeyLifecycleOwner()
 	name, cmd := "its owner", ""
 	if o != nil {
@@ -120,14 +238,14 @@ func ownedRefusal(zd *ZoneData, verb string) error {
 	return fmt.Errorf("%w: zone %s: %s runs its key lifecycle; use `%s`", ErrZoneOwned, zd.ZoneName, name, cmd)
 }
 
-// keysOfUnownedZones drops the keys of owned zones from a global walk's list.
-func keysOfUnownedZones(keys []DnssecKeyWithTimestamps) []DnssecKeyWithTimestamps {
+// KeysOfUnownedZones drops the keys of owned zones from a global walk's list.
+func KeysOfUnownedZones(keys []DnssecKeyWithTimestamps) []DnssecKeyWithTimestamps {
 	if currentKeyLifecycleOwner() == nil {
 		return keys
 	}
 	out := keys[:0]
 	for _, k := range keys {
-		if _, owned := zoneOwnedByName(k.ZoneName); !owned {
+		if _, owned := ZoneOwnedByName(k.ZoneName); !owned {
 			out = append(out, k)
 		}
 	}
@@ -190,7 +308,7 @@ func SetZonePolicyForOwner(ctx context.Context, zd *ZoneData, kdb *KeyDB, policy
 	if zd == nil {
 		return "", fmt.Errorf("owner policy-set: no zone")
 	}
-	if !zoneOwned(zd) {
+	if !ZoneOwned(zd) {
 		return "", fmt.Errorf("owner policy-set: zone %s: its key lifecycle is not owned; policy-set applies", zd.ZoneName)
 	}
 	policyName = strings.TrimSpace(policyName)
@@ -204,7 +322,7 @@ func SetZonePolicyForOwner(ctx context.Context, zd *ZoneData, kdb *KeyDB, policy
 	if pol.Error != "" {
 		return "", fmt.Errorf("owner policy-set: DNSSEC policy %q is broken: %s", policyName, pol.Error)
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return "", fmt.Errorf("owner policy-set: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 	zd.mu.Lock()

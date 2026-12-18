@@ -17,6 +17,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	tdns "github.com/johanix/tdns/v2"
+	keylifecycle "github.com/johanix/tdns/v2/keylifecycle"
 )
 
 // newAutoRolloverValidateCmd returns the `auto-rollover validate`
@@ -261,7 +262,7 @@ func renderValidateReport(cfgPath, zone, policyName string, pol *tdns.DnssecPoli
 	fmt.Println("Cache-flush invariants:")
 
 	// E5
-	r := tdns.CheckE5(pol)
+	r := keylifecycle.CheckE5(pol)
 	switch {
 	case !r.Failed():
 		fmt.Println("  E5  retirement_period sizing       PASS")
@@ -276,7 +277,7 @@ func renderValidateReport(cfgPath, zone, policyName string, pol *tdns.DnssecPoli
 		fmt.Println("  E11 production headroom            SKIP  (DS TTL unknown)")
 	} else {
 		// E10
-		r := tdns.CheckE10(pol, dsTTL)
+		r := keylifecycle.CheckE10(pol, dsTTL)
 		switch {
 		case !r.Failed():
 			fmt.Println("  E10 cache-flush vs cadence         PASS")
@@ -287,7 +288,7 @@ func renderValidateReport(cfgPath, zone, policyName string, pol *tdns.DnssecPoli
 		}
 
 		// E11
-		r = tdns.CheckE11(pol, dsTTL)
+		r = keylifecycle.CheckE11(pol, dsTTL)
 		switch {
 		case !r.Failed():
 			fmt.Println("  E11 production headroom            PASS")

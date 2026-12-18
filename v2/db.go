@@ -17,14 +17,14 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-// keystoreBusyTimeoutMs is how long a keystore statement waits for a lock that
+// KeystoreBusyTimeoutMs is how long a keystore statement waits for a lock that
 // another connection holds before it fails with "database is locked". The same
 // bound is how long KeyDB.Begin waits for another transaction's Ctx to clear.
-const keystoreBusyTimeoutMs = 5000
+const KeystoreBusyTimeoutMs = 5000
 
 // keystoreBeginWait is how long Begin waits for an in-progress transaction.
 // Tests may shorten it; production keeps the busy-timeout bound.
-var keystoreBeginWait = time.Duration(keystoreBusyTimeoutMs) * time.Millisecond
+var keystoreBeginWait = time.Duration(KeystoreBusyTimeoutMs) * time.Millisecond
 
 // ErrKeyDBBusy is Begin's error when another transaction did not end within
 // keystoreBeginWait. It says nothing about the request that waited: the same
@@ -32,7 +32,7 @@ var keystoreBeginWait = time.Duration(keystoreBusyTimeoutMs) * time.Millisecond
 // later should.
 var ErrKeyDBBusy = errors.New("KeyDB.Begin timed out waiting")
 
-// keystoreDSN is the DSN NewKeyDB opens the sqlite keystore at path with.
+// KeystoreDSN is the DSN NewKeyDB opens the sqlite keystore at path with.
 // The options apply to every connection the pool opens:
 //
 //   - _busy_timeout: a statement that meets a lock waits this long for it.
@@ -48,12 +48,12 @@ var ErrKeyDBBusy = errors.New("KeyDB.Begin timed out waiting")
 // driver's option split would read as syntax are escaped. An absolute path
 // gets an empty authority (file:///...), so a path that starts with "//" is
 // not read as a host.
-func keystoreDSN(path string) string {
+func KeystoreDSN(path string) string {
 	p := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path)
 	if strings.HasPrefix(p, "/") {
 		p = "//" + p
 	}
-	return fmt.Sprintf("file:%s?_busy_timeout=%d&_txlock=immediate", p, keystoreBusyTimeoutMs)
+	return fmt.Sprintf("file:%s?_busy_timeout=%d&_txlock=immediate", p, KeystoreBusyTimeoutMs)
 }
 
 func (tx *Tx) Commit() error {
@@ -208,13 +208,13 @@ func dbSetupTables(db *sql.DB) bool {
 		}
 	}
 
-	dbMigrateSchema(db)
+	DBMigrateSchema(db)
 	dbMigrateData(db)
 	return false
 }
 
 // dbMigrateData performs one-shot data-shape migrations that need to
-// run after dbMigrateSchema has ensured the column shape is correct.
+// run after DBMigrateSchema has ensured the column shape is correct.
 // Each block must be idempotent: re-running on an already-migrated
 // database is a no-op.
 func dbMigrateData(db *sql.DB) {
@@ -222,7 +222,7 @@ func dbMigrateData(db *sql.DB) {
 	// The old single-state code stamped standby_at when the engine
 	// moved a key into the served zone DNSKEY RRset — what the new
 	// state machine calls published_at.
-	if dbColumnExists(db, "RolloverKeyState", "published_at") {
+	if DBColumnExists(db, "RolloverKeyState", "published_at") {
 		_, err := db.Exec(`UPDATE RolloverKeyState
 SET published_at = standby_at
 WHERE published_at IS NULL AND standby_at IS NOT NULL AND standby_at != ''`)
@@ -268,7 +268,7 @@ WHERE state = 'standby' AND (CAST(flags AS INTEGER) & 1) = 1
 	//
 	// Idempotence: gated on applied_policy being unset, so a re-run (or a later
 	// applied_* write) is never overwritten.
-	if dbColumnExists(db, "ZonePolicyOverride", "applied_policy") {
+	if DBColumnExists(db, "ZonePolicyOverride", "applied_policy") {
 		_, err := db.Exec(`UPDATE ZonePolicyOverride
 SET applied_policy = policy,
     applied_source = 'command',
@@ -291,9 +291,9 @@ WHERE policy IS NOT NULL AND policy != ''
 	}
 }
 
-// dbMigrateSchema adds columns that may be missing from tables created by older schema versions.
+// DBMigrateSchema adds columns that may be missing from tables created by older schema versions.
 // Uses ALTER TABLE ADD COLUMN which is a no-op if the column already exists (SQLite ignores duplicates via error check).
-func dbMigrateSchema(db *sql.DB) {
+func DBMigrateSchema(db *sql.DB) {
 	migrations := []struct {
 		table  string
 		column string
@@ -426,7 +426,7 @@ func dbMigrateSchema(db *sql.DB) {
 	}
 
 	for _, m := range migrations {
-		if dbColumnExists(db, m.table, m.column) {
+		if DBColumnExists(db, m.table, m.column) {
 			continue
 		}
 		_, err := db.Exec(m.ddl)
@@ -448,8 +448,8 @@ func validTableName(name string) bool {
 	return len(name) > 0
 }
 
-// dbColumnExists checks whether a column exists in a table using PRAGMA table_info.
-func dbColumnExists(db *sql.DB, table, column string) bool {
+// DBColumnExists checks whether a column exists in a table using PRAGMA table_info.
+func DBColumnExists(db *sql.DB, table, column string) bool {
 	if !validTableName(table) {
 		return false
 	}
@@ -488,14 +488,14 @@ func NewKeyDB(dbfile string, force bool, options map[AuthOption]string) (*KeyDB,
 	if err := os.Chmod(dbfile, 0664); err != nil {
 		return nil, fmt.Errorf("NewKeyDB: TDNS Error trying to ensure that db %s is writable: %v", dbfile, err)
 	}
-	db, err := sql.Open("sqlite3", keystoreDSN(dbfile))
+	db, err := sql.Open("sqlite3", KeystoreDSN(dbfile))
 	if err != nil {
 		return nil, fmt.Errorf("NewKeyDB: TDNS Error from sql.Open: %v", err)
 	}
 	// WAL: readers do not hold off a writer's commit, and a writer does not
 	// block readers. In the rollback journal a commit waits for every reader
 	// to finish, and every key-row write is followed by a keystore read
-	// (republishSigningKeysForZone). The mode is stored in the file, so it is
+	// (RepublishSigningKeysForZone). The mode is stored in the file, so it is
 	// set once here rather than in the DSN, where every new pooled connection
 	// would set it again; an older keystore switches on its first open. Recent
 	// commits live in the -wal file next to the keystore until a checkpoint

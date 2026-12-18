@@ -147,7 +147,7 @@ BEGIN INSERT INTO KeystoreWriteLog (op, zonename, keyid) VALUES ('update', NEW.z
 		`CREATE TRIGGER IF NOT EXISTS KeystoreWriteLog_delete AFTER DELETE ON DnssecKeyStore
 BEGIN INSERT INTO KeystoreWriteLog (op, zonename, keyid) VALUES ('delete', OLD.zonename, OLD.keyid); END`,
 	}
-	if dbColumnExists(kdb.DB, "DnssecKeyStore", "pub") {
+	if DBColumnExists(kdb.DB, "DnssecKeyStore", "pub") {
 		stmts = append(stmts, `CREATE TRIGGER IF NOT EXISTS DnssecKeyStore_flags_guard
 BEFORE UPDATE OF state ON DnssecKeyStore FOR EACH ROW
 WHEN NEW.pub IS NULL OR NEW.sign IS NULL

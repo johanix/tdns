@@ -169,7 +169,7 @@ func checkKeyRows(zone string, rows []keyRowView) []KeyInvariantViolation {
 			k := r.role() + " " + r.AlgName
 			signers[k] = append(signers[k], r.Keyid)
 		}
-		if f, ok := keyFlagsForState(r.State); !ok {
+		if f, ok := KeyFlagsForState(r.State); !ok {
 			add("I9", r.Keyid, fmt.Sprintf("state %q is not in the flag table", r.State))
 		} else if r.Pub.Valid && r.Sign.Valid && (r.pub() != f.Pub || r.signs() != f.Sign) {
 			add("I9", r.Keyid, fmt.Sprintf("state %s has pub=%d sign=%d, the table says pub=%d sign=%d",

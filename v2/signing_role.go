@@ -275,7 +275,7 @@ func (zd *ZoneData) switchToSigningLocked(ctx context.Context, minSerial uint32)
 			return "", 0, err
 		}
 	}
-	if zoneOwned(zd) {
+	if ZoneOwned(zd) {
 		dak, err := zd.KeyDB.GetDnssecKeys(zd.ZoneName, DnskeyStateActive)
 		if err != nil {
 			return "", 0, err

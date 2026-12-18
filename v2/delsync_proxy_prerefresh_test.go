@@ -1,10 +1,11 @@
 package tdns
 
 import (
-	"github.com/miekg/dns"
 	"log"
 	"os"
 	"testing"
+
+	"github.com/miekg/dns"
 )
 
 // The pre-refresh hook runs on a SCRATCH zone: FetchFromUpstream/FetchFromFile

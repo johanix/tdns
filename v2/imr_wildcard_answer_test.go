@@ -22,7 +22,7 @@ func TestOwnNSEC3ZoneWildcardAnswerValidates(t *testing.T) {
 	zd, _ := presignedSecondary(t, func(text string) string {
 		return dropRecords("", "NSEC")(text) + "example.\t3600\tIN\tNSEC3PARAM\t1 0 0 -\n"
 	})
-	if zd.signsHere() {
+	if zd.SignsHere() {
 		t.Fatal("test setup: the secondary signs")
 	}
 	upLog := &upstreamLog{}

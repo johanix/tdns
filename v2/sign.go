@@ -134,7 +134,7 @@ func sigValiditySeconds(pol *DnssecPolicy, rrtype uint16) uint32 {
 // with the very slices it went in with. On error *rrset is unchanged.
 func (zd *ZoneData) SignRRset(rrset *core.RRset, name string, dak *DnssecKeys, force bool, clamp *ClampParams) (bool, error) {
 
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return false, fmt.Errorf("SignRRset: zone %s does not allow signing (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 
@@ -311,7 +311,7 @@ func (zd *ZoneData) refreshActiveDnssecKeys(kdb *KeyDB, context string) (*Dnssec
 	return zd.ActiveDnssecKeys(), nil
 }
 
-// reconcileActiveKeyAlgorithms reconciles active keys against the zone's policy
+// ReconcileActiveKeyAlgorithms reconciles active keys against the zone's policy
 // algorithm. For a SAME-algorithm policy (the common case) it is a no-op. For an
 // algorithm MISMATCH the behavior is mode-aware (dnssec.completeness):
 //
@@ -335,22 +335,16 @@ func (zd *ZoneData) refreshActiveDnssecKeys(kdb *KeyDB, context string) (*Dnssec
 // the active set). Refusals are returned as errors so a background re-sign can
 // never silently run the unsafe swap — the entry layer is the front door, this
 // is the backstop.
-func (zd *ZoneData) reconcileActiveKeyAlgorithms(kdb *KeyDB, dak *DnssecKeys) (bool, error) {
+func (zd *ZoneData) ReconcileActiveKeyAlgorithms(kdb *KeyDB, dak *DnssecKeys) (bool, error) {
 	if zd.DnssecPolicy == nil || zd.DnssecPolicy.Mode == DnssecPolicyModeCSK {
 		return false, nil
 	}
 
 	relaxed := Conf.Internal.Completeness == CompletenessRelaxed
 
-	rolloverInProgress := false
-	var algRoll *KskAlgRollState
-	if row, err := LoadRolloverZoneRow(kdb, zd.ZoneName); err != nil {
+	roll, err := currentKeyLifecycle().KSKRoll(kdb, zd.ZoneName)
+	if err != nil {
 		return false, err
-	} else if row != nil {
-		rolloverInProgress = row.RolloverInProgress
-		if algRoll, err = kskAlgRollFromRow(row); err != nil {
-			return false, err
-		}
 	}
 
 	// KSK algorithm mismatch: never the legacy synchronous retire, which
@@ -365,7 +359,7 @@ func (zd *ZoneData) reconcileActiveKeyAlgorithms(kdb *KeyDB, dak *DnssecKeys) (b
 		if ksk.DnskeyRR.Algorithm == zd.DnssecPolicy.KSKAlgorithm {
 			continue
 		}
-		if algRoll != nil && ksk.DnskeyRR.Algorithm == algRoll.FromAlg {
+		if roll.AlgFrom != 0 && ksk.DnskeyRR.Algorithm == roll.AlgFrom {
 			continue
 		}
 		if zd.DnssecPolicy.Rollover.Method == RolloverMethodNone {
@@ -427,7 +421,7 @@ func (zd *ZoneData) reconcileActiveKeyAlgorithms(kdb *KeyDB, dak *DnssecKeys) (b
 				// Legitimate old-alg FIFO member during a relaxed roll.
 				continue
 			}
-			if role == "KSK" && (rolloverInProgress || (algRoll != nil && k.Algorithm == algRoll.FromAlg)) {
+			if role == "KSK" && (roll.InProgress || (roll.AlgFrom != 0 && k.Algorithm == roll.AlgFrom)) {
 				// The engine owns every KSK while a rollover is in flight,
 				// and the old-algorithm FIFO in particular during an
 				// algorithm roll (its spawn already froze the pipeline).
@@ -480,7 +474,7 @@ func (zd *ZoneData) reconcileActiveKeyAlgorithms(kdb *KeyDB, dak *DnssecKeys) (b
 var ErrDnssecPolicyNotBound = errors.New("no DNSSEC policy bound yet; cannot generate active keys")
 
 func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKeys, error) {
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return nil, fmt.Errorf("EnsureActiveDnssecKeys: zone %s does not allow signing (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 
@@ -494,7 +488,7 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 	// promotes, mints and reconciles; this path only reads. A role without
 	// an active key is one the owner has not released yet, which the
 	// publish path reads as "not yet".
-	if zoneOwned(zd) {
+	if ZoneOwned(zd) {
 		if len(dak.KSKs) == 0 || len(dak.ZSKs) == 0 {
 			return nil, fmt.Errorf("EnsureActiveDnssecKeys: zone %s: %w (its key lifecycle is owned)", zd.ZoneName, ErrKeyGenerationDeferred)
 		}
@@ -510,7 +504,7 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 	// (standby/published of a wrong algorithm) were removed, in which case we
 	// re-fetch the active set. On a same-algorithm zone this is an idempotent
 	// no-op, safe on every sign/re-sign.
-	if removed, err := zd.reconcileActiveKeyAlgorithms(kdb, dak); err != nil {
+	if removed, err := zd.ReconcileActiveKeyAlgorithms(kdb, dak); err != nil {
 		return nil, err
 	} else if removed {
 		dak, err = zd.refreshActiveDnssecKeys(kdb, "after algorithm reconcile")
@@ -601,7 +595,7 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 	// the nil deref (was a SIGSEGV) and return ErrDnssecPolicyNotBound instead,
 	// which the publish path reads as "not yet" rather than as a fault: the zone
 	// publishes unsigned and stays not Ready, and the policy apply signs it once
-	// syncZoneDnssecPolicyFromConfig binds. Note this fires only when keys are
+	// SyncZoneDnssecPolicyFromConfig binds. Note this fires only when keys are
 	// MISSING -- a restart has keys and a nil policy, and must sign. Test for a
 	// REAL ZSK (Flags 256), not just
 	// a non-empty dak.ZSKs: a KSK reused as CSK (Flags 257) is counted in dak.ZSKs
@@ -626,10 +620,9 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 			return nil, fmt.Errorf("EnsureActiveDnssecKeys: failed to generate KSK for zone %s: %v", zd.ZoneName, err)
 		}
 		lgSigner.Info("generated KSK", "msg", msg)
-		// Bootstrap KSK landed straight in active. Register in
-		// RolloverKeyState so rolloverDue and the K-step clamp scheduler
-		// can find an active_at timestamp. No-op for non-rollover zones.
-		if err := RegisterBootstrapActiveKSK(kdb, zd.ZoneName, pkc.KeyId, zd.DnssecPolicy.Rollover.Method, zd.DnssecPolicy.KSKAlgorithm); err != nil {
+		// Bootstrap KSK landed straight in active. Tell the key lifecycle,
+		// whose schedule starts from when the KSK became active.
+		if err := currentKeyLifecycle().KSKBootstrapped(kdb, zd.ZoneName, pkc.KeyId, zd.DnssecPolicy); err != nil {
 			return nil, fmt.Errorf("EnsureActiveDnssecKeys: register bootstrap KSK for zone %s keyid %d: %w", zd.ZoneName, pkc.KeyId, err)
 		}
 		// Invalidate cache and re-fetch active keys after KSK generation
@@ -712,7 +705,7 @@ func (zd *ZoneData) EnsureActiveDnssecKeys(kdb *KeyDB, zdLocked bool) (*DnssecKe
 //
 // Returns the count of RRSIGs written by the final pass.
 func (zd *ZoneData) ResignZone(ctx context.Context, kdb *KeyDB) (int, error) {
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return 0, fmt.Errorf("ResignZone: zone %s should not be signed here (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 	if zd.HasError(DnssecError) {
@@ -956,7 +949,7 @@ func (zd *ZoneData) stripZoneRRSIGsLocked(ctx context.Context, remove func(*dns.
 // At the end, is anything hass been signed, then we must end by bumping the
 // SOA Serial and resigning the SOA.
 func (zd *ZoneData) SignZone(ctx context.Context, kdb *KeyDB, force bool) (int, error) {
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return 0, fmt.Errorf("SignZone: zone %s should not be signed here (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 	if zd.HasError(DnssecError) {
@@ -1556,7 +1549,7 @@ func (zd *ZoneData) nsecRRForLocked(name, next string, ttl uint32, dak *DnssecKe
 	}
 	// Every authoritative name in a signed zone carries at least the RRSIG over
 	// its own NSEC, so the zone-level condition is the whole answer.
-	if dak != nil && zd.signsHere() && len(dak.KSKs) > 0 {
+	if dak != nil && zd.SignsHere() && len(dak.KSKs) > 0 {
 		tmap = append(tmap, int(dns.TypeRRSIG))
 	}
 

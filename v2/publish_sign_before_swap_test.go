@@ -137,7 +137,7 @@ func TestPublishRefusesAReplacementItCannotSign(t *testing.T) {
 	zd := loadIxfrTestZone(t, basicZone)
 	makeZoneSigning(t, zd)
 	// A refusal the tree produces itself: the zone's active keys are ED25519
-	// and the bound policy asks for RSASHA256, which reconcileActiveKeyAlgorithms
+	// and the bound policy asks for RSASHA256, which ReconcileActiveKeyAlgorithms
 	// refuses rather than papers over. Any signing failure would do; this one is
 	// in-domain and deterministic.
 	withCompleteness(t, CompletenessStrict)

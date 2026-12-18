@@ -79,7 +79,7 @@ func ownedDSIntent(zd *ZoneData, digest uint8) (DSIntent, error) {
 func DSIntentForZone(kdb *KeyDB, zonename string, digest uint8) (DSIntent, error) {
 	// An owned zone's DS is its owner's answer (§4): the rows here are one
 	// provider's view, the owner's covers every signing provider.
-	if zd, owned := zoneOwnedByName(zonename); owned {
+	if zd, owned := ZoneOwnedByName(zonename); owned {
 		return ownedDSIntent(zd, digest)
 	}
 	var out DSIntent

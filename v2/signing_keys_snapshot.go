@@ -97,7 +97,7 @@ func (zd *ZoneData) republishSigningKeys(kdb *KeyDB) error {
 	return nil
 }
 
-// republishSigningKeysForZone looks up the loaded ZoneData by FQDN and
+// RepublishSigningKeysForZone looks up the loaded ZoneData by FQDN and
 // republishes. If the zone is not loaded, this is a no-op.
 //
 // Every caller has just committed a change to the zone's key rows, so this is
@@ -111,7 +111,7 @@ func (zd *ZoneData) republishSigningKeys(kdb *KeyDB) error {
 // a signing pass, so a key whose pub column changed stays out of it, or in
 // it, until something re-signs. Leaving that to the caller meant an owner's
 // publish and removal writes waited for its next promotion.
-func republishSigningKeysForZone(kdb *KeyDB, zone string) error {
+func RepublishSigningKeysForZone(kdb *KeyDB, zone string) error {
 	zone = dns.Fqdn(strings.TrimSpace(zone))
 	if zone == "." {
 		return nil

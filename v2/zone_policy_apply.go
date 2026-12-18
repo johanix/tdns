@@ -198,7 +198,7 @@ func applyZonePolicyTransactionalLocked(
 	if newPol.Error != "" {
 		return 0, fmt.Errorf("applyZonePolicyTransactional: DNSSEC policy %q is broken: %s", newName, newPol.Error)
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return 0, fmt.Errorf("applyZonePolicyTransactional: zone %s is not signed (neither online-signing nor inline-signing)", zd.ZoneName)
 	}
 
@@ -278,7 +278,7 @@ func backfillAppliedIfEligible(kdb *KeyDB, zd *ZoneData, intentName string, inte
 	if intentPol == nil || intentName == "" {
 		return false, nil
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return false, nil
 	}
 	match, err := zoneActiveKeysMatchAlgs(kdb, zd.ZoneName, intentPol)
@@ -381,7 +381,7 @@ func keepBindingOrQuarantineForBadIntent(zd *ZoneData, intentName, keepMsg, quar
 	zd.mu.Unlock()
 }
 
-// syncZoneDnssecPolicyFromConfig is the refresh-engine policy path (plan §6.2):
+// SyncZoneDnssecPolicyFromConfig is the refresh-engine policy path (plan §6.2):
 // resolve applied vs intent → Branch 0 backfill/first-apply → classify →
 // cheap rebind / skip-in-flight / transactional apply / refuse. Config source
 // only — never writes a CLI override.
@@ -393,11 +393,11 @@ func keepBindingOrQuarantineForBadIntent(zd *ZoneData, intentName, keepMsg, quar
 // §5.6: when appliedOK but appliedPol is nil (YAML deleted the applied name):
 // keep an existing in-memory binding + DnssecPolicyWarning; on first-bind with
 // no binding yet, proceed toward intent when resolvable, else quarantine.
-func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyDB, conf *Config, configPolicyName string) error {
+func SyncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyDB, conf *Config, configPolicyName string) error {
 	if zd == nil || kdb == nil {
-		return fmt.Errorf("syncZoneDnssecPolicyFromConfig: nil zone or keydb")
+		return fmt.Errorf("SyncZoneDnssecPolicyFromConfig: nil zone or keydb")
 	}
-	if !zd.signsHere() {
+	if !zd.SignsHere() {
 		return nil
 	}
 
@@ -502,42 +502,18 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 		return nil
 	}
 
-	// Branch 1b — in-flight ZSK algorithm roll: do not clobber with config apply.
-	st, ierr := zskAlgRollInFlight(kdb, zd.ZoneName, appliedPol.ZSKAlgorithm)
-	if ierr != nil {
-		return fmt.Errorf("check ZSK algorithm rollover for zone %s: %w", zd.ZoneName, ierr)
+	// Branch 1b — a rollover in flight: do not rebind under it. The key
+	// lifecycle owns the keys of the role it rolls, and for a KSK the parent
+	// DS set, until the roll completes.
+	wait, _, err := currentKeyLifecycle().PolicyChangeWait(kdb, zd, appliedPol, intentPol, PolicyApplySourceConfig)
+	if err != nil {
+		return err
 	}
-	if st.InFlight {
-		lgEngine.Debug("skipping config DNSSEC policy apply; ZSK algorithm roll in flight",
-			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName)
-		return nil
-	}
-	// Branch 1c — in-flight KSK algorithm roll: likewise. The engine owns
-	// both KSKs and the parent DS set until the roll completes; a config
-	// apply that rebinds mid-roll could only confuse it.
-	kst, kerr := kskAlgRollInFlight(kdb, zd.ZoneName, appliedPol.KSKAlgorithm)
-	if kerr != nil {
-		return fmt.Errorf("check KSK algorithm rollover for zone %s: %w", zd.ZoneName, kerr)
-	}
-	if kst.InFlight {
-		lgEngine.Debug("skipping config DNSSEC policy apply; KSK algorithm roll in flight",
-			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName)
-		return nil
-	}
-	// ... and an ordinary KSK rollover owns the KSK and the parent DS set
-	// just the same. The command path checks this (changeZonePolicy); the
-	// config path must not be the one that rebinds under it. The first DS
-	// publication to a parent that holds no DS is not such a rollover and
-	// does not hold the apply back (kskRolloverPolicyChangeBlock).
-	row, rerr := LoadRolloverZoneRow(kdb, zd.ZoneName)
-	if rerr != nil {
-		return fmt.Errorf("check KSK rollover for zone %s: %w", zd.ZoneName, rerr)
-	}
-	if block := kskRolloverPolicyChangeBlock(zd.ZoneName, row); block != "" {
+	if wait != "" {
 		// Info, not Debug: a config change that does not take effect needs
 		// saying, and this runs once per config reload, not per refresh.
 		lgEngine.Info("not applying the config DNSSEC policy yet; reload again once the engine is done",
-			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName, "waiting_for", block)
+			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName, "waiting_for", wait)
 		return nil
 	}
 

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/miekg/dns"
 )
@@ -37,16 +36,16 @@ var tdnsKeyStates = []string{DnskeyStateCreated, DnskeyStateDsPublished, DnskeyS
 func TestDsTableFollowsTheDesign(t *testing.T) {
 	for model, states := range wantDs {
 		for state, want := range states {
-			got := dsFlagFor(model, state, true)
+			got := DSFlagFor(model, state, true)
 			if !got.Valid || got.Bool != want {
 				t.Errorf("%s KSK %s: ds=%v (valid=%v), want %v", model, state, got.Bool, got.Valid, want)
 			}
-			if z := dsFlagFor(model, state, false); !z.Valid || z.Bool {
+			if z := DSFlagFor(model, state, false); !z.Valid || z.Bool {
 				t.Errorf("%s ZSK %s: ds=%v (valid=%v), want 0", model, state, z.Bool, z.Valid)
 			}
 		}
 		for _, mp := range []string{ownerStateMpdist, ownerStateForeign, ownerStateMpremove} {
-			if v := dsFlagFor(model, mp, true); v.Valid {
+			if v := DSFlagFor(model, mp, true); v.Valid {
 				t.Errorf("%s %s: tdns wrote ds=%v; the owner's states must stay unknown", model, mp, v.Bool)
 			}
 		}
@@ -112,144 +111,6 @@ func TestStateWritesSetDsByTheZonesModel(t *testing.T) {
 	}
 }
 
-// The old head of an in-flight algorithm rollover is active and signs, but
-// has no DS: from the spawn on, and back once the roll is cleared.
-func TestAlgRolloverOldHeadHasNoDs(t *testing.T) {
-	kdb := newTestKeyDB(t)
-	const zone = "algroll.ds.example."
-	zd := dsTestZone(t, kdb, zone, RolloverMethodMultiDS)
-	old := ktGenKSK(t, kdb, zone, DnskeyStateActive, dns.ED25519)
-	ktGenZSK(t, kdb, zone, DnskeyStateActive, dns.ED25519)
-	if got := dsOf(t, kdb, zone, old); got != "1" {
-		t.Fatalf("active KSK before the roll: ds=%s, want 1", got)
-	}
-	if _, err := zd.SignZone(context.Background(), kdb, true); err != nil {
-		t.Fatal(err)
-	}
-	zd.DnssecPolicy.KSKAlgorithm = dns.RSASHA256
-	deps := ktDeps(zd, kdb, time.Now())
-	deps.Imr = &Imr{}
-	ktInstallFakeParent(t)
-	if err := RolloverAutomatedTick(context.Background(), deps); err != nil {
-		t.Fatalf("spawn tick: %v", err)
-	}
-	st, err := LoadKskAlgRollState(kdb, zone)
-	if err != nil || st == nil || st.OldHeadKeyID != old {
-		t.Fatalf("no algorithm roll after the spawn tick: %+v %v", st, err)
-	}
-	if got := dsOf(t, kdb, zone, old); got != "0" {
-		t.Errorf("old head after the spawn: ds=%s, want 0", got)
-	}
-	if got := dsOf(t, kdb, zone, st.NewHeadKeyID); got != "1" {
-		t.Errorf("new head after the spawn: ds=%s, want 1", got)
-	}
-	if vs := violationsByInvariant(CheckKeyInvariants(kdb, zd)); len(vs["I9"]) != 0 || len(vs["I3"]) != 0 || len(vs["I1"]) != 0 {
-		t.Errorf("after the spawn: %s", violationList(CheckKeyInvariants(kdb, zd)))
-	}
-	// Abort: the old head is a plain active key again, with its DS.
-	if _, err := AbortKskAlgRollover(context.Background(), &Conf, kdb, zone); err != nil {
-		t.Fatalf("abort: %v", err)
-	}
-	if got := dsOf(t, kdb, zone, old); got != "1" {
-		t.Errorf("old head after the abort: ds=%s, want 1", got)
-	}
-}
-
-type dsRow struct {
-	keyid uint16
-	state string
-	sep   bool
-	ds    *int64
-}
-
-func dsRows(t *testing.T, kdb *KeyDB, zone string) []dsRow {
-	t.Helper()
-	rows, err := kdb.DB.Query(`SELECT keyid, state, flags, ds FROM DnssecKeyStore WHERE zonename=? ORDER BY keyid`, zone)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var out []dsRow
-	for rows.Next() {
-		var r dsRow
-		var flags int
-		if err := rows.Scan(&r.keyid, &r.state, &flags, &r.ds); err != nil {
-			t.Fatal(err)
-		}
-		r.sep = flags&int(dns.SEP) != 0
-		out = append(out, r)
-	}
-	return out
-}
-
-// T1b.3: the S1a fixtures, which carry ds unset, get ds from the one-time
-// pass per the table.
-func TestFixturesGetDsFromTheOneTimePass(t *testing.T) {
-	cases := map[string]struct {
-		method RolloverMethod
-		mp     bool
-	}{
-		"none-standby-ksk":   {method: RolloverMethodNone},
-		"multi-ds-pipeline":  {method: RolloverMethodMultiDS},
-		"alg-roll-in-flight": {method: RolloverMethodMultiDS},
-		"zsk-pipeline":       {method: RolloverMethodNone},
-		"multi-provider":     {mp: true},
-		"removed-key":        {method: RolloverMethodNone},
-	}
-	for _, fx := range keyFixtures {
-		c, ok := cases[fx.name]
-		if !ok {
-			t.Fatalf("fixture %s has no case here", fx.name)
-		}
-		t.Run(fx.name, func(t *testing.T) {
-			kdb := loadKeyFixture(t, fx.name)
-			var zd *ZoneData
-			if c.mp {
-				zd = testZone(t, fx.zone, fmt.Sprintf("%s 3600 IN SOA ns.%s hostmaster.%s 1 7200 1800 604800 7200\n%s 3600 IN NS ns.%s\n", fx.zone, fx.zone, fx.zone, fx.zone, fx.zone))
-				registerZones(t, zd)
-				zd.KeyDB = kdb
-				zd.Options = map[ZoneOption]bool{OptInlineSigning: true, OptMultiProvider: true}
-			} else {
-				zd = dsTestZone(t, kdb, fx.zone, c.method)
-			}
-			if _, err := kdb.FillDsForZone(zd); err != nil {
-				t.Fatalf("pass: %v", err)
-			}
-			rows := dsRows(t, kdb, fx.zone)
-			if c.mp {
-				for _, r := range rows {
-					if r.ds != nil {
-						t.Errorf("multi-provider zone: key %d (%s) got ds=%d from tdns's pass", r.keyid, r.state, *r.ds)
-					}
-				}
-				return
-			}
-			model := dsModelForZone(zd)
-			var oldHead uint16
-			if st, _ := LoadKskAlgRollState(kdb, fx.zone); st != nil {
-				oldHead = st.OldHeadKeyID
-			}
-			for _, r := range rows {
-				want := false
-				if r.sep && r.keyid != oldHead {
-					want = wantDs[model][r.state]
-				}
-				if r.ds == nil || (*r.ds != 0) != want {
-					t.Errorf("key %d (%s, sep=%v): ds=%s, want %s", r.keyid, r.state, r.sep, flagString(r.ds), boolFlag(want))
-				}
-			}
-			if vs := CheckKeyRowInvariants(kdb, fx.zone); len(vs) != 0 {
-				t.Errorf("after the pass: %s", violationList(vs))
-			}
-			// A second pass touches nothing.
-			rep2, err := kdb.FillDsForZone(zd)
-			if err != nil || rep2.Filled != 0 {
-				t.Errorf("second pass filled %d rows (err=%v), want 0", rep2.Filled, err)
-			}
-		})
-	}
-}
-
 // T1b.4: with any SEP row's ds unset, the DS intent is unknown, the DS engine
 // leaves the served CDS as it is, and nothing is sent to the parent.
 func TestUnsetDsMeansUnknown(t *testing.T) {
@@ -279,8 +140,8 @@ func TestUnsetDsMeansUnknown(t *testing.T) {
 	stageCDS(t, zd, cds)
 	before := servedCDS(t, zd)
 	kdb.followKeysWithCDS(context.Background(), zd)
-	if after := servedCDS(t, zd); !cdsTupleSetsEqual(before, after) {
-		t.Errorf("the DS engine changed a CDS while a ds was unset: %v -> %v", tupleKeyids(before), tupleKeyids(after))
+	if after := servedCDS(t, zd); !CdsTupleSetsEqual(before, after) {
+		t.Errorf("the DS engine changed a CDS while a ds was unset: %v -> %v", TupleKeyids(before), TupleKeyids(after))
 	}
 	// And a ds of 0 on every SEP row is a known, empty answer: withdraw.
 	if _, err := kdb.DB.Exec(`UPDATE DnssecKeyStore SET ds=0 WHERE zonename=? AND keyid IN (?, ?)`, zd.ZoneName, ksk, standby); err != nil {
