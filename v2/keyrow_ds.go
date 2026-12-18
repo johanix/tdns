@@ -167,12 +167,11 @@ func (kdb *KeyDB) fillDsForZone(zd *ZoneData, force bool) (DsFillReport, error) 
 	}
 	model := dsModelForZone(zd)
 	zone := dns.Fqdn(zd.ZoneName)
-	var oldHead uint16
-	if st, err := LoadKskAlgRollState(kdb, zone); err != nil {
+	roll, err := currentKeyLifecycle().KSKRoll(kdb, zone)
+	if err != nil {
 		return rep, fmt.Errorf("FillDsForZone: read the rollover state of %s: %w", zone, err)
-	} else if st != nil {
-		oldHead = st.OldHeadKeyID
 	}
+	oldHead := roll.AlgOldHead
 	rows, err := kdb.DB.Query(`SELECT keyid, state, flags, ds FROM DnssecKeyStore WHERE zonename=? AND (ds IS NULL OR ? = 1) ORDER BY keyid`, zone, boolInt(force))
 	if err != nil {
 		return rep, fmt.Errorf("FillDsForZone: read %s: %w", zone, err)

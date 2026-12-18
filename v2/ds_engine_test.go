@@ -537,7 +537,7 @@ func TestRolloverCleanupKeepsItsClaimWhenItCannotCompare(t *testing.T) {
 func TestRolloverNotifyPushWaitsUntilTheCdsIsServed(t *testing.T) {
 	r := newDSEngineRig(t, 50*time.Millisecond, true)
 	keyid := seedKeyWithIndex(t, r.kdb, "example.", DnskeyStateActive, pubA, 0)
-	snap, err := loadRolloverTargetSnapshot(r.kdb, "example.")
+	snap, err := LoadDSTarget(r.kdb, "example.")
 	if err != nil {
 		t.Fatalf("target snapshot: %v", err)
 	}
