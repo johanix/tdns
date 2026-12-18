@@ -11,6 +11,18 @@ variant() {
 }
 sockline() { echo "s|^   socket: .*|   socket:     $1|"; }
 
+# complete_entry FILE CFG: FILE has #1358's complete entry for the stopped
+# tdns-auth of daemon config CFG: the name auth and role: auth, its TCP
+# address, the pin of the certfile CFG names (the rig's daemon
+# certificate), config-file: and command:, and no key. Nor authmethod: or
+# tlsauth:, which #1358's config add never writes (obsolete keys).
+complete_entry() {
+	grep -q 'name: *auth$' "$1" && grep -q 'role: *auth$' "$1" \
+		&& grep -q "baseurl: *https://127.0.0.1:$AUTH_API/api/v1" "$1" && grep -q "$(pinof daemon)" "$1" \
+		&& grep -q "config-file: *$2" "$1" && grep -q '^ *command: ' "$1" && ! grep -qi 'apikey' "$1" \
+		&& ! grep -qi 'authmethod\|tlsauth' "$1"
+}
+
 # A server error about the socket, as config status -v shows it (over TCP,
 # as the ordinary user: the socket is what is broken). Without -v, config
 # status prints only the count of active errors.
@@ -122,8 +134,8 @@ suite_socket() {
 	# ---- config add ----------------------------------------------------------------
 	if certadd; then config_add_cert; else
 		f=$RIG/ncli/add-root.yaml; rm -f "$f"
-		o=$(out S7-add-root); ncli_root add-root config add "$RIG/auth/tdns-auth.yaml" > "$o"
-		ncli_root add-root config add "$RIG/imr/tdns-imr.yaml" >> "$o"
+		o=$(out S7-add-root); ncli_root add-root config add $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o"
+		ncli_root add-root config add $(addname imr) $(addcmd imr) "$RIG/imr/tdns-imr.yaml" >> "$o"
 		cat "$f" >> "$o" 2>/dev/null
 		if newcli; then
 			# #1168: the TCP entry with config-file:, whoever runs it; root reaches
@@ -148,14 +160,14 @@ suite_socket() {
 		fi
 
 		f=$RIG/ncli/add-tcp.yaml; rm -f "$f"
-		o=$(out S7-add-tcp); ncli_root add-tcp config add --tcp "$RIG/auth/tdns-auth.yaml" > "$o"
+		o=$(out S7-add-tcp); ncli_root add-tcp config add --tcp $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o"
 		cat "$f" >> "$o" 2>/dev/null
 		grep -q "baseurl: *https://127.0.0.1:$AUTH_API" "$f" && grep -q 'apikey' "$f" && ! grep -q 'unix://' "$f"
 		judge S7c "config add --tcp as root writes the TCP entry with the key" $? "$o"
 
 		# The user's CLI configs live in $RIG/home, which is the user's.
 		f=$RIG/home/add-user.yaml; rm -f "$f"
-		o=$(out S7-add-user); ncli_user home/add-user config add "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
+		o=$(out S7-add-user); ncli_user home/add-user config add $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
 		cat "$f" >> "$o" 2>/dev/null
 		if newcli; then
 			grep -q "baseurl: *https://127.0.0.1:$AUTH_API" "$f" && ! grep -q 'unix://' "$f" && grep -q 'config-file:' "$f"
@@ -222,7 +234,7 @@ suite_socket() {
 	[ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ] && [ $r4 = 0 ]
 	judge S10a "a relative socket path: refused (\"not an absolute path\"), daemon keeps serving" $? "$o" "$o2"
 	f=$RIG/ncli/add-rel.yaml; addfile "$f"
-	o=$(out S10-rel-add); ncli_root add-rel config add "$RIG/auth/v-rel.yaml" > "$o"; cat "$f" >> "$o" 2>/dev/null
+	o=$(out S10-rel-add); ncli_root add-rel config add $(addname auth) "$RIG/auth/v-rel.yaml" > "$o"; cat "$f" >> "$o" 2>/dev/null
 	if certadd; then
 		# #1200: config add needs the socket, which that config cannot have.
 		[ "$(rc_of "$o")" != 0 ] && grep -q 'serves no local admin socket' "$o" && ! grep -q 'apiservers' "$f"
@@ -258,7 +270,7 @@ suite_socket() {
 	[ "$(status_of "$o")" = none ]
 	judge S11b "...and nothing listens on TCP" $? "$o"
 	addfile "$RIG/home/add-user2.yaml" user
-	o=$(out S11-add-user); ncli_user home/add-user2 config add "$RIG/auth/v-noaddr.yaml" > "$o" 2>&1
+	o=$(out S11-add-user); ncli_user home/add-user2 config add $(addname auth) "$RIG/auth/v-noaddr.yaml" > "$o" 2>&1
 	[ "$(rc_of "$o")" != 0 ] && grep -qi 'only a local admin socket\|run it as root' "$o"
 	judge S11c "...config add as non-root: refused, saying only root can use it" $? "$o"
 	# The same for tdns-imr, whose config validation and router builder differ.
@@ -341,23 +353,33 @@ suite_socket() {
 	if certadd; then
 		# #1200: the daemon is stopped, so config add writes the entry with
 		# config-file: only, and no key plays a part; non-root is refused.
+		# #1358: the complete entry instead, its pin read from the certfile.
 		f=$RIG/ncli/add-nokey.yaml; addfile "$f"
-		o=$(out S15-nokey-root); ncli_root add-nokey config add "$RIG/auth/v-nokey.yaml" > "$o" 2>&1; cat "$f" >> "$o" 2>/dev/null
-		[ "$(rc_of "$o")" = 0 ] && grep -q "config-file: *$RIG/auth/v-nokey.yaml" "$f" && ! grep -q 'baseurl' "$f" \
-			&& ! grep -qi 'apikey' "$f" && grep -q 'config update tdns-auth --cert' "$o"
-		judge S15a "config add as root, daemon stopped, config with no apikey (#1200): the config-file: entry only" $? "$o"
+		o=$(out S15-nokey-root); ncli_root add-nokey config add $(addname auth) "$RIG/auth/v-nokey.yaml" > "$o" 2>&1; cat "$f" >> "$o" 2>/dev/null
+		if askname; then
+			[ "$(rc_of "$o")" = 0 ] && complete_entry "$f" "$RIG/auth/v-nokey.yaml" && flatcmd "$o" | grep -q 'config update auth --cert'
+			judge S15a "config add as root, daemon stopped, config with no apikey (#1358): the complete entry, no key, config update --cert named" $? "$o"
+		else
+			[ "$(rc_of "$o")" = 0 ] && grep -q "config-file: *$RIG/auth/v-nokey.yaml" "$f" && ! grep -q 'baseurl' "$f" \
+				&& ! grep -qi 'apikey' "$f" && grep -q 'config update tdns-auth --cert' "$o"
+			judge S15a "config add as root, daemon stopped, config with no apikey (#1200): the config-file: entry only" $? "$o"
+		fi
 		f=$RIG/ncli/add-nokey-tcp.yaml; addfile "$f"
-		o=$(out S15-nokey-tcp); ncli_root add-nokey-tcp config add --tcp "$RIG/auth/v-nokey.yaml" > "$o" 2>&1; cat "$f" >> "$o" 2>/dev/null
-		[ "$(rc_of "$o")" = 0 ] && grep -q "config-file: *$RIG/auth/v-nokey.yaml" "$f" && ! grep -q 'baseurl' "$f"
+		o=$(out S15-nokey-tcp); ncli_root add-nokey-tcp config add --tcp $(addname auth) "$RIG/auth/v-nokey.yaml" > "$o" 2>&1; cat "$f" >> "$o" 2>/dev/null
+		if askname; then
+			[ "$(rc_of "$o")" = 0 ] && complete_entry "$f" "$RIG/auth/v-nokey.yaml"
+		else
+			[ "$(rc_of "$o")" = 0 ] && grep -q "config-file: *$RIG/auth/v-nokey.yaml" "$f" && ! grep -q 'baseurl' "$f"
+		fi
 		judge S15b "...with --tcp: the same entry" $? "$o"
 		f=$RIG/home/add-nokey.yaml; addfile "$f" user
-		o=$(out S15-nokey-user); ncli_user home/add-nokey config add "$RIG/auth/v-nokey.yaml" > "$o" 2>&1
+		o=$(out S15-nokey-user); ncli_user home/add-nokey config add $(addname auth) "$RIG/auth/v-nokey.yaml" > "$o" 2>&1
 		[ "$(rc_of "$o")" != 0 ] && grep -q 'run it as root' "$o" && ! grep -q 'apiservers' "$f"
 		judge S15c "...as a non-root user: refused (run it as root), nothing written" $? "$o"
 		rm -f "$RIG/auth/v-nokey-access.yaml" "$RIG/auth/v-nokey-access.yaml.prev" "$RIG/auth/v-nokey.yaml.prev"
 	else
 		f=$RIG/ncli/add-nokey.yaml; rm -f "$f"
-		o=$(out S15-nokey-root); ncli_root add-nokey config add "$RIG/auth/v-nokey.yaml" > "$o" 2>&1
+		o=$(out S15-nokey-root); ncli_root add-nokey config add $(addname auth) "$RIG/auth/v-nokey.yaml" > "$o" 2>&1
 		cat "$f" >> "$o" 2>/dev/null
 		if newcli; then
 			# #1168: root gets the TCP entry too, so no key is refused for root as well.
@@ -368,11 +390,11 @@ suite_socket() {
 			judge S15a "config add as root, daemon config with no apikey: the socket entry, no key" $? "$o"
 		fi
 		f=$RIG/ncli/add-nokey-tcp.yaml; rm -f "$f"
-		o=$(out S15-nokey-tcp); ncli_root add-nokey-tcp config add --tcp "$RIG/auth/v-nokey.yaml" > "$o" 2>&1
+		o=$(out S15-nokey-tcp); ncli_root add-nokey-tcp config add --tcp $(addname auth) "$RIG/auth/v-nokey.yaml" > "$o" 2>&1
 		[ "$(rc_of "$o")" != 0 ] && grep -qi 'apikey is not set' "$o" && [ ! -e "$f" ]
 		judge S15b "...with --tcp: refused, naming apiserver.apikey, nothing written" $? "$o"
 		f=$RIG/home/add-nokey.yaml; rm -f "$f"
-		o=$(out S15-nokey-user); ncli_user home/add-nokey config add "$RIG/auth/v-nokey.yaml" > "$o" 2>&1
+		o=$(out S15-nokey-user); ncli_user home/add-nokey config add $(addname auth) "$RIG/auth/v-nokey.yaml" > "$o" 2>&1
 		[ "$(rc_of "$o")" != 0 ] && grep -qi 'apikey is not set' "$o" && [ ! -e "$f" ]
 		judge S15c "...as a non-root user: refused, naming apiserver.apikey, nothing written" $? "$o"
 	fi
@@ -412,7 +434,7 @@ config_add_cert() {
 	cp "$RIG/auth/tdns-auth.yaml" "$RUNDIR/tdns-auth.yaml.seeded"
 	A=$RIG/auth/tdns-auth-access.yaml; rm -f "$A" "$A.prev"
 	f=$RIG/ncli/add-root.yaml; addfile "$f"; cp "$f" "$RUNDIR/add-root.before"
-	o=$(out S7-add-noacc); ncli_root add-root config add "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
+	o=$(out S7-add-noacc); ncli_root add-root config add $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
 	[ "$(rc_of "$o")" != 0 ] && grep -q "access-file: $A" "$o" && grep -q 'config reload' "$o" \
 		&& cmp -s "$f" "$RUNDIR/add-root.before" && cmp -s "$RIG/auth/tdns-auth.yaml" "$RUNDIR/tdns-auth.yaml.seeded"
 	judge S7h "config add as root, no access file named: refused with the access-file: line and the reload to run, nothing written" $? "$o"
@@ -420,8 +442,8 @@ config_add_cert() {
 	printf 'keyauth: true\nclients: []\n' > "$A"; chmod 0600 "$A"
 	o=$(out S7-reload); ncli_bare "$o" auth config reload --daemon-config "$RIG/auth/tdns-auth.yaml"
 	[ "$(rc_of "$o")" = 0 ] || fail S7z "the reload that turns the access file on" "$o"
-	o=$(out S7-add-root); ncli_root add-root config add "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
-	o3=$(out S7g-add-root-imr); ncli_root add-root config add "$RIG/imr/tdns-imr.yaml" > "$o3" 2>&1
+	o=$(out S7-add-root); ncli_root add-root config add $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
+	o3=$(out S7g-add-root-imr); ncli_root add-root config add $(addname imr) $(addcmd imr) "$RIG/imr/tdns-imr.yaml" > "$o3" 2>&1
 	cat "$f" >> "$o" 2>/dev/null
 	cpin=$(pin_of_cert "$RIG/ncli/root-client.crt")
 	[ "$(rc_of "$o")" = 0 ] && grep -q "baseurl: *https://127.0.0.1:$AUTH_API" "$f" && grep -q 'authmethod: *certificate' "$f" \
@@ -437,25 +459,31 @@ config_add_cert() {
 	[ "$(rc_of "$o2")" = 0 ] && grep -q 'pong (TLS, read-write, certificate ' "$o2"
 	judge S7f "...tdns-cli --tcp: over TCP with the client certificate, read-write" $? "$o2"
 	cp "$f" "$RUNDIR/add-root.after"
-	o=$(out S7-add-again); ncli_root add-root config add "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
-	cmp -s "$f" "$RUNDIR/add-root.after" && grep -q 'config update tdns-auth --repin' "$o" && [ "$(grep -c "$cpin" "$A")" = 1 ]
+	o=$(out S7-add-again); ncli_root add-root config add $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
+	cmp -s "$f" "$RUNDIR/add-root.after" && flatcmd "$o" | grep -q "config update $(authentry) --repin" && [ "$(grep -c "$cpin" "$A")" = 1 ]
 	judge S7c "config add again: the certificate entry is left alone, config update --repin named, the pin not enrolled twice" $? "$o"
 	f2=$RIG/ncli/add-tcp.yaml; addfile "$f2"
-	o=$(out S7-add-tcp); ncli_root add-tcp config add "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1; cat "$f2" >> "$o" 2>/dev/null
+	o=$(out S7-add-tcp); ncli_root add-tcp config add $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1; cat "$f2" >> "$o" 2>/dev/null
 	[ "$(rc_of "$o")" = 0 ] && grep -q 'authmethod: *certificate' "$f2" && [ "$(grep -c "$cpin" "$A")" = 1 ]
 	judge S7i "a second CLI config with the same client pair: its own entry, the pin reused (listed once)" $? "$o"
 	f3=$RIG/home/add-user.yaml; addfile "$f3" user
-	o=$(out S7-add-user); ncli_user home/add-user config add "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
+	o=$(out S7-add-user); ncli_user home/add-user config add $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
 	[ "$(rc_of "$o")" != 0 ] && grep -q 'run it as root' "$o" && ! grep -q 'apiservers' "$f3"
 	judge S7d "config add as a non-root user: refused (run it as root on the daemon's host), nothing written" $? "$o"
-	# A stopped daemon: the entry with config-file: only; it reaches the socket
-	# once the daemon runs.
+	# A stopped daemon: the entry with config-file: only (#1358: the complete
+	# entry, its pin read from the certfile the config names); it reaches the
+	# socket once the daemon runs.
 	daemon_stop auth
 	f4=$RIG/ncli/add-stopped.yaml; addfile "$f4"
-	o=$(out S7-add-stopped); ncli_root add-stopped config add "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1; cat "$f4" >> "$o" 2>/dev/null
-	[ "$(rc_of "$o")" = 0 ] && grep -q "config-file: *$RIG/auth/tdns-auth.yaml" "$f4" && ! grep -q 'baseurl' "$f4" \
-		&& ! grep -qi 'apikey' "$f4" && grep -q 'config update tdns-auth --cert' "$o"
-	judge S7s "config add as root, daemon stopped: the config-file: entry only (no address, no key), config update --cert named" $? "$o"
+	o=$(out S7-add-stopped); ncli_root add-stopped config add $(addname auth) "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1; cat "$f4" >> "$o" 2>/dev/null
+	if askname; then
+		[ "$(rc_of "$o")" = 0 ] && complete_entry "$f4" "$RIG/auth/tdns-auth.yaml" && flatcmd "$o" | grep -q 'config update auth --cert'
+		judge S7s "config add as root, daemon stopped (#1358): the complete entry (address, the pin of its certfile, config-file:, command:, no key), config update --cert named" $? "$o"
+	else
+		[ "$(rc_of "$o")" = 0 ] && grep -q "config-file: *$RIG/auth/tdns-auth.yaml" "$f4" && ! grep -q 'baseurl' "$f4" \
+			&& ! grep -qi 'apikey' "$f4" && grep -q 'config update tdns-auth --cert' "$o"
+		judge S7s "config add as root, daemon stopped: the config-file: entry only (no address, no key), config update --cert named" $? "$o"
+	fi
 	daemon_start auth || fail S7z "tdns-auth starts on the access-file config" "$LOG/tdns-auth.stdout"
 	o2=$(out S7-add-stopped-use); ncli_root add-stopped auth ping > "$o2"
 	[ "$(rc_of "$o2")" = 0 ] && grep -q "pong ($AUTH_SOCK) from" "$o2"
@@ -495,7 +523,7 @@ first_enrolment() {
 	if certadd; then
 		f=$RIG/ncli/first.yaml; rm -f "$RIG/ncli/first-client.crt" "$RIG/ncli/first-client.key"
 		client_block "$f" "$RIG/ncli/first-client.crt" "$RIG/ncli/first-client.key"
-		o=$(out E3-add); ncli_root first config add --client-name first "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
+		o=$(out E3-add); ncli_root first config add $(addname auth) --client-name first "$RIG/auth/tdns-auth.yaml" > "$o" 2>&1
 		{ amode; cat "$f"; } >> "$o" 2>&1
 		o2=$(out E3-ping); ncli_root first --tcp auth ping > "$o2"
 		cpin=$(pin_of_cert "$RIG/ncli/first-client.crt")

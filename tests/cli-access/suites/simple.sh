@@ -10,7 +10,12 @@
 # S5, S8-S13, R1, R3-R5, R7, R8, P1a-c), adapted to certificates; A1-A3 and
 # A5 are the access-file and TLS items of the Mac checklist, B18-B21 its rig
 # items (tdns-project analysis 2026-11-27-simple-setup-test-gaps.md); C and I
-# are config add, as root, for tdns-auth and tdns-imr.
+# are config add, as root, for tdns-auth and tdns-imr; N is config add with
+# no --name (#1358, askname builds).
+#
+# Every config add here gives --name, which every #1210 build takes: auth and
+# imr for the first entry of each, auth2 for a second tdns-auth. From #1358 a
+# config add without --name and without a terminal is refused (N1, N2a).
 
 SD=$RIG/simple
 SA=$SD/auth/tdns-auth.yaml
@@ -27,10 +32,6 @@ sroot() { ncli_root s-root "$@"; }
 # On the CLI host: this suite's helper, and tdns-cli as root there.
 cli_helper() { on_cli "sh $SRC/simple-cli.sh $*"; }
 ncli_cliroot() { on_cli "sh $SRC/ncli.sh $*"; }
-
-# flatcmd FILE: FILE as one line, a command printed over lines (a trailing
-# backslash) joined again.
-flatcmd() { tr '\n' ' ' < "$1" | sed 's/\\ / /g' | tr -s ' '; }
 
 # tcp_ping CERT OUT: one ping over loopback TCP with the rig's client
 # certificate CERT (raw.sh, as the ordinary user); prints the HTTP status.
@@ -124,20 +125,32 @@ suite_simple() {
 	judge A0b "...TCP with a client certificate: 403 with the touch line" $? "$o"
 
 	# ---- config add, as root -------------------------------------------------------
-	o=$(out C1a-nofile); sroot config add "$SA" > "$o"
+	if askname; then
+		# #1358: no --name and no terminal: refused before anything else,
+		# with the command to run, which names the role's name (still free).
+		cp "$RIG/ncli/s-root.yaml" "$RUNDIR/s-root.before"
+		o=$(out N1-noname); sroot config add "$SA" > "$o"
+		cat "$RIG/ncli/s-root.yaml" >> "$o"
+		[ "$(rc_of "$o")" != 0 ] && grep -q 'only at a terminal' "$o" && flatcmd "$o" | grep -q "config add --name auth $SA" \
+			&& cmp -s "$RIG/ncli/s-root.yaml" "$RUNDIR/s-root.before" && [ ! -e "$SACC" ]
+		judge N1 "config add with no --name and no terminal (#1358): refused, the command with --name auth printed; nothing written, no file made" $? "$o"
+	fi
+	o=$(out C1a-nofile); sroot config add --name auth "$SA" > "$o"
 	cat "$RIG/ncli/s-root.yaml" >> "$o"
-	[ "$(rc_of "$o")" != 0 ] && flatcmd "$o" | grep -q "touch $SACC" && flatcmd "$o" | grep -q "config add $SA" \
+	[ "$(rc_of "$o")" != 0 ] && flatcmd "$o" | grep -q "touch $SACC" && flatcmd "$o" | grep -q "config add --name auth $SA" \
 		&& ! grep -q 'apiservers' "$RIG/ncli/s-root.yaml" && [ ! -e "$SACC" ]
 	judge C1a "config add, no access file: refused with touch and the command to run again; nothing written, no file made" $? "$o"
 	touch "$SACC"
-	o=$(out C1b-add); sroot config add "$SA" > "$o"
+	o=$(out C1b-add); sroot config add --name auth "$SA" > "$o"
 	{ echo "--- s-root.yaml"; cat "$RIG/ncli/s-root.yaml"; echo "--- access file"; ls -l "$SACC"; cat "$SACC"; } >> "$o" 2>&1
 	rpin=$(pin_of_cert "$SD/root-client.crt")
 	f=$RIG/ncli/s-root.yaml
+	# #1358: every entry also says the program daemon start runs (command:).
 	[ "$(rc_of "$o")" = 0 ] && grep -q 'name: *auth$' "$f" && grep -q "baseurl: *https://127.0.0.1:$AUTH_API/api/v1" "$f" \
 		&& grep -q "$(pinof daemon)" "$f" && grep -q "config-file: *$SA" "$f" && [ -n "$rpin" ] \
-		&& grep -A2 "pin: *\"*$rpin" "$SACC" | grep -q 'role: *read-write'
-	judge C1b "after touch: config add writes entry \"auth\" (https, the daemon's pin, config-file:), root's pin enrolled read-write" $? "$o"
+		&& grep -A2 "pin: *\"*$rpin" "$SACC" | grep -q 'role: *read-write' \
+		&& { ! askname || grep -q '^ *command: ' "$f"; }
+	judge C1b "after touch: config add writes entry \"auth\" (https, the daemon's pin, config-file:; #1358: command:), root's pin enrolled read-write" $? "$o"
 	o=$(out C1c-sock); sroot auth ping > "$o"
 	[ "$(rc_of "$o")" = 0 ] && grep -q "pong ($SASOCK) from tdns-auth" "$o"
 	judge C1c "root: auth ping goes over the default socket ($SASOCK)" $? "$o"
@@ -149,7 +162,7 @@ suite_simple() {
 	judge S1c "root: an admin command (config reload-tsig) over the socket" $? "$o"
 
 	touch "$SIACC"
-	o=$(out I1a-add); sroot config add "$SI" > "$o"; cat "$RIG/ncli/s-root.yaml" >> "$o"
+	o=$(out I1a-add); sroot config add --name imr $(addcmd imr) "$SI" > "$o"; cat "$RIG/ncli/s-root.yaml" >> "$o"
 	[ "$(rc_of "$o")" = 0 ] && grep -q 'name: *imr$' "$RIG/ncli/s-root.yaml" \
 		&& grep -q "baseurl: *https://127.0.0.1:$IMR_API/api/v1" "$RIG/ncli/s-root.yaml"
 	judge I1a "config add tdns-imr: entry \"imr\" with an https address (TLS now, its own certificate)" $? "$o"
@@ -158,6 +171,27 @@ suite_simple() {
 	[ "$(rc_of "$o")" = 0 ] && grep -q "pong ($SISOCK) from" "$o" \
 		&& [ "$(rc_of "$o2")" = 0 ] && grep -q 'pong (TLS, read-write, certificate ' "$o2"
 	judge I1b "root: imr ping over the socket, and --tcp over TLS 1.3" $? "$o" "$o2"
+
+	if askname; then
+		# #1358: a second tdns-auth (its own TCP port, never started), added
+		# to a copy of root's CLI config, where "auth" is taken. No --name:
+		# refused, and the command printed says --name <name>. --name auth2:
+		# the complete entry, its pin read from the certfile its config names.
+		fn=$RIG/ncli/s-name.yaml; cp "$RIG/ncli/s-root.yaml" "$fn"; cp "$fn" "$RUNDIR/s-name.before"
+		svariant second 's|:8991|:8993|g'
+		o=$(out N2a-taken); ncli_root s-name config add "$SD/auth/v-second.yaml" > "$o"; cat "$fn" >> "$o"
+		[ "$(rc_of "$o")" != 0 ] && flatcmd "$o" | grep -q "config add --name <name> $SD/auth/v-second.yaml" \
+			&& cmp -s "$fn" "$RUNDIR/s-name.before"
+		judge N2a "config add with no --name, the role's name taken (#1358): refused, the command with --name <name> printed; nothing written" $? "$o"
+		o=$(out N2b-instance); ncli_root s-name config add --name auth2 "$SD/auth/v-second.yaml" > "$o"; cat "$fn" >> "$o"
+		sed -n '/name: *auth2$/,/^ *$/p' "$fn" > "$RUNDIR/s-name.auth2"
+		[ "$(rc_of "$o")" = 0 ] && grep -q "baseurl: *https://127.0.0.1:8993/api/v1" "$RUNDIR/s-name.auth2" \
+			&& grep -q "$(pinof daemon)" "$RUNDIR/s-name.auth2" && grep -q "config-file: *$SD/auth/v-second.yaml" "$RUNDIR/s-name.auth2" \
+			&& grep -q 'role: *auth$' "$RUNDIR/s-name.auth2" && grep -q '^ *command: ' "$RUNDIR/s-name.auth2" \
+			&& grep -q 'name: *auth$' "$fn" && flatcmd "$o" | grep -q 'config update auth2 --cert'
+		judge N2b "...with --name auth2: a complete entry for the stopped daemon (role:, its address, the pin of its certfile, config-file:, command:), config update --cert named" $? "$o"
+		rm -f "$fn" "$SD/auth/v-second.yaml"
+	fi
 
 	# ---- the rig's clients ------------------------------------------------------------
 	o=$(out C2-clients)
@@ -324,7 +358,11 @@ suite_simple() {
 	judge R5 "read-write certificate: a body of 64 MiB + 1 gets 413; 1 KiB does not" $? "$o" "$o2"
 
 	# ---- a non-root operator on the daemon host (B18) ------------------------------------------------
-	o=$(out B18-init); ncli_user home/s-op client init > "$o" 2>&1
+	# client init names the pair: since #1362 the default name is operator
+	# for every operator, and root's config add (C1b) has enrolled
+	# operator already, so the printed client add would be refused as a
+	# taken name. A second operator on one daemon names itself.
+	o=$(out B18-init); ncli_user home/s-op client init --name op-user > "$o" 2>&1
 	upin=$(sed -n 's/^Pin: *//p' "$o" | head -1)
 	uname=$(sed -n 's/.*client add \([^ ]*\) --pin .*/\1/p' "$o" | head -1)
 	ls -l "$USERHOME/.config/tdns/certs/" >> "$o" 2>&1
@@ -337,7 +375,7 @@ suite_simple() {
 	# config add sets certificates up through the daemon's socket, so it is
 	# root's on the daemon's host (as on main since #1198/#1200), even for a
 	# user whose pin root has enrolled.
-	o=$(out B18-cfgadd); ncli_user home/s-op config add "$SA" > "$o" 2>&1
+	o=$(out B18-cfgadd); ncli_user home/s-op config add --name auth "$SA" > "$o" 2>&1
 	cat "$RIG/home/s-op.yaml" >> "$o" 2>/dev/null
 	[ "$(rc_of "$o")" != 0 ] && grep -q 'run it as root' "$o" && grep -qi 'admin socket' "$o" \
 		&& ! grep -q 'apiservers' "$RIG/home/s-op.yaml" 2>/dev/null
@@ -436,7 +474,7 @@ suite_simple() {
 	[ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ] && [ $r4 = 0 ]
 	judge S10a "a relative socket path: refused (\"not an absolute path\"), daemon keeps serving" $? "$o" "$o2"
 	client_block "$RIG/ncli/s-addrel.yaml" "$SD/root-client.crt" "$SD/root-client.key"
-	o=$(out S10-rel-add); ncli_root s-addrel config add "$SD/auth/v-rel.yaml" > "$o"; cat "$RIG/ncli/s-addrel.yaml" >> "$o"
+	o=$(out S10-rel-add); ncli_root s-addrel config add --name auth "$SD/auth/v-rel.yaml" > "$o"; cat "$RIG/ncli/s-addrel.yaml" >> "$o"
 	[ "$(rc_of "$o")" != 0 ] && grep -q 'serves no local admin socket' "$o" && ! grep -q 'apiservers' "$RIG/ncli/s-addrel.yaml"
 	judge S10b "config add as root on that config: refused (no local admin socket), nothing written" $? "$o"
 
@@ -466,7 +504,7 @@ suite_simple() {
 	[ "$(status_of "$o")" = none ]
 	judge S11b "...and nothing listens on TCP" $? "$o"
 	rm -f "$RIG/home/s-add2.yaml"
-	o=$(out S11-add-user); ncli_user home/s-add2 config add "$SD/auth/v-noaddr.yaml" > "$o" 2>&1
+	o=$(out S11-add-user); ncli_user home/s-add2 config add --name auth "$SD/auth/v-noaddr.yaml" > "$o" 2>&1
 	[ "$(rc_of "$o")" != 0 ] && grep -qi 'run it as root' "$o" && [ ! -s "$RIG/home/s-add2.yaml" ]
 	judge S11c "...config add as non-root: refused (run it as root), nothing written" $? "$o"
 	daemon_stop imr
@@ -481,6 +519,56 @@ suite_simple() {
 	[ "$(rc_of "$o")" = 0 ] && grep -q 'pongs:' "$o"
 	judge S11d "no apiserver.addresses (tdns-imr): root still reaches the daemon on the socket" $? "$o"
 	daemon_stop imr
+
+	# ---- config add for a stopped daemon --------------------------------------------------------
+	# tdns-imr is stopped. Its config names no certfile, and at its first start
+	# (S0) it wrote its default pair, $SICRT. A copy of its config has never
+	# started, so it has no pair. Before #1358 both get an entry with
+	# config-file: only; from #1358 the first gets the complete entry, its pin
+	# that pair's, and the second is refused.
+	SICRT=$SD/imr/certs/tdns-imr-api.crt
+	f=$RIG/ncli/s-stopped.yaml; client_block "$f" "$SD/root-client.crt" "$SD/root-client.key"
+	o=$(out C3a-stopped); ncli_root s-stopped config add --name imr $(addcmd imr) "$SI" > "$o"
+	{ cat "$f"; ls -l "$SICRT"; } >> "$o" 2>&1
+	if askname; then
+		ipin=$(pin_of_cert "$SICRT")
+		[ "$(rc_of "$o")" = 0 ] && grep -q 'name: *imr$' "$f" && grep -q "baseurl: *https://127.0.0.1:$IMR_API/api/v1" "$f" \
+			&& [ -n "$ipin" ] && grep -q "$ipin" "$f" && grep -q "config-file: *$SI" "$f" && grep -q 'role: *imr$' "$f" \
+			&& grep -q '^ *command: ' "$f" && flatcmd "$o" | grep -q 'config update imr --cert'
+		judge C3a "config add, tdns-imr stopped after its first start (#1358): the complete entry (role:, its address, the pin of its default pair, config-file:, command:), config update --cert named" $? "$o"
+	else
+		[ "$(rc_of "$o")" = 0 ] && grep -q 'name: *imr$' "$f" && grep -q "config-file: *$SI" "$f" && ! grep -q 'baseurl' "$f" \
+			&& flatcmd "$o" | grep -q 'config update imr --cert'
+		judge C3a "config add, tdns-imr stopped: the entry with config-file: only (no address), config update --cert named" $? "$o"
+	fi
+	cp "$SI" "$SD/imr/v-fresh.yaml"; chmod 0644 "$SD/imr/v-fresh.yaml"
+	f=$RIG/ncli/s-fresh.yaml; client_block "$f" "$SD/root-client.crt" "$SD/root-client.key"
+	o=$(out C3b-fresh); ncli_root s-fresh config add --name imr $(addcmd imr) "$SD/imr/v-fresh.yaml" > "$o"
+	{ cat "$f"; ls -l "$SD/imr/certs"; } >> "$o" 2>&1
+	if askname; then
+		[ "$(rc_of "$o")" != 0 ] && grep -q 'has no API certificate yet' "$o" && ! grep -q 'apiservers' "$f" \
+			&& [ ! -e "$SD/imr/certs/v-fresh-api.crt" ]
+		judge C3b "config add, a daemon config that has never started and names no certfile (#1358): refused (no API certificate yet), nothing written, no pair made" $? "$o"
+	else
+		[ "$(rc_of "$o")" = 0 ] && grep -q "config-file: *$SD/imr/v-fresh.yaml" "$f" && ! grep -q 'baseurl' "$f" \
+			&& [ ! -e "$SD/imr/certs/v-fresh-api.crt" ]
+		judge C3b "config add, a daemon config that has never started: the entry with config-file: only, no pair made" $? "$o"
+	fi
+	rm -f "$RIG/ncli/s-stopped.yaml" "$f" "$SD/imr/v-fresh.yaml"
+	# From #1363 config add takes the entry's command: from the daemon
+	# config's service.binary, or from --command when it has none. The
+	# tdns-imr config has no service.binary: without --command it is
+	# refused, nothing written, and both fixes are named.
+	if needbin; then
+		f=$RIG/ncli/s-nobin.yaml; client_block "$f" "$SD/root-client.crt" "$SD/root-client.key"
+		o=$(out C3c-nobin); ncli_root s-nobin config add --name imr "$SI" > "$o"
+		cat "$f" >> "$o" 2>/dev/null
+		[ "$(rc_of "$o")" != 0 ] && flatcmd "$o" | grep -q 'has no service.binary' \
+			&& flatcmd "$o" | grep -q 'nothing was written' && grep -q -- '--command' "$o" \
+			&& grep -q 'binary:' "$o" && ! grep -q 'apiservers' "$f"
+		judge C3c "config add, a daemon config with no service.binary and no --command (#1363): refused, nothing written, both fixes named" $? "$o"
+		rm -f "$f"
+	fi
 
 	daemon_stop auth
 	daemon_start auth "$SA"

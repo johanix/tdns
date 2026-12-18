@@ -10,6 +10,10 @@
 # with one apiserver line changed (see suites/socket.sh).
 service:
    name:       TDNS-AUTH  # tdns-cli config add reads the daemon type from here
+   # The program that runs this config (#1363): tdns-cli config add
+   # writes it as the entry's command:. An older build ignores the key
+   # (an unknown-key warning in its log).
+   binary:     /var/tmp/cli-access/bin/tdns-auth
    verbose:    true
    debug:      false
 

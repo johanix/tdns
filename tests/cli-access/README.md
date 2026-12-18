@@ -88,7 +88,9 @@ copies tdns-auth there too.
 | Scenario | Cases |
 |---|---|
 | With no access file, both daemons start; the daemon logs INFO (not ERROR), and TCP gets 403 with the `touch` line | S0 A0a A0b |
-| `config add` with no access file is refused with `touch <file>` and the command to run again. After the `touch`, it writes the entry `auth` (https, the daemon's pin, `config-file:`) and enrols root read-write. Root gets the socket, and TLS with `--tcp`. The same holds for tdns-imr (entry `imr`, TLS) | C1a–C1d I1a I1b |
+| `config add` with no access file is refused with `touch <file>` and the command to run again. After the `touch`, it writes the entry `auth` (https, the daemon's pin, `config-file:`; from #1358 `command:` too) and enrols root read-write. Root gets the socket, and TLS with `--tcp`. The same holds for tdns-imr (entry `imr`, TLS) | C1a–C1d I1a I1b |
+| #1358: `config add` with no `--name` and no terminal is refused, before anything else, and writes nothing. The command it prints gives `--name auth` while no entry has that name, and `--name <name>` once one has. With `--name auth2`, a second tdns-auth that is stopped gets the complete entry, its pin read from the certfile its config names | N1 N2a N2b |
+| A stopped daemon: tdns-imr after its first start, and a copy of its config that has never started (neither names a certfile). Before #1358 each gets an entry with `config-file:` only. From #1358 the first gets the complete entry, pinned to the default pair it wrote, and the second is refused with nothing written. From #1363 the tdns-imr config, which has no `service.binary`, is refused without `--command`, with nothing written | C3a C3b C3c |
 | Root gets admin over the socket (`config reload-tsig`, `daemon stop`), and `client add`/`disable` work over it | S1c S12 C2 |
 | The socket is 0600 root's in a 0700 directory, and its file is gone after a stop or SIGTERM | S2 S12b S12c |
 | A non-root user cannot open the socket: an error naming it, no fall-back to TCP, no request at the daemon | S3a S3b |
@@ -99,7 +101,7 @@ copies tdns-auth there too.
 | A certificate is the identity: an unknown, a disabled or no certificate gets 403, and tdns-cli's refusal names the pin | R4a R4b |
 | A read-write certificate over loopback TCP is not admin; a body over 64 MiB gets 413 | R3c R5 |
 | The CLI verifies the daemon: the right pin works, and a wrong pin is refused before any request is sent | P1a P1b P1c |
-| A non-root operator on the daemon host: `client init` writes `~/.config/tdns/certs`, root runs the printed `client add` (read-only). `config add` as that user is refused (it needs the socket, as on main). With the entry written by hand (`config-file:` included), reads work over TLS, writes are refused, and the socket is never used (B18) | B18a–B18e |
+| A non-root operator on the daemon host: `client init --name op-user` writes `~/.config/tdns/certs` (a name of its own: from #1362 the default, `operator`, is root's already), root runs the printed `client add` (read-only). `config add` as that user is refused (it needs the socket, as on main). With the entry written by hand (`config-file:` included), reads work over TLS, writes are refused, and the socket is never used (B18) | B18a–B18e |
 | On the CLI host, root runs a tdns-auth with the daemon host's config path. An entry naming the daemon host's address goes there over TLS, admin included (403). It never uses this host's socket, and that daemon sees no request (its log does record socket requests: B19c). A stale address on this host (loopback, an unlisted port) uses this host's socket, with a warning giving `--repin`. The daemon host's address with nothing listening gives a TCP error (B19) | B19a–B19d |
 | A stale socket is replaced at start. One that cannot be served (a regular file, an open directory, a relative or too-long path) leaves the daemon serving and shows as a server error; `config add` is refused without a socket | S8 S9a S9b S10a–S10c |
 | With no `apiserver.addresses`, the socket is still served (tdns-auth, tdns-imr), and non-root `config add` is refused | S11a–S11d |
@@ -108,6 +110,48 @@ copies tdns-auth there too.
 | A1: a group-writable file, while a policy is in force: the policy stays, and the log and `config status` give `chmod go-w`. After `chmod go-w` it loads at the next request. Group-writable at start gives 503, cured the same way | A1a–A1d |
 | A3, the open question: a broken file with a policy in force. The next request keeps that policy (no 503), and the log says NOT loaded. A reload says "NOT reloaded" (R7), and the repaired file loads at the next request. With no policy before, a broken file gives 503 | A3a A3c A3d R7a R7b |
 | A2: with the file removed, the next request gets 403 with the `touch` line; an empty file gives 403 for an unknown pin; `config update auth --cert` enrols root again | A2a–A2c |
+
+### #1358, `config add` asks for the entry's name
+
+From #1358 `config add` writes complete entries and never makes up a name:
+without `--name` it asks at a terminal, and elsewhere refuses. The suites
+run it with no terminal, so every `config add` in them names its entry. A
+stopped daemon gets the complete entry (`role:`, `config-file:`,
+`command:`, `baseurl:`, `pins:`), its pin read from its certificate file;
+one that has never started and names no certfile is refused.
+
+`lib.sh` tells such a build by the help of `--name` (`askname`), and the
+cases whose outcome #1358 changes expect the new one there:
+
+- The simple suite (#1210 on) always gives `--name`, which every #1210
+  build takes. N1, N2a, N2b, C3a and C3b are above; C1a looks for the
+  command to run again with `--name auth` in it.
+- The socket and pins suites are of the API key era: before #1210 the
+  role's first entry is `tdns-auth`, and `--name auth` is refused. They
+  give `--name auth` (or `imr`) only on an askname build (`addname`), and
+  expect the entry `auth` there (`authentry`). On such a build a stopped
+  daemon's entry is complete (S7s, S15a, S15b), `config add` again names
+  `config update auth --repin` (S7c), a daemon before its first start is
+  refused and gets its entry once it has started (P11b, P11d), and a
+  certfile that is missing is refused (P11g). These suites expect API
+  keys, a plain-http tdns-imr and the entry names before #1210, so other
+  cases in them fail on any #1210 build, main included; that is not
+  addressed here.
+
+From #1363 `config add` takes the entry's `command:` from the daemon
+config's `service.binary`, or from `--command` when it has none, and
+refuses a daemon config with neither, writing nothing. `lib.sh` tells
+such a build by the help of `--command` (`needbin`):
+
+- The tdns-auth configs (`tdns-auth.yaml`, `simple-auth.yaml`, and the
+  suites' variants of them) carry `service.binary`, the rig's program.
+  An older build ignores the key, with an unknown-key warning in the
+  daemon's log.
+- The tdns-imr configs cannot: an older `config add` knows a tdns-imr
+  config by its having no `service:` block. Their `config add` gets
+  `--command` with the rig's tdns-imr on a needbin build (`addcmd`):
+  I1a, C3a, C3b, S7-add-root and S7g.
+- C3c, on a needbin build only, checks the refusal itself.
 
 ## Shape
 

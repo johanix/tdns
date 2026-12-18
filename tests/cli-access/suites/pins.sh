@@ -105,7 +105,7 @@ suite_pins() {
 
 	# ---- config add pins the daemon --------------------------------------------------------
 	f=$RIG/ncli/add-pin.yaml; addfile "$f"
-	o=$(out P4-add); ncli_root add-pin config add --tcp "$RIG/auth/v-access.yaml" > "$o"; cat "$f" >> "$o" 2>/dev/null
+	o=$(out P4-add); ncli_root add-pin config add --tcp $(addname auth) "$RIG/auth/v-access.yaml" > "$o"; cat "$f" >> "$o" 2>/dev/null
 	grep -q 'tlsauth: *pin' "$f" && grep -q "$(pinof daemon)" "$f"
 	judge P4 "config add --tcp writes the daemon's pin" $? "$o"
 
@@ -138,7 +138,11 @@ suite_pins() {
 # code and modes as the daemon's first start) and pins it; the daemon then
 # uses it, never overwrites it, and refuses half a pair. A certfile: the
 # config names that is missing is refused by config add. (The daemon's own
-# first-start write is S13c.)
+# first-start write is S13c.) From #1358 (askname) config add reads a stopped
+# daemon's pin from its certificate file: before the first start there is
+# none, so it refuses and writes nothing; once the daemon has written its
+# pair and stopped, it writes the complete entry pinned to that pair. A
+# certfile: that is missing is refused too.
 default_cert() {
 	daemon_stop auth
 	V=$RIG/auth/v-defcert.yaml
@@ -149,9 +153,14 @@ default_cert() {
 	grep -q "writes a self-signed pair at $crt" "$o" && ! grep -q 'FAIL' "$o"
 	judge P11a "no certfile/keyfile, no pair yet: config check says the daemon will write $crt, no FAIL" $? "$o"
 	f=$RIG/ncli/add-defcert.yaml; addfile "$f"
-	o=$(out P11b-add); ncli_root add-defcert config add "$V" > "$o" 2>&1
+	o=$(out P11b-add); ncli_root add-defcert config add $(addname auth) "$V" > "$o" 2>&1
 	cat "$f" >> "$o" 2>/dev/null; ls -l "$crt" "$key" >> "$o" 2>&1
-	if certadd; then
+	if askname; then
+		# #1358: no pair yet, so no pin to read: refused, and nothing written.
+		[ "$(rc_of "$o")" != 0 ] && grep -q 'has no API certificate yet' "$o" && ! grep -q 'apiservers' "$f" \
+			&& [ ! -e "$crt" ] && [ ! -e "$key" ]
+		judge P11b "...config add before the first start (#1358): refused (no API certificate yet), nothing written, no pair made" $? "$o"
+	elif certadd; then
 		# #1200: tdns-cli never makes the daemon's pair; a stopped daemon gets
 		# the config-file: entry, and the daemon writes its pair at its first start.
 		[ "$(rc_of "$o")" = 0 ] && [ ! -e "$crt" ] && [ ! -e "$key" ] && grep -q "config-file: *$V" "$f" \
@@ -178,7 +187,20 @@ default_cert() {
 		sed -n '/=== .* start .*v-defcert/,$p' "$LOG/tdns-auth.stdout" > "$o"; r=1
 	fi
 	judge P11c "...the first start uses that pair and writes none (#1200: writes its pair, key 0600)" $r "$o"
-	if certadd; then
+	if askname; then
+		# #1358: P11b wrote nothing. Stopped after its first start, the
+		# daemon has its pair: config add writes the complete entry, pinned
+		# to that pair, and the entry reaches the daemon once it runs again.
+		daemon_stop auth
+		o=$(out P11d-add); ncli_root add-defcert config add $(addname auth) "$V" > "$o" 2>&1; cat "$f" >> "$o" 2>/dev/null
+		dpin=$(pin_of_cert "$crt")
+		daemon_start auth "$V"
+		o2=$(out P11d-ping); ncli_root add-defcert auth ping > "$o2"
+		[ "$(rc_of "$o")" = 0 ] && [ -n "$dpin" ] && grep -q "$dpin" "$f" && grep -q "baseurl: *https://127.0.0.1:$AUTH_API/api/v1" "$f" \
+			&& grep -q "config-file: *$V" "$f" && grep -q '^ *command: ' "$f" \
+			&& [ "$(rc_of "$o2")" = 0 ] && grep -q "pong ($AUTH_SOCK) from" "$o2"
+		judge P11d "...config add once it has stopped (#1358): the complete entry, pinned to the pair it wrote; it reaches the daemon (as root, over the socket)" $? "$o" "$o2"
+	elif certadd; then
 		o2=$(out P11d-ping); ncli_root add-defcert auth ping > "$o2"
 		[ "$(rc_of "$o2")" = 0 ] && grep -q "pong ($AUTH_SOCK) from" "$o2"
 		judge P11d "...and the config-file: entry reaches the daemon (as root, over the socket)" $? "$o2"
@@ -206,8 +228,14 @@ default_cert() {
 	V2=$RIG/auth/v-certgone.yaml
 	sed "s|^   certfile: .*|   certfile:   $RIG/certs/not-there.crt|" "$RIG/auth/tdns-auth.yaml" > "$V2"; chmod 0644 "$V2"
 	f2=$RIG/ncli/add-certgone.yaml; addfile "$f2"
-	o=$(out P11g-gone); ncli_root add-certgone config add "$V2" > "$o" 2>&1
-	if certadd; then
+	o=$(out P11g-gone); ncli_root add-certgone config add $(addname auth) "$V2" > "$o" 2>&1
+	if askname; then
+		# #1358: the pin is read from that file, which is not there.
+		cat "$f2" >> "$o" 2>/dev/null
+		[ "$(rc_of "$o")" != 0 ] && grep -q 'reading the API certificate' "$o" && ! grep -q 'apiservers' "$f2" \
+			&& [ ! -e "$RIG/certs/not-there.crt" ]
+		judge P11g "a certfile: the config names that is missing (#1358, daemon stopped): config add refuses (no pin to read), writes nothing, makes no pair" $? "$o"
+	elif certadd; then
 		cat "$f2" >> "$o" 2>/dev/null
 		[ "$(rc_of "$o")" = 0 ] && grep -q "config-file: *$V2" "$f2" && ! grep -q 'baseurl' "$f2" && [ ! -e "$RIG/certs/not-there.crt" ]
 		judge P11g "a certfile: the config names that is missing (#1200, daemon stopped): the config-file: entry only, no pair made" $? "$o"
@@ -240,7 +268,7 @@ sockping() {
 # (the key is read-write over TCP), then on variants without an access file.
 routing() {
 	f=$RIG/ncli/add-route.yaml; addfile "$f"
-	o=$(out P8-add); ncli_root add-route config add "$RIG/auth/v-access.yaml" > "$o"; cat "$f" >> "$o" 2>/dev/null
+	o=$(out P8-add); ncli_root add-route config add $(addname auth) "$RIG/auth/v-access.yaml" > "$o"; cat "$f" >> "$o" 2>/dev/null
 	o2=$(out P8a-ping); ncli_root add-route auth ping > "$o2"
 	o3=$(out P8a-tsig); ncli_root add-route auth config reload-tsig > "$o3"
 	[ "$(rc_of "$o2")" = 0 ] && grep -q "pong ($AUTH_SOCK) from" "$o2" && [ "$(rc_of "$o3")" = 0 ] && ! grep -q 'needs admin' "$o3"
@@ -277,7 +305,7 @@ routing() {
 		$AUTH_API "$CERTS/ca.crt" "$RIG/auth/v-access.yaml" $IMR_API > "$f"
 	if certadd; then { printf 'client:\n   cert:          %s\n   key:           %s\n' "$RIG/home/user-client.crt" "$RIG/home/user-client.key"; cat "$f"; } > "$f.cb"; mv "$f.cb" "$f"; fi
 	chown "$RIGUSER" "$f"; chmod 0600 "$f"; cp "$f" "$RUNDIR/repin-before.yaml"
-	o=$(out P9a-repin); ncli_user home/repin config add "$RIG/auth/v-access.yaml" > "$o" 2>&1
+	o=$(out P9a-repin); ncli_user home/repin config add $(addname auth) "$RIG/auth/v-access.yaml" > "$o" 2>&1
 	diff "$RUNDIR/repin-before.yaml" "$f" >> "$o"
 	if certadd; then
 		# #1200: config add writes new entries only; a known one is left alone.
@@ -289,7 +317,7 @@ routing() {
 			&& ! grep -q 'rootca:' "$f" && [ "$(diff "$RUNDIR/repin-before.yaml" "$f" | grep -c '^[<>]')" = 3 ]
 		judge P9a "config add on a known entry with no pin (rootca:): pins it, drops rootca:, changes nothing else" $? "$o"
 	fi
-	o=$(out P9b-again); ncli_user home/repin config add "$RIG/auth/v-access.yaml" > "$o" 2>&1
+	o=$(out P9b-again); ncli_user home/repin config add $(addname auth) "$RIG/auth/v-access.yaml" > "$o" 2>&1
 	o2=$(out P9b-ping); ncli_user home/repin auth ping > "$o2"
 	if certadd; then want='nothing written'; else want='nothing changed'; fi
 	[ "$(rc_of "$o")" = 0 ] && flat "$o" | grep -q "$want" && grep -q 'pong (TLS, read-write) from' "$o2"
@@ -312,7 +340,7 @@ routing() {
 	if daemon_start auth "$RIG/auth/v-default.yaml"; then
 		ls -l /var/run/tdns/ > "$o" 2>&1
 		f=$RIG/ncli/add-default.yaml; addfile "$f"
-		ncli_root add-default config add "$RIG/auth/v-default.yaml" >> "$o"
+		ncli_root add-default config add $(addname auth) "$RIG/auth/v-default.yaml" >> "$o"
 		ncli_root add-default auth ping > "$o2"
 		[ "$(ls -l "$ds" 2>/dev/null | awk '{print substr($1,1,10), $3}')" = "srw------- root" ] \
 			&& grep -q "pong ($ds) from" "$o2"; r=$?
@@ -329,7 +357,7 @@ routing() {
 	if daemon_start auth "$RIG/auth/v-none.yaml"; then
 		ls -l /var/run/tdns/ > "$o" 2>&1
 		f=$RIG/ncli/add-none.yaml; addfile "$f"
-		ncli_root add-none config add "$RIG/auth/v-none.yaml" >> "$o" 2>&1
+		ncli_root add-none config add $(addname auth) "$RIG/auth/v-none.yaml" >> "$o" 2>&1
 		ncli_root add-none auth ping > "$o2"
 		if certadd; then
 			# #1184: no socket, so no access file, so no certificate entry.
