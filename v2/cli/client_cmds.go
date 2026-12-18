@@ -141,7 +141,7 @@ address and pins. It enrols this host's pair, so not from another host.`,
 			}
 			fmt.Printf("\nPin: %s\n\n", pin)
 			fmt.Printf("To let a daemon know you, run on its host (as root):\n\n")
-			fmt.Printf("   %s <daemon> client add %s --pin %s --role read-write\n\n", ToolName, name, pin)
+			fmt.Printf("   %s <daemon> client add %s --pin %s --role read-write\n\n", toolCmd(), name, pin)
 			// The client, and config update --cert, use the default pair
 			// unless client: names another. So a pair made elsewhere is
 			// named first: config update would enrol the default pair (and
@@ -149,7 +149,7 @@ address and pins. It enrols this host's pair, so not from another host.`,
 			if certPath != defCert || keyPath != defKey {
 				fmt.Printf("The pair is not in the default place, so name it first, at\nthe top level of the CLI config:\n\n   client:\n      cert: %s\n      key:  %s\n\n", yamlScalar(certPath), yamlScalar(keyPath))
 			}
-			fmt.Printf("If this is the daemon's host, this does that and gives the\nentry the daemon's address and pins:\n\n   %s config update <entry> --cert\n", ToolName)
+			fmt.Printf("If this is the daemon's host, this does that and gives the\nentry the daemon's address and pins:\n\n   %s config update <entry> --cert\n", cliFor(cliConfigPath(cmd)))
 		},
 	}
 	c.Flags().StringVar(&certPath, "cert", "", "certificate file (default: see above)")
@@ -571,7 +571,7 @@ Roles are read-only and read-write. Admin is the local socket's alone.`, role, r
 					fatalf("%s %v", certFile, err)
 				}
 			case p == "":
-				fatalf("give the client's pin (--pin) or its certificate (--cert),\nnever its private key. Its pin is what\n   %s client init\nprints on the client's host", ToolName)
+				fatalf("give the client's pin (--pin) or its certificate (--cert),\nnever its private key. Its pin is what\n   %s client init\nprints on the client's host", toolCmd())
 			}
 			if roleName == "" {
 				fatalf("--role read-only|read-write is required:\n%s", commandLines(thisCommandLine()+" --role read-write", 3))
@@ -582,7 +582,7 @@ Roles are read-only and read-write. Admin is the local socket's alone.`, role, r
 			send(tdns.AccessPost{Command: "add", Name: args[0], Pin: p, Role: roleName, Comment: comment})
 		},
 	}
-	add.Flags().StringVar(&pin, "pin", "", "the SPKI pin of the client's certificate ("+ToolName+" client init prints it)")
+	add.Flags().StringVar(&pin, "pin", "", "the SPKI pin of the client's certificate ("+toolCmd()+" client init prints it)")
 	add.Flags().StringVar(&certFile, "cert", "", "the client's certificate (public); its pin is computed")
 	add.Flags().StringVar(&roleName, "role", "", "read-only or read-write")
 	add.Flags().StringVar(&comment, "comment", "", "a note kept with the entry")

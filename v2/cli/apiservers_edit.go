@@ -576,7 +576,9 @@ func writeFileAtomic(path string, data []byte) error {
 			target = real
 		}
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(target), "."+ToolName+"-*")
+	// The base name: ToolName is $0, and a path (./tdns-cli) in the
+	// pattern is refused.
+	tmp, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(ToolName)+"-*")
 	if err != nil {
 		return err
 	}

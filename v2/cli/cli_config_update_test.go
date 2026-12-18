@@ -184,13 +184,16 @@ func TestUpdateCertCompletesAConfigFileOnlyEntry(t *testing.T) {
 	}
 }
 
-// An entry without config-file: needs --daemon-config, and the daemon is
-// not asked without it. Given, the line is written. One that disagrees
-// with the entry's config-file: is refused.
+// An entry without config-file: is incomplete: refused, the daemon not
+// asked, with the config add that adds it again and no daemon config
+// guessed (Johan, 2026-12-16). With --daemon-config the line is written.
+// One that disagrees with the entry's config-file: is refused.
 func TestUpdateNeedsTheDaemonConfig(t *testing.T) {
 	d := newAddDaemon(t, true)
 	body := d.writeCli(t, "apiservers:\n   - name: auth\n     baseurl: @U@\n     apikey: k\n     authmethod: X-API-Key\n")
-	if _, err := d.update(t, withCert); err == nil || !strings.Contains(unwrapCommands(err.Error()), "config update auth --cert --client-name tester --daemon-config "+tdns.DefaultAuthCfgFile) || d.commands() != "" {
+	if _, err := d.update(t, withCert); err == nil || !strings.HasPrefix(err.Error(), `entry "auth" is incomplete: it has no config-file:;`) ||
+		!strings.Contains(err.Error(), "\n   "+cliFor(d.cli)+" config add "+daemonConfigPlaceholder) ||
+		strings.Contains(err.Error(), "--daemon-config") || strings.Contains(err.Error(), tdns.DefaultAuthCfgFile) || d.commands() != "" {
 		t.Errorf("no config-file: %v, asked %q", err, d.commands())
 	}
 	d.unchanged(t, body)
@@ -379,14 +382,14 @@ func TestUpdateRefusalsAndDryRun(t *testing.T) {
 			continue
 		}
 		msg := unwrapCommands(err.Error())
-		for _, want := range []string{"Your entries in " + d.cli + ":", cliFor(d.cli) + " config update auth --cert", cliFor(d.cli) + " config update other --repin"} {
+		for _, want := range []string{"Your entries in " + d.cli + ":", cliFor(d.cli) + " config update auth --cert", "other: " + errIncomplete.Error()} {
 			if !strings.Contains(msg, want) {
 				t.Errorf("%s: the refusal lacks %q:\n%s", tc.want, want, err)
 			}
 		}
 	}
 	d.unchanged(t, body)
-	body2 := d.writeCli(t, strings.Replace(keyEntries, "https://127", "http://127", 1))
+	body2 := d.writeCli(t, strings.Replace(keyEntries, "https://127.0.0.1:1/api/v1\n", "http://127.0.0.1:1/api/v1\n     config-file: /nonexistent/tdns-other.yaml\n", 1))
 	if _, err := d.update(t, func(o *UpdateOptions) { o.Repin, o.Entry = true, "other" }); err == nil || !strings.Contains(err.Error(), "no https address") {
 		t.Errorf("--repin, http: %v", err)
 	}

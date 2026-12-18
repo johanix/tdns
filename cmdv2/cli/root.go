@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -21,8 +22,11 @@ var cfgFile, cfgFileUsed string
 var LocalConfig string
 var showVersion bool // --version : print version + supported algorithms, then exit
 
+// rootCmd is named after the binary as it was run, as the advice is
+// (cli.ToolName, $0): a tdns-cli renamed foobar says foobar in its usage
+// lines too. The base name, as a shell completes it.
 var rootCmd = &cobra.Command{
-	Use:   "tdns-cli",
+	Use:   filepath.Base(cli.ToolName),
 	Short: cli.ToolName + " manages the TDNS daemons, several instances of one included",
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		// --version is answered before any config/API setup: it reports what

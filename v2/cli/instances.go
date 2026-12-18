@@ -9,6 +9,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -28,10 +29,72 @@ var DefaultCliConfigFile = tdns.DefaultCliCfgFile
 
 // ToolName is the CLI binary's name as the advice the shared commands print
 // spells it: every command line printed for the operator to run starts with
-// it. One name, so that renaming the binary renames its advice. Not the
-// client certificate's path (DefaultClientCertPaths): root's pair belongs to
-// the host, whatever the tool is called.
-var ToolName = "tdns-cli"
+// it. It is $0, the command as it was run (Johan, 2026-12-16): a binary
+// renamed foobar, or run as /usr/local/bin/foobar, says so in its advice,
+// and the printed commands run as they stand. Not the client certificate's
+// path (DefaultClientCertPaths): root's pair belongs to the host, whatever
+// the tool is called.
+var ToolName = toolName(os.Args)
+
+// toolName is ToolName for the command line args: $0, or for gen-docs its
+// base name, so that the reference pages do not depend on the path the
+// binary was run from (the help texts are built, and wrapped, before any
+// command runs). With no $0, tdns-cli.
+func toolName(args []string) string {
+	if len(args) == 0 || args[0] == "" {
+		return "tdns-cli"
+	}
+	if runsGenDocs(args[1:]) {
+		return filepath.Base(args[0])
+	}
+	return args[0]
+}
+
+// runsGenDocs says whether args, the command line without $0, run the
+// root's gen-docs: it is the first word that is neither a flag nor a
+// flag's value (the word after a flag with no "=", as in --config x,
+// unless the flag is one of rootBoolFlags). A flag's value that happens
+// to be gen-docs (--config gen-docs, config check --name gen-docs) is not
+// it.
+func runsGenDocs(args []string) bool {
+	value := false
+	for _, a := range args {
+		switch {
+		case value:
+			value = false // the flag's value, whatever it says
+		case a == "--":
+			return false
+		case strings.HasPrefix(a, "-"):
+			value = !strings.Contains(a, "=") && !rootBoolFlags[a]
+		case a == "gen-docs":
+			return true
+		default:
+			return false // another command
+		}
+	}
+	return false
+}
+
+// rootBoolFlags are the root flags that take no value, as the CLIs built
+// on this package define them. runsGenDocs runs before any flag is
+// parsed, so it cannot ask the root; it takes the word after any other
+// flag with no "=" for that flag's value. A flag missing here that takes
+// no value, given before gen-docs, makes runsGenDocs miss gen-docs: the
+// reference pages then name the binary by its path, which their diff
+// shows.
+var rootBoolFlags = map[string]bool{
+	"-d": true, "--debug": true,
+	"-v": true, "--verbose": true,
+	"-H": true, "--headers": true,
+	"--tcp": true, "--version": true,
+}
+
+// toolCmd is ToolName as the first word of a command line printed for the
+// operator to run: quoted when a shell would not take it as it stands ($0
+// with a space in its path).
+func toolCmd() string {
+	return shellQuote(ToolName)
+}
 
 // knownInstanceRoles are the roles an apiservers entry may ask to be wired as:
 // the ones with a NewXxxTree factory (auth and agent here; imr registers itself

@@ -110,9 +110,9 @@ func MweFilesFor(path string) MweFiles {
 // --name.
 func mweGeneratedBy(role, name string) string {
 	if name != "" {
-		return ToolName + " " + name + " config mwe"
+		return toolCmd() + " " + name + " config mwe"
 	}
-	return ToolName + " config mwe --role " + role
+	return toolCmd() + " config mwe --role " + role
 }
 
 // newConfigMweCmd builds the per-entry `<entry> config mwe` subcommand for
@@ -273,7 +273,7 @@ func runConfigMwe(role, dir string) {
 	}
 	printMweFiles(files)
 	printMweNextSteps(role, role, cfgPath)
-	fmt.Println(commandLines(ToolName+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
+	fmt.Println(commandLines(toolCmd()+" "+role+" config check --serverconfig "+shellQuote(cfgPath), 3))
 }
 
 // printMweFiles is the per-entry `config mwe`'s summary of what it wrote.
@@ -293,9 +293,9 @@ func printMweFiles(files []MweFile) {
 // an entry for it named name.
 func printMweNextSteps(daemonType, name, cfgPath string) {
 	access := tdns.ApiAccessFilePath("", cfgPath)
-	add := ToolName + " config add " + shellQuote(cfgPath)
+	add := toolCmd() + " config add " + shellQuote(cfgPath)
 	if name != daemonType {
-		add = ToolName + " config add --name " + shellQuote(name) + " " + shellQuote(cfgPath)
+		add = toolCmd() + " config add --name " + shellQuote(name) + " " + shellQuote(cfgPath)
 	}
 	fmt.Printf("\nNext steps: start the daemon,\n%s\n", commandLines("tdns-"+daemonType+" --config "+shellQuote(cfgPath), 3))
 	fmt.Printf("create its access file, so that it takes TLS clients,\n%s\n", commandLines("touch "+shellQuote(access), 3))
@@ -326,7 +326,7 @@ func newMweTemplate(role, name, path string, ports MwePorts) mweTemplate {
 	return mweTemplate{
 		role:      role,
 		generated: mweGeneratedBy(role, name),
-		check:     ToolName + " " + entry + " config check --serverconfig <this file>",
+		check:     toolCmd() + " " + entry + " config check --serverconfig <this file>",
 		files:     MweFilesFor(path),
 		ports:     ports,
 	}

@@ -440,3 +440,46 @@ func TestReadCliClientConfTakesTheEnvironment(t *testing.T) {
 		t.Errorf("%+v; want the environment's cert and the file's key", cc)
 	}
 }
+
+// gen-docs is the root's command only as the command word: a flag's value
+// or a later word of another command is not it (CodeRabbit on #1361).
+func TestRunsGenDocs(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"gen-docs"}, true},
+		{[]string{"--config", "/etc/tdns/cli.yaml", "gen-docs"}, true},
+		{[]string{"--config=/etc/tdns/cli.yaml", "gen-docs"}, true},
+		{[]string{"config", "check", "--name", "gen-docs"}, false},
+		{[]string{"auth", "gen-docs"}, false},
+		{[]string{"--", "gen-docs"}, false},
+		// A flag's value that is gen-docs is not the command.
+		{[]string{"--config", "gen-docs"}, false},
+		{[]string{"--zone", "gen-docs", "zone", "list"}, false},
+		// A flag that takes no value does not take gen-docs for one.
+		{[]string{"-d", "gen-docs"}, true},
+		{[]string{"--debug", "--config", "/etc/tdns/cli.yaml", "gen-docs"}, true},
+		{[]string{"--tcp", "gen-docs"}, true},
+		{nil, false},
+	} {
+		if got := runsGenDocs(c.args); got != c.want {
+			t.Errorf("runsGenDocs(%q) = %v, want %v", c.args, got, c.want)
+		}
+	}
+}
+
+// The commands printed for the operator to run start with toolCmd, $0
+// quoted when a shell would not take it as it stands, not ToolName bare.
+func TestPrintedCommandsQuoteTheTool(t *testing.T) {
+	saved := ToolName
+	t.Cleanup(func() { ToolName = saved })
+	ToolName = "/opt/my tools/tdns-cli"
+	const q = "'/opt/my tools/tdns-cli'"
+	if got, want := mweGeneratedBy("auth", ""), q+" config mwe --role auth"; got != want {
+		t.Errorf("mweGeneratedBy = %q, want %q", got, want)
+	}
+	if got := newMweTemplate("auth", "", "/etc/tdns/tdns-auth.yaml", MwePorts{}).check; !strings.HasPrefix(got, q+" auth config check") {
+		t.Errorf("the MWE's check command %q does not start with %s", got, q)
+	}
+}

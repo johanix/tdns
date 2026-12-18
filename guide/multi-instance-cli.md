@@ -247,9 +247,9 @@ keeps that name.
 Every edit drops the entry's lines of the API key era (`apikey:`,
 `authmethod:`, `tlsauth:`, `rootca:`). `--cert` and `--repin` run as root on
 the daemon's host, with the daemon running: they ask it over its local admin
-socket. The daemon is the entry's `config-file:`; an older entry without one
-needs `--daemon-config <file>`, and the line is written. The daemon is never
-guessed from the entry's address. If anything before the write fails, the
+socket. The daemon is the entry's `config-file:`. An entry without one is
+incomplete, and refused as such, unless `--daemon-config <file>` names its
+daemon (the line is then written). The daemon is never guessed. If anything before the write fails, the
 entry is left as it was. Every other line of the file, comments included,
 stays as it is, and the file is checked to load with only that entry changed
 before it is written. `--dry-run` asks the daemon what it serves and shows
@@ -286,23 +286,59 @@ user may not read, when `daemon start` would have to read it: run
 "Upgrading a CLI config that sets `common.command`") is the exception:
 it is given for every entry, on this host or another.
 
+`config check --name <entry>` checks that entry alone, and asks its
+daemon too, as `config list --check` does: it gives the details behind
+the entry's verdict in `config list`, and the command that fixes it. The
+two use one check, so they always agree:
+
+```console
+$ tdns-cli config check --name tdns-kdc
+tdns-kdc: FAILURE: the entry is incomplete: it has no config-file:; it
+was not asked.
+
+API:            https://127.0.0.1:8990/api/v1
+Daemon config:  none
+Pins:           0
+
+Remove it from the CLI config, then add it again on the daemon's host:
+   tdns-cli config add <daemon-config.yaml>
+```
+
+`config add` always writes `config-file:`, so an entry without one is
+incomplete, whatever else it has: it fails, and no daemon config is
+guessed for it.
+
+A daemon that does not answer gets `connection refused` and, for an
+entry a command tree reaches, the `daemon start` that starts it; one
+whose certificate is not the pinned one gets the `--repin` that takes
+its new pin. The exit status is non-zero when the entry fails.
+
 ### Listing: `config list`
 
 ```console
 $ tdns-cli config list --check
-CLI config: /etc/tdns/tdns-cli.yaml
+CLI config /etc/tdns/tdns-cli.yaml: 4 entries, 1 failure.
 
-NAME   COMMAND  KIND              API                             DAEMON CONFIG              STATUS  CHECK
-auth   auth     auth              https://127.0.0.1:8989/api/v1   /etc/tdns/tdns-auth.yaml   ok      ok, up 3d4h, v1.2.3
-auth2  auth2    instance of auth  https://127.0.0.1:8990/api/v1   /etc/tdns/tdns-auth2.yaml  ok      ok, up 3d4h, v1.2.3
+NAME      KIND              VERDICT
+auth      auth              ok
+   https://127.0.0.1:8989/api/v1  /etc/tdns/tdns-auth.yaml
+auth2     instance of auth  ok
+   https://127.0.0.1:8990/api/v1  /etc/tdns/tdns-auth2.yaml
+imr       imr               ok
+   local socket  /etc/tdns/tdns-imr.yaml
+tdns-kdc  other             FAILURE, for details:
+   tdns-cli config check --name tdns-kdc
 ```
 
-One row per entry: the command word that reaches it, what kind of entry it is,
-the API it talks to, the daemon config it refers to (the role's default
-config, marked `(default)`, for a role's entry with no `config-file:`), and
-whether `tdns-cli` can use it. An entry that is ignored says why, with the
-same reasons the start-up warnings give. `--check` pings every API and exits
-non-zero if any does not answer.
+The verdict on the whole config comes first, then one line per entry: its
+name (the command word that reaches it, when one does), what kind of entry
+it is, and its verdict. Under an entry that can be used are the API it
+talks to (its address, or the local socket) and its daemon config. Under
+one that cannot is the `config check --name` that says why, and how to
+fix it. An
+entry of a role the tool does not drive is `ignored`, likewise. Without
+`--check` the verdicts are `config check`'s, from the config alone;
+`--check` asks every daemon as well, and exits non-zero if any entry fails.
 
 (This is the CLI's own config. `tdns-cli auth config check` is the other
 `config`: it checks a *daemon's* config.)
@@ -696,7 +732,6 @@ command is built. There is no hook:
 
 ```go
 func init() {
-	cli.ToolName = "tdns-mpcli"
 	cli.DefaultCliConfigFile = "/etc/tdns/tdns-mpcli.yaml"
 	cli.ToolRoles = []string{"signer", "combiner", "agent", "auditor"}
 	for _, r := range cli.ToolRoles {
@@ -737,7 +772,8 @@ func init() {
   agent, imr, scanner). `config add` takes only these roles and recognises
   only their daemons, and refusals list only these roles. An entry or instance
   of another registered role is not this tool's: `config list` shows it as
-  `ignored: tdns-mpcli does not drive auth`, `config check` notes it,
+  `ignored`, `config check --name` says `tdns-mpcli does not drive auth`,
+  `config check` notes it,
   `config update` refuses it, and the wiring passes over it without a
   warning. Such a role's own entry still gets its API client.
 - **The role's own entry.** `config add` names a daemon config after its role
@@ -746,9 +782,13 @@ func init() {
   `tdns-mpsigner2.yaml` the instance `mpsigner2`. It also takes a role's
   default config as that role's daemon, whatever it is called, so the
   advice's `config add <default>` needs no `--role`.
-- **Text.** Advice names `ToolName` and the default config of the role at
-  hand, or of the tool's first role. Help, usage and role lists are built
-  from `ToolName` and `ToolRoles` when the command is built.
+- **Text.** Every command the advice prints starts with the CLI as it was
+  run, `$0` (`ToolName`): a binary renamed `foobar`, or run as
+  `/usr/local/bin/foobar`, says so, and the commands run as printed. So a
+  downstream CLI needs no name of its own. The advice names the default
+  config of the role at hand, or of the tool's first role. Help, usage and
+  role lists are built from `$0` and `ToolRoles` when the command is built;
+  `gen-docs` takes the base name of `$0`.
 - **Old names.** tdns registers `tdns-auth`, `tdns-agent`, `tdns-imr` and
   `tdns-scanner` as old names of `auth`, `agent`, `imr` and `scanner`
   (`RegisterOldEntryName`). A downstream CLI whose `agent` is another
@@ -785,8 +825,8 @@ To bring an existing file up to date:
    certificate and take the daemon's pins. Or build the file afresh with
    `tdns-cli config add /etc/tdns/tdns-auth.yaml`, then once for each further
    daemon or instance.
-3. Check it with `tdns-cli config list --check`, or one daemon with
-   `tdns-cli --debug <name> ping`.
+3. Check it with `tdns-cli config list --check`, or one entry with
+   `tdns-cli config check --name <entry>`.
 
 ### From tdns-ncli
 
