@@ -608,7 +608,7 @@ func TestUpdateRefusesAnIncompleteEntry(t *testing.T) {
 	} {
 		res, err := d.update(t, tc.mod)
 		if err == nil || !strings.Contains(flat(err.Error()), `entry "auth" is incomplete: it has no command:`) ||
-			!strings.Contains(err.Error(), "\n   command: ") || !strings.Contains(err.Error(), "Nothing was written.") {
+			!strings.Contains(err.Error(), "\n   command: "+yamlScalar(testEntryCommand())+"\n") || !strings.Contains(err.Error(), "Nothing was written.") {
 			t.Errorf("%s: %+v, %v; want the incomplete entry refused, with its fix", tc.name, res, err)
 		}
 		if c := d.commands(); c != "" {
