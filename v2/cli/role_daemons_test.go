@@ -539,9 +539,9 @@ func TestHelpFollowsToolRoles(t *testing.T) {
 	}
 	for _, want := range []string{
 		"daemon tdns-mpcli drives (signer, combiner, agent or auditor)",
-		"tdns-mpcli config add /etc/tdns/tdns-mpsigner2.yaml",
+		"tdns-mpcli config add --name mpsigner2 /etc/tdns/tdns-mpsigner2.yaml",
 		`("signer", "combiner", "agent", "auditor": tdns-mpcli signer ...)`,
-		"(tdns-mpsigner2.yaml -> mpsigner2)",
+		`--name mpsigner2 is reached as "tdns-mpcli mpsigner2 ..."`,
 	} {
 		if !strings.Contains(strings.Join(strings.Fields(add.Long), " "), want) {
 			t.Errorf("config add help lacks %q:\n%s", want, add.Long)
@@ -583,10 +583,15 @@ func TestHelpFollowsToolRoles(t *testing.T) {
 // tdns-cli's own help still names its daemons and its examples.
 func TestHelpOfTdnsCli(t *testing.T) {
 	add := newConfigAddCmd()
-	for _, want := range []string{"(auth, agent, imr or scanner)", "config add /etc/tdns/tdns-auth2.yaml", "imrengine:", "(tdns-auth2.yaml -> auth2)"} {
+	for _, want := range []string{"(auth, agent, imr or scanner)", "config add --name auth2 /etc/tdns/tdns-auth2.yaml", "imrengine:", `--name auth2 is reached as "tdns-cli auth2 ..."`} {
 		if !strings.Contains(strings.Join(strings.Fields(add.Long), " "), want) {
 			t.Errorf("config add help lacks %q:\n%s", want, add.Long)
 		}
+	}
+	// No name is made from the file any more (Johan, 2026-12-15): config
+	// add asks for it, or refuses without a terminal.
+	if strings.Contains(strings.Join(strings.Fields(add.Long), " "), "named after the file") {
+		t.Errorf("config add help still names entries after the file:\n%s", add.Long)
 	}
 	update := newConfigUpdateCmd()
 	if !strings.Contains(update.Long, ToolName+" config update tdns-auth --rename auth") {

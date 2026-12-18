@@ -91,7 +91,7 @@ func TestAddToAnotherFileWaitsForTheCliConfigLock(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := AddDaemonConfig(AddOptions{CliConfig: env.cli, DaemonConfig: d, TargetFile: local})
+		_, err := AddDaemonConfig(AddOptions{CliConfig: env.cli, DaemonConfig: d, TargetFile: local, Name: "auth2"})
 		done <- err
 	}()
 	select {
@@ -144,7 +144,7 @@ func TestCancelledAddStopsWaitingForTheLock(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := AddDaemonConfig(AddOptions{Ctx: ctx, CliConfig: env.cli, DaemonConfig: d})
+		_, err := AddDaemonConfig(AddOptions{Ctx: ctx, CliConfig: env.cli, DaemonConfig: d, AskName: answerDefault})
 		done <- err
 	}()
 	time.Sleep(100 * time.Millisecond)

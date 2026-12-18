@@ -277,7 +277,7 @@ func RunConfigMwe(o mweOptions) (*mweResult, error) {
 	}
 
 	add := AddOptions{Ctx: o.Ctx, CliConfig: o.CliConfig, DaemonConfig: path, Name: r.Name,
-		Complete: true, CommandWordTaken: o.CommandWordTaken, CommandExists: o.CommandExists}
+		CommandWordTaken: o.CommandWordTaken, CommandExists: o.CommandExists}
 	if unreadable {
 		r.AddErr = fmt.Errorf("cannot read the CLI config %s", o.CliConfig)
 		return r, nil
