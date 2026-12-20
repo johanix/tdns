@@ -1072,8 +1072,11 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 						// as notify/ACL). NOTIFY/CLI refreshes must not re-run
 						// resolve→backfill→classify→apply. First-load OnFirstLoad
 						// completion retries on the ticker (hasPendingOnFirstLoad),
-						// not here.
-						if zr.ConfigUpdate && (zr.DnssecPolicy != "" || zd.signsHere()) {
+						// not here. A zone that does not sign takes the name its
+						// configuration gives instead, as its first load does,
+						// unless a policy is bound to it, which it keeps (one
+						// WARN) (#1000).
+						if zr.ConfigUpdate && !zd.recordReloadPolicy(conf.Internal.KeyDB, zr.DnssecPolicy) {
 							if err := syncZoneDnssecPolicyFromConfig(ctx, zd, conf.Internal.KeyDB, conf, zr.DnssecPolicy); err != nil {
 								lgEngine.Warn("DNSSEC policy sync on reload failed", "zone", zone, "err", err)
 								if zr.Response != nil {

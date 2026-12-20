@@ -1724,7 +1724,7 @@ func (conf *Config) ParseZones(ctx context.Context, reload bool) ([]string, []st
 		// dump.P(zconf)
 
 		if zconf.DnssecPolicy == "none" {
-			lgConfig.Info("DNSSEC policy is none, zone will not be signed", "zone", zname)
+			lgConfig.Info("DNSSEC policy is none", "zone", zname)
 			zconf.DnssecPolicy = ""
 		}
 		if zconf.DnssecPolicy != "" {
@@ -1735,7 +1735,7 @@ func (conf *Config) ParseZones(ctx context.Context, reload bool) ([]string, []st
 				zconf.DnssecPolicy = ""
 				zd.SetError(DnssecError, "%s", errMsg)
 			} else if usable {
-				lgConfig.Info("DNSSEC policy accepted", "zone", zname, "policy", polName)
+				lgConfig.Info("DNSSEC policy named in the config", "zone", zname, "policy", polName)
 			}
 		}
 
