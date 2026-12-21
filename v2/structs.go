@@ -228,7 +228,7 @@ type ZoneData struct {
 	UpdatePolicy      UpdatePolicy
 	DelegationPolicy  *DelegationPolicy
 	DnssecPolicy      *DnssecPolicy
-	DnssecPolicyName  string // name of currently-applied policy; used to detect config-reload-driven changes
+	DnssecPolicyName  string // the bound policy's name; with none bound, the one the config names (#1000)
 	MultiSigner       *MultiSignerConf
 	KeyDB             *KeyDB
 	// proxySig0ParentBootstrapped is set after the parent accepted the

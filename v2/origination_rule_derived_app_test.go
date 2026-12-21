@@ -157,6 +157,17 @@ func startRelayedZone(t *testing.T, kdb *KeyDB, up *relayUpstream, opts map[Zone
 func startRelayedZoneWith(t *testing.T, kdb *KeyDB, up *relayUpstream, cfg *relayedZone,
 	prepare func(*ZoneData)) *relayedZone {
 	t.Helper()
+	z := startRelayEngine(t, kdb, up, cfg, prepare)
+	z.conf.Internal.RefreshZoneCh <- z.configRefresher()
+	z.waitLoaded(t)
+	return z
+}
+
+// startRelayEngine is startRelayedZoneWith up to the load: the engine runs and
+// the zone is pre-registered, with no refresher sent.
+func startRelayEngine(t *testing.T, kdb *KeyDB, up *relayUpstream, cfg *relayedZone,
+	prepare func(*ZoneData)) *relayedZone {
+	t.Helper()
 	conf := &Config{}
 	conf.Internal.KeyDB = kdb
 	conf.Internal.RefreshZoneCh = make(chan ZoneRefresher, 1)
@@ -187,14 +198,18 @@ func startRelayedZoneWith(t *testing.T, kdb *KeyDB, up *relayUpstream, cfg *rela
 	}
 	t.Cleanup(halt)
 
-	z := &relayedZone{zd: zd, conf: conf, up: up, opts: cfg.opts, policy: cfg.policy, notify: cfg.notify, halt: halt}
-	conf.Internal.RefreshZoneCh <- z.configRefresher()
+	return &relayedZone{zd: zd, conf: conf, up: up, opts: cfg.opts, policy: cfg.policy, notify: cfg.notify, halt: halt}
+}
+
+// waitLoaded waits for the zone's first load to be over.
+func (z *relayedZone) waitLoaded(t *testing.T) {
+	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		zd.mu.Lock()
-		first := zd.FirstZoneLoad
-		zd.mu.Unlock()
-		if !first && zd.publishedSnapshot() != nil {
+		z.zd.mu.Lock()
+		first := z.zd.FirstZoneLoad
+		z.zd.mu.Unlock()
+		if !first && z.zd.publishedSnapshot() != nil {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -208,7 +223,6 @@ func startRelayedZoneWith(t *testing.T, kdb *KeyDB, up *relayUpstream, cfg *rela
 	// second request, here a refresh that finds nothing new, means the first
 	// load is over.
 	z.notified(t)
-	return z
 }
 
 // configRefresher is the refresher ParseZones builds from the zone's

@@ -417,8 +417,18 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 			fmt.Sprintf("DNSSEC policy %q does not exist", intentName))
 		return nil
 	}
-	if intentPol == nil {
-		return nil // no DNSSEC policy configured
+	if intentPol == nil { // no DNSSEC policy configured
+		zd.mu.Lock()
+		bound := zd.DnssecPolicyName
+		if zd.DnssecPolicy == nil {
+			bound = ""
+		}
+		zd.mu.Unlock()
+		if bound != "" {
+			warnPolicyNotApplied(zd.ZoneName, bound, "", "a zone that signs here goes on signing under its bound policy",
+				"name the policy in the config again; to stop signing, also turn the zone's signing off and restart")
+		}
+		return nil
 	}
 	if intentPol.Error != "" {
 		keepBindingOrQuarantineForBadIntent(zd, intentName,
@@ -508,8 +518,8 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 		return fmt.Errorf("check ZSK algorithm rollover for zone %s: %w", zd.ZoneName, ierr)
 	}
 	if st.InFlight {
-		lgEngine.Debug("skipping config DNSSEC policy apply; ZSK algorithm roll in flight",
-			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName)
+		warnPolicyNotApplied(zd.ZoneName, appliedName, intentName,
+			"a ZSK algorithm roll is in flight", "reload again once the roll is done")
 		return nil
 	}
 	// Branch 1c — in-flight KSK algorithm roll: likewise. The engine owns
@@ -520,8 +530,8 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 		return fmt.Errorf("check KSK algorithm rollover for zone %s: %w", zd.ZoneName, kerr)
 	}
 	if kst.InFlight {
-		lgEngine.Debug("skipping config DNSSEC policy apply; KSK algorithm roll in flight",
-			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName)
+		warnPolicyNotApplied(zd.ZoneName, appliedName, intentName,
+			"a KSK algorithm roll is in flight", "reload again once the roll is done")
 		return nil
 	}
 	// ... and an ordinary KSK rollover owns the KSK and the parent DS set
@@ -534,10 +544,8 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 		return fmt.Errorf("check KSK rollover for zone %s: %w", zd.ZoneName, rerr)
 	}
 	if block := kskRolloverPolicyChangeBlock(zd.ZoneName, row); block != "" {
-		// Info, not Debug: a config change that does not take effect needs
-		// saying, and this runs once per config reload, not per refresh.
-		lgEngine.Info("not applying the config DNSSEC policy yet; reload again once the engine is done",
-			"zone", zd.ZoneName, "applied", appliedName, "intent", intentName, "waiting_for", block)
+		warnPolicyNotApplied(zd.ZoneName, appliedName, intentName,
+			"a KSK rollover is in flight: "+block, "reload again once the rollover engine is done")
 		return nil
 	}
 
@@ -579,6 +587,65 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 		}
 		return nil
 	}
+}
+
+// recordReloadPolicy is a config reload's DNSSEC policy for a zone that does
+// not sign here, loaded or with its first load pending (#1000). It looks up no
+// policy, and binds, signs and persists nothing. For a zone that signs it does
+// nothing and reports false: the policy sync is that zone's.
+//
+// With no policy bound, the zone takes the name its configuration gives, as at
+// its first load, and BindPolicyWithoutSigning or StartSigning bind it when the
+// zone's role comes. A bound zone keeps its binding: the name and the policy are
+// a pair, which StartSigning signs under and a key lifecycle owner runs the
+// zone's keys by. A different name is not applied and is warned about once per
+// reload. The bind took the effective name, so a policy override counts.
+func (zd *ZoneData) recordReloadPolicy(kdb *KeyDB, configName string) bool {
+	if zd.signsHere() {
+		return false
+	}
+	zd.policyApplyMu.Lock()
+	defer zd.policyApplyMu.Unlock()
+	zd.mu.Lock()
+	signs, bound, old := zd.signsHere(), zd.DnssecPolicy != nil, zd.DnssecPolicyName
+	if !signs && !bound {
+		zd.DnssecPolicyName = configName
+	}
+	zd.mu.Unlock()
+	switch {
+	case signs:
+		return false
+	case old == configName:
+		// nothing changed: every reload re-parses every zone
+	case !bound:
+		lgEngine.Info("DNSSEC policy name recorded; the zone does not sign here, so nothing is bound",
+			"zone", zd.ZoneName, "old", policyOrNone(old), "new", policyOrNone(configName))
+	default:
+		eff, _, err := EffectiveDnssecPolicyName(kdb, zd.ZoneName, configName)
+		if err != nil {
+			lgEngine.Warn("DNSSEC policy override not readable; the bound policy is kept", "zone", zd.ZoneName, "err", err)
+		} else if eff != old {
+			warnPolicyNotApplied(zd.ZoneName, old, eff,
+				"a policy bound to a zone that does not sign here is not rebound at a reload",
+				"name the bound policy again in the config (a CLI policy override cannot be changed while the zone does not sign); a restart records the configured name, and it binds when the zone starts signing unless an override exists")
+		}
+	}
+	return true
+}
+
+// warnPolicyNotApplied is the one line a DNSSEC policy change gets when tdns
+// does not apply it: the zone, the policy it keeps, the one it was asked for,
+// why, and what the operator does about it.
+func warnPolicyNotApplied(zone, oldName, newName, why, action string) {
+	lgEngine.Warn("DNSSEC policy change not applied", "zone", zone,
+		"old", policyOrNone(oldName), "new", policyOrNone(newName), "why", why, "action", action)
+}
+
+func policyOrNone(name string) string {
+	if name == "" {
+		return "none"
+	}
+	return name
 }
 
 // kskOnlyAlgChangeWithEngine reports whether the applied→intent change is
