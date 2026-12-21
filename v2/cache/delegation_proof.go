@@ -132,8 +132,8 @@ func (rrcache *RRsetCacheT) ReferralChildState(ctx context.Context, child string
 // names below it, and the state it decides with. An entry made before its zone
 // was judged does not. Nor does one held Indeterminate below a zone held
 // Secure: the chain from that zone is there to follow, and a step in it that
-// could not be followed -- a DS question that went unanswered, a key signed by
-// one the parent does not have -- is as easily an attacker's doing as a missing
+// could not be followed -- a DS question that went unanswered, a DNSKEY
+// fetch that timed out -- is as easily an attacker's doing as a missing
 // signature. The validator enters a zone as Indeterminate on such a step, and
 // the unsigned data below it was served.
 //

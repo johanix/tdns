@@ -978,7 +978,7 @@ func (imr *Imr) forwardQuery(ctx context.Context, qname string, qtype uint16, fz
 				}
 				return rrset, rcode, cctx, xport, nil
 			}
-			rrset, rcode, cctx, xport, err, done := imr.handleAnswer(ctx, qname, qtype, r, force, up.Transport, privacy)
+			rrset, rcode, cctx, xport, err, done := imr.handleAnswer(ctx, qname, qtype, r, force, up.Transport, privacy, nil)
 			if err != nil || done {
 				return rrset, rcode, cctx, xport, err
 			}

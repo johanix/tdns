@@ -285,8 +285,8 @@ func TestKeysCachedWhileTheDSIsFetchedSurvive(t *testing.T) {
 // the Bogus verdict on them (noKeyValidates, EDE 9) must not be written over
 // the newer keys, nor must the entry read be taken for none. An entry that
 // holds the keys fetched, in an RRset of its own as a copy stored again has
-// them, is still the one judged, and is marked. With nothing cached, the
-// keys fetched are stored marked, as before.
+// them, is still the one judged, and is marked. With nothing cached, nothing
+// is stored: whoever fetched the keys caches them (#1367).
 func TestKeysCachedAfterTheKeysWereFetchedSurvive(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -302,7 +302,7 @@ func TestKeysCachedAfterTheKeysWereFetchedSurvive(t *testing.T) {
 			return &CachedRRset{Name: secKid, RRtype: dns.TypeDNSKEY, RRset: old.dnskey.Clone(),
 				Context: ContextAnswer}
 		}, true},
-		{"nothing cached", func(kidZone, kidZone) *CachedRRset { return nil }, true},
+		{"nothing cached", func(kidZone, kidZone) *CachedRRset { return nil }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rrcache, k := secCache(t)
@@ -338,6 +338,10 @@ func TestKeysCachedAfterTheKeysWereFetchedSurvive(t *testing.T) {
 
 			got := rrcache.Peek(secKid, dns.TypeDNSKEY)
 			switch {
+			case want == nil:
+				if got != nil {
+					t.Errorf("the validator cached the keys fetched itself: %+v", got)
+				}
 			case got == nil:
 				t.Fatal("no DNSKEY entry after the validation")
 			case tc.marked:

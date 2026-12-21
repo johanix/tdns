@@ -321,7 +321,8 @@ type refusedDenialKey struct{}
 
 // refusedDenial keeps, for the question <qname, qtype> a walk is for
 // (IterativeDNSQueryInZone), the last denial of it that a record of its own
-// which validated disproves (cache.DenialVerdict.Disproved), as
+// which validated disproves (cache.DenialVerdict.Disproved), or that is
+// signed by a key its zone's DNSKEY RRset does not hold (#1367), as
 // handleNegative would have cached it: Bogus, with the EDE that says why.
 // Such a denial is not taken, and the next server is asked. When the walk
 // ends with neither data nor a denial, the denial kept is cached and is the
@@ -380,16 +381,17 @@ func (d *refusedDenial) take() *cache.CachedRRset {
 	return c
 }
 
-// cacheRefusedDenial caches c, a denial kept by refusedDenial, and reports
-// whether it did. An entry stored since that is still live, not Bogus, and
-// answers the question is kept: a walk that found nothing better does not
-// overwrite what another found, and a forced walk not what was cached
-// before it. An entry that answers is one the cache serves for it
-// (answersQuestion). Glue, referral, hint, priming and failure data the
-// walk asks past is replaced, as handleNegative replaces it with a denial
-// that is taken. Kept, it left the failure uncached (RFC 9520 section
-// 3.2) for as long as it lived: each question asked the servers again,
-// and a client that set CD got SERVFAIL, not the denial.
+// cacheRefusedDenial caches c, a denial kept by refusedDenial or an answer
+// that was held back (cacheAnswer), and reports whether it did. An entry
+// stored since that is still live, not Bogus, and answers the question is
+// kept: a walk that found nothing better does not overwrite what another
+// found, and a forced walk not what was cached before it. An entry that
+// answers is one the cache serves for it (answersQuestion). Glue,
+// referral, hint, priming and failure data the walk asks past is replaced,
+// as handleNegative replaces it with a denial that is taken. Kept, it left
+// the failure uncached (RFC 9520 section 3.2) for as long as it lived:
+// each question asked the servers again, and a client that set CD got
+// SERVFAIL, not the denial.
 func (imr *Imr) cacheRefusedDenial(c *cache.CachedRRset) bool {
 	return imr.Cache.SetUnless(c.Name, c.RRtype, c, func(stored cache.CachedRRset) bool {
 		return stored.State != cache.ValidationStateBogus && cache.Now().Before(stored.Expiration) &&

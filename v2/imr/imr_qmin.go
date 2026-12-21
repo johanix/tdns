@@ -378,7 +378,7 @@ func (imr *Imr) dispatchProbe(ctx context.Context, qname string, qtype uint16, c
 		d := dname.RRs[0].(*dns.DNAME)
 		cn := &dns.CNAME{Hdr: dns.RR_Header{Name: dns.Fqdn(qname), Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: d.Hdr.Ttl},
 			Target: synthesizeFromDNAME(qname, dname.Name, d.Target)}
-		rrset, rcode, cctx, tr, err, done := imr.answerViaCNAME(ctx, qname, qtype, r, cn, force, wire, privacy)
+		rrset, rcode, cctx, tr, err, done := imr.answerViaCNAME(ctx, qname, qtype, r, cn, force, wire, privacy, nil)
 		if !done {
 			return replyNext()
 		}
@@ -387,7 +387,7 @@ func (imr *Imr) dispatchProbe(ctx context.Context, qname string, qtype uint16, c
 		return replyDone(rrset, rcode, cctx, tr, err)
 	}
 	if cn := cnameAt(r, child); cn != nil {
-		if _, _, err := imr.cacheCNAMELink(ctx, child, r, cn, wire); err != nil {
+		if _, _, err := imr.cacheCNAMELink(ctx, child, r, cn, wire, nil); err != nil {
 			return replyNext()
 		}
 		step.kind = probeStepped
@@ -395,7 +395,7 @@ func (imr *Imr) dispatchProbe(ctx context.Context, qname string, qtype uint16, c
 	}
 	if len(r.Answer) != 0 {
 		imr.parseTransportForServerFromAdditional(ctx, server, r)
-		_, _, _, _, err, done := imr.handleAnswer(ctx, child, dns.TypeA, r, force, wire, privacy)
+		_, _, _, _, err, done := imr.handleAnswer(ctx, child, dns.TypeA, r, force, wire, privacy, nil)
 		if err != nil || !done {
 			if nsRRs, zonename, _ := extractReferral(r, child, dns.TypeA); len(nsRRs.RRs) > 0 && referralLeavesZone(zonename, serversZone) {
 				return imr.adoptReferral(ctx, qname, r, force, visitedZones, serversZone, wire, privacy, step)

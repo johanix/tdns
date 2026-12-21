@@ -170,7 +170,7 @@ func (imr *Imr) answerFromOwnZone(ctx context.Context, qname string, qtype uint1
 		return nil, 0, cache.ContextFailure, ownZoneTransport, nil, false
 	}
 	if len(r.Answer) > 0 {
-		rrset, rcode, cctx, transport, err, done := imr.handleAnswer(ctx, qname, qtype, r, force, ownZoneTransport, privacy)
+		rrset, rcode, cctx, transport, err, done := imr.handleAnswer(ctx, qname, qtype, r, force, ownZoneTransport, privacy, nil)
 		if err != nil || done {
 			return rrset, rcode, cctx, transport, err, true
 		}

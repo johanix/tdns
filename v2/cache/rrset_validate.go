@@ -74,7 +74,7 @@ func SignerHoldsRRset(rrset *core.RRset, sig *dns.RRSIG) bool {
 // verdict is final for the RRset: Secure, a signer zone held Insecure or
 // Indeterminate, or an error. A verdict that is not final is Bogus (the
 // signature failed, its window is invalid, or the signer's keys do not
-// validate beneath a DS or trust anchor) or Indeterminate (no usable key: the
+// validate beneath a DS or trust anchor, or lack its key) or Indeterminate (the
 // chain is unavailable), and the caller goes on to the next signature. A final
 // Indeterminate is final for the signer: the caller goes on to the next
 // signature by another (validateSignatures).
@@ -147,6 +147,15 @@ func (rrcache *RRsetCacheT) validateRRsetWithRRSIG(ctx context.Context, rrset *c
 		// drops it; it validated just now, and validates this RRset.
 		if dkrr = dkc.Get(signer, keyid); dkrr == nil {
 			dkrr = fetched
+		}
+		// The signer's DNSKEY RRset validated, and does not hold the key: the
+		// chain is there and this signature fails it (RFC 4035 section 5.3.1),
+		// Bogus. It was the chain gap below (#1367). The failure is the
+		// signature's, not the keys': another server's answer may be signed by
+		// a key that is there (RFC 8901 model 2).
+		if dkrr == nil && state == ValidationStateSecure {
+			rrcache.verbosef("ValidateRRset: the DNSKEY RRset of %q holds no key %d; the signature over %s fails", signer, keyid, what)
+			return ValidationStateBogus, bogusf(dns.ExtendedErrorCodeDNSKEYMissing, "%s is signed by %s::%d, which is not in the DNSKEY RRset of %s", what, signer, keyid, signer), false, nil
 		}
 	}
 	if dkrr == nil || dkrr.State != ValidationStateSecure {
@@ -501,10 +510,10 @@ func (rrcache *RRsetCacheT) HoldsRRset(c *CachedRRset, rrset *core.RRset) bool {
 // served as EDE 5.
 func (rrcache *RRsetCacheT) validateSignatures(ctx context.Context, rrset *core.RRset, groups ...[]dns.RR) (ValidationState, *dns.RRSIG, bogusReason, error) {
 	// A signature that is not final is Bogus when it actually failed
-	// verification or its validity window is invalid, and Indeterminate when
-	// the chain to the signer's DNSKEY is unavailable (no real verify
-	// happened). Bogus wins over Indeterminate so a single real failure is
-	// reported truthfully even if other sigs couldn't be attempted.
+	// verification, its window is invalid or its signer's keys lack its key,
+	// and Indeterminate when the chain to the signer's DNSKEY is unavailable
+	// (no real verify happened). Bogus wins over Indeterminate so a single real
+	// failure is reported truthfully even if other sigs couldn't be attempted.
 	sawSigFail := false  // at least one sig actually failed verification
 	sawChainGap := false // at least one sig couldn't be attempted at all
 	var why bogusReason  // why the signatures that failed did
@@ -909,10 +918,13 @@ func dsBogusDeadline(ds *CachedRRset, fetched bool) time.Time {
 // says why no DS and no trust anchor key validates it (dnskeyFailures), where
 // the RRsets it signs find it (lookupDnskeyEDE), and returns why. The state
 // and the EDE are stored in one write (markRRsetBogus), and only while judged,
-// the DNSKEY entry read before rrset was validated (nil if none), is still the
-// one cached and holds rrset.
+// the DNSKEY entry read before rrset was validated, is still the one cached
+// and holds rrset. With none cached (nil), nothing is stored: whoever fetched
+// rrset caches it, once the zone's other servers have been asked (#1367).
 func (rrcache *RRsetCacheT) noKeyValidates(zone string, rrset *core.RRset, judged *CachedRRset, why bogusReason) bogusReason {
-	rrcache.markRRsetBogus(zone, dns.TypeDNSKEY, rrset, judged, true, why.code, why.text)
+	if judged != nil {
+		rrcache.markRRsetBogus(zone, dns.TypeDNSKEY, rrset, judged, true, why.code, why.text)
+	}
 	return why
 }
 

@@ -113,9 +113,6 @@ func TestForwardedWildcardAnswers(t *testing.T) {
 func TestAnIndeterminateWildcardAnswerIsValidatedAgainWithItsProof(t *testing.T) {
 	ksk, zsk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecParent)
 	answer := wcaAnswer(t, zsk, n3RR(fwdSecParent, wcaNC, true, 0, 0))
-	short := dns.Copy(ksk.dnskey).(*dns.DNSKEY)
-	short.Hdr.Ttl = 1
-	withoutZSK := &dns.Msg{Answer: ksk.sign(t, short)}
 	withZSK := &dns.Msg{Answer: ksk.sign(t, dns.Copy(ksk.dnskey), dns.Copy(zsk.dnskey))}
 	var keysBack atomic.Bool
 	addr, port := startForwardUpstreamFunc(t, func(qname string, qtype uint16) *dns.Msg {
@@ -124,8 +121,6 @@ func TestAnIndeterminateWildcardAnswerIsValidatedAgainWithItsProof(t *testing.T)
 			return answer
 		case qname == fwdSecParent && qtype == dns.TypeDNSKEY && keysBack.Load():
 			return withZSK
-		case qname == fwdSecParent && qtype == dns.TypeDNSKEY:
-			return withoutZSK
 		}
 		return nil
 	})
@@ -143,7 +138,6 @@ func TestAnIndeterminateWildcardAnswerIsValidatedAgainWithItsProof(t *testing.T)
 		t.Fatalf("the answer is not cached Indeterminate with its proof: %+v", c)
 	}
 	keysBack.Store(true)
-	time.Sleep(1100 * time.Millisecond) // the DNSKEY RRset without the ZSK expires
 	if m := n3Ask(t, imr, wcaQ, dns.TypeA, true, false); m.Rcode != dns.RcodeSuccess || !m.AuthenticatedData {
 		t.Errorf("the ZSK known: %s AD=%v EDE %d, want NOERROR with AD", dns.RcodeToString[m.Rcode], m.AuthenticatedData, edeOf(m))
 	}

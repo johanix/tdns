@@ -27,9 +27,6 @@ func TestADenialValidatedLaterLivesNoLongerThanItsSignatures(t *testing.T) {
 	denial := &dns.Msg{MsgHdr: dns.MsgHdr{Rcode: dns.RcodeNameError}}
 	denial.Ns = append(zsk.signAt(t, from, week, soa),
 		zsk.signAt(t, from, in60s, fwdSecRR(t, ltZone+" 3600 IN NSEC zzz."+ltZone+" SOA NS RRSIG NSEC DNSKEY"))...)
-	short := dns.Copy(ksk.dnskey).(*dns.DNSKEY)
-	short.Hdr.Ttl = 1
-	withoutZSK := &dns.Msg{Answer: ksk.signAt(t, from, week, short)}
 	withZSK := &dns.Msg{Answer: ksk.signAt(t, from, week, dns.Copy(ksk.dnskey), dns.Copy(zsk.dnskey))}
 	var keysBack atomic.Bool
 	var asked atomic.Int32
@@ -40,8 +37,6 @@ func TestADenialValidatedLaterLivesNoLongerThanItsSignatures(t *testing.T) {
 			return denial
 		case qname == ltZone && qtype == dns.TypeDNSKEY && keysBack.Load():
 			return withZSK
-		case qname == ltZone && qtype == dns.TypeDNSKEY:
-			return withoutZSK
 		}
 		return nil
 	})
@@ -63,7 +58,7 @@ func TestADenialValidatedLaterLivesNoLongerThanItsSignatures(t *testing.T) {
 	cachedAt := c.Expiration.Add(-time.Duration(c.Ttl) * time.Second)
 
 	keysBack.Store(true)
-	writeFaketimeFile(t, path, faketime2010.Add(10*time.Second)) // the DNSKEY RRset without the ZSK has expired
+	writeFaketimeFile(t, path, faketime2010.Add(10*time.Second))
 	m := askLifetime(t, imr, nx, dns.TypeA)
 	if m.Rcode != dns.RcodeNameError || !m.AuthenticatedData {
 		t.Fatalf("the ZSK known: %s AD=%v, want NXDOMAIN with AD", dns.RcodeToString[m.Rcode], m.AuthenticatedData)

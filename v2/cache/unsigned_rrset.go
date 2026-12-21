@@ -318,8 +318,8 @@ var evidenceToString = map[cutEvidence]string{
 //     tree, so its answer is signed: an unsigned denial is a stripped one, or
 //     the child's own, which proves nothing about the parent side (RFC 6840
 //     section 4.4). A signed answer whose chain cannot be followed below a
-//     Secure zone counts the same -- a signature by a key the zone does not
-//     have validates Indeterminate -- and so does a DS that validated Insecure
+//     Secure zone, one that validates Indeterminate, counts the same, and so
+//     does a DS that validated Insecure
 //     there, a verdict an RRSIG earns unverified by naming a signer held
 //     Insecure. And so does no answer at all, because whoever can strip the
 //     signatures can as easily drop the question.
@@ -459,8 +459,8 @@ func signedOnlyFromAbove(set *core.RRset, name string) bool {
 // proof about name in it shows that name is no delegation: ordinary data, an
 // empty non-terminal, or no name at all. One that validated Indeterminate -- a
 // chain that could not be followed -- and holds no proof that validates is
-// bogus below a Secure zone: a signature made with a key the zone does not
-// have is not a reason to serve unsigned data.
+// bogus below a Secure zone: a chain that cannot be followed is not a reason
+// to serve unsigned data.
 //
 // An NSEC3 denial of the DS through an Opt-Out span is Insecure (RFC 5155
 // section 9.2), and so is one over the iteration limit (RFC 9276). Their
