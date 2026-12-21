@@ -6,6 +6,7 @@ package cache
 import (
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"sort"
 	"strings"
@@ -277,6 +278,9 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 	})
 	if stored {
 		crrset.Ttl, crrset.Expiration = result.Ttl, result.Expiration
+		if qtype == dns.TypeNS {
+			rrcache.matchServerMap(qname)
+		}
 	}
 	return stored
 }
@@ -407,6 +411,77 @@ func (rrcache *RRsetCacheT) forgetServerMapWithoutNS(zone string) {
 	rrcache.removeServerMapLocked(zone)
 	if rrcache.Debug {
 		rrcache.Logger.Printf("RRsetCache: removed ServerMap entry for zone %s with its evicted NS RRset", zone)
+	}
+}
+
+// nsExpired reports whether zone's server map was learned with an NS RRset
+// that has expired since: its servers are not to be asked (#1263). Never for a
+// stub, whose servers are configuration, nor for the root, which has no zone
+// above it to learn them from again: the resolver renews it (RefreshRoot).
+func (rrcache *RRsetCacheT) nsExpired(zone string) bool {
+	if core.CanonicalizeName(zone) == "." || rrcache.IsStubZone(zone) {
+		return false
+	}
+	ns := rrcache.Peek(zone, dns.TypeNS)
+	return ns != nil && ns.Expiration.Before(Now())
+}
+
+// nsNames returns the names, as ServerKey spells them, of the servers in
+// zone's cached NS RRset. It returns nil when there is none to go by: nothing
+// cached, a denial, or an RRset held Bogus, which must not decide who is asked.
+func (rrcache *RRsetCacheT) nsNames(zone string) map[string]bool {
+	crrset := rrcache.Peek(zone, dns.TypeNS)
+	if crrset == nil || crrset.RRset == nil || crrset.State == ValidationStateBogus {
+		return nil
+	}
+	names := map[string]bool{}
+	for _, rr := range crrset.RRset.RRs {
+		if ns, ok := rr.(*dns.NS); ok {
+			names[ServerKey(ns.Ns)] = true
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return names
+}
+
+// matchServerMap makes zone's server map list, of the servers that the zone's
+// NS RRset, just stored, names, those it listed before and those the cache
+// holds an address for. A server the RRset does not name has left the zone
+// (#1306); one it names again is back. When that leaves no server with an
+// address the whole map goes, and the next query into the zone learns its
+// servers from the zone above. The root has none above it, and keeps the map
+// it has. A stub's map is configuration (keepsServerMap).
+func (rrcache *RRsetCacheT) matchServerMap(zone string) {
+	// Deferred first, so it runs after the unlock: it takes serverMapMu.
+	defer rrcache.boundAuthServers()
+	rrcache.serverMapMu.Lock()
+	defer rrcache.serverMapMu.Unlock()
+	old, ok := rrcache.ServerMap.Get(zone)
+	named := rrcache.nsNames(zone)
+	if !ok || named == nil || rrcache.keepsServerMap(zone) {
+		return
+	}
+	matched := make(map[string]*AuthServer, len(named))
+	usable := false
+	for name := range named {
+		server, listed := old[name]
+		if !listed {
+			server, _ = rrcache.AuthServerMap.Get(name)
+		}
+		addressed := server != nil && len(server.GetAddrs()) > 0
+		if listed || addressed {
+			matched[name] = server
+		}
+		usable = usable || addressed
+	}
+	switch {
+	case maps.Equal(matched, old): // the same servers
+	case usable:
+		rrcache.storeServerMapLocked(zone, matched)
+	case core.CanonicalizeName(zone) != ".":
+		rrcache.removeServerMapLocked(zone)
 	}
 }
 
@@ -751,9 +826,11 @@ func (rrcache *RRsetCacheT) RemoveStub(zone string) {
 	rrcache.boundAuthServers()
 }
 
-// AddServers merges sm into zone's server map. A stub's map is left as
-// configured (keepsServerMap): servers learned from a referral or a lookup do
-// not join it.
+// AddServers merges sm into zone's server map. A server that the zone's NS
+// RRset does not name stays out (nsNames): sm can be a query's copy of the
+// map, taken before the RRset was replaced. A stub's map is left as configured
+// (keepsServerMap): servers learned from a referral or a lookup do not join
+// it.
 func (rrcache *RRsetCacheT) AddServers(zone string, sm map[string]*AuthServer) error {
 	// Deferred first, so it runs after the unlock: it takes serverMapMu.
 	defer rrcache.boundAuthServers()
@@ -773,7 +850,11 @@ func (rrcache *RRsetCacheT) AddServers(zone string, sm map[string]*AuthServer) e
 		}
 	}
 
+	named := rrcache.nsNames(zone)
 	for name, server := range sm {
+		if named != nil && !named[ServerKey(name)] {
+			continue
+		}
 		// Always assign the shared instance to this zone's map
 		serverMap[ServerKey(name)] = rrcache.sharedServerLocked(name, server)
 	}
@@ -1310,10 +1391,11 @@ func (rrcache *RRsetCacheT) PrimeFromHintsOnly(hintsfile string) error {
 // shared, so per-server state (addresses, transports, backoffs) is still common
 // to all holders. That is deliberate -- backoff learned on one query should
 // inform the next -- and it is only the map itself that must not be edited
-// underneath the cache.
+// underneath the cache. Like FindClosestKnownZone it passes over a zone whose
+// NS RRset has expired (nsExpired).
 func (rrcache *RRsetCacheT) ServerMapCopy(zone string) (map[string]*AuthServer, bool) {
 	stored, ok := rrcache.ServerMap.Get(zone)
-	if !ok {
+	if !ok || rrcache.nsExpired(zone) {
 		return nil, false
 	}
 	cp := make(map[string]*AuthServer, len(stored))
@@ -1323,6 +1405,10 @@ func (rrcache *RRsetCacheT) ServerMapCopy(zone string) (map[string]*AuthServer, 
 	return cp, true
 }
 
+// FindClosestKnownZone returns the closest zone at or above qname that the
+// cache has a server map for, with a copy of that map. A zone whose NS RRset
+// has expired is passed over, for the zone above it to refer to it again
+// (nsExpired).
 func (rrcache *RRsetCacheT) FindClosestKnownZone(qname string) (string, map[string]*AuthServer, error) {
 	// Iterate through known zone names and return the longest match.
 	var bestmatch string
@@ -1338,7 +1424,7 @@ func (rrcache *RRsetCacheT) FindClosestKnownZone(qname string) (string, map[stri
 		// A DNS bailiwick test, not a byte suffix: the old form both missed
 		// mis-cased names and matched across a label boundary, so a cached
 		// "ample." could be picked as the closest known zone for "example.".
-		if dns.IsSubDomain(z, qname) && len(z) > len(bestmatch) {
+		if dns.IsSubDomain(z, qname) && len(z) > len(bestmatch) && !rrcache.nsExpired(z) {
 			bestmatch = z
 			servers = ss
 		}
