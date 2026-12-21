@@ -166,6 +166,12 @@ func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 
 	listed := map[*AuthServer]bool{}
 	for item := range rrcache.ServerMap.IterBuffered() {
+		// The map of a zone whose NS RRset has expired is not used, and
+		// nothing may ask for that RRset again (#1263): it goes here.
+		if rrcache.nsExpired(item.Key) {
+			rrcache.removeServerMapLocked(item.Key)
+			continue
+		}
 		for _, as := range item.Val {
 			listed[as] = true
 		}
@@ -263,11 +269,11 @@ func withinHold(as *AuthServer, now, hold int64) bool {
 // (removeServerMapLocked, storeServerMapLocked), and calls boundAuthServers
 // once it has let go of it: the count can make the sweep due, which would
 // otherwise wait for the next writer or new name. The writers are
-// Get on an NS RRset's expiry, forgetServerMapWithoutNS, FlushDomain,
-// FlushAll, AddServers, AddStub, RemoveStub and seeding the root from the
-// hints, and every one of them does. A stub's map lists instances of its
-// own, which AuthServerMap does not hold (AddStub): they are counted all the
-// same, which brings the next sweep forward by no more than the stub's
+// Get on an NS RRset's expiry, forgetServerMapWithoutNS, pruneServerMap,
+// FlushDomain, FlushAll, AddServers, AddStub, RemoveStub and seeding the root
+// from the hints, and every one of them does. A stub's map lists instances of
+// its own, which AuthServerMap does not hold (AddStub): they are counted all
+// the same, which brings the next sweep forward by no more than the stub's
 // servers.
 func (rrcache *RRsetCacheT) releaseListingsLocked(old, next map[string]*AuthServer) {
 	released := 0
