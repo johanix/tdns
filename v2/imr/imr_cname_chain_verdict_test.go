@@ -187,24 +187,12 @@ func TestQueryVerdictIsNotTakenFromADNAMEThatNoLongerSynthesizesTheLink(t *testi
 		RRs: []dns.RR{mustRR(t, owner+" 300 IN DNAME moved."+sigChainZone)}}
 	imr.Cache.Set(owner, dns.TypeDNAME, &moved)
 
-	r := askQuery(t, imr, "Query", qname, dns.TypeA)
-	var target, dname string
-	if link := imr.Cache.Peek(qname, dns.TypeCNAME); link != nil {
-		target, _ = cnameTarget(link.RRset)
+	if v := imr.chainVerdict(context.Background(), qname, dns.TypeA, cache.ContextAnswer, end, cache.ValidationStateSecure); v == cache.ValidationStateSecure {
+		t.Errorf("a DNAME to moved.%s vouched for the link to %s", sigChainZone, end)
 	}
-	if d := imr.Cache.Peek(owner, dns.TypeDNAME); d != nil && d.RRset != nil && len(d.RRset.RRs) == 1 {
-		if rr, ok := d.RRset.RRs[0].(*dns.DNAME); ok {
-			dname = rr.Target
-		}
-	}
-	if r.RRset == nil || !core.EqualNames(r.RRset.Name, end) || !core.EqualNames(target, end) ||
-		!core.EqualNames(dname, "moved."+sigChainZone) {
-		t.Fatalf("answer %v, link to %q, DNAME to %q: the test did not follow the cached link past the changed DNAME",
-			r.RRset, target, dname)
-	}
-	if r.ValidationState == cache.ValidationStateSecure || r.Validated {
-		t.Errorf("%s A (owner %s) came back %s, Validated=%v; a DNAME to moved.%s vouched for the link to %s",
-			qname, r.RRset.Name, cache.ValidationStateToString[r.ValidationState], r.Validated, sigChainZone, end)
+	// Asked again, the zone's server sends the DNAME that leads to tgt (#1385).
+	if r := askQuery(t, imr, "Query", qname, dns.TypeA); r.RRset == nil || !core.EqualNames(r.RRset.Name, end) || !r.Validated {
+		t.Errorf("%s A came back %v, Validated=%v; want %s's, Validated", qname, r.RRset, r.Validated, end)
 	}
 }
 

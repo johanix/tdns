@@ -416,6 +416,44 @@ func TestALinkSynthesizedFromABogusDNAMEKeepsItsEDE(t *testing.T) {
 	}
 }
 
+// A link that the DNAME held at its owner does not synthesize is not served,
+// whatever that DNAME's verdict (#1385). Here the link at www.sub was made from
+// a Bogus DNAME that led to evil, and a Secure one that leads to tgt has
+// replaced that DNAME since. The link was served with AD beside the Secure
+// DNAME. Now the question is asked again, and a query that has just followed
+// the link itself does not serve it.
+func TestALinkThatItsDNAMENoLongerSynthesizesIsNotServed(t *testing.T) {
+	imr, d := sigChainImr(t)
+	qname := "www.sub." + sigChainZone
+	for _, name := range []string{qname, "evil." + sigChainZone} {
+		if m, _ := askChain(t, imr, name, dns.TypeA); !m.AuthenticatedData {
+			t.Fatalf("setup: %s A: no AD\n%s", name, m)
+		}
+	}
+	link := *imr.Cache.Peek(qname, dns.TypeCNAME)
+	link.State = cache.ValidationStateBogus
+	link.RRset = &core.RRset{Name: qname, Class: dns.ClassINET, RRtype: dns.TypeCNAME,
+		RRs: []dns.RR{mustRR(t, qname+" 300 IN CNAME evil."+sigChainZone)}}
+	imr.Cache.Set(qname, dns.TypeCNAME, &link)
+
+	r := new(dns.Msg)
+	r.SetQuestion(qname, dns.TypeA)
+	cw := &captureWriter{}
+	if got := imr.serveChain(context.Background(), cw, r, new(dns.Msg), qname, dns.TypeA, &edns0.MsgOptions{RD: true, DO: true},
+		edns0.PrivacyCached, imr.freshChainGrace()); got != chainIncomplete || cw.got != nil {
+		t.Errorf("serveChain: outcome %d, wrote %v; want chainIncomplete and nothing", got, cw.got)
+	}
+	before := d.count(qname, dns.TypeA)
+	m, _ := askChain(t, imr, qname, dns.TypeA)
+	want := []string{"sub.sigchain.example. DNAME", "www.sub.sigchain.example. CNAME", "www.tgt.sigchain.example. A"}
+	if !m.AuthenticatedData || !sameOrder(answerOrder(m), want) {
+		t.Errorf("AD=%v, answer %v; want AD and %v", m.AuthenticatedData, answerOrder(m), want)
+	}
+	if n := d.count(qname, dns.TypeA) - before; n != 1 {
+		t.Errorf("the zone's server was asked for %s A %d times, want once", qname, n)
+	}
+}
+
 // A DS question is never answered through a CNAME: DS is parent-side data about
 // a delegation, and the chain's target is another name. The double answers
 // every question at s1 with its CNAME, DS included, and s3 has a DS of its own.

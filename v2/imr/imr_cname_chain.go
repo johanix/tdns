@@ -100,17 +100,29 @@ func validatingCNAME(ctx context.Context, name string) bool {
 
 // cachedLink returns the link qname owns in the cache, and its target: an
 // answer holding a CNAME. Under strict privacy a link that arrived in
-// cleartext does not count.
+// cleartext does not count. Nor does a link that its DNAME no longer
+// synthesizes (stillSynthesized): the question is asked again.
 func (imr *Imr) cachedLink(qname string, privacy edns0.PrivacyLevel) (*cache.CachedRRset, string, bool) {
 	link := imr.Cache.Get(qname, dns.TypeCNAME)
 	if link == nil || link.Context != cache.ContextAnswer || !usableUnder(link, privacy) {
 		return nil, "", false
 	}
 	target, ok := cnameTarget(link.RRset)
-	if !ok {
+	if !ok || !imr.stillSynthesized(link, privacy, 0) {
 		return nil, "", false
 	}
 	return link, target, true
+}
+
+// stillSynthesized reports whether link, if it was synthesized from a DNAME,
+// is what the DNAME now held at that owner synthesizes. The DNAME may have
+// been replaced since, by a lookup of another name below it. Its verdict says
+// nothing about a link to another target: a link made from a Bogus DNAME was
+// served with AD beside the Secure one (#1385). The DNAME is read as
+// chainEntry reads it.
+func (imr *Imr) stillSynthesized(link *cache.CachedRRset, privacy edns0.PrivacyLevel, grace time.Duration) bool {
+	return link.SynthesizedFrom == "" ||
+		dnameSynthesizes(imr.chainEntry(link.SynthesizedFrom, dns.TypeDNAME, privacy, grace), link)
 }
 
 // chainRecorderKey carries, on the context of one Query, the recorder of
@@ -425,8 +437,9 @@ func (imr *Imr) chainEntry(name string, t uint16, privacy edns0.PrivacyLevel, gr
 // chainAt assembles from the cache the chain that starts at qname: its links
 // in order, and the entry for <last name, qtype>, holding data or a denial.
 // Entries are read with chainEntry and grace. started reports that qname holds
-// a CNAME; final is nil when some part of the chain is missing. err reports a
-// loop, or a chain longer than MaxCNAMEChain.
+// a CNAME; final is nil when some part of the chain is missing, or a link is no
+// longer what its DNAME synthesizes. err reports a loop, or a chain longer than
+// MaxCNAMEChain.
 //
 // A chain that leads into resolver.arpa ends at the first name there
 // (resolverArpaEnd): the resolver serves that zone itself, and nothing the
@@ -456,7 +469,7 @@ func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, 
 		if !isCNAME {
 			return nil, nil, len(links) > 0, nil
 		}
-		if link.SynthesizedFrom != "" && imr.chainEntry(link.SynthesizedFrom, dns.TypeDNAME, privacy, grace) == nil {
+		if !imr.stillSynthesized(link, privacy, grace) {
 			return nil, nil, true, nil
 		}
 		if len(links) == MaxCNAMEChain {
@@ -559,8 +572,8 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		verdict := link
 		if link.SynthesizedFrom != "" {
 			dname := imr.chainEntry(link.SynthesizedFrom, dns.TypeDNAME, msgoptions.Privacy, grace)
-			if dname == nil {
-				return chainIncomplete // gone since chainAt looked
+			if !dnameSynthesizes(dname, link) {
+				return chainIncomplete // gone or replaced since chainAt looked
 			}
 			verdict = dname
 			answer = append(answer, dname.ServeAnswer(now, msgoptions.DO)...)
