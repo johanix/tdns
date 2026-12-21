@@ -6,6 +6,7 @@ package cache
 import (
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"sort"
 	"strings"
@@ -278,7 +279,7 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 	if stored {
 		crrset.Ttl, crrset.Expiration = result.Ttl, result.Expiration
 		if qtype == dns.TypeNS {
-			rrcache.pruneServerMap(qname)
+			rrcache.matchServerMap(qname)
 		}
 	}
 	return stored
@@ -445,34 +446,40 @@ func (rrcache *RRsetCacheT) nsNames(zone string) map[string]bool {
 	return names
 }
 
-// pruneServerMap drops from zone's server map the servers that the zone's NS
-// RRset, just stored, does not name: they have left the zone (#1306). When
-// that leaves no server with an address the whole map goes, and the next
-// query into the zone learns its servers from the zone above. The root has
-// none above it, and keeps the map it has. A stub's map is configuration
-// (keepsServerMap).
-func (rrcache *RRsetCacheT) pruneServerMap(zone string) {
+// matchServerMap makes zone's server map list, of the servers that the zone's
+// NS RRset, just stored, names, those it listed before and those the cache
+// holds an address for. A server the RRset does not name has left the zone
+// (#1306); one it names again is back. When that leaves no server with an
+// address the whole map goes, and the next query into the zone learns its
+// servers from the zone above. The root has none above it, and keeps the map
+// it has. A stub's map is configuration (keepsServerMap).
+func (rrcache *RRsetCacheT) matchServerMap(zone string) {
 	// Deferred first, so it runs after the unlock: it takes serverMapMu.
 	defer rrcache.boundAuthServers()
 	rrcache.serverMapMu.Lock()
 	defer rrcache.serverMapMu.Unlock()
-	old, _ := rrcache.ServerMap.Get(zone)
+	old, ok := rrcache.ServerMap.Get(zone)
 	named := rrcache.nsNames(zone)
-	if named == nil || rrcache.keepsServerMap(zone) {
+	if !ok || named == nil || rrcache.keepsServerMap(zone) {
 		return
 	}
-	kept := make(map[string]*AuthServer, len(old))
+	matched := make(map[string]*AuthServer, len(named))
 	usable := false
-	for name, server := range old {
-		if named[ServerKey(name)] {
-			kept[name] = server
-			usable = usable || len(server.GetAddrs()) > 0
+	for name := range named {
+		server, listed := old[name]
+		if !listed {
+			server, _ = rrcache.AuthServerMap.Get(name)
 		}
+		addressed := server != nil && len(server.GetAddrs()) > 0
+		if listed || addressed {
+			matched[name] = server
+		}
+		usable = usable || addressed
 	}
 	switch {
-	case len(kept) == len(old): // none has left
+	case maps.Equal(matched, old): // the same servers
 	case usable:
-		rrcache.storeServerMapLocked(zone, kept)
+		rrcache.storeServerMapLocked(zone, matched)
 	case core.CanonicalizeName(zone) != ".":
 		rrcache.removeServerMapLocked(zone)
 	}

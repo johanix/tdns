@@ -269,7 +269,7 @@ func withinHold(as *AuthServer, now, hold int64) bool {
 // (removeServerMapLocked, storeServerMapLocked), and calls boundAuthServers
 // once it has let go of it: the count can make the sweep due, which would
 // otherwise wait for the next writer or new name. The writers are
-// Get on an NS RRset's expiry, forgetServerMapWithoutNS, pruneServerMap,
+// Get on an NS RRset's expiry, forgetServerMapWithoutNS, matchServerMap,
 // FlushDomain, FlushAll, AddServers, AddStub, RemoveStub and seeding the root
 // from the hints, and every one of them does. A stub's map lists instances of
 // its own, which AuthServerMap does not hold (AddStub): they are counted all

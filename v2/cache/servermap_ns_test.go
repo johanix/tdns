@@ -7,6 +7,7 @@ package cache
 import (
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -75,10 +76,11 @@ func mapped(rc *RRsetCacheT, zone string) []string {
 	return names
 }
 
-// #1306: a zone's server map keeps only the servers that the NS RRset stored
-// last names. It only ever gained members, so a server taken out of the
-// delegation was asked for as long as the map lived.
-func TestAStoredNSRRsetPrunesTheServerMap(t *testing.T) {
+// #1306: a zone's server map lists only servers that the NS RRset stored last
+// names. It only ever gained members, so a server taken out of the delegation
+// was asked for as long as the map lived. A server that comes back is listed
+// again.
+func TestTheServerMapMatchesTheStoredNSRRset(t *testing.T) {
 	both := []string{nsA, nsB}
 	for _, tc := range []struct {
 		name  string
@@ -87,10 +89,13 @@ func TestAStoredNSRRsetPrunesTheServerMap(t *testing.T) {
 		stub  bool
 		state ValidationState
 		ns    []string
+		then  []string // stored after ns, unless nil
 		want  []string
 	}{
 		{name: "one server left", ns: []string{nsB, nsC}, want: []string{nsB}},
 		{name: "none left", ns: []string{"A.Example.", nsB}, want: both},
+		{name: "none left, one has no address", bare: true, ns: both, want: both},
+		{name: "one server left and came back", ns: []string{nsB}, then: both, want: both},
 		{name: "every server left", ns: []string{nsC}, want: nil},
 		{name: "the one that stays has no address", bare: true, ns: []string{nsB}, want: nil},
 		{name: "a Bogus NS RRset", state: ValidationStateBogus, ns: []string{nsC}, want: both},
@@ -104,6 +109,7 @@ func TestAStoredNSRRsetPrunesTheServerMap(t *testing.T) {
 				zone = "zone.example."
 			}
 			rc := newSlotsTestCache(8)
+			rc.GetOrCreateAuthServer(nsC) // held, with no address
 			setNS(t, rc, zone, ValidationStateIndeterminate, both...)
 			if tc.stub {
 				if err := rc.AddStub(zone, []AuthServer{{Name: nsA, Addrs: []string{"192.0.2.1"}}, {Name: nsB, Addrs: []string{"192.0.2.2"}}}); err != nil {
@@ -115,6 +121,9 @@ func TestAStoredNSRRsetPrunesTheServerMap(t *testing.T) {
 			before, _ := rc.ServerMap.Get(zone)
 
 			setNS(t, rc, zone, tc.state, tc.ns...)
+			if tc.then != nil {
+				setNS(t, rc, zone, tc.state, tc.then...)
+			}
 			if got := mapped(rc, zone); !slices.Equal(got, tc.want) || (got == nil) != (tc.want == nil) {
 				t.Errorf("the zone's server map lists %v, want %v", got, tc.want)
 			}
@@ -122,6 +131,26 @@ func TestAStoredNSRRsetPrunesTheServerMap(t *testing.T) {
 				t.Errorf("the map stored before was changed in place: it lists %d servers, want 2", len(before))
 			}
 		})
+	}
+}
+
+// Two queries can store the zone's NS RRset at the same time: the map matches
+// the one that stays cached, in whichever order the two reach it.
+func TestRacingNSStoresLeaveTheServersOfTheCachedOne(t *testing.T) {
+	rc := newSlotsTestCache(8)
+	both := []string{nsA, nsB}
+	for i := 0; i < 2000; i++ {
+		setNS(t, rc, "zone.example.", ValidationStateIndeterminate, both...)
+		addServers(t, rc, "zone.example.", false, both...)
+		var wg sync.WaitGroup
+		for _, names := range [][]string{both, {nsB}} {
+			wg.Go(func() { setNS(t, rc, "zone.example.", ValidationStateIndeterminate, names...) })
+		}
+		wg.Wait()
+		want := both[2-len(rc.Peek("zone.example.", dns.TypeNS).RRset.RRs):]
+		if got := mapped(rc, "zone.example."); !slices.Equal(got, want) {
+			t.Fatalf("round %d: the zone's server map lists %v, and the cached NS RRset names %v", i, got, want)
+		}
 	}
 }
 
@@ -176,6 +205,8 @@ func TestFindClosestKnownZoneSkipsAnExpiredZone(t *testing.T) {
 		}
 	}
 	closest("www.child.example.", "child.example.")
+	setNS(t, rc, "sub.child.example.", ValidationStateIndeterminate, nsA) // an NS RRset alone makes no known zone
+	closest("www.sub.child.example.", "child.example.")
 	expireNS(t, rc, "child.example.")
 	expireNS(t, rc, "stub.example.")
 	closest("www.child.example.", "example.")

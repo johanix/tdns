@@ -84,7 +84,7 @@ type RRsetCacheT struct {
 	// INVARIANT: the inner map stored under a zone is IMMUTABLE once
 	// published. Changing a zone's servers means building a new map (or
 	// copying the stored one) and Set-ing it — never writing into the map a
-	// Get handed back. AddStub, AddServers, pruneServerMap and seeding the
+	// Get handed back. AddStub, AddServers, matchServerMap and seeding the
 	// root from the hints are the writers; all do so holding serverMapMu:
 	// AddServers copies, adds and stores, and two writers for one zone
 	// interleaving those steps would each store a map without the other's
