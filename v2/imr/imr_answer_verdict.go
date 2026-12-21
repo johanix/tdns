@@ -391,9 +391,15 @@ func (d *refusedDenial) take() *cache.CachedRRset {
 // as handleNegative replaces it with a denial that is taken. Kept, it left
 // the failure uncached (RFC 9520 section 3.2) for as long as it lived:
 // each question asked the servers again, and a client that set CD got
-// SERVFAIL, not the denial.
+// SERVFAIL, not the denial. So did a CNAME that its DNAME no longer
+// synthesizes. That is decided here: the predicate must not read the cache.
 func (imr *Imr) cacheRefusedDenial(c *cache.CachedRRset) bool {
+	old := imr.Cache.Peek(c.Name, c.RRtype)
+	stale := old != nil && !imr.stillSynthesized(old, edns0.PrivacyNone, 0)
 	return imr.Cache.SetUnless(c.Name, c.RRtype, c, func(stored cache.CachedRRset) bool {
+		if stale && stored.RRset == old.RRset {
+			return false
+		}
 		return stored.State != cache.ValidationStateBogus && cache.Now().Before(stored.Expiration) &&
 			imr.answersQuestion(&stored, c.RRtype)
 	})

@@ -536,6 +536,28 @@ func TestCNAMEQuestionIsNotAnsweredFromALinkItsDNAMENoLongerSynthesizes(t *testi
 	}
 }
 
+// A Bogus answer to a CNAME question is cached over a link that its DNAME no
+// longer synthesizes, and not over one that it does. Kept, the old link was
+// asked past each time, and the failure was never cached.
+func TestABogusAnswerReplacesALinkItsDNAMENoLongerSynthesizes(t *testing.T) {
+	qname, owner := "www.sub."+sigChainZone, "sub."+sigChainZone
+	for _, moved := range []bool{false, true} {
+		imr, _ := sigChainImr(t)
+		askChain(t, imr, qname, dns.TypeA)
+		if moved {
+			held := *imr.Cache.Peek(owner, dns.TypeDNAME)
+			held.RRset = &core.RRset{Name: owner, Class: dns.ClassINET, RRtype: dns.TypeDNAME,
+				RRs: []dns.RR{mustRR(t, owner+" 300 IN DNAME moved."+sigChainZone)}}
+			imr.Cache.Set(owner, dns.TypeDNAME, &held)
+		}
+		bogus := &cache.CachedRRset{Name: qname, RRtype: dns.TypeCNAME, Context: cache.ContextAnswer, State: cache.ValidationStateBogus,
+			RRset: &core.RRset{Name: qname, Class: dns.ClassINET, RRtype: dns.TypeCNAME, RRs: []dns.RR{mustRR(t, qname+" 300 IN CNAME x."+sigChainZone)}}}
+		if stored := imr.cacheRefusedDenial(bogus); stored != moved {
+			t.Errorf("DNAME moved=%v: the Bogus answer was cached: %v", moved, stored)
+		}
+	}
+}
+
 // A DS question is never answered through a CNAME: DS is parent-side data about
 // a delegation, and the chain's target is another name. The double answers
 // every question at s1 with its CNAME, DS included, and s3 has a DS of its own.
