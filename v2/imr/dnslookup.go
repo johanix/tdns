@@ -3526,11 +3526,13 @@ func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r 
 	// qname is a CNAME: cache the link and follow the chain. Decided before
 	// anything is collected, so that the link's RRSIG -- which follows it in
 	// the section -- and a DNAME that synthesized it are both still there
-	// (answerViaCNAME). The resolver's own DS or DNSKEY question is answered
-	// by the CNAME itself: there is none at qname (cnameAsNoData).
+	// (answerViaCNAME). A CNAME question goes there too when a DNAME
+	// synthesized the CNAME, which is then unsigned (#1387). The resolver's own
+	// DS or DNSKEY question is answered by the CNAME itself: there is none at
+	// qname (cnameAsNoData).
 	if cn := cnameAt(r, qname); cn != nil {
 		switch {
-		case followsCNAME(ctx, qtype):
+		case followsCNAME(ctx, qtype), qtype == dns.TypeCNAME && dnameAbove(r, qname) != nil:
 			return imr.answerViaCNAME(ctx, qname, qtype, r, cn, force, transport, privacy, held)
 		case cnameDeniesType(ctx, qtype):
 			return imr.cnameAsNoData(ctx, qname, qtype, r, cn, transport)

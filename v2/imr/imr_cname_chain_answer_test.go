@@ -454,6 +454,114 @@ func TestALinkThatItsDNAMENoLongerSynthesizesIsNotServed(t *testing.T) {
 	}
 }
 
+// A CNAME question for a name below a DNAME is answered with the DNAME and the
+// CNAME it synthesizes, and leaves the name working for other questions
+// (#1387). Judged on its own, the unsigned CNAME was Bogus: SERVFAIL for this
+// question, and for every other one for the name until it expired. The CNAME
+// is the DNAME's also when the server's says otherwise (lie). With query
+// minimisation a probe finds the DNAME first, and the CNAME was followed.
+func TestCNAMEQuestionBelowADNAMEIsAnsweredWithTheDNAME(t *testing.T) {
+	for _, tc := range []struct {
+		name, owner string
+		qmin        bool
+	}{{"signed", "sub.", false}, {"another CNAME sent", "lie.", false}, {"minimised", "sub.", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			imr, d := sigChainImr(t)
+			owner := tc.owner + sigChainZone
+			qname, target := "www."+owner, "www.tgt."+sigChainZone
+			if tc.qmin {
+				enableQmin(imr)
+				cacheDenial(t, imr, owner, dns.TypeA, cache.ContextNoErrNoAns, cache.ValidationStateSecure)
+			}
+			want := []string{owner + " DNAME", qname + " CNAME"}
+			for _, path := range []string{"fresh", "cached"} {
+				m, _ := askChain(t, imr, qname, dns.TypeCNAME)
+				if m.Rcode != dns.RcodeSuccess || !m.AuthenticatedData || !sameOrder(answerOrder(m), want) || answerSigCount(m) != 1 {
+					t.Fatalf("%s: rcode %s, AD=%v, %d RRSIGs, answer %v; want NOERROR, AD, the DNAME's RRSIG and %v",
+						path, dns.RcodeToString[m.Rcode], m.AuthenticatedData, answerSigCount(m), answerOrder(m), want)
+				}
+				if cn := cnameAt(m, qname); !core.EqualNames(cn.Target, target) {
+					t.Errorf("%s: the CNAME leads to %s, want %s", path, cn.Target, target)
+				}
+			}
+			if n := d.count(qname, dns.TypeCNAME) + d.count(qname, dns.TypeA); n != 1 {
+				t.Errorf("the zone's server was asked about %s %d times, want once", qname, n)
+			}
+			m, _ := askChain(t, imr, qname, dns.TypeA)
+			if !m.AuthenticatedData || !sameOrder(answerOrder(m), append(want, target+" A")) {
+				t.Errorf("then %s A: rcode %s, AD=%v, answer %v", qname, dns.RcodeToString[m.Rcode], m.AuthenticatedData, answerOrder(m))
+			}
+		})
+	}
+}
+
+// A CNAME question whose answer does not validate is still SERVFAIL: an
+// unsigned CNAME with no DNAME (bad), and one whose DNAME is Bogus (old). The
+// second time the cache answers, and no server is asked.
+func TestCNAMEQuestionWithABogusAnswerIsServfail(t *testing.T) {
+	for owner, ede := range map[string]uint16{"bad.": dns.ExtendedErrorCodeRRSIGsMissing, "www.old.": dns.ExtendedErrorCodeSignatureExpired} {
+		imr, d := sigChainImr(t)
+		for _, path := range []string{"fresh", "cached"} {
+			if m, _ := askChain(t, imr, owner+sigChainZone, dns.TypeCNAME); m.Rcode != dns.RcodeServerFailure || edeOf(m) != ede {
+				t.Errorf("%s, %s CNAME: rcode %s, EDE %d; want SERVFAIL, EDE %d", path, owner, dns.RcodeToString[m.Rcode], edeOf(m), ede)
+			}
+		}
+		if n := d.count(owner+sigChainZone, dns.TypeCNAME); n != 1 {
+			t.Errorf("%s CNAME: the zone's server was asked %d times, want once", owner, n)
+		}
+	}
+}
+
+// A CNAME question is not answered from a cached link that the DNAME held at
+// its owner no longer synthesizes, or whose DNAME is gone: the question is
+// asked again (#1388). The old link was served with AD.
+func TestCNAMEQuestionIsNotAnsweredFromALinkItsDNAMENoLongerSynthesizes(t *testing.T) {
+	qname, owner := "www.sub."+sigChainZone, "sub."+sigChainZone
+	for _, dname := range []string{"300 IN DNAME moved.", "0 IN DNAME tgt."} { // the second has expired
+		for _, how := range []string{"Responder", "Query"} {
+			imr, d := sigChainImr(t)
+			askChain(t, imr, qname, dns.TypeA)
+			held := *imr.Cache.Peek(owner, dns.TypeDNAME)
+			held.RRset = &core.RRset{Name: owner, Class: dns.ClassINET, RRtype: dns.TypeDNAME,
+				RRs: []dns.RR{mustRR(t, owner+" "+dname+sigChainZone)}}
+			imr.Cache.Set(owner, dns.TypeDNAME, &held)
+
+			var secure bool
+			if how == "Query" {
+				secure = askQuery(t, imr, how, qname, dns.TypeCNAME).Validated
+			} else {
+				m, _ := askChain(t, imr, qname, dns.TypeCNAME)
+				secure = m.AuthenticatedData
+			}
+			if n := d.count(qname, dns.TypeCNAME); n != 1 || !secure {
+				t.Errorf("%s, DNAME now %q: the zone's server was asked %d times, secure=%v; want once, and secure", how, dname, n, secure)
+			}
+		}
+	}
+}
+
+// A Bogus answer to a CNAME question is cached over a link that its DNAME no
+// longer synthesizes, and not over one that it does. Kept, the old link was
+// asked past each time, and the failure was never cached.
+func TestABogusAnswerReplacesALinkItsDNAMENoLongerSynthesizes(t *testing.T) {
+	qname, owner := "www.sub."+sigChainZone, "sub."+sigChainZone
+	for _, moved := range []bool{false, true} {
+		imr, _ := sigChainImr(t)
+		askChain(t, imr, qname, dns.TypeA)
+		if moved {
+			held := *imr.Cache.Peek(owner, dns.TypeDNAME)
+			held.RRset = &core.RRset{Name: owner, Class: dns.ClassINET, RRtype: dns.TypeDNAME,
+				RRs: []dns.RR{mustRR(t, owner+" 300 IN DNAME moved."+sigChainZone)}}
+			imr.Cache.Set(owner, dns.TypeDNAME, &held)
+		}
+		bogus := &cache.CachedRRset{Name: qname, RRtype: dns.TypeCNAME, Context: cache.ContextAnswer, State: cache.ValidationStateBogus,
+			RRset: &core.RRset{Name: qname, Class: dns.ClassINET, RRtype: dns.TypeCNAME, RRs: []dns.RR{mustRR(t, qname+" 300 IN CNAME x."+sigChainZone)}}}
+		if stored := imr.cacheRefusedDenial(bogus); stored != moved {
+			t.Errorf("DNAME moved=%v: the Bogus answer was cached: %v", moved, stored)
+		}
+	}
+}
+
 // A DS question is never answered through a CNAME: DS is parent-side data about
 // a delegation, and the chain's target is another name. The double answers
 // every question at s1 with its CNAME, DS included, and s3 has a DS of its own.

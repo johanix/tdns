@@ -271,9 +271,9 @@ func synthesizeFromDNAME(qname, owner, target string) string {
 }
 
 // cacheCNAMELink validates the CNAME that qname owns in r, caches it as an
-// RRset of its own with its RRSIGs and its verdict, and returns the target the
-// chain goes on to and when the link expires: its TTL from now, or sooner when
-// the cache keeps it for less.
+// RRset of its own with its RRSIGs and its verdict, and returns that RRset and
+// when the link expires: its TTL from now, or sooner when the cache keeps it
+// for less.
 //
 // A CNAME synthesized from a DNAME is unsigned: the DNAME carries the RRSIG
 // (RFC 6672 §5.3.1). So the DNAME is validated and cached instead, and the
@@ -285,7 +285,7 @@ func synthesizeFromDNAME(qname, owner, target string) string {
 // (cnameValidationKey): the resolver's own DS or DNSKEY question at qname,
 // asked by that validation, is answered without being sent. held is as for
 // handleAnswer.
-func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn *dns.CNAME, transport core.Transport, held *cache.AnswerVerdict) (string, time.Time, error) {
+func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn *dns.CNAME, transport core.Transport, held *cache.AnswerVerdict) (*core.RRset, time.Time, error) {
 	ctx = withCNAMEValidation(ctx, qname)
 	now := cache.Now()
 	link := &core.RRset{Name: qname, Class: dns.ClassINET, RRtype: dns.TypeCNAME}
@@ -298,7 +298,7 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 		d := dname.RRs[0].(*dns.DNAME)
 		v, err := imr.validateAnswer(ctx, dname, authority, held)
 		if err != nil {
-			return "", time.Time{}, fmt.Errorf("DNAME %s: %w", dname.Name, err)
+			return nil, time.Time{}, fmt.Errorf("DNAME %s: %w", dname.Name, err)
 		}
 		imr.cacheAnswer(&cache.CachedRRset{
 			Name: dname.Name, RRtype: dns.TypeDNAME, Rcode: uint8(dns.RcodeSuccess), RRset: dname,
@@ -326,7 +326,7 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 		link.RRSIGs = sigsFor(r.Answer, qname, dns.TypeCNAME)
 		v, err := imr.validateAnswer(ctx, link, authority, held)
 		if err != nil {
-			return "", time.Time{}, fmt.Errorf("CNAME %s: %w", qname, err)
+			return nil, time.Time{}, fmt.Errorf("CNAME %s: %w", qname, err)
 		}
 		verdict = v
 	}
@@ -345,17 +345,17 @@ func (imr *Imr) cacheCNAMELink(ctx context.Context, qname string, r *dns.Msg, cn
 	if !entry.Expiration.IsZero() && entry.Expiration.Before(expire) {
 		expire = entry.Expiration
 	}
-	target, _ := cnameTarget(link)
-	return target, expire, nil
+	return link, expire, nil
 }
 
 // answerViaCNAME handles an answer in which qname is a CNAME: it caches the
 // link and follows the chain (chaseCNAME). It returns what the chain ends in:
 // the data at its last name, or no RRset and that name's rcode and context
 // for a denial. The responder builds the client's answer from the cached
-// links (serveChain); internal callers want the data at the end.
+// links (serveChain); internal callers want the data at the end. A CNAME
+// question ends at the link itself.
 func (imr *Imr) answerViaCNAME(ctx context.Context, qname string, qtype uint16, r *dns.Msg, cn *dns.CNAME, force bool, transport core.Transport, privacy edns0.PrivacyLevel, held *cache.AnswerVerdict) (*core.RRset, int, cache.CacheContext, core.Transport, error, bool) {
-	target, expire, err := imr.cacheCNAMELink(ctx, qname, r, cn, transport, held)
+	link, expire, err := imr.cacheCNAMELink(ctx, qname, r, cn, transport, held)
 	if errors.Is(err, errHeldBack) {
 		return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err, false
 	}
@@ -363,6 +363,10 @@ func (imr *Imr) answerViaCNAME(ctx context.Context, qname string, qtype uint16, 
 		imr.lgDns().Error("handleAnswer: failed to validate a CNAME link", "qname", qname, "err", err)
 		return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err, false
 	}
+	if qtype == dns.TypeCNAME {
+		return link, dns.RcodeSuccess, cache.ContextAnswer, transport, nil, true
+	}
+	target, _ := cnameTarget(link)
 	recordChainLink(ctx, qname, target, expire)
 	final, rcode, context, chaseTransport, err := imr.chaseCNAME(ctx, qname, target, qtype, transport, force, privacy)
 	if err != nil {
@@ -439,7 +443,8 @@ func (imr *Imr) chainEntry(name string, t uint16, privacy edns0.PrivacyLevel, gr
 // Entries are read with chainEntry and grace. started reports that qname holds
 // a CNAME; final is nil when some part of the chain is missing, or a link is no
 // longer what its DNAME synthesizes. err reports a loop, or a chain longer than
-// MaxCNAMEChain.
+// MaxCNAMEChain. For a CNAME question the link at qname is the whole chain, and
+// final too.
 //
 // A chain that leads into resolver.arpa ends at the first name there
 // (resolverArpaEnd): the resolver serves that zone itself, and nothing the
@@ -476,6 +481,9 @@ func (imr *Imr) chainAt(qname string, qtype uint16, privacy edns0.PrivacyLevel, 
 			return nil, nil, true, fmt.Errorf("CNAME chain from %s is longer than %d", qname, MaxCNAMEChain)
 		}
 		links = append(links, link)
+		if qtype == dns.TypeCNAME {
+			return links, link, true, nil
+		}
 		t := core.CanonicalizeName(target)
 		if seen[t] {
 			return nil, nil, true, fmt.Errorf("CNAME loop: %s leads back to %s", name, target)
@@ -603,6 +611,11 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 		addDenial(m, r, final, msgoptions)
 		m.Answer = answer
 		m.AuthenticatedData = m.AuthenticatedData && secure
+	case qtype == dns.TypeCNAME:
+		// The link is the answer, and was judged with its DNAME above.
+		m.SetRcode(r, dns.RcodeSuccess)
+		m.Answer = answer
+		m.AuthenticatedData = secure && adWanted(r, msgoptions)
 	default:
 		if !judge(final) {
 			return chainServed

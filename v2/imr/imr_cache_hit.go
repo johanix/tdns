@@ -35,7 +35,8 @@ var hitKindToString = map[hitKind]string{
 //
 //   - Under strict privacy an entry that arrived in cleartext is not used
 //     (usableUnder).
-//   - An answer counts when it holds qtype data.
+//   - An answer counts when it holds qtype data. A CNAME that its DNAME no
+//     longer synthesizes does not (stillSynthesized, #1388).
 //   - A denial counts. Its RRset is the SOA that proves it, never the answer
 //     (#518, #698).
 //   - Referral, glue and hint data are asked for again, to get them with their
@@ -45,6 +46,16 @@ var hitKindToString = map[hitKind]string{
 //
 // A lookup that is forced past the cache does not read it at all.
 func (imr *Imr) classifyHit(c *cache.CachedRRset, qtype uint16, privacy edns0.PrivacyLevel) hitKind {
+	kind := imr.classifyEntry(c, qtype, privacy)
+	if kind == hitAnswer && !imr.stillSynthesized(c, privacy, 0) {
+		return hitRequery
+	}
+	return kind
+}
+
+// classifyEntry is classifyHit without the check on the DNAME, which reads the
+// cache: cacheRefusedDenial calls it under the cache's lock.
+func (imr *Imr) classifyEntry(c *cache.CachedRRset, qtype uint16, privacy edns0.PrivacyLevel) hitKind {
 	if c == nil || !usableUnder(c, privacy) {
 		return hitNone
 	}
