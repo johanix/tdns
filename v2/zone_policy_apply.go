@@ -627,7 +627,7 @@ func (zd *ZoneData) recordReloadPolicy(kdb *KeyDB, configName string) bool {
 		} else if eff != old {
 			warnPolicyNotApplied(zd.ZoneName, old, eff,
 				"a policy bound to a zone that does not sign here is not rebound at a reload",
-				"put the bound policy back in the config; a restart records the configured name only, and it binds when the zone starts signing")
+				"name the bound policy again where the zone's policy comes from (its CLI policy override if it has one, else the config); a restart records the configured name only, and it binds when the zone starts signing")
 		}
 	}
 	return true
