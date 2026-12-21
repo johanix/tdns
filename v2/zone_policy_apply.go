@@ -624,7 +624,7 @@ func (zd *ZoneData) recordReloadPolicy(kdb *KeyDB, configName string) bool {
 		if eff, _, _ := EffectiveDnssecPolicyName(kdb, zd.ZoneName, configName); eff != old {
 			warnPolicyNotApplied(zd.ZoneName, old, configName,
 				"a policy bound to a zone that does not sign here is not rebound at a reload",
-				"put the bound policy back in the config, or restart the daemon for the configured policy to take effect")
+				"put the bound policy back in the config; a restart records the configured name only, and it binds when the zone starts signing")
 		}
 	}
 	return true
