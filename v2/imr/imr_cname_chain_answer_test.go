@@ -496,14 +496,18 @@ func TestCNAMEQuestionBelowADNAMEIsAnsweredWithTheDNAME(t *testing.T) {
 }
 
 // A CNAME question whose answer does not validate is still SERVFAIL: an
-// unsigned CNAME with no DNAME (bad), and one whose DNAME is Bogus (old).
+// unsigned CNAME with no DNAME (bad), and one whose DNAME is Bogus (old). The
+// second time the cache answers, and no server is asked.
 func TestCNAMEQuestionWithABogusAnswerIsServfail(t *testing.T) {
 	for owner, ede := range map[string]uint16{"bad.": dns.ExtendedErrorCodeRRSIGsMissing, "www.old.": dns.ExtendedErrorCodeSignatureExpired} {
-		imr, _ := sigChainImr(t)
+		imr, d := sigChainImr(t)
 		for _, path := range []string{"fresh", "cached"} {
 			if m, _ := askChain(t, imr, owner+sigChainZone, dns.TypeCNAME); m.Rcode != dns.RcodeServerFailure || edeOf(m) != ede {
 				t.Errorf("%s, %s CNAME: rcode %s, EDE %d; want SERVFAIL, EDE %d", path, owner, dns.RcodeToString[m.Rcode], edeOf(m), ede)
 			}
+		}
+		if n := d.count(owner+sigChainZone, dns.TypeCNAME); n != 1 {
+			t.Errorf("%s CNAME: the zone's server was asked %d times, want once", owner, n)
 		}
 	}
 }
