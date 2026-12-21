@@ -400,11 +400,11 @@ func (imr *Imr) cacheRefusedDenial(c *cache.CachedRRset) bool {
 }
 
 // answersQuestion reports whether c, cached for a qtype question, is served
-// as its answer (classifyHit, with no privacy demand): an answer holding
+// as its answer (classifyEntry, with no privacy demand): an answer holding
 // qtype data, a denial, referral, glue or hint data served as it is, or a
 // DS from the parent's referral (parentSideDS).
 func (imr *Imr) answersQuestion(c *cache.CachedRRset, qtype uint16) bool {
-	switch imr.classifyHit(c, qtype, edns0.PrivacyNone) {
+	switch imr.classifyEntry(c, qtype, edns0.PrivacyNone) {
 	case hitAnswer, hitDenial, hitIndirect:
 		return true
 	}

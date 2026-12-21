@@ -1353,10 +1353,12 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 	}
 	switch {
 	// qname is a CNAME and the whole chain is in the cache: answer from its
-	// links (serveChain). A chain that is not complete in the cache falls
-	// through to be resolved.
-	case kind == hitNone && followsCNAME(ctx, qtype) && imr.serveChain(ctx, w, r, m, qname, qtype, msgoptions, edns0.PrivacyCached, 0) == chainServed:
-		return
+	// links (serveChain). So is a question for a CNAME made from a DNAME. A
+	// chain that is not complete in the cache falls through to be resolved.
+	case kind == hitNone && followsCNAME(ctx, qtype), kind == hitAnswer && crrset.SynthesizedFrom != "":
+		if imr.serveChain(ctx, w, r, m, qname, qtype, msgoptions, edns0.PrivacyCached, 0) == chainServed {
+			return
+		}
 	// Same verdict-to-response rule as a fresh answer (judgeAnswer). A DS is
 	// published only at the parent, so a DS learned from the parent's referral
 	// (handleReferral) IS the answer: asking the parent again is not needed,
@@ -1432,7 +1434,12 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 	// When the chain cannot be put together, or data owned by another name
 	// came back with no chain to it, the answer is a SERVFAIL: the data alone
 	// would answer a different name than the one asked.
-	if followsCNAME(ctx, qtype) && (rrset == nil || len(rrset.RRs) == 0 || !core.EqualNames(rrset.Name, qname)) {
+	//
+	// The answer to a question for a CNAME made from a DNAME is built the same
+	// way, with the DNAME (#1387).
+	link := imr.freshEntry(qname, qtype)
+	if (link != nil && link.SynthesizedFrom != "") ||
+		(followsCNAME(ctx, qtype) && (rrset == nil || len(rrset.RRs) == 0 || !core.EqualNames(rrset.Name, qname))) {
 		outcome := imr.serveChain(ctx, w, r, m, qname, qtype, msgoptions, privacyStatusFor(transport), imr.freshChainGrace())
 		if outcome == chainServed {
 			return
