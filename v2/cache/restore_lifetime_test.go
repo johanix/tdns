@@ -58,6 +58,7 @@ func TestTheEDEStampOnABogusDNSKEYRRsetKeepsItsExpiry(t *testing.T) {
 	rrcache.Set(zone, dns.TypeDS, &CachedRRset{Name: zone, RRtype: dns.TypeDS, RRset: rrsetOf(other.ToDS(dns.SHA256)),
 		Context: ContextAnswer, State: ValidationStateSecure})
 	keys := rrsetOf(key)
+	rrcache.Set(zone, dns.TypeDNSKEY, &CachedRRset{Name: zone, RRtype: dns.TypeDNSKEY, RRset: keys, Context: ContextAnswer})
 
 	validate := func() {
 		t.Helper()

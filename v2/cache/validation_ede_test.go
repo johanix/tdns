@@ -126,10 +126,10 @@ func TestValidateAnswerSaysWhyItIsBogus(t *testing.T) {
 		{"a key was removed from the DNSKEY RRset after it was signed (#1218)", ds,
 			withoutKey(keys, zsk.key), byZSK, ValidationStateBogus, 6},
 		{"the DNSKEY RRset has no RRSIGs", ds, unsigned(ksk.key, zsk.key), byZSK, ValidationStateBogus, 10},
-		// A key the validated DNSKEY RRset does not hold yet is a gap in the
-		// chain, as in a key rollover the cached RRset has not caught up with:
-		// Indeterminate, validated again when served.
-		{"the DNSKEY RRset holds no key with the answer's key tag", ds, ksk.sign(t, ksk.key), byZSK, ValidationStateIndeterminate, 0},
+		// The chain is there, and the signature is by no key in it (RFC 4035
+		// section 5.3.1). It was Indeterminate, held for the RRset's whole TTL
+		// (#1367).
+		{"the DNSKEY RRset holds no key with the answer's key tag (#1367)", ds, ksk.sign(t, ksk.key), byZSK, ValidationStateBogus, 9},
 		{"the answer's signature has expired (#813)", ds, keys,
 			zsk.signAt(t, expired[0], expired[1], www()), ValidationStateBogus, 7},
 		{"the answer's signature is not valid yet", ds, keys,

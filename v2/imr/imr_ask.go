@@ -6,6 +6,7 @@ package imr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/johanix/tdns/v2/cache"
@@ -14,10 +15,47 @@ import (
 	"github.com/miekg/dns"
 )
 
+// walkResult gives a server walk's result.
+type walkResult func() (*core.RRset, int, cache.CacheContext, core.Transport, error)
+
+// errHeldBack is validateAnswer's error for an answer it holds back.
+var errHeldBack = errors.New("a bogus answer, held back until the zone's other servers have been asked")
+
+// validateAnswer is cache.ValidateAnswer for an answer a server sent. held is
+// nil when there is no other server to ask. Otherwise a Bogus answer is not the
+// zone's yet: its verdict is put in held, and the error is errHeldBack. Asked
+// again with that held, once the others have been asked, it returns the verdict.
+// An answer that fails through its signer's keys (SignerKeysBogus) is not held
+// back: every server has been asked for those.
+func (imr *Imr) validateAnswer(ctx context.Context, rrset *core.RRset, authority []*core.RRset, held *cache.AnswerVerdict) (cache.AnswerVerdict, error) {
+	if held != nil && held.State == cache.ValidationStateBogus {
+		return *held, nil
+	}
+	v, err := imr.Cache.ValidateAnswer(ctx, rrset, authority)
+	if err == nil && held != nil && v.State == cache.ValidationStateBogus && !v.SignerKeysBogus {
+		*held, err = v, errHeldBack
+	}
+	return v, err
+}
+
+// cacheAnswer caches c, an answer validated with held (validateAnswer), and
+// reports whether it did: one that was held back does not replace a better one
+// that another walk has cached meanwhile (cacheRefusedDenial).
+func (imr *Imr) cacheAnswer(c *cache.CachedRRset, held *cache.AnswerVerdict) bool {
+	if held != nil && held.State == cache.ValidationStateBogus {
+		return imr.cacheRefusedDenial(c)
+	}
+	imr.Cache.Set(c.Name, c.RRtype, c)
+	return true
+}
+
 // serverReply is what one response does to a server walk. done stops the
-// walk with the result; otherwise the next server is tried.
+// walk with the result; otherwise the next server is tried. bogus is set for
+// an answer held back (validateAnswer): it is the result if no other server
+// sends better.
 type serverReply struct {
 	done      bool
+	bogus     walkResult
 	rrset     *core.RRset
 	rcode     int
 	cacheCtx  cache.CacheContext
@@ -102,6 +140,12 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 		attempts         int
 	)
 	dnskeyAttempted := map[cache.AddrXport]bool{}
+	// A server whose answer validated Bogus is not asked again in this walk,
+	// and the last such answer is the result when no server sends better
+	// (#1367). In an RFC 8901 model-2 zone each provider signs its own DNSKEY
+	// RRset, so one server's Bogus answer says nothing about the others'.
+	bogusFrom := map[string]bool{}
+	var bogus walkResult
 	addresslessAtStart := map[string]bool{}
 	for key, srv := range serverMap {
 		if len(srv.GetAddrs()) == 0 {
@@ -132,6 +176,9 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 			select {
 			case <-ctx.Done():
 				tuple.backoffProbe.release()
+				if bogus != nil {
+					return bogus()
+				}
 				return nil, 0, cache.ContextFailure, core.TransportDo53, walkErr(zoneName, lastNS, lastAddr, lastTransport, attempts, lastErr, ctx.Err())
 			default:
 			}
@@ -139,6 +186,10 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 			addr := tuple.Addr
 			nsname := tuple.NSName
 			transport := tuple.Transport
+			if bogusFrom[nsname] {
+				tuple.backoffProbe.release()
+				continue
+			}
 
 			effTransport := transport
 			var dnskey *dnskeyAttempt
@@ -286,7 +337,13 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 			}
 
 			rep := dispatch(server, addr, nsname, wireTransport, r)
-			if rep.done {
+			if rep.bogus != nil {
+				bogusFrom[nsname] = true
+				bogus = rep.bogus
+				continue
+			}
+			// Neither data nor a denial is no better than a Bogus answer.
+			if rep.done && (bogus == nil || !walkFoundNothing(rep.rrset, rep.cacheCtx, rep.err)) {
 				return rep.rrset, rep.rcode, rep.cacheCtx, rep.transport, rep.err
 			}
 		}
@@ -317,6 +374,9 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 		}
 		break
 	}
+	if bogus != nil {
+		return bogus()
+	}
 	// Every server was tried and none answered. The error names the zone and
 	// the last server so the failure is diagnosable without the IMR log.
 	if privacy == edns0.PrivacyStrict {
@@ -337,7 +397,14 @@ func (imr *Imr) dispatchClientQuery(ctx context.Context, qname string, qtype uin
 		// Parse any transport signal for this specific server even on final answers.
 		// server is a shared instance across all zones, so modifications are visible everywhere.
 		imr.parseTransportForServerFromAdditional(ctx, server, r)
-		tmprrset, rcode2, ctx2, transport2, err, done := imr.handleAnswer(ctx, qname, qtype, r, force, wire, privacy)
+		held := new(cache.AnswerVerdict)
+		tmprrset, rcode2, ctx2, transport2, err, done := imr.handleAnswer(ctx, qname, qtype, r, force, wire, privacy, held)
+		if errors.Is(err, errHeldBack) {
+			return serverReply{bogus: func() (*core.RRset, int, cache.CacheContext, core.Transport, error) {
+				rrset, rcode, cacheCtx, transport, err, _ := imr.handleAnswer(ctx, qname, qtype, r, force, wire, privacy, held)
+				return rrset, rcode, cacheCtx, transport, err
+			}}
+		}
 		if err != nil || done {
 			return replyDone(tmprrset, rcode2, ctx2, transport2, err)
 		}

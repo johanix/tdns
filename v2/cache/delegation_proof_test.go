@@ -203,8 +203,8 @@ func TestUnsignedDataBelowAnOptOutDelegationIsInsecure(t *testing.T) {
 	}
 }
 
-// A DS signed with a key the zone does not have validates Indeterminate. Below a
-// secure zone that is no reason to serve unsigned data.
+// A DS held Indeterminate, its chain not followed, is no reason to serve
+// unsigned data below a secure zone.
 func TestADSSignedWithAStrayKeyIsBogus(t *testing.T) {
 	rrcache, _ := secCache(t)
 	ds := strayKey(t, secZone).sign(t, rrFrom(t, secKid+" 300 IN DS 4242 15 2 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"))

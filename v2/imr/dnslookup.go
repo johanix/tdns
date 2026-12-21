@@ -1763,7 +1763,7 @@ func (imr *Imr) IterativeDNSQueryInZone(ctx context.Context, qname string, qtype
 	rrset, rcode, cctx, transport, err := imr.IterativeDNSQueryWithLoopDetection(ctx, qname, qtype, serverMap, serversZone, force, make(map[string]bool), privacy)
 	if walkFoundNothing(rrset, cctx, err) {
 		if c := refused.take(); c != nil && imr.cacheRefusedDenial(c) {
-			imr.lgDns().Debug("IterativeDNSQuery: no server sent better than a denial its own records disprove; caching it bogus",
+			imr.lgDns().Debug("IterativeDNSQuery: no server sent better than a denial that failed validation; caching it bogus",
 				"qname", qname, "qtype", dns.TypeToString[qtype], "ede", c.EDECode, "err", err)
 			noteKeptDenial(ctx, c)
 			return nil, int(c.Rcode), c.Context, c.Transport, nil
@@ -3508,7 +3508,11 @@ func (imr *Imr) storeTLSAFromSVCB(base string, owners []string, svcb *dns.SVCB, 
 	}
 }
 
-func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r *dns.Msg, force bool, transport core.Transport, privacy edns0.PrivacyLevel) (*core.RRset, int, cache.CacheContext, core.Transport, error, bool) {
+// handleAnswer validates and caches the answer r holds for <qname, qtype>, and
+// follows its CNAME chain. The last result is whether r held one. With held,
+// a Bogus answer is held back (validateAnswer): the error is errHeldBack, and
+// nothing is cached or followed until the caller comes back with held (#1367).
+func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r *dns.Msg, force bool, transport core.Transport, privacy edns0.PrivacyLevel, held *cache.AnswerVerdict) (*core.RRset, int, cache.CacheContext, core.Transport, error, bool) {
 	if r == nil {
 		if imr.Debug {
 			imr.Cache.Logger.Printf("*** handleAnswer: nil response for qname=%s, qtype=%s", qname, dns.TypeToString[qtype])
@@ -3527,7 +3531,7 @@ func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r 
 	if cn := cnameAt(r, qname); cn != nil {
 		switch {
 		case followsCNAME(ctx, qtype):
-			return imr.answerViaCNAME(ctx, qname, qtype, r, cn, force, transport, privacy)
+			return imr.answerViaCNAME(ctx, qname, qtype, r, cn, force, transport, privacy, held)
 		case cnameDeniesType(ctx, qtype):
 			return imr.cnameAsNoData(ctx, qname, qtype, r, cn, transport)
 		}
@@ -3568,8 +3572,11 @@ func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r 
 		}
 		// With the authority section: an answer synthesized from a wildcard
 		// is validated with the proof that came with it, which is kept.
-		verdict, err := imr.Cache.ValidateAnswer(ctx, &rrset, AuthorityRRsets(r.Ns))
+		verdict, err := imr.validateAnswer(ctx, &rrset, AuthorityRRsets(r.Ns), held)
 		vstate = verdict.State
+		if errors.Is(err, errHeldBack) {
+			return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err, false
+		}
 		if err != nil {
 			imr.lgDns().Error("handleAnswer: failed to validate RRset", "rrset", err)
 			return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err, false
@@ -3591,7 +3598,9 @@ func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r 
 			Expiration:      cache.Now().Add(cache.GetMinTTL(rrset.RRs)),
 			Transport:       transport,
 		}
-		imr.Cache.Set(qname, qtype, cr)
+		if !imr.cacheAnswer(cr, held) {
+			return &rrset, r.MsgHdr.Rcode, cache.ContextAnswer, transport, nil, true
+		}
 		if qtype == dns.TypeSVCB || qtype == core.TypeTSYNC {
 			imr.installTransportRRset(aliasWalkFor(ctx), qname, &rrset, vstate, notConfigured)
 		} else if qtype == dns.TypeTLSA {
@@ -4574,13 +4583,14 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 				// A denial whose own records fail, or disprove it, is not
 				// taken, and the next server is asked. When none is left, the
 				// SERVFAIL says why (noteBogusDenial). One that its own
-				// records disprove is kept, as it would be cached, for when
-				// none sends better (refusedDenial).
+				// records disprove, or that is signed by a key its zone's
+				// DNSKEY RRset does not hold, is kept, as it would be cached,
+				// for when none sends better (refusedDenial).
 				imr.lgDns().Error("handleNegative: failed to validate negative response", "response", err)
 				if vstate == cache.ValidationStateBogus {
 					noteBogusDenial(ctx, qname, qtype, verdict)
 				}
-				if !verdict.Disproved {
+				if !verdict.Disproved && verdict.EDECode != dns.ExtendedErrorCodeDNSKEYMissing {
 					return cache.ContextFailure, r.MsgHdr.Rcode, false
 				}
 				disproved = true

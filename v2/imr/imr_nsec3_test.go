@@ -245,14 +245,11 @@ func startForwardUpstreamFunc(t *testing.T, answer func(qname string, qtype uint
 // is served, and goes out Secure, with AD: a moment's gap does not fail the
 // name for the whole negative TTL.
 //
-// The anchor is the zone's KSK; the denial is signed by a ZSK that the first
-// DNSKEY RRset, with a TTL of one second, does not hold.
+// The anchor is the zone's KSK; the denial is signed by its ZSK, and the zone's
+// DNSKEY RRset gets no answer at first.
 func TestAnIndeterminateDenialIsValidatedAgainFromTheCache(t *testing.T) {
 	ksk, zsk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecParent)
 	denial := n3Denial(t, zsk, dns.RcodeNameError, n3NameErrorRecs(0, 0)...)
-	short := dns.Copy(ksk.dnskey).(*dns.DNSKEY)
-	short.Hdr.Ttl = 1
-	withoutZSK := &dns.Msg{Answer: ksk.sign(t, short)}
 	withZSK := &dns.Msg{Answer: ksk.sign(t, dns.Copy(ksk.dnskey), dns.Copy(zsk.dnskey))}
 	var keysBack atomic.Bool
 	addr, port := startForwardUpstreamFunc(t, func(qname string, qtype uint16) *dns.Msg {
@@ -261,8 +258,6 @@ func TestAnIndeterminateDenialIsValidatedAgainFromTheCache(t *testing.T) {
 			return denial
 		case qname == fwdSecParent && qtype == dns.TypeDNSKEY && keysBack.Load():
 			return withZSK
-		case qname == fwdSecParent && qtype == dns.TypeDNSKEY:
-			return withoutZSK
 		}
 		return nil
 	})
@@ -284,7 +279,6 @@ func TestAnIndeterminateDenialIsValidatedAgainFromTheCache(t *testing.T) {
 	expiry := imr.Cache.Get(n3NX, dns.TypeA).Expiration
 
 	keysBack.Store(true)
-	time.Sleep(1100 * time.Millisecond) // the DNSKEY RRset without the ZSK expires
 	if m := n3Ask(t, imr, n3NX, dns.TypeA, true, false); m.Rcode != dns.RcodeNameError || !m.AuthenticatedData {
 		t.Fatalf("the ZSK known: %s AD=%v EDE %d, want NXDOMAIN with AD", dns.RcodeToString[m.Rcode], m.AuthenticatedData, edeOf(m))
 	}
@@ -303,9 +297,6 @@ func TestAnIndeterminateDenialIsValidatedAgainFromTheCache(t *testing.T) {
 func TestADenialThatFailsWhenValidatedAgainIsBogus(t *testing.T) {
 	ksk, zsk := newFwdSecKey(t, fwdSecParent), newFwdSecKey(t, fwdSecParent)
 	denial := n3Denial(t, zsk, dns.RcodeNameError) // the SOA alone
-	short := dns.Copy(ksk.dnskey).(*dns.DNSKEY)
-	short.Hdr.Ttl = 1
-	withoutZSK := &dns.Msg{Answer: ksk.sign(t, short)}
 	withZSK := &dns.Msg{Answer: ksk.sign(t, dns.Copy(ksk.dnskey), dns.Copy(zsk.dnskey))}
 	var keysBack atomic.Bool
 	addr, port := startForwardUpstreamFunc(t, func(qname string, qtype uint16) *dns.Msg {
@@ -314,8 +305,6 @@ func TestADenialThatFailsWhenValidatedAgainIsBogus(t *testing.T) {
 			return denial
 		case qname == fwdSecParent && qtype == dns.TypeDNSKEY && keysBack.Load():
 			return withZSK
-		case qname == fwdSecParent && qtype == dns.TypeDNSKEY:
-			return withoutZSK
 		}
 		return nil
 	})
@@ -334,7 +323,6 @@ func TestADenialThatFailsWhenValidatedAgainIsBogus(t *testing.T) {
 	}
 
 	keysBack.Store(true)
-	time.Sleep(1100 * time.Millisecond) // the DNSKEY RRset without the ZSK expires
 	if m := n3Ask(t, imr, n3NX, dns.TypeA, true, false); m.Rcode != dns.RcodeServerFailure || edeOf(m) != edns0.EDEDNSSECBogus {
 		t.Errorf("validated again, without NSEC or NSEC3: %s EDE %d, want SERVFAIL EDE %d",
 			dns.RcodeToString[m.Rcode], edeOf(m), edns0.EDEDNSSECBogus)

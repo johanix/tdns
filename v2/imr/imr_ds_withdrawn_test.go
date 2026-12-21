@@ -55,6 +55,7 @@ func (s *dsWithdrawnServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 	m.Authoritative = true
+	m.Rcode = tmpl.Rcode
 	m.Answer = append(m.Answer, tmpl.Answer...)
 	m.Ns = append(m.Ns, tmpl.Ns...)
 	_ = w.WriteMsg(m)
