@@ -94,8 +94,10 @@ nil, no keys. The signing role then binds and signs with no restart.
   operator's explicit word, so a config that differs is its steady state.
 - Rebinding or unbinding a bound zone that does not sign (C1/C2): it would move
   a key owner's zone to new algorithms at a reload. Ruling 2 says refuse.
-- A same-name definition edit on a bound zone that does not sign (C5): the next
-  bind or a restart applies it.
+- A same-name definition edit on a bound zone that does not sign (C5): a restart,
+  or the first reload after the zone starts signing, applies it. Until then
+  StartSigning and a key lifecycle owner use the definition the zone was bound
+  with, silently, as on main. Follow-up: #1369.
 - Resolving against the reload's own policies, or queueing refreshers after the
   ConfLive publish: nothing is resolved here; the window is pre-existing.
 - Quick successive reloads, partial parses, removed zones re-registered by a

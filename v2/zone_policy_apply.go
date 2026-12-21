@@ -621,8 +621,11 @@ func (zd *ZoneData) recordReloadPolicy(kdb *KeyDB, configName string) bool {
 		lgEngine.Info("DNSSEC policy name recorded; the zone does not sign here, so nothing is bound",
 			"zone", zd.ZoneName, "old", policyOrNone(old), "new", policyOrNone(configName))
 	default:
-		if eff, _, _ := EffectiveDnssecPolicyName(kdb, zd.ZoneName, configName); eff != old {
-			warnPolicyNotApplied(zd.ZoneName, old, configName,
+		eff, _, err := EffectiveDnssecPolicyName(kdb, zd.ZoneName, configName)
+		if err != nil {
+			lgEngine.Warn("DNSSEC policy override not readable; the bound policy is kept", "zone", zd.ZoneName, "err", err)
+		} else if eff != old {
+			warnPolicyNotApplied(zd.ZoneName, old, eff,
 				"a policy bound to a zone that does not sign here is not rebound at a reload",
 				"put the bound policy back in the config; a restart records the configured name only, and it binds when the zone starts signing")
 		}
