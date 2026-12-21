@@ -332,7 +332,7 @@ func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string)
 	crr := rrcache.Get(name, dns.TypeDS)
 	if crr == nil {
 		if link := rrcache.cnameLinkAt(name); link != nil {
-			return rrcache.cnameCutEvidence(name, link)
+			return rrcache.cnameCutEvidence(ctx, name, link)
 		}
 	}
 	if crr == nil && rrcache.canFetch(ctx) {
@@ -346,7 +346,7 @@ func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string)
 		crr = rrcache.fetchedEntry(name, dns.TypeDS, since)
 		if crr == nil {
 			if link := rrcache.cnameLinkAt(name); link != nil {
-				return rrcache.cnameCutEvidence(name, link)
+				return rrcache.cnameCutEvidence(ctx, name, link)
 			}
 		}
 	}
@@ -413,8 +413,18 @@ func (rrcache *RRsetCacheT) cnameLinkAt(name string) *CachedRRset {
 //   - Bogus: bogus.
 //   - Insecure or Indeterminate: the rule a DS RRset with that verdict gets.
 //     Below a zone held Secure it is bogus; elsewhere it cannot be judged.
-func (rrcache *RRsetCacheT) cnameCutEvidence(name string, link *CachedRRset) cutEvidence {
-	switch link.State {
+//
+// An Insecure link signed by a zone now held Secure is validated again first,
+// as a denial is (denialEvidence, #1393). One with no signatures is not: its
+// verdict is its zone's (unsignedRRsetState), whose proof leads back here.
+func (rrcache *RRsetCacheT) cnameCutEvidence(ctx context.Context, name string, link *CachedRRset) cutEvidence {
+	state := link.State
+	if state == ValidationStateInsecure && rrcache.signerZoneSecure(link.RRset) {
+		if v, err := rrcache.ValidateServedRRset(ctx, link.RRset); err == nil {
+			state = v.State
+		}
+	}
+	switch state {
 	case ValidationStateSecure:
 		signed := link.RRset
 		if link.SynthesizedFrom != "" {
@@ -469,15 +479,31 @@ func signedOnlyFromAbove(set *core.RRset, name string) bool {
 // other Insecure denial -- unsigned, or from a zone held Insecure -- has no
 // records that validate Secure, and is bogus evidence as it always was. The
 // NSEC reading of an Insecure denial is not consulted.
+//
+// But an Insecure verdict is the state the zone that signed the denial was
+// held in when it was cached. Once that zone is held Secure -- it got its
+// first DS (recheckInsecureZone) -- the verdict says nothing, and the denial
+// is validated again, with no cached verdict, and read as that verdict says.
+// It was bogus evidence until it expired, and unsigned data in an insecure
+// child of the zone was SERVFAIL for one negative TTL (#1393).
 func (rrcache *RRsetCacheT) denialEvidence(ctx context.Context, name string, crr *CachedRRset) cutEvidence {
-	switch crr.State {
-	case ValidationStateSecure, ValidationStateIndeterminate:
-	case ValidationStateInsecure:
+	state := crr.State
+	if state == ValidationStateInsecure {
 		if ev := rrcache.nsec3CutProof(ctx, name, crr.NegAuthority); ev != evidenceNone {
 			return ev
 		}
-		return evidenceBogus
-	case ValidationStateBogus:
+		for _, set := range crr.NegAuthority {
+			if set != nil && rrcache.signerZoneSecure(set) {
+				if v, err := rrcache.ValidateServedDenial(ctx, name, dns.TypeDS, crr.Rcode, crr.NegAuthority); err == nil {
+					state = v.State
+				}
+				break
+			}
+		}
+	}
+	switch state {
+	case ValidationStateSecure, ValidationStateIndeterminate:
+	case ValidationStateInsecure, ValidationStateBogus:
 		return evidenceBogus
 	default:
 		return evidenceNone
@@ -486,7 +512,7 @@ func (rrcache *RRsetCacheT) denialEvidence(ctx context.Context, name string, crr
 		return ev
 	}
 	switch {
-	case crr.State == ValidationStateSecure:
+	case state == ValidationStateSecure:
 		return evidenceNoCut
 	case !rrcache.parentSideSecure(name):
 		return evidenceUnjudged
