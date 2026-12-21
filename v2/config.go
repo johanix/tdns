@@ -1307,6 +1307,15 @@ func (conf *Config) reloadZoneConfig(ctx context.Context, confirm bool) (string,
 		lgConfig.Error("ReloadZoneConfig: failed to re-read zones config, keeping previous zone set", "err", err)
 	}
 
+	// Publish the new runtime-config snapshot BEFORE ParseZones queues the first
+	// refresher. The refresh engine drains the queue while this reload is still
+	// filling it, and resolves each zone's policy from the snapshot without
+	// waiting for confMu, so a later publish left the zones it got to first
+	// under the old policies (#1365). ParseZones changes nothing the snapshot
+	// holds. If it fails part-way, the refreshers it did queue still resolve
+	// the policies it checked them against.
+	conf.publishRuntimeConfig()
+
 	prezones := Zones.Keys()
 	lgConfig.Info("ReloadZones: zones prior to reloading", "zones", prezones)
 	// XXX: This is wrong. We must get the zones config file from outside (to enamble things like MUSIC to use a different config file)
@@ -1354,10 +1363,6 @@ func (conf *Config) reloadZoneConfig(ctx context.Context, confirm bool) (string,
 
 	lgConfig.Info("ReloadZones: zones after reloading", "zones", zonelist, "broken", brokenlist)
 	Globals.App.ServerConfigTime = time.Now()
-
-	// Publish the new runtime-config snapshot while still under confMu — the
-	// reloaded DnssecPolicies (via reloadDnssecFromFile above) are now final.
-	conf.publishRuntimeConfig()
 
 	// The access file too: this is the SIGHUP path, and a client removed or
 	// disabled there must lose its access without waiting for a full config
