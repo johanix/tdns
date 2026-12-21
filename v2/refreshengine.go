@@ -885,6 +885,11 @@ func RefreshEngine(ctx context.Context, conf *Config) {
 							zd.KeyDB = conf.Internal.KeyDB
 							zd.Data = core.NewNameMap[OwnerData]()
 							zd.mu.Unlock()
+						} else if zr.ConfigUpdate {
+							// A reload before the first load is done: the merge
+							// is the first refresher's, so a zone that does not
+							// sign records the reload's name here (#1000).
+							zd.recordReloadPolicy(conf.Internal.KeyDB, zr.DnssecPolicy)
 						}
 
 						if _, err := initialLoadZone(ctx, zd, zone, zr, conf, refreshCounters); err != nil {

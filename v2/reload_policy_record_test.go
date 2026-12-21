@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -206,12 +207,65 @@ func TestASigningZoneSaysWhatAReloadDoesNotApply(t *testing.T) {
 	}
 }
 
-// A zone that signs is left to the policy sync, its name untouched. This is the
-// fast path only: the re-check under the locks, for a zone that starts signing
-// between the two looks, has no test, since reaching it would need a hook.
-func TestARecordLeavesAZoneThatSignsToTheSync(t *testing.T) {
-	zd := &ZoneData{ZoneName: algZone, Options: map[ZoneOption]bool{OptInlineSigning: true}, DnssecPolicyName: "base"}
-	if zd.recordReloadPolicy(nil, "other") || zd.DnssecPolicyName != "base" {
-		t.Fatalf("a signing zone was recorded: %q", zd.DnssecPolicyName)
+// The engine leaves a zone that signs to the policy sync, which rebinds it to
+// the policy its configuration now names. This is the fast path only: the
+// re-check under the locks, for a zone that starts signing between the two
+// looks, has no test, since reaching it would need a hook.
+func TestAReloadLeavesAZoneThatSignsToTheSync(t *testing.T) {
+	kdb, _ := roleSetup(t)
+	twoPolicies(t)
+	z := startRoleZone(t, kdb, startRelayUpstream(t, 40), nil, nil)
+	if err := z.zd.StartSigning(context.Background(), 0); err != nil {
+		t.Fatalf("StartSigning: %v", err)
+	}
+	logs := captureSubsystemLogs(t, map[string]slog.Level{"engine": slog.LevelInfo})
+	z.policy = "other"
+	z.reloaded(t)
+	z.zd.mu.Lock()
+	name, bound := z.zd.DnssecPolicyName, z.zd.DnssecPolicy != nil
+	z.zd.mu.Unlock()
+	if name != "other" || !bound {
+		t.Fatalf("after the reload: name %q bound %v, want other, bound", name, bound)
+	}
+	wantLogged(t, logs.String(), policyRecorded, 0)
+	wantLogged(t, logs.String(), notApplied, 0)
+}
+
+// A reload that reaches a zone whose first load is pending records the name
+// too: a tdns-mp signer whose upstream has not served the zone yet when the
+// policy comes. The first load, once the upstream is up, keeps it.
+func TestAReloadRecordsThePolicyOfAZoneWhoseFirstLoadIsPending(t *testing.T) {
+	kdb, _ := roleSetup(t)
+	up := startRelayUpstream(t, 40)
+	z := startRelayEngine(t, kdb, &relayUpstream{addr: "127.0.0.1:9"}, &relayedZone{}, nil) // nothing answers
+	failedLoad := func() {
+		t.Helper()
+		zr := z.configRefresher()
+		zr.Wait, zr.Response = true, make(chan RefresherResponse, 1)
+		z.conf.Internal.RefreshZoneCh <- zr
+		select {
+		case resp := <-zr.Response:
+			if !resp.Error {
+				t.Fatal("the first load did not fail")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the refresh was not answered")
+		}
+	}
+	failedLoad() // the configuration names no policy
+	logs := captureSubsystemLogs(t, map[string]slog.Level{"engine": slog.LevelInfo})
+	z.policy = "base"
+	failedLoad() // the reload
+
+	z.zd.mu.Lock()
+	z.zd.PrimariesConf, z.zd.Upstreams = []PeerConf{{Addr: up.addr}}, []PeerConf{{Addr: up.addr}}
+	z.zd.mu.Unlock()
+	z.up = up
+	z.conf.Internal.RefreshZoneCh <- ZoneRefresher{Name: ovZone, ZoneStore: MapZone} // its NOTIFY
+	z.waitLoaded(t)
+
+	wantLogged(t, logs.String(), policyRecorded, 1, "old=none", "new=base")
+	if err := z.zd.StartSigning(context.Background(), 0); err != nil || z.zd.DnssecPolicyName != "base" {
+		t.Fatalf("StartSigning after the first load: %v, policy %q", err, z.zd.DnssecPolicyName)
 	}
 }

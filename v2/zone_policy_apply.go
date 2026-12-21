@@ -426,7 +426,7 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 		zd.mu.Unlock()
 		if bound != "" {
 			warnPolicyNotApplied(zd.ZoneName, bound, "", "a zone that signs here goes on signing under its bound policy",
-				"name the policy in the config again; to stop signing, also remove the zone's signing option and restart")
+				"name the policy in the config again; to stop signing, also turn the zone's signing off and restart")
 		}
 		return nil
 	}
@@ -589,10 +589,10 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 	}
 }
 
-// recordReloadPolicy is a config reload's DNSSEC policy for a loaded zone that
-// does not sign here (#1000). It resolves, binds, signs and persists nothing.
-// For a zone that signs it does nothing and reports false: the policy sync is
-// that zone's.
+// recordReloadPolicy is a config reload's DNSSEC policy for a zone that does
+// not sign here, loaded or with its first load pending (#1000). It looks up no
+// policy, and binds, signs and persists nothing. For a zone that signs it does
+// nothing and reports false: the policy sync is that zone's.
 //
 // With no policy bound, the zone takes the name its configuration gives, as at
 // its first load, and BindPolicyWithoutSigning or StartSigning bind it when the
