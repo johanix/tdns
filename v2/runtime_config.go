@@ -192,8 +192,8 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 // RefreshZoneCh, and a zone reload holds confMu while it queues every zone's
 // refresh there (ParseZones), so a pass waiting for the lock could leave
 // both stuck. The snapshot is built under confMu by the writer, at startup
-// before any engine starts and after every reload that is accepted, never
-// after one that is refused, and read here without a lock.
+// before any engine starts and by every reload that is not refused, and read
+// here without a lock.
 //
 // A conf the snapshot was not built from, a test's, is read as it is.
 func (conf *Config) transportSignalConfig() *Config {
@@ -213,7 +213,9 @@ func (conf *Config) transportSignalConfig() *Config {
 }
 
 // publishRuntimeConfig builds a fresh snapshot and atomically publishes it. Call
-// as the last step of startup and of every reload path, while holding confMu.
+// it at startup and on every reload path, while holding confMu: once the config
+// it reads is final, and before queueing any zone's refresh, since the refresh
+// engine resolves the zone's policy from the snapshot (#1365).
 func (conf *Config) publishRuntimeConfig() {
 	liveConfig.Store(conf.buildRuntimeConfig())
 }
