@@ -31,14 +31,14 @@ func ceremonyUpdateFrom(t *testing.T, zone string, key *dns.KEY) *dns.Msg {
 	sig.RRSIG.SignerName = key.Hdr.Name
 	sig.RRSIG.Algorithm = key.Algorithm
 	sig.RRSIG.Inception = uint32(time.Now().Add(-time.Minute).Unix())
-	sig.RRSIG.Expiration = uint32(time.Now().Add(time.Hour).Unix())
+	sig.RRSIG.Expiration = uint32(time.Now().Add(4 * time.Minute).Unix())
 	m.Extra = []dns.RR{sig}
 	return m
 }
 
-// rebootstrapParent is a parent that takes unvalidated uploads (as the child's
-// first upload needed) and holds the child's key untrusted; failed says whether
-// a verification has already run out of attempts on it.
+// rebootstrapParent is a parent under the default policy that holds the child's
+// key untrusted; failed says whether a verification has already run out of
+// attempts on it.
 func rebootstrapParent(t *testing.T, failed bool) (*ZoneData, *dns.KEY) {
 	t.Helper()
 	kdb := newTestKeyDB(t)
@@ -46,7 +46,6 @@ func rebootstrapParent(t *testing.T, failed bool) (*ZoneData, *dns.KEY) {
 	zd.KeyDB = kdb
 	registerZones(t, zd)
 	pol := compiledDefaultDelegationPolicy()
-	pol.AllowUnvalidatedUpload = true
 	zd.DelegationPolicy = &pol
 
 	key := discoveredTestKey(t).Key

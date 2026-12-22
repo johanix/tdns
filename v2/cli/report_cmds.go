@@ -193,7 +193,7 @@ func init() {
 	ReportCmd.Flags().StringVarP(&reportSender, "sender", "S", "", "Report sender")
 	ReportCmd.Flags().StringVarP(&reportDetails, "details", "D", "", "Report details")
 	ReportCmd.Flags().BoolVarP(&reportTsig, "tsig", "T", true, "TSIG sign the report")
-	ReportCmd.Flags().IntVarP(&edeCode, "ede", "", 0, "Manual override of EDE code (513-523 locally defined)")
+	ReportCmd.Flags().IntVarP(&edeCode, "ede", "", 0, "Manual override of EDE code (49152-65535 locally defined, RFC 8914 Private Use)")
 	ReportCmd.Flags().IntVarP(&dsyncPort, "port", "", 0, "Manual override of DSYNC port")
 	ReportCmd.Flags().StringVarP(&dsyncTarget, "target", "", "", "Manual override of DSYNC target")
 }

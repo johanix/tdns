@@ -160,6 +160,7 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 		if dnr.Msg != nil {
 			m.MsgHdr.Id = dnr.Msg.MsgHdr.Id
 		}
+		edns0.EnsureResponseOPT(m, dnr.Msg, dns.DefaultMsgSize)
 		writeNotifyReply(dnr, m)
 		return nil
 	}
@@ -171,6 +172,10 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 	m.SetReply(dnr.Msg)
 	m.SetRcode(dnr.Msg, dns.RcodeSuccess)
 	m.MsgHdr.Authoritative = true
+	// RFC 6891 section 7: a response carries an OPT if and only if the
+	// request did, the NOERROR as much as a refusal. Mirrored once, here, so
+	// that the EDEs below have it to go into; the DO bit is the request's.
+	edns0.EnsureResponseOPT(m, dnr.Msg, dns.DefaultMsgSize)
 
 	// Determine which zone this NOTIFY should target based on the NOTIFY type
 	// - NOTIFY(SOA): targets the zone itself (qname)
@@ -191,8 +196,8 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 		if zd == nil {
 			lgHandler.Warn("received NOTIFY for unknown zone, ignoring", "type", dns.TypeToString[ntype], "zone", qname)
 			m.SetRcode(dnr.Msg, dns.RcodeRefused)
-			edns0.AttachEDEToResponseWithText(m, edns0.EDENotifyParentNotAuthoritative,
-				fmt.Sprintf("server is not authoritative for %s", qname), false)
+			edns0.AttachEDEWithExtraText(m, edns0.EDENotifyParentNotAuthoritative,
+				fmt.Sprintf("server is not authoritative for %s", qname))
 			writeNotifyReply(dnr, m)
 			return nil
 		}
@@ -204,15 +209,15 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 			if zd.IsChildDelegation(qname) {
 				lgHandler.Warn("received NOTIFY for child delegation, ignoring", "type", dns.TypeToString[ntype], "qname", qname)
 				m.SetRcode(dnr.Msg, dns.RcodeRefused)
-				edns0.AttachEDEToResponseWithText(m, edns0.EDENotifyTargetNotChildDelegation,
-					fmt.Sprintf("%s is a child delegation, not authoritative on this server", qname), false)
+				edns0.AttachEDEWithExtraText(m, edns0.EDENotifyTargetNotChildDelegation,
+					fmt.Sprintf("%s is a child delegation, not authoritative on this server", qname))
 				writeNotifyReply(dnr, m)
 				return nil
 			}
 			lgHandler.Warn("received NOTIFY for interior name in zone, ignoring", "type", dns.TypeToString[ntype], "qname", qname, "zone", zd.ZoneName)
 			m.SetRcode(dnr.Msg, dns.RcodeRefused)
-			edns0.AttachEDEToResponseWithText(m, edns0.EDENotifyParentNotAuthoritative,
-				fmt.Sprintf("%s is not a zone apex on this server (containing zone %s)", qname, zd.ZoneName), false)
+			edns0.AttachEDEWithExtraText(m, edns0.EDENotifyParentNotAuthoritative,
+				fmt.Sprintf("%s is not a zone apex on this server (containing zone %s)", qname, zd.ZoneName))
 			writeNotifyReply(dnr, m)
 			return nil
 		}
@@ -227,8 +232,8 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 		if dns.CountLabel(qname) == 0 {
 			lgHandler.Warn("NOTIFY(CDS/CSYNC) qname has no parent", "qname", qname)
 			m.SetRcode(dnr.Msg, dns.RcodeRefused)
-			edns0.AttachEDEToResponseWithText(m, edns0.EDENotifyTargetNotChildDelegation,
-				fmt.Sprintf("%s has no parent label", qname), false)
+			edns0.AttachEDEWithExtraText(m, edns0.EDENotifyTargetNotChildDelegation,
+				fmt.Sprintf("%s has no parent label", qname))
 			recordNotifyRefusal(ntype, "", qname, dns.RcodeRefused, edns0.EDENotifyTargetNotChildDelegation,
 				fmt.Sprintf("%s has no parent label", qname))
 			writeNotifyReply(dnr, m)
@@ -238,8 +243,8 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 		if zd == nil {
 			lgHandler.Warn("parent zone not authoritative, refusing NOTIFY", "type", dns.TypeToString[ntype], "qname", qname)
 			m.SetRcode(dnr.Msg, dns.RcodeNotAuth)
-			edns0.AttachEDEToResponseWithText(m, edns0.EDENotifyParentNotAuthoritative,
-				fmt.Sprintf("server is not authoritative for parent of %s", qname), false)
+			edns0.AttachEDEWithExtraText(m, edns0.EDENotifyParentNotAuthoritative,
+				fmt.Sprintf("server is not authoritative for parent of %s", qname))
 			recordNotifyRefusal(ntype, "", qname, dns.RcodeNotAuth, edns0.EDENotifyParentNotAuthoritative,
 				fmt.Sprintf("server is not authoritative for parent of %s", qname))
 			writeNotifyReply(dnr, m)
@@ -248,8 +253,8 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 		if !zd.IsChildDelegation(qname) {
 			lgHandler.Warn("qname is not a child delegation in parent zone", "type", dns.TypeToString[ntype], "qname", qname, "parent", zd.ZoneName)
 			m.SetRcode(dnr.Msg, dns.RcodeRefused)
-			edns0.AttachEDEToResponseWithText(m, edns0.EDENotifyTargetNotChildDelegation,
-				fmt.Sprintf("%s is not a child delegation of %s", qname, zd.ZoneName), false)
+			edns0.AttachEDEWithExtraText(m, edns0.EDENotifyTargetNotChildDelegation,
+				fmt.Sprintf("%s is not a child delegation of %s", qname, zd.ZoneName))
 			recordNotifyRefusal(ntype, zd.ZoneName, qname, dns.RcodeRefused, edns0.EDENotifyTargetNotChildDelegation,
 				fmt.Sprintf("%s is not a child delegation of %s", qname, zd.ZoneName))
 			writeNotifyReply(dnr, m)
@@ -263,9 +268,9 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 			lgHandler.Warn("parent does not advertise NOTIFY for type, refusing",
 				"type", dns.TypeToString[ntype], "parent", zd.ZoneName, "qname", qname)
 			m.SetRcode(dnr.Msg, dns.RcodeRefused)
-			edns0.AttachEDEToResponseWithText(m, edns0.EDENotifyDsyncSchemeNotAdvertised,
+			edns0.AttachEDEWithExtraText(m, edns0.EDENotifyDsyncSchemeNotAdvertised,
 				fmt.Sprintf("parent zone %s does not advertise NOTIFY for type %s; ignoring",
-					zd.ZoneName, dns.TypeToString[ntype]), false)
+					zd.ZoneName, dns.TypeToString[ntype]))
 			recordNotifyRefusal(ntype, zd.ZoneName, qname, dns.RcodeRefused, edns0.EDENotifyDsyncSchemeNotAdvertised,
 				fmt.Sprintf("the parent does not advertise NOTIFY for %s", dns.TypeToString[ntype]))
 			writeNotifyReply(dnr, m)
@@ -276,8 +281,8 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 	default:
 		lgHandler.Warn("unknown NOTIFY type", "type", dns.TypeToString[ntype])
 		m.SetRcode(dnr.Msg, dns.RcodeRefused)
-		edns0.AttachEDEToResponseWithText(m, edns0.EDENotifyUnknownType,
-			fmt.Sprintf("NOTIFY for type %s not supported", dns.TypeToString[ntype]), false)
+		edns0.AttachEDEWithExtraText(m, edns0.EDENotifyUnknownType,
+			fmt.Sprintf("NOTIFY for type %s not supported", dns.TypeToString[ntype]))
 		writeNotifyReply(dnr, m)
 		return nil
 	}
@@ -291,7 +296,7 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 			lgHandler.Warn("NOTIFY(SOA) refused", "zone", targetZoneName, "from", dnr.ResponseWriter.RemoteAddr(), "reason", reason)
 			recordNotifySoaRefused(dnr, targetZoneName, ede, reason)
 			m.SetRcode(dnr.Msg, rcode)
-			edns0.AttachEDEToResponseWithText(m, ede, reason, false)
+			edns0.AttachEDEWithExtraText(m, ede, reason)
 			writeNotifyReply(dnr, m)
 			return nil
 		}
@@ -304,8 +309,8 @@ func NotifyResponder(ctx context.Context, dnr *DnsNotifyRequest, zonech chan Zon
 	if zd.HasServiceImpactingError() {
 		lgHandler.Error("zone in error state, refusing NOTIFY", "type", dns.TypeToString[ntype], "qname", qname, "zone", targetZoneName, "errorMsg", zd.ErrorMsg)
 		m.SetRcode(dnr.Msg, dns.RcodeServerFailure)
-		edns0.AttachEDEToResponseWithText(m, edns0.EDENotifyZoneInErrorState,
-			fmt.Sprintf("zone %s in error state: %s", targetZoneName, zd.ErrorMsg), false)
+		edns0.AttachEDEWithExtraText(m, edns0.EDENotifyZoneInErrorState,
+			fmt.Sprintf("zone %s in error state: %s", targetZoneName, zd.ErrorMsg))
 		if ntype == dns.TypeCDS || ntype == dns.TypeCSYNC {
 			recordNotifyRefusal(ntype, targetZoneName, qname, dns.RcodeServerFailure, edns0.EDENotifyZoneInErrorState,
 				fmt.Sprintf("the parent zone is in error state: %s", zd.ErrorMsg))

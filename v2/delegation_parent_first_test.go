@@ -387,6 +387,9 @@ func TestParentFirstDnsUpdateRefusalCarriesTheParentsReason(t *testing.T) {
 	w := &chanResponseWriter{ch: make(chan *dns.Msg, 1)}
 	m := new(dns.Msg)
 	m.SetUpdate(pfChild)
+	// The OPT UpdateResponder mirrors into the response when the request has
+	// one (RFC 6891 section 7); the EDE goes into it.
+	m.SetEdns0(dns.DefaultMsgSize, false)
 
 	go zd.answerOwnDelegationUpdate(context.Background(), w, m, req, zd.KeyDB.UpdateQ, dns.RcodeSuccess)
 

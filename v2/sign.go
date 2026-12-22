@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -46,6 +47,77 @@ func sigLifetime(t time.Time, lifetime uint32) (uint32, uint32) {
 	return incep, expir
 }
 
+// The validity of a SIG(0) signature on a message: from sig0InceptionBackdate
+// before now to sig0ExpirationAhead after it. Inside the 5 minutes on each side
+// of now that draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Sending the
+// UPDATE" allows ("SHOULD NOT extend more than 5 minutes into the past or the
+// future", after RFC 2931 section 3.3), with room left over for the clocks of
+// sender and receiver to differ. No jitter: the receiver refuses a signature
+// whose inception is earlier than that of the last UPDATE it accepted with the
+// key (§"Replay"), and a random inception makes a later UPDATE look earlier.
+// sigLifetime, which zone RRSIGs use, is not for SIG(0).
+const (
+	sig0InceptionBackdate = 120 * time.Second
+	sig0ExpirationAhead   = 180 * time.Second
+)
+
+// sig0InceptionRef names one SIG(0) key as the signer uses it.
+type sig0InceptionRef struct {
+	signer string // canonical
+	keyid  uint16
+	alg    uint8
+}
+
+// sig0LastInceptions is the last inception SignMsg used for each key. In memory
+// only: after a restart the clock alone has to keep inceptions rising, and
+// now-sig0InceptionBackdate does unless the restart came within that much of
+// the last signature.
+var sig0LastInceptions = struct {
+	mu sync.Mutex
+	m  map[sig0InceptionRef]uint32
+}{m: map[sig0InceptionRef]uint32{}}
+
+// sig0SignatureTimes gives the inception and expiration of a SIG(0) signature
+// made now by the key (signer, keyid, alg), and remembers the inception.
+//
+// "Each new UPDATE SHOULD have a later signature inception time than the
+// previous one" (draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Sending the
+// UPDATE"): the inception is now-sig0InceptionBackdate, or the key's last
+// inception if that is later, so it never goes backwards. Two messages signed
+// in the same second share an inception, which the receiver accepts (it refuses
+// only an earlier one), and which keeps two messages that are signed together
+// and arrive in the other order from refusing each other.
+//
+// Never later than now, though, and never below the last inception: when the
+// clock has been stepped back past the last inception, no signature is made
+// and an error says why, until the clock has caught up. A signature below the
+// mark would be refused as a replay by a receiver that accepted the last one,
+// and an inception in the future is refused by every receiver. The mark is
+// kept as it is, so that signing resumes as soon as the clock reaches it.
+//
+// The times are 32-bit serial numbers (RFC 4034 section 3.1.5), compared by
+// their signed difference.
+func sig0SignatureTimes(signer string, keyid uint16, alg uint8, now time.Time) (inception, expiration uint32, err error) {
+	n := uint32(now.Unix())
+	inception = uint32(now.Add(-sig0InceptionBackdate).Unix())
+	expiration = uint32(now.Add(sig0ExpirationAhead).Unix())
+	ref := sig0InceptionRef{signer: core.CanonicalizeName(signer), keyid: keyid, alg: alg}
+
+	sig0LastInceptions.mu.Lock()
+	defer sig0LastInceptions.mu.Unlock()
+	if last, ok := sig0LastInceptions.m[ref]; ok && int32(last-inception) > 0 {
+		if int32(last-n) > 0 {
+			return 0, 0, fmt.Errorf("SIG(0) key %s/%d: the clock is %d s behind the inception of the last signature made with this key; not signing until it catches up",
+				signer, keyid, int32(last-n))
+		}
+		inception = last
+	}
+	sig0LastInceptions.m[ref] = inception
+	return inception, expiration, nil
+}
+
+// SignMsg signs m with SIG(0), one signature per key in sak, under the signer
+// name signer. The signature times come from sig0SignatureTimes, per key.
 func SignMsg(m dns.Msg, signer string, sak *Sig0ActiveKeys) (*dns.Msg, error) {
 
 	if sak == nil || len(sak.Keys) == 0 {
@@ -68,7 +140,13 @@ func SignMsg(m dns.Msg, signer string, sak *Sig0ActiveKeys) (*dns.Msg, error) {
 		}
 		sigrr.RRSIG.KeyTag = key.KeyRR.DNSKEY.KeyTag()
 		sigrr.RRSIG.Algorithm = key.KeyRR.DNSKEY.Algorithm
-		sigrr.RRSIG.Inception, sigrr.RRSIG.Expiration = sigLifetime(time.Now().UTC(), 60*5) // 5 minutes
+		inception, expiration, err := sig0SignatureTimes(signer, sigrr.RRSIG.KeyTag,
+			sigrr.RRSIG.Algorithm, time.Now().UTC())
+		if err != nil {
+			lgSigner.Error("SignMsg: no acceptable signature times", "signer", signer, "err", err)
+			return nil, err
+		}
+		sigrr.RRSIG.Inception, sigrr.RRSIG.Expiration = inception, expiration
 		sigrr.RRSIG.SignerName = signer
 
 		signedBuf, err := sigrr.Sign(key.CS, &m)

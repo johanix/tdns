@@ -157,7 +157,7 @@ func TestRevalidateThatStartsNothingKeepsTheFailure(t *testing.T) {
 	}
 	at := readFailedAt()
 
-	// The delegation policy lists no mechanisms: the trigger starts nothing.
+	// The trigger starts nothing (the policy changed under it, say).
 	resp, err := revalidateNow(t, kdb, keyid, func(string, uint16, string) <-chan struct{} { return nil }, time.Second)
 	if err != nil || !resp.Error || !strings.Contains(resp.ErrorMsg, "not started") {
 		t.Fatalf("nothing started: %v / %+v", err, resp)
@@ -263,5 +263,40 @@ func TestAPIRevalidateRefusesAKeyidOutOfRange(t *testing.T) {
 	}
 	if sk := lookupChildKey(t, kdb, keyid); !sk.ValidationFailed {
 		t.Errorf("the refused request cleared the failure of key %d: %+v", keyid, sk)
+	}
+}
+
+// Under a manual policy, or one with no mechanisms, revalidate says so before
+// it changes anything: no verification is asked for, and the recorded failure
+// stays as it was.
+func TestRevalidateNamesAPolicyThatVerifiesNothing(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	zd := cuParentZone(t)
+	zd.KeyDB = kdb
+	registerZones(t, zd)
+	keyid, _ := addVfChildKey(t, kdb, false)
+	recordFailure(t, kdb, keyid, "at-ns: no KEY at the signal name")
+	before := lookupChildKey(t, kdb, keyid)
+
+	for _, c := range []struct {
+		pol  DelegationPolicy
+		want string
+	}{
+		{DelegationPolicy{Name: "manual", Mechanisms: []string{"at-apex"}, Manual: true}, "is manual"},
+		{DelegationPolicy{Name: "none", Mechanisms: []string{}}, "no verification mechanisms"},
+	} {
+		pol := c.pol
+		zd.DelegationPolicy = &pol
+		started := false
+		resp, err := revalidateNow(t, kdb, keyid, func(string, uint16, string) <-chan struct{} { started = true; return nil }, time.Second)
+		if err == nil || !resp.Error || !strings.Contains(resp.ErrorMsg, c.want) {
+			t.Errorf("policy %s: %v / %+v, want an error saying %q", pol.Name, err, resp, c.want)
+		}
+		if started {
+			t.Errorf("policy %s: a verification was asked for", pol.Name)
+		}
+		if sk := lookupChildKey(t, kdb, keyid); !sk.ValidationFailed || sk.ValidationError != before.ValidationError {
+			t.Errorf("policy %s: the recorded failure changed: %+v (was %+v)", pol.Name, sk, before)
+		}
 	}
 }

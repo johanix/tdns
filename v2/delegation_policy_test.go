@@ -62,7 +62,7 @@ func TestBindDelegationPolicyOmittedGetsDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Name != "default" || !p.RequireDnssec || p.AllowUnvalidatedUpload {
+	if p.Name != "default" || !p.RequireDnssec {
 		t.Fatalf("omit did not bind default: %+v", p)
 	}
 }
@@ -71,10 +71,9 @@ func TestCompileDelegationPolicyRetryAndRequireDnssec(t *testing.T) {
 	f := false
 	p, err := compileDelegationPolicy("permissive", DelegationPolicyConf{
 		Bootstrap: DelegationBootstrapConf{
-			Mechanisms:             []string{"at-apex"},
-			RequireDnssec:          &f,
-			AllowUnvalidatedUpload: true,
-			Retry:                  DelegationRetryConf{MaxAttempts: 3, Interval: 30 * time.Second},
+			Mechanisms:    []string{"at-apex"},
+			RequireDnssec: &f,
+			Retry:         DelegationRetryConf{MaxAttempts: 3, Interval: 30 * time.Second},
 		},
 	})
 	if err != nil {

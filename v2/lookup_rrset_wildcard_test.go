@@ -73,10 +73,10 @@ func TestSig0KeyDiscoveryIgnoresWildcards(t *testing.T) {
 		return rr.(*dns.KEY).KeyTag()
 	}
 
-	if k, err := zd.FindSig0KeyViaDNS("other.keys.example.", keyTag("other.keys.example.", lookupWildKey)); err == nil && k != nil {
+	if k, err := findSig0KeyViaDNSForTest(zd, "other.keys.example.", keyTag("other.keys.example.", lookupWildKey)); err == nil && k != nil {
 		t.Errorf("found a key for other.keys.example. through *.keys.example.: %+v", k)
 	}
-	k, err := zd.FindSig0KeyViaDNS("host.keys.example.", keyTag("host.keys.example.", lookupHostKey))
+	k, err := findSig0KeyViaDNSForTest(zd, "host.keys.example.", keyTag("host.keys.example.", lookupHostKey))
 	if err != nil || k == nil {
 		t.Fatalf("no key for host.keys.example., which publishes its own: key %v, err %v", k, err)
 	}

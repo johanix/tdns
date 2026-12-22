@@ -368,119 +368,6 @@ func waitOrDone(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// rememberDiscoveredChildKey records a child SIG(0) key that was found in DNS
-// as known-but-untrusted, and starts the verification that can promote it.
-//
-// Without this a key the parent can find AND validate is refused forever.
-// TriggerChildKeyVerification had exactly one caller: the TRUSTSTORE-UPDATE arm
-// of the updater, after a key has been STORED. The DNS-discovery path in
-// ValidateUpdate stores nothing, so it produced no verification, so the key
-// stayed untrusted and every update from that child was refused with "known but
-// not trusted" -- permanently, with nothing in the log to say what was being
-// waited for. Neither delegation policy offered a way out: with unvalidated
-// uploads refused nothing is ever stored, and with them allowed a child that
-// already holds a key never runs the upload ceremony in the first place (#574).
-//
-// A row has to exist before the verifier can do anything: promotion is an
-// UPDATE of the TrustStore row, so a verification with no row promotes nothing.
-// Stored untrusted, which authorises nothing by itself -- the verification is
-// what decides, exactly as it does for an uploaded key.
-//
-// Reached at most once per key. ValidateUpdate consults the TrustStore first
-// and returns on a hit whether or not the row is trusted, so the second update
-// from this child takes that path instead and no second verification starts.
-//
-// Best effort: a child that cannot be recorded is refused as it was before,
-// which is what would have happened anyway.
-//
-// Returns the verifier's completion channel, or nil when this call did not
-// start one. Nil covers every way that can happen -- not a child, a policy that
-// will not verify, a row that was already there, a database failure -- so a
-// caller can tell "verification is under way because of me" from "nothing
-// happened", and a test can wait for that verifier rather than racing its own
-// cleanup against it.
-func (zd *ZoneData) rememberDiscoveredChildKey(ctx context.Context, key *Sig0Key) <-chan struct{} {
-	if zd == nil || zd.KeyDB == nil || key == nil {
-		return nil
-	}
-	// Only for names this zone actually delegates. Any signer at all can
-	// publish a KEY and send us a signed UPDATE; without this that is a way to
-	// have rows created for arbitrary names.
-	if !zd.IsChildDelegation(key.Name) {
-		lgSigner.Debug("not recording a discovered SIG(0) key: not a child delegation of this zone",
-			"zone", zd.ZoneName, "signer", key.Name, "keyid", key.Keyid)
-		return nil
-	}
-
-	// A policy with no mechanisms is an operator declining automatic
-	// bootstrap. Storing a row anyway leaves an untrusted entry that nothing
-	// will ever promote and no log line explaining why -- the same dead end
-	// #574 was, dressed as progress. The update is still refused; it is just
-	// refused without pretending a verification is under way.
-	if len(zd.boundDelegationPolicy().Mechanisms) == 0 {
-		lgSigner.Info("not recording a discovered SIG(0) key: this zone's delegation policy"+
-			" has no verification mechanisms, so nothing could promote it",
-			"zone", zd.ZoneName, "signer", key.Name, "keyid", key.Keyid)
-		return nil
-	}
-
-	keyRR := key.Key.String()
-	tx, err := zd.KeyDB.Begin("rememberDiscoveredChildKey")
-	if err != nil {
-		lgSigner.Error("cannot record a discovered child SIG(0) key", "zone", key.Name, "err", err)
-		return nil
-	}
-	resp, err := zd.KeyDB.Sig0TrustMgmt(tx, TruststorePost{
-		Command:    "sig0",
-		SubCommand: "add",
-		Zone:       zd.ZoneName,
-		Keyname:    key.Name,
-		Keyid:      int(key.Keyid),
-		// Validated is what the DNS lookup concluded; trusted is not ours to
-		// grant here.
-		Validated:       key.Validated,
-		DnssecValidated: key.Validated,
-		Trusted:         false,
-		Src:             "dns",
-		KeyRR:           keyRR,
-	})
-	if errors.Is(err, ErrSig0KeyTombstoned) {
-		// Not a storage fault: somebody signed an UPDATE with a key this child
-		// retired, and it is still published where we looked.
-		_ = tx.Rollback()
-		lgSigner.Warn("not recording a discovered SIG(0) key: its child retired it",
-			"parent", zd.ZoneName, "zone", key.Name, "keyid", key.Keyid, "err", err)
-		return nil
-	}
-	if err != nil || (resp != nil && resp.Error) {
-		_ = tx.Rollback()
-		msg := ""
-		if resp != nil {
-			msg = resp.ErrorMsg
-		}
-		lgSigner.Error("cannot record a discovered child SIG(0) key",
-			"zone", key.Name, "keyid", key.Keyid, "err", err, "resp", msg)
-		return nil
-	}
-	if err := tx.Commit(); err != nil {
-		lgSigner.Error("cannot commit a discovered child SIG(0) key",
-			"zone", key.Name, "keyid", key.Keyid, "err", err)
-		return nil
-	}
-	if resp != nil && resp.Existed {
-		// Already recorded, so a verification is already running or has
-		// already concluded. Starting another would re-verify a key that may
-		// by now be trusted.
-		lgSigner.Debug("discovered child SIG(0) key was already in the truststore",
-			"parent", zd.ZoneName, "zone", key.Name, "keyid", key.Keyid)
-		return nil
-	}
-
-	lgSigner.Info("recorded a child SIG(0) key found in DNS; verifying it",
-		"parent", zd.ZoneName, "zone", key.Name, "keyid", key.Keyid, "dnssec_validated", key.Validated)
-	return zd.KeyDB.TriggerChildKeyVerification(ctx, key.Name, zd.ZoneName, key.Keyid, keyRR)
-}
-
 // TriggerChildKeyVerification starts an async verification of a child KEY
 // that was just stored in the TrustStore: DNS lookup, a few spaced retries,
 // then trust. ctx is the engine's lifetime context. The verification can be
@@ -496,6 +383,16 @@ func (kdb *KeyDB) TriggerChildKeyVerification(ctx context.Context, childZone, pa
 	pol, parentZone := childKeyPolicy(childZone, parentZone)
 	if len(pol.Mechanisms) == 0 {
 		lgSigner.Info("TriggerChildKeyVerification: policy has empty mechanisms; not verifying",
+			"zone", childZone, "keyid", keyid, "policy", pol.Name)
+		return nil
+	}
+	// manual: true: only an operator trusts a child key (draft
+	// §"Bootstrapping the Child's Key", manual). The key stays known and
+	// untrusted, and no automatic verification runs that nobody acts on. The
+	// operator's "truststore sig0 trust" completes a bootstrap's DEL ANY KEY
+	// (Sig0TrustMgmt, "trust").
+	if pol.Manual {
+		lgSigner.Info("TriggerChildKeyVerification: policy requires manual bootstrap; not verifying",
 			"zone", childZone, "keyid", keyid, "policy", pol.Name)
 		return nil
 	}
@@ -617,6 +514,16 @@ func (kdb *KeyDB) runChildKeyVerification(ctx context.Context, childZone string,
 
 		accepted, dnssecValidated, reason := verify(ctx)
 		if accepted {
+			// The policy may have turned manual (a reload) while this
+			// verification ran. Under manual only an operator trusts a child
+			// key, so the key is not promoted: it stays known and untrusted,
+			// with no failure recorded, as any key under a manual policy,
+			// for the operator to trust.
+			if now, _ := childKeyPolicy(childZone, ""); now.Manual {
+				lgSigner.Info("child key verified, but the delegation policy is now manual; leaving it for the operator to trust",
+					"zone", childZone, "keyid", keyid, "policy", now.Name)
+				return false
+			}
 			// Update TrustStore: mark as validated + trusted.
 			tx, err := kdb.Begin("VerifyChildKey")
 			if err != nil {
