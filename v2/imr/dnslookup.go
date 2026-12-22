@@ -4841,13 +4841,14 @@ func (imr *Imr) chaseCNAME(ctx context.Context, owner, target string, qtype uint
 // verdict. It is the validator's fetcher (cache.Resolver), and how the rest of
 // the server looks a name up through the resolver. It asks the servers
 // ServersFor picks, and when there is nothing to ask it asks nothing. No data
-// is an error.
+// is an error. A DS question asked again (cache.Refetching) skips the cache.
 func (imr *Imr) Fetch(ctx context.Context, qname string, qtype uint16) (*core.RRset, error) {
 	servers, ok := imr.ServersFor(qname, qtype)
 	if !ok {
 		return nil, fmt.Errorf("fetch of %s %s: no servers", qname, dns.TypeToString[qtype])
 	}
-	rr, _, _, _, err := imr.IterativeDNSQuery(withOwnTraffic(ctx), qname, qtype, servers, false, edns0.PrivacyNone) // privacy is a client signal; a fetch is our own traffic
+	force := cache.Refetching(ctx, qname, qtype)
+	rr, _, _, _, err := imr.IterativeDNSQuery(withOwnTraffic(ctx), qname, qtype, servers, force, edns0.PrivacyNone) // privacy is a client signal; a fetch is our own traffic
 	if err != nil || rr == nil || len(rr.RRs) == 0 {
 		return nil, fmt.Errorf("fetch failed for %s %s: %v", qname, dns.TypeToString[qtype], err)
 	}

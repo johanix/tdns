@@ -328,29 +328,56 @@ var evidenceToString = map[cutEvidence]string{
 // caches it as the link it is, at <name, CNAME>, and nothing under <name, DS>
 // (#875); so with no DS entry, a cached link decides, before a question is
 // asked and after one.
+//
+// An entry cached Insecure that reads as bogus while the zone above name is
+// held Secure was cached before that zone's first DS, and says nothing now
+// (#1393). The question is asked again past the cache (Refetching): a DS entry
+// the fetch caches decides, else a link; with neither, the data is bogus.
+// Nothing is removed: a link may serve a chain. An entry not replaced is asked
+// for again by each lookup reading it until expiry.
 func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string) cutEvidence {
 	crr := rrcache.Get(name, dns.TypeDS)
-	if crr == nil {
-		if link := rrcache.cnameLinkAt(name); link != nil {
-			return rrcache.cnameCutEvidence(ctx, name, link)
-		}
+	ev, held := rrcache.cachedEvidence(ctx, name, crr), crr
+	if held == nil {
+		held = rrcache.cnameLinkAt(name)
 	}
-	if crr == nil && rrcache.canFetch(ctx) {
+	stale := held != nil && held.State == ValidationStateInsecure && ev == evidenceBogus && rrcache.parentSideSecure(name)
+	if (held == nil || stale) && rrcache.canFetch(ctx) {
 		// The fetch caches what it gets, answer or denial, with its verdict.
 		// What it got with TTL 0 is cached already expired, and is read as
 		// it is stored (fetchedEntry).
-		since := Now()
-		if _, err := rrcache.Resolver.Fetch(ctx, name, dns.TypeDS); err != nil && rrcache.Verbose {
+		since, fctx := Now(), ctx
+		if stale {
+			fctx = context.WithValue(ctx, refetchKey{}, name)
+		}
+		if _, err := rrcache.Resolver.Fetch(fctx, name, dns.TypeDS); err != nil && rrcache.Verbose {
 			rrcache.Logger.Printf("ValidateRRset: DS query for %q failed: %v", name, err)
 		}
-		crr = rrcache.fetchedEntry(name, dns.TypeDS, since)
-		if crr == nil {
-			if link := rrcache.cnameLinkAt(name); link != nil {
-				return rrcache.cnameCutEvidence(ctx, name, link)
-			}
+		got := rrcache.fetchedEntry(name, dns.TypeDS, since)
+		if crr != nil && got != nil && stillJudged(got, crr) {
+			got = nil // the stale entry, left in place: not read again
 		}
+		ev = rrcache.cachedEvidence(ctx, name, got)
 	}
+	return ev
+}
+
+// refetchKey holds the name whose DS question delegationEvidence asks again.
+type refetchKey struct{}
+
+// Refetching reports whether <qname, qtype> is the DS question asked again.
+func Refetching(ctx context.Context, qname string, qtype uint16) bool {
+	name, _ := ctx.Value(refetchKey{}).(string)
+	return qtype == dns.TypeDS && name != "" && core.EqualNames(name, qname)
+}
+
+// cachedEvidence is delegationEvidence for crr, the entry cached for the DS at
+// name, or for the CNAME link cached at name when crr is nil.
+func (rrcache *RRsetCacheT) cachedEvidence(ctx context.Context, name string, crr *CachedRRset) cutEvidence {
 	if crr == nil {
+		if link := rrcache.cnameLinkAt(name); link != nil {
+			return rrcache.cnameCutEvidence(name, link)
+		}
 		return evidenceNone
 	}
 	switch crr.Context {
@@ -365,7 +392,8 @@ func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string)
 	}
 	state := crr.State
 	if state != ValidationStateSecure && state != ValidationStateBogus {
-		state, _ = rrcache.ValidateRRset(ctx, crr.RRset)
+		// A copy: validating lowers TTLs (capTTLToSignature); these are served.
+		state, _ = rrcache.ValidateRRset(ctx, crr.RRset.Clone())
 	}
 	switch state {
 	case ValidationStateSecure:
@@ -413,18 +441,8 @@ func (rrcache *RRsetCacheT) cnameLinkAt(name string) *CachedRRset {
 //   - Bogus: bogus.
 //   - Insecure or Indeterminate: the rule a DS RRset with that verdict gets.
 //     Below a zone held Secure it is bogus; elsewhere it cannot be judged.
-//
-// An Insecure link signed by a zone now held Secure is validated again first,
-// as a denial is (denialEvidence, #1393). One with no signatures is not: its
-// verdict is its zone's (unsignedRRsetState), whose proof leads back here.
-func (rrcache *RRsetCacheT) cnameCutEvidence(ctx context.Context, name string, link *CachedRRset) cutEvidence {
-	state := link.State
-	if state == ValidationStateInsecure && rrcache.signerZoneSecure(link.RRset) {
-		if v, err := rrcache.ValidateServedRRset(ctx, link.RRset); err == nil {
-			state = v.State
-		}
-	}
-	switch state {
+func (rrcache *RRsetCacheT) cnameCutEvidence(name string, link *CachedRRset) cutEvidence {
+	switch link.State {
 	case ValidationStateSecure:
 		signed := link.RRset
 		if link.SynthesizedFrom != "" {
@@ -479,31 +497,15 @@ func signedOnlyFromAbove(set *core.RRset, name string) bool {
 // other Insecure denial -- unsigned, or from a zone held Insecure -- has no
 // records that validate Secure, and is bogus evidence as it always was. The
 // NSEC reading of an Insecure denial is not consulted.
-//
-// But an Insecure verdict is the state the zone that signed the denial was
-// held in when it was cached. Once that zone is held Secure -- it got its
-// first DS (recheckInsecureZone) -- the verdict says nothing, and the denial
-// is validated again, with no cached verdict, and read as that verdict says.
-// It was bogus evidence until it expired, and unsigned data in an insecure
-// child of the zone was SERVFAIL for one negative TTL (#1393).
 func (rrcache *RRsetCacheT) denialEvidence(ctx context.Context, name string, crr *CachedRRset) cutEvidence {
-	state := crr.State
-	if state == ValidationStateInsecure {
+	switch crr.State {
+	case ValidationStateSecure, ValidationStateIndeterminate:
+	case ValidationStateInsecure:
 		if ev := rrcache.nsec3CutProof(ctx, name, crr.NegAuthority); ev != evidenceNone {
 			return ev
 		}
-		for _, set := range crr.NegAuthority {
-			if set != nil && rrcache.signerZoneSecure(set) {
-				if v, err := rrcache.ValidateServedDenial(ctx, name, dns.TypeDS, crr.Rcode, crr.NegAuthority); err == nil {
-					state = v.State
-				}
-				break
-			}
-		}
-	}
-	switch state {
-	case ValidationStateSecure, ValidationStateIndeterminate:
-	case ValidationStateInsecure, ValidationStateBogus:
+		return evidenceBogus
+	case ValidationStateBogus:
 		return evidenceBogus
 	default:
 		return evidenceNone
@@ -512,7 +514,7 @@ func (rrcache *RRsetCacheT) denialEvidence(ctx context.Context, name string, crr
 		return ev
 	}
 	switch {
-	case state == ValidationStateSecure:
+	case crr.State == ValidationStateSecure:
 		return evidenceNoCut
 	case !rrcache.parentSideSecure(name):
 		return evidenceUnjudged

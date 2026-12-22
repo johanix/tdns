@@ -621,4 +621,47 @@ func TestADSThatValidatedInsecureBelowASecureZoneIsBogus(t *testing.T) {
 	}
 }
 
+// A zone held Secure has lost its DS since, and its parent is held Insecure:
+// the parent's denial of the zone's DS, cached Insecure, is as the parent is
+// held, not left from before its first DS (#1393), and is not asked for again.
+// Asked, it would be Insecure again, and asked for again at every lookup.
+func TestAnInsecureDSDenialBelowAZoneHeldInsecureIsNotAskedAgain(t *testing.T) {
+	const parent = "example."
+	rrcache := negCache(t)
+	rrcache.ZoneMap.Set(parent, &Zone{ZoneName: parent, State: ValidationStateInsecure})
+	rrcache.ZoneMap.Set(secZone, &Zone{ZoneName: secZone, State: ValidationStateSecure})
+	seedDSDenial(t, rrcache, secZone, unsigned(soaFor(t, parent)),
+		unsigned(rrFrom(t, secZone+" 300 IN NSEC zzz."+parent+" NS RRSIG NSEC")))
+	if c := rrcache.Get(secZone, dns.TypeDS); c == nil || c.State != ValidationStateInsecure {
+		t.Fatalf("the denial of the DS at %s is not cached insecure: %+v", secZone, c)
+	}
+	f := &fetchCounter{}
+	validateUnsigned(t, rrcache, secWWW+" 300 IN A 192.0.2.1", f.fetch)
+	if f.n != 0 {
+		t.Errorf("%d DS question(s) asked again at %s, below %s held insecure", f.n, secZone, parent)
+	}
+}
+
+// Refetching is the DS question delegationEvidence asks again, and no other
+// question asked with the same context while it is asked.
+func TestRefetchingIsTheDSQuestionAskedAgainOnly(t *testing.T) {
+	again := context.WithValue(context.Background(), refetchKey{}, secKid)
+	for _, c := range []struct {
+		name  string
+		ctx   context.Context
+		qname string
+		qtype uint16
+		want  bool
+	}{
+		{"the DS asked again", again, secKid, dns.TypeDS, true},
+		{"the DS at another name", again, secZone, dns.TypeDS, false},
+		{"another type at the name", again, secKid, dns.TypeDNSKEY, false},
+		{"no DS asked again", context.Background(), secKid, dns.TypeDS, false},
+	} {
+		if got := Refetching(c.ctx, c.qname, c.qtype); got != c.want {
+			t.Errorf("%s: Refetching(%s %s) = %v, want %v", c.name, c.qname, dns.TypeToString[c.qtype], got, c.want)
+		}
+	}
+}
+
 func ptr[T any](v T) *T { return &v }

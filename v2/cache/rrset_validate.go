@@ -418,6 +418,11 @@ func (rrcache *RRsetCacheT) validateRRsetReusing(ctx context.Context, rrset *cor
 		return rrcache.validateWithKeptProof(ctx, rrset)
 	}
 
+	// Under a DS question asked again, any RRset with no RRSIGs is validated
+	// afresh: the rule below needs a signer, and a reused Insecure was renewed.
+	if len(rrset.RRSIGs) == 0 && ctx != nil && ctx.Value(refetchKey{}) != nil {
+		reuse = false
+	}
 	// Insecure is the state the signer's zone was held in (signerZoneStops), and
 	// is not reused once that zone is Secure: it may have got its first DS since
 	// (recheckInsecureZone).

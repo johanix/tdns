@@ -30,9 +30,10 @@ func seedLink(rrcache *RRsetCacheT, link *core.RRset, state ValidationState, syn
 func TestACNAMEOnTheWayDownAnswersTheDSQuestion(t *testing.T) {
 	cname := func(t *testing.T) dns.RR { return rrFrom(t, secAlias+" 300 IN CNAME target.example.") }
 	cases := []struct {
-		name string
-		seed func(t *testing.T, rrcache *RRsetCacheT, k *zoneKey)
-		want ValidationState
+		name  string
+		seed  func(t *testing.T, rrcache *RRsetCacheT, k *zoneKey)
+		want  ValidationState
+		asked int // DS questions asked at alias
 	}{
 		{
 			// The parent signs a CNAME at alias: alias is no delegation, and
@@ -63,11 +64,15 @@ func TestACNAMEOnTheWayDownAnswersTheDSQuestion(t *testing.T) {
 		},
 		{
 			// An unsigned CNAME in a zone held Secure was stripped on the way.
+			// Held Insecure, it was cached while the zone was held Insecure
+			// (#1393): the DS question at alias is asked again, once, and with
+			// no answer the link is read as it stands.
 			name: "unsigned, held insecure",
 			seed: func(t *testing.T, rrcache *RRsetCacheT, _ *zoneKey) {
 				seedLink(rrcache, unsigned(cname(t)), ValidationStateInsecure, "")
 			},
-			want: ValidationStateBogus,
+			want:  ValidationStateBogus,
+			asked: 1,
 		},
 		{
 			// A link synthesized from a DNAME is unsigned; the DNAME's
@@ -93,8 +98,8 @@ func TestACNAMEOnTheWayDownAnswersTheDSQuestion(t *testing.T) {
 			if state := validateUnsigned(t, rrcache, aliasSubWWW+" 300 IN A 192.0.2.5", f.fetch); state != c.want {
 				t.Errorf("state %s, want %s", ValidationStateToString[state], ValidationStateToString[c.want])
 			}
-			if f.n != 0 {
-				t.Errorf("%d DS question(s) asked: the cached link answers the one at alias", f.n)
+			if f.n != c.asked {
+				t.Errorf("%d DS question(s) asked at alias, want %d", f.n, c.asked)
 			}
 			if c := rrcache.Get(secAlias, dns.TypeDS); c != nil {
 				t.Errorf("an entry appeared under <alias, DS>: %+v", c)
