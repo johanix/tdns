@@ -418,8 +418,11 @@ func (rrcache *RRsetCacheT) validateRRsetReusing(ctx context.Context, rrset *cor
 		return rrcache.validateWithKeptProof(ctx, rrset)
 	}
 
+	// Insecure is the state the signer's zone was held in (signerZoneStops), and
+	// is not reused once that zone is Secure: it may have got its first DS since
+	// (recheckInsecureZone).
 	if reuse {
-		if state, why, ok := rrcache.reusableVerdict(rrset); ok {
+		if state, why, ok := rrcache.reusableVerdict(rrset); ok && (state != ValidationStateInsecure || !rrcache.signerZoneSecure(rrset)) {
 			return state, why, nil
 		}
 	}
@@ -482,6 +485,18 @@ func (rrcache *RRsetCacheT) reusableVerdict(rrset *core.RRset) (ValidationState,
 		why = bogusReason{code: cached.EDECode, text: cached.EDEText, keys: cached.SignerKeysBogus}
 	}
 	return cached.State, why, true
+}
+
+// signerZoneSecure reports whether a zone that signed rrset is held Secure.
+func (rrcache *RRsetCacheT) signerZoneSecure(rrset *core.RRset) bool {
+	for _, rr := range rrset.RRSIGs {
+		if sig, ok := rr.(*dns.RRSIG); ok {
+			if zone, ok := rrcache.ZoneMap.Get(dns.Fqdn(sig.SignerName)); ok && zone.GetState() == ValidationStateSecure {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // HoldsRRset reports whether the cache entry c holds the RRs and RRSIGs of
@@ -1305,6 +1320,13 @@ func (rrcache *RRsetCacheT) validateDenial(ctx context.Context, qname string, qt
 	}
 	if sawInsecure {
 		state, why := rrcache.unsignedDenialState(ctx, zoneName, qnameCanon, qtype)
+		// The zone may have turned Secure while its records were validated: the
+		// signature over the NSEC has its DS asked for again
+		// (recheckInsecureZone) after the SOA was found Insecure. The records
+		// are then validated once more, with no cached verdict.
+		if state == ValidationStateBogus && reuse {
+			return rrcache.validateDenial(ctx, qname, qtype, rcode, negAuthority, false)
+		}
 		return DenialVerdict{State: state, Rcode: rcode, EDECode: why.code, EDEText: why.text}, nil
 	}
 	// The reading of the records that validated Secure (ProveDenial). Its
