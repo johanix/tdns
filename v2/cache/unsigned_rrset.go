@@ -328,29 +328,56 @@ var evidenceToString = map[cutEvidence]string{
 // caches it as the link it is, at <name, CNAME>, and nothing under <name, DS>
 // (#875); so with no DS entry, a cached link decides, before a question is
 // asked and after one.
+//
+// An entry cached Insecure that reads as bogus while the zone above name is
+// held Secure was cached before that zone's first DS, and says nothing now
+// (#1393). The question is asked again past the cache (Refetching): a DS entry
+// the fetch caches decides, else a link; with neither, the data is bogus.
+// Nothing is removed: a link may serve a chain. An entry not replaced is asked
+// for again by each lookup reading it until expiry.
 func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string) cutEvidence {
 	crr := rrcache.Get(name, dns.TypeDS)
+	ev, held := rrcache.cachedEvidence(ctx, name, crr), crr
+	if held == nil {
+		held = rrcache.cnameLinkAt(name)
+	}
+	stale := held != nil && held.State == ValidationStateInsecure && ev == evidenceBogus && rrcache.parentSideSecure(name)
+	if (held == nil || stale) && rrcache.canFetch(ctx) {
+		// The fetch caches what it gets, answer or denial, with its verdict.
+		// What it got with TTL 0 is cached already expired, and is read as
+		// it is stored (fetchedEntry).
+		since, fctx := Now(), ctx
+		if stale {
+			fctx = context.WithValue(ctx, refetchKey{}, name)
+		}
+		if _, err := rrcache.Resolver.Fetch(fctx, name, dns.TypeDS); err != nil && rrcache.Verbose {
+			rrcache.Logger.Printf("ValidateRRset: DS query for %q failed: %v", name, err)
+		}
+		got := rrcache.fetchedEntry(name, dns.TypeDS, since)
+		if crr != nil && got != nil && stillJudged(got, crr) {
+			got = nil // the stale entry, left in place: not read again
+		}
+		ev = rrcache.cachedEvidence(ctx, name, got)
+	}
+	return ev
+}
+
+// refetchKey holds the name whose DS question delegationEvidence asks again.
+type refetchKey struct{}
+
+// Refetching reports whether <qname, qtype> is the DS question asked again.
+func Refetching(ctx context.Context, qname string, qtype uint16) bool {
+	name, _ := ctx.Value(refetchKey{}).(string)
+	return qtype == dns.TypeDS && name != "" && core.EqualNames(name, qname)
+}
+
+// cachedEvidence is delegationEvidence for crr, the entry cached for the DS at
+// name, or for the CNAME link cached at name when crr is nil.
+func (rrcache *RRsetCacheT) cachedEvidence(ctx context.Context, name string, crr *CachedRRset) cutEvidence {
 	if crr == nil {
 		if link := rrcache.cnameLinkAt(name); link != nil {
 			return rrcache.cnameCutEvidence(name, link)
 		}
-	}
-	if crr == nil && rrcache.canFetch(ctx) {
-		// The fetch caches what it gets, answer or denial, with its verdict.
-		// What it got with TTL 0 is cached already expired, and is read as
-		// it is stored (fetchedEntry).
-		since := Now()
-		if _, err := rrcache.Resolver.Fetch(ctx, name, dns.TypeDS); err != nil && rrcache.Verbose {
-			rrcache.Logger.Printf("ValidateRRset: DS query for %q failed: %v", name, err)
-		}
-		crr = rrcache.fetchedEntry(name, dns.TypeDS, since)
-		if crr == nil {
-			if link := rrcache.cnameLinkAt(name); link != nil {
-				return rrcache.cnameCutEvidence(name, link)
-			}
-		}
-	}
-	if crr == nil {
 		return evidenceNone
 	}
 	switch crr.Context {
@@ -365,7 +392,8 @@ func (rrcache *RRsetCacheT) delegationEvidence(ctx context.Context, name string)
 	}
 	state := crr.State
 	if state != ValidationStateSecure && state != ValidationStateBogus {
-		state, _ = rrcache.ValidateRRset(ctx, crr.RRset)
+		// A copy: validating lowers TTLs (capTTLToSignature); these are served.
+		state, _ = rrcache.ValidateRRset(ctx, crr.RRset.Clone())
 	}
 	switch state {
 	case ValidationStateSecure:
