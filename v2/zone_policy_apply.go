@@ -395,7 +395,9 @@ func keepBindingOrQuarantineForBadIntent(zd *ZoneData, intentName, keepMsg, quar
 // no binding yet, proceed toward intent when resolvable, else quarantine.
 //
 // The whole resolve → classify → apply sequence runs under zd.policyApplyMu,
-// as the CLI paths do (policy-set, change-policy, policy-reset). Resolving
+// as policy-reset's decision → apply sequence does; policy-set and
+// change-policy take zd.policyApplyMu inside their apply step (change-policy
+// reads its gates under the per-zone rollover lock before that). Resolving
 // outside the lock let a concurrent CLI policy-set land between the pair
 // being read and the apply taking the lock: the sync then applied its stale
 // decision (config policy A) over the CLI's newer choice (override B), leaving
