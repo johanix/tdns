@@ -1,0 +1,90 @@
+/*
+ * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
+ */
+
+package tdns
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/johanix/tdns/v2/cache"
+	core "github.com/johanix/tdns/v2/core"
+)
+
+// The report carries the fails only when asked, says how many are kept, and
+// counts what they leave out of FAIL.
+func TestAuthTransportsFails(t *testing.T) {
+	imr := runningImr(t, ImrEngineConf{})
+	if got := imr.AuthFailDetails(); got != cache.DefaultAuthFailDetails {
+		t.Fatalf("%d fails kept by default, want %d", got, cache.DefaultAuthFailDetails)
+	}
+	as := imr.Cache.GetOrCreateAuthServer("ns1.example.net.")
+	as.IncrementFailedCounter(core.TransportDoT)
+	for _, zone := range []string{"a.example.", "b.example.", "b.example."} {
+		as.RecordFail(cache.FailKey{Zone: zone, Transport: core.TransportDo53, Addr: "192.0.2.1", Kind: cache.FailTimeout},
+			false, errors.New("i/o timeout"), 10)
+	}
+	filter := []string{"ns1.example.net."}
+
+	raw, err := json.Marshal(imr.AuthTransportsSnapshot(filter, "", false, false))
+	if err != nil || strings.Contains(string(raw), `"fail`+`s`) || strings.Contains(string(raw), "fail_details") {
+		t.Errorf("not asked for, the report is %s (%v)", raw, err)
+	}
+
+	rep := imr.AuthTransportsSnapshot(filter, "", false, true)
+	if rep.FailDetails == nil || *rep.FailDetails != 10 || len(rep.Rows) != 1 {
+		t.Fatalf("report %+v, want one row and 10 fails kept", rep)
+	}
+	row := rep.Rows[0]
+	if row.FailedTotal != 4 || len(row.Fails) != 2 || row.FailsNotItemised != 1 {
+		t.Fatalf("row %+v, want 4 failed, 2 fails, 1 not itemised", row)
+	}
+	if f := row.Fails[0]; f.Zone != "b.example." || f.Transport != "do53/udp" || f.Count != 2 || f.Error != "i/o timeout" {
+		t.Errorf("first fail %+v, want b.example. over do53/udp twice", f)
+	}
+
+	// A smaller number holds for the report at once, and 0 leaves only the count.
+	for n, notItemised := range map[int]uint64{1: 2, 0: 4} {
+		imr.SetAuthFailDetails(&n)
+		rep := imr.AuthTransportsSnapshot(filter, "", false, true)
+		if *rep.FailDetails != n || len(rep.Rows[0].Fails) != n || rep.Rows[0].FailsNotItemised != notItemised {
+			t.Errorf("with %d kept: %+v, want %d not itemised", n, rep.Rows[0], notItemised)
+		}
+	}
+}
+
+func TestAuthFailDetailsReloads(t *testing.T) {
+	boot := ImrEngineConf{}
+	imr := runningImr(t, boot)
+	conf := writeImrConfig(t, `imrengine:
+   tuning:
+      auth-fail-details: 0
+   forward:
+      - zone: .
+        upstreams:
+           - addr: 192.0.2.1
+`)
+	conf.Internal.ImrEngine = imr
+	conf.Imr = boot
+	res, err := conf.applyImrEngineReload()
+	if err != nil {
+		t.Fatalf("applyImrEngineReload: %v", err)
+	}
+	if len(res.RestartRequired) != 0 || imr.AuthFailDetails() != 0 {
+		t.Errorf("restart required %v, %d fails kept; want none and 0", res.RestartRequired, imr.AuthFailDetails())
+	}
+}
+
+func TestValidateAuthFailDetails(t *testing.T) {
+	for n, ok := range map[int]bool{-1: false, 0: true, 10: true, cache.MaxAuthFailDetails: true, cache.MaxAuthFailDetails + 1: false} {
+		if err := (ImrTuningConf{AuthFailDetails: &n}).ValidateAuthFailDetails(); (err == nil) != ok {
+			t.Errorf("auth-fail-details %d: error %v, want ok=%v", n, err, ok)
+		}
+	}
+	if err := (ImrTuningConf{}).ValidateAuthFailDetails(); err != nil {
+		t.Errorf("unset: %v", err)
+	}
+}

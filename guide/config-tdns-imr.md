@@ -436,6 +436,7 @@ imrengine:
       qmin-one-label:            4      # of those rounds, how many add a single label
       auth-server-slots:         512    # auth servers no cached zone lists, held before eviction
       detailed-transport-stats:  false  # auth-transports report adds each signal's path and SVCB records
+      auth-fail-details:         10     # distinct fails kept per auth server, the latest ones; 0: none
 ```
 
 The `backoff` group holds a server's address back after a failure, and a
@@ -537,6 +538,16 @@ show what the cache holds then. Off, the default, the report is as it was. A
 reload applies a change; no restart is needed. Either way, a server whose
 signal was read through an alias has `signal_alias`, the owner each alias led
 to, in the order followed.
+
+`auth-fail-details` is how many distinct fails the resolver keeps per auth
+server, the latest ones, for `stats auth-transports --fails`. Two failed
+attempts are the same fail when the zone asked for, the transport, the address
+and the kind of error (timeout, refused, unreachable, reset, tls, wrong-reply
+or other) are the same: that only counts it up, and keeps the time and the
+error text of the latest. When a server has this many, a new fail replaces the
+one seen longest ago. They are cleared with the counters (`--reset`), and
+dropped when the server is evicted. 0 keeps none; a negative value and one
+above 100 are refused. A reload applies a change; no restart is needed.
 
 ## Test-harness switches
 

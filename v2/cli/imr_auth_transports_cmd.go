@@ -27,6 +27,7 @@ var (
 	authTransportsJSON    bool
 	authTransportsPct     bool
 	authTransportsPrivacy bool
+	authTransportsFails   bool
 )
 
 // imrStatsAuthTransportsCmd shows, per auth server, which transports a running
@@ -115,6 +116,17 @@ that server and every server below it. With none, all servers are shown.
 and the evicted row, whatever [zone] and -s selected, including those
 transport-stats shows -- so the next run covers a new period.
 
+--fails lists, after the table, what the failed attempts were: per server the
+latest distinct fails, the latest first, each with the zone asked for, the
+transport, the address, the kind of error (timeout, refused, unreachable,
+reset, tls, wrong-reply or other), how many there were (COUNT), when the
+latest was, and its error. PROBES is how many of COUNT were the resolver's own
+probes: when every server of a zone is held back after failures, it still
+sends a query to one of them now and then. The resolver keeps
+imrengine.tuning.auth-fail-details of them per server (default 10, 0 for
+none), and the fails in none of them are counted on a line of their own. The
+HTTP/3 attempts that HTTP/2 was tried after are not in FAIL, nor here.
+
 --sort orders the rows (the TOTAL row is always last):
   label   by the server's DNS labels from the right, TLD first, so that all
           *.root-servers.net. rows are together, and so are all
@@ -152,9 +164,9 @@ func runAuthTransports(ctx context.Context, role, zone string) {
 			fmt.Printf("Error: %v\n", err)
 			return
 		}
-		rep = imr.AuthTransportsSnapshot(filter, zone, authTransportsReset)
+		rep = imr.AuthTransportsSnapshot(filter, zone, authTransportsReset, authTransportsFails)
 	} else {
-		data := map[string]interface{}{"reset": authTransportsReset}
+		data := map[string]interface{}{"reset": authTransportsReset, "fails": authTransportsFails}
 		if len(authTransportsServers) > 0 {
 			data["servers"] = authTransportsServers
 		}
@@ -184,6 +196,9 @@ func runAuthTransports(ctx context.Context, role, zone string) {
 		return
 	}
 	fmt.Print(formatAuthTransports(rep, authTransportsSort, authTransportsPct, authTransportsPrivacy))
+	if authTransportsFails {
+		fmt.Print(formatAuthFails(rep, authTransportsSort))
+	}
 }
 
 // authTransportsSortModes are the values of --sort, the default first.
@@ -391,6 +406,44 @@ func formatAuthTransports(rep tdns.ImrAuthTransportsReport, sortBy string, pct, 
 		b.WriteString("\nThe counters were reset after this snapshot: a new period starts now.\n")
 	}
 	return b.String()
+}
+
+// formatAuthFails renders what the failed attempts were, server by server in
+// the order of the table above it.
+func formatAuthFails(rep tdns.ImrAuthTransportsReport, sortBy string) string {
+	if rep.FailDetails == nil {
+		return "\nThe resolver reports no fail details (it predates --fails).\n"
+	}
+	if *rep.FailDetails == 0 {
+		return "\nThe resolver keeps no fail details (imrengine.tuning.auth-fail-details is 0).\n"
+	}
+	rows := append([]tdns.ImrAuthTransportsRow(nil), rep.Rows...)
+	sortAuthTransportRows(rows, sortBy)
+	var b strings.Builder
+	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "AUTH SERVER\tZONE\tTRANSPORT\tADDRESS\tKIND\tCOUNT\tPROBES\tLATEST\tERROR")
+	any := false
+	for _, r := range rows {
+		label := authServerLabel(r)
+		for _, f := range r.Fails {
+			zone := f.Zone
+			if zone == "" {
+				zone = "?"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\n", label, zone, f.Transport, f.Addr, f.Kind,
+				f.Count, f.Probes, f.Last.Format("2006-01-02 15:04:05"), f.Error)
+			label, any = "", true
+		}
+		if r.FailsNotItemised > 0 {
+			fmt.Fprintf(tw, "%s\t(not itemised)\t\t\t\t%d\t\t\t\n", label, r.FailsNotItemised)
+			any = true
+		}
+	}
+	if !any {
+		return "\nNo failed attempts.\n"
+	}
+	tw.Flush()
+	return "\n" + trimLineEnds(b.String())
 }
 
 // authServerLabel is the server's name, marked when the row is a stub zone's
@@ -671,6 +724,7 @@ func init() {
 	imrStatsAuthTransportsCmd.Flags().StringVar(&authTransportsSort, "sort", "label", "Sort the rows by label (DNS labels from the TLD down), oots (servers with an OOTS signal first), name, total or last")
 	imrStatsAuthTransportsCmd.Flags().BoolVar(&authTransportsJSON, "json", false, "Print the report as JSON")
 	imrStatsAuthTransportsCmd.Flags().BoolVar(&authTransportsPct, "pct", false, "Show each transport's share of the row's answers instead of counts, and what selection would give (EXPECTED)")
+	imrStatsAuthTransportsCmd.Flags().BoolVar(&authTransportsFails, "fails", false, "List what the failed attempts were: zone, transport, address and error")
 	imrStatsAuthTransportsCmd.Flags().BoolVar(&authTransportsPrivacy, "privacy", false, "One row per class of query: a client's PRIVACY level (none, opp., strict) or internal")
 	ImrStatsCmd.AddCommand(imrStatsAuthTransportsCmd)
 }

@@ -79,6 +79,12 @@ type ImrAuthTransportsRow struct {
 	Failed      map[string]uint64           `json:"failed,omitempty"` // attempts that errored, by actual wire transport
 	FailedTotal uint64                      `json:"failed_total"`
 	Truncated   uint64                      `json:"truncated"` // Do53/UDP answers TC=1, retried over TCP
+	// Fails are the server's latest distinct fails, the latest first
+	// (imrengine.tuning.auth-fail-details), and FailsNotItemised is how many
+	// of FailedTotal are in none of them: older ones, or from when no
+	// details were kept. Present only when the details were asked for.
+	Fails            []ImrAuthFail `json:"fails,omitempty"`
+	FailsNotItemised uint64        `json:"fails_not_itemised,omitempty"`
 	// H3Used counts the DoH answers carried over HTTP/3 (in Counts as doh
 	// too), H3ByPrivacy splits it as ByPrivacy splits Counts, and H3Failed
 	// counts the DoH attempts over HTTP/3 that failed, whether HTTP/2 then
@@ -92,6 +98,19 @@ type ImrAuthTransportsRow struct {
 	SignalPath           []ImrSignalHop    `json:"signal_path,omitempty"`
 	SignalRecords        []ImrSignalRecord `json:"signal_records,omitempty"`
 	SignalRecordsMissing bool              `json:"signal_records_missing,omitempty"`
+}
+
+// ImrAuthFail is one distinct fail of a server: attempts for one zone over one
+// transport to one address that failed in one way.
+type ImrAuthFail struct {
+	Zone      string    `json:"zone"`      // "" when not known
+	Transport string    `json:"transport"` // the actual wire transport, keyed as Counts
+	Addr      string    `json:"addr"`      // with the port unless it is the transport's own
+	Kind      string    `json:"kind"`      // "timeout", "refused", "unreachable", "reset", "tls", "wrong-reply", "other"
+	Count     uint64    `json:"count"`
+	Probes    uint64    `json:"probes"` // of Count, probes the resolver sent to an endpoint in backoff
+	Last      time.Time `json:"last"`
+	Error     string    `json:"error"` // the latest one's, cut short when long
 }
 
 // ImrSignalHop is one RRset on the path a server's transport signal was read
@@ -138,6 +157,10 @@ type ImrAuthTransportsReport struct {
 	// Details says the rows carry their signals' paths and records
 	// (imrengine.tuning.detailed-transport-stats). Absent when off.
 	Details bool `json:"details,omitempty"`
+	// FailDetails is imrengine.tuning.auth-fail-details, how many distinct
+	// fails are kept per server (0: none), when the fails were asked for.
+	// Absent when they were not, and from a resolver that predates them.
+	FailDetails *int `json:"fail_details,omitempty"`
 }
 
 // ParseServerFilter reads server names for ImrAuthTransportsSnapshot. A name
@@ -173,9 +196,27 @@ func ImrAuthTransportsSnapshot(rc *cache.RRsetCacheT, filter []string, zone stri
 // (RedirectTargetServers), marked Target. A target serves no zone, so a
 // selection by zone leaves the targets out; with reset their counters are
 // cleared too. With imrengine.tuning.detailed-transport-stats the rows carry
-// their signals' paths and records (authTransportsDetails).
-func (imr *Imr) AuthTransportsSnapshot(filter []string, zone string, reset bool) ImrAuthTransportsReport {
-	return authTransportsSnapshot(imr.Cache, imr.RedirectTargetServers(), filter, zone, reset, imr.DetailedTransportStats())
+// their signals' paths and records (authTransportsDetails). With fails they
+// carry what the failed attempts were.
+func (imr *Imr) AuthTransportsSnapshot(filter []string, zone string, reset, fails bool) ImrAuthTransportsReport {
+	rep := authTransportsSnapshot(imr.Cache, imr.RedirectTargetServers(), filter, zone, reset, imr.DetailedTransportStats())
+	if !fails {
+		for i := range rep.Rows {
+			rep.Rows[i].Fails, rep.Rows[i].FailsNotItemised = nil, 0
+		}
+		return rep
+	}
+	limit := imr.AuthFailDetails()
+	rep.FailDetails = &limit
+	for i := range rep.Rows {
+		row := &rep.Rows[i]
+		row.Fails = row.Fails[:min(limit, len(row.Fails))]
+		row.FailsNotItemised = row.FailedTotal
+		for _, f := range row.Fails {
+			row.FailsNotItemised -= f.Count
+		}
+	}
+	return rep
 }
 
 func authTransportsSnapshot(rc *cache.RRsetCacheT, targets []*cache.AuthServer, filter []string, zone string, reset, details bool) ImrAuthTransportsReport {
@@ -352,6 +393,10 @@ func authTransportsRow(s cache.AuthServerStats) ImrAuthTransportsRow {
 			row.Failed[authTransportColumn(t)] += c
 			row.FailedTotal += c
 		}
+	}
+	for _, f := range s.Fails {
+		row.Fails = append(row.Fails, ImrAuthFail{Zone: f.Zone, Transport: authTransportColumn(f.Transport), Addr: f.Addr,
+			Kind: f.Kind, Count: f.Count, Probes: f.Probes, Last: f.Last, Error: f.Error})
 	}
 	return row
 }

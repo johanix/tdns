@@ -1,0 +1,166 @@
+/*
+ * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
+ */
+
+package cache
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+
+	core "github.com/johanix/tdns/v2/core"
+)
+
+// What a server's failed attempts were (imrengine.tuning.auth-fail-details):
+// next to the count per transport (FailedCounters), each server keeps its
+// latest distinct fails, the latest first. A fail seen before counts up and
+// moves to the front; a new one, when the list is full, drops the last.
+// Design: docs/2026-12-25-imr-auth-fail-details.md.
+
+const (
+	// DefaultAuthFailDetails is imrengine.tuning.auth-fail-details when
+	// unset, and MaxAuthFailDetails the most it may be: the list is searched
+	// from the front on each fail.
+	DefaultAuthFailDetails = 10
+	MaxAuthFailDetails     = 100
+
+	maxFailErrorLen = 200
+)
+
+// The kinds of fail (FailKind). FailWrongReply is a reply that does not
+// answer the query, which only the caller can tell.
+const (
+	FailTimeout     = "timeout"
+	FailRefused     = "refused"
+	FailUnreachable = "unreachable"
+	FailReset       = "reset"
+	FailTLS         = "tls"
+	FailWrongReply  = "wrong-reply"
+	FailOther       = "other"
+)
+
+// FailKey is what makes two fails at a server the same one. The error's text
+// is not in it: it may name the local port, which differs each time.
+type FailKey struct {
+	Zone      string         // the zone the server was asked for; "" when not known
+	Transport core.Transport // the actual wire transport, as in FailedCounters
+	Addr      string         // the address dialed, with its port
+	Kind      string
+}
+
+// FailDetail is one distinct fail of a server.
+type FailDetail struct {
+	FailKey
+	Count  uint64
+	Probes uint64    // of Count, the probes of an endpoint in backoff (backoff_probe.go)
+	Last   time.Time // the latest one
+	Error  string    // the latest one's error, cut to maxFailErrorLen
+}
+
+// FailKind sorts an exchange's error into a kind. Some transports' errors
+// keep only the text of what they wrap, so the text is looked at too.
+func FailKind(err error) string {
+	if err == nil {
+		return FailOther
+	}
+	text := strings.ToLower(err.Error())
+	has := func(subs ...string) bool {
+		for _, s := range subs {
+			if strings.Contains(text, s) {
+				return true
+			}
+		}
+		return false
+	}
+	var ne net.Error
+	var record tls.RecordHeaderError
+	var alert tls.AlertError
+	var verify *tls.CertificateVerificationError
+	var unknownCA x509.UnknownAuthorityError
+	var host x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	switch {
+	case errors.As(err, &ne) && ne.Timeout(), has("timeout", "deadline exceeded"):
+		return FailTimeout
+	case errors.Is(err, syscall.ECONNREFUSED), has("connection refused"):
+		return FailRefused
+	case isRoutingError(err):
+		return FailUnreachable
+	case errors.As(err, &record), errors.As(err, &alert), errors.As(err, &verify),
+		errors.As(err, &unknownCA), errors.As(err, &host), errors.As(err, &invalid),
+		has("tls: ", "x509: ", "crypto_error"):
+		return FailTLS
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),
+		errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE),
+		has("connection reset", "broken pipe", "eof"):
+		return FailReset
+	}
+	return FailOther
+}
+
+// failErrorText is err's text as a FailDetail keeps it. A server can put text
+// of its own in an error (a QUIC close reason, an HTTP status), so what does
+// not print is replaced.
+func failErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	if len(s) > maxFailErrorLen {
+		s = s[:maxFailErrorLen] + "..."
+	}
+	return strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
+// RecordFail counts a failed attempt, as IncrementFailedCounter does, and
+// keeps what it was among the server's limit latest distinct fails, in the
+// same step, so that the two agree. probe says it was a probe of an endpoint
+// in backoff. With limit 0 only the count is kept. An evicted instance's
+// fails are counted in the evicted total, without details. Thread-safe.
+func (as *AuthServer) RecordFail(key FailKey, probe bool, err error, limit int) {
+	if as == nil {
+		return
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if as.foldedInto != nil {
+		as.foldedInto.IncrementFailedCounter(key.Transport)
+		return
+	}
+	as.countFailedLocked(key.Transport)
+	if limit <= 0 {
+		as.fails = nil
+		return
+	}
+	key.Zone = core.CanonicalizeName(key.Zone)
+	d := FailDetail{FailKey: key}
+	for i := range as.fails {
+		if as.fails[i].FailKey == key {
+			d = as.fails[i]
+			as.fails = append(as.fails[:i], as.fails[i+1:]...)
+			break
+		}
+	}
+	d.Count++
+	if probe {
+		d.Probes++
+	}
+	d.Last = time.Now()
+	d.Error = failErrorText(err)
+	if len(as.fails) >= limit {
+		as.fails = as.fails[:limit-1]
+	}
+	as.fails = append([]FailDetail{d}, as.fails...)
+}
