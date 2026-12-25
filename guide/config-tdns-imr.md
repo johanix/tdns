@@ -544,7 +544,9 @@ server, the latest ones, for `stats auth-transports --fails`. Two failed
 attempts are the same fail when the zone asked for, the transport, the address
 and the kind of error (timeout, refused, unreachable, reset, tls, wrong-reply
 or other) are the same: that only counts it up, and keeps the time and the
-error text of the latest. When a server has this many, a new fail replaces the
+error text of the latest, with its query: the name and type asked, and the
+client's question and address behind it. Those are never logged, but whoever
+may read the API sees them. When a server has this many, a new fail replaces the
 one seen longest ago. They are cleared with the counters (`--reset`), and
 dropped when the server is evicted. 0 keeps none; a negative value and one
 above 100 are refused. A reload applies a change; no restart is needed.

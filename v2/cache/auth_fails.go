@@ -55,6 +55,23 @@ type FailKey struct {
 	Kind      string
 }
 
+// Question is a name and a type asked for.
+type Question struct {
+	Name string // "" when there is none
+	Type uint16
+}
+
+// FailQuery is the query of a failed attempt: what the server was asked, and
+// the DNS client's question that led to it.
+type FailQuery struct {
+	Sent Question
+	// ClientQ is what the client asked, which a CNAME, or a lookup the
+	// resolver makes to answer it, can make another question than Sent. It is
+	// empty when no client's query is behind the attempt.
+	ClientQ Question
+	Client  string // the client's address
+}
+
 // FailDetail is one distinct fail of a server.
 type FailDetail struct {
 	FailKey
@@ -62,6 +79,7 @@ type FailDetail struct {
 	Probes uint64    // of Count, the probes of an endpoint in backoff (backoff_probe.go)
 	Last   time.Time // the latest one
 	Error  string    // the latest one's error, cut to maxFailErrorLen
+	Query  FailQuery // the latest one's; not in the key, or each name would be a fail of its own
 }
 
 // FailKind sorts an exchange's error into a kind. Some transports' errors
@@ -127,9 +145,9 @@ func failErrorText(err error) string {
 // RecordFail counts a failed attempt, as IncrementFailedCounter does, and
 // keeps what it was among the server's limit latest distinct fails, in the
 // same step, so that the two agree. probe says it was a probe of an endpoint
-// in backoff. With limit 0 only the count is kept. An evicted instance's
+// in backoff, and q what was asked. With limit 0 only the count is kept. An evicted instance's
 // fails are counted in the evicted total, without details. Thread-safe.
-func (as *AuthServer) RecordFail(key FailKey, probe bool, err error, limit int) {
+func (as *AuthServer) RecordFail(key FailKey, q FailQuery, probe bool, err error, limit int) {
 	if as == nil {
 		return
 	}
@@ -159,6 +177,7 @@ func (as *AuthServer) RecordFail(key FailKey, probe bool, err error, limit int) 
 	}
 	d.Last = time.Now()
 	d.Error = failErrorText(err)
+	d.Query = q
 	if len(as.fails) >= limit {
 		as.fails = as.fails[:limit-1]
 	}

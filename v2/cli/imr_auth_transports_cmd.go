@@ -120,7 +120,9 @@ transport-stats shows -- so the next run covers a new period.
 latest distinct fails, the latest first, each with the zone asked for, the
 transport, the address, the kind of error (timeout, refused, unreachable,
 reset, tls, wrong-reply or other), how many there were (COUNT), when the
-latest was, and its error. PROBES is how many of COUNT were the resolver's own
+latest was, what it asked (QUERY), the DNS client's question that led to it
+and that client's address (FOR, "internal" when no client's query did), and
+its error. PROBES is how many of COUNT were the resolver's own
 probes: when every server of a zone is held back after failures, it still
 sends a query to one of them now and then. The resolver keeps
 imrengine.tuning.auth-fail-details of them per server (default 10, 0 for
@@ -421,7 +423,7 @@ func formatAuthFails(rep tdns.ImrAuthTransportsReport, sortBy string) string {
 	sortAuthTransportRows(rows, sortBy)
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "AUTH SERVER\tZONE\tTRANSPORT\tADDRESS\tKIND\tCOUNT\tPROBES\tLATEST\tERROR")
+	fmt.Fprintln(tw, "AUTH SERVER\tZONE\tTRANSPORT\tADDRESS\tKIND\tCOUNT\tPROBES\tLATEST\tQUERY\tFOR\tERROR")
 	any := false
 	for _, r := range rows {
 		label := authServerLabel(r)
@@ -430,12 +432,12 @@ func formatAuthFails(rep tdns.ImrAuthTransportsReport, sortBy string) string {
 			if zone == "" {
 				zone = "?"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\n", label, zone, f.Transport, f.Addr, f.Kind,
-				f.Count, f.Probes, f.Last.Format("2006-01-02 15:04:05"), f.Error)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s %s\t%s\t%s\n", label, zone, f.Transport, f.Addr, f.Kind,
+				f.Count, f.Probes, f.Last.Format("2006-01-02 15:04:05"), f.Qname, f.Qtype, authFailFor(f), f.Error)
 			label, any = "", true
 		}
 		if r.FailsNotItemised > 0 {
-			fmt.Fprintf(tw, "%s\t(not itemised)\t\t\t\t%d\t\t\t\n", label, r.FailsNotItemised)
+			fmt.Fprintf(tw, "%s\t(not itemised)\t\t\t\t%d\t\t\t\t\t\n", label, r.FailsNotItemised)
 			any = true
 		}
 	}
@@ -444,6 +446,18 @@ func formatAuthFails(rep tdns.ImrAuthTransportsReport, sortBy string) string {
 	}
 	tw.Flush()
 	return "\n" + trimLineEnds(b.String())
+}
+
+// authFailFor says whose question the latest attempt of a fail was for.
+func authFailFor(f tdns.ImrAuthFail) string {
+	if f.ClientQname == "" {
+		return "internal"
+	}
+	client := f.Client
+	if client == "" {
+		client = "?"
+	}
+	return fmt.Sprintf("%s %s from %s", f.ClientQname, f.ClientQtype, client)
 }
 
 // authServerLabel is the server's name, marked when the row is a stub zone's

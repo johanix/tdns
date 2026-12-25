@@ -111,6 +111,15 @@ type ImrAuthFail struct {
 	Probes    uint64    `json:"probes"` // of Count, probes the resolver sent to an endpoint in backoff
 	Last      time.Time `json:"last"`
 	Error     string    `json:"error"` // the latest one's, cut short when long
+	// The latest one's query: what the server was asked, and the DNS client's
+	// question that led to it. The client's fields are absent when no
+	// client's query was behind it. Client is an address, or "imr query" for
+	// a question asked over this API.
+	Qname       string `json:"qname,omitempty"`
+	Qtype       string `json:"qtype,omitempty"`
+	Client      string `json:"client,omitempty"`
+	ClientQname string `json:"client_qname,omitempty"`
+	ClientQtype string `json:"client_qtype,omitempty"`
 }
 
 // ImrSignalHop is one RRset on the path a server's transport signal was read
@@ -395,8 +404,15 @@ func authTransportsRow(s cache.AuthServerStats) ImrAuthTransportsRow {
 		}
 	}
 	for _, f := range s.Fails {
-		row.Fails = append(row.Fails, ImrAuthFail{Zone: f.Zone, Transport: authTransportColumn(f.Transport), Addr: f.Addr,
-			Kind: f.Kind, Count: f.Count, Probes: f.Probes, Last: f.Last, Error: f.Error})
+		fail := ImrAuthFail{Zone: f.Zone, Transport: authTransportColumn(f.Transport), Addr: f.Addr,
+			Kind: f.Kind, Count: f.Count, Probes: f.Probes, Last: f.Last, Error: f.Error, Client: f.Query.Client}
+		if q := f.Query.Sent; q.Name != "" {
+			fail.Qname, fail.Qtype = q.Name, dns.Type(q.Type).String()
+		}
+		if q := f.Query.ClientQ; q.Name != "" {
+			fail.ClientQname, fail.ClientQtype = q.Name, dns.Type(q.Type).String()
+		}
+		row.Fails = append(row.Fails, fail)
 	}
 	return row
 }

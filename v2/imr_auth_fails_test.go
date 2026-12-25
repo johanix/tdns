@@ -12,6 +12,7 @@ import (
 
 	"github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
 )
 
 // The report carries the fails only when asked, says how many are kept, and
@@ -25,6 +26,8 @@ func TestAuthTransportsFails(t *testing.T) {
 	as.IncrementFailedCounter(core.TransportDoT)
 	for _, zone := range []string{"a.example.", "b.example.", "b.example."} {
 		as.RecordFail(cache.FailKey{Zone: zone, Transport: core.TransportDo53, Addr: "192.0.2.1", Kind: cache.FailTimeout},
+			cache.FailQuery{Sent: cache.Question{Name: "www." + zone, Type: dns.TypeA},
+				ClientQ: cache.Question{Name: "alias.example.", Type: dns.TypeHTTPS}, Client: "192.0.2.99"},
 			false, errors.New("i/o timeout"), 10)
 	}
 	filter := []string{"ns1.example.net."}
@@ -44,6 +47,11 @@ func TestAuthTransportsFails(t *testing.T) {
 	}
 	if f := row.Fails[0]; f.Zone != "b.example." || f.Transport != "do53/udp" || f.Count != 2 || f.Error != "i/o timeout" {
 		t.Errorf("first fail %+v, want b.example. over do53/udp twice", f)
+	}
+
+	if f := row.Fails[0]; f.Qname != "www.b.example." || f.Qtype != "A" ||
+		f.ClientQname != "alias.example." || f.ClientQtype != "HTTPS" || f.Client != "192.0.2.99" {
+		t.Errorf("first fail %+v, want its query and the client's", f)
 	}
 
 	// A smaller number holds for the report at once, and 0 leaves only the count.

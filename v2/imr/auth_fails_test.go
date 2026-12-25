@@ -39,6 +39,32 @@ func TestAFailIsKeptWithItsZoneAndAsAProbe(t *testing.T) {
 	}
 }
 
+// A fail is kept with the latest attempt's query and the client's question
+// behind it, also in a lookup of the resolver's own inside the client's query;
+// without a client there is none.
+func TestAFailIsKeptWithTheClientsQuestion(t *testing.T) {
+	probeBackoffPolicy(t)
+	const nsname = "ns.probe.test."
+	port := startRefDouble(t, net.IPv4(127, 0, 0, 1), 0, func(dns.ResponseWriter, *dns.Msg) {})
+	imr, servers := probeImr(t, port, nsname)
+	imr.SetAuthFailDetails(nil)
+	client := WithClientQuestion(context.Background(), "alias.test.", dns.TypeHTTPS, "192.0.2.99")
+	for i, tc := range []struct {
+		ctx  context.Context
+		want cache.FailQuery
+	}{
+		{withOwnTraffic(client), cache.FailQuery{ClientQ: cache.Question{Name: "alias.test.", Type: dns.TypeHTTPS}, Client: "192.0.2.99"}},
+		{context.Background(), cache.FailQuery{}},
+	} {
+		tc.want.Sent = cache.Question{Name: probeQname, Type: dns.TypeA}
+		_, _, _, _, _ = imr.IterativeDNSQuery(tc.ctx, probeQname, dns.TypeA, nil, false, edns0.PrivacyNone)
+		ts := servers[cache.ServerKey(nsname)].SnapshotTransportStats()
+		if len(ts.Fails) != 1 || ts.Fails[0].Count != uint64(i+1) || ts.Fails[0].Query != tc.want {
+			t.Errorf("attempt %d: fails %+v, want one, with query %+v", i+1, ts.Fails, tc.want)
+		}
+	}
+}
+
 // A reply to another question is a fail of its own kind.
 func TestAWrongReplyIsKeptAsOne(t *testing.T) {
 	probeBackoffPolicy(t)

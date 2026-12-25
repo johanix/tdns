@@ -43,8 +43,28 @@ sends a query to one of them, at most one per client timeout
 a dead zone that clients keep asking for collects them by the thousand.
 The separate count tells them from ordinary queries.
 
-The name and type asked for are not kept. They would tell what a client
-looked up, and nearly every fail would be a new one.
+**The query.** Each fail also keeps the latest attempt's query, overwritten
+as the time is: the name and type the server was asked, the DNS client's
+question that led to it, and the client's address. The two questions differ
+when a CNAME was followed, or when the attempt was a lookup the resolver made
+to answer the client. The server's fail alone does not lead back to the name
+that was asked for: with two servers timing out, the log had the CNAME's
+target, and the alias the client asked for was nowhere.
+
+The query is not part of what makes two fails the same one. If it were, a
+client asking for many names would push everything else out of the list.
+
+A lookup without a client behind it has no client question ("internal"). So
+have lookups that start from a context of their own, such as a transport
+signal's, also when a client's query set them off. A question asked over the
+API is shown as from "imr query".
+
+The client's question and address tie a client to a name it looked up. They
+are kept in memory and in this report only, never logged. The report is
+bounded: one query per fail, N fails per server, gone with a reset or a
+restart. A log would keep every one of them until it is rotated, and longer
+where it is archived. Whoever may read the resolver's API can see them, and a
+web page that shows the report should ask for a login.
 
 ## 3. Bounds
 
@@ -58,9 +78,12 @@ keeps no details. One knob rather than two: 0 is the off switch. A reload
 applies it. A lower number holds in the report at once, and for what a
 server keeps from its next fail.
 
-An answered query costs nothing extra. A fail costs a search of at most N
-entries. 5000 servers with 10 fails each, which is not expected, would
-take about 15-20 MB.
+With 0 a client's query costs one check of the setting, and a fail is
+counted as before. Otherwise each client's query carries its question and
+address along, a couple of small allocations, whether it fails or not. A fail costs a search of at most N
+entries. A fail takes well under 1 kB, its names included, unless they are
+unusually long. 5000 servers with 10 fails each, which is not expected,
+would take a few tens of MB.
 
 ## 4. When they go
 

@@ -27,7 +27,7 @@ func failKeyFor(zone string) FailKey {
 func TestRecordFailKeepsTheLatestDistinctFails(t *testing.T) {
 	as := NewAuthServer("ns.example.")
 	for i, zone := range []string{"a.", "b.", "A.", "c."} {
-		as.RecordFail(failKeyFor(zone), i == 2, fmt.Errorf("error %d", i), 2)
+		as.RecordFail(failKeyFor(zone), FailQuery{Client: fmt.Sprint(i)}, i == 2, fmt.Errorf("error %d", i), 2)
 	}
 	ts := as.SnapshotTransportStats()
 	if ts.Failed[core.TransportDo53] != 4 {
@@ -36,11 +36,11 @@ func TestRecordFailKeepsTheLatestDistinctFails(t *testing.T) {
 	if len(ts.Fails) != 2 || ts.Fails[0].Zone != "c." || ts.Fails[1].Zone != "a." {
 		t.Fatalf("fails %+v, want c. then a.", ts.Fails)
 	}
-	if a := ts.Fails[1]; a.Count != 2 || a.Probes != 1 || a.Error != "error 2" || a.Last.IsZero() {
-		t.Errorf("a. is %+v, want 2 fails, 1 a probe, with the latest one's error and time", a)
+	if a := ts.Fails[1]; a.Count != 2 || a.Probes != 1 || a.Error != "error 2" || a.Query.Client != "2" || a.Last.IsZero() {
+		t.Errorf("a. is %+v, want 2 fails, 1 a probe, with the latest one's error, query and time", a)
 	}
 	// What a snapshot holds is not changed by a later fail.
-	as.RecordFail(failKeyFor("a."), false, errors.New("later"), 2)
+	as.RecordFail(failKeyFor("a."), FailQuery{}, false, errors.New("later"), 2)
 	if ts.Fails[0].Zone != "c." || ts.Fails[1].Count != 2 {
 		t.Errorf("the snapshot changed to %+v", ts.Fails)
 	}
@@ -53,7 +53,7 @@ func TestRecordFailKey(t *testing.T) {
 	tcp, addr, kind := base, base, base
 	tcp.Transport, addr.Addr, kind.Kind = core.TransportDo53TCP, "2001:db8::1", FailRefused
 	for _, k := range []FailKey{base, tcp, addr, kind, base} {
-		as.RecordFail(k, false, io.EOF, 10)
+		as.RecordFail(k, FailQuery{}, false, io.EOF, 10)
 	}
 	if got := as.SnapshotTransportStats().Fails; len(got) != 4 || got[0].FailKey != base || got[0].Count != 2 {
 		t.Errorf("fails %+v, want 4, the first seen twice", got)
@@ -64,12 +64,12 @@ func TestRecordFailKey(t *testing.T) {
 // server's later fails go to the evicted total without details.
 func TestRecordFailOffResetAndEvicted(t *testing.T) {
 	as := NewAuthServer("ns.example.")
-	as.RecordFail(failKeyFor("a."), false, io.EOF, 10)
-	as.RecordFail(failKeyFor("a."), false, io.EOF, 0)
+	as.RecordFail(failKeyFor("a."), FailQuery{}, false, io.EOF, 10)
+	as.RecordFail(failKeyFor("a."), FailQuery{}, false, io.EOF, 0)
 	if ts := as.SnapshotTransportStats(); len(ts.Fails) != 0 || ts.Failed[core.TransportDo53] != 2 {
 		t.Errorf("with 0: %+v, want 2 failed and no details", ts)
 	}
-	as.RecordFail(failKeyFor("a."), false, io.EOF, 10)
+	as.RecordFail(failKeyFor("a."), FailQuery{}, false, io.EOF, 10)
 	if ts := as.TakeTransportStats(); len(ts.Fails) != 1 {
 		t.Errorf("taken fails %+v, want 1", ts.Fails)
 	}
@@ -78,7 +78,7 @@ func TestRecordFailOffResetAndEvicted(t *testing.T) {
 	}
 	into := NewAuthServer("evicted")
 	as.retire(into)
-	as.RecordFail(failKeyFor("a."), false, io.EOF, 10)
+	as.RecordFail(failKeyFor("a."), FailQuery{}, false, io.EOF, 10)
 	if ts := into.SnapshotTransportStats(); ts.Failed[core.TransportDo53] != 1 || len(ts.Fails) != 0 {
 		t.Errorf("evicted total %+v, want 1 failed and no details", ts)
 	}

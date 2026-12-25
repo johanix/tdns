@@ -3048,7 +3048,7 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 		// failed[Do53] stays 0 — preserving "failed[Do53]=0 => size upgrade".
 		// (The backoff and RTT stay on eff: they are keyed by the attempted
 		// address, port and transport, a separate concern from usage stats.)
-		ep.server.RecordFail(sel.failKey(zone, ep, xres.WireTransport, cache.FailKind(err)), probing, err, imr.AuthFailDetails())
+		ep.server.RecordFail(sel.failKey(zone, ep, xres.WireTransport, cache.FailKind(err)), failQuery(ctx, m), probing, err, imr.AuthFailDetails())
 		// Penalty RTT: record the full elapsed time so a slow-failing path
 		// naturally sorts to the bottom of prioritizeServers even after the
 		// backoff lifts.
@@ -3074,7 +3074,7 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 				}
 				ep.server.RecordEndpointAddrFailure(ep.addr, ep.keyPort, bt, qerr)
 			}
-			ep.server.RecordFail(sel.failKey(zone, ep, xres.WireTransport, cache.FailWrongReply), probing, qerr, imr.AuthFailDetails())
+			ep.server.RecordFail(sel.failKey(zone, ep, xres.WireTransport, cache.FailWrongReply), failQuery(ctx, m), probing, qerr, imr.AuthFailDetails())
 			if xres.HTTP3 {
 				// And an h3 failure, as h3FirstClient counts the h3
 				// attempts that fail outright: h3's own counters. Such a
