@@ -393,10 +393,21 @@ func keepBindingOrQuarantineForBadIntent(zd *ZoneData, intentName, keepMsg, quar
 // §5.6: when appliedOK but appliedPol is nil (YAML deleted the applied name):
 // keep an existing in-memory binding + DnssecPolicyWarning; on first-bind with
 // no binding yet, proceed toward intent when resolvable, else quarantine.
+//
+// The whole resolve → classify → apply sequence runs under zd.policyApplyMu,
+// as the CLI paths do (policy-set, change-policy, policy-reset). Resolving
+// outside the lock let a concurrent CLI policy-set land between the pair
+// being read and the apply taking the lock: the sync then applied its stale
+// decision (config policy A) over the CLI's newer choice (override B), leaving
+// the override row at B while the zone ran under A until the next sync. The
+// lock is held once, at the top, and the transactional applies below call
+// applyZonePolicyTransactionalLocked. No caller holds policyApplyMu.
 func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyDB, conf *Config, configPolicyName string) error {
 	if zd == nil || kdb == nil {
 		return fmt.Errorf("syncZoneDnssecPolicyFromConfig: nil zone or keydb")
 	}
+	zd.policyApplyMu.Lock()
+	defer zd.policyApplyMu.Unlock()
 	if !zd.signsHere() {
 		return nil
 	}
@@ -459,7 +470,7 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 				"zone", zd.ZoneName, "policy", intentName)
 			return nil
 		}
-		if _, aerr := applyZonePolicyTransactional(ctx, zd, kdb, intentPol, intentName, PolicyApplySourceConfig); aerr != nil {
+		if _, aerr := applyZonePolicyTransactionalLocked(ctx, zd, kdb, intentPol, intentName, PolicyApplySourceConfig); aerr != nil {
 			lgEngine.Warn("first config apply of DNSSEC policy failed; binding reverted",
 				"zone", zd.ZoneName, "policy", intentName, "err", aerr)
 			return aerr
@@ -483,7 +494,7 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 			return nil
 		}
 		// First-bind: no healthy binding to keep — proceed toward intent.
-		if _, aerr := applyZonePolicyTransactional(ctx, zd, kdb, intentPol, intentName, PolicyApplySourceConfig); aerr != nil {
+		if _, aerr := applyZonePolicyTransactionalLocked(ctx, zd, kdb, intentPol, intentName, PolicyApplySourceConfig); aerr != nil {
 			lgEngine.Warn("config apply toward intent after unavailable applied policy failed",
 				"zone", zd.ZoneName, "policy", intentName, "err", aerr)
 			return aerr
@@ -551,7 +562,7 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 
 	switch class {
 	case PolicyChangeCompatibleName:
-		if _, aerr := applyZonePolicyTransactional(ctx, zd, kdb, intentPol, intentName, PolicyApplySourceConfig); aerr != nil {
+		if _, aerr := applyZonePolicyTransactionalLocked(ctx, zd, kdb, intentPol, intentName, PolicyApplySourceConfig); aerr != nil {
 			lgEngine.Warn("compatible DNSSEC policy rename apply failed; binding reverted",
 				"zone", zd.ZoneName, "from", appliedName, "to", intentName, "err", aerr)
 			return aerr
@@ -566,7 +577,7 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 			// can carry: bind transactionally (the reconcile no-ops on the
 			// mismatch) and the engine spawns the algorithm roll on its
 			// next tick. Same outcome as `zone dnssec policy-change`.
-			if _, aerr := applyZonePolicyTransactional(ctx, zd, kdb, intentPol, intentName, PolicyApplySourceConfig); aerr != nil {
+			if _, aerr := applyZonePolicyTransactionalLocked(ctx, zd, kdb, intentPol, intentName, PolicyApplySourceConfig); aerr != nil {
 				lgEngine.Warn("KSK algorithm-change policy apply failed; binding reverted",
 					"zone", zd.ZoneName, "from", appliedName, "to", intentName, "err", aerr)
 				return aerr
@@ -582,7 +593,7 @@ func syncZoneDnssecPolicyFromConfig(ctx context.Context, zd *ZoneData, kdb *KeyD
 
 	default:
 		// Defensive: treat unknown as compatible apply.
-		if _, aerr := applyZonePolicyTransactional(ctx, zd, kdb, intentPol, intentName, PolicyApplySourceConfig); aerr != nil {
+		if _, aerr := applyZonePolicyTransactionalLocked(ctx, zd, kdb, intentPol, intentName, PolicyApplySourceConfig); aerr != nil {
 			return aerr
 		}
 		return nil
