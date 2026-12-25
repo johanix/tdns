@@ -406,7 +406,8 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			// answered as dig is: a DS or DNSKEY question at a CNAME owner
 			// follows the CNAME (#875). It is counted as client traffic too,
 			// with no PRIVACY level.
-			ir, err := imr.ImrQuery(imrcore.AsClientQuery(r.Context()), qname, qtype, dns.ClassINET)
+			ctx := imrcore.WithClientQuestion(imrcore.AsClientQuery(r.Context()), qname, qtype, "imr query")
+			ir, err := imr.ImrQuery(ctx, qname, qtype, dns.ClassINET)
 			data := map[string]interface{}{"qname": qname, "qtype": dns.TypeToString[qtype]}
 			if ir != nil {
 				data["state"] = cache.ValidationStateToString[ir.ValidationState]
@@ -473,7 +474,8 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 			// per zone. "servers" (names, each selecting the servers at and
 			// below it) and "zone" (only the servers it lists) only filter
 			// what is returned; "reset" clears every server's counters
-			// afterwards, whatever the filter.
+			// afterwards, whatever the filter. "fails" adds what each
+			// server's failed attempts were.
 			imr := Globals.Imr()
 			if imr == nil || imr.Cache == nil {
 				resp.Error = true
@@ -499,7 +501,8 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 				zone = dns.Fqdn(zone)
 			}
 			reset, _ := amp.Data["reset"].(bool)
-			resp.Data = imr.AuthTransportsSnapshot(filter, zone, reset)
+			fails, _ := amp.Data["fails"].(bool)
+			resp.Data = imr.AuthTransportsSnapshot(filter, zone, reset, fails)
 
 		case "imr-transport-stats":
 			imr := Globals.Imr()

@@ -9,6 +9,7 @@ import (
 
 	"github.com/johanix/tdns/v2/cache"
 	"github.com/johanix/tdns/v2/edns0"
+	"github.com/miekg/dns"
 )
 
 // Whose query is this? The transport stats count each answer from an auth
@@ -38,6 +39,34 @@ func withClientQuery(ctx context.Context) context.Context {
 // inside a client's query.
 func withOwnTraffic(ctx context.Context) context.Context {
 	return context.WithValue(ctx, queryOriginKey{}, false)
+}
+
+// clientQuestionKey carries the DNS client's question a lookup is for, and the
+// client's address (WithClientQuestion).
+type clientQuestionKey struct{}
+
+type clientQuestion struct {
+	q      cache.Question
+	client string
+}
+
+// WithClientQuestion says on ctx which client's question the lookups on it are
+// for. Unlike the mark above it holds for the resolver's own lookups inside
+// that query too: a server's failed attempts are kept with it (failQuery).
+func WithClientQuestion(ctx context.Context, qname string, qtype uint16, client string) context.Context {
+	return context.WithValue(ctx, clientQuestionKey{}, clientQuestion{cache.Question{Name: qname, Type: qtype}, client})
+}
+
+// failQuery is what a failed attempt with m on ctx is kept with.
+func failQuery(ctx context.Context, m *dns.Msg) cache.FailQuery {
+	var fq cache.FailQuery
+	if len(m.Question) > 0 {
+		fq.Sent = cache.Question{Name: m.Question[0].Name, Type: m.Question[0].Qtype}
+	}
+	if c, ok := ctx.Value(clientQuestionKey{}).(clientQuestion); ok {
+		fq.ClientQ, fq.Client = c.q, c.client
+	}
+	return fq
 }
 
 // isClientQuery reports whether ctx carries a DNS client's query: marked by

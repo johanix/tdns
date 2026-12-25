@@ -1246,6 +1246,19 @@ type attemptSelection struct {
 	dnskey       *dnskeyAttempt
 	backoffProbe *backoffClaim
 	qminStep     bool
+	// serversZone is the zone the servers are asked for, for the fail
+	// details (failKey); "" when the caller did not say.
+	serversZone string
+}
+
+// failKey is what a failed attempt of this selection at ep is kept under in
+// the server's fail details.
+func (sel attemptSelection) failKey(zone *cache.Zone, ep endpointDial, wire core.Transport, kind string) cache.FailKey {
+	name := sel.serversZone
+	if name == "" && zone != nil {
+		name = zone.ZoneName
+	}
+	return cache.FailKey{Zone: name, Transport: wire, Addr: ep.dialAddr(), Kind: kind}
 }
 
 // suspectWithoutProbe reports whether addr, the address an attempt is about
@@ -3015,6 +3028,8 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 	}
 	if err != nil {
 		imr.lgDns().Error("*** tryServer: query returned error",
+			"server", ep.server.Name,
+			"zone", sel.serversZone,
 			"qname", qname,
 			"qtype", dns.TypeToString[qtype],
 			"addr", addr,
@@ -3033,7 +3048,7 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 		// failed[Do53] stays 0 — preserving "failed[Do53]=0 => size upgrade".
 		// (The backoff and RTT stay on eff: they are keyed by the attempted
 		// address, port and transport, a separate concern from usage stats.)
-		ep.server.IncrementFailedCounter(xres.WireTransport)
+		ep.server.RecordFail(sel.failKey(zone, ep, xres.WireTransport, cache.FailKind(err)), failQuery(ctx, m), probing, err, imr.AuthFailDetails())
 		// Penalty RTT: record the full elapsed time so a slow-failing path
 		// naturally sorts to the bottom of prioritizeServers even after the
 		// backoff lifts.
@@ -3059,7 +3074,7 @@ func (imr *Imr) tryServer(ctx context.Context, server *cache.AuthServer, zone *c
 				}
 				ep.server.RecordEndpointAddrFailure(ep.addr, ep.keyPort, bt, qerr)
 			}
-			ep.server.IncrementFailedCounter(xres.WireTransport)
+			ep.server.RecordFail(sel.failKey(zone, ep, xres.WireTransport, cache.FailWrongReply), failQuery(ctx, m), probing, qerr, imr.AuthFailDetails())
 			if xres.HTTP3 {
 				// And an h3 failure, as h3FirstClient counts the h3
 				// attempts that fail outright: h3's own counters. Such a

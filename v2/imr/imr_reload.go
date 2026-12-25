@@ -571,11 +571,35 @@ func (imr *Imr) SetDetailedTransportStats(on bool) {
 	}
 }
 
+// AuthFailDetails is how many distinct fails are kept per auth server
+// (imrengine.tuning.auth-fail-details); 0: none.
+func (imr *Imr) AuthFailDetails() int {
+	if imr == nil {
+		return 0
+	}
+	return int(imr.authFailDetails.Load())
+}
+
+// SetAuthFailDetails sets that number, nil for the default: at start from the
+// config, and by a reload. A server's list is cut to a smaller number at its
+// next fail, and in the report at once.
+func (imr *Imr) SetAuthFailDetails(n *int) {
+	if imr == nil {
+		return
+	}
+	if n == nil {
+		imr.authFailDetails.Store(cache.DefaultAuthFailDetails)
+		return
+	}
+	imr.authFailDetails.Store(int64(*n))
+}
+
 // imrTuningEqual compares two tuning blocks by value. Written out rather than
 // reflect.DeepEqual'd so that adding a knob to TuningConf without teaching
 // this function about it is a compile error, not a silently missed report.
-// DetailedTransportStats is left out: a reload applies it
-// (Imr.SetDetailedTransportStats), so a change needs no restart.
+// DetailedTransportStats and AuthFailDetails are left out: a reload applies
+// them (Imr.SetDetailedTransportStats, Imr.SetAuthFailDetails), so a change
+// needs no restart.
 func imrTuningEqual(a, b TuningConf) bool {
 	if a.Backoff != b.Backoff || a.AddressFamily != b.AddressFamily ||
 		a.Discovery != b.Discovery || a.QueryBudget != b.QueryBudget ||
