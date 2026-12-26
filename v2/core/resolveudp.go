@@ -19,7 +19,7 @@ func ResolveUDPAddr(ctx context.Context, family AddrFamily, hostPort string) (*n
 	if err != nil {
 		return nil, err
 	}
-	if _, err := netip.ParseAddr(host); err == nil {
+	if _, err := netip.ParseAddr(host); err == nil || host == "" {
 		return net.ResolveUDPAddr(family.Network("udp"), hostPort) // nothing to look up
 	}
 	portNum, err := net.DefaultResolver.LookupPort(ctx, "udp", port)
