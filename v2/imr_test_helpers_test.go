@@ -757,19 +757,6 @@ func startGatedSignedForwardUpstream(t *testing.T, answers map[string]*dns.Msg, 
 	return host, port
 }
 
-// From the resolver's imr_nsec3_test.go.
-// n3RR is an NSEC3 in zone, with no salt and iterations, matching name, or,
-// with cover, covering it with an interval that holds its hash and no other.
-func n3RR(zone, name string, cover bool, flags uint8, iterations uint16, types ...uint16) *dns.NSEC3 {
-	h := dns.HashName(name, dns.SHA1, iterations, "")
-	owner := h
-	if cover {
-		owner = refHashStep(h, -1)
-	}
-	return &dns.NSEC3{Hdr: dns.RR_Header{Name: owner + "." + zone, Rrtype: dns.TypeNSEC3, Class: dns.ClassINET, Ttl: 300},
-		Hash: dns.SHA1, Flags: flags, Iterations: iterations, HashLength: 20, NextDomain: refHashStep(h, 1), TypeBitMap: types}
-}
-
 func countType(rrs []dns.RR, t uint16) int {
 	n := 0
 	for _, rr := range rrs {
@@ -778,27 +765,6 @@ func countType(rrs []dns.RR, t uint16) int {
 		}
 	}
 	return n
-}
-
-// From the resolver's imr_referral_ds_proof_test.go.
-const refHashDigits = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
-
-// refHashStep is the base32hex hash one step after h, or before it for a
-// negative step.
-func refHashStep(h string, step int) string {
-	b := []byte(h)
-	for i := len(b) - 1; i >= 0; i-- {
-		switch j := strings.IndexByte(refHashDigits, b[i]) + step; {
-		case j >= len(refHashDigits):
-			b[i] = refHashDigits[0]
-		case j < 0:
-			b[i] = refHashDigits[len(refHashDigits)-1]
-		default:
-			b[i] = refHashDigits[j]
-			return string(b)
-		}
-	}
-	return string(b)
 }
 
 // From the resolver's imr_reload_test.go.

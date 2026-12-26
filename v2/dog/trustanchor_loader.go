@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package tdns
+package dog
 
 import (
 	"fmt"
@@ -24,7 +24,7 @@ import (
 //     try to parse it. On error fall through with a warning so the
 //     user gets validation even if their explicit file was bad — but
 //     log noisily so they notice.
-//  2. The default IMR config file (DefaultImrCfgFile). If it exists
+//  2. imrCfgFile, the IMR config file ("" for none). If it exists
 //     and parses, look for an imrengine.trust-anchor-file entry. If
 //     set and that file exists, use it.
 //  3. cache.CompiledInRootTrustAnchor — the IANA root DS records
@@ -36,7 +36,7 @@ import (
 // gives the root KSK DS records.
 //
 // logf is optional; pass nil to silently follow the chain.
-func LoadDefaultTrustAnchors(explicitFile string, logf func(format string, args ...any)) (ds []*dns.DS, keys []*dns.DNSKEY, source string) {
+func LoadDefaultTrustAnchors(explicitFile, imrCfgFile string, logf func(format string, args ...any)) (ds []*dns.DS, keys []*dns.DNSKEY, source string) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -56,7 +56,7 @@ func LoadDefaultTrustAnchors(explicitFile string, logf func(format string, args 
 
 	// 2. Discover via the IMR config file. All three of its anchor settings
 	// count, not just the file one -- see imrConfigAnchors.
-	if d, k, src := imrConfigAnchors(DefaultImrCfgFile, logf); len(d) > 0 || len(k) > 0 {
+	if d, k, src := imrConfigAnchors(imrCfgFile, logf); len(d) > 0 || len(k) > 0 {
 		return d, k, src
 	}
 
