@@ -10,12 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"sort"
 	"strings"
 	"sync"
 
 	"github.com/johanix/tdns/v2/dog"
-	"github.com/miekg/dns"
+	"github.com/johanix/tdns/v2/dog/dogjson"
 )
 
 // Request is what the app asks for: a dog command line, in parts.
@@ -68,39 +67,39 @@ func (t *table) end(id uint64) {
 	}
 }
 
-func (t *table) run(id uint64, request []byte, resolvers []string) Response {
+func (t *table) run(id uint64, request []byte, resolvers []string) dogjson.Response {
 	t.mu.Lock()
 	r, ok := t.live[id]
 	t.mu.Unlock()
 	if !ok {
-		return Response{Error: fmt.Sprintf("no run has the id %d", id)}
+		return dogjson.Response{Error: fmt.Sprintf("no run has the id %d", id)}
 	}
 	defer t.end(id)
 	var rq Request
 	if err := json.Unmarshal(request, &rq); err != nil {
-		return Response{Error: err.Error()}
+		return dogjson.Response{Error: err.Error()}
 	}
 	return rq.run(r.ctx, resolvers)
 }
 
 // run is one run of dog. A panic in it is an error of the run: in a library it
 // would end the app.
-func (rq Request) run(ctx context.Context, resolvers []string) (resp Response) {
+func (rq Request) run(ctx context.Context, resolvers []string) (resp dogjson.Response) {
 	defer func() {
 		if p := recover(); p != nil {
-			resp = Response{Error: fmt.Sprintf("dog failed: %v", p)}
+			resp = dogjson.Response{Error: fmt.Sprintf("dog failed: %v", p)}
 		}
 	}()
 	resolver, err := pickResolver(resolvers, rq.IPv4Only, rq.IPv6Only)
 	if err != nil && !namesServer(rq.Args) {
-		return Response{Error: err.Error()}
+		return dogjson.Response{Error: err.Error()}
 	}
 	var out, errOut strings.Builder
 	results, err := dog.Request{
 		Args: rq.Args, Reverse: rq.Reverse, Port: rq.Port, TsigKey: rq.TsigKey,
 		IPv4Only: rq.IPv4Only, IPv6Only: rq.IPv6Only, Resolver: resolver,
 	}.Run(ctx, &out, &errOut)
-	resp = newResponse(results, out.String(), errOut.String())
+	resp = dogjson.New(results, out.String(), errOut.String())
 	switch {
 	case ctx.Err() != nil:
 		resp.Cancelled = true
@@ -134,15 +133,4 @@ func pickResolver(resolvers []string, v4, v6 bool) (string, error) {
 	}
 	return "", fmt.Errorf("none of this network's resolvers (%s) can be used here; choose a server",
 		strings.Join(resolvers, ", "))
-}
-
-func typeNames() []string {
-	names := make([]string, 0, len(dns.StringToType))
-	for name, t := range dns.StringToType {
-		if t != dns.TypeNone && t != dns.TypeReserved && t != dns.TypeOPT && t != dns.TypeTSIG {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-	return names
 }

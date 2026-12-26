@@ -7,12 +7,10 @@ package main
 import (
 	"encoding/json"
 	"net"
-	"reflect"
-	"slices"
 	"testing"
 	"time"
 
-	"github.com/johanix/tdns/v2/dog"
+	"github.com/johanix/tdns/v2/dog/dogjson"
 	"github.com/miekg/dns"
 )
 
@@ -54,7 +52,7 @@ func mustRR(t *testing.T, s string) dns.RR {
 	return rr
 }
 
-func runJSON(t *testing.T, id uint64, rq Request, resolvers ...string) Response {
+func runJSON(t *testing.T, id uint64, rq Request, resolvers ...string) dogjson.Response {
 	t.Helper()
 	b, err := json.Marshal(rq)
 	if err != nil {
@@ -96,7 +94,7 @@ func TestCancel(t *testing.T) {
 	rq := Request{Args: []string{"@127.0.0.1", "example.net"}, Port: port}
 
 	id := runs.new()
-	done := make(chan Response)
+	done := make(chan dogjson.Response)
 	go func() { done <- runJSON(t, id, rq) }()
 	<-seen
 	runs.cancel(id)
@@ -147,49 +145,5 @@ func TestPickResolver(t *testing.T) {
 	}
 	if got, err := pickResolver(list[:1], false, false); err == nil {
 		t.Errorf("only a link-local resolver: %q, want an error", got)
-	}
-}
-
-func TestZoneOf(t *testing.T) {
-	soa := "example.net. 60 IN SOA ns.example.net. h.example.net. 1 2 3 4 5"
-	sig := "www.example.net. 60 IN RRSIG A 13 3 60 20270101000000 20261201000000 1 example.net. AAAA"
-	for _, c := range []struct{ name, rr, want string }{
-		{"a.b.example.net.", soa, "example.net."},
-		{"www.example.com.", soa, ""}, // a CNAME led to another zone
-		{"www.example.net.", sig, "example.net."},
-		{"www.example.net.", "www.example.net. 60 IN A 192.0.2.1", ""},
-	} {
-		if got := zoneOf(c.name, &dns.Msg{Ns: []dns.RR{mustRR(t, c.rr)}}); got != c.want {
-			t.Errorf("%s with %q: %q, want %q", c.name, c.rr, got, c.want)
-		}
-	}
-}
-
-func TestChainSteps(t *testing.T) {
-	root := dog.ChainLink{Zone: ".", Status: dog.ChainStatusSecure}
-	alias := dog.ChainHop{Links: []dog.ChainLink{root, {Zone: "net."}},
-		Leaf: dog.ChainLeaf{Qname: "a.net.", Qtype: dns.TypeCNAME}}
-	c := newChain(dog.Result{Chain: &dog.ChainResult{
-		Qname: "a.net.", Qtype: dns.TypeA, Status: dog.ChainStatusSecure,
-		Aliases: []dog.ChainHop{alias},
-		Links:   []dog.ChainLink{root, {Zone: "org."}},
-		Leaf:    dog.ChainLeaf{Qname: "b.org.", Qtype: dns.TypeA, Rcode: dns.RcodeNameError},
-	}})
-	var titles []string
-	for _, s := range c.Steps {
-		titles = append(titles, s.Title)
-	}
-	if want := []string{". (root)", "net.", "a.net. CNAME", "org.", "b.org. A"}; !reflect.DeepEqual(titles, want) {
-		t.Errorf("steps %q, want %q", titles, want)
-	}
-	if c.Zone != "net." || c.Status != "secure" {
-		t.Errorf("zone %q, status %q", c.Zone, c.Status)
-	}
-}
-
-func TestTypeNames(t *testing.T) {
-	names := typeNames()
-	if !slices.Contains(names, "DSYNC") || !slices.Contains(names, "HTTPS") || slices.Contains(names, "OPT") {
-		t.Errorf("types %q", names)
 	}
 }

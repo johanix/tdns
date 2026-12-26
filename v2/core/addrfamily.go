@@ -141,8 +141,7 @@ func WithAddrFamily(f AddrFamily) DNSClientOption {
 		if c.HTTPClient != nil {
 			if tr, ok := c.HTTPClient.Transport.(*http.Transport); ok {
 				tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-					var d net.Dialer
-					return d.DialContext(ctx, f.Network(network), addr)
+					return Dialer(0).DialContext(ctx, f.Network(network), addr)
 				}
 			}
 		}

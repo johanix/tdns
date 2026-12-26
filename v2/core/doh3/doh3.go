@@ -10,7 +10,6 @@ package doh3
 import (
 	"context"
 	"crypto/tls"
-	"net"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/quic-go/quic-go"
@@ -40,14 +39,11 @@ func WithHTTP3() core.DNSClientOption {
 		// The family is read when the connection is made, so that
 		// core.WithAddrFamily may come before or after this option.
 		tr.Dial = func(ctx context.Context, addr string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
-			if c.AddrFamily != core.FamilyAny {
-				raddr, err := net.ResolveUDPAddr(c.AddrFamily.Network("udp"), addr)
-				if err != nil {
-					return nil, err
-				}
-				addr = raddr.String()
+			raddr, err := core.ResolveQUIC(ctx, c.AddrFamily, addr)
+			if err != nil {
+				return nil, err
 			}
-			return quic.DialAddrEarly(ctx, addr, tc, qc)
+			return quic.DialAddrEarly(ctx, raddr.String(), tc, qc)
 		}
 		c.HTTPClient.Transport = tr
 		c.HTTP3 = true

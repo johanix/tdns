@@ -7,6 +7,7 @@ package dog
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -39,6 +40,12 @@ type Request struct {
 	// "". It is asked when Args name no server, and by +tlsa and +discover
 	// beside the server.
 	Resolver string
+
+	// ImrConfig is the tdns-imr configuration whose trust anchors
+	// +sigchase and +tlsa use when TrustAnchorFile gives none, for a caller
+	// that wants to agree with the resolver on this host
+	// (DefaultImrCfgFile). When it is "" they use the root's own anchors.
+	ImrConfig string
 }
 
 // Query is one question: the name, and the type to ask for.
@@ -80,7 +87,8 @@ type run struct {
 // Run does what the request asks and writes what dog prints to out and
 // errOut, its standard output and standard error. An error has been written
 // there too when Run returns it, and ends the run: the results are those of
-// the queries before it. A cancelled ctx stops the run.
+// the queries before it. A cancelled ctx stops the run. A caller that decides
+// which addresses may be contacted says so with core.WithDialCheck.
 func (rq Request) Run(ctx context.Context, out, errOut io.Writer) ([]Result, error) {
 	r := &run{Request: rq, out: out, errOut: errOut, options: map[string]string{}}
 	return r.do(ctx)
@@ -98,61 +106,23 @@ func (r *run) failOut(err error) error {
 }
 
 func (r *run) do(ctx context.Context) ([]Result, error) {
-	var names []string
-	var rrtype uint16
-	var serial uint32
-	var err error
-
-	for _, arg := range r.Args {
-		if strings.HasPrefix(arg, "@") || strings.Contains(arg, "://") {
-			if r.options, err = ParseServer(strings.TrimPrefix(arg, "@"), r.options); err != nil {
-				return nil, r.failOut(err)
-			}
-			continue
-		}
-
-		ucarg := strings.ToUpper(arg)
-		if t, exist := dns.StringToType[ucarg]; exist {
-			rrtype = t
-			continue
-		}
-
-		if serialstr, ok := strings.CutPrefix(ucarg, "IXFR="); ok {
-			n, err := strconv.Atoi(serialstr)
-			if err != nil {
-				return nil, r.fail(err)
-			}
-			serial = uint32(n)
-			rrtype = dns.TypeIXFR // Set rrtype so the later switch on rrtype triggers IXFR logic
-			fmt.Fprintf(r.out, "RRtype is IXFR, using base serial %d\n", serial)
-			continue
-		}
-
-		if strings.HasPrefix(ucarg, "+") {
-			if r.options, err = ProcessOptions(r.options, ucarg, arg); err != nil {
-				return nil, r.failOut(err)
-			}
-			continue
-		}
-
-		names = append(names, arg)
-	}
-	options := r.options
-
-	// -x names first, then the names given as they are. Each one keeps
-	// the type given on the command line, or defaults by kind.
-	queries, err := buildQueries(r.Reverse, names, rrtype)
+	cmd, err := r.Parse()
 	if err != nil {
+		var bad argError
+		if errors.As(err, &bad) {
+			return nil, r.failOut(err)
+		}
 		return nil, r.fail(err)
+	}
+	r.options = cmd.options
+	options, queries := r.options, cmd.Queries
+	if cmd.serialGiven {
+		fmt.Fprintf(r.out, "RRtype is IXFR, using base serial %d\n", cmd.Serial)
 	}
 
 	// +SHORT and --short: either source enables short mode.
 	if options["short"] == "true" {
 		r.Short = true
-	}
-
-	if _, exists := options["transport"]; !exists {
-		options["transport"] = "Do53"
 	}
 
 	// -4 / -6: one family for every connection this run makes. Stored in
@@ -178,9 +148,6 @@ func (r *run) do(ctx context.Context) ([]Result, error) {
 		return nil, r.fail(err)
 	}
 
-	if r.Port != "" {
-		options["port"] = r.Port
-	}
 	if options["port"] == "" {
 		options["port"] = defaultPorts[options["transport"]]
 		if options["port"] == "" {
@@ -217,7 +184,7 @@ func (r *run) do(ctx context.Context) ([]Result, error) {
 	// +discover asks the server which transports it offers. With no
 	// qname it prints that and is done; with one, it points the options
 	// at the endpoint it chose, and the query goes there.
-	if err := checkDiscoverOptions(options, rrtype); err != nil {
+	if err := checkDiscoverOptions(options, cmd.Type); err != nil {
 		return nil, r.fail(err)
 	}
 	var discovered *discovery.Result
@@ -260,7 +227,7 @@ func (r *run) do(ctx context.Context) ([]Result, error) {
 			// normal answer is printed.
 			res, err = r.chase(ctx, q)
 		case q.Type == dns.TypeAXFR || q.Type == dns.TypeIXFR:
-			res, err = r.transfer(ctx, q, serial)
+			res, err = r.transfer(ctx, q, cmd.Serial)
 		default:
 			res, err = r.query(ctx, q)
 		}

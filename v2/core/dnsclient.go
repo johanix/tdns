@@ -151,6 +151,12 @@ func ExchangeCtx(ctx context.Context, c DNSClienter, msg *dns.Msg, server string
 // the plain Exchange) skips the watcher goroutine entirely, so the
 // non-cancellable path costs exactly what it did before.
 func exchangeCancellable(ctx context.Context, client *dns.Client, msg *dns.Msg, addr string) (*dns.Msg, time.Duration, string, error) {
+	if HasDialCheck(ctx) && client.Dialer == nil {
+		// A copy: the client may be in use by others.
+		checked := *client
+		checked.Dialer = Dialer(client.Timeout)
+		client = &checked
+	}
 	conn, err := client.DialContext(ctx, addr)
 	if err != nil {
 		return nil, 0, "", err
@@ -392,6 +398,7 @@ func NewDNSClient(transport Transport, port string, tlsConfig *tls.Config, opts 
 				// other. net/http leaves it off for a transport with
 				// its own TLS config unless asked.
 				ForceAttemptHTTP2: true,
+				DialContext:       Dialer(0).DialContext,
 			},
 			// A DNS message is not sent on to another URL: a redirect
 			// to http: would carry it in clear, past the TLS config
@@ -681,25 +688,24 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 // whatever the dial opened beyond the connection itself, and is always safe to
 // call once the error is nil.
 //
-// With no address family it is quic.DialAddr, exactly as before. quic.DialAddr
-// cannot be told which family to use: it binds a dual-stack socket and resolves
-// the name with "udp", so a restricted dial builds the socket and resolves the
-// address itself, and then does what DialAddr does with them. One of those
+// With no address family and no DialCheck it is quic.DialAddr, exactly as
+// before. quic.DialAddr cannot be told which family to use, nor asked which
+// address it resolved: it binds a dual-stack socket and resolves the name with
+// "udp", so a restricted dial builds the socket and resolves the address itself, and then does what DialAddr does with them. One of those
 // things is the TLS server name, which DialAddr infers from the host:port it is
 // given and Transport.Dial, handed only an address, infers as the resolved IP;
 // so it is set here, or a restricted query to a name would send no SNI and an
 // unrestricted one would.
 func (c *DNSClient) dialQUIC(ctx context.Context, server string) (*quic.Conn, func(), error) {
-	if c.AddrFamily == FamilyAny {
+	if c.AddrFamily == FamilyAny && !HasDialCheck(ctx) {
 		conn, err := quic.DialAddr(ctx, server, c.TLSConfig, c.QUICConfig)
 		return conn, func() {}, err
 	}
-	network := c.AddrFamily.Network("udp")
-	raddr, err := net.ResolveUDPAddr(network, server)
+	raddr, err := ResolveQUIC(ctx, c.AddrFamily, server)
 	if err != nil {
 		return nil, nil, err
 	}
-	udpConn, err := net.ListenUDP(network, &net.UDPAddr{})
+	udpConn, err := net.ListenUDP(c.AddrFamily.Network("udp"), &net.UDPAddr{})
 	if err != nil {
 		return nil, nil, err
 	}

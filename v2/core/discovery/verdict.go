@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	core "github.com/johanix/tdns/v2/core"
 	"github.com/quic-go/quic-go"
 )
 
@@ -125,7 +126,11 @@ func (r *run) peerCerts(ctx context.Context, e *Endpoint) ([]*x509.Certificate, 
 	switch e.Transport {
 	case KindDoQ:
 		cfg.NextProtos = []string{"doq"}
-		conn, err := quic.DialAddr(ctx, addr, cfg, nil)
+		raddr, err := core.ResolveQUIC(ctx, core.FamilyAny, addr)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := quic.DialAddr(ctx, raddr.String(), cfg, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +141,7 @@ func (r *run) peerCerts(ctx context.Context, e *Endpoint) ([]*x509.Certificate, 
 	default:
 		cfg.NextProtos = []string{"dot"}
 	}
-	d := &tls.Dialer{Config: cfg}
+	d := &tls.Dialer{NetDialer: core.Dialer(0), Config: cfg}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
