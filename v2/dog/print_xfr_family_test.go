@@ -2,40 +2,16 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package tdns
+package dog
 
 import (
-	"io"
 	"net"
-	"os"
 	"strings"
 	"testing"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
-
-// captureStdoutForTest returns what f writes to os.Stdout. ZoneTransferPrint
-// reports its failures with fmt.Printf, so the wording is only observable here.
-func captureStdoutForTest(t *testing.T, f func()) string {
-	t.Helper()
-	old := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("pipe: %v", err)
-	}
-	os.Stdout = w
-	defer func() { os.Stdout = old }()
-	done := make(chan string, 1)
-	go func() {
-		b, _ := io.ReadAll(r)
-		done <- string(b)
-	}()
-	f()
-	w.Close()
-	os.Stdout = old
-	return <-done
-}
 
 // A transfer restricted to a family dials before transfer.In. When that dial
 // fails the message must say so: "Error from transfer.In" would name a call
@@ -50,11 +26,10 @@ func TestZoneTransferPrintRestrictedDialFailureSaysSo(t *testing.T) {
 	defer l.Close()
 	upstream := l.Addr().String()
 
-	var xerr error
-	out := captureStdoutForTest(t, func() {
-		xerr = ZoneTransferPrint("example.org.", upstream, 0, dns.TypeAXFR,
-			map[string]string{core.OptionAddrFamily: "4"}, "", "", "", nil)
-	})
+	var b strings.Builder
+	xerr := ZoneTransferPrint(&b, "example.org.", upstream, 0, dns.TypeAXFR,
+		map[string]string{core.OptionAddrFamily: "4"}, "", "", "", nil, false)
+	out := b.String()
 	if xerr == nil {
 		t.Fatalf("-4 transfer from the IPv6 address %s succeeded; output: %q", upstream, out)
 	}
@@ -76,11 +51,10 @@ func TestZoneTransferPrintUnrestrictedFailureIsFromIn(t *testing.T) {
 	upstream := l.Addr().String()
 	l.Close() // nothing listens here now: the connect is refused
 
-	var xerr error
-	out := captureStdoutForTest(t, func() {
-		xerr = ZoneTransferPrint("example.org.", upstream, 0, dns.TypeAXFR,
-			map[string]string{}, "", "", "", nil)
-	})
+	var b strings.Builder
+	xerr := ZoneTransferPrint(&b, "example.org.", upstream, 0, dns.TypeAXFR,
+		map[string]string{}, "", "", "", nil, false)
+	out := b.String()
 	if xerr == nil {
 		t.Fatalf("transfer from a closed port succeeded; output: %q", out)
 	}
@@ -95,11 +69,10 @@ func TestZoneTransferPrintUnrestrictedFailureIsFromIn(t *testing.T) {
 // A bad family in the option map stops the transfer before any dial rather
 // than falling back to dual-stack.
 func TestZoneTransferPrintRejectsBadFamily(t *testing.T) {
-	var xerr error
-	out := captureStdoutForTest(t, func() {
-		xerr = ZoneTransferPrint("example.org.", "127.0.0.1:1", 0, dns.TypeAXFR,
-			map[string]string{core.OptionAddrFamily: "7"}, "", "", "", nil)
-	})
+	var b strings.Builder
+	xerr := ZoneTransferPrint(&b, "example.org.", "127.0.0.1:1", 0, dns.TypeAXFR,
+		map[string]string{core.OptionAddrFamily: "7"}, "", "", "", nil, false)
+	out := b.String()
 	if xerr == nil || !strings.Contains(out, "unknown address family") {
 		t.Errorf("err=%v output=%q, want a refusal naming the family", xerr, out)
 	}

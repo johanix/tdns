@@ -16,6 +16,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// DefaultImrCfgFile is where tdns-imr reads its configuration, and so where
+// the trust anchors it uses are named.
+const DefaultImrCfgFile = "/etc/tdns/tdns-imr.yaml"
+
 // LoadDefaultTrustAnchors resolves which trust anchors to use for a
 // standalone caller (typically dog +sigchase) following this priority
 // chain:
