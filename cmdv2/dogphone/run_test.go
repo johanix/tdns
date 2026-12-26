@@ -124,12 +124,12 @@ func TestErrors(t *testing.T) {
 		{Args: []string{"example.net"}}, // no resolver
 		{Args: []string{"@127.0.0.1", "example.net", "+nosuchoption"}},
 	} {
-		if resp := runJSON(t, runs.new(), rq); resp.Error == "" || resp.Answer != nil {
+		if resp := runJSON(t, runs.new(), rq); resp.Error == "" || resp.Answer != nil || resp.Warnings == nil {
 			t.Errorf("%q: response %+v, want an error", rq.Args, resp)
 		}
 	}
-	if resp := runs.run(runs.new(), []byte("{"), nil); resp.Error == "" {
-		t.Error("broken JSON: no error")
+	if resp := runs.run(runs.new(), []byte("{"), nil); resp.Error == "" || resp.Warnings == nil {
+		t.Errorf("broken JSON: response %+v, want an error", resp)
 	}
 }
 

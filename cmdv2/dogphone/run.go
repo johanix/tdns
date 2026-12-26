@@ -72,12 +72,12 @@ func (t *table) run(id uint64, request []byte, resolvers []string) dogjson.Respo
 	r, ok := t.live[id]
 	t.mu.Unlock()
 	if !ok {
-		return dogjson.Response{Error: fmt.Sprintf("no run has the id %d", id)}
+		return dogjson.Failed(fmt.Sprintf("no run has the id %d", id))
 	}
 	defer t.end(id)
 	var rq Request
 	if err := json.Unmarshal(request, &rq); err != nil {
-		return dogjson.Response{Error: err.Error()}
+		return dogjson.Failed(err.Error())
 	}
 	return rq.run(r.ctx, resolvers)
 }
@@ -87,12 +87,12 @@ func (t *table) run(id uint64, request []byte, resolvers []string) dogjson.Respo
 func (rq Request) run(ctx context.Context, resolvers []string) (resp dogjson.Response) {
 	defer func() {
 		if p := recover(); p != nil {
-			resp = dogjson.Response{Error: fmt.Sprintf("dog failed: %v", p)}
+			resp = dogjson.Failed(fmt.Sprintf("dog failed: %v", p))
 		}
 	}()
 	resolver, err := pickResolver(resolvers, rq.IPv4Only, rq.IPv6Only)
 	if err != nil && !namesServer(rq.Args) {
-		return dogjson.Response{Error: err.Error()}
+		return dogjson.Failed(err.Error())
 	}
 	var out, errOut strings.Builder
 	results, err := dog.Request{

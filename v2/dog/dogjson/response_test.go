@@ -5,6 +5,7 @@
 package dogjson
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -55,5 +56,13 @@ func TestChainSteps(t *testing.T) {
 	}
 	if c.Zone != "net." || c.Status != "secure" {
 		t.Errorf("zone %q, status %q", c.Zone, c.Status)
+	}
+}
+
+// A query that failed says nothing about which records the name has.
+func TestFailedAnswerStep(t *testing.T) {
+	leaf := dog.ChainLeaf{Qname: "a.net.", Qtype: dns.TypeA, Err: errors.New("SERVFAIL"), Notes: []string{"failed"}}
+	if s := answerStep(leaf); len(s.Lines) != 0 || len(s.Notes) != 1 {
+		t.Errorf("step %+v, want only the note", s)
 	}
 }
