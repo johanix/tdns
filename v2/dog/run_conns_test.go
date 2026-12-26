@@ -23,16 +23,25 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
-// dohServer answers DoH over HTTP/2 or HTTP/3 with an empty answer. The func
-// gives how many connections it has had, and how many are open.
-func dohServer(t *testing.T, h3 bool) (string, func() (had, open int32)) {
+// dohServer answers DoH over HTTP/2 or HTTP/3 with an empty answer, and a query
+// for slow.example not at all: that one goes to the channel. The func gives how many connections it has had, and how many are open.
+func dohServer(t *testing.T, h3 bool) (string, <-chan struct{}, func() (had, open int32)) {
 	t.Helper()
 	var had, open atomic.Int32
+	slow, done := make(chan struct{}, 100), make(chan struct{})
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		body, _ := io.ReadAll(req.Body)
 		q := new(dns.Msg)
 		if err := q.Unpack(body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if q.Question[0].Name == "slow.example." {
+			slow <- struct{}{}
+			select {
+			case <-req.Context().Done():
+			case <-done:
+			}
 			return
 		}
 		packed, _ := new(dns.Msg).SetReply(q).Pack()
@@ -51,7 +60,7 @@ func dohServer(t *testing.T, h3 bool) (string, func() (had, open int32)) {
 		}
 	}
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(done); srv.Close() })
 	addr := srv.Listener.Addr().String()
 	if h3 {
 		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -69,28 +78,42 @@ func dohServer(t *testing.T, h3 bool) (string, func() (had, open int32)) {
 		t.Cleanup(func() { _ = s.Close(); _ = pc.Close() })
 		addr = pc.LocalAddr().String()
 	}
-	return addr, func() (int32, int32) { return had.Load(), open.Load() }
+	return addr, slow, func() (int32, int32) { return had.Load(), open.Load() }
 }
 
-// TestRunLeavesNoConnection: a run closes the DoH connections it made.
+// TestRunLeavesNoConnection: a run closes the DoH connections it made, also
+// when the query was cancelled or timed out.
 func TestRunLeavesNoConnection(t *testing.T) {
 	for _, h3 := range []bool{false, true} {
-		for _, args := range [][]string{{"www.example", "www2.example"}, {"www.example", "+sigchase"}} {
+		for _, args := range [][]string{
+			{"www.example", "www2.example"},
+			{"www.example", "+sigchase"},
+			{"slow.example", "+time=1"},
+			{"slow.example", "+time=20"}, // cancelled
+		} {
+			cancelled := args[1] == "+time=20"
 			if h3 {
 				args = append(args, "+h3")
 			}
 			t.Run(strings.Join(args, " "), func(t *testing.T) {
-				addr, conns := dohServer(t, h3)
-				_, err := Request{Args: append([]string{"@https://" + addr}, args...)}.Run(t.Context(), io.Discard, io.Discard)
-				if err != nil {
-					t.Fatal(err)
+				addr, slow, conns := dohServer(t, h3)
+				for range 5 {
+					ctx, cancel := context.WithCancel(t.Context())
+					if cancelled {
+						go func() { <-slow; cancel() }()
+					}
+					_, err := Request{Args: append([]string{"@https://" + addr}, args...)}.Run(ctx, io.Discard, io.Discard)
+					cancel()
+					if (err != nil) != (args[0] == "slow.example") {
+						t.Fatalf("error %v", err)
+					}
 				}
 				had, open := conns()
 				for end := time.Now().Add(2 * time.Second); open != 0 && time.Now().Before(end); _, open = conns() {
 					time.Sleep(10 * time.Millisecond)
 				}
 				if had == 0 || open != 0 {
-					t.Errorf("%d of %d connections are open after the run", open, had)
+					t.Errorf("%d of %d connections are open after the runs", open, had)
 				}
 			})
 		}
