@@ -54,6 +54,11 @@ func TestAuthTransportsFails(t *testing.T) {
 		t.Errorf("first fail %+v, want its query and the client's", f)
 	}
 
+	// The cache-only report has no way to ask for them, and does not have them.
+	if rep := ImrAuthTransportsSnapshot(imr.Cache, filter, "", false); len(rep.Rows) != 1 || rep.Rows[0].Fails != nil {
+		t.Errorf("the cache-only report is %+v, want one row without fails", rep)
+	}
+
 	// A smaller number holds for the report at once, and 0 leaves only the count.
 	for n, notItemised := range map[int]uint64{1: 2, 0: 4} {
 		imr.SetAuthFailDetails(&n)
@@ -94,5 +99,34 @@ func TestValidateAuthFailDetails(t *testing.T) {
 	}
 	if err := (ImrTuningConf{}).ValidateAuthFailDetails(); err != nil {
 		t.Errorf("unset: %v", err)
+	}
+}
+
+// A value from an embedding program, which nothing validated, is moved into
+// the range: the report with a negative one panicked.
+func TestSetAuthFailDetailsOutOfRange(t *testing.T) {
+	imr := runningImr(t, ImrEngineConf{})
+	imr.Cache.GetOrCreateAuthServer("ns1.example.net.")
+	for n, want := range map[int]int{-1: 0, cache.MaxAuthFailDetails + 1: cache.MaxAuthFailDetails} {
+		imr.SetAuthFailDetails(&n)
+		if rep := imr.AuthTransportsSnapshot(nil, "", false, true); rep.FailDetails == nil || *rep.FailDetails != want {
+			t.Errorf("set to %d: the report says %v, want %d", n, rep.FailDetails, want)
+		}
+	}
+}
+
+// An evicted server's fails are counted without details, so the evicted row
+// itemises none of them.
+func TestEvictedFailsAreNotItemised(t *testing.T) {
+	imr := runningImr(t, ImrEngineConf{})
+	imr.Cache.SetAuthServerSlots(1)
+	imr.Cache.SetAuthServerHold(0)
+	for _, ns := range []string{"ns1.example.net.", "ns2.example.net.", "ns3.example.net."} {
+		imr.Cache.GetOrCreateAuthServer(ns).RecordFail(cache.FailKey{Zone: "a.example.", Transport: core.TransportDo53, Addr: "192.0.2.1",
+			Kind: cache.FailTimeout}, cache.FailQuery{}, false, errors.New("i/o timeout"), 10)
+	}
+	rep := imr.AuthTransportsSnapshot(nil, "", false, true)
+	if ev := rep.Evicted; ev == nil || ev.FailedTotal == 0 || ev.FailsNotItemised != ev.FailedTotal || ev.Fails != nil {
+		t.Errorf("evicted row %+v, want its fails counted as not itemised", ev)
 	}
 }

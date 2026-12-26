@@ -197,7 +197,7 @@ func ParseServerFilter(specs []string) ([]string, error) {
 // selection, as with the client counters: clearing only the selected servers
 // would let an operator believe a new period had started when it had not.
 func ImrAuthTransportsSnapshot(rc *cache.RRsetCacheT, filter []string, zone string, reset bool) ImrAuthTransportsReport {
-	return authTransportsSnapshot(rc, nil, filter, zone, reset, false)
+	return withoutFails(authTransportsSnapshot(rc, nil, filter, zone, reset, false))
 }
 
 // AuthTransportsSnapshot is ImrAuthTransportsSnapshot for the resolver's
@@ -210,13 +210,14 @@ func ImrAuthTransportsSnapshot(rc *cache.RRsetCacheT, filter []string, zone stri
 func (imr *Imr) AuthTransportsSnapshot(filter []string, zone string, reset, fails bool) ImrAuthTransportsReport {
 	rep := authTransportsSnapshot(imr.Cache, imr.RedirectTargetServers(), filter, zone, reset, imr.DetailedTransportStats())
 	if !fails {
-		for i := range rep.Rows {
-			rep.Rows[i].Fails, rep.Rows[i].FailsNotItemised = nil, 0
-		}
-		return rep
+		return withoutFails(rep)
 	}
 	limit := imr.AuthFailDetails()
 	rep.FailDetails = &limit
+	if rep.Evicted != nil {
+		// An evicted server's fails are counted, without details.
+		rep.Evicted.FailsNotItemised = rep.Evicted.FailedTotal
+	}
 	for i := range rep.Rows {
 		row := &rep.Rows[i]
 		row.Fails = row.Fails[:min(limit, len(row.Fails))]
@@ -224,6 +225,15 @@ func (imr *Imr) AuthTransportsSnapshot(filter []string, zone string, reset, fail
 		for _, f := range row.Fails {
 			row.FailsNotItemised -= f.Count
 		}
+	}
+	return rep
+}
+
+// withoutFails is rep without what the failed attempts were, which a report
+// carries only when asked: it names clients and what they looked up.
+func withoutFails(rep ImrAuthTransportsReport) ImrAuthTransportsReport {
+	for i := range rep.Rows {
+		rep.Rows[i].Fails = nil
 	}
 	return rep
 }

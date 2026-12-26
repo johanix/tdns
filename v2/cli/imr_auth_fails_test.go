@@ -34,6 +34,18 @@ func TestFormatAuthFails(t *testing.T) {
 		t.Errorf("want the rest counted, and no line for a server without fails:\n%s", out)
 	}
 
+	// The evicted servers' fails are counted, also when there are no others.
+	evicted := tdns.ImrAuthTransportsReport{FailDetails: &kept, EvictedServers: 3, Evicted: &tdns.ImrAuthTransportsRow{FailedTotal: 7}}
+	if out := formatAuthFails(evicted, "label"); strings.Join(strings.Fields(lineStarting(out, "(3 evicted)")), " ") != "(3 evicted) (not itemised) 7" {
+		t.Errorf("evicted fails only:\n%s", out)
+	}
+	// A name asked for over the API can hold anything.
+	raw := tdns.ImrAuthTransportsReport{FailDetails: &kept, Rows: []tdns.ImrAuthTransportsRow{{Server: "ns.example.", Shared: true, FailedTotal: 1,
+		Fails: []tdns.ImrAuthFail{{Zone: "a.example.", Count: 1, Qname: "a\tb\n.", Qtype: "A", ClientQname: "\x1b[2J.", ClientQtype: "A", Client: "imr query"}}}}}
+	if out := formatAuthFails(raw, "label"); strings.ContainsAny(out, "\t\x1b") || !strings.Contains(out, "a?b?. A") || !strings.Contains(out, "?[2J. A from imr query") {
+		t.Errorf("control characters in names: %q", out)
+	}
+
 	kept = 0
 	if out := formatAuthFails(rep, "label"); !strings.Contains(out, "keeps no fail details") {
 		t.Errorf("with 0 kept: %q", out)

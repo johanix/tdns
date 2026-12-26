@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 
 	tdns "github.com/johanix/tdns/v2"
 	"github.com/miekg/dns"
@@ -433,7 +434,7 @@ func formatAuthFails(rep tdns.ImrAuthTransportsReport, sortBy string) string {
 				zone = "?"
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s %s\t%s\t%s\n", label, zone, f.Transport, f.Addr, f.Kind,
-				f.Count, f.Probes, f.Last.Format("2006-01-02 15:04:05"), f.Qname, f.Qtype, authFailFor(f), f.Error)
+				f.Count, f.Probes, f.Last.Format("2006-01-02 15:04:05"), printable(f.Qname), f.Qtype, authFailFor(f), f.Error)
 			label, any = "", true
 		}
 		if r.FailsNotItemised > 0 {
@@ -441,11 +442,27 @@ func formatAuthFails(rep tdns.ImrAuthTransportsReport, sortBy string) string {
 			any = true
 		}
 	}
+	if ev := rep.Evicted; ev != nil && ev.FailedTotal > 0 {
+		fmt.Fprintf(tw, "(%d evicted)\t(not itemised)\t\t\t\t%d\t\t\t\t\t\n", rep.EvictedServers, ev.FailedTotal)
+		any = true
+	}
 	if !any {
 		return "\nNo failed attempts.\n"
 	}
 	tw.Flush()
 	return "\n" + trimLineEnds(b.String())
+}
+
+// printable is s with what does not print replaced, so that a name cannot
+// break the table or reach the terminal as control codes. Names off the wire
+// are escaped already; one asked for over the API is as it was typed.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return '?'
+		}
+		return r
+	}, s)
 }
 
 // authFailFor says whose question the latest attempt of a fail was for.
@@ -457,7 +474,7 @@ func authFailFor(f tdns.ImrAuthFail) string {
 	if client == "" {
 		client = "?"
 	}
-	return fmt.Sprintf("%s %s from %s", f.ClientQname, f.ClientQtype, client)
+	return fmt.Sprintf("%s %s from %s", printable(f.ClientQname), f.ClientQtype, printable(client))
 }
 
 // authServerLabel is the server's name, marked when the row is a stub zone's

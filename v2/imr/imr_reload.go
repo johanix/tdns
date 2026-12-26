@@ -582,7 +582,9 @@ func (imr *Imr) AuthFailDetails() int {
 
 // SetAuthFailDetails sets that number, nil for the default: at start from the
 // config, and by a reload. A server's list is cut to a smaller number at its
-// next fail, and in the report at once.
+// next fail, and in the report at once. An embedding program's value has not
+// been through ValidateAuthFailDetails: one out of range is moved to the
+// nearest that is allowed.
 func (imr *Imr) SetAuthFailDetails(n *int) {
 	if imr == nil {
 		return
@@ -591,7 +593,7 @@ func (imr *Imr) SetAuthFailDetails(n *int) {
 		imr.authFailDetails.Store(cache.DefaultAuthFailDetails)
 		return
 	}
-	imr.authFailDetails.Store(int64(*n))
+	imr.authFailDetails.Store(int64(min(max(*n, 0), cache.MaxAuthFailDetails)))
 }
 
 // imrTuningEqual compares two tuning blocks by value. Written out rather than
