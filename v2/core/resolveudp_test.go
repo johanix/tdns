@@ -34,8 +34,8 @@ func silentResolver(t *testing.T) <-chan struct{} {
 // TestDoQLookupStopsWhenCancelled: a cancel during the lookup of the server's
 // name ends a DoQ exchange, whatever the family.
 func TestDoQLookupStopsWhenCancelled(t *testing.T) {
-	asked := silentResolver(t)
 	for _, fam := range []AddrFamily{FamilyAny, FamilyIPv4, FamilyIPv6} {
+		asked := silentResolver(t) // its own: a lookup may dial more than once
 		ctx, cancel := context.WithCancel(t.Context())
 		go func() { <-asked; cancel() }()
 		m := new(dns.Msg)
@@ -56,7 +56,7 @@ func TestDoQLookupStopsWhenCancelled(t *testing.T) {
 // TestResolveUDPAddrIsNets: the address is the one net.ResolveUDPAddr gives.
 func TestResolveUDPAddrIsNets(t *testing.T) {
 	for _, hostPort := range []string{"localhost:853", "192.0.2.1:853", "[2001:db8::1]:853", "[::ffff:192.0.2.1]:853",
-		"[fe80::1%lo0]:853", "192.0.2.1", "192.0.2.1:none"} {
+		"[fe80::1%lo0]:853", "192.0.2.1", "192.0.2.1:none", ":853"} {
 		for _, fam := range []AddrFamily{FamilyAny, FamilyIPv4, FamilyIPv6} {
 			want, wantErr := net.ResolveUDPAddr(fam.Network("udp"), hostPort)
 			got, err := ResolveUDPAddr(t.Context(), fam, hostPort)
