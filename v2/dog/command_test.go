@@ -7,6 +7,7 @@ package dog
 import (
 	"io"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -76,9 +77,10 @@ func TestOptionTable(t *testing.T) {
 // What the rules say dog refuses, Run refuses, before it contacts anything.
 func TestRulesAreEnforced(t *testing.T) {
 	sample := map[string]string{"+pin": "=AAAA", "+cafile": "=/nonexistent/ca", "+cert": "=/nonexistent/c", "+key": "=/nonexistent/k"}
+	ruleError := regexp.MustCompile(`\+discover|encrypted transport|transport options|not with Do|given together|choose ONE|only one of`)
 	refused := func(options ...string) {
 		t.Helper()
-		words := []string{"@dns.example", "www.example"}
+		words := []string{"@192.0.2.1", "www.example"}
 		for _, o := range options {
 			words = append(words, o+sample[o])
 		}
@@ -89,7 +91,7 @@ func TestRulesAreEnforced(t *testing.T) {
 			c.Request.Resolver = "127.0.0.1"
 			_, err = c.Request.Run(ctx, io.Discard, io.Discard)
 		}
-		if err == nil || strings.Contains(err.Error(), "no such file") || len(asked()) > 0 {
+		if err == nil || !ruleError.MatchString(err.Error()) || len(asked()) > 0 {
 			t.Errorf("%q: error %v, contacted %q; want it refused for the rule", options, err, asked())
 		}
 	}

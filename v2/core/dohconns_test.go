@@ -7,7 +7,11 @@ package core
 import (
 	"errors"
 	"net"
+	"net/netip"
+	"strings"
 	"testing"
+
+	"github.com/miekg/dns"
 )
 
 // TestCloseReachesALateDial: a connection whose dial ends after the client was
@@ -30,5 +34,14 @@ func TestCloseReachesALateDial(t *testing.T) {
 	c.Close()
 	if _, err := c.dialDoH(t.Context(), "tcp", l.Addr().String()); !errors.Is(err, net.ErrClosed) {
 		t.Errorf("a dial after Close: %v, want net.ErrClosed", err)
+	}
+}
+
+// A client's own Dialer would not ask the DialCheck, so the two are refused.
+func TestDialCheckRefusesAnotherDialer(t *testing.T) {
+	ctx := WithDialCheck(t.Context(), func(netip.AddrPort) error { return nil })
+	_, _, _, err := exchangeCancellable(ctx, &dns.Client{Dialer: &net.Dialer{}}, new(dns.Msg), "127.0.0.1:1")
+	if err == nil || !strings.Contains(err.Error(), "its own Dialer") {
+		t.Errorf("error %v, want the client refused", err)
 	}
 }

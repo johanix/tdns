@@ -44,7 +44,7 @@ var Options = []Option{
 	{Name: "+h3", Label: "H3", Help: "DNS over HTTPS, over HTTP/3"},
 	{Name: "+doq", Aliases: []string{"+quic"}, Label: "DoQ", Help: "DNS over QUIC"},
 	{Name: "+discover", Value: "[udp|dot|doq|doh|h3|list]", Label: "Auto", Help: "Ask the server which transports it offers, and use the best"},
-	{Name: "+ddrstrict", Label: "Verified endpoints only", Help: "Refuse a resolver's endpoints that are not verified"},
+	{Name: "+ddrstrict", Label: "Strict discovery", Help: "Refuse a resolver's endpoints that are neither verified nor opportunistic (RFC 9462)"},
 
 	{Name: "+time", Aliases: []string{"+timeout"}, Value: "seconds", Label: "Timeout", Help: "How long to wait for each attempt"},
 	{Name: "+tries", Value: "N", Label: "Attempts", Help: "How many times to ask"},
@@ -68,7 +68,9 @@ var Options = []Option{
 }
 
 // Rule is a combination of options dog refuses. The names are those in Options, and -4 and -6; no transport
-// option is plain DNS over UDP.
+// option is plain DNS over UDP. A transport that the server's URL chose counts
+// as its option: "+pin" is allowed with @https://..., as Command.Transport is
+// DoH.
 type Rule struct {
 	Option string   `json:"option"`
 	Not    []string `json:"not,omitempty"`   // refused beside any of these

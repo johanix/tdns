@@ -151,7 +151,10 @@ func ExchangeCtx(ctx context.Context, c DNSClienter, msg *dns.Msg, server string
 // the plain Exchange) skips the watcher goroutine entirely, so the
 // non-cancellable path costs exactly what it did before.
 func exchangeCancellable(ctx context.Context, client *dns.Client, msg *dns.Msg, addr string) (*dns.Msg, time.Duration, string, error) {
-	if HasDialCheck(ctx) && client.Dialer == nil {
+	if HasDialCheck(ctx) {
+		if client.Dialer != nil {
+			return nil, 0, "", errors.New("a client with its own Dialer cannot be used with a DialCheck, which it would bypass")
+		}
 		// A copy: the client may be in use by others.
 		checked := *client
 		checked.Dialer = Dialer(client.Timeout)
