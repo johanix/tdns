@@ -2,14 +2,7 @@ module github.com/johanix/tdns/v2/cli
 
 go 1.27
 
-replace (
-	github.com/johanix/tdns/v2 => ../
-	github.com/johanix/tdns/v2/algorithms => ../algorithms
-	github.com/johanix/tdns/v2/cache => ../cache
-	github.com/johanix/tdns/v2/core => ../core
-	github.com/johanix/tdns/v2/edns0 => ../edns0
-	github.com/johanix/tdns/v2/imr => ../imr
-)
+replace github.com/johanix/tdns/v2 => ../
 
 require (
 	github.com/c-bata/go-prompt v0.2.6
@@ -17,11 +10,6 @@ require (
 	github.com/go-playground/validator/v10 v10.22.1
 	github.com/gookit/goutil v0.6.15
 	github.com/johanix/tdns/v2 v2.0.0-00010101000000-000000000000
-	github.com/johanix/tdns/v2/algorithms v0.0.0-00010101000000-000000000000
-	github.com/johanix/tdns/v2/cache v0.0.0-20251209183459-2d9962c12f9f
-	github.com/johanix/tdns/v2/core v0.0.0-20251215204415-08e1f7d4ef39
-	github.com/johanix/tdns/v2/edns0 v0.0.0-00010101000000-000000000000
-	github.com/johanix/tdns/v2/imr v0.0.0-00010101000000-000000000000
 	github.com/miekg/dns v1.1.70
 	github.com/ryanuber/columnize v2.1.2+incompatible
 	github.com/spf13/afero v1.9.5

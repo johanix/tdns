@@ -2,14 +2,7 @@ module tdns-auth
 
 go 1.27
 
-replace (
-	github.com/johanix/tdns/v2 => ../../v2
-	github.com/johanix/tdns/v2/algorithms => ../../v2/algorithms
-	github.com/johanix/tdns/v2/cache => ../../v2/cache
-	github.com/johanix/tdns/v2/core => ../../v2/core
-	github.com/johanix/tdns/v2/edns0 => ../../v2/edns0
-	github.com/johanix/tdns/v2/imr => ../../v2/imr
-)
+replace github.com/johanix/tdns/v2 => ../../v2
 
 require (
 	github.com/johanix/dnssec-algorithms v0.0.0-20261111143226-7198849ded4b
@@ -28,11 +21,6 @@ require (
 	github.com/gookit/goutil v0.6.15 // indirect
 	github.com/gorilla/mux v1.8.1 // indirect
 	github.com/hashicorp/hcl v1.0.0 // indirect
-	github.com/johanix/tdns/v2/algorithms v0.0.0-00010101000000-000000000000 // indirect
-	github.com/johanix/tdns/v2/cache v0.0.0-20251209183459-2d9962c12f9f // indirect
-	github.com/johanix/tdns/v2/core v0.0.0-20251215204415-08e1f7d4ef39 // indirect
-	github.com/johanix/tdns/v2/edns0 v0.0.0-00010101000000-000000000000 // indirect
-	github.com/johanix/tdns/v2/imr v0.0.0-00010101000000-000000000000 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/miekg/dns v1.1.70 // indirect
