@@ -26,4 +26,8 @@
 // dns.RegisterAlgorithm are undefined).
 //
 // With both in place, Example compiles in your module as it stands.
+//
+// These packages used to be modules of their own. A program that requires
+// them as such first drops those lines, and any replace for them, from its
+// go.mod: with both, an import is ambiguous. Then run go mod tidy.
 package imr
