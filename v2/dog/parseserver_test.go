@@ -1,7 +1,7 @@
 /*
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
-package main
+package dog
 
 import (
 	"testing"
@@ -152,7 +152,7 @@ func TestChaserOptionsTakeH3(t *testing.T) {
 		if h3 {
 			options["h3"] = "true"
 		}
-		c := core.NewDNSClient(core.TransportDoH, "443", nil, chaserOptions(options)...)
+		c := core.NewDNSClient(core.TransportDoH, "443", nil, chaserOptions(options, core.FamilyAny)...)
 		if c.HTTP3 != h3 {
 			t.Errorf("+h3 %v: the chaser's client speaks HTTP/3: %v", h3, c.HTTP3)
 		}

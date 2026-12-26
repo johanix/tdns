@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package main
+package dog
 
 import (
 	"strings"
@@ -85,20 +85,20 @@ func TestBuildQueries(t *testing.T) {
 		reverse  []string
 		names    []string
 		explicit uint16
-		want     []query
+		want     []Query
 	}{
 		{"name defaults to A", nil, []string{"www.example.com"}, 0,
-			[]query{{"www.example.com.", dns.TypeA}}},
+			[]Query{{"www.example.com.", dns.TypeA}}},
 		{"-x defaults to PTR", []string{"192.0.2.1"}, nil, 0,
-			[]query{{"1.2.0.192.in-addr.arpa.", dns.TypePTR}}},
+			[]Query{{"1.2.0.192.in-addr.arpa.", dns.TypePTR}}},
 		// Each defaults on its own, -x first.
 		{"mixed", []string{"192.0.2.1"}, []string{"www.example.com"}, 0,
-			[]query{{"1.2.0.192.in-addr.arpa.", dns.TypePTR}, {"www.example.com.", dns.TypeA}}},
+			[]Query{{"1.2.0.192.in-addr.arpa.", dns.TypePTR}, {"www.example.com.", dns.TypeA}}},
 		// A type given replaces both defaults.
 		{"explicit type wins", []string{"192.0.2"}, []string{"example.com"}, dns.TypeSOA,
-			[]query{{"2.0.192.in-addr.arpa.", dns.TypeSOA}, {"example.com.", dns.TypeSOA}}},
+			[]Query{{"2.0.192.in-addr.arpa.", dns.TypeSOA}, {"example.com.", dns.TypeSOA}}},
 		{"repeated -x keeps order", []string{"192.0.2.1", "2001:db8::1"}, nil, 0,
-			[]query{
+			[]Query{
 				{"1.2.0.192.in-addr.arpa.", dns.TypePTR},
 				{"1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.", dns.TypePTR},
 			}},
@@ -123,57 +123,5 @@ func TestBuildQueries(t *testing.T) {
 	// One bad -x fails the run before anything is sent.
 	if qs, err := buildQueries([]string{"192.0.2.1", "nope"}, []string{"example.com"}, 0); err == nil {
 		t.Errorf("a bad -x gave %v and no error", qs)
-	}
-}
-
-// -x must be a real flag that takes a value, repeatable, and cobra must take
-// it anywhere among dog's other arguments, leaving "+options", "@server" and
-// the type alone.
-func TestDashXIsAFlag(t *testing.T) {
-	fs := rootCmd.PersistentFlags()
-	if fs.ShorthandLookup("x") == nil {
-		t.Fatal("no -x flag registered")
-	}
-	t.Cleanup(func() { reverseAddrs = nil })
-
-	for _, tc := range []struct {
-		args       []string
-		want       []string
-		wantRemain []string
-	}{
-		{[]string{"-x", "192.0.2.1"}, []string{"192.0.2.1"}, nil},
-		{[]string{"@192.0.2.53", "-x", "2001:db8::1", "+short"}, []string{"2001:db8::1"}, []string{"@192.0.2.53", "+short"}},
-		{[]string{"-x", "192.0.2.1", "-x", "192.0.2.2", "NS"}, []string{"192.0.2.1", "192.0.2.2"}, []string{"NS"}},
-		{[]string{"--reverse", "192.0.2", "SOA"}, []string{"192.0.2"}, []string{"SOA"}},
-		{[]string{"-x192.0.2.1", "www.example.com"}, []string{"192.0.2.1"}, []string{"www.example.com"}},
-	} {
-		reverseAddrs = nil
-		if err := fs.Parse(tc.args); err != nil {
-			t.Errorf("Parse(%v): %v", tc.args, err)
-			continue
-		}
-		if strings.Join(reverseAddrs, " ") != strings.Join(tc.want, " ") {
-			t.Errorf("Parse(%v): -x values %v, want %v", tc.args, reverseAddrs, tc.want)
-		}
-		if got := fs.Args(); strings.Join(got, " ") != strings.Join(tc.wantRemain, " ") {
-			t.Errorf("Parse(%v): remaining args %v, want %v", tc.args, got, tc.wantRemain)
-		}
-	}
-}
-
-func TestHelpDocumentsDashX(t *testing.T) {
-	for _, want := range []string{"-x addr, --reverse addr", "[name | -x addr]", "Reverse lookups:"} {
-		if !strings.Contains(rootCmd.Long, want) {
-			t.Errorf("dog -h does not mention %q", want)
-		}
-	}
-	guide, err := readGuideAppDog()
-	if err != nil {
-		t.Skipf("guide/app-dog.md not readable from here: %v", err)
-	}
-	for _, want := range []string{"`-x`/`--reverse <addr>`", "### `-x`"} {
-		if !strings.Contains(guide, want) {
-			t.Errorf("guide/app-dog.md does not mention %q", want)
-		}
 	}
 }

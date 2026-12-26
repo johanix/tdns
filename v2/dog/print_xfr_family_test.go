@@ -5,6 +5,7 @@
 package dog
 
 import (
+	"context"
 	"net"
 	"strings"
 	"testing"
@@ -27,7 +28,7 @@ func TestZoneTransferPrintRestrictedDialFailureSaysSo(t *testing.T) {
 	upstream := l.Addr().String()
 
 	var b strings.Builder
-	xerr := ZoneTransferPrint(&b, "example.org.", upstream, 0, dns.TypeAXFR,
+	xerr := ZoneTransferPrint(context.Background(), &b, "example.org.", upstream, 0, dns.TypeAXFR,
 		map[string]string{core.OptionAddrFamily: "4"}, "", "", "", nil, false)
 	out := b.String()
 	if xerr == nil {
@@ -52,7 +53,7 @@ func TestZoneTransferPrintUnrestrictedFailureIsFromIn(t *testing.T) {
 	l.Close() // nothing listens here now: the connect is refused
 
 	var b strings.Builder
-	xerr := ZoneTransferPrint(&b, "example.org.", upstream, 0, dns.TypeAXFR,
+	xerr := ZoneTransferPrint(context.Background(), &b, "example.org.", upstream, 0, dns.TypeAXFR,
 		map[string]string{}, "", "", "", nil, false)
 	out := b.String()
 	if xerr == nil {
@@ -70,7 +71,7 @@ func TestZoneTransferPrintUnrestrictedFailureIsFromIn(t *testing.T) {
 // than falling back to dual-stack.
 func TestZoneTransferPrintRejectsBadFamily(t *testing.T) {
 	var b strings.Builder
-	xerr := ZoneTransferPrint(&b, "example.org.", "127.0.0.1:1", 0, dns.TypeAXFR,
+	xerr := ZoneTransferPrint(context.Background(), &b, "example.org.", "127.0.0.1:1", 0, dns.TypeAXFR,
 		map[string]string{core.OptionAddrFamily: "7"}, "", "", "", nil, false)
 	out := b.String()
 	if xerr == nil || !strings.Contains(out, "unknown address family") {

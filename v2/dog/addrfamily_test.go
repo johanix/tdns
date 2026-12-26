@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package main
+package dog
 
 import (
 	"strings"
@@ -31,51 +31,6 @@ func TestAddrFamilyFromFlags(t *testing.T) {
 	}
 	if _, err := addrFamilyFromFlags(true, true); err == nil || !strings.Contains(err.Error(), "only one of -4 and -6") {
 		t.Errorf("both flags: error %v, want dig's wording", err)
-	}
-}
-
-// -4 and -6 must be real flags of the command, and cobra must take them
-// anywhere among dog's other arguments, including ahead of "+options", which
-// it must leave alone.
-func TestDashFourAndSixAreFlags(t *testing.T) {
-	fs := rootCmd.PersistentFlags()
-	for _, sh := range []string{"4", "6"} {
-		if fs.ShorthandLookup(sh) == nil {
-			t.Fatalf("no -%s flag registered", sh)
-		}
-	}
-	t.Cleanup(func() { ipv4Only, ipv6Only = false, false })
-
-	for _, tc := range []struct {
-		args       []string
-		v4, v6     bool
-		wantRemain []string
-	}{
-		{[]string{"-4", "@192.0.2.1", "example.com", "+dnssec"}, true, false, []string{"@192.0.2.1", "example.com", "+dnssec"}},
-		{[]string{"example.com", "-6", "+tcp"}, false, true, []string{"example.com", "+tcp"}},
-		{[]string{"-4", "-6"}, true, true, nil},
-		{[]string{"--ipv4", "example.com"}, true, false, []string{"example.com"}},
-		{[]string{"--ipv6", "example.com"}, false, true, []string{"example.com"}},
-	} {
-		ipv4Only, ipv6Only = false, false
-		if err := fs.Parse(tc.args); err != nil {
-			t.Errorf("Parse(%v): %v", tc.args, err)
-			continue
-		}
-		if ipv4Only != tc.v4 || ipv6Only != tc.v6 {
-			t.Errorf("Parse(%v): ipv4Only=%v ipv6Only=%v, want %v %v", tc.args, ipv4Only, ipv6Only, tc.v4, tc.v6)
-		}
-		if got := fs.Args(); strings.Join(got, " ") != strings.Join(tc.wantRemain, " ") {
-			t.Errorf("Parse(%v): remaining args %v, want %v", tc.args, got, tc.wantRemain)
-		}
-	}
-}
-
-func TestHelpDocumentsDashFourAndSix(t *testing.T) {
-	for _, want := range []string{"-4, --ipv4", "-6, --ipv6", "Address family:"} {
-		if !strings.Contains(rootCmd.Long, want) {
-			t.Errorf("dog -h does not mention %q", want)
-		}
 	}
 }
 
@@ -153,22 +108,18 @@ func TestPickNameserver(t *testing.T) {
 	}
 }
 
-func TestFamilyOptionsFromMap(t *testing.T) {
-	if got := familyOptions(map[string]string{}); got != nil {
-		t.Errorf("no family in the map gave %d client options, want none", len(got))
+func TestFamilyOptions(t *testing.T) {
+	if got := familyOptions(core.FamilyAny); got != nil {
+		t.Errorf("no family gave %d client options, want none", len(got))
 	}
-	for _, v := range []string{"4", "6"} {
-		opts := familyOptions(map[string]string{core.OptionAddrFamily: v})
+	for fam, want := range map[core.AddrFamily]string{core.FamilyIPv4: "udp4", core.FamilyIPv6: "udp6"} {
+		opts := familyOptions(fam)
 		if len(opts) != 1 {
-			t.Fatalf("family %q gave %d client options, want 1", v, len(opts))
+			t.Fatalf("%v gave %d client options, want 1", fam, len(opts))
 		}
-		want := "udp" + v
 		c := core.NewDNSClient(core.TransportDo53, "53", nil, opts...)
 		if c.DNSClientUDP.Net != want {
-			t.Errorf("family %q: UDP client net %q, want %q", v, c.DNSClientUDP.Net, want)
+			t.Errorf("%v: UDP client net %q, want %q", fam, c.DNSClientUDP.Net, want)
 		}
-	}
-	if got := addrFamilyFromOptions(map[string]string{core.OptionAddrFamily: "6"}); got != core.FamilyIPv6 {
-		t.Errorf("addrFamilyFromOptions(6) = %v", got)
 	}
 }
