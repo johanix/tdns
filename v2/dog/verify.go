@@ -124,7 +124,7 @@ func (r *run) daneTLSConfig(ctx context.Context, server, port string) (*tls.Conf
 	if err != nil {
 		return nil, fmt.Errorf("+tlsa: cannot determine system resolver: %v", err)
 	}
-	client := core.NewDNSClient(core.TransportDo53, "53", nil, familyOptions(r.family)...)
+	client := r.newClient(core.TransportDo53, "53", nil, familyOptions(r.family)...)
 	dss, taSource := r.loadChaserAnchors()
 	chaser := NewChaser(client, resolver, dss)
 	chaser.TrustAnchorSource = taSource
@@ -290,7 +290,7 @@ func fetchServerCerts(ctx context.Context, options map[string]string, fam core.A
 		return conn.(*tls.Conn).ConnectionState().PeerCertificates, nil
 	}
 	network := fam.Network("udp")
-	raddr, err := net.ResolveUDPAddr(network, addr)
+	raddr, err := core.ResolveUDPAddr(ctx, fam, addr)
 	if err != nil {
 		return nil, err
 	}

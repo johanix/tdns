@@ -423,6 +423,15 @@ func NewDNSClient(transport Transport, port string, tlsConfig *tls.Config, opts 
 // Satisfies the DNSClienter interface.
 func (c *DNSClient) TransportKind() Transport { return c.Transport }
 
+// CloseIdleConnections closes the connections a DoH client keeps for its next
+// query: with no limit over HTTP/2, so whoever makes a client for a few queries
+// calls it after them. The other transports keep none.
+func (c *DNSClient) CloseIdleConnections() {
+	if c.HTTPClient != nil {
+		c.HTTPClient.CloseIdleConnections()
+	}
+}
+
 // ExchangeResult describes what actually happened on the wire for an Exchange:
 // the transport that carried the returned response (Do53 vs Do53TCP after an
 // internal fallback) and whether a Do53/UDP response was TC=1 truncated and
