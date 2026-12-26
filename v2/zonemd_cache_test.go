@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/miekg/dns"
 )
 
@@ -169,8 +170,8 @@ func TestWireCacheDropsDepartedOwners(t *testing.T) {
 // invariant that makes the whole optimisation admissible.
 func TestWireCacheDoesNotChangeTheDigest(t *testing.T) {
 	text := buildZoneText("cache.example.", 120)
-	reference, err := ZoneDigestHex("cache.example.",
-		parseZoneRRs(t, "cache.example.", text), ZonemdSchemeSimple, ZonemdAlgSHA384)
+	reference, err := zonemd.DigestHex("cache.example.",
+		parseZoneRRs(t, "cache.example.", text), zonemd.SchemeSimple, zonemd.AlgSHA384)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +180,7 @@ func TestWireCacheDoesNotChangeTheDigest(t *testing.T) {
 		t.Run(fmt.Sprintf("budget=%d", budget), func(t *testing.T) {
 			zd := cacheTestZone(t, 120, budget)
 			// The published zone has a ZONEMD the reference zone does not --
-			// but ZoneDigest excludes the apex ZONEMD, so the two are digests
+			// but zonemd.Digest excludes the apex ZONEMD, so the two are digests
 			// of the same content. The serial has moved, though, so compare
 			// against a recomputation rather than the reference constant.
 			assertZonemdMatchesSnapshot(t, zd, "cached digest")
@@ -188,15 +189,15 @@ func TestWireCacheDoesNotChangeTheDigest(t *testing.T) {
 			zd.mu.Lock()
 			zd.ensureWorkingSet()
 			zd.setWorkingSetSOASerial(1)
-			got, derr := zd.zonemdDigestsLocked(ZonemdSchemeSimple, []uint8{ZonemdAlgSHA384})
+			got, derr := zd.zonemdDigestsLocked(zonemd.SchemeSimple, []uint8{zonemd.AlgSHA384})
 			zd.workingSet = nil
 			zd.mu.Unlock()
 			if derr != nil {
 				t.Fatal(derr)
 			}
-			if got[ZonemdAlgSHA384] != reference {
+			if got[zonemd.AlgSHA384] != reference {
 				t.Errorf("budget %d produced a different digest\n  got:  %s\n  want: %s",
-					budget, got[ZonemdAlgSHA384], reference)
+					budget, got[zonemd.AlgSHA384], reference)
 			}
 		})
 	}
@@ -207,7 +208,7 @@ func TestWireCacheDoesNotChangeTheDigest(t *testing.T) {
 func TestWireCacheRendersOncePerPublishForTwoAlgorithms(t *testing.T) {
 	zd := cacheTestZone(t, 100, 0)
 	zd.mu.Lock()
-	zd.zonemdAlgs = []uint8{ZonemdAlgSHA384, ZonemdAlgSHA512}
+	zd.zonemdAlgs = []uint8{zonemd.AlgSHA384, zonemd.AlgSHA512}
 	zd.mu.Unlock()
 	if _, err := zd.publishSync(); err != nil {
 		t.Fatal(err)
@@ -243,7 +244,7 @@ func TestVerificationDoesNotUseTheWireCache(t *testing.T) {
 	}
 	zd.mu.Unlock()
 
-	r, err := zd.VerifyZonemdOfPublished(VerifyZonemdOpts{})
+	r, err := zd.VerifyZonemdOfPublished(zonemd.VerifyOpts{})
 	if err != nil {
 		t.Fatalf("verifying: %v", err)
 	}
@@ -284,7 +285,7 @@ func benchmarkZonemdDigest(b *testing.B, budget int) {
 		zd.ensureWorkingSet()
 		zd.stageRRsetLocked("n0007.cache.example.",
 			mkRRset("n0007.cache.example.", dns.TypeA, rr))
-		if _, err := zd.zonemdDigestsLocked(ZonemdSchemeSimple, []uint8{ZonemdAlgSHA384}); err != nil {
+		if _, err := zd.zonemdDigestsLocked(zonemd.SchemeSimple, []uint8{zonemd.AlgSHA384}); err != nil {
 			zd.mu.Unlock()
 			b.Fatal(err)
 		}

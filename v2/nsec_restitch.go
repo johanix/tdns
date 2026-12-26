@@ -229,7 +229,7 @@ func chainPredecessor(chain []string, target string) (string, bool) {
 	}
 	// First index whose name is >= target.
 	i := sort.Search(len(chain), func(i int) bool {
-		return !canonicalOwnerLess(chain[i], target)
+		return !core.CanonicalNameLess(chain[i], target)
 	})
 	if i == 0 {
 		return chain[len(chain)-1], true

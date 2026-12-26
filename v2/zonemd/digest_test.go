@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package tdns
+package zonemd
 
 import (
 	"strings"
@@ -43,10 +43,10 @@ ns2.example.   3600   IN  AAAA    2001:db8::63
 	const want = "c68090d90a7aed716bc459f9340e3d7c1370d4d24b7e2fc3a1ddc0b9a87153b9" +
 		"a9713b3c9ae5cc27777f98b8e730044c"
 
-	got, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", zone),
-		ZonemdSchemeSimple, ZonemdAlgSHA384)
+	got, err := DigestHex("example.", parseZoneRRs(t, "example.", zone),
+		SchemeSimple, AlgSHA384)
 	if err != nil {
-		t.Fatalf("ZoneDigestHex: %v", err)
+		t.Fatalf("DigestHex: %v", err)
 	}
 	if got != want {
 		t.Fatalf("digest mismatch\n got: %s\nwant: %s", got, want)
@@ -95,10 +95,10 @@ non-apex      900    IN  ZONEMD  2018031900 1 1 616c6c6f776564206275742069676e6f
 	const want = "a3b69bad980a3504e1cffcb0fd6397f93848071c93151f552ae2f6b1711d4bd2" +
 		"d8b39808226d7b9db71e34b72077f8fe"
 
-	got, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", zone),
-		ZonemdSchemeSimple, ZonemdAlgSHA384)
+	got, err := DigestHex("example.", parseZoneRRs(t, "example.", zone),
+		SchemeSimple, AlgSHA384)
 	if err != nil {
-		t.Fatalf("ZoneDigestHex: %v", err)
+		t.Fatalf("DigestHex: %v", err)
 	}
 	if got != want {
 		t.Fatalf("digest mismatch\n got: %s\nwant: %s", got, want)
@@ -127,18 +127,18 @@ NS2.EXAMPLE.  3600   IN  AAAA    2001:db8::63
 		alg  uint8
 		want string
 	}{
-		{"sha384", ZonemdAlgSHA384,
+		{"sha384", AlgSHA384,
 			"62e6cf51b02e54b9b5f967d547ce43136792901f9f88e637493daaf401c92c27" +
 				"9dd10f0edb1c56f8080211f8480ee306"},
-		{"sha512", ZonemdAlgSHA512,
+		{"sha512", AlgSHA512,
 			"08cfa1115c7b948c4163a901270395ea226a930cd2cbcf2fa9a5e6eb85f37c8a" +
 				"4e114d884e66f176eab121cb02db7d652e0cc4827e7a3204f166b47e5613fd27"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", zone),
-				ZonemdSchemeSimple, tc.alg)
+			got, err := DigestHex("example.", parseZoneRRs(t, "example.", zone),
+				SchemeSimple, tc.alg)
 			if err != nil {
-				t.Fatalf("ZoneDigestHex: %v", err)
+				t.Fatalf("DigestHex: %v", err)
 			}
 			if got != tc.want {
 				t.Fatalf("digest mismatch\n got: %s\nwant: %s", got, tc.want)
@@ -183,18 +183,18 @@ func TestZoneDigestSortsRRSIGsByRdataNotByTTL(t *testing.T) {
 		alg  uint8
 		want string
 	}{
-		{ZonemdAlgSHA384, "b74b05422c040c5ebf74406eb5d310302b289f6c4dca1de9a8bb6818a08b4b18" +
+		{AlgSHA384, "b74b05422c040c5ebf74406eb5d310302b289f6c4dca1de9a8bb6818a08b4b18" +
 			"a270f68476bc45c221149d16143ff2b2"},
-		{ZonemdAlgSHA512, "3e07069316f394a904ec99ce0d753f33242df90f7e3f9937bb6317b846073134" +
+		{AlgSHA512, "3e07069316f394a904ec99ce0d753f33242df90f7e3f9937bb6317b846073134" +
 			"8491c93226e3bb58311170156ef7ea13f531e8dbd3244eaa05f76785c54558f6"},
 	} {
-		got, err := ZoneDigestHex("ttlorder.example.", rrs, ZonemdSchemeSimple, tc.alg)
+		got, err := DigestHex("ttlorder.example.", rrs, SchemeSimple, tc.alg)
 		if err != nil {
-			t.Fatalf("%s: %v", zonemdAlgName(tc.alg), err)
+			t.Fatalf("%s: %v", AlgName(tc.alg), err)
 		}
 		if got != tc.want {
 			t.Errorf("%s digest disagrees with dnspython\n  got:  %s\n  want: %s",
-				zonemdAlgName(tc.alg), got, tc.want)
+				AlgName(tc.alg), got, tc.want)
 		}
 	}
 }
@@ -229,18 +229,18 @@ func TestZoneDigestCountsATTLOnlyDuplicateOnce(t *testing.T) {
 		alg  uint8
 		want string
 	}{
-		{ZonemdAlgSHA384, "6f129a52fe5f0b26a69dcf94dae196cf39c7a08d6ec42c728ba7920d844b6d63" +
+		{AlgSHA384, "6f129a52fe5f0b26a69dcf94dae196cf39c7a08d6ec42c728ba7920d844b6d63" +
 			"c5d650ca19f98182d9622ac53bf1bad1"},
-		{ZonemdAlgSHA512, "9bd20eb5514bc19afefc896bccc0225151e657629ca2d5c731f391d955b3f0cf" +
+		{AlgSHA512, "9bd20eb5514bc19afefc896bccc0225151e657629ca2d5c731f391d955b3f0cf" +
 			"d36a16fc2fd82c04afdb8ab229fc13bf6dc664b6c0d983f3321ef4d8cd9a328c"},
 	} {
-		got, err := ZoneDigestHex("dup.example.", rrs, ZonemdSchemeSimple, tc.alg)
+		got, err := DigestHex("dup.example.", rrs, SchemeSimple, tc.alg)
 		if err != nil {
-			t.Fatalf("%s: %v", zonemdAlgName(tc.alg), err)
+			t.Fatalf("%s: %v", AlgName(tc.alg), err)
 		}
 		if got != tc.want {
 			t.Errorf("%s digest disagrees with dnspython\n  got:  %s\n  want: %s",
-				zonemdAlgName(tc.alg), got, tc.want)
+				AlgName(tc.alg), got, tc.want)
 		}
 	}
 
@@ -251,11 +251,11 @@ func TestZoneDigestCountsATTLOnlyDuplicateOnce(t *testing.T) {
 	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
 		reversed[i], reversed[j] = reversed[j], reversed[i]
 	}
-	a, err := ZoneDigestHex("dup.example.", rrs, ZonemdSchemeSimple, ZonemdAlgSHA384)
+	a, err := DigestHex("dup.example.", rrs, SchemeSimple, AlgSHA384)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := ZoneDigestHex("dup.example.", reversed, ZonemdSchemeSimple, ZonemdAlgSHA384)
+	b, err := DigestHex("dup.example.", reversed, SchemeSimple, AlgSHA384)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/miekg/dns"
 )
 
@@ -61,14 +62,14 @@ func assertZonemdMatchesSnapshot(t *testing.T, zd *ZoneData, context string) {
 			t.Errorf("%s: ZONEMD serial %d does not match the published SOA serial %d",
 				context, z.Serial, snap.Serial)
 		}
-		want, err := ZoneDigestHex(zd.ZoneName, rrs, z.Scheme, z.Hash)
+		want, err := zonemd.DigestHex(zd.ZoneName, rrs, z.Scheme, z.Hash)
 		if err != nil {
-			t.Fatalf("%s: recomputing the %s digest: %v", context, zonemdAlgName(z.Hash), err)
+			t.Fatalf("%s: recomputing the %s digest: %v", context, zonemd.AlgName(z.Hash), err)
 		}
 		if !strings.EqualFold(want, z.Digest) {
 			t.Errorf("%s: the published %s digest does not describe the published zone\n"+
 				"  published: %s\n  recomputed: %s",
-				context, zonemdAlgName(z.Hash), z.Digest, want)
+				context, zonemd.AlgName(z.Hash), z.Digest, want)
 		}
 	}
 
@@ -139,7 +140,7 @@ func TestZonemdPublishedOnAnUnsignedZone(t *testing.T) {
 		t.Fatalf("expected one ZONEMD RR by default, got %d", len(rs.RRs))
 	}
 	z := rs.RRs[0].(*dns.ZONEMD)
-	if z.Scheme != ZonemdSchemeSimple || z.Hash != ZonemdAlgSHA384 {
+	if z.Scheme != zonemd.SchemeSimple || z.Hash != zonemd.AlgSHA384 {
 		t.Errorf("default parameters are not SIMPLE/SHA-384: scheme %d alg %d", z.Scheme, z.Hash)
 	}
 	if len(rs.RRSIGs) != 0 {
@@ -278,7 +279,7 @@ func TestZonemdInAWrittenZoneFileVerifies(t *testing.T) {
 			t.Errorf("the file's ZONEMD serial %d does not match its SOA serial %d",
 				z.Serial, soa.Serial)
 		}
-		want, err := ZoneDigestHex("md.example.", rrs, z.Scheme, z.Hash)
+		want, err := zonemd.DigestHex("md.example.", rrs, z.Scheme, z.Hash)
 		if err != nil {
 			t.Fatalf("digesting the re-read zone: %v", err)
 		}
@@ -363,7 +364,7 @@ func TestZonemdAppearsWhenTheOptionIsTurnedOn(t *testing.T) {
 // More than one (scheme, algorithm) pair is one RRset with one RR each, and
 // every one of them has to describe the same zone.
 func TestZonemdWithMultipleAlgorithms(t *testing.T) {
-	zd := zonemdTestZone(t, ZonemdAlgSHA384, ZonemdAlgSHA512)
+	zd := zonemdTestZone(t, zonemd.AlgSHA384, zonemd.AlgSHA512)
 	assertZonemdMatchesSnapshot(t, zd, "two algorithms")
 
 	rs := snapshotZonemd(t, zd)
@@ -378,7 +379,7 @@ func TestZonemdWithMultipleAlgorithms(t *testing.T) {
 		}
 		seen[z.Hash] = true
 	}
-	if !seen[ZonemdAlgSHA384] || !seen[ZonemdAlgSHA512] {
+	if !seen[zonemd.AlgSHA384] || !seen[zonemd.AlgSHA512] {
 		t.Errorf("expected SHA-384 and SHA-512, got %v", seen)
 	}
 	// The two digests are over the same records with different hashes, so they
@@ -503,7 +504,7 @@ func TestDelnameRetainsAManagedApexZonemd(t *testing.T) {
 	}
 }
 
-// ZoneDigest excludes the apex ZONEMD and the RRSIG covering it, so publishing
+// zonemd.Digest excludes the apex ZONEMD and the RRSIG covering it, so publishing
 // one cannot perturb the zone-file identity the reconciliation depends on.
 // Without this there is a feedback loop: writing the file changes the digest
 // that identifies it.
@@ -534,12 +535,12 @@ func TestCachedDigestEqualsTheRecomputedOne(t *testing.T) {
 	zd := zonemdTestZone(t)
 
 	cached, ok := zd.cachedZonemdDigest(zd.publishedSnapshot().Serial,
-		ZonemdSchemeSimple, ZonemdAlgSHA384)
+		zonemd.SchemeSimple, zonemd.AlgSHA384)
 	if !ok {
 		t.Fatal("no cached digest after a publish")
 	}
-	recomputed, err := ZoneDigestHex(zd.ZoneName, zoneRRsFromSnapshot(zd.publishedSnapshot()),
-		ZonemdSchemeSimple, ZonemdAlgSHA384)
+	recomputed, err := zonemd.DigestHex(zd.ZoneName, zoneRRsFromSnapshot(zd.publishedSnapshot()),
+		zonemd.SchemeSimple, zonemd.AlgSHA384)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,7 +550,7 @@ func TestCachedDigestEqualsTheRecomputedOne(t *testing.T) {
 	}
 	// ...and it is only offered for the serial it describes.
 	if _, ok := zd.cachedZonemdDigest(zd.publishedSnapshot().Serial+1,
-		ZonemdSchemeSimple, ZonemdAlgSHA384); ok {
+		zonemd.SchemeSimple, zonemd.AlgSHA384); ok {
 		t.Error("the cache answered for a serial it does not describe")
 	}
 }

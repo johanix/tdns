@@ -645,7 +645,7 @@ type ZoneData struct {
 	// RFC 8976 hash algorithm, and zonemdDigestSerial is the serial they
 	// describe.
 	//
-	// The point is the SHA-384 entry: ZoneDigest excludes the apex ZONEMD and
+	// The point is the SHA-384 entry: zonemd.Digest excludes the apex ZONEMD and
 	// its RRSIG, so the value published in the ZONEMD RR is bit-for-bit the
 	// value ZoneFileState wants, and a zone write can record its file identity
 	// without digesting the whole zone a second time. Guarded by zd.mu.

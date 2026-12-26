@@ -2,7 +2,12 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package tdns
+// Package zonemd computes and verifies the ZONEMD digest of a zone (RFC 8976),
+// over the zone as a flat list of records.
+//
+// Publishing a ZONEMD, and checking one before a zone is adopted, are the
+// server's and live in tdns/v2.
+package zonemd
 
 import (
 	"bytes"
@@ -11,7 +16,6 @@ import (
 	"fmt"
 	"hash"
 	"sort"
-	"strings"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -19,7 +23,7 @@ import (
 
 // ZONEMD (RFC 8976) message digest over zone data.
 //
-// Used here as a DETECTOR, not as a published record: it answers "is the zone
+// tdns first used it as a DETECTOR, not as a published record: "is the zone
 // file still the one the delta journal was computed against?" A byte hash of
 // the file would answer a different and less useful question -- reordering
 // records, editing comments, reflowing whitespace or changing $TTL style all
@@ -34,109 +38,25 @@ import (
 
 // ZONEMD scheme and hash algorithm codepoints (RFC 8976 §5).
 const (
-	ZonemdSchemeSimple = uint8(1)
+	SchemeSimple = uint8(1)
 
-	ZonemdAlgSHA384 = uint8(1)
-	ZonemdAlgSHA512 = uint8(2)
+	AlgSHA384 = uint8(1)
+	AlgSHA512 = uint8(2)
 )
 
-// zonemdHasher returns the hash for an RFC 8976 algorithm codepoint.
-func zonemdHasher(alg uint8) (hash.Hash, error) {
+// hasher returns the hash for an RFC 8976 algorithm codepoint.
+func hasher(alg uint8) (hash.Hash, error) {
 	switch alg {
-	case ZonemdAlgSHA384:
+	case AlgSHA384:
 		return sha512.New384(), nil
-	case ZonemdAlgSHA512:
+	case AlgSHA512:
 		return sha512.New(), nil
 	default:
 		return nil, fmt.Errorf("ZONEMD: unsupported hash algorithm %d", alg)
 	}
 }
 
-// canonicalOwnerLess reports whether name a sorts before b in DNS canonical
-// order (RFC 4034 §6.1): compare labels from the RIGHT, each as a
-// case-insensitive octet string, with a shorter name sorting first when it is
-// a suffix of the longer.
-//
-// Not a plain string comparison. For a zone `clean.example.` holding `alpha`,
-// `bravo` and `ns` beneath it, a lexicographic sort puts the apex in the
-// MIDDLE -- alpha, bravo, clean.example., ns -- because it compares from the
-// left and the apex is a suffix, not a prefix. Canonical order puts the apex
-// first, where the NSEC chain needs it.
-//
-// For a bulk sort use canonicalSortKey instead: this allocates on every
-// comparison, which an O(n log n) sort over a large zone feels.
-func canonicalOwnerLess(a, b string) bool {
-	// core.CanonicalizeName, NOT strings.ToLower. RFC 4034 6.1 orders names as
-	// OCTET strings with US-ASCII A-Z folded and nothing else; strings.ToLower
-	// folds by Unicode, and gets this wrong twice over. See canonicalSortKey.
-	al := dns.SplitDomainName(core.CanonicalizeName(dns.Fqdn(a)))
-	bl := dns.SplitDomainName(core.CanonicalizeName(dns.Fqdn(b)))
-
-	for i, j := len(al)-1, len(bl)-1; i >= 0 && j >= 0; i, j = i-1, j-1 {
-		if c := strings.Compare(al[i], bl[j]); c != 0 {
-			return c < 0
-		}
-	}
-	// One is a suffix of the other; the shorter (fewer labels) sorts first.
-	return len(al) < len(bl)
-}
-
-// canonicalSortKey renders a name as a byte string whose plain bytewise order
-// IS canonical name order, so a bulk sort can compare precomputed keys with
-// bytes.Compare instead of re-splitting both names on every comparison.
-//
-// canonicalOwnerLess costs two Fqdn calls, two ToLower calls and two
-// SplitDomainName allocations per comparison, and it is called O(n log n)
-// times -- by the NSEC chain sort on every publish of a signed zone, and by
-// the digest sort on every publish of a zonemd zone. Over a large zone that is
-// the dominant cost of both.
-//
-// The encoding: labels lowercased and emitted right-to-left, each terminated
-// by 0x00 0x00, with any 0x00 INSIDE a label escaped to 0x00 0x01. The escape
-// is what makes the order exact rather than merely usual. A label may legally
-// contain a zero octet, and without the escape such a label would collide with
-// the separator and sort as though it were two labels -- a name ordering that
-// is wrong in a way no test zone would ever show, and that would put the NSEC
-// chain in an order no validator accepts.
-//
-// The terminator gives the "shorter name first" rule for free: `example.` is
-// "example\x00\x00", `a.example.` is "example\x00\x00a\x00\x00", and a prefix
-// sorts before what extends it.
-func canonicalSortKey(name string) []byte {
-	// core.CanonicalizeName, NOT strings.ToLower. This key IS the canonical
-	// order: it decides the NSEC chain and the order records are fed to the
-	// ZONEMD digest, so getting it wrong produces a chain no validator accepts
-	// and a digest that matches no other implementation. RFC 4034 6.1 folds
-	// US-ASCII A-Z and leaves every other octet alone. strings.ToLower breaks
-	// that in two separate ways:
-	//
-	//   U+212A KELVIN SIGN folds onto "k", so \u212a.example. and k.example. --
-	//   two different names -- produce the SAME key and occupy one position.
-	//
-	//   A byte that is not valid UTF-8 is rewritten to U+FFFD, so ns\xff1. is
-	//   ordered by three bytes it does not contain.
-	//
-	// The comment below is right that this is "wrong in a way no test zone
-	// would ever show"; it was describing the zero-octet case and the folding
-	// had the same property.
-	labels := dns.SplitDomainName(core.CanonicalizeName(dns.Fqdn(name)))
-	// One byte per character plus a two-byte terminator per label, which is
-	// exact for the overwhelmingly common case of no zero octets.
-	key := make([]byte, 0, len(name)+2*len(labels)+2)
-	for i := len(labels) - 1; i >= 0; i-- {
-		for j := 0; j < len(labels[i]); j++ {
-			if c := labels[i][j]; c == 0x00 {
-				key = append(key, 0x00, 0x01)
-			} else {
-				key = append(key, c)
-			}
-		}
-		key = append(key, 0x00, 0x00)
-	}
-	return key
-}
-
-// canonicalRRWire renders one RR in RFC 4034 §6.2 canonical form: the owner
+// CanonicalRRWire renders one RR in RFC 4034 §6.2 canonical form: the owner
 // name lowercased and fully expanded, no name compression, and -- for the
 // types RFC 4034 lists -- domain names inside the RDATA lowercased too.
 //
@@ -147,8 +67,8 @@ func canonicalSortKey(name string) []byte {
 // all lowercase) while disagreeing with every other implementation on real
 // zones -- passing tests and being wrong.
 //
-// core.CanonicalizeName, not dns.CanonicalName, for the same reason the sort
-// key above uses it: these are the BYTES THAT GO INTO THE HASH. §6.2 folds
+// core.CanonicalizeName, not dns.CanonicalName, for the same reason
+// core.CanonicalSortKey uses it: these are the BYTES THAT GO INTO THE HASH. §6.2 folds
 // US-ASCII A-Z and leaves every other octet alone, and dns.CanonicalName
 // rewrites anything that is not valid UTF-8 into U+FFFD -- so a name carrying
 // a raw octet would be hashed as three bytes it does not contain, and the
@@ -158,7 +78,7 @@ func canonicalSortKey(name string) []byte {
 // HINFO is deliberately absent: RFC 4034 §6.2 lists it twice by mistake, and
 // RFC 6840 §5.1 records that it holds no domain names and is not subject to
 // case conversion.
-func canonicalRRWire(rr dns.RR) ([]byte, int, error) {
+func CanonicalRRWire(rr dns.RR) ([]byte, int, error) {
 	r := dns.Copy(rr)
 	r.Header().Name = core.CanonicalizeName(r.Header().Name)
 
@@ -258,7 +178,7 @@ func rdataOffset(wire []byte) int {
 // The blocks do not depend on the hash algorithm either, so a zone publishing
 // both SHA-384 and SHA-512 encodes once and hashes twice.
 
-// digestBlock renders the records of ONE owner name into the bytes that owner
+// DigestBlock renders the records of ONE owner name into the bytes that owner
 // contributes to the digest: each record in RFC 4034 §6.2 canonical form,
 // ordered by type and then by canonical RDATA (§6.3), with duplicates counted
 // once (RFC 8976 §3.3.1).
@@ -272,7 +192,7 @@ func rdataOffset(wire []byte) int {
 // ZONEMD at any other owner is ordinary zone data and is digested like
 // anything else -- RFC 8976's Appendix A.2 has one, to catch implementations
 // that exclude by type alone.
-func digestBlock(apex string, rrs []dns.RR) ([]byte, error) {
+func DigestBlock(apex string, rrs []dns.RR) ([]byte, error) {
 	type entry struct {
 		wire  []byte
 		rdata []byte
@@ -302,7 +222,7 @@ func digestBlock(apex string, rrs []dns.RR) ([]byte, error) {
 		//
 		// Every caller inside tdns passes a canonical apex, and name is folded
 		// by the same function a few lines up, so == was correct as it stood.
-		// EqualNames because ZoneDigest and ZoneDigestHex are EXPORTED: an
+		// EqualNames because Digest and DigestHex are EXPORTED: an
 		// outside caller's apex is not covered by that invariant, and this is
 		// not a place to find out.
 		if core.EqualNames(name, apex) {
@@ -316,7 +236,7 @@ func digestBlock(apex string, rrs []dns.RR) ([]byte, error) {
 			}
 		}
 
-		wire, rdoff, err := canonicalRRWire(rr)
+		wire, rdoff, err := CanonicalRRWire(rr)
 		if err != nil {
 			return nil, err
 		}
@@ -399,32 +319,7 @@ func groupByOwner(rrs []dns.RR) map[string][]dns.RR {
 	return out
 }
 
-// canonicalOwnerOrder sorts owner names into RFC 4034 §6.1 canonical order.
-//
-// Sorts (key, name) pairs rather than looking each key up in a map. The map
-// spelling is the obvious one and costs about six allocations per name to the
-// pair slice's one -- which for a zone with a million owners is the difference
-// between the sort being noticeable and being the whole cost. Every publish of
-// every signed zone pays this ordering for the NSEC chain, so it is worth the
-// extra four lines.
-func canonicalOwnerOrder(names []string) {
-	type keyed struct {
-		key  []byte
-		name string
-	}
-	tmp := make([]keyed, len(names))
-	for i, n := range names {
-		tmp[i] = keyed{canonicalSortKey(n), n}
-	}
-	sort.Slice(tmp, func(i, j int) bool {
-		return bytes.Compare(tmp[i].key, tmp[j].key) < 0
-	})
-	for i := range tmp {
-		names[i] = tmp[i].name
-	}
-}
-
-// ZoneDigest computes the RFC 8976 digest over rrs for the given apex.
+// Digest computes the RFC 8976 digest over rrs for the given apex.
 //
 // Exclusions, per §3.3.1: the apex ZONEMD RRset and the RRSIGs covering it are
 // omitted (a digest cannot cover itself), and duplicate RRs count once.
@@ -434,14 +329,14 @@ func canonicalOwnerOrder(names []string) {
 //
 // This is the uncached path, over a flat record list: what a zone file parse,
 // an AXFR and every verification hand it. The publish path goes through
-// zonemd_cache.go instead, and the two share digestBlock so they cannot
+// zonemd_cache.go instead, and the two share DigestBlock so they cannot
 // disagree about what a digest is.
-func ZoneDigest(apex string, rrs []dns.RR, scheme, alg uint8) ([]byte, error) {
-	h, err := zonemdHasherForScheme(scheme, alg)
+func Digest(apex string, rrs []dns.RR, scheme, alg uint8) ([]byte, error) {
+	h, err := NewHash(scheme, alg)
 	if err != nil {
 		return nil, err
 	}
-	// Folded by the function digestBlock compares against, or the apex-ZONEMD
+	// Folded by the function DigestBlock compares against, or the apex-ZONEMD
 	// exclusion in there is comparing two different foldings of the same name.
 	apex = core.CanonicalizeName(apex)
 
@@ -450,10 +345,10 @@ func ZoneDigest(apex string, rrs []dns.RR, scheme, alg uint8) ([]byte, error) {
 	for name := range byOwner {
 		names = append(names, name)
 	}
-	canonicalOwnerOrder(names)
+	core.SortCanonical(names)
 
 	for _, name := range names {
-		block, berr := digestBlock(apex, byOwner[name])
+		block, berr := DigestBlock(apex, byOwner[name])
 		if berr != nil {
 			return nil, berr
 		}
@@ -462,22 +357,34 @@ func ZoneDigest(apex string, rrs []dns.RR, scheme, alg uint8) ([]byte, error) {
 	return h.Sum(nil), nil
 }
 
-// zonemdHasherForScheme resolves the hash for a (scheme, algorithm) pair,
+// NewHash resolves the hash for a (scheme, algorithm) pair,
 // rejecting a scheme that is not SIMPLE.
-func zonemdHasherForScheme(scheme, alg uint8) (hash.Hash, error) {
-	if scheme != ZonemdSchemeSimple {
+func NewHash(scheme, alg uint8) (hash.Hash, error) {
+	if scheme != SchemeSimple {
 		return nil, fmt.Errorf("ZONEMD: unsupported scheme %d (only SIMPLE=%d is defined)",
-			scheme, ZonemdSchemeSimple)
+			scheme, SchemeSimple)
 	}
-	return zonemdHasher(alg)
+	return hasher(alg)
 }
 
-// ZoneDigestHex is ZoneDigest rendered as lowercase hex, which is how the
+// DigestHex is Digest rendered as lowercase hex, which is how the
 // digest is stored and compared in ZoneFileState.
-func ZoneDigestHex(apex string, rrs []dns.RR, scheme, alg uint8) (string, error) {
-	d, err := ZoneDigest(apex, rrs, scheme, alg)
+func DigestHex(apex string, rrs []dns.RR, scheme, alg uint8) (string, error) {
+	d, err := Digest(apex, rrs, scheme, alg)
 	if err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(d), nil
+}
+
+// AlgName renders an RFC 8976 hash algorithm for a log line.
+func AlgName(alg uint8) string {
+	switch alg {
+	case AlgSHA384:
+		return "SHA-384"
+	case AlgSHA512:
+		return "SHA-512"
+	default:
+		return fmt.Sprintf("algorithm %d", alg)
+	}
 }
