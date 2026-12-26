@@ -276,7 +276,7 @@ func PrintSoaRR(w io.Writer, rr dns.RR, leftpad, rightmargin int) {
 	fmt.Fprintf(w, "%s %s%s ; Refresh\n", spaces, p[7], strings.Repeat(" ", 10-len(p[7])))
 	fmt.Fprintf(w, "%s %s%s ; Retry\n", spaces, p[8], strings.Repeat(" ", 10-len(p[8])))
 	fmt.Fprintf(w, "%s %s%s ; Expire\n", spaces, p[9], strings.Repeat(" ", 10-len(p[9])))
-	fmt.Fprintf(w, "%s %s )%s ; Ncache TTL\n", spaces, p[10], strings.Repeat(" ", 10-len(p[10])-2))
+	fmt.Fprintf(w, "%s %s )%s ; Ncache TTL\n", spaces, p[10], strings.Repeat(" ", max(0, 10-len(p[10])-2)))
 
 }
 

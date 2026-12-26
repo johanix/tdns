@@ -681,25 +681,17 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 // whatever the dial opened beyond the connection itself, and is always safe to
 // call once the error is nil.
 //
-// With no address family it is quic.DialAddr, exactly as before. quic.DialAddr
-// cannot be told which family to use: it binds a dual-stack socket and resolves
-// the name with "udp", so a restricted dial builds the socket and resolves the
-// address itself, and then does what DialAddr does with them. One of those
-// things is the TLS server name, which DialAddr infers from the host:port it is
-// given and Transport.Dial, handed only an address, infers as the resolved IP;
-// so it is set here, or a restricted query to a name would send no SNI and an
-// unrestricted one would.
+// It does what quic.DialAddr does, in steps, because DialAddr cannot be told
+// which family to use and resolves a name without ctx. One of the steps is the
+// TLS server name, which DialAddr infers from the host:port it is given and
+// Transport.Dial, handed only an address, infers as the resolved IP; so it is
+// set here, or a query to a name would send no SNI.
 func (c *DNSClient) dialQUIC(ctx context.Context, server string) (*quic.Conn, func(), error) {
-	if c.AddrFamily == FamilyAny {
-		conn, err := quic.DialAddr(ctx, server, c.TLSConfig, c.QUICConfig)
-		return conn, func() {}, err
-	}
-	network := c.AddrFamily.Network("udp")
-	raddr, err := net.ResolveUDPAddr(network, server)
+	raddr, err := ResolveUDPAddr(ctx, c.AddrFamily, server)
 	if err != nil {
 		return nil, nil, err
 	}
-	udpConn, err := net.ListenUDP(network, &net.UDPAddr{})
+	udpConn, err := net.ListenUDP(c.AddrFamily.Network("udp"), &net.UDPAddr{})
 	if err != nil {
 		return nil, nil, err
 	}
