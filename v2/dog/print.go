@@ -4,6 +4,7 @@
 package dog
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -322,8 +323,8 @@ const xfrDialTimeout = 2 * time.Second
 // unsigned transfer.
 // ZoneTransferPrint runs an AXFR/IXFR and pretty-prints the result. A non-nil
 // tlsConfig moves the transfer to TLS (XoT); nil keeps plain TCP. debug also
-// prints what each envelope held.
-func ZoneTransferPrint(w io.Writer, zname, upstream string, serial uint32, ttype uint16, options map[string]string, tsigName, tsigAlgo, tsigSecret string, tlsConfig *tls.Config, debug bool) error {
+// prints what each envelope held. A cancelled ctx stops the transfer.
+func ZoneTransferPrint(ctx context.Context, w io.Writer, zname, upstream string, serial uint32, ttype uint16, options map[string]string, tsigName, tsigAlgo, tsigSecret string, tlsConfig *tls.Config, debug bool) error {
 	msg := new(dns.Msg)
 	if ttype == dns.TypeIXFR {
 		// NB: empty MNAME/RNAME pack to zero bytes (malformed SOA rdata →
@@ -392,6 +393,9 @@ func ZoneTransferPrint(w io.Writer, zname, upstream string, serial uint32, ttype
 		return err
 	}
 
+	// In takes no context; a read is interrupted by closing the connection.
+	defer context.AfterFunc(ctx, func() { _ = transfer.Conn.Close() })()
+
 	// +zonemd: keep the transferred records so the zone's own digest can be
 	// checked against them once the transfer completes. Only when asked --
 	// holding a whole zone in memory is the cost of the check, and a plain
@@ -407,7 +411,10 @@ func ZoneTransferPrint(w io.Writer, zname, upstream string, serial uint32, ttype
 		leftpad := 20
 		if envelope.Error != nil {
 			xfrErr = envelope.Error
-			errstr := envelope.Error.Error()
+			if err := ctx.Err(); err != nil {
+				xfrErr = err
+			}
+			errstr := xfrErr.Error()
 			// miekg/dns reports a non-NOERROR AXFR response as
 			// "dns: bad xfr rcode: N". Translate the numeric rcode to its
 			// mnemonic (REFUSED, SERVFAIL, NOTAUTH, ...) so the error reads
