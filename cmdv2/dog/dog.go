@@ -24,6 +24,7 @@ import (
 	"github.com/johanix/tdns/v2"
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/johanix/tdns/v2/core/doh3"
+	"github.com/johanix/tdns/v2/dog"
 	edns0 "github.com/johanix/tdns/v2/edns0"
 
 	"github.com/miekg/dns"
@@ -386,14 +387,14 @@ See guide/app-dog.md for the long form.
 				// walk goes through this one client.
 				chaserClient := core.NewDNSClient(chaserTransport, options["port"], nil, chaserOptions(options)...)
 				dss, taSource := loadChaserAnchors()
-				chaser := tdns.NewChaser(chaserClient, options["server"], dss)
+				chaser := dog.NewChaser(chaserClient, options["server"], dss)
 				chaser.TrustAnchorSource = taSource
 				result, err := chaser.Chase(qname, qtype)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error: chase failed: %v\n", err)
 					os.Exit(1)
 				}
-				tdns.RenderChain(result, os.Stdout, options["algchase"] == "true")
+				dog.RenderChain(result, os.Stdout, options["algchase"] == "true")
 				continue
 			}
 
@@ -961,7 +962,7 @@ func loadChaserAnchors() ([]*dns.DS, string) {
 	taLogf := func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, ";; "+format+"\n", args...)
 	}
-	dss, keys, taSource := tdns.LoadDefaultTrustAnchors(trustAnchorFile, taLogf)
+	dss, keys, taSource := dog.LoadDefaultTrustAnchors(trustAnchorFile, tdns.DefaultImrCfgFile, taLogf)
 	for _, k := range keys {
 		if k.Flags&dns.SEP == 0 {
 			continue
@@ -1190,14 +1191,14 @@ func dogDaneTLSConfig(server, port string, options map[string]string) (*tls.Conf
 	}
 	client := core.NewDNSClient(core.TransportDo53, "53", nil, familyOptions(options)...)
 	dss, taSource := loadChaserAnchors()
-	chaser := tdns.NewChaser(client, resolver, dss)
+	chaser := dog.NewChaser(client, resolver, dss)
 	chaser.TrustAnchorSource = taSource
 	owner := daneTLSAOwner(options, server, port)
 	res, err := chaser.Chase(owner, dns.TypeTLSA)
 	if err != nil {
 		return nil, fmt.Errorf("+tlsa: TLSA chase for %s failed: %v", owner, err)
 	}
-	if res.Status != tdns.ChainStatusSecure || res.Leaf.RRset == nil || len(res.Leaf.RRset.RRs) == 0 {
+	if res.Status != dog.ChainStatusSecure || res.Leaf.RRset == nil || len(res.Leaf.RRset.RRs) == 0 {
 		return nil, fmt.Errorf("+tlsa: TLSA RRset for %s is not provably secure; refusing (fail closed)", owner)
 	}
 	tlsaRRs := res.Leaf.RRset.RRs

@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package tdns
+package dog
 
 import (
 	"fmt"
@@ -612,7 +612,7 @@ func zoneSignature(rrset *core.RRset, zone string, keys []*dns.DNSKEY, now time.
 		}
 	}
 	signed := &core.RRset{Name: rrset.Name, Class: rrset.Class, RRtype: rrset.RRtype, RRs: rrset.RRs, RRSIGs: sigs}
-	sig, _, err := signatureByOneOf(signed, zoneKeys, now)
+	sig, _, err := cache.SignatureByOneOf(signed, zoneKeys, now)
 	return sig, err
 }
 
