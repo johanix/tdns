@@ -1,8 +1,0 @@
-module DogCore {
-    header "libdogphone.h"
-    link "dogphone"
-    link "resolv"
-    link framework "CoreFoundation"
-    link framework "Security"
-    export *
-}
