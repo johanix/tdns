@@ -225,23 +225,36 @@ check-names:
 	@cd $(TDNS_ROOT)/tools/namecheck && go build -o /tmp/tdns-namecheck .
 	@cd $(TDNS_ROOT) && /tmp/tdns-namecheck v2 cmdv2
 
-# v2/xfr is what a program embeds to do zone transfer without the rest of tdns.
-# Of ours it may use v2/core and v2/edns0 and nothing else, however indirectly,
-# and it may itself import nothing from outside the standard library but the DNS
-# library. It is a package of the v2 module, so no go.mod holds it to that.
-check-xfr-deps:
-	@deps=$$(cd $(TDNS_ROOT)/v2 && go list -deps ./xfr) || exit 1; \
-	direct=$$(cd $(TDNS_ROOT)/v2 && go list -f '{{join .Imports "\n"}}' ./xfr) || exit 1; \
-	bad=$$({ printf '%s\n' "$$deps" | grep '^github.com/johanix/tdns/'; \
-		printf '%s\n' "$$direct" | grep -E '^[^/]+\.[^/]+/'; } \
-		| grep -vE '^(github.com/johanix/tdns/v2/(xfr|core|edns0)(/.*)?|github.com/miekg/dns)$$' \
-		| sort -u); \
-	if [ -n "$$bad" ]; then \
-		echo "v2/xfr must not depend on:"; echo "$$bad"; exit 1; \
-	fi
+# The packages that a program embeds without the rest of tdns, one per line:
+# the package, what it may use of ours (however indirectly), and what it may
+# import itself from outside the standard library. They are packages of the v2
+# module, so no go.mod holds them to that, and nothing else would stop one from
+# importing the daemon with its SQLite, viper and mux.
+EMBEDDABLE = \
+	'core        core                             cloudflare/circl|miekg/dns|quic-go/quic-go' \
+	'cache       cache|core                       miekg/dns' \
+	'edns0       edns0|core                       miekg/dns' \
+	'algorithms  algorithms                       cloudflare/circl|johanix/dnssec-algorithms|miekg/dns' \
+	'imr         imr|algorithms|cache|core|edns0  miekg/dns|quic-go/quic-go' \
+	'xfr         xfr|core|edns0                   miekg/dns'
+
+check-embed-deps:
+	@cd $(TDNS_ROOT)/v2 || exit 1; rc=0; \
+	for line in $(EMBEDDABLE); do \
+		set -- $$line; \
+		deps=$$(go list -deps ./$$1/...) || exit 1; \
+		direct=$$(go list -f '{{join .Imports "\n"}}' ./$$1/...) || exit 1; \
+		bad=$$({ printf '%s\n' "$$deps" | grep '^github.com/johanix/tdns/'; \
+			printf '%s\n' "$$direct" | grep -E '^[^/]+\.[^/]+/'; } \
+			| grep -vE "^github.com/(johanix/tdns/v2/($$2)|$$3)(/.*)?$$" \
+			| sort -u); \
+		if [ -n "$$bad" ]; then \
+			echo "v2/$$1 must not depend on:"; echo "$$bad"; rc=1; \
+		fi; \
+	done; exit $$rc
 
 # Every gate, in one target. Cheap enough to run before every commit.
-check: check-no-mutators check-names check-xfr-deps
+check: check-no-mutators check-names check-embed-deps
 
 test:
 	$(ALGS_ENV) $(GO) test -v -cover

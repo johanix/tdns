@@ -15,11 +15,11 @@ import (
 	"github.com/miekg/dns"
 )
 
-// The resolver is the module github.com/johanix/tdns/v2/imr (#1073). This is
+// The resolver is the package github.com/johanix/tdns/v2/imr (#1073). This is
 // the daemon's side of it: the Imr the daemon runs, and the names the
 // resolver's types, constants and functions have always had here.
 
-// Imr is the daemon's resolver: the module's, and what the daemon keeps
+// Imr is the daemon's resolver: the package's, and what the daemon keeps
 // beside it. The listeners, the debug listener and the management API are the
 // daemon's, and so are their methods on Imr.
 type Imr struct {
