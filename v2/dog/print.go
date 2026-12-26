@@ -1,11 +1,12 @@
 /*
  * Copyright (c) 2024 Johan Stenstam, johani@johani.org
  */
-package tdns
+package dog
 
 import (
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -14,12 +15,12 @@ import (
 	algorithms "github.com/johanix/tdns/v2/algorithms"
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/johanix/tdns/v2/edns0"
+	imrcore "github.com/johanix/tdns/v2/imr"
 	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/miekg/dns"
-	// "github.com/gookit/goutil/dump"
 )
 
-func printFieldsWithWrap(initial string, fields []string, leftpad, rightmargin int, closing string) {
+func printFieldsWithWrap(w io.Writer, initial string, fields []string, leftpad, rightmargin int, closing string) {
 	spaces := strings.Repeat(" ", leftpad)
 	current := initial
 	if strings.TrimSpace(current) == "" {
@@ -36,7 +37,7 @@ func printFieldsWithWrap(initial string, fields []string, leftpad, rightmargin i
 			sep = ""
 		}
 		if len(current)+len(sep)+len(field) > rightmargin && trimmed != "" {
-			fmt.Printf("%s\n", strings.TrimRight(current, " "))
+			fmt.Fprintf(w, "%s\n", strings.TrimRight(current, " "))
 			current = spaces + field
 		} else {
 			if sep == "" && trimmed != "" {
@@ -59,14 +60,14 @@ func printFieldsWithWrap(initial string, fields []string, leftpad, rightmargin i
 
 	if closing != "" {
 		if len(current)+len(closing) > rightmargin {
-			fmt.Printf("%s\n", strings.TrimRight(current, " "))
+			fmt.Fprintf(w, "%s\n", strings.TrimRight(current, " "))
 			current = spaces + strings.TrimSpace(closing)
 		} else {
 			current += closing
 		}
 	}
 
-	fmt.Printf("%s\n", strings.TrimRight(current, " "))
+	fmt.Fprintf(w, "%s\n", strings.TrimRight(current, " "))
 }
 
 func chunkString(s string, width int) []string {
@@ -85,13 +86,13 @@ func chunkString(s string, width int) []string {
 }
 
 // leftpad = amount of white space instead of the domain name on continuation lines during multiline output
-func PrintKeyRR(rr dns.RR, rrtype, ktype string, keyid uint16, leftpad, rightmargin int) {
+func PrintKeyRR(w io.Writer, rr dns.RR, rrtype, ktype string, keyid uint16, leftpad, rightmargin int) {
 	if leftpad == 0 {
 		leftpad = len(fmt.Sprintf("%s %d", rr.Header().Name, rr.Header().Ttl))
 	}
 	p := strings.Fields(rr.String())
 	if len(p) < 8 {
-		fmt.Printf("PrintKeyRR: unexpected field count %d in %s %s (keyid=%d), need at least 8\n", len(p), rrtype, ktype, keyid)
+		fmt.Fprintf(w, "PrintKeyRR: unexpected field count %d in %s %s (keyid=%d), need at least 8\n", len(p), rrtype, ktype, keyid)
 		return
 	}
 	namepad := strings.Repeat(" ", leftpad-len(p[0])-len(p[1]))
@@ -132,16 +133,16 @@ func PrintKeyRR(rr dns.RR, rrtype, ktype string, keyid uint16, leftpad, rightmar
 	}
 	commentStr := fmt.Sprintf("; %s alg = %s ; key id = %d", ktype, algstr, keyid)
 	closing := " ) " + commentStr
-	printFieldsWithWrap(initial, fields, leftpad+1, rightmargin, closing)
+	printFieldsWithWrap(w, initial, fields, leftpad+1, rightmargin, closing)
 }
 
-func PrintDsRR(rr dns.RR, leftpad, rightmargin int) {
+func PrintDsRR(w io.Writer, rr dns.RR, leftpad, rightmargin int) {
 	if leftpad == 0 {
 		leftpad = len(fmt.Sprintf("%s %d", rr.Header().Name, rr.Header().Ttl))
 	}
 	p := strings.Fields(rr.String())
 	if len(p) < 8 {
-		fmt.Printf("%s\n", rr.String())
+		fmt.Fprintf(w, "%s\n", rr.String())
 		return
 	}
 	namepad := strings.Repeat(" ", leftpad-len(p[0])-len(p[1]))
@@ -160,10 +161,10 @@ func PrintDsRR(rr dns.RR, leftpad, rightmargin int) {
 	fields = append(fields, "(")
 	fields = append(fields, digestParts...)
 
-	printFieldsWithWrap(initial, fields, leftpad+1, rightmargin, " )")
+	printFieldsWithWrap(w, initial, fields, leftpad+1, rightmargin, " )")
 }
 
-func PrintRrsigRR(rr dns.RR, leftpad, rightmargin int) {
+func PrintRrsigRR(w io.Writer, rr dns.RR, leftpad, rightmargin int) {
 	if leftpad == 0 {
 		leftpad = len(fmt.Sprintf("%s %d", rr.Header().Name, rr.Header().Ttl))
 	}
@@ -174,13 +175,13 @@ func PrintRrsigRR(rr dns.RR, leftpad, rightmargin int) {
 		namepad = " "
 	}
 	if len(p) < 13 {
-		fmt.Printf("%s%s%s %s\n", p[0], namepad, p[1], strings.Join(p[2:], " "))
+		fmt.Fprintf(w, "%s%s%s %s\n", p[0], namepad, p[1], strings.Join(p[2:], " "))
 		return
 	}
 
 	initial := fmt.Sprintf("%s%s%s %s", p[0], namepad, p[1], p[2])
 	headerAndMiddle := append([]string{}, p[3:12]...)
-	printFieldsWithWrap(initial, headerAndMiddle, leftpad+1, rightmargin, " (")
+	printFieldsWithWrap(w, initial, headerAndMiddle, leftpad+1, rightmargin, " (")
 
 	spaces := strings.Repeat(" ", leftpad)
 
@@ -205,16 +206,16 @@ func PrintRrsigRR(rr dns.RR, leftpad, rightmargin int) {
 		}
 		algClose = fmt.Sprintf(" ) ; alg %s = %s", p[5], algstr)
 	}
-	printFieldsWithWrap(spaces, sigParts, leftpad+1, rightmargin, algClose)
+	printFieldsWithWrap(w, spaces, sigParts, leftpad+1, rightmargin, algClose)
 }
 
-func PrintJwkRR(rr dns.RR, leftpad, rightmargin int) {
+func PrintJwkRR(w io.Writer, rr dns.RR, leftpad, rightmargin int) {
 	if leftpad == 0 {
 		leftpad = len(fmt.Sprintf("%s %d", rr.Header().Name, rr.Header().Ttl))
 	}
 	p := strings.Fields(rr.String())
 	if len(p) < 5 {
-		PrintGenericRR(rr, leftpad, rightmargin)
+		PrintGenericRR(w, rr, leftpad, rightmargin)
 		return
 	}
 	namepad := strings.Repeat(" ", leftpad-len(p[0])-len(p[1]))
@@ -228,10 +229,10 @@ func PrintJwkRR(rr dns.RR, leftpad, rightmargin int) {
 		sigWidth = rightmargin - leftpad
 	}
 	jwkParts := chunkString(p[4], sigWidth)
-	printFieldsWithWrap(initial, jwkParts, leftpad+1, rightmargin, " )")
+	printFieldsWithWrap(w, initial, jwkParts, leftpad+1, rightmargin, " )")
 }
 
-func PrintSvcbRR(rr dns.RR, leftpad, rightmargin int) {
+func PrintSvcbRR(w io.Writer, rr dns.RR, leftpad, rightmargin int) {
 	if leftpad == 0 {
 		leftpad = len(fmt.Sprintf("%s %d", rr.Header().Name, rr.Header().Ttl))
 	}
@@ -242,23 +243,23 @@ func PrintSvcbRR(rr dns.RR, leftpad, rightmargin int) {
 	}
 	// spaces := strings.Repeat(" ", leftpad)
 	if len(p) < 6 {
-		fmt.Printf("%s", rr.String())
+		fmt.Fprintf(w, "%s", rr.String())
 		return
 	}
 	line := fmt.Sprintf("%s%s%s %s", p[0], namepad, p[1], strings.Join(p[2:6], " "))
 
 	if len(p) == 6 {
-		fmt.Printf("%s\n", line)
+		fmt.Fprintf(w, "%s\n", line)
 		return
 	}
 
 	// Print line, then subsequent fields, wrapping at rightmargin
-	//fmt.Printf("%s (\n", line)
+	//fmt.Fprintf(w, "%s (\n", line)
 	fields := p[6:]
-	printFieldsWithWrap(line+" (", fields, leftpad+1, rightmargin, " )")
+	printFieldsWithWrap(w, line+" (", fields, leftpad+1, rightmargin, " )")
 }
 
-func PrintSoaRR(rr dns.RR, leftpad, rightmargin int) {
+func PrintSoaRR(w io.Writer, rr dns.RR, leftpad, rightmargin int) {
 	if leftpad == 0 {
 		leftpad = len(fmt.Sprintf("%s %d", rr.Header().Name, rr.Header().Ttl))
 	}
@@ -269,23 +270,23 @@ func PrintSoaRR(rr dns.RR, leftpad, rightmargin int) {
 		namepad = " "
 	}
 	spaces := strings.Repeat(" ", leftpad)
-	fmt.Printf("%s%s%s %s (\n", p[0], namepad, p[1], strings.Join(p[2:6], " "))
-	fmt.Printf("%s %s%s ; SOA serial\n", spaces, p[6], strings.Repeat(" ", 10-len(p[6])))
-	fmt.Printf("%s %s%s ; Refresh\n", spaces, p[7], strings.Repeat(" ", 10-len(p[7])))
-	fmt.Printf("%s %s%s ; Retry\n", spaces, p[8], strings.Repeat(" ", 10-len(p[8])))
-	fmt.Printf("%s %s%s ; Expire\n", spaces, p[9], strings.Repeat(" ", 10-len(p[9])))
-	fmt.Printf("%s %s )%s ; Ncache TTL\n", spaces, p[10], strings.Repeat(" ", 10-len(p[10])-2))
+	fmt.Fprintf(w, "%s%s%s %s (\n", p[0], namepad, p[1], strings.Join(p[2:6], " "))
+	fmt.Fprintf(w, "%s %s%s ; SOA serial\n", spaces, p[6], strings.Repeat(" ", 10-len(p[6])))
+	fmt.Fprintf(w, "%s %s%s ; Refresh\n", spaces, p[7], strings.Repeat(" ", 10-len(p[7])))
+	fmt.Fprintf(w, "%s %s%s ; Retry\n", spaces, p[8], strings.Repeat(" ", 10-len(p[8])))
+	fmt.Fprintf(w, "%s %s%s ; Expire\n", spaces, p[9], strings.Repeat(" ", 10-len(p[9])))
+	fmt.Fprintf(w, "%s %s )%s ; Ncache TTL\n", spaces, p[10], strings.Repeat(" ", 10-len(p[10])-2))
 
 }
 
-func PrintGenericRR(rr dns.RR, leftpad, rightmargin int) {
-	// fmt.Printf("%s\n", rr.String())
+func PrintGenericRR(w io.Writer, rr dns.RR, leftpad, rightmargin int) {
+	// fmt.Fprintf(w, "%s\n", rr.String())
 	p := strings.Fields(rr.String())
 	namepad := strings.Repeat(" ", leftpad-len(p[0])-len(p[1]))
 	if len(namepad) < 1 {
 		namepad = " "
 	}
-	fmt.Printf("%s%s%s\n", p[0], namepad, strings.Join(p[1:], " "))
+	fmt.Fprintf(w, "%s%s%s\n", p[0], namepad, strings.Join(p[1:], " "))
 }
 
 // xfrErrorRcode extracts the numeric rcode from a miekg/dns transfer error of
@@ -320,8 +321,9 @@ const xfrDialTimeout = 2 * time.Second
 // by a downstreams ACL that requires a key is accepted. tsigName == "" means an
 // unsigned transfer.
 // ZoneTransferPrint runs an AXFR/IXFR and pretty-prints the result. A non-nil
-// tlsConfig moves the transfer to TLS (XoT); nil keeps plain TCP.
-func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, options map[string]string, tsigName, tsigAlgo, tsigSecret string, tlsConfig *tls.Config) error {
+// tlsConfig moves the transfer to TLS (XoT); nil keeps plain TCP. debug also
+// prints what each envelope held.
+func ZoneTransferPrint(w io.Writer, zname, upstream string, serial uint32, ttype uint16, options map[string]string, tsigName, tsigAlgo, tsigSecret string, tlsConfig *tls.Config, debug bool) error {
 	msg := new(dns.Msg)
 	if ttype == dns.TypeIXFR {
 		// NB: empty MNAME/RNAME pack to zero bytes (malformed SOA rdata →
@@ -336,7 +338,7 @@ func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, opti
 	if options["width"] != "" {
 		width, err := strconv.Atoi(options["width"])
 		if err != nil {
-			fmt.Printf("Error from strconv.Atoi: %v\n", err)
+			fmt.Fprintf(w, "Error from strconv.Atoi: %v\n", err)
 			return err
 		}
 		rightmargin = width - 2
@@ -358,7 +360,7 @@ func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, opti
 	// AXFR that went out over IPv4 would look exactly like one that did not.
 	fam, ferr := core.ParseAddrFamily(options[core.OptionAddrFamily])
 	if ferr != nil {
-		fmt.Printf("Error: %v\n", ferr)
+		fmt.Fprintf(w, "Error: %v\n", ferr)
 		return ferr
 	}
 	if fam != core.FamilyAny {
@@ -371,7 +373,7 @@ func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, opti
 		if err != nil {
 			// Not "from transfer.In": In has not been called, and the same
 			// sentence below must keep meaning that In failed.
-			fmt.Printf("Error: cannot connect to %s (%s): %v\n", upstream, fam.Network("tcp"), err)
+			fmt.Fprintf(w, "Error: cannot connect to %s (%s): %v\n", upstream, fam.Network("tcp"), err)
 			return err
 		}
 		transfer.Conn = conn
@@ -386,7 +388,7 @@ func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, opti
 		if transfer.Conn != nil {
 			_ = transfer.Conn.Close()
 		}
-		fmt.Printf("Error from transfer.In: %v\n", err)
+		fmt.Fprintf(w, "Error from transfer.In: %v\n", err)
 		return err
 	}
 
@@ -411,21 +413,21 @@ func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, opti
 			// mnemonic (REFUSED, SERVFAIL, NOTAUTH, ...) so the error reads
 			// sensibly instead of leaking a bare number.
 			if rcodeName, ok := xfrErrorRcode(errstr); ok {
-				fmt.Printf("Error: AXFR of %s from %s failed: server returned %s\n",
+				fmt.Fprintf(w, "Error: AXFR of %s from %s failed: server returned %s\n",
 					zname, upstream, rcodeName)
 			} else {
-				fmt.Printf("Error: zone %s error: %v\n", zname, errstr)
+				fmt.Fprintf(w, "Error: zone %s error: %v\n", zname, errstr)
 			}
-			if !Globals.Debug {
-				fmt.Printf("Xfr error: breaking off\n")
+			if !debug {
+				fmt.Fprintf(w, "Xfr error: breaking off\n")
 				break
 			} else {
-				fmt.Printf("DEBUG: envelope: %v\n", envelope)
+				fmt.Fprintf(w, "DEBUG: envelope: %v\n", envelope)
 			}
 		}
 
-		if Globals.Debug {
-			fmt.Printf("Printing %d RRs in envelope\n", len(envelope.RR))
+		if debug {
+			fmt.Fprintf(w, "Printing %d RRs in envelope\n", len(envelope.RR))
 		}
 
 		for _, rr := range envelope.RR {
@@ -435,8 +437,8 @@ func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, opti
 			}
 		}
 
-		if Globals.Debug {
-			fmt.Printf("Using leftpad = %d\n", leftpad)
+		if debug {
+			fmt.Fprintf(w, "Using leftpad = %d\n", leftpad)
 		}
 
 		for _, rr := range envelope.RR {
@@ -445,62 +447,62 @@ func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, opti
 				case *dns.KEY:
 					keyid := rr.KeyTag()
 					t := ""
-					PrintKeyRR(rr, "KEY", t, keyid, leftpad, rightmargin)
+					PrintKeyRR(w, rr, "KEY", t, keyid, leftpad, rightmargin)
 				case *dns.DNSKEY:
 					keyid := rr.KeyTag()
 					t := " ZSK ;"
 					if rr.Flags&0x0001 != 0 {
 						t = " KSK ;"
 					}
-					PrintKeyRR(rr, "DNSKEY", t, keyid, leftpad, rightmargin)
+					PrintKeyRR(w, rr, "DNSKEY", t, keyid, leftpad, rightmargin)
 				case *dns.CDNSKEY:
 					keyid := rr.KeyTag()
 					t := " CDNSKEY ;"
-					PrintKeyRR(rr, "CDNSKEY", t, keyid, leftpad, rightmargin)
+					PrintKeyRR(w, rr, "CDNSKEY", t, keyid, leftpad, rightmargin)
 
 				case *dns.RRSIG:
-					PrintRrsigRR(rr, leftpad, rightmargin)
+					PrintRrsigRR(w, rr, leftpad, rightmargin)
 
 				case *dns.SVCB, *dns.PrivateRR:
 					switch rr.Header().Rrtype {
 					case core.TypeDELEG, dns.TypeSVCB:
-						PrintSvcbRR(rr, leftpad, rightmargin)
+						PrintSvcbRR(w, rr, leftpad, rightmargin)
 					case core.TypeJWK:
-						PrintJwkRR(rr, leftpad, rightmargin)
+						PrintJwkRR(w, rr, leftpad, rightmargin)
 
 					default:
-						// fmt.Printf("This is a %s RR\n", dns.TypeToString[rr.Header().Rrtype])
+						// fmt.Fprintf(w, "This is a %s RR\n", dns.TypeToString[rr.Header().Rrtype])
 						// This is most likely a DSYNC
 						p := strings.Fields(rr.String())
 						namepad := strings.Repeat(" ", leftpad-len(p[0])-len(p[1]))
-						fmt.Printf("%s%s%s\n", p[0], namepad, strings.Join(p[1:], " "))
+						fmt.Fprintf(w, "%s%s%s\n", p[0], namepad, strings.Join(p[1:], " "))
 					}
 
 				case *dns.SOA:
-					PrintSoaRR(rr, leftpad, rightmargin)
+					PrintSoaRR(w, rr, leftpad, rightmargin)
 
 				default:
 					p := strings.Fields(rr.String())
 					namepad := strings.Repeat(" ", leftpad-len(p[0])-len(p[1]))
-					// fmt.Printf("len(qname)=%d, len(ttl)=%d, namepad=%d\n", len(p[0]), len(p[1]), len(namepad))
-					fmt.Printf("%s%s%s\n", p[0], namepad, strings.Join(p[1:], " "))
+					// fmt.Fprintf(w, "len(qname)=%d, len(ttl)=%d, namepad=%d\n", len(p[0]), len(p[1]), len(namepad))
+					fmt.Fprintf(w, "%s%s%s\n", p[0], namepad, strings.Join(p[1:], " "))
 				}
 			} else {
-				fmt.Printf("%s\n", rr.String())
+				fmt.Fprintf(w, "%s\n", rr.String())
 			}
 		}
 		if verifyZonemd {
 			collected = append(collected, envelope.RR...)
 		}
-		if Globals.Debug {
-			fmt.Printf("Done printing %d RRs in envelope\n", len(envelope.RR))
+		if debug {
+			fmt.Fprintf(w, "Done printing %d RRs in envelope\n", len(envelope.RR))
 		}
 	}
 	if xfrErr != nil {
 		return xfrErr
 	}
 	if verifyZonemd {
-		return printZonemdVerification(zname, ttype, collected,
+		return printZonemdVerification(w, zname, ttype, collected,
 			options["ignoreserial"] == "true")
 	}
 	return nil
@@ -516,26 +518,26 @@ func ZoneTransferPrint(zname, upstream string, serial uint32, ttype uint16, opti
 // An IXFR is refused rather than checked. What comes back is a difference, not
 // a zone, and digesting a difference produces a number that means nothing --
 // which is worse than declining, because it looks like an answer.
-func printZonemdVerification(zname string, ttype uint16, rrs []dns.RR, ignoreSerial bool) error {
-	fmt.Printf("\n;; ZONEMD verification\n")
+func printZonemdVerification(w io.Writer, zname string, ttype uint16, rrs []dns.RR, ignoreSerial bool) error {
+	fmt.Fprintf(w, "\n;; ZONEMD verification\n")
 	if ttype == dns.TypeIXFR {
-		fmt.Printf(";; refusing: an IXFR returns a difference, not a zone; use AXFR\n")
+		fmt.Fprintf(w, ";; refusing: an IXFR returns a difference, not a zone; use AXFR\n")
 		return fmt.Errorf("ZONEMD cannot be verified from an IXFR")
 	}
 
 	report, err := zonemd.Verify(zname, rrs, zonemd.VerifyOpts{IgnoreSerial: ignoreSerial})
 	if err != nil {
-		fmt.Printf(";; could not verify: %v\n", err)
+		fmt.Fprintf(w, ";; could not verify: %v\n", err)
 		return err
 	}
 	for _, line := range strings.Split(report.Summary(), "\n") {
-		fmt.Printf(";; %s\n", line)
+		fmt.Fprintf(w, ";; %s\n", line)
 	}
 	switch report.Outcome() {
 	case zonemd.Invalid:
 		return fmt.Errorf("the ZONEMD of %s does not describe the zone that was transferred", zname)
 	case zonemd.Absent:
-		fmt.Printf(";; the zone publishes no ZONEMD, so there is nothing to verify\n")
+		fmt.Fprintf(w, ";; the zone publishes no ZONEMD, so there is nothing to verify\n")
 	}
 	return nil
 }
@@ -614,13 +616,13 @@ func paddingOptionString(p *dns.EDNS0_PADDING) string {
 	return s
 }
 
-func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, options map[string]string) {
+func MsgPrint(w io.Writer, m *dns.Msg, server string, elapsed time.Duration, short bool, options map[string]string) {
 	if short {
 		// dig-compatible +short: print only the RDATA of each Answer RR,
 		// nothing else. No headers, no flags, no AUTHORITY/ADDITIONAL, no
 		// owner/TTL/class/type prefix.
 		for _, rr := range m.Answer {
-			fmt.Println(rdataOnly(rr))
+			fmt.Fprintln(w, rdataOnly(rr))
 		}
 		return
 	}
@@ -649,8 +651,8 @@ func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, opti
 		flags += " tc"
 	}
 
-	fmt.Printf(";; opcode: %s, status: %s, id: %d\n", dns.OpcodeToString[m.Opcode], dns.RcodeToString[m.Rcode], m.Id)
-	fmt.Printf(";; flags:%s; QUERY: %d, ANSWER: %d, AUTHORITY: %d, ADDITIONAL: %d\n",
+	fmt.Fprintf(w, ";; opcode: %s, status: %s, id: %d\n", dns.OpcodeToString[m.Opcode], dns.RcodeToString[m.Rcode], m.Id)
+	fmt.Fprintf(w, ";; flags:%s; QUERY: %d, ANSWER: %d, AUTHORITY: %d, ADDITIONAL: %d\n",
 		flags, len(m.Question), len(m.Answer), len(m.Ns), len(m.Extra))
 
 	leftpad := 0
@@ -681,7 +683,7 @@ func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, opti
 			if len(flags) > 0 {
 				flagsStr = " " + strings.Join(flags, " ")
 			}
-			fmt.Printf(";; EDNS: version: %d, flags:%s; udp: %d\n", rr.Version(), flagsStr, rr.UDPSize())
+			fmt.Fprintf(w, ";; EDNS: version: %d, flags:%s; udp: %d\n", rr.Version(), flagsStr, rr.UDPSize())
 			for _, option := range rr.Option {
 				// The PRIVACY option's payload is a single octet whose
 				// meaning depends on direction. What lands here is a
@@ -692,9 +694,9 @@ func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, opti
 				if localOpt, ok := option.(*dns.EDNS0_LOCAL); ok && localOpt.Code == edns0.EDNS0_PRIVACY_OPTION_CODE {
 					if len(localOpt.Data) == 1 {
 						status := edns0.PrivacyStatus(localOpt.Data[0])
-						fmt.Printf(";; EDNS: option: PRIVACY: %d (%s)\n", uint8(status), status)
+						fmt.Fprintf(w, ";; EDNS: option: PRIVACY: %d (%s)\n", uint8(status), status)
 					} else {
-						fmt.Printf(";; EDNS: option: PRIVACY: malformed (%d octets, want 1)\n", len(localOpt.Data))
+						fmt.Fprintf(w, ";; EDNS: option: PRIVACY: malformed (%d octets, want 1)\n", len(localOpt.Data))
 					}
 					continue
 				}
@@ -711,41 +713,41 @@ func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, opti
 							edeText = fmt.Sprintf("Unknown EDE code: %d", ede.InfoCode)
 						}
 					}
-					fmt.Printf(";; EDNS: option: %d (%s)\n", ede.InfoCode, edeText)
+					fmt.Fprintf(w, ";; EDNS: option: %d (%s)\n", ede.InfoCode, edeText)
 				} else if pad, ok := option.(*dns.EDNS0_PADDING); ok {
-					fmt.Printf(";; EDNS: option: %s\n", paddingOptionString(pad))
+					fmt.Fprintf(w, ";; EDNS: option: %s\n", paddingOptionString(pad))
 				} else {
-					fmt.Printf(";; EDNS: option: %s\n", option.String())
+					fmt.Fprintf(w, ";; EDNS: option: %s\n", option.String())
 				}
 			}
 		}
 	}
 
 	var err error
-	fmt.Printf("\n;; QUESTION SECTION:\n")
+	fmt.Fprintf(w, "\n;; QUESTION SECTION:\n")
 	for _, rr := range m.Question {
-		fmt.Printf("%s\n", rr.String())
+		fmt.Fprintf(w, "%s\n", rr.String())
 	}
-	fmt.Printf("\n;; ANSWER SECTION:\n")
+	fmt.Fprintf(w, "\n;; ANSWER SECTION:\n")
 	for _, rr := range m.Answer {
-		if err = PrintRR(rr, leftpad, options); err != nil {
-			fmt.Printf("Error from PrintRR: %v\n", err)
+		if err = PrintRR(w, rr, leftpad, options); err != nil {
+			fmt.Fprintf(w, "Error from PrintRR: %v\n", err)
 		}
 	}
-	fmt.Printf("\n;; AUTHORITY SECTION:\n")
+	fmt.Fprintf(w, "\n;; AUTHORITY SECTION:\n")
 	for _, rr := range m.Ns {
-		if err = PrintRR(rr, leftpad, options); err != nil {
-			fmt.Printf("Error from PrintRR: %v\n", err)
+		if err = PrintRR(w, rr, leftpad, options); err != nil {
+			fmt.Fprintf(w, "Error from PrintRR: %v\n", err)
 		}
 	}
-	fmt.Printf("\n;; ADDITIONAL SECTION:\n")
+	fmt.Fprintf(w, "\n;; ADDITIONAL SECTION:\n")
 	for _, rr := range m.Extra {
 		// Skip OPT RR - we already printed it above with custom format
 		if _, ok := rr.(*dns.OPT); ok {
 			continue
 		}
-		if err = PrintRR(rr, leftpad, options); err != nil {
-			fmt.Printf("Error from PrintRR: %v\n", err)
+		if err = PrintRR(w, rr, leftpad, options); err != nil {
+			fmt.Fprintf(w, "Error from PrintRR: %v\n", err)
 		}
 	}
 
@@ -764,20 +766,20 @@ func MsgPrint(m *dns.Msg, server string, elapsed time.Duration, short bool, opti
 		transport = "DoQ"
 	}
 
-	fmt.Printf("\n;; Query time: %d msec\n", elapsed.Milliseconds())
-	fmt.Printf(";; SERVER: %s (%s)\n", digStyleServer(server, options["port"], options[OptionRemoteAddr]), transport)
-	fmt.Printf(";; WHEN: %s\n", time.Now().Format(TimeLayout))
+	fmt.Fprintf(w, "\n;; Query time: %d msec\n", elapsed.Milliseconds())
+	fmt.Fprintf(w, ";; SERVER: %s (%s)\n", digStyleServer(server, options["port"], options[OptionRemoteAddr]), transport)
+	fmt.Fprintf(w, ";; WHEN: %s\n", time.Now().Format(imrcore.TimeLayout))
 
 	buf, err := m.Pack()
 	if err != nil {
-		fmt.Printf(";; ERROR: %s\n", err)
+		fmt.Fprintf(w, ";; ERROR: %s\n", err)
 	}
-	fmt.Printf(";; MSG SIZE rcvd: %d\n", len(buf))
+	fmt.Fprintf(w, ";; MSG SIZE rcvd: %d\n", len(buf))
 }
 
-func PrintRR(rr dns.RR, leftpad int, options map[string]string) error {
+func PrintRR(w io.Writer, rr dns.RR, leftpad int, options map[string]string) error {
 	if !(options["multi"] == "true") {
-		fmt.Printf("%s\n", rr.String())
+		fmt.Fprintf(w, "%s\n", rr.String())
 		return nil
 	}
 
@@ -785,7 +787,7 @@ func PrintRR(rr dns.RR, leftpad int, options map[string]string) error {
 	if options["width"] != "" {
 		width, err := strconv.Atoi(options["width"])
 		if err != nil {
-			fmt.Printf("Error from strconv.Atoi: %v\n", err)
+			fmt.Fprintf(w, "Error from strconv.Atoi: %v\n", err)
 			return err
 		}
 		rightmargin = width - 2
@@ -793,36 +795,36 @@ func PrintRR(rr dns.RR, leftpad int, options map[string]string) error {
 
 	switch rr := rr.(type) {
 	case *dns.SOA:
-		PrintSoaRR(rr, leftpad, rightmargin)
+		PrintSoaRR(w, rr, leftpad, rightmargin)
 	case *dns.DNSKEY:
 		t := " ZSK ;"
 		if rr.Flags&0x0001 == 1 {
 			t = " KSK ;"
 		}
-		PrintKeyRR(rr, "DNSKEY", t, rr.KeyTag(), leftpad, rightmargin)
+		PrintKeyRR(w, rr, "DNSKEY", t, rr.KeyTag(), leftpad, rightmargin)
 	case *dns.KEY:
-		PrintKeyRR(rr, "KEY", " KEY ;", rr.KeyTag(), leftpad, rightmargin)
+		PrintKeyRR(w, rr, "KEY", " KEY ;", rr.KeyTag(), leftpad, rightmargin)
 	case *dns.CDNSKEY:
-		PrintKeyRR(rr, "CDNSKEY", " CDNSKEY ;", rr.KeyTag(), leftpad, rightmargin)
+		PrintKeyRR(w, rr, "CDNSKEY", " CDNSKEY ;", rr.KeyTag(), leftpad, rightmargin)
 	case *dns.DS:
-		PrintDsRR(rr, leftpad, rightmargin)
+		PrintDsRR(w, rr, leftpad, rightmargin)
 	case *dns.RRSIG:
-		PrintRrsigRR(rr, leftpad, rightmargin)
+		PrintRrsigRR(w, rr, leftpad, rightmargin)
 	case *dns.SVCB:
-		PrintSvcbRR(rr, leftpad, rightmargin)
+		PrintSvcbRR(w, rr, leftpad, rightmargin)
 	case *dns.PrivateRR:
 		if rr.Header().Rrtype == core.TypeJWK {
-			PrintJwkRR(rr, leftpad, rightmargin)
+			PrintJwkRR(w, rr, leftpad, rightmargin)
 		} else {
-			PrintGenericRR(rr, leftpad, rightmargin)
+			PrintGenericRR(w, rr, leftpad, rightmargin)
 		}
 	case *dns.TSIG:
 		// miekg's TSIG.String() already renders the dig-style ";; TSIG
 		// PSEUDOSECTION"; reuse it verbatim rather than the generic multi-line
 		// RR formatter, which would mangle the pseudo-RR.
-		fmt.Printf("%s\n", rr.String())
+		fmt.Fprintf(w, "%s\n", rr.String())
 	default:
-		PrintGenericRR(rr, leftpad, rightmargin)
+		PrintGenericRR(w, rr, leftpad, rightmargin)
 	}
 	return nil
 }

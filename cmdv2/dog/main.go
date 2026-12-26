@@ -9,8 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-
-	tdns "github.com/johanix/tdns/v2"
 )
 
 // dog validates RRSIGs across the full algorithm range, so it links real
@@ -24,10 +22,6 @@ import (
 // build artifacts (gitignored).
 
 func main() {
-	tdns.Globals.App.Name = appName
-	tdns.Globals.App.Version = appVersion
-	tdns.Globals.App.Date = appDate
-
 	// A line a library writes to the standard logger (quic-go's UDP buffer
 	// warning, for one) prints as a dig comment, ";; ...", not as a log line
 	// with a date in front.
