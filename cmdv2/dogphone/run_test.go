@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"reflect"
 	"slices"
@@ -126,12 +127,12 @@ func TestErrors(t *testing.T) {
 		{Args: []string{"example.net"}}, // no resolver
 		{Args: []string{"@127.0.0.1", "example.net", "+nosuchoption"}},
 	} {
-		if resp := runJSON(t, runs.new(), rq); resp.Error == "" || resp.Answer != nil {
+		if resp := runJSON(t, runs.new(), rq); resp.Error == "" || resp.Answer != nil || resp.Warnings == nil {
 			t.Errorf("%q: response %+v, want an error", rq.Args, resp)
 		}
 	}
-	if resp := runs.run(runs.new(), []byte("{"), nil); resp.Error == "" {
-		t.Error("broken JSON: no error")
+	if resp := runs.run(runs.new(), []byte("{"), nil); resp.Error == "" || resp.Warnings == nil {
+		t.Errorf("broken JSON: response %+v, want an error", resp)
 	}
 }
 
@@ -184,6 +185,14 @@ func TestChainSteps(t *testing.T) {
 	}
 	if c.Zone != "net." || c.Status != "secure" {
 		t.Errorf("zone %q, status %q", c.Zone, c.Status)
+	}
+}
+
+// A query that failed says nothing about which records the name has.
+func TestFailedAnswerStep(t *testing.T) {
+	leaf := dog.ChainLeaf{Qname: "a.net.", Qtype: dns.TypeA, Err: errors.New("SERVFAIL"), Notes: []string{"failed"}}
+	if s := answerStep(leaf); len(s.Lines) != 0 || len(s.Notes) != 1 {
+		t.Errorf("step %+v, want only the note", s)
 	}
 }
 

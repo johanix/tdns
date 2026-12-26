@@ -110,6 +110,9 @@ type Endpoint struct {
 	Percent   int      `json:"percent"`
 }
 
+// failed is the response of a run that did not get to dog.
+func failed(why string) Response { return Response{Warnings: []string{}, Error: why} }
+
 func newResponse(results []dog.Result, text, errText string) Response {
 	resp := Response{Text: text, Warnings: []string{}}
 	for line := range strings.Lines(errText) {
@@ -304,6 +307,7 @@ func answerStep(l dog.ChainLeaf) Step {
 	s := Step{Title: l.Qname + " " + typeName(l.Qtype), Status: l.Status.String(), Lines: []string{},
 		Notes: noNil(l.Notes), Answer: true}
 	switch {
+	case l.Err != nil: // the notes say so
 	case l.RRset != nil:
 		for _, rr := range l.RRset.RRs {
 			s.Title = l.Qname + " " + typeName(rr.Header().Rrtype)

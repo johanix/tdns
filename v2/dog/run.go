@@ -266,6 +266,9 @@ func (r *run) do(ctx context.Context) ([]Result, error) {
 			res, err = r.query(ctx, q)
 		}
 		if err != nil {
+			if len(results) == 0 && discovered != nil {
+				results = []Result{{Discovery: discovered}}
+			}
 			return results, err
 		}
 		res.Discovery = discovered

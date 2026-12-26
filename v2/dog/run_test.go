@@ -18,7 +18,8 @@ import (
 )
 
 // answering starts a server on UDP and TCP, on one port, that answers every A
-// query with 192.0.2.1; over UDP it truncates the answers for big.example.
+// query with 192.0.2.1; over UDP it truncates the answers for big.example. It
+// does not answer for lost.example.
 func answering(t *testing.T) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -30,6 +31,9 @@ func answering(t *testing.T) string {
 		t.Fatal(err)
 	}
 	h := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		if q.Question[0].Name == "lost.example." {
+			return
+		}
 		r := new(dns.Msg)
 		r.SetReply(q)
 		if _, udp := w.RemoteAddr().(*net.UDPAddr); udp && q.Question[0].Name == "big.example." {
@@ -113,6 +117,12 @@ func TestRunReturnsTheDiscovery(t *testing.T) {
 	res, err := rq.Run(context.Background(), io.Discard, io.Discard)
 	if err != nil || len(res) != 1 || res[0].Msg != nil || res[0].Discovery == nil || res[0].Discovery.Target != host {
 		t.Errorf("results %+v, error %v, want what discovery found of %s", res, err, host)
+	}
+	// Nor is it lost when the query that follows fails.
+	rq.Args = []string{"@" + host, "lost.example", "+discover=udp", "+time=1", "+tries=1"}
+	res, err = rq.Run(context.Background(), io.Discard, io.Discard)
+	if err == nil || len(res) != 1 || res[0].Msg != nil || res[0].Discovery == nil {
+		t.Errorf("results %+v, error %v, want an error and what discovery found", res, err)
 	}
 }
 

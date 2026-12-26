@@ -73,12 +73,12 @@ func (t *table) run(id uint64, request []byte, resolvers []string) Response {
 	r, ok := t.live[id]
 	t.mu.Unlock()
 	if !ok {
-		return Response{Error: fmt.Sprintf("no run has the id %d", id)}
+		return failed(fmt.Sprintf("no run has the id %d", id))
 	}
 	defer t.end(id)
 	var rq Request
 	if err := json.Unmarshal(request, &rq); err != nil {
-		return Response{Error: err.Error()}
+		return failed(err.Error())
 	}
 	return rq.run(r.ctx, resolvers)
 }
@@ -88,12 +88,12 @@ func (t *table) run(id uint64, request []byte, resolvers []string) Response {
 func (rq Request) run(ctx context.Context, resolvers []string) (resp Response) {
 	defer func() {
 		if p := recover(); p != nil {
-			resp = Response{Error: fmt.Sprintf("dog failed: %v", p)}
+			resp = failed(fmt.Sprintf("dog failed: %v", p))
 		}
 	}()
 	resolver, err := pickResolver(resolvers, rq.IPv4Only, rq.IPv6Only)
 	if err != nil && !namesServer(rq.Args) {
-		return Response{Error: err.Error()}
+		return failed(err.Error())
 	}
 	var out, errOut strings.Builder
 	results, err := dog.Request{

@@ -156,7 +156,7 @@ func TestChaseFailedQueries(t *testing.T) {
 		tr.edit("www.sec.example.", dns.TypeA, rcodeOnly(dns.RcodeServerFailure))
 		res := tr.chase("www.sec.example.", dns.TypeA)
 		wantStatus(t, "leaf", res.Leaf.Status, ChainStatusIndeterminate)
-		if !hasNote(res.Leaf.Notes, "answer query failed: SERVFAIL") {
+		if res.Leaf.Err == nil || !hasNote(res.Leaf.Notes, "answer query failed: SERVFAIL") {
 			t.Errorf("leaf notes %q", res.Leaf.Notes)
 		}
 	})

@@ -54,7 +54,7 @@ func DogFree(s *C.char) { C.free(unsafe.Pointer(s)) }
 func toC(v any) *C.char {
 	b, err := json.Marshal(v)
 	if err != nil {
-		b, _ = json.Marshal(Response{Error: err.Error()})
+		b, _ = json.Marshal(failed(err.Error()))
 	}
 	return C.CString(string(b))
 }
