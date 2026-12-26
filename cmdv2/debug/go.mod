@@ -4,13 +4,8 @@ go 1.27
 
 replace (
 	github.com/johanix/tdns/v2 => ../../v2
-	github.com/johanix/tdns/v2/algorithms => ../../v2/algorithms
-	github.com/johanix/tdns/v2/cache => ../../v2/cache
 	github.com/johanix/tdns/v2/cli => ../../v2/cli
-	github.com/johanix/tdns/v2/core => ../../v2/core
 	github.com/johanix/tdns/v2/debug => ../../v2/debug
-	github.com/johanix/tdns/v2/edns0 => ../../v2/edns0
-	github.com/johanix/tdns/v2/imr => ../../v2/imr
 )
 
 replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6
@@ -18,7 +13,6 @@ replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6
 require (
 	github.com/johanix/tdns/v2 v2.0.0-00010101000000-000000000000
 	github.com/johanix/tdns/v2/cli v0.0.0-00010101000000-000000000000
-	github.com/johanix/tdns/v2/core v0.0.0-20251215204415-08e1f7d4ef39
 	github.com/johanix/tdns/v2/debug v0.0.0-00010101000000-000000000000
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.16.0
@@ -39,10 +33,6 @@ require (
 	github.com/hashicorp/hcl v1.0.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/johanix/dnssec-algorithms v0.0.0-20261111143226-7198849ded4b // indirect
-	github.com/johanix/tdns/v2/algorithms v0.0.0-00010101000000-000000000000 // indirect
-	github.com/johanix/tdns/v2/cache v0.0.0-20251209183459-2d9962c12f9f // indirect
-	github.com/johanix/tdns/v2/edns0 v0.0.0-00010101000000-000000000000 // indirect
-	github.com/johanix/tdns/v2/imr v0.0.0-00010101000000-000000000000 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/mattn/go-colorable v0.1.12 // indirect

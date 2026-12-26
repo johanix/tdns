@@ -17,7 +17,7 @@ reviews:
   tools:
     # golangci-lint is disabled: CodeRabbit invokes it as `golangci-lint ./...`
     # from the repo root, which fails in this multi-module layout — the Go
-    # modules live in nested directories (v2/, cmdv2/*, v2/core, …), not the
+    # modules live in nested directories (v2/, cmdv2/*, v2/cli, …), not the
     # root, so `./...` typechecking errors with "directory prefix . does not
     # contain main module or its selected dependencies". The run lints nothing
     # but that error. Developers run golangci-lint per-module locally instead.
