@@ -430,6 +430,15 @@ func NewDNSClient(transport Transport, port string, tlsConfig *tls.Config, opts 
 // Satisfies the DNSClienter interface.
 func (c *DNSClient) TransportKind() Transport { return c.Transport }
 
+// CloseIdleConnections closes the connections a DoH client keeps for its next
+// query: with no limit over HTTP/2, so whoever makes a client for a few queries
+// calls it after them. The other transports keep none.
+func (c *DNSClient) CloseIdleConnections() {
+	if c.HTTPClient != nil {
+		c.HTTPClient.CloseIdleConnections()
+	}
+}
+
 // ExchangeResult describes what actually happened on the wire for an Exchange:
 // the transport that carried the returned response (Do53 vs Do53TCP after an
 // internal fallback) and whether a Do53/UDP response was TC=1 truncated and
@@ -688,19 +697,13 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 // whatever the dial opened beyond the connection itself, and is always safe to
 // call once the error is nil.
 //
-// With no address family and no DialCheck it is quic.DialAddr, exactly as
-// before. quic.DialAddr cannot be told which family to use, nor asked which
-// address it resolved: it binds a dual-stack socket and resolves the name with
-// "udp", so a restricted dial builds the socket and resolves the address itself, and then does what DialAddr does with them. One of those
-// things is the TLS server name, which DialAddr infers from the host:port it is
-// given and Transport.Dial, handed only an address, infers as the resolved IP;
-// so it is set here, or a restricted query to a name would send no SNI and an
-// unrestricted one would.
+// It does what quic.DialAddr does, in steps, because DialAddr cannot be told
+// which family to use, resolves a name without ctx, and does not say which
+// address it is about to contact (DialCheck). One of the steps is the TLS server
+// name, which DialAddr infers from the host:port it is given and Transport.Dial,
+// handed only an address, infers as the resolved IP; so it is set here, or a
+// query to a name would send no SNI.
 func (c *DNSClient) dialQUIC(ctx context.Context, server string) (*quic.Conn, func(), error) {
-	if c.AddrFamily == FamilyAny && !HasDialCheck(ctx) {
-		conn, err := quic.DialAddr(ctx, server, c.TLSConfig, c.QUICConfig)
-		return conn, func() {}, err
-	}
 	raddr, err := ResolveQUIC(ctx, c.AddrFamily, server)
 	if err != nil {
 		return nil, nil, err

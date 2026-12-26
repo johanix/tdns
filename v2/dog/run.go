@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -262,6 +263,12 @@ func (r *run) showDNSMessageTrace() bool {
 	return r.Verbose || r.Debug
 }
 
+// newClient is a client that logs to the run's errOut, as every client of a
+// run does, as a dig comment: the log package's logger belongs to the program.
+func (r *run) newClient(t core.Transport, port string, tlsConfig *tls.Config, opts ...core.DNSClientOption) *core.DNSClient {
+	return core.NewDNSClient(t, port, tlsConfig, append(opts, core.WithLogger(log.New(r.errOut, ";; ", 0)))...)
+}
+
 func (r *run) chase(ctx context.Context, q Query) (Result, error) {
 	options := r.options
 	transport, err := core.StringToTransport(options["transport"])
@@ -280,7 +287,8 @@ func (r *run) chase(ctx context.Context, q Query) (Result, error) {
 	//
 	// -4/-6 reaches it for the same reason: every query of the
 	// walk goes through this one client.
-	client := core.NewDNSClient(transport, options["port"], nil, chaserOptions(options, r.family)...)
+	client := r.newClient(transport, options["port"], nil, chaserOptions(options, r.family)...)
+	defer client.CloseIdleConnections()
 	dss, taSource := r.loadChaserAnchors()
 	chaser := NewChaser(client, options["server"], dss)
 	chaser.TrustAnchorSource = taSource
@@ -314,9 +322,11 @@ func (r *run) transfer(ctx context.Context, q Query, serial uint32) (Result, err
 		return Result{}, r.fail(err)
 	}
 	var tlsConfig *tls.Config
+	used := "DoT"
 	switch {
 	case PlainDo53(options["transport"]):
 		// nil TLS config: plain TCP, unchanged.
+		used = "Do53-TCP"
 	case strings.EqualFold(options["transport"], "DoT"):
 		if tlsConfig, err = r.buildTLSConfig(ctx); err != nil {
 			return Result{}, r.fail(err)
@@ -331,7 +341,7 @@ func (r *run) transfer(ctx context.Context, q Query, serial uint32) (Result, err
 		return Result{}, err
 	}
 	return Result{Query: q, Elapsed: time.Since(start),
-		Server: options["server"], Transport: options["transport"]}, nil
+		Server: options["server"], Transport: used}, nil
 }
 
 // checkVerifiable refuses the options that verify or authenticate a TLS
@@ -512,7 +522,8 @@ func (r *run) query(ctx context.Context, q Query) (Result, error) {
 	// +discover is refused next to a URL, so it never meets a
 	// URL's path.
 	clientOpts = append(clientOpts, r.discoveredOpts...)
-	client := core.NewDNSClient(t, options["port"], tlsConfig, clientOpts...)
+	client := r.newClient(t, options["port"], tlsConfig, clientOpts...)
+	defer client.CloseIdleConnections()
 
 	res, xres, err := r.exchangeWithTries(ctx, client, m, server)
 	if err == nil && res != nil && res.Truncated && t == core.TransportDo53 && !forceTCP {
@@ -533,7 +544,7 @@ func (r *run) query(ctx context.Context, q Query) (Result, error) {
 		// exactly the point a query got slower.
 		tcpOpts = append(tcpOpts, timeoutOptions(options)...)
 		tcpOpts = append(tcpOpts, familyOptions(r.family)...)
-		tcpClient := core.NewDNSClient(core.TransportDo53, options["port"], tlsConfig, tcpOpts...)
+		tcpClient := r.newClient(core.TransportDo53, options["port"], tlsConfig, tcpOpts...)
 		// dig's +tries is "the number of times to try UDP AND TCP
 		// queries"; the fallback is a second client on a path that
 		// is already slower than the one that truncated, so it gets

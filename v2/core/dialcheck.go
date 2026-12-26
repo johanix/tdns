@@ -70,7 +70,7 @@ func Dialer(timeout time.Duration) *net.Dialer {
 // family, once the DialCheck of ctx has let it through. quic.DialAddr given a
 // name would resolve it out of sight of the check.
 func ResolveQUIC(ctx context.Context, family AddrFamily, hostPort string) (*net.UDPAddr, error) {
-	addr, err := net.ResolveUDPAddr(family.Network("udp"), hostPort)
+	addr, err := ResolveUDPAddr(ctx, family, hostPort)
 	if err != nil {
 		return nil, err
 	}
