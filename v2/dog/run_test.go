@@ -181,6 +181,7 @@ func TestRunStopsWhenCancelled(t *testing.T) {
 		{"www.example", "+dot", "+time=20"},
 		{"www.example", "+sigchase", "+time=20"},
 		{"example", "AXFR"},
+		{"example", "AXFR", "+dot"},
 		{"+dot", "+showpin"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
