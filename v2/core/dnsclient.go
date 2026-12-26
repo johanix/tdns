@@ -212,6 +212,8 @@ type DNSClient struct {
 	HTTP3 bool
 	// logger is where the client logs (WithLogger); nil is the log package's.
 	logger *log.Logger
+	// tcpConns are the open TCP connections of a DoH client, for Close.
+	tcpConns connSet
 }
 
 type DNSClientOption func(*DNSClient)
@@ -398,7 +400,7 @@ func NewDNSClient(transport Transport, port string, tlsConfig *tls.Config, opts 
 				// other. net/http leaves it off for a transport with
 				// its own TLS config unless asked.
 				ForceAttemptHTTP2: true,
-				DialContext:       Dialer(0).DialContext,
+				DialContext:       client.dialDoH,
 			},
 			// A DNS message is not sent on to another URL: a redirect
 			// to http: would carry it in clear, past the TLS config
@@ -429,15 +431,6 @@ func NewDNSClient(transport Transport, port string, tlsConfig *tls.Config, opts 
 // TransportKind returns the transport this client was configured for.
 // Satisfies the DNSClienter interface.
 func (c *DNSClient) TransportKind() Transport { return c.Transport }
-
-// CloseIdleConnections closes the connections a DoH client keeps for its next
-// query: with no limit over HTTP/2, so whoever makes a client for a few queries
-// calls it after them. The other transports keep none.
-func (c *DNSClient) CloseIdleConnections() {
-	if c.HTTPClient != nil {
-		c.HTTPClient.CloseIdleConnections()
-	}
-}
 
 // ExchangeResult describes what actually happened on the wire for an Exchange:
 // the transport that carried the returned response (Do53 vs Do53TCP after an

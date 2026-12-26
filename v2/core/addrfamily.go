@@ -5,10 +5,7 @@
 package core
 
 import (
-	"context"
 	"fmt"
-	"net"
-	"net/http"
 	"net/netip"
 	"strings"
 
@@ -137,14 +134,7 @@ func WithAddrFamily(f AddrFamily) DNSClientOption {
 				cl.Net = f.Network(cl.Net)
 			}
 		}
-		// DoH: net/http dials "tcp" itself, so substitute the dialer.
-		if c.HTTPClient != nil {
-			if tr, ok := c.HTTPClient.Transport.(*http.Transport); ok {
-				tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-					return Dialer(0).DialContext(ctx, f.Network(network), addr)
-				}
-			}
-		}
-		// DoQ is handled where the connection is made, in dialQUIC.
+		// DoH and DoQ read the family where the connection is made, in dialDoH
+		// and dialQUIC.
 	}
 }

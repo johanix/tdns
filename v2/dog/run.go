@@ -288,7 +288,7 @@ func (r *run) chase(ctx context.Context, q Query) (Result, error) {
 	// -4/-6 reaches it for the same reason: every query of the
 	// walk goes through this one client.
 	client := r.newClient(transport, options["port"], nil, chaserOptions(options, r.family)...)
-	defer client.CloseIdleConnections()
+	defer client.Close()
 	dss, taSource := r.loadChaserAnchors()
 	chaser := NewChaser(client, options["server"], dss)
 	chaser.TrustAnchorSource = taSource
@@ -523,7 +523,7 @@ func (r *run) query(ctx context.Context, q Query) (Result, error) {
 	// URL's path.
 	clientOpts = append(clientOpts, r.discoveredOpts...)
 	client := r.newClient(t, options["port"], tlsConfig, clientOpts...)
-	defer client.CloseIdleConnections()
+	defer client.Close()
 
 	res, xres, err := r.exchangeWithTries(ctx, client, m, server)
 	if err == nil && res != nil && res.Truncated && t == core.TransportDo53 && !forceTCP {
