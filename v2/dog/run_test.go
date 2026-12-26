@@ -85,6 +85,37 @@ func TestRunReturnsWhatItPrints(t *testing.T) {
 	}
 }
 
+// A caller that knows the system's resolver names it: it is asked when the
+// arguments name no server, unless -4 or -6 excludes it.
+func TestRunAsksTheResolverGiven(t *testing.T) {
+	_, port, err := net.SplitHostPort(answering(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rq := Request{Args: []string{"www.example"}, Port: port, Resolver: "127.0.0.1"}
+	res, err := rq.Run(context.Background(), io.Discard, io.Discard)
+	if err != nil || len(res) != 1 || res[0].Server != "127.0.0.1" {
+		t.Errorf("results %+v, error %v, want one from 127.0.0.1", res, err)
+	}
+	rq.IPv6Only = true
+	if _, err := rq.Run(context.Background(), io.Discard, io.Discard); err == nil {
+		t.Error("-6 with an IPv4 resolver: no error")
+	}
+}
+
+// +discover without a name sends no query, and its result is what it found.
+func TestRunReturnsTheDiscovery(t *testing.T) {
+	host, port, err := net.SplitHostPort(answering(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rq := Request{Args: []string{"@" + host, "+discover=list"}, Port: port}
+	res, err := rq.Run(context.Background(), io.Discard, io.Discard)
+	if err != nil || len(res) != 1 || res[0].Msg != nil || res[0].Discovery == nil || res[0].Discovery.Target != host {
+		t.Errorf("results %+v, error %v, want what discovery found of %s", res, err, host)
+	}
+}
+
 // What dog refuses is an error to the caller too, and it has been printed.
 func TestRunReportsErrors(t *testing.T) {
 	for _, args := range [][]string{

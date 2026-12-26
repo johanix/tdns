@@ -82,13 +82,14 @@ func checkDiscoverOptions(options map[string]string, rrtype uint16) error {
 
 // discover is +discover: it asks options["server"], on options["port"],
 // which transports it offers, and prints what it found. With a query to send
-// it then points options at the endpoint it chose (chooseEndpoint).
-func (r *run) discover(ctx context.Context, sendQuery bool) error {
+// it then points options at the endpoint it chose (chooseEndpoint). What it
+// found is returned beside an error in that last step too.
+func (r *run) discover(ctx context.Context, sendQuery bool) (*discovery.Result, error) {
 	options := r.options
 	server := options["server"]
 	port, err := strconv.Atoi(options["port"])
 	if err != nil {
-		return fmt.Errorf("port %q is not valid: %v", options["port"], err)
+		return nil, fmt.Errorf("port %q is not valid: %v", options["port"], err)
 	}
 	cfg := discovery.Config{
 		Port:       port,
@@ -99,7 +100,16 @@ func (r *run) discover(ctx context.Context, sendQuery bool) error {
 		List:       options["discover"] == discoverList,
 	}
 	if cfg.List && sendQuery {
-		return fmt.Errorf("+discover=list sends no query; leave out the name and -x")
+		return nil, fmt.Errorf("+discover=list sends no query; leave out the name and -x")
+	}
+	if r.Resolver != "" {
+		cfg.SystemResolver = func() string {
+			resolver, err := r.systemResolver()
+			if err != nil {
+				return ""
+			}
+			return net.JoinHostPort(resolver, "53")
+		}
 	}
 	// +time= bounds each answer and each verdict handshake alike.
 	if n, err := strconv.Atoi(options["timeout"]); err == nil && n > 0 {
@@ -111,24 +121,24 @@ func (r *run) discover(ctx context.Context, sendQuery bool) error {
 	// was verified (applyEndpoint), so the option is used up here.
 	if f := options["cafile"]; f != "" {
 		if cfg.RootCAs, err = loadCAFile(f); err != nil {
-			return err
+			return nil, err
 		}
 		delete(options, "cafile")
 	}
 	res, err := discovery.Discover(ctx, server, cfg)
 	if err != nil {
-		return fmt.Errorf("discover %s: %w", server, err)
+		return nil, fmt.Errorf("discover %s: %w", server, err)
 	}
 	printReport(r.out, res)
 	if !sendQuery {
-		return nil
+		return res, nil
 	}
 	want := options["discover"]
 	e, err := chooseEndpoint(res, want)
 	if err != nil {
-		return err
+		return res, err
 	}
-	return r.applyEndpoint(e, want == discoverH3)
+	return res, r.applyEndpoint(e, want == discoverH3)
 }
 
 // printReport writes what discovery found as dig comments: each line of the

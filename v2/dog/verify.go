@@ -120,7 +120,7 @@ func (r *run) daneTLSConfig(ctx context.Context, server, port string) (*tls.Conf
 	if net.ParseIP(server) != nil {
 		return nil, fmt.Errorf("+tlsa needs a server NAME for the TLSA base; got IP literal %s (use +pin= or +cafile=)", server)
 	}
-	resolver, err := ParseResolvConfFamily(r.family)
+	resolver, err := r.systemResolver()
 	if err != nil {
 		return nil, fmt.Errorf("+tlsa: cannot determine system resolver: %v", err)
 	}
@@ -199,11 +199,11 @@ func (r *run) loadChaserAnchors() ([]*dns.DS, string) {
 }
 
 // showServerPin implements +showpin: connect over TLS (unverified — this IS
-// the bootstrap step), print the server certificate's SPKI SHA-256 pin and
-// the equivalent TLSA 3-1-1 record, then move on. A plain-Do53 transport
+// the bootstrap step), print the server certificate's SPKI SHA-256 pin,
+// which it returns, and the equivalent TLSA 3-1-1 record. A plain-Do53 transport
 // implies DoT on port 853. The connection is the one the transport makes
 // (pinDial): QUIC for DoQ and for DoH over HTTP/3, TCP otherwise.
-func (r *run) showServerPin(ctx context.Context) error {
+func (r *run) showServerPin(ctx context.Context) (string, error) {
 	options := r.options
 	server := options["server"]
 	port := options["port"]
@@ -214,21 +214,22 @@ func (r *run) showServerPin(ctx context.Context) error {
 	addr := net.JoinHostPort(server, port)
 	certs, err := fetchServerCerts(ctx, options, r.family, server, addr)
 	if err != nil {
-		return r.fail(fmt.Errorf("cannot fetch server certificate from %s: %w", addr, err))
+		return "", r.fail(fmt.Errorf("cannot fetch server certificate from %s: %w", addr, err))
 	}
 	if len(certs) == 0 {
-		return r.fail(fmt.Errorf("%s presented no certificate", addr))
+		return "", r.fail(fmt.Errorf("%s presented no certificate", addr))
 	}
 	leaf := certs[0]
 	fmt.Fprintf(r.out, ";; server:  %s\n", addr)
 	fmt.Fprintf(r.out, ";; subject: %s\n", leaf.Subject)
-	fmt.Fprintf(r.out, ";; SPKI pin (for pins: / +pin=): %s\n", xfr.SPKISHA256(leaf))
+	pin := xfr.SPKISHA256(leaf)
+	fmt.Fprintf(r.out, ";; SPKI pin (for pins: / +pin=): %s\n", pin)
 	if portNum, perr := strconv.ParseUint(port, 10, 16); perr == nil {
 		if tlsa, terr := showpinTLSA(options, server, uint16(portNum), leaf); terr == nil {
 			fmt.Fprintf(r.out, ";; TLSA:    %s\n", tlsa.String())
 		}
 	}
-	return nil
+	return pin, nil
 }
 
 // showpinTLSA is the TLSA 3-1-1 record for leaf at the service +showpin

@@ -1,0 +1,7 @@
+# DNSSEC algorithms dogPhone links an implementation for: the ones written in
+# Go. The C libraries of the others have not been built for iOS; the app knows
+# their names, and says that it cannot check their signatures.
+# ED448 and MLDSA44 are built into every tdns binary and need no line here.
+SLHDSA128S
+MLDSA65
+MLDSA87

@@ -46,7 +46,12 @@ namecheck:
 # genalgs' metadata_algs.go and registered_algs.go), so "version generate"
 # writes them first. generate needs the dnssec-algorithms checkout recorded in
 # cmdv2/algs-env.mk, as building the app does.
+#
+# dogphone, the Go half of the iOS app, only builds with Apple's libresolv.
 TESTAPPS = cmdv2/cli cmdv2/oldcli
+ifeq ($(shell uname -s),Darwin)
+TESTAPPS += cmdv2/dogphone
+endif
 TESTMODS = v2 v2/core v2/cache v2/cli v2/debug v2/edns0 v2/algorithms v2/imr tools/namecheck $(TESTAPPS)
 
 check-all:
