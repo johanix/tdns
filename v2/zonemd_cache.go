@@ -11,6 +11,7 @@ import (
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/zonemd"
 )
 
 // Caching the canonical wire form, so a publish re-encodes what changed rather
@@ -30,7 +31,7 @@ import (
 //
 // One block per OWNER name. RFC 8976 orders by (owner, type, RDATA), so every
 // record at one owner sorts into a contiguous run and an owner's contribution
-// to the hash is a self-contained block of bytes (see digestBlock).
+// to the hash is a self-contained block of bytes (see zonemd.DigestBlock).
 //
 // Validity is decided by POINTER IDENTITY of the *OwnerData, not by a flag
 // anyone has to remember to clear. Every mutation path in zone_mutation.go
@@ -116,7 +117,7 @@ func (zd *ZoneData) zonemdDigestsLocked(scheme uint8, algs []uint8) (map[uint8]s
 
 	hashers := make([]hash.Hash, len(algs))
 	for i, alg := range algs {
-		h, err := zonemdHasherForScheme(scheme, alg)
+		h, err := zonemd.NewHash(scheme, alg)
 		if err != nil {
 			return nil, err
 		}
@@ -130,7 +131,7 @@ func (zd *ZoneData) zonemdDigestsLocked(scheme uint8, algs []uint8) (map[uint8]s
 	for name := range data {
 		names = append(names, name)
 	}
-	canonicalOwnerOrder(names)
+	core.SortCanonical(names)
 
 	budget := zd.zonemdCacheBudget()
 	if budget < 0 {
@@ -156,7 +157,7 @@ func (zd *ZoneData) zonemdDigestsLocked(scheme uint8, algs []uint8) (map[uint8]s
 			block, hit = e.block, true
 		} else {
 			var err error
-			block, err = digestBlock(apex, ownerRRsForDigest(od))
+			block, err = zonemd.DigestBlock(apex, ownerRRsForDigest(od))
 			if err != nil {
 				return nil, err
 			}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/miekg/dns"
 )
 
@@ -45,12 +46,12 @@ type ZoneFileIdentity struct {
 // zoneFileStateAlg is the digest algorithm used for the identity record.
 // SHA-384 is ZONEMD's mandatory-to-implement algorithm and the one every
 // published ZONEMD in the wild uses.
-const zoneFileStateAlg = ZonemdAlgSHA384
+const zoneFileStateAlg = zonemd.AlgSHA384
 
 // zoneFileDigestVariant identifies the computation that produced a stored
 // digest. It is private to tdns and unrelated to the RFC 8976 registries.
 //
-// Bump it whenever a change to ZoneDigest changes the value it returns for
+// Bump it whenever a change to zonemd.Digest changes the value it returns for
 // unchanged content. Every row carrying an older variant then reads as
 // ZoneFileUnknown and re-baselines on the next write, instead of every signed
 // zone in a fleet reporting its file as edited on the first restart after an
@@ -78,7 +79,7 @@ func (kdb *KeyDB) SetZoneFileState(zone string, serial uint32, digest string) er
 	_, err := kdb.DB.Exec(`
 INSERT OR REPLACE INTO ZoneFileState (zone, serial, digest, scheme, algorithm, digest_variant, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-		zone, serial, digest, ZonemdSchemeSimple, zoneFileStateAlg, zoneFileDigestVariant)
+		zone, serial, digest, zonemd.SchemeSimple, zoneFileStateAlg, zoneFileDigestVariant)
 	if err != nil {
 		return fmt.Errorf("SetZoneFileState: zone %s: %v", zone, err)
 	}
@@ -178,7 +179,7 @@ func zoneRRsFromSnapshot(snap *zoneSnapshot) []dns.RR {
 
 // ZoneDigestOfPublished computes the ZONEMD digest of the zone as currently
 // published -- what a write-out would put in the file. Ordering is irrelevant
-// to the result: ZoneDigest sorts canonically, so no ordering guarantee is made
+// to the result: zonemd.Digest sorts canonically, so no ordering guarantee is made
 // or needed here.
 func (zd *ZoneData) ZoneDigestOfPublished() (string, error) {
 	if zd == nil {
@@ -189,18 +190,18 @@ func (zd *ZoneData) ZoneDigestOfPublished() (string, error) {
 		return "", fmt.Errorf("zone %s: nothing published to digest", zd.ZoneName)
 	}
 	// A zone that publishes a ZONEMD has already computed this exact value for
-	// this exact serial. ZoneDigest excludes the apex ZONEMD and the RRSIG
+	// this exact serial. zonemd.Digest excludes the apex ZONEMD and the RRSIG
 	// covering it, so the published digest and the file-identity digest are one
 	// computation over one set of records -- recomputing would return the
 	// identical string at the cost of digesting the whole zone again.
-	if d, ok := zd.cachedZonemdDigest(snap.Serial, ZonemdSchemeSimple, zoneFileStateAlg); ok {
+	if d, ok := zd.cachedZonemdDigest(snap.Serial, zonemd.SchemeSimple, zoneFileStateAlg); ok {
 		return d, nil
 	}
 	rrs := zoneRRsFromSnapshot(snap)
 	if len(rrs) == 0 {
 		return "", fmt.Errorf("zone %s: nothing published to digest", zd.ZoneName)
 	}
-	return ZoneDigestHex(zd.ZoneName, rrs, ZonemdSchemeSimple, zoneFileStateAlg)
+	return zonemd.DigestHex(zd.ZoneName, rrs, zonemd.SchemeSimple, zoneFileStateAlg)
 }
 
 // zoneDigestOfWorkingData computes the digest over zd.Data -- the zone as just
@@ -223,7 +224,7 @@ func (zd *ZoneData) zoneDigestOfWorkingData() (string, error) {
 	if len(rrs) == 0 {
 		return "", fmt.Errorf("zone %s: no data to digest", zd.ZoneName)
 	}
-	return ZoneDigestHex(zd.ZoneName, rrs, ZonemdSchemeSimple, zoneFileStateAlg)
+	return zonemd.DigestHex(zd.ZoneName, rrs, zonemd.SchemeSimple, zoneFileStateAlg)
 }
 
 // CompareZoneFileState compares the file tdns has just read against the

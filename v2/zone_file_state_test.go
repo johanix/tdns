@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/johanix/tdns/v2/zonemd"
 )
 
 // TestZoneFileStateRoundTrip: what is recorded comes back.
@@ -68,13 +70,13 @@ MAIL.example.	3600	IN	MX	10 MX.EXAMPLE.
 WWW.Example.     3600     IN     A     192.0.2.1
 example.	3600	IN	NS	NS.example.
 `
-	a, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", plain),
-		ZonemdSchemeSimple, zoneFileStateAlg)
+	a, err := zonemd.DigestHex("example.", parseZoneRRs(t, "example.", plain),
+		zonemd.SchemeSimple, zoneFileStateAlg)
 	if err != nil {
 		t.Fatalf("digest of the plain zone: %v", err)
 	}
-	b, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", reformatted),
-		ZonemdSchemeSimple, zoneFileStateAlg)
+	b, err := zonemd.DigestHex("example.", parseZoneRRs(t, "example.", reformatted),
+		zonemd.SchemeSimple, zoneFileStateAlg)
 	if err != nil {
 		t.Fatalf("digest of the reformatted zone: %v", err)
 	}
@@ -96,13 +98,13 @@ www.example.	3600	IN	A	192.0.2.1
 example.	3600	IN	NS	ns.example.
 www.example.	3600	IN	A	192.0.2.99
 `
-	a, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", before),
-		ZonemdSchemeSimple, zoneFileStateAlg)
+	a, err := zonemd.DigestHex("example.", parseZoneRRs(t, "example.", before),
+		zonemd.SchemeSimple, zoneFileStateAlg)
 	if err != nil {
 		t.Fatalf("digest of the zone before the change: %v", err)
 	}
-	b, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", after),
-		ZonemdSchemeSimple, zoneFileStateAlg)
+	b, err := zonemd.DigestHex("example.", parseZoneRRs(t, "example.", after),
+		zonemd.SchemeSimple, zoneFileStateAlg)
 	if err != nil {
 		t.Fatalf("digest of the zone after the change: %v", err)
 	}
@@ -122,13 +124,13 @@ www.example.	3600	IN	A	192.0.2.1
 example.	3600	IN	NS	ns.example.
 www.example.	60	IN	A	192.0.2.1
 `
-	a, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", before),
-		ZonemdSchemeSimple, zoneFileStateAlg)
+	a, err := zonemd.DigestHex("example.", parseZoneRRs(t, "example.", before),
+		zonemd.SchemeSimple, zoneFileStateAlg)
 	if err != nil {
 		t.Fatalf("digest of the zone before the TTL change: %v", err)
 	}
-	b, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", after),
-		ZonemdSchemeSimple, zoneFileStateAlg)
+	b, err := zonemd.DigestHex("example.", parseZoneRRs(t, "example.", after),
+		zonemd.SchemeSimple, zoneFileStateAlg)
 	if err != nil {
 		t.Fatalf("digest of the zone after the TTL change: %v", err)
 	}
@@ -193,41 +195,18 @@ example.	3600	IN	NS	ns.example.
 example.	3600	IN	NS	ns.example.
 foo.elsewhere.	3600	IN	TXT	"not mine"
 `
-	a, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", clean),
-		ZonemdSchemeSimple, zoneFileStateAlg)
+	a, err := zonemd.DigestHex("example.", parseZoneRRs(t, "example.", clean),
+		zonemd.SchemeSimple, zoneFileStateAlg)
 	if err != nil {
 		t.Fatalf("digest of the clean zone: %v", err)
 	}
-	b, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", withStray),
-		ZonemdSchemeSimple, zoneFileStateAlg)
+	b, err := zonemd.DigestHex("example.", parseZoneRRs(t, "example.", withStray),
+		zonemd.SchemeSimple, zoneFileStateAlg)
 	if err != nil {
 		t.Fatalf("digest of the zone with a stray record: %v", err)
 	}
 	if a != b {
 		t.Fatal("an out-of-zone record changed the digest; it must be excluded")
-	}
-}
-
-// TestCanonicalOwnerLess pins the ordering rule a lexicographic sort gets
-// wrong. RFC 4034 §6.1 compares labels from the RIGHT.
-func TestCanonicalOwnerLess(t *testing.T) {
-	for _, tc := range []struct {
-		a, b string
-		want bool
-	}{
-		// z.example. before a.b.example.: the rightmost differing label decides,
-		// and "z" loses to "b" one level in. A string sort says the opposite.
-		{"z.example.", "a.b.example.", false},
-		{"a.b.example.", "z.example.", true},
-		// A name sorts before its own subdomains.
-		{"example.", "a.example.", true},
-		// Case is irrelevant.
-		{"A.example.", "b.example.", true},
-		{"b.example.", "A.example.", false},
-	} {
-		if got := canonicalOwnerLess(tc.a, tc.b); got != tc.want {
-			t.Errorf("canonicalOwnerLess(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
-		}
 	}
 }
 

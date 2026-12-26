@@ -274,13 +274,13 @@ func (zd *ZoneData) workingOwnerNamesLocked() []string {
 	// puts the apex in the middle.
 	//
 	// Sorted on precomputed keys rather than by comparing names pairwise.
-	// canonicalOwnerLess allocates six times per comparison and this sort runs
+	// core.CanonicalNameLess allocates six times per comparison and this sort runs
 	// on every publish of every signed zone, so the cost is O(n log n)
-	// allocations where O(n) will do. canonicalSortKey's byte order IS
+	// allocations where O(n) will do. core.CanonicalSortKey's byte order IS
 	// canonical order, so the result is identical.
 	//
 	// Shared with the digest, which needs the same order over the same names.
-	canonicalOwnerOrder(names)
+	core.SortCanonical(names)
 	return names
 }
 
@@ -718,7 +718,7 @@ func (zd *ZoneData) publishWorkingSetLocked(gen uint64, bumpSerial bool) {
 	// And now the digest, over a working set that is finally complete. This is
 	// the LAST step that may change zone content: everything below only reads
 	// the working set. Writing the ZONEMD RDATA and its RRSIG here cannot
-	// invalidate what was just computed, because ZoneDigest excludes both.
+	// invalidate what was just computed, because zonemd.Digest excludes both.
 	//
 	// A zone that cannot produce a digest is published WITHOUT one. The one
 	// case that refuses the publish is a chain left claiming a ZONEMD the zone

@@ -14,6 +14,7 @@ import (
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/johanix/tdns/v2/edns0"
+	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/miekg/dns"
 )
 
@@ -236,7 +237,7 @@ func APIzone(app *AppDetails, refreshq chan ZoneRefresher, kdb *KeyDB) func(w ht
 			// commands, because they answer the same question -- the only
 			// difference is whether the server pays to recompute the digest.
 			verify := zp.SubCommand == "verify"
-			st, err := zd.ZonemdStatusReport(verify, VerifyZonemdOpts{
+			st, err := zd.ZonemdStatusReport(verify, zonemd.VerifyOpts{
 				IgnoreSerial: zp.IgnoreSerial,
 			})
 			if err != nil {

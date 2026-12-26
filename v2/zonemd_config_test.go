@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/mitchellh/mapstructure"
 	"gopkg.in/yaml.v3"
 )
@@ -71,7 +72,7 @@ zones:
 	if err != nil {
 		t.Fatalf("an absent block does not resolve: %v", err)
 	}
-	if set.Scheme != ZonemdSchemeSimple || fmt.Sprint(set.Algorithms) != "[1]" {
+	if set.Scheme != zonemd.SchemeSimple || fmt.Sprint(set.Algorithms) != "[1]" {
 		t.Errorf("an absent block resolved to scheme %d algorithms %v",
 			set.Scheme, set.Algorithms)
 	}
