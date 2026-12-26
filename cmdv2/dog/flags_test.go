@@ -19,7 +19,7 @@ func TestDashFourAndSixAreFlags(t *testing.T) {
 			t.Fatalf("no -%s flag registered", sh)
 		}
 	}
-	t.Cleanup(func() { ipv4Only, ipv6Only = false, false })
+	t.Cleanup(func() { request.IPv4Only, request.IPv6Only = false, false })
 
 	for _, tc := range []struct {
 		args       []string
@@ -32,13 +32,13 @@ func TestDashFourAndSixAreFlags(t *testing.T) {
 		{[]string{"--ipv4", "example.com"}, true, false, []string{"example.com"}},
 		{[]string{"--ipv6", "example.com"}, false, true, []string{"example.com"}},
 	} {
-		ipv4Only, ipv6Only = false, false
+		request.IPv4Only, request.IPv6Only = false, false
 		if err := fs.Parse(tc.args); err != nil {
 			t.Errorf("Parse(%v): %v", tc.args, err)
 			continue
 		}
-		if ipv4Only != tc.v4 || ipv6Only != tc.v6 {
-			t.Errorf("Parse(%v): ipv4Only=%v ipv6Only=%v, want %v %v", tc.args, ipv4Only, ipv6Only, tc.v4, tc.v6)
+		if request.IPv4Only != tc.v4 || request.IPv6Only != tc.v6 {
+			t.Errorf("Parse(%v): ipv4Only=%v ipv6Only=%v, want %v %v", tc.args, request.IPv4Only, request.IPv6Only, tc.v4, tc.v6)
 		}
 		if got := fs.Args(); strings.Join(got, " ") != strings.Join(tc.wantRemain, " ") {
 			t.Errorf("Parse(%v): remaining args %v, want %v", tc.args, got, tc.wantRemain)
@@ -62,7 +62,7 @@ func TestDashXIsAFlag(t *testing.T) {
 	if fs.ShorthandLookup("x") == nil {
 		t.Fatal("no -x flag registered")
 	}
-	t.Cleanup(func() { reverseAddrs = nil })
+	t.Cleanup(func() { request.Reverse = nil })
 
 	for _, tc := range []struct {
 		args       []string
@@ -75,13 +75,13 @@ func TestDashXIsAFlag(t *testing.T) {
 		{[]string{"--reverse", "192.0.2", "SOA"}, []string{"192.0.2"}, []string{"SOA"}},
 		{[]string{"-x192.0.2.1", "www.example.com"}, []string{"192.0.2.1"}, []string{"www.example.com"}},
 	} {
-		reverseAddrs = nil
+		request.Reverse = nil
 		if err := fs.Parse(tc.args); err != nil {
 			t.Errorf("Parse(%v): %v", tc.args, err)
 			continue
 		}
-		if strings.Join(reverseAddrs, " ") != strings.Join(tc.want, " ") {
-			t.Errorf("Parse(%v): -x values %v, want %v", tc.args, reverseAddrs, tc.want)
+		if strings.Join(request.Reverse, " ") != strings.Join(tc.want, " ") {
+			t.Errorf("Parse(%v): -x values %v, want %v", tc.args, request.Reverse, tc.want)
 		}
 		if got := fs.Args(); strings.Join(got, " ") != strings.Join(tc.wantRemain, " ") {
 			t.Errorf("Parse(%v): remaining args %v, want %v", tc.args, got, tc.wantRemain)

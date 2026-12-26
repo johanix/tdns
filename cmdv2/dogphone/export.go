@@ -13,6 +13,9 @@ import "C"
 import (
 	"encoding/json"
 	"unsafe"
+
+	"github.com/johanix/tdns/v2/dog"
+	"github.com/johanix/tdns/v2/dog/dogjson"
 )
 
 // The includes above end up in the header the app imports. The strings the
@@ -40,7 +43,7 @@ func DogCancel(id C.uint64_t) { runs.cancel(uint64(id)) }
 // DogTypes returns the record types dog knows, as a JSON list of names.
 //
 //export DogTypes
-func DogTypes() *C.char { return toC(typeNames()) }
+func DogTypes() *C.char { return toC(dog.TypeNames()) }
 
 // DogSystemResolvers returns the addresses of the resolvers the system uses,
 // as a JSON list.
@@ -54,7 +57,7 @@ func DogFree(s *C.char) { C.free(unsafe.Pointer(s)) }
 func toC(v any) *C.char {
 	b, err := json.Marshal(v)
 	if err != nil {
-		b, _ = json.Marshal(Response{Error: err.Error()})
+		b, _ = json.Marshal(dogjson.Response{Error: err.Error()})
 	}
 	return C.CString(string(b))
 }

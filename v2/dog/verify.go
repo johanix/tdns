@@ -165,7 +165,7 @@ func (r *run) daneTLSConfig(ctx context.Context, server, port string) (*tls.Conf
 }
 
 // loadChaserAnchors resolves DS trust anchors via the standard priority
-// chain (--trust-anchor flag -> IMR config -> compiled-in). Some TA files
+// chain (--trust-anchor flag -> ImrConfig, if given -> compiled-in). Some TA files
 // (autotrust / RFC 5011 managed) hold DNSKEY records rather than DS; each
 // KSK DNSKEY is converted to its SHA-256 DS equivalent so the chaser, which
 // keys off DS, can anchor the root regardless of file format.
@@ -183,7 +183,7 @@ func (r *run) loadChaserAnchors() ([]*dns.DS, string) {
 	taLogf := func(format string, args ...any) {
 		fmt.Fprintf(r.errOut, ";; "+format+"\n", args...)
 	}
-	dss, keys, taSource := LoadDefaultTrustAnchors(r.TrustAnchorFile, DefaultImrCfgFile, taLogf)
+	dss, keys, taSource := LoadDefaultTrustAnchors(r.TrustAnchorFile, r.ImrConfig, taLogf)
 	for _, k := range keys {
 		if k.Flags&dns.SEP == 0 {
 			continue
@@ -282,7 +282,7 @@ func fetchServerCerts(ctx context.Context, options map[string]string, fam core.A
 	defer cancel()
 	if !overQUIC {
 		// "tcp4" / "tcp6" under -4 / -6, "tcp" otherwise.
-		d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, NextProtos: alpn}}
+		d := tls.Dialer{NetDialer: core.Dialer(0), Config: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, NextProtos: alpn}}
 		conn, err := d.DialContext(ctx, fam.Network("tcp"), addr)
 		if err != nil {
 			return nil, err
@@ -291,7 +291,7 @@ func fetchServerCerts(ctx context.Context, options map[string]string, fam core.A
 		return conn.(*tls.Conn).ConnectionState().PeerCertificates, nil
 	}
 	network := fam.Network("udp")
-	raddr, err := net.ResolveUDPAddr(network, addr)
+	raddr, err := core.ResolveQUIC(ctx, fam, addr)
 	if err != nil {
 		return nil, err
 	}

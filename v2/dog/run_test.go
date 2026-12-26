@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -201,5 +203,21 @@ func TestRunStopsWhenCancelled(t *testing.T) {
 				t.Errorf("stopped after %v", d)
 			}
 		})
+	}
+}
+
+// The configuration of a tdns-imr on this host counts only when it is named:
+// a caller that does not ask for its anchors must not get them.
+func TestAnchorsOfTheImrOnlyWhenNamed(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "imr.yaml")
+	text := "imrengine:\n   trust-anchor-ds: \". IN DS 4711 13 2 " + strings.Repeat("AB", 32) + "\"\n"
+	if err := os.WriteFile(cfg, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for named, want := range map[string]string{"": "compiled-in", cfg: "trust-anchor-ds"} {
+		r := &run{Request: Request{ImrConfig: named}, errOut: io.Discard}
+		if _, source := r.loadChaserAnchors(); !strings.HasPrefix(source, want) {
+			t.Errorf("with ImrConfig %q the anchors are from %q, want %s", named, source, want)
+		}
 	}
 }

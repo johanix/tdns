@@ -14,18 +14,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var short bool
+// request is what the flags say, and the anchors of a tdns-imr on this host.
+var request = dog.Request{ImrConfig: dog.DefaultImrCfgFile}
 
-var port = "53"
-
-var cfgFile string
-var trustAnchorFile string // -k / --trust-anchor
-var tsigKeyFlag string     // -y / --tsig : [algorithm:]name:secret (dig-compatible)
-var verbose, debug bool    // -v, -d
-var showVersion bool       // --version : print version + supported algorithms, then exit
-var ipv4Only bool          // -4 : use IPv4 only (dig-compatible)
-var ipv6Only bool          // -6 : use IPv6 only (dig-compatible)
-var reverseAddrs []string  // -x : reverse lookup of an address (dig-compatible), repeatable
+var showVersion bool // --version : print version + supported algorithms, then exit
 
 var rootCmd = &cobra.Command{
 	Use:   "dog",
@@ -158,20 +150,8 @@ See guide/app-dog.md for the long form.
 			return
 		}
 
-		req := dog.Request{
-			Args:            args,
-			Reverse:         reverseAddrs,
-			Short:           short,
-			IPv4Only:        ipv4Only,
-			IPv6Only:        ipv6Only,
-			TrustAnchorFile: trustAnchorFile,
-			TsigKey:         tsigKeyFlag,
-			Verbose:         verbose,
-			Debug:           debug,
-		}
-		if cmd.Flags().Changed("port") {
-			req.Port = port
-		}
+		req := request
+		req.Args = args
 		if _, err := req.Run(cmd.Context(), os.Stdout, os.Stderr); err != nil {
 			os.Exit(1)
 		}
@@ -199,14 +179,6 @@ func ExecuteContext(ctx context.Context) {
 func init() {
 	//	rootCmd.AddCommand(cli.VersionCmd)
 
-	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Verbose mode")
-	rootCmd.PersistentFlags().BoolVarP(&debug, "debug", "d", false, "Debugging output")
+	request.AddFlags(rootCmd.PersistentFlags())
 	rootCmd.PersistentFlags().BoolVar(&showVersion, "version", false, "print version and supported algorithms, then exit")
-	rootCmd.PersistentFlags().BoolVarP(&short, "short", "", false, "Only list RRs that are part of the Answer section")
-	rootCmd.PersistentFlags().StringVarP(&port, "port", "p", "53", "Port to send DNS query to")
-	rootCmd.PersistentFlags().StringVarP(&trustAnchorFile, "trust-anchor", "k", "", "Path to DNSSEC trust anchor file (zone-file format DS or DNSKEY records). Used by +sigchase, which prints the source it used. Default: read from "+dog.DefaultImrCfgFile+" or fall back to compiled-in root KSK DS records.")
-	rootCmd.PersistentFlags().StringVarP(&tsigKeyFlag, "tsig", "y", "", "TSIG-sign the query. Format [algorithm:]name:secret (dig-compatible); algorithm defaults to hmac-sha256. Do53/Do53-TCP/DoT only.")
-	rootCmd.PersistentFlags().BoolVarP(&ipv4Only, "ipv4", "4", false, "Use IPv4 only (dig-compatible); cannot be combined with -6")
-	rootCmd.PersistentFlags().BoolVarP(&ipv6Only, "ipv6", "6", false, "Use IPv6 only (dig-compatible); cannot be combined with -4")
-	rootCmd.PersistentFlags().StringArrayVarP(&reverseAddrs, "reverse", "x", nil, "Reverse lookup (dig-compatible): ask for the PTR record of an IPv4 or IPv6 address. Repeatable.")
 }

@@ -6,116 +6,61 @@ package main
 
 import (
 	"os"
-	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/johanix/tdns/v2/dog"
 )
 
-// dogOptions is the authoritative list of +options dog accepts: every spelling
-// ProcessOptions dispatches on, with a sample argument for the ones that take a
-// value.
+// spellings are the options of dog.Options as a user types them, and as the
+// documentation has them: with the "=" of the ones that must have a value.
 //
-// It exists so an option cannot be added without being documented. `+time=`,
-// `+tries=`, `+retry=` and `+adflag` were added and appeared in neither `dog -h`
-// nor guide/app-dog.md, and the guide separately documented `+OTS`, which dog
-// rejects — the option is `+OOTS`. Both failure directions are cheap to catch
-// and neither shows up in any other test: the parser tests assert on options
-// they already know about.
-var dogOptions = []struct {
-	arg string // fed to ProcessOptions verbatim
-	doc string // must appear in the help text; "" means use arg
-}{
-	{arg: "+dnssec"}, {arg: "+do"},
-	{arg: "+cd"},
-	{arg: "+adflag"}, {arg: "+ad"},
-	{arg: "+noadflag"}, {arg: "+noad"},
-	{arg: "+recurse"}, {arg: "+rec"}, {arg: "+rdflag"},
-	{arg: "+norecurse"}, {arg: "+norec"}, {arg: "+nordflag"},
-	{arg: "+compact"}, {arg: "+co"},
-	{arg: "+deleg"}, {arg: "+de"},
-	{arg: "+bufsize=512", doc: "+bufsize="}, {arg: "+bufsiz=512", doc: "+bufsiz="},
-	{arg: "+oots"}, {arg: "+oots=opt_in", doc: "+oots="},
-	{arg: "+er=agent.example.com", doc: "+er="},
-	{arg: "+privacy"}, {arg: "+pr"},
-	{arg: "+pr=strict", doc: "+pr"}, {arg: "+privacy=none", doc: "+privacy"},
-
-	{arg: "+tcp"},
-	{arg: "+tls"}, {arg: "+dot"},
-	{arg: "+https"}, {arg: "+doh"}, {arg: "+h3"},
-	{arg: "+quic"}, {arg: "+doq"},
-
-	{arg: "+time=5", doc: "+time="}, {arg: "+timeout=5", doc: "+timeout="},
-	{arg: "+tries=3", doc: "+tries="},
-	{arg: "+retry=2", doc: "+retry="},
-
-	{arg: "+cert=/tmp/c.pem", doc: "+cert="}, {arg: "+key=/tmp/k.pem", doc: "+key="},
-	{arg: "+cafile=/tmp/ca.pem", doc: "+cafile="},
-	{arg: "+pin=AAAA", doc: "+pin="},
-	{arg: "+tlsa"},
-	{arg: "+showpin"},
-
-	{arg: "+discover"}, {arg: "+discover=dot", doc: "+discover="},
-	{arg: "+ddrstrict"},
-
-	{arg: "+zonemd"}, {arg: "+zmd"},
-	{arg: "+ignoreserial"}, {arg: "+ignser"},
-
-	{arg: "+sigchase"}, {arg: "+sigcha"}, {arg: "+sc"},
-	{arg: "+algchase"}, {arg: "+algcha"}, {arg: "+ac"},
-
-	{arg: "+short"},
-	{arg: "+multi"},
-	{arg: "+width=100", doc: "+width="},
-	{arg: "+opcode=QUERY", doc: "+opcode="},
-}
-
-// Every option in the list is one ProcessOptions actually accepts. Guards the
-// direction the guide got wrong: documenting something that does not exist.
-func TestDocumentedOptionsAreAccepted(t *testing.T) {
-	for _, o := range dogOptions {
-		t.Run(o.arg, func(t *testing.T) {
-			if _, err := dog.ProcessOptions(map[string]string{}, strings.ToUpper(o.arg), o.arg); err != nil {
-				t.Errorf("ProcessOptions(%q) rejected a documented option: %v", o.arg, err)
+// ProcessOptions refuses what is not in dog.Options, so an option cannot be
+// added without being documented. `+time=`, `+tries=`, `+retry=` and `+adflag`
+// were, once, and the guide documented `+OTS`, which dog rejects.
+func spellings() []string {
+	var all []string
+	for _, o := range dog.Options {
+		for _, name := range append([]string{o.Name}, o.Aliases...) {
+			if o.Value != "" && o.Value[0] != '[' {
+				name += "="
 			}
-		})
+			all = append(all, name)
+		}
+	}
+	return all
+}
+
+// Every option in the table is one ProcessOptions actually accepts.
+func TestDocumentedOptionsAreAccepted(t *testing.T) {
+	for _, arg := range spellings() {
+		if strings.HasSuffix(arg, "=") {
+			arg += map[string]string{"+opcode=": "QUERY", "+er=": "agent.example.com"}[arg]
+			if strings.HasSuffix(arg, "=") {
+				arg += "600"
+			}
+		}
+		if _, err := dog.ProcessOptions(map[string]string{}, strings.ToUpper(arg), arg); err != nil {
+			t.Errorf("ProcessOptions(%q) rejected a documented option: %v", arg, err)
+		}
 	}
 }
 
-// And every option dog accepts appears in `dog -h`. Guards the other
-// direction: adding a flag and leaving it undiscoverable.
-func TestAcceptedOptionsAppearInHelp(t *testing.T) {
-	help := strings.ToLower(rootCmd.Long)
-	if help == "" {
-		t.Fatal("rootCmd.Long is empty; the help text is the thing under test")
+// And every option dog accepts appears in `dog -h` and in the guide, which is
+// where the long form lives.
+func TestAcceptedOptionsAreDocumented(t *testing.T) {
+	texts := map[string]string{"dog -h": rootCmd.Long}
+	if guide, err := readGuideAppDog(); err == nil {
+		texts["guide/app-dog.md"] = guide
+	} else {
+		t.Logf("guide/app-dog.md not readable from here: %v", err)
 	}
-	for _, o := range dogOptions {
-		want := o.doc
-		if want == "" {
-			want = o.arg
-		}
-		if !strings.Contains(help, strings.ToLower(want)) {
-			t.Errorf("%q is accepted but does not appear in dog -h (looked for %q)", o.arg, want)
-		}
-	}
-}
-
-// The same list against the guide, which is where the long form lives and
-// where the four timeout/AD options were also missing.
-func TestAcceptedOptionsAppearInTheGuide(t *testing.T) {
-	guide, err := readGuideAppDog()
-	if err != nil {
-		t.Skipf("guide/app-dog.md not readable from here: %v", err)
-	}
-	lower := strings.ToLower(guide)
-	for _, o := range dogOptions {
-		want := o.doc
-		if want == "" {
-			want = o.arg
-		}
-		if !strings.Contains(lower, strings.ToLower(want)) {
-			t.Errorf("%q is accepted but does not appear in guide/app-dog.md (looked for %q)", o.arg, want)
+	for where, text := range texts {
+		text = strings.ToLower(text)
+		for _, arg := range spellings() {
+			if !strings.Contains(text, arg) {
+				t.Errorf("%q is accepted but does not appear in %s", arg, where)
+			}
 		}
 	}
 }
@@ -128,58 +73,6 @@ func readGuideAppDog() (string, error) {
 		return "", err
 	}
 	return string(b), nil
-}
-
-// parserSourceFiles are the files that dispatch on a "+option" literal.
-// ProcessOptions is most of it; +bufsize is recognised in bufsize.go.
-var parserSourceFiles = []string{"../../v2/dog/options.go", "../../v2/dog/bufsize.go"}
-
-// optionLiteral matches a dispatch literal: "+TCP", "+TIME=", "+ER" (the
-// handler checks for "=" itself). Uppercase because ProcessOptions dispatches
-// on an uppercased argument.
-var optionLiteral = regexp.MustCompile(`"(\+[A-Z][A-Z0-9_]*)=?"`)
-
-// bareName strips a trailing "=" and any sample value, so "+time=5", "+TIME="
-// and "+time" all reduce to "+time".
-func bareName(s string) string {
-	if i := strings.Index(s, "="); i >= 0 {
-		s = s[:i]
-	}
-	return strings.ToLower(s)
-}
-
-// dogOptions has to cover every option the parser dispatches on, or the two
-// tests above are only as good as somebody's memory: an option added to
-// ProcessOptions and not to the list passes all of them while being
-// undocumented, which is exactly how +time= and +adflag shipped in #591.
-//
-// Scanning the source is the cheap way to make the list authoritative. The
-// thorough way is for ProcessOptions to dispatch FROM a shared definition that
-// the tests consume, which is a refactor of the parser rather than of its
-// documentation; this closes the same hole without touching parsing.
-func TestDogOptionsCoversTheParser(t *testing.T) {
-	covered := map[string]bool{}
-	for _, o := range dogOptions {
-		covered[bareName(o.arg)] = true
-	}
-
-	seen := 0
-	for _, f := range parserSourceFiles {
-		src, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatalf("reading %s: %v", f, err)
-		}
-		for _, m := range optionLiteral.FindAllStringSubmatch(string(src), -1) {
-			name := bareName(m[1])
-			seen++
-			if !covered[name] {
-				t.Errorf("%s dispatches on %q, which is not in dogOptions — so nothing checks that it is documented", f, m[1])
-			}
-		}
-	}
-	if seen == 0 {
-		t.Fatal("scanned no option literals; the regex or the file list has gone stale")
-	}
 }
 
 // documentedValues are the arguments the help text and the guide spell out for

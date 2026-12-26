@@ -2,7 +2,9 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package main
+// Package dogjson is what a run of dog found, in the parts a user interface
+// shows: the JSON of dogPhone, and of any other program that shows answers.
+package dogjson
 
 import (
 	"fmt"
@@ -17,8 +19,8 @@ import (
 	"github.com/miekg/dns"
 )
 
-// Response is what the app gets: dog's own output, and what it shows of it.
-// Of the parts, those that the run did not produce are absent.
+// Response is dog's own output, and what a user interface shows of it. Of the
+// parts, those that the run did not produce are absent.
 type Response struct {
 	Text      string     `json:"text"`     // dog's standard output
 	Warnings  []string   `json:"warnings"` // the lines of its standard error
@@ -110,7 +112,9 @@ type Endpoint struct {
 	Percent   int      `json:"percent"`
 }
 
-func newResponse(results []dog.Result, text, errText string) Response {
+// New is the response of a run: its results, and what it wrote to out and
+// errOut. The error Run returned is the caller's to add.
+func New(results []dog.Result, text, errText string) Response {
 	resp := Response{Text: text, Warnings: []string{}}
 	for line := range strings.Lines(errText) {
 		line = strings.TrimSpace(strings.TrimPrefix(line, ";;"))

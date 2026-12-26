@@ -311,7 +311,7 @@ func xfrErrorRcode(errstr string) (string, bool) {
 }
 
 // xfrDialTimeout bounds the connect of a zone transfer dialled by
-// ZoneTransferPrint itself (a restricted address family). It is miekg's own
+// ZoneTransferPrint itself (a restricted address family, a checked address). It is miekg's own
 // default for Transfer.In, so choosing -4 or -6 does not change how long a
 // transfer waits to connect.
 const xfrDialTimeout = 2 * time.Second
@@ -364,13 +364,13 @@ func ZoneTransferPrint(ctx context.Context, w io.Writer, zname, upstream string,
 		fmt.Fprintf(w, "Error: %v\n", ferr)
 		return ferr
 	}
-	if fam != core.FamilyAny {
-		var conn *dns.Conn
+	// So does a transfer whose address is to be checked (core.WithDialCheck).
+	if fam != core.FamilyAny || core.HasDialCheck(ctx) {
+		client := dns.Client{Net: fam.Network("tcp"), Dialer: core.Dialer(xfrDialTimeout), TLSConfig: tlsConfig}
 		if tlsConfig != nil {
-			conn, err = dns.DialTimeoutWithTLS(fam.Network("tcp"), upstream, tlsConfig, xfrDialTimeout)
-		} else {
-			conn, err = dns.DialTimeout(fam.Network("tcp"), upstream, xfrDialTimeout)
+			client.Net += "-tls"
 		}
+		conn, err := client.DialContext(ctx, upstream)
 		if err != nil {
 			// Not "from transfer.In": In has not been called, and the same
 			// sentence below must keep meaning that In failed.
