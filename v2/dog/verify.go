@@ -126,7 +126,7 @@ func (r *run) daneTLSConfig(ctx context.Context, server, port string) (*tls.Conf
 	}
 	client := r.tlsaClient
 	if client == nil {
-		client = r.newClient(core.TransportDo53, "53", nil, familyOptions(r.family)...)
+		client = r.newClient(core.TransportDo53, "53", nil, append(timeoutOptions(r.options), familyOptions(r.family)...)...)
 	}
 	dss, taSource := r.loadChaserAnchors()
 	chaser := NewChaser(client, resolver, dss)
@@ -215,7 +215,7 @@ func (r *run) showServerPin(ctx context.Context) (string, error) {
 		fmt.Fprintf(r.errOut, ";; +showpin: assuming DoT on port %s (use +dot with -p to override)\n", port)
 	}
 	addr := net.JoinHostPort(server, port)
-	certs, err := fetchServerCerts(ctx, options, r.family, server, addr)
+	certs, err := fetchServerCerts(ctx, options, r.family, &tls.Config{ServerName: server, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, addr)
 	if err != nil {
 		return "", r.fail(fmt.Errorf("cannot fetch server certificate from %s: %w", addr, err))
 	}
@@ -277,15 +277,20 @@ func pinDial(options map[string]string) (overQUIC bool, alpn []string) {
 }
 
 // fetchServerCerts is the certificates server presents at addr, reached as
-// pinDial says, under -4/-6 when given. Unverified: +showpin is the step
-// that learns what to pin.
-func fetchServerCerts(ctx context.Context, options map[string]string, fam core.AddrFamily, server, addr string) ([]*x509.Certificate, error) {
+// pinDial says, under -4/-6 when given. Verified only as cfg says: +showpin
+// is the step that learns what to pin, and does not verify.
+func fetchServerCerts(ctx context.Context, options map[string]string, fam core.AddrFamily, cfg *tls.Config, addr string) ([]*x509.Certificate, error) {
 	overQUIC, alpn := pinDial(options)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	cfg.NextProtos = alpn
+	wait := 5 * time.Second
+	if n, err := strconv.Atoi(options["timeout"]); err == nil && n > 0 {
+		wait = time.Duration(n) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	if !overQUIC {
 		// "tcp4" / "tcp6" under -4 / -6, "tcp" otherwise.
-		d := tls.Dialer{NetDialer: core.Dialer(0), Config: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, NextProtos: alpn, ServerName: server}}
+		d := tls.Dialer{NetDialer: core.Dialer(0), Config: cfg}
 		conn, err := d.DialContext(ctx, fam.Network("tcp"), addr)
 		if err != nil {
 			return nil, err
@@ -303,10 +308,8 @@ func fetchServerCerts(ctx context.Context, options map[string]string, fam core.A
 		return nil, err
 	}
 	defer pc.Close()
-	// QUIC is TLS 1.3 only. ServerName as tls.Dial would set it from addr:
-	// the name, for SNI, and nothing sent for an address.
-	conn, err := quic.Dial(ctx, pc, raddr, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13,
-		NextProtos: alpn, ServerName: server}, nil)
+	cfg.MinVersion = tls.VersionTLS13 // all that QUIC has
+	conn, err := quic.Dial(ctx, pc, raddr, cfg, nil)
 	if err != nil {
 		return nil, err
 	}

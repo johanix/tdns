@@ -173,22 +173,26 @@ func (r *run) verifyByTLSA(ctx context.Context, res *discovery.Result, e *discov
 	}
 	port := strconv.Itoa(e.Port)
 	cfg, err := r.daneTLSConfig(ctx, server, port)
+	if err == nil {
+		err = attachClientCert(cfg, r.options)
+	}
 	if err != nil {
 		return err
 	}
 	name := strings.TrimSuffix(server, ".")
-	certs, err := fetchServerCerts(ctx, r.options, r.family, name, e.Addr())
-	if err == nil {
-		err = cfg.VerifyConnection(tls.ConnectionState{PeerCertificates: certs})
-	}
+	cfg.ServerName, cfg.MinVersion = name, tls.VersionTLS12
+	certs, err := fetchServerCerts(ctx, r.options, r.family, cfg, e.Addr())
 	if err != nil {
 		return fmt.Errorf("+tlsa: %s %s: %w", e.Transport, e.Addr(), err)
+	}
+	if e.HTTPHost == e.SNI { // not the address that DDR has there
+		e.HTTPHost = name
 	}
 	e.SNI, e.Leaf, e.Verdict = name, certs[0], discovery.Verified
 	e.Note = "TLSA " + daneTLSAOwner(r.options, server, port)
 	for i, o := range res.Endpoints {
 		if o.Transport == e.Transport && o.Addr() == e.Addr() {
-			o.SNI, o.Leaf, o.Verdict, o.Note = e.SNI, e.Leaf, e.Verdict, e.Note
+			o.SNI, o.HTTPHost, o.Leaf, o.Verdict, o.Note = e.SNI, e.HTTPHost, e.Leaf, e.Verdict, e.Note
 			res.Endpoints[i] = o
 		}
 	}
