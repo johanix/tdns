@@ -781,6 +781,9 @@ func (conf *Config) ParseConfig(reload bool) error {
 	if err := conf.Imr.Tuning.ValidateAuthServerSlots(); err != nil {
 		return err
 	}
+	if err := conf.Imr.Tuning.ValidateAuthFailDetails(); err != nil {
+		return err
+	}
 	// imrengine.ddr.target-name: refused at load, as NewImr refuses it.
 	if err := conf.Imr.DDR.Validate(); err != nil {
 		return err
@@ -2779,6 +2782,9 @@ func (conf *Config) reloadImrEngineFromFile() (*ImrEngineConf, error) {
 		return nil, err
 	}
 	if err := block.Tuning.ValidateAuthServerSlots(); err != nil {
+		return nil, err
+	}
+	if err := block.Tuning.ValidateAuthFailDetails(); err != nil {
 		return nil, err
 	}
 

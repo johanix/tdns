@@ -266,6 +266,13 @@ type TuningConf struct {
 	// Default false: the report as it always was. Reloadable
 	// (Imr.SetDetailedTransportStats).
 	DetailedTransportStats bool `yaml:"detailed-transport-stats" mapstructure:"detailed-transport-stats"`
+	// AuthFailDetails is how many distinct fails the resolver keeps per auth
+	// server, the latest ones, for the auth-transports report: zone,
+	// transport, address and kind of error, with a count, the time and the
+	// error's text of the latest (cache.FailDetail). 0 keeps none, so a
+	// pointer. Default cache.DefaultAuthFailDetails, at most
+	// cache.MaxAuthFailDetails. Reloadable (Imr.SetAuthFailDetails).
+	AuthFailDetails *int `yaml:"auth-fail-details" mapstructure:"auth-fail-details"`
 	// UpgradeIndirectCacheHits controls whether cache hits with an
 	// indirect context (Glue, Referral, Hint) trigger a fresh query
 	// to "upgrade" the data quality. nil = legacy behaviour (true).
@@ -352,7 +359,8 @@ type DiscoveryConf struct {
 // defaults. Any non-positive duration, zero/negative integer count,
 // or out-of-range Multiplier / JitterFraction is treated as "unset"
 // and replaced, and an absent NSEC3MaxIterations gets the default. 0 is a
-// valid NSEC3MaxIterations, so it is a pointer. UpgradeIndirectCacheHits is
+// valid NSEC3MaxIterations, so it is a pointer; so is AuthFailDetails, for
+// the same reason. UpgradeIndirectCacheHits is
 // left nil intentionally —
 // callers check nil-vs-explicit to distinguish "use legacy
 // behaviour" from an explicit toggle. Safe to call repeatedly.
@@ -365,6 +373,10 @@ func LoadTuningDefaults(t *TuningConf) {
 	}
 	if t.AuthServerSlots <= 0 {
 		t.AuthServerSlots = cache.DefaultAuthServerSlots
+	}
+	if t.AuthFailDetails == nil {
+		n := cache.DefaultAuthFailDetails
+		t.AuthFailDetails = &n
 	}
 	// Backoff
 	if t.Backoff.FirstFailure <= 0 {
@@ -532,6 +544,15 @@ func (t TuningConf) ValidateClientStatsSlots() error {
 func (t TuningConf) ValidateAuthServerSlots() error {
 	if t.AuthServerSlots < 0 {
 		return fmt.Errorf("imrengine.tuning.auth-server-slots: %d is negative; use 0 for the default (%d)", t.AuthServerSlots, cache.DefaultAuthServerSlots)
+	}
+	return nil
+}
+
+// ValidateAuthFailDetails refuses an auth-fail-details that is negative or
+// above cache.MaxAuthFailDetails.
+func (t TuningConf) ValidateAuthFailDetails() error {
+	if n := t.AuthFailDetails; n != nil && (*n < 0 || *n > cache.MaxAuthFailDetails) {
+		return fmt.Errorf("imrengine.tuning.auth-fail-details: %d is not in 0..%d (0 keeps no details; default %d)", *n, cache.MaxAuthFailDetails, cache.DefaultAuthFailDetails)
 	}
 	return nil
 }

@@ -106,8 +106,16 @@ func (imr *Imr) ImrQueryFresh(ctx context.Context, qname string, qtype uint16, q
 	return imr.Imr.QueryFresh(ctx, qname, qtype, qclass)
 }
 
-// ImrResponder is the module's Responder, under the name it has here.
+// ImrResponder is the module's Responder, under the name it has here. It
+// tells the module whose question it is, for the auth servers' fail details.
 func (imr *Imr) ImrResponder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg, qname string, qtype uint16, msgoptions *edns0.MsgOptions) {
+	if imr.AuthFailDetails() > 0 {
+		client := ""
+		if addr, ok := clientAddr(w.RemoteAddr()); ok {
+			client = addr.String()
+		}
+		ctx = imrcore.WithClientQuestion(ctx, qname, qtype, client)
+	}
 	imr.Imr.Responder(ctx, w, r, qname, qtype, msgoptions)
 }
 

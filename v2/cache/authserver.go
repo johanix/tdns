@@ -92,6 +92,7 @@ type AuthServer struct {
 	FailedCounters     map[core.Transport]uint64                    // attempts that ERRORED, by actual wire transport (see tryServer)
 	TruncatedCount     uint64                                       // Do53/UDP responses TC=1 truncated and retried over TCP
 	H3UsedByClass      [NumTrafficClasses]uint64                    // DoH answers carried over HTTP/3, by whose query it was (in UsedCounters as DoH too)
+	fails              []FailDetail                                 // the latest distinct fails, latest first (RecordFail)
 	H3FailedCount      uint64                                       // DoH attempts over HTTP/3 that failed, whether HTTP/2 then answered or not
 	RedirectedCounters map[core.Transport]uint64                    // answers a redirect target carried for this server, by actual wire transport (the target's instance counts them as used)
 	IgnoredRedirects   uint64                                       // signal records with a target ignored for want of a Secure path
@@ -628,6 +629,11 @@ func (as *AuthServer) IncrementFailedCounter(t core.Transport) {
 		as.foldedInto.IncrementFailedCounter(t)
 		return
 	}
+	as.countFailedLocked(t)
+}
+
+// countFailedLocked is IncrementFailedCounter for a caller holding mu.
+func (as *AuthServer) countFailedLocked(t core.Transport) {
 	if as.FailedCounters == nil {
 		as.FailedCounters = make(map[core.Transport]uint64)
 	}
@@ -687,6 +693,7 @@ type TransportStats struct {
 	UsedByClass   [NumTrafficClasses]map[core.Transport]uint64 // Used, split by TrafficClass
 	LastUsed      map[core.Transport]time.Time
 	Failed        map[core.Transport]uint64
+	Fails         []FailDetail // the latest distinct fails, latest first (RecordFail); their counts may add up to less than Failed
 	Truncated     uint64
 	H3UsedByClass [NumTrafficClasses]uint64
 	H3Failed      uint64
@@ -715,6 +722,7 @@ func (as *AuthServer) SnapshotTransportStats() TransportStats {
 	}
 	ts.LastUsed = copyMap(as.LastUsed)
 	ts.Failed = copyMap(as.FailedCounters)
+	ts.Fails = cloneSlice(as.fails)
 	ts.Truncated = as.TruncatedCount
 	ts.H3UsedByClass, ts.H3Failed = as.H3UsedByClass, as.H3FailedCount
 	ts.Redirected = copyMap(as.RedirectedCounters)
@@ -743,6 +751,7 @@ func (as *AuthServer) takeTransportStatsLocked() TransportStats {
 		UsedByClass:   as.UsedByClass,
 		LastUsed:      as.LastUsed,
 		Failed:        as.FailedCounters,
+		Fails:         as.fails,
 		Truncated:     as.TruncatedCount,
 		H3UsedByClass: as.H3UsedByClass,
 		H3Failed:      as.H3FailedCount,
@@ -751,6 +760,7 @@ func (as *AuthServer) takeTransportStatsLocked() TransportStats {
 		IgnoredRedirects: as.IgnoredRedirects,
 	}
 	as.TransportCounters, as.UsedCounters, as.LastUsed, as.FailedCounters = nil, nil, nil, nil
+	as.fails = nil
 	as.UsedByClass = [NumTrafficClasses]map[core.Transport]uint64{}
 	as.TruncatedCount = 0
 	as.H3UsedByClass, as.H3FailedCount = [NumTrafficClasses]uint64{}, 0

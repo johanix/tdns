@@ -225,6 +225,10 @@ func (imr *Imr) nsLookup(ctx context.Context, nsname, zone string) <-chan struct
 	// chain of names it is nested in with its own name added.
 	lctx, cancel := detachedContext(2 * budget)
 	lctx = context.WithValue(lctx, nsLookupChainKey{}, append(slices.Clone(chain), key))
+	// The client's question it is for, for its fails' details.
+	if c, ok := ctx.Value(clientQuestionKey{}).(clientQuestion); ok {
+		lctx = context.WithValue(lctx, clientQuestionKey{}, c)
+	}
 	// A transport-signal lookup's address lookups are part of it: they must
 	// not wait for signal lookups either (awaitTransportSignalsUntil).
 	if inTransportSignalLookup(ctx) {
