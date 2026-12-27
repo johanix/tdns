@@ -389,7 +389,7 @@ See guide/app-dog.md for the long form.
 				dss, taSource := loadChaserAnchors()
 				chaser := dog.NewChaser(chaserClient, options["server"], dss)
 				chaser.TrustAnchorSource = taSource
-				result, err := chaser.Chase(qname, qtype)
+				result, err := chaser.Chase(cmd.Context(), qname, qtype)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error: chase failed: %v\n", err)
 					os.Exit(1)
@@ -427,7 +427,7 @@ See guide/app-dog.md for the long form.
 					// nil TLS config: plain TCP, unchanged.
 				case strings.EqualFold(options["transport"], "DoT"):
 					var terr error
-					xferTLS, terr = buildDogTLSConfig(options)
+					xferTLS, terr = buildDogTLSConfig(cmd.Context(), options)
 					if terr != nil {
 						fmt.Fprintf(os.Stderr, "Error: %v\n", terr)
 						os.Exit(1)
@@ -541,7 +541,7 @@ See guide/app-dog.md for the long form.
 				if transport, ok := options["transport"]; ok && !dogtransport.PlainDo53(transport) && tlsConfig == nil {
 					if verifyFlagsGiven(options) {
 						var terr error
-						tlsConfig, terr = buildDogTLSConfig(options)
+						tlsConfig, terr = buildDogTLSConfig(cmd.Context(), options)
 						if terr != nil {
 							fmt.Fprintf(os.Stderr, "Error: %v\n", terr)
 							os.Exit(1)
@@ -1093,8 +1093,8 @@ func clientIdentityGiven(options map[string]string) bool {
 // server's certificate (dogServerVerifyConfig) plus, when +cert=/+key= are
 // given, our own client identity to present for the server's mutual-TLS /
 // per-zone downstream-auth check.
-func buildDogTLSConfig(options map[string]string) (*tls.Config, error) {
-	cfg, err := dogServerVerifyConfig(options)
+func buildDogTLSConfig(ctx context.Context, options map[string]string) (*tls.Config, error) {
+	cfg, err := dogServerVerifyConfig(ctx, options)
 	if err != nil {
 		return nil, err
 	}
@@ -1122,7 +1122,7 @@ func attachDogClientCert(cfg *tls.Config, options map[string]string) error {
 	return nil
 }
 
-func dogServerVerifyConfig(options map[string]string) (*tls.Config, error) {
+func dogServerVerifyConfig(ctx context.Context, options map[string]string) (*tls.Config, error) {
 	server := options["server"]
 	port := options["port"]
 
@@ -1146,7 +1146,7 @@ func dogServerVerifyConfig(options map[string]string) (*tls.Config, error) {
 	}
 
 	if options["tlsa"] == "true" {
-		return dogDaneTLSConfig(server, port, options)
+		return dogDaneTLSConfig(ctx, server, port, options)
 	}
 
 	peer := tdns.PeerConf{
@@ -1181,7 +1181,7 @@ func dogServerVerifyConfig(options map[string]string) (*tls.Config, error) {
 // -4/-6 applies to that lookup too, in options: the resolver is the first
 // nameserver of the family and the queries to it stay on the family. A -6 run
 // that sent its TLSA lookups over IPv4 would not be IPv6-only.
-func dogDaneTLSConfig(server, port string, options map[string]string) (*tls.Config, error) {
+func dogDaneTLSConfig(ctx context.Context, server, port string, options map[string]string) (*tls.Config, error) {
 	if net.ParseIP(server) != nil {
 		return nil, fmt.Errorf("+tlsa needs a server NAME for the TLSA base; got IP literal %s (use +pin= or +cafile=)", server)
 	}
@@ -1194,7 +1194,7 @@ func dogDaneTLSConfig(server, port string, options map[string]string) (*tls.Conf
 	chaser := dog.NewChaser(client, resolver, dss)
 	chaser.TrustAnchorSource = taSource
 	owner := daneTLSAOwner(options, server, port)
-	res, err := chaser.Chase(owner, dns.TypeTLSA)
+	res, err := chaser.Chase(ctx, owner, dns.TypeTLSA)
 	if err != nil {
 		return nil, fmt.Errorf("+tlsa: TLSA chase for %s failed: %v", owner, err)
 	}

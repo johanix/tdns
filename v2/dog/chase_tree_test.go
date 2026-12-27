@@ -114,7 +114,7 @@ func (tr *chaseTree) chaser() *Chaser { return NewChaser(tr, "192.0.2.1", tr.anc
 // chase runs a chase for qname and qtype and fails the test on an error.
 func (tr *chaseTree) chase(qname string, qtype uint16) *ChainResult {
 	tr.t.Helper()
-	res, err := tr.chaser().Chase(qname, qtype)
+	res, err := tr.chaser().Chase(tr.t.Context(), qname, qtype)
 	if err != nil {
 		tr.t.Fatalf("Chase(%s, %s): %v", qname, dns.TypeToString[qtype], err)
 	}

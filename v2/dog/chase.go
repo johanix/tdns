@@ -5,6 +5,7 @@
 package dog
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -154,12 +155,16 @@ func (c *Chaser) anchorsFor(zone string) []*dns.DS {
 // zone cut. Returns a fully-populated ChainResult; the caller can then
 // hand it to RenderChain for human display or inspect the structure
 // programmatically (e.g., the IMR's future imr explain command).
-func (c *Chaser) Chase(qname string, qtype uint16) (*ChainResult, error) {
+//
+// ctx bounds the whole walk. When it ends the error is ctx's and there is no
+// result: the queries it cut short would otherwise read as a chain that
+// could not be judged.
+func (c *Chaser) Chase(ctx context.Context, qname string, qtype uint16) (*ChainResult, error) {
 	if c == nil || c.Client == nil {
 		return nil, fmt.Errorf("chase: nil client")
 	}
 	qname = dns.Fqdn(qname)
-	w := &chainWalk{c: c, now: time.Now().UTC(), cuts: map[string]*cutDecision{}}
+	w := &chainWalk{ctx: ctx, c: c, now: time.Now().UTC(), cuts: map[string]*cutDecision{}}
 	result := &ChainResult{Qname: qname, Qtype: qtype, TrustAnchorSource: c.TrustAnchorSource,
 		Status: ChainStatusSecure}
 	if result.TrustAnchorSource == "" && len(c.TrustAnchors) == 0 {
@@ -178,6 +183,9 @@ func (c *Chaser) Chase(qname string, qtype uint16) (*ChainResult, error) {
 	for name := qname; ; {
 		seen[core.CanonicalizeName(name)] = true
 		links, leaf, target := w.walkName(name, qtype)
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("chase: %w", err)
+		}
 		hops = append(hops, hop{links, leaf})
 		if target == "" {
 			break
@@ -217,6 +225,7 @@ func (c *Chaser) Chase(qname string, qtype uint16) (*ChainResult, error) {
 // chainWalk is the state of one Chase: what was decided about each candidate
 // zone cut, so that no candidate is asked about twice.
 type chainWalk struct {
+	ctx  context.Context
 	c    *Chaser
 	now  time.Time               // the time signatures are checked at
 	cuts map[string]*cutDecision // by candidate name, canonical form
@@ -261,7 +270,7 @@ type chaseAnswer struct {
 // apex. Its CNAME is the leaf, and walkName returns its target. A CNAME
 // synthesized from a DNAME is not followed.
 func (w *chainWalk) walkName(name string, qtype uint16) ([]*ChainLink, ChainLeaf, string) {
-	ans := w.c.ask(name, qtype)
+	ans := w.c.ask(w.ctx, name, qtype)
 	alias := len(ans.cname) > 0
 	zones := zoneCutsFromRoot(name) // root-first
 	// DS records live at the PARENT zone, not at qname's own zone. So
@@ -373,7 +382,7 @@ func (w *chainWalk) decideOwn(link, above *ChainLink) *cutDecision {
 	// anchor of its own: the anchor vouches for its keys, as it does in the
 	// resolver, which asks for no DS there either).
 	if zone != "." && len(w.c.anchorsFor(zone)) == 0 {
-		resp, err := w.c.query(zone, dns.TypeDS)
+		resp, err := w.c.query(w.ctx, zone, dns.TypeDS)
 		if err != nil {
 			link.Status = ChainStatusIndeterminate
 			link.Notes = append(link.Notes, fmt.Sprintf("DS query failed: %v", err))
@@ -621,7 +630,7 @@ func zoneSignature(rrset *core.RRset, zone string, keys []*dns.DNSKEY, now time.
 // the zone.
 func (w *chainWalk) judgeKeys(link *ChainLink) {
 	zone := link.Zone
-	resp, err := w.c.query(zone, dns.TypeDNSKEY)
+	resp, err := w.c.query(w.ctx, zone, dns.TypeDNSKEY)
 	if err != nil {
 		link.Status = ChainStatusIndeterminate
 		link.Notes = append(link.Notes, fmt.Sprintf("DNSKEY query failed: %v", err))
@@ -996,12 +1005,15 @@ func negativeKind(rcode int) string {
 // the server returns the data it has whatever its own verdict, and the walk
 // judges it. A response with an rcode other than NOERROR or NXDOMAIN is an
 // error: it says nothing about name, and it must not read as an absence.
-func (c *Chaser) query(name string, qtype uint16) (*dns.Msg, error) {
+func (c *Chaser) query(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m := new(dns.Msg)
 	m.SetQuestion(name, qtype)
 	m.SetEdns0(4096, true)
 	m.CheckingDisabled = true
-	resp, _, err := c.Client.Exchange(m, c.Server, false)
+	resp, _, err := core.ExchangeCtx(ctx, c.Client, m, c.Server, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1021,8 +1033,8 @@ func (c *Chaser) query(name string, qtype uint16) (*dns.Msg, error) {
 
 // ask is query for the leaf, read by owner: the records of qtype name owns,
 // or else the CNAME it owns, and the DNAME above it that synthesized that.
-func (c *Chaser) ask(name string, qtype uint16) chaseAnswer {
-	resp, err := c.query(name, qtype)
+func (c *Chaser) ask(ctx context.Context, name string, qtype uint16) chaseAnswer {
+	resp, err := c.query(ctx, name, qtype)
 	if err != nil {
 		return chaseAnswer{err: err}
 	}

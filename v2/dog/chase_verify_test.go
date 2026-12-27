@@ -72,7 +72,7 @@ func TestChaseSecureChain(t *testing.T) {
 func TestChaseTrustAnchor(t *testing.T) {
 	t.Run("none", func(t *testing.T) {
 		tr := secureTree(t)
-		res, err := NewChaser(tr, "192.0.2.1", nil).Chase("www.sec.example.", dns.TypeA)
+		res, err := NewChaser(tr, "192.0.2.1", nil).Chase(t.Context(), "www.sec.example.", dns.TypeA)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -82,7 +82,7 @@ func TestChaseTrustAnchor(t *testing.T) {
 	t.Run("wrong", func(t *testing.T) {
 		tr := secureTree(t)
 		other := newFwdSecKey(t, ".").dnskey.ToDS(dns.SHA256)
-		res, err := NewChaser(tr, "192.0.2.1", []*dns.DS{other}).Chase("www.sec.example.", dns.TypeA)
+		res, err := NewChaser(tr, "192.0.2.1", []*dns.DS{other}).Chase(t.Context(), "www.sec.example.", dns.TypeA)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -192,7 +192,7 @@ func TestRenderChainTrustAnchorSource(t *testing.T) {
 	tr := secureTree(t)
 	c := tr.chaser()
 	c.TrustAnchorSource = "file /etc/anchors (1 DS)"
-	res, err := c.Chase("www.sec.example.", dns.TypeA)
+	res, err := c.Chase(t.Context(), "www.sec.example.", dns.TypeA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestRenderChainTrustAnchorSource(t *testing.T) {
 		t.Errorf("output does not start with the anchor source:\n%s", out.String())
 	}
 
-	res, err = NewChaser(tr, "192.0.2.1", nil).Chase("www.sec.example.", dns.TypeA)
+	res, err = NewChaser(tr, "192.0.2.1", nil).Chase(t.Context(), "www.sec.example.", dns.TypeA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestChaseDSRRsetSignature(t *testing.T) {
 func TestChaseLinkIsNoBetterThanItsParent(t *testing.T) {
 	t.Run("no anchor", func(t *testing.T) {
 		tr := secureTree(t)
-		res, err := NewChaser(tr, "192.0.2.1", nil).Chase("www.sec.example.", dns.TypeA)
+		res, err := NewChaser(tr, "192.0.2.1", nil).Chase(t.Context(), "www.sec.example.", dns.TypeA)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -324,7 +324,7 @@ func TestChaseLinkIsNoBetterThanItsParent(t *testing.T) {
 		tr := secureTree(t)
 		tr.edit("example.", dns.TypeDNSKEY, stripSigs(dns.TypeDNSKEY))
 		anchors := append(tr.anchors(), tr.zones["sec.example."].key.dnskey.ToDS(dns.SHA256))
-		res, err := NewChaser(tr, "192.0.2.1", anchors).Chase("www.sec.example.", dns.TypeA)
+		res, err := NewChaser(tr, "192.0.2.1", anchors).Chase(t.Context(), "www.sec.example.", dns.TypeA)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -341,12 +341,12 @@ func TestChaseLinkIsNoBetterThanItsParent(t *testing.T) {
 	}{
 		{"own trust anchor in another case, NewChaser", func(tr *chaseTree, ds *dns.DS) (*ChainResult, error) {
 			ds.Hdr.Name = "SEC.Example."
-			return NewChaser(tr, "192.0.2.1", append(tr.anchors(), ds)).Chase("www.sec.example.", dns.TypeA)
+			return NewChaser(tr, "192.0.2.1", append(tr.anchors(), ds)).Chase(t.Context(), "www.sec.example.", dns.TypeA)
 		}},
 		{"own trust anchor in another case, TrustAnchors", func(tr *chaseTree, ds *dns.DS) (*ChainResult, error) {
 			c := NewChaser(tr, "192.0.2.1", tr.anchors())
 			c.TrustAnchors["SEC.EXAMPLE."] = []*dns.DS{ds}
-			return c.Chase("www.sec.example.", dns.TypeA)
+			return c.Chase(t.Context(), "www.sec.example.", dns.TypeA)
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -583,7 +583,7 @@ func TestChaseAnswerVerdicts(t *testing.T) {
 	t.Run("unsigned, zone indeterminate", func(t *testing.T) {
 		tr := secureTree(t)
 		tr.edit("www.sec.example.", dns.TypeA, stripSigs(dns.TypeA))
-		res, err := NewChaser(tr, "192.0.2.1", nil).Chase("www.sec.example.", dns.TypeA)
+		res, err := NewChaser(tr, "192.0.2.1", nil).Chase(t.Context(), "www.sec.example.", dns.TypeA)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -591,7 +591,7 @@ func TestChaseAnswerVerdicts(t *testing.T) {
 	})
 	t.Run("signed, zone indeterminate", func(t *testing.T) {
 		tr := secureTree(t)
-		res, err := NewChaser(tr, "192.0.2.1", nil).Chase("www.sec.example.", dns.TypeA)
+		res, err := NewChaser(tr, "192.0.2.1", nil).Chase(t.Context(), "www.sec.example.", dns.TypeA)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1129,7 +1129,7 @@ func TestChaseUnsignedDelegationBelowAZoneNotSecure(t *testing.T) {
 			t.Run(a.name+"/"+p.name, func(t *testing.T) {
 				tr := kidTree(t)
 				p.setup(t, tr)
-				res, err := NewChaser(tr, "192.0.2.1", a.anchors(tr)).Chase("www.kid.sec.example.", dns.TypeA)
+				res, err := NewChaser(tr, "192.0.2.1", a.anchors(tr)).Chase(t.Context(), "www.kid.sec.example.", dns.TypeA)
 				if err != nil {
 					t.Fatal(err)
 				}

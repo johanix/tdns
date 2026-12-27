@@ -56,7 +56,7 @@ func TestChaseDropsNonApexName(t *testing.T) {
 		"www.iis.se./A": {mustRR(t, "www.iis.se. 3600 IN A 159.253.30.207")},
 	}
 	c := NewChaser(&scriptedClient{answers: ans}, "192.0.2.1:53", nil)
-	res, err := c.Chase("www.iis.se.", dns.TypeA)
+	res, err := c.Chase(t.Context(), "www.iis.se.", dns.TypeA)
 	if err != nil {
 		t.Fatalf("Chase: %v", err)
 	}
