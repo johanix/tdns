@@ -205,19 +205,20 @@ func (as *AuthServer) RecordFail(key FailKey, q FailQuery, probe bool, err error
 // evicted again. The list holds the MaxEvictedFails latest, the latest first.
 // The caller holds mu.
 func (as *AuthServer) addEvictedFailsLocked(server string, fails []FailDetail) {
-	for _, f := range fails {
+	// Each goes first, the latest at the end: the sort is stable, so of fails
+	// at the same time the one added last stays ahead.
+	for _, f := range slices.Backward(fails) {
 		i := slices.IndexFunc(as.evictedFails, func(e EvictedFail) bool { return core.EqualNames(e.Server, server) && e.FailKey == f.FailKey })
-		if i < 0 {
-			as.evictedFails = append(as.evictedFails, EvictedFail{Server: server, FailDetail: f})
-			continue
+		if i >= 0 {
+			e := as.evictedFails[i]
+			f.Count += e.Count
+			f.Probes += e.Probes
+			if e.Last.After(f.Last) {
+				f.Last, f.Error, f.Query = e.Last, e.Error, e.Query
+			}
+			as.evictedFails = slices.Delete(as.evictedFails, i, i+1)
 		}
-		e := &as.evictedFails[i]
-		f.Count += e.Count
-		f.Probes += e.Probes
-		if e.Last.After(f.Last) {
-			f.Last, f.Error, f.Query = e.Last, e.Error, e.Query
-		}
-		e.FailDetail = f
+		as.evictedFails = slices.Insert(as.evictedFails, 0, EvictedFail{Server: server, FailDetail: f})
 	}
 	slices.SortStableFunc(as.evictedFails, func(a, b EvictedFail) int { return b.Last.Compare(a.Last) })
 	if len(as.evictedFails) > MaxEvictedFails {
