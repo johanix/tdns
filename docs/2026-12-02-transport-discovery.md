@@ -203,9 +203,14 @@ query's own connection to a verified endpoint is pinned to the leaf the
 verdict saw, so the verdict holds for the connection the query uses; any
 other endpoint is used unverified, with dog's usual warning, unless
 `+ddrstrict` refuses it. `+discover` is refused beside a transport flag or
-any URL scheme, `udp://` and `dns://` too (it picks the transport), beside `+pin=` and
-`+tlsa` (it verifies by RFC 9462), and for `+sigchase`, `+showpin` and
+any URL scheme, `udp://` and `dns://` too (it picks the transport), beside `+pin=`
+(it verifies by RFC 9462), and for `+sigchase`, `+showpin` and
 zone transfers. The long form is in `guide/app-dog.md`.
+
+With `+tlsa` (added 2026-12-27) dog verifies the endpoint it chose, and only
+that one, by the DNSSEC-validated TLSA record of the name `@server` was given
+by, never of a name in the unvalidated answer, and sends nothing without a
+match. It is done in `v2/dog`; this package knows nothing of it.
 
 ## 6. Left for later
 

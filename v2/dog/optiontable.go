@@ -91,15 +91,16 @@ const (
 // and the name. Run is what enforces them.
 var Rules = []Rule{
 	{Option: "+discover", Not: append([]string{"+tcp"}, encryptedOptions...), Why: whyPicks},
-	{Option: "+discover", Not: []string{"+pin", "+tlsa"}, Why: "+discover has its own way to verify what it finds."},
+	{Option: "+discover", Not: []string{"+pin"}, Why: "+discover has its own way to verify what it finds."},
 	{Option: "+discover", Not: []string{"+sigchase", "+algchase"}, Why: "+discover cannot be combined with a chase."},
 	{Option: "+discover", Not: []string{"+showpin"}, Why: "+discover cannot be combined with +showpin."},
 	{Option: "+ddrstrict", Needs: []string{"+discover"}, Why: "+ddrstrict is about what +discover finds."},
+	{Option: "+ddrstrict", Not: []string{"+tlsa"}, Why: "+tlsa refuses what the TLSA record does not verify."},
 	{Option: "+tcp", Not: encryptedOptions, Why: whyOne},
 	{Option: "+dot", Not: []string{"+doh", "+h3", "+doq"}, Why: whyOne},
 	{Option: "+doq", Not: []string{"+doh", "+h3"}, Why: whyOne},
 	{Option: "+pin", Needs: encryptedOptions, Why: whyPlain},
-	{Option: "+tlsa", Needs: encryptedOptions, Why: whyPlain},
+	{Option: "+tlsa", Needs: append([]string{"+discover"}, encryptedOptions...), Why: whyPlain},
 	{Option: "+cafile", Needs: append([]string{"+discover"}, encryptedOptions...), Why: whyPlain},
 	{Option: "+cert", Needs: append([]string{"+discover"}, encryptedOptions...), Why: whyPlain},
 	{Option: "+cert", Needs: []string{"+key"}, Why: "A client certificate needs its key."},

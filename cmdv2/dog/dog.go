@@ -130,6 +130,8 @@ Transport discovery:
   +discover=list          ask @server only, and list what it says about
                           itself, with its records; send no query. No PTR,
                           no system resolver, no verdict handshakes
+  +discover +tlsa         verify the endpoint the query goes over by the TLSA
+                          record of @server, which must be given by name
   +ddrstrict              with +discover, refuse a resolver's endpoints that
                           are neither verified nor opportunistic (RFC 9462);
                           +cafile= gives the verdict its roots, and without

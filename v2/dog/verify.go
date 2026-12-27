@@ -124,7 +124,10 @@ func (r *run) daneTLSConfig(ctx context.Context, server, port string) (*tls.Conf
 	if err != nil {
 		return nil, fmt.Errorf("+tlsa: cannot determine system resolver: %v", err)
 	}
-	client := r.newClient(core.TransportDo53, "53", nil, familyOptions(r.family)...)
+	client := r.tlsaClient
+	if client == nil {
+		client = r.newClient(core.TransportDo53, "53", nil, familyOptions(r.family)...)
+	}
 	dss, taSource := r.loadChaserAnchors()
 	chaser := NewChaser(client, resolver, dss)
 	chaser.TrustAnchorSource = taSource
@@ -282,7 +285,7 @@ func fetchServerCerts(ctx context.Context, options map[string]string, fam core.A
 	defer cancel()
 	if !overQUIC {
 		// "tcp4" / "tcp6" under -4 / -6, "tcp" otherwise.
-		d := tls.Dialer{NetDialer: core.Dialer(0), Config: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, NextProtos: alpn}}
+		d := tls.Dialer{NetDialer: core.Dialer(0), Config: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, NextProtos: alpn, ServerName: server}}
 		conn, err := d.DialContext(ctx, fam.Network("tcp"), addr)
 		if err != nil {
 			return nil, err
