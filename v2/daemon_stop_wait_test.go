@@ -70,9 +70,12 @@ func TestStopDaemonWaitsForThePid(t *testing.T) {
 	if took < exitAfter || took > 2*time.Second {
 		t.Errorf("StopDaemonWait returned after %v; want after the process exited (%v), well before %v", took, exitAfter, StopWait)
 	}
+	// The process is reaped in a goroutine: Wait has returned, so the pid is
+	// gone, before that goroutine closes done. Wait for the close instead of
+	// looking at once.
 	select {
 	case <-done:
-	default:
+	case <-time.After(time.Second):
 		t.Error("StopDaemonWait returned while the process was still there")
 	}
 }
