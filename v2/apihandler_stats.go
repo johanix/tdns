@@ -15,10 +15,14 @@ import (
 
 // StatsPost is a request to tdns-auth's /stats (tdns#1228).
 type StatsPost struct {
-	Command string   // client-transports | notify-received | zone-sizes
+	Command string   // queries | client-transports | level | set-level | notify-received | zone-sizes
 	Clients []string `json:"clients,omitempty"` // client-transports: addresses or prefixes to show; none: all
-	Reset   bool     `json:"reset,omitempty"`   // client-transports: clear ALL counters after the snapshot
+	Reset   bool     `json:"reset,omitempty"`   // queries, client-transports: clear ALL of that report's counters after the snapshot
 	Zones   []string `json:"zones,omitempty"`   // notify-received, zone-sizes: the zones (FQDNs) to show; none: all
+	// Level and ClientStats are what set-level sets, until a restart or a
+	// reload with another value in the config. One left out is not changed.
+	Level       *string `json:"level,omitempty"`
+	ClientStats *bool   `json:"client_stats,omitempty"`
 }
 
 // StatsResponse is /stats's answer.
@@ -27,7 +31,13 @@ type StatsResponse struct {
 	Time     time.Time
 	Error    bool
 	ErrorMsg string
-	// ClientTransports is the client-transports report.
+	// State is what the server collects: with queries, client-transports,
+	// level and set-level, for the last as it is afterwards.
+	State *AuthStatsState `json:"state,omitempty"`
+	// Queries is the queries report. Absent when the level is off.
+	Queries *AuthCountersReport `json:"queries,omitempty"`
+	// ClientTransports is the client-transports report. Absent when
+	// client-stats is off.
 	ClientTransports *AuthQueryStatsReport `json:"client_transports,omitempty"`
 	// NotifyReceived is the notify-received report (notify_received.go).
 	NotifyReceived *NotifyReceivedReport `json:"notify_received,omitempty"`
@@ -35,10 +45,14 @@ type StatsResponse struct {
 	ZoneSizes *ZoneSizesReport `json:"zone_sizes,omitempty"`
 }
 
-// APIstats serves tdns-auth's query counters. client-transports is the
-// queries per transport, with a row per client for the first clients seen when
-// authengine.client-stats is on: "clients" only filters the rows returned;
-// "reset" starts a new period afterwards, every row free, whatever the filter.
+// APIstats serves tdns-auth's statistics. queries is the server's query
+// counters; "reset" starts them again afterwards.
+//
+// client-transports is the queries per transport, with a row per client for
+// the first clients seen: "clients" only filters the rows returned; "reset"
+// starts a new period afterwards, every row free, whatever the filter.
+//
+// level is what the server collects, and set-level changes it.
 //
 // notify-received is the NOTIFY record: per zone, the last NOTIFY(SOA) it
 // accepted and the ones it refused, by source. "zones" only filters the zones
@@ -73,11 +87,30 @@ func APIstats(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 		lgApi.Debug("received /stats request", "cmd", sp.Command, "from", r.RemoteAddr)
 
 		switch sp.Command {
-		case "client-transports":
-			cs := conf.Internal.authQueryStats.Load()
-			if cs == nil {
+		case "queries", "level", "set-level", "client-transports":
+			s := conf.Internal.authStats.Load()
+			if s == nil {
 				resp.Error = true
 				resp.ErrorMsg = "the query counters have not started (they start with the DNS listeners)"
+				return
+			}
+			switch sp.Command {
+			case "queries":
+				resp.Queries = s.Counters(sp.Reset)
+			case "set-level":
+				if err := s.Set(sp.Level, sp.ClientStats); err != nil {
+					resp.Error = true
+					resp.ErrorMsg = err.Error()
+					return
+				}
+			}
+			st := s.State()
+			resp.State = &st
+			if sp.Command == "set-level" {
+				lgApi.Info("query statistics set", "level", st.Level, "client-stats", st.ClientStats, "from", r.RemoteAddr)
+			}
+			cs := s.clientRows()
+			if sp.Command != "client-transports" || cs == nil {
 				return
 			}
 			filter, err := ParseClientFilter(sp.Clients)

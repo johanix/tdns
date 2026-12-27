@@ -430,12 +430,13 @@ type AuthEngineConf struct {
 	// ClientStats switches on the per-client rows of the query counters
 	// (tdns#1228), as imrengine.client-stats does the resolver's: off by
 	// default, as they record client addresses. How many rows is
-	// tuning.client-stats-slots. The totals per transport are counted
-	// either way. Set up with the listeners: a change needs a restart.
+	// tuning.client-stats-slots. Can be changed at run time.
 	ClientStats ImrClientStatsConf `yaml:"client-stats,omitempty" mapstructure:"client-stats"`
 	// Tuning holds tdns-auth's tuning knobs, as imrengine.tuning does the
 	// resolver's.
 	Tuning AuthTuningConf `yaml:"tuning,omitempty" mapstructure:"tuning"`
+	// Stats is what the query counters count. Can be changed at run time.
+	Stats AuthStatsConf `yaml:"stats,omitempty" mapstructure:"stats"`
 }
 
 // ValidateTransferSrc checks a transfer-src list. Every entry must be a bare IP
@@ -878,9 +879,9 @@ type InternalDnsConf struct {
 	StopCh              chan struct{}
 	APIStopCh           chan struct{}
 	StopOnce            sync.Once
-	stopFailed          atomic.Bool                    // set by Shutdowner: MainLoop exits 1, not 0 (#977)
-	do53QueriesRefused  atomic.Bool                    // debug-do53-queries-refused as DnsEngine started with it; a reload takes effect at the next start (#1066)
-	authQueryStats      atomic.Pointer[AuthQueryStats] // tdns-auth's query counters, set by DnsEngine; nil before it starts (#1228)
+	stopFailed          atomic.Bool               // set by Shutdowner: MainLoop exits 1, not 0 (#977)
+	do53QueriesRefused  atomic.Bool               // debug-do53-queries-refused as DnsEngine started with it; a reload takes effect at the next start (#1066)
+	authStats           atomic.Pointer[AuthStats] // tdns-auth's query statistics, set by DnsEngine; nil before it starts
 	RefreshZoneCh       chan ZoneRefresher
 	BumpZoneCh          chan BumperData
 	ValidatorCh         chan ValidatorRequest
@@ -1204,6 +1205,9 @@ func (conf *Config) reloadConfig(confirm bool) (string, error) {
 			msg += " " + summary
 		}
 		conf.publishRuntimeConfig()
+		if s := conf.Internal.authStats.Load(); s != nil {
+			s.Reload(conf.AuthEngine)
+		}
 		// The network API's access policy is not part of the decoded
 		// config: its own loader reads it, and a file that does not load
 		// leaves the running policy in place (api_auth.go).

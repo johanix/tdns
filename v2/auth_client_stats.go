@@ -14,20 +14,20 @@ import (
 	"time"
 
 	"github.com/johanix/tdns/v2/edns0"
-	"github.com/miekg/dns"
 )
 
-// Query counters for tdns-auth (tdns#1228): how many queries arrived over
-// which transport (Do53 over UDP and TCP, DoT, DoQ, DoH), and, for the first
-// few client addresses seen, the same per client. tdns-imr's `stats
+// Per-client query counters for tdns-auth (tdns#1228): how many queries
+// arrived over which transport (Do53 over UDP and TCP, DoT, DoQ, DoH), for the
+// first few client addresses seen and for the other clients together. The
+// server's own counters are in auth_stats.go. tdns-imr's `stats
 // auth-transports` shows which transports a resolver uses to reach each auth
 // server; these show that traffic from the auth server's side, so that one
 // can show a resolver that follows a transport signal next to one that does
 // not.
 //
-// The per-transport totals are always on. The per-client rows are for
-// demonstrating that, not for production: off by default
-// (authengine.client-stats.enabled), and only for the first
+// They are for demonstrating that, not for production: off by default
+// (authengine.client-stats.enabled, or set at run time), and with rows only
+// for the first
 // authengine.tuning.client-stats-slots addresses (default 8) to send a query.
 // tdns-imr has the same switch and knob. There is no eviction: a client seen
 // after the rows are taken is counted under "other clients". A reset frees
@@ -47,7 +47,7 @@ import (
 //
 // What is counted is queries (opcode QUERY) with a question: NOTIFY and
 // UPDATE are not, nor a message with no question section, which DoT answers
-// FORMERR before its handler runs. Nor is a request whose TSIG fails: on Do53
+// FORMERR before its handler runs (countAuthQueries). Nor is a request whose TSIG fails: on Do53
 // and DoT, the transports that check TSIG, the counter sits inside that
 // check. A zone transfer is a query and is counted under its transport. No
 // query names and no answers are recorded.
@@ -66,8 +66,8 @@ const (
 type AuthTuningConf struct {
 	// ClientStatsSlots is how many per-client rows the query counters keep
 	// when authengine.client-stats is on: one for each of the first that
-	// many client addresses seen. 0: DefaultAuthClientStatsSlots. Set up
-	// with the listeners: a change needs a restart, not a reload.
+	// many client addresses seen. 0: DefaultAuthClientStatsSlots. A reload
+	// that changes it starts the rows again.
 	ClientStatsSlots int `yaml:"client-stats-slots,omitempty" mapstructure:"client-stats-slots"`
 }
 
@@ -81,17 +81,13 @@ func (t AuthTuningConf) Validate() error {
 	return nil
 }
 
-// authClientSlots is the number of per-client rows ae gives: none while
-// client-stats is off, else client-stats-slots or its default, clamped.
-func authClientSlots(ae AuthEngineConf) int {
-	switch n := ae.Tuning.ClientStatsSlots; {
-	case !ae.ClientStats.Enabled:
-		return 0
-	case n <= 0:
+// authClientSlots is the number of per-client rows t gives when they are on:
+// client-stats-slots or its default, clamped.
+func authClientSlots(t AuthTuningConf) int {
+	if t.ClientStatsSlots <= 0 {
 		return DefaultAuthClientStatsSlots
-	default:
-		return min(n, MaxAuthClientStatsSlots)
 	}
+	return min(t.ClientStatsSlots, MaxAuthClientStatsSlots)
 }
 
 // authCounters is one row's counters, or the other clients'.
@@ -285,48 +281,4 @@ func (s *AuthQueryStats) Snapshot(filter []netip.Prefix, reset bool) AuthQuerySt
 		rep.OthersH3Used, rep.OthersH3ByPrivacy = splitH3Counts(&h3)
 	}
 	return rep
-}
-
-// authQueryStatsFor is the store DnsEngine counts into: in tdns-auth always,
-// with as many rows as authengine.client-stats gives; nil elsewhere.
-func authQueryStatsFor(conf *Config) *AuthQueryStats {
-	slots := authClientSlots(conf.AuthEngine)
-	if Globals.App.Type != AppTypeAuth {
-		// tdns-agent runs the same listeners but has no command to read
-		// counters with; counting there would only cost.
-		if slots > 0 {
-			lgDns.Warn("authengine.client-stats is on, but only tdns-auth counts queries; ignored",
-				"app", AppTypeToString[Globals.App.Type])
-		}
-		return nil
-	}
-	return newAuthQueryStats(slots)
-}
-
-// countAuthQueries returns handler, counting each query (opcode QUERY, with a
-// question) by its client and t first. With s nil it returns handler itself.
-func countAuthQueries(s *AuthQueryStats, t clientTransport, handler func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg) {
-	if s == nil {
-		return handler
-	}
-	return func(w dns.ResponseWriter, r *dns.Msg) {
-		if r != nil && r.Opcode == dns.OpcodeQuery && len(r.Question) > 0 {
-			s.record(w.RemoteAddr(), t, t == ctDoH && overHTTP3(w), queryPrivacy(r), time.Now())
-		}
-		handler(w, r)
-	}
-}
-
-// warnAuthClientStatsChanged warns, on a reload, that a changed
-// authengine.client-stats or tuning.client-stats-slots waits for the next
-// restart: the rows are set up with the listeners.
-func warnAuthClientStatsChanged(conf *Config) {
-	running := conf.Internal.authQueryStats.Load()
-	if Globals.App.Type != AppTypeAuth || running == nil {
-		return
-	}
-	if want := authClientSlots(conf.AuthEngine); want != running.rows {
-		lgConfig.Warn("authengine.client-stats changed; it takes effect at the next restart",
-			"configured-rows", want, "running-rows", running.rows)
-	}
 }

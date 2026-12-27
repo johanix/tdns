@@ -1,7 +1,9 @@
 # Query statistics in tdns-auth
 
 **Date:** 2026-12-27
-**Status:** design. Nothing is implemented.
+**Status:** `off` and `basic`, and changing the level and the per-client rows
+at run time, are implemented on branch `claude/auth-stats-basic`. `zones` is
+not: the config and the API refuse it.
 
 ## 1. The requirement
 
@@ -78,7 +80,7 @@ authengine:
   nobody has to log in to the nameserver. Reading it is allowed for a
   `read-only` client; setting it needs `read-write`, as reload does.
 - **Command:** `tdns-cli auth stats level [off|basic|zones]` does the same
-  through the same API.
+  through the same API, and `--client-stats` for the per-client rows.
 - **Not saved:** a level set at run time lasts until a restart, or a reload
   with another configured level. Both go back to the config.
 - **Reading:** `tdns-cli auth stats queries [-z zone] [--reset]`.
@@ -115,9 +117,10 @@ locks and no clock read. The report has the start of the period, but no
 "last seen".
 
 **Where the reply is seen.** The response code and the TC bit are read
-from the reply by a wrapped writer. On Do53 it must sit outside
-`udpTruncate`, which is what sets TC, and inside `TsigSigningHandler`.
-Today's counter sits inside the truncation, so it moves. The wrapper needs
+from the reply by a wrapped writer. On Do53 it sits outside
+`udpTruncate`, which sets TC, so that it sees the reply as it is sent, and
+inside `TsigSigningHandler`. Before, the counter sat inside the truncation.
+The wrapper needs
 `Unwrap()`, which the transfer ACL and `requestWire` use to find the
 connection, and the HTTP/3 check must be made on the writer before it is
 wrapped.
