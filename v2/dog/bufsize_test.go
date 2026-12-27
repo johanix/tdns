@@ -42,7 +42,7 @@ func TestParseEDNSUDPSize(t *testing.T) {
 
 func TestEDNSUDPSizeFromMap(t *testing.T) {
 	size, err := EDNSUDPSizeFromMap(nil)
-	if err != nil || size != DefaultEDNSUDPSize {
+	if err != nil || size != 1232 {
 		t.Fatalf("default: size=%d err=%v", size, err)
 	}
 	size, err = EDNSUDPSizeFromMap(map[string]string{"bufsize": "512"})

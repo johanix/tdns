@@ -15,6 +15,10 @@ Features:
 
 - supports modern DNS transports (DoT, DoH and DoQ) in addition to Do53 (UDP/TCP).
 
+- sends at most 1232 bytes in a UDP answer, whatever size the client
+  advertises: many networks drop the fragments of larger ones. A longer
+  answer is truncated, and the client asks again over TCP.
+
 - answers `_dns.resolver.arpa. SVCB` with the encrypted listeners it runs,
   so that a client that knows only its address finds them (DDR, RFC 9462);
   `resolver.arpa` is never forwarded or iterated. See

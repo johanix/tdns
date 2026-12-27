@@ -120,7 +120,7 @@ $ dog -4 @ns1.example.com www.example.com AAAA
 | `+NORECURSE`, `+NOREC`, `+NORDFLAG` | Clear RD: ask a cache or an authoritative server a non-recursive question. dig spells it both ways — `+recurse` is its own back-formation from "recursion", `+rdflag` names the header bit |
 | `+COMPACT`, `+CO` | Set the CO bit (compact denial of existence) |
 | `+DELEG`, `+DE` | Set the DE (Delegation Extension) EDNS bit |
-| `+BUFSIZE=N`, `+BUFSIZ=N` | EDNS(0) UDP payload size. Default 4096; per RFC 6891 a value below 512 is raised to 512 |
+| `+BUFSIZE=N`, `+BUFSIZ=N` | EDNS(0) UDP payload size. Default 1232, as dig's; per RFC 6891 a value below 512 is raised to 512 |
 | `+PRIVACY`, `+PR[=strict\|opportunistic\|none]` | Add the PRIVACY EDNS(0) option. Bare `+PR` is strict: the resolver must reach the authoritative servers over an encrypted transport or fail with SERVFAIL + EDE. `opportunistic` asks it to prefer one but accepts cleartext |
 | `+MULTI` | Multi-line RR output |
 | `+WIDTH=N` | Right margin for `+MULTI` |

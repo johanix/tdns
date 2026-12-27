@@ -46,3 +46,14 @@ func TestChaseStopsWhenCancelled(t *testing.T) {
 		}
 	}
 }
+
+// The chase asks for answers that arrive unfragmented, as a query does.
+func TestChaseAsksForUnfragmentedAnswers(t *testing.T) {
+	tr := secureTree(t)
+	tr.chase("www.sec.example.", dns.TypeA)
+	for _, m := range tr.asked {
+		if size := m.IsEdns0().UDPSize(); size != 1232 {
+			t.Errorf("%s: UDP size %d, want 1232", m.Question[0].String(), size)
+		}
+	}
+}
