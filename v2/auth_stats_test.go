@@ -555,6 +555,43 @@ func TestAuthStatsZones(t *testing.T) {
 	}
 }
 
+// A reply says what is collected and has the report of it, also when that
+// changes while the reply is made.
+func TestAuthStatsReplyAgreesWithItself(t *testing.T) {
+	conf := &Config{}
+	s := statsAt("off")
+	conf.Internal.authStats.Store(s)
+	done := make(chan struct{})
+	var changes sync.WaitGroup
+	changes.Go(func() {
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			level, clients := authStatsLevels[i%3], i%2 == 0
+			_ = s.Set(&level, &clients)
+		}
+	})
+	defer changes.Wait()
+	defer close(done)
+	h := APIstats(conf)
+	for i := range 2000 {
+		cmd := []string{"queries", "client-transports"}[i%2]
+		rec := httptest.NewRecorder()
+		h(rec, httptest.NewRequest(http.MethodPost, "/stats", strings.NewReader(`{"command":"`+cmd+`"}`)))
+		var resp StatsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.State == nil {
+			t.Fatalf("%s: %v (%s)", cmd, err, rec.Body.String())
+		}
+		if cmd == "queries" && (resp.Queries != nil) != (resp.State.Level != AuthStatsOff) ||
+			cmd == "client-transports" && (resp.ClientTransports != nil) != resp.State.ClientStats {
+			t.Fatalf("%s: a report, or none, that does not fit the state: %s", cmd, rec.Body.String())
+		}
+	}
+}
+
 // What counting costs a query. "off" must stay within a few ns of "none".
 func BenchmarkAuthStats(b *testing.B) {
 	reply := new(dns.Msg)

@@ -376,6 +376,10 @@ func (s *AuthStats) Reload(ae AuthEngineConf) {
 func (s *AuthStats) State() AuthStatsState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.stateLocked()
+}
+
+func (s *AuthStats) stateLocked() AuthStatsState {
 	return AuthStatsState{Level: s.level, ConfigLevel: s.confLevel, ClientStats: s.rows > 0, ConfigClientStats: s.confClients}
 }
 
@@ -422,6 +426,17 @@ func (s *AuthStats) Counters(reset bool) *AuthCountersReport { return s.counters
 func (s *AuthStats) counters(reset, byZone bool, zones []string) *AuthCountersReport {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.countersLocked(reset, byZone, zones)
+}
+
+// StateAndCounters is State and counters as of the same moment.
+func (s *AuthStats) StateAndCounters(reset, byZone bool, zones []string) (AuthStatsState, *AuthCountersReport) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stateLocked(), s.countersLocked(reset, byZone, zones)
+}
+
+func (s *AuthStats) countersLocked(reset, byZone bool, zones []string) *AuthCountersReport {
 	cur := s.cur.Load()
 	if cur == nil || cur.basic == nil {
 		return nil
@@ -462,6 +477,13 @@ func (s *AuthStats) counters(reset, byZone bool, zones []string) *AuthCountersRe
 	}
 	rep.AuthCounters = total.report()
 	return rep
+}
+
+// stateAndClientRows is State and the per-client rows as of the same moment.
+func (s *AuthStats) stateAndClientRows() (AuthStatsState, *AuthQueryStats) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stateLocked(), s.clientRows()
 }
 
 // clientRows is the per-client rows, or nil when they are off.
