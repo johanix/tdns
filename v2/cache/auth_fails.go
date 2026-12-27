@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -30,6 +31,10 @@ const (
 	// from the front on each fail.
 	DefaultAuthFailDetails = 10
 	MaxAuthFailDetails     = 100
+
+	// MaxEvictedFails bounds the one list that the fails of all evicted
+	// servers share.
+	MaxEvictedFails = 100
 
 	maxFailErrorLen = 200
 )
@@ -80,6 +85,12 @@ type FailDetail struct {
 	Last   time.Time // the latest one
 	Error  string    // the latest one's error, cut to maxFailErrorLen
 	Query  FailQuery // the latest one's; not in the key, or each name would be a fail of its own
+}
+
+// EvictedFail is a fail of a server that was evicted (authserver_slots.go).
+type EvictedFail struct {
+	Server string
+	FailDetail
 }
 
 // FailKind sorts an exchange's error into a kind. Some transports' errors
@@ -145,16 +156,28 @@ func failErrorText(err error) string {
 // RecordFail counts a failed attempt, as IncrementFailedCounter does, and
 // keeps what it was among the server's limit latest distinct fails, in the
 // same step, so that the two agree. probe says it was a probe of an endpoint
-// in backoff, and q what was asked. With limit 0 only the count is kept. An evicted instance's
-// fails are counted in the evicted total, without details. Thread-safe.
+// in backoff, and q what was asked. With limit 0 only the count is kept. An
+// evicted instance's fails go to the evicted servers' total and list.
+// Thread-safe.
 func (as *AuthServer) RecordFail(key FailKey, q FailQuery, probe bool, err error, limit int) {
 	if as == nil {
 		return
 	}
+	key.Zone = core.CanonicalizeName(key.Zone)
+	d := FailDetail{FailKey: key, Count: 1, Error: failErrorText(err), Query: q}
+	if probe {
+		d.Probes = 1
+	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
-	if as.foldedInto != nil {
-		as.foldedInto.IncrementFailedCounter(key.Transport)
+	d.Last = time.Now() // under mu, so that a later fail is never replaced by an earlier one
+	if into := as.foldedInto; into != nil {
+		into.mu.Lock()
+		defer into.mu.Unlock()
+		into.countFailedLocked(key.Transport)
+		if limit > 0 {
+			into.addEvictedFailsLocked(as.Name, []FailDetail{d})
+		}
 		return
 	}
 	as.countFailedLocked(key.Transport)
@@ -162,24 +185,44 @@ func (as *AuthServer) RecordFail(key FailKey, q FailQuery, probe bool, err error
 		as.fails = nil
 		return
 	}
-	key.Zone = core.CanonicalizeName(key.Zone)
-	d := FailDetail{FailKey: key}
 	for i := range as.fails {
 		if as.fails[i].FailKey == key {
-			d = as.fails[i]
+			d.Count += as.fails[i].Count
+			d.Probes += as.fails[i].Probes
 			as.fails = append(as.fails[:i], as.fails[i+1:]...)
 			break
 		}
 	}
-	d.Count++
-	if probe {
-		d.Probes++
-	}
-	d.Last = time.Now()
-	d.Error = failErrorText(err)
-	d.Query = q
 	if len(as.fails) >= limit {
 		as.fails = as.fails[:limit-1]
 	}
 	as.fails = append([]FailDetail{d}, as.fails...)
+}
+
+// addEvictedFailsLocked adds the fails of server, evicted, to the evicted
+// servers' list, which as, the holder of their total, keeps. The same fail of
+// the same server is one entry, also when the server came back and was
+// evicted again. The list holds the MaxEvictedFails latest, the latest first.
+// The caller holds mu.
+func (as *AuthServer) addEvictedFailsLocked(server string, fails []FailDetail) {
+	// Each goes first, the latest at the end: the sort is stable, so of fails
+	// at the same time the one added last stays ahead.
+	for _, f := range slices.Backward(fails) {
+		i := slices.IndexFunc(as.evictedFails, func(e EvictedFail) bool { return core.EqualNames(e.Server, server) && e.FailKey == f.FailKey })
+		if i >= 0 {
+			e := as.evictedFails[i]
+			f.Count += e.Count
+			f.Probes += e.Probes
+			if e.Last.After(f.Last) {
+				f.Last, f.Error, f.Query = e.Last, e.Error, e.Query
+			}
+			as.evictedFails = slices.Delete(as.evictedFails, i, i+1)
+		}
+		as.evictedFails = slices.Insert(as.evictedFails, 0, EvictedFail{Server: server, FailDetail: f})
+	}
+	slices.SortStableFunc(as.evictedFails, func(a, b EvictedFail) int { return b.Last.Compare(a.Last) })
+	if len(as.evictedFails) > MaxEvictedFails {
+		// A copy, so that the dropped ones are freed.
+		as.evictedFails = slices.Clone(as.evictedFails[:MaxEvictedFails])
+	}
 }

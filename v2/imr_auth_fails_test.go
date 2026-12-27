@@ -115,9 +115,9 @@ func TestSetAuthFailDetailsOutOfRange(t *testing.T) {
 	}
 }
 
-// An evicted server's fails are counted without details, so the evicted row
-// itemises none of them.
-func TestEvictedFailsAreNotItemised(t *testing.T) {
+// An evicted server's fails stay in the report under its name, when they are
+// asked for, and a selection applies to them.
+func TestEvictedFailsAreReported(t *testing.T) {
 	imr := runningImr(t, ImrEngineConf{})
 	imr.Cache.SetAuthServerSlots(1)
 	imr.Cache.SetAuthServerHold(0)
@@ -126,7 +126,36 @@ func TestEvictedFailsAreNotItemised(t *testing.T) {
 			Kind: cache.FailTimeout}, cache.FailQuery{}, false, errors.New("i/o timeout"), 10)
 	}
 	rep := imr.AuthTransportsSnapshot(nil, "", false, true)
-	if ev := rep.Evicted; ev == nil || ev.FailedTotal == 0 || ev.FailsNotItemised != ev.FailedTotal || ev.Fails != nil {
-		t.Errorf("evicted row %+v, want its fails counted as not itemised", ev)
+	if ev := rep.Evicted; ev == nil || ev.FailedTotal == 0 || uint64(len(rep.EvictedFails)) != ev.FailedTotal || ev.FailsNotItemised != 0 {
+		t.Fatalf("evicted row %+v, fails %+v, want each fail listed", ev, rep.EvictedFails)
+	}
+	first := rep.EvictedFails[len(rep.EvictedFails)-1]
+	if first.Server != "ns1.example.net." || first.Zone != "a.example." || first.Kind != cache.FailTimeout {
+		t.Errorf("fail %+v, want ns1's", first)
+	}
+	for _, tc := range []struct {
+		filter []string
+		zone   string
+		want   int
+	}{
+		{[]string{"ns1.example.net."}, "", 1},
+		{[]string{"example.org."}, "", 0},
+		{nil, "a.example.", len(rep.EvictedFails)},
+		{nil, "b.example.", 0},
+	} {
+		if got := imr.AuthTransportsSnapshot(tc.filter, tc.zone, false, true).EvictedFails; len(got) != tc.want {
+			t.Errorf("filter %v zone %q: %d evicted fails, want %d", tc.filter, tc.zone, len(got), tc.want)
+		}
+	}
+	if got := imr.AuthTransportsSnapshot(nil, "", false, false).EvictedFails; got != nil {
+		t.Errorf("evicted fails %+v in a report that did not ask for them", got)
+	}
+	if got := ImrAuthTransportsSnapshot(imr.Cache, nil, "", false).EvictedFails; got != nil {
+		t.Errorf("evicted fails %+v from the cache-only helper", got)
+	}
+	off := 0
+	imr.SetAuthFailDetails(&off)
+	if got := imr.AuthTransportsSnapshot(nil, "", false, true).EvictedFails; got != nil {
+		t.Errorf("evicted fails %+v with auth-fail-details 0", got)
 	}
 }

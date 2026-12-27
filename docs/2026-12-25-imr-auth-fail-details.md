@@ -87,15 +87,31 @@ would take a few tens of MB.
 
 ## 4. When they go
 
-They are cleared with the counters (`--reset`), and dropped when the server
-is evicted (`auth-server-slots`): the evicted total keeps the counts only.
+They are cleared with the counters (`--reset`).
+
+When a server is evicted (`auth-server-slots`) its fails move to one list
+that all evicted servers share, with the server's name on each. A server that
+never answers is little used, so it is among the first to be evicted. Without
+the list its fails, the ones worth reading, went first: on a small public
+resolver, 151 of 201 fails were gone after 33 hours.
+
+The list holds the 100 latest (`cache.MaxEvictedFails`), however many servers
+are evicted: at well under 1 kB each, less than 100 kB. That resolver had
+about 45 distinct fails in those 33 hours, evicted servers or not, so 100 is
+some three days of them. It is a constant, not a knob. The same fail of the
+same server is one entry, also when the server has come back and been evicted
+again. A fail that a query still holding an evicted server records goes there
+too. What the list has dropped is still counted, as not itemised. With
+`auth-fail-details` 0 nothing is added and nothing shown.
 
 ## 5. API and CLI
 
 `imr-auth-transports` takes `"fails": true`. The report then has
 `fail_details` (N as it stands), and each row `fails` and
 `fails_not_itemised`. Without it the report is as it was. A client tells a
-resolver without this feature by the absence of `fail_details`.
+resolver without this feature by the absence of `fail_details`. The evicted
+servers' fails are in `evicted_fails`, each with its `server`. A selection by
+server name or by zone applies to them.
 
 `stats auth-transports --fails` lists them after the table.
 

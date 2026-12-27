@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	core "github.com/johanix/tdns/v2/core"
 )
@@ -79,8 +80,77 @@ func TestRecordFailOffResetAndEvicted(t *testing.T) {
 	into := NewAuthServer("evicted")
 	as.retire(into)
 	as.RecordFail(failKeyFor("a."), FailQuery{}, false, io.EOF, 10)
-	if ts := into.SnapshotTransportStats(); ts.Failed[core.TransportDo53] != 1 || len(ts.Fails) != 0 {
-		t.Errorf("evicted total %+v, want 1 failed and no details", ts)
+	if ts := into.SnapshotTransportStats(); ts.Failed[core.TransportDo53] != 1 || len(ts.Fails) != 0 ||
+		len(ts.EvictedFails) != 1 || ts.EvictedFails[0].Server != as.Name {
+		t.Errorf("evicted total %+v, want 1 failed, in the evicted servers' list", ts)
+	}
+	as.RecordFail(failKeyFor("b."), FailQuery{}, false, io.EOF, 0)
+	if ts := into.SnapshotTransportStats(); ts.Failed[core.TransportDo53] != 2 || len(ts.EvictedFails) != 1 {
+		t.Errorf("evicted total %+v, want the second counted without details", ts)
+	}
+}
+
+// The evicted servers share one list, which holds the latest fails however
+// many servers are evicted, and one entry for a fail seen before. Of fails at
+// the same time, as a coarse clock gives, the one added last is the latest.
+func TestEvictedFailsAreBounded(t *testing.T) {
+	const servers = 3 * MaxEvictedFails
+	start := time.Now()
+	for name, step := range map[string]time.Duration{"distinct times": time.Second, "one time": 0} {
+		into := NewAuthServer("evicted")
+		evict := func(server string, at time.Time) {
+			as := NewAuthServer(server)
+			as.RecordFail(failKeyFor("a."), FailQuery{}, true, io.EOF, 10)
+			ts := as.retire(into)
+			ts.Fails[0].Last = at
+			into.addTransportStats(server, ts)
+		}
+		for i := range servers {
+			evict(fmt.Sprintf("ns%d.example.", i), start.Add(time.Duration(i)*step))
+		}
+		last := fmt.Sprintf("ns%d.example.", servers-1)
+		evict(strings.ToUpper(last), start.Add(servers*step)) // a name is the same in any case
+		evict("old.example.", start.Add(-time.Second))        // evicted last, but its fail is the oldest
+		ts := into.SnapshotTransportStats()
+		if len(ts.EvictedFails) != MaxEvictedFails || ts.Failed[core.TransportDo53] != servers+2 {
+			t.Fatalf("%s: %d fails listed of %d, want %d of %d", name, len(ts.EvictedFails), ts.Failed[core.TransportDo53], MaxEvictedFails, servers+2)
+		}
+		if f := ts.EvictedFails[0]; !strings.EqualFold(f.Server, last) || f.Count != 2 || f.Probes != 2 {
+			t.Errorf("%s: first %+v, want %s with 2 fails, both probes", name, f, last)
+		}
+		for i, f := range ts.EvictedFails[1:] {
+			if want := fmt.Sprintf("ns%d.example.", servers-2-i); f.Server != want {
+				t.Fatalf("%s: entry %d is %s, want %s", name, i+1, f.Server, want)
+			}
+		}
+		into.TakeTransportStats()
+		if ts := into.SnapshotTransportStats(); len(ts.EvictedFails) != 0 {
+			t.Errorf("%s: %d fails left after a reset", name, len(ts.EvictedFails))
+		}
+	}
+}
+
+// A server's fails keep their order, the latest first, when it is evicted,
+// also those at the same time, and the oldest of them go when the list is full.
+func TestEvictedFailsOfOneServer(t *testing.T) {
+	into, as, at := NewAuthServer("evicted"), NewAuthServer("ns.example."), time.Now()
+	const fails = MaxEvictedFails + 5
+	for i := range fails {
+		as.RecordFail(failKeyFor(fmt.Sprintf("z%d.", i)), FailQuery{}, false, io.EOF, fails)
+	}
+	ts := as.retire(into)
+	for i := range ts.Fails {
+		ts.Fails[i].Last = at
+	}
+	into.addTransportStats(as.Name, ts)
+	got := into.SnapshotTransportStats().EvictedFails
+	if len(got) != MaxEvictedFails {
+		t.Fatalf("%d fails listed, want %d", len(got), MaxEvictedFails)
+	}
+	for i, f := range got {
+		if want := fmt.Sprintf("z%d.", fails-1-i); f.Zone != want {
+			t.Fatalf("entry %d is for %s, want %s", i, f.Zone, want)
+		}
 	}
 }
 

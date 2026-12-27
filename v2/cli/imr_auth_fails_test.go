@@ -34,9 +34,13 @@ func TestFormatAuthFails(t *testing.T) {
 		t.Errorf("want the rest counted, and no line for a server without fails:\n%s", out)
 	}
 
-	// The evicted servers' fails are counted, also when there are no others.
-	evicted := tdns.ImrAuthTransportsReport{FailDetails: &kept, EvictedServers: 3, Evicted: &tdns.ImrAuthTransportsRow{FailedTotal: 7}}
-	if out := formatAuthFails(evicted, "label"); strings.Join(strings.Fields(lineStarting(out, "(3 evicted)")), " ") != "(3 evicted) (not itemised) 7" {
+	// The evicted servers' fails are listed under their names, and the rest
+	// counted, also when there are no others.
+	evicted := tdns.ImrAuthTransportsReport{FailDetails: &kept, EvictedServers: 3, Evicted: &tdns.ImrAuthTransportsRow{FailedTotal: 9, FailsNotItemised: 7},
+		EvictedFails: []tdns.ImrEvictedFail{{Server: "gone.example.", ImrAuthFail: tdns.ImrAuthFail{Zone: "c.example.", Transport: "do53/udp",
+			Addr: "192.0.2.3", Kind: "timeout", Count: 2, Last: time.Now()}}}}
+	if out := formatAuthFails(evicted, "label"); strings.Join(strings.Fields(lineStarting(out, "(3 evicted)")), " ") != "(3 evicted) (not itemised) 7" ||
+		!strings.HasPrefix(strings.Join(strings.Fields(lineStarting(out, "gone.example.")), " "), "gone.example. (evicted) c.example. do53/udp 192.0.2.3 timeout 2 ") {
 		t.Errorf("evicted fails only:\n%s", out)
 	}
 	// A name asked for over the API can hold anything.
