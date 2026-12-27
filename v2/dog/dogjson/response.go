@@ -8,6 +8,7 @@ package dogjson
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -116,7 +117,9 @@ type Endpoint struct {
 func Failed(why string) Response { return Response{Warnings: []string{}, Error: why} }
 
 // New is the response of a run: its results, and what it wrote to out and
-// errOut. The error Run returned is the caller's to add.
+// errOut. The error Run returned is the caller's to add. A Response has room
+// for one answer or chain: those of a run of several queries are in Text only,
+// and a warning says so.
 func New(results []dog.Result, text, errText string) Response {
 	resp := Response{Text: text, Warnings: []string{}}
 	for line := range strings.Lines(errText) {
@@ -125,11 +128,15 @@ func New(results []dog.Result, text, errText string) Response {
 			resp.Warnings = append(resp.Warnings, line)
 		}
 	}
+	one := len(results) == 1
+	if len(results) > 1 {
+		resp.Warnings = append(resp.Warnings, "Several names were asked about: the answers are in the text only.")
+	}
 	for _, r := range results {
-		if r.Msg != nil {
-			resp.Answer = newAnswer(r, text)
+		if r.Msg != nil && one {
+			resp.Answer = newAnswer(r)
 		}
-		if r.Chain != nil {
+		if r.Chain != nil && one {
 			resp.Chain = newChain(r)
 		}
 		if r.Discovery != nil {
@@ -142,7 +149,7 @@ func New(results []dog.Result, text, errText string) Response {
 	return resp
 }
 
-func newAnswer(r dog.Result, text string) *Answer {
+func newAnswer(r dog.Result) *Answer {
 	m := r.Msg
 	a := &Answer{
 		Name: r.Query.Name, Type: typeName(r.Query.Type), Rcode: dns.RcodeToString[m.Rcode],
@@ -160,10 +167,9 @@ func newAnswer(r dog.Result, text string) *Answer {
 			a.Flags = append(a.Flags, f.name)
 		}
 	}
-	// dog knows how to print every EDNS option it can ask for.
-	for line := range strings.Lines(text) {
-		if o, ok := strings.CutPrefix(line, ";; EDNS: option: "); ok {
-			a.Edns = append(a.Edns, strings.TrimSpace(o))
+	if opt := m.IsEdns0(); opt != nil {
+		for _, o := range opt.Option {
+			a.Edns = append(a.Edns, dog.EDNSOptionString(o))
 		}
 	}
 	for _, s := range []struct {
@@ -231,13 +237,19 @@ func keyNote(k *dns.DNSKEY) string {
 }
 
 // zoneOf is the zone name is in, as far as the message tells: the owner of the
-// SOA, or the signer of the records the name owns. "" if it does not.
+// SOA, or the signer of the records the name owns. "" if it does not. With a
+// CNAME at the name, the SOA is of the zone its target is in.
 func zoneOf(name string, m *dns.Msg) string {
+	alias := slices.ContainsFunc(m.Answer, func(rr dns.RR) bool {
+		return rr.Header().Rrtype == dns.TypeCNAME && strings.EqualFold(rr.Header().Name, name)
+	})
 	for _, rr := range append(append([]dns.RR{}, m.Answer...), m.Ns...) {
 		zone := ""
 		switch rr := rr.(type) {
 		case *dns.SOA:
-			zone = rr.Hdr.Name
+			if !alias {
+				zone = rr.Hdr.Name
+			}
 		case *dns.RRSIG:
 			if strings.EqualFold(rr.Hdr.Name, name) && rr.TypeCovered != dns.TypeDS {
 				zone = rr.SignerName
@@ -311,7 +323,7 @@ func answerStep(l dog.ChainLeaf) Step {
 	s := Step{Title: l.Qname + " " + typeName(l.Qtype), Status: l.Status.String(), Lines: []string{},
 		Notes: noNil(l.Notes), Answer: true}
 	switch {
-	case l.Err != nil: // the notes say so
+	case l.Err != nil: // there is no answer, and the notes say why
 	case l.RRset != nil:
 		for _, rr := range l.RRset.RRs {
 			s.Title = l.Qname + " " + typeName(rr.Header().Rrtype)

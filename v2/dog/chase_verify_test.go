@@ -734,7 +734,7 @@ func TestChaseCNAME(t *testing.T) {
 		tr.zones["sec.example."].add("a.sec.example. 300 IN CNAME b.sec.example.", "b.sec.example. 300 IN CNAME a.sec.example.")
 		res := tr.chase("a.sec.example.", dns.TypeA)
 		wantStatus(t, "result", res.Status, ChainStatusIndeterminate)
-		if !hasNote(res.Leaf.Notes, "CNAME loop") {
+		if res.Leaf.Err == nil || !hasNote(res.Leaf.Notes, "CNAME loop") {
 			t.Errorf("final leaf %s, notes %q", res.Leaf.Qname, res.Leaf.Notes)
 		}
 	})

@@ -6,6 +6,7 @@ package dog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -69,7 +70,7 @@ type ChainLeaf struct {
 	Qtype uint16
 	RRset *core.RRset // nil when the name has no records of the type
 	Rcode int         // the rcode of the answer: NOERROR or NXDOMAIN
-	Err   error       // the query failed: there is no answer, and no Rcode
+	Err   error       // the query failed, or was not sent: there is no answer, and no Rcode
 	// Proof holds the NSEC and NSEC3 records, without their RRSIGs, that a
 	// negative answer was judged with.
 	Proof  []dns.RR
@@ -199,7 +200,7 @@ func (c *Chaser) Chase(ctx context.Context, qname string, qtype uint16) (*ChainR
 			end = fmt.Sprintf("CNAME chain longer than %d", imrcore.MaxCNAMEChain)
 		}
 		if end != "" {
-			hops = append(hops, hop{leaf: ChainLeaf{Qname: target, Qtype: qtype, Status: ChainStatusIndeterminate, Notes: []string{end}}})
+			hops = append(hops, hop{leaf: ChainLeaf{Qname: target, Qtype: qtype, Status: ChainStatusIndeterminate, Err: errors.New(end), Notes: []string{end}}})
 			break
 		}
 		name = target

@@ -37,6 +37,37 @@ func TestZoneOf(t *testing.T) {
 	}
 }
 
+// The SOA after a CNAME is of the target's zone, though the name may be below it.
+func TestZoneOfAnAlias(t *testing.T) {
+	m := &dns.Msg{
+		Answer: []dns.RR{mustRR(t, "a.child.example. 60 IN CNAME missing.example.")},
+		Ns:     []dns.RR{mustRR(t, "example. 60 IN SOA ns.example. h.example. 1 2 3 4 5")},
+	}
+	if got := zoneOf("a.child.example.", m); got != "" {
+		t.Errorf("zone %q, want none", got)
+	}
+}
+
+// The EDNS options are the message's own, whatever the text shows: nothing
+// with +short.
+func TestEDNSIsTheMessages(t *testing.T) {
+	m := new(dns.Msg)
+	m.SetEdns0(1232, false)
+	m.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeBlocked, ExtraText: "blocked"}}
+	resp := New([]dog.Result{{Msg: m}}, "", "")
+	if want := []string{"15 (blocked)"}; resp.Answer == nil || !reflect.DeepEqual(resp.Answer.Edns, want) {
+		t.Errorf("answer %+v, want EDNS %q", resp.Answer, want)
+	}
+}
+
+// One answer of several would look like all there is.
+func TestSeveralAnswersAreInTheTextOnly(t *testing.T) {
+	resp := New([]dog.Result{{Msg: new(dns.Msg)}, {Msg: new(dns.Msg)}}, "both", "")
+	if resp.Answer != nil || resp.Text != "both" || len(resp.Warnings) != 1 {
+		t.Errorf("response %+v, want the text and a warning", resp)
+	}
+}
+
 func TestChainSteps(t *testing.T) {
 	root := dog.ChainLink{Zone: ".", Status: dog.ChainStatusSecure}
 	alias := dog.ChainHop{Links: []dog.ChainLink{root, {Zone: "net."}},
