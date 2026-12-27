@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/johanix/tdns/v2/dog"
 	"github.com/miekg/dns"
 	"gopkg.in/yaml.v3"
 )
@@ -730,8 +731,8 @@ func loadDnssecPoliciesYAML(path string) (dnssecPoliciesYAML, error) {
 	// instead; that is the whole job of a validator.
 	var generic any
 	if err := yaml.Unmarshal(data, &generic); err == nil {
-		if stale := SnakeCaseKeysIn(generic, ""); len(stale) > 0 {
-			return root, fmt.Errorf("deprecated config key(s): %s", SnakeCaseKeyAdvice(stale))
+		if stale := dog.SnakeCaseKeysIn(generic, ""); len(stale) > 0 {
+			return root, fmt.Errorf("deprecated config key(s): %s", dog.SnakeCaseKeyAdvice(stale))
 		}
 	}
 	if len(root.Dnssec.Policies) == 0 {

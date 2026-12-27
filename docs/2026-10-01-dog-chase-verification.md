@@ -12,6 +12,10 @@ in PR #887, stacked on #881.
   live checks.
 - **Amended 2026-10-01** (§12): PR 2, items 6 and 7 and two review findings
   on #881: how it differs from r1, its tests and the live checks.
+- **Moved 2026-12-26**: the chaser is now the package `v2/dog`
+  (`v2/dog/chase.go`, `chase_render.go`, `trustanchor_loader.go` and their
+  tests), so that a program can use it without tdns/v2. `signatureByOneOf` is
+  `cache.SignatureByOneOf`. The paths below are the old ones.
 
 Refs #876 (all eight items) and #379 (items 3 and 8 cover it).
 

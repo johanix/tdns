@@ -3,6 +3,7 @@ package tdns
 import (
 	"fmt"
 
+	"github.com/johanix/tdns/v2/dog"
 	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
 	"os"
@@ -88,7 +89,7 @@ func TestConfigYamlKeysAreMappableByViper(t *testing.T) {
 }
 
 // Config keys are spelled with hyphens, never underscores (2026-08-27 rename).
-// Keys that predate the rename are recognised via snakeCaseConfigKeys so an
+// Keys that predate the rename are recognised via dog.SnakeCaseConfigKeys so an
 // old config gets migration advice rather than a silent drop.
 func TestConfigYamlKeysUseHyphensNotUnderscores(t *testing.T) {
 	var problems []string
@@ -108,7 +109,7 @@ func TestConfigYamlKeysUseHyphensNotUnderscores(t *testing.T) {
 // Every renamed key must carry migration advice, or an operator's existing
 // config breaks in silence.
 func TestSnakeCaseKeysHaveMigrationAdvice(t *testing.T) {
-	for _, old := range snakeCaseConfigKeys {
+	for _, old := range dog.SnakeCaseConfigKeys {
 		dep, unknown := classifyUnusedConfigKeys([]string{"someblock." + old})
 		if len(dep) != 1 || len(unknown) != 0 {
 			t.Errorf("%q: got %d deprecated / %d unknown, want migration advice", old, len(dep), len(unknown))

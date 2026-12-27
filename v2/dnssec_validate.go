@@ -274,44 +274,6 @@ func (zd *ZoneData) dnskeysSignedByKsk(rrset *core.RRset, ksks []*dns.DNSKEY, ve
 // that one of them signed it. Shared by ValidateChildDnskeys and the
 // delegation coherence check (signedByPublishedDS).
 func signedByOneOf(rrset *core.RRset, keys []*dns.DNSKEY, now time.Time) (*dns.DNSKEY, error) {
-	_, key, err := signatureByOneOf(rrset, keys, now)
+	_, key, err := cache.SignatureByOneOf(rrset, keys, now)
 	return key, err
-}
-
-// signatureByOneOf is signedByOneOf, returning the signature that verified
-// as well as the key that made it. The chain walk (chase.go) reads the
-// signature: its key tag for the output, its Labels field for a wildcard.
-func signatureByOneOf(rrset *core.RRset, keys []*dns.DNSKEY, now time.Time) (*dns.RRSIG, *dns.DNSKEY, error) {
-	var why []string
-	for _, rr := range rrset.RRSIGs {
-		rrsig, ok := rr.(*dns.RRSIG)
-		if !ok {
-			continue
-		}
-		for _, key := range keys {
-			// Verify checks these too; checked here so that only a key the
-			// signature names is tried.
-			if rrsig.KeyTag != key.KeyTag() || rrsig.Algorithm != key.Algorithm ||
-				!core.EqualNames(rrsig.SignerName, key.Header().Name) {
-				continue
-			}
-			if err := rrsig.Verify(key, rrset.RRs); err != nil {
-				why = append(why, fmt.Sprintf("the RRSIG by key %d does not verify: %v", key.KeyTag(), err))
-				continue
-			}
-			if !cache.WithinValidityPeriod(rrsig.Inception, rrsig.Expiration, now) {
-				why = append(why, fmt.Sprintf("the RRSIG by key %d is outside its validity period", key.KeyTag()))
-				continue
-			}
-			return rrsig, key, nil
-		}
-	}
-	if len(why) == 0 {
-		tags := make([]string, 0, len(keys))
-		for _, key := range keys {
-			tags = append(tags, fmt.Sprint(key.KeyTag()))
-		}
-		return nil, nil, fmt.Errorf("no RRSIG by key %s", strings.Join(tags, " or "))
-	}
-	return nil, nil, errors.New(strings.Join(why, "; "))
 }
