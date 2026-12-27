@@ -12,7 +12,10 @@ import (
 	"github.com/miekg/dns"
 )
 
-const DefaultEDNSUDPSize = 4096
+// DefaultEDNSUDPSize is what dig asks for too: the most that a UDP packet
+// carries unfragmented over any IPv6 link. Many networks drop fragments. A
+// larger answer is truncated, and dog asks again over TCP.
+const DefaultEDNSUDPSize = 1232
 
 // ParseBufsizeFlag recognizes dig-style +bufsize=N and the +bufsiz=N
 // abbreviation. ucarg must already be uppercased.

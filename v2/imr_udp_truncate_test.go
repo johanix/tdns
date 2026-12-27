@@ -139,6 +139,7 @@ func TestImrDo53TruncatesOversizedUDPAnswers(t *testing.T) {
 		bufsize uint16
 		limit   int
 	}{
+		{"edns 4096: a client that cannot receive fragments still gets an answer", 4096, 1232},
 		{"edns 1232", 1232, 1232},
 		{"edns 512", 512, 512},
 		{"no edns", 0, dns.MinMsgSize},

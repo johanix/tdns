@@ -1014,7 +1014,7 @@ func (c *Chaser) query(ctx context.Context, name string, qtype uint16) (*dns.Msg
 	}
 	m := new(dns.Msg)
 	m.SetQuestion(name, qtype)
-	m.SetEdns0(4096, true)
+	m.SetEdns0(DefaultEDNSUDPSize, true)
 	m.CheckingDisabled = true
 	resp, _, err := core.ExchangeCtx(ctx, c.Client, m, c.Server, false)
 	if err != nil {

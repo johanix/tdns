@@ -61,7 +61,7 @@ DNSSEC and EDNS flags:
   +noadflag, +noad        clear it (the default)
   +compact, +co           set the CO bit (RFC 9824 compact denial of existence)
   +deleg, +de             set the DE (Delegation Extension) bit
-  +bufsize=N, +bufsiz=N   EDNS(0) UDP payload size (default 4096, floor 512)
+  +bufsize=N, +bufsiz=N   EDNS(0) UDP payload size (default 1232, floor 512)
   +oots, +oots=opt_in     EDNS(0) transport-signaling option. Presence-only in
                           the -03 draft: there is no opt-out value, and
                           +oots=opt_out is rejected
