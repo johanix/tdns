@@ -1,0 +1,185 @@
+# Query statistics in tdns-auth
+
+**Date:** 2026-12-27
+**Status:** design. Nothing is implemented.
+
+## 1. The requirement
+
+An auth server's job is to answer queries, not to count them. So:
+
+- collecting statistics can be turned off, and changed on a running
+  server;
+- turned off, it costs very close to nothing;
+- turned on, it never makes a reply wait. If the two conflict, a count is
+  lost, not a reply.
+
+## 2. What there is today
+
+tdns-auth has counted queries per transport since #1234 (#1228). The
+totals are always on. Only the per-client rows have a switch,
+`authengine.client-stats.enabled`, and it is read at startup.
+
+Every query updates the same few shared words: about four atomic writes,
+and one clock read. Cores that answer queries at the same time compete for
+them.
+
+## 3. Levels
+
+| Level | Collects |
+|---|---|
+| `off` | nothing |
+| `basic` | one set of counters for the whole server |
+| `zones` | `basic`, and the same set for each configured zone |
+
+The set of counters is 16 numbers:
+
+- **queries by transport (6):** Do53/UDP, Do53/TCP, DoT, DoQ, DoH/2 and
+  DoH/3. DoH/2 is every DoH query that did not come over HTTP/3, so it
+  includes HTTP/1.1, as in today's reports;
+- **replies by response code (8):** NOERROR, FORMERR, SERVFAIL, NXDOMAIN,
+  NOTIMP, REFUSED, BADVERS and other. NODATA is a NOERROR;
+- **no reply (1):** queries that were not answered, so that the response
+  codes and this add up to the queries (decided 2026-12-27);
+- **TC (1):** replies sent with the TC bit set.
+
+They are separate counts, not combinations: the report says how many
+queries came over DoT and how many were answered NXDOMAIN, not how many
+NXDOMAINs went over DoT.
+
+A query is what it is today: opcode QUERY with a question. NOTIFY and
+UPDATE are not counted. A zone transfer is one query, with the response
+code of its first message. A request whose TSIG fails is not counted on
+Do53 and DoT, as today.
+
+**`zones`.** A query is counted for the zone that answers it. A query
+that no configured zone answers, most of them REFUSED, is counted in one
+shared "no zone" row, so the rows add up to the server's own counters.
+Names that are asked for are never stored, so queries for junk names
+cannot use up memory.
+
+**Not collected:** query types. They say what clients ask for rather than
+how the server is doing, and would about double the set. They can be added
+later without changing anything here.
+
+## 4. Turning it on and off
+
+```yaml
+authengine:
+   stats:
+      level: off     # off | basic | zones
+```
+
+- **Default:** `off` (decided 2026-12-27).
+- **Reload:** applies the configured level.
+- **API:** the level is shown and set through `/stats`. This is the main way
+  to change it: the most likely one to do so is tdns-console, so that
+  nobody has to log in to the nameserver. Reading it is allowed for a
+  `read-only` client; setting it needs `read-write`, as reload does.
+- **Command:** `tdns-cli auth stats level [off|basic|zones]` does the same
+  through the same API.
+- **Not saved:** a level set at run time lasts until the next reload or
+  restart, which goes back to the config (decided 2026-12-27).
+- **Reading:** `tdns-cli auth stats queries [-z zone] [--reset]`.
+
+Every report says which level is running, which one the config has, and
+when the period started. A program can then show "not counted" instead of
+0 when the level is `off`, and that a level is only temporary. The reply to
+setting a level says the same, so the caller sees what it got.
+
+The per-client switch is shown and set the same way, by the same roles.
+
+Going to `off` frees the counters. Going from `basic` to `zones` starts a
+new period, so that the zones and the total cover the same time.
+
+**Per-client rows** stay a separate switch, off by default, but can also be
+changed on a running server. They keep the split by PRIVACY level, which
+needs a look through the EDNS options of every query and so has no place
+in `basic`.
+
+## 5. How it works
+
+**Off.** One atomic pointer holds everything that is being collected,
+per-client rows included. It is nil when nothing is. Each query loads it
+once and, when it is nil, calls the handler as if there were no counters:
+no clock read, no allocation, no wrapped writer, no write to shared
+memory. The pointer is only written when the level changes, so every core
+can keep its own cached copy.
+
+**On.** Each set of counters is kept in 16 copies. A query picks one at
+random and adds to it; reading adds the copies up. A copy is 16 numbers of
+8 bytes, 128 bytes, so no two copies share a cache line. There are no
+locks and no clock read. The report has the start of the period, but no
+"last seen".
+
+**Where the reply is seen.** The response code and the TC bit are read
+from the reply by a wrapped writer. On Do53 it must sit outside
+`udpTruncate`, which is what sets TC, and inside `TsigSigningHandler`.
+Today's counter sits inside the truncation, so it moves. The wrapper needs
+`Unwrap()`, which the transfer ACL and `requestWire` use to find the
+connection, and the HTTP/3 check must be made on the writer before it is
+wrapped.
+
+**Finding the zone.** `DefaultQueryHandler` already looks up the zone. With
+`zones` on it tells the wrapper which one it found. A DS query at a zone's
+apex counts for the parent when the parent answers it. No second lookup.
+
+**Changing level or resetting** swaps the pointer. A query in progress may
+then add to the old counters, and that count is lost. Today a reset waits
+for such queries. That needs two more shared writes for every query, which
+is not worth it.
+
+**Memory.** About 2 kB for `basic`. `zones` adds 2 kB per zone: 20 MB for
+10,000 zones.
+
+## 6. Measurements
+
+A microbenchmark on an Apple M4 with a handler that does nothing, so these
+are the costs of the counting alone. "8 cores" is the time between
+finished queries with 8 cores working, so one query uses up to 8 times
+that much CPU time.
+
+| | 1 core | 8 cores | allocations |
+|---|---|---|---|
+| no counters | 1.9 ns | 0.33 ns | 0 |
+| today's counters | 35 ns | 126 ns | 0 |
+| prototype, `off` | 2.8 ns | 0.54 ns | 0 |
+| prototype, `basic` | 20 ns | 20 ns | 1 (32 bytes) |
+
+- `off` adds about 1 ns per query.
+- Today's counters get slower with more cores: at worst about 1 µs of CPU
+  per query when 8 cores do nothing else. A real server spends far more
+  time between counts, so its cost is somewhere between 35 ns and that.
+- For scale: 280k queries/s on 7 cores, from
+  `2026-08-29-do53-udp-performance.md`, is about 25 µs of CPU per query.
+- The prototype's allocation can be avoided on Do53, where the truncating
+  writer is already allocated and has room for the two values.
+
+This was a prototype of `off` and `basic` only. `zones` has not been
+measured, nor has anything on a real server.
+
+## 7. What must hold before it is merged
+
+1. A benchmark in the tree: `off` allocates nothing and adds at most a few
+   nanoseconds.
+2. `dnsperf` against a real tdns-auth on Linux, as in the performance
+   document, with interleaved runs of: no counting code, today's code,
+   `off`, `basic` and `zones`. `off` cannot be told apart from no counting
+   code. Those runs drift by about 2%, so the benchmark covers anything
+   smaller. #1428 must be fixed first: it makes a query cost more the
+   more zones there are, and would hide the differences.
+3. Tests that the level can be changed and the counters reset while
+   queries are being answered, under the race detector, and that the rows
+   of `zones` add up to the total.
+
+## 8. What changes for others
+
+- `stats client-transports` has no totals unless the per-client rows are
+  on. tdns-ops shows those totals and needs to read the new report.
+- With the default `off`, a server that is upgraded stops counting until
+  its config says otherwise.
+- The dashboard planned for tdns-stats takes its query load from the totals
+  that are always counted today. With `off` there are none, so its `summary`
+  report needs the level, and a graph should have a gap rather than zeros.
+- tdns-console gets two more actions: the level and the per-client rows.
+  Its reload button also puts them back to what the config says. It should
+  say so when a server runs at another level than its config.
