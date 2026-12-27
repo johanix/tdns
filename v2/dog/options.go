@@ -23,6 +23,9 @@ func ProcessOptions(options map[string]string, ucarg, arg string) (map[string]st
 	if options == nil {
 		options = make(map[string]string)
 	}
+	if _, ok := givenOption(ucarg); !ok {
+		return nil, fmt.Errorf("Error: Unknown option: %s", ucarg)
+	}
 
 	// XoT/TLS verification options (case-sensitive values -> parse from arg).
 	if strings.HasPrefix(ucarg, "+PIN=") {

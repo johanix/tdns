@@ -39,7 +39,7 @@ func WithHTTP3() core.DNSClientOption {
 		// The family is read when the connection is made, so that
 		// core.WithAddrFamily may come before or after this option.
 		tr.Dial = func(ctx context.Context, addr string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
-			raddr, err := core.ResolveUDPAddr(ctx, c.AddrFamily, addr)
+			raddr, err := core.ResolveQUIC(ctx, c.AddrFamily, addr)
 			if err != nil {
 				return nil, err
 			}

@@ -455,7 +455,7 @@ func (d *run) query(ctx context.Context, server, qname string, qtype uint16) (*d
 			d.cfg.Pace()
 		}
 	}
-	c := &dns.Client{Net: "udp", Timeout: d.cfg.timeout()}
+	c := &dns.Client{Net: "udp", Timeout: d.cfg.timeout(), Dialer: core.Dialer(d.cfg.timeout())}
 	pace()
 	r, _, err := c.ExchangeContext(ctx, m, server)
 	// A response, even one that did not unpack: the client returns the

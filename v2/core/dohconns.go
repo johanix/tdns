@@ -59,8 +59,7 @@ func (s *connSet) close() {
 
 // dialDoH is the dial of DoH over TCP.
 func (c *DNSClient) dialDoH(ctx context.Context, network, addr string) (net.Conn, error) {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, c.AddrFamily.Network(network), addr)
+	conn, err := Dialer(0).DialContext(ctx, c.AddrFamily.Network(network), addr)
 	if err != nil {
 		return nil, err
 	}

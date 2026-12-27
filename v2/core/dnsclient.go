@@ -151,6 +151,15 @@ func ExchangeCtx(ctx context.Context, c DNSClienter, msg *dns.Msg, server string
 // the plain Exchange) skips the watcher goroutine entirely, so the
 // non-cancellable path costs exactly what it did before.
 func exchangeCancellable(ctx context.Context, client *dns.Client, msg *dns.Msg, addr string) (*dns.Msg, time.Duration, string, error) {
+	if HasDialCheck(ctx) {
+		if client.Dialer != nil {
+			return nil, 0, "", errors.New("a client with its own Dialer cannot be used with a DialCheck, which it would bypass")
+		}
+		// A copy: the client may be in use by others.
+		checked := *client
+		checked.Dialer = Dialer(client.Timeout)
+		client = &checked
+	}
 	conn, err := client.DialContext(ctx, addr)
 	if err != nil {
 		return nil, 0, "", err
@@ -685,12 +694,13 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 // call once the error is nil.
 //
 // It does what quic.DialAddr does, in steps, because DialAddr cannot be told
-// which family to use and resolves a name without ctx. One of the steps is the
-// TLS server name, which DialAddr infers from the host:port it is given and
-// Transport.Dial, handed only an address, infers as the resolved IP; so it is
-// set here, or a query to a name would send no SNI.
+// which family to use, resolves a name without ctx, and does not say which
+// address it is about to contact (DialCheck). One of the steps is the TLS server
+// name, which DialAddr infers from the host:port it is given and Transport.Dial,
+// handed only an address, infers as the resolved IP; so it is set here, or a
+// query to a name would send no SNI.
 func (c *DNSClient) dialQUIC(ctx context.Context, server string) (*quic.Conn, func(), error) {
-	raddr, err := ResolveUDPAddr(ctx, c.AddrFamily, server)
+	raddr, err := ResolveQUIC(ctx, c.AddrFamily, server)
 	if err != nil {
 		return nil, nil, err
 	}

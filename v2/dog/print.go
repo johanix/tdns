@@ -351,15 +351,15 @@ func ZoneTransferPrint(ctx context.Context, w io.Writer, zname, upstream string,
 		msg.SetTsig(dns.Fqdn(tsigName), tsigAlgo, 300, time.Now().Unix())
 		transfer.TsigSecret = map[string]string{dns.Fqdn(tsigName): tsigSecret}
 	}
-	// Transfer.In would dial for itself, but it takes no context and no family
-	// (-4/-6, options[core.OptionAddrFamily]), so the connection is made here
-	// and handed over.
+	// Transfer.In would dial for itself, but it takes no context, no family
+	// (-4/-6, options[core.OptionAddrFamily]) and no core.DialCheck, so the
+	// connection is made here and handed over.
 	fam, err := core.ParseAddrFamily(options[core.OptionAddrFamily])
 	if err != nil {
 		fmt.Fprintf(w, "Error: %v\n", err)
 		return err
 	}
-	client := dns.Client{Net: fam.Network("tcp"), Timeout: xfrDialTimeout, TLSConfig: tlsConfig}
+	client := dns.Client{Net: fam.Network("tcp"), Dialer: core.Dialer(xfrDialTimeout), TLSConfig: tlsConfig}
 	if tlsConfig != nil {
 		client.Net += "-tls"
 	}
@@ -614,6 +614,43 @@ func paddingOptionString(p *dns.EDNS0_PADDING) string {
 	return s
 }
 
+// EDNSOptionString is an EDNS(0) option of a response, as dog prints it.
+func EDNSOptionString(option dns.EDNS0) string {
+	switch o := option.(type) {
+	case *dns.EDNS0_LOCAL:
+		// The PRIVACY option's payload is a single octet whose
+		// meaning depends on direction. What lands here is a
+		// response, so print the status vocabulary (what the
+		// resolver did), not the level vocabulary (what a client
+		// asked for). The generic dns.EDNS0_LOCAL.String() would
+		// print it as an opaque hex byte.
+		if o.Code == edns0.EDNS0_PRIVACY_OPTION_CODE {
+			if len(o.Data) != 1 {
+				return fmt.Sprintf("PRIVACY: malformed (%d octets, want 1)", len(o.Data))
+			}
+			status := edns0.PrivacyStatus(o.Data[0])
+			return fmt.Sprintf("PRIVACY: %d (%s)", uint8(status), status)
+		}
+	case *dns.EDNS0_EDE:
+		// Format EDE options specially to avoid duplicate text from miekg/dns library
+		text := o.ExtraText
+		if text == "" {
+			// Try to get text from our mapping or miekg/dns mapping
+			if s, ok := edns0.EDECodeToString[o.InfoCode]; ok {
+				text = s
+			} else if s, ok := dns.ExtendedErrorCodeToString[o.InfoCode]; ok {
+				text = s
+			} else {
+				text = fmt.Sprintf("Unknown EDE code: %d", o.InfoCode)
+			}
+		}
+		return fmt.Sprintf("%d (%s)", o.InfoCode, text)
+	case *dns.EDNS0_PADDING:
+		return paddingOptionString(o)
+	}
+	return option.String()
+}
+
 func MsgPrint(w io.Writer, m *dns.Msg, server string, elapsed time.Duration, short bool, options map[string]string) {
 	if short {
 		// dig-compatible +short: print only the RDATA of each Answer RR,
@@ -683,40 +720,7 @@ func MsgPrint(w io.Writer, m *dns.Msg, server string, elapsed time.Duration, sho
 			}
 			fmt.Fprintf(w, ";; EDNS: version: %d, flags:%s; udp: %d\n", rr.Version(), flagsStr, rr.UDPSize())
 			for _, option := range rr.Option {
-				// The PRIVACY option's payload is a single octet whose
-				// meaning depends on direction. What lands here is a
-				// response, so print the status vocabulary (what the
-				// resolver did), not the level vocabulary (what a client
-				// asked for). The generic dns.EDNS0_LOCAL.String() would
-				// print it as an opaque hex byte.
-				if localOpt, ok := option.(*dns.EDNS0_LOCAL); ok && localOpt.Code == edns0.EDNS0_PRIVACY_OPTION_CODE {
-					if len(localOpt.Data) == 1 {
-						status := edns0.PrivacyStatus(localOpt.Data[0])
-						fmt.Fprintf(w, ";; EDNS: option: PRIVACY: %d (%s)\n", uint8(status), status)
-					} else {
-						fmt.Fprintf(w, ";; EDNS: option: PRIVACY: malformed (%d octets, want 1)\n", len(localOpt.Data))
-					}
-					continue
-				}
-				// Format EDE options specially to avoid duplicate text from miekg/dns library
-				if ede, ok := option.(*dns.EDNS0_EDE); ok {
-					edeText := ede.ExtraText
-					if edeText == "" {
-						// Try to get text from our mapping or miekg/dns mapping
-						if s, ok := edns0.EDECodeToString[ede.InfoCode]; ok {
-							edeText = s
-						} else if s, ok := dns.ExtendedErrorCodeToString[ede.InfoCode]; ok {
-							edeText = s
-						} else {
-							edeText = fmt.Sprintf("Unknown EDE code: %d", ede.InfoCode)
-						}
-					}
-					fmt.Fprintf(w, ";; EDNS: option: %d (%s)\n", ede.InfoCode, edeText)
-				} else if pad, ok := option.(*dns.EDNS0_PADDING); ok {
-					fmt.Fprintf(w, ";; EDNS: option: %s\n", paddingOptionString(pad))
-				} else {
-					fmt.Fprintf(w, ";; EDNS: option: %s\n", option.String())
-				}
+				fmt.Fprintf(w, ";; EDNS: option: %s\n", EDNSOptionString(option))
 			}
 		}
 	}
