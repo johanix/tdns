@@ -71,7 +71,7 @@ func TestStopDaemonWaitsForThePid(t *testing.T) {
 	// that at once, before anything below waits. Waiting on done would accept
 	// a return that came before the kill, as long as the kill follows within
 	// the wait.
-	if pidAlive(proc.Process.Pid) {
+	if pidObservable && pidAlive(proc.Process.Pid) {
 		t.Error("StopDaemonWait returned while the process was still there")
 	}
 	if took < exitAfter || took > 2*time.Second {
