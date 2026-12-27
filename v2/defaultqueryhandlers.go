@@ -181,7 +181,7 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 		return nil
 	}
 
-	lgHandler.Debug("qname is not a known zone", "qname", qname, "knownZones", Zones.Keys())
+	lgHandler.Debug("qname is not a known zone", "qname", qname)
 
 	// Let's see if we can find the zone. A hosted root answers for whatever no
 	// more specific zone covers.
