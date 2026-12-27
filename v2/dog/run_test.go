@@ -107,6 +107,13 @@ func TestRunAsksTheResolverGiven(t *testing.T) {
 	if _, err := rq.Run(context.Background(), io.Discard, io.Discard); err == nil {
 		t.Error("-6 with an IPv4 resolver: no error")
 	}
+	rq.IPv6Only = false
+	for _, bad := range []string{"[::1]", "127.0.0.1:" + port, "localhost"} {
+		rq.Resolver = bad
+		if _, err := rq.Run(context.Background(), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "not an IP address") {
+			t.Errorf("resolver %s: error %v, want it refused", bad, err)
+		}
+	}
 }
 
 // +discover without a name sends no query, and its result is what it found.
