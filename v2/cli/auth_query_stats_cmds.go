@@ -61,7 +61,9 @@ Queries only: NOTIFY and UPDATE are not counted. A zone transfer is one query.
 -z for the zones named. Both need the level zones. A query counts for the zone
 its name is in, whatever the answer, and a query for a zone's DS for the parent
 zone when this server has it. "(no zone)" is the queries for names in none of
-the server's zones, most of them REFUSED.
+the server's zones, most of them REFUSED, and those answered without looking
+for a zone: for authoritative.arpa, and all that debug-do53-queries-refused
+refuses.
 
 Nothing is counted when the level is off: see "stats level".`,
 		Args: cobra.NoArgs,
@@ -149,6 +151,14 @@ func formatAuthStatsState(st tdns.AuthStatsState) string {
 	return line("level", st.Level, st.ConfigLevel) + line("client-stats", onOff(st.ClientStats), onOff(st.ConfigClientStats))
 }
 
+// authCountersResetNote says that the counters were reset, if they were.
+func authCountersResetNote(rep *tdns.AuthCountersReport) string {
+	if !rep.Reset {
+		return ""
+	}
+	return "\nThe counters were reset after this snapshot.\n"
+}
+
 // formatAuthCounters renders the queries report.
 func formatAuthCounters(resp tdns.StatsResponse) string {
 	rep := resp.Queries
@@ -177,10 +187,7 @@ func formatAuthCounters(resp tdns.StatsResponse) string {
 	fmt.Fprintln(tw, "\t\t")
 	row("TC", rep.Truncated)
 	tw.Flush()
-	if rep.Reset {
-		b.WriteString("\nThe counters were reset after this snapshot.\n")
-	}
-	return b.String()
+	return b.String() + authCountersResetNote(rep)
 }
 
 // formatAuthZoneCounters renders the zones of the queries report: a line per
@@ -193,10 +200,10 @@ func formatAuthZoneCounters(resp tdns.StatsResponse, filtered bool) string {
 		return formatAuthCounters(resp)
 	}
 	if rep.NoZone == nil {
-		return "Queries are not counted per zone: \"stats level zones\" turns it on.\n"
+		return "Queries are not counted per zone: \"stats level zones\" turns it on.\n" + authCountersResetNote(rep)
 	}
 	if filtered && len(rep.Zones) == 0 {
-		return "None of the zones asked for is on this server\n"
+		return "None of the zones asked for is on this server\n" + authCountersResetNote(rep)
 	}
 	rows := slices.Clone(rep.Zones)
 	slices.SortStableFunc(rows, func(a, b tdns.AuthZoneCounters) int { return cmp.Compare(b.Queries, a.Queries) })
@@ -232,8 +239,5 @@ func formatAuthZoneCounters(resp tdns.StatsResponse, filtered bool) string {
 		}
 		return append(n, c.NoReply, c.Truncated)
 	})
-	if rep.Reset {
-		b.WriteString("\nThe counters were reset after this snapshot.\n")
-	}
-	return b.String()
+	return b.String() + authCountersResetNote(rep)
 }

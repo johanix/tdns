@@ -56,7 +56,10 @@ Do53 and DoT, as today.
 **`zones`.** A query is counted for the zone its name is in, also when that
 zone's answer is an error. A query for a name in none of the server's
 zones, most of them REFUSED, is counted in one shared "no zone" row, so the
-rows add up to the server's own counters.
+rows add up to the server's own counters. So is a query that the server
+answers without looking for a zone: one for `authoritative.arpa`, and those
+that `debug-do53-queries-refused` refuses. Looking for the zone only to
+count it would be work the reply does not need.
 Names that are asked for are never stored, so queries for junk names
 cannot use up memory.
 

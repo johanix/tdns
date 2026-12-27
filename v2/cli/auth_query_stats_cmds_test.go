@@ -70,12 +70,13 @@ NOERROR FORMERR SERVFAIL NXDOMAIN NOTIMP REFUSED BADVERS other no reply TC ZONE
 	if out := formatAuthZoneCounters(resp, true); strings.Contains(out, "TOTAL") || strings.Contains(out, "(no zone)") {
 		t.Errorf("zones asked for by name, and other rows too:\n%s", out)
 	}
-	resp.Queries.Zones = nil
-	if out := formatAuthZoneCounters(resp, true); !strings.Contains(out, "None of the zones") {
+	// A reset clears the counters also when there is nothing to show.
+	resp.Queries.Zones, resp.Queries.Reset = nil, true
+	if out := formatAuthZoneCounters(resp, true); !strings.Contains(out, "None of the zones") || !strings.Contains(out, "were reset") {
 		t.Errorf("no such zone: %q", out)
 	}
 	resp.Queries.NoZone = nil
-	if out := formatAuthZoneCounters(resp, false); !strings.Contains(out, "not counted per zone") {
+	if out := formatAuthZoneCounters(resp, false); !strings.Contains(out, "not counted per zone") || !strings.Contains(out, "were reset") {
 		t.Errorf("level basic: %q", out)
 	}
 }
