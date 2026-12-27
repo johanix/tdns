@@ -1472,7 +1472,7 @@ capped.example.	3600	IN	A	10.6.6.6
 //
 // The base here carries a deliberately wrong ZONEMD, so any zone built by
 // applying a delta to it still carries it and cannot verify. The primary's
-// AXFR body has no ZONEMD at all, which is not a failure (ZonemdAbsent), so the
+// AXFR body has no ZONEMD at all, which is not a failure (zonemd.Absent), so the
 // fallback converges.
 func TestZonemdMissAfterApplyFallsBackToAxfr(t *testing.T) {
 	authApp(t)

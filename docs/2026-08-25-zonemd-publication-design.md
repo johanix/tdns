@@ -4,6 +4,10 @@ tdns computes RFC 8976 digests and never publishes one. This documents what
 both halves of the code do today, what "complete" has to mean given the way
 tdns publishes zones, and the design that gets there.
 
+**Moved 2026-12-26**: the digest and the verifier are now the package
+`v2/zonemd` (`zonemd.Digest`, `zonemd.Verify`), and the canonical order of
+names is `v2/core/name_order.go`. The paths and names below are the old ones.
+
 ## 1. What exists
 
 ### 1.1 tdns: a correct digest, used as a private detector

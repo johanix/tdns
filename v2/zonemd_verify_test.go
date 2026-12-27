@@ -3,7 +3,6 @@ package tdns
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"os"
@@ -11,204 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/miekg/dns"
 )
-
-// vzBase is a small unsigned zone. Its digest is computed rather than
-// hard-coded, because these tests are about the VERDICT logic; the digest
-// values themselves are pinned against dnspython in zonemd_test.go.
-const vzBase = `vz.example.	3600	IN	SOA	ns.vz.example. hostmaster.vz.example. 42 7200 1800 604800 7200
-vz.example.	3600	IN	NS	ns.vz.example.
-ns.vz.example.	3600	IN	A	192.0.2.1
-alpha.vz.example.	3600	IN	A	10.0.0.1
-`
-
-// vzZone builds the RR list for a zone plus a ZONEMD line, and returns both
-// the records and the correct digest for the given parameters.
-func vzZone(t *testing.T, zonemdLine string) []dns.RR {
-	t.Helper()
-	return parseZoneRRs(t, "vz.example.", vzBase+zonemdLine)
-}
-
-func vzCorrectDigest(t *testing.T, alg uint8) string {
-	t.Helper()
-	d, err := ZoneDigestHex("vz.example.", parseZoneRRs(t, "vz.example.", vzBase),
-		ZonemdSchemeSimple, alg)
-	if err != nil {
-		t.Fatalf("computing the reference digest: %v", err)
-	}
-	return d
-}
-
-func vzVerify(t *testing.T, rrs []dns.RR, opts VerifyZonemdOpts) *ZonemdReport {
-	t.Helper()
-	r, err := VerifyZonemd("vz.example.", rrs, opts)
-	if err != nil {
-		t.Fatalf("VerifyZonemd: %v", err)
-	}
-	return r
-}
-
-// A zone with no ZONEMD has not failed anything. Most zones do not publish one,
-// and a verifier that calls that a failure is a verifier nobody can enable.
-func TestVerifyZonemdAbsent(t *testing.T) {
-	r := vzVerify(t, vzZone(t, ""), VerifyZonemdOpts{})
-	if r.Verdict != "absent" {
-		t.Errorf("a zone with no ZONEMD reported %q", r.Verdict)
-	}
-	if r.SoaSerial != 42 {
-		t.Errorf("SOA serial reported as %d", r.SoaSerial)
-	}
-}
-
-func TestVerifyZonemdValid(t *testing.T) {
-	line := fmt.Sprintf("vz.example.\t3600\tIN\tZONEMD\t42 1 1 %s\n",
-		vzCorrectDigest(t, ZonemdAlgSHA384))
-	r := vzVerify(t, vzZone(t, line), VerifyZonemdOpts{})
-	if r.Verdict != "valid" {
-		t.Fatalf("a correct ZONEMD reported %q: %s", r.Verdict, r.Summary())
-	}
-	if len(r.Checks) != 1 || !r.Checks[0].OK() {
-		t.Errorf("the check did not pass: %+v", r.Checks)
-	}
-}
-
-// Both algorithms, both correct.
-func TestVerifyZonemdValidWithTwoAlgorithms(t *testing.T) {
-	line := fmt.Sprintf("vz.example.\t3600\tIN\tZONEMD\t42 1 1 %s\n"+
-		"vz.example.\t3600\tIN\tZONEMD\t42 1 2 %s\n",
-		vzCorrectDigest(t, ZonemdAlgSHA384), vzCorrectDigest(t, ZonemdAlgSHA512))
-	r := vzVerify(t, vzZone(t, line), VerifyZonemdOpts{})
-	if r.Verdict != "valid" {
-		t.Fatalf("two correct ZONEMDs reported %q: %s", r.Verdict, r.Summary())
-	}
-	if len(r.Checks) != 2 {
-		t.Fatalf("expected two checks, got %d", len(r.Checks))
-	}
-}
-
-func TestVerifyZonemdInvalidDigest(t *testing.T) {
-	line := "vz.example.\t3600\tIN\tZONEMD\t42 1 1 " + strings.Repeat("ab", 48) + "\n"
-	r := vzVerify(t, vzZone(t, line), VerifyZonemdOpts{})
-	if r.Verdict != "invalid" {
-		t.Fatalf("a wrong digest reported %q", r.Verdict)
-	}
-	c := r.Checks[0]
-	if !c.Supported || !c.SerialMatch || c.DigestMatch {
-		t.Errorf("the check does not say WHY it failed: %+v", c)
-	}
-	if c.Computed == "" {
-		t.Error("the computed digest is not reported, so an operator cannot compare")
-	}
-}
-
-// RFC 8976 binds the digest to a serial. A ZONEMD naming a different one does
-// not describe this zone, whatever its digest says.
-func TestVerifyZonemdSerialMismatchIsInvalid(t *testing.T) {
-	line := fmt.Sprintf("vz.example.\t3600\tIN\tZONEMD\t41 1 1 %s\n",
-		vzCorrectDigest(t, ZonemdAlgSHA384))
-	r := vzVerify(t, vzZone(t, line), VerifyZonemdOpts{})
-	if r.Verdict != "invalid" {
-		t.Fatalf("a ZONEMD naming the wrong serial reported %q", r.Verdict)
-	}
-	if !strings.Contains(r.Checks[0].Reason, "41") || !strings.Contains(r.Checks[0].Reason, "42") {
-		t.Errorf("the reason does not name both serials: %q", r.Checks[0].Reason)
-	}
-}
-
-// IgnoreSerial answers "was this digest right for the serial it claims?" -- a
-// diagnostic, and one that must still say the zone is not serving that serial.
-func TestVerifyZonemdIgnoreSerial(t *testing.T) {
-	// The digest the zone WOULD have had at serial 41.
-	at41 := strings.Replace(vzBase, " 42 7200", " 41 7200", 1)
-	d41, err := ZoneDigestHex("vz.example.", parseZoneRRs(t, "vz.example.", at41),
-		ZonemdSchemeSimple, ZonemdAlgSHA384)
-	if err != nil {
-		t.Fatal(err)
-	}
-	line := fmt.Sprintf("vz.example.\t3600\tIN\tZONEMD\t41 1 1 %s\n", d41)
-	rrs := vzZone(t, line)
-
-	// Without the flag: invalid, because the zone is serving 42.
-	if r := vzVerify(t, rrs, VerifyZonemdOpts{}); r.Verdict != "invalid" {
-		t.Fatalf("a stale-serial ZONEMD reported %q without --ignore-serial", r.Verdict)
-	}
-
-	// With it: the digest is confirmed correct for serial 41, and the report
-	// says the zone is nonetheless serving 42.
-	r := vzVerify(t, rrs, VerifyZonemdOpts{IgnoreSerial: true})
-	if r.Verdict != "valid" {
-		t.Fatalf("--ignore-serial reported %q: %s", r.Verdict, r.Summary())
-	}
-	if !r.IgnoredSerial {
-		t.Error("the report does not record that the serial was ignored")
-	}
-	if !strings.Contains(r.Checks[0].Reason, "serving serial 42") {
-		t.Errorf("--ignore-serial reports a bare OK rather than saying the zone has"+
-			" moved on: %q", r.Checks[0].Reason)
-	}
-}
-
-// A scheme or algorithm this build does not implement is not a zone in
-// trouble. Reserved codepoints exist so a publisher can say "not for you", and
-// treating unsupported as invalid would make every future algorithm an outage.
-func TestVerifyZonemdUnsupportedIsNotInvalid(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		line string
-	}{
-		{"reserved scheme 0", "vz.example.\t3600\tIN\tZONEMD\t42 0 1 " + strings.Repeat("ab", 48)},
-		{"unknown scheme", "vz.example.\t3600\tIN\tZONEMD\t42 9 1 " + strings.Repeat("ab", 48)},
-		{"reserved algorithm 0", "vz.example.\t3600\tIN\tZONEMD\t42 1 0 " + strings.Repeat("ab", 48)},
-		{"unknown algorithm", "vz.example.\t3600\tIN\tZONEMD\t42 1 7 " + strings.Repeat("ab", 48)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := vzVerify(t, vzZone(t, tc.line+"\n"), VerifyZonemdOpts{})
-			if r.Verdict != "unsupported" {
-				t.Fatalf("reported %q, not unsupported: %s", r.Verdict, r.Summary())
-			}
-			if r.Checks[0].Supported {
-				t.Error("the check claims the parameters are supported")
-			}
-			if r.Checks[0].Computed != "" {
-				t.Error("a digest was computed for parameters we do not implement")
-			}
-		})
-	}
-}
-
-// One supported ZONEMD alongside one we cannot check: the supported one
-// decides. Nothing is learned from the other, and nothing is claimed about it.
-func TestVerifyZonemdSupportedAlongsideUnsupported(t *testing.T) {
-	line := fmt.Sprintf("vz.example.\t3600\tIN\tZONEMD\t42 1 1 %s\n"+
-		"vz.example.\t3600\tIN\tZONEMD\t42 1 7 %s\n",
-		vzCorrectDigest(t, ZonemdAlgSHA384), strings.Repeat("ab", 48))
-	r := vzVerify(t, vzZone(t, line), VerifyZonemdOpts{})
-	if r.Verdict != "valid" {
-		t.Fatalf("reported %q; the supported ZONEMD verified: %s", r.Verdict, r.Summary())
-	}
-}
-
-// The (scheme, algorithm) pair is what names which digest a verifier looked
-// at, so two RRs sharing one leave it unable to say what it checked.
-func TestVerifyZonemdDuplicatePairIsInvalid(t *testing.T) {
-	d := vzCorrectDigest(t, ZonemdAlgSHA384)
-	line := fmt.Sprintf("vz.example.\t3600\tIN\tZONEMD\t42 1 1 %s\n"+
-		"vz.example.\t3600\tIN\tZONEMD\t42 1 1 %s\n", d, strings.Repeat("ab", 48))
-	r := vzVerify(t, vzZone(t, line), VerifyZonemdOpts{})
-	if r.Verdict != "invalid" {
-		t.Fatalf("a duplicate (scheme, algorithm) pair reported %q", r.Verdict)
-	}
-}
-
-// A zone with no SOA is not a zone, and a digest with no serial to bind to is
-// not something to return a verdict about.
-func TestVerifyZonemdWithoutSoaIsAnError(t *testing.T) {
-	rrs := parseZoneRRs(t, "vz.example.", "vz.example.\t3600\tIN\tNS\tns.vz.example.\n")
-	if _, err := VerifyZonemd("vz.example.", rrs, VerifyZonemdOpts{}); err == nil {
-		t.Fatal("a zone with no SOA produced a verdict")
-	}
-}
 
 // The round trip that matters: what this server publishes, this server (and
 // therefore any other correct implementation) verifies.
@@ -216,7 +20,7 @@ func TestPublishedZonemdVerifies(t *testing.T) {
 	kdb := newTestKeyDB(t)
 	zd := zonemdSigningTestZone(t, kdb)
 
-	r, err := zd.VerifyZonemdOfPublished(VerifyZonemdOpts{})
+	r, err := zd.VerifyZonemdOfPublished(zonemd.VerifyOpts{})
 	if err != nil {
 		t.Fatalf("verifying the published zone: %v", err)
 	}
@@ -237,8 +41,8 @@ func gateZoneText(t *testing.T, correct bool) string {
 	t.Helper()
 	digest := strings.Repeat("ab", 48)
 	if correct {
-		d, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", vzGateBase),
-			ZonemdSchemeSimple, ZonemdAlgSHA384)
+		d, err := zonemd.DigestHex("example.", parseZoneRRs(t, "example.", vzGateBase),
+			zonemd.SchemeSimple, zonemd.AlgSHA384)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -292,8 +96,8 @@ func TestVerifyZonemdGateAcceptsAGoodZone(t *testing.T) {
 	// Recompute for the zone as edited, and advance the serial.
 	good = strings.Replace(good, " 100 7200", " 101 7200", 1)
 	body := strings.Split(good, "example.\t3600\tIN\tZONEMD")[0]
-	d, err := ZoneDigestHex("example.", parseZoneRRs(t, "example.", body),
-		ZonemdSchemeSimple, ZonemdAlgSHA384)
+	d, err := zonemd.DigestHex("example.", parseZoneRRs(t, "example.", body),
+		zonemd.SchemeSimple, zonemd.AlgSHA384)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +176,7 @@ func TestZonemdStatusReport(t *testing.T) {
 	zd := zonemdTestZone(t)
 
 	// status: reports what is published, and does NOT claim it is right.
-	st, err := zd.ZonemdStatusReport(false, VerifyZonemdOpts{})
+	st, err := zd.ZonemdStatusReport(false, zonemd.VerifyOpts{})
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
@@ -390,7 +194,7 @@ func TestZonemdStatusReport(t *testing.T) {
 	}
 
 	// verify: recomputes and agrees.
-	st, err = zd.ZonemdStatusReport(true, VerifyZonemdOpts{})
+	st, err = zd.ZonemdStatusReport(true, zonemd.VerifyOpts{})
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
@@ -525,8 +329,8 @@ fresh.up.example.	3600	IN	A	10.4.4.4
 `
 	digest := strings.Repeat("ab", 48)
 	if correctDigest {
-		d, err := ZoneDigestHex("up.example.", parseZoneRRs(t, "up.example.", body),
-			ZonemdSchemeSimple, ZonemdAlgSHA384)
+		d, err := zonemd.DigestHex("up.example.", parseZoneRRs(t, "up.example.", body),
+			zonemd.SchemeSimple, zonemd.AlgSHA384)
 		if err != nil {
 			t.Fatal(err)
 		}

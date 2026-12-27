@@ -90,7 +90,7 @@ func assertChainInvariant(t *testing.T, zd *ZoneData, context string) {
 		}
 		// Canonical order: every link goes forward, except the single wrap
 		// back to the apex at the end.
-		if nxt != apex && !canonicalOwnerLess(cur, nxt) {
+		if nxt != apex && !core.CanonicalNameLess(cur, nxt) {
 			t.Errorf("%s: %q -> %q goes backwards in canonical order", context, cur, nxt)
 		}
 		cur = nxt

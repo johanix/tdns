@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/miekg/dns"
 )
 
@@ -36,8 +37,8 @@ import (
 //	                               signs it
 //
 // Writing the digest after the bitmap is safe in both directions: RDATA does
-// not appear in a type bitmap, and ZoneDigest excludes the apex ZONEMD RRset
-// AND the RRSIG covering it (zonemd.go, per §3.3.1), so neither the value nor
+// not appear in a type bitmap, and zonemd.Digest excludes the apex ZONEMD RRset
+// AND the RRSIG covering it (v2/zonemd, per §3.3.1), so neither the value nor
 // its signature can invalidate what was just computed.
 
 // zonemdDigestPlaceholder is what a ZONEMD RR carries between the two steps.
@@ -49,7 +50,7 @@ import (
 // be packed is not a presence anything can reason about.
 func zonemdDigestPlaceholder(alg uint8) string {
 	switch alg {
-	case ZonemdAlgSHA512:
+	case zonemd.AlgSHA512:
 		return strings.Repeat("00", 64)
 	default:
 		return strings.Repeat("00", 48)
@@ -77,14 +78,14 @@ func (zd *ZoneData) zoneManagesZonemd() bool {
 // mandatory-to-implement hash.
 func (zd *ZoneData) zonemdSchemeLocked() uint8 {
 	if zd.zonemdScheme == 0 {
-		return ZonemdSchemeSimple
+		return zonemd.SchemeSimple
 	}
 	return zd.zonemdScheme
 }
 
 func (zd *ZoneData) zonemdAlgsLocked() []uint8 {
 	if len(zd.zonemdAlgs) == 0 {
-		return []uint8{ZonemdAlgSHA384}
+		return []uint8{zonemd.AlgSHA384}
 	}
 	return zd.zonemdAlgs
 }
@@ -277,7 +278,7 @@ func (zd *ZoneData) updateZonemdLocked(serial, prevSerial uint32, sm *signingMat
 		digest, ok := digests[alg]
 		if !ok {
 			return zd.abandonZonemdLocked(prevSerial, sm,
-				fmt.Errorf("no %s digest was produced", zonemdAlgName(alg)))
+				fmt.Errorf("no %s digest was produced", zonemd.AlgName(alg)))
 		}
 		rs.RRs = append(rs.RRs, &dns.ZONEMD{
 			Hdr: dns.RR_Header{
@@ -398,22 +399,10 @@ func (zd *ZoneData) noteZonemdStateLocked(errmsg string) {
 	zd.zonemdLastErr = errmsg
 }
 
-// zonemdAlgName renders an RFC 8976 hash algorithm for a log line.
-func zonemdAlgName(alg uint8) string {
-	switch alg {
-	case ZonemdAlgSHA384:
-		return "SHA-384"
-	case ZonemdAlgSHA512:
-		return "SHA-512"
-	default:
-		return fmt.Sprintf("algorithm %d", alg)
-	}
-}
-
 // cachedZonemdDigest returns the digest this zone published for alg at the
 // given serial, and whether it has one.
 //
-// The caller is the zone-file write path. ZoneDigest excludes the apex ZONEMD
+// The caller is the zone-file write path. zonemd.Digest excludes the apex ZONEMD
 // and its RRSIG, so the value in the published ZONEMD RR is bit-for-bit the
 // value ZoneFileState wants for the same (scheme, algorithm) -- digesting the
 // zone a second time to obtain it would produce the identical string at full
@@ -461,12 +450,12 @@ func resolveZonemdConf(zc ZonemdConf) (zonemdSettings, error) {
 		WireCacheMaxBytes: zc.WireCacheMaxBytes,
 	}
 	if out.Scheme == 0 {
-		out.Scheme = ZonemdSchemeSimple
+		out.Scheme = zonemd.SchemeSimple
 	}
-	if out.Scheme != ZonemdSchemeSimple {
+	if out.Scheme != zonemd.SchemeSimple {
 		return zonemdSettings{}, fmt.Errorf(
 			"scheme %d is not implemented (only SIMPLE=%d is defined)",
-			out.Scheme, ZonemdSchemeSimple)
+			out.Scheme, zonemd.SchemeSimple)
 	}
 
 	switch out.OnVerifyFailure {
@@ -484,20 +473,20 @@ func resolveZonemdConf(zc ZonemdConf) (zonemdSettings, error) {
 	// worth a separate error for.
 
 	if len(zc.Algorithms) == 0 {
-		out.Algorithms = []uint8{ZonemdAlgSHA384}
+		out.Algorithms = []uint8{zonemd.AlgSHA384}
 		return out, nil
 	}
 	seen := map[uint8]bool{}
 	for _, alg := range zc.Algorithms {
 		switch alg {
-		case ZonemdAlgSHA384, ZonemdAlgSHA512:
+		case zonemd.AlgSHA384, zonemd.AlgSHA512:
 		default:
 			return zonemdSettings{}, fmt.Errorf("hash algorithm %d is not implemented"+
-				" (%d=SHA-384, %d=SHA-512)", alg, ZonemdAlgSHA384, ZonemdAlgSHA512)
+				" (%d=SHA-384, %d=SHA-512)", alg, zonemd.AlgSHA384, zonemd.AlgSHA512)
 		}
 		if seen[alg] {
 			return zonemdSettings{}, fmt.Errorf("hash algorithm %d (%s) is listed twice",
-				alg, zonemdAlgName(alg))
+				alg, zonemd.AlgName(alg))
 		}
 		seen[alg] = true
 		out.Algorithms = append(out.Algorithms, alg)

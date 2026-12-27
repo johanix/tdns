@@ -11,6 +11,7 @@ import (
 	algorithms "github.com/johanix/tdns/v2/algorithms"
 	cache "github.com/johanix/tdns/v2/cache"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/miekg/dns"
 	"github.com/spf13/viper"
 )
@@ -358,7 +359,7 @@ type ZonePost struct {
 	// translate through.
 	// IgnoreSerial is the "zone zonemd verify" escape hatch: digest against
 	// the serial each ZONEMD names rather than the one the SOA carries. A
-	// diagnostic, not a laxer check -- see VerifyZonemdOpts.
+	// diagnostic, not a laxer check -- see zonemd.VerifyOpts.
 	IgnoreSerial bool
 	UpdateVerb   string
 	UpdateRRs    []string
@@ -515,7 +516,7 @@ type ZonemdStatus struct {
 	OnVerifyFailure string `json:"on_verify_failure,omitempty"`
 	// Report is present for `verify`, and for `status` carries the published
 	// records without a recomputation (every Computed field empty).
-	Report *ZonemdReport `json:"report,omitempty"`
+	Report *zonemd.Report `json:"report,omitempty"`
 	// Cache is what the last publish's digest cost and what it is holding, so
 	// the memory/CPU trade behind wire-cache-max-bytes is tuned from
 	// measurements rather than guesses. Nil when the zone has not digested yet.

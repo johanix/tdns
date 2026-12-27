@@ -111,12 +111,12 @@ type nsecIndexEntry struct {
 }
 
 // nsecOwners returns the owners in s that carry a stored NSEC, sorted by
-// canonicalSortKey, the order the signer builds the chain in.
+// core.CanonicalSortKey, the order the signer builds the chain in.
 func (s *zoneSnapshot) nsecOwners() []nsecIndexEntry {
 	s.nsecOnce.Do(func() {
 		for name, od := range s.Data {
 			if od != nil && len(od.NSEC.RRs) > 0 {
-				s.nsecIndex = append(s.nsecIndex, nsecIndexEntry{canonicalSortKey(name), name})
+				s.nsecIndex = append(s.nsecIndex, nsecIndexEntry{core.CanonicalSortKey(name), name})
 			}
 		}
 		sort.Slice(s.nsecIndex, func(i, j int) bool {
@@ -134,7 +134,7 @@ func nsecCoveringFrom(snap *zoneSnapshot, qname string) (core.RRset, bool) {
 		return core.RRset{}, false
 	}
 	idx := snap.nsecOwners()
-	key := canonicalSortKey(qname)
+	key := core.CanonicalSortKey(qname)
 	i := sort.Search(len(idx), func(i int) bool { return bytes.Compare(idx[i].key, key) >= 0 })
 	if i == 0 || (i < len(idx) && bytes.Equal(idx[i].key, key)) {
 		return core.RRset{}, false
@@ -147,7 +147,7 @@ func nsecCoveringFrom(snap *zoneSnapshot, qname string) (core.RRset, bool) {
 	if !ok {
 		return core.RRset{}, false
 	}
-	next := canonicalSortKey(nsec.NextDomain)
+	next := core.CanonicalSortKey(nsec.NextDomain)
 	if bytes.Compare(key, next) < 0 || bytes.Compare(next, idx[i-1].key) <= 0 {
 		return od.NSEC, true
 	}
@@ -329,7 +329,7 @@ func labelString(l []byte) string {
 }
 
 // canonicalCompare orders two names in canonical order (RFC 4034 section
-// 6.1) by their octets, as a validator does. canonicalSortKey works on the
+// 6.1) by their octets, as a validator does. core.CanonicalSortKey works on the
 // presentation form, where an octet written \255 compares as the four
 // characters that spell it; the names coverNextCloser builds are made of such
 // octets. A name that does not pack sorts first.

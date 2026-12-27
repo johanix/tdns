@@ -5,6 +5,7 @@ import (
 	"sort"
 	"testing"
 
+	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
 
@@ -112,7 +113,7 @@ deep.sub.cycle.example.	300	IN	A	10.0.0.2
 		if !ok {
 			t.Fatalf("%q points at %q, which has no NSEC", cur, nxt)
 		}
-		if nxt != apex && !canonicalOwnerLess(cur, nxt) {
+		if nxt != apex && !core.CanonicalNameLess(cur, nxt) {
 			t.Errorf("%q -> %q goes backwards in canonical order", cur, nxt)
 		}
 		cur = nxt

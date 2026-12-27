@@ -14,6 +14,7 @@ import (
 	algorithms "github.com/johanix/tdns/v2/algorithms"
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/johanix/tdns/v2/edns0"
+	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/miekg/dns"
 	// "github.com/gookit/goutil/dump"
 )
@@ -522,7 +523,7 @@ func printZonemdVerification(zname string, ttype uint16, rrs []dns.RR, ignoreSer
 		return fmt.Errorf("ZONEMD cannot be verified from an IXFR")
 	}
 
-	report, err := VerifyZonemd(zname, rrs, VerifyZonemdOpts{IgnoreSerial: ignoreSerial})
+	report, err := zonemd.Verify(zname, rrs, zonemd.VerifyOpts{IgnoreSerial: ignoreSerial})
 	if err != nil {
 		fmt.Printf(";; could not verify: %v\n", err)
 		return err
@@ -530,10 +531,10 @@ func printZonemdVerification(zname string, ttype uint16, rrs []dns.RR, ignoreSer
 	for _, line := range strings.Split(report.Summary(), "\n") {
 		fmt.Printf(";; %s\n", line)
 	}
-	switch report.verdict() {
-	case ZonemdInvalid:
+	switch report.Outcome() {
+	case zonemd.Invalid:
 		return fmt.Errorf("the ZONEMD of %s does not describe the zone that was transferred", zname)
-	case ZonemdAbsent:
+	case zonemd.Absent:
 		fmt.Printf(";; the zone publishes no ZONEMD, so there is nothing to verify\n")
 	}
 	return nil

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/zonemd"
 	"github.com/miekg/dns"
 )
 
@@ -542,8 +543,8 @@ func TestContentTermsResolveTheZonemdDefaults(t *testing.T) {
 		return &ZoneData{ZoneName: "example.", ZoneType: Primary,
 			Options: map[ZoneOption]bool{OptPublishZonemd: publish}, zonemdScheme: scheme, zonemdAlgs: algs}
 	}
-	unset, spelled, other, off := zone(true, 0), zone(true, ZonemdSchemeSimple, ZonemdAlgSHA384),
-		zone(true, ZonemdSchemeSimple, ZonemdAlgSHA512), zone(false, 0)
+	unset, spelled, other, off := zone(true, 0), zone(true, zonemd.SchemeSimple, zonemd.AlgSHA384),
+		zone(true, zonemd.SchemeSimple, zonemd.AlgSHA512), zone(false, 0)
 	data := func(extra string) map[string]*OwnerData {
 		t.Helper()
 		zd := &ZoneData{ZoneName: "example.", ZoneStore: MapZone, Logger: log.New(os.Stderr, "", 0)}
