@@ -63,8 +63,7 @@ its name is in, whatever the answer, and a query for a zone's DS for the parent
 zone when this server has it. "(no zone)" is the queries for names in none of
 the server's zones, most of them REFUSED.
 
-Nothing is counted when the level is off, which is the default: see
-"stats level".`,
+Nothing is counted when the level is off: see "stats level".`,
 		Args: cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
 			runAuthStats(role, authQueriesPost(zones, byZone, reset), asJSON, func(resp tdns.StatsResponse) string {

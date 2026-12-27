@@ -164,8 +164,8 @@ func TestAuthStatsFor(t *testing.T) {
 	conf.AuthEngine.ClientStats.Enabled = true
 	Globals.App.Type = AppTypeAuth
 	s := authStatsFor(conf)
-	if st := s.State(); st != (AuthStatsState{Level: "off", ConfigLevel: "off", ClientStats: true, ConfigClientStats: true}) {
-		t.Errorf("state %+v, want off, with client-stats", st)
+	if st := s.State(); st != (AuthStatsState{Level: "basic", ConfigLevel: "basic", ClientStats: true, ConfigClientStats: true}) {
+		t.Errorf("state %+v, want basic, the default, with client-stats", st)
 	}
 	if n := s.clientRows().rows; n != DefaultAuthClientStatsSlots {
 		t.Errorf("%d client rows, want %d", n, DefaultAuthClientStatsSlots)
@@ -240,14 +240,14 @@ func TestAuthStatsReload(t *testing.T) {
 		rows       int
 	}{
 		{"same config keeps the level that was set", conf{level: "off"}, &basic, nil, conf{level: "off"}, "basic", 0},
-		{"off written out is the default", conf{}, &basic, nil, conf{level: "off"}, "basic", 0},
+		{"basic written out is the default", conf{}, &off, nil, conf{level: "basic"}, "off", 0},
 		{"another level is applied", conf{level: "basic"}, &off, nil, conf{level: "off"}, "off", 0},
 		{"a level that changes to the one set", conf{level: "off"}, &basic, nil, conf{level: "basic"}, "basic", 0},
-		{"same config keeps client-stats", conf{}, nil, &on, conf{}, "off", 8},
-		{"client-stats turned off stays off", conf{clients: true}, nil, &no, conf{clients: true}, "off", 0},
-		{"client-stats changed in the config", conf{clients: true}, nil, nil, conf{}, "off", 0},
-		{"more slots", conf{clients: true}, nil, nil, conf{clients: true, slots: 16}, "off", 16},
-		{"more slots, with client-stats turned off", conf{clients: true}, nil, &no, conf{clients: true, slots: 16}, "off", 0},
+		{"same config keeps client-stats", conf{}, nil, &on, conf{}, "basic", 8},
+		{"client-stats turned off stays off", conf{clients: true}, nil, &no, conf{clients: true}, "basic", 0},
+		{"client-stats changed in the config", conf{clients: true}, nil, nil, conf{}, "basic", 0},
+		{"more slots", conf{clients: true}, nil, nil, conf{clients: true, slots: 16}, "basic", 16},
+		{"more slots, with client-stats turned off", conf{clients: true}, nil, &no, conf{clients: true, slots: 16}, "basic", 0},
 	} {
 		ae := func(c conf) (a AuthEngineConf) {
 			a.Stats.Level, a.ClientStats.Enabled, a.Tuning.ClientStatsSlots = c.level, c.clients, c.slots
@@ -331,8 +331,8 @@ func TestAuthStatsFullReload(t *testing.T) {
 		level, config string
 	}{
 		{"same level", "authengine:\n   stats:\n      level: off\n", false, "basic", "off"},
-		{"another level", "authengine:\n   stats:\n      level: basic\n", false, "basic", "basic"},
-		{"level taken out", "", false, "off", "off"},
+		{"level taken out", "", false, "basic", "basic"},
+		{"another level", "authengine:\n   stats:\n      level: off\n", false, "off", "off"},
 		{"refused", "   imr-debug-address: \"192.0.2.1:5353\"\nauthengine:\n   stats:\n      level: basic\n", true, "off", "off"},
 	} {
 		conf.Internal.CfgFile = writeCfg(t, base+tc.text)
@@ -605,7 +605,7 @@ func BenchmarkAuthStats(b *testing.B) {
 	q := queryMsg()
 	q.SetEdns0(1232, false)
 	_ = edns0.AddPrivacyLevelToMessage(q, edns0.PrivacyNone)
-	clients := newAuthStats(AuthEngineConf{ClientStats: ImrClientStatsConf{Enabled: true}})
+	clients := newAuthStats(AuthEngineConf{Stats: AuthStatsConf{Level: "off"}, ClientStats: ImrClientStatsConf{Enabled: true}})
 	for _, bc := range []struct {
 		name string
 		s    *AuthStats
