@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package main
+package dog
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"slices"
@@ -39,14 +40,6 @@ var discoverTransports = map[string]string{
 const (
 	discoverH3   = "h3"
 	discoverList = "list"
-)
-
-// What +discover chose for the query path: the TLS config for the endpoint,
-// and the client options it needs (the DoH path and Host). Both nil when
-// +discover is not in use, or chose udp.
-var (
-	discoveredTLS  *tls.Config
-	discoveredOpts []core.DNSClientOption
 )
 
 // checkDiscoverOptions refuses what +discover cannot be combined with. It
@@ -87,10 +80,11 @@ func checkDiscoverOptions(options map[string]string, rrtype uint16) error {
 	return nil
 }
 
-// runDiscover is +discover: it asks options["server"], on options["port"],
+// discover is +discover: it asks options["server"], on options["port"],
 // which transports it offers, and prints what it found. With a query to send
 // it then points options at the endpoint it chose (chooseEndpoint).
-func runDiscover(ctx context.Context, options map[string]string, sendQuery bool) error {
+func (r *run) discover(ctx context.Context, sendQuery bool) error {
+	options := r.options
 	server := options["server"]
 	port, err := strconv.Atoi(options["port"])
 	if err != nil {
@@ -98,7 +92,7 @@ func runDiscover(ctx context.Context, options map[string]string, sendQuery bool)
 	}
 	cfg := discovery.Config{
 		Port:       port,
-		Family:     addrFamilyFromOptions(options),
+		Family:     r.family,
 		Strict:     options["ddrstrict"] == "true",
 		StrictFlag: "+ddrstrict",
 		NoNameHint: "give @server by name",
@@ -123,9 +117,9 @@ func runDiscover(ctx context.Context, options map[string]string, sendQuery bool)
 	}
 	res, err := discovery.Discover(ctx, server, cfg)
 	if err != nil {
-		return fmt.Errorf("discover %s: %v", server, err)
+		return fmt.Errorf("discover %s: %w", server, err)
 	}
-	printReport(res)
+	printReport(r.out, res)
 	if !sendQuery {
 		return nil
 	}
@@ -134,16 +128,16 @@ func runDiscover(ctx context.Context, options map[string]string, sendQuery bool)
 	if err != nil {
 		return err
 	}
-	return applyEndpoint(options, e, want == discoverH3)
+	return r.applyEndpoint(e, want == discoverH3)
 }
 
 // printReport writes what discovery found as dig comments: each line of the
 // report behind ";; ".
-func printReport(res *discovery.Result) {
+func printReport(w io.Writer, res *discovery.Result) {
 	var b strings.Builder
 	res.Print(&b)
 	for _, line := range strings.Split(strings.TrimSuffix(b.String(), "\n"), "\n") {
-		fmt.Println(";; " + line)
+		fmt.Fprintln(w, ";; "+line)
 	}
 }
 
@@ -209,7 +203,8 @@ func chooseEndpoint(res *discovery.Result, want string) (discovery.Endpoint, err
 // the verdict holds for the connection the query goes over; any other is not
 // verified, and dog says so, as it does for any unverified server. With h3
 // the query goes over HTTP/3, as with +h3.
-func applyEndpoint(options map[string]string, e discovery.Endpoint, h3 bool) error {
+func (r *run) applyEndpoint(e discovery.Endpoint, h3 bool) error {
+	options := r.options
 	options["server"] = e.IP.String()
 	options["port"] = strconv.Itoa(e.Port)
 	options["transport"] = discoverTransports[e.Transport]
@@ -222,7 +217,7 @@ func applyEndpoint(options map[string]string, e discovery.Endpoint, h3 bool) err
 	if e.Verdict != "" {
 		line += " (" + string(e.Verdict) + ")"
 	}
-	fmt.Println(line)
+	fmt.Fprintln(r.out, line)
 	if e.Transport == discovery.KindUDP {
 		return nil
 	}
@@ -251,17 +246,17 @@ func applyEndpoint(options map[string]string, e discovery.Endpoint, h3 bool) err
 		if e.Verdict != "" {
 			why = string(e.Verdict)
 		}
-		fmt.Fprintf(os.Stderr, ";; WARNING: server certificate NOT verified (%s)\n", why)
+		fmt.Fprintf(r.errOut, ";; WARNING: server certificate NOT verified (%s)\n", why)
 	}
-	if err := attachDogClientCert(cfg, options); err != nil {
+	if err := attachClientCert(cfg, options); err != nil {
 		return err
 	}
-	discoveredTLS = cfg
+	r.discoveredTLS = cfg
 	if e.Transport == discovery.KindDoH {
 		options["dohpath"] = e.DoHPath // for the SERVER line
-		discoveredOpts = append(discoveredOpts, core.WithDoHTemplate(e.DoHPath))
+		r.discoveredOpts = append(r.discoveredOpts, core.WithDoHTemplate(e.DoHPath))
 		if e.HTTPHost != "" {
-			discoveredOpts = append(discoveredOpts,
+			r.discoveredOpts = append(r.discoveredOpts,
 				core.WithDoHHost(dohHost(e.HTTPHost, e.Port)))
 		}
 	}

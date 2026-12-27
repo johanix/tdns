@@ -1,9 +1,10 @@
 /*
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
-package main
+package dog
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,11 +19,9 @@ func TestLoadChaserAnchorsSource(t *testing.T) {
 	if err := os.WriteFile(path, []byte(ds), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	saved := trustAnchorFile
-	t.Cleanup(func() { trustAnchorFile = saved })
-	trustAnchorFile = path
+	r := &run{Request: Request{TrustAnchorFile: path}, errOut: io.Discard}
 
-	dss, source := loadChaserAnchors()
+	dss, source := r.loadChaserAnchors()
 	if len(dss) != 1 {
 		t.Fatalf("%d DS, want 1", len(dss))
 	}
@@ -33,8 +32,8 @@ func TestLoadChaserAnchorsSource(t *testing.T) {
 	// A file that cannot be read is not the source: the one fallen back to
 	// is, whichever it is on this host.
 	missing := filepath.Join(t.TempDir(), "missing")
-	trustAnchorFile = missing
-	if _, source := loadChaserAnchors(); source == "" || strings.Contains(source, missing) {
+	r.TrustAnchorFile = missing
+	if _, source := r.loadChaserAnchors(); source == "" || strings.Contains(source, missing) {
 		t.Errorf("source %q for a missing file: want the source fallen back to", source)
 	}
 }

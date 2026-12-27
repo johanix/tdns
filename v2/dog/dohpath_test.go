@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package main
+package dog
 
 import (
 	"io"

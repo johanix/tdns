@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package main
+package dog
 
 import (
 	"net"
@@ -144,18 +144,5 @@ func TestDiscoverRefusesURLScheme(t *testing.T) {
 		if err := checkDiscoverOptions(opts, dns.TypeA); (err == nil) != ok {
 			t.Errorf("%s: %v", arg, err)
 		}
-	}
-}
-
-// The +discover text belongs in its own section: the URL schemes @server
-// takes stay one unbroken list.
-func TestHelpListsTheURLSchemes(t *testing.T) {
-	want := "selects the transport directly: dns:// udp:// tcp:// tls:// dot:// https://\ndoh:// quic:// doq://."
-	if !strings.Contains(rootCmd.Long, want) {
-		t.Errorf("dog -h does not list the URL schemes as %q", want)
-	}
-	head, _, _ := strings.Cut(rootCmd.Long, "Transport discovery:")
-	if strings.Contains(head, "+discover") {
-		t.Error("dog -h describes +discover before its Transport discovery section")
 	}
 }

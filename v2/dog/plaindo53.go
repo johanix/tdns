@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
  */
 
-package transport
+package dog
 
 import (
 	core "github.com/johanix/tdns/v2/core"

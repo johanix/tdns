@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/johanix/tdns/v2/dog"
 )
 
 // dogOptions is the authoritative list of +options dog accepts: every spelling
@@ -74,7 +76,7 @@ var dogOptions = []struct {
 func TestDocumentedOptionsAreAccepted(t *testing.T) {
 	for _, o := range dogOptions {
 		t.Run(o.arg, func(t *testing.T) {
-			if _, err := ProcessOptions(map[string]string{}, strings.ToUpper(o.arg), o.arg); err != nil {
+			if _, err := dog.ProcessOptions(map[string]string{}, strings.ToUpper(o.arg), o.arg); err != nil {
 				t.Errorf("ProcessOptions(%q) rejected a documented option: %v", o.arg, err)
 			}
 		})
@@ -129,8 +131,8 @@ func readGuideAppDog() (string, error) {
 }
 
 // parserSourceFiles are the files that dispatch on a "+option" literal.
-// ProcessOptions is most of it; +bufsize is recognised in internal/options.
-var parserSourceFiles = []string{"dog.go", "internal/options/options.go"}
+// ProcessOptions is most of it; +bufsize is recognised in bufsize.go.
+var parserSourceFiles = []string{"../../v2/dog/options.go", "../../v2/dog/bufsize.go"}
 
 // optionLiteral matches a dispatch literal: "+TCP", "+TIME=", "+ER" (the
 // handler checks for "=" itself). Uppercase because ProcessOptions dispatches
@@ -200,7 +202,7 @@ func TestDocumentedValuesAreAccepted(t *testing.T) {
 		"+discover=h3", "+discover=list",
 	} {
 		t.Run(arg, func(t *testing.T) {
-			if _, err := ProcessOptions(map[string]string{}, strings.ToUpper(arg), arg); err != nil {
+			if _, err := dog.ProcessOptions(map[string]string{}, strings.ToUpper(arg), arg); err != nil {
 				t.Errorf("ProcessOptions(%q) rejected a documented value: %v", arg, err)
 			}
 		})
@@ -209,7 +211,7 @@ func TestDocumentedValuesAreAccepted(t *testing.T) {
 
 // The value the docs used to advertise and the parser never took.
 func TestOotsOptOutIsRejected(t *testing.T) {
-	if _, err := ProcessOptions(map[string]string{}, "+OOTS=OPT_OUT", "+oots=opt_out"); err == nil {
+	if _, err := dog.ProcessOptions(map[string]string{}, "+OOTS=OPT_OUT", "+oots=opt_out"); err == nil {
 		t.Error("+oots=opt_out was accepted; if OOTS gained an opt-out value, document it")
 	}
 	for _, f := range append([]string{"../../guide/app-dog.md"}, "dog.go") {

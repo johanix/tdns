@@ -4,6 +4,7 @@
 package dog
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -309,10 +310,8 @@ func xfrErrorRcode(errstr string) (string, bool) {
 	return fmt.Sprintf("rcode %d", rcode), true
 }
 
-// xfrDialTimeout bounds the connect of a zone transfer dialled by
-// ZoneTransferPrint itself (a restricted address family). It is miekg's own
-// default for Transfer.In, so choosing -4 or -6 does not change how long a
-// transfer waits to connect.
+// xfrDialTimeout bounds the connect of a zone transfer. It is miekg's own
+// default for Transfer.In.
 const xfrDialTimeout = 2 * time.Second
 
 // ZoneTransferPrint fetches and prints an AXFR/IXFR. When tsigName is non-empty
@@ -322,8 +321,8 @@ const xfrDialTimeout = 2 * time.Second
 // unsigned transfer.
 // ZoneTransferPrint runs an AXFR/IXFR and pretty-prints the result. A non-nil
 // tlsConfig moves the transfer to TLS (XoT); nil keeps plain TCP. debug also
-// prints what each envelope held.
-func ZoneTransferPrint(w io.Writer, zname, upstream string, serial uint32, ttype uint16, options map[string]string, tsigName, tsigAlgo, tsigSecret string, tlsConfig *tls.Config, debug bool) error {
+// prints what each envelope held. A cancelled ctx stops the transfer.
+func ZoneTransferPrint(ctx context.Context, w io.Writer, zname, upstream string, serial uint32, ttype uint16, options map[string]string, tsigName, tsigAlgo, tsigSecret string, tlsConfig *tls.Config, debug bool) error {
 	msg := new(dns.Msg)
 	if ttype == dns.TypeIXFR {
 		// NB: empty MNAME/RNAME pack to zero bytes (malformed SOA rdata →
@@ -333,7 +332,6 @@ func ZoneTransferPrint(w io.Writer, zname, upstream string, serial uint32, ttype
 		msg.SetAxfr(zname)
 	}
 
-	var err error
 	rightmargin := 78
 	if options["width"] != "" {
 		width, err := strconv.Atoi(options["width"])
@@ -353,40 +351,37 @@ func ZoneTransferPrint(w io.Writer, zname, upstream string, serial uint32, ttype
 		msg.SetTsig(dns.Fqdn(tsigName), tsigAlgo, 300, time.Now().Unix())
 		transfer.TsigSecret = map[string]string{dns.Fqdn(tsigName): tsigSecret}
 	}
-	// -4/-6 (options[core.OptionAddrFamily]). Transfer.In dials for itself, as
-	// "tcp" or "tcp-tls", and takes no network name, so a restricted transfer
-	// dials first, on the family, and hands the connection over. It is the one
-	// place dog's zone-transfer path would otherwise ignore the flag: a -6
-	// AXFR that went out over IPv4 would look exactly like one that did not.
-	fam, ferr := core.ParseAddrFamily(options[core.OptionAddrFamily])
-	if ferr != nil {
-		fmt.Fprintf(w, "Error: %v\n", ferr)
-		return ferr
+	// Transfer.In would dial for itself, but it takes no context and no family
+	// (-4/-6, options[core.OptionAddrFamily]), so the connection is made here
+	// and handed over.
+	fam, err := core.ParseAddrFamily(options[core.OptionAddrFamily])
+	if err != nil {
+		fmt.Fprintf(w, "Error: %v\n", err)
+		return err
 	}
-	if fam != core.FamilyAny {
-		var conn *dns.Conn
-		if tlsConfig != nil {
-			conn, err = dns.DialTimeoutWithTLS(fam.Network("tcp"), upstream, tlsConfig, xfrDialTimeout)
-		} else {
-			conn, err = dns.DialTimeout(fam.Network("tcp"), upstream, xfrDialTimeout)
-		}
-		if err != nil {
-			// Not "from transfer.In": In has not been called, and the same
-			// sentence below must keep meaning that In failed.
-			fmt.Fprintf(w, "Error: cannot connect to %s (%s): %v\n", upstream, fam.Network("tcp"), err)
-			return err
-		}
-		transfer.Conn = conn
+	client := dns.Client{Net: fam.Network("tcp"), Timeout: xfrDialTimeout, TLSConfig: tlsConfig}
+	if tlsConfig != nil {
+		client.Net += "-tls"
 	}
+	if transfer.Conn, err = client.DialContext(ctx, upstream); err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		// Not "from transfer.In": In has not been called.
+		fmt.Fprintf(w, "Error: cannot connect to %s (%s): %v\n", upstream, fam.Network("tcp"), err)
+		return err
+	}
+	// In takes no context; closing the connection is what interrupts it.
+	defer context.AfterFunc(ctx, func() { _ = transfer.Conn.Close() })()
+
 	answerChan, err := transfer.In(msg, upstream)
 	if err != nil {
 		// In closes the connection only from the goroutine it starts after the
 		// request is written, so a failure before that (the write itself)
-		// leaves open the connection dialled above, or In's own. A closed
-		// peer is the usual cause; dog exits next, but a library caller would
-		// keep the descriptor.
-		if transfer.Conn != nil {
-			_ = transfer.Conn.Close()
+		// leaves it open.
+		_ = transfer.Conn.Close()
+		if ctx.Err() != nil {
+			err = ctx.Err()
 		}
 		fmt.Fprintf(w, "Error from transfer.In: %v\n", err)
 		return err
@@ -407,7 +402,10 @@ func ZoneTransferPrint(w io.Writer, zname, upstream string, serial uint32, ttype
 		leftpad := 20
 		if envelope.Error != nil {
 			xfrErr = envelope.Error
-			errstr := envelope.Error.Error()
+			if err := ctx.Err(); err != nil {
+				xfrErr = err
+			}
+			errstr := xfrErr.Error()
 			// miekg/dns reports a non-NOERROR AXFR response as
 			// "dns: bad xfr rcode: N". Translate the numeric rcode to its
 			// mnemonic (REFUSED, SERVFAIL, NOTAUTH, ...) so the error reads
