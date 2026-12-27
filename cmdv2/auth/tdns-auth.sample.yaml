@@ -150,12 +150,12 @@ authengine:
    # reply ends the tries. A zone's own settings override these.
    # notify-retries:        5
    # notify-retry-interval: 10s
-   # What the server counts about the queries it gets: off (the default) is
-   # nothing; basic is queries per transport, replies per response code, and
+   # What the server counts about the queries it gets: off is nothing; basic
+   # (the default) is queries per transport, replies per response code, and
    # replies with the TC bit ("tdns-cli auth stats queries"). It can be
    # changed on a running server with "tdns-cli auth stats level".
    # stats:
-   #    level: off
+   #    level: basic
    # With client-stats enabled, queries are also counted per client and
    # transport ("tdns-cli auth stats client-transports"): a row each for the
    # first tuning.client-stats-slots client addresses seen (default 8, at

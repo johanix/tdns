@@ -68,10 +68,15 @@ later without changing anything here.
 ```yaml
 authengine:
    stats:
-      level: off     # off | basic | zones
+      level: basic   # off | basic | zones
 ```
 
-- **Default:** `off` (decided 2026-12-27).
+- **Default:** `basic` (decided 2026-12-27, after `off` first). It costs
+  less than the totals that were always counted before, and with it every
+  server has its counters from the start. `off` is for those who want the
+  last of the cost gone, and to rule the counters out when looking for a
+  fault. The `dnsperf` runs of section 7 have to bear out what `basic`
+  costs.
 - **Reload:** applies the configured level only when it is not the one the
   previous load of the config had. A reload for some other reason leaves a
   level set at run time alone (decided 2026-12-27).
@@ -183,8 +188,8 @@ measured, nor has anything on a real server.
 
 - `stats client-transports` has no totals unless the per-client rows are
   on. tdns-ops shows those totals and needs to read the new report.
-- With the default `off`, a server that is upgraded stops counting until
-  its config says otherwise.
+- With the default `basic`, a server that is upgraded goes on counting its
+  totals, but they are in another report (`stats queries`).
 - The dashboard planned for tdns-stats takes its query load from the totals
   that are always counted today. With `off` there are none, so its `summary`
   report needs the level, and a graph should have a gap rather than zeros.

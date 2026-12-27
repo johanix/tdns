@@ -53,8 +53,7 @@ again over TCP. "no reply" is the queries that were not answered.
 
 Queries only: NOTIFY and UPDATE are not counted. A zone transfer is one query.
 
-Nothing is counted when the level is off, which is the default: see
-"stats level".`,
+Nothing is counted when the level is off: see "stats level".`,
 		Args: cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
 			runAuthStats(role, tdns.StatsPost{Command: "queries", Reset: reset}, asJSON, formatAuthCounters)

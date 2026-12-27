@@ -32,15 +32,15 @@ var authStatsLevels = []string{AuthStatsOff, AuthStatsBasic}
 
 // AuthStatsConf is authengine.stats.
 type AuthStatsConf struct {
-	// Level is what the query counters count: "off" (the default) or "basic".
+	// Level is what the query counters count: "off" or "basic" (the default).
 	Level string `yaml:"level,omitempty" mapstructure:"level"`
 }
 
-// parseAuthStatsLevel is level in the form the counters use; "" is off.
+// parseAuthStatsLevel is level in the form the counters use; "" is basic.
 func parseAuthStatsLevel(level string) (string, error) {
 	l := strings.ToLower(strings.TrimSpace(level))
 	if l == "" {
-		return AuthStatsOff, nil
+		return AuthStatsBasic, nil
 	}
 	if !slices.Contains(authStatsLevels, l) {
 		return "", fmt.Errorf("unknown level %q (one of: %s)", level, strings.Join(authStatsLevels, ", "))
