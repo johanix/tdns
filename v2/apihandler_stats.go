@@ -94,23 +94,27 @@ func APIstats(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 				resp.ErrorMsg = "the query counters have not started (they start with the DNS listeners)"
 				return
 			}
+			// What the state says and the report that goes with it are read
+			// together: the level may change at any time.
+			st, cs := s.stateAndClientRows()
+			resp.State = &st
 			switch sp.Command {
 			case "queries":
-				resp.Queries = s.Counters(sp.Reset)
+				st, resp.Queries = s.StateAndCounters(sp.Reset)
+				return
+			case "level":
+				return
 			case "set-level":
 				if err := s.Set(sp.Level, sp.ClientStats); err != nil {
 					resp.Error = true
 					resp.ErrorMsg = err.Error()
 					return
 				}
-			}
-			st := s.State()
-			resp.State = &st
-			if sp.Command == "set-level" {
+				st = s.State()
 				lgApi.Info("query statistics set", "level", st.Level, "client-stats", st.ClientStats, "from", r.RemoteAddr)
+				return
 			}
-			cs := s.clientRows()
-			if sp.Command != "client-transports" || cs == nil {
+			if cs == nil {
 				return
 			}
 			filter, err := ParseClientFilter(sp.Clients)
