@@ -130,6 +130,30 @@ func TestEvictedFailsAreBounded(t *testing.T) {
 	}
 }
 
+// A server's fails keep their order, the latest first, when it is evicted,
+// also those at the same time, and the oldest of them go when the list is full.
+func TestEvictedFailsOfOneServer(t *testing.T) {
+	into, as, at := NewAuthServer("evicted"), NewAuthServer("ns.example."), time.Now()
+	const fails = MaxEvictedFails + 5
+	for i := range fails {
+		as.RecordFail(failKeyFor(fmt.Sprintf("z%d.", i)), FailQuery{}, false, io.EOF, fails)
+	}
+	ts := as.retire(into)
+	for i := range ts.Fails {
+		ts.Fails[i].Last = at
+	}
+	into.addTransportStats(as.Name, ts)
+	got := into.SnapshotTransportStats().EvictedFails
+	if len(got) != MaxEvictedFails {
+		t.Fatalf("%d fails listed, want %d", len(got), MaxEvictedFails)
+	}
+	for i, f := range got {
+		if want := fmt.Sprintf("z%d.", fails-1-i); f.Zone != want {
+			t.Fatalf("entry %d is for %s, want %s", i, f.Zone, want)
+		}
+	}
+}
+
 func TestFailKind(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
