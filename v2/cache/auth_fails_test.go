@@ -79,8 +79,44 @@ func TestRecordFailOffResetAndEvicted(t *testing.T) {
 	into := NewAuthServer("evicted")
 	as.retire(into)
 	as.RecordFail(failKeyFor("a."), FailQuery{}, false, io.EOF, 10)
-	if ts := into.SnapshotTransportStats(); ts.Failed[core.TransportDo53] != 1 || len(ts.Fails) != 0 {
-		t.Errorf("evicted total %+v, want 1 failed and no details", ts)
+	if ts := into.SnapshotTransportStats(); ts.Failed[core.TransportDo53] != 1 || len(ts.Fails) != 0 ||
+		len(ts.EvictedFails) != 1 || ts.EvictedFails[0].Server != as.Name {
+		t.Errorf("evicted total %+v, want 1 failed, in the evicted servers' list", ts)
+	}
+	as.RecordFail(failKeyFor("b."), FailQuery{}, false, io.EOF, 0)
+	if ts := into.SnapshotTransportStats(); ts.Failed[core.TransportDo53] != 2 || len(ts.EvictedFails) != 1 {
+		t.Errorf("evicted total %+v, want the second counted without details", ts)
+	}
+}
+
+// The evicted servers share one list, which holds the latest fails however
+// many servers are evicted, and one entry for a fail seen before.
+func TestEvictedFailsAreBounded(t *testing.T) {
+	into := NewAuthServer("evicted")
+	evict := func(server string) {
+		as := NewAuthServer(server)
+		as.RecordFail(failKeyFor("a."), FailQuery{}, true, io.EOF, 10)
+		into.addTransportStats(server, as.retire(into))
+	}
+	const servers = 3 * MaxEvictedFails
+	for i := range servers {
+		evict(fmt.Sprintf("ns%d.example.", i))
+	}
+	last := fmt.Sprintf("ns%d.example.", servers-1)
+	evict(last)
+	ts := into.SnapshotTransportStats()
+	if len(ts.EvictedFails) != MaxEvictedFails || ts.Failed[core.TransportDo53] != servers+1 {
+		t.Fatalf("%d fails listed of %d, want %d of %d", len(ts.EvictedFails), ts.Failed[core.TransportDo53], MaxEvictedFails, servers+1)
+	}
+	if f := ts.EvictedFails[0]; f.Server != last || f.Count != 2 || f.Probes != 2 {
+		t.Errorf("first %+v, want %s with 2 fails, both probes", f, last)
+	}
+	if f := ts.EvictedFails[MaxEvictedFails-1]; f.Server != fmt.Sprintf("ns%d.example.", servers-MaxEvictedFails) {
+		t.Errorf("last %+v, want the oldest of the latest %d", f, MaxEvictedFails)
+	}
+	into.TakeTransportStats()
+	if ts := into.SnapshotTransportStats(); len(ts.EvictedFails) != 0 {
+		t.Errorf("%d fails left after a reset", len(ts.EvictedFails))
 	}
 }
 

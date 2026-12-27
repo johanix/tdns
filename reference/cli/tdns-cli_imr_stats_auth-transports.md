@@ -92,7 +92,9 @@ its error. PROBES is how many of COUNT were the resolver's own
 probes: when every server of a zone is held back after failures, it still
 sends a query to one of them now and then. The resolver keeps
 imrengine.tuning.auth-fail-details of them per server (default 10, 0 for
-none), and the fails in none of them are counted on a line of their own. The
+none), and the fails in none of them are counted on a line of their own. Of
+the servers it has evicted it keeps the 100 latest fails, for all of them
+together, marked "(evicted)" after the others. The
 HTTP/3 attempts that HTTP/2 was tried after are not in FAIL, nor here.
 
 --sort orders the rows (the TOTAL row is always last):

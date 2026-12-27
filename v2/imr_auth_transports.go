@@ -170,6 +170,17 @@ type ImrAuthTransportsReport struct {
 	// fails are kept per server (0: none), when the fails were asked for.
 	// Absent when they were not, and from a resolver that predates them.
 	FailDetails *int `json:"fail_details,omitempty"`
+	// EvictedFails are the latest fails of the servers evicted in the
+	// period, the latest first, at most cache.MaxEvictedFails for all of
+	// them together. Present only when the fails were asked for. A server
+	// name selects those servers' fails, and a zone those for that zone.
+	EvictedFails []ImrEvictedFail `json:"evicted_fails,omitempty"`
+}
+
+// ImrEvictedFail is a fail of a server the resolver has evicted.
+type ImrEvictedFail struct {
+	Server string `json:"server"`
+	ImrAuthFail
 }
 
 // ParseServerFilter reads server names for ImrAuthTransportsSnapshot. A name
@@ -214,9 +225,15 @@ func (imr *Imr) AuthTransportsSnapshot(filter []string, zone string, reset, fail
 	}
 	limit := imr.AuthFailDetails()
 	rep.FailDetails = &limit
+	if limit == 0 {
+		rep.EvictedFails = nil
+	}
 	if rep.Evicted != nil {
-		// An evicted server's fails are counted, without details.
+		// Nothing selects the rows then, so every evicted fail is listed.
 		rep.Evicted.FailsNotItemised = rep.Evicted.FailedTotal
+		for _, f := range rep.EvictedFails {
+			rep.Evicted.FailsNotItemised -= f.Count
+		}
 	}
 	for i := range rep.Rows {
 		row := &rep.Rows[i]
@@ -235,6 +252,7 @@ func withoutFails(rep ImrAuthTransportsReport) ImrAuthTransportsReport {
 	for i := range rep.Rows {
 		rep.Rows[i].Fails = nil
 	}
+	rep.EvictedFails = nil
 	return rep
 }
 
@@ -246,6 +264,11 @@ func authTransportsSnapshot(rc *cache.RRsetCacheT, targets []*cache.AuthServer, 
 		row := authTransportsRow(cache.AuthServerStats{TransportStats: evicted.TransportStats})
 		row.Expected = nil
 		rep.Evicted = &row
+	}
+	for _, f := range evicted.EvictedFails {
+		if (len(filter) == 0 || namesCover(filter, f.Server)) && (zone == "" || zonesInclude([]string{f.Zone}, zone)) {
+			rep.EvictedFails = append(rep.EvictedFails, ImrEvictedFail{Server: f.Server, ImrAuthFail: imrAuthFail(f.FailDetail)})
+		}
 	}
 	for _, s := range stats {
 		if len(filter) > 0 && !namesCover(filter, s.Name) {
@@ -337,6 +360,19 @@ func hasTransportCounts(ts cache.TransportStats) bool {
 	return len(ts.Attempted)+len(ts.Used)+len(ts.Failed)+len(ts.Redirected) > 0 || ts.Truncated+ts.IgnoredRedirects+ts.H3Failed > 0
 }
 
+// imrAuthFail is f as the report has it.
+func imrAuthFail(f cache.FailDetail) ImrAuthFail {
+	fail := ImrAuthFail{Zone: f.Zone, Transport: authTransportColumn(f.Transport), Addr: f.Addr,
+		Kind: f.Kind, Count: f.Count, Probes: f.Probes, Last: f.Last, Error: f.Error, Client: f.Query.Client}
+	if q := f.Query.Sent; q.Name != "" {
+		fail.Qname, fail.Qtype = q.Name, dns.Type(q.Type).String()
+	}
+	if q := f.Query.ClientQ; q.Name != "" {
+		fail.ClientQname, fail.ClientQtype = q.Name, dns.Type(q.Type).String()
+	}
+	return fail
+}
+
 // authTransportsRow is the report's row for one instance's counters.
 func authTransportsRow(s cache.AuthServerStats) ImrAuthTransportsRow {
 	row := ImrAuthTransportsRow{
@@ -414,15 +450,7 @@ func authTransportsRow(s cache.AuthServerStats) ImrAuthTransportsRow {
 		}
 	}
 	for _, f := range s.Fails {
-		fail := ImrAuthFail{Zone: f.Zone, Transport: authTransportColumn(f.Transport), Addr: f.Addr,
-			Kind: f.Kind, Count: f.Count, Probes: f.Probes, Last: f.Last, Error: f.Error, Client: f.Query.Client}
-		if q := f.Query.Sent; q.Name != "" {
-			fail.Qname, fail.Qtype = q.Name, dns.Type(q.Type).String()
-		}
-		if q := f.Query.ClientQ; q.Name != "" {
-			fail.ClientQname, fail.ClientQtype = q.Name, dns.Type(q.Type).String()
-		}
-		row.Fails = append(row.Fails, fail)
+		row.Fails = append(row.Fails, imrAuthFail(f))
 	}
 	return row
 }

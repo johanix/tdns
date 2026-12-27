@@ -74,7 +74,9 @@ import (
 //
 // An evicted instance's counters are folded into one total, as the client
 // counters fold an evicted client's (imr_client_stats.go), and "imr stats
-// auth-transports" shows that total.
+// auth-transports" shows that total. Their latest fails are kept in one list of
+// at most MaxEvictedFails: a server that never answers is little used, so it is
+// soon evicted, and its fails are the ones worth reading.
 
 // DefaultAuthServerSlots is imrengine.tuning.auth-server-slots when unset.
 const DefaultAuthServerSlots = 512
@@ -324,7 +326,7 @@ func (rrcache *RRsetCacheT) foldEvicted(as *AuthServer) {
 	rrcache.statsMu.Lock()
 	defer rrcache.statsMu.Unlock()
 	rrcache.evictedServers++
-	rrcache.evicted.addTransportStats(as.retire(rrcache.evicted))
+	rrcache.evicted.addTransportStats(as.Name, as.retire(rrcache.evicted))
 }
 
 // retire takes the instance's counters, as TakeTransportStats does, and sends
@@ -339,9 +341,10 @@ func (as *AuthServer) retire(into *AuthServer) TransportStats {
 	return ts
 }
 
-// addTransportStats adds ts into the instance's counters; a LastUsed time
-// replaces an earlier one.
-func (as *AuthServer) addTransportStats(ts TransportStats) {
+// addTransportStats adds ts, what the evicted instance server counted, into
+// the instance's counters; a LastUsed time replaces an earlier one. The fails
+// go to the evicted servers' list, in the same step as their counts.
+func (as *AuthServer) addTransportStats(server string, ts TransportStats) {
 	if as == nil {
 		return
 	}
@@ -361,6 +364,7 @@ func (as *AuthServer) addTransportStats(ts TransportStats) {
 		add(&as.UsedByClass[c], ts.UsedByClass[c])
 	}
 	add(&as.FailedCounters, ts.Failed)
+	as.addEvictedFailsLocked(server, ts.Fails)
 	add(&as.RedirectedCounters, ts.Redirected)
 	for t, at := range ts.LastUsed {
 		if as.LastUsed == nil {

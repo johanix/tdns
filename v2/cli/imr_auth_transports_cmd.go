@@ -127,7 +127,9 @@ its error. PROBES is how many of COUNT were the resolver's own
 probes: when every server of a zone is held back after failures, it still
 sends a query to one of them now and then. The resolver keeps
 imrengine.tuning.auth-fail-details of them per server (default 10, 0 for
-none), and the fails in none of them are counted on a line of their own. The
+none), and the fails in none of them are counted on a line of their own. Of
+the servers it has evicted it keeps the 100 latest fails, for all of them
+together, marked "(evicted)" after the others. The
 HTTP/3 attempts that HTTP/2 was tried after are not in FAIL, nor here.
 
 --sort orders the rows (the TOTAL row is always last):
@@ -426,24 +428,31 @@ func formatAuthFails(rep tdns.ImrAuthTransportsReport, sortBy string) string {
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "AUTH SERVER\tZONE\tTRANSPORT\tADDRESS\tKIND\tCOUNT\tPROBES\tLATEST\tQUERY\tFOR\tERROR")
 	any := false
+	line := func(label string, f tdns.ImrAuthFail) {
+		zone := f.Zone
+		if zone == "" {
+			zone = "?"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s %s\t%s\t%s\n", label, printable(zone), f.Transport, f.Addr, f.Kind,
+			f.Count, f.Probes, f.Last.Format("2006-01-02 15:04:05"), printable(f.Qname), f.Qtype, authFailFor(f), f.Error)
+		any = true
+	}
 	for _, r := range rows {
 		label := authServerLabel(r)
 		for _, f := range r.Fails {
-			zone := f.Zone
-			if zone == "" {
-				zone = "?"
-			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s %s\t%s\t%s\n", label, zone, f.Transport, f.Addr, f.Kind,
-				f.Count, f.Probes, f.Last.Format("2006-01-02 15:04:05"), printable(f.Qname), f.Qtype, authFailFor(f), f.Error)
-			label, any = "", true
+			line(label, f)
+			label = ""
 		}
 		if r.FailsNotItemised > 0 {
 			fmt.Fprintf(tw, "%s\t(not itemised)\t\t\t\t%d\t\t\t\t\t\n", label, r.FailsNotItemised)
 			any = true
 		}
 	}
-	if ev := rep.Evicted; ev != nil && ev.FailedTotal > 0 {
-		fmt.Fprintf(tw, "(%d evicted)\t(not itemised)\t\t\t\t%d\t\t\t\t\t\n", rep.EvictedServers, ev.FailedTotal)
+	for _, f := range rep.EvictedFails {
+		line(f.Server+" (evicted)", f.ImrAuthFail)
+	}
+	if ev := rep.Evicted; ev != nil && ev.FailsNotItemised > 0 {
+		fmt.Fprintf(tw, "(%d evicted)\t(not itemised)\t\t\t\t%d\t\t\t\t\t\n", rep.EvictedServers, ev.FailsNotItemised)
 		any = true
 	}
 	if !any {

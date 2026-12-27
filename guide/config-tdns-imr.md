@@ -547,8 +547,9 @@ or other) are the same: that only counts it up, and keeps the time and the
 error text of the latest, with its query: the name and type asked, and the
 client's question and address behind it. Those are never logged, but whoever
 may read the API sees them. When a server has this many, a new fail replaces the
-one seen longest ago. They are cleared with the counters (`--reset`), and
-dropped when the server is evicted. 0 keeps none; a negative value and one
+one seen longest ago. They are cleared with the counters (`--reset`). When
+a server is evicted (`auth-server-slots`) its fails move to one list that all
+evicted servers share, which holds the 100 latest. 0 keeps none; a negative value and one
 above 100 are refused. A reload applies a change; no restart is needed.
 
 ## Test-harness switches
