@@ -164,12 +164,13 @@ func (as *AuthServer) RecordFail(key FailKey, q FailQuery, probe bool, err error
 		return
 	}
 	key.Zone = core.CanonicalizeName(key.Zone)
-	d := FailDetail{FailKey: key, Count: 1, Last: time.Now(), Error: failErrorText(err), Query: q}
+	d := FailDetail{FailKey: key, Count: 1, Error: failErrorText(err), Query: q}
 	if probe {
 		d.Probes = 1
 	}
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	d.Last = time.Now() // under mu, so that a later fail is never replaced by an earlier one
 	if into := as.foldedInto; into != nil {
 		into.mu.Lock()
 		defer into.mu.Unlock()
@@ -205,7 +206,7 @@ func (as *AuthServer) RecordFail(key FailKey, q FailQuery, probe bool, err error
 // The caller holds mu.
 func (as *AuthServer) addEvictedFailsLocked(server string, fails []FailDetail) {
 	for _, f := range fails {
-		i := slices.IndexFunc(as.evictedFails, func(e EvictedFail) bool { return e.Server == server && e.FailKey == f.FailKey })
+		i := slices.IndexFunc(as.evictedFails, func(e EvictedFail) bool { return core.EqualNames(e.Server, server) && e.FailKey == f.FailKey })
 		if i < 0 {
 			as.evictedFails = append(as.evictedFails, EvictedFail{Server: server, FailDetail: f})
 			continue

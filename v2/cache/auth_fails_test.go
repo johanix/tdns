@@ -103,12 +103,12 @@ func TestEvictedFailsAreBounded(t *testing.T) {
 		evict(fmt.Sprintf("ns%d.example.", i))
 	}
 	last := fmt.Sprintf("ns%d.example.", servers-1)
-	evict(last)
+	evict(strings.ToUpper(last)) // a name is the same in any case
 	ts := into.SnapshotTransportStats()
 	if len(ts.EvictedFails) != MaxEvictedFails || ts.Failed[core.TransportDo53] != servers+1 {
 		t.Fatalf("%d fails listed of %d, want %d of %d", len(ts.EvictedFails), ts.Failed[core.TransportDo53], MaxEvictedFails, servers+1)
 	}
-	if f := ts.EvictedFails[0]; f.Server != last || f.Count != 2 || f.Probes != 2 {
+	if f := ts.EvictedFails[0]; !strings.EqualFold(f.Server, last) || f.Count != 2 || f.Probes != 2 {
 		t.Errorf("first %+v, want %s with 2 fails, both probes", f, last)
 	}
 	if f := ts.EvictedFails[MaxEvictedFails-1]; f.Server != fmt.Sprintf("ns%d.example.", servers-MaxEvictedFails) {
