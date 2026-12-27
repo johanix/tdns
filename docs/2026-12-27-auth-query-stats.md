@@ -1,9 +1,9 @@
 # Query statistics in tdns-auth
 
 **Date:** 2026-12-27
-**Status:** `off` and `basic`, and changing the level and the per-client rows
-at run time, are implemented on branch `claude/auth-stats-basic`. `zones` is
-not: the config and the API refuse it.
+**Status:** implemented: `off`, `basic` and changing things at run time in
+#1430, `zones` on branch `claude/auth-stats-zones`, stacked on it. The
+`dnsperf` runs of section 7 are not done.
 
 ## 1. The requirement
 
@@ -53,9 +53,10 @@ UPDATE are not counted. A zone transfer is one query, with the response
 code of its first message. A request whose TSIG fails is not counted on
 Do53 and DoT, as today.
 
-**`zones`.** A query is counted for the zone that answers it. A query
-that no configured zone answers, most of them REFUSED, is counted in one
-shared "no zone" row, so the rows add up to the server's own counters.
+**`zones`.** A query is counted for the zone its name is in, also when that
+zone's answer is an error. A query for a name in none of the server's
+zones, most of them REFUSED, is counted in one shared "no zone" row, so the
+rows add up to the server's own counters.
 Names that are asked for are never stored, so queries for junk names
 cannot use up memory.
 
@@ -83,7 +84,10 @@ authengine:
   through the same API, and `--client-stats` for the per-client rows.
 - **Not saved:** a level set at run time lasts until a restart, or a reload
   with another configured level. Both go back to the config.
-- **Reading:** `tdns-cli auth stats queries [-z zone] [--reset]`.
+- **Reading:** `tdns-cli auth stats queries [--by-zone] [-z zone] [--reset]`.
+  The zones' rows are sent only when asked for, so that a program that polls
+  the totals does not get 10,000 rows each time. A reset clears everything,
+  also with `-z`.
 
 Every report says which level is running, which one the config has, and
 when the period started. A program can then show "not counted" instead of
@@ -126,16 +130,25 @@ connection, and the HTTP/3 check must be made on the writer before it is
 wrapped.
 
 **Finding the zone.** `DefaultQueryHandler` already looks up the zone. With
-`zones` on it tells the wrapper which one it found. A DS query at a zone's
-apex counts for the parent when the parent answers it. No second lookup.
+`zones` on it tells the wrapper which one it found, and at the other levels
+it does not look for the wrapper. A DS query at a zone's
+apex counts for the parent when the parent answers it. No second lookup of
+the zone.
+
+**Counting for a zone.** With `zones` a query is counted once, in its
+zone's set or in the "no zone" one, and the server's totals are the sum of
+them. The sets are found by zone name in a map that is read without locks.
+A zone gets its set with its first query. A zone that is removed keeps it
+until the next reset, so that the rows still add up; a zone that is
+replaced, by a reload say, goes on with the one it had.
 
 **Changing level or resetting** swaps the pointer. A query in progress may
 then add to the old counters, and that count is lost. Today a reset waits
 for such queries. That needs two more shared writes for every query, which
 is not worth it.
 
-**Memory.** About 2 kB for `basic`. `zones` adds 2 kB per zone: 20 MB for
-10,000 zones.
+**Memory.** About 2 kB for `basic`. `zones` adds 2 kB for each
+zone that has had a query: at most 20 MB for 10,000 zones.
 
 ## 6. Measurements
 
@@ -160,8 +173,21 @@ that much CPU time.
 - The prototype's allocation can be avoided on Do53, where the truncating
   writer is already allocated and has room for the two values.
 
-This was a prototype of `off` and `basic` only. `zones` has not been
-measured, nor has anything on a real server.
+The finished code, with the handler also noting the zone of each query
+(`BenchmarkAuthStats`; same machine, a handler that does a little more than
+in the table above):
+
+| | 1 core | 8 cores | allocations |
+|---|---|---|---|
+| no counting code | 2.7 ns | 0.5 ns | 0 |
+| `off` | 5.4 ns | 1.7 ns | 0 |
+| `basic` | 23 ns | 18 ns | 1 (32 bytes) |
+| `zones` | 36 ns | 21 ns | 1 (32 bytes) |
+
+Noting the zone costs `off` between 1 and 2 ns: it has to look whether
+queries are counted per zone. The benchmark has one zone; with many, finding
+a zone's set costs more when it is no longer in the CPU's cache. Nothing has
+been measured on a real server.
 
 ## 7. What must hold before it is merged
 

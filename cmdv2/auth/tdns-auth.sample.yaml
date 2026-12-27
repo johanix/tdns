@@ -152,8 +152,9 @@ authengine:
    # notify-retry-interval: 10s
    # What the server counts about the queries it gets: off (the default) is
    # nothing; basic is queries per transport, replies per response code, and
-   # replies with the TC bit ("tdns-cli auth stats queries"). It can be
-   # changed on a running server with "tdns-cli auth stats level".
+   # replies with the TC bit ("tdns-cli auth stats queries"); zones is the
+   # same, and for each zone ("tdns-cli auth stats queries --by-zone"). It can
+   # be changed on a running server with "tdns-cli auth stats level".
    # stats:
    #    level: off
    # With client-stats enabled, queries are also counted per client and

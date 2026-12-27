@@ -6,13 +6,18 @@ package tdns
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"maps"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -203,7 +208,7 @@ func TestAuthStatsSet(t *testing.T) {
 	if rep := s.Counters(false); rep.Queries != 0 {
 		t.Errorf("%d queries, want a new period after off", rep.Queries)
 	}
-	for _, bad := range []string{"", "zones", "on"} {
+	for _, bad := range []string{"", "zone", "on"} {
 		if s.Set(&bad, nil) == nil {
 			t.Errorf("level %q accepted", bad)
 		}
@@ -344,7 +349,13 @@ func TestAuthStatsFullReload(t *testing.T) {
 // Run with -race. At one level and without resets, no query is missed.
 func TestAuthStatsUnderLoad(t *testing.T) {
 	s := statsAt("basic")
-	h := countAuthQueries(s, ctDo53UDP, answering(dns.RcodeSuccess))
+	zones := []*ZoneData{{ZoneName: "a.example."}, {ZoneName: "b.example."}, nil}
+	h := countAuthQueries(s, ctDo53UDP, func(w dns.ResponseWriter, r *dns.Msg) {
+		if zd := zones[rand.IntN(len(zones))]; zd != nil {
+			s.noteZone(w, zd)
+		}
+		answering(dns.RcodeSuccess)(w, r)
+	})
 	const goroutines, each = 8, 2000
 	load := func() {
 		var wg sync.WaitGroup
@@ -357,9 +368,14 @@ func TestAuthStatsUnderLoad(t *testing.T) {
 		}
 		wg.Wait()
 	}
-	load()
-	if rep := s.Counters(true); rep.Queries != goroutines*each || rep.Rcodes["NOERROR"] != goroutines*each {
-		t.Errorf("%d queries and %d NOERROR, want %d", rep.Queries, rep.Rcodes["NOERROR"], goroutines*each)
+	for _, level := range []string{"basic", "zones"} {
+		if err := s.Set(&level, nil); err != nil {
+			t.Fatal(err)
+		}
+		load()
+		if rep := s.Counters(true); rep.Queries != goroutines*each || rep.Rcodes["NOERROR"] != goroutines*each {
+			t.Errorf("%s: %d queries and %d NOERROR, want %d", level, rep.Queries, rep.Rcodes["NOERROR"], goroutines*each)
+		}
 	}
 
 	done := make(chan struct{})
@@ -371,9 +387,9 @@ func TestAuthStatsUnderLoad(t *testing.T) {
 				return
 			default:
 			}
-			level, clients := authStatsLevels[i%2], i%3 == 0
+			level, clients := authStatsLevels[i%3], i%3 == 0
 			_ = s.Set(&level, &clients)
-			s.Counters(i%5 == 0)
+			s.counters(i%5 == 0, true, nil)
 			s.State()
 		}
 	})
@@ -421,6 +437,23 @@ func TestAuthStatsLevelAPI(t *testing.T) {
 	if resp := call(StatsPost{Command: "queries"}); resp.Queries.Queries != 0 {
 		t.Errorf("after the reset: %+v", resp.Queries)
 	}
+	if resp := call(StatsPost{Command: "queries", Zones: []string{""}}); !resp.Error {
+		t.Error("queries for a zone with no name: no error")
+	}
+	zones := "zones"
+	call(StatsPost{Command: "set-level", Level: &zones})
+	countAuthQueries(s, ctDoT, func(w dns.ResponseWriter, r *dns.Msg) {
+		s.noteZone(w, &ZoneData{ZoneName: "a.example."})
+	})(&fakeRW{remote: tcpFrom("192.0.2.1")}, queryMsg())
+	for _, tc := range []struct {
+		sp   StatsPost
+		rows int
+	}{{StatsPost{}, 0}, {StatsPost{ByZone: true}, 1}, {StatsPost{Zones: []string{"a.example."}}, 1}, {StatsPost{Zones: []string{"b.example."}}, 0}} {
+		tc.sp.Command = "queries"
+		if resp := call(tc.sp); resp.Queries == nil || resp.Queries.Queries != 1 || len(resp.Queries.Zones) != tc.rows {
+			t.Errorf("%+v: %+v, want 1 query and %d zones", tc.sp, resp.Queries, tc.rows)
+		}
+	}
 	if resp := call(StatsPost{Command: "client-transports"}); resp.ClientTransports == nil || resp.ClientTransports.Clients != 1 {
 		t.Errorf("client-transports: %+v", resp.ClientTransports)
 	}
@@ -431,10 +464,107 @@ func TestAuthStatsLevelAPI(t *testing.T) {
 	}
 }
 
+// A query counts for the zone the handler finds its name in, through the
+// writers of the Do53 chain too, and a DS query at a zone's apex for the
+// parent if that is here. The zones and "no zone" add up to the total.
+func TestAuthStatsZones(t *testing.T) {
+	authApp(t)
+	parent := adoptParent(t, Conf.Internal.KeyDB) // parent.example.
+	receiver, _ := keyStateReceiver(t, Conf.Internal.KeyDB, parent.ZoneName)
+	const childName = "alpha.parent.example."
+	child := testZone(t, childName, keyStateChildZone)
+	failing := &ZoneData{ZoneName: "failing.example."} // holds nothing: SERVFAIL
+	idle := &ZoneData{ZoneName: "idle.example."}
+	registerZones(t, child, failing, idle)
+
+	s := statsAt("zones")
+	Conf.Internal.authStats.Store(s)
+	t.Cleanup(func() { Conf.Internal.authStats.Store(nil) })
+	h := do53Handler(false, createAuthDnsHandler(context.Background(), &Config{Internal: InternalConf{InternalDnsConf: InternalDnsConf{
+		QueryHandlers: map[uint16][]QueryHandlerFunc{0: {DefaultQueryHandler}}}}}),
+		func(h func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg) {
+			return countAuthQueries(s, ctDo53UDP, h)
+		})
+	askFor := func(name string, qtype uint16, keyState bool) *dns.Msg {
+		t.Helper()
+		q := new(dns.Msg).SetQuestion(name, qtype)
+		if keyState {
+			edns0.AttachKeyStateToResponse(q, &edns0.KeyStateOption{KeyID: 4242, KeyState: edns0.KeyStateInquiryKey})
+		}
+		w := &fakeRW{remote: udpFrom("192.0.2.1")}
+		h(w, q)
+		if w.written == nil {
+			t.Fatalf("%s %s: no reply", name, dns.TypeToString[qtype])
+		}
+		return w.written
+	}
+	askFor(childName, dns.TypeSOA, false)
+	askFor("NS.Alpha.Parent.Example.", dns.TypeA, false)
+	askFor("nx.alpha.parent.example.", dns.TypeA, false)
+	askFor(childName, dns.TypeDS, false)         // the parent's
+	askFor("parent.example.", dns.TypeDS, false) // no parent here: its own
+	askFor("www.failing.example.", dns.TypeA, false)
+	askFor("www.elsewhere.test.", dns.TypeA, false)
+	// The reply to this one goes through a writer of its own, without Unwrap.
+	wantKeyStateAnswer(t, askFor(childName, dns.TypeKEY, true), 4242, receiver)
+
+	rep := s.counters(false, true, nil)
+	got := map[string]uint64{"no zone": rep.NoZone.Queries}
+	var names []string
+	for _, z := range rep.Zones {
+		got[z.Zone] = z.Queries
+		names = append(names, z.Zone)
+	}
+	want := map[string]uint64{childName: 4, "parent.example.": 2, "failing.example.": 1, "no zone": 1}
+	if !maps.Equal(got, want) || !slices.IsSorted(names) {
+		t.Errorf("queries by zone %v (in the order %v), want %v, sorted", got, names, want)
+	}
+	if rep.Queries != 8 || rep.Transports["do53/udp"] != 8 || rep.Rcodes["NXDOMAIN"] != 1 || rep.Rcodes["SERVFAIL"] != 1 || rep.Rcodes["REFUSED"] != 1 {
+		t.Errorf("the server's counters do not add up its zones': %+v", rep.AuthCounters)
+	}
+	if rep.NoZone.Rcodes["REFUSED"] != 1 {
+		t.Errorf("no zone: %+v, want the REFUSED one", rep.NoZone)
+	}
+	if rep := s.Counters(false); rep.Zones != nil || rep.NoZone == nil || rep.Queries != 8 {
+		t.Errorf("without asking for zones: %+v", rep)
+	}
+
+	// Zones by name: one with queries, one without, one that is not here.
+	rep = s.counters(false, true, []string{"ALPHA.parent.example.", "idle.example.", "elsewhere.test."})
+	if len(rep.Zones) != 2 || rep.Zones[0].Zone != childName || rep.Zones[0].Queries != 4 || rep.Zones[1].Zone != "idle.example." || rep.Zones[1].Queries != 0 {
+		t.Errorf("zones by name: %+v", rep.Zones)
+	}
+
+	// A removed zone stays in the sum until the reset, which clears it all.
+	Zones.Remove("failing.example.")
+	if rep := s.counters(true, true, nil); rep.Queries != 8 || len(rep.Zones) != 3 {
+		t.Errorf("after a zone was removed: %d queries in %d zones, want 8 in 3", rep.Queries, len(rep.Zones))
+	}
+	if rep := s.counters(false, true, nil); rep.Queries != 0 || len(rep.Zones) != 0 || rep.NoZone == nil {
+		t.Errorf("after the reset: %+v", rep)
+	}
+
+	// At basic nothing is counted per zone, and changing to it starts anew.
+	basic := "basic"
+	if err := s.Set(&basic, nil); err != nil {
+		t.Fatal(err)
+	}
+	askFor(childName, dns.TypeSOA, false)
+	if rep := s.counters(false, true, nil); rep.Queries != 1 || rep.NoZone != nil || rep.Zones != nil {
+		t.Errorf("at basic: %+v", rep)
+	}
+}
+
 // What counting costs a query. "off" must stay within a few ns of "none".
 func BenchmarkAuthStats(b *testing.B) {
 	reply := new(dns.Msg)
+	zd := &ZoneData{ZoneName: "zone.example."}
 	handler := func(w dns.ResponseWriter, _ *dns.Msg) { _ = w.WriteMsg(reply) }
+	var stats atomic.Pointer[AuthStats]
+	inZone := func(w dns.ResponseWriter, _ *dns.Msg) {
+		stats.Load().noteZone(w, zd)
+		_ = w.WriteMsg(reply)
+	}
 	q := queryMsg()
 	q.SetEdns0(1232, false)
 	_ = edns0.AddPrivacyLevelToMessage(q, edns0.PrivacyNone)
@@ -442,12 +572,17 @@ func BenchmarkAuthStats(b *testing.B) {
 	for _, bc := range []struct {
 		name string
 		s    *AuthStats
-	}{{"none", nil}, {"off", statsAt("off")}, {"basic", statsAt("basic")}, {"client-stats", clients}} {
-		h := countAuthQueries(bc.s, ctDo53UDP, handler)
+		h    func(dns.ResponseWriter, *dns.Msg)
+	}{{"none", nil, handler}, {"off", statsAt("off"), inZone}, {"basic", statsAt("basic"), inZone},
+		{"zones", statsAt("zones"), inZone}, {"client-stats", clients, inZone}} {
+		h := countAuthQueries(bc.s, ctDo53UDP, bc.h)
 		b.Run(bc.name, func(b *testing.B) {
+			stats.Store(bc.s)
 			b.ReportAllocs()
 			b.RunParallel(func(pb *testing.PB) {
+				// Two writers with Unwrap around the listener's, as on Do53.
 				var w dns.ResponseWriter = discardWriter{&fakeRW{remote: udpFrom("192.0.2.1")}}
+				w = &truncatingResponseWriter{ResponseWriter: &truncatingResponseWriter{ResponseWriter: w}}
 				for pb.Next() {
 					h(w, q)
 				}

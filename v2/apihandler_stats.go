@@ -18,7 +18,8 @@ type StatsPost struct {
 	Command string   // queries | client-transports | level | set-level | notify-received | zone-sizes
 	Clients []string `json:"clients,omitempty"` // client-transports: addresses or prefixes to show; none: all
 	Reset   bool     `json:"reset,omitempty"`   // queries, client-transports: clear ALL of that report's counters after the snapshot
-	Zones   []string `json:"zones,omitempty"`   // notify-received, zone-sizes: the zones (FQDNs) to show; none: all
+	Zones   []string `json:"zones,omitempty"`   // queries, notify-received, zone-sizes: the zones (FQDNs) to show; none: all
+	ByZone  bool     `json:"by_zone,omitempty"` // queries: also show each zone's; naming zones says so too
 	// Level and ClientStats are what set-level sets, until a restart or a
 	// reload with another value in the config. One left out is not changed.
 	Level       *string `json:"level,omitempty"`
@@ -46,7 +47,8 @@ type StatsResponse struct {
 }
 
 // APIstats serves tdns-auth's statistics. queries is the server's query
-// counters; "reset" starts them again afterwards.
+// counters, and with "by_zone" or "zones" also the zones' own, which exist at
+// the level zones; "reset" starts them all again afterwards.
 //
 // client-transports is the queries per transport, with a row per client for
 // the first clients seen: "clients" only filters the rows returned; "reset"
@@ -96,7 +98,12 @@ func APIstats(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 			}
 			switch sp.Command {
 			case "queries":
-				resp.Queries = s.Counters(sp.Reset)
+				if msg := invalidStatsZone(sp.Zones); msg != "" {
+					resp.Error = true
+					resp.ErrorMsg = msg
+					return
+				}
+				resp.Queries = s.counters(sp.Reset, sp.ByZone || len(sp.Zones) > 0, sp.Zones)
 			case "set-level":
 				if err := s.Set(sp.Level, sp.ClientStats); err != nil {
 					resp.Error = true
