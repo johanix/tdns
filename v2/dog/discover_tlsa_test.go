@@ -71,13 +71,13 @@ func tlsaServer(t *testing.T, mode string, seen func(string)) (ports map[string]
 	answer := func(q *dns.Msg) *dns.Msg {
 		m := new(dns.Msg).SetReply(q)
 		m.RecursionAvailable = !strings.Contains(mode, "auth")
-		owner := "_dns.resolver.arpa."
+		owner, first := "_dns.resolver.arpa.", "h2" // and h2,h3 at the same port
 		if !m.RecursionAvailable {
-			owner = "_dns.localhost."
+			owner, first = "_dns.localhost.", "h2,h3" // it has one doh endpoint an address
 		}
 		rr := owner + " 60 IN SVCB 1 evil.example. ipv4hint=127.0.0.1 port=%d alpn="
 		if q.Question[0].Name == owner && !strings.Contains(mode, "nosignal") {
-			m.Answer = []dns.RR{mustRR(t, fmt.Sprintf(rr+"dot,doq", dox)), mustRR(t, fmt.Sprintf(rr+`h2,h3 dohpath="/q{?dns}"`, doh))}
+			m.Answer = []dns.RR{mustRR(t, fmt.Sprintf(rr+"dot,doq", dox)), mustRR(t, fmt.Sprintf(rr+first+` dohpath="/q{?dns}"`, doh)), mustRR(t, fmt.Sprintf(rr+`h2,h3 dohpath="/q{?dns}"`, doh))}
 		}
 		return m
 	}

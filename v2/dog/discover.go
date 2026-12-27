@@ -191,7 +191,7 @@ func (r *run) verifyByTLSA(ctx context.Context, res *discovery.Result, e *discov
 	e.SNI, e.Leaf, e.Verdict = name, certs[0], discovery.Verified
 	e.Note = "TLSA " + daneTLSAOwner(r.options, server, port)
 	for i, o := range res.Endpoints {
-		if o.Transport == e.Transport && o.Addr() == e.Addr() {
+		if o.Transport == e.Transport && o.Addr() == e.Addr() && slices.Equal(o.HTTP, e.HTTP) {
 			o.SNI, o.HTTPHost, o.Leaf, o.Verdict, o.Note = e.SNI, e.HTTPHost, e.Leaf, e.Verdict, e.Note
 			res.Endpoints[i] = o
 		}
