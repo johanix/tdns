@@ -1,4 +1,4 @@
-package tdns
+package dog
 
 import "testing"
 

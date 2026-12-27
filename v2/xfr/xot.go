@@ -327,3 +327,24 @@ func SPKISHA256(cert *x509.Certificate) string {
 	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	return base64.StdEncoding.EncodeToString(sum[:])
 }
+
+// NewTlsaRRProto builds a DANE-EE / SPKI / SHA-256 ("3 1 1") TLSA record for
+// cert at the given service name and port over proto, "tcp" or "udp": the
+// owner is _<port>._<proto>.<name>. A DoQ service's is _853._udp.<name>.
+func NewTlsaRRProto(name string, port uint16, proto string, cert *x509.Certificate) (*dns.TLSA, error) {
+	hash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+
+	tlsa := &dns.TLSA{
+		Usage:        3, // DANE-EE
+		Selector:     1, // SPKI
+		MatchingType: 1, // SHA-256
+		Certificate:  hex.EncodeToString(hash[:]),
+	}
+	tlsa.Hdr = dns.RR_Header{
+		Name:   fmt.Sprintf("_%d._%s.%s", port, proto, name),
+		Rrtype: dns.TypeTLSA,
+		Class:  dns.ClassINET,
+		Ttl:    120,
+	}
+	return tlsa, nil
+}

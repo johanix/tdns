@@ -4,14 +4,13 @@
 package tdns
 
 import (
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/xfr"
 	"github.com/miekg/dns"
 )
 
@@ -95,27 +94,7 @@ func tlsaDeleteRR(owner string) dns.RR {
 // given service name and port over TCP. The certificate association data is
 // the SHA-256 digest of the SubjectPublicKeyInfo, per the advertised Selector.
 func NewTlsaRR(name string, port uint16, cert *x509.Certificate) (*dns.TLSA, error) {
-	return NewTlsaRRProto(name, port, "tcp", cert)
-}
-
-// NewTlsaRRProto is NewTlsaRR for a service over proto, "tcp" or "udp": the
-// owner is _<port>._<proto>.<name>. A DoQ service's is _853._udp.<name>.
-func NewTlsaRRProto(name string, port uint16, proto string, cert *x509.Certificate) (*dns.TLSA, error) {
-	hash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-
-	tlsa := &dns.TLSA{
-		Usage:        3, // DANE-EE
-		Selector:     1, // SPKI
-		MatchingType: 1, // SHA-256
-		Certificate:  hex.EncodeToString(hash[:]),
-	}
-	tlsa.Hdr = dns.RR_Header{
-		Name:   fmt.Sprintf("_%d._%s.%s", port, proto, name),
-		Rrtype: dns.TypeTLSA,
-		Class:  dns.ClassINET,
-		Ttl:    120,
-	}
-	return tlsa, nil
+	return xfr.NewTlsaRRProto(name, port, "tcp", cert)
 }
 
 func parseCertificate(certPEM string) (*x509.Certificate, error) {

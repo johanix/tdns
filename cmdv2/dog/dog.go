@@ -21,11 +21,12 @@ import (
 
 	dogopts "dog/internal/options"
 	dogtransport "dog/internal/transport"
-	"github.com/johanix/tdns/v2"
+
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/johanix/tdns/v2/core/doh3"
 	"github.com/johanix/tdns/v2/dog"
 	edns0 "github.com/johanix/tdns/v2/edns0"
+	"github.com/johanix/tdns/v2/xfr"
 
 	"github.com/miekg/dns"
 	"github.com/quic-go/quic-go"
@@ -42,6 +43,7 @@ var server string
 var cfgFile string
 var trustAnchorFile string // -k / --trust-anchor
 var tsigKeyFlag string     // -y / --tsig : [algorithm:]name:secret (dig-compatible)
+var verbose, debug bool    // -v, -d
 var showVersion bool       // --version : print version + supported algorithms, then exit
 var ipv4Only bool          // -4 : use IPv4 only (dig-compatible)
 var ipv6Only bool          // -6 : use IPv6 only (dig-compatible)
@@ -185,7 +187,8 @@ See guide/app-dog.md for the long form.
 
 	Run: func(cmd *cobra.Command, args []string) {
 		if showVersion {
-			tdns.PrintVersionAndExit()
+			printVersion(os.Stdout)
+			return
 		}
 
 		var cleanArgs []string
@@ -326,7 +329,7 @@ See guide/app-dog.md for the long form.
 			options["opcode"] = "QUERY"
 		}
 
-		if tdns.Globals.Debug {
+		if debug {
 			fmt.Printf("*** Will send %s to server %s using transport %s, port %s\n",
 				options["opcode"], options["server"], options["transport"], options["port"])
 		}
@@ -359,7 +362,7 @@ See guide/app-dog.md for the long form.
 
 		for _, q := range queries {
 			qname, qtype := q.name, q.qtype
-			if tdns.Globals.Verbose {
+			if verbose {
 				fmt.Printf("*** %s for %s IN %s:\n", options["opcode"], qname, dns.TypeToString[qtype])
 			}
 
@@ -436,7 +439,7 @@ See guide/app-dog.md for the long form.
 					fmt.Printf("Zone transfer only supported over Do53/TCP and DoT, not %s\n", options["transport"])
 					os.Exit(1)
 				}
-				if err := tdns.ZoneTransferPrint(qname, upstream, serial, qtype, options, tsigName, tsigAlgo, tsigSecret, xferTLS); err != nil {
+				if err := dog.ZoneTransferPrint(os.Stdout, qname, upstream, serial, qtype, options, tsigName, tsigAlgo, tsigSecret, xferTLS, debug); err != nil {
 					os.Exit(1)
 				}
 
@@ -703,9 +706,9 @@ See guide/app-dog.md for the long form.
 				// The footer shows the address the query went to, which for a
 				// server given as a name only the connection knows.
 				if xres.RemoteAddr != "" {
-					options[tdns.OptionRemoteAddr] = xres.RemoteAddr
+					options[dog.OptionRemoteAddr] = xres.RemoteAddr
 				}
-				tdns.MsgPrint(res, server, elapsed, short, options)
+				dog.MsgPrint(os.Stdout, res, server, elapsed, short, options)
 				if tsigSigned && res != nil {
 					switch {
 					case err != nil:
@@ -742,12 +745,12 @@ func ExecuteContext(ctx context.Context) {
 func init() {
 	//	rootCmd.AddCommand(cli.VersionCmd)
 
-	rootCmd.PersistentFlags().BoolVarP(&tdns.Globals.Verbose, "verbose", "v", false, "Verbose mode")
-	rootCmd.PersistentFlags().BoolVarP(&tdns.Globals.Debug, "debug", "d", false, "Debugging output")
+	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Verbose mode")
+	rootCmd.PersistentFlags().BoolVarP(&debug, "debug", "d", false, "Debugging output")
 	rootCmd.PersistentFlags().BoolVar(&showVersion, "version", false, "print version and supported algorithms, then exit")
 	rootCmd.PersistentFlags().BoolVarP(&short, "short", "", false, "Only list RRs that are part of the Answer section")
 	rootCmd.PersistentFlags().StringVarP(&port, "port", "p", "53", "Port to send DNS query to")
-	rootCmd.PersistentFlags().StringVarP(&trustAnchorFile, "trust-anchor", "k", "", "Path to DNSSEC trust anchor file (zone-file format DS or DNSKEY records). Used by +sigchase, which prints the source it used. Default: read from "+tdns.DefaultImrCfgFile+" or fall back to compiled-in root KSK DS records.")
+	rootCmd.PersistentFlags().StringVarP(&trustAnchorFile, "trust-anchor", "k", "", "Path to DNSSEC trust anchor file (zone-file format DS or DNSKEY records). Used by +sigchase, which prints the source it used. Default: read from "+dog.DefaultImrCfgFile+" or fall back to compiled-in root KSK DS records.")
 	rootCmd.PersistentFlags().StringVarP(&tsigKeyFlag, "tsig", "y", "", "TSIG-sign the query. Format [algorithm:]name:secret (dig-compatible); algorithm defaults to hmac-sha256. Do53/Do53-TCP/DoT only.")
 	rootCmd.PersistentFlags().BoolVarP(&ipv4Only, "ipv4", "4", false, "Use IPv4 only (dig-compatible); cannot be combined with -6")
 	rootCmd.PersistentFlags().BoolVarP(&ipv6Only, "ipv6", "6", false, "Use IPv6 only (dig-compatible); cannot be combined with -4")
@@ -863,7 +866,7 @@ func addrFamilyFromFlags(v4, v6 bool) (core.AddrFamily, error) {
 
 // addrFamilyFromOptions is the family addrFamilyFromFlags stored in the option
 // map, where the code that is handed only the map (the zone-transfer printer in
-// package tdns, the TLSA lookup) finds it. Absent means no restriction. Run
+// v2/dog, the TLSA lookup) finds it. Absent means no restriction. Run
 // writes it from a validated family, so a bad value is a bug; it stops dog
 // rather than fall back to dual-stack, which is the one thing -4/-6 must never
 // do silently.
@@ -940,7 +943,7 @@ func parseTsigFlag(s string) (name, algo, secret string, err error) {
 // showDNSMessageTrace enables outbound/incoming DNS message printouts for
 // --verbose and --debug (the latter also prints lower-level parse tracing).
 func showDNSMessageTrace() bool {
-	return tdns.Globals.Verbose || tdns.Globals.Debug
+	return verbose || debug
 }
 
 // loadChaserAnchors resolves DS trust anchors via the standard priority
@@ -962,7 +965,7 @@ func loadChaserAnchors() ([]*dns.DS, string) {
 	taLogf := func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, ";; "+format+"\n", args...)
 	}
-	dss, keys, taSource := dog.LoadDefaultTrustAnchors(trustAnchorFile, tdns.DefaultImrCfgFile, taLogf)
+	dss, keys, taSource := dog.LoadDefaultTrustAnchors(trustAnchorFile, dog.DefaultImrCfgFile, taLogf)
 	for _, k := range keys {
 		if k.Flags&dns.SEP == 0 {
 			continue
@@ -971,7 +974,7 @@ func loadChaserAnchors() ([]*dns.DS, string) {
 			dss = append(dss, ds)
 		}
 	}
-	if tdns.Globals.Verbose {
+	if verbose {
 		fmt.Fprintf(os.Stderr, ";; trust anchor source: %s (%d DS records, %d DNSKEYs)\n", taSource, len(dss), len(keys))
 	}
 	return dss, fmt.Sprintf("%s (%d DS)", taSource, len(dss))
@@ -1070,7 +1073,7 @@ func exchangeWithTries(client *core.DNSClient, m *dns.Msg, server string, tries 
 		if err == nil || res != nil || attempt >= tries {
 			return res, xres, err
 		}
-		if tdns.Globals.Verbose {
+		if verbose {
 			fmt.Fprintf(os.Stderr, ";; attempt %d/%d failed: %v\n", attempt, tries, err)
 		}
 	}
@@ -1085,7 +1088,7 @@ func clientIdentityGiven(options map[string]string) bool {
 
 // buildDogTLSConfig returns the TLS config for an encrypted-transport dog
 // operation. With +pin/+cafile it builds a verifying config through
-// tdns.ClientTLSConfigForPeer (a synthetic PeerConf from the flags); with
+// xfr.ClientTLSConfig (a synthetic PeerConf from the flags); with
 // +tlsa it chase-validates the server's TLSA RRset from the root trust
 // anchors and pins the handshake to it. Without any verify flag it keeps
 // dog's historical InsecureSkipVerify behavior, with a warning.
@@ -1149,16 +1152,16 @@ func dogServerVerifyConfig(ctx context.Context, options map[string]string) (*tls
 		return dogDaneTLSConfig(ctx, server, port, options)
 	}
 
-	peer := tdns.PeerConf{
+	peer := xfr.PeerConf{
 		Addr:      net.JoinHostPort(server, port),
-		Key:       tdns.NOKEY,
-		Transport: tdns.TransportDoT,
+		Key:       xfr.NOKEY,
+		Transport: xfr.TransportDoT,
 	}
 	if options["pins"] != "" {
-		peer.TLSAuth = tdns.TLSAuthPin
+		peer.TLSAuth = xfr.TLSAuthPin
 		peer.Pins = strings.Split(options["pins"], ",")
 	} else {
-		peer.TLSAuth = tdns.TLSAuthPKIX
+		peer.TLSAuth = xfr.TLSAuthPKIX
 		peer.CAFile = options["cafile"]
 		if net.ParseIP(server) != nil {
 			// PKIX against an IP literal matches the cert's IP SANs; a
@@ -1166,8 +1169,7 @@ func dogServerVerifyConfig(ctx context.Context, options map[string]string) (*tls
 			fmt.Fprintf(os.Stderr, ";; note: server %s is an IP literal — PKIX will match the certificate's IP SANs (a name-mismatch failure usually means the cert lacks this IP SAN)\n", server)
 		}
 	}
-	conf := &tdns.Config{}
-	return conf.ClientTLSConfigForPeer(peer)
+	return xfr.ClientTLSConfig(peer, nil, nil, nil)
 }
 
 // dogDaneTLSConfig implements +tlsa: fetch and chain-validate (from the root
@@ -1202,7 +1204,7 @@ func dogDaneTLSConfig(ctx context.Context, server, port string, options map[stri
 		return nil, fmt.Errorf("+tlsa: TLSA RRset for %s is not provably secure; refusing (fail closed)", owner)
 	}
 	tlsaRRs := res.Leaf.RRset.RRs
-	if tdns.Globals.Verbose {
+	if verbose {
 		for _, rr := range tlsaRRs {
 			fmt.Fprintf(os.Stderr, ";; validated TLSA: %s\n", rr.String())
 		}
@@ -1219,7 +1221,7 @@ func dogDaneTLSConfig(ctx context.Context, server, port string, options map[stri
 			}
 			for _, rr := range tlsaRRs {
 				if tlsa, ok := rr.(*dns.TLSA); ok {
-					if err := tdns.VerifyCertAgainstTlsaRR(tlsa, cs.PeerCertificates[0]); err == nil {
+					if err := xfr.VerifyCertAgainstTlsaRR(tlsa, cs.PeerCertificates[0]); err == nil {
 						return nil
 					}
 				}
@@ -1254,7 +1256,7 @@ func showServerPin(options map[string]string) {
 	leaf := certs[0]
 	fmt.Printf(";; server:  %s\n", addr)
 	fmt.Printf(";; subject: %s\n", leaf.Subject)
-	fmt.Printf(";; SPKI pin (for pins: / +pin=): %s\n", tdns.SPKISHA256(leaf))
+	fmt.Printf(";; SPKI pin (for pins: / +pin=): %s\n", xfr.SPKISHA256(leaf))
 	if portNum, perr := strconv.ParseUint(port, 10, 16); perr == nil {
 		if tlsa, terr := showpinTLSA(options, server, uint16(portNum), leaf); terr == nil {
 			fmt.Printf(";; TLSA:    %s\n", tlsa.String())
@@ -1265,7 +1267,7 @@ func showServerPin(options map[string]string) {
 // showpinTLSA is the TLSA 3-1-1 record for leaf at the service +showpin
 // reached, under the owner +tlsa looks up (tlsaProto).
 func showpinTLSA(options map[string]string, server string, port uint16, leaf *x509.Certificate) (*dns.TLSA, error) {
-	return tdns.NewTlsaRRProto(dns.Fqdn(server), port, tlsaProto(options), leaf)
+	return xfr.NewTlsaRRProto(dns.Fqdn(server), port, tlsaProto(options), leaf)
 }
 
 // tlsaProto is the protocol label of the TLSA owner for the service the
@@ -1528,7 +1530,7 @@ func ProcessOptions(options map[string]string, ucarg, arg string) (map[string]st
 	case "+SIGCHASE", "+SIGCHA", "+SC":
 		// drill-style: walk the DNSSEC chain for the qname/qtype and
 		// emit a per-link verdict tree. Dispatches into the chase
-		// library in tdns/v2/chase.go instead of the normal query
+		// library in tdns/v2/dog instead of the normal query
 		// path. Verifies each (parent DS) <-> (child KSK) <-> (DNSKEY
 		// RRset signature) link and the final leaf RRSIG against the
 		// deepest zone's keys.

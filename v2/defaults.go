@@ -3,7 +3,11 @@
  */
 package tdns
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/johanix/tdns/v2/dog"
+)
 
 const (
 	DogCfgFile = "/etc/axfr.net/dog.yaml"
@@ -11,7 +15,7 @@ const (
 	// Legacy constants for backward compatibility
 	// New code should use GetDefaultConfigFile() instead
 	DefaultCliCfgFile = "/etc/tdns/tdns-cli.yaml"
-	DefaultImrCfgFile = "/etc/tdns/tdns-imr.yaml"
+	DefaultImrCfgFile = dog.DefaultImrCfgFile
 
 	DefaultAuthCfgFile = "/etc/tdns/tdns-auth.yaml"
 
