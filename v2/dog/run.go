@@ -11,11 +11,13 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/core/discovery"
 	edns0 "github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
@@ -33,6 +35,12 @@ type Request struct {
 	TrustAnchorFile    string // -k
 	TsigKey            string // -y: [algorithm:]name:secret
 	Verbose, Debug     bool   // -v, -d
+
+	// Resolver is the IP address of the system's resolver, for a caller on a
+	// system without /etc/resolv.conf, which is where dog looks when it is
+	// "". It is asked when Args name no server, and by +tlsa and +discover
+	// beside the server.
+	Resolver string
 }
 
 // Query is one question: the name, and the type to ask for.
@@ -42,7 +50,8 @@ type Query struct {
 }
 
 // Result is what came of one query. A zone transfer leaves neither a Msg nor
-// a Chain: its records are only printed.
+// a Chain: its records are only printed. +showpin, and +discover without a
+// name, send no query: their one Result has the Pin or the Discovery only.
 type Result struct {
 	Query      Query
 	Msg        *dns.Msg     // the response
@@ -51,6 +60,9 @@ type Result struct {
 	Server     string // as asked for, or as +discover chose it
 	RemoteAddr string // the ip:port that answered, if known
 	Transport  string // Do53, Do53-TCP, DoT, DoH or DoQ
+
+	Discovery *discovery.Result // what +discover found
+	Pin       string            // +showpin: the server's pin, as +pin= takes it
 }
 
 // run is a Request being run.
@@ -154,10 +166,17 @@ func (r *run) do(ctx context.Context) ([]Result, error) {
 		options[core.OptionAddrFamily] = r.family.Suffix()
 	}
 
+	// Discovery and -4/-6 take an address only, without brackets or a port.
+	if r.Resolver != "" {
+		if _, err := netip.ParseAddr(r.Resolver); err != nil {
+			return nil, r.fail(fmt.Errorf("the system's resolver %q is not an IP address", r.Resolver))
+		}
+	}
+
 	if options["server"] == "" {
 		// With -4/-6 the default server is the first nameserver of that
 		// family: dig does the same with its resolv.conf list.
-		server, err := ParseResolvConfFamily(r.family)
+		server, err := r.systemResolver()
 		if err != nil {
 			fmt.Fprintln(r.out, err)
 			return nil, err
@@ -210,13 +229,17 @@ func (r *run) do(ctx context.Context) ([]Result, error) {
 	if err := checkDiscoverOptions(options, rrtype); err != nil {
 		return nil, r.fail(err)
 	}
+	var discovered *discovery.Result
 	if discover {
 		// A query is a name or an -x address.
-		if err := r.discover(ctx, len(queries) > 0); err != nil {
-			return nil, r.fail(err)
+		if discovered, err = r.discover(ctx, len(queries) > 0); err != nil {
+			err = r.fail(err)
 		}
-		if len(queries) == 0 {
-			return nil, nil
+		if err != nil || len(queries) == 0 {
+			if discovered == nil {
+				return nil, err
+			}
+			return []Result{{Discovery: discovered}}, err
 		}
 	}
 
@@ -224,7 +247,11 @@ func (r *run) do(ctx context.Context) ([]Result, error) {
 	// (and TLSA 3-1-1 record) and exit. Bootstrap helper for pins: config
 	// and TLSA publication.
 	if options["showpin"] == "true" {
-		return nil, r.showServerPin(ctx)
+		pin, err := r.showServerPin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return []Result{{Pin: pin}}, nil
 	}
 
 	var results []Result
@@ -247,11 +274,23 @@ func (r *run) do(ctx context.Context) ([]Result, error) {
 			res, err = r.query(ctx, q)
 		}
 		if err != nil {
+			if len(results) == 0 && discovered != nil {
+				results = []Result{{Discovery: discovered}}
+			}
 			return results, err
 		}
+		res.Discovery = discovered
 		results = append(results, res)
 	}
 	return results, nil
+}
+
+// systemResolver is the resolver the system uses, of the run's family.
+func (r *run) systemResolver() (string, error) {
+	if r.Resolver == "" {
+		return ParseResolvConfFamily(r.family)
+	}
+	return r.Resolver, checkServerFamily(r.family, r.Resolver)
 }
 
 // warnCleartext warns when strict privacy was asked for and t is not

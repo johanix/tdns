@@ -69,6 +69,7 @@ type ChainLeaf struct {
 	Qtype uint16
 	RRset *core.RRset // nil when the name has no records of the type
 	Rcode int         // the rcode of the answer: NOERROR or NXDOMAIN
+	Err   error       // the query failed: there is no answer, and no Rcode
 	// Proof holds the NSEC and NSEC3 records, without their RRSIGs, that a
 	// negative answer was judged with.
 	Proof  []dns.RR
@@ -705,6 +706,7 @@ func (w *chainWalk) judgeKeys(link *ChainLink) {
 func (w *chainWalk) judgeLeaf(name string, qtype uint16, ans chaseAnswer, chain []*ChainLink) ChainLeaf {
 	leaf := ChainLeaf{Qname: name, Qtype: qtype, Rcode: ans.rcode}
 	if ans.err != nil {
+		leaf.Err = ans.err
 		leaf.Status = ChainStatusIndeterminate
 		leaf.Notes = append(leaf.Notes, fmt.Sprintf("answer query failed: %v", ans.err))
 		return leaf
