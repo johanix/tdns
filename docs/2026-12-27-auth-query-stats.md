@@ -70,15 +70,17 @@ authengine:
 ```
 
 - **Default:** `off` (decided 2026-12-27).
-- **Reload:** applies the configured level.
+- **Reload:** applies the configured level only when it is not the one the
+  previous load of the config had. A reload for some other reason leaves a
+  level set at run time alone (decided 2026-12-27).
 - **API:** the level is shown and set through `/stats`. This is the main way
   to change it: the most likely one to do so is tdns-console, so that
   nobody has to log in to the nameserver. Reading it is allowed for a
   `read-only` client; setting it needs `read-write`, as reload does.
 - **Command:** `tdns-cli auth stats level [off|basic|zones]` does the same
   through the same API.
-- **Not saved:** a level set at run time lasts until the next reload or
-  restart, which goes back to the config (decided 2026-12-27).
+- **Not saved:** a level set at run time lasts until a restart, or a reload
+  with another configured level. Both go back to the config.
 - **Reading:** `tdns-cli auth stats queries [-z zone] [--reset]`.
 
 Every report says which level is running, which one the config has, and
@@ -86,7 +88,8 @@ when the period started. A program can then show "not counted" instead of
 0 when the level is `off`, and that a level is only temporary. The reply to
 setting a level says the same, so the caller sees what it got.
 
-The per-client switch is shown and set the same way, by the same roles.
+The per-client switch is shown and set the same way, by the same roles, and
+a reload treats it the same way.
 
 Going to `off` frees the counters. Going from `basic` to `zones` starts a
 new period, so that the zones and the total cover the same time.
@@ -170,6 +173,8 @@ measured, nor has anything on a real server.
 3. Tests that the level can be changed and the counters reset while
    queries are being answered, under the race detector, and that the rows
    of `zones` add up to the total.
+4. Tests that a reload with the same configured level keeps one set at run
+   time, and that a reload with another level applies it.
 
 ## 8. What changes for others
 
@@ -181,5 +186,5 @@ measured, nor has anything on a real server.
   that are always counted today. With `off` there are none, so its `summary`
   report needs the level, and a graph should have a gap rather than zeros.
 - tdns-console gets two more actions: the level and the per-client rows.
-  Its reload button also puts them back to what the config says. It should
-  say so when a server runs at another level than its config.
+  It should say so when a server runs at another level than its config,
+  since a restart will change it back.
