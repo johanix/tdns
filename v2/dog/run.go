@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -35,7 +36,7 @@ type Request struct {
 	TsigKey            string // -y: [algorithm:]name:secret
 	Verbose, Debug     bool   // -v, -d
 
-	// Resolver is the address of the system's resolver, for a caller on a
+	// Resolver is the IP address of the system's resolver, for a caller on a
 	// system without /etc/resolv.conf, which is where dog looks when it is
 	// "". It is asked when Args name no server, and by +tlsa and +discover
 	// beside the server.
@@ -163,6 +164,13 @@ func (r *run) do(ctx context.Context) ([]Result, error) {
 	}
 	if r.family != core.FamilyAny {
 		options[core.OptionAddrFamily] = r.family.Suffix()
+	}
+
+	// Discovery and -4/-6 take an address only, without brackets or a port.
+	if r.Resolver != "" {
+		if _, err := netip.ParseAddr(r.Resolver); err != nil {
+			return nil, r.fail(fmt.Errorf("the system's resolver %q is not an IP address", r.Resolver))
+		}
 	}
 
 	if options["server"] == "" {
