@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -55,5 +56,33 @@ func TestPingServiceName(t *testing.T) {
 		if tc.want == "" && strings.Contains(w.Body.String(), "ServiceName") {
 			t.Errorf("an empty service name is in the reply: %s", w.Body.String())
 		}
+	}
+}
+
+// Pings can come at the same time: each gets a count of its own.
+func TestPingCountsConcurrentPings(t *testing.T) {
+	const n = 50
+	h := APIping(nil)
+	counts := make(chan int, n)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			h(w, httptest.NewRequest("POST", "/api/v1/ping", strings.NewReader(`{"Pings":1}`)))
+			var pr PingResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &pr); err != nil {
+				t.Errorf("reply: %v", err)
+			}
+			counts <- pr.Pongs
+		})
+	}
+	wg.Wait()
+	close(counts)
+	seen := map[int]bool{}
+	for c := range counts {
+		if seen[c] {
+			t.Errorf("two pings were given the count %d", c)
+		}
+		seen[c] = true
 	}
 }
