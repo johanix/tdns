@@ -5,6 +5,8 @@
 package tdns
 
 import (
+	"runtime"
+	"runtime/debug"
 	"testing"
 	"unsafe"
 
@@ -33,6 +35,11 @@ func TestDo53HandlerStackGrownOnce(t *testing.T) {
 	}
 	h := do53Handler(false, auth, nil)
 	w, r := &fakeRW{remote: udpFrom("192.0.2.1")}, queryMsg()
+
+	// The garbage collector may shrink a stack, which moves it too. So no new
+	// collection starts, and one that is running is finished first.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	runtime.GC()
 
 	// As miekg/dns does it: a new goroutine for the query.
 	done := make(chan struct{})

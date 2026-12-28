@@ -27,7 +27,8 @@ func growStackFirst(next func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWr
 }
 
 // growStack has a frame of do53StackBytes, so calling it grows the stack to
-// hold that. The stack stays grown when it returns.
+// hold that. The stack stays grown when it returns, unless the garbage
+// collector happens to shrink it.
 //
 //go:noinline
 func growStack() {
