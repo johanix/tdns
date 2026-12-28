@@ -75,8 +75,7 @@ authengine:
   less than the totals that were always counted before, and with it every
   server has its counters from the start. `off` is for those who want the
   last of the cost gone, and to rule the counters out when looking for a
-  fault. The `dnsperf` runs of section 7 have to bear out what `basic`
-  costs.
+  fault.
 - **Reload:** applies the configured level only when it is not the one the
   previous load of the config had. A reload for some other reason leaves a
   level set at run time alone (decided 2026-12-27).
@@ -165,8 +164,32 @@ that much CPU time.
 - The prototype's allocation can be avoided on Do53, where the truncating
   writer is already allocated and has room for the two values.
 
-This was a prototype of `off` and `basic` only. `zones` has not been
-measured, nor has anything on a real server.
+This was a prototype of `off` and `basic` only.
+
+**On a real server** (2026-12-28). `dnsperf` against a tdns-auth on Linux
+with one core and one socket, on machine L16 of
+`2026-08-29-do53-udp-performance.md`. All five builds have that document's
+change of 2026-12-28 (#1435), which grows the stack of a query's goroutine
+once. Six builds of each with different code layouts, 36 interleaved rounds,
+no query lost. The table shows the CPU time per query, and what it is more
+than with no counting code (95% interval):
+
+| | 10 zones | | 10,000 zones | |
+|---|---|---|---|---|
+| no counting code | 11.43 us | | 13.22 us | |
+| the counters before this change, always on | 11.52 | +0.11 ± 0.08 | 13.37 | +0.14 ± 0.12 |
+| `off` | 11.42 | 0.00 ± 0.08 | 13.23 | +0.02 ± 0.05 |
+| `basic` | 11.53 | +0.12 ± 0.09 | 13.37 | +0.11 ± 0.07 |
+| `zones` | 11.68 | +0.26 ± 0.08 | 13.50 | +0.28 ± 0.09 |
+
+- `off` cannot be told apart from no counting code.
+- `basic` costs what the counters before it did on one core, about 1%, and
+  `zones` about 2%.
+- The `off`, `basic` and `zones` rows are from the code with all three
+  levels. The code with only `off` and `basic` gave the same for those two.
+- Without #1435 `off` cost 1-2% more than no counting code. That was not
+  the counting: any function added to the call chain made the copying of
+  the stack dearer.
 
 ## 7. What must hold before it is merged
 
@@ -175,7 +198,7 @@ measured, nor has anything on a real server.
 2. `dnsperf` against a real tdns-auth on Linux, as in the performance
    document, with interleaved runs of: no counting code, today's code,
    `off`, `basic` and `zones`. `off` cannot be told apart from no counting
-   code. Those runs drift by about 2%, so the benchmark covers anything
+   code. *(Holds, see section 6.)* Those runs drift by about 2%, so the benchmark covers anything
    smaller. #1428 must be fixed first: it makes a query cost more the
    more zones there are, and would hide the differences.
 3. Tests that the level can be changed and the counters reset while
