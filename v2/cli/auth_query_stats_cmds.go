@@ -112,7 +112,7 @@ func formatAuthStatsState(st tdns.AuthStatsState) string {
 		if now == conf {
 			return fmt.Sprintf("%-13s %s\n", name+":", now)
 		}
-		return fmt.Sprintf("%-13s %s (until a restart: the config says %s)\n", name+":", now, conf)
+		return fmt.Sprintf("%-13s %s (not saved: the config says %s)\n", name+":", now, conf)
 	}
 	return line("level", st.Level, st.ConfigLevel) + line("client-stats", onOff(st.ClientStats), onOff(st.ConfigClientStats))
 }
@@ -124,6 +124,9 @@ func formatAuthCounters(resp tdns.StatsResponse) string {
 		return "Queries are not counted: the level is off. \"stats level basic\" turns it on.\n"
 	}
 	var b strings.Builder
+	if st := resp.State; st != nil && st.Level != st.ConfigLevel {
+		fmt.Fprintf(&b, "The level %s is not saved: the config says %s.\n", st.Level, st.ConfigLevel)
+	}
 	fmt.Fprintf(&b, "%d queries since %s\n\n", rep.Queries, rep.Since.Format("2006-01-02 15:04:05"))
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
 	row := func(name string, n uint64) {

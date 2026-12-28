@@ -447,6 +447,7 @@ func TestARefusedReloadKeepsTheAccessFile(t *testing.T) {
 	conf.Internal.ApiAccess = &apiAccessHolder{}
 	conf.Internal.ServerErrors = NewServerErrorRegistry()
 	conf.ApiServer = ApiServerConf{Socket: "/var/run/tdns/tdns-auth.sock", AccessFile: access}
+	conf.AuthEngine.Stats.Level = "off"
 	if msg := conf.reloadApiAccess(); !strings.Contains(msg, "Access file reloaded") {
 		t.Fatalf("access file at start: %q", msg)
 	}
@@ -463,6 +464,9 @@ listeners:
 	}
 	if conf.ApiServer.AccessFile != access || conf.ApiServer.Socket != "/var/run/tdns/tdns-auth.sock" {
 		t.Errorf("the refused reload left access-file %q, socket %q", conf.ApiServer.AccessFile, conf.ApiServer.Socket)
+	}
+	if l := conf.AuthEngine.Stats.Level; l != "off" {
+		t.Errorf("the refused reload left the statistics level %q, want off", l)
 	}
 	// What a SIGHUP does next: the access file stays in force.
 	if msg := conf.reloadApiAccess(); !strings.Contains(msg, "Access file reloaded") {
