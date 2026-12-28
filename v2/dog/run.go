@@ -84,6 +84,8 @@ type run struct {
 	// nil when +discover is not in use, or chose udp.
 	discoveredTLS  *tls.Config
 	discoveredOpts []core.DNSClientOption
+
+	tlsaClient core.DNSClienter // asks for the TLSA records; nil for a Do53 client
 }
 
 // Run does what the request asks and writes what dog prints to out and

@@ -140,7 +140,7 @@ $ dog -4 @ns1.example.com www.example.com AAAA
 | `+cert=<file>`, `+key=<file>` | Present a client certificate (XoT / mutual DoT); needs an encrypted transport |
 | `+cafile=<file>` | Verify the server cert against a PEM CA bundle (encrypted transport) |
 | `+pin=<spki-b64>` | Verify the server cert by SPKI pin (encrypted transport) |
-| `+tlsa` | DANE-verify the server cert against `_port._tcp.<server>` (encrypted transport) |
+| `+tlsa` | DANE-verify the server cert against `_port._tcp.<server>`, `_udp` for DoQ and HTTP/3 (encrypted transport, or `+discover`) |
 | `+showpin` | Print the server cert's SPKI pin (for use with `+pin=`/`pins:`) |
 | `+discover` | Ask `@server` which transports it offers and print what it finds; with a query, send it over the encrypted endpoint with the largest share. See [Transport discovery](#transport-discovery) |
 | `+discover=udp\|dot\|doq\|doh\|h3` | The same, but send the query over that transport: `doh` is DoH over HTTP/2, `h3` DoH over HTTP/3 at an endpoint that offers `h3` |
@@ -241,11 +241,27 @@ it used:
 
 `+discover` picks the transport, so it is refused beside `+tcp`, `+dot`,
 `+doh`, `+doq`, `+h3` (use `+discover=h3`) or a URL scheme, and it verifies by RFC 9462, so it is refused
-beside `+pin=` and `+tlsa`. `+cafile=` gives the verdict its roots, and
+beside `+pin=`. `+cafile=` gives the verdict its roots, and
 that is all: it does not make dog refuse an endpoint that fails. That one
 is used with a warning unless `+ddrstrict` refuses it, and with no signal
 at all the query goes over udp. It is for queries: not for `+sigchase`, `+showpin` or zone transfers. `-4`/`-6` and
 `+time=` apply to discovery too.
+
+With `+tlsa` the endpoint the query goes over is verified by its TLSA record
+instead, looked up and DNSSEC-validated as `+tlsa` does without discovery:
+
+```
+dog @dns.example.net www.example.com AAAA +discover +tlsa
+```
+
+The record is the one at `_<port>._tcp.<server>`, or `_udp` for DoQ and
+HTTP/3, for the port discovery found and the name `@server` was given by. The
+name in the discovery answer is not used: that answer is not validated, and
+whoever forged it could name a zone of their own. So `@server` must be a name,
+not an address. The query is not sent when the record is missing, does not
+validate or does not match, or when discovery finds only udp. The endpoint is
+reported as verified, with the name of the record; the others keep the verdict
+of RFC 9462. A query is needed, and `+cafile=` and `+ddrstrict` are refused.
 
 ## DNSSEC chain validation
 

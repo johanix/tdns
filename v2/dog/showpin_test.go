@@ -121,7 +121,7 @@ func TestShowpinFetchesTheCertificate(t *testing.T) {
 			go func() { <-c.Context().Done() }()
 		}
 	}()
-	certs, err := fetchServerCerts(context.Background(), map[string]string{"transport": "DoH", "h3": "true"}, core.FamilyAny, "127.0.0.1", ln.Addr().String())
+	certs, err := fetchServerCerts(context.Background(), map[string]string{"transport": "DoH", "h3": "true"}, core.FamilyAny, &tls.Config{InsecureSkipVerify: true}, ln.Addr().String())
 	if err != nil || len(certs) == 0 || !certs[0].Equal(mustLeaf(t, cert)) {
 		t.Fatalf("over QUIC: %d certificates, %v", len(certs), err)
 	}
@@ -140,11 +140,11 @@ func TestShowpinFetchesTheCertificate(t *testing.T) {
 			go func() { _ = c.(*tls.Conn).Handshake(); c.Close() }()
 		}
 	}()
-	certs, err = fetchServerCerts(context.Background(), map[string]string{"transport": "DoH"}, core.FamilyAny, "127.0.0.1", tl.Addr().String())
+	certs, err = fetchServerCerts(context.Background(), map[string]string{"transport": "DoH"}, core.FamilyAny, &tls.Config{InsecureSkipVerify: true}, tl.Addr().String())
 	if err != nil || len(certs) == 0 || !certs[0].Equal(mustLeaf(t, cert)) {
 		t.Fatalf("DoH over TCP: %d certificates, %v", len(certs), err)
 	}
-	if _, err := fetchServerCerts(context.Background(), map[string]string{"transport": "DoT"}, core.FamilyAny, "127.0.0.1", tl.Addr().String()); err == nil {
+	if _, err := fetchServerCerts(context.Background(), map[string]string{"transport": "DoT"}, core.FamilyAny, &tls.Config{InsecureSkipVerify: true}, tl.Addr().String()); err == nil {
 		t.Error("ALPN dot got past a listener that offers h2 and http/1.1 only; the test proves nothing")
 	}
 }

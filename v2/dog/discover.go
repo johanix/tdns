@@ -44,8 +44,9 @@ const (
 
 // checkDiscoverOptions refuses what +discover cannot be combined with. It
 // picks the transport, so a transport given another way, by an option or a
-// URL scheme (udp:// too), is refused rather than silently overridden; it verifies by RFC 9462, so +pin= and +tlsa are
-// refused; and it is for the plain query path only.
+// URL scheme (udp:// too), is refused rather than silently overridden; it
+// verifies by RFC 9462, or with +tlsa by the TLSA record of the name @server
+// was given by, so +pin= is refused; and it is for the plain query path only.
 func checkDiscoverOptions(options map[string]string, rrtype uint16) error {
 	_, disc := options["discover"]
 	if !disc {
@@ -63,10 +64,19 @@ func checkDiscoverOptions(options map[string]string, rrtype uint16) error {
 	if t := options["transport"]; t != "" && t != "Do53" {
 		return fmt.Errorf("+discover picks the transport; give it as +discover=<transport>, not as %s", t)
 	}
-	if options["pins"] != "" || options["tlsa"] == "true" {
-		return fmt.Errorf("+discover judges a resolver's endpoints by RFC 9462; not with +pin= or +tlsa")
+	if options["pins"] != "" {
+		return fmt.Errorf("+discover judges a resolver's endpoints by RFC 9462; not with +pin=")
 	}
+	tlsa := options["tlsa"] == "true"
 	switch {
+	case tlsa && net.ParseIP(options["server"]) != nil:
+		// A name from the answer would not do: whoever forged the answer
+		// can name a zone of their own, with a TLSA record that validates.
+		return fmt.Errorf("+discover with +tlsa needs @server by NAME, not the address %s", options["server"])
+	case tlsa && options["cafile"] != "":
+		return fmt.Errorf("+discover: choose ONE of +tlsa, +cafile=")
+	case tlsa && options["ddrstrict"] == "true":
+		return fmt.Errorf("+ddrstrict is about RFC 9462; not with +discover +tlsa, which refuses what the TLSA record does not verify")
 	case options["sigchase"] == "true":
 		return fmt.Errorf("+discover is not for +sigchase")
 	case options["showpin"] == "true":
@@ -87,6 +97,10 @@ func checkDiscoverOptions(options map[string]string, rrtype uint16) error {
 func (r *run) discover(ctx context.Context, sendQuery bool) (*discovery.Result, error) {
 	options := r.options
 	server := options["server"]
+	tlsa := options["tlsa"] == "true"
+	if tlsa && !sendQuery {
+		return nil, fmt.Errorf("+discover with +tlsa verifies the endpoint a query goes over; give a name to query")
+	}
 	port, err := strconv.Atoi(options["port"])
 	if err != nil {
 		return nil, fmt.Errorf("port %q is not valid: %v", options["port"], err)
@@ -129,16 +143,60 @@ func (r *run) discover(ctx context.Context, sendQuery bool) (*discovery.Result, 
 	if err != nil {
 		return nil, fmt.Errorf("discover %s: %w", server, err)
 	}
-	printReport(r.out, res)
 	if !sendQuery {
+		printReport(r.out, res)
 		return res, nil
 	}
 	want := options["discover"]
 	e, err := chooseEndpoint(res, want)
+	if err == nil && tlsa {
+		err = r.verifyByTLSA(ctx, res, &e, server, want == discoverH3)
+	}
+	printReport(r.out, res)
 	if err != nil {
 		return res, err
 	}
 	return res, r.applyEndpoint(e, want == discoverH3)
+}
+
+// verifyByTLSA checks the certificate at e against the validated TLSA RRset
+// of server, the name the user gave, for e's port and transport. When it
+// matches, e is verified, in res too, and applyEndpoint pins the query's
+// connection to that certificate.
+func (r *run) verifyByTLSA(ctx context.Context, res *discovery.Result, e *discovery.Endpoint, server string, h3 bool) error {
+	if e.Transport == discovery.KindUDP {
+		return fmt.Errorf("+tlsa needs an encrypted endpoint, and discovery chose udp")
+	}
+	r.options["transport"] = discoverTransports[e.Transport]
+	if h3 {
+		r.options["h3"] = "true"
+	}
+	port := strconv.Itoa(e.Port)
+	cfg, err := r.daneTLSConfig(ctx, server, port)
+	if err == nil {
+		err = attachClientCert(cfg, r.options)
+	}
+	if err != nil {
+		return err
+	}
+	name := strings.TrimSuffix(server, ".")
+	cfg.ServerName, cfg.MinVersion = name, tls.VersionTLS12
+	certs, err := fetchServerCerts(ctx, r.options, r.family, cfg, e.Addr())
+	if err != nil {
+		return fmt.Errorf("+tlsa: %s %s: %w", e.Transport, e.Addr(), err)
+	}
+	if e.HTTPHost == e.SNI { // not the address that DDR has there
+		e.HTTPHost = name
+	}
+	e.SNI, e.Leaf, e.Verdict = name, certs[0], discovery.Verified
+	e.Note = "TLSA " + daneTLSAOwner(r.options, server, port)
+	for i, o := range res.Endpoints {
+		if o.Transport == e.Transport && o.Addr() == e.Addr() && slices.Equal(o.HTTP, e.HTTP) {
+			o.SNI, o.HTTPHost, o.Leaf, o.Verdict, o.Note = e.SNI, e.HTTPHost, e.Leaf, e.Verdict, e.Note
+			res.Endpoints[i] = o
+		}
+	}
+	return nil
 }
 
 // printReport writes what discovery found as dig comments: each line of the
