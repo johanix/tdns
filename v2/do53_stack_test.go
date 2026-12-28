@@ -1,0 +1,51 @@
+/*
+ * Copyright (c) 2026 Johan Stenstam, johan.stenstam@internetstiftelsen.se
+ */
+
+package tdns
+
+import (
+	"testing"
+	"unsafe"
+
+	"github.com/miekg/dns"
+)
+
+// use8K needs more stack than a new goroutine has.
+//
+//go:noinline
+func use8K() {
+	var b [8000]byte
+	touch(&b[0])
+}
+
+// TestDo53HandlerStackGrownOnce checks that the stack does not move while a
+// Do53 query is handled: a local variable has another address after the
+// runtime has copied the stack to a larger one.
+func TestDo53HandlerStackGrownOnce(t *testing.T) {
+	moved, ran := false, false
+	auth := func(dns.ResponseWriter, *dns.Msg) {
+		var local byte
+		before := uintptr(unsafe.Pointer(&local))
+		use8K()
+		moved = uintptr(unsafe.Pointer(&local)) != before
+		ran = true
+	}
+	h := do53Handler(false, auth, nil)
+	w, r := &fakeRW{remote: udpFrom("192.0.2.1")}, queryMsg()
+
+	// As miekg/dns does it: a new goroutine for the query.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h(w, r)
+	}()
+	<-done
+
+	if !ran {
+		t.Fatal("the auth handler did not run")
+	}
+	if moved {
+		t.Error("the stack was grown again while the query was handled")
+	}
+}
