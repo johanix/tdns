@@ -166,9 +166,7 @@ func formatAuthCounters(resp tdns.StatsResponse) string {
 		return "Queries are not counted: the level is off. \"stats level basic\" turns it on.\n"
 	}
 	var b strings.Builder
-	if st := resp.State; st != nil && st.Level != st.ConfigLevel {
-		fmt.Fprintf(&b, "The level %s is not saved: the config says %s.\n", st.Level, st.ConfigLevel)
-	}
+	b.WriteString(authLevelNote(resp.State))
 	fmt.Fprintf(&b, "%d queries since %s\n\n", rep.Queries, rep.Since.Format("2006-01-02 15:04:05"))
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
 	row := func(name string, n uint64) {
@@ -193,6 +191,14 @@ func formatAuthCounters(resp tdns.StatsResponse) string {
 	return b.String() + authCountersResetNote(rep)
 }
 
+// authLevelNote says that the running level is not the config's, if so.
+func authLevelNote(st *tdns.AuthStatsState) string {
+	if st == nil || st.Level == st.ConfigLevel {
+		return ""
+	}
+	return fmt.Sprintf("The level %s is not saved: the config says %s.\n", st.Level, st.ConfigLevel)
+}
+
 // formatAuthZoneCounters renders the zones of the queries report: a line per
 // zone, busiest first, in one table for the transports and one for the
 // answers. filtered says the zones were asked for by name; without it the
@@ -200,7 +206,7 @@ func formatAuthCounters(resp tdns.StatsResponse) string {
 func formatAuthZoneCounters(resp tdns.StatsResponse, filtered bool) string {
 	rep := resp.Queries
 	if rep == nil {
-		return formatAuthCounters(resp)
+		return "Queries are not counted: the level is off. \"stats level zones\" turns it on for each zone.\n"
 	}
 	if rep.NoZone == nil {
 		return "Queries are not counted per zone: \"stats level zones\" turns it on.\n" + authCountersResetNote(rep)
@@ -215,6 +221,7 @@ func formatAuthZoneCounters(resp tdns.StatsResponse, filtered bool) string {
 			tdns.AuthZoneCounters{Zone: "TOTAL", AuthCounters: rep.AuthCounters})
 	}
 	var b strings.Builder
+	b.WriteString(authLevelNote(resp.State))
 	fmt.Fprintf(&b, "%d queries since %s\n\n", rep.Queries, rep.Since.Format("2006-01-02 15:04:05"))
 	table := func(head []string, cells func(tdns.AuthCounters) []uint64) {
 		tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', tabwriter.AlignRight)

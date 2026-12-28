@@ -70,6 +70,13 @@ NOERROR FORMERR SERVFAIL NXDOMAIN NOTIMP REFUSED BADVERS other no reply TC ZONE
 	if out := formatAuthZoneCounters(resp, true); strings.Contains(out, "TOTAL") || strings.Contains(out, "(no zone)") {
 		t.Errorf("zones asked for by name, and other rows too:\n%s", out)
 	}
+	resp.State = &tdns.AuthStatsState{Level: "zones", ConfigLevel: "basic"}
+	if out := formatAuthZoneCounters(resp, false); !strings.Contains(out, "zones is not saved: the config says basic") {
+		t.Errorf("a level that is not the config's:\n%s", out)
+	}
+	if out := formatAuthZoneCounters(tdns.StatsResponse{}, false); !strings.Contains(out, "stats level zones") {
+		t.Errorf("level off: %q, want it to name the level zones", out)
+	}
 	// A reset clears the counters also when there is nothing to show.
 	resp.Queries.Zones, resp.Queries.Reset = nil, true
 	if out := formatAuthZoneCounters(resp, true); !strings.Contains(out, "None of the zones") || !strings.Contains(out, "were reset") {
