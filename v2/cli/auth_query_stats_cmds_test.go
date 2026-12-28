@@ -5,6 +5,7 @@
 package cli
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,8 +32,8 @@ func TestFormatAuthCounters(t *testing.T) {
 			t.Errorf("no %q in:\n%s", want, out)
 		}
 	}
-	if out := formatAuthCounters(tdns.StatsResponse{State: &tdns.AuthStatsState{Level: "off"}}); !strings.Contains(out, "not counted") {
-		t.Errorf("level off: %q, want it to say that nothing is counted", out)
+	if out := formatAuthCounters(tdns.StatsResponse{State: &tdns.AuthStatsState{Level: "off", ConfigLevel: "basic"}}); !strings.Contains(out, "not counted") || !strings.Contains(out, "off is not saved") {
+		t.Errorf("level off: %q, want it to say that nothing is counted, and that this is not saved", out)
 	}
 }
 
@@ -83,14 +84,22 @@ NOERROR FORMERR SERVFAIL NXDOMAIN NOTIMP REFUSED BADVERS other no reply TC ZONE
 		t.Errorf("no such zone: %q", out)
 	}
 	resp.Queries.NoZone = nil
-	if out := formatAuthZoneCounters(resp, false); !strings.Contains(out, "not counted per zone") || !strings.Contains(out, "were reset") {
+	resp.State.Level = "off"
+	if out := formatAuthZoneCounters(resp, false); !strings.Contains(out, "not counted per zone") || !strings.Contains(out, "off is not saved") || !strings.Contains(out, "were reset") {
 		t.Errorf("level basic: %q", out)
 	}
 }
 
+// An empty -z goes to the server, which refuses it: it must not ask for
+// every zone.
 func TestAuthQueriesPost(t *testing.T) {
-	sp := authQueriesPost([]string{"a.example", " b.example. ", ""}, false, true)
-	if strings.Join(sp.Zones, " ") != "a.example. b.example. " || !sp.Reset || sp.Command != "queries" {
+	c := newAuthQueriesCmd("auth")
+	if err := c.ParseFlags([]string{"-z", "a.example, b.example. ", "-z", ""}); err != nil {
+		t.Fatal(err)
+	}
+	zones, _ := c.Flags().GetStringArray("zone")
+	sp := authQueriesPost(zones, false, true)
+	if !slices.Equal(sp.Zones, []string{"a.example.", "b.example.", ""}) || !sp.Reset || sp.Command != "queries" {
 		t.Errorf("request %+v", sp)
 	}
 }

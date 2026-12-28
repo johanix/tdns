@@ -77,7 +77,7 @@ Nothing is counted when the level is off: see "stats level".`,
 		},
 	}
 	c.Flags().BoolVar(&byZone, "by-zone", false, "Show each zone's counters")
-	c.Flags().StringSliceVarP(&zones, "zone", "z", nil, "Show only this zone's counters; may be repeated")
+	c.Flags().StringArrayVarP(&zones, "zone", "z", nil, "Show only this zone's counters; may be repeated, or a list with commas")
 	c.Flags().BoolVar(&reset, "reset", false, "Clear all the counters after showing them, of the zones not shown too")
 	c.Flags().BoolVar(&asJSON, "json", false, "Print the report as JSON")
 	return c
@@ -86,11 +86,13 @@ Nothing is counted when the level is off: see "stats level".`,
 // authQueriesPost is the request for the queries report.
 func authQueriesPost(zones []string, byZone, reset bool) tdns.StatsPost {
 	sp := tdns.StatsPost{Command: "queries", ByZone: byZone, Reset: reset}
-	for _, z := range zones {
-		if z = strings.TrimSpace(z); z != "" {
-			z = dns.Fqdn(z)
+	for _, arg := range zones {
+		for _, z := range strings.Split(arg, ",") {
+			if z = strings.TrimSpace(z); z != "" {
+				z = dns.Fqdn(z)
+			}
+			sp.Zones = append(sp.Zones, z) // the server refuses an empty one
 		}
-		sp.Zones = append(sp.Zones, z) // the server refuses an empty one
 	}
 	return sp
 }
@@ -162,11 +164,11 @@ func authCountersResetNote(rep *tdns.AuthCountersReport) string {
 // formatAuthCounters renders the queries report.
 func formatAuthCounters(resp tdns.StatsResponse) string {
 	rep := resp.Queries
-	if rep == nil {
-		return "Queries are not counted: the level is off. \"stats level basic\" turns it on.\n"
-	}
 	var b strings.Builder
 	b.WriteString(authLevelNote(resp.State))
+	if rep == nil {
+		return b.String() + "Queries are not counted: the level is off. \"stats level basic\" turns it on.\n"
+	}
 	fmt.Fprintf(&b, "%d queries since %s\n\n", rep.Queries, rep.Since.Format("2006-01-02 15:04:05"))
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
 	row := func(name string, n uint64) {
@@ -205,14 +207,16 @@ func authLevelNote(st *tdns.AuthStatsState) string {
 // queries for no zone and the server's total are shown too.
 func formatAuthZoneCounters(resp tdns.StatsResponse, filtered bool) string {
 	rep := resp.Queries
+	var b strings.Builder
+	b.WriteString(authLevelNote(resp.State))
 	if rep == nil {
-		return "Queries are not counted: the level is off. \"stats level zones\" turns it on for each zone.\n"
+		return b.String() + "Queries are not counted: the level is off. \"stats level zones\" turns it on for each zone.\n"
 	}
 	if rep.NoZone == nil {
-		return "Queries are not counted per zone: \"stats level zones\" turns it on.\n" + authCountersResetNote(rep)
+		return b.String() + "Queries are not counted per zone: \"stats level zones\" turns it on.\n" + authCountersResetNote(rep)
 	}
 	if filtered && len(rep.Zones) == 0 {
-		return "None of the zones asked for is on this server\n" + authCountersResetNote(rep)
+		return b.String() + "None of the zones asked for is on this server\n" + authCountersResetNote(rep)
 	}
 	rows := slices.Clone(rep.Zones)
 	slices.SortStableFunc(rows, func(a, b tdns.AuthZoneCounters) int { return cmp.Compare(b.Queries, a.Queries) })
@@ -220,8 +224,6 @@ func formatAuthZoneCounters(resp tdns.StatsResponse, filtered bool) string {
 		rows = append(rows, tdns.AuthZoneCounters{Zone: "(no zone)", AuthCounters: *rep.NoZone},
 			tdns.AuthZoneCounters{Zone: "TOTAL", AuthCounters: rep.AuthCounters})
 	}
-	var b strings.Builder
-	b.WriteString(authLevelNote(resp.State))
 	fmt.Fprintf(&b, "%d queries since %s\n\n", rep.Queries, rep.Since.Format("2006-01-02 15:04:05"))
 	table := func(head []string, cells func(tdns.AuthCounters) []uint64) {
 		tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', tabwriter.AlignRight)

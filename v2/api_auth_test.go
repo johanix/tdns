@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -448,6 +449,7 @@ func TestARefusedReloadKeepsTheAccessFile(t *testing.T) {
 	conf.Internal.ServerErrors = NewServerErrorRegistry()
 	conf.ApiServer = ApiServerConf{Socket: "/var/run/tdns/tdns-auth.sock", AccessFile: access}
 	conf.AuthEngine.Stats.Level = "off"
+	conf.AuthEngine.OptionsStrs = []string{"minimal-responses"}
 	if msg := conf.reloadApiAccess(); !strings.Contains(msg, "Access file reloaded") {
 		t.Fatalf("access file at start: %q", msg)
 	}
@@ -458,6 +460,8 @@ func TestARefusedReloadKeepsTheAccessFile(t *testing.T) {
    socket: /var/run/tdns/tdns-auth.sock
 listeners:
    imr-debug-address: "192.0.2.1:5353"
+authengine:
+   options: [ fold-case ]
 `)
 	if _, err := conf.ReloadConfig(); err == nil || !strings.Contains(err.Error(), "imr-debug-address") {
 		t.Fatalf("the reload was not refused for its debug address: %v", err)
@@ -465,8 +469,8 @@ listeners:
 	if conf.ApiServer.AccessFile != access || conf.ApiServer.Socket != "/var/run/tdns/tdns-auth.sock" {
 		t.Errorf("the refused reload left access-file %q, socket %q", conf.ApiServer.AccessFile, conf.ApiServer.Socket)
 	}
-	if l := conf.AuthEngine.Stats.Level; l != "off" {
-		t.Errorf("the refused reload left the statistics level %q, want off", l)
+	if a := conf.AuthEngine; a.Stats.Level != "off" || !slices.Equal(a.OptionsStrs, []string{"minimal-responses"}) {
+		t.Errorf("the refused reload left the statistics level %q and the options %q", a.Stats.Level, a.OptionsStrs)
 	}
 	// What a SIGHUP does next: the access file stays in force.
 	if msg := conf.reloadApiAccess(); !strings.Contains(msg, "Access file reloaded") {
