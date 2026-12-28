@@ -30,8 +30,8 @@ func TestFormatAuthCounters(t *testing.T) {
 			t.Errorf("no %q in:\n%s", want, out)
 		}
 	}
-	if out := formatAuthCounters(tdns.StatsResponse{State: &tdns.AuthStatsState{Level: "off"}}); !strings.Contains(out, "not counted") {
-		t.Errorf("level off: %q, want it to say that nothing is counted", out)
+	if out := formatAuthCounters(tdns.StatsResponse{State: &tdns.AuthStatsState{Level: "off", ConfigLevel: "basic"}}); !strings.Contains(out, "not counted") || !strings.Contains(out, "off is not saved") {
+		t.Errorf("level off: %q, want it to say that nothing is counted, and that this is not saved", out)
 	}
 }
 

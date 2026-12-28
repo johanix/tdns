@@ -1126,7 +1126,7 @@ authengine:
 | `authengine.options` | — | server-wide options, below |
 | `authengine.stats.level` | `basic` | what the server counts about the queries it gets: `off` is nothing, and costs a query next to nothing. `basic` is queries per transport (Do53 over UDP and TCP, DoT, DoQ, DoH/2, DoH/3), replies per response code, queries not answered, and replies with the TC bit (`tdns-cli auth stats queries`). Queries only: NOTIFY and UPDATE are not counted, and a zone transfer is one query. Can be changed on a running server, below |
 | `authengine.client-stats.enabled` | `false` | counters per client address and transport (`tdns-cli auth stats client-transports`), whatever `stats.level` is. For demonstrations, not production: the rows record client addresses. Can be changed on a running server, below |
-| `authengine.tuning.client-stats-slots` | `8` | how many rows: one each for the first that many client addresses seen, at most 64, never replaced until a `--reset`. Later clients count under "other clients". The same knob as `imrengine.tuning.client-stats-slots` (default 128 there) |
+| `authengine.tuning.client-stats-slots` | `8` | how many rows: one each for the first that many client addresses seen, at most 64, kept until a `--reset` or a change of these keys. Later clients count under "other clients". The same knob as `imrengine.tuning.client-stats-slots` (default 128 there) |
 
 `tdns-cli auth stats level` shows what the server counts, and
 `tdns-cli auth stats level basic` changes it without a restart. So does

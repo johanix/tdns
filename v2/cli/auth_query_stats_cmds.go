@@ -120,12 +120,12 @@ func formatAuthStatsState(st tdns.AuthStatsState) string {
 // formatAuthCounters renders the queries report.
 func formatAuthCounters(resp tdns.StatsResponse) string {
 	rep := resp.Queries
-	if rep == nil {
-		return "Queries are not counted: the level is off. \"stats level basic\" turns it on.\n"
-	}
 	var b strings.Builder
 	if st := resp.State; st != nil && st.Level != st.ConfigLevel {
 		fmt.Fprintf(&b, "The level %s is not saved: the config says %s.\n", st.Level, st.ConfigLevel)
+	}
+	if rep == nil {
+		return b.String() + "Queries are not counted: the level is off. \"stats level basic\" turns it on.\n"
 	}
 	fmt.Fprintf(&b, "%d queries since %s\n\n", rep.Queries, rep.Since.Format("2006-01-02 15:04:05"))
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
