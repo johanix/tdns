@@ -14,7 +14,7 @@ import (
 )
 
 func TestFormatAuthCounters(t *testing.T) {
-	out := formatAuthCounters(tdns.StatsResponse{Queries: &tdns.AuthCountersReport{
+	out := formatAuthCounters(tdns.StatsResponse{State: &tdns.AuthStatsState{Level: "basic", ConfigLevel: "off"}, Queries: &tdns.AuthCountersReport{
 		Since: time.Unix(0, 0), Reset: true, AuthCounters: tdns.AuthCounters{
 			Queries: 4, NoReply: 1, Truncated: 2,
 			Transports: map[string]uint64{"do53/udp": 3, "doh/3": 1},
@@ -26,7 +26,7 @@ func TestFormatAuthCounters(t *testing.T) {
 	}
 	got := strings.Join(rows, "\n")
 	for _, want := range []string{"4 queries since", "\ndo53/udp 3 75.0%\n", "\ndoq 0 0.0%\n", "\ndoh/3 1 25.0%\n",
-		"\nNOERROR 3 75.0%\n", "\nno reply 1 25.0%\n", "\nTC 2 50.0%\n", "were reset"} {
+		"\nNOERROR 3 75.0%\n", "\nno reply 1 25.0%\n", "\nTC 2 50.0%\n", "were reset", "basic is not saved: the config says off"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("no %q in:\n%s", want, out)
 		}
@@ -91,7 +91,7 @@ func TestAuthQueriesPost(t *testing.T) {
 // A level that a restart will change back says so.
 func TestFormatAuthStatsState(t *testing.T) {
 	out := formatAuthStatsState(tdns.AuthStatsState{Level: "basic", ConfigLevel: "off"})
-	if !strings.Contains(out, "basic (until a restart: the config says off)") || !strings.Contains(out, "client-stats: off\n") {
+	if !strings.Contains(out, "basic (not saved: the config says off)") || !strings.Contains(out, "client-stats: off\n") {
 		t.Errorf("got:\n%s", out)
 	}
 }

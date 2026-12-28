@@ -150,19 +150,19 @@ authengine:
    # reply ends the tries. A zone's own settings override these.
    # notify-retries:        5
    # notify-retry-interval: 10s
-   # What the server counts about the queries it gets: off is nothing; basic
-   # (the default) is queries per transport, replies per response code, and
-   # replies with the TC bit ("tdns-cli auth stats queries"); zones is the
+   # What the server counts about all its queries: off is nothing; basic (the
+   # default) is queries per transport, replies per response code, queries not
+   # answered and replies with TC ("tdns-cli auth stats queries"); zones is the
    # same, and for each zone ("tdns-cli auth stats queries --by-zone"). It can
    # be changed on a running server with "tdns-cli auth stats level".
    # stats:
    #    level: basic
-   # With client-stats enabled, queries are also counted per client and
-   # transport ("tdns-cli auth stats client-transports"): a row each for the
-   # first tuning.client-stats-slots client addresses seen (default 8, at
-   # most 64), kept until a --reset; later clients count under "other
-   # clients". For showing how different resolvers reach the server. The same
-   # keys as in imrengine:.
+   # With client-stats enabled, whatever the level, queries are counted per
+   # client and transport ("tdns-cli auth stats client-transports"): a row each
+   # for the first tuning.client-stats-slots client addresses seen (default 8,
+   # at most 64), kept until a --reset or a change of these keys; later clients
+   # count under "other clients". For showing how different resolvers reach the
+   # server. The same keys as in imrengine:.
    # client-stats:
    #    enabled: false
    # tuning:

@@ -1161,6 +1161,8 @@ func (conf *Config) reloadConfig(confirm bool) (string, error) {
 	// service.maxtransferrecords, for the same reason as the journal: the
 	// runtime-config snapshot is built from it.
 	runningMaxTransferRecords := conf.Service.MaxTransferRecords
+	// What tdns-auth collects, which `config status` shows.
+	runningAuth := conf.AuthEngine
 	err := conf.ParseConfig(true) // true: reload, not initial parsing
 	if err != nil {
 		lgConfig.Error("error parsing config", "err", err)
@@ -1171,6 +1173,7 @@ func (conf *Config) reloadConfig(confirm bool) (string, error) {
 		conf.Journal = runningJournal
 		conf.ApiServer = runningApiServer
 		conf.Service.MaxTransferRecords = runningMaxTransferRecords
+		conf.AuthEngine.Stats, conf.AuthEngine.ClientStats, conf.AuthEngine.Tuning = runningAuth.Stats, runningAuth.ClientStats, runningAuth.Tuning
 	}
 	// Rebuild the TSIG store ONLY after a successful parse. With KeyDB, reconcile
 	// config keys in place (§6).
