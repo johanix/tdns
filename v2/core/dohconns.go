@@ -68,14 +68,17 @@ func (c *DNSClient) dialDoH(ctx context.Context, network, addr string) (net.Conn
 
 // Close closes the connections a DoH client has open. It keeps them for its
 // next query, over HTTP/2 for as long as the server does, so whoever makes a
-// client for a few queries closes it after them. The other transports keep
-// none. A closed client is not used again.
+// client for a few queries closes it after them. So does a DoT or DoQ client
+// with WithConnReuse; the others keep none. A closed client is not used again.
 //
 // http.Client.CloseIdleConnections is not enough: a query that was cancelled or
 // timed out may still hold its connection for a moment after it has returned,
 // and a connection whose dial outlived its query is not there yet. Neither
 // would be closed later.
 func (c *DNSClient) Close() {
+	if c.pool != nil {
+		c.pool.close()
+	}
 	if c.HTTPClient == nil {
 		return
 	}

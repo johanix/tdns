@@ -484,7 +484,7 @@ func buildForwardUpstream(zone string, u UpstreamConf, lg *log.Logger) (*Forward
 	} else if u.TLSServerName != "" || u.Insecure || u.CAFile != "" {
 		return nil, fmt.Errorf("forward zone %s: upstream %s: tls-server-name/insecure/ca-file are only meaningful for dot, doh or doq", zone, u.Addr)
 	}
-	opts := []core.DNSClientOption{core.WithLogger(lg)}
+	opts := []core.DNSClientOption{core.WithLogger(lg), core.WithConnReuse()}
 	label := fmt.Sprintf("%s/%s", net.JoinHostPort(u.Addr, port), core.TransportToString[transport])
 	switch {
 	case u.DoHH3 && transport != core.TransportDoH:
