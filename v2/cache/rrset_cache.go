@@ -102,9 +102,9 @@ func NewDNSClients(lg *log.Logger) map[core.Transport]core.DNSClienter {
 	return map[core.Transport]core.DNSClienter{
 		core.TransportDo53:    core.NewDNSClient(core.TransportDo53, "53", nil, core.WithLogger(lg)),
 		core.TransportDo53TCP: core.NewDNSClient(core.TransportDo53TCP, "53", nil, core.WithLogger(lg)),
-		core.TransportDoT:     core.NewDNSClient(core.TransportDoT, "853", nil, core.WithLogger(lg)),
+		core.TransportDoT:     core.NewDNSClient(core.TransportDoT, "853", nil, core.WithLogger(lg), core.WithConnReuse()),
 		core.TransportDoH:     core.NewDNSClient(core.TransportDoH, "443", nil, core.WithLogger(lg)),
-		core.TransportDoQ:     core.NewDNSClient(core.TransportDoQ, "853", nil, core.WithLogger(lg)), // RFC 9250: DoQ uses port 853
+		core.TransportDoQ:     core.NewDNSClient(core.TransportDoQ, "853", nil, core.WithLogger(lg), core.WithConnReuse()), // RFC 9250: DoQ uses port 853
 	}
 }
 

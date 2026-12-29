@@ -217,6 +217,8 @@ type DNSClient struct {
 	logger *log.Logger
 	// tcpConns are the open TCP connections of a DoH client, for Close.
 	tcpConns connSet
+	// pool is the connections a DoT or DoQ client keeps (WithConnReuse).
+	pool *connPool
 }
 
 type DNSClientOption func(*DNSClient)
@@ -404,6 +406,7 @@ func NewDNSClient(transport Transport, port string, tlsConfig *tls.Config, opts 
 				// its own TLS config unless asked.
 				ForceAttemptHTTP2: true,
 				DialContext:       client.dialDoH,
+				IdleConnTimeout:   poolIdle,
 			},
 			// A DNS message is not sent on to another URL: a redirect
 			// to http: would carry it in clear, past the TLS config
@@ -595,13 +598,17 @@ func (c *DNSClient) exchangeInner(ctx context.Context, msg *dns.Msg, server stri
 		}
 		return r, rtt, ExchangeResult{WireTransport: TransportDo53, RemoteAddr: remote}, err
 	case TransportDoT:
-		r, rtt, remote, err := exchangeCancellable(ctx, c.DNSClientTLS, msg, addr)
+		r, rtt, remote, err := c.exchangeReusing(ctx, msg, addr, func(ctx context.Context) (*dns.Msg, time.Duration, string, error) {
+			return exchangeCancellable(ctx, c.DNSClientTLS, msg, addr)
+		})
 		return r, rtt, ExchangeResult{WireTransport: TransportDoT, RemoteAddr: remote}, err
 	case TransportDoH:
 		r, rtt, remote, err := c.exchangeDoH(ctx, msg, addr, debug)
 		return r, rtt, ExchangeResult{WireTransport: TransportDoH, RemoteAddr: remote, HTTP3: c.HTTP3}, err
 	case TransportDoQ:
-		r, rtt, remote, err := c.exchangeDoQ(ctx, msg, addr, debug)
+		r, rtt, remote, err := c.exchangeReusing(ctx, msg, addr, func(ctx context.Context) (*dns.Msg, time.Duration, string, error) {
+			return c.exchangeDoQ(ctx, msg, addr, debug)
+		})
 		return r, rtt, ExchangeResult{WireTransport: TransportDoQ, RemoteAddr: remote}, err
 	default:
 		return nil, 0, ExchangeResult{WireTransport: c.Transport}, fmt.Errorf("unsupported transport protocol: %d", c.Transport)
@@ -689,6 +696,9 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 	return response, 0, remote, nil
 }
 
+// doqRequestCancelled is DOQ_REQUEST_CANCELLED (RFC 9250 section 4.3).
+const doqRequestCancelled = 0x3
+
 // dialQUIC connects to server (host:port) over QUIC. The returned func releases
 // whatever the dial opened beyond the connection itself, and is always safe to
 // call once the error is nil.
@@ -699,7 +709,7 @@ func (c *DNSClient) exchangeDoH(ctx context.Context, msg *dns.Msg, server string
 // name, which DialAddr infers from the host:port it is given and Transport.Dial,
 // handed only an address, infers as the resolved IP; so it is set here, or a
 // query to a name would send no SNI.
-func (c *DNSClient) dialQUIC(ctx context.Context, server string) (*quic.Conn, func(), error) {
+func (c *DNSClient) dialQUIC(ctx context.Context, server string, conf *quic.Config) (*quic.Conn, func(), error) {
 	raddr, err := ResolveQUIC(ctx, c.AddrFamily, server)
 	if err != nil {
 		return nil, nil, err
@@ -720,7 +730,7 @@ func (c *DNSClient) dialQUIC(ctx context.Context, server string) (*quic.Conn, fu
 			tlsConf.ServerName = host
 		}
 	}
-	conn, err := tr.Dial(ctx, raddr, tlsConf, c.QUICConfig)
+	conn, err := tr.Dial(ctx, raddr, tlsConf, conf)
 	if err != nil {
 		closeAll()
 		return nil, nil, err
@@ -728,21 +738,45 @@ func (c *DNSClient) dialQUIC(ctx context.Context, server string) (*quic.Conn, fu
 	return conn, closeAll, nil
 }
 
-// exchangeDoQ handles DNS over QUIC. The dial and stream-open honour ctx
-// directly; the stream reads below do not, so a cancel -- or the timeout --
-// closes the QUIC connection out from under them, the same trick
-// exchangeCancellable plays on a TCP socket and the only thing that
-// interrupts a read already in progress.
-func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string, debug bool) (resp *dns.Msg, rtt time.Duration, remote string, err error) {
+// exchangeDoQ handles DNS over QUIC, over a connection of its own. ctx and the
+// timeout bound all of it.
+func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string, debug bool) (*dns.Msg, time.Duration, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 
+	if debug {
+		c.log().Printf("*** DoQ sending message to %s opcode: %s qname: %s rrtype: %s", server, dns.OpcodeToString[msg.Opcode], msg.Question[0].Name, dns.TypeToString[msg.Question[0].Qtype])
+	}
+
+	// Connect to the QUIC server
+	conn, closeTransport, err := c.dialQUIC(ctx, server, c.QUICConfig)
+	if err != nil {
+		if !errors.Is(ctx.Err(), context.Canceled) { // see logFailure in queryDoQ
+			c.log().Printf("*** DoQ failed to connect to QUIC server: %v", err)
+		}
+		return nil, 0, "", fmt.Errorf("failed to connect to QUIC server: %v", err)
+	}
+	// Registered first so it runs last: the connection is closed before the
+	// socket under it.
+	defer closeTransport()
+	defer conn.CloseWithError(0, "")
+
+	resp, err := c.queryDoQ(ctx, conn, msg, debug)
+	// The peer as connected, not as named (see ExchangeResult.RemoteAddr).
+	return resp, 0, conn.RemoteAddr().String(), err
+}
+
+// queryDoQ sends msg over conn, on a stream of its own, and reads the answer.
+// The stream-open honours ctx directly; the reads and writes do not, so the end
+// of ctx -- a cancel, or the timeout -- resets the stream under them. The
+// connection is left as it is: other queries may be using it.
+func (c *DNSClient) queryDoQ(ctx context.Context, conn *quic.Conn, msg *dns.Msg, debug bool) (*dns.Msg, error) {
 	// logFailure reports a transport failure unless WE caused it. Cancelling
-	// closes the connection out from under the reads below, so every cancelled
-	// DoQ query used to emit "failed to read response: use of closed network
-	// connection" at error level -- a fault message for a routine shutdown,
-	// and exactly the kind of noise that buries a real one. A deadline still
-	// logs: that is the upstream being slow, not us changing our mind.
+	// ends the reads below, so every cancelled DoQ query used to emit "failed
+	// to read response: use of closed network connection" at error level -- a
+	// fault message for a routine shutdown, and exactly the kind of noise that
+	// buries a real one. A deadline still logs: that is the upstream being
+	// slow, not us changing our mind.
 	logFailure := func(format string, args ...any) {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return
@@ -750,57 +784,27 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 		c.log().Printf(format, args...)
 	}
 
-	if debug {
-		c.log().Printf("*** DoQ sending message to %s opcode: %s qname: %s rrtype: %s", server, dns.OpcodeToString[msg.Opcode], msg.Question[0].Name, dns.TypeToString[msg.Question[0].Qtype])
-	}
-
-	// Connect to the QUIC server
-	conn, closeTransport, err := c.dialQUIC(ctx, server)
-	if err != nil {
-		logFailure("*** DoQ failed to connect to QUIC server: %v", err)
-		return nil, 0, remote, fmt.Errorf("failed to connect to QUIC server: %v", err)
-	}
-	// The peer as connected, not as named (see ExchangeResult.RemoteAddr).
-	remote = conn.RemoteAddr().String()
-	// Registered first so it runs last: the connection is closed before the
-	// socket under it.
-	defer closeTransport()
-	defer conn.CloseWithError(0, "")
-
-	// Watch the DERIVED ctx, so this covers the timeout as well as a cancel.
-	// c.Timeout is otherwise not enforced on the read path at all: the reads
-	// below take no deadline, and MaxIdleTimeout cannot save us because
-	// KeepAlivePeriod (c.Timeout/2) keeps eliciting ACKs, so the connection
-	// is never idle and an upstream that opens a stream and never answers
-	// hangs this goroutine for good.
-	//
-	// Ordering matters and is subtle: close(finished) is deferred AFTER
-	// cancel(), so it runs BEFORE it (LIFO) and the watcher exits through
-	// the finished branch on a normal return rather than on our own cancel.
-	// A double CloseWithError would be harmless anyway.
-	finished := make(chan struct{})
-	defer close(finished)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.CloseWithError(0, "context done")
-		case <-finished:
-		}
-	}()
-
 	// Open a new stream
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		logFailure("*** DoQ failed to open QUIC stream: %v", err)
-		return nil, 0, remote, fmt.Errorf("failed to open QUIC stream: %v", err)
+		return nil, fmt.Errorf("failed to open QUIC stream: %w", err)
 	}
 	defer stream.Close()
+	defer stream.CancelRead(0) // lets go of a stream not read to its end
+	// c.Timeout is otherwise not enforced on the read path at all: an upstream
+	// that opens a stream and never answers would hang this goroutine for good.
+	stop := context.AfterFunc(ctx, func() {
+		stream.CancelRead(doqRequestCancelled)
+		stream.CancelWrite(doqRequestCancelled)
+	})
+	defer stop()
 
 	// Pack the DNS message
 	packed, err := msg.Pack()
 	if err != nil {
 		c.log().Printf("*** DoQ failed to pack DNS message: %v", err)
-		return nil, 0, remote, fmt.Errorf("failed to pack DNS message: %v", err)
+		return nil, fmt.Errorf("failed to pack DNS message: %v", err)
 	}
 
 	// Write the length prefix (2 bytes) and the message
@@ -808,11 +812,11 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	binary.BigEndian.PutUint16(lenBuf, uint16(len(packed)))
 	if _, err := stream.Write(lenBuf); err != nil {
 		logFailure("*** DoQ failed to write message length: %v", err)
-		return nil, 0, remote, fmt.Errorf("failed to write message length: %v", err)
+		return nil, fmt.Errorf("failed to write message length: %w", err)
 	}
 	if _, err := stream.Write(packed); err != nil {
 		logFailure("*** DoQ failed to write DNS message: %v", err)
-		return nil, 0, remote, fmt.Errorf("failed to write DNS message: %v", err)
+		return nil, fmt.Errorf("failed to write DNS message: %w", err)
 	}
 
 	// RFC 9250 4.2: the client MUST mark the end of the query with a STREAM
@@ -825,17 +829,17 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	// the response. The deferred Close above is then a no-op.
 	if err := stream.Close(); err != nil {
 		logFailure("*** DoQ failed to close the query stream: %v", err)
-		return nil, 0, remote, fmt.Errorf("failed to close the query stream: %v", err)
+		return nil, fmt.Errorf("failed to close the query stream: %w", err)
 	}
 
 	// Read the response length
 	if _, err := io.ReadFull(stream, lenBuf); err != nil {
 		logFailure("*** DoQ failed to read response length: %v", err)
-		return nil, 0, remote, fmt.Errorf("failed to read response length: %v", err)
+		return nil, fmt.Errorf("failed to read response length: %w", err)
 	}
 	respLen := binary.BigEndian.Uint16(lenBuf)
 	if respLen == 0 {
-		return nil, 0, remote, fmt.Errorf("DoQ response length is zero")
+		return nil, fmt.Errorf("DoQ response length is zero")
 	}
 
 	// Read the response
@@ -843,10 +847,10 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	n, err := io.ReadFull(stream, respBuf)
 	if err != nil {
 		logFailure("*** DoQ failed to read response: %v", err)
-		return nil, 0, remote, fmt.Errorf("failed to read response: %v", err)
+		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 	if n != int(respLen) {
-		return nil, 0, remote, fmt.Errorf("DoQ response length mismatch: expected %d, got %d", respLen, n)
+		return nil, fmt.Errorf("DoQ response length mismatch: expected %d, got %d", respLen, n)
 	}
 
 	if debug {
@@ -858,12 +862,8 @@ func (c *DNSClient) exchangeDoQ(ctx context.Context, msg *dns.Msg, server string
 	if err := response.Unpack(respBuf); err != nil {
 		logFailure("*** DoQ failed to unpack response: %v", err)
 		// stream.Close()
-		return nil, 0, remote, fmt.Errorf("failed to unpack response: %v", err)
+		return nil, fmt.Errorf("failed to unpack response: %v", err)
 	}
 
-	// Properly close the stream after we're done with it
-	stream.CancelRead(0)
-	// stream.Close()
-
-	return response, 0, remote, nil
+	return response, nil
 }

@@ -9,8 +9,8 @@ client path (`v2/core/dnsclient.go`), the DoQ/DoT listeners (`v2/doq.go`,
 Dedicated QUIC Connections), [RFC 9103](https://www.rfc-editor.org/rfc/rfc9103.html)
 (XFR-over-TLS), [RFC 7766](https://www.rfc-editor.org/rfc/rfc7766.html) (DNS
 over TCP, connection reuse & out-of-order responses).
-**Status:** Design note / analysis. No implementation is proposed for merge here;
-this records the design and the deferral rationale so we do not re-derive it.
+**Status:** Part A (connection reuse) is implemented for DoT and DoQ, see §3.8.
+Part B (XoQ) is still deferred.
 
 ---
 
@@ -175,6 +175,40 @@ pattern that benefits far less.
    no code change.
 3. **DoT reuse:** treat as a separate, later decision. The ID-demux requirement
    doubles the work for a transport arguably being superseded by DoQ.
+
+### 3.8 As implemented (2026-12-29, tdns#852)
+
+`v2/core/connpool.go`, turned on per client with `WithConnReuse`: the
+resolver's DoT and DoQ clients, and those of its forward upstreams. A client
+without it still makes a connection per query.
+
+- **One connection per server and client.** A client has one TLS config, so
+  the address is the whole key. Queries that arrive during the dial wait for
+  it.
+- **DoT is multiplexed**, answers matched by message ID in any order. Each
+  query gets an ID that is not used again on that connection. A connection
+  carries 100 queries, then another takes its place: servers built on
+  miekg/dns close theirs after 128, with the queries they have not read.
+- **DoQ** has a stream per query, at most 100 at a time.
+- **A lost connection costs no answer.** If it had carried answers before,
+  the query is sent once more, over a connection of its own. The same goes
+  for a connection that has gone silent, after half the query's timeout.
+- **Bounds:** closed after 30 s without a query; at most 500 kept per
+  client. One more, and the least recently used is closed, once its queries
+  are answered.
+- **Not over a shared connection:** anything but opcode QUERY, messages with
+  a TSIG, and exchanges under a `DialCheck`.
+
+One core of tdns-imr, cache misses forwarded to one tdns-auth, CPU per query:
+
+|     | before | after |
+|-----|-------:|------:|
+| UDP |  64 µs | 64 µs |
+| DoT | 384 µs | 48 µs |
+| DoQ | 579 µs | 55 µs |
+
+Not done: plain TCP still makes a connection per query, `edns-tcp-keepalive`
+is not sent (a server that closes is noticed at once), and there is no 0-RTT.
 
 ---
 
