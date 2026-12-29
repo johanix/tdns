@@ -1,6 +1,10 @@
 # Do53 UDP Performance: Where tdns-auth's Query Throughput Goes
 
-Measured 2026-08-29. All numbers are from real `tdns-auth` serving a real
+Measured 2026-08-29, with an update of 2026-12-28 (the section after the
+summary): the stack growth is mostly gone, which gives about 40% more queries
+per second. The rest describes the code as it was in August.
+
+All numbers are from real `tdns-auth` serving a real
 zone, not microbenchmarks, unless explicitly labelled otherwise.
 
 ## Summary
@@ -27,6 +31,56 @@ zone, not microbenchmarks, unless explicitly labelled otherwise.
    goroutine stack growth, allocation, GC and scheduling — against 17.6% in
    the recvfrom/sendto syscalls. Very little is DNS logic.
 
+## Update 2026-12-28: the stack is grown once
+
+Answering a query took several copies of its goroutine's stack, each to one
+twice as large. In a new profile that was about a third of the CPU
+(`runtime.copystack`, 32-35%), more than the system calls (26%). The Do53
+handler now starts by growing the stack to 16 KB in one step, before there is
+anything on it to copy (`growStackFirst` in `v2/do53_stack.go`).
+
+One server core, one socket, `dnsperf -c 48 -q 100` on other cores. Medians
+over four builds with different code layouts, five interleaved rounds each;
+no query was lost:
+
+| zones | before | after | | CPU per query |
+|---|---|---|---|---|
+| 10 | 61,200 qps | 87,100 qps | +42% | 16.3 -> 11.5 us |
+| 10,000 | 54,600 qps | 74,900 qps | +37% | 18.2 -> 13.3 us |
+
+Going to 8 KB gave only a fifth of that, since the handler chain needs more,
+and 32 KB was slightly worse than 16.
+
+### Where it tops out
+
+L16 again, now with every virtual CPU tied to a CPU thread of its own: the
+server on fast cores only, `dnsperf -c 256 -T 8 -q 1000` on the slow ones.
+Thousands of queries per second:
+
+| server CPUs | sockets | 10 zones, before | after | 10,000 zones, before | after |
+|---|---|---|---|---|---|
+| 1 | 1 | 58 | 84 | 50 | 72 |
+| 2 | 2 | 114 | 160 | 104 | 143 |
+| 3 | 3 | 172 | 237 | 156 | 210 |
+| 4 | 4 | 220 | 313 | 204 | 280 |
+| 5 | 5 | 260 | 363 | 240 | 330 |
+| 6 | 6 | 296 | 411 | 278 | 377 |
+| 12 (6 cores, both threads) | 12 | 337 | 467 | 338 | 467 |
+| 3 | 1 | 172 | 238 | 157 | 209 |
+| 6 | 1 | 236 | 239 | 233 | 240 |
+| 12 | 1 | 219 | 226 | 203 | 219 |
+
+- With a socket per CPU the server used nearly all its CPU time in every
+  run, so the limit is the CPU and what tdns-auth does with it. The flat
+  280k below was measured with the server and dnsperf free to share all
+  CPUs, fast and slow.
+- One socket is enough up to three cores. It stops at about 240k, whatever
+  a query costs.
+- Up to 0.5% of the queries were lost in these runs, about the same number
+  in each run on one core: with 1,000 queries outstanding, the first burst
+  is more than the socket buffer holds.
+- The clock stayed at 2.6 GHz, with turbo on or off.
+
 ## Method
 
 Everything below uses the same inputs, so numbers are comparable across
@@ -46,7 +100,7 @@ Hardware (kept generic; these were lab machines):
 
 | label | description |
 |---|---|
-| L16 | 16-core Linux/Xen dom0, x86-64 |
+| L16 | Linux/Xen dom0 with 16 virtual CPUs in August and 20 in December, on an x86-64 laptop CPU: 6 fast cores with two threads each, and 8 slow cores with one |
 | N12 | 12-vCPU NetBSD 10.1/Xen dom0, idle |
 | N8 | 8-vCPU NetBSD 10.1 PV domU |
 
@@ -266,7 +320,9 @@ That was measurement drift, not signal.
 2. **On NetBSD and macOS, use several listen addresses instead**, one socket
    each, since `SO_REUSEPORT` will not distribute there.
 
-3. **Attack the goroutine-per-packet model.** ~19% of CPU is stack growth
+3. **Attack the goroutine-per-packet model.** *(Partly done: the update of
+   2026-12-28 above removes most of the stack growth in tdns itself. The
+   goroutine per packet is still there.)* ~19% of CPU is stack growth
    because every datagram gets a new 2 KB-stack goroutine that must grow
    through an eight-frame handler chain. A pool of long-lived workers — as
    NSD, BIND and Knot all use — addresses the largest single line in the
