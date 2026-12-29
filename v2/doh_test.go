@@ -86,6 +86,16 @@ func startTestDoHEngine(t *testing.T, path string) *dohTestEngine {
 // port the engine is started on.
 func startTestDoHEngineConf(t *testing.T, path string, conf *Config) *dohTestEngine {
 	t.Helper()
+	return startTestDoHEngineHandler(t, path, conf, func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		_ = w.WriteMsg(m)
+	})
+}
+
+// startTestDoHEngineHandler is startTestDoHEngineConf with the DNS handler.
+func startTestDoHEngineHandler(t *testing.T, path string, conf *Config, handler func(dns.ResponseWriter, *dns.Msg)) *dohTestEngine {
+	t.Helper()
 	cert, pool := newUpstreamTestCert(t)
 	dir := t.TempDir()
 	certFile := filepath.Join(dir, "cert.pem")
@@ -105,6 +115,21 @@ func startTestDoHEngineConf(t *testing.T, path string, conf *Config) *dohTestEng
 	if err != nil {
 		t.Fatalf("pick a port: %v", err)
 	}
+	// HTTP/3 needs the port on UDP too.
+	for tries := 1; len(conf.Listeners.Ports.DoHH3) > 0; tries++ {
+		u, err := net.ListenPacket("udp", l.Addr().String())
+		if err == nil {
+			u.Close()
+			break
+		}
+		l.Close()
+		if tries == 20 {
+			t.Fatalf("pick a port free on UDP too: %v", err)
+		}
+		if l, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
+			t.Fatalf("pick a port: %v", err)
+		}
+	}
 	hostport := l.Addr().String()
 	_, port, _ := net.SplitHostPort(hostport)
 	l.Close()
@@ -116,11 +141,6 @@ func startTestDoHEngineConf(t *testing.T, path string, conf *Config) *dohTestEng
 		}
 	}
 
-	handler := func(w dns.ResponseWriter, r *dns.Msg) {
-		m := new(dns.Msg)
-		m.SetReply(r)
-		_ = w.WriteMsg(m)
-	}
 	tlsConf := &tls.Config{RootCAs: pool, ServerName: "dns.test.example"}
 	e := &dohTestEngine{
 		base:   "https://" + hostport,

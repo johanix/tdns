@@ -180,6 +180,9 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	// would clean with a redirect, so a configured path would not mean only
 	// itself.
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor >= 2 { // an HTTP/1.1 connection's requests share a goroutine
+			growStack()
+		}
 		if r.URL.Path != path {
 			http.NotFound(w, r)
 			return
