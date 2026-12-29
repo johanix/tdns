@@ -35,8 +35,9 @@ not permit, which by default is any address that is not one of its primaries:
 a primary with more than one address, or one that sends over the other address
 family, or a signer in front of it. This is where that shows.
 
-Only zones that received a NOTIFY are shown, and at most 16 refused sources
-per zone (the one seen least recently goes first). NOTIFYs for zones this
+Only zones that received a NOTIFY are shown. A zone's refused sources are
+listed most recently seen first. At most 16 are kept per zone: a new source
+beyond that replaces the one seen least recently. NOTIFYs for zones this
 server does not have are not kept. The record is in memory and starts again
 when the server restarts.
 
