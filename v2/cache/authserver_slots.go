@@ -206,9 +206,6 @@ func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 		testHookAuthServerSweepScanned()
 	}
 
-	// A sweep reads every zone's map: the more there are, the more must have
-	// changed for the next one.
-	step := max(slots/8, held/16-slots, 1)
 	low := slots - slots/8
 	var evicted []*AuthServer
 	if unlisted > slots {
@@ -236,7 +233,9 @@ func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 	// slots again, and not before another eighth of them in new names and
 	// released listings (sweepDue): a sweep that could not get down to seven
 	// eighths, the rest being listed or within the hold, is not repeated for
-	// every new name.
+	// every new name. A sweep reads every zone's map: the more instances are
+	// left, the more must have changed for the next one.
+	step := max(slots/8, held/16-slots, 1)
 	rrcache.authServerSweepAt.Store(int64(held + max(slots-unlisted, step)))
 	rrcache.authServerReleased.Store(0)
 	if rrcache.Debug {

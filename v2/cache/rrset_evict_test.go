@@ -52,8 +52,8 @@ func checkQueue(t *testing.T, rc *RRsetCacheT) {
 	t.Helper()
 	n, size := 0, int64(0)
 	for s := rc.queue.oldest; s != nil; s = s.newer {
-		if e, ok := rc.RRsets.Get(s.key); !ok || e.slot != s {
-			t.Errorf("%s is in the queue, and not cached with that slot", s.key)
+		if e, ok := rc.RRsets.Get(s.key); !ok || e.slot != (slotRef{s, s.version}) || !s.expires.Equal(e.Expiration) {
+			t.Errorf("%s is in the queue, and not cached as it is there", s.key)
 		}
 		n++
 		size += s.size
@@ -142,6 +142,40 @@ func TestEvictionQueueInStep(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	checkQueue(t, rc)
+}
+
+// An entry stored anew after the queue has picked the one before it to go, and
+// before that is removed, stays, and is queued.
+func TestEvictionLeavesReplacement(t *testing.T) {
+	rc := newEvictTestCache()
+	putA(rc, "a.example.", 300, nil)
+	rc.queue.limit = 1
+	other := slotRef{&cacheSlot{key: "other"}, 1}
+	picked := rc.queue.stored(other, 1, Now().Add(time.Hour))
+	if len(picked) != 1 {
+		t.Fatalf("%d entries picked, want 1", len(picked))
+	}
+	rc.queue.limit = 0
+	putA(rc, "a.example.", 600, nil)
+	rc.evict(picked)
+	rc.queue.drop(other)
+	if rc.Get("a.example.", dns.TypeA) == nil {
+		t.Error("the replacement was removed")
+	}
+	checkQueue(t, rc)
+}
+
+// The queue goes by the latest store of an entry, whichever it hears of last.
+func TestStoresAccountedForInAnyOrder(t *testing.T) {
+	rc := newEvictTestCache()
+	putA(rc, "a.example.", 300, nil)
+	first, _ := rc.RRsets.Get(rrsetKey("a.example.", dns.TypeA))
+	putA(rc, "a.example.", 600, nil)
+	rc.account(&first)
+	checkQueue(t, rc)
+	rc.remove(rrsetKey("a.example.", dns.TypeA))
+	rc.account(&first)
 	checkQueue(t, rc)
 }
 

@@ -271,9 +271,10 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 		}
 		stored = true
 		// The slot is the key's, not that of the entry crrset may be a copy of.
-		if entry.slot = cached.slot; entry.slot == nil {
-			entry.slot = &cacheSlot{key: lookupKey}
+		if entry.slot = cached.slot; entry.slot.cacheSlot == nil {
+			entry.slot = slotRef{cacheSlot: &cacheSlot{key: lookupKey}}
 		}
+		entry.slot.version++
 		if exist && entry.RRset != nil && cached.RRset == entry.RRset && cached.Expiration.Before(entry.Expiration) {
 			entry.Ttl, entry.Expiration = cached.Ttl, cached.Expiration
 		}
@@ -325,6 +326,7 @@ func (rrcache *RRsetCacheT) markJudged(qname string, qtype uint16, judged *Cache
 		if stored.Expiration.Before(e.Expiration) {
 			e.Ttl, e.Expiration = stored.Ttl, stored.Expiration
 		}
+		e.slot.version++
 		return e, true
 	})
 	if marked {
@@ -1621,6 +1623,7 @@ func (rrcache *RRsetCacheT) SetVerdict(judged *CachedRRset, state ValidationStat
 	if judged == nil {
 		return false
 	}
+	var shortened *CachedRRset
 	stored := rrcache.RRsets.UpdateIf(rrsetKey(judged.Name, judged.RRtype), func(stored CachedRRset) (CachedRRset, bool) {
 		if !stillJudged(&stored, judged) {
 			return stored, false
@@ -1632,11 +1635,16 @@ func (rrcache *RRsetCacheT) SetVerdict(judged *CachedRRset, state ValidationStat
 			ttl, exp := entryLifetime(&stored, judged.RRtype, storedAt, GetTTLLimits(), ttlBounded(stored.Context))
 			if exp.Before(stored.Expiration) {
 				stored.Ttl, stored.Expiration = ttl, exp
+				stored.slot.version++
+				shortened = &stored
 			}
 		}
 		judged.Ttl, judged.Expiration = stored.Ttl, stored.Expiration
 		return stored, true
 	})
+	if shortened != nil {
+		rrcache.account(shortened)
+	}
 	return stored
 }
 

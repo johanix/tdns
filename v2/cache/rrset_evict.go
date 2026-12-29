@@ -46,10 +46,19 @@ type cacheSlot struct {
 	used atomic.Bool // since the hand last passed
 
 	// Under the queue's mu:
+	version      uint64 // the store that size and expires are of, or a removal's
 	size         int64
 	expires      time.Time
 	newer, older *cacheSlot
-	queued, gone bool // gone: never queued again
+	queued       bool
+}
+
+// slotRef is what an entry knows of its slot. The stores under a key are
+// numbered, under the lock of the write: the queue hears of them afterwards,
+// in any order, and what it picks may have been replaced meanwhile.
+type slotRef struct {
+	*cacheSlot
+	version uint64
 }
 
 // use marks the entry as used.
@@ -76,13 +85,19 @@ type evictQueue struct {
 // takes out of the queue the slots of the entries that are to go: expired ones,
 // and what the cache must lose to be within its limit. The entry just stored is
 // not one of them.
-func (q *evictQueue) stored(s *cacheSlot, size int64, expires time.Time) (out []*cacheSlot) {
+func (q *evictQueue) stored(ref slotRef, size int64, expires time.Time) (out []slotRef) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if s.gone {
-		return nil // removed again already
+	s := ref.cacheSlot
+	if ref.version <= s.version {
+		return nil // replaced or removed already
 	}
-	q.total += size - s.size
+	s.version = ref.version
+	if s.queued {
+		q.total += size - s.size
+	} else {
+		q.total += size
+	}
 	s.size, s.expires = size, expires
 	if !s.queued {
 		s.queued = true
@@ -103,7 +118,7 @@ func (q *evictQueue) stored(s *cacheSlot, size int64, expires time.Time) (out []
 			q.expiryHand = e.newer
 			if e != s && e.expires.Before(limit) {
 				q.dropLocked(e)
-				out = append(out, e)
+				out = append(out, slotRef{e, e.version})
 			}
 		}
 	}
@@ -117,7 +132,7 @@ func (q *evictQueue) stored(s *cacheSlot, size int64, expires time.Time) (out []
 			continue
 		}
 		q.dropLocked(e)
-		out = append(out, e)
+		out = append(out, slotRef{e, e.version})
 	}
 	return out
 }
@@ -129,14 +144,15 @@ func (q *evictQueue) limitLocked() int64 {
 	return DefaultCacheSize << 20
 }
 
-func (q *evictQueue) drop(s *cacheSlot) {
+// drop records that the entry with ref has been removed.
+func (q *evictQueue) drop(ref slotRef) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.dropLocked(s)
+	ref.cacheSlot.version = ref.version
+	q.dropLocked(ref.cacheSlot)
 }
 
 func (q *evictQueue) dropLocked(s *cacheSlot) {
-	s.gone = true
 	if !s.queued {
 		return
 	}
@@ -183,11 +199,15 @@ func (rrcache *RRsetCacheT) CacheUse() (entries int, size, limit int64) {
 // account records that crrset has been stored, and removes from the cache what
 // must go for it.
 func (rrcache *RRsetCacheT) account(crrset *CachedRRset) {
-	if crrset.slot == nil {
-		return
+	if crrset.slot.cacheSlot != nil {
+		rrcache.evict(rrcache.queue.stored(crrset.slot, entrySize(crrset), crrset.Expiration))
 	}
-	for _, s := range rrcache.queue.stored(crrset.slot, entrySize(crrset), crrset.Expiration) {
-		// Not an entry that has the key by now, with a slot of its own.
+}
+
+// evict removes the entries the queue has picked.
+func (rrcache *RRsetCacheT) evict(picked []slotRef) {
+	for _, s := range picked {
+		// Not one stored since: it is queued when it is accounted for.
 		if !rrcache.removeIf(s.key, func(e *CachedRRset) bool { return e.slot == s }) {
 			continue
 		}
@@ -206,14 +226,14 @@ const nsKeySuffix = "::2"
 // removeIf removes the entry stored under key if cond, called with it under
 // the lock the removal takes, says so. cond must not touch the cache.
 func (rrcache *RRsetCacheT) removeIf(key string, cond func(e *CachedRRset) bool) bool {
-	var slot *cacheSlot
+	var slot slotRef
 	if !rrcache.RRsets.RemoveCb(key, func(_ string, e CachedRRset, exists bool) bool {
 		slot = e.slot
 		return exists && cond(&e)
 	}) {
 		return false
 	}
-	if slot != nil {
+	if slot.cacheSlot != nil {
 		rrcache.queue.drop(slot)
 	}
 	return true

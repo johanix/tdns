@@ -568,3 +568,20 @@ func TestUsedOverH3CountsBothAtOnce(t *testing.T) {
 		t.Errorf("evicted total %+v / %v, want the DoH answer and its HTTP/3", ev.Used, ev.H3UsedByClass)
 	}
 }
+
+// How soon the next sweep is due goes by what the last one left, not by what
+// it found.
+func TestAuthServerSlotsStepAfterASweep(t *testing.T) {
+	const slots = 16
+	rc := newSlotsTestCache(slots)
+	rc.SetAuthServerHold(time.Hour)
+	for i := range 100 * slots {
+		rc.GetOrCreateAuthServer(fmt.Sprintf("ns%d.example.", i))
+	}
+	rc.SetAuthServerHold(0)
+	rc.authServerSweepAt.Store(0)
+	rc.boundAuthServers()
+	if held, next := rc.AuthServerMap.Count(), int(rc.authServerSweepAt.Load()); held > slots || next > held+slots/8 {
+		t.Errorf("%d instances held after a sweep, the next at %d; want at most %d, and an eighth more", held, next, slots)
+	}
+}

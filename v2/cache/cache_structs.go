@@ -72,7 +72,7 @@ type CachedRRset struct {
 	WildcardProof []*core.RRset
 	// slot is the entry's place in the eviction queue (rrset_evict.go), set
 	// when it is stored.
-	slot *cacheSlot
+	slot slotRef
 }
 
 type RRsetCacheT struct {
