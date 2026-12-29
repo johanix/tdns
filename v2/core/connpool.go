@@ -117,7 +117,7 @@ type pooledConn struct {
 	answered atomic.Int64
 
 	// Under the pool's mu:
-	queries   int // sent in all
+	queries   int // given to it in all, also those given up unsent
 	inFlight  int
 	retired   bool // out of the pool; closed when inFlight is 0
 	idleSince time.Time
@@ -289,10 +289,10 @@ func (p *connPool) close() {
 // the same. No ID is used twice in the queries a connection carries, so a late
 // answer to a query that was given up is never taken for another's.
 type dotLink struct {
-	conn    *dns.Conn
-	ctx     context.Context
-	end     context.CancelCauseFunc
-	writing chan struct{} // holds one while a query is being written
+	conn   *dns.Conn
+	ctx    context.Context
+	end    context.CancelCauseFunc
+	writes chan []byte // to write, which alone writes
 
 	mu      sync.Mutex
 	nextID  uint16
@@ -304,9 +304,10 @@ func (c *DNSClient) dialDoTLink(addr string) (connLink, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &dotLink{conn: conn, nextID: dns.Id(), waiting: map[uint16]chan []byte{}, writing: make(chan struct{}, 1)}
+	l := &dotLink{conn: conn, nextID: dns.Id(), waiting: map[uint16]chan []byte{}, writes: make(chan []byte)}
 	l.ctx, l.end = context.WithCancelCause(context.Background())
 	go l.read()
+	go l.write(c.Timeout)
 	return l, nil
 }
 
@@ -324,6 +325,24 @@ func (l *dotLink) read() {
 		l.mu.Unlock()
 		if answer != nil {
 			answer <- buf
+		}
+	}
+}
+
+// write writes the queries, apart from those who wait for the answers: they can
+// give up at any time, and what they asked is still written whole. Nothing can
+// follow a query that was written in part.
+func (l *dotLink) write(timeout time.Duration) {
+	for {
+		select {
+		case query := <-l.writes:
+			_ = l.conn.SetWriteDeadline(time.Now().Add(timeout))
+			if _, err := l.conn.Write(query); err != nil {
+				l.end(err)
+				return
+			}
+		case <-l.ctx.Done():
+			return
 		}
 	}
 }
@@ -348,18 +367,7 @@ func (l *dotLink) roundTrip(ctx context.Context, msg *dns.Msg) (*dns.Msg, error)
 		return nil, fmt.Errorf("failed to pack DNS message: %w", err)
 	}
 	select {
-	case l.writing <- struct{}{}:
-		// Not a query given up while it waited: its write would fail, and
-		// end the connection for the others.
-		if ctx.Err() == nil {
-			deadline, _ := ctx.Deadline()
-			_ = l.conn.SetWriteDeadline(deadline)
-			if _, err = l.conn.Write(packed); err != nil {
-				// What was written of it is unknown: nothing can follow it.
-				l.end(err)
-			}
-		}
-		<-l.writing
+	case l.writes <- packed:
 	case <-ctx.Done():
 	case <-l.ctx.Done():
 	}

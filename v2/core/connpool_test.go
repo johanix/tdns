@@ -367,41 +367,37 @@ func TestConnPoolBounds(t *testing.T) {
 	}
 }
 
-// A DoT query that is given up while another is being written returns at once,
-// and the connection goes on for the other.
-func TestDoTLinkGiveUpWaitingToWrite(t *testing.T) {
+// A DoT query that is given up while it is being written, or while it waits for
+// another to be, returns at once, and the connection goes on for the others.
+func TestDoTLinkGiveUpWriting(t *testing.T) {
 	near, far := net.Pipe() // a write waits for the read
-	l := &dotLink{conn: &dns.Conn{Conn: near}, waiting: map[uint16]chan []byte{}, writing: make(chan struct{}, 1)}
+	l := &dotLink{conn: &dns.Conn{Conn: near}, waiting: map[uint16]chan []byte{}, writes: make(chan []byte)}
 	l.ctx, l.end = context.WithCancelCause(context.Background())
 	defer l.close()
 	go l.read()
+	go l.write(30 * time.Second)
 
 	q := new(dns.Msg).SetQuestion("example.", dns.TypeA)
-	first := make(chan error, 1)
+	for _, which := range []string{"being written", "waiting"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		start := time.Now()
+		if _, err := l.roundTrip(ctx, q); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
+			t.Errorf("the query %s: %v after %v, want its deadline", which, err, time.Since(start))
+		}
+		cancel()
+	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, err := l.roundTrip(ctx, q)
-		first <- err
+		server := &dns.Conn{Conn: far}
+		for {
+			m, err := server.ReadMsg()
+			if err != nil || server.WriteMsg(new(dns.Msg).SetReply(m)) != nil {
+				return
+			}
+		}
 	}()
-	for len(l.writing) == 0 {
-		time.Sleep(time.Millisecond)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	start := time.Now()
-	if _, err := l.roundTrip(ctx, q); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
-		t.Errorf("the query that waited: %v after %v, want its deadline", err, time.Since(start))
-	}
-	server := &dns.Conn{Conn: far}
-	m, err := server.ReadMsg()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := server.WriteMsg(new(dns.Msg).SetReply(m)); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-first; err != nil {
-		t.Errorf("the query being written: %v", err)
+	if _, err := l.roundTrip(ctx, q); err != nil {
+		t.Errorf("the query after them: %v", err)
 	}
 }
