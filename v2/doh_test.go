@@ -116,13 +116,16 @@ func startTestDoHEngineHandler(t *testing.T, path string, conf *Config, handler 
 		t.Fatalf("pick a port: %v", err)
 	}
 	// HTTP/3 needs the port on UDP too.
-	for len(conf.Listeners.Ports.DoHH3) > 0 {
+	for tries := 1; len(conf.Listeners.Ports.DoHH3) > 0; tries++ {
 		u, err := net.ListenPacket("udp", l.Addr().String())
 		if err == nil {
 			u.Close()
 			break
 		}
 		l.Close()
+		if tries == 20 {
+			t.Fatalf("pick a port free on UDP too: %v", err)
+		}
 		if l, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
 			t.Fatalf("pick a port: %v", err)
 		}
