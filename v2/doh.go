@@ -180,6 +180,7 @@ func dnsDoHEngine(ctx context.Context, conf *Config, dohaddrs, ports []string, p
 	// would clean with a redirect, so a configured path would not mean only
 	// itself.
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		growStack()
 		if r.URL.Path != path {
 			http.NotFound(w, r)
 			return

@@ -114,6 +114,7 @@ func handleDoQConnection(ctx context.Context, conn *quic.Conn, dnsHandler func(w
 }
 
 func handleDoQStream(ctx context.Context, stream *quic.Stream, conn *quic.Conn, dnsHandler func(w dns.ResponseWriter, r *dns.Msg)) {
+	growStack()
 	lgDns.Debug("DoQ: handling stream", "stream", stream.StreamID(), "remote", conn.RemoteAddr())
 
 	// Read the DNS message length (2 bytes)

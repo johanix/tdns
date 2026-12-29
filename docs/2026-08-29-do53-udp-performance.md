@@ -37,7 +37,7 @@ Answering a query took several copies of its goroutine's stack, each to one
 twice as large. In a new profile that was about a third of the CPU
 (`runtime.copystack`, 32-35%), more than the system calls (26%). The Do53
 handler now starts by growing the stack to 16 KB in one step, before there is
-anything on it to copy (`growStackFirst` in `v2/do53_stack.go`).
+anything on it to copy (`growStackFirst` in `v2/query_stack.go`).
 
 One server core, one socket, `dnsperf -c 48 -q 100` on other cores. Medians
 over four builds with different code layouts, five interleaved rounds each;
@@ -80,6 +80,29 @@ Thousands of queries per second:
   in each run on one core: with 1,000 queries outstanding, the first burst
   is more than the socket buffer holds.
 - The clock stayed at 2.6 GHz, with turbo on or off.
+
+## Update 2026-12-29: DoH and DoQ too
+
+DoQ and DoH over HTTP/2 or HTTP/3 also handle each query in a goroutine of its
+own, so they now grow the stack first as well. Server CPU per query in us, by
+the size the stack is grown to: L16, one server core, 10 zones, mean over
+three builds with different code layouts of the median of five interleaved
+rounds:
+
+| | not grown | 8 KB | 16 KB | 32 KB | 64 KB |
+|---|---|---|---|---|---|
+| DoQ | 18.9 | 17.5 | **14.5** | 15.1 | 15.3 |
+| DoH, HTTP/2 | 40.2 | 39.6 | **36.2** | 37.3 | 39.2 |
+| DoT | **15.0** | 15.1 | 15.4 | 15.9 | 16.6 |
+
+- 16 KB is best where growing helps, as on Do53, so all share one size.
+- DoT does not grow its stack. A connection's queries share a goroutine, whose
+  stack stays grown from one query to the next.
+- On DoQ the core went from 52,700 to 68,800 qps, with 16 connections of 50
+  streams each. The DoH load never filled the core (about 10,000 qps), so
+  only its CPU per query says anything. HTTP/3 was not measured.
+- The load was `dnsperf` for DoT and DoH, and for DoQ a small client of our
+  own.
 
 ## Method
 
