@@ -265,6 +265,7 @@ func (s *scriptedStream) SetReadDeadline(t time.Time) error {
 
 func TestReadExactWithContextScripted(t *testing.T) {
 	errReset := errors.New("stream reset")
+	errIdle := &quic.IdleTimeoutError{}
 	tests := []struct {
 		name   string
 		script []scriptedRead
@@ -280,6 +281,9 @@ func TestReadExactWithContextScripted(t *testing.T) {
 		{"the FIN comes after some bytes", []scriptedRead{{"012", nil}, {"", io.EOF}}, 5, io.ErrUnexpectedEOF, ""},
 		{"the FIN comes before any byte", []scriptedRead{{"", io.EOF}}, 2, io.EOF, ""},
 		{"another error is returned as it is", []scriptedRead{{"012", errReset}}, 5, errReset, ""},
+		// Its Timeout() is true, as our own read deadline's is. Taken for that,
+		// it made the read spin forever: every later Read fails at once.
+		{"the connection has gone idle", []scriptedRead{{"0", nil}, {"", errIdle}}, 2, errIdle, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

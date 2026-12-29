@@ -8,10 +8,12 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -214,8 +216,10 @@ func readExactWithContext(ctx context.Context, s doqReadStream, buf []byte) erro
 			return nil
 		}
 		if err != nil {
-			// handle deadline expiry to check ctx.Done()
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			// handle deadline expiry to check ctx.Done(). Only our own
+			// deadline: a connection that has gone idle fails every Read from
+			// then on, at once, with an error whose Timeout() is true as well.
+			if errors.Is(err, os.ErrDeadlineExceeded) {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
