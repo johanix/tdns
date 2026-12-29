@@ -34,6 +34,7 @@ type RuntimeConfig struct {
 	ProbeTimeout     int  // service.probetimeout (seconds)
 	TransferTimeout  int  // service.transfertimeout (seconds)
 	ResignerInterval int  // resignerengine.interval
+	ResignerWorkers  int  // resignerengine.workers; read once, when the resigner starts
 	ServiceDebug     bool // service.debug
 
 	// MaxTransferRecords is service.maxtransferrecords: the most records one
@@ -156,6 +157,7 @@ func (conf *Config) buildRuntimeConfig() *RuntimeConfig {
 		ProbeTimeout:     viper.GetInt("service.probetimeout"),
 		TransferTimeout:  viper.GetInt("service.transfertimeout"),
 		ResignerInterval: viper.GetInt("resignerengine.interval"),
+		ResignerWorkers:  viper.GetInt("resignerengine.workers"),
 		ServiceDebug:     viper.GetBool("service.debug"),
 
 		MaxTransferRecords: conf.Service.MaxTransferRecords,
