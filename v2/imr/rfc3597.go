@@ -13,6 +13,13 @@ import (
 )
 
 func (imr *Imr) ParentZone(z string) (string, error) {
+	return imr.ParentZoneContext(context.Background(), z)
+}
+
+// ParentZoneContext is ParentZone for a caller that can be cancelled: the SOA
+// lookup that finds the parent is part of that caller's operation, and stops
+// when it does.
+func (imr *Imr) ParentZoneContext(ctx context.Context, z string) (string, error) {
 	labels := strings.Split(z, ".")
 	var parent string
 
@@ -22,7 +29,6 @@ func (imr *Imr) ParentZone(z string) (string, error) {
 		upone := dns.Fqdn(strings.Join(labels[1:], "."))
 
 		// Query for SOA at the potential parent zone name using Query
-		ctx := context.Background()
 		resp, err := imr.imrQuery(ctx, upone, dns.TypeSOA, dns.ClassINET, false)
 		if err != nil {
 			return "", err
