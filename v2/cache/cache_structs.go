@@ -70,6 +70,9 @@ type CachedRRset struct {
 	// clients, and read when the answer is validated again. The entry lives
 	// no longer than the proof's lowest TTL (Set).
 	WildcardProof []*core.RRset
+	// slot is the entry's place in the eviction queue (rrset_evict.go), set
+	// when it is stored.
+	slot *cacheSlot
 }
 
 type RRsetCacheT struct {
@@ -78,7 +81,11 @@ type RRsetCacheT struct {
 	// The rest are keyed by a bare DNS name and so are NameMaps, which fold for
 	// themselves -- a resolver takes these names off the wire, where 0x20
 	// randomisation means the same name arrives spelled differently every time.
+	//
+	// An entry is stored and removed through the methods, which keep queue in
+	// step.
 	RRsets *core.ConcurrentMap[string, CachedRRset]
+	queue  evictQueue // what is evicted, and when (rrset_evict.go)
 	// ServerMap is map[zone]map[nsname]*AuthServer.
 	//
 	// INVARIANT: the inner map stored under a zone is IMMUTABLE once

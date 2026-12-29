@@ -49,9 +49,8 @@ func TestAuthServerSlotsSweepWhenZonesLetGo(t *testing.T) {
 			}
 		}},
 		{"the NS RRsets are evicted", func(t *testing.T, rc *RRsetCacheT) {
-			for i := 0; i < zones; i++ {
-				rc.evictOldestRRset()
-			}
+			rc.queue.limit = 1 // room for one entry only
+			rc.Set("filler.example.", dns.TypeTXT, &CachedRRset{Name: "filler.example.", RRtype: dns.TypeTXT, Ttl: 3600})
 		}},
 		{"FlushDomain", func(t *testing.T, rc *RRsetCacheT) {
 			if _, err := rc.FlushDomain("example.", false); err != nil {

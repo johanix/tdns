@@ -281,6 +281,11 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 		case "imr-dump-tuning":
 			t := conf.Imr.Tuning
 			p := cache.GetBackoffPolicy()
+			var entries int
+			var size, limit int64
+			if imr := Globals.Imr(); imr != nil && imr.Cache != nil {
+				entries, size, limit = imr.Cache.CacheUse()
+			}
 			upgradeStr := "true (legacy default)"
 			if t.UpgradeIndirectCacheHits != nil {
 				if *t.UpgradeIndirectCacheHits {
@@ -311,6 +316,9 @@ func (conf *Config) APIimr() func(w http.ResponseWriter, r *http.Request) {
 				},
 				"query_budget":                t.QueryBudget.String(),
 				"upgrade_indirect_cache_hits": upgradeStr,
+				"cache_size_mb":               limit >> 20,
+				"cache_used_mb":               size >> 20,
+				"cache_entries":               entries,
 				"cache_max_ttl":               t.CacheMaxTTL,
 				"cache_min_ttl":               t.CacheMinTTL,
 				"zone_state_recheck":          t.ZoneStateRecheck.String(),

@@ -237,6 +237,7 @@ imrengine:
    #       strict-wait:         2s   # how long a strict-privacy query waits for new servers' signals
    #    query-budget:            8s  # total wall-clock budget for one query
    #    upgrade-indirect-cache-hits: true   # left unset in code; treated as true
+   #    cache-size:             256  # MB the cached RRsets may take before the unused ones are evicted
    #    cache-max-ttl:        86400  # seconds, as in Unbound; ceiling on cached lifetimes
    #    cache-min-ttl:            0  # seconds, as in Unbound; floor (0 = none)
    #    zone-state-recheck:     30s  # how long an insecure or indeterminate zone verdict stands

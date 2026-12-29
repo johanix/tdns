@@ -259,6 +259,11 @@ type TuningConf struct {
 	// used within twice the query budget stays too, so the resolver holds
 	// more than this. Default cache.DefaultAuthServerSlots. Read at startup.
 	AuthServerSlots int `yaml:"auth-server-slots" mapstructure:"auth-server-slots"`
+	// CacheSize is how much memory, in MB, the RRset cache may take before
+	// it evicts entries that have not been used lately: an estimate of what
+	// the entries take, not of the process. Default cache.DefaultCacheSize.
+	// Read at startup.
+	CacheSize int `yaml:"cache-size" mapstructure:"cache-size"`
 	// DetailedTransportStats adds to the auth-transports report, for each
 	// server with a received transport signal, the path the signal was read
 	// from and the SVCB records of each RRset on it, read at report time from
@@ -373,6 +378,9 @@ func LoadTuningDefaults(t *TuningConf) {
 	}
 	if t.AuthServerSlots <= 0 {
 		t.AuthServerSlots = cache.DefaultAuthServerSlots
+	}
+	if t.CacheSize <= 0 {
+		t.CacheSize = cache.DefaultCacheSize
 	}
 	if t.AuthFailDetails == nil {
 		n := cache.DefaultAuthFailDetails
@@ -544,6 +552,15 @@ func (t TuningConf) ValidateClientStatsSlots() error {
 func (t TuningConf) ValidateAuthServerSlots() error {
 	if t.AuthServerSlots < 0 {
 		return fmt.Errorf("imrengine.tuning.auth-server-slots: %d is negative; use 0 for the default (%d)", t.AuthServerSlots, cache.DefaultAuthServerSlots)
+	}
+	return nil
+}
+
+// ValidateCacheSize refuses a negative cache-size, as ValidateAuthServerSlots
+// does.
+func (t TuningConf) ValidateCacheSize() error {
+	if t.CacheSize < 0 {
+		return fmt.Errorf("imrengine.tuning.cache-size: %d is negative; use 0 for the default (%d MB)", t.CacheSize, cache.DefaultCacheSize)
 	}
 	return nil
 }

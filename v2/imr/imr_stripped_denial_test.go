@@ -309,11 +309,12 @@ func TestAStrippedDenialWithTTLZeroIsNotServed(t *testing.T) {
 	}
 }
 
-// fillRRsetCache stores A RRsets that live for a day until the RRset cache is
-// full, that is until a new entry no longer adds to the count: from then on
-// each new entry evicts the one that expires first.
+// fillRRsetCache gives the RRset cache its smallest size and stores A RRsets
+// that live for a day until it is full, that is until a new entry no longer
+// adds to the count: from then on each new entry evicts another.
 func fillRRsetCache(t *testing.T, imr *Imr) {
 	t.Helper()
+	imr.Cache.SetCacheSize(1)
 	for i := 0; i < 1<<20; i++ {
 		before := imr.Cache.RRsets.Count()
 		name := fmt.Sprintf("f%d.filler.test.", i)
@@ -321,16 +322,16 @@ func fillRRsetCache(t *testing.T, imr *Imr) {
 			Context: cache.ContextAnswer, State: cache.ValidationStateInsecure,
 			RRset: &core.RRset{Name: name, Class: dns.ClassINET, RRtype: dns.TypeA,
 				RRs: []dns.RR{mustRR(t, name+" 86400 IN A 192.0.2.1")}}})
-		if imr.Cache.RRsets.Count() == before {
+		if imr.Cache.RRsets.Count() <= before {
 			return
 		}
 	}
 	t.Fatal("the RRset cache never filled")
 }
 
-// In a full cache each new entry evicts the one that expires first. The
-// denial was stored before its SOA, and storing the SOA evicted the denial,
-// which expires no later than it, whatever its TTL. The read back then
+// In a full cache each new entry evicts another. When it was the one that
+// expires first, a denial stored before its SOA was evicted by storing the
+// SOA, which expires no earlier, whatever its TTL. The read back then
 // missed, and a stripped denial was served from the rcode alone. It is
 // SERVFAIL with EDE 6, as it is with room in the cache.
 func TestAStrippedDenialIsNotServedFromAFullCache(t *testing.T) {

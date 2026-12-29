@@ -16,7 +16,7 @@ import (
 )
 
 // A zone's server map goes with its NS RRset when the RRset cache evicts that
-// RRset to stay under rrsetCacheMaxEntries, as it goes when the RRset is found
+// RRset to stay within its size, as it goes when the RRset is found
 // expired. It used to stay for good, and with it the zone's servers in
 // AuthServerMap, which never evicts a server a zone lists (#1233). A stub's
 // map is configuration and the root's is kept as a flush keeps it: both stay.
@@ -46,11 +46,10 @@ func TestServerMapGoesWithAnEvictedNSRRset(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fill the cache with entries that live longer, and three more: the
-	// three NS RRsets, the first to expire, are evicted.
-	later := Now().Add(time.Hour)
-	for i, n := 0, rrsetCacheMaxEntries-rc.RRsets.Count()+3; i < n; i++ {
-		rc.Set(fmt.Sprintf("n%d.filler.example.", i), dns.TypeTXT, &CachedRRset{Name: "filler", RRtype: dns.TypeTXT, Expiration: later, Ttl: 3600})
+	// Not used since they were stored, the three NS RRsets go first.
+	rc.queue.limit = rc.queue.total
+	for i := range 10 {
+		rc.Set(fmt.Sprintf("n%d.filler.example.", i), dns.TypeTXT, &CachedRRset{Name: "filler", RRtype: dns.TypeTXT, Ttl: 3600})
 	}
 	for _, zone := range []string{"learned.example.", "stub.example.", "."} {
 		if rc.Peek(zone, dns.TypeNS) != nil {

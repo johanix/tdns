@@ -281,7 +281,7 @@ func noteBogusDenial(ctx context.Context, qname string, qtype uint16, v cache.De
 // not by a lookup of the resolver's own inside it (isClientQuery):
 // ProcessAuthDNSResponse answers the client from it (keptDenial), not from
 // the cache. Read back from the cache, it could be gone by then: in a full
-// cache another query's new entry evicts the entry that expires first. A
+// cache another query's new entry evicts one not used lately. A
 // client was then answered SERVFAIL with EDE 5, or the bare rcode, not the
 // denial's EDE, and one that set CD got no proof.
 func noteKeptDenial(ctx context.Context, c *cache.CachedRRset) {
