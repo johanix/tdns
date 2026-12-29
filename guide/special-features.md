@@ -95,7 +95,6 @@ childsync:
             mechanisms:     [ at-apex, at-ns ]
             require-dnssec: true
             manual:         false
-            allow-unvalidated-upload: false
    parent:
       schemes: [ notify, update ]      # and/or `api`, see 1.7
       notify:
@@ -153,9 +152,13 @@ Trust evaluation is controlled by the zone's bound
   DNS lookups when the signing key is not yet known.
 - `bootstrap.require-dnssec` -- if true, the looked-up KEY
   must be DNSSEC-validated.
-- `bootstrap.manual` / `bootstrap.allow-unvalidated-upload`
-  -- whether an operator may install trust out of band, and
-  whether an untrusted signer may upload a KEY at all.
+- `bootstrap.manual` -- whether an operator must confirm a
+  key before it is trusted. A child's validly self-signed
+  bootstrap UPDATE is always stored as known and queued for
+  validation (draft-ietf-dnsop-delegation-mgmt-via-ddns-03);
+  these settings decide only how, or whether, it becomes
+  trusted. The old `allow-unvalidated-upload` is gone, and a
+  config that still sets it is told so at load.
 
 A verified UPDATE for a delegated child zone becomes a
 `CHILD-UPDATE` request (zone_updater.go) that is handed to

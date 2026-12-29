@@ -98,6 +98,9 @@ func askUpdate(t *testing.T, qname string) *dns.Msg {
 	t.Helper()
 	r := new(dns.Msg)
 	r.SetUpdate(qname)
+	// With an OPT, as an UPDATE that expects an EDE back must have (RFC 6891
+	// section 7).
+	r.SetEdns0(1232, false)
 	return askUpdateMsg(t, r, qname)
 }
 

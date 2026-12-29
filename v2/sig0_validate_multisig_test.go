@@ -95,8 +95,8 @@ func TestTrustUpdateSkipsUnverifiedSigner(t *testing.T) {
 func mkTestSigner(name string, keyid uint16, trusted bool) Sig0UpdateSigner {
 	now := uint32(time.Now().UTC().Unix())
 	sig := &dns.SIG{}
-	sig.Inception = now - 300
-	sig.Expiration = now + 300
+	sig.Inception = now - 120
+	sig.Expiration = now + 180
 	sig.KeyTag = keyid
 	sig.SignerName = name
 	return Sig0UpdateSigner{

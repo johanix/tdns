@@ -85,6 +85,9 @@ func tsigUpdateMsg(t *testing.T, key string, rrs ...string) *dns.Msg {
 		}
 		m.Insert([]dns.RR{rr})
 	}
+	// With an OPT, which the response mirrors and puts its EDE in (RFC 6891
+	// section 7). Before the TSIG, which is always last.
+	m.SetEdns0(1232, false)
 	if key != "" {
 		m.SetTsig(key, dns.HmacSHA256, 300, time.Now().Unix())
 	}
@@ -303,6 +306,7 @@ func TestTsigUpdateRefusesDelegationDataInAnyShape(t *testing.T) {
 			}
 			m.Insert([]dns.RR{rr})
 		}
+		m.SetEdns0(1232, false)
 		m.SetTsig("ddns.", dns.HmacSHA256, 300, time.Now().Unix())
 		ans, ur, _ := runTsigUpdate(t, newTsigRW(nil), m)
 		wantRefused(t, c.name, ans, ur, dns.RcodeRefused, edns0.EDEZoneUpdatesNotAllowed)

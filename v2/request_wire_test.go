@@ -77,7 +77,7 @@ func TestValidateUpdateVerifiesTheRequestAsReceived(t *testing.T) {
 	sig.RRSIG.KeyTag = key.KeyTag()
 	sig.RRSIG.SignerName = key.Hdr.Name
 	sig.RRSIG.Inception = uint32(time.Now().Add(-time.Minute).Unix())
-	sig.RRSIG.Expiration = uint32(time.Now().Add(time.Hour).Unix())
+	sig.RRSIG.Expiration = uint32(time.Now().Add(4 * time.Minute).Unix())
 	wire, err := sig.Sign(priv.(crypto.Signer), m)
 	if err != nil {
 		t.Fatalf("signing: %v", err)

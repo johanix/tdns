@@ -923,9 +923,10 @@ func (s *Server) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 			lgDns.Warn("xfr: refusing NOTIFY", "zone", z.ZoneName, "from", w.RemoteAddr(), "reason", reason, "ede", ede)
 			refusal := new(dns.Msg)
 			refusal.SetRcode(r, rcode)
-			if r.IsEdns0() != nil {
-				edns0.AttachEDEToResponseWithText(refusal, ede, reason, false)
-			}
+			// An OPT, and so the EDE, only if the request had one (RFC 6891
+			// section 7); the EDE helpers no longer add one.
+			edns0.EnsureResponseOPT(refusal, r, dns.DefaultMsgSize)
+			edns0.AttachEDEToResponseWithText(refusal, ede, reason, false)
 			if err := w.WriteMsg(refusal); err != nil {
 				lgDns.Warn("xfr: writing the reply failed", "to", w.RemoteAddr(), "err", err)
 			}

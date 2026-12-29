@@ -64,60 +64,130 @@ func TestMatchKeyRRRejectsADifferentKey(t *testing.T) {
 	}
 }
 
-// #570: with allow-unvalidated-upload false -- the DEFAULT -- the parent refuses
-// the ceremony, and used to do it by falling through to the generic
-// "signature did not validate" path with no EDE at all. The child then could not
-// tell deliberate policy from a wrong target, an ACL, or an unconfigured zone.
-func TestUnvalidatedUploadRefusalCarriesItsOwnEDE(t *testing.T) {
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 §"Bootstrapping the Child's
+// Key": a validly self-signed bootstrap UPDATE is stored as known and queued
+// for validation, and the response is NOERROR. Under the DEFAULT policy too:
+// the bootstrap UPDATE is the mechanism itself, and the policy decides only how
+// the key is validated. (It used to be refused under the default policy, with
+// its own EDE, #570; allow-unvalidated-upload is gone.)
+func TestBootstrapUpdateIsQueuedUnderTheDefaultPolicy(t *testing.T) {
 	zd := childKeyParent(t)
-	zd.DelegationPolicy = &DelegationPolicy{Name: "test", AllowUnvalidatedUpload: false}
+	zd.DelegationPolicy = nil // the default policy
 
-	key := mustRR(t, childKeyRR)
-	del := dns.Copy(key)
-	del.Header().Class = dns.ClassANY
-	del.Header().Ttl = 0
+	key := mustRR(t, childKeyRR).(*dns.KEY)
+	r := bootstrapCeremonyMsg(zd, key)
+	us := selfSignedBootstrapStatus(key)
 
-	r := new(dns.Msg)
-	r.SetUpdate(zd.ZoneName)
-	r.Ns = []dns.RR{del, key}
-
-	us := &UpdateStatus{
-		Type:            "TRUSTSTORE-UPDATE",
-		SignerName:      "child.parent.example.",
-		ValidationRcode: dns.RcodeSuccess,
+	approved, updatezone, err := zd.ApproveTrustUpdate(zd.ZoneName, us, r)
+	if err != nil {
+		t.Fatalf("ApproveTrustUpdate returned an error: %v", err)
 	}
+	if !approved {
+		t.Fatalf("a validly self-signed bootstrap UPDATE was refused under the default policy (EDE %d %s);"+
+			" the draft has the receiver queue it for validation and answer NOERROR",
+			us.RejectionEDE, edns0.EDECodeToString[us.RejectionEDE])
+	}
+	if updatezone {
+		t.Error("a bootstrap UPDATE was approved as a change to the zone; the key belongs in the truststore only")
+	}
+}
+
+// Only the key that made the verified signature is bootstrapped by it. An
+// untrusted signer adding some other key is not a bootstrap.
+func TestAnUntrustedSignerCannotBootstrapAnotherKey(t *testing.T) {
+	zd := childKeyParent(t)
+
+	key := mustRR(t, childKeyRR).(*dns.KEY)
+	r := bootstrapCeremonyMsg(zd, key)
+	other := dns.Copy(key).(*dns.KEY)
+	other.PublicKey = "AwEAAcMnWBKLuvG7VOZvqvT5kOxjuNGZkgJoRZWr6dsLPFCH+xLPnIzKq0aVAWjXCu8vGKhOFtgD1LHYQMFvXHOaSCUt"
+	us := selfSignedBootstrapStatus(other)
 
 	approved, _, err := zd.ApproveTrustUpdate(zd.ZoneName, us, r)
 	if err != nil {
 		t.Fatalf("ApproveTrustUpdate returned an error: %v", err)
 	}
 	if approved {
-		t.Fatal("an unvalidated upload was approved although policy forbids it")
+		t.Fatal("a KEY added by an untrusted signer other than itself was approved")
 	}
-	if us.RejectionEDE != edns0.EDESig0UnvalidatedUploadNotAccepted {
-		t.Errorf("RejectionEDE = %d (%s), want EDESig0UnvalidatedUploadNotAccepted (%d)."+
-			" A bare REFUSED cannot be told apart from a wrong target or an ACL, and the one"+
-			" thing the child needs -- publish the KEY where it can be validated -- is exactly"+
-			" what goes unsaid",
-			us.RejectionEDE, edns0.EDECodeToString[us.RejectionEDE],
-			edns0.EDESig0UnvalidatedUploadNotAccepted)
+	if us.RejectionEDE != edns0.EDESig0KeyKnownButNotTrusted {
+		t.Errorf("RejectionEDE = %d (%s), want EDESig0KeyKnownButNotTrusted",
+			us.RejectionEDE, edns0.EDECodeToString[us.RejectionEDE])
 	}
 }
 
-// The default policy is the one that refuses, which is why this is reachable
-// without configuring anything.
-func TestDefaultDelegationPolicyRefusesUnvalidatedUploads(t *testing.T) {
-	if DefaultDelegationPolicy().AllowUnvalidatedUpload {
-		// Not a reason to skip. The default refusing unvalidated uploads is the
-		// property this test exists to hold; a default that has become
-		// permissive is precisely the regression, and skipping would report it
-		// as a pass.
-		t.Fatal("the default delegation policy now ALLOWS unvalidated SIG(0) uploads;" +
-			" any child could assert its own key to this parent")
+// A bootstrap UPDATE for a name that is not delegated is refused: "if the key
+// is not queued (e.g., because the name is not delegated), the response is
+// REFUSED". ValidateUpdate re-types any self-signed key upload as a
+// TRUSTSTORE-UPDATE, so a ceremony for an in-zone name that an allow-updates
+// zone admitted as a ZONE-UPDATE used to reach the truststore that way.
+func TestBootstrapForANonDelegatedNameIsRefused(t *testing.T) {
+	zd := childKeyParent(t)
+
+	key := mustRR(t, "host.parent.example. 3600 IN KEY 256 3 15 kR7NlEmXPWWDCFZmJqFhOJjHtBSKuLnCJHBTLzNJnUE=").(*dns.KEY)
+	r := bootstrapCeremonyMsg(zd, key)
+	us := selfSignedBootstrapStatus(key)
+
+	approved, _, err := zd.ApproveTrustUpdate(zd.ZoneName, us, r)
+	if err != nil {
+		t.Fatalf("ApproveTrustUpdate returned an error: %v", err)
 	}
-	if txt := edns0.EDECodeToString[edns0.EDESig0UnvalidatedUploadNotAccepted]; txt == "" {
-		t.Error("the EDE has no text, so the child receives a bare code")
-	} else if !strings.Contains(txt, "publish") {
-		t.Errorf("the EDE text does not say what to do instead: %q", txt)
+	if approved {
+		t.Fatal("a bootstrap UPDATE for a name that is not a child delegation was approved")
+	}
+	if us.RejectionEDE != edns0.EDEZoneUpdateOwnerOutsidePolicy {
+		t.Errorf("RejectionEDE = %d (%s), want EDEZoneUpdateOwnerOutsidePolicy",
+			us.RejectionEDE, edns0.EDECodeToString[us.RejectionEDE])
+	}
+	if !strings.Contains(us.RejectionEDEText, "not a child delegation") {
+		t.Errorf("RejectionEDEText = %q, want it to say the name is not a child delegation", us.RejectionEDEText)
+	}
+}
+
+// A key of an algorithm on the deny list is not stored, whoever signs for it.
+func TestTrustUpdateRefusesADeniedAlgorithm(t *testing.T) {
+	zd := childKeyParent(t)
+
+	key := mustRR(t, "child.parent.example. 3600 IN KEY 256 3 5 AwEAAcMnWBKLuvG7VOZvqvT5kOxjuNGZkgJoRZWr6dsLPFCH+xLPnIzKq0aVAWjXCu8vGKhOFtgD1LHYQMFvXHOaSCUt").(*dns.KEY)
+	r := bootstrapCeremonyMsg(zd, key)
+	us := selfSignedBootstrapStatus(key)
+
+	approved, _, err := zd.ApproveTrustUpdate(zd.ZoneName, us, r)
+	if err != nil {
+		t.Fatalf("ApproveTrustUpdate returned an error: %v", err)
+	}
+	if approved {
+		t.Fatal("a KEY of algorithm RSASHA1 (5) was approved")
+	}
+	if us.RejectionEDE != edns0.EDESig0AlgorithmNotAccepted {
+		t.Errorf("RejectionEDE = %d (%s), want EDESig0AlgorithmNotAccepted",
+			us.RejectionEDE, edns0.EDECodeToString[us.RejectionEDE])
+	}
+}
+
+// bootstrapCeremonyMsg is the bootstrap UPDATE for key: DEL ANY KEY, ADD KEY.
+func bootstrapCeremonyMsg(zd *ZoneData, key *dns.KEY) *dns.Msg {
+	del := dns.Copy(key)
+	del.Header().Class = dns.ClassANY
+	del.Header().Ttl = 0
+	r := new(dns.Msg)
+	r.SetUpdate(zd.ZoneName)
+	r.Ns = []dns.RR{del, key}
+	return r
+}
+
+// selfSignedBootstrapStatus is the UpdateStatus ValidateUpdate and TrustUpdate
+// leave for a bootstrap UPDATE whose self-signature by key verified.
+func selfSignedBootstrapStatus(key *dns.KEY) *UpdateStatus {
+	return &UpdateStatus{
+		Type:            "TRUSTSTORE-UPDATE",
+		SignerName:      key.Hdr.Name,
+		ValidationRcode: dns.RcodeSuccess,
+		Validated:       true,
+		SignatureType:   "self-signed",
+		Signers: []Sig0UpdateSigner{{
+			Name: key.Hdr.Name, KeyId: key.KeyTag(), Validated: true,
+			Sig0Key: &Sig0Key{Name: key.Hdr.Name, Keyid: key.KeyTag(), Key: *key, Source: "child-key-upload"},
+		}},
 	}
 }

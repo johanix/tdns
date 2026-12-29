@@ -28,6 +28,7 @@ func NotifyReporter(conf *Config, tsigSecrets map[string]string, addr string) (s
 			// Optionally reply REFUSED, or silently drop. Here we refuse.
 			resp := new(dns.Msg)
 			resp.SetRcode(r, dns.RcodeRefused)
+			edns0.EnsureResponseOPT(resp, r, dns.DefaultMsgSize)
 			_ = w.WriteMsg(resp)
 			return
 		}
@@ -36,6 +37,9 @@ func NotifyReporter(conf *Config, tsigSecrets map[string]string, addr string) (s
 		resp := new(dns.Msg)
 		resp.SetReply(r)
 		resp.MsgHdr.Authoritative = true
+		// RFC 6891 section 7: an OPT if and only if the request had one; the
+		// EDEs below go into it, and nowhere when there is none.
+		edns0.EnsureResponseOPT(resp, r, dns.DefaultMsgSize)
 
 		var tsig *dns.TSIG
 

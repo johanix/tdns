@@ -42,6 +42,9 @@ func (f *fakeWriteRW) Hijack()             {}
 func TestWriteTsigErrorResponse(t *testing.T) {
 	req := new(dns.Msg)
 	req.SetQuestion("example.", dns.TypeSOA)
+	// With an OPT, so that the response has one for its EDE (RFC 6891
+	// section 7); TestWriteTsigErrorResponseWithoutAnOPT is the other case.
+	req.SetEdns0(1232, false)
 	// A Fudge other than tsigFudge, so the test can tell an echoed Fudge from
 	// the server's default.
 	req.SetTsig("mykey.", dns.HmacSHA256, 120, 1)
@@ -125,5 +128,27 @@ func TestWriteTsigErrorResponse(t *testing.T) {
 		if !found {
 			t.Errorf("%v: no EDE on response", c.err)
 		}
+	}
+}
+
+// A TSIG error answers a request without an OPT without one: a response
+// carries an OPT only if the request did (RFC 6891 section 7), and the EDE
+// goes with it.
+func TestWriteTsigErrorResponseWithoutAnOPT(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("example.", dns.TypeSOA)
+	req.SetTsig("mykey.", dns.HmacSHA256, 120, 1)
+
+	frw := &fakeWriteRW{}
+	writeTsigErrorResponse(frw, req, req.IsTsig(), dns.ErrSig)
+	resp := new(dns.Msg)
+	if err := resp.Unpack(frw.written); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if resp.Rcode != dns.RcodeNotAuth {
+		t.Errorf("rcode=%d, want NOTAUTH(9)", resp.Rcode)
+	}
+	if resp.IsEdns0() != nil {
+		t.Error("the TSIG error response carries an OPT; the request had none")
 	}
 }

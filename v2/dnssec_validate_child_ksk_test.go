@@ -188,7 +188,7 @@ func TestChildDnskeysValidatedByDSMatchedKSK(t *testing.T) {
 				dkc := signerTestDnskeyCache(t)
 				hold(dkc)
 				f.fetches = 0
-				k, err := f.zd.FindSig0KeyViaDNS(childKskChild, f.sig0.KeyTag())
+				k, err := findSig0KeyViaDNSForTest(f.zd, childKskChild, f.sig0.KeyTag())
 				if validated := err == nil && k != nil && k.Validated; validated != tc.want {
 					t.Errorf("FindSig0KeyViaDNS(%s, %d) = (%+v, %v), validated %v, want %v",
 						childKskChild, f.sig0.KeyTag(), k, err, validated, tc.want)
@@ -200,11 +200,13 @@ func TestChildDnskeysValidatedByDSMatchedKSK(t *testing.T) {
 	}
 }
 
-// An UPDATE is enough to set it off. ValidateUpdate looks up the key of a
-// signer it does not hold before it checks the signature, so the SIG's bytes
-// do not matter; the signer only has to sit below a signed delegation whose
-// nameservers answer for it.
-func TestValidateUpdateChildDnskeysUnknownKeyTag(t *testing.T) {
+// An UPDATE used to be enough to set it off: ValidateUpdate looked up the key
+// of a signer it did not hold in the DNS, before it checked the signature. It
+// no longer looks: an unknown signer is BADKEY, and the child bootstraps
+// (draft-ietf-dnsop-delegation-mgmt-via-ddns-03, check 2). So an UPDATE from a
+// signer below a signed delegation fetches nothing from the child's
+// nameservers, whatever their DNSKEY RRset holds.
+func TestValidateUpdateDoesNotLookUpAnUnknownSignersKey(t *testing.T) {
 	f := newChildKskFixture(t)
 	signerTestDnskeyCache(t)
 	f.zd.KeyDB = newTestKeyDB(t)
@@ -214,15 +216,18 @@ func TestValidateUpdateChildDnskeysUnknownKeyTag(t *testing.T) {
 		now.Add(-time.Hour), now.Add(time.Hour))
 
 	us := &UpdateStatus{}
-	err := f.zd.ValidateUpdate(context.Background(),
-		signedUpdateFrom(t, f.zd.ZoneName, childKskChild, f.sig0.KeyTag()), nil, us)
-	if f.fetches != 1 {
-		t.Errorf("ValidateUpdate (err %v) fetched the child DNSKEY RRset %d times, want 1", err, f.fetches)
+	r := signedUpdateFrom(t, f.zd.ZoneName, childKskChild, f.sig0.KeyTag())
+	err := f.zd.ValidateUpdate(context.Background(), r, nil, us)
+	if f.fetches != 0 {
+		t.Errorf("ValidateUpdate (err %v) fetched the child DNSKEY RRset %d times for an unknown signer, want 0",
+			err, f.fetches)
 	}
-	for _, s := range us.Signers {
-		if s.Validated {
-			t.Errorf("signer %s::%d validated", s.Name, s.KeyId)
-		}
+	if len(us.Signers) != 0 {
+		t.Errorf("ValidateUpdate located %d signers for a key it does not hold, want none", len(us.Signers))
+	}
+	if terr := f.zd.TrustUpdate(r, us); terr == nil || us.ValidationRcode != dns.RcodeBadKey {
+		t.Errorf("TrustUpdate: err %v, rcode %s; want BADKEY for an unknown signer",
+			terr, dns.RcodeToString[int(us.ValidationRcode)])
 	}
 }
 
@@ -284,7 +289,7 @@ func TestChildDnskeysDSAlgorithmMatchesKSK(t *testing.T) {
 
 			t.Run("FindSig0KeyViaDNS", func(t *testing.T) {
 				signerTestDnskeyCache(t)
-				k, err := zd.FindSig0KeyViaDNS(childKskChild, f.sig0.KeyTag())
+				k, err := findSig0KeyViaDNSForTest(zd, childKskChild, f.sig0.KeyTag())
 				if validated := err == nil && k != nil && k.Validated; validated != tc.want {
 					t.Errorf("FindSig0KeyViaDNS(%s, %d) = (%+v, %v), validated %v, want %v",
 						childKskChild, f.sig0.KeyTag(), k, err, validated, tc.want)

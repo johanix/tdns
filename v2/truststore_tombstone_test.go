@@ -20,8 +20,9 @@ import (
 	"github.com/miekg/dns"
 )
 
-// tombstoneParent is a parent that takes unvalidated uploads, so that the only
-// thing standing between a retired key and the truststore is the tombstone.
+// tombstoneParent is a parent under the default policy, which queues every
+// validly self-signed bootstrap UPDATE, so that the only thing standing between
+// a retired key and the truststore is the tombstone.
 func tombstoneParent(t *testing.T) (*ZoneData, *KeyDB) {
 	t.Helper()
 	kdb := newTestKeyDB(t)
@@ -29,7 +30,6 @@ func tombstoneParent(t *testing.T) (*ZoneData, *KeyDB) {
 	zd.KeyDB = kdb
 	registerZones(t, zd)
 	pol := compiledDefaultDelegationPolicy()
-	pol.AllowUnvalidatedUpload = true
 	zd.DelegationPolicy = &pol
 	return zd, kdb
 }
@@ -126,7 +126,6 @@ func sameTagOtherKey(t *testing.T, key *dns.KEY) *dns.KEY {
 func TestABootstrapOfAKeyTheChildDeletedIsRefused(t *testing.T) {
 	zd, kdb := tombstoneParent(t)
 	stubSig0Verify(t)
-	stubDnsDiscovery(t, nil) // the parent finds nothing in DNS; the upload is all it has
 	old := discoveredTestKey(t).Key
 	clearChildKeyCooldown(t, old.Hdr.Name, old.KeyTag())
 	retireChildKey(t, zd, kdb, &old)
@@ -189,36 +188,11 @@ func TestEveryAddOfAKeyTheChildDeletedIsRefused(t *testing.T) {
 	}
 }
 
-// The leaver need not upload anything: an UPDATE signed with the old key,
-// while that KEY is still published at the child's apex, used to have the
-// parent record the key it found in DNS and start verifying it.
-func TestADeletedKeyFoundInDnsIsNotRecorded(t *testing.T) {
-	zd, kdb := tombstoneParent(t)
-	ctx, waitForVerifier := boundedVerification(t, zd)
-	discovered := discoveredTestKey(t)
-	retireChildKey(t, zd, kdb, &discovered.Key)
-	stubDnsDiscovery(t, discovered)
-	stubSig0Verify(t)
-
-	us := &UpdateStatus{}
-	if err := zd.ValidateUpdate(ctx, signedUpdateFrom(t, zd.ZoneName, discovered.Name, discovered.Keyid), nil, us); err != nil {
-		t.Fatalf("ValidateUpdate: %v", err)
-	}
-	for _, done := range us.verifications {
-		waitForVerifier(done)
-		t.Error("a verification was started for a key its child deleted")
-	}
-	if _, ok := trustStoreEntry(t, kdb, discovered.Name, discovered.Keyid); ok {
-		t.Error("the deleted key, found in DNS, was recorded again")
-	}
-}
-
 // The tombstone is for that one key. A new key bootstraps as before, and so
 // does a different key that happens to share the retired key's tag.
 func TestANewKeyStillBootstrapsAfterAnotherWasDeleted(t *testing.T) {
 	zd, kdb := tombstoneParent(t)
 	stubSig0Verify(t)
-	stubDnsDiscovery(t, nil)
 	old := discoveredTestKey(t).Key
 	retireChildKey(t, zd, kdb, &old)
 
@@ -250,7 +224,6 @@ func TestANewKeyStillBootstrapsAfterAnotherWasDeleted(t *testing.T) {
 func TestAnOperatorCanClearATombstone(t *testing.T) {
 	zd, kdb := tombstoneParent(t)
 	stubSig0Verify(t)
-	stubDnsDiscovery(t, nil)
 	old := discoveredTestKey(t).Key
 	clearChildKeyCooldown(t, old.Hdr.Name, old.KeyTag())
 	before := time.Now().UTC().Add(-time.Second)

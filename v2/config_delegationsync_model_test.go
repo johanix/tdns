@@ -34,12 +34,10 @@ delegationsync:
             mechanisms: [ at-apex, at-ns ]
             require-dnssec: false
             manual: true
-            allow-unvalidated-upload: true
       locked-down:
          bootstrap:
             mechanisms: []
             manual: true
-            allow-unvalidated-upload: false
    parent:
       schemes: [ notify, update ]
       update:
@@ -90,7 +88,7 @@ delegationsync:
 	if perm.Bootstrap.RequireDnssec == nil || *perm.Bootstrap.RequireDnssec {
 		t.Errorf("permissive require-dnssec: %v (want explicit false)", perm.Bootstrap.RequireDnssec)
 	}
-	if !perm.Bootstrap.Manual || !perm.Bootstrap.AllowUnvalidatedUpload {
+	if !perm.Bootstrap.Manual {
 		t.Errorf("permissive flags: %+v", perm.Bootstrap)
 	}
 	locked := c.ChildSync.Policies["locked-down"]

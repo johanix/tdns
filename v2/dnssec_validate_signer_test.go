@@ -6,6 +6,7 @@ package tdns
 
 import (
 	"crypto"
+	"fmt"
 	"io"
 	"log"
 	"testing"
@@ -188,7 +189,7 @@ func TestZoneDataSignerHoldsOwnerInZoneCallers(t *testing.T) {
 				t.Errorf("LookupAndValidateRRset(%s KEY) validated = %v, want %v", tc.owner, valid, tc.want)
 			}
 
-			k, err := zd.FindSig0KeyViaDNS(tc.owner, tc.keyid)
+			k, err := findSig0KeyViaDNSForTest(zd, tc.owner, tc.keyid)
 			if err != nil || k == nil {
 				t.Fatalf("FindSig0KeyViaDNS(%s, %d) = (%v, %v), want the key", tc.owner, tc.keyid, k, err)
 			}
@@ -280,7 +281,7 @@ func TestChildDnskeysSignerHoldsOwner(t *testing.T) {
 			t.Run("FindSig0KeyViaDNS", func(t *testing.T) {
 				dkc := signerTestDnskeyCache(t)
 				ictim.holdSecure(dkc)
-				k, err := zd.FindSig0KeyViaDNS(child, sig0.KeyTag())
+				k, err := findSig0KeyViaDNSForTest(zd, child, sig0.KeyTag())
 				if validated := err == nil && k != nil && k.Validated; validated != tc.want {
 					t.Errorf("FindSig0KeyViaDNS(%s, %d) = (%+v, %v), validated %v, want %v",
 						child, sig0.KeyTag(), k, err, validated, tc.want)
@@ -289,4 +290,30 @@ func TestChildDnskeysSignerHoldsOwner(t *testing.T) {
 			})
 		})
 	}
+}
+
+// findSig0KeyViaDNSForTest is what the receiver's DNS discovery of a SIG(0)
+// signer's key did (ZoneData.FindSig0KeyViaDNS, removed with the discovery,
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 check 2): look the signer's
+// KEY RRset up, validate it, and pick the key by tag. The lookup and the
+// validation remain, and serve the bootstrap verification; the tests that
+// drove them through the discovery keep doing so through this.
+func findSig0KeyViaDNSForTest(zd *ZoneData, signer string, keyid uint16) (*Sig0Key, error) {
+	rrset, err := zd.lookupRRset(signer, dns.TypeKEY, true, false)
+	if err != nil {
+		return nil, err
+	}
+	if rrset == nil {
+		return nil, fmt.Errorf("SIG(0) key %s (keyid %d) not found in DNS", signer, keyid)
+	}
+	valid, err := zd.ValidateRRset(rrset, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, rr := range rrset.RRs {
+		if keyrr, ok := rr.(*dns.KEY); ok && keyrr.KeyTag() == keyid {
+			return &Sig0Key{Name: signer, Keyid: keyid, Validated: valid, Source: "dns", Key: *keyrr}, nil
+		}
+	}
+	return nil, nil
 }

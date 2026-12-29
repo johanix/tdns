@@ -105,9 +105,9 @@ func sendUpdateWithRetry(ctx context.Context, maxRetries int, initialDelay time.
 		case dns.RcodeRefused:
 			// ddns-02 §"Communication in Case of Errors": a REFUSED for a known
 			// key carries one of three bootstrap-state EDEs, and they mean
-			// different things to a retry loop. KEY-KNOWN-NOT-TRUSTED (514):
+			// different things to a retry loop. KEY-KNOWN-NOT-TRUSTED:
 			// bootstrap is in progress, waiting may help, bounded retry.
-			// KEY-VALIDATION-FAILED (541) and MANUAL-BOOTSTRAP-REQUIRED (542):
+			// KEY-VALIDATION-FAILED and MANUAL-BOOTSTRAP-REQUIRED:
 			// waiting will not help, terminal, and the reason is actionable.
 			// Without this the child saw only "REFUSED" five times over.
 			if ur.EDEFound {
@@ -117,13 +117,6 @@ func sendUpdateWithRetry(ctx context.Context, maxRetries int, initialDelay time.
 						ur.EDECode, ur.EDEMessage)
 				case edns0.EDESig0ManualBootstrapRequired:
 					return true, fmt.Errorf("parent REFUSED the delegation UPDATE: the parent requires manual SIG(0) bootstrap (EDE %d: %s); complete it and retry",
-						ur.EDECode, ur.EDEMessage)
-				case edns0.EDESig0UnvalidatedUploadNotAccepted:
-					// Terminal for the same reason as the two above: the parent
-					// will not take a key on trust, so re-sending the same
-					// self-signed upload cannot start working. The way forward
-					// is the other bootstrap direction entirely.
-					return true, fmt.Errorf("parent REFUSED the delegation UPDATE: the parent does not accept unvalidated SIG(0) key uploads (EDE %d: %s); publish the KEY at the zone apex or the RFC 9615 signal name and let the parent fetch it",
 						ur.EDECode, ur.EDEMessage)
 				case edns0.EDESig0ReBootstrapTooSoon:
 					// Terminal for this loop: the parent's cooldown
@@ -174,7 +167,7 @@ func sendUpdateWithRetry(ctx context.Context, maxRetries int, initialDelay time.
 					// poll for this key is about to send it, the zone's
 					// nameservers do not all serve it yet, or the ceremony
 					// went unanswered, got SERVFAIL, or found the parent still
-					// verifying the key (EDE 514). Leave the one re-bootstrap
+					// verifying the key (KEY-KNOWN-NOT-TRUSTED). Leave the one re-bootstrap
 					// unspent and let the next attempt try again, within the
 					// same bound.
 					lgDns.Warn("sendUpdateWithRetry: re-bootstrap deferred", "attempt", attempt, "err", berr)

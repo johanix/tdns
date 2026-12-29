@@ -523,7 +523,9 @@ func TestAWithheldZonesSERVFAILCarriesAnOPTIfItWasAskedWithOne(t *testing.T) {
 	r.SetUpdate(ovZone)
 	r.SetEdns0(dns.DefaultMsgSize, false)
 	wantOPT(t, askUpdateMsg(t, r, ovZone), "an UPDATE")
-	if m := askUpdate(t, ovZone); m.IsEdns0() != nil {
+	plain := new(dns.Msg)
+	plain.SetUpdate(ovZone) // no OPT (askUpdate adds one)
+	if m := askUpdateMsg(t, plain, ovZone); m.IsEdns0() != nil {
 		t.Error("an UPDATE asked without an OPT and answered with one")
 	}
 }

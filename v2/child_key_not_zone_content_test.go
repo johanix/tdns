@@ -226,24 +226,13 @@ func TestFirstKeyRRFindsKeyMaterial(t *testing.T) {
 // the key first.
 func TestUntrustedBootstrapCeremonyIsApproved(t *testing.T) {
 	zd := childKeyParent(t)
-	zd.DelegationPolicy = &DelegationPolicy{Name: "test", AllowUnvalidatedUpload: true}
 
-	key := mustRR(t, childKeyRR)
-	del := dns.Copy(key)
-	del.Header().Class = dns.ClassANY
-	del.Header().Ttl = 0
-
-	r := new(dns.Msg)
-	r.SetUpdate(zd.ZoneName)
-	r.Ns = []dns.RR{del, key}
+	key := mustRR(t, childKeyRR).(*dns.KEY)
+	r := bootstrapCeremonyMsg(zd, key)
 
 	// Nothing is trusted yet, and the signature is self-signed: the state a
 	// first-ever bootstrap arrives in.
-	us := &UpdateStatus{
-		Type:            "TRUSTSTORE-UPDATE",
-		SignerName:      "child.parent.example.",
-		ValidationRcode: dns.RcodeSuccess,
-	}
+	us := selfSignedBootstrapStatus(key)
 
 	approved, updateZone, err := zd.ApproveTrustUpdate(zd.ZoneName, us, r)
 	if err != nil {
@@ -257,33 +246,28 @@ func TestUntrustedBootstrapCeremonyIsApproved(t *testing.T) {
 	}
 }
 
-// And with the allowance switched off it is refused rather than published --
-// the acceptance gate and the publication gate are separate, and closing the
-// first must not open the second.
-func TestUntrustedBootstrapCeremonyWithoutAllowanceIsRefused(t *testing.T) {
+// Under a manual policy the ceremony is queued all the same -- the key waits
+// for an operator instead of a lookup -- and still writes nothing in the zone:
+// the acceptance gate and the publication gate are separate. (This used to be
+// the refusal under allow-unvalidated-upload: false, which is gone.)
+func TestUntrustedBootstrapCeremonyUnderManualPolicyIsQueuedNotPublished(t *testing.T) {
 	zd := childKeyParent(t)
-	zd.DelegationPolicy = &DelegationPolicy{Name: "test", AllowUnvalidatedUpload: false}
+	zd.DelegationPolicy = &DelegationPolicy{Name: "test", Manual: true}
 
-	key := mustRR(t, childKeyRR)
-	del := dns.Copy(key)
-	del.Header().Class = dns.ClassANY
-	del.Header().Ttl = 0
-
-	r := new(dns.Msg)
-	r.SetUpdate(zd.ZoneName)
-	r.Ns = []dns.RR{del, key}
-
-	us := &UpdateStatus{Type: "TRUSTSTORE-UPDATE", SignerName: "child.parent.example.", ValidationRcode: dns.RcodeSuccess}
+	key := mustRR(t, childKeyRR).(*dns.KEY)
+	r := bootstrapCeremonyMsg(zd, key)
+	us := selfSignedBootstrapStatus(key)
 
 	approved, updateZone, err := zd.ApproveTrustUpdate(zd.ZoneName, us, r)
 	if err != nil {
 		t.Fatalf("ApproveTrustUpdate returned an error: %v", err)
 	}
-	if approved {
-		t.Fatal("an untrusted key upload was approved with allow-unvalidated-upload off")
+	if !approved {
+		t.Fatalf("a bootstrap UPDATE was refused under a manual policy (EDE %d); it should be queued for the operator",
+			us.RejectionEDE)
 	}
 	if updateZone {
-		t.Fatal("a refused key upload asked for the parent zone to be written")
+		t.Fatal("a key upload asked for the parent zone to be written")
 	}
 }
 

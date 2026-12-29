@@ -13,12 +13,19 @@ type DelegationPolicyConf struct {
 	Bootstrap DelegationBootstrapConf `yaml:"bootstrap" mapstructure:"bootstrap"`
 }
 
+// There is no allow-unvalidated-upload any more. In
+// draft-ietf-dnsop-delegation-mgmt-via-ddns-03 the self-signed bootstrap
+// UPDATE is the bootstrap mechanism itself (§"Bootstrapping the Child's
+// Key"): a validly self-signed one for a delegated child is always stored as
+// known and queued for validation, and the policy decides only which methods
+// may validate it (mechanisms, require-dnssec) and whether an operator must
+// (manual). A config that still sets the key is told so at load
+// (deprecatedConfigKeys).
 type DelegationBootstrapConf struct {
-	Mechanisms             []string            `yaml:"mechanisms" mapstructure:"mechanisms"`
-	RequireDnssec          *bool               `yaml:"require-dnssec" mapstructure:"require-dnssec"`
-	Manual                 bool                `yaml:"manual" mapstructure:"manual"`
-	AllowUnvalidatedUpload bool                `yaml:"allow-unvalidated-upload" mapstructure:"allow-unvalidated-upload"`
-	Retry                  DelegationRetryConf `yaml:"retry" mapstructure:"retry"`
+	Mechanisms    []string            `yaml:"mechanisms" mapstructure:"mechanisms"`
+	RequireDnssec *bool               `yaml:"require-dnssec" mapstructure:"require-dnssec"`
+	Manual        bool                `yaml:"manual" mapstructure:"manual"`
+	Retry         DelegationRetryConf `yaml:"retry" mapstructure:"retry"`
 }
 
 type DelegationRetryConf struct {
@@ -30,24 +37,22 @@ type DelegationRetryConf struct {
 // becomes trusted. Empty Mechanisms means do not verify (locked-down), not
 // today's VerifyChildKey default-fill.
 type DelegationPolicy struct {
-	Name                   string
-	Mechanisms             []string
-	RequireDnssec          bool
-	Manual                 bool
-	AllowUnvalidatedUpload bool
-	RetryMaxAttempts       int
-	RetryInterval          time.Duration
+	Name             string
+	Mechanisms       []string
+	RequireDnssec    bool
+	Manual           bool
+	RetryMaxAttempts int
+	RetryInterval    time.Duration
 }
 
 func DefaultDelegationPolicy() DelegationPolicy {
 	return DelegationPolicy{
-		Name:                   "default",
-		Mechanisms:             []string{"at-apex", "at-ns"},
-		RequireDnssec:          true,
-		Manual:                 false,
-		AllowUnvalidatedUpload: false,
-		RetryMaxAttempts:       3,
-		RetryInterval:          10 * time.Second,
+		Name:             "default",
+		Mechanisms:       []string{"at-apex", "at-ns"},
+		RequireDnssec:    true,
+		Manual:           false,
+		RetryMaxAttempts: 3,
+		RetryInterval:    10 * time.Second,
 	}
 }
 
@@ -102,7 +107,6 @@ func compileDelegationPolicy(name string, conf DelegationPolicyConf) (Delegation
 		p.RequireDnssec = *conf.Bootstrap.RequireDnssec
 	}
 	p.Manual = conf.Bootstrap.Manual
-	p.AllowUnvalidatedUpload = conf.Bootstrap.AllowUnvalidatedUpload
 	if conf.Bootstrap.Retry.MaxAttempts > 0 {
 		p.RetryMaxAttempts = conf.Bootstrap.Retry.MaxAttempts
 	}
@@ -229,10 +233,6 @@ func parentDelegationPolicy(childZone string) DelegationPolicy {
 		return compiledDefaultDelegationPolicy()
 	}
 	return parent.boundDelegationPolicy()
-}
-
-func zoneAllowsUnvalidatedUpload(zd *ZoneData) bool {
-	return zd.boundDelegationPolicy().AllowUnvalidatedUpload
 }
 
 // BootstrapSVCBMethods is the §4.1 advertisement: what the parent claims on

@@ -180,3 +180,103 @@ func TestPendingKeyReplacementRetriesRatherThanWaitingForAnotherPromotion(t *tes
 			" that superseded keys remain authorized")
 	}
 }
+
+// The operator's "truststore sig0 trust" is a promotion too: it completes a
+// bootstrap's DEL ANY KEY, as an automatic verification does. Under manual:
+// true it is the only promotion, and without this the keys the bootstrap meant
+// to replace would stay authorised.
+func TestOperatorTrustCompletesTheBootstrapDelAnyKey(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	addChildKey(t, kdb, child, 222, keyRR, false, false)
+	registerPendingKeyReplacement(child, 222)
+	t.Cleanup(func() { pendingKeyReplacements.Delete(pendingKeyReplacementKey(child, 222)) })
+
+	if _, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
+		Command: "child-sig0-mgmt", SubCommand: "trust", Keyname: child, Keyid: 222,
+	}); err != nil {
+		t.Fatalf("trust: %v", err)
+	}
+	// The cleanup runs after the commit, off the caller's path.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		keys := listChildKeyids(t, kdb, child)
+		if !keys[111] && keys[222] {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after the operator's trust: 111=%v 222=%v, want 111 removed and 222 kept", keys[111], keys[222])
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A trust with no bootstrap replacement pending removes nothing.
+func TestOperatorTrustWithoutAPendingReplacementKeepsOtherKeys(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	addChildKey(t, kdb, child, 333, keyRR, false, false)
+
+	if _, err := kdb.Sig0TrustMgmt(nil, TruststorePost{
+		Command: "child-sig0-mgmt", SubCommand: "trust", Keyname: child, Keyid: 333,
+	}); err != nil {
+		t.Fatalf("trust: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if keys := listChildKeyids(t, kdb, child); !keys[111] || !keys[333] {
+		t.Errorf("no key may be removed when no replacement is pending; have 111=%v 333=%v", keys[111], keys[333])
+	}
+}
+
+// Two bootstrap keys promoted close together, each with a DEL ANY KEY pending:
+// the first cleanup removes everything but its key, the second finds its key
+// gone and removes nothing. The child is never left without a key.
+func TestTwoPendingReplacementsLeaveTheChildOneKey(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	addChildKey(t, kdb, child, 222, keyRR, true, true)
+	addChildKey(t, kdb, child, 333, keyRR, true, true)
+	registerPendingKeyReplacement(child, 222)
+	registerPendingKeyReplacement(child, 333)
+	t.Cleanup(func() {
+		pendingKeyReplacements.Delete(pendingKeyReplacementKey(child, 222))
+		pendingKeyReplacements.Delete(pendingKeyReplacementKey(child, 333))
+	})
+
+	kdb.applyPendingKeyReplacement(context.Background(), child, 222)
+	kdb.applyPendingKeyReplacement(context.Background(), child, 333)
+
+	keys := listChildKeyids(t, kdb, child)
+	if keys[111] || !keys[222] || keys[333] {
+		t.Errorf("keys after both cleanups: 111=%v 222=%v 333=%v, want only 222", keys[111], keys[222], keys[333])
+	}
+	for _, id := range []uint16{222, 333} {
+		if _, pending := pendingKeyReplacements.Load(pendingKeyReplacementKey(child, id)); pending {
+			t.Errorf("the marker for %d is still there", id)
+		}
+	}
+}
+
+// A replacing key that is no longer trusted when its cleanup runs replaces
+// nothing.
+func TestAPendingReplacementByAnUntrustedKeyRemovesNothing(t *testing.T) {
+	kdb := newTestKeyDB(t)
+	child := "child.example."
+	keyRR := validChildKeyRR(t)
+	addChildKey(t, kdb, child, 111, keyRR, true, true)
+	addChildKey(t, kdb, child, 222, keyRR, false, false)
+	registerPendingKeyReplacement(child, 222)
+	t.Cleanup(func() { pendingKeyReplacements.Delete(pendingKeyReplacementKey(child, 222)) })
+
+	kdb.applyPendingKeyReplacement(context.Background(), child, 222)
+
+	if keys := listChildKeyids(t, kdb, child); !keys[111] || !keys[222] {
+		t.Errorf("keys: 111=%v 222=%v, want both kept", keys[111], keys[222])
+	}
+}
