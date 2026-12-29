@@ -120,6 +120,7 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 		// any other answer from that copy.
 		if qtype == dns.TypeDS {
 			if pzd := FindParentZone(qname); pzd != nil {
+				conf.Internal.authStats.Load().noteZone(req.ResponseWriter, pzd)
 				lgHandler.Debug("DS at a zone's apex, parent hosted: the parent answers", "qname", qname, "zone", zd.ZoneName, "parent", pzd.ZoneName)
 				if err := zd.dsResponder(ctx, w, r, qname, pzd, msgoptions, kdb); err != nil {
 					lgHandler.Error("dsResponder failed", "error", err)
@@ -128,6 +129,8 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 				return nil
 			}
 		}
+
+		conf.Internal.authStats.Load().noteZone(req.ResponseWriter, zd)
 
 		// SERVFAIL when the zone has a service-impacting error
 		// (config / agent / DNSSEC). Rollover-* errors do NOT trigger
@@ -193,6 +196,7 @@ func DefaultQueryHandler(ctx context.Context, req *DnsQueryRequest) error {
 	}
 
 	lgHandler.Debug("query refers to zone", "qname", qname, "zone", zd.ZoneName)
+	conf.Internal.authStats.Load().noteZone(req.ResponseWriter, zd)
 
 	lgHandler.Debug("app mode check", "appMode", AppTypeToString[Globals.App.Type])
 	if Globals.App.Type == AppTypeAgent && !agentAnswersKeyStateInquiry(zd, qtype, msgoptions) {

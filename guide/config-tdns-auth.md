@@ -1124,8 +1124,16 @@ authengine:
 | `authengine.notify-retries` | `5` | how many times an unanswered NOTIFY is sent again (RFC 1996 §3.6). `0` sends once. Any reply ends the tries, REFUSED included. A zone's own `notify-retries` overrides it. Read at startup |
 | `authengine.notify-retry-interval` | `10s` | the wait before the first resend; each later one waits twice as long (10s, 20s, 40s, 80s, 160s). A zone's own `notify-retry-interval` overrides it |
 | `authengine.options` | — | server-wide options, below |
-| `authengine.client-stats.enabled` | `false` | per-client rows in the query counters (`tdns-cli auth stats client-transports`). The totals per transport (Do53 over UDP and TCP, DoT, DoQ, DoH, with the DoH queries over HTTP/3 also counted apart) are counted either way. Queries only: NOTIFY and UPDATE are not counted; zone transfers are. For demonstrations, not production: the rows record client addresses. Read at startup |
-| `authengine.tuning.client-stats-slots` | `8` | how many rows: one each for the first that many client addresses seen, at most 64, never replaced until a `--reset`. Later clients count under "other clients". The same knob as `imrengine.tuning.client-stats-slots` (default 128 there) |
+| `authengine.stats.level` | `basic` | what the server counts about the queries it gets: `off` is nothing, and costs a query next to nothing. `basic` is queries per transport (Do53 over UDP and TCP, DoT, DoQ, DoH/2, DoH/3), replies per response code, queries not answered, and replies with the TC bit (`tdns-cli auth stats queries`). `zones` is the same, and for each zone (`--by-zone`, or `-z` for the zones named), with the queries for no zone of the server on a row of their own; it takes about 2 kB of memory for each zone that has had a query. Queries only: NOTIFY and UPDATE are not counted, and a zone transfer is one query. Can be changed on a running server, below |
+| `authengine.client-stats.enabled` | `false` | counters per client address and transport (`tdns-cli auth stats client-transports`), whatever `stats.level` is. For demonstrations, not production: the rows record client addresses. Can be changed on a running server, below |
+| `authengine.tuning.client-stats-slots` | `8` | how many rows: one each for the first that many client addresses seen, at most 64, kept until a `--reset` or a change of these keys. Later clients count under "other clients". The same knob as `imrengine.tuning.client-stats-slots` (default 128 there) |
+
+`tdns-cli auth stats level` shows what the server counts, and
+`tdns-cli auth stats level basic` changes it without a restart. So does
+`--client-stats` (or `--client-stats=false`) for the counters per client. The
+change goes through the management API and needs a `read-write` client. It is
+not saved: it lasts until a restart, or a reload with another value in the
+config. A reload for some other reason leaves it alone.
 
 `ports.do53` does not exist. Do53 always listens on the ports embedded in
 `addresses`.

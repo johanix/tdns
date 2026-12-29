@@ -202,6 +202,9 @@ func ValidateConfig(v *viper.Viper, cfgfile string) error {
 	if err := config.AuthEngine.Tuning.Validate(); err != nil {
 		return fmt.Errorf("ValidateConfig: %v", err)
 	}
+	if err := config.AuthEngine.Stats.Validate(); err != nil {
+		return fmt.Errorf("ValidateConfig: %v", err)
+	}
 
 	// The qmin tuning NewImr refuses at start, refused here too, so that
 	// config check and the daemon's load fail on it instead of the resolver

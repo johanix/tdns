@@ -106,7 +106,7 @@ func TestCountingWrappersSeeHTTP3(t *testing.T) {
 	}
 
 	as := newAuthQueryStats(4)
-	ah := countAuthQueries(as, ctDoH, handler)
+	ah := countAuthQueries(clientsOnly(as), ctDoH, handler)
 	ah(h3, queryMsg())
 	ah(h2, queryMsg())
 	if r := authRowFor(t, as.Snapshot(nil, false), "192.0.2.1"); r.Counts["doh"] != 2 || r.H3Used != 1 {

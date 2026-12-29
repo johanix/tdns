@@ -22,6 +22,8 @@ func NewAuthStatsCmd(role string) *cobra.Command {
 		Use:   "stats",
 		Short: "Show the query counters, NOTIFY record and zone sizes of tdns-" + role,
 	}
+	c.AddCommand(newAuthQueriesCmd(role))
+	c.AddCommand(newAuthStatsLevelCmd(role))
 	c.AddCommand(newAuthClientTransportsCmd(role))
 	c.AddCommand(newAuthNotifyReceivedCmd(role))
 	c.AddCommand(newAuthZoneSizesCmd(role))
@@ -51,17 +53,18 @@ func newAuthClientTransportsCmd(role string) *cobra.Command {
 		Aliases: []string{"client-stats"},
 		Short:   "Show which transports clients use to reach this auth server",
 		Long: `Show how many queries arrived over each transport (53/UDP and 53/TCP
-for Do53, DOT, DOQ, and DOH/2 for DoH over HTTP/2), since the server started
+for Do53, DOT, DOQ, and DOH/2 for DoH over HTTP/2), since the counting started
 or the counters were last reset. DOH/3, after DOH/2 and shown when some query
 came over HTTP/3, is the DoH queries over HTTP/3 (DOH/2 counts the rest).
 Queries only: NOTIFY and UPDATE are not counted; zone transfers are.
 
-The totals per transport are always counted. Per client address there are rows
-only with authengine.client-stats.enabled, and only for the first clients seen,
-as many as authengine.tuning.client-stats-slots says (default 8). Both take
-effect at restart. A client seen after the rows are taken is counted under
+They are counted only when client-stats is on: authengine.client-stats.enabled,
+or "stats level --client-stats" on a running server. There are rows only for
+the first clients seen, as many as authengine.tuning.client-stats-slots says
+(default 8). A client seen after the rows are taken is counted under
 "(other clients)". This is for showing how different resolvers reach the
-server, not for production traffic.
+server, not for production traffic: "stats queries" has the server's own
+counters.
 
 --pct shows each transport's share of the row's queries instead of a count.
 --privacy shows one row per PRIVACY level a client's queries carried.
@@ -111,25 +114,38 @@ func fetchAuthClientTransports(role string, clients []string, reset bool) (tdns.
 // postAuthClientTransports is fetchAuthClientTransports with the client in
 // hand.
 func postAuthClientTransports(api *tdns.ApiClient, clients []string, reset bool) (tdns.AuthQueryStatsReport, error) {
-	body, err := json.Marshal(tdns.StatsPost{Command: "client-transports", Clients: clients, Reset: reset})
+	resp, err := postAuthStats(api, tdns.StatsPost{Command: "client-transports", Clients: clients, Reset: reset})
 	if err != nil {
 		return tdns.AuthQueryStatsReport{}, err
 	}
-	_, buf, err := api.Post("/stats", body)
-	if err != nil {
-		return tdns.AuthQueryStatsReport{}, fmt.Errorf("error from api post: %w", err)
-	}
-	var resp tdns.StatsResponse
-	if err := json.Unmarshal(buf, &resp); err != nil {
-		return tdns.AuthQueryStatsReport{}, fmt.Errorf("error from unmarshal: %v", err)
-	}
-	if resp.Error {
-		return tdns.AuthQueryStatsReport{}, fmt.Errorf("from %s: %s", resp.AppName, resp.ErrorMsg)
-	}
 	if resp.ClientTransports == nil {
+		if resp.State != nil && !resp.State.ClientStats {
+			return tdns.AuthQueryStatsReport{}, fmt.Errorf("from %s: client-stats is off, so nothing is counted per client; \"stats level --client-stats\" turns it on", resp.AppName)
+		}
 		return tdns.AuthQueryStatsReport{}, fmt.Errorf("from %s: no report in the reply", resp.AppName)
 	}
 	return *resp.ClientTransports, nil
+}
+
+// postAuthStats sends sp to /stats and returns the reply, or the daemon's
+// refusal as an error.
+func postAuthStats(api *tdns.ApiClient, sp tdns.StatsPost) (tdns.StatsResponse, error) {
+	var resp tdns.StatsResponse
+	body, err := json.Marshal(sp)
+	if err != nil {
+		return resp, err
+	}
+	_, buf, err := api.Post("/stats", body)
+	if err != nil {
+		return resp, fmt.Errorf("error from api post: %w", err)
+	}
+	if err := json.Unmarshal(buf, &resp); err != nil {
+		return resp, fmt.Errorf("error from unmarshal: %v", err)
+	}
+	if resp.Error {
+		return resp, fmt.Errorf("from %s: %s", resp.AppName, resp.ErrorMsg)
+	}
+	return resp, nil
 }
 
 // formatAuthQueryStats renders tdns-auth's report: the held clients' rows,
@@ -137,20 +153,11 @@ func postAuthClientTransports(api *tdns.ApiClient, clients []string, reset bool)
 // renders the resolver's.
 func formatAuthQueryStats(rep tdns.AuthQueryStatsReport, sortBy string, pct, privacy bool) string {
 	var b strings.Builder
-	if rep.MaxClients == 0 {
-		fmt.Fprintf(&b, "Query counters since %s; no per-client rows (authengine.client-stats is off)\n\n",
-			rep.Since.Format("2006-01-02 15:04:05"))
-	} else {
-		fmt.Fprintf(&b, "Query counters since %s: %d of %d client rows taken, %d shown\n\n",
-			rep.Since.Format("2006-01-02 15:04:05"), rep.Clients, rep.MaxClients, len(rep.Rows))
-	}
+	fmt.Fprintf(&b, "Query counters since %s: %d of %d client rows taken, %d shown\n\n",
+		rep.Since.Format("2006-01-02 15:04:05"), rep.Clients, rep.MaxClients, len(rep.Rows))
 	var tail *clientTableTail
 	if len(rep.Others) > 0 {
-		label := "(other clients)"
-		if rep.MaxClients == 0 {
-			label = "(all clients)"
-		}
-		tail = &clientTableTail{label: label, counts: rep.Others, byPrivacy: rep.OthersByPrivacy,
+		tail = &clientTableTail{label: "(other clients)", counts: rep.Others, byPrivacy: rep.OthersByPrivacy,
 			h3: rep.OthersH3Used, h3ByPrivacy: rep.OthersH3ByPrivacy, last: lastOver(rep.OthersLastSeen)}
 	}
 	table, _ := clientTable(rep.Rows, tail, sortBy, pct, privacy)
