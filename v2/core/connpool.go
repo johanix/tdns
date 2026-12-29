@@ -25,7 +25,9 @@ const (
 	// servers close theirs earlier, which ends it here too.
 	poolIdle = 30 * time.Second
 	// poolMaxConns is how many servers a client keeps a connection to. One
-	// more, and the connection least recently used goes.
+	// more, and the connection least recently used goes, once the queries on
+	// it are answered: it is not a limit on the connections in use, for which
+	// a query would have to wait.
 	poolMaxConns = 500
 	// poolMaxQueries is how many queries a DoT connection carries before
 	// another takes its place: fewer than the 128 after which a server
@@ -290,7 +292,7 @@ type dotLink struct {
 	conn    *dns.Conn
 	ctx     context.Context
 	end     context.CancelCauseFunc
-	writeMu sync.Mutex
+	writing chan struct{} // holds one while a query is being written
 
 	mu      sync.Mutex
 	nextID  uint16
@@ -302,7 +304,7 @@ func (c *DNSClient) dialDoTLink(addr string) (connLink, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &dotLink{conn: conn, nextID: dns.Id(), waiting: map[uint16]chan []byte{}}
+	l := &dotLink{conn: conn, nextID: dns.Id(), waiting: map[uint16]chan []byte{}, writing: make(chan struct{}, 1)}
 	l.ctx, l.end = context.WithCancelCause(context.Background())
 	go l.read()
 	return l, nil
@@ -345,14 +347,21 @@ func (l *dotLink) roundTrip(ctx context.Context, msg *dns.Msg) (*dns.Msg, error)
 	if err != nil {
 		return nil, fmt.Errorf("failed to pack DNS message: %w", err)
 	}
-	l.writeMu.Lock()
-	deadline, _ := ctx.Deadline()
-	_ = l.conn.SetWriteDeadline(deadline)
-	_, err = l.conn.Write(packed)
-	l.writeMu.Unlock()
-	if err != nil {
-		// What was written of it is unknown: nothing can follow it.
-		l.end(err)
+	select {
+	case l.writing <- struct{}{}:
+		// Not a query given up while it waited: its write would fail, and
+		// end the connection for the others.
+		if ctx.Err() == nil {
+			deadline, _ := ctx.Deadline()
+			_ = l.conn.SetWriteDeadline(deadline)
+			if _, err = l.conn.Write(packed); err != nil {
+				// What was written of it is unknown: nothing can follow it.
+				l.end(err)
+			}
+		}
+		<-l.writing
+	case <-ctx.Done():
+	case <-l.ctx.Done():
 	}
 
 	var buf []byte

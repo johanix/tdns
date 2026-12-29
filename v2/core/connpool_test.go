@@ -366,3 +366,42 @@ func TestConnPoolBounds(t *testing.T) {
 		t.Errorf("%d connections kept past the idle time", len(p.conns))
 	}
 }
+
+// A DoT query that is given up while another is being written returns at once,
+// and the connection goes on for the other.
+func TestDoTLinkGiveUpWaitingToWrite(t *testing.T) {
+	near, far := net.Pipe() // a write waits for the read
+	l := &dotLink{conn: &dns.Conn{Conn: near}, waiting: map[uint16]chan []byte{}, writing: make(chan struct{}, 1)}
+	l.ctx, l.end = context.WithCancelCause(context.Background())
+	defer l.close()
+	go l.read()
+
+	q := new(dns.Msg).SetQuestion("example.", dns.TypeA)
+	first := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := l.roundTrip(ctx, q)
+		first <- err
+	}()
+	for len(l.writing) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := l.roundTrip(ctx, q); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
+		t.Errorf("the query that waited: %v after %v, want its deadline", err, time.Since(start))
+	}
+	server := &dns.Conn{Conn: far}
+	m, err := server.ReadMsg()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.WriteMsg(new(dns.Msg).SetReply(m)); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-first; err != nil {
+		t.Errorf("the query being written: %v", err)
+	}
+}

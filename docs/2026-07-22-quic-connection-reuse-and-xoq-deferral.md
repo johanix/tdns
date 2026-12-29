@@ -193,8 +193,9 @@ without it still makes a connection per query.
 - **A lost connection costs no answer.** If it had carried answers before,
   the query is sent once more, over a connection of its own. The same goes
   for a connection that has gone silent, after half the query's timeout.
-- **Bounds:** closed after 30 s without a query; at most 500 per client, the
-  least recently used closed first.
+- **Bounds:** closed after 30 s without a query; at most 500 kept per
+  client. One more, and the least recently used is closed, once its queries
+  are answered.
 - **Not over a shared connection:** anything but opcode QUERY, messages with
   a TSIG, and exchanges under a `DialCheck`.
 
