@@ -18,7 +18,7 @@ ulimit -n 65536
 
 That takes about 40 minutes. Name suites to run only those: `busy`,
 `inflight`, `reuse`, `mix`. For more server CPUs, give each a UDP socket and
-raise the queries in flight with them:
+raise the connections and the queries in flight with them:
 
 ```
 ./run.py --auth ... --server-cpus 0,2,4,6 --sockets 4 --scale 4 \
@@ -59,7 +59,7 @@ core unless it says otherwise, 10 zones, one build, medians of five rounds
 | 100 queries per connection, one at a time | 85 | 72 | 59 | 29 | 21 | 20 |
 | 10 queries per connection, one at a time | 85 | 58 | 26 | 14 | 12 | 11 |
 | 1 query per connection | 85 | 25 | 3.7 | 2.6 | 3.0 | 2.2 |
-| four server cores, 50 in flight per connection for each core | 246 | 229 | 244 | 198 | 82 | 94 |
+| four server cores: 32 long-lived connections, 50 in flight on each | 263 | 241 | 259 | 221 | 81 | 111 |
 
 The same as server CPU time per query, relative to UDP:
 
@@ -72,7 +72,7 @@ The same as server CPU time per query, relative to UDP:
 | 10 queries per connection, one at a time | 1 | 1.5 | 3.3 | 6.0 | 6.9 | 7.9 |
 | 1 query per connection | 1 | 3.4 | 23 | 33 | 29 | 38 |
 
-Mixes, with 40 connections per transport, each replaced after 128 queries:
+Mixes, with 40 connections per transport, each kept for at most 128 queries:
 
 | | share of the queries, UDP/TCP/DoT/DoQ/DoH2/DoH3 | thousands of qps | CPU, relative to UDP alone |
 |---|---|---|---|
