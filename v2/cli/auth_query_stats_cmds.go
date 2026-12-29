@@ -5,13 +5,16 @@
 package cli
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
 	tdns "github.com/johanix/tdns/v2"
+	"github.com/miekg/dns"
 	"github.com/spf13/cobra"
 )
 
@@ -41,7 +44,8 @@ func runAuthStats(role string, sp tdns.StatsPost, asJSON bool, format func(tdns.
 
 // newAuthQueriesCmd is `stats queries`: the server's own query counters.
 func newAuthQueriesCmd(role string) *cobra.Command {
-	var reset, asJSON bool
+	var reset, byZone, asJSON bool
+	var zones []string
 	c := &cobra.Command{
 		Use:   "queries",
 		Short: "Show how many queries this auth server got and how it answered",
@@ -53,28 +57,60 @@ again over TCP. "no reply" is the queries that were not answered.
 
 Queries only: NOTIFY and UPDATE are not counted. A zone transfer is one query.
 
+--by-zone shows the same for each zone that has had a query, busiest first, and
+-z for the zones named. Both need the level zones. A query counts for the zone
+its name is in, whatever the answer, and a query for a zone's DS for the parent
+zone when this server has it. "(no zone)" is the queries for names in none of
+the server's zones, most of them REFUSED, and those answered without looking
+for a zone: for authoritative.arpa, and all that debug-do53-queries-refused
+refuses.
+
 Nothing is counted when the level is off: see "stats level".`,
 		Args: cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
-			runAuthStats(role, tdns.StatsPost{Command: "queries", Reset: reset}, asJSON, formatAuthCounters)
+			runAuthStats(role, authQueriesPost(zones, byZone, reset), asJSON, func(resp tdns.StatsResponse) string {
+				if byZone || len(zones) > 0 {
+					return formatAuthZoneCounters(resp, len(zones) > 0)
+				}
+				return formatAuthCounters(resp)
+			})
 		},
 	}
-	c.Flags().BoolVar(&reset, "reset", false, "Clear the counters after showing them")
+	c.Flags().BoolVar(&byZone, "by-zone", false, "Show each zone's counters")
+	c.Flags().StringArrayVarP(&zones, "zone", "z", nil, "Show only this zone's counters; may be repeated, or a list with commas")
+	c.Flags().BoolVar(&reset, "reset", false, "Clear all the counters after showing them, of the zones not shown too")
 	c.Flags().BoolVar(&asJSON, "json", false, "Print the report as JSON")
 	return c
+}
+
+// authQueriesPost is the request for the queries report.
+func authQueriesPost(zones []string, byZone, reset bool) tdns.StatsPost {
+	sp := tdns.StatsPost{Command: "queries", ByZone: byZone, Reset: reset}
+	for _, arg := range zones {
+		for _, z := range strings.Split(arg, ",") {
+			if z = strings.TrimSpace(z); z != "" {
+				z = dns.Fqdn(z)
+			}
+			sp.Zones = append(sp.Zones, z) // the server refuses an empty one
+		}
+	}
+	return sp
 }
 
 // newAuthStatsLevelCmd is `stats level`: what the server collects.
 func newAuthStatsLevelCmd(role string) *cobra.Command {
 	var clients, asJSON bool
 	c := &cobra.Command{
-		Use:   "level [off|basic]",
+		Use:   "level [off|basic|zones]",
 		Short: "Show or set what this auth server collects statistics about",
 		Long: `Show what the server collects, or change it while the server runs.
 
   off     nothing
   basic   queries per transport, replies per response code, and replies with
           the TC bit, for the whole server ("stats queries")
+  zones   the same, and for each zone ("stats queries --by-zone")
+
+A new level starts its counters from zero.
 
 --client-stats turns the counters per client address on ("stats
 client-transports"), and --client-stats=false off. The two are independent.
@@ -117,13 +153,19 @@ func formatAuthStatsState(st tdns.AuthStatsState) string {
 	return line("level", st.Level, st.ConfigLevel) + line("client-stats", onOff(st.ClientStats), onOff(st.ConfigClientStats))
 }
 
+// authCountersResetNote says that the counters were reset, if they were.
+func authCountersResetNote(rep *tdns.AuthCountersReport) string {
+	if !rep.Reset {
+		return ""
+	}
+	return "\nThe counters were reset after this snapshot.\n"
+}
+
 // formatAuthCounters renders the queries report.
 func formatAuthCounters(resp tdns.StatsResponse) string {
 	rep := resp.Queries
 	var b strings.Builder
-	if st := resp.State; st != nil && st.Level != st.ConfigLevel {
-		fmt.Fprintf(&b, "The level %s is not saved: the config says %s.\n", st.Level, st.ConfigLevel)
-	}
+	b.WriteString(authLevelNote(resp.State))
 	if rep == nil {
 		return b.String() + "Queries are not counted: the level is off. \"stats level basic\" turns it on.\n"
 	}
@@ -148,8 +190,70 @@ func formatAuthCounters(resp tdns.StatsResponse) string {
 	fmt.Fprintln(tw, "\t\t")
 	row("TC", rep.Truncated)
 	tw.Flush()
-	if rep.Reset {
-		b.WriteString("\nThe counters were reset after this snapshot.\n")
+	return b.String() + authCountersResetNote(rep)
+}
+
+// authLevelNote says that the running level is not the config's, if so.
+func authLevelNote(st *tdns.AuthStatsState) string {
+	if st == nil || st.Level == st.ConfigLevel {
+		return ""
 	}
-	return b.String()
+	return fmt.Sprintf("The level %s is not saved: the config says %s.\n", st.Level, st.ConfigLevel)
+}
+
+// formatAuthZoneCounters renders the zones of the queries report: a line per
+// zone, busiest first, in one table for the transports and one for the
+// answers. filtered says the zones were asked for by name; without it the
+// queries for no zone and the server's total are shown too.
+func formatAuthZoneCounters(resp tdns.StatsResponse, filtered bool) string {
+	rep := resp.Queries
+	var b strings.Builder
+	b.WriteString(authLevelNote(resp.State))
+	if rep == nil {
+		return b.String() + "Queries are not counted: the level is off. \"stats level zones\" turns it on for each zone.\n"
+	}
+	if rep.NoZone == nil {
+		return b.String() + "Queries are not counted per zone: \"stats level zones\" turns it on.\n" + authCountersResetNote(rep)
+	}
+	if filtered && len(rep.Zones) == 0 {
+		return b.String() + "None of the zones asked for is on this server\n" + authCountersResetNote(rep)
+	}
+	rows := slices.Clone(rep.Zones)
+	slices.SortStableFunc(rows, func(a, b tdns.AuthZoneCounters) int { return cmp.Compare(b.Queries, a.Queries) })
+	if !filtered {
+		rows = append(rows, tdns.AuthZoneCounters{Zone: "(no zone)", AuthCounters: *rep.NoZone},
+			tdns.AuthZoneCounters{Zone: "TOTAL", AuthCounters: rep.AuthCounters})
+	}
+	scope := ""
+	if filtered {
+		scope = " to the whole server"
+	}
+	fmt.Fprintf(&b, "%d queries%s since %s\n\n", rep.Queries, scope, rep.Since.Format("2006-01-02 15:04:05"))
+	table := func(head []string, cells func(tdns.AuthCounters) []uint64) {
+		tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', tabwriter.AlignRight)
+		fmt.Fprintf(tw, "%s\t  ZONE\n", strings.Join(head, "\t"))
+		for _, r := range rows {
+			for _, n := range cells(r.AuthCounters) {
+				fmt.Fprintf(tw, "%d\t", n)
+			}
+			fmt.Fprintf(tw, "  %s\n", r.Zone)
+		}
+		tw.Flush()
+	}
+	table(append([]string{"QUERIES"}, tdns.AuthCounterTransports[:]...), func(c tdns.AuthCounters) []uint64 {
+		n := []uint64{c.Queries}
+		for _, t := range tdns.AuthCounterTransports {
+			n = append(n, c.Transports[t])
+		}
+		return n
+	})
+	b.WriteString("\n")
+	table(append(slices.Clone(tdns.AuthCounterRcodes[:]), "no reply", "TC"), func(c tdns.AuthCounters) []uint64 {
+		var n []uint64
+		for _, r := range tdns.AuthCounterRcodes {
+			n = append(n, c.Rcodes[r])
+		}
+		return append(n, c.NoReply, c.Truncated)
+	})
+	return b.String() + authCountersResetNote(rep)
 }

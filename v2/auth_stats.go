@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
 
@@ -26,13 +27,15 @@ import (
 const (
 	AuthStatsOff   = "off"   // nothing
 	AuthStatsBasic = "basic" // one set of counters for the whole server
+	AuthStatsZones = "zones" // the same, and a set for each zone
 )
 
-var authStatsLevels = []string{AuthStatsOff, AuthStatsBasic}
+var authStatsLevels = []string{AuthStatsOff, AuthStatsBasic, AuthStatsZones}
 
 // AuthStatsConf is authengine.stats.
 type AuthStatsConf struct {
-	// Level is what the query counters count: "off" or "basic" (the default).
+	// Level is what the query counters count: "off", "basic" (the
+	// default) or "zones".
 	Level string `yaml:"level,omitempty" mapstructure:"level"`
 }
 
@@ -100,19 +103,104 @@ func (s *authCounterSet) count(transport int, w *authStatsWriter) {
 		c.noReply.Add(1)
 		return
 	}
-	c.rcodes[authRcodeIndex(w.rcode)].Add(1)
+	c.rcodes[authRcodeIndex(int(w.rcode))].Add(1)
 	if w.truncated {
 		c.truncated.Add(1)
 	}
+}
+
+// addTo adds the counters to sum.
+func (s *authCounterSet) addTo(sum *authCounterSum) {
+	for i := range s {
+		c := &s[i]
+		for t := range c.transports {
+			sum.transports[t] += c.transports[t].Load()
+		}
+		for r := range c.rcodes {
+			sum.rcodes[r] += c.rcodes[r].Load()
+		}
+		sum.noReply += c.noReply.Load()
+		sum.truncated += c.truncated.Load()
+	}
+}
+
+// authCounterSum is the counters added up, for a report.
+type authCounterSum struct {
+	transports         [len(AuthCounterTransports)]uint64
+	rcodes             [len(AuthCounterRcodes)]uint64
+	noReply, truncated uint64
+}
+
+func (sum *authCounterSum) add(o *authCounterSum) {
+	for t := range sum.transports {
+		sum.transports[t] += o.transports[t]
+	}
+	for r := range sum.rcodes {
+		sum.rcodes[r] += o.rcodes[r]
+	}
+	sum.noReply += o.noReply
+	sum.truncated += o.truncated
+}
+
+// report is sum as a report has it.
+func (sum *authCounterSum) report() AuthCounters {
+	c := AuthCounters{Transports: map[string]uint64{}, Rcodes: map[string]uint64{}, NoReply: sum.noReply, Truncated: sum.truncated}
+	for t, name := range AuthCounterTransports {
+		c.Transports[name] = sum.transports[t]
+		c.Queries += sum.transports[t]
+	}
+	for r, name := range AuthCounterRcodes {
+		c.Rcodes[name] = sum.rcodes[r]
+	}
+	return c
+}
+
+// authZoneCounters is a set of counters for each zone that has had a query,
+// by the zone's name. A zone that is removed keeps its set until the next
+// reset, so that the zones go on adding up to the server's total.
+type authZoneCounters struct{ sets sync.Map } // string -> *authCounterSet
+
+func (z *authZoneCounters) of(zd *ZoneData) *authCounterSet {
+	name := core.CanonicalizeName(zd.ZoneName)
+	set, ok := z.sets.Load(name)
+	if !ok {
+		set, _ = z.sets.LoadOrStore(name, new(authCounterSet))
+	}
+	return set.(*authCounterSet)
 }
 
 // authStatsWriter notes the response code and the TC bit of the first message
 // written: a zone transfer writes many, and is one query.
 type authStatsWriter struct {
 	dns.ResponseWriter
-	rcode     int
+	zone      *ZoneData // the zone the query is for, once it is found (noteZone)
+	rcode     uint16
 	replied   bool
 	truncated bool
+}
+
+// noteZone notes that the query w came with is for zd. It does nothing unless
+// queries are counted per zone. w is the handler's own writer, not one that the
+// handler has wrapped: that may have no Unwrap.
+func (s *AuthStats) noteZone(w dns.ResponseWriter, zd *ZoneData) {
+	if s == nil {
+		return
+	}
+	// Before looking for the writer, which costs more than all else at off.
+	if cur := s.cur.Load(); cur == nil || cur.zones == nil {
+		return
+	}
+	for {
+		if sw, ok := w.(*authStatsWriter); ok {
+			sw.zone = zd
+			return
+		}
+		u, ok := w.(interface{ Unwrap() dns.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = u.Unwrap()
+	}
 }
 
 // Unwrap exposes the wrapped writer, for connectionState and requestWire.
@@ -121,7 +209,7 @@ func (w *authStatsWriter) Unwrap() dns.ResponseWriter { return w.ResponseWriter 
 func (w *authStatsWriter) WriteMsg(m *dns.Msg) error {
 	err := w.ResponseWriter.WriteMsg(m)
 	if err == nil && !w.replied {
-		w.replied, w.rcode, w.truncated = true, m.Rcode, m.Truncated
+		w.replied, w.rcode, w.truncated = true, uint16(m.Rcode), m.Truncated
 	}
 	return err
 }
@@ -131,7 +219,7 @@ func (w *authStatsWriter) WriteMsg(m *dns.Msg) error {
 func (w *authStatsWriter) Write(b []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(b)
 	if err == nil && !w.replied && len(b) > 3 {
-		w.replied, w.rcode, w.truncated = true, int(b[3]&0xf), b[2]&0x02 != 0
+		w.replied, w.rcode, w.truncated = true, uint16(b[3]&0xf), b[2]&0x02 != 0
 	}
 	return n, err
 }
@@ -139,9 +227,10 @@ func (w *authStatsWriter) Write(b []byte) (int, error) {
 // authCollect is what is being collected. It never changes: a new level or a
 // reset puts a new one in its place.
 type authCollect struct {
-	since   time.Time // when counters started
-	basic   *authCounterSet
-	clients *AuthQueryStats // the per-client rows; nil: off
+	since   time.Time         // when the counters started
+	basic   *authCounterSet   // every query, or with zones those for no zone; nil: off
+	zones   *authZoneCounters // nil: not counted per zone
+	clients *AuthQueryStats   // the per-client rows; nil: off
 }
 
 // AuthStats holds tdns-auth's query statistics.
@@ -165,6 +254,17 @@ type AuthStatsState struct {
 	ConfigLevel       string `json:"config_level"`
 	ClientStats       bool   `json:"client_stats"`
 	ConfigClientStats bool   `json:"config_client_stats"`
+}
+
+// startCounters gives c the counters of level, from zero.
+func (c *authCollect) startCounters(level string) {
+	c.since, c.basic, c.zones = time.Time{}, nil, nil
+	if level != AuthStatsOff {
+		c.since, c.basic = time.Now(), new(authCounterSet)
+	}
+	if level == AuthStatsZones {
+		c.zones = new(authZoneCounters)
+	}
 }
 
 // newAuthStats is the statistics as ae says.
@@ -198,10 +298,7 @@ func (s *AuthStats) setLocked(level string, rows int) {
 		next = *cur
 	}
 	if level != s.level {
-		next.since, next.basic = time.Time{}, nil
-		if level == AuthStatsBasic {
-			next.since, next.basic = time.Now(), new(authCounterSet)
-		}
+		next.startCounters(level)
 	}
 	if rows != s.rows {
 		next.clients = nil
@@ -286,60 +383,99 @@ func (s *AuthStats) stateLocked() AuthStatsState {
 	return AuthStatsState{Level: s.level, ConfigLevel: s.confLevel, ClientStats: s.rows > 0, ConfigClientStats: s.confClients}
 }
 
-// AuthCountersReport is a snapshot of the server's query counters. The
-// transports add up to the queries, and so do the rcodes and NoReply, but for
-// queries answered while the snapshot was taken.
-type AuthCountersReport struct {
-	Since      time.Time         `json:"since"` // when the counters started, or were last reset
+// AuthCounters is a set of query counters. The transports add up to the
+// queries, and so do the rcodes and NoReply, but for queries answered while
+// the snapshot was taken.
+type AuthCounters struct {
 	Queries    uint64            `json:"queries"`
 	Transports map[string]uint64 `json:"transports"` // every name in AuthCounterTransports
 	Rcodes     map[string]uint64 `json:"rcodes"`     // every name in AuthCounterRcodes
 	NoReply    uint64            `json:"no_reply"`   // queries that got no reply
 	Truncated  uint64            `json:"truncated"`  // replies with the TC bit
-	Reset      bool              `json:"reset,omitempty"`
 }
 
-// Counters is a snapshot of the counters, or nil when the level is off. With
-// reset they start again from zero. A query that is being answered during a
-// reset may be counted in neither period: waiting for it would cost every
-// query.
-func (s *AuthStats) Counters(reset bool) *AuthCountersReport {
+// AuthCountersReport is a snapshot of the query counters: the whole server's,
+// and with the level zones each zone's.
+type AuthCountersReport struct {
+	Since time.Time `json:"since"` // when the counters started, or were last reset
+	AuthCounters
+	// NoZone is the queries for no zone of this server. Absent when the level
+	// is not zones. It and every zone's add up to the server's.
+	NoZone *AuthCounters `json:"no_zone,omitempty"`
+	// Zones is there when it was asked for, sorted by name: the zones that
+	// have had a query, or of the zones asked for those that have, or that
+	// the server holds.
+	Zones []AuthZoneCounters `json:"zones,omitempty"`
+	Reset bool               `json:"reset,omitempty"`
+}
+
+// AuthZoneCounters is one zone's query counters.
+type AuthZoneCounters struct {
+	Zone string `json:"zone"` // FQDN, trailing dot
+	AuthCounters
+}
+
+// Counters is a snapshot of the counters without the zones' own, or nil when
+// the level is off. With reset they start again from zero. A query that is
+// being answered during a reset may be counted in neither period: waiting for
+// it would cost every query.
+func (s *AuthStats) Counters(reset bool) *AuthCountersReport { return s.counters(reset, false, nil) }
+
+// counters is Counters, with byZone also each zone's: of the zones named, or
+// of every zone that has had a query.
+func (s *AuthStats) counters(reset, byZone bool, zones []string) *AuthCountersReport {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.countersLocked(reset)
+	return s.countersLocked(reset, byZone, zones)
 }
 
-// StateAndCounters is State and Counters as of the same moment.
-func (s *AuthStats) StateAndCounters(reset bool) (AuthStatsState, *AuthCountersReport) {
+// StateAndCounters is State and counters as of the same moment.
+func (s *AuthStats) StateAndCounters(reset, byZone bool, zones []string) (AuthStatsState, *AuthCountersReport) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.stateLocked(), s.countersLocked(reset)
+	return s.stateLocked(), s.countersLocked(reset, byZone, zones)
 }
 
-func (s *AuthStats) countersLocked(reset bool) *AuthCountersReport {
+func (s *AuthStats) countersLocked(reset, byZone bool, zones []string) *AuthCountersReport {
 	cur := s.cur.Load()
 	if cur == nil || cur.basic == nil {
 		return nil
 	}
 	if reset {
 		next := *cur
-		next.since, next.basic = time.Now(), new(authCounterSet)
+		next.startCounters(s.level)
 		s.cur.Store(&next)
 	}
-	rep := &AuthCountersReport{Since: cur.since, Transports: map[string]uint64{}, Rcodes: map[string]uint64{}, Reset: reset}
-	for i := range cur.basic {
-		c := &cur.basic[i]
-		for t, name := range AuthCounterTransports {
-			n := c.transports[t].Load()
-			rep.Transports[name] += n
-			rep.Queries += n
+	rep := &AuthCountersReport{Since: cur.since, Reset: reset}
+	var total authCounterSum
+	cur.basic.addTo(&total)
+	if cur.zones != nil {
+		noZone := total.report()
+		rep.NoZone = &noZone
+		wanted := make(map[string]bool, len(zones))
+		for _, z := range zones {
+			wanted[core.CanonicalizeName(dns.Fqdn(z))] = true
 		}
-		for r, name := range AuthCounterRcodes {
-			rep.Rcodes[name] += c.rcodes[r].Load()
+		cur.zones.sets.Range(func(k, v any) bool {
+			name := k.(string)
+			var sum authCounterSum
+			v.(*authCounterSet).addTo(&sum)
+			total.add(&sum)
+			if byZone && (len(zones) == 0 || wanted[name]) {
+				rep.Zones = append(rep.Zones, AuthZoneCounters{Zone: name, AuthCounters: sum.report()})
+				delete(wanted, name)
+			}
+			return true
+		})
+		// Asked for and held, but without a query yet.
+		for name := range wanted {
+			if _, ok := Zones.Get(name); ok && byZone {
+				rep.Zones = append(rep.Zones, AuthZoneCounters{Zone: name, AuthCounters: new(authCounterSum).report()})
+			}
 		}
-		rep.NoReply += c.noReply.Load()
-		rep.Truncated += c.truncated.Load()
+		slices.SortFunc(rep.Zones, func(a, b AuthZoneCounters) int { return strings.Compare(a.Zone, b.Zone) })
 	}
+	rep.AuthCounters = total.report()
 	return rep
 }
 
@@ -400,6 +536,10 @@ func countAuthQueries(s *AuthStats, t clientTransport, handler func(dns.Response
 		}
 		sw := &authStatsWriter{ResponseWriter: w}
 		handler(sw, r)
-		cur.basic.count(transport, sw)
+		set := cur.basic
+		if cur.zones != nil && sw.zone != nil {
+			set = cur.zones.of(sw.zone)
+		}
+		set.count(transport, sw)
 	}
 }
