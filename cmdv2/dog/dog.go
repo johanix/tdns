@@ -61,7 +61,7 @@ DNSSEC and EDNS flags:
   +noadflag, +noad        clear it (the default)
   +compact, +co           set the CO bit (RFC 9824 compact denial of existence)
   +deleg, +de             set the DE (Delegation Extension) bit
-  +bufsize=N, +bufsiz=N   EDNS(0) UDP payload size (default 4096, floor 512)
+  +bufsize=N, +bufsiz=N   EDNS(0) UDP payload size (default 1232, floor 512)
   +oots, +oots=opt_in     EDNS(0) transport-signaling option. Presence-only in
                           the -03 draft: there is no opt-out value, and
                           +oots=opt_out is rejected
@@ -130,6 +130,8 @@ Transport discovery:
   +discover=list          ask @server only, and list what it says about
                           itself, with its records; send no query. No PTR,
                           no system resolver, no verdict handshakes
+  +discover +tlsa         verify the endpoint the query goes over by the TLSA
+                          record of @server, which must be given by name
   +ddrstrict              with +discover, refuse a resolver's endpoints that
                           are neither verified nor opportunistic (RFC 9462);
                           +cafile= gives the verdict its roots, and without

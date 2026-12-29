@@ -36,6 +36,12 @@ func (w *truncatingResponseWriter) WriteMsg(m *dns.Msg) error {
 // Install only on the Do53 mux — not on createAuthDnsHandler, which is also
 // used unwrapped by DoH and DoQ (QUIC must never be truncated).
 func udpTruncate(next func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg) {
+	return udpTruncateAt(dns.MaxMsgSize, next)
+}
+
+// udpTruncateAt is udpTruncate, for responses of at most limit bytes over UDP
+// however much more the requester advertised.
+func udpTruncateAt(limit uint16, next func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg) {
 	return func(w dns.ResponseWriter, r *dns.Msg) {
 		// Defensive: a nil RemoteAddr should never happen for a real Do53
 		// request, but treat "unknown transport" as non-UDP and never truncate
@@ -45,7 +51,7 @@ func udpTruncate(next func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWrite
 		if ra := w.RemoteAddr(); ra != nil {
 			udp = ra.Network() == "udp"
 		}
-		bufsize := edns0.RequestUDPSize(r)
+		bufsize := min(edns0.RequestUDPSize(r), limit)
 		// TsigSigningHandler wraps us and appends the response TSIG AFTER we
 		// truncate, so reserve room for it or the final wire would overshoot
 		// bufsize. The response TSIG mirrors the request's key + algorithm, so
@@ -69,8 +75,14 @@ func udpTruncate(next func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWrite
 	}
 }
 
+// imrMaxUDPSize is the largest answer the IMR sends over UDP: what a packet
+// carries unfragmented over any IPv6 link (1280 octets less the headers).
+const imrMaxUDPSize = 1232
+
 // newImrDo53Mux returns the mux for an IMR Do53 (UDP+TCP) listener: handler
-// on ".", behind udpTruncate. Used by the IMR service listener and by the
+// on ".", behind udpTruncateAt: an answer that would be fragmented is
+// truncated, since many clients advertise 4096 on networks that drop
+// fragments. Used by the IMR service listener and by the
 // imr-debug-address window.
 //
 // Do53 only. DoT, DoH and DoQ take the unwrapped handler: a DoQ connection's
@@ -79,6 +91,6 @@ func udpTruncate(next func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWrite
 // TsigSigningHandler must wrap outside the truncation.
 func newImrDo53Mux(handler func(dns.ResponseWriter, *dns.Msg)) *dns.ServeMux {
 	mux := dns.NewServeMux()
-	mux.HandleFunc(".", udpTruncate(handler))
+	mux.HandleFunc(".", udpTruncateAt(imrMaxUDPSize, handler))
 	return mux
 }
