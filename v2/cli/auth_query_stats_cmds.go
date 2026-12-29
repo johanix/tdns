@@ -224,7 +224,11 @@ func formatAuthZoneCounters(resp tdns.StatsResponse, filtered bool) string {
 		rows = append(rows, tdns.AuthZoneCounters{Zone: "(no zone)", AuthCounters: *rep.NoZone},
 			tdns.AuthZoneCounters{Zone: "TOTAL", AuthCounters: rep.AuthCounters})
 	}
-	fmt.Fprintf(&b, "%d queries since %s\n\n", rep.Queries, rep.Since.Format("2006-01-02 15:04:05"))
+	scope := ""
+	if filtered {
+		scope = " to the whole server"
+	}
+	fmt.Fprintf(&b, "%d queries%s since %s\n\n", rep.Queries, scope, rep.Since.Format("2006-01-02 15:04:05"))
 	table := func(head []string, cells func(tdns.AuthCounters) []uint64) {
 		tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', tabwriter.AlignRight)
 		fmt.Fprintf(tw, "%s\t  ZONE\n", strings.Join(head, "\t"))
