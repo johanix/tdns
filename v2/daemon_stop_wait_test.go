@@ -67,13 +67,23 @@ func TestStopDaemonWaitsForThePid(t *testing.T) {
 	if err != nil || !gone {
 		t.Fatalf("StopDaemonWait = %v, %v; want gone, nil", gone, err)
 	}
+	// gone means the pid was not there when StopDaemonWait returned: check
+	// that at once, before anything below waits. Waiting on done would accept
+	// a return that came before the kill, as long as the kill follows within
+	// the wait.
+	if pidObservable && pidAlive(proc.Process.Pid) {
+		t.Error("StopDaemonWait returned while the process was still there")
+	}
 	if took < exitAfter || took > 2*time.Second {
 		t.Errorf("StopDaemonWait returned after %v; want after the process exited (%v), well before %v", took, exitAfter, StopWait)
 	}
+	// The process is reaped in a goroutine: Wait has returned, so the pid is
+	// gone, before that goroutine closes done. Wait for the close instead of
+	// looking at once.
 	select {
 	case <-done:
-	default:
-		t.Error("StopDaemonWait returned while the process was still there")
+	case <-time.After(time.Second):
+		t.Error("the reaping goroutine did not close done after the process exited")
 	}
 }
 
