@@ -39,14 +39,15 @@ func DnsEngine(ctx context.Context, conf *Config) error {
 
 	authDNSHandler := createAuthDnsHandler(ctx, conf)
 
-	// The query counters (tdns#1228): tdns-auth wraps each transport's
+	// The query statistics (auth_stats.go): tdns-auth wraps each transport's
 	// handler with one that knows its transport, as DoT and Do53/TCP look the
 	// same from the response writer. Elsewhere cs is nil and every
 	// countAuthQueries below returns the handler it was given.
-	cs := authQueryStatsFor(conf)
-	conf.Internal.authQueryStats.Store(cs)
-	if cs != nil && cs.rows > 0 {
-		lgDns.Info("DnsEngine: per-client query counters are on, for the first clients seen", "client-stats-slots", cs.rows)
+	cs := authStatsFor(conf)
+	conf.Internal.authStats.Store(cs)
+	if cs != nil {
+		st := cs.State()
+		lgDns.Info("DnsEngine: query statistics", "level", st.Level, "client-stats", st.ClientStats)
 	}
 
 	// Create a local ServeMux for DnsEngine to avoid conflicts with other engines

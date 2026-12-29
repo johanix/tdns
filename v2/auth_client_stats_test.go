@@ -32,6 +32,14 @@ func authRowFor(t *testing.T, rep AuthQueryStatsReport, client string) ImrClient
 	return ImrClientStatsRow{}
 }
 
+// clientsOnly is the statistics with s for the per-client rows, and nothing
+// else collected.
+func clientsOnly(s *AuthQueryStats) *AuthStats {
+	as := &AuthStats{level: AuthStatsOff, rows: s.rows}
+	as.cur.Store(&authCollect{clients: s})
+	return as
+}
+
 func sumCounts(m map[string]uint64) (n uint64) {
 	for _, c := range m {
 		n += c
@@ -67,13 +75,13 @@ func TestCountAuthQueries(t *testing.T) {
 	axfr := new(dns.Msg)
 	axfr.SetAxfr("example.test.")
 
-	countAuthQueries(s, ctDo53UDP, handler)(&fakeRW{remote: udpFrom("192.0.2.1")}, queryMsg())
-	countAuthQueries(s, ctDo53TCP, handler)(&fakeRW{remote: tcpFrom("192.0.2.1")}, axfr)
-	countAuthQueries(s, ctDoT, handler)(&fakeRW{remote: tcpFrom("192.0.2.1")}, queryMsg())
-	countAuthQueries(s, ctDoQ, handler)(&fakeRW{remote: udpFrom("192.0.2.1")}, queryMsg())
-	countAuthQueries(s, ctDoH, handler)(dohWriterFrom(t, "192.0.2.1:44321", queryMsg()), queryMsg())
-	countAuthQueries(s, ctDo53UDP, handler)(&fakeRW{remote: udpFrom("192.0.2.1")}, notify)
-	countAuthQueries(s, ctDo53TCP, handler)(&fakeRW{remote: tcpFrom("192.0.2.1")}, update)
+	countAuthQueries(clientsOnly(s), ctDo53UDP, handler)(&fakeRW{remote: udpFrom("192.0.2.1")}, queryMsg())
+	countAuthQueries(clientsOnly(s), ctDo53TCP, handler)(&fakeRW{remote: tcpFrom("192.0.2.1")}, axfr)
+	countAuthQueries(clientsOnly(s), ctDoT, handler)(&fakeRW{remote: tcpFrom("192.0.2.1")}, queryMsg())
+	countAuthQueries(clientsOnly(s), ctDoQ, handler)(&fakeRW{remote: udpFrom("192.0.2.1")}, queryMsg())
+	countAuthQueries(clientsOnly(s), ctDoH, handler)(dohWriterFrom(t, "192.0.2.1:44321", queryMsg()), queryMsg())
+	countAuthQueries(clientsOnly(s), ctDo53UDP, handler)(&fakeRW{remote: udpFrom("192.0.2.1")}, notify)
+	countAuthQueries(clientsOnly(s), ctDo53TCP, handler)(&fakeRW{remote: tcpFrom("192.0.2.1")}, update)
 	if served != 7 {
 		t.Fatalf("the server's handler ran %d times, want 7", served)
 	}
@@ -98,7 +106,7 @@ func TestDo53CountsAsDoT(t *testing.T) {
 		_ = w.WriteMsg(m)
 	}
 	count := func(h func(dns.ResponseWriter, *dns.Msg)) func(dns.ResponseWriter, *dns.Msg) {
-		return countAuthQueries(s, ctDo53UDP, h)
+		return countAuthQueries(clientsOnly(s), ctDo53UDP, h)
 	}
 
 	signed := queryMsg()
@@ -115,7 +123,7 @@ func TestDo53CountsAsDoT(t *testing.T) {
 
 	empty := new(dns.Msg)
 	empty.Opcode = dns.OpcodeQuery
-	countAuthQueries(s, ctDoQ, auth)(&fakeRW{remote: udpFrom("192.0.2.1")}, empty)
+	countAuthQueries(clientsOnly(s), ctDoQ, auth)(&fakeRW{remote: udpFrom("192.0.2.1")}, empty)
 	if n := reportTotal(s.Snapshot(nil, false)); n != 1 {
 		t.Errorf("a message with no question was counted: total %d, want 1", n)
 	}
@@ -150,8 +158,7 @@ func TestAuthQueryStatsFirstClientsOnly(t *testing.T) {
 	}
 }
 
-// With no slots every query is counted under the others: the totals per
-// transport are always there.
+// With no slots every query is counted under the others.
 func TestAuthQueryStatsWithoutSlots(t *testing.T) {
 	s := newAuthQueryStats(0)
 	s.record(udpFrom("192.0.2.1"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
@@ -285,35 +292,6 @@ func TestStoreLatest(t *testing.T) {
 	}
 }
 
-// The store exists only in tdns-auth; it has rows only when client-stats is
-// on, as many as the tuning says, 8 by default.
-func TestAuthQueryStatsFor(t *testing.T) {
-	saved := Globals.App.Type
-	t.Cleanup(func() { Globals.App.Type = saved })
-
-	conf := &Config{}
-	Globals.App.Type = AppTypeAuth
-	if s := authQueryStatsFor(conf); s == nil || s.rows != 0 {
-		t.Errorf("default: store %+v, want one with no rows (the totals are always counted)", s)
-	}
-	conf.AuthEngine.Tuning.ClientStatsSlots = 4
-	if s := authQueryStatsFor(conf); s == nil || s.rows != 0 {
-		t.Errorf("slots set, client-stats off: store %+v, want no rows", s)
-	}
-	conf.AuthEngine.ClientStats.Enabled = true
-	if s := authQueryStatsFor(conf); s == nil || s.rows != 4 {
-		t.Errorf("client-stats on, slots 4: store %+v", s)
-	}
-	conf.AuthEngine.Tuning.ClientStatsSlots = 0
-	if s := authQueryStatsFor(conf); s == nil || s.rows != DefaultAuthClientStatsSlots {
-		t.Errorf("client-stats on, slots unset: store %+v, want %d rows", s, DefaultAuthClientStatsSlots)
-	}
-	Globals.App.Type = AppTypeAgent
-	if authQueryStatsFor(conf) != nil {
-		t.Error("tdns-agent made a store it has no command to read")
-	}
-}
-
 // client-stats-slots outside 0..64 is refused, under its own key.
 func TestAuthTuningValidate(t *testing.T) {
 	for _, tc := range []struct {
@@ -351,7 +329,7 @@ func TestAuthStatsAPI(t *testing.T) {
 	}
 
 	s := newAuthQueryStats(8)
-	conf.Internal.authQueryStats.Store(s)
+	conf.Internal.authStats.Store(clientsOnly(s))
 	s.record(udpFrom("192.0.2.1"), ctDoT, false, edns0.PrivacyNone, time.Now())
 	s.record(udpFrom("198.51.100.1"), ctDo53UDP, false, edns0.PrivacyNone, time.Now())
 

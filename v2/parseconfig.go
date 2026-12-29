@@ -280,6 +280,10 @@ func decodeConfigMap(configMap map[string]interface{}, conf *Config, md *mapstru
 	// the running listeners use was fixed when they started (APIdispatcher);
 	// a reload that changes it says so (apiListenerReloadNote).
 	conf.ApiServer = ApiServerConf{}
+	// What tdns-auth collects: a key taken out goes back to its default.
+	conf.AuthEngine.Stats = AuthStatsConf{}
+	conf.AuthEngine.ClientStats = ImrClientStatsConf{}
+	conf.AuthEngine.Tuning = AuthTuningConf{}
 
 	if derr := decoder.Decode(configMap); derr != nil {
 		return fmt.Errorf("error decoding config: %v", derr)
@@ -686,6 +690,9 @@ func (conf *Config) ParseConfig(reload bool) error {
 	if err := conf.AuthEngine.Tuning.Validate(); err != nil {
 		return err
 	}
+	if err := conf.AuthEngine.Stats.Validate(); err != nil {
+		return err
+	}
 
 	if len(md.Unused) > 0 {
 		// Split the unused keys into two buckets: keys that match a known
@@ -827,7 +834,6 @@ func (conf *Config) ParseConfig(reload bool) error {
 				lg.Warn("authengine option debug-do53-queries-refused changed; it takes effect at the next restart",
 					"configured", want, "running", conf.Internal.do53QueriesRefused.Load())
 			}
-			warnAuthClientStatsChanged(conf)
 		}
 	}
 

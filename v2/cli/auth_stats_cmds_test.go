@@ -121,14 +121,3 @@ func TestAuthTreesHaveStatsClientTransports(t *testing.T) {
 		}
 	}
 }
-
-// Without per-client rows the table says so and shows every query under
-// "(all clients)".
-func TestFormatAuthQueryStatsWithoutRows(t *testing.T) {
-	out := formatAuthQueryStats(tdns.AuthQueryStatsReport{Others: map[string]uint64{"dot": 2}}, "addr", false, false)
-	for _, want := range []string{"no per-client rows", "authengine.client-stats", "(all clients)", "TOTAL"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("table lacks %q:\n%s", want, out)
-		}
-	}
-}
