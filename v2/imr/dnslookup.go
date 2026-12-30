@@ -3759,6 +3759,13 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		if vstate == cache.ValidationStateNone {
 			vstate = cache.ValidationStateIndeterminate
 		}
+		// The new NS RRset replaces the expired one below, and after that
+		// the delegation no longer reads as expired. Drop the addresses
+		// learned with it first, so the glue that follows is the only
+		// address the nameserver is asked at.
+		if imr.Cache.DelegationExpired(zonename) {
+			imr.Cache.ForgetDelegationAddrs(zonename)
+		}
 		imr.Cache.Set(zonename, dns.TypeNS, &cache.CachedRRset{
 			Name:       zonename,
 			RRtype:     dns.TypeNS,

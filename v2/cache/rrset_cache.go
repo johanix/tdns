@@ -164,6 +164,7 @@ func (rrcache *RRsetCacheT) Get(qname string, qtype uint16) *CachedRRset {
 		if qtype == dns.TypeNS {
 			rrcache.serverMapMu.Lock()
 			if !rrcache.keepsServerMap(qname) && !rrcache.RRsets.Has(lookupKey) {
+				rrcache.forgetDelegationAddrsLocked(qname)
 				rrcache.removeServerMapLocked(qname)
 				if rrcache.Debug {
 					rrcache.Logger.Printf("RRsetCache: Removed ServerMap entry for zone %s due to NS expiry", qname)
@@ -396,6 +397,7 @@ func (rrcache *RRsetCacheT) forgetServerMapWithoutNS(zone string) {
 	if rrcache.keepsServerMap(zone) || rrcache.RRsets.Has(rrsetKey(zone, dns.TypeNS)) {
 		return
 	}
+	rrcache.forgetDelegationAddrsLocked(zone)
 	rrcache.removeServerMapLocked(zone)
 	if rrcache.Debug {
 		rrcache.Logger.Printf("RRsetCache: removed ServerMap entry for zone %s with its evicted NS RRset", zone)
@@ -414,6 +416,58 @@ func (rrcache *RRsetCacheT) nsExpired(zone string) bool {
 	// use of it. usedZone marks the use.
 	ns, ok := rrcache.RRsets.Get(rrsetKey(zone, dns.TypeNS))
 	return ok && ns.Expiration.Before(Now())
+}
+
+// DelegationExpired reports whether zone's cached delegation has expired and
+// its servers are waiting to be learned again. The root and a stub never
+// expire this way (nsExpired).
+func (rrcache *RRsetCacheT) DelegationExpired(zone string) bool {
+	if _, ok := rrcache.ServerMap.Get(zone); !ok {
+		return false
+	}
+	return rrcache.nsExpired(zone)
+}
+
+// ForgetDelegationAddrs drops the addresses of zone's nameservers that no
+// other live delegation lists. Those addresses were learned with the expired
+// delegation. Left in place, the shared nameserver keeps them, a new referral
+// adds its glue beside them, and the old address is still asked. A nameserver
+// another live zone lists keeps its addresses, and so does one whose addresses
+// the operator configured.
+func (rrcache *RRsetCacheT) ForgetDelegationAddrs(zone string) {
+	rrcache.serverMapMu.Lock()
+	defer rrcache.serverMapMu.Unlock()
+	rrcache.forgetDelegationAddrsLocked(zone)
+}
+
+// forgetDelegationAddrsLocked is ForgetDelegationAddrs for a caller holding
+// serverMapMu.
+func (rrcache *RRsetCacheT) forgetDelegationAddrsLocked(zone string) {
+	servers, ok := rrcache.ServerMap.Get(zone)
+	if !ok || rrcache.keepsServerMap(zone) || core.CanonicalizeName(zone) == "." {
+		return
+	}
+	for name, srv := range servers {
+		if srv == nil || srv.hasConfiguredAddrs() || rrcache.nameserverListedElsewhereLocked(zone, name) {
+			continue
+		}
+		srv.SetAddrs(nil)
+	}
+}
+
+// nameserverListedElsewhereLocked reports whether a zone other than except,
+// whose own delegation has not expired, lists ns. The caller holds serverMapMu.
+func (rrcache *RRsetCacheT) nameserverListedElsewhereLocked(except, ns string) bool {
+	want := ServerKey(ns)
+	for item := range rrcache.ServerMap.IterBuffered() {
+		if item.Key == except || rrcache.nsExpired(item.Key) {
+			continue
+		}
+		if _, ok := item.Val[want]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // nsNames returns the names, as ServerKey spells them, of the servers in

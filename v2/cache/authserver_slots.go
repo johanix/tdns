@@ -171,6 +171,7 @@ func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 		// The map of a zone whose NS RRset has expired is not used, and
 		// nothing may ask for that RRset again (#1263): it goes here.
 		if rrcache.nsExpired(item.Key) {
+			rrcache.forgetDelegationAddrsLocked(item.Key)
 			rrcache.removeServerMapLocked(item.Key)
 			continue
 		}
