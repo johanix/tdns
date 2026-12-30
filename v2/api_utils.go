@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -45,7 +46,7 @@ type PingResponse struct {
 	ServiceName string `json:",omitempty"`
 }
 
-var pongs int = 0
+var pongs atomic.Int64 // the pings answered since the start
 
 func APIping(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -63,7 +64,7 @@ func APIping(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			lgApi.Warn("error decoding ping request", "err", err)
 		}
-		pongs += 1
+		count := pongs.Add(1)
 		hostname, _ := os.Hostname()
 		// A connection on the local admin socket has no remote address ("",
 		// or "@" on some systems): say which way it came instead.
@@ -85,7 +86,7 @@ func APIping(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 			Client:      client,
 			Msg:         fmt.Sprintf("%spong from %s @ %s", tls, Globals.App.Name, hostname),
 			Pings:       pp.Pings + 1,
-			Pongs:       pongs,
+			Pongs:       int(count),
 		}
 		if id, ok := ApiIdentityFrom(r.Context()); ok {
 			response.Auth = id.Describe()
