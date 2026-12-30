@@ -445,8 +445,11 @@ Invalid request format: invalid character 'n' looking for beginning of object ke
       "routing_failure": "1h0m0s"
     },
     "bogus_ttl": 60,
+    "cache_entries": 30,
     "cache_max_ttl": 86400,
     "cache_min_ttl": 0,
+    "cache_size_mb": 256,
+    "cache_used_mb": 0,
     "discovery": {
       "max_failures": 3,
       "retry_after_failure": "30s",
@@ -484,8 +487,11 @@ Invalid request format: invalid character 'n' looking for beginning of object ke
       "routing_failure": "1h0m0s"
     },
     "bogus_ttl": 60,
+    "cache_entries": 0,
     "cache_max_ttl": 86400,
     "cache_min_ttl": 0,
+    "cache_size_mb": 0,
+    "cache_used_mb": 0,
     "discovery": {
       "max_failures": 3,
       "retry_after_failure": "30s",

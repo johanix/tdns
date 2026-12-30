@@ -607,7 +607,8 @@ func imrTuningEqual(a, b TuningConf) bool {
 		a.Discovery != b.Discovery || a.QueryBudget != b.QueryBudget ||
 		a.CacheMaxTTL != b.CacheMaxTTL || a.CacheMinTTL != b.CacheMinTTL ||
 		a.ZoneStateRecheck != b.ZoneStateRecheck || a.BogusTTL != b.BogusTTL ||
-		a.ClientStatsSlots != b.ClientStatsSlots || a.AuthServerSlots != b.AuthServerSlots {
+		a.ClientStatsSlots != b.ClientStatsSlots || a.AuthServerSlots != b.AuthServerSlots ||
+		a.CacheSize != b.CacheSize {
 		return false
 	}
 	if i, j := a.NSEC3MaxIterations, b.NSEC3MaxIterations; (i == nil) != (j == nil) || (i != nil && *i != *j) {

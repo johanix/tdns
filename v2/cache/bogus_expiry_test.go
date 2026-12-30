@@ -396,6 +396,9 @@ func TestAVerdictOnAnEntryWithoutRecordsLandsOnlyWhileItIsUnchanged(t *testing.T
 	}
 	for i := 0; i < reflect.TypeOf(CachedRRset{}).NumField(); i++ {
 		field := reflect.TypeOf(CachedRRset{}).Field(i).Name
+		if field == "slot" {
+			continue // where the entry is in the eviction queue, not what it holds
+		}
 		changes = append(changes, change{field + " changed", func(t *testing.T, rrcache *RRsetCacheT, judged *CachedRRset) {
 			newer := *judged
 			changeField(t, field, reflect.ValueOf(&newer).Elem().Field(i))

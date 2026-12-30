@@ -4675,9 +4675,8 @@ func (imr *Imr) handleNegative(ctx context.Context, qname string, qtype uint16, 
 
 	// Also cache the SOA RRset itself for future direct lookups, for its own
 	// TTL: the negative TTL is the denial's. The SOA goes first: in a full
-	// cache each new entry evicts the one that expires first, and stored
-	// after the denial the SOA would evict it before the caller reads it
-	// back.
+	// cache each new entry evicts another, and stored after the denial the
+	// SOA could evict it before the caller reads it back.
 	//
 	// Only an SOA that was validated, as an answer is, and did not come out
 	// Bogus. One with no verdict -- unsigned, or in a DNSKEY denial, which

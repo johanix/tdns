@@ -389,6 +389,7 @@ func New(ctx context.Context, ic Config, opts Options) (*Imr, error) {
 	cache.SetBogusTTL(ic.Tuning.BogusTTL)
 	cache.SetNSEC3MaxIterations(*ic.Tuning.NSEC3MaxIterations)
 	rrcache.SetAuthServerSlots(ic.Tuning.AuthServerSlots)
+	rrcache.SetCacheSize(ic.Tuning.CacheSize)
 	// An auth server taken from the cache is held, unlisted, until it is
 	// stored in a zone's map; an address lookup holds one longest, twice
 	// the query budget (nsLookup). The cache keeps it that long.
@@ -1599,8 +1600,8 @@ func (imr *Imr) freshEntry(name string, t uint16) *cache.CachedRRset {
 //
 // The read can miss. A denial with TTL 0 is stored already expired, and a
 // concurrent query's Get for the same name drops it. In a full cache a
-// concurrent query's new entry evicts the entry that expires first, which can
-// be this one, whatever its TTL. The caller decides what a miss is served as
+// concurrent query's new entry evicts one not used lately, which can be this
+// one, whatever its TTL. The caller decides what a miss is served as
 // (freshDenialServfail, bareDenial).
 func (imr *Imr) freshDenial(qname string, qtype uint16, kind cache.CacheContext) *cache.CachedRRset {
 	if testHookFreshDenial != nil {

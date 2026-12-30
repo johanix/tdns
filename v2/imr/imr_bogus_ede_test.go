@@ -761,7 +761,7 @@ func TestAnOwnZonesDisprovedDenialReplacesGlueCachedForTheQuestion(t *testing.T)
 // THE DEFECT. A denial its own records disprove, which a walk caches as its
 // answer when no server sent better (cacheRefusedDenial), was read back from
 // the cache to answer the client, and could be gone by then: in a full cache
-// another query's new entry evicts the entry that expires first, as the
+// another query's new entry evicts one not used lately, as the
 // hook here drops it. A client then got SERVFAIL with EDE 5, or the bare
 // rcode, not the EDE the denial carries, and one that set CD got no proof.
 // The client is answered from the entry the walk cached now, and the entry

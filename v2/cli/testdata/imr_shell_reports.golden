@@ -40,6 +40,8 @@ Discovery state machine:
 Per-query budget   : 8s
 Upgrade indirect cache hits: true (legacy default)
 
+Cache size (MB)    : 256, of which 0 used by 0 entries
+
 Cache TTL bounds (seconds):
   cache-max-ttl : 86400
   cache-min-ttl : 0
@@ -68,6 +70,8 @@ Discovery state machine:
 
 Per-query budget   : 8s
 Upgrade indirect cache hits: false (explicit) -- indirect cache hits returned without re-query
+
+Cache size (MB)    : 256, of which 0 used by 0 entries
 
 Cache TTL bounds (seconds):
   cache-max-ttl : 86400

@@ -152,6 +152,31 @@ func TestNewRefusesOptionStringsWithoutOptions(t *testing.T) {
 	}
 }
 
+// imrengine.tuning.cache-size reaches the resolver's cache, in MB, and unset
+// is the default. A negative one is refused, and a changed one is a restart.
+func TestNewSetsTheCacheSize(t *testing.T) {
+	restoreProcessWideTuning(t)
+	addr, port, _, stop := startTestUpstream(t)
+	defer stop()
+	for _, tc := range []struct{ size, want int }{{0, cache.DefaultCacheSize}, {64, 64}} {
+		imr, err := New(context.Background(), Config{Forward: rootForward(addr, port), Tuning: TuningConf{CacheSize: tc.size}}, Options{})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, _, limit := imr.Cache.CacheUse(); limit != int64(tc.want)<<20 {
+			t.Errorf("cache-size %d: the cache may take %d bytes, want %d MB", tc.size, limit, tc.want)
+		}
+	}
+	for size, ok := range map[int]bool{0: true, 1: true, -1: false} {
+		if err := (TuningConf{CacheSize: size}).ValidateCacheSize(); (err == nil) != ok {
+			t.Errorf("cache-size %d: error %v, want ok=%v", size, err, ok)
+		}
+	}
+	if keys := imrRestartRequiredKeys(Config{}, Config{Tuning: TuningConf{CacheSize: 64}}); !slices.Contains(keys, "imrengine.tuning") {
+		t.Errorf("a changed cache-size: restart-required keys %v, want imrengine.tuning", keys)
+	}
+}
+
 // imrengine.tuning.auth-server-slots reaches the resolver's cache (#1233),
 // unset as the default; a changed value is a restart, as every tuning knob.
 func TestNewSetsTheAuthServerSlots(t *testing.T) {

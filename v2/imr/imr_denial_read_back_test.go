@@ -34,8 +34,8 @@ func cacheDenial(t *testing.T, imr *Imr, qname string, qtype uint16, kind cache.
 
 // The fresh path answers a denial from the entry handleNegative has just
 // stored, read back from the cache. The read back can miss: another query's
-// Get drops an entry stored already expired, and in a full cache another
-// query's new entry evicts the entry that expires first. A miss served the
+// Get drops an entry stored already expired, and in a full cache other
+// queries' new entries evict it. A miss served the
 // rcode alone, with nothing to judge it by, so a stripped denial from a signed
 // zone went out as NXDOMAIN or NODATA. So did one another query's entry had
 // replaced, with that entry's verdict: an answer held Secure put its own
@@ -151,20 +151,26 @@ func TestADenialLostBeforeItIsReadBackIsNotServed(t *testing.T) {
 					}
 					lost := 0
 					testHookFreshDenial = func(qname string, qtype uint16) {
-						if imr.Cache.Peek(qname, qtype) == nil {
+						// Has, not Peek, which would count as a use of the entry.
+						// The resolver has used it already, which spares it
+						// once: the new entries are used too, for the eviction
+						// to come round to it again.
+						key := fmt.Sprintf("%s::%d", qname, qtype)
+						if !imr.Cache.RRsets.Has(key) {
 							t.Errorf("%s %s: nothing stored to lose", qname, dns.TypeToString[qtype])
 						}
 						if !l.full {
 							imr.Cache.Get(qname, qtype)
 						}
-						for i := 0; l.full && imr.Cache.Peek(qname, qtype) != nil && i < 1000; i++ {
+						for i := 0; l.full && imr.Cache.RRsets.Has(key) && i < 100000; i++ {
 							name := fmt.Sprintf("n%d.another.test.", i)
 							imr.Cache.Set(name, dns.TypeA, &cache.CachedRRset{Name: name, RRtype: dns.TypeA,
 								Context: cache.ContextAnswer, State: cache.ValidationStateInsecure,
 								RRset: &core.RRset{Name: name, Class: dns.ClassINET, RRtype: dns.TypeA,
 									RRs: []dns.RR{mustRR(t, name+" 86400 IN A 192.0.2.1")}}})
+							imr.Cache.Peek(name, dns.TypeA)
 						}
-						if imr.Cache.Peek(qname, qtype) == nil {
+						if !imr.Cache.RRsets.Has(key) {
 							lost++
 						}
 					}

@@ -131,7 +131,7 @@ func (rrcache *RRsetCacheT) recheckInsecureZone(ctx context.Context, name string
 	// stands, since ValidateRRset keeps the verdict of an RRset
 	// that has not changed. The recheck is a question about the DS, so the
 	// entry goes.
-	rrcache.RRsets.Remove(rrsetKey(name, dns.TypeDS))
+	rrcache.remove(rrsetKey(name, dns.TypeDS))
 	if rrcache.Verbose {
 		rrcache.Logger.Printf("recheckInsecureZone: zone %q has been insecure for %s; asking its parent for a DS", name, ZoneStateRecheck())
 	}

@@ -149,17 +149,21 @@ func (rrcache *RRsetCacheT) Get(qname string, qtype uint16) *CachedRRset {
 	if !ok {
 		return nil
 	}
-	// Expiration-based eviction
 	if crrset.Expiration.Before(Now()) {
-		rrcache.RRsets.Remove(lookupKey)
+		// Only while it is expired: another query may have replaced it since
+		// it was read (#1384).
+		if !rrcache.removeIf(lookupKey, func(e *CachedRRset) bool { return e.Expiration.Before(Now()) }) {
+			return rrcache.Get(qname, qtype)
+		}
 		if rrcache.Debug {
 			rrcache.Logger.Printf("RRsetCache: Removed expired key %s (%s)", lookupKey, dns.TypeToString[qtype])
 		}
 		// If an NS RRset expired, also remove its server mappings for that
-		// zone, unless the operator configured them (keepsServerMap)
+		// zone, unless the operator configured them (keepsServerMap) or the
+		// RRset has been renewed since
 		if qtype == dns.TypeNS {
 			rrcache.serverMapMu.Lock()
-			if !rrcache.keepsServerMap(qname) {
+			if !rrcache.keepsServerMap(qname) && !rrcache.RRsets.Has(lookupKey) {
 				rrcache.removeServerMapLocked(qname)
 				if rrcache.Debug {
 					rrcache.Logger.Printf("RRsetCache: Removed ServerMap entry for zone %s due to NS expiry", qname)
@@ -170,6 +174,7 @@ func (rrcache *RRsetCacheT) Get(qname string, qtype uint16) *CachedRRset {
 		}
 		return nil
 	}
+	crrset.slot.use()
 	return &crrset
 }
 
@@ -182,10 +187,9 @@ func (rrcache *RRsetCacheT) Peek(qname string, qtype uint16) *CachedRRset {
 	if !ok {
 		return nil
 	}
+	crrset.slot.use()
 	return &crrset
 }
-
-const rrsetCacheMaxEntries = 50000
 
 func (rrcache *RRsetCacheT) Set(qname string, qtype uint16, crrset *CachedRRset) {
 	rrcache.set(qname, qtype, crrset, nil)
@@ -250,11 +254,6 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 		return false
 	}
 
-	// Evict oldest entry if cache exceeds max size (and this is a new key)
-	if !rrcache.RRsets.Has(lookupKey) && rrcache.RRsets.Count() >= rrsetCacheMaxEntries {
-		rrcache.evictOldestRRset()
-	}
-
 	rrcache.setLifetime(qname, qtype, crrset)
 
 	// keep (SetUnless) decides first: an entry it says must stay is left as it
@@ -271,6 +270,11 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 			return cached
 		}
 		stored = true
+		// The slot is the key's, not that of the entry crrset may be a copy of.
+		if entry.slot = cached.slot; entry.slot.cacheSlot == nil {
+			entry.slot = slotRef{cacheSlot: &cacheSlot{key: lookupKey}}
+		}
+		entry.slot.version++
 		if exist && entry.RRset != nil && cached.RRset == entry.RRset && cached.Expiration.Before(entry.Expiration) {
 			entry.Ttl, entry.Expiration = cached.Ttl, cached.Expiration
 		}
@@ -278,6 +282,7 @@ func (rrcache *RRsetCacheT) set(qname string, qtype uint16, crrset *CachedRRset,
 	})
 	if stored {
 		crrset.Ttl, crrset.Expiration = result.Ttl, result.Expiration
+		rrcache.account(&result)
 		if qtype == dns.TypeNS {
 			rrcache.matchServerMap(qname)
 		}
@@ -310,18 +315,24 @@ func (rrcache *RRsetCacheT) markJudged(qname string, qtype uint16, judged *Cache
 		mark(e)
 		return rrcache.SetUnless(qname, qtype, e, func(CachedRRset) bool { return true })
 	}
-	return rrcache.RRsets.UpdateIf(rrsetKey(qname, qtype), func(stored CachedRRset) (CachedRRset, bool) {
+	var e CachedRRset
+	marked := rrcache.RRsets.UpdateIf(rrsetKey(qname, qtype), func(stored CachedRRset) (CachedRRset, bool) {
 		if !stillJudged(&stored, judged) {
 			return stored, false
 		}
-		e := stored
+		e = stored
 		mark(&e)
 		rrcache.setLifetime(qname, qtype, &e)
 		if stored.Expiration.Before(e.Expiration) {
 			e.Ttl, e.Expiration = stored.Ttl, stored.Expiration
 		}
+		e.slot.version++
 		return e, true
 	})
+	if marked {
+		rrcache.account(&e)
+	}
+	return marked
 }
 
 // stillJudged reports whether stored, the entry cached now, is still judged,
@@ -366,29 +377,6 @@ func sameRRsets(a, b []*core.RRset) bool {
 	return true
 }
 
-// evictOldestRRset removes the entry with the earliest expiration time from the RRsets cache.
-func (rrcache *RRsetCacheT) evictOldestRRset() {
-	var oldestKey string
-	var oldestTime time.Time
-	first := true
-	for item := range rrcache.RRsets.IterBuffered() {
-		if first || item.Val.Expiration.Before(oldestTime) {
-			oldestKey = item.Key
-			oldestTime = item.Val.Expiration
-			first = false
-		}
-	}
-	if !first {
-		rrcache.RRsets.Remove(oldestKey)
-		if rrcache.Debug {
-			rrcache.Logger.Printf("RRsetCache: evicted oldest entry %s (expired %v) to stay within %d limit", oldestKey, oldestTime, rrsetCacheMaxEntries)
-		}
-		if zone, ok := strings.CutSuffix(oldestKey, fmt.Sprintf("::%d", dns.TypeNS)); ok {
-			rrcache.forgetServerMapWithoutNS(zone)
-		}
-	}
-}
-
 // forgetServerMapWithoutNS drops zone's server map once the zone's NS RRset
 // has been evicted, as Get drops it once the RRset is found expired. Left
 // behind, the map outlived the RRset for good: nothing looks the zone's NS
@@ -422,16 +410,18 @@ func (rrcache *RRsetCacheT) nsExpired(zone string) bool {
 	if core.CanonicalizeName(zone) == "." || rrcache.IsStubZone(zone) {
 		return false
 	}
-	ns := rrcache.Peek(zone, dns.TypeNS)
-	return ns != nil && ns.Expiration.Before(Now())
+	// Not Peek: the sweep of the auth servers asks of every zone, which is no
+	// use of it. usedZone marks the use.
+	ns, ok := rrcache.RRsets.Get(rrsetKey(zone, dns.TypeNS))
+	return ok && ns.Expiration.Before(Now())
 }
 
 // nsNames returns the names, as ServerKey spells them, of the servers in
 // zone's cached NS RRset. It returns nil when there is none to go by: nothing
 // cached, a denial, or an RRset held Bogus, which must not decide who is asked.
 func (rrcache *RRsetCacheT) nsNames(zone string) map[string]bool {
-	crrset := rrcache.Peek(zone, dns.TypeNS)
-	if crrset == nil || crrset.RRset == nil || crrset.State == ValidationStateBogus {
+	crrset, ok := rrcache.RRsets.Get(rrsetKey(zone, dns.TypeNS)) // no use of it, as in nsExpired
+	if !ok || crrset.RRset == nil || crrset.State == ValidationStateBogus {
 		return nil
 	}
 	names := map[string]bool{}
@@ -549,7 +539,7 @@ func (rrcache *RRsetCacheT) FlushDomain(domain string, keepStructural bool) (int
 	}
 
 	for _, key := range keysToRemove {
-		rrcache.RRsets.Remove(key)
+		rrcache.remove(key)
 	}
 	removed := len(keysToRemove)
 
@@ -623,7 +613,7 @@ func (rrcache *RRsetCacheT) FlushAll() int {
 		keysToRemove = append(keysToRemove, item.Key)
 	}
 	for _, key := range keysToRemove {
-		rrcache.RRsets.Remove(key)
+		rrcache.remove(key)
 	}
 
 	// Clear non-root ServerMap entries
@@ -1398,6 +1388,7 @@ func (rrcache *RRsetCacheT) ServerMapCopy(zone string) (map[string]*AuthServer, 
 	if !ok || rrcache.nsExpired(zone) {
 		return nil, false
 	}
+	rrcache.usedZone(zone)
 	cp := make(map[string]*AuthServer, len(stored))
 	for k, v := range stored {
 		cp[k] = v
@@ -1405,12 +1396,19 @@ func (rrcache *RRsetCacheT) ServerMapCopy(zone string) (map[string]*AuthServer, 
 	return cp, true
 }
 
+// usedZone marks the zone's NS RRset as used. The zone's queries go by its
+// server map, which goes when that RRset is evicted, and need not read it.
+func (rrcache *RRsetCacheT) usedZone(zone string) {
+	if ns, ok := rrcache.RRsets.Get(rrsetKey(zone, dns.TypeNS)); ok {
+		ns.slot.use()
+	}
+}
+
 // FindClosestKnownZone returns the closest zone at or above qname that the
 // cache has a server map for, with a copy of that map. A zone whose NS RRset
 // has expired is passed over, for the zone above it to refer to it again
 // (nsExpired).
 func (rrcache *RRsetCacheT) FindClosestKnownZone(qname string) (string, map[string]*AuthServer, error) {
-	// Iterate through known zone names and return the longest match.
 	var bestmatch string
 	// var servers []string
 	var servers map[string]*AuthServer
@@ -1418,15 +1416,20 @@ func (rrcache *RRsetCacheT) FindClosestKnownZone(qname string) (string, map[stri
 		rrcache.Logger.Printf("FindClosestKnownZone: checking qname %q against %d zones with data in cache", qname, rrcache.ServerMap.Count())
 	}
 
-	for item := range rrcache.ServerMap.IterBuffered() {
-		z := item.Key
-		ss := item.Val
-		// A DNS bailiwick test, not a byte suffix: the old form both missed
-		// mis-cased names and matched across a label boundary, so a cached
-		// "ample." could be picked as the closest known zone for "example.".
-		if dns.IsSubDomain(z, qname) && len(z) > len(bestmatch) && !rrcache.nsExpired(z) {
-			bestmatch = z
-			servers = ss
+	// From qname up to the root, a label at a time. Not a walk through the
+	// zones known: this runs for every query sent, and there may be 100,000.
+	for z := dns.Fqdn(qname); ; {
+		if ss, ok := rrcache.ServerMap.Get(z); ok && !rrcache.nsExpired(z) {
+			bestmatch, servers = core.CanonicalizeName(z), ss
+			rrcache.usedZone(z)
+			break
+		}
+		if z == "." {
+			break
+		}
+		next, end := dns.NextLabel(z, 0)
+		if z = z[next:]; end {
+			z = "."
 		}
 	}
 
@@ -1620,6 +1623,7 @@ func (rrcache *RRsetCacheT) SetVerdict(judged *CachedRRset, state ValidationStat
 	if judged == nil {
 		return false
 	}
+	var shortened *CachedRRset
 	stored := rrcache.RRsets.UpdateIf(rrsetKey(judged.Name, judged.RRtype), func(stored CachedRRset) (CachedRRset, bool) {
 		if !stillJudged(&stored, judged) {
 			return stored, false
@@ -1631,11 +1635,16 @@ func (rrcache *RRsetCacheT) SetVerdict(judged *CachedRRset, state ValidationStat
 			ttl, exp := entryLifetime(&stored, judged.RRtype, storedAt, GetTTLLimits(), ttlBounded(stored.Context))
 			if exp.Before(stored.Expiration) {
 				stored.Ttl, stored.Expiration = ttl, exp
+				stored.slot.version++
+				shortened = &stored
 			}
 		}
 		judged.Ttl, judged.Expiration = stored.Ttl, stored.Expiration
 		return stored, true
 	})
+	if shortened != nil {
+		rrcache.account(shortened)
+	}
 	return stored
 }
 

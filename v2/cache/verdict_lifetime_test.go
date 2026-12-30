@@ -44,6 +44,7 @@ func TestAVerdictReachedLaterShortensAnEntryNeverExtendsIt(t *testing.T) {
 	if !judged.Expiration.Equal(c.Expiration) || judged.Ttl != c.Ttl {
 		t.Errorf("the caller's copy expires at %v (%d s), the entry at %v (%d s)", judged.Expiration, judged.Ttl, c.Expiration, c.Ttl)
 	}
+	checkQueue(t, rrcache) // the eviction queue knows of it
 
 	// Indeterminate again: the life the signatures left it is not given back.
 	capped := c.Expiration

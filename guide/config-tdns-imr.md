@@ -427,6 +427,7 @@ imrengine:
          strict-wait:         2s  # how long a query waits for new servers' signals (strict, or no usable transport)
       query-budget:              8s     # total wall-clock budget for one query
       upgrade-indirect-cache-hits: true # left unset in code; treated as true
+      cache-size:                256    # MB the cached RRsets may take before the unused ones are evicted
       cache-max-ttl:             86400  # seconds; ceiling on cached lifetimes
       cache-min-ttl:             0      # seconds; floor on cached lifetimes (0 = none)
       zone-state-recheck:        30s    # how long an insecure or indeterminate zone verdict stands
@@ -459,6 +460,14 @@ The `address-family` group is what demotes a broken IPv6 (or IPv4) path: once
 `failure-threshold` distinct failures are seen inside `window-duration`, that
 family is treated as suspect for `suspect-duration` and re-probed every
 `probe-interval`.
+
+`cache-size` is how much memory, in MB, the cached RRsets may take. It is an
+estimate of what the entries take, about 0.5 kB for an unsigned address and
+0.8 kB for a signed one, so 256 MB holds some 300,000 to 500,000. The process
+takes more, since Go's garbage collector lets the memory grow before it
+collects: allow for three times the size on a resolver under full load. When the cache is full, an entry that has not
+been asked for lately goes, whatever its TTL. Expired entries are removed as
+new ones are stored. It is read at startup.
 
 `cache-max-ttl` and `cache-min-ttl` are Unbound's knobs of the same names, with
 the same units (seconds, not durations) and defaults. They bound how long

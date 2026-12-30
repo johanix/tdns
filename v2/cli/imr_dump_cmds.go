@@ -431,6 +431,10 @@ var dumpTuningCmd = &cobra.Command{
 		}
 		fmt.Printf("Upgrade indirect cache hits: %s\n", upgradeStr)
 		fmt.Println()
+		if Conf.Internal.RRsetCache != nil {
+			entries, size, limit := Conf.Internal.RRsetCache.CacheUse()
+			fmt.Printf("Cache size (MB)    : %d, of which %d used by %d entries\n\n", limit>>20, size>>20, entries)
+		}
 		fmt.Println("Cache TTL bounds (seconds):")
 		fmt.Printf("  cache-max-ttl : %d\n", t.CacheMaxTTL)
 		fmt.Printf("  cache-min-ttl : %d\n", t.CacheMinTTL)
