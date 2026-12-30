@@ -587,7 +587,16 @@ func (imr *Imr) Start(ctx context.Context) {
 		// themselves are in the cache already (loadConfiguredTrustAnchors, in
 		// New): a query that arrives first has its DNSKEY RRset fetched and
 		// validated against them on demand.
-		go imr.activateTrustAnchorsRetrying(ctx, imr.bootConf)
+		//
+		// Not under a test harness that says so (testing.anchor-prefetch:
+		// false): the harness's servers are not listening yet, and the fetch
+		// would back the only one off. The on-demand path above still runs.
+		if imr.bootConf.Testing.SkipAnchorPrefetch() {
+			imr.lgImr().Warn("imrengine.testing.anchor-prefetch is false: the anchored zones' keys are not fetched at start-up;" +
+				" a test-harness switch, not for production")
+		} else {
+			go imr.activateTrustAnchorsRetrying(ctx, imr.bootConf)
+		}
 
 		// Keep an iterated root NS alive: priming fetches it once, and without
 		// this it expires on its TTL and cannot be re-fetched, because fetching

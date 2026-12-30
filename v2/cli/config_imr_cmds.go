@@ -309,6 +309,12 @@ func checkImrEngine(cfg *tdns.Config, rep *ccReport) {
 				" This is a test-harness switch, not for production",
 			"remove imrengine.testing from a production config")
 	}
+	if t.SkipAnchorPrefetch() {
+		rep.warn(g, "testing",
+			"imrengine.testing.anchor-prefetch is false: the anchored zones' NS and DNSKEY RRsets are not fetched at start-up."+
+				" This is a test-harness switch, not for production",
+			"remove imrengine.testing from a production config")
+	}
 }
 
 // checkImrTrustAnchors says which trust anchor the resolver will use. With

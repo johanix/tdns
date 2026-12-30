@@ -90,6 +90,15 @@ Deckard fakes it with libfaketime, which a Go binary ignores, so tdns-imr reads
 Deckard's timestamp file itself (`imrengine.testing.faketime`, in the
 template). Without it, their signatures from 2007–2021 have expired.
 
+The template also sets `imrengine.testing.anchor-prefetch: false`. The
+start-up fetch of an anchored zone's keys would otherwise run before Deckard
+starts the scenario's servers, and the unanswered query would back the only
+server off. The keys are fetched when the first query needs them.
+
+A scenario that sets `do-not-query-localhost: off` gets
+`allow-loopback-nameservers`. The others, `iter_donotq127` among them, keep
+the default refusal of a nameserver on the resolver's own host.
+
 ## Results
 
 See `RESULTS.md` for the recorded runs.

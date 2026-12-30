@@ -99,6 +99,13 @@ type TestingConf struct {
 	// The test clock implies it: the refresh waits in real time for an
 	// expiry stamped in data time.
 	RootRefresh *bool `yaml:"root-refresh" mapstructure:"root-refresh"`
+
+	// AnchorPrefetch false skips the start-up fetch of each anchored zone's
+	// NS and DNSKEY RRsets. A harness such as Deckard starts its scripted
+	// servers only once the resolver accepts connections, so that fetch
+	// would go unanswered and back the only server off. The first query
+	// that needs the keys fetches them.
+	AnchorPrefetch *bool `yaml:"anchor-prefetch" mapstructure:"anchor-prefetch"`
 }
 
 // SkipPriming reports whether testing.priming is set to false.
@@ -120,6 +127,11 @@ func (t TestingConf) FaketimePath() string {
 // false, or the test clock is on.
 func (t TestingConf) SkipRootRefresh() bool {
 	return t.FaketimeOn() || (t.RootRefresh != nil && !*t.RootRefresh)
+}
+
+// SkipAnchorPrefetch reports whether testing.anchor-prefetch is set to false.
+func (t TestingConf) SkipAnchorPrefetch() bool {
+	return t.AnchorPrefetch != nil && !*t.AnchorPrefetch
 }
 
 // Validate refuses a root refresh asked for beside the test clock, which
@@ -578,5 +590,6 @@ func (t TuningConf) ValidateAuthFailDetails() error {
 func imrTestingEqual(a, b TestingConf) bool {
 	sameBool := func(x, y *bool) bool { return (x == nil) == (y == nil) && (x == nil || *x == *y) }
 	return sameBool(a.Priming, b.Priming) && sameBool(a.RootRefresh, b.RootRefresh) &&
+		sameBool(a.AnchorPrefetch, b.AnchorPrefetch) &&
 		a.Faketime == b.Faketime && a.FaketimeFile == b.FaketimeFile
 }

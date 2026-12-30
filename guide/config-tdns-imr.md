@@ -575,6 +575,7 @@ imrengine:
       faketime:      true           # the clock in $FAKETIME_TIMESTAMP_FILE
       # faketime-file: /tmp/.time   # or name the file
       root-refresh:  false
+      anchor-prefetch: false
 ```
 
 A change to any of them takes a restart.
@@ -615,6 +616,13 @@ A change to any of them takes a restart.
 **`root-refresh: false`**
 - **What it does.** It stops the refresh of the root NS before it expires.
   The test clock implies it.
+
+**`anchor-prefetch: false`**
+- **What it does.** It skips the start-up fetch of each anchored zone's NS
+  and DNSKEY RRsets. The first query that needs those keys fetches them.
+- **Why a harness uses it.** Deckard starts the resolver, waits until it
+  accepts connections, and only then starts the scenario's servers. A fetch
+  at start-up would go unanswered and back the only server off.
 
 ## large-algorithms
 

@@ -119,6 +119,34 @@ func TestConfigCheckImrTestingPriming(t *testing.T) {
 	}
 }
 
+// `config check` warns when anchor prefetch is turned off.
+func TestConfigCheckImrTestingAnchorPrefetch(t *testing.T) {
+	on, off := true, false
+	for _, tc := range []struct {
+		name     string
+		prefetch *bool
+		warn     bool
+	}{{"unset", nil, false}, {"true", &on, false}, {"false", &off, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &tdns.Config{}
+			cfg.Listeners.Addresses = []string{"127.0.0.1:53"}
+			cfg.Listeners.Transports = []string{"do53"}
+			cfg.Imr.Testing.AnchorPrefetch = tc.prefetch
+			rep := newCCReport()
+			checkImrEngine(cfg, rep)
+			warned := false
+			for _, r := range rep.byGroup["IMR engine"] {
+				if r.check == "testing" && r.level == ccWARN {
+					warned = true
+				}
+			}
+			if warned != tc.warn {
+				t.Errorf("anchor-prefetch=%v: warned=%v, want %v", tc.prefetch, warned, tc.warn)
+			}
+		})
+	}
+}
+
 // An online config check reports debug-do53-queries-refused when the file and
 // the running server differ: the option takes effect only at a restart.
 func TestConfigCheckDo53QueriesRefusedDrift(t *testing.T) {
