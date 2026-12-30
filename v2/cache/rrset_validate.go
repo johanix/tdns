@@ -403,6 +403,15 @@ func (rrcache *RRsetCacheT) validateRRsetReusing(ctx context.Context, rrset *cor
 		return ValidationStateNone, bogusReason{}, fmt.Errorf("rrset is nil; nothing to validate")
 	}
 
+	// A positive answer to an RRSIG query is the signatures themselves.
+	// Nothing covers an RRSIG RRset, so judging it as unsigned data under a
+	// secure zone made the answer Bogus and the client got SERVFAIL. It is
+	// served unvalidated, without AD. A denial of an RRSIG query is still
+	// validated.
+	if rrset.RRtype == dns.TypeRRSIG {
+		return ValidationStateInsecure, bogusReason{}, nil
+	}
+
 	// An RRset synthesized from a wildcard is judged with the proof kept on
 	// its cache entry (wildcard_answer.go).
 	// Served afresh, it has no proof but the one it came with: none.

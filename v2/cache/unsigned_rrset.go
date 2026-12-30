@@ -65,6 +65,22 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 	default:
 		return state, bogusReason{}
 	}
+	// A DS anchor marks its zone Secure before the zone's DNSKEY RRset is
+	// in. Unsigned data under it used to be judged by a DS question the
+	// parent side answers. Prime the anchor first: a zone whose keys cannot
+	// be fetched is held Bogus, and no DS is asked.
+	rrcache.primeDSAnchor(ctx, name)
+	zoneName, zone, zstate = rrcache.closestKnownZone(name)
+	if zone == nil {
+		return ValidationStateIndeterminate, bogusReason{}
+	}
+	switch zstate {
+	case ValidationStateSecure:
+	case ValidationStateBogus:
+		return zstate, bogusf(dns.ExtendedErrorCodeDNSBogus, "%s is in %s, which is bogus", what, zoneName)
+	default:
+		return zstate, bogusReason{}
+	}
 	state := rrcache.belowSecureZone(ctx, zoneName, name, what)
 	if state != ValidationStateBogus {
 		return state, bogusReason{}
@@ -129,6 +145,18 @@ func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname
 	// decides. Read again, a Bogus state that lapsed in between read as none,
 	// and the denial was Insecure without the zone above asked.
 	zoneName, z, zstate := rrcache.closestKnownZone(name)
+	if z == nil {
+		return ValidationStateInsecure, bogusReason{}
+	}
+	switch zstate {
+	case ValidationStateSecure:
+	case ValidationStateBogus:
+		return ValidationStateBogus, bogusf(dns.ExtendedErrorCodeDNSBogus, "%s is in %s, which is bogus", what, zoneName)
+	default:
+		return ValidationStateInsecure, bogusReason{}
+	}
+	rrcache.primeDSAnchor(ctx, name)
+	zoneName, z, zstate = rrcache.closestKnownZone(name)
 	if z == nil {
 		return ValidationStateInsecure, bogusReason{}
 	}
