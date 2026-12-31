@@ -121,6 +121,8 @@ S4 prediction.
   - `TRUST_ANCHORS` (DS or DNSKEY RR text);
   - `NEGATIVE_TRUST_ANCHORS`;
   - `QMIN`, `DO_IP4`, `DO_IP6`, `HARDEN_GLUE`, `FORWARD_ADDR`, `FEATURES`;
+    `FEATURES.min_ttl` and `FEATURES.max_ttl` become `cache-min-ttl` and
+    `cache-max-ttl`. The resolver already applies those bounds.
   - from `deckard.py`: `SELF_ADDR` and `WORKING_DIR`.
 
 What the resolver set asks for:

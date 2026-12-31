@@ -85,6 +85,10 @@ opens its listeners only once priming succeeds, so without the priming switch
 (S4 in the design) it never becomes ready, and every scenario fails at
 start-up.
 
+A scenario that sets Knot's `min_ttl` or `max_ttl` gets the same bounds as
+`cache-min-ttl` and `cache-max-ttl`. The resolver already applies those knobs;
+the template copies the scenario values into them.
+
 The DNSSEC scenarios and those with TIME_PASSES need the scenario's time.
 Deckard fakes it with libfaketime, which a Go binary ignores, so tdns-imr reads
 Deckard's timestamp file itself (`imrengine.testing.faketime`, in the

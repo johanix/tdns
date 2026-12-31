@@ -19,6 +19,14 @@ imrengine:
    # iterations: 150 instead of the default 10, so their proofs are judged.
    tuning:
       nsec3-max-iterations: 150
+{% if FEATURES.min_ttl is defined %}
+      # Knot's min_ttl. tdns-imr's cache-min-ttl is the same floor, in seconds.
+      cache-min-ttl: {{ FEATURES.min_ttl }}
+{% endif %}
+{% if FEATURES.max_ttl is defined %}
+      # Knot's max_ttl. tdns-imr's cache-max-ttl is the same ceiling, in seconds.
+      cache-max-ttl: {{ FEATURES.max_ttl }}
+{% endif %}
    # The scenario's do-ip4 and do-ip6.
    outbound-address-families: [ {% if DO_IP4 == "true" %}ipv4{% endif %}{% if DO_IP4 == "true" and DO_IP6 == "true" %}, {% endif %}{% if DO_IP6 == "true" %}ipv6{% endif %} ]
    # Designed in docs/2026-09-28-imr-deckard-test-clock-and-switches.md.
