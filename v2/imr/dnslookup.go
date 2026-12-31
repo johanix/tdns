@@ -3538,6 +3538,20 @@ func (imr *Imr) handleAnswer(ctx context.Context, qname string, qtype uint16, r 
 	if imr.Debug {
 		imr.Cache.Logger.Printf("*** handleAnswer: qname=%s, qtype=%s, rcode=%s, r: %s", qname, dns.TypeToString[qtype], dns.RcodeToString[r.MsgHdr.Rcode], PrintMsgFull(r, imr.LineWidth))
 	}
+	// A DNAME whose substitution does not fit in a domain name is YXDOMAIN,
+	// and the DNAME is the answer (RFC 6672 §2.2). The server may say so
+	// itself, or return the DNAME with NOERROR; either way the name cannot
+	// be followed.
+	if dname, err := imr.answerDNAMETooLong(ctx, qname, r, transport, held); err != nil || dname != nil {
+		if errors.Is(err, errHeldBack) {
+			return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err, false
+		}
+		if err != nil {
+			imr.lgDns().Error("handleAnswer: failed to validate a DNAME", "qname", qname, "err", err)
+			return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err, false
+		}
+		return dname, dns.RcodeYXDomain, cache.ContextAnswer, transport, nil, true
+	}
 	// qname is a CNAME: cache the link and follow the chain. Decided before
 	// anything is collected, so that the link's RRSIG -- which follows it in
 	// the section -- and a DNAME that synthesized it are both still there

@@ -1441,6 +1441,29 @@ func (imr *Imr) ProcessAuthDNSResponse(ctx context.Context, qname string, qtype 
 	//
 	// The answer to a question for a CNAME made from a DNAME is built the same
 	// way, with the DNAME (#1387).
+	// A DNAME whose substitution does not fit is YXDOMAIN, and the DNAME
+	// is the answer (RFC 6672 §2.2). Its owner is not qname, which is not
+	// a broken chain.
+	if rcode == dns.RcodeYXDomain && rrset != nil && rrset.RRtype == dns.TypeDNAME {
+		m.SetRcode(r, dns.RcodeYXDomain)
+		entry := imr.freshEntry(rrset.Name, dns.TypeDNAME)
+		if entry != nil && imr.Cache.HoldsRRset(entry, rrset) {
+			m.Answer = entry.ServeAnswer(cache.Now(), msgoptions.DO)
+		} else {
+			m.Answer = rrset.RRs
+			if msgoptions.DO {
+				m.Answer = append(m.Answer, rrset.RRSIGs...)
+			}
+			entry = nil
+		}
+		v, _ := imr.judgeAnswer(ctx, qname, qtype, rrset, entry, entry, msgoptions, true)
+		if v.disp == answerServfail {
+			writeServfail(w, r, m, v.edeCode, v.edeText)
+			return
+		}
+		imr.writeAnswer(w, r, m, entry, v, msgoptions, privacyStatusFor(transport))
+		return
+	}
 	link := imr.freshEntry(qname, qtype)
 	if (link != nil && link.SynthesizedFrom != "") ||
 		(followsCNAME(ctx, qtype) && (rrset == nil || len(rrset.RRs) == 0 || !core.EqualNames(rrset.Name, qname))) {
