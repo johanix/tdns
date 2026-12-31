@@ -3759,7 +3759,7 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 		if vstate == cache.ValidationStateNone {
 			vstate = cache.ValidationStateIndeterminate
 		}
-		imr.Cache.Set(zonename, dns.TypeNS, &cache.CachedRRset{
+		imr.Cache.SetReferralNS(zonename, &cache.CachedRRset{
 			Name:       zonename,
 			RRtype:     dns.TypeNS,
 			Rcode:      uint8(r.MsgHdr.Rcode),

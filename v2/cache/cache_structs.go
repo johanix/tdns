@@ -157,6 +157,7 @@ type RRsetCacheT struct {
 	nsRevalidateMu       sync.Mutex
 	nsRevalidateInFlight map[string]struct{}
 	serverMapMu          sync.Mutex // serializes the ServerMap writers; see ServerMap and stubZones
+	referralMu           sync.Mutex // serializes a referral's NS store with the glue that follows
 	statsMu              sync.Mutex // serializes AuthServerStats, so two resets cannot interleave, and folding an evicted instance in with them
 	statsSince           time.Time  // start of the auth-server counting period: creation or the last reset
 	primedMu             sync.Mutex // guards Primed: a resolver re-primes while its status is read

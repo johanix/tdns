@@ -261,6 +261,17 @@ func canonicalAddr(addr string) string {
 	return addr
 }
 
+// hasConfiguredAddrs reports whether the operator configured addresses for
+// this server. Those addresses stay when a learned delegation expires.
+func (as *AuthServer) hasConfiguredAddrs() bool {
+	if as == nil {
+		return false
+	}
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	return len(as.configuredAddrs) > 0
+}
+
 // SetConfiguredAddrs records addrs as the addresses the operator configured
 // for this server. Thread-safe.
 func (as *AuthServer) SetConfiguredAddrs(addrs []string) {

@@ -8,6 +8,7 @@ import (
 	"log"
 	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -164,6 +165,7 @@ func (rrcache *RRsetCacheT) Get(qname string, qtype uint16) *CachedRRset {
 		if qtype == dns.TypeNS {
 			rrcache.serverMapMu.Lock()
 			if !rrcache.keepsServerMap(qname) && !rrcache.RRsets.Has(lookupKey) {
+				rrcache.forgetDelegationAddrsLocked(qname)
 				rrcache.removeServerMapLocked(qname)
 				if rrcache.Debug {
 					rrcache.Logger.Printf("RRsetCache: Removed ServerMap entry for zone %s due to NS expiry", qname)
@@ -396,6 +398,7 @@ func (rrcache *RRsetCacheT) forgetServerMapWithoutNS(zone string) {
 	if rrcache.keepsServerMap(zone) || rrcache.RRsets.Has(rrsetKey(zone, dns.TypeNS)) {
 		return
 	}
+	rrcache.forgetDelegationAddrsLocked(zone)
 	rrcache.removeServerMapLocked(zone)
 	if rrcache.Debug {
 		rrcache.Logger.Printf("RRsetCache: removed ServerMap entry for zone %s with its evicted NS RRset", zone)
@@ -414,6 +417,105 @@ func (rrcache *RRsetCacheT) nsExpired(zone string) bool {
 	// use of it. usedZone marks the use.
 	ns, ok := rrcache.RRsets.Get(rrsetKey(zone, dns.TypeNS))
 	return ok && ns.Expiration.Before(Now())
+}
+
+// ForgetDelegationAddrs drops the addresses of zone's nameservers that no
+// other live delegation lists. Those addresses were learned with the expired
+// delegation. Left in place, the shared nameserver keeps them, a new referral
+// adds its glue beside them, and the old address is still asked. A nameserver
+// another live zone lists keeps its addresses, and so does one whose addresses
+// the operator configured.
+func (rrcache *RRsetCacheT) ForgetDelegationAddrs(zone string) {
+	rrcache.serverMapMu.Lock()
+	defer rrcache.serverMapMu.Unlock()
+	rrcache.forgetDelegationAddrsLocked(zone)
+}
+
+// SetReferralNS stores a referral NS RRset. The expiry check, the address
+// clear and the store are one step against another referral for the zone.
+func (rrcache *RRsetCacheT) SetReferralNS(qname string, crrset *CachedRRset) {
+	rrcache.referralMu.Lock()
+	defer rrcache.referralMu.Unlock()
+	rrcache.serverMapMu.Lock()
+	if _, ok := rrcache.ServerMap.Get(qname); ok && rrcache.nsExpired(qname) {
+		rrcache.forgetDelegationAddrsLocked(qname)
+	}
+	rrcache.serverMapMu.Unlock()
+	rrcache.Set(qname, dns.TypeNS, crrset)
+}
+
+// forgetDelegationAddrsLocked is ForgetDelegationAddrs for a caller holding
+// serverMapMu.
+func (rrcache *RRsetCacheT) forgetDelegationAddrsLocked(zone string) {
+	rrcache.dropDelegationAddrsLocked(zone, nil, nil)
+}
+
+// dropDelegationAddrsLocked clears addresses of zone's expired delegation.
+// live and snap are set by a sweep. The caller holds serverMapMu.
+func (rrcache *RRsetCacheT) dropDelegationAddrsLocked(zone string, live map[string]struct{}, snap map[string][]string) {
+	servers, ok := rrcache.ServerMap.Get(zone)
+	if !ok || rrcache.keepsServerMap(zone) || core.CanonicalizeName(zone) == "." {
+		return
+	}
+	for name, srv := range servers {
+		if srv == nil || srv.hasConfiguredAddrs() {
+			continue
+		}
+		if live != nil {
+			if _, listed := live[ServerKey(name)]; listed {
+				continue
+			}
+		} else if rrcache.nameserverListedElsewhereLocked(zone, name) {
+			continue
+		}
+		cur := srv.GetAddrs()
+		if snap != nil && !slices.Equal(cur, snap[name]) {
+			old := map[string]struct{}{}
+			for _, a := range snap[name] {
+				old[a] = struct{}{}
+			}
+			keep := cur[:0]
+			for _, a := range cur {
+				if _, had := old[a]; !had {
+					keep = append(keep, a)
+				}
+			}
+			srv.SetAddrs(keep)
+			continue
+		}
+		srv.SetAddrs(nil)
+	}
+}
+
+// liveNameserversLocked is the nameservers of zones whose delegation has not
+// expired. The caller holds serverMapMu.
+func (rrcache *RRsetCacheT) liveNameserversLocked() map[string]struct{} {
+	live := map[string]struct{}{}
+	for item := range rrcache.ServerMap.IterBuffered() {
+		if rrcache.nsExpired(item.Key) {
+			continue
+		}
+		for name := range item.Val {
+			live[name] = struct{}{}
+		}
+	}
+	return live
+}
+
+// nameserverListedElsewhereLocked reports whether a zone other than except,
+// whose own delegation has not expired, lists ns. The caller holds serverMapMu.
+func (rrcache *RRsetCacheT) nameserverListedElsewhereLocked(except, ns string) bool {
+	want := ServerKey(ns)
+	except = core.CanonicalizeName(except)
+	for item := range rrcache.ServerMap.IterBuffered() {
+		if item.Key == except || rrcache.nsExpired(item.Key) {
+			continue
+		}
+		if _, ok := item.Val[want]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // nsNames returns the names, as ServerKey spells them, of the servers in
@@ -824,6 +926,8 @@ func (rrcache *RRsetCacheT) RemoveStub(zone string) {
 func (rrcache *RRsetCacheT) AddServers(zone string, sm map[string]*AuthServer) error {
 	// Deferred first, so it runs after the unlock: it takes serverMapMu.
 	defer rrcache.boundAuthServers()
+	rrcache.referralMu.Lock()
+	defer rrcache.referralMu.Unlock()
 	rrcache.serverMapMu.Lock()
 	defer rrcache.serverMapMu.Unlock()
 	if rrcache.keepsServerMap(zone) {
