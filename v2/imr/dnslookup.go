@@ -3720,6 +3720,27 @@ func (imr *Imr) handleReferral(ctx context.Context, qname string, qtype uint16, 
 	}
 	nsRRset, zonename, nsMap := extractReferral(r, qname, qtype)
 
+	// A DS in the referral whose own signature fails is this server's, not
+	// the zone's: another server of the parent may send one that validates.
+	// Nothing of this referral is kept, and the walk asks the next server
+	// (errHeldBack). A DS that fails because the parent's keys do is the
+	// same from every server, and is kept. The walk comes back with
+	// acceptBogusReferral once every server has been asked.
+	if zonename != "" && ctx.Value(acceptBogusReferralKey{}) == nil {
+		if dsRRs, dsSigs := collectDSFromAuthority(r.Ns, zonename); len(dsRRs) > 0 && len(dsSigs) > 0 {
+			verdict, err := imr.Cache.ValidateRRsetVerdict(ctx, &core.RRset{
+				Name: zonename, Class: dns.ClassINET, RRtype: dns.TypeDS, RRs: dsRRs, RRSIGs: dsSigs,
+			})
+			if err != nil {
+				imr.lgDns().Error("handleReferral: failed to validate DS RRset", "rrset", err)
+				return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, err
+			}
+			if verdict.State == cache.ValidationStateBogus && !verdict.SignerKeysBogus {
+				return nil, r.MsgHdr.Rcode, cache.ContextFailure, transport, errHeldBack
+			}
+		}
+	}
+
 	// Check for referral loop: have we already been referred to this zone for this qname?
 	if zonename != "" {
 		referralKey := fmt.Sprintf("%s:%s", qname, zonename)
