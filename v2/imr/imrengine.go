@@ -100,6 +100,8 @@ type Imr struct {
 	// anchorKeysFetch replaces the network fetch of an anchor zone's DNSKEY
 	// RRset (fetchAnchorKeys). Tests only: nil in every real resolver.
 	anchorKeysFetch func(ctx context.Context, anchorName string) (*core.RRset, map[string]*cache.AuthServer, string, error)
+	anchorSelectMu  sync.Mutex
+	anchorProbeDone bool
 	// errorRegistry is where the IMR reports the Config/ImrForward* and
 	// Upstream/ImrForward server errors it owns (Options.Errors), set at
 	// init. In the daemon it is the daemon-wide ServerErrorRegistry. New
@@ -1048,6 +1050,7 @@ func (imr *Imr) imrQuery(ctx context.Context, qname string, qtype uint16, qclass
 	if InResolverArpa(qname) {
 		return imr.queryResolverArpa(lookupCtx, qname, qtype, qclass), nil
 	}
+	go imr.selectDeferredRootAnchor(context.WithoutCancel(ctx))
 
 	resp := Response{
 		Validated: false,
@@ -1357,6 +1360,7 @@ func (imr *Imr) Responder(ctx context.Context, w dns.ResponseWriter, r *dns.Msg,
 			return
 		}
 	}
+	go imr.selectDeferredRootAnchor(context.WithoutCancel(ctx))
 
 	crrset := imr.Cache.Get(qname, qtype)
 	kind := imr.classifyHit(crrset, qtype, msgoptions.Privacy)
@@ -2188,6 +2192,34 @@ func (imr *Imr) processTrustAnchorZone(ctx context.Context, anchorName string, d
 func (imr *Imr) initializeImrTrustAnchors(ctx context.Context, ic Config) error {
 	imr.loadConfiguredTrustAnchors(ic)
 	return imr.activateTrustAnchors(ctx, ic)
+}
+
+func (imr *Imr) selectDeferredRootAnchor(ctx context.Context) {
+	if imr == nil || imr.Cache == nil || !imr.bootConf.Testing.SkipAnchorPrefetch() || imr.anchorsErr != nil || imr.Cache.HasTrustAnchors() {
+		return
+	}
+	probe, why := imr.bootConf.RootAnchorProbe()
+	if !probe {
+		return
+	}
+	imr.anchorSelectMu.Lock()
+	if imr.anchorProbeDone || imr.Cache.HasTrustAnchors() {
+		imr.anchorSelectMu.Unlock()
+		return
+	}
+	imr.anchorProbeDone = true
+	imr.anchorSelectMu.Unlock()
+	ta := newTrustAnchors()
+	ta.add(imr.rootAnchorByProbe(ctx, why), nil)
+	if ctx.Err() != nil && ta.empty() {
+		imr.anchorSelectMu.Lock()
+		imr.anchorProbeDone = false
+		imr.anchorSelectMu.Unlock()
+		return
+	}
+	if !ta.empty() {
+		imr.installTrustAnchors(ta)
+	}
 }
 
 // activateTrustAnchors fetches and validates the DNSKEY RRset of each zone
