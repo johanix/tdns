@@ -18,8 +18,14 @@ import (
 // walkResult gives a server walk's result.
 type walkResult func() (*core.RRset, int, cache.CacheContext, core.Transport, error)
 
-// errHeldBack is validateAnswer's error for an answer it holds back.
+// errHeldBack is validateAnswer's error for an answer it holds back, and
+// handleReferral's for a referral whose DS is Bogus.
 var errHeldBack = errors.New("a bogus answer, held back until the zone's other servers have been asked")
+
+// acceptBogusReferralKey is set on the context when the walk asks
+// handleReferral to keep a referral whose DS is Bogus: every server of the
+// parent has been asked, and none sent a DS that validates.
+type acceptBogusReferralKey struct{}
 
 // validateAnswer is cache.ValidateAnswer for an answer a server sent. held is
 // nil when there is no other server to ask. Otherwise a Bogus answer is not the
@@ -387,6 +393,19 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 	return &rrset, rcode, cache.ContextNoErrNoAns, core.TransportDo53, walkErr(zoneName, lastNS, lastAddr, lastTransport, attempts, lastErr, base)
 }
 
+// referralReply follows a referral, and holds it back when its DS is Bogus
+// so the parent's other servers are asked (handleReferral). The held
+// referral is followed if none sends a DS that validates.
+func (imr *Imr) referralReply(ctx context.Context, qname string, qtype uint16, r *dns.Msg, force bool, visitedZones map[string]bool, serversZone string, wire core.Transport, privacy edns0.PrivacyLevel) serverReply {
+	rrset, rcode, cacheCtx, transport, err := imr.handleReferral(ctx, qname, qtype, r, force, visitedZones, serversZone, wire, privacy, nil)
+	if errors.Is(err, errHeldBack) {
+		return serverReply{bogus: func() (*core.RRset, int, cache.CacheContext, core.Transport, error) {
+			return imr.handleReferral(context.WithValue(ctx, acceptBogusReferralKey{}, true), qname, qtype, r, force, visitedZones, serversZone, wire, privacy, nil)
+		}}
+	}
+	return replyDone(rrset, rcode, cacheCtx, transport, err)
+}
+
 // dispatchClientQuery is the response handling the iterative walk had inline.
 // A finished answer, a negative, or a referral ends the walk. Anything else
 // tries the next server.
@@ -414,8 +433,7 @@ func (imr *Imr) dispatchClientQuery(ctx context.Context, qname string, qtype uin
 		noAnswer.Answer = nil
 		_, zonename, _ := extractReferral(r, qname, qtype)
 		if classifyResponse(qname, qtype, &noAnswer) == responseKindReferral && referralLeavesZone(zonename, serversZone) {
-			rrset, rcode, cacheCtx, transport, err := imr.handleReferral(ctx, qname, qtype, r, force, visitedZones, serversZone, wire, privacy, nil)
-			return replyDone(rrset, rcode, cacheCtx, transport, err)
+			return imr.referralReply(ctx, qname, qtype, r, force, visitedZones, serversZone, wire, privacy)
 		}
 		return replyNext()
 	}
@@ -466,8 +484,7 @@ func (imr *Imr) dispatchClientQuery(ctx context.Context, qname string, qtype uin
 					"aa", r.Authoritative)
 				return replyNext()
 			}
-			rrset, rcode, cacheCtx, transport, err := imr.handleReferral(ctx, qname, qtype, r, force, visitedZones, serversZone, wire, privacy, nil)
-			return replyDone(rrset, rcode, cacheCtx, transport, err)
+			return imr.referralReply(ctx, qname, qtype, r, force, visitedZones, serversZone, wire, privacy)
 		case responseKindError:
 			imr.lgDns().Debug("IterativeDNSQuery: treating response as error",
 				"qname", qname, "qtype", dns.TypeToString[qtype],
