@@ -173,7 +173,10 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 		"www.tgt." + z: "192.0.2.4",
 		"evil." + z:    "192.0.2.66",
 	}
-	dnames := map[string]string{"sub." + z: "tgt." + z, "lie." + z: "tgt." + z, "old." + z: "tgt." + z}
+	// 252 octets on the wire: the target fits, and "too." in front of it does not.
+	longTarget := strings.Repeat("x", 63) + "." + strings.Repeat("x", 63) + "." + strings.Repeat("x", 63) + "." + strings.Repeat("y", 58) + "."
+	dnames := map[string]string{"sub." + z: "tgt." + z, "lie." + z: "tgt." + z, "old." + z: "tgt." + z,
+		"branch." + z: "leaf." + z, "long." + z: longTarget}
 	// Signed here, not on the server's goroutine.
 	oldDNAME := s.signAt(t, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour), mustRR(t, "old."+z+" 300 IN DNAME tgt."+z))
 
@@ -215,7 +218,16 @@ func startSigChainDouble(t *testing.T, s *zoneSigner) (string, *chainDouble) {
 			if dnameOwner == "old."+z {
 				signed = append([]dns.RR{}, oldDNAME...)
 			}
+			if nameTooLong(target) {
+				m.Rcode = dns.RcodeYXDomain
+				m.Answer = signed
+				break
+			}
 			m.Answer = append(signed, mustRR(t, q.Name+" 300 IN CNAME "+target))
+		case name == "x.leaf."+z:
+			m.Answer = s.sign(t, mustRR(t, q.Name+" 300 IN CNAME y.branch."+z))
+		case name == "y.leaf."+z && q.Qtype == dns.TypeA:
+			m.Answer = s.sign(t, mustRR(t, q.Name+" 300 IN A 192.0.2.9"))
 		case name == "self."+z:
 			m.Answer = selfSigner.sign(t, mustRR(t, q.Name+" 300 IN CNAME s3."+z))
 		case name == "www."+kid:
@@ -361,6 +373,50 @@ func TestCNAMEChainIntoAnUnsignedZoneIsNotAuthenticated(t *testing.T) {
 		if m.AuthenticatedData {
 			t.Errorf("%s: AD set on a chain that ends in an unsigned zone", path)
 		}
+	}
+}
+
+// Two links synthesized from the same DNAME carry that DNAME once.
+func TestAChainCarriesOneDNAMEForEveryLinkItSynthesized(t *testing.T) {
+	imr, _ := sigChainImr(t)
+	want := []string{
+		"branch.sigchain.example. DNAME",
+		"x.branch.sigchain.example. CNAME",
+		"x.leaf.sigchain.example. CNAME",
+		"y.branch.sigchain.example. CNAME",
+		"y.leaf.sigchain.example. A",
+	}
+	for _, path := range []string{"fresh", "cached"} {
+		m, _ := askChain(t, imr, "x.branch."+sigChainZone, dns.TypeA)
+		if m.Rcode != dns.RcodeSuccess || !sameOrder(answerOrder(m), want) {
+			t.Fatalf("%s: rcode %s, answer %v; want NOERROR with %v", path, dns.RcodeToString[m.Rcode], answerOrder(m), want)
+		}
+	}
+}
+
+// A CNAME question at a name a DNAME synthesized is answered with the DNAME
+// and the CNAME, from the network and from the cache (RFC 6672 §3.2).
+func TestACNAMEQuestionAtASynthesizedNameCarriesTheDNAME(t *testing.T) {
+	imr, _ := sigChainImr(t)
+	want := []string{"sub.sigchain.example. DNAME", "www.sub.sigchain.example. CNAME"}
+	for _, path := range []string{"fresh", "cached"} {
+		m, _ := askChain(t, imr, "www.sub."+sigChainZone, dns.TypeCNAME)
+		if m.Rcode != dns.RcodeSuccess || !sameOrder(answerOrder(m), want) {
+			t.Fatalf("%s: rcode %s, answer %v; want NOERROR with %v", path, dns.RcodeToString[m.Rcode], answerOrder(m), want)
+		}
+		if !m.AuthenticatedData {
+			t.Errorf("%s: AD not set on a CNAME synthesized from a signed DNAME", path)
+		}
+	}
+}
+
+// A substitution longer than a domain name is YXDOMAIN, and the answer is
+// the DNAME (RFC 6672 §2.2).
+func TestADNAMESubstitutionThatDoesNotFitIsYXDOMAIN(t *testing.T) {
+	imr, _ := sigChainImr(t)
+	m, _ := askChain(t, imr, "too.long."+sigChainZone, dns.TypeA)
+	if m.Rcode != dns.RcodeYXDomain || !answerHas(m, "long."+sigChainZone, dns.TypeDNAME) {
+		t.Fatalf("rcode %s, answer %v; want YXDOMAIN with the DNAME", dns.RcodeToString[m.Rcode], answerOrder(m))
 	}
 }
 

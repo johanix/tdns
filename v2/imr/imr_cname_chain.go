@@ -258,6 +258,40 @@ func dnameAbove(r *dns.Msg, qname string) *core.RRset {
 	return rrset
 }
 
+// nameTooLong reports whether name is longer than the 255 octets a domain
+// name may take on the wire, the root octet counted (RFC 1035 §2.3.4).
+// IsDomainName lets 256 and 257 through, and packing does not check.
+func nameTooLong(name string) bool {
+	n, err := dns.PackDomainName(dns.Fqdn(name), make([]byte, 512), 0, nil, false)
+	return err != nil || n > 255
+}
+
+// answerDNAMETooLong answers a query whose DNAME substitution is longer than
+// a domain name may be. The result is YXDOMAIN, and the answer is the DNAME
+// (RFC 6672 §2.2). The DNAME is validated and cached; no CNAME is made.
+// held is as for handleAnswer. A nil result means the substitution fits.
+func (imr *Imr) answerDNAMETooLong(ctx context.Context, qname string, r *dns.Msg, transport core.Transport, held *cache.AnswerVerdict) (*core.RRset, error) {
+	dname := dnameAbove(r, qname)
+	if dname == nil {
+		return nil, nil
+	}
+	target := synthesizeFromDNAME(qname, dname.Name, dname.RRs[0].(*dns.DNAME).Target)
+	if !nameTooLong(target) {
+		return nil, nil
+	}
+	v, err := imr.validateAnswer(ctx, dname, AuthorityRRsets(r.Ns), held)
+	if err != nil {
+		return nil, err
+	}
+	imr.cacheAnswer(&cache.CachedRRset{
+		Name: dname.Name, RRtype: dns.TypeDNAME, Rcode: uint8(dns.RcodeYXDomain), RRset: dname,
+		Context: cache.ContextAnswer, State: v.State, EDECode: v.EDECode, EDEText: v.EDEText,
+		SignerKeysBogus: v.SignerKeysBogus, WildcardProof: v.Proof,
+		Expiration: cache.Now().Add(cache.GetMinTTL(dname.RRs)), Transport: transport,
+	}, held)
+	return dname, nil
+}
+
 // synthesizeFromDNAME returns the target of the CNAME that a DNAME at owner,
 // pointing at target, synthesizes for qname (RFC 6672 §2.2): qname's labels
 // below owner, followed by target. qname must be strictly below owner.
@@ -576,6 +610,9 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 
 	now := cache.Now()
 	var answer []dns.RR
+	// A chain can synthesize more than one link from the same DNAME. The
+	// DNAME is one RRset, and goes in the answer once (RFC 6672 §3.2).
+	emitted := map[string]bool{}
 	for _, link := range links {
 		verdict := link
 		if link.SynthesizedFrom != "" {
@@ -584,7 +621,11 @@ func (imr *Imr) serveChain(ctx context.Context, w dns.ResponseWriter, r, m *dns.
 				return chainIncomplete // gone or replaced since chainAt looked
 			}
 			verdict = dname
-			answer = append(answer, dname.ServeAnswer(now, msgoptions.DO)...)
+			owner := core.CanonicalizeName(link.SynthesizedFrom)
+			if !emitted[owner] {
+				emitted[owner] = true
+				answer = append(answer, dname.ServeAnswer(now, msgoptions.DO)...)
+			}
 		}
 		if !judge(verdict) {
 			return chainServed
