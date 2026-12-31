@@ -202,7 +202,7 @@ type Zone struct {
 	// Tracks per-zone, per-(address,transport) failures (e.g., REFUSED for
 	// this zone from this address over a specific transport).
 	AddressBackoffs map[AddrXport]*AddressBackoff
-	mu              sync.Mutex // Protects State, stateSince, bogusUntil, dsExpires and AddressBackoffs
+	mu              sync.Mutex // Protects State, stateSince, bogusUntil, dsExpires, secureGen and AddressBackoffs
 
 	// stateSince is when State was last set, or, for a state written by a
 	// struct literal, when it was first read. Indeterminate and Insecure use
@@ -215,6 +215,10 @@ type Zone struct {
 	// set by holdBogus mirrors: the state lapses when that entry does. Zero
 	// for a hold of BogusTTL, and for a state set otherwise.
 	dsExpires time.Time
+	// secureGen advances on each SetState(Secure), so a Bogus hold from a
+	// DNSKEY fetch can tell a later activation from the Secure state that
+	// was already there when the fetch began.
+	secureGen uint64
 }
 
 // GetState returns the current validation state of the zone. An Indeterminate
@@ -291,6 +295,18 @@ func (z *Zone) SetState(state ValidationState) {
 	z.stateSince = time.Now()
 	z.bogusUntil = time.Time{}
 	z.dsExpires = time.Time{}
+	if state == ValidationStateSecure {
+		z.secureGen++
+	}
+}
+
+func (z *Zone) secureGeneration() uint64 {
+	if z == nil {
+		return 0
+	}
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	return z.secureGen
 }
 
 // holdBogus sets the zone's state to Bogus, held for BogusTTL (GetState), or
@@ -320,11 +336,18 @@ func (z *Zone) SetState(state ValidationState) {
 // one, and a hold still live gave way to one whose entry had expired.
 // Thread-safe: acquires mu lock.
 func (z *Zone) holdBogus(dsExpires time.Time) {
+	z.holdBogusUnlessGen(dsExpires, nil)
+}
+
+func (z *Zone) holdBogusUnlessGen(dsExpires time.Time, gen *uint64) {
 	if z == nil {
 		return
 	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
+	if gen != nil && z.secureGen != *gen {
+		return
+	}
 	now, dataNow := time.Now(), Now()
 	hold := bogusLifetime()
 	if !dsExpires.IsZero() {

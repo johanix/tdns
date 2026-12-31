@@ -45,6 +45,16 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 	}
 	what := rrset.Name + " " + dns.TypeToString[rrset.RRtype]
 	zoneName, zone, zstate := rrcache.closestKnownZone(name)
+	if rrcache.configuredOnPath(zoneName, name) {
+		return ValidationStateInsecure, bogusReason{}
+	}
+	if zone == nil {
+		rrcache.primeDSAnchor(ctx, name)
+		zoneName, zone, zstate = rrcache.closestKnownZone(name)
+		if rrcache.configuredOnPath(zoneName, name) {
+			return ValidationStateInsecure, bogusReason{}
+		}
+	}
 	if zone == nil {
 		// No zone found - return indeterminate without flagging an error
 		// This can happen during priming before zone state is established
@@ -72,6 +82,10 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 	rrcache.primeDSAnchor(ctx, name)
 	zoneName, zone, zstate = rrcache.closestKnownZone(name)
 	if zone == nil {
+		rrcache.primeDSAnchor(ctx, name)
+		zoneName, zone, zstate = rrcache.closestKnownZone(name)
+	}
+	if zone == nil {
 		return ValidationStateIndeterminate, bogusReason{}
 	}
 	switch zstate {
@@ -80,6 +94,9 @@ func (rrcache *RRsetCacheT) unsignedRRsetState(ctx context.Context, rrset *core.
 		return zstate, bogusf(dns.ExtendedErrorCodeDNSBogus, "%s is in %s, which is bogus", what, zoneName)
 	default:
 		return zstate, bogusReason{}
+	}
+	if rrcache.configuredOnPath(zoneName, name) {
+		return ValidationStateInsecure, bogusReason{}
 	}
 	state := rrcache.belowSecureZone(ctx, zoneName, name, what)
 	if state != ValidationStateBogus {
@@ -145,6 +162,16 @@ func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname
 	// decides. Read again, a Bogus state that lapsed in between read as none,
 	// and the denial was Insecure without the zone above asked.
 	zoneName, z, zstate := rrcache.closestKnownZone(name)
+	if rrcache.configuredOnPath(zoneName, name) {
+		return ValidationStateInsecure, bogusReason{}
+	}
+	if z == nil {
+		rrcache.primeDSAnchor(ctx, name)
+		zoneName, z, zstate = rrcache.closestKnownZone(name)
+		if rrcache.configuredOnPath(zoneName, name) {
+			return ValidationStateInsecure, bogusReason{}
+		}
+	}
 	if z == nil {
 		return ValidationStateInsecure, bogusReason{}
 	}
@@ -158,6 +185,10 @@ func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname
 	rrcache.primeDSAnchor(ctx, name)
 	zoneName, z, zstate = rrcache.closestKnownZone(name)
 	if z == nil {
+		rrcache.primeDSAnchor(ctx, name)
+		zoneName, z, zstate = rrcache.closestKnownZone(name)
+	}
+	if z == nil {
 		return ValidationStateInsecure, bogusReason{}
 	}
 	switch zstate {
@@ -167,7 +198,22 @@ func (rrcache *RRsetCacheT) unsignedDenialState(ctx context.Context, zone, qname
 	default:
 		return ValidationStateInsecure, bogusReason{}
 	}
+	if rrcache.configuredOnPath(zoneName, name) {
+		return ValidationStateInsecure, bogusReason{}
+	}
 	return rrcache.belowSecureZone(ctx, zoneName, name, what), bogusReason{}
+}
+
+func (rrcache *RRsetCacheT) configuredOnPath(zoneName, name string) bool {
+	for n := dns.Fqdn(name); n != "."; n = parentOf(n) {
+		if zoneName != "" && core.EqualNames(n, zoneName) {
+			return false
+		}
+		if rrcache.configuredZone(n) {
+			return true
+		}
+	}
+	return false
 }
 
 // belowSecureZone is the verdict for unsigned data at name, in or below the zone
@@ -288,6 +334,23 @@ func (rrcache *RRsetCacheT) holdZoneBogus(name string, dsExpires time.Time) {
 		}
 		zone := &Zone{ZoneName: name}
 		zone.holdBogus(dsExpires)
+		if rrcache.ZoneMap.SetIfAbsent(name, zone) {
+			return
+		}
+	}
+}
+
+func (rrcache *RRsetCacheT) holdAnchorBogus(name string, gen uint64) {
+	for {
+		if zone, ok := rrcache.ZoneMap.Get(name); ok {
+			zone.holdBogusUnlessGen(time.Time{}, &gen)
+			return
+		}
+		if gen != 0 {
+			return
+		}
+		zone := &Zone{ZoneName: name}
+		zone.holdBogus(time.Time{})
 		if rrcache.ZoneMap.SetIfAbsent(name, zone) {
 			return
 		}

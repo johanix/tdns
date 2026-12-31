@@ -35,12 +35,14 @@ func TestRRSIGQueryIsAnsweredWithoutValidation(t *testing.T) {
 		}
 		_ = w.WriteMsg(m)
 	})
-	got := askPrime(t, imr, primeWWW, dns.TypeRRSIG, false)
-	if got.Rcode != dns.RcodeSuccess || len(got.Answer) != 1 || got.Answer[0].Header().Rrtype != dns.TypeRRSIG {
-		t.Fatalf("got %s, %d answers; want the RRSIG:\n%s", dns.RcodeToString[got.Rcode], len(got.Answer), got)
-	}
-	if got.AuthenticatedData {
-		t.Errorf("AD set on an unvalidated RRSIG answer:\n%s", got)
+	for _, do := range []bool{false, true} {
+		got := askPrime(t, imr, primeWWW, dns.TypeRRSIG, do)
+		if got.Rcode != dns.RcodeSuccess || len(got.Answer) != 1 || got.Answer[0].Header().Rrtype != dns.TypeRRSIG {
+			t.Fatalf("DO=%v: got %s, %d answers; want the RRSIG:\n%s", do, dns.RcodeToString[got.Rcode], len(got.Answer), got)
+		}
+		if got.AuthenticatedData {
+			t.Errorf("DO=%v: AD set on an unvalidated RRSIG answer:\n%s", do, got)
+		}
 	}
 }
 

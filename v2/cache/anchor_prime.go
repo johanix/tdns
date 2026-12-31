@@ -5,7 +5,6 @@ package cache
 
 import (
 	"context"
-	"time"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
@@ -39,7 +38,11 @@ func (rrcache *RRsetCacheT) primeDSAnchor(ctx context.Context, name string) {
 	if zone == "" || !rrcache.canFetch(ctx) {
 		return
 	}
-	if keys := rrcache.Get(zone, dns.TypeDNSKEY); keys != nil && keys.State == ValidationStateSecure {
+	var gen uint64
+	if z, ok := rrcache.ZoneMap.Get(zone); ok {
+		gen = z.secureGeneration()
+	}
+	if keys := rrcache.Get(zone, dns.TypeDNSKEY); keys != nil && keys.State == ValidationStateSecure && keys.RRset != nil && rrcache.TrustAnchorValidates(zone, keys.RRset.Clone()) {
 		return
 	}
 	ctx = context.WithValue(ctx, primingAnchorKey{}, true)
@@ -48,11 +51,16 @@ func (rrcache *RRsetCacheT) primeDSAnchor(ctx context.Context, name string) {
 		return
 	}
 	if err != nil || rrset == nil || len(rrset.RRs) == 0 {
-		rrcache.holdZoneBogus(zone, time.Time{})
+		rrcache.holdAnchorBogus(zone, gen)
 		return
+	}
+	if crr := rrcache.Get(zone, dns.TypeDNSKEY); crr != nil && crr.State == ValidationStateSecure && rrcache.HoldsRRset(crr, rrset) {
+		if rrcache.TrustAnchorValidates(zone, rrset.Clone()) || len(rrset.RRSIGs) == 0 {
+			return
+		}
 	}
 	state, _, err := rrcache.validateDNSKEYs(ctx, rrset)
 	if err != nil || state != ValidationStateSecure {
-		rrcache.holdZoneBogus(zone, time.Time{})
+		rrcache.holdAnchorBogus(zone, gen)
 	}
 }
