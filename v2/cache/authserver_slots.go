@@ -167,17 +167,43 @@ func (rrcache *RRsetCacheT) evictAuthServers(slots int) []*AuthServer {
 	rrcache.authServerSweeps.Add(1)
 
 	listed := map[*AuthServer]bool{}
+	live := rrcache.liveNameserversLocked()
+	type expiredMap struct {
+		zone string
+		snap map[string][]string
+	}
+	var expired []expiredMap
 	for item := range rrcache.ServerMap.IterBuffered() {
 		// The map of a zone whose NS RRset has expired is not used, and
 		// nothing may ask for that RRset again (#1263): it goes here.
 		if rrcache.nsExpired(item.Key) {
-			rrcache.forgetDelegationAddrsLocked(item.Key)
-			rrcache.removeServerMapLocked(item.Key)
+			snap := make(map[string][]string, len(item.Val))
+			for name, as := range item.Val {
+				if as != nil {
+					snap[name] = as.GetAddrs()
+				}
+			}
+			expired = append(expired, expiredMap{item.Key, snap})
 			continue
 		}
 		for _, as := range item.Val {
 			listed[as] = true
 		}
+	}
+	if testHookExpiredDelegationSweep != nil {
+		testHookExpiredDelegationSweep()
+	}
+	for _, z := range expired {
+		if !rrcache.nsExpired(z.zone) {
+			if sm, ok := rrcache.ServerMap.Get(z.zone); ok {
+				for _, as := range sm {
+					listed[as] = true
+				}
+			}
+			continue
+		}
+		rrcache.dropDelegationAddrsLocked(z.zone, live, z.snap)
+		rrcache.removeServerMapLocked(z.zone)
 	}
 	type candidate struct {
 		name string
@@ -317,6 +343,8 @@ func (rrcache *RRsetCacheT) storeServerMapLocked(zone string, sm map[string]*Aut
 // sweep has read which unlisted instances are idle, before it removes any: a
 // test hands one of them out there, as a query can.
 var testHookAuthServerSweepScanned func()
+
+var testHookExpiredDelegationSweep func()
 
 // testHookAuthServerFound, when set, runs in getOrCreateAuthServer between
 // finding the instance for name and marking it handed out: a test runs a

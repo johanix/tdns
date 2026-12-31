@@ -8,6 +8,7 @@ import (
 	"log"
 	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -418,16 +419,6 @@ func (rrcache *RRsetCacheT) nsExpired(zone string) bool {
 	return ok && ns.Expiration.Before(Now())
 }
 
-// DelegationExpired reports whether zone's cached delegation has expired and
-// its servers are waiting to be learned again. The root and a stub never
-// expire this way (nsExpired).
-func (rrcache *RRsetCacheT) DelegationExpired(zone string) bool {
-	if _, ok := rrcache.ServerMap.Get(zone); !ok {
-		return false
-	}
-	return rrcache.nsExpired(zone)
-}
-
 // ForgetDelegationAddrs drops the addresses of zone's nameservers that no
 // other live delegation lists. Those addresses were learned with the expired
 // delegation. Left in place, the shared nameserver keeps them, a new referral
@@ -440,25 +431,82 @@ func (rrcache *RRsetCacheT) ForgetDelegationAddrs(zone string) {
 	rrcache.forgetDelegationAddrsLocked(zone)
 }
 
+// SetReferralNS stores a referral NS RRset. The expiry check, the address
+// clear and the store are one step against another referral for the zone.
+func (rrcache *RRsetCacheT) SetReferralNS(qname string, crrset *CachedRRset) {
+	rrcache.referralMu.Lock()
+	defer rrcache.referralMu.Unlock()
+	rrcache.serverMapMu.Lock()
+	if _, ok := rrcache.ServerMap.Get(qname); ok && rrcache.nsExpired(qname) {
+		rrcache.forgetDelegationAddrsLocked(qname)
+	}
+	rrcache.serverMapMu.Unlock()
+	rrcache.Set(qname, dns.TypeNS, crrset)
+}
+
 // forgetDelegationAddrsLocked is ForgetDelegationAddrs for a caller holding
 // serverMapMu.
 func (rrcache *RRsetCacheT) forgetDelegationAddrsLocked(zone string) {
+	rrcache.dropDelegationAddrsLocked(zone, nil, nil)
+}
+
+// dropDelegationAddrsLocked clears addresses of zone's expired delegation.
+// live and snap are set by a sweep. The caller holds serverMapMu.
+func (rrcache *RRsetCacheT) dropDelegationAddrsLocked(zone string, live map[string]struct{}, snap map[string][]string) {
 	servers, ok := rrcache.ServerMap.Get(zone)
 	if !ok || rrcache.keepsServerMap(zone) || core.CanonicalizeName(zone) == "." {
 		return
 	}
 	for name, srv := range servers {
-		if srv == nil || srv.hasConfiguredAddrs() || rrcache.nameserverListedElsewhereLocked(zone, name) {
+		if srv == nil || srv.hasConfiguredAddrs() {
+			continue
+		}
+		if live != nil {
+			if _, listed := live[ServerKey(name)]; listed {
+				continue
+			}
+		} else if rrcache.nameserverListedElsewhereLocked(zone, name) {
+			continue
+		}
+		cur := srv.GetAddrs()
+		if snap != nil && !slices.Equal(cur, snap[name]) {
+			old := map[string]struct{}{}
+			for _, a := range snap[name] {
+				old[a] = struct{}{}
+			}
+			keep := cur[:0]
+			for _, a := range cur {
+				if _, had := old[a]; !had {
+					keep = append(keep, a)
+				}
+			}
+			srv.SetAddrs(keep)
 			continue
 		}
 		srv.SetAddrs(nil)
 	}
 }
 
+// liveNameserversLocked is the nameservers of zones whose delegation has not
+// expired. The caller holds serverMapMu.
+func (rrcache *RRsetCacheT) liveNameserversLocked() map[string]struct{} {
+	live := map[string]struct{}{}
+	for item := range rrcache.ServerMap.IterBuffered() {
+		if rrcache.nsExpired(item.Key) {
+			continue
+		}
+		for name := range item.Val {
+			live[name] = struct{}{}
+		}
+	}
+	return live
+}
+
 // nameserverListedElsewhereLocked reports whether a zone other than except,
 // whose own delegation has not expired, lists ns. The caller holds serverMapMu.
 func (rrcache *RRsetCacheT) nameserverListedElsewhereLocked(except, ns string) bool {
 	want := ServerKey(ns)
+	except = core.CanonicalizeName(except)
 	for item := range rrcache.ServerMap.IterBuffered() {
 		if item.Key == except || rrcache.nsExpired(item.Key) {
 			continue
@@ -878,6 +926,8 @@ func (rrcache *RRsetCacheT) RemoveStub(zone string) {
 func (rrcache *RRsetCacheT) AddServers(zone string, sm map[string]*AuthServer) error {
 	// Deferred first, so it runs after the unlock: it takes serverMapMu.
 	defer rrcache.boundAuthServers()
+	rrcache.referralMu.Lock()
+	defer rrcache.referralMu.Unlock()
 	rrcache.serverMapMu.Lock()
 	defer rrcache.serverMapMu.Unlock()
 	if rrcache.keepsServerMap(zone) {
