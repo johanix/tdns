@@ -374,6 +374,7 @@ func (imr *Imr) sendProbe(ctx context.Context, qname string, qtype uint16, child
 // says how the walk continues. The response is not the client's answer,
 // except a DNAME, which is chased from the original name.
 func (imr *Imr) dispatchProbe(ctx context.Context, qname string, qtype uint16, child string, force bool, visitedZones map[string]bool, serversZone string, privacy edns0.PrivacyLevel, server *cache.AuthServer, addr, nsname string, wire core.Transport, r *dns.Msg, step *probeResult) serverReply {
+	ctx = withRespondingZone(ctx, serversZone)
 	if dname := dnameAbove(r, child); dname != nil && len(dname.RRs) > 0 {
 		d := dname.RRs[0].(*dns.DNAME)
 		cn := &dns.CNAME{Hdr: dns.RR_Header{Name: dns.Fqdn(qname), Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: d.Hdr.Ttl},

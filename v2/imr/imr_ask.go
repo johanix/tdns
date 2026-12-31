@@ -391,6 +391,7 @@ func (imr *Imr) askServers(ctx context.Context, qname string, qtype uint16, serv
 // A finished answer, a negative, or a referral ends the walk. Anything else
 // tries the next server.
 func (imr *Imr) dispatchClientQuery(ctx context.Context, qname string, qtype uint16, force bool, visitedZones map[string]bool, serversZone string, privacy edns0.PrivacyLevel, server *cache.AuthServer, addr, nsname string, wire core.Transport, r *dns.Msg) serverReply {
+	ctx = withRespondingZone(ctx, serversZone)
 	rcode := r.MsgHdr.Rcode
 
 	if len(r.Answer) != 0 {
