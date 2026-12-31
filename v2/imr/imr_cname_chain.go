@@ -198,6 +198,44 @@ func (rec *chainRecorder) expiryTo(name string) time.Time {
 	return rec.earliest
 }
 
+type respondingZoneKey struct{}
+
+func withRespondingZone(ctx context.Context, zone string) context.Context {
+	if zone == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, respondingZoneKey{}, dns.Fqdn(zone))
+}
+
+func (imr *Imr) mayReuseCNAMETarget(ctx context.Context, target string, qtype uint16) bool {
+	if InResolverArpa(target) || imr.AnsweredLocally(target, qtype) || imr.Forwarded(target, qtype) {
+		return false
+	}
+	zone, _ := ctx.Value(respondingZoneKey{}).(string)
+	if zone == "" || !dns.IsSubDomain(zone, dns.Fqdn(target)) || (zone == "." && !core.EqualNames(target, ".")) {
+		return false
+	}
+	closest, _, _ := imr.Cache.FindClosestKnownZoneFor(target, qtype)
+	return core.EqualNames(closest, zone)
+}
+
+// answerCarries reports whether r's answer section already holds the next
+// step of a chain at target: a CNAME, or records of qtype.
+func answerCarries(r *dns.Msg, target string, qtype uint16) bool {
+	if r == nil {
+		return false
+	}
+	if cnameAt(r, target) != nil {
+		return true
+	}
+	for _, rr := range r.Answer {
+		if rr.Header().Rrtype == qtype && core.EqualNames(rr.Header().Name, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // cnameTarget returns the target of the CNAME in rrset, if it holds one.
 func cnameTarget(rrset *core.RRset) (string, bool) {
 	if rrset == nil {
@@ -368,6 +406,21 @@ func (imr *Imr) answerViaCNAME(ctx context.Context, qname string, qtype uint16, 
 	}
 	target, _ := cnameTarget(link)
 	recordChainLink(ctx, qname, target, expire)
+	// The server that answered the CNAME may already have put the rest of
+	// the chain in the same answer: the target's own records, or the next
+	// CNAME. Asking again drops those records. iter_multiple_A is one such
+	// answer, and the scenario scripts no second query for the target.
+	if answerCarries(r, target, qtype) && imr.mayReuseCNAMETarget(ctx, target, qtype) {
+		chain, err := extendCNAMEChain(ctx, qname, target)
+		if err != nil {
+			return nil, dns.RcodeServerFailure, cache.ContextFailure, transport, err, true
+		}
+		ctx = context.WithValue(ctx, cnameChainKey{}, chain)
+		final, rcode, cctx, chaseTransport, err, found := imr.handleAnswer(ctx, target, qtype, r, force, transport, privacy, new(cache.AnswerVerdict))
+		if found || (err != nil && !errors.Is(err, errHeldBack)) {
+			return final, rcode, cctx, chaseTransport, err, true
+		}
+	}
 	final, rcode, context, chaseTransport, err := imr.chaseCNAME(ctx, qname, target, qtype, transport, force, privacy)
 	if err != nil {
 		return nil, rcode, context, transport, err, true
