@@ -14,7 +14,10 @@ imrengine:
    # Keeps the experimental transport-signal option off outgoing queries.
    # Deckard's query-minimization switch: QMIN is "true" unless the scenario pins
    # it off (design docs/2026-10-22-imr-qname-minimisation.md, section 11).
-   options: [ "use-transport-signals:false"{% if QMIN == "true" %}, "qname-minimisation"{% endif %} ]
+   # allow-loopback-nameservers only when the scenario turns Deckard's
+   # do-not-query-localhost off. iter_donotq127 leaves it on, and a loopback
+   # nameserver stays refused.
+   options: [ "use-transport-signals:false"{% if QMIN == "true" %}, "qname-minimisation"{% endif %}{% if DO_NOT_QUERY_LOCALHOST == "false" %}, "allow-loopback-nameservers"{% endif %} ]
    # The scenarios predate RFC 9276, and RFC 5155's example zone uses 12 NSEC3
    # iterations: 150 instead of the default 10, so their proofs are judged.
    tuning:
@@ -22,10 +25,12 @@ imrengine:
    # The scenario's do-ip4 and do-ip6.
    outbound-address-families: [ {% if DO_IP4 == "true" %}ipv4{% endif %}{% if DO_IP4 == "true" and DO_IP6 == "true" %}, {% endif %}{% if DO_IP6 == "true" %}ipv6{% endif %} ]
    # Designed in docs/2026-09-28-imr-deckard-test-clock-and-switches.md.
-   # priming, faketime and root-refresh are implemented. faketime reads the
-   # clock Deckard writes to $FAKETIME_TIMESTAMP_FILE, and implies
-   # root-refresh: false. tdns-imr logs the others as unknown keys at start-up
-   # and ignores them.
+   # priming, faketime, root-refresh and anchor-prefetch are implemented.
+   # faketime reads the clock Deckard writes to $FAKETIME_TIMESTAMP_FILE, and
+   # implies root-refresh: false. anchor-prefetch: false leaves the start-up
+   # NS and DNSKEY fetch unsent, so it cannot reach a server Deckard has not
+   # started. tdns-imr logs ns-pick and forward-probe as unknown keys at
+   # start-up and ignores them.
    testing:
       faketime:        true
       anchor-prefetch: false

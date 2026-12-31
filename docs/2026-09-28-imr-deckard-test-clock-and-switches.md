@@ -49,6 +49,14 @@ S4 prediction.
   - Not moved: `chase.go`, `dnssec_validate.go` and `sig0_validate.go`, which
     are not the resolver's.
 
+**Amended 2026-12-30:**
+- S2 is implemented. `imrengine.testing.anchor-prefetch: false` skips the
+  start-up fetch and its retry. The configured anchors are still loaded, and
+  a query that needs the keys fetches them.
+- The Deckard template renders `allow-loopback-nameservers` only when the
+  scenario sets `do-not-query-localhost: off`. `iter_donotq127` leaves that
+  setting on, so a loopback nameserver stays refused there.
+
 ## Summary
 
 - **Deckard.** CZ.NIC's black-box test harness for recursive resolvers. It
