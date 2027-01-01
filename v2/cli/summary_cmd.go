@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	tdns "github.com/johanix/tdns/v2"
 	"github.com/spf13/cobra"
@@ -23,7 +24,7 @@ func newImrSummaryCmd() *cobra.Command {
 	var asJSON bool
 	c := &cobra.Command{
 		Use:   "summary",
-		Short: "Show memory and the size of the cache",
+		Short: "Show uptime, cache counts, trust anchors, forwarding, and transports",
 		Args:  cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
 			printSummary(imrRoleFor(cmd), asJSON)
@@ -103,14 +104,26 @@ func formatSummary(rep tdns.SummaryReport) string {
 	if rep.Records != nil {
 		s += fmt.Sprintf("records %d\n", *rep.Records)
 	}
-	if rep.CacheEntries != nil {
-		s += fmt.Sprintf("cache entries %d\n", *rep.CacheEntries)
+	if rep.Uptime != nil {
+		s += fmt.Sprintf("uptime %d\n", *rep.Uptime)
 	}
-	if rep.CacheSize != nil {
-		s += fmt.Sprintf("cache size %d\n", *rep.CacheSize)
+	if rep.CacheRRsets != nil {
+		s += fmt.Sprintf("cache rrsets %d\n", *rep.CacheRRsets)
 	}
-	if rep.CacheLimit != nil {
-		s += fmt.Sprintf("cache limit %d\n", *rep.CacheLimit)
+	if rep.CacheRRs != nil {
+		s += fmt.Sprintf("cache rrs %d\n", *rep.CacheRRs)
+	}
+	for _, ta := range rep.TrustAnchors {
+		s += fmt.Sprintf("trust anchor %s %s %s\n", ta.Name, ta.Algorithm, ta.PublicKey)
+	}
+	for _, fwd := range rep.Forward {
+		s += fmt.Sprintf("forward %s %s\n", fwd.Zone, strings.Join(fwd.Upstreams, " "))
+	}
+	for _, in := range rep.Inbound {
+		s += fmt.Sprintf("inbound %s %s:%d\n", in.Protocol, in.Address, in.Port)
+	}
+	if len(rep.Outbound) > 0 {
+		s += fmt.Sprintf("outbound %s\n", strings.Join(rep.Outbound, " "))
 	}
 	return s
 }

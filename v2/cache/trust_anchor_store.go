@@ -5,11 +5,47 @@ package cache
 
 import (
 	"slices"
+	"sort"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
+
+// TrustAnchorKey is one loaded trust-anchor key: the zone it anchors, the
+// algorithm, and the public key as the DNSKEY carries it.
+type TrustAnchorKey struct {
+	Name      string
+	Algorithm string
+	PublicKey string
+}
+
+// ActiveTrustAnchorKeys returns the trust-anchor keys that have been loaded.
+// A DS anchor whose DNSKEY RRset has not been matched yet has no key here.
+func (rrcache *RRsetCacheT) ActiveTrustAnchorKeys() []TrustAnchorKey {
+	rrcache.anchorMu.RLock()
+	defer rrcache.anchorMu.RUnlock()
+	var out []TrustAnchorKey
+	for zone, ta := range rrcache.anchors {
+		for _, k := range ta.keys {
+			alg := dns.AlgorithmToString[k.Algorithm]
+			if alg == "" {
+				alg = "unknown"
+			}
+			out = append(out, TrustAnchorKey{Name: zone, Algorithm: alg, PublicKey: k.PublicKey})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		if out[i].Algorithm != out[j].Algorithm {
+			return out[i].Algorithm < out[j].Algorithm
+		}
+		return out[i].PublicKey < out[j].PublicKey
+	})
+	return out
+}
 
 // trustAnchor is what the configured trust anchors say about one zone: the DS
 // records of its DS anchors, and the DNSKEYs of its DNSKEY anchors, joined by
