@@ -1,6 +1,6 @@
 ## tdns-cli imr stats summary
 
-Show memory and the size of the cache
+Show uptime, cache counts, trust anchors, forwarding, and transports
 
 ```
 tdns-cli imr stats summary [flags]

@@ -196,6 +196,19 @@ func (rrcache *RRsetCacheT) CacheUse() (entries int, size, limit int64) {
 	return q.entries, q.total, q.limitLocked()
 }
 
+// CacheCounts is how many RRsets the cache holds, and how many records those
+// RRsets have. A negative entry with no RRset counts as an RRset and adds no
+// records.
+func (rrcache *RRsetCacheT) CacheCounts() (rrsets, rrs int) {
+	for item := range rrcache.RRsets.IterBuffered() {
+		rrsets++
+		if item.Val.RRset != nil {
+			rrs += len(item.Val.RRset.RRs)
+		}
+	}
+	return rrsets, rrs
+}
+
 // account records that crrset has been stored, and removes from the cache what
 // must go for it.
 func (rrcache *RRsetCacheT) account(crrset *CachedRRset) {

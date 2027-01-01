@@ -68,7 +68,8 @@ type StatsResponse struct {
 // only filters the zones returned, as for notify-received.
 //
 // summary is memory, and on tdns-auth the zone counts and records, on
-// tdns-imr the cache. It has no query numbers.
+// tdns-imr uptime, the cache counts, trust anchors, forwarding, and
+// transports. It has no query numbers.
 //
 // An unknown command stays an error, so that a client can tell a daemon that
 // does not have a command from one with nothing to report.
@@ -102,7 +103,7 @@ func APIstats(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 
 		switch sp.Command {
 		case "summary":
-			rep, msg := summaryReport()
+			rep, msg := summaryReport(conf)
 			if msg != "" {
 				resp.Error = true
 				resp.ErrorMsg = msg
