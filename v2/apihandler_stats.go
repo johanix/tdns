@@ -13,9 +13,10 @@ import (
 	"github.com/miekg/dns"
 )
 
-// StatsPost is a request to tdns-auth's /stats (tdns#1228).
+// StatsPost is a request to /stats (tdns#1228). tdns-auth has every command
+// below; tdns-imr has summary.
 type StatsPost struct {
-	Command string   // queries | client-transports | level | set-level | notify-received | zone-sizes
+	Command string   // queries | client-transports | level | set-level | notify-received | zone-sizes | summary
 	Clients []string `json:"clients,omitempty"` // client-transports: addresses or prefixes to show; none: all
 	Reset   bool     `json:"reset,omitempty"`   // queries, client-transports: clear ALL of that report's counters after the snapshot
 	Zones   []string `json:"zones,omitempty"`   // queries, notify-received, zone-sizes: the zones (FQDNs) to show; none: all
@@ -44,9 +45,11 @@ type StatsResponse struct {
 	NotifyReceived *NotifyReceivedReport `json:"notify_received,omitempty"`
 	// ZoneSizes is the zone-sizes report (zone_sizes.go).
 	ZoneSizes *ZoneSizesReport `json:"zone_sizes,omitempty"`
+	// Summary is the summary report (summary.go).
+	Summary *SummaryReport `json:"summary,omitempty"`
 }
 
-// APIstats serves tdns-auth's statistics. queries is the server's query
+// APIstats serves /stats. On tdns-auth, queries is the server's query
 // counters, and with "by_zone" or "zones" also the zones' own, which exist at
 // the level zones; "reset" starts them all again afterwards.
 //
@@ -63,6 +66,9 @@ type StatsResponse struct {
 // zone-sizes is, per zone, the serial it serves, the record count of that
 // version, and the last transfer service.maxtransferrecords refused. "zones"
 // only filters the zones returned, as for notify-received.
+//
+// summary is memory, and on tdns-auth the zone counts and records, on
+// tdns-imr the cache. It has no query numbers.
 //
 // An unknown command stays an error, so that a client can tell a daemon that
 // does not have a command from one with nothing to report.
@@ -88,7 +94,22 @@ func APIstats(conf *Config) func(w http.ResponseWriter, r *http.Request) {
 		}
 		lgApi.Debug("received /stats request", "cmd", sp.Command, "from", r.RemoteAddr)
 
+		if Globals.App.Type == AppTypeImr && sp.Command != "summary" {
+			resp.Error = true
+			resp.ErrorMsg = "unknown stats command: " + sp.Command
+			return
+		}
+
 		switch sp.Command {
+		case "summary":
+			rep, msg := summaryReport()
+			if msg != "" {
+				resp.Error = true
+				resp.ErrorMsg = msg
+				return
+			}
+			resp.Summary = &rep
+
 		case "queries", "level", "set-level", "client-transports":
 			s := conf.Internal.authStats.Load()
 			if s == nil {

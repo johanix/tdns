@@ -52,6 +52,7 @@ var apiRouteRoles = map[string]map[string]ApiRole{
 		"set-level":         RoleReadWrite, // what the server collects
 		"notify-received":   RoleReadOnly,  // the NOTIFY record; changes nothing
 		"zone-sizes":        RoleReadOnly,  // record counts and refused transfers; changes nothing
+		"summary":           RoleReadOnly,  // memory, zones and records, or the cache; changes nothing
 	},
 	"/api/v1/debug": {
 		"rrset":           RoleReadOnly,

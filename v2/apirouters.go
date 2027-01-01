@@ -67,6 +67,7 @@ func (conf *Config) SetupSimpleAPIRouter(ctx context.Context) (*mux.Router, erro
 	// tdns-scanner / tdns-reporter (which don't).
 	if Globals.App.Type == AppTypeImr {
 		sr.HandleFunc("/imr", conf.APIimr()).Methods("POST")
+		sr.HandleFunc("/stats", APIstats(conf)).Methods("POST")
 	}
 
 	return rtr, nil
