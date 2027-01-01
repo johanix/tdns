@@ -1497,6 +1497,11 @@ and the records a refresh carries over. It is kept as the records arrive,
 never recounted; signatures this server makes and changes made by DNS UPDATE
 are not in it.
 
+`tdns-cli auth stats summary` is the cheap snapshot: memory, how many zones
+the server holds, how many of those `list-zones` would show as error, and
+the kept record counts added up. It has no query numbers; those are
+`stats queries`.
+
 ## DNSSEC policies
 
 All DNSSEC configuration lives under one top-level `dnssec:` block with six

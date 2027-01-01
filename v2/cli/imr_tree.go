@@ -30,6 +30,7 @@ var imrInstanceStats = map[string]bool{
 	"auth-transports":   true,
 	"client-transports": true,
 	"transport-stats":   true,
+	"summary":           true,
 }
 
 // NewImrTree builds a tdns-imr command tree targeting one instance: `use` is
@@ -45,7 +46,7 @@ var imrInstanceStats = map[string]bool{
 // daemon's API is on the tree:
 //
 //	ping, daemon, config (check, mwe, status), query, flush (common, all),
-//	forward, stub, stats (auth-transports, client-transports, transport-stats)
+//	forward, stub, stats (auth-transports, client-transports, transport-stats, summary)
 //
 // DELIBERATELY ABSENT (not an oversight), each for the same reason, that it has
 // no management-API target and would only describe the CLI's own process, or

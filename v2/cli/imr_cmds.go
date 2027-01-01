@@ -216,7 +216,7 @@ var ImrStatsCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		printLargeKskImrMetrics(tdns.LargeKskImrMetricsSnapshot())
 		fmt.Println()
-		fmt.Println("Subcommands: large-ksk, auth-transports, client-transports, transport-stats")
+		fmt.Println("Subcommands: large-ksk, auth-transports, client-transports, transport-stats, summary")
 	},
 }
 
